@@ -248,7 +248,7 @@ impl Builder {
                     return Ok(Value::Obj(copied));
                 }
                 if self.structured
-                    && (!matches!(object.borrow().call, crate::value::Callable::None | crate::value::Callable::View(_))
+                    && (!matches!(object.borrow().call, crate::value::Callable::None | crate::value::Callable::View(_) | crate::value::Callable::Entries(_))
                         || interp.class_info.contains_key(&pointer))
                 {
                     return Err(interp.make_error("DataCloneError", "unsupported object"));
@@ -256,7 +256,7 @@ impl Builder {
                 if interp.proxies.contains_key(&pointer)
                     || (!matches!(
                         object.borrow().call,
-                        crate::value::Callable::None | crate::value::Callable::View(_) | crate::value::Callable::User(_)
+                        crate::value::Callable::None | crate::value::Callable::View(_) | crate::value::Callable::Entries(_) | crate::value::Callable::User(_)
                     ) && !(self.class_objects.contains(&pointer)
                             && matches!(
                                 object.borrow().call,
@@ -392,7 +392,7 @@ impl Builder {
                 }
                 if self.class_objects.contains(&pointer)
                     && (interp.class_info.contains_key(&pointer)
-                        || matches!(object.borrow().call, crate::value::Callable::None | crate::value::Callable::View(_)))
+                        || matches!(object.borrow().call, crate::value::Callable::None | crate::value::Callable::View(_) | crate::value::Callable::Entries(_)))
                 {
                     self.copy_class_prototype(interp, object, &copied, depth + 1)?;
                 }
@@ -411,7 +411,7 @@ impl Builder {
             return Ok(Intrinsic::Function);
         }
         if self.class_objects.contains(&pointer)
-            && matches!(object.borrow().call, crate::value::Callable::None | crate::value::Callable::View(_))
+            && matches!(object.borrow().call, crate::value::Callable::None | crate::value::Callable::View(_) | crate::value::Callable::Entries(_))
         {
             return Ok(Intrinsic::Object);
         }

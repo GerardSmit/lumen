@@ -958,6 +958,11 @@ pub(crate) fn uses<L: Lang>(p: &Proto<L>, insn: &Insn, n: usize) -> RegSet {
     use_kill(p, insn, n).0
 }
 
+/// Registers an instruction surely overwrites.
+pub(crate) fn kills<L: Lang>(p: &Proto<L>, insn: &Insn, n: usize) -> RegSet {
+    use_kill(p, insn, n).1
+}
+
 /// Whether an [`ExtJit::LeafBranch`] with this `idle` is known to do nothing.
 pub(super) fn idles(idle: Option<(u8, u8)>, kinds: &[Kind]) -> bool {
     idle.is_some_and(|(x, y)| [x, y].iter().any(|&r| matches!(kinds.get(r as usize), Some(Kind::Num | Kind::Int))))

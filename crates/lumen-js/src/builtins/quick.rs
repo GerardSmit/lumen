@@ -1,0 +1,398 @@
+//! The usual case of natives, for calls that need no frame: no user code runs, nothing is thrown, and
+//! a call that is not usual changes nothing. Native code calls them on words (see [`WordFn`]).
+
+use super::array_fast::{array_concat, array_includes, array_index_of, array_join, array_slice, makes_arrays};
+use super::collections::{borrowed, cursor_of, kept_word, map_entries, map_keys, map_set_iter_next, map_values, set_entries, set_values};
+use super::string_words::own_word;
+use super::typedarray::{self, tad_fill, ta_set, ta_subarray};
+use super::{nf_object_entries, nf_object_keys, nf_object_values, norm_index};
+use crate::bytecode::shared::emit::layout::{RECORD_WRITES, VIEW_WRITES};
+use crate::interpreter::{Interp, MAX_STR_LEN};
+use crate::value::{Callable, Exotic, Gc, NativeFn, Object, PackedValue, Value};
+use lumen_codegen::ir::AliasClass;
+use lumen_vm::bytecode::jit::{WordFn, WordGives};
+use lumen_vm::heap::Ref;
+use std::cell::RefCell;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::Arc;
+
+type Run = fn(&mut Interp, &Value, &[Value]) -> Option<Value>;
+
+struct Quick {
+    native: NativeFn,
+    run: Run,
+    least: u8,
+    args: u8,
+    gives: WordGives,
+    writes: &'static [AliasClass],
+}
+
+const fn quick(native: NativeFn, run: Run, least: u8, args: u8, gives: WordGives, writes: &'static [AliasClass]) -> Quick {
+    Quick { native, run, least, args, gives, writes }
+}
+
+const COUNT: usize = 16;
+static QUICK: [Quick; COUNT] = {
+    use WordGives::{Kept, Number, Own};
+    [
+        quick(array_slice, slice, 0, 2, Own, RECORD_WRITES),
+        quick(array_concat, concat, 1, 1, Own, RECORD_WRITES),
+        quick(array_join, join, 0, 1, Own, RECORD_WRITES),
+        quick(array_index_of, index_of, 1, 1, Number, &[]),
+        quick(array_includes, includes, 1, 1, Kept, &[]),
+        quick(nf_object_keys, keys, 1, 1, Own, RECORD_WRITES),
+        quick(nf_object_values, values, 1, 1, Own, RECORD_WRITES),
+        quick(nf_object_entries, entries, 1, 1, Own, RECORD_WRITES),
+        quick(tad_fill, fill, 1, 2, Kept, VIEW_WRITES),
+        quick(ta_set, set, 1, 2, Kept, VIEW_WRITES),
+        quick(ta_subarray, subarray, 0, 2, Own, RECORD_WRITES),
+        quick(set_values, cursor::<true, 0>, 0, 0, Own, RECORD_WRITES),
+        quick(set_entries, cursor::<true, 2>, 0, 0, Own, RECORD_WRITES),
+        quick(map_values, cursor::<false, 0>, 0, 0, Own, RECORD_WRITES),
+        quick(map_keys, cursor::<false, 1>, 0, 0, Own, RECORD_WRITES),
+        quick(map_entries, cursor::<false, 2>, 0, 0, Own, RECORD_WRITES),
+    ]
+};
+
+fn find(f: NativeFn) -> Option<usize> {
+    QUICK.iter().position(|q| q.native as usize == f as usize)
+}
+
+/// The usual case of a call of `f`; `None`, nothing having changed, when the ordinary call is needed.
+pub(crate) fn try_call(i: &mut Interp, f: NativeFn, this: &Value, args: &[Value]) -> Option<Value> {
+    let q = &QUICK[find(f)?];
+    (usize::from(q.least)..=usize::from(q.args)).contains(&args.len()).then(|| (q.run)(i, this, args))?
+}
+
+pub(crate) fn word_fn(f: NativeFn) -> Option<WordFn> {
+    const WORDS: [unsafe extern "C" fn(*mut u8, u64, u64, u64) -> u64; COUNT] =
+        [
+            word::<0>, word::<1>, word::<2>, word::<3>, word::<4>, word::<5>, word::<6>, word::<7>, word::<8>, word::<9>, word::<10>,
+            word::<11>, word::<12>, word::<13>, word::<14>, word::<15>,
+        ];
+    let at = find(f)?;
+    let q = &QUICK[at];
+    Some(WordFn { call: WORDS[at], inline: None, args: q.args, least: q.least, gives: q.gives, writes: q.writes, caches: &[] })
+}
+
+unsafe extern "C" fn word<const K: usize>(lang: *mut u8, this: u64, a: u64, b: u64) -> u64 {
+    use lumen_vm::value::PackSpec;
+    const HOLE: u64 = <crate::value::JsPack as PackSpec>::HOLE;
+    let i = &mut (*(lang as *mut crate::bytecode::shared::JsLang)).0;
+    if i.terminating || lumen_common::buffer::gc_pressure() {
+        return HOLE;
+    }
+    let q = &QUICK[K];
+    let given = [a, b];
+    let n = given.iter().take_while(|w| **w != HOLE).count();
+    let this = borrowed(this);
+    let args = given.map(|w| if w == HOLE { std::mem::ManuallyDrop::new(Value::Undefined) } else { borrowed(w) });
+    // SAFETY: `ManuallyDrop` has the layout of what it holds.
+    let args = std::slice::from_raw_parts(args.as_ptr().cast::<Value>(), n);
+    let v = (q.run)(i, &this, args);
+    if matches!(q.gives, WordGives::Own) { own_word(v) } else { kept_word(v) }
+}
+
+/// Objects that have not changed since something about them was found out.
+pub(crate) struct Unchanged {
+    /// The first of them, a prototype.
+    proto: usize,
+    flags: Vec<Arc<AtomicU32>>,
+}
+
+impl Unchanged {
+    fn of(objects: &[&Gc]) -> Option<Unchanged> {
+        let flags = objects.iter().map(|o| o.watch()).collect::<Option<Vec<_>>>()?;
+        Some(Unchanged { proto: Gc::as_ptr(objects[0]) as usize, flags })
+    }
+
+    #[inline]
+    fn holds(&self, proto: &Gc) -> bool {
+        self.proto == Gc::as_ptr(proto) as usize && self.flags.iter().all(|f| f.load(Relaxed) == 1)
+    }
+}
+
+/// What was found out about the realm's own prototypes.
+#[derive(Default)]
+pub(crate) struct Proofs {
+    /// The prototype of arrays makes arrays in turn, and neither it nor its own says that arrays are not
+    /// spread.
+    arrays: RefCell<Option<Unchanged>>,
+    /// Views of one kind make views of that kind, and their `buffer` is the usual one.
+    views: RefCell<Vec<Unchanged>>,
+    /// A loop over an iterator of a Map or Set runs the `next` it was made with, and nothing else.
+    cursors: RefCell<Vec<Unchanged>>,
+}
+
+fn cursor<const SET: bool, const KIND: u8>(i: &mut Interp, this: &Value, _: &[Value]) -> Option<Value> {
+    cursor_of(i, this, SET, KIND)
+}
+
+/// Whether a loop over the iterator `b` of a Map or Set finds only what the language gave it.
+pub(crate) fn cursor_usual(i: &Interp, b: &Object) -> bool {
+    let bare = b.ic_plain.get() && matches!(b.exotic, Exotic::None) && b.props.is_bare();
+    let Some(proto) = b.proto.as_ref().filter(|_| bare) else { return false };
+    i.lang.quick.cursors.borrow().iter().any(|p| p.holds(proto)) || cursors_proof(i, proto).is_some()
+}
+
+#[cold]
+fn cursors_proof(i: &Interp, proto: &Gc) -> Option<()> {
+    let key = super::well_known_key(i, "iterator")?;
+    let b = proto.try_borrow().ok()?;
+    let above = b.proto.as_ref()?;
+    let top = above.try_borrow().ok()?;
+    let plain = |b: &Object| b.ic_plain.get() && matches!(b.exotic, Exotic::None);
+    let native = |b: &Object, name: &str, f: NativeFn| {
+        let held = b.props.get(name).filter(|p| !p.accessor()).map(|p| p.value());
+        let held = held.as_ref().and_then(|v| v.as_obj()?.try_borrow().ok());
+        held.is_some_and(|b| matches!(b.call, Callable::Native(g) if g as usize == f as usize))
+    };
+    if !plain(&b) || !plain(&top) || b.props.get(&key).is_some() || !native(&b, "next", map_set_iter_next) || !native(&top, &key, super::return_this) {
+        return None;
+    }
+    let proof = Unchanged::of(&[proto, above])?;
+    let mut all = i.lang.quick.cursors.borrow_mut();
+    all.retain(|p| p.flags.iter().all(|f| f.load(Relaxed) == 1));
+    all.push(proof);
+    Some(())
+}
+
+/// The array `v` with no other property than its elements and `length`, that all methods see as the
+/// language made it.
+#[inline]
+fn usual_array<'a>(i: &Interp, v: &'a Value) -> Option<Ref<'a, Object>> {
+    let Value::Obj(o) = v else { return None };
+    let b = o.try_borrow().ok()?;
+    let usual = matches!(b.exotic, Exotic::Array)
+        && b.ic_plain.get()
+        && b.props.only_length()
+        && b.proto.as_ref().is_some_and(|p| Gc::ptr_eq(p, &i.array_proto));
+    (usual && arrays_usual(i, o)).then_some(b)
+}
+
+fn arrays_usual(i: &Interp, o: &Gc) -> bool {
+    if i.lang.quick.arrays.borrow().as_ref().is_some_and(|p| p.holds(&i.array_proto)) {
+        return true;
+    }
+    arrays_proof(i, o).is_some()
+}
+
+#[cold]
+fn arrays_proof(i: &Interp, o: &Gc) -> Option<()> {
+    if !makes_arrays(i, o) {
+        return None;
+    }
+    let spread = super::well_known_key(i, "isConcatSpreadable")?;
+    let b = i.array_proto.try_borrow().ok()?;
+    let above = b.proto.as_ref()?;
+    let ctor = b.props.get("constructor")?.value();
+    let plain = |b: &Object| b.ic_plain.get() && b.props.get(&spread).is_none();
+    let top = above.try_borrow().ok()?;
+    if !plain(&b) || !plain(&top) || top.proto.is_some() {
+        return None;
+    }
+    let proof = Unchanged::of(&[&i.array_proto, above, ctor.as_obj()?])?;
+    *i.lang.quick.arrays.borrow_mut() = Some(proof);
+    Some(())
+}
+
+/// The elements of a [`usual_array`] without holes.
+#[inline]
+fn elements(b: &Object) -> Option<&[PackedValue]> {
+    let Value::Num(len) = b.props.length_property()?.value() else { return None };
+    let all = b.props.packed_elements()?;
+    (all.len() as f64 == len && !all.iter().any(PackedValue::is_hole)).then_some(all)
+}
+
+/// The position the argument `v` names in `len` elements, `none` when it is not given.
+#[inline]
+fn position(v: Option<&Value>, len: usize, none: usize) -> Option<usize> {
+    match v {
+        None | Some(Value::Undefined) => Some(none),
+        Some(Value::Num(n)) => Some(norm_index(*n, len as i64) as usize),
+        _ => None,
+    }
+}
+
+fn slice(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
+    let b = usual_array(i, this)?;
+    let len = b.props.packed_elements()?.len();
+    if !matches!(b.props.length_property()?.value(), Value::Num(n) if n == len as f64) {
+        return None;
+    }
+    let from = position(args.first(), len, 0)?;
+    let to = position(args.get(1), len, len)?.max(from);
+    Object::slice_packed(&b, from, to, i.array_proto.clone()).map(Value::Obj)
+}
+
+fn concat(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
+    let [other] = args else { return None };
+    let (a, b) = (usual_array(i, this)?, usual_array(i, other)?);
+    let (a, b) = (elements(&a)?, elements(&b)?);
+    let mut all = Vec::with_capacity(a.len() + b.len());
+    all.extend(a.iter().map(PackedValue::unpack));
+    all.extend(b.iter().map(PackedValue::unpack));
+    Some(i.make_array(all))
+}
+
+fn join(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
+    let b = usual_array(i, this)?;
+    let between = match args.first() {
+        None | Some(Value::Undefined) => ",",
+        Some(Value::Str(s)) => s.as_str(),
+        _ => return None,
+    };
+    let all = elements(&b)?;
+    let mut out = String::with_capacity(all.len() * (between.len() + 8));
+    for (k, v) in all.iter().enumerate() {
+        if k != 0 {
+            out.push_str(between);
+        }
+        match v.unpack() {
+            Value::Str(s) => out.push_str(s.as_str()),
+            Value::Num(n) => i.push_number(&mut out, n),
+            Value::Bool(b) => out.push_str(if b { "true" } else { "false" }),
+            Value::Undefined | Value::Null => {}
+            _ => return None,
+        }
+        if out.len() > MAX_STR_LEN {
+            return None;
+        }
+    }
+    out.is_ascii().then(|| Value::from_string(out))
+}
+
+fn search(i: &Interp, this: &Value, hit: impl Fn(&Value) -> bool) -> Option<Option<usize>> {
+    let b = usual_array(i, this)?;
+    Some(elements(&b)?.iter().position(|v| hit(&v.unpack())))
+}
+
+fn index_of(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
+    let at = search(i, this, |v| crate::bytecode::shared::lang::strict_equals(v, &args[0]))?;
+    Some(Value::Num(at.map_or(-1.0, |at| at as f64)))
+}
+
+fn includes(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
+    search(i, this, |v| super::same_value_zero(v, &args[0])).map(|at| Value::Bool(at.is_some()))
+}
+
+fn keys(i: &mut Interp, _: &Value, args: &[Value]) -> Option<Value> {
+    let Value::Obj(o) = &args[0] else { return None };
+    let b = i.ordinary(o)?;
+    let names = i.shown_names(&b)?;
+    Some(i.make_array_iter(names.iter().map(|(_, name)| name.clone())))
+}
+
+/// The value of the data property in `slot`.
+fn value_in(b: &Object, slot: u32) -> Option<Value> {
+    b.props.entry_at(slot as usize).filter(|p| !p.accessor()).map(|p| p.value())
+}
+
+fn values(i: &mut Interp, _: &Value, args: &[Value]) -> Option<Value> {
+    let Value::Obj(o) = &args[0] else { return None };
+    let b = i.ordinary(o)?;
+    let all = i.shown_names(&b)?.iter().map(|(slot, _)| value_in(&b, *slot)).collect::<Option<Vec<_>>>()?;
+    Some(i.make_array(all))
+}
+
+fn entries(i: &mut Interp, _: &Value, args: &[Value]) -> Option<Value> {
+    let Value::Obj(o) = &args[0] else { return None };
+    let b = i.ordinary(o)?;
+    let names = i.shown_names(&b)?;
+    let pair = |(slot, name): &(u32, Value)| Some(i.make_array_iter([name.clone(), value_in(&b, *slot)?].into_iter()));
+    let all = names.iter().map(pair).collect::<Option<Vec<_>>>()?;
+    Some(i.make_array(all))
+}
+
+fn fill(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
+    let Value::Obj(o) = this else { return None };
+    let Value::Num(n) = args[0] else { return None };
+    let info = *i.typed_arrays.get(&(Gc::as_ptr(o) as usize))?;
+    let len = i.ta_len(&info)?;
+    if info.kind.is_bigint() || i.buffer_immutable(info.buffer) {
+        return None;
+    }
+    let from = position(args.get(1), len, 0)?;
+    typedarray::fill_elements(i, &info, n, from, len);
+    Some(this.clone())
+}
+
+fn set(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
+    let (Value::Obj(to), Value::Obj(from)) = (this, &args[0]) else { return None };
+    let at = match args.get(1) {
+        None | Some(Value::Undefined) => 0,
+        Some(Value::Num(n)) if *n >= 0.0 && *n <= f64::from(u32::MAX) => *n as usize,
+        _ => return None,
+    };
+    let to = *i.typed_arrays.get(&(Gc::as_ptr(to) as usize))?;
+    let from = *i.typed_arrays.get(&(Gc::as_ptr(from) as usize))?;
+    let (room, count) = (i.ta_len(&to)?, i.ta_len(&from)?);
+    if to.kind != from.kind || at + count > room || i.buffer_immutable(to.buffer) {
+        return None;
+    }
+    i.ta_copy_bytes(&from, 0, &to, at, count);
+    Some(Value::Undefined)
+}
+
+fn subarray(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
+    let Value::Obj(o) = this else { return None };
+    let mut info = *i.typed_arrays.get(&(Gc::as_ptr(o) as usize))?;
+    let proto = {
+        let b = o.try_borrow().ok()?;
+        if !b.props.is_blank() {
+            return None;
+        }
+        b.proto.clone()?
+    };
+    let len = i.ta_len(&info)?;
+    if info.track || !views_usual(i, &proto, info.kind) {
+        return None;
+    }
+    let from = position(args.first(), len, 0)?;
+    let to = position(args.get(1), len, len)?.max(from);
+    let buffer = i.ta_buffer.get(&(Gc::as_ptr(o) as usize))?.clone();
+    info.offset += from * info.kind.elsize();
+    info.len = to - from;
+    Some(Value::Obj(typedarray::make_view(i, Some(proto), info, buffer)))
+}
+
+fn views_usual(i: &Interp, proto: &Gc, kind: crate::value::TaKind) -> bool {
+    if i.lang.quick.views.borrow().iter().any(|p| p.holds(proto)) {
+        return true;
+    }
+    views_proof(i, proto, kind).is_some()
+}
+
+#[cold]
+fn views_proof(i: &Interp, proto: &Gc, kind: crate::value::TaKind) -> Option<()> {
+    if !i.extra_protos.get(kind.name()).is_some_and(|p| Gc::ptr_eq(p, proto)) {
+        return None;
+    }
+    let native = |f: &Value, is: usize| {
+        f.as_obj().and_then(|f| f.try_borrow().ok()).is_some_and(|b| matches!(b.call, Callable::Native(f) if f as usize == is))
+    };
+    let b = proto.try_borrow().ok()?;
+    let above = b.proto.as_ref()?;
+    let ctor = b.props.get("constructor").filter(|p| !p.accessor())?.value();
+    let ctor = ctor.as_obj()?;
+    let c = ctor.try_borrow().ok()?;
+    let maker = c.proto.as_ref()?;
+    let species = super::well_known_key(i, "species")?;
+    let made_here = matches!(c.call, Callable::Native(f) if typedarray::constructor_kind(f) == Some(kind))
+        && c.ic_plain.get()
+        && c.props.get(&species).is_none()
+        && c.props.get("prototype").is_some_and(|p| matches!(p.value(), Value::Obj(p) if Gc::ptr_eq(&p, proto)));
+    let given = maker.try_borrow().ok()?.props.get(&species).and_then(|p| p.getter().cloned())?;
+    if !made_here || !native(&given, super::nf_species_getter as NativeFn as usize) {
+        return None;
+    }
+    let buffer = above.try_borrow().ok()?.props.get("buffer").and_then(|p| p.getter().cloned())?;
+    if b.props.get("buffer").is_some() || !native(&buffer, super::ta_buffer_get as NativeFn as usize) {
+        return None;
+    }
+    let proof = Unchanged::of(&[proto, above, ctor, maker])?;
+    let mut all = i.lang.quick.views.borrow_mut();
+    all.retain(|p| p.flags.iter().all(|f| f.load(Relaxed) == 1));
+    all.push(proof);
+    Some(())
+}

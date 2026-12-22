@@ -52,7 +52,11 @@ pub(super) fn bind_site(i: &Interp, callee: &Value, caller: &lumen_vm::bytecode:
     if simple {
         w |= SITE_FAST | (chunk.n_params as u64) << SITE_PARAMS_SHIFT | (chunk.n_slots as u64) << SITE_SLOTS_SHIFT;
     }
-    let plain_call = caller.data.call_site(pc).is_some_and(|p| !matches!(caller.data.chunk().ops[p], crate::bytecode::Op::New(_)));
+    let plain_call = match caller.data.call_site(pc) {
+        Some(p) => !matches!(caller.data.chunk().ops[p], crate::bytecode::Op::New(_)),
+        // Reading a field calls its getter.
+        None => caller.insn(pc).and_then(|i| i.op()) == Some(lumen_vm::bytecode::Op::GetField),
+    };
     if !plain_call {
         w |= SITE_NEW;
     }

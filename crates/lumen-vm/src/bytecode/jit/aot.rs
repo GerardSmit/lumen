@@ -136,6 +136,7 @@ pub(super) fn hints<'a, L: Lang>(lang: &L, p: &Proto<L>, regs: &'a [L::Value]) -
         aot: true,
         slots: Vec::new(),
         host: std::ptr::null(),
+        only: std::ptr::null(),
     }
 }
 
@@ -406,6 +407,8 @@ pub fn load<L: Lang>(lang: &mut L, protos: &[Rc<Proto<L>>], bytes: &[u8], meta: 
                 read_guards: u.read_guards,
                 fact_exits: Vec::new(),
                 untaken: Vec::new(),
+                only: false,
+                steady: Vec::new(),
                 skips_told: Default::default(),
                 idle: Vec::new(),
                 inner: Vec::new(),

@@ -967,7 +967,7 @@ impl Context {
 
     /// `v + by` in the kind of number `v` is, overflowing as addition does. Other values become numbers first.
     pub(super) fn increment(&self, v: &Value, by: i32) -> Res<Value> {
-        let by = i64::from(by);
+        let (by, step) = (i64::from(by), crate::ir::float_step(by));
         #[cfg(feature = "aot-bigint")]
         if let Some(big) = self.big_value(v) {
             return self.big_op(ADD, &big, &lumen_common::bigint::BigInt::from_i64(by));
@@ -975,9 +975,9 @@ impl Context {
         match self.plain_number(v) {
             Some(Nv::Int(i)) => self.int_op(ADD, i, by, false),
             Some(Nv::Int32(i)) => self.int_op(ADD, i64::from(i), by, true),
-            Some(Nv::Float(f)) => Ok(Value::num(f + by as f64)),
-            Some(Nv::Float32(f)) => Ok(Value::plain(Word::float32(f + by as f32))),
-            None => Ok(Value::num(self.to_num(v)? + by as f64)),
+            Some(Nv::Float(f)) => Ok(Value::num(f + step)),
+            Some(Nv::Float32(f)) => Ok(Value::plain(Word::float32(f + step as f32))),
+            None => Ok(Value::num(self.to_num(v)? + step)),
         }
     }
 

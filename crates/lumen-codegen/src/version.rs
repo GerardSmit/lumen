@@ -36,8 +36,9 @@
 //!
 //! Blocks that run in some iterations only, by a condition that varies, form regions: blocks that
 //! all run when one of them does. What is folded there is no reason to stay out of the fast copy.
-//! The dispatcher computes whether all of a region's conditions hold, in one flag, which the fast
-//! copy tests where it enters the region: it goes on in the original loop when they do not.
+//! The dispatcher finds whether all of a region's conditions hold, one after the other, and gives
+//! one flag, which the fast copy tests where it enters the region: it goes on in the original loop
+//! when they do not.
 //!
 //! A loop that may be left for good at the start of any iteration ([`BlockData::leaves`]) and has
 //! no cut block to go on from needs no original: when a check fails, the dispatcher goes to a copy
@@ -91,6 +92,22 @@ const MAX_BETWEEN: usize = 32;
 
 /// Version at most this many loops per function.
 const MAX_LOOPS: usize = 16;
+
+/// Copies stop once the function has grown to this many times its instructions (outside rarely
+/// executed blocks) before the first round, plus [`GROWTH_SLACK`]: a loop copied around copies of
+/// the loops inside it doubles them again, so nests grow with the power of their depth.
+const GROWTH: usize = 5;
+const GROWTH_SLACK: usize = 2000;
+
+/// The instructions of the blocks in the layout.
+pub(crate) fn live_insts(func: &Function) -> usize {
+    func.layout.iter().map(|b| func.blocks[b.index()].insts.len()).sum()
+}
+
+/// What [`version_loops_cached`] lets a function of `insts` instructions grow to.
+pub(crate) fn growth_limit(insts: usize) -> usize {
+    insts * GROWTH / 2 + GROWTH_SLACK
+}
 
 struct Plan {
     /// The fast copy's blocks (reachable once the folds apply, not cut), in loop order.
@@ -422,7 +439,7 @@ fn regions(
 
 /// Conditions that decide branches, with the successor slot they choose: 0 when not zero, 1 when
 /// zero.
-type Way = Vec<(Value, usize)>;
+pub(crate) type Way = Vec<(Value, usize)>;
 
 /// Whether some condition chooses differently in `a` and `b`.
 fn apart(a: &Way, b: &Way) -> bool {
@@ -455,7 +472,8 @@ fn learn(func: &Function, known: &dyn Fn(Value) -> bool, cond: Value, slot: usiz
 
 /// Version the innermost loops worth it; whether the function changed.
 pub fn version_loops(func: &mut Function) -> bool {
-    version_loops_cached(func, &mut None, &mut Vec::new())
+    let limit = growth_limit(live_insts(func));
+    version_loops_cached(func, &mut None, &mut Vec::new(), limit)
 }
 
 /// A fast copy and the way past it: from anywhere on the way into the loop at `header`, control
@@ -470,8 +488,8 @@ pub(crate) struct Fast {
 
 /// [`version_loops`] over `cfg_slot` when present (it must describe `func`); afterwards it
 /// describes `func` or is `None`. The copies made are added to `copies`; the loops `copies` were
-/// made of already are left alone.
-pub(crate) fn version_loops_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>, copies: &mut Vec<Fast>) -> bool {
+/// made of already are left alone. No copy takes the function past `limit` instructions.
+pub(crate) fn version_loops_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>, copies: &mut Vec<Fast>, limit: usize) -> bool {
     if func.layout.is_empty() {
         return false;
     }
@@ -493,6 +511,7 @@ pub(crate) fn version_loops_cached(func: &mut Function, cfg_slot: &mut Option<Cf
         // The loops of a round share no block, so what is planned for one stays right whatever is
         // done to the others.
         let mut plans: Vec<(&Loop, Plan)> = Vec::new();
+        let mut grown = live_insts(func);
         let places = std::cell::OnceCell::new();
         for lp in loops {
             let h = lp.header;
@@ -514,7 +533,7 @@ pub(crate) fn version_loops_cached(func: &mut Function, cfg_slot: &mut Option<Cf
                 .filter(|b| !cold[b.index()])
                 .map(|b| func.blocks[b.index()].insts.len())
                 .sum();
-            if size > MAX_LOOP_INSTS {
+            if size > MAX_LOOP_INSTS || grown + size > limit {
                 continue;
             }
             let Some(plan) = plan(func, &cfg, lp, &cold, places.get_or_init(|| Places::of(func))) else {
@@ -524,6 +543,7 @@ pub(crate) fn version_loops_cached(func: &mut Function, cfg_slot: &mut Option<Cf
                 done[h.index()] = true;
                 continue;
             };
+            grown += size;
             plans.push((lp, plan));
         }
         if plans.is_empty() {
@@ -1506,11 +1526,11 @@ fn is_flag(func: &Function, v: Value, deep: usize) -> bool {
 }
 
 /// Whether the first conditions of a way hold, by whether those before the last one of them do.
-type Taken = FastMap<(Option<Value>, Value, usize), Value>;
+pub(crate) type Taken = FastMap<(Option<Value>, Value, usize), Value>;
 
 /// Whether the conditions of `way`, which has some, all choose its way, computed at the end of `b`
 /// from what `at` gives for them. `made` has what was computed so far, in blocks that dominate `b`.
-fn taken(func: &mut Function, b: Block, way: &Way, made: &mut Taken, at: impl Fn(Value) -> Value) -> Value {
+pub(crate) fn taken(func: &mut Function, b: Block, way: &Way, made: &mut Taken, at: impl Fn(Value) -> Value) -> Value {
     let mut all: Option<Value> = None;
     for &(v, s) in way {
         let key = (all, v, s);
@@ -1534,6 +1554,111 @@ fn taken(func: &mut Function, b: Block, way: &Way, made: &mut Taken, at: impl Fn
         all = Some(on);
     }
     all.expect("a way has a condition")
+}
+
+/// Blocks of the dispatcher that run under the conditions of a region: each condition is a branch
+/// of its own, so that a loop around tells those that never change from the others. They end in a
+/// block that takes whether each condition held, and what the blocks computed: zero where they were
+/// not reached.
+struct Nest {
+    /// The region's last block with a condition that holds here, and the invariant branches taken.
+    key: (Option<Block>, Way),
+    base: Block,
+    /// Decides in `base` whether any of it runs, when something does.
+    reached: Option<Value>,
+    first: Block,
+    /// Whether each condition held when nothing ran.
+    outside: Option<Value>,
+    conditions: Vec<Block>,
+    /// Where a condition does not hold: how many did, and how much was computed by then.
+    exits: Vec<(Block, usize, usize)>,
+    /// Values of the loop, with those of this region for them.
+    defined: Vec<(Value, Value)>,
+    made: Taken,
+}
+
+impl Nest {
+    fn open(
+        func: &mut Function, cur: &mut Block, key: (Option<Block>, Way), oks: &FastMap<Block, Value>, made: &mut Taken, at: impl Fn(Value) -> Value,
+    ) -> Nest {
+        let base = *cur;
+        let outside = key.0.map(|d| oks[&d]);
+        let on = (!key.1.is_empty()).then(|| taken(func, base, &key.1, made, at));
+        let reached = match (outside, on) {
+            (Some(ok), Some(on)) => Some(put(func, base, InstData::Binary { op: BinaryOp::Band, args: [ok, on] })),
+            (ok, on) => ok.or(on),
+        };
+        let first = func.create_block();
+        *cur = first;
+        Nest { key, base, reached, first, outside, conditions: vec![], exits: vec![], defined: vec![], made: made.clone() }
+    }
+
+    fn defines(&self, v: Value) -> bool {
+        self.defined.iter().any(|d| d.1 == v)
+    }
+
+    /// Go on in a new block only when `cond` chooses `slot`, which is what `b` folds.
+    fn require(&mut self, func: &mut Function, cur: &mut Block, b: Block, cond: Value, slot: usize) -> Block {
+        let next = func.create_block();
+        let out = func.create_block();
+        func.blocks[out.index()].cold = true;
+        self.exits.push((out, self.conditions.len(), self.defined.len()));
+        self.conditions.push(b);
+        self.key.0 = Some(b);
+        let to = |block| BlockCall { block, args: vec![] };
+        let (then, else_) = if slot == 0 { (to(next), to(out)) } else { (to(out), to(next)) };
+        let br = func.make_inst(InstData::Brif { cond, then, else_ });
+        func.blocks[cur.index()].insts.push(br);
+        *cur = next;
+        out
+    }
+
+    /// Go on in the block returned whatever was reached.
+    fn close(self, func: &mut Function, cur: Block, pmap: &mut FastMap<Value, Value>, oks: &mut FastMap<Block, Value>, made: &mut Taken) -> Block {
+        *made = self.made;
+        let merge = func.create_block();
+        let int = |func: &mut Function, imm| put(func, self.base, InstData::Iconst { ty: Type::I32, imm });
+        let (no, yes) = (int(func, 0), int(func, 1));
+        let zeros: Vec<Value> = self
+            .defined
+            .iter()
+            .map(|&(_, v)| {
+                let zero = zero_data(func.value_type(v));
+                put(func, self.base, zero)
+            })
+            .collect();
+        let n = self.conditions.len();
+        let given = |held: usize, computed: usize| -> Vec<Value> {
+            let flags = (0..n).map(|k| if k < held { yes } else { no });
+            flags.chain((0..zeros.len()).map(|k| if k < computed { self.defined[k].1 } else { zeros[k] })).collect()
+        };
+        let jump = |func: &mut Function, from: Block, args: Vec<Value>| {
+            let j = func.make_inst(InstData::Jump { dest: BlockCall { block: merge, args } });
+            func.blocks[from.index()].insts.push(j);
+        };
+        jump(func, cur, given(n, zeros.len()));
+        for &(out, held, computed) in &self.exits {
+            jump(func, out, given(held, computed));
+        }
+        let first = BlockCall { block: self.first, args: vec![] };
+        let enter = func.make_inst(match self.reached {
+            Some(cond) => {
+                let outside = std::iter::repeat_n(self.outside.unwrap_or(yes), n).chain(zeros.iter().copied()).collect();
+                InstData::Brif { cond, then: first, else_: BlockCall { block: merge, args: outside } }
+            }
+            None => InstData::Jump { dest: first },
+        });
+        func.blocks[self.base.index()].insts.push(enter);
+        for &b in &self.conditions {
+            oks.insert(b, func.append_block_param(merge, Type::I32));
+        }
+        for &(o, v) in &self.defined {
+            let ty = func.value_type(v);
+            let p = func.append_block_param(merge, ty);
+            pmap.insert(o, p);
+        }
+        merge
+    }
 }
 
 /// Blocks looked at for the calls of [`early_calls`], at most.
@@ -1625,6 +1750,8 @@ fn apply(
             let t = func.create_block();
             func.blocks[t.index()].cold = func.blocks[b.index()].cold;
             func.blocks[t.index()].leaves = func.blocks[b.index()].leaves;
+            func.blocks[t.index()].few_trips = func.blocks[b.index()].few_trips;
+            func.blocks[t.index()].trips = func.blocks[b.index()].trips;
             (b, t)
         })
         .collect();
@@ -1669,16 +1796,29 @@ fn apply(
     let mut chain = vec![ph];
     let mut past = vec![fail];
     let inst_block = inst_blocks(func);
-    // Whether the conditions of a region up to a block hold, and what is zero when some do not.
+    // Whether the conditions of a region up to a block hold, and what may be zero.
     let mut oks: FastMap<Block, Value> = FastMap::default();
     let mut unsure: Vec<bool> = vec![false; func.values.len()];
     let mut made: Taken = FastMap::default();
+    let mut nest: Option<Nest> = None;
     for &b in &plan.order {
-        let under = plan.under[b.index()].map(|d| oks[&d]);
         let insts = func.blocks[b.index()].insts.clone();
+        let copied = |i: &&Inst| plan.hoist[i.index()] || plan.replay[i.index()];
+        let kept = plan.fold[b.index()].or(plan.guard[b.index()]);
+        if kept.is_none() && !insts.iter().any(|i| copied(&i)) && !func.blocks[b.index()].params.iter().any(|p| plan.pick.contains_key(p)) {
+            continue;
+        }
+        let arm = &plan.when[b.index()];
+        let key = (plan.under[b.index()], arm.clone());
+        if nest.as_ref().is_some_and(|n| n.key != key) {
+            let done = nest.take().expect("a region that is open");
+            cur = done.close(func, cur, &mut pmap, &mut oks, &mut made);
+            chain.push(cur);
+        }
         for p in func.blocks[b.index()].params.clone() {
             let Some(from) = plan.pick.get(&p) else { continue };
             let mut chosen: Option<Value> = None;
+            let mut new = false;
             for (way, a) in from {
                 let a = get(&pmap, &plan.rep, *a);
                 chosen = Some(match chosen {
@@ -1686,20 +1826,25 @@ fn apply(
                     Some(other) if other == a => a,
                     Some(other) => {
                         let on = taken(func, cur, way, &mut made, |v| get(&pmap, &plan.rep, v));
+                        new = true;
                         put(func, cur, InstData::Select { cond: on, if_true: a, if_false: other })
                     }
                 });
             }
-            pmap.insert(p, chosen.expect("a parameter has a way in"));
+            let chosen = chosen.expect("a parameter has a way in");
+            pmap.insert(p, chosen);
             unsure[p.index()] = from.iter().any(|(_, a)| unsure[a.index()]);
+            if let Some(nest) = nest.as_mut().filter(|n| new || n.defines(chosen)) {
+                nest.defined.push((p, chosen));
+                unsure[p.index()] = true;
+            }
         }
         // A block some unfolded invariant branch decides has its loads run only when the
         // branch goes its way, and one in a region when what was folded there so far holds (they
         // may fault otherwise); what they define is zero if not.
-        let arm = &plan.when[b.index()];
         let mut guarded = false;
-        if !arm.is_empty() || under.is_some() {
-            for &i in insts.iter().filter(|i| plan.hoist[i.index()] || plan.replay[i.index()]) {
+        if !arm.is_empty() || key.0.is_some() {
+            for &i in insts.iter().filter(copied) {
                 let mut off = false;
                 func.inst(i).for_each_arg(|a| {
                     let a = func.resolve(a);
@@ -1714,74 +1859,47 @@ fn apply(
                 }
             }
         }
-        let before = cur;
-        let mut defined: Vec<Value> = Vec::new();
-        if guarded {
-            cur = func.create_block();
+        let soft = kept.is_some() && plan.soft[b.index()];
+        if (guarded || soft) && nest.is_none() {
+            let open = Nest::open(func, &mut cur, key, &oks, &mut made, |v| get(&pmap, &plan.rep, v));
             chain.push(cur);
+            nest = Some(open);
         }
-        for &i in &insts {
-            if !plan.hoist[i.index()] && !plan.replay[i.index()] {
-                continue;
-            }
+        for &i in insts.iter().filter(copied) {
             let mut data = func.inst(i).clone();
-            // What needs none of the arm's loads holds on both ways: it is not zero on the other.
-            let mut free = guarded && data.is_pure();
-            data.for_each_arg(|a| free &= !defined.contains(&func.resolve(a)));
             data.map_args(|a| get(&pmap, &plan.rep, func.resolve(a)));
+            // What needs nothing of a region holds outside of it as well: it is not zero there.
+            let within = nest.as_ref().is_some_and(|n| {
+                let mut of = match data {
+                    InstData::Load { .. } => !func.mem_flags(i).notrap || unsure[func.results(i)[0].index()],
+                    _ => !data.is_pure(),
+                };
+                data.for_each_arg(|a| of |= n.defines(a));
+                of
+            });
             let ni = func.make_inst(data);
             func.copy_inst_meta(i, ni);
-            let at = if free { before } else { cur };
+            let at = nest.as_ref().filter(|_| !within).map_or(cur, |n| n.base);
             func.blocks[at.index()].insts.push(ni);
             let (old, new) = (func.results(i).to_vec(), func.results(ni).to_vec());
             for (o, nw) in old.into_iter().zip(new) {
                 pmap.insert(o, nw);
-                if !free {
-                    defined.push(o);
+                if let Some(nest) = nest.as_mut().filter(|_| within) {
+                    nest.defined.push((o, nw));
                 }
             }
         }
-        if guarded {
-            let merge = func.create_block();
-            chain.push(merge);
-            let reached = match (under, arm.is_empty()) {
-                (Some(ok), true) => ok,
-                (None, _) => taken(func, before, arm, &mut made, |v| get(&pmap, &plan.rep, v)),
-                (Some(ok), false) => {
-                    let on = taken(func, before, arm, &mut made, |v| get(&pmap, &plan.rep, v));
-                    put(func, before, InstData::Binary { op: BinaryOp::Band, args: [ok, on] })
-                }
-            };
-            let zeros = defined
-                .iter()
-                .map(|&o| {
-                    let zero = zero_data(func.value_type(o));
-                    put(func, before, zero)
-                })
-                .collect();
-            let out: Vec<Value> = defined.iter().map(|o| pmap[o]).collect();
-            for &o in &defined {
-                let ty = func.value_type(o);
-                let p = func.append_block_param(merge, ty);
-                pmap.insert(o, p);
-            }
-            let br = func.make_inst(InstData::Brif {
-                cond: reached,
-                then: BlockCall { block: cur, args: vec![] },
-                else_: BlockCall { block: merge, args: zeros },
-            });
-            func.blocks[before.index()].insts.push(br);
-            let j = func.make_inst(InstData::Jump { dest: BlockCall { block: merge, args: out } });
-            func.blocks[cur.index()].insts.push(j);
-            cur = merge;
-        }
-        if let Some(slot) = plan.fold[b.index()].or(plan.guard[b.index()]) {
+        if let Some(slot) = kept {
             let cond = brif_cond(func, b);
             let mut c = get(&pmap, &plan.rep, cond);
             let mut slot = slot;
-            let when = &plan.when[b.index()];
-            let soft = plan.soft[b.index()];
-            if !when.is_empty() || under.is_some() || soft {
+            if let Some(nest) = nest.as_mut().filter(|_| soft) {
+                past.push(nest.require(func, &mut cur, b, c, slot));
+                chain.push(cur);
+                continue;
+            }
+            let (under, when) = (plan.under[b.index()].filter(|_| nest.is_none()), &plan.when[b.index()]);
+            if nest.is_none() && (!when.is_empty() || under.is_some()) {
                 // Required only when the fast copy reaches the block: `!reached | holds`.
                 let push = |func: &mut Function, data: InstData| {
                     let i = func.make_inst(data);
@@ -1800,15 +1918,8 @@ fn apply(
                     let away = is(func, on, 1);
                     ok = push(func, InstData::Binary { op: BinaryOp::Bor, args: [ok, away] });
                 }
-                if soft {
-                    if let Some(so_far) = under {
-                        ok = push(func, InstData::Binary { op: BinaryOp::Band, args: [ok, so_far] });
-                    }
-                    oks.insert(b, ok);
-                    continue;
-                }
-                if let Some(so_far) = under {
-                    let away = is(func, so_far, 1);
+                if let Some(d) = under {
+                    let away = is(func, oks[&d], 1);
                     ok = push(func, InstData::Binary { op: BinaryOp::Bor, args: [ok, away] });
                 }
                 c = ok;
@@ -1843,6 +1954,10 @@ fn apply(
             cur = next;
             chain.push(next);
         }
+    }
+    if let Some(open) = nest {
+        cur = open.close(func, cur, &mut pmap, &mut oks, &mut made);
+        chain.push(cur);
     }
     let longer = |func: &mut Function, last: Value, b: Block, most: i64| {
         let int = |func: &mut Function, imm: i64| put(func, b, InstData::Iconst { ty: Type::I32, imm });

@@ -3,10 +3,14 @@
 //! not produce results. As for reads, the index is the *last* word, including
 //! any auxiliary word. A single observation against the trend cancels a
 //! cold hint even if the other counter has already saturated.
+//!
+//! The byte above them has how many times in a row it went the same way: which way and how often so
+//! far (four bits), how often the last time before it changed (three), and whether that was another
+//! number than the time before (one).
 
 use std::cell::Cell;
 
-use super::{analyze, ElemClass, ProtoJit, Sample, ViewKinds, FB_ELEM_NAMED, FB_ELEM_PLAIN, FB_ELEM_VIEW, FB_KINDS, FB_NUM, FB_OTHER};
+use super::{analyze, ElemClass, ProtoJit, Sample, ViewKinds, FB_ELEM_NAMED, FB_ELEM_PLAIN, FB_ELEM_TEXT, FB_ELEM_VIEW, FB_KINDS, FB_NUM, FB_OTHER, FB_STEP_ENTRY, FB_STEP_INDEX, FB_STEP_PAIR};
 use crate::bytecode::op::ArithOp;
 use crate::bytecode::op::CmpOp;
 use crate::bytecode::{Insn, Lang, Op, Proto};
@@ -14,7 +18,8 @@ use crate::bytecode::{Insn, Lang, Op, Proto};
 /// A conditional jump with this sample jumped or fell through.
 #[inline(always)]
 pub(in crate::bytecode) fn note_branch(cell: &Cell<Sample>, taken: bool) {
-    let old = cell.get();
+    let old = run_of_branches(cell.get(), taken);
+    cell.set(old);
     let shift = (taken as u32) << 2;
     if old >> shift & 15 != 15 {
         cell.set(old + (1 << shift));
@@ -22,8 +27,27 @@ pub(in crate::bytecode) fn note_branch(cell: &Cell<Sample>, taken: bool) {
         // Both ways taken and this one saturated: halve both, so the counts keep the
         // ratio of the two ways (how many iterations a loop runs per exit). Neither
         // reaches zero, so no edge turns rare.
-        cell.set((old >> 1 & 0x77) + (1 << shift));
+        cell.set((old & 0xff00 | old >> 1 & 0x77) + (1 << shift));
     }
+}
+
+/// The most that is told of how often a branch goes the same way in a row.
+const RUN: Sample = 7;
+
+/// `old` with the times in a row counted on.
+#[inline(always)]
+fn run_of_branches(old: Sample, taken: bool) -> Sample {
+    let run = old >> 8 & RUN;
+    if old >> 11 & 1 == taken as Sample {
+        return if run == RUN { old } else { old + (1 << 8) };
+    }
+    let mut new = old & 0xf0ff | 1 << 8 | (taken as Sample) << 11;
+    // Once is what the way out of a loop is taken.
+    if run > 1 {
+        let same = old >> 12 & RUN == run;
+        new = new & 0x0fff | run << 12 | (!same as Sample) << 15;
+    }
+    new
 }
 
 /// An instruction with this sample produced `v`.
@@ -44,11 +68,24 @@ pub(in crate::bytecode) fn note_elem(cell: &Cell<Sample>, class: ElemClass) {
             let seen = if old & FB_ELEM_VIEW != 0 { old } else { old & ((1 << FB_KINDS) - 1) };
             seen | FB_ELEM_VIEW | ViewKinds::bit(k) << FB_KINDS
         }
+        ElemClass::Text if old & FB_ELEM_VIEW == 0 => old | FB_ELEM_TEXT,
         _ => old | FB_ELEM_PLAIN,
     };
     if new != old {
         cell.set(new);
     }
+}
+
+/// A step of a loop with this sample went on to `position`.
+#[inline(always)]
+pub(in crate::bytecode) fn note_step<L: Lang>(cell: &Cell<Sample>, position: &L::Value) {
+    let (Some(seq), Some(at)) = (L::JIT_SEQUENCE, L::num(position)) else { return };
+    let how = match at {
+        at if at >= 0.0 => FB_STEP_INDEX,
+        at if (seq.pairs)(at) => FB_STEP_PAIR,
+        _ => FB_STEP_ENTRY,
+    };
+    cell.set(cell.get() | how);
 }
 
 /// The key of an element access with this sample is no number.
@@ -95,6 +132,13 @@ impl ProtoJit {
     }
 
     #[inline(always)]
+    pub(in crate::bytecode) fn note_step<L: Lang>(&self, last: usize, position: &L::Value) {
+        if let Some(cell) = self.feedback_cell(last) {
+            note_step::<L>(cell, position);
+        }
+    }
+
+    #[inline(always)]
     pub(in crate::bytecode) fn note_branch(&self, last: usize, taken: bool) {
         if let Some(cell) = self.feedback_cell(last) {
             note_branch(cell, taken);
@@ -106,6 +150,14 @@ impl ProtoJit {
     pub(super) fn branch_counts(&self, pc: usize, insn: Insn) -> (u8, u8) {
         let counts = self.feedback(pc + insn.len as usize - 1);
         (counts as u8 & 15, counts as u8 >> 4)
+    }
+
+    /// How often in a row the conditional jump `insn` at `pc` went the same way before it went the
+    /// other way once, when that was as often the last two times, and not many.
+    pub(super) fn steady_run(&self, pc: usize, insn: Insn) -> Option<u8> {
+        let sample = self.feedback(pc + insn.len as usize - 1);
+        let run = sample >> 12 & RUN;
+        (sample >> 15 == 0 && run != 0 && run != RUN).then_some(run as u8)
     }
 
     /// The share of the runs of the conditional jump `insn` at `pc` that jumped; `None` for
@@ -125,7 +177,7 @@ impl ProtoJit {
     /// No other opcodes interpret their feedback as a branch count.
     pub(super) fn rare_edge(&self, pc: usize, insn: Insn) -> Option<usize> {
         let next = pc + insn.len as usize;
-        let counts = self.feedback(next - 1);
+        let counts = self.feedback(next - 1) & 0xff;
         if !matches!(counts, 0x0f | 0xf0) || !counted(insn) {
             return None;
         }

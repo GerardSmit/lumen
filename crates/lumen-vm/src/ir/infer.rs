@@ -17,6 +17,7 @@ use super::{Arith, Compare, Const, FuncId, Function, Handler, LayoutId, Module, 
 use crate::aot_abi::dynamic::{self as abi, Intrinsic, Rules};
 use crate::bytecode::{ArithOp, CmpOp};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::rc::Rc;
 
 /// Functions with more instructions get no types.
 const MAX_CODE: usize = 100_000;
@@ -254,6 +255,7 @@ pub(crate) fn mentions(m: &Module) -> BTreeSet<Vec<u8>> {
     let mut out = BTreeSet::new();
     for i in m.functions.iter().flat_map(|f| &f.code) {
         match &i.op {
+            Op::Literal { value, .. } => add(value, &mut out),
             Op::Const { value, .. } | Op::SetField { name: value, .. } | Op::GetParent { name: value, .. }
             | Op::NewFilled { fill: value, .. } | Op::Binary { rhs: Operand::Const(value), .. } => add(value, &mut out),
             _ => {}
@@ -294,33 +296,46 @@ enum Test {
     Is { reg: Reg, ty: Type, same: bool },
 }
 
-/// The registers something is known of, in order. Few are, and states are copied at every branch,
-/// so a sorted vector beats a tree.
-#[derive(Clone, Default, PartialEq)]
-struct Regs(Vec<(Reg, Slot)>);
+/// How many registers a [`Regs`] keeps together.
+const ROW: usize = 16;
+
+type Row = [Option<Slot>; ROW];
+
+/// What is known of the registers. States are copied at every branch and compared where paths meet, and
+/// little changes in between, so copies share the rows that are the same.
+#[derive(Clone, Default)]
+struct Regs {
+    rows: Vec<Option<Rc<Row>>>,
+    known: usize,
+}
 
 impl Regs {
-    fn find(&self, r: Reg) -> Result<usize, usize> { self.0.binary_search_by_key(&r, |e| e.0) }
-    fn get(&self, r: &Reg) -> Option<&Slot> { self.find(*r).ok().map(|i| &self.0[i].1) }
+    fn get(&self, r: &Reg) -> Option<&Slot> { self.rows.get(r / ROW)?.as_ref()?[r % ROW].as_ref() }
     fn insert(&mut self, r: Reg, s: Slot) {
-        match self.find(r) {
-            Ok(i) => self.0[i].1 = s,
-            Err(i) => self.0.insert(i, (r, s)),
-        }
+        if self.rows.len() <= r / ROW { self.rows.resize(r / ROW + 1, None); }
+        let row = Rc::make_mut(self.rows[r / ROW].get_or_insert_default());
+        self.known += usize::from(row[r % ROW].replace(s).is_none());
     }
     fn remove(&mut self, r: &Reg) {
-        if let Ok(i) = self.find(*r) { self.0.remove(i); }
+        if self.get(r).is_none() { return; }
+        if let Some(Some(row)) = self.rows.get_mut(r / ROW) {
+            Rc::make_mut(row)[r % ROW] = None;
+            self.known -= 1;
+        }
     }
-    fn len(&self) -> usize { self.0.len() }
+    fn len(&self) -> usize { self.known }
+    /// The registers whose rows differ in the two, with what each has for them.
+    fn unlike<'a>(&'a self, other: &'a Self) -> impl Iterator<Item = (Reg, Option<&'a Slot>, Option<&'a Slot>)> {
+        (0..self.rows.len().max(other.rows.len())).filter_map(move |k| {
+            let row = |x: &'a Self| x.rows.get(k).and_then(|r| r.as_ref());
+            let (a, b) = (row(self), row(other));
+            let same = match (a, b) { (Some(a), Some(b)) => Rc::ptr_eq(a, b), (None, None) => true, _ => false };
+            (!same).then_some((k, a, b))
+        }).flat_map(|(k, a, b)| (0..ROW).map(move |i| (k * ROW + i, a.and_then(|a| a[i].as_ref()), b.and_then(|b| b[i].as_ref()))))
+    }
 }
 
-impl<'a> IntoIterator for &'a Regs {
-    type Item = (&'a Reg, &'a Slot);
-    type IntoIter = std::iter::Map<std::slice::Iter<'a, (Reg, Slot)>, fn(&'a (Reg, Slot)) -> (&'a Reg, &'a Slot)>;
-    fn into_iter(self) -> Self::IntoIter { self.0.iter().map(|(r, s)| (r, s)) }
-}
-
-#[derive(Clone, Default, PartialEq)]
+#[derive(Clone, Default)]
 struct State {
     regs: Regs,
     tests: Vec<(Reg, Test)>,
@@ -345,11 +360,12 @@ impl State {
     /// Keep what both states say. True when this one lost something.
     fn join(&mut self, other: &State, m: &Module, lost: &mut BTreeSet<FuncId>) -> bool {
         let mut changes: Vec<(Reg, Option<Slot>)> = Vec::new();
-        for (r, a) in &self.regs {
-            let joined = other.regs.get(r).and_then(|b| join_slot(m, a, b));
+        for (r, a, b) in self.regs.unlike(&other.regs) {
+            let Some(a) = a else { continue };
+            let joined = b.and_then(|b| join_slot(m, a, b));
             if joined.as_ref() != Some(a) {
                 if let Slot::Func(f) = a { lost.insert(*f); }
-                changes.push((*r, joined));
+                changes.push((r, joined));
             }
         }
         let mut changed = !changes.is_empty();
@@ -359,8 +375,8 @@ impl State {
                 None => { self.regs.remove(&r); }
             }
         }
-        for (r, b) in &other.regs {
-            if let Slot::Func(g) = b { if self.regs.get(r) != Some(b) { lost.insert(*g); } }
+        for (_, a, b) in self.regs.unlike(&other.regs) {
+            if let Some(Slot::Func(g)) = b { if a != b { lost.insert(*g); } }
         }
         let before = self.tests.len();
         self.tests.retain(|t| other.tests.contains(t));
@@ -591,39 +607,50 @@ fn run(m: &Module, isolated: bool) -> Option<Vec<Types>> {
         if !std::mem::replace(&mut queued[id], true) { work.push_back(id); }
     }
     for id in 0..n { if cx.summaries[id].open { enqueue(&mut work, &mut queued, id); } }
-    while let Some(id) = work.pop_front() {
-        queued[id] = false;
-        let s = &cx.summaries[id];
-        if !(s.open || s.called) { continue; }
-        rounds[id] += 1;
-        if rounds[id] > MAX_ROUNDS {
-            if super::logging() { eprintln!("[ir] types across functions: gave up, {} changed too often", m.functions[id].name); }
-            return None;
+    while !work.is_empty() {
+        // The functions of a round see what the rounds before found.
+        let mut round = Vec::with_capacity(work.len());
+        for id in work.drain(..) {
+            queued[id] = false;
+            let s = &cx.summaries[id];
+            if !(s.open || s.called) { continue; }
+            rounds[id] += 1;
+            if rounds[id] > MAX_ROUNDS {
+                if super::logging() { eprintln!("[ir] types across functions: gave up, {} changed too often", m.functions[id].name); }
+                return None;
+            }
+            round.push(id);
         }
-        let Some((types, fx)) = analyze(&cx, id) else {
+        let found = lumen_os::parallel::each(round.iter().copied(), super::MUCH, |&id| m.functions[id].code.len(), |id| analyze(&cx, id));
+        let mut effects = Vec::with_capacity(round.len());
+        for (id, found) in round.into_iter().zip(found) {
+            let Some((types, fx)) = found else {
+                if isolated { continue; }
+                if super::logging() { eprintln!("[ir] types across functions: gave up, {} is too large to follow", m.functions[id].name); }
+                return None;
+            };
+            out[id] = types;
             if isolated { continue; }
-            if super::logging() { eprintln!("[ir] types across functions: gave up, {} is too large to follow", m.functions[id].name); }
-            return None;
-        };
-        out[id] = types;
-        if isolated { continue; }
-        let result = summary_result(&m.functions[id], fx.result);
-        if cx.summaries[id].result != result {
-            cx.summaries[id].result = result;
-            for caller in cx.summaries[id].callers.clone() { enqueue(&mut work, &mut queued, caller); }
+            // What a function saw may change by another one of the same round.
+            for name in &fx.reads { readers.entry(name.clone()).or_default().insert(id); }
+            for (callee, _) in &fx.calls { cx.summaries[*callee].callers.insert(id); }
+            effects.push((id, fx));
         }
-        out[id].result = result.unwrap_or(Type::Any);
-        for name in fx.reads { readers.entry(name).or_default().insert(id); }
-        for (callee, args) in fx.calls {
-            cx.summaries[callee].callers.insert(id);
-            if cx.bind(callee, &args) { enqueue(&mut work, &mut queued, callee); }
-        }
-        for g in fx.escapes { if cx.open(g) { enqueue(&mut work, &mut queued, g); } }
-        for (name, value) in fx.stores {
-            let (changed, opened) = cx.store(&name, value);
-            for g in opened { if cx.open(g) { enqueue(&mut work, &mut queued, g); } }
-            if changed {
-                for r in readers.get(&name).cloned().unwrap_or_default() { enqueue(&mut work, &mut queued, r); }
+        for (id, fx) in effects {
+            let result = summary_result(&m.functions[id], fx.result);
+            if cx.summaries[id].result != result {
+                cx.summaries[id].result = result;
+                for caller in cx.summaries[id].callers.clone() { enqueue(&mut work, &mut queued, caller); }
+            }
+            out[id].result = result.unwrap_or(Type::Any);
+            for (callee, args) in fx.calls { if cx.bind(callee, &args) { enqueue(&mut work, &mut queued, callee); } }
+            for g in fx.escapes { if cx.open(g) { enqueue(&mut work, &mut queued, g); } }
+            for (name, value) in fx.stores {
+                let (changed, opened) = cx.store(&name, value);
+                for g in opened { if cx.open(g) { enqueue(&mut work, &mut queued, g); } }
+                if changed {
+                    for r in readers.get(&name).cloned().unwrap_or_default() { enqueue(&mut work, &mut queued, r); }
+                }
             }
         }
     }
@@ -746,7 +773,7 @@ impl Fun<'_> {
         let mut pc = start;
         loop {
             let i = &f.code[pc];
-            let cost = st.regs.len() as u64 + 8;
+            let cost = st.regs.len().div_ceil(ROW) as u64 + 8;
             if self.budget < cost { return None; }
             self.budget -= cost;
             if self.replay {

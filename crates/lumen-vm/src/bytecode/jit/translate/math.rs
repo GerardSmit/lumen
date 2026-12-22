@@ -40,9 +40,8 @@ pub(in crate::bytecode::jit) fn math_inline<A, B>(fb: &mut FunctionBuilder<'_>, 
             fb.select(first, x, y)
         }
         MathOp::WrapMul if fb.func.value_type(x) == Type::F64 => {
-            let (x, y) = (emit::wrapping_i32(fb, x), emit::wrapping_i32(fb, y));
-            let z = fb.binary(BinaryOp::Imul, x, y);
-            fb.convert(ConvOp::FromSint, Type::F64, z)
+            let (x, y) = (emit::to_int32(fb, x), emit::to_int32(fb, y));
+            emit::wrapping_mul(fb, x, y)
         }
         MathOp::WrapMul | MathOp::Call(_) | MathOp::Call2(_) => return None,
     })

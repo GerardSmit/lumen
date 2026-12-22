@@ -405,7 +405,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 let (w0, w1) = self.bool_words(b);
                 self.fb.jump(commit, &[w0, w1]);
             } else {
-                if handle && self.borrow_def != Some(a) {
+                if handle && !self.own_word && self.borrow_def != Some(a) {
                     let ptr = if PTR == Type::I64 { pay } else { self.fb.convert(ConvOp::Wrap, PTR, pay) };
                     self.rc_inc_ptr(ptr);
                 }
@@ -786,7 +786,7 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// The number word `w` read for `R(a)`: into its variable when the read is typed (then to
     /// the typed read's end), else stored boxed; continues at `join`.
-    fn num_word_to(&mut self, a: usize, w: V, join: Block, commit: Block) -> Result<(), String> {
+    pub(super) fn num_word_to(&mut self, a: usize, w: V, join: Block, commit: Block) -> Result<(), String> {
         if let Some((r, done)) = self.typed {
             if r == a {
                 let x = self.fb.convert(ConvOp::Bitcast, Type::F64, w);
@@ -920,6 +920,9 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// `GetIndex a, b, c` through the language's element emitter: a number element converted
     /// here, anything else through the encoding's `unpack`.
     pub(super) fn get_index_elem(&mut self, pc: usize, insn: &Insn) -> Result<(), String> {
+        if self.text_index(pc, insn)? {
+            return Ok(());
+        }
         let es = L::JIT_ELEM.ok_or("no elem spec")?;
         let (a, b, c) = (insn.a(), insn.b(), insn.c());
         self.boxed(a)?;
@@ -1006,7 +1009,23 @@ impl<L: Lang> Tr<'_, '_, L> {
         let (a, b) = (insn.a(), insn.b());
         let cells = self.p.ic(insn.ic()) as *const std::cell::Cell<L::Ic>;
         self.boxed(a)?;
+        if self.computed_get(pc, insn)? {
+            return Ok(());
+        }
         let slow = self.fb.create_block();
+        let host = self.host.filter(|_| !self.aot);
+        // SAFETY: the language outlives the building of a unit for it.
+        let kind = host.zip(L::JIT_KIND_FIELD).and_then(|(host, find)| find(unsafe { &*(host as *const L) }, self.p, insn.k(), cells));
+        if let Some((tag, steady)) = kind {
+            let t = self.tag(b);
+            let is = self.is_tag(t, tag);
+            self.guard_or(is, slow);
+            steady.guard(&mut self.fb, slow);
+            self.pins.push(steady.pin);
+            let w = self.i64c(steady.word as i64);
+            let join = self.fb.create_block();
+            return self.finish_word(pc, insn, a, w, fs.words, slow, join);
+        }
         let obj = self.slot_addr(b);
         let Some(w) = (fs.get)(&mut self.fb, cells, obj, slow) else {
             self.fb.jump(slow, &[]);
@@ -1169,7 +1188,7 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// The word (encoding `words`) of `R(r)` without taking a reference: a number, nil, a
     /// boolean or an inline counted handle; anything else to `miss`.
-    fn word_borrowed(&mut self, words: PackFns, r: usize, miss: Block) -> V {
+    pub(super) fn word_borrowed(&mut self, words: PackFns, r: usize, miss: Block) -> V {
         let lay = words.layout;
         let bt = <L::Value as VmValue>::BOOL_TAG;
         match (self.var(r), self.kind(r)) {
@@ -1276,6 +1295,9 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.jump(join, &[]);
 
         self.fb.switch_to_block(slow);
+        if !self.aot && self.p.jit.elem_grew(pc + insn.len as usize - 1) {
+            self.append_elem(insn, join);
+        }
         self.fb.mark_cold();
         self.generic(pc, insn)?;
         if !self.fb.is_filled() {

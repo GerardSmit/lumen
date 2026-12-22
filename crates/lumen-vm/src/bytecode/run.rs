@@ -505,11 +505,8 @@ pub(super) unsafe fn builtin<L: Lang>(
     let _ = (p, last);
     let math = if L::MATH { lang.math_call(&*w, args) } else { None };
     #[cfg(feature = "jit")]
-    if L::EACH && math.is_none() && jit_feedback(lang) && !p.jit.calls::<L>(last, &*w) {
-        let each = lang.each_call(&*w).map(jit::NativeUse::Each);
-        if let Some(what) = each.or_else(|| lang.word_call(&*w).map(jit::NativeUse::Word)) {
-            p.jit.note_native::<L>(last, what, &*w);
-        }
+    if L::EACH && math.is_none() && jit_feedback(lang) {
+        p.jit.note_use::<L>(last, lang, &*w);
     }
     let v = if let Some(m) = math {
         let Some(v) = args.get(m.at as usize..).and_then(|a| m.f.eval::<L>(a)) else { return false };
@@ -1440,6 +1437,10 @@ fn dispatch_loop<L: Lang>(
                     Op::JumpIfGe => cmp_jump!(CmpOp::Ge),
                     Op::IterNext => {
                         tri!(step::iter_next(lang, th, &mut regs, a_of(w), b_of(w), c_of(w), at!()));
+                        #[cfg(feature = "jit")]
+                        if L::JIT_SEQUENCE.is_some() {
+                            (*proto!()).jit.note_step::<L>(pc!() - 1, &*regs.add(b_of(w) + 1));
+                        }
                     }
                     Op::JumpIfNil => {
                         let aux = *ip;

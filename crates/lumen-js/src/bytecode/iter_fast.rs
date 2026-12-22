@@ -150,7 +150,15 @@ pub(crate) fn no_return_proof(i: &Interp) -> Option<Vec<Gc>> {
     if !i.array_iter_return_absent() {
         return None;
     }
-    let mut chain = vec![i.extra_protos.get("%ArrayIteratorPrototype%")?.clone()];
+    let mut chain = Vec::new();
+    for key in ["%MapIteratorPrototype%", "%SetIteratorPrototype%"] {
+        let p = i.extra_protos.get(key)?.clone();
+        if !coll_return_absent(i, &p) {
+            return None;
+        }
+        chain.push(p);
+    }
+    chain.push(i.extra_protos.get("%ArrayIteratorPrototype%")?.clone());
     loop {
         let next = chain.last()?.borrow().proto.clone();
         match next {
@@ -158,6 +166,28 @@ pub(crate) fn no_return_proof(i: &Interp) -> Option<Vec<Gc>> {
             None => return Some(chain),
         }
     }
+}
+
+/// Whether the iterators with the prototype `ip`, whose own prototype is that of all built-in ones,
+/// have no `return`.
+fn coll_return_absent(i: &Interp, ip: &Gc) -> bool {
+    let Ok(b) = ip.try_borrow() else { return false };
+    let above = |p: &Gc| i.extra_protos.get("%IteratorPrototype%").is_some_and(|q| Gc::ptr_eq(p, q));
+    b.ic_plain.get()
+        && matches!(b.exotic, Exotic::None)
+        && b.props.get("return").is_none()
+        && b.proto.as_ref().is_some_and(above)
+        && i.array_iter_return_absent()
+}
+
+/// Whether leaving a loop at the position `at` in `over` early has nothing to call.
+pub(crate) fn closes_free(i: &Interp, over: &Value, at: f64) -> bool {
+    if at >= 0.0 {
+        return i.array_iter_return_absent();
+    }
+    let kind = over.as_obj().and_then(|o| i.entries_of(o)).map(|data| data.kind());
+    let key = if kind == Some(CollectionKind::Set) { "%SetIteratorPrototype%" } else { "%MapIteratorPrototype%" };
+    i.extra_protos.get(key).is_some_and(|ip| coll_return_absent(i, ip))
 }
 
 #[cold]
@@ -237,8 +267,7 @@ fn remember(
 /// The protector for Maps (`set == false`) and Sets: `o` is a genuine Map/Set of this realm on
 /// the intrinsic prototype, whose `@@iterator` and iterator `next` are the intrinsic ones.
 pub(crate) fn coll_ok(i: &Interp, o: &Gc) -> Option<CollectionKind> {
-    let ptr = Gc::as_ptr(o) as usize;
-    let kind = i.map_data.get(&ptr)?.kind();
+    let kind = i.entries_of(o)?.kind();
     let (idx, proto_key) = match kind {
         CollectionKind::Map => (0, "Map"),
         CollectionKind::Set => (1, "Set"),
@@ -446,7 +475,7 @@ pub(crate) fn coll_values(i: &Interp, v: &Value) -> Option<Vec<Value>> {
         return None;
     };
     let kind = coll_ok(i, o)?;
-    let data = i.map_data.get(&(Gc::as_ptr(o) as usize))?;
+    let data = i.entries_of(o)?;
     let mut out = Vec::with_capacity(data.len());
     for (k, v) in data.iter() {
         out.push(match kind {

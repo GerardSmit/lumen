@@ -604,6 +604,9 @@ pub struct Function {
     /// A concise method / getter / setter: has no own `prototype` and is not a constructor (the
     /// class `constructor` member is re-flagged false once identified).
     pub is_method: bool,
+    /// For the constructor of a class that Lumen IR wrote: the fields its instances start with, in
+    /// order, when every one of them is an ordinary property with a written name.
+    pub fields: Option<Rc<[(Rc<str>, Option<Expr>)]>>,
     /// A function *expression* (`(function f(){})`): its own name binds immutably inside the
     /// function. A declaration's name binds (mutably) in the enclosing scope instead.
     pub is_fn_expr: bool,
@@ -686,6 +689,7 @@ impl Function {
             is_generator: false,
             is_async: false,
             is_method,
+            fields: None,
             is_fn_expr: false,
             source: FnSource::None,
             scan: Cell::new(0),

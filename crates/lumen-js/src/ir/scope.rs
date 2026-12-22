@@ -167,6 +167,21 @@ pub(super) fn is_instance_field(m: &ClassMember) -> bool {
     !m.is_static && matches!(m.kind, MemberKind::Field | MemberKind::Accessor)
 }
 
+/// The fields of the instances of `class` and their initializers, if each is an ordinary property
+/// with a written name and nothing else happens to an instance before the constructor's body.
+pub(super) fn plain_fields(class: &Class) -> Option<Rc<[(Rc<str>, Option<Expr>)]>> {
+    if is_decorated(class) || class.members.iter().any(needs_brand) { return None; }
+    class.members.iter().filter(|m| is_instance_field(m)).map(|m| {
+        let key: Rc<str> = match &m.key {
+            PropKey::Ident(n) if !n.starts_with('#') => n.as_str().into(),
+            PropKey::Str(s) => s.clone(),
+            PropKey::Num(n) => super::number_text(*n).into(),
+            _ => return None,
+        };
+        (m.kind == MemberKind::Field).then(|| (key, m.value.clone()))
+    }).collect()
+}
+
 /// The variable that holds the key of the private name `name` for as long as a class evaluation lasts.
 pub(super) fn private_var(name: &str) -> String { format!("%private{name}") }
 
@@ -383,7 +398,7 @@ impl Scan {
 
     /// A module, or a script whose variables are those of the program. `published` are the names
     /// that others read.
-    pub fn module(&mut self, body: &Vec<Stmt>, strict: bool, published: impl Iterator<Item = String>) {
+    pub fn module(&mut self, body: &std::borrow::Cow<'_, [Stmt]>, strict: bool, published: impl Iterator<Item = String>) {
         self.enter(strict);
         let at = id(Opens::Module, body);
         self.facts.shared.extend(published.map(|n| (at, n)));

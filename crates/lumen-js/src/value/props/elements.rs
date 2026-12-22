@@ -52,6 +52,24 @@ impl Props {
         Some(&self.entries[slot])
     }
 
+    /// Whether `length` is the only named property.
+    #[inline]
+    pub(crate) fn only_length(&self) -> bool {
+        self.named_len() == 1 && self.find("length").is_some()
+    }
+
+    /// Whether there is no property but named ones.
+    #[inline]
+    pub(crate) fn only_named(&self) -> bool {
+        !self.elems.is_present() && !self.elem_mode.get() && !self.has_far.get()
+    }
+
+    /// Whether there is no property at all.
+    #[inline]
+    pub(crate) fn is_bare(&self) -> bool {
+        self.named_len() == 0 && self.only_named()
+    }
+
     /// Append `v` at index `length` of a plain array whose own `length` is a writable data
     /// property holding a whole number below 2^32 - 1, and bump `length`: the storage half of
     /// `push(v)` (the caller has proved extensibility and that no prototype has elements).

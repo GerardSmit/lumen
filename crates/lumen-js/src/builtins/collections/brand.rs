@@ -17,7 +17,7 @@ pub(in crate::builtins) fn coll_ptr_kind(
     let err = || i.make_error("TypeError", "method called on an incompatible receiver");
     let object = this.as_obj().ok_or_else(err)?;
     let ptr = Gc::as_ptr(object) as usize;
-    let kind = i.map_data.get(&ptr).ok_or_else(err)?.kind();
+    let kind = i.entries_of(object).ok_or_else(err)?.kind();
     let valid = match want {
         Some(name) => kind.name() == name,
         None => matches!(kind, CollectionKind::Map | CollectionKind::Set),

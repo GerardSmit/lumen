@@ -919,7 +919,7 @@ impl<'a> Analysis<'a> {
             // exits as Binary only when no coercion or change of width is possible.
             Op::Increment { dst, src, by } => {
                 let step = match types.get(pc, *src) {
-                    ir::Type::Num => Const::Num(f64::from(*by)),
+                    ir::Type::Num => Const::Num(ir::float_step(*by)),
                     ir::Type::Int => Const::Int(i64::from(*by)),
                     ir::Type::Int32 => Const::Int32(*by),
                     ir::Type::Any => return vec![Act::Step(*dst as u32, *src as u32, *by)],
@@ -946,7 +946,7 @@ impl<'a> Analysis<'a> {
             Op::Method { .. } if rules.has(Rules::FIELD_ROLES) => effect(),
             Op::Method { dst, on, name } =>
                 text(name).map_or_else(effect, |name| Act::Lookup { dst: *dst as u32, on: *on as u32, receiver: Some(*dst as u32 + 1), name }),
-            Op::Concat { .. } | Op::New { .. } | Op::NewSized { .. } | Op::NewObject { .. } | Op::NewClass { .. } | Op::NewFilled { .. } | Op::NewRepeated { .. }
+            Op::Concat { .. } | Op::New { .. } | Op::Literal { .. } | Op::NewSized { .. } | Op::NewObject { .. } | Op::NewClass { .. } | Op::NewFilled { .. } | Op::NewRepeated { .. }
             | Op::RestList { .. } | Op::Iterate { .. } => object(),
             Op::Call { callee, receiver, args, results: Results::To { count, .. } } if !args.open => Act::Call {
                 at: *callee as u32, args: args.regs.iter().map(|&r| r as u32).collect(), receiver: receiver.map(|r| r as u32), want: *count as u32 + 1,
@@ -2126,7 +2126,7 @@ impl Numbers<'_, '_> {
             let op = if by < 0 { ir::Arith::Sub } else { ir::Arith::Add };
             return Ok(big::binary(self.b, op, x, y, false, self.bail));
         }
-        let y = if kind == Kind::Num { self.b.f64const(f64::from(by)) } else { self.b.iconst(ty, i64::from(by)) };
+        let y = if kind == Kind::Num { self.b.f64const(ir::float_step(by)) } else { self.b.iconst(ty, i64::from(by)) };
         Ok(self.arith(ArithOp::Add, x, y, kind))
     }
 

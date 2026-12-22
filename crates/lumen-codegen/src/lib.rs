@@ -31,6 +31,7 @@ pub mod reducible;
 pub mod regalloc;
 pub mod target_codegen;
 pub mod unroll;
+mod unswitch;
 pub mod unwind;
 pub mod verify;
 pub mod version;

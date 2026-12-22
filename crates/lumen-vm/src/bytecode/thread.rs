@@ -275,6 +275,22 @@ impl<L: Lang> Thread<L> {
         &self.stack[i]
     }
 
+    /// The instruction that the innermost frame is past calls `c`, though it is no call.
+    #[cfg(feature = "jit")]
+    pub fn note_callee(&self, c: &Closure<L>) {
+        if let Some(f) = self.frames.last().filter(|_| L::CALL_FEEDBACK) {
+            f.proto().jit.note_callee::<L>((f.pc as usize).saturating_sub(1), &c.proto);
+        }
+    }
+
+    /// The instruction that the innermost frame is past called the native `f`, though it is no call.
+    #[cfg(feature = "jit")]
+    pub fn note_native(&self, lang: &L, f: &L::Value) {
+        if let Some(frame) = self.frames.last().filter(|_| L::CALL_FEEDBACK) {
+            frame.proto().jit.note_use::<L>((frame.pc as usize).saturating_sub(1), lang, f);
+        }
+    }
+
     /// The arguments of a native call.
     pub fn args(&self, call: &NativeCall) -> &[L::Value] {
         &self.stack[call.first()..call.first() + call.nargs]
@@ -732,16 +748,25 @@ pub(super) fn call_at<L: Lang>(
                     th.nest += 1;
                     let out = jit::run(lang, th, 0);
                     th.nest -= 1;
+                    // What returned may be a function the callee called, where native code went on after
+                    // it left deeper down: then the dispatch loop goes on in the one that called it.
                     match out {
                         Outcome::Return(src, n) => {
-                            // SAFETY: the callee frame is innermost; its results are in the stack.
+                            // SAFETY: the frame that returns is innermost; its results are in the stack.
                             let (f, count) = unsafe { pop_return(lang, th, src, n) };
-                            th.top = f.func as usize + count;
-                            return Ok(());
+                            let done = th.frames.len() == stop;
+                            if done || f.want < 0 {
+                                th.top = f.func as usize + count;
+                            }
+                            if done {
+                                return Ok(());
+                            }
                         }
                         Outcome::Returned(func, count) => {
-                            th.top = func + count;
-                            return Ok(());
+                            if th.frames.len() == stop {
+                                th.top = func + count;
+                                return Ok(());
+                            }
                         }
                         Outcome::Resume => {}
                         Outcome::Throw(e, at, raised) => pending = Some((e, at, raised)),

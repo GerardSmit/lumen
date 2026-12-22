@@ -2,7 +2,7 @@
 use super::emit::{Emit, Out};
 use crate::bytecode::op::RegType;
 use crate::bytecode::{ArithOp, Lang, CAPTURE_REG, CAPTURE_UPVAL, NIL_NULL};
-use crate::ir::{Args, Capture, Compare, Const, Number, Op, Operand, Reg, Results, Type};
+use crate::ir::{float_step, Args, Capture, Compare, Const, Number, Op, Operand, Reg, Results, Type};
 use crate::bytecode::Op as B;
 
 fn byte(r: Reg) -> Result<u8, String> { u8::try_from(r).map_err(|_| format!("register {r} does not fit an operand")) }
@@ -146,8 +146,8 @@ impl<L: Lang> Out<'_, L> {
                 let by = match (self.type_of(*source), self.usual) {
                     (Type::Int, _) => Const::Int(i64::from(*by)),
                     (Type::Int32, _) => Const::Int32(*by),
-                    (Type::Float32, _) => Const::Float32(*by as f32),
-                    (Type::Num, _) | (_, Number::Double) => Const::Num(f64::from(*by)),
+                    (Type::Float32, _) => Const::Float32(float_step(*by) as f32),
+                    (Type::Num, _) | (_, Number::Double) => Const::Num(float_step(*by)),
                     (_, Number::Int) => Const::Int(i64::from(*by)),
                     (_, Number::Int32) => Const::Int32(*by),
                 };

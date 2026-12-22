@@ -30,7 +30,7 @@ pub fn compile_now<L: Lang>(lang: &mut L, p: &Proto<L>) -> bool {
     if p.tier.fstate.get() != FS_COMPILING {
         let regs = entry_regs(p);
         let eager = p.native_hint.replace(true);
-        super::compile_from(lang, p, &regs, None);
+        super::compile_from(lang, p, &regs, None, std::ptr::null());
         p.native_hint.set(eager);
     }
     p.tier.fstate.get() == FS_CODE

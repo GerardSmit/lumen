@@ -1,0 +1,347 @@
+//! Loops of callees run in place. The header of one is a block whose parameters are what the loop
+//! changes: registers, cells and the fields of objects that were not made. What those are, and in
+//! which form, is known once an iteration was evaluated, so a loop is evaluated until what the ways
+//! back to its header give is what the header takes.
+use super::*;
+use crate::exec::tier::SAFEPOINT_BUDGET;
+
+/// Evaluations of a loop at most.
+const TRIES: usize = 6;
+/// Turns after which the interpreter goes on, to poll.
+const TURNS: i64 = 8 * SAFEPOINT_BUDGET;
+
+/// The ways out of a part of a body: those that return, those to instructions past it, and those back
+/// to its start.
+#[derive(Default)]
+pub(super) struct Ends {
+    pub(super) rets: Vec<(Block, State)>,
+    pub(super) leaves: BTreeMap<usize, Vec<(Block, State)>>,
+    pub(super) backs: Vec<(Block, State)>,
+}
+
+/// What a loop may change.
+#[derive(Clone, Copy, PartialEq)]
+enum Place {
+    /// As [`State::at`] numbers them.
+    Slot(usize),
+    /// The unmade object before the loop, and which field.
+    Field(usize, usize),
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Form {
+    Num,
+    Bool,
+    Word,
+}
+
+struct Carried {
+    place: Place,
+    form: Form,
+    /// It was taken for a number and is not always one.
+    mixed: bool,
+}
+
+impl Carried {
+    fn first(place: Place, v: Iv) -> Carried {
+        let form = match v {
+            Iv::Num(_) => Form::Num,
+            Iv::Bool(_) => Form::Bool,
+            _ => Form::Word,
+        };
+        Carried { place, form, mixed: false }
+    }
+}
+
+/// The loops of `q`, each by its first pc and the end of the last jump back to it; `None` when one
+/// is entered anywhere else.
+pub(super) fn loops_of<L: Lang>(q: &Proto<L>) -> Option<Vec<(usize, usize)>> {
+    let mut loops: Vec<(usize, usize)> = Vec::new();
+    for (pc, i) in q.insns().filter(|(_, i)| i.op() == Some(Op::JumpBack)) {
+        let (h, end) = (i.target(pc).filter(|&t| t <= pc)?, pc + i.len as usize);
+        match loops.iter_mut().find(|l| l.0 == h) {
+            Some(l) => l.1 = end,
+            None => loops.push((h, end)),
+        }
+    }
+    if loops.is_empty() {
+        return Some(loops);
+    }
+    let crosses = |x: (usize, usize), y: (usize, usize)| x.0 < y.0 && y.0 < x.1 && x.1 < y.1;
+    if loops.iter().any(|&x| loops.iter().any(|&y| crosses(x, y))) {
+        return None;
+    }
+    for (pc, i) in q.insns() {
+        let into = |t: usize| loops.iter().any(|&(h, end)| h < t && t < end && !(h..end).contains(&pc));
+        if analyze::flow(q, pc, &i).0.into_iter().any(into) {
+            return None;
+        }
+    }
+    Some(loops)
+}
+
+impl<L: Lang> Tr<'_, '_, L> {
+    /// Evaluate the loop `h..end` of `body` from `s`, the state before it; `None` when it does not
+    /// evaluate.
+    pub(super) fn looped(&mut self, body: &Body<'_, L>, mut s: State, h: usize, end: usize, budget: &mut usize) -> Option<Ends> {
+        s.renew();
+        if !s.writes.is_empty() {
+            self.flush(body, &mut s, h)?;
+        }
+        // An iteration may write what one before it read.
+        s.reads.clear();
+        let live = self.live_at(body, h);
+        let mut written = analyze::RegSet::default();
+        for (_, i) in body.q.insns().skip_while(|(pc, _)| *pc < h).take_while(|(pc, _)| *pc < end) {
+            written = written.union(&analyze::kills(body.q, &i, s.env.len()));
+        }
+        let mut carried = Vec::new();
+        for r in 0..s.env.len() {
+            if !live.contains(r) {
+                s.env[r] = Slot::Unknown;
+                continue;
+            }
+            let v = self.read(body, &mut s, r)?;
+            s.env[r] = Slot::Val(v);
+            if written.contains(r) && !v.unmade() {
+                carried.push(Carried::first(Place::Slot(r), v));
+            }
+        }
+        for _ in 0..TRIES {
+            let mark = self.fb.mark();
+            let left = *budget;
+            let kept = self.stretch.kept();
+            match self.turn(body, &s, h, end, &mut carried, budget)? {
+                Some(ends) => return Some(ends),
+                None => {
+                    self.fb.abandon(mark);
+                    self.stretch.back_to(kept);
+                    *budget = left;
+                }
+            }
+        }
+        None
+    }
+
+    /// Evaluate the loop of [`Tr::looped`] with a header that takes `carried`. When the ways back to
+    /// it have something else to give, only `carried` is brought up to date: `Some(None)`.
+    fn turn(&mut self, body: &Body<'_, L>, s: &State, h: usize, end: usize, carried: &mut Vec<Carried>, budget: &mut usize) -> Option<Option<Ends>> {
+        let head = self.fb.create_block();
+        self.fb.head_block(head);
+        let bail = self.bail(body, s);
+        let mut args = Vec::with_capacity(carried.len() + 1);
+        let mut at = s.clone();
+        // The unmade objects the loop changes, and what they are in it.
+        let mut changed: Vec<(usize, Vec<Iv>)> = Vec::new();
+        for c in &*carried {
+            let given = self.carried_value(s, c.place)?;
+            args.push(self.formed(given, c.form, bail)?);
+            let v = match c.form {
+                Form::Num => Iv::Num(self.fb.append_block_param(head, Type::F64)),
+                Form::Bool => Iv::Bool(self.fb.append_block_param(head, Type::I32)),
+                Form::Word => Iv::Word(self.fb.append_block_param(head, Type::I64), Self::words()?),
+            };
+            match c.place {
+                Place::Slot(k) => match k.checked_sub(at.env.len()) {
+                    None => at.env[k] = Slot::Val(v),
+                    Some(k) => at.cells[k] = Slot::Val(v),
+                },
+                Place::Field(r, k) => {
+                    if !changed.iter().any(|(of, _)| *of == r) {
+                        changed.push((r, self.stretch.records[r].fields.clone()));
+                    }
+                    changed.iter_mut().find(|(of, _)| *of == r)?.1[k] = v;
+                }
+            }
+        }
+        // A function without a loop has no budget of its own.
+        let turns = (L::SAFEPOINTS && self.budget.is_none()).then(|| {
+            args.push(self.i64c(TURNS));
+            self.fb.append_block_param(head, Type::I64)
+        });
+        self.fb.jump(head, &args);
+        self.fb.switch_to_block(head);
+        let mut inside: Vec<(usize, usize)> = Vec::with_capacity(changed.len());
+        for (r, fields) in changed {
+            let v = self.stretch.like(r, fields);
+            if let Iv::Rec(x) = v {
+                inside.push((r, x));
+            }
+            at.made.push((Iv::Rec(r), Some(v)));
+        }
+        at.renew();
+        if body.resumes() {
+            self.point(body, &mut at, h)?;
+        }
+        let turns = self.turn_poll(&at, turns);
+        let mut ends = self.region(body, (h, end), Some(h), at.clone(), budget);
+        if self.stretch.stuck() {
+            return None;
+        }
+        let mut backs = std::mem::take(&mut ends.backs);
+        for (_, b) in &mut backs {
+            b.renew();
+            if b.handlers != at.handlers || b.popped != at.popped || (!body.resumes() && (b.fresh || !b.writes.is_empty())) {
+                return None;
+            }
+        }
+        if self.differs(body, s, &at, h, &backs, &inside, carried)? {
+            return Some(None);
+        }
+        for (b, mut e) in backs {
+            self.fb.switch_to_block(b);
+            if e.fresh {
+                self.point(body, &mut e, h)?;
+            }
+            let bail = self.bail(body, &e);
+            let mut args = Vec::with_capacity(carried.len() + 1);
+            for c in &*carried {
+                let v = self.carried_value(&e, c.place)?;
+                args.push(self.formed(v, c.form, bail)?);
+            }
+            args.extend(turns);
+            self.commit(&e.writes)?;
+            self.fb.jump(head, &args);
+        }
+        Some(Some(ends))
+    }
+
+    /// Whether `backs`, the states before the jumps back to the header, which had the state `at`, need
+    /// other parameters than `carried`, which then has them.
+    #[allow(clippy::too_many_arguments)]
+    fn differs(&mut self, body: &Body<'_, L>, s: &State, at: &State, h: usize, backs: &[(Block, State)], inside: &[(usize, usize)], carried: &mut Vec<Carried>) -> Option<bool> {
+        if backs.is_empty() {
+            return Some(false);
+        }
+        let (live, wide, mut differs) = (self.live_at(body, h), self.stretch.wide, false);
+        // An object that was changed is still the one the header has.
+        let stays = |now: Iv, given: &[Iv]| given.iter().zip(backs).all(|(v, (_, b))| b.now(now).is_some_and(|now| now.same(*v)));
+        for k in 0..at.env.len() + at.cells.len() {
+            let (Slot::Val(before), Slot::Val(now)) = (s.at(k), at.at(k)) else { continue };
+            if k < at.env.len() && !live.contains(k) {
+                continue;
+            }
+            let given = backs.iter().map(|(_, b)| if let Slot::Val(v) = b.at(k) { Some(v) } else { None }).collect::<Option<Vec<_>>>()?;
+            differs |= carry(carried, Place::Slot(k), before, stays(now, &given), &given, wide)?;
+        }
+        for x in self.unmade_by(body, at) {
+            let r = inside.iter().find(|i| i.1 == x).map_or(x, |i| i.0);
+            let now = backs.iter().map(|(_, b)| if let Some(Iv::Rec(y)) = b.now(Iv::Rec(x)) { Some(y) } else { None }).collect::<Option<Vec<_>>>()?;
+            for k in 0..self.stretch.records[x].fields.len() {
+                let field = |s: &State, r: usize| s.now(*self.stretch.records[r].fields.get(k)?);
+                let given = now.iter().zip(backs).map(|(&y, (_, b))| field(b, y)).collect::<Option<Vec<_>>>()?;
+                let stays = stays(field(at, x)?, &given);
+                differs |= carry(carried, Place::Field(r, k), field(s, r)?, stays, &given, wide)?;
+            }
+        }
+        Some(differs)
+    }
+
+    /// What is at `place` in the state `s`.
+    fn carried_value(&self, s: &State, place: Place) -> Option<Iv> {
+        match place {
+            Place::Slot(k) => match s.at(k) {
+                Slot::Val(v) => s.now(v),
+                _ => None,
+            },
+            Place::Field(r, k) => {
+                let Iv::Rec(r) = s.now(Iv::Rec(r))? else { return None };
+                s.now(*self.stretch.records[r].fields.get(k)?)
+            }
+        }
+    }
+
+    fn formed(&mut self, v: Iv, form: Form, bail: Block) -> Option<V> {
+        match (form, v) {
+            (Form::Num, v) => self.value_num(v, bail),
+            (Form::Bool, Iv::Bool(b)) => Some(b),
+            (Form::Bool, _) => None,
+            (Form::Word, v) => self.word_of(v, Self::words()?, bail),
+        }
+    }
+
+    /// The unmade objects that `body` in the state `s`, and what it runs for, can get to.
+    fn unmade_by(&self, body: &Body<'_, L>, s: &State) -> Vec<usize> {
+        let of = |slot: &Slot| if let Slot::Val(v) = slot { Some(*v) } else { None };
+        let mut todo: Vec<Iv> = s.env.iter().chain(&s.cells).filter_map(of).collect();
+        let mut b = body;
+        loop {
+            todo.extend(b.recv.iter().chain(&b.args));
+            let Some(site) = &b.site else { break };
+            todo.push(site.callee);
+            todo.extend(site.env.iter().filter_map(of));
+            b = site.up;
+        }
+        let (mut recs, mut fns) = (Vec::new(), Vec::new());
+        while let Some(v) = todo.pop() {
+            match s.now(v) {
+                Some(Iv::Rec(r)) if !recs.contains(&r) => {
+                    recs.push(r);
+                    todo.extend(&self.stretch.records[r].fields);
+                }
+                Some(Iv::Fn(f)) if !fns.contains(&f) => {
+                    fns.push(f);
+                    todo.extend(&self.stretch.fns[f].upvals);
+                }
+                _ => {}
+            }
+        }
+        recs
+    }
+
+    /// The safepoint of a loop in the state `at` of its header: leave for the interpreter when the
+    /// thread asks for it, or after many turns. `turns` is how many are left when the function counts
+    /// none; what is left of them after this one.
+    fn turn_poll(&mut self, at: &State, turns: Option<V>) -> Option<V> {
+        let bits = self.fb.load(MemKind::I32, self.th, self.lay.t_attention);
+        let zero = self.i32c(0);
+        let mut due = self.fb.icmp(IntCC::Ne, bits, zero);
+        let left = turns.or_else(|| self.budget.map(|b| self.fb.use_var(b)));
+        let left = left.map(|n| {
+            let one = self.i64c(1);
+            let n = self.fb.binary(BinaryOp::Isub, n, one);
+            // The loop around it polls for both, unless that takes too long.
+            let least = self.i64c(if turns.is_some() { 0 } else { -TURNS });
+            let over = self.fb.icmp(IntCC::Sle, n, least);
+            due = self.fb.binary(BinaryOp::Bor, due, over);
+            n
+        });
+        if let (Some(b), Some(n), None) = (self.budget, left, turns) {
+            self.fb.def_var(b, n);
+        }
+        let on = self.fb.create_block();
+        let away = self.idle_way(at);
+        self.fb.brif(due, away, &[], on, &[]);
+        self.fb.switch_to_block(on);
+        turns.and(left)
+    }
+}
+
+/// Have `carried` take `place` in a form that all of `given` have, unless what the header has there
+/// `stays`; `before` came into the loop. Whether that changed it; `None` when there is no such form.
+fn carry(carried: &mut Vec<Carried>, place: Place, before: Iv, stays: bool, given: &[Iv], wide: bool) -> Option<bool> {
+    let known = carried.iter_mut().find(|c| c.place == place);
+    if known.is_none() && stays {
+        return Some(false);
+    }
+    if before.unmade() || given.iter().any(|v| v.unmade()) {
+        return None;
+    }
+    let num = |v: &Iv| matches!(v, Iv::Num(_));
+    let truth = |v: &Iv| matches!(v, Iv::Bool(_));
+    // One read from elsewhere is a number most likely when the loop makes numbers of it.
+    let usual = num(&before) || (!wide && matches!(before, Iv::Reg(_) | Iv::Word(..) | Iv::Mem(..)));
+    let form = if given.iter().all(num) && usual && !known.as_ref().is_some_and(|c| c.mixed) {
+        Form::Num
+    } else if truth(&before) && given.iter().all(truth) {
+        Form::Bool
+    } else {
+        Form::Word
+    };
+    match known {
+        None => carried.push(Carried { place, form, mixed: false }),
+        Some(c) if c.form == form => return Some(false),
+        Some(c) => (c.mixed, c.form) = (c.form != Form::Word, form),
+    }
+    Some(true)
+}

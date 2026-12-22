@@ -629,7 +629,7 @@ impl<'c, 'a> Fx<'c, 'a> {
         // A variable keeps its value until the function ends, as weak references and finalizers observe.
         let (from, to) = (self.b.start(), self.b.here());
         let named: Vec<_> = self.vars.iter().filter_map(|(n, v)| match v {
-            Var::Param(r) | Var::Local(r) | Var::Cell(r) => Some(lumen_vm::ir::Local { name: n.clone(), reg: *r, from, to }),
+            Var::Param(r) | Var::Local(r) | Var::Cell(r) => Some(lumen_vm::ir::Local { name: (&**n).into(), reg: *r, from, to }),
             Var::Capture(_) => None,
         }).collect();
         self.b.function().locals.extend(named);

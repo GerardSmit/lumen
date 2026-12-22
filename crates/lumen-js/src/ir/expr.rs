@@ -12,6 +12,9 @@ use crate::interpreter::collect_hoist_ops;
 /// How many registers an array literal or an argument list fills at a time.
 const RUN: usize = 64;
 
+/// How many constants a literal of nothing else holds to be made at once.
+const DATA: usize = 32;
+
 /// What an assignment writes, with everything it is found by already evaluated.
 pub(super) enum Target {
     Variable { name: String, var: Option<Variable>, /** The object of a `with` statement that holds it, or nil. */ on: Option<Reg> },
@@ -70,7 +73,7 @@ impl Compiler<'_> {
     pub fn constant(&mut self, dst: Reg, value: impl Into<Const>) { self.emit(Op::Const { dst, value: value.into() }); }
 
     /// The register of a variable that the expression names, when reading it needs nothing else.
-    fn register_of<'e>(&mut self, e: &'e Expr) -> Res<Option<(&'e str, Reg)>> {
+    pub fn register_of<'e>(&mut self, e: &'e Expr) -> Res<Option<(&'e str, Reg)>> {
         let name = match bare(e) { Expr::Ident(n) => n.as_str(), Expr::This => THIS, _ => return Ok(None) };
         let (withs, var) = self.resolve(name)?;
         Ok(match var {
@@ -172,6 +175,10 @@ impl Compiler<'_> {
                 self.constant(at, &**body);
                 self.constant(at + 1, &**flags);
                 self.emit(Op::library(dst, I::RegexCompile, [at, at + 1]));
+            }
+            Expr::Array(_) | Expr::Object(_) if constants(e).is_some_and(|n| n >= DATA) => {
+                let value = data(e).ok_or("a literal that is not constant")?;
+                self.emit(Op::Literal { dst, value: value.into(), maps: OBJECT });
             }
             Expr::Array(items) => {
                 let list = self.reg();
@@ -450,10 +457,9 @@ impl Compiler<'_> {
     }
 
     /// `R(dst) = ToNumeric(R(src))`: numbers and BigInts stay what they are, anything else
-    /// converts once. Negating twice is exact for both.
+    /// converts once.
     fn numeric(&mut self, dst: Reg, src: Reg) {
-        self.emit(Op::Negate { dst, src });
-        self.emit(Op::Negate { dst, src: dst });
+        self.emit(Op::Increment { dst, src, by: 0 });
     }
 
     /// The old value of `x++`: ToNumeric when the program can make BigInts, else ToNumber.
@@ -1104,6 +1110,45 @@ impl Compiler<'_> {
 
     /// The prototype of the class whose method is running, or the class itself in a static one.
     pub fn class_home(is_static: bool) -> &'static str { if is_static { CLASS } else { PROTOTYPE } }
+}
+
+/// How many constants a container literal holds, when it holds nothing else.
+fn constants(e: &Expr) -> Option<usize> {
+    match bare(e) {
+        Expr::Array(items) => items.iter().try_fold(0, |n, item| match item {
+            ArrayElem::Item(e) => Some(n + constants(e)?),
+            ArrayElem::Hole => Some(n + 1),
+            ArrayElem::Spread(_) => None,
+        }),
+        Expr::Object(props) => props.iter().try_fold(0, |n, p| match p {
+            PropDef::KeyValue { key: PropKey::Ident(_) | PropKey::Str(_) | PropKey::Num(_), value } => Some(n + constants(value)?),
+            _ => None,
+        }),
+        Expr::Num(_) | Expr::Str(_) | Expr::Bool(_) | Expr::Null | Expr::Undefined => Some(1),
+        e => literal(e).map(|_| 1),
+    }
+}
+
+/// The value of a literal of [`constants`].
+fn data(e: &Expr) -> Option<Const> {
+    Some(match bare(e) {
+        Expr::Array(items) => Const::List(items.iter().map(|item| match item {
+            ArrayElem::Item(e) => data(e),
+            ArrayElem::Hole => Some(Const::Hole),
+            ArrayElem::Spread(_) => None,
+        }).collect::<Option<_>>()?),
+        Expr::Object(props) => Const::Map(props.iter().map(|p| {
+            let PropDef::KeyValue { key, value } = p else { return None };
+            let key = match key {
+                PropKey::Ident(name) => Const::text(name),
+                PropKey::Str(name) => Const::text(name),
+                PropKey::Num(n) => Const::from(super::number_text(*n)),
+                PropKey::Computed(_) => return None,
+            };
+            Some((key, data(value)?))
+        }).collect::<Option<_>>()?),
+        e => literal(e)?,
+    })
 }
 
 /// The keys of an object literal of plain fields only, each a fixed name that is no array index

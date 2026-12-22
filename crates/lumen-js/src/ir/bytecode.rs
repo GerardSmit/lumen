@@ -25,7 +25,7 @@ use super::runtime::{code, Native, INIT};
 use super::scope::lexical_names;
 use super::{rules, scan, Lowered, ModuleInfo, Program};
 use crate::ast::{self, Expr, Stmt, NO_POS};
-use crate::bytecode::shared::{extension as ext, Data, IrFunction, JsLang, Mark, Template, FN_ARROW, FN_DERIVED, FN_PLAIN, FN_PRIMED, FN_STRICT, FN_SUSPENDS};
+use crate::bytecode::shared::{extension as ext, Data, IrFunction, JsLang, Literal, Mark, Template, FN_ARROW, FN_DERIVED, FN_PLAIN, FN_PRIMED, FN_STRICT, FN_SUSPENDS};
 use crate::bytecode::{Chunk, IrFrame, IrRef};
 use crate::interpreter::{collect_hoist_ops, hoisted_names, Abrupt, Interp};
 use crate::value::Value;
@@ -76,7 +76,7 @@ pub(crate) fn compile(
         return Err("a module".into());
     }
     let lowered = vec![Lowered {
-        body: body.to_vec(),
+        body: body.into(),
         exports: HashMap::new(),
         reexports: Vec::new(),
         stars: Vec::new(),
@@ -145,7 +145,7 @@ pub(crate) fn compile(
         }
     }
     let open = alone.and_then(|f| sources.iter().find(|(_, s)| Rc::ptr_eq(s, f)).map(|(&id, _)| id));
-    let target = Bytecode { id: next_id(), sources, layouts, refs: RefCell::default(), symbols, open };
+    let target = Bytecode { i, id: next_id(), sources, layouts, refs: RefCell::default(), symbols, open };
     let protos: Vec<Rc<Proto<JsLang>>> = encode::module(&mut module, &target)?;
     let main = protos.get(module.init[0]).cloned().ok_or("a script without a main function")?;
     Ok((main, helpers))
@@ -228,13 +228,13 @@ pub(crate) fn compile_function(i: &Interp, func: &Rc<ast::Function>) -> Option<R
         return None;
     }
     let chunk = proto.data.ir.as_ref()?.chunk.clone();
-    chunk.close(Closure { proto, upvals: Box::new([]) });
+    chunk.close(Closure::new(proto, Box::new([])));
     Some(chunk)
 }
 
 /// The closure of a main function, whose chunk the script frame running it takes.
 fn adopt(i: &mut Interp, proto: Rc<Proto<JsLang>>) -> Closure<JsLang> {
-    let closure = Closure { proto, upvals: Box::new([]) };
+    let closure = Closure::new(proto, Box::new([]));
     let script = i.fn_frames.last().and_then(|f| f.extra.as_ref()).and_then(|x| x.script.as_ref());
     if let (Some(script), Some(ir)) = (script, &closure.proto.data.ir) {
         *script.chunk.borrow_mut() = Some(ir.chunk.clone());
@@ -415,6 +415,7 @@ struct Refs {
     /// By instruction: arithmetic with update semantics, by the word after it.
     marks: BTreeMap<usize, (usize, Mark)>,
     templates: Vec<Template>,
+    literals: Vec<Literal>,
 }
 
 impl Refs {
@@ -444,7 +445,8 @@ impl Refs {
 }
 
 /// What the encoder asks the interpreter for.
-struct Bytecode {
+struct Bytecode<'a> {
+    i: &'a Interp,
     id: u32,
     sources: BTreeMap<FuncId, Rc<ast::Function>>,
     layouts: BTreeMap<FuncId, Layout>,
@@ -499,7 +501,10 @@ fn offset(at: Position) -> u32 {
     }
 }
 
-impl Bytecode {
+/// The longest literal that is kept for the ones equal to it.
+const SHARED_TEXT: usize = 64;
+
+impl Bytecode<'_> {
     /// The property key a text of the frontend spells: its constructor and private names become keys
     /// of the interpreter that no script can write.
     fn key(&self, text: &str) -> String {
@@ -573,12 +578,59 @@ impl Bytecode {
         templates.len() as u32 - 1
     }
 
+    /// The aux word of a container of constants.
+    fn literal(&self, function: &Function, value: &Const) -> Result<u32, String> {
+        let made = self.made(function, value, &mut HashMap::new())?;
+        let mut all = self.refs.borrow_mut();
+        let literals = &mut all.entry(function.origin).or_default().literals;
+        literals.push(made);
+        Ok(literals.len() as u32 - 1)
+    }
+
+    /// `alike` has the templates of the literal by their keys.
+    fn made<'c>(&self, function: &Function, value: &'c Const, alike: &mut HashMap<Vec<&'c str>, u32>) -> Result<Literal, String> {
+        Ok(match value {
+            Const::List(items) => Literal::List(items.iter().map(|v| self.made(function, v, alike)).collect::<Result<_, _>>()?),
+            Const::Map(pairs) => match plain_names(pairs) {
+                Some(names) => {
+                    let template = match alike.get(&names) {
+                        Some(&t) => t,
+                        None => {
+                            let t = self.template(function, names.iter().map(|&n| Rc::from(n)).collect());
+                            alike.insert(names, t);
+                            t
+                        }
+                    };
+                    Literal::Record(template, pairs.iter().map(|(_, v)| self.made(function, v, alike)).collect::<Result<_, _>>()?)
+                }
+                None => Literal::Fields(pairs.iter().map(|(k, v)| Ok((self.constant(k)?, self.made(function, v, alike)?))).collect::<Result<_, String>>()?),
+            },
+            value => Literal::Value(self.constant(value)?),
+        })
+    }
+
     fn mark(&self, function: &Function, at: usize, after: usize, mark: Mark) {
         self.refs.borrow_mut().entry(function.origin).or_default().marks.insert(at, (after, mark));
     }
 }
 
-impl Target<JsLang> for Bytecode {
+/// The keys of a literal when one template can hold them: a few different names, none of them an
+/// array index or `__proto__`.
+fn plain_names(pairs: &[(Const, Const)]) -> Option<Vec<&str>> {
+    const MOST: usize = 16;
+    if pairs.is_empty() || pairs.len() > MOST { return None; }
+    let mut names: Vec<&str> = Vec::with_capacity(pairs.len());
+    for (key, _) in pairs {
+        let Const::Text(text) = key else { return None };
+        let name = std::str::from_utf8(text).ok()?;
+        let index = !name.is_empty() && name.bytes().all(|c| c.is_ascii_digit());
+        if index || name == "__proto__" || name.starts_with('\0') || names.contains(&name) { return None; }
+        names.push(name);
+    }
+    Some(names)
+}
+
+impl Target<JsLang> for Bytecode<'_> {
     fn steps(&self) -> bool {
         true
     }
@@ -593,7 +645,10 @@ impl Target<JsLang> for Bytecode {
             Const::Int(n) => Value::Num(*n as f64),
             Const::Int32(n) => Value::Num(f64::from(*n)),
             Const::Float32(n) => Value::Num(f64::from(*n)),
-            Const::Text(_) => Value::from_string(self.text(value).unwrap_or_default()),
+            Const::Text(_) => match self.text(value).unwrap_or_default() {
+                text if text.len() <= SHARED_TEXT => Value::Str(self.i.text_of(&text)),
+                text => Value::from_string(text),
+            },
             Const::Big { negative, magnitude } => {
                 let words = magnitude
                     .chunks(8)
@@ -633,6 +688,7 @@ impl Target<JsLang> for Bytecode {
         let f = &module.functions[function];
         let mut refs = self.refs.borrow_mut().remove(&f.origin).unwrap_or_default();
         let templates = std::mem::take(&mut refs.templates).into_boxed_slice();
+        let literals = std::mem::take(&mut refs.literals).into_boxed_slice();
         let layout = self.layouts.get(&f.origin).copied().unwrap_or_default();
         let place = |at: usize, words: usize| placed.main.get(at).map(|&pc| pc + words);
         let mut calls = vec![u32::MAX; placed.end + 1];
@@ -694,7 +750,7 @@ impl Target<JsLang> for Bytecode {
         if f.traits.primed {
             flags |= FN_PRIMED;
         }
-        Data::ir(IrFunction { func: Rc::new(func), chunk, cleanup: cleanup.into_boxed_slice(), templates }, flags, calls, marks)
+        Data::ir(IrFunction { func: Rc::new(func), chunk, cleanup: cleanup.into_boxed_slice(), templates, literals }, flags, calls, marks)
     }
 
     fn operation(&self, function: &Function, op: &Op, out: &mut Out<'_, JsLang>) -> Result<bool, String> {
@@ -735,21 +791,24 @@ impl Target<JsLang> for Bytecode {
             Op::Increment { dst, src, by } => {
                 let (d, s) = (byte(*dst)?, byte(*src)?);
                 let k = out.constant(&Const::Num(f64::from(*by)))?;
+                // `x - 0` is `x`, a negative zero too, and an integer that stays one.
+                let (op, op_k) = if *by == 0 { (B::Sub, B::SubK) } else { (B::Add, B::AddK) };
                 let start = out.pc();
                 match u8::try_from(k) {
                     Ok(k) => {
-                        out.abc(B::AddK, d, s, k);
+                        out.abc(op_k, d, s, k);
                     }
                     Err(_) => {
                         let t = out.temp()?;
                         out.load_k(t, k);
-                        out.abc(B::Add, d, s, t);
+                        out.abc(op, d, s, t);
                     }
                 }
                 // A value that is no number steps as `++` and `--` do, BigInt included.
                 match *by {
                     1 => self.mark(function, at, out.pc() - start, Mark::Inc),
                     -1 => self.mark(function, at, out.pc() - start, Mark::Dec),
+                    0 => self.mark(function, at, out.pc() - start, Mark::Same),
                     _ => {}
                 }
             }
@@ -783,6 +842,10 @@ impl Target<JsLang> for Bytecode {
                         }
                     }
                 }
+            }
+            Op::Literal { dst, value, maps: abi::OBJECT } => {
+                let k = self.literal(function, value)?;
+                put(out, code::NEW_LITERAL, (byte(*dst)?, 0, 0), k);
             }
             Op::NewSized { dst, kind: abi::LIST, .. } => put(out, code::NEW_LIST, (byte(*dst)?, 0, 0), 0),
             Op::NewSized { dst, kind: abi::OBJECT, .. } => put(out, code::NEW_OBJECT, (byte(*dst)?, 0, 0), 0),

@@ -48,6 +48,7 @@ struct Unit<'a, L: Lang> {
     frame: V,
     consts: V,
     upvals: V,
+    only: Option<*const crate::bytecode::Closure<L>>,
     budget: Option<Variable>,
     slots: Variable,
     vars: Vec<[Option<Variable>; 3]>,
@@ -129,6 +130,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             frame: jf,
             consts,
             upvals,
+            only: None,
             budget: None,
             slots,
             vars,
@@ -170,6 +172,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         swap(&mut self.frame, &mut u.frame);
         swap(&mut self.consts, &mut u.consts);
         swap(&mut self.upvals, &mut u.upvals);
+        swap(&mut self.only, &mut u.only);
         swap(&mut self.budget, &mut u.budget);
         swap(&mut self.slots, &mut u.slots);
         swap(&mut self.vars, &mut u.vars);

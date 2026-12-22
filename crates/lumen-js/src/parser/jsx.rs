@@ -256,6 +256,7 @@ fn jsx_arrow(body: Vec<Stmt>, strict: bool) -> Expr {
         is_generator: false,
         is_async: false,
         is_method: false,
+        fields: None,
         is_fn_expr: true,
         source: FnSource::None,
         scan: Cell::new(0),

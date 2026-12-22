@@ -586,6 +586,7 @@ fn class_plan(i: &mut Interp, c: &Gc, ptr: usize, func: &Function) -> Option<Cto
         .fields
         .iter()
         .map(|f| (Rc::from(f.key.as_str()), f.init.as_ref()))
+        .chain(func.fields.iter().flat_map(|f| f.iter()).map(|(k, v)| (k.clone(), v.as_ref())))
         .collect();
     let env = ci.field_env.clone();
     let parts = build(

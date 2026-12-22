@@ -716,10 +716,7 @@ pub(super) unsafe fn new_closure<L: Lang>(
     }
     lang.new_closure_in(
         parent,
-        Closure {
-            proto: child.clone(),
-            upvals: ups.into_boxed_slice(),
-        },
+        Closure::new(child.clone(), ups.into_boxed_slice()),
     )
 }
 

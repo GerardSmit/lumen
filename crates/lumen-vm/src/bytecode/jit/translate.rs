@@ -9,7 +9,7 @@ use super::analyze::{self, Analysis, Assume, Kind, RegSet};
 use super::helpers::{self, arith_index};
 use super::layout::{layout, Layout};
 use super::trace::{Action, Region};
-use super::{off, ExtJit, FloatMod, I32Op, Int32Op, IntDivSpec, IntRound, JitSpec, Truth, EXIT_DONE, EXIT_POLL, EXIT_SKIP, EXIT_SUSPEND, STATUS_SUSPEND};
+use super::{off, ExtJit, FloatMod, I32Op, Int32Op, IntDivSpec, IntRound, JitSpec, Switch, Truth, EXIT_DONE, EXIT_POLL, EXIT_SKIP, EXIT_SUSPEND, STATUS_SUSPEND};
 use crate::bytecode::insn::Insn;
 use crate::bytecode::op::{ArithOp, CmpOp, Op, CMP_NEGATE, NIL_NULL};
 use crate::bytecode::{Lang, Proto};
@@ -93,6 +93,8 @@ pub(crate) struct Hints<'a, V> {
     pub slots: Vec<(usize, super::FixedSlot)>,
     /// The language as the function is built for it (null: ahead of time).
     pub host: *const u8,
+    /// The closure the code is for, when it is the only one of the prototype (else null).
+    pub only: *const u8,
 }
 
 /// What an import id of an AOT compile ([`Hints::aot`]) names.
@@ -162,6 +164,10 @@ pub(crate) struct Rest {
     pub fact_exits: Vec<u32>,
     /// `Native::untaken`.
     pub untaken: Vec<u32>,
+    /// `Native::only`.
+    pub only: bool,
+    /// `Native::steady`.
+    pub steady: Vec<usize>,
     /// `Native::idle`.
     pub idle: Vec<u32>,
     /// `Native::inner`.
@@ -266,12 +272,19 @@ struct Tr<'a, 'f, L: Lang> {
     inlined: Vec<std::rc::Weak<Proto<L>>>,
     /// Values whose addresses the code compares.
     pins: Vec<Rc<dyn std::any::Any>>,
+    /// The words of the names of fields ([`IcFieldSpec::key`]) with what keeps them, by the prototype
+    /// and the constant.
+    names: std::collections::HashMap<(usize, usize), Option<(u64, Rc<dyn std::any::Any>)>>,
     /// Commit guards whose addresses the inlined calls embed.
     inline_checks: Vec<Box<inline::Check<L>>>,
     call_epoch: usize,
     aot: bool,
     /// The language, while a unit for this process is built.
     host: Option<*const L>,
+    /// The only closure of the prototype at hand.
+    only: Option<*const crate::bytecode::Closure<L>>,
+    /// The values behind the words native code has as constants, which `only` keeps.
+    known: std::collections::HashMap<u64, *const L::Value>,
     syms: Vec<Sym>,
     /// While a spliced callee's body is translated (see `splice`): the caller's frame and the
     /// byte offset of the callee's registers in the caller's.
@@ -290,6 +303,8 @@ struct Tr<'a, 'f, L: Lang> {
     borrow_end: usize,
     /// The register the current instruction writes such a copy into.
     borrow_def: Option<usize>,
+    /// The word being stored is owned already.
+    own_word: bool,
     /// What evaluates runs of the function's instructions on values (see `inline::stretch`).
     stretch: inline::Stretching,
 }
@@ -379,6 +394,7 @@ pub(super) fn build_region<L: Lang>(
         return Err(format!("{} registers", p.max_stack));
     }
     let h_exit_pcs = h.exit_pcs.clone();
+    let h_only = h.only;
     let inner_pcs = h.inner_pcs.clone();
     let (an, widen, ints, nums) = assumed(p, &spec, h)?;
     let mut func = Function::reusing(format!("vm:{}", p.name), Signature::new(vec![PTR], vec![Type::I64]));
@@ -460,7 +476,10 @@ pub(super) fn build_region<L: Lang>(
         cells: Vec::new(),
         inlined: Vec::new(),
         pins: Vec::new(),
+        names: std::collections::HashMap::new(),
         host: (!h.host.is_null()).then_some(h.host.cast()),
+        only: (!h.only.is_null()).then_some(h.only.cast()),
+        known: std::collections::HashMap::new(),
         inline_checks: Vec::new(),
         call_epoch: h.call_epoch,
         aot: h.aot,
@@ -473,6 +492,7 @@ pub(super) fn build_region<L: Lang>(
         borrowed: 0,
         borrow_end: 0,
         borrow_def: None,
+        own_word: false,
     };
     tr.reload();
     // A loop that leaves native code on every iteration (a generator's `yield`) would pay an
@@ -549,6 +569,16 @@ pub(super) fn build_region<L: Lang>(
         return Err(format!("a branch to {b} behind it"));
     }
     fb.finish();
+    let mut steady: Vec<usize> = Vec::new();
+    for (i, data) in func.insts.iter().enumerate() {
+        if let lumen_codegen::InstData::Load { addr, .. } = *data {
+            if func.mem_flags(lumen_codegen::Inst(i as u32)).class == super::STEADY_CLASS {
+                steady.extend(func.const_bits(addr).map(|at| at as usize));
+            }
+        }
+    }
+    steady.sort_unstable();
+    steady.dedup();
     let classes = Classes { jf_interp: lay.jf_interp, ctx_th: lay.ctx_th };
     guarded.sort_unstable();
     guarded.dedup();
@@ -572,6 +602,8 @@ pub(super) fn build_region<L: Lang>(
             read_guards,
             fact_exits,
             untaken,
+            only: !h_only.is_null(),
+            steady,
             idle,
             inner,
             cut,
@@ -1583,10 +1615,20 @@ impl<L: Lang> Tr<'_, '_, L> {
                 return;
             }
         }
-        if let (false, Src::Const(k), Some(rc)) = (self.aot, src, self.spec.rc) {
-            // SAFETY: immutable constant, VmValue tag at byte zero. Known
+        let known = match src {
+            Src::Const(k) if !self.aot => Some(std::ptr::from_ref(&self.p.consts[k])),
+            // SAFETY: the closure outlives the building of code for it.
+            Src::Upval(k) => self.only.map(|c| std::ptr::from_ref(unsafe { &(&(*c).upvals)[k] })),
+            _ => None,
+        };
+        if let (Some(value), Some(rc)) = (known, self.spec.rc) {
+            // SAFETY: immutable value, VmValue tag at byte zero. Known
             // counted constants (including functions) need no type dispatch.
-            let tag = unsafe { *std::ptr::from_ref(&self.p.consts[k]).cast::<u8>() };
+            let tag = unsafe { *value.cast::<u8>() };
+            if self.spec.trivial >> (tag & 63) & 1 != 0 && tag < 64 {
+                self.copy_boxed(dst, src);
+                return;
+            }
             if tag < 64 && rc.tags & (1 << tag) != 0 {
                 let (b, off) = self.src_addr(src);
                 self.rc_inc(b, off);
@@ -1646,16 +1688,52 @@ impl<L: Lang> Tr<'_, '_, L> {
         }
         let slow = self.fb.create_block();
         let done = self.fb.create_block();
+        // SAFETY: a `VmValue` starts with its tag.
+        let default_nil = unsafe { *std::ptr::from_ref(&L::Value::default()).cast::<u8>() } == self.spec.nil_tag;
+        let branch = self.branch_reads(c);
+        let tv = branch.map(|_| self.fb.append_block_param(done, Type::I32));
+        let entries = seq.next.is_some() && !self.aot && default_nil && self.p.jit.steps_entries(pc).is_some();
+        if entries {
+            self.fb.jump(slow, &[]);
+            self.fb.switch_to_block(slow);
+        } else {
+            self.index_step(insn, (&seq, &elem), default_nil, slow, done, tv.is_some())?;
+            self.fb.switch_to_block(slow);
+            self.fb.mark_cold();
+        }
+        if let Some(next) = seq.next.filter(|_| !self.aot && default_nil) {
+            let f = self.helper(next as usize, &[PTR, PTR, PTR], Some(Type::I32));
+            let (at, to) = (self.slot_addr(b), self.slot_addr(a));
+            let r = self.fb.call_fn(f, &[self.lang, at, to])[0];
+            let two = self.i32c(2);
+            let stepped = self.fb.icmp(IntCC::Ne, r, two);
+            let (put, other) = (self.fb.create_block(), self.fb.create_block());
+            self.fb.brif(stepped, put, &[], other, &[]);
+            self.fb.switch_to_block(put);
+            self.store_bool(c, r)?;
+            self.fb.jump(done, &[r][..usize::from(tv.is_some())]);
+            self.fb.switch_to_block(other);
+            self.fb.mark_cold();
+        }
+        match (branch, tv) {
+            (Some(at), Some(tv)) => self.truth_join(pc, insn, c, at, done, tv),
+            _ => self.generic_join(pc, insn, done),
+        }
+    }
+
+    /// The step `insn` by index, to `done`, with whether there was an element if `tells`; to `slow`
+    /// when it takes something else.
+    fn index_step(
+        &mut self, insn: &Insn, (seq, elem): (&super::SequenceSpec<L>, &super::ElemSpec), default_nil: bool, slow: Block, done: Block, tells: bool,
+    ) -> Result<(), String> {
+        let (a, b, c) = (insn.a(), insn.b(), insn.c());
+        let position = b + 1;
         let t = self.tag(position);
         let ok = self.is_tag(t, self.spec.num_tag);
         self.guard_or(ok, slow);
         let s = self.slots();
         let index = self.fb.load(MemKind::F64, s, Self::roff(position) + PAYLOAD);
         let on = self.slot_addr(b);
-        let branch = self.branch_reads(c);
-        let tv = branch.map(|_| self.fb.append_block_param(done, Type::I32));
-        // SAFETY: a `VmValue` starts with its tag.
-        let default_nil = unsafe { *std::ptr::from_ref(&L::Value::default()).cast::<u8>() } == self.spec.nil_tag;
         let end = default_nil.then(|| {
             let n = (seq.len)(&mut self.fb, on, slow);
             let more = self.fb.fcmp(FloatCC::Lt, index, n);
@@ -1675,21 +1753,16 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.store(MemKind::F64, s, next, Self::roff(position) + PAYLOAD);
         let yes = self.i32c(1);
         self.store_bool(c, yes)?;
-        self.fb.jump(done, &[yes][..usize::from(tv.is_some())]);
+        self.fb.jump(done, &[yes][..usize::from(tells)]);
         if let Some(end) = end {
             self.fb.switch_to_block(end);
             self.drop_regs(&[a], true);
             let (yes, no) = (self.i32c(1), self.i32c(0));
             self.store_bool(position, yes)?;
             self.store_bool(c, no)?;
-            self.fb.jump(done, &[no][..usize::from(tv.is_some())]);
+            self.fb.jump(done, &[no][..usize::from(tells)]);
         }
-        self.fb.switch_to_block(slow);
-        self.fb.mark_cold();
-        match (branch, tv) {
-            (Some(at), Some(tv)) => self.truth_join(pc, insn, c, at, done, tv),
-            _ => self.generic_join(pc, insn, done),
-        }
+        Ok(())
     }
 
     /// Join the fallback with a fast path that already wrote its result.
@@ -1782,27 +1855,29 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// one of its exits is taken at least once for every eight times it stays. The counts are four
     /// bits, halved together when staying saturates: a loop running long between exits shows two
     /// exits over a saturated count until it next stays.
-    fn few_trips(&self, h: usize) -> bool {
+    fn few_trips(&self, h: usize) -> Option<u8> {
         if !L::BRANCH_FEEDBACK || self.aot {
-            return false;
+            return None;
         }
         let (head, back) = (self.an.headers[h].pc, self.an.headers[h].back);
         let inside = |t: usize| (head..=back).contains(&t);
         let first = self.an.at[head] as usize;
-        self.an.insns[first..].iter().take_while(|(pc, _)| *pc <= back).any(|&(pc, i)| {
+        self.an.insns[first..].iter().take_while(|(pc, _)| *pc <= back).find_map(|&(pc, i)| {
             let conditional = matches!(
                 i.op(),
                 Some(Op::JumpIf | Op::JumpIfNot | Op::JumpIfNil | Op::JumpIfEq | Op::JumpIfNe | Op::JumpIfLt | Op::JumpIfLe | Op::JumpIfGt | Op::JumpIfGe)
             );
-            let Some(target) = i.target(pc).filter(|_| conditional) else { return false };
+            let target = i.target(pc).filter(|_| conditional)?;
             let next = pc + i.len as usize;
             let (fell, jumped) = self.p.jit.branch_counts(pc, i);
             let (stay, leave) = match (inside(next), inside(target)) {
                 (true, false) => (fell, jumped),
                 (false, true) => (jumped, fell),
-                _ => return false,
+                _ => return None,
             };
-            leave > 0 && (stay as u32) < 8 * leave as u32 && (stay, leave) != (15, 2)
+            let steady = self.p.jit.steady_run(pc, i);
+            let few = leave > 0 && (stay as u32) < 8 * leave as u32 && (stay, leave) != (15, 2);
+            (few || steady.is_some()).then(|| steady.unwrap_or(0))
         })
     }
 
@@ -2090,8 +2165,8 @@ impl<L: Lang> Tr<'_, '_, L> {
     pub(super) fn handle_truth(&mut self, t: V, base: V, o: i32, join: Block) {
         for (tag, rule) in self.spec.truth.iter().enumerate().take(64) {
             let (off, flag) = match *rule {
-                Truth::Flag(off) => (off, true),
-                Truth::Len(off) => (off, false),
+                Truth::Flag(off, switch) => (off, Some(switch)),
+                Truth::Len(off) => (off, None),
                 _ => continue,
             };
             let is_t = self.is_tag(t, tag as u8);
@@ -2106,8 +2181,14 @@ impl<L: Lang> Tr<'_, '_, L> {
     }
 
     /// [`Self::handle_truth`] for handle pointer `ptr`: to `join` with the truth, or to `other`.
-    pub(super) fn handle_truth_at(&mut self, ptr: V, off: i32, flag: bool, join: Block, other: Block) {
-        if flag {
+    pub(super) fn handle_truth_at(&mut self, ptr: V, off: i32, flag: Option<&'static Switch>, join: Block, other: Block) {
+        if let Some(switch) = flag {
+            let is_off = self.is_off(switch);
+            let yes = self.i32c(1);
+            let ask = self.fb.create_block();
+            self.fb.brif(is_off, join, &[yes], ask, &[]);
+            self.fb.switch_to_block(ask);
+            self.fb.mark_cold();
             let b = self.fb.load(MemKind::I32U8, ptr, off);
             let zero = self.i32c(0);
             let set = self.fb.icmp(IntCC::Ne, b, zero);
@@ -2243,6 +2324,13 @@ impl<L: Lang> Tr<'_, '_, L> {
         let live = self.an.live_in[k];
         let mut regs = Vec::new();
         let fail = self.fb.create_block();
+        if self.only.is_some() {
+            let at = self.ptrc(self.p.closures.as_ptr() as i64);
+            let made = self.fb.load(MemKind::I32, at, 0);
+            let one = self.i32c(1);
+            let ok = self.fb.icmp(IntCC::Eq, made, one);
+            self.guard_or(ok, fail);
+        }
         for r in 0..self.n() {
             let kind = self.an.kind_in(k, r);
             if let (Some(var), true) = (self.var_of(r, kind), live.contains(r)) {
@@ -2460,8 +2548,9 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
             if self.an.leader[k] {
                 if let Ok(h) = self.an.headers.binary_search_by_key(&pc, |h| h.pc) {
-                    if self.few_trips(h) {
-                        self.fb.mark_few_trips();
+                    if let Some(trips) = self.few_trips(h) {
+                        crate::bytecode::jit::log_with(|| format!("{}: loop at {pc} runs {trips} times each", self.p.name));
+                        self.fb.mark_few_trips(trips);
                     }
                     self.poll_check(pc);
                 }
@@ -2595,6 +2684,9 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.sync_set(&used);
         if !L::jit_helper(op) {
             self.exit(pc, EXIT_RESUME);
+            return Ok(());
+        }
+        if b != 0 && self.word_native(pc, a, b - 1, c)? {
             return Ok(());
         }
         if self.spec.call.is_some() {
@@ -3060,6 +3152,11 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
             Op::JumpIfNil => {
                 let target = insn.target(pc).ok_or("jump target")?;
+                // A register kept unboxed holds a number or a boolean, whatever its slot says.
+                if self.kind(a) != Kind::Boxed {
+                    self.goto(if insn.aux & CMP_NEGATE != 0 { target } else { next });
+                    return Ok(());
+                }
                 let t = self.tag(a);
                 let mut nil = self.is_tag(t, self.spec.nil_tag);
                 if let (true, Some(null)) = (insn.aux & NIL_NULL != 0, self.spec.null_tag) {
@@ -4212,7 +4309,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     #[allow(clippy::too_many_arguments)]
     fn equal(
         &mut self, pc: usize, insn: &Insn, dst: u8, x: usize, y: usize, negate: bool, identity: u64, alike: u64,
-        loose: Option<unsafe extern "C" fn() -> u32>,
+        loose: Option<&'static Switch>,
     ) -> Result<(), String> {
         let unboxed = |t: &Self, r: usize| match (t.var(r), t.kind(r)) {
             (Some(v), k @ (Kind::Num | Kind::Bool)) => Ok(Some((k, v))),
@@ -4297,7 +4394,7 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// [`Tr::equal`] of two boxed registers: the result to `done`, undecided pairs to `slow`.
     #[allow(clippy::too_many_arguments)]
-    fn equal_boxed(&mut self, x: usize, y: usize, identity: u64, alike: u64, loose: Option<unsafe extern "C" fn() -> u32>, done: Block, slow: Block) {
+    fn equal_boxed(&mut self, x: usize, y: usize, identity: u64, alike: u64, loose: Option<&'static Switch>, done: Block, slow: Block) {
         let alike_b = self.fb.create_block();
         let rest = self.fb.create_block();
         let cmp = self.fb.create_block();
@@ -4328,17 +4425,23 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// A pair of an `alike` value and another of an [`ExtJit::Equal`]: unequal, unless `loose`
     /// says other values may equal the alike ones now.
-    fn unlike(&mut self, loose: Option<unsafe extern "C" fn() -> u32>, done: Block, slow: Block) {
+    fn unlike(&mut self, loose: Option<&'static Switch>, done: Block, slow: Block) {
         let zero = self.i32c(0);
         match loose {
-            Some(f) => {
-                let f = self.helper(f as usize, &[], Some(Type::I32));
-                let st = self.fb.call_fn(f, &[])[0];
-                let strict = self.fb.icmp(IntCC::Eq, st, zero);
+            Some(switch) => {
+                let strict = self.is_off(switch);
                 self.fb.brif(strict, done, &[zero], slow, &[]);
             }
             None => self.fb.jump(done, &[zero]),
         }
+    }
+
+    /// Whether `switch` is off.
+    fn is_off(&mut self, switch: &'static Switch) -> V {
+        let at = self.static_addr(switch.byte() as usize);
+        let on = self.fb.load(MemKind::I32U8, at, 0);
+        let zero = self.i32c(0);
+        self.fb.icmp(IntCC::Eq, on, zero)
     }
 
     /// `Lang::equals` of two boxed registers where their tags decide it ([`EqSpec`]): the
@@ -4407,6 +4510,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                     let bytes = self.fb.create_block();
                     self.fb.brif(differ, done, &[no], bytes, &[]);
                     self.fb.switch_to_block(bytes);
+                    self.apart_by_hash(px, py, sized, done);
                     let f = self.helper(eq as usize, &[PTR, PTR], Some(Type::I32));
                     self.fb.func.set_func_effects(f, lumen_codegen::CallEffects::reads(AliasSet::of(AliasClass::HEAP)));
                     let r = self.fb.call_fn(f, &[px, py])[0];
@@ -4415,6 +4519,20 @@ impl<L: Lang> Tr<'_, '_, L> {
                 None => self.fb.brif(differ, done, &[no], slow, &[]),
             }
         }
+    }
+
+    /// To `done` with 0 where the hashes kept with the values at `px` and `py` tell them apart.
+    pub(super) fn apart_by_hash(&mut self, px: V, py: V, sized: super::SizedEq, done: Block) {
+        let Some((at, least)) = sized.hash else { return };
+        let (hx, hy) = (self.fb.load(MemKind::I32, px, at), self.fb.load(MemKind::I32, py, at));
+        let least = self.i32c(i64::from(least));
+        let (kx, ky) = (self.fb.icmp(IntCC::Uge, hx, least), self.fb.icmp(IntCC::Uge, hy, least));
+        let known = self.fb.binary(BinaryOp::Band, kx, ky);
+        let differ = self.fb.icmp(IntCC::Ne, hx, hy);
+        let apart = self.fb.binary(BinaryOp::Band, known, differ);
+        let (no, rest) = (self.i32c(0), self.fb.create_block());
+        self.fb.brif(apart, done, &[no], rest, &[]);
+        self.fb.switch_to_block(rest);
     }
 
     /// Whether boxed registers `x` and `y`, both of tag `tx` (one compared by payload), hold
@@ -4638,7 +4756,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
             _ => {
                 let f = self.num_unguarded(r);
-                emit::wrapping_i32(&mut self.fb, f)
+                emit::to_int32(&mut self.fb, f)
             }
         }
     }

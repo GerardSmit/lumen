@@ -35,11 +35,13 @@ pub(crate) const BIT_KINDS: [ArithKind; 6] = [
 ];
 
 /// What an arithmetic op at a marked site means when its operand is not a number (see
-/// [`Data::mark`]): `x++` / `x--` are `ToNumeric(x) ± 1` (BigInt included).
+/// [`Data::mark`]): `x++` / `x--` are `ToNumeric(x) ± 1` (BigInt included), and their old value is
+/// `ToNumeric(x)` alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Mark {
     Inc,
     Dec,
+    Same,
 }
 
 /// The JS side of a prototype that Lumen IR wrote.
@@ -66,6 +68,18 @@ pub(crate) struct IrFunction {
     pub(crate) cleanup: Box<[u32]>,
     /// The object literals with fixed keys, by the aux word of their instruction.
     pub(crate) templates: Box<[Template]>,
+    /// The containers of constants, by the aux word of their instruction.
+    pub(crate) literals: Box<[Literal]>,
+}
+
+/// What a container literal that holds only constants makes.
+pub(crate) enum Literal {
+    Value(crate::value::Value),
+    List(Box<[Literal]>),
+    /// An object of the template with this number: the values of its keys, in order.
+    Record(u32, Box<[Literal]>),
+    /// An object with keys that no template can have.
+    Fields(Box<[(crate::value::Value, Literal)]>),
 }
 
 /// The keys of an object literal, and the shape its objects share once the first is made.

@@ -285,18 +285,33 @@ pub fn float_truth(fb: &mut FunctionBuilder<'_>, x: Value, nan_is_false: bool) -
     }
 }
 
-/// Truncate a double modulo 2^32. In range a single signed conversion
+/// The value of `ToJsInt32` of `v` that is plain from where `v` comes from.
+fn plain_i32(fb: &mut FunctionBuilder<'_>, v: Value) -> Option<Value> {
+    use lumen_codegen::{eval, InstData, ValueDef};
+    if let Some(bits) = fb.func.i32_roundtrip(v, ConvOp::ToJsInt32) { return Some(bits); }
+    let ValueDef::Result(inst, 0) = fb.func.values[fb.func.resolve(v).index()].def else { return None };
+    let InstData::F64const { bits } = *fb.func.inst(inst) else { return None };
+    let n = eval::convert(ConvOp::ToJsInt32, Type::F64, Type::I32, bits)?;
+    Some(fb.iconst(Type::I32, n as i32 as i64))
+}
+
+/// Truncate a double modulo 2^32 in one instruction, whose usual case every backend makes short.
+pub fn to_int32(fb: &mut FunctionBuilder<'_>, v: Value) -> Value {
+    plain_i32(fb, v).unwrap_or_else(|| fb.convert(ConvOp::ToJsInt32, Type::I32, v))
+}
+
+/// The number the low 32 bits of the product of two doubles taken as 32-bit integers are.
+pub fn wrapping_mul(fb: &mut FunctionBuilder<'_>, x: Value, y: Value) -> Value {
+    let z = fb.binary(BinaryOp::Imul, x, y);
+    fb.convert(ConvOp::FromSint, Type::F64, z)
+}
+
+/// [`to_int32`] with the usual case apart. In range a single signed conversion
 /// followed by the low word suffices. Keep the full reduction for large
 /// magnitudes, infinities and NaNs off the hot path.
 pub fn wrapping_i32(fb: &mut FunctionBuilder<'_>, v: Value) -> Value {
-    use lumen_codegen::{eval, InstData, ValueDef};
-    if let Some(bits) = fb.func.i32_roundtrip(v, ConvOp::ToJsInt32) { return bits; }
-    if let ValueDef::Result(inst, 0) = fb.func.values[fb.func.resolve(v).index()].def {
-        if let InstData::F64const { bits } = *fb.func.inst(inst) {
-            if let Some(n) = eval::convert(ConvOp::ToJsInt32, Type::F64, Type::I32, bits) {
-                return fb.iconst(Type::I32, n as i32 as i64);
-            }
-        }
+    if let Some(known) = plain_i32(fb, v) {
+        return known;
     }
     let fits = magnitude_below(fb, v, 9223372036854775808.0);
     let (fast, slow, join) = (fb.create_block(), fb.create_block(), fb.create_block());

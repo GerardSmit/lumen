@@ -203,7 +203,7 @@ pub struct MathCall {
 }
 
 /// A native that calls its one argument on each element of its receiver, in index order, with
-/// `(element, index, receiver)`, until a result decides ([`Lang::each_call`]).
+/// `(element, index, receiver)`, until a result decides or to the end ([`Lang::each_call`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EachOp {
     /// Stops at the first truthy result and returns true; else false.
@@ -214,6 +214,17 @@ pub enum EachOp {
     Find,
     /// Stops at the first truthy result and returns its index; else -1.
     FindIndex,
+    /// Returns a new list of the elements with a truthy result.
+    Filter,
+    /// Returns a new list of the results.
+    Map,
+}
+
+impl EachOp {
+    /// Whether it returns a new list.
+    pub fn lists(self) -> bool {
+        matches!(self, EachOp::Filter | EachOp::Map)
+    }
 }
 
 /// A language's math functions by the address of their native code.

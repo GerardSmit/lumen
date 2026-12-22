@@ -254,6 +254,25 @@ fn species_is_default_array(i: &Interp, ctor: &Gc) -> bool {
     matches!(gb.call, Callable::Native(f) if f as usize == nf_species_getter as NativeFn as usize)
 }
 
+/// Fast proof that ArraySpeciesCreate of `o` makes an ordinary Array without running any user code:
+/// an ordinary Array with no own `constructor`, whose prototype is the realm's Array.prototype
+/// holding the unmodified Array constructor as a data property.
+pub(crate) fn makes_arrays(i: &Interp, o: &Gc) -> bool {
+    {
+        let b = o.borrow();
+        // (A split view's property map holds only `length`.)
+        let array = b.ic_plain.get() && matches!(b.exotic, Exotic::Array) || b.exotic == Exotic::SplitView;
+        if !array || !b.proto.as_ref().is_some_and(|p| Gc::ptr_eq(p, &i.array_proto)) || b.props.get("constructor").is_some() {
+            return false;
+        }
+    }
+    let c = match i.array_proto.borrow().props.get("constructor") {
+        Some(p) if !p.accessor() => p.value(),
+        _ => return false,
+    };
+    matches!(&c, Value::Obj(c) if species_is_default_array(i, c))
+}
+
 /// ArraySpeciesCreate(original, len), except that the default outcome (a fresh ordinary Array,
 /// unreachable from JS until the caller returns it) is reported as `None` so the caller can
 /// accumulate elements natively. `Some(a)` is the (possibly species-constructed) result the
@@ -263,40 +282,11 @@ pub(super) fn species(
     original: &Value,
     len: usize,
 ) -> Result<Option<Value>, Value> {
-    // Fast proof that the default route would be taken without running any user code: an
-    // ordinary Array with no own `constructor`, whose prototype is the realm's Array.prototype
-    // holding the unmodified Array constructor as a data property.
-    if let Value::Obj(o) = original {
-        let fast = {
-            let b = o.borrow();
-            // (A split view's property map holds only `length`.)
-            ((b.ic_plain.get() && matches!(b.exotic, Exotic::Array))
-                || b.exotic == Exotic::SplitView)
-                && b.proto
-                    .as_ref()
-                    .is_some_and(|p| Gc::ptr_eq(p, &i.array_proto))
-                && b.props.get("constructor").is_none()
-        };
-        if fast {
-            let c = {
-                let ap = i.array_proto.borrow();
-                match ap.props.get("constructor") {
-                    Some(p) if !p.accessor() => match p.value() {
-                        Value::Obj(c) => Some(c),
-                        _ => None,
-                    },
-                    _ => None,
-                }
-            };
-            if let Some(c) = c {
-                if species_is_default_array(i, &c) {
-                    if len as u64 > 4294967295 {
-                        return Err(i.make_error("RangeError", "invalid array length"));
-                    }
-                    return Ok(None);
-                }
-            }
+    if matches!(original, Value::Obj(o) if makes_arrays(i, o)) {
+        if len as u64 > 4294967295 {
+            return Err(i.make_error("RangeError", "invalid array length"));
         }
+        return Ok(None);
     }
     let (v, default) = array_species_create_ex(i, original, len)?;
     Ok(if default { None } else { Some(v) })
@@ -426,7 +416,8 @@ pub(super) fn array_map(i: &mut Interp, this: Value, args: &[Value]) -> Result<V
     while k < len {
         #[cfg(feature = "compiler")]
         if out.slow.is_none() && f.walks(i, Walk::Map, Some(&o), len - k) {
-            out.slow = Some(i.make_array(std::mem::take(&mut out.fast)));
+            // The length may be far more than the elements there are.
+            out.slow = Some(i.make_array_with_room(std::mem::take(&mut out.fast), len.min(1 << 16)));
             out.slow = Some(f.walk(i, &ov, k, len, out.slow.take().unwrap_or_default(), Value::Undefined)?);
             let r = out.finish(i, None)?;
             // Holes at the end are part of the length only.

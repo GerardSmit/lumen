@@ -11,6 +11,8 @@ use std::rc::Rc;
 // Per-object modules split out of this file (behavior-preserving). Shared helpers remain here and
 // are reachable from each submodule via `use super::*`.
 mod array_fast;
+#[cfg(feature = "jit")]
+pub(crate) use array_fast::makes_arrays;
 mod array_iterator;
 mod atomics;
 pub(crate) mod collection_data;
@@ -39,6 +41,10 @@ pub(crate) mod reflect;
 mod regexp;
 mod shadowrealm;
 mod string_code_point;
+#[cfg(feature = "jit")]
+pub(crate) mod string_words;
+#[cfg(feature = "jit")]
+pub(crate) mod quick;
 mod string_substring;
 pub(crate) mod vm_context;
 pub(crate) use string_code_point::nf_code_point_at;
@@ -2751,7 +2757,7 @@ fn is_constructor_value(v: &Value) -> bool {
     matches!(v, Value::Obj(o) if {
         let b = o.borrow();
         match &b.call {
-            Callable::None | Callable::SplitView(_) | Callable::View(_) => false,
+            Callable::None | Callable::SplitView(_) | Callable::View(_) | Callable::Entries(_) | Callable::Cursor(_) => false,
             // A user function's constructability is determined by its shape: arrows, methods,
             // generators and async functions are never constructors (a generator still has a
             // `prototype` property, so the fallback below would misclassify it).
@@ -3675,7 +3681,7 @@ fn install_object(it: &mut Interp) {
         }
         Ok(Value::Obj(result))
     });
-    it.def_method(&ctor, "keys", 1, |i, _this, args| object_keys_array(i, arg(args, 0)));
+    it.def_method(&ctor, "keys", 1, nf_object_keys);
     it.def_method(&ctor, "getOwnPropertyNames", 1, |i, _this, args| {
         let o = to_object_arg(i, arg(args, 0), "Object.getOwnPropertyNames")?;
         ab(i.defer_trigger(&o, None))?;
@@ -4001,16 +4007,8 @@ fn install_object(it: &mut Interp) {
     it.def_method(&ctor, "is", 2, |_i, _this, args| {
         Ok(Value::Bool(same_value(&arg(args, 0), &arg(args, 1))))
     });
-    it.def_method(&ctor, "values", 1, |i, _this, args| {
-        let o = to_object_arg(i, arg(args, 0), "Object.values")?;
-        ab(i.defer_trigger(&o, None))?;
-        enumerable_own_value_list(i, &Value::Obj(o), false)
-    });
-    it.def_method(&ctor, "entries", 1, |i, _this, args| {
-        let o = to_object_arg(i, arg(args, 0), "Object.entries")?;
-        ab(i.defer_trigger(&o, None))?;
-        enumerable_own_value_list(i, &Value::Obj(o), true)
-    });
+    it.def_method(&ctor, "values", 1, nf_object_values);
+    it.def_method(&ctor, "entries", 1, nf_object_entries);
     it.def_method(&ctor, "fromEntries", 1, |i, _this, args| {
         // RequireObjectCoercible(iterable).
         let iterable = arg(args, 0);
@@ -5315,7 +5313,7 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
                         nf.borrow().call,
                         Callable::Native(f)
                             if f as usize == collections::map_set_iter_next as NativeFn as usize
-                    ) && it_obj.borrow().props.get("__ci_coll").is_some() =>
+                    ) && matches!(it_obj.borrow().call, Callable::Cursor(_)) =>
                 {
                     Some(it_obj.clone())
                 }
@@ -5539,14 +5537,16 @@ fn array_find_index(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value
 }
 
 /// The element walk native `f` (by its address) runs: `Array.prototype`'s `some`, `every`,
-/// `find` and `findIndex`.
+/// `find`, `findIndex`, `filter` and `map`.
 pub(crate) fn each_fn(f: usize) -> Option<lumen_vm::bytecode::EachOp> {
     use lumen_vm::bytecode::EachOp;
-    let walks: [(NativeFn, EachOp); 4] = [
+    let walks: [(NativeFn, EachOp); 6] = [
         (array_some, EachOp::Any),
         (array_every, EachOp::All),
         (array_find_value, EachOp::Find),
         (array_find_index, EachOp::FindIndex),
+        (array_fast::array_filter, EachOp::Filter),
+        (array_fast::array_map, EachOp::Map),
     ];
     walks.iter().find(|(g, _)| *g as usize == f).map(|&(_, op)| op)
 }
@@ -9250,6 +9250,22 @@ pub(crate) fn nf_string_slice(i: &mut Interp, this: Value, args: &[Value]) -> Re
 }
 
 /// `Object.keys(target)`: the enumerable own string keys as an array.
+fn nf_object_keys(i: &mut Interp, _: Value, args: &[Value]) -> Result<Value, Value> {
+    object_keys_array(i, arg(args, 0))
+}
+
+fn nf_object_values(i: &mut Interp, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let o = to_object_arg(i, arg(args, 0), "Object.values")?;
+    ab(i.defer_trigger(&o, None))?;
+    enumerable_own_value_list(i, &Value::Obj(o), false)
+}
+
+fn nf_object_entries(i: &mut Interp, _: Value, args: &[Value]) -> Result<Value, Value> {
+    let o = to_object_arg(i, arg(args, 0), "Object.entries")?;
+    ab(i.defer_trigger(&o, None))?;
+    enumerable_own_value_list(i, &Value::Obj(o), true)
+}
+
 pub(crate) fn object_keys_array(i: &mut Interp, target: Value) -> Result<Value, Value> {
     let o = to_object_arg(i, target, "Object.keys")?;
     if let Some(keys) = i.object_keys_fast(&o) {

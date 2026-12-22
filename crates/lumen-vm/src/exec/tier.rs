@@ -118,7 +118,7 @@ pub const CALL_MASK: u32 = if cfg!(target_family = "wasm") { (1 << 7) - 1 } else
 /// microseconds per op while interpreting one costs tens of nanoseconds, so a large function,
 /// which runs only part of its ops per call, needs proportionally more calls.
 /// Four times as many in the browser (see [`LOOP_HEAT`]).
-pub const FN_CALLS_PER_OP: u32 = if cfg!(target_family = "wasm") { 64 } else { 16 };
+pub const FN_CALLS_PER_OP: u32 = if cfg!(target_family = "wasm") { 32 } else { 8 };
 /// Resume exits at one pc before its speculation there is widened.
 pub const DEOPT_LIMIT: u32 = 32;
 /// Eviction rounds after a failed executable allocation (each frees twice the bytes asked).

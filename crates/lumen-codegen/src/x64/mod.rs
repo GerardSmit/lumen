@@ -190,6 +190,7 @@ pub fn compile_owned_aligned(
         Legal {
             checked_i32: true,
             checked_i64: true,
+            least_out_of_range: true,
             js_to_i32: false,
             from_u64: false,
             to_uint: false,

@@ -128,6 +128,10 @@ pub(crate) struct State {
     pub(crate) callbacks: u32,
     #[cfg(feature = "compiler")]
     pub(crate) walks: super::walk::Walks,
+    /// Where native code leaves the elements of an array that a method will return (see
+    /// `walk::LIST`).
+    #[cfg(feature = "jit")]
+    pub(crate) room: Vec<u64>,
     /// The debugger attached to JS on the shared loop (`debugger;` stops in it).
     pub(crate) debug: lumen_vm::bytecode::debug::DebugSlot<JsLang>,
 }
@@ -331,7 +335,7 @@ pub(crate) fn run_main(i: &mut Interp, c: &Closure<JsLang>, env: &Env, this: Val
 }
 
 pub(crate) use lang::strict_equals;
-pub(crate) use translate::{ext as extension, Data, IrFunction, Mark, Template, FN_ARROW, FN_DERIVED, FN_PLAIN, FN_PRIMED, FN_STRICT, FN_SUSPENDS};
+pub(crate) use translate::{ext as extension, Data, IrFunction, Literal, Mark, Template, FN_ARROW, FN_DERIVED, FN_PLAIN, FN_PRIMED, FN_STRICT, FN_SUSPENDS};
 
 impl State {
     /// The environment of the innermost frame.
@@ -389,18 +393,13 @@ pub(crate) fn direct_closure(o: &crate::value::Gc) -> Option<&Closure<JsLang>> {
     Some(unsafe { &*c })
 }
 
+/// On once an [[IsHTMLDDA]] object exists, which is false and equals `null` and `undefined`
+/// loosely, as no other object is.
+#[cfg(feature = "jit")]
+pub(crate) static HTML_DDA: lumen_vm::bytecode::jit::Switch = lumen_vm::bytecode::jit::Switch::new();
+
 /// Some thread has more than one realm (see [`NO_DIRECT`]): the closures cached in function
 /// objects are not trusted.
-/// Whether an [[IsHTMLDDA]] object exists, which equals `null` and `undefined` loosely. Native
-/// code asks ([`html_dda_exists`]) before it calls another value unequal to them.
-pub(crate) static HTML_DDA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Whether [`HTML_DDA`] is set, for native code.
-#[cfg(feature = "jit")]
-pub(crate) unsafe extern "C" fn html_dda_exists() -> u32 {
-    HTML_DDA.load(std::sync::atomic::Ordering::Relaxed) as u32
-}
-
 static ANY_NO_DIRECT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// [`direct_closure`] without the cache; caches a closure that stays valid for the function

@@ -85,6 +85,11 @@ fn visit_object_head<V: Visitor<Object>>(object: &Object, v: &mut V) {
                 v.strong(&ManuallyDrop::new(unsafe { Gc::from_raw(p) }));
             }
         }
+        Callable::Cursor(cursor) => {
+            if let Some(over) = &cursor.over {
+                v.strong(over);
+            }
+        }
         Callable::Iterator(parts) => {
             for part in parts.iter() {
                 if let Value::Obj(object) = part {

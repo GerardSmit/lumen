@@ -355,7 +355,6 @@ pub(super) unsafe fn bind<L: Lang>(
     let e = lang.jit_call_epoch();
     let epoch = if e.is_null() { 0 } else { *e };
     let binds = ways[0].rebinds;
-    let first = ways[1].rebinds as usize;
     // Pointer-wide: on 32-bit hosts the payload's upper half is padding.
     let word = *((v as *const L::Value as *const u8).add(crate::value::VALUE_LAYOUT.payload_offset) as *const usize) as u64;
     // Native code looks at the first way itself: one found often in a row takes its place.
@@ -371,15 +370,15 @@ pub(super) unsafe fn bind<L: Lang>(
         }
         return (ways[k].closure, &ways[k]);
     }
+    // The first way where it can be: a function made anew for a loop around the call is called again.
     // SAFETY: a bound way pins its callee, which holds the closure.
-    let twin = (0..super::CALL_WAYS).map(|k| (first + k) % super::CALL_WAYS).find(|&k| {
+    let twin = (0..super::CALL_WAYS).find(|&k| {
         ways[k].key != 0 && ways[k].epoch == epoch && Rc::ptr_eq(&(*ways[k].closure).proto, &(*cl).proto)
     });
     let free = ways.iter().position(|w| w.key == 0);
     let alternates = binds < super::CALL_REBINDS && free.is_some() && ways.iter().any(|w| w.left == word);
     let way = match twin {
         Some(k) if !alternates => {
-            ways[1].rebinds = (k as u32 + 1) % super::CALL_WAYS as u32;
             let oldest = ways[2].rebinds as usize;
             ways[oldest].left = ways[k].key;
             ways[2].rebinds = (oldest as u32 + 1) % super::CALL_WAYS as u32;

@@ -74,7 +74,7 @@ impl Interp {
                 }
                 (pointer, store.into())
             }));
-        self.map_data.extend(parcel.side.maps.drain());
+        self.map_data.extend(parcel.side.maps.drain().map(|(pointer, data)| (pointer, data.into())));
         self.typed_arrays.extend(parcel.side.typed.drain());
         self.ta_cache_clear();
         self.ta_buffer.extend(parcel.side.ta_buffer.drain());

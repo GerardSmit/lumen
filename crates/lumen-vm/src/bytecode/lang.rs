@@ -1130,6 +1130,11 @@ pub trait Lang: Sized + 'static {
     /// compiling, where the language expects that to stay.
     #[cfg(feature = "jit")]
     const JIT_STEADY_FIELD: Option<super::jit::SteadyFieldFn<Self>> = None;
+    /// What a `GetField` of constant `k` of a prototype reads from every value of the one kind its site
+    /// saw, where one object holds the fields of all of them (as the methods of texts) and the
+    /// language expects that to stay.
+    #[cfg(feature = "jit")]
+    const JIT_KIND_FIELD: Option<super::jit::KindFieldFn<Self>> = None;
     /// The value the `GetField` at `pc` of prototype `p` reads from the value at `obj` when its
     /// cache misses, in a callee native code runs in place (see `FrameLeaves::inline`): its word
     /// in the packed layout of [`Lang::JIT_FIELD`], borrowed, or the layout's hole when the read
@@ -1222,6 +1227,10 @@ pub trait Lang: Sized + 'static {
     /// every index; misses when the receiver is not such a list.
     #[cfg(feature = "jit")]
     const JIT_EACH: Option<for<'f> fn(&mut lumen_codegen::FunctionBuilder<'f>, lumen_codegen::Value, lumen_codegen::Block) -> lumen_codegen::Value> = None;
+
+    /// How native code makes the list of a walk that returns one ([`EachOp::lists`]).
+    #[cfg(feature = "jit")]
+    const JIT_EACH_LIST: Option<super::jit::EachList> = None;
 
     /// Whether extension `insn` always raises: nothing runs behind it.
     fn ext_raises(insn: &Insn) -> bool {

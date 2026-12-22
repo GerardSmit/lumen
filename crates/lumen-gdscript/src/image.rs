@@ -516,7 +516,7 @@ impl Dec<'_> {
                 let proto = image::decode(bytes, self)?;
                 self.protos.push(proto.clone());
                 let upvals = (0..r.count()?).map(|_| self.value(r)).collect::<Result<Vec<_>, _>>()?;
-                let f = GdFn { cl: Closure { proto, upvals: upvals.into() } };
+                let f = GdFn { cl: Closure::new(proto, upvals.into()) };
                 g.borrow_mut().kind = if kind == S_COFUNC { ObjKind::CoClosure(f) } else { ObjKind::Closure(f) };
             }
             S_ARRAY => {

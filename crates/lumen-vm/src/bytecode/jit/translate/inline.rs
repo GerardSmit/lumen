@@ -4,12 +4,15 @@
 //! without a frame. Its stores wait until the body's last guard, so any guard that fails
 //! (another callee, a cache miss, a non-number operand) branches to the real call, which starts
 //! over.
+mod loops;
 mod made;
 mod memory;
 mod resume;
 mod stretch;
 
 pub(super) use stretch::Stretching;
+
+use loops::{loops_of, Ends};
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -20,14 +23,14 @@ use lumen_codegen::{AliasClass, AliasSet, BinaryOp, Block, CallEffects, ConvOp, 
 use super::table::ElemPath;
 use super::{fcc, Fallback, Src, Tr, PAYLOAD, VS};
 use crate::bytecode::jit::analyze::Kind;
-use crate::bytecode::jit::{analyze, emit, helpers, off, EntryReg, ExtJit, FloatMod, GlobalAt, Int32Op, NativeUse, PackFns, ViewKinds};
+use crate::bytecode::jit::{analyze, emit, helpers, off, Bound, EntryReg, ExtJit, FloatMod, GlobalAt, Int32Op, NativeUse, PackFns, WordGives};
 use crate::bytecode::op::{CmpOp, Op, CMP_NEGATE, NIL_NULL};
 use crate::bytecode::{ArithOp, Callee, EachOp, Lang, Proto};
 use crate::exec::native::{PTR, PTR_MEM};
 use crate::value::{PackLayoutInfo, VmValue};
 
 /// Code words of the longest body run in place.
-const MAX_WORDS: usize = 96;
+const MAX_WORDS: usize = 144;
 /// Code words of all the bodies one call runs in place.
 const MAX_TREE_WORDS: usize = 192;
 /// How often a body evaluated in part has to get to a return that way.
@@ -53,6 +56,9 @@ enum Iv {
     Cell(usize),
     /// A function that was not made: `Stretching::fns` has what it captures.
     Fn(usize),
+    /// The list of so many words that a walk left ([`crate::bytecode::jit::EachList`]). It is made as
+    /// the stretch ends, which is right behind the walk.
+    List(V),
 }
 
 impl Iv {
@@ -63,6 +69,7 @@ impl Iv {
             (Iv::Word(x, _), Iv::Word(y, _)) | (Iv::Num(x), Iv::Num(y)) | (Iv::Bool(x), Iv::Bool(y)) => x == y,
             (Iv::Mem(x, i), Iv::Mem(y, j)) => x == y && i == j,
             (Iv::Rec(x), Iv::Rec(y)) | (Iv::Cell(x), Iv::Cell(y)) | (Iv::Fn(x), Iv::Fn(y)) => x == y,
+            (Iv::List(x), Iv::List(y)) => x == y,
             (Iv::Nil, Iv::Nil) => true,
             _ => false,
         }
@@ -70,7 +77,7 @@ impl Iv {
 
     /// Whether it is an object that was not made.
     fn unmade(self) -> bool {
-        matches!(self, Iv::Rec(_) | Iv::Cell(_) | Iv::Fn(_))
+        matches!(self, Iv::Rec(_) | Iv::Cell(_) | Iv::Fn(_) | Iv::List(_))
     }
 }
 
@@ -105,9 +112,11 @@ struct Body<'a, L: Lang> {
     /// The address of what the callee captured; none for the function's own instructions and for a
     /// function that was not made, `made` of `Stretching::fns`.
     upvals: Option<V>,
+    /// Its closure, when the code is for no other.
+    only: Option<*const crate::bytecode::Closure<L>>,
     made: Option<usize>,
     /// The address of the callee's bound words (`Lang::jit_bind`).
-    words: Option<V>,
+    words: Option<Bound>,
     /// Where a failed guard goes.
     bail: Cell<Block>,
     depth: usize,
@@ -116,7 +125,7 @@ struct Body<'a, L: Lang> {
     /// The call it runs for, when a frame can be made for it (see `resume`).
     site: Option<Site<'a, L>>,
     /// [`Ways::only`].
-    only: Option<Rc<[bool]>>,
+    ways: Option<Rc<[bool]>>,
 }
 
 /// What [`Tr::run`] evaluates of a callee.
@@ -206,7 +215,8 @@ struct State {
     point: Option<usize>,
     /// It had effects since: the next instruction starts with a point. No store is pending.
     fresh: bool,
-    /// The objects made after all, with the values that are them now; none: not known here.
+    /// The unmade objects made after all, or changed, with the values that are them now; none: not
+    /// known here.
     made: Vec<(Iv, Option<Iv>)>,
     /// The instruction of the function itself evaluated last on this way.
     last: usize,
@@ -228,12 +238,12 @@ impl State {
         }
     }
 
-    /// `v`, or what it is since it was made.
-    fn now(&self, v: Iv) -> Option<Iv> {
-        match self.made.iter().find(|(of, _)| of.same(v)) {
-            Some(&(_, now)) => now,
-            None => Some(v),
+    /// `v`, or what it is since it was made or changed.
+    fn now(&self, mut v: Iv) -> Option<Iv> {
+        while let Some(&(_, now)) = self.made.iter().find(|(of, _)| of.same(v)) {
+            v = now?;
         }
+        Some(v)
     }
 
     /// Have every register and cell hold what its value is now.
@@ -294,22 +304,31 @@ impl Write {
     }
 }
 
-/// A field's key: the constant `k` of the prototype at `q`. Keys of two prototypes may name
-/// the same field, so only keys of one prototype tell fields apart.
-#[derive(Clone, Copy, PartialEq, Eq)]
+/// A field's key: the constant `k` of the prototype at `q`, and the word of the name it is where that
+/// is known. Without one, only keys of one prototype tell fields apart.
+#[derive(Clone, Copy)]
 struct Key {
+    name: Option<u64>,
     q: usize,
     k: usize,
 }
 
 impl Key {
-    fn of<L: Lang>(q: &Proto<L>, k: usize) -> Key {
-        Key { q: q as *const Proto<L> as usize, k }
-    }
-
     /// Whether both may name one field.
     fn may_alias(self, other: Key) -> bool {
-        self.q != other.q || self.k == other.k
+        match (self.name, other.name) {
+            (Some(x), Some(y)) => x == y,
+            _ => self.q != other.q || self.k == other.k,
+        }
+    }
+}
+
+impl PartialEq for Key {
+    fn eq(&self, other: &Key) -> bool {
+        match (self.name, other.name) {
+            (Some(x), Some(y)) => x == y,
+            _ => (self.q, self.k) == (other.q, other.k),
+        }
     }
 }
 
@@ -317,13 +336,24 @@ impl Key {
 enum Flow {
     Next,
     Goto(usize),
+    /// Back to the start of a loop.
+    Back(usize),
     /// To `target` when `cond` (negated with `negate`) holds, else on.
     Branch(V, bool, usize),
     Ret(Iv),
-    /// A step through the sequence whose value is at `on`, to its element at `index` if `more`.
-    Step { on: V, index: V, more: V },
+    /// A step of a loop to an element, if `more`.
+    Step { to: Element, more: V },
     /// Never past the instruction.
     Never,
+}
+
+/// What a step of a loop gets to.
+#[derive(Clone, Copy)]
+enum Element {
+    /// The element at `index` of the sequence whose value is at `on`.
+    At { on: V, index: V },
+    /// The one whose word is at `words`, or the pair whose two are; the loop is at `position` then.
+    Entry { words: V, pair: bool, position: V },
 }
 
 /// How the values of a register on the ways into a block meet.
@@ -361,12 +391,12 @@ impl<L: Lang> Tr<'_, '_, L> {
     pub(super) fn inline_leaf(&mut self, pc: usize, q: &Proto<L>, a: usize, nargs: usize, c: usize, closure: V, words: V, bail: Block, join: Block) {
         let recv = (L::CALL_RECEIVER && a > 0).then_some(Iv::Reg(a - 1));
         let args = (0..nargs).map(|k| Iv::Reg(a + 1 + k)).collect();
-        let (upvals, words, bails) = (Some(self.upvals_of(closure)), Some(words), Cell::new(bail));
+        let (upvals, words, bails) = (Some(self.upvals_of(closure)), Some(Bound::At(words)), Cell::new(bail));
         let Ok(ways) = &*leaf_ways(q, 0, false) else {
             self.fb.jump(bail, &[]);
             return;
         };
-        let body = Body { q, recv, args, upvals, made: None, words, bail: bails, depth: 0, own: None, site: None, only: ways.only.clone() };
+        let body = Body { q, recv, args, upvals, only: None, made: None, words, bail: bails, depth: 0, own: None, site: None, ways: ways.only.clone() };
         let entry = State::new(q.max_stack as usize);
         let mut budget = MAX_TREE_WORDS.saturating_sub(ways.words);
         if let Some((v, s)) = self.walk(&body, entry, &mut budget) {
@@ -396,6 +426,9 @@ impl<L: Lang> Tr<'_, '_, L> {
             return false;
         };
         let NativeUse::Each(op) = site.what else { return false };
+        if op.lists() {
+            return false;
+        }
         let Some(q) = self.closure_made(a + 1) else { return false };
         let refused = leaf_refusal(&q, 1, false);
         if crate::bytecode::jit::log_enabled() {
@@ -421,6 +454,172 @@ impl<L: Lang> Tr<'_, '_, L> {
         }
         self.fb.switch_to_block(join);
         true
+    }
+
+    /// The call at `pc` of a native that works on words ([`NativeUse::Word`]) with the `n` arguments
+    /// after `R(a)`, for `c - 1` results; false, emitting nothing, for any other call. The usual call
+    /// is its slow path.
+    pub(super) fn word_native(&mut self, pc: usize, a: usize, n: usize, c: usize) -> Result<bool, String> {
+        if self.aot || !L::CALL_RECEIVER || a == 0 || !(1..=2).contains(&c) || self.outer.is_some() {
+            return Ok(false);
+        }
+        let (Some((site, f)), Some(words)) = (self.p.jit.word_at(pc), Self::words()) else { return Ok(false) };
+        if !(f.least as usize..=f.args as usize).contains(&n) || self.var(a).is_some() || self.var(a - 1).is_some() {
+            return Ok(false);
+        }
+        let slow = self.fb.create_block();
+        let join = self.fb.create_block();
+        let same = self.iv_is(Iv::Reg(a), site.word.0, site.word.1).ok_or("a callee of no form")?;
+        self.guard_or(same, slow);
+        self.pins.push(site.pin);
+        let hole = self.i64c(words.layout.hole as i64);
+        let mut given = [hole; 3];
+        given[0] = self.word_borrowed(words, a - 1, slow);
+        for k in 0..n {
+            given[1 + k] = self.word_borrowed(words, a + 1 + k, slow);
+        }
+        let out = self.word_result(f, words, given, slow);
+        if c == 1 && f.gives != WordGives::Own {
+            self.clear_args(a, n);
+            self.drop_reg(a);
+            self.store_tag(a, self.spec.nil_tag);
+            self.fb.jump(join, &[]);
+        } else {
+            // The result takes its reference before the arguments lose theirs, which may be the last
+            // that keep it.
+            let kept = self.fb.create_block();
+            self.word_in(f, words, a, out, kept, Some(n))?;
+            self.fb.switch_to_block(kept);
+            self.clear_args(a, n);
+            if c == 1 {
+                self.drop_reg(a);
+                self.store_tag(a, self.spec.nil_tag);
+            }
+            self.fb.jump(join, &[]);
+        }
+        self.fb.switch_to_block(slow);
+        self.fb.mark_cold();
+        if !self.skip(pc) {
+            let st = self.call_pc(helpers::h_call::<L> as helpers::H1<L> as usize, pc, None);
+            self.status(st, pc);
+            self.fb.jump(join, &[]);
+        }
+        self.fb.switch_to_block(join);
+        Ok(true)
+    }
+
+    /// The word `f` gives for `given`; to `slow` when it needs the ordinary instruction.
+    fn word_result(&mut self, f: crate::bytecode::jit::WordFn, words: PackFns, given: [V; 3], slow: Block) -> V {
+        let got = self.fb.create_block();
+        let out = self.fb.append_block_param(got, Type::I64);
+        // SAFETY: the language outlives the building of a unit for it.
+        let fast = f.inline.zip(self.host).and_then(|(emit, host)| {
+            let miss = self.fb.create_block();
+            let w = emit(&mut self.fb, host as *const u8, &mut self.pins, given, miss)?;
+            Some((w, miss))
+        });
+        if let Some((w, miss)) = fast {
+            self.fb.jump(got, &[w]);
+            self.fb.switch_to_block(miss);
+            self.fb.mark_cold();
+        }
+        let h = self.helper(f.call as usize, &[PTR, Type::I64, Type::I64, Type::I64], Some(Type::I64));
+        let effects = match f.effects() {
+            AliasSet::NONE => CallEffects::reads(AliasSet::of(AliasClass::HEAP)),
+            written => CallEffects::writes(written),
+        };
+        let w = self.fb.call_fn_with(h, &[self.lang, given[0], given[1], given[2]], effects)[0];
+        let hole = self.i64c(words.layout.hole as i64);
+        let done = self.fb.icmp(IntCC::Ne, w, hole);
+        self.fb.brif(done, got, &[w], slow, &[]);
+        self.fb.switch_to_block(got);
+        out
+    }
+
+    /// The result `out` of `f` into `R(a)`, then to `kept`. With `n` arguments after `R(a)` a number
+    /// that ends the instruction early leaves none.
+    fn word_in(&mut self, f: crate::bytecode::jit::WordFn, words: PackFns, a: usize, out: V, kept: Block, n: Option<usize>) -> Result<(), String> {
+        let commit = self.commit_block();
+        let (numb, other) = (self.fb.create_block(), self.fb.create_block());
+        if f.gives == WordGives::Number {
+            self.fb.jump(numb, &[]);
+        } else {
+            let isn = self.word_is_num(words.layout, out);
+            self.fb.brif(isn, numb, &[], other, &[]);
+        }
+        self.fb.switch_to_block(numb);
+        if let Some(n) = n.filter(|_| self.typed.is_some_and(|(r, _)| r == a)) {
+            self.clear_args(a, n);
+        }
+        self.num_word_to(a, out, kept, commit)?;
+        if f.gives != WordGives::Number {
+            self.fb.switch_to_block(other);
+            let own = std::mem::replace(&mut self.own_word, f.gives == WordGives::Own);
+            self.store_word_with(words, a, out, kept, commit);
+            self.own_word = own;
+        }
+        self.leave_commit(commit, a, kept);
+        Ok(())
+    }
+
+    /// `GetField a, b, k` of a site whose fields a native that works on words computes.
+    pub(super) fn computed_get(&mut self, pc: usize, insn: &crate::bytecode::Insn) -> Result<bool, String> {
+        let (Some(fs), Some(words)) = (L::JIT_FIELD, Self::words()) else { return Ok(false) };
+        let (Some(getter), Some((site, f))) = (fs.getter, self.p.jit.word_at(pc + insn.len as usize - 1)) else { return Ok(false) };
+        if self.aot || self.outer.is_some() {
+            return Ok(false);
+        }
+        let (a, b) = (insn.a(), insn.b());
+        let (slow, join) = (self.fb.create_block(), self.fb.create_block());
+        let obj = self.slot_addr(b);
+        let cells = self.p.ic(insn.ic()) as *const std::cell::Cell<L::Ic>;
+        let Some(w) = getter(&mut self.fb, cells, obj, slow) else { return Ok(false) };
+        let same = self.iv_is(Iv::Word(w, words), site.word.0, site.word.1).ok_or("a getter of no form")?;
+        self.guard_or(same, slow);
+        self.pins.push(site.pin);
+        let hole = self.i64c(words.layout.hole as i64);
+        let given = [self.word_borrowed(words, b, slow), hole, hole];
+        let out = self.word_result(f, words, given, slow);
+        self.word_in(f, words, a, out, join, None)?;
+        self.fb.switch_to_block(slow);
+        self.fb.mark_cold();
+        self.generic(pc, insn)?;
+        if !self.fb.is_filled() {
+            self.fb.jump(join, &[]);
+        }
+        self.fb.switch_to_block(join);
+        Ok(true)
+    }
+
+    /// `GetIndex a, b, c` of a site that saw texts only.
+    pub(super) fn text_index(&mut self, pc: usize, insn: &crate::bytecode::Insn) -> Result<bool, String> {
+        let (Some(f), Some(words)) = (L::JIT_ELEM.and_then(|e| e.text), Self::words()) else { return Ok(false) };
+        if self.aot || self.outer.is_some() || !self.p.jit.elem_text(pc + insn.len as usize - 1) {
+            return Ok(false);
+        }
+        let (a, b, c) = (insn.a(), insn.b(), insn.c());
+        self.boxed(a)?;
+        let (slow, join) = (self.fb.create_block(), self.fb.create_block());
+        let hole = self.i64c(words.layout.hole as i64);
+        let given = [self.word_borrowed(words, b, slow), self.word_borrowed(words, c, slow), hole];
+        let out = self.word_result(f, words, given, slow);
+        self.word_in(f, words, a, out, join, None)?;
+        self.fb.switch_to_block(slow);
+        self.fb.mark_cold();
+        self.generic(pc, insn)?;
+        if !self.fb.is_filled() {
+            self.fb.jump(join, &[]);
+        }
+        self.fb.switch_to_block(join);
+        Ok(true)
+    }
+
+    /// Release the `n` arguments after `R(a)`, as the return from a call does.
+    fn clear_args(&mut self, a: usize, n: usize) {
+        for r in a + 1..=a + n {
+            self.drop_reg(r);
+            self.store_tag(r, self.spec.nil_tag);
+        }
     }
 
     /// The prototype of the closure in `R(r)` before the current instruction, when the straight
@@ -505,13 +704,14 @@ impl<L: Lang> Tr<'_, '_, L> {
             recv: Some(Iv::Nil),
             args: Vec::new(),
             upvals: Some(self.upvals_of(cl)),
+            only: None,
             made: None,
-            words: Some(words),
+            words: Some(Bound::At(words)),
             bail: Cell::new(bail),
             depth: 1,
             own: None,
             site: None,
-            only: None,
+            ways: None,
         };
         let ran = self.each_step(pc, a, q, &w, obj, k, (head, join), body);
         if ran.is_none() && !self.fb.is_filled() {
@@ -523,6 +723,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             EachOp::All => Iv::Bool(self.i32c(1)),
             EachOp::Find => Iv::Nil,
             EachOp::FindIndex => Iv::Num(self.fb.f64const(-1.0)),
+            EachOp::Filter | EachOp::Map => return None,
         };
         if self.inline_result(pc, miss, a, &[], bail, join).is_none() && !self.fb.is_filled() {
             self.fb.jump(bail, &[]);
@@ -562,6 +763,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             EachOp::All => Iv::Bool(self.i32c(0)),
             EachOp::Find => elem,
             EachOp::FindIndex => Iv::Num(k),
+            EachOp::Filter | EachOp::Map => return None,
         };
         self.inline_result(pc, hit, a, &[], bail, join)
     }
@@ -584,15 +786,22 @@ impl<L: Lang> Tr<'_, '_, L> {
     }
 
     /// Evaluate `body` from `entry`: the ways that return, each with the value in register 0 of
-    /// its state. Jumps only go forward, so every way into an instruction is known when evaluation
-    /// reaches it. The ways out of a stretch go on in the function's code (`Tr::leave`).
+    /// its state. The ways out of a stretch go on in the function's code (`Tr::leave`).
     fn run(&mut self, body: &Body<'_, L>, entry: State, budget: &mut usize) -> Vec<(Block, State)> {
+        self.region(body, body.own.unwrap_or((0, usize::MAX)), None, entry, budget).rets
+    }
+
+    /// Evaluate the instructions `first..end` of `body` from `entry`, the state before the first, which
+    /// heads a loop if it is `head`. Jumps only go forward but for those of loops, which are evaluated
+    /// as one (`Tr::looped`), so every way into an instruction is known when evaluation reaches it.
+    fn region(&mut self, body: &Body<'_, L>, (first, end): (usize, usize), head: Option<usize>, entry: State, budget: &mut usize) -> Ends {
         let q = body.q;
         let own = body.own.is_some();
-        let (first, end) = body.own.unwrap_or((0, usize::MAX));
+        let loops = if own || !self.stretch.on { Vec::new() } else { loops_of(q).unwrap_or_default() };
         let mut pending: BTreeMap<usize, Vec<(Block, State)>> = BTreeMap::new();
         let mut leaves: BTreeMap<usize, Vec<(Block, State)>> = BTreeMap::new();
         let mut rets: Vec<(Block, State)> = Vec::new();
+        let mut backs: Vec<(Block, State)> = Vec::new();
         let mut cur = Some(entry);
         let mut at = first;
         loop {
@@ -611,7 +820,26 @@ impl<L: Lang> Tr<'_, '_, L> {
                     if edges.is_empty() { None } else { self.merge(body, edges, at) }
                 }
             };
-            let state = state.and_then(|s| self.ready(body, s, at));
+            let mut state = state.and_then(|s| self.ready(body, s, at));
+            if let Some(&(_, over)) = loops.iter().find(|l| l.0 == at && head != Some(at)) {
+                if let Some(s) = state.take() {
+                    let Some(ends) = self.looped(body, s, at, over, budget) else {
+                        crate::bytecode::jit::log_with(|| format!("{}: the loop at {at} does not run in place", q.name));
+                        self.stretch.fail(self.stretch.step);
+                        break;
+                    };
+                    rets.extend(ends.rets);
+                    for (t, ways) in ends.leaves {
+                        let to = if (first..end).contains(&t) { &mut pending } else { &mut leaves };
+                        to.entry(t).or_default().extend(ways);
+                    }
+                }
+                match pending.keys().next() {
+                    Some(&t) => at = t,
+                    None => break,
+                }
+                continue;
+            }
             if let Some(s) = &state {
                 let b = self.bail(body, s);
                 body.bail.set(b);
@@ -625,6 +853,8 @@ impl<L: Lang> Tr<'_, '_, L> {
                 if flow.is_none() {
                     if own {
                         self.stretch.fail(at);
+                    } else {
+                        crate::bytecode::jit::log_with(|| format!("{}: {:?} at {at} does not run in place", q.name, i.op().ok_or(i.opcode())));
                     }
                     if !self.fb.is_filled() {
                         self.fb.jump(body.bail.get(), &[]);
@@ -647,22 +877,33 @@ impl<L: Lang> Tr<'_, '_, L> {
                     self.fb.jump(b, &[]);
                     to(t, (b, s));
                 }
+                Some((Flow::Back(_), s, _)) => {
+                    let b = self.fb.create_block();
+                    self.fb.jump(b, &[]);
+                    backs.push((b, s));
+                }
                 Some((Flow::Branch(cond, negate, target), s, i)) => {
                     let next = at + i.len as usize;
                     let rare = q.rare_way(at, i).filter(|_| !self.stretch.wide);
-                    let out = |t: usize| rare == Some(t) || body.only.as_ref().is_some_and(|only| !only[t]);
+                    let out = |t: usize| body.ways.as_ref().is_some_and(|ways| !ways[t]);
                     let (yes, no) = (self.fb.create_block(), self.fb.create_block());
                     self.fb.brif(cond, yes, &[], no, &[]);
                     let (taken, fall) = if negate { (no, yes) } else { (yes, no) };
                     self.fb.switch_to_block(taken);
                     if out(target) {
                         self.fb.jump(body.bail.get(), &[]);
+                    } else if rare == Some(target) {
+                        let away = self.strange_way(body, &s, at, i, true);
+                        self.fb.jump(away, &[]);
                     } else {
                         to(target, (taken, s.clone()));
                     }
                     self.fb.switch_to_block(fall);
                     if out(next) {
                         self.fb.jump(body.bail.get(), &[]);
+                    } else if rare == Some(next) {
+                        let away = self.strange_way(body, &s, at, i, false);
+                        self.fb.jump(away, &[]);
                     } else {
                         on = Some((next, s));
                     }
@@ -673,7 +914,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                     s.env = vec![Slot::Val(v)];
                     rets.push((b, s));
                 }
-                Some((Flow::Step { on: seq, index, more }, s, i)) => {
+                Some((Flow::Step { to: element, more }, s, i)) => {
                     let next = at + i.len as usize;
                     // The planner made sure of the test of the flag.
                     let test = q.insn(next).and_then(|j| Some((next + j.len as usize, j.target(next)?)));
@@ -694,7 +935,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                     }
                     let stepped = stays.then(|| {
                         self.fb.switch_to_block(step);
-                        self.sequence_next(body, s, &i, seq, index)
+                        self.sequence_next(body, s, &i, element)
                     });
                     match (test, stepped) {
                         (_, None) => {}
@@ -729,7 +970,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             if !self.fb.is_filled() {
                 self.fb.jump(body.bail.get(), &[]);
             }
-            for (t, ways) in leaves {
+            for (t, ways) in std::mem::take(&mut leaves) {
                 self.leave(body, t, ways);
             }
             for (b, _) in pending.into_values().flatten() {
@@ -737,7 +978,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 self.fb.jump(body.bail.get(), &[]);
             }
         }
-        rets
+        Ends { rets, leaves, backs }
     }
 
     /// `s` before the instruction at `at` of `body`, with a point there if it had effects; `None`,
@@ -786,10 +1027,10 @@ impl<L: Lang> Tr<'_, '_, L> {
         let writes = if apart { Vec::new() } else { one.writes.clone() };
         let point = one.point.filter(|_| !apart);
         let mut made: Vec<(Iv, Option<Iv>)> = Vec::new();
-        for &(of, now) in edges.iter().flat_map(|(_, s)| &s.made) {
+        for &(of, _) in edges.iter().flat_map(|(_, s)| &s.made) {
             if !made.iter().any(|(x, _)| x.same(of)) {
-                let one = |s: &State| matches!((s.now(of), now), (Some(x), Some(y)) if x.same(y));
-                made.push((of, now.filter(|_| edges.iter().all(|(_, s)| one(s)))));
+                let now = one.now(of).filter(|now| edges.iter().all(|(_, s)| s.now(of).is_some_and(|x| x.same(*now))));
+                made.push((of, now));
             }
         }
         let n = one.env.len();
@@ -814,17 +1055,11 @@ impl<L: Lang> Tr<'_, '_, L> {
         let mut env = Vec::with_capacity(n + cells);
         let mut params = Vec::new();
         for r in 0..n + cells {
-            let slot = match join_of(edges.iter().map(|(_, s)| s.at(r)).collect(), words) {
-                Join::Keep(s) => {
-                    env.push(s);
-                    continue;
-                }
-                Join::Num => Iv::Num(self.fb.append_block_param(merged, Type::F64)),
-                Join::Bool => Iv::Bool(self.fb.append_block_param(merged, Type::I32)),
-                Join::Word(words) => Iv::Word(self.fb.append_block_param(merged, Type::I64), words),
-            };
-            params.push((r, slot));
-            env.push(Slot::Val(slot));
+            let slots: Vec<Slot> = edges.iter().map(|(_, s)| s.at(r)).collect();
+            env.push(match self.joined_records(body, &edges, &slots) {
+                Some(rec) => Slot::Val(self.join_records(&edges, rec, words, merged, &mut params)?),
+                None => self.join_slots(slots, words, merged, &mut params),
+            });
         }
         let reads = edges[0]
             .1
@@ -835,13 +1070,12 @@ impl<L: Lang> Tr<'_, '_, L> {
             })
             .copied()
             .collect();
-        for (b, s) in &edges {
+        for (way, (b, s)) in edges.iter().enumerate() {
             self.fb.switch_to_block(*b);
             let bail = self.bail(body, s);
             let mut args = Vec::with_capacity(params.len());
-            for &(r, joined) in &params {
-                let Slot::Val(v) = s.at(r) else { return None };
-                args.push(match (joined, v) {
+            for (joined, given) in &params {
+                args.push(match (*joined, given[way]) {
                     (Iv::Word(_, words), v) => self.word_of(v, words, bail)?,
                     (_, Iv::Num(x) | Iv::Bool(x)) => x,
                     _ => return None,
@@ -856,6 +1090,90 @@ impl<L: Lang> Tr<'_, '_, L> {
         let cells = env.split_off(n);
         let last = edges.iter().map(|(_, s)| s.last).max()?;
         Some(State { env, reads, writes, handlers, popped, cells, point, fresh: apart, made, last })
+    }
+
+    /// What `slots`, of one register on each way into the block `merged`, are there: the values that
+    /// differ become its parameters, `params` keeping what each way gives for them.
+    fn join_slots(&mut self, slots: Vec<Slot>, words: Option<PackFns>, merged: Block, params: &mut Vec<(Iv, Vec<Iv>)>) -> Slot {
+        let given = slots.iter().filter_map(|s| if let Slot::Val(v) = s { Some(*v) } else { None }).collect();
+        let v = match join_of(slots, words) {
+            Join::Keep(s) => return s,
+            Join::Num => Iv::Num(self.fb.append_block_param(merged, Type::F64)),
+            Join::Bool => Iv::Bool(self.fb.append_block_param(merged, Type::I32)),
+            Join::Word(words) => Iv::Word(self.fb.append_block_param(merged, Type::I64), words),
+        };
+        params.push((v, given));
+        Slot::Val(v)
+    }
+
+    /// The unmade object that is on each of the ways `edges` the one of `recs`, of one shape.
+    fn join_records(&mut self, edges: &[(Block, State)], recs: Vec<usize>, words: Option<PackFns>, merged: Block, params: &mut Vec<(Iv, Vec<Iv>)>) -> Option<Iv> {
+        let count = self.stretch.records[recs[0]].fields.len();
+        let mut fields = Vec::with_capacity(count);
+        for k in 0..count {
+            let vals = self.fields_of(edges, &recs, k)?;
+            let inner: Option<Vec<usize>> = vals.iter().map(|v| if let Iv::Rec(r) = v { Some(*r) } else { None }).collect();
+            fields.push(match inner.filter(|r| r.iter().any(|x| *x != r[0])) {
+                Some(inner) => self.join_records(edges, inner, words, merged, params)?,
+                None => match self.join_slots(vals.into_iter().map(Slot::Val).collect(), words, merged, params) {
+                    Slot::Val(v) => v,
+                    _ => return None,
+                },
+            });
+        }
+        Some(self.stretch.like(recs[0], fields))
+    }
+
+    /// Field `k` of the unmade objects `recs`, each on its way of `edges`.
+    fn fields_of(&self, edges: &[(Block, State)], recs: &[usize], k: usize) -> Option<Vec<Iv>> {
+        recs.iter().zip(edges).map(|(&r, (_, s))| s.now(*self.stretch.records[r].fields.get(k)?)).collect()
+    }
+
+    /// The unmade objects that `slots` hold on the ways `edges`, when one like them can take their
+    /// place: they differ, are of one shape, and nothing else knows them.
+    fn joined_records(&self, body: &Body<'_, L>, edges: &[(Block, State)], slots: &[Slot]) -> Option<Vec<usize>> {
+        let recs: Vec<usize> = slots.iter().map(|s| if let Slot::Val(Iv::Rec(r)) = s { Some(*r) } else { None }).collect::<Option<_>>()?;
+        (recs.iter().any(|r| *r != recs[0]) && Self::words().is_some() && self.one_shape(body, edges, &recs, 0)).then_some(recs)
+    }
+
+    /// Whether [`Tr::join_records`] can join `recs`, each within `owners` other unmade objects.
+    fn one_shape(&self, body: &Body<'_, L>, edges: &[(Block, State)], recs: &[usize], owners: usize) -> bool {
+        let first = &self.stretch.records[recs[0]];
+        let alike = recs.iter().all(|&r| {
+            let rec = &self.stretch.records[r];
+            rec.fields.len() == first.fields.len() && (first.make.alike)(first.q, &first.insn, rec.q, &rec.insn)
+        });
+        alike
+            && recs.iter().zip(edges).all(|(&r, (_, s))| self.known_by(body, s, r) == 1)
+            && (0..first.fields.len()).all(|k| {
+                let Some(vals) = self.fields_of(edges, recs, k) else { return false };
+                if vals.iter().all(|v| v.same(vals[0])) {
+                    return true;
+                }
+                let inner: Option<Vec<usize>> = vals.iter().map(|v| if let Iv::Rec(r) = v { Some(*r) } else { None }).collect();
+                match inner {
+                    Some(inner) => owners < MAX_DEPTH && self.one_shape(body, edges, &inner, owners + 1),
+                    None => !vals.iter().any(|v| v.unmade()),
+                }
+            })
+    }
+
+    /// How many places name the unmade object `r` in the state `s` of `body`, in the calls it runs
+    /// for or in what the stretch does not make.
+    fn known_by(&self, body: &Body<'_, L>, s: &State, r: usize) -> usize {
+        let is = |v: &Iv| matches!(v, Iv::Rec(x) if *x == r);
+        let slot = |v: &Slot| matches!(v, Slot::Val(v) if is(v));
+        let mut n = s.env.iter().chain(&s.cells).filter(|v| slot(v)).count();
+        n += s.reads.iter().filter(|f| is(&f.obj) || is(&f.value)).count();
+        n += self.stretch.records.iter().flat_map(|rec| &rec.fields).filter(|v| is(v)).count();
+        n += self.stretch.fns.iter().flat_map(|f| &f.upvals).filter(|v| is(v)).count();
+        let mut b = body;
+        loop {
+            n += b.recv.iter().chain(&b.args).filter(|v| is(v)).count();
+            let Some(site) = &b.site else { break n };
+            n += site.env.iter().filter(|v| slot(v)).count();
+            b = site.up;
+        }
     }
 
     /// Callee register `r`, from the body or from the call.
@@ -911,13 +1229,32 @@ impl<L: Lang> Tr<'_, '_, L> {
                 Self::set(s, ia, v)?;
                 return Some(Flow::Next);
             }
+            if let Some((seq, (first, count, src))) = L::JIT_SEQUENCE.and_then(|seq| (seq.unpack)(&i).map(|to| (seq, to))) {
+                // SAFETY: the language outlives the building of a unit for it.
+                let host = unsafe { &*self.host? };
+                let v = self.read(body, s, src as usize)?;
+                self.steps_by_index(&seq, host, v, bail)?;
+                let made = if let Iv::Rec(r) = v { Some(self.stretch.records[r].fields.clone()) } else { None };
+                for k in 0..count as usize {
+                    let v = match &made {
+                        Some(all) => all.get(k).copied().unwrap_or(Iv::Nil),
+                        None => {
+                            let es = L::JIT_ELEM?;
+                            let on = self.value_addr(v, es.tags, bail)?;
+                            let index = self.fb.f64const(k as f64);
+                            Iv::Word((es.get)(&mut self.fb, on, index, bail), es.words)
+                        }
+                    };
+                    Self::set(s, first as usize + k, v)?;
+                }
+                return Some(Flow::Next);
+            }
             if let (Some(seq), Some(host)) = (L::JIT_SEQUENCE.filter(|_| body.own.is_some()), self.host) {
                 // SAFETY: the language outlives the building of a unit for it.
                 let host = unsafe { &*host };
                 if let Some((dst, src)) = (seq.start)(&i) {
                     let v = self.read(body, s, src as usize)?;
-                    let on = self.value_addr(v, L::JIT_ELEM?.tags, bail)?;
-                    (seq.steps)(&mut self.fb, host, &mut self.pins, on, bail)?;
+                    self.steps_by_index(&seq, host, v, bail)?;
                     let first = self.fb.f64const(0.0);
                     Self::set(s, dst as usize, v)?;
                     Self::set(s, dst as usize + 1, Iv::Num(first))?;
@@ -927,7 +1264,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                     let position = self.read(body, s, r as usize + 1)?;
                     // One that is done holds a boolean there.
                     if !matches!(position, Iv::Num(_) | Iv::Bool(_)) {
-                        self.value_num(position, bail)?;
+                        self.sequence_position(position, bail)?;
                     }
                     (seq.closes)(&mut self.fb, host, &mut self.pins, bail)?;
                     let done = self.i32c(1);
@@ -941,7 +1278,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                     let x = self.operand(x, bail)?;
                     let y = self.read(body, s, y as usize)?;
                     let y = self.operand(y, bail)?;
-                    let (x, y) = (emit::wrapping_i32(&mut self.fb, x), emit::wrapping_i32(&mut self.fb, y));
+                    let (x, y) = (emit::to_int32(&mut self.fb, x), emit::to_int32(&mut self.fb, y));
                     let z = self.fb.binary(emit::bits_op(op), x, y);
                     let conv = if op == Int32Op::UShr { ConvOp::FromUint } else { ConvOp::FromSint };
                     let z = self.fb.convert(conv, Type::F64, z);
@@ -996,6 +1333,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         match op {
             Op::Nop | Op::Capture => {}
             Op::Jump | Op::JumpX => return Some(Flow::Goto(i.target(at).filter(|&t| t > at)?)),
+            Op::JumpBack => return Some(Flow::Back(i.target(at).filter(|&t| t <= at)?)),
             Op::JumpIf | Op::JumpIfNot => {
                 let target = i.target(at).filter(|&t| t > at)?;
                 let v = self.read(body, s, ia)?;
@@ -1020,7 +1358,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 let negate = i.aux & CMP_NEGATE != 0;
                 let tag = match self.read(body, s, ia)? {
                     Iv::Nil => None,
-                    Iv::Num(_) | Iv::Bool(_) | Iv::Rec(_) | Iv::Cell(_) | Iv::Fn(_) => Some(None),
+                    Iv::Num(_) | Iv::Bool(_) | Iv::Rec(_) | Iv::Cell(_) | Iv::Fn(_) | Iv::List(_) => Some(None),
                     Iv::Reg(r) => Some(Some(self.tag(r))),
                     Iv::Mem(p, o) => Some(Some(self.fb.load(MemKind::I32U8, p, o))),
                     Iv::Word(w, words) => {
@@ -1090,16 +1428,34 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
             Op::IterNext if body.own.is_some() => {
                 let (seq, position) = (self.read(body, s, ib)?, self.read(body, s, ib + 1)?);
+                if let Iv::Rec(r) = seq {
+                    self.unmade_next(s, &i, r, position)?;
+                    return Some(Flow::Next);
+                }
+                if let Some(pair) = q.jit.steps_entries(at) {
+                    let (to, more) = self.next_entry(seq, position, pair, bail)?;
+                    if self.tested(at, &i) {
+                        return Some(Flow::Step { to, more });
+                    }
+                    self.guard_or(more, bail);
+                    *s = self.sequence_next(body, s.clone(), &i, to)?;
+                    return Some(Flow::Next);
+                }
+                if self.stretch.wide && !self.tested(at, &i) {
+                    let on = self.value_addr(seq, L::JIT_ELEM?.tags, bail)?;
+                    *s = self.sequence_either(body, s.clone(), &i, on, position)?;
+                    return Some(Flow::Next);
+                }
                 let index = self.value_num(position, bail)?;
                 let on = self.value_addr(seq, L::JIT_ELEM?.tags, bail)?;
                 let n = (L::JIT_SEQUENCE?.len)(&mut self.fb, on, bail);
                 let more = self.fb.fcmp(FloatCC::Lt, index, n);
                 if self.tested(at, &i) {
-                    return Some(Flow::Step { on, index, more });
+                    return Some(Flow::Step { to: Element::At { on, index }, more });
                 }
                 // Nothing asks whether there was one: a missing one is as rare as a hole.
                 self.guard_or(more, bail);
-                *s = self.sequence_next(body, s.clone(), &i, on, index)?;
+                *s = self.sequence_next(body, s.clone(), &i, Element::At { on, index })?;
             }
             Op::SetIndex if self.stretch.on => {
                 let v = self.read(body, s, ia)?;
@@ -1179,7 +1535,11 @@ impl<L: Lang> Tr<'_, '_, L> {
                     Some(GlobalAt::Word(w)) => Iv::Word(w, words),
                     Some(GlobalAt::At(p, o)) => Iv::Mem(p, o),
                     None => {
-                        let (f, bound) = (L::JIT_LEAF_GLOBAL?, body.words?);
+                        let f = L::JIT_LEAF_GLOBAL?;
+                        let bound = match body.words? {
+                            Bound::At(words) => words,
+                            Bound::Known(words) => self.ptrc(words as i64),
+                        };
                         let h = self.helper(f as usize, &[PTR, PTR, PTR, Type::I32], Some(Type::I64));
                         let qp = self.ptrc(q as *const Proto<L> as i64);
                         let pcv = self.i32c(at as i64);
@@ -1287,19 +1647,22 @@ impl<L: Lang> Tr<'_, '_, L> {
                     Self::set(s, ia, v)?;
                     return Some(Flow::Next);
                 }
-                let key = Key::of(q, i.k());
+                if let Some(v) = self.kind_field(q, &i, obj, bail) {
+                    Self::set(s, ia, v)?;
+                    return Some(Flow::Next);
+                }
+                if let Some(v) = self.computed_field(body, s, at, &i, obj, budget) {
+                    Self::set(s, ia, v)?;
+                    return Some(Flow::Next);
+                }
+                let key = self.key_of(q, i.k());
                 let known = s.reads.iter().find(|r| r.key == key && r.obj.same(obj)).map(|r| r.value);
                 let v = match known {
                     Some(v) => v,
                     None => {
-                        for w in &s.writes {
-                            let Write::Field { obj: written, key: at, .. } = *w else { continue };
-                            if !at.may_alias(key) {
-                                continue;
-                            }
-                            let (x, y) = (self.value_handle(written)?, self.value_handle(obj)?);
-                            let other = self.fb.icmp(IntCC::Ne, x, y);
-                            self.guard_or(other, bail);
+                        // It may read what was written, also from what the object inherits from.
+                        if s.writes.iter().any(|w| matches!(w, Write::Field { key: at, .. } if at.may_alias(key))) {
+                            bail = self.flush(body, s, at)?;
                         }
                         let qp = q as *const Proto<L> as *const u8;
                         let num = fs.num.filter(|n| (n.key)(qp, i.k()));
@@ -1313,7 +1676,10 @@ impl<L: Lang> Tr<'_, '_, L> {
                             }
                             None => {
                                 let cells = q.ic(i.ic()) as *const std::cell::Cell<L::Ic>;
-                                Iv::Word(self.leaf_field(fs.get, cells, addr, qp, at, bail)?, fs.words)
+                                match self.any_field(fs, cells, qp, i.k()) {
+                                    Some((f, key)) => self.word_call(body, s, at, f, Some(obj), &[key])?,
+                                    None => Iv::Word(self.leaf_field(fs.get, cells, addr, qp, at, bail)?, fs.words),
+                                }
                             }
                         };
                         s.reads.push(Field { obj, key, value: v });
@@ -1326,7 +1692,13 @@ impl<L: Lang> Tr<'_, '_, L> {
                 let es = L::JIT_ELEM.filter(|e| e.words.layout.word_size == 8)?;
                 let obj = self.read(body, s, ib)?;
                 let idx = self.read(body, s, ic)?;
-                if let Some(f) = es.get_key.filter(|_| self.any_key(q, at, &i, idx)) {
+                if let Iv::Rec(r) = obj {
+                    let v = self.unmade_element(r, idx).flatten()?;
+                    Self::set(s, ia, v)?;
+                    return Some(Flow::Next);
+                }
+                let text = es.text.filter(|_| !self.aot && !self.stretch.wide && q.jit.elem_text(at + i.len as usize - 1));
+                if let Some(f) = text.or(es.get_key.filter(|_| self.any_key(q, at, &i, idx))) {
                     let v = self.word_call(body, s, at, f, Some(obj), &[idx])?;
                     Self::set(s, ia, v)?;
                     return Some(Flow::Next);
@@ -1426,10 +1798,14 @@ impl<L: Lang> Tr<'_, '_, L> {
             Op::SetField => {
                 let fs = L::JIT_FIELD.filter(|f| f.words.layout.word_size == 8)?;
                 let (v, obj) = (self.read(body, s, ia)?, self.read(body, s, ib)?);
+                if let Iv::Rec(rec) = obj {
+                    self.set_record_field(s, rec, q, i.k(), v)?;
+                    return Some(Flow::Next);
+                }
                 // A value over one that need no release, unless storing one failed here.
                 let any = match v {
                     Iv::Num(_) => false,
-                    Iv::Rec(_) | Iv::Cell(_) | Iv::Fn(_) => true,
+                    Iv::Rec(_) | Iv::Cell(_) | Iv::Fn(_) | Iv::List(_) => true,
                     _ => self.stretch.wide,
                 };
                 if any {
@@ -1444,7 +1820,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 let addr = self.value_addr(obj, fs.tags, bail)?;
                 let cells = q.ic(i.ic()) as *const std::cell::Cell<L::Ic>;
                 let at = (fs.set?.plain_ref)(&mut self.fb, cells, addr, bail)?;
-                let key = Key::of(q, i.k());
+                let key = self.key_of(q, i.k());
                 s.reads.retain(|r| !r.key.may_alias(key));
                 s.reads.push(Field { obj, key, value: v });
                 s.writes.push(Write::Field { obj, key, at, word });
@@ -1461,6 +1837,17 @@ impl<L: Lang> Tr<'_, '_, L> {
         Some(Flow::Next)
     }
 
+    /// The key that constant `k` of `q` is.
+    fn key_of(&mut self, q: &Proto<L>, k: usize) -> Key {
+        let at = std::ptr::from_ref(q);
+        let find = L::JIT_FIELD.and_then(|f| f.key).zip(self.host.filter(|_| !self.aot));
+        let name = find.and_then(|(find, host)| {
+            let name = self.names.entry((at as usize, k)).or_insert_with(|| find(host as *mut u8, at.cast(), k));
+            name.as_ref().map(|n| n.0)
+        });
+        Key { name, q: at as usize, k }
+    }
+
     /// What field `k` of `q` of the object `obj` holds, when both are known while compiling.
     fn steady_field(&mut self, q: &Proto<L>, k: usize, obj: Iv, bail: Block) -> Option<Iv> {
         let Iv::Word(w, words) = obj else { return None };
@@ -1470,6 +1857,19 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.pins.push(steady.pin);
         let v = self.i64c(steady.word as i64);
         Some(Iv::Word(v, words))
+    }
+
+    /// What the `GetField` `i` of `q` reads from any value of the kind its site saw
+    /// ([`Lang::JIT_KIND_FIELD`]).
+    fn kind_field(&mut self, q: &Proto<L>, i: &crate::bytecode::Insn, obj: Iv, bail: Block) -> Option<Iv> {
+        let host = self.host.filter(|_| !self.aot && !self.stretch.wide)?;
+        // SAFETY: the language outlives the building of a unit for it.
+        let (tag, steady) = L::JIT_KIND_FIELD?(unsafe { &*(host as *const L) }, q, i.k(), std::ptr::from_ref(q.ic(i.ic())).cast())?;
+        let is = self.iv_tag_is(obj, tag)?;
+        self.guard_or(is, bail);
+        steady.guard(&mut self.fb, bail);
+        self.pins.push(steady.pin);
+        Some(Iv::Word(self.i64c(steady.word as i64), L::JIT_FIELD?.words))
     }
 
     /// The call at `at` of `body` for one result or none: a math function or another native the site
@@ -1547,70 +1947,160 @@ impl<L: Lang> Tr<'_, '_, L> {
                 Iv::Num(z)
             }
         } else {
-            let r = q.jit.callee_at::<L>(at)?;
-            let (word, mask) = L::JIT_FRAME.and_then(|f| f.inline)?;
-            if body.depth + 1 >= MAX_DEPTH {
-                return None;
-            }
-            let found = leaf_ways(&r, body.depth + 1, self.stretch.on);
-            let ways = found.as_ref().as_ref().ok().filter(|w| w.words <= *budget)?;
-            *budget -= ways.words;
-            let cs = self.spec.call?;
-            let is_fn = self.iv_tag_is(callee, cs.tag)?;
-            self.guard_or(is_fn, bail);
-            let key = self.value_handle(callee)?;
-            let qp = self.ptrc(q as *const Proto<L> as i64);
-            let pcv = self.i32c(at as i64);
-            let (cl, cell) = self.bound_way(key, bail, (q, at), |t, sitep| {
-                let vp = t.value_addr(callee, u64::MAX, bail).unwrap_or_else(|| t.ptrc(0));
-                let f = t.helper(
-                    helpers::h_bind_at::<L> as helpers::HBindAt<L> as usize,
-                    &[PTR, PTR, PTR, PTR, Type::I32],
-                    Some(PTR),
-                );
-                t.fb.call_fn(f, &[t.frame, sitep, vp, qp, pcv])[0]
-            });
-            let z = self.ptrc(0);
-            let bound = self.fb.icmp(IntCC::Ne, cell, z);
-            self.guard_or(bound, bail);
-            let (cl_proto, rc_value) = (self.lay.cl_proto, self.lay.rc_value);
-            let rcw = self.fb.load_with(PTR_MEM, cl, cl_proto, super::CLOSURE_PROTO);
-            let ro = self.ptrc(rc_value as i64);
-            let p = self.fb.binary(BinaryOp::Iadd, rcw, ro);
-            let want = self.ptrc(Rc::as_ptr(&r) as i64);
-            let same = self.fb.icmp(IntCC::Eq, p, want);
-            self.guard_or(same, bail);
-            let w = self.fb.load_with(MemKind::I64, cell, self.lay.c_words + 8 * word as i32, super::SITE_WORDS);
-            let m = self.i64c(mask as i64);
-            let bits = self.fb.binary(BinaryOp::Band, w, m);
-            let z64 = self.i64c(0);
-            let allowed = self.fb.icmp(IntCC::Ne, bits, z64);
-            self.guard_or(allowed, bail);
-            let wo = self.ptrc(self.lay.c_words as i64);
-            let words = self.fb.binary(BinaryOp::Iadd, cell, wo);
-            self.inlined.push(Rc::downgrade(&r));
-            // The records it makes name the prototype.
-            self.kept.push(r.clone());
-            let inner = Body {
-                q: &r,
-                recv,
-                args,
-                upvals: Some(self.upvals_of(cl)),
-                made: None,
-                words: Some(words),
-                bail: Cell::new(bail),
-                depth: body.depth + 1,
-                own: None,
-                site: Some(site(s)),
-                only: ways.only.clone(),
+            let seen = q.jit.callee_at::<L>(at);
+            let r = match self.known_callee(callee) {
+                // SAFETY: a value the code's closure keeps holds it.
+                Some((_, c)) => unsafe {
+                    let c = &*c;
+                    seen.filter(|r| Rc::ptr_eq(r, &c.proto) || Rc::ptr_eq(r, &c.proto.base())).unwrap_or_else(|| c.proto.clone())
+                },
+                None => seen?,
             };
-            self.descend(&inner, s, budget)?
+            let site = site(s);
+            self.in_place(body, s, at, r, callee, recv, args, Some(site), budget)?
         };
         for k in a + 1..=a + nargs {
             *s.env.get_mut(k)? = Slot::Unknown;
         }
         Self::set(s, a, if c == 1 { Iv::Nil } else { v })?;
         Some(Flow::Next)
+    }
+
+    /// The value of the call that the instruction at `at` of `body` makes of `callee`, whose prototype
+    /// was `r`, run in place. Without a `site` it has no effects.
+    #[allow(clippy::too_many_arguments)]
+    fn in_place(
+        &mut self, body: &Body<'_, L>, s: &mut State, at: usize, r: Rc<Proto<L>>, callee: Iv, recv: Option<Iv>, args: Vec<Iv>,
+        site: Option<Site<'_, L>>, budget: &mut usize,
+    ) -> Option<Iv> {
+        let (q, bail) = (body.q, body.bail.get());
+        let (word, mask) = L::JIT_FRAME.and_then(|f| f.inline)?;
+        if body.depth + 1 >= MAX_DEPTH {
+            return None;
+        }
+        let found = leaf_ways(&r, body.depth + 1, self.stretch.on && site.is_some());
+        let ways = match found.as_ref() {
+            Ok(ways) if ways.words <= *budget => ways,
+            Ok(ways) => {
+                crate::bytecode::jit::log_with(|| format!("{}: callee {} takes {} words of {budget} left", q.name, r.name, ways.words));
+                return None;
+            }
+            Err(_) => return None,
+        };
+        *budget -= ways.words;
+        let cs = self.spec.call?;
+        if let Some((v, only)) = self.known_callee(callee) {
+            // SAFETY: the language builds this code, and a value the code's closure keeps holds the
+            // callee's.
+            let bound = unsafe { (*self.host?.cast_mut()).jit_bind(&*v, q, at) };
+            if bound[word] & mask == 0 {
+                return None;
+            }
+            self.guard_epoch(bail);
+            let bound = Rc::new(bound);
+            let words = Bound::Known(Rc::as_ptr(&bound));
+            self.pins.push(bound);
+            self.inlined.push(Rc::downgrade(&r));
+            self.kept.push(r.clone());
+            let inner = Body {
+                q: &r,
+                recv,
+                args,
+                upvals: None,
+                only: Some(only),
+                made: None,
+                words: Some(words),
+                bail: Cell::new(bail),
+                depth: body.depth + 1,
+                own: None,
+                site,
+                ways: ways.only.clone(),
+            };
+            return self.descend(&inner, s, budget);
+        }
+        let is_fn = self.iv_tag_is(callee, cs.tag)?;
+        self.guard_or(is_fn, bail);
+        let key = self.value_handle(callee)?;
+        let qp = self.ptrc(q as *const Proto<L> as i64);
+        let pcv = self.i32c(at as i64);
+        let (cl, cell) = self.bound_way(key, bail, (q, at), |t, sitep| {
+            let vp = t.value_addr(callee, u64::MAX, bail).unwrap_or_else(|| t.ptrc(0));
+            let f = t.helper(
+                helpers::h_bind_at::<L> as helpers::HBindAt<L> as usize,
+                &[PTR, PTR, PTR, PTR, Type::I32],
+                Some(PTR),
+            );
+            t.fb.call_fn(f, &[t.frame, sitep, vp, qp, pcv])[0]
+        });
+        let z = self.ptrc(0);
+        let bound = self.fb.icmp(IntCC::Ne, cell, z);
+        self.guard_or(bound, bail);
+        let (cl_proto, rc_value) = (self.lay.cl_proto, self.lay.rc_value);
+        let rcw = self.fb.load_with(PTR_MEM, cl, cl_proto, super::CLOSURE_PROTO);
+        let ro = self.ptrc(rc_value as i64);
+        let p = self.fb.binary(BinaryOp::Iadd, rcw, ro);
+        let want = self.ptrc(Rc::as_ptr(&r) as i64);
+        let same = self.fb.icmp(IntCC::Eq, p, want);
+        self.guard_or(same, bail);
+        let w = self.fb.load_with(MemKind::I64, cell, self.lay.c_words + 8 * word as i32, super::SITE_WORDS);
+        let m = self.i64c(mask as i64);
+        let bits = self.fb.binary(BinaryOp::Band, w, m);
+        let z64 = self.i64c(0);
+        let allowed = self.fb.icmp(IntCC::Ne, bits, z64);
+        self.guard_or(allowed, bail);
+        let wo = self.ptrc(self.lay.c_words as i64);
+        let words = self.fb.binary(BinaryOp::Iadd, cell, wo);
+        self.inlined.push(Rc::downgrade(&r));
+        // The records it makes name the prototype.
+        self.kept.push(r.clone());
+        let inner = Body {
+            q: &r,
+            recv,
+            args,
+            upvals: Some(self.upvals_of(cl)),
+            only: None,
+            made: None,
+            words: Some(Bound::At(words)),
+            bail: Cell::new(bail),
+            depth: body.depth + 1,
+            own: None,
+            site,
+            ways: ways.only.clone(),
+        };
+        self.descend(&inner, s, budget)
+    }
+
+    /// The field that the instruction at `at` of `body` reads from `obj` by calling a function, run in
+    /// place.
+    fn computed_field(&mut self, body: &Body<'_, L>, s: &mut State, at: usize, i: &crate::bytecode::Insn, obj: Iv, budget: &mut usize) -> Option<Iv> {
+        let fs = L::JIT_FIELD?;
+        let getter = fs.getter.filter(|_| !self.aot)?;
+        let last = at + i.len as usize - 1;
+        if let Some((site, f)) = body.q.jit.word_at(last) {
+            let addr = self.value_addr(obj, fs.tags, body.bail.get())?;
+            let cells = body.q.ic(i.ic()) as *const std::cell::Cell<L::Ic>;
+            let w = getter(&mut self.fb, cells, addr, body.bail.get())?;
+            let same = self.iv_is(Iv::Word(w, fs.words), site.word.0, site.word.1)?;
+            self.guard_or(same, body.bail.get());
+            self.pins.push(site.pin);
+            return self.word_call(body, s, at, f, Some(obj), &[]);
+        }
+        let r = body.q.jit.callee_at::<L>(last)?;
+        leaf_ways(&r, body.depth + 1, false).as_ref().as_ref().ok().filter(|w| w.words <= *budget)?;
+        let addr = self.value_addr(obj, fs.tags, body.bail.get())?;
+        let cells = body.q.ic(i.ic()) as *const std::cell::Cell<L::Ic>;
+        let f = getter(&mut self.fb, cells, addr, body.bail.get())?;
+        self.in_place(body, s, at, r, Iv::Word(f, fs.words), Some(obj), Vec::new(), None, budget)
+    }
+
+    /// How to read the field that constant `k` of the prototype at `q` names by its name, for a site
+    /// that saw more receivers than its `cells` keep.
+    fn any_field(&mut self, fs: crate::bytecode::jit::IcFieldSpec<L::Ic>, cells: *const std::cell::Cell<L::Ic>, q: *const u8, k: usize) -> Option<(crate::bytecode::jit::WordFn, Iv)> {
+        let host = self.host.filter(|_| !self.aot && (fs.full)(cells))?;
+        let by_key = L::JIT_ELEM?.get_key?;
+        let (key, keep) = (fs.key?)(host as *mut u8, q, k)?;
+        self.pins.push(keep);
+        Some((by_key, Iv::Word(self.i64c(key as i64), fs.words)))
     }
 
     /// The word of the field the `GetField` at `at` of `q` reads from the value at `addr`: through
@@ -1724,8 +2214,64 @@ impl<L: Lang> Tr<'_, '_, L> {
         if let Some(f) = body.made {
             return s.now(*self.stretch.fns[f].upvals.get(k)?);
         }
+        if let Some(c) = body.only {
+            // SAFETY: the closure outlives the building of code for it, or a value it keeps holds it.
+            let v = unsafe { (&(*c).upvals).get(k)? };
+            if let Some(v) = self.constant(v) {
+                return Some(v);
+            }
+            if body.upvals.is_none() && body.own.is_none() {
+                return None;
+            }
+        }
         let up = body.upvals.unwrap_or(self.upvals);
         Some(Iv::Mem(up, k as i32 * VS))
+    }
+
+    /// `v`, which outlives the code, as a constant.
+    fn constant(&mut self, v: &L::Value) -> Option<Iv> {
+        if let Some(n) = L::num(v) {
+            return Some(Iv::Num(self.fb.f64const(n)));
+        }
+        let (at, bool_tag) = (std::ptr::from_ref(v).cast::<u8>(), <L::Value as VmValue>::BOOL_TAG);
+        // SAFETY: a `VmValue` has its tag at byte zero and a boolean at `BOOL`; the clone `pack`
+        // takes is released.
+        unsafe {
+            match *at {
+                t if t == self.spec.nil_tag => return Some(Iv::Nil),
+                t if t == bool_tag => return Some(Iv::Bool(self.i32c(*at.add(Self::BOOL as usize) as i64))),
+                _ => {}
+            }
+            let words = L::JIT_FIELD.map(|f| f.words).filter(|w| w.layout.word_size == 8)?;
+            let w = (words.pack)(at);
+            (words.release)(w);
+            self.known.insert(w, v);
+            Some(Iv::Word(self.i64c(w as i64), words))
+        }
+    }
+
+    /// The value `v` is known to be, and the closure a call of it enters.
+    fn known_callee(&self, v: Iv) -> Option<(*const L::Value, *const crate::bytecode::Closure<L>)> {
+        let Iv::Word(w, _) = v else { return None };
+        let &v = self.known.get(&self.fb.func.const_bits(w)?)?;
+        // SAFETY: the code's closure keeps it.
+        match L::callee(unsafe { &*v }) {
+            crate::bytecode::Callee::Closure(c) => Some((v, c)),
+            _ => None,
+        }
+    }
+
+    /// Bail when functions may enter other closures than while this code was built.
+    fn guard_epoch(&mut self, bail: Block) {
+        if self.call_epoch == 0 {
+            return;
+        }
+        let at = self.ptrc(self.call_epoch as i64);
+        let now = self.fb.load_with(MemKind::I32, at, 0, super::SITE);
+        // SAFETY: `Lang::jit_call_epoch` lives as long as the language.
+        let then = self.i32c(unsafe { *(self.call_epoch as *const u32) } as i64);
+        let same = self.fb.icmp(IntCC::Eq, now, then);
+        self.guard_or(same, bail);
     }
 
     /// The address of what the closure at `closure` captured.
@@ -1741,9 +2287,16 @@ impl<L: Lang> Tr<'_, '_, L> {
         let ptr = self.value_handle(c)?;
         if let Some(kind) = cell.kind {
             let (at, byte) = kind();
-            let k = self.fb.load_with(MemKind::I32U8, ptr, at, MemFlags::new(cell.kind_class).stable());
-            let ok = self.is_tag(k, byte);
-            self.guard_or(ok, bail);
+            let known = match c {
+                Iv::Word(w, _) => self.fb.func.const_bits(w).filter(|w| self.known.contains_key(w)).and(self.fb.func.const_bits(ptr)),
+                _ => None,
+            };
+            // SAFETY: the code's closure keeps the cell, which stays one.
+            if !known.is_some_and(|p| unsafe { *(p as *const u8).offset(at as isize) } == byte) {
+                let k = self.fb.load_with(MemKind::I32U8, ptr, at, MemFlags::new(cell.kind_class).stable());
+                let ok = self.is_tag(k, byte);
+                self.guard_or(ok, bail);
+            }
         }
         Some(ptr)
     }
@@ -1820,7 +2373,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 let c = self.i64c(bw as i64);
                 self.fb.icmp(IntCC::Eq, hi, c)
             }
-            Iv::Rec(_) | Iv::Cell(_) | Iv::Fn(_) => {
+            Iv::Rec(_) | Iv::Cell(_) | Iv::Fn(_) | Iv::List(_) => {
                 let own = self.unmade_tag(v)?;
                 self.i32c((tag == own) as i64)
             }
@@ -1859,7 +2412,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 }
                 return Some(());
             }
-            Iv::Rec(_) | Iv::Cell(_) | Iv::Fn(_) => return (deny >> self.unmade_tag(v)? & 1 == 0).then_some(()),
+            Iv::Rec(_) | Iv::Cell(_) | Iv::Fn(_) | Iv::List(_) => return (deny >> self.unmade_tag(v)? & 1 == 0).then_some(()),
             Iv::Num(_) => return (deny >> self.spec.num_tag & 1 == 0).then_some(()),
             Iv::Bool(_) => return (deny >> <L::Value as VmValue>::BOOL_TAG & 1 == 0).then_some(()),
             Iv::Nil => return (deny >> self.spec.nil_tag & 1 == 0).then_some(()),
@@ -1894,7 +2447,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             Iv::Bool(b) if spec.truth_of(bool_tag) == Truth::Bool => return Some(b),
             Iv::Num(x) => return self.num_truth(x),
             Iv::Nil => return Some(self.i32c(fixed(spec.nil_tag)?)),
-            Iv::Rec(_) | Iv::Cell(_) | Iv::Fn(_) => return Some(self.i32c(fixed(self.unmade_tag(v)?)?)),
+            Iv::Rec(_) | Iv::Cell(_) | Iv::Fn(_) | Iv::List(_) => return Some(self.i32c(fixed(self.unmade_tag(v)?)?)),
             Iv::Bool(_) => return None,
             _ => {}
         }
@@ -1937,8 +2490,8 @@ impl<L: Lang> Tr<'_, '_, L> {
                 }
                 for (t, &bw) in lay.by_tag.iter().enumerate().take(64) {
                     let (off, flag) = match spec.truth_of(t as u8) {
-                        Truth::Flag(off) => (off, true),
-                        Truth::Len(off) => (off, false),
+                        Truth::Flag(off, switch) => (off, Some(switch)),
+                        Truth::Len(off) => (off, None),
                         _ => continue,
                     };
                     if bw == lay.hole || lay.by_tag.iter().filter(|&&x| x == bw).count() != 1 {
@@ -2027,7 +2580,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 self.guard_or(ok, bail);
                 Some(self.fb.load(MemKind::F64, p, o + PAYLOAD))
             }
-            Iv::Nil | Iv::Bool(_) | Iv::Rec(_) | Iv::Cell(_) | Iv::Fn(_) => None,
+            Iv::Nil | Iv::Bool(_) | Iv::Rec(_) | Iv::Cell(_) | Iv::Fn(_) | Iv::List(_) => None,
         }
     }
 
@@ -2161,7 +2714,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 let both = self.fb.create_block();
                 self.fb.brif(is, both, &[], done, &[zero]);
                 self.fb.switch_to_block(both);
-                self.sized_equal(x, y, lay, sz, done, bail);
+                self.sized_equal(x, y, bw, lay, sz, done, bail);
                 self.fb.switch_to_block(done);
                 return Some(e);
             }
@@ -2222,7 +2775,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 // change in a loop moves out of it with the conditions on that word alone.
                 let own = self.fb.icmp(IntCC::Eq, hy, c);
                 self.guard_or(own, bail);
-                self.sized_equal(wx, wy, lay, sz, done, bail);
+                self.sized_equal(wx, wy, bw, lay, sz, done, bail);
                 self.fb.switch_to_block(next);
             }
         }
@@ -2244,10 +2797,24 @@ impl<L: Lang> Tr<'_, '_, L> {
         Some(e)
     }
 
-    /// Whether the contents of the values behind the words `wx` and `wy` are the same: to `done`.
-    fn sized_equal(&mut self, wx: V, wy: V, lay: PackLayoutInfo, sz: crate::bytecode::jit::SizedEq, done: Block, bail: Block) {
+    /// Whether the contents of the values behind the words `wx` and `wy`, both of the tag whose words
+    /// have the high bits `top`, are the same: to `done`.
+    #[allow(clippy::too_many_arguments)]
+    fn sized_equal(&mut self, wx: V, wy: V, top: u64, lay: PackLayoutInfo, sz: crate::bytecode::jit::SizedEq, done: Block, bail: Block) {
         let pm = self.i64c(lay.payload_mask as i64);
         let (px, py) = (self.fb.binary(BinaryOp::Band, wx, pm), self.fb.binary(BinaryOp::Band, wy, pm));
+        if let (false, Some(y), Some((at, least)), Some(hash)) = (self.aot, self.fb.func.const_bits(wy).filter(|y| y & !lay.payload_mask == top), sz.hash, sz.hash_of) {
+            // SAFETY: the word of a constant, which the code keeps.
+            let hash = unsafe { hash((y & lay.payload_mask) as *const u8) };
+            let (hash, least) = (self.i32c(i64::from(hash)), self.i32c(i64::from(least)));
+            let h = self.fb.load(MemKind::I32, px, at);
+            let same = self.fb.icmp(IntCC::Eq, h, hash);
+            let none = self.fb.icmp(IntCC::Ult, h, least);
+            let maybe = self.fb.binary(BinaryOp::Bor, same, none);
+            let (look, zero) = (self.fb.create_block(), self.i32c(0));
+            self.fb.brif(maybe, look, &[], done, &[zero]);
+            self.fb.switch_to_block(look);
+        }
         let (lx, ly) = (self.fb.load(MemKind::I32, px, sz.len), self.fb.load(MemKind::I32, py, sz.len));
         let differ = self.fb.icmp(IntCC::Ne, lx, ly);
         let zero = self.i32c(0);
@@ -2256,6 +2823,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 let bytes = self.fb.create_block();
                 self.fb.brif(differ, done, &[zero], bytes, &[]);
                 self.fb.switch_to_block(bytes);
+                self.apart_by_hash(px, py, sz, done);
                 let f = self.helper(eq as usize, &[PTR, PTR], Some(Type::I32));
                 let r = self.fb.call_fn_with(f, &[px, py], CallEffects::reads(AliasSet::of(AliasClass::HEAP)))[0];
                 self.fb.jump(done, &[r]);
@@ -2340,7 +2908,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 let b = self.fb.convert(ConvOp::Uext, Type::I64, b);
                 Some(self.fb.binary(BinaryOp::Bor, tag, b))
             }
-            Iv::Reg(_) | Iv::Word(..) | Iv::Mem(..) | Iv::Rec(_) | Iv::Cell(_) | Iv::Fn(_) => None,
+            Iv::Reg(_) | Iv::Word(..) | Iv::Mem(..) | Iv::Rec(_) | Iv::Cell(_) | Iv::Fn(_) | Iv::List(_) => None,
         }
     }
 
@@ -2363,7 +2931,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         }
         self.commit(writes)?;
         match v {
-            Iv::Rec(_) | Iv::Cell(_) | Iv::Fn(_) => return None,
+            Iv::Rec(_) | Iv::Cell(_) | Iv::Fn(_) | Iv::List(_) => return None,
             Iv::Nil => {
                 self.drop_reg(a);
                 self.store_tag(a, self.spec.nil_tag);
@@ -2492,9 +3060,13 @@ fn leaf_refusal<L: Lang>(q: &Proto<L>, depth: usize, stretch: bool) -> Option<Wh
             at = next;
             continue;
         }
-        let falls = !matches!(i.op(), Some(Op::Return | Op::Jump | Op::JumpX));
+        let falls = !matches!(i.op(), Some(Op::Return | Op::Jump | Op::JumpX | Op::JumpBack));
         if i.op() == Some(Op::Return) {
             returns = true;
+        } else if i.op() == Some(Op::JumpBack) {
+            if !stretch || loops_of(q).is_none() {
+                return Some(Why::Back(at));
+            }
         } else if let Some(why) = op_refusal(q, at, i, depth, stretch) {
             return Some(why);
         }
@@ -2557,7 +3129,7 @@ fn op_refusal<L: Lang>(q: &Proto<L>, at: usize, i: crate::bytecode::Insn, depth:
         ) => {}
         Some(op) => return Some(Why::Op(op, at)),
         None if stretch && (L::jit_record(q, &i).is_some() || L::ext_raises(&i)) => {}
-        None if stretch && L::JIT_SEQUENCE.is_some_and(|s| (s.start)(&i).is_some() || (s.close)(&i).is_some()) => {}
+        None if stretch && L::JIT_SEQUENCE.is_some_and(|s| (s.start)(&i).is_some() || (s.close)(&i).is_some() || (s.unpack)(&i).is_some()) => {}
         None if matches!(
             L::jit_ext(&i),
             ExtJit::LeafRead { .. } | ExtJit::Equal { .. } | ExtJit::LeafBranch { idle: Some(_), .. } | ExtJit::Move { .. }

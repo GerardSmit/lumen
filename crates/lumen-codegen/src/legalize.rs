@@ -20,6 +20,8 @@ pub struct Legal {
     pub srem_min_neg1: bool,
     pub fcopysign: bool,
     pub js_to_i32: bool,
+    /// `ToSint` gives the least integer out of range and for NaN.
+    pub least_out_of_range: bool,
     pub checked_i32: bool,
     /// CheckedBinary add / sub on I64.
     pub checked_i64: bool,
@@ -338,7 +340,7 @@ pub fn legalize(func: &mut Function, legal: Legal) {
                 arg,
                 ..
             } if !legal.js_to_i32 && func.value_type(arg) == Type::F64 => {
-                let created = expand_js_to_i32(func, block, pos, inst, arg);
+                let created = expand_js_to_i32(func, block, pos, inst, arg, legal);
                 work.push(created);
             }
             InstData::Convert {
@@ -723,17 +725,24 @@ fn expand_to_u64(func: &mut Function, block: Block, pos: usize, inst: Inst, x: V
 /// `ToInt32` of a double: below 2^63 in magnitude the truncation to 64 bits is exact and its low
 /// half is the result; NaN, the infinities and larger magnitudes take the reduction modulo 2^32
 /// in a cold block. Returns the saturating conversion there, which may need legalizing itself.
-fn expand_js_to_i32(func: &mut Function, block: Block, pos: usize, inst: Inst, x: Value) -> Inst {
+fn expand_js_to_i32(func: &mut Function, block: Block, pos: usize, inst: Inst, x: Value, legal: Legal) -> Inst {
     let (join, _) = split_at(func, block, pos, inst, Type::I32);
     let fast = new_block_after(func, block);
     let slow = new_block_after(func, fast);
     func.blocks[slow.index()].cold = true;
-    let size = append(func, block, InstData::Unary { op: UnaryOp::Fabs, arg: x }).unwrap();
-    let limit = append(func, block, fconst(Type::F64, 9223372036854775808.0)).unwrap();
-    let small = append(func, block, InstData::FloatCmp { cc: FloatCC::Lt, args: [size, limit] }).unwrap();
-    brif(func, block, small, fast, slow);
-
-    let wide = append(func, fast, InstData::Convert { op: ConvOp::ToSint, to: Type::I64, arg: x }).unwrap();
+    let wide = if legal.least_out_of_range {
+        let wide = append(func, block, InstData::Convert { op: ConvOp::ToSint, to: Type::I64, arg: x }).unwrap();
+        let least = append(func, block, InstData::Iconst { ty: Type::I64, imm: i64::MIN }).unwrap();
+        let small = append(func, block, InstData::IntCmp { cc: IntCC::Ne, args: [wide, least] }).unwrap();
+        brif(func, block, small, fast, slow);
+        wide
+    } else {
+        let size = append(func, block, InstData::Unary { op: UnaryOp::Fabs, arg: x }).unwrap();
+        let limit = append(func, block, fconst(Type::F64, 9223372036854775808.0)).unwrap();
+        let small = append(func, block, InstData::FloatCmp { cc: FloatCC::Lt, args: [size, limit] }).unwrap();
+        brif(func, block, small, fast, slow);
+        append(func, fast, InstData::Convert { op: ConvOp::ToSint, to: Type::I64, arg: x }).unwrap()
+    };
     let low = append(func, fast, InstData::Convert { op: ConvOp::Wrap, to: Type::I32, arg: wide }).unwrap();
     jump(func, fast, join, vec![low]);
 

@@ -1095,6 +1095,7 @@ impl SplitUnit {
             is_generator: flags & 8 != 0,
             is_async: flags & 16 != 0,
             is_method: flags & 32 != 0,
+            fields: None,
             is_fn_expr: flags & 64 != 0,
             source,
             scan: Cell::new(scan),
@@ -2482,6 +2483,7 @@ fn dec_function(r: &mut Reader) -> R<Rc<Function>> {
         is_generator: flags & 8 != 0,
         is_async: flags & 16 != 0,
         is_method: flags & 32 != 0,
+        fields: None,
         is_fn_expr: flags & 64 != 0,
         source,
         // Lazy runtime caches — start empty, exactly as the parser leaves them.

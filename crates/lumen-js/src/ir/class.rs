@@ -16,6 +16,7 @@ use super::scope::{
     Id, Opens, CLASS, CLASS_INITIALIZERS, FIELDS, INITIALIZERS, METADATA, NEW_TARGET, PARENT, PROTOTYPE, RECEIVER, THIS,
 };
 use crate::ast::*;
+use crate::eval::DEFAULT_CTOR_ARGS;
 
 /// The field of a prototype that holds the constructor. Enumeration skips a key that starts with NUL.
 const CONSTRUCTOR: &str = "\0init";
@@ -35,7 +36,7 @@ fn default_constructor(derived: bool) -> Rc<Function> {
     let mut f = if derived {
         let call = Expr::Call {
             callee: Box::new(Expr::Super),
-            args: vec![ArrayElem::Spread(Expr::Ident("args".into()))],
+            args: vec![ArrayElem::Spread(Expr::Ident(DEFAULT_CTOR_ARGS.into()))],
             optional: false,
             pos: NO_POS,
         };
@@ -44,7 +45,7 @@ fn default_constructor(derived: bool) -> Rc<Function> {
         Function::synthetic(None, vec![], true, false)
     };
     if derived {
-        f.params = vec![Param { pattern: Pattern::Ident("args".into()), default: None, rest: true }];
+        f.params = vec![Param { pattern: Pattern::Ident(DEFAULT_CTOR_ARGS.into()), default: None, rest: true }];
     }
     Rc::new(f)
 }

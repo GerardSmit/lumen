@@ -418,6 +418,7 @@ fn checked_i32_keeps_both_results_through_optimization_and_legalization() {
                 js_to_i32: true,
                 checked_i32: false,
                 checked_i64: false,
+                least_out_of_range: false,
             },
         );
         verify::verify(&portable).unwrap();
@@ -481,6 +482,7 @@ fn checked_i64_add_sub_match_overflowing_arithmetic_natively_and_legalized() {
                 js_to_i32: true,
                 checked_i32: false,
                 checked_i64: false,
+                least_out_of_range: false,
             },
         );
         verify::verify(&portable).unwrap();
@@ -604,6 +606,7 @@ fn checked_i64_with_a_constant_legalizes_exactly() {
                         js_to_i32: true,
                         checked_i32: false,
                         checked_i64: false,
+                        least_out_of_range: false,
                     },
                 );
                 verify::verify(&portable).unwrap();

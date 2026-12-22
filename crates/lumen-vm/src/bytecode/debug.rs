@@ -565,10 +565,7 @@ fn to_twin<L: Lang>(lang: &mut L, th: &mut Thread<L>, i: usize, remap: bool) -> 
     } else {
         0
     };
-    let tc = Closure {
-        proto: t.proto.clone(),
-        upvals: c.upvals.clone(),
-    };
+    let tc = Closure::new(t.proto.clone(), c.upvals.clone());
     let v = lang.new_closure_in(c, tc);
     let ptr = match L::callee(&v) {
         Callee::Closure(cl) => cl as *const Closure<L>,

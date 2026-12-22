@@ -120,6 +120,7 @@ fn every_operation_lowers() {
         Op::Increment { dst: 0, src: 1, by: -1 }, Op::Increment { dst: 2, src: 2, by: 1 }, Op::Define { on: 0, key: 1, src: 2, enumerable: false },
         Op::IterateAsync { dst: 0, src: 1 }, Op::NextAsync { dst: 1, iterator: 0, has: 2 }, Op::NextAsync { dst: 0, iterator: 0, has: 2 }, Op::CloseAsync { iterator: 0 },
         Op::library(0, Intrinsic::Length, [1]), Op::Line { line: 3, chunk: name() },
+        Op::Literal { dst: 0, value: Const::Map(vec![(name(), Const::List(vec![Const::Int(1)]))]).into(), maps: abi::OBJECT },
     ];
     b.extend(ops);
     let (again, done, pad) = (b.label(), b.label(), b.label());

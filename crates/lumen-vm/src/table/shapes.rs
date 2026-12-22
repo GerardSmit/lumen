@@ -708,6 +708,21 @@ pub struct ShapeTable<P: ShapeKeys> {
     sweep_at: usize,
     /// Owned-shape ids count down from here so they never collide with a tree id.
     next_owned: u32,
+    /// The transitions taken last, by the parent and where the key's text is.
+    steps: Box<[Option<Step<P>>; STEPS]>,
+}
+
+/// The number of transitions [`ShapeTable::step`] can find.
+const STEPS: usize = 256;
+
+struct Step<P: ShapeKeys> {
+    parent: u32,
+    child: Rc<Shape<P>>,
+}
+
+fn step_at<K: ?Sized>(parent: u32, key: &K) -> usize {
+    let text = std::ptr::from_ref(key).cast::<u8>() as usize;
+    ((text >> 3) ^ (text >> 11) ^ (parent as usize).wrapping_mul(0x9E37_79B1)) % STEPS
 }
 
 /// Shared-shape table sizes for a heap census.
@@ -751,7 +766,16 @@ impl<P: ShapeKeys> ShapeTable<P> {
             pinned: Default::default(),
             sweep_at: SWEEP_MIN,
             next_owned: FIRST_OWNED_ID,
+            steps: Box::new([const { None }; STEPS]),
         }
+    }
+
+    /// The child of the shape `parent` by `key`, which `parent` lacks then, when that transition was
+    /// taken lately with the same text.
+    #[inline]
+    pub fn step(&self, parent: u32, key: &P::Ref) -> Option<&Rc<Shape<P>>> {
+        let step = self.steps[step_at(parent, key)].as_ref()?;
+        (step.parent == parent && step.child.last_key().is_some_and(|k| P::key_eq(k, key))).then_some(&step.child)
     }
 
     /// The empty shape.
@@ -781,6 +805,7 @@ impl<P: ShapeKeys> ShapeTable<P> {
             .transitions
             .get(&TransitionLookup::<P>(parent.id, key) as &dyn TransitionParts<P>)
         {
+            self.steps[step_at(parent.id, key)] = Some(Step { parent: parent.id, child: c.clone() });
             return Some(c.clone());
         }
         let _mem = shapes_mem();
@@ -867,6 +892,7 @@ impl<P: ShapeKeys> ShapeTable<P> {
     /// last child goes earlier in the same pass. Re-arms at twice the surviving size, which
     /// keeps the cost amortized O(log n) per shape created.
     pub fn sweep(&mut self) {
+        self.steps.fill_with(|| None);
         let mut ids: Vec<u32> = self.by_id.keys().copied().collect();
         ids.sort_unstable_by(|a, b| b.cmp(a));
         for id in ids {

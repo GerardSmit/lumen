@@ -548,9 +548,11 @@ pub fn fill_pattern(bytes: &mut [u8], pattern: &[u8]) {
         return;
     }
     bytes[..pattern.len()].copy_from_slice(pattern);
+    // The most that is copied at once stays in the first level cache.
+    let block = (4096 / pattern.len()).max(1) * pattern.len();
     let mut filled = pattern.len();
     while filled < bytes.len() {
-        let count = filled.min(bytes.len() - filled);
+        let count = filled.min(bytes.len() - filled).min(block);
         bytes.copy_within(..count, filled);
         filled += count;
     }

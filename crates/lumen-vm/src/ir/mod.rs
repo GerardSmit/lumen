@@ -15,6 +15,7 @@ pub(crate) mod fit;
 mod flow;
 pub mod infer;
 mod layout;
+mod literal;
 pub mod live;
 mod op;
 mod opt;
@@ -29,11 +30,11 @@ pub use build::{Binding, Builder, Label};
 pub use exits::{Cleanup, Ending};
 pub use flow::{successors, Flow, Handler, Node};
 pub use opt::fold_binary;
-pub use op::{Args, Arith, Capture, Compare, Members, Narrow, Op, Operand, Over, Private, Results, Spread};
+pub use op::{float_step, Args, Arith, Capture, Compare, Members, Narrow, Op, Operand, Over, Private, Results, Spread};
 
 pub use crate::aot_abi::dynamic::{Hook, Intrinsic, NumberFormat, Rules};
 use std::collections::BTreeMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// A virtual register of a function. There is no upper limit.
 pub type Reg = usize;
@@ -188,7 +189,7 @@ pub struct Traits {
 /// A variable as the source names it, for error messages and debuggers.
 #[derive(Clone, Debug)]
 pub struct Local {
-    pub name: Rc<str>,
+    pub name: Arc<str>,
     pub reg: Reg,
     /// The instructions it is visible in.
     pub from: usize,
@@ -207,7 +208,7 @@ pub struct Expected {
 /// A captured variable as the source names it.
 #[derive(Clone, Debug)]
 pub struct Captured {
-    pub name: Rc<str>,
+    pub name: Arc<str>,
     /// It is held in a cell, so it can change.
     pub cell: bool,
 }
@@ -328,6 +329,14 @@ pub struct Module {
     pub layouts: Vec<Layout>,
 }
 
+/// Call `run` with every function, on more threads when there is much code.
+fn each<'f, F: std::ops::Deref<Target = Function> + Send + 'f, R: Send>(functions: impl Iterator<Item = F>, run: impl Fn(F) -> R + Sync) -> Vec<R> {
+    lumen_os::parallel::each(functions, MUCH, |f| f.code.len(), run)
+}
+
+/// How many instructions are worth a few threads.
+const MUCH: usize = 5_000;
+
 impl Module {
     /// Includes nested constants and declarations, even those which
     /// might later be trimmed. A missing spelling is no proof that an
@@ -340,6 +349,7 @@ impl Module {
             || self.functions.iter().any(|f| f.defaults.iter().flatten().any(has)
                 || f.code.iter().any(|i| match &i.op {
                     Op::Library { id, .. } => found(*id),
+                    Op::Literal { value, .. } => has(value),
                     Op::Const { value, .. } | Op::NewFilled { fill: value, .. }
                     | Op::Binary { rhs: Operand::Const(value), .. } => has(value),
                     Op::NewClass { members: Some(m), .. } => m.fields.iter().chain(&m.methods).any(has),
@@ -379,11 +389,7 @@ impl Module {
     pub fn prepare(&mut self) -> Result<(), String> {
         self.check()?;
         opt::module(self);
-        for f in &mut self.functions {
-            let reached = prune::reachable(f)?;
-            prune::function(f, &reached);
-        }
-        Ok(())
+        each(self.functions.iter_mut(), |f| prune::reachable(f).map(|reached| prune::function(f, &reached))).into_iter().collect()
     }
 
     /// Drop what cannot run and check the module, leaving the simplifications to
@@ -415,6 +421,29 @@ impl Module {
                         code.extend(global.into_iter().chain(fields).map(|op| Inst { op, at, rules }));
                     }
                     Op::GetHostField { dst, on, name, .. } => code.push(Inst { op: Op::GetField { dst, on, name, called: false }, at, rules }),
+                    op => code.push(Inst { op, at, rules }),
+                }
+            }
+            places.push(code.len());
+            f.code = code;
+            fit::moved(f, &places);
+        }
+    }
+
+    /// Make what [`Op::Literal`] holds piece by piece, for a runtime that cannot make all of it at once.
+    pub fn unfold(&mut self) {
+        for f in &mut self.functions {
+            if !f.code.iter().any(|i| matches!(i.op, Op::Literal { .. })) { continue; }
+            let free = f.regs;
+            let mut places = Vec::with_capacity(f.code.len() + 1);
+            let mut code = Vec::with_capacity(f.code.len());
+            for Inst { op, at, rules } in std::mem::take(&mut f.code) {
+                places.push(code.len());
+                match op {
+                    Op::Literal { dst, value, maps } => {
+                        let end = literal::pieces(dst, Arc::unwrap_or_clone(value), maps, free, &mut |op| code.push(Inst { op, at, rules }));
+                        f.regs = f.regs.max(end);
+                    }
                     op => code.push(Inst { op, at, rules }),
                 }
             }
@@ -463,5 +492,5 @@ impl Module {
 
     /// Put the operands of every operation behind each other, as bytecode and the services of the
     /// native runtime expect them.
-    pub fn fit(&mut self) { self.functions.iter_mut().for_each(fit::function); }
+    pub fn fit(&mut self) { each(self.functions.iter_mut(), fit::function); }
 }

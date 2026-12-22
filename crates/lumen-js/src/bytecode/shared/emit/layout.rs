@@ -73,7 +73,9 @@ pub(crate) const LOOP_WRITES: &[lumen_codegen::ir::AliasClass] = super::mem::LOO
 pub(crate) const WINDOWS: &[lumen_codegen::ir::AliasClass] = &[super::mem::TAW, super::mem::TST, super::mem::RC];
 pub(crate) const ELEMENT_WRITES: &[lumen_codegen::ir::AliasClass] = super::mem::ELEMENT_WRITES;
 pub(crate) const PROPERTY_WRITES: &[lumen_codegen::ir::AliasClass] = super::mem::PROPERTY_WRITES;
+pub(crate) const ENTRY_WRITES: &[lumen_codegen::ir::AliasClass] = super::mem::ENTRY_WRITES;
 pub(crate) const KEY_MEMO: &[lumen_codegen::ir::AliasClass] = super::mem::KEY_MEMO;
+pub(crate) const VIEW_WRITES: &[lumen_codegen::ir::AliasClass] = super::mem::VIEW_WRITES;
 
 const JS_PACK: lumen_vm::value::PackLayoutInfo = <JsPack as lumen_vm::value::PackSpec>::LAYOUT;
 const PACK_PAYLOAD: u64 = JS_PACK.payload_mask;
@@ -870,17 +872,7 @@ fn array_len(fb: &mut FunctionBuilder, v: IrValue, miss: Block) -> IrValue {
 
     fb.switch_to_block(string);
     let hdr = fb.load(PTR_MEM, v, VALUE_PAYLOAD);
-    let cap = fb.load_with(MemKind::I32, hdr, l.str_cap, super::mem::str());
-    let ascii = bin_imm(
-        fb,
-        BinaryOp::Band,
-        Type::I32,
-        cap,
-        crate::lstr::ASCII_HINT as i64,
-    );
-    let ascii = cmp_imm(fb, IntCC::Ne, Type::I32, ascii, 0);
-    guard(fb, ascii, miss);
-    let n = fb.load_with(MemKind::I64U32, hdr, l.str_len, super::mem::str());
+    let n = lumen_vm::bytecode::jit::text::ascii_len(fb, hdr, super::mem::str(), miss);
     let f = fb.convert(ConvOp::FromSint, Type::F64, n);
     fb.jump(done, &[f]);
 
@@ -1131,6 +1123,79 @@ fn prop_word_gc(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, ic: &PropIc, 
     fb.seal_block(got);
     fb.switch_to_block(got);
     bits
+}
+
+/// The word of the function that reading `v.<prop>` calls, by the ways of a site that found a getter:
+/// guard `v` is an object with one of their shapes and what is there a getter.
+pub(crate) fn getter_word(
+    fb: &mut FunctionBuilder, v: IrValue, cells: &[std::cell::Cell<crate::bytecode::IcState>], miss: Block,
+) -> Option<IrValue> {
+    use crate::bytecode::{IC_ARR_KEYCHK, IC_GETTER};
+    const GET: i32 = std::mem::offset_of!(crate::value::Accessors, get) as i32;
+    const PLAIN: &[Exotic] = &[Exotic::None];
+    let l = layout().filter(|_| std::mem::size_of::<usize>() == 8)?;
+    let mut ways: Vec<(Vec<u32>, u32, i32)> = Vec::new();
+    for st in cells.iter().map(|c| c.get()) {
+        if st.depth >= 0x80 || st.depth & IC_GETTER == 0 || st.depth & IC_ARR_KEYCHK != 0 {
+            continue;
+        }
+        let mids = match st.depth & !IC_GETTER {
+            0 | 1 => 0,
+            2 if st.mid_ok & 1 != 0 => 1,
+            3 if st.mid_ok & 3 == 3 => 2,
+            _ => continue,
+        };
+        let mut chain = vec![st.recv_shape];
+        chain.extend_from_slice(&[st.mid_shape, st.mid2_shape][..mids]);
+        if st.depth & !IC_GETTER != 0 {
+            chain.push(st.holder_shape);
+        }
+        if let Some(off) = entry_offset(l, st.slot).filter(|_| !ways.iter().any(|w| w.0[0] == st.recv_shape)) {
+            ways.push((chain, st.slot, off));
+        }
+    }
+    if ways.is_empty() {
+        return None;
+    }
+    let gc = object(fb, l, v, miss, false);
+    let shape = fb.load_with(MemKind::I32, gc, l.shape, super::mem::obj());
+    let got = fb.create_block();
+    let word = fb.append_block_param(got, Type::I64);
+    for (chain, slot, off) in ways {
+        let (hit, next) = (fb.create_block(), fb.create_block());
+        let same = shape_among(fb, shape, &chain[..1]);
+        fb.brif(same, hit, &[], next, &[]);
+        fb.seal_block(hit);
+        fb.seal_block(next);
+        fb.switch_to_block(hit);
+        if !telling(chain[0]) {
+            exotic_is(fb, l, gc, PLAIN, miss);
+        }
+        let mut cur = gc;
+        for &level in &chain[1..] {
+            cur = proto_hop(fb, l, cur, level, PLAIN, miss);
+        }
+        let nent = fb.load_with(PTR_U32, cur, l.entries_len, super::mem::obj());
+        let inb = cmp_imm(fb, IntCC::Ugt, PTR, nent, slot as i64);
+        guard(fb, inb, miss);
+        let base = fb.load_with(PTR_MEM, cur, l.entries_ptr, super::mem::obj());
+        let meta = fb.load_with(PTR_MEM, base, off + l.prop_meta, super::mem::obj());
+        let flag = bin_imm(fb, BinaryOp::Band, PTR, meta, PROP_ACCESSOR as i64);
+        let computed = cmp_imm(fb, IntCC::Ne, PTR, flag, 0);
+        guard(fb, computed, miss);
+        let pair = bin_imm(fb, BinaryOp::Band, PTR, meta, !(crate::value::PROP_FLAG_MASK as i64));
+        let tag = fb.load_with(MemKind::I32U8, pair, GET, super::mem::obj());
+        let is_object = cmp_imm(fb, IntCC::Eq, Type::I32, tag, 8);
+        guard(fb, is_object, miss);
+        let f = fb.load_with(PTR_MEM, pair, GET + 8, super::mem::obj());
+        let f = bin_imm(fb, BinaryOp::Bor, Type::I64, f, PACK_OBJ as i64);
+        fb.jump(got, &[f]);
+        fb.switch_to_block(next);
+    }
+    fb.jump(miss, &[]);
+    fb.seal_block(got);
+    fb.switch_to_block(got);
+    Some(word)
 }
 
 /// The offset of entry `slot` in an object's entries.
@@ -1766,7 +1831,7 @@ fn name_guards(
     p: &lumen_vm::bytecode::Proto<super::super::JsLang>,
     pc: usize,
     lang: IrValue,
-    words: Option<IrValue>,
+    words: Option<lumen_vm::bytecode::jit::Bound>,
     miss: Block,
 ) -> Option<crate::bytecode::NameHolder> {
     use crate::interpreter::Interp;
@@ -1783,18 +1848,28 @@ fn name_guards(
         }
     }
     let interp = offset_of!(super::super::JsLang, 0) as i32;
+    use lumen_vm::bytecode::jit::Bound;
     let env = match words {
-        Some(w) => {
+        // SAFETY: the unit being built keeps the words.
+        Some(Bound::Known(w)) => {
+            if unsafe { (*w)[0] } != proof.anchor_ptr as u64 {
+                return None;
+            }
+            None
+        }
+        Some(Bound::At(w)) => {
             let e = fb.load_with(PTR_MEM, w, 0, super::mem::scope());
-            cmp_imm(fb, IntCC::Eq, PTR, e, proof.anchor_ptr as i64)
+            Some(cmp_imm(fb, IntCC::Eq, PTR, e, proof.anchor_ptr as i64))
         }
         None => {
             let at = interp + (offset_of!(Interp, vm_shared) + offset_of!(super::super::State, cur_env)) as i32;
             let e = fb.load_with(PTR_MEM, lang, at, super::mem::own_scope());
-            cmp_imm(fb, IntCC::Eq, PTR, e, proof.anchor as i64)
+            Some(cmp_imm(fb, IntCC::Eq, PTR, e, proof.anchor as i64))
         }
     };
-    guard(fb, env, miss);
+    if let Some(env) = env {
+        guard(fb, env, miss);
+    }
     for &(addr, want) in &proof.gens {
         let a = fb.iconst(PTR, addr as i64);
         let g = fb.load_with(MemKind::I32, a, 0, super::mem::scope());
@@ -1815,7 +1890,7 @@ pub(crate) fn global_get(
     p: &lumen_vm::bytecode::Proto<super::super::JsLang>,
     pc: usize,
     lang: IrValue,
-    words: Option<IrValue>,
+    words: Option<lumen_vm::bytecode::jit::Bound>,
     miss: Block,
 ) -> Option<lumen_vm::bytecode::jit::GlobalAt> {
     use crate::bytecode::NameHolder;
@@ -1874,15 +1949,26 @@ pub(crate) fn global_set(
 /// of an object whose shape does not tell its slots (reading those takes many tests).
 #[cfg(feature = "jit")]
 fn steady(o: &crate::value::Gc, slot: impl FnOnce(&crate::value::Props) -> Option<usize>) -> Option<lumen_vm::bytecode::jit::Steady> {
-    let value = {
+    let at = {
         let b = o.try_borrow().ok()?;
         if telling(b.props.shape()) || !matches!(b.exotic, Exotic::None) || !b.ic_plain.get() {
             return None;
         }
-        let p = b.props.entry_at(slot(&b.props)?)?;
-        if p.accessor() || p.enumerable() {
+        let at = slot(&b.props)?;
+        if b.props.entry_at(at)?.enumerable() {
             return None;
         }
+        at
+    };
+    held(o, at)
+}
+
+/// The data property `at` of `o`, for as long as `o` does not change.
+#[cfg(feature = "jit")]
+fn held(o: &crate::value::Gc, at: usize) -> Option<lumen_vm::bytecode::jit::Steady> {
+    let value = {
+        let b = o.try_borrow().ok()?;
+        let p = b.props.entry_at(at).filter(|p| !p.accessor())?;
         crate::value::PackedValue::pack(p.value())
     };
     let flag = o.watch()?;
@@ -1902,10 +1988,7 @@ pub(crate) fn plain_sequence(
     let l = layout()?;
     let (shape, protos) = crate::bytecode::iter_fast::array_proof(&host.0)?;
     let array_proto = crate::value::Gc::as_ptr(&host.0.array_proto) as i64;
-    let mut flags = Vec::new();
-    for o in protos {
-        flags.push((o.watch()?, o));
-    }
+    let flags = watched(protos)?;
     let gc = object(fb, l, v, miss, false);
     let ex = fb.load_with(MemKind::I32U8, gc, l.exotic, super::mem::obj());
     let is_arr = cmp_imm(fb, IntCC::Eq, Type::I32, ex, Exotic::Array as u8 as i64);
@@ -1918,16 +2001,46 @@ pub(crate) fn plain_sequence(
     let proto = fb.load_with(PTR_MEM, gc, l.proto, super::mem::obj());
     let ok = cmp_imm(fb, IntCC::Eq, PTR, proto, array_proto);
     guard(fb, ok, miss);
+    unchanged(fb, pins, flags, miss);
+    Some(())
+}
+
+#[cfg(feature = "jit")]
+type Watched = (std::sync::Arc<std::sync::atomic::AtomicU32>, crate::value::Gc);
+
+/// The flags that tell whether `objects` change from now on.
+#[cfg(feature = "jit")]
+fn watched(objects: impl IntoIterator<Item = crate::value::Gc>) -> Option<Vec<Watched>> {
+    objects.into_iter().map(|o| Some((o.watch()?, o))).collect()
+}
+
+/// Guard that nothing `flags` watch changed.
+#[cfg(feature = "jit")]
+fn unchanged(fb: &mut FunctionBuilder, pins: &mut Vec<std::rc::Rc<dyn std::any::Any>>, flags: Vec<Watched>, miss: Block) {
     for (flag, _) in &flags {
         let at = fb.iconst(PTR, flag.as_ptr() as i64);
         lumen_vm::bytecode::jit::steady_guard(fb, at, miss);
     }
     pins.push(std::rc::Rc::new(flags));
+}
+
+/// [`SequenceSpec::usual`](lumen_vm::bytecode::jit::SequenceSpec::usual): the prototype of arrays and
+/// that of their iterators are as [`array_ok`](crate::bytecode::iter_fast::array_ok) found them.
+#[cfg(feature = "jit")]
+pub(crate) fn usual_steps(
+    fb: &mut FunctionBuilder,
+    host: &super::super::JsLang,
+    pins: &mut Vec<std::rc::Rc<dyn std::any::Any>>,
+    miss: Block,
+) -> Option<()> {
+    let (_, protos) = crate::bytecode::iter_fast::array_proof(&host.0)?;
+    let flags = watched(protos)?;
+    unchanged(fb, pins, flags, miss);
     Some(())
 }
 
-/// [`SequenceSpec::closes`](lumen_vm::bytecode::jit::SequenceSpec::closes): an Array Iterator still
-/// has no `return` to call.
+/// [`SequenceSpec::closes`](lumen_vm::bytecode::jit::SequenceSpec::closes): the iterators of arrays
+/// and collections still have no `return` to call.
 #[cfg(feature = "jit")]
 pub(crate) fn plain_close(
     fb: &mut FunctionBuilder,
@@ -1935,15 +2048,8 @@ pub(crate) fn plain_close(
     pins: &mut Vec<std::rc::Rc<dyn std::any::Any>>,
     miss: Block,
 ) -> Option<()> {
-    let mut flags = Vec::new();
-    for o in crate::bytecode::iter_fast::no_return_proof(&host.0)? {
-        flags.push((o.watch()?, o));
-    }
-    for (flag, _) in &flags {
-        let at = fb.iconst(PTR, flag.as_ptr() as i64);
-        lumen_vm::bytecode::jit::steady_guard(fb, at, miss);
-    }
-    pins.push(std::rc::Rc::new(flags));
+    let flags = watched(crate::bytecode::iter_fast::no_return_proof(&host.0)?)?;
+    unchanged(fb, pins, flags, miss);
     Some(())
 }
 
@@ -2077,6 +2183,96 @@ fn append(
     let bits = fb.convert(ConvOp::Bitcast, Type::I64, count);
     fb.store_with(MemKind::I64, prop, bits, l.prop_packed, super::mem::val());
     Some(bits)
+}
+
+/// The header of the string the word `v` is; anything else to `miss`.
+#[cfg(feature = "jit")]
+fn text(fb: &mut FunctionBuilder, v: IrValue, miss: Block) -> IrValue {
+    let top = bin_imm(fb, BinaryOp::Ushr, Type::I64, v, 48);
+    let is = cmp_imm(fb, IntCC::Eq, Type::I64, top, (PACK_STR >> 48) as i64);
+    guard(fb, is, miss);
+    bin_imm(fb, BinaryOp::Band, Type::I64, v, PACK_PAYLOAD as i64)
+}
+
+/// The unit at the number `at` (a word) of the string `this`, known to be ASCII.
+#[cfg(feature = "jit")]
+fn ascii_unit(fb: &mut FunctionBuilder, this: IrValue, at: IrValue, miss: Block) -> IrValue {
+    let header = text(fb, this, miss);
+    let num = is_num_bits(fb, at);
+    guard(fb, num, miss);
+    let at = fb.convert(ConvOp::Bitcast, Type::F64, at);
+    let at = fb.index_from_f64(at, PTR, miss);
+    lumen_vm::bytecode::jit::text::ascii_at(fb, header, at, super::mem::str(), miss)
+}
+
+/// The usual case of `String.prototype.charCodeAt` and `codePointAt`.
+#[cfg(feature = "jit")]
+pub(crate) fn unit_word(
+    fb: &mut FunctionBuilder,
+    _: *const u8,
+    _: &mut Vec<std::rc::Rc<dyn std::any::Any>>,
+    [this, at, _]: [IrValue; 3],
+    miss: Block,
+) -> Option<IrValue> {
+    if PTR != Type::I64 {
+        return None;
+    }
+    let unit = ascii_unit(fb, this, at, miss);
+    let n = fb.convert(ConvOp::FromSint, Type::F64, unit);
+    Some(fb.convert(ConvOp::Bitcast, Type::I64, n))
+}
+
+/// The string of one unit at an index of a string, once it was made.
+#[cfg(feature = "jit")]
+pub(crate) fn character_word(
+    fb: &mut FunctionBuilder,
+    lang: *const u8,
+    _: &mut Vec<std::rc::Rc<dyn std::any::Any>>,
+    [this, at, _]: [IrValue; 3],
+    miss: Block,
+) -> Option<IrValue> {
+    const { assert!(std::mem::size_of::<Option<crate::lstr::LStr>>() == std::mem::size_of::<usize>()) };
+    if PTR != Type::I64 {
+        return None;
+    }
+    let unit = ascii_unit(fb, this, at, miss);
+    use crate::interpreter::Interp;
+    use std::mem::offset_of;
+    let made = lang as usize + offset_of!(super::super::JsLang, 0) + offset_of!(Interp, unit_strs);
+    let made = fb.iconst(PTR, made as i64);
+    let place = fb.scaled_addr(made, unit, std::mem::size_of::<usize>() as i64);
+    let header = fb.load_with(PTR_MEM, place, 0, super::mem::str());
+    let is = cmp_imm(fb, IntCC::Ne, PTR, header, 0);
+    guard(fb, is, miss);
+    Some(bin_imm(fb, BinaryOp::Bor, Type::I64, header, PACK_STR as i64))
+}
+
+/// `Lang::JIT_KIND_FIELD`: the methods of strings and numbers.
+#[cfg(feature = "jit")]
+pub(crate) fn kind_field(
+    lang: &super::super::JsLang,
+    p: &lumen_vm::bytecode::Proto<super::super::JsLang>,
+    k: usize,
+    cells: *const std::cell::Cell<crate::bytecode::IcState>,
+) -> Option<(u8, lumen_vm::bytecode::jit::Steady)> {
+    let name = super::super::lang::field_text(p, k)?;
+    if name == "length" || name.as_bytes().first().is_none_or(u8::is_ascii_digit) {
+        return None;
+    }
+    let ways = super::super::lang::site_cells(cells);
+    let mut seen = ways.iter().map(std::cell::Cell::get).filter(|way| way.depth != crate::bytecode::IC_EMPTY);
+    let first = seen.next().filter(|way| way.depth == 0 && seen.next().is_none())?;
+    for (tag, proto) in [(TAG_STR, &lang.0.string_proto), (super::TAG_NUM, &lang.0.number_proto)] {
+        let at = {
+            let b = proto.try_borrow().ok()?;
+            if b.props.shape() != first.recv_shape || !matches!(b.exotic, Exotic::None | Exotic::StrWrap) || !b.ic_plain.get() {
+                continue;
+            }
+            b.props.slot_of(name)?
+        };
+        return Some((tag, held(proto, at)?));
+    }
+    None
 }
 
 /// `Lang::JIT_STEADY_FIELD`: [`steady`] for an own property.

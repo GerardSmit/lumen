@@ -102,7 +102,7 @@ fn property_type(class: &Gc<Obj>, name: &str) -> TypeSpec {
 
 fn function_value(proto: Rc<lumen_vm::bytecode::Proto<Runtime>>) -> Value {
     let coroutine = proto.data.coroutine;
-    let cl = Closure { proto, upvals: Vec::new().into_boxed_slice() };
+    let cl = Closure::new(proto, Vec::new().into_boxed_slice());
     Value::Func(alloc(if coroutine { ObjKind::CoClosure(GdFn { cl }) } else { ObjKind::Closure(GdFn { cl }) }))
 }
 

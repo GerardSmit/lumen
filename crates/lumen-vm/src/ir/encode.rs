@@ -140,7 +140,8 @@ impl Prepared {
     /// what `protos` gives for its function, which may be a [`Prepared::shell`].
     pub fn function<L: Lang>(&self, target: &dyn Target<L>, id: FuncId, protos: Protos<'_, L>) -> Result<Proto<L>, String> {
         if self.ready.get(id) != Some(&true) { return Err(format!("function {id} is not ready to be written")); }
-        function(&self.module, target, &self.types[id], id, protos)
+        let ready = shape(&self.module.functions[id], &Needs::of(target))?;
+        function(&self.module, target, &self.types[id], id, ready, protos)
     }
 
     /// Drops the body of function `id` once it is written.
@@ -172,12 +173,53 @@ pub fn module<L: Lang>(module: &mut Module, target: &dyn Target<L>) -> Result<Ve
     let module = &*module;
     let mut done: Vec<Option<Rc<Proto<L>>>> = vec![None; module.functions.len()];
     let mut active = vec![];
-    for id in 0..module.functions.len() { build(module, target, &types, id, &mut done, &mut active)?; }
+    let needs = Needs::of(target);
+    let mut shaped: Vec<_> = super::each(module.functions.iter(), |f| Some(shape(f, &needs)));
+    for id in 0..module.functions.len() { build(module, target, &types, id, &mut shaped, &mut done, &mut active)?; }
     Ok(done.into_iter().flatten().collect())
 }
 
+/// What the registers and the order of the instructions of a function depend on, of the target.
+struct Needs {
+    /// The comparisons with an instruction of the interpreter.
+    compares: Vec<Compare>,
+    steps: bool,
+}
+
+impl Needs {
+    fn of<L: Lang>(target: &dyn Target<L>) -> Self {
+        let compares = Compare::ALL.into_iter().filter(|&op| ops::compare(op).is_some() && target.compares(op)).collect();
+        Self { compares, steps: target.steps() }
+    }
+}
+
+/// A function with its instructions as they will be written, and the places of its registers.
+struct Shaped {
+    w: Work,
+    live: Live,
+    assignment: Assignment,
+    scratch: usize,
+}
+
+fn shape(f: &Function, needs: &Needs) -> Result<Shaped, String> {
+    let fail = |why: String| format!("cannot encode {}: {why}", f.name);
+    let mut w = Work::new(f);
+    fold::cover(&mut w);
+    fold::thread_jumps(&mut w);
+    fold::yields(&mut w);
+    fold::compare_first(&mut w, &|op| needs.compares.contains(&op));
+    fold::open_flows(&mut w).map_err(fail)?;
+    fold::cover(&mut w);
+    webs::split(&mut w).map_err(fail)?;
+    if needs.steps { fold::iterators(&mut w); }
+    fold::place_open(&mut w).map_err(fail)?;
+    let (live, assignment, scratch) = place(&mut w).map_err(fail)?;
+    Ok(Shaped { w, live, assignment, scratch })
+}
+
 fn build<L: Lang>(
-    m: &Module, target: &dyn Target<L>, types: &[Types], id: FuncId, done: &mut Vec<Option<Rc<Proto<L>>>>, active: &mut Vec<FuncId>,
+    m: &Module, target: &dyn Target<L>, types: &[Types], id: FuncId, shaped: &mut [Option<Result<Shaped, String>>],
+    done: &mut Vec<Option<Rc<Proto<L>>>>, active: &mut Vec<FuncId>,
 ) -> Result<(), String> {
     if done[id].is_some() { return Ok(()); }
     if active.contains(&id) {
@@ -185,33 +227,24 @@ fn build<L: Lang>(
     }
     active.push(id);
     for inst in &m.functions[id].code {
-        if let Op::Closure { function, .. } = inst.op { build(m, target, types, function, done, active)?; }
+        if let Op::Closure { function, .. } = inst.op { build(m, target, types, function, shaped, done, active)?; }
     }
     active.pop();
     let none = Types::default();
-    let p = function(m, target, types.get(id).unwrap_or(&none), id, &|f| done.get(f).cloned().flatten())?;
+    let ready = shaped[id].take().ok_or("a function that is already written")??;
+    let p = function(m, target, types.get(id).unwrap_or(&none), id, ready, &|f| done.get(f).cloned().flatten())?;
     done[id] = Some(Rc::new(p));
     Ok(())
 }
 
 fn function<L: Lang>(
-    m: &Module, target: &dyn Target<L>, types: &Types, id: FuncId, protos: Protos<'_, L>,
+    m: &Module, target: &dyn Target<L>, types: &Types, id: FuncId, ready: Shaped, protos: Protos<'_, L>,
 ) -> Result<Proto<L>, String> {
     let f = &m.functions[id];
     let fail = |why: String| format!("cannot encode {}: {why}", f.name);
     let nparams = u8::try_from(f.params).map_err(|_| fail(format!("{} parameters", f.params)))?;
     let nupvals = u8::try_from(f.captures).map_err(|_| fail(format!("{} captures", f.captures)))?;
-    let mut w = Work::new(f);
-    fold::cover(&mut w);
-    fold::thread_jumps(&mut w);
-    fold::yields(&mut w);
-    fold::compare_first(&mut w, &|op| ops::compare(op).is_some() && target.compares(op));
-    fold::open_flows(&mut w).map_err(&fail)?;
-    fold::cover(&mut w);
-    webs::split(&mut w).map_err(&fail)?;
-    if target.steps() { fold::iterators(&mut w); }
-    fold::place_open(&mut w).map_err(&fail)?;
-    let (live, assignment, scratch) = place(&mut w).map_err(&fail)?;
+    let Shaped { w, live, assignment, scratch } = ready;
     let targets = jump_targets(&w);
     let n = w.f.code.len();
     let mut far = false;
@@ -232,7 +265,7 @@ fn function<L: Lang>(
     };
     let mut b = written.b;
     b.reserve_wide(assignment.wide);
-    b.upval_names(f.captured.iter().map(|c| bc::debug::UpvalName { name: c.name.clone(), cell: c.cell }).collect());
+    b.upval_names(f.captured.iter().map(|c| bc::debug::UpvalName { name: Rc::from(&*c.name), cell: c.cell }).collect());
     let cells: BTreeSet<Reg> = w.f.code.iter().filter_map(|i| match i.op {
         Op::NewCell { dst: r, .. } | Op::GetCell { cell: r, .. } | Op::SetCell { cell: r, .. } => Some(r),
         _ => None,

@@ -95,6 +95,8 @@ pub struct Amode {
 pub enum RegImm {
     Reg(VReg),
     Imm(i32),
+    /// One of 64 bits, from the constant pool.
+    Wide(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -270,7 +272,13 @@ pub enum MInst {
         a: VReg,
         b: VReg,
     },
-    /// CF = bit it mod width of ase (t).
+    /// Flags of `a & imm`.
+    TestImm {
+        size: Size,
+        a: VReg,
+        imm: i32,
+    },
+    /// CF = bit `bit` (modulo the width) of `base`.
     Bt {
         size: Size,
         base: VReg,
@@ -568,6 +576,9 @@ impl MachInst for MInst {
                     out.push(Operand::use_any(*s));
                 }
             }
+            // One is compared with zero where it is.
+            Test { a, b, .. } if a == b => out.push(Operand::use_any(*a)),
+            TestImm { a, .. } => out.push(Operand::use_any(*a)),
             Test { a, b, .. }
             | Bt {
                 base: a, bit: b, ..

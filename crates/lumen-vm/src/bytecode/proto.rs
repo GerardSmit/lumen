@@ -84,6 +84,8 @@ pub struct Proto<L: Lang> {
     /// Serialized with the bytecode even when the host only interprets it.
     pub(super) native_hint: Cell<bool>,
     guards: RefCell<Box<[u64]>>,
+    /// How many closures were made of it.
+    pub(super) closures: Cell<u32>,
     /// Native code and its tier bookkeeping (see [`jit`](super::jit)).
     #[cfg(feature = "jit")]
     pub jit: ProtoJit,
@@ -176,7 +178,17 @@ impl<L: Lang> Proto<L> {
 /// prototype's `consts`.
 pub struct Closure<L: Lang> {
     pub proto: Rc<Proto<L>>,
+    /// Native code made for the only closure there is of a prototype takes these for constants.
     pub upvals: Box<[L::Value]>,
+    /// Made by [`Closure::new`], which counts it.
+    _counted: (),
+}
+
+impl<L: Lang> Closure<L> {
+    pub fn new(proto: Rc<Proto<L>>, upvals: Box<[L::Value]>) -> Closure<L> {
+        proto.closures.set(proto.closures.get().saturating_add(1));
+        Closure { proto, upvals, _counted: () }
+    }
 }
 
 /// Why [`Builder::finish`] rejected a prototype.
@@ -513,6 +525,7 @@ impl<L: Lang> Builder<L> {
         } = self;
         let (max_stack, starts) = verify::<L>(&code, consts.len(), &protos, nupvals, ics, vararg, reserve, ext_regs)?;
         let proto = Proto {
+            closures: Cell::new(0),
             debug: DebugInfo::new(locals, upval_names),
             #[cfg(feature = "jit")]
             jit: ProtoJit::new(code.len()),
@@ -888,6 +901,7 @@ impl<L: Lang> Proto<L> {
             None,
         )?;
         Ok(Proto {
+            closures: Cell::new(0),
             debug: DebugInfo::default(),
             #[cfg(feature = "jit")]
             jit: ProtoJit::new(code.len()),

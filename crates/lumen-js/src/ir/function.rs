@@ -228,7 +228,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// The body of a module, as a function without captures.
-    pub fn module(&mut self, name: &str, body: &Vec<Stmt>, strict: bool, waits: bool) -> Res<FuncId> {
+    pub fn module(&mut self, name: &str, body: &std::borrow::Cow<'_, [Stmt]>, strict: bool, waits: bool) -> Res<FuncId> {
         let at = self.serial();
         let mut frame = self.frame(name, 0, strict);
         frame.root = true;
@@ -271,9 +271,10 @@ impl<'a> Compiler<'a> {
         }
         let at = self.serial();
         let text = match member.class {
-            Some(class) if matches!(member.role, Role::Constructor { .. }) && class.source.is_some() => {
+            Some(class) if matches!(member.role, Role::Constructor { .. }) => {
                 let mut whole = (**f).clone();
-                whole.source = class.source.clone();
+                if class.source.is_some() { whole.source = class.source.clone(); }
+                whole.fields = scope::plain_fields(class);
                 Rc::new(whole)
             }
             _ => f.clone(),

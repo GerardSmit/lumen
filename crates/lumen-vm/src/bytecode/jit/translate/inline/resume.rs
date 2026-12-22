@@ -138,7 +138,7 @@ impl<L: Lang> Making<'_, L> {
                     // SAFETY: the code keeps the prototype; the frame that makes the function is
                     // innermost and holds its closure.
                     let (q, parent) = unsafe { (&*f.q.cast::<Proto<L>>(), &*th.frames.last().unwrap_unchecked().closure) };
-                    let made = lang.new_closure_in(parent, Closure { proto: q.protos[f.child].clone(), upvals });
+                    let made = lang.new_closure_in(parent, Closure::new(q.protos[f.child].clone(), upvals));
                     self.fns[k] = Some(made);
                 }
                 self.fns[k].clone().unwrap_or_default()
@@ -283,6 +283,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             Iv::Bool(b) => Leaf::Bool(plan.raw(b, MemKind::I32)),
             Iv::Word(w, words) => Leaf::Word(plan.raw(w, MemKind::I64), words),
             Iv::Mem(p, o) => Leaf::Mem(plan.raw(p, PTR_MEM), o),
+            Iv::List(_) => return None,
             Iv::Rec(r) => {
                 if let Some(k) = plan.recs.iter().position(|&x| x == r) {
                     return Some(Source::Rec(k));

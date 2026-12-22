@@ -53,6 +53,7 @@ mod hint;
 mod layout;
 pub(super) mod profile;
 pub mod record;
+pub mod text;
 mod trace;
 mod translate;
 
@@ -105,6 +106,33 @@ const _: () = assert!(EXIT_SKIP != EXIT_RESUME && EXIT_SKIP != EXIT_THROW && EXI
 /// Frames of the per-thread slab native code calls native code on ([`Slab`]).
 const SLAB_FRAMES: usize = 128;
 
+/// Something the process has not seen yet: once on, a switch stays on.
+#[derive(Debug, Default)]
+pub struct Switch(std::sync::atomic::AtomicBool);
+
+impl Switch {
+    pub const fn new() -> Switch {
+        Switch(std::sync::atomic::AtomicBool::new(false))
+    }
+
+    pub fn turn_on(&self) {
+        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The byte that is nonzero while it is on.
+    pub(super) fn byte(&'static self) -> *const u8 {
+        self.0.as_ptr().cast()
+    }
+}
+
+impl PartialEq for Switch {
+    fn eq(&self, other: &Switch) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+impl Eq for Switch {}
+
 /// Truthiness of the values of one tag ([`JitSpec::truth`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Truth {
@@ -118,8 +146,9 @@ pub enum Truth {
     NonzeroNotNan,
     /// Ask `Lang::truthy` (and `Lang::truthy_slow`) through a helper.
     Slow,
-    /// A handle: true when the byte this far past its pointer is set, else as [`Truth::Slow`].
-    Flag(i32),
+    /// A handle: true while the switch is off, and when the byte this far past its pointer is set;
+    /// else as [`Truth::Slow`].
+    Flag(i32, &'static Switch),
     /// A handle: true unless the `u32` this far past its pointer is zero.
     Len(i32),
 }
@@ -202,11 +231,16 @@ pub struct EqSpec {
 /// [`EqSpec::sized`]: two values of one of these tags are equal when their payload words are,
 /// and unequal when the `u32`s at `len` past their handles' pointers differ; every other such
 /// pair is compared by `eq` (the handles' pointers in, 1 or 0 out; it reads memory of the heap
-/// and writes none), else runs the op.
+/// and writes none but the hashes), else runs the op.
 #[derive(Clone, Copy, Debug)]
 pub struct SizedEq {
     pub tags: u64,
     pub len: i32,
+    /// The offset of a `u32` that is a hash of the contents when it is not below the second number:
+    /// values with different ones differ.
+    pub hash: Option<(i32, u32)>,
+    /// That hash of the value there, worked out if it was not yet.
+    pub hash_of: Option<unsafe extern "C" fn(*const u8) -> u32>,
     pub eq: Option<unsafe extern "C" fn(*const u8, *const u8) -> u32>,
 }
 
@@ -321,7 +355,30 @@ pub struct SequenceSpec<L: super::Lang> {
     pub close: fn(&super::Insn) -> Option<u8>,
     /// Guards that closing one that steps by index does nothing: `(fb, language, pins, miss)`.
     pub closes: CloseFn<L>,
+    /// `next(lang, at, to)`: step the iterator at `at` without running code. 1 with the element at
+    /// `to`, 0 with the default value there once it is done, 2, changing nothing, when it takes the
+    /// op's helper.
+    pub next: Option<unsafe extern "C" fn(*mut u8, *mut u8, *mut u8) -> u32>,
+    /// Guards that a loop over a list the language just made ([`RecordMake::list`]) steps by index:
+    /// as `closes`.
+    pub usual: CloseFn<L>,
+    /// The registers that an instruction puts the first elements of a sequence in, the first one and
+    /// how many, the default value where there is none, and the register of the sequence.
+    pub unpack: fn(&super::Insn) -> Option<(u8, u8, u8)>,
+    /// `entry(lang, over, position, pair, to)`: a step of a loop that goes over the entries of the
+    /// value in the word `over`, which its position, a negative number, tells: the next position,
+    /// with the word of the element at `to` (with `pair`, the words of the two values its element is
+    /// made of), which the entry keeps; 0 when there is none, a NaN when it takes the op's helper. It
+    /// changes nothing.
+    pub entry: Option<EntryFn>,
+    /// Whether the elements from a negative position on are made of two values each.
+    pub pairs: fn(f64) -> bool,
+    /// What those are.
+    pub pair: RecordMake,
 }
+
+/// [`SequenceSpec::entry`].
+pub type EntryFn = unsafe extern "C" fn(*mut u8, u64, f64, u32, *mut u64) -> f64;
 
 /// [`SequenceSpec::closes`].
 pub type CloseFn<L> =
@@ -416,6 +473,19 @@ pub struct ArraySpec {
     pub words: PackFns,
 }
 
+/// The new list of an element walk that native code runs in place (`EachOp::lists`): it leaves the
+/// words of the elements in memory of the language, which makes the list of them at the end.
+#[derive(Clone, Copy, Debug)]
+pub struct EachList {
+    /// `room(lang, receiver, n)`: memory for `n` words until the next call, or null when the walk of
+    /// this receiver gives something other than an ordinary new list, or runs code to find out.
+    /// `receiver` points to the value.
+    pub room: unsafe extern "C" fn(*mut u8, *const u8, f64) -> *mut u64,
+    /// `list(lang, n)`: the handle of a new list of the first `n` of them, which it adds references
+    /// to.
+    pub list: unsafe extern "C" fn(*mut u8, usize) -> u64,
+}
+
 /// A NaN-boxed word encoding (`value::PackSpec`) as native code uses it: the layout it converts
 /// inline (numbers, the hole, booleans and counted handles whose `by_tag` word is their own),
 /// and leaf functions for the rest. Build it with [`PackFns::of`].
@@ -495,6 +565,8 @@ pub struct ElemSpec {
     pub append: Option<WordFn>,
     /// The read of the element under any key, as a call with the container and the key.
     pub get_key: Option<WordFn>,
+    /// The read of a character of a text ([`ElemClass::Text`]), as a call with the text and the index.
+    pub text: Option<WordFn>,
     /// The store of any value under any key, as a call with the container, the value and the key.
     /// It needs the ordinary store where the element was a value with a handle.
     pub set_key: Option<WordFn>,
@@ -513,6 +585,8 @@ pub enum ElemClass {
     Ordinary,
     /// A view onto raw memory of this kind, which only the process-local emitters read.
     View(u8),
+    /// The characters of a text, which [`ElemSpec::text`] reads.
+    Text,
 }
 
 /// The kinds of views ([`ElemClass::View`]) an element access saw.
@@ -670,8 +744,19 @@ pub struct IcFieldSpec<I: 'static> {
     pub words: PackFns,
     /// The tags of receivers `get` and `set` find fields of; they send every other one to `miss`.
     pub tags: u64,
+    /// As `get`, for a field that a function computes: the word of that function, which the read calls
+    /// with the receiver. `None`, emitting nothing, when the cells tell of none.
+    pub getter: Option<for<'f> fn(
+        &mut lumen_codegen::FunctionBuilder<'f>,
+        *const std::cell::Cell<I>,
+        lumen_codegen::Value,
+        lumen_codegen::Block,
+    ) -> Option<lumen_codegen::Value>>,
     /// Whether the site saw more receivers than its `cells` keep.
     pub full: fn(*const std::cell::Cell<I>) -> bool,
+    /// `key(lang, proto, k)`: the word of the name that constant `k` of the prototype at `proto` is,
+    /// for [`ElemSpec::get_key`] to read a field of any receiver by, and what keeps it.
+    pub key: Option<fn(*mut u8, *const u8, usize) -> Option<(u64, Rc<dyn std::any::Any>)>>,
     /// Fields read as a number computed from the receiver (JS `length`), see [`FieldNum`].
     pub num: Option<FieldNum>,
     /// `SetField` stores, see [`FieldSet`].
@@ -760,10 +845,22 @@ pub fn steady_guard(fb: &mut lumen_codegen::FunctionBuilder<'_>, at: lumen_codeg
 }
 
 /// The flags of [`Steady`] values. Only code of no known effects clears one.
-const STEADY_CLASS: lumen_codegen::ir::AliasClass = lumen_codegen::ir::AliasClass(29);
+pub(crate) const STEADY_CLASS: lumen_codegen::ir::AliasClass = lumen_codegen::ir::AliasClass(29);
+
+/// [`Lang::JIT_KIND_FIELD`]: `(language, p, k, cells)`, the cells of the site's cache. Gives the tag of
+/// the values.
+pub type KindFieldFn<L> = fn(&L, &crate::bytecode::Proto<L>, usize, *const Cell<<L as Lang>::Ic>) -> Option<(u8, Steady)>;
 
 /// [`Lang::JIT_STEADY_FIELD`]: `(object, p, k)`, the object as a word.
 pub type SteadyFieldFn<L> = fn(u64, &crate::bytecode::Proto<L>, usize) -> Option<Steady>;
+
+/// The words [`Lang::jit_bind`] gave for a callee native code runs in place.
+#[derive(Clone, Copy)]
+pub enum Bound {
+    At(lumen_codegen::Value),
+    /// Those of the one function the code is for, which its unit keeps.
+    Known(*const [u64; CALL_WORDS]),
+}
 
 /// What [`Lang::JIT_GLOBAL_GET`] reads.
 #[derive(Clone, Copy)]
@@ -791,7 +888,7 @@ pub type GlobalGetFn<L> = for<'f, 'p> fn(
     &'p crate::bytecode::Proto<L>,
     usize,
     lumen_codegen::Value,
-    Option<lumen_codegen::Value>,
+    Option<Bound>,
     lumen_codegen::Block,
 ) -> Option<GlobalAt>;
 
@@ -872,9 +969,8 @@ pub struct CallCell<L: Lang> {
     pub(super) epoch: u32,
     /// In a site's first way: binds of the site so far; past [`CALL_REBINDS`] a way only moves
     /// on to another closure of its prototype (a megamorphic site resolves the other callees
-    /// each call). In the second: the way to look at first for such a move. In the third: the way
-    /// whose `left` is the oldest. In the fourth: the way a helper found last, from bit 8 on, and
-    /// how often in a row.
+    /// each call). In the third: the way whose `left` is the oldest. In the fourth: the way a
+    /// helper found last, from bit 8 on, and how often in a row.
     pub(super) rebinds: u32,
     /// The handle word of a callee the site moved on from. One that comes back alternates with
     /// others and gets a way of its own.
@@ -1179,9 +1275,9 @@ pub enum ExtJit {
     /// equals exactly the values whose tags are in it; two values of one tag in `identity` are
     /// equal when their payloads are (numbers as IEEE doubles, booleans as booleans, others as
     /// words). Anything else runs like `Call { writes: Some((dst, 1)), branch: None }`. The result
-    /// is always a boolean (or the op throws). While `loose` (when given) returns nonzero, values
-    /// outside `alike` may equal those in it: such a pair runs the op.
-    Equal { dst: u8, x: u8, y: u8, negate: bool, identity: u64, alike: u64, loose: Option<unsafe extern "C" fn() -> u32> },
+    /// is always a boolean (or the op throws). While `loose` (when given) is on, values outside
+    /// `alike` may equal those in it: such a pair runs the op.
+    Equal { dst: u8, x: u8, y: u8, negate: bool, identity: u64, alike: u64, loose: Option<&'static Switch> },
     /// No effect when the tag of `R(reg)` is in `tags`; otherwise runs like
     /// `Call { writes, branch: None }`.
     Pass { reg: u8, tags: u64, writes: Option<(u8, u8)> },
@@ -1356,9 +1452,13 @@ impl std::fmt::Debug for ExtRead {
 /// memory.
 pub type ExtLeaf = unsafe extern "C" fn(*mut u8, *const u8, u32, *mut u8) -> u32;
 
-/// An extension instruction that makes a plain object in its `A` whose fields are the values of
-/// `count` registers, `first`, `first + step`, ... ([`Lang::jit_record`]). Making it has no other
-/// effect, so native code leaves it out while it can tell who reads the object.
+/// The most values of a [`RecordMake`] that is a list, and of any that native code makes itself.
+pub const MOST_VALUES: usize = 12;
+
+/// An extension instruction that makes a plain object, or a list, in its `A` whose fields, or
+/// elements, are the values of `count` registers, `first`, `first + step`, ...
+/// ([`Lang::jit_record`]). Making it has no other effect, so native code leaves it out while it can
+/// tell who reads the object.
 #[derive(Clone, Copy)]
 pub struct RecordMake {
     /// The tag of the object's value.
@@ -1370,11 +1470,18 @@ pub struct RecordMake {
     /// prototype `q` holds, for the object the instruction `insn` of the prototype `p` makes;
     /// `None` when reading the field may give anything else.
     pub field: fn(*const u8, &Insn, *const u8, usize) -> Option<usize>,
+    /// `alike(p, insn, q, other)`: whether the instructions `insn` of `p` and `other` of `q` make the
+    /// same object of the same values.
+    pub alike: fn(*const u8, &Insn, *const u8, &Insn) -> bool,
     /// `make(lang, p, insn, values, to)`: write the object made of the `count` values at `values`,
     /// left there, over the value at `to`.
     pub make: unsafe fn(*mut u8, *const u8, &Insn, *const u8, *mut u8),
     /// `busy(lang)`: work waits that only the ordinary instruction gets to.
     pub busy: unsafe fn(*mut u8) -> bool,
+    /// The values are elements: the first one is at 0.
+    pub list: bool,
+    /// The memory making it writes besides its own.
+    pub writes: &'static [lumen_codegen::ir::AliasClass],
 }
 
 /// A native that works on words of the encoding of [`FieldSpec::words`] ([`Lang::word_call`]). It
@@ -1389,10 +1496,30 @@ pub struct WordFn {
     pub inline: Option<WordInlineFn>,
     /// How many arguments it takes, at most two.
     pub args: u8,
+    /// How many of them it needs.
+    pub least: u8,
+    pub gives: WordGives,
     /// The memory it writes; none: it changes nothing.
     pub writes: &'static [lumen_codegen::ir::AliasClass],
     /// The memory it writes that only `inline` reads.
     pub caches: &'static [lumen_codegen::ir::AliasClass],
+}
+
+/// What a [`WordFn`] gives.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum WordGives {
+    /// A value something else keeps.
+    Kept,
+    Number,
+    /// A value that is the caller's.
+    Own,
+}
+
+impl WordFn {
+    /// The memory `call` writes.
+    pub(super) fn effects(&self) -> lumen_codegen::AliasSet {
+        self.writes.iter().chain(self.caches).fold(lumen_codegen::AliasSet::NONE, |set, &class| set.with(class))
+    }
 }
 
 /// [`WordFn::inline`]: `(fb, language, pins, words, miss)`, the words those of `call`, gives the word
@@ -1556,6 +1683,10 @@ pub(super) struct Native {
     fact_exits: Vec<u32>,
     /// Pcs where the code leaves because nothing had gone on there before it was compiled, sorted.
     untaken: Vec<u32>,
+    /// It is for the only closure of its prototype.
+    only: bool,
+    /// The addresses of the flags of the values it takes for steady, which `_cells` keeps.
+    steady: Vec<usize>,
     /// The code was found to leave at slow paths too often ([`skip`]).
     skips_told: Cell<bool>,
     /// The heads of the loops that had not run before it was compiled: they have no entry.
@@ -1740,10 +1871,10 @@ fn poll_waiting() {
 }
 
 /// IR below this many instructions is optimized at once.
-const QUICK_INSTS: usize = 1500;
+const QUICK_INSTS: usize = if cfg!(target_family = "wasm") { 1500 } else { 400 };
 /// The polls quick code has to make before it is optimized: one is some thousand turns of a loop, or
 /// entries of functions.
-const WARM_POLLS: u32 = 8;
+const WARM_POLLS: u32 = if cfg!(target_family = "wasm") { 8 } else { 3 };
 /// Optimizing compiles of a unit given up because its quick code showed a wrong guess.
 const GIVEN_UP_MAX: u32 = 6;
 
@@ -1888,6 +2019,12 @@ const FB_KINDS: u32 = 4;
 const FB_ELEM_GREW: Sample = 1 << 4;
 /// With no view seen: an element site had a key that is no number.
 const FB_ELEM_NAMED: Sample = 1 << 5;
+/// With no view seen: an element site's container was a text.
+const FB_ELEM_TEXT: Sample = 1 << 6;
+/// A step of a loop went by index, over entries, or over entries that make pairs.
+const FB_STEP_INDEX: Sample = 1;
+const FB_STEP_ENTRY: Sample = 2;
+const FB_STEP_PAIR: Sample = 4;
 
 impl ProtoJit {
     /// What a compile of the prototype starts from now, entered with registers `regs` (at loop
@@ -1917,6 +2054,7 @@ impl ProtoJit {
             aot: false,
             slots: Vec::new(),
             host: std::ptr::null(),
+            only: std::ptr::null(),
         }
     }
 
@@ -1938,6 +2076,15 @@ impl ProtoJit {
     #[inline(always)]
     fn feedback_cell(&self, last: usize) -> Option<&Cell<Sample>> {
         self.fb.get_or_init(|| vec![Cell::new(0); self.words as usize].into()).get(last)
+    }
+
+    /// Whether the steps of the loop at `pc` were all over entries, and whether those made pairs.
+    pub(super) fn steps_entries(&self, pc: usize) -> Option<bool> {
+        match self.feedback(pc) {
+            FB_STEP_ENTRY => Some(false),
+            FB_STEP_PAIR => Some(true),
+            _ => None,
+        }
     }
 
     /// Record that the instruction whose last word is at `last` produced `v`.
@@ -1975,6 +2122,11 @@ impl ProtoJit {
     /// Whether the element access ending at `last` had keys that are no numbers.
     pub(super) fn elem_named(&self, last: usize) -> bool {
         self.feedback(last) & (FB_ELEM_VIEW | FB_ELEM_NAMED) == FB_ELEM_NAMED
+    }
+
+    /// Whether the element read ending at `last` saw texts and nothing else.
+    pub(super) fn elem_text(&self, last: usize) -> bool {
+        self.feedback(last) & (FB_ELEM_VIEW | FB_ELEM_PLAIN | FB_ELEM_TEXT) == FB_ELEM_TEXT
     }
 
     /// Whether the element store ending at `last` added elements to lists and saw nothing else.
@@ -2060,24 +2212,25 @@ impl ProtoJit {
         });
     }
 
-    /// Whether every call so far of the instruction whose last word is at `last` called `f`.
+    /// Record that the instruction whose last word is at `last` called the native `f`.
     #[inline]
-    pub(super) fn calls<L: Lang>(&self, last: usize, f: &L::Value) -> bool {
+    pub(super) fn note_use<L: Lang>(&self, last: usize, lang: &L, f: &L::Value) {
         let word = words_of(f).1 as usize;
-        self.callees.get().and_then(|t| t.get(last)).is_some_and(|c| c.get() == word)
+        if self.callees.get().and_then(|t| t.get(last)).is_none_or(|c| c.get() != word && c.get() != CALLEE_MANY) {
+            self.note_use_slow::<L>(last, lang, f);
+        }
     }
 
-    /// Record that the call instruction whose last word is at `last` called native `f`, which
-    /// native code can use as `what`.
     #[cold]
     #[inline(never)]
-    pub(super) fn note_native<L: Lang>(&self, last: usize, what: NativeUse, f: &L::Value) {
+    fn note_use_slow<L: Lang>(&self, last: usize, lang: &L, f: &L::Value) {
         let table = self.callees.get_or_init(|| vec![Cell::new(0); self.words as usize].into());
         let Some(c) = table.get(last) else { return };
-        if c.get() != 0 {
+        let what = lang.each_call(f).map(NativeUse::Each).or_else(|| lang.word_call(f).map(NativeUse::Word));
+        let Some(what) = what.filter(|_| c.get() == 0) else {
             c.set(CALLEE_MANY);
             return;
-        }
+        };
         let word = words_of(f);
         c.set(word.1 as usize);
         self.natives.borrow_mut().push(NativeSite { last: last as u32, what, word, pin: Rc::new(f.clone()) });
@@ -2089,6 +2242,13 @@ impl ProtoJit {
             return None;
         }
         self.natives.borrow().iter().find(|m| m.last as usize == last).cloned()
+    }
+
+    /// [`JitState::native_at`] for one that works on words.
+    pub(super) fn word_at(&self, last: usize) -> Option<(NativeSite, WordFn)> {
+        let site = self.native_at(last)?;
+        let NativeUse::Word(f) = site.what else { return None };
+        Some((site, f))
     }
 
     /// The math function every call so far of the instruction whose last word is at `last` ran.
@@ -2247,7 +2407,7 @@ fn inline_calls<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>) -> Call
     if log_enabled() && proto.tier.calls.get() == c.proto.tier.calls.get() {
         log(format_args!("{}: {} words with its callees in place, {} before", proto.name, proto.code.len(), c.proto.code.len()));
     }
-    let better = super::Closure { proto, upvals: c.upvals.clone() };
+    let better = super::Closure::new(proto, c.upvals.clone());
     lang.set_better(&th.stack[f.func as usize].clone(), better);
     calls
 }
@@ -2592,13 +2752,18 @@ fn run_from<L: Lang>(lang: &mut L, th: &mut Thread<L>, entry: u32, again: &mut u
             });
             // A typed read that saw a non-number also widens its reader, whose guards would fail next.
             if let Some((at, reader)) = at {
-                if note_deopt(&mut ip.jit.deopts.borrow_mut(), at) {
+                if worn(ip, at) {
                     let base = inner.base as usize;
                     if log_enabled() {
                         let op = ip.insn(at).and_then(|i| i.op());
                         log(format_args!("{}: guard at pc {at} ({op:?}, read by pc {reader}) keeps failing", ip.name));
                     }
                     if at == reader && left_ints(ip, th, base, at) {
+                        // One recompile for all that were seen.
+                        let guarded = |pc: u32| code.as_ref().is_some_and(|n| n.guarded.binary_search(&pc).is_ok());
+                        let seen = ip.jit.deopts.borrow().iter().map(|&(pc, _)| pc)
+                            .filter(|&pc| pc as usize != at && guarded(pc) && left_ints(ip, th, base, pc as usize)).collect::<Vec<_>>();
+                        ip.jit.num_pcs.borrow_mut().extend(seen);
                         ip.jit.num_pcs.borrow_mut().push(at as u32);
                         recompile(lang, th, ip, "integer range");
                     } else if saw_ints(ip, th, base, at, reader) {
@@ -2615,7 +2780,7 @@ fn run_from<L: Lang>(lang: &mut L, th: &mut Thread<L>, entry: u32, again: &mut u
                     }
                 }
             } else if let Some(n) = code.as_ref().filter(|n| n.fact_exits.binary_search(&(pc as u32)).is_ok()) {
-                if ip.jit.compiles.get() < MAX_COMPILES && note_deopt(&mut ip.jit.deopts.borrow_mut(), pc) {
+                if worn(ip, pc) {
                     if log_enabled() {
                         log(format_args!("{}: the slow path before pc {pc} keeps surprising native code", ip.name));
                     }
@@ -2624,7 +2789,7 @@ fn run_from<L: Lang>(lang: &mut L, th: &mut Thread<L>, entry: u32, again: &mut u
                     ip.jit.loose_pcs.borrow_mut().extend(seen);
                     recompile(lang, th, ip, "surprises");
                 }
-            } else if code.as_ref().is_some_and(|n| n.osr_covers(pc)) && note_deopt(&mut ip.jit.deopts.borrow_mut(), pc) {
+            } else if code.as_ref().is_some_and(|n| n.osr_covers(pc)) && worn(ip, pc) {
                 if log_enabled() {
                     let op = ip.insn(pc).and_then(|i| i.op());
                     log(format_args!("{}: native code keeps leaving its loop at pc {pc} ({op:?})", ip.name));
@@ -2751,6 +2916,12 @@ fn left_ints<L: Lang>(p: &Proto<L>, th: &Thread<L>, base: usize, at: usize) -> b
 /// it keeps happening.
 #[cold]
 fn entry_failed<L: Lang>(th: &Thread<L>, p: &Proto<L>, native: &Native, entry: usize, base: usize) {
+    if native.only && p.closures.get() != 1 {
+        // No guess of the code was wrong.
+        p.jit.compiles.set(p.jit.compiles.get().saturating_sub(1));
+        retire(p, "another closure");
+        return;
+    }
     let spec = L::JIT.expect("jit spec");
     let mut wide = p.jit.widen_regs.get();
     let mut nums = p.jit.num_regs.get();
@@ -2790,9 +2961,22 @@ fn entry_failed<L: Lang>(th: &Thread<L>, p: &Proto<L>, native: &Native, entry: u
     p.jit.num_regs.set(nums);
     let n = p.jit.entry_fails.get() + 1;
     p.jit.entry_fails.set(n);
-    if n >= MAX_ENTRY_FAILS {
+    let last = p.jit.compiles.get() >= MAX_COMPILES;
+    let most = if last { MAX_ENTRY_FAILS << (1 + p.jit.widened.get().min(8)) } else { MAX_ENTRY_FAILS };
+    if n >= most && (!last || wider(p)) {
         retire(p, "entry guards");
     }
+}
+
+/// Whether the native code of `p`, which left at `pc` for a wrong guess again, is to be compiled
+/// without it. The first guesses are when they failed often; after [`MAX_COMPILES`] of them, code
+/// that is right and leaves now and then still beats none, and the next compile has to be worth it.
+fn worn<L: Lang>(p: &Proto<L>, pc: usize) -> bool {
+    let often = note_deopt(&mut p.jit.deopts.borrow_mut(), pc);
+    if p.jit.compiles.get() < MAX_COMPILES {
+        return often;
+    }
+    lose(p, leaving(p)) && wider(p)
 }
 
 /// Drop `p`'s native code (running activations keep their `Rc`) and let the tier state decide
@@ -2893,17 +3077,36 @@ fn wider<L: Lang>(p: &Proto<L>) -> bool {
 
 /// The guards of the instructions `pcs` of `p`, whose native code runs, fail much of the time:
 /// compile it again with them recorded. Whether it was asked for.
-fn leave_out<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>, pcs: &[u32]) -> bool {
+fn leave_out<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>, (pcs, went): (Vec<u32>, bool)) -> bool {
+    let as_good = if unsteady(p) {
+        Some("a steady value changed")
+    } else {
+        (went && pcs.is_empty()).then_some("a way never taken before")
+    };
+    if let Some(why) = as_good {
+        // The instructions are as good as they were.
+        if give_up(p) {
+            p.jit.compiles.set(p.jit.compiles.get().saturating_sub(1));
+            recompile(lang, th, p, why);
+        }
+        return true;
+    }
     if !once_more(p) {
         return false;
     }
-    p.jit.plain_pcs.borrow_mut().extend(pcs);
+    p.jit.plain_pcs.borrow_mut().extend(&pcs);
     if log_enabled() {
         let ops = pcs.iter().map(|&pc| (pc, p.insn(pc as usize).and_then(|i| i.op()))).collect::<Vec<_>>();
         log(format_args!("{}: guards of {ops:?} keep failing", p.name));
     }
     recompile(lang, th, p, "failing guards");
     true
+}
+
+/// Whether something the native code of `p` took a value from has changed since.
+fn unsteady<L: Lang>(p: &Proto<L>) -> bool {
+    // SAFETY: the code keeps the flags.
+    p.jit.native.borrow().as_ref().is_some_and(|n| n.steady.iter().any(|&at| unsafe { *(at as *const u32) } != 1))
 }
 
 /// What it takes to compile a function again, in nanoseconds of the thread that runs it per code
@@ -3051,14 +3254,15 @@ pub(super) fn retire_for_debugger<L: Lang>(p: &Proto<L>) {
 /// calls and backedges per word above it. Compile time grows with the code, so a long function
 /// has to run more to pay for it.
 const LARGE_WORDS: usize = 256;
-const LARGE_HEAT: usize = 16;
+const LARGE_HEAT: usize = 4;
 
 /// Translate `p` and compile it (here, or on the background thread). `header`: the loop header
 /// whose backedge asked (its live registers' current values pick their kinds).
 fn compile<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>, header: Option<usize>) {
     // SAFETY: called with `p`'s frame innermost.
     let f = unsafe { *th.frames.last().unwrap_unchecked() };
-    compile_from(lang, p, &th.stack[f.base as usize..f.extent as usize], header);
+    let only = if p.closures.get() == 1 && std::ptr::eq(f.proto(), p) { f.closure } else { std::ptr::null() };
+    compile_from(lang, p, &th.stack[f.base as usize..f.extent as usize], header, only);
 }
 
 thread_local! {
@@ -3091,7 +3295,9 @@ impl Drop for Pause {
 }
 
 /// [`compile`] with the registers' current values given.
-fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, regs: &[L::Value], header: Option<usize>) {
+///
+/// `only`: the closure it runs for, when there is no other (else null).
+fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, regs: &[L::Value], header: Option<usize>, only: *const super::Closure<L>) {
     if p.debug.locked() || lang.jit_mode() == JitMode::AotOnly {
         return;
     }
@@ -3177,7 +3383,8 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, regs: &[L::Value], header: 
     let mut hints = j.hints(regs, header, lang.jit_call_epoch() as usize, p.native_requested());
     hints.slots = p.insns().filter(|(_, i)| i.is_ext()).filter_map(|(pc, i)| Some((pc, lang.jit_slot(&i)?))).collect();
     hints.plain = translate::plain_regs(lang, p);
-    hints.host = std::ptr::from_ref::<L>(lang).cast();
+    hints.host = std::ptr::from_mut::<L>(lang).cast_const().cast();
+    hints.only = only.cast();
     let start = log_enabled().then(Instant::now);
     let built = match translate::build_region(p, &hints, region.as_ref()) {
         Ok(b) => b,
@@ -3504,6 +3711,8 @@ fn place_translated<L: Lang>(p: &Proto<L>, rest: translate::Rest, entry: usize, 
             read_guards: rest.read_guards,
             fact_exits: rest.fact_exits,
             untaken: rest.untaken,
+            only: rest.only,
+            steady: rest.steady,
             skips_told: Cell::new(false),
             idle: rest.idle,
             inner: rest.inner,

@@ -110,6 +110,8 @@ struct Lower<'a> {
     alias: Vec<Value>,
     /// Instructions emitted at their single user instead of at their definition.
     sunk: Vec<bool>,
+    /// The conditions of the branches on several, by what they are combined in.
+    chains: std::collections::HashMap<Value, Chain>,
     bmap: Vec<usize>,
     outgoing: u32,
     has_traps: bool,
@@ -144,14 +146,11 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi, feat: &Features) -> Result<Lowe
                 uses[a.index()] += 1;
                 user[a.index()] = Some(i);
             });
-            if let InstData::Convert {
-                op: ConvOp::Uext,
-                arg,
-                ..
-            } = f.inst(i)
-            {
-                let r = f.results(i)[0];
-                alias[r.index()] = alias[arg.index()];
+            if let InstData::Convert { op, arg, .. } = *f.inst(i) {
+                if op == ConvOp::Uext || op == ConvOp::Sext && natural(f, arg) {
+                    let r = f.results(i)[0];
+                    alias[r.index()] = alias[arg.index()];
+                }
             }
         }
     }
@@ -190,27 +189,37 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi, feat: &Features) -> Result<Lowe
                 InstData::IntCmp { .. } | InstData::FloatCmp { .. } => matches!(f.inst(u),
                     InstData::Brif { cond, .. } | InstData::Select { cond, .. }
                         | InstData::TrapIf { cond, .. } if cond == r),
-                InstData::Binary {
-                    op: BinaryOp::Iadd, ..
-                } => {
-                    f.value_type(*r) == Type::I64
-                        && matches!(f.inst(u),
-                            InstData::Load { addr, .. } | InstData::Store { addr, .. } if addr == r)
+                // One load extends the number it reads.
+                InstData::Load { kind: MemKind::I32, .. } => {
+                    matches!(f.inst(u), InstData::Convert { op: ConvOp::Sext, .. })
+                        && f.blocks[b.index()]
+                            .insts
+                            .iter()
+                            .skip_while(|&&at| at != i)
+                            .skip(1)
+                            .take_while(|&&at| at != u)
+                            .all(|&at| f.inst(at).is_pure())
                 }
                 _ => false,
             };
             sunk[r.index()] = ok;
         }
     }
-    // A branch on `a | b` or `a & b` of two compares tests and branches twice instead of
-    // materializing both (see the `Brif` lowering).
+    fold_addresses(f, cfg, &uses, &mut sunk);
+    // A branch on `a | b` or `a & b` with compares tests and branches for each instead of
+    // materializing them (see the `Brif` lowering).
+    let mut chains = std::collections::HashMap::new();
     for &b in &cfg.rpo {
         let Some(t) = f.terminator(b) else { continue };
         let InstData::Brif { cond, .. } = *f.inst(t) else { continue };
-        if let Some([x, y]) = two_compares(f, cond, &uses, &inst_block, b) {
-            sunk[cond.index()] = true;
-            sunk[x.index()] = true;
-            sunk[y.index()] = true;
+        if let Some((chain, gone)) = conditions(f, cond, &uses, &inst_block, b) {
+            for v in gone {
+                sunk[v.index()] = true;
+            }
+            chains.insert(cond, chain);
+        } else if let ValueDef::Result(i, 0) = f.values[cond.index()].def {
+            let band = matches!(f.inst(i), InstData::Binary { op: BinaryOp::Band, .. });
+            sunk[cond.index()] |= band && uses[cond.index()] == 1 && inst_block[i.index()] == Some(b);
         }
     }
     // `((k >> s) & 1) ==/!= 0` feeding a sunk compare becomes `bt k, s` (see `bit_test`).
@@ -223,6 +232,10 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi, feat: &Features) -> Result<Lowe
             if let Some((band, shift)) = bit_test_parts(f, i, &uses, &inst_block, b) {
                 sunk[band.index()] = true;
                 sunk[shift.index()] = true;
+            } else if let Some(band) = masked(f, i).filter(|m| {
+                uses[m.index()] == 1 && matches!(f.values[m.index()].def, ValueDef::Result(at, 0) if inst_block[at.index()] == Some(b))
+            }) {
+                sunk[band.index()] = true;
             }
         }
     }
@@ -249,6 +262,7 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi, feat: &Features) -> Result<Lowe
         vregs: vec![None; nv],
         alias,
         sunk,
+        chains,
         bmap,
         outgoing: 0,
         has_traps: false,
@@ -304,34 +318,199 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi, feat: &Features) -> Result<Lowe
     })
 }
 
-/// The two single-use compares `cond = x & y` / `x | y` combines, all in block `b`.
-fn two_compares(
-    f: &Function,
-    cond: Value,
-    uses: &[u32],
-    inst_block: &[Option<Block>],
-    b: Block,
-) -> Option<[Value; 2]> {
-    let local = |v: Value| match f.values[v.index()].def {
-        ValueDef::Result(i, 0) if uses[v.index()] == 1 && inst_block[i.index()] == Some(b) => {
-            Some(f.inst(i))
-        }
+/// Whether the I32 `v` is never negative.
+fn natural(f: &Function, v: Value) -> bool {
+    let ValueDef::Result(i, 0) = f.values[v.index()].def else { return false };
+    let small = |v: Value, most: i64| matches!(f.values[v.index()].def, ValueDef::Result(i, 0)
+        if matches!(*f.inst(i), InstData::Iconst { imm, .. } if (1..=most).contains(&imm)));
+    match *f.inst(i) {
+        InstData::Load { kind: MemKind::I32U8 | MemKind::I32U16, .. } | InstData::IntCmp { .. } | InstData::FloatCmp { .. } => true,
+        InstData::Binary { op: BinaryOp::Band, args: [x, y] } => small(x, i32::MAX.into()) || small(y, i32::MAX.into()),
+        InstData::Binary { op: BinaryOp::Ushr, args: [_, by] } => small(by, 31),
+        _ => false,
+    }
+}
+
+/// `x + y` as a number and a constant that an address can have.
+fn plus_constant(f: &Function, [x, y]: [Value; 2]) -> Option<(Value, i32)> {
+    let known = |v: Value| match f.values[v.index()].def {
+        ValueDef::Result(i, 0) => match *f.inst(i) {
+            InstData::Iconst { imm, .. } => i32::try_from(imm).ok(),
+            _ => None,
+        },
         _ => None,
     };
-    let InstData::Binary {
-        op: BinaryOp::Band | BinaryOp::Bor,
-        args: [x, y],
-    } = *local(cond)?
-    else {
-        return None;
+    known(y).map(|n| (x, n)).or_else(|| known(x).map(|n| (y, n)))
+}
+
+/// `x + y` as a base and an index, with what the index is a multiple of when an address can scale it.
+fn scaled_index(f: &Function, [x, y]: [Value; 2]) -> (Value, Value, Option<(Value, u8)>) {
+    let scaled = |v: Value| match f.values[v.index()].def {
+        ValueDef::Result(i, 0) => match *f.inst(i) {
+            InstData::Binary { op: BinaryOp::Ishl, args: [of, by] } => match f.values[by.index()].def {
+                ValueDef::Result(i, 0) => match *f.inst(i) {
+                    InstData::Iconst { imm: imm @ 1..=3, .. } => Some((of, imm as u8)),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        },
+        _ => None,
     };
-    let is_cmp = |v: Value| {
-        matches!(
-            local(v),
-            Some(InstData::IntCmp { .. } | InstData::FloatCmp { .. })
-        )
+    match (scaled(y), scaled(x)) {
+        (None, by @ Some(_)) => (y, x, by),
+        (by, _) => (x, y, by),
+    }
+}
+
+/// Mark the sums and multiples that every use can have inside of its address (see `Lower::amode`)
+/// as computed there.
+fn fold_addresses(f: &Function, cfg: &Cfg, uses: &[u32], sunk: &mut [bool]) {
+    /// How a value is used by addresses.
+    #[derive(Clone, Copy, Default)]
+    struct Within {
+        /// As one or as the base of one, and as a scaled index.
+        base: u32,
+        index: u32,
+        /// One of them has an index already.
+        indexed: bool,
+        /// The deepest loop with one, and how far from it they reach.
+        depth: u32,
+        reach: i64,
+    }
+    let mut within = vec![Within::default(); f.values.len()];
+    let is_const = |v: Value| matches!(f.values[v.index()].def, ValueDef::Result(i, 0) if matches!(f.inst(i), InstData::Iconst { .. }));
+    // Every use comes before what it uses.
+    for &b in cfg.rpo.iter().rev() {
+        let depth = cfg.loop_depth[b.index()];
+        for &i in f.blocks[b.index()].insts.iter().rev() {
+            let (op, args) = match *f.inst(i) {
+                InstData::Load { addr, offset, .. } | InstData::Store { addr, offset, .. } | InstData::Prefetch { addr, offset } => {
+                    let w = &mut within[addr.index()];
+                    w.base += 1;
+                    w.depth = w.depth.max(depth);
+                    w.reach = w.reach.max(i64::from(offset).abs());
+                    continue;
+                }
+                InstData::Binary { op: op @ (BinaryOp::Iadd | BinaryOp::Ishl), args } => (op, args),
+                _ => continue,
+            };
+            let r = f.results(i)[0];
+            let (w, count) = (within[r.index()], uses[r.index()]);
+            if f.value_type(r) != Type::I64 || count == 0 {
+                continue;
+            }
+            if op == BinaryOp::Ishl {
+                sunk[r.index()] = w.index == count;
+                continue;
+            }
+            let all = w.base == count;
+            if let Some((x, n)) = plus_constant(f, args) {
+                let reach = w.reach + i64::from(n).abs();
+                if all && reach < i64::from(i32::MAX) {
+                    sunk[r.index()] = true;
+                    let x = &mut within[x.index()];
+                    x.base += 1;
+                    x.indexed |= w.indexed;
+                    x.depth = x.depth.max(w.depth);
+                    x.reach = x.reach.max(reach);
+                }
+                continue;
+            }
+            let (base, index, scaled) = scaled_index(f, args);
+            let made = args.into_iter().any(is_const);
+            // Two registers for one are no gain in a loop that it does not change in, and neither is a
+            // constant made for each use.
+            let folds = all && !w.indexed && w.depth <= depth && (count == 1 || !made);
+            if scaled.is_some() && (folds || !made) {
+                within[index.index()].index += 1;
+            }
+            if folds {
+                sunk[r.index()] = true;
+                let x = &mut within[base.index()];
+                x.base += 1;
+                x.indexed = true;
+                x.depth = x.depth.max(w.depth);
+                x.reach = x.reach.max(w.reach);
+            }
+        }
+    }
+}
+
+/// What a branch on `cond`, `x & y` or `x | y` of conditions which may be more such, tests one after the
+/// other instead of computing it, with the values nothing computes then.
+fn conditions(f: &Function, cond: Value, uses: &[u32], inst_block: &[Option<Block>], b: Block) -> Option<(Chain, Vec<Value>)> {
+    /// The most tests for one branch.
+    const MOST: usize = 5;
+    let local = |v: Value| match f.values[v.index()].def {
+        ValueDef::Result(i, 0) if uses[v.index()] == 1 && inst_block[i.index()] == Some(b) => Some(f.inst(i)),
+        _ => None,
     };
-    (x != y && is_cmp(x) && is_cmp(y)).then_some([x, y])
+    let &InstData::Binary { op: op @ (BinaryOp::Band | BinaryOp::Bor), .. } = local(cond)? else { return None };
+    let (mut todo, mut tests, mut gone, mut compares) = (vec![cond], Vec::new(), Vec::new(), 0);
+    while let Some(v) = todo.pop() {
+        match local(v) {
+            Some(&InstData::Binary { op: of, args: [x, y] }) if of == op && x != y => {
+                gone.push(v);
+                todo.extend([y, x]);
+            }
+            Some(InstData::IntCmp { .. } | InstData::FloatCmp { .. }) => {
+                gone.push(v);
+                tests.push(v);
+                compares += 1;
+            }
+            _ if op == BinaryOp::Bor || crate::opt::is_truth(f, v, 4) => tests.push(v),
+            _ => return None,
+        }
+        if tests.len() + todo.len() > MOST {
+            return None;
+        }
+    }
+    (tests.len() > 1 && compares > 0).then_some((Chain { all: op == BinaryOp::Band, tests }, gone))
+}
+
+/// Conditions a branch takes when all or one of them holds.
+struct Chain {
+    all: bool,
+    tests: Vec<Value>,
+}
+
+/// `x & mask` when `cmp` is a compare of just that with zero that a `test` can do.
+fn masked(f: &Function, cmp: Inst) -> Option<Value> {
+    let InstData::IntCmp { cc: IntCC::Eq | IntCC::Ne, args: [band, zero] } = *f.inst(cmp) else { return None };
+    let ValueDef::Result(z, 0) = f.values[zero.index()].def else { return None };
+    let ValueDef::Result(i, 0) = f.values[band.index()].def else { return None };
+    (matches!(f.inst(z), InstData::Iconst { imm: 0, .. }) && mask_of(f, i).is_some()).then_some(band)
+}
+
+/// Of `x & mask`: `x`, and the mask when a `test` can have it.
+fn mask_of(f: &Function, band: Inst) -> Option<(Value, Size, i32)> {
+    let known = |v: Value| match f.values[v.index()].def {
+        ValueDef::Result(i, 0) => match *f.inst(i) {
+            InstData::Iconst { imm, .. } => Some(imm),
+            _ => None,
+        },
+        _ => None,
+    };
+    let InstData::Binary { op: BinaryOp::Band, args: [l, r] } = *f.inst(band) else { return None };
+    let (x, mask) = known(r).map(|m| (l, m)).or_else(|| known(l).map(|m| (r, m)))?;
+    if f.value_type(x) == Type::I32 || u32::try_from(mask).is_ok() {
+        return Some((x, Size::S32, mask as i32));
+    }
+    Some((x, Size::S64, i32::try_from(mask).ok()?))
+}
+
+/// Whether the upper half of the I64 `v` is zero.
+fn upper_half_zero(f: &Function, v: Value) -> bool {
+    let ValueDef::Result(i, 0) = f.values[v.index()].def else { return false };
+    match *f.inst(i) {
+        InstData::Load { kind: MemKind::I64U32 | MemKind::I64U16 | MemKind::I64U8, .. } | InstData::Convert { op: ConvOp::Uext, .. } => true,
+        InstData::Binary { op: BinaryOp::Ushr, args: [_, by] } => {
+            matches!(f.values[by.index()].def, ValueDef::Result(k, 0) if matches!(*f.inst(k), InstData::Iconst { imm: 32..=63, .. }))
+        }
+        _ => false,
+    }
 }
 
 /// The single-use `band = shift & 1` and `shift = k >> s` (Ushr) of a compare `cmp` of the
@@ -545,7 +724,10 @@ impl Lower<'_> {
     fn reg_imm(&mut self, v: Value, size: Size) -> RegImm {
         match self.imm(v, size) {
             Some(i) => RegImm::Imm(i),
-            None => RegImm::Reg(self.use_val(v)),
+            None => match self.iconst(v) {
+                Some(bits) if size == Size::S64 => RegImm::Wide(bits as u64),
+                _ => RegImm::Reg(self.use_val(v)),
+            },
         }
     }
 
@@ -582,10 +764,30 @@ impl Lower<'_> {
 
     fn int_cmp(&mut self, cc: IntCC, a: Value, b: Value) -> CC {
         let size = size_of(self.ty(a));
+        if size == Size::S64 && !self.sunk[a.index()] && upper_half_zero(self.f, a) {
+            if let Some(c) = self.iconst(b).and_then(|c| u32::try_from(c).ok()).filter(|&c| c != 0) {
+                let a = self.use_val(a);
+                self.push(MInst::Cmp { size: Size::S32, a, b: RegImm::Imm(c as i32) });
+                return int_cc(match cc {
+                    IntCC::Slt => IntCC::Ult,
+                    IntCC::Sle => IntCC::Ule,
+                    IntCC::Sgt => IntCC::Ugt,
+                    IntCC::Sge => IntCC::Uge,
+                    cc => cc,
+                });
+            }
+        }
         if self.sunk[a.index()] {
             // `((k >> s) & 1) cc 0`, with `a` and the shift sunk by `bit_test_parts`.
             if let Some(InstData::Binary { args: [l, r], .. }) = self.def(a).cloned() {
                 let shift = if self.iconst(r) == Some(1) { l } else { r };
+                if !self.sunk[shift.index()] {
+                    let ValueDef::Result(band, 0) = self.f.values[a.index()].def else { unreachable!("a mask is computed") };
+                    let (x, size, imm) = mask_of(self.f, band).expect("a mask was found to fit");
+                    let a = self.use_val(x);
+                    self.push(MInst::TestImm { size, a, imm });
+                    return int_cc(cc);
+                }
                 if let Some(InstData::Binary { args: [k, s], .. }) = self.def(shift).cloned() {
                     let base = self.use_val(k);
                     let bit = self.use_val(s);
@@ -615,13 +817,16 @@ impl Lower<'_> {
             });
             int_cc(cc.swap())
         } else {
-            let ra = self.use_val(a);
-            let rb = self.use_val(b);
-            self.push(MInst::Cmp {
-                size,
-                a: ra,
-                b: RegImm::Reg(rb),
-            });
+            let (cc, a, b) = if self.iconst(a).is_some() { (cc.swap(), b, a) } else { (cc, a, b) };
+            if size == Size::S64 && self.iconst(b) == Some(1 << 63) && matches!(cc, IntCC::Eq | IntCC::Ne) {
+                // One less than the least integer overflows, than no other.
+                let a = self.use_val(a);
+                self.push(MInst::Cmp { size, a, b: RegImm::Imm(1) });
+                return if cc == IntCC::Eq { CC::O } else { CC::NO };
+            }
+            let a = self.use_val(a);
+            let b = self.reg_imm(b, size);
+            self.push(MInst::Cmp { size, a, b });
             int_cc(cc)
         }
     }
@@ -685,6 +890,17 @@ impl Lower<'_> {
                 Some(InstData::FloatCmp { cc, args }) => {
                     return self.float_cmp(cc, args[0], args[1])
                 }
+                Some(InstData::Binary { op: BinaryOp::Band, args }) => {
+                    let ValueDef::Result(band, 0) = self.f.values[cond.index()].def else { unreachable!("it is computed") };
+                    if let Some((x, size, imm)) = mask_of(self.f, band) {
+                        let a = self.use_val(x);
+                        self.push(MInst::TestImm { size, a, imm });
+                    } else {
+                        let (a, b) = (self.use_val(args[0]), self.use_val(args[1]));
+                        self.push(MInst::Test { size: Size::S32, a, b });
+                    }
+                    return CC::NE;
+                }
                 _ => {}
             }
         }
@@ -698,31 +914,32 @@ impl Lower<'_> {
     }
 
     fn amode(&mut self, addr: Value, offset: i32) -> Amode {
-        if self.sunk[addr.index()] {
-            if let Some(InstData::Binary { args: [a, b], .. }) = self.def(addr).cloned() {
-                for (x, y) in [(a, b), (b, a)] {
-                    if let Some(disp) = self.imm(y, Size::S64).and_then(|i| i.checked_add(offset)) {
-                        return Amode {
-                            base: self.use_val(x),
-                            index: None,
-                            scale: 0,
-                            disp,
-                        };
-                    }
-                }
-                return Amode {
-                    base: self.use_val(a),
-                    index: Some(self.use_val(b)),
-                    scale: 0,
-                    disp: offset,
-                };
+        let (mut at, mut index, mut disp) = (addr, None, offset);
+        while self.sunk[at.index()] {
+            let Some(&InstData::Binary { op: BinaryOp::Iadd, args }) = self.def(at) else { break };
+            if let Some((x, n)) = plus_constant(self.f, args) {
+                disp += n;
+                at = x;
+            } else {
+                let (base, by) = self.base_and_index(args);
+                index = Some(by);
+                at = base;
             }
         }
         Amode {
-            base: self.use_val(addr),
-            index: None,
-            scale: 0,
-            disp: offset,
+            base: self.use_val(at),
+            index: index.map(|i| i.0),
+            scale: index.map_or(0, |i| i.1),
+            disp,
+        }
+    }
+
+    /// `args` added, as a base and the register and shift of an index.
+    fn base_and_index(&mut self, args: [Value; 2]) -> (Value, (VReg, u8)) {
+        let (base, index, scaled) = scaled_index(self.f, args);
+        match scaled.filter(|_| self.sunk[index.index()]) {
+            Some((of, by)) => (base, (self.use_val(of), by)),
+            None => (base, (self.use_val(index), 0)),
         }
     }
 
@@ -1018,26 +1235,18 @@ impl Lower<'_> {
                     return Err("x64: brif with arguments (critical edges not split)".into());
                 }
                 let (taken, not_taken) = (self.bmap[then.block.index()], self.bmap[else_.block.index()]);
-                let combined = match self.def(*cond).cloned() {
-                    Some(InstData::Binary { op, args }) if self.sunk[cond.index()] => Some((op, args)),
-                    _ => None,
-                };
-                let cond = match combined {
-                    Some((op, [x, y])) => {
-                        // `x | y`: taken when x holds; `x & y`: not taken unless x holds.
+                let mut cond = *cond;
+                if let Some(Chain { all, mut tests }) = self.chains.remove(&cond) {
+                    cond = tests.pop().expect("a chain has conditions");
+                    for x in tests {
                         let cc = self.cond(x);
-                        self.push(if op == BinaryOp::Bor {
-                            MInst::JccTo { cc, target: taken }
+                        self.push(if all {
+                            MInst::JccTo { cc: cc.invert(), target: not_taken }
                         } else {
-                            MInst::JccTo {
-                                cc: cc.invert(),
-                                target: not_taken,
-                            }
+                            MInst::JccTo { cc, target: taken }
                         });
-                        y
                     }
-                    None => *cond,
-                };
+                }
                 let cc = self.cond(cond);
                 self.push(MInst::Jcc {
                     cc,
@@ -1290,18 +1499,22 @@ impl Lower<'_> {
                 _ => None,
             };
             if let (Some(disp), None) = (disp, self.iconst(x)) {
-                let base = self.use_val(x);
-                let (index, disp) = match disp {
-                    Some(d) => (None, d),
-                    None => (Some(self.use_val(y)), 0),
+                let (x, index, disp) = match disp {
+                    Some(d) => (x, None, d),
+                    None if ty == Type::I64 => {
+                        let (x, index) = self.base_and_index([x, y]);
+                        (x, Some(index), 0)
+                    }
+                    None => (x, Some((self.use_val(y), 0)), 0),
                 };
+                let base = self.use_val(x);
                 self.push(MInst::Lea {
                     size,
                     dst,
                     addr: Amode {
                         base,
-                        index,
-                        scale: 0,
+                        index: index.map(|i| i.0),
+                        scale: index.map_or(0, |i| i.1),
                         disp,
                     },
                 });
@@ -1309,6 +1522,12 @@ impl Lower<'_> {
             }
         }
         match op {
+            Band if [a, b].iter().any(|&v| matches!(self.iconst(v), Some(0xff | 0xffff))) && !(self.iconst(a).is_some() && self.iconst(b).is_some()) => {
+                let (x, mask) = if self.iconst(b).is_some() { (a, b) } else { (b, a) };
+                let from = if self.iconst(mask) == Some(0xff) { 8 } else { 16 };
+                let src = self.use_val(x);
+                self.push(MInst::MovX { ext: Ext::Z { from }, dst, src });
+            }
             Iadd | Isub | Band | Bor | Bxor => {
                 let (a, b) =
                     if op != Isub && self.imm(b, size).is_none() && self.imm(a, size).is_some() {
@@ -1473,7 +1692,7 @@ impl Lower<'_> {
 
     fn convert(&mut self, op: ConvOp, to: Type, arg: Value, r: Value) -> Result<(), String> {
         let from = self.ty(arg);
-        if op == ConvOp::Uext {
+        if op == ConvOp::Uext || self.alias[r.index()] != r {
             return Ok(());
         }
         let dst = self.vreg(r);
@@ -1493,6 +1712,14 @@ impl Lower<'_> {
                         src,
                     });
                 }
+            }
+            ConvOp::Sext if self.sunk[arg.index()] => {
+                let Some(&InstData::Load { addr, offset, .. }) = self.def(arg) else {
+                    return Err("x64: an extended load without one".into());
+                };
+                let addr = self.amode(addr, offset);
+                let kind = LoadKind::Ext(Ext::S { from: 32, to: Size::S64 });
+                self.push(MInst::Load { kind, dst, addr });
             }
             ConvOp::Sext => {
                 let src = self.use_val(arg);
