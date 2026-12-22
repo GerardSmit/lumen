@@ -2,6 +2,10 @@
 //! changes: registers, cells and the fields of objects that were not made. What those are, and in
 //! which form, is known once an iteration was evaluated, so a loop is evaluated until what the ways
 //! back to its header give is what the header takes.
+//!
+//! In a loop that makes calls or stores objects, what is read before may lose the place that keeps it.
+//! There the code has a reference of its own to each value that a turn or what follows the loop reads,
+//! of the header's parameters one that every way back gives anew, and a turn gives back all others.
 use super::*;
 use crate::exec::tier::SAFEPOINT_BUDGET;
 
@@ -110,20 +114,37 @@ impl<L: Lang> Tr<'_, '_, L> {
                 carried.push(Carried::first(Place::Slot(r), v));
             }
         }
+        let around = std::mem::replace(&mut self.stretch.giving, false);
+        let mut ends = None;
         for _ in 0..TRIES {
             let mark = self.fb.mark();
             let left = *budget;
             let kept = self.stretch.kept();
-            match self.turn(body, &s, h, end, &mut carried, budget)? {
-                Some(ends) => return Some(ends),
-                None => {
-                    self.fb.abandon(mark);
-                    self.stretch.back_to(kept);
-                    *budget = left;
+            let turned = self.turn(body, &s, h, end, &mut carried, budget);
+            if std::mem::take(&mut self.stretch.wants) {
+                if self.stretch.turning != 0 && !around {
+                    // So has the loop around it.
+                    self.stretch.wants = true;
+                    break;
+                }
+                self.stretch.giving = true;
+                self.stretch.unstick();
+            } else {
+                match turned {
+                    Some(None) => {}
+                    Some(done) => {
+                        ends = done;
+                        break;
+                    }
+                    None => break,
                 }
             }
+            self.fb.abandon(mark);
+            self.stretch.back_to(kept);
+            *budget = left;
         }
-        None
+        self.stretch.giving = around;
+        ends
     }
 
     /// Evaluate the loop of [`Tr::looped`] with a header that takes `carried`. When the ways back to
@@ -136,13 +157,20 @@ impl<L: Lang> Tr<'_, '_, L> {
         let mut at = s.clone();
         // The unmade objects the loop changes, and what they are in it.
         let mut changed: Vec<(usize, Vec<Iv>)> = Vec::new();
+        // The parameters that are words, and what comes in for them.
+        let mut words: Vec<(V, V)> = Vec::new();
         for c in &*carried {
             let given = self.carried_value(s, c.place)?;
-            args.push(self.formed(given, c.form, bail)?);
+            let given = self.formed(given, c.form, bail)?;
+            args.push(given);
             let v = match c.form {
                 Form::Num => Iv::Num(self.fb.append_block_param(head, Type::F64)),
                 Form::Bool => Iv::Bool(self.fb.append_block_param(head, Type::I32)),
-                Form::Word => Iv::Word(self.fb.append_block_param(head, Type::I64), Self::words()?),
+                Form::Word => {
+                    let w = self.fb.append_block_param(head, Type::I64);
+                    words.push((w, given));
+                    Iv::Word(w, Self::words()?)
+                }
             };
             match c.place {
                 Place::Slot(k) => match k.checked_sub(at.env.len()) {
@@ -162,8 +190,6 @@ impl<L: Lang> Tr<'_, '_, L> {
             args.push(self.i64c(TURNS));
             self.fb.append_block_param(head, Type::I64)
         });
-        self.fb.jump(head, &args);
-        self.fb.switch_to_block(head);
         let mut inside: Vec<(usize, usize)> = Vec::with_capacity(changed.len());
         for (r, fields) in changed {
             let v = self.stretch.like(r, fields);
@@ -173,6 +199,10 @@ impl<L: Lang> Tr<'_, '_, L> {
             at.made.push((Iv::Rec(r), Some(v)));
         }
         at.renew();
+        let giving = self.stretch.giving;
+        let kept = if giving { self.keep(body, &mut at, h, &words, bail)? } else { 0 };
+        self.fb.jump(head, &args);
+        self.fb.switch_to_block(head);
         if body.resumes() {
             self.point(body, &mut at, h)?;
         }
@@ -204,11 +234,55 @@ impl<L: Lang> Tr<'_, '_, L> {
                 let v = self.carried_value(&e, c.place)?;
                 args.push(self.formed(v, c.form, bail)?);
             }
+            let mut counts = Vec::new();
+            for (_, &w) in carried.iter().zip(&args).filter(|(c, _)| giving && c.form == Form::Word) {
+                match e.owed[kept..].iter().position(|o| o.0 == w) {
+                    Some(k) => drop(e.owed.remove(kept + k)),
+                    None => counts.push(self.handle_in(Self::words()?, w, bail)?),
+                }
+            }
             args.extend(turns);
             self.commit(&e.writes)?;
+            for (counted, handle) in counts {
+                self.retain(counted, handle);
+            }
+            if giving {
+                e.owed.drain(..kept);
+                self.pay(&e);
+            }
             self.fb.jump(head, &args);
         }
         Some(Some(ends))
+    }
+
+    /// Give the code a reference of its own to what is read in the loop at `h` or later, in the state
+    /// `at` before its header, and one for each of its parameters `params`, which come with what is given
+    /// for them. How many the code has for as long as the loop runs: those of the parameters are behind.
+    fn keep(&mut self, body: &Body<'_, L>, at: &mut State, h: usize, params: &[(V, V)], bail: Block) -> Option<usize> {
+        let words = Self::words()?;
+        let mut held = Vec::new();
+        for v in self.read_later(body, at, h, None, &[])? {
+            let w = match v {
+                Iv::Word(w, _) if params.iter().any(|p| p.0 == w) || self.stays(at, w) => continue,
+                Iv::Word(w, _) => w,
+                Iv::Mem(p, _) if self.is_variable(p) => {
+                    let w = self.word_of(v, words, bail)?;
+                    at.made.push((v, Some(Iv::Word(w, words))));
+                    w
+                }
+                _ => continue,
+            };
+            held.push(w);
+        }
+        at.renew();
+        let counts = held.iter().chain(params.iter().map(|p| &p.1)).map(|&w| self.handle_in(words, w, bail)).collect::<Option<Vec<_>>>()?;
+        for (counted, handle) in counts {
+            self.retain(counted, handle);
+        }
+        at.owed.extend(held.into_iter().map(|w| (w, words)));
+        let kept = at.owed.len();
+        at.owed.extend(params.iter().map(|p| (p.0, words)));
+        Some(kept)
     }
 
     /// Whether `backs`, the states before the jumps back to the header, which had the state `at`, need

@@ -57,6 +57,8 @@ pub(super) struct CallSite {
     pub(super) places: usize,
     /// The code that makes it has its registers on the stack.
     pub(super) on_slots: bool,
+    /// It is of no one function: it is made here also when that never has code for it.
+    pub(super) any: bool,
 }
 
 impl Tail {
@@ -223,7 +225,7 @@ pub(super) unsafe extern "C" fn h_call_words<L: Lang>(f: *mut Frame<L>, site: *c
     let func = value::<L>(given[0]);
     let never = matches!(L::callee(&func), Callee::Closure(c) if !super::ask_words(lang, c));
     drop(func);
-    if never {
+    if never && !site.any {
         return declined(hole, true);
     }
     let top = th.jit.past(f);

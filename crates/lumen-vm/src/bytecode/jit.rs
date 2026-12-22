@@ -2337,7 +2337,8 @@ pub struct ProtoJit {
     fb: std::cell::OnceCell<Box<[Cell<Sample>]>>,
     /// `Lang::CALL_FEEDBACK`: per code word, the [`callee_key`] of the prototype the call instruction
     /// ending there entered in the interpreter (0: none yet, [`CALLEE_MANY`]: more than one),
-    /// allocated at the first call; `callee_keep` holds a weak reference to each one recorded.
+    /// allocated at the first call; `callee_keep` holds a weak reference to each one, past
+    /// [`MOST_CALLEES`] of a call only to one more, and an empty one for a callee of another kind.
     callees: std::cell::OnceCell<Box<[Cell<u32>]>>,
     native: RefCell<Option<Rc<Native>>>,
     /// The entry native code calls directly (0: none; vararg prototypes are never called
@@ -2461,6 +2462,8 @@ struct OnWords {
 }
 
 const CALLEE_MANY: u32 = 1;
+/// The callees of a call that are told apart.
+const MOST_CALLEES: usize = 4;
 
 /// What stands for a callee by its address, or the payload of its value, in the table of a function's
 /// calls. Two may have the same: native code tells them apart by a guard.
@@ -2621,11 +2624,23 @@ impl ProtoJit {
     fn note_callee_slow(&self, last: usize, key: u32, weak: std::rc::Weak<dyn std::any::Any>) {
         let table = self.callees.get_or_init(|| vec![Cell::new(0); self.words as usize].into());
         let Some(c) = table.get(last) else { return };
-        if c.get() == 0 {
-            c.set(key);
-            self.callee_keep.borrow_mut().push((last as u32, weak));
-        } else {
-            c.set(CALLEE_MANY);
+        c.set(if c.get() == 0 { key } else { CALLEE_MANY });
+        let mut keep = self.callee_keep.borrow_mut();
+        let (mut count, mut known) = (0, false);
+        for (_, of) in keep.iter().filter(|k| k.0 as usize == last) {
+            count += 1;
+            known |= std::ptr::addr_eq(of.as_ptr(), weak.as_ptr());
+        }
+        if !known && count <= MOST_CALLEES {
+            keep.push((last as u32, weak));
+        }
+    }
+
+    /// The call instruction whose last word is at `last` called something that is no prototype's, too.
+    fn note_other(&self, last: usize) {
+        let mut keep = self.callee_keep.borrow_mut();
+        if !keep.iter().any(|k| k.0 as usize == last && k.1.strong_count() == 0) {
+            keep.push((last as u32, std::rc::Weak::<()>::new()));
         }
     }
 
@@ -2648,6 +2663,7 @@ impl ProtoJit {
         let Some(c) = table.get(last) else { return };
         if c.get() != 0 {
             c.set(CALLEE_MANY);
+            self.note_other(last);
             return;
         }
         c.set(word);
@@ -2677,6 +2693,7 @@ impl ProtoJit {
         let what = what.or_else(|| lang.raw_entry(f).map(NativeUse::Raw));
         let Some(what) = what.filter(|_| c.get() == 0) else {
             c.set(CALLEE_MANY);
+            self.note_other(last);
             return;
         };
         let word = words_of(f);
@@ -2719,6 +2736,28 @@ impl ProtoJit {
         keep.iter().filter_map(one).collect()
     }
 
+    /// The call instructions, by their last word, that entered a few prototypes so far and nothing else,
+    /// and those.
+    fn several<L: Lang>(&self) -> Vec<(u32, Vec<Rc<super::Proto<L>>>)> {
+        let keep = self.callee_keep.borrow();
+        let mut all: Vec<(u32, Vec<&std::rc::Weak<dyn std::any::Any>>)> = Vec::new();
+        for (last, weak) in keep.iter().filter(|k| !self.one_callee(k.0)) {
+            match all.iter_mut().find(|a| a.0 == *last) {
+                Some(a) => a.1.push(weak),
+                None => all.push((*last, vec![weak])),
+            }
+        }
+        let native = |last: u32| self.natives.borrow().iter().any(|n| n.last == last) || self.math.borrow().iter().any(|m| m.last == last);
+        let known = |(last, of): (u32, Vec<&std::rc::Weak<dyn std::any::Any>>)| {
+            if of.len() > MOST_CALLEES || native(last) {
+                return None;
+            }
+            let of = of.into_iter().map(|w| w.upgrade()?.downcast::<super::Proto<L>>().ok()).collect::<Option<Vec<_>>>()?;
+            Some((last, of))
+        };
+        all.into_iter().filter_map(known).collect()
+    }
+
     /// The feedback so far, without those prototypes.
     fn seen<L: Lang>(&self) -> frozen::Seen<L> {
         let own = |pin: &Rc<dyn std::any::Any>| -> Rc<dyn std::any::Any> { Rc::new(pin.clone()) };
@@ -2730,8 +2769,11 @@ impl ProtoJit {
             natives: self.natives.borrow().iter().filter(|m| known(&m.last)).map(|m| NativeSite { pin: own(&m.pin), ..m.clone() }).collect(),
             math: self.math.borrow().iter().filter(|m| known(&m.last)).map(|m| MathSite { pin: own(&m.pin), ..m.clone() }).collect(),
             callees: Vec::new(),
+            several: Vec::new(),
             on_words: if L::JIT_FUNCTION.is_some() {
-                self.callees::<L>().iter().filter(|(_, q)| may_take_words(q)).map(|&(last, _)| last).collect()
+                let one = self.callees::<L>().into_iter().filter(|(_, q)| may_take_words(q)).map(|(last, _)| last);
+                let several = self.several::<L>().into_iter().filter(|(_, all)| all.iter().all(|q| may_take_words(q))).map(|(last, _)| last);
+                one.chain(several).collect()
             } else {
                 Vec::new()
             },

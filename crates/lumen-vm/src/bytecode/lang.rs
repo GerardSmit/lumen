@@ -1276,6 +1276,8 @@ pub trait Lang: Sized + 'static {
     const JIT_LATE: Option<crate::bytecode::jit::LateFrames<Self>> = None;
     /// How native code enters a function on words, in place of the registers of a frame (needs
     /// [`Lang::JIT_LATE`] and an encoding of eight bytes in [`Lang::JIT_FIELD`]); `None`: it never does.
+    /// Frames of functions that an exception leaves before anything asked for them are not shown to
+    /// [`Lang::throw_at`].
     #[cfg(feature = "jit")]
     const JIT_FUNCTION: Option<crate::bytecode::jit::FunctionSpec> = None;
     /// The first word of what [`Lang::jit_bind`] would give for the innermost frame's function.

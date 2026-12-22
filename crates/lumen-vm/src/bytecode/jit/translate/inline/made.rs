@@ -186,8 +186,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     fn replace(&mut self, s: &mut State, (to, class): (V, AliasClass), v: Iv, words: PackFns, borrows: bool, bail: Block) -> Option<()> {
         let old = self.fb.load_with(MemKind::I64, to, 0, MemFlags::new(class));
         // When a value goes tells nobody anything where that runs no code of the language.
-        let late = self.stretch.on && self.stretch.turning == 0 && self.spec.rc.is_some_and(|rc| rc.quiet);
-        if borrows && late && s.owed.len() < MOST_OWED {
+        let late = self.stretch.on && self.spec.rc.is_some_and(|rc| rc.quiet);
+        if borrows && late && s.owed.len() < MOST_OWED && self.takes() {
             let w = self.owned(s, v, words, bail)?;
             self.fb.store_with(MemKind::I64, to, w, 0, MemFlags::new(class));
             s.owed.push((old, words));

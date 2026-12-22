@@ -150,6 +150,10 @@ pub(in crate::bytecode::jit::translate) struct Stretching {
     most: u32,
     /// The loops around the instruction evaluated that the stretch evaluates.
     pub(super) turning: usize,
+    /// A turn of the innermost of them gives back the references it took.
+    pub(super) giving: bool,
+    /// An instruction could not take one as it does not.
+    pub(super) wants: bool,
 }
 
 /// See [`Stretching::kept`].
@@ -192,7 +196,14 @@ impl Stretching {
             misses: Rc::default(),
             most: 0,
             turning: 0,
+            giving: false,
+            wants: false,
         }
+    }
+
+    /// Whether the references an instruction takes are given back before it runs again.
+    pub(super) fn gives_back(&self) -> bool {
+        self.turning == 0 || self.giving
     }
 
     /// Whether instruction `k` was evaluated, its own code left to failed guards.

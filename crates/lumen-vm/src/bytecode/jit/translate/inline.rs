@@ -17,7 +17,7 @@ pub(super) use stretch::Stretching;
 pub(super) use words::{signature, OnWords};
 
 use loops::{loops_of, Ends};
-use words::called_on_words;
+use words::{any_on_words, called_on_words};
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -2116,11 +2116,13 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             }
         } else {
             let known = self.known_call(body, at, callee);
-            let r = match known {
-                Some(known) => known.function(),
-                None => q.jit.callee_at(at)?,
+            let Some(r) = known.map(|known| known.function()).or_else(|| q.jit.callee_at(at)) else {
+                if !self.may_call(body) || !any_on_words(q, at, nargs) || !self.takes() {
+                    return None;
+                }
+                return self.call_words(body, s, words::Call { at, i, to: None, callee, recv, args });
             };
-            if !self.calls(body) || !called_on_words(q, at, nargs, r) {
+            if !self.may_call(body) || !called_on_words(q, at, nargs, r) {
                 let site = site(s);
                 self.in_place(body, s, at, r, callee, recv, args, Some(site), budget)?
             } else {
@@ -2140,7 +2142,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 });
                 match placed {
                     Some(v) => v,
-                    None => return self.call_words(body, s, words::Call { at, i, to: r, callee, recv, args }),
+                    None if !self.takes() => return None,
+                    None => return self.call_words(body, s, words::Call { at, i, to: Some(r), callee, recv, args }),
                 }
             }
         };
@@ -2153,7 +2156,20 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
 
     /// Whether instructions of `body` can make calls.
     fn calls(&self, body: &Body<'_, L>) -> bool {
-        self.stretch.on && self.stretch.turning == 0 && !self.aot && body.resumes()
+        self.may_call(body) && self.stretch.gives_back()
+    }
+
+    /// Whether they can once the loop around them gives back the references they take.
+    fn may_call(&self, body: &Body<'_, L>) -> bool {
+        self.stretch.on && !self.aot && body.resumes()
+    }
+
+    /// Whether an instruction may take references that code gives back later. Otherwise the loop around it
+    /// is evaluated anew, as one that does so.
+    fn takes(&mut self) -> bool {
+        let may = self.stretch.gives_back();
+        self.stretch.wants |= !may;
+        may
     }
 
     /// The value of the call that the instruction at `at` of `body` makes of `callee`, whose prototype
@@ -3468,7 +3484,7 @@ fn leaf_refusal<L: Lang>(q: &Frozen<L>, depth: usize, within: Within) -> Option<
 /// Why the body of `q` does not evaluate in `within`, where `refusal` says that of the instruction at
 /// a pc.
 fn body_refusal<L: Lang>(q: &Frozen<L>, within: Within, refusal: impl Fn(usize, crate::bytecode::Insn, Within) -> Option<Why>) -> Option<Why> {
-    let loops = if within == Within::Call { None } else { loops_of(q) };
+    let loops = within != Within::Call && loops_of(q).is_some();
     let mut live = vec![false; q.code.len() + 1];
     live[0] = true;
     let (mut at, mut returns) = (0, false);
@@ -3482,14 +3498,11 @@ fn body_refusal<L: Lang>(q: &Frozen<L>, within: Within, refusal: impl Fn(usize, 
         if i.op() == Some(Op::Return) {
             returns = true;
         } else if i.op() == Some(Op::JumpBack) {
-            if loops.is_none() {
+            if !loops {
                 return Some(Why::Back(at));
             }
-        } else {
-            let looped = loops.iter().flatten().any(|&(h, end)| (h..end).contains(&at));
-            if let Some(why) = refusal(at, i, if looped { within.min(Within::Stretch) } else { within }) {
-                return Some(why);
-            }
+        } else if let Some(why) = refusal(at, i, within) {
+            return Some(why);
         }
         if let Some(t) = made_past(q, at, &i) {
             if t <= at || t >= live.len() {
@@ -3565,7 +3578,8 @@ fn op_refusal<L: Lang>(q: &Frozen<L>, at: usize, i: crate::bytecode::Insn, depth
             let native = stretch && q.jit.native_at(at).is_some_and(|s| !matches!(s.what, NativeUse::Raw(_)));
             if !native && q.jit.math_at(at).is_none() {
                 let Some(r) = q.jit.callee_at(at) else {
-                    return Some(Why::Callees(at));
+                    let any = within == Within::Points && any_on_words(q, at, i.b() - 1);
+                    return (!any).then_some(Why::Callees(at));
                 };
                 if within == Within::Points && called_on_words(q, at, i.b() - 1, r) {
                     return None;

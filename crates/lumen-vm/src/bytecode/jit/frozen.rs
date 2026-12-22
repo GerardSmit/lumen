@@ -284,7 +284,9 @@ pub(super) struct Seen<L: Lang> {
     pub(super) natives: Vec<NativeSite>,
     pub(super) math: Vec<MathSite>,
     pub(super) callees: Vec<(u32, *const Frozen<L>)>,
-    /// The calls of one function that may have code that is entered on words, by their last word.
+    /// Those of calls that had a few.
+    pub(super) several: Vec<(u32, Vec<*const Frozen<L>>)>,
+    /// The calls of functions that may all have code that is entered on words, by their last word.
     pub(super) on_words: Vec<u32>,
     pub(super) makers: Vec<(u32, Rc<dyn std::any::Any>)>,
 }
@@ -334,6 +336,13 @@ impl<L: Lang> Seen<L> {
     /// The one prototype the call instruction ending at `last` entered.
     pub fn callee_at(&self, last: usize) -> Option<&Frozen<L>> {
         find(&self.callees, last)
+    }
+
+    /// The few prototypes that the call instruction ending at `last` entered.
+    pub fn several_at(&self, last: usize) -> Option<impl Iterator<Item = &Frozen<L>>> {
+        let (_, all) = self.several.iter().find(|s| s.0 as usize == last)?;
+        // SAFETY: as in `find`.
+        Some(all.iter().map(|&q| unsafe { &*q }))
     }
 }
 
@@ -462,6 +471,12 @@ impl<L: Lang> Unit<L> {
             if (last as usize) < near {
                 let q = self.add(&q.clone(), Some(q), inner);
                 self.all[k].jit.callees.push((last, q));
+            }
+        }
+        for (last, of) in p.jit.several::<L>() {
+            if L::JIT_FUNCTION.is_some() && (last as usize) < near {
+                let of = of.into_iter().map(|q| self.add(&q.clone(), Some(q), inner)).collect();
+                self.all[k].jit.several.push((last, of));
             }
         }
         // The values that registers were read to hold.

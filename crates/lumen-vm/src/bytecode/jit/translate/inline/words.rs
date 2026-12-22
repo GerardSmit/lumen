@@ -42,7 +42,8 @@ impl OnWords {
 pub(super) struct Call<'a, L: Lang> {
     pub(super) at: usize,
     pub(super) i: Insn,
-    pub(super) to: &'a Frozen<L>,
+    /// The function it was always of so far.
+    pub(super) to: Option<&'a Frozen<L>>,
     pub(super) callee: Iv,
     pub(super) recv: Option<Iv>,
     pub(super) args: Vec<Iv>,
@@ -51,6 +52,12 @@ pub(super) struct Call<'a, L: Lang> {
 /// Whether the call at `at` of `q` with `nargs` arguments can be made on words when it is of `r`.
 pub(super) fn called_on_words<L: Lang>(q: &Frozen<L>, at: usize, nargs: usize, r: &Frozen<L>) -> bool {
     nargs <= MOST_ARGS && r.on_words && L::JIT_LATE.is_some_and(|late| (late.site)(q.whole(), at)) && fits(r)
+}
+
+/// The same for one that is of any of the few functions it was of so far.
+pub(super) fn any_on_words<L: Lang>(q: &Frozen<L>, at: usize, nargs: usize) -> bool {
+    let site = nargs <= MOST_ARGS && L::JIT_LATE.is_some_and(|late| (late.site)(q.whole(), at));
+    site && q.jit.several_at(at).is_some_and(|mut all| all.all(|r| r.on_words && fits(r)))
 }
 
 thread_local! {
@@ -197,6 +204,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
 
     /// Leave `ws` for a helper: where.
     fn leave_given(&mut self, ws: &[V]) -> V {
+        debug_assert!(ws.len() <= MOST_GIVEN);
         let given = self.on_words.given.get_or_insert_with(|| Rc::new([const { Cell::new(0) }; MOST_GIVEN])).clone();
         let to = self.ptrc(given.as_ptr() as i64);
         for (k, &w) in ws.iter().enumerate() {
@@ -215,7 +223,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     }
 
     /// Whether what is at `p` is a variable that code outside may assign.
-    fn is_variable(&self, p: V) -> bool {
+    pub(super) fn is_variable(&self, p: V) -> bool {
         self.fb.func.const_bits(p).is_some_and(|at| self.globals.contains(&(at as i64)))
     }
 
@@ -235,7 +243,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     pub(super) fn call_words(&mut self, body: &Body<'_, L>, s: &mut State, call: Call<'_, L>) -> Option<Flow> {
         let (late, spec, words) = (L::JIT_LATE?, L::JIT_FUNCTION?, Self::words()?);
         let Call { at, i, to, callee, recv, args } = call;
-        if self.stretch.turning != 0 || !body.resumes() {
+        if !self.calls(body) {
             return None;
         }
         let (a, next, bail) = (i.a(), at + i.len as usize, body.bail.get());
@@ -252,7 +260,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         }
         let callee = s.now(callee)?;
         let known = self.known_call(body, at, callee).is_some();
-        if !known {
+        if let Some(to) = to.filter(|_| !known) {
             let is_fn = self.iv_tag_is(callee, self.spec.call?.tag)?;
             self.guard_or(is_fn, bail);
             let handle = self.value_handle(callee)?;
@@ -265,7 +273,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             self.guard_or(same, bail);
         }
         self.guard_epoch(bail);
-        self.inlined.push(to);
+        self.inlined.extend(to.map(std::ptr::from_ref));
         let (mut around, mut places) = (Vec::new(), Vec::new());
         let tail = |q: &Frozen<L>, pc: usize| L::TAIL_NEST != 0 && in_tail(q.code[pc], q.code[pc + 1]);
         let mut b = body;
@@ -347,6 +355,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             given: given.len(),
             places: places.len(),
             on_slots: !self.on_words.entered,
+            any: to.is_none(),
         });
         let site_at = Rc::as_ptr(&site) as i64;
 
@@ -360,7 +369,26 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let end = self.fb.load(PTR_MEM, self.th, self.lay.t_words_end);
         let free = self.fb.icmp(IntCC::Ult, rec, end);
         self.guard_or(free, slow);
-        let proto = self.ptrc(to.at() as i64);
+        let (proto, count) = match to {
+            Some(to) => (self.ptrc(to.at() as i64), to.nparams as usize),
+            None => {
+                let callee = Iv::Word(given[0], words);
+                let is_fn = self.iv_tag_is(callee, self.spec.call?.tag)?;
+                self.guard_or(is_fn, slow);
+                let handle = self.value_handle(callee)?;
+                let closure = (spec.closure)(&mut self.fb, handle, Some(slow))?;
+                let held = self.fb.load_with(PTR_MEM, closure, self.lay.cl_proto, super::super::CLOSURE_PROTO);
+                let past = self.ptrc(self.lay.rc_value as i64);
+                let proto = self.fb.binary(BinaryOp::Iadd, held, past);
+                // It may have fewer parameters: what it does not take it does not look at.
+                let count = body.q.jit.several_at(at)?.map(|r| r.nparams as usize).max()?.max(given.len() - 2);
+                let takes = self.fb.load(MemKind::I32U8, proto, self.lay.p_nparams);
+                let most = self.i32c(count as i64);
+                let few = self.fb.icmp(IntCC::Ule, takes, most);
+                self.guard_or(few, slow);
+                (proto, count)
+            }
+        };
         let entry = self.fb.load(PTR_MEM, proto, self.lay.p_words);
         let zero = self.ptrc(0);
         let has = self.fb.icmp(IntCC::Ne, entry, zero);
@@ -373,7 +401,6 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         }
         let which = self.i64c(site_at | ON_WORDS as i64);
         self.fb.store(MemKind::I64, rec, which, off::AT);
-        let count = to.nparams as usize;
         let mut params = vec![rec, given[0], given[1]];
         let nil = self.word_of(Iv::Nil, words, bail)?;
         params.extend((0..count).map(|k| given.get(2 + k).copied().unwrap_or(nil)));
@@ -395,7 +422,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         self.fb.brif(threw, thrown, &[self.frame], fine, &[]);
         self.fb.switch_to_block(fine);
         let idle = self.idle_way(s);
-        for (refused, away) in [(false, idle), (true, bail)] {
+        for (refused, away) in [(false, idle), (true, bail)].into_iter().take(1 + usize::from(to.is_some())) {
             let no = self.i64c(declined(words.layout.hole, refused) as i64);
             let ok = self.fb.icmp(IntCC::Ne, w, no);
             self.guard_or(ok, away);
