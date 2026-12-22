@@ -73,7 +73,7 @@ impl Compiler<'_> {
             if !m.decorators.is_empty() { self.declare_nil(at, &transforms_name(i))?; }
         }
         for (name, kind, is_static) in private_names(class) {
-            self.scopes().last_mut().ok_or("no scope")?.private.insert(name.clone(), kind);
+            Rc::make_mut(&mut self.scopes().last_mut().ok_or("no scope")?.private).insert(name.clone(), kind);
             let value = self.reg();
             if kind == Private::Field {
                 self.temporary(|c| {

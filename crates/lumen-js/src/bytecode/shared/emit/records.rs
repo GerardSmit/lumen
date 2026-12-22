@@ -24,6 +24,12 @@ impl RecordKind for Literal {
         template.keys.iter().position(|key| &**key == name)
     }
 
+    fn alike(&self, other: &dyn RecordKind) -> bool {
+        // SAFETY: as in `field`.
+        let keys = |t: &Literal| unsafe { &(*t.0).keys };
+        (other as &dyn std::any::Any).downcast_ref::<Literal>().is_some_and(|o| self.0 == o.0 || keys(self) == keys(o))
+    }
+
     fn writes(&self) -> &'static [AliasClass] {
         RECORD_WRITES
     }
@@ -32,6 +38,40 @@ impl RecordKind for Literal {
         let (i, t) = (&mut (*(lang as *mut JsLang)).0, &*self.0);
         let values = std::slice::from_raw_parts(values.cast::<Value>(), t.keys.len());
         *to.cast::<Value>() = i.make_plain_object_templated(&t.props, &t.keys, values.iter().cloned());
+    }
+
+    unsafe fn busy(&self, lang: *mut u8) -> bool {
+        record_busy(lang)
+    }
+}
+
+/// An array of this many values.
+pub(crate) struct List(pub(crate) usize);
+
+impl RecordKind for List {
+    fn tag(&self) -> u8 {
+        TAG_OBJ
+    }
+
+    fn field(&self, _: *const u8, _: usize) -> Option<usize> {
+        None
+    }
+
+    fn alike(&self, other: &dyn RecordKind) -> bool {
+        (other as &dyn std::any::Any).downcast_ref::<List>().is_some_and(|o| self.0 == o.0)
+    }
+
+    fn list(&self) -> bool {
+        true
+    }
+
+    fn writes(&self) -> &'static [AliasClass] {
+        RECORD_WRITES
+    }
+
+    unsafe fn make(&self, lang: *mut u8, values: *const u8, to: *mut u8) {
+        let i = &mut (*(lang as *mut JsLang)).0;
+        *to.cast::<Value>() = crate::ir::runtime::list_of(i, std::slice::from_raw_parts(values.cast(), self.0));
     }
 
     unsafe fn busy(&self, lang: *mut u8) -> bool {

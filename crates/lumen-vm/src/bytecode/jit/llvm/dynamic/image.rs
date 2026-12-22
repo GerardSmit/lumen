@@ -64,6 +64,7 @@ impl Pool {
             }
             Const::List(_) | Const::Tuple(_) | Const::Set(_) | Const::FrozenSet(_) | Const::Map(_) => {}
             Const::Value(_) => unreachable!("instances are spelled out"),
+            Const::Spelled(_) => unreachable!("literals are unfolded"),
             Const::Big { negative, magnitude } => {
                 if let Some(word) = super::big::literal(value) {
                     put(abi::BIG_UINT, &word.to_le_bytes());

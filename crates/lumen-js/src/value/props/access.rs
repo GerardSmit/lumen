@@ -4,6 +4,17 @@ use super::{NO_SLOT, Props};
 use crate::value::{PackedValue, PropRef, Property, Value, canonical_index};
 use std::rc::Rc;
 
+/// See [`Props::names`]. Maps of the same [`Props::shape`] have these while one is held.
+#[derive(Clone)]
+pub(crate) struct Names(Rc<Shape>);
+
+impl std::ops::Deref for Names {
+    type Target = [Rc<str>];
+    fn deref(&self) -> &[Rc<str>] {
+        self.0.keys()
+    }
+}
+
 impl Props {
     /// The named-entry slot for `key`: a scan of the shape's key list for small shapes (≤
     /// [`lumen_vm::table::shapes::INDEX_THRESHOLD`] keys — most objects), else the shape's shared hash
@@ -245,6 +256,14 @@ impl Props {
             .chain(strs)
             .chain(syms)
             .collect()
+    }
+
+    /// The names of a map of enumerable properties without elements, when the map shares its shape.
+    pub(crate) fn names(&self) -> Option<Names> {
+        let shape = self.shape_rc.as_ref().filter(|s| !s.owned() && s.len() > 0)?;
+        let named = !self.has_far.get() && self.elems.len() == 0;
+        let shown = |slot| self.entry_at(slot).is_some_and(|p| p.enumerable());
+        (named && (0..shape.len()).all(shown)).then(|| Names(shape.clone()))
     }
 
     /// Every keyed entry — named keys in slot order, then element-region entries ascending.

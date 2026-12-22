@@ -9,7 +9,7 @@
 //! ephemerons, and garbage objects are evicted from every table before they are cleared.
 use super::{Callable, Env, Exotic, Interp, RealmState, Scope};
 use crate::fasthash::{FastMap, FastSet};
-use crate::value::{self, Gc, ObjCell, Object, Value};
+use crate::value::{self, Gc, JsPacked, ObjCell, Object, Value};
 use lumen_vm::collect::{CollectHost, Counter, Marker, Stats};
 use std::cell::{Cell, RefCell};
 use std::mem::ManuallyDrop;
@@ -655,6 +655,16 @@ impl Interp {
     }
 
     pub(crate) fn forget_object(&mut self, ptr: usize) {
+        use crate::builtins::collection_data::CollectionKind as K;
+        // A Map or Set is in no other table.
+        if let Some(data) = self.map_data.remove(&ptr) {
+            if matches!(data.kind(), K::WeakMap | K::WeakSet) {
+                self.weak_collections.remove(&ptr);
+            }
+            self.gc_tracked.remove(&ptr);
+            self.gc_pins.remove(&ptr);
+            return;
+        }
         // Most tables are empty in most programs: skip them without hashing.
         macro_rules! evict {
             ($($t:ident),*) => {$(
@@ -666,7 +676,6 @@ impl Interp {
         // (The last two keep the address from being reused.)
         evict!(
             class_info,
-            map_data,
             typed_arrays,
             data_views,
             regexps,
@@ -850,6 +859,59 @@ impl Interp {
         value::with_gc_heap(|heap| lumen_vm::collect::collect(heap, &mut host));
     }
 
+    /// Let go of the objects that only the call sites of code that is not running and the keys of weak
+    /// collections hold: what they alone keep alive dies by its count, which would otherwise wait for
+    /// a collection. Returns how many such references there are.
+    pub(super) fn release_loose(&mut self) -> usize {
+        let mut looked_at = 0;
+        loop {
+            #[cfg(feature = "jit")]
+            let callees = lumen_vm::bytecode::jit::CallCaches::<crate::bytecode::shared::JsLang>::idle();
+            let mut held: FastMap<*const ObjCell, usize> = FastMap::default();
+            let mut count = 0;
+            let mut hold = |o: *const ObjCell| {
+                *held.entry(o).or_default() += 1;
+                count += 1;
+            };
+            #[cfg(feature = "jit")]
+            callees.each(|f| {
+                if let Value::Obj(o) = f {
+                    hold(Gc::as_ptr(o));
+                }
+            });
+            for data in self.weak_collections.iter().filter_map(|p| self.map_data.get(p)) {
+                data.iter().filter_map(|(k, _)| k.obj_ptr()).for_each(&mut hold);
+            }
+            looked_at = looked_at.max(count);
+            // SAFETY: the references counted keep the objects alive.
+            held.retain(|&o, n| unsafe { (*o).strong() } as usize == *n);
+            if held.is_empty() {
+                return looked_at;
+            }
+            let mut gone: Vec<(Value, Value)> = Vec::new();
+            #[cfg(feature = "jit")]
+            {
+                let dead = unbind(&callees, |o| held.contains_key(&Gc::as_ptr(o)));
+                gone.extend(dead.into_iter().map(|f| (f, Value::Undefined)));
+            }
+            for p in &self.weak_collections {
+                let Some(data) = self.map_data.get_mut(p) else { continue };
+                let first = gone.len();
+                gone.extend(
+                    data.iter()
+                        .filter(|(k, _)| k.obj_ptr().is_some_and(|o| held.contains_key(&o)))
+                        .map(|(k, v)| (k.unpack(), v.unpack())),
+                );
+                for (k, _) in &gone[first..] {
+                    data.remove(k);
+                }
+            }
+            drop(gone);
+            self.release_dead();
+            self.weak_note_collection();
+        }
+    }
+
     /// Pointer-keyed side tables keep their peak capacity after a burst of short-lived buffers
     /// or views; give the space back once they are mostly empty.
     fn shrink_side_tables(&mut self) {
@@ -906,7 +968,7 @@ impl Interp {
             let keys: Vec<Rc<str>> = b.props.iter().take(5).map(|(k, _)| k).collect();
             let name = b.props.get("name").map(|pr| pr.value());
             let kind = match &b.call {
-                Callable::None | Callable::View(_) => "object",
+                Callable::None | Callable::View(_) | Callable::Entries(_) | Callable::Cursor(_) => "object",
                 Callable::User(_) => "function",
                 _ => "native",
             };

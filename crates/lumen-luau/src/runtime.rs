@@ -389,6 +389,8 @@ impl Runtime {
 
 impl Drop for Runtime {
     fn drop(&mut self) {
+        #[cfg(feature = "jit")]
+        lumen_vm::bytecode::jit::forget_waiting();
         // Break the usual cycles (`_G._G`, library tables reachable from metatables) so the
         // runtime's objects die by refcount; anything else waits for a collection.
         self.type_meta = Default::default();

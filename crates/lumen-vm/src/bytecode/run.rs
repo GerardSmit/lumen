@@ -11,7 +11,7 @@ use std::ptr;
 
 mod threaded;
 
-use super::insn::{a_of, b_of, c_of, d_of, e_of, in_tail, op_of, Insn};
+use super::insn::{a_of, b_of, c_of, d_of, e_of, in_tail, op_of, Insn, DEFINES};
 #[cfg(feature = "jit")]
 use super::jit::{self, JitMode, Outcome};
 use super::lang::{CallOther, Callee, ExtCtx, ExtFlow, IterStep, NativeCall, NativeRet, Site, VmError};
@@ -559,6 +559,16 @@ pub(super) fn other<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usize, narg
     lang.call_other(th, NativeCall { func, nargs })
 }
 
+/// Has the language write the function in slot `func`, which a call wants to run.
+#[cold]
+#[inline(never)]
+pub(super) fn write_callee<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usize, nargs: usize) -> Result<(), L::Value> {
+    th.floor = func + 1;
+    th.top = func + 1 + nargs;
+    let f = th.stack[func].clone();
+    lang.write_callee(&f)
+}
+
 /// Run a non-closure call wanting one result or none in place. Pure math can inform
 /// later native lowering. Other built-ins must recheck the live callee
 /// every time, including in an AOT image.
@@ -586,12 +596,7 @@ pub(super) unsafe fn builtin<L: Lang>(
     #[cfg(feature = "jit")]
     if (L::EACH || L::RAW_ENTRIES) && math.is_none() && jit_feedback(lang) {
         if let Some(at) = lang.native_called(&*w, args) {
-            let f = &*w.add(at);
-            if !p.jit.calls::<L>(last, f) {
-                use jit::NativeUse::{Each, Raw, Word};
-                let what = lang.each_call(f).map(Each).or_else(|| lang.word_call(f).map(Word));
-                p.jit.note_native::<L>(last, what.or_else(|| lang.raw_entry(f).map(Raw)), f, (at != 0).then(|| &*w));
-            }
+            p.jit.note_use::<L>(last, lang, &*w.add(at), (at != 0).then(|| &*w));
         }
     }
     let v = if let Some(m) = math {
@@ -1262,6 +1267,7 @@ fn dispatch_loop<L: Lang>(
                                         return Ok(Exit::Suspend(Suspend::Yield(v)));
                                     }
                                 },
+                                Callee::Shell => tri!(write_callee(lang, th, func, nargs)),
                                 Callee::Other => match tri!(other(lang, th, func, nargs)) {
                                     CallOther::Return(n) => {
                                         finish_native(th, func, n, want);
@@ -1480,7 +1486,7 @@ fn dispatch_loop<L: Lang>(
                     Op::SetField => {
                         let (ki, ic) = keyic!();
                         let (name, icc) = (&k!(ki), (*proto!()).ic(ic));
-                        tri!(step::set_field(lang, th, &mut regs, a_of(w), b_of(w), name, icc, at!()));
+                        tri!(step::set_field(lang, th, &mut regs, a_of(w), b_of(w), name, icc, c_of(w) == DEFINES, at!()));
                     }
                     Op::Method => {
                         let (ki, ic) = keyic!();
@@ -1549,6 +1555,10 @@ fn dispatch_loop<L: Lang>(
                     Op::JumpIfGe => cmp_jump!(CmpOp::Ge),
                     Op::IterNext => {
                         tri!(step::iter_next(lang, th, &mut regs, a_of(w), b_of(w), c_of(w), at!()));
+                        #[cfg(feature = "jit")]
+                        if L::JIT_SEQUENCE.is_some() {
+                            (*proto!()).jit.note_step::<L>(pc!() - 1, &*regs.add(b_of(w) + 1));
+                        }
                     }
                     Op::JumpIfNil => {
                         let aux = *ip;
@@ -1607,6 +1617,10 @@ fn dispatch_loop<L: Lang>(
                                         tri!(Err(lang.vm_error(VmError::YieldOutside)));
                                     }
                                 },
+                                Callee::Shell => {
+                                    tri!(write_callee(lang, th, func, nargs));
+                                    reload!();
+                                }
                                 Callee::Other => match tri!(other(lang, th, func, nargs)) {
                                     CallOther::Return(n) => {
                                         let top = th.top;

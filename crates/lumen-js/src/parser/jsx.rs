@@ -838,6 +838,7 @@ fn print_expr(expr: &Expr) -> String {
         Expr::Member { obj, prop, .. } => format!("{}.{prop}", print_expr(obj)),
         Expr::Call { callee, args, .. } => format!("{}({})", print_expr(callee), print_items(args)),
         Expr::Array(items) => format!("[{}]", print_items(items)),
+        Expr::Data(text) => text.to_string(),
         Expr::Object(props) => format!(
             "{{{}}}",
             props

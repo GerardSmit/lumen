@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use lumen_vm::aot_abi::dynamic::{Intrinsic as I, LIST, OBJECT, TYPE};
-use lumen_vm::ir::{Args, Arith, Cleanup, Compare, Const, Ending, Label, Op, Over, Reg, Results};
+use lumen_vm::ir::{Args, Arith, Cleanup, Compare, Const, Ending, Label, Op, Over, Reg, Results, Spread};
 
 use super::function::{name_of, Compiler, Kind, Place, Res, Role, Target};
 use super::expr::Target as Assigned;
@@ -315,7 +315,29 @@ impl Compiler<'_> {
         self.bind_pattern(rest, object, declares)
     }
 
+    /// Whether a pattern declares names that no other code sees before all have their values: how far
+    /// it got does not show, so its values can be taken at once.
+    fn declares_at_once(&mut self, elems: &[ArrayPatElem], declares: Option<DeclKind>) -> bool {
+        const MOST: usize = 8;
+        let Some(at) = self.scopes().last().map(|s| s.id) else { return false };
+        matches!(declares, Some(DeclKind::Let | DeclKind::Const))
+            && (1..=MOST).contains(&elems.len())
+            && elems.iter().all(|e| match e {
+                ArrayPatElem::Hole => true,
+                ArrayPatElem::Elem { pattern: Pattern::Ident(name), default: None } => !self.facts.shared(at, name),
+                _ => false,
+            })
+    }
+
     fn bind_array(&mut self, elems: &[ArrayPatElem], src: Reg, declares: Option<DeclKind>) -> Res {
+        if self.declares_at_once(elems, declares) {
+            let first = self.b().regs(elems.len());
+            self.emit(Op::Unpack { first, count: elems.len(), src, how: Spread::Pad });
+            for (k, e) in elems.iter().enumerate() {
+                if let ArrayPatElem::Elem { pattern, .. } = e { self.bind_pattern(pattern, first + k, declares)?; }
+            }
+            return Ok(());
+        }
         let (iterator, has) = (self.reg(), self.reg());
         self.emit(Op::Iterate { dst: iterator, src, over: Over::Default });
         self.b().open_cleanup(Cleanup::Iterator(iterator));
@@ -635,7 +657,14 @@ impl Compiler<'_> {
         }
         let (iterator, has) = (self.reg(), self.reg());
         self.temporary(|c| {
-            let src = c.operand(right, &[])?;
+            // What only the loop goes over is where its iterator will be.
+            let src = match c.register_of(right)? {
+                Some((_, r)) => r,
+                None => {
+                    c.expr(right, iterator)?;
+                    iterator
+                }
+            };
             c.emit(if waits { Op::IterateAsync { dst: iterator, src } } else { Op::Iterate { dst: iterator, src, over: Over::Default } });
             Ok(())
         })?;

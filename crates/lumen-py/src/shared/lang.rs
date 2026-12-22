@@ -121,6 +121,8 @@ impl Lang for Interp {
     type Value = Value;
     type Ic = PyIc;
     type ProtoData = PyProto;
+    #[cfg(feature = "jit")]
+    type JitView = ();
 
     const HAS_INT: bool = true;
     const BIND_ARGS: bool = true;

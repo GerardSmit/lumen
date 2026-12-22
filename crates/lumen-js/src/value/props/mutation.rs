@@ -3,7 +3,7 @@
 use super::shapes::shape_by_id;
 use super::shapes::{
     OWNED_THRESHOLD, SHAPE_EMPTY, SHAPE_ODD, Shape, fresh_owned_id, shape_owned_from,
-    intern_key, shape_transition, shape_without,
+    intern_key, shape_step, shape_transition, shape_without,
 };
 use super::{EntryVec, MIRROR_HOLE, MIRROR_NO_HOLES, MIRROR_OK, NO_SLOT, Props};
 use crate::value::{PROP_PLAIN, PackedValue, Property, Value, canonical_index};
@@ -46,13 +46,13 @@ impl Props {
         self.entries.clear();
         self.elems.clear();
         self.shape_rc = None;
-        self.shape.set(self.shape.get() & SHAPE_ODD | SHAPE_EMPTY);
+        self.shape.set(self.odd() | SHAPE_EMPTY);
     }
 
     /// Install `shape` as this map's shape.
     #[inline]
     fn set_shape(&mut self, shape: Rc<Shape>) {
-        self.shape.set(shape.id | self.shape.get() & SHAPE_ODD);
+        self.shape.set(shape.id | self.odd());
         self.shape_rc = Some(shape);
     }
 
@@ -72,7 +72,7 @@ impl Props {
         let id = fresh_owned_id();
         let shape = self.shape_rc.as_mut().expect("owned shape");
         Rc::get_mut(shape).expect("owned shapes have one owner").id = id;
-        self.shape.set(id | self.shape.get() & SHAPE_ODD);
+        self.shape.set(id | self.odd());
     }
 
     /// Add `key` to the shape: a tree transition while the shape is shared and small, else an
@@ -152,8 +152,31 @@ impl Props {
         true
     }
 
+    /// [`Props::insert`] of a key that a shape step taken before proves absent; gives `prop` back
+    /// when none does.
+    #[inline]
+    fn insert_step(&mut self, key: &str, prop: Property) -> Result<(), Property> {
+        if self.entries.is_packed_record()
+            || key.as_bytes().first().is_none_or(u8::is_ascii_digit)
+            || self.named_len() >= OWNED_THRESHOLD
+            || !self.shape_is_shared()
+        {
+            return Err(prop);
+        }
+        let Some(child) = shape_step(self.shape.get() & !SHAPE_ODD, key) else { return Err(prop) };
+        self.note_structural();
+        self.note_entry(&prop);
+        self.open_named_slot(prop);
+        self.set_shape(child);
+        Ok(())
+    }
+
     pub(crate) fn insert(&mut self, key: impl AsRef<str>, prop: Property) {
         let key = key.as_ref();
+        let prop = match self.insert_step(key, prop) {
+            Ok(()) => return,
+            Err(prop) => prop,
+        };
         if self.packed_record() {
             if self.find(key).is_none() && self.append_number(key, &prop) {
                 self.note_structural();
@@ -249,9 +272,39 @@ impl Props {
             && !self.proto_flag.get()
     }
 
-    /// The map of another ordinary object with the same properties but those named in `left_out`.
-    /// `None` unless all are plain data properties under names.
-    pub(crate) fn plain_copy<K: AsRef<str>>(&self, left_out: &[K]) -> Option<Props> {
+    /// A map with the names of this one, whose properties are all plain ones, and no entries yet.
+    #[inline]
+    pub(in crate::value) fn plain_shell(&self) -> Props {
+        let shape_rc = self.clone_shape_rc();
+        let mut shell = Props::new();
+        shell.shape.set(shape_rc.as_ref().map_or(SHAPE_EMPTY, |s| s.id));
+        shell.shape_rc = shape_rc;
+        shell
+    }
+
+    /// Write copies of the entries behind the names, all plain ones, to `to`. Gives their count.
+    ///
+    /// # Safety
+    /// `to` has room for `named_len` entries, and holds none.
+    #[inline]
+    pub(in crate::value) unsafe fn write_plain(&self, to: *mut Property) -> usize {
+        let count = self.named_len();
+        let words = self.record_slots();
+        if words.is_empty() {
+            for (k, p) in self.entries[..count].iter().enumerate() {
+                to.add(k).write(p.clone());
+            }
+        } else {
+            for (k, word) in words.iter().enumerate() {
+                to.add(k).write(Property::from_elem(word.clone()));
+            }
+        }
+        count
+    }
+
+    /// The map of another ordinary object with the same properties but those named in `left_out`, and
+    /// room for `more`. `None` unless all are plain data properties under names.
+    pub(crate) fn plain_copy<K: AsRef<str>>(&self, left_out: &[K], more: usize) -> Option<Props> {
         if !self.all_plain() {
             return None;
         }
@@ -269,7 +322,7 @@ impl Props {
             }));
         }
         let shape_rc = shape_rc.filter(|s| s.len() != 0);
-        let mut entries = EntryVec::with_capacity(self.named_len() - gone.len());
+        let mut entries = EntryVec::with_capacity(self.named_len() - gone.len() + more);
         let words = self.record_slots();
         if gone.is_empty() && words.is_empty() {
             entries.extend_exact(self.entries.iter().cloned());
@@ -294,6 +347,9 @@ impl Props {
     pub(crate) fn define_plain(&mut self, key: &str, value: &Value) -> bool {
         if key.as_bytes().first().is_none_or(u8::is_ascii_digit) {
             return false;
+        }
+        if self.insert_step(key, Property::plain(value.clone())).is_ok() {
+            return true;
         }
         match self.find(key) {
             Some(slot) if self.entries.get(slot).is_some_and(|p| p.meta != PROP_PLAIN) => false,
@@ -438,7 +494,7 @@ impl Props {
             match self.shape_rc.as_ref().filter(|s| !s.owned()).and_then(|s| shape_without(s, i)) {
                 Some(rest) if rest.len() == 0 => {
                     self.shape_rc = None;
-                    self.shape.set(self.shape.get() & SHAPE_ODD | SHAPE_EMPTY);
+                    self.shape.set(self.odd() | SHAPE_EMPTY);
                 }
                 Some(rest) => self.set_shape(rest),
                 None => {

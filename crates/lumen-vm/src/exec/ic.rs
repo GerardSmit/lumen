@@ -122,6 +122,51 @@ impl<S: IcSlot, const WAYS: usize> IcSites<S, WAYS> {
     }
 }
 
+/// A site of [`IcCopies`].
+#[repr(C)]
+struct Copied<S, const WAYS: usize> {
+    site: Site<S, WAYS>,
+    of: *const Site<S, WAYS>,
+}
+
+/// The states the caches of a unit had, in cells of their own ([`IcSites::ways`] is for them too).
+pub struct IcCopies<S: IcSlot, const WAYS: usize> {
+    sites: Box<[Copied<S, WAYS>]>,
+}
+
+impl<S: IcSlot, const WAYS: usize> IcCopies<S, WAYS> {
+    pub fn new(of: &IcSites<S, WAYS>) -> Self {
+        let all = if of.len == 0 { &[][..] } else { of.sites.get().map_or_else(|| of.allocate(), |s| s) };
+        let more = |w: &Box<[Cell<S>; WAYS]>| Box::new(std::array::from_fn(|k| Cell::new(w[k].get())));
+        let copy = |s: &Site<S, WAYS>| Copied {
+            site: Site {
+                first: Cell::new(s.first.get()),
+                more: s.more.get().map(more).map_or_else(OnceCell::new, OnceCell::from),
+            },
+            of: s,
+        };
+        IcCopies { sites: all.iter().map(copy).collect() }
+    }
+
+    /// The first way of `site`. Panics when out of range.
+    pub fn at(&self, site: usize) -> &Cell<S> {
+        &self.sites[site].site.first
+    }
+
+    /// The cell that way `k` of the site whose first way is `first` was copied from.
+    ///
+    /// # Safety
+    /// `first` comes from [`IcCopies::at`], the unit it is of still has its caches, and the site has
+    /// way `k`.
+    pub unsafe fn original(first: *const Cell<S>, k: usize) -> *const Cell<S> {
+        let of = (*first.cast::<Copied<S, WAYS>>()).of;
+        match k {
+            0 => &raw const (*of).first,
+            k => (*of).more.get().map_or(std::ptr::null(), |w| &w[k]),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -174,6 +219,13 @@ mod tests {
         unsafe { Toy::insert(first, Shape(5)) };
         assert_eq!(probe(&t, 1, 1), None);
         assert_eq!(probe(&t, 1, 2), Some(3));
+        // A copy has the same, and knows whose.
+        let copy = IcCopies::new(&t);
+        let states = |c: &Cell<Shape>| unsafe { Toy::ways(c) }.map(Cell::get).collect::<Vec<_>>();
+        assert_eq!(states(copy.at(1)), states(first));
+        for (k, way) in unsafe { Toy::ways(first) }.enumerate() {
+            assert!(std::ptr::eq(way, unsafe { IcCopies::<Shape, 4>::original(copy.at(1), k) }));
+        }
         // The other site has nothing.
         assert_eq!(unsafe { Toy::ways(t.at(0)) }.map(Cell::get).collect::<Vec<_>>(), [Shape::EMPTY]);
     }

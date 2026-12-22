@@ -53,7 +53,7 @@ impl<'a> Func<'a> {
         f.traits.variadic = body.vararg;
         f.required = 0;
         f.captures = body.upvals.len();
-        f.captured = body.upvals.iter().zip(&self.up_cell).map(|((name, _), &cell)| Captured { name: name.clone(), cell }).collect();
+        f.captured = body.upvals.iter().zip(&self.up_cell).map(|((name, _), &cell)| Captured { name: (&**name).into(), cell }).collect();
         for (i, &p) in body.params.iter().enumerate() {
             let r = i as Reg;
             if self.cell[p as usize] {
@@ -99,7 +99,7 @@ impl<'a> Func<'a> {
         let from = self.b.here();
         let name = self.body.locals[id as usize].name.clone();
         let locals = &mut self.b.function().locals;
-        locals.push(Local { name, reg: r, from, to: from });
+        locals.push(Local { name: (&*name).into(), reg: r, from, to: from });
         let index = locals.len() - 1;
         self.scope.push(index);
     }

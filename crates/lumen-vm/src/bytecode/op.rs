@@ -145,7 +145,7 @@ ops! {
     SetIndex = Abc, None, SLOW;
     /// `R(A) = R(B)[K(k)]`
     GetField = Abc, KeyIc, IC, SLOW;
-    /// `R(B)[K(k)] = R(A)`
+    /// `R(B)[K(k)] = R(A)`, or the definition of that field (`insn::DEFINES`)
     SetField = Abc, KeyIc, IC, SLOW;
     /// `R(A+1) = R(B); R(A) = method R(B).K(k)`: the `obj:name(...)` prologue.
     Method = Abc, KeyIc, IC, SLOW;

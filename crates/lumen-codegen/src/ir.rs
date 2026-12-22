@@ -1175,6 +1175,8 @@ pub struct BlockData {
     /// Heads a loop that runs few iterations each time it is entered (a profile's estimate):
     /// a versioned copy's dispatcher would cost more than the copy saves.
     pub few_trips: bool,
+    /// Of such a loop, the iterations each time when that is always the same number; else 0.
+    pub trips: u8,
     /// Heads a loop that may be left at the start of any iteration, for good: this block, which the
     /// loop itself goes to as well, returns from the function with what goes on from there.
     pub leaves: Option<Block>,
@@ -1282,7 +1284,7 @@ impl Function {
     fn clear(&mut self) {
         let mut blocks = std::mem::take(&mut self.blocks);
         for b in &mut blocks {
-            (b.cold, b.few_trips, b.leaves) = (false, false, None);
+            (b.cold, b.few_trips, b.trips, b.leaves) = (false, false, 0, None);
             b.params.clear();
             b.insts.clear();
         }
@@ -1366,7 +1368,7 @@ impl Function {
         for (n, &b) in layout.iter().enumerate() {
             let old = &mut self.blocks[b.index()];
             let new = &mut to.blocks[n];
-            (new.cold, new.few_trips) = (old.cold, old.few_trips);
+            (new.cold, new.few_trips, new.trips) = (old.cold, old.few_trips, old.trips);
             new.leaves = old.leaves.map(|l| block_of[l.index()]).filter(|&l| l != NONE).map(Block);
             std::mem::swap(&mut new.params, &mut old.params);
             std::mem::swap(&mut new.insts, &mut old.insts);

@@ -11,9 +11,12 @@
 //! makes every function take that frame: a method finds its receiver in register 0 because its
 //! first instructions move it there.
 
+use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::rc::Rc;
+
+use lumen_os::parallel::Ahead;
 
 use lumen_vm::aot_abi::dynamic as abi;
 use lumen_vm::bytecode::{Closure, Op as B, Proto};
@@ -23,10 +26,13 @@ use lumen_vm::ir::{Arith, Compare, Const, FuncId, Function, Inst, Library, Modul
 use super::function::Compiler;
 use super::runtime::{code, Native};
 use super::scope::lexical_names;
+use super::scope::Facts;
 use super::suspend::{IrCoro, Kind};
 use super::{rules, scan, Lowered, ModuleInfo, Program, IMPORT};
 use crate::ast::{self, Expr, Stmt, NO_POS};
-use crate::bytecode::shared::{extension as ext, Data, IrFunction, JsLang, Mark, OwnKey, Template, FN_ARROW, FN_DERIVED, FN_PLAIN, FN_PRIMED, FN_STRICT, FN_SUSPENDS};
+use crate::bytecode::shared::{
+    extension as ext, Data, IrFunction, JsLang, Literal, Mark, OwnKey, Spelled, Template, FN_ARROW, FN_DERIVED, FN_PLAIN, FN_PRIMED, FN_STRICT, FN_SUSPENDS,
+};
 use crate::bytecode::{Chunk, IrFrame, IrRef};
 use crate::interpreter::{collect_hoist_ops, hoisted_names, Abrupt, Interp};
 use crate::value::Value;
@@ -77,7 +83,7 @@ pub(crate) fn compile(
         return Err("a module".into());
     }
     let lowered = vec![Lowered {
-        body: body.to_vec(),
+        body: body.into(),
         exports: HashMap::new(),
         reexports: Vec::new(),
         stars: Vec::new(),
@@ -107,42 +113,192 @@ pub(crate) fn compile(
     if !facts.texts.is_empty() || !facts.evaluated.is_empty() {
         return Err("a script that runs text as code".into());
     }
-    let mut c = Compiler::new(&program, &facts);
+    let empty = Chunk::for_ir(&IrFrame::default(), false);
+    let unit = Rc::new(Unit { program, facts, strict, id: next_id(), numbers: Cell::default(), empty, ahead: Ahead::new(make) });
+    let debug = i.vm_shared.debug.attached();
+    let mut c = unit.compiler(debug);
     c.completes = true;
-    c.debug = i.vm_shared.debug.attached();
+    c.lazily = !debug && alone.is_none();
     let main = c.module("<script>", &lowered[0].body, strict, module && ast::waits(body))?;
-    let functions = std::mem::take(&mut c.functions);
-    let sources = std::mem::take(&mut c.sources);
-    let arguments = std::mem::take(&mut c.arguments);
-    let derived = std::mem::take(&mut c.derived);
-    let suspends = c.suspends;
-    let mut module = Module {
-        rules: rules(strict),
-        suspends,
-        library: Library { reflects: true, ..Library::default() },
-        init: vec![main],
-        ..Module::default()
-    };
-    module.link(functions)?;
-    module.prepare()?;
-    module.spell();
-    let mut layouts = BTreeMap::new();
-    for f in &mut module.functions {
-        let layout = lay_out(f, arguments.get(&f.origin).copied(), &derived)?;
-        layouts.insert(f.origin, layout);
-    }
-    let mut symbols = BTreeMap::new();
-    for inst in module.functions.iter().flat_map(|f| &f.code) {
-        if let Op::Const { value: Const::Symbol(name), .. } = &inst.op {
-            let key = std::str::from_utf8(name).ok().and_then(|n| n.strip_prefix("Symbol."));
-            let symbol = key.and_then(|k| crate::builtins::well_known_key(i, k)).and_then(|k| i.sym_from_key(&k));
-            symbols.insert(name.clone(), symbol.ok_or("a symbol that is not well known")?);
+    let open = alone.and_then(|f| c.sources.iter().find(|(_, s)| Rc::ptr_eq(s, f)).map(|(&id, _)| id));
+    let compiled = unit.compiled(c, main, true);
+    let mut left: VecDeque<Rc<Later>> = compiled.later.values().cloned().collect();
+    if Ahead::<Part, Result<Made, String>>::helps() {
+        for _ in 0..MOST_AHEAD {
+            let Some(later) = left.pop_front() else { break };
+            later.compile(debug, true)?;
+            left.extend(later.code.borrow().iter().flat_map(|(code, _)| code.later.values().cloned()));
         }
     }
-    let open = alone.and_then(|f| sources.iter().find(|(_, s)| Rc::ptr_eq(s, f)).map(|(&id, _)| id));
-    let target = Bytecode { id: next_id(), sources, layouts, refs: RefCell::default(), symbols, open };
-    let protos: Vec<Rc<Proto<JsLang>>> = encode::module(&mut module, &target)?;
-    protos.get(module.init[0]).cloned().ok_or_else(|| "a script without a main function".into())
+    unit.write(i, compiled, open, None)
+}
+
+/// The most functions that are compiled before anything calls them. Programs with more use few of them.
+const MOST_AHEAD: usize = 4_000;
+
+/// A program whose functions are written when something calls them.
+struct Unit {
+    program: Program,
+    facts: Facts,
+    strict: bool,
+    /// Tells its private names and hidden globals from those of other programs.
+    id: u32,
+    /// Where its compilers go on numbering.
+    numbers: Cell<(u32, usize)>,
+    /// What stands for the chunk of a function that is not written.
+    empty: Rc<Chunk>,
+    ahead: Ahead<Part, Result<Made, String>>,
+}
+
+/// Compiled functions, for any thread to make ready.
+struct Part {
+    functions: BTreeMap<FuncId, Function>,
+    main: FuncId,
+    arguments: BTreeMap<FuncId, Reg>,
+    derived: BTreeSet<FuncId>,
+    suspends: bool,
+    strict: bool,
+    /// The functions are typed each on its own.
+    apart: bool,
+}
+
+/// What only the thread of the interpreter can write.
+struct Made {
+    ready: encode::Ready,
+    layouts: BTreeMap<FuncId, Layout>,
+    /// The well-known symbols it uses.
+    symbols: BTreeSet<Vec<u8>>,
+}
+
+enum Work {
+    /// The number of the piece in [`Unit::ahead`].
+    Ahead(usize),
+    Here(Box<Part>),
+}
+
+/// Functions between their compilation and their bytecode.
+struct Compiled {
+    work: Work,
+    sources: BTreeMap<FuncId, Rc<ast::Function>>,
+    later: BTreeMap<FuncId, Rc<Later>>,
+}
+
+/// A function that nothing called yet.
+pub(crate) struct Later {
+    unit: Rc<Unit>,
+    function: super::function::Later,
+    /// A function that makes the closure of it, and its number, once it is compiled.
+    code: RefCell<Option<(Compiled, FuncId)>>,
+}
+
+impl Later {
+    fn compile(&self, debug: bool, ahead: bool) -> Result<(), String> {
+        if self.code.borrow().is_some() { return Ok(()); }
+        let mut c = self.unit.compiler(debug);
+        c.lazily = !debug;
+        let (maker, at) = c.resume(&self.function)?;
+        *self.code.borrow_mut() = Some((self.unit.compiled(c, maker, ahead), at));
+        Ok(())
+    }
+
+    fn write(&self, i: &Interp, shown: Rc<ast::Function>) -> Result<Proto<JsLang>, String> {
+        self.compile(i.vm_shared.debug.attached(), false)?;
+        let (compiled, at) = self.code.take().ok_or("a function that is written already")?;
+        let maker = self.unit.write(i, compiled, None, Some((at, shown)))?;
+        let made = Rc::into_inner(maker).and_then(|maker| maker.protos.into_vec().into_iter().next()).and_then(Rc::into_inner);
+        made.ok_or_else(|| "a function without its closure".into())
+    }
+}
+
+/// Write the code of `shell`, which nothing ran yet.
+#[cold]
+#[inline(never)]
+pub(crate) fn write(i: &mut Interp, shell: &Rc<Proto<JsLang>>) -> Result<(), Abrupt> {
+    let Some((later, shown)) = shell.data.ir.as_ref().and_then(|ir| Some((ir.later.clone()?, ir.func.clone()))) else { return Ok(()) };
+    let written = later.write(i, shown);
+    let proto = written.map_err(|why| i.throw("Error", &format!("cannot compile {}: {why}", shell.name)))?;
+    if !shell.shell {
+        return Ok(());
+    }
+    let class = shell.data.is_class();
+    // SAFETY: no frame runs a function without code, and callers hold on to the closure alone.
+    unsafe { Proto::fill(shell, proto) };
+    if class {
+        shell.data.set_class();
+    }
+    Ok(())
+}
+
+impl Unit {
+    fn compiler(&self, debug: bool) -> Compiler<'_> {
+        let mut c = Compiler::new(&self.program, &self.facts);
+        c.number_from(self.numbers.get());
+        c.debug = debug;
+        c
+    }
+
+    /// What `c` compiled, with the function `main`. Other threads go on with it when it is `ahead` of
+    /// its first call.
+    fn compiled(self: &Rc<Self>, c: Compiler<'_>, main: FuncId, ahead: bool) -> Compiled {
+        self.numbers.set(c.numbers());
+        let later = c.later.into_iter().map(|(id, function)| (id, Rc::new(Later { unit: self.clone(), function, code: RefCell::default() }))).collect();
+        let part = Part {
+            functions: c.functions, main, arguments: c.arguments, derived: c.derived, suspends: c.suspends, strict: self.strict, apart: c.lazily,
+        };
+        let work = if ahead { Work::Ahead(self.ahead.add(part)) } else { Work::Here(Box::new(part)) };
+        Compiled { work, sources: c.sources, later }
+    }
+
+    /// The bytecode of the main function of `compiled`. The chunk of `open` starts without a closure. `shown` is a function that function objects have already.
+    fn write(
+        &self, i: &Interp, compiled: Compiled, open: Option<FuncId>, shown: Option<(FuncId, Rc<ast::Function>)>,
+    ) -> Result<Rc<Proto<JsLang>>, String> {
+        let Compiled { work, sources, later } = compiled;
+        let made = match work {
+            Work::Ahead(piece) => self.ahead.take(piece).ok_or("a function that no thread finished")??,
+            Work::Here(part) => make(*part)?,
+        };
+        let Made { mut ready, layouts, symbols } = made;
+        let symbol = |name: Vec<u8>| {
+            let key = std::str::from_utf8(&name).ok().and_then(|n| n.strip_prefix("Symbol."));
+            let symbol = key.and_then(|k| crate::builtins::well_known_key(i, k)).and_then(|k| i.sym_from_key(&k));
+            Ok((name, symbol.ok_or("a symbol that is not well known")?))
+        };
+        let symbols = symbols.into_iter().map(symbol).collect::<Result<_, String>>()?;
+        let target = Bytecode { i, id: self.id, sources, layouts, refs: RefCell::default(), symbols, open, later, empty: self.empty.clone(), shown };
+        let protos: Vec<Rc<Proto<JsLang>>> = ready.write(&target)?;
+        protos.get(ready.module.init[0]).cloned().ok_or_else(|| "a script without a main function".into())
+    }
+}
+
+/// Everything about writing `part` that needs no interpreter.
+fn make(part: Part) -> Result<Made, String> {
+    let mut module = Module {
+        rules: rules(part.strict),
+        suspends: part.suspends,
+        library: Library { reflects: true, ..Library::default() },
+        init: vec![part.main],
+        ..Module::default()
+    };
+    module.link(part.functions)?;
+    if part.apart { module.prepare_apart()? } else { module.prepare()? }
+    module.spell();
+    let (mut layouts, mut symbols) = (BTreeMap::new(), BTreeSet::new());
+    for f in module.functions.iter_mut().filter(|f| !f.traits.elsewhere) {
+        layouts.insert(f.origin, lay_out(f, part.arguments.get(&f.origin).copied(), &part.derived)?);
+        for inst in &f.code {
+            if let Op::Const { value: Const::Symbol(name), .. } = &inst.op {
+                symbols.insert(name.clone());
+            }
+        }
+    }
+    let ready = encode::Ready::new(module, &|_| false, &encode::Needs::new(compares, true), part.apart);
+    Ok(Made { ready, layouts, symbols })
+}
+
+/// The interpreter's `Eq` is `===`; `==` and SameValue are instructions of their own.
+fn compares(op: Compare) -> bool {
+    !matches!(op, Compare::Eq | Compare::Ne | Compare::Same | Compare::Strict)
 }
 
 /// Run a classic script through Lumen IR. None when the target cannot write it: the caller keeps the
@@ -203,13 +359,13 @@ pub(crate) fn compile_function(i: &Interp, func: &Rc<ast::Function>) -> Option<R
         return None;
     }
     let chunk = proto.data.ir.as_ref()?.chunk.clone();
-    chunk.close(Closure { proto, upvals: Box::new([]) });
+    chunk.close(Closure::new(proto, Box::new([])));
     Some(chunk)
 }
 
 /// The closure of a main function, whose chunk the script frame running it takes.
 fn adopt(i: &mut Interp, proto: Rc<Proto<JsLang>>) -> Closure<JsLang> {
-    let closure = Closure { proto, upvals: Box::new([]) };
+    let closure = Closure::new(proto, Box::new([]));
     let script = i.fn_frames.last().and_then(|f| f.extra.as_ref()).and_then(|x| x.script.as_ref());
     if let (Some(script), Some(ir)) = (script, &closure.proto.data.ir) {
         *script.chunk.borrow_mut() = Some(ir.chunk.clone());
@@ -390,6 +546,7 @@ struct Refs {
     marks: BTreeMap<usize, (usize, Mark)>,
     templates: Vec<Template>,
     own_keys: u32,
+    literals: Vec<Literal>,
 }
 
 impl Refs {
@@ -419,7 +576,8 @@ impl Refs {
 }
 
 /// What the encoder asks the interpreter for.
-struct Bytecode {
+struct Bytecode<'a> {
+    i: &'a Interp,
     id: u32,
     sources: BTreeMap<FuncId, Rc<ast::Function>>,
     layouts: BTreeMap<FuncId, Layout>,
@@ -428,6 +586,11 @@ struct Bytecode {
     symbols: BTreeMap<Vec<u8>, Value>,
     /// The function whose chunk starts without a closure.
     open: Option<FuncId>,
+    /// The functions that are compiled when something calls them, and what stands for their chunk.
+    later: BTreeMap<FuncId, Rc<Later>>,
+    empty: Rc<Chunk>,
+    /// A function that function objects have already.
+    shown: Option<(FuncId, Rc<ast::Function>)>,
 }
 
 fn byte(r: Reg) -> Result<u8, String> { u8::try_from(r).map_err(|_| format!("register {r} does not fit an operand")) }
@@ -474,10 +637,10 @@ fn offset(at: Position) -> u32 {
     }
 }
 
-impl Bytecode {
-    fn text(&self, c: &Const) -> Option<String> {
+impl Bytecode<'_> {
+    fn text<'t>(&self, c: &'t Const) -> Option<Cow<'t, str>> {
         match c {
-            Const::Text(t) => Some(String::from_utf8_lossy(t).into_owned()),
+            Const::Text(t) => Some(String::from_utf8_lossy(t)),
             _ => None,
         }
     }
@@ -546,12 +709,38 @@ impl Bytecode {
         Some(u32::from(site) << 16 | u32::from(key))
     }
 
+    /// The aux word of a container of constants.
+    fn literal(&self, function: &Function, value: &Const) -> Result<u32, String> {
+        let made = match value {
+            Const::Spelled(text) => Literal::Spelled(Box::new(Spelled { text: text.clone(), again: Cell::new(false), made: OnceCell::new() })),
+            value => super::runtime::made(&|c| self.constant(c), value, &mut HashMap::new())?,
+        };
+        let mut all = self.refs.borrow_mut();
+        let literals = &mut all.entry(function.origin).or_default().literals;
+        literals.push(made);
+        Ok(literals.len() as u32 - 1)
+    }
+
+    /// The function of the source that function objects of `f` have, without its chunk.
+    fn shown(&self, f: &Function, strict: bool) -> Rc<ast::Function> {
+        if let Some((_, shown)) = self.shown.as_ref().filter(|(id, _)| *id == f.origin) {
+            return shown.clone();
+        }
+        let mut func = match self.sources.get(&f.origin) {
+            Some(source) => source.without_body(),
+            None => ast::Function::synthetic(Some(f.name.clone()), Vec::new(), strict, true),
+        };
+        func.code = OnceCell::new();
+        func.fn_maps = OnceCell::new();
+        Rc::new(func)
+    }
+
     fn mark(&self, function: &Function, at: usize, after: usize, mark: Mark) {
         self.refs.borrow_mut().entry(function.origin).or_default().marks.insert(at, (after, mark));
     }
 }
 
-impl Target<JsLang> for Bytecode {
+impl Target<JsLang> for Bytecode<'_> {
     fn steps(&self) -> bool {
         true
     }
@@ -566,7 +755,9 @@ impl Target<JsLang> for Bytecode {
             Const::Int(n) => Value::Num(*n as f64),
             Const::Int32(n) => Value::Num(f64::from(*n)),
             Const::Float32(n) => Value::Num(f64::from(*n)),
-            Const::Text(_) => Value::from_string(self.text(value).unwrap_or_default()),
+            Const::Text(_) => match self.text(value).unwrap_or_default() {
+                text => self.i.program_text(&text),
+            },
             Const::Big { negative, magnitude } => {
                 let words = magnitude
                     .chunks(8)
@@ -589,16 +780,39 @@ impl Target<JsLang> for Bytecode {
         (f64::from(small).to_bits() == n.to_bits()).then_some(small)
     }
 
-    // The interpreter's `Eq` is `===`; `==` and SameValue are instructions of their own.
     fn compares(&self, op: Compare) -> bool {
-        !matches!(op, Compare::Eq | Compare::Ne | Compare::Same | Compare::Strict)
+        compares(op)
     }
 
     fn takes(&self, _: &Function, op: &Op) -> bool {
         match op {
-            Op::GetField { .. } | Op::SetField { .. } | Op::GetGlobal { .. } | Op::SetGlobal { .. } | Op::Increment { .. } | Op::Yield { .. } => true,
+            Op::GetField { .. } | Op::SetField { .. } | Op::DefineField { .. } | Op::GetGlobal { .. } | Op::SetGlobal { .. } | Op::Increment { .. } | Op::Yield { .. } => true,
             _ => false,
         }
+    }
+
+    fn later(&self, module: &Module, function: FuncId) -> Option<Data> {
+        let f = &module.functions[function];
+        let later = self.later.get(&f.origin)?;
+        let func = self.shown(f, true);
+        let mut flags = 0;
+        if func.is_strict {
+            flags |= FN_STRICT;
+        }
+        if func.is_arrow {
+            flags |= FN_ARROW;
+        }
+        if later.function.derived() {
+            flags |= FN_DERIVED;
+        }
+        if func.is_generator || func.is_async {
+            flags |= FN_SUSPENDS;
+        }
+        let ir = IrFunction {
+            func, chunk: self.empty.clone(), cleanup: Box::default(), templates: Box::default(), own_keys: Box::default(),
+            literals: Box::default(), later: Some(later.clone()),
+        };
+        Some(Data::later(ir, flags))
     }
 
     fn data(&self, module: &Module, function: FuncId, placed: &Placed) -> Data {
@@ -606,6 +820,7 @@ impl Target<JsLang> for Bytecode {
         let mut refs = self.refs.borrow_mut().remove(&f.origin).unwrap_or_default();
         let templates = std::mem::take(&mut refs.templates).into_boxed_slice();
         let own_keys = (0..refs.own_keys).map(|_| OwnKey::default()).collect();
+        let literals = std::mem::take(&mut refs.literals).into_boxed_slice();
         let layout = self.layouts.get(&f.origin).copied().unwrap_or_default();
         let place = |at: usize, words: usize| placed.main.get(at).map(|&pc| pc + words);
         let mut calls = vec![u32::MAX; placed.end + 1];
@@ -640,12 +855,7 @@ impl Target<JsLang> for Bytecode {
         };
         let chunk = Chunk::for_ir(&frame, self.open == Some(f.origin));
         let strict = !module.function_rules(f).has(Rules::IGNORED_WRITES);
-        let mut func = match self.sources.get(&f.origin) {
-            Some(source) => (**source).clone(),
-            None => ast::Function::synthetic(Some(f.name.clone()), Vec::new(), strict, true),
-        };
-        func.code = OnceCell::new();
-        func.fn_maps = OnceCell::new();
+        let func = self.shown(f, strict);
         let _ = func.code.set(Some(chunk.clone()));
         let suspends = f.traits.generator || f.traits.asynchronous;
         let mut flags = 0;
@@ -667,7 +877,7 @@ impl Target<JsLang> for Bytecode {
         if f.traits.primed {
             flags |= FN_PRIMED;
         }
-        Data::ir(IrFunction { func: Rc::new(func), chunk, cleanup: cleanup.into_boxed_slice(), templates, own_keys }, flags, calls, marks)
+        Data::ir(IrFunction { func, chunk, cleanup: cleanup.into_boxed_slice(), templates, own_keys, literals, later: None }, flags, calls, marks)
     }
 
     fn operation(&self, function: &Function, op: &Op, out: &mut Out<'_, JsLang>) -> Result<bool, String> {
@@ -687,6 +897,10 @@ impl Target<JsLang> for Bytecode {
             Op::SetField { on, name, src } => {
                 let k = self.field(function, name, out)?;
                 out.keyed(B::SetField, byte(*src)?, byte(*on)?, k);
+            }
+            Op::DefineField { on, name, src } => {
+                let k = self.field(function, name, out)?;
+                out.define_field(byte(*src)?, byte(*on)?, k);
             }
             Op::GetGlobal { dst, name, optional } => {
                 let text = self.text(name).ok_or("a global without a name")?;
@@ -720,21 +934,24 @@ impl Target<JsLang> for Bytecode {
             Op::Increment { dst, src, by } => {
                 let (d, s) = (byte(*dst)?, byte(*src)?);
                 let k = out.constant(&Const::Num(f64::from(*by)))?;
+                // `x - 0` is `x`, a negative zero too, and an integer that stays one.
+                let (op, op_k) = if *by == 0 { (B::Sub, B::SubK) } else { (B::Add, B::AddK) };
                 let start = out.pc();
                 match u8::try_from(k) {
                     Ok(k) => {
-                        out.abc(B::AddK, d, s, k);
+                        out.abc(op_k, d, s, k);
                     }
                     Err(_) => {
                         let t = out.temp()?;
                         out.load_k(t, k);
-                        out.abc(B::Add, d, s, t);
+                        out.abc(op, d, s, t);
                     }
                 }
                 // A value that is no number steps as `++` and `--` do, BigInt included.
                 match *by {
                     1 => self.mark(function, at, out.pc() - start, Mark::Inc),
                     -1 => self.mark(function, at, out.pc() - start, Mark::Dec),
+                    0 => self.mark(function, at, out.pc() - start, Mark::Same),
                     _ => {}
                 }
             }
@@ -769,8 +986,13 @@ impl Target<JsLang> for Bytecode {
                     }
                 }
             }
+            Op::Literal { dst, value, maps: abi::OBJECT } => {
+                let k = self.literal(function, value)?;
+                put(out, code::NEW_LITERAL, (byte(*dst)?, 0, 0), k);
+            }
             Op::NewSized { dst, kind: abi::LIST, .. } => put(out, code::NEW_LIST, (byte(*dst)?, 0, 0), 0),
-            Op::NewSized { dst, kind: abi::OBJECT, .. } => put(out, code::NEW_OBJECT, (byte(*dst)?, 0, 0), 0),
+            Op::NewSized { dst, kind: abi::OBJECT, keys, .. } => put(out, code::NEW_OBJECT, (byte(*dst)?, 0, 0), *keys),
+            Op::NewCopy { dst, kind: abi::OBJECT, from, room } => put(out, code::NEW_COPY, (byte(*dst)?, byte(*from)?, 0), *room),
             Op::NewObject { dst, proto, .. } => put(out, code::NEW_OBJECT, (byte(*dst)?, byte(*proto)?, 1), 0),
             Op::NewClass { dst, bases, members: None, .. } => {
                 let parent = bases.first().map_or(Ok(0), |&r| byte(r))?;

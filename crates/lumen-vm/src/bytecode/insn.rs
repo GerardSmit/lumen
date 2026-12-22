@@ -77,6 +77,10 @@ pub struct Insn {
     pub len: u8,
 }
 
+/// The `c` of a `SetField` that gives an object which is still being made a field of its own, whatever its
+/// prototypes say of the name (in the long form of an `Aux::KeyIc` op).
+pub const DEFINES: usize = 2;
+
 impl Insn {
     #[inline]
     pub fn opcode(&self) -> u8 {
@@ -124,6 +128,11 @@ impl Insn {
         } else {
             self.aux as usize
         }
+    }
+    /// Whether a `SetField` defines the field (see [`DEFINES`]).
+    #[inline]
+    pub fn defines(&self) -> bool {
+        self.c() == DEFINES
     }
     /// The IC slot of an [`Aux::KeyIc`] op.
     #[inline]

@@ -15,7 +15,7 @@ mod scope;
 mod stmt;
 pub(crate) mod suspend;
 
-pub(crate) use bytecode::{compile_function, run_module, run_script, suspend_module};
+pub(crate) use bytecode::{compile_function, run_module, run_script, suspend_module, write, Later};
 
 use std::collections::HashMap;
 
@@ -284,8 +284,8 @@ fn declared(stmt: &Stmt, out: &mut Vec<String>) {
 
 /// A module with its exports and imports taken out of the statements.
 #[cfg_attr(not(feature = "aot-dynamic"), allow(dead_code))]
-struct Lowered {
-    body: Vec<Stmt>,
+struct Lowered<'a> {
+    body: std::borrow::Cow<'a, [Stmt]>,
     exports: HashMap<String, String>,
     /// `(exported, specifier, imported)` of `export { imported as exported } from specifier`.
     reexports: Vec<(String, String, String)>,
@@ -296,9 +296,9 @@ struct Lowered {
 }
 
 #[cfg(feature = "aot-dynamic")]
-fn lower(source: &Source) -> Result<Lowered, String> {
+fn lower(source: &Source) -> Result<Lowered<'static>, String> {
     let mut out = Lowered {
-        body: Vec::new(), exports: HashMap::new(), reexports: Vec::new(), stars: Vec::new(), top: Vec::new(),
+        body: Vec::new().into(), exports: HashMap::new(), reexports: Vec::new(), stars: Vec::new(), top: Vec::new(),
     };
     let unsupported = |what: &str| format!("{}: {what} is not supported", source.path);
     for stmt in &source.body {
@@ -311,7 +311,7 @@ fn lower(source: &Source) -> Result<Lowered, String> {
                     out.exports.insert(n.clone(), n.clone());
                     out.top.push(n);
                 }
-                out.body.push((**inner).clone());
+                out.body.to_mut().push((**inner).clone());
             }
             Stmt::ExportNamed { specs, source: None } => {
                 for s in specs {
@@ -329,7 +329,7 @@ fn lower(source: &Source) -> Result<Lowered, String> {
             }
             Stmt::ExportDefault(inner) => match &**inner {
                 Stmt::Expr(e) => {
-                    out.body.push(Stmt::VarDecl {
+                    out.body.to_mut().push(Stmt::VarDecl {
                         kind: DeclKind::Const,
                         decls: vec![(Pattern::Ident("*default*".into()), Some(e.clone()))],
                     });
@@ -342,7 +342,7 @@ fn lower(source: &Source) -> Result<Lowered, String> {
                     let Some(n) = names.pop() else { return Err(unsupported("an anonymous default declaration")) };
                     out.exports.insert("default".into(), n.clone());
                     out.top.push(n);
-                    out.body.push(decl.clone());
+                    out.body.to_mut().push(decl.clone());
                 }
                 _ => return Err(unsupported("this default export")),
             },
@@ -351,7 +351,7 @@ fn lower(source: &Source) -> Result<Lowered, String> {
                 // object in a script.
                 let lexical = matches!(other, Stmt::ClassDecl(_)) || matches!(other, Stmt::VarDecl { kind, .. } if *kind != DeclKind::Var);
                 if !lexical { declared(other, &mut out.top); }
-                out.body.push(other.clone());
+                out.body.to_mut().push(other.clone());
             }
         }
     }
@@ -386,7 +386,7 @@ fn module_library() -> Library {
 
 /// Scan every module, and again when the first scan found what it had to know from the start. Returns the
 /// facts and the errors, with the index of their module and their position.
-fn scan(lowered: &[Lowered], strict: bool) -> (Facts, Vec<(usize, u32, String)>) {
+fn scan(lowered: &[Lowered<'_>], strict: bool) -> (Facts, Vec<(usize, u32, String)>) {
     let run = |mut scan: Scan| {
         let mut errors = Vec::new();
         for (o, module) in lowered.iter().enumerate() {

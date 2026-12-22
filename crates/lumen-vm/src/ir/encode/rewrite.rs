@@ -9,7 +9,7 @@ pub(super) fn regs_mut(op: &mut Op, f: &mut dyn FnMut(&mut Reg)) {
     fn results(f: &mut dyn FnMut(&mut Reg), r: &mut Results) { if let Results::To { first, count: 1.. } = r { f(first); } }
     match op {
         Op::Nop | Op::Reached | Op::Leave | Op::Fail { .. } | Op::Line { .. } | Op::Jump { .. } => {}
-        Op::Const { dst, .. } | Op::GetCapture { dst, .. } | Op::GetCapturedCell { dst, .. } | Op::GetGlobal { dst, .. }
+        Op::Const { dst, .. } | Op::Literal { dst, .. } | Op::GetCapture { dst, .. } | Op::GetCapturedCell { dst, .. } | Op::GetGlobal { dst, .. }
         | Op::NewSized { dst, .. } | Op::GetPath { dst, .. } | Op::RestList { dst, .. } | Op::ArgCount { dst } | Op::NewTarget { dst } => f(dst),
         Op::Copy { dst, src } | Op::NewCell { dst, src } | Op::Negate { dst, src } | Op::Invert { dst, src }
         | Op::Truth { dst, src, .. } | Op::Convert { dst, src, .. } | Op::Length { dst, src } | Op::CopyValue { dst, src }
@@ -34,7 +34,7 @@ pub(super) fn regs_mut(op: &mut Op, f: &mut dyn FnMut(&mut Reg)) {
         Op::GetIndex { dst, on, key } => { f(dst); f(on); f(key); }
         Op::SetIndex { on, key, src } | Op::Define { on, key, src, .. } | Op::Accessor { on, key, function: src, .. } => { f(on); f(key); f(src); }
         Op::GetField { dst, on, .. } | Op::GetHostField { dst, on, .. } => { f(dst); f(on); }
-        Op::SetField { on, src, .. } | Op::SetPrototype { on, proto: src } | Op::Extend { to: on, from: src } => { f(on); f(src); }
+        Op::SetField { on, src, .. } | Op::DefineField { on, src, .. } | Op::SetPrototype { on, proto: src } | Op::Extend { to: on, from: src } => { f(on); f(src); }
         Op::Method { dst, on, .. } => { f(dst); f(on); }
         Op::Delete { on, key, existed } => { f(on); f(key); f(existed); }
         Op::Contains { dst, item, on } => { f(dst); f(item); f(on); }
@@ -45,7 +45,7 @@ pub(super) fn regs_mut(op: &mut Op, f: &mut dyn FnMut(&mut Reg)) {
             f(dst);
             items.iter_mut().for_each(f);
         }
-        Op::NewObject { dst, proto: r, .. } | Op::NewFilled { dst, count: r, .. } => { f(dst); f(r); }
+        Op::NewObject { dst, proto: r, .. } | Op::NewCopy { dst, from: r, .. } | Op::NewFilled { dst, count: r, .. } => { f(dst); f(r); }
         Op::CheckSet { src: r, .. } | Op::Release { src: r } | Op::UseLayout { class: r, .. } | Op::Typed { reg: r, .. } | Op::CloseAsync { iterator: r } | Op::BranchGiven { param: r, .. }
         | Op::Throw { value: r, .. } | Op::Enter { value: r, .. } | Op::Branch { test: r, .. } | Op::BranchNil { test: r, .. } => f(r),
         Op::NewRepeated { dst, count, fill, .. } => { f(dst); f(count); f(fill); }

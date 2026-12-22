@@ -8,7 +8,7 @@ pub(super) fn module(m: &Module) -> Result<(), String> {
         if id >= count { return Err(format!("function {id} of {count} is used but missing")); }
     }
     layouts(m)?;
-    for f in &m.functions { function(m, f).map_err(|why| format!("cannot compile {}: {why}", f.name))?; }
+    for f in m.functions.iter().filter(|f| !f.traits.elsewhere) { function(m, f).map_err(|why| format!("cannot compile {}: {why}", f.name))?; }
     Ok(())
 }
 
@@ -64,7 +64,7 @@ fn function(m: &Module, f: &Function) -> Result<(), String> {
         match &i.op {
             Op::GetPath { names, .. } if names.is_empty() || !names.iter().all(|n| matches!(n, Const::Text(_))) =>
                 return wrong(format!("a path that is not made of names: {names:?}")),
-            Op::GetField { name, .. } | Op::GetHostField { name, .. } | Op::SetField { name, .. } | Op::Method { name, .. } | Op::GetParent { name, .. }
+            Op::GetField { name, .. } | Op::GetHostField { name, .. } | Op::SetField { name, .. } | Op::DefineField { name, .. } | Op::Method { name, .. } | Op::GetParent { name, .. }
             | Op::CheckSet { name, .. } | Op::GetGlobal { name, .. } | Op::SetGlobal { name, .. } | Op::NewClass { name, .. } | Op::Line { chunk: name, .. }
                 if !matches!(name, Const::Text(_)) => return wrong(format!("a name that is not text: {name:?}")),
             Op::Const { value, .. } if holds_instance(value) => return wrong(format!("an instance inside another constant: {value:?}")),
@@ -110,7 +110,7 @@ fn parameters(f: &Function) -> Result<(), String> {
 /// Whether a constant holds a container that a program can change. A default is made once, so it would be shared by all calls.
 fn mutable(value: &Const) -> bool {
     match value {
-        Const::List(_) | Const::Set(_) | Const::Map(_) => true,
+        Const::List(_) | Const::Set(_) | Const::Map(_) | Const::Spelled(_) => true,
         Const::Tuple(items) | Const::FrozenSet(items) => items.iter().any(mutable),
         Const::Value(_) => true,
         _ => false,

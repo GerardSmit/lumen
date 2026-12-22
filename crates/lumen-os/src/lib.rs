@@ -39,6 +39,7 @@ pub mod native;
 pub mod native_heap;
 #[cfg(feature = "net")]
 pub mod net;
+pub mod parallel;
 #[cfg(windows)]
 mod pipe;
 pub mod poll;

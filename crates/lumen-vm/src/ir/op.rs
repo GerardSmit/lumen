@@ -2,6 +2,7 @@
 use super::{Const, FuncId, Intrinsic, LayoutId, Reg, Type};
 use crate::aot_abi::dynamic as abi;
 use crate::bytecode::{ArithOp, CmpOp};
+use std::sync::Arc;
 
 /// What a class declares before its body runs, for languages whose instances have no other members.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -245,6 +246,7 @@ pub enum Op {
     /// `to` is a tag of `aot_abi::dynamic`: NUM, INT, BOOL, INT32, FLOAT32, or REF for text.
     Convert { dst: Reg, src: Reg, to: u32, narrow: Narrow },
     /// Add `by` to a number of any kind, which keeps its kind. Other values are converted to one first.
+    /// By zero, that is all it does: a negative zero stays one.
     Increment { dst: Reg, src: Reg, by: i32 },
     Length { dst: Reg, src: Reg },
     /// The text of every part, joined.
@@ -281,14 +283,23 @@ pub enum Op {
     SetPrivate { on: Reg, class: Reg, member: Private, src: Reg },
     /// Give an object a property of its own, without running setters or looking at its prototypes.
     Define { on: Reg, key: Reg, src: Reg, enumerable: bool },
+    /// [`Op::Define`] of a visible property with a fixed name, on an object that is still being made: it
+    /// has only what operations of its literal put there.
+    DefineField { on: Reg, name: Const, src: Reg },
     /// Define a computed property: a getter, or a setter.
     Accessor { on: Reg, key: Reg, function: Reg, setter: bool, enumerable: bool },
 
     // Containers and objects. `kind` is a table kind of `aot_abi::dynamic`.
     /// Kinds with keys take alternating keys and values.
     New { dst: Reg, kind: u32, items: Vec<Reg> },
+    /// A new container with everything the constant holds. Its maps are of the table kind `maps`, its
+    /// lists of kind LIST, and the containers inside it are new as well.
+    Literal { dst: Reg, value: Arc<Const>, maps: u32 },
     /// An empty list or map with room for items and keys that are expected to follow.
     NewSized { dst: Reg, kind: u32, items: u32, keys: u32 },
+    /// A new container with everything that `from` holds, and room for the keys that are expected to
+    /// follow. Nil holds nothing.
+    NewCopy { dst: Reg, kind: u32, from: Reg, room: u32 },
     NewObject { dst: Reg, kind: u32, proto: Reg },
     NewClass { dst: Reg, name: Const, bases: Vec<Reg>, members: Option<Box<Members>> },
     /// Instances of `class` hold their fields as the layout says, each nil until stored.
@@ -432,7 +443,7 @@ impl Op {
         }
         match self {
             Self::Nop | Self::Reached | Self::Leave | Self::Fail { .. } | Self::Line { .. } | Self::Jump { .. } => {}
-            Self::Const { dst, .. } | Self::GetCapture { dst, .. } | Self::GetCapturedCell { dst, .. }
+            Self::Const { dst, .. } | Self::Literal { dst, .. } | Self::GetCapture { dst, .. } | Self::GetCapturedCell { dst, .. }
             | Self::NewSized { dst, .. } | Self::GetPath { dst, .. } | Self::GetGlobal { dst, .. } | Self::RestList { dst, .. } | Self::ArgCount { dst } | Self::NewTarget { dst } => f(*dst, true),
             Self::Copy { dst, src } | Self::NewCell { dst, src } | Self::Negate { dst, src } | Self::Invert { dst, src }
             | Self::Truth { dst, src, .. } | Self::Convert { dst, src, .. } | Self::Length { dst, src }
@@ -440,7 +451,7 @@ impl Op {
             | Self::Await { dst, src } | Self::Delegate { dst, src } | Self::Increment { dst, src, .. } | Self::IterateAsync { dst, src }
             | Self::GetCell { dst, cell: src, .. }
             | Self::GetField { dst, on: src, .. } | Self::GetHostField { dst, on: src, .. } | Self::NewFilled { dst, count: src, .. }
-            | Self::NewObject { dst, proto: src, .. } => { f(*src, false); f(*dst, true); }
+            | Self::NewObject { dst, proto: src, .. } | Self::NewCopy { dst, from: src, .. } => { f(*src, false); f(*dst, true); }
             Self::Clear { first, count } => (*first..first + count).for_each(|r| f(r, true)),
             Self::SetCell { cell, src } => all(f, &[*cell, *src]),
             Self::SetCapturedCell { src, .. } | Self::SetGlobal { src, .. } => f(*src, false),
@@ -461,7 +472,7 @@ impl Op {
             // Written too, so that no other register shares its place through a copy.
             Self::Release { src } => { f(*src, false); f(*src, true); }
             Self::CheckSet { src: r, .. } | Self::UseLayout { class: r, .. } | Self::Typed { reg: r, .. } | Self::CloseAsync { iterator: r } | Self::BranchGiven { param: r, .. } => f(*r, false),
-            Self::SetField { on, src, .. } | Self::SetPrototype { on, proto: src } | Self::Extend { to: on, from: src } => all(f, &[*on, *src]),
+            Self::SetField { on, src, .. } | Self::DefineField { on, src, .. } | Self::SetPrototype { on, proto: src } | Self::Extend { to: on, from: src } => all(f, &[*on, *src]),
             Self::Method { dst, on, .. } => { f(*on, false); f(*dst, true); f(dst + 1, true); }
             Self::Delete { on, key, existed } => { all(f, &[*on, *key]); f(*existed, true); }
             Self::GetSlice { dst, on, range } => { f(*on, false); all(f, range); f(*dst, true); }
@@ -525,4 +536,9 @@ impl Op {
             _ => (false, false),
         }
     }
+}
+
+/// What [`Op::Increment`] adds to a float: `x + -0.0` is `x` for every `x`.
+pub fn float_step(by: i32) -> f64 {
+    if by == 0 { -0.0 } else { f64::from(by) }
 }

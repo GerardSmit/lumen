@@ -1405,6 +1405,7 @@ impl Parser {
             Tok::Keyword(word) => format!("Unexpected token '{word}'"),
             Tok::Punct(p) => format!("Unexpected token '{p}'"),
             Tok::Regex(_) => "Unexpected regular expression".to_string(),
+            Tok::Data(text) => format!("Unexpected token '{}'", &text[..1]),
             Tok::Skim => "Unexpected token '{'".to_string(),
         }
     }
@@ -3741,6 +3742,10 @@ impl Parser {
                     .borrow_mut()
                     .push(element.clone());
                 self.build_jsx(&element)
+            }
+            Tok::Data(text) => {
+                self.advance();
+                Ok(Expr::Data(text.into_inner()))
             }
             Tok::Regex(re) => {
                 self.advance();

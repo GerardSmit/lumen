@@ -237,6 +237,7 @@ impl Compiler {
         }
         let mut phases = Phases::new();
         program.spell();
+        program.unfold();
         program.prepare()?;
         program.declare();
         super::captures::promote(&mut program);

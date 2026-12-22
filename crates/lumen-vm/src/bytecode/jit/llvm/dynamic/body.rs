@@ -930,6 +930,7 @@ impl Lower<'_, '_, '_> {
                 (abi::BIG_UINT, big::literal(value).unwrap() as i64)
             }
             Const::Value(_) => return Err("an instance that was not spelled out".into()),
+            Const::Spelled(_) => return Err("a literal that was not unfolded".into()),
             Const::Big { .. } | Const::Bytes(_) | Const::List(_) | Const::Tuple(_)
             | Const::Set(_) | Const::FrozenSet(_) | Const::Map(_) => {
                 let k = self.build.pool.add(value);
@@ -2514,7 +2515,7 @@ impl Lower<'_, '_, '_> {
         self.b.brif(is_small, narrow, &[], slow, &[]);
 
         self.b.switch_to_block(float);
-        let (v, k) = (self.bits(MemKind::F64, x), self.b.f64const(f64::from(by)));
+        let (v, k) = (self.bits(MemKind::F64, x), self.b.f64const(ir::float_step(by)));
         let sum = self.b.binary(Bin::Fadd, v, k);
         let tag = self.int(abi::NUM);
         self.put(a, tag, MemKind::F64, sum);
@@ -2778,6 +2779,7 @@ impl Lower<'_, '_, '_> {
         match op {
             Op::GetPath { .. } | Op::GetHostField { .. } => return Err("a lookup that was not spelled out".into()),
             Op::Nop | Op::Reached | Op::Enter { .. } | Op::Leave => {}
+            Op::Literal { .. } | Op::NewCopy { .. } | Op::DefineField { .. } => return Err("an operation that was not unfolded".into()),
             Op::Release { src } | Op::Clear { first: src, count: 1 } | Op::Const { dst: src, value: Const::Nil } => {
                 let at = r(src);
                 if self.ends.ends(self.pc, *src) {

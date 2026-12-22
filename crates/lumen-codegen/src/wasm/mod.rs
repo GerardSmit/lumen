@@ -108,6 +108,7 @@ fn compile(
                 fcopysign: true,
                 checked_i32: false,
                 checked_i64: false,
+                least_out_of_range: false,
                 js_to_i32: false,
             },
         );

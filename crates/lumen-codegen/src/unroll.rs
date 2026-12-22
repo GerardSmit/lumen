@@ -10,9 +10,11 @@
 //! The original loop becomes unreachable. Side exits (breaks, returns, deopt exits) stay in each
 //! copy with that copy's values. Later passes fold the now-constant induction values.
 
-use crate::cfg::{Cfg, Loop};
+use crate::cfg::{rare_in_loop, Cfg, Loop};
 use crate::eval;
 use crate::ir::*;
+use crate::version::repair;
+use lumen_common::fasthash::FastMap;
 use std::collections::HashMap;
 
 /// Iterations beyond which a loop is not unrolled.
@@ -21,6 +23,153 @@ pub const MAX_TRIPS: u64 = 8;
 pub const MAX_INSTS: usize = 600;
 /// Loops unrolled per function at most.
 const MAX_LOOPS: usize = 4;
+/// Instructions of all copies of the iterations of a loop put before it, at most.
+const MAX_PEELED: usize = 800;
+/// Instructions up to the tests that end such a loop, at most, jumps apart.
+const MAX_TO_END: usize = 48;
+
+/// Put as many iterations as a loop inside another one always runs ([`BlockData::trips`]) before it,
+/// without its rare blocks: those go on in the loop itself, which then rarely runs. What an
+/// iteration reads by the number of it is then read at a place that the loop around it knows.
+pub(crate) fn peel(func: &mut Function, cfg_slot: &mut Option<Cfg>) -> bool {
+    let mut peeled = 0;
+    while peeled < MAX_LOOPS {
+        func.resolve_aliases();
+        let cfg = cfg_slot.get_or_insert_with(|| Cfg::new(func));
+        let loops = cfg.natural_loops();
+        let found = loops.iter().find_map(|lp| {
+            let h = lp.header;
+            let trips = func.blocks[h.index()].trips as usize;
+            let nests = |outer: &Loop, inner: &Loop| outer.header != inner.header && outer.blocks.contains(&inner.header);
+            if trips == 0 || !loops.iter().any(|o| nests(o, lp)) || loops.iter().any(|i| nests(lp, i)) {
+                return None;
+            }
+            let rare = rare_in_loop(func, cfg, lp);
+            let hot: Vec<Block> = lp.blocks.iter().copied().filter(|b| !rare[b.index()]).collect();
+            let size: usize = hot.iter().map(|b| func.blocks[b.index()].insts.len()).sum();
+            let again = |b: &Block| func.terminator(*b).is_some_and(|t| func.inst(t).successors().iter().any(|c| c.block == h));
+            (!rare[h.index()] && size * trips <= MAX_PEELED && hot.iter().any(again)).then(|| (h, trips, lp.blocks.clone(), hot))
+        });
+        let Some((h, trips, blocks, hot)) = found else { break };
+        let end = way_to_end(func, h, &blocks, &hot);
+        let tests: Vec<Block> = end.iter().flatten().copied().filter(|&b| ends(func, &blocks, b)).collect();
+        for _ in 0..trips {
+            peel_one(func, cfg_slot, h, &blocks, &hot, &tests);
+        }
+        if let Some(end) = end {
+            peel_one(func, cfg_slot, h, &blocks, &end, &[]);
+        }
+        for b in blocks {
+            func.blocks[b.index()].cold = true;
+        }
+        func.blocks[h.index()].trips = 0;
+        peeled += 1;
+    }
+    peeled != 0
+}
+
+/// Whether `b` may end the loop of `blocks` other than on a rare way.
+fn ends(func: &Function, blocks: &[Block], b: Block) -> bool {
+    func.terminator(b).is_some_and(|t| func.inst(t).successors().iter().any(|c| !blocks.contains(&c.block) && !func.blocks[c.block.index()].cold))
+}
+
+/// The blocks from `h` up to the tests that end the loop, when an iteration comes to one whatever is
+/// decided before it.
+fn way_to_end(func: &Function, h: Block, blocks: &[Block], hot: &[Block]) -> Option<Vec<Block>> {
+    let mut way = vec![h];
+    let mut tests = false;
+    let mut size = 0;
+    let mut at = 0;
+    while at < way.len() {
+        let b = way[at];
+        at += 1;
+        size += func.blocks[b.index()].insts.len() - 1;
+        if size > MAX_TO_END {
+            return None;
+        }
+        let succs = func.inst(func.terminator(b)?).successors();
+        if ends(func, blocks, b) {
+            tests = true;
+            continue;
+        }
+        for c in succs.iter().filter(|c| hot.contains(&c.block)) {
+            if c.block == h {
+                return None;
+            }
+            if !way.contains(&c.block) {
+                way.push(c.block);
+            }
+        }
+    }
+    tests.then(|| hot.iter().copied().filter(|b| way.contains(b)).collect())
+}
+
+/// Enter the loop at `h` behind a copy of one iteration's `hot` blocks, in which the `tests` rarely end
+/// the loop.
+fn peel_one(func: &mut Function, cfg_slot: &mut Option<Cfg>, h: Block, blocks: &[Block], hot: &[Block], tests: &[Block]) {
+    let cfg = cfg_slot.take().unwrap_or_else(|| Cfg::new(func));
+    let n_old = func.values.len();
+    let (twins, vmap) = copy_blocks(func, hot, Some(h));
+    for b in tests {
+        let Some(t) = func.terminator(twins[b]) else { continue };
+        for slot in 0..func.inst(t).successors().len() {
+            let to = func.inst(t).successors()[slot].clone();
+            if blocks.contains(&to.block) || func.blocks[to.block.index()].cold || twins.values().any(|&t| t == to.block) {
+                continue;
+            }
+            let way = func.create_block();
+            func.blocks[way.index()].cold = true;
+            let jump = func.make_inst(InstData::Jump { dest: to });
+            func.blocks[way.index()].insts.push(jump);
+            func.layout.push(way);
+            *func.insts[t.index()].successor_mut(slot) = BlockCall { block: way, args: ValueList::new() };
+        }
+    }
+    for &p in cfg.preds[h.index()].iter().filter(|p| !blocks.contains(p)) {
+        let Some(t) = func.terminator(p) else { continue };
+        func.insts[t.index()].for_each_successor_mut(|c| {
+            if c.block == h {
+                c.block = twins[&h];
+            }
+        });
+    }
+    let at = func.layout.iter().position(|&b| b == h).unwrap_or(func.layout.len());
+    func.layout.splice(at..at, hot.iter().map(|b| twins[b]));
+    let updated = Cfg::new(func);
+    repair(func, &updated, blocks, &vmap, n_old);
+    *cfg_slot = Some(updated);
+}
+
+/// Copies of the `hot` blocks, which go on in each other where the originals do, but in `keep` itself,
+/// and the copy of each of their values. They are not in the layout.
+pub(crate) fn copy_blocks(func: &mut Function, hot: &[Block], keep: Option<Block>) -> (FastMap<Block, Block>, FastMap<Value, Value>) {
+    let twins: FastMap<Block, Block> = hot.iter().map(|&b| (b, func.create_block())).collect();
+    let mut vmap: FastMap<Value, Value> = FastMap::default();
+    for b in hot {
+        for p in func.blocks[b.index()].params.clone() {
+            let ty = func.value_type(p);
+            vmap.insert(p, func.append_block_param(twins[b], ty));
+        }
+    }
+    for b in hot {
+        for i in func.blocks[b.index()].insts.clone() {
+            let mut data = func.inst(i).clone();
+            data.map_args(|a| vmap.get(&a).copied().unwrap_or(a));
+            data.for_each_successor_mut(|c| {
+                if Some(c.block) != keep {
+                    c.block = twins.get(&c.block).copied().unwrap_or(c.block);
+                }
+            });
+            let copy = func.make_inst(data);
+            func.copy_inst_meta(i, copy);
+            func.blocks[twins[b].index()].insts.push(copy);
+            for k in 0..func.results(i).len() {
+                vmap.insert(func.results(i)[k], func.results(copy)[k]);
+            }
+        }
+    }
+    (twins, vmap)
+}
 
 /// Unroll every qualifying loop (innermost first, up to [`MAX_LOOPS`]). Returns whether the
 /// function changed. Run [`crate::opt::optimize`]'s folding passes afterwards.

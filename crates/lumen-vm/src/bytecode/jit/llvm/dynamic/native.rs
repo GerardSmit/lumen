@@ -5,7 +5,7 @@ use super::bits;
 use super::program::{Build, Refs};
 use super::twin::{Kind, Regs};
 use crate::aot_abi::{self, dynamic::{self as abi, Intrinsic, Rules}};
-use crate::bytecode::{jit::translate::math_inline, MathOp};
+use crate::bytecode::{jit::{emit, translate::math_inline}, MathOp};
 use crate::ir::{self, Const, Global, Op};
 use lumen_codegen::{BinaryOp as Bin, Block, ConvOp, FloatCC, FuncRef, FunctionBuilder, IntCC, MemKind, Signature, Type, UnaryOp, Value};
 use lumen_llvm::{Import, Unwind};
@@ -649,7 +649,13 @@ pub(super) fn floating(b: &mut FunctionBuilder<'_>, id: Intrinsic, values: &[Val
         _ => unreachable!("intrinsic without an inline numeric implementation"),
     };
     let x = values[0];
-    let apply = |b: &mut FunctionBuilder<'_>, x, y| math_inline(b, &op, x, y).expect("inline math operation");
+    let apply = |b: &mut FunctionBuilder<'_>, x, y| match op {
+        MathOp::WrapMul => {
+            let (x, y) = (emit::wrapping_i32(b, x), emit::wrapping_i32(b, y));
+            emit::wrapping_mul(b, x, y)
+        }
+        _ => math_inline(b, &op, x, y).expect("inline math operation"),
+    };
     if !matches!(id, I::Min | I::Max) { return apply(b, x, x); }
     // Preserve the first NaN payload by declining before any writes.
     // Order the reduction like the language, including both signs of zero.

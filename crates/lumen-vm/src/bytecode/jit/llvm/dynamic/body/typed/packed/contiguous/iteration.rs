@@ -182,7 +182,7 @@ impl Iteration {
                 }
                 Op::Increment { dst, src, by } => {
                     let x = p.number(src)?;
-                    Some((dst, p.result(Step::Math(BinaryOp::Fadd, x, Arg::Literal(f64::from(by))))))
+                    Some((dst, p.result(Step::Math(BinaryOp::Fadd, x, Arg::Literal(crate::ir::float_step(by))))))
                 }
                 Op::Library { dst, id: abi::Intrinsic::TypeName, ref args } if args.len() == 1 => {
                     p.number(args[0])?;

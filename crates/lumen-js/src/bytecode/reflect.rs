@@ -414,7 +414,6 @@ impl Interp {
         base: &crate::value::Props,
         name: Option<&str>,
     ) -> Option<(crate::value::Props, bool)> {
-        let own = own_props(self)?;
         let mut cache = self.legacy_fn_cache.borrow_mut();
         let key = Rc::as_ptr(func) as usize;
         if !cache.map.contains_key(&key) {
@@ -426,7 +425,7 @@ impl Interp {
                 cache.prune_at = cache.map.len() * 2;
             }
             let mut plain = base.clone();
-            for (key, property) in &own {
+            for (key, property) in &own_props(self)? {
                 *plain.get_mut(key)? = property.clone();
             }
             plain.share_entries();

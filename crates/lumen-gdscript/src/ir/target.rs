@@ -171,7 +171,7 @@ impl Target<Runtime> for Bytecode {
             .iter()
             .filter_map(|l| {
                 let reg = placed.registers.get(l.reg).copied().flatten().and_then(|r| u8::try_from(r).ok())?;
-                Some((reg, l.name.clone()))
+                Some((reg, Rc::from(&*l.name)))
             })
             .collect();
         GdProto {

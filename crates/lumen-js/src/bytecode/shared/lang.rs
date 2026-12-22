@@ -95,6 +95,34 @@ impl JsLang {
         self.0.try_ic_get(o, name, ic)
     }
 
+    /// The text of strings and numbers one after another when it is short.
+    fn join_short<'a>(&self, parts: impl Iterator<Item = &'a Value>) -> Option<crate::lstr::LStr> {
+        const MOST: usize = 256;
+        let mut out = [0u8; MOST];
+        let mut at = 0;
+        let mut put = |text: &[u8]| {
+            // (The second half of a pair joins the first in one character.)
+            if at != 0 && text.first() == Some(&0xED) {
+                return None;
+            }
+            out.get_mut(at..at + text.len())?.copy_from_slice(text);
+            at += text.len();
+            Some(())
+        };
+        for v in parts {
+            match v {
+                Value::Str(s) if s.len() <= MOST => put(s.as_str().as_bytes())?,
+                Value::Num(n) => match lumen_common::float::IntegerBuffer::default().exact(*n) {
+                    Some(text) => put(text.as_bytes())?,
+                    None => put(self.0.num_to_str(*n).as_bytes())?,
+                },
+                _ => return None,
+            }
+        }
+        // SAFETY: texts one after another are text.
+        Some(crate::lstr::LStr::from(unsafe { std::str::from_utf8_unchecked(&out[..at]) }))
+    }
+
     /// A field key is a name index of the frame's chunk, or the text itself in code that Lumen IR wrote.
     #[inline(always)]
     fn field_text<'a>(&self, key: &'a Value) -> &'a str {
@@ -184,6 +212,8 @@ fn other_truthy(v: &Value) -> Option<bool> {
 impl Lang for JsLang {
     type Value = Value;
     type Ic = IcState;
+    #[cfg(feature = "jit")]
+    type JitView = super::emit::layout::View;
     type ProtoData = Data;
 
     // `===`: undefined and null are units, booleans, numbers and objects compare by payload,
@@ -198,6 +228,8 @@ impl Lang for JsLang {
         sized: Some(lumen_vm::bytecode::jit::SizedEq {
             tags: 1 << 6,
             len: crate::lstr::LSTR_LEN_OFFSET as i32,
+            hash: Some((lumen_vm::string::HASH_OFFSET as i32, lumen_vm::string::HASH_MIN)),
+            hash_of: Some(lumen_vm::string::raw_hash),
             eq: Some(lumen_vm::string::raw_eq),
         }),
     });
@@ -220,7 +252,10 @@ impl Lang for JsLang {
             Truth::Len(crate::lstr::LSTR_LEN_OFFSET as i32),
             Truth::True,
             // The [[IsHTMLDDA]] objects are never `ic_plain`.
-            Truth::Flag((crate::value::GC_VALUE_OFFSET + std::mem::offset_of!(crate::value::Object, ic_plain)) as i32),
+            Truth::Flag(
+                (crate::value::GC_VALUE_OFFSET + std::mem::offset_of!(crate::value::Object, ic_plain)) as i32,
+                &super::HTML_DDA,
+            ),
         ],
         ieee: &[ArithOp::Add, ArithOp::Sub, ArithOp::Mul, ArithOp::Div],
         // Strings (`StrCore`) and objects (`Gc`) count in a saturating `u32` at the start of
@@ -236,7 +271,7 @@ impl Lang for JsLang {
         cell: Some(lumen_vm::bytecode::jit::CellSpec {
             tag: 8,
             offset: cell_offset,
-            packed: Some(PackFns::of::<crate::value::JsPack>()),
+            packed: Some(PackFns::direct::<crate::value::JsPack>()),
             kind: Some(cell_kind),
             kind_class: super::emit::layout::HEADERS,
             class: super::emit::layout::CELLS,
@@ -316,20 +351,15 @@ impl Lang for JsLang {
 
     #[cfg(feature = "jit")]
     fn jit_leaf_writes(insn: &Insn) -> Option<&'static [lumen_codegen::ir::AliasClass]> {
-        use super::emit::layout::{LOOP_WRITES, RECORD_WRITES};
-        use crate::ir::runtime::code;
-        match insn.opcode() {
-            code::NEW_RECORD => Some(RECORD_WRITES),
-            code::ITERATE => Some(LOOP_WRITES),
-            _ => None,
-        }
+        (ext::IR..ext::IR_END).contains(&insn.opcode()).then(|| crate::ir::runtime::leaf_writes(insn)).flatten()
     }
 
     #[cfg(feature = "jit")]
-    fn jit_record(p: &lumen_vm::bytecode::Proto<Self>, pc: usize, insn: &Insn) -> Option<lumen_vm::bytecode::jit::RecordMake<Self>> {
+    fn jit_record(
+        p: &lumen_vm::bytecode::Proto<Self>, _: usize, insn: &Insn, by: Option<&std::rc::Rc<dyn std::any::Any>>,
+    ) -> Option<lumen_vm::bytecode::jit::RecordMake<Self>> {
         if insn.opcode() == ext::NEW_PREP {
-            let made = p.jit.maker_at(pc + insn.len as usize - 1)?.downcast::<crate::bytecode::ctor_plan::Made>().ok()?;
-            return Some(made.record(insn, insn.aux2 as usize));
+            return Some(crate::bytecode::ctor_plan::Instances::of(by?)?.record(insn, insn.aux2 as usize));
         }
         ((ext::IR..ext::IR_END).contains(&insn.opcode())).then(|| crate::ir::runtime::jit_record(p, insn)).flatten()
     }
@@ -358,7 +388,7 @@ impl Lang for JsLang {
                     negate: insn.opcode() == ext::LOOSE_NE,
                     identity: BIT(3) | BIT(4) | BIT(7) | BIT(8),
                     alike: BIT(0) | BIT(2),
-                    loose: Some(super::html_dda_exists),
+                    loose: Some(&super::HTML_DDA),
                 }
             }
             op if (ext::BIT..ext::BIT_END).contains(&op) => {
@@ -434,7 +464,7 @@ impl Lang for JsLang {
     }
     #[inline(always)]
     fn next_value_fast(&mut self, iterator: &Value, position: &mut Value) -> Option<Option<Value>> {
-        crate::ir::runtime::next_fast(iterator, position)
+        crate::ir::runtime::next_fast(&self.0, iterator, position)
     }
     fn next_value(&mut self, th: &mut JsThread, at: usize) -> Result<Option<Value>, Value> {
         crate::ir::runtime::step(self, th, at)
@@ -477,9 +507,20 @@ impl Lang for JsLang {
             let kind = match m {
                 Mark::Inc => UpdKind::PreInc,
                 Mark::Dec => UpdKind::PreDec,
+                Mark::Same => UpdKind::PostInc,
             };
             let r = crate::bytecode::step_value(&mut self.0, kind, a, |_, _| Ok(()));
             return self.lift(r).map(|v| v.unwrap_or_default());
+        }
+        if op == ArithOp::Add {
+            let joined = match (&a, &b) {
+                (Value::Str(s), Value::Num(n)) => crate::lstr::LStr::concat_all(&[s, &self.0.number_text(*n)]),
+                (Value::Num(n), Value::Str(s)) => crate::lstr::LStr::concat_all(&[&self.0.number_text(*n), s]),
+                _ => None,
+            };
+            if let Some(s) = joined.filter(|s| s.len() <= crate::interpreter::MAX_STR_LEN) {
+                return Ok(Value::Str(s));
+            }
         }
         let r = self.0.binary(binary_name(op), a, b);
         self.lift(r)
@@ -549,12 +590,20 @@ impl Lang for JsLang {
         Ok(self.0.to_boolean(&v))
     }
 
+    #[inline]
+    fn len_fast(&mut self, v: &Value) -> Option<Value> {
+        self.0.plain_length(v.as_obj()?)
+    }
+
     fn len_slow(&mut self, _: &mut JsThread, v: Value) -> Result<Value, Value> {
         let r = self.0.get_member(&v, "length");
         self.lift(r)
     }
 
     fn concat(&mut self, th: &mut JsThread, first: usize, n: usize) -> Result<Value, Value> {
+        if let Some(s) = self.join_short((first..first + n).map(|k| th.slot(k))) {
+            return Ok(Value::Str(s));
+        }
         let mut parts = Vec::with_capacity(n);
         for k in 0..n {
             parts.push(match th.slot(first + k).clone() {
@@ -646,8 +695,22 @@ impl Lang for JsLang {
         }
     }
 
-    fn get_field_slow(&mut self, _: &mut JsThread, obj: Value, name: &Value, ic: &Cell<IcState>) -> Result<Value, Value> {
+    fn get_field_slow(&mut self, th: &mut JsThread, obj: Value, name: &Value, ic: &Cell<IcState>) -> Result<Value, Value> {
         let name = self.field_name(name);
+        let getter = obj.as_obj().and_then(|o| self.0.try_ic_getter(o, &name, ic));
+        if let Some(getter) = getter {
+            if let Some(c) = getter.as_obj().and_then(super::direct_closure) {
+                #[cfg(feature = "jit")]
+                th.note_callee(c);
+                return lumen_vm::bytecode::call1_on(self, th, obj, getter, std::iter::empty());
+            }
+            if let Some(f) = self.0.leaf_native(&getter) {
+                #[cfg(feature = "jit")]
+                th.note_native(self, &getter);
+                let r = self.0.call_native_fast(f, obj, &[]);
+                return self.lift(r);
+            }
+        }
         let r = self.0.get_prop_ic(&obj, &name, ic);
         self.lift(r)
     }
@@ -676,6 +739,18 @@ impl Lang for JsLang {
         let name = self.field_name(name);
         let r = self.0.set_prop_ic(&obj, &name, val, ic);
         self.lift(r)
+    }
+
+    fn define_field_slow(
+        &mut self,
+        _: &mut JsThread,
+        obj: Value,
+        name: &Value,
+        val: Value,
+        _: &Cell<IcState>,
+    ) -> Result<(), Value> {
+        let name = Value::from_string(self.field_name(name).to_string());
+        crate::ir::runtime::define(self, &obj, &name, val, true)
     }
 
     fn get_global_slow(&mut self, _: &mut JsThread, name: &Value, _: &Cell<IcState>) -> Result<Value, Value> {
@@ -793,8 +868,16 @@ impl Lang for JsLang {
             if let Some(c) = super::direct_closure(o) {
                 return Callee::Closure(c);
             }
+            if super::is_shell(o) {
+                return Callee::Shell;
+            }
         }
         Callee::Other
+    }
+
+    fn write_callee(&mut self, f: &Value) -> Result<(), Value> {
+        let r = super::ensure_written(&mut self.0, f);
+        self.lift(r)
     }
 
     fn call_other(&mut self, th: &mut JsThread, call: NativeCall) -> Result<CallOther, Value> {
@@ -806,6 +889,8 @@ impl Lang for JsLang {
         // thread, as a direct call would, instead of nesting a run of the VM under the native.
         if leaf.is_some_and(|f| f as usize == crate::builtins::function_proto::nf_function_call as crate::value::NativeFn as usize) {
             if let Value::Obj(target) = &this {
+                let r = super::ensure_written(&mut self.0, &this);
+                self.lift(r)?;
                 if super::direct_closure(target).is_some() {
                     let (first, n) = (call.first(), call.nargs);
                     let receiver = if n > 0 { th.slot(first).clone() } else { Value::Undefined };
@@ -974,7 +1059,41 @@ impl Lang for JsLang {
     const JIT_GLOBAL_SET: Option<lumen_vm::bytecode::jit::GlobalSetFn<Self>> = Some(super::emit::layout::global_set);
 
     #[cfg(feature = "jit")]
+    fn jit_view(&mut self) -> Self::JitView {
+        super::emit::layout::View::new(&self.0)
+    }
+
+    #[cfg(feature = "jit")]
+    fn jit_look(&mut self, view: &mut Self::JitView, p: &lumen_vm::bytecode::Proto<Self>, pc: usize, insn: &Insn, object: Option<u64>) -> Option<u64> {
+        if matches!(insn.op(), Some(lumen_vm::bytecode::Op::GetField | lumen_vm::bytecode::Op::SetField)) && !view.has_key(p, insn.k()) {
+            view.look_key(p, insn.k(), field_key(&mut self.0, p, insn.k()));
+        }
+        match insn.op() {
+            Some(lumen_vm::bytecode::Op::GetField) => {}
+            Some(lumen_vm::bytecode::Op::SetField) => {
+                view.look_shapes(site_ways(p.ic(insn.ic())));
+                return None;
+            }
+            _ => return view.look_name(&self.0, p, pc, insn),
+        }
+        view.look_kind(&self.0, p, (pc, insn.k()), site_ways(p.ic(insn.ic())));
+        view.look_field(object?, p, insn.k())
+    }
+
+    #[cfg(feature = "jit")]
+    fn jit_look_maker(&mut self, view: &mut Self::JitView, by: &std::rc::Rc<dyn std::any::Any>) {
+        view.look_maker(by);
+    }
+
+    #[cfg(feature = "jit")]
+    fn jit_looked(&mut self, view: &mut Self::JitView) {
+        view.looked();
+    }
+
+    #[cfg(feature = "jit")]
     const JIT_STEADY_FIELD: Option<lumen_vm::bytecode::jit::SteadyFieldFn<Self>> = Some(super::emit::layout::steady_field);
+    #[cfg(feature = "jit")]
+    const JIT_KIND_FIELD: Option<lumen_vm::bytecode::jit::KindFieldFn<Self>> = Some(super::emit::layout::kind_field);
 
     #[cfg(feature = "jit")]
     const JIT_FRAME: Option<lumen_vm::bytecode::jit::FrameLeaves> = Some(lumen_vm::bytecode::jit::FrameLeaves {
@@ -1016,6 +1135,8 @@ impl Lang for JsLang {
         let b = o.try_borrow().ok()?;
         let crate::value::Callable::Native(f) = &b.call else { return None };
         crate::builtins::collections::word_fn(*f)
+            .or_else(|| crate::builtins::string_words::word_fn(*f))
+            .or_else(|| crate::builtins::quick::word_fn(*f))
     }
 
     #[cfg(all(feature = "jit", feature = "embed"))]
@@ -1052,6 +1173,8 @@ impl Lang for JsLang {
     #[cfg(feature = "jit")]
     const JIT_EACH: Option<for<'f> fn(&mut lumen_codegen::FunctionBuilder<'f>, lumen_codegen::Value, lumen_codegen::Block) -> lumen_codegen::Value> =
         Some(super::emit::layout::length);
+    #[cfg(feature = "jit")]
+    const JIT_EACH_LIST: Option<lumen_vm::bytecode::jit::EachList> = Some(super::super::walk::LIST);
 
     #[inline]
     fn math_call(&self, f: &Value, _: &[Value]) -> Option<MathCall> {
@@ -1156,6 +1279,12 @@ impl Lang for JsLang {
         steps: super::emit::layout::plain_sequence,
         close: crate::ir::runtime::loop_close,
         closes: super::emit::layout::plain_close,
+        next: Some(crate::ir::runtime::next_leaf),
+        usual: super::emit::layout::usual_steps,
+        unpack: crate::ir::runtime::unpacks,
+        entry: Some(crate::builtins::collections::word_entry),
+        pairs: |at| crate::builtins::collections::LoopAt::of(at).is_some_and(|at| at.kind == 2),
+        pair: || std::rc::Rc::new(super::emit::records::List(2)),
     });
 
     #[cfg(feature = "jit")]
@@ -1177,7 +1306,8 @@ impl Lang for JsLang {
         append: Some(crate::builtins::collections::APPEND),
         get_key: Some(crate::builtins::collections::GET_KEY),
         set_key: Some(crate::builtins::collections::SET_KEY),
-        words: PackFns::of::<crate::value::JsPack>(),
+        text: Some(crate::builtins::string_words::CHARACTER),
+        words: PackFns::direct::<crate::value::JsPack>(),
         tags: 1 << 8,
     });
 
@@ -1199,7 +1329,11 @@ impl Lang for JsLang {
     #[cfg(feature = "jit")]
     fn jit_elem_class(&self, v: &Value) -> lumen_vm::bytecode::jit::ElemClass {
         use lumen_vm::bytecode::jit::ElemClass;
-        let Value::Obj(o) = v else { return ElemClass::Other };
+        let o = match v {
+            Value::Obj(o) => o,
+            Value::Str(_) => return ElemClass::Text,
+            _ => return ElemClass::Other,
+        };
         if o.borrow().ic_plain.get() {
             return ElemClass::Ordinary;
         }
@@ -1215,13 +1349,15 @@ impl Lang for JsLang {
     #[cfg(feature = "jit")]
     const JIT_FIELD: Option<IcFieldSpec<crate::bytecode::IcState>> = Some(IcFieldSpec {
         get: field_get,
-        words: PackFns::of::<crate::value::JsPack>(),
+        words: PackFns::direct::<crate::value::JsPack>(),
         tags: 1 << 8,
+        getter: Some(|fb, cells, obj, miss| super::emit::layout::getter_word(fb, obj, site_ways(cells), miss)),
         full: |cells| unsafe { crate::bytecode::PropCaches::full(&*cells) },
         calls: |cells| {
             let getter = |d: u8| d < 0x80 && d & crate::bytecode::IC_GETTER != 0;
             site_ways(cells).any(|c| getter(c.get().depth))
         },
+        key: Some(|view, p, k| unsafe { (*view.cast::<super::emit::layout::View>()).key(p, k) }),
         num: Some(lumen_vm::bytecode::jit::FieldNum {
             key: length_key,
             get: super::emit::layout::length,
@@ -1239,7 +1375,7 @@ impl Lang for JsLang {
 
     #[cfg(feature = "jit")]
     const JIT_SLOT_FIELD: Option<lumen_vm::bytecode::jit::SlotSpec<crate::bytecode::IcState>> = Some(lumen_vm::bytecode::jit::SlotSpec {
-        layout: lumen_vm::bytecode::jit::SlotLayout::Word(PackFns::of::<crate::value::JsPack>()),
+        layout: lumen_vm::bytecode::jit::SlotLayout::Word(PackFns::direct::<crate::value::JsPack>()),
         class: super::emit::layout::VALUE_CLASS,
         get: None,
         set: Some(field_slot),
@@ -1408,9 +1544,22 @@ fn field_get(
     Some(super::emit::layout::prop_word(fb, obj, &ic, miss))
 }
 
+/// What `IcFieldSpec::key` gives: the string of the name, one for each name.
+#[cfg(feature = "jit")]
+fn field_key(i: &mut Interp, p: &lumen_vm::bytecode::Proto<JsLang>, k: usize) -> Option<(u64, std::rc::Rc<dyn std::any::Any>)> {
+    let Value::Num(n) = p.consts.get(k)? else { return None };
+    let name = p.data.chunk().names.get(*n as usize)?;
+    if name.as_bytes().first().is_none_or(|b| b.is_ascii_digit() || *b == 0) {
+        return None;
+    }
+    let text = i.text_of(name);
+    let word = crate::value::PackedValue::bits_of(&Value::Str(text.clone()));
+    Some((word, std::rc::Rc::new(text)))
+}
+
 /// The ways of a site by its first one (`FieldSet`'s `cells`).
 #[cfg(feature = "jit")]
-fn site_ways<'a>(cells: *const Cell<crate::bytecode::IcState>) -> impl Iterator<Item = &'a Cell<crate::bytecode::IcState>> {
+pub(crate) fn site_ways<'a>(cells: *const Cell<crate::bytecode::IcState>) -> impl Iterator<Item = &'a Cell<crate::bytecode::IcState>> {
     // SAFETY: the shared JIT passes a site's first way.
     unsafe { crate::bytecode::PropCaches::ways(&*cells) }
 }
@@ -1443,12 +1592,13 @@ fn field_slot(
 #[cfg(feature = "jit")]
 fn field_create(
     fb: &mut lumen_codegen::FunctionBuilder<'_>,
+    view: *const u8,
     cells: *const Cell<crate::bytecode::IcState>,
     obj: lumen_codegen::Value,
     word: lumen_codegen::Value,
     miss: lumen_codegen::Block,
 ) -> bool {
-    let ways = super::emit::layout::create_ways(site_ways(cells));
+    let ways = super::emit::layout::create_ways(view, cells, site_ways(cells));
     if ways.is_empty() {
         return false;
     }

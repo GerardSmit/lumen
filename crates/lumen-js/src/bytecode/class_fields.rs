@@ -111,6 +111,9 @@ pub(crate) fn construct_class(
     let (Value::Obj(c), Value::Obj(nt)) = (callee, new_target) else {
         return None;
     };
+    if let Err(e) = super::shared::ensure_written(i, callee) {
+        return Some(Err(e));
+    }
     let (ic, derived) = class_ctor(i, callee, true)?;
     let proto = if derived {
         None
@@ -181,6 +184,9 @@ pub(crate) fn run_class_ctor_on(
     let Value::Obj(inst) = this else {
         return None;
     };
+    if let Err(e) = super::shared::ensure_written(i, ctor) {
+        return Some(Err(e));
+    }
     let (ic, derived) = class_ctor(i, ctor, true)?;
     // Taken before the fields run: a construct inside an initializer must not consume it.
     let nt = std::mem::take(&mut i.pending_new_target);

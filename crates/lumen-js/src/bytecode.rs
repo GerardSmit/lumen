@@ -548,6 +548,7 @@ pub fn run(
 /// a class constructor that Lumen IR wrote runs its body; anything else constructs normally.
 #[cfg(feature = "compiler")]
 pub(crate) fn construct_body(i: &mut Interp, ctor: &Value, inst: Gc, new_target: Value, args: &[Value]) -> Result<Value, Abrupt> {
+    shared::ensure_written(i, ctor)?;
     let callee = match ctor {
         Value::Obj(o) => match &o.borrow().call {
             crate::value::Callable::User(u) => match (u.func.code.get(), &u.body) {

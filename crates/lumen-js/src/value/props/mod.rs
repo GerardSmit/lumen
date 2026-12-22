@@ -2,7 +2,7 @@
 //! vector, shapes, packed and classic element storage) are `lumen_vm::table`'s; this module
 //! holds the JS semantics on top (attributes, accessors, array `length`, canonical-index keys).
 use crate::value::{PackedValue, Property, Value};
-use shapes::{SHAPE_EMPTY, SHAPE_ODD};
+use shapes::{SHAPE_EMPTY, SHAPE_ODD, SHAPE_VIEW};
 use std::rc::Rc;
 mod access;
 mod array_builder;
@@ -13,8 +13,10 @@ mod record;
 mod shapes;
 #[cfg(test)]
 mod tests;
+pub(crate) use access::Names;
 pub(in crate::value) use shapes::{Shape, ShapeTable, array_length_shape};
 pub(crate) use shapes::{bump_proto_epoch, fn_key, proto_epoch, shape_table_census};
+pub(crate) use shapes::{answers as view_answers, SHAPE_VIEW as VIEW_SHAPE};
 pub(crate) use shapes::{intern_key, key_value};
 #[cfg(feature = "jit")]
 pub(crate) use shapes::{jit_shared_shape, proto_epoch_addr, SHAPE_ODD as JIT_SHAPE_ODD};
@@ -507,6 +509,21 @@ impl Props {
         self.shape.set(self.shape.get() | SHAPE_ODD);
     }
 
+    /// The object is a typed array now.
+    #[inline]
+    pub(crate) fn mark_view(&self) {
+        if self.shape_rc.is_none() && self.named_len() == 0 {
+            self.shape.set(SHAPE_VIEW);
+        }
+    }
+
+    /// [`SHAPE_ODD`] if the next shape is to have it as well.
+    #[inline]
+    fn odd(&self) -> u32 {
+        let id = self.shape.get();
+        if id == SHAPE_VIEW { SHAPE_ODD } else { id & SHAPE_ODD }
+    }
+
     #[inline]
     fn note_entry(&self, prop: &Property) {
         if prop.accessor() || !prop.writable() {
@@ -517,7 +534,7 @@ impl Props {
     /// The shape id of a copy of this map, whose shape is `shape`.
     #[inline]
     fn id_for(&self, shape: &Option<Rc<Shape>>) -> std::cell::Cell<u32> {
-        std::cell::Cell::new(shape.as_ref().map_or(SHAPE_EMPTY, |s| s.id) | self.shape.get() & SHAPE_ODD)
+        std::cell::Cell::new(shape.as_ref().map_or(SHAPE_EMPTY, |s| s.id) | self.odd())
     }
 
     /// Whether this map's shape is a shared (transition-tree) shape: only such shapes may be
@@ -537,7 +554,7 @@ impl Props {
 
     /// Number of named (shape-keyed) entries: the length of the named prefix of `entries`.
     #[inline]
-    pub(super) fn named_len(&self) -> usize {
+    pub(in crate::value) fn named_len(&self) -> usize {
         self.shape_rc.as_ref().map_or(0, |s| s.len())
     }
 

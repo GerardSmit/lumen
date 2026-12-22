@@ -8,7 +8,7 @@ use super::{successors, Const, Flow, Function, Module, Op, Reg};
 /// Largest table, in words.
 const MAX_WORDS: usize = 4_000_000;
 
-pub(super) fn module(m: &mut Module) { m.functions.iter_mut().for_each(function); }
+pub(super) fn module(m: &mut Module) { m.functions.iter_mut().filter(|f| !f.traits.elsewhere).for_each(function); }
 
 fn has(row: &[u64], r: Reg) -> bool { row[r / 64] >> (r % 64) & 1 != 0 }
 

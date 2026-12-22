@@ -215,7 +215,7 @@ fn link(rt: &mut crate::runtime::Runtime, name: &str, units: &[Unit], first_glob
     let protos = encode::module(&mut module, &target::Bytecode::new(natives)).map_err(fail)?;
     let closure = |rt: &mut crate::runtime::Runtime, id: FuncId| -> C<Value> {
         let proto = protos.get(id).cloned().ok_or_else(|| fail("a function without bytecode".into()))?;
-        Ok(rt.new_closure(Closure { proto, upvals: Box::default() }))
+        Ok(rt.new_closure(Closure::new(proto, Box::default())))
     };
     for (slot, ty) in vars {
         rt.globals[slot as usize] = crate::compile::default_value(&ty);

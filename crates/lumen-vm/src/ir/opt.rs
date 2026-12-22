@@ -27,10 +27,10 @@ const MAX_ROUNDS: usize = 8;
 pub(super) fn module(m: &mut Module) {
     let types = infer::module(m);
     let base = m.rules;
-    for (f, types) in m.functions.iter_mut().zip(&types) {
+    lumen_os::parallel::each(m.functions.iter_mut().zip(&types), super::MUCH, |(f, _)| f.code.len(), |(f, types)| {
         forward(f, types, base);
         remove_dead(f, types, base);
-    }
+    });
 }
 
 /// Simplifies function `id` with what it tells about its own registers alone.
@@ -143,6 +143,9 @@ fn fold(op: &Op, rules: Rules, consts: &BTreeMap<Reg, Const>, ty: &dyn Fn(Reg) -
                 _ => return None,
             },
         },
+        Op::Increment { dst, src, by: 0 } if matches!(ty(*src), Type::Num | Type::Int | Type::Int32 | Type::Float32) => {
+            Op::Copy { dst: *dst, src: *src }
+        }
         Op::Invert { dst, src } => {
             let input = c(src)?;
             let value = match infer::invert_type(rules, infer::const_type(input)?)? {
@@ -353,7 +356,7 @@ fn pure(op: &Op, rules: Rules, types: &Types, pc: usize) -> bool {
     let ty = |r: &Reg| types.get(pc, *r);
     match op {
         Op::Const { .. } | Op::Copy { .. } | Op::Clear { .. } | Op::NewCell { .. } | Op::Closure { .. } | Op::GetCapture { .. }
-        | Op::ArgCount { .. } | Op::NewTarget { .. } | Op::RestList { .. } => true,
+        | Op::ArgCount { .. } | Op::NewTarget { .. } | Op::RestList { .. } | Op::Literal { .. } => true,
         Op::Varargs { results: Results::To { .. } } => true,
         Op::GetGlobal { optional, .. } => *optional,
         Op::New { kind, .. } | Op::NewSized { kind, .. } => matches!(*kind, abi::LIST | abi::TUPLE),

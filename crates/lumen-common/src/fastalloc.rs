@@ -540,8 +540,19 @@ const GUARD_DEAD: u8 = 2;
 /// load instead of a lazy-init / destructor-state check.
 struct Guard;
 
+/// See [`abandon`].
+static ENDING: AtomicBool = AtomicBool::new(false);
+
+/// The process is about to end: the blocks that threads keep go with it, not one by one before it.
+pub fn abandon() {
+    ENDING.store(true, Relaxed);
+}
+
 impl Drop for Guard {
     fn drop(&mut self) {
+        if ENDING.load(Relaxed) {
+            return;
+        }
         let _ = CACHE.try_with(|c| {
             c.guard.set(GUARD_DEAD);
             flush_pending(c);

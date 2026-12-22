@@ -664,13 +664,14 @@ pub(super) unsafe fn set_field<L: Lang>(
     b: usize,
     name: &L::Value,
     ic: &Cell<L::Ic>,
+    defines: bool,
     at: impl FnOnce() -> usize,
 ) -> Done<L::Value> {
     let (o, v) = (&*(*regs).add(b), &*(*regs).add(a));
     let fast = lang.set_field_fast(o, name, v, ic);
     done_or(th, regs, fast, at, |th| {
         let (o, v) = (o.clone(), v.clone());
-        lang.set_field_slow(th, o, name, v, ic)
+        if defines { lang.define_field_slow(th, o, name, v, ic) } else { lang.set_field_slow(th, o, name, v, ic) }
     })
 }
 
@@ -727,10 +728,7 @@ pub(super) unsafe fn new_closure<L: Lang>(
     }
     lang.new_closure_in(
         parent,
-        Closure {
-            proto: child.clone(),
-            upvals: ups.into_boxed_slice(),
-        },
+        Closure::new(child.clone(), ups.into_boxed_slice()),
     )
 }
 

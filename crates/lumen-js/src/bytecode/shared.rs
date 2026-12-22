@@ -128,6 +128,10 @@ pub(crate) struct State {
     pub(crate) callbacks: u32,
     #[cfg(feature = "compiler")]
     pub(crate) walks: super::walk::Walks,
+    /// Where native code leaves the elements of an array that a method will return (see
+    /// `walk::LIST`).
+    #[cfg(feature = "jit")]
+    pub(crate) room: Vec<u64>,
     /// The debugger attached to JS on the shared loop (`debugger;` stops in it).
     pub(crate) debug: lumen_vm::bytecode::debug::DebugSlot<JsLang>,
 }
@@ -316,10 +320,35 @@ pub(crate) fn body_of(o: &crate::value::Gc) -> Option<Rc<Closure<JsLang>>> {
     }
 }
 
+/// Whether `o` is a function that runs in a frame of its caller's thread once its code is written.
+#[inline]
+pub(crate) fn is_shell(o: &crate::value::Gc) -> bool {
+    use translate::{FN_DERIVED, FN_KNOWN, FN_SUSPENDS};
+    // SAFETY: a pure read.
+    let Ok(b) = (unsafe { o.try_borrow_unguarded() }) else { return false };
+    let crate::value::Callable::User(u) = &b.call else { return false };
+    u.body.as_ref().is_some_and(|b| b.proto.data.fn_flags.get() & (FN_KNOWN | FN_SUSPENDS | FN_DERIVED) == 0)
+}
+
+/// Write the code of the function `callee` if nothing called it before.
+#[inline]
+pub(crate) fn ensure_written(i: &mut Interp, callee: &Value) -> Result<(), Abrupt> {
+    let Value::Obj(o) = callee else { return Ok(()) };
+    let body = match o.try_borrow().as_deref().map(|o| &o.call) {
+        Ok(crate::value::Callable::User(u)) => match &u.body {
+            Some(body) if body.proto.data.unwritten() => body.clone(),
+            _ => return Ok(()),
+        },
+        _ => return Ok(()),
+    };
+    crate::ir::write(i, &body.proto)
+}
+
 /// Run the main function of a script or module that Lumen IR wrote, in the environment `env` with
 /// `this` as its receiver.
 #[inline(never)]
 pub(crate) fn run_main(i: &mut Interp, c: &Closure<JsLang>, env: &Env, this: Value) -> Result<Value, Abrupt> {
+    debug_assert!(!c.proto.shell);
     let chunk = c.proto.data.chunk();
     let mut slots = vec![Value::Undefined; chunk.n_slots];
     let saved_strict = std::mem::replace(&mut i.strict, c.proto.data.fn_flags.get() & translate::FN_STRICT != 0);
@@ -331,7 +360,7 @@ pub(crate) fn run_main(i: &mut Interp, c: &Closure<JsLang>, env: &Env, this: Val
 }
 
 pub(crate) use lang::strict_equals;
-pub(crate) use translate::{ext as extension, Data, IrFunction, Mark, OwnKey, Template, FN_ARROW, FN_DERIVED, FN_PLAIN, FN_PRIMED, FN_STRICT, FN_SUSPENDS};
+pub(crate) use translate::{ext as extension, Data, IrFunction, Literal, Mark, OwnKey, Spelled, Template, FN_ARROW, FN_DERIVED, FN_PLAIN, FN_PRIMED, FN_STRICT, FN_SUSPENDS};
 
 impl State {
     /// The environment of the innermost frame.
@@ -390,18 +419,13 @@ pub(crate) fn direct_closure(o: &crate::value::Gc) -> Option<&Closure<JsLang>> {
     Some(unsafe { &*c })
 }
 
+/// On once an [[IsHTMLDDA]] object exists, which is false and equals `null` and `undefined`
+/// loosely, as no other object is.
+#[cfg(feature = "jit")]
+pub(crate) static HTML_DDA: lumen_vm::bytecode::jit::Switch = lumen_vm::bytecode::jit::Switch::new();
+
 /// Some thread has more than one realm (see [`NO_DIRECT`]): the closures cached in function
 /// objects are not trusted.
-/// Whether an [[IsHTMLDDA]] object exists, which equals `null` and `undefined` loosely. Native
-/// code asks ([`html_dda_exists`]) before it calls another value unequal to them.
-pub(crate) static HTML_DDA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// Whether [`HTML_DDA`] is set, for native code.
-#[cfg(feature = "jit")]
-pub(crate) unsafe extern "C" fn html_dda_exists() -> u32 {
-    HTML_DDA.load(std::sync::atomic::Ordering::Relaxed) as u32
-}
-
 static ANY_NO_DIRECT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// [`direct_closure`] without the cache; caches a closure that stays valid for the function
@@ -414,7 +438,7 @@ fn resolve_direct_slow(u: &crate::value::UserCallable) -> Option<*const Closure<
     }
     if let Some(body) = &u.body {
         let flags = body.proto.data.fn_flags.get();
-        if flags & (translate::FN_SUSPENDS | translate::FN_DERIVED) != 0 || u.env.try_borrow().map_or(true, |e| e.under_with()) {
+        if flags & translate::FN_KNOWN == 0 || flags & (translate::FN_SUSPENDS | translate::FN_DERIVED) != 0 || u.env.try_borrow().map_or(true, |e| e.under_with()) {
             return None;
         }
         let c = Rc::as_ptr(body);
@@ -723,6 +747,7 @@ fn leave_state(i: &mut Interp, b: u8, nt: Option<Value>) {
 /// `new.target` the callee), when `callee` is entered directly as a constructor.
 pub(crate) fn direct_instance(i: &mut Interp, callee: &Value) -> Result<Option<crate::value::Gc>, Abrupt> {
     let Value::Obj(o) = callee else { return Ok(None) };
+    ensure_written(i, callee)?;
     if direct_closure(o).is_none() || !super::is_inline_ctor(i, callee) {
         return Ok(None);
     }

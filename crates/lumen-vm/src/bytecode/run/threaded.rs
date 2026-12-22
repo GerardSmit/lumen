@@ -17,7 +17,7 @@ use super::super::insn::{a_of, b_of, c_of, d_of, e_of, op_of, Insn};
 #[cfg(feature = "jit")]
 use super::super::jit::Outcome;
 #[cfg(feature = "jit")]
-use super::super::jit::profile::{note_access, note_elem, note_kind, note_plain, note_view, note_way};
+use super::super::jit::profile::{note_access, note_elem, note_kind, note_plain, note_step, note_view, note_way};
 use super::super::lang::Callee;
 use super::super::op::{ArithOp, CmpOp, Op, CMP_NEGATE, EXT_BASE, NIL_NULL};
 use super::super::thread::Thread;
@@ -636,6 +636,10 @@ ops! {
     iter_next(ip, regs, consts, st, w) {
         let b = b_of(w);
         let Some(step) = (*(*st).lang).next_value_fast(&*regs.add(b), &mut *regs.add(b + 1)) else { return ip };
+        #[cfg(feature = "jit")]
+        if let Some(s) = (*st).sample(ip.add(1)) {
+            note_step::<L>(s, &*regs.add(b + 1));
+        }
         let has = step.is_some();
         step::put::<L>(regs.add(a_of(w)), step.unwrap_or_default());
         step::put::<L>(regs.add(c_of(w)), L::from_bool(has));
@@ -648,7 +652,11 @@ ops! {
             return ip;
         }
         let nargs = b - 1;
-        let Callee::Closure(c) = L::callee(&*slot) else { return call_native(ip, regs, consts, st) };
+        let c = match L::callee(&*slot) {
+            Callee::Closure(c) => c,
+            Callee::Shell => return ip,
+            _ => return call_native(ip, regs, consts, st),
+        };
         let (c, caller) = (c as *const Closure<L>, &*s.proto);
         let pc = ip.add(1).offset_from(caller.code.as_ptr()) as usize;
         #[cfg(feature = "jit")]

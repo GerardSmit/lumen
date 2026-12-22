@@ -95,6 +95,8 @@ pub struct Amode {
 pub enum RegImm {
     Reg(VReg),
     Imm(i32),
+    /// One of 64 bits, from the constant pool.
+    Wide(u64),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -270,6 +272,37 @@ pub enum MInst {
         a: VReg,
         b: VReg,
     },
+    /// Compare the low byte of `a`.
+    CmpByte {
+        a: VReg,
+        imm: u8,
+    },
+    /// Compare what `bytes` bytes of memory hold with `b`. A register `b` takes an address without
+    /// an index.
+    CmpMem {
+        bytes: u8,
+        addr: Amode,
+        b: RegImm,
+    },
+    /// ZF = `a & imm` is 0.
+    TestImm {
+        size: Size,
+        a: VReg,
+        imm: i32,
+    },
+    /// ZF = `bytes` bytes of memory `& imm` are 0.
+    TestMem {
+        bytes: u8,
+        addr: Amode,
+        imm: i32,
+    },
+    /// `dst = dst op memory`, at an address without an index.
+    AluMem {
+        op: AluOp,
+        size: Size,
+        dst: VReg,
+        addr: Amode,
+    },
     /// CF = bit it mod width of ase (t).
     Bt {
         size: Size,
@@ -356,6 +389,11 @@ pub enum MInst {
         src: VReg,
         addr: Amode,
     },
+    StoreImm {
+        kind: StoreKind,
+        imm: i32,
+        addr: Amode,
+    },
     Lea {
         size: Size,
         dst: VReg,
@@ -403,6 +441,13 @@ pub enum MInst {
         dst: VReg,
         bits: u64,
     },
+    /// `dst = dst op memory`
+    XmmAluMem {
+        op: XmmOp,
+        double: bool,
+        dst: VReg,
+        addr: Amode,
+    },
     XmmSqrt {
         double: bool,
         dst: VReg,
@@ -434,6 +479,11 @@ pub enum MInst {
         a: VReg,
         b: VReg,
     },
+    UcomisMem {
+        double: bool,
+        a: VReg,
+        addr: Amode,
+    },
     /// `if cc { dst = src }` on float registers, via a branch.
     XmmCmov {
         cc: CC,
@@ -446,6 +496,12 @@ pub enum MInst {
         double: bool,
         dst: VReg,
         src: VReg,
+    },
+    CvtMemToFloat {
+        src_size: Size,
+        double: bool,
+        dst: VReg,
+        addr: Amode,
     },
     CvtFloatToInt {
         dst_size: Size,
@@ -563,18 +619,37 @@ impl MachInst for MInst {
                 out.push(Operand::mod_reg(*dst));
             }
             Cmp { a, b, .. } => {
-                out.push(Operand::use_reg(*a));
+                out.push(Operand::use_any(*a));
                 if let RegImm::Reg(s) = b {
                     out.push(Operand::use_any(*s));
                 }
             }
-            Test { a, b, .. }
-            | Bt {
-                base: a, bit: b, ..
-            } => {
+            CmpByte { a, .. } | TestImm { a, .. } => out.push(Operand::use_any(*a)),
+            CmpMem { addr, b, .. } => {
+                amode_uses(addr, out);
+                if let RegImm::Reg(s) = b {
+                    out.push(Operand::use_reg(*s));
+                }
+            }
+            TestMem { addr, .. } | StoreImm { addr, .. } => amode_uses(addr, out),
+            AluMem { dst, addr, .. } | XmmAluMem { dst, addr, .. } => {
+                amode_uses(addr, out);
+                out.push(Operand::mod_reg(*dst));
+            }
+            UcomisMem { a, addr, .. } => {
+                amode_uses(addr, out);
                 out.push(Operand::use_reg(*a));
+            }
+            Test { a, b, .. } => {
+                out.push(Operand::use_any(*a));
                 if a != b {
-                    out.push(Operand::use_reg(*b));
+                    out.push(Operand::use_any(*b));
+                }
+            }
+            Bt { base, bit, .. } => {
+                out.push(Operand::use_reg(*base));
+                if base != bit {
+                    out.push(Operand::use_reg(*bit));
                 }
             }
             Imul { dst, src, .. } => {
@@ -628,7 +703,7 @@ impl MachInst for MInst {
                 out.push(Operand::use_any(*src));
                 out.push(Operand::def_reg(*dst));
             }
-            Load { dst, addr, .. } => {
+            Load { dst, addr, .. } | CvtMemToFloat { dst, addr, .. } => {
                 amode_uses(addr, out);
                 out.push(Operand::def_reg(*dst));
             }

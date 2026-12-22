@@ -362,10 +362,11 @@ impl<'a> FunctionBuilder<'a> {
     }
 
     /// The current block heads a loop that runs few iterations per entry
-    /// ([`crate::ir::BlockData::few_trips`]).
-    pub fn mark_few_trips(&mut self) {
+    /// ([`crate::ir::BlockData::few_trips`]), always `trips` when that is not 0.
+    pub fn mark_few_trips(&mut self, trips: u8) {
         if let Some(b) = self.cur {
             self.func.blocks[b.index()].few_trips = true;
+            self.func.blocks[b.index()].trips = trips;
         }
     }
 
@@ -676,6 +677,12 @@ impl<'a> FunctionBuilder<'a> {
         if self.known(b) == Some(0) && matches!(op, BinaryOp::Iadd | BinaryOp::Isub | BinaryOp::Bor | BinaryOp::Bxor) {
             return a;
         }
+        let ty = self.func.value_type(a);
+        if let (Some(x), Some(y), true) = (self.known(a), self.known(b), ty.is_int()) {
+            if let Some(z) = crate::eval::binary(op, ty, x, y) {
+                return self.iconst(ty, if ty == Type::I32 { z as u32 as i32 as i64 } else { z as i64 });
+            }
+        }
         self.push1(InstData::Binary { op, args: [a, b] })
     }
     /// The bits of the constant `v` is, in a function built forward.
@@ -834,6 +841,9 @@ impl<'a> FunctionBuilder<'a> {
         self.push1(InstData::FloatCmp { cc, args: [a, b] })
     }
     pub fn select(&mut self, cond: Value, if_true: Value, if_false: Value) -> Value {
+        if let Some(k) = self.known(cond) {
+            return if k as u32 != 0 { if_true } else { if_false };
+        }
         self.push1(InstData::Select {
             cond,
             if_true,
@@ -1047,6 +1057,11 @@ impl<'a> FunctionBuilder<'a> {
         if let Some(k) = self.known(cond) {
             return if k as u32 != 0 { self.jump(then, then_args) } else { self.jump(else_, else_args) };
         }
+        self.brif_kept(cond, then, then_args, else_, else_args);
+    }
+    /// [`FunctionBuilder::brif`] on a [`FunctionBuilder::iconst_unique`] that gets its value once the
+    /// function is built.
+    pub fn brif_kept(&mut self, cond: Value, then: Block, then_args: &[Value], else_: Block, else_args: &[Value]) {
         let then = self.call(then, then_args);
         let else_ = self.call(else_, else_args);
         self.push(InstData::Brif { cond, then, else_ });

@@ -36,8 +36,9 @@
 //!
 //! Blocks that run in some iterations only, by a condition that varies, form regions: blocks that
 //! all run when one of them does. What is folded there is no reason to stay out of the fast copy.
-//! The dispatcher computes whether all of a region's conditions hold, in one flag, which the fast
-//! copy tests where it enters the region: it goes on in the original loop when they do not.
+//! The dispatcher finds whether all of a region's conditions hold, one after the other, and gives
+//! one flag, which the fast copy tests where it enters the region: it goes on in the original loop
+//! when they do not.
 //!
 //! A loop that may be left for good at the start of any iteration ([`BlockData::leaves`]) and has
 //! no cut block to go on from needs no original: when a check fails, the dispatcher goes to a copy
@@ -60,6 +61,14 @@
 //! such a branch does decide runs on every iteration or on none, so the dispatcher requires
 //! its folded conditions only when the branch goes its way. What a region's loads depend on besides
 //! are the conditions folded in it so far, and in those around it: they run under those.
+//!
+//! # Nests
+//!
+//! A loop with others inside comes before them when its fast copy never has to go on in the original
+//! from within one of those, but for loops of few iterations: what does not change in all of the nest is checked once then, and only
+//! what is left in the copy is looked at again for the loops inside. The other way around each loop
+//! would have both its versions, and the dispatcher between them, in both versions of the one around
+//! it. Those that cannot be done so come after the loops inside.
 //!
 //! ValueList of the original loop reaching code both copies now reach (the exits, and the blocks
 //! the cut edges enter) get block parameters merging the two definitions.
@@ -86,11 +95,30 @@ const LONGER: i64 = 4;
 /// Ways into a block whose parameters are looked at for a choice that does not change, at most.
 const MAX_WAYS: usize = 8;
 
+/// Instructions a loop may have for each one that the fast copy does without.
+const SIZE_PER_GAIN: usize = 20;
+
 /// Blocks between a branch and where its ways meet again that are looked at, at most.
 const MAX_BETWEEN: usize = 32;
 
 /// Version at most this many loops per function.
 const MAX_LOOPS: usize = 16;
+
+/// Copies stop once the function has grown to this many times its instructions (outside rarely
+/// executed blocks) before the first round, plus [`GROWTH_SLACK`]: a loop copied around copies of
+/// the loops inside it doubles them again, so nests grow with the power of their depth.
+const GROWTH: usize = 5;
+const GROWTH_SLACK: usize = 2000;
+
+/// The instructions of the blocks in the layout.
+pub(crate) fn live_insts(func: &Function) -> usize {
+    func.layout.iter().map(|b| func.blocks[b.index()].insts.len()).sum()
+}
+
+/// What [`version_loops_cached`] lets a function of `insts` instructions grow to.
+pub(crate) fn growth_limit(insts: usize) -> usize {
+    insts * GROWTH / 2 + GROWTH_SLACK
+}
 
 struct Plan {
     /// The fast copy's blocks (reachable once the folds apply, not cut), in loop order.
@@ -122,6 +150,25 @@ struct Plan {
     gate: Vec<Option<Block>>,
     /// Where the dispatcher goes when it does not let the fast copy run; none for the original loop.
     way_out: Option<WayOut>,
+}
+
+impl Plan {
+    /// Whether the fast copy goes on in the original from within a loop inside `lp` that may still have
+    /// much to do.
+    fn leaves_inner(&self, func: &Function, lp: &Loop, loops: &[Loop]) -> bool {
+        let mut within = vec![false; func.blocks.len()];
+        let long = |l: &&Loop| l.header != lp.header && !func.blocks[l.header.index()].few_trips && lp.blocks.contains(&l.header);
+        for l in loops.iter().filter(long) {
+            l.blocks.iter().for_each(|b| within[b.index()] = true);
+        }
+        let mut in_loop = vec![false; func.blocks.len()];
+        lp.blocks.iter().for_each(|b| in_loop[b.index()] = true);
+        self.order.iter().filter(|b| within[b.index()]).any(|&b| {
+            let t = func.terminator(b).expect("a loop block ends in a branch");
+            let kept = |s: usize| self.fold[b.index()].is_none_or(|f| f == s);
+            func.inst(t).successors().iter().enumerate().any(|(s, c)| kept(s) && in_loop[c.block.index()] && !self.fast[c.block.index()])
+        })
+    }
 }
 
 /// The blocks that leave a loop for good ([`BlockData::leaves`]), when they can run right before it
@@ -327,6 +374,8 @@ fn regions(
     let mut inside: Vec<Inner> = Vec::new();
     // The headers of the loops a block is in.
     let mut within: Vec<Vec<usize>> = vec![Vec::new(); n];
+    // The last one whose exits have the position.
+    let mut listed = vec![usize::MAX; n + 1];
     for x in 0..n {
         if starts[x].is_empty() {
             continue;
@@ -344,7 +393,7 @@ fn regions(
         for j in (0..n).rev().filter(|&j| has[j]) {
             within[j].push(x);
             for &(p, _) in out_of(j).iter().rev() {
-                if (p == n || !has[p]) && !exits.contains(&p) {
+                if (p == n || !has[p]) && std::mem::replace(&mut listed[p], x) != x {
                     exits.push(p);
                 }
             }
@@ -422,7 +471,7 @@ fn regions(
 
 /// Conditions that decide branches, with the successor slot they choose: 0 when not zero, 1 when
 /// zero.
-type Way = Vec<(Value, usize)>;
+pub(crate) type Way = Vec<(Value, usize)>;
 
 /// Whether some condition chooses differently in `a` and `b`.
 fn apart(a: &Way, b: &Way) -> bool {
@@ -455,7 +504,8 @@ fn learn(func: &Function, known: &dyn Fn(Value) -> bool, cond: Value, slot: usiz
 
 /// Version the innermost loops worth it; whether the function changed.
 pub fn version_loops(func: &mut Function) -> bool {
-    version_loops_cached(func, &mut None, &mut Vec::new())
+    let limit = growth_limit(live_insts(func));
+    version_loops_cached(func, &mut None, &mut Vec::new(), limit)
 }
 
 /// A fast copy and the way past it: from anywhere on the way into the loop at `header`, control
@@ -470,13 +520,15 @@ pub(crate) struct Fast {
 
 /// [`version_loops`] over `cfg_slot` when present (it must describe `func`); afterwards it
 /// describes `func` or is `None`. The copies made are added to `copies`; the loops `copies` were
-/// made of already are left alone.
-pub(crate) fn version_loops_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>, copies: &mut Vec<Fast>) -> bool {
+/// made of already are left alone. No copy takes the function past `limit` instructions.
+pub(crate) fn version_loops_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>, copies: &mut Vec<Fast>, limit: usize) -> bool {
     if func.layout.is_empty() {
         return false;
     }
     func.resolve_aliases();
     let mut done: Vec<bool> = Vec::new();
+    // By header: whether it was looked at before the loops inside.
+    let mut tried: Vec<bool> = Vec::new();
     let mut versioned = 0;
     while versioned < MAX_LOOPS {
         let cfg = cfg_slot.take().unwrap_or_else(|| Cfg::new(func));
@@ -490,9 +542,12 @@ pub(crate) fn version_loops_cached(func: &mut Function, cfg_slot: &mut Option<Cf
         for (k, lp) in loops.iter().enumerate() {
             header_of[lp.header.index()] = k as u32;
         }
+        tried.resize(func.blocks.len(), false);
+        let mut looked: Vec<Block> = Vec::new();
         // The loops of a round share no block, so what is planned for one stays right whatever is
         // done to the others.
         let mut plans: Vec<(&Loop, Plan)> = Vec::new();
+        let mut grown = live_insts(func);
         let places = std::cell::OnceCell::new();
         for lp in loops {
             let h = lp.header;
@@ -503,9 +558,15 @@ pub(crate) fn version_loops_cached(func: &mut Function, cfg_slot: &mut Option<Cf
             if h == entry || settled(h) {
                 continue;
             }
-            // Inner loops first: each one inside is versioned or left as it is.
-            if lp.blocks[1..].iter().any(|&b| header_of[b.index()] != u32::MAX && !settled(b)) {
+            let open = |b: Block| header_of[b.index()] != u32::MAX && b != entry && !settled(b);
+            let nest = lp.blocks[1..].iter().any(|&b| open(b));
+            // Those around it are looked at first, and for good after what is inside.
+            let first = |l: &Loop| l.header != h && open(l.header) && !tried[l.header.index()] && l.blocks.contains(&h);
+            if nest && tried[h.index()] || loops.iter().any(first) {
                 continue;
+            }
+            if nest {
+                looked.push(h);
             }
             let cold = rare_in_loop(func, &cfg, lp);
             let size: usize = lp
@@ -514,21 +575,32 @@ pub(crate) fn version_loops_cached(func: &mut Function, cfg_slot: &mut Option<Cf
                 .filter(|b| !cold[b.index()])
                 .map(|b| func.blocks[b.index()].insts.len())
                 .sum();
-            if size > MAX_LOOP_INSTS {
+            if size > MAX_LOOP_INSTS || grown + size > limit {
                 continue;
             }
-            let Some(plan) = plan(func, &cfg, lp, &cold, places.get_or_init(|| Places::of(func))) else {
+            let plan = plan(func, &cfg, lp, &cold, places.get_or_init(|| Places::of(func)));
+            if nest && plan.as_ref().is_none_or(|p| p.leaves_inner(func, lp, loops)) {
+                continue;
+            }
+            let Some(plan) = plan else {
                 if done.len() <= h.index() {
                     done.resize(h.index() + 1, false);
                 }
                 done[h.index()] = true;
                 continue;
             };
+            grown += size;
             plans.push((lp, plan));
+        }
+        for h in &looked {
+            tried[h.index()] = true;
         }
         if plans.is_empty() {
             *cfg_slot = Some(cfg);
-            break;
+            if looked.is_empty() {
+                break;
+            }
+            continue;
         }
         // The original loops take counts, which are values of the loops for the repair.
         let counts: Vec<Option<[Value; 2]>> = plans
@@ -543,13 +615,22 @@ pub(crate) fn version_loops_cached(func: &mut Function, cfg_slot: &mut Option<Cf
         todo.sort_by_key(|(lp, ..)| std::cmp::Reverse(cfg.rpo_index[lp.header.index()]));
         let mut vmap: FastMap<Value, Value> = FastMap::default();
         let mut region: Vec<Block> = Vec::new();
+        let mut inner: Vec<Block> = Vec::new();
         for (lp, plan, counts) in todo {
-            apply(func, &cfg, lp, &plan, counts, first_new, copies, &mut vmap);
+            let twin = apply(func, &cfg, lp, &plan, counts, first_new, copies, &mut vmap);
             region.extend(&lp.blocks);
             done.resize(func.blocks.len(), false);
-            done[lp.header.index()] = true;
+            for &b in lp.blocks.iter().filter(|b| header_of[b.index()] != u32::MAX) {
+                let before = std::mem::replace(&mut done[b.index()], true);
+                if b != lp.header && !before {
+                    inner.extend(twin.get(&b));
+                }
+            }
         }
         done[first_new..].fill(true);
+        for b in inner {
+            done[b.index()] = false;
+        }
         // The repair needs the new dominators. It changes only values and edge arguments, so that
         // graph is kept for the next round.
         let updated = Cfg::new(func);
@@ -1039,8 +1120,10 @@ fn plan_with(
                 }
             }
             idom.push(if d == usize::MAX { 0 } else { d });
-            // The branches that lead to `b` through each of its ways.
+            // The branches that lead to `b` through each of its ways, and which pairs of them are
+            // apart, once that is asked.
             let mut into: Vec<Way> = Vec::new();
+            let mut pairs: Option<Vec<u32>> = None;
             for &(p, s) in ways.iter().take(MAX_WAYS) {
                 let p = order[p];
                 let mut w = when[p.index()].clone();
@@ -1098,21 +1181,24 @@ fn plan_with(
                         continue;
                     }
                     // Different values, but which one it is does not change.
-                    let from: Vec<(Way, Value)> = ways
+                    let from: Vec<Value> = ways
                         .iter()
-                        .zip(&into)
-                        .map(|(&(pk, s), way)| {
+                        .map(|&(pk, s)| {
                             let t = func.terminator(order[pk]).expect("a predecessor ends in a branch");
                             let a = func.resolve(func.inst(t).successors()[s].args[k]);
-                            (way.clone(), rep.get(&a).copied().unwrap_or(a))
+                            rep.get(&a).copied().unwrap_or(a)
                         })
                         .collect();
-                    let chosen = from.iter().enumerate().all(|(x, (w, a))| {
-                        is_inv(&inv, *a) && from[..x].iter().all(|(v, b)| a == b || apart(w, v))
+                    if from.len() < 2 || !from.iter().all(|&a| is_inv(&inv, a)) {
+                        continue;
+                    }
+                    let pairs = pairs.get_or_insert_with(|| {
+                        let with = |x: usize| (0..x).filter(|&y| apart(&into[x], &into[y])).fold(0, |all, y| all | 1 << y);
+                        (0..into.len()).map(with).collect()
                     });
-                    if chosen && from.len() > 1 {
+                    if (0..from.len()).all(|x| (0..x).all(|y| from[x] == from[y] || pairs[x] >> y & 1 != 0)) {
                         inv[p.index()] = true;
-                        pick.insert(p, from);
+                        pick.insert(p, into.iter().cloned().zip(from).collect());
                     }
                 }
             }
@@ -1202,6 +1288,9 @@ fn plan_with(
                     }
                 }
             }
+        }
+        if changed {
+            continue;
         }
 
         let ends: Vec<usize> = latches.iter().map(|b| pos[b.index()]).collect();
@@ -1456,7 +1545,9 @@ fn plan_with(
             })
             .count();
         let pure = pure - consts;
-        if folds + loads == 0 || 2 * folds + loads + pure < 4 {
+        let gain = 2 * folds + loads + pure;
+        let size: usize = order.iter().map(|b| func.blocks[b.index()].insts.len()).sum();
+        if folds + loads == 0 || gain < 4 || gain * SIZE_PER_GAIN < size {
             return Ok(None);
         }
         let mut soft = vec![false; n];
@@ -1506,11 +1597,11 @@ fn is_flag(func: &Function, v: Value, deep: usize) -> bool {
 }
 
 /// Whether the first conditions of a way hold, by whether those before the last one of them do.
-type Taken = FastMap<(Option<Value>, Value, usize), Value>;
+pub(crate) type Taken = FastMap<(Option<Value>, Value, usize), Value>;
 
 /// Whether the conditions of `way`, which has some, all choose its way, computed at the end of `b`
 /// from what `at` gives for them. `made` has what was computed so far, in blocks that dominate `b`.
-fn taken(func: &mut Function, b: Block, way: &Way, made: &mut Taken, at: impl Fn(Value) -> Value) -> Value {
+pub(crate) fn taken(func: &mut Function, b: Block, way: &Way, made: &mut Taken, at: impl Fn(Value) -> Value) -> Value {
     let mut all: Option<Value> = None;
     for &(v, s) in way {
         let key = (all, v, s);
@@ -1534,6 +1625,111 @@ fn taken(func: &mut Function, b: Block, way: &Way, made: &mut Taken, at: impl Fn
         all = Some(on);
     }
     all.expect("a way has a condition")
+}
+
+/// Blocks of the dispatcher that run under the conditions of a region: each condition is a branch
+/// of its own, so that a loop around tells those that never change from the others. They end in a
+/// block that takes whether each condition held, and what the blocks computed: zero where they were
+/// not reached.
+struct Nest {
+    /// The region's last block with a condition that holds here, and the invariant branches taken.
+    key: (Option<Block>, Way),
+    base: Block,
+    /// Decides in `base` whether any of it runs, when something does.
+    reached: Option<Value>,
+    first: Block,
+    /// Whether each condition held when nothing ran.
+    outside: Option<Value>,
+    conditions: Vec<Block>,
+    /// Where a condition does not hold: how many did, and how much was computed by then.
+    exits: Vec<(Block, usize, usize)>,
+    /// ValueList of the loop, with those of this region for them.
+    defined: Vec<(Value, Value)>,
+    made: Taken,
+}
+
+impl Nest {
+    fn open(
+        func: &mut Function, cur: &mut Block, key: (Option<Block>, Way), oks: &FastMap<Block, Value>, made: &mut Taken, at: impl Fn(Value) -> Value,
+    ) -> Nest {
+        let base = *cur;
+        let outside = key.0.map(|d| oks[&d]);
+        let on = (!key.1.is_empty()).then(|| taken(func, base, &key.1, made, at));
+        let reached = match (outside, on) {
+            (Some(ok), Some(on)) => Some(put(func, base, InstData::Binary { op: BinaryOp::Band, args: [ok, on] })),
+            (ok, on) => ok.or(on),
+        };
+        let first = func.create_block();
+        *cur = first;
+        Nest { key, base, reached, first, outside, conditions: vec![], exits: vec![], defined: vec![], made: made.clone() }
+    }
+
+    fn defines(&self, v: Value) -> bool {
+        self.defined.iter().any(|d| d.1 == v)
+    }
+
+    /// Go on in a new block only when `cond` chooses `slot`, which is what `b` folds.
+    fn require(&mut self, func: &mut Function, cur: &mut Block, b: Block, cond: Value, slot: usize) -> Block {
+        let next = func.create_block();
+        let out = func.create_block();
+        func.blocks[out.index()].cold = true;
+        self.exits.push((out, self.conditions.len(), self.defined.len()));
+        self.conditions.push(b);
+        self.key.0 = Some(b);
+        let to = |block| BlockCall { block, args: ValueList::new() };
+        let (then, else_) = if slot == 0 { (to(next), to(out)) } else { (to(out), to(next)) };
+        let br = func.make_inst(InstData::Brif { cond, then, else_ });
+        func.blocks[cur.index()].insts.push(br);
+        *cur = next;
+        out
+    }
+
+    /// Go on in the block returned whatever was reached.
+    fn close(self, func: &mut Function, cur: Block, pmap: &mut FastMap<Value, Value>, oks: &mut FastMap<Block, Value>, made: &mut Taken) -> Block {
+        *made = self.made;
+        let merge = func.create_block();
+        let int = |func: &mut Function, imm| put(func, self.base, InstData::Iconst { ty: Type::I32, imm });
+        let (no, yes) = (int(func, 0), int(func, 1));
+        let zeros: Vec<Value> = self
+            .defined
+            .iter()
+            .map(|&(_, v)| {
+                let zero = zero_data(func.value_type(v));
+                put(func, self.base, zero)
+            })
+            .collect();
+        let n = self.conditions.len();
+        let given = |held: usize, computed: usize| -> Vec<Value> {
+            let flags = (0..n).map(|k| if k < held { yes } else { no });
+            flags.chain((0..zeros.len()).map(|k| if k < computed { self.defined[k].1 } else { zeros[k] })).collect()
+        };
+        let jump = |func: &mut Function, from: Block, args: Vec<Value>| {
+            let j = func.make_inst(InstData::Jump { dest: BlockCall { block: merge, args: args.into() } });
+            func.blocks[from.index()].insts.push(j);
+        };
+        jump(func, cur, given(n, zeros.len()));
+        for &(out, held, computed) in &self.exits {
+            jump(func, out, given(held, computed));
+        }
+        let first = BlockCall { block: self.first, args: ValueList::new() };
+        let enter = func.make_inst(match self.reached {
+            Some(cond) => {
+                let outside = std::iter::repeat_n(self.outside.unwrap_or(yes), n).chain(zeros.iter().copied()).collect();
+                InstData::Brif { cond, then: first, else_: BlockCall { block: merge, args: outside } }
+            }
+            None => InstData::Jump { dest: first },
+        });
+        func.blocks[self.base.index()].insts.push(enter);
+        for &b in &self.conditions {
+            oks.insert(b, func.append_block_param(merge, Type::I32));
+        }
+        for &(o, v) in &self.defined {
+            let ty = func.value_type(v);
+            let p = func.append_block_param(merge, ty);
+            pmap.insert(o, p);
+        }
+        merge
+    }
 }
 
 /// Blocks looked at for the calls of [`early_calls`], at most.
@@ -1596,12 +1792,12 @@ fn early_calls(func: &mut Function, b: Block, slot: usize, to: Block, from: impl
 
 /// Build the dispatcher and the fast copy of `lp` per `plan`, for `repair` to finish: `vmap` gets
 /// what stands for the loop's values in the copy. `counts`: the parameters the header of the original
-/// got for that. The blocks from `first_new` on are not in `cfg`.
+/// got for that. The blocks from `first_new` on are not in `cfg`. Gives the copy of each block.
 #[allow(clippy::too_many_arguments)]
 fn apply(
     func: &mut Function, cfg: &Cfg, lp: &Loop, plan: &Plan, counts: Option<[Value; 2]>, first_new: usize, copies: &mut Vec<Fast>,
     vmap: &mut FastMap<Value, Value>,
-) {
+) -> FastMap<Block, Block> {
     let h = lp.header;
     let news = first_new..func.blocks.len();
     let mut hp = func.blocks[h.index()].params.clone();
@@ -1625,6 +1821,8 @@ fn apply(
             let t = func.create_block();
             func.blocks[t.index()].cold = func.blocks[b.index()].cold;
             func.blocks[t.index()].leaves = func.blocks[b.index()].leaves;
+            func.blocks[t.index()].few_trips = func.blocks[b.index()].few_trips;
+            func.blocks[t.index()].trips = func.blocks[b.index()].trips;
             (b, t)
         })
         .collect();
@@ -1669,16 +1867,29 @@ fn apply(
     let mut chain = vec![ph];
     let mut past = vec![fail];
     let inst_block = inst_blocks(func);
-    // Whether the conditions of a region up to a block hold, and what is zero when some do not.
+    // Whether the conditions of a region up to a block hold, and what may be zero.
     let mut oks: FastMap<Block, Value> = FastMap::default();
     let mut unsure: Vec<bool> = vec![false; func.values.len()];
     let mut made: Taken = FastMap::default();
+    let mut nest: Option<Nest> = None;
     for &b in &plan.order {
-        let under = plan.under[b.index()].map(|d| oks[&d]);
         let insts = func.blocks[b.index()].insts.clone();
+        let copied = |i: &&Inst| plan.hoist[i.index()] || plan.replay[i.index()];
+        let kept = plan.fold[b.index()].or(plan.guard[b.index()]);
+        if kept.is_none() && !insts.iter().any(|i| copied(&i)) && !func.blocks[b.index()].params.iter().any(|p| plan.pick.contains_key(p)) {
+            continue;
+        }
+        let arm = &plan.when[b.index()];
+        let key = (plan.under[b.index()], arm.clone());
+        if nest.as_ref().is_some_and(|n| n.key != key) {
+            let done = nest.take().expect("a region that is open");
+            cur = done.close(func, cur, &mut pmap, &mut oks, &mut made);
+            chain.push(cur);
+        }
         for p in func.blocks[b.index()].params.clone() {
             let Some(from) = plan.pick.get(&p) else { continue };
             let mut chosen: Option<Value> = None;
+            let mut new = false;
             for (way, a) in from {
                 let a = get(&pmap, &plan.rep, *a);
                 chosen = Some(match chosen {
@@ -1686,20 +1897,25 @@ fn apply(
                     Some(other) if other == a => a,
                     Some(other) => {
                         let on = taken(func, cur, way, &mut made, |v| get(&pmap, &plan.rep, v));
+                        new = true;
                         put(func, cur, InstData::Select { cond: on, if_true: a, if_false: other })
                     }
                 });
             }
-            pmap.insert(p, chosen.expect("a parameter has a way in"));
+            let chosen = chosen.expect("a parameter has a way in");
+            pmap.insert(p, chosen);
             unsure[p.index()] = from.iter().any(|(_, a)| unsure[a.index()]);
+            if let Some(nest) = nest.as_mut().filter(|n| new || n.defines(chosen)) {
+                nest.defined.push((p, chosen));
+                unsure[p.index()] = true;
+            }
         }
         // A block some unfolded invariant branch decides has its loads run only when the
         // branch goes its way, and one in a region when what was folded there so far holds (they
         // may fault otherwise); what they define is zero if not.
-        let arm = &plan.when[b.index()];
         let mut guarded = false;
-        if !arm.is_empty() || under.is_some() {
-            for &i in insts.iter().filter(|i| plan.hoist[i.index()] || plan.replay[i.index()]) {
+        if !arm.is_empty() || key.0.is_some() {
+            for &i in insts.iter().filter(copied) {
                 let mut off = false;
                 func.inst(i).for_each_arg(|a| {
                     let a = func.resolve(a);
@@ -1714,74 +1930,47 @@ fn apply(
                 }
             }
         }
-        let before = cur;
-        let mut defined: Vec<Value> = Vec::new();
-        if guarded {
-            cur = func.create_block();
+        let soft = kept.is_some() && plan.soft[b.index()];
+        if (guarded || soft) && nest.is_none() {
+            let open = Nest::open(func, &mut cur, key, &oks, &mut made, |v| get(&pmap, &plan.rep, v));
             chain.push(cur);
+            nest = Some(open);
         }
-        for &i in &insts {
-            if !plan.hoist[i.index()] && !plan.replay[i.index()] {
-                continue;
-            }
+        for &i in insts.iter().filter(copied) {
             let mut data = func.inst(i).clone();
-            // What needs none of the arm's loads holds on both ways: it is not zero on the other.
-            let mut free = guarded && data.is_pure();
-            data.for_each_arg(|a| free &= !defined.contains(&func.resolve(a)));
             data.map_args(|a| get(&pmap, &plan.rep, func.resolve(a)));
+            // What needs nothing of a region holds outside of it as well: it is not zero there.
+            let within = nest.as_ref().is_some_and(|n| {
+                let mut of = match data {
+                    InstData::Load { .. } => !func.mem_flags(i).notrap || unsure[func.results(i)[0].index()],
+                    _ => !data.is_pure(),
+                };
+                data.for_each_arg(|a| of |= n.defines(a));
+                of
+            });
             let ni = func.make_inst(data);
             func.copy_inst_meta(i, ni);
-            let at = if free { before } else { cur };
+            let at = nest.as_ref().filter(|_| !within).map_or(cur, |n| n.base);
             func.blocks[at.index()].insts.push(ni);
             let (old, new) = (func.results(i).to_vec(), func.results(ni).to_vec());
             for (o, nw) in old.into_iter().zip(new) {
                 pmap.insert(o, nw);
-                if !free {
-                    defined.push(o);
+                if let Some(nest) = nest.as_mut().filter(|_| within) {
+                    nest.defined.push((o, nw));
                 }
             }
         }
-        if guarded {
-            let merge = func.create_block();
-            chain.push(merge);
-            let reached = match (under, arm.is_empty()) {
-                (Some(ok), true) => ok,
-                (None, _) => taken(func, before, arm, &mut made, |v| get(&pmap, &plan.rep, v)),
-                (Some(ok), false) => {
-                    let on = taken(func, before, arm, &mut made, |v| get(&pmap, &plan.rep, v));
-                    put(func, before, InstData::Binary { op: BinaryOp::Band, args: [ok, on] })
-                }
-            };
-            let zeros = defined
-                .iter()
-                .map(|&o| {
-                    let zero = zero_data(func.value_type(o));
-                    put(func, before, zero)
-                })
-                .collect();
-            let out: Vec<Value> = defined.iter().map(|o| pmap[o]).collect();
-            for &o in &defined {
-                let ty = func.value_type(o);
-                let p = func.append_block_param(merge, ty);
-                pmap.insert(o, p);
-            }
-            let br = func.make_inst(InstData::Brif {
-                cond: reached,
-                then: BlockCall { block: cur, args: ValueList::new() },
-                else_: BlockCall { block: merge, args: zeros },
-            });
-            func.blocks[before.index()].insts.push(br);
-            let j = func.make_inst(InstData::Jump { dest: BlockCall { block: merge, args: out.into() } });
-            func.blocks[cur.index()].insts.push(j);
-            cur = merge;
-        }
-        if let Some(slot) = plan.fold[b.index()].or(plan.guard[b.index()]) {
+        if let Some(slot) = kept {
             let cond = brif_cond(func, b);
             let mut c = get(&pmap, &plan.rep, cond);
             let mut slot = slot;
-            let when = &plan.when[b.index()];
-            let soft = plan.soft[b.index()];
-            if !when.is_empty() || under.is_some() || soft {
+            if let Some(nest) = nest.as_mut().filter(|_| soft) {
+                past.push(nest.require(func, &mut cur, b, c, slot));
+                chain.push(cur);
+                continue;
+            }
+            let (under, when) = (plan.under[b.index()].filter(|_| nest.is_none()), &plan.when[b.index()]);
+            if nest.is_none() && (!when.is_empty() || under.is_some()) {
                 // Required only when the fast copy reaches the block: `!reached | holds`.
                 let push = |func: &mut Function, data: InstData| {
                     let i = func.make_inst(data);
@@ -1800,15 +1989,8 @@ fn apply(
                     let away = is(func, on, 1);
                     ok = push(func, InstData::Binary { op: BinaryOp::Bor, args: [ok, away] });
                 }
-                if soft {
-                    if let Some(so_far) = under {
-                        ok = push(func, InstData::Binary { op: BinaryOp::Band, args: [ok, so_far] });
-                    }
-                    oks.insert(b, ok);
-                    continue;
-                }
-                if let Some(so_far) = under {
-                    let away = is(func, so_far, 1);
+                if let Some(d) = under {
+                    let away = is(func, oks[&d], 1);
                     ok = push(func, InstData::Binary { op: BinaryOp::Bor, args: [ok, away] });
                 }
                 c = ok;
@@ -1843,6 +2025,10 @@ fn apply(
             cur = next;
             chain.push(next);
         }
+    }
+    if let Some(open) = nest {
+        cur = open.close(func, cur, &mut pmap, &mut oks, &mut made);
+        chain.push(cur);
     }
     let longer = |func: &mut Function, last: Value, b: Block, most: i64| {
         let int = |func: &mut Function, imm: i64| put(func, b, InstData::Iconst { ty: Type::I32, imm });
@@ -2043,6 +2229,7 @@ fn apply(
     func.layout.splice(at..at, placed);
 
     vmap.extend(bound);
+    twin
 }
 
 /// Give every value defined in the copied `region` a definition wherever both copies now reach
@@ -2082,64 +2269,55 @@ pub(crate) fn repair(func: &mut Function, cfg: &Cfg, region: &[Block], vmap: &Fa
     broken.dedup();
     // What a use block reads instead of a value.
     let mut instead: Vec<(Block, Value, Value)> = Vec::new();
-    // By block, for the value at hand: the last one that saw it, and its parameter for the value.
-    let mut seen = vec![0u32; n];
-    let mut phi: Vec<Option<Value>> = vec![None; n];
+    // By block: the block where ways last met before it, and how many blocks after that one it is.
+    // Those that share the first are a tree, in which the ways to a block are those that dominate it.
+    let mut chain: Vec<(Block, u32)> = (0..n as u32).map(|b| (Block(b), 0)).collect();
+    for &b in &cfg.rpo {
+        if let [p] = cfg.preds[b.index()][..] {
+            let (top, k) = chain[p.index()];
+            chain[b.index()] = (top, k + 1);
+        }
+    }
+    // By block, for the value at hand: the last one that needs it there, and its parameter for it.
+    let mut phi = vec![(0u32, Value(0)); n];
     let mut work: Vec<Block> = Vec::new();
     let mut between: Vec<Block> = Vec::new();
     for (turn, uses) in (1u32..).zip(broken.chunk_by(|a, b| a.0 == b.0)) {
         let v = uses[0].0;
         let d = def_block(func, &inst_block, v).expect("a placed definition");
-        let twin = vmap.get(&v).copied().map(|t| func.resolve(t));
-        let d2 = twin.and_then(|t| match func.values[t.index()].def {
-            ValueDef::Param(b, _) => Some(b),
-            ValueDef::Result(i, _) => {
-                let b = inst_block.get(i.index()).copied().unwrap_or(Block(u32::MAX));
-                (b.0 != u32::MAX).then_some(b)
-            }
-            ValueDef::Alias(_) => None,
-        });
+        let twin = vmap.get(&v).map(|&t| func.resolve(t));
+        let twin = twin.and_then(|t| Some((def_block(func, &inst_block, t)?, t)));
         let ty = func.value_type(v);
-        // The blocks between the definitions and the uses: a parameter where two or more
-        // predecessors meet.
+        // The last definition in the first `k` blocks from `top` on the way to `b`.
+        let defs = [Some((d, v)), twin].map(|def| def.map(|(d, x)| (chain[d.index()], d, x)));
+        let made = |(top, k, b): (Block, u32, Block)| {
+            let on_way = |&&((t, at), d, _): &&((Block, u32), Block, Value)| t == top && at < k && cfg.dominates(d, b);
+            defs.iter().flatten().filter(on_way).max_by_key(|((_, at), ..)| *at).map(|&(.., x)| x)
+        };
+        let before = |b: Block| (chain[b.index()].0, chain[b.index()].1, b);
+        let after = |b: Block| (chain[b.index()].0, chain[b.index()].1 + 1, b);
+        // A parameter where ways meet between the definitions and the uses.
         between.clear();
-        work.extend(uses.iter().map(|u| u.1));
+        work.extend(uses.iter().map(|u| before(u.1)).filter(|&at| made(at).is_none()).map(|at| at.0));
         while let Some(b) = work.pop() {
-            if std::mem::replace(&mut seen[b.index()], turn) == turn || b == d || Some(b) == d2 {
+            let preds = &cfg.preds[b.index()];
+            if phi[b.index()].0 == turn || preds.is_empty() {
                 continue;
             }
-            let preds = &cfg.preds[b.index()];
-            if preds.len() > 1 {
-                phi[b.index()] = Some(func.append_block_param(b, ty));
-                between.push(b);
-            }
-            work.extend_from_slice(preds);
+            phi[b.index()] = (turn, func.append_block_param(b, ty));
+            between.push(b);
+            work.extend(preds.iter().map(|&p| after(p)).filter(|&at| made(at).is_none()).map(|at| at.0));
         }
         let mut undef: Option<Value> = None;
-        let at_end = |func: &mut Function, b: Block, undef: &mut Option<Value>| -> Value {
-            let mut x = b;
-            loop {
-                if x == d {
-                    return v;
-                }
-                if Some(x) == d2 {
-                    return twin.expect("a copy where it is defined");
-                }
-                if let Some(p) = phi[x.index()] {
-                    return p;
-                }
-                match cfg.preds[x.index()].first() {
-                    Some(&p) => x = p,
-                    None => {
-                        debug_assert!(false, "{v} has no definition reaching {b}");
-                        return *undef.get_or_insert_with(|| zero_of(func, ty));
-                    }
-                }
-            }
+        let mut at = |func: &mut Function, at: (Block, u32, Block)| -> Value {
+            made(at).or_else(|| (phi[at.0.index()].0 == turn).then(|| phi[at.0.index()].1)).unwrap_or_else(|| {
+                debug_assert!(false, "{v} has no definition reaching {}", at.0);
+                *undef.get_or_insert_with(|| zero_of(func, ty))
+            })
         };
         for &b in &between {
             for &p in &cfg.preds[b.index()] {
-                let a = at_end(func, p, &mut undef);
+                let a = at(func, after(p));
                 let t = func.terminator(p).expect("a predecessor ends in a branch");
                 func.insts[t.index()].for_each_successor_mut(|c| {
                     if c.block == b {
@@ -2149,14 +2327,8 @@ pub(crate) fn repair(func: &mut Function, cfg: &Cfg, region: &[Block], vmap: &Fa
             }
         }
         for &(_, u) in uses {
-            let r = match phi[u.index()] {
-                Some(p) => p,
-                None => at_end(func, cfg.preds[u.index()][0], &mut undef),
-            };
+            let r = at(func, before(u));
             instead.push((u, v, r));
-        }
-        for b in &between {
-            phi[b.index()] = None;
         }
         if let Some(z) = undef {
             let e = func.entry();

@@ -153,6 +153,8 @@ impl Lang for Runtime {
     type Value = Value;
     type Ic = Ic;
     type ProtoData = PasProto;
+    #[cfg(feature = "jit")]
+    type JitView = ();
 
     const HAS_INT: bool = true;
     const TYPED_ARITH: bool = true;

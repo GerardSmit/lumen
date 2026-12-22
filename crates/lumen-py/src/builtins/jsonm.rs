@@ -33,8 +33,8 @@ pub mod _json {
         core::Options {
             strict,
             constants: true,
-            jsonc: false,
             spelling: Spelling::CodePoints,
+            ..core::Options::JSON
         }
     }
 

@@ -25,10 +25,12 @@ pub use strcore::{
     views_can_compact, ViewRegistry,
 };
 pub use strcore::{
-    raw_eq, StrCore, ASCII_HINT, CAP_MASK, CAP_OFFSET, CONS,
-    CONS_LAYER_BITS, CONS_MIN, DATA_OFFSET, LEN_OFFSET, ROOT, STRONG_OFFSET, STRONG_STICKY, VIEW,
+    raw_eq, raw_hash, StrCore, ASCII_HINT, CAP_MASK, CAP_OFFSET, CONS,
+    CONS_LAYER_BITS, CONS_MIN, DATA_OFFSET, HASH_MIN, HASH_OFFSET, LEN_OFFSET, ROOT, STRONG_OFFSET, STRONG_STICKY, VIEW,
     VIEW_MIN, VIEW_OFF_OFFSET, VIEW_ROOT_OFFSET,
 };
+#[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
+pub use strcore::CONS_FLAT_OFFSET;
 #[cfg(feature = "hosted")]
 pub use utf8::{concat, needs_join_fixup, plain_utf8, Utf8Str};
 

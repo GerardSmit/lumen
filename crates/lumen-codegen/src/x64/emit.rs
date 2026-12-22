@@ -98,8 +98,8 @@ pub struct Emitter<'a> {
     traps: Option<&'a TrapConfig>,
     pub a: Asm,
     blocks: Vec<Label>,
-    /// Where a branch to each block really goes: through blocks that hold nothing but a jump
-    /// without arguments (split critical edges, emptied blocks) to the first that does more.
+    /// Where a branch to each block really goes: through blocks that move nothing and end in a jump
+    /// (split critical edges, emptied blocks) to the first that does more.
     fwd: Vec<usize>,
     /// The block emitted after the current one (fallthrough target).
     next: usize,
@@ -108,9 +108,16 @@ pub struct Emitter<'a> {
     tables: Vec<(Label, Vec<usize>)>,
     pub relocs: Vec<Reloc>,
     pub symbol_loads: Vec<Reloc>,
+    operands: Vec<Operand>,
     /// Scratch registers assigned to spilled operands of the current instruction.
     map: Vec<(VReg, PReg)>,
     post: Vec<(PReg, Loc)>,
+    /// Spill slots it writes itself.
+    gone: Vec<u32>,
+    /// The spill slot whose value each scratch register has as well (two for integers, two for floats).
+    held: [Option<u32>; 4],
+    /// The block left through an earlier branch than its last.
+    split: bool,
     alignment: usize,
     cfi: crate::unwind::Cfi,
     prologue_len: usize,
@@ -118,6 +125,20 @@ pub struct Emitter<'a> {
 
 fn is_reg(l: Loc) -> bool {
     matches!(l, Loc::Reg(_))
+}
+
+/// Whether the code for `inst` writes no other scratch register than those its operands are given,
+/// and reads its operands before it writes any.
+fn keeps_scratch(inst: &MInst) -> bool {
+    use MInst::*;
+    match inst {
+        Setcc { cc, .. } | Cmov { cc, .. } => !matches!(cc, CC::FEq | CC::FNe),
+        Mov { .. } | MovImm { .. } | Alu { .. } | Cmp { .. } | CmpByte { .. } | CmpMem { .. } | Test { .. } | TestImm { .. } | TestMem { .. } | AluMem { .. } | Bt { .. } | Imul { .. } | Imul3 { .. } | Neg { .. }
+        | Not { .. } | ShiftImm { .. } | ShiftX { .. } | MovX { .. } | Load { .. } | Store { .. } | StoreImm { .. } | Lea { .. } | XmmMov { .. }
+        | XmmConst { .. } | XmmAlu { .. } | XmmAluMem { .. } | Ucomis { .. } | UcomisMem { .. } | CvtIntToFloat { .. } | CvtMemToFloat { .. } | CvtFloatToInt { .. } | GprToXmm { .. }
+        | XmmToGpr { .. } | Jcc { .. } => true,
+        _ => false,
+    }
 }
 
 impl<'a> Emitter<'a> {
@@ -131,14 +152,14 @@ impl<'a> Emitter<'a> {
     ) -> Emitter<'a> {
         let mut a = Asm::new(short);
         let blocks = (0..code.blocks.len()).map(|_| a.new_label()).collect();
+        let still = |from: VReg, to: VReg| matches!(alloc.loc(to), l if l == Loc::None || l == alloc.loc(from));
         let hop = |b: usize| {
             let vb = &code.blocks[b];
-            match &code.insts[vb.start..vb.end] {
-                [MInst::Jmp { target, args }] if args.is_empty() && vb.params.is_empty() => {
-                    Some(*target)
-                }
-                _ => None,
-            }
+            let (last, before) = code.insts[vb.start..vb.end].split_last()?;
+            let MInst::Jmp { target, args } = last else { return None };
+            let empty = before.iter().all(|i| i.as_move().is_some_and(|(to, from)| still(from, to)))
+                && args.iter().zip(&code.blocks[*target].params).all(|(&a, &p)| still(a, p));
+            empty.then_some(*target)
         };
         let fwd = (0..code.blocks.len())
             .map(|b| {
@@ -172,8 +193,12 @@ impl<'a> Emitter<'a> {
             tables: Vec::new(),
             relocs: Vec::new(),
             symbol_loads: Vec::new(),
+            operands: Vec::new(),
             map: Vec::new(),
             post: Vec::new(),
+            gone: Vec::new(),
+            held: [None; 4],
+            split: false,
             alignment: 1,
             cfi: Default::default(),
             prologue_len: 0,
@@ -272,44 +297,100 @@ impl<'a> Emitter<'a> {
 
     // ----- operands -----
 
-    /// Assign scratch registers to spilled register operands and reload the ones read.
+    /// Assign scratch registers to spilled register operands and reload the ones read, but for what
+    /// a scratch register still holds.
     fn prep(&mut self, inst: &MInst) {
         self.map.clear();
         self.post.clear();
-        let mut ops = Vec::new();
+        let mut ops = std::mem::take(&mut self.operands);
+        ops.clear();
+        self.gone.clear();
+        let plain = keeps_scratch(inst);
+        if !plain {
+            self.held = [None; 4];
+        }
         inst.operands(&mut ops);
-        let mut used = [0usize; 2];
+        // By scratch register, whether something of this instruction is in it.
+        let mut used = [false; 4];
+        let first = |class: RegClass| 2 * (class == RegClass::Float) as usize;
+        // What is there already comes first, then what has to be read, then results. Operands that can
+        // be in memory only take what is there and not needed for others.
+        for turn in 0..4 {
+            for o in &ops {
+                let mine = match (o.constraint, o.kind) {
+                    (Constraint::Reg, OperandKind::Def) => turn == 3,
+                    (Constraint::Reg, _) => turn < 2,
+                    (Constraint::RegOrStack, OperandKind::Use) => turn == 2 && plain,
+                    _ => false,
+                };
+                let l = self.loc(o.vreg);
+                if !mine || is_reg(l) || self.map.iter().any(|m| m.0 == o.vreg) {
+                    continue;
+                }
+                let class = self.code.class(o.vreg);
+                let at = first(class);
+                let here = match l {
+                    Loc::Stack(s) => (at..at + 2).find(|&k| self.held[k] == Some(s) && !used[k]),
+                    _ => None,
+                };
+                let free = || {
+                    let mut free = (at..at + 2).filter(|&k| !used[k]);
+                    let k = free.next()?;
+                    Some(if self.held[k].is_some() { free.next().filter(|&k| self.held[k].is_none()).unwrap_or(k) } else { k })
+                };
+                let k = match turn {
+                    0 | 2 => here,
+                    1 => free(),
+                    // Results are written after everything is read, so one may share a register.
+                    _ => free().or(Some(at)),
+                };
+                let Some(k) = k else { continue };
+                used[k] = true;
+                let r = self.scratch(class, k - at);
+                self.map.push((o.vreg, r));
+                if turn == 1 {
+                    self.move_loc(l, Loc::Reg(r), class);
+                }
+                self.held[k] = match (o.kind, l) {
+                    (OperandKind::Use, Loc::Stack(s)) => Some(s),
+                    _ => None,
+                };
+                if o.kind != OperandKind::Use && l != Loc::None {
+                    self.post.push((r, l));
+                }
+            }
+        }
         for o in &ops {
-            if o.constraint != Constraint::Reg || self.map.iter().any(|m| m.0 == o.vreg) {
-                continue;
+            if let (true, Loc::Stack(s)) = (o.kind != OperandKind::Use, self.loc(o.vreg)) {
+                self.gone.push(s);
             }
-            let l = self.loc(o.vreg);
-            if is_reg(l) {
-                continue;
+        }
+        self.operands = ops;
+    }
+
+    fn finish_inst(&mut self, inst: &MInst) {
+        for k in 0..self.gone.len() {
+            let s = self.gone[k];
+            for h in &mut self.held {
+                *h = h.filter(|&h| h != s);
             }
-            let class = self.code.class(o.vreg);
-            let ci = (class == RegClass::Float) as usize;
-            // Defs are written after every use is read, so a def may share a use's scratch.
-            let r = if used[ci] == 2 && o.kind == OperandKind::Def {
-                self.scratch(class, 0)
-            } else {
-                used[ci] += 1;
-                self.scratch(class, used[ci] - 1)
-            };
-            self.map.push((o.vreg, r));
-            if o.kind != OperandKind::Def {
-                self.move_loc(l, Loc::Reg(r), class);
+        }
+        for k in 0..self.post.len() {
+            let (r, l) = self.post[k];
+            self.move_loc(Loc::Reg(r), l, r.class);
+            let k = (0..4).find(|&k| self.scratch(if k < 2 { RegClass::Int } else { RegClass::Float }, k % 2) == r);
+            if let (Some(k), Loc::Stack(s)) = (k, l) {
+                self.held[k] = Some(s);
             }
-            if o.kind != OperandKind::Use && l != Loc::None {
-                self.post.push((r, l));
-            }
+        }
+        if !keeps_scratch(inst) {
+            self.held = [None; 4];
         }
     }
 
-    fn finish_inst(&mut self) {
-        for (r, l) in std::mem::take(&mut self.post) {
-            self.move_loc(Loc::Reg(r), l, r.class);
-        }
+    /// Where `v` is for the current instruction.
+    fn place(&self, v: VReg) -> Loc {
+        self.map.iter().find(|m| m.0 == v).map_or_else(|| self.loc(v), |m| Loc::Reg(m.1))
     }
 
     /// The register holding `v` for the current instruction.
@@ -329,6 +410,20 @@ impl<'a> Emitter<'a> {
             return RM::Reg(m.1.hw);
         }
         self.loc_rm(self.loc(v))
+    }
+
+    /// The register that has `v`, whose place is `rm`: the first scratch register when that is a spill
+    /// slot. For instructions with no operand in a scratch register.
+    fn fetch(&mut self, v: VReg, rm: RM) -> u8 {
+        if let RM::Reg(r) = rm {
+            return r;
+        }
+        self.a.mov_load(true, asm::R10, rm);
+        self.held[0] = match self.loc(v) {
+            Loc::Stack(s) => Some(s),
+            _ => None,
+        };
+        asm::R10
     }
 
     fn amode(&self, a: &Amode) -> RM {
@@ -387,6 +482,15 @@ impl<'a> Emitter<'a> {
         // Forwarding blocks emit nothing: every branch to one goes to its destination, and a
         // block falls through only into the next block that is emitted.
         let skip: Vec<bool> = (0..nb).map(|b| b != 0 && self.fwd[b] != b).collect();
+        // The one block that goes to a block, if there is just one.
+        let mut from: Vec<Result<usize, bool>> = vec![Err(true); nb];
+        for b in (0..nb).filter(|&b| !skip[b]) {
+            for &s in &self.code.blocks[b].succs {
+                let f = &mut from[self.fwd[s]];
+                *f = if *f == Err(true) { Ok(b) } else { Err(false) };
+            }
+        }
+        let mut last = None;
         for bi in 0..nb {
             let l = self.blocks[bi];
             if skip[bi] {
@@ -411,6 +515,11 @@ impl<'a> Emitter<'a> {
                 self.a.align(self.alignment, 0x90);
             }
             self.a.bind(l);
+            if self.split || last.is_none() || from[bi].ok() != last {
+                self.held = [None; 4];
+            }
+            self.split = false;
+            last = Some(bi);
             let b = &self.code.blocks[bi];
             for i in b.start..b.end {
                 let inst = &self.code.insts[i];
@@ -598,6 +707,7 @@ impl<'a> Emitter<'a> {
                 self.a.op(0, true, &[0x8d], asm::R10, m, false, 0);
                 self.move_loc(self.loc(*src), Loc::Reg(super::regs::R11), int);
                 self.store(*kind, asm::R11, RM::mem(asm::R10, 0));
+                self.held = [None; 4];
                 return Ok(());
             }
         }
@@ -695,14 +805,14 @@ impl<'a> Emitter<'a> {
                 }
             }
             MInst::Mov { size, dst, src } => {
-                let (s, d) = (self.loc(*src), self.loc(*dst));
+                let (s, d) = (self.place(*src), self.loc(*dst));
                 match (size, d) {
                     (_, Loc::None) => {}
-                    (Size::S64, _) => self.move_loc(s, d, RegClass::Int),
+                    (Size::S64, d) if is_reg(s) || is_reg(d) => self.move_loc(s, d, RegClass::Int),
                     (Size::S32, Loc::Reg(d)) => self.a.mov_load(false, d.hw, self.loc_rm(s)),
-                    (Size::S32, _) => {
-                        self.a.mov_load(false, asm::R10, self.loc_rm(s));
-                        self.a.mov_store(true, asm::R10, self.loc_rm(d));
+                    (_, d) => {
+                        self.a.mov_load(*size == Size::S64, asm::R10, self.loc_rm(s));
+                        self.post.push((super::regs::R10, d));
                     }
                 }
             }
@@ -715,7 +825,7 @@ impl<'a> Emitter<'a> {
                         self.a.u32(i as u32);
                     } else {
                         self.a.mov_imm(asm::R10, *imm, false);
-                        self.a.mov_store(true, asm::R10, self.loc_rm(l));
+                        self.post.push((super::regs::R10, l));
                     }
                 }
             },
@@ -723,6 +833,10 @@ impl<'a> Emitter<'a> {
                 let d = self.r(*dst);
                 match src {
                     RegImm::Imm(i) => self.a.alu_imm(size.w(), op.digit(), RM::Reg(d), *i),
+                    RegImm::Wide(c) => {
+                        let at = RM::Rip(self.constant(*c, 0));
+                        self.a.op(0, true, &[op.digit() << 3 | 3], d, at, false, 0);
+                    }
                     RegImm::Reg(s) => {
                         let rm = self.rm(*s);
                         self.a
@@ -731,19 +845,61 @@ impl<'a> Emitter<'a> {
                 }
             }
             MInst::Cmp { size, a, b } => {
-                let ra = self.r(*a);
+                let rm = self.rm(*a);
                 match b {
-                    RegImm::Imm(i) => self.a.alu_imm(size.w(), 7, RM::Reg(ra), *i),
-                    RegImm::Reg(s) => {
-                        let rm = self.rm(*s);
-                        self.a.op(0, size.w(), &[0x3b], ra, rm, false, 0);
+                    RegImm::Imm(i) => self.a.alu_imm(size.w(), 7, rm, *i),
+                    RegImm::Wide(c) => {
+                        let at = RM::Rip(self.constant(*c, 0));
+                        let ra = self.fetch(*a, rm);
+                        self.a.op(0, true, &[0x3b], ra, at, false, 0);
                     }
+                    RegImm::Reg(s) => match (rm, self.rm(*s)) {
+                        (ra, RM::Reg(rb)) => self.a.op(0, size.w(), &[0x39], rb, ra, false, 0),
+                        (ra, rb) => {
+                            let ra = self.fetch(*a, ra);
+                            self.a.op(0, size.w(), &[0x3b], ra, rb, false, 0);
+                        }
+                    },
                 }
             }
-            MInst::Test { size, a, b } => {
-                let (ra, rb) = (self.r(*a), self.r(*b));
-                self.a.op(0, size.w(), &[0x85], rb, RM::Reg(ra), false, 0);
+            MInst::CmpByte { a, imm } => {
+                let rm = self.rm(*a);
+                self.a.byte_imm(0x80, 7, rm, *imm);
             }
+            MInst::CmpMem { bytes, addr, b } => {
+                let m = self.amode(addr);
+                match b {
+                    RegImm::Imm(i) if *bytes == 1 => self.a.byte_imm(0x80, 7, m, *i as u8),
+                    RegImm::Imm(i) => self.a.alu_imm(*bytes == 8, 7, m, *i),
+                    RegImm::Reg(s) => {
+                        let r = self.r(*s);
+                        self.a.op(0, *bytes == 8, &[0x39], r, m, false, 0);
+                    }
+                    RegImm::Wide(_) => return Err("x64: a wide constant compared with memory".into()),
+                }
+            }
+            MInst::TestImm { size, a, imm } => {
+                let rm = self.rm(*a);
+                self.a.test_imm(if size.w() { 8 } else { 4 }, rm, *imm);
+            }
+            MInst::TestMem { bytes, addr, imm } => {
+                let m = self.amode(addr);
+                self.a.test_imm(*bytes, m, *imm);
+            }
+            MInst::AluMem { op, size, dst, addr } => {
+                let d = self.r(*dst);
+                let m = self.amode(addr);
+                self.a.op(0, size.w(), &[op.digit() << 3 | 3], d, m, false, 0);
+            }
+            MInst::Test { size, a, b } => match (self.rm(*a), self.rm(*b)) {
+                (RM::Reg(ra), rb) => self.a.op(0, size.w(), &[0x85], ra, rb, false, 0),
+                (ra, RM::Reg(rb)) => self.a.op(0, size.w(), &[0x85], rb, ra, false, 0),
+                (ra, _) if a == b => self.a.alu_imm(size.w(), 7, ra, 0),
+                (ra, rb) => {
+                    let ra = self.fetch(*a, ra);
+                    self.a.op(0, size.w(), &[0x85], ra, rb, false, 0);
+                }
+            },
             MInst::Bt { size, base, bit } => {
                 let (rb, ri) = (self.r(*base), self.r(*bit));
                 self.a.op(0, size.w(), &[0x0f, 0xa3], ri, RM::Reg(rb), false, 0);
@@ -907,6 +1063,16 @@ impl<'a> Emitter<'a> {
                 let m = self.amode(addr);
                 self.store(*kind, s, m);
             }
+            MInst::StoreImm { kind, imm, addr } => {
+                let m = self.amode(addr);
+                match kind {
+                    StoreKind::B8 => self.a.byte_imm(0xc6, 0, m, *imm as u8),
+                    _ => {
+                        self.a.op(0, *kind == StoreKind::B64, &[0xc7], 0, m, false, 4);
+                        self.a.u32(*imm as u32);
+                    }
+                }
+            }
             MInst::Lea { size, dst, addr } => {
                 let d = self.r(*dst);
                 let m = self.amode(addr);
@@ -954,8 +1120,14 @@ impl<'a> Emitter<'a> {
                 }
             }
             MInst::XmmMov { dst, src, .. } => {
-                let (s, d) = (self.loc(*src), self.loc(*dst));
-                self.move_loc(s, d, RegClass::Float);
+                let (s, d) = (self.place(*src), self.loc(*dst));
+                if is_reg(s) || is_reg(d) || d == Loc::None {
+                    self.move_loc(s, d, RegClass::Float);
+                } else {
+                    let r = self.scratch(RegClass::Float, 0);
+                    self.move_loc(s, Loc::Reg(r), RegClass::Float);
+                    self.post.push((r, d));
+                }
             }
             MInst::VConst { dst, lo, hi } => {
                 let d = self.r(*dst);
@@ -986,6 +1158,11 @@ impl<'a> Emitter<'a> {
                 let d = self.r(*dst);
                 let rm = self.rm(*src);
                 self.sse(*double, *op as u8, d, rm);
+            }
+            MInst::XmmAluMem { op, double, dst, addr } => {
+                let d = self.r(*dst);
+                let m = self.amode(addr);
+                self.sse(*double, *op as u8, d, m);
             }
             MInst::XmmAluConst {
                 op,
@@ -1048,6 +1225,11 @@ impl<'a> Emitter<'a> {
                 let rm = self.rm(*b);
                 self.ucomis(*double, ra, rm);
             }
+            MInst::UcomisMem { double, a, addr } => {
+                let ra = self.r(*a);
+                let m = self.amode(addr);
+                self.ucomis(*double, ra, m);
+            }
             MInst::XmmCmov { cc, dst, src, .. } => {
                 let (d, s) = (self.r(*dst), self.r(*src));
                 let skip = self.a.new_label();
@@ -1067,6 +1249,13 @@ impl<'a> Emitter<'a> {
                 self.xorps(d, d);
                 let pfx = if *double { 0xf2 } else { 0xf3 };
                 self.a.op(pfx, src_size.w(), &[0x0f, 0x2a], d, rm, false, 0);
+            }
+            MInst::CvtMemToFloat { src_size, double, dst, addr } => {
+                let d = self.r(*dst);
+                let m = self.amode(addr);
+                self.xorps(d, d);
+                let pfx = if *double { 0xf2 } else { 0xf3 };
+                self.a.op(pfx, src_size.w(), &[0x0f, 0x2a], d, m, false, 0);
             }
             MInst::CvtFloatToInt {
                 dst_size,
@@ -1200,6 +1389,7 @@ impl<'a> Emitter<'a> {
                 }
             }
             MInst::JccTo { cc, target } => {
+                self.split = true;
                 let l = self.blocks[self.fwd[*target]];
                 self.jcc_to(*cc, l);
             }
@@ -1248,7 +1438,7 @@ impl<'a> Emitter<'a> {
                 self.epilogue();
             }
         }
-        self.finish_inst();
+        self.finish_inst(inst);
         Ok(())
     }
 

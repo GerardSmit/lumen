@@ -422,6 +422,9 @@ pub enum Expr {
     },
     Array(Vec<ArrayElem>),
     Object(Vec<PropDef>),
+    /// A large array or object literal of nothing but constants, by its spelling, which
+    /// `lumen_common::json::Options::LITERAL` reads.
+    Data(std::sync::Arc<String>),
     Func(Rc<Function>),
     Class(Rc<Class>),
     /// `yield expr` / `yield* expr` (only inside a generator).
@@ -766,6 +769,8 @@ pub const SCAN_HAS_LOOP: u8 = 16;
 /// overwrites them only costs a recheck): bit 6 = checked, bit 7 = the method may reach its
 /// [[HomeObject]].
 pub const SCAN_HOME_CHECKED: u8 = 64;
+/// See [`Function::keep_body`].
+const SCAN_KEPT: u8 = 32;
 pub const SCAN_NEEDS_HOME: u8 = 128;
 
 impl Function {
@@ -876,7 +881,7 @@ impl Function {
     /// Drop a materialised body now, whatever its use flag says (the caller only borrowed it —
     /// see the bytecode tier's capture scan). Same re-parse contract as `release_cold_body`.
     pub fn release_body(&self) -> bool {
-        if self.lazy.borrow().is_none() || self.body.take().is_none() {
+        if self.scan.get() & SCAN_KEPT != 0 || self.lazy.borrow().is_none() || self.body.take().is_none() {
             return false;
         }
         // The home-object bits are decided from the source text, which a release does not
@@ -886,6 +891,21 @@ impl Function {
             .set(self.scan.get() & (SCAN_HOME_CHECKED | SCAN_NEEDS_HOME));
         self.hoist.take();
         true
+    }
+
+    /// Never release the body, for one whose nodes something refers to by their addresses.
+    pub fn keep_body(&self) {
+        self.scan.set(self.scan.get() | SCAN_KEPT);
+    }
+
+    /// A copy that parses the body again when something reads it, where that is possible.
+    pub fn without_body(&self) -> Function {
+        let copy = Function { body: std::cell::RefCell::new(None), ..self.clone() };
+        copy.scan.set(copy.scan.get() & !SCAN_KEPT);
+        if copy.lazy.borrow().is_none() {
+            *copy.body.borrow_mut() = self.parsed_body();
+        }
+        copy
     }
 
     pub fn source(&self) -> Option<Rc<str>> {
@@ -934,7 +954,7 @@ impl Function {
             flags |= SCAN_ARGUMENTS | SCAN_NEW_TARGET | SCAN_THIS;
         }
         scan_stmts(&self.body(), &mut flags);
-        flags |= cached & (SCAN_HOME_CHECKED | SCAN_NEEDS_HOME);
+        flags |= cached & (SCAN_HOME_CHECKED | SCAN_NEEDS_HOME | SCAN_KEPT);
         self.scan.set(flags);
         flags
     }
@@ -1074,6 +1094,7 @@ fn scan_expr(e: &Expr, flags: &mut u8) {
         | Expr::Bool(_)
         | Expr::Null
         | Expr::Undefined
+        | Expr::Data(_)
         | Expr::Regex { .. }
         | Expr::ImportMeta => {}
         // `super.x` resolves its receiver through the `this` binding; `super()` initializes it.

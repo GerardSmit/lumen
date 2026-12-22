@@ -15,6 +15,7 @@ pub(crate) mod fit;
 mod flow;
 pub mod infer;
 mod layout;
+mod literal;
 pub mod live;
 mod op;
 mod opt;
@@ -29,11 +30,11 @@ pub use build::{Binding, Builder, Label};
 pub use exits::{Cleanup, Ending};
 pub use flow::{successors, Flow, Handler, Node};
 pub use opt::fold_binary;
-pub use op::{Args, Arith, Capture, Compare, Members, Narrow, Op, Operand, Over, Private, Results, Spread};
+pub use op::{float_step, Args, Arith, Capture, Compare, Members, Narrow, Op, Operand, Over, Private, Results, Spread};
 
 pub use crate::aot_abi::dynamic::{Hook, Intrinsic, NumberFormat, Rules};
 use std::collections::BTreeMap;
-use std::rc::Rc;
+use std::sync::Arc;
 
 /// A virtual register of a function. There is no upper limit.
 pub type Reg = usize;
@@ -80,6 +81,9 @@ pub enum Const {
     Map(Vec<(Const, Const)>),
     /// An instance of a value type, which only [`Op::Const`] loads.
     Value(Box<Instance>),
+    /// A list or map of constants by its spelling, which `lumen_common::json::Options::LITERAL`
+    /// reads. Only [`Op::Literal`] takes one: large ones are best left as they are until then.
+    Spelled(Arc<String>),
 }
 
 /// An instance of a value type that the compiler computed. Bytecode keeps it as a constant, and
@@ -109,6 +113,9 @@ impl Instance {
 }
 
 impl Const {
+    /// What a [`Const::Spelled`] spells.
+    pub fn spelled(text: &str) -> Option<Self> { literal::read(text) }
+
     fn any_intrinsic(&self, found: impl Fn(Intrinsic) -> bool + Copy) -> bool {
         match self {
             Self::Native(id) => found(*id),
@@ -213,12 +220,14 @@ pub struct Traits {
     /// Parameters the caller did not supply, and that have no constant default, arrive as HOLE instead of
     /// NIL. A HOLE argument counts as not supplied. [`Op::BranchGiven`] tells them apart.
     pub marks_missing: bool,
+    /// Its code is not in the module, which only makes closures of it.
+    pub elsewhere: bool,
 }
 
 /// A variable as the source names it, for error messages and debuggers.
 #[derive(Clone, Debug)]
 pub struct Local {
-    pub name: Rc<str>,
+    pub name: Arc<str>,
     pub reg: Reg,
     /// The instructions it is visible in.
     pub from: usize,
@@ -237,7 +246,7 @@ pub struct Expected {
 /// A captured variable as the source names it.
 #[derive(Clone, Debug)]
 pub struct Captured {
-    pub name: Rc<str>,
+    pub name: Arc<str>,
     /// It is held in a cell, so it can change.
     pub cell: bool,
 }
@@ -358,6 +367,14 @@ pub struct Module {
     pub layouts: Vec<Layout>,
 }
 
+/// Call `run` with every function, on more threads when there is much code.
+fn each<'f, F: std::ops::Deref<Target = Function> + Send + 'f, R: Send>(functions: impl Iterator<Item = F>, run: impl Fn(F) -> R + Sync) -> Vec<R> {
+    lumen_os::parallel::each(functions, MUCH, |f| f.code.len(), run)
+}
+
+/// How many instructions are worth a few threads.
+const MUCH: usize = 5_000;
+
 impl Module {
     /// Includes nested constants and declarations, even those which
     /// might later be trimmed. A missing spelling is no proof that an
@@ -370,6 +387,7 @@ impl Module {
             || self.functions.iter().any(|f| f.defaults.iter().flatten().any(has)
                 || f.code.iter().any(|i| match &i.op {
                     Op::Library { id, .. } => found(*id),
+                    Op::Literal { value, .. } => has(value),
                     Op::Const { value, .. } | Op::NewFilled { fill: value, .. }
                     | Op::Binary { rhs: Operand::Const(value), .. } => has(value),
                     Op::NewClass { members: Some(m), .. } => m.fields.iter().chain(&m.methods).any(has),
@@ -409,9 +427,14 @@ impl Module {
     pub fn prepare(&mut self) -> Result<(), String> {
         self.check()?;
         opt::module(self);
-        for f in &mut self.functions {
-            let reached = prune::reachable(f)?;
-            prune::function(f, &reached);
+        each(self.functions.iter_mut(), |f| prune::reachable(f).map(|reached| prune::function(f, &reached))).into_iter().collect()
+    }
+
+    /// [`Module::prepare`], but simplify each function with what it tells about itself alone.
+    pub fn prepare_apart(&mut self) -> Result<(), String> {
+        self.check()?;
+        for id in 0..self.functions.len() {
+            if !self.functions[id].traits.elsewhere { opt::function(self, id)?; }
         }
         Ok(())
     }
@@ -419,7 +442,7 @@ impl Module {
     /// Drop what cannot run and check the module, leaving the simplifications to
     /// [`encode::Prepared::lazy`], which makes them function by function.
     pub fn check(&mut self) -> Result<(), String> {
-        for f in &mut self.functions {
+        for f in self.functions.iter_mut().filter(|f| !f.traits.elsewhere) {
             let reached = prune::reachable(f)?;
             prune::function(f, &reached);
         }
@@ -451,6 +474,47 @@ impl Module {
                         let mut ops = vec![];
                         f.regs = f.regs.max(value.spell(dst, first, &mut ops));
                         code.extend(ops.into_iter().map(|op| Inst { op, at, rules }));
+                    }
+                    op => code.push(Inst { op, at, rules }),
+                }
+            }
+            places.push(code.len());
+            f.code = code;
+            fit::moved(f, &places);
+        }
+    }
+
+    /// Make what [`Op::Literal`] holds piece by piece, and spell out other operations that stand for a
+    /// few simpler ones, for a runtime that cannot do them at once.
+    pub fn unfold(&mut self) {
+        for f in &mut self.functions {
+            if !f.code.iter().any(|i| matches!(i.op, Op::Literal { .. } | Op::NewCopy { .. } | Op::DefineField { .. })) { continue; }
+            let free = f.regs;
+            let mut places = Vec::with_capacity(f.code.len() + 1);
+            let mut code = Vec::with_capacity(f.code.len());
+            for Inst { op, at, rules } in std::mem::take(&mut f.code) {
+                places.push(code.len());
+                match op {
+                    Op::Literal { dst, value, maps } => {
+                        let end = literal::pieces(dst, Arc::unwrap_or_clone(value), maps, free, &mut |op| code.push(Inst { op, at, rules }));
+                        f.regs = f.regs.max(end);
+                    }
+                    Op::NewCopy { dst, kind, from, room } => {
+                        let on = if dst == from { free } else { dst };
+                        let copy = if kind == crate::aot_abi::dynamic::OBJECT {
+                            Op::library(free + 1, Intrinsic::CopyProperties, [on, from])
+                        } else {
+                            Op::Extend { to: on, from }
+                        };
+                        let end = (on != dst).then_some(Op::Copy { dst, src: on });
+                        let ops = [Op::NewSized { dst: on, kind, items: 0, keys: room }, copy].into_iter().chain(end);
+                        code.extend(ops.map(|op| Inst { op, at, rules }));
+                        f.regs = f.regs.max(free + 2);
+                    }
+                    Op::DefineField { on, name, src } => {
+                        let ops = [Op::Const { dst: free, value: name }, Op::Define { on, key: free, src, enumerable: true }];
+                        code.extend(ops.map(|op| Inst { op, at, rules }));
+                        f.regs = f.regs.max(free + 1);
                     }
                     op => code.push(Inst { op, at, rules }),
                 }
@@ -500,5 +564,5 @@ impl Module {
 
     /// Put the operands of every operation behind each other, as bytecode and the services of the
     /// native runtime expect them.
-    pub fn fit(&mut self) { self.functions.iter_mut().for_each(fit::function); }
+    pub fn fit(&mut self) { each(self.functions.iter_mut().filter(|f| !f.traits.elsewhere), fit::function); }
 }

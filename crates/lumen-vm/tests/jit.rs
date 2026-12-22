@@ -905,10 +905,7 @@ fn extension_ops_exit_to_the_interpreter() {
 /// A closure over `p` whose upvalue cell 0 holds the closure itself.
 fn self_closure(toy: &mut Toy, p: Rc<Proto<Toy>>) -> Value {
     let cell = toy.new_cell(Value::Nil);
-    let f = Value::Func(Rc::new(Closure {
-        proto: p,
-        upvals: Box::new([cell.clone()]),
-    }));
+    let f = Value::Func(Rc::new(Closure::new(p, Box::new([cell.clone()]))));
     Toy::cell_set(&cell, f.clone());
     f
 }

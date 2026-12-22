@@ -97,7 +97,7 @@ pub struct JitFrame<V, H, C, T> {
 // ---- tier thresholds and states --------------------------------------------------------------
 
 /// Backward jumps a code unit takes between looks at its loops (a power of two, minus one).
-pub const TICK_MASK: u32 = (1 << 10) - 1;
+pub const TICK_MASK: u32 = (1 << 9) - 1;
 /// Loop turns and calls of a unit before its first loop compiles. More in the browser, where a
 /// compile is a WebAssembly module round trip through the embedder (about 0.15 ms against tens of
 /// microseconds natively).
@@ -113,12 +113,29 @@ pub const FEW_TRIPS: u32 = 8;
 /// Calls between looks at a whole function (a power of two, minus one). Fewer in the browser,
 /// where code that runs once a frame takes seconds to make a thousand calls: a look can put its
 /// callees in place, which is cheap; when to compile it is up to the counter's value.
-pub const CALL_MASK: u32 = if cfg!(target_family = "wasm") { (1 << 7) - 1 } else { (1 << 10) - 1 };
-/// Calls per bytecode op a function makes before its first compile: compiling costs tens of
-/// microseconds per op while interpreting one costs tens of nanoseconds, so a large function,
-/// which runs only part of its ops per call, needs proportionally more calls.
-/// Four times as many in the browser (see [`LOOP_HEAT`]).
-pub const FN_CALLS_PER_OP: u32 = if cfg!(target_family = "wasm") { 64 } else { 16 };
+pub const CALL_MASK: u32 = if cfg!(target_family = "wasm") { (1 << 7) - 1 } else { (1 << 6) - 1 };
+/// Calls per bytecode op a function makes before its first compile in the browser (see [`LOOP_HEAT`]).
+const FN_CALLS_PER_OP: u32 = 64;
+/// The words of the calls a function makes before its first compile elsewhere: what interpreting them
+/// takes is about what a compile costs the program, most of which is done on other threads.
+const FN_WORK: u32 = 100_000;
+/// The least calls before that, so that most of what it does has been seen.
+const FN_CALLS: u32 = 64;
+
+/// Whether `calls` calls of a function of `ops` words are worth its first compile.
+#[inline]
+pub fn calls_enough(calls: u32, ops: usize) -> bool {
+    if cfg!(target_family = "wasm") {
+        return calls >= FN_CALLS_PER_OP.saturating_mul(ops as u32);
+    }
+    static T: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
+    let (least, work) = *T.get_or_init(|| {
+        let v = |n: &str, d: u32| std::env::var(n).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
+        (v("T_CALLS", FN_CALLS), v("T_WORK", FN_WORK))
+    });
+    calls >= least && calls.saturating_mul(ops as u32) >= work
+}
+
 /// Resume exits at one pc before its speculation there is widened.
 pub const DEOPT_LIMIT: u32 = 32;
 /// Eviction rounds after a failed executable allocation (each frees twice the bytes asked).
@@ -223,7 +240,7 @@ impl TierCounters {
     pub fn looped(&self, turns: u32, ops: usize) {
         let calls = self.calls.get().saturating_add(turns);
         self.calls.set(calls);
-        if self.fstate.get() == FS_COLD && calls >= FN_CALLS_PER_OP.saturating_mul(ops as u32) {
+        if self.fstate.get() == FS_COLD && calls_enough(calls, ops) {
             self.fstate.set(FS_PENDING);
         }
     }

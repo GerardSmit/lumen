@@ -228,6 +228,7 @@ impl ReText {
     /// [`ReText::slice`] as an engine string: a view of an ASCII subject (see `LStr::sub`).
     pub fn slice_str(&self, a: usize, b: usize) -> crate::lstr::LStr {
         match &self.ascii_src {
+            Some(src) if b - a == 1 => crate::jstr::unit_lstr(u16::from(src.as_bytes()[a])),
             Some(src) => src.sub(&src[a..b]),
             None => self.slice(a, b).into(),
         }

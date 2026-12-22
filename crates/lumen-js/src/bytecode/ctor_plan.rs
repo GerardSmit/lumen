@@ -839,15 +839,63 @@ impl Made {
         Some(Made { class: Gc::downgrade(c), plan, chain, flags })
     }
 
+    /// Tells the classes of one compile apart.
+    pub(crate) fn key(&self) -> usize {
+        self.class.as_ptr() as usize
+    }
+
+    /// What an instance inherits as `name` that is expected to stay, for as long as [`Made::flags`]
+    /// are on.
+    pub(crate) fn inherits(&self, name: &str) -> Option<lumen_vm::bytecode::jit::Steady> {
+        let found = self.chain.iter().find_map(|o| {
+            let o = o.upgrade()?;
+            let slot = o.try_borrow().ok()?.props.slot_of(name)?;
+            Some((o, slot))
+        });
+        let (o, slot) = found?;
+        // For-in shows what programs change.
+        if o.try_borrow().ok()?.props.entry_at(slot)?.enumerable() {
+            return None;
+        }
+        super::shared::emit::layout::held(&o, slot)
+    }
+}
+
+/// [`Made`] as one compile has it: in an `Rc` that belongs to the compile's thread, which only reads
+/// what never changes.
+#[cfg(feature = "jit")]
+pub(crate) struct Instances(Rc<dyn std::any::Any>);
+
+#[cfg(feature = "jit")]
+impl std::ops::Deref for Instances {
+    type Target = Made;
+
+    fn deref(&self) -> &Made {
+        made(&self.0).expect("checked when it was made")
+    }
+}
+
+#[cfg(feature = "jit")]
+fn made(by: &Rc<dyn std::any::Any>) -> Option<&Made> {
+    by.downcast_ref::<Rc<dyn std::any::Any>>()?.downcast_ref()
+}
+
+#[cfg(feature = "jit")]
+impl Instances {
+    pub(crate) fn of(by: &Rc<dyn std::any::Any>) -> Option<Instances> {
+        made(by)?;
+        Some(Instances(by.clone()))
+    }
+
     /// The object the `new` at `insn`, which goes on at `next`, makes.
-    pub(crate) fn record(self: Rc<Self>, insn: &lumen_vm::bytecode::Insn, next: usize) -> lumen_vm::bytecode::jit::RecordMake<super::shared::JsLang> {
+    pub(crate) fn record(self, insn: &lumen_vm::bytecode::Insn, next: usize) -> lumen_vm::bytecode::jit::RecordMake<super::shared::JsLang> {
         use lumen_vm::bytecode::jit::{RecordBy, RecordField};
         let (a, argc) = (insn.a() as u8, insn.b() as u16);
         let field = |s: &PlanSlot| match &s.src {
             PlanSrc::Arg(k) if *k < argc => RecordField::Reg(a + 1 + *k as u8),
-            PlanSrc::Arg(_) => RecordField::Const(Value::Undefined),
-            PlanSrc::ArgOr(k, v) if *k < argc => RecordField::Or(a + 1 + *k as u8, v.clone()),
-            PlanSrc::ArgOr(_, v) | PlanSrc::Const(v) => RecordField::Const(v.clone()),
+            PlanSrc::Arg(_) => RecordField::Nil,
+            PlanSrc::ArgOr(k, v) if *k < argc => RecordField::Or(a + 1 + *k as u8, v),
+            PlanSrc::ArgOr(_, v) | PlanSrc::Const(v) => RecordField::Const(v),
         };
         lumen_vm::bytecode::jit::RecordMake {
             dst: a,
@@ -859,13 +907,13 @@ impl Made {
                 flags: self.flags.iter().map(|f| f.as_ptr().cast_const()).collect(),
             }),
             next: Some(next),
-            of: self,
+            of: Rc::new(self),
         }
     }
 }
 
 #[cfg(feature = "jit")]
-impl lumen_vm::bytecode::jit::RecordKind for Made {
+impl lumen_vm::bytecode::jit::RecordKind for Instances {
     fn tag(&self) -> u8 {
         8
     }
@@ -876,16 +924,15 @@ impl lumen_vm::bytecode::jit::RecordKind for Made {
         self.plan.slots.iter().position(|s| !s.private && &*s.key == name)
     }
 
-    fn inherited(&self, q: *const u8, k: usize) -> Option<lumen_vm::bytecode::jit::Steady> {
-        // SAFETY: as above.
-        let name = super::shared::lang::field_text(unsafe { &*q.cast() }, k)?;
-        let found = self.chain.iter().find_map(|o| {
-            let o = o.upgrade()?;
-            let slot = o.try_borrow().ok()?.props.slot_of(name)?;
-            Some((o, slot))
-        });
-        let (o, slot) = found?;
-        super::shared::emit::layout::steady_slot(&o, slot)
+    fn inherited(&self, view: *const u8, q: *const u8, k: usize) -> Option<lumen_vm::bytecode::jit::Steady> {
+        // SAFETY: the shared JIT passes the language's view and a prototype of this language.
+        let (view, q) = unsafe { (&*view.cast::<super::shared::emit::layout::View>(), &*q.cast()) };
+        view.inherited(self.key(), super::shared::lang::field_text(q, k)?)
+    }
+
+    fn alike(&self, other: &dyn lumen_vm::bytecode::jit::RecordKind) -> bool {
+        let other = (other as &dyn std::any::Any).downcast_ref::<Instances>();
+        other.is_some_and(|o| Rc::ptr_eq(&self.plan, &o.plan) && self.class.as_ptr() == o.class.as_ptr())
     }
 
     fn writes(&self) -> &'static [lumen_codegen::ir::AliasClass] {
