@@ -150,8 +150,7 @@ impl<L: Lang> Making<'_, L> {
 // its payload owns, the raw values stored.
 unsafe extern "C" fn resume<L: Lang>(frame: *mut Frame<L>, r: *const Resume, miss: *const Miss) -> u64 {
     let r = &*r;
-    let c = &*(*frame).interp;
-    let (lang, th) = (&mut *c.lang, &mut *c.th);
+    let (lang, th) = helpers::parts(frame);
     (*miss).left(lang, th, &*(*frame).chunk, r.levels.first().map_or(0, |l| l.pc));
     let own = *th.frames.last().unwrap_unchecked();
     let base = own.base as usize;

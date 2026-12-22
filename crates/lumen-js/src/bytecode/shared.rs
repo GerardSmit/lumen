@@ -95,6 +95,17 @@ pub(crate) fn realms_changed(live: usize) {
     }
 }
 
+/// Whether each call has to be seen (a call trace): then all take the engine's call path.
+#[cfg(feature = "profiler")]
+pub(crate) fn calls_watched(on: bool, realms: usize) {
+    NO_DIRECT.with(|c| c.set(on || realms > 1));
+    if on {
+        ANY_NO_DIRECT.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+    #[cfg(feature = "jit")]
+    invalidate_direct();
+}
+
 /// Bumped whenever [`direct_closure`] may answer differently for a function it resolved
 /// (`Lang::jit_call_epoch`: native call sites then resolve again).
 #[cfg(feature = "jit")]
@@ -116,10 +127,6 @@ pub(crate) struct State {
     /// Idle threads (one per nested run).
     threads: Vec<Box<JsThread>>,
     frames: Vec<Frame>,
-    /// The innermost frame's environment (an `Env`'s bits, 0 with no frame), which native code
-    /// reads names under (see `lang::name_read`).
-    #[cfg(feature = "jit")]
-    pub(crate) cur_env: usize,
     /// A non-throw completion travelling as the uncatchable `Empty` (see `JsLang::abrupt`).
     abrupt: Option<Abrupt>,
     /// The next direct frame is a `[[Construct]]` (set by `ext::NEW_PREP`).
@@ -139,21 +146,12 @@ pub(crate) struct State {
 impl State {
     #[inline]
     fn push_frame(&mut self, f: Frame) {
-        #[cfg(feature = "jit")]
-        {
-            self.cur_env = env_bits(&f.env);
-        }
         self.frames.push(f);
     }
 
     #[inline]
     fn pop_frame(&mut self) -> Option<Frame> {
-        let f = self.frames.pop();
-        #[cfg(feature = "jit")]
-        {
-            self.cur_env = self.frames.last().map_or(0, |f| env_bits(&f.env));
-        }
-        f
+        self.frames.pop()
     }
 
     /// [`pop_frame`](Self::pop_frame) of the innermost frame, handing out what the exit needs
@@ -170,10 +168,6 @@ impl State {
             unsafe { self.frames.set_len(n - 1) };
         } else {
             self.frames.pop();
-        }
-        #[cfg(feature = "jit")]
-        {
-            self.cur_env = self.frames.last().map_or(0, |f| env_bits(&f.env));
         }
         Some((bits, chunk, nt))
     }

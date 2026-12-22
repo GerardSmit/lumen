@@ -2126,7 +2126,7 @@ pub(crate) fn shape_count() -> usize {
     shape_table_census().shapes
 }
 #[cfg(feature = "jit")]
-pub(crate) use props::{MIRROR_ALL_I32, MIRROR_HOLE, MIRROR_OK, jit_props_layout, jit_shared_shape, proto_epoch_addr};
+pub(crate) use props::{MIRROR_HOLE, jit_props_layout, jit_shared_shape, proto_epoch_addr};
 #[cfg(feature = "jit")]
 pub(crate) use props::{SHAPE_ODD, SHAPE_PLACE, slot_in_box};
 pub(crate) use props::{intern_key, key_value, view_answers, VIEW_SHAPE};

@@ -1262,6 +1262,15 @@ pub trait Lang: Sized + 'static {
     /// [`FrameLeaves`]); `None` runs `frame_enter` / `frame_leave` through helpers.
     #[cfg(feature = "jit")]
     const JIT_FRAME: Option<FrameLeaves> = None;
+    /// How native code makes calls that the language only hears of when something asks (needs
+    /// [`Lang::JIT_FRAME`]); `None`: it is told of each.
+    #[cfg(feature = "jit")]
+    const JIT_LATE: Option<crate::bytecode::jit::LateFrames<Self>> = None;
+    /// The first word of what [`Lang::jit_bind`] would give for the innermost frame's function.
+    #[cfg(feature = "jit")]
+    fn jit_scope(&self) -> u64 {
+        0
+    }
     /// A direct call site at `pc` of `caller` binds its cache to `callee` (a value
     /// [`Lang::callee`] resolved to a closure): the words `FrameLeaves::enter` gets for calls
     /// of it from this site.

@@ -8,7 +8,6 @@ use crate::builtins::{
     ab, arg, coll_ptr_kind, install_species, same_value_zero, set_to_string_tag,
 };
 use crate::interpreter::Interp;
-use crate::value::Gc;
 use crate::value::{NativeFn, Object, Property, Value, set_builtin};
 
 pub(super) fn map_size(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {

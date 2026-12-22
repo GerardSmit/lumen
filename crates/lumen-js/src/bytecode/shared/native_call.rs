@@ -2,6 +2,7 @@
 //! the binding of native call sites.
 
 use super::*;
+use translate::{FN_ARROW, FN_CLASS, FN_DERIVED, FN_PLAIN, FN_STRICT, FN_SUSPENDS};
 
 /// Site-word flags of [`bind_site`] (the high half of word 2; the low half is the caller's
 /// site).
@@ -56,11 +57,7 @@ pub(super) fn bind_site(i: &Interp, callee: &Value, caller: &lumen_vm::bytecode:
     if simple {
         w |= SITE_FAST | (chunk.n_params as u64) << SITE_PARAMS_SHIFT | (chunk.n_slots as u64) << SITE_SLOTS_SHIFT;
     }
-    let plain_call = match caller.data.call_site(pc) {
-        Some(p) => !matches!(caller.data.chunk().ops[p], crate::bytecode::Op::New(_)),
-        // Reading a field calls its getter.
-        None => caller.insn(pc).and_then(|i| i.op()) == Some(lumen_vm::bytecode::Op::GetField),
-    };
+    let plain_call = plain_call(caller, pc);
     if !plain_call {
         w |= SITE_NEW;
     }
@@ -81,6 +78,53 @@ pub(super) fn bind_site(i: &Interp, callee: &Value, caller: &lumen_vm::bytecode:
         w |= SITE_ARROW;
     }
     [Rc::as_ptr(&u.env) as u64, fn_ptr as u64, w, Rc::as_ptr(chunk) as u64]
+}
+
+/// Whether the instruction at `pc` of `caller` is an ordinary call, not a `new`.
+fn plain_call(caller: &lumen_vm::bytecode::Proto<JsLang>, pc: usize) -> bool {
+    match caller.data.call_site(pc) {
+        Some(p) => !matches!(caller.data.chunk().ops[p], crate::bytecode::Op::New(_)),
+        // Reading a field calls its getter.
+        None => caller.insn(pc).and_then(|i| i.op()) == Some(lumen_vm::bytecode::Op::GetField),
+    }
+}
+
+/// `LateFrames::fits`: an ordinary call of a function whose entry builds nothing.
+pub(super) fn late_fits(callee: &lumen_vm::bytecode::Proto<JsLang>, caller: &lumen_vm::bytecode::Proto<JsLang>, pc: usize) -> Option<bool> {
+    let flags = callee.data.fn_flags.get();
+    let plain = callee.data.ir.as_ref().is_some_and(|f| f.later.is_none()) && flags & (FN_PLAIN | FN_SUSPENDS | FN_DERIVED | FN_CLASS) == FN_PLAIN;
+    (plain && plain_call(caller, pc)).then(|| callee.data.chunk().uses_this())
+}
+
+/// `LateFrames::enter`: what [`enter`] does of a call but for its registers and the count of calls.
+///
+/// # Safety
+/// `callee` is the function of the innermost frame, whose code is `p`, called at `pc` of `caller`.
+pub(super) unsafe fn enter_late(
+    l: &mut JsLang,
+    callee: &Value,
+    p: &lumen_vm::bytecode::Proto<JsLang>,
+    caller: &lumen_vm::bytecode::Proto<JsLang>,
+    pc: usize,
+) {
+    use crate::interpreter::frames::{NO_SITE, SITE_PC};
+    let Value::Obj(o) = callee else { unreachable!("a function was called") };
+    let b = o.borrow();
+    let crate::value::Callable::User(u) = &b.call else { unreachable!("a direct callee is a compiled function") };
+    let (flags, chunk) = (p.data.fn_flags.get(), p.data.chunk());
+    let call = Entry {
+        env: Rc::as_ptr(&u.env),
+        chunk,
+        fn_ptr: crate::value::Gc::as_ptr(o) as usize,
+        site: caller.data.call_site(pc).map_or(NO_SITE, |p| SITE_PC | p as u32),
+        np: chunk.n_params,
+        ns: chunk.n_slots,
+        strict: flags & FN_STRICT != 0,
+        arrow: flags & FN_ARROW != 0,
+        this: chunk.uses_this(),
+        construct: false,
+    };
+    record(&mut l.0, &call, callee);
 }
 
 /// Move `words` ([`bind_site`]) on to another function of the same code.
@@ -119,7 +163,7 @@ struct Entry {
 /// receiver two.
 #[inline(always)]
 unsafe fn enter(i: &mut Interp, call: Entry, regs: *mut Value, nargs: usize) -> bool {
-    let Entry { env, chunk, fn_ptr, site, np, ns, strict, arrow, this, construct } = call;
+    let Entry { chunk, np, ns, strict, this, construct, .. } = call;
     #[cfg(feature = "profiler")]
     if i.call_trace.is_some() {
         return false;
@@ -129,22 +173,7 @@ unsafe fn enter(i: &mut Interp, call: Entry, regs: *mut Value, nargs: usize) -> 
         return false;
     }
     i.gc_tick = tick;
-    i.depth += 1;
-    let saved_ctor;
-    let mut saved_nt = None;
-    if construct {
-        i.vm_shared.construct_next = false;
-        saved_ctor = i.constructing;
-        saved_nt = Some(std::mem::replace(&mut i.new_target, (*regs.sub(1)).clone()));
-        store(&mut i.pending_new_target, Value::Undefined);
-    } else {
-        saved_ctor = std::mem::replace(&mut i.constructing, false);
-        if !arrow && !matches!(i.new_target, Value::Undefined) {
-            saved_nt = Some(std::mem::replace(&mut i.new_target, Value::Undefined));
-        }
-    }
-    i.fn_frames.push(crate::interpreter::FnFrame { fn_ptr, coro: i.cur_coro, caller_site: site, strict, construct, extra: None });
-    i.cur_site = crate::interpreter::frames::NO_SITE;
+    record(i, &call, &*regs.sub(1));
     let this_in = std::mem::take(&mut *regs.sub(2));
     if construct {
         // The instance stays below the callee for the return.
@@ -158,6 +187,36 @@ unsafe fn enter(i: &mut Interp, call: Entry, regs: *mut Value, nargs: usize) -> 
     } else {
         i.bind_compiled_this_flags(false, &*chunk, this_in, false)
     };
+    for k in np.min(nargs)..nargs {
+        put(regs.add(k), Value::Undefined);
+    }
+    put(regs.add(ns), this_val);
+    true
+}
+
+/// What the interpreter keeps of `call`, one of the function `callee`.
+///
+/// # Safety
+/// The callee slot of the frame owns `callee` for the whole call.
+#[inline(always)]
+unsafe fn record(i: &mut Interp, call: &Entry, callee: &Value) {
+    let &Entry { env, chunk, fn_ptr, site, strict, arrow, construct, .. } = call;
+    i.depth += 1;
+    let saved_ctor;
+    let mut saved_nt = None;
+    if construct {
+        i.vm_shared.construct_next = false;
+        saved_ctor = i.constructing;
+        saved_nt = Some(std::mem::replace(&mut i.new_target, callee.clone()));
+        store(&mut i.pending_new_target, Value::Undefined);
+    } else {
+        saved_ctor = std::mem::replace(&mut i.constructing, false);
+        if !arrow && !matches!(i.new_target, Value::Undefined) {
+            saved_nt = Some(std::mem::replace(&mut i.new_target, Value::Undefined));
+        }
+    }
+    i.fn_frames.push(crate::interpreter::FnFrame { fn_ptr, coro: i.cur_coro, caller_site: site, strict, construct, extra: None });
+    i.cur_site = crate::interpreter::frames::NO_SITE;
     let bits = F_DIRECT
         | bit(construct, F_CONSTRUCT)
         | bit(saved_ctor, F_CTOR)
@@ -171,14 +230,9 @@ unsafe fn enter(i: &mut Interp, call: Entry, regs: *mut Value, nargs: usize) -> 
         i.in_field_init_code = false;
         i.in_async_gen_body = false;
     }
-    for k in np.min(nargs)..nargs {
-        put(regs.add(k), Value::Undefined);
-    }
-    put(regs.add(ns), this_val);
     // SAFETY: see [`Entry::env`]; the frame borrows it (no `F_OWNED`).
     let env = std::mem::ManuallyDrop::new(Env::from_raw(env));
     i.vm_shared.push_frame(Frame { chunk, env, bits, saved_nt });
-    true
 }
 
 /// [`enter`] for a call of `callee`, a function whose code is `data`: `caller` is the code that calls it
@@ -196,7 +250,6 @@ pub(super) unsafe fn enter_quick(
     caller: Option<(&Data, usize)>,
 ) -> bool {
     use crate::interpreter::frames::{NO_SITE, SITE_PC};
-    use translate::{FN_ARROW, FN_CLASS, FN_PLAIN, FN_STRICT};
     let (flags, construct) = (data.fn_flags.get(), i.vm_shared.construct_next);
     if flags & FN_PLAIN == 0 || (flags & FN_CLASS != 0 && !construct) {
         return false;

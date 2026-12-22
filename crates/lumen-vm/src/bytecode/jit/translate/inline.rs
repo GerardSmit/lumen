@@ -27,7 +27,7 @@ use super::{fcc, Fallback, Src, Tr, PAYLOAD, VS};
 use crate::bytecode::jit::analyze::Kind;
 use crate::bytecode::jit::frozen::{Captured, Frozen, Settled, Text};
 use crate::bytecode::jit::profile::Samples;
-use crate::bytecode::jit::{analyze, emit, helpers, off, Bound, EntryReg, ExtJit, FloatMod, GlobalAt, Int32Op, NativeUse, PackFns, WordGives};
+use crate::bytecode::jit::{analyze, emit, helpers, off, Bound, EntryReg, ExtJit, GlobalAt, Int32Op, NativeUse, PackFns, WordGives};
 use crate::bytecode::op::{CmpOp, Op, CMP_NEGATE, NIL_NULL};
 use crate::bytecode::{ArithOp, Callee, EachOp, Lang, Proto};
 use crate::exec::native::{HANDLE_AS_I64, PTR, PTR_MEM};
@@ -2931,7 +2931,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         self.fb.jump(done, &[zero]);
         self.fb.switch_to_block(alike);
         // Values compared by contents differ when their lengths do.
-        for sz in sized {
+        if let Some(sz) = sized {
             for &(_, bw) in tags.iter().filter(|&&(t, w)| sz.tags >> t & 1 != 0 && lay.by_tag.iter().filter(|&&o| o == w).count() == 1) {
                 let c = self.i64c(bw as i64);
                 let is = self.fb.icmp(IntCC::Eq, hx, c);
@@ -3576,7 +3576,7 @@ impl<L: Lang> Expression<L> {
 // SAFETY: native code passes a live JIT frame and a Check owned by its payload.
 unsafe extern "C" fn commit<L: Lang>(frame: *mut crate::bytecode::jit::Frame<L>, check: *const Check<L>) -> u32 {
     let check = &*check;
-    let th = &mut *(*(*frame).interp).th;
+    let (_, th) = super::helpers::parts(frame);
     let count = check.targets.len();
     if th.attention != 0 || th.frames.len() + count >= th.limit as usize
         || (L::SAFEPOINTS && th.entry_budget <= count as i32)
@@ -3825,7 +3825,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
 unsafe extern "C" fn forward<L: Lang>(
     frame: *mut crate::bytecode::jit::Frame<L>, pc: u32, target: *const Proto<L>, generation: u32,
 ) -> u32 {
-    let th = &mut *(*(*frame).interp).th;
+    let (_, th) = super::helpers::parts(frame);
     let call = (*(*frame).chunk).insn(pc as usize).unwrap_unchecked();
     let func = th.frames.last().unwrap_unchecked().base as usize + call.a();
     let next = match L::callee(&th.stack[func]) {

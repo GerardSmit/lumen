@@ -193,14 +193,13 @@ pub struct NameIc {
 /// [`NameIc`] covers.
 pub const STATIC_CHAIN: usize = 4;
 
-/// A name's cache as native code checks it ([`Chunk::name_proof`]): the running environment is
-/// `anchor` (`anchor_ptr` as `Rc::as_ptr` gives it) and each generation word holds its value; then
+/// A name's cache as native code checks it ([`Chunk::name_proof`]): the running environment is at
+/// `anchor` and each generation word holds its value; then
 /// the name is what `holder` says. The anchor owns the other scopes, so the addresses stay valid
 /// while it matches and `pin` keeps its allocation.
 #[cfg(feature = "jit")]
 pub(crate) struct NameProof {
     pub anchor: usize,
-    pub anchor_ptr: usize,
     pub pin: std::rc::Weak<std::cell::RefCell<crate::interpreter::Scope>>,
     pub gens: Vec<(usize, u32)>,
     pub holder: NameHolder,
@@ -219,8 +218,7 @@ pub(crate) enum NameHolder {
 impl NameProof {
     fn new(anchor: &Env, gens: Vec<(usize, u32)>, holder: NameHolder) -> Self {
         Self {
-            anchor: crate::bytecode::shared::env_bits(anchor),
-            anchor_ptr: Rc::as_ptr(anchor) as usize,
+            anchor: Rc::as_ptr(anchor) as usize,
             pin: Rc::downgrade(anchor),
             gens,
             holder,

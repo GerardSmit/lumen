@@ -30,7 +30,6 @@
 //!   distance), and the nullable, tagged sidecar `DenseBuffers` pointer: the packed elements'
 //!   pointer and `u32` length (in-box slots or a heap buffer alike), and the nullable classic
 //!   storage box with the `Vec<u32>` slot map, the `Vec<f64>` numeric mirror and its flags.
-//!   `Vec`'s field order is private to std and measured per element type (`vec_layout`).
 //! - `Property`: NaN-boxed value word (`PACK_*` tags in the top 16 bits, numbers as raw f64
 //!   bits with NaN canonicalized) plus a meta word whose low bits are the descriptor flags.
 //! - `LStr`: pointer to a header with a `u32` UTF-8 byte length and a `u32` capacity whose top
@@ -71,7 +70,6 @@ pub(crate) const CELLS: lumen_codegen::ir::AliasClass = super::mem::CELL;
 pub(crate) const HEADERS: lumen_codegen::ir::AliasClass = super::mem::OBJ;
 /// What making or refilling a record writes.
 pub(crate) const RECORD_WRITES: &[lumen_codegen::ir::AliasClass] = super::mem::RECORD_WRITES;
-pub(crate) const TEXT_WRITES: &[lumen_codegen::ir::AliasClass] = super::mem::TEXT_WRITES;
 
 /// `JoinSpec::short`.
 pub(crate) fn guard_short(fb: &mut FunctionBuilder, text: IrValue, miss: Block) {
@@ -154,32 +152,8 @@ struct Layout {
     packed_len: i32,
     packed_cap: i32,
     packed_flat: i32,
-    str_len: i32,
-    str_cap: i32,
     /// `Object::proto` (`Option<Gc>`: a nullable handle word).
     proto: i32,
-}
-
-/// `(pointer word, length word)` byte offsets inside a `Vec<T>`, measured on a vector whose
-/// pointer, length (1) and capacity (>= 4) are pairwise distinct. `None` if ambiguous.
-pub(crate) fn vec_layout<T>(one: T) -> Option<(usize, usize)> {
-    if std::mem::size_of::<Vec<T>>() != 3 * std::mem::size_of::<usize>() {
-        return None;
-    }
-    let mut v = Vec::with_capacity(4);
-    v.push(one);
-    if v.capacity() < 2 {
-        return None;
-    }
-    let words: [usize; 3] = unsafe { std::mem::transmute_copy(&v) };
-    let find = |x: usize| {
-        let mut hits = (0..3).filter(|&w| words[w] == x);
-        match (hits.next(), hits.next()) {
-            (Some(w), None) => Some(w * std::mem::size_of::<usize>()),
-            _ => None,
-        }
-    };
-    Some((find(v.as_ptr() as usize)?, find(1)?))
 }
 
 fn layout() -> Option<&'static Layout> {
@@ -215,8 +189,6 @@ fn layout() -> Option<&'static Layout> {
                 packed_flat: i(p.packed_flat)?,
                 elem_mode: i(props + p.elem_mode)?,
                 has_far: i(props + p.has_far)?,
-                str_len: i(crate::lstr::LSTR_LEN_OFFSET)?,
-                str_cap: i(crate::lstr::LSTR_CAP_OFFSET)?,
                 proto: i(obj + std::mem::offset_of!(Object, proto))?,
             })
         })
@@ -2109,7 +2081,6 @@ impl Watched {
 #[cfg(feature = "jit")]
 struct Name {
     anchor: usize,
-    anchor_ptr: usize,
     gens: Vec<(usize, u32)>,
     pin: Pin,
     of: Named,
@@ -2203,7 +2174,7 @@ impl View {
                 (Named::Binding { at: std::ptr::from_ref(&b.value) as usize, word, assigned: b.mutable && !import }, None)
             }
         };
-        let name = Name { anchor: proof.anchor, anchor_ptr: proof.anchor_ptr, gens: proof.gens, pin: std::rc::Rc::new(proof.pin), of };
+        let name = Name { anchor: proof.anchor, gens: proof.gens, pin: std::rc::Rc::new(proof.pin), of };
         self.names.insert((std::ptr::from_ref(p) as usize, pc), name);
         word
     }
@@ -2308,9 +2279,24 @@ impl View {
 #[cfg(feature = "jit")]
 type JsProto = lumen_vm::bytecode::Proto<super::super::JsLang>;
 
+/// `LateFrames::count`: the tick of a call, which every so often lets the collector look.
+#[cfg(feature = "jit")]
+pub(crate) fn count_call(fb: &mut FunctionBuilder, lang: IrValue, due: Block) {
+    use std::mem::offset_of;
+    let at = (offset_of!(super::super::JsLang, 0) + offset_of!(crate::interpreter::Interp, gc_tick)) as i32;
+    let flags = lumen_codegen::ir::MemFlags::DEFAULT.notrap();
+    let tick = fb.load_with(MemKind::I32, lang, at, flags);
+    let one = fb.iconst(Type::I32, 1);
+    let next = fb.binary(BinaryOp::Iadd, tick, one);
+    let mask = fb.iconst(Type::I32, crate::interpreter::GC_CALL_POLL_MASK as i64);
+    let low = fb.binary(BinaryOp::Band, next, mask);
+    let more = cmp_imm(fb, IntCC::Ne, Type::I32, low, 0);
+    guard(fb, more, due);
+    fb.store_with(MemKind::I32, lang, next, at, flags);
+}
+
 /// Branch to `miss` unless the cache of the name the instruction at `pc` of `p` names holds. The
-/// running environment is the innermost frame's (`State::cur_env`), or the one a callee run in
-/// place was bound to (its first word).
+/// first of `words` is the environment of the function.
 #[cfg(feature = "jit")]
 #[allow(clippy::too_many_arguments)]
 fn name_guards<'v>(
@@ -2319,30 +2305,21 @@ fn name_guards<'v>(
     pins: &mut Vec<Pin>,
     p: &JsProto,
     pc: usize,
-    lang: IrValue,
-    words: Option<lumen_vm::bytecode::jit::Bound>,
+    words: lumen_vm::bytecode::jit::Bound,
     miss: Block,
 ) -> Option<&'v Named> {
-    use crate::interpreter::Interp;
-    use std::mem::offset_of;
     let name = view.names.get(&(std::ptr::from_ref(p) as usize, pc))?;
-    let interp = offset_of!(super::super::JsLang, 0) as i32;
     use lumen_vm::bytecode::jit::Bound;
     let env = match words {
         // SAFETY: the unit being built keeps the words.
-        Some(Bound::Known(w)) => {
-            if unsafe { (*w)[0] } != name.anchor_ptr as u64 {
+        Bound::Known(w) => {
+            if unsafe { (*w)[0] } != name.anchor as u64 {
                 return None;
             }
             None
         }
-        Some(Bound::At(w)) => {
+        Bound::At(w) => {
             let e = fb.load_with(PTR_MEM, w, 0, super::mem::scope());
-            Some(cmp_imm(fb, IntCC::Eq, PTR, e, name.anchor_ptr as i64))
-        }
-        None => {
-            let at = interp + (offset_of!(Interp, vm_shared) + offset_of!(super::super::State, cur_env)) as i32;
-            let e = fb.load_with(PTR_MEM, lang, at, super::mem::own_scope());
             Some(cmp_imm(fb, IntCC::Eq, PTR, e, name.anchor as i64))
         }
     };
@@ -2377,7 +2354,7 @@ pub(crate) fn global_get(
     use lumen_vm::bytecode::jit::GlobalAt;
     use std::mem::offset_of;
     let l = layout()?;
-    let (env, shape, slot, steady) = match name_guards(fb, view, pins, p, pc, lang, words, miss)? {
+    let (env, shape, slot, steady) = match name_guards(fb, view, pins, p, pc, words?, miss)? {
         Named::Global { env, shape, slot, steady } => (*env, *shape, *slot, steady),
         Named::Binding { word: Some(word), .. } => return Some(GlobalAt::Word(fb.iconst(Type::I64, *word as i64))),
         Named::Binding { at, .. } => return Some(GlobalAt::At(fb.iconst(PTR, *at as i64), 0)),
@@ -2405,10 +2382,11 @@ pub(crate) fn global_set(
     pins: &mut Vec<Pin>,
     p: &JsProto,
     pc: usize,
-    lang: IrValue,
+    _: IrValue,
+    words: lumen_vm::bytecode::jit::Bound,
     miss: Block,
 ) -> Option<(IrValue, i32)> {
-    let Named::Binding { at, assigned: true, .. } = name_guards(fb, view, pins, p, pc, lang, None, miss)? else {
+    let Named::Binding { at, assigned: true, .. } = name_guards(fb, view, pins, p, pc, words, miss)? else {
         return None;
     };
     Some((fb.iconst(PTR, *at as i64), 0))

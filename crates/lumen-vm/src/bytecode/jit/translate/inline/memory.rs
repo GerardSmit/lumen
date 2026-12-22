@@ -25,7 +25,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let emit = L::JIT_GLOBAL_SET.ok_or("no global emitter")?;
         let slow = self.fb.create_block();
         let v = self.own_value(insn.a());
-        let to = self.host.and_then(|host| emit(&mut self.fb, host, &mut self.pins, self.p.whole(), pc, self.lang, slow)).filter(|_| matches!(v, Iv::Num(_) | Iv::Reg(_)));
+        let words = self.own_words();
+        let to = self.host.and_then(|host| emit(&mut self.fb, host, &mut self.pins, self.p.whole(), pc, self.lang, words, slow)).filter(|_| matches!(v, Iv::Num(_) | Iv::Reg(_)));
         let Some((p, o)) = to else {
             self.fb.jump(slow, &[]);
             self.fb.switch_to_block(slow);
@@ -336,7 +337,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
 // SAFETY: the JIT frame and fixed call slot are live. The weak target only
 // identifies the prototype and is never dereferenced.
 unsafe extern "C" fn ready<L: Lang>(frame: *mut Frame<L>, slot: u32, target: *const Proto<L>, generation: u32) -> u32 {
-    let th = &*(*(*frame).interp).th;
+    let (_, th) = helpers::parts(frame);
     if th.attention != 0 || th.frames.len() + 1 >= th.limit as usize || (L::SAFEPOINTS && th.entry_budget <= 1) {
         return 0;
     }
@@ -349,7 +350,7 @@ unsafe extern "C" fn ready<L: Lang>(frame: *mut Frame<L>, slot: u32, target: *co
 // SAFETY: called once on the successful path after all guards. No callee
 // frame was pushed, so clear the same slots as a real fixed-count return.
 unsafe extern "C" fn finish<L: Lang>(frame: *mut Frame<L>, window: u32) -> u32 {
-    let th = &mut *(*(*frame).interp).th;
+    let (lang, th) = helpers::parts(frame);
     if L::SAFEPOINTS {
         th.entry_budget -= 1;
     }
@@ -360,7 +361,6 @@ unsafe extern "C" fn finish<L: Lang>(frame: *mut Frame<L>, window: u32) -> u32 {
     let dst = (window >> 24) as usize;
     let mut adopted = None;
     if owner != 0 {
-        let lang = &mut *(*(*frame).interp).lang;
         let pin = &mut th.stack[func + owner];
         if dst != 0 && lang.jit_can_adopt_pin(pin) {
             adopted = Some(std::mem::take(pin));

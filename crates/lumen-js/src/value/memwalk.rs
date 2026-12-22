@@ -5,7 +5,7 @@
 use std::mem::size_of;
 use std::rc::Rc;
 
-use super::{Callable, Exotic, Property, with_gc_state};
+use super::{Callable, Exotic, with_gc_state};
 
 /// Structural byte estimates for one heap.
 #[derive(Default, Debug)]

@@ -494,11 +494,6 @@ thread_local! {
     static LIVE_ENGINES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Whether this thread has one engine at most.
-pub(crate) fn one_engine() -> bool {
-    LIVE_ENGINES.try_with(|n| n.get() <= 1).unwrap_or(false)
-}
-
 /// Dropping the last engine on a thread collects the cycles its realm leaves behind (closures,
 /// prototypes, the intrinsics themselves), as [`collect_disposed_realms`] does. While another
 /// engine on the thread is alive it may be mid-evaluation, so collection waits for the last one.

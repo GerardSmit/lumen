@@ -29,6 +29,7 @@ impl Interp {
             }
         }
         self.call_trace = Some(Box::new(trace));
+        crate::bytecode::shared::calls_watched(true, self.realms.len());
     }
 
     /// Stop tracing, drop what was not taken and give the JIT mode back. `false` when no trace
@@ -41,6 +42,7 @@ impl Interp {
         {
             self.jit_mode = _trace.saved_jit;
         }
+        crate::bytecode::shared::calls_watched(false, self.realms.len());
         true
     }
 

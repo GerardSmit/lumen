@@ -67,7 +67,7 @@ pub(crate) fn word_fn(f: NativeFn) -> Option<lumen_vm::bytecode::jit::WordFn> {
         return Some(WordFn { call: word_push, inline: Some(push_word), args: 1, writes: ELEMENT_WRITES, caches: &[], least: 1, gives: Kept, releases: false });
     }
     if f as usize == super::flat_append as NativeFn as usize {
-        return Some(WordFn { call: word_flat_append, inline: None, args: 2, writes: ELEMENT_WRITES, caches: &[], least: 2, gives: Kept });
+        return Some(WordFn { call: word_flat_append, inline: None, args: 2, writes: ELEMENT_WRITES, caches: &[], least: 2, gives: Kept, releases: false });
     }
     if f as usize == insert::map_set as NativeFn as usize {
         return Some(WordFn { call: word_map_set, inline: None, args: 2, writes: ENTRY_WRITES, caches: &[], least: 2, gives: Kept, releases: false });

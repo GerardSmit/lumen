@@ -169,13 +169,6 @@ pub(crate) struct PropsLayout {
     pub packed_len: usize,
     pub packed_cap: usize,
     pub packed_flat: usize,
-    /// `Option<Box<Classic>>`: one word, null = no classic storage.
-    pub dense_classic: usize,
-    /// `Vec<u32>` slot map and `Vec<f64>` mirror (their inner layout is probed by the caller).
-    pub classic_elems: usize,
-    pub classic_mirror: usize,
-    /// `u8` mirror flags.
-    pub classic_mirror_flags: usize,
 }
 
 const _: () = {
@@ -244,10 +237,6 @@ pub(crate) fn jit_props_layout() -> Option<PropsLayout> {
         packed_flat: offset_of!(DenseBuffers, packed) + lumen_vm::table::packed_vec::PACKED_FLAT,
         elem_mode: offset_of!(Props, elem_mode),
         has_far: offset_of!(Props, has_far),
-        dense_classic: offset_of!(DenseBuffers, classic),
-        classic_elems: offset_of!(Classic, elems),
-        classic_mirror: offset_of!(Classic, mirror),
-        classic_mirror_flags: offset_of!(Classic, mirror_flags),
     })
 }
 

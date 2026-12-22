@@ -14,8 +14,6 @@ use crate::bytecode::jit::{
 };
 use crate::bytecode::jit::translate::table::seen_elem_path;
 use crate::bytecode::Insn;
-use lumen_codegen::ir::ValueDef;
-use lumen_codegen::InstData;
 use std::cell::RefCell;
 use std::rc::Weak;
 
@@ -554,6 +552,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         let leaves = self.left.is_some() && !again;
         let (lost, least) = if leaves { ((leaving(self.p.whole()) / GENERIC) as usize, 32) } else { (end - first, 256) };
         self.stretch.most = (self.p.code.len() * WORD_COST / lost).max(least) as u32;
+        let words = Some(self.own_words());
         let body = Body {
             q: self.p,
             recv: None,
@@ -561,7 +560,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             upvals: None,
             only: self.only,
             made: None,
-            words: None,
+            words,
             bail: Cell::new(generic),
             depth: 0,
             own: Some((pc, end_pc)),

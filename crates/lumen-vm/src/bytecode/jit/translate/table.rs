@@ -13,7 +13,7 @@ use crate::bytecode::insn::Insn;
 use crate::bytecode::jit::analyze::{self, Kind};
 use crate::bytecode::jit::ViewKinds;
 use crate::bytecode::jit::{
-    emit, helpers, off, ArraySpec, FieldSpec, GlobalAt, PackFns, SlotAccess, SlotLayout, SlotSpec, TableSpec,
+    emit, off, ArraySpec, FieldSpec, GlobalAt, PackFns, SlotAccess, SlotLayout, SlotSpec, TableSpec,
     Width, Zero,
 };
 use crate::bytecode::op::Op;
@@ -321,16 +321,6 @@ impl<L: Lang> Tr<'_, '_, L> {
         m
     }
 
-    /// Store a clone of the borrowed word `w` (not the hole) in boxed register `a`, releasing
-    /// what `a` held: payload-free trivial values, booleans and counted handles inline (the
-    /// count taken before `a` is released, which may own the word's container), anything else
-    /// through the encoding's `unpack`. Continues at `join`.
-    pub(super) fn store_word(&mut self, words: PackFns, a: usize, w: V, join: Block) {
-        let commit = self.commit_block();
-        self.store_word_with(words, a, w, join, commit);
-        self.leave_commit(commit, a, join);
-    }
-
     /// A block taking the two words of a value (tag word, payload word), for [`Tr::leave_commit`].
     pub(super) fn commit_block(&mut self) -> Block {
         let cb = self.fb.create_block();
@@ -371,7 +361,11 @@ impl<L: Lang> Tr<'_, '_, L> {
         }
     }
 
-    /// [`Tr::store_word`] whose inline arms end in `commit`, a [`Tr::commit_block`].
+    /// Store a clone of the borrowed word `w` (not the hole) in boxed register `a`, releasing
+    /// what `a` held: payload-free trivial values, booleans and counted handles inline (the
+    /// count taken before `a` is released, which may own the word's container), anything else
+    /// through the encoding's `unpack`. Continues at `join`; the inline arms end in `commit`, a
+    /// [`Tr::commit_block`].
     pub(super) fn store_word_with(&mut self, words: PackFns, a: usize, w: V, join: Block, commit: Block) {
         let lay = words.layout;
         let handles = self.inline_handles_of(lay);
@@ -1412,8 +1406,8 @@ impl<L: Lang> Tr<'_, '_, L> {
         let a = insn.a();
         self.boxed(a)?;
         let slow = self.fb.create_block();
-        let host = self.host;
-        let Some(found) = host.and_then(|host| emit(&mut self.fb, host, &mut self.pins, self.p.whole(), pc, self.lang, None, slow)) else {
+        let (host, own) = (self.host, self.own_words());
+        let Some(found) = host.and_then(|host| emit(&mut self.fb, host, &mut self.pins, self.p.whole(), pc, self.lang, Some(own), slow)) else {
             self.fb.jump(slow, &[]);
             self.fb.switch_to_block(slow);
             return self.generic(pc, insn);

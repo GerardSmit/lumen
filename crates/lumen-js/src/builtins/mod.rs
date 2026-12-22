@@ -4032,7 +4032,7 @@ fn install_object(it: &mut Interp) {
                         i.make_error("TypeError", "Object.fromEntries entry is not an object")
                     );
                 }
-                let part = |i: &mut Interp, at: usize, name: &str| match entry.as_obj().and_then(|o| array_fast::own_elem(o, at)) {
+                let part = |i: &mut Interp, at: u64, name: &str| match entry.as_obj().and_then(|o| array_fast::own_elem(o, at)) {
                     Some(v) => Ok(v),
                     None => ab(i.get_member(&entry, name)),
                 };
