@@ -384,6 +384,14 @@
       "calls"
     ]
   },
+  "python/unpack_counts.py": {
+    "row": "Unpack generators, lists, tuples and text of the right and the wrong length, and one that never ends. Variants: a starred target.",
+    "groups": [
+      "iteration",
+      "exceptions",
+      "collections"
+    ]
+  },
   "typescript/abstract_generics.ts": {
     "row": "Extend an abstract generic class, constrain keys, chain generic methods and call generic helpers.",
     "groups": [

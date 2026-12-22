@@ -610,19 +610,22 @@ service! {
     }
 
     fn lumen_d1_unpack(ctx, r, a, b, c, imm) {
-        let values = ctx.collect(&r.get(b))?;
         let count = c as usize;
+        let most = match imm { 0 => count, 1 => count + 1, _ => usize::MAX };
+        let (values, unfinished) = ctx.take(&r.get(b), most)?;
         let given = values.len();
         let at = |i: usize| values.get(i).cloned().unwrap_or(Value::NIL);
         match imm {
-            0 => for i in 0..count { r.set(a + i as u32, at(i)); },
+            0 => {
+                if let Some(iterator) = &unfinished { ctx.t_close(iterator)?; }
+                for i in 0..count { r.set(a + i as u32, at(i)); }
+            }
             1 => {
                 if given != count {
-                    let sequence = matches!(r.get(b).table_kind(), Some(abi::LIST | abi::TUPLE));
                     let (variant, second) = if given < count {
                         (abi::MSG_UNPACK_SHORT, alloc::format!("{given}"))
                     } else {
-                        (abi::MSG_UNPACK_LONG, if sequence { alloc::format!(", got {given}") } else { alloc::string::String::new() })
+                        (abi::MSG_UNPACK_LONG, if unfinished.is_none() { alloc::format!(", got {given}") } else { alloc::string::String::new() })
                     };
                     let operands = vec![alloc::format!("{count}"), second];
                     return ctx.raise_with(abi::UNPACK_COUNT, variant, operands);

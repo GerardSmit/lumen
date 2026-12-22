@@ -4400,7 +4400,7 @@ mod tests {
             (trunc, -0.0, -3.0, Some(-0.0)),
             (trunc, -7.0, -3.0, Some(-1.0)),
             (trunc, 7.0, -3.0, Some(1.0)),
-            (trunc, 7.25, 3.0, None),
+            (trunc, 7.25, 3.0, Some(1.25)),
             (trunc, 7.0, f64::NAN, None),
             (trunc, 7.0, 0.0, None),
             (Rules::FLOOR_MOD, -7.0, 3.0, None),

@@ -30,3 +30,13 @@ console.log(new Map(pairs).get('b'), new Set(pairs).size, x, y, sum);
 let spelled = '';
 for (const i in 'abc') spelled = 'abc'[i] + spelled;
 console.log(spelled, 'abc'['1'], 'abc'['01'], 'abc'['3'], 'abc'['length']);
+
+let given = 0;
+const counting = { [Symbol.iterator]() { return { next: () => ({ done: given === 3, value: given++ }), return() { closed++; return {}; } }; } };
+const taken = (f) => { given = closed = 0; return `${f()}:${given}:${closed}`; };
+console.log(
+  taken(() => { const [a, b] = counting; return a + b; }),
+  taken(() => { const [a, , c] = counting; return a + c; }),
+  taken(() => { const [a, b, c, d] = counting; return [a, b, c, d]; }),
+  taken(() => { let [...all] = counting; return all; }),
+);

@@ -874,7 +874,11 @@ impl Context {
     }
 
     /// Every value of an iterable.
-    pub fn collect(&self, v: &Value) -> Res<Vec<Value>> {
+    pub fn collect(&self, v: &Value) -> Res<Vec<Value>> { self.take(v, usize::MAX).map(|(values, _)| values) }
+
+    /// The first `most` values of an iterable, and its iterator when that has not ended. A list or
+    /// tuple that is read without one gives all it has.
+    pub(super) fn take(&self, v: &Value, most: usize) -> Res<(Vec<Value>, Option<Value>)> {
         if !self.rules().has(Rules::ITERATES_PAIRS) && self.hook(v, Hook::Iterate).is_none() {
             let direct = v.read_table(|t| {
                 if !matches!(t.kind, abi::LIST | abi::TUPLE) { return None; }
@@ -884,15 +888,18 @@ impl Context {
                 Some(Ok(out))
             }).flatten();
             match direct {
-                Some(Ok(out)) => return Ok(out),
+                Some(Ok(out)) => return Ok((out, None)),
                 Some(Err(())) => return self.exhausted(),
                 None => {}
             }
         }
         let it = self.iterate(v, 3)?;
         let mut out = Vec::new();
-        while let Some(x) = self.advance(&it)? { self.push(&mut out, x)?; }
-        Ok(out)
+        while out.len() < most {
+            let Some(x) = self.advance(&it)? else { return Ok((out, None)) };
+            self.push(&mut out, x)?;
+        }
+        Ok((out, Some(it)))
     }
 
     /// Closing a private Items cursor has no user callback. Drop its source
