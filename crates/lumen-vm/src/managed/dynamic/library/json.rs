@@ -132,6 +132,7 @@ fn parse(ctx: &Context, args: &[Value]) -> Res<Value> {
         constants: bits & abi::JSON_ALLOW_CONSTANTS != 0,
         jsonc: bits & abi::JSON_COMMENTS != 0,
         spelling: spelling(units),
+        ..json::Options::JSON
     };
     let mut sink = Build {
         ctx, depth: 0, units,

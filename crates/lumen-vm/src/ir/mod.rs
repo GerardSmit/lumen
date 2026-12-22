@@ -30,10 +30,10 @@ pub use build::{Binding, Builder, Label};
 pub use exits::{Cleanup, Ending};
 pub use flow::{successors, Flow, Handler, Node};
 pub use opt::fold_binary;
-pub use op::{float_step, Args, Arith, Capture, Compare, Members, Narrow, Op, Operand, Over, Private, Results, Spread};
+pub use op::{Args, Arith, Capture, Compare, Members, Narrow, Op, Operand, Over, Private, Results, Spread};
 
 use crate::aot_abi::dynamic as abi;
-pub use crate::aot_abi::dynamic::{Hook, Intrinsic, NumberFormat, Rules};
+pub use crate::aot_abi::dynamic::{float_step, Hook, Intrinsic, NumberFormat, Rules};
 use std::collections::BTreeMap;
 use std::sync::Arc;
 

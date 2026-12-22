@@ -308,6 +308,11 @@ pub struct PackedView {
     pub flags: u32,
 }
 
+/// What an increment by `by` adds to a float: `x + -0.0` is `x` for every `x`.
+pub fn float_step(by: i32) -> f64 {
+    if by == 0 { -0.0 } else { f64::from(by) }
+}
+
 /// Absent value: nil, None, undefined. A zeroed register is NIL.
 pub const NIL: u32 = 0;
 /// A second, distinct empty value (a null beside an undefined).

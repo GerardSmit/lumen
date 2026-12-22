@@ -537,8 +537,3 @@ impl Op {
         }
     }
 }
-
-/// What [`Op::Increment`] adds to a float: `x + -0.0` is `x` for every `x`.
-pub fn float_step(by: i32) -> f64 {
-    if by == 0 { -0.0 } else { f64::from(by) }
-}

@@ -2684,7 +2684,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                     self.edge(k);
                     self.fb.jump(b, &[]);
                 }
-                if (!self.back[k] || self.is_idle(k)) && !self.fb.is_reached(b) {
+                if !self.back[k] && !self.fb.is_reached(b) {
                     continue;
                 }
                 self.fb.switch_to_block(b);
