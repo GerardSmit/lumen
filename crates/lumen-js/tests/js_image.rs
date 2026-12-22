@@ -14,12 +14,8 @@ const t = [1, 2, 3].map(v => `v${v}`).join(',');
 globalThis.out = [fib(18), sum(5000), total, new P(4).double, 2n ** 70n, -5n, t, /a(b+)/.exec('xabbby')[1], 0.1 + 0.2, 'é'.length].join('|');
 "#;
 
-fn blob(source: &str, native: bool) -> Vec<u8> {
+fn blob(source: &str) -> Vec<u8> {
     let mut bundle = PrecompileBundle::new();
-    #[cfg(feature = "jit")]
-    bundle.set_shared_native(native);
-    #[cfg(not(feature = "jit"))]
-    assert!(!native);
     bundle.add("app.js", source, SourceKind::Script).unwrap();
     bundle.finish()
 }
@@ -49,19 +45,11 @@ fn images_run_like_their_source() {
     let want = run_source();
     assert!(want.starts_with("2584|"), "{want}");
 
-    let plain = blob(SOURCE, false);
-    Precompiled::from_bytes(plain.clone().into()).validate().unwrap();
-    assert_eq!(run_blob(&plain), want, "bytecode with prototype images");
-    #[cfg(feature = "jit")]
-    {
-        let native = blob(SOURCE, true);
-        Precompiled::from_bytes(native.clone().into()).validate().unwrap();
-        assert_eq!(run_blob(&native), want, "native request");
-    }
+    check_image(SOURCE, &want);
 }
 
 fn check_image(source: &str, expected: &str) {
-    let bytes = blob(source, cfg!(feature = "jit"));
+    let bytes = blob(source);
     let image = Precompiled::from_bytes(bytes.clone().into());
     image.validate().unwrap();
     assert_eq!(run_blob(&bytes), expected);

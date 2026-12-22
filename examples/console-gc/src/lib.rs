@@ -30,23 +30,6 @@ fn native_module_signatures() {
     if let Ok(path) = std::env::var("LUMEN_NATIVE_SIGNATURES") { std::fs::write(path, text).unwrap(); }
 }
 
-/// Render one signed integer and its line ending for the output test host.
-///
-/// # Safety
-/// The caller supplies 21 writable bytes, the maximum length including LF.
-#[cfg(feature = "integer-output")]
-#[no_mangle]
-pub unsafe extern "C" fn lumen_test_line(value: i64, out: *mut u8) -> u32 {
-    let mut buffer = lumen_common::integer::IntegerBuffer::default();
-    let text = buffer.signed(value);
-    // SAFETY: the caller provides 21 bytes distinct from our local buffer.
-    unsafe {
-        core::ptr::copy_nonoverlapping(text.as_ptr(), out, text.len());
-        out.add(text.len()).write(b'\n');
-    }
-    text.len() as u32 + 1
-}
-
 use lumen_vm::heap::inline::{slots, try_box};
 use core::mem::{offset_of, size_of};
 use lumen_vm::collect::compact::{Counted, Workspace};
@@ -286,19 +269,19 @@ fn check_values() -> bool {
 
 // With this feature the linker must resolve the standalone Luau export.
 // The collector-only test can also run without an LLVM installation.
-#[cfg(all(feature = "luau-kernel", not(test)))]
+#[cfg(all(feature = "kernel", not(test)))]
 extern "C" {
     fn lumen_move(position: f64, speed: f64) -> f64;
 }
 
 fn update(position: f64, speed: f64) -> f64 {
-    #[cfg(all(feature = "luau-kernel", not(test)))]
+    #[cfg(all(feature = "kernel", not(test)))]
     // SAFETY: move.luau is compiled for the host ABI with two F64 arguments
     // and one F64 result. It never receives an uncounted heap pointer.
     unsafe {
         lumen_move(position, speed)
     }
-    #[cfg(any(not(feature = "luau-kernel"), test))]
+    #[cfg(any(not(feature = "kernel"), test))]
     {
         let next = position + speed;
         if next >= 256.0 {

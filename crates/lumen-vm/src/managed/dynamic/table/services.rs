@@ -88,18 +88,54 @@ impl Context {
     fn t_layout_shape(&self, index: u32) -> Res<alloc::rc::Rc<Shape>> {
         let layouts = &self.state().layouts;
         if let Some(Some(shape)) = layouts.borrow().get(index as usize) { return Ok(shape.clone()); }
-        let names = self.t_layout_names(index)?;
+        let mut names = self.t_layout_names(index)?;
+        let declared = match names.pop_if(|last| last.table_kind().is_some()) {
+            Some(types) => self.t_declared(&types)?,
+            None => Default::default(),
+        };
         if names.len() > abi::MAX_FIELDS { return self.detail(abi::TYPE, "a layout has too many fields"); }
         let mut kept = layouts.borrow_mut();
         let at = index as usize;
         let len = kept.len();
         let room = len > at || kept.try_reserve(at + 1 - len).is_ok();
-        let shape = alloc::rc::Rc::new(Shape::layout(names.into_boxed_slice(), room));
+        let shape = alloc::rc::Rc::new(Shape::layout(names.into_boxed_slice(), room).declaring(declared));
         if room {
             if kept.len() <= at { kept.resize(at + 1, None); }
             kept[at] = Some(shape.clone());
         }
         Ok(shape)
+    }
+
+    /// The declared types a layout constant ends with.
+    fn t_declared(&self, types: &Value) -> Res<alloc::boxed::Box<[Declared]>> {
+        let listed = types.read_table(|t| t.items.to_vec()).unwrap_or_default();
+        let mut declared = Vec::new();
+        if declared.try_reserve_exact(listed.len()).is_err() { return self.exhausted(); }
+        declared.extend(listed.iter().map(|ty| match ty.as_index() {
+            Some(tag) if tag == i64::from(abi::TEXT) => Declared::Text,
+            Some(tag) => Declared::Tag(tag as u32),
+            None => ty.read_table(|t| Declared::Object(t.items.iter().cloned().collect())).unwrap_or(Declared::Any),
+        }));
+        Ok(declared.into_boxed_slice())
+    }
+
+    /// The value a store into a field that declares `to` leaves there.
+    pub(in crate::managed::dynamic) fn t_to_declared(&self, to: &Declared, value: Value) -> Res<Value> {
+        let fits = match to {
+            Declared::Any => true,
+            Declared::Tag(tag) if value.tag() == *tag => true,
+            Declared::Tag(tag) => return self.convert(&value, *tag, 0),
+            Declared::Text => value.is_text(),
+            Declared::Object(names) => self.t_fits_layout(&value, names),
+        };
+        if fits { Ok(value) } else { self.raise(abi::TYPE) }
+    }
+
+    /// Whether `v` is NIL or an instance whose slots start with `names`.
+    fn t_fits_layout(&self, v: &Value, names: &[Value]) -> bool {
+        v.is_nil() || v.read_table(|t| t.instance_shape().cloned()).flatten().is_some_and(|shape| {
+            shape.names.len() >= names.len() && names.iter().zip(shape.names.iter()).all(|(x, y)| x.same(y) || self.identical(x, y))
+        })
     }
 
     /// The names a layout constant lists, as the text constants of the module where it has them, so
@@ -400,15 +436,7 @@ service! {
     fn lumen_d1_check(ctx, r, a, b, c, imm) {
         let fits = match b {
             abi::CHECK_TEXT => r.peek(a, |v| v.is_text()),
-            abi::CHECK_OBJECT => {
-                let shape = r.peek(a, |v| v.with_table(|t| t.instance_shape().cloned())).flatten();
-                shape.is_some_and(|shape| {
-                    ctx.constant(imm).with_table(|list| {
-                        shape.names.len() >= list.items.len()
-                            && list.items.iter().zip(shape.names.iter()).all(|(x, y)| x.same(y) || ctx.identical(x, y))
-                    }) == Some(true)
-                })
-            }
+            abi::CHECK_OBJECT => ctx.constant(imm).read_table(|names| r.peek(a, |v| ctx.t_fits_layout(v, &names.items))) == Some(true),
             _ => false,
         };
         if fits { Ok(()) } else { ctx.raise(abi::TYPE) }
@@ -427,9 +455,13 @@ service! {
 
     fn lumen_d1_set_slot(ctx, r, a, b, c, imm) {
         let name = ctx.constant(imm);
-        let value = r.get(a);
+        let mut value = r.get(a);
+        let slot = (c & !abi::SLOT_CONVERTS) as usize;
+        if slot != c as usize {
+            if let Some(to) = r.peek(b, |on| on.read_table(|t| t.declared_at(slot).cloned())).flatten() { value = ctx.t_to_declared(&to, value)?; }
+        }
         if !(value.is_nil() && ctx.rules().has(Rules::NIL_REMOVES)) {
-            if let Some(Ok(old)) = r.peek(b, |on| on.with_table(|t| t.set_slot(c as usize, name, value.clone()))) {
+            if let Some(Ok(old)) = r.peek(b, |on| on.with_table(|t| t.set_slot(slot, name, value.clone()))) {
                 drop(old);
                 return Ok(());
             }
@@ -738,6 +770,37 @@ mod field_site_tests {
                 if !layout { assert_eq!(ctx.state().methods.borrow()[0].slot, 0); }
             });
         }
+    }
+
+    #[test]
+    fn a_store_keeps_to_what_the_field_of_a_layout_declares() {
+        with_names(Rules::FIELDS_ARE_KEYS, &["count", "label", "next", "any"], |ctx| {
+            let name = |i: u32| ctx.constant(i).clone();
+            let names: Vec<Value> = (0..4).map(name).collect();
+            let kinds = vec![Declared::Tag(abi::INT), Declared::Text, Declared::Object(names[..3].into()), Declared::Any];
+            let shape = Rc::new(Shape::layout(names.clone().into_boxed_slice(), true).declaring(kinds.into_boxed_slice()));
+            let on = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            on.with_table(|t| t.use_fixed(ctx.t_born_slots(shape).unwrap()));
+            let other = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let field = |i: usize| ctx.t_field_opt(&on, &names[i]).unwrap().unwrap();
+            // Twice, so that the second store meets what the first one left in the caches.
+            for n in [7.9, 8.2] {
+                ctx.set_field(&on, &names[0], Value::num(n)).unwrap();
+                assert_eq!(field(0).word(), Word::int(n as i64));
+                ctx.set(&on, names[0].clone(), Value::bool(true)).unwrap();
+                assert_eq!(field(0).word(), Word::int(1));
+                ctx.set_field(&on, &names[1], names[2].clone()).unwrap();
+                assert!(ctx.set_field(&on, &names[1], Value::int(1)).is_err());
+                assert!(field(1).same(&names[2]));
+                ctx.set_field(&on, &names[2], on.clone()).unwrap();
+                assert!(ctx.set_field(&on, &names[2], other.clone()).is_err());
+                assert!(field(2).same(&on));
+                ctx.set_field(&on, &names[2], Value::NIL).unwrap();
+                assert!(field(2).is_nil());
+                ctx.set_field(&on, &names[3], Value::num(n)).unwrap();
+                assert_eq!(field(3).as_num(), Some(n));
+            }
+        });
     }
 
     #[test]

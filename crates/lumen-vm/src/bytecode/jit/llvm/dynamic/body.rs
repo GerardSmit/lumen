@@ -356,14 +356,12 @@ impl Lower<'_, '_, '_> {
     }
     fn type_tag(ty: ir::Type) -> Option<u32> {
         match ty {
-            ir::Type::Any => None,
+            ir::Type::Any | ir::Type::Text | ir::Type::Object(_) => None,
             ir::Type::Bool => Some(abi::BOOL),
             ir::Type::Int32 => Some(abi::INT32),
             ir::Type::Int => Some(abi::INT),
             ir::Type::Float32 => Some(abi::FLOAT32),
             ir::Type::Num => Some(abi::NUM),
-            ir::Type::Text => None,
-            ir::Type::Object(_) => Some(abi::REF),
         }
     }
     fn tag(&mut self, r: u32) -> Value {
@@ -1462,6 +1460,22 @@ impl Lower<'_, '_, '_> {
         self.build.pool.add(&Const::List(names))
     }
 
+    /// The constant [`Service::UseLayout`] reads: the names, then a list of the declared types when a
+    /// field has one.
+    fn layout_fields(&mut self, layout: ir::LayoutId) -> u32 {
+        let fields = self.build.ir.layout_fields(layout);
+        let mut listed: Vec<_> = fields.iter().map(|(name, _)| Const::text(name)).collect();
+        if fields.iter().any(|(_, ty)| *ty != ir::Type::Any) {
+            listed.push(Const::List(fields.iter().map(|(_, ty)| match *ty {
+                ir::Type::Any => Const::Nil,
+                ir::Type::Text => Const::Int(i64::from(abi::TEXT)),
+                ir::Type::Object(l) => Const::List(self.build.ir.layout_fields(l).into_iter().map(|(name, _)| Const::text(name)).collect()),
+                number => Const::Int(Self::type_tag(number).map_or(0, i64::from)),
+            }).collect()));
+        }
+        self.build.pool.add(&Const::List(listed))
+    }
+
     /// `Typed`: check the tag of a register, or the type of a class, unless the analysis proved it.
     fn typed_value(&mut self, reg: u32, ty: ir::Type, proven: bool) -> Result<(), String> {
         if proven || self.proven(reg) == ty { return Ok(()); }
@@ -1898,27 +1912,27 @@ impl Lower<'_, '_, '_> {
         if self.cold() { return self.call(Service::GetSlot, dst, on, slot as u32, name); }
         let slow = self.b.create_block();
         let at = self.slot_word(on, slot, false, slow);
-        let declared = match ty {
-            ir::Type::Bool => Some(abi::BOOL),
-            ir::Type::Int32 => Some(abi::INT32),
-            ir::Type::Int => Some(abi::INT),
-            ir::Type::Float32 => Some(abi::FLOAT32),
-            ir::Type::Num => Some(abi::NUM),
-            ir::Type::Any | ir::Type::Text | ir::Type::Object(_) => None,
-        };
-        self.read_slot(dst, at, declared, Some(slow))?;
+        self.read_slot(dst, at, Self::type_tag(ty), Some(slow))?;
         self.or(slow, |l| l.call(Service::GetSlot, dst, on, slot as u32, name))
     }
 
     /// `on.name = src` where `on` holds an instance of a class with a layout. A bool or number
     /// replaces what is in the slot when that is no reference. Anything else goes to the service,
-    /// which still needs no lookup of the name.
-    fn set_slot(&mut self, src: u32, on: u32, slot: usize, name: u32) -> Result<(), String> {
-        if self.cold() { return self.call(Service::SetSlot, src, on, slot as u32, name); }
+    /// which still needs no lookup of the name, and which converts a value that is not known to have
+    /// the type the field declares.
+    fn set_slot(&mut self, src: u32, on: u32, slot: usize, ty: ir::Type, name: u32) -> Result<(), String> {
+        let fits = ir::infer::fits(&self.build.ir, self.proven(src), ty);
+        let to = slot as u32 | if fits { 0 } else { abi::SLOT_CONVERTS };
+        let tag = Self::type_tag(ty);
+        if self.cold() || !fits && tag.is_none() { return self.call(Service::SetSlot, src, on, to, name); }
         let slow = self.b.create_block();
+        if let Some(tag) = tag.filter(|_| !fits) {
+            let ok = self.has_tag(src, tag);
+            self.check(ok, slow);
+        }
         let at = self.slot_word(on, slot, true, slow);
         self.store_scalar(at, src, slow);
-        self.or(slow, |l| l.call(Service::SetSlot, src, on, slot as u32, name))
+        self.or(slow, |l| l.call(Service::SetSlot, src, on, to, name))
     }
 
     /// The bool a service just stored, as I32.
@@ -2896,7 +2910,7 @@ impl Lower<'_, '_, '_> {
                 let slot = self.slot_of(r(on), name);
                 let name = self.build.pool.add(name);
                 match slot {
-                    Some((slot, _)) => self.set_slot(r(src), r(on), slot, name)?,
+                    Some((slot, ty)) => self.set_slot(r(src), r(on), slot, ty, name)?,
                     None => self.set_cached(r(src), r(on), name)?,
                 }
             }
@@ -3094,8 +3108,8 @@ impl Lower<'_, '_, '_> {
 
             Op::Typed { reg, ty, proven } => self.typed_value(r(reg), *ty, *proven)?,
             Op::UseLayout { class, layout } => {
-                let names = self.layout_names(*layout);
-                self.call(Service::UseLayout, r(class), 0, 0, names)?;
+                let fields = self.layout_fields(*layout);
+                self.call(Service::UseLayout, r(class), 0, 0, fields)?;
             }
 
             Op::Jump { to } => return self.jump(*to),

@@ -5,8 +5,8 @@
 
 use std::rc::Rc;
 
-use lumen_js::embed::{CloneBrand, NativeIdentityOwner, OpResult, TaKind};
 use lumen_bind::CtorRet;
+use lumen_js::embed::{CloneBrand, NativeIdentityOwner, OpResult, TaKind};
 
 use super::*;
 use crate::wasm::exn::{Abort, Exn};
@@ -18,7 +18,8 @@ const STACK_OVERFLOW: &str = "Maximum call stack size exceeded";
 /// The address of the tag that JS exceptions are thrown with, allocated on first use.
 pub(super) fn js_tag(ctx: &mut Ctx) -> usize {
     let ws = ctx.host_mut::<WasmStore>().expect("wasm store");
-    *ws.js_tag.get_or_insert_with(|| ws.store.alloc_tag(&[ValType::ExternRef]))
+    *ws.js_tag
+        .get_or_insert_with(|| ws.store.alloc_tag(&[ValType::ExternRef]))
 }
 
 pub(super) fn tag_object(ctx: &mut Ctx, addr: usize) -> Value {
@@ -27,31 +28,24 @@ pub(super) fn tag_object(ctx: &mut Ctx, addr: usize) -> Value {
 
 pub(super) fn new_tag(ctx: &mut Ctx, descriptor: &Value) -> OpResult<usize> {
     if !matches!(descriptor, Value::Obj(_)) {
-        return Err(type_error("WebAssembly.Tag(): Argument 0 must be a tag type"));
+        return Err(type_error(
+            "WebAssembly.Tag(): Argument 0 must be a tag type",
+        ));
     }
     let parameters = field(ctx, descriptor, "parameters")?;
     if !matches!(parameters, Value::Obj(_)) {
-        return Err(type_error("WebAssembly.Tag(): Argument 0 must be a tag type with 'parameters'"));
+        return Err(type_error(
+            "WebAssembly.Tag(): Argument 0 must be a tag type with 'parameters'",
+        ));
     }
     let mut index = 0;
     let params = ctx.convert_iterable(&parameters, MAX_PARAMS, |ctx, name| {
-        let ty = match &*ctx.coerce_string(&name).map_err(thrown)? {
-            "i32" => ValType::I32,
-            "i64" => ValType::I64,
-            "f32" => ValType::F32,
-            "f64" => ValType::F64,
-            "v128" => ValType::V128,
-            "anyfunc" => ValType::FuncRef,
-            "externref" => ValType::ExternRef,
-            "anyref" => ValType::AnyRef,
-            "eqref" => ValType::EqRef,
-            "exnref" => ValType::ExnRef,
-            _ => {
-                return Err(type_error(format!(
-                    "WebAssembly.Tag(): Argument 0 parameter type at index #{index} must be a value type"
-                )))
-            }
-        };
+        let name = ctx.coerce_string(&name).map_err(thrown)?;
+        let ty = value_type(&name).ok_or_else(|| {
+            type_error(format!(
+                "WebAssembly.Tag(): Argument 0 parameter type at index #{index} must be a value type"
+            ))
+        })?;
         index += 1;
         Ok(ty)
     })?;
@@ -71,7 +65,9 @@ fn to_wasm(ctx: &mut Ctx, value: &Value, ty: ValType) -> OpResult<Val> {
         ValType::I64 if value.bigint_as_i64().is_none() => {
             // Storing into a BigInt64Array element is the engine's ToBigInt64.
             let buffer = ctx.make_array_buffer_from(vec![0; 8]);
-            let cell = ctx.new_typed_array_view(TaKind::I64, &buffer, 0, 1).map_err(thrown)?;
+            let cell = ctx
+                .new_typed_array_view(TaKind::I64, &buffer, 0, 1)
+                .map_err(thrown)?;
             ctx.member_set(&cell, "0", value.clone()).map_err(thrown)?;
             let value = field(ctx, &cell, "0")?;
             js_to_val(ctx, &value, ty)
@@ -87,7 +83,9 @@ impl CtorRet<JsHost, api::ExceptionObject> for NewException {
     fn into_ctor(self, cx: &<JsHost as lumen_bind::Host>::Cx<'_>) -> Result<Value, Value> {
         let args = Rc::clone(&self.0.args);
         let instance = <JsHost as lumen_bind::Host>::construct(cx, self.0)?;
-        <JsHost as lumen_bind::Host>::with_ctx(cx, |ctx: &mut Ctx| trace_payload(ctx, &instance, &args))?;
+        <JsHost as lumen_bind::Host>::with_ctx(cx, |ctx: &mut Ctx| {
+            trace_payload(ctx, &instance, &args)
+        })?;
         Ok(instance)
     }
 }
@@ -115,7 +113,11 @@ pub(super) fn new_exception(
             let trace = field(ctx, options, "traceStack")?;
             ctx.to_boolean(&trace)
         }
-        _ => return Err(type_error("WebAssembly.Exception(): Argument 2 is not an object")),
+        _ => {
+            return Err(type_error(
+                "WebAssembly.Exception(): Argument 2 is not an object",
+            ))
+        }
     };
     let params = tag_params(ctx, tag);
     if values.len() != params.len() {
@@ -133,15 +135,24 @@ pub(super) fn new_exception(
     } else {
         None
     };
-    Ok(NewException(api::ExceptionObject { tag, args: args.into(), stack }))
+    Ok(NewException(api::ExceptionObject {
+        tag,
+        args: args.into(),
+        stack,
+    }))
 }
 
 /// `Object.prototype.toString` names these interfaces with their namespace.
 pub(super) fn qualify_string_tags(ctx: &mut Ctx) -> OpResult<()> {
-    let Some(key) = ctx.well_known_symbol("toStringTag") else { return Ok(()) };
+    let Some(key) = ctx.well_known_symbol("toStringTag") else {
+        return Ok(());
+    };
     for (constructor, name) in [
         (ctx.class_constructor::<api::TagObject>(), "WebAssembly.Tag"),
-        (ctx.class_constructor::<api::ExceptionObject>(), "WebAssembly.Exception"),
+        (
+            ctx.class_constructor::<api::ExceptionObject>(),
+            "WebAssembly.Exception",
+        ),
     ] {
         let prototype = field(ctx, &constructor, "prototype")?;
         let descriptor = ctx.plain_object(&[
@@ -150,7 +161,8 @@ pub(super) fn qualify_string_tags(ctx: &mut Ctx) -> OpResult<()> {
             ("enumerable", Value::Bool(false)),
             ("configurable", Value::Bool(true)),
         ]);
-        ctx.define_property_value(&prototype, key.clone(), &descriptor).map_err(thrown)?;
+        ctx.define_property_value(&prototype, key.clone(), &descriptor)
+            .map_err(thrown)?;
     }
     Ok(())
 }
@@ -186,7 +198,10 @@ pub(super) fn exception_arg(
 /// Trace the JS values in an exception's payload from its object, so a payload that refers back to
 /// the exception does not keep both alive.
 fn trace_payload(ctx: &mut Ctx, object: &Value, args: &[Val]) -> Result<(), Value> {
-    if args.iter().any(|arg| matches!(arg, Val::Extern(Value::Obj(_)))) {
+    if args
+        .iter()
+        .any(|arg| matches!(arg, Val::Extern(Value::Obj(_))))
+    {
         ctx.set_native_identity_owner::<api::ExceptionObject>(object)
             .map_err(|error| error.to_value(ctx))?;
     }
@@ -212,7 +227,8 @@ pub(super) fn abort_to_js(ctx: &mut Ctx, abort: Abort) -> Value {
     let exn = match abort {
         Abort::Trap(message) => {
             let error = error_value(ctx, api::RuntimeError, &message);
-            return match ctx.define_native_private_value_slot(&error, TRAP_SLOT, Value::Bool(true)) {
+            return match ctx.define_native_private_value_slot(&error, TRAP_SLOT, Value::Bool(true))
+            {
                 Ok(()) => error,
                 Err(failure) => failure,
             };
@@ -224,7 +240,10 @@ pub(super) fn abort_to_js(ctx: &mut Ctx, abort: Abort) -> Value {
         return object.clone();
     }
     if exn.tag == js_tag(ctx) {
-        return exn.args.first().map_or(Value::Undefined, |thrown| val_to_js(ctx, thrown));
+        return exn
+            .args
+            .first()
+            .map_or(Value::Undefined, |thrown| val_to_js(ctx, thrown));
     }
     let object = ctx.new_instance(api::ExceptionObject {
         tag: exn.tag,
@@ -268,7 +287,9 @@ fn uncatchable(ctx: &mut Ctx, error: &Value) -> bool {
     else {
         return false;
     };
-    let message = ctx.member_get(&Value::Obj(message), "value").unwrap_or_default();
+    let message = ctx
+        .member_get(&Value::Obj(message), "value")
+        .unwrap_or_default();
     if !ctx.values_strict_equal(&message, &Value::str(STACK_OVERFLOW)) {
         return false;
     }

@@ -1,28 +1,14 @@
-"""Small independent source programs for standalone AOT console probes.
+"""Small independent functions, one per language feature, with their expected values.
 
-All entries return a scalar so the guest driver can check the same vectors.
-A feature without an equivalent fixture in a language stays untested.
+All entries return a number, so every language checks the same vectors. probes.py makes one program
+per language of them. A feature without an equivalent in a language stays untested.
 """
 from textwrap import indent
-
-from suite_inventory import DATA, read
 
 LANGUAGES = {"javascript": "js", "typescript": "ts", "lua": "lua", "luau": "luau",
              "python": "py", "gdscript": "gd", "pascal": "pas"}
 
 INPUTS = [(4, 2), (-3, 1), (0, 3), (5, 0)]
-# Managed coverage uses the very same source files, inputs and oracle as
-# the scalar matrix. An entry here becomes a required native guest test.
-PLANS = {lang: read(DATA / (lang + ".json")) for lang in LANGUAGES}
-
-
-def assigned(profile):
-    return {lang: tuple(plan["profiles"][profile]) for lang, plan in PLANS.items()
-            if plan["profiles"][profile]}
-
-
-STORAGE = assigned("storage")
-CALLS = assigned("calls")
 # Independent expected values, including both sides of branches and zero iterations.
 EXPECTED = {
     "logical_shift": [1, 9223372036854775806, 0, 5],

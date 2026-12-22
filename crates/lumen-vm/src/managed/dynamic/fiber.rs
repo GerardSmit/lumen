@@ -863,6 +863,10 @@ impl Context {
                 let target = if kind == PROMISE { self.promise_resolve(&x)? } else { x };
                 self.subscribe_any(&target, Reaction::Resume(fiber.clone()))
             }
+            // What it awaits only gives the other jobs a turn.
+            Ok(Resumption::Yielded(v)) if kind == TASK && first(v.clone()).is_nil() => {
+                self.queue_work(Work::React { reaction: Reaction::Resume(fiber.clone()), outcome: Settled::Fulfilled(Value::NIL) })
+            }
             Ok(Resumption::Yielded(_)) => self.raise(abi::NOT_YIELDABLE),
             Err(EXCEPTION) => {
                 let reason = self.caught()?;
@@ -888,8 +892,13 @@ impl Context {
         if matches!(outcome, Settled::Rejected(_)) && !handled && kind == PROMISE && reactions.is_empty() {
             self.push(&mut *self.state().fibers.unhandled.borrow_mut(), p.clone())?;
         }
+        let at_once = kind == TASK && self.rules().has(Rules::COMPLETION_RESUMES);
         for reaction in reactions {
-            self.queue_work(Work::React { reaction, outcome: outcome.clone() })?;
+            if at_once && matches!(reaction, Reaction::Resume(_)) {
+                self.react(reaction, outcome.clone())?;
+            } else {
+                self.queue_work(Work::React { reaction, outcome: outcome.clone() })?;
+            }
         }
         Ok(())
     }
@@ -1833,6 +1842,14 @@ service! {
                 }
                 Some(_) => {}
                 None => {
+                    if let Some(role) = ctx.hook(&value, Hook::Await) {
+                        let made = ctx.call_value(&role, ctx.single(value)?)?;
+                        let iterator = ctx.iterate(&made, 3)?;
+                        return ctx.suspend(Vec::new(), false, iterator, Some(imm));
+                    }
+                    if ctx.state().module.hooks[Hook::Await as usize] != abi::NONE {
+                        return ctx.raise_with(TYPE, abi::MSG_NOT_AWAITABLE, vec![ctx.kind_name(&value)]);
+                    }
                     r.set(a, value);
                     return Ok(());
                 }

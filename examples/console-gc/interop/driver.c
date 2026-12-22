@@ -1,28 +1,13 @@
-/* Independent programs share a host. interop.py prepends the exact
-   import declarations from the compiled link reports. */
+/* The C side of the generated module in interop.py. */
 #include <stdint.h>
 
-extern uint32_t counter_start(void);
-extern uint32_t failed_start(void);
-extern uint32_t graph_start(void);
-extern uint32_t cycle_start(void);
-extern double graph_read(double);
-extern double graph_update(double);
-extern double graph_shared(double);
-static volatile uint32_t order;
-
-double host_order(double n) {
-    order = 10 * order + (uint32_t)n;
-    return n;
-}
-extern double counter_add(double x);
-extern double counter_read(double x);
-extern double counter_bytes(double x);
-extern double counter_lengthResult(double x);
+extern double call_sum(double, double);
+extern uint32_t call_bytes(const uint8_t *, uint32_t);
 
 typedef uint32_t (*sdk_query)(const char *, uint32_t);
 static sdk_query query_length;
 static volatile unsigned calls;
+
 double host_sum(double a, double b) {
     ++calls;
     return a * 2 + b;
@@ -34,8 +19,8 @@ uint32_t host_bytes(const uint8_t *p, uint32_t length) {
     if (length == 0) return 0;
     if (!p) return 1;
     if (length == 4) {
-        /* UTF-8 bytes include an embedded zero. Return the largest uint32
-           to catch a sign extension on the way back into a JS Number. */
+        /* UTF-8 bytes with an embedded zero. The largest result catches a sign extension on
+           the way back. */
         return p[0] == 'A' && p[1] == 0 && p[2] == 0xc3 && p[3] == 0xa9 ? UINT32_MAX : 0;
     }
     return query_length((const char *)p, length);
@@ -64,29 +49,21 @@ unsigned lumen_test_cases(unsigned char *codes, sdk_query query, uint32_t *peak)
 #else
 unsigned lumen_test_cases(unsigned char *codes, sdk_query query) {
 #endif
+    static const uint8_t mixed[] = {'A', 0, 0xc3, 0xa9};
+    static const uint8_t text[] = {'a', 'b', 'c'};
     query_length = query;
-    codes[0] = calls != 0 || counter_start() || counter_start() || calls != 1;
-    codes[1] = counter_read(0) != 4 || counter_add(3) != 11 || counter_read(1) != 12;
-    codes[2] = counter_start() || counter_add(-2) != 20 || calls != 3;
-    codes[3] = failed_start() != 0x4c000211u || failed_start() != 0x4c000211u || calls != 4;
     guard lazy = {0, 0}, partial = {0, 0};
     unsigned attempts = 0;
-    codes[4] = lumen_v1_initialize(&lazy, 1, attempt, &attempts) != 17 || attempts != 1 ||
+    codes[0] = lumen_v1_initialize(&lazy, 1, attempt, &attempts) != 17 || attempts != 1 ||
                lumen_v1_initialize(&lazy, 1, attempt, &attempts) || attempts != 2 ||
                lumen_v1_initialize(&lazy, 1, attempt, &attempts) || attempts != 2;
-    codes[5] = lumen_v1_initialize(&partial, 0, cycle, &partial) != 0;
-    codes[6] = counter_read(1) != 21;
-    codes[7] = byte_calls != 4 || counter_bytes(0) != 4294967297.0;
-    codes[8] = order != 0 || graph_start() || graph_start() || order != 1234 ||
-               graph_read(0) != 11;
-    codes[9] = graph_update(7) != 8 || graph_read(1) != 20 ||
-               graph_shared(2) != 10 || graph_read(0) != 20 || order != 1234;
-    codes[10] = cycle_start() != 0x4c000211u || cycle_start() != 0x4c000211u || order != 12345;
-    codes[11] = counter_lengthResult(0) == 3 && counter_add(1) == 41 &&
-               counter_read(0) == 41 && calls == 5 ? 0 : 254;
+    codes[1] = lumen_v1_initialize(&partial, 0, cycle, &partial) != 0;
+    codes[2] = calls != 0 || call_sum(4, 3) != 11 || call_sum(-0.5, 0.25) != -0.75 || calls != 2;
+    codes[3] = call_bytes(mixed, 4) != UINT32_MAX || call_bytes(0, 0) != 0 || byte_calls != 2;
+    codes[4] = call_bytes(text, 3) == 3 && byte_calls == 3 ? 0 : 254;
     query_length = 0;
 #if LUMEN_TEST_DEVICE
     *peak = lumen_test_peak();
 #endif
-    return 12;
+    return 5;
 }

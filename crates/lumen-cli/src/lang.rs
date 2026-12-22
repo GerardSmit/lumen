@@ -368,10 +368,6 @@ pub fn help_text(lang: Option<Lang>) -> String {
     if cfg!(feature = "llvm") {
         s.push_str(
             "  lumen-cli compile FILE --backend llvm [--emit llvm-bc|llvm-ir|obj] [-o OUTPUT]
-  lumen-cli --llvm FILE            compile on first use with LLVM
-  lumen-cli --llvm-stats --llvm FILE   report LLVM entries, exits and numeric calls
-  lumen-cli --llvm-bitcode BC FILE use trusted LLVM bitcode with the original input
-  lumen-cli --llvm-library LIB FILE use a trusted linked LLVM module without LLVM
 ",
         );
     }

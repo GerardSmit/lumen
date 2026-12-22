@@ -1040,6 +1040,35 @@ fn a_function_that_gets_out_of_sight_has_unknown_parameters() {
 }
 
 #[test]
+fn a_host_call_takes_part_in_inference_and_keeps_to_declared_types() {
+    let mut b = Builder::new("main", 0);
+    let (f, arg, target, out) = (b.reg(), b.reg(), b.reg(), b.reg());
+    b.emit(Op::Closure { dst: f, function: 1, captures: vec![] });
+    b.set_global("twice", f);
+    b.constant(arg, Const::Int(3));
+    b.get_global(target, "twice");
+    b.call(out, target, [arg]);
+    b.ret([out]);
+    let mut m = module(vec![b.finish().unwrap(), doubler()]);
+    assert_eq!(infer::module(&m)[1].get(0, 0), Type::Int);
+    let export = m.export_numeric("twice", 1).unwrap();
+    assert_eq!(m.exports, [(export, 2)]);
+    assert_eq!(infer::module(&m)[1].get(0, 0), Type::Any);
+    let call = m.functions[2].code.iter().position(|i| matches!(i.op, Op::Call { .. })).unwrap();
+    assert_eq!(infer::module(&m)[2].get(call, 0), Type::Num);
+
+    let mut declared = doubler();
+    declared.param_types = vec![Type::Int];
+    let mut m = module(vec![doubler(), declared]);
+    m.exports = vec![("whole".into(), 1)];
+    m.export_numeric("whole", 1).unwrap();
+    let converted = |i: &Inst| matches!(i.op, Op::Convert { dst: 0, src: 0, to: crate::aot_abi::dynamic::INT, narrow: Narrow::Check });
+    assert!(m.functions[2].code.iter().any(converted));
+    m.functions[1].param_types = vec![Type::Text];
+    assert!(m.export_numeric("whole", 1).unwrap_err().contains("parameter 1 of whole"));
+}
+
+#[test]
 fn computed_global_writes_keep_argument_and_result_types_open() {
     let mut b = Builder::new("main", 0);
     let (f, arg, target, out) = (b.reg(), b.reg(), b.reg(), b.reg());

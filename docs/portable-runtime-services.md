@@ -161,14 +161,10 @@ inventory distinct from the smaller feature fixture.
 
 ### Classifications, evidence and costs
 
-The [language plans](../examples/console-gc/conformance/README.md)
-combine a pinned, sorted inventory with explicit required and excluded
-IDs. A digest covers the exact set still pending. Changing a source list
-therefore requires a review even when the new cases cannot compile. The
-normal CI gate checks every assignment. A release check additionally
-requires an empty pending set. Local script hashes cover the expected
-outputs and shared fixtures. Shared inventories retain separate results
-for each language.
+The language plans of this phase combined a pinned, sorted inventory with explicit required
+and excluded IDs. They belonged to the standalone exporter and are gone with it. The
+[acceptance list](../examples/console-gc/programs/acceptance.json) of the program runner takes their
+place: it names each program with the operations it covers.
 
 An example is credited only to the frontend and ABI that ran it. A
 projected numeric assertion from Test262 is useful differential evidence

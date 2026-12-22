@@ -828,14 +828,6 @@ Object.defineProperties = function (o, props) { for (const k of Object.keys(prop
 "#,
     ),
     (
-        "asinh|acosh|atanh|expm1|log1p",
-        "Math.asinh = function (x) { return Math.log(x + Math.sqrt(x * x + 1)); };\n\
-         Math.acosh = function (x) { return Math.log(x + Math.sqrt(x * x - 1)); };\n\
-         Math.atanh = function (x) { return 0.5 * Math.log((1 + x) / (1 - x)); };\n\
-         Math.expm1 = function (x) { return Math.exp(x) - 1; };\n\
-         Math.log1p = function (x) { return Math.log(1 + x); };\n",
-    ),
-    (
         "groupBy",
         r#"Object.groupBy = function (items, f) { const o = {}; let i = 0; for (const x of items) { const k = f(x, i++); if (o[k] === undefined) o[k] = []; o[k].push(x); } return o; };
 Map.groupBy = function (items, f) { const m = new Map(); let i = 0; for (const x of items) { const k = f(x, i++); if (!m.has(k)) m.set(k, []); m.get(k).push(x); } return m; };

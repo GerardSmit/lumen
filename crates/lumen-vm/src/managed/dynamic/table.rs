@@ -136,6 +136,19 @@ pub(super) struct Shape {
     previous: alloc::rc::Weak<Shape>,
     /// A layout the program keeps until it ends, as it keeps every grown shape.
     kept: bool,
+    /// What the fields of a layout declare, in slot order. Empty when none declares anything.
+    declared: Box<[Declared]>,
+}
+
+/// What a field of a layout holds, which every store keeps to.
+#[derive(Clone)]
+pub(super) enum Declared {
+    Any,
+    /// A number or bool of this tag.
+    Tag(u32),
+    Text,
+    /// NIL, or an instance of a class whose slots start with these names.
+    Object(Rc<[Value]>),
 }
 
 /// The most names a shape grows to. A table with more keeps its fields in the hashed part.
@@ -149,12 +162,14 @@ const MAX_NEXT: usize = 32;
 impl Shape {
     /// The fields of a class with a layout.
     pub(super) fn layout(names: Box<[Value]>, kept: bool) -> Self {
-        Self { names, grown: None, next: core::cell::RefCell::new(Vec::new()), previous: Default::default(), kept }
+        Self { names, grown: None, next: core::cell::RefCell::new(Vec::new()), previous: Default::default(), kept, declared: Box::default() }
     }
+
+    pub(super) fn declaring(self, declared: Box<[Declared]>) -> Self { Self { declared, ..self } }
 
     /// The shape without names that the tables of `kind` grow from.
     pub(super) fn root(kind: u32) -> Rc<Self> {
-        Rc::new(Self { names: Box::default(), grown: Some((Box::default(), kind)), next: core::cell::RefCell::new(Vec::new()), previous: Default::default(), kept: true })
+        Rc::new(Self { names: Box::default(), grown: Some((Box::default(), kind)), next: core::cell::RefCell::new(Vec::new()), previous: Default::default(), kept: true, declared: Box::default() })
     }
 
     fn grows(&self) -> bool { self.grown.is_some() }
@@ -180,7 +195,7 @@ impl Shape {
         more.push(hash);
         let shape = Rc::new(Self {
             names: names.into_boxed_slice(), grown: Some((more.into_boxed_slice(), *kind)), next: core::cell::RefCell::new(Vec::new()),
-            previous: Rc::downgrade(self), kept: true,
+            previous: Rc::downgrade(self), kept: true, declared: Box::default(),
         });
         if self.next.borrow_mut().try_reserve(1).is_err() { return None; }
         self.next.borrow_mut().push(shape.clone());
@@ -506,7 +521,20 @@ impl Table {
     pub(super) fn set_slot(&mut self, slot: usize, name: &Value, value: Value) -> Result<Value, Value> {
         if self.flags & (READONLY | CLOSED) != 0 || slot >= self.count() { return Err(value); }
         // A missing fixed slot may have a setter in the hashed part.
-        self.replace_at(slot, name, value)
+        self.replace_slot(slot, name, value)
+    }
+
+    /// What the layout of this instance declares about its field at `slot`, when it declares anything.
+    pub(super) fn declared_at(&self, slot: usize) -> Option<&Declared> {
+        // A value type keeps the fields of its layout as elements.
+        let f = self.fixed.as_ref().filter(|f| self.kind == abi::VALUE || f.slots.len() == f.shape.declared.len())?;
+        f.shape.declared.get(slot).filter(|d| !matches!(d, Declared::Any))
+    }
+
+    /// [`Table::declared_at`] of the field `same` finds.
+    pub(super) fn declared_named(&self, same: impl FnMut(&Value) -> bool) -> Option<&Declared> {
+        let f = self.fixed.as_ref().filter(|f| !f.shape.declared.is_empty())?;
+        self.declared_at(f.shape.names.iter().position(same)?)
     }
 
     /// The position of the fixed field a key of hash `hash` names, whether it is set or not.
@@ -701,15 +729,19 @@ impl Table {
         match &entry.val { Prop::Plain(v) => Some(v), _ => None }
     }
 
+    fn replace_slot(&mut self, slot: usize, key: &Value, value: Value) -> Result<Value, Value> {
+        match self.fixed.as_mut() {
+            Some(f) if f.slots[slot].tag() != abi::HOLE && f.shape.names[slot].same(key) => Ok(core::mem::replace(&mut f.slots[slot], value)),
+            _ => Err(value),
+        }
+    }
+
     /// Replace the plain value of the entry at `pos` when its key is the very object `key`.
-    /// Returns the old value, or the new one when that entry is another.
+    /// Returns the old value, or the new one when that entry is another or declares what it holds.
     pub(super) fn replace_at(&mut self, pos: usize, key: &Value, value: Value) -> Result<Value, Value> {
         let fixed = self.count();
         if pos < fixed {
-            return match self.fixed.as_mut() {
-                Some(f) if f.slots[pos].tag() != abi::HOLE && f.shape.names[pos].same(key) => Ok(core::mem::replace(&mut f.slots[pos], value)),
-                _ => Err(value),
-            };
+            return if self.declared_at(pos).is_some() { Err(value) } else { self.replace_slot(pos, key, value) };
         }
         let pos = pos - fixed;
         if self.map.get(pos).is_none_or(|e| !e.key.same(key)) { return Err(value); }

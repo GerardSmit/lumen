@@ -18,6 +18,8 @@ const STACK: u32 = 920 * 1024;
 const JOB_BATCH: u32 = 256;
 const JOB_ROUNDS: u32 = 65_536;
 const OK: u32 = 0;
+/// Jobs remain after a bounded run.
+const SUSPENDED: u32 = 6;
 const UNSUPPORTED: u32 = 3;
 
 type Output = unsafe extern "C" fn(channel: u32, bytes: *const u8, length: u32);
@@ -96,7 +98,7 @@ pub extern "C" fn lumen_run() -> u32 {
         if status == OK { status = lumen_program_main(ctx); }
         for _ in 0..JOB_ROUNDS {
             let mut ran = 0;
-            if status != OK { break; }
+            if status != OK && status != SUSPENDED { break; }
             status = lumen_v1_run_jobs(ctx, JOB_BATCH, ptr::from_mut(&mut ran));
             if ran == 0 { break; }
         }

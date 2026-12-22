@@ -52,7 +52,7 @@ Each of the 11 emulators passed every assigned small example below. Scalar, stor
 | Pascal Script | 12 | 4 | 1 | 0 | 187/187 | 14 | 11/11 | 15 |
 | **Total** | **85** | **43** | **26** | **28** | **2,002/2,002** | **118** | **908/908** | Shared inventories |
 
-The [per-language plans](../examples/console-gc/conformance/) give exact names and assignments. [feature_sources.py](../examples/console-gc/feature_sources.py), `Probes.cs` and [suspension.py](../examples/console-gc/suspension.py) contain the small programs and expectations.
+The per-language plans give exact names and assignments. [feature_sources.py](../examples/console-gc/feature_sources.py), `Probes.cs` and `suspension.py` contain the small programs and expectations.
 
 | Group | Which source behaviors were exercised |
 |---|---|
@@ -83,7 +83,7 @@ The latest matrix's generic suite rows can show dashes because the local archive
 
 ### Original programs and the independent numeric projection
 
-[originals.py](../examples/console-gc/originals.py) and [output.py](../examples/console-gc/output.py) pair each script with its origin, expected output or assertions, export contract and guest record. P18 reported **8,594 observations across 908 assignments**. Look under `phase8k/languages/originals/{set-*,lines-*}/` for `origin.json`, `hosted.json`, `cases.bc.json`, `cases.ll` and `driver.c`. Several labels share sources.
+`originals.py` and `output.py` pair each script with its origin, expected output or assertions, export contract and guest record. P18 reported **8,594 observations across 908 assignments**. Look under `phase8k/languages/originals/{set-*,lines-*}/` for `origin.json`, `hosted.json`, `cases.bc.json`, `cases.ll` and `driver.c`. Several labels share sources.
 
 * **JS and TS** each ran 124 unchanged Test262 scripts on DS and GameCube, and 18 of those on every other target. Each ran in default and strict modes. The hosted oracle used the Test262 harness. The guest linked a typed numeric SameValue comparator with optional literal message bytes. The TS path ran these same JS-compatible inputs through the TS loader. None of the eight dedicated TS fixture IDs earned a pass.
 * **Lua and Luau** share the Luau frontend and a 58-file inventory. Neither extension has a required original yet. The evidence says nothing about a separate stock Lua implementation.
@@ -91,11 +91,11 @@ The latest matrix's generic suite rows can show dashes because the local archive
 * **GDScript** ran `parser/features/while.gd`. The five lines 0 through 4 agreed with hosted Lumen and the recorded Godot output. There was no live Godot engine in the guest.
 * **Pascal** ran `operators.pas`. All 23 lines matched the corpus output and hosted Lumen.
 
-**Skipped, separately.** The older Test262 numeric extractor ran 88 of 53,575 files, 6,814 assertions per console, or 968 file/target assignments. It skipped 53,487 files per console. `phase8k/emulator-ds/consoles/reports/summary.json` records 31,494 needing harness, mode or negative handling, 21,982 outside the numeric subset, 10 with no executable assertions and one beyond the scalar adapter size limit. These are four groups per target, 44 in the broad run. A file can be skipped by that extractor and independently pass as an original. Neither projection results nor unassigned IDs are reviewed exclusions. [suites.json](../examples/console-gc/conformance/suites.json) pins the inventories. Every language has zero reviewed exclusions and an open release gate.
+**Skipped, separately.** The older Test262 numeric extractor ran 88 of 53,575 files, 6,814 assertions per console, or 968 file/target assignments. It skipped 53,487 files per console. `phase8k/emulator-ds/consoles/reports/summary.json` records 31,494 needing harness, mode or negative handling, 21,982 outside the numeric subset, 10 with no executable assertions and one beyond the scalar adapter size limit. These are four groups per target, 44 in the broad run. A file can be skipped by that extractor and independently pass as an original. Neither projection results nor unassigned IDs are reviewed exclusions. `suites.json` pins the inventories. Every language has zero reviewed exclusions and an open release gate.
 
 ## What the compiler and runtime actually support
 
-**General** below means a reusable mechanism within its stated contract. **Restricted** means that only a named subset is implemented. **Shape-specific** flags a restricted recognizer tied to an incidental program layout. **Unsupported** applies to the specified standalone path. **Unverified** means the available runs cannot decide. These assessments are a source audit. The existing [coverage script](../examples/console-gc/conformance.py) classifies assignments and pending inventories only. It does not yet publish a separate machine-readable operation assessment.
+**General** below means a reusable mechanism within its stated contract. **Restricted** means that only a named subset is implemented. **Shape-specific** flags a restricted recognizer tied to an incidental program layout. **Unsupported** applies to the specified standalone path. **Unverified** means the available runs cannot decide. These assessments are a source audit. The existing coverage script classifies assignments and pending inventories only. It does not yet publish a separate machine-readable operation assessment.
 
 ### Shared mechanisms
 
@@ -145,7 +145,7 @@ The guard against a wrong framework method, uninitialized field, incompatible si
 [consoles.yml](../.github/workflows/consoles.yml) is configured for matching pull requests, pushes to `main` and manual dispatch. The following describes the checked-out YAML. Its local syntax and runner checks passed, but execution on GitHub remains unverified.
 
 1. `tools` builds and uploads the shared CLI, console Test262 runner, contract example and package producer. `optional-exports` checks isolated CLI profiles. `checks` audits pinned source inventories, compiler and VM features, dependency isolation and harness behavior. Rust, pip, suite tree and platform SDK caches are separate.
-2. `languages` creates eight independent, fail-fast-disabled preparations. Each prepares its source, hosted values and relevant portable bitcode, ABI reports, negative records and original scripts. [managed_inputs.py](../examples/console-gc/managed_inputs.py) checks identities and digests before reuse. These jobs share a compiler binary, so a failed shared tools build can block them all.
+2. `languages` creates eight independent, fail-fast-disabled preparations. Each prepares its source, hosted values and relevant portable bitcode, ABI reports, negative records and original scripts. `managed_inputs.py` checks identities and digests before reuse. These jobs share a compiler binary, so a failed shared tools build can block them all.
 3. `emulator` has 11 fail-fast-disabled jobs. Each consumes available language artifacts, emits target objects, links and boots SDK test images. A language failure can leave other languages runnable. An SDK or emulator failure can affect a whole target. This is an eight-by-eleven **result matrix** implemented with two job matrices. There are no 88 isolated language/platform runners. Vita selects Ubuntu 26.04, the other main jobs Ubuntu 24.04. WSL used local SDK and emulator path overrides, particularly for Vita, PSX and Mega Drive.
 4. `summary` always attempts to collect `emulator-*` and publish `console-coverage`. Missing required evidence fails. It runs `conformance.py --matrix` without `--release`, so a green required set can coexist with pending inventories. `gba-arm` separately replays already built GBA images with ARM64 mGBA on `ubuntu-24.04-arm`. The other ARM guests still use the ordinary host matrix. `hosted_test262` and `device_metrics` are optional dispatch inputs. The former is a hosted VM run and the latter only prepares physical test evidence.
 

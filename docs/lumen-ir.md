@@ -43,7 +43,7 @@ A `Module` is a closed program:
 |---|---|
 | `functions` | Every function that can run |
 | `init` | Module bodies in order, called without arguments |
-| `exports` | Functions published as globals |
+| `exports` | Functions published as globals. `Module::export_numeric` adds one that a C host calls with numbers: it brings each number to the type the parameter declares, and refuses a parameter that holds text or an object |
 | `rules` | What operators and accesses do where languages differ (`Rules`). The default of every function and operation |
 | `usual` | Which number type untyped operands usually have. Only a hint for speed |
 | `suspends` | Whether an ordinary call can suspend the program |
@@ -116,6 +116,13 @@ need an asynchronous function and suspend through the same `Await` as every othe
 asynchronous generator is its own iterator, `Hook::IterateAsync` names the iterator of other objects
 (without it the ordinary iterator is used and each value is awaited), and `NextAsync` and
 `CloseAsync` await what the iterator answers.
+
+An `Await` takes promises and running functions in every language. Another object is awaited through the
+iterator that `Hook::Await` names: the waiting function suspends with every value it yields and continues
+with its result. Where a language names that hook, awaiting an object without it raises `TYPE` with
+`MSG_NOT_AWAITABLE`. In the other languages such an object is its own result. With the rule
+`COMPLETION_RESUMES` the functions that wait for an asynchronous function continue at once when it finishes,
+inside its last step. Without it they continue from the job queue.
 
 `GetPath` reads a global and then a field of each other name, which a language may look up ahead as a
 whole. `GetHostField` reads a field of a value that the source declares to be of a host's type. Both are
@@ -291,7 +298,7 @@ lookups are the point: a handheld with a slow processor and a few megabytes pays
 
 | Where | Meaning |
 |---|---|
-| `Function.param_types` | What every caller passes. The parameters have these types at entry, with nothing checked. Missing entries are `Any`, and the list may not be longer than `params` |
+| `Function.param_types` | What every caller passes. The parameters have these types at entry, with nothing checked. Missing entries are `Any`, and the list may not be longer than `params`. A call through a value counts too: where a function can be stored and then called with anything, convert at the start of the body instead |
 | `Function.result` | What the function returns first |
 | `b.typed(reg, ty, proven)` | From here on `reg` has type `ty`. With `proven` the language guarantees it and the operation costs nothing. Without it the operation checks and raises `TYPE`: the tag for a number or bool, the payload for `Text`, and the class for `Object` |
 | `b.expect(reg, ty)`, `Function.expects` | The source says that `reg` holds a `ty` here, and nothing promises it: an annotation the language never checks. Only a hint. A value of another type is no error and changes nothing the program does |
@@ -333,8 +340,14 @@ base at the same places, so a register of type `Object(base)` may hold it.
   layout is stored in the hashed part. An accessor for a name in the layout moves that name out of its slot.
 - A class with a layout must have no field hooks (setters of its field names, a missing-field handler, field
   roles that intercept reads and writes): the inline access does not call them.
-- An unproven `Typed` to `Object(layout)` checks that the object has slots that start with the names of that
-  layout, which is how a language checks a cast.
+- An unproven `Typed` to `Object(layout)` checks that the value is NIL or has slots that start with the names
+  of that layout, which is how a language checks a cast.
+
+- `Object(layout)` is an instance of that class, one that extends it, or NIL. Reading a field of NIL is an
+  error of the ordinary kind.
+- A field of a layout keeps the type it declares, whichever way it is stored. A store that is not known to
+  have that type converts to a number or bool as `Convert` with `Narrow::Wrap` does, and raises `TYPE` for a
+  text or class that does not fit. So a read may rely on the type.
 
 ## 5. Checks
 

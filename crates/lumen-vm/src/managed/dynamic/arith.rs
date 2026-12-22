@@ -1038,7 +1038,7 @@ impl Context {
         Ok(acc)
     }
 
-    fn convert(&self, v: &Value, tag: u32, mode: u32) -> Res<Value> {
+    pub(in crate::managed::dynamic) fn convert(&self, v: &Value, tag: u32, mode: u32) -> Res<Value> {
         let source = match v.tag() {
             abi::BOOL => Some(Nv::Int(i64::from(v.word().bits != 0))),
             _ => self.operand(v, true),

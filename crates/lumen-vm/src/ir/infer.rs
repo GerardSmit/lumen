@@ -372,6 +372,11 @@ impl State {
     }
 }
 
+/// Whether every value of type `a` has type `b`.
+pub(crate) fn fits(m: &Module, a: Type, b: Type) -> bool {
+    b == Type::Any || a == b || matches!((a, b), (Type::Object(x), Type::Object(y)) if extends(m, x, y))
+}
+
 fn extends(m: &Module, mut a: LayoutId, b: LayoutId) -> bool {
     for _ in 0..=m.layouts.len() {
         if a == b { return true; }
@@ -464,7 +469,7 @@ struct Cx<'a> {
 /// The guest can replace a global with a computed key when the globals
 /// object is reachable, even if the spelling never occurs as a literal.
 /// This affects proofs, independently of library trimming at link time.
-fn exposes_globals(m: &Module) -> bool {
+pub(crate) fn exposes_globals(m: &Module) -> bool {
     m.library.reflects || m.mentions_intrinsic(|id| matches!(id, Intrinsic::Globals | Intrinsic::NilToGlobals))
 }
 

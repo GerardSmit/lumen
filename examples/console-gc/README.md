@@ -9,21 +9,16 @@ moves a counted root between them, calls the compiled function and polls
 the GC. The [test header](console_gc.h) documents ownership. For full Luau
 scripts on a hosted machine, see [the desktop test](../../docs/console-gc.md#reproduce-the-checks).
 
-The compiled function needs a standalone export (`--llvm-function` and
-`--llvm-params`). The Lumen CLI no longer has these options. `check.py --lumen`,
-the archive build of `ci.py` and `m68000.py` still pass them, so they stop at the
-compile step. `check.py` without `--lumen`, the host unit tests and the
-[standalone programs](TESTING.md#standalone-programs) do not need them.
-The [LLVM backend](../../docs/llvm.md) compiles whole programs against the
-dynamic runtime, which provides tables, closures, exceptions and other dynamic
-behavior.
+The compiled function is the movement kernel of the
+[console_contract example](../../crates/lumen-llvm/examples/console_contract.rs).
+It builds the kernel with the shared IR and the `lumen-llvm` backend.
+[move.luau](move.luau) is the same function in Luau. For whole programs of every
+language, use the [LLVM backend](../../docs/llvm.md) with the dynamic runtime,
+which provides tables, closures, exceptions and other dynamic behavior.
 
-See [Test compiled game updates](GAME.md) for test functions
-and a shared actor with up to 64 numeric fields.
+See [Script a game from C](GAME.md) for a C game loop that drives a script of
+every language, and for the actors that C and native code share.
 For a local or CI run, start with [Testing all consoles](TESTING.md).
-The [shared suite](cases/suite.json) feeds the same managed scene to
-JavaScript, TypeScript, Luau, Lua, Python, GDScript and Pascal.
-It runs in each emulator and reports individual cases as JSON and JUnit.
 
 ## Build and run the CPU checks
 
@@ -36,14 +31,16 @@ on Windows. Use a virtual environment for the Python dependencies.
 ```sh
 rustup component add rust-src --toolchain nightly
 python -m pip install unicorn==2.1.4 pyelftools==0.33 llvmlite==0.50.0
-python -B examples/console-gc/check.py --only ds gc wii
+cargo build --locked -p lumen-llvm --example console_contract
+python -B examples/console-gc/check.py --client --only ds gc wii \
+  --compiler target/debug/examples/console_contract
 ```
 
 Omit `--only` to test every selection in the table below. Use
 `--target-dir PATH` consistently on all Python commands to change the default
-`examples/console-gc/target`. Without `--lumen`, `check.py` runs just the
-Rust collector with emulated platform hooks. That mode needs neither
-llvmlite nor the Lumen CLI. The host unit tests also work with stable Rust.
+`examples/console-gc/target`. Without `--compiler`, `check.py` runs just the
+Rust collector with emulated platform hooks. That mode does not need
+llvmlite. The host unit tests also work with stable Rust.
 
 ```sh
 cargo test --manifest-path examples/console-gc/Cargo.toml --locked --lib --features minimal
@@ -63,7 +60,7 @@ cargo test --manifest-path examples/console-gc/Cargo.toml --locked --lib --featu
 | `n64` | Big-endian MIPS III, N32, soft float | R4000 proxy | 8 KiB |
 
 The [builder](check.py) writes archives and linked test ELFs in a directory
-per Rust target. With `--lumen` and `--client` it also emits a target-specific
+per Rust target. With `--compiler` and `--client` it also emits a target-specific
 `move.o` and builds the C caller with Clang's frontend and llvmlite. This
 combination was tested with LLVM 22. Set `LUMEN_CONSOLE_RUST` to a specific
 installed toolchain such as `nightly-2026-06-28` to pin the Rust build.
@@ -72,28 +69,20 @@ On PSP and PlayStation, `check.py --client` also runs [64-bit shift probes](shif
 on the MIPS CPU models. It compares all shift counts from 0 through 63 with
 Python results and checks normalization by the number of leading zeros.
 
-### Use a different source language
+### Call the kernel from C
 
-The [Luau](move.luau), [Lua](cases/advance.lua), [TypeScript](move.ts),
-[JavaScript](cases/advance.js),
-[Python](cases/advance.py), [GDScript](cases/advance.gd),
-[Pascal](cases/advance.pas) updates define the same function,
-`double lumen_move(double position, double speed)`. The checks expect
-position plus speed with a single wrap at 256. `check.py --kernel` selects
-one of these sources. It needs the standalone export described above.
-
-The Cargo feature `luau-kernel` enables the external function call for any
-of the languages. The guest has `lumen_run_scene(update)` for native updates
-and `lumen_run_record(update)` to change numeric fields inside a
-[managed object](TESTING.md#borrow-a-managed-record). The
-[game example](GAME.md#update-two-actors-together) lends two such arrays at
-once to a collision handler.
+The kernel is `double lumen_move(double position, double speed)`. The checks
+expect position plus speed with a single wrap at 256. The Cargo feature
+`kernel` enables the external call. The guest has `lumen_run_scene(update)`
+for any native update with this signature, and `lumen_run_record(update)` for
+an update that changes numeric fields inside a
+[managed object](GAME.md#own-an-actor).
 
 ## Build console applications
 
 `sdk.py` packages the objects that the `--client` check writes for the chosen
 platform, or that [m68000.py](#experimental-cpus) writes for Mega Drive.
-Both stop at the compile step now (see above). Install the matching homebrew
+Install the matching homebrew
 SDK separately. On Ubuntu x86-64 you can [install the pinned Nintendo
 tools](TESTING.md#install-nintendo-tools-locally) for GameCube, Wii,
 Wii U, 3DS and GBA. [sdk.py](sdk.py) uses the SDK's startup code,
@@ -160,7 +149,7 @@ loaded before choosing limits.
   memory helpers. On GBA the SDK's libgcc divmod routines must also win.
 - Wii U uses `-msdata=none` and `wut.specs`. Keep `lumen.elf` for CPU
   checks. The converter reads a copy without the `.note.GNU-stack`
-  section. For floating-point behavior on Cemu see [Test262](TESTING.md#test262).
+  section. For floating-point behavior on Cemu see [Subnormal numbers](TESTING.md#subnormal-numbers).
 - PSP's SDK uses EABI. LLVM emits a self-contained [O32 module](mipsel-sony-psp.json).
   The [assembly bridge](psp_bridge.S) supplies the argument area and saves
   the global pointer. The SDK build checks for unresolved references before
@@ -227,7 +216,8 @@ the combined archive, replacing the appropriate components.
 - `lumen_scene_open(max_actors, max_chunks)` fixes the handle workspace and
   slab allowance. The sample reserves 256 actors and one chunk.
 - Use `lumen_scene_open_fields(max_actors, max_chunks, LUMEN_FIELD_COUNT)`
-  with [generated code](GAME.md#own-the-actor). Borrow the inline array
+  with [native updates](GAME.md#own-an-actor), where `LUMEN_FIELD_COUNT` is
+  your number of fields. Borrow the inline array
   with `lumen_actor_fields` while the caller owns the actor.
 - A successful `lumen_actor_new` or `lumen_actor_next` returns one owner.
   Retain for every additional owner. Release once per owner, including
@@ -290,12 +280,12 @@ M68000 CPU model. To package the [Mega Drive / Genesis application](md.c),
 follow with the SGDK step on Windows.
 
 ```sh
-python -B examples/console-gc/m68000.py --lumen target/debug/lumen-cli
+python -B examples/console-gc/m68000.py --compiler target/debug/examples/console_contract
 python -B examples/console-gc/sdk.py md
 python -B examples/console-gc/check_sdk.py --only md
 ```
 
-The script takes the same `--kernel` option. If the tools are on different
-systems, run `--stage prepare` with the Rust toolchain and Lumen CLI,
+If the tools are on different
+systems, run `--stage prepare` with the Rust toolchain and `console_contract`,
 `--stage link` with the cross tools and `--stage check` with the Python
 dependencies. Share the target directory between the three steps.

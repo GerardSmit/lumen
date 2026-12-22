@@ -178,7 +178,7 @@
         "GSETTINGS_BACKEND": "memory"
       }
     },
-    "game_features": "-crbits",
+    "test_features": "-crbits",
     "rust_spec": "powerpc750-none-eabi.json"
   },
   "3ds": {

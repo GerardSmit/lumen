@@ -253,6 +253,10 @@ impl Lower<'_> {
         match ty {
             Ty::Builtin(vt::INT) | Ty::Enum => self.b().convert(reg, reg, abi::INT, Narrow::Wrap),
             Ty::Builtin(vt::FLOAT) => self.b().convert(reg, reg, abi::NUM, Narrow::Wrap),
+            Ty::Builtin(vt::BOOL) => self.b().convert(reg, reg, abi::BOOL, Narrow::Wrap),
+            Ty::Builtin(vt::STRING | vt::STRING_NAME | vt::NODE_PATH) if !self.packed_values => {
+                self.b().typed(reg, lumen_vm::ir::Type::Text, false)
+            }
             Ty::Builtin(vt::ARRAY) | Ty::Array(_) | Ty::Builtin(vt::DICTIONARY) | Ty::Dict(..) => {
                 let (made, end) = (self.b().label(), self.b().label());
                 let kind = if matches!(ty, Ty::Builtin(vt::ARRAY) | Ty::Array(_)) { abi::LIST } else { abi::MAP };
@@ -264,7 +268,7 @@ impl Lower<'_> {
                 self.bind_label_elements(reg, ty);
                 self.b().bind(end);
             }
-            Ty::Builtin(id) if self.packed_values && !matches!(*id, vt::NIL | vt::OBJECT | vt::BOOL) => {
+            Ty::Builtin(id) if self.packed_values && !matches!(*id, vt::NIL | vt::OBJECT) => {
                 self.b().convert(reg, reg, super::TYPED_CONVERSION | *id as u32, Narrow::Wrap)
             }
             Ty::Class(c) => {
@@ -610,7 +614,9 @@ impl Lower<'_> {
                 self.load_class(c, class);
                 let key = self.access_key(&name);
                 self.b().get_field(dst, class, Const::text(&key));
-                self.guarantee_read(dst, &t);
+                // A store through a variable that holds the class does not convert.
+                let ir = self.ir_type(&t);
+                self.b().typed(dst, ir, false);
                 Ok(t)
             }
             Name::Class(c) => {
@@ -723,7 +729,7 @@ impl Lower<'_> {
         Ok(self.member_ty(&to, name))
     }
 
-    fn static_member_ty(&self, c: usize, name: &str) -> Ty {
+    pub(super) fn static_member_ty(&self, c: usize, name: &str) -> Ty {
         self.plan.classes[c].statics.iter().find(|f| &*f.name == name).map_or(Ty::Any, |f| f.ty.clone())
     }
 

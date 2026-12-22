@@ -118,6 +118,7 @@ pub fn rules() -> Rules {
         .with(Rules::UNPARSABLE_IS_ZERO)
         .with(Rules::BOOL_CONVERTS)
         .with(Rules::FIELDS_KEEP_KIND)
+        .with(Rules::COMPLETION_RESUMES)
 }
 
 #[cfg(feature = "aot-dynamic")]

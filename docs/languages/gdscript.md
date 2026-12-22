@@ -47,7 +47,8 @@ script as Godot's GDScript test runner does and prints the runner's output forma
   objects that the code names, so constants and static variables work in it. See [aot.md](../aot.md).
 - Errors abort the innermost function (it returns null) and print Godot's
   `SCRIPT ERROR at path:line on func(): message` lines; `push_error`/`push_warning` print as
-  the engine does.
+  the engine does. A program compiled with `--backend llvm` ends at the first runtime error
+  instead ([llvm.md](../llvm.md)).
 - `runtime.rs`: `Runtime::access` is what natives may reach ([security.md](../security.md)); scripts
   load through `Runtime::loader`, which the command line limits with `--permission`.
 - `lang.rs`: the shared loop's hooks (int/float arithmetic and comparisons, element and field

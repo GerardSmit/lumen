@@ -8,7 +8,8 @@ typedef void (*Output)(uint32_t channel, const uint8_t *bytes, uint32_t length);
 /* Seconds: source 0 is monotonic, 1 is the wall clock. Without one, both read 0. */
 typedef double (*Clock)(uint32_t source);
 
-enum { LUMEN_OK = 0, LUMEN_UNSUPPORTED = 3 };
+/* LUMEN_SUSPENDED from lumen_v1_run_jobs: the limit was reached and jobs remain. */
+enum { LUMEN_OK = 0, LUMEN_UNSUPPORTED = 3, LUMEN_SUSPENDED = 6 };
 
 extern Context *lumen_v1_context_new(uint32_t max_live, uint32_t max_chunks);
 extern Status lumen_v1_context_close(Context *);

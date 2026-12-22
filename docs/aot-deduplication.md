@@ -283,7 +283,7 @@ Keep host compiler cost separate from target cost.
 
 ### Proposed promotion thresholds
 
-Start with the existing [multi-language movement](../examples/console-gc/game/game.json) fixtures. These are
+Start with the existing [game scripts](../examples/console-gc/GAME.md) in every language. These are
 integration controls. Before changing defaults, add a pinned real application
 workload, such as an Ember gameplay module with its actual host imports.
 Record its revision, export manifest, inputs and expected results. If there

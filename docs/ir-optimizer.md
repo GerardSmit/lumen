@@ -392,5 +392,5 @@ and JIT hooks are opt-in where semantics depend on a language.
 | B8 | The WebAssembly emitter reuses locals for disjoint live intervals. The browser controls native layout. |
 
 The [JavaScript comparison](js-benchmark.md) measures the interpreter and
-native images separately. Use the IR statistics and compile-time benchmark
+compiled programs separately. Use the IR statistics and compile-time benchmark
 above to isolate the cost of the compiler passes.

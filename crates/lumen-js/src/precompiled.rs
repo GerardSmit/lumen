@@ -182,21 +182,6 @@ impl Precompiled {
         &self.bytes
     }
 
-    /// How many units of the blob carry machine code for the shared loop (see
-    /// [`PrecompileBundle::set_shared_native`]).
-    #[cfg(feature = "jit")]
-    pub fn shared_native_units(&self) -> Result<usize, String> {
-        let mut n = 0;
-        for u in parse_blob(self)?.units {
-            let ast = u.data.split_ast()?;
-            if let Some(bc) = u.data.bytecode()? {
-                crate::bytecode::serialize::attach_unit(bc, &ast)?;
-                n += crate::bytecode::serialize::native_tail(&ast).is_some() as usize;
-            }
-        }
-        Ok(n)
-    }
-
     /// Decode and validate every AST body and bytecode chunk without running JavaScript.
     /// Unlike lazy loading's AST fallback, this rejects a corrupt cached chunk.
     pub fn validate(&self) -> Result<(), String> {
@@ -473,8 +458,6 @@ pub struct PrecompileBundle {
     no_bytecode: bool,
     compress: bool,
     target: Option<crate::target::TargetSpec>,
-    #[cfg(feature = "jit")]
-    shared_native: bool,
 }
 
 impl Default for PrecompileBundle {
@@ -485,8 +468,6 @@ impl Default for PrecompileBundle {
             no_bytecode: false,
             compress: true,
             target: None,
-            #[cfg(feature = "jit")]
-            shared_native: false,
         }
     }
 }
@@ -516,13 +497,6 @@ impl PrecompileBundle {
     /// Whether kept function text is compressed in the blob (default on).
     pub fn set_compress_source(&mut self, on: bool) {
         self.compress = on;
-    }
-
-    /// Ask for machine code in the blob. There is none: functions compile through Lumen IR when
-    /// they run.
-    #[cfg(feature = "jit")]
-    pub fn set_shared_native(&mut self, on: bool) {
-        self.shared_native = on;
     }
 
     /// Bind a bundle to an explicit execution target. Portable bytecode needs no binding.

@@ -36,6 +36,7 @@ pub(super) fn seam(mode: u32, a: &[u8], b: &[u8]) -> bool {
 /// Whether a smuggled low surrogate starts `buffer` and a smuggled high one ends it, read from a
 /// concatenation node's layer bits when it is one so a rope is never flattened for it.
 pub(super) fn edges(buffer: &StrCore) -> (bool, bool) {
+    #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
     if buffer.is_cons() {
         let bits = buffer.cons_layer_bits();
         return (bits & 1 != 0, bits & 2 != 0);

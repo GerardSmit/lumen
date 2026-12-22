@@ -42,7 +42,10 @@ impl ValType {
 
     pub fn is_ref(self) -> bool {
         use ValType::*;
-        matches!(self, FuncRef | ExternRef | AnyRef | EqRef | ExnRef | NoExnRef)
+        matches!(
+            self,
+            FuncRef | ExternRef | AnyRef | EqRef | ExnRef | NoExnRef
+        )
     }
 
     /// Whether a value of this type may be used where `want` is expected.

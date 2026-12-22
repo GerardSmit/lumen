@@ -445,7 +445,7 @@ cancellation is required. A standalone call has no VM polling guarantee.
 
 Hosted VM objects depend on the Rust build's layout. A native VM object cannot
 be loaded into a browser Worker. For the browser experiment, start with a
-[standalone export](llvm.md#cross-compilation) built
+[program compiled to WebAssembly](llvm.md#webassembly) built
 and linked by a Wasm-capable toolchain. Instantiate it in each Worker and
 compare results against the native reference. A pure kernel needs no JSPI.
 If a future hosted Wasm path calls the page synchronously, verify the entire

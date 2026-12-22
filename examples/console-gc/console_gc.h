@@ -17,7 +17,7 @@ void console_panic(void);
    outlive every context. */
 void lumen_arena_extend(void *start, size_t bytes);
 
-/* With Cargo feature luau-kernel, provide the compiled movement function. */
+/* With Cargo feature kernel, provide the compiled movement function. */
 double lumen_move(double position, double speed);
 
 /* A typed example of the C ABI for one managed payload. Run on a single
@@ -48,7 +48,7 @@ int32_t lumen_scene_close(lumen_scene *scene);
    release unneeded roots, collect and retry. Allocation never polls. */
 lumen_actor *lumen_actor_new(lumen_scene *scene, uint32_t position);
 lumen_actor *lumen_actor_next(const lumen_actor *actor);
-/* Borrow the contiguous data for --llvm-record. The caller must own the
+/* Borrow the contiguous data for a native update. The caller must own the
    actor for the entire borrow. Access only expected_fields doubles and
    never store an address or handle in them. NULL on a different scene,
    NULL actor, bare actor or a mismatched field count. */

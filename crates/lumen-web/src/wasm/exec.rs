@@ -6,6 +6,7 @@
 //! `WebAssembly.RuntimeError`, thrown exceptions as [`Abort::Throw`].
 
 use std::collections::HashMap;
+use std::mem::ManuallyDrop;
 use std::rc::Rc;
 
 use lumen_js::embed::{SharedBufferHandle, Value};
@@ -15,7 +16,6 @@ use super::parse::{FuncType, MAX_MEMORY_PAGES, MAX_TABLE_SIZE, Module, ValType};
 
 pub const PAGE_SIZE: usize = 65536;
 
-#[derive(Clone)]
 pub enum Val {
     I32(i32),
     I64(i64),
@@ -31,7 +31,20 @@ pub enum Val {
     V128([u64; 2]),
 }
 
-const _: () = assert!(std::mem::size_of::<Val>() == 24);
+const _: () = assert!(std::mem::size_of::<Val>() <= 24);
+
+impl Clone for Val {
+    #[inline(always)]
+    fn clone(&self) -> Val {
+        match self {
+            Val::Extern(value) => Val::Extern(value.clone()),
+            Val::Exn(exn) => Val::Exn(Rc::clone(exn)),
+            // SAFETY: the other variants are plain data, so a bitwise copy is a clone. One branch and
+            // a fixed-size copy keep `local.get` as fast as for a `Copy` type.
+            _ => unsafe { std::ptr::read(self) },
+        }
+    }
+}
 
 impl std::fmt::Debug for Val {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -383,7 +396,12 @@ pub struct GlobalEntity {
 impl GlobalEntity {
     pub fn new(ty: ValType, val: Val, mutable: bool) -> GlobalEntity {
         let cell = Box::new(std::cell::UnsafeCell::new([0; 2]));
-        let mut global = GlobalEntity { ty, cell, held: None, mutable };
+        let mut global = GlobalEntity {
+            ty,
+            cell,
+            held: None,
+            mutable,
+        };
         global.set(val);
         global
     }
@@ -502,12 +520,26 @@ pub fn scan_labels(code: &[u8]) -> Result<HashMap<usize, Label>, String> {
                     _ => None,
                 };
                 open.push(start);
-                labels.insert(start, Label { else_ip: None, end_ip: 0, handlers });
+                labels.insert(
+                    start,
+                    Label {
+                        else_ip: None,
+                        end_ip: 0,
+                        handlers,
+                    },
+                );
             }
             0x07 | 0x19 => {
                 // catch / catch_all — belong to the innermost open `try`
-                let tag = if op == 0x07 { Some(read_uleb(code, &mut ip)? as usize) } else { None };
-                match open.last().and_then(|pos| labels.get_mut(pos)?.handlers.as_mut()) {
+                let tag = if op == 0x07 {
+                    Some(read_uleb(code, &mut ip)? as usize)
+                } else {
+                    None
+                };
+                match open
+                    .last()
+                    .and_then(|pos| labels.get_mut(pos)?.handlers.as_mut())
+                {
                     Some(Handlers::Try { arms, .. }) => arms.push(CatchArm { tag, ip }),
                     _ => return Err("wasm: catch without try".into()),
                 }
@@ -516,7 +548,11 @@ pub fn scan_labels(code: &[u8]) -> Result<HashMap<usize, Label>, String> {
                 // delegate — also ends its `try`
                 let depth = read_uleb(code, &mut ip)? as usize;
                 match open.pop().and_then(|pos| labels.get_mut(&pos)) {
-                    Some(Label { end_ip, handlers: Some(Handlers::Try { delegate, .. }), .. }) => {
+                    Some(Label {
+                        end_ip,
+                        handlers: Some(Handlers::Try { delegate, .. }),
+                        ..
+                    }) => {
                         *end_ip = ip;
                         *delegate = Some(depth);
                     }
@@ -608,7 +644,8 @@ fn skip_immediates(code: &[u8], op: u8, ip: &mut usize) -> Result<(), String> {
         // no immediates
         0x00 | 0x01 | 0x0a | 0x0f | 0x1a | 0x1b => Ok(()),
         // single LEB immediate (tag, branch depth, call, local/global idx, ref.func)
-        0x08 | 0x09 | 0x0c | 0x0d | 0x10 | 0x20 | 0x21 | 0x22 | 0x23 | 0x24 | 0x25 | 0x26 | 0xd2 => {
+        0x08 | 0x09 | 0x0c | 0x0d | 0x10 | 0x20 | 0x21 | 0x22 | 0x23 | 0x24 | 0x25 | 0x26
+        | 0xd2 => {
             read_uleb(code, ip)?;
             Ok(())
         }
@@ -861,7 +898,10 @@ impl Store {
                     let t = read_uleb(code, &mut ip)? as usize;
                     let tag = *inst.tag_addrs.get(t).ok_or("wasm: bad tag index")?;
                     let arity = self.tags.get(tag).ok_or("wasm: bad tag index")?.len();
-                    let start = stack.len().checked_sub(arity).ok_or("wasm: stack underflow")?;
+                    let start = stack
+                        .len()
+                        .checked_sub(arity)
+                        .ok_or("wasm: stack underflow")?;
                     let exn = Exn::new(tag, stack.split_off(start));
                     ip = exn::unwind(exn, &mut ctrl, &mut stack, &inst.tag_addrs)?;
                 }
@@ -874,7 +914,7 @@ impl Store {
                     let exn = Rc::clone(exn);
                     ip = exn::unwind(exn, &mut ctrl, &mut stack, &inst.tag_addrs)?;
                 }
-                0x0a => match pop(&mut stack)? {
+                0x0a => match pop_value(&mut stack)? {
                     Val::Exn(exn) => {
                         ip = exn::unwind(exn, &mut ctrl, &mut stack, &inst.tag_addrs)?;
                     }
@@ -967,8 +1007,8 @@ impl Store {
                         skip_immediates(code, op, &mut ip)?;
                     }
                     let c = pop(&mut stack)?.i32();
-                    let b = pop(&mut stack)?;
-                    let a = pop(&mut stack)?;
+                    let b = pop_value(&mut stack)?;
+                    let a = pop_value(&mut stack)?;
                     stack.push(if c != 0 { a } else { b });
                 }
                 0x20 => {
@@ -1031,7 +1071,7 @@ impl Store {
                     stack.push(Val::Ref(None));
                 }
                 0xd1 => {
-                    let null = matches!(pop(&mut stack)?, Val::Ref(None));
+                    let null = matches!(pop_value(&mut stack)?, Val::Ref(None));
                     stack.push(Val::I32(null as i32));
                 }
                 0xd2 => {
@@ -1193,7 +1233,10 @@ impl Store {
                 }
                 crate::wasm::ImportKind::Tag(type_index) => {
                     let a = imp_tags.next().ok_or("wasm: missing tag import")?;
-                    let expected = module.types.get(*type_index as usize).ok_or("wasm: bad type index")?;
+                    let expected = module
+                        .types
+                        .get(*type_index as usize)
+                        .ok_or("wasm: bad type index")?;
                     if self.tags.get(a).ok_or("wasm: bad tag import")?[..] != expected.params[..] {
                         return Err("wasm: imported tag does not match the expected type".into());
                     }
@@ -1232,7 +1275,10 @@ impl Store {
             table_addrs.push(a);
         }
         for &type_idx in &module.tags {
-            let ty = module.types.get(type_idx as usize).ok_or("wasm: bad type index")?;
+            let ty = module
+                .types
+                .get(type_idx as usize)
+                .ok_or("wasm: bad type index")?;
             tag_addrs.push(self.alloc_tag(&ty.params));
         }
         // Defined globals: each init expr sees the globals resolved so far (by value).
@@ -1263,7 +1309,8 @@ impl Store {
 
         // Active element segments: local function indices → store func addresses.
         for seg in &module.elems {
-            let offset = eval_const_expr(&seg.offset, &seen_globals, &inst.func_addrs)?.i32() as u32 as usize;
+            let offset = eval_const_expr(&seg.offset, &seen_globals, &inst.func_addrs)?.i32() as u32
+                as usize;
             let table_addr = *inst
                 .table_addrs
                 .get(seg.table as usize)
@@ -1285,7 +1332,8 @@ impl Store {
         // Active data segments.
         for seg in &module.data {
             if let Some((_mem, offset_expr)) = &seg.active {
-                let offset = eval_const_expr(offset_expr, &seen_globals, &inst.func_addrs)?.i32() as u32 as usize;
+                let offset = eval_const_expr(offset_expr, &seen_globals, &inst.func_addrs)?.i32()
+                    as u32 as usize;
                 let mem_addr = *inst
                     .mem_addrs
                     .first()
@@ -1528,9 +1576,7 @@ pub(super) fn do_branch(
     if start < height {
         return Err("wasm: stack underflow on branch".into());
     }
-    let kept: Vec<Val> = stack.split_off(start);
-    stack.truncate(height);
-    stack.extend(kept);
+    stack.drain(height..start);
     // Popping to (and including) the target frame; a loop keeps its own frame.
     ctrl.truncate(if is_loop { target_idx + 1 } else { target_idx });
     *ip = target_ip;
@@ -1724,7 +1770,7 @@ fn numeric(op: u8, stack: &mut Vec<Val>) -> Result<(), String> {
         0xa5 => binop!(stack, f64, F64, wasm_max_f64),
         0xa6 => binop!(stack, f64, F64, |a: f64, b: f64| a.copysign(b)),
         // conversions
-        0xa7 => conv(stack, |v: Val| Val::I32(v.i64() as i32))?, // i32.wrap_i64
+        0xa7 => conv(stack, |v: &Val| Val::I32(v.i64() as i32))?, // i32.wrap_i64
         0xa8 => trunc(stack, |v| v.f32() as f64, I32S, |x| Val::I32(x as i32))?, // i32.trunc_f32_s
         0xa9 => trunc(
             stack,
@@ -1734,8 +1780,8 @@ fn numeric(op: u8, stack: &mut Vec<Val>) -> Result<(), String> {
         )?,
         0xaa => trunc(stack, |v| v.f64(), I32S, |x| Val::I32(x as i32))?,
         0xab => trunc(stack, |v| v.f64(), I32U, |x| Val::I32(x as u32 as i32))?,
-        0xac => conv(stack, |v: Val| Val::I64(v.i32() as i64))?, // i64.extend_i32_s
-        0xad => conv(stack, |v: Val| Val::I64(v.i32() as u32 as i64))?, // i64.extend_i32_u
+        0xac => conv(stack, |v: &Val| Val::I64(v.i32() as i64))?, // i64.extend_i32_s
+        0xad => conv(stack, |v: &Val| Val::I64(v.i32() as u32 as i64))?, // i64.extend_i32_u
         0xae => trunc(stack, |v| v.f32() as f64, I64S, |x| Val::I64(x as i64))?,
         0xaf => trunc(
             stack,
@@ -1745,26 +1791,26 @@ fn numeric(op: u8, stack: &mut Vec<Val>) -> Result<(), String> {
         )?,
         0xb0 => trunc(stack, |v| v.f64(), I64S, |x| Val::I64(x as i64))?,
         0xb1 => trunc(stack, |v| v.f64(), I64U, |x| Val::I64(x as u64 as i64))?,
-        0xb2 => conv(stack, |v: Val| Val::F32(v.i32() as f32))?,
-        0xb3 => conv(stack, |v: Val| Val::F32(v.i32() as u32 as f32))?,
-        0xb4 => conv(stack, |v: Val| Val::F32(v.i64() as f32))?,
-        0xb5 => conv(stack, |v: Val| Val::F32(v.i64() as u64 as f32))?,
-        0xb6 => conv(stack, |v: Val| Val::F32(v.f64() as f32))?,
-        0xb7 => conv(stack, |v: Val| Val::F64(v.i32() as f64))?,
-        0xb8 => conv(stack, |v: Val| Val::F64(v.i32() as u32 as f64))?,
-        0xb9 => conv(stack, |v: Val| Val::F64(v.i64() as f64))?,
-        0xba => conv(stack, |v: Val| Val::F64(v.i64() as u64 as f64))?,
-        0xbb => conv(stack, |v: Val| Val::F64(v.f32() as f64))?,
-        0xbc => conv(stack, |v: Val| Val::I32(v.f32().to_bits() as i32))?,
-        0xbd => conv(stack, |v: Val| Val::I64(v.f64().to_bits() as i64))?,
-        0xbe => conv(stack, |v: Val| Val::F32(f32::from_bits(v.i32() as u32)))?,
-        0xbf => conv(stack, |v: Val| Val::F64(f64::from_bits(v.i64() as u64)))?,
+        0xb2 => conv(stack, |v: &Val| Val::F32(v.i32() as f32))?,
+        0xb3 => conv(stack, |v: &Val| Val::F32(v.i32() as u32 as f32))?,
+        0xb4 => conv(stack, |v: &Val| Val::F32(v.i64() as f32))?,
+        0xb5 => conv(stack, |v: &Val| Val::F32(v.i64() as u64 as f32))?,
+        0xb6 => conv(stack, |v: &Val| Val::F32(v.f64() as f32))?,
+        0xb7 => conv(stack, |v: &Val| Val::F64(v.i32() as f64))?,
+        0xb8 => conv(stack, |v: &Val| Val::F64(v.i32() as u32 as f64))?,
+        0xb9 => conv(stack, |v: &Val| Val::F64(v.i64() as f64))?,
+        0xba => conv(stack, |v: &Val| Val::F64(v.i64() as u64 as f64))?,
+        0xbb => conv(stack, |v: &Val| Val::F64(v.f32() as f64))?,
+        0xbc => conv(stack, |v: &Val| Val::I32(v.f32().to_bits() as i32))?,
+        0xbd => conv(stack, |v: &Val| Val::I64(v.f64().to_bits() as i64))?,
+        0xbe => conv(stack, |v: &Val| Val::F32(f32::from_bits(v.i32() as u32)))?,
+        0xbf => conv(stack, |v: &Val| Val::F64(f64::from_bits(v.i64() as u64)))?,
         // sign extension
-        0xc0 => conv(stack, |v: Val| Val::I32(v.i32() as i8 as i32))?,
-        0xc1 => conv(stack, |v: Val| Val::I32(v.i32() as i16 as i32))?,
-        0xc2 => conv(stack, |v: Val| Val::I64(v.i64() as i8 as i64))?,
-        0xc3 => conv(stack, |v: Val| Val::I64(v.i64() as i16 as i64))?,
-        0xc4 => conv(stack, |v: Val| Val::I64(v.i64() as i32 as i64))?,
+        0xc0 => conv(stack, |v: &Val| Val::I32(v.i32() as i8 as i32))?,
+        0xc1 => conv(stack, |v: &Val| Val::I32(v.i32() as i16 as i32))?,
+        0xc2 => conv(stack, |v: &Val| Val::I64(v.i64() as i8 as i64))?,
+        0xc3 => conv(stack, |v: &Val| Val::I64(v.i64() as i16 as i64))?,
+        0xc4 => conv(stack, |v: &Val| Val::I64(v.i64() as i32 as i64))?,
         other => return Err(format!("wasm: unsupported opcode 0x{other:x}")),
     }
     Ok(())
@@ -1799,11 +1845,12 @@ const I64U: (f64, f64) = (-1.0, 18446744073709551616.0);
 
 fn trunc(
     stack: &mut Vec<Val>,
-    get: impl Fn(Val) -> f64,
+    get: impl Fn(&Val) -> f64,
     (lo, hi): (f64, f64),
     make: impl Fn(f64) -> Val,
 ) -> Result<(), String> {
-    let x = get(pop(stack)?);
+    let v = pop(stack)?;
+    let x = get(&v);
     if x.is_nan() {
         return Err("wasm: invalid conversion to integer".into());
     }
@@ -1814,16 +1861,23 @@ fn trunc(
     Ok(())
 }
 
-fn conv(stack: &mut Vec<Val>, f: impl Fn(Val) -> Val) -> Result<(), String> {
+fn conv(stack: &mut Vec<Val>, f: impl Fn(&Val) -> Val) -> Result<(), String> {
     let a = pop(stack)?;
-    stack.push(f(a));
+    stack.push(f(&a));
     Ok(())
 }
 
-pub(super) fn pop(stack: &mut Vec<Val>) -> Result<Val, String> {
+pub(super) fn pop_value(stack: &mut Vec<Val>) -> Result<Val, String> {
     stack
         .pop()
         .ok_or_else(|| "wasm: operand stack underflow".into())
+}
+
+/// Pop an operand that is a number or vector. It owns nothing, so it is not dropped, which keeps the
+/// check for that out of every numeric instruction.
+#[inline(always)]
+pub(super) fn pop(stack: &mut Vec<Val>) -> Result<ManuallyDrop<Val>, String> {
+    pop_value(stack).map(ManuallyDrop::new)
 }
 
 // WebAssembly min/max: NaN propagates and -0 orders below +0 (Rust's `min`/`max` ignore NaN
@@ -1956,7 +2010,9 @@ pub fn eval_const_expr(code: &[u8], globals: &[Val], funcs: &[usize]) -> Result<
             }
             0xd2 => {
                 let f = read_uleb(code, &mut ip)? as usize;
-                let addr = *funcs.get(f).ok_or("wasm: const expr function out of range")?;
+                let addr = *funcs
+                    .get(f)
+                    .ok_or("wasm: const expr function out of range")?;
                 result = Val::Ref(Some(addr as u32));
             }
             0x0b => break,

@@ -120,14 +120,17 @@ pub fn compile_dynamic(compiler: &mut Compiler, source: &str, path: &str) -> Res
     }
     let name = file.file_stem().unwrap_or_default().to_string_lossy().into_owned();
     let mut files = Files::default();
-    let module = compile_files(&mut rt, &name, source, &mut files)
+    let called: Vec<String> = compiler.requested_exports().map(str::to_string).collect();
+    let module = compile_files(&mut rt, &name, source, &mut files, &called)
         .map_err(|e| files.locate(e))
         .map_err(|e| format!("{}{e}", file.display()))?;
     compiler.add_program(module)
 }
 
 #[cfg(feature = "aot-dynamic")]
-fn compile_files(rt: &mut crate::runtime::Runtime, name: &str, src: &str, files: &mut Files) -> C<Module> {
+fn compile_files(
+    rt: &mut crate::runtime::Runtime, name: &str, src: &str, files: &mut Files, called: &[String],
+) -> C<Module> {
     let main = crate::compile::parse_source(rt, src, 0, files)?;
     let mut units = Vec::new();
     crate::compile::load_units(rt, &main.uses, files, &mut HashSet::new(), &mut units)?;
@@ -143,11 +146,18 @@ fn compile_files(rt: &mut crate::runtime::Runtime, name: &str, src: &str, files:
             format!("Pascal functions and host class members (TObject, TStringList) without a standalone implementation: {}", names.join(", ")),
         );
     }
+    let mut exports = std::mem::take(&mut ir.exports);
+    // The program itself names a procedure by its slot.
+    for name in called {
+        let Some((_, _, slot)) = ir.procs.get(&name.to_lowercase()) else { continue };
+        let slot = proc_name(*slot);
+        if let Some(&(_, id)) = exports.iter().find(|(n, _)| *n == slot) { exports.push((name.clone(), id)); }
+    }
     let mut module = Module {
         rules: rules(),
         usual: Number::Int,
         init: vec![init, main],
-        exports: std::mem::take(&mut ir.exports),
+        exports,
         library: library_table(),
         layouts: std::mem::take(&mut ir.layouts),
         ..Module::default()

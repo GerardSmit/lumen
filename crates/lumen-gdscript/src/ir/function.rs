@@ -132,13 +132,11 @@ impl Lower<'_> {
         self.b().at(f.line, 0);
         self.b().function().traits.method = true;
         self.b().function().traits.asynchronous = contains_await(&f.body);
-        let mut param_types: Vec<Type> = vec![Type::Any; pbase];
         for (i, p) in f.params.iter().enumerate() {
             let t = match &p.ty {
                 Some(t) => self.resolve_type(t, p.line)?,
                 None => Ty::Any,
             };
-            param_types.push(self.ir_type(&t));
             self.body().declare(p.name.clone(), pbase + i, t);
         }
         if let Some(r) = &f.rest {
@@ -165,7 +163,6 @@ impl Lower<'_> {
         self.b().function().defaults = defaults;
         self.b().function().required = pbase + f.params.iter().position(|p| p.default.is_some()).unwrap_or(nuser);
         self.b().function().traits.marks_missing = code_defaults;
-        self.b().function().param_types = param_types;
         let result = self.ir_type(&ret);
         self.b().function().result = result;
         for (i, p) in f.params.iter().enumerate() {

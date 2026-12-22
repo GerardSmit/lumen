@@ -16,7 +16,6 @@ CHECKS = ["packet/required-service", "packet/staging-cap", "packet/truncated",
           "packet/owned-module", "packet/second-entry", "packet/native-bytecode"]
 REPLACEMENTS = ["reload/damaged", "reload/frame-shape", "reload/native-borrow", "reload/fresh-call",
                 "reload/overlap", "reload/pinned-closure", "reload/pinned-generator", "reload/state-recovery"]
-PROFILE = ("ds", "gc")
 
 
 def source(name, data):
@@ -38,15 +37,9 @@ def replacement_inputs(out, producer):
             + "static const unsigned char *const versions[] = {" + ", ".join(names) + "};\n")
 
 
-def prepare(out, app, producer, *, reload=False):
+def prepare(out, compiler, producer, *, reload=False):
     out.mkdir(parents=True, exist_ok=True)
-    spec = dict(source=str(HERE / "native.js"), entry="nativeUpdate", symbol="native_update",
-                params=["f64"], closed=True)
-    binding = dict(binding="updateSlot", symbol="host_update_slot", params=["f64"], result="f64", nounwind=True)
-    info = cases.compile_program(out, app, "size", "cases", [spec], imports=[binding])
-    if (info["imports"] != ["host_update_slot"] or len(info["native"]) != 1
-            or info["native"][0]["declaration"] != "double host_update_slot(double);"):
-        raise ValueError(f"expected a single numeric slot import, got {info}")
+    subprocess.run([compiler, out], timeout=60, check=True)
     image = out / "kernel.lpk"
     subprocess.run([producer, image], timeout=30, check=True)
     if not 0 < image.stat().st_size <= 512:
@@ -59,11 +52,10 @@ def prepare(out, app, producer, *, reload=False):
     for n, (key, names, prefix) in enumerate(batches, 1):
         folder = out / key
         folder.mkdir(exist_ok=True)
-        shutil.copyfile(out / "cases.bc", folder / "cases.bc")
+        shutil.copyfile(out / "update.bc", folder / "cases.bc")
         (folder / "driver.c").write_text(prefix + driver, encoding="utf-8")
         (folder / "unsupported.json").write_text("[]\n", encoding="ascii")
-        cases.write_manifest(folder, names, ("cases.bc", "driver.c", "unsupported.json"),
-                             checks=len(names), shard=n, parts=len(batches))
+        cases.write_manifest(folder, names, cases.INPUTS, checks=len(names), shard=n, parts=len(batches))
         yield folder
 
 
@@ -91,16 +83,16 @@ def measure(out, platform, *, reload=False):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--lumen", type=Path, required=True)
+    parser.add_argument("--compiler", type=Path, required=True, help="the console_contract example")
     parser.add_argument("--producer", type=Path, required=True)
     parser.add_argument("--archive-dir", type=Path, required=True)
-    parser.add_argument("--only", choices=PROFILE, required=True)
+    parser.add_argument("--only", choices=baseline.WHOLE_PROGRAM_CONSOLES, required=True)
     parser.add_argument("--config", type=Path)
     parser.add_argument("--reload", action="store_true", help="also run versioned replacement")
     args = parser.parse_args()
     base = args.out.resolve()
     flags = []
-    for folder in prepare(base / "exports", args.lumen.resolve(), args.producer.resolve(), reload=args.reload):
+    for folder in prepare(base / "exports", args.compiler.resolve(), args.producer.resolve(), reload=args.reload):
         cases.emit(folder, args.only)
         flags.extend(["--cases", folder])
     if args.config:

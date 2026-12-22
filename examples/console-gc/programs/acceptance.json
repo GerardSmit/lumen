@@ -1,4 +1,11 @@
 {
+  "gdscript/await_completion.gd": {
+    "row": "Finish awaited functions inside a signal and record the order in which their callers continue.",
+    "groups": [
+      "suspension",
+      "calls"
+    ]
+  },
   "gdscript/collections_signals.gd": {
     "row": "Iterate a collection on an instance and keep a field across a signal wait. Variants: two instances resumed in reverse order.",
     "groups": [
@@ -8,10 +15,33 @@
       "objects"
     ]
   },
+  "gdscript/typed_calls.gd": {
+    "row": "Call functions with declared parameter types through a callable, by name and from `map`. Variants: numbers that must be converted, a default that uses another parameter.",
+    "groups": [
+      "calls",
+      "numeric"
+    ]
+  },
+  "gdscript/typed_fields.gd": {
+    "row": "Keep the declared type of a field at every kind of store and follow a list of typed references to its null end. Variants: stores through an untyped variable, by index and from a subclass.",
+    "groups": [
+      "objects",
+      "numeric",
+      "control"
+    ]
+  },
   "javascript/async_order.js": {
     "row": "Interleave async workers and promise chains, then settle, race and catch rejections, logging the order of continuations. Variants: other round counts.",
     "groups": [
       "suspension",
+      "calls",
+      "control"
+    ]
+  },
+  "javascript/big_integer_words.js": {
+    "row": "Promote exact integers across word boundaries, observe full and truncated products, replace conversions and restart a stateful numeric call.",
+    "groups": [
+      "numeric",
       "calls",
       "control"
     ]
@@ -119,6 +149,12 @@
       "iteration"
     ]
   },
+  "javascript/inverse_hyperbolics.js": {
+    "row": "Evaluate the functions with cancelling terms at signed zeros, infinities, domain edges and tiny arguments.",
+    "groups": [
+      "numeric"
+    ]
+  },
   "javascript/iteration_ends.js": {
     "row": "Stop, exhaust and fail iterators in patterns, loops and constructors, and count how often each is closed. Variants: other places that consume an iterator.",
     "groups": [
@@ -151,20 +187,19 @@
       "collections"
     ]
   },
+  "javascript/many_jobs.js": {
+    "row": "Queue more continuations than one batch of the host's job loop runs.",
+    "groups": [
+      "suspension",
+      "calls"
+    ]
+  },
   "javascript/map_set.js": {
     "row": "Fill and query Map and Set values with mixed key types, iterate, delete and combine sets. Variants: other key mix, other sizes.",
     "groups": [
       "collections",
       "iteration",
       "objects"
-    ]
-  },
-  "javascript/big_integer_words.js": {
-    "row": "Promote exact integers across word boundaries, observe full and truncated products, replace conversions and restart a stateful numeric call.",
-    "groups": [
-      "numeric",
-      "calls",
-      "control"
     ]
   },
   "javascript/numbers_bigint.js": {
@@ -196,23 +231,6 @@
     "groups": [
       "numeric",
       "iteration",
-      "collections"
-    ]
-  },
-  "javascript/runaway_recursion.js": {
-    "row": "Recurse without end through direct calls, callbacks, comparators, accessors and conversions, catch each stack overflow and go on. Variants: other values alive across the call.",
-    "groups": [
-      "calls",
-      "control",
-      "exceptions"
-    ]
-  },
-  "javascript/stream_reductions.js": {
-    "row": "Compose generators and ordered reductions with captures, short circuits, changed methods, observable callbacks and escaped iterators.",
-    "groups": [
-      "iteration",
-      "calls",
-      "suspension",
       "collections"
     ]
   },
@@ -248,12 +266,29 @@
       "control"
     ]
   },
+  "javascript/runaway_recursion.js": {
+    "row": "Recurse without end through direct calls, callbacks, comparators, accessors and conversions, catch each stack overflow and go on. Variants: other values alive across the call.",
+    "groups": [
+      "calls",
+      "control",
+      "exceptions"
+    ]
+  },
   "javascript/spread_rest.js": {
     "row": "Spread arrays, objects, strings and sets into literals and calls, and collect rest parameters. Variants: other lengths, constructor spread.",
     "groups": [
       "collections",
       "calls",
       "objects"
+    ]
+  },
+  "javascript/stream_reductions.js": {
+    "row": "Compose generators and ordered reductions with captures, short circuits, changed methods, observable callbacks and escaped iterators.",
+    "groups": [
+      "iteration",
+      "calls",
+      "suspension",
+      "collections"
     ]
   },
   "javascript/string_methods.js": {
@@ -308,6 +343,20 @@
       "collections",
       "calls",
       "numeric"
+    ]
+  },
+  "pascal/wide_shifts.pas": {
+    "row": "Shift 64-bit and 32-bit integers by counts outside their width.",
+    "groups": [
+      "numeric"
+    ]
+  },
+  "python/await_protocol.py": {
+    "row": "Await objects through their own iterator from nested coroutines, with values sent, an error thrown in, and an operand that cannot be awaited.",
+    "groups": [
+      "suspension",
+      "objects",
+      "control"
     ]
   },
   "python/integer_promotion.py": {

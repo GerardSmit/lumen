@@ -1,104 +1,130 @@
-/* Runs once inside the console image. The handlers share the actors.
-   Only counted handles survive a call into the collector. */
-#include "console_gc.h"
-#include "game.h"
+/* A game loop that owns one compiled script per actor. Each frame crosses the C ABI into the
+   script and back. game.py lists the scripts in SCRIPTS and builds this for a console or, with
+   LUMEN_HOSTED, for this machine. */
+#include "dynamic.h"
+#ifdef LUMEN_HOSTED
+#include "hosted.h"
+#define GAME_LIVE 262144u
+#define GAME_CHUNKS 256u
+#else
+extern void lumen_arena_extend(void *start, size_t bytes);
+#define GAME_LIVE 16384u
+#define GAME_CHUNKS 64u
+#endif
 
-static int finish_step(lumen_scene *scene) {
-    int complete = 0;
-    for (unsigned poll = 0; !complete && poll < 32; ++poll)
-        complete = lumen_scene_step(scene, 1);
-    return complete == 1;
+typedef struct {
+    Status (*open)(Context *);
+    Status (*main)(Context *);
+    Status (*place)(Context *, double position, double speed, double *out);
+    Status (*step)(Context *, double dt, double *out);
+    Status (*say)(Context *, double n, double *out);
+    Status (*fail)(Context *, double n, double *out);
+} Script;
+
+/* DECLARATIONS */
+
+static const Script scripts[] = {
+    /* SCRIPTS */
+};
+
+static uint32_t stack_bytes;
+static char heard[16];
+static uint32_t heard_length;
+
+static void listen(uint32_t channel, const uint8_t *bytes, uint32_t length) {
+    if (channel != 0) return;
+    for (uint32_t i = 0; i < length; ++i)
+        if (heard_length < sizeof heard) heard[heard_length++] = (char)bytes[i];
 }
 
-typedef double (*collision)(double *a, double *b, double dt);
+static int same(const char *text, const char *expected) {
+    while (*expected)
+        if (*text++ != *expected++) return 0;
+    return 1;
+}
 
-static unsigned check_collisions(lumen_scene *scene, lumen_actor *player) {
-    static const collision handlers[] = {
-        lumen_game_collide_js, lumen_game_collide_py, lumen_game_collide_ts,
-        lumen_game_collide_lua, lumen_game_collide_luau, lumen_game_collide_gd,
-        lumen_game_collide_pas
-    };
-    /* Reuse the slot freed earlier. The second actor only has a managed
-       owner during the next collection, then we borrow both field arrays. */
-    lumen_actor *other = lumen_actor_new(scene, 7);
-    int linked = other && lumen_actor_link(scene, player, other) &&
-                 lumen_actor_link(scene, other, player);
-    lumen_actor_release(other);
-    if (!linked || !finish_step(scene) || lumen_scene_count(scene) != 2)
-        return 7;
-    other = lumen_actor_next(player);
-    double *a = lumen_actor_fields(scene, player, LUMEN_FIELD_COUNT);
-    double *b = lumen_actor_fields(scene, other, LUMEN_FIELD_COUNT);
-    unsigned result = 8;
-    if (!a || !b || a == b || lumen_actor_position(other) != 7 ||
-        b[lumen_field_limit] != 0.0 || b[lumen_field_x] != 0.0 ||
-        b[lumen_field_speed] != 0.0)
-        goto done;
-    for (unsigned i = 0; i < sizeof handlers / sizeof handlers[0]; ++i) {
-        result = 10 + i;
-        a[lumen_field_x] = 2.0;
-        a[lumen_field_speed] = -1.0;
-        b[lumen_field_x] = 6.0;
-        b[lumen_field_speed] = 3.0;
-        if (handlers[i](a, b, 0.5) != 9.0 ||
-            a[lumen_field_x] != 3.5 || b[lumen_field_x] != 5.5 ||
-            a[lumen_field_speed] != 3.0 || b[lumen_field_speed] != -1.0)
-            goto done;
-        /* Both writes must be observed when the pointers alias. */
-        result = 20 + i;
-        if (handlers[i](a, a, 0.25) != 10.0 ||
-            a[lumen_field_x] != 5.0 || b[lumen_field_x] != 5.5 ||
-            a[lumen_field_limit] != 8.0 || b[lumen_field_limit] != 0.0)
-            goto done;
+static Context *load(const Script *script) {
+    Context *ctx = lumen_v1_context_new(GAME_LIVE, GAME_CHUNKS);
+    if (!ctx) return 0;
+    lumen_v1_set_output(ctx, listen);
+    lumen_v1_set_stack(ctx, stack_bytes);
+#ifdef LUMEN_HOSTED
+    lumen_v1_set_clock(ctx, host_clock);
+#endif
+    if (script->open(ctx) == LUMEN_OK && script->main(ctx) == LUMEN_OK) return ctx;
+    lumen_v1_take_error(ctx);
+    lumen_v1_context_close(ctx);
+    return 0;
+}
+
+/* The motion of the scripts in C. Every value is a multiple of 1/8, so the results are exact. */
+typedef struct { double x, speed; } Model;
+static double advance(Model *m, double dt) {
+    m->x += m->speed * dt;
+    if (m->x > 8 || m->x < 0) {
+        m->x = m->x < 0 ? 0 : 8;
+        m->speed = -m->speed;
     }
+    return m->x;
+}
+
+static int frames(const Script *script, Context *ctx, Model *m, unsigned count, double dt) {
+    for (unsigned i = 0; i < count; ++i) {
+        double x = -1;
+        if (script->step(ctx, dt, &x) != LUMEN_OK || x != advance(m, dt)) return 0;
+    }
+    return 1;
+}
+
+/* 0, or the number of the first check that failed. */
+static unsigned play(const Script *script) {
+    Context *first = load(script), *second = 0;
+    if (!first) return 1;
+    unsigned result = 2;
+    double started = 0, out = -1;
+    Model a = {2, 3}, b = {7, -1};
+    /* The top level ran once, and each context has a script state of its own. */
+    if (script->place(first, a.x, a.speed, &started) != LUMEN_OK || started != 1) goto done;
+    result = 3;
+    if (!(second = load(script)) || script->place(second, b.x, b.speed, &started) != LUMEN_OK || started != 1) goto done;
+    result = 4;
+    for (unsigned second_count = 0; second_count < 4; ++second_count)
+        if (!frames(script, first, &a, 30, 0.25) || !frames(script, second, &b, 30, 0.125)) goto done;
+    /* Text arrives as borrowed bytes, in one or more pieces. */
+    result = 5;
+    heard_length = 0;
+    if (script->say(first, 42, &out) != LUMEN_OK || out != 42 || heard_length < 9 || !same(heard, "frame 42\n")) goto done;
+    /* An uncaught error returns a status and leaves the script usable. */
+    result = 6;
+    char message[96];
+    Status status = script->fail(first, 0.5, &out);
+    if (status == LUMEN_OK || status == LUMEN_UNSUPPORTED || out != 42) goto done;
+    lumen_v1_module_status(first, message, sizeof message);
+    lumen_v1_take_error(first);
+    if (!message[0]) goto done;
+    a.x += 0.5;
+    result = 7;
+    if (!frames(script, first, &a, 30, 0.25) || !frames(script, second, &b, 30, 0.125)) goto done;
     result = 0;
 done:
-    lumen_actor_release(other);
+    if (second && lumen_v1_context_close(second) != 0 && !result) result = 8;
+    if (lumen_v1_context_close(first) != 0 && !result) result = 8;
     return result;
 }
 
-unsigned lumen_check_game(void) {
-    lumen_scene *scene = lumen_scene_open_fields(2, 1, LUMEN_FIELD_COUNT);
-    if (!scene)
-        return 1;
-    lumen_actor *actor = lumen_actor_new(scene, 42);
-    unsigned result = 2;
-    double *p = lumen_actor_fields(scene, actor, LUMEN_FIELD_COUNT);
-    if (!p || !lumen_actor_link(scene, actor, actor))
-        goto done;
-
-    p[lumen_field_limit] = 8.0;
-    p[lumen_field_speed] = 4.0;
-    p[lumen_field_x] = 2.0;
-    result = 3;
-    if (lumen_game_damp(p, 0.5) != 2.0 || lumen_game_drive(p, 2.0, 1.0) != 6.0)
-        goto done;
-    if (lumen_game_drive(p, 0.0, 1.0) != 8.0 || p[lumen_field_speed] != -4.0)
-        goto done;
-
-    /* Simulate a level transition, keeping the player and discarding a
-       separate self-cycle while a native reference to the player exists. */
-    result = 4;
-    lumen_actor *temp = lumen_actor_new(scene, 99);
-    double *scratch = lumen_actor_fields(scene, temp, LUMEN_FIELD_COUNT);
-    if (scratch)
-        scratch[lumen_field_speed] = 123.0;
-    int linked = scratch && lumen_actor_link(scene, temp, temp);
-    lumen_actor_release(temp);
-    if (!linked || !finish_step(scene) ||
-        lumen_scene_count(scene) != 1 || lumen_actor_position(actor) != 42)
-        goto done;
-    p = lumen_actor_fields(scene, actor, LUMEN_FIELD_COUNT);
-    result = 5;
-    if (!p || lumen_game_damp(p, 0.25) != -1.0)
-        goto done;
-    if (lumen_game_step_ts(p) != 7.0 || lumen_game_step_lua(p) != 6.0 ||
-        lumen_game_step_luau(p) != 5.0 || lumen_game_step_gd(p) != 4.0 ||
-        lumen_game_step_pas(p) != 3.0)
-        goto done;
-    if (p[lumen_field_x] == 3.0 && p[lumen_field_limit] == 8.0)
-        result = check_collisions(scene, actor);
-done:
-    lumen_actor_release(actor);
-    return lumen_scene_close(scene) ? result : 6;
+#ifdef LUMEN_HOSTED
+int main(void) {
+    stack_bytes = 1u << 19;
+    unsigned result = play(&scripts[0]);
+    printf("%u\n", result);
+    return result != 0;
 }
+#else
+unsigned lumen_test_cases(unsigned char *codes, const uint32_t *heap) {
+    unsigned count = sizeof scripts / sizeof scripts[0];
+    lumen_arena_extend((void *)(uintptr_t)heap[0], heap[1]);
+    stack_bytes = heap[2];
+    for (unsigned i = 0; i < count; ++i) codes[i] = (unsigned char)play(&scripts[i]);
+    return count;
+}
+#endif

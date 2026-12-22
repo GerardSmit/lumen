@@ -440,17 +440,15 @@ impl Ir<'_> {
         let mut ra = self.reg(&x, pos)?;
         let mut rb = self.reg(&y, pos)?;
         if let (BinOp::Shl | BinOp::Shr, Type::Int(t)) = (op, &*ty) {
-            if !is_wide(*t) {
-                // Narrow operands shift as 32-bit values do: the count modulo 32, without the sign.
-                let mask = self.int(31);
-                let n = self.alloc();
-                self.b().binary(n, Arith::And, rb, mask);
-                rb = n;
-                if op == BinOp::Shr {
-                    let u = self.alloc();
-                    convert_to(self.b(), u, ra, Conv::U32);
-                    ra = u;
-                }
+            // The count is taken modulo the width. A narrow operand shifts right without its sign.
+            let mask = self.int(if is_wide(*t) { 63 } else { 31 });
+            let n = self.alloc();
+            self.b().binary(n, Arith::And, rb, mask);
+            rb = n;
+            if op == BinOp::Shr && !is_wide(*t) {
+                let u = self.alloc();
+                convert_to(self.b(), u, ra, Conv::U32);
+                ra = u;
             }
         }
         let variant = matches!(*ty, Type::Variant) && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Mod);
