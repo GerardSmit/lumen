@@ -2161,7 +2161,7 @@ fn forget<L: Lang>(p: &Proto<L>) {
 /// IR below this many instructions is optimized at once.
 const QUICK_INSTS: usize = if cfg!(target_family = "wasm") { 1500 } else { 400 };
 /// The code words quickly compiled code runs before it is optimized.
-const WARM_WORK: i64 = if cfg!(target_family = "wasm") { 1_000_000 } else { 100_000 };
+const WARM_WORK: i64 = if cfg!(target_family = "wasm") { 1_000_000 } else { 300_000 };
 /// Optimizing compiles of a unit given up because its quick code showed a wrong guess.
 const GIVEN_UP_MAX: u32 = 6;
 
@@ -3782,7 +3782,7 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, keep: Option<Rc<Proto<L>>>,
         }
         None => rest.inner.clear(),
     }
-    slot.publish(generate(func, &cfg, &name, OptLevel::Balanced));
+    slot.publish(generate(func, &cfg, &name, OptLevel::Balanced, &|| true));
     let generated = slot.take().unwrap_or_else(|| Err("compile lost its result".into()));
     install(p, generated, rest, &cfg);
 }
@@ -3871,9 +3871,10 @@ fn compile_there(at: Arc<Underway>, cfg: native::Config, name: String, asked: Op
     });
     let hold = held.as_ref().map(|h| (h.job.clone(), h.insts != 0));
     at.built.publish(Handed(Built { settle, quick, held }));
+    let asker = at.clone();
     let publish = move |to: &Compiled, func: lumen_codegen::Function, level| {
         let (from, size) = (asked.map(|t| t.elapsed()), func.insts.len());
-        let made = std::panic::AssertUnwindSafe(|| generate(func, &cfg, &name, level));
+        let made = std::panic::AssertUnwindSafe(|| generate(func, &cfg, &name, level, &|| !asker.dropped.load(Ordering::Relaxed)));
         to.publish(std::panic::catch_unwind(made).unwrap_or_else(|_| Err("background compile panicked".into())));
         FINISHED.fetch_add(1, Ordering::Release);
         if let (Some(asked), Some(from)) = (asked, from) {
@@ -3923,12 +3924,13 @@ fn dump_target() -> Option<&'static std::path::Path> {
         .as_deref()
 }
 
-/// The pure half of a compile.
+/// The pure half of a compile, given up once its result is not `wanted`.
 fn generate(
     mut func: lumen_codegen::Function,
     cfg: &native::Config,
     name: &str,
     level: OptLevel,
+    wanted: &dyn Fn() -> bool,
 ) -> Result<native::Payload, String> {
     let simd128 = cfg!(any(target_arch = "x86_64", target_arch = "aarch64", target_feature = "simd128"));
     func.quick = level == OptLevel::Fast;
@@ -3937,7 +3939,7 @@ fn generate(
     let stats = if cfg!(debug_assertions) {
         lumen_codegen::opt::optimize_verified(&mut func, level, simd128)?
     } else {
-        lumen_codegen::opt::optimize_for_target(&mut func, level, simd128)
+        lumen_codegen::opt::optimize_while(&mut func, level, simd128, wanted).ok_or("not wanted any more")?
     };
     let emit = |func| {
         let payload = native::generate(func, cfg)?;
@@ -4239,9 +4241,4 @@ fn place<L: Lang>(p: &Proto<L>, mut code: Native) {
 /// The instruction at `pc` of `p` (verified code).
 fn insn_at<L: Lang>(p: &Proto<L>, pc: usize) -> Insn {
     p.insn(pc).expect("verified instruction")
-}
-
-fn tmp_warm() -> i64 {
-    static T: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
-    *T.get_or_init(|| std::env::var("T_WARM").ok().and_then(|v| v.parse().ok()).unwrap_or(WARM_WORK))
 }

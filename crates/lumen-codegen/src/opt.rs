@@ -102,13 +102,18 @@ pub fn optimize_with_level(func: &mut Function, level: OptLevel) -> OptStats {
 /// Cross-compilers specify whether the destination supports V128 operations.
 /// On targets without them no scalar input is widened.
 pub fn optimize_for_target(func: &mut Function, level: OptLevel, simd128: bool) -> OptStats {
-    let stats = pipeline(func, level, simd128, None);
+    optimize_while(func, level, simd128, &|| true).expect("a pipeline that goes to its end")
+}
+
+/// [`optimize_for_target`] as long as the result is `wanted`, which is asked after every pass.
+pub fn optimize_while(func: &mut Function, level: OptLevel, simd128: bool, wanted: &dyn Fn() -> bool) -> Option<OptStats> {
+    let stats = pipeline(func, level, simd128, None, wanted)?;
     debug_assert!(
         crate::verify::verify(func).is_ok(),
         "{}",
         crate::verify::verify(func).unwrap_err()
     );
-    stats
+    Some(stats)
 }
 
 /// For drivers that validate generated IR. Reuse the initial dominance
@@ -119,17 +124,20 @@ pub fn optimize_verified(
     simd128: bool,
 ) -> Result<OptStats, String> {
     let cfg = crate::verify::verify_and_cfg(func).map_err(|e| format!("verify: {e}"))?;
-    let stats = pipeline(func, level, simd128, Some(cfg));
+    let stats = pipeline(func, level, simd128, Some(cfg), &|| true).expect("a pipeline that goes to its end");
     crate::verify::verify(func).map_err(|e| format!("verify after optimize: {e}"))?;
     Ok(stats)
 }
 
-fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option<Cfg>) -> OptStats {
+fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option<Cfg>, wanted: &dyn Fn() -> bool) -> Option<OptStats> {
     let mut stats = stats::Stats::new(func, level);
     macro_rules! pass {
         ($name:literal, $expr:expr) => {{
             let result = $expr;
             stats.pass(func, $name);
+            if !wanted() {
+                return None;
+            }
             result
         }};
     }
@@ -350,7 +358,7 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
     if !fast {
         pass!("compact", compact(func, &mut cfg, &mut []));
     }
-    stats.finish()
+    Some(stats.finish())
 }
 
 /// The top bits of a word alone, only compared with constants, are shifted down: they and the constants

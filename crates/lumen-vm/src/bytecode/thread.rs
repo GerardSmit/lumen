@@ -692,6 +692,16 @@ fn invoke<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usize, mut nargs: usi
                     }
                 };
                 let stop = th.frames.len() - 1;
+                #[cfg(feature = "jit")]
+                if nat {
+                    th.nest += 1;
+                    let out = jit::run(lang, th, 0);
+                    th.nest -= 1;
+                    return match ended(lang, th, stop, out) {
+                        Ok(()) => Ok(Rets { start: func, n: th.top - func }),
+                        Err((e, _)) => Err(e),
+                    };
+                }
                 th.nest += 1;
                 let r = dispatch(lang, th, stop, None, nat);
                 th.nest -= 1;

@@ -660,7 +660,7 @@ fn fill_region<L: Lang>(
     steady.sort_unstable();
     steady.dedup();
     let classes = Classes { jf_interp: lay.jf_interp, ctx_th: lay.ctx_th, globals: (globals, L::JIT_GLOBAL_CLASS) };
-    stretch.misses().work.set(super::tmp_warm());
+    stretch.misses().work.set(super::WARM_WORK);
     guarded.sort_unstable();
     guarded.dedup();
     read_guards.sort_unstable();
@@ -2541,7 +2541,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.brif(out, over, &[], cont, &[due]);
         self.fb.switch_to_block(over);
         self.fb.mark_cold();
-        let (at, again, spent, one) = (self.ptrc(work), self.i64c(super::tmp_warm()), self.ptrc(spent), self.i32c(1));
+        let (at, again, spent, one) = (self.ptrc(work), self.i64c(super::WARM_WORK), self.ptrc(spent), self.i32c(1));
         self.fb.store(MemKind::I64, at, again, 0);
         self.fb.store(MemKind::I32, spent, one, 0);
         self.fb.jump(cont, &[one]);

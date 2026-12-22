@@ -1459,15 +1459,20 @@ fn flatten_element(i: &mut Interp, target: &mut Out, element: Value, at: u64, de
     Ok(at + 1)
 }
 
+/// [`flat_append`] when that runs no code; false, nothing having changed, otherwise.
+#[inline]
+pub(super) fn append_plain(i: &mut Interp, to: &Value, element: &Value) -> bool {
+    if !matches!(element, Value::Obj(_)) {
+        return push_dense(i, to, element).is_some();
+    }
+    let mut list = Vec::new();
+    put_list(&mut list, element).is_some() && list.iter().all(|v| push_dense(i, to, v).is_some())
+}
+
 /// Append `args[1]`, or the elements of the list it is, to the array `args[0]`.
 pub(crate) fn flat_append(i: &mut Interp, _this: Value, args: &[Value]) -> Result<Value, Value> {
     let [to, element, ..] = args else { return Ok(Value::Undefined) };
-    let mut list = Vec::new();
-    let put = match element {
-        Value::Obj(_) => put_list(&mut list, element).is_some() && list.iter().all(|v| push_dense(i, to, v).is_some()),
-        _ => push_dense(i, to, element).is_some(),
-    };
-    if !put {
+    if !append_plain(i, to, element) {
         let Value::Obj(o) = to else { return Ok(Value::Undefined) };
         let at = len_of(i, o)?;
         flatten_element(i, &mut Out::new(Some(to.clone()), 0), element.clone(), at, 1)?;

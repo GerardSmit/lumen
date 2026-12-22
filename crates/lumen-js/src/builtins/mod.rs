@@ -4032,8 +4032,12 @@ fn install_object(it: &mut Interp) {
                         i.make_error("TypeError", "Object.fromEntries entry is not an object")
                     );
                 }
-                let k = ab(i.get_member(&entry, "0"))?;
-                let v = ab(i.get_member(&entry, "1"))?;
+                let part = |i: &mut Interp, at: usize, name: &str| match entry.as_obj().and_then(|o| array_fast::own_elem(o, at)) {
+                    Some(v) => Ok(v),
+                    None => ab(i.get_member(&entry, name)),
+                };
+                let k = part(i, 0, "0")?;
+                let v = part(i, 1, "1")?;
                 let key = ab(i.to_property_key(&k))?;
                 obj.borrow_mut()
                     .props

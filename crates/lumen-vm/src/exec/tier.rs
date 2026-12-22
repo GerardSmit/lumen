@@ -128,12 +128,7 @@ pub fn calls_enough(calls: u32, ops: usize) -> bool {
     if cfg!(target_family = "wasm") {
         return calls >= FN_CALLS_PER_OP.saturating_mul(ops as u32);
     }
-    static T: std::sync::OnceLock<(u32, u32)> = std::sync::OnceLock::new();
-    let (least, work) = *T.get_or_init(|| {
-        let v = |n: &str, d: u32| std::env::var(n).ok().and_then(|v| v.parse().ok()).unwrap_or(d);
-        (v("T_CALLS", FN_CALLS), v("T_WORK", FN_WORK))
-    });
-    calls >= least && calls.saturating_mul(ops as u32) >= work
+    calls >= FN_CALLS && calls.saturating_mul(ops as u32) >= FN_WORK
 }
 
 /// Resume exits at one pc before its speculation there is widened.
