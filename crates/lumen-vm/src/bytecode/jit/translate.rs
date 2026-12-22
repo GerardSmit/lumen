@@ -23,6 +23,7 @@ pub(super) use super::emit::{fcc, icc};
 mod facts;
 pub(super) use facts::plain_regs;
 mod inline;
+mod late;
 mod math;
 pub(super) use math::math_inline;
 mod memory;
@@ -248,6 +249,8 @@ struct Tr<'a, 'f, L: Lang> {
     slow_all: bool,
     /// The block the current instruction starts in.
     start: Option<Block>,
+    /// The thread has the running frame from its entry on (see [`Tr::told`]).
+    told: bool,
     /// The loops native code is entered at, which the interpreter comes back to: header and last
     /// backedge.
     entered: Vec<(u32, u32)>,
@@ -467,6 +470,7 @@ pub(super) fn build_region<L: Lang>(
         slow_pcs: h.slow_pcs.clone(),
         slow_all: h.slow_all,
         start: None,
+        told: false,
         entered: Vec::new(),
         inner: Vec::new(),
         cut: None,
@@ -2055,6 +2059,7 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// The address of this function's VM frame, the thread's innermost.
     fn own_frame(&mut self) -> V {
+        self.told();
         let (t_fptr, t_flen, fs) = (self.lay.t_fptr, self.lay.t_flen, self.lay.frame_size);
         let fptr = self.fb.load(PTR_MEM, self.th, t_fptr);
         let flen = self.fb.load(PTR_MEM, self.th, t_flen);
@@ -2345,6 +2350,10 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// Entry `e` (at `pc`) from the current block: its guards, then the jump to `pc`. Returns
     /// the unboxed registers it guards.
     fn entry_at(&mut self, e: usize, pc: usize) -> Vec<(u8, Kind)> {
+        if e == 0 && self.outer.is_none() && self.p.insns().any(|(_, i)| i.op() == Some(Op::PushHandler)) {
+            self.told();
+            self.told = true;
+        }
         if e == 0 {
             self.param_guards();
         }
@@ -5011,6 +5020,10 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// An [`ExtJit::LeafBranch`] (`branch` set) or [`ExtJit::Leaf`]: the leaf, else the helper.
     fn ext_leaf_branch(&mut self, pc: usize, insn: &Insn, writes: Option<(u8, u8)>, leaf: super::ExtLeaf, branch: impl Into<Option<usize>>) -> Result<(), String> {
         let branch = branch.into();
+        // It goes on in a call, or begins one.
+        if branch.is_some() {
+            self.told();
+        }
         self.before_leaf(insn, writes)?;
         let f = self.helper(leaf as usize, &[PTR, PTR, Type::I32, PTR], Some(Type::I32));
         let proto = self.sym(Sym::Proto, self.p as *const Proto<L> as i64);
@@ -5403,6 +5416,13 @@ impl<L: Lang> Tr<'_, '_, L> {
                 return;
             }
         }
+        if let (Some(way), Some(n), None) = (cell, nargs, &splice) {
+            if self.late_call((pc, a, n, c), &late::Callee { closure: cl, way, proto: p }, slow, join) {
+                self.slow_call(pc, slow, join);
+                return;
+            }
+        }
+        self.told();
         let entry = self.fb.load(PTR_MEM, p, p_dentry);
         let z = self.ptrc(0);
         let has = self.fb.icmp(IntCC::Ne, entry, z);
@@ -5568,6 +5588,11 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.store(PTR_MEM, jf, up, jf_upvals);
         let one64 = self.i64c(1);
         self.fb.store(MemKind::I64, jf, one64, jf_raised);
+        let base = self.i32_to_ptr(nb);
+        self.fb.store(PTR_MEM, jf, base, off::BASE);
+        if L::JIT_LATE.is_some() {
+            self.fb.store(MemKind::I32, jf, z32, off::LATE);
+        }
         if L::FRAME_HOOKS {
             let na = match nargs {
                 Some(n) => self.i32c(n as i64),
@@ -5589,6 +5614,8 @@ impl<L: Lang> Tr<'_, '_, L> {
                     let f = self.helper(leaves.enter as usize, &[PTR, PTR, PTR, Type::I32], Some(Type::I32));
                     let wo = self.ptrc(self.lay.c_words as i64);
                     let words = self.fb.binary(BinaryOp::Iadd, cellp, wo);
+                    let scope = self.fb.load_with(MemKind::I64, cellp, self.lay.c_words, SITE_WORDS);
+                    self.fb.store(MemKind::I64, jf, scope, off::SCOPE);
                     let st = self.fb.call_fn(f, &[self.lang, words, cslots, na])[0];
                     let zero = self.i32c(0);
                     let ok = self.fb.icmp(IntCC::Eq, st, zero);
@@ -5645,7 +5672,16 @@ impl<L: Lang> Tr<'_, '_, L> {
             self.fb.jump(after, &[w]);
         }
         self.fb.switch_to_block(after);
-        self.fb.store(PTR_MEM, th, jf, t_jtop);
+        self.returned(word, jf, a, join);
+        self.slow_call(pc, slow, join);
+    }
+
+    /// The callee of the call at `R(a)`, whose native frame is `jf`, left with `word`: go on at `join`
+    /// if it returned.
+    fn returned(&mut self, word: V, jf: V, a: usize, join: Block) {
+        let (t_jtop, jf_slots, jf_exception, jf_raised) = (self.lay.t_jtop, self.lay.jf_slots, self.lay.jf_exception, self.lay.jf_raised);
+        let win = self.ptrc((a as i64 + 1) * VS as i64);
+        self.fb.store(PTR_MEM, self.th, jf, t_jtop);
         // The callee's helpers keep its slots current; ours are just below.
         let js = self.fb.load(PTR_MEM, jf, jf_slots);
         let ns = self.fb.binary(BinaryOp::Isub, js, win);
@@ -5683,6 +5719,9 @@ impl<L: Lang> Tr<'_, '_, L> {
         // The callee did not return: hand its exception (if any) up and leave.
         self.fb.switch_to_block(nested);
         self.fb.mark_cold();
+        if L::JIT_LATE.is_some() {
+            self.tell(jf);
+        }
         let e0 = self.fb.load(MemKind::I64, jf, jf_exception);
         let e1 = self.fb.load(MemKind::I64, jf, jf_exception + 8);
         self.fb.store(MemKind::I64, self.frame, e0, off::EXCEPTION);
@@ -5693,7 +5732,10 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.store(MemKind::I64, self.frame, raised, off::RAISED);
         self.sync_below(a);
         self.ret_word(word);
+    }
 
+    /// The way `slow` of the call at `pc`, on to `join`.
+    fn slow_call(&mut self, pc: usize, slow: Block, join: Block) {
         self.fb.switch_to_block(slow);
         self.fb.mark_cold();
         let native = |q: Rc<Proto<L>>| q.jit.dentry.get() != 0 || q.jit.pending.borrow().is_some();
@@ -5715,17 +5757,49 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// back). Otherwise the interpreter returns (`EXIT_RETURN`).
     fn fast_return(&mut self, pc: usize, a: usize, n: usize) {
         let lay = &self.lay;
-        let (fs, f_extent, f_handlers, f_want, t_fptr, t_flen, t_hlen, t_top) = (
+        let (fs, f_extent, f_handlers, f_want, f_func, t_fptr, t_flen, t_hlen, t_top) = (
             lay.frame_size,
             lay.f_extent,
             lay.f_handlers,
             lay.f_want,
+            lay.f_func,
             lay.t_fptr,
             lay.t_flen,
             lay.t_hlen,
             lay.t_top,
         );
         let th = self.th;
+        let slow = self.fb.create_block();
+        // The results are placed for a caller that takes them (or none), whose count it is.
+        let place = self.fb.create_block();
+        let taken = self.fb.append_block_param(place, Type::I32);
+        let count = self.fb.append_block_param(place, PTR);
+        if L::FRAME_HOOKS {
+            // The hook sees the results in their slots (and may replace them).
+            for r in a..a + n {
+                self.sync(r);
+            }
+        }
+        if L::JIT_LATE.is_some() && !self.told {
+            // Nobody knows of the call: it has no handlers and nothing lies above its registers.
+            let late = self.fb.load(MemKind::I32, self.frame, off::LATE);
+            let (here, told) = (self.fb.create_block(), self.fb.create_block());
+            let zero = self.i32c(0);
+            let known = self.fb.icmp(IntCC::Eq, late, zero);
+            self.fb.brif(known, told, &[], here, &[]);
+            self.fb.switch_to_block(here);
+            let (all, one) = (self.i32c(n as i64 + 1), self.i32c(1));
+            let exact = self.fb.icmp(IntCC::Eq, late, all);
+            if n != 1 {
+                let none = self.fb.icmp(IntCC::Eq, late, one);
+                let ok = self.fb.binary(BinaryOp::Bor, exact, none);
+                self.guard_or(ok, slow);
+            }
+            let want = self.fb.binary(BinaryOp::Isub, late, one);
+            let want = self.i32_to_ptr(want);
+            self.fb.jump(place, &[exact, want]);
+            self.fb.switch_to_block(told);
+        }
         let flen = self.fb.load(PTR_MEM, th, t_flen);
         let fptr = self.fb.load(PTR_MEM, th, t_fptr);
         let fsz = self.ptrc(fs as i64);
@@ -5733,7 +5807,6 @@ impl<L: Lang> Tr<'_, '_, L> {
         let end = self.fb.binary(BinaryOp::Iadd, fptr, end);
         let fr = self.fb.binary(BinaryOp::Isub, end, fsz);
         let want = self.fb.load(MemKind::I32, fr, f_want);
-        let f_func = self.lay.f_func;
         let func = self.fb.load(U32_AS_PTR, fr, f_func);
         let nn = self.i32c(n as i64);
         let exact = self.fb.icmp(IntCC::Eq, want, nn);
@@ -5756,21 +5829,27 @@ impl<L: Lang> Tr<'_, '_, L> {
         let first = self.fb.binary(BinaryOp::Iadd, func, one);
         let adjacent = self.fb.icmp(IntCC::Eq, base, first);
         let ok = self.fb.binary(BinaryOp::Band, ok, adjacent);
-        let fast = self.fb.create_block();
-        let slow = self.fb.create_block();
-        self.fb.brif(ok, fast, &[], slow, &[]);
+        self.guard_or(ok, slow);
+        if L::FRAME_HOOKS {
+            self.frame_left(a, n);
+        }
+        let below = self.fb.binary(BinaryOp::Isub, flen, one);
+        self.fb.store(PTR_MEM, th, below, t_flen);
+        let count_told = self.fb.convert(ConvOp::Uext, PTR, want);
+        self.fb.jump(place, &[exact, count_told]);
+
         self.fb.switch_to_block(slow);
         self.fb.mark_cold();
         self.exit(pc, EXIT_RETURN);
 
-        self.fb.switch_to_block(fast);
+        self.fb.switch_to_block(place);
         if n > 0 {
             let (all, dropped) = (self.fb.create_block(), self.fb.create_block());
-            self.fb.brif(exact, all, &[], dropped, &[]);
+            self.fb.brif(taken, all, &[], dropped, &[]);
             self.fb.switch_to_block(dropped);
             let (facts, clean) = (self.facts.clone(), self.clean);
             for r in a..a + n {
-                if self.var(r).is_some() {
+                if !L::FRAME_HOOKS && self.var(r).is_some() {
                     continue;
                 }
                 self.drop_reg(r);
@@ -5780,44 +5859,38 @@ impl<L: Lang> Tr<'_, '_, L> {
             self.fb.jump(all, &[]);
             self.fb.switch_to_block(all);
         }
-        let count = self.fb.convert(ConvOp::Uext, PTR, want);
-        self.return_values(pc, a, n, (func, count), exact);
+        self.place_values(pc, a, n, count, taken);
     }
 
-    /// The fast return of [`Self::fast_return`] placing `n` results from slot `func` on, of which
-    /// the caller takes `count`: all, if `taken`, or none. The frame's checks passed.
-    fn return_values(&mut self, pc: usize, a: usize, n: usize, (func, count): (V, V), taken: V) {
-        let (t_flen, t_top) = (self.lay.t_flen, self.lay.t_top);
-        let th = self.th;
-        if L::FRAME_HOOKS {
-            // The hook sees the results in their slots (and may replace them).
-            for r in a..a + n {
-                self.sync(r);
-            }
-            let cont = self.fb.create_block();
-            if let Some(leaves) = L::JIT_FRAME {
-                let f = self.helper(leaves.leave as usize, &[PTR, PTR, PTR], Some(Type::I32));
-                let regs = self.slots();
-                let mut ret = self.ptrc(0);
-                if n >= 1 {
-                    let at = self.slot_addr(a);
-                    ret = self.fb.select(taken, at, ret);
-                }
-                let st = self.fb.call_fn(f, &[self.lang, regs, ret])[0];
-                let zero = self.i32c(0);
-                let left = self.fb.icmp(IntCC::Eq, st, zero);
-                let hooked = self.fb.create_block();
-                self.fb.brif(left, cont, &[], hooked, &[]);
-                self.fb.switch_to_block(hooked);
-                self.fb.mark_cold();
-            }
-            let f = self.helper(helpers::h_leave::<L> as helpers::HLeave<L> as usize, &[PTR, Type::I32, Type::I32], None);
-            let (ra, rn) = (self.i32c(a as i64), self.fb.convert(ConvOp::Wrap, Type::I32, count));
-            self.fb.call_fn(f, &[self.frame, ra, rn]);
-            self.reload();
-            self.fb.jump(cont, &[]);
-            self.fb.switch_to_block(cont);
+    /// `Lang::frame_leave` of the running frame, which the language knows, returning `n` values from
+    /// `R(a)` on, which are in their slots.
+    fn frame_left(&mut self, a: usize, n: usize) {
+        let cont = self.fb.create_block();
+        if let Some(leaves) = L::JIT_FRAME {
+            let f = self.helper(leaves.leave as usize, &[PTR, PTR, PTR], Some(Type::I32));
+            let regs = self.slots();
+            let ret = if n >= 1 { self.slot_addr(a) } else { self.ptrc(0) };
+            let st = self.fb.call_fn(f, &[self.lang, regs, ret])[0];
+            let zero = self.i32c(0);
+            let left = self.fb.icmp(IntCC::Eq, st, zero);
+            let hooked = self.fb.create_block();
+            self.fb.brif(left, cont, &[], hooked, &[]);
+            self.fb.switch_to_block(hooked);
+            self.fb.mark_cold();
         }
+        let f = self.helper(helpers::h_leave::<L> as helpers::HLeave<L> as usize, &[PTR, Type::I32, Type::I32], None);
+        let (ra, rn) = (self.i32c(a as i64), self.i32c(n as i64));
+        self.fb.call_fn(f, &[self.frame, ra, rn]);
+        self.reload();
+        self.fb.jump(cont, &[]);
+        self.fb.switch_to_block(cont);
+    }
+
+    /// Place the `n` results of the frame, which is popped, from its function's slot on. The caller
+    /// takes `count` of them: all, if `taken`, or none. Its other registers are released.
+    fn place_values(&mut self, pc: usize, a: usize, n: usize, count: V, taken: V) {
+        let t_top = self.lay.t_top;
+        let th = self.th;
         let nil = self.spec.nil_tag;
         let mut moved = RegSet::default();
         for i in 0..n {
@@ -5868,10 +5941,9 @@ impl<L: Lang> Tr<'_, '_, L> {
         for &r in &clear {
             self.store_tag(r, nil);
         }
-        let flen = self.fb.load(PTR_MEM, th, t_flen);
+        let base = self.own_base();
         let one = self.ptrc(1);
-        let below = self.fb.binary(BinaryOp::Isub, flen, one);
-        self.fb.store(PTR_MEM, th, below, t_flen);
+        let func = self.fb.binary(BinaryOp::Isub, base, one);
         let top = self.fb.binary(BinaryOp::Iadd, func, count);
         self.fb.store(PTR_MEM, th, top, t_top);
         let w = self.i64c(exit(pc, EXIT_DONE) as i64);

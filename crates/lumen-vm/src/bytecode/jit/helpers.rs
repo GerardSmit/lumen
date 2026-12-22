@@ -25,10 +25,67 @@ const CALL_HEADROOM: usize = 256 << 10;
 /// # Safety
 /// `f` is a live frame of [`super::run`].
 #[inline(always)]
-unsafe fn parts<'a, L: Lang>(f: *mut Frame<L>) -> (&'a mut L, &'a mut Thread<L>) {
+pub(super) unsafe fn parts<'a, L: Lang>(f: *mut Frame<L>) -> (&'a mut L, &'a mut Thread<L>) {
+    if L::JIT_LATE.is_some() && (*f).tail.late != 0 {
+        tell(f);
+    }
+    context(f)
+}
+
+/// [`parts`] for what does not go by the frames, of which `f`'s may be missing.
+#[inline(always)]
+unsafe fn context<'a, L: Lang>(f: *mut Frame<L>) -> (&'a mut L, &'a mut Thread<L>) {
     let c = &*(*f).interp;
     (&mut *c.lang, &mut *c.th)
 }
+
+/// Make the frames of the calls up to `f`'s that only native code knows of ([`Lang::JIT_LATE`]),
+/// and tell the language of them. Such calls are the innermost ones, their native frames in a row.
+///
+/// # Safety
+/// `f` is a live native frame of the thread's buffer that is `late`.
+#[inline(never)]
+unsafe fn tell<L: Lang>(f: *mut Frame<L>) {
+    let (lang, th) = context(f);
+    let late = L::JIT_LATE.unwrap_unchecked();
+    let first = th.jit.first();
+    let mut at = f;
+    while !std::ptr::eq(at, first) && (*at.sub(1)).tail.late != 0 {
+        at = at.sub(1);
+    }
+    loop {
+        let t = &mut (*at).tail;
+        let caller = th.frames.last_mut().unwrap_unchecked();
+        caller.pc = t.at;
+        let from: *const Proto<L> = caller.proto();
+        let closure = t.closure as *const Closure<L>;
+        let p: *const Proto<L> = &*(*closure).proto;
+        let handlers = th.handlers.len() as u32;
+        th.frames.push(crate::bytecode::thread::Frame {
+            closure,
+            func: t.base as u32 - 1,
+            base: t.base as u32,
+            extent: t.base as u32 + (*p).max_stack as u32,
+            pc: 0,
+            nvarargs: 0,
+            handlers,
+            want: t.late as i32 - 1,
+        });
+        (late.enter)(lang, &th.stack[t.base - 1], &*p, &*from, t.at as usize - 1);
+        t.late = 0;
+        if at == f {
+            return;
+        }
+        at = at.add(1);
+    }
+}
+
+/// [`tell`] of `f`, if that was not done.
+pub(super) unsafe extern "C" fn h_tell<L: Lang>(f: *mut Frame<L>) {
+    parts(f);
+}
+
+pub(super) type HTell<L> = unsafe extern "C" fn(*mut Frame<L>);
 
 #[inline(always)]
 unsafe fn proto<'a, L: Lang>(f: *mut Frame<L>) -> &'a Proto<L> {
@@ -293,6 +350,7 @@ pub(super) unsafe extern "C" fn h_enter<L: Lang>(f: *mut Frame<L>, jf: *mut Fram
     match crate::bytecode::run::frame_enter(lang, th, func, base, nargs, false) {
         Ok(()) => {
             (*jf).slots = th.stack.as_mut_ptr().add(base);
+            (*jf).tail.scope = lang.jit_scope();
             STATUS_OK
         }
         Err(e) => fail(f, th, e),
@@ -330,7 +388,7 @@ pub(super) unsafe extern "C" fn h_bind_at<L: Lang>(
 }
 
 unsafe fn bind_way<L: Lang>(f: *mut Frame<L>, site: *mut super::CallCell<L>, v: &L::Value, p: &Proto<L>, pc: u32) -> *const u8 {
-    let (lang, _) = parts(f);
+    let (lang, _) = context(f);
     let (closure, way) = bind(lang, site, v, p, pc);
     let scratch = &mut (*f).tail.scratch as *mut [f64; 2] as *mut usize;
     *scratch = way as usize;
@@ -342,7 +400,7 @@ unsafe fn bind_way<L: Lang>(f: *mut Frame<L>, site: *mut super::CallCell<L>, v: 
 pub(super) unsafe extern "C" fn h_bind_early<L: Lang>(
     f: *mut Frame<L>, site: *mut super::CallCell<L>, word: u64, p: *const Proto<L>, pc: u32,
 ) {
-    let (lang, _) = parts(f);
+    let (lang, _) = context(f);
     let Some(cs) = L::JIT.and_then(|spec| spec.call) else { return };
     // The payload of a live value, which keeps its handle.
     let v = std::mem::ManuallyDrop::new(crate::value::from_words::<L::Value>(cs.tag.into(), word));
@@ -504,11 +562,12 @@ unsafe fn insn_of<L: Lang>(p: &Proto<L>, pc: usize, op: Op) -> Insn {
 /// The fast hook of op `OP` at `pc` alone ([`Lang::JIT_FAST_HOOKS`]): 0 when it did the op,
 /// 1 when the op needs its helper (nothing changed). Only the op's operands are in their slots.
 pub(super) unsafe extern "C" fn h_fast<L: Lang, const OP: u8>(f: *mut Frame<L>, pc: u32) -> u32 {
-    let (lang, th) = parts(f);
-    let p = proto(f);
     let op = Op::from_u8(OP).expect("core op");
+    // A name is found through the running frame.
+    let (lang, th) = if matches!(op, Op::GetIndex | Op::SetIndex) { context(f) } else { parts(f) };
+    let p = proto(f);
     let i = insn_of(p, pc as usize, op);
-    let regs = step::regs_of(th);
+    let regs = (*f).slots;
     let (a, b, c) = (i.a(), i.b(), i.c());
     let r = |x: usize| &*regs.add(x);
     let v = match op {

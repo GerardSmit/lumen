@@ -889,13 +889,14 @@ pub enum GlobalAt {
     At(lumen_codegen::Value, i32),
 }
 
-/// [`Lang::JIT_GLOBAL_SET`]: `(fb, pins, p, pc, lang, miss)`, gives the address and offset of the value.
+/// [`Lang::JIT_GLOBAL_SET`]: `(fb, pins, p, pc, lang, words, miss)`, gives the address and offset of the value.
 pub type GlobalSetFn<L> = for<'f, 'p> fn(
     &mut lumen_codegen::FunctionBuilder<'f>,
     &mut Vec<Rc<dyn std::any::Any>>,
     &'p crate::bytecode::Proto<L>,
     usize,
     lumen_codegen::Value,
+    Bound,
     lumen_codegen::Block,
 ) -> Option<(lumen_codegen::Value, i32)>;
 
@@ -1078,6 +1079,22 @@ pub struct FrameLeaves {
     /// `(word, mask)`: a callee may run in place of its call (`Lang::CALL_FEEDBACK`) only at a
     /// site whose bound word `word` has a bit of `mask` set. `None`: never.
     pub inline: Option<(usize, u64)>,
+}
+
+/// How native code calls a function without telling the language ([`Lang::frame_enter`]), which
+/// hears of the call when code asks that is not native ([`Lang::JIT_LATE`]).
+pub struct LateFrames<L: Lang> {
+    /// `(callee, caller, pc)`: whether the call there may be made so, and then whether the callee
+    /// reads its receiver. Its registers hold at entry what [`Lang::jit_entry_reg`] says.
+    pub fits: fn(&crate::bytecode::Proto<L>, &crate::bytecode::Proto<L>, usize) -> Option<bool>,
+    /// `(fb, lang, due)`: count a call, or branch to `due`, having changed nothing, when it has to do more.
+    pub count: for<'f> fn(&mut lumen_codegen::FunctionBuilder<'f>, lumen_codegen::Value, lumen_codegen::Block),
+    /// `(lang, function, callee, caller, pc)`: [`Lang::frame_enter`] for a call that was counted and
+    /// whose registers are in place. The calls around it were told before.
+    ///
+    /// # Safety
+    /// The function is the running one of the innermost frame, whose code is the callee.
+    pub enter: unsafe fn(&mut L, &L::Value, &crate::bytecode::Proto<L>, &crate::bytecode::Proto<L>, usize),
 }
 
 /// What a callee's register holds at entry (`Lang::jit_entry_reg`).
@@ -1649,6 +1666,17 @@ pub struct Tail {
     /// 0 when the exception of an `EXIT_THROW` came out of a bytecode callee (it passed this
     /// frame rather than being raised by its op).
     pub raised: u64,
+    /// Where register 0 is on the register stack.
+    pub base: usize,
+    /// The first of the words the running function is bound to ([`Lang::jit_bind`]).
+    pub scope: u64,
+    /// The running closure, for a frame that is `late`.
+    pub closure: *const u8,
+    /// Where the caller goes on, for a frame that is `late`.
+    pub at: u32,
+    /// Neither the thread nor the language know of this call yet ([`Lang::JIT_LATE`]): one more than
+    /// the results its caller wants. 0: they do.
+    pub late: u32,
 }
 
 /// The frame native code runs against.
@@ -1672,6 +1700,11 @@ fn blank_frame<L: Lang>() -> Frame<L> {
             scratch: [0.0; 2],
             upvals: std::ptr::null(),
             raised: 1,
+            base: 0,
+            scope: 0,
+            closure: std::ptr::null(),
+            at: 0,
+            late: 0,
         },
     }
 }
@@ -1701,6 +1734,11 @@ impl<L: Lang> Default for Slab<L> {
 }
 
 impl<L: Lang> Slab<L> {
+    /// The first frame of the buffer.
+    pub(super) fn first(&self) -> *const Frame<L> {
+        self.buf.as_ptr()
+    }
+
     #[inline(always)]
     fn ensure(&mut self) {
         if self.top.is_null() {
@@ -1735,6 +1773,11 @@ mod off {
     pub(super) const SCRATCH: i32 = (TAIL + offset_of!(Tail, scratch)) as i32;
     pub(super) const UPVALS: i32 = (TAIL + offset_of!(Tail, upvals)) as i32;
     pub(super) const RAISED: i32 = (TAIL + offset_of!(Tail, raised)) as i32;
+    pub(super) const BASE: i32 = (TAIL + offset_of!(Tail, base)) as i32;
+    pub(super) const SCOPE: i32 = (TAIL + offset_of!(Tail, scope)) as i32;
+    pub(super) const CLOSURE: i32 = (TAIL + offset_of!(Tail, closure)) as i32;
+    pub(super) const AT: i32 = (TAIL + offset_of!(Tail, at)) as i32;
+    pub(super) const LATE: i32 = (TAIL + offset_of!(Tail, late)) as i32;
     const _: () = assert!(EXCEPTION == 0);
 }
 
@@ -1801,6 +1844,9 @@ unsafe fn invoke<L: Lang>(jf: *mut Frame<L>, native: &Native, entry: u32) -> u64
     native.log_first_entry(&p.name, entry);
     (*jf).tail.upvals = (*frame.closure).upvals.as_ptr() as *const u8;
     (*jf).tail.raised = 1;
+    (*jf).tail.base = frame.base as usize;
+    (*jf).tail.scope = (*(*(*jf).interp).lang).jit_scope();
+    (*jf).tail.late = 0;
     (*jf).slots = th.stack.as_mut_ptr().add(frame.base as usize);
     (*jf).consts = p.consts.as_ptr();
     (*jf).resume = entry as u64;

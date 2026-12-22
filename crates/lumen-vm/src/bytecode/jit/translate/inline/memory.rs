@@ -25,7 +25,8 @@ impl<L: Lang> Tr<'_, '_, L> {
         let emit = L::JIT_GLOBAL_SET.ok_or("no global emitter")?;
         let slow = self.fb.create_block();
         let v = self.own_value(insn.a());
-        let to = emit(&mut self.fb, &mut self.pins, self.p, pc, self.lang, slow).filter(|_| matches!(v, Iv::Num(_) | Iv::Reg(_)));
+        let words = self.own_words();
+        let to = emit(&mut self.fb, &mut self.pins, self.p, pc, self.lang, words, slow).filter(|_| matches!(v, Iv::Num(_) | Iv::Reg(_)));
         let Some((p, o)) = to else {
             self.fb.jump(slow, &[]);
             self.fb.switch_to_block(slow);

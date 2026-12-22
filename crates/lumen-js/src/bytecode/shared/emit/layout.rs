@@ -2069,21 +2069,33 @@ pub(crate) fn num_word(fb: &mut FunctionBuilder, n: IrValue) -> IrValue {
     JS_PACK.emit_number(fb, n)
 }
 
+/// `LateFrames::count`: the tick of a call, which every so often lets the collector look.
+#[cfg(feature = "jit")]
+pub(crate) fn count_call(fb: &mut FunctionBuilder, lang: IrValue, due: Block) {
+    use std::mem::offset_of;
+    let at = (offset_of!(super::super::JsLang, 0) + offset_of!(crate::interpreter::Interp, gc_tick)) as i32;
+    let flags = lumen_codegen::ir::MemFlags::DEFAULT.notrap();
+    let tick = fb.load_with(MemKind::I32, lang, at, flags);
+    let one = fb.iconst(Type::I32, 1);
+    let next = fb.binary(BinaryOp::Iadd, tick, one);
+    let mask = fb.iconst(Type::I32, crate::interpreter::GC_CALL_POLL_MASK as i64);
+    let low = fb.binary(BinaryOp::Band, next, mask);
+    let more = cmp_imm(fb, IntCC::Ne, Type::I32, low, 0);
+    guard(fb, more, due);
+    fb.store_with(MemKind::I32, lang, next, at, flags);
+}
+
 /// Branch to `miss` unless the cache of the name the instruction at `pc` of `p` names holds. The
-/// running environment is the innermost frame's (`State::cur_env`), or the one a callee run in
-/// place was bound to (its first word).
+/// first of `words` is the environment of the function.
 #[cfg(feature = "jit")]
 fn name_guards(
     fb: &mut FunctionBuilder,
     pins: &mut Vec<std::rc::Rc<dyn std::any::Any>>,
     p: &lumen_vm::bytecode::Proto<super::super::JsLang>,
     pc: usize,
-    lang: IrValue,
-    words: Option<lumen_vm::bytecode::jit::Bound>,
+    words: lumen_vm::bytecode::jit::Bound,
     miss: Block,
 ) -> Option<crate::bytecode::NameHolder> {
-    use crate::interpreter::Interp;
-    use std::mem::offset_of;
     let insn = p.insn(pc)?;
     let crate::value::Value::Num(op) = p.consts.get(insn.k())? else { return None };
     let chunk = p.data.chunk();
@@ -2095,23 +2107,17 @@ fn name_guards(
             return None;
         }
     }
-    let interp = offset_of!(super::super::JsLang, 0) as i32;
     use lumen_vm::bytecode::jit::Bound;
     let env = match words {
         // SAFETY: the unit being built keeps the words.
-        Some(Bound::Known(w)) => {
-            if unsafe { (*w)[0] } != proof.anchor_ptr as u64 {
+        Bound::Known(w) => {
+            if unsafe { (*w)[0] } != proof.anchor as u64 {
                 return None;
             }
             None
         }
-        Some(Bound::At(w)) => {
+        Bound::At(w) => {
             let e = fb.load_with(PTR_MEM, w, 0, super::mem::scope());
-            Some(cmp_imm(fb, IntCC::Eq, PTR, e, proof.anchor_ptr as i64))
-        }
-        None => {
-            let at = interp + (offset_of!(Interp, vm_shared) + offset_of!(super::super::State, cur_env)) as i32;
-            let e = fb.load_with(PTR_MEM, lang, at, super::mem::own_scope());
             Some(cmp_imm(fb, IntCC::Eq, PTR, e, proof.anchor as i64))
         }
     };
@@ -2147,7 +2153,7 @@ pub(crate) fn global_get(
     use lumen_vm::bytecode::jit::GlobalAt;
     use std::mem::offset_of;
     let l = layout()?;
-    let (env, shape, slot) = match name_guards(fb, pins, p, pc, lang, words, miss)? {
+    let (env, shape, slot) = match name_guards(fb, pins, p, pc, words?, miss)? {
         NameHolder::Global { env, shape, slot } => (env, shape, slot),
         NameHolder::Binding { at, .. } => {
             // SAFETY: the proof holds now.
@@ -2181,10 +2187,11 @@ pub(crate) fn global_set(
     pins: &mut Vec<std::rc::Rc<dyn std::any::Any>>,
     p: &lumen_vm::bytecode::Proto<super::super::JsLang>,
     pc: usize,
-    lang: IrValue,
+    _: IrValue,
+    words: lumen_vm::bytecode::jit::Bound,
     miss: Block,
 ) -> Option<(IrValue, i32)> {
-    let crate::bytecode::NameHolder::Binding { at, import: false } = name_guards(fb, pins, p, pc, lang, None, miss)? else {
+    let crate::bytecode::NameHolder::Binding { at, import: false } = name_guards(fb, pins, p, pc, words, miss)? else {
         return None;
     };
     // SAFETY: the proof holds now.

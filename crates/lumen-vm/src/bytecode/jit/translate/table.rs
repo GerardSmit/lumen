@@ -1361,7 +1361,8 @@ impl<L: Lang> Tr<'_, '_, L> {
         let slow = self.fb.create_block();
         // SAFETY: the language outlives the building of a unit for it.
         let host = self.host.map(|l| unsafe { &*l });
-        let Some(found) = emit(&mut self.fb, host, &mut self.pins, self.p, pc, self.lang, None, slow) else {
+        let own = self.own_words();
+        let Some(found) = emit(&mut self.fb, host, &mut self.pins, self.p, pc, self.lang, Some(own), slow) else {
             self.fb.jump(slow, &[]);
             self.fb.switch_to_block(slow);
             return self.generic(pc, insn);

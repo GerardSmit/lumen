@@ -935,6 +935,19 @@ impl Lang for JsLang {
     });
 
     #[cfg(feature = "jit")]
+    const JIT_LATE: Option<lumen_vm::bytecode::jit::LateFrames<Self>> = Some(lumen_vm::bytecode::jit::LateFrames {
+        fits: super::native_call::late_fits,
+        count: super::emit::layout::count_call,
+        enter: super::native_call::enter_late,
+    });
+
+    #[inline]
+    #[cfg(feature = "jit")]
+    fn jit_scope(&self) -> u64 {
+        self.0.vm_shared.frames.last().map_or(0, |f| std::rc::Rc::as_ptr(&f.env) as u64)
+    }
+
+    #[cfg(feature = "jit")]
     const CALL_FEEDBACK: bool = true;
 
     const NATIVE_LEAVES: bool = true;
