@@ -26,9 +26,7 @@ pub(crate) use capture_scan::CaptureScan;
 pub(crate) use capture_scan::function_free_identifiers;
 #[cfg(feature = "compiler")]
 pub(crate) mod ext_ops;
-#[cfg(feature = "compiler")]
 pub(crate) mod for_await;
-#[cfg(feature = "compiler")]
 pub(crate) mod generator;
 #[cfg(feature = "compiler")]
 pub(crate) mod inline_callback;
@@ -944,11 +942,9 @@ fn step_value(
 }
 
 
-#[cfg(feature = "compiler")]
 pub(crate) trait PushValue {
     fn push_value(&mut self, v: Value);
 }
-#[cfg(feature = "compiler")]
 impl PushValue for Vec<Value> {
     #[inline(always)]
     fn push_value(&mut self, v: Value) {

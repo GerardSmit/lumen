@@ -461,7 +461,6 @@ impl Props {
     }
 
     /// Number this template as a site of its own (see [`super::heap::Rooms`]).
-    #[cfg(feature = "compiler")]
     pub(crate) fn number_site(&self) {
         self.ctor_capacity.set(super::with_gc_state(|state| state.rooms.site()));
     }

@@ -4372,6 +4372,25 @@ impl Interp {
     }
 }
 
+impl Interp {
+    /// The string of a text in a program: a field name or a literal. Equal ones are the same string,
+    /// which compares by its address.
+    pub(crate) fn text_of(&self, text: &str) -> crate::lstr::LStr {
+        if let Some(s) = self.texts.borrow().get(text) {
+            return s.clone();
+        }
+        let s: crate::lstr::LStr = text.into();
+        self.texts.borrow_mut().insert(text.into(), s.clone());
+        s
+    }
+
+    /// A string of the program, of which short ones are shared.
+    pub(crate) fn program_text(&self, text: &str) -> Value {
+        const SHARED: usize = 64;
+        if text.len() <= SHARED { Value::Str(self.text_of(text)) } else { Value::str(text) }
+    }
+}
+
 #[cfg(feature = "compiler")]
 impl Interp {
     /// The word of the own data property that one of the ways of a site's `cache` finds in the
@@ -4671,23 +4690,6 @@ impl Interp {
 
     /// The getter function a getter state ([`crate::bytecode::IC_GETTER`]) of the site resolves
     /// `o.<name>` to, validated like a data hit. `None`: no such state, or it no longer holds.
-    /// The string of a text in a program: a field name or a literal. Equal ones are the same string,
-    /// which compares by its address.
-    pub(crate) fn text_of(&self, text: &str) -> crate::lstr::LStr {
-        if let Some(s) = self.texts.borrow().get(text) {
-            return s.clone();
-        }
-        let s: crate::lstr::LStr = text.into();
-        self.texts.borrow_mut().insert(text.into(), s.clone());
-        s
-    }
-
-    /// A string of the program, of which short ones are shared.
-    pub(crate) fn program_text(&self, text: &str) -> Value {
-        const SHARED: usize = 64;
-        if text.len() <= SHARED { Value::Str(self.text_of(text)) } else { Value::str(text) }
-    }
-
     #[inline(always)]
     pub(crate) fn try_ic_getter(
         &self,

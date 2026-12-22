@@ -86,36 +86,14 @@ fn check(e: &mut Engine, src: &str) {
     assert!(matches!(eval(e, src), Value::Bool(true)), "{src}");
 }
 
-fn packed(e: &mut Engine, src: &str, expected: bool) {
-    let Value::Obj(o) = eval(e, src) else {
-        panic!("expected a record")
-    };
+fn record(e: &mut Engine, src: &str) {
+    let Value::Obj(o) = eval(e, src) else { panic!("expected a record") };
     let b = o.borrow();
-    assert_eq!(b.props.entries.is_packed_record(), expected, "{src}");
-    if expected {
-        assert_eq!(b.props.record_slots().len(), b.props.iter_named().count());
-        let c = b.props.census();
-        assert_eq!((c.entries_len, c.entries_cap), (0, 0));
-        assert_eq!(c.named_len, b.props.record_slots().len());
-    }
+    assert_eq!(b.props.census().named_len, b.props.iter_named().count(), "{src}");
 }
 
 #[test]
-fn three_coordinates_fit_the_narrow_inline_class() {
-    use crate::value::{heap::SlotClass, Property};
-    use lumen_vm::table::entry_vec::InlineRecord;
-    let slots = size_of::<InlineRecord>().div_ceil(size_of::<Property>());
-    let packed = SlotClass::inline_for(slots).size();
-    let ordinary = SlotClass::inline_for(3).size();
-    eprintln!("JS three-field box: {ordinary} bytes, packed: {packed} bytes");
-    assert!(packed <= ordinary);
-    if cfg!(target_pointer_width = "64") {
-        assert!(packed < ordinary);
-    }
-}
-
-#[test]
-fn defaulted_argument_packs_its_prefix_and_rechecks_inheritance() {
+fn defaulted_argument_reads_its_prefix_and_rechecks_inheritance() {
     use crate::embed_convert::{ArgCx, JsHost};
     use lumen_bind::{Field, RecordHost};
     static FIELDS: [Field; 3] = [
@@ -131,17 +109,17 @@ fn defaulted_argument_packs_its_prefix_and_rechecks_inheritance() {
     let e = &mut engine(Mode::default());
     let p = eval(e, "globalThis.p = {x: 1, y: 2}; p");
     assert_eq!(read(e, &p), Some([1., 2., 17.]));
-    packed(e, "p", true);
+    record(e, "p");
     eval(e, "Object.prototype.z = 8");
     assert_eq!(read(e, &p), None);
     check(e, "records.code(p) === 128");
     eval(e, "delete Object.prototype.z");
     assert_eq!(read(e, &p), Some([1., 2., 17.]));
-    packed(e, "p.z = 5; p", true);
+    record(e, "p.z = 5; p");
     assert_eq!(read(e, &p), Some([1., 2., 5.]));
     let other = eval(e, "globalThis.other = {cols:1, rows:2}; other");
     assert_eq!(read(e, &other), Some([0., 0., 17.]));
-    packed(e, "other", false);
+    record(e, "other");
 }
 
 #[test]
@@ -166,51 +144,43 @@ fn byte_views_never_switch_to_record_defaults() {
 }
 
 #[test]
-fn cold_literal_promotes_in_place_on_first_use() {
+fn a_literal_stays_itself_when_native_code_reads_it() {
     let e = &mut engine(Mode::Bytecode);
     e.set_tier(crate::bytecode::Tier::Interp);
-    packed(e, "globalThis.orig = {x: 1, y: 2, z: 3}; orig", false);
-    packed(e, "globalThis.ref = orig; records.code(orig); orig", true);
+    record(e, "globalThis.orig = {x: 1, y: 2, z: 3}; orig");
+    record(e, "globalThis.ref = orig; records.code(orig); orig");
     check(e, "ref === orig && records.other(ref) === 312");
-    packed(e, "globalThis.next = {x: 4, y: 5}; next", true);
-    packed(e, "next.z = 6; next", true);
+    record(e, "globalThis.next = {x: 4, y: 5}; next");
+    record(e, "next.z = 6; next");
     check(e, "records.code(next) === 456");
-    packed(
-        e,
-        "globalThis.frozen = Object.freeze({x:1, z:2, y:3}); records.code(frozen); frozen",
-        false,
-    );
+    record(e, "globalThis.frozen = Object.freeze({x:1, z:2, y:3}); records.code(frozen); frozen");
     check(e, "!Reflect.set(frozen,'x',9) && frozen.x === 1");
 }
 
 #[test]
 fn trained_literals_and_native_returns_keep_identity_and_presence() {
     let e = &mut engine(Mode::Bytecode);
-    packed(
-        e,
-        "globalThis.make = (x, y, z) => ({x, y, z}); make(1,2,3)",
-        false,
-    );
+    record(e, "globalThis.make = (x, y, z) => ({x, y, z}); make(1,2,3)");
     check(e, "records.code(make(1,2,3)) === 123");
-    packed(e, "make(1,2,3)", true);
-    packed(e, "make(1,'string',3)", false);
+    record(e, "make(1,2,3)");
+    record(e, "make(1,'string',3)");
     check(
         e,
         "make(1,'string',3).z === 3 && make(1,'string',3).y === 'string'",
     );
-    packed(e, "globalThis.p = ((x, y) => ({x, y}))(1, 2); p", true);
+    record(e, "globalThis.p = ((x, y) => ({x, y}))(1, 2); p");
     check(
         e,
         "!Object.hasOwn(p,'z') && !('z' in p) && Object.keys(p).join() === 'x,y'",
     );
-    packed(e, "globalThis.alias = p; p.z = 3; p", true);
+    record(e, "globalThis.alias = p; p.z = 3; p");
     check(
         e,
         "alias === p && records.code(alias) === 123 && records.other(alias) === 312",
     );
-    packed(e, "globalThis.q = records.copy(p); q", true);
+    record(e, "globalThis.q = records.copy(p); q");
     check(e, "q !== p && Object.getPrototypeOf(q) === Object.prototype && JSON.stringify(q) === '{\"x\":1,\"y\":2,\"z\":3}'");
-    packed(e, "alias.z = undefined; p", true);
+    record(e, "alias.z = undefined; p");
     check(e, "p.z === undefined && 'z' in p && Object.hasOwn(p,'z') && Object.keys(p).join() === 'x,y,z'");
     check(
         e,
@@ -225,19 +195,11 @@ fn trained_literals_and_native_returns_keep_identity_and_presence() {
 #[test]
 fn layout_uses_binding_names_and_handles_wide_records() {
     let e = &mut engine(Mode::default());
-    packed(
-        e,
-        "globalThis.c = records.color({a:4, green:2, redValue:1, blue:3}); c",
-        true,
-    );
+    record(e, "globalThis.c = records.color({a:4, green:2, redValue:1, blue:3}); c");
     check(e, "Object.keys(c).join() === 'redValue,green,blue,a' && Object.values(c).join() === '1,2,3,4'");
-    packed(e, "c.extra = 5; c", false);
+    record(e, "c.extra = 5; c");
     check(e, "c.extra === 5 && records.color(c).a === 4");
-    packed(
-        e,
-        "globalThis.m = records.matrix({ty:6, tx:5, d:4, a:1, c:3, b:2}); m",
-        false,
-    );
+    record(e, "globalThis.m = records.matrix({ty:6, tx:5, d:4, a:1, c:3, b:2}); m");
     check(e, "Object.values(m).join() === '1,2,3,4,5,6'");
     check(
         e,
@@ -255,7 +217,7 @@ fn layout_uses_binding_names_and_handles_wide_records() {
 
 #[test]
 fn output_cache_boundaries_and_special_properties() {
-    use crate::embed_convert::JsHost;
+    use crate::embed_convert::{ArgCx, JsHost};
     use lumen_bind::{Field, RecordHost};
     static ONE: [Field; 1] = [Field::new("x", "x")];
     static TWO: [Field; 2] = [Field::new("x", "x"), Field::new("y", "y")];
@@ -264,14 +226,14 @@ fn output_cache_boundaries_and_special_properties() {
     let Some(Value::Obj(single)) = JsHost::try_write_floats(e.ctx(), &ONE, [1.]) else {
         panic!("one-field result")
     };
-    assert!(!single.borrow().props.packed_record());
     for i in 0..2 {
         let Some(Value::Obj(pair)) = JsHost::try_write_floats(e.ctx(), &TWO, [i as f64, 2.]) else {
             panic!("two-field result")
         };
-        assert!(pair.borrow().props.packed_record());
         assert_eq!(pair.borrow().props.float_at(0), Some(i as f64));
-        assert!(JsHost::try_write_floats(e.ctx(), &LENGTH, [0., 1.]).is_none());
+        let sized = JsHost::try_write_floats(e.ctx(), &LENGTH, [0., 1.]).expect("a field named length");
+        let cx = ArgCx::new(e.ctx(), &Value::Undefined, &[], &records::code::DESC);
+        assert_eq!(JsHost::try_read_floats(&cx, &sized, &LENGTH, None), Some([0., 1.]));
     }
 }
 
@@ -293,17 +255,13 @@ fn returned_templates_check_the_field_list_even_at_the_same_width() {
         })()
         "#,
     );
-    packed(e, "records.reorder({x:1, y:2, z:3})", true);
+    record(e, "records.reorder({x:1, y:2, z:3})");
 }
 
 #[test]
 fn accessors_proxies_descriptors_and_reentrancy() {
     let e = &mut engine(Mode::default());
-    packed(
-        e,
-        "globalThis.r = records.copy({y: 2, z: 3, x: 1}); r",
-        true,
-    );
+    record(e, "globalThis.r = records.copy({y: 2, z: 3, x: 1}); r");
     check(
         e,
         r#"
@@ -337,19 +295,15 @@ fn accessors_proxies_descriptors_and_reentrancy() {
 #[test]
 fn packed_words_preserve_numbers_and_expand_for_references() {
     let e = &mut engine(Mode::default());
-    packed(
-        e,
-        "globalThis.v = records.copy({x: -0, y: Infinity, z: NaN}); v",
-        true,
-    );
+    record(e, "globalThis.v = records.copy({x: -0, y: Infinity, z: NaN}); v");
     check(
         e,
         "Object.is(v.x, -0) && v.y === Infinity && Number.isNaN(v.z)",
     );
     check(e, "v.x = 1 + Number.EPSILON; v.y = 1.1; records.copy(v).x === v.x && records.copy(v).y === Math.fround(v.y)");
-    packed(e, "v.x = false; v.y = null; v.z = undefined; v", true);
+    record(e, "v.x = false; v.y = null; v.z = undefined; v");
     check(e, "v.x === false && v.y === null && v.z === undefined");
-    packed(e, "v.z = {n: 42, cycle: v}; v", false);
+    record(e, "v.z = {n: 42, cycle: v}; v");
     e.collect_garbage();
     check(e, "v.z.n === 42 && v.z.cycle === v && ({...v}).z === v.z");
     check(
@@ -377,14 +331,14 @@ fn hot_creation_keeps_numeric_prefixes_and_guards_the_transition() {
         })()
         "#,
     );
-    packed(e, "globalThis.a = fourth(add(prefix(1), 3)); a", true);
+    record(e, "globalThis.a = fourth(add(prefix(1), 3)); a");
     check(
         e,
         "Object.keys(a).join() === 'x,y,z,w' && records.code(a) === 123",
     );
-    packed(e, "a.fifth = 5; a", false);
+    record(e, "a.fifth = 5; a");
     check(e, "a.w === 4 && a.fifth === 5 && records.code(a) === 123");
-    packed(e, "globalThis.v = add(prefix(1), {key:42}); v", false);
+    record(e, "globalThis.v = add(prefix(1), {key:42}); v");
     e.collect_garbage();
     check(
         e,

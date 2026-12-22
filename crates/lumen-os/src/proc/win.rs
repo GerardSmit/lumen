@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::os::windows::io::{AsHandle, AsRawHandle, OwnedHandle};
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command};
-#[cfg(feature = "spawn")]
+#[cfg(any(feature = "spawn", test))]
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
@@ -36,7 +36,7 @@ extern "system" {
     fn WaitForMultipleObjects(count: u32, handles: *const Handle, all: i32, ms: u32) -> u32;
 }
 
-#[cfg_attr(not(feature = "spawn"), allow(dead_code))]
+#[cfg_attr(not(any(feature = "spawn", test)), allow(dead_code))]
 enum State {
     Running(Child),
     Exited(i32),
@@ -55,7 +55,7 @@ fn kids() -> MutexGuard<'static, BTreeMap<i32, Kid>> {
 }
 
 /// Keeps `child` for [`waitpid`]; its pid.
-#[cfg(feature = "spawn")]
+#[cfg(any(feature = "spawn", test))]
 pub(crate) fn adopt(child: Child) -> i32 {
     let pid = child.id() as i32;
     kids().insert(pid, Kid { state: State::Running(child), signal: 0 });
@@ -63,7 +63,7 @@ pub(crate) fn adopt(child: Child) -> i32 {
 }
 
 /// The pid of a child that ended with `code` before it ran a program.
-#[cfg(feature = "spawn")]
+#[cfg(any(feature = "spawn", test))]
 pub(crate) fn adopt_failed(code: u32) -> i32 {
     // The pids of processes are multiples of four.
     static NEXT: AtomicI32 = AtomicI32::new(1);

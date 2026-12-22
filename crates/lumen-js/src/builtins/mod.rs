@@ -4884,7 +4884,6 @@ pub(crate) fn nf_array_push(i: &mut Interp, this: Value, args: &[Value]) -> Resu
 
 /// `push` of one value onto a plain array whose tail is its dense frontier (the dense path of
 /// [`nf_array_push`]): the new length, or `None`, nothing changed, when that path does not apply.
-#[cfg(feature = "compiler")]
 pub(crate) fn push_dense(i: &mut Interp, this: &Value, v: &Value) -> Option<Value> {
     let Value::Obj(o) = this else { return None };
     i.materialize(o);
