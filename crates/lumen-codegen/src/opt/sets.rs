@@ -101,6 +101,16 @@ impl Test {
         };
         Set { small: was.small & if truth { self.small } else { !self.small }, large }
     }
+
+    /// Those of `was` that it is sure to come out as true for.
+    fn sure(&self, was: Set) -> Set {
+        let large = match was.large.few() {
+            Some(few) => Large::of(few.iter().copied(), |n| self.of(n) == Some(true)),
+            None if self.large == Some(true) => Large::Any,
+            None => NONE,
+        };
+        Set { small: was.small & self.small, large }
+    }
 }
 
 /// What is known in the current dominator scope.
@@ -181,16 +191,16 @@ fn test_of(func: &Function, cond: Value) -> Option<Test> {
     test(func, cc, args)
 }
 
-/// What the value is that all of `cond`, comparisons of which one at least holds, are of, if `was` says what
-/// it is before.
-fn any_of(func: &Function, cond: Value, was: &impl Fn(Value) -> Set, depth: usize) -> Option<(Value, Set)> {
+/// The value that all of `cond`, comparisons any of which holds, are of, and what `left` says is left of it
+/// for any of them.
+fn any_of(func: &Function, cond: Value, left: &impl Fn(&Test) -> Set, depth: usize) -> Option<(Value, Set)> {
     if let Some(t) = test_of(func, cond) {
-        return Some((t.value, t.narrow(was(t.value), true)));
+        return Some((t.value, left(&t)));
     }
     let ValueDef::Result(i, 0) = func.values[func.resolve(cond).index()].def else { return None };
     let &InstData::Binary { op: BinaryOp::Bor, args: [a, b] } = func.inst(i) else { return None };
     let depth = depth.checked_sub(1)?;
-    let ((x, a), (y, b)) = (any_of(func, a, was, depth)?, any_of(func, b, was, depth)?);
+    let ((x, a), (y, b)) = (any_of(func, a, left, depth)?, any_of(func, b, left, depth)?);
     (x == y).then(|| (x, a.or(b)))
 }
 
@@ -217,7 +227,7 @@ impl Sets {
         let was = |v: Value| self.of(v).unwrap_or(ANY);
         let known = match test_of(func, cond) {
             Some(t) => Some((t.value, t.narrow(was(t.value), truth))),
-            None if truth => any_of(func, cond, &was, FEW),
+            None if truth => any_of(func, cond, &|t| t.narrow(was(t.value), true), FEW),
             None => None,
         };
         let Some((value, now)) = known else { return };
@@ -256,7 +266,7 @@ impl Sets {
     /// Whether one of the comparisons of a value that `cond` is any of holds for all it can be.
     pub(super) fn any_holds(&self, func: &Function, cond: Value) -> bool {
         let was = |v: Value| self.of(v).unwrap_or(ANY);
-        !self.sets.is_empty() && any_of(func, cond, &was, FEW).is_some_and(|(v, now)| now != ANY && now == was(v))
+        !self.sets.is_empty() && any_of(func, cond, &|t| t.sure(was(t.value)), FEW).is_some_and(|(v, now)| now != ANY && now == was(v))
     }
 
     /// The number `v` is known to be.

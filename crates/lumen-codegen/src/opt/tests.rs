@@ -249,6 +249,46 @@ fn adjacent_guard_implications_match_each_signed_and_unsigned_order() {
 }
 
 #[test]
+fn chains_of_compares_with_constants_go_the_same_way() {
+    use IntCC::*;
+    const TESTS: [IntCC; 10] = [Eq, Ne, Ult, Ule, Ugt, Uge, Slt, Sle, Sgt, Sge];
+    const POINTS: [i64; 13] = [-1, 0, 1, 5, 62, 63, 64, 65, 94, 95, 255, 256, 700];
+    fn chain(b: &mut FunctionBuilder, x: Value, next: &mut impl FnMut(usize) -> usize, path: i64, left: usize) {
+        let ty = b.func.value_type(x);
+        let mut cond = None;
+        for _ in 0..1 + next(3) {
+            let c = b.iconst(ty, POINTS[next(POINTS.len())]);
+            let one = b.icmp(TESTS[next(TESTS.len())], x, c);
+            cond = Some(cond.map_or(one, |all| b.binary(Bor, all, one)));
+        }
+        let (no, yes) = (b.create_block(), b.create_block());
+        b.brif(cond.unwrap(), yes, &[], no, &[]);
+        for (k, block) in [no, yes].into_iter().enumerate() {
+            b.switch_to_block(block);
+            let path = 2 * path + k as i64;
+            if left == 0 {
+                let path = b.iconst(I32, path);
+                b.ret(&[path]);
+            } else {
+                chain(b, x, next, path, left - 1);
+            }
+        }
+    }
+    let mut state = 0x9E37_79B9_7F4A_7C15u64;
+    let mut next = |n: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state >> 33) as usize % n
+    };
+    for _ in 0..500 {
+        let ty = [I32, I64][next(2)];
+        let inputs = POINTS.iter().flat_map(|&p| [p - 1, p, p + 1]).map(|p| vec![eval::norm(ty, p as u64)]);
+        all(&build(&[ty], &[I32], |b, a| chain(b, a[0], &mut next, 1, 3)), &inputs.collect::<Vec<_>>());
+    }
+}
+
+#[test]
 fn signed_induction_removes_unsigned_bounds_guard_only_when_proven() {
     for start in [-1, 0] {
         let f = build(&[I32], &[I32], |b, a| {
