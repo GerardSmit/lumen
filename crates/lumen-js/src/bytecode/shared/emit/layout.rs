@@ -2869,6 +2869,12 @@ pub(crate) fn character_word(
     Some(bin_imm(fb, BinaryOp::Bor, Type::I64, header, PACK_STR as i64))
 }
 
+/// `SortSpec::of`: the shape of the object at `gc`, which tells its prototype.
+#[cfg(feature = "jit")]
+pub(crate) fn shape_at(fb: &mut FunctionBuilder, gc: IrValue) -> Option<IrValue> {
+    Some(fb.load_with(MemKind::I32, gc, layout()?.shape, super::mem::obj()))
+}
+
 /// `Lang::JIT_KIND_FIELD`: the methods of strings and numbers.
 #[cfg(feature = "jit")]
 pub(crate) fn kind_field(view: &View, p: &JsProto, pc: usize) -> Option<(u8, Steady)> {

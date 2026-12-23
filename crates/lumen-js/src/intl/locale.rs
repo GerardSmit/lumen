@@ -493,7 +493,7 @@ fn firstday_opt(i: &mut Interp, options: &Value) -> Result<Option<String>, Value
 fn build_locale_object(i: &mut Interp, tag: &str) -> Result<Value, Value> {
     let obj = i.new_object();
     if let Some(proto) = super::service::instance_proto(i, "Intl.Locale")? {
-        obj.borrow_mut().proto = Some(proto);
+        obj.borrow_mut().set_proto(Some(proto));
     }
     let p = tags::parse(tag).unwrap();
     // baseName = language[-script][-region][-variants…] (no extensions).

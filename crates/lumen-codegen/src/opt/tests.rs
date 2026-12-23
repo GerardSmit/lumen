@@ -374,6 +374,56 @@ fn index_conversion_rejects_nonintegral_and_overflowing_inputs() {
 }
 
 #[test]
+fn a_value_compared_with_large_numbers_is_one_of_them_behind_that() {
+    // Any of three, and then which.
+    let f = build(&[I32], &[I32], |b, a| {
+        let is = |b: &mut FunctionBuilder, n: i64| {
+            let n = b.iconst(I32, n);
+            b.icmp(IntCC::Eq, a[0], n)
+        };
+        let (known, other, first, rest) = (b.create_block(), b.create_block(), b.create_block(), b.create_block());
+        let (x, y, z) = (is(b, 1000), is(b, 70_000), is(b, 3_000_000));
+        let any = b.binary(Bor, x, y);
+        let any = b.binary(Bor, any, z);
+        b.brif(any, known, &[], other, &[]);
+        b.switch_to_block(other);
+        let none = b.iconst(I32, 7);
+        b.ret(&[none]);
+        b.switch_to_block(known);
+        let not_first = b.iconst(I32, 1000);
+        let not_first = b.icmp(IntCC::Ne, a[0], not_first);
+        b.brif(not_first, rest, &[], first, &[]);
+        b.switch_to_block(first);
+        let five = b.iconst(I32, 5);
+        let sum = b.binary(Iadd, a[0], five);
+        b.ret(&[sum]);
+        b.switch_to_block(rest);
+        // Nothing else can be there.
+        let (last, never) = (b.create_block(), b.create_block());
+        let (y, z) = (is(b, 70_000), is(b, 3_000_000));
+        let any = b.binary(Bor, z, y);
+        b.brif(any, last, &[], never, &[]);
+        b.switch_to_block(never);
+        b.trap(3);
+        b.switch_to_block(last);
+        let most = b.iconst(I32, 3_000_001);
+        let low = b.icmp(IntCC::Ult, a[0], most);
+        let wrong = is(b, 5_000_000);
+        let two = b.iconst(I32, 2);
+        let wrong = b.binary(Imul, wrong, two);
+        let r = b.binary(Iadd, low, wrong);
+        b.ret(&[r]);
+    });
+    let inputs: Vec<Vec<u64>> = [0, 5, 1000, 1001, 70_000, 3_000_000, 5_000_000].map(|n| vec![n]).to_vec();
+    all(&f, &inputs);
+    for level in LEVELS {
+        let out = optimized(&f, level, &inputs);
+        assert_eq!(count(&out, |i| matches!(i, InstData::Trap { .. })), 0, "{level:?}\n{out}");
+        assert_eq!(count(&out, |i| matches!(i, InstData::Binary { op: Iadd | Imul, .. })), 0, "{level:?}\n{out}");
+    }
+}
+
+#[test]
 fn different_guards_on_a_diamond_do_not_leak() {
     for ty in [I32, I64] {
         for cc in [

@@ -2,34 +2,43 @@
 #[cfg(feature = "compiler")]
 use super::shapes::shape_by_id;
 use super::shapes::{
-    OWNED_THRESHOLD, SHAPE_EMPTY, SHAPE_ODD, Shape, fresh_owned_id, shape_owned_from,
-    intern_key, shape_step, shape_transition, shape_without,
+    NO_BASE, OWNED_THRESHOLD, SHAPE_EMPTY, SHAPE_ODD, Shape, base_at, fresh_owned_id, intern_key,
+    root_id, root_shape, shape_on, shape_owned_from, shape_step, shape_transition, shape_without,
 };
 use super::{MIRROR_HOLE, MIRROR_NO_HOLES, MIRROR_OK, NO_SLOT, Props};
-use crate::value::{PROP_PLAIN, PackedValue, Property, Value, canonical_index};
+use crate::value::{GcState, Gc, PROP_PLAIN, PackedValue, Property, Value, canonical_index};
 use std::rc::Rc;
 
 impl Props {
-    /// Replay named keys in the current heap's shape table.
+    /// Replay named keys in the current heap's shape table, for an object with the prototype `proto`.
     #[cfg(any(feature = "parallel", all(test, feature = "compiler")))]
     pub(in crate::value) fn remap_shape(
         &mut self,
         memo: &mut std::collections::HashMap<u32, Rc<Shape>>,
+        proto: &Option<Gc>,
     ) {
+        let told = self.shape_rc.as_ref().is_some_and(|s| s.base() != NO_BASE);
+        let root = match told || self.odd() == 0 {
+            true => crate::value::with_gc_state(|state| root_shape(state, proto)),
+            false => SHAPE_EMPTY,
+        };
         let Some(old) = self.shape_rc.as_ref() else {
+            if self.shape.get() != super::SHAPE_VIEW {
+                self.shape.set(root | self.marks());
+            }
             return;
         };
         let shape = if old.owned() {
             // Owned shapes must never become shared between objects.
-            shape_owned_from(Some(old))
+            shape_owned_from(Some(old), root)
         } else if let Some(shape) = memo.get(&old.id) {
             shape.clone()
         } else {
             let mut next = None;
             for key in old.keys() {
-                next = shape_transition(next.as_ref(), key);
+                next = shape_transition(next.as_ref(), root, key);
                 if next.is_none() {
-                    self.set_shape(shape_owned_from(Some(old)));
+                    self.set_shape(shape_owned_from(Some(old), root));
                     return;
                 }
             }
@@ -38,6 +47,42 @@ impl Props {
             shape
         };
         self.set_shape(shape);
+    }
+
+    /// Have the shape tell that the object of this map has the prototype `proto`. That of an odd one need
+    /// not ([`SHAPE_ODD`]), but it never tells of another.
+    #[inline(always)]
+    pub(in crate::value) fn settle(&mut self, state: &GcState, proto: &Option<Gc>) {
+        match &self.shape_rc {
+            Some(shape) if shape.base() == base_at(proto) => {}
+            Some(shape) if shape.base() == NO_BASE && self.odd() != 0 => {}
+            Some(_) => self.settle_keys(state, proto),
+            None if self.odd() != 0 && self.root() == SHAPE_EMPTY => {}
+            None => self.shape.set(root_shape(state, proto) | self.marks()),
+        }
+    }
+
+    #[inline(never)]
+    fn settle_keys(&mut self, state: &GcState, proto: &Option<Gc>) {
+        let root = root_shape(state, proto);
+        let shape = self.shape_rc.take().expect("it has keys");
+        self.set_shape(shape_on(shape, root));
+    }
+
+    /// An empty map for objects with the prototype `proto`.
+    pub(crate) fn on(proto: &Gc) -> Props {
+        let mut props = Props::new();
+        crate::value::with_gc_state(|state| props.settle(state, &Some(proto.clone())));
+        props
+    }
+
+    /// The id of the shape without keys of the object of this map, which has none.
+    #[inline]
+    pub(super) fn root(&self) -> u32 {
+        match self.shape.get() & !lumen_vm::table::shapes::SHAPE_MARKS {
+            super::SHAPE_VIEW => SHAPE_EMPTY,
+            id => id,
+        }
     }
 
     /// Drop every property (used by the GC to break a garbage object's reference cycles).
@@ -60,7 +105,7 @@ impl Props {
     /// a tree transition follows).
     fn detach_shape(&mut self) -> &mut Shape {
         if !self.shape_rc.as_ref().is_some_and(|s| s.owned()) {
-            let owned = shape_owned_from(self.shape_rc.as_deref());
+            let owned = shape_owned_from(self.shape_rc.as_deref(), self.root());
             self.set_shape(owned);
         }
         let shape = self.shape_rc.as_mut().expect("owned shape just installed");
@@ -81,7 +126,7 @@ impl Props {
     fn transition_key(&mut self, key: &str) -> Rc<str> {
         let shared = self.shape_rc.as_ref().is_none_or(|s| !s.owned());
         if shared && self.named_len() < OWNED_THRESHOLD {
-            if let Some(child) = shape_transition(self.shape_rc.as_ref(), key) {
+            if let Some(child) = shape_transition(self.shape_rc.as_ref(), self.root(), key) {
                 let key = child.last_key().expect("transition adds a key").clone();
                 self.set_shape(child);
                 return key;
@@ -253,8 +298,8 @@ impl Props {
             && self.proto_flag.get() == 0
     }
 
-    /// The map of a new object with the properties of this one, all of them plain ones under names. Their
-    /// words go to `buf`, the `cells` cells of its box.
+    /// The map of a new object with the properties of this one, all of them plain ones under names, not
+    /// settled yet ([`Props::settle`]). Their words go to `buf`, the `cells` cells of its box.
     ///
     /// # Safety
     /// As for [`EntryVec::inline_raw`](super::EntryVec::inline_raw), with a cell per property.
@@ -282,17 +327,18 @@ impl Props {
         let mut gone: Vec<usize> = left_out.iter().filter_map(|k| from.find(k.as_ref())).collect();
         gone.sort_unstable();
         gone.dedup();
+        let root = self.shape_rc.as_deref().map_or_else(|| self.root(), root_id);
         let mut shape_rc = from.clone_shape_rc();
         for &slot in gone.iter().rev() {
             let shape = shape_rc.take().expect("it has the key");
             let rest = if shape.owned() { None } else { shape_without(&shape, slot) };
             shape_rc = Some(rest.unwrap_or_else(|| {
-                let mut own = shape_owned_from(Some(&shape));
+                let mut own = shape_owned_from(Some(&shape), root);
                 Rc::get_mut(&mut own).expect("just made").remove_key(slot);
                 own
             }));
         }
-        let shape_rc = shape_rc.filter(|s| s.len() != 0);
+        let shape_rc = shape_rc.filter(|s| s.len() != 0).map(|s| shape_on(s, root));
         let n = from.named_len() - gone.len();
         if self.entries.capacity() < n {
             self.outgrow(n);
@@ -309,7 +355,7 @@ impl Props {
                 }
             }
         }
-        self.shape.set(shape_rc.as_ref().map_or(SHAPE_EMPTY, |s| s.id) | self.marks());
+        self.shape.set(shape_rc.as_ref().map_or(root, |s| s.id) | self.marks());
         self.shape_rc = shape_rc;
         true
     }
@@ -476,7 +522,7 @@ impl Props {
             match self.shape_rc.as_ref().filter(|s| !s.owned()).and_then(|s| shape_without(s, i)) {
                 Some(rest) if rest.len() == 0 => {
                     self.shape_rc = None;
-                    self.shape.set(self.marks() | SHAPE_EMPTY);
+                    self.shape.set(self.marks() | rest.id);
                 }
                 Some(rest) => self.set_shape(rest),
                 None => {

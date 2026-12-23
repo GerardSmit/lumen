@@ -15,7 +15,7 @@ impl Interp {
     pub fn try_adopt(&mut self, mut parcel: Parcel) -> Result<Value, Value> {
         gc_state_handle().absorb(&parcel.heap);
         for (object, intrinsic) in parcel.protos.drain(..) {
-            object.borrow_mut().proto = Some(match intrinsic {
+            object.borrow_mut().set_proto(Some(match intrinsic {
                 Intrinsic::Object => self.object_proto.clone(),
                 Intrinsic::Array => self.array_proto.clone(),
                 Intrinsic::String => self.string_proto.clone(),
@@ -34,7 +34,7 @@ impl Interp {
                     .as_obj()
                     .unwrap()
                     .clone(),
-            });
+            }));
             if parcel
                 .side
                 .buffers
@@ -99,7 +99,7 @@ impl Interp {
             scope.borrow_mut().vars.get_mut(&name).unwrap().value = value;
         }
         for (object, parent) in parcel.class_protos.drain(..) {
-            object.borrow_mut().proto = parent.as_obj().cloned();
+            object.borrow_mut().set_proto(parent.as_obj().cloned());
         }
         for (object, old, name) in parcel.symbol_keys.drain(..) {
             let key = self

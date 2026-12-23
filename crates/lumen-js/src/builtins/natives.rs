@@ -57,7 +57,7 @@ fn have_same_map(_i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value
     Ok(Value::Bool(match (a.first(), a.get(1)) {
         (Some(Value::Obj(x)), Some(Value::Obj(y))) => {
             let (x, y) = (x.borrow(), y.borrow());
-            let same_proto = match (&x.proto, &y.proto) {
+            let same_proto = match (&*x.proto, &*y.proto) {
                 (Some(p), Some(q)) => Gc::ptr_eq(p, q),
                 (None, None) => true,
                 _ => false,

@@ -131,7 +131,7 @@ pub(super) fn install_json(it: &mut Interp) {
         }
         json::Parser::new(&text, PARSE).document(&mut JsSink::new(i, &text))?;
         let o = i.new_object();
-        o.borrow_mut().proto = None;
+        o.borrow_mut().set_proto(None);
         set_data(&o, "rawJSON", Value::from_string(text.clone()));
         set_internal(&o, "\u{0}raw_json", Value::from_string(text));
         i.freeze_object(&Value::Obj(o.clone()));

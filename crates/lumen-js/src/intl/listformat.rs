@@ -52,7 +52,7 @@ fn construct(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
 
     let obj = i.new_object();
     if let Some(proto) = instance_proto(i, "Intl.ListFormat")? {
-        obj.borrow_mut().proto = Some(proto);
+        obj.borrow_mut().set_proto(Some(proto));
     }
     set_builtin(&obj, "__lf", Value::Bool(true));
     set_builtin(&obj, "__lf_locale", Value::from_string(resolved.locale));

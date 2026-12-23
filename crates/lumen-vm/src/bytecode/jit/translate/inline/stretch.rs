@@ -118,6 +118,7 @@ pub(in crate::bytecode::jit::translate) struct Stretching {
     /// The instruction each cell that was not made is made under.
     pub(super) cells: Vec<usize>,
     pub(super) fns: Vec<MadeFn>,
+    pub(super) choices: Vec<super::sorts::Choice>,
     pub(super) points: Vec<Point>,
     /// `analyze::live_before` of the prototypes run in place.
     pub(super) lives: Vec<(*const u8, Vec<analyze::RegSet>)>,
@@ -164,6 +165,7 @@ pub(super) struct Kept {
     records: usize,
     cells: usize,
     fns: usize,
+    choices: usize,
     points: usize,
     blamed: usize,
     bails: Vec<(Option<usize>, Block)>,
@@ -180,6 +182,7 @@ impl Stretching {
             another_way: Rc::default(),
             cells: Vec::new(),
             fns: Vec::new(),
+            choices: Vec::new(),
             points: Vec::new(),
             lives: Vec::new(),
             bails: Vec::new(),
@@ -297,6 +300,7 @@ impl Stretching {
             records: self.records.len(),
             cells: self.cells.len(),
             fns: self.fns.len(),
+            choices: self.choices.len(),
             points: self.points.len(),
             blamed: self.blamed.len(),
             bails: self.bails.clone(),
@@ -308,6 +312,7 @@ impl Stretching {
         self.records.truncate(kept.records);
         self.cells.truncate(kept.cells);
         self.fns.truncate(kept.fns);
+        self.choices.truncate(kept.choices);
         self.points.truncate(kept.points);
         self.blamed.truncate(kept.blamed);
         self.bails = kept.bails;

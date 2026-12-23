@@ -124,6 +124,8 @@ pub(crate) struct LangCaches {
     for_in_own: RefCell<std::collections::VecDeque<(u32, Rc<Names>)>>,
     /// A fresh RegExp object's property map (own `lastIndex` = 0).
     regexp_template: RefCell<Option<Props>>,
+    /// That of what an iterator gives: `value` and `done`.
+    iter_result: std::cell::OnceCell<Props>,
     /// Compiled programs by literal site: keyed by the chunk's source/flags name pointers
     /// (pinned by the stored clones, so a pointer can't be reused while cached).
     #[cfg(feature = "compiler")]
@@ -260,7 +262,7 @@ impl Interp {
             b.ic_plain.get() && matches!(b.exotic, Exotic::Array)
         };
         if !kind_ok
-            || !matches!(&b.proto, Some(p) if Gc::ptr_eq(p, &self.array_proto))
+            || !matches!(&*b.proto, Some(p) if Gc::ptr_eq(p, &self.array_proto))
             || self.lang.own_iter.get(&b.props, &key).is_some()
         {
             return false;
@@ -474,7 +476,7 @@ impl Interp {
             if b.props.shape_of_keys() != tmpl.shape_of_keys()
                 || !b.ic_plain.get()
                 || !matches!(b.exotic, Exotic::None)
-                || !matches!((&b.proto, self.iter_intrinsics()), (Some(p), Some((_, _, a)))
+                || !matches!((&*b.proto, self.iter_intrinsics()), (Some(p), Some((_, _, a)))
                         if Gc::as_ptr(p) == Gc::as_ptr(unsafe { &*a }))
             {
                 return false;
@@ -775,6 +777,17 @@ impl Interp {
             }
         }
         self.copy_data_props_fast::<&str>(target, source, &[])
+    }
+
+    /// What CreateIterResultObject makes, but for its values.
+    pub(crate) fn iter_result_template(&self) -> &Props {
+        self.lang.iter_result.get_or_init(|| {
+            let mut props = Props::on(&self.object_proto);
+            for key in ["value", "done"] {
+                props.insert(key, Property::plain(Value::Undefined));
+            }
+            props
+        })
     }
 
     /// A fresh RegExp object for the compiled `re`: its only own property is `lastIndex` (0,

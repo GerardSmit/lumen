@@ -8,11 +8,11 @@ use lumen_vm::bytecode::jit::{CopiedFrom, Given, Known, Pin};
 use lumen_vm::bytecode::{Insn, Op};
 
 use super::instances::Family;
-use super::{object_of, word_of, JsProto, Placed};
+use super::{object_of, telling, word_of, JsProto, Placed};
 use crate::bytecode::shared::emit::records::grown_room;
 use crate::bytecode::shared::emit::{TAG_NUM, TAG_STR};
 use crate::bytecode::shared::lang::{field_text, JsLang};
-use crate::bytecode::{IcState, NameHolder, NameState, IC_ABSENT, IC_CREATE, IC_EMPTY};
+use crate::bytecode::{IcState, NameHolder, NameState, IC_ABSENT, IC_ARR_KEYCHK, IC_CREATE, IC_EMPTY, IC_GETTER};
 use crate::fasthash::FastMap;
 use crate::interpreter::Interp;
 use crate::value::{facts, Exotic, Gc, PackedValue, Specimen, Value};
@@ -34,6 +34,8 @@ pub struct Look {
     keys: FastMap<usize, (u64, Pin)>,
     /// The tag of the receivers that the read at a pc saw and what it reads from them.
     pub(super) kinds: FastMap<usize, (u8, Known)>,
+    /// By the shapes of all receivers that the read at a pc saw, what it reads from them.
+    sorts: FastMap<usize, Vec<(u32, Known)>>,
     /// By the word of a cell.
     pub(super) cells: Vec<(u64, Known)>,
     /// By the word of a class, the prototype that `instanceof` looks for.
@@ -98,7 +100,7 @@ impl Look {
                 let Some(t) = p.data.ir.as_ref().and_then(|f| f.templates.get(insn.aux as usize)) else { return };
                 let at = std::ptr::from_ref(t) as usize;
                 if self.records.iter().all(|r| r.0 != at) {
-                    let props = Interp::plain_template(&t.props, &t.keys);
+                    let props = i.plain_template(&t.props, &t.keys);
                     let all = props.named_len() == t.keys.len();
                     let like = if all { Specimen::of_record(&i.object_proto, props) } else { None };
                     self.records.push((at, like.and_then(Placed::new)));
@@ -232,13 +234,16 @@ impl Look {
         self.keys.get(&k)
     }
 
-    /// Look at the read of field `k` at `pc` of `p`, whose cache has `ways`.
-    pub(crate) fn look_kind<'a>(&mut self, i: &Interp, p: &JsProto, (pc, k): (usize, usize), ways: impl Iterator<Item = &'a Cell<IcState>>) {
-        let (mut first, mut count, mut missed) = (None, 0, false);
-        for way in ways.map(Cell::get).filter(|way| way.depth != IC_EMPTY) {
-            missed |= way.depth == IC_ABSENT;
-            first.get_or_insert(way);
-            count += 1;
+    /// Look at the read of field `k` at `pc` of `p`, whose cache has `ways`: all it saw unless they are `full`.
+    pub(crate) fn look_kind<'a>(
+        &mut self, i: &Interp, p: &JsProto, (pc, k): (usize, usize), ways: impl Iterator<Item = &'a Cell<IcState>>, full: bool,
+    ) {
+        let ways: Vec<IcState> = ways.map(Cell::get).filter(|way| way.depth != IC_EMPTY).collect();
+        let (first, count, missed) = (ways.first().copied(), ways.len(), ways.iter().any(|way| way.depth == IC_ABSENT));
+        if !full {
+            if let Some(all) = field_text(p, k).and_then(|name| self.by_shape(name, &ways)).filter(|all| !all.is_empty()) {
+                self.sorts.insert(pc, all);
+            }
         }
         if let Some(name) = self.keys.get(&k).map(|key| key.0) {
             match self.reads.iter_mut().find(|read| read.0 == name) {
@@ -262,6 +267,32 @@ impl Look {
             }
             return;
         }
+    }
+
+    /// What reading `name` gives of the objects of the `ways`, by their shapes, when all of them inherit it, or
+    /// that they have none such, and that is expected to stay.
+    fn by_shape(&self, name: &str, ways: &[IcState]) -> Option<Vec<(u32, Known)>> {
+        let given = self.given.as_ref().filter(|given| given.flag().is_some())?;
+        let read = |way: &IcState| {
+            let inherits = match way.depth {
+                IC_ABSENT => true,
+                depth => depth < 0x80 && depth & !(IC_GETTER | IC_ARR_KEYCHK) != 0,
+            };
+            if !inherits || !telling(way.recv_shape) {
+                return None;
+            }
+            let known = match crate::value::told_proto(way.recv_shape)? {
+                Some(proto) => facts::lookup(&proto, name, given)?,
+                None => Known::Word(PackedValue::bits_of(&Value::Undefined)),
+            };
+            Some((way.recv_shape, known))
+        };
+        ways.iter().map(read).collect()
+    }
+
+    /// `Lang::jit_sorts`.
+    pub(crate) fn sorts(&self, pc: usize) -> &[(u32, Known)] {
+        self.sorts.get(&pc).map_or(&[], |all| all)
     }
 
     /// The word that reading `name` of an array is expected to give.

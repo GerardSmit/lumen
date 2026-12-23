@@ -125,7 +125,8 @@ fn remapped_shapes_survive_interpreter_bytecode_and_collection() {
     };
     let mut memo = std::collections::HashMap::new();
     for object in [&shared, &shared_again, &owned, &cycle] {
-        object.borrow_mut().props.remap_shape(&mut memo);
+        let object = &mut *object.borrow_mut();
+        object.props.remap_shape(&mut memo, &object.proto);
     }
     assert_eq!(
         shared.borrow().props.shape(),

@@ -481,7 +481,7 @@ impl Interp {
     fn make_suppressed(&mut self, error: Value, suppressed: Value) -> Value {
         let err = self.make_error("SuppressedError", "");
         if let Some(o) = err.as_obj() {
-            o.borrow_mut().proto = self.error_protos.get("SuppressedError").cloned();
+            o.borrow_mut().set_proto(self.error_protos.get("SuppressedError").cloned());
             o.borrow_mut()
                 .props
                 .insert("error", crate::value::Property::builtin(error));
@@ -2944,7 +2944,7 @@ impl Interp {
             if let Callable::User(u) = &b.call {
                 if crate::bytecode::reflect::is_legacy(&u.func) {
                     if let Some(p) = self.legacy_named_props(&u.func, &b.props, name) {
-                        b.props = p;
+                        b.set_props(p);
                         return;
                     }
                 }
@@ -2960,7 +2960,8 @@ impl Interp {
                             Box::new((Rc::from(name), p))
                         });
                         if &**cached == name {
-                            b.props = named.clone();
+                            let named = named.clone();
+                            b.set_props(named);
                             return;
                         }
                     }
@@ -3047,8 +3048,8 @@ impl Interp {
                 PropDef::Proto(e) => {
                     let v = self.eval(e, env)?;
                     match v {
-                        Value::Obj(p) => obj.borrow_mut().proto = Some(p),
-                        Value::Null => obj.borrow_mut().proto = None,
+                        Value::Obj(p) => obj.borrow_mut().set_proto(Some(p)),
+                        Value::Null => obj.borrow_mut().set_proto(None),
                         _ => {}
                     }
                 }
@@ -4695,10 +4696,10 @@ impl Interp {
                 Property::data(Value::Obj(proto.clone()), false, false, false),
             );
             b.ic_plain.set(true);
-            b.proto = match &ctor_parent {
+            b.set_proto(match &ctor_parent {
                 Some(Value::Obj(p)) => Some(p.clone()),
                 _ => Some(self.function_proto.clone()),
-            };
+            });
             if let Some(n) = &class.name {
                 b.props.insert(
                     "name",
@@ -5803,7 +5804,7 @@ impl Interp {
         I: IntoIterator<Item = Value>,
         I::IntoIter: ExactSizeIterator,
     {
-        let map = Self::plain_template(tmpl, keys);
+        let map = self.plain_template(tmpl, keys);
         let values = values.into_iter();
         Value::Obj(crate::value::Object::new_from_template(
             Some(self.object_proto.clone()),
@@ -5813,11 +5814,12 @@ impl Interp {
     }
 
     pub(crate) fn plain_template<'a>(
+        &self,
         tmpl: &'a std::cell::OnceCell<crate::value::Props>,
         keys: &[std::rc::Rc<str>],
     ) -> &'a crate::value::Props {
         tmpl.get_or_init(|| {
-            let mut p = crate::value::Props::new();
+            let mut p = crate::value::Props::on(&self.object_proto);
             for k in keys {
                 p.insert(k.clone(), crate::value::Property::plain(Value::Undefined));
             }

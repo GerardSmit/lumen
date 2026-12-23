@@ -693,11 +693,23 @@ pub(crate) const EXOTIC_SLOT: &str = "#\u{0}exotic";
 // `Object::drop_in_box` leaves the exotic tag (and the other plain fields) undropped.
 const _: () = assert!(!std::mem::needs_drop::<Exotic>());
 
+/// The prototype of an object. [`Object::set_proto`] changes it, for the shape of the object tells it too.
+#[repr(transparent)]
+pub(crate) struct Proto(Option<Gc>);
+
+impl std::ops::Deref for Proto {
+    type Target = Option<Gc>;
+    #[inline(always)]
+    fn deref(&self) -> &Option<Gc> {
+        &self.0
+    }
+}
+
 /// 72 bytes (96 allocated with the `Rc<RefCell<_>>` header).
 #[repr(C)]
 pub struct Object {
     pub(crate) call: Callable,
-    pub(crate) proto: Option<Gc>,
+    pub(crate) proto: Proto,
     /// `false` for objects whose behavior lives in an interpreter side table — proxies, typed
     /// arrays, module namespaces — which the `exotic` tag can't reveal. Inline property/element
     /// caches check this byte on the receiver and take the checked path when clear, so ONE proxy
@@ -814,6 +826,18 @@ impl Object {
         std::ptr::drop_in_place(std::ptr::addr_of_mut!(o.props.shape_rc));
         std::ptr::drop_in_place(std::ptr::addr_of_mut!(o.proto));
         true
+    }
+
+    /// Give this object the prototype `proto`.
+    pub(crate) fn set_proto(&mut self, proto: Option<Gc>) {
+        with_gc_state(|state| self.props.settle(state, &proto));
+        self.proto = Proto(proto);
+    }
+
+    /// Give this object the properties `props`, which were made for another one or none yet.
+    pub(crate) fn set_props(&mut self, props: Props) {
+        self.props = props;
+        with_gc_state(|state| self.props.settle(state, &self.proto));
     }
 
     /// Inline caches take the checked path for this object from now on (see `ic_plain`).
@@ -992,12 +1016,14 @@ impl Object {
             return Some(Self::new_with_parts(Some(proto), props, Exotic::None));
         }
         let class = heap::SlotClass::inline_for(room);
+        let proto = Some(proto);
         // SAFETY: the class has the cells that are written, and the entries over them stay in this box.
         with_gc_state(|state| unsafe {
             let p = state.heap.alloc(class as usize);
-            let props = from.copy_inline_raw(heap::inline_cells(p), class.inline_cells());
+            let mut props = from.copy_inline_raw(heap::inline_cells(p), class.inline_cells());
+            props.settle(state, &proto);
             p.write(ObjCell::new(Object {
-                proto: Some(proto),
+                proto: Proto(proto),
                 props,
                 call: Callable::None,
                 exotic: Exotic::None,
@@ -1083,9 +1109,11 @@ impl Object {
                 k += 1;
             }
             debug_assert_eq!(k, n);
+            let mut props = template.instantiate_inline_raw(slots, k, class.inline_cells());
+            props.settle(state, &proto);
             p.write(ObjCell::new(Object {
-                proto,
-                props: template.instantiate_inline_raw(slots, k, class.inline_cells()),
+                proto: Proto(proto),
+                props,
                 call: Callable::None,
                 exotic: Exotic::None,
                 extensible: true,
@@ -1131,7 +1159,7 @@ impl Object {
                 values,
             );
             p.write(ObjCell::new(Object {
-                proto,
+                proto: Proto(proto),
                 props: Props::array_inline_raw(shape, named, heap::ARRAY_CELLS, elems),
                 call: Callable::None,
                 exotic: Exotic::Array,
@@ -1324,13 +1352,15 @@ impl Object {
 
     /// The function object of `call`; without `plain`, one that caches and fast paths miss.
     #[inline]
-    pub(crate) fn new_function(proto: Gc, props: Props, call: Callable, plain: bool, builds: bool) -> Gc {
+    pub(crate) fn new_function(proto: Gc, mut props: Props, call: Callable, plain: bool, builds: bool) -> Gc {
         if !plain {
             props.mark_odd();
         }
+        let proto = Some(proto);
         with_gc_state(|state| {
+            props.settle(state, &proto);
             let object = Object {
-                proto: Some(proto),
+                proto: Proto(proto),
                 props,
                 call,
                 exotic: Exotic::None,
@@ -1344,21 +1374,22 @@ impl Object {
     }
 
     #[inline(always)]
-    fn alloc_in(proto: Option<Gc>, props: Props, exotic: Exotic, class: heap::SlotClass) -> Gc {
+    fn alloc_in(proto: Option<Gc>, mut props: Props, exotic: Exotic, class: heap::SlotClass) -> Gc {
         if exotic != Exotic::None {
             props.mark_odd();
         }
         with_gc_state(|state| {
+            props.settle(state, &proto);
             gc_alloc(
                 state,
                 Object {
-                    proto,
+                    proto: Proto(proto),
                     props,
                     call: Callable::None,
                     exotic,
                     extensible: true,
                     ic_plain: Cell::new(true),
-                        is_constructor: false,
+                    is_constructor: false,
                     gc_internal: lumen_vm::heap::GcScratch::new(),
                 },
                 class,
@@ -1383,6 +1414,10 @@ impl Object {
 /// coroutine's strict ping-pong handoff is what makes sharing the (non-`Sync`) cells sound: at any
 /// instant exactly one of the threads that can reach this state is running.
 pub(crate) struct GcState {
+    /// The object-shape transition trees for this heap (see [`props::ShapeTable`]): objects flow
+    /// between the driver and its coroutine workers, so their shapes must resolve on either. They hold
+    /// prototypes, weakly, so they go before the heap.
+    pub(in crate::value) shapes: RefCell<props::ShapeTable>,
     /// The object slab and its counters (live objects, slab size, coroutine time), the latter
     /// shared with [`HeapStats`] handles.
     pub(crate) heap: lumen_vm::heap::Heap<Object>,
@@ -1395,9 +1430,6 @@ pub(crate) struct GcState {
     lazy_fns_next: Cell<usize>,
     /// Source bytes of the lazy bodies materialised since the last flush pass.
     body_bytes_since_flush: Cell<usize>,
-    /// The object-shape transition tree for this heap (see [`props::ShapeTable`]): objects flow
-    /// between the driver and its coroutine workers, so their shapes must resolve on either.
-    pub(in crate::value) shapes: RefCell<props::ShapeTable>,
     pub(in crate::value) rooms: heap::Rooms,
     /// See [`scope_epoch`]. Lives here, not in its own thread-local, because coroutine workers
     /// run on their driver's heap state.
@@ -1438,8 +1470,10 @@ impl GcState {
     pub(crate) fn absorb(&self, other: &GcState) {
         let mut shapes = std::collections::HashMap::new();
         other.heap.for_each_live(|pointer| unsafe {
-            (*(*pointer).as_ptr()).props.remap_shape(&mut shapes);
+            let object = &mut *(*pointer).as_ptr();
+            object.props.remap_shape(&mut shapes, &object.proto);
         });
+        other.shapes.borrow_mut().end_bases();
         self.heap.absorb(&other.heap);
         self.scopes
             .borrow_mut()
@@ -1459,6 +1493,11 @@ lumen_vm::thread_state! {
 #[inline(always)]
 pub(in crate::value) fn with_gc_state<R>(f: impl FnOnce(&GcState) -> R) -> R {
     GcTls::with(f)
+}
+
+/// [`with_gc_state`] where there may be none any more.
+pub(in crate::value) fn try_with_gc_state<R>(f: impl FnOnce(&GcState) -> R) -> Option<R> {
+    GcTls::try_with(f)
 }
 
 /// Run `f` on this thread's object heap (the collector's entry).
@@ -2229,7 +2268,7 @@ pub(crate) fn shape_count() -> usize {
     shape_table_census().shapes
 }
 #[cfg(feature = "jit")]
-pub(crate) use props::{MIRROR_HOLE, jit_props_layout, jit_shared_shape, shape_names, proto_epoch_addr};
+pub(crate) use props::{MIRROR_HOLE, jit_bare_shape, jit_props_layout, jit_shape_on, jit_shared_shape, proto_epoch_addr, shape_names, told_proto};
 #[cfg(feature = "jit")]
 pub(crate) use heap::{cells_for, INLINE_PROPS_MAX};
 #[cfg(feature = "jit")]

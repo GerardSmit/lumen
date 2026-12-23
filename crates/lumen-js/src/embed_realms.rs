@@ -2185,7 +2185,7 @@ mod tests {
                 .as_obj()
                 .expect("global object")
                 .borrow_mut()
-                .proto = saved_proto.clone();
+                .set_proto(saved_proto.clone());
         })
         .expect("enter target Window realm");
 
@@ -2241,7 +2241,7 @@ mod tests {
                 0,
                 read_native_window_marker,
             );
-            target_object.borrow_mut().proto = saved_proto.clone();
+            target_object.borrow_mut().set_proto(saved_proto.clone());
         })
         .expect("install target-realm native method");
 
@@ -2303,7 +2303,7 @@ mod tests {
                 0,
                 return_invocation_host_global,
             );
-            target_object.borrow_mut().proto = saved_proto.clone();
+            target_object.borrow_mut().set_proto(saved_proto.clone());
         })
         .expect("install target-realm native method");
 

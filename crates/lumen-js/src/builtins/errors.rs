@@ -189,7 +189,7 @@ pub(super) fn install_errors(it: &mut Interp) {
             error_ctor = Some(ctor.clone());
         } else if let Some(ec) = &error_ctor {
             // A native error subtype's [[Prototype]] is the Error constructor (it subclasses Error).
-            ctor.borrow_mut().proto = Some(ec.clone());
+            ctor.borrow_mut().set_proto(Some(ec.clone()));
         }
         ctor.borrow_mut().props.insert(
             "prototype",
@@ -218,7 +218,7 @@ pub(super) fn install_errors(it: &mut Interp) {
                     .or_else(|| i.error_protos.get("AggregateError").cloned()),
             };
             if let (Value::Obj(o), Some(p)) = (&err, proto) {
-                o.borrow_mut().proto = Some(p);
+                o.borrow_mut().set_proto(Some(p));
             }
         }
         // The spec order is: message, then cause, then the (iterated) errors list — last.
@@ -242,7 +242,7 @@ pub(super) fn install_errors(it: &mut Interp) {
         Ok(err)
     });
     if let Some(ec) = &error_ctor {
-        agg_ctor.borrow_mut().proto = Some(ec.clone());
+        agg_ctor.borrow_mut().set_proto(Some(ec.clone()));
     }
     agg_ctor.borrow_mut().props.insert(
         "prototype",
@@ -271,7 +271,7 @@ pub(super) fn install_errors(it: &mut Interp) {
                     .or_else(|| i.error_protos.get("SuppressedError").cloned()),
             };
             if let (Value::Obj(o), Some(p)) = (&err, proto) {
-                o.borrow_mut().proto = Some(p);
+                o.borrow_mut().set_proto(Some(p));
             }
         }
         if !matches!(arg(a, 2), Value::Undefined) {
@@ -303,7 +303,7 @@ pub(super) fn install_errors(it: &mut Interp) {
         Property::builtin(Value::Obj(sup_ctor.clone())),
     );
     if let Some(ec) = &error_ctor {
-        sup_ctor.borrow_mut().proto = Some(ec.clone());
+        sup_ctor.borrow_mut().set_proto(Some(ec.clone()));
     }
     set_builtin(&it.global, "SuppressedError", Value::Obj(sup_ctor));
 }
@@ -327,7 +327,7 @@ fn make_err(i: &mut Interp, kind: &str, args: &[Value]) -> Result<Value, Value> 
             _ => ctor_realm_proto(i, &nt, kind)?.or_else(|| i.error_protos.get(kind).cloned()),
         };
         if let (Value::Obj(o), Some(p)) = (&err, proto) {
-            o.borrow_mut().proto = Some(p);
+            o.borrow_mut().set_proto(Some(p));
         }
     }
     if let Some(msg) = args.first() {

@@ -341,7 +341,7 @@ impl Interp {
                 }
             }
         });
-        if let Some(proto) = &b.proto {
+        if let Some(proto) = &*b.proto {
             out.push(Edge {
                 kind: E_PROPERTY,
                 name: Name::Static("__proto__"),

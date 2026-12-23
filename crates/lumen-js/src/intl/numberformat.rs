@@ -385,7 +385,7 @@ fn construct(i: &mut Interp, t: Value, a: &[Value]) -> Result<Value, Value> {
 
     let obj = i.new_object();
     if let Some(proto) = instance_proto(i, "Intl.NumberFormat")? {
-        obj.borrow_mut().proto = Some(proto);
+        obj.borrow_mut().set_proto(Some(proto));
     }
     set_builtin(&obj, "__nf", Value::Bool(true));
     set_builtin(&obj, "__nf_locale", Value::from_string(resolved_locale));

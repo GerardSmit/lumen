@@ -1,21 +1,67 @@
-//! Which small integers a value may be, from the branches taken to reach a block.
+//! Which integers a value may be, from the branches taken to reach a block.
 //!
-//! Dynamic values are told apart by comparing and masking small tag numbers, and each operation
-//! tests its operands again. A value known to be one of a few numbers answers later tests; one
-//! known to be a single number is that constant.
+//! Dynamic values are told apart by comparing and masking small tag numbers and the ids of what
+//! describes them, and each operation tests its operands again. A value known to be one of a few
+//! numbers answers later tests; one known to be a single number is that constant.
 
 use super::const_of;
 use crate::ir::*;
 use lumen_common::fasthash::FastMap;
 
-/// The numbers below 64 by bit, and whether any larger one is possible.
+/// The numbers below 64 by bit, and which larger ones are possible.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Set {
     small: u64,
-    large: bool,
+    large: Large,
 }
 
-const ANY: Set = Set { small: u64::MAX, large: true };
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Large {
+    Any,
+    /// The first so many of these, in order; the others are 0.
+    Few([u64; FEW], usize),
+}
+
+const FEW: usize = 8;
+const NONE: Large = Large::Few([0; FEW], 0);
+const ANY: Set = Set { small: u64::MAX, large: Large::Any };
+
+impl Large {
+    fn few(&self) -> Option<&[u64]> {
+        if let Large::Few(all, n) = self { Some(&all[..*n]) } else { None }
+    }
+
+    /// Those of `from` that `keep` takes.
+    fn of(from: impl Iterator<Item = u64>, keep: impl Fn(u64) -> bool) -> Large {
+        let (mut all, mut n) = ([0; FEW], 0);
+        for k in from.filter(|&k| keep(k)) {
+            if all[..n].contains(&k) {
+                continue;
+            }
+            if n == FEW {
+                return Large::Any;
+            }
+            all[n] = k;
+            n += 1;
+        }
+        all[..n].sort_unstable();
+        Large::Few(all, n)
+    }
+}
+
+impl Set {
+    fn is_empty(&self) -> bool {
+        self.small == 0 && self.large == NONE
+    }
+
+    fn or(self, other: Set) -> Set {
+        let large = match (self.large.few(), other.large.few()) {
+            (Some(a), Some(b)) => Large::of(a.iter().chain(b).copied(), |_| true),
+            _ => Large::Any,
+        };
+        Set { small: self.small | other.small, large }
+    }
+}
 
 /// A condition that depends on one value: true for the numbers in `small`, false for the others
 /// below 64, and `large` (when known) for all from 64 on.
@@ -23,6 +69,39 @@ struct Test {
     value: Value,
     small: u64,
     large: Option<bool>,
+    /// The constant that a value from 64 on is compared with.
+    with: Option<(IntCC, u64)>,
+}
+
+impl Test {
+    /// How it comes out for `n`, one from 64 on.
+    fn of(&self, n: u64) -> Option<bool> {
+        match self.with {
+            Some((cc, c)) => Some(match cc {
+                IntCC::Eq => n == c,
+                IntCC::Ne => n != c,
+                IntCC::Ult => n < c,
+                IntCC::Ule => n <= c,
+                IntCC::Ugt => n > c,
+                IntCC::Uge => n >= c,
+                _ => return None,
+            }),
+            None => self.large,
+        }
+    }
+
+    /// What `was` is once it came out as `truth`.
+    fn narrow(&self, was: Set, truth: bool) -> Set {
+        let large = match was.large.few() {
+            Some(few) => Large::of(few.iter().copied(), |n| self.of(n) != Some(!truth)),
+            None if self.large == Some(!truth) => NONE,
+            None => match self.with {
+                Some((cc, c)) if c >= 64 && cc == if truth { IntCC::Eq } else { IntCC::Ne } => Large::of([c].into_iter(), |_| true),
+                _ => Large::Any,
+            },
+        };
+        Set { small: was.small & if truth { self.small } else { !self.small }, large }
+    }
 }
 
 /// What is known in the current dominator scope.
@@ -69,9 +148,11 @@ fn bit_of(func: &Function, v: Value) -> Option<(Value, u64)> {
 
 fn test(func: &Function, cc: IntCC, args: [Value; 2]) -> Option<Test> {
     let c = const_of(func, args[1])?;
+    let mut with = Some((cc, c));
     let (value, small, large) = match cc {
         IntCC::Eq | IntCC::Ne => {
             if let (0, Some((value, k))) = (c, bit_of(func, args[0])) {
+                with = None;
                 (value, !k, None)
             } else if c < 64 {
                 (root(func, args[0]), 1 << c, Some(false))
@@ -85,10 +166,30 @@ fn test(func: &Function, cc: IntCC, args: [Value; 2]) -> Option<Test> {
     };
     let negated = matches!(cc, IntCC::Ne | IntCC::Uge | IntCC::Ugt);
     Some(if negated {
-        Test { value, small: !small, large: large.map(|l| !l) }
+        Test { value, small: !small, large: large.map(|l| !l), with }
     } else {
-        Test { value, small, large }
+        Test { value, small, large, with }
     })
+}
+
+/// The comparison that `cond` is.
+fn test_of(func: &Function, cond: Value) -> Option<Test> {
+    let ValueDef::Result(i, 0) = func.values[func.resolve(cond).index()].def else { return None };
+    let InstData::IntCmp { cc, args } = *func.inst(i) else { return None };
+    test(func, cc, args)
+}
+
+/// What the value is that all of `cond`, comparisons of which one at least holds, are of, if `was` says what
+/// it is before.
+fn any_of(func: &Function, cond: Value, was: &impl Fn(Value) -> Set, depth: usize) -> Option<(Value, Set)> {
+    if let Some(t) = test_of(func, cond) {
+        return Some((t.value, t.narrow(was(t.value), true)));
+    }
+    let ValueDef::Result(i, 0) = func.values[func.resolve(cond).index()].def else { return None };
+    let &InstData::Binary { op: BinaryOp::Bor, args: [a, b] } = func.inst(i) else { return None };
+    let depth = depth.checked_sub(1)?;
+    let ((x, a), (y, b)) = (any_of(func, a, was, depth)?, any_of(func, b, was, depth)?);
+    (x == y).then(|| (x, a.or(b)))
 }
 
 impl Sets {
@@ -108,21 +209,18 @@ impl Sets {
 
     /// `cond` is nonzero (`truth`) or zero in the current scope.
     pub(super) fn assume(&mut self, func: &Function, cond: Value, truth: bool) {
-        let ValueDef::Result(i, 0) = func.values[cond.index()].def else { return };
-        let InstData::IntCmp { cc, args } = *func.inst(i) else { return };
-        let Some(t) = test(func, cc, args) else { return };
-        let old = self.known.get(&t.value).copied();
-        let was = old.unwrap_or(ANY);
-        let now = Set {
-            small: was.small & if truth { t.small } else { !t.small },
-            large: was.large && t.large.is_none_or(|l| l == truth),
+        let was = |v: Value| self.known.get(&v).copied().unwrap_or(ANY);
+        let known = match test_of(func, cond) {
+            Some(t) => Some((t.value, t.narrow(was(t.value), truth))),
+            None if truth => any_of(func, cond, &was, FEW),
+            None => None,
         };
+        let Some((value, now)) = known else { return };
         // (Nothing left: the edge is never taken.)
-        if now == was || now.small == 0 && !now.large {
+        if now == was(value) || now.is_empty() {
             return;
         }
-        self.log.push((t.value, old));
-        self.known.insert(t.value, now);
+        self.log.push((value, self.known.insert(value, now)));
     }
 
     /// The outcome of a compare, when what is known decides it.
@@ -132,13 +230,23 @@ impl Sets {
         }
         let t = test(func, cc, args)?;
         let s = self.known.get(&t.value)?;
-        if s.small & !t.small == 0 && (!s.large || t.large == Some(true)) {
-            Some(true)
-        } else if s.small & t.small == 0 && (!s.large || t.large == Some(false)) {
-            Some(false)
-        } else {
-            None
+        let (mut yes, mut no) = (s.small & t.small != 0, s.small & !t.small != 0);
+        let mut also = |truth: bool| if truth { yes = true } else { no = true };
+        match s.large.few() {
+            Some(few) => {
+                for &n in few {
+                    also(t.of(n)?);
+                }
+            }
+            None => also(t.large?),
         }
+        (yes != no).then_some(yes)
+    }
+
+    /// Whether one of the comparisons of a value that `cond` is any of holds for all it can be.
+    pub(super) fn any_holds(&self, func: &Function, cond: Value) -> bool {
+        let was = |v: Value| self.known.get(&v).copied().unwrap_or(ANY);
+        !self.known.is_empty() && any_of(func, cond, &was, FEW).is_some_and(|(v, now)| now != ANY && now == was(v))
     }
 
     /// The number `v` is known to be.
@@ -147,6 +255,10 @@ impl Sets {
             return None;
         }
         let s = self.known.get(&root(func, v))?;
-        (!s.large && s.small.is_power_of_two()).then(|| s.small.trailing_zeros() as u64)
+        match s.large.few()? {
+            [] => s.small.is_power_of_two().then(|| s.small.trailing_zeros() as u64),
+            &[n] => (s.small == 0).then_some(n),
+            _ => None,
+        }
     }
 }

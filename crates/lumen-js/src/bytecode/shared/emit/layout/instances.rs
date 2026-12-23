@@ -30,6 +30,8 @@ use crate::value::{facts, Callable, Gc, Object, PackedValue, Property, Props, Sp
 pub(super) struct Family {
     /// The word of the prototype, which what found it keeps.
     proto: u64,
+    /// The id of the shape of those without properties.
+    bare: u32,
     /// How one without properties is placed, by the slots in its box, fewest first.
     empty: Vec<(usize, Arc<Placed>)>,
 }
@@ -110,7 +112,7 @@ impl Instances {
     /// The shape, on the engine's thread.
     fn shape(&self) -> Option<(u32, usize)> {
         self.shape.get().or_else(|| {
-            let mut props = Props::new();
+            let mut props = Props::on(&object_of(self.family.proto)?);
             for key in &self.keys {
                 props.insert(&*key.name, Property::plain(Value::Undefined));
             }
@@ -140,7 +142,7 @@ impl Instances {
 
     /// The shape that a store with these caches gave objects like these.
     fn next_shape<'a>(&self, view: &View, ways: impl Iterator<Item = &'a Cell<IcState>>) -> Option<(u32, usize)> {
-        let now = if self.keys.is_empty() { 0 } else { self.shape.get()?.0 };
+        let now = if self.keys.is_empty() { self.family.bare } else { self.shape.get()?.0 };
         let to = ways.map(Cell::get).find(|way| way.depth == IC_CREATE && way.recv_shape & !SHAPE_PLACE == now)?.holder_shape;
         let &(handle, count) = view.all().shapes.get(&to)?;
         (count as usize == self.keys.len() + 1).then_some((to & !SHAPE_PLACE, handle))
@@ -175,7 +177,18 @@ impl Instances {
         }
         let of = of.downcast_ref::<Instances>()?;
         let shown = !of.keys.iter().any(|key| key.private);
-        shown.then(|| Instances { family, keys: of.keys.clone(), shape: of.shape.clone(), room: (0, 0), _plan: None })
+        let like = || Instances { family: of.family.clone(), keys: of.keys.clone(), shape: of.shape.clone(), room: (0, 0), _plan: None };
+        shown.then(|| like().of_family(family))
+    }
+
+    /// Objects of `family` with the same properties.
+    fn of_family(mut self, family: Arc<Family>) -> Instances {
+        // Their shape tells the prototype.
+        if family.proto != self.family.proto {
+            self.shape = Arc::default();
+        }
+        self.family = family;
+        self
     }
 }
 
@@ -243,7 +256,7 @@ impl RecordKind for Instances {
         let from = Instances::ordinary(View::at(view), other)?;
         if self.keys.is_empty() && without.is_empty() {
             let places = (0..from.keys.len()).map(Some).collect();
-            return Some((Arc::new(Instances { family: self.family.clone(), room: self.room, ..from }), places));
+            return Some((Arc::new(Instances { room: self.room, ..from.of_family(self.family.clone()) }), places));
         }
         let mut keys = self.keys.clone();
         let mut place = |key: &Key| {
@@ -346,8 +359,8 @@ impl Look {
         };
         let slots = plan.as_ref().map_or(&[][..], |plan| &plan.slots);
         let shape = plan.as_ref().and_then(|plan| {
-            let id = plan.template.shape_of_keys();
-            Some((id, crate::value::jit_shared_shape(id)?.0))
+            let (id, (handle, _)) = crate::value::jit_shape_on(plan.template.shape_of_keys(), &of)?;
+            Some((id, handle))
         });
         let make = RecordMake {
             dst: a,
@@ -406,7 +419,7 @@ impl Look {
         let (site, room) = self.room(i, class, template);
         let empty = Specimen::of_empty(of, site, room).and_then(Placed::new);
         let empty = empty.map(|empty| (crate::value::cells_for(room), empty)).into_iter().collect();
-        let family = Arc::new(Family { proto, empty });
+        let family = Arc::new(Family { proto, bare: crate::value::jit_bare_shape(of), empty });
         self.families.push(family.clone());
         family
     }
@@ -425,6 +438,7 @@ impl Look {
         let placed = |&room: &usize| Some((crate::value::cells_for(room), Specimen::of_empty(&i.object_proto, 0, room).and_then(Placed::new)?));
         let family = Arc::new(Family {
             proto: PackedValue::bits_of(&Value::Obj(i.object_proto.clone())),
+            bare: crate::value::jit_bare_shape(&i.object_proto),
             empty: [2, 4, 6, 8, 12, 16, 24].iter().filter_map(placed).collect(),
         });
         self.families.push(family.clone());
@@ -464,9 +478,9 @@ impl Look {
                 from.shapes.push(way.recv_shape);
                 continue;
             }
-            let Some(((handle, _), names)) = crate::value::jit_shared_shape(id).zip(crate::value::shape_names(id)) else { continue };
+            let Some(((like, (handle, _)), names)) = crate::value::jit_shape_on(id, &i.object_proto).zip(crate::value::shape_names(id)) else { continue };
             let keys = names.into_iter().map(|name| Key { name: Arc::from(&*name), private: false }).collect();
-            let of = Instances { family: family.clone(), keys, shape: ShapeCell::of(Some((id, handle))), room: (0, 0), _plan: None };
+            let of = Instances { family: family.clone(), keys, shape: ShapeCell::of(Some((like, handle))), room: (0, 0), _plan: None };
             all.push((id, CopiedFrom { of: Arc::new(of), shapes: vec![way.recv_shape] }));
         }
         self.copied.insert(site, all.into_iter().map(|from| from.1).collect());

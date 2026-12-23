@@ -54,6 +54,64 @@ fn shared_shapes_are_memoized_per_key_sequence() {
 }
 
 #[test]
+fn the_shape_of_an_object_tells_its_prototype() {
+    use super::shapes::{base_at, NO_BASE};
+    use crate::value::{Gc, Object};
+    let told = |o: &Gc| o.borrow().props.shape_rc.as_ref().map(|shape| shape.base());
+    let proto = |o: &Gc| Some(base_at(&o.borrow().proto));
+    let (a, b) = (Object::new(None), Object::new(None));
+    let of = |p: &Gc, names: &[&str]| {
+        let o = Object::new(Some(p.clone()));
+        for k in names {
+            o.borrow_mut().props.insert(*k, num(1.0));
+        }
+        o
+    };
+    let (x, y, z) = (of(&a, &["p", "q"]), of(&a, &["p", "q"]), of(&b, &["p", "q"]));
+    assert_eq!(x.borrow().props.shape(), y.borrow().props.shape());
+    assert_ne!(x.borrow().props.shape(), z.borrow().props.shape());
+    for o in [&x, &z] {
+        assert_eq!(told(o), proto(o));
+    }
+    // One without keys has a shape of its prototype as well.
+    assert_ne!(of(&a, &[]).borrow().props.shape(), of(&b, &[]).borrow().props.shape());
+
+    x.borrow_mut().set_proto(Some(b.clone()));
+    assert_eq!(x.borrow().props.shape(), z.borrow().props.shape());
+    x.borrow_mut().set_proto(None);
+    assert_eq!(told(&x), proto(&x));
+    assert_ne!(told(&x), Some(NO_BASE));
+    x.borrow_mut().props.insert("r", num(2.0));
+    assert!(x.borrow_mut().props.remove("p"));
+    assert_eq!(told(&x), proto(&x));
+    x.borrow_mut().set_proto(Some(a.clone()));
+    assert_eq!(told(&x), proto(&x));
+    assert_eq!(keys(&x.borrow().props), ["q", "r"]);
+
+    // One with a shape of its own keeps it.
+    let own = of(&a, &[]);
+    own.borrow_mut().set_props(own_shape(&["p", "q"]));
+    assert_eq!(told(&own), proto(&own));
+    assert!(!own.borrow().props.shape_is_shared());
+    let was = own.borrow().props.shape();
+    own.borrow_mut().set_proto(Some(b.clone()));
+    assert_eq!(told(&own), proto(&own));
+    assert_ne!(own.borrow().props.shape(), was);
+
+    // The shapes of a prototype that is gone tell nobody else's.
+    let gone = Object::new(None);
+    let at = Gc::as_ptr(&gone) as usize;
+    let last = of(&gone, &["p"]);
+    assert_eq!(told(&last), Some(at));
+    let was = last.borrow().props.shape();
+    drop((last, gone));
+    let next: Vec<Gc> = (0..64).map(|_| Object::new(None)).collect();
+    for p in &next {
+        assert_ne!(of(p, &["p"]).borrow().props.shape(), was);
+    }
+}
+
+#[test]
 fn a_delete_moves_to_the_shape_of_the_keys_left() {
     let mut a = Props::new();
     for k in ["x", "y", "z"] {
@@ -349,7 +407,7 @@ fn instantiate_plain_keeps_the_template_shape() {
 #[test]
 fn shared_shapes_store_one_key_each_and_materialise_lists_on_demand() {
     // A shape allocation must not grow back toward a flat key list per shape.
-    assert!(std::mem::size_of::<super::Shape>() <= 72);
+    assert!(std::mem::size_of::<super::Shape>() <= 80);
     // Checked on this map's own shape chain rather than by diffing whole-table censuses, so
     // nothing else touching the shape table can disturb it.
     fn flat_lists(p: &Props) -> Vec<usize> {

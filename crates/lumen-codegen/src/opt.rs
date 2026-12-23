@@ -1890,6 +1890,8 @@ fn gvn_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) {
                         Some(if c as u32 != 0 { then } else { else_ })
                     } else if let Some(&Some(t)) = facts.get(func.resolve(*cond).index()) {
                         Some(if t { then } else { else_ })
+                    } else if sets.any_holds(func, *cond) {
+                        Some(then)
                     } else if then == else_ {
                         Some(then)
                     } else {
@@ -2169,7 +2171,7 @@ fn assume(
     if func.value_type(cond) != Type::I32 {
         return;
     }
-    let mut record = |v: Value| {
+    each_alike(func, cond, truth, 8, &mut |v| {
         if facts.len() <= v.index() {
             facts.resize(func.values.len(), None);
         }
@@ -2179,16 +2181,17 @@ fn assume(
             log.push(v);
             sets.assume(func, v, truth);
         }
-    };
-    record(cond);
-    if let ValueDef::Result(inst, 0) = func.values[cond.index()].def {
-        if let InstData::Binary { op, args } = func.inst(inst) {
-            if (*op == BinaryOp::Band && truth) || (*op == BinaryOp::Bor && !truth) {
-                for &a in args {
-                    record(func.resolve(a));
-                }
-            }
-        }
+    });
+}
+
+/// Give `f` the conditions that are nonzero (`truth`) or zero because `cond` is, which comes first.
+fn each_alike(func: &Function, cond: Value, truth: bool, depth: usize, f: &mut impl FnMut(Value)) {
+    let cond = func.resolve(cond);
+    f(cond);
+    let ValueDef::Result(inst, 0) = func.values[cond.index()].def else { return };
+    let &InstData::Binary { op, args } = func.inst(inst) else { return };
+    if depth > 0 && op == if truth { BinaryOp::Band } else { BinaryOp::Bor } {
+        args.into_iter().for_each(|a| each_alike(func, a, truth, depth - 1, f));
     }
 }
 

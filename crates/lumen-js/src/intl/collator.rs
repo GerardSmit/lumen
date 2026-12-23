@@ -160,7 +160,7 @@ fn construct(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
 
     let obj = i.new_object();
     if let Some(proto) = instance_proto(i, "Intl.Collator")? {
-        obj.borrow_mut().proto = Some(proto);
+        obj.borrow_mut().set_proto(Some(proto));
     }
     set_builtin(&obj, "__co", Value::Bool(true));
     set_builtin(&obj, "__co_locale", Value::from_string(locale));

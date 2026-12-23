@@ -1273,8 +1273,20 @@ impl Lang for JsLang {
             }
             _ => return look.look_name(&self.0, p, pc, insn).map(lumen_vm::bytecode::jit::Known::Word),
         }
-        look.look_kind(&self.0, p, (pc, insn.k()), site_ways(p.ic(insn.ic())));
+        let cells = p.ic(insn.ic());
+        // SAFETY: they are those of a live site.
+        let full = unsafe { crate::bytecode::PropCaches::full(&*cells) };
+        look.look_kind(&self.0, p, (pc, insn.k()), site_ways(cells), full);
         look.look_field(object?, p, insn.k())
+    }
+
+    #[cfg(feature = "jit")]
+    const JIT_SORT: Option<lumen_vm::bytecode::jit::SortSpec> =
+        Some(lumen_vm::bytecode::jit::SortSpec { tag: super::emit::TAG_OBJ, of: super::emit::layout::shape_at });
+
+    #[cfg(feature = "jit")]
+    fn jit_sorts(look: &Self::JitLook, pc: usize) -> &[(u32, lumen_vm::bytecode::jit::Known)] {
+        look.sorts(pc)
     }
 
     #[cfg(feature = "jit")]

@@ -1382,6 +1382,16 @@ pub trait Lang: Sized + 'static {
     /// language expects that to stay.
     #[cfg(feature = "jit")]
     const JIT_KIND_FIELD: Option<super::jit::KindFieldFn<Self>> = None;
+    /// What tells values apart for the reads of their fields.
+    #[cfg(feature = "jit")]
+    const JIT_SORT: Option<super::jit::SortSpec> = None;
+    /// What the `GetField` at `pc` of the prototype that `look` is of gives, by the sorts of all the values it
+    /// read from so far, when the language expects that to stay; else nothing.
+    #[cfg(feature = "jit")]
+    fn jit_sorts(look: &Self::JitLook, pc: usize) -> &[(u32, super::jit::Known)] {
+        let _ = (look, pc);
+        &[]
+    }
     /// The value the `GetField` at `pc` of prototype `p` reads from the value at `obj` when its
     /// cache misses, in a callee native code runs in place (see `FrameLeaves::inline`): its word
     /// in the packed layout of [`Lang::JIT_FIELD`], borrowed, or the layout's hole when the read

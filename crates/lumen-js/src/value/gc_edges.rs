@@ -1,7 +1,7 @@
 //! Heap edges for cycle collection, visited in place: no handle is cloned and no property value
 //! is materialized. `Object`'s [`GcPayload`] impl is here: what the shared collector
 //! (`lumen_vm::collect`) traces and clears.
-use super::{heap, Callable, Exotic, Gc, GcBox, JsPacked, Object, Property, Props, Value};
+use super::{heap, Callable, Exotic, Gc, GcBox, JsPacked, Object, Property, Props, Proto, Value};
 use lumen_vm::heap::{GcPayload, Visitor};
 use std::mem::ManuallyDrop;
 
@@ -26,7 +26,7 @@ unsafe impl GcPayload for Object {
 
     fn clear(&mut self) {
         self.props.clear();
-        self.proto = None;
+        self.proto = Proto(None);
         self.call = Callable::None;
         self.exotic = Exotic::None;
     }
@@ -41,7 +41,12 @@ unsafe impl GcPayload for Object {
     }
 
     fn died(this: *const GcBox) {
-        super::note_died(this as usize);
+        // SAFETY: its slot stays taken for as long as weak references to it are left. Its other fields are
+        // dropped, but not its mark for the collector.
+        if unsafe { (*this).gc_side() } {
+            super::note_died(this as usize);
+        }
+        super::props::end_base(this as usize);
     }
 
     #[cfg(feature = "jit")]
@@ -53,7 +58,7 @@ unsafe impl GcPayload for Object {
 /// Visit the edges an object holds outside its property map: its prototype and the objects its
 /// call behavior references.
 fn visit_object_head<V: Visitor<Object>>(object: &Object, v: &mut V) {
-    if let Some(proto) = &object.proto {
+    if let Some(proto) = &*object.proto {
         v.strong(proto);
     }
     match &object.call {
@@ -274,7 +279,7 @@ mod tests {
         let target = Object::new(None);
         {
             let mut source = object.borrow_mut();
-            source.proto = Some(target.clone());
+            source.set_proto(Some(target.clone()));
             source.props.insert(
                 "self",
                 Property::data(Value::Obj(object.clone()), true, true, true),

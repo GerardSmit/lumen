@@ -18,6 +18,9 @@ pub trait ShapeKeys: Sized + 'static {
     /// Per-table data kept alongside the interned keys (JS: each key's string value), told
     /// about keys the table drops through [`ShapeKeys::evict`].
     type Side: Default;
+    /// What objects of one shape may have in common besides their keys, held weakly (JS: the
+    /// prototype). See [`ShapeTable::root_of`].
+    type Base: 'static;
 
     /// Which of the two special keys `key` is (`Some(0)` / `Some(1)`), whose slots every shape
     /// memoizes so their lookups need no scan or hash. JS: `length` and `prototype`.
@@ -38,11 +41,17 @@ pub trait ShapeKeys: Sized + 'static {
     fn referenced_elsewhere(k: &Self::Key) -> bool;
     /// `k` is leaving the intern table.
     fn evict(_side: &mut Self::Side, _k: &Self::Key) {}
+    /// Whether what `base` stands for is no more, and with it every object that had it.
+    fn gone(base: &Self::Base) -> bool;
 }
 
-/// The empty-object shape id: every map starts here (as a `None` shape pointer) and all empty
-/// objects share it, so adding the same first key to two of them lands on the same child shape.
+/// The id of the shape without keys that tells nothing of a base. Maps without a shape pointer have the
+/// id of a shape without keys, this one or that of their base ([`ShapeTable::root_of`]), so adding the
+/// same first key to two of them lands on the same child shape.
 pub const SHAPE_EMPTY: u32 = 0;
+
+/// The [`Shape::base`] of shapes that tell nothing of it.
+pub const NO_BASE: usize = 0;
 
 /// The bits no shape id has, for what an object adds to the copy of the id it keeps.
 pub const SHAPE_MARKS: u32 = 0b1111 << 27;
@@ -94,6 +103,8 @@ pub struct Shape<P: ShapeKeys> {
     pub special: [u32; 2],
     /// One of the keys is hidden ([`ShapeKeys::hidden`]).
     pub hides: bool,
+    /// Where that is which all objects of the shape have as their base, or [`NO_BASE`].
+    base: usize,
     keys: Keys<P>,
     /// Shapes made for the removals on the way here (see [`ShapeTable::without`]).
     churn: Cell<u32>,
@@ -282,12 +293,13 @@ enum Keys<P: ShapeKeys> {
 }
 
 impl<P: ShapeKeys> Shape<P> {
-    fn root() -> Self {
+    fn root(id: u32, base: usize) -> Self {
         Shape {
-            id: SHAPE_EMPTY,
+            id,
             len: 0,
             special: [NO_SLOT; 2],
             hides: false,
+            base,
             keys: Keys::Chain {
                 parent: None,
                 key: P::placeholder(),
@@ -309,6 +321,7 @@ impl<P: ShapeKeys> Shape<P> {
             len: slot + 1,
             special,
             hides: parent.hides || P::hidden(key.borrow()),
+            base: parent.base,
             keys: Keys::Chain {
                 parent: Some(parent.clone()),
                 key,
@@ -319,13 +332,14 @@ impl<P: ShapeKeys> Shape<P> {
         }
     }
 
-    /// An owned shape holding `keys` under id `id`.
-    pub fn new_owned(id: u32, keys: Vec<P::Key>) -> Self {
+    /// An owned shape holding `keys` under id `id`, for an object with this base.
+    pub fn new_owned(id: u32, base: usize, keys: Vec<P::Key>) -> Self {
         let mut shape = Shape {
             id,
             len: keys.len() as u32,
             special: [NO_SLOT; 2],
             hides: false,
+            base,
             keys: Keys::Owned(keys),
             churn: Cell::new(0),
             index: IndexCell::new(),
@@ -348,12 +362,24 @@ impl<P: ShapeKeys> Shape<P> {
                 }
             },
         };
-        Shape::new_owned(id, keys)
+        Shape::new_owned(id, self.base, keys)
     }
 
     #[inline]
     pub fn owned(&self) -> bool {
         matches!(self.keys, Keys::Owned(_))
+    }
+
+    /// See [`ShapeTable::root_of`].
+    #[inline]
+    pub fn base(&self) -> usize {
+        self.base
+    }
+
+    /// The object of an owned shape has this base now.
+    pub fn set_base(&mut self, base: usize) {
+        debug_assert!(self.owned());
+        self.base = base;
     }
 
     #[inline]
@@ -698,9 +724,10 @@ const MAX_SHARED_ID: u32 = SHAPE_NONE - 1;
 /// The first id of an owned shape; they count down to the top bit alone.
 const FIRST_OWNED_ID: u32 = !SHAPE_MARKS - 1;
 
-/// The shape transition tree plus the id → shape index and the key intern table. A shape id
-/// encodes an *ordered sequence of keys* — two maps share an id exactly when they added the same
-/// keys in the same order. `transitions[(parent, key)] = child` is memoized, so
+/// The shape transition trees plus the id → shape index and the key intern table. A shape id
+/// encodes an *ordered sequence of keys* and the base of the object — two maps share an id exactly
+/// when they added the same keys in the same order, for objects with the same base.
+/// `transitions[(parent, key)] = child` is memoized, so
 /// structurally-identical objects converge on one shape — which is what makes a shared per-site
 /// cache's shape compare meaningful. A structural *removal* leads to the shape of the keys that are
 /// left, as if the key had never been added ([`ShapeTable::without`]).
@@ -712,15 +739,22 @@ const FIRST_OWNED_ID: u32 = !SHAPE_MARKS - 1;
 pub struct ShapeTable<P: ShapeKeys> {
     transitions: FastMap<TransitionKey<P>, Rc<Shape<P>>>,
     keys: KeyTable<P>,
-    /// Shared shapes by id (`0` is the empty shape). Each holds one strong count here and one in
-    /// `transitions` (the root: only here).
+    /// Shared shapes by id. Each holds one strong count here and one in `transitions`, or in `roots`.
     by_id: FastMap<u32, Rc<Shape<P>>>,
+    /// The shapes without keys, by where the base of their objects is.
+    roots: FastMap<usize, (P::Base, Rc<Shape<P>>)>,
+    /// Those asked for last, by the same.
+    lately: Box<[(usize, u32); ROOTS]>,
     /// The id the next shared shape gets: monotonic, so a reclaimed id is never handed out again.
     next_id: u32,
     /// Live transitions out of each shape that has any (see [`MAX_TRANSITIONS`]).
     children: FastMap<u32, u32>,
     /// The shape that removing the key at a slot of a shape led to.
     removals: FastMap<(u32, u32), u32>,
+    /// The shape with the keys of one and another base.
+    rebased: FastMap<(u32, usize), u32>,
+    /// Those asked for last, by the id of the one.
+    rebases: Box<[Option<(u32, Rc<Shape<P>>)>; ROOTS]>,
     /// Shapes whose `Rc` handle compiled code embeds (see [`ShapeTable::pin`]): never swept.
     pinned: FastSet<u32>,
     /// `by_id` size past which the next new shape triggers a sweep.
@@ -733,6 +767,13 @@ pub struct ShapeTable<P: ShapeKeys> {
 
 /// The number of transitions [`ShapeTable::step`] can find.
 const STEPS: usize = 256;
+
+/// The number of bases that need no search.
+const ROOTS: usize = 64;
+
+fn lately_at(base: usize) -> usize {
+    ((base >> 4) ^ (base >> 11)) % ROOTS
+}
 
 struct Step<P: ShapeKeys> {
     parent: u32,
@@ -770,7 +811,7 @@ impl<P: ShapeKeys> Default for ShapeTable<P> {
 impl<P: ShapeKeys> ShapeTable<P> {
     pub fn new() -> Self {
         let mut by_id = FastMap::default();
-        by_id.insert(SHAPE_EMPTY, Rc::new(Shape::root()));
+        by_id.insert(SHAPE_EMPTY, Rc::new(Shape::root(SHAPE_EMPTY, NO_BASE)));
         ShapeTable {
             transitions: Default::default(),
             keys: KeyTable {
@@ -779,9 +820,13 @@ impl<P: ShapeKeys> ShapeTable<P> {
                 sweep_at: 0,
             },
             by_id,
+            roots: Default::default(),
+            lately: Box::new([(NO_BASE, SHAPE_EMPTY); ROOTS]),
             next_id: SHAPE_EMPTY + 1,
             children: Default::default(),
             removals: Default::default(),
+            rebased: Default::default(),
+            rebases: Box::new([const { None }; ROOTS]),
             pinned: Default::default(),
             sweep_at: SWEEP_MIN,
             next_owned: FIRST_OWNED_ID,
@@ -797,9 +842,112 @@ impl<P: ShapeKeys> ShapeTable<P> {
         (step.parent == parent && step.child.last_key().is_some_and(|k| P::key_eq(k, key))).then_some(&step.child)
     }
 
-    /// The empty shape.
+    /// The shape without keys that tells nothing of a base.
     pub fn root(&self) -> Rc<Shape<P>> {
         self.by_id[&SHAPE_EMPTY].clone()
+    }
+
+    /// The id of the shape without keys of the objects whose base is at the address `base`, which
+    /// `hold` makes a hold on. All shapes that lead on from there tell that their objects have that
+    /// base: whoever knows the shape of an object need not ask for its base.
+    #[inline]
+    pub fn root_of(&mut self, base: usize, hold: impl FnOnce() -> P::Base) -> u32 {
+        let (at, id) = self.lately[lately_at(base)];
+        if at == base { id } else { self.find_root(base, hold) }
+    }
+
+    #[cold]
+    fn find_root(&mut self, base: usize, hold: impl FnOnce() -> P::Base) -> u32 {
+        if base == NO_BASE {
+            return SHAPE_EMPTY;
+        }
+        let known = self.roots.get(&base).map(|r| r.1.id);
+        let id = known.unwrap_or_else(|| {
+            if self.by_id.len() > self.sweep_at {
+                self.sweep();
+            }
+            let id = self.next_id;
+            if id > MAX_SHARED_ID {
+                return SHAPE_EMPTY;
+            }
+            let _mem = shapes_mem();
+            self.next_id += 1;
+            let root = Rc::new(Shape::root(id, base));
+            self.by_id.insert(id, root.clone());
+            self.roots.insert(base, (hold(), root));
+            id
+        });
+        self.lately[lately_at(base)] = (base, id);
+        id
+    }
+
+    /// What there is a hold on at the address `base`.
+    pub fn base(&self, base: usize) -> Option<&P::Base> {
+        self.roots.get(&base).map(|r| &r.0)
+    }
+
+    /// What was at the address `base` is gone, and all objects that had it for their base are.
+    pub fn end_base(&mut self, base: usize) {
+        if self.roots.get(&base).is_none_or(|r| !P::gone(&r.0)) {
+            return;
+        }
+        self.lately[lately_at(base)] = (NO_BASE, SHAPE_EMPTY);
+        if let Some((_, root)) = self.roots.remove(&base) {
+            self.by_id.remove(&root.id);
+            self.pinned.remove(&root.id);
+        }
+    }
+
+    /// Let go of all bases, before the objects they are go.
+    pub fn end_bases(&mut self) {
+        self.lately.fill((NO_BASE, SHAPE_EMPTY));
+        for (_, (_, root)) in self.roots.drain() {
+            self.by_id.remove(&root.id);
+        }
+    }
+
+    /// The shape without keys of id `root`, or where that is gone the one that tells of no base.
+    fn empty(&self, root: u32) -> Rc<Shape<P>> {
+        self.by_id.get(&root).filter(|s| s.is_empty()).cloned().unwrap_or_else(|| self.root())
+    }
+
+    /// The base that the shape without keys of id `root` tells of.
+    pub fn base_of(&self, root: u32) -> usize {
+        self.by_id.get(&root).filter(|s| s.is_empty()).map_or(NO_BASE, |s| s.base)
+    }
+
+    /// The id of the shape without keys that `shape` leads on from, or could.
+    pub fn root_id(&self, shape: &Shape<P>) -> u32 {
+        self.roots.get(&shape.base).map_or(SHAPE_EMPTY, |r| r.1.id)
+    }
+
+    /// The shape with the keys of the shared shape `from` for objects with the base `base`, which has a
+    /// root. `None`: the caller detaches to an owned shape.
+    #[inline]
+    pub fn rebased(&mut self, from: &Rc<Shape<P>>, base: usize) -> Option<Rc<Shape<P>>> {
+        match &self.rebases[lately_at(base) ^ from.id as usize % ROOTS] {
+            Some((id, to)) if *id == from.id && to.base == base => Some(to.clone()),
+            _ => self.find_rebased(from, base),
+        }
+    }
+
+    #[inline(never)]
+    fn find_rebased(&mut self, from: &Rc<Shape<P>>, base: usize) -> Option<Rc<Shape<P>>> {
+        let to = self.rebased.get(&(from.id, base)).and_then(|to| self.by_id.get(to)).cloned();
+        let to = to.or_else(|| self.rebase(from, base))?;
+        self.rebases[lately_at(base) ^ from.id as usize % ROOTS] = Some((from.id, to.clone()));
+        Some(to)
+    }
+
+    fn rebase(&mut self, from: &Rc<Shape<P>>, base: usize) -> Option<Rc<Shape<P>>> {
+        let mut to = self.roots.get(&base).map_or_else(|| self.root(), |r| r.1.clone());
+        let mut keys: Vec<P::Key> = from.chain().map(|(_, key)| key.clone()).collect();
+        keys.reverse();
+        for key in &keys {
+            to = self.transition(&to, key.borrow(), true)?;
+        }
+        self.rebased.insert((from.id, base), to.id);
+        Some(to)
     }
 
     /// A fresh id for an owned shape (one that was just created or mutated structurally).
@@ -852,16 +1000,17 @@ impl<P: ShapeKeys> ShapeTable<P> {
         Some(child)
     }
 
-    /// The (capped) child of `parent` by `key`; `None` parent = the empty shape.
+    /// The (capped) child by `key` of `parent`, or without one of the shape without keys of id `root`.
     pub fn transition_from(
         &mut self,
         parent: Option<&Rc<Shape<P>>>,
+        root: u32,
         key: &P::Ref,
     ) -> Option<Rc<Shape<P>>> {
         match parent {
             Some(p) => self.transition(p, key, true),
             None => {
-                let empty = self.root();
+                let empty = self.empty(root);
                 self.transition(&empty, key, true)
             }
         }
@@ -912,11 +1061,19 @@ impl<P: ShapeKeys> ShapeTable<P> {
     /// keeps the cost amortized O(log n) per shape created.
     pub fn sweep(&mut self) {
         self.steps.fill_with(|| None);
-        let mut ids: Vec<u32> = self.by_id.keys().copied().collect();
+        self.rebases.fill_with(|| None);
+        let gone: Vec<usize> = self.roots.iter().filter(|(_, r)| P::gone(&r.0)).map(|(&base, _)| base).collect();
+        gone.into_iter().for_each(|base| self.end_base(base));
+        let mut ids: Vec<u32> = self.by_id.values().filter(|s| !s.is_empty()).map(|s| s.id).collect();
         ids.sort_unstable_by(|a, b| b.cmp(a));
         for id in ids {
-            if id == SHAPE_EMPTY || self.pinned.contains(&id) {
-                continue;
+            if self.pinned.contains(&id) {
+                // Code that makes objects of a base keeps that.
+                let base = self.by_id.get(&id).map_or(NO_BASE, |s| s.base);
+                if base == NO_BASE || self.roots.contains_key(&base) {
+                    continue;
+                }
+                self.pinned.remove(&id);
             }
             if self.by_id.get(&id).is_none_or(|s| Rc::strong_count(s) != 2) {
                 continue;
@@ -944,6 +1101,7 @@ impl<P: ShapeKeys> ShapeTable<P> {
         }
         let by_id = &self.by_id;
         self.removals.retain(|(from, _), to| by_id.contains_key(from) && by_id.contains_key(to));
+        self.rebased.retain(|(from, _), to| by_id.contains_key(from) && by_id.contains_key(to));
         self.sweep_at = (self.by_id.len() * 2).max(SWEEP_MIN);
         self.keys.sweep();
     }
@@ -961,13 +1119,14 @@ impl<P: ShapeKeys> ShapeTable<P> {
         Some(s)
     }
 
-    /// A fresh owned shape holding `keys`' key list (an object detaches from the tree).
-    pub fn owned_from(&mut self, keys: Option<&Shape<P>>) -> Rc<Shape<P>> {
+    /// A fresh owned shape holding `keys`' key list (an object detaches from the tree), or without any the
+    /// one of an object whose shape without keys is that of id `root`.
+    pub fn owned_from(&mut self, keys: Option<&Shape<P>>, root: u32) -> Rc<Shape<P>> {
         let _mem = shapes_mem();
         let id = self.fresh_owned_id();
         Rc::new(match keys {
             Some(k) => k.to_owned_shape(id),
-            None => Shape::new_owned(id, Vec::new()),
+            None => Shape::new_owned(id, self.empty(root).base, Vec::new()),
         })
     }
 
@@ -1039,6 +1198,7 @@ mod tests {
         type Key = Rc<[u8]>;
         type Ref = [u8];
         type Side = usize;
+        type Base = std::rc::Weak<usize>;
         fn special(key: &[u8]) -> Option<usize> {
             match key {
                 b"len" => Some(0),
@@ -1064,9 +1224,16 @@ mod tests {
         fn evict(side: &mut usize, _k: &Rc<[u8]>) {
             *side += 1;
         }
+        fn gone(base: &std::rc::Weak<usize>) -> bool {
+            base.strong_count() == 0
+        }
     }
 
     type Table = ShapeTable<Bytes>;
+
+    fn root_of(t: &mut Table, base: &Rc<usize>) -> u32 {
+        t.root_of(Rc::as_ptr(base) as usize, || Rc::downgrade(base))
+    }
 
     fn grow(t: &mut Table, keys: &[&str]) -> Rc<Shape<Bytes>> {
         let mut s = t.root();
@@ -1118,7 +1285,7 @@ mod tests {
     fn owned_shapes_mutate_in_place_and_track_special_slots() {
         let mut t = Table::new();
         let shared = grow(&mut t, &["a", "proto", "b"]);
-        let mut owned = t.owned_from(Some(&shared));
+        let mut owned = t.owned_from(Some(&shared), SHAPE_EMPTY);
         assert!(owned.owned() && owned.id > MAX_SHARED_ID);
         let m = Rc::get_mut(&mut owned).unwrap();
         m.remove_key(0);
@@ -1159,6 +1326,52 @@ mod tests {
         drop(again);
         t.sweep();
         assert!(t.by_id(id).is_some());
+    }
+
+    #[test]
+    fn shapes_tell_the_base_of_their_objects_until_that_is_gone() {
+        let mut t = Table::new();
+        let (a, b) = (Rc::new(1), Rc::new(2));
+        let (ra, rb) = (root_of(&mut t, &a), root_of(&mut t, &b));
+        assert!(ra != rb && ra != SHAPE_EMPTY && root_of(&mut t, &a) == ra);
+        assert_eq!(t.root_of(NO_BASE, || unreachable!()), SHAPE_EMPTY);
+        let at = Rc::as_ptr(&a) as usize;
+        let of_a = t.transition_from(None, ra, b"x").unwrap();
+        let of_a = t.transition(&of_a, b"y", true).unwrap();
+        assert_eq!((of_a.base(), of_a.find(b"y")), (at, Some(1)));
+        assert_eq!(t.base(at).unwrap().upgrade().as_deref(), Some(&1));
+
+        // The same keys on another base are another shape, which is found again.
+        let to = Rc::as_ptr(&b) as usize;
+        let of_b = t.rebased(&of_a, to).unwrap();
+        assert_eq!((of_b.base(), of_b.find(b"y")), (to, Some(1)));
+        assert!(of_b.id != of_a.id && Rc::ptr_eq(&of_b, &t.rebased(&of_a, to).unwrap()));
+        assert!(Rc::ptr_eq(&of_a, &t.rebased(&of_b, at).unwrap()));
+        assert_eq!((t.root_id(&of_b), t.base_of(rb)), (rb, to));
+        let plain = t.rebased(&of_b, NO_BASE).unwrap();
+        assert_eq!((plain.base(), plain.len(), t.root_id(&plain)), (NO_BASE, 2, SHAPE_EMPTY));
+        let bare = t.without(&of_a, 1).and_then(|s| t.without(&s, 0)).unwrap();
+        assert_eq!((bare.id, bare.base()), (ra, at));
+        assert_eq!(t.owned_from(Some(&of_a), SHAPE_EMPTY).base(), at);
+        assert_eq!(t.owned_from(None, ra).base(), at);
+
+        // It stays for as long as its base does, whether shapes lead on from it or not.
+        assert!(t.pin(of_a.id).is_some());
+        let id = of_a.id;
+        drop((of_a, bare, of_b));
+        t.sweep();
+        assert!(t.by_id(id).is_some() && root_of(&mut t, &a) == ra);
+        drop(a);
+        t.end_base(at);
+        assert!(t.base(at).is_none() && t.by_id(ra).is_none());
+        t.sweep();
+        assert!(t.by_id(id).is_none(), "nothing can make objects of the pinned shape");
+        let next = t.transition_from(None, ra, b"x").unwrap();
+        assert_eq!(next.base(), NO_BASE);
+        t.end_base(Rc::as_ptr(&b) as usize);
+        assert!(t.by_id(rb).is_some());
+        t.end_bases();
+        assert!(t.by_id(rb).is_none());
     }
 
     #[test]

@@ -687,7 +687,7 @@ impl Interp {
         };
         {
             let b = p.borrow();
-            if !matches!(&b.proto, Some(x) if Gc::ptr_eq(x, &intr.proto))
+            if !matches!(&*b.proto, Some(x) if Gc::ptr_eq(x, &intr.proto))
                 || b.props.contains("constructor")
             {
                 return false;

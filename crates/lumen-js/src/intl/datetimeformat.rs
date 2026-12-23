@@ -450,7 +450,7 @@ fn construct(i: &mut Interp, t: Value, a: &[Value]) -> Result<Value, Value> {
 
     let obj = i.new_object();
     if let Some(proto) = instance_proto(i, "Intl.DateTimeFormat")? {
-        obj.borrow_mut().proto = Some(proto);
+        obj.borrow_mut().set_proto(Some(proto));
     }
     set_builtin(&obj, "__dtf", Value::Bool(true));
     let locale_lang = resolved_locale.split('-').next().unwrap_or("").to_string();

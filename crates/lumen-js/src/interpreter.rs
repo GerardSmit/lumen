@@ -3756,7 +3756,7 @@ impl Interp {
         let proto = Object::new_bare(Some(parent));
         {
             let mut pb = proto.borrow_mut();
-            pb.props = proto_map.expect("prototype template").clone();
+            pb.set_props(proto_map.expect("prototype template").clone());
             if ctor {
                 pb.props
                     .entry_at_mut(0)
@@ -3878,13 +3878,13 @@ impl Interp {
         let proto = Object::new_bare(Some(parent));
         {
             let mut pb = proto.borrow_mut();
-            pb.props = maps.proto_map.as_ref().expect("prototype template").clone();
+            pb.set_props(maps.proto_map.as_ref().expect("prototype template").clone());
             pb.props
                 .entry_at_mut(0)
                 .expect("constructor slot")
                 .set_value(Value::Obj(o.clone()));
         }
-        b.props = props;
+        b.set_props(props);
         b.props
             .entry_at_mut(at)
             .expect("prototype slot")
@@ -4040,7 +4040,7 @@ impl Interp {
             if let Some(p) = found {
                 return (!p.accessor()).then(|| Some(read(p)));
             }
-            match &b.proto {
+            match &*b.proto {
                 Some(p) => cur = Gc::as_ptr(p),
                 None => return Some(None),
             }

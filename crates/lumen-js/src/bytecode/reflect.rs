@@ -352,7 +352,8 @@ pub(crate) fn install(i: &mut Interp) {
 pub(crate) fn release_getters(protos: &crate::fasthash::FastMap<&'static str, Gc>) {
     for key in [ARGUMENTS_GETTER, CALLER_GETTER] {
         if let Some(getter) = protos.get(key) {
-            let proto = getter.borrow_mut().proto.take();
+            let proto = getter.borrow().proto.clone();
+            getter.borrow_mut().set_proto(None);
             drop(proto);
         }
     }

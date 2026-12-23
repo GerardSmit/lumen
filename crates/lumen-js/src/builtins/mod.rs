@@ -118,7 +118,7 @@ pub(crate) fn nf_construct_list(i: &mut Interp, _: Value, args: &[Value]) -> Res
             Value::Obj(p) => p,
             _ => i.object_proto.clone(),
         };
-        instance.borrow_mut().proto = Some(proto);
+        instance.borrow_mut().set_proto(Some(proto));
     }
     let list = apply_arg_list(i, arg(args, 2))?;
     Ok(match ab(crate::bytecode::construct_body(i, &arg(args, 0), instance, target, &list))? {
@@ -273,7 +273,7 @@ fn date_style_default(i: &mut Interp, options: &Value, date: bool) -> Result<Val
     }
     let o = i.new_object();
     if let Some(uo) = &user_obj {
-        o.borrow_mut().proto = Some(uo.clone());
+        o.borrow_mut().set_proto(Some(uo.clone()));
     }
     if need {
         let defs: &[&str] = if date {
@@ -319,7 +319,7 @@ fn date_all_default(i: &mut Interp, options: &Value) -> Result<Value, Value> {
     }
     let o = i.new_object();
     if let Some(uo) = &user_obj {
-        o.borrow_mut().proto = Some(uo.clone());
+        o.borrow_mut().set_proto(Some(uo.clone()));
     }
     if need {
         for k in ["year", "month", "day", "hour", "minute", "second"] {
@@ -626,10 +626,10 @@ fn js_set_prototype_of(i: &mut Interp, obj: &Value, proto: &Value) -> Result<boo
     if o.borrow().props.is_marked_proto() {
         crate::value::bump_proto_epoch();
     }
-    o.borrow_mut().proto = match proto {
+    o.borrow_mut().set_proto(match proto {
         Value::Obj(p) => Some(p.clone()),
         _ => None,
-    };
+    });
     Ok(true)
 }
 
@@ -2416,7 +2416,7 @@ pub(crate) fn regexp_exec(i: &mut Interp, this: Value, args: &[Value]) -> Result
                 Value::Undefined
             } else {
                 let g = i.new_object();
-                g.borrow_mut().proto = None;
+                g.borrow_mut().set_proto(None);
                 // One property per name, in first-occurrence order; for duplicate names the value
                 // comes from whichever same-named group actually matched (else undefined).
                 let mut seen: Vec<&str> = Vec::new();
@@ -2456,7 +2456,7 @@ pub(crate) fn regexp_exec(i: &mut Interp, this: Value, args: &[Value]) -> Result
                     Value::Undefined
                 } else {
                     let g = i.new_object();
-                    g.borrow_mut().proto = None;
+                    g.borrow_mut().set_proto(None);
                     let mut seen: Vec<String> = Vec::new();
                     for (name, _) in &re.names {
                         if seen.iter().any(|s| s == name) {
@@ -3312,7 +3312,7 @@ fn promise_keyed_result(i: &mut Interp, state: &Value) -> Result<Value, Value> {
         _ => 0,
     };
     let out = i.new_object();
-    out.borrow_mut().proto = None; // the keyed result is a null-prototype object
+    out.borrow_mut().set_proto(None); // the keyed result is a null-prototype object
     for k in 0..len {
         let kv = ab(i.get_member(&keys, &k.to_string()))?;
         let key = ab(i.to_string(&kv))?;
@@ -3719,7 +3719,7 @@ fn install_object(it: &mut Interp) {
             }
         }
         let result = i.new_object();
-        result.borrow_mut().proto = None; // groupBy returns a null-prototype object
+        result.borrow_mut().set_proto(None); // groupBy returns a null-prototype object
         for (k, v) in groups {
             let arr = i.make_array(v);
             result.borrow_mut().props.insert(k, Property::plain(arr));
@@ -5563,7 +5563,7 @@ pub(crate) fn nf_array_ctor(i: &mut Interp, _this: Value, args: &[Value]) -> Res
             };
             if let (Value::Obj(o), Some(p)) = (&a, proto) {
                 if !Gc::ptr_eq(&p, &i.array_proto) {
-                    o.borrow_mut().proto = Some(p);
+                    o.borrow_mut().set_proto(Some(p));
                 }
             }
         }
@@ -6593,26 +6593,13 @@ fn iterator_proto_weird_set(
 
 pub(crate) fn iter_result(i: &mut Interp, value: Value, done: bool) -> Value {
     // CreateIterResultObject: a fresh ordinary object with exactly `value` then `done` as plain
-    // data properties — instantiated from one shared shape instead of two keyed inserts.
-    thread_local! {
-        static TEMPLATE: (std::cell::OnceCell<crate::value::Props>, [Rc<str>; 2]) =
-            (std::cell::OnceCell::new(), [Rc::from("value"), Rc::from("done")]);
-    }
-    TEMPLATE.with(|(tmpl, keys)| {
-        let map = tmpl.get_or_init(|| {
-            let mut p = crate::value::Props::new();
-            for k in keys {
-                p.insert(k.clone(), Property::plain(Value::Undefined));
-            }
-            p
-        });
-        // Inline slots: the two values live in the object's own allocation.
-        Value::Obj(Object::new_from_template(
-            Some(i.object_proto.clone()),
-            map,
-            [value, Value::Bool(done)].into_iter(),
-        ))
-    })
+    // data properties — instantiated from one shared shape instead of two keyed inserts. Inline
+    // slots: the two values live in the object's own allocation.
+    Value::Obj(Object::new_from_template(
+        Some(i.object_proto.clone()),
+        i.iter_result_template(),
+        [value, Value::Bool(done)].into_iter(),
+    ))
 }
 
 /// `Iterator.zip` / `Iterator.zipKeyed`: validate options, open every input iterator eagerly
@@ -9280,10 +9267,10 @@ fn maybe_box(i: &mut Interp, v: Value) -> Result<Value, Value> {
         };
         if !key.is_empty() {
             match i.get_member(&nt, "prototype") {
-                Ok(Value::Obj(p)) => o.borrow_mut().proto = Some(p),
+                Ok(Value::Obj(p)) => o.borrow_mut().set_proto(Some(p)),
                 Ok(_) => {
                     if let Some(p) = ctor_realm_proto(i, &nt, key)? {
-                        o.borrow_mut().proto = Some(p);
+                        o.borrow_mut().set_proto(Some(p));
                     }
                 }
                 Err(e) => return Err(crate::interpreter::abrupt_value(e)),

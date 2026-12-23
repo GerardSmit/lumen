@@ -1586,8 +1586,8 @@ pub(crate) fn run(l: &mut JsLang, th: &mut Thread<JsLang>, cx: &ExtCtx<'_, JsLan
         code::SET_PROTOTYPE => {
             if let Value::Obj(o) = reg(th, a) {
                 match reg(th, b) {
-                    Value::Obj(p) => o.borrow_mut().proto = Some(p),
-                    Value::Null => o.borrow_mut().proto = None,
+                    Value::Obj(p) => o.borrow_mut().set_proto(Some(p)),
+                    Value::Null => o.borrow_mut().set_proto(None),
                     _ => {}
                 }
             }

@@ -63,7 +63,7 @@ fn construct(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
         super::service::resolve_locale_nu(&requested, numbering.as_deref());
     let obj = i.new_object();
     if let Some(proto) = instance_proto(i, "Intl.DurationFormat")? {
-        obj.borrow_mut().proto = Some(proto);
+        obj.borrow_mut().set_proto(Some(proto));
     }
     set_builtin(&obj, "__df", Value::Bool(true));
     set_builtin(&obj, "__df_locale", Value::from_string(resolved_locale));

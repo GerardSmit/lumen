@@ -130,7 +130,7 @@ impl Drop for Parcel {
         for object in &objects {
             let mut object = object.borrow_mut();
             object.props.clear();
-            object.proto = None;
+            object.set_proto(None);
             object.call = Callable::None;
         }
         self.root = Value::Undefined;

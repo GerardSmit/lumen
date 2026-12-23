@@ -123,10 +123,11 @@ pub(super) struct Settled<L: Lang> {
     pub bound: Arc<[u64; CALL_WORDS]>,
 }
 
-/// What a register is taken to hold: the value of a word, or an object that code makes.
+/// What a register is taken to hold: the value of a word, or of one of a few, or an object that code makes.
 #[derive(Clone)]
 enum Held {
     Word(u64),
+    Few(Arc<[u64]>),
     /// A constant of the function.
     Const(usize),
     Of(Arc<dyn RecordKind>),
@@ -136,6 +137,7 @@ impl Held {
     fn same(&self, other: &Held) -> bool {
         match (self, other) {
             (Held::Word(a), Held::Word(b)) => a == b,
+            (Held::Few(a), Held::Few(b)) => a == b,
             (Held::Of(a), Held::Of(b)) => a.alike(&**b),
             _ => false,
         }
@@ -143,6 +145,15 @@ impl Held {
 
     fn word(&self) -> Option<u64> {
         if let Held::Word(w) = self { Some(*w) } else { None }
+    }
+
+    /// The words of which its own is one, when those are known.
+    fn words(&self) -> &[u64] {
+        match self {
+            Held::Word(w) => std::slice::from_ref(w),
+            Held::Few(all) => all,
+            _ => &[],
+        }
     }
 
     /// The word of it in a register of `p`.
@@ -397,6 +408,11 @@ impl<L: Lang> Frozen<L> {
     /// What the instruction at `pc` gives for what registers hold.
     pub fn gives(&self, pc: usize) -> impl Iterator<Item = &Gives> {
         self.walks.iter().flat_map(|w| &w.gives).filter(move |g| g.pc as usize == pc)
+    }
+
+    /// [`Lang::jit_sorts`] of the instruction at `pc`.
+    pub fn sorts(&self, pc: usize) -> &[(u32, Known)] {
+        self.walks.iter().map(|w| L::jit_sorts(&w.look, pc)).find(|all| !all.is_empty()).unwrap_or_default()
     }
 
     /// [`Lang::jit_own_key`] of the instruction at `pc`.
@@ -729,8 +745,8 @@ pub struct Walk<L: Lang> {
     calls: Vec<Called<L>>,
     /// The calls that a value of this word passes on, by pc.
     passes: Vec<(u32, u64, PassedCall)>,
-    /// The words of the values that instructions were read to give, by pc.
-    gave: Vec<(u32, u64)>,
+    /// What instructions were read to give, by pc.
+    gave: Vec<(u32, Held)>,
     gives: Vec<Gives>,
     /// What [`Lang::jit_look_new`] gave, by pc.
     makes: Vec<(u32, RecordMake<L>)>,
@@ -805,8 +821,8 @@ impl<L: Lang> Walker<'_, L> {
         self.lang.jit_look(&mut self.found.look, self.p, pc, i, object)
     }
 
-    /// The word that the `GetField` `i` at `pc` reads from what is `on`, if that is known.
-    fn look_field(&mut self, pc: usize, i: &Insn, on: Option<Held>) -> Option<u64> {
+    /// What the `GetField` `i` at `pc` reads from what is `on`, if that is known.
+    fn look_field(&mut self, pc: usize, i: &Insn, on: Option<Held>) -> Option<Held> {
         let what = if let Some(Held::Of(kind)) = &on {
             if self.first.is_none() {
                 self.look(pc, i, None);
@@ -815,11 +831,24 @@ impl<L: Lang> Walker<'_, L> {
         } else {
             self.look(pc, i, on.as_ref().and_then(Held::word))
         };
-        if let Some(Known::Getter(word)) = what {
+        let mut all: Vec<Known> = what.into_iter().collect();
+        if all.is_empty() {
+            for &(_, what) in L::jit_sorts(&self.found.look, pc) {
+                if !all.contains(&what) {
+                    all.push(what);
+                }
+            }
+        }
+        if let [Known::Getter(word)] = all[..] {
             self.know(word);
             self.settle((pc, pc + i.len as usize - 1), word, &|n| on.clone().filter(|_| n == 0), 0);
         }
-        what?.word()
+        let words: Arc<[u64]> = all.into_iter().map(Known::word).collect::<Option<_>>()?;
+        match words[..] {
+            [] => None,
+            [word] => Some(Held::Word(word)),
+            _ => Some(Held::Few(words)),
+        }
     }
 
     fn walk(mut self) -> Walk<L> {
@@ -845,7 +874,6 @@ impl<L: Lang> Walker<'_, L> {
                 }
                 continue;
             }
-            let of = |r: usize| held.word(r);
             let got = match i.op() {
                 Some(Op::Call) => {
                     self.call(pc, &i, &held);
@@ -854,7 +882,7 @@ impl<L: Lang> Walker<'_, L> {
                 Some(Op::GetField) if first || matches!(held.at(i.b()), Some(Held::Of(_) | Held::Word(_))) => {
                     self.look_field(pc, &i, held.at(i.b()).cloned())
                 }
-                Some(_) if !first => self.first.and_then(|w| at(&w.gave, pc)).copied(),
+                Some(_) if !first => self.first.and_then(|w| at(&w.gave, pc)).cloned(),
                 Some(Op::NewClosure) => {
                     let child = &p.protos[i.du()];
                     if L::CALL_FEEDBACK && !child.shell && child.code.len() <= NEAR {
@@ -869,20 +897,20 @@ impl<L: Lang> Walker<'_, L> {
                     }
                     None
                 }
-                Some(Op::GetUpval) => self.captured(i.b()),
+                Some(Op::GetUpval) => self.captured(i.b()).map(Held::Word),
                 Some(op @ (Op::GetUpvalCell | Op::SetUpvalCell)) => match self.captured(i.b()) {
                     Some(cell) => {
                         if op == Op::SetUpvalCell {
                             self.found.varies.push(cell);
                         }
-                        self.look(pc, &i, Some(cell)).and_then(Known::word)
+                        self.look(pc, &i, Some(cell)).and_then(Known::word).map(Held::Word)
                     }
                     None => None,
                 },
-                Some(Op::GetGlobal | Op::SetGlobal | Op::SetField) => self.look(pc, &i, None).and_then(Known::word),
+                Some(Op::GetGlobal | Op::SetGlobal | Op::SetField) => self.look(pc, &i, None).and_then(Known::word).map(Held::Word),
                 None => {
                     self.make(pc, &i, &mut held);
-                    self.gives(pc, &i, &held)
+                    self.gives(pc, &i, &held).map(Held::Word)
                 }
                 _ => None,
             };
@@ -890,12 +918,12 @@ impl<L: Lang> Walker<'_, L> {
             if i.op() == Some(Op::LoadK) {
                 held.put(i.a(), Held::Const(i.du()));
             }
-            if let Some(word) = got {
-                self.know(word);
-                held.put(i.a(), Held::Word(word));
+            if let Some(what) = got {
+                what.words().iter().for_each(|&word| self.know(word));
                 if first {
-                    self.found.gave.push((pc as u32, word));
+                    self.found.gave.push((pc as u32, what.clone()));
                 }
+                held.put(i.a(), what);
             }
         }
         self.found
@@ -968,7 +996,7 @@ impl<L: Lang> Walker<'_, L> {
             Some(call) => get(call.args as usize + n - 1).filter(|_| call.how == PassedArgs::Each),
         };
         let callee = call.map_or_else(|| held.at(a).cloned(), |call| get(call.callee.into()));
-        if let Some(word) = callee.and_then(|f| f.word()) {
+        for &word in callee.iter().flat_map(Held::words) {
             self.settle((pc, last), word, &gives, (nargs + 1).saturating_sub(call.map_or(1, |call| call.args.into())));
         }
         // A native may call its first argument.

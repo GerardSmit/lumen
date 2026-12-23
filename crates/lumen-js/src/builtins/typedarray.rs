@@ -2123,7 +2123,7 @@ pub(super) fn install_typed_arrays(it: &mut Interp) {
             Property::data(Value::Num(kind.elsize() as f64), false, false, false),
         );
         let ctor = it.make_native(kind.name(), 3, ctor_fn);
-        ctor.borrow_mut().proto = Some(ta_ctor.clone()); // [[Prototype]] is %TypedArray%
+        ctor.borrow_mut().set_proto(Some(ta_ctor.clone())); // [[Prototype]] is %TypedArray%
         ctor.borrow_mut().props.insert(
             "prototype",
             Property::data(Value::Obj(proto.clone()), false, false, false),

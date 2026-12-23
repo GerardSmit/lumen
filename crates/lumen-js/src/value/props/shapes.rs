@@ -1,10 +1,11 @@
 //! JS object shapes: the property-key policy for `lumen_vm::table`'s generic shapes (interned
 //! `Rc<str>` keys, `length` / `prototype` as the memoized special keys, each key's shared string
 //! value), the per-heap shape table, prototype epochs, and common property keys.
+use crate::value::{Gc, GcState};
 use lumen_vm::table::ShapeKeys;
 use std::rc::Rc;
 
-pub(super) use lumen_vm::table::shapes::{OWNED_THRESHOLD, SHAPE_EMPTY};
+pub(super) use lumen_vm::table::shapes::{NO_BASE, OWNED_THRESHOLD, SHAPE_EMPTY};
 /// Set in a map's shape id ([`Props::shape`](super::Props::shape)) unless the id alone says that
 /// its object is ordinary (`Exotic::None`, `Object::ic_plain`) and that every named entry is a
 /// writable data property of its own. Once set it stays.
@@ -63,6 +64,12 @@ impl ShapeKeys for JsKeys {
     /// The string value handed out for an interned key (by key address), shared by every
     /// enumeration of it instead of one copy per object.
     type Side = crate::fasthash::FastMap<usize, crate::lstr::LStr>;
+    /// The prototype of the objects, if they have one.
+    type Base = Option<crate::value::WeakGc>;
+
+    fn gone(proto: &Self::Base) -> bool {
+        proto.as_ref().is_some_and(|proto| proto.strong_count() == 0)
+    }
 
     #[inline(always)]
     fn special(key: &str) -> Option<usize> {
@@ -113,6 +120,68 @@ impl ShapeKeys for JsKeys {
 }
 
 pub(crate) type Shape = lumen_vm::table::Shape<JsKeys>;
+
+/// [`Shape::base`] of the shapes that tell their objects to have no prototype. No object is there.
+const NO_PROTO: usize = 1;
+
+/// [`Shape::base`] of the shapes that tell their objects to have the prototype `proto`.
+#[inline(always)]
+pub(super) fn base_at(proto: &Option<Gc>) -> usize {
+    proto.as_ref().map_or(NO_PROTO, |proto| Gc::as_ptr(proto) as usize)
+}
+
+/// The id of the shape without keys of objects with the prototype `proto`.
+#[inline(always)]
+pub(super) fn root_shape(state: &GcState, proto: &Option<Gc>) -> u32 {
+    let hold = || proto.as_ref().map(Gc::downgrade);
+    state.shapes.borrow_mut().tree.root_of(base_at(proto), hold)
+}
+
+/// `shape` for an object whose shape without keys is that of id `root`.
+pub(super) fn shape_on(mut shape: Rc<Shape>, root: u32) -> Rc<Shape> {
+    with_shapes(|t| {
+        let base = t.tree.base_of(root);
+        if shape.base() == base {
+            return shape;
+        }
+        if !shape.owned() {
+            if let Some(there) = t.tree.rebased(&shape, base) {
+                return there;
+            }
+        }
+        // The object it was made for keeps it.
+        if !shape.owned() || Rc::strong_count(&shape) != 1 {
+            shape = t.tree.owned_from(Some(&shape), root);
+        }
+        let own = Rc::get_mut(&mut shape).expect("it has one owner");
+        own.set_base(base);
+        own.id = t.tree.fresh_owned_id();
+        shape
+    })
+}
+
+/// The object at the address `at` died: no shape tells of it any more.
+pub(in crate::value) fn end_base(at: usize) {
+    crate::value::try_with_gc_state(|state| {
+        // Otherwise the next sweep finds it.
+        if let Ok(mut t) = state.shapes.try_borrow_mut() {
+            t.tree.end_base(at);
+        }
+    });
+}
+
+/// The prototype of the objects of the shape `shape`, if that tells of one: `Some(None)` when they have
+/// none.
+#[cfg(feature = "jit")]
+pub(crate) fn told_proto(shape: u32) -> Option<Option<Gc>> {
+    with_shapes(|t| {
+        let base = t.tree.by_id(shape & !SHAPE_MARKS)?.base();
+        match t.tree.base(base)? {
+            Some(proto) => proto.upgrade().map(Some),
+            None => Some(None),
+        }
+    })
+}
 
 /// The property-creation epoch (see [`Props::proto_flag`]): bumped whenever a marked prototype
 /// mutates structurally, any `[[SetPrototypeOf]]` succeeds, or a `defineProperty` rewrites
@@ -213,6 +282,12 @@ impl ShapeTable {
             slots: Slots::default(),
         }
     }
+
+    /// Let go of the prototypes, before the heap they are in goes elsewhere.
+    #[cfg(feature = "parallel")]
+    pub(in crate::value) fn end_bases(&mut self) {
+        self.tree.end_bases();
+    }
 }
 
 fn with_shapes<R>(f: impl FnOnce(&mut ShapeTable) -> R) -> R {
@@ -251,10 +326,16 @@ pub(super) fn find_for_insert(shape: &Shape, key: &str) -> Option<u32> {
 }
 
 /// The child shape reached by adding `key` to shared shape `parent` (memoized so it is shared).
-/// `None` parent = the empty shape. `None` result: `parent` has too many transitions (see
-/// [`lumen_vm::table::shapes::MAX_TRANSITIONS`]) and the object should detach to an owned shape.
-pub(super) fn shape_transition(parent: Option<&Rc<Shape>>, key: &str) -> Option<Rc<Shape>> {
-    with_shapes(|t| t.tree.transition_from(parent, key))
+/// `None` parent = the shape without keys of id `root`. `None` result: `parent` has too many
+/// transitions (see [`lumen_vm::table::shapes::MAX_TRANSITIONS`]) and the object should detach to an
+/// owned shape.
+pub(super) fn shape_transition(parent: Option<&Rc<Shape>>, root: u32, key: &str) -> Option<Rc<Shape>> {
+    with_shapes(|t| t.tree.transition_from(parent, root, key))
+}
+
+/// See [`lumen_vm::table::ShapeTable::root_id`].
+pub(super) fn root_id(shape: &Shape) -> u32 {
+    with_shapes(|t| t.tree.root_id(shape))
 }
 
 /// The child of the shared shape `parent` by `key`, which it lacks then, when that is known without a
@@ -281,6 +362,20 @@ pub(crate) fn jit_shared_shape(id: u32) -> Option<(usize, u32)> {
     })
 }
 
+/// The id of the shape with the names of the shape `id` for objects with the prototype `proto`, and what
+/// [`jit_shared_shape`] gives for that.
+#[cfg(feature = "jit")]
+pub(crate) fn jit_shape_on(id: u32, proto: &Gc) -> Option<(u32, (usize, u32))> {
+    let to = shape_on(shape_by_id(id)?, jit_bare_shape(proto)).id;
+    Some((to, jit_shared_shape(to)?))
+}
+
+/// The id of the shape of objects without named properties that have the prototype `proto`.
+#[cfg(feature = "jit")]
+pub(crate) fn jit_bare_shape(proto: &Gc) -> u32 {
+    crate::value::with_gc_state(|state| root_shape(state, &Some(proto.clone())))
+}
+
 /// The names of the properties of the shared shape `id`.
 #[cfg(feature = "jit")]
 pub(crate) fn shape_names(id: u32) -> Option<Vec<Rc<str>>> {
@@ -300,9 +395,10 @@ pub(super) fn shape_by_id(id: u32) -> Option<Rc<Shape>> {
     with_shapes(|t| t.tree.by_id(id & !SHAPE_MARKS).cloned())
 }
 
-/// A fresh owned shape holding `keys` (the object detaches from the tree).
-pub(super) fn shape_owned_from(keys: Option<&Shape>) -> Rc<Shape> {
-    with_shapes(|t| t.tree.owned_from(keys))
+/// A fresh owned shape holding `keys` (the object detaches from the tree), or without any the one of an
+/// object whose shape without keys is that of id `root`.
+pub(super) fn shape_owned_from(keys: Option<&Shape>, root: u32) -> Rc<Shape> {
+    with_shapes(|t| t.tree.owned_from(keys, root))
 }
 
 /// A fresh id for an owned shape that just mutated structurally.
@@ -416,8 +512,8 @@ mod tests {
     fn unreferenced_shapes_are_reclaimed_and_their_ids_never_reused() {
         std::thread::spawn(|| {
             let key = "reclaim_probe";
-            let parent = shape_transition(None, key).unwrap();
-            let child = shape_transition(Some(&parent), "second").unwrap();
+            let parent = shape_transition(None, SHAPE_EMPTY, key).unwrap();
+            let child = shape_transition(Some(&parent), SHAPE_EMPTY, "second").unwrap();
             let (pid, cid) = (parent.id, child.id);
             drop(parent);
             sweep();
@@ -425,7 +521,7 @@ mod tests {
             drop(child);
             sweep();
             assert!(shape_by_id(cid).is_none() && shape_by_id(pid).is_none());
-            let again = shape_transition(None, key).unwrap();
+            let again = shape_transition(None, SHAPE_EMPTY, key).unwrap();
             assert!(again.id > cid, "a reclaimed id is not handed out again");
             // Compiled code embeds a pinned shape's handle: it outlives every other reference.
             let id = again.id;
@@ -442,19 +538,15 @@ mod tests {
     #[test]
     fn a_shape_mints_at_most_max_transitions_children() {
         std::thread::spawn(|| {
-            let parent = shape_transition(None, "cap_probe").unwrap();
-            let held: Vec<_> = (0..MAX_TRANSITIONS)
-                .map(|i| shape_transition(Some(&parent), &format!("c{i}")).unwrap())
-                .collect();
-            assert!(shape_transition(Some(&parent), "one_more").is_none());
+            let parent = shape_transition(None, SHAPE_EMPTY, "cap_probe").unwrap();
+            let child = |key: &str| shape_transition(Some(&parent), SHAPE_EMPTY, key);
+            let held: Vec<_> = (0..MAX_TRANSITIONS).map(|i| child(&format!("c{i}")).unwrap()).collect();
+            assert!(child("one_more").is_none());
             // Existing transitions still resolve.
-            assert!(Rc::ptr_eq(
-                &shape_transition(Some(&parent), "c0").unwrap(),
-                &held[0]
-            ));
+            assert!(Rc::ptr_eq(&child("c0").unwrap(), &held[0]));
             drop(held);
             sweep();
-            assert!(shape_transition(Some(&parent), "one_more").is_some());
+            assert!(child("one_more").is_some());
         })
         .join()
         .unwrap();
@@ -466,7 +558,7 @@ mod tests {
             let a = intern_key("intern_probe");
             let b = intern_key(&(String::from("intern_") + "probe"));
             assert!(Rc::ptr_eq(&a, &b));
-            let shape = shape_transition(None, "intern_probe_shape").unwrap();
+            let shape = shape_transition(None, SHAPE_EMPTY, "intern_probe_shape").unwrap();
             assert!(Rc::ptr_eq(
                 shape.last_key().unwrap(),
                 &intern_key("intern_probe_shape")

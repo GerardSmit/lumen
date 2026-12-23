@@ -2609,7 +2609,7 @@ fn zoned_to_locale_string(i: &mut Interp, this: Value, a: &[Value]) -> Result<Va
                 "the timeZone option is not allowed for Temporal.ZonedDateTime.prototype.toLocaleString",
             ));
         }
-        opts.borrow_mut().proto = Some(uo.clone());
+        opts.borrow_mut().set_proto(Some(uo.clone()));
         for k in [
             "weekday",
             "era",
@@ -2721,7 +2721,7 @@ fn sub_proto(i: &mut Interp, v: &Value) -> Result<(), Value> {
     }
     let p = i.get_member(&nt, "prototype").map_err(unab)?;
     if let (Value::Obj(o), Value::Obj(po)) = (v, &p) {
-        o.borrow_mut().proto = Some(po.clone());
+        o.borrow_mut().set_proto(Some(po.clone()));
     }
     Ok(())
 }

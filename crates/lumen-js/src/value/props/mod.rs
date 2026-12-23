@@ -25,7 +25,8 @@ pub(crate) use shapes::{intern_key, key_value};
 #[cfg(feature = "jit")]
 pub(crate) use shapes::{jit_shared_shape, proto_epoch_addr};
 #[cfg(feature = "jit")]
-pub(crate) use shapes::shape_names;
+pub(crate) use shapes::{jit_bare_shape, jit_shape_on, shape_names, told_proto};
+pub(in crate::value) use shapes::end_base;
 /// Sizes for a heap census (`LUMEN_HEAP_CENSUS`): entries used / reserved, how many of them are
 /// named (shape-keyed), whether a dense sidecar exists, and whether the shape is owned by this
 /// object alone (its key list is then per-object memory).
@@ -118,8 +119,9 @@ pub struct Props {
     /// used to be keyed by. Of any other object, and of a template of them, it is the number of the
     /// site that makes them (see [`super::heap::Rooms`]).
     pub(in crate::value) ctor_capacity: std::cell::Cell<u8>,
-    /// The shape's id, duplicated from `shape_rc` for the inline caches (a 32-bit compare).
-    /// `SHAPE_EMPTY` while `shape_rc` is `None`, with [`SHAPE_ODD`] or one of [`SHAPE_PLACE`] where
+    /// The shape's id, duplicated from `shape_rc` for the inline caches (a 32-bit compare), or while
+    /// that is `None` the id of the shape without keys that goes with the object's prototype (see
+    /// [`Props::settle`]), with [`SHAPE_ODD`] or one of [`SHAPE_PLACE`] where
     /// that applies. Bumped to a child on new-key
     /// insert, to a fresh owned id on a structural removal or an owned-shape mutation. Only
     /// consulted for non-exotic objects and named keys — array shapes encode the named-key
@@ -303,7 +305,7 @@ impl Props {
     fn clone_shape_rc(&self) -> Option<Rc<Shape>> {
         self.shape_rc.as_ref().map(|s| {
             if s.owned() {
-                shapes::shape_owned_from(Some(s))
+                shapes::shape_owned_from(Some(s), SHAPE_EMPTY)
             } else {
                 s.clone()
             }
@@ -653,7 +655,7 @@ impl Props {
     /// The shape id of a copy of this map, whose shape is `shape`.
     #[inline]
     fn id_for(&self, shape: &Option<Rc<Shape>>) -> std::cell::Cell<u32> {
-        std::cell::Cell::new(shape.as_ref().map_or(SHAPE_EMPTY, |s| s.id) | self.odd())
+        std::cell::Cell::new(shape.as_ref().map_or_else(|| self.root(), |s| s.id) | self.odd())
     }
 
     /// Whether this map's shape is a shared (transition-tree) shape: only such shapes may be

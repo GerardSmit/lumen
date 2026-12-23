@@ -120,7 +120,7 @@ pub(crate) fn array_ok(i: &Interp, o: &Gc) -> bool {
         };
         if !matches!(b.exotic, Exotic::Array)
             || !b.ic_plain.get()
-            || !matches!(&b.proto, Some(p) if Gc::ptr_eq(p, &i.array_proto))
+            || !matches!(&*b.proto, Some(p) if Gc::ptr_eq(p, &i.array_proto))
         {
             return false;
         }

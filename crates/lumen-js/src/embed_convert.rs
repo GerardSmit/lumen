@@ -2026,7 +2026,7 @@ impl RecordHost for JsHost {
                 let values = defaults?;
                 // Only the absence of an own named slot is cached. An inherited
                 // value, including a getter added after training, must run via [[Get]].
-                let proto = match &b.proto {
+                let proto = match &*b.proto {
                     None => None,
                     Some(p) if Gc::ptr_eq(p, &cx.interp().object_proto) => {
                         let obj = p.try_borrow().ok()?;
@@ -2060,7 +2060,7 @@ impl RecordHost for JsHost {
         }
         let known = ctx.record_fields.outputs.get_or_prepare(names, || record_template(&mut ctx.host_state, names)).cloned();
         let t = known.or_else(|| record_template(&mut ctx.host_state, names))?;
-        let map = Interp::plain_template(&t.props, &t.keys);
+        let map = ctx.plain_template(&t.props, &t.keys);
         Some(Value::Obj(Object::new_from_template(
             Some(ctx.object_proto.clone()), map, values.into_iter().map(Value::Num),
         )))
@@ -4692,7 +4692,7 @@ fn class_entry_erased(i: &mut Interp, ty: TypeId, ops: &ClassOps) -> (Value, Gc)
         let mut c = ctor.borrow_mut();
         c.is_constructor = true;
         if let Some(base) = base.and_then(|base| base.as_obj().cloned()) {
-            c.proto = Some(base);
+            c.set_proto(Some(base));
         }
         c.props.insert(
             "prototype",
@@ -5299,7 +5299,7 @@ impl Interp {
             ));
         };
         let (_, prototype) = class_entry::<T>(self);
-        object.borrow_mut().proto = Some(prototype);
+        object.borrow_mut().set_proto(Some(prototype));
         attach_instance(self, object, ErasedInstance::new(value));
         Ok(())
     }

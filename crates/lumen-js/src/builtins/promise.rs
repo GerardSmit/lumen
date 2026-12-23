@@ -92,10 +92,10 @@ pub(super) fn install_promise(it: &mut Interp) {
             (&promise, &i.new_target.clone(), nt_is_ctor)
         {
             match ab(i.get_member(nt, "prototype"))? {
-                Value::Obj(proto) => p.borrow_mut().proto = Some(proto),
+                Value::Obj(proto) => p.borrow_mut().set_proto(Some(proto)),
                 _ => {
                     if let Some(proto) = ctor_realm_proto(i, &nt.clone(), "Promise")? {
-                        p.borrow_mut().proto = Some(proto);
+                        p.borrow_mut().set_proto(Some(proto));
                     }
                 }
             }
@@ -630,7 +630,7 @@ fn proto_data(o: &Gc, key: &str) -> Option<Value> {
 fn is_plain_native_promise(o: &Gc, intr: &crate::eval::promise_fast::PromiseIntr) -> bool {
     let b = o.borrow();
     matches!(b.call, Callable::Promise(_))
-        && matches!(&b.proto, Some(p) if Gc::ptr_eq(p, &intr.proto))
+        && matches!(&*b.proto, Some(p) if Gc::ptr_eq(p, &intr.proto))
         && !b.props.contains("then")
         && !b.props.contains("constructor")
 }
@@ -704,7 +704,7 @@ pub(crate) fn promise_then_is_silent(i: &Interp, this: &Value) -> bool {
     };
     {
         let b = o.borrow();
-        if !matches!(&b.proto, Some(p) if Gc::ptr_eq(p, &intr.proto))
+        if !matches!(&*b.proto, Some(p) if Gc::ptr_eq(p, &intr.proto))
             || b.props.contains("constructor")
         {
             return false;

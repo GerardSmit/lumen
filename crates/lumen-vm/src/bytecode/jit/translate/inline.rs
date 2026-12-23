@@ -9,6 +9,7 @@ mod copies;
 mod made;
 mod memory;
 mod resume;
+mod sorts;
 mod steps;
 mod stretch;
 mod texts;
@@ -435,6 +436,8 @@ enum Flow {
     Step { to: Element, more: V },
     /// Behind the instruction on each of these, which stay apart.
     Ways(Vec<(Block, State)>),
+    /// Behind the instruction on each of these, which meet there.
+    Meet(Vec<(Block, State)>),
     /// Never past the instruction.
     Never,
 }
@@ -1138,6 +1141,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                         }
                     }
                 }
+                Some((Flow::Meet(ways), _, i)) => ways.into_iter().for_each(|way| to(at + i.len as usize, way)),
                 Some((Flow::Never, ..)) | None => {}
             }
             match on {
@@ -2218,8 +2222,12 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             Op::GetField => {
                 let fs = L::JIT_FIELD.filter(|f| f.words.layout.word_size == 8)?;
                 let obj = self.read(body, s, ib)?;
-                if let Some(getter) = self.known_getter(q, i.k(), obj) {
-                    return self.computed_field(body, s, at, &i, obj, Some(getter), budget);
+                let getter = match self.known_getter(q, i.k(), obj) {
+                    None => self.sorted_getter(q, at, obj, bail),
+                    getter => getter,
+                };
+                if getter.is_some() {
+                    return self.computed_field(body, s, at, &i, obj, getter, budget);
                 }
                 if let Iv::Rec(rec) = obj {
                     let v = self.record_field(s, rec, q.names(i.k()), bail)?;
@@ -2231,6 +2239,10 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     return Some(Flow::Next);
                 }
                 if let Some(v) = self.kind_field(s, q, at, obj, bail) {
+                    Self::set(s, ia, v)?;
+                    return Some(Flow::Next);
+                }
+                if let Some(v) = self.sorted_field(s, q, at, obj, bail) {
                     Self::set(s, ia, v)?;
                     return Some(Flow::Next);
                 }
@@ -2524,9 +2536,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     /// The call at `at` of `body` for one result or none: a math function or another native the site
     /// called, or a callee that runs in place in its turn.
     fn leaf_call(&mut self, body: &Body<'_, L>, s: &mut State, at: usize, i: crate::bytecode::Insn, budget: &mut usize) -> Option<Flow> {
-        let (q, bail) = (body.q, body.bail.get());
-        let (a, b, c) = (i.a(), i.b(), i.c());
-        if b == 0 || !(1..=2).contains(&c) {
+        let (q, a, b) = (body.q, i.a(), i.b());
+        if b == 0 || !(1..=2).contains(&i.c()) {
             return None;
         }
         if let Some(call) = q.passes_fill(at) {
@@ -2535,9 +2546,22 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         if !only_calls(q, at) {
             return None;
         }
-        let mut callee = self.read(body, s, a)?;
-        let mut args = (a + 1..a + b).map(|r| self.read(body, s, r)).collect::<Option<Vec<_>>>()?;
-        let mut recv = if L::CALL_RECEIVER && a > 0 { Some(self.read(body, s, a - 1)?) } else { None };
+        let callee = self.read(body, s, a)?;
+        let args = (a + 1..a + b).map(|r| self.read(body, s, r)).collect::<Option<Vec<_>>>()?;
+        let recv = if L::CALL_RECEIVER && a > 0 { Some(self.read(body, s, a - 1)?) } else { None };
+        match self.split_call(body, s, (at, i), callee, recv, &args, budget) {
+            None => self.call_of(body, s, (at, i), callee, recv, args, budget),
+            flow => flow,
+        }
+    }
+
+    /// Evaluate the call `i` at `at` of `body`, which is of `callee`.
+    #[allow(clippy::too_many_arguments)]
+    fn call_of(
+        &mut self, body: &Body<'_, L>, s: &mut State, (at, i): (usize, crate::bytecode::Insn), mut callee: Iv, mut recv: Option<Iv>,
+        mut args: Vec<Iv>, budget: &mut usize,
+    ) -> Option<Flow> {
+        let (q, bail, a, c) = (body.q, body.bail.get(), i.a(), i.c());
         if let Some(call) = self.passed(body, at, callee)? {
             let Some(given) = self.passed_values(body, s, at, call, recv, &args)? else {
                 if let Some(v) = self.listed_native(body, s, (at, &i), call, recv, &args)? {
@@ -4519,9 +4543,12 @@ fn op_refusal<L: Lang>(q: &Frozen<L>, at: usize, i: crate::bytecode::Insn, depth
             // Evaluation tells whether a native, or a function the stretch does not make, will do.
             let native = stretch && q.jit.native_at(at).is_some_and(|s| !matches!(s.what, NativeUse::Raw(_)));
             if !native && q.jit.math_at(at).is_none() {
-                // The callee may be known where `q` runs in place.
-                let known = |r: &Frozen<L>| depth + 1 < MAX_DEPTH && !std::ptr::eq(r, q) && leaf_ways(r, depth + 1, within).is_ok();
-                if stretch && depth != 0 && q.settled_at(at).any(known) || within == Within::Points && q.may_pass(at) {
+                // What it calls may be known.
+                let known = |r: &Frozen<L>| {
+                    depth + 1 < MAX_DEPTH && !std::ptr::eq(r, q) && leaf_ways(r, depth + 1, within).is_ok()
+                        || within == Within::Points && called_on_words(q, at, i.b() - 1, r)
+                };
+                if stretch && q.settled_at(at).any(known) || within == Within::Points && q.may_pass(at) {
                     return None;
                 }
                 let Some(r) = q.jit.callee_at(at) else {

@@ -95,7 +95,7 @@ pub(super) fn install_function_proto(it: &mut Interp) {
     });
     // `Function.prototype` is the shared function prototype, so `f instanceof Function` holds for
     // every function (their [[Prototype]] is `function_proto`).
-    ctor.borrow_mut().proto = Some(fp.clone());
+    ctor.borrow_mut().set_proto(Some(fp.clone()));
     ctor.borrow_mut().props.insert(
         "prototype",
         Property::data(Value::Obj(fp.clone()), false, false, false),
@@ -210,7 +210,7 @@ pub(super) fn install_generator_function_ctors(it: &mut Interp) {
         let key: &'static str = lumen_common::static_str::intern(&format!("%{tag}.prototype%"));
         it.extra_protos.insert(key, kind_proto.clone());
         let kind_ctor = it.make_native(tag, 1, make_fn);
-        kind_ctor.borrow_mut().proto = Some(function_ctor.clone()); // [[Prototype]] is %Function%
+        kind_ctor.borrow_mut().set_proto(Some(function_ctor.clone())); // [[Prototype]] is %Function%
         kind_ctor.borrow_mut().props.insert(
             "prototype",
             Property::data(Value::Obj(kind_proto.clone()), false, false, false),
@@ -277,13 +277,13 @@ fn create_dynamic_function(i: &mut Interp, args: &[Value], prefix: &str) -> Resu
                 match ab(i.get_member(&nt, "prototype"))? {
                     Value::Obj(p) => {
                         if let Value::Obj(fo) = &func {
-                            fo.borrow_mut().proto = Some(p);
+                            fo.borrow_mut().set_proto(Some(p));
                         }
                     }
                     _ => {
                         if let Some(p) = ctor_realm_proto(i, &nt, kind_key)? {
                             if let Value::Obj(fo) = &func {
-                                fo.borrow_mut().proto = Some(p);
+                                fo.borrow_mut().set_proto(Some(p));
                             }
                         }
                     }

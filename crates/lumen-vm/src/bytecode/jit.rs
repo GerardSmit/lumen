@@ -1289,6 +1289,16 @@ pub struct FunctionSpec {
     pub scope: for<'f> fn(&mut lumen_codegen::FunctionBuilder<'f>, lumen_codegen::Value) -> lumen_codegen::Value,
 }
 
+/// What tells of a value which fields it has and what it inherits: a number that is the same for all values
+/// of one sort ([`Lang::JIT_SORT`]).
+#[derive(Clone, Copy)]
+pub struct SortSpec {
+    /// The tag of the values that have one.
+    pub tag: u8,
+    /// `(fb, handle)`: that of the value with this handle, an `I32`.
+    pub of: for<'f> fn(&mut lumen_codegen::FunctionBuilder<'f>, lumen_codegen::Value) -> Option<lumen_codegen::Value>,
+}
+
 /// What a callee's register holds at entry (`Lang::jit_entry_reg`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum EntryReg {
