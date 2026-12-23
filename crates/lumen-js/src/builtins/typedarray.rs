@@ -1963,7 +1963,6 @@ macro_rules! ta_ctors {
         ];
 
         /// The kind of the views that `f` constructs.
-        #[cfg(feature = "jit")]
         pub(super) fn constructor_kind(f: NativeFn) -> Option<TaKind> {
             $(if f as usize == $name as NativeFn as usize { return Some(TaKind::$kind); })*
             None

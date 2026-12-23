@@ -938,7 +938,9 @@ pub struct Interp {
     /// The texts of numbers made last, by the bits of the number.
     pub(crate) number_texts: lumen_common::memo::Memo<crate::lstr::LStr>,
     /// Texts joined more than once of the same parts.
+    #[cfg(feature = "compiler")]
     pub(crate) joined_texts: lumen_common::memo::Memo<crate::bytecode::shared::lang::KeptText>,
+    #[cfg(feature = "compiler")]
     pub(crate) joined_again: lumen_common::memo::Repeats,
     /// Recursion ceiling for this realm; [`MAX_EVAL_DEPTH`] unless the embedder lowered it.
     pub(crate) max_depth: u32,
@@ -2036,7 +2038,9 @@ impl Interp {
             depth_limit: 0,
             unit_strs: [const { None }; 256],
             number_texts: lumen_common::memo::Memo::new(),
+            #[cfg(feature = "compiler")]
             joined_texts: lumen_common::memo::Memo::new(),
+            #[cfg(feature = "compiler")]
             joined_again: Default::default(),
             max_depth: MAX_EVAL_DEPTH,
             class_info: Default::default(),
