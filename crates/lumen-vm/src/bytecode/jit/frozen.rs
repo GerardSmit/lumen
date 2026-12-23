@@ -321,8 +321,6 @@ pub(super) struct Seen<L: Lang> {
     pub(super) stand_ins: Vec<(u32, StandIn<L>)>,
     /// Those of calls that had a few.
     pub(super) several: Vec<(u32, Vec<*const Frozen<L>>)>,
-    /// The calls of functions that may all have code that is entered on words, by their last word.
-    pub(super) on_words: Vec<u32>,
     /// The calls, by their last word, of natives only that have nothing to run in place.
     pub(super) only_natives: Vec<u32>,
     pub(super) makers: Vec<(u32, Rc<dyn std::any::Any>)>,

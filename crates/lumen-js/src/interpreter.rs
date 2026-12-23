@@ -9556,11 +9556,9 @@ impl Interp {
         }
         // GlobalDeclarationInstantiation early checks, before any binding is created.
         let hoist_ops = collect_hoist_ops(body, self.strict, &[]);
-        let mut var_names = hoisted_names(&hoist_ops);
+        let var_names = hoisted_names(&hoist_ops);
         let functions: crate::fasthash::FastSet<&str> =
             hoist_ops.iter().filter_map(|op| if let HoistOp::Fn(name, _) = op { Some(name.as_str()) } else { None }).collect();
-        // The functions are declared before the variables.
-        var_names.sort_by_key(|name| !functions.contains(name.as_str()));
         let mut lex_names: Vec<String> = Vec::new();
         for s in body {
             match unwrap_export(s) {

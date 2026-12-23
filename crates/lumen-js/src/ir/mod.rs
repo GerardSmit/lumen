@@ -190,6 +190,7 @@ fn parse(path: &str, src: &str, module: bool) -> Result<Source, String> {
 }
 
 /// The global holding the native module `spec`, or its member `name`.
+#[cfg(feature = "aot-dynamic")]
 fn native_global(spec: &str, name: Option<&str>) -> String {
     match name {
         Some(n) => format!("native:{spec}:{n}"),

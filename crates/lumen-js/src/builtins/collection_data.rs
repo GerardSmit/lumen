@@ -261,10 +261,9 @@ pub(crate) struct CollectionData {
 #[cfg(feature = "jit")]
 #[derive(Clone, Copy)]
 pub(crate) struct EntriesAt {
-    /// The byte that tells what it is, and that byte for a Set and a Map.
+    /// The byte that tells what it is, and that byte for a Set.
     pub(crate) kind: i32,
     pub(crate) set: u8,
-    pub(crate) map: u8,
     /// The pointer to the entries, and how many positions there are.
     pub(crate) entries: (i32, i32),
     /// The sequence number of the first position.
@@ -301,7 +300,6 @@ impl EntriesAt {
             Some(EntriesAt {
                 kind: CollectionData::KIND_OFFSET,
                 set: CollectionKind::Set as u8,
-                map: CollectionKind::Map as u8,
                 entries: (entries + ptr, entries + len),
                 first,
                 gaps: (gaps + ptr, gaps + len),

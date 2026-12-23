@@ -3,8 +3,8 @@
 //! call are made from it when code asks for them that is not native, with those of the calls around
 //! it ([`helpers::tell`]). Most calls return before anything did.
 
-use lumen_codegen::ir::{BinaryOp, IntCC, MemFlags, MemKind, Signature, Type};
-use lumen_codegen::{AliasClass, Block, FunctionBuilder, Value as V};
+use lumen_codegen::ir::{BinaryOp, IntCC, MemKind, Signature, Type};
+use lumen_codegen::{Block, FunctionBuilder, Value as V};
 
 use super::inline::Iv;
 use super::{Tr, CLOSURE_PROTO, PAYLOAD, PTR, PTR_MEM, VS};
@@ -219,10 +219,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let end = self.fb.load(PTR_MEM, th, t_send);
         let fits = self.fb.icmp(IntCC::Ule, extent, end);
         self.guard_or(fits, slow);
-        let tails = (L::TAIL_NEST != 0).then(|| {
-            let tails = self.fb.load_with(MemKind::I32, self.frame, off::TAILS, MemFlags::new(AliasClass::FRAME).readonly().notrap());
-            self.count_tail(pc, tails, slow)
-        });
+        let waits = u32::from(self.may_wait(pc, slow));
         // Something is due, which is no reason to compile this again.
         let full = self.fb.create_block();
         if let Some((_, Some(tag))) = receiver {
@@ -287,14 +284,13 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let (at, wanted) = (self.i32c(pc as i64 + 1), self.i32c(c as i64));
         self.fb.store(MemKind::I32, jf, at, off::AT);
         self.fb.store(MemKind::I32, jf, wanted, off::LATE);
-        if let Some(tails) = tails {
-            self.fb.store(MemKind::I32, jf, tails, off::TAILS);
-        }
         let size = self.ptrc(jfs as i64);
         let next = self.fb.binary(BinaryOp::Iadd, jf, size);
         self.fb.store(PTR_MEM, th, next, t_jtop);
         let sig = self.fb.func.import_signature(Signature::own(vec![PTR], vec![Type::I64]));
+        self.wait(waits as i64);
         let word = self.fb.call_indirect(sig, entry, &[jf])[0];
+        self.wait(-(waits as i64));
         self.returned(pc, (word, jf), a, join);
 
         self.fb.switch_to_block(full);

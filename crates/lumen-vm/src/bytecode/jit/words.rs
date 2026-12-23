@@ -115,7 +115,8 @@ unsafe fn push<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: u64, made: &Made
     let late = L::JIT_LATE.unwrap_unchecked();
     let caller = th.frames.last_mut().unwrap_unchecked();
     caller.pc = made.next;
-    let (from, at, tails) = (caller.proto() as *const Proto<L>, caller.extent as usize + 1, caller.tails + u32::from(made.tail));
+    caller.tails += u32::from(made.tail);
+    let (from, at, tails) = (caller.proto() as *const Proto<L>, caller.extent as usize + 1, caller.tails);
     th.ensure(at + 1);
     th.stack[at] = value::<L>(func);
     let Callee::Closure(c) = L::callee(&th.stack[at]) else { unreachable!("a function entered on words") };

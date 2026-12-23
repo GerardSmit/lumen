@@ -292,6 +292,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             any: to.is_none(),
         });
         let site_at = Rc::as_ptr(&site) as i64;
+        let own = site.around.iter().filter(|m| m.tail).count();
+        let waits = (own + usize::from(site.call.tail)) as i64;
 
         if direct {
             (late.count)(&mut self.fb, self.lang, slow);
@@ -329,6 +331,9 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             let zero = self.ptrc(0);
             let has = self.fb.icmp(IntCC::Ne, entry, zero);
             self.guard_or(has, slow);
+            if site.call.tail {
+                self.room_to_wait(own, slow);
+            }
             if matches!(site.call.of, Held::Frame) {
                 self.fb.store(MemKind::I64, rec, given[0], off::FUNC);
             }
@@ -341,7 +346,9 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             let nil = self.word_of(Iv::Nil, words, bail)?;
             params.extend((0..count).map(|k| given.get(2 + k).copied().unwrap_or(nil)));
             let sig = self.fb.func.import_signature(signature(count));
+            self.wait(waits);
             let w = self.fb.call_indirect(sig, entry, &params)[0];
+            self.wait(-waits);
             let threw = self.fb.icmp(IntCC::Eq, w, hole);
             self.fb.brif(threw, thrown, &[rec], back, &[w]);
         } else {

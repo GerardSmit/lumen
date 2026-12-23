@@ -219,8 +219,7 @@ struct Tr<'a, 'f, L: Lang> {
     frame: V,
     consts: V,
     upvals: V,
-    /// The frame's `Ctx` and its thread.
-    interp: V,
+    /// The thread of the frame's `Ctx`.
     th: V,
     /// The language (`Ctx::lang`).
     lang: V,
@@ -542,7 +541,6 @@ fn fill_region<L: Lang>(
         frame,
         consts,
         upvals,
-        interp,
         th,
         budget,
         counted,
@@ -5930,10 +5928,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         let off = self.fb.binary(BinaryOp::Imul, flen, fsz);
         let nf = self.fb.binary(BinaryOp::Iadd, fptr, off);
         let caller = self.fb.binary(BinaryOp::Isub, nf, fsz);
-        let tails = (L::TAIL_NEST != 0).then(|| {
-            let tails = self.fb.load(MemKind::I32, caller, f_tails);
-            self.count_tail(pc, tails, slow)
-        });
+        let waits = i64::from(self.may_wait(pc, slow));
         let cbase = self.fb.load(MemKind::I32, caller, f_base);
         let delta = self.i32c(a as i64 + 1);
         let nb = self.fb.binary(BinaryOp::Iadd, cbase, delta);
@@ -6031,9 +6026,11 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.store(MemKind::I32, nf, hlen32, f_handlers);
         let want = self.i32c(c as i64 - 1);
         self.fb.store(MemKind::I32, nf, want, f_want);
-        if let Some(tails) = tails {
+        if L::TAIL_NEST != 0 {
+            let (tails, waits) = (self.fb.load(MemKind::I32, th, self.lay.t_tails), self.i32c(waits));
+            let tails = self.fb.binary(BinaryOp::Iadd, tails, waits);
+            self.fb.store(MemKind::I32, caller, tails, f_tails);
             self.fb.store(MemKind::I32, nf, tails, f_tails);
-            self.fb.store(MemKind::I32, jf, tails, off::TAILS);
         }
         self.fb.store(PTR_MEM, th, depth, t_flen);
         let jsz = self.ptrc(jfs as i64);
@@ -6109,6 +6106,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         let after = self.fb.create_block();
         let word = self.fb.append_block_param(after, Type::I64);
         let sig = self.fb.func.import_signature(Signature::own(vec![PTR], vec![Type::I64]));
+        self.wait(waits);
         if let Some((s, ok)) = splice {
             let body = self.fb.create_block();
             let call = self.fb.create_block();
@@ -6135,6 +6133,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             self.fb.jump(after, &[w]);
         }
         self.fb.switch_to_block(after);
+        self.wait(-waits);
         self.returned(pc, (word, jf), a, join);
         self.slow_call(pc, slow, join);
     }
@@ -6199,20 +6198,34 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.switch_to_block(join);
     }
 
-    /// What the callee of the call at `pc` has for `Frame::tails` when this frame has `tails`.
-    fn count_tail(&mut self, pc: usize, tails: V, slow: Block) -> V {
+    /// Whether the call at `pc` is in tail position. The way `slow` when one more may not wait.
+    fn may_wait(&mut self, pc: usize, slow: Block) -> bool {
         if !self.in_tail(pc) {
-            return tails;
+            return false;
         }
-        // Past that the interpreter replaces frames: `h_call` leaves to it.
-        let most = self.i32c(L::TAIL_NEST as i64);
-        let under = self.fb.icmp(IntCC::Ult, tails, most);
-        self.guard_or(under, slow);
+        self.room_to_wait(0, slow);
         if let Some(left) = &mut self.left {
             left.push(pc as u32);
         }
-        let one = self.i32c(1);
-        self.fb.binary(BinaryOp::Iadd, tails, one)
+        true
+    }
+
+    /// Go on for one more call in tail position, `own` of those that wait not counted yet, or `slow`
+    /// where the interpreter has to replace frames: `h_call` leaves to it.
+    fn room_to_wait(&mut self, own: usize, slow: Block) {
+        let tails = self.fb.load(MemKind::I32, self.th, self.lay.t_tails);
+        let most = self.i32c((L::TAIL_NEST as i64 - own as i64).max(0));
+        let under = self.fb.icmp(IntCC::Ult, tails, most);
+        self.guard_or(under, slow);
+    }
+
+    /// `count` more calls in tail position wait for what runs from here on.
+    fn wait(&mut self, count: i64) {
+        if count != 0 {
+            let (tails, count) = (self.fb.load(MemKind::I32, self.th, self.lay.t_tails), self.i32c(count));
+            let tails = self.fb.binary(BinaryOp::Iadd, tails, count);
+            self.fb.store(MemKind::I32, self.th, tails, self.lay.t_tails);
+        }
     }
 
     /// Whether the `Call` at `pc` is in tail position.

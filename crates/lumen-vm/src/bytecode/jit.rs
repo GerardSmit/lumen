@@ -1871,8 +1871,6 @@ pub struct Tail {
     /// How many handlers the thread had when the running function was entered, if that has some of
     /// its own ([`ProtoJit::catches`]).
     pub hands: usize,
-    /// Calls in tail position that the frames below wait for (see [`Lang::TAIL_NEST`]).
-    pub tails: u32,
     /// For a frame entered on words ([`words`]): the word of its function, and those of the functions
     /// run in place around the call.
     pub func: u64,
@@ -1908,7 +1906,6 @@ fn blank_frame<L: Lang>() -> Frame<L> {
             at: 0,
             late: 0,
             hands: 0,
-            tails: 0,
             func: 0,
             places: [0; words::MOST_PLACES],
             site: std::ptr::null(),
@@ -1925,6 +1922,8 @@ pub(super) struct Slab<L: Lang> {
     pub(super) end: *mut Frame<L>,
     /// The end of those for functions entered on words: null where there are to be none.
     pub(super) words_end: *mut Frame<L>,
+    /// Calls in tail position that wait for the native code that runs (see [`Lang::TAIL_NEST`]).
+    pub(super) tails: u32,
     buf: Vec<Frame<L>>,
     ctx: Box<Ctx<L>>,
     /// Native code left and made the innermost frames itself, or left a call it could have made to
@@ -1942,6 +1941,7 @@ impl<L: Lang> Default for Slab<L> {
             top: std::ptr::null_mut(),
             end: std::ptr::null_mut(),
             words_end: std::ptr::null_mut(),
+            tails: 0,
             buf: Vec::new(),
             ctx: Box::new(Ctx { lang: std::ptr::null_mut(), th: std::ptr::null_mut() }),
             rebuilt: false,
@@ -2054,7 +2054,6 @@ mod off {
     pub(super) const AT: i32 = (TAIL + offset_of!(Tail, at)) as i32;
     pub(super) const LATE: i32 = (TAIL + offset_of!(Tail, late)) as i32;
     pub(super) const HANDS: i32 = (TAIL + offset_of!(Tail, hands)) as i32;
-    pub(super) const TAILS: i32 = (TAIL + offset_of!(Tail, tails)) as i32;
     pub(super) const FUNC: i32 = (TAIL + offset_of!(Tail, func)) as i32;
     pub(super) const PLACES: i32 = (TAIL + offset_of!(Tail, places)) as i32;
     const _: () = assert!(EXCEPTION == 0 && AT % 8 == 0 && LATE == AT + 4);
@@ -2133,7 +2132,7 @@ unsafe fn invoke<L: Lang>(jf: *mut Frame<L>, native: &Native, entry: u32) -> u64
     (*jf).tail.closure = frame.closure.cast();
     (*jf).tail.scope = (*(*(*jf).interp).lang).jit_scope();
     (*jf).tail.late = 0;
-    (*jf).tail.tails = frame.tails;
+    let tails = std::mem::replace(&mut th.jit.tails, frame.tails);
     (*jf).slots = th.stack.as_mut_ptr().add(frame.base as usize);
     (*jf).consts = p.consts.as_ptr();
     (*jf).resume = entry as u64;
@@ -2141,6 +2140,7 @@ unsafe fn invoke<L: Lang>(jf: *mut Frame<L>, native: &Native, entry: u32) -> u64
     let code = std::mem::transmute::<usize, native::Entry<Frame<L>>>(native.entry);
     let word = code(jf);
     (*jf).resume = 0;
+    (*(*(*jf).interp).th).jit.tails = tails;
     word
 }
 
@@ -2932,13 +2932,6 @@ impl ProtoJit {
             callees: Vec::new(),
             stand_ins: Vec::new(),
             several: Vec::new(),
-            on_words: if L::JIT_FUNCTION.is_some() {
-                let one = self.callees::<L>().into_iter().filter(|(_, q)| may_take_words(q)).map(|(last, _)| last);
-                let several = self.several::<L>().into_iter().filter(|(_, all)| all.iter().all(|q| may_take_words(q))).map(|(last, _)| last);
-                one.chain(several).collect()
-            } else {
-                Vec::new()
-            },
             only_natives: {
                 let only = |c: &(usize, &Cell<u32>)| c.1.get() == CALLEE_NATIVE;
                 self.callees.get().map_or_else(Vec::new, |t| t.iter().enumerate().filter(only).map(|c| c.0 as u32).collect())

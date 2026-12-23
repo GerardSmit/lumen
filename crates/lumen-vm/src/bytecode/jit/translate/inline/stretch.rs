@@ -1438,7 +1438,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     }
 
     /// `s` after the step `i` (`IterNext`) to the element `to`.
-    pub(super) fn sequence_next(&mut self, body: &Body<'_, L>, mut s: State, i: &Insn, to: Element) -> Option<State> {
+    pub(super) fn sequence_next(&mut self, mut s: State, i: &Insn, to: Element) -> Option<State> {
         let es = L::JIT_ELEM.filter(|e| e.words.layout.word_size == 8)?;
         let (v, next) = match to {
             Element::At { word, index } => {

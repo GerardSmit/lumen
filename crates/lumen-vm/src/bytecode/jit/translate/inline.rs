@@ -403,7 +403,7 @@ enum Flow {
     Next,
     Goto(usize),
     /// Back to the start of a loop.
-    Back(usize),
+    Back,
     /// To `target` when `cond` (negated with `negate`) holds, else on.
     Branch(V, bool, usize),
     Ret(Iv),
@@ -1004,7 +1004,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     self.fb.jump(b, &[]);
                     to(t, (b, s));
                 }
-                Some((Flow::Back(_), s, _)) => {
+                Some((Flow::Back, s, _)) => {
                     let b = self.fb.create_block();
                     self.fb.jump(b, &[]);
                     backs.push((b, s));
@@ -1066,7 +1066,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     }
                     let stepped = stays.then(|| {
                         self.fb.switch_to_block(step);
-                        self.sequence_next(body, s, &i, element)
+                        self.sequence_next(s, &i, element)
                     });
                     match (test, stepped) {
                         (_, None) => {}
@@ -1793,7 +1793,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         match op {
             Op::Nop | Op::Capture => {}
             Op::Jump | Op::JumpX => return Some(Flow::Goto(i.target(at).filter(|&t| t > at)?)),
-            Op::JumpBack => return Some(Flow::Back(i.target(at).filter(|&t| t <= at)?)),
+            Op::JumpBack => return i.target(at).is_some_and(|t| t <= at).then_some(Flow::Back),
             Op::JumpIf | Op::JumpIfNot => {
                 let target = i.target(at).filter(|&t| t > at)?;
                 let v = self.read(body, s, ia)?;
@@ -1904,7 +1904,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                         return Some(Flow::Step { to, more });
                     }
                     self.guard_or(more, bail);
-                    *s = self.sequence_next(body, s.clone(), &i, to)?;
+                    *s = self.sequence_next(s.clone(), &i, to)?;
                     return Some(Flow::Next);
                 }
                 if self.stretch.wide() && !self.tested(at, &i) {
@@ -1920,7 +1920,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 }
                 // Nothing asks whether there was one: a missing one is as rare as a hole.
                 self.guard_or(more, bail);
-                *s = self.sequence_next(body, s.clone(), &i, Element::At { word, index })?;
+                *s = self.sequence_next(s.clone(), &i, Element::At { word, index })?;
             }
             Op::SetIndex if self.stretch.on => {
                 let v = self.read(body, s, ia)?;
