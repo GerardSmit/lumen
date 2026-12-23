@@ -18,7 +18,7 @@ use super::super::mem::RECORD_WRITES;
 use super::super::records::{given, handle_of, name_text, record_busy, Literal};
 use super::super::{PTR, PTR_MEM, TAG_OBJ};
 use super::look::of_arrays;
-use super::{cmp_imm, guard, object_of, place, Look, Pin, Placed, Shaped, View};
+use super::{cmp_imm, guard, in_object, object_of, place, Look, Pin, Placed, Shaped, View};
 use crate::bytecode::ctor_plan::{self, CtorPlan, PlanSrc};
 use crate::bytecode::shared::lang::{field_text, site_ways, JsLang};
 use crate::bytecode::{IcState, IC_CREATE};
@@ -294,7 +294,7 @@ impl RecordKind for Instances {
         let least = crate::value::cells_for(self.room.1.max(words.len()));
         let empty = &self.family.empty.iter().find(|empty| least != 0 && empty.0 >= least)?.1;
         let shaped = (!words.is_empty()).then(|| self.shape.emit(fb, pins, words.len(), miss));
-        place(fb, pins, empty, shaped, words, super::super::mem::val(), miss)
+        place(fb, pins, empty, shaped, words, miss)
     }
 
     unsafe fn busy(&self, lang: *mut u8) -> bool {
@@ -417,7 +417,7 @@ impl Look {
             return family.clone();
         }
         let (site, room) = self.room(i, class, template);
-        let empty = Specimen::of_empty(of, site, room).and_then(Placed::new);
+        let empty = Specimen::of_empty(of, site, room).and_then(|like| Placed::new(like, in_object));
         let empty = empty.map(|empty| (crate::value::cells_for(room), empty)).into_iter().collect();
         let family = Arc::new(Family { proto, bare: crate::value::jit_bare_shape(of), empty });
         self.families.push(family.clone());
@@ -435,7 +435,7 @@ impl Look {
         if let Some(family) = &self.ordinary {
             return family.clone();
         }
-        let placed = |&room: &usize| Some((crate::value::cells_for(room), Specimen::of_empty(&i.object_proto, 0, room).and_then(Placed::new)?));
+        let placed = |&room: &usize| Some((crate::value::cells_for(room), Placed::new(Specimen::of_empty(&i.object_proto, 0, room)?, in_object)?));
         let family = Arc::new(Family {
             proto: PackedValue::bits_of(&Value::Obj(i.object_proto.clone())),
             bare: crate::value::jit_bare_shape(&i.object_proto),

@@ -11,7 +11,9 @@ use super::layout::{layout, Layout};
 use super::trace::{Action, Region};
 use super::frozen::{Captured, Frozen, Text, Unit};
 use super::profile::Samples;
-use super::{off, ExtJit, FloatMod, I32Op, Int32Op, IntDivSpec, IntRound, JitSpec, Switch, Truth, EXIT_DONE, EXIT_POLL, EXIT_SKIP, EXIT_SUSPEND, STATUS_LEFT, STATUS_SUSPEND};
+use super::{
+    off, ExtJit, FloatMod, I32Op, Int32Op, IntDivSpec, IntRound, JitSpec, Switch, Truth, CLOSURE_CLASS, EXIT_DONE, EXIT_POLL, EXIT_SKIP, EXIT_SUSPEND, STATUS_LEFT, STATUS_SUSPEND,
+};
 use crate::bytecode::insn::Insn;
 use crate::bytecode::op::{ArithOp, CmpOp, Op, CMP_NEGATE, NIL_NULL};
 use crate::bytecode::{Lang, Proto};
@@ -777,10 +779,6 @@ const THREAD_CLASS: AliasClass = AliasClass(13);
 const SLOTS_CLASS: AliasClass = AliasClass(10);
 /// The interpreter's state, through the frame's interpreter pointer.
 const INTERP_CLASS: AliasClass = AliasClass(9);
-/// The pointer of a closure to its captured values. Neither it nor they change while the closure
-/// lives.
-const CLOSURE_CLASS: AliasClass = AliasClass(11);
-
 /// The caches of the unit's call sites ([`super::CallCell`]) and the epoch they are compared with:
 /// native code never stores to them, a helper that may takes no narrower effects than all.
 const SITE_CLASS: AliasClass = AliasClass(15);
@@ -2888,11 +2886,18 @@ impl<L: Lang> Tr<'_, '_, L> {
         result
     }
 
+    /// The thread's attention word. Whatever takes a box of the heap may raise it, as that is when the
+    /// collector is due.
+    fn attention(&mut self) -> V {
+        let flags = MemFlags::new(AliasClass::BOXES).notrap();
+        self.fb.load_with(MemKind::I32, self.th, layout::<L>().t_attention, flags)
+    }
+
     /// The safepoint of loop header `pc`, while the thread's attention word is nonzero or
     /// (`Lang::SAFEPOINTS`) every `SAFEPOINT_BUDGET` turns: write the live unboxed registers back
     /// and call `h_poll` with the frame at the header, or leave for the interpreter to do so.
     fn poll_check(&mut self, pc: usize) {
-        let bits = self.fb.load(MemKind::I32, self.th, layout::<L>().t_attention);
+        let bits = self.attention();
         let zero = self.i32c(0);
         let mut due = self.fb.icmp(IntCC::Ne, bits, zero);
         let words = self.an.headers.iter().filter(|h| h.pc == pc).map(|h| h.back - pc).max().unwrap_or(0);
@@ -2949,7 +2954,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// `counted` entry is one of those.
     fn entry_poll(&mut self, counted: bool) {
         let lay = layout::<L>();
-        let bits = self.fb.load(MemKind::I32, self.th, lay.t_attention);
+        let bits = self.attention();
         let zero = self.i32c(0);
         let mut due = self.fb.icmp(IntCC::Ne, bits, zero);
         if L::SAFEPOINTS && counted {

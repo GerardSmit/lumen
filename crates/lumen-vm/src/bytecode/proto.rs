@@ -131,6 +131,11 @@ impl<L: Lang> Proto<L> {
         drop(unsafe { std::mem::replace(&mut *at, written) });
     }
 
+    /// Whether so many closures were made of it that one more is nothing that code has to be told of.
+    pub fn has_closures(&self) -> bool {
+        self.closures.get() > 1
+    }
+
     /// What the log calls it: its name, or where it starts.
     pub fn label(&self) -> std::borrow::Cow<'_, str> {
         if self.name.is_empty() { format!("@{}", L::first_line(self)).into() } else { (&*self.name).into() }

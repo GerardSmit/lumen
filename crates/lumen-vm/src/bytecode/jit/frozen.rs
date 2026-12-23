@@ -888,6 +888,11 @@ impl<L: Lang> Walker<'_, L> {
                     if L::CALL_FEEDBACK && !child.shell && child.code.len() <= NEAR {
                         self.found.children.push(i.du() as u32);
                     }
+                    self.look(pc, &i, None);
+                    None
+                }
+                Some(Op::NewCell) => {
+                    self.look(pc, &i, None);
                     None
                 }
                 Some(Op::LoadK | Op::LoadKX) => {

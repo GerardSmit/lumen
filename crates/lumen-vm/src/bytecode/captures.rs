@@ -15,9 +15,12 @@ pub struct Captures<V> {
 }
 
 impl<V> Captures<V> {
-    /// Where native code finds the address of the values.
+    /// Where native code finds the address of the values, and how many there are. The rest is zero in
+    /// what [`Captures::beside`] gives.
     #[cfg(feature = "jit")]
-    pub(super) const AT: usize = std::mem::offset_of!(Captures<V>, at);
+    pub const AT: usize = std::mem::offset_of!(Captures<V>, at);
+    #[cfg(feature = "jit")]
+    pub const LEN: usize = std::mem::offset_of!(Captures<V>, len);
 
     /// The `len` values at `at`.
     ///

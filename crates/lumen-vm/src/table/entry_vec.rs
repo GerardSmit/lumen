@@ -375,6 +375,11 @@ impl<E: Entry> EntryVec<E> {
         unsafe { &*self.ptr.as_ptr().cast::<u8>().sub(HEADER).cast::<SharedHeader>() }
     }
 
+    /// How many vectors have the block of a shared one.
+    pub fn shared_count(&self) -> Option<&Cell<usize>> {
+        self.is_shared().then(|| &self.shared_header().strong)
+    }
+
     /// Two vectors sharing the same block.
     pub fn shares_with(&self, other: &Self) -> bool {
         self.is_shared() && other.is_shared() && self.ptr == other.ptr
@@ -809,13 +814,24 @@ where
     }
 }
 
-impl<E: Entry> Drop for EntryVec<E> {
-    fn drop(&mut self) {
+impl<E: Entry> EntryVec<E> {
+    #[inline(never)]
+    fn drop_all(&mut self) {
         self.clear();
         if self.is_inline_storage() {
             self.check_inline_home();
         } else if let Some((buffer, layout)) = self.buffer() {
             unsafe { dealloc(buffer, layout) };
+        }
+    }
+}
+
+impl<E: Entry> Drop for EntryVec<E> {
+    #[inline]
+    fn drop(&mut self) {
+        match self.shared_count() {
+            Some(count) if count.get() > 1 => count.set(count.get() - 1),
+            _ => self.drop_all(),
         }
     }
 }

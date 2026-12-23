@@ -1449,6 +1449,9 @@ pub trait Lang: Sized + 'static {
     /// [`Lang::throw_at`].
     #[cfg(feature = "jit")]
     const JIT_FUNCTION: Option<crate::bytecode::jit::FunctionSpec> = None;
+    /// How native code makes cells and functions without a call; `None`: it never does.
+    #[cfg(feature = "jit")]
+    const JIT_MAKE: Option<crate::bytecode::jit::MakeSpec> = None;
     /// Until this is called with `None`, the running function is not the innermost one the language
     /// knows ([`Lang::JIT_LATE`]) but one of this prototype and first word of [`Lang::jit_bind`].
     #[cfg(feature = "jit")]

@@ -79,7 +79,7 @@ struct ChunkHdr<T> {
     /// one word.
     #[cfg(feature = "hosted")]
     young: u32,
-    /// Slots `[0, bump)` have been handed out at least once (the rest were never touched).
+    /// Slots `[0, bump)` have been handed out or listed as free at least once (the rest were never touched).
     bump: u32,
     /// Bytes per slot and the slot count that fits the chunk.
     slot_size: u32,
@@ -638,8 +638,12 @@ impl<T: GcPayload> ObjHeap<T> {
         Ok(p)
     }
 
-    /// The free list is empty: bump-allocate from the current chunk, switching to another
-    /// chunk with untouched slots (or a new one) when it is full.
+    /// How many bytes of slots that were never handed out are listed as free at once, in a chunk that has as
+    /// many in use: a walk goes over them.
+    const LISTED: usize = 4096;
+
+    /// The free list is empty: take a slot of the current chunk that was never handed out and list those
+    /// after it, switching to another chunk with untouched slots (or a new one) when it is full.
     #[cold]
     #[inline(never)]
     fn alloc_slow(
@@ -712,17 +716,27 @@ impl<T: GcPayload> ObjHeap<T> {
         }
         unsafe {
             let hdr = &mut *c;
+            let (size, first) = (hdr.slot_size as usize, hdr.bump as usize);
             #[cfg(all(windows, feature = "hosted"))]
             {
-                let end = SLOTS_OFF + (hdr.bump as usize + 1) * hdr.slot_size as usize;
+                let end = SLOTS_OFF + (first + 1) * size;
                 if end > hdr.committed as usize {
                     chunk_commit(hdr, c, end)?;
                 }
             }
-            let p = slot(NonNull::new_unchecked(c), hdr.bump as usize);
-            hdr.bump += 1;
+            let there = ((hdr.committed as usize - SLOTS_OFF) / size).min(hdr.slots as usize);
+            let end = there.min(first + (Self::LISTED / size).clamp(1, first.max(1)));
+            let c = NonNull::new_unchecked(c);
+            let mut next = core::ptr::null_mut();
+            for p in (first + 1..end).rev().map(|i| slot(c, i)) {
+                core::ptr::addr_of_mut!((*p).weak).write(Cell::new(0));
+                set_free_next(p, next);
+                next = p;
+            }
+            h.free.set(next);
+            hdr.bump = end as u32;
             hdr.used += 1;
-            Ok(p)
+            Ok(slot(c, first))
         }
     }
 }

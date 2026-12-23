@@ -337,22 +337,60 @@ pub(crate) fn function_object(
     env: Env,
 ) -> Value {
     let Some(ir) = code.data.ir.as_ref() else { unreachable!("a closure of code that Lumen IR wrote") };
-    let func = &ir.func;
-    let usual = !func.is_generator && !func.is_async && !super::reflect::is_legacy(func) && !i.multi_realm();
-    if let Some(m) = ir.mould.get().filter(|_| usual) {
-        let (kind, direct) = ((m.plain, m.builds), m.direct && enters_directly(code));
-        let proto = i.function_proto.clone();
-        return Value::Obj(crate::value::Object::new_closure(proto, m.props.clone(), kind, func.clone(), env, code, captured, direct));
+    if let Some((m, direct)) = mould_of(i, ir, code) {
+        let (kind, proto) = ((m.plain, m.builds), function_proto(i, &ir.func).clone());
+        return Value::Obj(crate::value::Object::new_closure(proto, m.props.clone(), kind, ir.func.clone(), env, code, captured, direct));
     }
-    first_function(i, Closure::over(code.clone(), captured.collect()), env, usual)
+    first_function(i, Closure::over(code.clone(), captured.collect()), env)
+}
+
+/// Whether a function of `func` is made like the one before it: a generator has a prototype object of its
+/// own from the start.
+#[inline]
+fn has_mould(i: &Interp, func: &crate::ast::Function) -> bool {
+    !func.is_generator && !i.multi_realm()
+}
+
+/// The prototype of the function objects of `func`, which [`has_mould`].
+#[inline]
+fn function_proto<'a>(i: &'a Interp, func: &crate::ast::Function) -> &'a crate::value::Gc {
+    let own = if func.is_async { i.extra_protos.get("%AsyncFunction.prototype%") } else { None };
+    own.unwrap_or(&i.function_proto)
+}
+
+/// What the functions of `code`, which has `ir`, are made after, if anything yet, and whether calls enter
+/// it as it is.
+#[inline]
+fn mould_of<'a>(i: &Interp, ir: &'a IrFunction, code: &Proto<JsLang>) -> Option<(&'a Mould, bool)> {
+    let m = ir.mould.get().filter(|_| has_mould(i, &ir.func))?;
+    Some((m, m.direct && enters_directly(code)))
+}
+
+/// Whether native code can make the functions of `code` itself, and whether calls enter it as it is then.
+#[cfg(feature = "jit")]
+pub(crate) fn is_placed(i: &Interp, code: &Proto<JsLang>) -> Option<bool> {
+    let ir = code.data.ir.as_ref().filter(|_| code.has_closures())?;
+    mould_of(i, ir, code).map(|m| m.1)
+}
+
+/// What such functions are like.
+#[cfg(feature = "jit")]
+pub(crate) fn like_functions(i: &Interp, code: &Rc<Proto<JsLang>>) -> Option<crate::value::Specimen> {
+    let direct = is_placed(i, code)?;
+    let ir = code.data.ir.as_ref()?;
+    let (m, proto) = (ir.mould.get()?, function_proto(i, &ir.func));
+    crate::value::Specimen::of_function(proto, &m.props, (m.plain, m.builds), (&ir.func, &i.global_env), code, code.nupvals.into(), direct)
 }
 
 /// [`function_object`] of closure `c` for a kind of function that no mould is for, or that has none yet.
 #[cold]
 #[inline(never)]
-fn first_function(i: &mut Interp, c: Closure<JsLang>, env: Env, usual: bool) -> Value {
+fn first_function(i: &mut Interp, c: Closure<JsLang>, env: Env) -> Value {
     let Some(ir) = c.proto.data.ir.as_ref() else { unreachable!("a closure of code that Lumen IR wrote") };
     let func = ir.func.clone();
+    // The properties of a sloppy one have functions of the realm in them, which is still to get those at
+    // first. A mould may outlive it, but not what those functions refer to (`reflect::release_getters`).
+    let usual = has_mould(i, &func) && (!super::reflect::is_legacy(&func) || super::reflect::own_props_ready(i));
     let name = c.proto.name.clone();
     let v = if name.is_empty() {
         i.make_function(func, env)

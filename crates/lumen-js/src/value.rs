@@ -805,16 +805,19 @@ pub struct Object {
     pub(crate) props: Props,
 }
 
-/// What native code writes to make an object like the one kept here, but for its values.
+/// What native code writes to make an object like the one kept here, but for its values and what else it
+/// is given for it.
 #[cfg(feature = "jit")]
 pub(crate) struct Specimen {
     /// The words of the box up to its values.
     pub(crate) head: Vec<BoxWord>,
-    /// How many of them are the box and the object, without its slots.
-    pub(crate) object: usize,
+    /// How many of those code is given.
+    pub(crate) given: usize,
     pub(crate) slots: lumen_vm::heap::SlotSource,
     /// The object keeps its shape and its prototype.
     pub(crate) made: Gc,
+    /// Where the counts are of what else each such object keeps, which `made` keeps too or the code.
+    pub(crate) counts: Vec<usize>,
 }
 
 #[cfg(feature = "jit")]
@@ -824,25 +827,39 @@ pub(crate) enum BoxWord {
     Same(u64),
     /// The address of what is so many bytes into the box.
     Within(usize),
+    /// The one of this number of those that code is given.
+    Given(usize),
+}
+
+/// The word that an `Rc` is.
+#[cfg(all(feature = "jit", feature = "compiler"))]
+fn rc_word<T>(rc: &Rc<T>) -> usize {
+    // SAFETY: an `Rc` of a sized value is one pointer.
+    unsafe { std::mem::transmute_copy(rc) }
 }
 
 #[cfg(feature = "jit")]
 impl Specimen {
+    /// Where the callable of an object is in its box.
+    const CALL: usize = GC_VALUE_OFFSET + std::mem::offset_of!(Object, call);
+
     /// The objects of `make`, whose values start `head` bytes into their boxes; `None` when two of them
     /// differ in anything else.
     fn of(make: impl Fn() -> Gc, head: usize) -> Option<Specimen> {
         let (a, b) = (make(), make());
-        if [&a, &b].iter().any(|o| !matches!(o.borrow().call, Callable::None)) {
-            return None;
-        }
-        const CALL: usize = GC_VALUE_OFFSET + std::mem::offset_of!(Object, call);
-        const _: () = assert!(CALL % 8 == 0 && std::mem::size_of::<Callable>() % 8 == 0);
+        const _: () = assert!(Specimen::CALL % 8 == 0 && std::mem::size_of::<Callable>() == 16);
         let words = |o: &Gc| {
             let at = Gc::as_ptr(o).cast::<u64>();
             // SAFETY: the box is that long.
             let mut words = (0..head / 8).map(|k| unsafe { at.add(k).read_volatile() }).collect::<Vec<_>>();
-            // `Callable::None` is a byte that is 0. Behind it is what the slot held before.
-            words[CALL / 8..][..std::mem::size_of::<Callable>() / 8].fill(0);
+            // Behind the byte of a `Callable`, and what `Callable::None` has for a word, is what the slot held
+            // before.
+            let mut kind = words[Self::CALL / 8].to_ne_bytes();
+            kind[1..].fill(0);
+            words[Self::CALL / 8] = u64::from_ne_bytes(kind);
+            if matches!(o.borrow().call, Callable::None) {
+                words[Self::CALL / 8 + 1] = 0;
+            }
             words
         };
         let from = |o: &Gc, w: u64| (w as usize).wrapping_sub(Gc::as_ptr(o) as usize);
@@ -852,8 +869,72 @@ impl Specimen {
             _ => None,
         });
         let head = head.collect::<Option<Vec<_>>>()?;
-        Some(Specimen { head, object: heap::INLINE_OFF / 8, slots: Gc::slot_source(&a), made: a })
+        Some(Specimen { head, given: 0, slots: Gc::slot_source(&a), made: a, counts: Vec::new() })
     }
+
+    /// Cells ([`Object::new_cell`]). Given is the word of the value.
+    #[cfg(feature = "compiler")]
+    pub(crate) fn of_cell() -> Option<Specimen> {
+        let mut like = Self::of(|| Object::new_cell(Value::Undefined), heap::INLINE_OFF)?;
+        like.head[(Self::CALL + Callable::HELD_AT) / 8] = BoxWord::Given(0);
+        like.given = 1;
+        Some(like)
+    }
+
+    /// The functions that [`Object::new_closure`] makes of all this, that captured `n` values. Given are the
+    /// word of the environment and the two of each value. `func` and `code` are kept by the code that makes
+    /// them.
+    #[cfg(feature = "compiler")]
+    pub(crate) fn of_function(
+        proto: &Gc,
+        props: &Props,
+        kind: (bool, bool),
+        (func, env): (&Rc<Function>, &Env),
+        code: &Rc<lumen_vm::bytecode::Proto<crate::bytecode::JsLang>>,
+        n: usize,
+        direct: bool,
+    ) -> Option<Specimen> {
+        use lumen_vm::bytecode::{Captures, Closure};
+        use std::mem::{offset_of, size_of};
+        type Body = Closure<crate::bytecode::JsLang>;
+        type Captured = Captures<Value>;
+        const BODY: usize = heap::FUNCTION_OFF + offset_of!(UserCallable, body);
+        const CAPTURED: usize = BODY + offset_of!(Body, upvals);
+        const _: () = assert!(size_of::<Option<Body>>() == size_of::<Body>() && size_of::<Value>() == 16);
+        const _: () = assert!(CAPTURED % 8 == 0 && Captured::AT % 8 == 0 && Captured::LEN % 8 == 0);
+        if n > heap::CAPTURED_MAX {
+            return None;
+        }
+        let class = heap::SlotClass::function_for(n);
+        // They have no body: that would count as a closure of `code`.
+        let make = || {
+            // SAFETY: the box has room for it.
+            let user = |at: *mut UserCallable| unsafe { at.write(UserCallable::new(func.clone(), env.clone())) };
+            Object::function_box(proto.clone(), props.clone(), kind, class, user)
+        };
+        let mut like = Self::of(make, heap::FUNCTION_OFF)?;
+        like.head.resize((heap::CAPTURED_OFF + n * size_of::<Value>()) / 8, BoxWord::Same(0));
+        let mut put = |at: usize, word| like.head[at / 8] = word;
+        put(heap::FUNCTION_OFF + offset_of!(UserCallable, func), BoxWord::Same(rc_word(func) as u64));
+        put(heap::FUNCTION_OFF + offset_of!(UserCallable, env), BoxWord::Given(0));
+        if direct {
+            put(heap::FUNCTION_OFF + offset_of!(UserCallable, direct), BoxWord::Within(BODY));
+        }
+        put(BODY + offset_of!(Body, proto), BoxWord::Same(rc_word(code) as u64));
+        put(CAPTURED + Captured::AT, BoxWord::Within(heap::CAPTURED_OFF));
+        put(CAPTURED + Captured::LEN, BoxWord::Same(n as u64));
+        (0..2 * n).for_each(|k| put(heap::CAPTURED_OFF + 8 * k, BoxWord::Given(1 + k)));
+        like.given = 1 + 2 * n;
+        let strong = lumen_vm::bytecode::jit::rc_strong()?;
+        like.counts = vec![rc_word(func) + strong, rc_word(code) + strong, std::ptr::from_ref(props.entries.shared_count()?) as usize];
+        Some(like)
+    }
+
+    /// Where what a function is of ends in its box and its closure starts.
+    #[cfg(feature = "compiler")]
+    pub(crate) const CLOSURE_AT: usize = heap::FUNCTION_OFF + std::mem::offset_of!(UserCallable, body);
+    /// Where a list has its first element in its box, if it has it there.
+    pub(crate) const ELEMENTS_AT: usize = heap::ARRAY_ELEMENTS;
 
     /// Objects of `template`. The values are in its slots.
     pub(crate) fn of_record(proto: &Gc, template: &Props) -> Option<Specimen> {

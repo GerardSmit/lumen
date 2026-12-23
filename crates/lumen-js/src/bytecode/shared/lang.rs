@@ -1245,7 +1245,7 @@ impl Lang for JsLang {
 
     #[cfg(feature = "jit")]
     fn jit_still(&self, look: &Self::JitLook, p: &lumen_vm::bytecode::Proto<Self>) -> bool {
-        look.still(p)
+        look.still(&self.0, p)
     }
 
     #[cfg(feature = "jit")]
@@ -1278,6 +1278,14 @@ impl Lang for JsLang {
             look.look_key(insn.k(), || field_key(&mut self.0, p, insn.k()));
         }
         match insn.op() {
+            Some(lumen_vm::bytecode::Op::NewCell) => {
+                look.look_cells();
+                return None;
+            }
+            Some(lumen_vm::bytecode::Op::NewClosure) => {
+                look.look_functions(&self.0, p, insn.du());
+                return None;
+            }
             Some(lumen_vm::bytecode::Op::GetField) => {}
             Some(lumen_vm::bytecode::Op::GetUpvalCell) => return look.look_cell(object?).map(lumen_vm::bytecode::jit::Known::Word),
             Some(lumen_vm::bytecode::Op::SetUpvalCell) => {
@@ -1369,6 +1377,13 @@ impl Lang for JsLang {
     const JIT_FUNCTION: Option<lumen_vm::bytecode::jit::FunctionSpec> = Some(lumen_vm::bytecode::jit::FunctionSpec {
         closure: super::emit::layout::function_closure,
         scope: super::emit::layout::function_scope,
+    });
+
+    #[cfg(feature = "jit")]
+    const JIT_MAKE: Option<lumen_vm::bytecode::jit::MakeSpec> = Some(lumen_vm::bytecode::jit::MakeSpec {
+        cell: super::emit::layout::place_cell,
+        function: super::emit::layout::place_function,
+        writes: super::emit::layout::MAKE_WRITES,
     });
 
     const YIELD_ANYWHERE: bool = false;
@@ -2273,7 +2288,7 @@ pub(super) fn entries_layout() -> (i32, i32, u8) {
 }
 
 #[cfg(feature = "jit")]
-fn cell_offset() -> i32 {
+pub(super) fn cell_offset() -> i32 {
     cell_layout().0
 }
 

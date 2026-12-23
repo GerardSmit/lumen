@@ -100,6 +100,19 @@ pub(super) fn rc_value<A>() -> i32 {
     (Rc::as_ptr(&rc) as usize - word) as i32
 }
 
+/// From the word of an `Rc` to its strong count, which every one has there; `None` if that is not found.
+pub(super) fn rc_strong() -> Option<usize> {
+    let rc = Rc::new(0usize);
+    // SAFETY: an `Rc` of a sized value is one pointer, to words that go up to its value and beyond.
+    let word: usize = unsafe { std::mem::transmute_copy(&rc) };
+    let count = |at: usize| unsafe { ((word + at) as *const usize).read_volatile() };
+    let more = (rc.clone(), rc.clone());
+    let mut at = (0..Rc::as_ptr(&rc) as usize - word).step_by(size_of::<usize>()).filter(|&at| count(at) == 3);
+    let found = at.next().filter(|_| at.next().is_none())?;
+    drop(more);
+    (count(found) == 1).then_some(found)
+}
+
 pub(super) fn layout<L: Lang>() -> Layout {
     let i = |x: usize| x as i32;
     let th_frames = offset_of!(Thread<L>, frames);

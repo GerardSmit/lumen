@@ -451,7 +451,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// thread asks for it, or after many turns. `turns` is how many are left when the function counts
     /// none; what is left of them after this one.
     fn turn_poll(&mut self, at: &State, turns: Option<V>) -> Option<V> {
-        let bits = self.fb.load(MemKind::I32, self.th, self.lay.t_attention);
+        let bits = self.attention();
         let zero = self.i32c(0);
         let mut due = self.fb.icmp(IntCC::Ne, bits, zero);
         let left = turns.or_else(|| self.budget.map(|b| self.fb.use_var(b)));

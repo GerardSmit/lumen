@@ -59,6 +59,8 @@ pub(super) const TAB: AliasClass = AliasClass(28);
 pub(super) const PROOF: AliasClass = AliasClass(30);
 /// What making an object of values writes besides the memory it takes: their counts.
 pub(crate) const RECORD_WRITES: &[AliasClass] = &[RC];
+/// What making a function writes: the first one of its kind may make an object a prototype.
+pub(crate) const MAKE_WRITES: &[AliasClass] = &[RC, lumen_vm::bytecode::jit::STEADY_CLASS];
 /// What joining texts writes: a text joined before may move to one place.
 pub(crate) const TEXT_WRITES: &[AliasClass] = &[STR, RC];
 /// What adding an element to an array writes.
@@ -132,6 +134,15 @@ pub(super) fn own_scope() -> MemFlags {
 /// The parts of environments a name's lookup went by.
 pub(super) fn scope() -> MemFlags {
     MemFlags::new(SCOPE).stable()
+}
+
+pub(super) fn cell() -> MemFlags {
+    MemFlags::new(CELL).stable()
+}
+
+/// What a closure keeps.
+pub(super) fn closure() -> MemFlags {
+    MemFlags::new(lumen_vm::bytecode::jit::CLOSURE_CLASS).stable()
 }
 
 pub(super) fn rc() -> MemFlags {

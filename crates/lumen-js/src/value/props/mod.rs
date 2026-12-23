@@ -218,22 +218,6 @@ pub(crate) fn jit_props_layout() -> Option<PropsLayout> {
     if shape_len_slot > 4096 {
         return None;
     }
-    // The strong count: the one word before the value that follows a clone.
-    let shape_strong = {
-        let read = |o: usize| unsafe { ((word + o) as *const usize).read() };
-        let value = Rc::as_ptr(rc) as usize - word;
-        let n = Rc::strong_count(rc);
-        let extra = rc.clone();
-        let c: Vec<usize> = (0..value)
-            .step_by(std::mem::size_of::<usize>())
-            .filter(|&o| read(o) == n + 1)
-            .collect();
-        drop(extra);
-        match c[..] {
-            [o] if read(o) == n => o,
-            _ => return None,
-        }
-    };
     Some(PropsLayout {
         entries_ptr: offset_of!(Props, entries) + lumen_vm::table::entry_vec::ENTRY_VEC_PTR,
         entries_len: offset_of!(Props, entries) + lumen_vm::table::entry_vec::ENTRY_VEC_LEN,
@@ -241,7 +225,7 @@ pub(crate) fn jit_props_layout() -> Option<PropsLayout> {
         shape: offset_of!(Props, shape),
         shape_rc: offset_of!(Props, shape_rc),
         shape_len_slot,
-        shape_strong,
+        shape_strong: lumen_vm::bytecode::jit::rc_strong()?,
         proto_flag: offset_of!(Props, proto_flag),
         elems: offset_of!(Props, elems),
         elems_tag: lumen_vm::table::DENSE_BOXED,

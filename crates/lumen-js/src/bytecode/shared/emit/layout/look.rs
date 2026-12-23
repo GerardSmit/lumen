@@ -8,7 +8,7 @@ use lumen_vm::bytecode::jit::{CopiedFrom, Given, Known, Pin};
 use lumen_vm::bytecode::{Insn, Op};
 
 use super::instances::Family;
-use super::{object_of, telling, word_of, JsProto, Placed};
+use super::{in_cell, in_function, in_list, in_object, object_of, telling, word_of, JsProto, Placed};
 use crate::bytecode::shared::emit::records::grown_room;
 use crate::bytecode::shared::emit::{TAG_NUM, TAG_STR};
 use crate::bytecode::shared::lang::{field_text, JsLang};
@@ -46,6 +46,9 @@ pub struct Look {
     /// grew to that.
     pub(super) records: Vec<(usize, Option<Arc<Placed>>)>,
     pub(super) lists: Vec<((usize, bool), Option<Arc<Placed>>)>,
+    /// How to place cells, once that was looked at.
+    pub(super) cell: Option<Option<Arc<Placed>>>,
+    pub(super) functions: Vec<Made>,
     /// The objects of the constructors that are called.
     pub(super) families: Vec<Arc<Family>>,
     /// Those that have the prototype of literals.
@@ -57,6 +60,15 @@ pub struct Look {
     pub(super) reads: Vec<(u64, usize, bool)>,
     /// Those that objects of a prototype were given, by the address of that.
     pub(super) stores: Vec<(usize, u64, usize)>,
+}
+
+/// The functions of a prototype that one of its instructions makes.
+pub(super) struct Made {
+    /// Which of its functions.
+    pub child: usize,
+    /// What [`crate::bytecode::shared::is_placed`] told of it.
+    how: Option<bool>,
+    pub placed: Option<Arc<Placed>>,
 }
 
 /// A name whose cache held (see [`crate::bytecode::NameProof`]).
@@ -87,9 +99,25 @@ impl Look {
         unsafe { &*look.cast() }
     }
 
-    /// Whether the names of `p`, in which this was found, are what they were.
-    pub(crate) fn still(&self, p: &JsProto) -> bool {
+    /// Whether the names of `p`, in which this was found, and the functions that it makes are what they were.
+    pub(crate) fn still(&self, i: &Interp, p: &JsProto) -> bool {
         self.caches.iter().all(|(c, state)| p.data.chunk().name_state(*c) == *state)
+            && self.functions.iter().all(|f| crate::bytecode::shared::is_placed(i, &p.protos[f.child]) == f.how)
+    }
+
+    /// Look at how cells are placed.
+    pub(crate) fn look_cells(&mut self) {
+        self.cell.get_or_insert_with(|| Placed::new(Specimen::of_cell()?, in_cell));
+    }
+
+    /// Look at how the functions `child` of `p` are placed.
+    pub(crate) fn look_functions(&mut self, i: &Interp, p: &JsProto, child: usize) {
+        if self.functions.iter().any(|f| f.child == child) {
+            return;
+        }
+        let (code, how) = (&p.protos[child], crate::bytecode::shared::is_placed(i, &p.protos[child]));
+        let like = crate::bytecode::shared::like_functions(i, code);
+        self.functions.push(Made { child, how, placed: like.and_then(|like| Placed::new(like, in_function)) });
     }
 
     /// Look at the object that the instruction `insn` of `p` makes, if it makes one that can be placed.
@@ -103,7 +131,7 @@ impl Look {
                     let props = i.plain_template(&t.props, &t.keys);
                     let all = props.named_len() == t.keys.len();
                     let like = if all { Specimen::of_record(&i.object_proto, props) } else { None };
-                    self.records.push((at, like.and_then(Placed::new)));
+                    self.records.push((at, like.and_then(|like| Placed::new(like, in_object))));
                 }
             }
             code::NEW_COPY | code::COPY_FIELDS => self.look_copied(i, p, insn.aux as usize),
@@ -119,7 +147,8 @@ impl Look {
         let mut look = |len: usize, grown: bool| {
             if self.lists.iter().all(|l| l.0 != (len, grown)) {
                 let room = if grown { grown_room(len) } else { 0 };
-                self.lists.push(((len, grown), Specimen::of_list(&i.array_proto, len, room).and_then(Placed::new)));
+                let like = Specimen::of_list(&i.array_proto, len, room);
+                self.lists.push(((len, grown), like.and_then(|like| Placed::new(like, in_list))));
             }
         };
         look(len, false);

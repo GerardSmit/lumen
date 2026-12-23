@@ -997,6 +997,10 @@ pub fn steady_guard(fb: &mut lumen_codegen::FunctionBuilder<'_>, at: lumen_codeg
     fb.guard(same, miss);
 }
 
+/// The pointer of a closure to its captured values. Neither it nor they change while the closure
+/// lives.
+pub const CLOSURE_CLASS: lumen_codegen::ir::AliasClass = lumen_codegen::ir::AliasClass(11);
+
 /// The flags of [`Steady`] values. What may change something that is taken for given writes them.
 pub const STEADY_CLASS: lumen_codegen::ir::AliasClass = lumen_codegen::ir::AliasClass(29);
 
@@ -1277,6 +1281,12 @@ pub fn rc_value<A>() -> i64 {
     layout::rc_value::<A>().into()
 }
 
+/// How far the strong count of an `Rc` is behind the address that this is.
+pub fn rc_strong() -> Option<usize> {
+    static AT: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+    *AT.get_or_init(layout::rc_strong)
+}
+
 /// How native code gets from a function value to what a call of it takes ([`Lang::JIT_FUNCTION`]).
 /// [`Lang::new_closure`] makes the functions of such a language, while [`Lang::jit_unseen`] tells it of
 /// the one that runs.
@@ -1287,6 +1297,34 @@ pub struct FunctionSpec {
     pub closure: for<'f> fn(&mut lumen_codegen::FunctionBuilder<'f>, lumen_codegen::Value, Option<lumen_codegen::Block>) -> Option<lumen_codegen::Value>,
     /// `(fb, handle)`: the first of the words that [`Lang::jit_bind`] gives for it.
     pub scope: for<'f> fn(&mut lumen_codegen::FunctionBuilder<'f>, lumen_codegen::Value) -> lumen_codegen::Value,
+}
+
+/// How native code makes cells and functions itself ([`Lang::JIT_MAKE`]).
+#[derive(Clone, Copy)]
+pub struct MakeSpec {
+    /// `(fb, view, pins, word, miss)`: the handle of a new cell that holds the value of `word` (encoding
+    /// [`CellSpec::packed`]) and takes over its reference. To `miss`, nothing being done, when
+    /// [`Lang::new_cell`] has to make it. `None` when that always does.
+    pub cell: for<'f> fn(
+        &mut lumen_codegen::FunctionBuilder<'f>, *const u8, &mut Vec<Rc<dyn std::any::Any>>, lumen_codegen::Value, lumen_codegen::Block,
+    ) -> Option<lumen_codegen::Value>,
+    /// The same for a function, which [`Lang::new_closure_by`] makes otherwise.
+    pub function: for<'f> fn(
+        &mut lumen_codegen::FunctionBuilder<'f>, *const u8, &mut Vec<Rc<dyn std::any::Any>>, NewFn<'_>, lumen_codegen::Block,
+    ) -> Option<lumen_codegen::Value>,
+    /// What those of [`Lang`] write that native code may have read before.
+    pub writes: &'static [lumen_codegen::ir::AliasClass],
+}
+
+/// A function that native code makes.
+pub struct NewFn<'a> {
+    /// The prototype whose instruction makes it, by its address, and which of its functions.
+    pub of: usize,
+    pub child: usize,
+    /// The handle of the function that makes it, a value of the tag that functions have.
+    pub maker: lumen_codegen::Value,
+    /// The values that it captures, each as the two words that it is of.
+    pub captured: &'a [[lumen_codegen::Value; 2]],
 }
 
 /// What tells of a value which fields it has and what it inherits: a number that is the same for all values

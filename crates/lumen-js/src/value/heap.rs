@@ -61,9 +61,9 @@ const DENSE_OFF: usize = round_up(
 pub(super) const ARRAY_ELEMENTS: usize = DENSE_OFF + std::mem::size_of::<DenseBuffers>();
 
 /// Offset of what a function is of in the box of its object.
-const FUNCTION_OFF: usize = round_up(std::mem::size_of::<GcBox>(), std::mem::align_of::<UserCallable>());
+pub(super) const FUNCTION_OFF: usize = round_up(std::mem::size_of::<GcBox>(), std::mem::align_of::<UserCallable>());
 /// Offset of the values that a function captured, if its box has them.
-const CAPTURED_OFF: usize = round_up(FUNCTION_OFF + std::mem::size_of::<UserCallable>(), std::mem::align_of::<Value>());
+pub(super) const CAPTURED_OFF: usize = round_up(FUNCTION_OFF + std::mem::size_of::<UserCallable>(), std::mem::align_of::<Value>());
 /// The most values that a function captured and has in its box.
 #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
 pub(super) const CAPTURED_MAX: usize = (SlotClass::Inline32.size() - CAPTURED_OFF) / std::mem::size_of::<Value>();

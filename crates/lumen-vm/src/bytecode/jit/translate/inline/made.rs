@@ -5,7 +5,7 @@ use super::*;
 use crate::bytecode::insn::{a_of, b_of};
 use crate::bytecode::jit::frozen::StandIn;
 use crate::bytecode::jit::steps::{h_fill_cell, h_make_cell, h_make_fn, FnSite, HFillCell, HMakeCell, HMakeFn};
-use crate::bytecode::jit::{GlobalPlace, SlotLayout, WordFn, WordGives, MOST_VALUES};
+use crate::bytecode::jit::{GlobalPlace, NewFn, SlotLayout, WordFn, WordGives, MOST_VALUES};
 use crate::bytecode::{Insn, CAPTURE_REG};
 use std::sync::Arc;
 
@@ -36,6 +36,11 @@ unsafe extern "C" fn make<L: Lang>(lang: *mut u8, m: *const Making) -> u64 {
 }
 
 pub(super) use crate::bytecode::jit::ROOM_CLASS;
+
+/// What a call that makes something does, which writes `writes` besides the memory that it takes.
+fn made_by(writes: &[AliasClass]) -> CallEffects {
+    CallEffects::writes(writes.iter().fold(AliasSet::NONE, |set, &class| set.with(class)))
+}
 
 /// The most references that a stretch takes over on one way.
 const MOST_TAKEN: usize = 8;
@@ -743,10 +748,124 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         while let Some((c, cell)) = empty.pop() {
             let Slot::Val(held) = std::mem::replace(s.cells.get_mut(c)?, Slot::Unknown) else { return None };
             let held = self.exists(s, held, words, lent, way, &mut empty)?;
-            let f = self.helper(h_fill_cell::<L> as HFillCell as usize, &[Type::I64, Type::I64], None);
-            self.fb.call_fn(f, &[cell, held]);
+            self.fill_cell(cell, held, words)?;
         }
         Some(w)
+    }
+
+    /// The handle that `place` gives for something new, or that `make` does for one that `place` left, with
+    /// nothing done, to the block it was given.
+    fn placed_or(&mut self, place: impl FnOnce(&mut Self, *const u8, Block) -> Option<V>, make: impl FnOnce(&mut Self) -> V) -> V {
+        let made = self.fb.create_block();
+        let handle = self.fb.append_block_param(made, Type::I64);
+        if let Some(host) = self.host.filter(|_| !self.aot) {
+            let miss = self.fb.create_block();
+            match place(self, std::ptr::from_ref(host).cast(), miss) {
+                Some(at) => {
+                    self.fb.jump(made, &[at]);
+                    self.fb.switch_to_block(miss);
+                    self.fb.mark_cold();
+                }
+                None => {
+                    self.fb.jump(miss, &[]);
+                    self.fb.switch_to_block(miss);
+                }
+            }
+        }
+        let called = make(self);
+        self.fb.jump(made, &[called]);
+        self.fb.switch_to_block(made);
+        handle
+    }
+
+    /// The word of the new value with the tag `tag` that [`Tr::placed_or`] gives; `make` gives its word.
+    fn placed_word(
+        &mut self, tag: u8, words: PackFns, place: impl FnOnce(&mut Self, *const u8, Block) -> Option<V>, make: impl FnOnce(&mut Self) -> V,
+    ) -> Option<V> {
+        let &bits = words.layout.by_tag.get(tag as usize)?;
+        let mask = self.i64c(words.layout.payload_mask as i64);
+        let handle = self.placed_or(place, |tr| {
+            let w = make(tr);
+            tr.fb.binary(BinaryOp::Band, w, mask)
+        });
+        let bits = self.i64c(bits as i64);
+        let w = self.fb.binary(BinaryOp::Bor, handle, bits);
+        self.fb.learn(w, tag.into());
+        Some(w)
+    }
+
+    /// The word of a new cell that holds the value of `held`, which stays the code's as well.
+    fn cell_word(&mut self, held: V, words: PackFns) -> Option<V> {
+        let tag = self.spec.cell?.tag;
+        let f = self.helper(h_make_cell::<L> as HMakeCell<L> as usize, &[PTR, Type::I64], Some(Type::I64));
+        let Some(spec) = L::JIT_MAKE else {
+            let w = self.fb.call_fn(f, &[self.lang, held])[0];
+            self.fb.learn(w, tag.into());
+            return Some(w);
+        };
+        let place = |tr: &mut Self, view, miss| {
+            let (counted, handle) = tr.handle_in(words, held, miss)?;
+            let at = (spec.cell)(&mut tr.fb, view, &mut tr.pins, held, miss)?;
+            tr.retain(counted, handle);
+            Some(at)
+        };
+        self.placed_word(tag, words, place, |tr| tr.fb.call_fn_with(f, &[tr.lang, held], made_by(spec.writes))[0])
+    }
+
+    /// Have the cell `cell`, which [`Tr::cell_word`] gave with nil in it, hold the value of `held`, which stays
+    /// the code's as well.
+    fn fill_cell(&mut self, cell: V, held: V, words: PackFns) -> Option<()> {
+        let spec = self.spec.cell?;
+        if L::JIT_MAKE.is_some() && spec.packed.is_some_and(|own| own.layout == words.layout) {
+            if let Some((counted, handle)) = self.counted_word(words.layout, held) {
+                self.retain(counted, handle);
+                let at = self.value_handle(Iv::Word(cell, words))?;
+                let at = self.i64_to_ptr(at);
+                self.fb.store_with(MemKind::I64, at, held, (spec.offset)(), MemFlags::new(spec.class));
+                return Some(());
+            }
+        }
+        let f = self.helper(h_fill_cell::<L> as HFillCell as usize, &[Type::I64, Type::I64], None);
+        self.fb.call_fn(f, &[cell, held]);
+        Some(())
+    }
+
+    /// The word of a new function, of child `child` of the prototype at `of`. `given`: the words of the one
+    /// that makes it and of what it captures, which stay the code's as well.
+    fn fn_word(&mut self, of: *const u8, child: usize, given: &[V], words: PackFns) -> Option<V> {
+        let tag = self.spec.call?.tag;
+        let make = |tr: &mut Self, effects: CallEffects| {
+            let site = Rc::new(FnSite { of, child, captures: given.len() - 1 });
+            let (at, given) = (tr.ptrc(Rc::as_ptr(&site) as i64), tr.leave_given(given, 0));
+            tr.pins.push(site);
+            let made = tr.helper(h_make_fn::<L> as HMakeFn<L> as usize, &[PTR, PTR, PTR], Some(Type::I64));
+            tr.fb.call_fn_with(made, &[tr.lang, at, given], effects)[0]
+        };
+        let Some(spec) = L::JIT_MAKE else {
+            let w = make(self, CallEffects::CLOBBERS_ALL);
+            self.fb.learn(w, tag.into());
+            return Some(w);
+        };
+        let place = |tr: &mut Self, view, miss| {
+            let (maker, values) = (Iv::Word(given[0], words), &given[1..]);
+            tr.guard_epoch(miss);
+            let is = tr.iv_tag_is(maker, tag)?;
+            tr.guard_or(is, miss);
+            let maker = tr.value_handle(maker)?;
+            let (mut captured, mut held) = (Vec::with_capacity(values.len()), Vec::with_capacity(values.len()));
+            for &w in values {
+                let (first, payload, _) = tr.unpack(words.layout, w, miss)?;
+                captured.push([first, payload]);
+                held.push(tr.handle_in(words, w, miss)?);
+            }
+            let new = NewFn { of: of as usize, child, maker, captured: &captured };
+            let at = (spec.function)(&mut tr.fb, view, &mut tr.pins, new, miss)?;
+            for (counted, handle) in held {
+                tr.retain(counted, handle);
+            }
+            Some(at)
+        };
+        self.placed_word(tag, words, place, |tr| make(tr, made_by(spec.writes)))
     }
 
     /// [`Tr::exist`], but for the cells `empty`, which are still to get what they hold: that may be made of
@@ -770,9 +889,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 let Slot::Val(held) = *s.cells.get(c)? else { return None };
                 let held = s.now(held)?;
                 let first = if held.unmade() { self.nil_word(Iv::Nil, words)? } else { lent.word(held).or(held.word())? };
-                let f = self.helper(h_make_cell::<L> as HMakeCell<L> as usize, &[PTR, Type::I64], Some(Type::I64));
-                let w = self.fb.call_fn(f, &[self.lang, first])[0];
-                self.fb.learn(w, self.spec.cell?.tag.into());
+                let w = self.cell_word(first, words)?;
                 if held.unmade() {
                     empty.push((c, w));
                 } else {
@@ -792,12 +909,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 for v in upvals {
                     given.push(self.exists(s, v, words, lent, way, empty)?);
                 }
-                let site = Rc::new(FnSite { of: q, child, captures: given.len() - 1 });
-                let (at, given) = (self.ptrc(Rc::as_ptr(&site) as i64), self.leave_given(&given, 0));
-                self.pins.push(site);
-                let made = self.helper(h_make_fn::<L> as HMakeFn<L> as usize, &[PTR, PTR, PTR], Some(Type::I64));
-                let w = self.fb.call_fn(made, &[self.lang, at, given])[0];
-                self.fb.learn(w, self.spec.call?.tag.into());
+                let w = self.fn_word(q, child, &given, words)?;
                 s.made.push((v, Some(Iv::Word(w, words))));
                 w
             }
@@ -891,40 +1003,28 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             });
         }
         let &tag = words.layout.by_tag.get(of.tag() as usize)?;
-        let writes = of.writes().iter().fold(AliasSet::NONE, |set, &class| set.with(class));
-        let made = self.fb.create_block();
-        let handle = self.fb.append_block_param(made, Type::I64);
-        if let Some(host) = self.host.filter(|_| !self.aot) {
-            let miss = self.fb.create_block();
+        let place = |tr: &mut Self, view, miss| {
             let mut held = Vec::new();
             for (_, &w) in given.iter().enumerate().filter(|&(k, _)| moved >> k & 1 == 0 && counted[k]) {
-                held.push(self.handle_in(words, w, miss)?);
+                held.push(tr.handle_in(words, w, miss)?);
             }
-            let placed = of.place(&mut self.fb, std::ptr::from_ref(host).cast(), &mut self.pins, &given, miss);
-            if let Some(at) = placed {
-                for (counted, payload) in held {
-                    self.retain(counted, payload);
-                }
-                self.fb.jump(made, &[at]);
-            } else {
-                self.fb.jump(miss, &[]);
+            let at = of.place(&mut tr.fb, view, &mut tr.pins, &given, miss)?;
+            for (counted, payload) in held {
+                tr.retain(counted, payload);
             }
-            self.fb.switch_to_block(miss);
-            if placed.is_some() {
-                self.fb.mark_cold();
+            Some(at)
+        };
+        let handle = self.placed_or(place, |tr| {
+            let m = Rc::new(Making { of: of.clone(), words, fields: given.iter().map(|_| Cell::new(0)).collect(), moved, inner });
+            let to = tr.ptrc(m.fields.as_ptr() as i64);
+            for (k, &w) in given.iter().enumerate() {
+                tr.fb.store(MemKind::I64, to, w, 8 * k as i32);
             }
-        }
-        let m = Rc::new(Making { of, words, fields: given.iter().map(|_| Cell::new(0)).collect(), moved, inner });
-        let to = self.ptrc(m.fields.as_ptr() as i64);
-        for (k, &w) in given.iter().enumerate() {
-            self.fb.store(MemKind::I64, to, w, 8 * k as i32);
-        }
-        let at = self.ptrc(Rc::as_ptr(&m) as i64);
-        self.pins.push(m);
-        let h = self.helper(self::make::<L> as *const () as usize, &[PTR, PTR], Some(Type::I64));
-        let called = self.fb.call_fn_with(h, &[self.lang, at], CallEffects::writes(writes))[0];
-        self.fb.jump(made, &[called]);
-        self.fb.switch_to_block(made);
+            let at = tr.ptrc(Rc::as_ptr(&m) as i64);
+            tr.pins.push(m);
+            let h = tr.helper(self::make::<L> as *const () as usize, &[PTR, PTR], Some(Type::I64));
+            tr.fb.call_fn_with(h, &[tr.lang, at], made_by(of.writes()))[0]
+        });
         let tag = self.i64c(tag as i64);
         let w = self.fb.binary(BinaryOp::Bor, handle, tag);
         self.fb.learn(w, self.stretch.records[r].tag().into());

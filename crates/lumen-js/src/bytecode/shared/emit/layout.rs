@@ -83,6 +83,7 @@ pub(crate) const CELLS: lumen_codegen::ir::AliasClass = super::mem::CELL;
 pub(crate) const HEADERS: lumen_codegen::ir::AliasClass = super::mem::OBJ;
 /// What making or refilling a record writes.
 pub(crate) const RECORD_WRITES: &[lumen_codegen::ir::AliasClass] = super::mem::RECORD_WRITES;
+pub(crate) const MAKE_WRITES: &[lumen_codegen::ir::AliasClass] = super::mem::MAKE_WRITES;
 
 /// `JoinSpec::short`.
 pub(crate) fn guard_short(fb: &mut FunctionBuilder, text: IrValue, miss: Block) {
@@ -1716,9 +1717,41 @@ pub(crate) fn prop_create(
 #[cfg(feature = "jit")]
 struct Placed {
     like: crate::value::Specimen,
+    /// Its prototype and the handle of its shape, zero for none.
     proto: usize,
-    /// The handle of its shape, zero for none.
     shape: u64,
+    memory: Memory,
+}
+
+/// Which memory the word is that is so many bytes into a box, behind its counts.
+#[cfg(feature = "jit")]
+type Memory = fn(usize) -> lumen_codegen::MemFlags;
+
+#[cfg(feature = "jit")]
+fn in_object(at: usize) -> lumen_codegen::MemFlags {
+    if at < crate::value::GC_SLOTS_OFFSET { super::mem::obj() } else { super::mem::val() }
+}
+
+#[cfg(feature = "jit")]
+fn in_list(at: usize) -> lumen_codegen::MemFlags {
+    /// The entry of the length and what is noted of that.
+    const LEN: usize = crate::value::GC_SLOTS_OFFSET;
+    match at {
+        LEN => super::mem::len(),
+        crate::value::Specimen::ELEMENTS_AT.. => super::mem::elem(),
+        at if at < LEN + 16 => super::mem::obj(),
+        _ => super::mem::dense(),
+    }
+}
+
+#[cfg(all(feature = "jit", feature = "compiler"))]
+fn in_cell(at: usize) -> lumen_codegen::MemFlags {
+    if at == super::super::lang::cell_offset() as usize { super::mem::cell() } else { super::mem::obj() }
+}
+
+#[cfg(all(feature = "jit", feature = "compiler"))]
+fn in_function(at: usize) -> lumen_codegen::MemFlags {
+    if at < crate::value::Specimen::CLOSURE_AT { super::mem::obj() } else { super::mem::closure() }
 }
 
 /// The shape of an object that is placed like one without properties: its handle, its id in the upper
@@ -1732,13 +1765,13 @@ struct Shaped {
 
 #[cfg(feature = "jit")]
 impl Placed {
-    fn new(like: crate::value::Specimen) -> Option<Arc<Placed>> {
+    fn new(like: crate::value::Specimen, memory: Memory) -> Option<Arc<Placed>> {
         let l = layout().filter(|l| PTR == Type::I64 && (l.shape_rc % 8, l.shape % 8, l.entries_len % 8) == (0, 4, 0))?;
-        let proto = crate::value::Gc::as_ptr(like.made.try_borrow().ok()?.proto.as_ref()?) as usize;
+        let proto = like.made.try_borrow().ok()?.proto.as_ref().map_or(0, |proto| crate::value::Gc::as_ptr(proto) as usize);
         let &crate::value::BoxWord::Same(shape) = like.head.get(l.shape_rc as usize / 8)? else { return None };
         // Only its count is for other threads.
         #[allow(clippy::arc_with_non_send_sync)]
-        Some(Arc::new(Placed { like, proto, shape }))
+        Some(Arc::new(Placed { like, proto, shape, memory }))
     }
 
     /// The id and the handle of its shape.
@@ -1748,8 +1781,16 @@ impl Placed {
     }
 }
 
-/// A new object like the one of `placed`, with `words` for its values, which are of the class `class`,
-/// and of another shape if one is `shaped`.
+/// One more has what the count, a word at `at`, is for.
+#[cfg(feature = "jit")]
+fn count_up(fb: &mut FunctionBuilder, at: IrValue, offset: i32) {
+    let n = fb.load_with(PTR_MEM, at, offset, super::mem::rc());
+    let n = bin_imm(fb, BinaryOp::Iadd, PTR, n, 1);
+    fb.store_with(PTR_MEM, at, n, offset, super::mem::rc());
+}
+
+/// A new object like the one of `placed`, with `words` for its values or for what else it is given, and of
+/// another shape if one is `shaped`.
 #[cfg(feature = "jit")]
 fn place(
     fb: &mut FunctionBuilder,
@@ -1757,50 +1798,70 @@ fn place(
     placed: &Arc<Placed>,
     shaped: Option<Shaped>,
     words: &[IrValue],
-    class: lumen_codegen::MemFlags,
     miss: Block,
 ) -> Option<IrValue> {
     use crate::value::BoxWord;
     let l = layout()?;
     let field = |k: usize, at: i32| k == at as usize / 8;
-    let (made, proto, shape) = (&placed.like, placed.proto as i64, placed.shape);
-    i32::try_from((made.head.len() + words.len()) * 8).ok()?;
+    let (made, shape) = (&placed.like, placed.shape);
+    let (given, values) = words.split_at_checked(made.given)?;
+    i32::try_from((made.head.len() + values.len()) * 8).ok()?;
     let at = lumen_vm::bytecode::jit::boxes::take_slot(fb, &made.slots, miss);
+    let put = |fb: &mut FunctionBuilder, k: usize, w: IrValue| {
+        let flags = if k == 0 { super::mem::rc() } else { (placed.memory)(8 * k) };
+        fb.store_with(MemKind::I64, at, w, 8 * k as i32, flags);
+    };
     for (k, &word) in made.head.iter().enumerate() {
-        let flags = match k {
-            0 => super::mem::rc(),
-            k if k < made.object => super::mem::obj(),
-            // Only an array has a value there that is the same in all: its length, and then what is noted
-            // of that.
-            k if k == made.object => super::mem::len(),
-            k if k == made.object + 1 => super::mem::obj(),
-            _ => super::mem::dense(),
-        };
         let w = match (word, &shaped) {
             (BoxWord::Same(_), Some(s)) if field(k, l.shape_rc) => s.handle,
             (BoxWord::Same(w), Some(s)) if field(k, l.shape) => bin_imm(fb, BinaryOp::Bor, Type::I64, s.id, i64::from(w as u32)),
             (BoxWord::Same(w), Some(s)) if field(k, l.entries_len) => fb.iconst(Type::I64, (w >> 32 << 32 | s.count as u64) as i64),
             (BoxWord::Same(w), _) => fb.iconst(Type::I64, w as i64),
             (BoxWord::Within(o), _) => bin_imm(fb, BinaryOp::Iadd, Type::I64, at, o as i64),
+            (BoxWord::Given(n), _) => given[n],
         };
-        fb.store_with(MemKind::I64, at, w, k as i32 * 8, flags);
+        put(fb, k, w);
     }
     let shape = shaped.map(|s| s.handle).or_else(|| (shape != 0).then(|| fb.iconst(PTR, shape as i64)));
     if let Some(shape) = shape {
-        let n = fb.load_with(PTR_MEM, shape, l.shape_strong, super::mem::rc());
-        let n = bin_imm(fb, BinaryOp::Iadd, PTR, n, 1);
-        fb.store_with(PTR_MEM, shape, n, l.shape_strong, super::mem::rc());
+        count_up(fb, shape, l.shape_strong);
     }
-    // A count that is all ones stays so.
-    let proto = fb.iconst(PTR, proto);
-    let n = fb.load_with(MemKind::I32, proto, 0, super::mem::rc());
-    let more = cmp_imm(fb, IntCC::Ne, Type::I32, n, -1);
-    let n = fb.binary(BinaryOp::Iadd, n, more);
-    fb.store_with(MemKind::I32, proto, n, 0, super::mem::rc());
-    for (k, &w) in words.iter().enumerate() {
-        fb.store_with(MemKind::I64, at, w, (made.head.len() + k) as i32 * 8, class);
+    for &count in &made.counts {
+        let count = fb.iconst(PTR, count as i64);
+        count_up(fb, count, 0);
+    }
+    if placed.proto != 0 {
+        // A count that is all ones stays so.
+        let proto = fb.iconst(PTR, placed.proto as i64);
+        let n = fb.load_with(MemKind::I32, proto, 0, super::mem::rc());
+        let more = cmp_imm(fb, IntCC::Ne, Type::I32, n, -1);
+        let n = fb.binary(BinaryOp::Iadd, n, more);
+        fb.store_with(MemKind::I32, proto, n, 0, super::mem::rc());
+    }
+    for (k, &w) in values.iter().enumerate() {
+        put(fb, made.head.len() + k, w);
     }
     pins.push(std::rc::Rc::new(placed.clone()));
+    Some(at)
+}
+
+/// `MakeSpec::cell`.
+#[cfg(all(feature = "jit", feature = "compiler"))]
+pub(crate) fn place_cell(fb: &mut FunctionBuilder, view: *const u8, pins: &mut Vec<Pin>, word: IrValue, miss: Block) -> Option<IrValue> {
+    place(fb, pins, View::at(view).all().cell.as_ref()?, None, &[word], miss)
+}
+
+/// `MakeSpec::function`.
+#[cfg(all(feature = "jit", feature = "compiler"))]
+pub(crate) fn place_function(
+    fb: &mut FunctionBuilder, view: *const u8, pins: &mut Vec<Pin>, new: lumen_vm::bytecode::jit::NewFn<'_>, miss: Block,
+) -> Option<IrValue> {
+    let placed = View::at(view).all().functions.get(&(new.of, new.child))?;
+    let user = user_callable(fb, new.maker, Some(miss));
+    let env = fb.load_with(PTR_MEM, user, std::mem::offset_of!(crate::value::UserCallable, env) as i32, super::mem::obj());
+    let words: Vec<_> = std::iter::once(env).chain(new.captured.iter().flatten().copied()).collect();
+    let at = place(fb, pins, placed, None, &words, miss)?;
+    count_up(fb, env, lumen_vm::bytecode::jit::rc_strong()? as i32);
     Some(at)
 }
 
@@ -2208,6 +2269,9 @@ struct All {
     ordinary: Option<Arc<instances::Family>>,
     records: FastMap<usize, Arc<Placed>>,
     lists: FastMap<(usize, bool), Arc<Placed>>,
+    cell: Option<Arc<Placed>>,
+    /// By the address of the function that makes them and which of its functions they are.
+    functions: FastMap<(usize, usize), Arc<Placed>>,
 }
 
 #[cfg(feature = "jit")]
@@ -2282,6 +2346,8 @@ impl View {
                 all.records.extend(look.records.iter().filter_map(placed));
                 let placed = |(at, placed): &((usize, bool), Option<_>)| Some((*at, Arc::clone(placed.as_ref()?)));
                 all.lists.extend(look.lists.iter().filter_map(placed));
+                all.cell = all.cell.or_else(|| look.cell.clone().flatten());
+                all.functions.extend(look.functions.iter().filter_map(|f| Some(((*p, f.child), f.placed.clone()?))));
             }
             all
         })
@@ -2299,12 +2365,12 @@ impl View {
 
     /// A new object of the literal `template` with `words` for its values.
     pub(super) fn place_record(&self, fb: &mut FunctionBuilder, pins: &mut Vec<Pin>, template: usize, words: &[IrValue], miss: Block) -> Option<IrValue> {
-        place(fb, pins, self.all().records.get(&template)?, None, words, super::mem::val(), miss)
+        place(fb, pins, self.all().records.get(&template)?, None, words, miss)
     }
 
     /// A new array of the values of `words`.
     pub(super) fn place_list(&self, fb: &mut FunctionBuilder, pins: &mut Vec<Pin>, words: &[IrValue], grows: bool, miss: Block) -> Option<IrValue> {
-        place(fb, pins, self.all().lists.get(&(words.len(), grows))?, None, words, super::mem::elem(), miss)
+        place(fb, pins, self.all().lists.get(&(words.len(), grows))?, None, words, miss)
     }
 
     /// `IcFieldSpec::key`.
