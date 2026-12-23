@@ -1,6 +1,6 @@
 //! What the shared JIT asks about the objects and texts that native code makes.
 
-use super::layout::View;
+use super::layout::{Look, View};
 use super::mem::{RECORD_WRITES, TEXT_WRITES};
 use super::{TAG_OBJ, TAG_STR};
 use crate::bytecode::shared::lang::{field_text, JsLang};
@@ -93,13 +93,12 @@ impl RecordKind for List {
     }
 
     fn inherited(&self, view: *const u8, q: *const u8, k: usize) -> Option<Steady> {
-        // SAFETY: as in `names`.
-        View::at(view).array_read(field_text(unsafe { &*q.cast::<Proto<JsLang>>() }, k)?)
+        View::at(view).array_read(q, k)
     }
 
-    fn inherits(&self, view: *const u8, q: *const u8, k: usize) -> Option<u64> {
+    fn inherits(&self, look: *const u8, q: *const u8, k: usize) -> Option<u64> {
         // SAFETY: as in `names`.
-        View::at(view).array_reads(field_text(unsafe { &*q.cast::<Proto<JsLang>>() }, k)?)
+        Look::at(look).array_reads(field_text(unsafe { &*q.cast::<Proto<JsLang>>() }, k)?)
     }
 
     fn counts(&self, q: *const u8, k: usize) -> bool {
@@ -202,8 +201,8 @@ impl RecordKind for Arguments {
 pub(crate) struct Entries<const SET: bool, const KIND: u8>;
 
 impl<const SET: bool, const KIND: u8> Entries<SET, KIND> {
-    pub(crate) fn of() -> std::rc::Rc<dyn RecordKind> {
-        std::rc::Rc::new(Self)
+    pub(crate) fn of() -> std::sync::Arc<dyn RecordKind> {
+        std::sync::Arc::new(Self)
     }
 }
 

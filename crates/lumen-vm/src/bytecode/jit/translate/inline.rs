@@ -32,7 +32,7 @@ use crate::bytecode::jit::analyze::Kind;
 use crate::bytecode::jit::frozen::{Captured, Frozen, Settled, Text};
 use crate::bytecode::jit::profile::Samples;
 use crate::bytecode::jit::{
-    analyze, emit, helpers, off, steady_guard, Bound, EntryReg, ExtJit, GlobalAt, Int32Op, Known, NativeUse, PackFns, RecordMake, Steady, WordGives,
+    analyze, emit, helpers, off, Bound, EntryReg, ExtJit, GlobalAt, Int32Op, Known, NativeUse, PackFns, RecordMake, Steady, WordGives,
 };
 use crate::bytecode::op::{CmpOp, Op, CMP_NEGATE, NIL_NULL};
 use crate::bytecode::{ArithOp, Callee, EachOp, Lang, PassedArgs, PassedCall, Proto};
@@ -530,7 +530,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let slow = self.fb.create_block();
         let join = self.fb.create_block();
         let walk = Walk { op, word: site.word, len, es, bind: (word, mask), fn_tag: cs.tag };
-        self.pins.push(site.pin);
+        self.pin(site.pin);
         if self.each_walk(pc, a, q, walk, slow, join).is_none() && !self.fb.is_filled() {
             self.fb.jump(slow, &[]);
         }
@@ -560,7 +560,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let join = self.fb.create_block();
         let same = self.iv_is(Iv::Reg(a), site.word.0, site.word.1).ok_or("a callee of no form")?;
         self.guard_or(same, slow);
-        self.pins.push(site.pin);
+        self.pin(site.pin);
         let hole = self.i64c(words.layout.hole as i64);
         let mut given = vec![hole; 3.max(1 + n)];
         given[0] = self.word_borrowed(words, a - 1, slow);
@@ -696,7 +696,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let Some(w) = getter(&mut self.fb, cells, obj, slow) else { return Ok(false) };
         let same = self.iv_is(Iv::Word(w, words), site.word.0, site.word.1).ok_or("a getter of no form")?;
         self.guard_or(same, slow);
-        self.pins.push(site.pin);
+        self.pin(site.pin);
         let hole = self.i64c(words.layout.hole as i64);
         let given = [self.word_borrowed(words, b, slow), hole, hole];
         let out = self.word_result(f, words, &given, slow);
@@ -2481,7 +2481,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         } else if let Some(site) = q.jit.native_at(at) {
             let same = self.iv_is(callee, site.word.0, site.word.1)?;
             self.guard_or(same, bail);
-            self.pins.push(site.pin);
+            self.pin(site.pin);
             match (site.what, &args[..]) {
                 (NativeUse::Word(f), _) => self.word_call(body, s, (at, at + i.len as usize, Some(a)), f, recv, &args)?,
                 (NativeUse::Each(op), _) if args.len() == op.args() => {
@@ -2514,7 +2514,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             let (tag, word) = site.words[0];
             let same = self.iv_is(callee, tag, word)?;
             self.guard_or(same, bail);
-            self.pins.push(site.pin);
+            self.pin(site.pin);
             let mut xs = Vec::with_capacity(2);
             for &v in &args {
                 xs.push(match v {
@@ -2609,7 +2609,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         }
         let same = self.iv_is(callee, site.word.0, site.word.1)?;
         self.guard_or(same, body.bail.get());
-        self.pins.push(site.pin);
+        self.pin(site.pin);
         let to = (at, at + i.len as usize, Some(i.a()));
         self.word_call_with(body, s, to, f, Some(place(call.receiver).unwrap_or(Iv::Nil)), &[list], true).map(Some)
     }
@@ -2631,7 +2631,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let (site, call) = q.jit.passes_at(at)?;
         let same = self.iv_is(callee, site.word.0, site.word.1)?;
         self.guard_or(same, body.bail.get());
-        self.pins.push(site.pin.clone());
+        self.pin(site.pin.clone());
         Some(Some(call))
     }
 
@@ -2823,8 +2823,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         if bound[word] & mask == 0 {
             return None;
         }
-        let words = Bound::Known(Rc::as_ptr(&bound));
-        self.pins.push(bound);
+        let words = Bound::Known(std::sync::Arc::as_ptr(&bound));
+        self.pin(bound);
         Some(words)
     }
 
@@ -2840,7 +2840,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             let w = getter(&mut self.fb, cells, addr, body.bail.get())?;
             let same = self.iv_is(Iv::Word(w, fs.words), site.word.0, site.word.1)?;
             self.guard_or(same, body.bail.get());
-            self.pins.push(site.pin);
+            self.pin(site.pin);
             return self.word_call(body, s, (at, last + 1, Some(i.a())), f, Some(obj), &[]);
         }
         let r = body.q.jit.callee_at(last)?;
@@ -2857,7 +2857,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let host = self.host.filter(|_| !self.aot && (fs.full)(cells))?;
         let by_key = L::JIT_ELEM?.get_key?;
         let (key, keep) = (fs.key?)(std::ptr::from_ref(host).cast(), q, k)?;
-        self.pins.push(keep);
+        self.pin(keep);
         Some((by_key, Iv::Word(self.i64c(key as i64), fs.words)))
     }
 
@@ -3082,9 +3082,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         if self.call_epoch == 0 {
             return;
         }
-        if let Some(flag) = self.unit.given.flag().filter(|_| self.unit.epoch == 0) {
-            let at = self.ptrc(flag.as_ptr() as i64);
-            return steady_guard(&mut self.fb, at, bail);
+        if self.unit.epoch == 0 && self.guard_given(bail) {
+            return;
         }
         let at = self.ptrc(self.call_epoch as i64);
         let now = self.fb.load_with(MemKind::I32, at, 0, super::SITE);

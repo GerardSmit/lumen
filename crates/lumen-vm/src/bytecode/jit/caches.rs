@@ -14,17 +14,20 @@ use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 
 use lumen_common::fasthash::FastSet;
 
 use super::super::thread::Thread;
 use super::super::{Lang, Proto};
-use super::{CallCell, Known, Steady, CALL_WAYS};
-use crate::heap::Flag;
+use super::{CallCell, Known, Pin, Steady, CALL_WAYS};
+use crate::heap::{Flag, Signal};
 
 /// What a unit's code addresses and drops with it.
 pub(super) struct Kept<L: Lang> {
     pub sites: Vec<Box<[CallCell<L>; CALL_WAYS]>>,
+    /// What it rests on.
+    pub givens: Vec<Arc<Given<L>>>,
     pub _rest: Box<dyn Any>,
 }
 
@@ -41,52 +44,51 @@ thread_local! {
     static ENTRIES: Cell<*const Entry> = const { Cell::new(std::ptr::null()) };
     /// The [`Kept`] of the installed units, with their prototypes.
     static UNITS: RefCell<Vec<(Weak<dyn Any>, *const ())>> = const { RefCell::new(Vec::new()) };
-    /// The [`Pin`]s of every language, with the prototype whose code uses the values.
-    static PINS: RefCell<Vec<(Weak<dyn Any>, *const ())>> = const { RefCell::new(Vec::new()) };
+    /// The [`Values`] of every language.
+    static PINS: RefCell<Vec<std::sync::Weak<dyn Any>>> = const { RefCell::new(Vec::new()) };
 }
 
 /// Values that something compares words with, so that the words stay theirs.
-struct Pin<L: Lang> {
+struct Values<L: Lang> {
     values: RefCell<Vec<L::Value>>,
     /// What keeps the words of those that died from becoming another value's.
     dead: RefCell<Vec<Box<dyn Any>>>,
 }
 
 /// The one value of `pin`, if it lives.
-pub(super) fn pinned<L: Lang>(pin: &Rc<dyn Any>) -> Option<L::Value> {
-    pin.downcast_ref::<Pin<L>>()?.values.borrow().first().cloned()
+pub(super) fn pinned<L: Lang>(pin: &Pin) -> Option<L::Value> {
+    pin.downcast_ref::<Values<L>>()?.values.borrow().first().cloned()
 }
 
 /// Keep the words of `values` theirs for as long as the result lives.
-pub(super) fn pin<L: Lang>(values: Vec<L::Value>) -> Rc<dyn Any> {
-    pin_for::<L>(values, std::ptr::null())
-}
-
-fn pin_for<L: Lang>(values: Vec<L::Value>, by: *const ()) -> Rc<dyn Any> {
-    let pin: Rc<dyn Any> = Rc::new(Pin::<L> { values: RefCell::new(values), dead: RefCell::default() });
+pub(super) fn pin<L: Lang>(values: Vec<L::Value>) -> Pin {
+    // Only its count is for other threads.
+    #[allow(clippy::arc_with_non_send_sync)]
+    let pin: Pin = Arc::new(Values::<L> { values: RefCell::new(values), dead: RefCell::default() });
     PINS.with_borrow_mut(|pins| {
         if pins.len() == pins.capacity() {
-            pins.retain(|(p, _)| p.strong_count() != 0);
+            pins.retain(|p| p.strong_count() != 0);
         }
-        pins.push((Rc::downgrade(&pin), by));
+        pins.push(Arc::downgrade(&pin));
     });
     pin
 }
 
-/// What the code of a unit rests on beside the functions it is of: values that it knows by their words
-/// or addresses, and what it takes for given of them for as long as [`Steady::flag`] reads 1.
+/// What code rests on beside the functions it is of: values that it knows by their words or addresses,
+/// and what it takes for given of them.
 pub struct Given<L: Lang> {
     flag: Flag,
     /// Nothing may be taken for given.
     none: bool,
-    pin: Rc<dyn Any>,
+    pin: Pin,
     lang: PhantomData<L>,
 }
 
 impl<L: Lang> Given<L> {
-    /// For code of `p`. `none`: only values, no facts.
-    pub(super) fn new(p: &Proto<L>, none: bool) -> Self {
-        Given { flag: Flag::new(1.into()), none, pin: pin_for::<L>(Vec::new(), std::ptr::from_ref(p).cast()), lang: PhantomData }
+    /// `none`: only values, no facts.
+    #[allow(clippy::arc_with_non_send_sync)]
+    pub(super) fn new(none: bool) -> Arc<Self> {
+        Arc::new(Given { flag: Signal::flag(), none, pin: pin::<L>(Vec::new()), lang: PhantomData })
     }
 
     /// The flag to take something for given with.
@@ -96,23 +98,31 @@ impl<L: Lang> Given<L> {
 
     /// Whether everything that was taken for given holds.
     pub(super) fn holds(&self) -> bool {
-        self.flag.load(std::sync::atomic::Ordering::Relaxed) == 1
+        self.flag.holds()
+    }
+
+    /// Whether that is so and all values live.
+    pub(super) fn lives(&self) -> bool {
+        self.holds() && self.values().dead.borrow().is_empty()
+    }
+
+    fn values(&self) -> &Values<L> {
+        self.pin.downcast_ref().expect("made of this language")
     }
 
     /// Have `v` live as long as the code does, for all that the code knows.
     pub fn keep(&self, v: L::Value) {
-        let pin = self.pin.downcast_ref::<Pin<L>>().expect("made of this language");
-        pin.values.borrow_mut().push(v);
+        self.values().values.borrow_mut().push(v);
     }
 
-    /// What was taken for given with [`Given::flag`].
+    /// `what` was taken for given with [`Given::flag`], or with that of something this [rests on](Given::rest_on).
     pub fn steady(&self, what: Known) -> Steady {
-        Steady { what, flag: self.flag.as_ptr() }
+        Steady { what, flag: self.flag.at() }
     }
 
-    /// What the code has to keep, on the thread of the values.
-    pub(super) fn kept(&self) -> Rc<dyn Any> {
-        Rc::new((self.flag.clone(), self.pin.clone()))
+    /// This holds only as long as `of` does.
+    pub(super) fn rest_on(&self, of: &Given<L>) {
+        of.flag.carry(&self.flag);
     }
 }
 
@@ -169,19 +179,27 @@ pub(super) fn installed<L: Lang>(p: &Proto<L>, kept: &Rc<dyn Any>) {
 /// The call-site caches of the code of `L` on this thread that is not running, and its pins.
 pub struct CallCaches<L: Lang> {
     units: Vec<Rc<dyn Any>>,
-    pins: Vec<Rc<dyn Any>>,
+    pins: Vec<Pin>,
     lang: PhantomData<L>,
 }
 
 impl<L: Lang> CallCaches<L> {
     pub fn idle() -> Self {
         let running = running();
-        let units = UNITS.with_borrow(|units| {
-            units.iter().filter_map(|(u, p)| u.upgrade().filter(|k| k.is::<Kept<L>>() && !running.contains(p))).collect()
+        let (mut units, mut used) = (Vec::new(), FastSet::default());
+        UNITS.with_borrow(|all| {
+            for (unit, p) in all {
+                let Some(unit) = unit.upgrade() else { continue };
+                let Some(kept) = unit.downcast_ref::<Kept<L>>() else { continue };
+                if running.contains(p) {
+                    used.extend(kept.givens.iter().map(|given| Arc::as_ptr(&given.pin).cast::<()>()));
+                } else {
+                    units.push(unit);
+                }
+            }
         });
-        let pins = PINS.with_borrow(|pins| {
-            pins.iter().filter_map(|(p, by)| p.upgrade().filter(|p| p.is::<Pin<L>>() && !running.contains(by))).collect()
-        });
+        let idle = |p: &Pin| p.is::<Values<L>>() && !used.contains(&Arc::as_ptr(p).cast());
+        let pins = PINS.with_borrow(|pins| pins.iter().filter_map(std::sync::Weak::upgrade).filter(idle).collect());
         CallCaches { units, pins, lang: PhantomData }
     }
 
@@ -190,7 +208,7 @@ impl<L: Lang> CallCaches<L> {
         self.units.iter().filter_map(|u| u.downcast_ref::<Kept<L>>()).flat_map(|k| &k.sites).map(|site| site.as_ptr().cast_mut())
     }
 
-    fn pins(&self) -> impl Iterator<Item = &Pin<L>> {
+    fn pins(&self) -> impl Iterator<Item = &Values<L>> {
         self.pins.iter().filter_map(|p| p.downcast_ref())
     }
 

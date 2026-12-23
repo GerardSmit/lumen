@@ -277,6 +277,7 @@ impl Lang for Toy {
     type Ic = ToyIc;
     type ProtoData = ();
     type JitView = ();
+    type JitLook = ();
 
     const HAS_INT: bool = TOY_INT;
     const YIELD_AT_POLL: bool = true;

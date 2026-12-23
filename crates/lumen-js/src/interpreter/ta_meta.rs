@@ -7,7 +7,7 @@ use crate::eval::fastpaths::SlotCache;
 use crate::value::{Exotic, Gc, Object, Value};
 use std::cell::{Cell, RefCell};
 #[cfg(feature = "jit")]
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::AtomicU32;
 
 /// The meta keys, in the index order the guard takes.
 pub(crate) const TA_META_KEYS: [&str; 4] = ["length", "byteLength", "byteOffset", "buffer"];
@@ -56,7 +56,7 @@ unsafe impl Sync for LengthProof {}
 #[cfg(feature = "jit")]
 struct KeptProof {
     proof: Box<LengthProof>,
-    flags: [std::sync::Arc<AtomicU32>; 2],
+    flags: [lumen_vm::heap::Flag; 2],
     _protos: [Gc; 2],
 }
 
@@ -118,7 +118,7 @@ impl Interp {
     fn find_length_proof(&self, ta: &Object) -> Option<*const LengthProof> {
         let first = ta.proto.as_ref()?;
         let mut proofs = self.ta_meta.proofs.borrow_mut();
-        let holds = |p: &&KeptProof| p.proof.proto == Gc::as_ptr(first) as usize && p.flags.iter().all(|f| f.load(Ordering::Relaxed) == 1);
+        let holds = |p: &&KeptProof| p.proof.proto == Gc::as_ptr(first) as usize && p.flags.iter().all(|f| f.holds());
         if let Some(p) = proofs.iter().rev().find(holds) {
             return Some(&*p.proof);
         }
@@ -135,7 +135,7 @@ impl Interp {
         let flags = [first.watch()?, second.watch()?];
         let proof = Box::new(LengthProof {
             proto: Gc::as_ptr(first) as usize,
-            same: [flags[0].as_ptr(), flags[1].as_ptr()].map(|p| p as *const AtomicU32),
+            same: [flags[0].at(), flags[1].at()].map(|p| p as *const AtomicU32),
         });
         let at: *const LengthProof = &*proof;
         proofs.push(KeptProof { proof, flags, _protos: [first.clone(), second] });

@@ -10,7 +10,7 @@ use super::made::{Lent, ROOM_CLASS};
 use super::resume::Point;
 use crate::bytecode::jit::profile::note_new_way;
 use crate::bytecode::jit::{
-    improve, leave_out, leave_out_on_words, leaving, lose, settled, steady_guard, unsteady, wider, RecordField, RecordFill, RecordKind, Sample,
+    improve, leave_out, leave_out_on_words, leaving, lose, settled, unsteady, wider, RecordField, RecordFill, RecordKind, Sample,
     SequenceSpec, AGAIN_WORD,
 };
 use crate::bytecode::jit::translate::table::seen_elem_path;
@@ -18,6 +18,7 @@ use crate::bytecode::Insn;
 use crate::exec::IcSlot;
 use std::cell::RefCell;
 use std::rc::Weak;
+use std::sync::Arc;
 
 /// Instructions of the longest stretch.
 const MAX_LEN: usize = 160;
@@ -40,9 +41,9 @@ pub(super) const TRIES: usize = 3;
 
 /// An object a stretch does not make.
 pub(super) struct Record {
-    pub(super) of: Rc<dyn RecordKind>,
-    /// On while what it inherits is as it was.
-    flags: Rc<[*const u32]>,
+    pub(super) of: Arc<dyn RecordKind>,
+    /// What it inherits is known for as long as all holds that the unit takes for given.
+    given: bool,
     pub(super) fields: Vec<Iv>,
     /// The instruction of the stretch it is made under.
     pub(super) pc: usize,
@@ -279,10 +280,9 @@ impl Stretching {
     }
 
     /// What the unmade object `r` is once it is one of `of`, of `fields`.
-    fn instead(&mut self, r: usize, of: Rc<dyn RecordKind>, fields: Vec<Iv>) -> Iv {
-        let Record { flags, pc, .. } = &self.records[r];
-        let now = Record { of, flags: flags.clone(), fields, pc: *pc };
-        self.records.push(now);
+    fn instead(&mut self, r: usize, of: Arc<dyn RecordKind>, fields: Vec<Iv>) -> Iv {
+        let Record { given, pc, .. } = self.records[r];
+        self.records.push(Record { of, given, fields, pc });
         Iv::Rec(self.records.len() - 1)
     }
 
@@ -1492,7 +1492,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 let [first, second] = words.map(|w| Iv::Word(w, es.words));
                 let v = if pair {
                     let (of, pc) = ((L::JIT_SEQUENCE?.pair)(), self.stretch.step);
-                    self.stretch.records.push(Record { of, flags: Rc::from([]), fields: vec![first, second], pc });
+                    self.stretch.records.push(Record { of, given: false, fields: vec![first, second], pc });
                     Iv::Rec(self.stretch.records.len() - 1)
                 } else {
                     first
@@ -1757,7 +1757,9 @@ impl<L: Lang> Tr<'_, '_, L> {
         let f = self.read(body, s, by.reg as usize)?;
         let same = self.iv_is(f, by.word.0, by.word.1)?;
         self.guard_or(same, bail);
-        self.steady(&by.flags, bail);
+        if by.given {
+            self.guard_given(bail);
+        }
         self.pins.push(Rc::new(make.of.clone()));
         Some(())
     }
@@ -1774,8 +1776,8 @@ impl<L: Lang> Tr<'_, '_, L> {
         let (dst, nargs) = (make.dst as usize, call.b().checked_sub(1)?);
         let args = (dst + 1..=dst + nargs).map(|r| self.read(body, s, r)).collect::<Option<Vec<_>>>()?;
         let callee = Iv::Word(self.i64c(known.word as i64), Self::words()?);
-        let flags: Rc<[_]> = make.by.map_or_else(|| Rc::from([]), |by| by.flags.into());
-        self.stretch.records.push(Record { of: make.of, flags, fields: Vec::new(), pc: self.stretch.step });
+        let given = make.by.is_some_and(|by| by.given);
+        self.stretch.records.push(Record { of: make.of, given, fields: Vec::new(), pc: self.stretch.step });
         let object = Iv::Rec(self.stretch.records.len() - 1);
         let site = Site {
             up: body,
@@ -1842,8 +1844,8 @@ impl<L: Lang> Tr<'_, '_, L> {
         if make.of.elements().is_some() && fields.iter().any(|&v| self.is_hole(v)) {
             return None;
         }
-        let flags = make.by.map_or_else(|| Rc::from([]), |by| by.flags.into());
-        self.stretch.records.push(Record { of: make.of, flags, fields, pc: self.stretch.step });
+        let given = make.by.is_some_and(|by| by.given);
+        self.stretch.records.push(Record { of: make.of, given, fields, pc: self.stretch.step });
         let dst = make.dst as usize;
         for r in dst + 1..=dst + make.clears as usize {
             Self::set(s, r, Iv::Nil)?;
@@ -1858,8 +1860,8 @@ impl<L: Lang> Tr<'_, '_, L> {
     }
 
     /// The object of `fields` that is one of `of`, which nothing else makes.
-    pub(super) fn record(&mut self, of: Rc<dyn RecordKind>, fields: Vec<Iv>) -> Iv {
-        self.stretch.records.push(Record { of, flags: Rc::from([]), fields, pc: self.stretch.step });
+    pub(super) fn record(&mut self, of: Arc<dyn RecordKind>, fields: Vec<Iv>) -> Iv {
+        self.stretch.records.push(Record { of, given: false, fields, pc: self.stretch.step });
         Iv::Rec(self.stretch.records.len() - 1)
     }
 
@@ -1869,14 +1871,6 @@ impl<L: Lang> Tr<'_, '_, L> {
         // SAFETY: the unit has what made the record, and so has the code.
         let (v, word) = unsafe { (&*k, word(k.cast())) };
         self.constant(v, Some(word))
-    }
-
-    /// Guard that what `flags` are of did not change.
-    fn steady(&mut self, flags: &[*const u32], bail: Block) {
-        for &flag in flags {
-            let at = self.ptrc(flag as i64);
-            steady_guard(&mut self.fb, at, bail);
-        }
     }
 
     /// What reading the field of the unmade object `r` that constant `k` of `q` names gives.
@@ -1889,8 +1883,9 @@ impl<L: Lang> Tr<'_, '_, L> {
             return Some(Iv::Num(self.fb.f64const(n as f64)));
         }
         let steady = rec.of.inherited(std::ptr::from_ref(self.host?).cast(), name, k)?;
-        let flags = rec.flags.clone();
-        self.steady(&flags, bail);
+        if rec.given {
+            self.guard_given(bail);
+        }
         self.steady_value(s, steady, bail)
     }
 
@@ -1911,8 +1906,9 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
             None => {
                 let of = rec.of.grown(std::ptr::from_ref(self.host?).cast(), name, k, cells.cast())?;
-                let flags = rec.flags.clone();
-                self.steady(&flags, bail);
+                if rec.given {
+                    self.guard_given(bail);
+                }
                 fields.push(v);
                 self.stretch.instead(r, of, fields)
             }

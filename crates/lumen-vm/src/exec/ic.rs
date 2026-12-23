@@ -10,15 +10,15 @@
 use std::cell::{Cell, OnceCell};
 
 /// A cached per-site state with an empty value.
-pub trait IcSlot: Copy {
+pub trait IcSlot: Copy + PartialEq {
     const EMPTY: Self;
 
     /// Whether this is [`IcSlot::EMPTY`].
     fn is_empty(&self) -> bool;
 
     /// Whether code made for a way in this state does for one in the state `now`.
-    fn covers(&self, _now: &Self) -> bool {
-        false
+    fn covers(&self, now: &Self) -> bool {
+        self == now
     }
 }
 
@@ -166,6 +166,17 @@ impl<S: IcSlot, const WAYS: usize> IcCopies<S, WAYS> {
         &self.sites[site].site.first
     }
 
+    /// Whether code made for these states does for the ones the sites of `of`, which they were copied from,
+    /// are in now.
+    pub fn covers(&self, of: &IcSites<S, WAYS>) -> bool {
+        let same = |(then, now): (&Copied<S, WAYS>, &Site<S, WAYS>)| {
+            let more = |s: &Site<S, WAYS>, k: usize| s.more.get().map_or(S::EMPTY, |w| w[k].get());
+            then.site.first.get().covers(&now.first.get())
+                && (then.site.more.get().is_none() && now.more.get().is_none() || (1..WAYS).all(|k| more(&then.site, k).covers(&more(now, k))))
+        };
+        self.sites.iter().zip(of.sites.get().map_or(&[][..], |s| s)).all(same)
+    }
+
     /// The cell that way `k` of the site whose first way is `first` was copied from.
     ///
     /// # Safety
@@ -239,6 +250,13 @@ mod tests {
         for (k, way) in unsafe { Toy::ways(first) }.enumerate() {
             assert!(std::ptr::eq(way, unsafe { IcCopies::<Shape, 4>::original(copy.at(1), k) }));
         }
+        assert!(copy.covers(&t));
+        unsafe { Toy::insert(t.at(0), Shape(1)) };
+        assert!(!copy.covers(&t));
+        unsafe { Toy::clear(t.at(0)) };
+        assert!(copy.covers(&t));
+        unsafe { Toy::ways(first) }.nth(2).unwrap().set(Shape(9));
+        assert!(!copy.covers(&t));
         // The other site has nothing.
         assert_eq!(unsafe { Toy::ways(t.at(0)) }.map(Cell::get).collect::<Vec<_>>(), [Shape::EMPTY]);
     }

@@ -7,10 +7,11 @@ use crate::bytecode::jit::frozen::StandIn;
 use crate::bytecode::jit::steps::{h_fill_cell, h_make_cell, h_make_fn, FnSite, HFillCell, HMakeCell, HMakeFn};
 use crate::bytecode::jit::{GlobalPlace, RecordKind, SlotLayout, WordFn, WordGives, MOST_VALUES};
 use crate::bytecode::{Insn, CAPTURE_REG};
+use std::sync::Arc;
 
 /// An object a stretch makes for a place that keeps it.
 struct Making {
-    of: Rc<dyn RecordKind>,
+    of: Arc<dyn RecordKind>,
     words: PackFns,
     /// Where native code leaves the words of the fields.
     fields: Box<[Cell<u64>]>,
@@ -452,7 +453,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let named = find.zip(self.host).and_then(|(key, host)| key(std::ptr::from_ref(host).cast(), q.at().cast(), i.k()));
         match named {
             Some((key, keep)) => {
-                self.pins.push(keep);
+                self.pin(keep);
                 let key = self.i64c(key as i64);
                 let site = self.field_misses(q.at().cast(), at, cells, full);
                 let f = self.helper(super::stretch::other_put::<L> as *const () as usize, &[PTR, PTR, Type::I64, Type::I64, Type::I64], Some(Type::I64));

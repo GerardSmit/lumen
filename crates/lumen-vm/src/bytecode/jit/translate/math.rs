@@ -111,7 +111,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             let same = self.fb.icmp(IntCC::Eq, have, want);
             self.guard_or(same, slow);
         }
-        self.pins.push(site.pin);
+        self.pin(site.pin);
 
         if floats {
             let miss = if own.is_some() { self.fb.create_block() } else { slow };

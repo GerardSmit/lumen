@@ -422,7 +422,7 @@ pub fn load<L: Lang>(lang: &mut L, protos: &[Rc<Proto<L>>], bytes: &[u8], meta: 
                 onward: false,
                 start: None,
                 entries: u.entries,
-                _cells: Rc::new(super::caches::Kept { sites: cells, _rest: Box::new(()) }),
+                _cells: Rc::new(super::caches::Kept { sites: cells, givens: Vec::new(), _rest: Box::new(()) }),
             },
         );
         p.jit.compiles.set(p.jit.compiles.get().max(1));

@@ -31,7 +31,7 @@ enum Leaf {
 }
 
 struct Rec {
-    of: Rc<dyn RecordKind>,
+    of: std::sync::Arc<dyn RecordKind>,
     fields: Vec<Source>,
 }
 

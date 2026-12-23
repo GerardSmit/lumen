@@ -46,7 +46,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             let same = self.fb.icmp(IntCC::Eq, have, wanted);
             self.guard_or(same, slow);
         }
-        self.pins.push(site.pin);
+        self.pin(site.pin);
 
         let words: Vec<V> = (0..given).map(|k| self.raw_word(first + k, entry.args[k], slow)).collect();
         let offset = self.ptrc(self.lay.t_raw as i64);

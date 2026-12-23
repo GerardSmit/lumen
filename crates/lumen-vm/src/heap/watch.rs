@@ -12,7 +12,54 @@ use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
 use lumen_common::fasthash::FastMap;
 
 /// A word that reads 1 for as long as everything taken for given with it holds, and 0 from then on.
-pub type Flag = Arc<AtomicU32>;
+#[repr(C)]
+pub struct Signal {
+    on: AtomicU32,
+    /// Those that end when this one does.
+    others: Mutex<Vec<Weak<Signal>>>,
+}
+
+pub type Flag = Arc<Signal>;
+
+impl Signal {
+    pub fn flag() -> Flag {
+        Arc::new(Signal { on: AtomicU32::new(1), others: Mutex::default() })
+    }
+
+    #[inline(always)]
+    pub fn holds(&self) -> bool {
+        self.on.load(Relaxed) == 1
+    }
+
+    /// The address of the word.
+    pub fn at(&self) -> *const u32 {
+        self.on.as_ptr()
+    }
+
+    /// Have `other` end when this one does, at once if it did.
+    pub fn carry(&self, other: &Flag) {
+        {
+            let mut others = self.others.lock().unwrap_or_else(|e| e.into_inner());
+            if self.holds() {
+                if others.len() == others.capacity() {
+                    others.retain(|f| f.strong_count() != 0);
+                }
+                others.push(Arc::downgrade(other));
+                return;
+            }
+        }
+        other.end();
+    }
+
+    pub(crate) fn end(&self) {
+        let others = {
+            let mut others = self.others.lock().unwrap_or_else(|e| e.into_inner());
+            self.on.store(0, Relaxed);
+            std::mem::take(&mut *others)
+        };
+        others.iter().filter_map(Weak::upgrade).for_each(|f| f.end());
+    }
+}
 
 /// Something about a box, in the terms of its payload ([`GcPayload::holds`](super::GcPayload::holds)).
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -34,7 +81,7 @@ impl Fact {
 /// A fact and the flags of those who rely on it.
 struct Relied {
     fact: Fact,
-    flags: Vec<Weak<AtomicU32>>,
+    flags: Vec<Weak<Signal>>,
 }
 
 impl Relied {
@@ -42,13 +89,13 @@ impl Relied {
     fn end(&self) -> bool {
         let live = self.flags.iter().filter_map(Weak::upgrade);
         live.fold(false, |_, flag| {
-            flag.store(0, Relaxed);
+            flag.end();
             true
         })
     }
 
     fn is_live(&self) -> bool {
-        self.flags.iter().any(|f| f.upgrade().is_some_and(|f| f.load(Relaxed) == 1))
+        self.flags.iter().any(|f| f.upgrade().is_some_and(|f| f.holds()))
     }
 }
 
@@ -74,7 +121,7 @@ struct Watch {
 
 static WATCHES: LazyLock<Mutex<FastMap<usize, Watch>>> = LazyLock::new(Mutex::default);
 /// What is no box: how often it changed while it was relied on, and who does.
-static OTHERS: LazyLock<Mutex<FastMap<usize, (u8, Vec<Weak<AtomicU32>>)>>> = LazyLock::new(Mutex::default);
+static OTHERS: LazyLock<Mutex<FastMap<usize, (u8, Vec<Weak<Signal>>)>>> = LazyLock::new(Mutex::default);
 
 /// The most boxes watched.
 const MOST: usize = 1 << 16;
@@ -132,7 +179,7 @@ pub(super) fn start(at: usize, on: bool, relied: bool) -> Option<Flag> {
         if w.changes >= TRIES {
             return None;
         }
-        w.whole = Some(Arc::new(AtomicU32::new(1)));
+        w.whole = Some(Signal::flag());
     }
     w.whole.clone()
 }
@@ -168,7 +215,7 @@ pub(super) fn changed(at: usize, place: Option<u32>) -> bool {
     let mut all = lock(&WATCHES);
     let Some(w) = all.get_mut(&at) else { return false };
     if let Some(flag) = w.whole.take() {
-        flag.store(0, Relaxed);
+        flag.end();
         w.changes = w.changes.saturating_add(1);
     }
     let Some(holds) = w.holds else { return false };
@@ -237,7 +284,7 @@ pub fn changed_at(at: usize) {
     let Some((changes, flags)) = all.get_mut(&at) else { return };
     let mut any = false;
     for flag in flags.drain(..).filter_map(|f| f.upgrade()) {
-        flag.store(0, Relaxed);
+        flag.end();
         any = true;
     }
     *changes = changes.saturating_add(u8::from(any));

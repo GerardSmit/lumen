@@ -427,7 +427,6 @@ impl<L: Lang> Uses<L> {
     /// # Safety
     /// It is of the function built from `unit`.
     pub unsafe fn keep(mut self, unit: &Unit<L>) -> Rc<dyn std::any::Any> {
-        self.pins.push(unit.given.kept());
         self.pins.extend(unit.own.clone().map(|own| own as Rc<dyn std::any::Any>));
         for c in self.consts {
             c.at.set((&(*c.of).consts)[c.k].clone());
@@ -436,7 +435,7 @@ impl<L: Lang> Uses<L> {
         // Held weakly, so that the addresses the code compares stay theirs.
         let inlined: Vec<_> = self.inlined.iter().map(|f| Rc::downgrade((**f).keep())).collect();
         self.checks.iter_mut().for_each(|c| c.keep());
-        Rc::new(super::caches::Kept { sites: self.sites, _rest: Box::new((inlined, self.pins, self.checks)) })
+        Rc::new(super::caches::Kept { sites: self.sites, givens: unit.rest(), _rest: Box::new((inlined, self.pins, self.checks)) })
     }
 }
 
@@ -2691,14 +2690,23 @@ impl<L: Lang> Tr<'_, '_, L> {
         info
     }
 
+    /// Have the code keep `pin`, which that of others keeps as well.
+    fn pin(&mut self, pin: super::Pin) {
+        self.pins.push(Rc::new(pin));
+    }
+
+    /// Guard that all holds that the unit takes for given, if it does so.
+    fn guard_given(&mut self, bail: Block) -> bool {
+        let Some(flag) = self.unit.given.flag() else { return false };
+        let at = self.ptrc(flag.at() as i64);
+        super::steady_guard(&mut self.fb, at, bail);
+        true
+    }
+
     /// Guard that there is one closure of the function when its code is for that.
     fn guard_only(&mut self, bail: Block) {
-        if self.only.is_none() {
+        if self.only.is_none() || self.guard_given(bail) {
             return;
-        }
-        if let Some(flag) = self.unit.given.flag() {
-            let at = self.ptrc(flag.as_ptr() as i64);
-            return super::steady_guard(&mut self.fb, at, bail);
         }
         let at = self.ptrc(self.p.whole().closures.as_ptr() as i64);
         let made = self.fb.load(MemKind::I32, at, 0);

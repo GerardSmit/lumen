@@ -54,12 +54,20 @@ use lumen_codegen::{
     BinaryOp, Block, ConvOp, FloatCC, FunctionBuilder, IntCC, MemKind, Type, Value as IrValue,
 };
 #[cfg(feature = "jit")]
-use lumen_vm::bytecode::jit::{Given, Known, Steady};
+use lumen_vm::bytecode::jit::{Given, Known, Pin as Shared, Steady, Walk};
 use lumen_vm::bytecode::jit::ViewKinds;
+#[cfg(feature = "jit")]
+use std::sync::Arc;
 use std::sync::OnceLock;
 
 #[cfg(feature = "jit")]
 mod instances;
+#[cfg(feature = "jit")]
+mod look;
+#[cfg(feature = "jit")]
+pub use look::Look;
+#[cfg(feature = "jit")]
+use look::Named;
 
 // Zero-extending load of a `u32` field into a pointer-typed (`PTR`) IR value.
 #[cfg(target_pointer_width = "64")]
@@ -1512,7 +1520,7 @@ pub(crate) fn create_ways<'a>(
     first: *const std::cell::Cell<crate::bytecode::IcState>,
     cells: impl Iterator<Item = &'a std::cell::Cell<crate::bytecode::IcState>>,
 ) -> Vec<CreateWay> {
-    let shapes = &View::at(view).shapes;
+    let shapes = &View::at(view).all().shapes;
     let mut ways: Vec<CreateWay> = Vec::new();
     for (k, cell) in cells.enumerate() {
         let st = cell.get();
@@ -1694,11 +1702,13 @@ struct Shaped {
 
 #[cfg(feature = "jit")]
 impl Placed {
-    fn new(like: crate::value::Specimen) -> Option<std::rc::Rc<Placed>> {
+    fn new(like: crate::value::Specimen) -> Option<Arc<Placed>> {
         let l = layout().filter(|l| PTR == Type::I64 && (l.shape_rc % 8, l.shape % 8, l.entries_len % 8) == (0, 4, 0))?;
         let proto = crate::value::Gc::as_ptr(like.made.try_borrow().ok()?.proto.as_ref()?) as usize;
         let &crate::value::BoxWord::Same(shape) = like.head.get(l.shape_rc as usize / 8)? else { return None };
-        Some(std::rc::Rc::new(Placed { like, proto, shape }))
+        // Only its count is for other threads.
+        #[allow(clippy::arc_with_non_send_sync)]
+        Some(Arc::new(Placed { like, proto, shape }))
     }
 }
 
@@ -1708,7 +1718,7 @@ impl Placed {
 fn place(
     fb: &mut FunctionBuilder,
     pins: &mut Vec<Pin>,
-    placed: &std::rc::Rc<Placed>,
+    placed: &Arc<Placed>,
     shaped: Option<Shaped>,
     words: &[IrValue],
     class: lumen_codegen::MemFlags,
@@ -1754,7 +1764,7 @@ fn place(
     for (k, &w) in words.iter().enumerate() {
         fb.store_with(MemKind::I64, at, w, (made.head.len() + k) as i32 * 8, class);
     }
-    pins.push(placed.clone());
+    pins.push(std::rc::Rc::new(placed.clone()));
     Some(at)
 }
 
@@ -2120,32 +2130,21 @@ pub(crate) fn num_word(fb: &mut FunctionBuilder, n: IrValue) -> IrValue {
 }
 
 /// What the emitters read of the engine's state, as it was when a compile was asked for
-/// (`Lang::JitView`).
+/// (`Lang::JitView`). All that it takes for given holds while the flag of the unit is on.
 #[cfg(feature = "jit")]
 #[derive(Default)]
 pub struct View {
-    /// By prototype and pc.
-    names: FastMap<(usize, usize), Name>,
-    /// By object, prototype and constant.
-    fields: FastMap<(u64, usize, usize), Steady>,
-    /// By the word of a cell.
-    cells: FastMap<u64, Steady>,
+    /// What was found in the functions of the unit, with the addresses of those.
+    looks: Vec<(usize, Arc<Walk<super::super::JsLang>>)>,
+    all: std::cell::OnceCell<All>,
     /// What the unit rests on.
-    given: Option<std::rc::Rc<Given<super::super::JsLang>>>,
-    /// By prototype and constant.
-    keys: FastMap<(usize, usize), (u64, Pin)>,
-    /// The objects of the constructors that the unit calls, by their prototypes.
-    families: Vec<std::rc::Rc<instances::Family>>,
-    /// The names that the unit reads, and whether an object had none such.
-    reads: Vec<(*const JsProto, usize, bool)>,
-    /// Those that it gave objects of a prototype, by the address of that.
-    stores: Vec<(usize, *const JsProto, usize)>,
-    /// The tag of the receivers that the read at a pc of a prototype saw and what it reads from them.
-    kinds: FastMap<(usize, usize), (u8, Steady)>,
+    given: Option<Arc<Given<super::super::JsLang>>>,
+    /// What the objects of a prototype inherit, by the word of that and that of the string of the name.
+    inherited: FastMap<u64, FastMap<u64, instances::Inherits>>,
+    /// What arrays inherit, by the word of the string of its name.
+    arrays: FastMap<u64, Known>,
     /// The engine.
     lang: usize,
-    /// What `jit_shared_shape` gives, by id.
-    shapes: FastMap<u32, (usize, u32)>,
     /// `StrKeyIc::ways`.
     key_ways: usize,
     array_proto: usize,
@@ -2158,13 +2157,20 @@ pub struct View {
     no_return: Option<Watched>,
     /// What shows that a loop over an iterator of a Map or Set runs what the language gave that.
     cursors: Option<Watched>,
-    /// By the word of a class, the prototype that `instanceof` looks for.
-    classes: FastMap<u64, Steady>,
-    /// How to place the objects of a literal, by its template, and lists, by their length.
-    records: FastMap<usize, Option<std::rc::Rc<Placed>>>,
-    /// What arrays inherit, by its name.
-    arrays: FastMap<Box<str>, Steady>,
-    lists: FastMap<(usize, bool), Option<std::rc::Rc<Placed>>>,
+}
+
+/// What the looks of a unit tell together.
+#[cfg(feature = "jit")]
+#[derive(Default)]
+struct All {
+    /// Those of a function, by its address.
+    of: FastMap<usize, Vec<usize>>,
+    /// See [`Look`].
+    cells: FastMap<u64, Known>,
+    classes: FastMap<u64, Known>,
+    shapes: FastMap<u32, (usize, u32)>,
+    records: FastMap<usize, Arc<Placed>>,
+    lists: FastMap<(usize, bool), Arc<Placed>>,
 }
 
 #[cfg(feature = "jit")]
@@ -2181,7 +2187,7 @@ struct Watched {
 impl Watched {
     fn new(all: impl IntoIterator<Item = crate::value::Gc>) -> Option<Watched> {
         let held: Vec<_> = all.into_iter().map(|o| Some((o.watch()?, o))).collect::<Option<_>>()?;
-        Some(Watched { flags: held.iter().map(|(flag, _)| flag.as_ptr() as usize).collect(), pin: std::rc::Rc::new(held) })
+        Some(Watched { flags: held.iter().map(|(flag, _)| flag.at() as usize).collect(), pin: std::rc::Rc::new(held) })
     }
 
     fn guard(&self, fb: &mut FunctionBuilder, pins: &mut Vec<Pin>, miss: Block) {
@@ -2193,27 +2199,9 @@ impl Watched {
     }
 }
 
-/// A name whose cache held (see [`crate::bytecode::NameProof`]).
-#[cfg(feature = "jit")]
-struct Name {
-    anchor: usize,
-    /// On as long as the scopes do not change, but for those whose generations `gens` has.
-    flag: Option<*const u32>,
-    gens: Vec<(usize, u32)>,
-    pin: Pin,
-    of: Named,
-}
-
-#[cfg(feature = "jit")]
-enum Named {
-    Global { env: usize, shape: u32, slot: u32, steady: Option<Steady> },
-    /// The value at `at`; `word` when it never changes and owns nothing.
-    Binding { at: usize, word: Option<u64>, assigned: bool },
-}
-
 #[cfg(feature = "jit")]
 impl View {
-    pub(crate) fn new(i: &crate::interpreter::Interp, given: std::rc::Rc<Given<super::super::JsLang>>) -> View {
+    pub(crate) fn new(i: &crate::interpreter::Interp, given: Arc<Given<super::super::JsLang>>) -> View {
         use crate::bytecode::iter_fast;
         let plain = i.array_prototypes_unshadowed();
         // Finding it out makes objects, which is for this thread.
@@ -2237,180 +2225,58 @@ impl View {
         unsafe { &*view.cast() }
     }
 
-    /// Look at the object that the instruction `insn` of `p` makes, if it makes one that can be placed.
-    pub(crate) fn look_made(&mut self, i: &crate::interpreter::Interp, p: &JsProto, insn: &lumen_vm::bytecode::Insn) {
-        use crate::ir::runtime::code;
-        use crate::value::Specimen;
-        match insn.opcode() {
-            code::NEW_RECORD => {
-                let Some(t) = p.data.ir.as_ref().and_then(|f| f.templates.get(insn.aux as usize)) else { return };
-                self.records.entry(std::ptr::from_ref(t) as usize).or_insert_with(|| {
-                    let props = crate::interpreter::Interp::plain_template(&t.props, &t.keys);
-                    let all = props.named_len() == t.keys.len();
-                    Placed::new(all.then(|| Specimen::of_record(&i.object_proto, props))??)
-                });
-            }
-            code::NEW_LIST => self.look_list(i, insn.c()),
-            // The steps over entries make pairs.
-            code::ITERATE => self.look_list(i, 2),
-            _ => {}
-        }
+    /// The unit has the function `p`, in which `walk` found something.
+    pub(crate) fn saw(&mut self, p: &JsProto, walk: &Arc<Walk<super::super::JsLang>>) {
+        self.looks.push((std::ptr::from_ref(p) as usize, walk.clone()));
     }
 
-    /// Look at how arrays of `len` elements are placed, and what those become that get a few more.
-    fn look_list(&mut self, i: &crate::interpreter::Interp, len: usize) {
-        let placed = |len, room| Placed::new(crate::value::Specimen::of_list(&i.array_proto, len, room)?);
-        self.lists.entry((len, false)).or_insert_with(|| placed(len, 0));
-        for more in len + 1..=super::records::grown_room(0) {
-            self.lists.entry((more, true)).or_insert_with(|| placed(more, super::records::grown_room(more)));
-        }
+    /// Once the unit has all its functions.
+    fn all(&self) -> &All {
+        self.all.get_or_init(|| {
+            let mut all = All::default();
+            for (k, (p, walk)) in self.looks.iter().enumerate() {
+                let look: &Look = walk.look();
+                all.of.entry(*p).or_default().push(k);
+                all.cells.extend(look.cells.iter().copied());
+                all.classes.extend(look.classes.iter().copied());
+                all.shapes.extend(look.shapes.iter().copied());
+                let placed = |(at, placed): &(usize, Option<_>)| Some((*at, Arc::clone(placed.as_ref()?)));
+                all.records.extend(look.records.iter().filter_map(placed));
+                let placed = |(at, placed): &((usize, bool), Option<_>)| Some((*at, Arc::clone(placed.as_ref()?)));
+                all.lists.extend(look.lists.iter().filter_map(placed));
+            }
+            all
+        })
+    }
+
+    /// What was found in the function `p`.
+    fn looks(&self, p: *const JsProto) -> impl Iterator<Item = &Look> {
+        self.all().of.get(&(p as usize)).into_iter().flatten().map(|&k| self.looks[k].1.look())
+    }
+
+    /// `known`, which was found for the unit.
+    fn steady(&self, known: Known) -> Option<Steady> {
+        Some(self.given.as_ref()?.steady(known))
     }
 
     /// A new object of the literal `template` with `words` for its values.
     pub(super) fn place_record(&self, fb: &mut FunctionBuilder, pins: &mut Vec<Pin>, template: usize, words: &[IrValue], miss: Block) -> Option<IrValue> {
-        place(fb, pins, self.records.get(&template)?.as_ref()?, None, words, super::mem::val(), miss)
+        place(fb, pins, self.all().records.get(&template)?, None, words, super::mem::val(), miss)
     }
 
     /// A new array of the values of `words`.
     pub(super) fn place_list(&self, fb: &mut FunctionBuilder, pins: &mut Vec<Pin>, words: &[IrValue], grows: bool, miss: Block) -> Option<IrValue> {
-        place(fb, pins, self.lists.get(&(words.len(), grows))?.as_ref()?, None, words, super::mem::elem(), miss)
-    }
-
-    /// Look at the name the instruction `insn` at `pc` of `p` reads or writes; the word it reads if
-    /// that is expected to stay.
-    pub(crate) fn look_name(&mut self, i: &crate::interpreter::Interp, p: &JsProto, pc: usize, insn: &lumen_vm::bytecode::Insn) -> Option<u64> {
-        use crate::bytecode::NameHolder;
-        use crate::value::{facts, PackedValue, Value};
-        let given = self.given.clone()?;
-        let Value::Num(op) = p.consts.get(insn.k())? else { return None };
-        let chunk = p.data.chunk();
-        let (name, c) = chunk.name_op(*op as usize);
-        let proof = chunk.name_proof(c)?;
-        let (of, word) = match proof.holder {
-            NameHolder::Global { env, shape, slot } => {
-                let writes = insn.op() == Some(lumen_vm::bytecode::Op::SetGlobal);
-                let steady = facts::property(&i.global, chunk.name_text(name), slot as usize, writes, &given);
-                let word = steady.as_ref().and_then(word_of);
-                (Named::Global { env, shape, slot, steady }, word)
-            }
-            NameHolder::Binding { at, import } => {
-                // SAFETY: the proof holds now. A binding stays initialized.
-                let b = unsafe { &*at };
-                if !b.initialized {
-                    return None;
-                }
-                let word = (!b.mutable).then(|| PackedValue::bits_of(&b.value));
-                if word.is_some() {
-                    given.keep(b.value.clone());
-                }
-                (Named::Binding { at: std::ptr::from_ref(&b.value) as usize, word, assigned: b.mutable && !import }, word)
-            }
-        };
-        let (mut flag, mut gens) = (None, Vec::new());
-        for scope in &proof.scopes {
-            let s = scope.try_borrow().ok()?;
-            match given.flag().filter(|flag| s.vars.rely(flag)) {
-                Some(on) => flag = Some(on.as_ptr().cast_const()),
-                None => gens.push((s.vars.generation_ptr() as usize, s.vars.generation())),
-            }
-        }
-        let name = Name { anchor: proof.anchor, flag, gens, pin: std::rc::Rc::new(proof.pin), of };
-        self.names.insert((std::ptr::from_ref(p) as usize, pc), name);
-        word
-    }
-
-    /// Look at the field that constant `k` of `p` names, of `object`; the word it holds if that is
-    /// expected to stay.
-    pub(crate) fn look_field(&mut self, object: u64, p: &JsProto, k: usize) -> Option<u64> {
-        let given = self.given.clone()?;
-        let steady = crate::value::facts::lookup(&object_of(object)?, super::super::lang::field_text(p, k)?, &given)?;
-        self.fields.insert((object, std::ptr::from_ref(p) as usize, k), steady);
-        word_of(&steady)
-    }
-
-    /// Look at the class in the word `class`, which `instanceof` gets.
-    pub(crate) fn look_class(&mut self, i: &crate::interpreter::Interp, class: u64) {
-        let (Some(given), Some(of)) = (self.given.clone(), object_of(class)) else { return };
-        let key = crate::builtins::well_known_key(i, "hasInstance");
-        if let Some(proto) = key.and_then(|key| crate::value::facts::class(&of, &i.function_proto, &key, &given)) {
-            self.classes.insert(class, proto);
-        }
-    }
-
-    /// Look at the variable in the cell of the word `cell`; the word it holds if that is expected to stay.
-    pub(crate) fn look_cell(&mut self, cell: u64) -> Option<u64> {
-        let given = self.given.clone()?;
-        let steady = crate::value::facts::variable(&object_of(cell)?, &given)?;
-        self.cells.insert(cell, steady);
-        word_of(&steady)
-    }
-
-    /// The code writes the variable in that cell.
-    pub(crate) fn write_cell(&mut self, cell: u64) {
-        if let Some(cell) = object_of(cell) {
-            crate::value::facts::varies(&cell);
-        }
-    }
-
-    /// Look at the shapes of the objects that got the property that constant `k` of `p` names at the site
-    /// with `ways`.
-    pub(crate) fn look_shapes<'a>(&mut self, p: &JsProto, k: usize, ways: impl Iterator<Item = &'a std::cell::Cell<crate::bytecode::IcState>>) {
-        for st in ways.map(std::cell::Cell::get).filter(|st| st.depth == crate::bytecode::IC_CREATE) {
-            self.stores.push((st.slot as usize | (st.mid2_shape as u64).checked_shl(32).unwrap_or(0) as usize, p, k));
-            for id in [st.recv_shape, st.holder_shape] {
-                if let Some(shape) = crate::value::jit_shared_shape(id) {
-                    self.shapes.insert(id, shape);
-                }
-            }
-        }
-    }
-
-    pub(crate) fn look_key(&mut self, p: &JsProto, k: usize, key: Option<(u64, Pin)>) {
-        if let Some((word, pin)) = key {
-            self.keys.insert((std::ptr::from_ref(p) as usize, k), (word, std::rc::Rc::new(pin)));
-        }
-    }
-
-    /// Look at the read of field `k` at `pc` of `p`, whose cache has `ways`.
-    pub(crate) fn look_kind<'a>(
-        &mut self,
-        i: &crate::interpreter::Interp,
-        p: &JsProto,
-        (pc, k): (usize, usize),
-        ways: impl Iterator<Item = &'a std::cell::Cell<crate::bytecode::IcState>>,
-    ) {
-        let (mut first, mut count, mut missed) = (None, 0, false);
-        for way in ways.map(std::cell::Cell::get).filter(|way| way.depth != crate::bytecode::IC_EMPTY) {
-            missed |= way.depth == crate::bytecode::IC_ABSENT;
-            first.get_or_insert(way);
-            count += 1;
-        }
-        self.reads.push((p, k, missed));
-        let Some(given) = self.given.clone() else { return };
-        let Some(first) = first.filter(|way| way.depth == 0 && count == 1) else { return };
-        for (tag, proto) in [(TAG_STR, &i.string_proto), (super::TAG_NUM, &i.number_proto)] {
-            let name = super::super::lang::field_text(p, k);
-            let at = {
-                let Ok(b) = proto.try_borrow() else { return };
-                if b.props.shape() != first.recv_shape || !matches!(b.exotic, Exotic::None | Exotic::StrWrap) || !b.ic_plain.get() {
-                    continue;
-                }
-                name.filter(|n| *n != "length" && !n.as_bytes().first().is_none_or(u8::is_ascii_digit)).and_then(|n| b.props.slot_of(n))
-            };
-            if let Some(read) = name.zip(at).and_then(|(name, at)| crate::value::facts::property(proto, name, at, false, &given)) {
-                self.kinds.insert((std::ptr::from_ref(p) as usize, pc), (tag, read));
-            }
-            return;
-        }
-    }
-
-    pub(crate) fn has_key(&self, p: &JsProto, k: usize) -> bool {
-        self.keys.contains_key(&(std::ptr::from_ref(p) as usize, k))
+        place(fb, pins, self.all().lists.get(&(words.len(), grows))?, None, words, super::mem::elem(), miss)
     }
 
     /// `IcFieldSpec::key`.
-    pub(crate) fn key(&self, p: *const u8, k: usize) -> Option<(u64, Pin)> {
-        self.keys.get(&(p as usize, k)).cloned()
+    pub(crate) fn key(&self, p: *const u8, k: usize) -> Option<(u64, Shared)> {
+        self.looks(p.cast()).find_map(|look| look.key(k)).cloned()
+    }
+
+    /// The word of the string that is the name of constant `k` of `p`.
+    fn name(&self, p: *const u8, k: usize) -> Option<u64> {
+        self.looks(p.cast()).find_map(|look| look.key(k)).map(|key| key.0)
     }
 }
 
@@ -2485,7 +2351,7 @@ fn name_guards<'v>(
     words: lumen_vm::bytecode::jit::Bound,
     miss: Block,
 ) -> Option<&'v Named> {
-    let name = view.names.get(&(std::ptr::from_ref(p) as usize, pc))?;
+    let name = view.looks(p).find_map(|look| look.names.get(&pc))?;
     use lumen_vm::bytecode::jit::Bound;
     let env = match words {
         // SAFETY: the unit being built keeps the words.
@@ -2502,10 +2368,10 @@ fn name_guards<'v>(
     };
     if let Some(env) = env {
         guard(fb, env, miss);
-        pins.push(name.pin.clone());
+        pins.push(std::rc::Rc::new(name.pin.clone()));
     }
-    if let Some(flag) = name.flag {
-        let at = fb.iconst(PTR, flag as i64);
+    if name.given {
+        let at = fb.iconst(PTR, view.given.as_ref()?.flag()?.at() as i64);
         lumen_vm::bytecode::jit::steady_guard(fb, at, miss);
     }
     for &(addr, want) in &name.gens {
@@ -2537,9 +2403,9 @@ pub(crate) fn global_get(
     let l = layout()?;
     let (env, shape, slot) = match name_guards(fb, view, pins, p, pc, words?, miss)? {
         // It is of the object that the scopes end at, whichever realm runs.
-        Named::Global { steady: Some(steady), .. } => {
-            steady.guard(fb, miss);
-            return Some(GlobalAt::Known(steady.what));
+        Named::Global { steady: Some(known), .. } => {
+            view.steady(*known)?.guard(fb, miss);
+            return Some(GlobalAt::Known(*known));
         }
         Named::Global { env, shape, slot, .. } => (*env, *shape, *slot),
         Named::Binding { word: Some(word), .. } => return Some(GlobalAt::Known(Known::Word(*word))),
@@ -2571,19 +2437,18 @@ pub(crate) fn global_set(
     use lumen_vm::bytecode::jit::GlobalPlace;
     match name_guards(fb, view, pins, p, pc, words, miss)? {
         Named::Binding { at, assigned: true, .. } => Some(GlobalPlace::Value(fb.iconst(PTR, *at as i64), 0)),
-        Named::Global { steady: Some(steady), .. } => {
-            let Known::Place(at) = steady.what else { return None };
-            steady.guard(fb, miss);
-            Some(GlobalPlace::Word(fb.iconst(PTR, at as i64)))
+        Named::Global { steady: Some(known @ Known::Place(at)), .. } => {
+            view.steady(*known)?.guard(fb, miss);
+            Some(GlobalPlace::Word(fb.iconst(PTR, *at as i64)))
         }
         _ => None,
     }
 }
 
-/// The word that code will know for the value of `steady`.
+/// The word that code has for what is `known`.
 #[cfg(feature = "jit")]
-fn word_of(steady: &Steady) -> Option<u64> {
-    if let Known::Word(word) = steady.what { Some(word) } else { None }
+fn word_of(known: Known) -> Option<u64> {
+    if let Known::Word(word) = known { Some(word) } else { None }
 }
 
 /// The object of a word, of one that something keeps.
@@ -2668,9 +2533,10 @@ pub(crate) fn instance_word(
     use crate::value::PackedValue;
     const MOST: usize = 4;
     let l = layout()?;
-    let steady = View::at(view).classes.get(&fb.func.const_bits(class)?)?;
-    let Known::Word(proto) = steady.what else { return None };
-    steady.guard(fb, miss);
+    let view = View::at(view);
+    let &known = view.all().classes.get(&fb.func.const_bits(class)?)?;
+    let proto = word_of(known)?;
+    view.steady(known)?.guard(fb, miss);
     let [no, yes] = [false, true].map(|b| fb.iconst(Type::I64, PackedValue::bits_of(&crate::value::Value::Bool(b)) as i64));
     let done = fb.create_block();
     let found = fb.append_block_param(done, Type::I64);
@@ -2967,17 +2833,18 @@ pub(crate) fn character_word(
 /// `Lang::JIT_KIND_FIELD`: the methods of strings and numbers.
 #[cfg(feature = "jit")]
 pub(crate) fn kind_field(view: &View, p: &JsProto, pc: usize) -> Option<(u8, Steady)> {
-    view.kinds.get(&(std::ptr::from_ref(p) as usize, pc)).cloned()
+    let &(tag, known) = view.looks(p).find_map(|look| look.kinds.get(&pc))?;
+    Some((tag, view.steady(known)?))
 }
 
-/// `Lang::JIT_STEADY_FIELD`: what [`View::look_field`] found.
+/// `Lang::JIT_STEADY_FIELD`: what [`Look::look_field`] found.
 #[cfg(feature = "jit")]
 pub(crate) fn steady_field(view: &View, object: u64, p: &JsProto, k: usize) -> Option<Steady> {
-    view.fields.get(&(object, std::ptr::from_ref(p) as usize, k)).copied()
+    view.steady(*view.looks(p).find_map(|look| look.fields.get(&(object, k)))?)
 }
 
-/// `Lang::JIT_STEADY_CELL`: what [`View::look_cell`] found.
+/// `Lang::JIT_STEADY_CELL`: what [`Look::look_cell`] found.
 #[cfg(feature = "jit")]
 pub(crate) fn steady_cell(view: &View, cell: u64) -> Option<Steady> {
-    view.cells.get(&cell).copied()
+    view.steady(*view.all().cells.get(&cell)?)
 }

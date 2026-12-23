@@ -16,8 +16,6 @@ use lumen_codegen::ir::AliasClass;
 use lumen_vm::bytecode::jit::{WordFn, WordGives, WordInlineFn, WordMakes};
 use lumen_vm::heap::Ref;
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
-use std::sync::Arc;
 
 type Run = fn(&mut Interp, &Value, &[Value]) -> Option<Value>;
 
@@ -167,7 +165,7 @@ unsafe fn words<const N: usize>(lang: *mut u8, q: &Quick, this: u64, given: [u64
 pub(crate) struct Unchanged {
     /// The first of them, a prototype.
     proto: usize,
-    flags: Vec<Arc<AtomicU32>>,
+    flags: Vec<lumen_vm::heap::Flag>,
 }
 
 impl Unchanged {
@@ -178,7 +176,7 @@ impl Unchanged {
 
     #[inline]
     fn holds(&self, proto: &Gc) -> bool {
-        self.proto == Gc::as_ptr(proto) as usize && self.flags.iter().all(|f| f.load(Relaxed) == 1)
+        self.proto == Gc::as_ptr(proto) as usize && self.flags.iter().all(|f| f.holds())
     }
 }
 
@@ -313,7 +311,7 @@ fn cursors_proof(i: &Interp, proto: &Gc) -> Option<()> {
     }
     let proof = Unchanged::of(&[proto, above])?;
     let mut all = i.lang.quick.cursors.borrow_mut();
-    all.retain(|p| p.flags.iter().all(|f| f.load(Relaxed) == 1));
+    all.retain(|p| p.flags.iter().all(|f| f.holds()));
     all.push(proof);
     Some(())
 }
@@ -668,7 +666,7 @@ fn views_proof(i: &Interp, proto: &Gc, kind: crate::value::TaKind) -> Option<()>
     }
     let proof = Unchanged::of(&[proto, above, ctor, maker])?;
     let mut all = i.lang.quick.views.borrow_mut();
-    all.retain(|p| p.flags.iter().all(|f| f.load(Relaxed) == 1));
+    all.retain(|p| p.flags.iter().all(|f| f.holds()));
     all.push(proof);
     Some(())
 }

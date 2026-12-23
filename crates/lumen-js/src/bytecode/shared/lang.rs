@@ -274,6 +274,10 @@ impl Lang for JsLang {
     type JitView = super::emit::layout::View;
     #[cfg(not(feature = "jit"))]
     type JitView = ();
+    #[cfg(feature = "jit")]
+    type JitLook = super::emit::layout::Look;
+    #[cfg(not(feature = "jit"))]
+    type JitLook = ();
     type ProtoData = Data;
 
     // `===`: undefined and null are units, booleans, numbers and objects compare by payload,
@@ -443,7 +447,7 @@ impl Lang for JsLang {
 
     #[cfg(feature = "jit")]
     fn jit_record(
-        p: &lumen_vm::bytecode::Proto<Self>, _: usize, insn: &Insn, _: Option<&std::rc::Rc<dyn std::any::Any>>,
+        p: &lumen_vm::bytecode::Proto<Self>, _: usize, insn: &Insn, _: Option<&lumen_vm::bytecode::jit::Pin>,
     ) -> Option<lumen_vm::bytecode::jit::RecordMake<Self>> {
         ((ext::IR..ext::IR_END).contains(&insn.opcode())).then(|| crate::ir::runtime::jit_record(p, insn)).flatten()
     }
@@ -1203,8 +1207,23 @@ impl Lang for JsLang {
     const JIT_GLOBAL_CLASS: lumen_codegen::ir::AliasClass = super::emit::layout::VARIABLE_CLASS;
 
     #[cfg(feature = "jit")]
-    fn jit_view(&mut self, given: std::rc::Rc<lumen_vm::bytecode::jit::Given<Self>>) -> Self::JitView {
+    fn jit_view(&mut self, given: std::sync::Arc<lumen_vm::bytecode::jit::Given<Self>>) -> Self::JitView {
         super::emit::layout::View::new(&self.0, given)
+    }
+
+    #[cfg(feature = "jit")]
+    fn jit_look_at(&mut self, given: std::sync::Arc<lumen_vm::bytecode::jit::Given<Self>>) -> Self::JitLook {
+        super::emit::layout::Look::new(&self.0, given)
+    }
+
+    #[cfg(feature = "jit")]
+    fn jit_still(&self, look: &Self::JitLook, p: &lumen_vm::bytecode::Proto<Self>) -> bool {
+        look.still(p)
+    }
+
+    #[cfg(feature = "jit")]
+    fn jit_saw(&mut self, view: &mut Self::JitView, p: &lumen_vm::bytecode::Proto<Self>, walk: &std::sync::Arc<lumen_vm::bytecode::jit::Walk<Self>>) {
+        view.saw(p, walk);
     }
 
     fn first_line(p: &lumen_vm::bytecode::Proto<Self>) -> u32 {
@@ -1220,43 +1239,43 @@ impl Lang for JsLang {
     }
 
     #[cfg(feature = "jit")]
-    fn jit_look(&mut self, view: &mut Self::JitView, p: &lumen_vm::bytecode::Proto<Self>, pc: usize, insn: &Insn, object: Option<u64>) -> Option<u64> {
+    fn jit_look(&mut self, look: &mut Self::JitLook, p: &lumen_vm::bytecode::Proto<Self>, pc: usize, insn: &Insn, object: Option<u64>) -> Option<u64> {
         if insn.op().is_none() {
-            view.look_made(&self.0, p, insn);
+            look.look_made(&self.0, p, insn);
             if let Some(class) = object.filter(|_| crate::ir::runtime::is_instance_of(insn)) {
-                view.look_class(&self.0, class);
+                look.look_class(&self.0, class);
             }
             return None;
         }
-        if matches!(insn.op(), Some(lumen_vm::bytecode::Op::GetField | lumen_vm::bytecode::Op::SetField)) && !view.has_key(p, insn.k()) {
-            view.look_key(p, insn.k(), field_key(&mut self.0, p, insn.k()));
+        if matches!(insn.op(), Some(lumen_vm::bytecode::Op::GetField | lumen_vm::bytecode::Op::SetField)) {
+            look.look_key(insn.k(), || field_key(&mut self.0, p, insn.k()));
         }
         match insn.op() {
             Some(lumen_vm::bytecode::Op::GetField) => {}
-            Some(lumen_vm::bytecode::Op::GetUpvalCell) => return view.look_cell(object?),
+            Some(lumen_vm::bytecode::Op::GetUpvalCell) => return look.look_cell(object?),
             Some(lumen_vm::bytecode::Op::SetUpvalCell) => {
-                view.write_cell(object?);
+                look.write_cell(object?);
                 return None;
             }
             Some(lumen_vm::bytecode::Op::SetField) => {
-                view.look_shapes(p, insn.k(), site_ways(p.ic(insn.ic())));
+                look.look_shapes(insn.k(), site_ways(p.ic(insn.ic())));
                 return None;
             }
-            _ => return view.look_name(&self.0, p, pc, insn),
+            _ => return look.look_name(&self.0, p, pc, insn),
         }
-        view.look_kind(&self.0, p, (pc, insn.k()), site_ways(p.ic(insn.ic())));
-        view.look_field(object?, p, insn.k())
+        look.look_kind(&self.0, p, (pc, insn.k()), site_ways(p.ic(insn.ic())));
+        look.look_field(object?, p, insn.k())
     }
 
     #[cfg(feature = "jit")]
     fn jit_look_new(
-        &mut self, view: &mut Self::JitView, (_, pc): (&lumen_vm::bytecode::Proto<Self>, usize), insn: &Insn,
-        held: &dyn Fn(usize) -> Option<u64>, by: Option<&std::rc::Rc<dyn std::any::Any>>,
+        &mut self, look: &mut Self::JitLook, (_, pc): (&lumen_vm::bytecode::Proto<Self>, usize), insn: &Insn,
+        held: &dyn Fn(usize) -> Option<u64>, by: Option<&lumen_vm::bytecode::jit::Pin>,
     ) -> Option<(u64, lumen_vm::bytecode::jit::RecordMake<Self>)> {
         if insn.opcode() != ext::NEW_PREP {
             return None;
         }
-        view.look_new(&mut self.0, pc, insn, held(insn.a()), by)
+        look.look_new(&mut self.0, pc, insn, held(insn.a()), by)
     }
 
     #[cfg(feature = "jit")]
@@ -1388,7 +1407,7 @@ impl Lang for JsLang {
     #[cfg(feature = "jit")]
     const JIT_JOIN: Option<lumen_vm::bytecode::jit::JoinSpec> = Some(lumen_vm::bytecode::jit::JoinSpec {
         tag: super::emit::TAG_STR,
-        of: || std::rc::Rc::new(super::emit::records::Joined),
+        of: || std::sync::Arc::new(super::emit::records::Joined),
         others: 1 | 1 << 2 | 1 << 3 | 1 << 4,
         // SAFETY: the shared JIT passes a prototype of this language.
         adds: |p, after| unsafe { &*p.cast::<lumen_vm::bytecode::Proto<JsLang>>() }.data.mark(after).is_none(),
@@ -1483,9 +1502,9 @@ impl Lang for JsLang {
     }
 
     #[cfg(feature = "jit")]
-    fn jit_entry_list(p: &lumen_vm::bytecode::Proto<Self>, r: usize, count: usize) -> Option<std::rc::Rc<dyn lumen_vm::bytecode::jit::RecordKind>> {
+    fn jit_entry_list(p: &lumen_vm::bytecode::Proto<Self>, r: usize, count: usize) -> Option<std::sync::Arc<dyn lumen_vm::bytecode::jit::RecordKind>> {
         use super::emit::records::{Arguments, List};
-        Some(if p.data.chunk().list_in(r)? { std::rc::Rc::new(List::of(count)) } else { std::rc::Rc::new(Arguments { count, callee: names_function(p) }) })
+        Some(if p.data.chunk().list_in(r)? { std::sync::Arc::new(List::of(count)) } else { std::sync::Arc::new(Arguments { count, callee: names_function(p) }) })
     }
 
     #[cfg(feature = "jit")]
@@ -1518,14 +1537,14 @@ impl Lang for JsLang {
         unpack: crate::ir::runtime::unpacks,
         extend: crate::ir::runtime::extends,
         append: crate::ir::runtime::appends,
-        list: |count, grows| std::rc::Rc::new(super::emit::records::List { count, grows }),
+        list: |count, grows| std::sync::Arc::new(super::emit::records::List { count, grows }),
         given: crate::builtins::collections::given_elements,
         entry: Some(crate::builtins::collections::word_entry),
         step: Some(super::emit::layout::step_entry),
         start_entries: Some(crate::ir::runtime::word_start),
         usual_entries: super::emit::layout::usual_cursors,
         pairs: |at| crate::builtins::collections::LoopAt::of(at).is_some_and(|at| at.kind == 2),
-        pair: || std::rc::Rc::new(super::emit::records::List::of(2)),
+        pair: || std::sync::Arc::new(super::emit::records::List::of(2)),
     });
 
     #[cfg(feature = "jit")]
@@ -1795,7 +1814,7 @@ fn field_get(
 
 /// What `IcFieldSpec::key` gives: the string of the name, one for each name.
 #[cfg(feature = "jit")]
-fn field_key(i: &mut Interp, p: &lumen_vm::bytecode::Proto<JsLang>, k: usize) -> Option<(u64, std::rc::Rc<dyn std::any::Any>)> {
+fn field_key(i: &mut Interp, p: &lumen_vm::bytecode::Proto<JsLang>, k: usize) -> Option<(u64, lumen_vm::bytecode::jit::Pin)> {
     let Value::Num(n) = p.consts.get(k)? else { return None };
     let name = p.data.chunk().names.get(*n as usize)?;
     if name.as_bytes().first().is_none_or(|b| b.is_ascii_digit() || *b == 0) {
@@ -1803,7 +1822,8 @@ fn field_key(i: &mut Interp, p: &lumen_vm::bytecode::Proto<JsLang>, k: usize) ->
     }
     let text = i.text_of(name);
     let word = crate::value::PackedValue::bits_of(&Value::Str(text.clone()));
-    Some((word, std::rc::Rc::new(text)))
+    #[allow(clippy::arc_with_non_send_sync)]
+    Some((word, std::sync::Arc::new(text)))
 }
 
 /// The ways of a site by its first one (`FieldSet`'s `cells`).

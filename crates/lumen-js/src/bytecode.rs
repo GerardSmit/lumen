@@ -76,7 +76,7 @@ pub enum Tier {
 /// too. Deeper hits, exotics (arrays), and shape misses fall back to the key-checked walk.
 ///
 /// [object shapes]: crate::value::Props::shape
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct IcState {
     pub recv_shape: u32,
     pub holder_shape: u32,
@@ -181,7 +181,7 @@ pub const IC_CREATE: u8 = 0xFD;
 /// `let`/`const`/`class` is an insert), and the last scope's parent must be this interp's global
 /// scope. No chain scope is a `with` scope (fixed at creation). Only the native code reads this
 /// mode.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 pub struct NameIc {
     /// `Rc::as_ptr` of the scope at cache time (0 = empty). Low tag bits (scope allocations
     /// are ≥8-aligned): bit 0 = global-object mode; bit 1 = depth-1 mode, where the pointer
@@ -214,6 +214,14 @@ pub(crate) struct NameProof {
     /// The scopes that have to stay as they are.
     pub scopes: Vec<Env>,
     pub holder: NameHolder,
+}
+
+/// The state of a name's cache: [`Chunk::name_proof`] gives the same as long as that stays.
+#[cfg(feature = "jit")]
+#[derive(PartialEq)]
+pub(crate) struct NameState {
+    ic: NameIc,
+    path: Option<(usize, usize, u32)>,
 }
 
 #[cfg(feature = "jit")]
@@ -1001,6 +1009,12 @@ impl Chunk {
     #[cfg(feature = "jit")]
     pub(crate) fn name_proof(&self, c: u32) -> Option<NameProof> {
         self.name_static_proof(c).or_else(|| self.name_binding_proof(c)).or_else(|| self.name_paths.get(c as usize)?.borrow().as_ref()?.proof())
+    }
+
+    #[cfg(feature = "jit")]
+    pub(crate) fn name_state(&self, c: u32) -> NameState {
+        let path = self.name_paths[c as usize].borrow().as_ref().map(name_path::NamePath::state);
+        NameState { ic: self.name_caches[c as usize].get(), path }
     }
 
     /// [`Chunk::name_proof`] of a binding of the running environment itself.

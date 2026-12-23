@@ -40,7 +40,7 @@ pub(super) fn int_bits(k: u8, x: i64, y: i64) -> Option<i64> {
 }
 
 /// Per-site inline-cache state: words that native code reads by their number.
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 #[repr(transparent)]
 pub struct PyIc([u64; 4]);
 
@@ -123,6 +123,7 @@ impl Lang for Interp {
     type Ic = PyIc;
     type ProtoData = PyProto;
     type JitView = ();
+    type JitLook = ();
 
     const HAS_INT: bool = true;
     const BIND_ARGS: bool = true;

@@ -60,7 +60,8 @@ fn new_prep(l: &mut JsLang, th: &mut JsThread, cx: &ExtCtx<'_, JsLang>) -> Resul
     #[cfg(feature = "jit")]
     if let Value::Obj(c) = &callee {
         // Weak: the code of a method must not keep its class.
-        let by = || Some(std::rc::Rc::new(crate::value::Gc::downgrade(c)) as std::rc::Rc<dyn std::any::Any>);
+        #[allow(clippy::arc_with_non_send_sync)]
+        let by = || Some(std::sync::Arc::new(crate::value::Gc::downgrade(c)) as lumen_vm::bytecode::jit::Pin);
         cx.proto.jit.note_maker(cx.pc + cx.insn.len as usize - 1, crate::value::Gc::as_ptr(c) as usize, by);
     }
     let r = match r {

@@ -195,8 +195,12 @@ pub trait Lang: Sized + 'static {
     type Ic: IcSlot;
     /// What the emitters of native code read of the language's state, as it was when a compile was
     /// asked for ([`Lang::jit_view`]): they run on another thread. `()` when they read none. All
-    /// its counted references are its own: what it shares with the language it holds behind them.
+    /// its counted references are its own, or counted atomically: what it shares with the language it
+    /// holds behind them.
     type JitView: Default + 'static;
+    /// What there was to find for them in one function ([`Lang::jit_look`]). Compiles of all functions
+    /// that call it share that, on several threads.
+    type JitLook: Default + 'static;
     /// Language data on each prototype.
     type ProtoData;
 
@@ -1276,39 +1280,57 @@ pub trait Lang: Sized + 'static {
     /// The state [`Lang::JitView`] is of, without what single instructions need. What it takes for given
     /// it asks of `given`, which the code keeps.
     #[cfg(feature = "jit")]
-    fn jit_view(&mut self, given: std::rc::Rc<super::jit::Given<Self>>) -> Self::JitView {
+    fn jit_view(&mut self, given: std::sync::Arc<super::jit::Given<Self>>) -> Self::JitView {
         let _ = given;
         Self::JitView::default()
     }
-    /// Add to `view` what the emitters need to know for the instruction `insn` at `pc` of `p`: one of
+    /// The same for the instructions of a function that is looked at now.
+    #[cfg(feature = "jit")]
+    fn jit_look_at(&mut self, given: std::sync::Arc<super::jit::Given<Self>>) -> Self::JitLook {
+        let _ = given;
+        Self::JitLook::default()
+    }
+    /// Whether what `look` has of `p` is still so as far as that shows in what the language itself keeps
+    /// with the function: what is taken for given and the caches in [`Proto`] are as they were.
+    #[cfg(feature = "jit")]
+    fn jit_still(&self, look: &Self::JitLook, p: &Proto<Self>) -> bool {
+        let _ = (look, p);
+        true
+    }
+    /// `view` is of a unit that has the function `p`, in which `walk` found what the emitters need.
+    #[cfg(feature = "jit")]
+    fn jit_saw(&mut self, view: &mut Self::JitView, p: &Proto<Self>, walk: &std::sync::Arc<super::jit::Walk<Self>>) {
+        let _ = (view, p, walk);
+    }
+    /// Add to `look` what the emitters need to know for the instruction `insn` at `pc` of `p`: one of
     /// the language, or a read or write of a global, of a field or of a captured cell. `object`: the
     /// object of the field or the cell, or the first argument of a [`Lang::jit_ext_words`], if code will be
     /// compiled to know it. The word of the value that code will be compiled to know the instruction reads.
     #[cfg(feature = "jit")]
-    fn jit_look(&mut self, view: &mut Self::JitView, p: &Proto<Self>, pc: usize, insn: &Insn, object: Option<u64>) -> Option<u64> {
-        let _ = (view, p, pc, insn, object);
+    fn jit_look(&mut self, look: &mut Self::JitLook, p: &Proto<Self>, pc: usize, insn: &Insn, object: Option<u64>) -> Option<u64> {
+        let _ = (look, p, pc, insn, object);
         None
     }
     /// The object that the extension instruction `insn` at `pc` of `p` makes by calling a function, with the
     /// word of that: `held` gives the words of the values that registers will be known to hold before it,
-    /// and `by` is what all objects so far were made by ([`super::jit::ProtoJit::note_maker`]). It
-    /// is looked at when `view` has every instruction ([`Lang::jit_looked`]).
+    /// and `by` is what all objects so far were made by ([`super::jit::ProtoJit::note_maker`]). What
+    /// they inherit is looked for when the unit has every function ([`Lang::jit_looked`]).
     #[cfg(feature = "jit")]
     fn jit_look_new(
         &mut self,
-        view: &mut Self::JitView,
+        look: &mut Self::JitLook,
         (p, pc): (&Proto<Self>, usize),
         insn: &Insn,
         held: &dyn Fn(usize) -> Option<u64>,
-        by: Option<&std::rc::Rc<dyn std::any::Any>>,
+        by: Option<&super::jit::Pin>,
     ) -> Option<(u64, super::jit::RecordMake<Self>)> {
-        let _ = (view, p, pc, insn, held, by);
+        let _ = (look, p, pc, insn, held, by);
         None
     }
     /// The next call is that of a function that fills an object ([`super::jit::RecordFill::call`]).
     #[cfg(feature = "jit")]
     fn jit_fills(&mut self) {}
-    /// `view` has got every instruction and maker of the unit.
+    /// `view` has got every function of the unit.
     #[cfg(feature = "jit")]
     fn jit_looked(&mut self, view: &mut Self::JitView) {
         let _ = view;
@@ -1550,7 +1572,7 @@ pub trait Lang: Sized + 'static {
     /// The list of so many values that register `r` of `p` holds at entry ([`EntryReg::List`]). A call
     /// makes a new one.
     #[cfg(feature = "jit")]
-    fn jit_entry_list(p: &Proto<Self>, r: usize, count: usize) -> Option<std::rc::Rc<dyn super::jit::RecordKind>> {
+    fn jit_entry_list(p: &Proto<Self>, r: usize, count: usize) -> Option<std::sync::Arc<dyn super::jit::RecordKind>> {
         let _ = (p, r, count);
         None
     }
@@ -1645,10 +1667,10 @@ pub trait Lang: Sized + 'static {
     }
     /// The object extension instruction `insn` at `pc` of `p` makes, when all it does is make one of
     /// values it has, or did so far (see [`super::jit::RecordMake`]). `by` is what all of them were made
-    /// by ([`super::jit::ProtoJit::note_maker`]), in an `Rc` that belongs to the caller's thread: only
-    /// what never changes may be read of it.
+    /// by ([`super::jit::ProtoJit::note_maker`]). A compile thread asks: only what never changes may be
+    /// read of it.
     #[cfg(feature = "jit")]
-    fn jit_record(p: &Proto<Self>, pc: usize, insn: &Insn, by: Option<&std::rc::Rc<dyn std::any::Any>>) -> Option<super::jit::RecordMake<Self>> {
+    fn jit_record(p: &Proto<Self>, pc: usize, insn: &Insn, by: Option<&super::jit::Pin>) -> Option<super::jit::RecordMake<Self>> {
         let _ = (p, pc, insn, by);
         None
     }

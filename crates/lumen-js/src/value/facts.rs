@@ -3,7 +3,7 @@
 use super::props::{expect_value, expects_writes};
 use super::{Callable, Exotic, Gc, Object, PackedValue, Props, Value};
 use crate::bytecode::shared::JsLang;
-use lumen_vm::bytecode::jit::{Given, Known, Steady};
+use lumen_vm::bytecode::jit::{Given, Known};
 use lumen_vm::heap::Fact;
 
 /// The data property `name` at `place` has the value `word`.
@@ -104,7 +104,7 @@ fn value_of(word: u64) -> Value {
 /// What there is to know of the data property `name` of `o` at `slot`: its value, or where that is, as when
 /// the code `writes` there. A write that never was over a value says nothing of the ones to come: it is
 /// left to what tells of it.
-pub(crate) fn property(o: &Gc, name: &str, slot: usize, writes: bool, given: &Given<JsLang>) -> Option<Steady> {
+pub(crate) fn property(o: &Gc, name: &str, slot: usize, writes: bool, given: &Given<JsLang>) -> Option<Known> {
     let (word, place, shape) = {
         let b = o.try_borrow().ok()?;
         (b.props.data_word(slot)?, b.props.place_of(slot), b.props.shape())
@@ -118,10 +118,10 @@ pub(crate) fn property(o: &Gc, name: &str, slot: usize, writes: bool, given: &Gi
     let tries = if function { TRIES_FUNCTION } else { TRIES };
     if !writes && ended < tries && rely(o, given, (VALUE, at), name, word) {
         given.keep(v);
-        return Some(given.steady(Known::Word(word)));
+        return Some(Known::Word(word));
     }
     let place = place.filter(|_| ended < TRIES_PLACE)?;
-    rely(o, given, (PLACE, at), name, place as u64).then(|| given.steady(Known::Place(place)))
+    rely(o, given, (PLACE, at), name, place as u64).then_some(Known::Place(place))
 }
 
 /// The object from `o` on up its prototypes that has a property `name`, with its slot, `lacking` having
@@ -152,13 +152,13 @@ pub(crate) fn has(o: &Gc, name: &str) -> bool {
 
 /// What there is to know of the property `name` that `o` has or inherits. Arrays are left out: code that
 /// writes their elements asks whether anything is relied on.
-pub(crate) fn lookup(o: &Gc, name: &str, given: &Given<JsLang>) -> Option<Steady> {
+pub(crate) fn lookup(o: &Gc, name: &str, given: &Given<JsLang>) -> Option<Known> {
     if o.try_borrow().ok()?.exotic.is_array() {
         return None;
     }
     match find(o, name, |o| lacks(o, name, given))? {
         Some((o, slot)) => property(&o, name, slot, false, given),
-        None => Some(given.steady(Known::Word(PackedValue::bits_of(&Value::Undefined)))),
+        None => Some(Known::Word(PackedValue::bits_of(&Value::Undefined))),
     }
 }
 
@@ -189,19 +189,19 @@ fn lacks(o: &Gc, name: &str, given: &Given<JsLang>) -> bool {
 
 /// The value of `prototype` of the function `class` when that alone tells its instances: its prototype is
 /// `functions`, whose method of the name `asks` cannot change, and it has none of its own.
-pub(crate) fn class(class: &Gc, functions: &Gc, asks: &str, given: &Given<JsLang>) -> Option<Steady> {
+pub(crate) fn class(class: &Gc, functions: &Gc, asks: &str, given: &Given<JsLang>) -> Option<Known> {
     let slot = {
         let b = class.try_borrow().ok().filter(|b| matches!(b.call, Callable::User(_)) && b.tells(asks))?;
         let usual = b.proto.as_ref().is_some_and(|p| Gc::ptr_eq(p, functions)) && b.props.slot_of(asks).is_none();
         b.props.slot_of("prototype").filter(|_| usual)?
     };
     let proto = property(class, "prototype", slot, false, given)?;
-    let object = matches!(proto.what, Known::Word(w) if matches!(value_of(w), Value::Obj(_)));
+    let object = matches!(proto, Known::Word(w) if matches!(value_of(w), Value::Obj(_)));
     (object && lacks(class, asks, given)).then_some(proto)
 }
 
 /// The value of the variable that `cell` is for, when nothing wrote over a value it had.
-pub(crate) fn variable(cell: &Gc, given: &Given<JsLang>) -> Option<Steady> {
+pub(crate) fn variable(cell: &Gc, given: &Given<JsLang>) -> Option<Known> {
     let word = {
         let b = cell.try_borrow().ok()?;
         let Callable::Cell(v) = &b.call else { return None };
@@ -214,7 +214,7 @@ pub(crate) fn variable(cell: &Gc, given: &Given<JsLang>) -> Option<Steady> {
         return None;
     }
     given.keep(value_of(word));
-    Some(given.steady(Known::Word(word)))
+    Some(Known::Word(word))
 }
 
 /// The shape of `o` and the slot of its data property `name`, if that has a value other than undefined.

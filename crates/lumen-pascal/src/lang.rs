@@ -154,6 +154,7 @@ impl Lang for Runtime {
     type Ic = Ic;
     type ProtoData = PasProto;
     type JitView = ();
+    type JitLook = ();
 
     const HAS_INT: bool = true;
     const TYPED_ARITH: bool = true;

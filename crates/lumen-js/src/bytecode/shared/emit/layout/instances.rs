@@ -1,20 +1,22 @@
 //! The objects of constructors: what a unit knows of all that have one prototype, and those that native
 //! code has not made yet.
 
-use std::cell::{Cell, OnceCell};
+use std::cell::Cell;
 use std::mem::offset_of;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use lumen_codegen::ir::{AliasClass, MemFlags};
 use lumen_codegen::{Block, FunctionBuilder, IntCC, MemKind, Type, Value as IrValue};
-use lumen_vm::bytecode::jit::{Known, RecordBy, RecordField, RecordFill, RecordKind, RecordMake, Steady, MOST_VALUES};
+use lumen_vm::bytecode::jit::{Known, Pin as Shared, RecordBy, RecordField, RecordFill, RecordKind, RecordMake, Steady, MOST_VALUES};
 use lumen_vm::bytecode::Insn;
 
 use super::super::mem::RECORD_WRITES;
 use super::super::records::{given, handle_of, record_busy};
 use super::super::{PTR, PTR_MEM, TAG_OBJ};
-use super::{cmp_imm, guard, object_of, place, Pin, Placed, Shaped, View};
+use super::look::of_arrays;
+use super::{cmp_imm, guard, object_of, place, word_of, Look, Pin, Placed, Shaped, View};
 use crate::bytecode::ctor_plan::{self, CtorPlan, PlanSrc};
 use crate::bytecode::shared::lang::{field_text, site_ways, JsLang};
 use crate::bytecode::{IcState, IC_CREATE};
@@ -24,28 +26,26 @@ use crate::value::{facts, Callable, Gc, Object, PackedValue, Property, Props, Sp
 
 /// The objects with one prototype.
 pub(super) struct Family {
-    /// The word of the prototype, which the unit keeps.
+    /// The word of the prototype, which what found it keeps.
     proto: u64,
     /// The number of the place that makes them, if it has one, and how many properties they get in the
     /// end, as far as that was seen.
     room: (u8, usize),
     /// How one without properties is placed.
-    empty: Option<Rc<Placed>>,
-    /// What they inherit, once all functions of the unit were looked at.
-    names: OnceCell<FastMap<Box<str>, Inherits>>,
+    empty: Option<Arc<Placed>>,
 }
 
 /// What a name is of an object that has no property of that name itself.
-struct Inherits {
+pub(super) struct Inherits {
     /// What reading it gives.
-    value: Option<Steady>,
+    value: Option<Known>,
     /// A store gives the object the property.
     creates: bool,
 }
 
 #[derive(Clone, PartialEq)]
 struct Key {
-    name: Rc<str>,
+    name: Arc<str>,
     private: bool,
 }
 
@@ -58,12 +58,12 @@ struct ShapeCell {
 }
 
 impl ShapeCell {
-    fn of(shape: Option<(u32, usize)>) -> Rc<ShapeCell> {
+    fn of(shape: Option<(u32, usize)>) -> Arc<ShapeCell> {
         let cell = ShapeCell::default();
         if let Some(shape) = shape {
             cell.set(shape);
         }
-        Rc::new(cell)
+        Arc::new(cell)
     }
 
     fn get(&self) -> Option<(u32, usize)> {
@@ -77,14 +77,14 @@ impl ShapeCell {
     }
 
     /// The shape for `count` values in native code, from here unless it is known.
-    fn emit(self: &Rc<Self>, fb: &mut FunctionBuilder, pins: &mut Vec<Pin>, count: usize, miss: Block) -> Shaped {
+    fn emit(self: &Arc<Self>, fb: &mut FunctionBuilder, pins: &mut Vec<Pin>, count: usize, miss: Block) -> Shaped {
         let near = |id: u64| (id | u64::from(SHAPE_NEAR) << 32) as i64;
         if let Some((id, handle)) = self.get() {
             let handle = fb.iconst(PTR, handle as i64);
             return Shaped { handle, id: fb.iconst(Type::I64, near(u64::from(id) << 32)), count };
         }
-        pins.push(self.clone());
-        let at = fb.iconst(PTR, Rc::as_ptr(self) as i64);
+        pins.push(Rc::new(self.clone()));
+        let at = fb.iconst(PTR, Arc::as_ptr(self) as i64);
         let flags = MemFlags::DEFAULT.notrap();
         let handle = fb.load_with(PTR_MEM, at, offset_of!(ShapeCell, handle) as i32, flags);
         let known = cmp_imm(fb, IntCC::Ne, PTR, handle, 0);
@@ -97,11 +97,11 @@ impl ShapeCell {
 
 /// Ordinary objects of a [`Family`] that have these properties, all plain data, in this order.
 struct Instances {
-    family: Rc<Family>,
+    family: Arc<Family>,
     keys: Vec<Key>,
-    shape: Rc<ShapeCell>,
+    shape: Arc<ShapeCell>,
     /// Keeps the values that the constructor itself gives.
-    _plan: Option<Rc<Rc<CtorPlan>>>,
+    _plan: Option<Rc<CtorPlan>>,
 }
 
 impl Instances {
@@ -141,8 +141,14 @@ impl Instances {
     fn next_shape<'a>(&self, view: &View, ways: impl Iterator<Item = &'a Cell<IcState>>) -> Option<(u32, usize)> {
         let now = if self.keys.is_empty() { 0 } else { self.shape.get()?.0 };
         let to = ways.map(Cell::get).find(|way| way.depth == IC_CREATE && way.recv_shape & !SHAPE_PLACE == now)?.holder_shape;
-        let &(handle, count) = view.shapes.get(&to)?;
+        let &(handle, count) = view.all().shapes.get(&to)?;
         (count as usize == self.keys.len() + 1).then_some((to & !SHAPE_PLACE, handle))
+    }
+
+    /// What the name that the constant `k` of the prototype `q` is, none of theirs, is of them in the unit
+    /// of `view`.
+    fn inherits_in<'v>(&self, view: &'v View, q: *const u8, k: usize) -> Option<&'v Inherits> {
+        view.inherited.get(&self.family.proto)?.get(&view.name(q, k)?)
     }
 
     /// Which field the constant `k` of the prototype `q` names, and that name.
@@ -162,29 +168,32 @@ impl RecordKind for Instances {
         self.named(q, k)?.1
     }
 
-    fn inherited(&self, _: *const u8, q: *const u8, k: usize) -> Option<Steady> {
-        self.family.names.get()?.get(self.named(q, k)?.0)?.value
+    fn inherited(&self, view: *const u8, q: *const u8, k: usize) -> Option<Steady> {
+        let view = View::at(view);
+        view.steady(self.inherits_in(view, q, k)?.value?)
     }
 
-    fn inherits(&self, view: *const u8, q: *const u8, k: usize) -> Option<u64> {
+    fn inherits(&self, look: *const u8, q: *const u8, k: usize) -> Option<u64> {
         let (name, None) = self.named(q, k)? else { return None };
-        super::word_of(&facts::lookup(&object_of(self.family.proto)?, name, View::at(view).given.as_ref()?)?)
+        word_of(facts::lookup(&object_of(self.family.proto)?, name, Look::at(look).given.as_ref()?)?)
     }
 
-    fn grown(&self, view: *const u8, q: *const u8, k: usize, cells: *const u8) -> Option<Rc<dyn RecordKind>> {
-        let name = self.named(q, k)?.0;
-        if self.keys.len() == INLINE_PROPS_MAX || !self.family.names.get()?.get(name)?.creates {
+    // What it has of the engine is only used and dropped on the thread of that.
+    #[allow(clippy::arc_with_non_send_sync)]
+    fn grown(&self, view: *const u8, q: *const u8, k: usize, cells: *const u8) -> Option<Arc<dyn RecordKind>> {
+        let (name, view) = (self.named(q, k)?.0, View::at(view));
+        if self.keys.len() == INLINE_PROPS_MAX || !self.inherits_in(view, q, k)?.creates {
             return None;
         }
-        let shape = ShapeCell::of(self.next_shape(View::at(view), site_ways(cells.cast())));
+        let shape = ShapeCell::of(self.next_shape(view, site_ways(cells.cast())));
         let mut keys = self.keys.clone();
         keys.push(Key { name: name.into(), private: false });
-        Some(Rc::new(Instances { family: self.family.clone(), keys, shape, _plan: None }))
+        Some(Arc::new(Instances { family: self.family.clone(), keys, shape, _plan: None }))
     }
 
     fn alike(&self, other: &dyn RecordKind) -> bool {
         let other = (other as &dyn std::any::Any).downcast_ref::<Instances>();
-        other.is_some_and(|o| Rc::ptr_eq(&self.family, &o.family) && self.keys == o.keys)
+        other.is_some_and(|o| self.family.proto == o.family.proto && self.keys == o.keys)
     }
 
     fn writes(&self) -> &'static [AliasClass] {
@@ -213,18 +222,19 @@ impl RecordKind for Instances {
     }
 }
 
-impl View {
+impl Look {
     /// Look at what the `new` at `pc`, `insn`, makes when it calls the value of the word `class`, or where
     /// that is not known the one function it called before, `by`. The word of what it calls is with it.
+    // What is made keeps values of the engine, which are only used and dropped on its thread.
+    #[allow(clippy::arc_with_non_send_sync)]
     pub(crate) fn look_new(
-        &mut self, i: &mut Interp, pc: usize, insn: &Insn, class: Option<u64>, by: Option<&Pin>,
+        &mut self, i: &mut Interp, pc: usize, insn: &Insn, class: Option<u64>, by: Option<&Shared>,
     ) -> Option<(u64, RecordMake<JsLang>)> {
         let class = match class {
             Some(word) => object_of(word)?,
-            None => by?.downcast_ref::<Pin>()?.downcast_ref::<WeakGc>()?.upgrade()?,
+            None => by?.downcast_ref::<WeakGc>()?.upgrade()?,
         };
-        let given = self.given.clone()?;
-        let flag = given.flag()?.as_ptr().cast_const();
+        let given = self.given.clone().filter(|given| given.flag().is_some())?;
         let (a, argc) = (insn.a() as u8, insn.b());
         let callee = Value::Obj(class.clone());
         if i.multi_realm() {
@@ -237,8 +247,8 @@ impl View {
                 dst: a,
                 clears: argc as u8,
                 fields: (0..argc).map(|k| RecordField::Reg(a + 1 + k as u8)).collect(),
-                of: Rc::new(super::super::records::List::of(argc)),
-                by: Some(RecordBy { reg: a, word: (TAG_OBJ, Gc::as_ptr(&class) as usize as u64), flags: Vec::new() }),
+                of: Arc::new(super::super::records::List::of(argc)),
+                by: Some(RecordBy { reg: a, word: (TAG_OBJ, Gc::as_ptr(&class) as usize as u64), given: false }),
                 next: Some(insn.aux2 as usize),
                 fill: None,
             };
@@ -253,7 +263,7 @@ impl View {
         }
         i.materialize_fn(&class);
         let slot = class.try_borrow().ok()?.props.prototype_slot()?;
-        let Known::Word(proto) = facts::property(&class, "prototype", slot as usize, false, &given)?.what else { return None };
+        let Known::Word(proto) = facts::property(&class, "prototype", slot as usize, false, &given)? else { return None };
         let of = object_of(proto)?;
         if let Some(plan) = &plan {
             for (class, _) in &plan.guards {
@@ -276,13 +286,13 @@ impl View {
             dst: a,
             clears: argc as u8,
             fields: slots.iter().map(|slot| field(&slot.src)).collect(),
-            of: Rc::new(Instances {
+            of: Arc::new(Instances {
                 family: self.family(i, proto, &of, &class, plan.as_ref().map(|plan| &plan.template)),
-                keys: slots.iter().map(|slot| Key { name: Rc::from(&*slot.key), private: slot.private }).collect(),
+                keys: slots.iter().map(|slot| Key { name: Arc::from(&*slot.key), private: slot.private }).collect(),
                 shape: ShapeCell::of(shape),
-                _plan: plan.clone().map(Rc::new),
+                _plan: plan.clone(),
             }),
-            by: Some(RecordBy { reg: a, word: (TAG_OBJ, Gc::as_ptr(&class) as usize as u64), flags: vec![flag] }),
+            by: Some(RecordBy { reg: a, word: (TAG_OBJ, Gc::as_ptr(&class) as usize as u64), given: true }),
             next: Some(insn.aux2 as usize),
             fill: plan.is_none().then_some(RecordFill { call: pc + insn.len as usize, result: Some(TAG_OBJ) }),
         };
@@ -291,61 +301,60 @@ impl View {
 
     /// The objects of `class`, whose prototype `of` is the value of `proto`. `template`: they are like it at
     /// first.
-    fn family(&mut self, i: &Interp, proto: u64, of: &Gc, class: &Gc, template: Option<&Props>) -> Rc<Family> {
+    fn family(&mut self, i: &Interp, proto: u64, of: &Gc, class: &Gc, template: Option<&Props>) -> Arc<Family> {
         if let Some(family) = self.families.iter().find(|family| family.proto == proto) {
             return family.clone();
         }
         let (site, first) = template.map_or((0, 0), Props::room);
         let room = first.max(i.learned_construct_capacity(class));
         let empty = Specimen::of_empty(of, site, room).and_then(Placed::new);
-        let family = Rc::new(Family { proto, room: (site, room), empty, names: OnceCell::new() });
+        let family = Arc::new(Family { proto, room: (site, room), empty });
         self.families.push(family.clone());
         family
     }
+}
 
-    /// What there is to know of the property `name` of the prototype of arrays, on the engine's thread.
-    fn array_steady(&self, name: &str) -> Option<Steady> {
-        let of = object_of(self.array_word)?;
-        let slot = of.try_borrow().ok()?.props.slot_of(name).filter(|_| name != "length" && !name.as_bytes().first().is_none_or(u8::is_ascii_digit))?;
-        facts::property(&of, name, slot, false, self.given.as_ref()?)
+impl View {
+    /// What reading the name that constant `k` of `q` is gives of an array that has no property but its
+    /// elements.
+    pub(crate) fn array_read(&self, q: *const u8, k: usize) -> Option<Steady> {
+        self.steady(*self.arrays.get(&self.name(q, k)?)?)
     }
 
-    /// The word that reading `name` of an array is expected to give, on the engine's thread.
-    pub(crate) fn array_reads(&self, name: &str) -> Option<u64> {
-        super::word_of(&self.array_steady(name)?)
-    }
-
-    /// What reading `name` of an array gives that has no property but its elements.
-    pub(crate) fn array_read(&self, name: &str) -> Option<Steady> {
-        self.arrays.get(name).copied()
-    }
-
-    /// Look at what the objects of all families inherit by the names that the unit reads and stores.
+    /// Look at what arrays and the objects of all families inherit by the names that the unit reads and
+    /// stores.
     pub(crate) fn looked(&mut self) {
-        let (reads, stores) = (std::mem::take(&mut self.reads), std::mem::take(&mut self.stores));
         let Some(given) = self.given.clone() else { return };
         // SAFETY: the unit that is looked at keeps its prototypes.
-        let text = |p: *const super::JsProto, k: usize| field_text(unsafe { &*p }, k);
-        for &(p, k, _) in &reads {
-            let Some(name) = text(p, k).filter(|name| !self.arrays.contains_key(*name)) else { continue };
-            if let Some(read) = self.array_steady(name) {
-                self.arrays.insert(name.into(), read);
+        let text = |p: usize, k: usize| field_text(unsafe { &*(p as *const super::JsProto) }, k);
+        let all = || self.looks.iter().map(|(p, walk)| -> (usize, &Look) { (*p, walk.look()) });
+        // A function with each name, and whether an object had none such.
+        let mut reads: FastMap<u64, (usize, usize, bool)> = FastMap::default();
+        for (p, look) in all() {
+            for &(name, k, missed) in &look.reads {
+                reads.entry(name).or_insert((p, k, false)).2 |= missed;
             }
         }
-        for family in &self.families {
-            let Some(of) = object_of(family.proto) else { continue };
-            let mut names: FastMap<Box<str>, Inherits> = FastMap::default();
+        let mut arrays: FastMap<u64, Known> = FastMap::default();
+        for (&name, &(p, k, _)) in &reads {
+            arrays.extend(text(p, k).and_then(|text| of_arrays(self.array_word, text, &given)).map(|read| (name, read)));
+        }
+        let mut inherited: FastMap<u64, FastMap<u64, Inherits>> = FastMap::default();
+        for proto in all().flat_map(|(_, look)| look.families.iter().map(|family| family.proto)) {
+            let Some(of) = object_of(proto).filter(|_| !inherited.contains_key(&proto)) else { continue };
+            let mut names: FastMap<u64, Inherits> = FastMap::default();
             let at = Gc::as_ptr(&of) as usize;
-            let made = stores.iter().filter(|store| store.0 == at).map(|&(_, p, k)| (p, k, true, true));
-            let read = reads.iter().map(|&(p, k, missed)| (p, k, false, missed));
-            for (p, k, stored, missed) in made.chain(read) {
-                let Some(name) = text(p, k).filter(|name| !names.contains_key(*name)) else { continue };
+            let made = all().flat_map(|(p, look)| look.stores.iter().filter(|store| store.0 == at).map(move |&(_, name, k)| (name, p, k, true, true)));
+            let read = reads.iter().map(|(&name, &(p, k, missed))| (name, p, k, false, missed));
+            for (word, p, k, stored, missed) in made.chain(read) {
+                let Some(name) = text(p, k).filter(|_| !names.contains_key(&word)) else { continue };
                 if missed || facts::has(&of, name) {
                     let creates = stored && facts::creates(&of, name, &given);
-                    names.insert(name.into(), Inherits { value: facts::lookup(&of, name, &given), creates });
+                    names.insert(word, Inherits { value: facts::lookup(&of, name, &given), creates });
                 }
             }
-            _ = family.names.set(names);
+            inherited.insert(proto, names);
         }
+        (self.arrays, self.inherited) = (arrays, inherited);
     }
 }

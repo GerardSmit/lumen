@@ -33,7 +33,7 @@ mod slab;
 #[cfg(feature = "jit")]
 mod watch;
 #[cfg(feature = "jit")]
-pub use watch::{changed_at, end_all, end_at, rely_at, Fact, Flag};
+pub use watch::{changed_at, end_all, end_at, rely_at, Fact, Flag, Signal};
 #[cfg(feature = "heap-inline")]
 pub mod inline;
 #[cfg(not(feature = "hosted"))]

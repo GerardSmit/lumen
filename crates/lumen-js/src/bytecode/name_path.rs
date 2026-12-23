@@ -80,6 +80,16 @@ impl NamePath {
         })
     }
 
+    /// What tells this path from others of the same name: where it starts and ends, and the generations of
+    /// the scopes on it.
+    #[cfg(feature = "jit")]
+    pub(super) fn state(&self) -> (usize, usize, u32) {
+        let first = self.guards.first().map_or(0, |ScopeGuard::Exact { scope, .. }| scope.as_ptr() as usize);
+        let last = if let Holder::Binding(at) = self.holder { at as usize } else { 0 };
+        let all = self.guards.iter().chain(&self.sources);
+        (first, last, all.fold(0, |sum, ScopeGuard::Exact { generation, .. }| sum.wrapping_mul(31).wrapping_add(*generation)))
+    }
+
     /// What native code checks for the binding this path leads to, while it holds.
     #[cfg(feature = "jit")]
     pub(super) fn proof(&self) -> Option<super::NameProof> {

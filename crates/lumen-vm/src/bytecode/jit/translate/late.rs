@@ -165,7 +165,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     /// receiver `recv` and the callback `f`.
     pub(super) fn guard_stand_in(&mut self, [callee, recv, f]: [Iv; 3], site: &NativeSite, op: EachOp, stand: &StandIn<L>, miss: Block) -> Option<()> {
         let (spec, len, tags) = (L::JIT_FUNCTION?, L::JIT_EACH?, L::JIT_ELEM?.tags);
-        self.pins.extend([site.pin.clone(), stand.pin.clone()]);
+        self.pin(site.pin.clone());
+        self.pin(stand.pin.clone());
         let same = self.iv_is(callee, site.word.0, site.word.1)?;
         self.guard_or(same, miss);
         self.guard_epoch(miss);

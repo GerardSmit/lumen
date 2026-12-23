@@ -440,7 +440,7 @@ pub struct SequenceSpec<L: super::Lang> {
     /// The register of the list that an instruction adds values to, that of the first of them, and how many.
     pub append: fn(&super::Insn) -> Option<(u8, u8, u8)>,
     /// What makes a list of so many elements, with room for more when it `grows`.
-    pub list: fn(usize, bool) -> Rc<dyn RecordKind>,
+    pub list: fn(usize, bool) -> Arc<dyn RecordKind>,
     /// `given(lang, call, this, list)`: what `call` gives for the elements of `list`; the hole, having
     /// changed nothing, also where it cannot take them as they are.
     pub given: unsafe extern "C" fn(*mut u8, ManyFn, u64, u64) -> u64,
@@ -463,7 +463,7 @@ pub struct SequenceSpec<L: super::Lang> {
     /// Whether the elements from a negative position on are made of two values each.
     pub pairs: fn(f64) -> bool,
     /// What those are.
-    pub pair: fn() -> Rc<dyn RecordKind>,
+    pub pair: fn() -> Arc<dyn RecordKind>,
 }
 
 /// [`SequenceSpec::len`].
@@ -892,7 +892,7 @@ pub struct IcFieldSpec<I: 'static> {
     /// Whether they know more than one kind of object.
     pub several: fn(*const std::cell::Cell<I>) -> bool,
     /// for [`ElemSpec::get_key`] to read a field of any receiver by, and what keeps it.
-    pub key: Option<fn(*const u8, *const u8, usize) -> Option<(u64, Rc<dyn std::any::Any>)>>,
+    pub key: Option<fn(*const u8, *const u8, usize) -> Option<(u64, Pin)>>,
     /// Fields read as a number computed from the receiver (JS `length`), see [`FieldNum`].
     pub num: Option<FieldNum>,
     /// `SetField` stores, see [`FieldSet`].
@@ -955,15 +955,15 @@ pub type LiveSlotFn = for<'f> fn(
 ) -> Option<lumen_codegen::Value>;
 
 /// What native code need not look for when it reads or writes a value, for as long as the word at
-/// `flag` is 1 ([`Given`]).
+/// `flag` is 1 ([`Given::steady`]).
 #[derive(Clone, Copy, Debug)]
 pub struct Steady {
     pub what: Known,
-    pub flag: *const u32,
+    flag: *const u32,
 }
 
 /// What is known of a place that holds a value.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Known {
     /// The word of the value, in the packed layout of [`Lang::JIT_FIELD`].
     Word(u64),
@@ -1342,6 +1342,7 @@ impl JitSpec {
 }
 
 pub use caches::{CallCaches, Given};
+pub use frozen::Walk;
 
 /// Whether and when prototypes compile (`Lang::jit_mode`). `LUMEN_VM_JIT` selects it for
 /// languages that keep the default: `0` / `off`, `aot-only`, `eager` (compile at the first entry or
@@ -1718,7 +1719,7 @@ pub struct RecordMake<L: Lang> {
     pub clears: u8,
     /// What each field holds at first.
     pub fields: Vec<RecordField<L>>,
-    pub of: Rc<dyn RecordKind>,
+    pub of: Arc<dyn RecordKind>,
     /// The function that makes it, when the instruction calls one.
     pub by: Option<RecordBy>,
     /// Where the instruction goes on when it made the object; none: behind it.
@@ -1768,9 +1769,8 @@ pub struct RecordBy {
     pub reg: u8,
     /// Tag and payload word of its value, which [`RecordMake::of`] keeps from being another's.
     pub word: (u8, u64),
-    /// Flags like [`Steady::flag`], which [`RecordMake::of`] keeps: what it makes is the same as long
-    /// as they are on.
-    pub flags: Vec<*const u32>,
+    /// What it makes is the same only as long as all holds that the look took for given.
+    pub given: bool,
 }
 
 /// What a [`RecordMake`] makes. Its fields hold any value and are not observed. Compile threads have
@@ -1780,23 +1780,24 @@ pub trait RecordKind: std::any::Any {
     fn tag(&self) -> u8;
     /// Which field the constant `k` of the prototype `q` names, if any.
     fn field(&self, q: *const u8, k: usize) -> Option<usize>;
-    /// What reading constant `k` of `q` gives that names none of its fields, as long as
-    /// [`RecordBy::flags`] are on. `view` is the [`Lang::JitView`].
+    /// What reading constant `k` of `q` gives that names none of its fields, as long as what the unit takes
+    /// for given holds ([`RecordBy::given`]). `view` is the [`Lang::JitView`].
     fn inherited(&self, view: *const u8, q: *const u8, k: usize) -> Option<Steady> {
         let _ = (view, q, k);
         None
     }
     /// What makes the same objects with one more field behind the others, for the store to constant `k` of
-    /// `q`, which names none of theirs, as long as [`RecordBy::flags`] are on. `cells` is the copy of the
-    /// store's inline cache.
-    fn grown(&self, view: *const u8, q: *const u8, k: usize, cells: *const u8) -> Option<Rc<dyn RecordKind>> {
+    /// `q`, which names none of theirs, as long as what the unit takes for given holds. `cells` is the copy
+    /// of the store's inline cache.
+    fn grown(&self, view: *const u8, q: *const u8, k: usize, cells: *const u8) -> Option<Arc<dyn RecordKind>> {
         let _ = (view, q, k, cells);
         None
     }
     /// The word of the value that reading constant `k` of `q` is expected to give, which names none of its
-    /// fields. Only the language's thread asks, while it looks at the functions of a unit.
-    fn inherits(&self, view: *const u8, q: *const u8, k: usize) -> Option<u64> {
-        let _ = (view, q, k);
+    /// fields. Only the language's thread asks, while it looks at a function. `look` is the
+    /// [`Lang::JitLook`].
+    fn inherits(&self, look: *const u8, q: *const u8, k: usize) -> Option<u64> {
+        let _ = (look, q, k);
         None
     }
     /// Whether `other` makes the same object of the same values.
@@ -1858,7 +1859,7 @@ pub struct JoinSpec {
     /// The tag of a text.
     pub tag: u8,
     /// What makes the text of any number of parts.
-    pub of: fn() -> Rc<dyn RecordKind>,
+    pub of: fn() -> Arc<dyn RecordKind>,
     /// The tags of the values besides texts that join as the text that they are written as.
     pub others: u64,
     /// `adds(p, after)`: whether the addition of the prototype `p` that ends before `after` joins its
@@ -1919,7 +1920,7 @@ pub type AddsFn = for<'f> fn(&mut lumen_codegen::FunctionBuilder<'f>, *const u8,
 /// The object that a [`WordFn`] makes of its receiver and its arguments, which are its fields.
 #[derive(Clone, Copy)]
 pub struct WordMakes {
-    pub of: fn() -> Rc<dyn RecordKind>,
+    pub of: fn() -> Arc<dyn RecordKind>,
     /// `guard(fb, words, miss)`: that it makes one of `words`, those of [`WordFn::call`].
     pub guard: fn(&mut lumen_codegen::FunctionBuilder<'_>, [lumen_codegen::Value; 3], lumen_codegen::Block),
 }
@@ -2566,9 +2567,10 @@ fn poll_waiting() {
     }
 }
 
-/// Give up the compiles this thread waits for. They keep functions and values, so an engine does this
-/// before it goes; for another one of the thread they start anew.
+/// Give up the compiles this thread waits for, and what was found out for others. They keep functions and
+/// values, so an engine does this before it goes; for another one of the thread they start anew.
 pub fn forget_waiting() {
+    frozen::forget_looks();
     let waiting = WAITING.with_borrow(Vec::clone);
     for (at, p, [_, forget]) in waiting {
         if !at.dropped.load(Ordering::Relaxed) {
@@ -2712,9 +2714,17 @@ pub struct ProtoJit {
     passes: RefCell<Vec<PassSite>>,
     stand_ins: RefCell<Vec<StandIn>>,
     /// See [`ProtoJit::note_maker`].
-    makers: RefCell<Vec<(u32, Rc<dyn std::any::Any>)>>,
+    makers: RefCell<Vec<(u32, Pin)>>,
+    /// Counts the changes of `callees` and of what goes with them, from `callee_keep` to `makers`.
+    noted: Cell<u32>,
+    /// What compiles found out about the function ([`frozen::Looks`]).
+    looks: RefCell<Option<Rc<dyn frozen::Shelf>>>,
     words: u32,
 }
+
+/// What keeps something for the code of several units. Compile threads take references to it, but the
+/// last one stays with the thread of the engine.
+pub type Pin = Arc<dyn std::any::Any>;
 
 /// A call site that called one element walk.
 #[derive(Clone)]
@@ -2726,7 +2736,7 @@ pub(super) struct NativeSite {
     /// Those of the called value, where the native is the call's first argument.
     pub(super) by: Option<(u8, u64)>,
     /// What keeps the words those values'.
-    pub(super) pin: Rc<dyn std::any::Any>,
+    pub(super) pin: Pin,
 }
 
 /// A call site whose callee passed the call on ([`Lang::passes_call`]). What the site has of callees is
@@ -2739,7 +2749,7 @@ pub(super) struct PassSite {
     /// Tag and payload word of what passes it on.
     pub(super) word: (u8, u64),
     /// What keeps the word that value's.
-    pub(super) pin: Rc<dyn std::any::Any>,
+    pub(super) pin: Pin,
     /// With how many arguments, while they were always as many.
     pub(super) count: Option<usize>,
 }
@@ -2747,7 +2757,7 @@ pub(super) struct PassSite {
 /// The function that did the work of the native of a call site ([`Thread::note_stand_in`]).
 struct StandIn {
     last: u32,
-    function: Rc<dyn std::any::Any>,
+    function: Pin,
     /// The prototype of the callback; dead when there were others.
     of: std::rc::Weak<dyn std::any::Any>,
 }
@@ -2783,7 +2793,7 @@ pub(super) struct MathSite {
     /// Tag and payload word of the called value, and of the argument `call.at` names.
     pub(super) words: [(u8, u64); 2],
     /// What keeps the words those values'.
-    pub(super) pin: Rc<dyn std::any::Any>,
+    pub(super) pin: Pin,
 }
 
 /// The tag and the payload word of a value.
@@ -2928,7 +2938,7 @@ impl ProtoJit {
     fn note_callee_slow(&self, last: usize, key: u32, weak: std::rc::Weak<dyn std::any::Any>) {
         let table = self.callees.get_or_init(|| vec![Cell::new(0); self.words as usize].into());
         let Some(c) = table.get(last) else { return };
-        c.set(if c.get() == 0 { key } else { CALLEE_MANY });
+        self.note_key(c, if c.get() == 0 { key } else { CALLEE_MANY });
         let mut keep = self.callee_keep.borrow_mut();
         let (mut count, mut known) = (0, false);
         for (_, of) in keep.iter().filter(|k| k.0 as usize == last) {
@@ -2937,6 +2947,19 @@ impl ProtoJit {
         }
         if !known && count <= MOST_CALLEES {
             keep.push((last as u32, weak));
+            self.note();
+        }
+    }
+
+    /// What the calls were seen to do changed.
+    fn note(&self) {
+        self.noted.set(self.noted.get().wrapping_add(1));
+    }
+
+    /// Have `site` of `callees` hold `key`.
+    fn note_key(&self, site: &Cell<u32>, key: u32) {
+        if site.replace(key) != key {
+            self.note();
         }
     }
 
@@ -2945,6 +2968,7 @@ impl ProtoJit {
         let mut keep = self.callee_keep.borrow_mut();
         if !keep.iter().any(|k| k.0 as usize == last && k.1.strong_count() == 0) {
             keep.push((last as u32, std::rc::Weak::<()>::new()));
+            self.note();
         }
     }
 
@@ -2966,11 +2990,11 @@ impl ProtoJit {
         let table = self.callees.get_or_init(|| vec![Cell::new(0); self.words as usize].into());
         let Some(c) = table.get(last) else { return };
         if c.get() != 0 {
-            c.set(CALLEE_MANY);
+            self.note_key(c, CALLEE_MANY);
             self.note_other(last);
             return;
         }
-        c.set(word);
+        self.note_key(c, word);
         self.math.borrow_mut().push(MathSite {
             last: last as u32,
             call: *call,
@@ -2996,7 +3020,7 @@ impl ProtoJit {
         let what = lang.each_call(f).map(NativeUse::Each).or_else(|| lang.word_call(f).map(NativeUse::Word));
         let what = what.or_else(|| lang.raw_entry(f).map(NativeUse::Raw));
         let Some(what) = what.filter(|_| c.get() == 0) else {
-            c.set(if c.get() == 0 { CALLEE_NATIVE } else { CALLEE_MANY });
+            self.note_key(c, if c.get() == 0 { CALLEE_NATIVE } else { CALLEE_MANY });
             self.note_other(last);
             return;
         };
@@ -3008,6 +3032,7 @@ impl ProtoJit {
         site.set(callee_key(word.1 as usize));
         let pin = caches::pin::<L>(by.into_iter().chain([f]).cloned().collect());
         self.natives.borrow_mut().push(NativeSite { last: last as u32, what, word, by: by.map(words_of), pin });
+        self.note();
     }
 
     /// Record that `f` passed on the call of the instruction whose last word is at `last`, with `count`
@@ -3016,10 +3041,13 @@ impl ProtoJit {
         let word = words_of(f);
         let mut all = self.passes.borrow_mut();
         match all.iter_mut().find(|p| p.last as usize == last) {
-            Some(p) if p.word == word => p.count = p.count.filter(|&n| n == count),
+            Some(p) if p.word == word && p.count.is_none_or(|n| n == count) => return,
+            Some(p) if p.word == word => p.count = None,
+            Some(p) if p.call.is_none() => return,
             Some(p) => p.call = None,
             None => all.push(PassSite { last: last as u32, call: Some(call), word, pin: caches::pin::<L>(vec![f.clone()]), count: Some(count) }),
         }
+        self.note();
     }
 
     /// Record that `f` did the work of the native that the instruction whose last word is at `last`
@@ -3027,20 +3055,22 @@ impl ProtoJit {
     pub(super) fn note_stand_in<L: Lang>(&self, last: usize, f: &L::Value, of: &Rc<super::Proto<L>>) {
         let mut all = self.stand_ins.borrow_mut();
         if let Some(s) = all.iter_mut().find(|s| s.last as usize == last) {
-            if !std::ptr::addr_eq(s.of.as_ptr(), Rc::as_ptr(of)) {
+            if !std::ptr::addr_eq(s.of.as_ptr(), Rc::as_ptr(of)) && s.of.strong_count() != 0 {
                 s.of = std::rc::Weak::<()>::new();
+                self.note();
             }
             return;
         }
         if matches!(self.native_at(last), Some(NativeSite { what: NativeUse::Each(_), .. })) {
             let of = Rc::downgrade(of) as std::rc::Weak<dyn std::any::Any>;
             all.push(StandIn { last: last as u32, function: caches::pin::<L>(vec![f.clone()]), of });
+            self.note();
         }
     }
 
     /// The functions that did the work of natives so far, by the last word of the call: each with what
     /// keeps it and the prototype of its callback.
-    fn stand_ins<L: Lang>(&self) -> Vec<(u32, Rc<dyn std::any::Any>, Rc<super::Proto<L>>)> {
+    fn stand_ins<L: Lang>(&self) -> Vec<(u32, Pin, Rc<super::Proto<L>>)> {
         let one = |s: &StandIn| Some((s.last, s.function.clone(), s.of.upgrade()?.downcast::<super::Proto<L>>().ok()?));
         self.stand_ins.borrow().iter().filter(|s| self.one_callee(s.last)).filter_map(one).collect()
     }
@@ -3069,7 +3099,7 @@ impl ProtoJit {
 
     /// Record what the extension instruction whose last word is at `last` made its object by: `by`,
     /// or nothing when an earlier object was by another function, `key` being its address.
-    pub fn note_maker(&self, last: usize, key: usize, by: impl FnOnce() -> Option<Rc<dyn std::any::Any>>) {
+    pub fn note_maker(&self, last: usize, key: usize, by: impl FnOnce() -> Option<Pin>) {
         let table = self.callees.get_or_init(|| vec![Cell::new(0); self.words as usize].into());
         let Some(c) = table.get(last) else { return };
         let key = callee_key(key);
@@ -3077,7 +3107,7 @@ impl ProtoJit {
             return;
         }
         let by = if c.get() == 0 { by() } else { None };
-        c.set(if by.is_some() { key } else { CALLEE_MANY });
+        self.note_key(c, if by.is_some() { key } else { CALLEE_MANY });
         self.makers.borrow_mut().extend(by.map(|by| (last as u32, by)));
     }
 
@@ -3123,26 +3153,32 @@ impl ProtoJit {
         all.into_iter().filter_map(known).collect()
     }
 
-    /// The feedback so far, without those prototypes.
-    fn seen<L: Lang>(&self) -> frozen::Seen<L> {
-        let own = |pin: &Rc<dyn std::any::Any>| -> Rc<dyn std::any::Any> { Rc::new(pin.clone()) };
+    /// What the calls did so far.
+    fn notes<L: Lang>(&self) -> frozen::Notes<L> {
         let known = |last: &u32| self.one_callee(*last);
-        frozen::Seen {
-            samples: self.fb.get().map_or_else(Box::default, |t| t.iter().map(Cell::get).collect()),
-            cells: self.fb.get().map_or(std::ptr::null(), |t| t.as_ptr()),
-            declined: self.declined.get().map_or_else(Box::default, |t| t.iter().map(Cell::get).collect()),
-            natives: self.natives.borrow().iter().filter(|m| known(&m.last)).map(|m| NativeSite { pin: own(&m.pin), ..m.clone() }).collect(),
-            math: self.math.borrow().iter().filter(|m| known(&m.last)).map(|m| MathSite { pin: own(&m.pin), ..m.clone() }).collect(),
-            passes: self.passes.borrow().iter().map(|p| PassSite { pin: own(&p.pin), ..p.clone() }).collect(),
-            callees: Vec::new(),
-            stand_ins: Vec::new(),
-            several: Vec::new(),
+        frozen::Notes {
+            natives: self.natives.borrow().iter().filter(|m| known(&m.last)).cloned().collect(),
+            math: self.math.borrow().iter().filter(|m| known(&m.last)).cloned().collect(),
+            passes: self.passes.borrow().clone(),
             only_natives: {
                 let only = |c: &(usize, &Cell<u32>)| c.1.get() == CALLEE_NATIVE;
                 self.callees.get().map_or_else(Vec::new, |t| t.iter().enumerate().filter(only).map(|c| c.0 as u32).collect())
             },
-            makers: self.makers.borrow().iter().filter(|m| known(&m.0)).map(|(last, by)| (*last, own(by))).collect(),
+            makers: self.makers.borrow().iter().filter(|m| known(&m.0)).cloned().collect(),
+            callees: self.callees().iter().map(|(last, q)| (*last, Rc::downgrade(q))).collect(),
+            several: self.several().iter().map(|(last, of)| (*last, of.iter().map(Rc::downgrade).collect())).collect(),
+            stand_ins: self.stand_ins().into_iter().map(|(last, f, of)| (last, f, Rc::downgrade(&of))).collect(),
         }
+    }
+
+    /// The counts of the feedback table and of how often fast ways declined, and where the first ones are.
+    fn counts(&self) -> (Box<[Sample]>, *const Cell<Sample>, Box<[u8]>) {
+        let of = self.fb.get();
+        (
+            of.map_or_else(Box::default, |t| t.iter().map(Cell::get).collect()),
+            of.map_or(std::ptr::null(), |t| t.as_ptr()),
+            self.declined.get().map_or_else(Box::default, |t| t.iter().map(Cell::get).collect()),
+        )
     }
 
     /// Heap bytes used for branch counters and read kinds, excluding call targets.
