@@ -53,10 +53,15 @@ unsafe fn tell<L: Lang>(f: *mut Frame<L>) {
     while !std::ptr::eq(at, first) && (*at.sub(1)).tail.late != 0 {
         at = at.sub(1);
     }
-    // A function without handlers of its own was entered with those there are after it.
+    // A function without handlers of its own was entered with those there are after it. The stack may
+    // move once frames are made.
     let (mut k, mut hands) = (f, th.handlers.len());
     loop {
+        let slots = (*k).slots;
         let t = &mut (*k).tail;
+        if t.call().is_none() {
+            t.base = slots.offset_from(th.stack.as_ptr()) as usize;
+        }
         if t.call().is_none() && proto(k).jit.catches.get() {
             hands = t.hands;
         }
@@ -66,10 +71,11 @@ unsafe fn tell<L: Lang>(f: *mut Frame<L>) {
         }
         k = k.sub(1);
     }
+    let outer = at;
     loop {
         if super::words::tell(lang, th, at) {
             if at == f {
-                return;
+                break;
             }
             at = at.add(1);
             continue;
@@ -82,8 +88,7 @@ unsafe fn tell<L: Lang>(f: *mut Frame<L>) {
         let tails = th.frames.last().unwrap_unchecked().tails;
         let closure = t.closure as *const Closure<L>;
         let p: *const Proto<L> = &*(*closure).proto;
-        let handlers = t.hands as u32;
-        let base = (*at).slots.offset_from(th.stack.as_ptr()) as usize;
+        let (handlers, base) = (t.hands as u32, t.base);
         th.frames.push(crate::bytecode::thread::Frame {
             closure,
             func: base as u32 - 1,
@@ -96,11 +101,16 @@ unsafe fn tell<L: Lang>(f: *mut Frame<L>) {
             tails,
         });
         (late.enter)(lang, &th.stack[base - 1], &*p, &*from, t.at as usize - 1);
-        (t.base, t.late) = (base, 0);
+        t.late = 0;
         if at == f {
-            return;
+            break;
         }
         at = at.add(1);
+    }
+    let all = th.stack.as_mut_ptr();
+    for k in 0..=f.offset_from(outer) as usize {
+        let k = outer.add(k);
+        (*k).slots = all.add((*k).tail.base);
     }
 }
 
