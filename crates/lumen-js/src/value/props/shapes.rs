@@ -77,6 +77,10 @@ impl ShapeKeys for JsKeys {
         }
     }
 
+    fn hidden(key: &str) -> bool {
+        crate::interpreter::Interp::is_private_key(key)
+    }
+
     #[inline]
     fn hash(key: &str) -> u64 {
         match crate::value::canonical_index(key) {
@@ -275,6 +279,12 @@ pub(crate) fn jit_shared_shape(id: u32) -> Option<(usize, u32)> {
         let s = t.tree.pin(id & !SHAPE_MARKS)?;
         Some((unsafe { *(s as *const Rc<Shape> as *const usize) }, s.len() as u32))
     })
+}
+
+/// The names of the properties of the shared shape `id`.
+#[cfg(feature = "jit")]
+pub(crate) fn shape_names(id: u32) -> Option<Vec<Rc<str>>> {
+    Some(shape_by_id(id)?.keys().iter().map(|key| Rc::from(&**key)).collect())
 }
 
 /// The address of the creation-IC epoch (a `u32`, see [`PROTO_EPOCH`]), for compiled code.

@@ -1232,8 +1232,17 @@ pub struct FrameLeaves {
     /// `(word, mask)`: a callee may run in place of its call (`Lang::CALL_FEEDBACK`) only at a
     /// site whose bound word `word` has a bit of `mask` set. `None`: never.
     pub inline: Option<(usize, u64)>,
-    /// The same for a callee that fills an object ([`RecordFill`]).
-    pub fills: Option<(usize, u64)>,
+    /// The same for a callee that fills an object ([`RecordFill`], [`PassedCall::fills`](super::PassedCall::fills)).
+    pub fills: Option<FillLeaves>,
+}
+
+/// [`FrameLeaves::fills`].
+#[derive(Clone, Copy, Debug)]
+pub struct FillLeaves {
+    pub word: usize,
+    pub mask: u64,
+    /// The tag of the results that take the place of the object.
+    pub result: Option<u8>,
 }
 
 /// How native code calls a function without telling the language ([`Lang::frame_enter`]), which
@@ -1542,11 +1551,10 @@ pub enum ExtJit {
     /// (see [`ExtRead`]): the inline read first, then the leaf, then the helper.
     LeafRead { writes: Option<(u8, u8)>, leaf: ExtLeaf, read: ExtRead },
     /// `R(on + 1)` is the key of an entry of the object `R(on)` itself, whose value goes to `R(dst)`.
-    /// With `store` the entry gets the value `R(on + 2)`, and `R(dst)` the language's nil. Native code
-    /// finds the entry through the field cache `site` ([`Proto::ic`], [`Lang::JIT_FIELD`]) while the
-    /// key is [`Lang::jit_own_key`]; otherwise the op runs like
-    /// `Leaf { writes: Some((dst, 1)), leaf }`.
-    Own { dst: u8, on: u8, store: bool, site: u32, leaf: ExtLeaf },
+    /// [`OwnUse`] tells what else it does with it. Native code finds the entry through the field cache
+    /// `site` ([`Proto::ic`], [`Lang::JIT_FIELD`]) while the key is [`Lang::jit_own_key`]; otherwise the op
+    /// runs like `Leaf { writes: Some((dst, 1)), leaf }`.
+    Own { dst: u8, on: u8, how: OwnUse, site: u32, leaf: ExtLeaf },
     /// `R(dst) = K(k)`, what the op was found to give before its function ran, while the byte at offset
     /// `stale` of the `L` is zero. After that, and when `K(k)` is nil, the op runs like
     /// `Call { writes: Some((dst, 1)), branch: None }`.
@@ -1708,7 +1716,7 @@ impl std::fmt::Debug for ExtRead {
 pub type ExtLeaf = unsafe extern "C" fn(*mut u8, *const u8, u32, *mut u8) -> u32;
 
 /// The most values of a [`RecordMake`] that is a list, and of any that native code makes itself.
-pub const MOST_VALUES: usize = 12;
+pub const MOST_VALUES: usize = 16;
 
 /// An object with fields that an extension instruction makes of values ([`Lang::jit_record`]): a
 /// literal, a list, or an instance of a class whose constructor only stores what it gets. Making it
@@ -1752,15 +1760,13 @@ impl<L: Lang> Clone for RecordField<L> {
 
 impl<L: Lang> Copy for RecordField<L> {}
 
-/// How the function that makes a [`RecordMake`] fills the object. [`RecordMake::next`] is where the
-/// instruction goes on once it did.
+/// How the function that makes a [`RecordMake`] fills the object, for itself. [`RecordMake::next`] is
+/// where the instruction goes on once it did.
 #[derive(Clone, Copy)]
 pub struct RecordFill {
     /// The `Call` that the instruction goes on to when it leaves the function to the interpreter: the
     /// object is below the function then, the arguments behind it ([`Lang::jit_fills`]).
     pub call: usize,
-    /// The tag of the results that take the place of the object.
-    pub result: Option<u8>,
 }
 
 /// The function a [`RecordMake`] calls.
@@ -1773,31 +1779,59 @@ pub struct RecordBy {
     pub given: bool,
 }
 
+/// What an [`ExtJit::Own`] does with the entry.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum OwnUse {
+    Get,
+    /// The entry gets the value `R(on + 2)`, and `R(dst)` the language's nil.
+    Put,
+    /// The same for an object that has no such entry yet and gets it.
+    Add,
+}
+
+/// What an instruction finds a field by.
+#[derive(Clone, Copy)]
+pub enum FieldName {
+    /// The constant of a prototype.
+    Const(*const u8, usize),
+    /// The key [`Lang::jit_own_key`] gave, by its payload: only the object itself is asked.
+    Own(usize),
+}
+
 /// What a [`RecordMake`] makes. Its fields hold any value and are not observed. Compile threads have
 /// it too, for all but [`RecordKind::make`] and [`RecordKind::busy`].
 pub trait RecordKind: std::any::Any {
     /// The tag of the object's value.
     fn tag(&self) -> u8;
-    /// Which field the constant `k` of the prototype `q` names, if any.
-    fn field(&self, q: *const u8, k: usize) -> Option<usize>;
-    /// What reading constant `k` of `q` gives that names none of its fields, as long as what the unit takes
-    /// for given holds ([`RecordBy::given`]). `view` is the [`Lang::JitView`].
-    fn inherited(&self, view: *const u8, q: *const u8, k: usize) -> Option<Steady> {
-        let _ = (view, q, k);
+    /// Which field `name` is the name of, if any.
+    fn field(&self, name: FieldName) -> Option<usize>;
+    /// Whether what its objects inherit is known for as long as all holds that the unit takes for given.
+    fn rests(&self) -> bool {
+        false
+    }
+    /// What reading `name` gives, of none of its fields, as [`RecordKind::rests`] tells. `view` is the
+    /// [`Lang::JitView`].
+    fn inherited(&self, view: *const u8, name: FieldName) -> Option<Steady> {
+        let _ = (view, name);
         None
     }
-    /// What makes the same objects with one more field behind the others, for the store to constant `k` of
-    /// `q`, which names none of theirs, as long as what the unit takes for given holds. `cells` is the copy
-    /// of the store's inline cache.
-    fn grown(&self, view: *const u8, q: *const u8, k: usize, cells: *const u8) -> Option<Arc<dyn RecordKind>> {
-        let _ = (view, q, k, cells);
+    /// What makes the same objects with one more field behind the others, for the store to `name`, which is
+    /// that of none of theirs, as [`RecordKind::rests`] tells. `cells` is the copy of the store's inline
+    /// cache.
+    fn grown(&self, view: *const u8, name: FieldName, cells: *const u8) -> Option<Arc<dyn RecordKind>> {
+        let _ = (view, name, cells);
         None
     }
-    /// The word of the value that reading constant `k` of `q` is expected to give, which names none of its
-    /// fields. Only the language's thread asks, while it looks at a function. `look` is the
-    /// [`Lang::JitLook`].
-    fn inherits(&self, look: *const u8, q: *const u8, k: usize) -> Option<u64> {
-        let _ = (look, q, k);
+    /// What makes objects that also got the fields of those that `other` makes, but for the ones with the keys
+    /// whose payloads are in `without`, and which field each of `other`'s is in them.
+    fn joined(&self, view: *const u8, other: &dyn RecordKind, without: &[usize]) -> Option<(Arc<dyn RecordKind>, Vec<Option<usize>>)> {
+        let _ = (view, other, without);
+        None
+    }
+    /// The word of the value that reading `name` is expected to give, of none of its fields. Only the
+    /// language's thread asks, while it looks at a function. `look` is the [`Lang::JitLook`].
+    fn inherits(&self, look: *const u8, name: FieldName) -> Option<u64> {
+        let _ = (look, name);
         None
     }
     /// Whether `other` makes the same object of the same values.
@@ -1806,9 +1840,9 @@ pub trait RecordKind: std::any::Any {
     fn elements(&self) -> Option<usize> {
         None
     }
-    /// Whether reading constant `k` of `q` gives how many elements it has.
-    fn counts(&self, q: *const u8, k: usize) -> bool {
-        let _ = (q, k);
+    /// Whether reading `name` gives how many elements it has.
+    fn counts(&self, name: FieldName) -> bool {
+        let _ = name;
         false
     }
     /// A loop over it steps through its elements by index ([`SequenceSpec`]).
@@ -1850,6 +1884,37 @@ pub trait RecordKind: std::any::Any {
     /// # Safety
     /// `lang` is the language.
     unsafe fn busy(&self, lang: *mut u8) -> bool;
+}
+
+/// What an instruction copies all fields of an object to ([`CopySpec`]).
+#[derive(Clone, Copy, Debug)]
+pub enum CopyUse {
+    /// `R(dst)` gets a new object with those of `R(from)`.
+    New { dst: u8, from: u8 },
+    /// The object `R(on)` gets those of `R(from)`, but for the ones with the keys in the `without`
+    /// registers behind it, and `R(dst)` the language's nil.
+    Into { dst: u8, on: u8, from: u8, without: u8 },
+}
+
+/// Objects that an instruction copied the fields of.
+#[derive(Clone)]
+pub struct CopiedFrom {
+    pub of: Arc<dyn RecordKind>,
+    /// What the language knows them by.
+    pub shapes: Vec<u32>,
+}
+
+/// How native code copies the fields of objects ([`Lang::JIT_COPY`]). `host`: the [`Lang::JitView`].
+#[derive(Clone, Copy)]
+pub struct CopySpec {
+    pub of: fn(&Insn) -> Option<CopyUse>,
+    /// What makes an object without fields.
+    pub empty: fn(*const u8) -> Option<Arc<dyn RecordKind>>,
+    /// `seen(host, q, insn)`: the objects that the instruction of the prototype at `q` copied from.
+    pub seen: fn(*const u8, *const u8, &Insn) -> Vec<CopiedFrom>,
+    /// `words(fb, from, on, miss)`: the words of all fields of the object at `on` when it is one of
+    /// `from`.
+    pub words: fn(&mut lumen_codegen::FunctionBuilder<'_>, &CopiedFrom, lumen_codegen::Value, lumen_codegen::Block) -> Option<Vec<lumen_codegen::Value>>,
 }
 
 /// How values join to a text ([`Lang::JIT_JOIN`]). Native code keeps a text it joined as its parts

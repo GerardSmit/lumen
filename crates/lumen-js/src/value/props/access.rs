@@ -282,7 +282,7 @@ impl Props {
 
     /// The names of a map of enumerable properties without elements, when the map shares its shape.
     pub(crate) fn names(&self) -> Option<Names> {
-        let shape = self.shape_rc.as_ref().filter(|s| !s.owned() && s.len() > 0)?;
+        let shape = self.shape_rc.as_ref().filter(|s| !s.owned() && s.len() > 0 && !s.hides)?;
         let named = !self.has_far.get() && self.elems.len() == 0;
         let shown = |slot| self.entry_at(slot).is_some_and(|p| p.enumerable());
         (named && (0..shape.len()).all(shown)).then(|| Names(shape.clone()))

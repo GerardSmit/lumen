@@ -229,9 +229,10 @@ impl Props {
         self.note_inserted(slot, key);
     }
 
-    /// Whether every property is a plain data property under a name that is no index.
+    /// Whether every property is a plain data property under a name that is no index and not private.
     pub(crate) fn all_plain(&self) -> bool {
         !self.elems.is_present()
+            && !self.shape_rc.as_ref().is_some_and(|s| s.hides)
             && !self.elem_mode.get()
             && !self.has_far.get()
             && (!self.entries.is_noted() || (0..self.entries.len()).all(|slot| self.plain_at(slot)))

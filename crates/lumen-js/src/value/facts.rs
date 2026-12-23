@@ -96,7 +96,7 @@ fn rely(o: &Gc, given: &Given<JsLang>, (kind, place): (u8, u32), name: &str, wor
 }
 
 /// The value of `word`, which something keeps.
-fn value_of(word: u64) -> Value {
+pub(crate) fn value_of(word: u64) -> Value {
     // SAFETY: no reference is taken over.
     std::mem::ManuallyDrop::new(unsafe { PackedValue::from_bits(word) }).unpack()
 }
@@ -183,8 +183,8 @@ pub(crate) fn keeps_proto(o: &Gc, given: &Given<JsLang>) -> bool {
 }
 
 /// Take for given that `o` has no property `name` of its own and keeps its prototype.
-fn lacks(o: &Gc, name: &str, given: &Given<JsLang>) -> bool {
-    o.ended(Fact::NO_PLACE) < TRIES_PLACE && rely(o, given, (LACKS, Fact::NO_PLACE), name, 0) && keeps_proto(o, given)
+pub(crate) fn lacks(o: &Gc, name: &str, given: &Given<JsLang>) -> bool {
+    o.try_borrow().is_ok_and(|o| o.tells(name)) && o.ended(Fact::NO_PLACE) < TRIES_PLACE && rely(o, given, (LACKS, Fact::NO_PLACE), name, 0) && keeps_proto(o, given)
 }
 
 /// The value of `prototype` of the function `class` when that alone tells its instances: its prototype is

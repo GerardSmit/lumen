@@ -73,6 +73,8 @@ pub(crate) mod code {
     /// The entry `R(b + 1)` of the object `R(b)` itself, which has it, gets the value `R(b + 2)`.
     /// `R(a)` becomes undefined. The aux word is that of [`GET_OWN`].
     pub const SET_OWN: u8 = ext::IR + 38;
+    /// The same for the object `R(b)` itself, which has no such entry and gets it.
+    pub const ADD_OWN: u8 = ext::IR + 43;
     /// Raise the error of a variable in its temporal dead zone when `R(a)` is the hole. Aux: the
     /// constant with its name.
     pub const CHECK_SET: u8 = ext::IR + 16;
@@ -133,6 +135,8 @@ pub(crate) mod code {
     pub const NEW_LITERAL: u8 = ext::IR + 41;
     /// `R(a)` is a new object with what a spread of `R(b)` gives, and room for aux properties more.
     pub const NEW_COPY: u8 = ext::IR + 42;
+    /// [`Native::CopyProperties`] of `R(B), R(B+1), ...`, `C` in all, with the inline cache `aux`.
+    pub const COPY_FIELDS: u8 = ext::IR + 44;
     /// One round of `yield*` in an async generator over the iterator record `R(b)`: suspend until
     /// something settles or is sent, or put the final value in `R(a)`. A resume writes what it
     /// sends to `R(a)` and runs it again.
@@ -151,7 +155,6 @@ pub(crate) enum Native {
     ObjectAssign,
     Freeze,
     ConstructList,
-    ConstructorCall,
     RegexCompile,
     NilToGlobals,
     ListSlice,
@@ -174,9 +177,9 @@ pub(crate) enum Native {
 }
 
 impl Native {
-    const ALL: [Native; 26] = [
+    const ALL: [Native; 25] = [
         Self::TypeName, Self::HasAttribute, Self::ToKey, Self::ObjectAssign, Self::Freeze,
-        Self::ConstructList, Self::ConstructorCall, Self::RegexCompile, Self::NilToGlobals, Self::ListSlice,
+        Self::ConstructList, Self::RegexCompile, Self::NilToGlobals, Self::ListSlice,
         Self::Globals, Self::AllKeys, Self::PromiseResolve, Self::BreakIntoDebugger, Self::CopyProperties,
         Self::ShareElement, Self::HasGlobal, Self::GetOwn, Self::SetOwn, Self::AddOwn, Self::HasOwn, Self::ToObject,
         Self::IsClosing, Self::GetFieldFor, Self::NameFunction, Self::DeclareFunction,
@@ -191,7 +194,6 @@ impl Native {
             Intrinsic::CopyProperties => Self::CopyProperties,
             Intrinsic::Freeze => Self::Freeze,
             Intrinsic::ConstructList => Self::ConstructList,
-            Intrinsic::ConstructorCall => Self::ConstructorCall,
             Intrinsic::RegexCompile => Self::RegexCompile,
             Intrinsic::NilToGlobals => Self::NilToGlobals,
             Intrinsic::ListSlice => Self::ListSlice,
@@ -242,6 +244,7 @@ pub(crate) fn jit(insn: &lumen_vm::bytecode::Insn) -> lumen_vm::bytecode::jit::E
         code::CHECK_SET => return ExtJit::Move { dst: a, src: a, deny: 1 << 1, holes: true },
         code::NEW_RECORD => return ExtJit::Leaf { writes: Some((a, 1)), leaf: new_record_leaf },
         code::NEW_COPY => return ExtJit::Leaf { writes: Some((a, 1)), leaf: new_copy_leaf },
+        code::COPY_FIELDS => return ExtJit::Leaf { writes: Some((a, 1)), leaf: copy_leaf },
         code::NEW_OBJECT if c == 0 => return ExtJit::Leaf { writes: Some((a, 1)), leaf: new_object_leaf },
         code::ITERATE if c != code::ITERATE_RECORD => return ExtJit::Leaf { writes: Some((a, 2)), leaf: iterate_leaf },
         code::DEFINE if insn.aux & 1 != 0 => return ExtJit::Leaf { writes: None, leaf: define_leaf },
@@ -252,19 +255,24 @@ pub(crate) fn jit(insn: &lumen_vm::bytecode::Insn) -> lumen_vm::bytecode::jit::E
             }
             // Only `undefined` (tag 0) and `null` (tag 2) stand for the global object.
             Some(Native::NilToGlobals) => return ExtJit::Move { dst: a, src: insn.b() as u8, deny: 1 << 0 | 1 << 2, holes: false },
-            Some(Native::CopyProperties) => return ExtJit::Leaf { writes: Some((a, 1)), leaf: copy_leaf },
             Some(Native::AllKeys) => return ExtJit::Leaf { writes: Some((a, 1)), leaf: all_keys_leaf },
             Some(Native::HasAttribute) if c == 2 => return ExtJit::Leaf { writes: Some((a, 1)), leaf: contains_leaf },
-            Some(Native::AddOwn | Native::HasOwn) => {
+            Some(Native::HasOwn) => {
                 return ExtJit::Leaf { writes: Some((a, 1)), leaf: own_leaf };
             }
             _ => Some((a, 1)),
         },
-        code::GET_OWN | code::SET_OWN => {
-            let store = insn.opcode() == code::SET_OWN;
-            return ExtJit::Own { dst: a, on: insn.b() as u8, store, site: insn.aux >> 16, leaf: own_site_leaf };
+        code::GET_OWN | code::SET_OWN | code::ADD_OWN => {
+            use lumen_vm::bytecode::jit::OwnUse;
+            let how = match insn.opcode() {
+                code::GET_OWN => OwnUse::Get,
+                code::SET_OWN => OwnUse::Put,
+                _ => OwnUse::Add,
+            };
+            return ExtJit::Own { dst: a, on: insn.b() as u8, how, site: insn.aux >> 16, leaf: own_site_leaf };
         }
         code::GET_PARENT => return ExtJit::Leaf { writes: Some((a, 1)), leaf: parent_leaf },
+        code::NEW_TARGET => return ExtJit::Leaf { writes: Some((a, 1)), leaf: target_leaf },
         code::BINARY => return ExtJit::Leaf { writes: Some((a, 1)), leaf: binary_leaf },
         code::NEW_LIST => return ExtJit::Leaf { writes: Some((a, 1)), leaf: list_leaf },
         code::FORMAT => return ExtJit::Leaf { writes: Some((a, 1)), leaf: format_leaf },
@@ -339,9 +347,9 @@ pub(crate) fn jit_reads(insn: &lumen_vm::bytecode::Insn) -> Option<[(u8, u8); 2]
         code::DELETE | code::SET_PROTOTYPE => [one(a), one(b)],
         code::EXTEND => [one(a), (b, 1 + c as u8)],
         code::DEFINE | code::ACCESSOR => [one(a), span(b, c as u8)],
-        code::NEW_LIST => [from_b(c), NONE],
+        code::NEW_LIST | code::COPY_FIELDS => [from_b(c), NONE],
         code::GET_OWN => [from_b(2), NONE],
-        code::SET_OWN => [from_b(3), NONE],
+        code::SET_OWN | code::ADD_OWN => [from_b(3), NONE],
         code::APPEND => [one(a), from_b(c)],
         // The debugger looks at the whole frame.
         code::NATIVE if Native::ALL.get(insn.aux as usize).is_some_and(|n| matches!(n, Native::BreakIntoDebugger)) => return None,
@@ -413,9 +421,10 @@ unsafe extern "C" fn new_copy_leaf(lang: *mut u8, proto: *const u8, pc: u32, reg
         return 1;
     }
     let p = &*(proto as *const lumen_vm::bytecode::Proto<JsLang>);
-    let (a, b, _) = operands(proto, pc);
+    let (a, b, c) = operands(proto, pc);
     let regs = regs as *mut Value;
-    let Some(o) = (*(lang as *const JsLang)).0.copy_object(&*regs.add(b), p.code[pc as usize + 1] as usize) else { return 1 };
+    let Some(o) = (*(lang as *const JsLang)).0.copy_object(&*regs.add(b), c) else { return 1 };
+    note_copied(&*regs.add(b), p.ic(p.code[pc as usize + 1] as usize));
     *regs.add(a) = Value::Obj(o);
     0
 }
@@ -450,6 +459,12 @@ unsafe extern "C" fn all_keys_leaf(lang: *mut u8, proto: *const u8, pc: u32, reg
 #[cfg(feature = "jit")]
 pub(crate) fn is_instance_of(insn: &lumen_vm::bytecode::Insn) -> bool {
     insn.opcode() == code::BINARY && insn.aux != 0
+}
+
+/// Whether the instruction asks for a property of an object itself.
+#[cfg(feature = "jit")]
+pub(crate) fn asks_own(insn: &lumen_vm::bytecode::Insn) -> bool {
+    insn.opcode() == code::NATIVE && insn.c() == 2 && matches!(Native::ALL.get(insn.aux as usize), Some(Native::HasOwn))
 }
 
 /// `Lang::jit_ext_words`
@@ -536,7 +551,40 @@ unsafe extern "C" fn contains_leaf(lang: *mut u8, proto: *const u8, pc: u32, reg
     0
 }
 
-/// [`Native::CopyProperties`] as an `ExtLeaf`.
+/// Have the inline cache `site` know the shape of `from`, whose properties were copied there, if they are
+/// all plain ones: native code copies by it.
+#[cfg(not(feature = "jit"))]
+fn note_copied(_: &Value, _: &std::cell::Cell<crate::bytecode::IcState>) {}
+#[cfg(feature = "jit")]
+fn note_copied(from: &Value, site: &std::cell::Cell<crate::bytecode::IcState>) {
+    let Value::Obj(from) = from else { return };
+    let Ok(b) = from.try_borrow() else { return };
+    let shape = b.props.shape();
+    let known = |way: crate::bytecode::IcState| way.depth == 0 && way.recv_shape == shape;
+    // SAFETY: the site is one of a prototype.
+    if known(site.get()) || unsafe { crate::bytecode::PropCaches::ways(site) }.any(|way| known(way.get())) {
+        return;
+    }
+    let plain = b.ic_plain.get() && matches!(b.exotic, Exotic::None) && shape & crate::value::SHAPE_ODD == 0;
+    if plain && b.props.all_plain() && b.props.names().is_some() {
+        // SAFETY: as above.
+        unsafe { crate::bytecode::PropCaches::insert(site, crate::bytecode::IcState { recv_shape: shape, depth: 0, ..crate::bytecode::IcState::EMPTY }) };
+    }
+}
+
+/// What the instruction copies fields to.
+#[cfg(feature = "jit")]
+pub(crate) fn copies(insn: &lumen_vm::bytecode::Insn) -> Option<lumen_vm::bytecode::jit::CopyUse> {
+    use lumen_vm::bytecode::jit::CopyUse;
+    let (dst, b) = (insn.a() as u8, insn.b() as u8);
+    match insn.opcode() {
+        code::NEW_COPY => Some(CopyUse::New { dst, from: b }),
+        code::COPY_FIELDS => Some(CopyUse::Into { dst, on: b, from: b + 1, without: insn.c() as u8 - 2 }),
+        _ => None,
+    }
+}
+
+/// [`code::COPY_FIELDS`] as an `ExtLeaf`.
 #[cfg(feature = "jit")]
 unsafe extern "C" fn copy_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
     let i = &(*(lang as *const JsLang)).0;
@@ -553,19 +601,21 @@ unsafe extern "C" fn copy_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: *
     if !i.copy_data_props_fast(on, from, names) {
         return 1;
     }
+    let p = &*(proto as *const lumen_vm::bytecode::Proto<JsLang>);
+    note_copied(&args[1], p.ic(p.code[pc as usize + 1] as usize));
     *regs.add(a) = Value::Undefined;
     0
 }
 
-/// [`code::GET_OWN`] and [`code::SET_OWN`] as an `ExtLeaf`.
+/// [`code::GET_OWN`], [`code::SET_OWN`] and [`code::ADD_OWN`] as an `ExtLeaf`.
 #[cfg(feature = "jit")]
 unsafe extern "C" fn own_site_leaf(_: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
     let (a, b, _) = operands(proto, pc);
     let p = &*(proto as *const lumen_vm::bytecode::Proto<JsLang>);
-    let store = lumen_vm::bytecode::insn::op_of(p.code[pc as usize]) == code::SET_OWN;
+    let (which, count) = own_native(lumen_vm::bytecode::insn::op_of(p.code[pc as usize]));
     let regs = regs as *mut Value;
-    let args = std::slice::from_raw_parts(regs.add(b), if store { 3 } else { 2 });
-    let Some(value) = own_at(p, p.code[pc as usize + 1], args) else { return 1 };
+    let args = std::slice::from_raw_parts(regs.add(b), count);
+    let Some(value) = own_at(p, which, p.code[pc as usize + 1], args) else { return 1 };
     *regs.add(a) = value;
     0
 }
@@ -591,6 +641,14 @@ unsafe extern "C" fn parent_leaf(_: *mut u8, proto: *const u8, pc: u32, regs: *m
     let regs = regs as *mut Value;
     let Some(value) = inherited(&*regs.add(c), name.as_str()) else { return 1 };
     *regs.add(a) = value;
+    0
+}
+
+/// [`code::NEW_TARGET`] as an `ExtLeaf`.
+#[cfg(feature = "jit")]
+unsafe extern "C" fn target_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
+    let (a, ..) = operands(proto, pc);
+    *(regs as *mut Value).add(a) = (*(lang as *mut JsLang)).0.new_target.clone();
     0
 }
 
@@ -1121,27 +1179,45 @@ fn text_word(text: &crate::lstr::LStr) -> usize {
 #[cfg(feature = "jit")]
 pub(crate) fn own_key(p: &lumen_vm::bytecode::Proto<JsLang>, insn: &lumen_vm::bytecode::Insn) -> Option<(u8, usize)> {
     let word = p.data.ir.as_ref()?.own_keys.get(insn.aux as usize & 0xffff)?.word();
-    (word != 0).then_some((6, word))
+    (word != 0).then_some((crate::bytecode::shared::emit::TAG_STR, word))
 }
 
-/// [`own_entry`] of the site that `aux` names: a read of `[object, key]`, or a store with the value
-/// after them.
+/// The text of the key whose payload [`own_key`] gave.
+#[cfg(feature = "jit")]
+pub(crate) fn own_text<'a>(payload: usize) -> &'a str {
+    // SAFETY: a text is its pointer, and the site holds every key it had.
+    unsafe { std::mem::transmute::<&str, &'a str>((*std::ptr::from_ref(&payload).cast::<crate::lstr::LStr>()).as_str()) }
+}
+
+/// What the instruction with this opcode does with an entry of an object itself, and how many registers
+/// it reads.
+#[inline(always)]
+fn own_native(op: u8) -> (Native, usize) {
+    match op {
+        code::GET_OWN => (Native::GetOwn, 2),
+        code::SET_OWN => (Native::SetOwn, 3),
+        _ => (Native::AddOwn, 3),
+    }
+}
+
+/// [`own_entry`] of the site that `aux` names.
 #[inline]
-fn own_at(p: &lumen_vm::bytecode::Proto<JsLang>, aux: u32, args: &[Value]) -> Option<Value> {
+fn own_at(p: &lumen_vm::bytecode::Proto<JsLang>, which: Native, aux: u32, args: &[Value]) -> Option<Value> {
     let [Value::Obj(on), key @ Value::Str(text), rest @ ..] = args else { return None };
     let own = p.data.ir.as_ref()?.own_keys.get(aux as usize & 0xffff)?;
     let (cache, word) = (p.ic((aux >> 16) as usize), text_word(text));
     if own.word() == word {
-        let hit = match rest {
-            [value] => Interp::ic_own_put(on, value, cache).then_some(Value::Undefined),
-            _ => Interp::ic_own_hit(on, cache),
+        let hit = match (which, rest) {
+            (Native::SetOwn, [value]) => Interp::ic_own_put(on, value, cache).then_some(Value::Undefined),
+            (Native::GetOwn, _) => Interp::ic_own_hit(on, cache),
+            _ => None,
         };
         if hit.is_some() {
             return hit;
         }
     }
-    let done = own_entry(if rest.is_empty() { Native::GetOwn } else { Native::SetOwn }, args)?;
-    if own.take(key, word, cache) {
+    let done = own_entry(which, args)?;
+    if own.take(key, word, cache) && !matches!(which, Native::AddOwn) {
         Interp::ic_own_fill(on, text.as_str(), cache);
     }
     Some(done)
@@ -1175,7 +1251,7 @@ fn own_entry(which: Native, args: &[Value]) -> Option<Value> {
             if !on.extensible || on.props.contains(key.as_str()) {
                 return None;
             }
-            on.props.insert(key.as_str(), Property::data(value.clone(), true, false, false));
+            on.props.insert(key.as_str(), Property::plain(value.clone()));
             Some(Value::Undefined)
         }
         _ => None,
@@ -1469,7 +1545,8 @@ pub(crate) fn run(l: &mut JsLang, th: &mut Thread<JsLang>, cx: &ExtCtx<'_, JsLan
         }
         code::NEW_COPY => {
             let from = reg(th, b);
-            let o = match l.0.copy_object(&from, aux as usize) {
+            note_copied(&from, cx.proto.ic(aux as usize));
+            let o = match l.0.copy_object(&from, c) {
                 Some(o) => o,
                 None => {
                     let o = l.0.new_object();
@@ -1479,6 +1556,12 @@ pub(crate) fn run(l: &mut JsLang, th: &mut Thread<JsLang>, cx: &ExtCtx<'_, JsLan
                 }
             };
             th.set_slot(base + a, Value::Obj(o));
+        }
+        code::COPY_FIELDS => {
+            let args: Vec<Value> = (0..c).map(|k| reg(th, b + k)).collect();
+            note_copied(&args[1], cx.proto.ic(aux as usize));
+            let value = native(l, Native::CopyProperties, &args)?;
+            th.set_slot(base + a, value);
         }
         code::APPEND => {
             let Value::Obj(list) = reg(th, a) else { return Err(error(l, "TypeError", "cannot append to a value that is not an array")) };
@@ -1539,7 +1622,7 @@ pub(crate) fn run(l: &mut JsLang, th: &mut Thread<JsLang>, cx: &ExtCtx<'_, JsLan
             };
             let quick = match which {
                 Native::ToKey => Some(th.slot(base + b)).filter(|v| !matches!(v, Value::Obj(_))).cloned(),
-                Native::AddOwn | Native::HasOwn => {
+                Native::HasOwn => {
                     own_entry(which, th.window_mut(base + b, base + b + c))
                 }
                 _ => None,
@@ -1665,13 +1748,13 @@ pub(crate) fn run(l: &mut JsLang, th: &mut Thread<JsLang>, cx: &ExtCtx<'_, JsLan
             let f = helper(l, aux as usize)?;
             th.set_slot(base + a, f);
         }
-        op @ (code::GET_OWN | code::SET_OWN) => {
-            let count = if op == code::SET_OWN { 3 } else { 2 };
-            let value = match own_at(cx.proto, aux, th.window_mut(base + b, base + b + count)) {
+        op @ (code::GET_OWN | code::SET_OWN | code::ADD_OWN) => {
+            let (which, count) = own_native(op);
+            let value = match own_at(cx.proto, which, aux, th.window_mut(base + b, base + b + count)) {
                 Some(v) => v,
                 None => {
                     let args: Vec<Value> = (0..count).map(|k| reg(th, b + k)).collect();
-                    native(l, if op == code::SET_OWN { Native::SetOwn } else { Native::GetOwn }, &args)?
+                    native(l, which, &args)?
                 }
             };
             th.set_slot(base + a, value);
@@ -1865,26 +1948,6 @@ fn native(l: &mut JsLang, which: Native, args: &[Value]) -> Result<Value, Value>
                 _ => l.0.construct(arg(0), &list),
             };
             l.lift(r)?
-        }
-        Native::ConstructorCall => {
-            let (init, obj, list, target) = (arg(0), arg(1), arg(2), arg(3));
-            let Value::Obj(inst) = obj else { return Ok(Value::Undefined) };
-            // The instance of a derived class gets its prototype from `new.target` when the base
-            // constructor starts.
-            if inst.borrow().proto.is_none() {
-                let r = l.0.get_member(&target, "prototype");
-                let proto = match l.lift(r)? {
-                    Value::Obj(p) => p,
-                    _ => l.0.object_proto.clone(),
-                };
-                inst.borrow_mut().proto = Some(proto);
-            }
-            let list = list_values(l, &list)?;
-            let r = crate::bytecode::construct_body(&mut l.0, &init, inst, target, &list);
-            match l.lift(r)? {
-                v @ Value::Obj(_) => v,
-                _ => Value::Undefined,
-            }
         }
         Native::RegexCompile => {
             let text = |v: Value| -> Rc<str> {

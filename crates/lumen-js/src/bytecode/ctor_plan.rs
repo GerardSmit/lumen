@@ -58,8 +58,7 @@ pub(crate) enum PlanSrc {
 pub(crate) struct PlanSlot {
     pub(crate) key: Rc<str>,
     pub(crate) src: PlanSrc,
-    /// A private field: a non-enumerable entry (`Property::data(v, true, false, false)`), as
-    /// PrivateFieldAdd stamps it. Public slots are plain (writable/enumerable/configurable).
+    /// A private field.
     pub(crate) private: bool,
 }
 
@@ -69,9 +68,6 @@ pub(crate) struct CtorPlan {
     /// The final map: every slot's key in order (placeholder values). Instances are
     /// instantiated from it.
     pub(crate) template: Props,
-    /// Whether any slot is private (then the instance's private entries are re-stamped with
-    /// their attributes after the plain fill).
-    has_private: bool,
     /// Whether every argument feeds at most one slot (so a discarded argument can be moved).
     #[cfg(feature = "jit")]
     args_once: bool,
@@ -109,7 +105,6 @@ impl CtorPlan {
             template.insert(s.key.clone(), Property::plain(Value::Undefined));
         }
         template.number_site();
-        let has_private = slots.iter().any(|s| s.private);
         #[cfg(feature = "jit")]
         let args_once = {
             let mut seen = 0u64;
@@ -124,7 +119,6 @@ impl CtorPlan {
         CtorPlan {
             slots,
             template,
-            has_private,
             #[cfg(feature = "jit")]
             args_once,
             set_keys,
@@ -206,9 +200,6 @@ impl CtorPlan {
                 args,
             },
         );
-        if self.has_private {
-            self.stamp_private(&obj);
-        }
         obj
     }
 
@@ -226,25 +217,7 @@ impl CtorPlan {
                 once: self.args_once,
             },
         );
-        if self.has_private {
-            self.stamp_private(&obj);
-        }
         obj
-    }
-
-    #[inline(never)]
-    fn stamp_private(&self, obj: &Gc) {
-        hide(obj, self.slots.iter().map(|s| s.private));
-    }
-}
-
-/// Give the entries of `obj` that are private fields their attributes; `private` tells for each.
-pub(crate) fn hide(obj: &Gc, private: impl Iterator<Item = bool>) {
-    for (k, _) in private.enumerate().filter(|&(_, private)| private) {
-        if let Some(mut p) = obj.borrow_mut().props.entry_at_mut(k) {
-            let v = p.value();
-            *p = Property::data(v, true, false, false);
-        }
     }
 }
 
@@ -720,12 +693,7 @@ pub(crate) fn run_plan_on(
     let mut b = o.borrow_mut();
     for s in &plan.slots {
         let v = CtorPlan::value_of(&s.src, args);
-        let p = if s.private {
-            Property::data(v, true, false, false)
-        } else {
-            Property::plain(v)
-        };
-        b.props.insert(s.key.clone(), p);
+        b.props.insert(s.key.clone(), Property::plain(v));
     }
     Some(Ok(Value::Undefined))
 }

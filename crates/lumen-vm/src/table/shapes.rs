@@ -22,6 +22,10 @@ pub trait ShapeKeys: Sized + 'static {
     /// Which of the two special keys `key` is (`Some(0)` / `Some(1)`), whose slots every shape
     /// memoizes so their lookups need no scan or hash. JS: `length` and `prototype`.
     fn special(key: &Self::Ref) -> Option<usize>;
+    /// Whether the properties under `key` are hidden: nothing lists or copies them ([`Shape::hides`]).
+    fn hidden(_key: &Self::Ref) -> bool {
+        false
+    }
     /// The hash a shape's [`SlotIndex`] buckets `key` by.
     fn hash(key: &Self::Ref) -> u64;
     /// Whether stored key `k` is `key` (pointer equality first for interned keys).
@@ -88,6 +92,8 @@ pub struct Shape<P: ShapeKeys> {
     /// Slots of the two special keys (see [`ShapeKeys::special`]), or [`NO_SLOT`]: answered
     /// without a scan or hash. JS reads `special[0]` (`length`) from compiled code.
     pub special: [u32; 2],
+    /// One of the keys is hidden ([`ShapeKeys::hidden`]).
+    pub hides: bool,
     keys: Keys<P>,
     /// Shapes made for the removals on the way here (see [`ShapeTable::without`]).
     churn: Cell<u32>,
@@ -281,6 +287,7 @@ impl<P: ShapeKeys> Shape<P> {
             id: SHAPE_EMPTY,
             len: 0,
             special: [NO_SLOT; 2],
+            hides: false,
             keys: Keys::Chain {
                 parent: None,
                 key: P::placeholder(),
@@ -301,6 +308,7 @@ impl<P: ShapeKeys> Shape<P> {
             id,
             len: slot + 1,
             special,
+            hides: parent.hides || P::hidden(key.borrow()),
             keys: Keys::Chain {
                 parent: Some(parent.clone()),
                 key,
@@ -317,6 +325,7 @@ impl<P: ShapeKeys> Shape<P> {
             id,
             len: keys.len() as u32,
             special: [NO_SLOT; 2],
+            hides: false,
             keys: Keys::Owned(keys),
             churn: Cell::new(0),
             index: IndexCell::new(),
@@ -523,6 +532,7 @@ impl<P: ShapeKeys> Shape<P> {
         if let Some(i) = P::special(key.borrow()) {
             self.special[i] = slot;
         }
+        self.hides |= P::hidden(key.borrow());
         let Keys::Owned(keys) = &mut self.keys else {
             unreachable!("shared shapes are immutable")
         };
@@ -566,6 +576,7 @@ impl<P: ShapeKeys> Shape<P> {
             }
         }
         self.special = special;
+        self.hides = self.keys().iter().any(|k| P::hidden(k.borrow()));
     }
 }
 

@@ -712,8 +712,7 @@ pub(crate) fn compiled_callee(i: &Interp, callee: &Value) -> Option<InlineCallee
     })
 }
 
-/// Whether `callee` is an ordinary compiled constructor *function* (never a class: class
-/// construction runs field initializers and `super` machinery on the ordinary path).
+/// Whether `callee` is a compiled constructor whose instance needs nothing before its body runs.
 #[inline]
 #[cfg(feature = "compiler")]
 pub(crate) fn is_inline_ctor(i: &Interp, callee: &Value) -> bool {
@@ -739,21 +738,23 @@ pub(crate) fn is_inline_ctor(i: &Interp, callee: &Value) -> bool {
         return false;
     }
     let key = Gc::as_ptr(o) as usize;
-    !((!i.class_info.is_empty() && i.class_info.get(&key).is_some_and(|c| !bare_base_class(i, c)))
+    // Lumen IR writes no code that a direct `eval` could add a `super(...)` to.
+    let bare = |c| if u.body.is_some() { is_bare(c) } else { bare_base_class(i, c) };
+    !((!i.class_info.is_empty() && i.class_info.get(&key).is_some_and(|c| !bare(c)))
         || (!i.proxies.is_empty() && i.proxies.contains_key(&key))
         || u.env.borrow().under_with())
 }
 
-/// A class whose instance needs nothing before its constructor body runs: a base class whose
-/// body defines the fields itself (as every class that Lumen IR wrote does). Its body runs with
-/// `super(...)` forbidden, which it already is unless a derived constructor is running.
+/// A base class that [is bare](is_bare). Its body runs with `super(...)` forbidden, which it already is
+/// unless a derived constructor is running.
 fn bare_base_class(i: &Interp, c: &crate::interpreter::ClassInfo) -> bool {
-    !i.super_call_ok && is_bare_base(c)
+    !i.super_call_ok && !c.derived && is_bare(c)
 }
 
-/// [`bare_base_class`] where no derived constructor is running.
-pub(crate) fn is_bare_base(c: &crate::interpreter::ClassInfo) -> bool {
-    !c.derived && c.fields.is_empty() && c.instance_initializers.is_empty() && c.private_members.is_empty()
+/// A class whose constructor body defines the fields itself, as that of every class that Lumen IR wrote
+/// does.
+pub(crate) fn is_bare(c: &crate::interpreter::ClassInfo) -> bool {
+    c.fields.is_empty() && c.instance_initializers.is_empty() && c.private_members.is_empty()
 }
 
 /// Fill record `f` for a call of `callee` (described by `c`): exactly the ordinary call path's

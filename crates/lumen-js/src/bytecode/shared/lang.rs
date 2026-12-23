@@ -223,7 +223,7 @@ fn cmp_name(op: CmpOp) -> &'static str {
 #[inline]
 pub(crate) fn strict_equals(a: &Value, b: &Value) -> bool {
     match (a, b) {
-        (Value::Undefined, Value::Undefined) | (Value::Null, Value::Null) => true,
+        (Value::Undefined, Value::Undefined) | (Value::Null, Value::Null) | (Value::Empty, Value::Empty) => true,
         (Value::Bool(x), Value::Bool(y)) => x == y,
         (Value::Num(x), Value::Num(y)) => x == y,
         (Value::BigInt(x), Value::BigInt(y)) => x == y,
@@ -280,14 +280,14 @@ impl Lang for JsLang {
     type JitLook = ();
     type ProtoData = Data;
 
-    // `===`: undefined and null are units, booleans, numbers and objects compare by payload,
+    // `===`: undefined, null and the mark of what is not there are units, booleans, numbers and objects compare by payload,
     // and no two values of different tags are equal. Strings are equal when they are the same
     // handle and unequal when their lengths differ; the rest of them, BigInts and symbols compare
     // by content: the helper's.
     #[cfg(feature = "jit")]
     const JIT_EQ: Option<lumen_vm::bytecode::jit::EqSpec> = Some(lumen_vm::bytecode::jit::EqSpec {
         identity: 1 << 3 | 1 << 4 | 1 << super::emit::TAG_OBJ,
-        unit: 1 << 0 | 1 << 2,
+        unit: 1 << 0 | 1 << 1 | 1 << 2,
         distinct: 0xf1f,
         sized: Some(lumen_vm::bytecode::jit::SizedEq {
             tags: 1 << super::emit::TAG_STR,
@@ -1025,6 +1025,15 @@ impl Lang for JsLang {
         f.is_callable()
     }
 
+    fn passes_fill(&mut self, callee: &Value, receiver: &Value, target: &Value) -> bool {
+        let (Value::Obj(f), Value::Obj(on)) = (callee, receiver) else { return false };
+        if on.borrow().proto.is_none() || super::ensure_written(&mut self.0, callee).is_err() || super::direct_closure(f).is_none() {
+            return false;
+        }
+        self.0.constructs(target.clone());
+        true
+    }
+
     fn passed_list(&self, list: &Value, optional: bool, to: &mut Vec<Value>) -> bool {
         match list {
             Value::Undefined | Value::Null => optional,
@@ -1258,7 +1267,7 @@ impl Lang for JsLang {
                 return None;
             }
             Some(lumen_vm::bytecode::Op::SetField) => {
-                look.look_shapes(insn.k(), site_ways(p.ic(insn.ic())));
+                look.look_shapes(&self.0, insn.k(), site_ways(p.ic(insn.ic())));
                 return None;
             }
             _ => return look.look_name(&self.0, p, pc, insn),
@@ -1272,6 +1281,9 @@ impl Lang for JsLang {
         &mut self, look: &mut Self::JitLook, (_, pc): (&lumen_vm::bytecode::Proto<Self>, usize), insn: &Insn,
         held: &dyn Fn(usize) -> Option<u64>, by: Option<&lumen_vm::bytecode::jit::Pin>,
     ) -> Option<(u64, lumen_vm::bytecode::jit::RecordMake<Self>)> {
+        if insn.opcode() == crate::ir::runtime::code::NEW_OBJECT && insn.c() == 0 {
+            return look.look_empty(&self.0, insn);
+        }
         if insn.opcode() != ext::NEW_PREP {
             return None;
         }
@@ -1279,8 +1291,20 @@ impl Lang for JsLang {
     }
 
     #[cfg(feature = "jit")]
-    fn jit_fills(&mut self) {
-        self.0.vm_shared.construct_next = true;
+    fn jit_look_gives(
+        &mut self, look: &mut Self::JitLook, _: &lumen_vm::bytecode::Proto<Self>, insn: &Insn, held: &dyn Fn(usize) -> Option<u64>,
+    ) -> Option<lumen_vm::bytecode::jit::Known> {
+        look.look_gives(&self.0, insn, held)
+    }
+
+    #[cfg(feature = "jit")]
+    fn jit_fill_target(insn: &Insn) -> Option<usize> {
+        (insn.opcode() == crate::ir::runtime::code::NEW_TARGET).then(|| insn.a())
+    }
+
+    #[cfg(feature = "jit")]
+    fn jit_fills(&mut self, target: &Value) {
+        self.0.constructs(target.clone());
     }
 
     #[cfg(feature = "jit")]
@@ -1300,7 +1324,7 @@ impl Lang for JsLang {
         enter: super::native_call::enter_fast,
         leave: super::native_call::leave_fast,
         inline: Some((2, super::native_call::SITE_INLINE)),
-        fills: Some((2, super::native_call::SITE_FILLS)),
+        fills: Some(lumen_vm::bytecode::jit::FillLeaves { word: 2, mask: super::native_call::SITE_FILLS, result: Some(super::emit::TAG_OBJ) }),
     });
 
     #[cfg(feature = "jit")]
@@ -1545,6 +1569,14 @@ impl Lang for JsLang {
         usual_entries: super::emit::layout::usual_cursors,
         pairs: |at| crate::builtins::collections::LoopAt::of(at).is_some_and(|at| at.kind == 2),
         pair: || std::sync::Arc::new(super::emit::records::List::of(2)),
+    });
+
+    #[cfg(feature = "jit")]
+    const JIT_COPY: Option<lumen_vm::bytecode::jit::CopySpec> = Some(lumen_vm::bytecode::jit::CopySpec {
+        of: crate::ir::runtime::copies,
+        empty: super::emit::layout::ordinary,
+        seen: super::emit::layout::copied_from,
+        words: super::emit::layout::copied_words,
     });
 
     #[cfg(feature = "jit")]

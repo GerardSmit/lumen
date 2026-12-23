@@ -23,7 +23,9 @@ use super::super::op::Op;
 use super::super::{Callee, Closure, Lang, PassedArgs, PassedCall, Proto, IC_WAYS};
 use super::profile::Samples;
 use super::translate::{self, Hints, MAX_DEPTH, MAX_WORDS};
-use super::{caches, EntryReg, Given, MathSite, NativeSite, NativeUse, PassSite, Pin, RecordKind, RecordMake, Sample, WordFn, CALL_WORDS};
+use super::{
+    caches, EntryReg, FieldName, Given, Known, MathSite, NativeSite, NativeUse, PassSite, Pin, RecordKind, RecordMake, Sample, WordFn, CALL_WORDS,
+};
 use crate::exec::IcCopies;
 use crate::value::VmValue;
 
@@ -125,6 +127,8 @@ pub(super) struct Settled<L: Lang> {
 #[derive(Clone)]
 enum Held {
     Word(u64),
+    /// A constant of the function.
+    Const(usize),
     Of(Arc<dyn RecordKind>),
 }
 
@@ -139,6 +143,11 @@ impl Held {
 
     fn word(&self) -> Option<u64> {
         if let Held::Word(w) = self { Some(*w) } else { None }
+    }
+
+    /// The word of it in a register of `p`.
+    fn word_in<L: Lang>(&self, p: &Proto<L>) -> Option<u64> {
+        if let Held::Const(k) = self { word_of::<L>(p.consts.get(*k)?) } else { self.word() }
     }
 }
 
@@ -180,6 +189,14 @@ impl Registers {
         let Some(written) = written else { return self.held.clear() };
         self.held.retain(|&(r, _)| !written.iter().any(|&(first, n)| (first..first.saturating_add(n)).contains(&r)));
     }
+}
+
+/// What an instruction was found to give ([`Lang::jit_look_gives`]).
+pub(super) struct Gives {
+    pc: u32,
+    /// The words of what registers have to hold for it.
+    pub from: Vec<(usize, u64)>,
+    pub what: Known,
 }
 
 /// The function that did the work of a native ([`Thread::note_stand_in`](super::super::Thread::note_stand_in)).
@@ -311,6 +328,11 @@ impl<L: Lang> Frozen<L> {
         self.proto
     }
 
+    /// The name that its constant `k` is.
+    pub fn names(&self, k: usize) -> FieldName {
+        FieldName::Const(self.proto.cast(), k)
+    }
+
     /// The prototype for the hooks of the language that look at what never changes.
     pub fn whole(&self) -> &Proto<L> {
         // SAFETY: the unit keeps it.
@@ -364,6 +386,17 @@ impl<L: Lang> Frozen<L> {
     /// Whether the call at `pc` may be one that what it calls passes on.
     pub fn may_pass(&self, pc: usize) -> bool {
         self.walks.iter().flat_map(|w| &w.passes).any(|p| p.0 as usize == pc) || self.jit.passed_on(pc)
+    }
+
+    /// How the call at `pc` is passed on to a function that fills an object, when it is.
+    pub fn passes_fill(&self, pc: usize) -> Option<PassedCall> {
+        let known = self.walks.iter().flat_map(|w| &w.passes).find(|p| p.0 as usize == pc).map(|p| p.2);
+        known.or_else(|| self.jit.passes_at(pc).map(|p| p.1)).filter(|call| call.fills.is_some())
+    }
+
+    /// What the instruction at `pc` gives for what registers hold.
+    pub fn gives(&self, pc: usize) -> impl Iterator<Item = &Gives> {
+        self.walks.iter().flat_map(|w| &w.gives).filter(move |g| g.pc as usize == pc)
     }
 
     /// [`Lang::jit_own_key`] of the instruction at `pc`.
@@ -698,6 +731,7 @@ pub struct Walk<L: Lang> {
     passes: Vec<(u32, u64, PassedCall)>,
     /// The words of the values that instructions were read to give, by pc.
     gave: Vec<(u32, u64)>,
+    gives: Vec<Gives>,
     /// What [`Lang::jit_look_new`] gave, by pc.
     makes: Vec<(u32, RecordMake<L>)>,
 }
@@ -800,9 +834,9 @@ impl<L: Lang> Walker<'_, L> {
                     self.call(pc, &i, &held);
                     None
                 }
-                Some(Op::GetField) if !first && held.at(i.b()).is_some() => match held.at(i.b()) {
+                Some(Op::GetField) if !first && matches!(held.at(i.b()), Some(Held::Of(_) | Held::Word(_))) => match held.at(i.b()) {
                     Some(Held::Of(kind)) => {
-                        kind.inherits(std::ptr::from_ref(&self.found.look).cast(), std::ptr::from_ref(p).cast(), i.k())
+                        kind.inherits(std::ptr::from_ref(&self.found.look).cast(), FieldName::Const(std::ptr::from_ref(p).cast(), i.k()))
                     }
                     _ => self.look(pc, &i, of(i.b())),
                 },
@@ -835,11 +869,14 @@ impl<L: Lang> Walker<'_, L> {
                 Some(Op::GetField) => self.look(pc, &i, of(i.b())),
                 None => {
                     self.make(pc, &i, &mut held);
-                    None
+                    self.gives(pc, &i, &held)
                 }
                 _ => None,
             };
             held.forget(translate::written::<L>(&i).map(|w| w.to_vec()));
+            if i.op() == Some(Op::LoadK) {
+                held.put(i.a(), Held::Const(i.du()));
+            }
             if let Some(word) = got {
                 self.know(word);
                 held.put(i.a(), Held::Word(word));
@@ -883,13 +920,29 @@ impl<L: Lang> Walker<'_, L> {
         }
     }
 
+    /// The word that the instruction `i` of the language at `pc` gives for what the registers hold before
+    /// it, if that is known.
+    fn gives(&mut self, pc: usize, i: &Insn, held: &Registers) -> Option<u64> {
+        let asked = RefCell::new(Vec::new());
+        let what = self.lang.jit_look_gives(&mut self.found.look, self.p, i, &|r| {
+            let word = held.at(r)?.word_in::<L>(self.p)?;
+            asked.borrow_mut().push((r, word));
+            Some(word)
+        })?;
+        self.found.gives.push(Gives { pc: pc as u32, from: asked.into_inner(), what });
+        if let Known::Word(word) = what { Some(word) } else { None }
+    }
+
     /// The call `i` at `pc`, with what the registers hold before it.
     fn call(&mut self, pc: usize, i: &Insn, held: &Registers) {
         let (a, last) = (i.a(), pc + i.len as usize - 1);
         let nargs = i.b().saturating_sub(1);
         // The receiver is below the function.
         let place = |k: usize| if k == 0 { a.checked_sub(1).filter(|_| L::CALL_RECEIVER) } else { (k <= nargs).then_some(a + k) };
-        let known = held.word(a).and_then(|w| Some((w, self.lang.passes_call(self.values.get(&w)?)?)));
+        let known = match held.at(a) {
+            Some(Held::Const(k)) => self.p.consts.get(*k).and_then(|f| Some((word_of::<L>(f)?, self.lang.passes_call(f)?))),
+            f => f.and_then(Held::word).and_then(|w| Some((w, self.lang.passes_call(self.values.get(&w)?)?))),
+        };
         if let Some((word, call)) = known {
             self.found.passes.push((pc as u32, word, call));
         }
@@ -926,6 +979,8 @@ impl<L: Lang> Walker<'_, L> {
             EntryReg::Receiver | EntryReg::ReceiverTagged(_) => gives(0),
             _ => None,
         };
+        // (A constant is one of this function.)
+        let entry = |r: usize| entry(r).filter(|what| !matches!(what, Held::Const(_)));
         let some = !q.vararg && !q.bind && (0..=count).any(|n| gives(n).is_some());
         let gives = (0..if some { q.max_stack as usize } else { 0 }).filter_map(|r| Some((r, entry(r)?))).collect();
         self.found.calls.push(Called { pc: pc as u32, word, function: Rc::downgrade(&q), bound, gives });
@@ -1192,6 +1247,7 @@ impl<L: Lang> Unit<L> {
                 calls: Vec::new(),
                 passes: Vec::new(),
                 gave: Vec::new(),
+                gives: Vec::new(),
                 makes: Vec::new(),
             };
             let first = f.walks.first().filter(|_| !held.is_empty()).map(|w| &**w);

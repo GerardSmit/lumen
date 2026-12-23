@@ -24,6 +24,8 @@ pub(crate) use shapes::{answers as view_answers, SHAPE_VIEW as VIEW_SHAPE};
 pub(crate) use shapes::{intern_key, key_value};
 #[cfg(feature = "jit")]
 pub(crate) use shapes::{jit_shared_shape, proto_epoch_addr};
+#[cfg(feature = "jit")]
+pub(crate) use shapes::shape_names;
 /// Sizes for a heap census (`LUMEN_HEAP_CENSUS`): entries used / reserved, how many of them are
 /// named (shape-keyed), whether a dense sidecar exists, and whether the shape is owned by this
 /// object alone (its key list is then per-object memory).

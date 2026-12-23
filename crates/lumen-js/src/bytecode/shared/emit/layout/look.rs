@@ -4,7 +4,7 @@
 use std::cell::Cell;
 use std::sync::Arc;
 
-use lumen_vm::bytecode::jit::{Given, Known, Pin};
+use lumen_vm::bytecode::jit::{CopiedFrom, Given, Known, Pin};
 use lumen_vm::bytecode::{Insn, Op};
 
 use super::instances::Family;
@@ -46,6 +46,10 @@ pub struct Look {
     pub(super) lists: Vec<((usize, bool), Option<Arc<Placed>>)>,
     /// The objects of the constructors that are called.
     pub(super) families: Vec<Arc<Family>>,
+    /// Those that have the prototype of literals.
+    pub(super) ordinary: Option<Arc<Family>>,
+    /// What an instruction copied the properties of, by its inline cache.
+    pub(super) copied: FastMap<usize, Vec<CopiedFrom>>,
     /// The names that are read, by the words of their strings, with a constant each, and whether an object
     /// had none such.
     pub(super) reads: Vec<(u64, usize, bool)>,
@@ -100,6 +104,7 @@ impl Look {
                     self.records.push((at, like.and_then(Placed::new)));
                 }
             }
+            code::NEW_COPY | code::COPY_FIELDS => self.look_copied(i, p, insn.aux as usize),
             code::NEW_LIST => self.look_list(i, insn.c()),
             // The steps over entries make pairs.
             code::ITERATE => self.look_list(i, 2),
@@ -198,10 +203,14 @@ impl Look {
 
     /// Look at the shapes of the objects that got the property that constant `k` names at the site with
     /// `ways`.
-    pub(crate) fn look_shapes<'a>(&mut self, k: usize, ways: impl Iterator<Item = &'a Cell<IcState>>) {
+    pub(crate) fn look_shapes<'a>(&mut self, i: &Interp, k: usize, ways: impl Iterator<Item = &'a Cell<IcState>>) {
         let name = self.keys.get(&k).map(|key| key.0);
         for st in ways.map(Cell::get).filter(|st| st.depth == IC_CREATE) {
             let proto = st.slot as usize | (st.mid2_shape as u64).checked_shl(32).unwrap_or(0) as usize;
+            // Literals that get more properties.
+            if proto == Gc::as_ptr(&i.object_proto) as usize {
+                self.look_ordinary(i);
+            }
             self.stores.extend(name.map(|name| (proto, name, k)));
             for id in [st.recv_shape, st.holder_shape] {
                 if self.shapes.iter().all(|s| s.0 != id) {

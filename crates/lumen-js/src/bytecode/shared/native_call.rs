@@ -41,7 +41,7 @@ pub(super) fn bind_site(i: &Interp, callee: &Value, caller: &lumen_vm::bytecode:
     // Native code enters the closure that `JIT_RESOLVE` gave it for this function.
     if u.func.is_generator
         || u.func.is_async
-        || u.body.as_ref().is_some_and(|b| b.proto.data.fn_flags.get() & (FN_SUSPENDS | FN_DERIVED) != 0)
+        || u.body.as_ref().is_some_and(|b| b.proto.data.fn_flags.get() & FN_SUSPENDS != 0)
     {
         return [0; 4];
     }
@@ -74,7 +74,7 @@ pub(super) fn bind_site(i: &Interp, callee: &Value, caller: &lumen_vm::bytecode:
     if in_place && plain_call && class.is_none() {
         w |= SITE_INLINE;
     }
-    if in_place && !plain_call && class.is_none_or(crate::bytecode::is_bare_base) {
+    if in_place && !plain_call && class.is_none_or(crate::bytecode::is_bare) {
         w |= SITE_FILLS;
     }
     if u.func.is_strict {
@@ -213,8 +213,8 @@ unsafe fn record(i: &mut Interp, call: &Entry, callee: &Value) {
     if construct {
         i.vm_shared.construct_next = false;
         saved_ctor = i.constructing;
-        saved_nt = Some(std::mem::replace(&mut i.new_target, callee.clone()));
-        store(&mut i.pending_new_target, Value::Undefined);
+        let target = i.takes_target(callee);
+        saved_nt = Some(std::mem::replace(&mut i.new_target, target));
     } else {
         saved_ctor = std::mem::replace(&mut i.constructing, false);
         if !arrow && !matches!(i.new_target, Value::Undefined) {

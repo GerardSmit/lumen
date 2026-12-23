@@ -70,6 +70,9 @@ pub struct PassedCall {
     /// Where its arguments are.
     pub args: u8,
     pub how: PassedArgs,
+    /// What it calls fills its receiver, an object, for the value here, which the language gets before the
+    /// call is made ([`Lang::passes_fill`]).
+    pub fills: Option<u8>,
 }
 
 /// What a [`PassedCall`] finds at the place of its arguments.
@@ -679,6 +682,12 @@ pub trait Lang: Sized + 'static {
         let _ = f;
         false
     }
+    /// The next call is one of `callee` that fills the object `receiver` for `target`
+    /// ([`PassedCall::fills`]): whether it is made as any other. Nothing changed if not.
+    fn passes_fill(&mut self, callee: &Self::Value, receiver: &Self::Value, target: &Self::Value) -> bool {
+        let _ = (callee, receiver, target);
+        false
+    }
     /// Add the elements of `list` to `to` for a [`PassedArgs::List`], where reading them runs no code:
     /// whether it does.
     fn passed_list(&self, list: &Self::Value, optional: bool, to: &mut Vec<Self::Value>) -> bool {
@@ -1198,6 +1207,9 @@ pub trait Lang: Sized + 'static {
     /// Loops `IterNext` steps inline with [`Lang::JIT_ELEM`].
     #[cfg(feature = "jit")]
     const JIT_SEQUENCE: Option<super::jit::SequenceSpec<Self>> = None;
+    /// How native code evaluates the instructions that copy the fields of an object.
+    #[cfg(feature = "jit")]
+    const JIT_COPY: Option<super::jit::CopySpec> = None;
     /// Code a call or helper runs may read the calling frame's registers (Python's `locals()`,
     /// `sys._getframe().f_locals`): native code writes the unboxed registers such code can see
     /// ([`Lang::jit_visible`]) back before it, not only the operands.
@@ -1327,9 +1339,28 @@ pub trait Lang: Sized + 'static {
         let _ = (look, p, pc, insn, held, by);
         None
     }
-    /// The next call is that of a function that fills an object ([`super::jit::RecordFill::call`]).
+    /// What the extension instruction `insn` of `p` gives, in `R(A)`, for what the registers hold that it
+    /// asks `held` for, by their words, when it only finds it and nobody is expected to change it.
     #[cfg(feature = "jit")]
-    fn jit_fills(&mut self) {}
+    fn jit_look_gives(
+        &mut self, look: &mut Self::JitLook, p: &Proto<Self>, insn: &Insn, held: &dyn Fn(usize) -> Option<u64>,
+    ) -> Option<super::jit::Known> {
+        let _ = (look, p, insn, held);
+        None
+    }
+    /// The register that the extension instruction `insn` gives what its function fills an object for, or
+    /// nil when it fills none.
+    #[cfg(feature = "jit")]
+    fn jit_fill_target(insn: &Insn) -> Option<usize> {
+        let _ = insn;
+        None
+    }
+    /// The next call is that of a function that fills an object for `target`
+    /// ([`super::jit::RecordFill::call`], [`PassedCall::fills`]).
+    #[cfg(feature = "jit")]
+    fn jit_fills(&mut self, target: &Self::Value) {
+        let _ = target;
+    }
     /// `view` has got every function of the unit.
     #[cfg(feature = "jit")]
     fn jit_looked(&mut self, view: &mut Self::JitView) {

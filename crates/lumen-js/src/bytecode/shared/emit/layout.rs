@@ -54,7 +54,7 @@ use lumen_codegen::{
     BinaryOp, Block, ConvOp, FloatCC, FunctionBuilder, IntCC, MemKind, Type, Value as IrValue,
 };
 #[cfg(feature = "jit")]
-use lumen_vm::bytecode::jit::{Given, Known, Pin as Shared, Steady, Walk};
+use lumen_vm::bytecode::jit::{FieldName, Given, Known, Pin as Shared, Steady, Walk};
 use lumen_vm::bytecode::jit::ViewKinds;
 #[cfg(feature = "jit")]
 use std::sync::Arc;
@@ -62,6 +62,8 @@ use std::sync::OnceLock;
 
 #[cfg(feature = "jit")]
 mod instances;
+#[cfg(feature = "jit")]
+pub(crate) use instances::{copied_from, copied_words, ordinary, ordinary_like};
 #[cfg(feature = "jit")]
 mod look;
 #[cfg(feature = "jit")]
@@ -1456,6 +1458,33 @@ fn own_word(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, shape: IrValue, w
     fb.binary(BinaryOp::Iadd, base, at)
 }
 
+/// The words of the values of the object at `on`, which has one of `shapes`, that differ in where the
+/// `count` entries are: all it has, each a plain data property.
+#[cfg(feature = "jit")]
+fn all_words(fb: &mut FunctionBuilder, on: IrValue, shapes: &[u32], count: usize, miss: Block) -> Option<Vec<IrValue>> {
+    let l = layout()?;
+    let gc = object(fb, l, on, miss, false);
+    let shape = fb.load_with(MemKind::I32, gc, l.shape, super::mem::obj());
+    let same = shape_among(fb, shape, shapes);
+    guard(fb, same, miss);
+    let elements = fb.load_with(PTR_MEM, gc, l.elems, super::mem::obj());
+    let none = cmp_imm(fb, IntCC::Eq, PTR, elements, 0);
+    guard(fb, none, miss);
+    let entries = fb.load_with(PTR_U32, gc, l.entries_len, super::mem::obj());
+    let named = cmp_imm(fb, IntCC::Eq, PTR, entries, count as i64);
+    guard(fb, named, miss);
+    let cap = entries_cap(fb, l, gc);
+    let notes = bin_imm(fb, BinaryOp::Band, PTR, cap, i64::from(NOTED_FLAG));
+    let plain = cmp_imm(fb, IntCC::Eq, PTR, notes, 0);
+    guard(fb, plain, miss);
+    let word = |k: usize| {
+        let ways: Vec<(u32, u32)> = shapes.iter().map(|&shape| (shape, k as u32)).collect();
+        let at = own_word(fb, l, gc, shape, &ways);
+        fb.load_with(MemKind::I64, at, 0, super::mem::val())
+    };
+    Some((0..count).map(word).collect())
+}
+
 /// Bytes of the value of an entry.
 const WORD: i64 = std::mem::size_of::<u64>() as i64;
 
@@ -1709,6 +1738,12 @@ impl Placed {
         // Only its count is for other threads.
         #[allow(clippy::arc_with_non_send_sync)]
         Some(Arc::new(Placed { like, proto, shape }))
+    }
+
+    /// The id and the handle of its shape.
+    fn shape(&self) -> Option<(u32, usize)> {
+        let &crate::value::BoxWord::Same(word) = self.like.head.get(layout()?.shape as usize / 8)? else { return None };
+        (self.shape != 0).then_some(((word >> 32) as u32 & !(crate::value::SHAPE_PLACE | SHAPE_ODD), self.shape as usize))
     }
 }
 
@@ -2169,6 +2204,7 @@ struct All {
     cells: FastMap<u64, Known>,
     classes: FastMap<u64, Known>,
     shapes: FastMap<u32, (usize, u32)>,
+    ordinary: Option<Arc<instances::Family>>,
     records: FastMap<usize, Arc<Placed>>,
     lists: FastMap<(usize, bool), Arc<Placed>>,
 }
@@ -2240,6 +2276,7 @@ impl View {
                 all.cells.extend(look.cells.iter().copied());
                 all.classes.extend(look.classes.iter().copied());
                 all.shapes.extend(look.shapes.iter().copied());
+                all.ordinary = all.ordinary.or_else(|| look.ordinary.clone());
                 let placed = |(at, placed): &(usize, Option<_>)| Some((*at, Arc::clone(placed.as_ref()?)));
                 all.records.extend(look.records.iter().filter_map(placed));
                 let placed = |(at, placed): &((usize, bool), Option<_>)| Some((*at, Arc::clone(placed.as_ref()?)));
@@ -2274,8 +2311,9 @@ impl View {
         self.looks(p.cast()).find_map(|look| look.key(k)).cloned()
     }
 
-    /// The word of the string that is the name of constant `k` of `p`.
-    fn name(&self, p: *const u8, k: usize) -> Option<u64> {
+    /// The word of the string that is the name `name`.
+    fn name(&self, name: FieldName) -> Option<u64> {
+        let FieldName::Const(p, k) = name else { return None };
         self.looks(p.cast()).find_map(|look| look.key(k)).map(|key| key.0)
     }
 }

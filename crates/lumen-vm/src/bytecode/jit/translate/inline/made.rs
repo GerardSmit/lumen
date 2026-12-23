@@ -5,7 +5,7 @@ use super::*;
 use crate::bytecode::insn::{a_of, b_of};
 use crate::bytecode::jit::frozen::StandIn;
 use crate::bytecode::jit::steps::{h_fill_cell, h_make_cell, h_make_fn, FnSite, HFillCell, HMakeCell, HMakeFn};
-use crate::bytecode::jit::{GlobalPlace, RecordKind, SlotLayout, WordFn, WordGives, MOST_VALUES};
+use crate::bytecode::jit::{GlobalPlace, SlotLayout, WordFn, WordGives, MOST_VALUES};
 use crate::bytecode::{Insn, CAPTURE_REG};
 use std::sync::Arc;
 
@@ -372,30 +372,29 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         true
     }
 
-    /// Store `v`, of any kind, in the field of `obj` that the site of the instruction `i` at `at`
+    /// Store `v`, of any kind, in the field `field` of `obj` that the site of the instruction `i` at `at`
     /// of `body` found, or that objects get there.
-    pub(super) fn put_field(&mut self, body: &Body<'_, L>, s: &mut State, at: usize, i: Insn, obj: Iv, v: Iv) -> Option<()> {
+    pub(super) fn put_field(&mut self, body: &Body<'_, L>, s: &mut State, (at, i): (usize, &Insn), field: FieldAt<L>, obj: Iv, v: Iv) -> Option<()> {
         let (fs, slot, q) = (L::JIT_FIELD?, L::JIT_SLOT_FIELD?, body.q);
         let SlotLayout::Word(words) = slot.layout else { return None };
         if !body.resumes() || !self.may_make(s, v) {
             return None;
         }
-        let cells = q.ic(i.ic());
+        let FieldAt { cells, key, k } = field;
         let after = self.after(body, s, at + i.len as usize, v);
         let replaces = if self.adds_field(cells) || !self.aot && self.stretch.wide() {
-            self.add_field(body, s, at, i, obj, v, after)?
+            self.add_field(body, s, at, field, obj, v, after)?
         } else {
             if !s.writes.is_empty() {
                 self.flush(body, s, at)?;
             }
             let bail = body.bail.get();
-            let name = std::ptr::from_ref(&q.consts[i.k()]).cast();
+            let name = k.map_or(std::ptr::null(), |k| std::ptr::from_ref(&q.consts[k]).cast());
             let addr = self.value_addr(obj, fs.tags, bail)?;
             let to = (slot.set?)(&mut self.fb, cells, name, addr, bail)?;
             self.replace(s, (to, slot.class), v, words, after, bail)?;
             true
         };
-        let key = self.key_of(q, i.k());
         let lent = |v: Iv| matches!(v, Iv::Word(..) | Iv::Mem(..));
         s.reads.retain(|r| !r.key.may_alias(key) && (after.borrows || !replaces || !lent(r.obj) && !lent(r.value)));
         if let Some(value) = s.now(v) {
@@ -413,10 +412,10 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
 
     /// [`Tr::put_field`] where `obj` may not have the field yet: whether it may have had one.
     #[allow(clippy::too_many_arguments)]
-    fn add_field(&mut self, body: &Body<'_, L>, s: &mut State, at: usize, i: Insn, obj: Iv, v: Iv, after: After) -> Option<bool> {
+    fn add_field(&mut self, body: &Body<'_, L>, s: &mut State, at: usize, field: FieldAt<L>, obj: Iv, v: Iv, after: After) -> Option<bool> {
         let (fs, slot, q) = (L::JIT_FIELD?, L::JIT_SLOT_FIELD?, body.q);
         let (set, words, class) = (fs.set?, fs.words, MemFlags::new(slot.class));
-        let (cells, name) = (q.ic(i.ic()), std::ptr::from_ref(&q.consts[i.k()]).cast());
+        let (cells, name) = (field.cells, field.k.map_or(std::ptr::null(), |k| std::ptr::from_ref(&q.consts[k]).cast()));
         let new = self.stored(body, s, at, v, words, after)?;
         let bail = body.bail.get();
         let on = self.word_of(obj, words, bail)?;
@@ -450,7 +449,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             self.fb.mark_cold();
         }
         let find = fs.key.filter(|_| full || self.stretch.wide());
-        let named = find.zip(self.host).and_then(|(key, host)| key(std::ptr::from_ref(host).cast(), q.at().cast(), i.k()));
+        let named = find.zip(self.host).and_then(|(key, host)| key(std::ptr::from_ref(host).cast(), q.at().cast(), field.k?));
         match named {
             Some((key, keep)) => {
                 self.pin(keep);
@@ -659,8 +658,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             }
             runs = true;
             let Some(site) = &b.site else { return all };
-            if site.fills {
-                all.extend(b.recv);
+            if site.fills.is_some() {
+                all.extend(b.recv.iter().chain(&site.fills));
             }
             b = site.up;
             let mut live = self.live_at(b, site.pc + site.len);

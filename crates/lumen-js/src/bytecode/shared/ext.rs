@@ -73,7 +73,7 @@ fn new_prep(l: &mut JsLang, th: &mut JsThread, cx: &ExtCtx<'_, JsLang>) -> Resul
                     regs[k + 1] = std::mem::take(&mut regs[k]);
                 }
                 regs[0] = Value::Obj(inst);
-                l.0.vm_shared.construct_next = true;
+                l.0.constructs(Value::Undefined);
                 return Ok(ExtFlow::Next);
             }
             // A native constructor, or one that polls by itself.
@@ -165,7 +165,7 @@ pub(super) unsafe extern "C" fn new_leaf(lang: *mut u8, proto: *const u8, pc: u3
         std::ptr::write(regs.add(k + 1), std::ptr::read(regs.add(k)));
     }
     std::ptr::write(regs, Value::Obj(inst));
-    i.vm_shared.construct_next = true;
+    i.constructs(Value::Undefined);
     0
 }
 

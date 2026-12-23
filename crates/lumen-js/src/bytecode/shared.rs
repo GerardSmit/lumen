@@ -133,10 +133,13 @@ pub(crate) struct State {
     /// The code and the environment of the running function where `frames` has nothing of it (see
     /// `Lang::jit_unseen`).
     unseen: Option<(*const Chunk, std::mem::ManuallyDrop<Env>)>,
-    /// The next direct frame is a `[[Construct]]` (set by `ext::NEW_PREP`).
+    /// The next direct frame is a `[[Construct]]` ([`Interp::constructs`]).
     construct_next: bool,
     /// See [`Interp::call_list`].
     call_list: std::cell::OnceCell<Value>,
+    /// See [`Interp::construct_list`].
+    #[cfg(feature = "compiler")]
+    construct_list: std::cell::OnceCell<Value>,
     /// The callbacks the running native called so far (see `Thread::native_looped`).
     pub(crate) callbacks: u32,
     /// The walk that did the work of the native called last, and its callback.
@@ -157,6 +160,31 @@ impl Interp {
     /// array in the third one has. No script finds it.
     pub(crate) fn call_list(&self) -> &Value {
         self.vm_shared.call_list.get_or_init(|| Value::Obj(self.make_native("", 3, crate::builtins::nf_call_list)))
+    }
+
+    /// The function that has the constructor its first argument is run on the instance that the second one
+    /// is, with what the array in the third one has, for the `new.target` that the fourth one is. No
+    /// script finds it.
+    #[cfg(feature = "compiler")]
+    pub(crate) fn construct_list(&self) -> &Value {
+        self.vm_shared.construct_list.get_or_init(|| Value::Obj(self.make_native("", 4, crate::builtins::nf_construct_list)))
+    }
+
+    /// The next direct frame is a `[[Construct]]` for `target`, or where that is undefined for what it
+    /// runs.
+    #[inline]
+    fn constructs(&mut self, target: Value) {
+        self.vm_shared.construct_next = true;
+        discard(std::mem::replace(&mut self.pending_new_target, target));
+    }
+
+    /// What the `[[Construct]]` of `callee` that starts is for.
+    #[inline]
+    fn takes_target(&mut self, callee: &Value) -> Value {
+        match std::mem::take(&mut self.pending_new_target) {
+            Value::Undefined => callee.clone(),
+            target => target,
+        }
     }
 }
 
@@ -350,11 +378,11 @@ pub(crate) fn body_of(o: &crate::value::Gc) -> Option<Rc<Closure<JsLang>>> {
 /// Whether `o` is a function that runs in a frame of its caller's thread once its code is written.
 #[inline]
 pub(crate) fn is_shell(o: &crate::value::Gc) -> bool {
-    use translate::{FN_DERIVED, FN_KNOWN, FN_SUSPENDS};
+    use translate::{FN_KNOWN, FN_SUSPENDS};
     // SAFETY: a pure read.
     let Ok(b) = (unsafe { o.try_borrow_unguarded() }) else { return false };
     let crate::value::Callable::User(u) = &b.call else { return false };
-    u.body.as_ref().is_some_and(|b| b.proto.data.fn_flags.get() & (FN_KNOWN | FN_SUSPENDS | FN_DERIVED) == 0)
+    u.body.as_ref().is_some_and(|b| b.proto.data.fn_flags.get() & (FN_KNOWN | FN_SUSPENDS) == 0)
 }
 
 /// Write the code of the function `callee` if nothing called it before.
@@ -473,7 +501,7 @@ static ANY_NO_DIRECT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicB
 #[inline]
 fn enters_directly(p: &lumen_vm::bytecode::Proto<JsLang>) -> bool {
     let flags = p.data.fn_flags.get();
-    flags & (translate::FN_KNOWN | translate::FN_SUSPENDS | translate::FN_DERIVED) == translate::FN_KNOWN
+    flags & (translate::FN_KNOWN | translate::FN_SUSPENDS) == translate::FN_KNOWN
 }
 
 /// [`direct_closure`] without the cache; caches a closure that stays valid for the function
@@ -495,7 +523,7 @@ fn resolve_direct_slow(u: &crate::value::UserCallable) -> Option<*const Closure<
     let Some(Some(chunk)) = u.func.code.get() else {
         return None;
     };
-    // Derived constructors must enter through [[Construct]] and complete
+    // A derived constructor that Lumen IR did not write must enter through [[Construct]] and complete
     // in run_frame, never through an ordinary call or an inline allocation.
     // A suspending body needs its own thread.
     if chunk.is_derived() || u.func.is_generator || u.func.is_async {
@@ -579,8 +607,8 @@ pub(crate) fn enter_direct(i: &mut Interp, th: &mut JsThread, at: FrameEntry) ->
         // The instance stays below the callee for `leave_direct`.
         th.window_mut(at.func - 1, at.func)[0] = this_in.clone();
         saved_ctor = i.constructing;
-        saved_nt = Some(std::mem::replace(&mut i.new_target, Value::Obj(fo.clone())));
-        drop(std::mem::take(&mut i.pending_new_target));
+        let target = i.takes_target(th.slot(at.func));
+        saved_nt = Some(std::mem::replace(&mut i.new_target, target));
     } else {
         saved_ctor = std::mem::replace(&mut i.constructing, false);
         if !arrow && !matches!(i.new_target, Value::Undefined) {

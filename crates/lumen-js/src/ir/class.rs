@@ -10,7 +10,7 @@ use std::rc::Rc;
 use lumen_vm::aot_abi::dynamic::{Intrinsic as I, LIST, OBJECT, TYPE};
 use lumen_vm::ir::{Args, Compare, Const, Label, Op, Reg, Results};
 
-use super::function::{Compiler, Member, Res, Role};
+use super::function::{Compiler, Member, Place, Res, Role};
 use super::scope::{
     self, accessor_name, brand_var, id, is_decorated, is_instance_field, key_name, needs_brand, private_name, private_names, private_var,
     setter_var, transforms_name, Id, Opens, Private, BRAND, CLASS, CLASS_INITIALIZERS, FIELDS, INITIALIZERS, METADATA, NEW_TARGET, PARENT,
@@ -608,7 +608,14 @@ impl Compiler<'_> {
         self.load(&receiver, obj)?;
         let constructed = self.internal(NEW_TARGET)?;
         self.load(&constructed, target)?;
+        let this = self.internal(THIS)?;
+        let (current, hole, unset) = (self.reg(), self.reg(), self.reg());
+        self.load_unset(&this, current)?;
+        self.constant(hole, Const::Hole);
+        self.emit(Op::Compare { dst: unset, op: Compare::Same, lhs: current, rhs: hole });
         let (native, bound) = (self.b().label(), self.b().label());
+        // The parent makes an object of its own when there is one already, for nothing.
+        self.b().branch(unset, false, native);
         self.b().branch_nil(init, true, native);
         let res = self.reg();
         self.emit(Op::library(res, I::ConstructorCall, [init, obj, list, target]));
@@ -619,14 +626,14 @@ impl Compiler<'_> {
         self.emit(Op::library(obj, I::ConstructList, [parent_reg, list, target]));
         self.b().bind(bound);
 
-        let this = self.internal(THIS)?;
-        let current = self.reg();
-        self.load_unset(&this, current)?;
-        let (hole, same, ok) = (self.reg(), self.reg(), self.b().label());
-        self.constant(hole, Const::Hole);
-        self.emit(Op::Compare { dst: same, op: Compare::Same, lhs: current, rhs: hole });
-        self.b().branch(same, true, ok);
-        self.throw_new("ReferenceError", "super() may only be called once")?;
+        if !matches!(this.place, Place::Reg(_)) {
+            // A closure that the parent called may have set it.
+            self.load_unset(&this, current)?;
+            self.emit(Op::Compare { dst: unset, op: Compare::Same, lhs: current, rhs: hole });
+        }
+        let ok = self.b().label();
+        self.b().branch(unset, true, ok);
+        self.throw_new("ReferenceError", "Super constructor may only be called once")?;
         self.b().bind(ok);
         self.store(&this, obj)?;
 

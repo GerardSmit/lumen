@@ -387,7 +387,10 @@ fn module_library() -> Library {
 
 /// Scan every module, and again when the first scan found what it had to know from the start. Returns the
 /// facts and the errors, with the index of their module and their position.
-fn scan(lowered: &[Lowered<'_>], strict: bool) -> (Facts, Vec<(usize, u32, String)>) {
+///
+/// Text that the program makes a function of is part of the program, unless the program `compiles` it
+/// when it runs.
+fn scan(lowered: &[Lowered<'_>], strict: bool, compiles: bool) -> (Facts, Vec<(usize, u32, String)>) {
     let run = |mut scan: Scan| {
         let mut errors = Vec::new();
         for (o, module) in lowered.iter().enumerate() {
@@ -397,11 +400,11 @@ fn scan(lowered: &[Lowered<'_>], strict: bool) -> (Facts, Vec<(usize, u32, Strin
         }
         (scan, errors)
     };
-    let (first, errors) = run(Scan::default());
+    let (first, errors) = run(Scan::new(compiles));
     if !first.incomplete() {
         return (first.facts, errors);
     }
-    let (second, errors) = run(Scan::again(first.facts));
+    let (second, errors) = run(Scan::again(first));
     (second.facts, errors)
 }
 
@@ -530,7 +533,7 @@ fn build(sources: &[(String, String)], strict_module: bool, native: &dyn Fn(&str
         infos[o].exports = exports;
     }
     let program = Program { modules: infos, big, paths: paths.clone() };
-    let (facts, errors) = scan(&lowered, strict_module);
+    let (facts, errors) = scan(&lowered, strict_module, false);
     if let Some((o, pos, msg)) = errors.first() {
         let (line, _) = program.position(*o, *pos).unwrap_or((0, 0));
         return Err(format!("{}:{line}: {msg}", paths[*o]));

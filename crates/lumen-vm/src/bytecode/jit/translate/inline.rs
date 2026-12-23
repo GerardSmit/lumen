@@ -5,6 +5,7 @@
 //! (another callee, a cache miss, a non-number operand) branches to the real call, which starts
 //! over.
 mod loops;
+mod copies;
 mod made;
 mod memory;
 mod resume;
@@ -32,7 +33,8 @@ use crate::bytecode::jit::analyze::Kind;
 use crate::bytecode::jit::frozen::{Captured, Frozen, Settled, Text};
 use crate::bytecode::jit::profile::Samples;
 use crate::bytecode::jit::{
-    analyze, emit, helpers, off, Bound, EntryReg, ExtJit, GlobalAt, Int32Op, Known, NativeUse, PackFns, RecordMake, Steady, WordGives,
+    analyze, emit, helpers, off, Bound, EntryReg, ExtJit, FieldName, GlobalAt, Int32Op, Known, NativeUse, OwnUse, PackFns, RecordKind,
+    RecordMake, Steady, WordGives,
 };
 use crate::bytecode::op::{CmpOp, Op, CMP_NEGATE, NIL_NULL};
 use crate::bytecode::{ArithOp, Callee, EachOp, Lang, PassedArgs, PassedCall, Proto};
@@ -224,8 +226,8 @@ struct Site<'a, L: Lang> {
     a: usize,
     want: i32,
     callee: Iv,
-    /// The callee fills the object that it has for its receiver ([`RecordFill`]).
-    fills: bool,
+    /// What the callee fills the object for that it has for its receiver ([`RecordFill`], [`PassedCall::fills`]).
+    fills: Option<Iv>,
 }
 
 impl<L: Lang> Body<'_, L> {
@@ -403,6 +405,23 @@ impl PartialEq for Key {
     }
 }
 
+/// The field that an instruction stores to.
+struct FieldAt<L: Lang> {
+    /// Its inline cache.
+    cells: *const Cell<L::Ic>,
+    key: Key,
+    /// The constant that is its name; a key of the object itself is none.
+    k: Option<usize>,
+}
+
+impl<L: Lang> Clone for FieldAt<L> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<L: Lang> Copy for FieldAt<L> {}
+
 /// Where evaluation goes after an instruction.
 enum Flow {
     Next,
@@ -414,6 +433,8 @@ enum Flow {
     Ret(Iv),
     /// A step of a loop to an element, if `more`.
     Step { to: Element, more: V },
+    /// Behind the instruction on each of these, which stay apart.
+    Ways(Vec<(Block, State)>),
     /// Never past the instruction.
     Never,
 }
@@ -1014,6 +1035,15 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             if itself && self.stretch.stuck() {
                 break;
             }
+            // One way of a branch whose condition is known.
+            let flow = flow.map(|(flow, s, i)| {
+                let Flow::Branch(cond, negate, target) = flow else { return (flow, s, i) };
+                let Some(bits) = self.fb.func.const_bits(cond) else { return (flow, s, i) };
+                let taken = (bits as u32 != 0) != negate;
+                let goes = if taken { target } else { at + i.len as usize };
+                let out = body.ways.as_ref().is_some_and(|ways| !ways[goes]);
+                (if out { flow } else if taken { Flow::Goto(target) } else { Flow::Next }, s, i)
+            });
             let mut to = |t: usize, way: (Block, State)| {
                 let ways = if (first..end).contains(&t) && !holes.contains(&t) { &mut pending } else { &mut leaves };
                 ways.entry(t).or_default().push(way);
@@ -1094,6 +1124,17 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                         _ => {
                             self.stretch.fail(at);
                             break;
+                        }
+                    }
+                }
+                Some((Flow::Ways(ways), _, i)) => {
+                    for (b, s) in ways {
+                        self.fb.switch_to_block(b);
+                        let ends = self.region(body, (at + i.len as usize, end), None, s, budget);
+                        rets.extend(ends.rets);
+                        backs.extend(ends.backs);
+                        for (t, ways) in ends.leaves {
+                            leaves.entry(t).or_default().extend(ways);
                         }
                     }
                 }
@@ -1630,6 +1671,11 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     None => self.make_record(body, s, make),
                 };
             }
+            if let Some(x) = L::JIT_COPY.and_then(|c| (c.of)(&i)) {
+                if let Some(flow) = self.copy_fields(body, s, at, &i, x)? {
+                    return Some(flow);
+                }
+            }
             if let Some(x) = L::jit_ext_words(&i) {
                 let given = x.reads().iter().map(|&r| self.read(body, s, r.into())).collect::<Option<Vec<_>>>()?;
                 let dst = x.dst.into();
@@ -1713,6 +1759,15 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     return Some(Flow::Next);
                 }
             }
+            if let Some(v) = self.found(body, s, at) {
+                Self::set(s, ia, v)?;
+                return Some(Flow::Next);
+            }
+            if let Some(dst) = L::jit_fill_target(&i).filter(|_| !body.itself()) {
+                let target = body.site.as_ref().and_then(|site| site.fills);
+                Self::set(s, dst, target.unwrap_or(Iv::Nil))?;
+                return Some(Flow::Next);
+            }
             match L::jit_ext(&i) {
                 ExtJit::Int32 { op, dst, x, y } => {
                     let x = self.read(body, s, x as usize)?;
@@ -1747,20 +1802,49 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     }
                     Self::set(s, read.reg as usize, Iv::Word(w, read.words))?;
                 }
-                ExtJit::Own { dst, on, store, site, .. } => {
+                ExtJit::Own { dst, on, how, site, .. } => {
                     let fs = L::JIT_FIELD.filter(|f| f.words.layout.word_size == 8)?;
                     let own = q.own_key(at)?;
                     let on = on as usize;
-                    let (obj, name) = (self.read(body, s, on)?, self.read(body, s, on + 1)?);
+                    let (mut obj, name) = (self.read(body, s, on)?, self.read(body, s, on + 1)?);
                     self.value_is(name, own, bail)?;
-                    let (key, cells) = (Key::own(own.1), q.ic(site as usize));
-                    let result = if store {
-                        let v = match self.read(body, s, on + 2)? {
-                            Iv::Rec(_) | Iv::Cell(_) | Iv::Fn(_) => return None,
-                            v @ (Iv::Nil | Iv::Bool(_)) => v,
-                            v => Iv::Num(self.value_num(v, bail)?),
+                    let (key, cells, name) = (Key::own(own.1), q.ic(site as usize), FieldName::Own(own.1));
+                    let v = if how == OwnUse::Get { None } else { Some(self.read(body, s, on + 2)?) };
+                    if let Iv::Rec(rec) = obj {
+                        // It raises when an entry is not there, or is there already.
+                        if self.stretch.records[rec].of.field(name).is_some() == (how == OwnUse::Add) {
+                            return None;
+                        }
+                        let result = match v {
+                            None => Some(self.record_field(s, rec, name, bail)?),
+                            Some(v) => self.set_record_field(s, rec, name, cells, v, bail).map(|()| Iv::Nil),
                         };
-                        self.put_plain(s, obj, key, cells, v, bail)?;
+                        if let Some(result) = result {
+                            Self::set(s, dst as usize, result)?;
+                            return Some(Flow::Next);
+                        }
+                        if how == OwnUse::Put {
+                            if self.aot || !body.resumes() {
+                                return None;
+                            }
+                            obj = Iv::Word(self.given(body, s, at, obj, fs.words)?, fs.words);
+                            bail = body.bail.get();
+                        }
+                    }
+                    if how == OwnUse::Add {
+                        return self.leaf_out(body, s, at, &i);
+                    }
+                    let result = if let Some(v) = v {
+                        let any = v.unmade() || !matches!(v, Iv::Num(_) | Iv::Nil | Iv::Bool(_)) && self.stretch.failed(at) != 0;
+                        if any {
+                            self.put_field(body, s, (at, &i), FieldAt { cells, key, k: None }, obj, v)?;
+                        } else {
+                            let v = match v {
+                                Iv::Nil | Iv::Bool(_) => v,
+                                v => Iv::Num(self.value_num(v, bail)?),
+                            };
+                            self.put_plain(s, obj, key, cells, v, bail)?;
+                        }
                         Iv::Nil
                     } else if let Some(known) = s.reads.iter().find(|r| r.key == key && r.obj.same(obj)) {
                         known.value
@@ -2135,7 +2219,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 let fs = L::JIT_FIELD.filter(|f| f.words.layout.word_size == 8)?;
                 let obj = self.read(body, s, ib)?;
                 if let Iv::Rec(rec) = obj {
-                    let v = self.record_field(s, rec, q, i.k(), bail)?;
+                    let v = self.record_field(s, rec, q.names(i.k()), bail)?;
                     Self::set(s, ia, v)?;
                     return Some(Flow::Next);
                 }
@@ -2326,7 +2410,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 let fs = L::JIT_FIELD.filter(|f| f.words.layout.word_size == 8)?;
                 let (v, mut obj) = (self.read(body, s, ia)?, self.read(body, s, ib)?);
                 if let Iv::Rec(rec) = obj {
-                    if self.set_record_field(s, rec, q, i.k(), q.ic(i.ic()), v, bail).is_some() {
+                    if self.set_record_field(s, rec, q.names(i.k()), q.ic(i.ic()), v, bail).is_some() {
                         return Some(Flow::Next);
                     }
                     if self.aot || !body.resumes() {
@@ -2345,7 +2429,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     _ => other || self.stretch.wide(),
                 };
                 if any {
-                    self.put_field(body, s, at, i, obj, v)?;
+                    let to = FieldAt { cells: q.ic(i.ic()), key: self.key_of(q, i.k()), k: Some(i.k()) };
+                    self.put_field(body, s, (at, &i), to, obj, v)?;
                     return Some(Flow::Next);
                 }
                 let v = match v {
@@ -2438,7 +2523,13 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     fn leaf_call(&mut self, body: &Body<'_, L>, s: &mut State, at: usize, i: crate::bytecode::Insn, budget: &mut usize) -> Option<Flow> {
         let (q, bail) = (body.q, body.bail.get());
         let (a, b, c) = (i.a(), i.b(), i.c());
-        if b == 0 || !(1..=2).contains(&c) || !only_calls(q, at) {
+        if b == 0 || !(1..=2).contains(&c) {
+            return None;
+        }
+        if let Some(call) = q.passes_fill(at) {
+            return self.fill_call(body, s, (at, &i), call, budget);
+        }
+        if !only_calls(q, at) {
             return None;
         }
         let mut callee = self.read(body, s, a)?;
@@ -2457,7 +2548,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             (callee, recv, args) = given;
         }
         let nargs = args.len();
-        let site = |s: &State| Site { up: body, env: s.env.clone(), pc: at, len: i.len as usize, a, want: c as i32 - 1, callee, fills: false };
+        let site = |s: &State| Site { up: body, env: s.env.clone(), pc: at, len: i.len as usize, a, want: c as i32 - 1, callee, fills: None };
         let v = if let Iv::Fn(f) = callee {
             let before = (self.fb.mark(), self.stretch.kept(), s.clone(), *budget);
             let of = site(s);
@@ -2587,6 +2678,67 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         self.called(s, &i, v)
     }
 
+    /// The call `i` at `at` of `body`, which is passed on as `call` says to a function that fills an object:
+    /// that runs in place, and the object stays unmade as far as it can.
+    fn fill_call(
+        &mut self, body: &Body<'_, L>, s: &mut State, (at, i): (usize, &crate::bytecode::Insn), call: PassedCall, budget: &mut usize,
+    ) -> Option<Flow> {
+        let (a, bail) = (i.a(), body.bail.get());
+        let callee = self.read(body, s, a)?;
+        let args = (a + 1..a + i.b()).map(|r| self.read(body, s, r)).collect::<Option<Vec<_>>>()?;
+        let recv = if L::CALL_RECEIVER && a > 0 { Some(self.read(body, s, a - 1)?) } else { None };
+        if self.passed(body, at, callee)? != Some(call) {
+            return None;
+        }
+        let target = args.get(usize::from(call.fills?).checked_sub(1)?).copied()?;
+        let (callee, object, args) = self.passed_values(body, s, at, call, recv, &args)??;
+        let object = object.filter(|v| matches!(v, Iv::Rec(_)))?;
+        let r = self.known_call(body, at, callee)?.function();
+        let site = Site { up: body, env: s.env.clone(), pc: at, len: i.len as usize, a, want: i.c() as i32 - 1, callee, fills: Some(target) };
+        let v = self.in_place(body, s, at, r, callee, Some(object), args, Some(site), budget)?;
+        let v = self.filled(s, v, object, bail)?;
+        self.called(s, i, v)
+    }
+
+    /// The object that a function gave which filled `object` in place and returned `v`.
+    fn filled(&mut self, s: &State, v: Iv, object: Iv, bail: Block) -> Option<Iv> {
+        let (v, object) = (s.now(v)?, s.now(object)?);
+        let Some(tag) = L::JIT_FRAME.and_then(|f| f.fills)?.result else { return Some(object) };
+        Some(match v {
+            Iv::Nil | Iv::Num(_) | Iv::Bool(_) => object,
+            v if v.unmade() => if self.unmade_tag(v)? == tag { v } else { object },
+            Iv::Word(w, words) if self.word_tag(&words.layout, w).is_some() => {
+                if self.word_tag(&words.layout, w) == Some(tag) { v } else { object }
+            }
+            // The guard would have the function run again.
+            _ if s.fresh => return None,
+            v => {
+                let takes = self.iv_tag_is(v, tag)?;
+                let no = self.i32c(0);
+                let ok = self.fb.icmp(IntCC::Eq, takes, no);
+                self.guard_or(ok, bail);
+                object
+            }
+        })
+    }
+
+    /// What the extension instruction at `at` of `body` was found to give for what registers hold, if they
+    /// hold that.
+    fn found(&mut self, body: &Body<'_, L>, s: &mut State, at: usize) -> Option<Iv> {
+        for gives in body.q.gives(at) {
+            let mut holds = true;
+            for &(r, word) in &gives.from {
+                let v = self.read(body, s, r)?;
+                holds &= matches!(v, Iv::Word(w, _) if self.fb.func.const_bits(w) == Some(word));
+            }
+            if holds {
+                let what = self.unit.given.steady(gives.what);
+                return self.steady_value(s, what, body.bail.get());
+            }
+        }
+        None
+    }
+
     /// Go on behind the call `i`, which gave `v`.
     fn called(&self, s: &mut State, i: &crate::bytecode::Insn, v: Iv) -> Option<Flow> {
         for k in i.a() + 1..i.a() + i.b() {
@@ -2714,7 +2866,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         };
         *budget -= ways.words;
         let cs = self.spec.call?;
-        let fills = site.as_ref().is_some_and(|s| s.fills);
+        let fills = site.as_ref().is_some_and(|s| s.fills.is_some());
         if let Some(known) = self.known_call(body, at, callee) {
             let words = self.bind_known(known, fills)?;
             self.guard_epoch(bail);
@@ -2818,7 +2970,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
 
     /// What the call `known` binds, if its callee may run in place, to fill an object or as any other.
     fn bind_known(&mut self, known: &Settled<L>, fills: bool) -> Option<Bound> {
-        let (word, mask) = L::JIT_FRAME.and_then(|f| if fills { f.fills } else { f.inline })?;
+        let (word, mask) = L::JIT_FRAME.and_then(|f| if fills { f.fills.map(|f| (f.word, f.mask)) } else { f.inline })?;
         let bound = known.bound.clone();
         if bound[word] & mask == 0 {
             return None;
@@ -3745,6 +3897,9 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let head = !lay.payload_mask;
         for (x, y) in [(wx, wy), (wy, wx)] {
             let Some(bits) = self.fb.func.const_bits(y) else { continue };
+            if strict && bits == lay.hole {
+                return Some(self.fb.icmp(IntCC::Eq, x, y));
+            }
             let Some(&(t, bw)) = tags.iter().find(|&&(t, w)| bits & head == w && told(t, w)) else { continue };
             if identity >> t & 1 != 0 || eq.is_some_and(|e| e.unit >> t & 1 != 0) {
                 return Some(self.fb.icmp(IntCC::Eq, x, y));
@@ -4225,15 +4380,27 @@ fn body_refusal<L: Lang>(q: &Frozen<L>, depth: usize, within: Within) -> Option<
 /// without: a function that fills it runs in place.
 fn made_by<L: Lang>(q: &Frozen<L>, at: usize, i: &crate::bytecode::Insn, depth: usize, within: Within) -> Option<RecordMake<L>> {
     let make = q.record(at, i)?;
-    let Some(fill) = &make.fill else { return Some(make) };
+    let fits = make.fill.as_ref().is_none_or(|fill| fills_in_place(q, fill.call, depth, within));
+    fits.then_some(make)
+}
+
+/// Whether what the call at `at` of `q`, in code at call depth `depth`, calls fills an object in place.
+fn fills_in_place<L: Lang>(q: &Frozen<L>, at: usize, depth: usize, within: Within) -> bool {
     let within = match within {
-        Within::Call => return None,
+        Within::Call => return false,
         Within::Steps => Within::Points,
         within => within,
     };
-    let (known, (word, mask)) = (q.filling(fill.call)?, L::JIT_FRAME?.fills?);
-    let fits = depth + 1 < MAX_DEPTH && known.bound[word] & mask != 0 && leaf_ways(known.function(), depth + 1, within).is_ok();
-    fits.then_some(make)
+    let Some((known, fills)) = q.filling(at).zip(L::JIT_FRAME.and_then(|f| f.fills)) else { return false };
+    let r = known.function();
+    if depth + 1 >= MAX_DEPTH || std::ptr::eq(r, q) || known.bound[fills.word] & fills.mask == 0 {
+        return false;
+    }
+    let ways = leaf_ways(r, depth + 1, within);
+    if let Err(why) = &*ways {
+        crate::bytecode::jit::log_with(|| format!("{}@{at}: {} does not fill in place: it {why}", q.name, r.name));
+    }
+    ways.is_ok()
 }
 
 /// Whether register `r` has no number at `at` of `q`, by the instructions just before: a constant, or
@@ -4283,6 +4450,9 @@ fn op_refusal<L: Lang>(q: &Frozen<L>, at: usize, i: crate::bytecode::Insn, depth
             if i.b() == 0 || !(1..=2).contains(&i.c()) {
                 return Some(Why::Arity(at));
             }
+            if q.passes_fill(at).is_some() {
+                return (!fills_in_place(q, at, depth, within)).then_some(Why::Callees(at));
+            }
             if !only_calls(q, at) {
                 return Some(Why::Callees(at));
             }
@@ -4329,6 +4499,7 @@ fn op_refusal<L: Lang>(q: &Frozen<L>, at: usize, i: crate::bytecode::Insn, depth
             | Op::Ne | Op::JumpIfLt | Op::JumpIfLe | Op::JumpIfGt | Op::JumpIfGe,
         ) => {}
         Some(op) => return Some(Why::Op(op, at)),
+        None if q.gives(at).next().is_some() || depth != 0 && L::jit_fill_target(&i).is_some() => {}
         None if matches!(L::jit_ext(&i), ExtJit::Own { .. }) && q.own_key(at).is_some() => {}
         None if stretch && (made_by(q, at, &i, depth, within).is_some() || L::ext_raises(&i) || L::jit_ext_words(&i).is_some()) => {}
         None if stretch && L::JIT_JOIN.is_some_and(|j| (j.text)(&i).is_some()) => {}

@@ -1048,6 +1048,13 @@ impl Object {
         Self::alloc_filled(template, proto, n, values)
     }
 
+    /// How many properties the objects made at `site` get in the end as far as that was seen, `n` of them at
+    /// least.
+    #[cfg(feature = "jit")]
+    pub(crate) fn room_at(site: u8, n: usize) -> usize {
+        with_gc_state(|state| state.rooms.seen(site, n))
+    }
+
     /// An object of the shape that [`jit_shared_shape`] gave with its handle, whose properties hold
     /// `values`, made at `site` ([`heap::Rooms`]) with slots for `room` of them at least.
     #[cfg(feature = "jit")]
@@ -2222,7 +2229,7 @@ pub(crate) fn shape_count() -> usize {
     shape_table_census().shapes
 }
 #[cfg(feature = "jit")]
-pub(crate) use props::{MIRROR_HOLE, jit_props_layout, jit_shared_shape, proto_epoch_addr};
+pub(crate) use props::{MIRROR_HOLE, jit_props_layout, jit_shared_shape, shape_names, proto_epoch_addr};
 #[cfg(feature = "jit")]
 pub(crate) use heap::{cells_for, INLINE_PROPS_MAX};
 #[cfg(feature = "jit")]

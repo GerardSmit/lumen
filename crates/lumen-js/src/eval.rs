@@ -3508,29 +3508,6 @@ impl Interp {
             self.cur_site = pos;
             return self.super_call_complete(env, parent, new_target, argv);
         }
-        // `super.m(...)` / `super[k](...)`: method on the super prototype, called with current `this`.
-        if let Expr::Member { obj, prop, .. } = callee {
-            if matches!(**obj, Expr::Super) {
-                let home = self.super_base(env)?;
-                let f = self.get_member(&home, prop)?;
-                let this = self.get_var("this", env)?;
-                let argv = self.eval_args(args, env)?;
-                self.cur_site = pos;
-                return self.call(f, this, &argv);
-            }
-        }
-        if let Expr::Index { obj, index, .. } = callee {
-            if matches!(**obj, Expr::Super) {
-                let home = self.super_base(env)?;
-                let idx = self.eval(index, env)?;
-                let key = self.to_property_key(&idx)?;
-                let f = self.get_member(&home, &key)?;
-                let this = self.get_var("this", env)?;
-                let argv = self.eval_args(args, env)?;
-                self.cur_site = pos;
-                return self.call(f, this, &argv);
-            }
-        }
         // A parenthesized optional chain as the callee still resolves like the chain (the
         // method receiver is preserved), but a short-circuited chain yields undefined and
         // calling it throws.
@@ -3551,6 +3528,10 @@ impl Interp {
             Expr::Ident(name) => {
                 let (f, recv) = self.get_var_with(name, env)?;
                 (f, recv.unwrap_or(Value::Undefined))
+            }
+            // A method of the super prototype is called with the current `this`.
+            Expr::Member { obj, .. } | Expr::Index { obj, .. } if matches!(**obj, Expr::Super) => {
+                (self.eval(callee, env)?, self.get_var("this", env)?)
             }
             Expr::Member {
                 obj,
@@ -5742,7 +5723,7 @@ impl Interp {
                     }
                     o.borrow_mut().props.insert(
                         key.as_str(),
-                        crate::value::Property::data(v, true, false, false),
+                        crate::value::Property::plain(v),
                     );
                 } else {
                     // DefineField: CreateDataPropertyOrThrow (an own data property, even over a

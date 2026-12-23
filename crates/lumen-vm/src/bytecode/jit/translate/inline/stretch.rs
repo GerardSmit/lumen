@@ -42,8 +42,6 @@ pub(super) const TRIES: usize = 3;
 /// An object a stretch does not make.
 pub(super) struct Record {
     pub(super) of: Arc<dyn RecordKind>,
-    /// What it inherits is known for as long as all holds that the unit takes for given.
-    given: bool,
     pub(super) fields: Vec<Iv>,
     /// The instruction of the stretch it is made under.
     pub(super) pc: usize,
@@ -280,9 +278,9 @@ impl Stretching {
     }
 
     /// What the unmade object `r` is once it is one of `of`, of `fields`.
-    fn instead(&mut self, r: usize, of: Arc<dyn RecordKind>, fields: Vec<Iv>) -> Iv {
-        let Record { given, pc, .. } = self.records[r];
-        self.records.push(Record { of, given, fields, pc });
+    pub(super) fn instead(&mut self, r: usize, of: Arc<dyn RecordKind>, fields: Vec<Iv>) -> Iv {
+        let now = Record { of, fields, pc: self.records[r].pc };
+        self.records.push(now);
         Iv::Rec(self.records.len() - 1)
     }
 
@@ -797,6 +795,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                     continue;
                 }
                 None if L::JIT_SEQUENCE.is_some_and(|s| (s.unpack)(&i).is_some() || (s.extend)(&i).is_some()) => 4,
+                None if L::JIT_COPY.is_some_and(|c| (c.of)(&i).is_some()) => 4,
                 None => 1,
                 _ => 0,
             };
@@ -1492,7 +1491,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 let [first, second] = words.map(|w| Iv::Word(w, es.words));
                 let v = if pair {
                     let (of, pc) = ((L::JIT_SEQUENCE?.pair)(), self.stretch.step);
-                    self.stretch.records.push(Record { of, given: false, fields: vec![first, second], pc });
+                    self.stretch.records.push(Record { of, fields: vec![first, second], pc });
                     Iv::Rec(self.stretch.records.len() - 1)
                 } else {
                     first
@@ -1776,9 +1775,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         let (dst, nargs) = (make.dst as usize, call.b().checked_sub(1)?);
         let args = (dst + 1..=dst + nargs).map(|r| self.read(body, s, r)).collect::<Option<Vec<_>>>()?;
         let callee = Iv::Word(self.i64c(known.word as i64), Self::words()?);
-        let given = make.by.is_some_and(|by| by.given);
-        self.stretch.records.push(Record { of: make.of, given, fields: Vec::new(), pc: self.stretch.step });
-        let object = Iv::Rec(self.stretch.records.len() - 1);
+        let object = self.record(make.of, Vec::new());
         let site = Site {
             up: body,
             env: s.env.clone(),
@@ -1787,26 +1784,10 @@ impl<L: Lang> Tr<'_, '_, L> {
             a: call.a(),
             want: call.c() as i32 - 1,
             callee,
-            fills: true,
+            fills: Some(callee),
         };
         let v = self.in_place(body, s, fill.call, known.function(), callee, Some(object), args, Some(site), budget)?;
-        let (v, object) = (s.now(v)?, s.now(object)?);
-        let object = match (v, fill.result) {
-            (_, None) | (Iv::Nil | Iv::Num(_) | Iv::Bool(_), _) => object,
-            (v, Some(tag)) if v.unmade() => if self.unmade_tag(v)? == tag { v } else { object },
-            (Iv::Word(w, words), Some(tag)) if self.word_tag(&words.layout, w).is_some() => {
-                if self.word_tag(&words.layout, w) == Some(tag) { v } else { object }
-            }
-            // The guard would have the function run again.
-            _ if s.fresh => return None,
-            (v, Some(tag)) => {
-                let takes = self.iv_tag_is(v, tag)?;
-                let no = self.i32c(0);
-                let ok = self.fb.icmp(IntCC::Eq, takes, no);
-                self.guard_or(ok, bail);
-                object
-            }
-        };
+        let object = self.filled(s, v, object, bail)?;
         for r in dst + 1..=dst + make.clears as usize {
             Self::set(s, r, Iv::Nil)?;
         }
@@ -1844,13 +1825,12 @@ impl<L: Lang> Tr<'_, '_, L> {
         if make.of.elements().is_some() && fields.iter().any(|&v| self.is_hole(v)) {
             return None;
         }
-        let given = make.by.is_some_and(|by| by.given);
-        self.stretch.records.push(Record { of: make.of, given, fields, pc: self.stretch.step });
+        let object = self.record(make.of, fields);
         let dst = make.dst as usize;
         for r in dst + 1..=dst + make.clears as usize {
             Self::set(s, r, Iv::Nil)?;
         }
-        Self::set(s, dst, Iv::Rec(self.stretch.records.len() - 1))?;
+        Self::set(s, dst, object)?;
         Some(make.next.map_or(Flow::Next, Flow::Goto))
     }
 
@@ -1861,7 +1841,7 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// The object of `fields` that is one of `of`, which nothing else makes.
     pub(super) fn record(&mut self, of: Arc<dyn RecordKind>, fields: Vec<Iv>) -> Iv {
-        self.stretch.records.push(Record { of, given: false, fields, pc: self.stretch.step });
+        self.stretch.records.push(Record { of, fields, pc: self.stretch.step });
         Iv::Rec(self.stretch.records.len() - 1)
     }
 
@@ -1873,40 +1853,39 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.constant(v, Some(word))
     }
 
-    /// What reading the field of the unmade object `r` that constant `k` of `q` names gives.
-    pub(super) fn record_field(&mut self, s: &State, r: usize, q: &Frozen<L>, k: usize, bail: Block) -> Option<Iv> {
-        let (rec, name) = (&self.stretch.records[r], q.at().cast());
-        if let Some(at) = rec.of.field(name, k) {
+    /// What reading the field `name` of the unmade object `r` gives.
+    pub(super) fn record_field(&mut self, s: &State, r: usize, name: FieldName, bail: Block) -> Option<Iv> {
+        let rec = &self.stretch.records[r];
+        if let Some(at) = rec.of.field(name) {
             return rec.fields.get(at).copied();
         }
-        if let Some(n) = rec.of.elements().filter(|_| rec.of.counts(name, k)) {
+        if let Some(n) = rec.of.elements().filter(|_| rec.of.counts(name)) {
             return Some(Iv::Num(self.fb.f64const(n as f64)));
         }
-        let steady = rec.of.inherited(std::ptr::from_ref(self.host?).cast(), name, k)?;
-        if rec.given {
+        let (steady, rests) = (rec.of.inherited(std::ptr::from_ref(self.host?).cast(), name)?, rec.of.rests());
+        if rests {
             self.guard_given(bail);
         }
         self.steady_value(s, steady, bail)
     }
 
-    /// Have the field of the unmade object `r` that constant `k` of `q` names hold `v`, for an instruction
-    /// with the inline cache `cells`: one that it has or gets.
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn set_record_field(&mut self, s: &mut State, r: usize, q: &Frozen<L>, k: usize, cells: *const Cell<L::Ic>, v: Iv, bail: Block) -> Option<()> {
+    /// Have the field `name` of the unmade object `r` hold `v`, for an instruction with the inline cache
+    /// `cells`: one that it has or gets.
+    pub(super) fn set_record_field(&mut self, s: &mut State, r: usize, name: FieldName, cells: *const Cell<L::Ic>, v: Iv, bail: Block) -> Option<()> {
         // An object in itself could not be made from the inside out.
         if self.holds_record(s, v, r) {
             return None;
         }
         let rec = &self.stretch.records[r];
-        let (name, mut fields) = (q.at().cast(), rec.fields.clone());
-        let now = match rec.of.field(name, k) {
+        let mut fields = rec.fields.clone();
+        let now = match rec.of.field(name) {
             Some(at) => {
                 *fields.get_mut(at)? = v;
                 self.stretch.like(r, fields)
             }
             None => {
-                let of = rec.of.grown(std::ptr::from_ref(self.host?).cast(), name, k, cells.cast())?;
-                if rec.given {
+                let (of, rests) = (rec.of.grown(std::ptr::from_ref(self.host?).cast(), name, cells.cast())?, rec.of.rests());
+                if rests {
                     self.guard_given(bail);
                 }
                 fields.push(v);
@@ -1918,7 +1897,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     }
 
     /// Whether making `v` may make the object `r`.
-    fn holds_record(&self, s: &State, v: Iv, r: usize) -> bool {
+    pub(super) fn holds_record(&self, s: &State, v: Iv, r: usize) -> bool {
         match s.now(v) {
             Some(Iv::Rec(x)) => x == r || self.stretch.records[x].fields.iter().any(|&v| self.holds_record(s, v, r)),
             Some(Iv::Fn(f)) => {

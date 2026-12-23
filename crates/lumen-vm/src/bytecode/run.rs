@@ -589,6 +589,14 @@ pub(super) fn pass_on<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usize, na
             Some(list)
         }
     };
+    let given = |k: u8| place(k).map(|k| th.stack[k].clone()).unwrap_or_default();
+    if call.fills.is_some_and(|k| !lang.passes_fill(&given(call.callee), &given(call.receiver), &given(k))) {
+        if let Some(mut list) = list {
+            list.clear();
+            th.passed = list;
+        }
+        return None;
+    }
     let take = |th: &mut Thread<L>, k: u8| place(k).map(|k| std::mem::take(&mut th.stack[k])).unwrap_or_default();
     let receiver = take(th, call.receiver);
     let f = take(th, call.callee);

@@ -4459,7 +4459,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 self.fb.switch_to_block(join);
             }
             ExtJit::LeafRead { writes, leaf, read } => self.ext_leaf_read(pc, insn, writes, leaf, read)?,
-            ExtJit::Own { dst, on, store, site, leaf } => self.ext_own(pc, insn, (dst as usize, on as usize), site as usize, store, leaf)?,
+            ExtJit::Own { dst, on, how, site, leaf } => self.ext_own(pc, insn, (dst as usize, on as usize), site as usize, how, leaf)?,
             ExtJit::Known { dst, k, stale } => self.ext_known(pc, insn, dst as usize, k as usize, stale)?,
             ExtJit::Int64 { op, dst, x, y } => {
                 let (x, y) = (x as usize, y as usize);
@@ -5446,9 +5446,9 @@ impl<L: Lang> Tr<'_, '_, L> {
     }
 
     /// An [`ExtJit::Own`]: the entry that the cache of the site finds, else the leaf, else the helper.
-    fn ext_own(&mut self, pc: usize, insn: &Insn, (dst, on): (usize, usize), site: usize, store: bool, leaf: super::ExtLeaf) -> Result<(), String> {
-        let writes = Some((dst as u8, 1));
-        let key = self.p.own_key(pc).filter(|_| !self.aot);
+    fn ext_own(&mut self, pc: usize, insn: &Insn, (dst, on): (usize, usize), site: usize, how: super::OwnUse, leaf: super::ExtLeaf) -> Result<(), String> {
+        let (writes, store) = (Some((dst as u8, 1)), how == super::OwnUse::Put);
+        let key = self.p.own_key(pc).filter(|_| !self.aot && how != super::OwnUse::Add);
         let field = L::JIT_FIELD.filter(|f| f.words.layout.word_size == 8);
         let boxed = self.kind(on) == Kind::Boxed && self.kind(on + 1) == Kind::Boxed
             && (!store || matches!(self.kind(on + 2), Kind::Num | Kind::Bool | Kind::Boxed));

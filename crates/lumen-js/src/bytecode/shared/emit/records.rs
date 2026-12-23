@@ -1,5 +1,7 @@
 //! What the shared JIT asks about the objects and texts that native code makes.
 
+use std::sync::Arc;
+
 use super::layout::{Look, View};
 use super::mem::{RECORD_WRITES, TEXT_WRITES};
 use super::{TAG_OBJ, TAG_STR};
@@ -9,7 +11,7 @@ use crate::builtins::collections::{cursor_of, LoopAt};
 use crate::value::{PackedValue, Value};
 use lumen_codegen::ir::AliasClass;
 use lumen_codegen::{Block, FunctionBuilder, Value as IrValue};
-use lumen_vm::bytecode::jit::{RecordKind, Steady};
+use lumen_vm::bytecode::jit::{FieldName, RecordKind, Steady};
 use lumen_vm::bytecode::Proto;
 
 /// The objects of a literal, of a prototype that the code that makes them keeps.
@@ -20,11 +22,22 @@ impl RecordKind for Literal {
         TAG_OBJ
     }
 
-    fn field(&self, q: *const u8, k: usize) -> Option<usize> {
-        // SAFETY: the shared JIT passes a prototype of this language and keeps the literal's.
-        let (q, template) = unsafe { (&*q.cast::<Proto<JsLang>>(), &*self.0) };
-        let name = field_text(q, k)?;
+    fn field(&self, name: FieldName) -> Option<usize> {
+        // SAFETY: the shared JIT keeps the prototype of the literal.
+        let (name, template) = (name_text(name)?, unsafe { &*self.0 });
         template.keys.iter().position(|key| &**key == name)
+    }
+
+    fn rests(&self) -> bool {
+        true
+    }
+
+    fn grown(&self, view: *const u8, name: FieldName, cells: *const u8) -> Option<Arc<dyn RecordKind>> {
+        super::layout::ordinary_like(view, self)?.grown(view, name, cells)
+    }
+
+    fn joined(&self, view: *const u8, other: &dyn RecordKind, without: &[usize]) -> Option<(Arc<dyn RecordKind>, Vec<Option<usize>>)> {
+        super::layout::ordinary_like(view, self)?.joined(view, other, without)
     }
 
     fn alike(&self, other: &dyn RecordKind) -> bool {
@@ -80,7 +93,7 @@ impl RecordKind for List {
         TAG_OBJ
     }
 
-    fn field(&self, _: *const u8, _: usize) -> Option<usize> {
+    fn field(&self, _: FieldName) -> Option<usize> {
         None
     }
 
@@ -92,17 +105,16 @@ impl RecordKind for List {
         Some(self.count)
     }
 
-    fn inherited(&self, view: *const u8, q: *const u8, k: usize) -> Option<Steady> {
-        View::at(view).array_read(q, k)
+    fn inherited(&self, view: *const u8, name: FieldName) -> Option<Steady> {
+        View::at(view).array_read(name)
     }
 
-    fn inherits(&self, look: *const u8, q: *const u8, k: usize) -> Option<u64> {
-        // SAFETY: as in `names`.
-        Look::at(look).array_reads(field_text(unsafe { &*q.cast::<Proto<JsLang>>() }, k)?)
+    fn inherits(&self, look: *const u8, name: FieldName) -> Option<u64> {
+        Look::at(look).array_reads(name_text(name)?)
     }
 
-    fn counts(&self, q: *const u8, k: usize) -> bool {
-        names(q, k, "length")
+    fn counts(&self, name: FieldName) -> bool {
+        name_text(name) == Some("length")
     }
 
     fn steps(&self) -> bool {
@@ -136,10 +148,10 @@ impl RecordKind for List {
     }
 }
 
-/// Whether the constant `k` of the prototype `q` is the name `name`.
-fn names(q: *const u8, k: usize, name: &str) -> bool {
-    // SAFETY: the shared JIT passes a prototype of this language.
-    field_text(unsafe { &*q.cast::<Proto<JsLang>>() }, k) == Some(name)
+/// The name that an object and its prototypes are asked for.
+pub(super) fn name_text<'a>(name: FieldName) -> Option<&'a str> {
+    // SAFETY: the shared JIT passes a prototype of this language, which outlives the building.
+    if let FieldName::Const(q, k) = name { field_text(unsafe { &*q.cast::<Proto<JsLang>>() }, k) } else { None }
 }
 
 /// The `arguments` of a call with so many. With `callee` the function comes behind them, which the object
@@ -163,8 +175,8 @@ impl RecordKind for Arguments {
         TAG_OBJ
     }
 
-    fn field(&self, q: *const u8, k: usize) -> Option<usize> {
-        (self.callee && names(q, k, "callee")).then_some(self.count)
+    fn field(&self, name: FieldName) -> Option<usize> {
+        (self.callee && name_text(name) == Some("callee")).then_some(self.count)
     }
 
     fn alike(&self, other: &dyn RecordKind) -> bool {
@@ -175,8 +187,8 @@ impl RecordKind for Arguments {
         Some(self.count)
     }
 
-    fn counts(&self, q: *const u8, k: usize) -> bool {
-        names(q, k, "length")
+    fn counts(&self, name: FieldName) -> bool {
+        name_text(name) == Some("length")
     }
 
     fn writes(&self) -> &'static [AliasClass] {
@@ -211,7 +223,7 @@ impl<const SET: bool, const KIND: u8> RecordKind for Entries<SET, KIND> {
         TAG_OBJ
     }
 
-    fn field(&self, _: *const u8, _: usize) -> Option<usize> {
+    fn field(&self, _: FieldName) -> Option<usize> {
         None
     }
 
@@ -250,7 +262,7 @@ impl RecordKind for Joined {
         TAG_STR
     }
 
-    fn field(&self, _: *const u8, _: usize) -> Option<usize> {
+    fn field(&self, _: FieldName) -> Option<usize> {
         None
     }
 
@@ -296,6 +308,7 @@ pub(crate) fn leaf_writes(insn: &lumen_vm::bytecode::Insn) -> Option<&'static [A
         code::NEW_RECORD | code::NEW_LIST | code::NEW_COPY => Some(RECORD_WRITES),
         code::NEW_OBJECT if insn.c() == 0 => Some(RECORD_WRITES),
         code::ITERATE | code::UNPACK => Some(LOOP_WRITES),
+        code::NEW_TARGET => Some(&[]),
         _ => None,
     }
 }

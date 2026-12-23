@@ -106,7 +106,7 @@ pub(crate) fn compile(
         big: true,
         paths: vec!["<script>".into()],
     };
-    let (facts, errors) = scan(&lowered, strict);
+    let (facts, errors) = scan(&lowered, strict, true);
     if let Some((_, _, message)) = errors.first() {
         return Err(message.clone());
     }
@@ -298,12 +298,18 @@ fn make(part: Part) -> Result<Made, String> {
 
 /// A call with a list is one of a function that passes it on.
 fn calls(service: Intrinsic) -> bool {
-    service == Intrinsic::ApplyWithReceiver
+    matches!(service, Intrinsic::ApplyWithReceiver | Intrinsic::ConstructorCall)
 }
 
 /// The interpreter's `Eq` is `===`; `==` and SameValue are instructions of their own.
 fn compares(op: Compare) -> bool {
     !matches!(op, Compare::Eq | Compare::Ne | Compare::Same | Compare::Strict)
+}
+
+/// Whether the comparison in progress has an operand that is known to be no number and to hold none.
+fn of_no_number(out: &Out<'_, JsLang>) -> bool {
+    let Op::Compare { lhs, rhs, .. } = out.unplaced() else { return false };
+    [*lhs, *rhs].into_iter().any(|r| matches!(out.known(r), Some(Const::Nil | Const::Null | Const::Hole | Const::Bool(_))))
 }
 
 /// Run a classic script through Lumen IR. None when the target cannot write it: the caller keeps the
@@ -792,6 +798,7 @@ impl Target<JsLang> for Bytecode<'_> {
                 Value::BigInt(crate::bigint::JsBigInt::from_words(*negative, words))
             }
             Const::Native(Intrinsic::ApplyWithReceiver) => self.i.call_list().clone(),
+            Const::Native(Intrinsic::ConstructorCall) => self.i.construct_list().clone(),
             Const::Symbol(name) => self.symbols.get(name).cloned().ok_or("a symbol that is not well known")?,
             _ => return Err("a constant the interpreter has no value for".into()),
         })
@@ -1022,7 +1029,10 @@ impl Target<JsLang> for Bytecode<'_> {
             }
             Op::NewSized { dst, kind: abi::LIST, .. } => put(out, code::NEW_LIST, (byte(*dst)?, 0, 0), 0),
             Op::NewSized { dst, kind: abi::OBJECT, keys, .. } => put(out, code::NEW_OBJECT, (byte(*dst)?, 0, 0), new_place(at, out.pc()) | (*keys).min(1 << 16) << 8),
-            Op::NewCopy { dst, kind: abi::OBJECT, from, room } => put(out, code::NEW_COPY, (byte(*dst)?, byte(*from)?, 0), *room),
+            Op::NewCopy { dst, kind: abi::OBJECT, from, room } => {
+                let site = out.site() as u32;
+                put(out, code::NEW_COPY, (byte(*dst)?, byte(*from)?, (*room).min(255) as u8), site);
+            }
             Op::NewObject { dst, proto, .. } => put(out, code::NEW_OBJECT, (byte(*dst)?, byte(*proto)?, 1), 0),
             Op::NewClass { dst, bases, members: None, .. } => {
                 let parent = bases.first().map_or(Ok(0), |&r| byte(r))?;
@@ -1046,10 +1056,16 @@ impl Target<JsLang> for Bytecode<'_> {
                 let cached = match native {
                     Native::GetOwn => Some(code::GET_OWN),
                     Native::SetOwn => Some(code::SET_OWN),
+                    Native::AddOwn => Some(code::ADD_OWN),
                     _ => None,
                 };
                 if let Some((op, aux)) = cached.and_then(|op| Some((op, self.own_site(function, out)?))) {
                     put(out, op, (byte(*dst)?, first(args)?, 0), aux);
+                    return Ok(true);
+                }
+                if native == Native::CopyProperties {
+                    let site = out.site() as u32;
+                    put(out, code::COPY_FIELDS, (byte(*dst)?, first(args)?, size(args.len())?), site);
                     return Ok(true);
                 }
                 put(out, code::NATIVE, (byte(*dst)?, first(args)?, size(args.len())?), native as u32);
@@ -1063,6 +1079,10 @@ impl Target<JsLang> for Bytecode<'_> {
             }
             Op::Compare { dst, op: Compare::Eq, lhs, rhs } => put(out, ext::LOOSE_EQ, (byte(*dst)?, byte(*lhs)?, byte(*rhs)?), 0),
             Op::Compare { dst, op: Compare::Ne, lhs, rhs } => put(out, ext::LOOSE_NE, (byte(*dst)?, byte(*lhs)?, byte(*rhs)?), 0),
+            // Only of numbers and of what holds them `===` thinks otherwise.
+            Op::Compare { dst, op: Compare::Same, lhs, rhs } if of_no_number(out) => {
+                out.abc(B::Eq, byte(*dst)?, byte(*lhs)?, byte(*rhs)?);
+            }
             Op::Compare { dst, op: Compare::Same, lhs, rhs } => put(out, code::SAME, (byte(*dst)?, byte(*lhs)?, byte(*rhs)?), 0),
             Op::Compare { dst, op: Compare::Strict, lhs, rhs } => {
                 out.abc(B::Eq, byte(*dst)?, byte(*lhs)?, byte(*rhs)?);
@@ -1090,8 +1110,10 @@ impl Target<JsLang> for Bytecode<'_> {
                     }
                 };
                 let b = if args.open { 0 } else { count(args.regs.len())? };
+                let called = if let Op::Call { callee, .. } = out.unplaced() { out.known(*callee) } else { None };
+                let constructs = matches!(called, Some(Const::Native(Intrinsic::ConstructorCall)));
                 out.abc(B::Call, byte(*callee)?, b, c);
-                self.site(function, at, false, 0);
+                self.site(function, at, constructs, 0);
             }
             Op::TailCall { callee, receiver: Some(receiver), args } => {
                 if *receiver + 1 != *callee {

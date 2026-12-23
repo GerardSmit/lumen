@@ -84,12 +84,16 @@ pub(crate) fn default_has_instance(
 #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
 pub(crate) fn passed_call(f: NativeFn) -> Option<lumen_vm::bytecode::PassedCall> {
     use lumen_vm::bytecode::{PassedArgs, PassedCall};
-    let of = |callee, how| PassedCall { callee, receiver: callee + 1, args: callee + 2, how };
+    let of = |callee, how| PassedCall { callee, receiver: callee + 1, args: callee + 2, how, fills: None };
     match f as usize {
         f if f == function_proto::nf_function_call as NativeFn as usize => Some(of(0, PassedArgs::Each)),
         f if f == nf_function_apply as NativeFn as usize => Some(of(0, PassedArgs::List { optional: true })),
         f if f == reflect::reflect_apply as NativeFn as usize || f == nf_call_list as NativeFn as usize => {
             Some(of(1, PassedArgs::List { optional: false }))
+        }
+        #[cfg(feature = "compiler")]
+        f if f == nf_construct_list as NativeFn as usize => {
+            Some(PassedCall { fills: Some(4), ..of(1, PassedArgs::List { optional: false }) })
         }
         _ => None,
     }
@@ -100,6 +104,27 @@ pub(crate) fn nf_call_list(i: &mut Interp, _: Value, args: &[Value]) -> Result<V
     crate::bytecode::reflect::native_transparent(i);
     let list = apply_arg_list(i, arg(args, 2))?;
     ab(i.call(arg(args, 0), arg(args, 1), &list))
+}
+
+/// [`Interp::construct_list`].
+#[cfg(feature = "compiler")]
+pub(crate) fn nf_construct_list(i: &mut Interp, _: Value, args: &[Value]) -> Result<Value, Value> {
+    crate::bytecode::reflect::native_transparent(i);
+    let target = arg(args, 3);
+    let Value::Obj(instance) = arg(args, 1) else { return Ok(Value::Undefined) };
+    // An instance without a prototype gets that of `new.target` when the base constructor starts.
+    if instance.borrow().proto.is_none() {
+        let proto = match ab(i.get_member(&target, "prototype"))? {
+            Value::Obj(p) => p,
+            _ => i.object_proto.clone(),
+        };
+        instance.borrow_mut().proto = Some(proto);
+    }
+    let list = apply_arg_list(i, arg(args, 2))?;
+    Ok(match ab(crate::bytecode::construct_body(i, &arg(args, 0), instance, target, &list))? {
+        made @ Value::Obj(_) => made,
+        _ => Value::Undefined,
+    })
 }
 
 /// `Function.prototype.apply`.

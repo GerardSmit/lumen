@@ -394,15 +394,20 @@ pub(super) struct Scan {
     strict: Vec<bool>,
     /// `Facts::late` is known.
     placed: bool,
+    /// The program compiles the text of functions when it runs.
+    compiles: bool,
     /// Every use of a function with a number, in order.
     mentions: Vec<u32>,
     numbered: u32,
 }
 
 impl Scan {
+    pub fn new(compiles: bool) -> Scan { Scan { compiles, ..Scan::default() } }
+
     /// A scan after `first`, which found names and functions that it could not take into account.
-    pub fn again(first: Facts) -> Scan {
-        let mut scan = Scan { placed: true, ..Scan::default() };
+    pub fn again(first: Scan) -> Scan {
+        let mut scan = Scan { placed: true, compiles: first.compiles, ..Scan::default() };
+        let first = first.facts;
         // A function that `eval` declares can replace one of the program.
         if first.evaluated.is_empty() { scan.facts.late = first.late; }
         scan.facts.texts = first.texts;
@@ -1030,7 +1035,7 @@ impl Scan {
                         self.expose();
                         self.text(args, *pos, true)
                     }
-                    Expr::Ident(n) if n == "Function" && !self.declares(n) => self.text(args, *pos, false),
+                    Expr::Ident(n) if n == "Function" && !self.compiles && !self.declares(n) => self.text(args, *pos, false),
                     // A method of `arguments` receives it.
                     other => {
                         if in_arguments(other) { self.expose(); }
@@ -1041,7 +1046,7 @@ impl Scan {
             }
             Expr::New { callee, args, pos } => {
                 match &**callee {
-                    Expr::Ident(n) if n == "Function" && !self.declares(n) => self.text(args, *pos, false),
+                    Expr::Ident(n) if n == "Function" && !self.compiles && !self.declares(n) => self.text(args, *pos, false),
                     other => self.expr(other),
                 }
                 self.args(args);

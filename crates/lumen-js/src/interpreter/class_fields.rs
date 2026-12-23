@@ -36,7 +36,7 @@ impl Interp {
             }
             o.borrow_mut()
                 .props
-                .insert(key.clone(), Property::data(v, true, false, false));
+                .insert(key.clone(), Property::plain(v));
             return Ok(());
         }
         // An absent, non-numeric key on an extensible ordinary object: the ordinary
