@@ -228,13 +228,6 @@ fn discard(v: Value) {
     }
 }
 
-/// `*slot = v` without the drop glue call when the old value holds no count.
-#[inline(always)]
-fn store(slot: &mut Value, v: Value) {
-    // SAFETY: `slot` is a valid, initialised value; `put` drops the old one only when counted.
-    unsafe { put(slot, v) }
-}
-
 /// Write `v` over register `p`, running the old value's drop glue only when it holds a count
 /// (the glue dispatches on the tag through an indirect jump; registers mostly hold trivial
 /// values here).
@@ -489,7 +482,7 @@ pub(crate) fn run_main(i: &mut Interp, c: &Closure<JsLang>, env: &Env, this: Val
 }
 
 pub(crate) use lang::strict_equals;
-pub(crate) use translate::{ext as extension, Data, IrFunction, Literal, Mark, Mould, OwnKey, Spelled, Template, FN_ARROW, FN_DERIVED, FN_PLAIN, FN_PRIMED, FN_STRICT, FN_SUSPENDS};
+pub(crate) use translate::{ext as extension, Data, IrFunction, Literal, Mark, Mould, OwnKey, Pattern, Spelled, Template, FN_ARROW, FN_DERIVED, FN_PLAIN, FN_PRIMED, FN_STRICT, FN_SUSPENDS};
 
 impl State {
     /// The environment of the innermost frame.

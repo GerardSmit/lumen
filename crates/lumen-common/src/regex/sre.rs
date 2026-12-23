@@ -89,7 +89,7 @@ pub fn build(code: &[u32], groups: usize) -> Res<Regex> {
     if code.last() != Some(&SUCCESS) {
         return Err(SreError::Invalid);
     }
-    Regex::build(&node, groups, Vec::new(), Options::python()).map_err(SreError::Limit)
+    Regex::build(node, groups, Vec::new(), Options::python()).map_err(SreError::Limit)
 }
 
 struct Decoder<'a> {

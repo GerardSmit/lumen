@@ -157,6 +157,10 @@ global that holds its prototype, and its fields. Only `Op::Const` loads it. A `T
 of the interpreter, so the language must copy it before a change (`CopyValue`). Where values are tables,
 `Module::spell` writes the operations that make it.
 
+`Const::Regex` is a pattern and its flags that the frontend compiled without an error. `Op::Literal`
+gives what `Intrinsic::RegexCompile` makes of them, a new object each time it runs. A `Target` compiles
+the pattern once for all of these objects; ahead-of-time code calls the intrinsic.
+
 Error handling is a stack: `Enter { handler, value }` until the matching `Leave`. `ir/flow.rs` computes
 which handlers are active at every place, and reports code that can be reached with different ones.
 

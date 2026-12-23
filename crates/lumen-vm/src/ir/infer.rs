@@ -272,6 +272,7 @@ pub(crate) fn mentions(m: &Module) -> BTreeSet<Vec<u8>> {
             Const::List(v) | Const::Tuple(v) | Const::Set(v) | Const::FrozenSet(v) => v.iter().for_each(|c| add(c, out)),
             Const::Map(v) => v.iter().for_each(|(k, c)| { add(k, out); add(c, out); }),
             Const::Spelled(text) => if let Some(value) = Const::spelled(text) { add(&value, out) },
+            Const::Regex { source, flags } => out.extend([source.clone(), flags.clone()]),
             _ => {}
         }
     }

@@ -23,6 +23,8 @@ default = ["runtime"]
 runtime = ["hosted", "jit", "llvm"]
 hosted = ["heap", "portable-bytecode", "portable-coro", "portable-string", "portable-table", "lumen-common/hosted", "lumen-common/native", "dep:lumen-os", "dep:web-time"]
 jit = ["hosted", "dep:lumen-codegen", "lumen-os/native"]
+# Machine code for the patterns of the shared regular expressions.
+patterns = ["jit", "lumen-common/regex"]
 llvm = ["jit", "dep:lumen-llvm", "lumen-common/sha2"]
 llvm-loop-simd = ["llvm", "lumen-llvm/loop-simd"]
 # The empty feature set is core-only. The heap and collector share the

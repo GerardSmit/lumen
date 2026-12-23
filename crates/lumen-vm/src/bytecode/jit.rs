@@ -52,6 +52,8 @@ mod frozen;
 mod helpers;
 mod hint;
 mod layout;
+#[cfg(feature = "patterns")]
+pub mod pattern;
 pub(super) mod profile;
 pub mod record;
 mod steps;

@@ -15,7 +15,7 @@ default = [
 # have no dependency on a URL parser, a browser or text shaping.
 hosted = [
     "native", "class-lists", "portable-text", "portable-hash", "portable-sort", "portable-library", "integer-text", "dep:simdutf8",
-    "dep:libm", "dep:memchr", "dep:crc32fast",
+    "dep:libm", "dep:memchr", "memchr/std", "dep:crc32fast",
 ]
 unicode = ["hosted"]
 ucd = ["unicode", "dep:unicode-linebreak", "dep:unicode-segmentation"]
@@ -55,7 +55,7 @@ portable-unicode-props = ["alloc"]
 portable-unicode-norm = ["alloc"]
 # The backtracking regular-expression engine and its pattern front end without std. The
 # interrupt and heap polls of the hosted build are absent: a match is bounded by its step budget.
-portable-regex = ["portable-text", "portable-unicode-props"]
+portable-regex = ["portable-text", "portable-unicode-props", "portable-search", "memchr/alloc"]
 portable-hash = []
 # Size-class free lists in front of an allocator (no OS).
 class-lists = []

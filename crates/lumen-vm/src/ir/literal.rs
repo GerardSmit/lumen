@@ -1,5 +1,5 @@
 //! Containers of constants, made by one operation for each of their parts.
-use super::{Args, Const, Op, Reg};
+use super::{Args, Const, Intrinsic, Op, Reg};
 use lumen_common::json;
 use crate::aot_abi::dynamic as abi;
 
@@ -43,6 +43,12 @@ pub(super) fn pieces(dst: Reg, value: Const, maps: u32, free: Reg, emit: &mut dy
         Const::Spelled(text) => {
             let value = read(&text).expect("a frontend spells constants only");
             end = pieces(dst, value, maps, free, emit);
+        }
+        Const::Regex { source, flags } => {
+            emit(Op::Const { dst: free, value: Const::Text(source) });
+            emit(Op::Const { dst: free + 1, value: Const::Text(flags) });
+            emit(Op::library(dst, Intrinsic::RegexCompile, [free, free + 1]));
+            end = end.max(free + 2);
         }
         value => emit(Op::Const { dst, value }),
     }

@@ -154,6 +154,24 @@ impl Utf8Str {
         Utf8Str { core: StrCore::concat_n(bytes) }
     }
 
+    /// An empty string with room for `bytes` bytes, for [`Utf8Str::push`].
+    pub fn with_room(bytes: usize) -> Utf8Str {
+        Utf8Str { core: StrCore::with_room(bytes) }
+    }
+
+    /// Append `x`, in place if there is room and nothing else refers to the string.
+    #[inline]
+    pub fn push(&mut self, x: &str) {
+        if !self.append_in_place(x) {
+            *self = self.concat_grown(x);
+        }
+    }
+
+    /// Itself, or a copy if it has room for far more than there is in it.
+    pub fn fitted(self) -> Utf8Str {
+        Utf8Str { core: self.core.fitted() }
+    }
+
     /// Whether this string is a lazy concatenation (see [`StrCore`]).
     #[inline]
     pub fn is_cons(&self) -> bool {

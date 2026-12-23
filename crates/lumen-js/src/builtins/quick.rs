@@ -10,7 +10,7 @@ use super::primitives::{nf_boolean, nf_number, nf_number_is_finite, nf_number_is
 use super::globals::{nf_is_finite, nf_is_nan, nf_parse_float, nf_parse_int};
 use super::{ta_buffer_get, ta_bytelength_get, ta_byteoffset_get, array_splice, nf_array_pop, nf_object_entries, nf_object_keys, nf_object_values, norm_index, pop_dense};
 use super::{nf_array_is_array, nf_has_own_property, nf_object_assign, nf_object_get_prototype_of, nf_object_has_own, nf_object_is, nf_string, str_fast, StrFast};
-use crate::bytecode::shared::emit::layout::{internal_word, is_collection, pop_word, ELEMENT_WRITES, ENTRY_WRITES, RECORD_WRITES, VIEW_WRITES};
+use crate::bytecode::shared::emit::layout::{internal_word, is_collection, pop_word, ELEMENT_WRITES, ENTRY_WRITES, MATCH_WRITES, RECORD_WRITES, VIEW_WRITES};
 use crate::bytecode::shared::emit::records::Entries;
 use crate::interpreter::{Interp, MAX_STR_LEN};
 use crate::value::{Callable, Exotic, Gc, Kinds, NativeFn, Object, PackedValue, Value};
@@ -107,7 +107,7 @@ const fn iterates<const SET: bool, const KIND: u8>(native: NativeFn) -> Quick {
     Quick { makes, ..quick(native, cursor::<SET, KIND>, 0, 0, WordGives::Own, RECORD_WRITES) }
 }
 
-const COUNT: usize = 105;
+const COUNT: usize = 109;
 static QUICK: [Quick; COUNT] = {
     use WordGives::{Kept, Number, Own, Truth};
     [
@@ -156,9 +156,13 @@ static QUICK: [Quick; COUNT] = {
         text(super::nf_str_to_lower_case, StrFast::ToLowerCase, 0, 0, Own),
         method(super::nf_str_pad_start, 1, 2, Own),
         method(super::nf_str_pad_end, 1, 2, Own),
-        method(super::nf_string_split, 1, 2, Own),
-        method(super::nf_string_replace, 2, 2, Own),
-        method(super::nf_str_replace_all, 2, 2, Own),
+        quick(super::nf_string_split, super::regexp::strings::quick_split, 1, 2, Own, MATCH_WRITES),
+        quick(super::nf_string_replace, |i, this, a| super::replace::quick_replace(i, this, a, false), 2, 2, Own, MATCH_WRITES),
+        quick(super::nf_str_replace_all, |i, this, a| super::replace::quick_replace(i, this, a, true), 2, 2, Own, MATCH_WRITES),
+        quick(super::nf_string_match, super::regexp::usual::quick::string_match, 1, 1, Own, MATCH_WRITES),
+        quick(super::nf_string_search, super::regexp::usual::quick::search, 1, 1, Number, MATCH_WRITES),
+        quick(super::regexp::regexp_exec, super::regexp::usual::quick::exec, 1, 1, Own, MATCH_WRITES),
+        quick(super::regexp::re_test, super::regexp::usual::quick::test, 1, 1, Truth, MATCH_WRITES),
         method(super::nf_str_last_index_of, 1, 2, Number),
         method(super::nf_str_substr, 1, 2, Own),
         method(super::string_substring::substring, 1, 2, Own),
@@ -271,7 +275,7 @@ macro_rules! entries {
 static ENTRIES: [Entry; COUNT] = entries!(
     0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39
     40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79
-    80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 103 104
+    80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 103 104 105 106 107 108
 );
 
 pub(crate) fn word_fn(f: NativeFn) -> Option<WordFn> {
@@ -284,6 +288,7 @@ pub(crate) fn word_fn(f: NativeFn) -> Option<WordFn> {
     Some(WordFn { call: entry.call, inline, args, least, gives, writes, caches: &[], releases, makes, wide, many })
 }
 
+// Which native it is is known here, so that it runs as a part of these where it is small.
 unsafe extern "C" fn word<const K: usize>(lang: *mut u8, this: u64, a: u64, b: u64) -> u64 {
     words(lang, &QUICK[K], this, [a, b])
 }
@@ -307,9 +312,14 @@ unsafe fn many(lang: *mut u8, q: &Quick, this: u64, args: &[u64]) -> u64 {
 ///
 /// # Safety
 /// `lang` is the language, and the words are of live values.
+#[inline(always)]
 unsafe fn words<const N: usize>(lang: *mut u8, q: &Quick, this: u64, given: [u64; N]) -> u64 {
-    let n = given.iter().take_while(|w| **w != HOLE).count();
-    let args = given.map(|w| if w == HOLE { std::mem::ManuallyDrop::new(Value::Undefined) } else { borrowed(w) });
+    let mut n = 0;
+    let mut args = [const { std::mem::ManuallyDrop::new(Value::Undefined) }; N];
+    while n < N && given[n] != HOLE {
+        args[n] = borrowed(given[n]);
+        n += 1;
+    }
     // SAFETY: `ManuallyDrop` has the layout of what it holds.
     self::given(lang, q, this, std::slice::from_raw_parts(args.as_ptr().cast::<Value>(), n))
 }

@@ -205,10 +205,8 @@ impl Compiler<'_> {
             }
             Expr::Super => return Err("`super` on its own".into()),
             Expr::Regex { body, flags } => {
-                let at = self.b().regs(2);
-                self.constant(at, &**body);
-                self.constant(at + 1, &**flags);
-                self.emit(Op::library(dst, I::RegexCompile, [at, at + 1]));
+                let value = Const::Regex { source: body.as_bytes().into(), flags: flags.as_bytes().into() }.into();
+                self.emit(Op::Literal { dst, value, maps: OBJECT });
             }
             Expr::Array(_) | Expr::Object(_) if constants(e).is_some_and(|n| n >= DATA) => {
                 let value = data(e).ok_or("a literal that is not constant")?;

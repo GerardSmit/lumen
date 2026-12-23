@@ -159,6 +159,42 @@ pub(crate) enum Literal {
     /// An object with keys that no template can have.
     Fields(Box<[(crate::value::Value, Literal)]>),
     Spelled(Box<Spelled>),
+    Pattern(Box<Pattern>),
+}
+
+/// A regular expression literal: another object with the same compiled pattern each time.
+pub(crate) struct Pattern {
+    pub(crate) source: String,
+    pub(crate) flags: String,
+    pub(crate) compiled: std::cell::OnceCell<std::rc::Rc<crate::regex::Regex>>,
+    /// The `lastIndex` that they have at first.
+    #[cfg(feature = "jit")]
+    pub(crate) first: crate::value::Value,
+}
+
+impl Pattern {
+    pub(crate) fn new(source: String, flags: String) -> Pattern {
+        Pattern {
+            source,
+            flags,
+            compiled: Default::default(),
+            #[cfg(feature = "jit")]
+            first: crate::value::Value::Num(0.0),
+        }
+    }
+
+    /// One more, or the error that there is something wrong with the pattern.
+    #[inline]
+    pub(crate) fn object(&self, i: &mut crate::interpreter::Interp) -> Result<crate::value::Value, crate::interpreter::Abrupt> {
+        let compiled = match self.compiled.get() {
+            Some(compiled) => compiled.clone(),
+            None => {
+                let compiled = i.compiled_regexp(&self.source, &self.flags)?;
+                self.compiled.get_or_init(|| compiled).clone()
+            }
+        };
+        Ok(i.new_regexp(compiled))
+    }
 }
 
 /// A literal that is made of its text the first time, which is the only one for most large ones.

@@ -43,6 +43,12 @@ thread_local! {
     /// values repeatedly.
     static ASCII_UNITS: [crate::lstr::LStr; 128] =
         std::array::from_fn(|unit| unit_str(unit as u16).into());
+    static EMPTY: crate::lstr::LStr = "".into();
+}
+
+/// The string of no units.
+pub(crate) fn empty() -> crate::lstr::LStr {
+    EMPTY.with(crate::lstr::LStr::clone)
 }
 
 /// The engine string for one UTF-16 code unit, interned for ASCII.

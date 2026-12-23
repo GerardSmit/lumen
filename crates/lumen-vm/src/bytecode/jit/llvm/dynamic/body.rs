@@ -928,7 +928,7 @@ impl Lower<'_, '_, '_> {
                 (abi::BIG_UINT, big::literal(value).unwrap() as i64)
             }
             Const::Value(_) => return Err("an instance that was not spelled out".into()),
-            Const::Spelled(_) => return Err("a literal that was not unfolded".into()),
+            Const::Spelled(_) | Const::Regex { .. } => return Err("a literal that was not unfolded".into()),
             Const::Big { .. } | Const::Bytes(_) | Const::List(_) | Const::Tuple(_)
             | Const::Set(_) | Const::FrozenSet(_) | Const::Map(_) => {
                 let k = self.build.pool.add(value);

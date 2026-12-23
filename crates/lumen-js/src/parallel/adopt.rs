@@ -53,10 +53,6 @@ impl Interp {
                     .contains_key(&(crate::value::Gc::as_ptr(&object) as usize))
                 || parcel
                     .side
-                    .regexps
-                    .contains_key(&(crate::value::Gc::as_ptr(&object) as usize))
-                || parcel
-                    .side
                     .shared
                     .contains_key(&(crate::value::Gc::as_ptr(&object) as usize))
             {
@@ -79,7 +75,6 @@ impl Interp {
         self.ta_cache_clear();
         self.ta_buffer.extend(parcel.side.ta_buffer.drain());
         self.data_views.extend(parcel.side.views.drain());
-        self.regexps.extend(parcel.side.regexps.drain());
         for (pointer, handle) in parcel.side.shared.drain() {
             handle.adopt_into(self, pointer);
         }

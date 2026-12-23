@@ -1,19 +1,22 @@
 //! The backtracking matcher: runs a compiled program over a [`ReInput`].
 
-use super::captures::Captures;
 use super::charclass::{Flavor, PreMap};
 use super::fold::{fold_eq, is_line_terminator_u32, is_word_ic, py_is_word, CaseFold};
 use super::limits::{self, BacktrackLimit};
+#[cfg(feature = "hosted")]
+use super::native::Width;
 use super::program::{Dialect, FirstFilter, Inst, Regex, Rep};
+use super::runner::Memory;
 use crate::abort::Abort;
+use crate::search::Needle;
 use alloc::vec::Vec;
 
 /// Backtracking budget of one `exec` (all start positions together): `STEP_BASE` plus
 /// `STEP_PER_ELEM` per subject element. Linear-time patterns spend a small constant per element,
 /// so they never reach it; exponential or high-polynomial backtracking does, and the exec fails
 /// with [`BacktrackLimit`] instead of hanging (never with a wrong "no match").
-const STEP_BASE: u64 = 1 << 22;
-const STEP_PER_ELEM: u64 = 1024;
+pub(super) const STEP_BASE: u64 = 1 << 22;
+pub(super) const STEP_PER_ELEM: u64 = 1024;
 /// Backtrack memory cap (entries of `bt` + `saved`, 16 bytes each): `MEM_BASE` plus
 /// `MEM_PER_ELEM` per subject element, at most `MEM_MAX` (just under 512 MiB per buffer, so a
 /// buffer's power-of-two growth never reaches the next doubling before the check fires).
@@ -22,34 +25,6 @@ const MEM_PER_ELEM: usize = 16;
 const MEM_MAX: usize = (1 << 25) - (1 << 20);
 /// Steps between the memory/budget checks' slow path.
 const CHECK_INTERVAL: u64 = 1024;
-
-fn find_ascii_literal(
-    subject: &[u8],
-    start: usize,
-    literal: &[u8],
-    sticky: bool,
-) -> Option<(usize, usize)> {
-    if start > subject.len() || literal.len() > subject.len().saturating_sub(start) {
-        return None;
-    }
-    if sticky {
-        return subject[start..]
-            .starts_with(literal)
-            .then_some((start, start + literal.len()));
-    }
-    let mut from = start;
-    while from + literal.len() <= subject.len() {
-        let found = subject.find_byte(from, literal[0])?;
-        if found + literal.len() > subject.len() {
-            return None;
-        }
-        if subject[found..].starts_with(literal) {
-            return Some((found, found + literal.len()));
-        }
-        from = found + 1;
-    }
-    None
-}
 
 /// The matcher's view of a subject: element `i` as a code point / code unit. Monomorphized for
 /// bytes (an ASCII subject — the common case, matched with no `Vec<u32>` materialization at all)
@@ -61,9 +36,13 @@ pub trait ReInput: Copy {
     }
     fn at(&self, i: usize) -> u32;
 
-    /// The elements as bytes when every one is below 0x80, enabling the literal-search fast path.
+    /// The first index from `from` on where `needle` is, so that it ends by `end`.
+    fn find(&self, needle: &Needle, from: usize, end: usize) -> Option<usize>;
+
+    /// The elements as they are in memory, for machine code.
+    #[cfg(feature = "hosted")]
     #[inline(always)]
-    fn ascii_bytes(&self) -> Option<&[u8]> {
+    fn data(&self) -> Option<(*const core::ffi::c_void, Width)> {
         None
     }
 
@@ -89,9 +68,15 @@ impl ReInput for &[u8] {
         self[i] as u32
     }
 
+    #[inline]
+    fn find(&self, needle: &Needle, from: usize, end: usize) -> Option<usize> {
+        needle.find(&self[..end], from)
+    }
+
+    #[cfg(feature = "hosted")]
     #[inline(always)]
-    fn ascii_bytes(&self) -> Option<&[u8]> {
-        Some(self)
+    fn data(&self) -> Option<(*const core::ffi::c_void, Width)> {
+        Some((self.as_ptr().cast(), Width::One))
     }
 
     #[inline]
@@ -120,27 +105,32 @@ impl ReInput for &[u8] {
     }
 }
 
-impl ReInput for &[char] {
-    #[inline(always)]
-    fn len(&self) -> usize {
-        <[char]>::len(self)
-    }
-    #[inline(always)]
-    fn at(&self, i: usize) -> u32 {
-        self[i] as u32
-    }
+macro_rules! wide_input {
+    ($ty:ty, $width:ident) => {
+        impl ReInput for &[$ty] {
+            #[inline(always)]
+            fn len(&self) -> usize {
+                <[$ty]>::len(self)
+            }
+            #[inline(always)]
+            fn at(&self, i: usize) -> u32 {
+                self[i] as u32
+            }
+            fn find(&self, needle: &Needle, from: usize, end: usize) -> Option<usize> {
+                needle.find_wide(&self[..end], from)
+            }
+            #[cfg(feature = "hosted")]
+            #[inline(always)]
+            fn data(&self) -> Option<(*const core::ffi::c_void, Width)> {
+                Some((self.as_ptr().cast(), Width::$width))
+            }
+        }
+    };
 }
 
-impl ReInput for &[u32] {
-    #[inline(always)]
-    fn len(&self) -> usize {
-        <[u32]>::len(self)
-    }
-    #[inline(always)]
-    fn at(&self, i: usize) -> u32 {
-        self[i]
-    }
-}
+wide_input!(u16, Two);
+wide_input!(char, Four);
+wide_input!(u32, Four);
 
 struct SubMatch {
     matched: bool,
@@ -1061,7 +1051,7 @@ impl<I: ReInput> Matcher<I> {
     }
 }
 
-const NO_POS: u32 = u32::MAX;
+pub(super) const NO_POS: u32 = u32::MAX;
 
 #[inline(always)]
 fn pack(p: Option<usize>) -> u32 {
@@ -1163,9 +1153,9 @@ impl ExecOptions {
 /// Backtrack-buffer capacity kept across `exec` calls; a huge match's stack is released.
 const SCRATCH_KEEP: usize = 4096;
 
-/// Recycled matcher working buffers (see [`Regex::exec`]).
+/// The buffers of a matcher, kept from one match to the next.
 #[derive(Default)]
-struct MatchScratch {
+pub(super) struct Scratch {
     caps: Vec<Option<usize>>,
     marks: Vec<Option<usize>>,
     flags: Vec<(bool, bool, bool)>,
@@ -1173,60 +1163,19 @@ struct MatchScratch {
     saved: Vec<Option<usize>>,
 }
 
-#[cfg(feature = "hosted")]
-thread_local! {
-    static MATCH_SCRATCH: std::cell::RefCell<Option<MatchScratch>> =
-        const { std::cell::RefCell::new(None) };
-}
-
-#[cfg(feature = "hosted")]
-fn take_scratch() -> MatchScratch {
-    MATCH_SCRATCH.with(|s| s.borrow_mut().take()).unwrap_or_default()
-}
-
-#[cfg(feature = "hosted")]
-fn keep_scratch(scratch: MatchScratch) {
-    MATCH_SCRATCH.with(|s| *s.borrow_mut() = Some(scratch));
-}
-
-#[cfg(not(feature = "hosted"))]
-fn take_scratch() -> MatchScratch {
-    MatchScratch::default()
-}
-
-#[cfg(not(feature = "hosted"))]
-fn keep_scratch(_: MatchScratch) {}
-
 impl Regex {
-    /// Match `input` and return the capture spans (element indices), or `None` for no match.
-    pub fn exec<I: ReInput>(
+    /// Match the first `n` elements of `input` without machine code; the places go to `memory`.
+    pub(super) fn walk<I: ReInput>(
         &self,
         input: I,
-        opts: ExecOptions,
-    ) -> Result<Option<Captures>, BacktrackLimit> {
-        let n = opts.end.map_or(input.len(), |e| e.min(input.len()));
-        if opts.start > n || n >= NO_POS as usize {
-            return Ok(None);
-        }
-        if let Some(literal) = &self.literal_ascii {
-            if let (Some(bytes), true) = (
-                input.ascii_bytes(),
-                n == input.len() && opts.mode != Mode::FullMatch && !opts.must_advance,
-            ) {
-                return Ok(find_ascii_literal(
-                    bytes,
-                    opts.start,
-                    literal,
-                    opts.mode == Mode::Match,
-                )
-                .map(Captures::one));
-            }
-        }
+        n: usize,
+        opts: &ExecOptions,
+        memory: &mut Memory,
+    ) -> Result<bool, BacktrackLimit> {
         let search = opts.mode == Mode::Search;
         let elems = n as u64 + 1;
-        // One matcher for the whole scan, its working buffers recycled across `exec` calls via a
-        // thread-local (a matcher is single-threaded).
-        let mut scratch = take_scratch();
+        // One matcher for the whole scan.
+        let mut scratch = core::mem::take(&mut memory.scratch);
         scratch.caps.clear();
         scratch.caps.resize(self.nslots, None);
         scratch.marks.clear();
@@ -1269,7 +1218,7 @@ impl Regex {
         let mut from = opts.start;
         let result = 'scan: loop {
             if from > n {
-                break 'scan Ok(None);
+                break 'scan Ok(false);
             }
             // Prescan: skip positions that cannot begin a match. A single-attempt mode only ever
             // tries `start`, so the filter can save at most that attempt.
@@ -1277,7 +1226,7 @@ impl Regex {
                 if let Some(byte) = self.first_byte {
                     match input.find_byte(from, byte) {
                         Some(found) if found < n => from = found,
-                        _ => break 'scan Ok(None),
+                        _ => break 'scan Ok(false),
                     }
                 } else {
                     match &self.first {
@@ -1285,7 +1234,7 @@ impl Regex {
                             // The start anchor can only match at position 0: one attempt at
                             // `from` decides the scan (any later position fails the assert too).
                             if from > 0 {
-                                break 'scan Ok(None);
+                                break 'scan Ok(false);
                             }
                         }
                         FirstFilter::Atoms(atoms) => {
@@ -1293,7 +1242,7 @@ impl Regex {
                             // elements go through the precomputed table (one load per position).
                             loop {
                                 if from >= n {
-                                    break 'scan Ok(None);
+                                    break 'scan Ok(false);
                                 }
                                 let c = input.at(from);
                                 let viable = match &self.first_lut {
@@ -1317,13 +1266,21 @@ impl Regex {
             m.saved.clear();
             m.choices = 0;
             if m.run(&self.prog, 0, from) {
-                break 'scan Ok(Some(Captures::from_slots(&m.caps, self.ngroups)));
+                memory.places.clear();
+                memory.places.extend(m.caps.iter().map(|p| p.map_or(NO_POS, |p| p as u32)));
+                // A group that matched backwards has its end first.
+                for at in memory.places[..2 * (self.ngroups + 1)].chunks_exact_mut(2) {
+                    if at[0] > at[1] {
+                        at.swap(0, 1);
+                    }
+                }
+                break 'scan Ok(true);
             }
             if m.overflow {
                 break 'scan Err(BacktrackLimit);
             }
             if !search {
-                break 'scan Ok(None);
+                break 'scan Ok(false);
             }
             match &self.lead_run {
                 Some(rep) => {
@@ -1337,17 +1294,19 @@ impl Regex {
                 _ => from += 1,
             }
         };
+        #[cfg(feature = "hosted")]
+        self.natives.worked(m.steps + (from - opts.start) as u64);
         m.bt.clear();
         m.bt.shrink_to(SCRATCH_KEEP);
         m.saved.clear();
         m.saved.shrink_to(SCRATCH_KEEP);
-        keep_scratch(MatchScratch {
+        memory.scratch = Scratch {
             caps: m.caps,
             marks: m.marks,
             flags: m.flags,
             bt: m.bt,
             saved: m.saved,
-        });
+        };
         result
     }
 
@@ -1356,7 +1315,7 @@ impl Regex {
         &self,
         text: &str,
         opts: ExecOptions,
-    ) -> Result<Option<Captures>, BacktrackLimit> {
+    ) -> Result<Option<super::Captures>, BacktrackLimit> {
         if text.is_ascii() {
             self.exec(text.as_bytes(), opts)
         } else {

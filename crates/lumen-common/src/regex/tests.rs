@@ -6,7 +6,7 @@ fn ch(c: char) -> Node {
 }
 
 fn build(node: Node, ngroups: usize, options: Options) -> Regex {
-    Regex::build(&node, ngroups, Vec::new(), options).unwrap()
+    Regex::build(node, ngroups, Vec::new(), options).unwrap()
 }
 
 fn py(node: Node, ngroups: usize) -> Regex {
@@ -123,7 +123,7 @@ fn conditional_without_else_branch() {
 #[test]
 fn conditional_rejects_unknown_group() {
     let node = Node::conditional(2, ch('a'), ch('b'));
-    assert!(Regex::build(&node, 1, Vec::new(), Options::python()).is_err());
+    assert!(Regex::build(node, 1, Vec::new(), Options::python()).is_err());
 }
 
 #[test]

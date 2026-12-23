@@ -84,6 +84,7 @@ pub(crate) const HEADERS: lumen_codegen::ir::AliasClass = super::mem::OBJ;
 /// What making or refilling a record writes.
 pub(crate) const RECORD_WRITES: &[lumen_codegen::ir::AliasClass] = super::mem::RECORD_WRITES;
 pub(crate) const MAKE_WRITES: &[lumen_codegen::ir::AliasClass] = super::mem::MAKE_WRITES;
+pub(crate) const MATCH_WRITES: &[lumen_codegen::ir::AliasClass] = super::mem::MATCH_WRITES;
 
 /// `JoinSpec::short`.
 pub(crate) fn guard_short(fb: &mut FunctionBuilder, text: IrValue, miss: Block) {
@@ -2352,7 +2353,7 @@ impl View {
         Some(self.given.as_ref()?.steady(known))
     }
 
-    /// A new object of the literal `template` with `words` for its values.
+    /// A new object of the literal with the template or pattern `template`, with `words` for its values.
     pub(super) fn place_record(&self, fb: &mut FunctionBuilder, pins: &mut Vec<Pin>, template: usize, words: &[IrValue], miss: Block) -> Option<IrValue> {
         place(fb, pins, self.all().records.get(&template)?, None, words, miss)
     }

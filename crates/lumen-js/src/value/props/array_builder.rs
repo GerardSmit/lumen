@@ -33,21 +33,21 @@ impl Props {
         Props::array_map(array_length_shape(), None)
     }
 
-    /// A new array box's complete map, built by value inside the box write: the `{length}`
-    /// shape `shape`, its `length` entry already written at `named` (the box's cells, `cap` of them:
-    /// the value in the first, the attributes in the last) and the element sidecar `elems` (none for an empty array).
+    /// A new array box's complete map, built by value inside the box write: the shape `shape`, its
+    /// `len` entries already written at `named` (the box's cells, `cap` of them: the values from the
+    /// first on, the attributes from the last on) and the element sidecar `elems`.
     ///
     /// # Safety
-    /// As [`EntryVec::inline_raw`] with one initialized entry.
+    /// As [`EntryVec::inline_raw`] with so many initialized entries.
     #[inline(always)]
     pub(in crate::value) unsafe fn array_inline_raw(
         shape: Rc<Shape>,
         named: *mut crate::value::PackedValue,
-        cap: usize,
+        (len, cap): (usize, usize),
         elems: DenseStorage,
     ) -> Props {
         Props {
-            entries: EntryVec::inline_raw(named, 1, cap, true),
+            entries: EntryVec::inline_raw(named, len, cap, true),
             shape: Cell::new(shape.id | super::shapes::SHAPE_ODD),
             shape_rc: Some(shape),
             elems,
@@ -56,12 +56,6 @@ impl Props {
             elem_mode: Cell::new(true),
             ctor_capacity: Cell::new(0),
         }
-    }
-
-    /// The `RegExp.prototype.exec` match array's map shell: the `{length, index, input,
-    /// groups}` shape, entries left to the caller as for [`Props::array_shell`].
-    pub(in crate::value) fn exec_result_shell() -> Props {
-        Props::array_map(super::shapes::exec_result_shape(), None)
     }
 
     fn array_map(shape: Rc<Shape>, sidecar: Option<Box<DenseBuffers>>) -> Props {

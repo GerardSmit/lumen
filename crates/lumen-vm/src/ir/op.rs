@@ -296,8 +296,8 @@ pub enum Op {
     // Containers and objects. `kind` is a table kind of `aot_abi::dynamic`.
     /// Kinds with keys take alternating keys and values.
     New { dst: Reg, kind: u32, items: Vec<Reg> },
-    /// A new container with everything the constant holds. Its maps are of the table kind `maps`, its
-    /// lists of kind LIST, and the containers inside it are new as well.
+    /// A new container with everything the constant holds, or a new regular expression. Its maps are of the
+    /// table kind `maps`, its lists of kind LIST, and the containers inside it are new as well.
     Literal { dst: Reg, value: Arc<Const>, maps: u32 },
     /// An empty list or map with room for items and keys that are expected to follow.
     NewSized { dst: Reg, kind: u32, items: u32, keys: u32 },

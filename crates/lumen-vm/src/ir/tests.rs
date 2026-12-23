@@ -156,6 +156,7 @@ fn every_operation_lowers() {
         Op::library(0, Intrinsic::Length, [1]), Op::Line { line: 3, chunk: name() },
         Op::Literal { dst: 0, value: Const::Spelled(std::sync::Arc::new("{ a: [1, .5, 'x'], \"b\": !0, }".into())).into(), maps: abi::OBJECT },
         Op::Literal { dst: 0, value: Const::Map(vec![(name(), Const::List(vec![Const::Int(1)]))]).into(), maps: abi::OBJECT },
+        Op::Literal { dst: 0, value: Const::Regex { source: b"a+".into(), flags: b"g".into() }.into(), maps: abi::OBJECT },
     ];
     b.extend(ops);
     let (again, done, pad) = (b.label(), b.label(), b.label());

@@ -6,7 +6,7 @@ use super::layout::{Look, View};
 use super::mem::{RECORD_WRITES, TEXT_WRITES};
 use super::{TAG_OBJ, TAG_STR};
 use crate::bytecode::shared::lang::{field_text, JsLang};
-use crate::bytecode::shared::Template;
+use crate::bytecode::shared::{Pattern, Template};
 use crate::builtins::collections::{cursor_of, LoopAt};
 use crate::value::{PackedValue, Value};
 use lumen_codegen::ir::AliasClass;
@@ -59,6 +59,58 @@ impl RecordKind for Literal {
     unsafe fn words(&self, lang: *mut u8, words: &[u64], moved: u32) -> u64 {
         let (i, t) = (&mut (*(lang as *mut JsLang)).0, &*self.0);
         handle_of(i.make_plain_object_templated(&t.props, &t.keys, given(words, moved)))
+    }
+
+    fn place(&self, fb: &mut FunctionBuilder<'_>, view: *const u8, pins: &mut Pins, words: &[IrValue], miss: Block) -> Option<IrValue> {
+        View::at(view).place_record(fb, pins, self.0 as usize, words, miss)
+    }
+
+    unsafe fn busy(&self, lang: *mut u8) -> bool {
+        record_busy(lang)
+    }
+}
+
+/// The RegExps of a literal, which the code that makes them keeps.
+pub(crate) struct Matcher(pub(crate) *const Pattern);
+
+impl Matcher {
+    /// One with this `lastIndex`.
+    ///
+    /// # Safety
+    /// `lang` is the interpreter.
+    unsafe fn object(&self, lang: *mut u8, last: Value) -> Value {
+        let made = (*self.0).object(&mut (*(lang as *mut JsLang)).0);
+        let made = made.unwrap_or_default();
+        if let (Value::Obj(o), false) = (&made, matches!(last, Value::Num(n) if n.to_bits() == 0)) {
+            o.borrow_mut().props.write_data_slot(0, &last);
+        }
+        made
+    }
+}
+
+impl RecordKind for Matcher {
+    fn tag(&self) -> u8 {
+        TAG_OBJ
+    }
+
+    fn field(&self, name: FieldName) -> Option<usize> {
+        (name_text(name)? == "lastIndex").then_some(0)
+    }
+
+    fn alike(&self, other: &dyn RecordKind) -> bool {
+        (other as &dyn std::any::Any).downcast_ref::<Matcher>().is_some_and(|o| self.0 == o.0)
+    }
+
+    fn writes(&self) -> &'static [AliasClass] {
+        RECORD_WRITES
+    }
+
+    unsafe fn make(&self, lang: *mut u8, (values, _): (*const u8, usize), to: *mut u8) {
+        *to.cast::<Value>() = self.object(lang, (*values.cast::<Value>()).clone());
+    }
+
+    unsafe fn words(&self, lang: *mut u8, words: &[u64], moved: u32) -> u64 {
+        handle_of(self.object(lang, given(words, moved).next().unwrap_or_default()))
     }
 
     fn place(&self, fb: &mut FunctionBuilder<'_>, view: *const u8, pins: &mut Pins, words: &[IrValue], miss: Block) -> Option<IrValue> {
@@ -307,6 +359,7 @@ pub(crate) fn leaf_writes(insn: &lumen_vm::bytecode::Insn) -> Option<&'static [A
     match insn.opcode() {
         code::NEW_RECORD | code::NEW_LIST | code::NEW_COPY => Some(RECORD_WRITES),
         code::NEW_OBJECT if insn.c() == 0 => Some(RECORD_WRITES),
+        code::NEW_LITERAL if insn.b() == 1 => Some(RECORD_WRITES),
         code::ITERATE | code::UNPACK => Some(LOOP_WRITES),
         code::NEW_TARGET => Some(&[]),
         _ => None,

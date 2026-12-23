@@ -19,7 +19,7 @@ path = "src/main.rs"
 
 [features]
 default = ["jit"]
-jit = ["lumen-vm/jit", "dep:lumen-codegen"]
+jit = ["lumen-vm/patterns", "dep:lumen-codegen"]
 aot-dynamic = ["jit", "lumen-vm/aot-dynamic-lowering"]
 gc-embedded = ["lumen-vm/gc-embedded"]
 gc-minimal = ["gc-embedded", "lumen-vm/gc-minimal"]

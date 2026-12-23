@@ -61,6 +61,8 @@ pub(super) const PROOF: AliasClass = AliasClass(30);
 pub(crate) const RECORD_WRITES: &[AliasClass] = &[RC];
 /// What making a function writes: the first one of its kind may make an object a prototype.
 pub(crate) const MAKE_WRITES: &[AliasClass] = &[RC, lumen_vm::bytecode::jit::STEADY_CLASS];
+/// What matching with a pattern writes: the `lastIndex` of that, and counts.
+pub(crate) const MATCH_WRITES: &[AliasClass] = &[OBJ, VAL, RC, lumen_vm::bytecode::jit::STEADY_CLASS];
 /// What joining texts writes: a text joined before may move to one place.
 pub(crate) const TEXT_WRITES: &[AliasClass] = &[STR, RC];
 /// What adding an element to an array writes.

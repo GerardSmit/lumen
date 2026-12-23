@@ -12,6 +12,7 @@ use super::{in_cell, in_function, in_list, in_object, object_of, telling, word_o
 use crate::bytecode::shared::emit::records::grown_room;
 use crate::bytecode::shared::emit::{TAG_NUM, TAG_STR};
 use crate::bytecode::shared::lang::{field_text, JsLang};
+use crate::bytecode::shared::Literal;
 use crate::bytecode::{IcState, NameHolder, NameState, IC_ABSENT, IC_CREATE, IC_EMPTY, IC_GETTER};
 use crate::fasthash::FastMap;
 use crate::interpreter::Interp;
@@ -42,7 +43,7 @@ pub struct Look {
     pub(super) classes: Vec<(u64, Known)>,
     /// What `jit_shared_shape` gives, by id.
     pub(super) shapes: Vec<(u32, (usize, u32))>,
-    /// How to place the objects of a literal, by its template, and lists, by their length and whether they
+    /// How to place the objects of a literal, by its template or pattern, and lists, by their length and whether they
     /// grew to that.
     pub(super) records: Vec<(usize, Option<Arc<Placed>>)>,
     pub(super) lists: Vec<((usize, bool), Option<Arc<Placed>>)>,
@@ -133,6 +134,14 @@ impl Look {
                     let like = if all { Specimen::of_record(&i.object_proto, props) } else { None };
                     self.records.push((at, like.and_then(|like| Placed::new(like, in_object))));
                 }
+            }
+            code::NEW_LITERAL if insn.b() == 1 => {
+                let literal = p.data.ir.as_ref().and_then(|f| f.literals.get(insn.aux as usize));
+                let Some(Literal::Pattern(pattern)) = literal else { return };
+                let at = std::ptr::from_ref(&**pattern) as usize;
+                let Some(compiled) = pattern.compiled.get().filter(|_| self.records.iter().all(|r| r.0 != at)) else { return };
+                let make = || i.new_regexp(compiled.clone()).as_obj().cloned().expect("an object");
+                self.records.push((at, Specimen::of_pattern(compiled, make).and_then(|like| Placed::new(like, in_object))));
             }
             code::NEW_COPY | code::COPY_FIELDS => self.look_copied(i, p, insn.aux as usize),
             code::NEW_LIST => self.look_list(i, insn.c()),

@@ -168,7 +168,7 @@ impl Interp {
                 }
             };
         }
-        if let Some(regex) = self.regexps.get(&pointer) {
+        if let Some(regex) = object.borrow().pattern() {
             return CloneBrand::RegExp {
                 source: regex.source.clone(),
                 flags: regex.flags.clone(),

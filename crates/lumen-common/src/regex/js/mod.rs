@@ -276,7 +276,7 @@ pub fn compile(elems: Vec<char>, flags: &Flags) -> Result<Regex, String> {
     resolve_named_backrefs(&mut ast, p.names());
     let ngroups = p.ngroups();
     Regex::build(
-        &ast,
+        ast,
         ngroups,
         p.into_names(),
         Options {

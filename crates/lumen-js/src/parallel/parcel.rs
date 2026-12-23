@@ -50,7 +50,6 @@ pub(crate) struct SideTables {
     pub typed: std::collections::HashMap<usize, crate::value::TaInfo>,
     pub ta_buffer: std::collections::HashMap<usize, Value>,
     pub views: std::collections::HashMap<usize, (usize, usize, usize, bool)>,
-    pub regexps: std::collections::HashMap<usize, std::rc::Rc<crate::regex::Regex>>,
     pub shared: std::collections::HashMap<usize, crate::interpreter::SharedBufferHandle>,
     pub classes: std::collections::HashMap<usize, crate::interpreter::ClassInfo>,
 }

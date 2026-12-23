@@ -1,6 +1,6 @@
 //! Array construction from owned builtin values.
 use super::Interp;
-use crate::value::{Exotic, Object, Property, Value};
+use crate::value::{Exotic, Gc, Object, PackedValue, Property, Value};
 use std::sync::OnceLock;
 
 impl Interp {
@@ -48,28 +48,20 @@ impl Interp {
     /// `groups` data properties, built in their final shape (no per-property transitions).
     pub(crate) fn make_exec_result(
         &self,
-        items: impl ExactSizeIterator<Item = Value>,
+        items: impl ExactSizeIterator<Item = PackedValue>,
         index: Value,
         input: Value,
         groups: Value,
-    ) -> Value {
+    ) -> Gc {
         if !compact_arrays() {
-            let arr = self.make_array_classic(items.collect());
-            if let Value::Obj(o) = &arr {
-                crate::value::set_data(o, "index", index);
-                crate::value::set_data(o, "input", input);
-                crate::value::set_data(o, "groups", groups);
-            }
-            return arr;
+            let Value::Obj(o) = self.make_array_classic(items.map(PackedValue::into_value).collect()) else { unreachable!("an array is an object") };
+            crate::value::set_data(&o, "index", index);
+            crate::value::set_data(&o, "input", input);
+            crate::value::set_data(&o, "groups", groups);
+            return o;
         }
         note_compact();
-        Value::Obj(Object::new_exec_result(
-            Some(self.array_proto.clone()),
-            items,
-            index,
-            input,
-            groups,
-        ))
+        Object::new_exec_result(self.array_proto.clone(), items, [index, input, groups].map(PackedValue::pack))
     }
 
     /// The keyed element map (`LUMEN_NO_COMPACT_BUILTIN_ARRAYS=1`, for A/B comparison).
@@ -255,10 +247,6 @@ mod tests {
         assert!(
             grown < 1000,
             "regex objects outlived their last reference: {grown}"
-        );
-        assert!(
-            engine.interp.regexps.len() < 5000,
-            "stale regexps entries were not pruned"
         );
     }
 }

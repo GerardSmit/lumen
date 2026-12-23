@@ -32,7 +32,7 @@ default = ["compiler", "intl", "typed", "jit"]
 # Functions compiled to bytecode through Lumen IR. Without it scripts run on the tree-walker.
 compiler = ["lumen-common/entities", "lumen-vm/ir"]
 # Native code for hot functions (the shared JIT). Without it scripts run in the bytecode loop.
-jit = ["compiler", "dep:lumen-codegen", "lumen-vm/jit"]
+jit = ["compiler", "dep:lumen-codegen", "lumen-vm/patterns"]
 # General-purpose standalone code: any program over the shared dynamic tier, generators and
 # async functions included.
 aot-dynamic = ["compiler", "jit", "lumen-vm/aot-dynamic-lowering"]

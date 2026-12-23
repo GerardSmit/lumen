@@ -427,13 +427,12 @@ pub(crate) fn plain_array_shape() -> u32 {
 
 /// The `{length, index, input, groups}` shape of a `RegExp.prototype.exec` match array (the
 /// array's own `length`, then the three data properties RegExpBuiltinExec creates in order).
-pub(super) fn exec_result_shape() -> Rc<Shape> {
-    let s = array_length_shape();
+pub(in crate::value) fn exec_result_shape() -> Rc<Shape> {
+    if let Some(s) = with_shapes(|t| t.exec_result.clone()) {
+        return s;
+    }
+    let mut s = array_length_shape();
     with_shapes(|t| {
-        if let Some(s) = &t.exec_result {
-            return s.clone();
-        }
-        let mut s = s;
         for key in ["index", "input", "groups"] {
             s = t.tree.transition(&s, key, false).expect("uncapped");
         }

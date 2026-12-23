@@ -64,6 +64,11 @@ pub fn memrchr3(a: u8, b: u8, c: u8, hay: &[u8]) -> Option<usize> {
     memchr::memrchr3(a, b, c, hay)
 }
 
+/// Where `needle` occurs in `hay`, each time behind the end of the one before. An empty one is everywhere.
+pub fn matches<'a>(hay: &'a [u8], needle: &'a [u8]) -> impl Iterator<Item = usize> + 'a {
+    memchr::memmem::find_iter(hay, needle)
+}
+
 /// The number of non-overlapping occurrences of `needle` in `hay`, up to `max`.
 pub fn count(hay: &[u8], needle: &[u8], max: usize) -> usize {
     if needle.is_empty() {
@@ -72,9 +77,95 @@ pub fn count(hay: &[u8], needle: &[u8], max: usize) -> usize {
     memchr::memmem::find_iter(hay, needle).take(max).count()
 }
 
+/// A text to look for again and again, also among elements wider than its bytes.
+#[cfg(any(feature = "hosted", feature = "portable-regex"))]
+pub struct Needle {
+    finder: memchr::memmem::Finder<'static>,
+    /// Which of its bytes texts have the least.
+    rare: usize,
+}
+
+/// The bytes that texts have, from the most common on.
+#[cfg(any(feature = "hosted", feature = "portable-regex"))]
+const COMMON: &[u8] =
+    b" etaoinsrhldcumfpgwybv0123456789kxjqz.,-_\"'/:;=()<>{}[]\n\t\rTSAECIRNODLMPFBUGHWVYKJXQZ#$%&*+!?@|\\^~`\0";
+
+/// An element of a text that is wider than a byte.
+pub trait Wide: Copy + Into<u32> {}
+impl Wide for u16 {}
+impl Wide for u32 {}
+impl Wide for char {}
+
+#[cfg(any(feature = "hosted", feature = "portable-regex"))]
+impl Needle {
+    /// `text` is not empty.
+    pub fn new(text: &[u8]) -> Needle {
+        let order = |b: u8| COMMON.iter().position(|&c| c == b).unwrap_or(COMMON.len());
+        let rare = (0..text.len()).max_by_key(|&k| order(text[k])).expect("a text to look for");
+        Needle { finder: memchr::memmem::Finder::new(text).into_owned(), rare }
+    }
+
+    pub fn text(&self) -> &[u8] {
+        self.finder.needle()
+    }
+
+    /// The first index from `from` on where it is in `hay`.
+    #[inline]
+    pub fn find(&self, hay: &[u8], from: usize) -> Option<usize> {
+        Some(self.finder.find(hay.get(from..)?)? + from)
+    }
+
+    /// [`Needle::find`], each element of `hay` standing for a byte of it.
+    pub fn find_wide<T: Wide>(&self, hay: &[T], from: usize) -> Option<usize> {
+        let (text, width) = (self.text(), size_of::<T>());
+        let low = if cfg!(target_endian = "big") { width - 1 } else { 0 };
+        let last = hay.len().checked_sub(text.len())?;
+        // SAFETY: each byte of these elements has a value.
+        let bytes = unsafe { core::slice::from_raw_parts(hay.as_ptr().cast::<u8>(), size_of_val(hay)) };
+        let mut next = (from + self.rare) * width;
+        loop {
+            let at = next + memchr(text[self.rare], bytes.get(next..)?)?;
+            let start = at / width - self.rare;
+            if start > last {
+                return None;
+            }
+            if at % width == low && text.iter().zip(&hay[start..]).all(|(&b, &c)| u32::from(b) == c.into()) {
+                return Some(start);
+            }
+            next = at + 1;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_needle_is_found_in_elements_of_every_width() {
+        let texts: [&[u32]; 5] = [
+            &[],
+            &[0x61, 0x62, 0x61, 0x62, 0x63],
+            &[0x6100, 0x61, 0x6261, 0x62, 0x63, 0x61, 0x62, 0x63],
+            &[0x20, 0x20, 0x7A, 0x20, 0x7A7A, 0x7A, 0x7A, 0x20],
+            &[0xE9, 0x61, 0xE9, 0x62, 0xE961, 0xE9, 0xE9],
+        ];
+        for text in texts {
+            let twos: Vec<u16> = text.iter().map(|&c| c as u16).collect();
+            let bytes: Vec<u8> = text.iter().map(|&c| c as u8).collect();
+            for needle in [&b"a"[..], b"ab", b"abc", b"zz", b"z ", b"\xE9", b"\xE9\xE9", b"abcabcabc"] {
+                let look = Needle::new(needle);
+                let is_at = |k: usize| needle.iter().enumerate().all(|(j, &b)| text.get(k + j) == Some(&u32::from(b)));
+                for from in 0..=text.len() {
+                    let first = (from..text.len()).find(|&k| is_at(k));
+                    assert_eq!(look.find_wide(text, from), first, "{text:X?} {needle:X?} {from}");
+                    assert_eq!(look.find_wide(&twos, from), first, "{text:X?} {needle:X?} {from}");
+                    let first = (from..=text.len()).find(|&k| bytes[k..].starts_with(needle));
+                    assert_eq!(look.find(&bytes, from), first, "{text:X?} {needle:X?} {from}");
+                }
+            }
+        }
+    }
 
     fn naive(h: &[u8], n: &[u8]) -> Option<usize> {
         (0..=h.len().checked_sub(n.len())?).find(|&i| &h[i..i + n.len()] == n)

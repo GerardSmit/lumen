@@ -286,7 +286,7 @@ impl Compiler {
 /// The tree with every concatenation reversed, so a forward compile of the result consumed
 /// right-to-left implements backwards matching. Alternative ORDER is preserved; nested
 /// lookarounds keep their own orientation (their compile handles direction independently).
-fn reverse_node(node: &Node) -> Node {
+pub(super) fn reverse_node(node: &Node) -> Node {
     match node {
         Node::Concat(v) => Node::Concat(v.iter().rev().map(reverse_node).collect()),
         Node::Alt(v) => Node::Alt(v.iter().map(reverse_node).collect()),

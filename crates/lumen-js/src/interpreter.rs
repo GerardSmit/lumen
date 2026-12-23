@@ -364,20 +364,6 @@ pub use frames::FnFrame;
 /// Non-ASCII strings shorter than this are walked from the start instead of indexed.
 const STR_INDEX_MIN: usize = 64;
 
-/// Raw state of the last successful regex match, deferred for the legacy `RegExp.$1` statics.
-/// `ctor` is the %RegExp% constructor the statics belong to (the realm active at match time).
-#[derive(Clone)]
-pub(crate) struct RegexpLastMatch {
-    pub ctor: Gc,
-    pub input: crate::lstr::LStr,
-    pub text: Rc<crate::regex::ReText>,
-    pub caps: Vec<Option<(usize, usize)>>,
-    pub ngroups: usize,
-    /// Dead-result regexp operations record only the whole match and defer capture extraction
-    /// until a legacy `RegExp.$1`-style accessor actually observes it.
-    pub lazy_captures: Option<(Rc<crate::regex::Regex>, usize)>,
-}
-
 pub struct Scope {
     pub vars: VarMap,
     pub parent: Option<Env>,
@@ -913,18 +899,14 @@ pub struct Interp {
     /// so it is never appended to in place under its index. Small LRU (the hot case is one big
     /// source string scanned a unit at a time), emptied by every collection.
     pub(crate) str_units: Vec<(crate::lstr::LStr, crate::str_index::UnitIndex)>,
-    /// Prepared regex subjects keyed by string identity and Unicode mode. The retained `LStr`
-    /// pins each pointer, making the integer key ABA-safe. This cache is deliberately larger
-    /// than the tiny UTF-16 indexing LRU: web workloads commonly prepare thousands of immutable
-    /// strings once and run several regexp passes over the same working set.
-    pub(crate) re_texts:
-        crate::fasthash::FastMap<(usize, bool), (crate::lstr::LStr, Rc<crate::regex::ReText>)>,
-    /// Bytes pinned by `re_texts` (subject strings plus element vectors).
-    pub(crate) re_texts_bytes: usize,
-    /// The last successful `exec` match, kept raw for the legacy `RegExp.$1`-style statics:
-    /// the 14 strings materialize into the constructor's hidden props only when an accessor
-    /// actually reads them (see `builtins::flush_regexp_legacy`), not on every match.
-    pub(crate) regexp_last: Option<RegexpLastMatch>,
+    /// The strings that patterns were matched with last.
+    pub(crate) re_texts: crate::regex::Texts,
+    /// What matching works with.
+    pub(crate) re_run: crate::regex::Runner,
+    /// What a method that takes patterns found, for the next one to use the memory.
+    pub(crate) re_found: Vec<u32>,
+    /// What the RegExps of the realm have in common.
+    pub(crate) patterns: Option<Rc<crate::builtins::Patterns>>,
     /// Live interpreter recursion depth (expression eval + calls). Bounded by [`MAX_EVAL_DEPTH`]
     /// so runaway recursion throws a RangeError instead of overflowing the native stack.
     pub(crate) depth: u32,
@@ -1098,8 +1080,6 @@ pub struct Interp {
     /// DataView state `(buffer ptr, byteOffset, byteLength)`, keyed by the DataView's pointer.
     /// DataView state: (buffer ptr, byteOffset, byteLength, is-length-tracking).
     pub(crate) data_views: crate::fasthash::FastMap<usize, (usize, usize, usize, bool)>,
-    /// Compiled regular expressions, keyed by the RegExp object's pointer.
-    pub(crate) regexps: crate::fasthash::FastMap<usize, Rc<crate::regex::Regex>>,
     /// Immutable matcher programs shared by RegExp instances with the same source and flags.
     /// A literal expression must still produce a fresh object (and therefore a fresh
     /// `lastIndex`) each time it is evaluated, but recompiling its parser/bytecode and first-set
@@ -1512,6 +1492,7 @@ pub struct RealmState {
     pub error_protos: crate::fasthash::FastMap<&'static str, Gc>,
     pub eval_fn: Option<Gc>,
     pub extra_protos: crate::fasthash::FastMap<&'static str, Gc>,
+    pub(crate) patterns: Option<Rc<crate::builtins::Patterns>>,
     /// A `vm` context's global proxy (see [`Interp::global_proxy`]).
     pub global_proxy: Option<Gc>,
     /// A VM or host-created realm: dropped by the collector once nothing reaches its global or
@@ -1583,6 +1564,7 @@ impl Interp {
             error_protos: self.error_protos.clone(),
             eval_fn: self.eval_fn.clone(),
             extra_protos: self.extra_protos.clone(),
+            patterns: self.patterns.clone(),
             global_proxy: self.global_proxy.clone(),
             collectable: false,
             host_managed: false,
@@ -1608,6 +1590,7 @@ impl Interp {
         self.error_protos = r.error_protos.clone();
         self.eval_fn = r.eval_fn.clone();
         self.extra_protos = r.extra_protos.clone();
+        self.patterns = r.patterns.clone();
         self.global_proxy = r.global_proxy.clone();
     }
 
@@ -1963,6 +1946,7 @@ impl RealmState {
             error_protos: self.error_protos.clone(),
             eval_fn: self.eval_fn.clone(),
             extra_protos: self.extra_protos.clone(),
+            patterns: self.patterns.clone(),
             global_proxy: self.global_proxy.clone(),
             collectable: self.collectable,
             host_managed: self.host_managed,
@@ -2091,8 +2075,9 @@ impl Interp {
             inline_ic_safe: std::cell::Cell::new(true),
             str_units: Vec::new(),
             re_texts: Default::default(),
-            re_texts_bytes: 0,
-            regexp_last: None,
+            re_run: Default::default(),
+            re_found: Vec::new(),
+            patterns: None,
             map_data: Default::default(),
             extra_protos: Default::default(),
             lang: Default::default(),
@@ -2118,7 +2103,6 @@ impl Interp {
             ta_buffer: Default::default(),
             shadow_realms: Default::default(),
             data_views: Default::default(),
-            regexps: Default::default(),
             regexp_programs: Default::default(),
             proxies: Default::default(),
             new_target: Value::Undefined,
@@ -7050,6 +7034,21 @@ impl Interp {
         }
     }
 
+    /// The policy of the shared loop's JIT for this engine.
+    #[cfg(feature = "jit")]
+    pub(crate) fn shared_jit_mode(&self) -> lumen_vm::bytecode::jit::JitMode {
+        use lumen_vm::bytecode::jit::JitMode;
+        static OFF: OnceLock<bool> = OnceLock::new();
+        if *OFF.get_or_init(|| std::env::var_os("LUMEN_NO_JIT").is_some()) {
+            return JitMode::Off;
+        }
+        match self.jit_mode {
+            crate::JitMode::Disabled => JitMode::Off,
+            crate::JitMode::Eager => JitMode::Eager,
+            crate::JitMode::Hot => JitMode::from_env(),
+        }
+    }
+
     pub(crate) fn sync_regex_poll(&self) {
         crate::regex::set_host_poll(
             self.stop.clone(),
@@ -7162,40 +7161,6 @@ impl Interp {
         if views {
             self.ta_cache_clear();
         }
-    }
-
-    /// A regex-ready view of `s`, cached by string identity: repeated exec/replace/split over the
-    /// same subject (the common shape of both real code and the regexp benchmarks) skips the
-    /// O(len) element-vector rebuild. Strings are immutable, and each entry holds its `Rc` so the
-    /// pointer can't be reused by a new allocation while cached.
-    pub(crate) fn re_text(
-        &mut self,
-        unicode: bool,
-        s: &crate::lstr::LStr,
-    ) -> Rc<crate::regex::ReText> {
-        // Bounded in bytes, not entries: a cached entry pins its subject string and its element
-        // vector, and a few thousand 15 KB subjects (a bundle scanning its own source) is tens of
-        // megabytes retained for nothing.
-        const RE_TEXT_CACHE_BYTES: usize = 4 << 20;
-        const RE_TEXT_CACHE_MAX_SUBJECT: usize = 256 << 10;
-        let key = (s.as_ptr() as usize, unicode);
-        if let Some((_, t)) = self.re_texts.get(&key) {
-            return t.clone();
-        }
-        let t = Rc::new(crate::regex::ReText::new_rc(unicode, s));
-        let cost = s.len() + t.heap_bytes();
-        if cost > RE_TEXT_CACHE_MAX_SUBJECT {
-            return t;
-        }
-        if self.re_texts_bytes + cost > RE_TEXT_CACHE_BYTES {
-            // A bulk reset keeps the hot lookup one hash probe and strictly bounds retained
-            // subject memory. Long-lived streaming workloads rebuild at most once per epoch.
-            self.re_texts.clear();
-            self.re_texts_bytes = 0;
-        }
-        self.re_texts_bytes += cost;
-        self.re_texts.insert(key, (s.clone(), t.clone()));
-        t
     }
 
     // ----- calling ----------------------------------------------------------------------------
@@ -7643,6 +7608,7 @@ impl Interp {
             | Callable::View(_)
             | Callable::Entries(_)
             | Callable::Slot(_)
+            | Callable::Pattern(_)
             | Callable::Cursor(_) => {
                 Err(self.throw("TypeError", "value is not a function"))
             }
@@ -9362,6 +9328,7 @@ impl Interp {
             | Callable::View(_)
             | Callable::Entries(_)
             | Callable::Slot(_)
+            | Callable::Pattern(_)
             | Callable::Cursor(_)
             | Callable::Resolver(..)
             | Callable::WrappedShadow(_)

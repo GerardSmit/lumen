@@ -24,6 +24,7 @@ impl Debug for Const {
             }
             Self::Symbol(t) => write!(f, "symbol\"{}\"", t.escape_ascii()),
             Self::Spelled(text) => write!(f, "spelled {text}"),
+            Self::Regex { source, flags } => write!(f, "regex\"{}\" \"{}\"", source.escape_ascii(), flags.escape_ascii()),
             Self::Bytes(b) => write!(f, "bytes\"{}\"", b.escape_ascii()),
             Self::List(v) => f.debug_list().entries(v).finish(),
             Self::Tuple(v) => { f.write_str("tuple")?; f.debug_list().entries(v).finish() }

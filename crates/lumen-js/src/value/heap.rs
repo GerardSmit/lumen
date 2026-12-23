@@ -51,11 +51,12 @@ const SLOT_ALIGN: usize = max(
     std::mem::align_of::<PackedValue>(),
 );
 
-/// Offset of an array box's element sidecar: after its cells.
-const DENSE_OFF: usize = round_up(
-    INLINE_OFF + ARRAY_CELLS * std::mem::size_of::<PackedValue>(),
-    std::mem::align_of::<DenseBuffers>(),
-);
+/// Offset of the element sidecar of a box that has one behind `cells` cells.
+const fn dense_off(cells: usize) -> usize {
+    round_up(INLINE_OFF + cells * std::mem::size_of::<PackedValue>(), std::mem::align_of::<DenseBuffers>())
+}
+/// Offset of an array box's element sidecar.
+const DENSE_OFF: usize = dense_off(ARRAY_CELLS);
 /// Offset of the first element slot of an array box.
 #[cfg(feature = "jit")]
 pub(super) const ARRAY_ELEMENTS: usize = DENSE_OFF + std::mem::size_of::<DenseBuffers>();
@@ -221,6 +222,36 @@ impl SlotClass {
         };
         FITS[n]
     }
+    /// The class of a box with a sidecar for `n` elements behind `CELLS` cells, and how many places for
+    /// elements there are behind that: none if so many do not fit in a box.
+    #[inline(always)]
+    pub(super) fn listed<const CELLS: usize>(n: usize) -> (SlotClass, usize) {
+        use SlotClass::*;
+        const MOST: usize = INLINE_PROPS_MAX;
+        const fn table(cells: usize) -> [(SlotClass, u8); MOST + 1] {
+            let by_size = [Inline2, Inline, Inline6, Inline8, Inline12, Inline16, Inline24, Inline32];
+            let behind = dense_off(cells) + std::mem::size_of::<DenseBuffers>();
+            let mut first = 0;
+            while by_size[first].size() < behind {
+                first += 1;
+            }
+            let (mut fits, mut n) = ([(by_size[first], 0); MOST + 1], 0);
+            while n < MOST {
+                let mut k = first;
+                while k < by_size.len() && by_size[k].size() < behind + n * std::mem::size_of::<PackedValue>() {
+                    k += 1;
+                }
+                if k < by_size.len() {
+                    let room = (by_size[k].size() - behind) / std::mem::size_of::<PackedValue>();
+                    fits[n] = (by_size[k], room as u8);
+                }
+                n += 1;
+            }
+            fits
+        }
+        let (class, room) = const { table(CELLS) }[n.min(MOST)];
+        (class, room as usize)
+    }
     /// The array class for `n` initial elements: the smallest whose slots hold them, and room
     /// for a few pushes for an empty array. Longer arrays keep their elements on the heap.
     #[inline(always)]
@@ -246,7 +277,13 @@ pub(super) fn inline_cells(b: *mut GcBox) -> *mut PackedValue {
 /// The element sidecar area of an array class box.
 #[inline(always)]
 pub(super) fn inline_dense(b: *mut GcBox) -> *mut DenseBuffers {
-    unsafe { b.cast::<u8>().add(DENSE_OFF).cast::<DenseBuffers>() }
+    dense_behind(b, ARRAY_CELLS)
+}
+
+/// The element sidecar area behind `cells` cells.
+#[inline(always)]
+pub(super) fn dense_behind(b: *mut GcBox, cells: usize) -> *mut DenseBuffers {
+    unsafe { b.cast::<u8>().add(dense_off(cells)).cast::<DenseBuffers>() }
 }
 
 /// Where a function box has what its function is of.

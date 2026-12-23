@@ -43,6 +43,10 @@ pub(crate) use promise::{make_aggregate_error_value, promise_then_is_silent};
 pub(crate) mod proxy;
 pub(crate) mod reflect;
 mod regexp;
+pub(crate) use regexp::realm::Patterns;
+use regexp::strings::{nf_string_match, nf_string_match_all, nf_string_search, nf_string_split};
+mod replace;
+use replace::{nf_str_replace_all, nf_string_replace};
 mod shadowrealm;
 mod string_code_point;
 #[cfg(feature = "jit")]
@@ -2291,431 +2295,9 @@ fn advance_string_index(index: u64, s: &str, unicode: bool) -> u64 {
     }
 }
 
-/// RegExpExec(R, S): call `R.exec` if it is callable (validating the result is an Object or null),
-/// otherwise fall back to the built-in `RegExp.prototype.exec` (which requires a real RegExp).
-fn regexp_exec_abstract(i: &mut Interp, r: &Value, s: crate::lstr::LStr) -> Result<Value, Value> {
-    let exec = ab(i.get_member(r, "exec"))?;
-    if exec.is_callable() {
-        let res = ab(i.call(exec, r.clone(), &[Value::Str(s)]))?;
-        if !matches!(res, Value::Obj(_) | Value::Null) {
-            return Err(i.make_error(
-                "TypeError",
-                "RegExp exec method returned something other than an Object or null",
-            ));
-        }
-        return Ok(res);
-    }
-    if map_ptr(r).map(|p| i.regexps.contains_key(&p)) != Some(true) {
-        return Err(i.make_error("TypeError", "exec called on a non-RegExp object"));
-    }
-    regexp_exec(i, r.clone(), &[Value::Str(s)])
-}
-
-/// Coerce `v` to a RegExp object (returning it unchanged if already one).
-/// All non-overlapping matches of `re` in `text`, each as capture spans (element indices).
-fn regex_find_all(
-    re: &crate::regex::Regex,
-    text: &crate::regex::ReText,
-) -> Result<Vec<Vec<Option<(usize, usize)>>>, crate::regex::BacktrackLimit> {
-    let mut out = Vec::new();
-    let mut pos = 0;
-    while pos <= text.len() {
-        match re.exec_text_shared(text, pos)? {
-            None => break,
-            Some(caps) => {
-                let (a, b) = caps[0].unwrap();
-                pos = if b > a { b } else { b + 1 };
-                out.push(caps.as_ref().to_vec());
-                if out.len() > MAX_ARRAY_OP_LEN {
-                    break;
-                }
-            }
-        }
-    }
-    Ok(out)
-}
-
 /// ToLength of a value (clamped to a non-negative integer).
 fn to_length_val(i: &mut Interp, v: &Value) -> Result<u64, Value> {
     Ok(crate::interpreter::length_of_number(ab(i.to_number(v))?))
-}
-
-/// `RegExp.prototype.exec`: returns the match array (with `index`/`input`) or `null`, advancing
-/// `lastIndex` for global/sticky regexes.
-pub(crate) fn regexp_exec(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
-    let ptr = map_ptr(&this).ok_or_else(|| i.make_error("TypeError", "exec on non-RegExp"))?;
-    if !i.regexps.contains_key(&ptr) {
-        return Err(i.make_error("TypeError", "exec on non-RegExp"));
-    }
-    let input = ab(i.to_string(&arg(args, 0)))?;
-    // lastIndex is read (and length-coerced) unconditionally; it only *steers* the match when
-    // the regexp is global or sticky. Its valueOf can recompile the regexp (`compile()`), so the
-    // matcher slot is only sampled afterwards. Reading an own non-accessor `lastIndex` (its
-    // invariable shape — it is non-configurable) skips the [[Get]] machinery.
-    let li = {
-        let own = match &this {
-            Value::Obj(o) => {
-                let b = o.borrow();
-                b.props
-                    .get("lastIndex")
-                    .filter(|p| !p.accessor())
-                    .map(|p| p.value())
-            }
-            _ => None,
-        };
-        match own {
-            Some(v) => v,
-            None => ab(i.get_member(&this, "lastIndex"))?,
-        }
-    };
-    let read_units = to_length_val(i, &li)?;
-    let re = i
-        .regexps
-        .get(&ptr)
-        .cloned()
-        .ok_or_else(|| i.make_error("TypeError", "exec on non-RegExp"))?;
-    // Elements are code units (non-unicode) or code points (u/v); JS-visible indices are units.
-    let text = i.re_text(re.unicode, &input);
-    let use_last = re.global || re.sticky;
-    let last_units = if use_last { read_units } else { 0 };
-    if last_units > text.unit_index(text.len()) as u64 {
-        if use_last {
-            set_throw(i, &this, "lastIndex", Value::Num(0.0))?;
-        }
-        return Ok(Value::Null);
-    }
-    let last = text.elem_at_unit(last_units as usize);
-    let found = re
-        .exec_text_discard_shared(&text, last)
-        .map_err(|e| regexp::backtrack_error(i, e))?;
-    match found {
-        None => {
-            if use_last {
-                set_throw(i, &this, "lastIndex", Value::Num(0.0))?;
-            }
-            Ok(Value::Null)
-        }
-        Some(caps) => {
-            let (start, end) = caps[0].unwrap();
-            if use_last {
-                set_throw(
-                    i,
-                    &this,
-                    "lastIndex",
-                    Value::Num(text.unit_index(end) as f64),
-                )?;
-            }
-            update_regexp_legacy_statics(i, &re, &caps, &text, &input);
-            // `groups`: a null-prototype object of named captures, or undefined if there are none.
-            let groups = if re.names.is_empty() {
-                Value::Undefined
-            } else {
-                let g = i.new_object();
-                g.borrow_mut().set_proto(None);
-                // One property per name, in first-occurrence order; for duplicate names the value
-                // comes from whichever same-named group actually matched (else undefined).
-                let mut seen: Vec<&str> = Vec::new();
-                for (name, _) in &re.names {
-                    if seen.contains(&name.as_str()) {
-                        continue;
-                    }
-                    seen.push(name.as_str());
-                    let v = re
-                        .names
-                        .iter()
-                        .filter(|(n, _)| n == name)
-                        .find_map(|(_, idx)| caps.get(*idx).copied().flatten())
-                        .map(|(a, b)| Value::Str(text.slice_str(a, b)))
-                        .unwrap_or(Value::Undefined);
-                    set_data(&g, name, v);
-                }
-                Value::Obj(g)
-            };
-            // `indices` (the `d` flag): [start, end] pairs per capture (undefined if unmatched),
-            // plus a null-prototype `groups` of the same for named captures.
-            let indices = if re.flags.contains('d') {
-                let pair = |i: &mut Interp, span: Option<(usize, usize)>| match span {
-                    Some((a, b)) => i.make_array(vec![
-                        Value::Num(text.unit_index(a) as f64),
-                        Value::Num(text.unit_index(b) as f64),
-                    ]),
-                    None => Value::Undefined,
-                };
-                let mut idx_items = Vec::with_capacity(re.ngroups + 1);
-                for g in 0..=re.ngroups {
-                    let span = caps.get(g).copied().flatten();
-                    idx_items.push(pair(i, span));
-                }
-                let arr = i.make_array(idx_items);
-                let igroups = if re.names.is_empty() {
-                    Value::Undefined
-                } else {
-                    let g = i.new_object();
-                    g.borrow_mut().set_proto(None);
-                    let mut seen: Vec<String> = Vec::new();
-                    for (name, _) in &re.names {
-                        if seen.iter().any(|s| s == name) {
-                            continue;
-                        }
-                        seen.push(name.clone());
-                        let span = re
-                            .names
-                            .iter()
-                            .filter(|(n, _)| n == name)
-                            .find_map(|(_, idx)| caps.get(*idx).copied().flatten());
-                        let v = pair(i, span);
-                        set_data(&g, name, v);
-                    }
-                    Value::Obj(g)
-                };
-                if let Value::Obj(o) = &arr {
-                    set_data(o, "groups", igroups);
-                }
-                Some(arr)
-            } else {
-                None
-            };
-            // The match array is built in its final {length, index, input, groups} shape.
-            let items = (0..re.ngroups + 1).map(|g| match caps[g] {
-                Some((a, b)) => Value::Str(text.slice_str(a, b)),
-                None => Value::Undefined,
-            });
-            let index = Value::Num(text.unit_index(start) as f64);
-            let result = i.make_exec_result(items, index, Value::Str(input), groups);
-            if let (Value::Obj(o), Some(ind)) = (&result, indices) {
-                set_data(o, "indices", ind);
-            }
-            Ok(result)
-        }
-    }
-}
-
-/// Allocation-free `RegExp.prototype.exec` for a call whose result is immediately discarded.
-/// Returns `None` unless every potentially observable coercion/property operation is proven to be
-/// the ordinary built-in shape, in which case all matcher side effects (lastIndex and the legacy
-/// RegExp statics) are preserved.
-pub(crate) fn regexp_exec_discard_fast(
-    i: &mut Interp,
-    this: &Value,
-    input: &crate::lstr::LStr,
-) -> Option<Result<bool, Value>> {
-    let Value::Obj(obj) = this else {
-        return None;
-    };
-    let ptr = Gc::as_ptr(obj) as usize;
-    let re = i.regexps.get(&ptr)?.clone();
-    {
-        let b = obj.borrow();
-        if !matches!(b.exotic, Exotic::None) {
-            return None;
-        }
-        let p = b.props.get("lastIndex")?;
-        if p.accessor() || !p.writable() {
-            return None;
-        }
-        match p.value() {
-            Value::Num(n) if n.is_finite() && n >= 0.0 && n.fract() == 0.0 => {}
-            _ => return None,
-        }
-    }
-    Some(regexp_exec_discard_direct(i, obj, &re, input))
-}
-
-/// Committed half of [`regexp_exec_discard_fast`] for a caller that has already proven the
-/// direct ordinary RegExp object and pinned its matcher. No JavaScript runs during this routine,
-/// so a structural loop helper can validate those guards once and reuse them for every subject.
-pub(crate) fn regexp_exec_discard_direct(
-    i: &mut Interp,
-    obj: &Gc,
-    re: &Rc<crate::regex::Regex>,
-    input: &crate::lstr::LStr,
-) -> Result<bool, Value> {
-    let use_last = re.global || re.sticky;
-    let read_units = if use_last {
-        let b = obj.borrow();
-        match b
-            .props
-            .get("lastIndex")
-            .expect("direct regexp lastIndex")
-            .value()
-        {
-            Value::Num(n) => n as u64,
-            _ => unreachable!("direct regexp lastIndex guard"),
-        }
-    } else {
-        0
-    };
-    let text = i.re_text(re.unicode, input);
-    let last_units = if use_last { read_units } else { 0 };
-    let set_last = |n: usize| {
-        let mut b = obj.borrow_mut();
-        let mut p = b.props.get_mut("lastIndex").expect("guarded lastIndex");
-        p.set_value(Value::Num(n as f64));
-    };
-    if last_units > text.unit_index(text.len()) as u64 {
-        if use_last {
-            set_last(0);
-        }
-        return Ok(false);
-    }
-    let last = text.elem_at_unit(last_units as usize);
-    let found = re
-        .find_text_shared(&text, last)
-        .map_err(|e| regexp::backtrack_error(i, e))?;
-    match found {
-        None => {
-            if use_last {
-                set_last(0);
-            }
-            Ok(false)
-        }
-        Some(whole @ (_, end)) => {
-            if use_last {
-                set_last(text.unit_index(end));
-            }
-            update_regexp_legacy_statics_lazy(i, re, whole, last, &text, input);
-            Ok(true)
-        }
-    }
-}
-
-/// Refresh the %RegExp% constructor's legacy static state after a successful RegExpBuiltinExec.
-/// Record a successful match for the legacy `RegExp.$1`-style statics — deferred: the 14 strings
-/// (including full left/right-context copies of the subject) only materialize when one of the
-/// accessors actually reads them (`flush_regexp_legacy`). A pending match for a *different*
-/// realm's constructor flushes first so its statics aren't lost.
-fn update_regexp_legacy_statics(
-    i: &mut Interp,
-    re: &crate::regex::Regex,
-    caps: &[Option<(usize, usize)>],
-    text: &Rc<crate::regex::ReText>,
-    input: &crate::lstr::LStr,
-) {
-    let ctor = match i.extra_protos.get("%RegExpCtor%") {
-        Some(c) => c.clone(),
-        None => return,
-    };
-    if let Some(prev) = &i.regexp_last {
-        if !Gc::ptr_eq(&prev.ctor, &ctor) {
-            flush_regexp_legacy(i);
-        }
-    }
-    if let Some(previous) = i
-        .regexp_last
-        .as_mut()
-        .filter(|previous| Gc::ptr_eq(&previous.ctor, &ctor))
-    {
-        previous.input = input.clone();
-        previous.text = text.clone();
-        previous.caps.clear();
-        previous.caps.extend_from_slice(caps);
-        previous.ngroups = re.ngroups;
-        previous.lazy_captures = None;
-        return;
-    }
-    i.regexp_last = Some(crate::interpreter::RegexpLastMatch {
-        ctor,
-        input: input.clone(),
-        text: text.clone(),
-        caps: caps.to_vec(),
-        ngroups: re.ngroups,
-        lazy_captures: None,
-    });
-}
-
-fn update_regexp_legacy_statics_lazy(
-    i: &mut Interp,
-    re: &Rc<crate::regex::Regex>,
-    whole: (usize, usize),
-    search_start: usize,
-    text: &Rc<crate::regex::ReText>,
-    input: &crate::lstr::LStr,
-) {
-    let ctor = match i.extra_protos.get("%RegExpCtor%") {
-        Some(c) => c.clone(),
-        None => return,
-    };
-    if let Some(prev) = &i.regexp_last {
-        if !Gc::ptr_eq(&prev.ctor, &ctor) {
-            flush_regexp_legacy(i);
-        }
-    }
-    if let Some(previous) = i
-        .regexp_last
-        .as_mut()
-        .filter(|previous| Gc::ptr_eq(&previous.ctor, &ctor))
-    {
-        previous.input = input.clone();
-        previous.text = text.clone();
-        previous.caps.clear();
-        previous.caps.push(Some(whole));
-        previous.ngroups = re.ngroups;
-        previous.lazy_captures = Some((re.clone(), search_start));
-        return;
-    }
-    i.regexp_last = Some(crate::interpreter::RegexpLastMatch {
-        ctor,
-        input: input.clone(),
-        text: text.clone(),
-        caps: vec![Some(whole)],
-        ngroups: re.ngroups,
-        lazy_captures: Some((re.clone(), search_start)),
-    });
-}
-
-/// Materialize the pending legacy-statics match (if any) into its constructor's hidden props.
-/// Called by the `RegExp.$1`/`lastMatch`/… accessors before they read.
-pub(super) fn flush_regexp_legacy(i: &mut Interp) {
-    let Some(mut m) = i.regexp_last.take() else {
-        return;
-    };
-    if let Some((re, start)) = m.lazy_captures.take() {
-        // Same program and subject as the successful search, so it cannot exceed the budget.
-        if let Ok(Some(captures)) = re.exec_text_shared(&m.text, start) {
-            m.caps.clear();
-            m.caps.extend_from_slice(&captures);
-        }
-    }
-    let (caps, text, ctor) = (&m.caps, &m.text, &m.ctor);
-    let put = |k: &'static str, v: String| {
-        ctor.borrow_mut()
-            .props
-            .insert(k, Property::data(Value::from_string(v), true, false, false));
-    };
-    let (start, end) = caps[0].unwrap();
-    put("__legacy_input", m.input.to_string());
-    put("__legacy_lastMatch", text.slice(start, end));
-    put("__legacy_leftContext", text.slice(0, start));
-    put("__legacy_rightContext", text.slice(end, text.len()));
-    let cap_str = |k: usize| {
-        caps.get(k)
-            .copied()
-            .flatten()
-            .map(|(a, b)| text.slice(a, b))
-            .unwrap_or_default()
-    };
-    put(
-        "__legacy_lastParen",
-        if m.ngroups >= 1 {
-            cap_str(m.ngroups)
-        } else {
-            String::new()
-        },
-    );
-    const DOLLARS: [&str; 9] = [
-        "__legacy_$1",
-        "__legacy_$2",
-        "__legacy_$3",
-        "__legacy_$4",
-        "__legacy_$5",
-        "__legacy_$6",
-        "__legacy_$7",
-        "__legacy_$8",
-        "__legacy_$9",
-    ];
-    for (k, slot) in DOLLARS.iter().enumerate() {
-        put(slot, cap_str(k + 1));
-    }
 }
 
 /// ToIndex: a non-negative integer in [0, 2^53-1]; anything else is a RangeError.
@@ -2798,7 +2380,7 @@ fn is_constructor_value(v: &Value) -> bool {
     matches!(v, Value::Obj(o) if {
         let b = o.borrow();
         match &b.call {
-            Callable::None | Callable::SplitView(_) | Callable::View(_) | Callable::Entries(_) | Callable::Cursor(_) | Callable::Slot(_) => false,
+            Callable::None | Callable::SplitView(_) | Callable::View(_) | Callable::Entries(_) | Callable::Cursor(_) | Callable::Slot(_) | Callable::Pattern(_) => false,
             // A user function's constructability is determined by its shape: arrows, methods,
             // generators and async functions are never constructors (a generator still has a
             // `prototype` property, so the fallback below would misclassify it).
@@ -2859,6 +2441,12 @@ pub(crate) fn well_known_key(it: &Interp, name: &str) -> Option<Rc<str>> {
 
 fn map_ptr(this: &Value) -> Option<usize> {
     this.as_obj().map(|o| Gc::as_ptr(o) as usize)
+}
+
+/// The compiled pattern of the RegExp `v`.
+#[inline(always)]
+fn pattern_of(v: &Value) -> Option<Rc<crate::regex::Regex>> {
+    v.as_obj()?.borrow().pattern().cloned()
 }
 
 /// ArraySpeciesCreate(originalArray, length): build the result array for a method like map/filter,
@@ -2966,7 +2554,7 @@ pub(crate) fn set_to_string_tag(i: &Interp, obj: &Gc, tag: &str) {
 
 /// The Object.prototype.toString builtin tag for `this` (the `[object <tag>]` body without an
 /// overriding `@@toStringTag`).
-fn builtin_tag(i: &Interp, this: &Value) -> &'static str {
+fn builtin_tag(this: &Value) -> &'static str {
     match this {
         Value::Num(_) => "Number",
         Value::Str(_) => "String",
@@ -2989,7 +2577,7 @@ fn builtin_tag(i: &Interp, this: &Value) -> &'static str {
                 "String"
             } else if matches!(b.exotic, Exotic::Date) {
                 "Date"
-            } else if i.regexps.contains_key(&(Gc::as_ptr(o) as usize)) {
+            } else if b.pattern().is_some() {
                 "RegExp"
             } else {
                 "Object"
@@ -3603,7 +3191,7 @@ fn install_object(it: &mut Interp) {
         let builtin = if json_is_array(i, &this)? {
             "Array"
         } else {
-            builtin_tag(i, &this)
+            builtin_tag(&this)
         };
         let tag = match to_string_tag_key(i) {
             Some(key) => match ab(i.get_member(&this, &key))? {
@@ -5021,7 +4609,7 @@ fn array_to_string(i: &mut Interp, this: Value, _: &[Value]) -> Result<Value, Va
         let builtin = if json_is_array(i, &ov)? {
             "Array"
         } else {
-            builtin_tag(i, &ov)
+            builtin_tag(&ov)
         };
         let tag = match to_string_tag_key(i) {
             Some(key) => match ab(i.get_member(&ov, &key))? {
@@ -6223,7 +5811,7 @@ fn dispose_settle_reject(i: &mut Interp, _t: Value, args: &[Value]) -> Result<Va
 fn create_regexp_string_iterator(
     i: &Interp,
     matcher: Value,
-    s: Rc<str>,
+    s: crate::lstr::LStr,
     global: bool,
     unicode: bool,
 ) -> Value {
@@ -6233,7 +5821,7 @@ fn create_regexp_string_iterator(
             .cloned(),
     );
     set_internal(&obj, "__rsi_regexp", matcher);
-    set_internal(&obj, "__rsi_string", Value::Str(s.into()));
+    set_internal(&obj, "__rsi_string", Value::Str(s));
     set_internal(&obj, "__rsi_global", Value::Bool(global));
     set_internal(&obj, "__rsi_unicode", Value::Bool(unicode));
     set_internal(&obj, "__rsi_done", Value::Bool(false));
@@ -6267,7 +5855,7 @@ fn regexp_string_iterator_next(i: &mut Interp, this: Value, _a: &[Value]) -> Res
         o.borrow().props.get("__rsi_unicode").map(|p| p.value()),
         Some(Value::Bool(true))
     );
-    let m = regexp_exec_abstract(i, &r, s.clone())?;
+    let m = regexp::exec_on(i, &r, &s)?;
     if matches!(m, Value::Null) {
         set_internal(&o, "__rsi_done", Value::Bool(true));
         return Ok(i.iter_result_obj(Value::Undefined, true));
@@ -8391,7 +7979,7 @@ fn arg_is_regexp(i: &mut Interp, v: &Value) -> Result<bool, Value> {
                 return Ok(i.to_boolean(&m));
             }
         }
-        return Ok(i.regexps.contains_key(&(Gc::as_ptr(o) as usize)));
+        return Ok(o.borrow().pattern().is_some());
     }
     Ok(false)
 }
@@ -8421,197 +8009,6 @@ fn create_html(
         p.push_str(&format!(" {attr}=\"{}\"", v.replace('"', "&quot;")));
     }
     Ok(Value::from_string(format!("{p}>{s}</{tag}>")))
-}
-
-pub(crate) fn nf_string_replace(
-    i: &mut Interp,
-    this: Value,
-    args: &[Value],
-) -> Result<Value, Value> {
-    if matches!(this, Value::Undefined | Value::Null) {
-        return Err(i.make_error(
-            "TypeError",
-            "String.prototype.replace called on null or undefined",
-        ));
-    }
-    // An object search value with a @@replace method handles the operation.
-    let search = arg(args, 0);
-    if matches!(search, Value::Obj(_)) {
-        if let Some(key) = well_known_key(i, "replace") {
-            let replacer = ab(i.get_member(&search, &key))?;
-            if !matches!(replacer, Value::Undefined | Value::Null) {
-                if !replacer.is_callable() {
-                    return Err(i.make_error("TypeError", "@@replace is not callable"));
-                }
-                return ab(i.call(replacer, search.clone(), &[this.clone(), arg(args, 1)]));
-            }
-        }
-    }
-    let subject = this_string(i, &this)?;
-    let s: &str = &subject;
-    let pat = ab(i.to_string(&arg(args, 0)))?;
-    let repl = prep_repl(i, &arg(args, 1))?;
-    match s.find(pat.as_ref()) {
-        None => Ok(Value::Str(subject.clone())),
-        Some(pos) => {
-            let matched = &s[pos..pos + pat.len()];
-            let rep = string_replacement(i, &repl, matched, s, pos)?;
-            let mut out = String::with_capacity(s.len() - pat.len() + rep.len());
-            out.push_str(&s[..pos]);
-            out.push_str(&rep);
-            out.push_str(&s[pos + pat.len()..]);
-            if out.is_ascii() {
-                return Ok(Value::from_string(out));
-            }
-            Ok(Value::from_string(
-                crate::jstr::canonicalize(&out).unwrap_or(out),
-            ))
-        }
-    }
-}
-
-pub(crate) fn nf_string_match(i: &mut Interp, this: Value, a: &[Value]) -> Result<Value, Value> {
-    // RequireObjectCoercible(this), then dispatch to an Object regexp's @@match.
-    if matches!(this, Value::Undefined | Value::Null) {
-        return Err(i.make_error(
-            "TypeError",
-            "String.prototype.match called on null or undefined",
-        ));
-    }
-    let regexp = arg(a, 0);
-    if matches!(regexp, Value::Obj(_)) {
-        // A pristine RegExp's @@match lookup is unobservable: call the intrinsic directly.
-        if let Some(r) = regexp::string_match_pristine(i, &this, &regexp) {
-            return r;
-        }
-        if let Some(key) = well_known_key(i, "match") {
-            let matcher = ab(i.get_member(&regexp, &key))?;
-            if !matches!(matcher, Value::Undefined | Value::Null) {
-                if !matcher.is_callable() {
-                    return Err(i.make_error("TypeError", "@@match is not callable"));
-                }
-                return ab(i.call(matcher, regexp.clone(), std::slice::from_ref(&this)));
-            }
-        }
-    }
-    // Otherwise build a RegExp from the argument and invoke its @@match.
-    let s = this_string(i, &this)?;
-    let pattern = if matches!(regexp, Value::Undefined) {
-        String::new()
-    } else {
-        ab(i.to_string(&regexp))?.to_string()
-    };
-    let rx = ab(i.make_regexp(&pattern, ""))?;
-    let key = well_known_key(i, "match").unwrap();
-    let matcher = ab(i.get_member(&rx, &key))?;
-    ab(i.call(matcher, rx, &[Value::Str(s)]))
-}
-
-pub(crate) fn nf_string_split(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
-    // RequireObjectCoercible(this), then dispatch to an Object separator's @@split.
-    if matches!(this, Value::Undefined | Value::Null) {
-        return Err(i.make_error(
-            "TypeError",
-            "String.prototype.split called on null or undefined",
-        ));
-    }
-    let separator = arg(args, 0);
-    if matches!(separator, Value::Obj(_)) {
-        if let Some(key) = well_known_key(i, "split") {
-            let splitter = ab(i.get_member(&separator, &key))?;
-            if !matches!(splitter, Value::Undefined | Value::Null) {
-                if !splitter.is_callable() {
-                    return Err(i.make_error("TypeError", "@@split is not callable"));
-                }
-                return ab(i.call(splitter, separator.clone(), &[this.clone(), arg(args, 1)]));
-            }
-        }
-    }
-    // No bound of its own: a string holds at most `MAX_STR_LEN` units, so the result has at
-    // most that many pieces plus one, below `MAX_ARRAY_OP_LEN`.
-    let s = this_string(i, &this)?;
-    // `limit` (ToUint32) caps the number of pieces; 0 → empty result — but ToString of the
-    // separator is observable BEFORE the zero-limit shortcut.
-    let limit = match arg(args, 1) {
-        Value::Undefined => u32::MAX as usize,
-        v => {
-            let n = ab(i.to_number(&v))?;
-            crate::eval::to_int32(n) as u32 as usize
-        }
-    };
-    let is_live_regexp =
-        matches!(&arg(args, 0), Value::Obj(o) if i.regexps.contains_key(&(Gc::as_ptr(o) as usize)));
-    let sep_str: Option<Rc<str>> = match &arg(args, 0) {
-        Value::Undefined => None,
-        _ if is_live_regexp => None,
-        v => Some(ab(i.to_string(v))?.into()),
-    };
-    if limit == 0 {
-        return Ok(i.make_array(Vec::new()));
-    }
-    // Regex separator: split on each match (group captures are inserted between pieces).
-    if let Value::Obj(o) = &arg(args, 0) {
-        if i.regexps.contains_key(&(Gc::as_ptr(o) as usize)) {
-            let re = i.regexps[&(Gc::as_ptr(o) as usize)].clone();
-            let text = i.re_text(re.unicode, &s);
-            let mut parts = Vec::new();
-            let mut last = 0;
-            let found = regex_find_all(&re, &text).map_err(|e| regexp::backtrack_error(i, e))?;
-            'outer: for caps in found {
-                let (a, b) = caps[0].unwrap();
-                // Skip a zero-width match at the very start or end of the string.
-                if a == b && (b == 0 || a >= text.len()) {
-                    continue;
-                }
-                parts.push(Value::Str(text.slice_str(last, a)));
-                if parts.len() >= limit {
-                    break;
-                }
-                for g in 1..=re.ngroups {
-                    parts.push(match caps[g] {
-                        Some((x, y)) => Value::Str(text.slice_str(x, y)),
-                        None => Value::Undefined,
-                    });
-                    if parts.len() >= limit {
-                        break 'outer;
-                    }
-                }
-                last = b;
-            }
-            if parts.len() < limit {
-                parts.push(Value::Str(text.slice_str(last, text.len())));
-            }
-            parts.truncate(limit);
-            return Ok(i.make_array(parts));
-        }
-    }
-    match sep_str {
-        None => Ok(i.make_array(vec![Value::Str(s)])),
-        Some(sep) => {
-            // Splitting on "" yields one piece per UTF-16 code unit (a surrogate pair
-            // becomes its two lone halves).
-            // A large split on a plain separator comes back as a lazy view over `s` (see
-            // `crate::split_view`): same pieces, one u32 each until read.
-            if !sep.is_empty() {
-                if let Some(view) = crate::split_view::split_offsets(&s, &sep, limit) {
-                    return Ok(crate::split_view::make_view(&i.array_proto, view));
-                }
-            }
-            let mut parts: Vec<Value> = if sep.is_empty() {
-                crate::jstr::units(&s)
-                    .into_iter()
-                    .map(|u| Value::Str(crate::jstr::unit_lstr(u)))
-                    .collect()
-            } else {
-                s.split(sep.as_ref())
-                    .take(limit)
-                    .map(|p| Value::Str(s.sub(p)))
-                    .collect()
-            };
-            parts.truncate(limit);
-            Ok(i.make_array(parts))
-        }
-    }
 }
 
 fn install_string(it: &mut Interp) {
@@ -8739,87 +8136,8 @@ fn install_string(it: &mut Interp) {
     it.def_method(&sp, "padStart", 1, nf_str_pad_start);
     it.def_method(&sp, "padEnd", 1, nf_str_pad_end);
     it.def_method(&sp, "match", 1, nf_string_match);
-    it.def_method(&sp, "search", 1, |i, this, a| {
-        // RequireObjectCoercible(this), then dispatch to an Object regexp's @@search.
-        if matches!(this, Value::Undefined | Value::Null) {
-            return Err(i.make_error(
-                "TypeError",
-                "String.prototype.search called on null or undefined",
-            ));
-        }
-        let regexp = arg(a, 0);
-        if matches!(regexp, Value::Obj(_)) {
-            if let Some(key) = well_known_key(i, "search") {
-                let searcher = ab(i.get_member(&regexp, &key))?;
-                if !matches!(searcher, Value::Undefined | Value::Null) {
-                    if !searcher.is_callable() {
-                        return Err(i.make_error("TypeError", "@@search is not callable"));
-                    }
-                    return ab(i.call(searcher, regexp.clone(), std::slice::from_ref(&this)));
-                }
-            }
-        }
-        // Otherwise build a RegExp from the argument and invoke its @@search.
-        let s = this_string(i, &this)?;
-        let pattern = if matches!(regexp, Value::Undefined) {
-            String::new()
-        } else {
-            ab(i.to_string(&regexp))?.to_string()
-        };
-        let rx = ab(i.make_regexp(&pattern, ""))?;
-        let key = well_known_key(i, "search").unwrap();
-        let searcher = ab(i.get_member(&rx, &key))?;
-        ab(i.call(searcher, rx, &[Value::Str(s)]))
-    });
-    it.def_method(&sp, "matchAll", 1, |i, this, a| {
-        // RequireObjectCoercible(this).
-        if matches!(this, Value::Undefined | Value::Null) {
-            return Err(i.make_error(
-                "TypeError",
-                "String.prototype.matchAll called on null or undefined",
-            ));
-        }
-        let regexp = arg(a, 0);
-        if !matches!(regexp, Value::Undefined | Value::Null) {
-            // A RegExp argument must be global; then dispatch to its @@matchAll if present.
-            if arg_is_regexp(i, &regexp)? {
-                let flags = ab(i.get_member(&regexp, "flags"))?;
-                if matches!(flags, Value::Undefined | Value::Null) {
-                    return Err(i.make_error("TypeError", "regexp.flags is null or undefined"));
-                }
-                let fs = ab(i.to_string(&flags))?;
-                if !fs.contains('g') {
-                    return Err(i.make_error(
-                        "TypeError",
-                        "String.prototype.matchAll called with a non-global RegExp",
-                    ));
-                }
-            }
-            // Only an Object's @@matchAll is consulted; a primitive goes to the string path.
-            if matches!(regexp, Value::Obj(_)) {
-                if let Some(key) = well_known_key(i, "matchAll") {
-                    let matcher = ab(i.get_member(&regexp, &key))?;
-                    if !matches!(matcher, Value::Undefined | Value::Null) {
-                        if !matcher.is_callable() {
-                            return Err(i.make_error("TypeError", "@@matchAll is not callable"));
-                        }
-                        return ab(i.call(matcher, regexp.clone(), std::slice::from_ref(&this)));
-                    }
-                }
-            }
-        }
-        // Otherwise build a global RegExp from the argument and invoke its @@matchAll.
-        let s = this_string(i, &this)?;
-        let pattern = if matches!(regexp, Value::Undefined) {
-            String::new()
-        } else {
-            ab(i.to_string(&regexp))?.to_string()
-        };
-        let rx = ab(i.make_regexp(&pattern, "g"))?;
-        let key = well_known_key(i, "matchAll").unwrap();
-        let matcher = ab(i.get_member(&rx, &key))?;
-        ab(i.call(matcher, rx, &[Value::Str(s)]))
-    });
+    it.def_method(&sp, "search", 1, nf_string_search);
+    it.def_method(&sp, "matchAll", 1, nf_string_match_all);
     it.def_method(&sp, "replace", 2, nf_string_replace);
     it.def_method(&sp, "replaceAll", 2, nf_str_replace_all);
 
@@ -8883,85 +8201,6 @@ fn nf_str_normalize(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value
     let cps = crate::jstr::code_points(&s);
     let out = crate::unicode_norm_impl::normalize(&cps, &form);
     Ok(Value::from_string(crate::jstr::from_code_points(&out)))
-}
-
-fn nf_str_replace_all(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
-    // RequireObjectCoercible(this) — but keep the raw receiver O for @@replace, which runs
-    // BEFORE ToString(this).
-    if matches!(this, Value::Undefined | Value::Null) {
-        return Err(i.make_error(
-            "TypeError",
-            "String.prototype.replaceAll called on null or undefined",
-        ));
-    }
-    let search = arg(args, 0);
-    // Only an *Object* searchValue is inspected for regexp-ness / @@replace; a primitive's
-    // Symbol.replace is never accessed.
-    if matches!(search, Value::Obj(_)) {
-        // A RegExp search value must be global: read `flags`, require it coercible, and check
-        // for "g" — a non-global (or missing-flags) regexp is a TypeError.
-        if arg_is_regexp(i, &search)? {
-            let flags = ab(i.get_member(&search, "flags"))?;
-            if matches!(flags, Value::Undefined | Value::Null) {
-                return Err(i.make_error("TypeError", "regexp flags is null or undefined"));
-            }
-            let flags_str = ab(i.to_string(&flags))?;
-            if !flags_str.contains('g') {
-                return Err(i.make_error(
-                    "TypeError",
-                    "replaceAll must be called with a global RegExp",
-                ));
-            }
-        }
-        // GetMethod(search, @@replace): if present, delegate with the raw receiver O.
-        if let Some(key) = well_known_key(i, "replace") {
-            let replacer = ab(i.get_member(&search, &key))?;
-            if !matches!(replacer, Value::Undefined | Value::Null) {
-                if !replacer.is_callable() {
-                    return Err(i.make_error("TypeError", "@@replace is not callable"));
-                }
-                return ab(i.call(replacer, search.clone(), &[this.clone(), arg(args, 1)]));
-            }
-        }
-    }
-    let s = this_string(i, &this)?.to_string();
-    let pat = ab(i.to_string(&arg(args, 0)))?;
-    // ToString(replaceValue) happens exactly once, before any matching.
-    let repl = prep_repl(i, &arg(args, 1))?;
-    if pat.is_empty() {
-        // An empty search matches at every position: insert the replacement between each char.
-        let mut out = String::new();
-        let mut byte = 0usize;
-        for (n, ch) in s.chars().enumerate() {
-            out.push_str(&string_replacement(i, &repl, "", &s, byte)?);
-            out.push(ch);
-            byte += ch.len_utf8();
-            if out.len() > MAX_STR_LEN {
-                return Err(i.make_error("RangeError", "Invalid string length"));
-            }
-            ab(i.poll_native(n))?;
-        }
-        out.push_str(&string_replacement(i, &repl, "", &s, byte)?);
-        return Ok(Value::from_string(out));
-    }
-    let mut out = String::new();
-    let mut rest = s.as_str();
-    let mut base = 0usize;
-    let mut n = 0usize;
-    while let Some(pos) = rest.find(pat.as_ref()) {
-        out.push_str(&rest[..pos]);
-        let rep = string_replacement(i, &repl, pat.as_ref(), &s, base + pos)?;
-        out.push_str(&rep);
-        if out.len() > MAX_STR_LEN {
-            return Err(i.make_error("RangeError", "Invalid string length"));
-        }
-        n += 1;
-        ab(i.poll_native(n))?;
-        rest = &rest[pos + pat.len()..];
-        base += pos + pat.len();
-    }
-    out.push_str(rest);
-    Ok(Value::from_string(out))
 }
 
 fn nf_str_pad_end(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -9352,90 +8591,6 @@ fn nf_string_value_of(i: &mut Interp, this: Value, _: &[Value]) -> Result<Value,
             None => Err(i.make_error("TypeError", "not a String object")),
         },
         _ => Err(i.make_error("TypeError", "not a String object")),
-    }
-}
-
-/// A prepared replacement: the non-callable form is ToString'd exactly once, up front.
-enum Repl {
-    Fn(Value),
-    Text(Rc<str>),
-}
-
-fn prep_repl(i: &mut Interp, v: &Value) -> Result<Repl, Value> {
-    if v.is_callable() {
-        Ok(Repl::Fn(v.clone()))
-    } else {
-        Ok(Repl::Text(ab(i.to_string(v))?.into()))
-    }
-}
-
-fn string_replacement(
-    i: &mut Interp,
-    repl: &Repl,
-    matched: &str,
-    whole: &str,
-    pos: usize,
-) -> Result<String, Value> {
-    if let Repl::Fn(f) = repl {
-        // The callback's position argument counts UTF-16 code units, not bytes.
-        let unit_pos = crate::jstr::unit_len(&whole[..pos.min(whole.len())]);
-        let r = ab(i.call(
-            f.clone(),
-            Value::Undefined,
-            &[
-                Value::from_string(matched.to_string()),
-                Value::Num(unit_pos as f64),
-                Value::from_string(whole.to_string()),
-            ],
-        ))?;
-        return Ok(ab(i.to_string(&r))?.to_string());
-    }
-    {
-        let template = match repl {
-            Repl::Text(t) => t.clone(),
-            Repl::Fn(_) => unreachable!(),
-        };
-        if !template.contains('$') {
-            return Ok(template.to_string());
-        }
-        // GetSubstitution for a string match: $$ → $, $& → match, $` → preceding, $' → following.
-        // (No captures, so $n and $<name> stay literal.) Growth past the engine's string
-        // ceiling dies as a RangeError, not an OOM.
-        let before = &whole[..pos.min(whole.len())];
-        let after = whole.get(pos + matched.len()..).unwrap_or("");
-        let tchars: Vec<char> = template.chars().collect();
-        let mut out = String::new();
-        let mut k = 0;
-        while k < tchars.len() {
-            if tchars[k] == '$' && k + 1 < tchars.len() {
-                match tchars[k + 1] {
-                    '$' => {
-                        out.push('$');
-                        k += 2;
-                        continue;
-                    }
-                    '&' => {
-                        out.push_str(matched);
-                        k += 2;
-                        continue;
-                    }
-                    '`' => {
-                        out.push_str(before);
-                        k += 2;
-                        continue;
-                    }
-                    '\'' => {
-                        out.push_str(after);
-                        k += 2;
-                        continue;
-                    }
-                    _ => {}
-                }
-            }
-            out.push(tchars[k]);
-            k += 1;
-        }
-        Ok(out)
     }
 }
 

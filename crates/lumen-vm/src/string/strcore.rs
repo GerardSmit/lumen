@@ -305,6 +305,22 @@ impl StrCore {
         }
     }
 
+    /// An empty string with room for `bytes` bytes (see [`StrCore::append_in_place`]).
+    #[cfg(feature = "hosted")]
+    pub fn with_room(bytes: usize) -> StrCore {
+        StrCore::alloc(b"", u32::try_from(bytes).expect("string too large"))
+    }
+
+    /// Itself, or a copy of its content if it has room for far more than that.
+    #[cfg(feature = "hosted")]
+    pub fn fitted(self) -> StrCore {
+        let (len, cap) = (self.hdr().len.get(), self.hdr().cap.get() & CAP_MASK);
+        if cap.saturating_sub(len) <= len / 4 + 16 {
+            return self;
+        }
+        StrCore::from_bytes(self.as_bytes())
+    }
+
     /// An exactly sized copy of `bytes`.
     #[inline]
     #[cfg(feature = "hosted")]

@@ -501,12 +501,12 @@ impl Value {
 pub(crate) const CALLABLE_USER: u8 = 3;
 
 /// The variants of [`Callable`] that cannot be called, as bits.
-const NOT_CALLABLE: u32 = 1 | 1 << 11 | 0x7f << 13;
+const NOT_CALLABLE: u32 = 1 | 1 << 11 | 0xff << 13;
 
 /// The kinds of objects, by the first byte of their [`Callable`].
 #[cfg_attr(not(feature = "jit"), allow(dead_code))]
-pub(crate) const OBJECT_KINDS: [u8; 20] = {
-    let (mut kinds, mut tag) = ([lumen_vm::kind::ON_FUNCTION; 20], 0);
+pub(crate) const OBJECT_KINDS: [u8; 21] = {
+    let (mut kinds, mut tag) = ([lumen_vm::kind::ON_FUNCTION; 21], 0);
     while tag < kinds.len() {
         if NOT_CALLABLE >> tag & 1 != 0 {
             kinds[tag] = lumen_vm::kind::ON_OBJECT;
@@ -572,6 +572,8 @@ pub enum Callable {
     Cursor(Box<crate::builtins::collections::Cursor>),
     /// Not callable: the value of the internal slot of such an object as [`Exotic`] tells of.
     Slot(PackedValue) = 19,
+    /// Not callable: the compiled pattern of a RegExp.
+    Pattern(Rc<crate::regex::Regex>),
 }
 
 /// Cold payloads boxed out of [`Callable`], so every non-callable ordinary object does not pay
@@ -706,7 +708,7 @@ impl Callable {
     /// Whether an object with it is no function, and all that it is of can be copied.
     #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
     pub(crate) fn is_data(&self) -> bool {
-        matches!(self, Callable::None | Callable::View(_) | Callable::Entries(_) | Callable::Slot(_))
+        matches!(self, Callable::None | Callable::View(_) | Callable::Entries(_) | Callable::Slot(_) | Callable::Pattern(_))
     }
 
     /// Where a variant has the address or the word that it holds: behind its byte, as in a `repr(C)` struct.
@@ -1009,6 +1011,17 @@ impl Specimen {
         Self::of(make, heap::INLINE_OFF)
     }
 
+    /// The RegExps of `pattern` that `make` makes. Given is the word of their `lastIndex`.
+    #[cfg(feature = "compiler")]
+    pub(crate) fn of_pattern(pattern: &Rc<crate::regex::Regex>, make: impl Fn() -> Gc) -> Option<Specimen> {
+        const LAST: usize = heap::INLINE_OFF;
+        let mut like = Self::of(make, LAST + 2 * std::mem::size_of::<PackedValue>())?;
+        like.head[LAST / 8] = BoxWord::Given(0);
+        like.given = 1;
+        like.counts = vec![rc_word(pattern) + lumen_vm::bytecode::jit::rc_strong()?];
+        Some(like)
+    }
+
     /// Objects made at `site` ([`heap::Rooms`]) that have no property yet and slots for `room` of them.
     pub(crate) fn of_empty(proto: &Gc, site: u8, room: usize) -> Option<Specimen> {
         let make = || {
@@ -1058,6 +1071,12 @@ impl Object {
                     return false;
                 }
                 drop_word(std::ptr::read(word));
+            }
+            Callable::Pattern(re) => {
+                if !o.props.entries.take_inline_entries(drop_word) {
+                    return false;
+                }
+                std::ptr::drop_in_place(re);
             }
             Callable::User(user) if user.is_in_box() => {
                 #[cfg(feature = "compiler")]
@@ -1131,6 +1150,15 @@ impl Object {
     pub(crate) fn exotic_payload(&self) -> Option<Value> {
         match &self.call {
             Callable::Slot(v) => Some(v.unpack()),
+            _ => None,
+        }
+    }
+
+    /// The compiled pattern of a RegExp.
+    #[inline(always)]
+    pub(crate) fn pattern(&self) -> Option<&Rc<crate::regex::Regex>> {
+        match &self.call {
+            Callable::Pattern(re) => Some(re),
             _ => None,
         }
     }
@@ -1426,7 +1454,7 @@ impl Object {
             );
             p.write(ObjCell::new(Object {
                 proto: Proto(proto),
-                props: Props::array_inline_raw(shape, named, heap::ARRAY_CELLS, elems),
+                props: Props::array_inline_raw(shape, named, (1, heap::ARRAY_CELLS), elems),
                 call: Callable::None,
                 exotic: Exotic::Array,
                 extensible: true,
@@ -1530,29 +1558,48 @@ impl Object {
         )
     }
 
-    /// The `RegExp.prototype.exec` match array: packed captures plus the `index`, `input` and
-    /// `groups` data properties, built directly in its final shape.
-    pub(crate) fn new_exec_result(
-        proto: Option<Gc>,
-        values: impl ExactSizeIterator<Item = Value>,
-        index: Value,
-        input: Value,
-        groups: Value,
+    /// What `exec` of a RegExp gives: an array of the match and its groups, with `index`, `input` and `groups`.
+    #[inline]
+    pub(crate) fn new_exec_result(proto: Gc, values: impl ExactSizeIterator<Item = PackedValue>, more: [PackedValue; 3]) -> Gc {
+        Self::new_listed::<3, 8>(proto, props::exec_result_shape(), more, values)
+    }
+
+    /// An array of `values` whose shape is `shape`: with the `more` properties behind its `length`, plain ones.
+    /// All of it is in one box unless there are too many values.
+    #[inline]
+    fn new_listed<const MORE: usize, const CELLS: usize>(
+        proto: Gc,
+        shape: Rc<props::Shape>,
+        more: [PackedValue; MORE],
+        values: impl ExactSizeIterator<Item = PackedValue>,
     ) -> Gc {
-        let len = values.len();
-        let named = [
-            array_length(len),
-            Property::plain(index),
-            Property::plain(input),
-            Property::plain(groups),
-        ];
-        Self::new_array_parts(
-            proto,
-            Props::exec_result_shell(),
-            len,
-            named,
-            |d, slot, k| unsafe { d.adopt_in_box(slot, k, values) },
-        )
+        const { assert!(CELLS == 2 * (MORE + 1)) };
+        let (class, room) = heap::SlotClass::listed::<CELLS>(values.len());
+        // SAFETY: the class has so many cells, the sidecar behind them and room for so many elements.
+        with_gc_state(|state| unsafe {
+            let p = state.heap.alloc(class as usize);
+            let named = heap::inline_cells(p);
+            let entry = |k: usize, v: PackedValue, attributes: usize| {
+                named.add(k).write(v);
+                named.add(CELLS - 1 - k).cast::<Attributes>().write(Attributes(attributes));
+            };
+            entry(0, PackedValue::pack(Value::Num(values.len() as f64)), PROP_WRITABLE);
+            for (k, v) in more.into_iter().enumerate() {
+                entry(k + 1, v, PROP_PLAIN);
+            }
+            let elems = props::DenseStorage::write_packed_in_box(heap::dense_behind(p, CELLS), room, values);
+            p.write(ObjCell::new(Object {
+                proto: Proto(Some(proto)),
+                props: Props::array_inline_raw(shape, named, (1 + MORE, CELLS), elems),
+                call: Callable::None,
+                exotic: Exotic::Array,
+                extensible: true,
+                ic_plain: Cell::new(true),
+                is_constructor: false,
+                gc_internal: lumen_vm::heap::GcScratch::new(),
+            }));
+            Gc::from_raw(p)
+        })
     }
 
     /// An Array around a shell map (see [`Props::array_shell`]): its named entries (in shape

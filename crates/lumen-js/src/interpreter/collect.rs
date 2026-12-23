@@ -702,7 +702,6 @@ impl Interp {
         evict!(
             class_info,
             data_views,
-            regexps,
             proxies,
             temporal,
             generators,
@@ -841,6 +840,7 @@ impl Interp {
         #[cfg(feature = "embed")]
         crate::embed_convert::retain_host_identities(self);
         self.str_units.clear();
+        self.re_texts.forget_long();
         // The tables tell what is reachable: they hold nothing of dead objects from here on. (Another
         // interpreter of the thread may have taken note of the death.)
         loop {
@@ -950,7 +950,6 @@ impl Interp {
         shrink(&mut self.map_data);
         shrink(&mut self.proxies);
         shrink(&mut self.generators);
-        shrink(&mut self.regexps);
         shrink(&mut self.temporal);
         shrink(&mut self.shared_buffers);
         shrink(&mut self.mapped_arguments);
@@ -992,7 +991,7 @@ impl Interp {
             let keys: Vec<Rc<str>> = b.props.iter().take(5).map(|(k, _)| k).collect();
             let name = b.props.get("name").map(|pr| pr.value());
             let kind = match &b.call {
-                Callable::None | Callable::View(_) | Callable::Entries(_) | Callable::Cursor(_) | Callable::Slot(_) => "object",
+                Callable::None | Callable::View(_) | Callable::Entries(_) | Callable::Cursor(_) | Callable::Slot(_) | Callable::Pattern(_) => "object",
                 Callable::User(_) => "function",
                 _ => "native",
             };
@@ -1041,8 +1040,7 @@ mod tests {
         assert!(interp.run_program_parsed(&body).is_ok(), "script threw");
     }
 
-    /// Side-table names with an entry whose key is no live object. `regexps` is exempt: its
-    /// entries are tied to a weak handle and pruned lazily.
+    /// Side-table names with an entry whose key is no live object.
     fn stale_side_tables(interp: &Interp) -> Vec<&'static str> {
         let mut live = std::collections::HashSet::new();
         value::gc_for_each_live(|o| {

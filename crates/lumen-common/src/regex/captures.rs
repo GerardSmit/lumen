@@ -1,6 +1,7 @@
 //! Capture spans of a successful match.
 
-use alloc::{boxed::Box, vec::Vec};
+use super::runner::Places;
+use alloc::boxed::Box;
 
 const INLINE_CAPTURES: usize = 4;
 
@@ -25,49 +26,18 @@ impl Captures {
         self.last
     }
 
-    pub(super) fn from_slots(slots: &[Option<usize>], groups: usize) -> Self {
-        let last = slots.get(2 * (groups + 1)).copied().flatten();
-        Captures {
-            spans: Spans::from_slots(slots, groups),
-            last,
-        }
-    }
-
-    pub(super) fn one(span: (usize, usize)) -> Self {
-        let mut spans = [None; INLINE_CAPTURES];
-        spans[0] = Some(span);
-        Captures {
-            spans: Spans::Inline { len: 1, spans },
-            last: None,
-        }
-    }
-}
-
-impl Spans {
-    fn from_slots(slots: &[Option<usize>], groups: usize) -> Self {
-        let len = groups + 1;
-        if len <= INLINE_CAPTURES {
-            let mut inline = [None; INLINE_CAPTURES];
-            for (group, span) in inline[..len].iter_mut().enumerate() {
-                *span = match (slots[2 * group], slots[2 * group + 1]) {
-                    (Some(a), Some(b)) => Some((a.min(b), a.max(b))),
-                    _ => None,
-                };
+    pub(super) fn of(places: &Places) -> Self {
+        let len = places.groups() + 1;
+        let spans = if len <= INLINE_CAPTURES {
+            let mut spans = [None; INLINE_CAPTURES];
+            for (g, s) in spans[..len].iter_mut().enumerate() {
+                *s = places.get(g);
             }
-            Spans::Inline {
-                len: len as u8,
-                spans: inline,
-            }
+            Spans::Inline { len: len as u8, spans }
         } else {
-            let mut spans = Vec::with_capacity(len);
-            for group in 0..len {
-                spans.push(match (slots[2 * group], slots[2 * group + 1]) {
-                    (Some(a), Some(b)) => Some((a.min(b), a.max(b))),
-                    _ => None,
-                });
-            }
-            Spans::Heap(spans.into_boxed_slice())
-        }
+            Spans::Heap((0..len).map(|g| places.get(g)).collect())
+        };
+        Captures { spans, last: places.last_group() }
     }
 }
 

@@ -4,6 +4,7 @@ use super::charclass::{CharClass, Flavor, PreMap};
 use super::compile::compile_program;
 use super::fold::{fold_eq, CaseFold};
 use super::ir::Node;
+use crate::search::Needle;
 use alloc::{boxed::Box, rc::Rc, string::String, vec, vec::Vec};
 
 /// Which language's matching rules the program follows where they differ: line terminators,
@@ -199,9 +200,8 @@ pub struct Regex {
     /// Exact leading ASCII byte, when the first-set proof has only one case-sensitive literal.
     /// The byte input scans this eight bytes at a time before entering the backtracker.
     pub(super) first_byte: Option<u8>,
-    /// Capture-free, case-sensitive ASCII literal program. Searching it directly is equivalent
-    /// to executing `Save(0), Char*, Save(1), Match`, without paying the backtracking VM dispatch.
-    pub(super) literal_ascii: Option<Box<[u8]>>,
+    /// The text that is all of a pattern without groups: to find it is to match.
+    pub(super) literal: Option<Needle>,
     /// [`FirstFilter::Atoms`] baked into a byte-indexed table (elements < 256): the scan loop
     /// becomes one load per position.
     pub(super) first_lut: Option<Box<[bool; 256]>>,
@@ -219,17 +219,19 @@ pub struct Regex {
     pub(super) nslots: usize,
     /// Named groups paired with their capture index.
     pub names: Vec<(String, usize)>,
+    #[cfg(feature = "hosted")]
+    pub(super) natives: super::native::Natives,
 }
 
 impl Regex {
     /// Compile `node`, whose capture groups are numbered `1..=ngroups`.
     pub fn build(
-        node: &Node,
+        node: Node,
         ngroups: usize,
         names: Vec<(String, usize)>,
         options: Options,
     ) -> Result<Regex, String> {
-        let (prog, nmarks) = compile_program(node, ngroups, options.dialect)?;
+        let (prog, nmarks) = compile_program(&node, ngroups, options.dialect)?;
         let first = first_filter(&prog, options.multiline);
         let first_byte = match &first {
             FirstFilter::Atoms(atoms) if !options.ignore_case && atoms.len() == 1 => {
@@ -240,7 +242,7 @@ impl Regex {
             }
             _ => None,
         };
-        let literal_ascii = if !options.ignore_case && ngroups == 0 {
+        let literal = if !options.ignore_case && ngroups == 0 {
             literal_of(&prog)
         } else {
             None
@@ -258,7 +260,7 @@ impl Regex {
             nmarks,
             first,
             first_byte,
-            literal_ascii,
+            literal,
             first_lut: None,
             lead_run,
             prog,
@@ -271,6 +273,8 @@ impl Regex {
                     0
                 },
             names,
+            #[cfg(feature = "hosted")]
+            natives: super::native::Natives::new(node),
         };
         if let FirstFilter::Atoms(atoms) = &re.first {
             let mut lut = Box::new([false; 256]);
@@ -286,6 +290,19 @@ impl Regex {
         &self.options
     }
 
+    /// The pattern as a code generator takes it.
+    #[cfg(feature = "hosted")]
+    pub fn form(&self) -> Option<super::form::Form> {
+        self.natives.form(self.ngroups, &self.options)
+    }
+
+    /// Have `maker` make machine code for it when it is worth that; without one it never gets any.
+    #[cfg(feature = "hosted")]
+    pub fn with_maker(mut self, maker: Option<super::native::Maker>) -> Regex {
+        self.natives.maker = maker;
+        self
+    }
+
     /// Whether a match could begin with element `c` — the [`FirstFilter::Atoms`] predicate.
     /// Deliberately a superset of what the matcher accepts (e.g. `Any` only excludes `\n`), so a
     /// pass costs a wasted attempt at worst; only a reject skips work.
@@ -299,7 +316,7 @@ impl Regex {
     }
 }
 
-fn literal_of(prog: &[Inst]) -> Option<Box<[u8]>> {
+fn literal_of(prog: &[Inst]) -> Option<Needle> {
     if prog.len() >= 4
         && matches!(prog.first(), Some(Inst::Save(0)))
         && matches!(prog.get(prog.len() - 2), Some(Inst::Save(1)))
@@ -316,5 +333,5 @@ fn literal_of(prog: &[Inst]) -> Option<Box<[u8]>> {
         None
     }
     .filter(|literal| !literal.is_empty())
-    .map(Vec::into_boxed_slice)
+    .map(|literal| Needle::new(&literal))
 }

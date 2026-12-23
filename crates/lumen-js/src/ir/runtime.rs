@@ -275,6 +275,7 @@ pub(crate) fn jit(insn: &lumen_vm::bytecode::Insn) -> lumen_vm::bytecode::jit::E
         code::NEW_TARGET => return ExtJit::Leaf { writes: Some((a, 1)), leaf: target_leaf },
         code::BINARY => return ExtJit::Leaf { writes: Some((a, 1)), leaf: binary_leaf },
         code::NEW_LIST => return ExtJit::Leaf { writes: Some((a, 1)), leaf: list_leaf },
+        code::NEW_LITERAL if insn.b() == 1 => return ExtJit::Leaf { writes: Some((a, 1)), leaf: pattern_leaf },
         code::FORMAT => return ExtJit::Leaf { writes: Some((a, 1)), leaf: format_leaf },
         code::APPEND => return ExtJit::Leaf { writes: None, leaf: append_leaf },
         code::EXTEND if c == 0 => return ExtJit::Leaf { writes: None, leaf: extend_leaf },
@@ -304,6 +305,18 @@ pub(crate) fn jit_record(
             clears: 0,
             fields: (first..first + count).map(|r| RecordField::Reg(r as u8)).collect(),
             of: std::sync::Arc::new(records::List::of(count)),
+            by: None,
+            next: None,
+            fill: None,
+        });
+    }
+    if insn.opcode() == code::NEW_LITERAL {
+        let Literal::Pattern(pattern) = p.data.ir.as_ref()?.literals.get(insn.aux as usize)? else { return None };
+        return Some(RecordMake {
+            dst: insn.a() as u8,
+            clears: 0,
+            fields: vec![RecordField::Const(&pattern.first)],
+            of: std::sync::Arc::new(records::Matcher(&**pattern)),
             by: None,
             next: None,
             fill: None,
@@ -391,6 +404,17 @@ unsafe extern "C" fn new_record_leaf(lang: *mut u8, proto: *const u8, pc: u32, r
     let values = (0..c).map(|k| (*regs.add(b + 2 * k + 1)).clone());
     let o = i.make_plain_object_templated(&t.props, &t.keys, values);
     *regs.add(a) = o;
+    0
+}
+
+/// [`code::NEW_LITERAL`] of a pattern as an `ExtLeaf`; declines under memory pressure.
+#[cfg(feature = "jit")]
+unsafe extern "C" fn pattern_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
+    let p = &*(proto as *const lumen_vm::bytecode::Proto<JsLang>);
+    let literal = p.data.ir.as_ref().and_then(|f| f.literals.get(p.code[pc as usize + 1] as usize));
+    let Some(Literal::Pattern(pattern)) = literal.filter(|_| !crate::bytecode::shared::emit::records::record_busy(lang)) else { return 1 };
+    let Ok(o) = pattern.object(&mut (*(lang as *mut JsLang)).0) else { return 1 };
+    *(regs as *mut Value).add(operands(proto, pc).0) = o;
     0
 }
 
@@ -1429,6 +1453,10 @@ fn make_literal(l: &mut JsLang, literal: &Literal) -> Result<Value, Value> {
             }
             on
         }
+        Literal::Pattern(pattern) => {
+            let o = pattern.object(&mut l.0);
+            l.lift(o)?
+        }
         Literal::Spelled(s) => {
             if !s.again.replace(true) {
                 return crate::builtins::literal(&mut l.0, &s.text);
@@ -1949,15 +1977,10 @@ fn native(l: &mut JsLang, which: Native, args: &[Value]) -> Result<Value, Value>
             l.lift(r)?
         }
         Native::RegexCompile => {
-            let text = |v: Value| -> Rc<str> {
-                match v {
-                    Value::Str(s) => Rc::from(s.as_str()),
-                    _ => Rc::from(""),
-                }
-            };
-            let (body, flags) = (text(arg(0)), text(arg(1)));
-            let r = l.0.make_regexp_literal(&body, &flags);
-            l.lift(r)?
+            let text = |v: Value| if let Value::Str(s) = v { s } else { crate::jstr::empty() };
+            let r = l.0.compiled_regexp(&text(arg(0)), &text(arg(1)));
+            let compiled = l.lift(r)?;
+            l.0.new_regexp(compiled)
         }
         Native::NilToGlobals => match arg(0) {
             Value::Undefined | Value::Null => l.0.global_this_value(),

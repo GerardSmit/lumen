@@ -86,6 +86,9 @@ pub enum Const {
     /// A list or map of constants by its spelling, which `lumen_common::json::Options::LITERAL`
     /// reads. Only [`Op::Literal`] takes one: large ones are best left as they are until then.
     Spelled(Arc<String>),
+    /// What [`Intrinsic::RegexCompile`] makes of these texts, for which a frontend saw that it can. Only
+    /// [`Op::Literal`] takes one.
+    Regex { source: Vec<u8>, flags: Vec<u8> },
 }
 
 /// An instance of a value type that the compiler computed. Bytecode keeps it as a constant, and
@@ -125,6 +128,7 @@ impl Const {
                 items.iter().any(|c| c.any_intrinsic(found)),
             Self::Map(entries) => entries.iter().any(|(k, v)| k.any_intrinsic(found) || v.any_intrinsic(found)),
             Self::Value(v) => v.fields.iter().any(|(_, c)| c.any_intrinsic(found)),
+            Self::Regex { .. } => found(Intrinsic::RegexCompile),
             _ => false,
         }
     }

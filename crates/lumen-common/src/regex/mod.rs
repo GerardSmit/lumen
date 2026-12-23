@@ -17,12 +17,16 @@ mod captures;
 mod charclass;
 mod compile;
 mod fold;
+pub mod form;
 #[rustfmt::skip]
 mod fold_table;
 pub mod js;
 pub mod limits;
 mod matcher;
+#[cfg(feature = "hosted")]
+pub mod native;
 mod program;
+mod runner;
 pub mod sre;
 
 pub use crate::abort::Abort;
@@ -39,6 +43,7 @@ pub use limits::set_host_poll;
 pub use limits::{take_abort, BacktrackLimit, BACKTRACK_LIMIT_MSG};
 pub use matcher::{ExecOptions, Mode, ReInput};
 pub use program::{Dialect, Options, Regex};
+pub use runner::{Places, Runner};
 
 mod ir;
 

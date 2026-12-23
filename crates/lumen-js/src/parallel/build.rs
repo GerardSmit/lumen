@@ -444,7 +444,7 @@ impl Builder {
         if interp.data_views.contains_key(&pointer) {
             return Ok(Intrinsic::Extra("DataView"));
         }
-        if interp.regexps.contains_key(&pointer) {
+        if object.borrow().pattern().is_some() {
             return Ok(Intrinsic::Extra("RegExp"));
         }
         if interp.shared_buffers.contains_key(&pointer) {
@@ -741,13 +741,11 @@ impl Builder {
                 .props
                 .insert("\u{0}dv_buffer", crate::value::Property::builtin(buffer));
         }
-        if let Some(regex) = interp.regexps.get(&pointer) {
-            let regex = crate::regex::Regex::new(&regex.source, &regex.flags)
+        let pattern = source.borrow().pattern().cloned();
+        if let Some(regex) = pattern {
+            let regex = interp.new_regex(&regex.source, &regex.flags)
                 .map_err(|message| interp.make_error("DataCloneError", message))?;
-            self.parcel
-                .side
-                .regexps
-                .insert(target_pointer, std::rc::Rc::new(regex));
+            target.borrow_mut().call = crate::value::Callable::Pattern(std::rc::Rc::new(regex));
         }
         // Hidden builtin properties carry Date/buffer metadata; Error fields are
         // non-enumerable. These are copied separately from ordinary own keys.
@@ -762,7 +760,7 @@ impl Builder {
                         "\u{0}sab_id",
                     ]);
                 }
-                if interp.regexps.contains_key(&pointer) {
+                if source.borrow().pattern().is_some() {
                     keys.push("lastIndex");
                 }
                 keys

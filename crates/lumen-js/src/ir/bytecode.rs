@@ -31,7 +31,7 @@ use super::suspend::{IrCoro, Kind};
 use super::{rules, scan, Lowered, ModuleInfo, Program, IMPORT};
 use crate::ast::{self, Expr, Stmt, NO_POS};
 use crate::bytecode::shared::{
-    extension as ext, Data, IrFunction, JsLang, Literal, Mark, OwnKey, Spelled, Template, FN_ARROW, FN_DERIVED, FN_PLAIN, FN_PRIMED, FN_STRICT, FN_SUSPENDS,
+    extension as ext, Data, IrFunction, JsLang, Literal, Mark, OwnKey, Pattern, Spelled, Template, FN_ARROW, FN_DERIVED, FN_PLAIN, FN_PRIMED, FN_STRICT, FN_SUSPENDS,
 };
 use crate::bytecode::{Chunk, IrFrame, IrRef};
 use crate::interpreter::{collect_hoist_ops, hoisted_names, Abrupt, Interp};
@@ -747,6 +747,10 @@ impl Bytecode<'_> {
     fn literal(&self, function: &Function, value: &Const) -> Result<u32, String> {
         let made = match value {
             Const::Spelled(text) => Literal::Spelled(Box::new(Spelled { text: text.clone(), again: Cell::new(false), made: OnceCell::new() })),
+            Const::Regex { source, flags } => {
+                let text = |t: &[u8]| String::from_utf8_lossy(t).into_owned();
+                Literal::Pattern(Box::new(Pattern::new(text(source), text(flags))))
+            }
             value => super::runtime::made(&|c| self.constant(c), value, &mut HashMap::new())?,
         };
         let mut all = self.refs.borrow_mut();
@@ -1031,7 +1035,7 @@ impl Target<JsLang> for Bytecode<'_> {
             }
             Op::Literal { dst, value, maps: abi::OBJECT } => {
                 let k = self.literal(function, value)?;
-                put(out, code::NEW_LITERAL, (byte(*dst)?, 0, 0), k);
+                put(out, code::NEW_LITERAL, (byte(*dst)?, u8::from(matches!(**value, Const::Regex { .. })), 0), k);
             }
             Op::NewSized { dst, kind: abi::LIST, .. } => put(out, code::NEW_LIST, (byte(*dst)?, 0, 0), 0),
             Op::NewSized { dst, kind: abi::OBJECT, keys, .. } => put(out, code::NEW_OBJECT, (byte(*dst)?, 0, 0), new_place(at, out.pc()) | (*keys).min(1 << 16) << 8),

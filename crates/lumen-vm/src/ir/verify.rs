@@ -110,7 +110,7 @@ fn parameters(f: &Function) -> Result<(), String> {
 /// Whether a constant holds a container that a program can change. A default is made once, so it would be shared by all calls.
 fn mutable(value: &Const) -> bool {
     match value {
-        Const::List(_) | Const::Set(_) | Const::Map(_) | Const::Spelled(_) => true,
+        Const::List(_) | Const::Set(_) | Const::Map(_) | Const::Spelled(_) | Const::Regex { .. } => true,
         Const::Tuple(items) | Const::FrozenSet(items) => items.iter().any(mutable),
         Const::Value(_) => true,
         _ => false,

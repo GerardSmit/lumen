@@ -4035,24 +4035,15 @@ impl Interp {
         }
     }
 
-    /// Compile a regular expression and build a RegExp object (its metadata stored as own props,
-    /// the compiled program in the `regexps` side table). A bad pattern throws a SyntaxError.
+    /// Compile a regular expression and build a RegExp object. A bad pattern throws a SyntaxError.
     pub(crate) fn make_regexp(&mut self, source: &str, flags: &str) -> Result<Value, Abrupt> {
         let proto = self.regexp_alloc_proto()?;
         self.make_regexp_with_proto(source, flags, proto)
     }
 
-    /// A regular expression literal: a fresh RegExp object around the program compiled once per
-    /// literal site (`source`/`flags` are the chunk's own name entries).
-    #[cfg(feature = "compiler")]
-    pub(crate) fn make_regexp_literal(
-        &mut self,
-        source: &Rc<str>,
-        flags: &Rc<str>,
-    ) -> Result<Value, Abrupt> {
-        let proto = self.regexp_alloc_proto()?;
-        let re = self.regexp_site_program(source, flags)?;
-        Ok(self.make_regexp_object(re, proto))
+    /// A new RegExp of the realm that has the pattern `re`.
+    pub(crate) fn new_regexp(&self, re: Rc<crate::regex::Regex>) -> Value {
+        self.patterns.as_deref().expect("every realm has RegExp").object(re)
     }
 
     /// GetPrototypeFromConstructor for RegExpAlloc: `new` with a subclass/cross-realm newTarget
@@ -4080,21 +4071,18 @@ impl Interp {
         proto: Option<crate::value::Gc>,
     ) -> Result<Value, Abrupt> {
         let re = self.compiled_regexp(source, flags)?;
-        Ok(self.make_regexp_object(re, proto))
+        Ok(match (proto, self.patterns.as_deref()) {
+            (Some(proto), Some(all)) => Value::Obj(all.object_on(re, proto)),
+            _ => self.new_regexp(re),
+        })
     }
 
-    fn make_regexp_object(
-        &mut self,
-        re: Rc<crate::regex::Regex>,
-        proto: Option<crate::value::Gc>,
-    ) -> Value {
-        // source/flags/global/... are accessor getters on RegExp.prototype (computed from the
-        // matcher); only `lastIndex` is an own writable data property.
-        let obj = self.new_regexp_object(proto);
-        let ptr = Gc::as_ptr(&obj) as usize;
-        self.regexp_weak_pin(&obj);
-        self.regexps.insert(ptr, re);
-        Value::Obj(obj)
+    /// A compiled pattern, which gets machine code when other code of this engine does.
+    pub(crate) fn new_regex(&self, source: &str, flags: &str) -> Result<crate::regex::Regex, String> {
+        let re = crate::regex::Regex::new(source, flags)?;
+        #[cfg(feature = "jit")]
+        let re = re.with_maker(lumen_vm::bytecode::jit::pattern::maker(self.shared_jit_mode()));
+        Ok(re)
     }
 
     /// Return the immutable matcher shared by every RegExp with this source/flag pair. Observable
@@ -4112,9 +4100,7 @@ impl Interp {
         {
             return Ok(re.clone());
         }
-        let re = Rc::new(
-            crate::regex::Regex::new(source, flags).map_err(|e| self.throw("SyntaxError", e))?,
-        );
+        let re = Rc::new(self.new_regex(source, flags).map_err(|e| self.throw("SyntaxError", e))?);
         // This is mainly a literal-site cache. Keep dynamic `RegExp(string)` workloads bounded;
         // clearing at the limit is rare and avoids maintaining a second LRU data structure on the
         // hot lookup path.
@@ -5537,8 +5523,9 @@ impl Interp {
                         if let Some(v) = self.array_buffers.remove(&sp) {
                             self.array_buffers.insert(dp, v);
                         }
-                        if let Some(v) = self.regexps.remove(&sp) {
-                            self.regexps.insert(dp, v);
+                        let pattern = src.borrow().pattern().cloned();
+                        if let Some(re) = pattern {
+                            dst.borrow_mut().call = Callable::Pattern(re);
                         }
                         if let Some(v) = self.temporal.remove(&sp) {
                             self.temporal.insert(dp, v);

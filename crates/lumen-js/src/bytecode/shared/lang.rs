@@ -384,15 +384,7 @@ impl Lang for JsLang {
 
     #[cfg(feature = "jit")]
     fn jit_mode(&self) -> JitMode {
-        static OFF: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *OFF.get_or_init(|| std::env::var_os("LUMEN_NO_JIT").is_some()) {
-            return JitMode::Off;
-        }
-        match self.0.jit_mode {
-            crate::JitMode::Disabled => JitMode::Off,
-            crate::JitMode::Eager => JitMode::Eager,
-            crate::JitMode::Hot => JitMode::from_env(),
-        }
+        self.0.shared_jit_mode()
     }
 
     const CALL_RECEIVER: bool = true;

@@ -4,7 +4,7 @@ use super::props::{expect_value, expects_writes};
 use super::{Callable, Gc, Kinds, Object, PackedValue, Props, Value};
 use crate::bytecode::shared::JsLang;
 use lumen_vm::bytecode::jit::{Given, Known};
-use lumen_vm::heap::Fact;
+use lumen_vm::heap::{Fact, Flag};
 
 /// The data property `name` at `place` has the value `word`.
 const VALUE: u8 = 0;
@@ -85,8 +85,12 @@ impl Props {
 }
 
 /// Take something about `o` for given.
-fn rely(o: &Gc, given: &Given<JsLang>, (kind, place): (u8, u32), name: &str, word: u64) -> bool {
-    let Some(flag) = given.flag() else { return false };
+fn rely(o: &Gc, given: &Given<JsLang>, what: (u8, u32), name: &str, word: u64) -> bool {
+    given.flag().is_some_and(|flag| rely_with(o, flag, what, name, word))
+}
+
+/// Have `flag` end when something about `o` does.
+fn rely_with(o: &Gc, flag: &Flag, (kind, place): (u8, u32), name: &str, word: u64) -> bool {
     let sure = o.rely(Fact { kind, place, name: name.into(), word, open: kind == PLACE }, flag);
     if sure && !matches!(kind, PROTO | VARIABLE) {
         // SAFETY: only a flag for others is set.
@@ -124,6 +128,21 @@ pub(crate) fn property(o: &Gc, name: &str, slot: usize, writes: bool, given: &Gi
     }
     let place = place.filter(|_| ended < TRIES_PLACE)?;
     rely(o, given, (PLACE, at), name, place as u64).then_some(Known::Place(place))
+}
+
+/// Have `flag` end as soon as the property `name` that `o` has of its own is another one, by its value or its getter.
+/// `false` when that happened too often.
+pub(crate) fn rests(o: &Gc, name: &str, flag: &Flag) -> bool {
+    let own = || {
+        let b = o.try_borrow().ok().filter(|b| b.tells(name))?;
+        let slot = b.props.slot_of(name)?;
+        let what = match b.props.data_word(slot) {
+            Some(word) => (VALUE, word),
+            None => (GETTER, PackedValue::bits_of(&b.props.getter_at(slot)?)),
+        };
+        Some((slot as u32, what))
+    };
+    own().is_some_and(|(at, (kind, word))| o.ended(at) < TRIES_PLACE && rely_with(o, flag, (kind, at), name, word))
 }
 
 /// The getter that reading the accessor property `name` of `o` at `slot` calls.

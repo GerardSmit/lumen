@@ -1397,6 +1397,8 @@ pub mod _sre {
             }
             Err(sre::SreError::Limit(msg)) => return Err(it.new_exc_str("OverflowError", &msg)),
         };
+        #[cfg(feature = "jit")]
+        let regex = regex.with_maker(lumen_vm::bytecode::jit::pattern::maker(lumen_vm::bytecode::jit::JitMode::from_env()));
         let named = dict_of(groupindex).map_or(0, |d| d.borrow().len());
         let (groupindex, indexgroup) = if named > 0 {
             let n = indexgroup.tuple_items().map_or(0, |t| t.len());
