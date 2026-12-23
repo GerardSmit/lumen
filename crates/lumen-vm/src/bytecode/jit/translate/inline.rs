@@ -437,8 +437,6 @@ impl<L: Lang> Copy for FieldAt<L> {}
 enum Flow {
     Next,
     Goto(usize),
-    /// Back to the start of a loop.
-    Back,
     /// To `target` when `cond` (negated with `negate`) holds, else on.
     Branch(V, bool, usize),
     Ret(Iv),
@@ -450,6 +448,39 @@ enum Flow {
     Meet(Vec<(Block, State)>),
     /// Never past the instruction.
     Never,
+}
+
+/// The ways from instructions of a region to others.
+struct Onward {
+    region: std::ops::Range<usize>,
+    /// The first instruction of the region, when it heads a loop.
+    head: Option<usize>,
+    /// What of the region is not evaluated with it.
+    holes: Vec<usize>,
+    /// Those to instructions of the region that evaluation did not reach yet.
+    pending: BTreeMap<usize, Vec<(Block, State)>>,
+    leaves: BTreeMap<usize, Vec<(Block, State)>>,
+    backs: Vec<(Block, State)>,
+}
+
+impl Onward {
+    fn stays_in(&self, t: usize) -> bool {
+        self.region.contains(&t) && !self.holes.contains(&t)
+    }
+
+    /// `way` goes on at `t`: forward, back to the head, or back to that of a loop around the region.
+    fn to(&mut self, t: usize, way: (Block, State)) {
+        if self.head == Some(t) {
+            self.backs.push(way);
+        } else {
+            let ways = if self.stays_in(t) { &mut self.pending } else { &mut self.leaves };
+            ways.entry(t).or_default().push(way);
+        }
+    }
+
+    fn next_reached(&self) -> Option<usize> {
+        self.pending.keys().next().copied()
+    }
 }
 
 /// What a step of a loop gets to.
@@ -956,17 +987,15 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let leaves_it = |at: usize, len: usize, target: usize| (first..end).contains(&target) != (first..end).contains(&(at + len));
         let (own, itself) = (body.own.is_some(), body.itself());
         let loops = if own || !self.stretch.on { Vec::new() } else { loops_of(q).unwrap_or_default() };
-        let holes: Vec<usize> = self.stretch.holes.iter().filter(|_| own).map(|&k| self.an.insns[k].0).collect();
-        let mut pending: BTreeMap<usize, Vec<(Block, State)>> = BTreeMap::new();
-        let mut leaves: BTreeMap<usize, Vec<(Block, State)>> = BTreeMap::new();
+        let holes = self.stretch.holes.iter().filter(|_| own).map(|&k| self.an.insns[k].0).collect();
+        let mut ways = Onward { region: first..end, head, holes, pending: BTreeMap::new(), leaves: BTreeMap::new(), backs: Vec::new() };
         let mut rets: Vec<(Block, State)> = Vec::new();
-        let mut backs: Vec<(Block, State)> = Vec::new();
         let mut cur = Some(entry);
         let mut at = first;
         let around = (!itself).then(|| self.stretch.enter(q));
         loop {
             self.begin_at(body, at);
-            let mut edges = pending.remove(&at).unwrap_or_default();
+            let mut edges = ways.pending.remove(&at).unwrap_or_default();
             if !edges.is_empty() && edges.len() < MOST_RETURNS && q.insn(at).is_some_and(|i| i.op() == Some(Op::Return)) {
                 if let Some(s) = cur.take() {
                     let b = self.fb.create_block();
@@ -980,8 +1009,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 if itself && self.stretch.stuck() {
                     break;
                 }
-                match pending.keys().next() {
-                    Some(&t) => at = t,
+                match ways.next_reached() {
+                    Some(t) => at = t,
                     None => break,
                 }
                 continue;
@@ -1006,13 +1035,12 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                         break;
                     };
                     rets.extend(ends.rets);
-                    for (t, ways) in ends.leaves {
-                        let to = if (first..end).contains(&t) { &mut pending } else { &mut leaves };
-                        to.entry(t).or_default().extend(ways);
+                    for (t, out) in ends.leaves {
+                        out.into_iter().for_each(|way| ways.to(t, way));
                     }
                 }
-                match pending.keys().next() {
-                    Some(&t) => at = t,
+                match ways.next_reached() {
+                    Some(t) => at = t,
                     None => break,
                 }
                 continue;
@@ -1071,22 +1099,13 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             if self.stretch.undecided {
                 break;
             }
-            let mut to = |t: usize, way: (Block, State)| {
-                let ways = if (first..end).contains(&t) && !holes.contains(&t) { &mut pending } else { &mut leaves };
-                ways.entry(t).or_default().push(way);
-            };
             let mut on = None;
             match flow {
                 Some((Flow::Next, s, i)) => on = Some((at + i.len as usize, s)),
                 Some((Flow::Goto(t), s, _)) => {
                     let b = self.fb.create_block();
                     self.fb.jump(b, &[]);
-                    to(t, (b, s));
-                }
-                Some((Flow::Back, s, _)) => {
-                    let b = self.fb.create_block();
-                    self.fb.jump(b, &[]);
-                    backs.push((b, s));
+                    ways.to(t, (b, s));
                 }
                 Some((Flow::Branch(cond, negate, target), s, i)) => {
                     let next = at + i.len as usize;
@@ -1099,7 +1118,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     if out(target) {
                         self.fb.jump(body.bail.get(), &[]);
                     } else if rare != Some(target) || !self.end_strange(body, &s, (at, i), target, true) {
-                        to(target, (taken, s.clone()));
+                        ways.to(target, (taken, s.clone()));
                     }
                     self.fb.switch_to_block(fall);
                     if out(next) {
@@ -1134,7 +1153,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                         self.begin_at(body, at);
                     }
                     if let Some((_, out)) = test {
-                        to(out, (done, self.sequence_end(s.clone(), &i)));
+                        ways.to(out, (done, self.sequence_end(s.clone(), &i)));
                     }
                     let stepped = stays.then(|| {
                         self.fb.switch_to_block(step);
@@ -1146,7 +1165,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                         (Some((stay, _)), Some(Some(s))) => {
                             let b = self.fb.create_block();
                             self.fb.jump(b, &[]);
-                            to(stay, (b, s));
+                            ways.to(stay, (b, s));
                         }
                         _ => {
                             self.stretch.fail(at);
@@ -1154,8 +1173,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                         }
                     }
                 }
-                Some((Flow::Ways(ways), _, i)) => {
-                    for (b, s) in ways {
+                Some((Flow::Ways(apart), _, i)) => {
+                    for (b, s) in apart {
                         self.fb.switch_to_block(b);
                         self.stretch.deciding = deciding;
                         let ends = self.region(body, (at + i.len as usize, end), None, s, budget);
@@ -1163,17 +1182,16 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                             break;
                         }
                         rets.extend(ends.rets);
-                        backs.extend(ends.backs);
-                        for (t, ways) in ends.leaves {
-                            leaves.entry(t).or_default().extend(ways);
+                        for (t, out) in ends.leaves {
+                            out.into_iter().for_each(|way| ways.to(t, way));
                         }
                     }
                 }
-                Some((Flow::Meet(ways), _, i)) => ways.into_iter().for_each(|way| to(at + i.len as usize, way)),
+                Some((Flow::Meet(all), _, i)) => all.into_iter().for_each(|way| ways.to(at + i.len as usize, way)),
                 Some((Flow::Never, ..)) | None => {}
             }
             match on {
-                Some((next, s)) if next < end && !holes.contains(&next) => {
+                Some((next, s)) if ways.stays_in(next) => {
                     cur = Some(s);
                     at = next;
                     continue;
@@ -1181,15 +1199,16 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 Some((next, s)) => {
                     let b = self.fb.create_block();
                     self.fb.jump(b, &[]);
-                    leaves.entry(next).or_default().push((b, s));
+                    ways.to(next, (b, s));
                 }
                 None => {}
             }
-            match pending.keys().next() {
-                Some(&t) => at = t,
+            match ways.next_reached() {
+                Some(t) => at = t,
                 None => break,
             }
         }
+        let Onward { pending, mut leaves, backs, .. } = ways;
         if own {
             if !self.fb.is_filled() {
                 self.fb.jump(body.bail.get(), &[]);
@@ -1933,7 +1952,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         match op {
             Op::Nop | Op::Capture => {}
             Op::Jump | Op::JumpX => return Some(Flow::Goto(i.target(at).filter(|&t| t > at)?)),
-            Op::JumpBack => return i.target(at).is_some_and(|t| t <= at).then_some(Flow::Back),
+            Op::JumpBack => return Some(Flow::Goto(i.target(at).filter(|&t| t <= at)?)),
             Op::JumpIf | Op::JumpIfNot => {
                 let target = i.target(at).filter(|&t| t > at)?;
                 let v = self.read(body, s, ia)?;
