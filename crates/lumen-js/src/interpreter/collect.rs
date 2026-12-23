@@ -654,7 +654,8 @@ impl Interp {
         }
     }
 
-    pub(crate) fn forget_object(&mut self, ptr: usize) {
+    /// Take the object at `ptr` out of every table that has it. Whether it was a typed array.
+    pub(crate) fn forget_object(&mut self, ptr: usize) -> bool {
         use crate::builtins::collection_data::CollectionKind as K;
         // A Map or Set is in no other table.
         if let Some(data) = self.map_data.remove(&ptr) {
@@ -663,14 +664,21 @@ impl Interp {
             }
             self.gc_tracked.remove(&ptr);
             self.gc_pins.remove(&ptr);
-            return;
+            return false;
         }
         // Nor is a typed array, but for its buffer.
         if self.typed_arrays.remove(&ptr).is_some() {
             self.ta_buffer.remove(&ptr);
             self.gc_tracked.remove(&ptr);
             self.gc_pins.remove(&ptr);
-            return;
+            return true;
+        }
+        // Nor is a buffer, but for the memory it shares.
+        if self.array_buffers.remove(&ptr).is_some() {
+            self.shared_buffers.remove(&ptr);
+            self.gc_tracked.remove(&ptr);
+            self.gc_pins.remove(&ptr);
+            return false;
         }
         // Most tables are empty in most programs: skip them without hashing.
         macro_rules! evict {
@@ -687,8 +695,6 @@ impl Interp {
             regexps,
             proxies,
             temporal,
-            array_buffers,
-            shared_buffers,
             generators,
             async_gens,
             async_gen_busy,
@@ -700,6 +706,7 @@ impl Interp {
             gc_tracked,
             gc_pins
         );
+        false
     }
 
     /// The scopes `o` refers to: a user function's closure environment, a mapped `arguments`
@@ -832,7 +839,9 @@ impl Interp {
             if dead.is_empty() {
                 break;
             }
-            dead.into_iter().for_each(|p| self.forget_object(p));
+            for p in dead {
+                self.forget_object(p);
+            }
         }
         #[cfg(feature = "embed")]
         let host_owners = {

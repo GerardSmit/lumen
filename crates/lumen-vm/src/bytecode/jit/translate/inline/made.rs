@@ -223,9 +223,9 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
 
     /// Store `v`, of any kind, as the element `index` of `obj` for the instruction at `at` of `body`,
     /// before the one at `next`: over another one, or where there was none. `grew`: lists got one at
-    /// their end there.
+    /// their end there. An index that is not known to be a number is most likely one.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn put_elem(&mut self, body: &Body<'_, L>, s: &mut State, (at, next): (usize, usize), obj: Iv, index: V, v: Iv, grew: bool) -> Option<()> {
+    pub(super) fn put_elem(&mut self, body: &Body<'_, L>, s: &mut State, (at, next): (usize, usize), obj: Iv, index: Iv, v: Iv, grew: bool) -> Option<()> {
         let es = L::JIT_ELEM?;
         let (plain, put, words, host) = (es.plain?, es.put?, es.words, self.host?);
         if !body.resumes() || !self.may_make(s, v) {
@@ -237,11 +237,13 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let new = self.stored(body, s, at, v, words, after)?;
         let bail = body.bail.get();
         let on = self.word_of(obj, words, bail)?;
-        let key = self.word_of(Iv::Num(index), words, bail)?;
+        let index = s.now(index)?;
+        let key = self.word_of(index, words, bail)?;
         let addr = self.value_addr(obj, es.tags, bail)?;
         let none = self.word_of(Iv::Nil, words, bail)?;
         let (done, miss) = (self.fb.create_block(), self.fb.create_block());
         let was = self.fb.append_block_param(done, Type::I64);
+        let index = if let Iv::Num(n) = index { n } else { self.number_or(words, key, miss) };
         if let Some(n) = number {
             es.set_num_fn(false)?(&mut self.fb, addr, index, n, miss);
             self.fb.jump(done, &[none]);

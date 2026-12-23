@@ -75,7 +75,15 @@ fn new_prep(l: &mut JsLang, th: &mut JsThread, cx: &ExtCtx<'_, JsLang>) -> Resul
                 l.0.vm_shared.construct_next = true;
                 return Ok(ExtFlow::Next);
             }
-            Ok(None) => l.0.construct(callee, &th.slots_mut(a + 1, argc)[..]),
+            // A native constructor, or one that polls by itself.
+            Ok(None) => l.0.gc_check_amortized().and_then(|()| {
+                let args = &th.slots_mut(a + 1, argc)[..];
+                #[cfg(feature = "jit")]
+                if let Some(v) = crate::builtins::quick::construct(&mut l.0, &callee, args) {
+                    return Ok(v);
+                }
+                l.0.construct(callee, args)
+            }),
             Err(e) => Err(e),
         },
     };
@@ -124,20 +132,13 @@ pub(super) unsafe extern "C" fn new_leaf(lang: *mut u8, proto: *const u8, pc: u3
     }
     let regs = (regs as *mut Value).add(a);
     let callee = &*regs;
-    if let (0, Value::Obj(f)) = (argc, callee) {
-        if let Some(v) = crate::builtins::collections::construct_empty(i, f) {
-            i.gc_tick = tick;
-            *regs = v;
-            return 2;
+    if let Some(v) = crate::builtins::quick::construct(i, callee, std::slice::from_raw_parts(regs.add(1), argc)) {
+        i.gc_tick = tick;
+        for k in 1..=argc {
+            *regs.add(k) = Value::Undefined;
         }
-    }
-    if let (1, Value::Obj(f)) = (argc, callee) {
-        if let Some(v) = crate::builtins::collections::construct_of(i, f, &*regs.add(1)) {
-            i.gc_tick = tick;
-            *regs.add(1) = Value::Undefined;
-            *regs = v;
-            return 2;
-        }
+        *regs = v;
+        return 2;
     }
     if let Some((plan, proto)) = ctor_plan::planned(i, callee, callee) {
         i.gc_tick = tick;
@@ -153,14 +154,6 @@ pub(super) unsafe extern "C" fn new_leaf(lang: *mut u8, proto: *const u8, pc: u3
         i.gc_tick = tick;
         let vals = std::slice::from_raw_parts_mut(regs.add(1), argc);
         let v = i.make_array_iter(vals.iter_mut().map(std::mem::take));
-        *regs = v;
-        return 2;
-    }
-    if let Some(v) = crate::builtins::typedarray::construct_view(i, callee, std::slice::from_raw_parts(regs.add(1), argc)) {
-        i.gc_tick = tick;
-        for k in 1..=argc {
-            *regs.add(k) = Value::Undefined;
-        }
         *regs = v;
         return 2;
     }

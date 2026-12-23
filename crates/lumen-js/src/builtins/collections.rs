@@ -354,83 +354,72 @@ fn weakset_ctor(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> 
     collection_ctor(i, a, CollectionKind::WeakSet)
 }
 
-/// Whether a loop over `list` runs only the language's code, and a method of the native `adder` puts what it
-/// gives in a collection.
-fn adds_plainly(i: &Interp, list: &Gc, adder: &Value, is_set: bool) -> bool {
-    let native = if is_set { insert::set_add as NativeFn } else { insert::map_set as NativeFn };
-    let known = adder.as_obj().and_then(|f| f.try_borrow().ok()).is_some_and(|f| matches!(f.call, Callable::Native(g) if g as usize == native as usize));
-    known && crate::bytecode::iter_fast::array_ok(i, list) && i.array_iter_return_absent()
-}
-
-/// Put the elements of the array `list`, of which [`adds_plainly`] holds, in the Set `set`.
-fn add_elements(i: &mut Interp, set: &Value, list: &Gc) -> Result<(), Value> {
-    let from = Value::Obj(list.clone());
-    let mut k = 0;
-    {
-        let b = list.borrow();
-        if let (Some(all), Some(data)) = (b.props.packed_elements(), set.as_obj().and_then(|o| i.entries_of_mut(o))) {
-            data.reserve(all.len());
-            while let Some(v) = all.get(k).filter(|v| !v.is_hole()) {
-                let v = v.unpack();
-                data.insert(v.clone(), v);
-                k += 1;
-            }
-        }
-    }
-    while (k as u64) < super::array_fast::len_of(i, list)? {
-        let v = super::array_fast::get_elem(i, list, &from, k as u64)?;
-        insert::set_add_owned(i, set, v);
-        k += 1;
-    }
-    Ok(())
-}
-
-/// What `new f(list)` makes for the Set constructor `f`, when no code runs for it.
-#[cfg(feature = "jit")]
-pub(crate) fn construct_of(i: &mut Interp, f: &Gc, list: &Value) -> Option<Value> {
-    let Value::Obj(list) = list else { return None };
-    let proto = {
-        let b = f.try_borrow().ok()?;
-        if !matches!(b.call, Callable::Native(call) if call as usize == set_ctor as NativeFn as usize) {
-            return None;
-        }
-        let p = b.props.get("prototype").filter(|p| !p.accessor())?;
-        let Value::Obj(proto) = p.value() else { return None };
-        proto
+/// The entries of a Map or Set made from `from` with the method `adder`, when no code runs for it.
+fn usual_entries(i: &Interp, from: &Value, adder: &Value, kind: CollectionKind) -> Option<CollectionData> {
+    let native = match kind {
+        CollectionKind::Map => insert::map_set as NativeFn,
+        CollectionKind::Set => insert::set_add as NativeFn,
+        _ => return None,
     };
-    let add = proto.try_borrow().ok()?.props.get("add").filter(|p| !p.accessor())?.value();
-    let whole = {
-        let b = list.try_borrow().ok()?;
-        let all = b.props.packed_elements()?;
-        super::array_fast::plain_len(&b)? as usize == all.len() && !all.iter().any(crate::value::PackedValue::is_hole)
-    };
-    if !whole || !adds_plainly(i, list, &add, true) {
+    let Value::Obj(o) = from else { return None };
+    if !matches!(adder.as_obj()?.try_borrow().ok()?.call, Callable::Native(f) if f as usize == native as usize) {
         return None;
     }
-    let o = crate::value::Object::new(Some(proto));
-    i.give_entries(&o, CollectionData::new(CollectionKind::Set).into());
-    let set = Value::Obj(o);
-    add_elements(i, &set, list).ok()?;
-    Some(set)
+    let mut data = CollectionData::new(kind);
+    if let Some(of) = crate::bytecode::iter_fast::coll_ok(i, o) {
+        let old = i.entries_of(o).filter(|_| of.name() == kind.name())?;
+        data.reserve(old.len());
+        for (k, v) in old.iter() {
+            data.insert(k.unpack(), v.unpack());
+        }
+        return Some(data);
+    }
+    data.reserve(o.try_borrow().ok()?.props.packed_elements().map_or(0, <[_]>::len));
+    let mut usual = true;
+    let all = crate::bytecode::iter_fast::array_elems(i, from, |v| {
+        if !data.has_values() {
+            let v = canonicalize_map_key(v);
+            data.insert(v.clone(), v);
+        } else if let Some((k, v)) = pair_of(&v).filter(|_| usual) {
+            data.insert(k, v);
+        } else {
+            usual = false;
+        }
+    });
+    (all && usual).then_some(data)
 }
 
-/// What `new f()` makes for the Map or Set constructor `f`, when no code runs for it.
+/// The first two elements of an array that has them as plain values.
+fn pair_of(v: &Value) -> Option<(Value, Value)> {
+    let b = v.as_obj()?.try_borrow().ok()?;
+    if !matches!(b.exotic, crate::value::Exotic::Array) || !b.ic_plain.get() {
+        return None;
+    }
+    let at = |k| b.props.get_index(k).filter(|p| !p.accessor()).map(|p| p.value());
+    Some((at(0)?, at(1)?))
+}
+
+/// The constructors of collections (see [`super::quick::construct`]).
 #[cfg(feature = "jit")]
-pub(crate) fn construct_empty(i: &mut Interp, f: &Gc) -> Option<Value> {
-    let (kind, proto) = {
-        let b = f.try_borrow().ok()?;
-        let Callable::Native(call) = b.call else { return None };
-        let kind = match call as usize {
-            at if at == map_ctor as NativeFn as usize => CollectionKind::Map,
-            at if at == set_ctor as NativeFn as usize => CollectionKind::Set,
-            _ => return None,
-        };
-        let p = b.props.get("prototype").filter(|p| !p.accessor())?;
-        let Value::Obj(proto) = p.value() else { return None };
-        (kind, proto)
+pub(super) const MAKERS: [super::quick::Maker; 4] = [
+    (map_ctor, |i, proto, args| usual_collection(i, proto, args, CollectionKind::Map)),
+    (set_ctor, |i, proto, args| usual_collection(i, proto, args, CollectionKind::Set)),
+    (weakmap_ctor, |i, proto, args| usual_collection(i, proto, args, CollectionKind::WeakMap)),
+    (weakset_ctor, |i, proto, args| usual_collection(i, proto, args, CollectionKind::WeakSet)),
+];
+
+#[cfg(feature = "jit")]
+fn usual_collection(i: &mut Interp, proto: Gc, args: &[Value], kind: CollectionKind) -> Option<Value> {
+    let data = match args.first() {
+        None | Some(Value::Undefined | Value::Null) => CollectionData::new(kind),
+        Some(from) => {
+            let adder = if matches!(kind, CollectionKind::Set) { "add" } else { "set" };
+            let adder = proto.try_borrow().ok()?.props.get(adder).filter(|p| !p.accessor())?.value();
+            usual_entries(i, from, &adder, kind)?
+        }
     };
-    let o = crate::value::Object::new(Some(proto));
-    i.give_entries(&o, CollectionData::new(kind).into());
+    let o = Object::new(Some(proto));
+    i.give_entries(&o, data.into());
     Some(Value::Obj(o))
 }
 
@@ -449,9 +438,9 @@ fn collection_ctor(i: &mut Interp, args: &[Value], kind: CollectionKind) -> Resu
             if !add_fn.is_callable() {
                 return Err(i.make_error("TypeError", "adder is not callable"));
             }
-            if let Value::Obj(list) = src {
-                if matches!(kind, CollectionKind::Set) && adds_plainly(i, list, &add_fn, true) {
-                    add_elements(i, &mv, list)?;
+            if let Some(data) = usual_entries(i, src, &add_fn, kind) {
+                if let Some(entries) = mv.as_obj().and_then(|o| i.entries_of_mut(o)) {
+                    *entries = data;
                     return Ok(mv);
                 }
             }

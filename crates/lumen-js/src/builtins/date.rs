@@ -523,22 +523,16 @@ fn date_ctor(i: &mut Interp, _t: Value, args: &[Value]) -> Result<Value, Value> 
     if !matches!(i.new_target, Value::Obj(_)) {
         return Ok(Value::from_string(date_to_string(now_ms())));
     }
-    let ms = match args.len() {
-        0 => now_ms(),
-        1 => match &args[0] {
-            // A Date argument clones its time value directly (no valueOf call).
-            Value::Obj(o) if o.borrow().date_value().is_some() => {
-                o.borrow().date_value().expect("Date slot was checked")
+    let ms = match (plain_time(args), args) {
+        (Some(ms), _) => ms,
+        (None, [v]) => {
+            let prim = ab(i.to_primitive(v, crate::eval::Hint::Default))?;
+            match prim {
+                Value::Str(s) => parse_iso(&s),
+                p => time_clip(ab(i.to_number(&p))?),
             }
-            v => {
-                let prim = ab(i.to_primitive(v, crate::eval::Hint::Default))?;
-                match prim {
-                    Value::Str(s) => parse_iso(&s),
-                    p => time_clip(ab(i.to_number(&p))?),
-                }
-            }
-        },
-        _ => {
+        }
+        (None, _) => {
             // All components coerce as f64 (NaN propagates through MakeDay/MakeTime).
             let mut y = ab(i.to_number(&args[0]))?;
             if !y.is_nan() && (0.0..=99.0).contains(&y.trunc()) {
@@ -568,6 +562,27 @@ fn date_ctor(i: &mut Interp, _t: Value, args: &[Value]) -> Result<Value, Value> 
         .set_exotic(Exotic::Date, Some(Value::Num(ms)));
     Ok(Value::Obj(obj))
 }
+
+/// The time `new Date(...args)` stands for, when reading `args` runs no code.
+fn plain_time(args: &[Value]) -> Option<f64> {
+    match args {
+        [] => Some(now_ms()),
+        [Value::Num(n)] => Some(time_clip(*n)),
+        [Value::Str(s)] => Some(parse_iso(s)),
+        // A Date gives its time value directly (no valueOf call).
+        [Value::Obj(o)] => o.borrow().date_value(),
+        _ => None,
+    }
+}
+
+/// See [`super::quick::construct`].
+#[cfg(feature = "jit")]
+pub(super) const MAKERS: [super::quick::Maker; 1] = [(date_ctor, |_, proto, args| {
+    let ms = plain_time(args)?;
+    let obj = Object::new(Some(proto));
+    obj.borrow_mut().set_exotic(Exotic::Date, Some(Value::Num(ms)));
+    Some(Value::Obj(obj))
+})];
 
 fn iso_string(t: f64) -> Option<String> {
     if !t.is_finite() {

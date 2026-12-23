@@ -61,6 +61,7 @@ pub(crate) struct Hints {
     pub num_pcs: Vec<u32>,
     pub num_regs: [u64; 4],
     pub widen_regs: [u64; 4],
+    pub widen_params: [u64; 4],
     /// See `ProtoJit::hole_regs`.
     pub hole_regs: [u64; 4],
     /// Pcs that kept leaving native code where nothing can be widened (see
@@ -359,6 +360,7 @@ pub(super) fn assumed<L: Lang>(
         num_pcs: &nums,
         num_regs: RegSet::from_bits(h.num_regs),
         widen_regs: RegSet::from_bits(h.widen_regs),
+        widen_params: RegSet::from_bits(h.widen_params),
         hole_regs: RegSet::from_bits(h.hole_regs),
         speculate: h.speculate,
         aot: h.aot,

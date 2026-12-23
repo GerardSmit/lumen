@@ -63,33 +63,34 @@ impl Walk {
     /// A hole is an element the prototypes do not have either, which reads as `undefined`. There are
     /// none to skip when `whole`.
     fn source(self, whole: bool) -> String {
-        let has = if whole { "" } else { "if(v!==undefined||k in a)" };
+        let has = if whole { "" } else { "if(v!==undefined||i in a)" };
         let (has, each, end) = match self {
-            Walk::ForEach => (has, "f(v,k,a)", ""),
-            Walk::Some => (has, "if(f(v,k,a))return true", "return false"),
-            Walk::Every => (has, "if(!f(v,k,a))return false", "return true"),
-            Walk::Find => ("", "if(f(v,k,a))return v", ""),
-            Walk::FindIndex => ("", "if(f(v,k,a))return k", "return -1"),
+            Walk::ForEach => (has, "f(v,i,a)", ""),
+            Walk::Some => (has, "if(f(v,i,a))return true", "return false"),
+            Walk::Every => (has, "if(!f(v,i,a))return false", "return true"),
+            Walk::Find => ("", "if(f(v,i,a))return v", ""),
+            Walk::FindIndex => ("", "if(f(v,i,a))return i", "return -1"),
             // Holes at the end are part of the length only.
-            Walk::Map if !whole => (has, "r[k]=f(v,k,a)", "if(r.length!==n)r.length=n;return r"),
-            Walk::Map => (has, "r[k]=f(v,k,a)", "return r"),
-            Walk::Filter => (has, "if(f(v,k,a))r[j++]=v", "return r"),
-            Walk::Reduce => (has, "r=f(r,v,k,a)", "return r"),
-            Walk::FlatMap => (has, "j(r,f(v,k,a))", "return r"),
-            Walk::From => ("", "r[k]=f(v,k)", "return r"),
+            Walk::Map if !whole => (has, "r[i]=f(v,i,a)", "if(r.length!==m)r.length=m;return r"),
+            Walk::Map => (has, "r[i]=f(v,i,a)", "return r"),
+            Walk::Filter => (has, "if(f(v,i,a))r[o++]=v", "return r"),
+            Walk::Reduce => (has, "r=f(r,v,i,a)", "return r"),
+            Walk::FlatMap => (has, "j(r,f(v,i,a))", "return r"),
+            Walk::From => ("", "r[i]=f(v,i)", "return r"),
             Walk::Sort => return SORT.into(),
             Walk::Values => return through("f(v,v,a)", ""),
             Walk::Entries => return through("f(v[1],v[0],a)", ""),
             Walk::Each => return through("r[k]=f(v,k++)", "return r"),
         };
         let takes = if self == Walk::Reduce { "f,r,a,n,k" } else { "f,a,n,k,r,j" };
-        let made = match self {
-            Walk::Map => "r=[];",
-            Walk::Filter => "r=[];j=0;",
-            _ => "",
+        // The loop counts in variables of its own: a parameter that is not given is no number.
+        let (made, own, given) = match self {
+            Walk::Map => ("r=[];", "", ""),
+            Walk::Filter => ("r=[];o=0;", ",o", "o=+j;"),
+            _ => ("", "", ""),
         };
-        let all = if whole { String::new() } else { format!("if(n===undefined){{{made}n=a.length;k=0}}") };
-        format!("function w({takes}){{\"use strict\";{all}for(;k<n;k++){{const v=a[k];{has}{each}}}{end}}}")
+        let all = if whole { String::new() } else { format!("if(n===undefined){{{made}m=a.length;i=0}}else") };
+        format!("function w({takes}){{\"use strict\";let i,m{own};{all}{{{given}m=+n;i=+k}}for(;i<m;i++){{const v=a[i];{has}{each}}}{end}}}")
     }
 
     /// Whether it is right for every array that the method may be called on.

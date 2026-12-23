@@ -2527,8 +2527,11 @@ pub struct ProtoJit {
     num_pcs: RefCell<Vec<u32>>,
     /// Registers whose entry values were not the integers the code assumed: numbers there.
     num_regs: Cell<[u64; 4]>,
-    /// Registers that stay boxed (their entry guards failed).
+    /// Registers that stay boxed (their guards at the entry of a loop failed).
     widen_regs: Cell<[u64; 4]>,
+    /// Registers whose values in a call were of other kinds: what comes in stays boxed, what the
+    /// function writes there does not.
+    widen_params: Cell<[u64; 4]>,
     /// Registers that held a denied tag when a loop was entered: their checked moves check.
     hole_regs: Cell<[u64; 4]>,
     /// Pcs that left native code `DEOPT_LIMIT` times without a speculation to widen there (a
@@ -2715,6 +2718,7 @@ impl ProtoJit {
             num_pcs: self.num_pcs.borrow().clone(),
             num_regs: self.num_regs.get(),
             widen_regs: self.widen_regs.get(),
+            widen_params: self.widen_params.get(),
             hole_regs: self.hole_regs.get(),
             exit_pcs: self.exit_pcs.borrow().clone(),
             loose_pcs: self.loose_pcs.borrow().clone(),
@@ -3718,7 +3722,8 @@ fn entry_failed<L: Lang>(th: &Thread<L>, p: &Proto<L>, native: &Native, entry: u
         return;
     }
     let spec = L::JIT.expect("jit spec");
-    let mut wide = p.jit.widen_regs.get();
+    let widened = if entry == 0 { &p.jit.widen_params } else { &p.jit.widen_regs };
+    let mut wide = widened.get();
     let mut nums = p.jit.num_regs.get();
     let list = native.entries.get(entry).map_or(&[][..], |v| &v[..]);
     let mut any = false;
@@ -3752,7 +3757,7 @@ fn entry_failed<L: Lang>(th: &Thread<L>, p: &Proto<L>, native: &Native, entry: u
             }
         }
     }
-    p.jit.widen_regs.set(wide);
+    widened.set(wide);
     p.jit.num_regs.set(nums);
     let n = p.jit.entry_fails.get() + 1;
     p.jit.entry_fails.set(n);
@@ -4765,7 +4770,7 @@ fn poll_words<L: Lang>(p: &Proto<L>) {
     match code.and_then(fits).and_then(load) {
         Ok(l) => {
             if log_enabled() {
-                log(format_args!("{} on words: {} bytes at {:p}", p.label(), l.len, l.start));
+                log(format_args!("{} on words: {} bytes at {:p}, {} rare at {:p}", p.label(), l.len, l.start, l.rare.1, l.rare.0));
             }
             caches::installed(p, &rest.cells);
             let code = Rc::new(Native::of(rest, l.entry, l.keep));

@@ -84,6 +84,26 @@ static QUICK: [Quick; COUNT] = {
     ]
 };
 
+/// A native constructor, and what makes in its usual case what `new` of it gives: from the `prototype` it has and the
+/// arguments. `None`, nothing having changed, when the constructor itself has to run.
+pub(super) type Maker = (NativeFn, fn(&mut Interp, Gc, &[Value]) -> Option<Value>);
+
+static MAKERS: [&[Maker]; 3] = [&super::collections::MAKERS, &typedarray::MAKERS, &super::date::MAKERS];
+
+/// `new callee(...args)` for a native constructor in its usual case.
+pub(crate) fn construct(i: &mut Interp, callee: &Value, args: &[Value]) -> Option<Value> {
+    let Value::Obj(f) = callee else { return None };
+    let (make, proto) = {
+        let b = f.try_borrow().ok()?;
+        let Callable::Native(native) = b.call else { return None };
+        let (_, make) = MAKERS.iter().copied().flatten().find(|(f, _)| *f as usize == native as usize)?;
+        let proto = i.maker_proto.get(&b.props, "prototype").filter(|p| !p.accessor())?.value();
+        let Value::Obj(proto) = proto else { return None };
+        (*make, proto)
+    };
+    make(i, proto, args)
+}
+
 fn find(f: NativeFn) -> Option<usize> {
     QUICK.iter().position(|q| q.native as usize == f as usize)
 }
@@ -538,6 +558,13 @@ fn entries(i: &mut Interp, _: &Value, args: &[Value]) -> Option<Value> {
 fn fill(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
     let Value::Obj(o) = this else { return None };
     let Value::Num(n) = args[0] else { return None };
+    if let Some(len) = typedarray::win_len(o) {
+        let from = position(args.get(1), len, 0)?;
+        let to = position(args.get(2), len, len)?;
+        if from >= to || typedarray::win_fill_elements(o, n, from, to) {
+            return Some(this.clone());
+        }
+    }
     let info = *i.typed_arrays.get(&(Gc::as_ptr(o) as usize))?;
     let len = i.ta_len(&info)?;
     if info.kind.is_bigint() || i.buffer_immutable(info.buffer) {

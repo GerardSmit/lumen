@@ -453,6 +453,11 @@ pub(crate) fn array_elems(i: &Interp, v: &Value, mut push: impl FnMut(Value)) ->
     let Ok(b) = (unsafe { o.try_borrow_unguarded() }) else {
         return false;
     };
+    let run = b.props.packed_elements().and_then(|all| all.get(..len as usize));
+    if let Some(run) = run.filter(|run| !run.iter().any(|p| p.is_hole())) {
+        run.iter().for_each(|p| push(p.unpack()));
+        return true;
+    }
     // Pass 1: every element readable without user code.
     let mut holes = false;
     for k in 0..len {

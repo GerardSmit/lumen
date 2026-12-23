@@ -1317,7 +1317,7 @@ fn predict_boxed_arithmetic<L: Lang>(
 
 /// Entry assumptions: the registers' current values for those live at the entry that asked
 /// (`header`, or pc 0), parameters by their current values, other registers live at pc 0 boxed
-/// (nil), and `widen_regs` boxed.
+/// (nil), and `widen_regs` boxed, as are `widen_params` where they come in.
 pub(crate) struct Assume<'a> {
     pub regs: &'a [Held],
     pub header: Option<usize>,
@@ -1330,6 +1330,7 @@ pub(crate) struct Assume<'a> {
     /// Registers that enter as numbers, whatever integers they hold (`JitSpec::num_ints`).
     pub num_regs: RegSet,
     pub widen_regs: RegSet,
+    pub widen_params: RegSet,
     /// Registers that may hold a denied tag at a loop entry (see [`Analysis::entry_holes`]).
     pub hole_regs: RegSet,
     /// Guard operands of unknown kinds as numbers (`arith_numeric`).
@@ -1724,7 +1725,7 @@ pub(crate) fn analyze<L: Lang>(p: &Frozen<L>, spec: &JitSpec, assume: Assume<'_>
         }
     }
     // A parameter the code tests for nil may be missing in a call: it enters boxed.
-    let mut nil_params = RegSet::default();
+    let mut nil_params = assume.widen_params;
     for (_, i) in insns.iter().filter(|(_, i)| i.op() == Some(Op::JumpIfNil) && i.a() < p.nparams as usize) {
         nil_params.insert(i.a());
     }

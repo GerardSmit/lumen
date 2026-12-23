@@ -1043,6 +1043,9 @@ pub struct Interp {
     pub(crate) lang: crate::eval::fastpaths::LangCaches,
     /// The TypedArray `length`/`byteLength`/`byteOffset`/`buffer` read guard (`ta_meta`).
     pub(crate) ta_meta: ta_meta::TaMetaCaches,
+    /// Where native constructors have their `prototype`.
+    #[cfg(feature = "jit")]
+    pub(crate) maker_proto: crate::eval::fastpaths::SlotCache,
     /// ArrayBuffer byte storage (the shared `lumen_common::buffer::ByteStore`), keyed by the
     /// ArrayBuffer object's pointer; a detached buffer has no entry. Immutable buffers (from
     /// `transferToImmutable`/`sliceToImmutable`) are readonly stores, resizable ones have a max.
@@ -2093,6 +2096,8 @@ impl Interp {
             extra_protos: Default::default(),
             lang: Default::default(),
             ta_meta: Default::default(),
+            #[cfg(feature = "jit")]
+            maker_proto: Default::default(),
             array_buffers: Default::default(),
             shared_buffers: Default::default(),
             // Without shared memory nothing could wake the only agent there is.
@@ -7195,8 +7200,7 @@ impl Interp {
         let mut views = false;
         while let Some(p) = crate::value::take_died() {
             if self.gc_tracked.get(&p).is_some_and(|w| w.strong_count() == 0) {
-                views |= self.typed_arrays.contains_key(&p);
-                self.forget_object(p);
+                views |= self.forget_object(p);
             }
         }
         if views {

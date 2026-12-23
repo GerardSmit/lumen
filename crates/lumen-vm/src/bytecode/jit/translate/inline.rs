@@ -1942,21 +1942,23 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 let obj = self.read(body, s, ib)?;
                 let es = L::JIT_ELEM?;
                 let (last, next) = (at + i.len as usize - 1, at + i.len as usize);
-                if self.any_key(q, at, &i, index) && body.resumes() {
+                let path = self.seen_path(q, at, &i);
+                let grew = !self.aot && body.resumes() && q.jit.elem_grew(last);
+                let puts = !self.aot && body.resumes() && !matches!(path, ElemPath::View(_)) && es.put.is_some();
+                let likely = puts && self.likely_number(q, last, index);
+                if !likely && self.any_key(q, at, &i, index) && body.resumes() {
                     let put = es.put.filter(|_| v.unmade() || self.stretch.wide());
                     if let Some(f) = put.or(es.set_key) {
                         self.word_call(body, s, (at, next, None), f, Some(obj), &[v, index])?;
                         return Some(Flow::Next);
                     }
                 }
-                let index = self.value_num(index, bail)?;
-                let path = self.seen_path(q, at, &i);
-                let grew = !self.aot && body.resumes() && q.jit.elem_grew(last);
-                let puts = !self.aot && body.resumes() && !matches!(path, ElemPath::View(_)) && es.put.is_some();
+                let index = if likely { index } else { Iv::Num(self.value_num(index, bail)?) };
                 if puts && (grew && v.unmade() || self.stretch.wide()) {
                     self.put_elem(body, s, (at, next), obj, index, v, grew)?;
                     return Some(Flow::Next);
                 }
+                let Iv::Num(index) = index else { return None };
                 if let Some(f) = es.append.filter(|_| grew && !v.unmade()) {
                     self.word_call(body, s, (at, next, None), f, Some(obj), &[v, Iv::Num(index)])?;
                     return Some(Flow::Next);
@@ -2191,7 +2193,13 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     Self::set(s, ia, v)?;
                     return Some(Flow::Next);
                 }
-                let text = es.text.filter(|_| !self.aot && !self.stretch.wide() && q.jit.elem_text(at + i.len as usize - 1));
+                let last = at + i.len as usize - 1;
+                if let Some(f) = es.get_key.filter(|_| self.likely_number(q, last, idx)) {
+                    let w = self.elem_by_word(body, s, at, f, obj, idx)?;
+                    Self::set(s, ia, Iv::Word(w, es.words))?;
+                    return Some(Flow::Next);
+                }
+                let text = es.text.filter(|_| !self.aot && !self.stretch.wide() && q.jit.elem_text(last));
                 if let Some(f) = text.or(es.get_key.filter(|_| self.any_key(q, at, &i, idx))) {
                     let v = self.word_call(body, s, (at, at + i.len as usize, Some(ia)), f, Some(obj), &[idx])?;
                     Self::set(s, ia, v)?;
@@ -2920,6 +2928,43 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     /// site had keys that are no numbers, or one failed here.
     fn any_key(&self, q: &Frozen<L>, at: usize, i: &crate::bytecode::Insn, key: Iv) -> bool {
         !self.aot && !matches!(key, Iv::Num(_)) && (self.unmade_text(key) || q.jit.elem_named(at + i.len as usize - 1) || self.stretch.wide())
+    }
+
+    /// Whether code that is to take any key for the element access ending at `last` of `q` had better see
+    /// first whether `key` is a number: it is not known, and all there were are numbers.
+    fn likely_number(&self, q: &Frozen<L>, last: usize, key: Iv) -> bool {
+        !self.aot && self.stretch.wide() && !matches!(key, Iv::Num(_)) && !key.unmade() && !q.jit.elem_named(last)
+    }
+
+    /// The word `w` as a number, on to `other` when it is none.
+    fn number_or(&mut self, words: PackFns, w: V, other: Block) -> V {
+        let number = self.word_is_num(words.layout, w);
+        let on = self.fb.create_block();
+        self.fb.brif(number, on, &[], other, &[]);
+        self.fb.switch_to_block(on);
+        self.fb.convert(ConvOp::Bitcast, Type::F64, w)
+    }
+
+    /// The word of the element of `obj` under `key`, which `likely_number` says something about, for the
+    /// instruction at `at` of `body`. `f` gives those that code finds not at once.
+    fn elem_by_word(&mut self, body: &Body<'_, L>, s: &mut State, at: usize, f: crate::bytecode::jit::WordFn, obj: Iv, key: Iv) -> Option<V> {
+        let es = L::JIT_ELEM?;
+        let mut bail = body.bail.get();
+        if !s.writes.is_empty() {
+            bail = self.flush(body, s, at)?;
+        }
+        let hole = self.i64c(es.words.layout.hole as i64);
+        let given = [self.word_of(obj, es.words, bail)?, self.word_of(key, es.words, bail)?, hole];
+        let addr = self.value_addr(obj, es.tags, bail)?;
+        let miss = self.fb.create_block();
+        let index = self.number_or(es.words, given[1], miss);
+        let w = es.get_fn(false)(&mut self.fb, addr, index, miss);
+        self.or_leaf(Type::I64, w, miss, |t| {
+            let w = t.call_word(&f, &given, f.call_effects());
+            let found = t.fb.icmp(IntCC::Ne, w, hole);
+            t.guard_or(found, bail);
+            Some(w)
+        })
     }
 
     /// The path of an element access of `q` by what it saw, unless the instruction evaluated is

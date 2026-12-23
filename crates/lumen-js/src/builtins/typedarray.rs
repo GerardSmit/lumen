@@ -306,6 +306,57 @@ fn store_with_max(store: ByteStore, max: Option<usize>) -> ByteStore {
     }
 }
 
+fn array_buffer_ctor(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
+    if !i.constructing {
+        return Err(i.make_error("TypeError", "ArrayBuffer constructor requires 'new'"));
+    }
+    // ToIndex(length): NaN → 0, truncate; negative or non-finite is a RangeError.
+    let n = ab(i.to_number(&arg(a, 0)))?;
+    let n = if n.is_nan() { 0.0 } else { n.trunc() };
+    if n < 0.0 || !n.is_finite() {
+        return Err(i.make_error("RangeError", "Invalid ArrayBuffer length"));
+    }
+    // GetArrayBufferMaxByteLengthOption: coerced before the object is created.
+    let max: Option<f64> = if let Value::Obj(_) = arg(a, 1) {
+        let mbl = ab(i.get_member(&arg(a, 1), "maxByteLength"))?;
+        if matches!(mbl, Value::Undefined) {
+            None
+        } else {
+            let m = ab(i.to_number(&mbl))?;
+            let m = if m.is_nan() { 0.0 } else { m.trunc() };
+            if m < 0.0 || !m.is_finite() {
+                return Err(i.make_error("RangeError", "Invalid maxByteLength"));
+            }
+            Some(m)
+        }
+    } else {
+        None
+    };
+    if let Some(m) = max {
+        if m < n {
+            return Err(i.make_error("RangeError", "maxByteLength is below the length"));
+        }
+    }
+    // OrdinaryCreateFromConstructor: new.target's prototype is read (observably) before the
+    // data block is allocated, so a poisoned getter beats an allocation RangeError.
+    let obj = new_from_ctor(i, "ArrayBuffer")?;
+    if n as usize > MAX_BUFFER_BYTES || max.is_some_and(|m| m as usize > MAX_BUFFER_BYTES) {
+        return Err(i.make_error("RangeError", "ArrayBuffer allocation too large"));
+    }
+    let len = n as usize;
+    let p = Gc::as_ptr(&obj) as usize;
+    i.gc_track(&obj);
+    i.array_buffers
+        .insert(p, new_store(len, max.map(|m| m as usize)).into());
+    set_internal(
+        &obj,
+        "\u{0}ab_max_byte_length",
+        Value::Num(max.unwrap_or(n)),
+    );
+    set_internal(&obj, "\u{0}ab_resizable", Value::Bool(max.is_some()));
+    Ok(Value::Obj(obj))
+}
+
 /// `len` zero bytes, resizable up to `max` when given.
 fn new_store(len: usize, max: Option<usize>) -> ByteStore {
     store_with_max(ByteStore::zeroed(len), max)
@@ -335,7 +386,12 @@ pub(crate) fn array_buffer_from_vec(i: &mut Interp, bytes: Vec<u8>) -> Value {
 
 /// A new ArrayBuffer object over `store`; its maxByteLength / resizable slots mirror the store.
 pub(crate) fn array_buffer_from_store(i: &mut Interp, store: StoreSlot) -> (Value, usize) {
-    let obj = Object::new(i.extra_protos.get("ArrayBuffer").cloned());
+    let proto = i.extra_protos.get("ArrayBuffer").cloned();
+    array_buffer_on(i, proto, store)
+}
+
+fn array_buffer_on(i: &mut Interp, proto: Option<Gc>, store: StoreSlot) -> (Value, usize) {
+    let obj = Object::new(proto);
     let p = Gc::as_ptr(&obj) as usize;
     i.gc_track(&obj);
     // byteLength/detached derive from the side table; only max/resizable need stored slots, hidden
@@ -599,56 +655,7 @@ pub(super) fn install_array_buffer(it: &mut Interp) {
         let store = ByteStore::new(slice).readonly();
         Ok(array_buffer_from_store(i, store.into()).0)
     });
-    let ctor = it.make_native("ArrayBuffer", 1, |i, _t, a| {
-        if !i.constructing {
-            return Err(i.make_error("TypeError", "ArrayBuffer constructor requires 'new'"));
-        }
-        // ToIndex(length): NaN → 0, truncate; negative or non-finite is a RangeError.
-        let n = ab(i.to_number(&arg(a, 0)))?;
-        let n = if n.is_nan() { 0.0 } else { n.trunc() };
-        if n < 0.0 || !n.is_finite() {
-            return Err(i.make_error("RangeError", "Invalid ArrayBuffer length"));
-        }
-        // GetArrayBufferMaxByteLengthOption: coerced before the object is created.
-        let max: Option<f64> = if let Value::Obj(_) = arg(a, 1) {
-            let mbl = ab(i.get_member(&arg(a, 1), "maxByteLength"))?;
-            if matches!(mbl, Value::Undefined) {
-                None
-            } else {
-                let m = ab(i.to_number(&mbl))?;
-                let m = if m.is_nan() { 0.0 } else { m.trunc() };
-                if m < 0.0 || !m.is_finite() {
-                    return Err(i.make_error("RangeError", "Invalid maxByteLength"));
-                }
-                Some(m)
-            }
-        } else {
-            None
-        };
-        if let Some(m) = max {
-            if m < n {
-                return Err(i.make_error("RangeError", "maxByteLength is below the length"));
-            }
-        }
-        // OrdinaryCreateFromConstructor: new.target's prototype is read (observably) before the
-        // data block is allocated, so a poisoned getter beats an allocation RangeError.
-        let obj = new_from_ctor(i, "ArrayBuffer")?;
-        if n as usize > MAX_BUFFER_BYTES || max.is_some_and(|m| m as usize > MAX_BUFFER_BYTES) {
-            return Err(i.make_error("RangeError", "ArrayBuffer allocation too large"));
-        }
-        let len = n as usize;
-        let p = Gc::as_ptr(&obj) as usize;
-        i.gc_track(&obj);
-        i.array_buffers
-            .insert(p, new_store(len, max.map(|m| m as usize)).into());
-        set_internal(
-            &obj,
-            "\u{0}ab_max_byte_length",
-            Value::Num(max.unwrap_or(n)),
-        );
-        set_internal(&obj, "\u{0}ab_resizable", Value::Bool(max.is_some()));
-        Ok(Value::Obj(obj))
-    });
+    let ctor = it.make_native("ArrayBuffer", 1, array_buffer_ctor);
     ctor.borrow_mut().props.insert(
         "prototype",
         Property::data(Value::Obj(proto.clone()), false, false, false),
@@ -1749,18 +1756,57 @@ fn ta_construct(i: &mut Interp, args: &[Value], kind: TaKind) -> Result<Value, V
     Ok(Value::Obj(obj))
 }
 
-/// `new callee(...args)` where `callee` is a constructor of typed arrays and the arguments are a buffer
-/// of fixed length and whole numbers that lie in it.
+/// `n` when it is a whole number that an index can be.
 #[cfg(feature = "jit")]
-pub(crate) fn construct_view(i: &mut Interp, callee: &Value, args: &[Value]) -> Option<Value> {
-    let (Value::Obj(f), [Value::Obj(buffer), rest @ ..]) = (callee, args) else { return None };
-    let (kind, proto) = {
-        let f = f.try_borrow().ok()?;
-        let Callable::Native(native) = f.call else { return None };
-        let kind = constructor_kind(native)?;
-        let Value::Obj(proto) = f.props.get("prototype").filter(|p| !p.accessor())?.value() else { return None };
-        (kind, proto)
+fn whole(n: f64) -> Option<usize> {
+    (n >= 0.0 && n <= f64::from(u32::MAX) && n.trunc() == n).then_some(n as usize)
+}
+
+/// See [`super::quick::construct`].
+#[cfg(feature = "jit")]
+fn usual_buffer(i: &mut Interp, proto: Gc, args: &[Value]) -> Option<Value> {
+    let [Value::Num(n)] = args else { return None };
+    let n = whole(*n).filter(|n| *n <= MAX_BUFFER_BYTES)?;
+    i.release_dead();
+    Some(array_buffer_on(i, Some(proto), ByteStore::zeroed(n).into()).0)
+}
+
+/// `new C(...args)` for the constructor of the typed arrays of `kind`, in the usual case (see
+/// [`super::quick::construct`]).
+#[cfg(feature = "jit")]
+fn usual_view(i: &mut Interp, proto: Gc, args: &[Value], kind: TaKind) -> Option<Value> {
+    let size = kind.elsize();
+    let store = match args {
+        [] | [Value::Undefined] => ByteStore::zeroed(0),
+        [Value::Num(n), ..] => ByteStore::zeroed(whole(*n)?.checked_mul(size).filter(|n| *n <= MAX_BUFFER_BYTES)?),
+        [Value::Obj(buffer), rest @ ..] if i.array_buffers.contains_key(&(Gc::as_ptr(buffer) as usize)) => {
+            return view_of(i, proto, buffer, rest, kind);
+        }
+        [Value::Obj(from), ..] => match i.typed_arrays.get(&(Gc::as_ptr(from) as usize)) {
+            Some(info) if info.kind == kind => {
+                let (from, len) = (info.offset, i.ta_len(info)? * size);
+                ByteStore::new(i.with_buffer_bytes(info.buffer, |all| all.get(from..from + len).map(<[u8]>::to_vec))??)
+            }
+            Some(_) => return None,
+            None => ByteStore::new(list_bytes(i, &args[0], kind)?),
+        },
+        _ => return None,
     };
+    // The buffer is one of the realm of the constructor.
+    if i.multi_realm() {
+        return None;
+    }
+    i.release_dead();
+    let len = store.len() / size;
+    let (buffer, at) = array_buffer_from_store(i, store.into());
+    let view = make_view(i, Some(proto), TaInfo { buffer: at, offset: 0, len, kind, track: false }, buffer);
+    win_fill(i, &view);
+    Some(Value::Obj(view))
+}
+
+/// The view of `kind` on a buffer of fixed length, from and of whole numbers that lie in it.
+#[cfg(feature = "jit")]
+fn view_of(i: &mut Interp, proto: Gc, buffer: &Gc, rest: &[Value], kind: TaKind) -> Option<Value> {
     let at = Gc::as_ptr(buffer) as usize;
     let bytes = i.array_buffers.get(&at)?.len();
     if buffer.try_borrow().ok()?.props.get("\u{0}ab_resizable").is_some_and(|p| matches!(p.value(), Value::Bool(true))) {
@@ -1768,7 +1814,7 @@ pub(crate) fn construct_view(i: &mut Interp, callee: &Value, args: &[Value]) -> 
     }
     let whole = |v: Option<&Value>, none: usize| match v {
         None | Some(Value::Undefined) => Some(none),
-        Some(Value::Num(n)) if *n >= 0.0 && *n <= f64::from(u32::MAX) && n.trunc() == *n => Some(*n as usize),
+        Some(Value::Num(n)) => whole(*n),
         _ => None,
     };
     let size = kind.elsize();
@@ -1908,6 +1954,13 @@ macro_rules! ta_ctors {
         $(fn $name(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
             ta_construct(i, a, TaKind::$kind)
         })*
+
+        /// The constructors of typed arrays and buffers (see [`super::quick::construct`]).
+        #[cfg(feature = "jit")]
+        pub(super) const MAKERS: [super::quick::Maker; 13] = [
+            $(($name, |i, proto, args| usual_view(i, proto, args, TaKind::$kind)),)*
+            (array_buffer_ctor, usual_buffer),
+        ];
 
         /// The kind of the views that `f` constructs.
         #[cfg(feature = "jit")]
@@ -2649,8 +2702,26 @@ pub(crate) fn win_len(o: &Gc) -> Option<usize> {
 /// writable.
 #[inline]
 pub(crate) fn win_set(o: &Gc, idx: usize, n: f64) -> bool {
+    win_write(o, idx, idx.saturating_add(1), |kind, b| kind.write(n, b))
+}
+
+/// `n` in the elements `from..to` as [`win_set`] writes one.
+#[cfg(feature = "jit")]
+pub(super) fn win_fill_elements(o: &Gc, n: f64, from: usize, to: usize) -> bool {
+    win_write(o, from, to, |kind, b| {
+        let mut pattern = [0u8; 8];
+        let pattern = &mut pattern[..kind.elsize()];
+        kind.write(n, pattern);
+        lumen_common::scan::fill_pattern(b, pattern);
+    })
+}
+
+/// Let `write` set the elements `from..to` of a view with a record, if it has them and its store is quietly
+/// writable.
+#[inline(always)]
+fn win_write(o: &Gc, from: usize, to: usize, write: impl FnOnce(TaKind, &mut [u8])) -> bool {
     win_with(o, |e| {
-        if idx >= e.len {
+        if to > e.len || from > to {
             return None;
         }
         // SAFETY: see `win_get`.
@@ -2662,9 +2733,9 @@ pub(crate) fn win_set(o: &Gc, idx: usize, n: f64) -> bool {
         // SAFETY: as in `win_get`, and `quiet_for_write` means no guard, lend or snapshot aliases
         // the bytes; the pointer comes from a store marked as escaping (see `win_fill`).
         let b = unsafe {
-            std::slice::from_raw_parts_mut(st.as_ptr_ro().cast_mut().add(e.off + idx * es), es)
+            std::slice::from_raw_parts_mut(st.as_ptr_ro().cast_mut().add(e.off + from * es), (to - from) * es)
         };
-        e.kind.write(n, b);
+        write(e.kind, b);
         Some(())
     })
     .is_some()

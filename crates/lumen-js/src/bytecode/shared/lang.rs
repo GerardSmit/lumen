@@ -116,10 +116,13 @@ impl JsLang {
 
     /// [`Lang::get_field_fast`] past the first way of the cache.
     #[inline(never)]
-    fn other_field(&self, o: &crate::value::Gc, name: &Value, ic: &Cell<IcState>) -> Option<Value> {
+    fn other_field(&mut self, o: &crate::value::Gc, name: &Value, ic: &Cell<IcState>) -> Option<Value> {
         let name = self.field_text(name);
         if name == "length" {
-            return self.0.plain_length(o);
+            return self.0.plain_length(o).or_else(|| {
+                // The next read finds it there.
+                crate::builtins::typedarray::win_fill(&mut self.0, o).then(|| self.0.plain_length(o))?
+            });
         }
         if let Some(v) = self.0.view_field(o, &name) {
             return Some(v);
