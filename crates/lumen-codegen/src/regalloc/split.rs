@@ -7,7 +7,7 @@
 //! else keeps the two in step.
 //!
 //! The pieces are made of nodes: blocks, cut at the calls that overwrite registers. Rare blocks are
-//! never part of one.
+//! never part of one: a value is in memory in all of them alike.
 
 use super::*;
 use lumen_common::fasthash::FastMap;
@@ -105,7 +105,7 @@ struct Ref {
     late: bool,
 }
 
-/// A node where the value lives.
+/// A node where the value lives; the first of the list stands for all rare ones.
 struct Live {
     node: u32,
     live_in: bool,
@@ -119,12 +119,17 @@ struct Live {
     gain: f64,
 }
 
-/// A way from one node to another along which the value lives, by index in the list of [`Live`].
+/// The rare nodes in the list of [`Live`].
+const RARE: u32 = 0;
+
+/// A way from one node to another along which the value lives, by index in the list of [`Live`]. One
+/// from a rare node to another is not listed.
 #[derive(Clone, Copy)]
 struct Way {
     from: u32,
     to: u32,
     cost: f64,
+    nodes: (u32, u32),
 }
 
 #[derive(Clone, Copy, Default)]
@@ -137,11 +142,120 @@ struct Held {
     stores: bool,
 }
 
+/// A group of nodes the value could have the register `reg` in.
 struct Plan {
     gain: f64,
     reg: PReg,
-    nodes: Vec<(u32, bool, bool)>,
+    /// In [`Room::picked`].
+    nodes: std::ops::Range<usize>,
     stores: bool,
+}
+
+/// A node of a value while one register is looked at.
+#[derive(Clone, Copy, Default)]
+struct Spot {
+    /// The register is free up to the last reference, and from the first one.
+    until: bool,
+    from: bool,
+    /// It is, or between them.
+    kept: bool,
+    /// Ways of the group it is part of, in and out.
+    ins: u32,
+    outs: u32,
+    /// The value goes from here to where it is not in the register.
+    leaving: bool,
+}
+
+/// A group of nodes, by the node that stands for it.
+#[derive(Clone, Copy)]
+struct Group {
+    gain: f64,
+    exits: f64,
+    can_store: bool,
+    stores: bool,
+    maker: u32,
+}
+
+/// The tables for one register, kept for the next.
+#[derive(Default)]
+struct Room {
+    spots: Vec<Spot>,
+    /// The parents of a union-find over the nodes.
+    up: Vec<u32>,
+    within: Vec<bool>,
+    groups: Vec<Group>,
+    /// The nodes of plans: the group and node, and whether the value is there at the start and the end.
+    picked: Vec<(u32, u32, bool, bool)>,
+    /// Nodes to leave out.
+    out: Vec<u32>,
+}
+
+impl Room {
+    /// Leave the nodes at the ends of the groups out that only pass the value on.
+    fn trim(&mut self, live: &[Live], ways: &[Way], ends: &Ends) {
+        let Room { spots, within, out, .. } = self;
+        let idle = |s: &Spot, n: usize| s.kept && live[n].refs.is_none() && (s.ins == 0 || s.outs == 0);
+        out.clear();
+        out.extend(spots.iter().enumerate().filter(|(n, s)| idle(s, *n)).map(|(n, _)| n as u32));
+        while let Some(n) = out.pop() {
+            if !std::mem::take(&mut spots[n as usize].kept) {
+                continue;
+            }
+            for k in ends.of(n).filter(|&k| within[k as usize]) {
+                let w = &ways[k as usize];
+                let (m, into) = if w.from == n { (w.to, true) } else { (w.from, false) };
+                let s = &mut spots[m as usize];
+                if s.kept {
+                    *(if into { &mut s.ins } else { &mut s.outs }) -= 1;
+                    if idle(s, m as usize) {
+                        out.push(m);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The ways each node is an end of.
+#[derive(Default)]
+struct Ends {
+    offsets: Vec<u32>,
+    ways: Vec<u32>,
+}
+
+impl Ends {
+    fn collect(&mut self, nodes: usize, ways: &[Way]) {
+        self.offsets.clear();
+        self.offsets.resize(nodes + 2, 0);
+        for w in ways {
+            self.offsets[w.from as usize + 2] += 1;
+            self.offsets[w.to as usize + 2] += 1;
+        }
+        for n in 2..self.offsets.len() {
+            self.offsets[n] += self.offsets[n - 1];
+        }
+        self.ways.clear();
+        self.ways.resize(2 * ways.len(), 0);
+        for (k, w) in ways.iter().enumerate() {
+            for n in [w.from, w.to] {
+                let at = &mut self.offsets[n as usize + 1];
+                self.ways[*at as usize] = k as u32;
+                *at += 1;
+            }
+        }
+    }
+
+    fn of(&self, n: u32) -> impl Iterator<Item = u32> + '_ {
+        self.ways[self.offsets[n as usize] as usize..self.offsets[n as usize + 1] as usize].iter().copied()
+    }
+}
+
+fn root(up: &mut [u32], mut x: u32) -> u32 {
+    while up[x as usize] != x {
+        up[x as usize] = up[up[x as usize] as usize];
+        x = up[x as usize];
+    }
+    x
 }
 
 pub(super) struct Input<'a, I: MachInst> {
@@ -174,6 +288,8 @@ pub(super) fn split<I: MachInst>(input: &Input<'_, I>, assigned: &mut [Vec<(u32,
 
     // ----- nodes -----
     let mut nodes: Vec<Node> = Vec::with_capacity(code.blocks.len());
+    // The node each instruction starts in.
+    let mut node_of: Vec<u32> = Vec::with_capacity(code.insts.len());
     let mut first_node = Vec::with_capacity(code.blocks.len() + 1);
     let mut preds: Vec<(u32, u32)> = Vec::new();
     for (bi, b) in code.blocks.iter().enumerate() {
@@ -181,6 +297,7 @@ pub(super) fn split<I: MachInst>(input: &Input<'_, I>, assigned: &mut [Vec<(u32,
         let (mut start, mut call, mut leaves) = (use_pos(b.start), None, None);
         let weight = weight(b.loop_depth, b.cold);
         for i in b.start..b.end {
+            node_of.push(nodes.len() as u32);
             let inst = &code.insts[i];
             if inst.leaves_early() {
                 leaves = leaves.or(Some(i as u32));
@@ -195,7 +312,16 @@ pub(super) fn split<I: MachInst>(input: &Input<'_, I>, assigned: &mut [Vec<(u32,
     }
     first_node.push(nodes.len() as u32);
     let preds = Groups::new(code.blocks.len(), &preds);
-    let node_at = |p: u32| nodes.partition_point(|n| n.start <= p) - 1;
+    debug_assert_eq!(node_of.len(), code.insts.len());
+    let node_at = |p: u32| {
+        let n = node_of[p as usize / 2] as usize;
+        n + usize::from(nodes[n].end < p)
+    };
+    // The rare nodes other ones lead to: a value that lives on there is stored on the way.
+    let entered: Vec<bool> = nodes
+        .iter()
+        .map(|n| n.cold && preds.of(n.block as usize).iter().any(|&b| !code.blocks[b as usize].cold))
+        .collect();
     let last_node = |b: usize| first_node[b + 1] - 1;
 
     // Registers in use somewhere in a node, or overwritten there.
@@ -257,8 +383,15 @@ pub(super) fn split<I: MachInst>(input: &Input<'_, I>, assigned: &mut [Vec<(u32,
         i < list.len() && list[i] <= e
     };
 
-    let mut local = vec![NONE; nodes.len()];
+    // A value's entry for each node, of the list of the value looked at.
+    let mut local: Vec<u32> = nodes.iter().map(|n| if n.cold { RARE } else { NONE }).collect();
     let mut found: Vec<(u32, Piece)> = Vec::new();
+    let (mut live, mut ways, mut used_in, mut held) = (Vec::<Live>::new(), Vec::<Way>::new(), Vec::<u32>::new(), Vec::<Held>::new());
+    let mut rare_in: Vec<u32> = Vec::new();
+    let (mut room, mut ends) = (Room::default(), Ends::default());
+    let mut plans: Vec<Plan> = Vec::new();
+    // The registers with room at the most references.
+    let mut best: Vec<(f64, usize, PReg)> = Vec::new();
     let mut work = 0;
     for &(_, v) in &order {
         if work > MAX_WORK {
@@ -283,13 +416,21 @@ pub(super) fn split<I: MachInst>(input: &Input<'_, I>, assigned: &mut [Vec<(u32,
         let (home, class) = (locs[vi], code.class(VReg(v)));
         let made_at = made_by.map_or_else(|| use_pos(code.blocks[param_of[vi] as usize].start), |(f, _)| def_pos(f.inst as usize));
         let made_node = node_at(made_at) as u32;
-        let mut live: Vec<Live> = Vec::new();
-        let mut odd = false;
+        live.clear();
+        live.push(Live { node: NONE, live_in: false, made: false, start: 0, end: 0, refs: None, gain: 0.0 });
+        rare_in.clear();
         for &(s, e) in &seg_items[seg_offsets[vi] as usize..seg_offsets[vi + 1] as usize] {
             let mut n = node_at(s);
             while n < nodes.len() && nodes[n].start <= e {
                 let node = &nodes[n];
                 let made = n as u32 == made_node;
+                if node.cold {
+                    if entered[n] && s <= node.start && !made {
+                        rare_in.push(n as u32);
+                    }
+                    n += 1;
+                    continue;
+                }
                 local[n] = live.len() as u32;
                 live.push(Live {
                     node: n as u32,
@@ -303,6 +444,7 @@ pub(super) fn split<I: MachInst>(input: &Input<'_, I>, assigned: &mut [Vec<(u32,
                 n += 1;
             }
         }
+        let mut odd = false;
         for &k in mine {
             let r = all[k as usize];
             let i = r.inst as usize;
@@ -312,6 +454,9 @@ pub(super) fn split<I: MachInst>(input: &Input<'_, I>, assigned: &mut [Vec<(u32,
                 OperandKind::Mod => (use_pos(i), def_pos(i)),
             };
             let n = node_at(first);
+            if nodes[n].cold {
+                continue;
+            }
             odd |= n != node_at(last) || local[n] == NONE;
             if odd {
                 break;
@@ -321,40 +466,44 @@ pub(super) fn split<I: MachInst>(input: &Input<'_, I>, assigned: &mut [Vec<(u32,
             (*a, *b) = ((*a).min(first), (*b).max(last));
             l.gain += nodes[n].weight * if r.kind == OperandKind::Mod { 2.0 } else { 1.0 };
         }
-        for l in &mut live {
+        for l in &mut live[1..] {
             // What is loaded is there for a branch out of the middle too.
             if let (Some(j), Some((first, _)), true) = (nodes[l.node as usize].leaves, &mut l.refs, l.live_in) {
                 *first = (*first).min(use_pos(j as usize));
             }
         }
-        let mut ways: Vec<Way> = Vec::new();
-        for (to, l) in live.iter().enumerate().filter(|(_, l)| l.live_in) {
-            let node = &nodes[l.node as usize];
+        ways.clear();
+        for (to, node) in (1u32..).zip(&live[1..]).filter(|(_, l)| l.live_in).map(|(to, l)| (to, l.node)).chain(rare_in.iter().map(|&n| (RARE, n))) {
+            let n = &nodes[node as usize];
             let mut way = |m: u32| {
                 let from = local[m as usize];
                 odd |= from == NONE;
-                ways.push(Way { from, to: to as u32, cost: node.weight.min(nodes[m as usize].weight) });
+                if from != RARE || to != RARE {
+                    ways.push(Way { from, to, cost: n.weight.min(nodes[m as usize].weight), nodes: (m, node) });
+                }
             };
-            match node.call {
-                Some(_) => way(l.node - 1),
-                None => preds.of(node.block as usize).iter().for_each(|&b| way(last_node(b as usize))),
+            match n.call {
+                Some(_) => way(node - 1),
+                None => preds.of(n.block as usize).iter().for_each(|&b| way(last_node(b as usize))),
             }
         }
-        let clear = |local: &mut Vec<u32>| live.iter().for_each(|l| local[l.node as usize] = NONE);
+        for l in &live[1..] {
+            local[l.node as usize] = NONE;
+        }
         if odd {
-            clear(&mut local);
             continue;
         }
 
         // ----- pieces -----
-        let used_in: Vec<u32> = (0..live.len() as u32)
-            .filter(|&k| live[k as usize].refs.is_some() && !nodes[live[k as usize].node as usize].cold)
-            .collect();
-        let mut held = vec![Held::default(); live.len()];
+        used_in.clear();
+        used_in.extend((1u32..).zip(&live[1..]).filter(|(_, l)| l.refs.is_some()).map(|(k, _)| k));
+        held.clear();
+        held.resize(live.len(), Held::default());
+        ends.collect(live.len(), &ways);
         for _ in 0..ROUNDS {
-            let mut plans: Vec<Plan> = Vec::new();
-            // The registers with room at the most references.
-            let mut best: Vec<(f64, usize, PReg)> = Vec::new();
+            plans.clear();
+            room.picked.clear();
+            best.clear();
             for (k, &r) in info.order[class_index(class)].iter().enumerate() {
                 let bit = r.bit();
                 let list = &assigned[bit as usize];
@@ -373,129 +522,101 @@ pub(super) fn split<I: MachInst>(input: &Input<'_, I>, assigned: &mut [Vec<(u32,
             }
             work += used_in.len();
             best.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-            best.truncate(CLOSER);
-            for (_, _, r) in best {
+            for &(_, _, r) in best.iter().take(CLOSER) {
                 let bit = r.bit();
                 let list = &assigned[bit as usize];
                 let free = |s: u32, e: u32| !overlaps(list, s, e) && !clobbered(r, s, e);
-                // Whether the register is free up to the last reference, from the first one, and between.
-                let room: Vec<(bool, bool, bool)> = live
-                    .iter()
-                    .zip(&held)
-                    .map(|(l, h)| {
-                        if nodes[l.node as usize].cold || h.reg.is_some() {
-                            return (false, false, false);
-                        }
-                        if busy[l.node as usize] >> bit & 1 == 0 {
-                            return (true, true, true);
-                        }
-                        match l.refs {
-                            Some((a, b)) => {
-                                let mid = free(a, b);
-                                (mid && free(l.start, b), mid && free(a, l.end), mid)
-                            }
-                            None => {
-                                let all = free(l.start, l.end);
-                                (all, all, false)
-                            }
-                        }
-                    })
-                    .collect();
-                let mut group: Vec<u32> = (0..live.len() as u32).collect();
-                fn root(group: &mut [u32], mut x: u32) -> u32 {
-                    while group[x as usize] != x {
-                        group[x as usize] = group[group[x as usize] as usize];
-                        x = group[x as usize];
+                let Room { spots, up, within, .. } = &mut room;
+                spots.clear();
+                spots.extend(live.iter().zip(&held).map(|(l, h)| {
+                    if l.node == NONE || h.reg.is_some() {
+                        return Spot::default();
                     }
-                    x
-                }
-                let inside = |w: &Way| {
-                    let to = &live[w.to as usize];
-                    room[w.from as usize].1
-                        && room[w.to as usize].0
-                        && nodes[to.node as usize].call.is_none_or(|c| clobbers[bit as usize].binary_search(&def_pos(c as usize)).is_err())
-                };
-                let within: Vec<bool> = ways.iter().map(inside).collect();
-                for (w, _) in ways.iter().zip(&within).filter(|x| *x.1) {
-                    let (a, b) = (root(&mut group, w.from), root(&mut group, w.to));
-                    group[a as usize] = b;
-                }
-                // Nodes at the ends that only pass the value on are left out.
-                let mut kept: Vec<bool> = room.iter().map(|r| r.0 || r.1 || r.2).collect();
-                let (mut ins, mut outs) = (vec![0u32; live.len()], vec![0u32; live.len()]);
-                for (w, _) in ways.iter().zip(&within).filter(|x| *x.1) {
-                    ins[w.to as usize] += 1;
-                    outs[w.from as usize] += 1;
-                }
-                loop {
-                    let mut dropped = false;
-                    for n in 0..live.len() {
-                        dropped |= kept[n] && live[n].refs.is_none() && (ins[n] == 0 || outs[n] == 0);
-                        if live[n].refs.is_none() && (ins[n] == 0 || outs[n] == 0) {
-                            kept[n] = false;
-                        }
-                    }
-                    if !dropped {
-                        break;
-                    }
-                    (ins.fill(0), outs.fill(0));
-                    for (w, _) in ways.iter().zip(&within).filter(|x| *x.1) {
-                        if kept[w.from as usize] && kept[w.to as usize] {
-                            ins[w.to as usize] += 1;
-                            outs[w.from as usize] += 1;
-                        }
+                    let (until, from, between) = if busy[l.node as usize] >> bit & 1 == 0 {
+                        (true, true, true)
+                    } else if let Some((a, b)) = l.refs {
+                        let mid = free(a, b);
+                        (mid && free(l.start, b), mid && free(a, l.end), mid)
+                    } else {
+                        let all = free(l.start, l.end);
+                        (all, all, false)
+                    };
+                    Spot { until, from, kept: until || from || between, ..Spot::default() }
+                }));
+                up.clear();
+                up.extend(0..live.len() as u32);
+                within.clear();
+                for w in &ways {
+                    let inside = spots[w.from as usize].from
+                        && spots[w.to as usize].until
+                        && nodes[w.nodes.1 as usize].call.is_none_or(|c| clobbers[bit as usize].binary_search(&def_pos(c as usize)).is_err());
+                    within.push(inside);
+                    if inside {
+                        let (a, b) = (root(up, w.from), root(up, w.to));
+                        up[a as usize] = b;
+                        spots[w.to as usize].ins += 1;
+                        spots[w.from as usize].outs += 1;
                     }
                 }
-                let joined = |k: usize, w: &Way| within[k] && kept[w.from as usize] && kept[w.to as usize];
-                let mut gain = vec![0f64; live.len()];
-                let (mut exits, mut can_store) = (vec![0f64; live.len()], vec![true; live.len()]);
-                let mut leaving = vec![false; live.len()];
-                let mut maker = vec![NONE; live.len()];
-                for n in (0..live.len()).filter(|&n| kept[n]) {
-                    let g = root(&mut group, n as u32) as usize;
-                    gain[g] += live[n].gain;
+                room.trim(&live, &ways, &ends);
+                let Room { spots, up, within, groups, picked, .. } = &mut room;
+                groups.clear();
+                groups.resize(live.len(), Group { gain: 0.0, exits: 0.0, can_store: true, stores: false, maker: NONE });
+                for n in (1..live.len()).filter(|&n| spots[n].kept) {
+                    let g = &mut groups[root(up, n as u32) as usize];
+                    g.gain += live[n].gain;
                     if live[n].made {
-                        maker[g] = n as u32;
-                    } else if ins[n] == 0 {
-                        gain[g] -= nodes[live[n].node as usize].weight;
+                        g.maker = n as u32;
+                    } else if spots[n].ins == 0 {
+                        g.gain -= nodes[live[n].node as usize].weight;
                     }
                 }
-                for (k, w) in ways.iter().enumerate().filter(|&(k, w)| !joined(k, w)) {
-                    if kept[w.to as usize] && ins[w.to as usize] != 0 {
-                        gain[root(&mut group, w.to) as usize] -= w.cost;
+                for (w, &inside) in ways.iter().zip(within.iter()) {
+                    let (from, to) = (spots[w.from as usize], spots[w.to as usize]);
+                    if inside && from.kept && to.kept {
+                        continue;
                     }
-                    if kept[w.from as usize] {
-                        let g = root(&mut group, w.from) as usize;
-                        exits[g] += w.cost;
-                        leaving[w.from as usize] = true;
-                        can_store[g] &= room[w.from as usize].1;
+                    if to.kept && to.ins != 0 {
+                        groups[root(up, w.to) as usize].gain -= w.cost;
                     }
-                    let _ = k;
+                    if from.kept {
+                        let g = &mut groups[root(up, w.from) as usize];
+                        g.exits += w.cost;
+                        g.can_store &= from.from;
+                        spots[w.from as usize].leaving = true;
+                    }
                 }
-                let mut of: Vec<Vec<(u32, bool, bool)>> = vec![Vec::new(); live.len()];
-                let mut stores = vec![false; live.len()];
-                for g in 0..live.len() {
-                    if maker[g] != NONE && exits[g] > 0.0 {
-                        let made = nodes[live[maker[g] as usize].node as usize].weight;
-                        stores[g] = can_store[g] && exits[g] < made;
-                        gain[g] -= if stores[g] { exits[g] } else { made };
+                for g in groups.iter_mut() {
+                    if g.maker != NONE && g.exits > 0.0 {
+                        let made = nodes[live[g.maker as usize].node as usize].weight;
+                        g.stores = g.can_store && g.exits < made;
+                        g.gain -= if g.stores { g.exits } else { made };
                     }
                     if info.callee_saved.contains(r) && !used.contains(r) {
-                        gain[g] -= 2.0;
+                        g.gain -= 2.0;
                     }
                 }
-                for n in (0..live.len()).filter(|&n| kept[n]) {
-                    let g = root(&mut group, n as u32) as usize;
-                    if gain[g] > 0.5 {
-                        of[g].push((n as u32, ins[n] != 0, outs[n] != 0 || stores[g] && leaving[n]));
+                let first = picked.len();
+                for n in (1..live.len()).filter(|&n| spots[n].kept) {
+                    let g = root(up, n as u32);
+                    let (of, s) = (&groups[g as usize], &spots[n]);
+                    if of.gain > 0.5 {
+                        picked.push((g, n as u32, s.ins != 0, s.outs != 0 || of.stores && s.leaving));
                     }
                 }
-                plans.extend(of.into_iter().enumerate().filter(|(_, n)| !n.is_empty()).map(|(g, nodes)| Plan { gain: gain[g], reg: r, nodes, stores: stores[g] }));
+                picked[first..].sort_by_key(|p| p.0);
+                let mut at = first;
+                for same in picked[first..].chunk_by(|a, b| a.0 == b.0) {
+                    let of = &groups[same[0].0 as usize];
+                    plans.push(Plan { gain: of.gain, reg: r, nodes: at..at + same.len(), stores: of.stores });
+                    at += same.len();
+                }
             }
             plans.sort_by(|a, b| b.gain.total_cmp(&a.gain));
             let mut taken = false;
-            for p in plans {
-                if p.nodes.iter().any(|n| held[n.0 as usize].reg.is_some()) {
+            for p in &plans {
+                let nodes = &room.picked[p.nodes.clone()];
+                if nodes.iter().any(|n| held[n.1 as usize].reg.is_some()) {
                     continue;
                 }
                 taken = true;
@@ -503,7 +624,7 @@ pub(super) fn split<I: MachInst>(input: &Input<'_, I>, assigned: &mut [Vec<(u32,
                     used.insert(p.reg);
                 }
                 let bit = p.reg.bit() as usize;
-                for (n, enters, leaves) in p.nodes {
+                for &(_, n, enters, leaves) in nodes {
                     let l = &live[n as usize];
                     let (first, last) = l.refs.unwrap_or((l.start, l.end));
                     let (start, end) = (if enters { l.start } else { first }, if leaves { l.end } else { last });
@@ -515,7 +636,7 @@ pub(super) fn split<I: MachInst>(input: &Input<'_, I>, assigned: &mut [Vec<(u32,
                     held[n as usize] = Held { reg: Some(p.reg), enters, leaves, stores: p.stores };
                 }
             }
-            if !taken || live.iter().zip(&held).all(|(l, h)| h.reg.is_some() || l.gain < 1.0) {
+            if !taken || live[1..].iter().zip(&held[1..]).all(|(l, h)| h.reg.is_some() || l.gain < 1.0) {
                 break;
             }
         }
@@ -553,7 +674,7 @@ pub(super) fn split<I: MachInst>(input: &Input<'_, I>, assigned: &mut [Vec<(u32,
             if a.stores && from.is_some() && !(b.stores && into == from) {
                 moves[1] = Some(to(from.expect("checked"), home));
             }
-            let (m, n) = (&nodes[live[w.from as usize].node as usize], &nodes[live[w.to as usize].node as usize]);
+            let (m, n) = (&nodes[w.nodes.0 as usize], &nodes[w.nodes.1 as usize]);
             for mv in moves.into_iter().flatten() {
                 if let Some(call) = n.call {
                     edits.before.push((call, mv));
@@ -569,7 +690,6 @@ pub(super) fn split<I: MachInst>(input: &Input<'_, I>, assigned: &mut [Vec<(u32,
                 }
             }
         }
-        clear(&mut local);
     }
 
     out.edits.sort();
