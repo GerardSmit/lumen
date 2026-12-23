@@ -1162,6 +1162,10 @@ impl Lang for JsLang {
         super::emit::layout::View::new(&self.0, given)
     }
 
+    fn first_line(p: &lumen_vm::bytecode::Proto<Self>) -> u32 {
+        p.data.ir.as_ref().map_or(0, |ir| ir.func.source.first_line())
+    }
+
     #[cfg(feature = "jit")]
     fn jit_apart(&self) -> bool {
         self.0.cpu_prof.is_some()

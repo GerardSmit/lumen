@@ -192,6 +192,16 @@ impl std::fmt::Debug for FnSource {
 }
 
 impl FnSource {
+    /// The line it starts at in its file, 0 when that is not kept.
+    pub fn first_line(&self) -> u32 {
+        match self {
+            FnSource::Range { src, start, .. } => {
+                src.get(0, *start as usize).map_or(0, |before| 1 + before.bytes().filter(|&b| b == b'\n').count() as u32)
+            }
+            _ => 0,
+        }
+    }
+
     pub fn text(&self) -> Option<Rc<str>> {
         match self {
             FnSource::None => None,

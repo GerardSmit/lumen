@@ -212,7 +212,8 @@ pub(super) struct Frozen<L: Lang> {
     depth: usize,
     pub code: Box<[u32]>,
     pub consts: Lent<[L::Value]>,
-    pub name: Lent<str>,
+    /// Its [`Proto::label`] where someone wants to know it.
+    pub name: Box<str>,
     pub nparams: u8,
     pub nupvals: u8,
     pub vararg: bool,
@@ -272,7 +273,7 @@ impl<L: Lang> Frozen<L> {
             depth,
             code,
             consts: Lent(&*p.consts),
-            name: Lent(&*p.name),
+            name: if super::log_enabled() || super::dump_target().is_some() { p.label().into() } else { Box::default() },
             nparams: p.nparams,
             nupvals: p.nupvals,
             vararg: p.vararg,

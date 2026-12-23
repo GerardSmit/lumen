@@ -131,6 +131,11 @@ impl<L: Lang> Proto<L> {
         drop(unsafe { std::mem::replace(&mut *at, written) });
     }
 
+    /// What the log calls it: its name, or where it starts.
+    pub fn label(&self) -> std::borrow::Cow<'_, str> {
+        if self.name.is_empty() { format!("@{}", L::first_line(self)).into() } else { (&*self.name).into() }
+    }
+
     /// The source line of the instruction at `pc` (0 when unknown).
     pub fn line_at(&self, pc: usize) -> u32 {
         let i = self.lines.partition_point(|&(p, _)| p as usize <= pc);

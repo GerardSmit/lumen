@@ -1259,6 +1259,10 @@ pub trait Lang: Sized + 'static {
     /// takes more than replacing the value.
     #[cfg(feature = "jit")]
     const JIT_GLOBAL_SET: Option<super::jit::GlobalSetFn<Self>> = None;
+    /// The source line that `p` starts at, for the log.
+    fn first_line(p: &Proto<Self>) -> u32 {
+        p.lines.first().map_or(0, |l| l.1)
+    }
     /// Whether something reads which function runs, as a profile does: native code compiled now runs no
     /// loop of a callee in place, whose safepoints are the callee's.
     #[cfg(feature = "jit")]

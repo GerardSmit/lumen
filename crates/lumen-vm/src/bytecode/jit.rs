@@ -3162,7 +3162,7 @@ fn inline_calls<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>) -> Call
     let c = unsafe { &*f.closure };
     let Some(proto) = c.proto.better(lang) else { return calls };
     if log_enabled() && proto.tier.calls.get() == c.proto.tier.calls.get() {
-        log(format_args!("{}: {} words with its callees in place, {} before", proto.name, proto.code.len(), c.proto.code.len()));
+        log(format_args!("{}: {} words with its callees in place, {} before", proto.label(), proto.code.len(), c.proto.code.len()));
     }
     let better = super::Closure::new(proto, c.upvals.clone());
     lang.set_better(&th.stack[f.func as usize].clone(), better);
@@ -3227,7 +3227,7 @@ fn method_candidate<L: Lang>(p: &Proto<L>) -> bool {
                 _ => constants.fill(None),
             }
         }
-        log(format_args!("{}: {} words, predicted call targets [{}]", p.name, p.code.len(), targets.join(", ")));
+        log(format_args!("{}: {} words, predicted call targets [{}]", p.label(), p.code.len(), targets.join(", ")));
     }
     if p.inlined.is_some() {
         return p.code.len() >= SPLICED_WORDS && spliced_candidate(p);
@@ -3551,7 +3551,7 @@ pub(super) fn left<L: Lang>(
                     let base = inner.base as usize;
                     if log_enabled() {
                         let op = ip.insn(at).and_then(|i| i.op());
-                        log(format_args!("{}: guard at pc {at} ({op:?}, read by pc {reader}) keeps failing", ip.name));
+                        log(format_args!("{}: guard at pc {at} ({op:?}, read by pc {reader}) keeps failing", ip.label()));
                     }
                     if at == reader && left_ints(ip, th, base, at) {
                         // One recompile for all that were seen.
@@ -3577,7 +3577,7 @@ pub(super) fn left<L: Lang>(
             } else if let Some(n) = code.as_ref().filter(|n| n.fact_exits.binary_search(&(pc as u32)).is_ok()) {
                 if worn(ip, pc) {
                     if log_enabled() {
-                        log(format_args!("{}: the slow path before pc {pc} keeps surprising native code", ip.name));
+                        log(format_args!("{}: the slow path before pc {pc} keeps surprising native code", ip.label()));
                     }
                     // One recompile for all that were seen.
                     let seen = ip.jit.deopts.borrow().iter().map(|&(at, _)| at).filter(|at| n.fact_exits.binary_search(at).is_ok()).collect::<Vec<_>>();
@@ -3587,7 +3587,7 @@ pub(super) fn left<L: Lang>(
             } else if code.as_ref().is_some_and(|n| n.osr_covers(pc)) && worn(ip, pc) {
                 if log_enabled() {
                     let op = ip.insn(pc).and_then(|i| i.op());
-                    log(format_args!("{}: native code keeps leaving its loop at pc {pc} ({op:?})", ip.name));
+                    log(format_args!("{}: native code keeps leaving its loop at pc {pc} ({op:?})", ip.label()));
                 }
                 ip.jit.exit_pcs.borrow_mut().push(pc as u32);
                 recompile(lang, th, ip, "exits in a loop");
@@ -3726,7 +3726,7 @@ fn entry_failed<L: Lang>(th: &Thread<L>, p: &Proto<L>, native: &Native, entry: u
         let v = &th.stack[base + r as usize];
         if !analyze::holds::<L>(&spec, v, kind) {
             if log_enabled() {
-                log(format_args!("{}: entry {entry}: R{r} is not {kind:?}", p.name));
+                log(format_args!("{}: entry {entry}: R{r} is not {kind:?}", p.label()));
             }
             // A number that is no integer stays unboxed, as a number.
             let set = if kind == analyze::Kind::Int && spec.num_ints && L::num(v).is_some() { &mut nums } else { &mut wide };
@@ -3778,7 +3778,7 @@ fn worn<L: Lang>(p: &Proto<L>, pc: usize) -> bool {
 /// whether it compiles again.
 fn retire<L: Lang>(p: &Proto<L>, why: &str) {
     if log_enabled() {
-        log(format_args!("retire {} ({why})", p.name));
+        log(format_args!("retire {} ({why})", p.label()));
     }
     p.jit.dentry.set(0);
     if let Some(old) = p.jit.native.replace(None) {
@@ -3817,7 +3817,7 @@ fn recompile_at<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>, why: &s
         return;
     }
     if log_enabled() {
-        log(format_args!("recompile {} ({why})", p.name));
+        log(format_args!("recompile {} ({why})", p.label()));
     }
     p.jit.entry_fails.set(0);
     p.jit.deopts.borrow_mut().clear();
@@ -3893,7 +3893,7 @@ fn leave_out<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>, misses: &t
     p.jit.plain_pcs.borrow_mut().extend(&pcs);
     if log_enabled() {
         let ops = pcs.iter().map(|&pc| (pc, p.insn(pc as usize).and_then(|i| i.op()))).collect::<Vec<_>>();
-        log(format_args!("{}: guards of {ops:?} keep failing", p.name));
+        log(format_args!("{}: guards of {ops:?} keep failing", p.label()));
     }
     recompile(lang, th, p, "failing guards");
 }
@@ -3955,7 +3955,7 @@ fn skip<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>, n: &Native, pc:
     p.jit.skipped.set(p.jit.skipped.get() + 1);
     if log_enabled() {
         let ops = p.jit.skips.borrow().iter().map(|&pc| (pc, p.insn(pc as usize).and_then(|i| i.op()))).collect::<Vec<_>>();
-        log(format_args!("{}: slow paths of {ops:?} keep running", p.name));
+        log(format_args!("{}: slow paths of {ops:?} keep running", p.label()));
     }
     recompile(lang, th, p, "slow paths");
 }
@@ -4157,7 +4157,7 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, keep: Option<Rc<Proto<L>>>,
             JitMode::Traces if header.is_none() => {
                 // Automatic function entries were filtered by on_entry.
                 if log_enabled() {
-                    log(format_args!("{}: hot method, {} calls, {} words", p.name, p.tier.calls.get(), p.code.len()));
+                    log(format_args!("{}: hot method, {} calls, {} words", p.label(), p.tier.calls.get(), p.code.len()));
                 }
                 None
             }
@@ -4175,7 +4175,7 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, keep: Option<Rc<Proto<L>>>,
                     let whole = trace::Region::whole(p, pc, &j.exit_pcs.borrow());
                     if whole.is_none() || p.tier.has_code.get() {
                         if log_enabled() {
-                            log(format_args!("{}: hot loop at pc {pc}, {} words", p.name, p.code.len()));
+                            log(format_args!("{}: hot loop at pc {pc}, {} words", p.label(), p.code.len()));
                         }
                         break 'region None;
                     }
@@ -4185,7 +4185,7 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, keep: Option<Rc<Proto<L>>>,
                 };
                 let Some(region) = region else {
                     if log_enabled() {
-                        log(format_args!("{}: no supported cycle at pc {pc}, {} words", p.name, p.code.len()));
+                        log(format_args!("{}: no supported cycle at pc {pc}, {} words", p.label(), p.code.len()));
                     }
                     j.trace_miss.set(Some(pc as u32));
                     return;
@@ -4193,7 +4193,7 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, keep: Option<Rc<Proto<L>>>,
                 if log_enabled() {
                     let body = region.actions.iter().filter(|&&a| a == trace::Action::Emit).count();
                     let exits = region.actions.iter().filter(|&&a| a == trace::Action::Exit).count();
-                    log(format_args!("{}: trace at pc {pc}, {body} instructions, {exits} side exits", p.name));
+                    log(format_args!("{}: trace at pc {pc}, {body} instructions, {exits} side exits", p.label()));
                 }
                 Some(region)
             }
@@ -4239,10 +4239,10 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, keep: Option<Rc<Proto<L>>>,
     rest.cells = unsafe { uses.keep(&unit) };
     drop(unit);
     if let Some(start) = start {
-        log(format_args!("{}: {} instructions built in {} us", p.name, func.insts.len(), start.elapsed().as_micros()));
+        log(format_args!("{}: {} instructions built in {} us", p.label(), func.insts.len(), start.elapsed().as_micros()));
     }
     let slot = CompileSlot::default();
-    let name = if dump_target().is_some() { p.name.to_string() } else { String::new() };
+    let name = if dump_target().is_some() { p.label().into_owned() } else { String::new() };
     classes.apply(&mut func);
     match rest.cut.take().filter(|_| func.insts.len() >= QUICK_INSTS) {
         Some(cut) => {
@@ -4259,9 +4259,9 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, keep: Option<Rc<Proto<L>>>,
 /// Report that there is no IR for `p`.
 fn refused<L: Lang>(p: &Proto<L>, why: &str) {
     if log_enabled() {
-        log(format_args!("{}: not compiled: {why}", p.name));
+        log(format_args!("{}: not compiled: {why}", p.label()));
         if let Some(dir) = dump_target().filter(|d| d.is_dir()) {
-            let _ = std::fs::write(dir.join(format!("{}.failed.txt", p.name)), p.disassemble());
+            let _ = std::fs::write(dir.join(format!("{}.failed.txt", p.label())), p.disassemble());
         }
     }
 }
@@ -4273,7 +4273,7 @@ fn under_way<L: Lang>(
     keep: Rc<Proto<L>>, unit: frozen::Unit<L>, hints: translate::Hints, cfg: native::Config,
     build: fn(&frozen::Unit<L>, &translate::Hints) -> Result<translate::Built<L>, String>, (patient, hot): (bool, bool),
 ) -> (Arc<Underway>, native::worker::Job) {
-    let name = if dump_target().is_some() || log_enabled() { keep.name.to_string() } else { String::new() };
+    let name = if dump_target().is_some() || log_enabled() { keep.label().into_owned() } else { String::new() };
     let asked = log_enabled().then(Instant::now);
     let start = move || {
         let build = std::panic::AssertUnwindSafe(|| build(&unit, &hints));
@@ -4575,7 +4575,7 @@ pub(super) fn warm<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>) {
     let Some(held) = pending.as_mut().filter(|q| !q.in_flight()).and_then(|q| q.held.take()) else { return };
     j.hot.set(true);
     if log_enabled() {
-        log(format_args!("{}: runs a lot", p.name));
+        log(format_args!("{}: runs a lot", p.label()));
     }
     let job = lock(&held.job).take();
     match job.map(native::worker::send) {
@@ -4617,9 +4617,9 @@ fn install<L: Lang>(
         Ok(l) => {
             if log_enabled() || log_wanted().1 {
                 #[cfg(target_arch = "wasm32")]
-                log(format_args!("{}: compiled at Wasm table slot {}, {} loop entries, {} words, heat {}", p.name, l.entry, rest.osr.len(), p.code.len(), p.tier.calls.get().wrapping_add(p.tier.ticks.get())));
+                log(format_args!("{}: compiled at Wasm table slot {}, {} loop entries, {} words, heat {}", p.label(), l.entry, rest.osr.len(), p.code.len(), p.tier.calls.get().wrapping_add(p.tier.ticks.get())));
                 #[cfg(not(target_arch = "wasm32"))]
-                log(format_args!("{}: {} bytes at {:p}, {} loop entries, {} words, heat {}, {} rare at {:p}", p.name, l.len, l.start, rest.osr.len(), p.code.len(), p.tier.calls.get().wrapping_add(p.tier.ticks.get()), l.rare.1, l.rare.0));
+                log(format_args!("{}: {} bytes at {:p}, {} loop entries, {} words, heat {}, {} rare at {:p}", p.label(), l.len, l.start, rest.osr.len(), p.code.len(), p.tier.calls.get().wrapping_add(p.tier.ticks.get()), l.rare.1, l.rare.0));
             }
             let mut s = p.jit.starved.get();
             s.clear();
@@ -4636,7 +4636,7 @@ fn install<L: Lang>(
         }
         Err(e) => {
             if log_enabled() {
-                log(format_args!("{}: compile failed: {e}", p.name));
+                log(format_args!("{}: compile failed: {e}", p.label()));
             }
             p.tier.fstate.set(if p.jit.native.borrow().is_some() { FS_CODE } else { FS_DEAD });
         }
@@ -4741,7 +4741,7 @@ fn poll_words<L: Lang>(p: &Proto<L>) {
             Ok(rest) => q.rest = Some(rest),
             Err(e) => {
                 if log_enabled() {
-                    log(format_args!("{} on words: not compiled: {e}", p.name));
+                    log(format_args!("{} on words: not compiled: {e}", p.label()));
                 }
                 p.jit.words_code.borrow_mut().refused = true;
                 retire_words(p);
@@ -4765,7 +4765,7 @@ fn poll_words<L: Lang>(p: &Proto<L>) {
     match code.and_then(fits).and_then(load) {
         Ok(l) => {
             if log_enabled() {
-                log(format_args!("{} on words: {} bytes at {:p}", p.name, l.len, l.start));
+                log(format_args!("{} on words: {} bytes at {:p}", p.label(), l.len, l.start));
             }
             caches::installed(p, &rest.cells);
             let code = Rc::new(Native::of(rest, l.entry, l.keep));
@@ -4781,7 +4781,7 @@ fn poll_words<L: Lang>(p: &Proto<L>) {
         }
         Err(e) => {
             if log_enabled() {
-                log(format_args!("{} on words: compile failed: {e}", p.name));
+                log(format_args!("{} on words: compile failed: {e}", p.label()));
             }
             p.jit.words_code.borrow_mut().refused = true;
         }
@@ -4827,7 +4827,7 @@ fn leave_out_on_words<L: Lang>(lang: &mut L, c: &super::Closure<L>, func: &L::Va
     }
     if log_enabled() {
         let ops = pcs.iter().map(|&pc| (pc, p.insn(pc as usize).and_then(|i| i.op()))).collect::<Vec<_>>();
-        log(format_args!("{} on words: {}, guards of {ops:?} fail", p.name, if changed { "a steady value changed" } else { "again" }));
+        log(format_args!("{} on words: {}, guards of {ops:?} fail", p.label(), if changed { "a steady value changed" } else { "again" }));
     }
     p.jit.lost.set(0);
     send_words(lang, c, func);
