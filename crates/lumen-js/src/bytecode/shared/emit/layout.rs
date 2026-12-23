@@ -2237,7 +2237,7 @@ impl View {
     pub(crate) fn look_made(&mut self, i: &crate::interpreter::Interp, p: &JsProto, insn: &lumen_vm::bytecode::Insn) {
         use crate::ir::runtime::code;
         use crate::value::Specimen;
-        let len = match insn.opcode() {
+        match insn.opcode() {
             code::NEW_RECORD => {
                 let Some(t) = p.data.ir.as_ref().and_then(|f| f.templates.get(insn.aux as usize)) else { return };
                 self.records.entry(std::ptr::from_ref(t) as usize).or_insert_with(|| {
@@ -2245,14 +2245,17 @@ impl View {
                     let all = props.named_len() == t.keys.len();
                     Placed::new(all.then(|| Specimen::of_record(&i.object_proto, props))??)
                 });
-                return;
             }
-            code::NEW_LIST => insn.c(),
+            code::NEW_LIST => self.look_list(i, insn.c()),
             // The steps over entries make pairs.
-            code::ITERATE => 2,
-            _ => return,
-        };
-        self.lists.entry(len).or_insert_with(|| Placed::new(Specimen::of_list(&i.array_proto, len)?));
+            code::ITERATE => self.look_list(i, 2),
+            _ => {}
+        }
+    }
+
+    /// Look at how arrays of `len` elements are placed.
+    fn look_list(&mut self, i: &crate::interpreter::Interp, len: usize) {
+        self.lists.entry(len).or_insert_with(|| Placed::new(crate::value::Specimen::of_list(&i.array_proto, len)?));
     }
 
     /// A new object of the literal `template` with `words` for its values.
@@ -2727,6 +2730,103 @@ pub(crate) fn append_word(
     append(fb, view, pins, this, v, Some(at), miss)
 }
 
+/// The packed elements of an array whose own writable `length` counts them.
+#[cfg(feature = "jit")]
+struct Counted {
+    /// The storage, the first element and how many there are, also as a number.
+    store: IrValue,
+    first: IrValue,
+    len: IrValue,
+    count: IrValue,
+    /// Where the value of `length` is.
+    length: IrValue,
+}
+
+/// The elements of the object at `gc`, an array that is free.
+#[cfg(feature = "jit")]
+fn counted(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, miss: Block) -> Counted {
+    unborrowed(fb, l, gc, miss);
+    exotic_is(fb, l, gc, &[Exotic::Array], miss);
+    for (at, want) in [(l.elem_mode, 1), (l.proto_flag, 0), (l.has_far, 0)] {
+        let b = fb.load_with(MemKind::I32U8, gc, at, super::mem::obj());
+        let ok = cmp_imm(fb, IntCC::Eq, Type::I32, b, want);
+        guard(fb, ok, miss);
+    }
+    let shape = fb.load_with(PTR_MEM, gc, l.shape_rc, super::mem::obj());
+    let ok = cmp_imm(fb, IntCC::Ne, PTR, shape, 0);
+    guard(fb, ok, miss);
+    let slot = fb.load_with(PTR_U32, shape, l.shape_len_slot, super::mem::obj());
+    let nent = fb.load_with(PTR_U32, gc, l.entries_len, super::mem::obj());
+    let ok = fb.icmp(IntCC::Ult, slot, nent);
+    guard(fb, ok, miss);
+    owned(fb, l, gc, miss);
+    attributes(fb, l, gc, slot, (PROP_ACCESSOR | PROP_WRITABLE, PROP_WRITABLE), miss);
+    let base = fb.load_with(PTR_MEM, gc, l.entries_ptr, super::mem::obj());
+    let length = fb.scaled_addr(base, slot, WORD);
+    let store = dense(fb, l, gc, miss);
+    let first = fb.load_with(PTR_MEM, store, l.packed_ptr, super::mem::dense());
+    let ok = cmp_imm(fb, IntCC::Ne, PTR, first, 0);
+    guard(fb, ok, miss);
+    let len = fb.load_with(PTR_U32, store, l.packed_len, super::mem::dense());
+    let count = fb.convert(ConvOp::FromSint, Type::F64, len);
+    let bits = fb.convert(ConvOp::Bitcast, Type::I64, count);
+    let known = fb.load_with(MemKind::I64, length, 0, super::mem::len());
+    let ok = fb.icmp(IntCC::Eq, bits, known);
+    guard(fb, ok, miss);
+    Counted { store, first, len, count, length }
+}
+
+/// The array that `all` are the elements of has `len` of them from here on, the number `count`, whose word
+/// it is.
+#[cfg(feature = "jit")]
+fn count_is(fb: &mut FunctionBuilder, l: &Layout, all: &Counted, len: IrValue, count: IrValue) -> IrValue {
+    fb.store_with(PTR_U32, all.store, len, l.packed_len, super::mem::dense());
+    let bits = fb.convert(ConvOp::Bitcast, Type::I64, count);
+    fb.store_with(MemKind::I64, all.length, bits, 0, super::mem::len());
+    bits
+}
+
+/// The address of the object that the word `this` is; anything else to `miss`.
+#[cfg(feature = "jit")]
+fn word_object(fb: &mut FunctionBuilder, this: IrValue, miss: Block) -> IrValue {
+    let top = bin_imm(fb, BinaryOp::Ushr, Type::I64, this, 48);
+    let is_obj = cmp_imm(fb, IntCC::Eq, Type::I64, top, TOP_OBJ);
+    guard(fb, is_obj, miss);
+    let gc = bin_imm(fb, BinaryOp::Band, Type::I64, this, PACK_PAYLOAD as i64);
+    if PTR == Type::I64 { gc } else { fb.convert(ConvOp::Wrap, PTR, gc) }
+}
+
+/// The usual case of `Array.prototype.pop`.
+#[cfg(feature = "jit")]
+pub(crate) fn pop_word(
+    fb: &mut FunctionBuilder,
+    _: *const u8,
+    _: &mut Vec<std::rc::Rc<dyn std::any::Any>>,
+    [this, ..]: [IrValue; 3],
+    miss: Block,
+) -> Option<IrValue> {
+    let l = layout()?;
+    let gc = word_object(fb, this, miss);
+    let all = counted(fb, l, gc, miss);
+    let (some, got) = (fb.create_block(), fb.create_block());
+    let out = fb.append_block_param(got, Type::I64);
+    let any = cmp_imm(fb, IntCC::Ne, PTR, all.len, 0);
+    let none = fb.iconst(Type::I64, PACK_UNDEFINED as i64);
+    fb.brif(any, some, &[], got, &[none]);
+    fb.switch_to_block(some);
+    let less = bin_imm(fb, BinaryOp::Isub, PTR, all.len, 1);
+    let at = fb.scaled_addr(all.first, less, ELEM_SIZE);
+    let last = fb.load_with(MemKind::I64, at, 0, super::mem::elem());
+    let there = cmp_imm(fb, IntCC::Ne, Type::I64, last, crate::value::PACK_EMPTY as i64);
+    guard(fb, there, miss);
+    let one = fb.f64const(1.0);
+    let count = fb.binary(BinaryOp::Fsub, all.count, one);
+    count_is(fb, l, &all, less, count);
+    fb.jump(got, &[last]);
+    fb.switch_to_block(got);
+    Some(out)
+}
+
 #[cfg(feature = "jit")]
 fn append(
     fb: &mut FunctionBuilder,
@@ -2740,49 +2840,20 @@ fn append(
     let l = layout()?;
     let view = View::at(view);
     let watched = view.no_elements.as_ref()?;
-    let top = bin_imm(fb, BinaryOp::Ushr, Type::I64, this, 48);
-    let is_obj = cmp_imm(fb, IntCC::Eq, Type::I64, top, TOP_OBJ);
-    guard(fb, is_obj, miss);
-    let gc = bin_imm(fb, BinaryOp::Band, Type::I64, this, PACK_PAYLOAD as i64);
-    let gc = if PTR == Type::I64 { gc } else { fb.convert(ConvOp::Wrap, PTR, gc) };
-    unborrowed(fb, l, gc, miss);
-    exotic_is(fb, l, gc, &[Exotic::Array], miss);
-    for (at, want) in [(l.extensible, 1), (l.elem_mode, 1), (l.proto_flag, 0), (l.has_far, 0)] {
-        let b = fb.load_with(MemKind::I32U8, gc, at, super::mem::obj());
-        let ok = cmp_imm(fb, IntCC::Eq, Type::I32, b, want);
-        guard(fb, ok, miss);
-    }
+    let gc = word_object(fb, this, miss);
+    let extensible = fb.load_with(MemKind::I32U8, gc, l.extensible, super::mem::obj());
+    let ok = cmp_imm(fb, IntCC::Eq, Type::I32, extensible, 1);
+    guard(fb, ok, miss);
     let proto = fb.load_with(PTR_MEM, gc, l.proto, super::mem::obj());
     let ok = cmp_imm(fb, IntCC::Eq, PTR, proto, view.array_proto as i64);
     guard(fb, ok, miss);
     watched.guard(fb, pins, miss);
-
-    // Its own writable `length`, which counts the elements there are.
-    let shape = fb.load_with(PTR_MEM, gc, l.shape_rc, super::mem::obj());
-    let ok = cmp_imm(fb, IntCC::Ne, PTR, shape, 0);
-    guard(fb, ok, miss);
-    let slot = fb.load_with(PTR_U32, shape, l.shape_len_slot, super::mem::obj());
-    let nent = fb.load_with(PTR_U32, gc, l.entries_len, super::mem::obj());
-    let ok = fb.icmp(IntCC::Ult, slot, nent);
-    guard(fb, ok, miss);
-    owned(fb, l, gc, miss);
-    attributes(fb, l, gc, slot, (PROP_ACCESSOR | PROP_WRITABLE, PROP_WRITABLE), miss);
-    let base = fb.load_with(PTR_MEM, gc, l.entries_ptr, super::mem::obj());
-    let prop = fb.scaled_addr(base, slot, WORD);
-    let d = dense(fb, l, gc, miss);
-    let first = fb.load_with(PTR_MEM, d, l.packed_ptr, super::mem::dense());
-    let ok = cmp_imm(fb, IntCC::Ne, PTR, first, 0);
-    guard(fb, ok, miss);
-    let len = fb.load_with(PTR_U32, d, l.packed_len, super::mem::dense());
-    let cap = fb.load_with(PTR_U32, d, l.packed_cap, super::mem::dense());
-    let ok = fb.icmp(IntCC::Ult, len, cap);
-    guard(fb, ok, miss);
-    let count = fb.convert(ConvOp::FromSint, Type::F64, len);
-    let bits = fb.convert(ConvOp::Bitcast, Type::I64, count);
-    let known = fb.load_with(MemKind::I64, prop, 0, super::mem::len());
-    let ok = fb.icmp(IntCC::Eq, bits, known);
+    let all = counted(fb, l, gc, miss);
+    let cap = fb.load_with(PTR_U32, all.store, l.packed_cap, super::mem::dense());
+    let ok = fb.icmp(IntCC::Ult, all.len, cap);
     guard(fb, ok, miss);
     if let Some(index) = index {
+        let bits = fb.convert(ConvOp::Bitcast, Type::I64, all.count);
         let ok = fb.icmp(IntCC::Eq, bits, index);
         guard(fb, ok, miss);
     }
@@ -2805,18 +2876,15 @@ fn append(
     let stuck = cmp_imm(fb, IntCC::Eq, Type::I32, up, 0);
     let up = fb.select(stuck, n, up);
     fb.store_with(MemKind::I32, o, up, 0, rc);
-    holds_handles(fb, l, d);
+    holds_handles(fb, l, all.store);
     fb.jump(put, &[]);
     fb.switch_to_block(put);
-    let at = fb.scaled_addr(first, len, ELEM_SIZE);
+    let at = fb.scaled_addr(all.first, all.len, ELEM_SIZE);
     fb.store_with(MemKind::I64, at, v, 0, super::mem::elem());
-    let more = bin_imm(fb, BinaryOp::Iadd, PTR, len, 1);
-    fb.store_with(PTR_U32, d, more, l.packed_len, super::mem::dense());
+    let more = bin_imm(fb, BinaryOp::Iadd, PTR, all.len, 1);
     let one = fb.f64const(1.0);
-    let count = fb.binary(BinaryOp::Fadd, count, one);
-    let bits = fb.convert(ConvOp::Bitcast, Type::I64, count);
-    fb.store_with(MemKind::I64, prop, bits, 0, super::mem::len());
-    Some(bits)
+    let count = fb.binary(BinaryOp::Fadd, all.count, one);
+    Some(count_is(fb, l, &all, more, count))
 }
 
 /// The header of the string the word `v` is; anything else to `miss`.

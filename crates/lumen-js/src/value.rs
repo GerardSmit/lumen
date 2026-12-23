@@ -780,7 +780,7 @@ impl Specimen {
     /// Arrays of `n` elements that are in the box.
     pub(crate) fn of_list(proto: &Gc, n: usize) -> Option<Specimen> {
         let make = || Object::alloc_array_iter(Some(proto.clone()), (0..n).map(|_| Value::Undefined));
-        if n == 0 || n > heap::ARRAY_SLOTS_MAX { None } else { Self::of(make, heap::ARRAY_ELEMENTS) }
+        if n > heap::ARRAY_SLOTS_MAX { None } else { Self::of(make, heap::ARRAY_ELEMENTS) }
     }
 }
 

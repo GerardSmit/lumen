@@ -1,19 +1,19 @@
 //! The usual case of natives, for calls that need no frame: no user code runs, nothing is thrown, and
 //! a call that is not usual changes nothing. Native code calls them on words (see [`WordFn`]).
 
-use super::array_fast::{array_at, array_concat, array_includes, array_index_of, array_join, array_slice, finds_arrays, plain_len, store_len};
+use super::array_fast::{array_at, array_concat, array_includes, array_index_of, array_join, array_shift, array_slice, finds_arrays, plain_len, shift_dense, store_len};
 use super::collection_data::CollectionKind;
 use super::collections::{borrowed, cursor_of, kept_word, map_delete, map_entries, map_keys, map_set_iter_next, map_values, set_delete, set_entries, set_values};
 use super::string_words::own_word;
 use super::typedarray::{self, tad_fill, ta_set, ta_subarray};
 use super::primitives::nf_number;
-use super::{ta_buffer_get, ta_bytelength_get, ta_byteoffset_get, array_splice, nf_object_entries, nf_object_keys, nf_object_values, norm_index};
-use crate::bytecode::shared::emit::layout::{is_collection, ELEMENT_WRITES, ENTRY_WRITES, RECORD_WRITES, VIEW_WRITES};
+use super::{ta_buffer_get, ta_bytelength_get, ta_byteoffset_get, array_splice, nf_array_pop, nf_object_entries, nf_object_keys, nf_object_values, norm_index, pop_dense};
+use crate::bytecode::shared::emit::layout::{is_collection, pop_word, ELEMENT_WRITES, ENTRY_WRITES, RECORD_WRITES, VIEW_WRITES};
 use crate::bytecode::shared::emit::records::Entries;
 use crate::interpreter::{Interp, MAX_STR_LEN};
 use crate::value::{Callable, Exotic, Gc, NativeFn, Object, PackedValue, Value};
 use lumen_codegen::ir::AliasClass;
-use lumen_vm::bytecode::jit::{WordFn, WordGives, WordMakes};
+use lumen_vm::bytecode::jit::{WordFn, WordGives, WordInlineFn, WordMakes};
 use lumen_vm::heap::Ref;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -30,14 +30,19 @@ struct Quick {
     writes: &'static [AliasClass],
     releases: bool,
     makes: Option<WordMakes>,
+    inline: Option<WordInlineFn>,
 }
 
 const fn releasing(q: Quick) -> Quick {
     Quick { releases: true, ..q }
 }
 
+const fn in_place(q: Quick, inline: WordInlineFn) -> Quick {
+    Quick { inline: Some(inline), ..q }
+}
+
 const fn quick(native: NativeFn, run: Run, least: u8, args: u8, gives: WordGives, writes: &'static [AliasClass]) -> Quick {
-    Quick { native, run, least, args, gives, writes, releases: false, makes: None }
+    Quick { native, run, least, args, gives, writes, releases: false, makes: None, inline: None }
 }
 
 /// The method `native` of Maps, or with `SET` of Sets, that makes an iterator.
@@ -46,7 +51,7 @@ const fn iterates<const SET: bool, const KIND: u8>(native: NativeFn) -> Quick {
     Quick { makes, ..quick(native, cursor::<SET, KIND>, 0, 0, WordGives::Own, RECORD_WRITES) }
 }
 
-const COUNT: usize = 24;
+const COUNT: usize = 26;
 static QUICK: [Quick; COUNT] = {
     use WordGives::{Kept, Number, Own, Truth};
     [
@@ -74,6 +79,8 @@ static QUICK: [Quick; COUNT] = {
         quick(ta_buffer_get, view_buffer, 0, 0, Kept, &[]),
         quick(ta_byteoffset_get, view_offset, 0, 0, Number, &[]),
         quick(ta_bytelength_get, view_bytes, 0, 0, Number, &[]),
+        in_place(quick(nf_array_pop, pop, 0, 0, Own, ELEMENT_WRITES), pop_word),
+        quick(array_shift, shift, 0, 0, Own, ELEMENT_WRITES),
     ]
 };
 
@@ -92,13 +99,13 @@ pub(crate) fn word_fn(f: NativeFn) -> Option<WordFn> {
         [
             word::<0>, word::<1>, word::<2>, word::<3>, word::<4>, word::<5>, word::<6>, word::<7>, word::<8>, word::<9>, word::<10>,
             word::<11>, word::<12>, word::<13>, word::<14>, word::<15>, word::<16>, word::<17>, word::<18>, word::<19>, word::<20>, word::<21>,
-            word::<22>, word::<23>,
+            word::<22>, word::<23>, word::<24>, word::<25>,
         ];
     let at = find(f)?;
     let q = &QUICK[at];
-    let Quick { args, least, gives, writes, releases, makes, .. } = *q;
+    let Quick { args, least, gives, writes, releases, makes, inline, .. } = *q;
     let wide: Option<unsafe extern "C" fn(*mut u8, u64, u64, u64, u64) -> u64> = if q.args > 2 { Some(wide_fill) } else { None };
-    Some(WordFn { call: WORDS[at], inline: None, args, least, gives, writes, caches: &[], releases, makes, wide })
+    Some(WordFn { call: WORDS[at], inline, args, least, gives, writes, caches: &[], releases, makes, wide })
 }
 
 unsafe extern "C" fn word<const K: usize>(lang: *mut u8, this: u64, a: u64, b: u64) -> u64 {
@@ -185,6 +192,14 @@ fn numbers_proof(i: &Interp) -> Option<()> {
     }
     *i.lang.quick.numbers.borrow_mut() = Some(Unchanged::of(&[&i.array_proto, above])?);
     Some(())
+}
+
+fn pop(i: &mut Interp, this: &Value, _: &[Value]) -> Option<Value> {
+    pop_dense(i, this)
+}
+
+fn shift(i: &mut Interp, this: &Value, _: &[Value]) -> Option<Value> {
+    shift_dense(i, this)
 }
 
 fn at(_: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {

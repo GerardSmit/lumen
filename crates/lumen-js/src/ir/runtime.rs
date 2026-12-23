@@ -293,7 +293,7 @@ pub(crate) fn jit_record(
     use lumen_vm::bytecode::jit::{RecordField, RecordMake, MOST_VALUES};
     if insn.opcode() == code::NEW_LIST {
         let (first, count) = (insn.b(), insn.c());
-        return (1..=MOST_VALUES).contains(&count).then(|| RecordMake {
+        return (count <= MOST_VALUES).then(|| RecordMake {
             dst: insn.a() as u8,
             clears: 0,
             fields: (first..first + count).map(|r| RecordField::Reg(r as u8)).collect(),

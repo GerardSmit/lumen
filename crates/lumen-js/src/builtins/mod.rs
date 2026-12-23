@@ -4926,35 +4926,36 @@ pub(crate) fn push_dense(i: &mut Interp, this: &Value, v: &Value) -> Option<Valu
     Some(Value::Num(len as f64))
 }
 
+/// `pop` of a plain array whose tail is its dense frontier (the dense path of [`nf_array_pop`]): `None`,
+/// nothing changed, when that path does not apply. The array keeps its shape, and with it the inline
+/// caches that know it.
+pub(crate) fn pop_dense(i: &mut Interp, this: &Value) -> Option<Value> {
+    let Value::Obj(o) = this else { return None };
+    i.materialize(o);
+    if !matches!(o.borrow().exotic, Exotic::Array) || !i.ordinary_get_ptr(Gc::as_ptr(o) as usize) {
+        return None;
+    }
+    let mut b = o.try_borrow_mut().ok()?;
+    let len = match b.props.length_property() {
+        Some(p) if !p.accessor() && p.writable() => match p.value() {
+            Value::Num(n) if n.trunc() == n && (0.0..=u32::MAX as f64).contains(&n) => n as u32,
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let Some(last) = len.checked_sub(1) else { return Some(Value::Undefined) };
+    let s = b.props.slot_of("length")?;
+    let v = b.props.pop_last_element(last)?;
+    b.props.entry_at_mut(s)?.set_value(Value::Num(last as f64));
+    Some(v)
+}
+
 pub(crate) fn nf_array_pop(i: &mut Interp, this: Value, _args: &[Value]) -> Result<Value, Value> {
     let o = arr_to_object(i, &this)?;
-    i.materialize(&o);
-    // Dense fast path (mirror of push's): take the last element straight off the entries
-    // tail — no key strings, no hash lookups, and crucially NO shape reset, so the array's
-    // inline caches survive a pop (stack-discipline arrays live on push/pop).
-    if matches!(o.borrow().exotic, Exotic::Array) && i.ordinary_get_ptr(Gc::as_ptr(&o) as usize) {
-        let mut b = o.borrow_mut();
-        let len = match b.props.length_property() {
-            Some(p) if !p.accessor() && p.writable() => match p.value() {
-                Value::Num(n) if n.trunc() == n && (1.0..=u32::MAX as f64).contains(&n) => {
-                    Some(n as u32)
-                }
-                _ => None,
-            },
-            _ => None,
-        };
-        if let Some(len) = len {
-            if let Some(v) = b.props.pop_last_element(len - 1) {
-                let s = b.props.slot_of("length").unwrap();
-                b.props
-                    .entry_at_mut(s)
-                    .unwrap()
-                    .set_value(Value::Num((len - 1) as f64));
-                return Ok(v);
-            }
-        }
-    }
     let ov = Value::Obj(o.clone());
+    if let Some(v) = pop_dense(i, &ov) {
+        return Ok(v);
+    }
     // `pop` only touches the last index, so a huge array-like length is fine (use ToLength).
     let len = ab(i.to_length(&o))?;
     if len == 0 {

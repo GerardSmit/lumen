@@ -1130,20 +1130,28 @@ pub(super) fn store_len(o: &mut crate::value::Object, n: u32) {
         .set_value(Value::Num(n as f64));
 }
 
+/// `shift` of a packed array of plain elements, which drops its first slot in O(1); `None`, nothing changed,
+/// for anything else.
+pub(super) fn shift_dense(i: &mut Interp, this: &Value) -> Option<Value> {
+    let Value::Obj(o) = this else { return None };
+    i.materialize(o);
+    if !matches!(o.borrow().exotic, Exotic::Array) || !i.ordinary_get_ptr(Gc::as_ptr(o) as usize) {
+        return None;
+    }
+    let mut b = o.try_borrow_mut().ok()?;
+    let len = plain_len(&b)?;
+    let Some(less) = len.checked_sub(1) else { return Some(Value::Undefined) };
+    let v = b.props.shift_packed(len)?;
+    store_len(&mut b, less);
+    Some(v)
+}
+
 pub(super) fn array_shift(i: &mut Interp, this: Value, _args: &[Value]) -> Result<Value, Value> {
     let o = arr_to_object(i, &this)?;
-    i.materialize(&o);
-    // Dense fast path: a packed array of plain elements drops its first slot in O(1).
-    if matches!(o.borrow().exotic, Exotic::Array) && i.ordinary_get_ptr(Gc::as_ptr(&o) as usize) {
-        let mut b = o.borrow_mut();
-        if let Some(len) = plain_len(&b).filter(|&n| n > 0) {
-            if let Some(v) = b.props.shift_packed(len) {
-                store_len(&mut b, len - 1);
-                return Ok(v);
-            }
-        }
-    }
     let ov = Value::Obj(o.clone());
+    if let Some(v) = shift_dense(i, &ov) {
+        return Ok(v);
+    }
     let len = checked_len_of(i, &o)? as u64;
     if len == 0 {
         set_len(i, &o, &ov, 0.0)?;

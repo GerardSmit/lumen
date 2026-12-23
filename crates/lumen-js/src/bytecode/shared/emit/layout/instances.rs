@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use lumen_codegen::ir::{AliasClass, MemFlags};
 use lumen_codegen::{Block, FunctionBuilder, IntCC, MemKind, Type, Value as IrValue};
-use lumen_vm::bytecode::jit::{Known, RecordBy, RecordField, RecordFill, RecordKind, RecordMake, Steady};
+use lumen_vm::bytecode::jit::{Known, RecordBy, RecordField, RecordFill, RecordKind, RecordMake, Steady, MOST_VALUES};
 use lumen_vm::bytecode::Insn;
 
 use super::super::mem::RECORD_WRITES;
@@ -225,10 +225,28 @@ impl View {
         };
         let given = self.given.clone()?;
         let flag = given.flag()?.as_ptr().cast_const();
-        if i.multi_realm() || !matches!(class.try_borrow().ok()?.call, Callable::User(_)) {
+        let (a, argc) = (insn.a() as u8, insn.b());
+        let callee = Value::Obj(class.clone());
+        if i.multi_realm() {
             return None;
         }
-        let callee = Value::Obj(class.clone());
+        // One argument may be a length.
+        if argc != 1 && argc <= MOST_VALUES && crate::bytecode::inline_callback::is_array_ctor(i, &class) {
+            self.look_list(i, argc);
+            let make = RecordMake {
+                dst: a,
+                clears: argc as u8,
+                fields: (0..argc).map(|k| RecordField::Reg(a + 1 + k as u8)).collect(),
+                of: Rc::new(super::super::records::List(argc)),
+                by: Some(RecordBy { reg: a, word: (TAG_OBJ, Gc::as_ptr(&class) as usize as u64), flags: Vec::new() }),
+                next: Some(insn.aux2 as usize),
+                fill: None,
+            };
+            return Some((PackedValue::bits_of(&callee), make));
+        }
+        if !matches!(class.try_borrow().ok()?.call, Callable::User(_)) {
+            return None;
+        }
         let plan = ctor_plan::planned(i, &callee, &callee).map(|(plan, _)| plan);
         if plan.is_none() && !(crate::bytecode::shared::direct_closure(&class).is_some() && crate::bytecode::is_inline_ctor(i, &callee)) {
             return None;
@@ -243,7 +261,6 @@ impl View {
             }
             plan.set_keys.iter().all(|key| facts::creates(&of, key, &given)).then_some(())?;
         }
-        let (a, argc) = (insn.a() as u8, insn.b());
         let field = |src: &PlanSrc| match src {
             PlanSrc::Arg(k) if (*k as usize) < argc => RecordField::Reg(a + 1 + *k as u8),
             PlanSrc::Arg(_) => RecordField::Nil,
