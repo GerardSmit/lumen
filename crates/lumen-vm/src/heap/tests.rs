@@ -550,6 +550,9 @@ fn a_fact_ends_with_what_it_is_about() {
     let b = heap.alloc_box(Pair::new([1, 2]));
     let on = |f: &Flag| f.holds();
     let (first, second) = (Signal::flag(), Signal::flag());
+    // The counts go by address, which was perhaps that of another box.
+    let before = (b.ended(0), b.ended(1));
+    let ended = || (b.ended(0) - before.0, b.ended(1) - before.1);
     assert!(!b.rely(pair(0, 5, false), &first), "it is not so");
     assert!(b.rely(pair(0, 1, false), &first) && b.rely(pair(1, 2, false), &second));
     b.borrow_mut().values[0] = 1;
@@ -558,7 +561,7 @@ fn a_fact_ends_with_what_it_is_about() {
     w.values[0] = 3;
     w.wrote(0);
     assert!(!on(&first) && on(&second));
-    assert_eq!((b.ended(0), b.ended(1)), (1, 0));
+    assert_eq!(ended(), (1, 0));
     b.borrow_mut().values[1] = 3;
     assert!(!on(&second));
     // Of code that is gone nothing ended.
@@ -566,7 +569,7 @@ fn a_fact_ends_with_what_it_is_about() {
     assert!(b.rely(pair(0, 3, false), &third));
     drop(third);
     b.borrow_mut().values[0] = 4;
-    assert_eq!(b.ended(0), 1);
+    assert_eq!(ended().0, 1);
 }
 
 #[test]

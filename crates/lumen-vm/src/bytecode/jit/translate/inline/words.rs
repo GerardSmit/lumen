@@ -156,7 +156,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     /// Return from code entered on words with the value of the way that ends in block `b` with state `s`.
     fn give_back(&mut self, body: &Body<'_, L>, b: Block, mut s: State) -> Option<()> {
         self.fb.switch_to_block(b);
-        self.stretch.begin(s.last);
+        self.begin_at(body, s.last);
         let words = Self::words()?;
         let bail = self.bail(body, &s);
         let Slot::Val(v) = s.env[0] else { return None };

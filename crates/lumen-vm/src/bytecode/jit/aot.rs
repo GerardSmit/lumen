@@ -126,7 +126,6 @@ pub(super) fn hints<L: Lang>(lang: &L, p: &Proto<L>, regs: &[L::Value]) -> trans
         hole_regs: [0; 4],
         exit_pcs: Vec::new(),
         loose_pcs: Vec::new(),
-        plain_pcs: Vec::new(),
         slow_pcs: Vec::new(),
         slow_all: false,
         taken_pcs: None,

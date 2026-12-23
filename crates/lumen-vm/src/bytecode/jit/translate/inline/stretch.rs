@@ -8,7 +8,7 @@
 use super::*;
 use super::made::{Lent, ROOM_CLASS};
 use super::resume::Point;
-use crate::bytecode::jit::profile::note_new_way;
+use crate::bytecode::jit::profile::{note_new_way, Home};
 use crate::bytecode::jit::{
     improve, leave_out, leave_out_on_words, leaving, lose, settled, unsteady, wider, RecordField, RecordFill, RecordKind, Sample,
     SequenceSpec, AGAIN_WORD,
@@ -68,13 +68,50 @@ pub(super) struct MadeFn {
     pub(super) pc: usize,
 }
 
+/// An instruction of the function compiled or of one run in place.
+#[derive(Clone, Default)]
+struct Spot {
+    home: Arc<Home>,
+    /// `Frozen::name`.
+    name: Arc<str>,
+    pc: u32,
+    /// [`Frozen::worn`].
+    level: u8,
+}
+
+/// What evaluation is to know of the instruction it is at.
+#[derive(Default)]
+struct Now {
+    spot: Spot,
+    loose: bool,
+    /// Whether another try with one more failure evaluates the instruction in another way.
+    another_way: Rc<Cell<bool>>,
+    /// Where its failed guards go, by the point they go back to.
+    bails: Vec<(Option<usize>, Block)>,
+}
+
+impl Now {
+    fn of<L: Lang>(q: &Frozen<L>, loose: bool) -> Now {
+        let spot = Spot { home: q.home.clone(), name: q.name.clone(), pc: 0, level: 0 };
+        Now { spot, loose, ..Now::default() }
+    }
+}
+
+/// What a failed guard is put down to: the fields of a [`Miss`] by those names.
+struct Cause {
+    spot: Spot,
+    another_way: Rc<Cell<bool>>,
+    way: Option<(*const Cell<Sample>, bool)>,
+    polls: bool,
+}
+
 /// The failed guards of one instruction of a stretch.
 #[repr(C)]
 pub(super) struct Miss {
     count: Cell<u32>,
     /// Failures after which their cost is looked at.
     most: u32,
-    pc: u32,
+    spot: Spot,
     /// The nanoseconds failures before those cost.
     lost: Cell<u64>,
     another_way: Rc<Cell<bool>>,
@@ -110,11 +147,7 @@ pub(in crate::bytecode::jit::translate) struct Stretching {
     /// An instruction of the function is evaluated.
     pub(in crate::bytecode::jit::translate) on: bool,
     pub(super) records: Vec<Record>,
-    wide: bool,
-    wider: bool,
-    loose: bool,
-    /// Whether another try with one more of these set evaluates the instruction in another way.
-    another_way: Rc<Cell<bool>>,
+    now: Now,
     /// The instruction each cell that was not made is made under.
     pub(super) cells: Vec<usize>,
     pub(super) fns: Vec<MadeFn>,
@@ -122,12 +155,6 @@ pub(in crate::bytecode::jit::translate) struct Stretching {
     pub(super) points: Vec<Point>,
     /// `analyze::live_before` of the prototypes run in place.
     pub(super) lives: Vec<(*const u8, Vec<analyze::RegSet>)>,
-    /// Where the failed guards of the instruction evaluated go, by the point they go back to, and
-    /// the instruction's `Miss`.
-    bails: Vec<(Option<usize>, Block)>,
-    miss: Option<*const Miss>,
-    /// See `ProtoJit::plain_pcs`.
-    plain: Vec<u32>,
     /// Instructions no stretch evaluates, and those that can only start one.
     shut: Vec<usize>,
     starts: Vec<usize>,
@@ -143,8 +170,8 @@ pub(in crate::bytecode::jit::translate) struct Stretching {
     pub(super) step: usize,
     /// The first pc that did not evaluate, and whether for the ways that meet there.
     stuck: Option<(usize, bool)>,
-    /// The blocks failed guards go to, the point they go back to and what counts them.
-    blamed: Vec<(Block, Option<usize>, *const Miss)>,
+    /// The blocks failed guards go to, the point they go back to and what they are put down to.
+    blamed: Vec<(Block, Option<usize>, Cause)>,
     misses: Rc<Misses>,
     /// What [`Tr::word_of`] knows of the tags.
     tops: Option<i64>,
@@ -160,6 +187,9 @@ pub(in crate::bytecode::jit::translate) struct Stretching {
     pub(super) floor: usize,
 }
 
+/// See [`Stretching::enter`].
+pub(super) struct Around(Now);
+
 /// See [`Stretching::kept`].
 pub(super) struct Kept {
     records: usize,
@@ -172,22 +202,16 @@ pub(super) struct Kept {
 }
 
 impl Stretching {
-    pub(in crate::bytecode::jit::translate) fn new(plain: Vec<u32>) -> Stretching {
+    pub(in crate::bytecode::jit::translate) fn new<L: Lang>(p: &Frozen<L>) -> Stretching {
         Stretching {
             on: false,
             records: Vec::new(),
-            wide: false,
-            wider: false,
-            loose: false,
-            another_way: Rc::default(),
+            now: Now::of(p, false),
             cells: Vec::new(),
             fns: Vec::new(),
             choices: Vec::new(),
             points: Vec::new(),
             lives: Vec::new(),
-            bails: Vec::new(),
-            miss: None,
-            plain,
             shut: Vec::new(),
             starts: Vec::new(),
             tries: 0,
@@ -226,47 +250,56 @@ impl Stretching {
         self.stuck.is_some()
     }
 
-    /// How often the guards of the instruction at `pc` were found to fail.
-    pub(super) fn failed(&self, pc: usize) -> usize {
-        self.plain.iter().filter(|&&p| p as usize == pc).count()
+    /// The instruction at `pc`, worn to `level`, of the function evaluated is next.
+    pub(super) fn begin(&mut self, pc: usize, level: usize) {
+        let now = &mut self.now;
+        (now.spot.pc, now.spot.level) = (pc as u32, level as u8);
+        now.loose |= level != 0;
+        now.another_way = Rc::default();
+        now.bails.clear();
     }
 
-    /// The instruction at `pc` is evaluated next.
-    pub(super) fn begin(&mut self, pc: usize) {
-        self.step = pc;
-        self.wide = self.failed(pc) != 0;
-        self.wider = self.failed(pc) > 1;
-        self.loose |= self.wide;
-        self.another_way = Rc::default();
-        self.bails.clear();
-        self.miss = None;
+    /// `q` is evaluated in place for the instruction evaluated: what [`Stretching::leave`] is to be given
+    /// behind it.
+    pub(super) fn enter<L: Lang>(&mut self, q: &Frozen<L>) -> Around {
+        let loose = self.now.loose;
+        Around(std::mem::replace(&mut self.now, Now::of(q, loose)))
+    }
+
+    pub(super) fn leave(&mut self, around: Around) {
+        self.now = around.0;
+    }
+
+    /// Whether the instruction evaluated is no longer to be.
+    pub(super) fn is_worn(&self) -> bool {
+        self.now.spot.level as usize >= TRIES
     }
 
     fn choice(&self, made: bool) -> bool {
         if !made {
-            self.another_way.set(true);
+            self.now.another_way.set(true);
         }
         made
     }
 
     /// Whether the instruction evaluated assumes nothing that feedback only suggests.
     pub(super) fn wide(&self) -> bool {
-        self.choice(self.wide)
+        self.choice(self.now.spot.level != 0)
     }
 
     /// Whether it does not assume the kinds of the objects it saw either.
     pub(super) fn wider(&self) -> bool {
-        self.choice(self.wider)
+        self.choice(self.now.spot.level > 1)
     }
 
     /// Whether values read before it may be nil where numbers are usual.
     pub(super) fn loose(&self) -> bool {
-        self.choice(self.loose)
+        self.choice(self.now.loose)
     }
 
     /// They may from here on.
     pub(super) fn loosen(&mut self) {
-        self.loose = true;
+        self.now.loose = true;
     }
 
     /// An unmade object like `r` of `fields`.
@@ -294,6 +327,11 @@ impl Stretching {
         Some((*of.fields.first()?, of.of.loops()?))
     }
 
+    /// What a guard of the instruction evaluated that fails is put down to.
+    fn cause(&self, way: Option<(*const Cell<Sample>, bool)>, polls: bool) -> Cause {
+        Cause { spot: self.now.spot.clone(), another_way: self.now.another_way.clone(), way, polls }
+    }
+
     /// How much there is of what evaluation adds to, for [`Stretching::back_to`].
     pub(super) fn kept(&self) -> Kept {
         Kept {
@@ -303,7 +341,7 @@ impl Stretching {
             choices: self.choices.len(),
             points: self.points.len(),
             blamed: self.blamed.len(),
-            bails: self.bails.clone(),
+            bails: self.now.bails.clone(),
         }
     }
 
@@ -315,7 +353,7 @@ impl Stretching {
         self.choices.truncate(kept.choices);
         self.points.truncate(kept.points);
         self.blamed.truncate(kept.blamed);
-        self.bails = kept.bails;
+        self.now.bails = kept.bails;
     }
 
     /// What did not evaluate was tried in vain only.
@@ -392,15 +430,12 @@ impl Miss {
     /// A failure of the guard cost `ns` nanoseconds: whether to compile `p` again for it.
     fn costs<L: Lang>(&self, p: &Proto<L>, ns: u64, on_words: bool) -> bool {
         self.lost.set(self.lost.get() + ns);
-        !self.code.told.get() && (lose(p, ns, self.times(p)) || unsteady(p, on_words))
+        !self.code.told.get() && (lose(p, ns, self.times()) || unsteady(p, on_words))
     }
 
-    /// How often `p` was compiled again for this. (A way that a branch went is known from then on.)
-    fn times<L: Lang>(&self, p: &Proto<L>) -> u32 {
-        if self.way.is_some() {
-            return 0;
-        }
-        p.jit.plain_pcs.borrow().iter().filter(|&&pc| pc == self.pc).count() as u32
+    /// How often code was compiled again for this. (A way that a branch went is known from then on.)
+    fn times(&self) -> u32 {
+        if self.way.is_some() { 0 } else { self.spot.level.into() }
     }
 }
 
@@ -420,22 +455,28 @@ impl Misses {
         failing.peek().is_some() && failing.all(|m| m.way.is_some())
     }
 
-    /// The instructions of the guards that fail, each as often as it takes to do something about it;
-    /// the first time only, as the next compile makes do without them. A branch that went a new way
-    /// has that told of it instead.
-    pub(in crate::bytecode::jit) fn learn(&self, words: usize, asked: bool) -> Vec<u32> {
-        let mut pcs = Vec::new();
+    /// Have the instructions of the guards that fail assume less, if they are to blame (`wears`); the first
+    /// time only, as the next compile does. A branch that went a new way has that told of it instead.
+    /// Those instructions, for the log.
+    pub(in crate::bytecode::jit) fn learn(&self, words: usize, asked: bool, wears: bool) -> String {
+        let mut all = String::new();
         if self.told.replace(true) {
-            return pcs;
+            return all;
         }
         for m in self.failing(words, asked) {
+            let Spot { home, name, pc, level } = &m.spot;
             match m.way {
-                // SAFETY: the code keeps the prototype of the branch.
-                Some((sample, jumped)) => note_new_way(unsafe { &*sample }, jumped),
-                None => pcs.extend(std::iter::repeat_n(m.pc, if m.another_way.get() { 1 } else { TRIES })),
+                // SAFETY: the prototype of the branch is there.
+                Some((sample, jumped)) if home.lives() => note_new_way(unsafe { &*sample }, jumped),
+                Some(_) => {}
+                None if wears => home.wear(*pc, if m.another_way.get() { level + 1 } else { TRIES as u8 }),
+                None => {}
+            }
+            if !name.is_empty() {
+                all += &format!("{}{name}@{pc}", if all.is_empty() { "" } else { ", " });
             }
         }
-        pcs
+        all
     }
 }
 
@@ -456,7 +497,7 @@ unsafe extern "C" fn unfit<L: Lang>(frame: *mut crate::bytecode::jit::Frame<L>, 
         return u32::from(settled(p));
     }
     miss.lost.set(miss.lost.get() + Miss::cost(p.code.len()));
-    if lose(p, Miss::cost(p.code.len()), miss.times(p)) || unsteady(p, false) {
+    if lose(p, Miss::cost(p.code.len()), miss.times()) || unsteady(p, false) {
         let (lang, th) = helpers::parts(frame);
         leave_out(lang, th, p, &miss.code);
     }
@@ -645,7 +686,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.jump(run, &[]);
         self.fb.switch_to_block(run);
         // Guards that failed before may again: the generic code is there for those.
-        let again = (first..end).any(|k| !self.stretch.holes.contains(&k) && self.stretch.failed(self.an.insns[k].0) != 0);
+        let again = (first..end).any(|k| !self.stretch.holes.contains(&k) && self.p.worn(self.an.insns[k].0) != 0);
         let leaves = self.left.is_some() && !again;
         let (lost, least) = if leaves { ((leaving(self.p.whole()) / GENERIC) as usize, 8) } else { (end - first, 256) };
         self.stretch.most = (self.p.code.len() * WORD_COST / lost).max(least) as u32;
@@ -670,7 +711,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.stretch.on = true;
         self.run(&body, State::new(self.n()), &mut { MAX_CALLEE_WORDS });
         self.stretch.on = false;
-        (self.stretch.wide, self.stretch.wider, self.stretch.loose) = (false, false, false);
+        self.stretch.now = Now::of(self.p, false);
         (self.facts, self.clean) = (facts, clean);
         let name = &self.p.name;
         if let Some((stuck, unjoined)) = self.stretch.stuck.take() {
@@ -833,7 +874,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             if matches!(self.p.jit.native_at(pc).map(|site| site.what), Some(NativeUse::Each(op)) if op.lists()) {
                 break;
             }
-            let wide = self.stretch.failed(pc) != 0;
+            let wide = self.p.worn(pc) != 0;
             let rare = self.p.rare_way(pc, i).filter(|&t| !wide && self.step_end(k) != Some(t));
             let past = makes.and_then(|m| m.next);
             for t in analyze::flow(self.p, pc, &i).0.into_iter().filter(|&t| rare != Some(t) && past.is_none_or(|p| p == t)) {
@@ -883,7 +924,7 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     fn unfit(&self, k: usize) -> bool {
         let (pc, i) = self.an.insns[k];
-        if self.stretch.failed(pc) >= TRIES || self.fixed_slot(pc).is_some() || !self.an.reachable[k] {
+        if self.p.worn(pc) >= TRIES || self.fixed_slot(pc).is_some() || !self.an.reachable[k] {
             return true;
         }
         if analyze::flow(self.p, pc, &i).0.iter().any(|&t| t <= pc) {
@@ -916,20 +957,13 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// The block a failed guard of the instruction evaluated goes to: it counts the failure and
     /// goes back to `point`, or to the generic code of the whole stretch.
     pub(super) fn blame(&mut self, point: Option<usize>) -> Block {
-        if let Some(&(_, b)) = self.stretch.bails.iter().find(|(p, _)| *p == point) {
+        if let Some(&(_, b)) = self.stretch.now.bails.iter().find(|(p, _)| *p == point) {
             return b;
         }
         let b = self.fb.create_block();
-        self.stretch.bails.push((point, b));
-        let miss = match self.stretch.miss {
-            Some(miss) => miss,
-            None => {
-                let at = self.miss(None);
-                self.stretch.miss = Some(at);
-                at
-            }
-        };
-        self.stretch.blamed.push((b, point, miss));
+        self.stretch.now.bails.push((point, b));
+        let cause = self.stretch.cause(None, false);
+        self.stretch.blamed.push((b, point, cause));
         b
     }
 
@@ -939,8 +973,8 @@ impl<L: Lang> Tr<'_, '_, L> {
         let sample = body.q.jit.cell(at + i.len as usize - 1).filter(|_| self.stretch.on);
         let Some(sample) = sample else { return body.bail.get() };
         let b = self.fb.create_block();
-        let miss = self.miss(Some((sample, jumped)));
-        self.stretch.blamed.push((b, s.point, miss));
+        let cause = self.stretch.cause(Some((sample, jumped)), false);
+        self.stretch.blamed.push((b, s.point, cause));
         b
     }
 
@@ -948,35 +982,23 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// instruction evaluated.
     pub(super) fn idle_way(&mut self, s: &State) -> Block {
         let b = self.fb.create_block();
-        let miss = Rc::new(Miss {
-            count: Cell::new(0),
-            most: self.stretch.most,
-            pc: self.stretch.step as u32,
-            lost: Cell::new(0),
-            another_way: Rc::default(),
-            way: None,
-            polls: true,
-            code: Rc::new(Misses { of: Cell::new(self.p.at() as usize), told: Cell::new(true), ..Misses::default() }),
-        });
-        let at = Rc::as_ptr(&miss);
-        self.pins.push(miss);
-        self.stretch.blamed.push((b, s.point, at));
+        let cause = self.stretch.cause(None, true);
+        self.stretch.blamed.push((b, s.point, cause));
         b
     }
 
-    /// What counts failed guards of the instruction evaluated.
-    fn miss(&mut self, way: Option<(*const Cell<Sample>, bool)>) -> *const Miss {
-        let miss = Rc::new(Miss {
-            count: Cell::new(0),
-            most: self.stretch.most,
-            pc: self.stretch.step as u32,
-            lost: Cell::new(0),
-            another_way: self.stretch.another_way.clone(),
-            way,
-            polls: false,
-            code: self.stretch.misses.clone(),
-        });
-        self.stretch.misses.sites.borrow_mut().push(Rc::downgrade(&miss));
+    /// What counts the guards that fail for `cause`.
+    fn miss(&mut self, cause: Cause) -> *const Miss {
+        let Cause { spot, another_way, way, polls } = cause;
+        let code = if polls {
+            Rc::new(Misses { of: Cell::new(self.p.at() as usize), told: Cell::new(true), ..Misses::default() })
+        } else {
+            self.stretch.misses.clone()
+        };
+        let miss = Rc::new(Miss { count: Cell::new(0), most: self.stretch.most, spot, lost: Cell::new(0), another_way, way, polls, code });
+        if !polls {
+            self.stretch.misses.sites.borrow_mut().push(Rc::downgrade(&miss));
+        }
         let at = Rc::as_ptr(&miss);
         self.pins.push(miss);
         at
@@ -986,12 +1008,13 @@ impl<L: Lang> Tr<'_, '_, L> {
     fn leave_blamed(&mut self, tell: Block, generic: Block) {
         let count = self.fb.create_block();
         let site = self.fb.append_block_param(count, PTR);
-        for (b, point, miss) in std::mem::take(&mut self.stretch.blamed) {
+        for (b, point, cause) in std::mem::take(&mut self.stretch.blamed) {
             if !self.fb.is_reached(b) {
                 continue;
             }
             self.fb.switch_to_block(b);
             self.fb.mark_cold();
+            let miss = self.miss(cause);
             let at = self.ptrc(miss as i64);
             if let Some(p) = point {
                 let to = self.stretch.points[p].block;

@@ -21,7 +21,7 @@ use lumen_common::fasthash::{FastMap, FastSet};
 use super::super::insn::{decode, Insn};
 use super::super::op::Op;
 use super::super::{Callee, Closure, Lang, PassedArgs, PassedCall, Proto, IC_WAYS};
-use super::profile::Samples;
+use super::profile::{Home, HomeOf, Samples};
 use super::translate::{self, Hints, MAX_WORDS};
 use super::{
     caches, EntryReg, FieldName, Given, Known, MathSite, NativeSite, NativeUse, PassSite, Pin, RecordKind, RecordMake, Sample, WordFn, CALL_WORDS,
@@ -255,7 +255,10 @@ pub(super) struct Frozen<L: Lang> {
     pub code: Lent<[u32]>,
     pub consts: Lent<[L::Value]>,
     /// Its [`Proto::label`] where someone wants to know it.
-    pub name: Box<str>,
+    pub name: Arc<str>,
+    pub home: Arc<Home>,
+    /// [`Home::worn`] as it was.
+    worn: Box<[(u32, u8)]>,
     pub nparams: u8,
     pub nupvals: u8,
     pub vararg: bool,
@@ -311,6 +314,7 @@ impl<L: Lang> Frozen<L> {
     fn of(p: &Proto<L>, keep: Option<Rc<Proto<L>>>, depth: usize, looks: &Looks<L>) -> Frozen<L> {
         let (samples, cells, declined) = p.jit.counts();
         let (fixed, notes) = (looks.fixed.clone(), looks.notes.clone());
+        let home = p.jit.home.get_or_init(HomeOf::default).0.clone();
         Frozen {
             proto: p,
             keep,
@@ -318,7 +322,9 @@ impl<L: Lang> Frozen<L> {
             code: Lent(&*fixed.code),
             fixed,
             consts: Lent(&*p.consts),
-            name: if super::log_enabled() || super::dump_target().is_some() { p.label().into() } else { Box::default() },
+            name: if super::log_enabled() || super::dump_target().is_some() { p.label().into() } else { Arc::default() },
+            worn: home.worn(),
+            home,
             nparams: p.nparams,
             nupvals: p.nupvals,
             vararg: p.vararg,
@@ -342,6 +348,12 @@ impl<L: Lang> Frozen<L> {
             settled: Vec::new(),
             walks: Vec::new(),
         }
+    }
+
+    /// How much less the instruction at `pc` is to assume than what feedback suggests, as its guards kept
+    /// failing: first it takes what else there may be, then it runs as it is.
+    pub fn worn(&self, pc: usize) -> usize {
+        self.worn.iter().find(|w| w.0 as usize == pc).map_or(0, |w| w.1 as usize)
     }
 
     /// Its address, which code is compiled to know it by.

@@ -2776,9 +2776,7 @@ pub struct ProtoJit {
     exit_pcs: RefCell<Vec<u32>>,
     /// [`Native::fact_exits`] taken too often: the code behind them assumes nothing.
     loose_pcs: RefCell<Vec<u32>>,
-    /// Instructions whose guards kept failing when evaluated on values, once per time they did:
-    /// first they assume less, then they run as they are.
-    plain_pcs: RefCell<Vec<u32>>,
+    home: std::cell::OnceCell<profile::HomeOf>,
     /// Compiles [`leave_out`] and [`skip`] asked for, and the latter alone.
     left_out: Cell<u32>,
     /// Compiles for the sake of other containers (see [`wider`]).
@@ -2973,7 +2971,6 @@ impl ProtoJit {
             hole_regs: self.hole_regs.get(),
             exit_pcs: self.exit_pcs.borrow().clone(),
             loose_pcs: self.loose_pcs.borrow().clone(),
-            plain_pcs: self.plain_pcs.borrow().clone(),
             slow_pcs: self.slow_pcs.borrow().clone(),
             slow_all: self.skipped.get() > 1,
             taken_pcs: (!eager && self.took.get() < TAKEN_MAX).then(|| self.taken_pcs.borrow().iter().map(|&(pc, _)| pc).collect()),
@@ -4137,7 +4134,7 @@ fn give_up<L: Lang>(p: &Proto<L>) -> bool {
     true
 }
 
-/// Compiles for the sake of [`ProtoJit::plain_pcs`], which do not count as those of wrong guesses.
+/// Compiles for the sake of guards that failed, which do not count as those of wrong guesses.
 /// The last one has code of its own for where the guards fail.
 const LEFT_OUT_MAX: u32 = 10;
 
@@ -4171,7 +4168,7 @@ fn leave_out<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>, misses: &t
     if let Some(why) = as_good {
         // The instructions are as good as they were.
         if give_up(p) {
-            misses.learn(words, true);
+            misses.learn(words, true, false);
             p.jit.compiles.set(p.jit.compiles.get().saturating_sub(1));
             recompile(lang, th, p, why);
         }
@@ -4180,12 +4177,8 @@ fn leave_out<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>, misses: &t
     if !once_more(p) {
         return;
     }
-    let pcs = misses.learn(words, true);
-    p.jit.plain_pcs.borrow_mut().extend(&pcs);
-    if log_enabled() {
-        let ops = pcs.iter().map(|&pc| (pc, p.insn(pc as usize).and_then(|i| i.op()))).collect::<Vec<_>>();
-        log(format_args!("{}: guards of {ops:?} keep failing", p.label()));
-    }
+    let failing = misses.learn(words, true, true);
+    log_with(|| format!("{}: guards of {failing} keep failing", p.label()));
     recompile(lang, th, p, "failing guards");
 }
 
@@ -4195,7 +4188,7 @@ fn learn<L: Lang>(p: &Proto<L>) {
     p.jit.slow_pcs.borrow_mut().append(&mut p.jit.skips.borrow_mut());
     if let Some(n) = &*p.jit.native.borrow() {
         for n in [Some(n), n.start.as_ref()].into_iter().flatten() {
-            p.jit.plain_pcs.borrow_mut().extend(n.misses.learn(p.code.len(), false));
+            n.misses.learn(p.code.len(), false, true);
         }
     }
 }
@@ -5167,16 +5160,11 @@ fn leave_out_on_words<L: Lang>(lang: &mut L, c: &super::Closure<L>, func: &L::Va
         return;
     }
     let changed = unsteady(p, true);
-    let pcs = misses.learn(p.code.len(), true);
+    let failing = misses.learn(p.code.len(), true, !changed);
     if changed {
         free_compile(p);
-    } else {
-        p.jit.plain_pcs.borrow_mut().extend(&pcs);
     }
-    if log_enabled() {
-        let ops = pcs.iter().map(|&pc| (pc, p.insn(pc as usize).and_then(|i| i.op()))).collect::<Vec<_>>();
-        log(format_args!("{} on words: {}, guards of {ops:?} fail", p.label(), if changed { "a steady value changed" } else { "again" }));
-    }
+    log_with(|| format!("{} on words: {}, guards of {failing} fail", p.label(), if changed { "a steady value changed" } else { "again" }));
     p.jit.lost.set(0);
     send_words(lang, c, func);
 }

@@ -959,10 +959,9 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let mut backs: Vec<(Block, State)> = Vec::new();
         let mut cur = Some(entry);
         let mut at = first;
+        let around = (!itself).then(|| self.stretch.enter(q));
         loop {
-            if itself {
-                self.stretch.begin(at);
-            }
+            self.begin_at(body, at);
             let mut edges = pending.remove(&at).unwrap_or_default();
             if !edges.is_empty() && edges.len() < MOST_RETURNS && q.insn(at).is_some_and(|i| i.op() == Some(Op::Return)) {
                 if let Some(s) = cur.take() {
@@ -1024,7 +1023,13 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     s.last = at;
                 }
                 let before = (!itself).then(|| (self.fb.mark(), self.stretch.kept(), body.bail.get()));
-                let flow = if body.whole { self.any_step(body, &mut s, at, i, budget) } else { self.leaf_step(body, &mut s, at, i, budget) };
+                let flow = if body.whole {
+                    self.any_step(body, &mut s, at, i, budget)
+                } else if !itself && self.stretch.is_worn() {
+                    None
+                } else {
+                    self.leaf_step(body, &mut s, at, i, budget)
+                };
                 if flow.is_none() {
                     if let Some((mark, kept, bail)) = before {
                         // What it did so far may lead nowhere.
@@ -1108,14 +1113,14 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     // A value that never came, and does, is the fault of the test.
                     let mut stays = true;
                     if test.is_some_and(|(stay, _)| j.and_then(|j| q.jit.rare_edge(next, j)) == Some(stay)) {
-                        self.stretch.begin(next);
+                        self.begin_at(body, next);
                         if !self.stretch.wide() {
                             stays = false;
                             let bail = self.bail(body, &s);
                             self.fb.switch_to_block(step);
                             self.fb.jump(bail, &[]);
                         }
-                        self.stretch.begin(at);
+                        self.begin_at(body, at);
                     }
                     if let Some((_, out)) = test {
                         to(out, (done, self.sequence_end(s.clone(), &i)));
@@ -1182,7 +1187,20 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 self.fb.jump(body.bail.get(), &[]);
             }
         }
+        if let Some(around) = around {
+            self.stretch.leave(around);
+        }
         Ends { rets, leaves, backs }
+    }
+
+    /// The instruction at `at` of `body` is evaluated next.
+    fn begin_at(&mut self, body: &Body<'_, L>, at: usize) {
+        if body.itself() {
+            self.stretch.step = at;
+        } else if !self.stretch.on {
+            return;
+        }
+        self.stretch.begin(at, body.q.worn(at));
     }
 
     /// The end of the way that is here with the state `s` before the return at `at` of `body`; none: it
@@ -1215,7 +1233,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     /// not do, now or as often as it was tried, it runs by itself, and where it cannot either the
     /// interpreter goes on. `None` when none of that will do.
     fn any_step(&mut self, body: &Body<'_, L>, s: &mut State, at: usize, i: crate::bytecode::Insn, budget: &mut usize) -> Option<Flow> {
-        let (tried, alone) = (self.stretch.failed(at) >= stretch::TRIES, steps::runs_alone(body.q, at, &i));
+        let (tried, alone) = (self.stretch.is_worn(), steps::runs_alone(body.q, at, &i));
         let (before, bail) = ((s.clone(), *budget), body.bail.get());
         for by_itself in [false, true] {
             if if by_itself { !alone } else { tried && alone } {
@@ -1847,7 +1865,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                         return self.leaf_out(body, s, at, &i);
                     }
                     let result = if let Some(v) = v {
-                        let any = v.unmade() || !matches!(v, Iv::Num(_) | Iv::Nil | Iv::Bool(_)) && self.stretch.failed(at) != 0;
+                        let any = v.unmade() || !matches!(v, Iv::Num(_) | Iv::Nil | Iv::Bool(_)) && self.stretch.wide();
                         if any {
                             self.put_field(body, s, (at, &i), FieldAt { cells, key, k: None }, obj, v)?;
                         } else {
@@ -2892,6 +2910,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             twice |= std::ptr::eq(b.q, r);
         }
         if twice && r.on_words || !nests(r, body.depth + 1) {
+            crate::bytecode::jit::log_with(|| format!("{}: callee {} is too deep", q.name, r.name));
             return None;
         }
         let within = match site {
@@ -2906,7 +2925,10 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 crate::bytecode::jit::log_with(|| format!("{}: callee {} takes {} words of {budget} left", q.name, r.name, ways.words));
                 return None;
             }
-            Err(_) => return None,
+            Err(why) => {
+                crate::bytecode::jit::log_with(|| format!("{}: callee {} does not run in place: it {why}", q.name, r.name));
+                return None;
+            }
         };
         *budget -= ways.words;
         let cs = self.spec.call?;

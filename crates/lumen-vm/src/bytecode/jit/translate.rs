@@ -72,8 +72,6 @@ pub(crate) struct Hints {
     pub exit_pcs: Vec<u32>,
     /// Exits whose slow paths keep doing what the code did not expect (`ProtoJit::loose_pcs`).
     pub loose_pcs: Vec<u32>,
-    /// See `ProtoJit::plain_pcs`.
-    pub plain_pcs: Vec<u32>,
     /// A failed guard of an evaluated stretch leaves to the interpreter, and so do slow paths in
     /// loops, but for those of `slow_pcs`.
     pub leave: bool,
@@ -588,7 +586,7 @@ fn fill_region<L: Lang>(
         first: h.first,
         left: h.leave.then(Vec::new),
         loose: h.loose_pcs.clone(),
-        stretch: inline::Stretching::new(h.plain_pcs.clone()),
+        stretch: inline::Stretching::new(p),
         typed: None,
         record_indices: 0..p.code.len(),
         speculate: h.speculate,

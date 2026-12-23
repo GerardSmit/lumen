@@ -9,6 +9,8 @@
 //! number than the time before (one).
 
 use std::cell::Cell;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use super::frozen::{Frozen, Text};
 use super::{
@@ -18,6 +20,45 @@ use super::{
 use crate::bytecode::op::ArithOp;
 use crate::bytecode::op::CmpOp;
 use crate::bytecode::{Insn, Lang, Op};
+
+/// What code tells of a function that ran in place in it, which may be gone by then.
+#[derive(Default)]
+pub(super) struct Home {
+    gone: AtomicBool,
+    /// The instructions whose guards kept failing when evaluated on values, by pc, and how much less they
+    /// are to assume for that.
+    worn: Mutex<Vec<(u32, u8)>>,
+}
+
+impl Home {
+    /// Whether the function, on whose thread this is, is still there.
+    pub(super) fn lives(&self) -> bool {
+        !self.gone.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn worn(&self) -> Box<[(u32, u8)]> {
+        self.worn.lock().unwrap_or_else(PoisonError::into_inner)[..].into()
+    }
+
+    /// The guards of the instruction at `pc` fail in code for which it assumed less by one than `level`.
+    pub(super) fn wear(&self, pc: u32, level: u8) {
+        let mut worn = self.worn.lock().unwrap_or_else(PoisonError::into_inner);
+        match worn.iter_mut().find(|w| w.0 == pc) {
+            Some(w) => w.1 = w.1.max(level),
+            None => worn.push((pc, level)),
+        }
+    }
+}
+
+/// The [`Home`] of a function, for as long as that is there.
+#[derive(Default)]
+pub(super) struct HomeOf(pub(super) Arc<Home>);
+
+impl Drop for HomeOf {
+    fn drop(&mut self) {
+        self.0.gone.store(true, Ordering::Relaxed);
+    }
+}
 
 /// A conditional jump with this sample jumped or fell through.
 #[inline(always)]
