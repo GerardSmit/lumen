@@ -135,6 +135,10 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
     macro_rules! pass {
         ($name:literal, $expr:expr) => {{
             let result = $expr;
+            #[cfg(debug_assertions)]
+            if let Err(e) = crate::verify::verify(func) {
+                panic!("{} after {}: {e}", func.name, $name);
+            }
             stats.pass(func, $name);
             if !wanted() {
                 return None;
@@ -283,6 +287,7 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
                         break;
                     }
                 }
+                pass!("reachable", keep_reachable(func, &mut cfg));
                 dirty |= pass!("unpack", unpack_params(func));
                 // What nothing reads any more would still take numbers for floating-point ones.
                 pass!("dce", dce(func));
@@ -300,7 +305,10 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
         }
     }
     dirty |= pass!("forward", forward_loads(func, &mut cfg, level));
-    dirty |= speed && pass!("unpack", unpack_params(func));
+    if speed {
+        pass!("reachable", keep_reachable(func, &mut cfg));
+        dirty |= pass!("unpack", unpack_params(func));
+    }
     // One address that was read twice is one value now, with what was stored there.
     if speed && pass!("reload", reload::reload(func, &mut cfg)) {
         dirty = true;
