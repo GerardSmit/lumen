@@ -2863,13 +2863,19 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// `due`, or that quickly compiled code ran all of [`Misses::work`] with the `words` it runs now.
     fn count_work(&mut self, words: usize, due: V) -> V {
+        let words = self.i64c(words.max(1) as i64);
+        self.count_run(words, due)
+    }
+
+    /// [`Tr::count_work`] of as many words as the constant `words` is.
+    fn count_run(&mut self, words: V, due: V) -> V {
         let Some(counted) = self.counted else { return due };
         let (work, spent) = (std::ptr::from_ref(&self.stretch.misses().work) as i64, std::ptr::from_ref(&self.stretch.misses().spent) as i64);
         let (count, over, cont) = (self.fb.create_block(), self.fb.create_block(), self.fb.create_block());
         let result = self.fb.append_block_param(cont, Type::I32);
         self.fb.brif_kept(counted, count, &[], cont, &[due]);
         self.fb.switch_to_block(count);
-        let (at, words) = (self.ptrc(work), self.i64c(words.max(1) as i64));
+        let at = self.ptrc(work);
         let had = self.fb.load(MemKind::I64, at, 0);
         let left = self.fb.binary(BinaryOp::Isub, had, words);
         self.fb.store(MemKind::I64, at, left, 0);

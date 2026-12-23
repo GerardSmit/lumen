@@ -726,6 +726,13 @@ impl<'a> FunctionBuilder<'a> {
         };
         self.push1(InstData::Iconst { ty, imm })
     }
+    /// Give `v`, a [`FunctionBuilder::iconst_unique`], its value.
+    pub fn set_unique(&mut self, v: Value, value: i64) {
+        let ValueDef::Result(at, 0) = self.func.values[v.index()].def else { return };
+        if let InstData::Iconst { imm, .. } = &mut self.func.insts[at.index()] {
+            *imm = value;
+        }
+    }
     /// Load a relocatable address from a native AOT image's GOT.
     pub fn symbol_addr(&mut self, id: u32) -> Value {
         self.push1(InstData::SymbolAddr { id })

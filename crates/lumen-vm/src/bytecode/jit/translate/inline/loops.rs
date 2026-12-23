@@ -248,12 +248,16 @@ impl<L: Lang> Tr<'_, '_, L> {
         if body.resumes() {
             self.point(body, &mut at, h)?;
         }
-        let turns = self.turn_poll(&at, turns);
+        let (turns, run) = self.turn_poll(&at, turns);
         self.stretch.turning += 1;
+        let before = *budget;
         let mut ends = self.region(body, (h, end), Some(h), at.clone(), budget);
         self.stretch.turning -= 1;
         if self.stretch.stuck() {
             return None;
+        }
+        if let Some(run) = run {
+            self.fb.set_unique(run, (before - *budget).max(1) as i64);
         }
         let mut backs = std::mem::take(&mut ends.backs);
         for (_, b) in &mut backs {
@@ -449,11 +453,16 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// The safepoint of a loop in the state `at` of its header: leave for the interpreter when the
     /// thread asks for it, or after many turns. `turns` is how many are left when the function counts
-    /// none; what is left of them after this one.
-    fn turn_poll(&mut self, at: &State, turns: Option<V>) -> Option<V> {
+    /// none; what is left of them after this one, and the constant that is to be the code words that a turn
+    /// runs, if anything counts them.
+    fn turn_poll(&mut self, at: &State, turns: Option<V>) -> (Option<V>, Option<V>) {
         let bits = self.attention();
         let zero = self.i32c(0);
         let mut due = self.fb.icmp(IntCC::Ne, bits, zero);
+        let run = self.counted.map(|_| self.fb.iconst_unique(Type::I64, 1));
+        if let Some(run) = run {
+            due = self.count_run(run, due);
+        }
         let left = turns.or_else(|| self.budget.map(|b| self.fb.use_var(b)));
         let left = left.map(|n| {
             let one = self.i64c(1);
@@ -471,7 +480,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         let away = self.idle_way(at);
         self.fb.brif(due, away, &[], on, &[]);
         self.fb.switch_to_block(on);
-        turns.and(left)
+        (turns.and(left), run)
     }
 }
 
