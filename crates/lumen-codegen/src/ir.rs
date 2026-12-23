@@ -1279,8 +1279,9 @@ pub struct Function {
     spare_blocks: SpareBlocks,
     /// Nothing depends on which NaN an operation gives.
     pub any_nan: bool,
-    /// Of the I64 values whose upper bits are compared after a shift by the first of these: none is above
-    /// the second there, so that no more than a compare of the whole tells those with it.
+    /// Of the I64 values whose upper bits, those a shift by the first of these leaves, are compared alone: none
+    /// is above the second there, so that no more than a compare of the whole tells those with it. Such a one
+    /// is made by `|` of the second and a value that has only the lower bits.
     pub top: Option<(u8, u64)>,
     /// To be compiled soon rather than well: a backend leaves out what only pays in code that runs a
     /// lot.

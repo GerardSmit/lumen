@@ -48,6 +48,13 @@ impl Props {
         self.find("length").map(|slot| self.entry(slot))
     }
 
+    /// Have `length`, all that a new array has, be `len`.
+    #[cfg(feature = "jit")]
+    pub(crate) fn first_length(&mut self, len: u32) {
+        debug_assert!(self.only_length());
+        *self.entries.word_mut(0).expect("the length") = PackedValue::pack(Value::Num(len.into()));
+    }
+
     /// Whether `length` is the only named property.
     #[inline]
     pub(crate) fn only_length(&self) -> bool {

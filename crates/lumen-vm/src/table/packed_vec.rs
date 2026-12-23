@@ -298,7 +298,8 @@ impl<E: DenseSlot> PackedVec<E> {
             self.with_vec(0, |_| ());
             return;
         }
-        let new_cap = (len + want).max(total * 2).max(4);
+        // What outgrows the first few is likely to become longer still.
+        let new_cap = (len + want).max(total * 2).max(if total < 4 { 4 } else { 16 });
         let _mem = lumen_common::memcat::enter_if_generic(lumen_common::memcat::CategoryTag::ARRAYS);
         self.with_vec(new_cap, |v| v.reserve_exact(new_cap - v.len()));
     }

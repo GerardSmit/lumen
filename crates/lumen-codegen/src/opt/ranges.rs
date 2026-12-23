@@ -8,8 +8,9 @@ use crate::ir::*;
 
 mod floats;
 
+/// What an integer may be, without a sign: an interval, and the bits known.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Range {
+pub(super) struct Range {
     lo: u64,
     hi: u64,
     zero: u64,
@@ -40,11 +41,16 @@ impl Range {
         }
     }
 
-    fn exact(n: u64) -> Self {
+    pub(super) fn exact(n: u64) -> Self {
         Self::new(n, n)
     }
 
-    fn value(self) -> Option<u64> {
+    /// Any value of the type `ty`.
+    pub(super) fn any(ty: Type) -> Self {
+        Self::new(0, eval::norm(ty, u64::MAX))
+    }
+
+    pub(super) fn value(self) -> Option<u64> {
         (self.lo == self.hi).then_some(self.lo)
     }
 
@@ -81,6 +87,119 @@ impl Range {
             (0, max)
         }
     }
+}
+
+/// Whether every `a` compares with every `b` alike, and how. They are of the type `ty`.
+pub(super) fn told(cc: IntCC, ty: Type, a: Range, b: Range) -> Option<bool> {
+    use IntCC::*;
+    let mask = eval::norm(ty, u64::MAX);
+    let sign = sign_bit(cc, mask);
+    let ((lo, hi), (min, max)) = (a.ordered(sign, mask), b.ordered(sign, mask));
+    if lo == hi && min == max {
+        return Some(eval::icmp(cc, ty, a.lo, b.lo) != 0);
+    }
+    let distinct = hi < min || max < lo || (a.one & b.zero) | (a.zero & b.one) != 0;
+    Some(match cc {
+        Eq | Ne if distinct => cc == Ne,
+        Ult | Slt if hi < min || lo >= max => hi < min,
+        Ule | Sle if hi <= min || lo > max => hi <= min,
+        Ugt | Sgt if lo > max || hi <= min => lo > max,
+        Uge | Sge if lo >= max || hi < min => lo >= max,
+        _ => return None,
+    })
+}
+
+/// The range of the integer that the pure instruction `data` gives, of the type `ty`: `range` has those of its
+/// operands, `compare` what is known of a comparison.
+pub(super) fn made_by(f: &Function, data: &InstData, ty: Type, range: &dyn Fn(Value) -> Range, compare: &dyn Fn(IntCC, Value, Value) -> Option<bool>) -> Option<Range> {
+    use BinaryOp::*;
+    let mask = eval::norm(ty, u64::MAX);
+    let boolean = Range::new(0, 1);
+    Some(match *data {
+        InstData::Iconst { imm, .. } => Range::exact(eval::iconst(ty, imm)),
+        InstData::IntCmp { cc, args: [a, b] } => compare(cc, a, b).map_or(boolean, |v| Range::exact(v as u64)),
+        InstData::FloatCmp { .. } => boolean,
+        InstData::Unary {
+            op: UnaryOp::Eqz,
+            arg,
+        } => {
+            let x = range(arg);
+            if x.lo > 0 {
+                Range::exact(0)
+            } else if x.hi == 0 {
+                Range::exact(1)
+            } else {
+                boolean
+            }
+        }
+        InstData::Unary {
+            op: UnaryOp::Clz | UnaryOp::Ctz | UnaryOp::Popcnt,
+            arg,
+        } => Range::new(0, f.value_type(arg).bits() as u64),
+        InstData::Convert {
+            op: ConvOp::Uext,
+            arg,
+            ..
+        } => range(arg),
+        InstData::Convert {
+            op: ConvOp::Sext,
+            arg,
+            ..
+        } if range(arg).hi <= i32::MAX as u64 => range(arg),
+        InstData::Convert {
+            op: ConvOp::Wrap,
+            arg,
+            ..
+        } => {
+            let x = range(arg);
+            Range::bits(x.zero | !mask, x.one & mask)
+        }
+        InstData::Select {
+            cond,
+            if_true,
+            if_false,
+        } => {
+            let c = range(cond);
+            if c.lo > 0 {
+                range(if_true)
+            } else if c.hi == 0 {
+                range(if_false)
+            } else {
+                range(if_true).merge(range(if_false))
+            }
+        }
+        InstData::Binary { op, args: [a, b] } => {
+            let (x, y) = (range(a), range(b));
+            match op {
+                Band => Range::bits(x.zero | y.zero, x.one & y.one),
+                Bor => Range::bits(x.zero & y.zero, x.one | y.one),
+                Bxor => Range::bits(
+                    x.zero & y.zero | x.one & y.one,
+                    x.one & y.zero | x.zero & y.one,
+                ),
+                Ishl | Ushr => {
+                    let shift = y.value()? as u32 & (ty.bits() - 1);
+                    if op == Ishl {
+                        Range::bits(
+                            !mask | (x.zero << shift) | ((1u64 << shift) - 1),
+                            (x.one << shift) & mask,
+                        )
+                    } else {
+                        Range::bits(!(mask >> shift) | (x.zero >> shift), x.one >> shift)
+                    }
+                }
+                Iadd if x.hi <= mask - y.hi => Range::new(x.lo + y.lo, x.hi + y.hi),
+                Iadd if x.lo > mask - y.lo => Range::new(x.lo.wrapping_add(y.lo) & mask, x.hi.wrapping_add(y.hi) & mask),
+                Isub if x.lo >= y.hi => Range::new(x.lo - y.hi, x.hi - y.lo),
+                Imul if x.hi.checked_mul(y.hi)? <= mask => Range::new(x.lo * y.lo, x.hi * y.hi),
+                Srem if y.lo > 0 && x.hi.max(y.hi) <= mask >> 1 => Range::new(0, x.hi.min(y.hi - 1)),
+                Urem if y.lo > 0 => Range::new(0, x.hi.min(y.hi - 1)),
+                Udiv if y.lo > 0 => Range::new(x.lo / y.hi, x.hi / y.lo),
+                _ => return None,
+            }
+        }
+        _ => return None,
+    })
 }
 
 fn sign_bit(cc: IntCC, mask: u64) -> u64 {
@@ -278,6 +397,19 @@ impl Facts {
         a.filter(|_| a == b)
     }
 
+    /// Whether some bits of a word, `v`, cannot be the constant `c`: no word from there to where all its other
+    /// bits are set can be the one they are of.
+    fn never_masked(&self, f: &Function, v: Value, c: Value) -> bool {
+        let Some(c) = super::const_of(f, c) else { return false };
+        let ValueDef::Result(i, 0) = f.values[v.index()].def else { return false };
+        let InstData::Binary { op: BinaryOp::Band, args: [x, m] } = *f.inst(i) else { return false };
+        let Some(m) = super::const_of(f, m) else { return false };
+        let most = c | (!m & eval::norm(f.value_type(x), u64::MAX));
+        let r = self.get(f, x);
+        let apart = |(lo, hi): (u64, u64)| most < lo || hi < c;
+        c & !m != 0 || apart((r.lo, r.hi)) || self.halves(f, x).is_some_and(|all| all.into_iter().all(apart))
+    }
+
     fn int_of(&self, v: Value) -> Option<Value> {
         self.ints.iter().rev().take(64).find(|(of, _)| *of == v).map(|&(_, x)| x)
     }
@@ -422,13 +554,16 @@ impl Facts {
     fn compare(&self, f: &Function, cc: IntCC, a: Value, b: Value) -> Option<bool> {
         use IntCC::*;
         let (a, b) = (f.resolve(a), f.resolve(b));
-        let told = match (super::const_of(f, a), super::const_of(f, b)) {
+        let split = match (super::const_of(f, a), super::const_of(f, b)) {
             (None, Some(c)) => self.compare_halves(f, cc, a, c),
             (Some(c), None) => self.compare_halves(f, cc.swap(), b, c),
             _ => None,
         };
-        if told.is_some() {
-            return told;
+        if split.is_some() {
+            return split;
+        }
+        if let (Eq | Ne, true) = (cc, self.never_masked(f, a, b)) {
+            return Some(cc == Ne);
         }
         let ((x_lo, x_hi), (y_lo, y_hi)) = (self.bounds(f, a), self.bounds(f, b));
         let (below, above) = (x_hi < y_lo, x_lo > y_hi);
@@ -440,51 +575,39 @@ impl Facts {
             Sge if x_lo >= y_hi || below => return Some(!below),
             _ => {}
         }
-        let mask = eval::norm(f.value_type(a), u64::MAX);
-        let sign = sign_bit(cc, mask);
+        let ty = f.value_type(a);
+        let mask = eval::norm(ty, u64::MAX);
         let (x, y) = (self.values[a.index()], self.values[b.index()]);
-        let (lo, hi) = x.ordered(sign, mask);
-        let (min, max) = y.ordered(sign, mask);
-        let distinct = hi < min || max < lo || (x.one & y.zero) | (x.zero & y.one) != 0;
-        if a == b || lo == hi && min == max {
-            return Some(
-                eval::icmp(cc, f.value_type(a), x.lo, if a == b { x.lo } else { y.lo }) != 0,
-            );
+        if a == b {
+            return Some(eval::icmp(cc, ty, x.lo, x.lo) != 0);
         }
-        let answer = match cc {
-            Eq | Ne if distinct => cc == Ne,
-            Ult | Slt if hi < min || lo >= max => hi < min,
-            Ule | Sle if hi <= min || lo > max => hi <= min,
-            Ugt | Sgt if lo > max || hi <= min => lo > max,
-            Uge | Sge if lo >= max || hi < min => lo >= max,
-            _ => {
-                // A dynamic length is still the same SSA value. Signed and
-                // unsigned ordering coincide when the signs are known equal.
-                let sign_bit = (mask >> 1) + 1;
-                let same_sign = (x.zero & y.zero | x.one & y.one) & sign_bit != 0;
-                let normalize = |op| match op {
-                    Slt if same_sign => Ult,
-                    Sle if same_sign => Ule,
-                    Sgt if same_sign => Ugt,
-                    Sge if same_sign => Uge,
-                    _ => op,
-                };
-                for &(l, op, r) in self.comparisons.iter().rev().take(16) {
-                    let op = if (a, b) == (l, r) {
-                        op
-                    } else if (a, b) == (r, l) {
-                        op.swap()
-                    } else {
-                        continue;
-                    };
-                    if let Some(truth) = implied(normalize(op), normalize(cc)) {
-                        return Some(truth);
-                    }
-                }
-                return None;
-            }
+        if let Some(truth) = told(cc, ty, x, y) {
+            return Some(truth);
+        }
+        // A dynamic length is still the same SSA value. Signed and
+        // unsigned ordering coincide when the signs are known equal.
+        let sign_bit = (mask >> 1) + 1;
+        let same_sign = (x.zero & y.zero | x.one & y.one) & sign_bit != 0;
+        let normalize = |op| match op {
+            Slt if same_sign => Ult,
+            Sle if same_sign => Ule,
+            Sgt if same_sign => Ugt,
+            Sge if same_sign => Uge,
+            _ => op,
         };
-        Some(answer)
+        for &(l, op, r) in self.comparisons.iter().rev().take(16) {
+            let op = if (a, b) == (l, r) {
+                op
+            } else if (a, b) == (r, l) {
+                op.swap()
+            } else {
+                continue;
+            };
+            if let Some(truth) = implied(normalize(op), normalize(cc)) {
+                return Some(truth);
+            }
+        }
+        None
     }
 
     /// [`Facts::result`] in signed order.
@@ -532,99 +655,13 @@ impl Facts {
     }
 
     fn result(&self, f: &Function, inst: Inst, ty: Type) -> Option<Range> {
-        use BinaryOp::*;
-        let mask = eval::norm(ty, u64::MAX);
         let range = |v| self.get(f, v);
-        let boolean = Range::new(0, 1);
         let r = match *f.inst(inst) {
-            InstData::Iconst { imm, .. } => Range::exact(eval::iconst(ty, imm)),
             InstData::Load { kind, .. } if !kind.is_signed() && kind.bytes() < 8 => {
                 Range::new(0, (1u64 << (kind.bytes() * 8)) - 1)
             }
             InstData::Load { .. } if ty == Type::I64 && f.mem_flags(inst).length => Range::new(0, 1 << 40),
-            InstData::IntCmp { cc, args: [a, b] } => self
-                .compare(f, cc, a, b)
-                .map_or(boolean, |v| Range::exact(v as u64)),
-            InstData::FloatCmp { .. } => boolean,
-            InstData::Unary {
-                op: UnaryOp::Eqz,
-                arg,
-            } => {
-                let x = range(arg);
-                if x.lo > 0 {
-                    Range::exact(0)
-                } else if x.hi == 0 {
-                    Range::exact(1)
-                } else {
-                    boolean
-                }
-            }
-            InstData::Unary {
-                op: UnaryOp::Clz | UnaryOp::Ctz | UnaryOp::Popcnt,
-                arg,
-            } => Range::new(0, f.value_type(arg).bits() as u64),
-            InstData::Convert {
-                op: ConvOp::Uext,
-                arg,
-                ..
-            } => range(arg),
-            InstData::Convert {
-                op: ConvOp::Sext,
-                arg,
-                ..
-            } if range(arg).hi <= i32::MAX as u64 => range(arg),
-            InstData::Convert {
-                op: ConvOp::Wrap,
-                arg,
-                ..
-            } => {
-                let x = range(arg);
-                Range::bits(x.zero | !mask, x.one & mask)
-            }
-            InstData::Select {
-                cond,
-                if_true,
-                if_false,
-            } => {
-                let c = range(cond);
-                if c.lo > 0 {
-                    range(if_true)
-                } else if c.hi == 0 {
-                    range(if_false)
-                } else {
-                    range(if_true).merge(range(if_false))
-                }
-            }
-            InstData::Binary { op, args: [a, b] } => {
-                let (x, y) = (range(a), range(b));
-                match op {
-                    Band => Range::bits(x.zero | y.zero, x.one & y.one),
-                    Bor => Range::bits(x.zero & y.zero, x.one | y.one),
-                    Bxor => Range::bits(
-                        x.zero & y.zero | x.one & y.one,
-                        x.one & y.zero | x.zero & y.one,
-                    ),
-                    Ishl | Ushr => {
-                        let shift = y.value()? as u32 & (ty.bits() - 1);
-                        if op == Ishl {
-                            Range::bits(
-                                !mask | (x.zero << shift) | ((1u64 << shift) - 1),
-                                (x.one << shift) & mask,
-                            )
-                        } else {
-                            Range::bits(!(mask >> shift) | (x.zero >> shift), x.one >> shift)
-                        }
-                    }
-                    Iadd if x.hi <= mask - y.hi => Range::new(x.lo + y.lo, x.hi + y.hi),
-                    Isub if x.lo >= y.hi => Range::new(x.lo - y.hi, x.hi - y.lo),
-                    Imul if x.hi.checked_mul(y.hi)? <= mask => Range::new(x.lo * y.lo, x.hi * y.hi),
-                    Srem if y.lo > 0 && x.hi.max(y.hi) <= mask >> 1 => Range::new(0, x.hi.min(y.hi - 1)),
-                    Urem if y.lo > 0 => Range::new(0, x.hi.min(y.hi - 1)),
-                    Udiv if y.lo > 0 => Range::new(x.lo / y.hi, x.hi / y.lo),
-                    _ => return None,
-                }
-            }
-            _ => return None,
+            ref data => return made_by(f, data, ty, &range, &|cc, a, b| self.compare(f, cc, a, b)),
         };
         Some(r)
     }
@@ -872,6 +909,13 @@ pub(super) fn simplify(f: &mut Function, cfg: &Cfg, seeds: &[(Value, u64, u64)])
             }
             facts.define(f, inst);
             let r = facts.values[out.index()];
+            // The targets have the upper half of a natural number clear already.
+            if let InstData::Convert { op: ConvOp::Sext, to, arg } = *f.inst(inst) {
+                if facts.get(f, arg).hi <= i32::MAX as u64 {
+                    f.insts[inst.index()] = InstData::Convert { op: ConvOp::Uext, to, arg };
+                    changed = true;
+                }
+            }
             if let Some(value) = r.value() {
                 if f.inst(inst).is_pure() && !matches!(f.inst(inst), InstData::Iconst { .. }) {
                     f.insts[inst.index()] = const_data(ty, value);

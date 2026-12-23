@@ -1,13 +1,15 @@
 //! Boxes of the heap ([`crate::heap`]) that native code takes itself.
 use lumen_codegen::ir::AliasClass;
-use lumen_codegen::{BinaryOp, Block, FunctionBuilder, IntCC, MemFlags, MemKind, Type, Value};
+use lumen_codegen::{BinaryOp, FunctionBuilder, IntCC, MemFlags, MemKind, Type, Value};
 
 use crate::exec::native::{PTR, PTR_MEM};
 use crate::heap::{SlotSource, YOUNG_LINE};
 
 /// The address of a free slot of `from`, no longer free: the code goes on to write a whole box there.
-/// To `miss` when none is listed, or when the collector wants to be asked first.
-pub fn take_slot(fb: &mut FunctionBuilder<'_>, from: &SlotSource, miss: Block) -> Value {
+/// `more` has the heap hand out one, when none is listed or when the collector wants to be asked first.
+pub fn take_slot(fb: &mut FunctionBuilder<'_>, from: &SlotSource, more: impl FnOnce(&mut FunctionBuilder<'_>) -> Value) -> Value {
+    let (miss, got) = (fb.create_block(), fb.create_block());
+    let taken = fb.append_block_param(got, PTR);
     let own = MemFlags::new(AliasClass::BOXES).notrap();
     let imm = |fb: &mut FunctionBuilder<'_>, op: BinaryOp, x: Value, k: i64| {
         let k = fb.iconst(Type::I64, k);
@@ -53,5 +55,13 @@ pub fn take_slot(fb: &mut FunctionBuilder<'_>, from: &SlotSource, miss: Block) -
     let bits = fb.load_with(MemKind::I64, word, from.young, own);
     let bits = fb.binary(BinaryOp::Bor, bits, bit);
     fb.store_with(MemKind::I64, word, bits, from.young, own);
-    slot
+    fb.jump(got, &[slot]);
+    fb.seal_block(miss);
+    fb.switch_to_block(miss);
+    fb.mark_cold();
+    let slot = more(fb);
+    fb.jump(got, &[slot]);
+    fb.seal_block(got);
+    fb.switch_to_block(got);
+    taken
 }

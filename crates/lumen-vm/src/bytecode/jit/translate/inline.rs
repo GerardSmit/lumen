@@ -20,6 +20,7 @@ pub(super) use stretch::Stretching;
 pub(super) use words::{signature, OnWords};
 
 use loops::{loops_of, Ends};
+use made::On;
 use words::{any_on_words, called_on_words};
 
 use std::cell::Cell;
@@ -1311,6 +1312,11 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     /// `s` before the instruction at `at` of `body`, with a point there if it had effects; `None`,
     /// the way given up, when there cannot be one.
     fn ready(&mut self, body: &Body<'_, L>, mut s: State, at: usize) -> Option<State> {
+        // A return has no guard. What it was given may be gone by now ([`On::Past`]).
+        let plain = |r: usize| matches!(s.env.get(r), Some(&Slot::Val(v)) if s.now(v).is_some());
+        if !body.itself() && made::returns(body.q, at, plain) {
+            return Some(s);
+        }
         if s.fresh && self.point(body, &mut s, at).is_none() {
             if body.itself() {
                 self.stretch.fail(at);
@@ -1357,6 +1363,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         // What each way made to be like the others.
         let mut new: Vec<Vec<(V, PackFns)>> = vec![Vec::new(); edges.len()];
         let met = self.alike(body, &mut edges, at, &mut new);
+        let cleared = self.clear_ways(body, &mut edges, at);
         let apart = met.as_ref().and_then(|met| self.merges(body, &mut edges, at, Some(met)));
         let (Some(met), Some(apart)) = (met, apart) else {
             if let Some(at) = at.filter(|_| body.itself()) {
@@ -1456,9 +1463,15 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     None => self.nil_word(Iv::Nil, words)?,
                 });
             }
+            let (gone, lost) = &cleared[way];
+            for &w in lost {
+                let (counted, handle) = self.counted_word(words?.layout, w)?;
+                self.retain(counted, handle);
+            }
             if apart {
                 self.commit(&s.writes)?;
             }
+            self.give_up(gone);
             self.fb.jump(merged, &args);
             self.undo(bail, &new[way], before);
         }
@@ -1480,11 +1493,11 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     }
 
     /// How the unmade things meet that places read later name on the ways `edges`, in the registers `live`
-    /// of `body` and, if it `goes_on`, in what it was given; and what cannot meet, of each way.
-    fn meet(&mut self, body: &Body<'_, L>, edges: &[(Block, State)], live: &analyze::RegSet, goes_on: bool) -> (Met, Vec<Vec<Iv>>) {
+    /// of `body` and, where it goes `on`, in what it was given; and what cannot meet, of each way.
+    fn meet(&mut self, body: &Body<'_, L>, edges: &[(Block, State)], live: &analyze::RegSet, on: On) -> (Met, Vec<Vec<Iv>>) {
         let one = |all: &[Iv]| all.iter().all(|v| v.same(all[0]));
         // Places that are the same on each way name one thing, which may be another there by now.
-        let (mut met, mut shared) = (Met::default(), self.given_places(body, goes_on));
+        let (mut met, mut shared) = (Met::default(), self.given_places(body, on, &edges[0].1.handlers));
         let mut ways: Vec<Vec<Iv>> = Vec::new();
         for r in (0..edges[0].1.env.len()).filter(|&r| live.contains(r)) {
             let at = |s: &State| if let Slot::Val(v) = s.at(r) { s.now(v) } else { None };
@@ -1570,7 +1583,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             }
         };
         loop {
-            let (met, todo) = self.meet(body, edges, &live, at.is_some());
+            let (met, todo) = self.meet(body, edges, &live, Self::met_on(body, edges, at));
             let Some(words) = Self::words().filter(|_| body.resumes() && todo.iter().any(|all| !all.is_empty())) else {
                 return Some(met);
             };
@@ -1595,6 +1608,67 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 new.extend_from_slice(&s.owed[had..]);
             }
         }
+    }
+
+    /// [`Tr::on_from`] for the ways `edges`: a frame is made of a function that returns something else than a
+    /// value each of them has.
+    fn met_on(body: &Body<'_, L>, edges: &[(Block, State)], at: Option<usize>) -> On {
+        let has = |s: &State, r: usize| matches!(s.env.get(r), Some(&Slot::Val(v)) if s.now(v).is_some());
+        match Self::on_from(body, at) {
+            On::Past(_, Some(r)) if !edges.iter().all(|(_, s)| has(s, r)) => On::Here,
+            on => on,
+        }
+    }
+
+    /// The references that each of the ways `edges` of [`Tr::merge`] gives up at its end, as the others do not
+    /// have them and nothing reads the values later: it knows what they are, and where the ways meet nothing
+    /// has to stand for them. And the words that need one of their own then.
+    fn clear_ways(&mut self, body: &Body<'_, L>, edges: &mut [(Block, State)], at: Option<usize>) -> Vec<(Vec<(V, PackFns)>, Vec<V>)> {
+        let mut all: Vec<(Vec<(V, PackFns)>, Vec<V>)> = vec![Default::default(); edges.len()];
+        let quiet = self.stretch.on && body.resumes() && self.spec.rc.is_some_and(|rc| rc.quiet) && self.stretch.gives_back();
+        let Some(words) = Self::words().filter(|_| quiet) else { return all };
+        let first: Vec<V> = edges[0].1.owed.iter().map(|o| o.0).collect();
+        let alike = |s: &State| s.owed.iter().zip(&first).take_while(|(o, w)| o.0 == **w).count();
+        let same = edges.iter().map(|(_, s)| alike(s)).min().unwrap_or(0);
+        let (live, on) = (at.map_or_else(Default::default, |at| self.live_at(body, at)), Self::met_on(body, edges, at));
+        let result = |s: &State| match s.env.first() {
+            Some(&Slot::Val(v)) if at.is_none() => Some(v),
+            _ => None,
+        };
+        let owns = |s: &State| result(s).and_then(|v| s.now(v)?.word()).is_some_and(|w| s.owed.iter().any(|o| o.0 == w));
+        let some = edges.iter().any(|(_, s)| owns(s));
+        for ((_, s), (gone, lost)) in edges.iter_mut().zip(&mut all) {
+            let more: Vec<Iv> = result(s).into_iter().collect();
+            let Some(later) = self.read_later(body, s, live, on, &more) else { continue };
+            if later.iter().any(|v| matches!(v, Iv::Mem(p, _) if *p != self.upvals) || matches!(v, Iv::List(_))) {
+                continue;
+            }
+            let read = |w: V| later.iter().any(|v| v.word() == Some(w));
+            let (goes, stay): (Vec<_>, Vec<_>) = s.owed[same..].iter().copied().partition(|o| !read(o.0));
+            let mut needs: Vec<V> = Vec::new();
+            for w in later.iter().filter_map(|v| v.word()).filter(|&w| !self.stays(s, w)) {
+                if !needs.contains(&w) {
+                    needs.push(w);
+                }
+            }
+            if goes.is_empty() && !(some && !needs.is_empty()) || needs.len() > goes.len() + usize::from(some) {
+                continue;
+            }
+            s.owed.truncate(same);
+            s.owed.extend(stay);
+            s.owed.extend(needs.iter().map(|&w| (w, words)));
+            let kept = |v: Iv| match v {
+                Iv::Word(w, _) => self.stays(s, w),
+                Iv::Mem(..) => false,
+                _ => true,
+            };
+            let reads: Vec<Field> = s.reads.iter().filter(|r| kept(r.obj) && kept(r.value)).copied().collect();
+            s.reads = reads;
+            // A place to go back to has what goes.
+            s.fresh = true;
+            (*gone, *lost) = (goes, needs);
+        }
+        all
     }
 
     /// `slots`, of one register on each of the ways `edges`, as numbers where all are known to be such and
@@ -1735,6 +1809,20 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     None => self.make_record(body, s, make),
                 };
             }
+            if let Some((x, site, f)) = q.native_maker(at, &i) {
+                let r = x.by as usize;
+                let by = self.read(body, s, r)?;
+                let args = (1..=x.count as usize).map(|k| self.read(body, s, r + k)).collect::<Option<Vec<_>>>()?;
+                let same = self.iv_is(by, site.word.0, site.word.1)?;
+                self.guard_or(same, bail);
+                self.pin(site.pin);
+                let v = self.word_call(body, s, (at, x.next, Some(r)), f, Some(by), &args)?;
+                for k in 1..=x.count as usize {
+                    Self::set(s, r + k, Iv::Nil)?;
+                }
+                Self::set(s, r, v)?;
+                return Some(Flow::Goto(x.next));
+            }
             if let Some(x) = L::JIT_COPY.and_then(|c| (c.of)(&i)) {
                 if let Some(flow) = self.copy_fields(body, s, at, &i, x)? {
                     return Some(flow);
@@ -1782,7 +1870,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                         let mut live = self.live_at(body, at + i.len as usize);
                         live.remove(dst.into());
                         live.remove(dst as usize + 1);
-                        if self.places(body, s, &live, true, &[]).iter().any(|&x| s.now(x).is_none_or(|x| x.same(v))) {
+                        if self.places(body, s, &live, On::Here, &[]).iter().any(|&x| s.now(x).is_none_or(|x| x.same(v))) {
                             return None;
                         }
                         (seq.usual_entries)(&mut self.fb, host, &mut self.pins, bail)?;
@@ -3872,13 +3960,59 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         Some(n)
     }
 
+    /// Whether the word `w` is a number equal to `n`, by its bits, if `n` is a constant for which they tell.
+    fn is_word_of(&mut self, lay: PackLayoutInfo, w: V, n: V) -> Option<V> {
+        let bits = self.fb.func.const_bits(n)?;
+        let x = f64::from_bits(bits);
+        if !lay.nans() || self.spec.int_tag.is_some() || x.is_nan() {
+            return None;
+        }
+        if x != 0.0 {
+            let n = self.i64c(bits as i64);
+            return Some(self.fb.icmp(IntCC::Eq, w, n));
+        }
+        // Either of the zeros, without its sign.
+        let (unsigned, zero) = (self.fb.binary(BinaryOp::Iadd, w, w), self.i64c(0));
+        Some(self.fb.icmp(IntCC::Eq, unsigned, zero))
+    }
+
+    /// Whether the word `w` equals the number that `same` says it is ([`Tr::is_word_of`]). No other number
+    /// does, and none of the tags `unlike`; the values of others go to `bail`.
+    fn equals_word(&mut self, w: V, same: V, words: PackFns, unlike: u64, bail: Block) -> Option<V> {
+        if self.word_tag(&words.layout, w) == Some(words.layout.num_tag) {
+            return Some(same);
+        }
+        let done = self.fb.create_block();
+        let e = self.fb.append_block_param(done, Type::I32);
+        let (yes, no) = (self.i32c(1), self.i32c(0));
+        let differ = self.fb.create_block();
+        self.fb.brif(same, done, &[yes], differ, &[]);
+        self.fb.switch_to_block(differ);
+        let number = self.word_is_num(words.layout, w);
+        if unlike == 0 {
+            self.guard_or(number, bail);
+        } else {
+            let other = self.fb.create_block();
+            self.fb.brif(number, done, &[no], other, &[]);
+            self.fb.switch_to_block(other);
+            let is = self.in_tags(Iv::Word(w, words), unlike)?;
+            self.guard_or(is, bail);
+        }
+        self.fb.jump(done, &[no]);
+        self.fb.switch_to_block(done);
+        Some(e)
+    }
+
     /// Whether `v` equals the number `n`, which no other value does.
     fn equals_num(&mut self, v: Iv, n: V) -> Option<V> {
         let (number, x) = match v {
             Iv::Nil | Iv::Bool(_) => return Some(self.i32c(0)),
             Iv::Word(w, words) => {
-                let x = self.fb.convert(ConvOp::Bitcast, Type::F64, w);
                 let lay = words.layout;
+                if let Some(same) = self.is_word_of(lay, w, n) {
+                    return Some(same);
+                }
+                let x = self.fb.convert(ConvOp::Bitcast, Type::F64, w);
                 if lay.nans() {
                     return Some(self.fb.fcmp(FloatCC::Eq, x, n));
                 }
@@ -3914,6 +4048,11 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 return Some(e);
             }
         }
+        if let (Iv::Num(n), Iv::Word(w, words)) | (Iv::Word(w, words), Iv::Num(n)) = (x, y) {
+            if let Some(same) = self.is_word_of(words.layout, w, n) {
+                return self.equals_word(w, same, words, 0, bail);
+            }
+        }
         if matches!(x, Iv::Num(_)) || matches!(y, Iv::Num(_)) {
             let (a, b) = (self.value_num(x, bail)?, self.value_num(y, bail)?);
             return Some(self.fb.fcmp(FloatCC::Eq, a, b));
@@ -3938,6 +4077,30 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     /// [`Tr::value_equal`] where the values of the tags `alike` equal each other and, while `loose` is
     /// off, nothing else.
     fn value_alike(&mut self, x: Iv, y: Iv, identity: u64, (alike, loose): (u64, Option<&'static crate::bytecode::jit::Switch>), bail: Block) -> Option<V> {
+        let fixed = |t: &Self, v: Iv| match v {
+            Iv::Word(w, _) => t.fb.func.const_bits(w).is_some(),
+            Iv::Reg(_) | Iv::Mem(..) => false,
+            _ => true,
+        };
+        let (one, other) = if fixed(self, x) { (x, y) } else { (y, x) };
+        if let (Iv::Word(w, words), true, false) = (other, fixed(self, one), fixed(self, other)) {
+            let is = self.in_tags(one, alike)?;
+            let sure = one.unmade() || loose.is_none_or(|switch| self.take_off(switch).is_some());
+            if sure && self.fb.func.const_bits(is).is_some_and(|k| k != 0) {
+                if loose.is_some() && !one.unmade() {
+                    self.guard_given(bail);
+                }
+                return self.unless_top(w, words, alike, |t| t.in_tags(other, alike));
+            }
+        }
+        if let (Iv::Num(n), Iv::Word(w, words)) | (Iv::Word(w, words), Iv::Num(n)) = (x, y) {
+            let known = |t: &Self| t.fb.func.const_bits(w).is_some();
+            if alike >> self.spec.num_tag & 1 == 0 && !known(self) {
+                if let Some(same) = self.is_word_of(words.layout, w, n) {
+                    return self.equals_word(w, same, words, alike, bail);
+                }
+            }
+        }
         let (ax, ay) = (self.in_tags(x, alike)?, self.in_tags(y, alike)?);
         match (self.fb.func.const_bits(ax), self.fb.func.const_bits(ay)) {
             (Some(0), Some(0)) => return self.value_equal(x, y, identity, false, bail),
@@ -3951,6 +4114,10 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         }
         let (some, none, done) = (self.fb.create_block(), self.fb.create_block(), self.fb.create_block());
         let e = self.fb.append_block_param(done, Type::I32);
+        let words = match (x, y) {
+            (Iv::Word(x, words), Iv::Word(y, _)) if self.same_words(x, y, words.layout, done) => Some((x, y, words)),
+            _ => None,
+        };
         let any = self.fb.binary(BinaryOp::Bor, ax, ay);
         self.fb.brif(any, some, &[], none, &[]);
         self.fb.switch_to_block(some);
@@ -3958,19 +4125,75 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         self.guard_unlike(both, false, loose, bail);
         self.fb.jump(done, &[both]);
         self.fb.switch_to_block(none);
-        let same = self.value_equal(x, y, identity, false, bail)?;
-        self.fb.jump(done, &[same]);
+        match words {
+            Some((x, y, words)) => self.other_equal(x, y, words, identity, false, (done, bail)),
+            None => {
+                let same = self.value_equal(x, y, identity, false, bail)?;
+                self.fb.jump(done, &[same]);
+            }
+        }
         self.fb.switch_to_block(done);
         Some(e)
+    }
+
+    /// Go to `done` with whether the words `wx` and `wy` are equal where both are numbers or they are the same,
+    /// if the encoding tells that at once.
+    fn same_words(&mut self, wx: V, wy: V, lay: PackLayoutInfo, done: Block) -> bool {
+        if !lay.nans() || self.spec.int_tag.is_some() {
+            return false;
+        }
+        let [numbers, others, same, differ] = std::array::from_fn(|_| self.fb.create_block());
+        let (x, y) = (self.fb.convert(ConvOp::Bitcast, Type::F64, wx), self.fb.convert(ConvOp::Bitcast, Type::F64, wy));
+        let (is_x, is_y) = (self.fb.fcmp(FloatCC::Eq, x, x), self.fb.fcmp(FloatCC::Eq, y, y));
+        let both = self.fb.binary(BinaryOp::Band, is_x, is_y);
+        self.fb.brif(both, numbers, &[], others, &[]);
+        self.fb.switch_to_block(numbers);
+        let e = self.fb.fcmp(FloatCC::Eq, x, y);
+        self.fb.jump(done, &[e]);
+        self.fb.switch_to_block(others);
+        let is = self.fb.icmp(IntCC::Eq, wx, wy);
+        self.fb.brif(is, same, &[], differ, &[]);
+        self.fb.switch_to_block(same);
+        let nan = self.i64c(lay.canon_nan as i64);
+        let e = self.fb.icmp(IntCC::Ne, wx, nan);
+        self.fb.jump(done, &[e]);
+        self.fb.switch_to_block(differ);
+        true
     }
 
     /// Guard that a value of [`Tr::value_alike`] equals no other one, unless `both` are alike or one is an
     /// object that was not made.
     fn guard_unlike(&mut self, both: V, unmade: bool, loose: Option<&'static crate::bytecode::jit::Switch>, bail: Block) {
         let Some(switch) = loose.filter(|_| !unmade) else { return };
+        if self.take_off(switch).is_some() {
+            self.guard_given(bail);
+            return;
+        }
         let off = self.is_off(switch);
         let sure = self.fb.binary(BinaryOp::Bor, both, off);
         self.guard_or(sure, bail);
+    }
+
+    /// `is`, which says whether the tag of `w` is in `tags`, asked only of words without the tag above all
+    /// others. What is compared to nil mostly has that, and is asked for it next.
+    fn unless_top(&mut self, w: V, words: PackFns, tags: u64, is: impl FnOnce(&mut Self) -> Option<V>) -> Option<V> {
+        let lay = words.layout;
+        let Some((shift, top)) = lay.top() else { return is(self) };
+        let from = top << shift;
+        if (0..64).any(|t| tags >> t & 1 != 0 && lay.by_tag.get(t) == Some(&from)) {
+            return is(self);
+        }
+        let from = self.i64c(from as i64);
+        let has = self.fb.icmp(IntCC::Uge, w, from);
+        let (other, done) = (self.fb.create_block(), self.fb.create_block());
+        let e = self.fb.append_block_param(done, Type::I32);
+        let no = self.i32c(0);
+        self.fb.brif(has, done, &[no], other, &[]);
+        self.fb.switch_to_block(other);
+        let is = is(self)?;
+        self.fb.jump(done, &[is]);
+        self.fb.switch_to_block(done);
+        Some(e)
     }
 
     /// Whether the tag of `v` is in `tags`, as an `I32` truth value.
@@ -4077,6 +4300,20 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         }
         let done = self.fb.create_block();
         let e = self.fb.append_block_param(done, Type::I32);
+        self.same_words(wx, wy, lay, done);
+        self.other_equal(wx, wy, words, identity, strict, (done, bail));
+        self.fb.switch_to_block(done);
+        Some(e)
+    }
+
+    /// [`Tr::word_equal`] of words that may be any, to `done`.
+    fn other_equal(&mut self, wx: V, wy: V, words: PackFns, identity: u64, strict: bool, (done, bail): (Block, Block)) {
+        let lay = words.layout;
+        let distinct = if strict { L::JIT_EQ.map_or(0, |e| e.distinct) } else { 0 };
+        let sized = L::JIT_EQ.and_then(|e| e.sized);
+        let tags: Vec<(usize, u64)> = lay.by_tag.iter().copied().enumerate().take(64).filter(|&(t, w)| t as u8 != lay.num_tag && w != lay.hole && w != 0).collect();
+        let told = |t: usize, w: u64| lay.by_tag.iter().filter(|&&o| o == w).count() == 1 && distinct >> t & 1 != 0;
+        let head = !lay.payload_mask;
         let (nx, ny) = (self.word_is_num(lay, wx), self.word_is_num(lay, wy));
         let any = self.fb.binary(BinaryOp::Bor, nx, ny);
         let nums = self.fb.create_block();
@@ -4149,8 +4386,6 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             Some(sure) => self.fb.brif(sure, done, &[zero], bail, &[]),
             None => self.fb.jump(bail, &[]),
         }
-        self.fb.switch_to_block(done);
-        Some(e)
     }
 
     /// Whether the contents of the values behind the words `wx` and `wy`, both of the tag whose words
@@ -4415,7 +4650,8 @@ fn usual_ways<L: Lang>(q: &Frozen<L>, depth: usize, within: Within) -> Option<Wa
             seen.push((at, i.len as usize, Vec::new()));
             continue;
         }
-        let to: Vec<usize> = match made_by(q, at, &i, depth, within).and_then(|m| m.next) {
+        let native = || q.native_maker(at, &i).map(|m| m.0.next);
+        let to: Vec<usize> = match made_by(q, at, &i, depth, within).and_then(|m| m.next).or_else(native) {
             Some(t) => vec![t],
             None => analyze::flow(q, at, &i).0.into_iter().collect(),
         };
@@ -4488,7 +4724,8 @@ fn body_refusal<L: Lang>(q: &Frozen<L>, depth: usize, within: Within) -> Option<
         }
         // A function that does not fill its object in place after all runs by itself.
         let sure = |m: &RecordMake<L>| m.fill.is_none() || within != Within::Steps;
-        if let Some(t) = made_by(q, at, &i, depth, within).filter(sure).and_then(|m| m.next) {
+        let native = || q.native_maker(at, &i).filter(|_| within != Within::Steps).map(|m| m.0.next);
+        if let Some(t) = made_by(q, at, &i, depth, within).filter(sure).and_then(|m| m.next).or_else(native) {
             if t <= at || t >= live.len() {
                 return Some(Why::Back(at));
             }
@@ -4664,6 +4901,7 @@ fn op_refusal<L: Lang>(q: &Frozen<L>, at: usize, i: crate::bytecode::Insn, depth
         None if q.gives(at).next().is_some() || depth != 0 && L::jit_fill_target(&i).is_some() => {}
         None if matches!(L::jit_ext(&i), ExtJit::Own { .. }) && q.own_key(at).is_some() => {}
         None if stretch && (made_by(q, at, &i, depth, within).is_some() || L::ext_raises(&i) || L::jit_ext_words(&i).is_some()) => {}
+        None if stretch && q.native_maker(at, &i).is_some() => {}
         None if stretch && L::JIT_JOIN.is_some_and(|j| (j.text)(&i).is_some()) => {}
         None if stretch && L::JIT_SEQUENCE.is_some_and(|s| (s.start)(&i).is_some() || (s.close)(&i).is_some() || (s.unpack)(&i).is_some()) => {}
         None if stretch && L::JIT_SEQUENCE.is_some_and(|s| (s.extend)(&i).is_some() || (s.append)(&i).is_some()) => {}

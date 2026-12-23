@@ -37,50 +37,109 @@ pub(super) fn whole_const(f: &Function, v: Value) -> Option<i64> {
     (x.fract() == 0.0 && x.abs() < SMALL as f64 && bits != (-0.0f64).to_bits()).then_some(x as i64)
 }
 
-/// How far from zero the I64 `v` is at most, looking through `depth` places where ways meet.
+/// How far from zero the I64 or I32 `v` is at most, looking through `depth` places where ways meet.
 fn reach(f: &Function, cfg: &Cfg, v: Value, depth: u32) -> Size {
+    reach_within(f, cfg, v, depth, &mut 48)
+}
+
+/// [`reach`], after looking at `left` values at most.
+fn reach_within(f: &Function, cfg: &Cfg, v: Value, depth: u32, left: &mut u32) -> Size {
     let v = f.resolve(v);
+    let short = f.value_type(v) == Type::I32;
+    // What wraps around may be anything.
+    let fits = |n: Option<Size>| match n {
+        Some(n) if n <= if short { 1 << 31 } else { SMALL } => n.max(1),
+        _ if short => 1 << 31,
+        _ => NONE,
+    };
     if let Some(n) = const_of(f, v) {
-        let n = (n as i64).unsigned_abs();
-        return if n <= SMALL { n.max(1) } else { NONE };
+        return fits(Some(if short { (n as i32).unsigned_abs().into() } else { (n as i64).unsigned_abs() }));
     }
+    if *left == 0 {
+        return fits(None);
+    }
+    *left -= 1;
     match f.values[v.index()].def {
         ValueDef::Param(b, k) if depth > 0 && b != f.entry() => {
             let mut most = 1;
+            // (A block made since then.)
+            if b.index() >= cfg.idom.len() {
+                return fits(None);
+            }
             for &p in &cfg.preds[b.index()] {
-                let Some(t) = f.terminator(p) else { return NONE };
+                let Some(t) = f.terminator(p) else { return fits(None) };
                 for c in f.inst(t).successors() {
                     if c.block == b && f.resolve(c.args[k as usize]) != v {
-                        most = most.max(reach(f, cfg, c.args[k as usize], depth - 1));
+                        most = most.max(reach_within(f, cfg, c.args[k as usize], depth - 1, left));
                     }
                 }
             }
             most
         }
-        ValueDef::Result(i, 0) => match *f.inst(i) {
-            InstData::Load { kind, .. } if kind.bytes() <= 4 => 1 << 32,
-            InstData::Load { .. } if f.mem_flags(i).length => SMALL,
-            InstData::Convert { op: ConvOp::Uext | ConvOp::Sext, .. } => 1 << 32,
-            InstData::Binary { op: BinaryOp::Band, args: [_, m] } => const_of(f, f.resolve(m)).filter(|&m| m <= SMALL).map_or(NONE, |m| m.max(1)),
-            InstData::Binary { op: BinaryOp::Ushr, args: [_, n] } => {
-                const_of(f, f.resolve(n)).filter(|n| (24..64).contains(n)).map_or(NONE, |n| 1 << (64 - n))
+        ValueDef::Result(i, 0) => {
+            let mut of = |v: Value| Some(reach_within(f, cfg, v, depth, left)).filter(|&n| n != NONE);
+            let by = |n: Value| const_of(f, n).filter(|&n| n < f.value_type(v).bits().into());
+            match *f.inst(i) {
+                InstData::Load { kind, .. } if kind.bytes() < 4 => 1 << (8 * kind.bytes()),
+                InstData::Load { kind, .. } if kind.bytes() == 4 && !short => 1 << 32,
+                InstData::Load { .. } if f.mem_flags(i).length => SMALL,
+                InstData::IntCmp { .. } | InstData::FloatCmp { .. } => 1,
+                InstData::Convert { op: ConvOp::Uext, .. } => 1 << 32,
+                InstData::Convert { op: ConvOp::Sext | ConvOp::Wrap, arg, .. } => fits(of(arg)),
+                InstData::Select { if_true, if_false, .. } => fits(of(if_true).and_then(|n| Some(n.max(of(if_false)?)))),
+                InstData::Binary { op, args: [a, b] } => fits(match op {
+                    BinaryOp::Band => const_of(f, b).filter(|&m| m <= if short { i32::MAX as u64 } else { SMALL }),
+                    BinaryOp::Ushr => by(b).filter(|&n| n > 0).map(|n| 1 << (f.value_type(v).bits() as u64 - n)),
+                    BinaryOp::Sshr => by(b).and_then(|n| Some((of(a)? + (1 << n) - 1) >> n)),
+                    BinaryOp::Iadd | BinaryOp::Isub => of(a).and_then(|x| Some(x + of(b)?)),
+                    BinaryOp::Imul => of(a).and_then(|x| x.checked_mul(of(b)?)),
+                    _ => None,
+                }),
+                _ => fits(None),
             }
-            _ => NONE,
-        },
-        _ => NONE,
+        }
+        _ => fits(None),
     }
 }
 
 /// The I64 or I32 that `i` converts, and whether as an unsigned number, when all it can be is exact.
 pub(super) fn leaf(f: &Function, cfg: &Cfg, i: Inst) -> Option<(Value, bool, Size)> {
     match *f.inst(i) {
-        InstData::Convert { op: ConvOp::FromSint, to: Type::F64, arg } => match f.value_type(arg) {
-            Type::I32 => Some((arg, false, 1 << 31)),
-            _ => Some((arg, false, reach(f, cfg, arg, 3))).filter(|l| l.2 <= SMALL),
-        },
+        InstData::Convert { op: ConvOp::FromSint, to: Type::F64, arg } => Some((arg, false, reach(f, cfg, arg, 3))).filter(|l| l.2 <= SMALL),
         InstData::Convert { op: ConvOp::FromUint, to: Type::F64, arg } if f.value_type(arg) == Type::I32 => Some((arg, true, 1 << 32)),
         _ => None,
     }
+}
+
+/// What may be a negative zero, which an integer is not, where that makes a difference: it is not only added
+/// to something, compared or converted to integers.
+fn lost_zeros(f: &Function, cfg: &Cfg) -> Vec<bool> {
+    let mut minus = vec![false; f.values.len()];
+    let mut seen = vec![false; f.values.len()];
+    for &i in cfg.rpo.iter().flat_map(|b| &f.blocks[b.index()].insts) {
+        let data = f.inst(i);
+        if let InstData::Binary { op, args } = data {
+            let [a, b] = args.map(|a| f.resolve(a));
+            let of = |v: Value| minus[v.index()];
+            let result = match op {
+                BinaryOp::Fmul => of(a) || of(b) || ![a, b].iter().any(|&v| whole_const(f, v).is_some_and(|n| n > 0)),
+                BinaryOp::Fadd => of(a) && of(b),
+                BinaryOp::Fsub => of(a),
+                _ => false,
+            };
+            minus[f.results(i)[0].index()] = result;
+        }
+        let blind = match data {
+            InstData::Binary { op: BinaryOp::Fadd | BinaryOp::Fsub | BinaryOp::Fmul, .. } | InstData::FloatCmp { .. } => true,
+            InstData::Convert { op: ConvOp::ToSintAny | ConvOp::ToSint | ConvOp::ToSintSat | ConvOp::ToInt32Modulo, .. } => true,
+            _ => false,
+        };
+        if !blind {
+            data.for_each_arg(|a| seen[f.resolve(a).index()] = true);
+        }
+    }
+    minus.iter_mut().zip(seen).for_each(|(m, seen)| *m &= seen);
+    minus
 }
 
 /// What `i` gives, for operands of the sizes `of`.
@@ -100,20 +159,11 @@ fn result_size(f: &Function, cfg: &Cfg, i: Inst, of: &dyn Fn(Value) -> Size) -> 
                 _ => NONE,
             }
         }
-        InstData::Binary { op: BinaryOp::Fmul, args: [a, b] } => {
-            // (A negative factor makes a negative zero of zero.)
-            let times = |v: Value| whole_const(f, f.resolve(v)).filter(|&n| n > 0).map(|n| n as u64);
-            let (x, n) = match (times(a), times(b)) {
-                (_, Some(n)) => (of(a), n),
-                (Some(n), _) => (of(b), n),
-                _ => return NONE,
-            };
-            match x {
-                0 => 0,
-                _ if x <= SMALL => x.checked_mul(n).filter(|&n| n <= SMALL).unwrap_or(NONE),
-                _ => NONE,
-            }
-        }
+        InstData::Binary { op: BinaryOp::Fmul, args: [a, b] } => match (of(a), of(b)) {
+            (NONE, _) | (_, NONE) => NONE,
+            (0, _) | (_, 0) => 0,
+            (x, y) => x.checked_mul(y).filter(|&n| n <= SMALL).unwrap_or(NONE),
+        },
         InstData::Select { if_true, if_false, .. } if f.value_type(if_true) == Type::F64 => match (of(if_true), of(if_false)) {
             (0, x) if x != NONE => 0,
             (x, 0) if x != NONE => 0,
@@ -270,6 +320,7 @@ pub(crate) fn keep_integers(f: &mut Function, cfg_slot: &mut Option<Cfg>, copies
     // Sizes, assuming that parameters are counters until they are not.
     let n = f.values.len();
     let mut sizes: Vec<Size> = vec![0; n];
+    let lost = lost_zeros(f, cfg);
     let mut changed = true;
     while changed {
         changed = false;
@@ -299,7 +350,7 @@ pub(crate) fn keep_integers(f: &mut Function, cfg_slot: &mut Option<Cfg>, copies
                     let a = f.resolve(a);
                     whole_const(f, a).map_or(sizes[a.index()], |n| n.unsigned_abs().max(1))
                 };
-                let size = result_size(f, cfg, i, &of);
+                let size = if lost[v.index()] { NONE } else { result_size(f, cfg, i, &of) };
                 changed |= std::mem::replace(&mut sizes[v.index()], size) != size;
             }
         }
@@ -393,8 +444,13 @@ pub(crate) fn keep_integers(f: &mut Function, cfg_slot: &mut Option<Cfg>, copies
     }
     let mut total = vec![(0u64, 0u64, false); n];
     for v in (0..n as u32).map(Value).filter(|&v| whole(v)) {
+        // Where only arithmetic takes a converted integer, that needs no conversion then.
+        let spared = match f.values[v.index()].def {
+            ValueDef::Result(i, 0) if need[v.index()] == 0 && matches!(f.inst(i), InstData::Convert { .. }) => weight(f, home[v.index()]),
+            _ => 0,
+        };
         let t = &mut total[webs.root(v)];
-        *t = (t.0 + gain[v.index()], t.1 + need[v.index()], t.2 | some[v.index()]);
+        *t = (t.0 + gain[v.index()] + spared, t.1 + need[v.index()], t.2 | some[v.index()]);
     }
     let kept: Vec<bool> = (0..n as u32)
         .map(Value)
@@ -694,6 +750,91 @@ pub(crate) fn bound_starts(f: &mut Function, cfg_slot: &mut Option<Cfg>, copies:
     }
     *cfg_slot = None;
     true
+}
+
+/// The numbers that a counter in a loop inside of the one at `header` starts at and that stay the same all
+/// through that one. A counter goes on by a step that is an integer.
+fn inner_starts(f: &Function, cfg: &Cfg, header: Block, home: &[Block]) -> (Vec<Value>, Vec<Block>) {
+    let Some(around) = cfg.natural_loops().iter().find(|l| l.header == header) else { return Default::default() };
+    let mut inside = vec![false; f.blocks.len()];
+    around.blocks.iter().for_each(|b| inside[b.index()] = true);
+    let mut found = Vec::new();
+    for lp in cfg.natural_loops().iter().filter(|l| l.header != header && inside[l.header.index()] && !f.blocks[l.header.index()].cold) {
+        for (k, &p) in f.blocks[lp.header.index()].params.iter().enumerate().filter(|(_, &p)| f.value_type(p) == Type::F64) {
+            let mut start = None;
+            let mut counts = true;
+            for &from in &cfg.preds[lp.header.index()] {
+                let Some(t) = f.terminator(from) else { continue };
+                for c in f.inst(t).successors().iter().filter(|c| c.block == lp.header) {
+                    let a = f.resolve(c.args[k]);
+                    if cfg.dominates(lp.header, from) {
+                        counts &= a == p
+                            || matches!(f.values[a.index()].def, ValueDef::Result(i, 0)
+                                if matches!(*f.inst(i), InstData::Binary { op: BinaryOp::Fadd | BinaryOp::Fsub, args: [x, by] } if f.resolve(x) == p && whole_const(f, f.resolve(by)).is_some()));
+                    } else {
+                        counts &= start.is_none_or(|s| s == a);
+                        start = Some(a);
+                    }
+                }
+            }
+            let Some(a) = start.filter(|&a| counts && !inside[home[a.index()].index()] && const_of(f, a).is_none()) else { continue };
+            let known = matches!(f.values[a.index()].def, ValueDef::Result(i, 0) if leaf(f, cfg, i).is_some());
+            if !known && !found.contains(&a) && found.len() < STARTS {
+                found.push(a);
+            }
+        }
+    }
+    (found, around.blocks.clone())
+}
+
+/// The most of them that are tested for one loop.
+const STARTS: usize = 4;
+
+/// Test on the way into the fast copies of loops that what counters inside of them start at is an integer of
+/// 32 bits, which it is then taken for in there.
+pub(crate) fn whole_starts(f: &mut Function, cfg_slot: &mut Option<Cfg>, copies: &[Fast]) -> bool {
+    f.resolve_aliases();
+    let cfg = cfg_slot.get_or_insert_with(|| Cfg::new(f));
+    let mut home = vec![f.entry(); f.values.len()];
+    for &b in &cfg.rpo {
+        let block = &f.blocks[b.index()];
+        block.params.iter().chain(block.insts.iter().flat_map(|&i| f.results(i))).for_each(|v| home[v.index()] = b);
+    }
+    let mut tested = false;
+    let mut tests = Vec::new();
+    for door in doors(f, cfg, copies) {
+        let (starts, inside) = inner_starts(f, cfg, door.header, &home);
+        // (What the loop itself passes on is another value in there.)
+        let starts: Vec<Value> = starts.into_iter().filter(|a| cfg.dominates(home[a.index()], door.from)).collect();
+        if !starts.is_empty() {
+            tests.push((door, starts, inside));
+        }
+    }
+    for (door, starts, inside) in tests {
+        let mut all = Vec::new();
+        for a in starts {
+            let mut put = |f: &mut Function, data: InstData| {
+                let i = f.make_inst(data);
+                let insts = &mut f.blocks[door.from.index()].insts;
+                insts.insert(insts.len() - 1, i);
+                f.results(i)[0]
+            };
+            let n = put(f, InstData::Convert { op: ConvOp::ToSintAny, to: Type::I32, arg: a });
+            let back = put(f, InstData::Convert { op: ConvOp::FromSint, to: Type::F64, arg: n });
+            // Its bits, so that minus zero is none.
+            let bits = [back, a].map(|arg| put(f, InstData::Convert { op: ConvOp::Bitcast, to: Type::I64, arg }));
+            all.push(put(f, InstData::IntCmp { cc: IntCC::Eq, args: bits }));
+            for &i in inside.iter().flat_map(|b| &f.blocks[b.index()].insts) {
+                f.insts[i.index()].map_args(|v| if v == a { back } else { v });
+            }
+        }
+        test_door(f, &door, &all, &door.past);
+        tested = true;
+    }
+    if tested {
+        *cfg_slot = None;
+    }
+    tested
 }
 
 /// Take the way of `door` only when `all` hold; `past` is what the other one takes.

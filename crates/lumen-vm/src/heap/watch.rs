@@ -22,8 +22,12 @@ pub struct Signal {
 pub type Flag = Arc<Signal>;
 
 impl Signal {
+    pub const fn new() -> Signal {
+        Signal { on: AtomicU32::new(1), others: Mutex::new(Vec::new()) }
+    }
+
     pub fn flag() -> Flag {
-        Arc::new(Signal { on: AtomicU32::new(1), others: Mutex::default() })
+        Arc::new(Signal::new())
     }
 
     #[inline(always)]

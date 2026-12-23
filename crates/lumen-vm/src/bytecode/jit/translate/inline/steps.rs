@@ -1,7 +1,7 @@
 //! Instructions of code entered on words that values do not cover, each run by itself
 //! ([`crate::bytecode::jit::steps`]): what it reads is given as words, and what it writes comes back as
 //! words. As behind a call, all that is read later has a reference of its own by then.
-use super::made::{Lent, ROOM_CLASS};
+use super::made::{Lent, On, ROOM_CLASS};
 use super::*;
 use crate::bytecode::jit::steps::{h_leaf, h_step, leaf_of, HStep, StepSite, HELD, THREW};
 use crate::bytecode::jit::words::{h_thrown, HThrown, MOST_ARGS};
@@ -55,7 +55,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// Have every place that what comes may write, and that is read later in the registers `live` of
     /// `body`, by the functions it runs for or as one of `more`, be the value it has now. What the functions
     /// that run captured stays where it is.
-    pub(super) fn leave_places(&mut self, body: &Body<'_, L>, s: &mut State, live: analyze::RegSet, more: &[Iv]) -> Option<()> {
+    pub(super) fn leave_places(&mut self, body: &Body<'_, L>, s: &mut State, live: analyze::RegSet, on: On, more: &[Iv]) -> Option<()> {
         let (words, bail) = (Self::words()?, body.bail.get());
         let mut captured = vec![self.upvals];
         let mut b = body;
@@ -64,7 +64,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             let Some(site) = &b.site else { break };
             b = site.up;
         }
-        for v in self.read_later(body, s, live, more)? {
+        for v in self.read_later(body, s, live, on, more)? {
             if matches!(v, Iv::Mem(p, _) if !captured.contains(&p)) {
                 let w = self.word_of(v, words, bail)?;
                 s.made.push((v, Some(Iv::Word(w, words))));
@@ -77,9 +77,19 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// `operands`, which it gives. What is read later, in the registers `live` or by the functions around
     /// `body`, then has a reference of the code's own where only a place keeps it, and so have the operands
     /// with `hold`. What is not read has none. No store is pending.
-    pub(super) fn ready_for_any(&mut self, body: &Body<'_, L>, s: &mut State, live: analyze::RegSet, operands: &[Iv], hold: bool) -> Option<Vec<V>> {
+    pub(super) fn ready_for_any(&mut self, body: &Body<'_, L>, s: &mut State, live: analyze::RegSet, on: On, operands: &[Iv], hold: bool) -> Option<Vec<V>> {
         let (words, bail) = (Self::words()?, body.bail.get());
-        self.leave_places(body, s, live, operands)?;
+        let floor = self.stretch.floor.min(s.owed.len());
+        // Until it runs the interpreter may go on before it, which takes all that is there: only where nothing
+        // goes before that does it do to keep less.
+        let on = if matches!(on, On::Here) || !s.writes.is_empty() {
+            On::Here
+        } else {
+            let here = self.read_later(body, s, live, On::Here, operands)?;
+            if s.owed[floor..].iter().all(|o| here.iter().any(|v| v.word() == Some(o.0))) { on } else { On::Here }
+        };
+        let all_stay = !matches!(on, On::Here);
+        self.leave_places(body, s, live, on, operands)?;
         let mut lent = Lent::default();
         for &v in operands {
             self.lend(s, v, words, bail, &mut lent)?;
@@ -87,14 +97,14 @@ impl<L: Lang> Tr<'_, '_, L> {
         let held = if hold { operands } else { &[] };
         // What only a place keeps, and its handle: no guard comes once something is made.
         let mut lost: Vec<(V, (V, V))> = Vec::new();
-        for w in self.read_later(body, s, live, held)?.iter().filter_map(|v| v.word()) {
+        for w in self.read_later(body, s, live, on, held)?.iter().filter_map(|v| v.word()) {
             if !self.stays(s, w) && !lost.iter().any(|x| x.0 == w) {
                 lost.push((w, self.handle_in(words, w, bail)?));
             }
         }
         let mut way = Some(bail);
         let given = operands.iter().map(|&v| self.exist(s, v, words, &lent, &mut way)).collect::<Option<Vec<_>>>()?;
-        let later = self.read_later(body, s, live, held)?;
+        let later = self.read_later(body, s, live, on, held)?;
         // An object that was made with the one it is in is kept by that alone.
         for w in later.iter().filter_map(|v| v.word()) {
             if !self.stays(s, w) && !lost.iter().any(|x| x.0 == w) {
@@ -103,9 +113,8 @@ impl<L: Lang> Tr<'_, '_, L> {
                 lost.push((w, (counted, self.fb.binary(BinaryOp::Band, w, mask))));
             }
         }
-        let is_read = |w: V| given.contains(&w) || later.iter().any(|v| v.word() == Some(w));
+        let is_read = |w: V| all_stay || given.contains(&w) || later.iter().any(|v| v.word() == Some(w));
         let keep: Vec<(V, (V, V))> = lost.into_iter().filter(|x| later.iter().any(|v| v.word() == Some(x.0))).collect();
-        let floor = self.stretch.floor.min(s.owed.len());
         let (stay, mut gone): (Vec<_>, Vec<_>) = s.owed.split_off(floor).into_iter().partition(|o| is_read(o.0));
         s.owed.extend(stay);
         // An operand may be what another word is, or in what that is: then it goes only with what comes next.
@@ -195,7 +204,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         if hold {
             live = live.union(&self.live_at(body, at));
         }
-        let given = self.ready_for_any(body, s, live, &operands, hold)?;
+        let given = self.ready_for_any(body, s, live, On::Here, &operands, hold)?;
         self.point(body, s, at)?;
         let bail = self.bail(body, s);
         body.bail.set(bail);

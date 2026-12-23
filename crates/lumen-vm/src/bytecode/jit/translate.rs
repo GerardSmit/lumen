@@ -457,7 +457,7 @@ impl Classes {
     }
 }
 
-/// The turns after which a loop inside of another polls itself.
+/// The turns that are left when a loop polls, which one inside of another only does when there are none.
 const INNER_BUDGET: i64 = 8 * SAFEPOINT_BUDGET;
 /// Turns of its loops after which a function entered on words is left, to poll: the interpreter runs
 /// what it has left to do.
@@ -528,7 +528,7 @@ fn fill_region<L: Lang>(
     let counts = counted.map(|_| fb.func.insts.len() - 1);
     let budget = L::SAFEPOINTS.then(|| {
         let v = fb.declare_var(Type::I64);
-        let full = fb.iconst(Type::I64, if on_words { WORDS_BUDGET } else { SAFEPOINT_BUDGET });
+        let full = fb.iconst(Type::I64, INNER_BUDGET + if on_words { WORDS_BUDGET } else { SAFEPOINT_BUDGET });
         fb.def_var(v, full);
         v
     });
@@ -2149,23 +2149,14 @@ impl<L: Lang> Tr<'_, '_, L> {
         Ok(())
     }
 
-    /// Whether the profile has loop `self.an.headers[h]` leave after a few iterations per entry:
-    /// one of its exits is taken at least once for every eight times it stays. The counts are four
-    /// bits, halved together when staying saturates: a loop running long between exits shows two
-    /// exits over a saturated count until it next stays.
+    /// [`Samples::few_trips`] of the loop `self.an.headers[h]`.
     fn few_trips(&self, h: usize) -> Option<u8> {
         if !L::BRANCH_FEEDBACK || self.aot {
             return None;
         }
         let (head, back) = (self.an.headers[h].pc, self.an.headers[h].back);
         let first = self.an.at[head] as usize;
-        self.an.insns[first..].iter().take_while(|(pc, _)| *pc <= back).find_map(|&(pc, i)| {
-            let (fell, jumped) = self.p.jit.branch_counts(pc, i);
-            let (stay, leave) = if super::profile::leaves(pc, i, head..=back)? { (fell, jumped) } else { (jumped, fell) };
-            let steady = self.p.jit.steady_run(pc, i);
-            let few = leave > 0 && (stay as u32) < 8 * leave as u32 && (stay, leave) != (15, 2);
-            (few || steady.is_some()).then(|| steady.unwrap_or(0))
-        })
+        self.p.jit.few_trips(self.an.insns[first..].iter().copied(), head..=back).map(|x| x.1)
     }
 
     /// The pc of the next instruction when it is a branch on the truth of `r` in the same
@@ -2852,8 +2843,8 @@ impl<L: Lang> Tr<'_, '_, L> {
         }
         if let Some(bv) = self.budget.filter(|_| self.inner.contains(&(pc as u32))) {
             // The loop around it leaves the code at once, to go on in the code that has no such entry.
-            let none = self.i64c(0);
-            self.fb.def_var(bv, none);
+            let least = self.i64c(INNER_BUDGET);
+            self.fb.def_var(bv, least);
         }
         self.goto(pc);
         self.fb.switch_to_block(fail);
@@ -2923,9 +2914,9 @@ impl<L: Lang> Tr<'_, '_, L> {
             let b1 = self.fb.binary(BinaryOp::Isub, b, one);
             self.fb.def_var(bv, b1);
             // The loop around one that has no entry polls for both, unless that takes too long.
-            let least = if self.inner.contains(&(pc as u32)) { -INNER_BUDGET } else { 0 };
-            let z = self.i64c(least);
-            let out = self.fb.icmp(IntCC::Sle, b1, z);
+            let least = if self.inner.contains(&(pc as u32)) { 0 } else { INNER_BUDGET };
+            let least = self.i64c(least);
+            let out = self.fb.icmp(IntCC::Slt, b1, least);
             due = self.fb.binary(BinaryOp::Bor, due, out);
         }
         let slow = self.fb.create_block();
@@ -2951,7 +2942,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             return;
         }
         if let Some(bv) = self.budget {
-            let full = self.i64c(SAFEPOINT_BUDGET);
+            let full = self.i64c(INNER_BUDGET + SAFEPOINT_BUDGET);
             self.fb.def_var(bv, full);
         }
         for (r, k) in self.an.sig_in(self.cur) {
@@ -5001,12 +4992,23 @@ impl<L: Lang> Tr<'_, '_, L> {
         }
     }
 
+    /// Take for given that `switch` is off, if that can be: the flag for all that the unit does.
+    fn take_off(&self, switch: &'static Switch) -> Option<crate::heap::Flag> {
+        let flag = self.unit.given.flag().filter(|_| !self.aot && switch.off().holds())?;
+        switch.off().carry(flag);
+        Some(flag.clone())
+    }
+
     /// Whether `switch` is off.
     pub(super) fn is_off(&mut self, switch: &'static Switch) -> V {
-        let at = self.static_addr(switch.byte() as usize);
-        let on = self.fb.load(MemKind::I32U8, at, 0);
-        let zero = self.i32c(0);
-        self.fb.icmp(IntCC::Eq, on, zero)
+        if let Some(flag) = self.take_off(switch) {
+            let at = self.ptrc(flag.at() as i64);
+            return super::steady_holds(&mut self.fb, at);
+        }
+        let at = self.static_addr(switch.off().at() as usize);
+        let is = self.fb.load(MemKind::I32, at, 0);
+        let one = self.i32c(1);
+        self.fb.icmp(IntCC::Eq, is, one)
     }
 
     /// `Lang::equals` of two boxed registers where their tags decide it ([`EqSpec`]): the

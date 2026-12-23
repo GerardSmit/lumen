@@ -228,7 +228,16 @@ static QUICK: [Quick; COUNT] = {
 /// arguments. `None`, nothing having changed, when the constructor itself has to run.
 pub(super) type Maker = (NativeFn, fn(&mut Interp, Gc, &[Value]) -> Option<Value>);
 
-static MAKERS: [&[Maker]; 3] = [&super::collections::MAKERS, &typedarray::MAKERS, &super::date::MAKERS];
+/// `new Array(..)`: of its arguments, or as long as the one number says.
+const ARRAYS: [Maker; 1] = [(super::nf_array_ctor, |_, proto, args| {
+    if let [Value::Num(n)] = args {
+        let len = *n as u32;
+        return (f64::from(len) == *n).then(|| Value::Obj(Object::new_array_of_length(Some(proto), len)));
+    }
+    Some(Value::Obj(Object::new_array_from_iter(Some(proto), args.iter().cloned())))
+})];
+
+static MAKERS: [&[Maker]; 4] = [&ARRAYS, &super::collections::MAKERS, &typedarray::MAKERS, &super::date::MAKERS];
 
 /// `new callee(...args)` for a native constructor in its usual case.
 pub(crate) fn construct(i: &mut Interp, callee: &Value, args: &[Value]) -> Option<Value> {
@@ -236,12 +245,42 @@ pub(crate) fn construct(i: &mut Interp, callee: &Value, args: &[Value]) -> Optio
     let (make, proto) = {
         let b = f.try_borrow().ok()?;
         let Callable::Native(native) = b.call else { return None };
-        let (_, make) = MAKERS.iter().copied().flatten().find(|(f, _)| *f as usize == native as usize)?;
+        let make = maker(native)?;
         let proto = i.maker_proto.get(&b.props, "prototype").filter(|p| !p.accessor())?.value();
         let Value::Obj(proto) = proto else { return None };
-        (*make, proto)
+        (make, proto)
     };
     make(i, proto, args)
+}
+
+fn maker(f: NativeFn) -> Option<fn(&mut Interp, Gc, &[Value]) -> Option<Value>> {
+    MAKERS.iter().copied().flatten().find(|m| m.0 as usize == f as usize).map(|m| m.1)
+}
+
+/// [`construct`] by the constructor `f`, which is its receiver, on words.
+pub(crate) fn make_fn(f: NativeFn) -> Option<WordFn> {
+    maker(f)?;
+    Some(WordFn {
+        call: made,
+        inline: None,
+        args: 3,
+        least: 0,
+        gives: WordGives::Own,
+        writes: RECORD_WRITES,
+        caches: &[],
+        releases: false,
+        makes: None,
+        wide: Some(made_wide),
+        many: None,
+    })
+}
+
+unsafe extern "C" fn made(lang: *mut u8, f: u64, a: u64, b: u64) -> u64 {
+    own_word(on_words(lang, f, [a, b], construct))
+}
+
+unsafe extern "C" fn made_wide(lang: *mut u8, f: u64, a: u64, b: u64, c: u64) -> u64 {
+    own_word(on_words(lang, f, [a, b, c], construct))
 }
 
 #[inline]
@@ -305,7 +344,8 @@ unsafe extern "C" fn many_words<const K: usize>(lang: *mut u8, this: u64, args: 
 unsafe fn many(lang: *mut u8, q: &Quick, this: u64, args: &[u64]) -> u64 {
     let args: Vec<_> = args.iter().map(|&w| borrowed(w)).collect();
     // SAFETY: `ManuallyDrop` has the layout of what it holds.
-    given(lang, q, this, std::slice::from_raw_parts(args.as_ptr().cast::<Value>(), args.len()))
+    let args = std::slice::from_raw_parts(args.as_ptr().cast::<Value>(), args.len());
+    answer(q, on_values(lang, this, args, |i, this, args| q.run(i, this, args)))
 }
 
 /// The word of what `q` gives, called on the word `this` with those of `given` that are no holes.
@@ -314,6 +354,24 @@ unsafe fn many(lang: *mut u8, q: &Quick, this: u64, args: &[u64]) -> u64 {
 /// `lang` is the language, and the words are of live values.
 #[inline(always)]
 unsafe fn words<const N: usize>(lang: *mut u8, q: &Quick, this: u64, given: [u64; N]) -> u64 {
+    answer(q, on_words(lang, this, given, |i, this, args| q.run(i, this, args)))
+}
+
+#[inline(always)]
+fn answer(q: &Quick, v: Option<Value>) -> u64 {
+    if matches!(q.gives, WordGives::Own) { own_word(v) } else { kept_word(v) }
+}
+
+const HOLE: u64 = <crate::value::JsPack as lumen_vm::value::PackSpec>::HOLE;
+
+/// What `run` gives for the word `this` and those of `given` that are no holes.
+///
+/// # Safety
+/// As for [`words`].
+#[inline(always)]
+unsafe fn on_words<const N: usize>(
+    lang: *mut u8, this: u64, given: [u64; N], run: impl FnOnce(&mut Interp, &Value, &[Value]) -> Option<Value>,
+) -> Option<Value> {
     let mut n = 0;
     let mut args = [const { std::mem::ManuallyDrop::new(Value::Undefined) }; N];
     while n < N && given[n] != HOLE {
@@ -321,22 +379,21 @@ unsafe fn words<const N: usize>(lang: *mut u8, q: &Quick, this: u64, given: [u64
         n += 1;
     }
     // SAFETY: `ManuallyDrop` has the layout of what it holds.
-    self::given(lang, q, this, std::slice::from_raw_parts(args.as_ptr().cast::<Value>(), n))
+    on_values(lang, this, std::slice::from_raw_parts(args.as_ptr().cast::<Value>(), n), run)
 }
 
-const HOLE: u64 = <crate::value::JsPack as lumen_vm::value::PackSpec>::HOLE;
-
-/// [`words`] with the values themselves.
+/// [`on_words`] with the values themselves.
 #[inline(always)]
-unsafe fn given(lang: *mut u8, q: &Quick, this: u64, args: &[Value]) -> u64 {
+unsafe fn on_values(
+    lang: *mut u8, this: u64, args: &[Value], run: impl FnOnce(&mut Interp, &Value, &[Value]) -> Option<Value>,
+) -> Option<Value> {
     let i = &mut (*(lang as *mut crate::bytecode::shared::JsLang)).0;
     if i.terminating || lumen_common::buffer::gc_pressure() {
-        return HOLE;
+        return None;
     }
     // A free function is called on nothing.
     let this = if this == HOLE { std::mem::ManuallyDrop::new(Value::Undefined) } else { borrowed(this) };
-    let v = q.run(i, &this, args);
-    if matches!(q.gives, WordGives::Own) { own_word(v) } else { kept_word(v) }
+    run(i, &this, args)
 }
 
 /// Objects that have not changed since something about them was found out.

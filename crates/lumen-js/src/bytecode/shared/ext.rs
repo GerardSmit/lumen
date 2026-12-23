@@ -62,7 +62,10 @@ fn new_prep(l: &mut JsLang, th: &mut JsThread, cx: &ExtCtx<'_, JsLang>) -> Resul
         // Weak: the code of a method must not keep its class.
         #[allow(clippy::arc_with_non_send_sync)]
         let by = || Some(std::sync::Arc::new(crate::value::Gc::downgrade(c)) as lumen_vm::bytecode::jit::Pin);
-        cx.proto.jit.note_maker(cx.pc + cx.insn.len as usize - 1, crate::value::Gc::as_ptr(c) as usize, by);
+        let last = cx.pc + cx.insn.len as usize - 1;
+        if cx.proto.jit.note_maker(last, crate::value::Gc::as_ptr(c) as usize, by) {
+            cx.proto.jit.note_native_maker(last, l, &callee);
+        }
     }
     let r = match r {
         Some(r) => r,

@@ -1742,6 +1742,19 @@ pub trait Lang: Sized + 'static {
         let _ = insn;
         None
     }
+    /// What extension instruction `insn` does, when it has a value make an object.
+    #[cfg(feature = "jit")]
+    fn jit_ext_maker(insn: &Insn) -> Option<super::jit::ExtMaker> {
+        let _ = insn;
+        None
+    }
+    /// The words function that makes what the native `f` does in such an instruction, `f` being its receiver,
+    /// if there is one. The answer depends only on `f`.
+    #[cfg(feature = "jit")]
+    fn word_make(&self, f: &Self::Value) -> Option<super::jit::WordFn> {
+        let _ = f;
+        None
+    }
     /// Allow a run of non-branching `Call` or `Leaf` extensions to share a
     /// native helper. [`Lang::ext_fast_for`] followed on decline by [`Lang::ext`]
     /// must implement the same operation as the JIT lowering, including all

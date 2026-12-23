@@ -1759,6 +1759,13 @@ fn count_up(fb: &mut FunctionBuilder, at: IrValue, offset: i32) {
     fb.store_with(PTR_MEM, at, n, offset, super::mem::rc());
 }
 
+/// The address of a slot of the class `class` of this thread's heap, for native code that writes a whole box
+/// there.
+#[cfg(feature = "jit")]
+extern "C" fn another_slot(class: usize) -> usize {
+    crate::value::with_gc_heap(|heap| heap.alloc(class) as usize)
+}
+
 /// A new object like the one of `placed`, with `words` for its values or for what else it is given, and of
 /// another shape if one is `shaped`.
 #[cfg(feature = "jit")]
@@ -1768,7 +1775,6 @@ fn place(
     placed: &Arc<Placed>,
     shaped: Option<Shaped>,
     words: &[IrValue],
-    miss: Block,
 ) -> Option<IrValue> {
     use crate::value::BoxWord;
     let l = layout()?;
@@ -1776,7 +1782,13 @@ fn place(
     let (made, shape) = (&placed.like, placed.shape);
     let (given, values) = words.split_at_checked(made.given)?;
     i32::try_from((made.head.len() + values.len()) * 8).ok()?;
-    let at = lumen_vm::bytecode::jit::boxes::take_slot(fb, &made.slots, miss);
+    let class = <Object as lumen_vm::heap::GcPayload>::SLOT_SIZES.iter().position(|&size| size == made.slots.size as usize)?;
+    let at = lumen_vm::bytecode::jit::boxes::take_slot(fb, &made.slots, |fb| {
+        use lumen_codegen::ir::{AliasClass, AliasSet, CallEffects};
+        let sig = fb.func.import_signature(lumen_codegen::Signature::new(vec![PTR], vec![PTR]));
+        let (slot, class) = (fb.iconst(PTR, another_slot as *const () as i64), fb.iconst(PTR, class as i64));
+        fb.call_indirect_with(sig, slot, &[class], CallEffects::writes(AliasSet::of(AliasClass::BOXES)))[0]
+    });
     let put = |fb: &mut FunctionBuilder, k: usize, w: IrValue| {
         let flags = if k == 0 { super::mem::rc() } else { (placed.memory)(8 * k) };
         fb.store_with(MemKind::I64, at, w, 8 * k as i32, flags);
@@ -1817,8 +1829,8 @@ fn place(
 
 /// `MakeSpec::cell`.
 #[cfg(all(feature = "jit", feature = "compiler"))]
-pub(crate) fn place_cell(fb: &mut FunctionBuilder, view: *const u8, pins: &mut Vec<Pin>, word: IrValue, miss: Block) -> Option<IrValue> {
-    place(fb, pins, View::at(view).all().cell.as_ref()?, None, &[word], miss)
+pub(crate) fn place_cell(fb: &mut FunctionBuilder, view: *const u8, pins: &mut Vec<Pin>, word: IrValue, _: Block) -> Option<IrValue> {
+    place(fb, pins, View::at(view).all().cell.as_ref()?, None, &[word])
 }
 
 /// `MakeSpec::function`.
@@ -1830,7 +1842,7 @@ pub(crate) fn place_function(
     let user = user_callable(fb, new.maker, Some(miss));
     let env = fb.load_with(PTR_MEM, user, std::mem::offset_of!(crate::value::UserCallable, env) as i32, super::mem::obj());
     let words: Vec<_> = std::iter::once(env).chain(new.captured.iter().flatten().copied()).collect();
-    let at = place(fb, pins, placed, None, &words, miss)?;
+    let at = place(fb, pins, placed, None, &words)?;
     count_up(fb, env, lumen_vm::bytecode::jit::rc_strong()? as i32);
     Some(at)
 }
@@ -2354,13 +2366,13 @@ impl View {
     }
 
     /// A new object of the literal with the template or pattern `template`, with `words` for its values.
-    pub(super) fn place_record(&self, fb: &mut FunctionBuilder, pins: &mut Vec<Pin>, template: usize, words: &[IrValue], miss: Block) -> Option<IrValue> {
-        place(fb, pins, self.all().records.get(&template)?, None, words, miss)
+    pub(super) fn place_record(&self, fb: &mut FunctionBuilder, pins: &mut Vec<Pin>, template: usize, words: &[IrValue]) -> Option<IrValue> {
+        place(fb, pins, self.all().records.get(&template)?, None, words)
     }
 
     /// A new array of the values of `words`.
-    pub(super) fn place_list(&self, fb: &mut FunctionBuilder, pins: &mut Vec<Pin>, words: &[IrValue], grows: bool, miss: Block) -> Option<IrValue> {
-        place(fb, pins, self.all().lists.get(&(words.len(), grows))?, None, words, miss)
+    pub(super) fn place_list(&self, fb: &mut FunctionBuilder, pins: &mut Vec<Pin>, words: &[IrValue], grows: bool) -> Option<IrValue> {
+        place(fb, pins, self.all().lists.get(&(words.len(), grows))?, None, words)
     }
 
     /// `IcFieldSpec::key`.
@@ -2713,13 +2725,14 @@ struct Counted {
     first: IrValue,
     len: IrValue,
     count: IrValue,
-    /// Where the value of `length` is.
+    /// Where the value of `length` is, and that.
     length: IrValue,
+    known: IrValue,
 }
 
-/// The elements of the object at `gc`, an array that is free.
+/// The elements of the object at `gc`, an array that is free, and may be `longer` than those.
 #[cfg(feature = "jit")]
-fn counted(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, miss: Block) -> Counted {
+fn counted(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, longer: bool, miss: Block) -> Counted {
     unborrowed(fb, l, gc, miss);
     exotic_is(fb, l, gc, Kinds::ARRAY, miss);
     for (at, want) in [(l.elem_mode, 1), (l.proto_flag, 0), (l.has_far, 0)] {
@@ -2746,9 +2759,14 @@ fn counted(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, miss: Block) -> Co
     let count = fb.convert(ConvOp::FromSint, Type::F64, len);
     let bits = fb.convert(ConvOp::Bitcast, Type::I64, count);
     let known = fb.load_with(MemKind::I64, length, 0, super::mem::len());
-    let ok = fb.icmp(IntCC::Eq, bits, known);
+    let ok = if longer {
+        let known = fb.convert(ConvOp::Bitcast, Type::F64, known);
+        fb.fcmp(FloatCC::Ge, known, count)
+    } else {
+        fb.icmp(IntCC::Eq, bits, known)
+    };
     guard(fb, ok, miss);
-    Counted { store, first, len, count, length }
+    Counted { store, first, len, count, length, known }
 }
 
 /// The array that `all` are the elements of has `len` of them from here on, the number `count`, whose word
@@ -2803,7 +2821,7 @@ pub(crate) fn pop_word(
 ) -> Option<IrValue> {
     let l = layout()?;
     let gc = word_object(fb, this, miss);
-    let all = counted(fb, l, gc, miss);
+    let all = counted(fb, l, gc, false, miss);
     let (some, got) = (fb.create_block(), fb.create_block());
     let out = fb.append_block_param(got, Type::I64);
     let any = cmp_imm(fb, IntCC::Ne, PTR, all.len, 0);
@@ -2821,6 +2839,17 @@ pub(crate) fn pop_word(
     fb.jump(got, &[last]);
     fb.switch_to_block(got);
     Some(out)
+}
+
+/// Elements that [`append`] adds to by itself, at most: what an array cannot have more of is an error.
+#[cfg(feature = "jit")]
+const MOST_IN_PLACE: i64 = 1 << 28;
+
+/// Make room for one more of the elements `all`. Where the first one is then.
+#[cfg(feature = "jit")]
+unsafe extern "C" fn more_room(all: *mut lumen_vm::table::PackedVec<crate::value::PackedValue>) -> *const crate::value::PackedValue {
+    (*all).reserve(1);
+    (*all).as_ptr()
 }
 
 #[cfg(feature = "jit")]
@@ -2844,15 +2873,28 @@ fn append(
     let ok = cmp_imm(fb, IntCC::Eq, PTR, proto, view.array_proto as i64);
     guard(fb, ok, miss);
     watched.guard(fb, pins, miss);
-    let all = counted(fb, l, gc, miss);
-    let cap = fb.load_with(PTR_U32, all.store, l.packed_cap, super::mem::dense());
-    let ok = fb.icmp(IntCC::Ult, all.len, cap);
-    guard(fb, ok, miss);
+    let mut all = counted(fb, l, gc, index.is_some(), miss);
     if let Some(index) = index {
         let bits = fb.convert(ConvOp::Bitcast, Type::I64, all.count);
         let ok = fb.icmp(IntCC::Eq, bits, index);
         guard(fb, ok, miss);
     }
+    let cap = fb.load_with(PTR_U32, all.store, l.packed_cap, super::mem::dense());
+    let ok = fb.icmp(IntCC::Ult, all.len, cap);
+    let (full, room) = (fb.create_block(), fb.create_block());
+    let first = fb.append_block_param(room, PTR);
+    fb.brif(ok, room, &[all.first], full, &[]);
+    fb.switch_to_block(full);
+    fb.mark_cold();
+    let most = cmp_imm(fb, IntCC::Ult, PTR, all.len, MOST_IN_PLACE);
+    guard(fb, most, miss);
+    let sig = fb.func.import_signature(lumen_codegen::Signature::new(vec![PTR], vec![PTR]));
+    let grow = fb.iconst(PTR, more_room as *const () as i64);
+    let packed = bin_imm(fb, BinaryOp::Iadd, PTR, all.store, l.packed_ptr as i64 - lumen_vm::table::packed_vec::PACKED_PTR as i64);
+    let moved = fb.call_indirect_with(sig, grow, &[packed], lumen_codegen::ir::CallEffects::writes(super::mem::moved()))[0];
+    fb.jump(room, &[moved]);
+    fb.switch_to_block(room);
+    all.first = first;
 
     // Only what stores a handle counts it and ends the proof that there are none.
     let (handle, put) = (fb.create_block(), fb.create_block());
@@ -2879,7 +2921,14 @@ fn append(
     fb.store_with(MemKind::I64, at, v, 0, super::mem::elem());
     let more = bin_imm(fb, BinaryOp::Iadd, PTR, all.len, 1);
     let one = fb.f64const(1.0);
-    let count = fb.binary(BinaryOp::Fadd, all.count, one);
+    let mut count = fb.binary(BinaryOp::Fadd, all.count, one);
+    if index.is_some() {
+        let known = fb.convert(ConvOp::Bitcast, Type::F64, all.known);
+        let longer = fb.fcmp(FloatCC::Gt, known, all.count);
+        let bits = fb.convert(ConvOp::Bitcast, Type::I64, count);
+        let bits = fb.select(longer, all.known, bits);
+        count = fb.convert(ConvOp::Bitcast, Type::F64, bits);
+    }
     Some(count_is(fb, l, &all, more, count))
 }
 

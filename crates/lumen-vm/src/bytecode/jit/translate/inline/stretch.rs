@@ -6,7 +6,7 @@
 //! before it stored anything. The last compile of a function whose guards keep failing has the
 //! generic code of the same instructions for that instead.
 use super::*;
-use super::made::{Lent, ROOM_CLASS};
+use super::made::{Lent, On, ROOM_CLASS};
 use super::resume::Point;
 use crate::bytecode::jit::profile::{note_new_way, Home};
 use crate::bytecode::jit::{
@@ -263,7 +263,6 @@ impl Stretching {
     pub(super) fn begin(&mut self, pc: usize, level: usize) {
         let now = &mut self.now;
         (now.spot.pc, now.spot.level) = (pc as u32, level as u8);
-        now.loose |= level != 0;
         now.another_way = Rc::default();
         now.bails.clear();
     }
@@ -303,7 +302,7 @@ impl Stretching {
 
     /// Whether values read before it may be nil where numbers are usual.
     pub(super) fn loose(&self) -> bool {
-        self.choice(self.now.loose)
+        self.choice(self.now.loose || self.now.spot.level != 0)
     }
 
     /// They may from here on.
@@ -831,6 +830,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
             let (pc, i) = self.an.insns[k];
             let makes = made_by(self.p, pc, &i, 0, Within::Points);
+            let native = self.p.native_maker(pc, &i);
             let entered = || {
                 let leader = self.an.leader[k];
                 leader && (self.an.headers.iter().any(|h| h.pc == pc) || preds[k].iter().any(|&p| !(first..k).contains(&(p as usize))))
@@ -861,7 +861,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 Some(Op::NewCell) => 4,
                 Some(Op::IterNext) => 3,
                 Some(Op::GetField | Op::GetIndex | Op::GetUpvalCell | Op::GetCell | Op::GetGlobal | Op::Eq | Op::Ne) => 1,
-                None if makes.is_some() => 6,
+                None if makes.is_some() || native.is_some() => 6,
                 None if L::ext_raises(&i) => {
                     written = written.union(&self.an.defs[k]);
                     end += 1;
@@ -885,7 +885,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
             let wide = self.p.worn(pc) != 0;
             let rare = self.p.rare_way(pc, i).filter(|&t| !wide && self.step_end(k) != Some(t));
-            let past = makes.and_then(|m| m.next);
+            let past = makes.and_then(|m| m.next).or(native.map(|m| m.0.next));
             for t in analyze::flow(self.p, pc, &i).0.into_iter().filter(|&t| rare != Some(t) && past.is_none_or(|p| p == t)) {
                 let Some(&at) = self.an.at.get(t).filter(|&&at| at != u32::MAX) else { continue };
                 let at = at as usize;
@@ -1080,7 +1080,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         if body.own.is_none() {
             return Some(apart);
         }
-        let found = if met.is_none() { self.meet(body, edges, &live, true).0 } else { Met::default() };
+        let found = if met.is_none() { self.meet(body, edges, &live, On::Here).0 } else { Met::default() };
         let met = met.unwrap_or(&found);
         for r in (0..n).filter(|&r| live.contains(r)) {
             let unmade = |s: &State| matches!(s.env[r], Slot::Val(v) if v.unmade());

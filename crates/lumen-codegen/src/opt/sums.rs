@@ -3,7 +3,7 @@
 //! `i + x` is tested by converting it to an integer and back, which waits for the sum and is done
 //! for each one. When `x` is an integer of 32 bits the sum is one as well and can be computed as
 //! one, and an `x` that a loop does not change is tested once. When it is not, rarely run code
-//! tests the sum as before.
+//! tests the sum as before. The low bits of such a sum are found in the same way.
 use super::integers::{leaf, whole_const, whole_test, Size, SMALL};
 use crate::cfg::Cfg;
 use crate::ir::*;
@@ -79,6 +79,77 @@ fn compute(f: &mut Function, cfg: &Cfg, b: Block, v: Value, other: Value, whole:
         _ => BinaryOp::Imul,
     };
     put(f, b, InstData::Binary { op, args })
+}
+
+/// How many numbers in the sum `v` were converted from an integer.
+fn converted(f: &Function, v: Value, other: Value, depth: u32) -> u32 {
+    let v = f.resolve(v);
+    match f.values[v.index()].def {
+        ValueDef::Result(i, 0) if v != other => match *f.inst(i) {
+            InstData::Binary { args: [a, b], .. } if depth > 0 => converted(f, a, other, depth - 1) + converted(f, b, other, depth - 1),
+            InstData::Convert { .. } => 1,
+            _ => 0,
+        },
+        _ => 0,
+    }
+}
+
+/// Test the other number of sums in loops that are only taken for their low 32 bits, where that spares the
+/// conversions of the rest; whether there were any.
+pub(super) fn low_bits(f: &mut Function, cfg_slot: &mut Option<Cfg>) -> bool {
+    f.resolve_aliases();
+    let cfg = cfg_slot.take().unwrap_or_else(|| Cfg::new(f));
+    let mut again = vec![false; f.blocks.len()];
+    cfg.natural_loops().iter().flat_map(|lp| &lp.blocks).for_each(|b| again[b.index()] = true);
+    let mut found: Vec<(Block, Inst, Value, Value)> = Vec::new();
+    for &b in cfg.rpo.iter().filter(|b| again[b.index()] && !f.blocks[b.index()].cold) {
+        // The last of a block first, so that what is before it stays there.
+        for &i in f.blocks[b.index()].insts.iter().rev() {
+            let InstData::Convert { op: ConvOp::ToInt32Modulo, to: Type::I32, arg } = *f.inst(i) else { continue };
+            let (sum, mut other) = (f.resolve(arg), None);
+            if terms(f, &cfg, sum, DEPTH, &mut other).is_none() {
+                continue;
+            }
+            let Some(other) = other.filter(|&o| o != sum && matches!(f.values[o.index()].def, ValueDef::Result(..))) else { continue };
+            if converted(f, sum, other, DEPTH) >= 2 {
+                found.push((b, i, sum, other));
+            }
+        }
+    }
+    found.truncate(MAX_TESTS);
+    if found.is_empty() {
+        *cfg_slot = Some(cfg);
+        return false;
+    }
+    for (block, low, sum, other) in found {
+        let insts = &mut f.blocks[block.index()].insts;
+        let at = insts.iter().position(|&i| i == low).expect("where it was found");
+        let mut after = insts.split_off(at + 1);
+        insts.pop();
+        let small = put(f, block, InstData::Convert { op: ConvOp::ToSintAny, to: Type::I32, arg: other });
+        let back = put(f, block, InstData::Convert { op: ConvOp::FromSint, to: Type::F64, arg: small });
+        let is_small = put(f, block, InstData::FloatCmp { cc: FloatCC::Eq, args: [back, other] });
+        let [quick, rare, join] = [(); 3].map(|_| f.create_block());
+        let n = f.append_block_param(join, Type::I32);
+        let to = |block: Block, args: Vec<Value>| BlockCall { block, args: args.into() };
+        put_end(f, block, InstData::Brif { cond: is_small, then: to(quick, vec![]), else_: to(rare, vec![]) });
+
+        let small = put(f, quick, InstData::Convert { op: ConvOp::Sext, to: Type::I64, arg: small });
+        let v = compute(f, &cfg, quick, sum, other, small);
+        let v = put(f, quick, InstData::Convert { op: ConvOp::Wrap, to: Type::I32, arg: v });
+        put_end(f, quick, InstData::Jump { dest: to(join, vec![v]) });
+
+        f.blocks[rare.index()].cold = true;
+        let v = put(f, rare, InstData::Convert { op: ConvOp::ToInt32Modulo, to: Type::I32, arg: sum });
+        put_end(f, rare, InstData::Jump { dest: to(join, vec![v]) });
+        f.blocks[join.index()].insts.append(&mut after);
+        f.replace_uses(f.results(low)[0], n);
+
+        let at = f.layout.iter().position(|&b| b == block).map_or(f.layout.len(), |k| k + 1);
+        f.layout.splice(at..at, [quick, join, rare]);
+    }
+    f.resolve_aliases();
+    true
 }
 
 /// A branch on whether a sum is an integer.

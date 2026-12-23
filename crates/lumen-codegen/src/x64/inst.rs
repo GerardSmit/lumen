@@ -298,6 +298,13 @@ pub enum MInst {
         addr: Amode,
         imm: i32,
     },
+    /// `memory = memory op src`. A register `src` takes an address without an index.
+    AluToMem {
+        op: AluOp,
+        size: Size,
+        addr: Amode,
+        src: RegImm,
+    },
     /// `dst = dst op memory`, at an address without an index.
     AluMem {
         op: AluOp,
@@ -486,6 +493,11 @@ pub enum MInst {
         a: VReg,
         addr: Amode,
     },
+    UcomisConst {
+        double: bool,
+        a: VReg,
+        bits: u64,
+    },
     /// The bits of the F64 `src`, or `nan` when it is one.
     UsualNan {
         dst: VReg,
@@ -639,7 +651,7 @@ impl MachInst for MInst {
                 }
             }
             CmpByte { a, .. } | TestImm { a, .. } => out.push(Operand::use_any(*a)),
-            CmpMem { addr, b, .. } => {
+            CmpMem { addr, b, .. } | AluToMem { addr, src: b, .. } => {
                 amode_uses(addr, out);
                 if let RegImm::Reg(s) = b {
                     out.push(Operand::use_reg(*s));
@@ -650,6 +662,7 @@ impl MachInst for MInst {
                 amode_uses(addr, out);
                 out.push(Operand::mod_reg(*dst));
             }
+            UcomisConst { a, .. } => out.push(Operand::use_reg(*a)),
             UcomisMem { a, addr, .. } => {
                 amode_uses(addr, out);
                 out.push(Operand::use_reg(*a));

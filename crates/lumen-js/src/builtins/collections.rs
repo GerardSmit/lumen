@@ -207,14 +207,24 @@ unsafe extern "C" fn word_flat_append(lang: *mut u8, _: u64, to: u64, element: u
     kept_word(super::array_fast::append_plain(i, &borrowed(to), &borrowed(element)).then_some(Value::Undefined))
 }
 
-/// [`word_push`] of `v` where the index `at` is that of the new element.
+/// [`word_push`] of `v` where the index `at` is that of the new element. The array may be longer already.
 #[cfg(feature = "jit")]
 unsafe extern "C" fn word_append(lang: *mut u8, this: u64, v: u64, at: u64) -> u64 {
-    let next = match (&*borrowed(this), &*borrowed(at)) {
-        (Value::Obj(o), Value::Num(n)) => o.try_borrow().is_ok_and(|b| matches!(b.props.length_property().map(|p| p.value()), Some(Value::Num(len)) if len == *n)),
-        _ => false,
+    let (to, at) = (borrowed(this), borrowed(at));
+    let (Value::Obj(o), Value::Num(n)) = (&*to, &*at) else { return kept_word(None) };
+    let Ok(b) = o.try_borrow() else { return kept_word(None) };
+    let behind = b.props.packed_elements().is_some_and(|all| all.len() as f64 == *n);
+    let long = match b.props.length_property().map(|p| p.value()) {
+        Some(Value::Num(len)) => len,
+        _ => return kept_word(None),
     };
-    if next { word_push(lang, this, v, 0) } else { kept_word(None) }
+    drop(b);
+    if long == *n {
+        return word_push(lang, this, v, 0);
+    }
+    let i = &mut (*(lang as *mut crate::bytecode::shared::JsLang)).0;
+    let stored = behind && long > *n && i.fast_set_elem(o, *n, Value::clone(&borrowed(v))).is_ok();
+    kept_word(stored.then_some(Value::Undefined))
 }
 
 #[cfg(feature = "jit")]

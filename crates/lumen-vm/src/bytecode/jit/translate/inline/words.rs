@@ -3,7 +3,7 @@
 //! have no such code. The call of one is an instruction that evaluates: what is still read behind it, of
 //! the function that calls and of those it runs in place, gets a reference of its own before, where only
 //! a place keeps it that the callee may write.
-use super::made::Lent;
+use super::made::{Lent, On};
 use super::*;
 use crate::bytecode::insn::in_tail;
 use crate::bytecode::jit::words::{
@@ -249,7 +249,9 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let mut gone = analyze::RegSet::default();
         gone.range(a, a + i.b());
         let live = self.live_at(body, next).minus(&gone);
-        self.leave_places(body, s, live, &operands)?;
+        let past = (next, (i.c() == 2).then_some(a));
+        let on = On::Past(past.0, past.1);
+        self.leave_places(body, s, live, on, &operands)?;
         let callee = s.now(callee)?;
         let known = sure || self.known_call(body, at, callee).is_some();
         if let Some(to) = to.filter(|_| !known && !matches!(callee, Iv::Fn(_))) {
@@ -261,7 +263,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         }
         self.guard_epoch(bail);
         self.inlined.extend(to.map(std::ptr::from_ref));
-        let mut given = self.ready_for_any(body, s, live, &operands, true)?;
+        let mut given = self.ready_for_any(body, s, live, on, &operands, true)?;
         let (mut around, mut places) = (Vec::new(), Vec::new());
         let tail = |q: &Frozen<L>, pc: usize| L::TAIL_NEST != 0 && in_tail(q.code[pc], q.code[pc + 1]);
         let (mut b, mut callees) = (body, given.split_off(count).into_iter());
@@ -391,7 +393,14 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
 
         self.fb.switch_to_block(thrown);
         self.fb.mark_cold();
-        self.leave_thrown(s, from)?;
+        match Self::thrown_to(body, past, &s.handlers) {
+            None => self.leave_thrown(s, from)?,
+            Some(site) => {
+                let mut there = State { env: site.env.clone(), ..s.clone() };
+                self.point_past(site.up, &mut there, site.pc, Some(site))?;
+                self.leave_thrown(&there, from)?;
+            }
+        }
 
         self.fb.switch_to_block(back);
         self.on_words.calls = true;

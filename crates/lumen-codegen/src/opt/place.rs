@@ -1,0 +1,295 @@
+//! The places of small computations, last of all. A test is made where a branch takes it, so that no
+//! register holds what it said; what takes a word apart comes where its parts are read; and the pointer
+//! in a word that is known to have the highest tag is a sum, which addresses do without a register.
+use super::{const_of, dce, is_truth, Constants};
+use crate::cfg::Cfg;
+use crate::ir::*;
+use lumen_common::fasthash::FastMap;
+
+/// The tests that one branch is made of, nested at most this deep.
+const DEEP: usize = 4;
+/// What a load or store adds to its address itself on any target.
+const FAR: i32 = 1 << 12;
+
+/// Move and copy what `f` computes to where it is used; whether anything was.
+pub(super) fn place(f: &mut Function, cfg: &Cfg) -> bool {
+    f.resolve_aliases();
+    let mut changed = addresses(f, cfg) | bits(f, cfg);
+    changed |= pointers(f, cfg);
+    if tests(f, cfg) {
+        // What only the old ones read is not used there any more.
+        dce(f);
+        changed = true;
+    }
+    changed |= parts(f, cfg);
+    if changed {
+        dce(f);
+    }
+    changed
+}
+
+/// The instructions that use each value, once for each use, and the blocks they are in.
+struct Uses {
+    from: Vec<u32>,
+    all: Vec<(Inst, Block)>,
+}
+
+impl Uses {
+    fn new(f: &Function, cfg: &Cfg) -> Uses {
+        let each = |mut see: Box<dyn FnMut(Value, Inst, Block) + '_>| {
+            for &b in &cfg.rpo {
+                for &i in &f.blocks[b.index()].insts {
+                    f.inst(i).for_each_arg(|a| see(a, i, b));
+                }
+            }
+        };
+        let mut from = vec![0u32; f.values.len() + 1];
+        each(Box::new(|v, _, _| from[v.index() + 1] += 1));
+        for k in 1..from.len() {
+            from[k] += from[k - 1];
+        }
+        let mut next = from.clone();
+        let mut all = vec![(Inst(0), Block(0)); from[f.values.len()] as usize];
+        each(Box::new(|v, i, b| {
+            all[next[v.index()] as usize] = (i, b);
+            next[v.index()] += 1;
+        }));
+        Uses { from, all }
+    }
+
+    fn of(&self, v: Value) -> &[(Inst, Block)] {
+        match self.from.get(v.index()..v.index() + 2) {
+            Some(at) => &self.all[at[0] as usize..at[1] as usize],
+            None => &[],
+        }
+    }
+}
+
+/// The instruction that makes `v`.
+fn made(f: &Function, v: Value) -> Option<Inst> {
+    match f.values[v.index()].def {
+        ValueDef::Result(i, 0) => Some(i),
+        _ => None,
+    }
+}
+
+/// Have loads and stores add the constant of an address themselves where only they read the sum: what it is
+/// added to then stands for all the places around it.
+fn addresses(f: &mut Function, cfg: &Cfg) -> bool {
+    let uses = Uses::new(f, cfg);
+    let mut changed = false;
+    for &b in &cfg.rpo {
+        for k in 0..f.blocks[b.index()].insts.len() {
+            let i = f.blocks[b.index()].insts[k];
+            let InstData::Binary { op: BinaryOp::Iadd, args: [x, by] } = *f.inst(i) else { continue };
+            let Some(by) = const_of(f, by).and_then(|c| i32::try_from(c as i64).ok()).filter(|c| (-FAR..FAR).contains(c)) else { continue };
+            let sum = f.results(i)[0];
+            if f.value_type(sum) != Type::I64 {
+                continue;
+            }
+            let users = uses.of(sum);
+            let moved = |i: Inst| match *f.inst(i) {
+                InstData::Load { addr, offset, .. } | InstData::Prefetch { addr, offset } if addr == sum => offset.checked_add(by),
+                InstData::Store { addr, value, offset, .. } if addr == sum && value != sum => offset.checked_add(by),
+                _ => None,
+            };
+            let Some(to) = users.iter().map(|u| moved(u.0)).collect::<Option<Vec<i32>>>() else { continue };
+            for (&(user, _), to) in users.iter().zip(to) {
+                if let InstData::Load { addr, offset, .. } | InstData::Prefetch { addr, offset } | InstData::Store { addr, offset, .. } =
+                    &mut f.insts[user.index()]
+                {
+                    (*addr, *offset) = (x, to);
+                }
+            }
+            changed |= !users.is_empty();
+        }
+    }
+    changed
+}
+
+/// Load and store floats as such where nothing else is made of their bits.
+fn bits(f: &mut Function, cfg: &Cfg) -> bool {
+    let uses = Uses::new(f, cfg);
+    let mut changed = false;
+    for &b in &cfg.rpo {
+        for k in 0..f.blocks[b.index()].insts.len() {
+            let i = f.blocks[b.index()].insts[k];
+            match *f.inst(i) {
+                InstData::Convert { op: ConvOp::Bitcast, to: Type::I64, arg } if f.value_type(arg) == Type::F64 => {
+                    let word = f.results(i)[0];
+                    let users = uses.of(word);
+                    let stored = |i: Inst| matches!(*f.inst(i), InstData::Store { kind: MemKind::I64, addr, value, .. } if value == word && addr != word);
+                    if users.is_empty() || !users.iter().all(|u| stored(u.0)) {
+                        continue;
+                    }
+                    for &(user, _) in users {
+                        if let InstData::Store { kind, value, .. } = &mut f.insts[user.index()] {
+                            (*kind, *value) = (MemKind::F64, arg);
+                        }
+                    }
+                    changed = true;
+                }
+                InstData::Load { kind: MemKind::I64, addr, offset } => {
+                    let word = f.results(i)[0];
+                    let users = uses.of(word);
+                    let cast = |i: Inst| matches!(f.inst(i), InstData::Convert { op: ConvOp::Bitcast, to: Type::F64, .. });
+                    if users.is_empty() || !users.iter().all(|u| cast(u.0)) {
+                        continue;
+                    }
+                    let new = f.make_inst(InstData::Load { kind: MemKind::F64, addr, offset });
+                    f.copy_inst_meta(i, new);
+                    f.blocks[b.index()].insts[k] = new;
+                    let float = f.results(new)[0];
+                    for &(user, _) in users {
+                        f.replace_uses(f.results(user)[0], float);
+                    }
+                    changed = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    f.resolve_aliases();
+    changed
+}
+
+/// Have the lower bits of a word whose upper ones are the most they can be ([`Function::top`]) come from a
+/// sum, where a branch has found that.
+fn pointers(f: &mut Function, cfg: &Cfg) -> bool {
+    let Some((by, top)) = f.top else { return false };
+    let least = top << by;
+    // The blocks that such branches lead to, the ones around others first.
+    let mut known: FastMap<Value, Vec<Block>> = FastMap::default();
+    for &b in &cfg.rpo {
+        let Some(InstData::Brif { cond, then, else_ }) = f.terminator(b).map(|t| f.inst(t)) else { continue };
+        let Some(&InstData::IntCmp { cc, args: [w, k] }) = made(f, *cond).map(|i| f.inst(i)) else { continue };
+        let on = match cc {
+            IntCC::Uge => then.block,
+            IntCC::Ult => else_.block,
+            _ => continue,
+        };
+        if const_of(f, k) == Some(least) && then.block != else_.block && cfg.preds[on.index()] == [b] {
+            known.entry(w).or_default().push(on);
+        }
+    }
+    if known.is_empty() {
+        return false;
+    }
+    let uses = Uses::new(f, cfg);
+    let mut constants = Constants::default();
+    let mut changed = false;
+    for &b in &cfg.rpo {
+        for i in f.blocks[b.index()].insts.clone() {
+            let InstData::Binary { op: BinaryOp::Band, args: [w, m] } = *f.inst(i) else { continue };
+            let Some(at) = known.get(&w).filter(|_| const_of(f, m) == Some((1 << by) - 1)) else { continue };
+            let around = |b: Block| at.iter().copied().find(|&s| cfg.dominates(s, b));
+            let sum = |f: &mut Function, constants: &mut Constants| {
+                let past = constants.get(f, Type::I64, least.wrapping_neg());
+                InstData::Binary { op: BinaryOp::Iadd, args: [w, past] }
+            };
+            if around(b).is_some() {
+                f.insts[i.index()] = sum(f, &mut constants);
+                changed = true;
+                continue;
+            }
+            let was = f.results(i)[0];
+            let mut sums: Vec<(Block, Value)> = Vec::new();
+            for &(user, home) in uses.of(was) {
+                let Some(s) = around(home) else { continue };
+                let to = match sums.iter().find(|x| x.0 == s) {
+                    Some(x) => x.1,
+                    None => {
+                        let data = sum(f, &mut constants);
+                        let new = f.make_inst(data);
+                        f.blocks[s.index()].insts.insert(0, new);
+                        sums.push((s, f.results(new)[0]));
+                        f.results(new)[0]
+                    }
+                };
+                f.insts[user.index()].map_args(|a| if a == was { to } else { a });
+                changed = true;
+            }
+        }
+    }
+    constants.insert(f);
+    changed
+}
+
+/// Whether the user `i` of a test makes no more of it than a way to go, or a choice.
+fn takes(f: &Function, uses: &Uses, (i, b): (Inst, Block), test: Value, deep: usize) -> bool {
+    match *f.inst(i) {
+        InstData::Brif { cond, .. } | InstData::TrapIf { cond, .. } => cond == test,
+        InstData::Select { cond, if_true, if_false } => cond == test && if_true != test && if_false != test,
+        InstData::Binary { op: op @ (BinaryOp::Band | BinaryOp::Bor), args: [x, y] } if deep > 0 && x != y => {
+            let all = f.results(i)[0];
+            let &[(next, home)] = uses.of(all) else { return false };
+            let same = match *f.inst(next) {
+                InstData::Brif { .. } => true,
+                InstData::Binary { op: of, .. } => of == op,
+                _ => false,
+            };
+            home == b && same && is_truth(f, all, DEEP) && takes(f, uses, (next, home), all, deep - 1)
+        }
+        _ => false,
+    }
+}
+
+/// Make the tests of values with constants where branches and choices take them.
+fn tests(f: &mut Function, cfg: &Cfg) -> bool {
+    let uses = Uses::new(f, cfg);
+    let mut changed = false;
+    for &b in cfg.rpo.iter().rev() {
+        for i in f.blocks[b.index()].insts.to_vec().into_iter().rev() {
+            let (InstData::IntCmp { args, .. } | InstData::FloatCmp { args, .. }) = *f.inst(i) else { continue };
+            let was = f.results(i)[0];
+            let users = uses.of(was);
+            if matches!(users, [] | [_]) && users.iter().all(|u| u.1 == b) || args.iter().all(|&a| const_of(f, a).is_none()) {
+                continue;
+            }
+            if !users.iter().all(|&u| takes(f, &uses, u, was, DEEP)) {
+                continue;
+            }
+            for &(user, home) in users {
+                let data = f.inst(i).clone();
+                let new = f.make_inst(data);
+                let to = f.results(new)[0];
+                let list = &mut f.blocks[home.index()].insts;
+                let at = list.iter().position(|&x| x == user).expect("a user in its block");
+                list.insert(at, new);
+                f.insts[user.index()].map_args(|a| if a == was { to } else { a });
+            }
+            changed = true;
+        }
+    }
+    changed
+}
+
+/// Move what is made of a value and a constant to the block with all its uses.
+fn parts(f: &mut Function, cfg: &Cfg) -> bool {
+    use BinaryOp::*;
+    let uses = Uses::new(f, cfg);
+    let mut changed = false;
+    // Where those that were moved are now.
+    let mut moved: FastMap<Inst, Block> = FastMap::default();
+    for &b in cfg.rpo.iter().rev() {
+        for i in f.blocks[b.index()].insts.to_vec().into_iter().rev() {
+            let InstData::Binary { op: Band | Bor | Bxor | Iadd | Isub | Ishl | Ushr | Sshr, args: [_, k] } = *f.inst(i) else { continue };
+            if const_of(f, k).is_none() {
+                continue;
+            }
+            let users = uses.of(f.results(i)[0]);
+            let home = |u: &(Inst, Block)| moved.get(&u.0).copied().unwrap_or(u.1);
+            let Some(to) = users.first().map(home).filter(|&to| to != b && users.iter().all(|u| home(u) == to)) else { continue };
+            if cfg.loop_depth[to.index()] > cfg.loop_depth[b.index()] {
+                continue;
+            }
+            f.blocks[b.index()].insts.retain(|&x| x != i);
+            let list = &mut f.blocks[to.index()].insts;
+            let at = list.iter().position(|x| users.iter().any(|u| u.0 == *x)).expect("a user in its block");
+            list.insert(at, i);
+            moved.insert(i, to);
+            changed = true;
+        }
+    }
+    changed
+}

@@ -61,8 +61,8 @@ impl RecordKind for Literal {
         handle_of(i.make_plain_object_templated(&t.props, &t.keys, given(words, moved)))
     }
 
-    fn place(&self, fb: &mut FunctionBuilder<'_>, view: *const u8, pins: &mut Pins, words: &[IrValue], miss: Block) -> Option<IrValue> {
-        View::at(view).place_record(fb, pins, self.0 as usize, words, miss)
+    fn place(&self, fb: &mut FunctionBuilder<'_>, view: *const u8, pins: &mut Pins, words: &[IrValue], _: Block) -> Option<IrValue> {
+        View::at(view).place_record(fb, pins, self.0 as usize, words)
     }
 
     unsafe fn busy(&self, lang: *mut u8) -> bool {
@@ -113,8 +113,8 @@ impl RecordKind for Matcher {
         handle_of(self.object(lang, given(words, moved).next().unwrap_or_default()))
     }
 
-    fn place(&self, fb: &mut FunctionBuilder<'_>, view: *const u8, pins: &mut Pins, words: &[IrValue], miss: Block) -> Option<IrValue> {
-        View::at(view).place_record(fb, pins, self.0 as usize, words, miss)
+    fn place(&self, fb: &mut FunctionBuilder<'_>, view: *const u8, pins: &mut Pins, words: &[IrValue], _: Block) -> Option<IrValue> {
+        View::at(view).place_record(fb, pins, self.0 as usize, words)
     }
 
     unsafe fn busy(&self, lang: *mut u8) -> bool {
@@ -191,8 +191,8 @@ impl RecordKind for List {
         })
     }
 
-    fn place(&self, fb: &mut FunctionBuilder<'_>, view: *const u8, pins: &mut Pins, words: &[IrValue], miss: Block) -> Option<IrValue> {
-        View::at(view).place_list(fb, pins, words, self.grows, miss)
+    fn place(&self, fb: &mut FunctionBuilder<'_>, view: *const u8, pins: &mut Pins, words: &[IrValue], _: Block) -> Option<IrValue> {
+        View::at(view).place_list(fb, pins, words, self.grows)
     }
 
     unsafe fn busy(&self, lang: *mut u8) -> bool {

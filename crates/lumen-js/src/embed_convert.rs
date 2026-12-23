@@ -4900,7 +4900,7 @@ fn symbol_for_key(i: &mut Interp, description: &str) -> String {
     let Value::Sym(data) = i.symbol_for(description) else {
         unreachable!("symbol_for must return a symbol")
     };
-    Interp::sym_key(&data)
+    Interp::sym_key(&data).to_string()
 }
 
 // ---- lazy globals ----------------------------------------------------------------------------

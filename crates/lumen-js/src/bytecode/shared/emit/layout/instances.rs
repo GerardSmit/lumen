@@ -294,7 +294,7 @@ impl RecordKind for Instances {
         let least = crate::value::cells_for(self.room.1.max(words.len()));
         let empty = &self.family.empty.iter().find(|empty| least != 0 && empty.0 >= least)?.1;
         let shaped = (!words.is_empty()).then(|| self.shape.emit(fb, pins, words.len(), miss));
-        place(fb, pins, empty, shaped, words, miss)
+        place(fb, pins, empty, shaped, words)
     }
 
     unsafe fn busy(&self, lang: *mut u8) -> bool {

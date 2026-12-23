@@ -87,6 +87,32 @@ pub(super) fn words<L: Lang>() -> PackFns {
     L::JIT_FIELD.expect("a language whose functions are entered on words").words
 }
 
+/// The encoding of a language that has words at all.
+pub(super) fn own_words<L: Lang>() -> PackFns {
+    let table = || L::JIT_TABLE.and_then(|t| t.array).map(|a| a.words);
+    L::JIT_FIELD.map(|f| f.words).or_else(|| L::JIT_ELEM.map(|e| e.words)).or_else(table).expect("a language with words")
+}
+
+/// Release what the word `w` holds, a handle whose count one was taken from: the last one, or one of those
+/// that may be as many as there can be.
+pub(super) unsafe extern "C" fn h_release_taken<L: Lang>(w: u64) {
+    let (words, rc) = (own_words::<L>(), L::JIT.and_then(|s| s.rc).expect("counted handles"));
+    let at = ((w & words.layout.payload_mask) as *mut u8).offset(rc.offset as isize);
+    let (left, most) = if rc.wide { (at.cast::<u64>().read(), u64::MAX) } else { (at.cast::<u32>().read().into(), u32::MAX.into()) };
+    let back = match left {
+        0 => 1,
+        n if rc.sticky && n == most - 1 => most,
+        _ => return,
+    };
+    if rc.wide { at.cast::<u64>().write(back) } else { at.cast::<u32>().write(back as u32) }
+    if left == 0 {
+        (words.release)(w);
+    }
+}
+
+/// `h_release_taken`.
+pub(super) type HReleaseTaken = unsafe extern "C" fn(u64);
+
 /// The value that `w` is the word of.
 pub(super) unsafe fn value<L: Lang>(w: u64) -> L::Value {
     let mut v = std::mem::MaybeUninit::<L::Value>::uninit();

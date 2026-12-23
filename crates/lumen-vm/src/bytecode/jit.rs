@@ -122,21 +122,33 @@ const SLAB_MOST: usize = 4096;
 const WORDS_STACK: usize = 4 << 10;
 
 /// Something the process has not seen yet: once on, a switch stays on.
-#[derive(Debug, Default)]
-pub struct Switch(std::sync::atomic::AtomicBool);
+pub struct Switch(crate::heap::Signal);
 
 impl Switch {
     pub const fn new() -> Switch {
-        Switch(std::sync::atomic::AtomicBool::new(false))
+        Switch(crate::heap::Signal::new())
     }
 
     pub fn turn_on(&self) {
-        self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+        self.0.end();
     }
 
-    /// The byte that is nonzero while it is on.
-    pub(super) fn byte(&'static self) -> *const u8 {
-        self.0.as_ptr().cast()
+    /// What reads 1 for as long as it is off, and ends the flags it [carries](crate::heap::Signal::carry) when it
+    /// is turned on.
+    pub(super) fn off(&'static self) -> &'static crate::heap::Signal {
+        &self.0
+    }
+}
+
+impl Default for Switch {
+    fn default() -> Switch {
+        Switch::new()
+    }
+}
+
+impl std::fmt::Debug for Switch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Switch").field(&!self.0.holds()).finish()
     }
 }
 
@@ -1020,11 +1032,16 @@ impl Steady {
 
 /// Guard that what the flag at `at` ([`crate::heap::GcBox::watch`]) belongs to has not changed.
 pub fn steady_guard(fb: &mut lumen_codegen::FunctionBuilder<'_>, at: lumen_codegen::Value, miss: lumen_codegen::Block) {
+    let same = steady_holds(fb, at);
+    fb.guard(same, miss);
+}
+
+/// Whether what the flag at `at` belongs to has not changed.
+fn steady_holds(fb: &mut lumen_codegen::FunctionBuilder<'_>, at: lumen_codegen::Value) -> lumen_codegen::Value {
     let flags = lumen_codegen::MemFlags::new(STEADY_CLASS).notrap();
     let on = fb.load_with(lumen_codegen::MemKind::I32, at, 0, flags);
     let one = fb.iconst(lumen_codegen::Type::I32, 1);
-    let same = fb.icmp(lumen_codegen::IntCC::Eq, on, one);
-    fb.guard(same, miss);
+    fb.icmp(lumen_codegen::IntCC::Eq, on, one)
 }
 
 /// The pointer of a closure to its captured values. Neither it nor they change while the closure
@@ -2101,6 +2118,16 @@ impl ExtWords {
     pub(super) fn reads(&self) -> &[u8] {
         &self.from[..1 + self.call.args as usize]
     }
+}
+
+/// An extension instruction that has the value of register `by` make an object with the `count` arguments
+/// behind it ([`Lang::word_make`]). The object takes its place, and nil theirs.
+#[derive(Clone, Copy)]
+pub struct ExtMaker {
+    pub by: u8,
+    pub count: u8,
+    /// Where it goes on once the object is made.
+    pub next: usize,
 }
 
 /// What a [`WordFn`] gives.
@@ -3268,17 +3295,29 @@ impl ProtoJit {
     }
 
     /// Record what the extension instruction whose last word is at `last` made its object by: `by`,
-    /// or nothing when an earlier object was by another function, `key` being its address.
-    pub fn note_maker(&self, last: usize, key: usize, by: impl FnOnce() -> Option<Pin>) {
+    /// or nothing when an earlier object was by another function, `key` being its address. Whether it is
+    /// the first.
+    pub fn note_maker(&self, last: usize, key: usize, by: impl FnOnce() -> Option<Pin>) -> bool {
         let table = self.callees.get_or_init(|| vec![Cell::new(0); self.words as usize].into());
-        let Some(c) = table.get(last) else { return };
+        let Some(c) = table.get(last) else { return false };
         let key = callee_key(key);
         if c.get() == key {
-            return;
+            return false;
         }
         let by = if c.get() == 0 { by() } else { None };
-        self.note_key(c, if by.is_some() { key } else { CALLEE_MANY });
+        let first = by.is_some();
+        self.note_key(c, if first { key } else { CALLEE_MANY });
         self.makers.borrow_mut().extend(by.map(|by| (last as u32, by)));
+        first
+    }
+
+    /// Record that the first maker of the instruction whose last word is at `last` is `f`
+    /// ([`Lang::word_make`]).
+    pub fn note_native_maker<L: Lang>(&self, last: usize, lang: &L, f: &L::Value) {
+        let Some(make) = lang.word_make(f) else { return };
+        let pin = caches::pin::<L>(vec![f.clone()]);
+        self.natives.borrow_mut().push(NativeSite { last: last as u32, what: NativeUse::Word(make), word: words_of(f), by: None, pin });
+        self.note();
     }
 
     /// The native that the first call of the instruction whose last word is at `last` ran.

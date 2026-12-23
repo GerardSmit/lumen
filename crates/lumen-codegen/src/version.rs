@@ -2235,12 +2235,18 @@ fn apply(
 /// a use of it: block parameters where the original value and its copy (`vmap`) meet. ValueList
 /// from `n_old` on are the copies'.
 pub(crate) fn repair(func: &mut Function, cfg: &Cfg, region: &[Block], vmap: &FastMap<Value, Value>, n_old: usize) {
+    repair_where(func, cfg, region, vmap, n_old, false);
+}
+
+/// [`repair`] where the copy, too, may be entered anywhere (`amid`), also from what the region leads to.
+pub(crate) fn repair_where(func: &mut Function, cfg: &Cfg, region: &[Block], vmap: &FastMap<Value, Value>, n_old: usize, amid: bool) {
     let n = func.blocks.len();
     let inst_block = inst_blocks(func);
     let mut in_loop = vec![false; n];
     for &b in region {
         in_loop[b.index()] = true;
     }
+    let origin: FastMap<Value, Value> = if amid { vmap.iter().map(|(&v, &twin)| (twin, v)).collect() } else { FastMap::default() };
     // Uses no longer dominated by their definition: the value and the block, by value.
     let mut broken: Vec<(Value, Block)> = Vec::new();
     for &b in &func.layout {
@@ -2249,6 +2255,18 @@ pub(crate) fn repair(func: &mut Function, cfg: &Cfg, region: &[Block], vmap: &Fa
         }
         for &i in &func.blocks[b.index()].insts {
             func.inst(i).for_each_arg(|a| {
+                if amid {
+                    // One dominates a use alone unless it dominates the other, which may come after it then.
+                    let v = origin.get(&a).copied().unwrap_or(a);
+                    let Some(&twin) = vmap.get(&v) else { return };
+                    let other = if v == a { twin } else { v };
+                    let (d, o) = (def_block(func, &inst_block, a), def_block(func, &inst_block, other));
+                    let sure = |d: Block| d == b || cfg.dominates(d, b) && !o.is_some_and(|o| cfg.is_reachable(o) && cfg.dominates(d, o));
+                    if !d.is_some_and(sure) && broken.last() != Some(&(v, b)) {
+                        broken.push((v, b));
+                    }
+                    return;
+                }
                 if a.index() >= n_old {
                     return;
                 }
@@ -2338,7 +2356,12 @@ pub(crate) fn repair(func: &mut Function, cfg: &Cfg, region: &[Block], vmap: &Fa
         }
     }
     instead.sort_by_key(|u| u.0 .0);
-    let mut now: Vec<Value> = (0..n_old as u32).map(Value).collect();
+    let mut now: Vec<Value> = (0..if amid { func.values.len() } else { n_old } as u32).map(Value).collect();
+    // (A copy that its block makes itself is what is used there.)
+    let twin = |b: Block, v: Value| vmap.get(&v).copied().filter(|&t| amid && def_block(func, &inst_block, t) != Some(b));
+    let own = |b: Block, v: Value| amid && def_block(func, &inst_block, v) == Some(b);
+    let instead: Vec<(Block, Value, Value)> =
+        instead.into_iter().flat_map(|(b, v, r)| [(!own(b, v)).then_some((b, v, r)), twin(b, v).map(|t| (b, t, r))]).flatten().collect();
     for all in instead.chunk_by(|a, b| a.0 == b.0) {
         for &(_, v, r) in all {
             now[v.index()] = r;

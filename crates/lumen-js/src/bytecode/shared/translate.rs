@@ -72,6 +72,8 @@ pub struct Data {
     /// [`FN_STRICT`] | [`FN_ARROW`] | [`FN_PLAIN`]; 0: not yet).
     pub(crate) fn_flags: Flags,
     pub(super) this: bool,
+    /// One more than [`receiver_fields`], 0 until something asks.
+    fields: Flags,
     /// The parameters and slots of the chunk, and whether it reads `this`.
     pub(super) params: u32,
     pub(super) slots: u32,
@@ -211,6 +213,25 @@ pub(crate) struct Template {
     pub(crate) props: std::cell::OnceCell<crate::value::Props>,
 }
 
+/// How many different properties the code of `p` sets on its receiver: what an object is likely to get when
+/// `p` is its constructor.
+pub(crate) fn receiver_fields(p: &lumen_vm::bytecode::Proto<super::JsLang>) -> usize {
+    let data = &p.data;
+    if data.unwritten() || !data.this {
+        return 0;
+    }
+    if data.fields.get() == 0 {
+        let mut keys: Vec<usize> = Vec::new();
+        for (_, i) in p.insns() {
+            if i.op() == Some(lumen_vm::bytecode::Op::SetField) && i.b() == data.params as usize && !keys.contains(&i.k()) {
+                keys.push(i.k());
+            }
+        }
+        data.fields.set(keys.len().min(u8::MAX as usize - 1) as u8 + 1);
+    }
+    usize::from(data.fields.get() - 1)
+}
+
 impl Data {
     /// The data of a prototype that Lumen IR wrote. It has no JS ops. `calls` gives the site of the
     /// call at each pc, `marks` the arithmetic with update semantics by the pc after it, in order.
@@ -223,6 +244,7 @@ impl Data {
             params: ir.chunk.n_params as u32,
             slots: ir.chunk.n_slots as u32,
             this: ir.chunk.uses_this(),
+            fields: Flags(std::sync::atomic::AtomicU8::new(0)),
             ir: Some(ir),
         }
     }

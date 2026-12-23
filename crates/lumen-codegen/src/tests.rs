@@ -1487,7 +1487,7 @@ fn narrow_store_of_unbounded_value_is_not_forwarded() {
 }
 
 #[test]
-fn merge_blocks_do_not_inherit_known_memory() {
+fn merge_blocks_take_known_memory_from_each_way() {
     let mut f = Function::new(
         "merge",
         Signature::new(vec![Type::I64, Type::I32, Type::I64], vec![Type::I64]),
@@ -1517,7 +1517,7 @@ fn merge_blocks_do_not_inherit_known_memory() {
     b.finish();
     opt::optimize(&mut f);
     verify::verify(&f).unwrap();
-    assert_eq!(loads(&f), 1, "{f}");
+    assert_eq!(loads(&f), 0, "{f}");
     assert_eq!(run(&f, &mut env(), &[16, 1, 7]).unwrap(), vec![9]);
     assert_eq!(run(&f, &mut env(), &[16, 0, 7]).unwrap(), vec![7]);
 }
@@ -2214,7 +2214,7 @@ fn licm_keeps_loads_of_unknown_class() {
 }
 
 #[test]
-fn licm_keeps_address_adds_that_fold_into_loop_accesses() {
+fn licm_leaves_constants_of_addresses_to_loop_accesses() {
     let mut f = Function::new("licm_address", licm_sig());
     licm_loop(
         &mut f,
@@ -2227,13 +2227,7 @@ fn licm_keeps_address_adds_that_fold_into_loop_accesses() {
         },
     );
     let o = licm_optimized(&f, buffer);
-    let add_into_store = o.layout.iter().any(|&blk| {
-        o.blocks[blk.index()].insts.windows(2).any(|w| {
-            matches!(o.inst(w[0]), InstData::Binary { op: BinaryOp::Iadd, .. })
-                && matches!(o.inst(w[1]), InstData::Store { addr, .. } if *addr == o.results(w[0])[0])
-        })
-    });
-    assert!(add_into_store, "{o}");
+    assert_eq!(in_loops(&o, |i| matches!(i, InstData::Store { offset: 40, .. })), 1, "{o}");
 }
 
 #[test]

@@ -5,6 +5,7 @@
 
 use crate::bytecode::jit::frozen::{Frozen, Text};
 use crate::bytecode::jit::profile::Samples;
+use crate::bytecode::jit::words::{h_release_taken, own_words, HReleaseTaken};
 use lumen_codegen::ir::ArgWrite;
 use lumen_codegen::{AliasClass, AliasSet, BinaryOp, Block, CallEffects, ConvOp, FloatCC, IntCC, MemFlags, MemKind, Type, Value as V};
 
@@ -1227,19 +1228,16 @@ impl<L: Lang> Tr<'_, '_, L> {
             return;
         }
         if self.word_tag(&lay, old).is_some_and(|t| self.inline_handles_of(lay) >> t & 1 != 0) {
-            let rel = self.fb.create_block();
             let mask = self.i64c(lay.payload_mask as i64);
             let ptr = self.fb.binary(BinaryOp::Band, old, mask);
-            self.count_down(ptr, rel, join);
-            self.release_last(old, words, rel, join);
+            self.count_down((old, words), ptr, join);
             return;
         }
         if let Some((counted, ptr)) = self.counted_word(lay, old) {
-            let (count, rel) = (self.fb.create_block(), self.fb.create_block());
+            let count = self.fb.create_block();
             self.fb.brif(counted, count, &[], join, &[]);
             self.fb.switch_to_block(count);
-            self.count_down(ptr, rel, join);
-            self.release_last(old, words, rel, join);
+            self.count_down((old, words), ptr, join);
             return;
         }
         let rel = self.fb.create_block();
@@ -1289,38 +1287,34 @@ impl<L: Lang> Tr<'_, '_, L> {
         if let Some(hd) = handle_dec {
             // Every counted handle tag shares the decrement.
             self.fb.switch_to_block(hd);
-            self.count_down(ptr, rel, join);
+            self.count_down((old, words), ptr, join);
         }
-        self.release_last(old, words, rel, join);
+        self.release_with(words.release as usize, old, rel, join);
     }
 
-    /// Take one owner from the handle `ptr` and go to `join`; to `rel`, nothing done, for the last one.
-    fn count_down(&mut self, ptr: V, rel: Block, join: Block) {
+    /// Take one owner from the handle `ptr` of the word `old`, release what it holds after the last one, and
+    /// go to `join`.
+    fn count_down(&mut self, (old, words): (V, PackFns), ptr: V, join: Block) {
+        assert_eq!(words.layout, own_words::<L>().layout, "words of another encoding");
         let rc = self.spec.rc.expect("rc spec");
         let (mk, ty) = if rc.wide { (MemKind::I64, Type::I64) } else { (MemKind::I32, Type::I32) };
         let ptr = self.i64_to_ptr(ptr);
-        let n = self.fb.load_with(mk, ptr, rc.offset, lumen_codegen::MemFlags::new(super::RC_CLASS));
+        let n = self.fb.load_with(mk, ptr, rc.offset, MemFlags::new(RC_CLASS));
         let one = self.fb.iconst(ty, 1);
-        // Neither one nor, where such a count stays, the greatest there is.
-        let last = if rc.sticky {
-            let up = self.fb.binary(BinaryOp::Iadd, n, one);
-            let two = self.fb.iconst(ty, 2);
-            self.fb.icmp(IntCC::Ule, up, two)
-        } else {
-            self.fb.icmp(IntCC::Ule, n, one)
-        };
-        let dec = self.fb.create_block();
-        self.fb.brif(last, rel, &[], dec, &[]);
-        self.fb.switch_to_block(dec);
         let n1 = self.fb.binary(BinaryOp::Isub, n, one);
-        self.fb.store_with(mk, ptr, n1, rc.offset, lumen_codegen::MemFlags::new(super::RC_CLASS));
-        self.fb.jump(join, &[]);
+        self.fb.store_with(mk, ptr, n1, rc.offset, MemFlags::new(RC_CLASS));
+        // With the counts that have the sign, of which the greatest stays as it is.
+        let few = self.fb.icmp(IntCC::Sle, n, one);
+        let rel = self.fb.create_block();
+        self.fb.brif(few, rel, &[], join, &[]);
+        self.release_with(h_release_taken::<L> as HReleaseTaken as usize, old, rel, join);
     }
 
-    /// The code of `rel`: release the value of the word `old` out of line, then `join`.
-    fn release_last(&mut self, old: V, words: PackFns, rel: Block, join: Block) {
+    /// The code of `rel`: have `release` release the value of the word `old`, then go to `join`.
+    fn release_with(&mut self, release: usize, old: V, rel: Block, join: Block) {
         self.fb.switch_to_block(rel);
-        let f = self.helper(words.release as usize, &[Type::I64], None);
+        self.fb.mark_cold();
+        let f = self.helper(release, &[Type::I64], None);
         let effects = self.drops();
         self.fb.call_fn_with(f, &[old], effects);
         self.fb.jump(join, &[]);

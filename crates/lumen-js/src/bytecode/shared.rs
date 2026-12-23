@@ -482,7 +482,7 @@ pub(crate) fn run_main(i: &mut Interp, c: &Closure<JsLang>, env: &Env, this: Val
 }
 
 pub(crate) use lang::strict_equals;
-pub(crate) use translate::{ext as extension, Data, IrFunction, Literal, Mark, Mould, OwnKey, Pattern, Spelled, Template, FN_ARROW, FN_DERIVED, FN_PLAIN, FN_PRIMED, FN_STRICT, FN_SUSPENDS};
+pub(crate) use translate::{ext as extension, receiver_fields, Data, IrFunction, Literal, Mark, Mould, OwnKey, Pattern, Spelled, Template, FN_ARROW, FN_DERIVED, FN_PLAIN, FN_PRIMED, FN_STRICT, FN_SUSPENDS};
 
 impl State {
     /// The environment of the innermost frame.

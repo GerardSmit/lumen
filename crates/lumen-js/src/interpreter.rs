@@ -8238,12 +8238,25 @@ impl Interp {
     }
 
     /// Slack tracking: the small final named-map size this constructor's instances reached
-    /// (stored on the constructor's own map, see `Props::construct_capacity_hint`).
+    /// (stored on the constructor's own map, see `Props::construct_capacity_hint`). Before there is one,
+    /// what its code says, so that the first instance has its properties where later ones have them.
     #[inline]
     pub(crate) fn learned_construct_capacity(&self, constructor: &Gc) -> usize {
-        constructor
-            .try_borrow()
-            .map_or(0, |c| c.props.construct_capacity_hint())
+        let Ok(c) = constructor.try_borrow() else { return 0 };
+        match c.props.construct_capacity_hint() {
+            0 => Self::written_construct_capacity(&c),
+            learned => learned,
+        }
+    }
+
+    #[cold]
+    fn written_construct_capacity(constructor: &Object) -> usize {
+        #[cfg(feature = "compiler")]
+        if let Callable::User(u) = &constructor.call {
+            return u.body.as_ref().map_or(0, |b| crate::bytecode::shared::receiver_fields(&b.proto));
+        }
+        let _ = constructor;
+        0
     }
 
     #[inline]

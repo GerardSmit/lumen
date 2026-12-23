@@ -453,6 +453,20 @@ impl Lang for JsLang {
     }
 
     #[cfg(feature = "jit")]
+    fn jit_ext_maker(insn: &Insn) -> Option<lumen_vm::bytecode::jit::ExtMaker> {
+        let make = || lumen_vm::bytecode::jit::ExtMaker { by: insn.a() as u8, count: insn.b() as u8, next: insn.aux2 as usize };
+        (insn.opcode() == ext::NEW_PREP && insn.a() + insn.b() < 256).then(make)
+    }
+
+    #[cfg(feature = "jit")]
+    fn word_make(&self, f: &Value) -> Option<lumen_vm::bytecode::jit::WordFn> {
+        let Value::Obj(o) = f else { return None };
+        let b = o.try_borrow().ok()?;
+        let crate::value::Callable::Native(f) = &b.call else { return None };
+        crate::builtins::quick::make_fn(*f)
+    }
+
+    #[cfg(feature = "jit")]
     fn jit_ext(insn: &Insn) -> ExtJit {
         let (a, b, c) = (insn.a() as u8, insn.b() as u8, insn.c() as u8);
         match insn.opcode() {
@@ -1650,7 +1664,10 @@ impl Lang for JsLang {
     fn jit_elem_grows(&self, v: &Value, key: &Value) -> bool {
         let (Value::Obj(o), Value::Num(n)) = (v, key) else { return false };
         o.try_borrow().is_ok_and(|b| {
-            matches!(b.exotic, crate::value::Exotic::Array) && matches!(b.props.length_property().map(|p| p.value()), Some(Value::Num(len)) if len == *n)
+            let is = |len: f64| len == *n;
+            matches!(b.exotic, crate::value::Exotic::Array)
+                && (b.props.packed_elements().is_some_and(|all| is(all.len() as f64))
+                    || matches!(b.props.length_property().map(|p| p.value()), Some(Value::Num(len)) if is(len)))
         })
     }
 

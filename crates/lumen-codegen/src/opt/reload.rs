@@ -2,9 +2,11 @@
 //!
 //! Every write gives the memory of the classes it may touch a new version, and so does a join (or
 //! a loop entry) whose ways in differ. Two loads of one address and version read the same. Unlike
-//! `forward_loads` this does not look at the address of a write, only at its class.
+//! `forward_loads` this does not look at the address of a write, only at its class. An address that is
+//! computed from what one of these loads reads is the same as one computed from the value it left, so that
+//! all of a chain of fields goes at once.
 
-use super::{memory, store_forwards};
+use super::{const_of, memory, store_forwards};
 use crate::cfg::Cfg;
 use crate::ir::*;
 use lumen_common::fasthash::FastMap;
@@ -101,6 +103,29 @@ fn versions(func: &Function, cfg: &Cfg, writes: &[u32]) -> Option<Vec<Versions>>
 
 type Key = (Value, i64, MemKind, u8, u32);
 
+/// How deep the computation of an address is looked into.
+const DEPTH: u32 = 4;
+
+/// Addresses by how they are computed: two are the same once the pass finds that what they are computed
+/// from is.
+#[derive(Default)]
+struct Computed(FastMap<(BinaryOp, Value, Result<u64, Value>), Value>);
+
+impl Computed {
+    /// The first of the values that are computed like `v`. It need not be known where `v` is.
+    fn first(&mut self, f: &Function, v: Value, depth: u32) -> Value {
+        let v = f.resolve(v);
+        let ValueDef::Result(i, 0) = f.values[v.index()].def else { return v };
+        let InstData::Binary { op, args: [a, b] } = *f.inst(i) else { return v };
+        if depth == 0 || !f.value_type(v).is_int() {
+            return v;
+        }
+        let a = self.first(f, a, depth - 1);
+        let b = const_of(f, b).ok_or_else(|| self.first(f, b, depth - 1));
+        *self.0.entry((op, a, b)).or_insert(v)
+    }
+}
+
 pub(super) fn reload(func: &mut Function, cfg_slot: &mut Option<Cfg>) -> bool {
     if !func.layout.iter().any(|b| func.blocks[b.index()].insts.iter().any(|&i| matches!(func.inst(i), InstData::Load { .. }))) {
         return false;
@@ -118,6 +143,7 @@ pub(super) fn reload(func: &mut Function, cfg_slot: &mut Option<Cfg>) -> bool {
     // Versions within a block, which no other block sees.
     let mut fresh = left(func.blocks.len(), CLASSES);
     let mut known: FastMap<Key, Value> = FastMap::default();
+    let mut computed = Computed::default();
     let mut log: Vec<Key> = Vec::new();
     let mut removed: Vec<Inst> = Vec::new();
     let mut changed = false;
@@ -168,6 +194,7 @@ pub(super) fn reload(func: &mut Function, cfg_slot: &mut Option<Cfg>) -> bool {
             };
             let flags = func.mem_flags(inst);
             let (addr, offset) = memory::address(func, addr, offset, func.cell(flags.class));
+            let addr = computed.first(func, addr, DEPTH);
             let class = flags.class.clamped().0;
             let key = if flags.readonly { (addr, offset, kind, u8::MAX, 0) } else { (addr, offset, kind, class, now[class as usize]) };
             if let InstData::Store { value, .. } = *func.inst(inst) {
@@ -185,7 +212,7 @@ pub(super) fn reload(func: &mut Function, cfg_slot: &mut Option<Cfg>) -> bool {
                 changed = true;
             } else {
                 let wide = memory::WIDE.iter().find_map(|&k| known.get(&(key.0, key.1, k, key.3, key.4)).map(|&v| (k, v)));
-                if let Some(v) = wide.and_then(|(held, value)| memory::narrowed(func, inst, kind, held, value)) {
+                if let Some(v) = wide.and_then(|(held, value)| memory::narrowed(func, inst, kind, (held, value), 0)) {
                     if v != result {
                         func.replace_uses(result, v);
                         removed.push(inst);

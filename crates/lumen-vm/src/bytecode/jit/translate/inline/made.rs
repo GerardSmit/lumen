@@ -1,5 +1,6 @@
 //! Calls of a stretch that need no function object: natives that work on words, and closures of
 //! the stretch that are run in place, called or walked over a list, without being made.
+use super::steps::MOST_KEPT;
 use super::stretch::{MadeFn, Out};
 use super::*;
 use crate::bytecode::insn::{a_of, b_of};
@@ -81,6 +82,39 @@ struct After {
     borrows: bool,
     /// The value stored is not read again.
     last: bool,
+}
+
+/// Where code goes on that something is kept for.
+#[derive(Clone, Copy)]
+pub(super) enum On {
+    /// In the functions that the body runs for: it returned.
+    Out,
+    /// Here, or in the interpreter with the frames of all of them.
+    Here,
+    /// At this instruction, before which only this register changes, and there no frame is made of a
+    /// function that is about to return.
+    Past(usize, Option<usize>),
+}
+
+/// Instructions before a return that [`returns`] looks at.
+const MOVED: usize = 4;
+
+/// Whether the code from the instruction at `pc` of `q` on does no more than to return: nil, or what one of
+/// the registers `has` got before.
+pub(super) fn returns<L: Lang>(q: &Frozen<L>, mut pc: usize, has: impl Fn(usize) -> bool) -> bool {
+    let mut moved = analyze::RegSet::default();
+    for _ in 0..MOVED {
+        let Some(i) = q.insn(pc) else { return false };
+        let known = |r: usize| moved.contains(r) || has(r);
+        match i.op() {
+            Some(Op::Return) => return i.b() == 1 || i.b() == 2 && known(i.a()),
+            Some(Op::Move) if known(i.b()) => moved.insert(i.a()),
+            Some(Op::LoadNil) => moved.range(i.a(), i.a() + i.b() + 1),
+            _ => return false,
+        }
+        pc += i.len as usize;
+    }
+    false
 }
 
 /// Add what the registers `live` of `env` hold to `to`.
@@ -320,7 +354,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         }
         // What was read of variables is what they held then.
         let live = self.live_at(body, next);
-        self.leave_places(body, s, live, &[v])?;
+        self.leave_places(body, s, live, On::Here, &[v])?;
         let mut reads = std::mem::take(&mut s.reads);
         reads.retain(|r| [r.obj, r.value].iter().all(|&v| !matches!(s.now(v), Some(Iv::Mem(..)) | None)));
         s.reads = reads;
@@ -555,7 +589,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     /// Whether the code may keep one more value that lost its place until nothing it reads can need that:
     /// when a value goes tells nobody anything where that runs no code of the language.
     fn goes_late(&mut self, s: &State) -> bool {
-        let most = if self.on_words.entered { super::steps::MOST_KEPT } else { MOST_TAKEN };
+        // What it had before a loop stays with it.
+        let most = if self.on_words.entered { MOST_KEPT } else { MOST_KEPT.min(self.stretch.floor + MOST_TAKEN) };
         self.stretch.on && self.spec.rc.is_some_and(|rc| rc.quiet) && s.owed.len() < most && self.takes()
     }
 
@@ -635,7 +670,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             return None;
         }
         let live = self.live_at(body, next);
-        self.ready_for_any(body, s, live, operands, true)?;
+        self.ready_for_any(body, s, live, On::Here, operands, true)?;
         s.forget_lent();
         self.point(body, s, at)?;
         let bail = self.bail(body, s);
@@ -647,9 +682,10 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     fn after(&mut self, body: &Body<'_, L>, s: &State, at: usize, v: Iv) -> After {
         let live = self.live_at(body, at);
         let one_of = |x: Iv, all: &[Iv]| s.now(x).is_none_or(|x| all.iter().any(|v| v.same(x)));
-        let places = self.places(body, s, &live, true, &[]);
+        let on = On::Past(at, None);
+        let places = self.places(body, s, &live, on, &[]);
         let last = s.now(v).is_some_and(|v| !places.iter().any(|&x| one_of(x, &[v])));
-        let (Some(all), Some(made)) = (self.read_later(body, s, live, &[]), self.unmade_in(s, v)) else {
+        let (Some(all), Some(made)) = (self.read_later(body, s, live, on, &[]), self.unmade_in(s, v)) else {
             return After { borrows: true, last };
         };
         // What is made for the place is kept by that alone, and so is what is in it.
@@ -675,21 +711,56 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         Some(found)
     }
 
-    /// What `body` was given, if it `goes_on`, and what the functions it runs for were given and read
+    /// Whether the functions that run have nothing to do past the instruction at `pc` of `body` than to return,
+    /// `body` with what register `a` has by then: nobody asks what it was given any more.
+    fn only_returns(body: &Body<'_, L>, pc: usize, a: Option<usize>, handlers: &[Handler]) -> bool {
+        let returns = returns(body.q, pc, |r| a == Some(r));
+        returns && !body.itself() && body.site.is_some() && !handlers.iter().any(|h| h.depth == body.depth)
+    }
+
+    /// Where an exception of the call at `at` of `body`, behind which `next` is and which `a` gets the result
+    /// of, goes to: the first call around it in a body with more to do. None: to that one.
+    pub(super) fn thrown_to<'b>(body: &'b Body<'b, L>, (next, a): (usize, Option<usize>), handlers: &[Handler]) -> Option<&'b Site<'b, L>> {
+        let (mut b, mut next, mut a, mut to) = (body, next, a, None);
+        while let Some(site) = b.site.as_ref().filter(|_| Self::only_returns(b, next, a, handlers)) {
+            (b, next, a, to) = (site.up, site.pc + site.len, Some(site.a), Some(site));
+        }
+        to
+    }
+
+    /// Where the ways of `body` that meet before the instruction at `at`, or as those that return, go on.
+    pub(super) fn on_from(body: &Body<'_, L>, at: Option<usize>) -> On {
+        let Some(at) = at else { return On::Out };
+        let Some(i) = body.q.insn(at) else { return On::Here };
+        match i.op() {
+            Some(Op::Return) => On::Past(at, (i.b() == 2).then(|| i.a())),
+            Some(Op::Move) => On::Past(at, Some(i.b())),
+            Some(Op::LoadNil) => On::Past(at, None),
+            _ => On::Here,
+        }
+    }
+
+    /// What `body` was given, where it goes `on`, and what the functions it runs for were given and read
     /// later: the places that instructions do not change.
-    pub(super) fn given_places(&mut self, body: &Body<'_, L>, goes_on: bool) -> Vec<Iv> {
-        let (mut all, mut b, mut runs) = (Vec::new(), body, goes_on);
+    pub(super) fn given_places(&mut self, body: &Body<'_, L>, on: On, handlers: &[Handler]) -> Vec<Iv> {
+        let (mut all, mut b) = (Vec::new(), body);
+        // The frames around one that goes on are made with it.
+        let mut runs = match on {
+            On::Out => false,
+            On::Here => true,
+            On::Past(next, a) => !Self::only_returns(body, next, a, handlers),
+        };
         loop {
             if runs {
                 all.extend(b.recv.iter().chain(&b.args).chain(&b.func));
                 all.extend(b.made.iter().flat_map(|&f| &self.stretch.fns[f].upvals));
             }
-            runs = true;
             let Some(site) = &b.site else { return all };
             if site.fills.is_some() {
                 all.extend(b.recv.iter().chain(&site.fills));
             }
             b = site.up;
+            runs |= !Self::only_returns(b, site.pc + site.len, Some(site.a), handlers);
             let mut live = self.live_at(b, site.pc + site.len);
             live.remove(site.a);
             held(&site.env, &live, &mut all);
@@ -697,12 +768,12 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     }
 
     /// What the places hold that are read later: the registers `live` of `body`, what it was given if it
-    /// goes on, the same of the functions it runs for, `more`, and what the unmade things among all those
+    /// goes `on`, the same of the functions it runs for, `more`, and what the unmade things among all those
     /// are made of. Each place gives one, as it names it.
-    pub(super) fn places(&mut self, body: &Body<'_, L>, s: &State, live: &analyze::RegSet, goes_on: bool, more: &[Iv]) -> Vec<Iv> {
+    pub(super) fn places(&mut self, body: &Body<'_, L>, s: &State, live: &analyze::RegSet, on: On, more: &[Iv]) -> Vec<Iv> {
         let mut all = more.to_vec();
         held(&s.env, live, &mut all);
-        all.extend(self.given_places(body, goes_on));
+        all.extend(self.given_places(body, on, &s.handlers));
         let mut seen: Vec<Iv> = Vec::new();
         let mut k = 0;
         while let Some(&v) = all.get(k) {
@@ -728,9 +799,9 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
 
     /// The values that are read later in the registers `live` of `body` or by the functions it runs for,
     /// and `more`. For one that was not made that is what it is of; `None` when one is not known.
-    pub(super) fn read_later(&mut self, body: &Body<'_, L>, s: &State, live: analyze::RegSet, more: &[Iv]) -> Option<Vec<Iv>> {
+    pub(super) fn read_later(&mut self, body: &Body<'_, L>, s: &State, live: analyze::RegSet, on: On, more: &[Iv]) -> Option<Vec<Iv>> {
         let mut found: Vec<Iv> = Vec::new();
-        for v in self.places(body, s, &live, true, more) {
+        for v in self.places(body, s, &live, on, more) {
             let v = s.now(v)?;
             if matches!(v, Iv::Cell(c) if !matches!(s.cells.get(c), Some(Slot::Val(_)))) {
                 return None;
@@ -777,13 +848,14 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     }
 
     /// The handle that `place` gives for something new, or that `make` does for one that `place` left, with
-    /// nothing done, to the block it was given.
-    fn placed_or(&mut self, place: impl FnOnce(&mut Self, *const u8, Block) -> Option<V>, make: impl FnOnce(&mut Self) -> V) -> V {
+    /// nothing done, to the block it was given. With it whether `place` may do that.
+    fn placed_or(&mut self, place: impl FnOnce(&mut Self, *const u8, Block) -> Option<V>, make: impl FnOnce(&mut Self) -> V) -> (V, bool) {
         let made = self.fb.create_block();
         let handle = self.fb.append_block_param(made, Type::I64);
         if let Some(host) = self.host.filter(|_| !self.aot) {
             let miss = self.fb.create_block();
             match place(self, std::ptr::from_ref(host).cast(), miss) {
+                Some(at) if !self.fb.is_reached(miss) => return (at, false),
                 Some(at) => {
                     self.fb.jump(made, &[at]);
                     self.fb.switch_to_block(miss);
@@ -798,7 +870,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let called = make(self);
         self.fb.jump(made, &[called]);
         self.fb.switch_to_block(made);
-        handle
+        (handle, true)
     }
 
     /// The word of the new value with the tag `tag` that [`Tr::placed_or`] gives; `make` gives its word.
@@ -807,7 +879,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     ) -> Option<V> {
         let &bits = words.layout.by_tag.get(tag as usize)?;
         let mask = self.i64c(words.layout.payload_mask as i64);
-        let handle = self.placed_or(place, |tr| {
+        let (handle, _) = self.placed_or(place, |tr| {
             let w = make(tr);
             tr.fb.binary(BinaryOp::Band, w, mask)
         });
@@ -967,8 +1039,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     /// The word of the object of the unmade record `r`, made of the words `lent`, with a reference of
     /// its own; to `bail`, if any, when the ordinary instruction has to run.
     fn make_kept(&mut self, s: &mut State, r: usize, words: PackFns, lent: &Lent, bail: Option<Block>) -> Option<V> {
-        let w = self.record_word(s, r, words, lent, bail.is_none())?;
-        if let Some(bail) = bail {
+        let (w, declines) = self.record_word(s, r, words, lent, bail.is_none())?;
+        if let Some(bail) = bail.filter(|_| declines) {
             // The high bits alone are no value: nothing was made.
             let mask = self.i64c(words.layout.payload_mask as i64);
             let handle = self.fb.binary(BinaryOp::Band, w, mask);
@@ -1008,9 +1080,9 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         Some(())
     }
 
-    /// The word of the object of the unmade record `r`, its reference with it; the tag alone when
-    /// the ordinary instruction has to run, which the maker of an `inner` one tells.
-    fn record_word(&mut self, s: &mut State, r: usize, words: PackFns, lent: &Lent, inner: bool) -> Option<V> {
+    /// The word of the object of the unmade record `r`, its reference with it, and whether that may be the tag
+    /// alone: the ordinary instruction has to run then, which the maker of an `inner` one tells.
+    fn record_word(&mut self, s: &mut State, r: usize, words: PackFns, lent: &Lent, inner: bool) -> Option<(V, bool)> {
         let (of, fields) = (self.stretch.records[r].of.clone(), self.stretch.records[r].fields.clone());
         let (mut given, mut moved) = (Vec::with_capacity(fields.len()), 0);
         let bare = |s: &State, v: Iv| matches!(s.now(v), Some(Iv::Num(_) | Iv::Nil | Iv::Bool(_)));
@@ -1019,7 +1091,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             given.push(match s.now(v)? {
                 Iv::Rec(r) => {
                     moved |= 1 << k;
-                    self.record_word(s, r, words, lent, true)?
+                    self.record_word(s, r, words, lent, true)?.0
                 }
                 // One that is no longer unmade is the object of an earlier field.
                 now => lent.word(now).or(now.word())?,
@@ -1037,7 +1109,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             }
             Some(at)
         };
-        let handle = self.placed_or(place, |tr| {
+        let (handle, declines) = self.placed_or(place, |tr| {
             let m = Rc::new(Making { of: of.clone(), words, fields: given.iter().map(|_| Cell::new(0)).collect(), moved, inner });
             let to = tr.ptrc(m.fields.as_ptr() as i64);
             for (k, &w) in given.iter().enumerate() {
@@ -1052,7 +1124,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let w = self.fb.binary(BinaryOp::Bor, handle, tag);
         self.fb.learn(w, self.stretch.records[r].tag().into());
         s.made.push((Iv::Rec(r), Some(Iv::Word(w, words))));
-        Some(w)
+        Some((w, declines))
     }
 
     /// Whether the word `w` holds a counted handle, and its bits for the handle; to `miss` for a value
@@ -1172,7 +1244,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         }
         // Texts that only the call needs.
         for (k, r, lent) in &texts {
-            given[*k] = self.record_word(s, *r, words, lent, false)?;
+            given[*k] = self.record_word(s, *r, words, lent, false)?.0;
             s.made.pop();
         }
         let inline = f.inline.filter(|_| !self.aot && texts.is_empty() && many.is_none()).zip(self.host);
@@ -1271,7 +1343,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             live.remove(dst);
         }
         let operands: Vec<Iv> = recv.into_iter().chain(args.iter().copied()).collect();
-        let mut given = self.ready_for_any(body, s, live, &operands, true)?;
+        let mut given = self.ready_for_any(body, s, live, On::Here, &operands, true)?;
         self.point(body, s, at)?;
         let bail = self.bail(body, s);
         body.bail.set(bail);

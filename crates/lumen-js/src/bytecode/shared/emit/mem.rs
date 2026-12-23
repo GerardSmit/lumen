@@ -111,6 +111,11 @@ pub(super) fn proof() -> MemFlags {
     MemFlags::new(PROOF)
 }
 
+/// What giving the elements of an array another place writes.
+pub(super) fn moved() -> lumen_codegen::ir::AliasSet {
+    lumen_codegen::ir::AliasSet::of(ELEM).union(lumen_codegen::ir::AliasSet::of(DENSE))
+}
+
 pub(super) fn dense() -> MemFlags {
     MemFlags::new(DENSE).stable()
 }

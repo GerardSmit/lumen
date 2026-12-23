@@ -737,7 +737,11 @@ fn expand_to_u64(func: &mut Function, block: Block, pos: usize, inst: Inst, x: V
 /// half is the result; NaN, the infinities and larger magnitudes take the reduction modulo 2^32
 /// in a cold block. Returns the saturating conversion there, which may need legalizing itself.
 fn expand_js_to_i32(func: &mut Function, block: Block, pos: usize, inst: Inst, x: Value, legal: Legal) -> Inst {
-    let (join, _) = split_at(func, block, pos, inst, Type::I32);
+    let join = new_block_after(func, block);
+    let tail = func.blocks[block.index()].insts.split_off(pos);
+    func.blocks[join.index()].insts = tail;
+    let all = func.append_block_param(join, Type::I64);
+    func.insts[inst.index()] = InstData::Convert { op: ConvOp::Wrap, to: Type::I32, arg: all };
     let fast = new_block_after(func, block);
     let slow = new_block_after(func, fast);
     func.blocks[slow.index()].cold = true;
@@ -754,8 +758,7 @@ fn expand_js_to_i32(func: &mut Function, block: Block, pos: usize, inst: Inst, x
         brif(func, block, small, fast, slow);
         append(func, fast, InstData::Convert { op: ConvOp::ToSint, to: Type::I64, arg: x }).unwrap()
     };
-    let low = append(func, fast, InstData::Convert { op: ConvOp::Wrap, to: Type::I32, arg: wide }).unwrap();
-    jump(func, fast, join, vec![low]);
+    jump(func, fast, join, vec![wide]);
 
     let t = append(func, slow, InstData::Unary { op: UnaryOp::Trunc, arg: x }).unwrap();
     let scale = append(func, slow, fconst(Type::F64, 4294967296.0)).unwrap();
@@ -765,7 +768,7 @@ fn expand_js_to_i32(func: &mut Function, block: Block, pos: usize, inst: Inst, x
     let reduced = append(func, slow, InstData::Binary { op: BinaryOp::Fsub, args: [t, m] }).unwrap();
     let conv = func.make_inst(InstData::Convert { op: ConvOp::ToUintSat, to: Type::I32, arg: reduced });
     func.blocks[slow.index()].insts.push(conv);
-    let r = func.results(conv)[0];
+    let r = append(func, slow, InstData::Convert { op: ConvOp::Uext, to: Type::I64, arg: func.results(conv)[0] }).unwrap();
     jump(func, slow, join, vec![r]);
     conv
 }

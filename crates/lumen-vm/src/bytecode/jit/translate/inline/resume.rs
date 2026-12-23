@@ -308,6 +308,11 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// Go on from the instruction at `at` of `body`, in state `s` before it, when a later guard
     /// fails. `None` when a register read later has no one value, or a frame cannot be made.
     pub(super) fn point(&mut self, body: &Body<'_, L>, s: &mut State, at: usize) -> Option<()> {
+        self.point_past(body, s, at, None)
+    }
+
+    /// [`Tr::point`], or for what the call `at` that is `past`, of what is `body`, threw.
+    pub(super) fn point_past(&mut self, body: &Body<'_, L>, s: &mut State, at: usize, past: Option<&Site<'_, L>>) -> Option<()> {
         if !body.resumes() {
             return None;
         }
@@ -315,9 +320,9 @@ impl<L: Lang> Tr<'_, '_, L> {
         let mut levels = Vec::new();
         let (mut b, mut env, mut pc, mut call) = (body, s.env.clone(), at, None::<CallAt>);
         loop {
-            let mut live = self.live_at(b, pc);
-            if let Some(c) = &call {
-                live.remove(c.a);
+            let mut live = self.live_at(b, past.filter(|_| levels.is_empty()).map_or(pc, |site| site.pc + site.len));
+            if let Some(a) = call.as_ref().map(|c| c.a).or(past.filter(|_| levels.is_empty()).map(|site| site.a)) {
+                live.remove(a);
             }
             let mut regs = Vec::new();
             for r in (0..env.len()).filter(|&r| live.contains(r)) {

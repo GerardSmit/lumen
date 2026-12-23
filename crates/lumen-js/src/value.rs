@@ -1502,6 +1502,15 @@ impl Object {
         )
     }
 
+    /// An array without elements that is `len` long, with room for the first of them.
+    #[cfg(feature = "jit")]
+    pub(crate) fn new_array_of_length(proto: Option<Gc>, len: u32) -> Gc {
+        const MOST_ROOM: usize = 1024;
+        let o = Self::new_array_with_room(proto, Vec::new(), (len as usize).min(MOST_ROOM));
+        o.borrow_mut().props.first_length(len);
+        o
+    }
+
     /// [`Object::new_array_from_vec`] with room for `room` elements in all.
     pub(crate) fn new_array_with_room(proto: Option<Gc>, values: Vec<Value>, room: usize) -> Gc {
         if values.len() <= heap::ARRAY_SLOTS_MAX && room <= heap::ARRAY_SLOTS_MAX {

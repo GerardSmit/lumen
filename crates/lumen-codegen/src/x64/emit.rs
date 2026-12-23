@@ -129,6 +129,9 @@ pub struct Emitter<'a> {
     held: [Option<u32>; 4],
     /// The block left through an earlier branch than its last.
     split: bool,
+    /// The comparison that the flags are of, and that at the end of each block.
+    flags: Option<Compared>,
+    ends: Vec<Option<Compared>>,
     /// The instruction and the block emitted.
     at: usize,
     block: usize,
@@ -146,15 +149,38 @@ fn is_reg(l: Loc) -> bool {
     matches!(l, Loc::Reg(_))
 }
 
+/// A comparison of what is in one place with what is in another or with a constant.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Compared {
+    /// The instruction and its width.
+    how: (u8, bool),
+    a: Loc,
+    b: Loc,
+    bits: u64,
+}
+
+/// Whether the code for `inst` leaves the flags as they are.
+fn keeps_flags(inst: &MInst) -> bool {
+    use MInst::*;
+    match inst {
+        Setcc { cc, .. } => !matches!(cc, CC::FEq | CC::FNe),
+        MovImm { imm, .. } => *imm != 0,
+        Jmp { args, .. } => args.is_empty(),
+        Mov { .. } | MovX { .. } | Load { .. } | Store { .. } | StoreImm { .. } | Lea { .. } | Cmov { .. } | XmmMov { .. } | XmmAlu { .. } | XmmAluConst { .. } | XmmAluMem { .. }
+        | CvtIntToFloat { .. } | GprToXmm { .. } | XmmToGpr { .. } | Jcc { .. } | JccTo { .. } => true,
+        _ => false,
+    }
+}
+
 /// Whether the code for `inst` writes no other scratch register than those its operands are given,
 /// and reads its operands before it writes any.
 fn keeps_scratch(inst: &MInst) -> bool {
     use MInst::*;
     match inst {
         Setcc { cc, .. } | Cmov { cc, .. } => !matches!(cc, CC::FEq | CC::FNe),
-        Mov { .. } | MovImm { .. } | Alu { .. } | Cmp { .. } | CmpByte { .. } | CmpMem { .. } | Test { .. } | TestImm { .. } | TestMem { .. } | AluMem { .. } | Bt { .. } | Imul { .. } | Imul3 { .. } | Neg { .. }
+        Mov { .. } | MovImm { .. } | Alu { .. } | Cmp { .. } | CmpByte { .. } | CmpMem { .. } | Test { .. } | TestImm { .. } | TestMem { .. } | AluMem { .. } | AluToMem { .. } | Bt { .. } | Imul { .. } | Imul3 { .. } | Neg { .. }
         | Not { .. } | ShiftImm { .. } | ShiftX { .. } | MovX { .. } | Load { .. } | Store { .. } | StoreImm { .. } | Lea { .. } | XmmMov { .. }
-        | XmmConst { .. } | XmmAlu { .. } | XmmAluMem { .. } | Ucomis { .. } | UcomisMem { .. } | CvtIntToFloat { .. } | CvtMemToFloat { .. } | CvtFloatToInt { .. } | GprToXmm { .. }
+        | XmmConst { .. } | XmmAlu { .. } | XmmAluMem { .. } | Ucomis { .. } | UcomisMem { .. } | UcomisConst { .. } | CvtIntToFloat { .. } | CvtMemToFloat { .. } | CvtFloatToInt { .. } | GprToXmm { .. }
         | XmmToGpr { .. } | Jcc { .. } => true,
         _ => false,
     }
@@ -225,6 +251,8 @@ impl<'a> Emitter<'a> {
             gone: Vec::new(),
             held: [None; 4],
             split: false,
+            flags: None,
+            ends: vec![None; code.blocks.len()],
             at: 0,
             block: 0,
             stubs: Vec::new(),
@@ -253,8 +281,45 @@ impl<'a> Emitter<'a> {
     fn edit<K>(&mut self, moves: &[(K, Move)]) {
         if !moves.is_empty() {
             self.held = [None; 4];
+            self.flags = self.flags.filter(|c| moves.iter().all(|m| m.1.dst != c.a && m.1.dst != c.b));
             self.parallel(moves.iter().map(|m| m.1).collect());
         }
+    }
+
+    /// The comparison that `inst` is.
+    fn compared(&self, inst: &MInst) -> Option<Compared> {
+        let at = |v: &VReg| self.loc(*v);
+        let (how, a, b, bits) = match inst {
+            MInst::Cmp { size, a, b } => match b {
+                RegImm::Reg(b) => ((0, size.w()), at(a), at(b), 0),
+                RegImm::Imm(i) => ((1, size.w()), at(a), Loc::None, i64::from(*i) as u64),
+                RegImm::Wide(c) => ((1, size.w()), at(a), Loc::None, *c),
+            },
+            MInst::Test { size, a, b } => ((2, size.w()), at(a), at(b), 0),
+            MInst::TestImm { size, a, imm } => ((3, size.w()), at(a), Loc::None, *imm as u64),
+            MInst::CmpByte { a, imm } => ((4, false), at(a), Loc::None, (*imm).into()),
+            MInst::Ucomis { double, a, b } => ((5, *double), at(a), at(b), 0),
+            MInst::UcomisConst { double, a, bits } => ((6, *double), at(a), Loc::None, *bits),
+            _ => return None,
+        };
+        Some(Compared { how, a, b, bits })
+    }
+
+    /// What the flags are of behind `inst`.
+    fn flags_after(&self, inst: &MInst) -> Option<Compared> {
+        let c = self.flags.filter(|_| keeps_flags(inst))?;
+        let mut ops = Vec::new();
+        inst.operands(&mut ops);
+        let read = |l: Loc| l == c.a || l == c.b;
+        let stays = |o: &Operand| o.kind == OperandKind::Use || !read(self.loc(o.vreg));
+        (ops.iter().all(stays) && !self.alloc.edits.jump(self.at).iter().any(|m| read(m.1.dst))).then_some(c)
+    }
+
+    /// What the flags are of at the start of block `b`, which only `from` leads to.
+    fn flags_from(&self, from: usize, b: usize) -> Option<Compared> {
+        let c = self.ends[from]?;
+        let to = self.code.blocks[from].succs.iter().find(|&&s| self.fwd[s] == b)?;
+        self.alloc.edits.edge(from, *to).iter().all(|m| m.1.dst != c.a && m.1.dst != c.b).then_some(c)
     }
 
     /// Where a branch to block `to` that is not the only way there goes, and the block that is
@@ -607,6 +672,7 @@ impl<'a> Emitter<'a> {
             }
             self.split = false;
             last = Some(bi);
+            self.flags = from[bi].ok().and_then(|from| self.flags_from(from, bi));
             let b = &self.code.blocks[bi];
             self.block = bi;
             self.edit(self.alloc.edits.start(bi));
@@ -619,11 +685,16 @@ impl<'a> Emitter<'a> {
                     Ok(k) => &alloc.call_saves[k].1[..],
                     Err(_) => &[],
                 };
-                self.save_regs(saves, true);
-                self.inst(inst)?;
-                self.save_regs(saves, false);
+                let compared = self.compared(inst);
+                if compared.is_none() || compared != self.flags {
+                    self.save_regs(saves, true);
+                    self.inst(inst)?;
+                    self.save_regs(saves, false);
+                    self.flags = compared.or_else(|| self.flags_after(inst));
+                }
                 self.edit(alloc.edits.after(i));
             }
+            self.ends[bi] = self.flags.filter(|_| !self.split);
         }
         self.edge_moves(true);
         for (there, back, to, bits) in std::mem::take(&mut self.nans) {
@@ -999,6 +1070,10 @@ impl<'a> Emitter<'a> {
                 let m = self.amode(addr);
                 match b {
                     RegImm::Imm(i) if *bytes == 1 => self.a.byte_imm(0x80, 7, m, *i as u8),
+                    RegImm::Imm(i) if *bytes == 2 => {
+                        self.a.op(0x66, false, &[0x83], 7, m, false, 1);
+                        self.a.byte(*i as u8);
+                    }
                     RegImm::Imm(i) => self.a.alu_imm(*bytes == 8, 7, m, *i),
                     RegImm::Reg(s) => {
                         let r = self.r(*s);
@@ -1014,6 +1089,17 @@ impl<'a> Emitter<'a> {
             MInst::TestMem { bytes, addr, imm } => {
                 let m = self.amode(addr);
                 self.a.test_imm(*bytes, m, *imm);
+            }
+            MInst::AluToMem { op, size, addr, src } => {
+                let m = self.amode(addr);
+                match src {
+                    RegImm::Imm(i) => self.a.alu_imm(size.w(), op.digit(), m, *i),
+                    RegImm::Reg(s) => {
+                        let r = self.r(*s);
+                        self.a.op(0, size.w(), &[op.digit() << 3 | 1], r, m, false, 0);
+                    }
+                    RegImm::Wide(_) => return Err("x64: memory changed by a wide constant".into()),
+                }
             }
             MInst::AluMem { op, size, dst, addr } => {
                 let d = self.r(*dst);
@@ -1364,6 +1450,11 @@ impl<'a> Emitter<'a> {
                 let ra = self.r(*a);
                 let rm = self.rm(*b);
                 self.ucomis(*double, ra, rm);
+            }
+            MInst::UcomisConst { double, a, bits } => {
+                let ra = self.r(*a);
+                let l = self.constant(*bits, 0);
+                self.ucomis(*double, ra, RM::Rip(l));
             }
             MInst::UcomisMem { double, a, addr } => {
                 let ra = self.r(*a);

@@ -76,10 +76,10 @@ pub(crate) fn disjoint(ty: Type, store: i64, bytes: u32, cell: i64, load: i64, w
         && (start.wrapping_sub(load) as u64 & mask) >= width as u64
 }
 
-/// The value `load`, a load of `kind`, has where a store or load of `held`, which is wider or
-/// another type of the same size, left `value` at its address: a value there is, or what `load`
-/// becomes.
-pub(super) fn narrowed(f: &mut Function, load: Inst, kind: MemKind, held: MemKind, value: Value) -> Option<Value> {
+/// The value `load`, a load of `kind`, has where a store or load of the kind `held`, which is wider or
+/// another type of the same size, left `value`, `past` bytes before its address: a value there is, or
+/// what `load` becomes. Behind the first byte only a constant is seen through.
+pub(super) fn narrowed(f: &mut Function, load: Inst, kind: MemKind, (held, value): (MemKind, Value), past: u32) -> Option<Value> {
     if matches!((kind, held), (MemKind::I64, MemKind::F64) | (MemKind::F64, MemKind::I64)) {
         let value = f.resolve(value);
         f.insts[load.index()] = match const_of(f, value) {
@@ -93,8 +93,11 @@ pub(super) fn narrowed(f: &mut Function, load: Inst, kind: MemKind, held: MemKin
     }
     let value = f.resolve(value);
     if let Some(bits) = const_of(f, value) {
-        f.insts[load.index()] = const_data(kind.ty(), through_memory(kind, bits));
+        f.insts[load.index()] = const_data(kind.ty(), through_memory(kind, bits >> (8 * past)));
         return Some(f.results(load)[0]);
+    }
+    if past != 0 {
+        return None;
     }
     let ValueDef::Result(i, 0) = f.values[value.index()].def else { return None };
     let InstData::Convert { op: ConvOp::Uext, arg, .. } = *f.inst(i) else { return None };
@@ -104,31 +107,114 @@ pub(super) fn narrowed(f: &mut Function, load: Inst, kind: MemKind, held: MemKin
     matches!(*f.inst(from), InstData::Load { kind: k, .. } if k == kind).then_some(arg)
 }
 
+/// Load what is only taken for a floating-point number as one, wherever that is not in rare code: that makes
+/// its bits of it.
+pub(super) fn load_numbers(f: &mut Function) -> bool {
+    f.resolve_aliases();
+    const NUMBER: u8 = 1;
+    const BITS: u8 = 2;
+    let mut taken = vec![0u8; f.values.len()];
+    for &b in &f.layout {
+        let data = &f.blocks[b.index()];
+        for &i in &data.insts {
+            match *f.inst(i) {
+                InstData::Convert { op: ConvOp::Bitcast, to: Type::F64, arg } => taken[arg.index()] |= NUMBER,
+                ref d if !data.cold => d.for_each_arg(|a| taken[a.index()] |= BITS),
+                _ => {}
+            }
+        }
+    }
+    let mut changed = false;
+    for at in 0..f.layout.len() {
+        let b = f.layout[at];
+        let mut k = 0;
+        while k < f.blocks[b.index()].insts.len() {
+            let i = f.blocks[b.index()].insts[k];
+            k += 1;
+            let InstData::Load { kind: MemKind::I64, addr, offset } = *f.inst(i) else { continue };
+            let bits = f.results(i)[0];
+            if f.blocks[b.index()].cold || taken[bits.index()] != NUMBER {
+                continue;
+            }
+            let load = f.make_inst(InstData::Load { kind: MemKind::F64, addr, offset });
+            f.copy_inst_meta(i, load);
+            let number = f.results(load)[0];
+            let back = f.make_inst(InstData::Convert { op: ConvOp::Bitcast, to: Type::I64, arg: number });
+            f.blocks[b.index()].insts[k - 1] = load;
+            f.blocks[b.index()].insts.insert(k, back);
+            f.replace_uses(bits, f.results(back)[0]);
+            k += 1;
+            changed = true;
+        }
+    }
+    if changed {
+        f.resolve_aliases();
+        // The bits of the number are the number.
+        for at in 0..f.layout.len() {
+            let b = f.layout[at];
+            for k in 0..f.blocks[b.index()].insts.len() {
+                let i = f.blocks[b.index()].insts[k];
+                let InstData::Convert { op: ConvOp::Bitcast, to: Type::F64, arg } = *f.inst(i) else { continue };
+                let ValueDef::Result(from, 0) = f.values[arg.index()].def else { continue };
+                if let InstData::Convert { op: ConvOp::Bitcast, to: Type::I64, arg: number } = *f.inst(from) {
+                    if f.value_type(number) == Type::F64 {
+                        f.replace_uses(f.results(i)[0], number);
+                    }
+                }
+            }
+        }
+        f.resolve_aliases();
+    }
+    changed
+}
+
 /// The kinds of access [`narrowed`] sees through.
 pub(super) const WIDE: [MemKind; 3] = [MemKind::I64, MemKind::I32, MemKind::F64];
 
+/// The most ways that [`join_value`] merges.
+pub(super) const WAYS: usize = 8;
+
 /// Merge an already available load on a small, acyclic join. Only called for
 /// reads before the first possible clobber in this block. Create a parameter
-/// on demand, so a join alone never adds register pressure.
+/// on demand, so a join alone never adds register pressure. A rare way that only goes there
+/// and does not have it reads it itself, like the block would have.
 pub(super) fn join_value(
     f: &mut Function,
     ends: &[std::rc::Rc<Vec<Known>>],
     preds: &[Block],
     block: Block,
+    inst: Inst,
     load: &Known,
 ) -> Option<Value> {
-    let mut args = [load.value; 4];
+    let mut args = [None; WAYS];
+    let mut usual = false;
     for (&p, arg) in preds.iter().zip(&mut args) {
         let fact = ends[p.index()]
             .iter()
-            .find(|e| e.addr == load.addr && e.offset == load.offset && e.kind == load.kind)?;
-        *arg = f.resolve(fact.value);
+            .find(|e| e.addr == load.addr && e.offset == load.offset && e.kind == load.kind);
+        *arg = fact.map(|e| f.resolve(e.value));
+        let cold = f.blocks[p.index()].cold;
+        usual |= arg.is_some() && !cold;
+        if arg.is_none() && !(cold && matches!(f.inst(f.terminator(p)?), InstData::Jump { .. })) {
+            return None;
+        }
     }
-    if args[..preds.len()].iter().all(|&v| v == args[0]) {
-        return Some(args[0]);
+    let args = &mut args[..preds.len()];
+    if args[0].is_some() && args.iter().all(|&v| v == args[0]) {
+        return args[0];
+    }
+    if args.contains(&None) {
+        let offset = i32::try_from(load.offset).ok().filter(|_| usual)?;
+        for (&p, arg) in preds.iter().zip(args.iter_mut()).filter(|(_, arg)| arg.is_none()) {
+            let i = f.make_inst(InstData::Load { kind: load.kind, addr: load.addr, offset });
+            f.copy_inst_meta(inst, i);
+            let at = f.blocks[p.index()].insts.len() - 1;
+            f.blocks[p.index()].insts.insert(at, i);
+            *arg = Some(f.results(i)[0]);
+        }
     }
     let param = f.append_block_param(block, load.kind.ty());
-    for (&p, arg) in preds.iter().zip(args) {
+    for (&p, arg) in preds.iter().zip(args.iter().flatten().copied()) {
         let t = f.terminator(p).unwrap();
         f.insts[t.index()].for_each_successor_mut(|edge| {
             if edge.block == block {

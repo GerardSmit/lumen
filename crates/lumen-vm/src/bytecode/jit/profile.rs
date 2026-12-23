@@ -291,6 +291,21 @@ pub(super) trait Samples {
         (sample >> 15 == 0 && run != 0 && run != RUN).then_some(run as u8)
     }
 
+    /// Whether the loop `body`, with the instructions `insns` from its first one on, is left after a few
+    /// iterations per entry: one of its exits is taken at least once for every eight times it stays. And how
+    /// many iterations the last entries had, if all had as many, else 0; `None` when neither is so. The counts
+    /// are four bits, halved together when staying saturates: a loop running long between exits shows two
+    /// exits over a saturated count until it next stays.
+    fn few_trips(&self, insns: impl Iterator<Item = (usize, Insn)>, body: std::ops::RangeInclusive<usize>) -> Option<(bool, u8)> {
+        insns.take_while(|(pc, _)| pc <= body.end()).find_map(|(pc, i)| {
+            let (fell, jumped) = self.branch_counts(pc, i);
+            let (stay, leave) = if leaves(pc, i, body.clone())? { (fell, jumped) } else { (jumped, fell) };
+            let steady = self.steady_run(pc, i);
+            let few = leave > 0 && u32::from(stay) < 8 * u32::from(leave) && (stay, leave) != (15, 2);
+            (few || steady.is_some()).then(|| (few, steady.unwrap_or(0)))
+        })
+    }
+
     /// The share of the runs of the conditional jump `insn` at `pc` that jumped; `None` for
     /// another instruction and one that never ran.
     fn jumped(&self, pc: usize, insn: Insn) -> Option<f32> {

@@ -9,16 +9,14 @@
 //!
 //! An object, cell or function that a turn makes, or that one puts another in the place of, is made
 //! before the loop.
-use super::made::Lent;
+use super::made::{Lent, On};
 use super::*;
-use crate::exec::tier::SAFEPOINT_BUDGET;
+use crate::bytecode::jit::translate::INNER_BUDGET;
 
 /// Evaluations of a loop at most.
 const TRIES: usize = 10;
 /// Turns of a loop at most that are evaluated one after another.
 const EACH: usize = 8;
-/// Turns after which the interpreter goes on, to poll.
-const TURNS: i64 = 8 * SAFEPOINT_BUDGET;
 
 /// The ways out of a part of a body: those that return, those to instructions past it, and those back
 /// to its start.
@@ -270,7 +268,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         }
         // A function without a loop has no budget of its own.
         let turns = (L::SAFEPOINTS && self.budget.is_none()).then(|| {
-            args.push(self.i64c(TURNS));
+            args.push(self.i64c(INNER_BUDGET));
             self.fb.append_block_param(head, Type::I64)
         });
         let mut inside: Vec<(usize, usize)> = Vec::with_capacity(changed.len());
@@ -287,6 +285,10 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.stretch.floor = if giving { kept } else { at.owed.len() };
         self.fb.jump(head, &args);
         self.fb.switch_to_block(head);
+        // How many they are for one caller says nothing about another.
+        if L::BRANCH_FEEDBACK && body.q.jit.few_trips(body.q.insns().skip_while(|i| i.0 < h), h..=end - 1).is_some_and(|x| x.0) {
+            self.fb.mark_few_trips(0);
+        }
         if body.resumes() {
             self.point(body, &mut at, h)?;
         }
@@ -366,7 +368,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         let words = Self::words()?;
         let mut held = Vec::new();
         let live = self.live_at(body, h);
-        for v in self.read_later(body, at, live, &[])? {
+        for v in self.read_later(body, at, live, On::Here, &[])? {
             let w = match v {
                 Iv::Word(w, _) if params.iter().any(|p| p.0 == w) || self.stays(at, w) => continue,
                 Iv::Word(w, _) => w,
@@ -408,7 +410,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         let mut places: Vec<usize> = (0..n).filter(|&k| live.contains(k)).collect();
         let mut fields: Vec<(usize, usize, Vec<usize>)> = Vec::new();
         let mut seen: Vec<Iv> = Vec::new();
-        for v in self.places(body, at, &live, true, &[]) {
+        for v in self.places(body, at, &live, On::Here, &[]) {
             let Some(v) = at.now(v).filter(|v| v.unmade()) else { continue };
             if seen.iter().any(|x| x.same(v)) {
                 continue;
@@ -509,9 +511,9 @@ impl<L: Lang> Tr<'_, '_, L> {
         let left = left.map(|n| {
             let one = self.i64c(1);
             let n = self.fb.binary(BinaryOp::Isub, n, one);
-            // The loop around it polls for both, unless that takes too long.
-            let least = self.i64c(if turns.is_some() { 0 } else { -TURNS });
-            let over = self.fb.icmp(IntCC::Sle, n, least);
+            // The loop around it polls for both, unless that takes too long. The interpreter goes on then.
+            let none = self.i64c(0);
+            let over = self.fb.icmp(IntCC::Slt, n, none);
             due = self.fb.binary(BinaryOp::Bor, due, over);
             n
         });

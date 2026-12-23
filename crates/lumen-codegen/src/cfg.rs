@@ -531,10 +531,17 @@ pub fn rarely_run(f: &Function, cfg: &Cfg, order: &[Block]) -> Vec<bool> {
 /// not rare is marked cold, the cheapest one is unmarked, up to where the ways end (a latch, for the
 /// ways around a loop, and a return).
 pub(crate) fn warm_only_ways(f: &mut Function, cfg: &Cfg) {
+    warm_ways(f, cfg, &[]);
+}
+
+/// [`warm_only_ways`], where `copied` are the blocks marked cold that are copies of ones that are not: they are as
+/// good a way on as those.
+pub(crate) fn warm_ways(f: &mut Function, cfg: &Cfg, copied: &[bool]) {
     if !f.layout.iter().any(|b| f.blocks[b.index()].cold) {
         return;
     }
     let mut ways = Ways {
+        copied,
         inside: vec![false; f.blocks.len()],
         cost: vec![u64::MAX; f.blocks.len()],
         warm: vec![false; f.blocks.len()],
@@ -546,14 +553,15 @@ pub(crate) fn warm_only_ways(f: &mut Function, cfg: &Cfg) {
 }
 
 /// Per block, the state of [`warm_only_ways`].
-struct Ways {
+struct Ways<'a> {
+    copied: &'a [bool],
     inside: Vec<bool>,
     /// What the cold blocks on the cheapest way to an end cost, the block included.
     cost: Vec<u64>,
     warm: Vec<bool>,
 }
 
-impl Ways {
+impl Ways<'_> {
     /// `blocks` in reverse postorder, the first one the start; they end at `ends`, or without any at
     /// the blocks nothing follows.
     fn unmark(&mut self, f: &mut Function, cfg: &Cfg, blocks: &[Block], ends: &[Block]) {
@@ -561,7 +569,7 @@ impl Ways {
         blocks.iter().for_each(|b| self.inside[b.index()] = true);
         for &b in blocks.iter().rev() {
             let data = &f.blocks[b.index()];
-            let own = if data.cold {
+            let own = if data.cold && self.copied.get(b.index()) != Some(&true) {
                 let call = |i: &Inst| matches!(f.inst(*i), InstData::Call { .. } | InstData::CallIndirect { .. });
                 1 + (data.insts.len() + 64 * data.insts.iter().filter(|i| call(i)).count()) as u64
             } else {
@@ -672,6 +680,13 @@ pub(crate) fn rare_in_loop(f: &Function, cfg: &Cfg, lp: &Loop) -> Vec<bool> {
             return rare;
         }
     }
+}
+
+/// How many loops each block is in.
+pub(crate) fn loop_depths(f: &Function, cfg: &Cfg) -> Vec<u32> {
+    let mut depth = vec![0; f.blocks.len()];
+    cfg.natural_loops().iter().flat_map(|l| &l.blocks).for_each(|b| depth[b.index()] += 1);
+    depth
 }
 
 /// Lower priority than the loop body, or explicitly marked cold. When

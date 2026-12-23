@@ -24,7 +24,7 @@ use super::super::{Callee, Closure, Lang, PassedArgs, PassedCall, Proto, IC_WAYS
 use super::profile::{Home, HomeOf, Samples};
 use super::translate::{self, Hints, MAX_WORDS};
 use super::{
-    caches, EntryReg, FieldName, Given, Known, MathSite, NativeSite, NativeUse, PassSite, Pin, RecordKind, RecordMake, Sample, WordFn, CALL_WORDS,
+    caches, EntryReg, ExtMaker, FieldName, Given, Known, MathSite, NativeSite, NativeUse, PassSite, Pin, RecordKind, RecordMake, Sample, WordFn, CALL_WORDS,
 };
 use crate::exec::IcCopies;
 use crate::value::VmValue;
@@ -467,6 +467,13 @@ impl<L: Lang> Frozen<L> {
             Some(make) => Some(make.clone()),
             None => L::jit_record(self.whole(), pc, i, self.jit.maker_at(pc + i.len as usize - 1)),
         }
+    }
+
+    /// What the instruction `i` at `pc` does and calls when it has a native make an object.
+    pub fn native_maker(&self, pc: usize, i: &Insn) -> Option<(ExtMaker, NativeSite, WordFn)> {
+        let x = if i.op().is_none() { L::jit_ext_maker(i)? } else { return None };
+        let (site, f) = self.jit.word_at(pc + i.len as usize - 1)?;
+        (f.least..=f.args).contains(&x.count).then_some((x, site, f))
     }
 
     /// The function that constant `k` is.
