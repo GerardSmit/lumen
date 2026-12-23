@@ -930,8 +930,8 @@ pub fn steady_guard(fb: &mut lumen_codegen::FunctionBuilder<'_>, at: lumen_codeg
     fb.guard(same, miss);
 }
 
-/// The flags of [`Steady`] values. Only code of no known effects clears one.
-pub(crate) const STEADY_CLASS: lumen_codegen::ir::AliasClass = lumen_codegen::ir::AliasClass(29);
+/// The flags of [`Steady`] values. What may change something that is taken for given writes them.
+pub const STEADY_CLASS: lumen_codegen::ir::AliasClass = lumen_codegen::ir::AliasClass(29);
 
 /// [`Lang::JIT_KIND_FIELD`]: `(view, p, pc)`. Gives the tag of the values.
 pub type KindFieldFn<L> = fn(&<L as Lang>::JitView, &crate::bytecode::Proto<L>, usize) -> Option<(u8, Steady)>;
@@ -1035,6 +1035,12 @@ pub struct FieldSet<I: 'static> {
         lumen_codegen::Value,
         lumen_codegen::Block,
     ) -> bool,
+    /// `put(lang, obj, word, name, cells)`: store `word` as the field `name` (a word of
+    /// [`IcFieldSpec::key`]) of `obj` where that runs no code, and note where it went in the cells. Gives
+    /// what the field had, with its reference, or the layout's hole when nothing was stored.
+    pub put: unsafe extern "C" fn(*mut u8, u64, u64, u64, *const u8) -> u64,
+    /// What `put` writes.
+    pub writes: &'static [lumen_codegen::ir::AliasClass],
 }
 
 /// A `GetField` key whose value the language computes as a number from the receiver's layout

@@ -66,6 +66,9 @@ struct Watch {
     ended: Vec<(u32, u8)>,
     /// How often a fact was checked.
     checks: u32,
+    /// How often a value changed that no fact is about, since it was last looked whether the facts there are
+    /// matter to anybody.
+    others: u8,
     holds: Option<Holds>,
 }
 
@@ -169,6 +172,12 @@ pub(super) fn changed(at: usize, place: Option<u32>) -> bool {
         w.changes = w.changes.saturating_add(1);
     }
     let Some(holds) = w.holds else { return false };
+    if place.is_some_and(|p| w.facts.iter().all(|r| r.fact.place != p)) {
+        w.others = w.others.wrapping_add(1);
+        if w.others != 0 {
+            return !w.facts.is_empty();
+        }
+    }
     w.facts.retain(Relied::is_live);
     let mut checks = w.checks;
     w.end(|f| {

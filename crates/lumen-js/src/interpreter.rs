@@ -4110,6 +4110,7 @@ impl Interp {
                         .entry_at_mut(slot)
                         .expect("slot just read")
                         .set_value(v);
+                    b.wrote(slot as u32);
                     Ok(Some(old))
                 }
                 _ => Err(v),
@@ -4533,7 +4534,24 @@ impl Interp {
         if !b.ic_plain.get() || !matches!(b.exotic, Exotic::None) || b.props.shape() != st.recv_shape {
             return false;
         }
-        b.props.write_data_slot(st.slot as usize, v)
+        if !b.props.write_data_slot(st.slot as usize, v) {
+            return false;
+        }
+        Self::stored_again(cache, o, b.wrote(st.slot));
+        true
+    }
+
+    /// `o.name = v` at such a site as [`Interp::try_ic_set`] does it, and what the property had.
+    #[cfg(feature = "jit")]
+    pub(crate) fn replace_field(&mut self, o: &Gc, name: &crate::lstr::LStr, v: &Value, cache: &std::cell::Cell<crate::bytecode::IcState>) -> Option<Value> {
+        let old = {
+            let b = o.try_borrow().ok()?;
+            match Self::ic_own_state(&b, cache) {
+                Some(st) => b.props.data_at(st.slot as usize),
+                None => self.str_key_slot(&b.props, name).and_then(|slot| b.props.data_at(slot)),
+            }
+        };
+        self.try_ic_set(o, name.as_str(), v, cache).then(|| old.unwrap_or_default())
     }
 
     /// The state of a site whose states are all for own data entries of one name, for the object `b`.

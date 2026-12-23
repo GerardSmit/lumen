@@ -1566,6 +1566,8 @@ impl Lang for JsLang {
             plain_put: super::emit::layout::prop_put_plain,
             adds: |view, cells| !super::emit::layout::create_ways(view, cells, site_ways(cells)).is_empty(),
             create: field_create,
+            put: field_put,
+            writes: super::emit::layout::PROPERTY_WRITES,
         }),
     });
 
@@ -1789,6 +1791,18 @@ fn field_slot(
     let ic = super::emit::layout::prop_ic_cells(site_ways(cells)).filter(|ic| ic.has_own())?;
     Some(super::emit::layout::prop_word_ref(fb, obj, &ic, miss))
 }
+/// `FieldSet::put`.
+#[cfg(feature = "jit")]
+unsafe extern "C" fn field_put(lang: *mut u8, obj: u64, word: u64, name: u64, cells: *const u8) -> u64 {
+    use crate::builtins::collections::borrowed;
+    let (obj, v, name) = (borrowed(obj), borrowed(word), borrowed(name));
+    let done = match (&*obj, &*name) {
+        (Value::Obj(o), Value::Str(name)) => (*(lang as *mut JsLang)).0.replace_field(o, name, &v, &*cells.cast()),
+        _ => None,
+    };
+    crate::builtins::string_words::own_word(done)
+}
+
 /// `FieldSet::create`: the engine's property creation over the site's creation ways.
 #[cfg(feature = "jit")]
 fn field_create(

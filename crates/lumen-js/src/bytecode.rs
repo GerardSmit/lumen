@@ -280,6 +280,13 @@ impl lumen_vm::exec::IcSlot for IcState {
     fn is_empty(&self) -> bool {
         self.depth == IC_EMPTY
     }
+
+    fn covers(&self, now: &IcState) -> bool {
+        let found = |s: &IcState| (s.recv_shape, s.holder_shape, s.slot, s.depth, s.mid_ok);
+        // The other halves of an own way are of the last object only.
+        let between = |s: &IcState| (s.mid_shape, s.mid2_shape);
+        found(self) == found(now) && (self.depth == 0 || between(self) == between(now))
+    }
 }
 
 /// The property inline caches of a code unit.

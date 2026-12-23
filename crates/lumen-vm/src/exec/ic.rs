@@ -15,6 +15,11 @@ pub trait IcSlot: Copy {
 
     /// Whether this is [`IcSlot::EMPTY`].
     fn is_empty(&self) -> bool;
+
+    /// Whether code made for a way in this state does for one in the state `now`.
+    fn covers(&self, _now: &Self) -> bool {
+        false
+    }
 }
 
 #[repr(C, align(32))]
@@ -89,6 +94,14 @@ impl<S: IcSlot, const WAYS: usize> IcSites<S, WAYS> {
     /// As [`IcSites::ways`].
     pub unsafe fn full(first: &Cell<S>) -> bool {
         Self::ways(first).filter(|w| !w.get().is_empty()).count() == WAYS
+    }
+
+    /// The states of the site.
+    ///
+    /// # Safety
+    /// As [`IcSites::ways`].
+    pub unsafe fn states(first: &Cell<S>) -> impl Iterator<Item = S> + '_ {
+        Self::ways(first).map(Cell::get).filter(|s| !s.is_empty())
     }
 
     /// Install `st` as the first way of the site, demoting the other ways one step (a site

@@ -15,6 +15,7 @@ use crate::bytecode::jit::{
 };
 use crate::bytecode::jit::translate::table::seen_elem_path;
 use crate::bytecode::Insn;
+use crate::exec::IcSlot;
 use std::cell::RefCell;
 use std::rc::Weak;
 
@@ -455,6 +456,8 @@ pub(super) struct Other {
     elem: Option<(bool, ElemPath)>,
     /// The cells of a field's cache.
     cells: *const u8,
+    /// Whether they have something by now that the code is not made for.
+    learned: Option<Box<dyn Fn() -> bool>>,
     code: Rc<Misses>,
 }
 
@@ -480,6 +483,15 @@ pub(super) unsafe extern "C" fn other_field<L: Lang>(frame: *mut crate::bytecode
     count_other(frame, site, obj);
     let leaf = L::JIT_LEAF_FIELD.unwrap_unchecked();
     leaf((*(*frame).interp).lang.cast(), obj, site.q, site.last as u32, site.cells)
+}
+
+/// `FieldSet::put` of [`Lang::JIT_FIELD`], counted.
+// SAFETY: as for `count_other`, with words for the values.
+pub(super) unsafe extern "C" fn other_put<L: Lang>(frame: *mut crate::bytecode::jit::Frame<L>, site: *const Other, on: u64, word: u64, name: u64) -> u64 {
+    let site = &*site;
+    count_other(frame, site, std::ptr::null());
+    let set = L::JIT_FIELD.unwrap_unchecked().set.unwrap_unchecked();
+    (set.put)((*(*frame).interp).lang.cast(), on, word, name, site.cells)
 }
 
 /// `ElemLeaf::get` of [`Lang::JIT_LEAF_ELEM`], counted.
@@ -513,6 +525,8 @@ unsafe fn another<L: Lang>(frame: *mut crate::bytecode::jit::Frame<L>, site: &Ot
         if path.covers(seen_elem_path::<L>(&q.jit, site.last, set, false)) {
             return;
         }
+    } else if site.learned.as_ref().is_some_and(|learned| !learned()) {
+        return;
     }
     if site.code.told.get() {
         return;
@@ -521,6 +535,10 @@ unsafe fn another<L: Lang>(frame: *mut crate::bytecode::jit::Frame<L>, site: &Ot
     if lose(p, u64::from(site.most) * LEAF, p.jit.widened.get()) && settled(p) && wider(p) {
         site.code.told.set(true);
         if site.code.on_words.get() {
+            if crate::bytecode::jit::log_enabled() {
+                let at = (q.label(), site.last, site.elem.is_some());
+                crate::bytecode::jit::log(format_args!("{} on words: another container at {} of {}, element {}", p.label(), at.1, at.0, at.2));
+            }
             crate::bytecode::jit::words::again(&mut *c.lang, frame);
         } else {
             let (lang, th) = helpers::parts(frame);
@@ -542,19 +560,27 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// What counts the leaf calls of the element access at `at` of `q`, compiled for `path`.
     pub(super) fn elem_misses(&mut self, q: &Frozen<L>, at: usize, i: &Insn, path: ElemPath) -> V {
         let elem = Some((i.op() == Some(Op::SetIndex), path));
-        self.other_site(q.at().cast(), at + i.len as usize - 1, elem, std::ptr::null(), false)
+        self.other_site(q.at().cast(), at + i.len as usize - 1, elem, (std::ptr::null(), None), false)
     }
 
     /// The same of the field read at `at` of `q` with the cache `cells`, whose ways are `full`.
     pub(super) fn field_misses(&mut self, q: *const u8, at: usize, cells: *const Cell<L::Ic>, full: bool) -> V {
+        type Sites<L> = crate::exec::IcSites<<L as Lang>::Ic, { crate::bytecode::IC_WAYS }>;
         // SAFETY: `cells` is of a function of the unit.
-        let live = unsafe { crate::exec::IcCopies::<L::Ic, { crate::bytecode::IC_WAYS }>::original(cells, 0) };
-        self.other_site(q, at, None, live.cast(), full)
+        let (live, known) = unsafe {
+            let live = crate::exec::IcCopies::<L::Ic, { crate::bytecode::IC_WAYS }>::original(cells, 0);
+            (live, Sites::<L>::states(&*cells).collect::<Vec<_>>())
+        };
+        // SAFETY: the code keeps the prototype, whose cells do not move.
+        let learned = move || unsafe { Sites::<L>::states(&*live) }.any(|now| !known.iter().any(|then| then.covers(&now)));
+        self.other_site(q, at, None, (live.cast(), Some(Box::new(learned))), full)
     }
 
-    fn other_site(&mut self, q: *const u8, last: usize, elem: Option<(bool, ElemPath)>, cells: *const u8, full: bool) -> V {
+    fn other_site(
+        &mut self, q: *const u8, last: usize, elem: Option<(bool, ElemPath)>, (cells, learned): (*const u8, Option<Box<dyn Fn() -> bool>>), full: bool,
+    ) -> V {
         let most = if full { 0 } else { (self.p.code.len() * LEAVES) as u32 };
-        let site = Rc::new(Other { left: Cell::new(most), most, q, last, elem, cells, code: self.stretch.misses.clone() });
+        let site = Rc::new(Other { left: Cell::new(most), most, q, last, elem, cells, learned, code: self.stretch.misses.clone() });
         let to = self.ptrc(Rc::as_ptr(&site) as i64);
         self.pins.push(site);
         to

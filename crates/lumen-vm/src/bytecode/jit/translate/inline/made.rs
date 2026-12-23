@@ -266,7 +266,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             self.fb.switch_to_block(miss);
         }
         self.fb.mark_cold();
-        self.put_by_call(put, given, &new, words, done, bail);
+        let f = self.helper(put.call as usize, &[PTR, Type::I64, Type::I64, Type::I64], Some(Type::I64));
+        self.put_by_call((f, put.call_effects()), &[self.lang, given[0], given[1], given[2]], &new, words, done, bail);
         self.fb.switch_to_block(done);
         self.stored_now(s, &new);
         self.goes(s, was, words, after.borrows)?;
@@ -447,13 +448,16 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         if !full {
             self.fb.mark_cold();
         }
-        let find = fs.key.zip(L::JIT_ELEM.and_then(|e| e.put)).filter(|_| full || self.stretch.wide());
-        let named = find.zip(self.host).and_then(|((key, put), host)| Some((put, key(std::ptr::from_ref(host).cast(), q.at().cast(), i.k())?)));
+        let find = fs.key.filter(|_| full || self.stretch.wide());
+        let named = find.zip(self.host).and_then(|(key, host)| key(std::ptr::from_ref(host).cast(), q.at().cast(), i.k()));
         match named {
-            Some((put, (key, keep))) => {
+            Some((key, keep)) => {
                 self.pins.push(keep);
                 let key = self.i64c(key as i64);
-                self.put_by_call(put, [on, new.word, key], &new, words, done, bail);
+                let site = self.field_misses(q.at().cast(), at, cells, full);
+                let f = self.helper(super::stretch::other_put::<L> as *const () as usize, &[PTR, PTR, Type::I64, Type::I64, Type::I64], Some(Type::I64));
+                let writes = set.writes.iter().fold(AliasSet::NONE, |all, &class| all.with(class));
+                self.put_by_call((f, CallEffects::writes(writes)), &[self.frame, site, on, new.word, key], &new, words, done, bail);
                 replaces = true;
             }
             None => self.fb.jump(bail, &[]),
@@ -532,9 +536,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     /// was there; to `bail` when that takes the ordinary instruction.
     ///
     /// [`ElemSpec::put`]: crate::bytecode::jit::ElemSpec::put
-    fn put_by_call(&mut self, put: WordFn, given: [V; 3], new: &Stored, words: PackFns, done: Block, bail: Block) {
-        let f = self.helper(put.call as usize, &[PTR, Type::I64, Type::I64, Type::I64], Some(Type::I64));
-        let old = self.fb.call_fn_with(f, &[self.lang, given[0], given[1], given[2]], put.call_effects())[0];
+    fn put_by_call(&mut self, (f, effects): (lumen_codegen::ir::FuncRef, CallEffects), given: &[V], new: &Stored, words: PackFns, done: Block, bail: Block) {
+        let old = self.fb.call_fn_with(f, given, effects)[0];
         let hole = self.i64c(words.layout.hole as i64);
         let ok = self.fb.icmp(IntCC::Ne, old, hole);
         self.guard_or(ok, bail);

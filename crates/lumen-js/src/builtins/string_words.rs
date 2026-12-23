@@ -50,7 +50,7 @@ pub(crate) fn word_fn(f: NativeFn) -> Option<WordFn> {
 }
 
 /// The word of `v`, which is the caller's, or the hole.
-pub(super) fn own_word(v: Option<Value>) -> u64 {
+pub(crate) fn own_word(v: Option<Value>) -> u64 {
     v.map_or(JsPack::HOLE, |v| std::mem::ManuallyDrop::new(PackedValue::pack(v)).bits())
 }
 

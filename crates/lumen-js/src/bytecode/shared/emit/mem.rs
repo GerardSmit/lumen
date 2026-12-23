@@ -64,9 +64,9 @@ pub(crate) const TEXT_WRITES: &[AliasClass] = &[STR, RC];
 /// What adding an element to an array writes.
 pub(crate) const ELEMENT_WRITES: &[AliasClass] = &[OBJ, VAL, LEN, ELEM, DENSE, RC];
 /// What adding a property to an object writes, a prototype maybe.
-pub(crate) const PROPERTY_WRITES: &[AliasClass] = &[OBJ, VAL, LEN, ELEM, DENSE, RC, ICS];
+pub(crate) const PROPERTY_WRITES: &[AliasClass] = &[OBJ, VAL, LEN, ELEM, DENSE, RC, ICS, lumen_vm::bytecode::jit::STEADY_CLASS];
 /// The memory a store under any key writes, also of a typed array.
-pub(crate) const PUT_WRITES: &[AliasClass] = &[OBJ, VAL, LEN, ELEM, DENSE, RC, ICS, TAW, TST, TAB];
+pub(crate) const PUT_WRITES: &[AliasClass] = &[OBJ, VAL, LEN, ELEM, DENSE, RC, ICS, TAW, TST, TAB, lumen_vm::bytecode::jit::STEADY_CLASS];
 /// What an entry new to a Map or Set writes.
 pub(crate) const ENTRY_WRITES: &[AliasClass] = &[MAPS, RC];
 /// What writing elements of a typed array writes.
