@@ -245,6 +245,11 @@ impl Cfg {
         self.loops.get_or_init(|| find_loops(self))
     }
 
+    /// Whether `b`, which is reachable, is the header of a natural loop.
+    pub(crate) fn heads_loop(&self, b: Block) -> bool {
+        !self.forward && self.preds[b.index()].iter().any(|&p| self.dominates(b, p))
+    }
+
     pub fn is_reachable(&self, b: Block) -> bool {
         self.rpo_index[b.index()] != usize::MAX
     }

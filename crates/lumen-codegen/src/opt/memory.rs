@@ -112,7 +112,7 @@ pub(super) const WIDE: [MemKind; 3] = [MemKind::I64, MemKind::I32, MemKind::F64]
 /// on demand, so a join alone never adds register pressure.
 pub(super) fn join_value(
     f: &mut Function,
-    ends: &[Vec<Known>],
+    ends: &[std::rc::Rc<Vec<Known>>],
     preds: &[Block],
     block: Block,
     load: &Known,

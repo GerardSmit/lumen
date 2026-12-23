@@ -665,21 +665,29 @@ impl Interp {
                 self.weak_collections.remove(&ptr);
             }
             self.gc_tracked.remove(&ptr);
-            self.gc_pins.remove(&ptr);
+            if !self.gc_pins.is_empty() {
+                self.gc_pins.remove(&ptr);
+            }
             return false;
         }
         // Nor is a typed array, but for its buffer.
         if self.typed_arrays.remove(&ptr).is_some() {
             self.ta_buffer.remove(&ptr);
             self.gc_tracked.remove(&ptr);
-            self.gc_pins.remove(&ptr);
+            if !self.gc_pins.is_empty() {
+                self.gc_pins.remove(&ptr);
+            }
             return true;
         }
         // Nor is a buffer, but for the memory it shares.
         if self.array_buffers.remove(&ptr).is_some() {
-            self.shared_buffers.remove(&ptr);
+            if !self.shared_buffers.is_empty() {
+                self.shared_buffers.remove(&ptr);
+            }
             self.gc_tracked.remove(&ptr);
-            self.gc_pins.remove(&ptr);
+            if !self.gc_pins.is_empty() {
+                self.gc_pins.remove(&ptr);
+            }
             return false;
         }
         // Most tables are empty in most programs: skip them without hashing.

@@ -117,7 +117,7 @@ const SLAB_FRAMES: usize = 128;
 const SLAB_MOST: usize = 4096;
 /// The most of the native stack that a function entered on words takes, with what it calls that checks
 /// nothing.
-const WORDS_STACK: usize = 2 << 10;
+const WORDS_STACK: usize = 4 << 10;
 
 /// Something the process has not seen yet: once on, a switch stays on.
 #[derive(Debug, Default)]
@@ -2218,6 +2218,8 @@ pub(super) struct Slab<L: Lang> {
     pub(super) above: u32,
     /// Registers for an instruction that runs without a frame, empty while none does.
     room: Vec<L::Value>,
+    /// The turns that loops of natives over a callback made since it was cleared.
+    pub(super) turns: Cell<u32>,
 }
 
 impl<L: Lang> Default for Slab<L> {
@@ -2232,6 +2234,7 @@ impl<L: Lang> Default for Slab<L> {
             rebuilt: false,
             above: 0,
             room: Vec::new(),
+            turns: Cell::new(0),
         }
     }
 }
@@ -2839,6 +2842,8 @@ pub struct ProtoJit {
     makers: RefCell<Vec<(u32, Pin)>>,
     /// Counts the changes of `callees` and of what goes with them, from `callee_keep` to `makers`.
     noted: Cell<u32>,
+    /// `noted` as it was for the last compile of the function's own code.
+    told: Cell<u32>,
     /// What compiles found out about the function ([`frozen::Looks`]).
     looks: RefCell<Option<Rc<dyn frozen::Shelf>>>,
     words: u32,
@@ -2893,6 +2898,9 @@ struct OnWords {
     compiles: u32,
     /// There is to be none.
     refused: bool,
+    /// What was refused could not be told from what was seen so far: it may be asked for again when the
+    /// function's own code is made anew.
+    unseen: bool,
 }
 
 const CALLEE_NATIVE: u32 = 1;
@@ -3279,6 +3287,7 @@ impl ProtoJit {
     fn notes<L: Lang>(&self) -> frozen::Notes<L> {
         let known = |last: &u32| self.one_callee(*last);
         frozen::Notes {
+            noted: self.noted.get(),
             natives: self.natives.borrow().iter().filter(|m| known(&m.last)).cloned().collect(),
             math: self.math.borrow().iter().filter(|m| known(&m.last)).cloned().collect(),
             passes: self.passes.borrow().clone(),
@@ -4343,6 +4352,43 @@ fn settled<L: Lang>(p: &Proto<L>) -> bool {
     !waits(p)
 }
 
+/// What a call that the runtime makes costs more than one that native code makes, and each turn of a loop over
+/// a callback in it, in nanoseconds.
+const SLOW_CALL: u64 = 60;
+const SLOW_TURN: u64 = 40;
+
+/// The code of the innermost function, `on_words` that which is entered so, had the runtime make a call though
+/// more is known of the calls there than when it was compiled: have it compiled again when that adds up.
+fn slow_call<L: Lang>(lang: &mut L, th: &mut Thread<L>, on_words: bool) {
+    let own = th.frames.last().expect("the frame that called");
+    // SAFETY: the frame keeps it.
+    let p: &Proto<L> = unsafe { &*std::ptr::from_ref(own.proto()) };
+    let func = own.func as usize;
+    let lost = SLOW_CALL + u64::from(th.jit.turns.get()) * SLOW_TURN;
+    if !lose(p, lost, p.jit.widened.get()) {
+        return;
+    }
+    if !on_words {
+        if settled(p) && wider(p) {
+            improve(lang, th, p, "more is known of its calls");
+        }
+        return;
+    }
+    let ready = {
+        let w = p.jit.words_code.borrow();
+        w.code.is_some() && w.pending.is_none() && w.compiles + 1 < WORDS_MAX
+    };
+    let func = th.stack[func].clone();
+    if let (true, super::Callee::Closure(c)) = (ready, L::callee(&func)) {
+        if log_enabled() {
+            log(format_args!("{} on words: more is known of its calls", p.label()));
+        }
+        p.jit.widened.set(p.jit.widened.get() + 1);
+        p.jit.lost.set(0);
+        send_words(lang, c, &func);
+    }
+}
+
 /// Whether a compile of `p` is in flight.
 fn waits<L: Lang>(p: &Proto<L>) -> bool {
     p.jit.pending.borrow().as_ref().is_some_and(Pending::in_flight)
@@ -4502,6 +4548,7 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, keep: Option<Rc<Proto<L>>>,
     let cfg = native::config(16, None, native::wasm_host());
     let background = mode == JitMode::Background && !p.native_requested() && native::worker::available();
     let keep = keep.filter(|_| background);
+    j.told.set(j.noted.get());
     let unit = frozen::Unit::new(lang, p, keep.clone(), func);
     if let Some(keep) = keep {
         send(p, keep, unit, hints, cfg);
@@ -4918,6 +4965,10 @@ fn install<L: Lang>(
             s.clear();
             p.jit.starved.set(s);
             place_translated(p, rest, l.entry, l.keep);
+            let mut w = p.jit.words_code.borrow_mut();
+            if std::mem::take(&mut w.unseen) {
+                w.refused = false;
+            }
         }
         Err(e) if e == lumen_os::jitmem::EXEC_EXHAUSTED => {
             let mut s = p.jit.starved.get();
@@ -5036,7 +5087,9 @@ fn poll_words<L: Lang>(p: &Proto<L>) {
                 if log_enabled() {
                     log(format_args!("{} on words: not compiled: {e}", p.label()));
                 }
-                p.jit.words_code.borrow_mut().refused = true;
+                let mut w = p.jit.words_code.borrow_mut();
+                (w.refused, w.unseen) = (true, true);
+                drop(w);
                 retire_words(p);
                 return;
             }
@@ -5077,6 +5130,8 @@ fn poll_words<L: Lang>(p: &Proto<L>) {
                 log(format_args!("{} on words: compile failed: {e}", p.label()));
             }
             p.jit.words_code.borrow_mut().refused = true;
+            // What there is was to be replaced as it leaves too often.
+            retire_words(p);
         }
     }
 }

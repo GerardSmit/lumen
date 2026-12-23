@@ -7,6 +7,8 @@
 //! The function owes its caller the reference of the word it returns. It returns the encoding's hole
 //! when it threw: its native frame has the exception then.
 
+use std::cell::Cell;
+
 use super::translate::MAX_DEPTH;
 use super::{helpers, hint, Frame, PackFns, Tail};
 use crate::bytecode::lang::Callee;
@@ -59,6 +61,10 @@ pub(super) struct CallSite {
     pub(super) on_slots: bool,
     /// It is of no one function: it is made here also when that never has code for it.
     pub(super) any: bool,
+    /// How much was known of the calls of the function that makes it (`ProtoJit::noted`), and whether that
+    /// is more by now.
+    pub(super) noted: u32,
+    pub(super) more: Cell<bool>,
 }
 
 impl Tail {
@@ -189,6 +195,7 @@ unsafe fn call<L: Lang>(lang: &mut L, th: &mut Thread<L>, site: &CallSite, given
         hint::unmark(th, mark);
         r
     };
+    site.more.set((*p).jit.noted.get() != site.noted);
     let r = r.map(|()| word::<L>(std::mem::take(&mut th.stack[func])));
     for k in first..first + given.len() {
         th.stack[k] = L::Value::default();
@@ -229,8 +236,12 @@ pub(super) unsafe extern "C" fn h_call_words<L: Lang>(f: *mut Frame<L>, site: *c
         return declined(hole, true);
     }
     let top = th.jit.past(f);
+    th.jit.turns.set(0);
     let r = call(lang, th, site, given, places);
     th.jit.top = top;
+    if site.more.get() {
+        super::slow_call(lang, th, !site.on_slots);
+    }
     if site.on_slots {
         helpers::refresh(f, th);
     }

@@ -15,7 +15,7 @@
 //! - float-to-int conversions come in saturating and unchecked forms; the unchecked form is
 //!   undefined out of range and front ends guard it.
 
-pub use crate::values::ValueList;
+pub use crate::values::{InstList, ValueList};
 use std::fmt;
 
 /// A value's type. Pointers are `I64` on native targets and `I32` or `I64` on wasm32 (see
@@ -47,7 +47,7 @@ impl Type {
 
 macro_rules! entity {
     ($name:ident, $prefix:literal) => {
-        #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+        #[derive(Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
         #[repr(transparent)]
         pub struct $name(pub u32);
         impl $name {
@@ -1186,7 +1186,7 @@ pub struct ValueData {
 #[derive(Clone, Debug, PartialEq, Eq, Default)]
 pub struct BlockData {
     pub params: ValueList,
-    pub insts: Vec<Inst>,
+    pub insts: InstList,
     /// Rarely executed (a slow path or exit): values only such blocks read are computed there.
     pub cold: bool,
     /// Heads a loop that runs few iterations each time it is entered (a profile's estimate):

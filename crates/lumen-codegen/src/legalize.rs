@@ -522,7 +522,7 @@ fn split_at(func: &mut Function, block: Block, pos: usize, inst: Inst, ty: Type)
     let join = new_block_after(func, block);
     let tail = func.blocks[block.index()].insts.split_off(pos);
     debug_assert_eq!(tail[0], inst);
-    func.blocks[join.index()].insts = tail[1..].to_vec();
+    func.blocks[join.index()].insts = tail[1..].into();
     let p = func.append_block_param(join, ty);
     let r = func.results(inst)[0];
     func.replace_uses(r, p);

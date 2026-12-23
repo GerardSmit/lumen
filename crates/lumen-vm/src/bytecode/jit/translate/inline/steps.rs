@@ -137,7 +137,8 @@ impl<L: Lang> Tr<'_, '_, L> {
         if ways.iter().any(|&t| t <= at) {
             return None;
         }
-        let after = ways.iter().fold(analyze::RegSet::default(), |all, &t| all.union(&self.live_at(body, t)));
+        let on = if i.op().is_none() && L::ext_raises(i) { &[][..] } else { &ways[..] };
+        let after = on.iter().fold(analyze::RegSet::default(), |all, &t| all.union(&self.live_at(body, t)));
         // One that it may leave as it is keeps what it had.
         let reads = reads.union(&writes.minus(&kills).intersect(&after));
         Some(Parts { reads, writes, after, ways })
@@ -145,12 +146,13 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// The site of the instruction at `at` of `body`, and where the words are that it gets, `given`, and
     /// then gives: those of which registers.
-    fn step_site(&mut self, body: &Body<'_, L>, at: usize, p: &Parts, given: &[V]) -> (V, V, Vec<usize>) {
+    fn step_site(&mut self, body: &Body<'_, L>, at: usize, i: &Insn, p: &Parts, given: &[V]) -> (V, V, Vec<usize>) {
         let list = |set: &analyze::RegSet| set.iter().map(|r| r as u8).collect();
         let gives = p.writes.intersect(&p.after);
         let site = Rc::new(StepSite {
             of: body.q.at().cast(),
             pc: at as u32,
+            leaf: leaf_of::<L>(i),
             reads: list(&p.reads),
             gives: list(&gives),
             clears: list(&p.reads.union(&p.writes)),
@@ -193,7 +195,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.point(body, s, at)?;
         let bail = self.bail(body, s);
         body.bail.set(bail);
-        let (site, room, gives) = self.step_site(body, at, &p, &given);
+        let (site, room, gives) = self.step_site(body, at, i, &p, &given);
         let f = self.helper(h_step::<L> as HStep<L> as usize, &[PTR, PTR, PTR], Some(Type::I32));
         let how = self.fb.call_fn(f, &[self.frame, site, room])[0];
         let (on, other, thrown) = (self.fb.create_block(), self.fb.create_block(), self.fb.create_block());
@@ -262,7 +264,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         if way.is_none() || !s.writes.is_empty() {
             bail = self.flush(body, s, at)?;
         }
-        let (site, room, gives) = self.step_site(body, at, &p, &given);
+        let (site, room, gives) = self.step_site(body, at, i, &p, &given);
         let f = self.helper(h_leaf::<L> as HStep<L> as usize, &[PTR, PTR, PTR], Some(Type::I32));
         let writes = classes.iter().fold(AliasSet::of(ROOM_CLASS), |set, &class| set.with(class));
         let how = self.fb.call_fn_with(f, &[self.frame, site, room], CallEffects::writes(writes))[0];

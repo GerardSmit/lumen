@@ -272,13 +272,14 @@ pub(crate) fn follow_small_counters(f: &mut Function, cfg: &Cfg) -> bool {
             }
             let next = edge_arg(f, edges.back, k);
             let Some((step, delta)) = increment(f, iv, next) else { continue };
-            let u = uses(f, cfg, lp, latch, iv);
+            let u = uses(f, cfg, lp, latch, iv, None);
             if !u.whole || !u.small || u.ints.is_empty() {
                 continue;
             }
             let initial = edge_arg(f, edges.enter, k);
             let known = literal(f, initial).filter(|_| const_of(f, initial) != Some((-0.0f64).to_bits()));
-            let limit = u.limit.map(|l| l.1);
+            let bound = u.limit.filter(|_| !u.inclusive);
+            let limit = bound.map(|l| l.1);
             let read = known.is_none()
                 && (read_often(f, cfg, lp, &slow, iv, edges.back, |i| {
                     i == step || Some(i) == limit || matches!(f.inst(i), InstData::Convert { op: ConvOp::ToSintAny, .. }) || u.checks.iter().any(|c| c.0 == i)
@@ -298,7 +299,7 @@ pub(crate) fn follow_small_counters(f: &mut Function, cfg: &Cfg) -> bool {
                     (n, Some(make(f, InstData::FloatCmp { cc: FloatCC::Eq, args: [back, initial] })))
                 }
             };
-            let below = u.limit.filter(|_| !read).map(|(limit, test)| {
+            let below = bound.filter(|_| !read).map(|(limit, test)| {
                 let mut end = small_end(f, &mut constants, limit, &mut make);
                 if let Some(whole) = whole {
                     let first = make(f, InstData::FloatCmp { cc: FloatCC::Lt, args: [initial, limit] });
@@ -372,7 +373,7 @@ pub(crate) fn follow_small_counters(f: &mut Function, cfg: &Cfg) -> bool {
 /// those that a loop starts with is far from zero.
 fn small_end(f: &mut Function, constants: &mut Constants, limit: Value, make: &mut impl FnMut(&mut Function, InstData) -> Value) -> Value {
     if let Some(ExactI32::Imm(_) | ExactI32::Value(_)) = exact_i32_operand(f, limit) {
-        return whole_end(f, constants, limit, make);
+        return whole_end(f, constants, limit, false, make);
     }
     const TOP: f64 = 9223372036854775808.0;
     let (top, bottom) = (constants.get(f, Type::F64, TOP.to_bits()), constants.get(f, Type::F64, (-TOP).to_bits()));
@@ -437,6 +438,9 @@ fn small(f: &Function, cfg: &Cfg, v: Value, depth: u32) -> bool {
     }
 }
 
+/// The step of a counter without a known end, at most.
+const MOST_ENDLESS: u32 = 1024;
+
 /// Integers up to this one are exact in an F64, and so is the next.
 const EXACT: f64 = 9007199254740992.0;
 
@@ -452,19 +456,36 @@ fn passes(f: &Function, cfg: &Cfg, b: Block, latch: Block, holds: bool) -> bool 
 struct Uses {
     /// Its conversions to I64.
     ints: Vec<Value>,
-    /// The tests that it is an integer, and whether they hold when it is.
+    /// Those of what it is in the next iteration.
+    next_ints: Vec<Inst>,
+    /// The tests that it is an integer, now or in the next iteration, and whether they hold when it is.
     checks: Vec<(Inst, bool)>,
     /// No iteration goes on without passing one of them.
     whole: bool,
     /// The number every iteration that goes on finds it below, which the loop does not change, and
     /// the comparison.
     limit: Option<(Value, Inst)>,
+    /// That may be the number itself.
+    inclusive: bool,
     /// Every iteration that goes on finds it from 0 up to a small number.
     small: bool,
 }
 
-fn uses(f: &Function, cfg: &Cfg, lp: &Loop, latch: Block, iv: Value) -> Uses {
-    let mut u = Uses { ints: Vec::new(), checks: Vec::new(), whole: false, limit: None, small: false };
+impl Uses {
+    /// Whether steps of `delta` stop before it gets too big.
+    fn ends(&self, delta: i32) -> bool {
+        self.small || self.limit.is_some() && delta > 0
+    }
+
+    /// Without an end it can start where it takes hours to get past the integers that are exact.
+    fn can_follow(&self, delta: i32) -> bool {
+        self.ends(delta) || delta.unsigned_abs() <= MOST_ENDLESS
+    }
+}
+
+/// `next` is what `iv` is in the next iteration, where tests of that count too.
+fn uses(f: &Function, cfg: &Cfg, lp: &Loop, latch: Block, iv: Value, next: Option<Value>) -> Uses {
+    let mut u = Uses { ints: Vec::new(), next_ints: Vec::new(), checks: Vec::new(), whole: false, limit: None, inclusive: false, small: false };
     let mut inside = vec![false; f.values.len()];
     for &b in &lp.blocks {
         f.blocks[b.index()].params.iter().for_each(|p| inside[p.index()] = true);
@@ -472,7 +493,8 @@ fn uses(f: &Function, cfg: &Cfg, lp: &Loop, latch: Block, iv: Value) -> Uses {
             f.results(i).iter().for_each(|r| inside[r.index()] = true);
             match *f.inst(i) {
                 InstData::Convert { op: ConvOp::ToSintAny, to: Type::I64, arg } if f.resolve(arg) == iv => u.ints.push(f.results(i)[0]),
-                InstData::FloatCmp { .. } => u.checks.extend(whole_test(f, i).filter(|t| t.0 == iv).map(|t| (i, t.1))),
+                InstData::Convert { op: ConvOp::ToSintAny, to: Type::I64, arg } if Some(f.resolve(arg)) == next => u.next_ints.push(i),
+                InstData::FloatCmp { .. } => u.checks.extend(whole_test(f, i).filter(|t| t.0 == iv || Some(t.0) == next).map(|t| (i, t.1))),
                 _ => {}
             }
         }
@@ -488,12 +510,13 @@ fn uses(f: &Function, cfg: &Cfg, lp: &Loop, latch: Block, iv: Value) -> Uses {
             InstData::FloatCmp { cc, args } => {
                 let [x, y] = args.map(|v| f.resolve(v));
                 let bound = match cc {
-                    FloatCC::Lt if x == iv => y,
-                    FloatCC::Gt if y == iv => x,
+                    FloatCC::Lt | FloatCC::Le if x == iv => y,
+                    FloatCC::Gt | FloatCC::Ge if y == iv => x,
                     _ => continue,
                 };
                 if !inside[bound.index()] && passes(f, cfg, b, latch, true) {
                     u.limit = Some((bound, test));
+                    u.inclusive = matches!(cc, FloatCC::Le | FloatCC::Ge);
                 }
             }
             InstData::IntCmp { cc, args } => {
@@ -614,9 +637,9 @@ fn found_whole(f: &Function, cfg: &Cfg, v: Value, at: Block) -> Option<Value> {
     None
 }
 
-/// The I64 that the integers of an F64 are below when they are below the F64 `limit`, with what `make`
-/// adds.
-fn whole_end(f: &mut Function, constants: &mut Constants, limit: Value, make: &mut impl FnMut(&mut Function, InstData) -> Value) -> Value {
+/// The I64 that the integers of an F64 are below when they are below the F64 `limit`, or at most when they
+/// are at most that if it is `inclusive`, with what `make` adds.
+fn whole_end(f: &mut Function, constants: &mut Constants, limit: Value, inclusive: bool, make: &mut impl FnMut(&mut Function, InstData) -> Value) -> Value {
     match exact_i32_operand(f, limit) {
         Some(ExactI32::Imm(n)) => constants.get(f, Type::I64, i64::from(n) as u64),
         Some(ExactI32::Value(n)) => make(f, InstData::Convert { op: ConvOp::Sext, to: Type::I64, arg: n }),
@@ -628,8 +651,9 @@ fn whole_end(f: &mut Function, constants: &mut Constants, limit: Value, make: &m
             let limit = make(f, InstData::Select { cond: over, if_true: limit, if_false: least });
             let under = make(f, InstData::FloatCmp { cc: FloatCC::Lt, args: [limit, most] });
             let limit = make(f, InstData::Select { cond: under, if_true: limit, if_false: most });
-            let up = make(f, InstData::Unary { op: UnaryOp::Ceil, arg: limit });
-            make(f, InstData::Convert { op: ConvOp::ToSintAny, to: Type::I64, arg: up })
+            let op = if inclusive { UnaryOp::Floor } else { UnaryOp::Ceil };
+            let end = make(f, InstData::Unary { op, arg: limit });
+            make(f, InstData::Convert { op: ConvOp::ToSintAny, to: Type::I64, arg: end })
         }
     }
 }
@@ -695,9 +719,9 @@ fn near(f: &Function, cfg: &Cfg, v: Value, at: Block, depth: u32) -> bool {
     false
 }
 
-/// Of a loop that goes on while the I64 `iv` is below an F64 it does not change: the comparison, that
-/// number and the block behind it.
-fn float_limit(f: &Function, cfg: &Cfg, lp: &Loop, latch: Block, iv: Value) -> Option<(Inst, Value, Block)> {
+/// Of a loop that goes on while the I64 `iv` is below an F64 it does not change, or is at most that: the
+/// comparison, that number, whether it is included and the block behind it.
+fn float_limit(f: &Function, cfg: &Cfg, lp: &Loop, latch: Block, iv: Value) -> Option<(Inst, Value, bool, Block)> {
     let outside = |v: Value| match f.values[v.index()].def {
         ValueDef::Param(b, _) => !contains(cfg, lp, b),
         ValueDef::Result(i, _) => !lp.blocks.iter().any(|b| f.blocks[b.index()].insts.contains(&i)),
@@ -709,13 +733,14 @@ fn float_limit(f: &Function, cfg: &Cfg, lp: &Loop, latch: Block, iv: Value) -> O
         let InstData::FloatCmp { cc, args } = *f.inst(test) else { return None };
         let [x, y] = args.map(|v| f.resolve(v));
         let (count, limit) = match cc {
-            FloatCC::Lt => (x, y),
-            FloatCC::Gt => (y, x),
+            FloatCC::Lt | FloatCC::Le => (x, y),
+            FloatCC::Gt | FloatCC::Ge => (y, x),
             _ => return None,
         };
+        let inclusive = matches!(cc, FloatCC::Le | FloatCC::Ge);
         let ValueDef::Result(c, 0) = f.values[count.index()].def else { return None };
         let InstData::Convert { op: ConvOp::FromSint, arg, .. } = *f.inst(c) else { return None };
-        (f.resolve(arg) == iv && contains(cfg, lp, then.block) && passes(f, cfg, b, latch, true) && outside(limit)).then_some((test, limit, then.block))
+        (f.resolve(arg) == iv && contains(cfg, lp, then.block) && passes(f, cfg, b, latch, true) && outside(limit)).then_some((test, limit, inclusive, then.block))
     })
 }
 
@@ -740,9 +765,9 @@ pub(crate) fn whole_limits(f: &mut Function, cfg: &Cfg) -> bool {
             if of != iv || !(1..=STEP).contains(&by) || !near(f, cfg, edge_arg(f, edges.enter, k), from, 3) {
                 continue;
             }
-            let Some((test, limit, body)) = float_limit(f, cfg, lp, latch, iv) else { continue };
+            let Some((test, limit, inclusive, body)) = float_limit(f, cfg, lp, latch, iv) else { continue };
             let mut before: Vec<Inst> = Vec::new();
-            let end = whole_end(f, &mut constants, limit, &mut |f, data| {
+            let end = whole_end(f, &mut constants, limit, inclusive, &mut |f, data| {
                 let i = f.make_inst(data);
                 before.push(i);
                 f.results(i)[0]
@@ -750,7 +775,7 @@ pub(crate) fn whole_limits(f: &mut Function, cfg: &Cfg) -> bool {
             let insts = &mut f.blocks[from.index()].insts;
             let at = insts.len() - 1;
             insts.splice(at..at, before);
-            f.insts[test.index()] = InstData::IntCmp { cc: IntCC::Slt, args: [iv, end] };
+            f.insts[test.index()] = InstData::IntCmp { cc: if inclusive { IntCC::Sle } else { IntCC::Slt }, args: [iv, end] };
             let (least, most) = (-NEAR, EXACT as i64 - 1);
             let mut sure: Vec<Inst> = Vec::new();
             for &b in lp.blocks.iter().filter(|&&b| cfg.dominates(body, b)) {
@@ -783,6 +808,22 @@ pub(crate) fn whole_limits(f: &mut Function, cfg: &Cfg) -> bool {
     changed
 }
 
+/// Whether the loop `lp` has a counter that [`follow_whole_counters`] would follow if there were a way
+/// past the loop for one that does not start at an integer.
+pub(crate) fn lacks_door(f: &Function, cfg: &Cfg, lp: &Loop) -> bool {
+    let Some(edges) = Edges::new(f, cfg, lp.header) else { return false };
+    let latch = edges.back.0;
+    f.blocks[lp.header.index()].params.iter().enumerate().any(|(k, &iv)| {
+        if f.value_type(iv) != Type::F64 || const_of(f, edge_arg(f, edges.enter, k)).is_some() {
+            return false;
+        }
+        let next = f.resolve(edge_arg(f, edges.back, k));
+        let Some((_, delta)) = increment(f, iv, next) else { return false };
+        let u = uses(f, cfg, lp, latch, iv, Some(next));
+        u.whole && u.can_follow(delta)
+    })
+}
+
 /// `first` is set when a counter could be followed if it were known what it is after an iteration.
 fn follow(f: &mut Function, cfg: &Cfg, lp: &Loop, copy: &Fast, constants: &mut Constants, first: &mut bool) -> bool {
     let h = lp.header;
@@ -803,9 +844,15 @@ fn follow(f: &mut Function, cfg: &Cfg, lp: &Loop, copy: &Fast, constants: &mut C
         if f.value_type(iv) != Type::F64 {
             continue;
         }
-        let Some((_, delta)) = increment(f, iv, edge_arg(f, edges.back, k)) else { continue };
-        let u = uses(f, cfg, lp, latch, iv);
-        if !u.whole || !u.small && (u.limit.is_none() || delta < 0) {
+        let next = f.resolve(edge_arg(f, edges.back, k));
+        let Some((_, delta)) = increment(f, iv, next) else { continue };
+        let u = uses(f, cfg, lp, latch, iv, Some(next));
+        if !u.whole || !u.can_follow(delta) {
+            continue;
+        }
+        let ends = u.ends(delta);
+        let open = u.limit.filter(|&(limit, _)| u.inclusive && exact_i32_operand(f, limit).is_none()).map(|l| l.0);
+        if open.is_some() && past.is_none() {
             continue;
         }
         let initial = edge_arg(f, edges.enter, k);
@@ -851,12 +898,21 @@ fn follow(f: &mut Function, cfg: &Cfg, lp: &Loop, copy: &Fast, constants: &mut C
         };
         let mut below = None;
         if let Some((limit, test)) = u.limit {
-            below = Some((test, whole_end(f, constants, limit, &mut make)));
+            below = Some((test, whole_end(f, constants, limit, u.inclusive, &mut make)));
+        }
+        if let Some(limit) = open {
+            let most = constants.get(f, Type::F64, EXACT.to_bits());
+            tests.push(make(f, InstData::FloatCmp { cc: FloatCC::Lt, args: [limit, most] }));
         }
         if !u.small {
             if known.is_none() {
-                let least = constants.get(f, Type::F64, (-EXACT).to_bits());
+                let reach = if ends { EXACT } else { EXACT / 2.0 };
+                let least = constants.get(f, Type::F64, (-reach).to_bits());
                 tests.push(make(f, InstData::FloatCmp { cc: FloatCC::Ge, args: [initial, least] }));
+                if !ends {
+                    let most = constants.get(f, Type::F64, reach.to_bits());
+                    tests.push(make(f, InstData::FloatCmp { cc: FloatCC::Le, args: [initial, most] }));
+                }
             }
         }
         let body = &mut f.blocks[ph.index()].insts;
@@ -883,8 +939,11 @@ fn follow(f: &mut Function, cfg: &Cfg, lp: &Loop, copy: &Fast, constants: &mut C
         for v in u.ints {
             f.replace_uses(v, counter);
         }
+        for i in u.next_ints {
+            f.insts[i.index()] = InstData::Binary { op: BinaryOp::Iadd, args: [counter, stride] };
+        }
         if let Some((test, end)) = below {
-            f.insts[test.index()] = InstData::IntCmp { cc: IntCC::Slt, args: [counter, end] };
+            f.insts[test.index()] = InstData::IntCmp { cc: if u.inclusive { IntCC::Sle } else { IntCC::Slt }, args: [counter, end] };
         }
         // What still needs the F64 makes it: most often only the ways out.
         let number = f.make_inst(InstData::Convert { op: ConvOp::FromSint, to: Type::F64, arg: counter });

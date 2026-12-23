@@ -364,21 +364,35 @@ impl Miss {
             crate::bytecode::jit::polled(lang, th, p, pc);
             return;
         }
-        self.lost.set(self.lost.get() + leaving(p));
-        let on_words = self.code.on_words.get();
-        if self.code.told.get() || !(lose(p, leaving(p), self.times(p)) || unsteady(p, on_words)) {
-            return;
-        }
-        if on_words {
-            // SAFETY: as above, of its closure.
-            let (c, func) = unsafe {
-                let f = th.frames.last().unwrap_unchecked();
-                (&*f.closure, th.stack[f.func as usize].clone())
-            };
-            leave_out_on_words(lang, c, &func, &self.code);
-        } else {
+        if self.costs(p, leaving(p), false) {
             leave_out(lang, th, p, &self.code);
         }
+    }
+
+    /// Whether the guard only polls.
+    pub(super) fn is_poll(&self) -> bool {
+        self.polls
+    }
+
+    /// [`Miss::left`] in the code of the function `func` that is entered on words, whose rest took the
+    /// interpreter `ns` nanoseconds.
+    pub(super) fn left_on_words<L: Lang>(&self, lang: &mut L, func: &L::Value, ns: u64) {
+        if self.polls {
+            return;
+        }
+        let Callee::Closure(c) = L::callee(func) else { return };
+        let p = &c.proto;
+        // What is left may be long in any code, so that no single failure tells much.
+        let most = p.code.len() as u64 * AGAIN_WORD / LEAST_LEFT;
+        if self.costs(p, ns.clamp(leaving(p), most.max(leaving(p))), true) {
+            leave_out_on_words(lang, c, func, &self.code);
+        }
+    }
+
+    /// A failure of the guard cost `ns` nanoseconds: whether to compile `p` again for it.
+    fn costs<L: Lang>(&self, p: &Proto<L>, ns: u64, on_words: bool) -> bool {
+        self.lost.set(self.lost.get() + ns);
+        !self.code.told.get() && (lose(p, ns, self.times(p)) || unsteady(p, on_words))
     }
 
     /// How often `p` was compiled again for this. (A way that a branch went is known from then on.)
@@ -424,6 +438,9 @@ impl Misses {
         pcs
     }
 }
+
+/// Failures of code entered on words it takes at least to compile it again.
+const LEAST_LEFT: u64 = 8;
 
 /// The part of what a compile takes that the failures of one guard cost at least to count for it.
 const SHARE: u64 = 16;

@@ -429,7 +429,7 @@ pub(crate) fn keep_integers(f: &mut Function, cfg_slot: &mut Option<Cfg>, copies
     let mut tests: Vec<(usize, Vec<Value>)> = Vec::new();
     let mut bounded: FastMap<(Value, FloatCC), Value> = FastMap::default();
     for &b in &rpo {
-        let mut out: Vec<Inst> = Vec::with_capacity(f.blocks[b.index()].insts.len());
+        let mut out = InstList::new();
         for &k in &added[b.index()] {
             let p = f.blocks[b.index()].params[k];
             let i = f.make_inst(InstData::Convert { op: ConvOp::FromSint, to: Type::F64, arg: shadow[p.index()].expect("a parameter kept") });

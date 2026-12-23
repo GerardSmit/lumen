@@ -2606,6 +2606,15 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     let before = (self.fb.mark(), self.stretch.kept(), s.clone(), *budget);
                     match self.walk_in_place(body, s, at, op, recv?, &args, budget) {
                         Some(v) => v,
+                        None if self.never_ran(body, at, args[0]) => {
+                            let (mark, kept, state, left) = before;
+                            self.fb.abandon(mark);
+                            self.stretch.back_to(kept);
+                            self.stretch.unstick();
+                            body.bail.set(bail);
+                            (*s, *budget) = (state, left);
+                            self.empty_walk(body, s, at, op, recv?, args.get(1).copied())?
+                        }
                         None => {
                             let stand = q.jit.stand_in_at(at)?;
                             if !self.may_call(body) || !called_on_words(q, at, nargs + 1, stand.function()) || !self.takes() {

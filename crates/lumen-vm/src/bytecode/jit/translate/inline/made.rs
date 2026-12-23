@@ -1274,6 +1274,74 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         self.element_walk(body, s, at, op, e, recv, args.get(1).copied(), budget)
     }
 
+    /// Whether no call of the function `f` ran, which the call at `at` of `body` gives.
+    pub(super) fn never_ran(&self, body: &Body<'_, L>, at: usize, f: Iv) -> bool {
+        match f {
+            Iv::Fn(k) => {
+                let made = &self.stretch.fns[k];
+                made.q == body.q.at().cast() && !body.q.child_ran(made.child)
+            }
+            f => self.known_call(body, at, f).is_some_and(|known| !known.function().ran()),
+        }
+    }
+
+    /// [`Tr::element_walk`] with a function that never ran, as the list was always empty: with something in
+    /// it the code is left.
+    pub(super) fn empty_walk(&mut self, body: &Body<'_, L>, s: &mut State, at: usize, op: EachOp, recv: Iv, first: Option<Iv>) -> Option<Iv> {
+        let (es, len) = (L::JIT_ELEM.filter(|e| e.words.layout.word_size == 8)?, L::JIT_EACH?);
+        if op.lists() && (!body.itself() || es.tags.count_ones() != 1 || body.whole && !self.takes()) {
+            return None;
+        }
+        let bail = if s.writes.is_empty() { body.bail.get() } else { self.flush(body, s, at)? };
+        let first = match first {
+            Some(v) => Some(self.value_num(v, bail)?),
+            None => None,
+        };
+        let obj = self.value_addr(recv, es.tags, bail)?;
+        let count = len(&mut self.fb, obj, bail);
+        let zero = self.fb.f64const(0.0);
+        let none = self.fb.fcmp(FloatCC::Eq, count, zero);
+        self.guard_or(none, bail);
+        Some(match op {
+            EachOp::Any => Iv::Bool(self.i32c(0)),
+            EachOp::All => Iv::Bool(self.i32c(1)),
+            EachOp::Find | EachOp::Visit => Iv::Nil,
+            EachOp::FindIndex => Iv::Num(self.fb.f64const(-1.0)),
+            EachOp::Fold => Iv::Num(first?),
+            EachOp::Filter | EachOp::Map => {
+                self.list_room(obj, count, bail)?;
+                let none = self.ptrc(0);
+                self.listed(body, s, none)?
+            }
+        })
+    }
+
+    /// Where the elements of the list go that a walk over the one at `obj`, of `count` elements, gives.
+    fn list_room(&mut self, obj: V, count: V, bail: Block) -> Option<V> {
+        let f = self.helper(L::JIT_EACH_LIST?.room as usize, &[PTR, PTR, Type::F64], Some(PTR));
+        let room = self.fb.call_fn_with(f, &[self.lang, obj, count], CallEffects::writes(AliasSet::of(ROOM_CLASS)))[0];
+        let null = self.ptrc(0);
+        let some = self.fb.icmp(IntCC::Ne, room, null);
+        self.guard_or(some, bail);
+        Some(room)
+    }
+
+    /// The list of the `n` elements that a walk left.
+    fn listed(&mut self, body: &Body<'_, L>, s: &mut State, n: V) -> Option<Iv> {
+        if !body.whole {
+            return Some(Iv::List(n));
+        }
+        let es = L::JIT_ELEM?;
+        let handle = self.make_list(n)?;
+        let tag = es.tags.trailing_zeros();
+        let top = self.i64c(*es.words.layout.by_tag.get(tag as usize)? as i64);
+        let w = self.fb.binary(BinaryOp::Bor, handle, top);
+        self.fb.learn(w, tag.into());
+        s.owed.push((w, es.words));
+        s.fresh = true;
+        Some(Iv::Word(w, es.words))
+    }
+
     /// The call at `at` of `body` of the element walk `op` over `recv` with `args`, by `stand`, which does
     /// its work.
     #[allow(clippy::too_many_arguments)]
@@ -1309,16 +1377,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         };
         let obj = self.value_addr(recv, es.tags, bail)?;
         let count = len(&mut self.fb, obj, bail);
-        let room = if op.lists() {
-            let f = self.helper(L::JIT_EACH_LIST?.room as usize, &[PTR, PTR, Type::F64], Some(PTR));
-            let room = self.fb.call_fn_with(f, &[self.lang, obj, count], CallEffects::writes(AliasSet::of(ROOM_CLASS)))[0];
-            let null = self.ptrc(0);
-            let some = self.fb.icmp(IntCC::Ne, room, null);
-            self.guard_or(some, bail);
-            Some(room)
-        } else {
-            None
-        };
+        let room = if op.lists() { Some(self.list_room(obj, count, bail)?) } else { None };
 
         let done = self.fb.create_block();
         let ty = match op {
@@ -1408,17 +1467,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             let k = self.fb.binary(BinaryOp::Fadd, k, one);
             self.fb.jump(head, &[k, n]);
             self.fb.switch_to_block(done);
-            if !body.whole {
-                return Some(Iv::List(res));
-            }
-            let handle = self.make_list(res)?;
-            let tag = es.tags.trailing_zeros();
-            let top = self.i64c(*es.words.layout.by_tag.get(tag as usize)? as i64);
-            let w = self.fb.binary(BinaryOp::Bor, handle, top);
-            self.fb.learn(w, tag.into());
-            s.owed.push((w, es.words));
-            s.fresh = true;
-            return Some(Iv::Word(w, es.words));
+            return self.listed(body, s, res);
         }
         if so_far.is_some() {
             let v = self.value_num(v, bail)?;

@@ -337,7 +337,6 @@ pub(super) fn vectorize(f: &mut Function) -> bool {
         if !edits.is_empty() {
             let old = std::mem::take(&mut f.blocks[b].insts);
             let block = &mut f.blocks[b].insts;
-            block.reserve(old.len());
             for i in old {
                 if let Some(new) = edits.remove(&i) {
                     block.extend(new);

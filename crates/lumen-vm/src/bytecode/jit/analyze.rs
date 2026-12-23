@@ -987,6 +987,7 @@ fn catch_of_each<L: Lang>(p: &Frozen<L>, insns: &[(usize, Insn)]) -> Option<Vec<
 pub(super) fn live_before<L: Lang>(p: &Frozen<L>) -> Vec<RegSet> {
     let n = p.max_stack as usize;
     let insns: Vec<(usize, Insn)> = p.insns().collect();
+    let raises = |i: &Insn| i.op().is_none() && L::ext_raises(i);
     let push = |(pc, i): &(usize, Insn)| (i.op() == Some(Op::PushHandler)).then(|| Some((i.target(*pc)?, i.a())))?;
     let catches: Vec<(usize, usize)> = insns.iter().filter_map(push).collect();
     let inner = if catches.is_empty() { None } else { catch_of_each(p, &insns) };
@@ -995,7 +996,8 @@ pub(super) fn live_before<L: Lang>(p: &Frozen<L>) -> Vec<RegSet> {
         let mut changed = false;
         for (k, (pc, i)) in insns.iter().enumerate().rev() {
             let (used, killed) = use_kill(p, i, n);
-            let out = flow(p, *pc, i).0.into_iter().fold(RegSet::default(), |out, t| live.get(t).map_or(out, |l| out.union(l)));
+            let on = if raises(i) { Succs::default() } else { flow(p, *pc, i).0 };
+            let out = on.into_iter().fold(RegSet::default(), |out, t| live.get(t).map_or(out, |l| out.union(l)));
             let mut before = used.union(&out.minus(&killed));
             for &(catch, reg) in catches.iter().filter(|c| inner.as_ref().is_none_or(|inner| inner[k] == Some(c.0))) {
                 let mut there = live.get(catch).copied().unwrap_or_default();

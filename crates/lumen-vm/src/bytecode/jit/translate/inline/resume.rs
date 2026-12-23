@@ -8,6 +8,7 @@ use crate::bytecode::jit::words::MOST_OWED;
 use crate::bytecode::jit::{Frame, RecordKind};
 use crate::bytecode::{run, step, Closure, Thread};
 use crate::exec::tier::{exit, EXIT_RESUME, EXIT_THROW};
+use web_time::Instant;
 
 /// A value a point needs: one that exists, or one still to be made.
 #[derive(Clone, Copy)]
@@ -200,9 +201,16 @@ unsafe extern "C" fn resume_on_words<L: Lang>(frame: *mut Frame<L>, r: *const Re
     let r = &*r;
     let (lang, th) = helpers::parts(frame);
     let own = th.frames.len() - 1;
-    (*miss).left(lang, th, r.levels.first().map_or(0, |l| l.pc));
+    let miss = &*miss;
+    if miss.is_poll() {
+        miss.left(lang, th, r.levels.first().map_or(0, |l| l.pc));
+    }
+    let func = th.stack[th.frames[own].func as usize].clone();
+    let since = Instant::now();
     let thrown = remade(lang, th, r).err();
-    crate::bytecode::jit::words::finish(lang, th, frame, own, thrown.map(|(e, pc)| (e, pc, true)))
+    let w = crate::bytecode::jit::words::finish(lang, th, frame, own, thrown.map(|(e, pc)| (e, pc, true)));
+    miss.left_on_words(lang, &func, since.elapsed().as_nanos() as u64);
+    w
 }
 
 /// [`resume_thrown`] of a function entered on words: what [`resume_on_words`] gives.

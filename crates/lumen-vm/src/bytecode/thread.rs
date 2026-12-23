@@ -764,6 +764,8 @@ impl<L: Lang> Thread<L> {
     /// The native that the innermost frame called made `turns` turns of a loop over a callback
     /// (see `TierCounters::looped`).
     pub fn native_looped(&self, turns: u32) {
+        #[cfg(feature = "jit")]
+        self.jit.turns.set(self.jit.turns.get().saturating_add(turns));
         if let Some(f) = self.frames.last() {
             let p: &Proto<L> = f.proto();
             p.tier.looped(turns, p.code.len());

@@ -4,10 +4,13 @@
 //! costs little by itself, but a loop may have more of them than work. They are tested together on
 //! the way into the loop, and a copy of the loop's usual blocks runs when all come out as they are
 //! expected to: its branches on them are gone. Its rare blocks are those of the loop itself, which
-//! then runs what is left. A test with two usual ways gives a copy for each.
+//! then runs what is left. A test with two usual ways gives a copy for each. The tests that numbers
+//! pass in every iteration when they do at both ends (see [`crate::sweep`]) are made in front of an
+//! inner loop, too.
 
 use crate::cfg::{rare_in_loop, Cfg, Loop};
 use crate::ir::*;
+use crate::sweep::{self, Front, Sweep};
 use crate::unroll::copy_blocks;
 use crate::version::{repair, taken, Fast, Taken, Way};
 
@@ -20,7 +23,7 @@ const MAX_COPIED: usize = 2500;
 /// A loop has a test to drop for every so many instructions.
 const INSTS_PER_TEST: usize = 24;
 /// And this many.
-const MIN_TESTS: usize = 3;
+const MIN_TESTS: usize = 2;
 
 struct Plan {
     header: Block,
@@ -31,6 +34,10 @@ struct Plan {
     expected: Way,
     /// One that has two usual ways.
     either: Option<Value>,
+    /// Those of numbers that change by the same every time.
+    sweep: Option<Sweep>,
+    /// The values made in the loop.
+    made: Vec<bool>,
 }
 
 /// Drop unchanging tests from the loops that have many. `fast` are the copies made for other
@@ -73,6 +80,59 @@ pub(crate) fn unswitch(func: &mut Function, cfg_slot: &mut Option<Cfg>, fast: &[
     changed
 }
 
+/// Give the innermost loops that count in an F64 what every iteration finds to be an integer a copy of
+/// their usual blocks, entered where it is known what they start with: a place for the test that lets
+/// the copy count in an I64 (see [`crate::opt::induction::follow_whole_counters`]). `fast` gets the copies.
+pub(crate) fn open_doors(func: &mut Function, cfg_slot: &mut Option<Cfg>, fast: &mut Vec<Fast>) -> bool {
+    let mut settled: Vec<Block> = fast.iter().flat_map(|c| [c.slow, c.header]).collect();
+    let mut copied = 0;
+    let mut changed = false;
+    for _ in 0..MAX_LOOPS {
+        func.resolve_aliases();
+        let cfg = cfg_slot.get_or_insert_with(|| Cfg::new(func));
+        let loops = cfg.natural_loops();
+        let found = loops.iter().find_map(|lp| {
+            let h = lp.header;
+            let data = &func.blocks[h.index()];
+            if settled.contains(&h) || h == func.entry() || data.cold || data.few_trips || loops.iter().any(|l| l.header != h && lp.blocks.contains(&l.header)) {
+                return None;
+            }
+            let (usual, size) = usual_blocks(func, lp, &rare_in_loop(func, cfg, lp))?;
+            if copied + size > MAX_COPIED || !crate::opt::induction::lacks_door(func, cfg, lp) {
+                return None;
+            }
+            copied += size;
+            Some(Plan { header: h, blocks: lp.blocks.clone(), usual, expected: Way::new(), either: None, sweep: None, made: made_in(func, lp) })
+        });
+        let Some(plan) = found else { break };
+        changed = true;
+        settled.extend(&plan.blocks);
+        let header = copy_for(func, cfg_slot, &plan, &Way::new());
+        settled.push(header);
+        fast.push(Fast { header, fail: plan.header, slow: plan.header });
+    }
+    changed
+}
+
+/// The blocks of `lp` but the `rare` ones, and how many instructions they have, unless that is much.
+fn usual_blocks(func: &Function, lp: &Loop, rare: &[bool]) -> Option<(Vec<Block>, usize)> {
+    let usual: Vec<Block> = lp.blocks.iter().copied().filter(|b| !rare[b.index()]).collect();
+    let size: usize = usual.iter().map(|b| func.blocks[b.index()].insts.len()).sum();
+    (size <= MAX_INSTS && usual.contains(&lp.header)).then_some((usual, size))
+}
+
+/// Which values the blocks of `lp` make.
+fn made_in(func: &Function, lp: &Loop) -> Vec<bool> {
+    let mut made = vec![false; func.values.len()];
+    for b in &lp.blocks {
+        let data = &func.blocks[b.index()];
+        for &v in data.params.iter().chain(data.insts.iter().flat_map(|&i| func.results(i))) {
+            made[v.index()] = true;
+        }
+    }
+    made
+}
+
 /// What to copy of a loop, and how many instructions that makes.
 fn plan(func: &Function, cfg: &Cfg, lp: &Loop) -> Option<(Plan, usize)> {
     let h = lp.header;
@@ -84,16 +144,15 @@ fn plan(func: &Function, cfg: &Cfg, lp: &Loop) -> Option<(Plan, usize)> {
     for b in &lp.blocks {
         inside[b.index()] = true;
     }
-    let usual: Vec<Block> = lp.blocks.iter().copied().filter(|b| !rare[b.index()]).collect();
-    let size: usize = usual.iter().map(|b| func.blocks[b.index()].insts.len()).sum();
-    if size > MAX_INSTS || !usual.contains(&h) {
-        return None;
-    }
-    let mut changes = vec![false; func.values.len()];
-    for b in &lp.blocks {
-        let data = &func.blocks[b.index()];
-        for &v in data.params.iter().chain(data.insts.iter().flat_map(|&i| func.results(i))) {
-            changes[v.index()] = true;
+    let (usual, size) = usual_blocks(func, lp, &rare)?;
+    let made = made_in(func, lp);
+    let mut changes = made.clone();
+    for &i in lp.blocks.iter().flat_map(|b| &func.blocks[b.index()].insts) {
+        let (data, results) = (func.inst(i), func.results(i));
+        if results.len() == 1 && data.is_pure() {
+            let mut same = true;
+            data.for_each_arg(|a| same &= !changes[func.resolve(a).index()]);
+            changes[results[0].index()] = !same;
         }
     }
     // Each test, the way it is expected to go when there is one, and how many branches it decides.
@@ -125,14 +184,17 @@ fn plan(func: &Function, cfg: &Cfg, lp: &Loop) -> Option<(Plan, usize)> {
             None => tests.push((cond, slot, 1)),
         }
     }
+    let inner = !cfg.natural_loops().iter().any(|l| l.header != h && inside[l.header.index()]);
+    let sweep = inner.then(|| sweep::find(func, cfg, lp, &usual, &rare, &changes)).flatten();
     let either = tests.iter().filter(|t| t.1.is_none()).max_by_key(|t| t.2).map(|t| (t.0, t.2));
     let expected: Way = tests.iter().filter_map(|t| Some((t.0, t.1?))).collect();
-    let dropped = tests.iter().filter(|t| t.1.is_some()).map(|t| t.2).sum::<usize>() + either.map_or(0, |e| e.1);
+    let dropped = tests.iter().filter(|t| t.1.is_some()).map(|t| t.2).sum::<usize>() + either.map_or(0, |e| e.1)
+        + sweep.as_ref().map_or(0, Sweep::len);
     if dropped < MIN_TESTS || dropped * INSTS_PER_TEST < size {
         return None;
     }
     let size = if either.is_some() { 2 * size } else { size };
-    Some((Plan { header: h, blocks: lp.blocks.clone(), usual, expected, either: either.map(|e| e.0) }, size))
+    Some((Plan { header: h, blocks: lp.blocks.clone(), usual, expected, either: either.map(|e| e.0), sweep, made }, size))
 }
 
 /// Enter the loop of `plan` through a test of `way`, and a copy without the branches it decides when
@@ -148,9 +210,13 @@ fn copy_for(func: &mut Function, cfg_slot: &mut Option<Cfg>, plan: &Plan, way: &
         let (data, old) = (func.blocks[b.index()].clone(), &mut func.blocks[twin.index()]);
         (old.few_trips, old.trips) = (data.few_trips, data.trips);
         let t = func.terminator(twin).expect("a loop block ends in a branch");
-        if let InstData::Brif { cond, then, else_ } = func.inst(t) {
-            let cond = func.resolve(*cond);
-            if let Some(&(_, slot)) = way.iter().find(|w| w.0 == cond) {
+        let cond = func.terminator(b).and_then(|t| match func.inst(t) {
+            InstData::Brif { cond, .. } => Some(func.resolve(*cond)),
+            _ => None,
+        });
+        let swept = plan.sweep.as_ref().and_then(|s| s.way(b));
+        if let InstData::Brif { then, else_, .. } = func.inst(t) {
+            if let Some(slot) = swept.or_else(|| way.iter().find(|w| Some(w.0) == cond).map(|w| w.1)) {
                 let dest = if slot == 0 { then.clone() } else { else_.clone() };
                 func.insts[t.index()] = InstData::Jump { dest };
             }
@@ -169,15 +235,29 @@ fn copy_for(func: &mut Function, cfg_slot: &mut Option<Cfg>, plan: &Plan, way: &
         let ty = func.value_type(p);
         func.append_block_param(door, ty)
     }).collect();
-    let cond = taken(func, door, way, &mut Taken::default(), |v| v);
-    let enter = func.make_inst(InstData::Brif {
-        cond,
-        then: BlockCall { block: copy, args: args.clone() },
-        else_: BlockCall { block: h, args },
-    });
+    let mut front = Front::new(func, door, h, &args, &plan.made);
+    let mut way: Way = way.iter().map(|&(v, slot)| (front.first(v), slot)).collect();
+    if let Some(sweep) = &plan.sweep {
+        way.extend(sweep.conditions(&mut front).into_iter().map(|c| (c, 0)));
+    }
+    // Without a test of its own it is a place for one, in front of the copy alone.
+    let inside = way.is_empty().then(|| func.create_block());
+    let cond = if way.is_empty() {
+        let yes = func.make_inst(InstData::Iconst { ty: Type::I32, imm: 1 });
+        func.blocks[door.index()].insts.push(yes);
+        func.results(yes)[0]
+    } else {
+        taken(func, door, &way, &mut Taken::default(), |v| v)
+    };
+    let mut to = BlockCall { block: copy, args: args.clone() };
+    if let Some(inside) = inside {
+        let on = func.make_inst(InstData::Jump { dest: std::mem::replace(&mut to, BlockCall { block: inside, args: ValueList::new() }) });
+        func.blocks[inside.index()].insts.push(on);
+    }
+    let enter = func.make_inst(InstData::Brif { cond, then: to, else_: BlockCall { block: h, args } });
     func.blocks[door.index()].insts.push(enter);
     let at = func.layout.iter().position(|&b| b == h).unwrap_or(func.layout.len());
-    func.layout.splice(at..at, std::iter::once(door).chain(plan.usual.iter().map(|b| twins[b])));
+    func.layout.splice(at..at, std::iter::once(door).chain(inside).chain(plan.usual.iter().map(|b| twins[b])));
     let updated = Cfg::new(func);
     // (The ways not taken.)
     func.layout.retain(|&b| updated.is_reachable(b));

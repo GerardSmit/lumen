@@ -92,7 +92,7 @@ struct Test {
     slot: usize,
 }
 
-fn find(f: &Function, cfg: &Cfg, b: Block) -> Option<Test> {
+fn find(f: &Function, cfg: &Cfg, b: Block, counts: &[bool]) -> Option<Test> {
     if f.blocks[b.index()].cold {
         return None;
     }
@@ -117,19 +117,25 @@ fn find(f: &Function, cfg: &Cfg, b: Block) -> Option<Test> {
     }
     let mut other = None;
     terms(f, cfg, sum, DEPTH, &mut other)?;
-    let other = other.filter(|&o| o != sum)?;
+    let other = other.filter(|&o| o != sum && !counts[o.index()])?;
     Some(Test { block: b, sum, whole, other, slot })
 }
 
-/// Test the other number of sums instead of the sums in loops; whether there were any.
-pub(super) fn test_terms(f: &mut Function, cfg_slot: &mut Option<Cfg>) -> bool {
+/// Test the other number of sums instead of the sums in loops; whether there were any. Those of what a
+/// loop counts are left alone unless `all` are asked for, as a counter is best found to be an integer in
+/// front of the loop.
+pub(super) fn test_terms(f: &mut Function, cfg_slot: &mut Option<Cfg>, all: bool) -> bool {
     f.resolve_aliases();
     let cfg = cfg_slot.take().unwrap_or_else(|| Cfg::new(f));
     let mut again = vec![false; f.blocks.len()];
-    for b in cfg.natural_loops().iter().flat_map(|lp| &lp.blocks) {
-        again[b.index()] = true;
+    let mut counts = vec![false; f.values.len()];
+    for lp in cfg.natural_loops() {
+        lp.blocks.iter().for_each(|b| again[b.index()] = true);
+        if !all {
+            f.blocks[lp.header.index()].params.iter().for_each(|p| counts[p.index()] = true);
+        }
     }
-    let mut tests: Vec<Test> = cfg.rpo.iter().filter(|b| again[b.index()]).filter_map(|&b| find(f, &cfg, b)).collect();
+    let mut tests: Vec<Test> = cfg.rpo.iter().filter(|b| again[b.index()]).filter_map(|&b| find(f, &cfg, b, &counts)).collect();
     tests.truncate(MAX_TESTS);
     if tests.is_empty() {
         *cfg_slot = Some(cfg);

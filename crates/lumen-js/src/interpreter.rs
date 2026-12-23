@@ -4051,19 +4051,22 @@ impl Interp {
     fn str_key_slot(&self, props: &Props, lkey: &crate::lstr::LStr) -> Option<usize> {
         let shape = props.shape();
         let mix = ((shape as u64).wrapping_mul(STR_KEY_MIX) >> 48) as usize;
-        let h = (mix ^ (lkey.as_ptr() as usize >> 4)) % STR_KEY_IC_LEN;
+        let h = (mix ^ (lkey.as_ptr() as usize >> 4)) % STR_KEY_IC_LEN & !1;
         // SAFETY: the ways are a separate allocation owned by the memo, accessed on this
         // thread only; `slot_of` never reaches the memo and no reference into it escapes.
-        let way = unsafe { &mut *self.str_key_ic.ways.add(h) };
-        if way.shape != shape || way.key.as_ref().is_none_or(|k| k.as_ptr() != lkey.as_ptr()) {
+        let ways = unsafe { &mut *self.str_key_ic.ways.add(h).cast::<[StrKeyMemo; 2]>() };
+        let known = |way: &StrKeyMemo| way.shape == shape && way.key.as_ref().is_some_and(|k| k.as_ptr() == lkey.as_ptr());
+        let at = ways.iter().position(known).unwrap_or_else(|| {
+            ways.swap(0, 1);
             // A non-index key's slot is a named one, and the shape pins which names there are.
-            *way = StrKeyMemo {
+            ways[0] = StrKeyMemo {
                 key: Some(lkey.clone()),
                 shape,
                 slot: props.slot_of(lkey.as_str()).map_or(StrKeyMemo::ABSENT, |s| s as u32),
             };
-        }
-        (way.slot != StrKeyMemo::ABSENT).then_some(way.slot as usize)
+            0
+        });
+        (ways[at].slot != StrKeyMemo::ABSENT).then_some(ways[at].slot as usize)
     }
 
     /// `o[key] = v` for a String `key` that is not an array index, when `o` is plain and either
@@ -10234,8 +10237,8 @@ impl Default for Interp {
     }
 }
 
-/// [`Interp::str_key_ic`]'s way count (a power of two) and shape multiplier: way
-/// `((shape * STR_KEY_MIX) >> 48 ^ key >> 4) % STR_KEY_IC_LEN`, which native code
+/// [`Interp::str_key_ic`]'s way count (a power of two) and shape multiplier: an entry is in way
+/// `((shape * STR_KEY_MIX) >> 48 ^ key >> 4) % STR_KEY_IC_LEN & !1` or the next one, which native code
 /// computes inline too.
 #[cfg(feature = "compiler")]
 pub(crate) const STR_KEY_IC_LEN: usize = 2048;
@@ -10264,8 +10267,8 @@ impl StrKeyMemo {
     pub(crate) const ABSENT: u32 = u32::MAX;
 }
 
-/// [`Interp::fast_get_str`]'s direct-mapped memo of own-property slots by (shape id, key
-/// string identity). The ways never move, so native code probes them in place.
+/// [`Interp::fast_get_str`]'s memo of own-property slots by (shape id, key string identity), two ways
+/// for each hash. The ways never move, so native code probes them in place.
 #[cfg(feature = "compiler")]
 pub(crate) struct StrKeyIc {
     pub(crate) ways: *mut StrKeyMemo,

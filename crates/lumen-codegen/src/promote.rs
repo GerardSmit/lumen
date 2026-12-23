@@ -254,7 +254,7 @@ fn bits_of_number(func: &Function, v: Value) -> bool {
 /// Appends instructions to a block under construction.
 struct Out<'a> {
     func: &'a mut Function,
-    insts: Vec<Inst>,
+    insts: InstList,
 }
 
 impl Out<'_> {
@@ -447,7 +447,7 @@ fn apply(func: &mut Function, cfg: &Cfg, lp: &Loop, words: &[Word]) {
             now
         };
         let insts = std::mem::take(&mut func.blocks[b.index()].insts);
-        let mut out = Out { insts: Vec::with_capacity(insts.len()), func };
+        let mut out = Out { insts: InstList::new(), func };
         for i in insts {
             let (kind, addr, offset, value) = match *out.func.inst(i) {
                 InstData::Load { kind, addr, offset } => (kind, addr, offset, None),

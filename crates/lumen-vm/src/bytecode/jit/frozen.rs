@@ -277,6 +277,10 @@ pub(super) struct Frozen<L: Lang> {
     pub on_words: bool,
     /// Its loops run in its own code only ([`Lang::jit_apart`]).
     pub apart: bool,
+    /// Whether a call of it ran.
+    ran: bool,
+    /// The functions in it of which no call ran.
+    idle: Box<[u32]>,
     /// What a compile of it would start from, where that is asked.
     pub hints: Option<Box<Hints>>,
     children: Vec<(u32, *const Frozen<L>)>,
@@ -297,6 +301,10 @@ impl<L: Lang> Text<L> for Frozen<L> {
     fn captures(&self, k: usize) -> usize {
         self.whole().protos[k].nupvals as usize
     }
+}
+
+fn has_run<L: Lang>(p: &Proto<L>) -> bool {
+    !p.shell && p.tier.calls.get() != 0
 }
 
 impl<L: Lang> Frozen<L> {
@@ -325,6 +333,8 @@ impl<L: Lang> Frozen<L> {
             native: p.jit.dentry.get() != 0 || p.jit.pending.borrow().is_some(),
             on_words: super::may_take_words(p),
             apart: false,
+            ran: has_run(p),
+            idle: p.protos.iter().enumerate().filter(|(_, q)| !has_run(q)).map(|(k, _)| k as u32).collect(),
             hints: None,
             children: Vec::new(),
             functions: Vec::new(),
@@ -372,6 +382,16 @@ impl<L: Lang> Frozen<L> {
     /// The function that its `NewClosure` of `k` makes, if building may look into it.
     pub fn child(&self, k: usize) -> Option<&Frozen<L>> {
         find(&self.children, k)
+    }
+
+    /// Whether a call of it ran.
+    pub fn ran(&self) -> bool {
+        self.ran
+    }
+
+    /// Whether a call of the function that its `NewClosure` of `k` makes ran.
+    pub fn child_ran(&self, k: usize) -> bool {
+        !self.idle.contains(&(k as u32))
     }
 
     /// What the closure of it that code is for captured, if that is one.
@@ -467,6 +487,8 @@ struct Fixed {
 /// What the calls of a function did so far (see [`ProtoJit`](super::ProtoJit)), by the last words of the
 /// instructions.
 pub(super) struct Notes<L: Lang> {
+    /// `ProtoJit::noted` as it was for them.
+    pub(super) noted: u32,
     pub(super) natives: Vec<NativeSite>,
     pub(super) passes: Vec<PassSite>,
     pub(super) math: Vec<MathSite>,
@@ -504,6 +526,11 @@ impl<L: Lang> Seen<L> {
     /// loop with it needs its slow way.
     pub fn often_slow(&self, last: usize) -> bool {
         self.declined.get(last).is_some_and(|&n| n >= super::OFTEN_SLOW)
+    }
+
+    /// How much was known of the calls: see `ProtoJit::noted`.
+    pub fn noted(&self) -> u32 {
+        self.notes.noted
     }
 
     /// The native every call so far of the instruction ending at `last` ran.

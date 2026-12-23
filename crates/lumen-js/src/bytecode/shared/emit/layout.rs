@@ -1932,15 +1932,26 @@ impl Keyed {
         let mixed = bin_imm(fb, BinaryOp::Ushr, Type::I64, mixed, 48);
         let low = bin_imm(fb, BinaryOp::Ushr, Type::I64, self.text, 4);
         let at = fb.binary(BinaryOp::Bxor, mixed, low);
-        let at = bin_imm(fb, BinaryOp::Band, Type::I64, at, STR_KEY_IC_LEN as i64 - 1);
-        let way = fb.scaled_addr(self.ways, at, std::mem::size_of::<StrKeyMemo>() as i64);
-        let key = fb.load_with(MemKind::I64, way, offset_of!(StrKeyMemo, key) as i32, memo);
-        let ok = fb.icmp(IntCC::Eq, key, self.text);
-        guard(fb, ok, miss);
-        let of = fb.load_with(MemKind::I64U32, way, offset_of!(StrKeyMemo, shape) as i32, memo);
-        let ok = fb.icmp(IntCC::Eq, of, shape);
-        guard(fb, ok, miss);
-        fb.load_with(MemKind::I64U32, way, offset_of!(StrKeyMemo, slot) as i32, memo)
+        let at = bin_imm(fb, BinaryOp::Band, Type::I64, at, STR_KEY_IC_LEN as i64 - 2);
+        let size = std::mem::size_of::<StrKeyMemo>();
+        let ways = fb.scaled_addr(self.ways, at, size as i64);
+        let (second, got) = (fb.create_block(), fb.create_block());
+        let slot = fb.append_block_param(got, Type::I64);
+        for (way, other) in [(0, second), (size, miss)] {
+            let key = fb.load_with(MemKind::I64, ways, (way + offset_of!(StrKeyMemo, key)) as i32, memo);
+            let ok = fb.icmp(IntCC::Eq, key, self.text);
+            guard(fb, ok, other);
+            let of = fb.load_with(MemKind::I64U32, ways, (way + offset_of!(StrKeyMemo, shape)) as i32, memo);
+            let ok = fb.icmp(IntCC::Eq, of, shape);
+            guard(fb, ok, other);
+            let known = fb.load_with(MemKind::I64U32, ways, (way + offset_of!(StrKeyMemo, slot)) as i32, memo);
+            fb.jump(got, &[known]);
+            if way == 0 {
+                fb.switch_to_block(second);
+            }
+        }
+        fb.switch_to_block(got);
+        slot
     }
 }
 

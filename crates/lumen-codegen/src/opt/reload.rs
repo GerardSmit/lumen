@@ -39,9 +39,14 @@ fn left(b: usize, c: usize) -> u32 {
 fn versions(func: &Function, cfg: &Cfg, writes: &[u32]) -> Option<Vec<Versions>> {
     let mut at = vec![[0; CLASSES]; func.blocks.len()];
     let mut seen = vec![false; func.blocks.len()];
+    // Those that a way in may tell something new.
+    let mut open = vec![true; func.blocks.len()];
     for _ in 0..ROUNDS {
         let mut changed = false;
         for &b in &cfg.rpo {
+            if !std::mem::take(&mut open[b.index()]) {
+                continue;
+            }
             let mut now: Option<Versions> = None;
             for &p in &cfg.preds[b.index()] {
                 if !seen[p.index()] {
@@ -78,9 +83,14 @@ fn versions(func: &Function, cfg: &Cfg, writes: &[u32]) -> Option<Vec<Versions>>
                     }
                 }
             }
-            changed |= !seen[b.index()] || at[b.index()] != now;
-            at[b.index()] = now;
-            seen[b.index()] = true;
+            if !seen[b.index()] || at[b.index()] != now {
+                at[b.index()] = now;
+                seen[b.index()] = true;
+                changed = true;
+                for &s in &cfg.succs[b.index()] {
+                    open[s.index()] = true;
+                }
+            }
         }
         if !changed {
             return Some(at);

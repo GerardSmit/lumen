@@ -132,11 +132,12 @@ impl Run {
     /// Put the test for `all` in the place of those that do not change; the others follow it.
     fn replace(self, f: &mut Function, all: Value) {
         let b = self.steps[0].block;
-        let mut between = Vec::new();
+        let mut between = InstList::new();
         for s in &self.steps[1..] {
             let insts = &mut f.blocks[s.block.index()].insts;
             let end = insts.len() - 1;
-            between.extend(insts.drain(..end));
+            between.extend_from_slice(&insts[..end]);
+            insts.splice(..end, []);
         }
         let insts = &mut f.blocks[b.index()].insts;
         let end = insts.len() - 1;

@@ -10,6 +10,7 @@ use crate::cfg::Cfg;
 use crate::eval;
 use crate::ir::*;
 use lumen_common::fasthash::FastMap;
+use std::rc::Rc;
 
 mod choices;
 mod flow;
@@ -145,13 +146,7 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
     let fast = level == OptLevel::Fast;
     let grow_to = crate::version::growth_limit(crate::version::live_insts(func));
     // CFG and natural loops are valid until a pass changes an edge.
-    pass!("reachable", {
-        if let Some(graph) = &cfg {
-            func.layout.retain(|&b| graph.is_reachable(b));
-        } else {
-            remove_unreachable(func);
-        }
-    });
+    pass!("reachable", keep_reachable(func, &mut cfg));
     if !fast && pass!("reducible", crate::reducible::split_entries(func)) {
         cfg = None;
     }
@@ -165,12 +160,12 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
     }
     pass!("gvn", gvn_cached(func, &mut cfg));
     // GVN invalidates cfg only after a terminator changes.
-    let mut dirty = cfg.is_none() && pass!("reachable", remove_unreachable(func));
+    let mut dirty = cfg.is_none() && pass!("reachable", keep_reachable(func, &mut cfg));
     dirty |= pass!("params", simplify_params(func));
     if speed && pass!("thread", thread::thread(func, &mut cfg)) {
         pass!("gvn", gvn_cached(func, &mut cfg));
         if cfg.is_none() {
-            pass!("reachable", remove_unreachable(func));
+            pass!("reachable", keep_reachable(func, &mut cfg));
         }
         pass!("params", simplify_params(func));
         dirty = true;
@@ -190,7 +185,7 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
             if pass!("integers", integers::keep_integers(func, &mut cfg, &[])) {
                 pass!("gvn", gvn_cached(func, &mut cfg));
                 if cfg.is_none() {
-                    pass!("reachable", remove_unreachable(func));
+                    pass!("reachable", keep_reachable(func, &mut cfg));
                 }
                 pass!("params", simplify_params(func));
                 dirty = true;
@@ -200,7 +195,7 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
             pass!("params", simplify_params(func));
             pass!("gvn", gvn_cached(func, &mut cfg));
             if cfg.is_none() {
-                pass!("reachable", remove_unreachable(func));
+                pass!("reachable", keep_reachable(func, &mut cfg));
             }
             pass!("params", simplify_params(func));
             dirty = true;
@@ -212,7 +207,7 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
             if speed && pass!("reload", reload::reload(func, &mut cfg)) | forwarded {
                 pass!("gvn", gvn_cached(func, &mut cfg));
                 if cfg.is_none() {
-                    pass!("reachable", remove_unreachable(func));
+                    pass!("reachable", keep_reachable(func, &mut cfg));
                 }
                 pass!("params", simplify_params(func));
                 dirty = true;
@@ -236,7 +231,7 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
                     // invariant there.
                     if versioned {
                         // The passes below keep the arguments of reachable branches alone in step.
-                        pass!("reachable", remove_unreachable(func));
+                        pass!("reachable", keep_reachable(func, &mut cfg));
                         pass!("params", simplify_params(func));
                         pass!("forward", forward_loads(func, &mut cfg, level));
                         if pass!("reload", reload::reload(func, &mut cfg)) {
@@ -252,7 +247,7 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
                     // Not before, as an iteration has fewer tests now. What the copies read by their
                     // number is invariant in the loop around them, for the next round.
                     promoted |= pass!("peel", crate::unroll::peel(func, &mut cfg));
-                    let summed = pass!("sums", sums::test_terms(func, &mut cfg));
+                    let summed = pass!("sums", sums::test_terms(func, &mut cfg, false));
                     if !promoted && !versioned && !summed {
                         break;
                     }
@@ -262,12 +257,12 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
                         pass!("params", simplify_params(func));
                         pass!("gvn", gvn_cached(func, &mut cfg));
                         if cfg.is_none() {
-                            pass!("reachable", remove_unreachable(func));
+                            pass!("reachable", keep_reachable(func, &mut cfg));
                         }
                         if !pass!("settle", crate::settle::settle_guards(func, &mut cfg, &copies)) {
                             break;
                         }
-                        pass!("reachable", remove_unreachable(func));
+                        pass!("reachable", keep_reachable(func, &mut cfg));
                         pass!("params", simplify_params(func));
                         pass!("licm", crate::licm::licm_cached(func, &mut cfg));
                     }
@@ -276,7 +271,7 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
                     if versioned && pass!("whole", induction::follow_whole_counters(func, &mut cfg, &copies)) {
                         pass!("gvn", gvn_cached(func, &mut cfg));
                         if cfg.is_none() {
-                            pass!("reachable", remove_unreachable(func));
+                            pass!("reachable", keep_reachable(func, &mut cfg));
                         }
                         pass!("params", simplify_params(func));
                     }
@@ -290,14 +285,16 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
                 dirty |= pass!("unpack", unpack_params(func));
                 // What nothing reads any more would still take numbers for floating-point ones.
                 pass!("dce", dce(func));
+                dirty |= pass!("doors", crate::unswitch::open_doors(func, &mut cfg, &mut copies));
                 dirty |= pass!("whole", induction::follow_whole_counters(func, &mut cfg, &copies));
+                dirty |= pass!("sums", sums::test_terms(func, &mut cfg, true));
                 let graph = cfg.get_or_insert_with(|| Cfg::new(func));
                 dirty |= pass!("small", induction::follow_small_counters(func, graph));
                 dirty |= pass!("integers", integers::keep_integers(func, &mut cfg, &copies));
                 dirty |= pass!("starts", integers::bound_starts(func, &mut cfg, &copies));
-                dirty |= pass!("unswitch", crate::unswitch::unswitch(func, &mut cfg, &copies));
                 let graph = cfg.get_or_insert_with(|| Cfg::new(func));
                 dirty |= pass!("limits", induction::whole_limits(func, graph));
+                dirty |= pass!("unswitch", crate::unswitch::unswitch(func, &mut cfg, &copies));
             }
         }
     }
@@ -326,7 +323,7 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
     if dirty && !fast {
         pass!("gvn", gvn_cached(func, &mut cfg));
         if cfg.is_none() {
-            pass!("reachable", remove_unreachable(func));
+            pass!("reachable", keep_reachable(func, &mut cfg));
         }
         pass!("params", simplify_params(func));
     }
@@ -334,7 +331,7 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
     if speed && pass!("implied", thread::drop_implied(func, &mut cfg)) | pass!("thread", thread::thread(func, &mut cfg)) {
         pass!("gvn", gvn_cached(func, &mut cfg));
         if cfg.is_none() {
-            pass!("reachable", remove_unreachable(func));
+            pass!("reachable", keep_reachable(func, &mut cfg));
         }
         pass!("params", simplify_params(func));
     }
@@ -351,7 +348,7 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
     }
     pass!("dce", dce(func));
     if speed && pass!("gather", gather::gather(func, &mut cfg)) {
-        pass!("reachable", remove_unreachable(func));
+        pass!("reachable", keep_reachable(func, &mut cfg));
     }
     if speed {
         pass!("tops", compare_tops(func));
@@ -520,6 +517,14 @@ pub fn invert_negated_branches(func: &mut Function) -> bool {
     changed
 }
 
+/// [`remove_unreachable`] by `cfg`, which describes `func` afterwards.
+fn keep_reachable(func: &mut Function, cfg: &mut Option<Cfg>) -> bool {
+    let graph = cfg.get_or_insert_with(|| Cfg::new(func));
+    let before = func.layout.len();
+    func.layout.retain(|&b| graph.is_reachable(b));
+    func.layout.len() != before
+}
+
 /// Drop blocks the entry cannot reach; whether any went.
 pub fn remove_unreachable(func: &mut Function) -> bool {
     let seen = crate::cfg::reachable(func);
@@ -545,7 +550,7 @@ fn incoming_condition(func: &Function, cfg: &Cfg, b: Block) -> Option<(Value, bo
     (taken != (else_.block == b)).then_some((*cond, taken))
 }
 
-/// Every block's incoming branch edges as (terminator, successor slot), in one allocation.
+/// The branch edges into every block with parameters as (terminator, successor slot), in one allocation.
 struct Incoming {
     ranges: Vec<(u32, u32)>,
     edges: Vec<(Inst, u32)>,
@@ -560,10 +565,16 @@ impl Incoming {
 
 fn incoming_all(func: &Function) -> Incoming {
     let mut ranges = vec![(0u32, 0u32); func.blocks.len()];
+    let mut passing = Vec::new();
     for &b in &func.layout {
         if let Some(t) = func.terminator(b) {
-            for c in func.inst(t).successors() {
+            let mut passes = false;
+            for c in func.inst(t).successors().iter().filter(|c| !c.args.is_empty()) {
                 ranges[c.block.index()].1 += 1;
+                passes = true;
+            }
+            if passes {
+                passing.push(t);
             }
         }
     }
@@ -574,13 +585,11 @@ fn incoming_all(func: &Function) -> Incoming {
         r.1 = 0;
     }
     let mut edges = vec![(Inst(0), 0u32); total as usize];
-    for &b in &func.layout {
-        if let Some(t) = func.terminator(b) {
-            for (i, c) in func.inst(t).successors().iter().enumerate() {
-                let r = &mut ranges[c.block.index()];
-                edges[(r.0 + r.1) as usize] = (t, i as u32);
-                r.1 += 1;
-            }
+    for t in passing {
+        for (i, c) in func.inst(t).successors().iter().enumerate().filter(|(_, c)| !c.args.is_empty()) {
+            let r = &mut ranges[c.block.index()];
+            edges[(r.0 + r.1) as usize] = (t, i as u32);
+            r.1 += 1;
         }
     }
     Incoming { ranges, edges }
@@ -625,19 +634,24 @@ pub fn simplify_params(func: &mut Function) -> bool {
         return false;
     }
     let incoming = incoming_all(func);
-    let mut found = SameParams::new(func, &work, &incoming);
-    let all: Vec<u32> = (0..found.params.len() as u32).collect();
-    found.solve(&all, 0);
+    let params: Vec<Value> = work.iter().flat_map(|b| &func.blocks[b.index()].params).copied().collect();
+    let mut found = SameParams::new(func, &work, &params, &incoming);
+    let open = found.undecided();
+    if open.is_empty() {
+        return false;
+    }
+    found.solve(&open, 0);
+    let is = found.is;
     let mut any_change = false;
     let mut drop: Vec<bool> = Vec::new();
     let mut at = 0;
     for &b in &work {
         let n = func.blocks[b.index()].params.len();
         drop.clear();
-        drop.extend((at..at + n).map(|p| found.is[p] != found.params[p]));
+        drop.extend((at..at + n).map(|p| is[p] != params[p]));
         if drop.contains(&true) {
             for p in (at..at + n).filter(|&p| drop[p - at]) {
-                func.replace_uses(found.params[p], found.is[p]);
+                func.replace_uses(params[p], is[p]);
             }
             remove_params(func, b, &drop, incoming.of(b));
             any_change = true;
@@ -653,14 +667,12 @@ pub fn simplify_params(func: &mut Function) -> bool {
 /// What [`simplify_params`] knows of the parameters, numbered in block order. Groups of parameters
 /// that pass values to each other are looked at after what they are given from outside.
 struct SameParams {
-    params: Vec<Value>,
     /// The value each parameter always holds: itself while no other is known.
     is: Vec<Value>,
-    /// By value: 1 + the number of the parameter it is, 0 for others.
-    number: Vec<u32>,
-    /// By parameter: where its arguments start in `args`.
-    from: Vec<u32>,
-    args: Vec<Value>,
+    /// By parameter: where its first argument is in `args`, how far apart they are, and how many.
+    given: Vec<(u32, u32, u32)>,
+    /// The arguments, one edge after the other: values, or numbers of parameters with [`PARAM`].
+    args: Vec<u32>,
     /// By parameter: the set being looked at that it is in, 0 for none.
     set: Vec<u32>,
     sets: u32,
@@ -669,55 +681,90 @@ struct SameParams {
     low: Vec<u32>,
 }
 
+const PARAM: u32 = 1 << 31;
+
 /// Groups within groups that are looked at, at most.
 const MAX_GROUPS: usize = 16;
 
 impl SameParams {
-    fn new(func: &Function, work: &[Block], incoming: &Incoming) -> SameParams {
-        let params: Vec<Value> = work.iter().flat_map(|b| &func.blocks[b.index()].params).copied().collect();
-        let mut number = vec![0; func.values.len()];
+    fn new(func: &Function, work: &[Block], params: &[Value], incoming: &Incoming) -> SameParams {
+        // By value: 1 + the number of the parameter it is, 0 for others.
+        let mut number = vec![0u32; func.values.len()];
         for (n, p) in params.iter().enumerate() {
             number[p.index()] = n as u32 + 1;
         }
-        let mut from = Vec::with_capacity(params.len() + 1);
-        let mut args = Vec::new();
-        for b in work {
-            for i in 0..func.blocks[b.index()].params.len() {
-                from.push(args.len() as u32);
-                args.extend(incoming.of(*b).iter().map(|&(t, slot)| func.resolve(func.inst(t).successors()[slot as usize].args[i])));
+        let mut given = Vec::with_capacity(params.len());
+        let mut args: Vec<u32> = Vec::new();
+        for &b in work {
+            let (n, edges) = (func.blocks[b.index()].params.len() as u32, incoming.of(b));
+            given.extend((0..n).map(|i| (args.len() as u32 + i, n, edges.len() as u32)));
+            for &(t, slot) in edges {
+                args.extend(func.inst(t).successors()[slot as usize].args.iter().map(|&a| {
+                    let a = func.resolve(a);
+                    match number[a.index()] {
+                        0 => a.0,
+                        n => (n - 1) | PARAM,
+                    }
+                }));
             }
         }
-        from.push(args.len() as u32);
         let n = params.len();
-        SameParams { is: params.clone(), params, number, from, args, set: vec![0; n], sets: 0, order: vec![0; n], low: vec![0; n] }
+        SameParams { is: params.to_vec(), given, args, set: vec![0; n], sets: 0, order: Vec::new(), low: Vec::new() }
     }
 
-    fn args_of(&self, p: u32) -> std::ops::Range<usize> {
-        self.from[p as usize] as usize..self.from[p as usize + 1] as usize
+    /// The parameters that do not plainly hold different values: two that are none of a parameter, or
+    /// one of a parameter that does.
+    fn undecided(&mut self) -> Vec<u32> {
+        let mut open: Vec<u32> = (0..self.given.len() as u32).collect();
+        for _ in 0..3 {
+            let before = open.len();
+            open.retain(|&p| {
+                let (start, step, count) = self.given[p as usize];
+                let mut same = u32::MAX;
+                for k in 0..count {
+                    let a = self.args[(start + k * step) as usize];
+                    if a == same || a == p | PARAM || a & PARAM != 0 && self.set[(a & !PARAM) as usize] == 0 {
+                        continue;
+                    }
+                    if same != u32::MAX {
+                        self.set[p as usize] = 1;
+                        return false;
+                    }
+                    same = a;
+                }
+                true
+            });
+            if open.len() == before {
+                break;
+            }
+        }
+        self.sets = 1;
+        open
     }
 
-    /// The number of the parameter `args[a]` is when it is in `set`.
-    fn inside(&self, a: usize, set: u32) -> Option<u32> {
-        let p = self.number[self.args[a].index()].checked_sub(1)?;
-        (self.set[p as usize] == set).then_some(p)
+    /// The number of the parameter the argument `a` is when it is in `set`.
+    fn inside(&self, a: u32, set: u32) -> Option<u32> {
+        (a & PARAM != 0 && self.set[(a & !PARAM) as usize] == set).then_some(a & !PARAM)
     }
 
     /// Strongly connected groups of `members`, those they take values from first (Tarjan).
     fn solve(&mut self, members: &[u32], deep: usize) {
         self.sets += 1;
         let set = self.sets;
+        self.order.resize(self.is.len(), 0);
+        self.low.resize(self.is.len(), 0);
         for &p in members {
             self.set[p as usize] = set;
             self.order[p as usize] = 0;
         }
         let mut reached = 0;
         let mut open: Vec<u32> = Vec::new();
-        let mut path: Vec<(u32, usize)> = Vec::new();
+        let mut path: Vec<(u32, u32)> = Vec::new();
         for &root in members {
             if self.order[root as usize] != 0 || self.set[root as usize] != set {
                 continue;
             }
-            path.push((root, self.from[root as usize] as usize));
+            path.push((root, 0));
             while let Some(&mut (p, ref mut next)) = path.last_mut() {
                 let at = p as usize;
                 if self.order[at] == 0 {
@@ -726,12 +773,12 @@ impl SameParams {
                     self.low[at] = reached;
                     open.push(p);
                 }
-                let a = *next;
-                if a < self.from[at + 1] as usize {
+                let (k, (start, step, count)) = (*next, self.given[at]);
+                if k < count {
                     *next += 1;
-                    if let Some(q) = self.inside(a, set) {
+                    if let Some(q) = self.inside(self.args[(start + k * step) as usize], set) {
                         match self.order[q as usize] {
-                            0 => path.push((q, self.from[q as usize] as usize)),
+                            0 => path.push((q, 0)),
                             o => self.low[at] = self.low[at].min(o),
                         }
                     }
@@ -761,20 +808,18 @@ impl SameParams {
         let mut one = true;
         let mut within: Vec<u32> = Vec::new();
         for &p in group {
-            let mut given = false;
-            for a in self.args_of(p) {
+            let mut outside = false;
+            let (start, step, count) = self.given[p as usize];
+            for k in 0..count {
+                let a = self.args[(start + k * step) as usize];
                 if self.inside(a, set).is_some() {
                     continue;
                 }
-                given = true;
-                let a = self.args[a];
-                let v = match self.number[a.index()].checked_sub(1) {
-                    Some(q) => self.is[q as usize],
-                    None => a,
-                };
+                outside = true;
+                let v = if a & PARAM != 0 { self.is[(a & !PARAM) as usize] } else { Value(a) };
                 one &= *same.get_or_insert(v) == v;
             }
-            if !given {
+            if !outside {
                 within.push(p);
             }
         }
@@ -1117,7 +1162,7 @@ fn unpack_params(func: &mut Function) -> bool {
 
 // Both callers collect deletions in block order. A linear merge avoids
 // scanning a large block's removal list once for every instruction.
-fn remove_in_order(insts: &mut Vec<Inst>, mut removed: &[Inst]) {
+fn remove_in_order(insts: &mut InstList, mut removed: &[Inst]) {
     if !removed.is_empty() {
         insts.retain(|i| {
             if removed.first() == Some(i) {
@@ -1197,10 +1242,12 @@ fn forward_loads(func: &mut Function, cfg_slot: &mut Option<Cfg>, level: OptLeve
     }
     let cfg = cfg_slot.take().unwrap_or_else(|| Cfg::new(func));
     let local = level == OptLevel::Fast;
-    let mut ends: Vec<Vec<Known>> = if local {
+    let none: Rc<Vec<Known>> = Rc::default();
+    // (Most blocks leave memory alone and end with the facts they start with.)
+    let mut ends: Vec<Rc<Vec<Known>>> = if local {
         vec![]
     } else {
-        vec![Vec::new(); func.blocks.len()]
+        vec![none.clone(); func.blocks.len()]
     };
     let mut changed = false;
     let mut removed: Vec<Inst> = Vec::new();
@@ -1211,8 +1258,9 @@ fn forward_loads(func: &mut Function, cfg_slot: &mut Option<Cfg>, level: OptLeve
         // Duplicate edges from one predecessor have the same memory state.
         let mut known = match &cfg.preds[b.index()] {
             [p] if !local && cfg.rpo_index[p.index()] < cfg.rpo_index[b.index()] => {
-                if cfg.succs[p.index()].len() == 1 {
-                    std::mem::take(&mut ends[p.index()])
+                // The last block to go on from there may change the facts where they are.
+                if cfg.succs[p.index()].iter().all(|s| cfg.rpo_index[s.index()] <= cfg.rpo_index[b.index()]) {
+                    std::mem::replace(&mut ends[p.index()], none.clone())
                 } else {
                     ends[p.index()].clone()
                 }
@@ -1227,15 +1275,14 @@ fn forward_loads(func: &mut Function, cfg_slot: &mut Option<Cfg>, level: OptLeve
                 // on *every* edge. Never import facts from a loop backedge.
                 merge = level == OptLevel::Speed && preds.len() <= 4;
                 let mut common = ends[p.index()].clone();
-                for q in rest {
-                    common.retain(|e| ends[q.index()].contains(e));
-                    if common.is_empty() {
-                        break;
+                for other in rest.iter().map(|q| &ends[q.index()]) {
+                    if !Rc::ptr_eq(&common, other) && !common.iter().all(|e| other.contains(e)) {
+                        Rc::make_mut(&mut common).retain(|e| other.contains(e));
                     }
                 }
                 common
             }
-            _ => Vec::new(),
+            _ => none.clone(),
         };
         removed.clear();
         for k in 0..func.blocks[b.index()].insts.len() {
@@ -1267,7 +1314,7 @@ fn forward_loads(func: &mut Function, cfg_slot: &mut Option<Cfg>, level: OptLeve
                             continue;
                         }
                         if known.len() == KNOWN_CAP {
-                            known.remove(0);
+                            Rc::make_mut(&mut known).remove(0);
                         }
                         let mut fact = Known {
                             addr,
@@ -1286,7 +1333,7 @@ fn forward_loads(func: &mut Function, cfg_slot: &mut Option<Cfg>, level: OptLeve
                                 join_budget -= 1;
                             }
                         }
-                        known.push(fact);
+                        Rc::make_mut(&mut known).push(fact);
                     }
                 }
                 InstData::Store {
@@ -1302,7 +1349,7 @@ fn forward_loads(func: &mut Function, cfg_slot: &mut Option<Cfg>, level: OptLeve
                     let (addr, offset) = memory::address(func, addr, offset, cell);
                     let value = func.resolve(value);
                     let mut unchanged = false;
-                    known.retain(|e| {
+                    let mut stays = |e: &Known| {
                         // Compare SSA identities, never floating equality (signed
                         // zero and NaN payloads matter). Keep the original fact
                         // without extending it past any possible clobber.
@@ -1324,16 +1371,19 @@ fn forward_loads(func: &mut Function, cfg_slot: &mut Option<Cfg>, level: OptLeve
                             || e.addr == addr && memory::disjoint(
                                 func.value_type(addr), offset, kind.bytes(), cell, e.offset, e.kind.bytes(),
                             )
-                    });
+                    };
+                    if !known.iter().all(&mut stays) {
+                        Rc::make_mut(&mut known).retain(stays);
+                    }
                     if unchanged {
                         removed.push(inst);
                         continue;
                     }
                     if store_forwards(func, kind, value) {
                         if known.len() == KNOWN_CAP {
-                            known.remove(0);
+                            Rc::make_mut(&mut known).remove(0);
                         }
-                        known.push(Known {
+                        Rc::make_mut(&mut known).push(Known {
                             addr,
                             offset,
                             kind,
@@ -1347,17 +1397,20 @@ fn forward_loads(func: &mut Function, cfg_slot: &mut Option<Cfg>, level: OptLeve
                 InstData::Call { .. } | InstData::CallIndirect { .. } => {
                     merge = false;
                     let writes = func.writes(inst);
-                    known.retain(|e| e.readonly || !writes.may_touch(e.class));
+                    let stays = |e: &Known| e.readonly || !writes.may_touch(e.class);
+                    if !known.iter().all(stays) {
+                        Rc::make_mut(&mut known).retain(stays);
+                    }
                 }
                 ref d if d.is_pure() || d.is_terminator() => {}
                 _ => {
                     merge = false;
-                    known.clear();
+                    known = none.clone();
                 }
             }
         }
         remove_in_order(&mut func.blocks[b.index()].insts, &removed);
-        if !local {
+        if !local && !cfg.succs[b.index()].is_empty() {
             ends[b.index()] = known;
         }
     }
@@ -1712,54 +1765,97 @@ fn reduce(f: &mut Function, i: Inst, constants: &mut Constants) {
     f.insts[i.index()] = InstData::Binary { op, args: [x, rhs] };
 }
 
-/// Canonical form for hashing: commutative operands ordered, constants to the right.
-fn canonical(func: &Function, data: &InstData) -> InstData {
-    let mut d = data.clone();
-    match &mut d {
-        InstData::Binary { op, args } if op.is_commutative() => {
-            let a_const = const_of(func, args[0]).is_some();
-            let b_const = const_of(func, args[1]).is_some();
-            if (a_const && !b_const) || (a_const == b_const && args[0] > args[1]) {
-                args.swap(0, 1);
-            }
-        }
-        InstData::IntCmp { cc, args } => {
-            let a_const = const_of(func, args[0]).is_some();
-            let b_const = const_of(func, args[1]).is_some();
-            if (a_const && !b_const) || (a_const == b_const && args[0] > args[1]) {
-                args.swap(0, 1);
-                *cc = cc.swap();
-            }
-        }
-        _ => {}
-    }
-    d
-}
-
 /// Dominator-scoped global value numbering with folding.
 pub fn gvn(func: &mut Function) {
     gvn_cached(func, &mut None);
 }
 
-/// Look up and install in one hash probe. Save a rollback key only inside
-/// a nested dominator scope. The entry block dominates the entire function.
-#[inline]
-fn value_number(
-    table: &mut FastMap<InstData, Value>,
-    log: &mut Vec<InstData>,
-    nested: bool,
-    key: InstData,
+/// What tells one computation from another: the operation in the first word, operands in the second.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Key(u64, u64);
+
+struct Numbered {
+    key: Key,
     value: Value,
-) -> Option<Value> {
-    use std::collections::hash_map::Entry;
-    match table.entry(key) {
-        Entry::Occupied(entry) => Some(*entry.get()),
-        Entry::Vacant(entry) => {
-            if nested {
-                log.push(entry.key().clone());
+    /// Where `Numbers::heads` has its hash, and what was there before it.
+    head: u32,
+    next: u32,
+}
+
+/// The values that computations gave in the blocks around the current one.
+struct Numbers {
+    /// By hash: 1 + the number of the last entry with it, 0 for none.
+    heads: Vec<u32>,
+    entries: Vec<Numbered>,
+    /// The vector constants there are, which a key has by number.
+    wide: Vec<(u64, u64)>,
+}
+
+impl Numbers {
+    /// For a function of `insts` instructions.
+    fn new(insts: usize) -> Numbers {
+        Numbers { heads: vec![0; (insts / 2).clamp(32, 1 << 14).next_power_of_two()], entries: Vec::new(), wide: Vec::new() }
+    }
+
+    /// The key of `data`: commutative operands ordered, constants to the right.
+    fn key(&mut self, func: &Function, data: &InstData) -> Option<Key> {
+        let of = |tag: u64, op: u64, x: u64| Key(tag | op << 8, x);
+        let pair = |[a, b]: [Value; 2]| u64::from(a.0) | u64::from(b.0) << 32;
+        let ordered = |[a, b]: [Value; 2]| {
+            let (first, second) = (const_of(func, a).is_some(), const_of(func, b).is_some());
+            if (first && !second) || (first == second && a > b) { ([b, a], true) } else { ([a, b], false) }
+        };
+        Some(match *data {
+            InstData::Iconst { ty, imm } => of(0, ty as u64, imm as u64),
+            InstData::F32const { bits } => of(1, 0, bits.into()),
+            InstData::F64const { bits } => of(2, 0, bits),
+            InstData::Binary { op, args } if op.is_commutative() => of(3, op as u64, pair(ordered(args).0)),
+            InstData::Binary { op, args } => of(3, op as u64, pair(args)),
+            InstData::IntCmp { cc, args } => {
+                let (args, swapped) = ordered(args);
+                of(4, if swapped { cc.swap() } else { cc } as u64, pair(args))
             }
-            entry.insert(value);
-            None
+            InstData::FloatCmp { cc, args } => of(5, cc as u64, pair(args)),
+            InstData::Unary { op, arg } => of(6, op as u64, arg.0.into()),
+            InstData::Convert { op, to, arg } => of(7, op as u64 | (to as u64) << 8, arg.0.into()),
+            InstData::Select { cond, if_true, if_false } => of(8, u64::from(cond.0) << 24, pair([if_true, if_false])),
+            InstData::Load { kind, addr, offset } => of(9, kind as u64 | u64::from(offset as u32) << 24, addr.0.into()),
+            InstData::Vzero => of(10, 0, 0),
+            InstData::VectorBinary { op, args } => of(11, op as u64, pair(args)),
+            InstData::Vsplat { lane, arg } => of(12, lane as u64, arg.0.into()),
+            InstData::Vextract { lane, idx, arg } => of(13, lane as u64 | u64::from(idx) << 8, arg.0.into()),
+            InstData::Vconst { lo, hi } => {
+                let n = self.wide.iter().position(|w| *w == (lo, hi)).unwrap_or_else(|| {
+                    self.wide.push((lo, hi));
+                    self.wide.len() - 1
+                });
+                of(14, 0, n as u64)
+            }
+            _ => return None,
+        })
+    }
+
+    /// The value that `key` has already; else it has `value` from now on.
+    fn number(&mut self, key: Key, value: Value) -> Option<Value> {
+        let mixed = (key.0.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ key.1).wrapping_mul(0xff51_afd7_ed55_8ccd);
+        let head = (mixed >> 40) as usize & (self.heads.len() - 1);
+        let mut at = self.heads[head];
+        while let Some(k) = at.checked_sub(1) {
+            let entry = &self.entries[k as usize];
+            if entry.key == key {
+                return Some(entry.value);
+            }
+            at = entry.next;
+        }
+        self.entries.push(Numbered { key, value, head: head as u32, next: self.heads[head] });
+        self.heads[head] = self.entries.len() as u32;
+        None
+    }
+
+    /// Forget all but the first `mark` entries.
+    fn undo(&mut self, mark: usize) {
+        for entry in self.entries.drain(mark..).rev() {
+            self.heads[entry.head as usize] = entry.next;
         }
     }
 }
@@ -1770,13 +1866,7 @@ fn gvn_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) {
     let cfg = cfg_slot.take().unwrap_or_else(|| Cfg::new(func));
     let children = cfg.cached_dom_children();
     let mut constants = Constants::default();
-    let mut table: FastMap<InstData, Value> = FastMap::default();
-    // Bound the initial reservation for large straight-line functions.
-    let entry_size = func.blocks[func.entry().index()].insts.len();
-    if entry_size >= 32 {
-        table.reserve(entry_size.min(2048));
-    }
-    let mut log: Vec<InstData> = Vec::new();
+    let mut numbers = Numbers::new(func.insts.len());
     // SSA ids are dense. Allocate one byte per value only on the first
     // useful assumption, and roll it back with the expression table.
     let mut facts: Vec<Option<bool>> = Vec::new();
@@ -1793,9 +1883,7 @@ fn gvn_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) {
         let b = match step {
             Step::Leave(mark, fact_mark, set_mark) => {
                 sets.undo(set_mark);
-                for k in log.drain(mark..) {
-                    table.remove(&k);
-                }
+                numbers.undo(mark);
                 for v in fact_log.drain(fact_mark..) {
                     facts[v.index()] = None;
                 }
@@ -1803,7 +1891,7 @@ fn gvn_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) {
             }
             Step::Enter(b) => b,
         };
-        let mark = log.len();
+        let mark = numbers.entries.len();
         let fact_mark = fact_log.len();
         let set_mark = sets.mark();
         if let Some((cond, taken)) = incoming_condition(func, &cfg, b) {
@@ -1827,8 +1915,19 @@ fn gvn_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) {
                     v
                 });
             }
-            if let InstData::Brif { .. } | InstData::Jump { .. } = func.inst(inst) {
-                carry_facts(func, inst, &facts, &mut constants);
+            match func.inst(inst) {
+                InstData::Brif { .. } | InstData::Jump { .. } => carry_facts(func, inst, &facts, &mut constants),
+                data @ (InstData::Iconst { .. } | InstData::F32const { .. } | InstData::F64const { .. }) => {
+                    let result = func.results(inst)[0];
+                    if let Some(v) = numbers.key(func, data).and_then(|key| numbers.number(key, result)) {
+                        func.replace_uses(result, v);
+                        removed.push(inst);
+                    }
+                    continue;
+                }
+                InstData::Load { .. } if !func.mem_flags(inst).readonly => continue,
+                InstData::Store { .. } | InstData::Call { .. } | InstData::CallIndirect { .. } => continue,
+                _ => {}
             }
             // Recover an exact integer without an FP conversion when bit
             // operations or array indexing consume an unboxed local.
@@ -1993,7 +2092,7 @@ fn gvn_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) {
             // A readonly load equals any dominating load of the same location.
             if matches!(data, InstData::Load { .. }) && func.mem_flags(inst).readonly {
                 let result = func.results(inst)[0];
-                if let Some(v) = value_number(&mut table, &mut log, b != func.entry(), data.clone(), result) {
+                if let Some(v) = numbers.key(func, data).and_then(|key| numbers.number(key, result)) {
                     func.replace_uses(result, v);
                     removed.push(inst);
                 }
@@ -2034,14 +2133,13 @@ fn gvn_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) {
                 continue;
             }
 
-            let key = canonical(func, func.inst(inst));
-            if let Some(v) = value_number(&mut table, &mut log, b != func.entry(), key, result) {
+            if let Some(v) = numbers.key(func, func.inst(inst)).and_then(|key| numbers.number(key, result)) {
                 func.replace_uses(result, v);
                 removed.push(inst);
             }
         }
         remove_in_order(&mut func.blocks[b.index()].insts, &removed);
-        if b != func.entry() && (mark != log.len() || fact_mark != fact_log.len()) {
+        if b != func.entry() && (mark != numbers.entries.len() || fact_mark != fact_log.len()) {
             stack.push(Step::Leave(mark, fact_mark, set_mark));
         }
         for &c in children[b.index()].iter().rev() {
@@ -2108,6 +2206,9 @@ pub(crate) fn usual_nan(func: &Function, v: Value) -> Option<(Value, u64)> {
 /// Pass on what is known of a condition where the branch `inst` passes the condition: nothing then has
 /// to have it as a number.
 fn carry_facts(func: &mut Function, inst: Inst, facts: &[Option<bool>], constants: &mut Constants) {
+    if func.inst(inst).successors().iter().all(|c| c.args.is_empty()) {
+        return;
+    }
     let mut data = func.inst(inst).clone();
     let mut changed = false;
     let mut pass = |func: &mut Function, to: &mut BlockCall, cond: Option<(Value, bool)>| {

@@ -294,6 +294,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             places: places.len(),
             on_slots: !self.on_words.entered,
             any: to.is_none(),
+            noted: body.q.jit.noted(),
+            more: Cell::new(false),
         });
         let site_at = Rc::as_ptr(&site) as i64;
         let own = site.around.iter().filter(|m| m.tail).count();

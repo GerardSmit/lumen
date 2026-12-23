@@ -19,14 +19,15 @@ const ABOVE: usize = 8;
 /// The values that are constants, and how comparisons came out.
 #[derive(Clone, Default)]
 struct Known {
-    values: FastMap<Value, u64>,
+    /// (Few: each is found by looking through them.)
+    values: Vec<(Value, u64)>,
     tests: Vec<(IntCC, [Value; 2], bool)>,
 }
 
 impl Known {
     fn get(&self, f: &Function, v: Value) -> Option<u64> {
         let v = f.resolve(v);
-        if let Some(c) = self.values.get(&v).copied().or_else(|| const_of(f, v)) {
+        if let Some(c) = self.constant(v).or_else(|| const_of(f, v)) {
             return Some(c);
         }
         let ValueDef::Result(i, 0) = f.values[v.index()].def else { return None };
@@ -43,8 +44,21 @@ impl Known {
         })
     }
 
+    fn constant(&self, v: Value) -> Option<u64> {
+        self.values.iter().find(|x| x.0 == v).map(|x| x.1)
+    }
+
     fn add(&mut self, v: Value, c: u64) {
-        self.values.entry(v).or_insert(c);
+        if self.constant(v).is_none() {
+            self.values.push((v, c));
+        }
+    }
+
+    fn set(&mut self, v: Value, c: u64) {
+        match self.values.iter_mut().find(|x| x.0 == v) {
+            Some(x) => x.1 = c,
+            None => self.values.push((v, c)),
+        }
     }
 }
 
@@ -93,7 +107,7 @@ pub(super) fn drop_implied(f: &mut Function, cfg: &mut Option<Cfg>) -> bool {
         }
         let mut known = Known::default();
         known.add(f.resolve(x), k);
-        evaluate(f, &[], &[], body, &mut known);
+        evaluate(f, body, &mut known);
         let Some(c) = known.get(f, *second) else { continue };
         let slot = usize::from(c == 0);
         let fails = [yes, no][slot].clone();
@@ -125,22 +139,19 @@ struct Way {
 }
 
 fn decided(f: &Function, cfg: &Cfg, budget: &mut usize) -> Vec<Way> {
-    let mut header = vec![false; f.blocks.len()];
-    for lp in cfg.natural_loops() {
-        header[lp.header.index()] = true;
-    }
     let mut ways = Vec::new();
     for &b in &cfg.rpo {
         let block = &f.blocks[b.index()];
         let preds = &cfg.preds[b.index()];
-        if block.cold || block.insts.len() > MAX_BLOCK || preds.len() < 2 || header[b.index()] || b == f.entry() {
+        if block.cold || block.insts.len() > MAX_BLOCK || preds.len() < 2 || b == f.entry() || cfg.heads_loop(b) {
             continue;
         }
         let Some((&t, body)) = block.insts.split_last() else { continue };
         let InstData::Brif { cond, then, else_ } = f.inst(t) else { continue };
-        if header[then.block.index()] || header[else_.block.index()] || !body.iter().all(|&i| f.inst(i).is_pure() && f.results(i).len() == 1) {
+        if cfg.heads_loop(then.block) || cfg.heads_loop(else_.block) || !body.iter().all(|&i| f.inst(i).is_pure() && f.results(i).len() == 1) {
             continue;
         }
+        let (first, rest) = needed(f, body, *cond);
         let mut edges: [Vec<(Inst, usize, Known)>; 2] = [Vec::new(), Vec::new()];
         let mut all = 0;
         for &p in preds {
@@ -151,8 +162,10 @@ fn decided(f: &Function, cfg: &Cfg, budget: &mut usize) -> Vec<Way> {
                     continue;
                 }
                 let mut known = taken(f, cfg, p, b);
-                evaluate(f, &block.params, &call.args, body, &mut known);
+                pass(f, &block.params, &call.args, &mut known);
+                evaluate(f, &first, &mut known);
                 if let Some(c) = known.get(f, *cond) {
+                    evaluate(f, &rest, &mut known);
                     edges[usize::from(c == 0)].push((pt, slot, known));
                 }
             }
@@ -215,15 +228,37 @@ fn holds(f: &Function, cond: Value, truth: bool, known: &mut Known, depth: usize
     }
 }
 
-/// Add the values of `body` that are constants when the parameters are `args`, and those
-/// parameters.
-fn evaluate(f: &Function, params: &[Value], args: &[Value], body: &[Inst], known: &mut Known) {
+/// The instructions of `body` that `cond` is made of, and the others.
+fn needed(f: &Function, body: &[Inst], cond: Value) -> (Vec<Inst>, Vec<Inst>) {
+    let mut wanted = vec![f.resolve(cond)];
+    let (mut first, mut rest) = (Vec::with_capacity(body.len()), Vec::with_capacity(body.len()));
+    for &i in body.iter().rev() {
+        if wanted.contains(&f.results(i)[0]) {
+            f.inst(i).for_each_arg(|a| wanted.push(f.resolve(a)));
+            first.push(i);
+        } else {
+            rest.push(i);
+        }
+    }
+    first.reverse();
+    rest.reverse();
+    (first, rest)
+}
+
+/// Add which of `params` are constants when they are `args`.
+fn pass(f: &Function, params: &[Value], args: &[Value], known: &mut Known) {
     let passed: Vec<(Value, u64)> = params
         .iter()
         .zip(args)
         .filter_map(|(&p, &a)| Some((p, known.get(f, a)?)))
         .collect();
-    known.values.extend(passed);
+    for (p, c) in passed {
+        known.set(p, c);
+    }
+}
+
+/// Add the values of `body` that are constants.
+fn evaluate(f: &Function, body: &[Inst], known: &mut Known) {
     if known.values.is_empty() && known.tests.is_empty() {
         return;
     }
@@ -247,7 +282,7 @@ fn evaluate(f: &Function, params: &[Value], args: &[Value], body: &[Inst], known
             }
         };
         if let Some(c) = result {
-            known.values.insert(f.results(i)[0], c);
+            known.set(f.results(i)[0], c);
         }
     }
 }
@@ -269,18 +304,18 @@ fn redirect(f: &mut Function, ways: Vec<Way>) -> Cfg {
         // What every one of these ways agrees on is a constant in the copy.
         let insts = f.blocks[b.index()].insts.clone();
         let (&t, body) = insts.split_last().expect("a block ends in a branch");
-        let mut agreed: Option<FastMap<Value, u64>> = None;
-        for (_, _, one) in &edges {
-            match &mut agreed {
-                None => agreed = Some(one.values.clone()),
-                Some(all) => all.retain(|v, c| one.values.get(v) == Some(c)),
+        let mut agreed = Known::default();
+        for (k, (_, _, one)) in edges.iter().enumerate() {
+            if k == 0 {
+                agreed.values.clone_from(&one.values);
+            } else {
+                agreed.values.retain(|&(v, c)| one.constant(v) == Some(c));
             }
         }
-        let agreed = agreed.unwrap_or_default();
         for &i in body {
             let out = f.results(i)[0];
-            let mut data = match agreed.get(&out) {
-                Some(&c) => const_data(f.value_type(out), c),
+            let mut data = match agreed.constant(out) {
+                Some(c) => const_data(f.value_type(out), c),
                 None => f.inst(i).clone(),
             };
             data.map_args(|a| own.get(&a).copied().unwrap_or(a));

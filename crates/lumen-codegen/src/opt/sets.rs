@@ -6,7 +6,6 @@
 
 use super::const_of;
 use crate::ir::*;
-use lumen_common::fasthash::FastMap;
 
 /// The numbers below 64 by bit, and which larger ones are possible.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -107,8 +106,11 @@ impl Test {
 /// What is known in the current dominator scope.
 #[derive(Default)]
 pub(super) struct Sets {
-    known: FastMap<Value, Set>,
-    log: Vec<(Value, Option<Set>)>,
+    /// By value: 1 + the number of its set in `sets`, 0 for none (empty before the first).
+    known: Vec<u32>,
+    sets: Vec<Set>,
+    /// Of each of `sets`: whose it is, and what `known` had before it.
+    log: Vec<(Value, u32)>,
 }
 
 fn below(n: u64) -> u64 {
@@ -200,16 +202,19 @@ impl Sets {
     /// Forget what was learned since `mark`.
     pub(super) fn undo(&mut self, mark: usize) {
         for (v, old) in self.log.drain(mark..).rev() {
-            match old {
-                Some(s) => self.known.insert(v, s),
-                None => self.known.remove(&v),
-            };
+            self.known[v.index()] = old;
         }
+        self.sets.truncate(mark);
+    }
+
+    fn of(&self, v: Value) -> Option<Set> {
+        let n = self.known.get(v.index())?.checked_sub(1)?;
+        Some(self.sets[n as usize])
     }
 
     /// `cond` is nonzero (`truth`) or zero in the current scope.
     pub(super) fn assume(&mut self, func: &Function, cond: Value, truth: bool) {
-        let was = |v: Value| self.known.get(&v).copied().unwrap_or(ANY);
+        let was = |v: Value| self.of(v).unwrap_or(ANY);
         let known = match test_of(func, cond) {
             Some(t) => Some((t.value, t.narrow(was(t.value), truth))),
             None if truth => any_of(func, cond, &was, FEW),
@@ -220,16 +225,21 @@ impl Sets {
         if now == was(value) || now.is_empty() {
             return;
         }
-        self.log.push((value, self.known.insert(value, now)));
+        if self.known.len() <= value.index() {
+            self.known.resize(func.values.len(), 0);
+        }
+        self.sets.push(now);
+        let old = std::mem::replace(&mut self.known[value.index()], self.sets.len() as u32);
+        self.log.push((value, old));
     }
 
     /// The outcome of a compare, when what is known decides it.
     pub(super) fn decide(&self, func: &Function, cc: IntCC, args: [Value; 2]) -> Option<bool> {
-        if self.known.is_empty() {
+        if self.sets.is_empty() {
             return None;
         }
         let t = test(func, cc, args)?;
-        let s = self.known.get(&t.value)?;
+        let s = self.of(t.value)?;
         let (mut yes, mut no) = (s.small & t.small != 0, s.small & !t.small != 0);
         let mut also = |truth: bool| if truth { yes = true } else { no = true };
         match s.large.few() {
@@ -245,16 +255,16 @@ impl Sets {
 
     /// Whether one of the comparisons of a value that `cond` is any of holds for all it can be.
     pub(super) fn any_holds(&self, func: &Function, cond: Value) -> bool {
-        let was = |v: Value| self.known.get(&v).copied().unwrap_or(ANY);
-        !self.known.is_empty() && any_of(func, cond, &was, FEW).is_some_and(|(v, now)| now != ANY && now == was(v))
+        let was = |v: Value| self.of(v).unwrap_or(ANY);
+        !self.sets.is_empty() && any_of(func, cond, &was, FEW).is_some_and(|(v, now)| now != ANY && now == was(v))
     }
 
     /// The number `v` is known to be.
     pub(super) fn single(&self, func: &Function, v: Value) -> Option<u64> {
-        if self.known.is_empty() || !func.value_type(v).is_int() {
+        if self.sets.is_empty() || !func.value_type(v).is_int() {
             return None;
         }
-        let s = self.known.get(&root(func, v))?;
+        let s = self.of(root(func, v))?;
         match s.large.few()? {
             [] => s.small.is_power_of_two().then(|| s.small.trailing_zeros() as u64),
             &[n] => (s.small == 0).then_some(n),

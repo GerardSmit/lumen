@@ -248,17 +248,36 @@ fn view(i: &Interp, this: &Value) -> Option<(usize, crate::value::TaInfo, usize)
     Some((at, info, i.ta_len(&info)?))
 }
 
+/// [`typedarray::win_span`] of `this`, when it has a record.
+fn span(this: &Value) -> Option<(usize, usize, usize)> {
+    typedarray::win_span(this.as_obj()?)
+}
+
 fn view_buffer(i: &mut Interp, this: &Value, _: &[Value]) -> Option<Value> {
-    i.ta_buffer.get(&view(i, this)?.0).cloned()
+    let at = match span(this) {
+        Some(_) => Gc::as_ptr(this.as_obj()?) as usize,
+        None => view(i, this)?.0,
+    };
+    i.ta_buffer.get(&at).cloned()
 }
 
 fn view_offset(i: &mut Interp, this: &Value, _: &[Value]) -> Option<Value> {
-    Some(Value::Num(view(i, this)?.1.offset as f64))
+    let offset = match span(this) {
+        Some((offset, ..)) => offset,
+        None => view(i, this)?.1.offset,
+    };
+    Some(Value::Num(offset as f64))
 }
 
 fn view_bytes(i: &mut Interp, this: &Value, _: &[Value]) -> Option<Value> {
-    let (_, info, len) = view(i, this)?;
-    Some(Value::Num((len * info.kind.elsize()) as f64))
+    let bytes = match span(this) {
+        Some((_, len, size)) => len * size,
+        None => {
+            let (_, info, len) = view(i, this)?;
+            len * info.kind.elsize()
+        }
+    };
+    Some(Value::Num(bytes as f64))
 }
 
 fn number(i: &mut Interp, _: &Value, args: &[Value]) -> Option<Value> {

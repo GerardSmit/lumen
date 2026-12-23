@@ -6,7 +6,7 @@ use crate::eval;
 use crate::ir::*;
 
 mod counter;
-pub(crate) use counter::{follow_small_counters, follow_whole_counters, whole_limits};
+pub(crate) use counter::{follow_small_counters, follow_whole_counters, lacks_door, whole_limits};
 pub use counter::narrow_float_counters;
 
 #[derive(Clone, Copy)]
@@ -45,7 +45,8 @@ fn edge_arg(f: &Function, (p, slot): (Block, usize), index: usize) -> Value {
     f.resolve(f.inst(f.terminator(p).unwrap()).successors()[slot].args[index])
 }
 
-fn step(f: &Function, iv: Value, next: Value) -> Option<u64> {
+/// The constant that `next` is more than `iv`.
+pub(crate) fn step(f: &Function, iv: Value, next: Value) -> Option<u64> {
     let ValueDef::Result(i, 0) = f.values[next.index()].def else {
         return None;
     };

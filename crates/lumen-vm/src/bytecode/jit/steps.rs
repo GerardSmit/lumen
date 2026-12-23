@@ -15,6 +15,8 @@ pub(super) struct StepSite {
     /// The prototype, which the code keeps.
     pub(super) of: *const u8,
     pub(super) pc: u32,
+    /// See [`leaf_of`].
+    pub(super) leaf: Option<ExtLeaf>,
     /// The registers whose words it gets, and those whose words the code takes.
     pub(super) reads: Box<[u8]>,
     pub(super) gives: Box<[u8]>,
@@ -97,11 +99,11 @@ unsafe fn by_leaf<L: Lang>(f: *mut Frame<L>, site: &StepSite, leaf: ExtLeaf, wor
 /// those it gives.
 pub(super) unsafe extern "C" fn h_step<L: Lang>(f: *mut Frame<L>, site: *const StepSite, words: *mut u64) -> u32 {
     let site = &*site;
-    let (p, pc) = (&*site.of.cast::<Proto<L>>(), site.pc as usize);
-    let i = super::insn_at(p, pc);
-    if let Some(how) = leaf_of::<L>(&i).and_then(|leaf| by_leaf(f, site, leaf, words)) {
+    if let Some(how) = site.leaf.and_then(|leaf| by_leaf(f, site, leaf, words)) {
         return how;
     }
+    let (p, pc) = (&*site.of.cast::<Proto<L>>(), site.pc as usize);
+    let i = super::insn_at(p, pc);
     let (lang, th) = helpers::parts(f);
     if !helpers::calls_may_nest(th) {
         return DECLINED;
@@ -138,8 +140,7 @@ pub(super) type HStep<L> = unsafe extern "C" fn(*mut Frame<L>, *const StepSite, 
 /// [`h_step`] for one with a leaf, when that does it: nonzero, nothing changed, when it does not.
 pub(super) unsafe extern "C" fn h_leaf<L: Lang>(f: *mut Frame<L>, site: *const StepSite, words: *mut u64) -> u32 {
     let site = &*site;
-    let i = super::insn_at(&*site.of.cast::<Proto<L>>(), site.pc as usize);
-    let done = leaf_of::<L>(&i).and_then(|leaf| by_leaf(f, site, leaf, words));
+    let done = site.leaf.and_then(|leaf| by_leaf(f, site, leaf, words));
     u32::from(done != Some(DONE))
 }
 

@@ -1808,10 +1808,9 @@ fn usual_view(i: &mut Interp, proto: Gc, args: &[Value], kind: TaKind) -> Option
 #[cfg(feature = "jit")]
 fn view_of(i: &mut Interp, proto: Gc, buffer: &Gc, rest: &[Value], kind: TaKind) -> Option<Value> {
     let at = Gc::as_ptr(buffer) as usize;
-    let bytes = i.array_buffers.get(&at)?.len();
-    if buffer.try_borrow().ok()?.props.get("\u{0}ab_resizable").is_some_and(|p| matches!(p.value(), Value::Bool(true))) {
-        return None;
-    }
+    let shared = !i.shared_buffers.is_empty() && i.shared_buffers.contains_key(&at);
+    let store = i.array_buffers.get_mut(&at).filter(|store| !store.is_resizable())?;
+    let bytes = store.len();
     let whole = |v: Option<&Value>, none: usize| match v {
         None | Some(Value::Undefined) => Some(none),
         Some(Value::Num(n)) => whole(*n),
@@ -1825,7 +1824,12 @@ fn view_of(i: &mut Interp, proto: Gc, buffer: &Gc, rest: &[Value], kind: TaKind)
         return None;
     }
     let info = TaInfo { buffer: at, offset, len, kind, track: false };
-    Some(Value::Obj(make_view(i, Some(proto), info, Value::Obj(buffer.clone()))))
+    let record = if shared { None } else { win_record(&info, store) };
+    let view = make_view(i, Some(proto), info, Value::Obj(buffer.clone()));
+    if let Some(record) = record {
+        win_give(i, &view, record);
+    }
+    Some(Value::Obj(view))
 }
 
 pub(super) fn ta_set(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -2689,10 +2693,16 @@ pub(crate) fn win_at(o: &Gc, n: f64, code: u32) -> Option<*mut u8> {
 /// The element count of a view with a record whose store still has all of them and is not lent.
 #[inline]
 pub(crate) fn win_len(o: &Gc) -> Option<usize> {
-    // SAFETY: the record keeps the store alive.
+    win_span(o).map(|s| s.1)
+}
+
+/// [`win_len`] with the byte offset before it, and the bytes of an element.
+#[inline]
+pub(crate) fn win_span(o: &Gc) -> Option<(usize, usize, usize)> {
     win_with(o, |e| {
+        // SAFETY: the record keeps the store alive.
         let st = unsafe { &*e.store };
-        (st.len() >= e.end && st.quiet_for_read()).then_some(e.len)
+        (st.len() >= e.end && st.quiet_for_read()).then(|| (e.off, e.len, e.kind.elsize()))
     })
 }
 
@@ -2750,31 +2760,27 @@ pub(crate) fn win_fill(i: &mut Interp, o: &Gc) -> bool {
     let Some(info) = i.typed_arrays.get(&p).copied() else {
         return false;
     };
-    let Some(code) = win_code(info.kind) else {
-        return false;
-    };
     if info.track || i.shared_buffers.contains_key(&info.buffer) {
         return false;
     }
-    let es = info.kind.elsize();
-    let Some(end) = info.len.checked_mul(es).and_then(|n| n.checked_add(info.offset)) else {
-        return false;
-    };
-    let Some(slot) = i.array_buffers.get_mut(&info.buffer) else {
-        return false;
-    };
-    if end > slot.len() || slot.is_detached() {
-        return false;
+    let record = i.array_buffers.get_mut(&info.buffer).and_then(|store| win_record(&info, store));
+    record.is_some_and(|record| win_give(i, o, record))
+}
+
+/// The record of a view of `store`, which is one of this thread only, that is not length-tracking.
+fn win_record(info: &TaInfo, store: &mut StoreSlot) -> Option<TaWin> {
+    let code = win_code(info.kind)?;
+    let end = info.len.checked_mul(info.kind.elsize())?.checked_add(info.offset)?;
+    if end > store.len() || store.is_detached() {
+        return None;
     }
-    let rc = slot.share();
+    let rc = store.share();
     // Compiled code writes through the pointer without telling the store, so it must never be
     // shared as a snapshot afterwards.
     let _ = rc.as_ptr_escaping();
-    #[cfg(feature = "jit")]
-    let proof = i.ta_length_proof(&o.borrow());
-    let record = TaWin {
+    Some(TaWin {
         #[cfg(feature = "jit")]
-        proof,
+        proof: std::ptr::null(),
         store: std::rc::Rc::as_ptr(&rc),
         off: info.offset,
         end,
@@ -2782,7 +2788,16 @@ pub(crate) fn win_fill(i: &mut Interp, o: &Gc) -> bool {
         code,
         kind: info.kind,
         _owner: rc,
-    };
+    })
+}
+
+/// Give the view `o` its record: whether it has one now.
+#[cfg_attr(not(feature = "jit"), allow(unused_mut, unused_variables))]
+fn win_give(i: &mut Interp, o: &Gc, mut record: TaWin) -> bool {
+    #[cfg(feature = "jit")]
+    {
+        record.proof = i.ta_length_proof(&o.borrow());
+    }
     let Ok(mut b) = o.try_borrow_mut() else { return false };
     if !matches!(b.call, Callable::None) {
         return false;
