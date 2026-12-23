@@ -522,10 +522,12 @@ impl<T: GcPayload> GcBox<T> {
             Scope::Old => !(unsafe { slab::is_young(self) } || self.gc_condemned()),
         }
     }
-    /// Count a holder more, for a list of plain pointers. [`Gc::from_raw`] is the way back.
+    /// Keep the slot of this box taken, for a list of plain pointers to what may die meanwhile.
+    /// [`WeakGc::held`] is the way back.
+    #[cfg(feature = "hosted")]
     #[inline(always)]
-    pub(crate) fn hold(&self) {
-        strong_bump(self);
+    pub(crate) fn hold_slot(&self) {
+        weak_bump(self);
     }
     #[inline]
     pub(crate) fn gc_enter_set(&self) {
@@ -1001,6 +1003,13 @@ impl<T: GcPayload> WeakGc<T> {
     pub fn new() -> WeakGc<T> {
         let sentinel = core::ptr::without_provenance_mut(WEAK_DANGLING);
         WeakGc(NonNull::new(sentinel).unwrap())
+    }
+    /// # Safety
+    /// The slot of the box `p` is held for this handle ([`GcBox::hold_slot`]).
+    #[cfg(feature = "hosted")]
+    #[inline(always)]
+    pub(crate) unsafe fn held(p: *const GcBox<T>) -> WeakGc<T> {
+        WeakGc(NonNull::new_unchecked(p.cast_mut()))
     }
     #[inline]
     fn inner(&self) -> Option<&GcBox<T>> {

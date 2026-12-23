@@ -30,6 +30,8 @@
 //! side-table entries are still to be evicted.
 
 use crate::heap::{Gc, GcBox, GcPayload, Heap, Scope, Visitor};
+#[cfg(feature = "hosted")]
+use crate::heap::WeakGc;
 
 pub mod compact;
 #[cfg(feature = "hosted")]
@@ -381,7 +383,7 @@ pub struct Marker<T: GcPayload> {
     /// Boxes outside it count as reachable and are never traced.
     scope: Scope,
     /// The marks are those of an estimate (see [`Marker::is_estimate`]). The program runs while it is
-    /// under way, so it holds the boxes in its lists.
+    /// under way, so the boxes in its lists may die. It holds their slots.
     estimate: bool,
 }
 
@@ -420,23 +422,23 @@ impl<T: GcPayload> Marker<T> {
         self.estimate
     }
 
-    /// Let go of the boxes that an estimate holds.
+    /// Let go of the slots that an estimate holds.
     #[cfg(feature = "hosted")]
     fn release(self) {
         debug_assert!(self.estimate);
         let wide = self.wide.into_iter().map(|w| w.0);
         for p in self.objects.into_iter().chain(wide).chain(self.weak_holders) {
             // SAFETY: it was held when it was put there.
-            drop(unsafe { Gc::from_raw(p) });
+            drop(unsafe { WeakGc::held(p) });
         }
     }
 
     /// The boxes of an estimate that have weak edges.
     #[cfg(feature = "hosted")]
-    fn take_weak_holders(&mut self) -> impl Iterator<Item = Gc<T>> + '_ {
+    fn take_weak_holders(&mut self) -> impl Iterator<Item = WeakGc<T>> + '_ {
         debug_assert!(self.estimate);
         // SAFETY: as in `release`.
-        self.weak_holders.drain(..).map(|p| unsafe { Gc::from_raw(p) })
+        self.weak_holders.drain(..).map(|p| unsafe { WeakGc::held(p) })
     }
 
     /// The box being traced has weak edges that its payload does not report.
@@ -457,8 +459,9 @@ impl<T: GcPayload> Marker<T> {
                 self.deferred += 1;
             } else {
                 target.gc_set_mark();
+                #[cfg(feature = "hosted")]
                 if self.estimate {
-                    target.hold();
+                    target.hold_slot();
                 }
                 self.objects.push(target);
             }
@@ -511,9 +514,10 @@ impl<T: GcPayload> Marker<T> {
     fn note_holder(&mut self) {
         if !self.holder_noted && !self.holder.is_null() {
             self.holder_noted = true;
+            #[cfg(feature = "hosted")]
             if self.estimate {
                 // SAFETY: the box being traced.
-                unsafe { (*self.holder).hold() };
+                unsafe { (*self.holder).hold_slot() };
             }
             self.weak_holders.push(self.holder);
         }
@@ -607,6 +611,17 @@ fn trace_step<T: GcPayload, H: CollectHost<T>>(
     from: usize,
     noted: bool,
 ) {
+    #[cfg(feature = "hosted")]
+    let held = if m.estimate {
+        // SAFETY: `mark` held it.
+        let held = unsafe { WeakGc::held(p) };
+        if held.strong_count() == 0 {
+            return;
+        }
+        Some(held)
+    } else {
+        None
+    };
     let queued = m.queued();
     m.holder = p;
     m.holder_noted = noted;
@@ -621,9 +636,9 @@ fn trace_step<T: GcPayload, H: CollectHost<T>>(
     }
     m.holder = core::ptr::null();
     m.note_parents_since(queued, p as usize);
-    if m.estimate && next.is_none() {
-        // SAFETY: `mark` held it.
-        drop(unsafe { Gc::from_raw(p) });
+    #[cfg(feature = "hosted")]
+    if next.is_some() {
+        core::mem::forget(held);
     }
 }
 

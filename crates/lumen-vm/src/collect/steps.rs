@@ -21,7 +21,7 @@
 //! program that makes no garbage pays nothing. One with time to spare gives it ([`Heap::collect_until`]).
 
 use super::{after_marks, condemn, drain_some, examine, reset_boxes, tell, view, CollectHost, Counter, Join, Marker, Scratch, Stats, MARK_STEP};
-use crate::heap::{Cursor, Gc, GcBox, GcPayload, Heap, Scope, MAX_GC_INDEX};
+use crate::heap::{Cursor, Gc, GcBox, GcPayload, Heap, Scope, WeakGc, MAX_GC_INDEX};
 use alloc::vec::Vec;
 use web_time::Instant;
 
@@ -73,7 +73,8 @@ pub(crate) struct Steps<T: GcPayload> {
     /// The marks of the round. Reachable boxes with weak edges join the candidates in the end, for those
     /// edges to be swept.
     marker: Option<Marker<T>>,
-    candidates: Vec<Option<Gc<T>>>,
+    /// The program may drop them meanwhile, which is not to wait for the round.
+    candidates: Vec<Option<WeakGc<T>>>,
     groups: Join,
     condemned: Vec<Gc<T>>,
     /// The list of the last look at the young boxes, for its memory: it is empty.
@@ -215,10 +216,7 @@ impl<T: GcPayload> Heap<T> {
     pub fn settle(&self) {
         let Ok(mut steps) = self.steps.try_borrow_mut() else { return };
         steps.abandon(self);
-        let (marker, candidates) = (steps.marker.take(), core::mem::take(&mut steps.candidates));
         drop(steps);
-        marker.into_iter().for_each(Marker::release);
-        drop(candidates);
         let mut all = usize::MAX;
         self.empty(&mut all, None);
         self.rest();
@@ -387,9 +385,9 @@ impl<T: GcPayload> Steps<T> {
 
     /// The marks of the round are void. (The boxes keep them until they are reset.)
     fn abandon(&mut self, heap: &Heap<T>) {
+        self.restart();
         self.phase = Phase::Idle;
         self.level = self.level.min(heap.live_objects() - self.round_at as i64);
-        self.groups.clear();
     }
 
     fn end(&mut self, heap: &Heap<T>) -> Stats {
@@ -452,7 +450,7 @@ impl<T: GcPayload> Steps<T> {
                     let candidate = node.gc_within(Scope::Old) && !node.gc_marked();
                     node.gc_reset();
                     if candidate && steps.candidates.len() < MAX_GC_INDEX {
-                        steps.candidates.push(Some(node.clone()));
+                        steps.candidates.push(Some(Gc::downgrade(node)));
                         node.gc_note_index(steps.candidates.len());
                     }
                     None
@@ -472,10 +470,11 @@ impl<T: GcPayload> Steps<T> {
                     }
                     Phase::Mark => Phase::Gather,
                     Phase::Gather => {
-                        for node in self.marker.iter_mut().flat_map(Marker::take_weak_holders) {
+                        for held in self.marker.iter_mut().flat_map(Marker::take_weak_holders) {
+                            let Some(node) = held.upgrade() else { continue };
                             if node.gc_refs() == 0 && self.candidates.len() < MAX_GC_INDEX {
                                 node.gc_note_index(self.candidates.len() + 1);
-                                self.candidates.push(Some(node));
+                                self.candidates.push(Some(held));
                             }
                         }
                         self.groups.start(self.candidates.len());
@@ -543,10 +542,12 @@ impl<T: GcPayload> Steps<T> {
     fn join<H: CollectHost<T>>(&mut self, host: &mut H, i: usize, work: usize) -> usize {
         let end = (i + work).min(self.candidates.len());
         for k in i..end {
-            let Some(node) = &self.candidates[k] else { continue };
+            let Some(held) = self.candidates[k].as_ref().filter(|held| held.strong_count() > 0) else { continue };
+            // SAFETY: it is alive, and nothing is released here.
+            let node = unsafe { view(held.as_ptr()) };
             let mut edges = Counter::joining(core::mem::take(&mut self.groups), k);
             T::trace(&node.borrow(), 0, usize::MAX, &mut edges);
-            host.count_node(node, &mut edges);
+            host.count_node(&node, &mut edges);
             self.groups = edges.joined();
         }
         self.phase = Phase::Join(end);
@@ -559,7 +560,7 @@ impl<T: GcPayload> Steps<T> {
         let mut next = i;
         while next < self.candidates.len() && set.len() < most {
             if self.candidates[next].is_some() {
-                self.groups.each(next, |k| set.extend(self.candidates[k].take()));
+                self.groups.each(next, |k| set.extend(self.candidates[k].take().and_then(|held| held.upgrade())));
             }
             next += 1;
         }
@@ -568,8 +569,6 @@ impl<T: GcPayload> Steps<T> {
         if count == 0 {
             return next - i;
         }
-        // Held here alone: they die now.
-        set.retain(|node| node.strong() > 1);
         let (mut stats, mut garbage) = examine(heap, &mut set, host);
         self.found += garbage.len();
         condemn(host, &mut garbage, &mut stats);

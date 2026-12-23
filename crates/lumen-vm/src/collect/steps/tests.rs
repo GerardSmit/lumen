@@ -259,6 +259,42 @@ fn what_is_condemned_is_dead_to_weak_handles_before_it_is_emptied() {
 }
 
 #[test]
+fn what_the_program_drops_during_a_round_dies_at_once() {
+    for stop in 0..5 {
+        let w = World::new();
+        let (mut kept, mut weak, mut rings) = (Vec::new(), Vec::new(), Vec::new());
+        let at = || match w.heap.steps.borrow().phase {
+            Phase::Count => 0,
+            Phase::Mark => 1,
+            Phase::Gather => 2,
+            Phase::Join(_) => 3,
+            Phase::Check(_) => 4,
+            Phase::Idle | Phase::Reset => 5,
+        };
+        while at() != stop {
+            let wide = w.node();
+            (0..1_000).for_each(|_| link(&wide, &w.node()));
+            weak.extend(wide.borrow().edges.iter().chain([&wide]).map(Gc::downgrade));
+            kept.push(wide);
+            // Garbage that is old by then, for the round to have something to check.
+            rings.push(w.ring(300));
+            if rings.len() == 20 {
+                rings.clear();
+            }
+            w.keep_up();
+            assert!(kept.len() < 2_000, "no round came to {stop}");
+        }
+        assert!(weak.iter().all(|node| node.strong_count() == 1));
+        drop(kept);
+        assert!(weak.iter().all(|node| node.strong_count() == 0), "at {stop}");
+        drop((weak, rings));
+        w.heap.settle();
+        collect(&w.heap, &mut NoHost);
+        assert_eq!(w.heap.live_objects(), 0);
+    }
+}
+
+#[test]
 fn a_heap_of_steady_size_has_no_rounds() {
     let w = World::new();
     let mut kept: std::collections::VecDeque<_> = (0..400).map(|_| w.node()).collect();
