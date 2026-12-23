@@ -2305,8 +2305,7 @@ struct Pending {
     quick: bool,
     /// The code there is stays until the optimized one is done.
     patient: bool,
-    /// The job that makes the optimized code, while the quick code has not shown to be worth it
-    /// ([`warm`]).
+    /// The job that makes the optimized code, until the quick code has shown to be worth it ([`warm`]).
     held: Option<Held>,
     generation: u32,
 }
@@ -2314,7 +2313,7 @@ struct Pending {
 impl Pending {
     /// Whether a compile is at work, or its code waits to be installed.
     fn in_flight(&self) -> bool {
-        self.rest.is_none() || self.held.is_none() || self.quick
+        self.rest.is_none() || self.held.as_ref().is_none_or(|h| h.queued) || self.quick
     }
 }
 
@@ -2370,6 +2369,9 @@ struct Held {
     job: Arc<Mutex<Option<native::worker::Job>>>,
     /// Counted in [`HELD`].
     insts: usize,
+    /// It waits behind all other jobs, for a function that is known to run a lot: one of them takes it
+    /// from the slot.
+    queued: bool,
 }
 
 /// IR for a job that may never run, which then gives the memory back.
@@ -4349,12 +4351,12 @@ fn compile_there(at: Arc<Underway>, cfg: native::Config, name: String, asked: Op
         log(format_args!("{name}: {work} instructions built in {} us, waited {} us", took.as_micros(), from.as_micros()));
     }
     let quick = work >= QUICK_INSTS && !patient || cut.is_some();
-    let held = (quick && !patient && !hot).then(|| {
-        let insts = if HELD.load(Ordering::Relaxed) + work > HELD_MAX { 0 } else { work };
+    let held = (quick && !patient).then(|| {
+        let insts = if hot || HELD.load(Ordering::Relaxed) + work > HELD_MAX { 0 } else { work };
         HELD.fetch_add(insts, Ordering::Relaxed);
-        Held { job: Arc::default(), insts }
+        Held { job: Arc::default(), insts, queued: hot }
     });
-    let hold = held.as_ref().map(|h| (h.job.clone(), h.insts != 0));
+    let hold = held.as_ref().map(|h| (h.job.clone(), h.insts != 0 || hot));
     at.built.publish(Handed(Built { settle, quick, held }));
     let asker = at.clone();
     let publish = move |to: &Compiled, func: lumen_codegen::Function, level| {
@@ -4387,16 +4389,25 @@ fn compile_there(at: Arc<Underway>, cfg: native::Config, name: String, asked: Op
             publish_best(&there.best, func.take(), OptLevel::Balanced);
         }
     });
-    if let Some((job, kept)) = hold {
-        if kept {
-            *lock(&job) = Some(optimize);
+    let later: native::worker::Job = match hold {
+        None => optimize,
+        Some((job, kept)) => {
+            if kept {
+                *lock(&job) = Some(optimize);
+            }
+            Box::new(move || {
+                let job = lock(&job).take();
+                if let Some(job) = job {
+                    job();
+                }
+            })
         }
-        publish(&at.quick, first, OptLevel::Fast);
-        return;
-    }
+    };
     publish(&at.quick, first, OptLevel::Fast);
-    if let Err(job) = native::worker::send_later(optimize, work) {
-        job();
+    if patient || hot {
+        if let Err(job) = native::worker::send_later(later, work) {
+            job();
+        }
     }
 }
 
@@ -4573,11 +4584,12 @@ pub(super) fn warm<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>) {
         recompile(lang, th, p, "called again");
         return;
     }
-    if j.hot.get() || !j.native.borrow().as_ref().is_some_and(|n| n.misses.spent.get() != 0) {
+    if !j.native.borrow().as_ref().is_some_and(|n| n.misses.spent.get() != 0) {
         return;
     }
     let mut pending = j.pending.borrow_mut();
-    let Some(held) = pending.as_mut().filter(|q| !q.in_flight()).and_then(|q| q.held.take()) else { return };
+    let held = pending.as_mut().filter(|q| !q.in_flight() || q.held.as_ref().is_some_and(|h| h.queued)).and_then(|q| q.held.take());
+    let Some(held) = held else { return };
     j.hot.set(true);
     if log_enabled() {
         log(format_args!("{}: runs a lot", p.label()));
@@ -4586,6 +4598,7 @@ pub(super) fn warm<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>) {
     match job.map(native::worker::send) {
         Some(Ok(())) => {}
         Some(Err(job)) => job(),
+        None if held.queued => {}
         None => {
             *pending = None;
             drop(pending);
