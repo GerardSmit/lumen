@@ -418,11 +418,8 @@ impl Lang for JsLang {
 
     #[cfg(feature = "jit")]
     fn jit_record(
-        p: &lumen_vm::bytecode::Proto<Self>, _: usize, insn: &Insn, by: Option<&std::rc::Rc<dyn std::any::Any>>,
+        p: &lumen_vm::bytecode::Proto<Self>, _: usize, insn: &Insn, _: Option<&std::rc::Rc<dyn std::any::Any>>,
     ) -> Option<lumen_vm::bytecode::jit::RecordMake<Self>> {
-        if insn.opcode() == ext::NEW_PREP {
-            return Some(crate::bytecode::ctor_plan::Instances::of(by?)?.record(insn, insn.aux2 as usize));
-        }
         ((ext::IR..ext::IR_END).contains(&insn.opcode())).then(|| crate::ir::runtime::jit_record(p, insn)).flatten()
     }
 
@@ -1193,7 +1190,7 @@ impl Lang for JsLang {
                 return None;
             }
             Some(lumen_vm::bytecode::Op::SetField) => {
-                view.look_shapes(site_ways(p.ic(insn.ic())));
+                view.look_shapes(p, insn.k(), site_ways(p.ic(insn.ic())));
                 return None;
             }
             _ => return view.look_name(&self.0, p, pc, insn),
@@ -1203,8 +1200,19 @@ impl Lang for JsLang {
     }
 
     #[cfg(feature = "jit")]
-    fn jit_look_maker(&mut self, view: &mut Self::JitView, by: &std::rc::Rc<dyn std::any::Any>) {
-        view.look_maker(by);
+    fn jit_look_new(
+        &mut self, view: &mut Self::JitView, (_, pc): (&lumen_vm::bytecode::Proto<Self>, usize), insn: &Insn,
+        held: &dyn Fn(usize) -> Option<u64>, by: Option<&std::rc::Rc<dyn std::any::Any>>,
+    ) -> Option<(u64, lumen_vm::bytecode::jit::RecordMake<Self>)> {
+        if insn.opcode() != ext::NEW_PREP {
+            return None;
+        }
+        view.look_new(&mut self.0, pc, insn, held(insn.a()), by)
+    }
+
+    #[cfg(feature = "jit")]
+    fn jit_fills(&mut self) {
+        self.0.vm_shared.construct_next = true;
     }
 
     #[cfg(feature = "jit")]
@@ -1224,6 +1232,7 @@ impl Lang for JsLang {
         enter: super::native_call::enter_fast,
         leave: super::native_call::leave_fast,
         inline: Some((2, super::native_call::SITE_INLINE)),
+        fills: Some((2, super::native_call::SITE_FILLS)),
     });
 
     #[cfg(feature = "jit")]
@@ -1615,7 +1624,10 @@ impl Lang for JsLang {
 
     fn vm_error(&mut self, e: VmError<'_, Value>) -> Value {
         let a = match e {
-            VmError::StackOverflow => self.0.throw("RangeError", "Maximum call stack size exceeded"),
+            VmError::StackOverflow => {
+                self.0.vm_shared.construct_next = false;
+                self.0.throw("RangeError", "Maximum call stack size exceeded")
+            }
             VmError::NotCallable(_) => self.0.throw("TypeError", "not a function"),
             VmError::ForLoop(..) | VmError::YieldOutside => self.0.throw("TypeError", "invalid operation"),
             VmError::BadOp(op) => self.0.throw("InternalError", format!("shared loop: bad op {op}")),

@@ -1239,12 +1239,25 @@ pub trait Lang: Sized + 'static {
         let _ = (view, p, pc, insn, object);
         None
     }
-    /// Add to `view` what the emitters need to know of objects made by `by`, which
-    /// [`Lang::jit_record`] will get.
+    /// The object that the extension instruction `insn` at `pc` of `p` makes by calling a function, with the
+    /// word of that: `held` gives the words of the values that registers will be known to hold before it,
+    /// and `by` is what all objects so far were made by ([`super::jit::ProtoJit::note_maker`]). It
+    /// is looked at when `view` has every instruction ([`Lang::jit_looked`]).
     #[cfg(feature = "jit")]
-    fn jit_look_maker(&mut self, view: &mut Self::JitView, by: &std::rc::Rc<dyn std::any::Any>) {
-        let _ = (view, by);
+    fn jit_look_new(
+        &mut self,
+        view: &mut Self::JitView,
+        (p, pc): (&Proto<Self>, usize),
+        insn: &Insn,
+        held: &dyn Fn(usize) -> Option<u64>,
+        by: Option<&std::rc::Rc<dyn std::any::Any>>,
+    ) -> Option<(u64, super::jit::RecordMake<Self>)> {
+        let _ = (view, p, pc, insn, held, by);
+        None
     }
+    /// The next call is that of a function that fills an object ([`super::jit::RecordFill::call`]).
+    #[cfg(feature = "jit")]
+    fn jit_fills(&mut self) {}
     /// `view` has got every instruction and maker of the unit.
     #[cfg(feature = "jit")]
     fn jit_looked(&mut self, view: &mut Self::JitView) {

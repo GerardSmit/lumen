@@ -714,7 +714,12 @@ pub(crate) fn is_inline_ctor(i: &Interp, callee: &Value) -> bool {
 /// body defines the fields itself (as every class that Lumen IR wrote does). Its body runs with
 /// `super(...)` forbidden, which it already is unless a derived constructor is running.
 fn bare_base_class(i: &Interp, c: &crate::interpreter::ClassInfo) -> bool {
-    !c.derived && !i.super_call_ok && c.fields.is_empty() && c.instance_initializers.is_empty() && c.private_members.is_empty()
+    !i.super_call_ok && is_bare_base(c)
+}
+
+/// [`bare_base_class`] where no derived constructor is running.
+pub(crate) fn is_bare_base(c: &crate::interpreter::ClassInfo) -> bool {
+    !c.derived && c.fields.is_empty() && c.instance_initializers.is_empty() && c.private_members.is_empty()
 }
 
 /// Fill record `f` for a call of `callee` (described by `c`): exactly the ordinary call path's

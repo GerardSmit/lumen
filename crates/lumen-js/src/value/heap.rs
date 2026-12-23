@@ -234,6 +234,12 @@ const _: () = assert!(
             + std::mem::size_of::<super::props::EntryVec>()
 );
 
+/// The slots in the box of an object made for `n` properties, zero when they are somewhere else.
+#[cfg(feature = "jit")]
+pub(crate) const fn cells_for(n: usize) -> usize {
+    if n > INLINE_PROPS_MAX { 0 } else { SlotClass::inline_for(n).inline_cells() }
+}
+
 /// How many properties the objects of a site that makes them get in the end, by the number the site has
 /// (more than one may have the same): what outgrew its box is remembered for a while.
 pub(crate) struct Rooms {
@@ -271,6 +277,13 @@ impl Rooms {
         }
         room.left.set(left - 1);
         n.max(room.slots.get() as usize)
+    }
+
+    /// [`Rooms::take`] without counting it as an object.
+    #[cfg(feature = "jit")]
+    pub(crate) fn seen(&self, site: u8, n: usize) -> usize {
+        let room = &self.of[site as usize];
+        if room.left.get() == 0 { n } else { n.max(room.slots.get() as usize) }
     }
 
     /// An object of `site` had no slot for its property number `n`.

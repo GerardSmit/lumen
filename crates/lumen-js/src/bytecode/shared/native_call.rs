@@ -18,6 +18,9 @@ const SITE_NEW: u64 = 1 << 36;
 const SITE_THIS: u64 = 1 << 37;
 /// The callee is a class constructor, which only a `[[Construct]]` may enter.
 const SITE_CLASS: u64 = 1 << 38;
+/// A construct of a callee whose entry builds nothing but the instance: its body may run in place
+/// (`FrameLeaves::fills`).
+pub(super) const SITE_FILLS: u64 = 1 << 39;
 /// Where a `SITE_FAST` word holds the callee's parameter and slot counts (each below
 /// `1 << SITE_COUNT_BITS`).
 const SITE_PARAMS_SHIFT: u32 = 40;
@@ -64,12 +67,15 @@ pub(super) fn bind_site(i: &Interp, callee: &Value, caller: &lumen_vm::bytecode:
     if chunk.uses_this() {
         w |= SITE_THIS;
     }
-    let class = i.class_info.contains_key(&fn_ptr);
-    if class {
+    let class = i.class_info.get(&fn_ptr);
+    if class.is_some() {
         w |= SITE_CLASS;
     }
-    if simple && plain_call && !class {
+    if simple && plain_call && class.is_none() {
         w |= SITE_INLINE;
+    }
+    if simple && !plain_call && class.is_none_or(crate::bytecode::is_bare_base) {
+        w |= SITE_FILLS;
     }
     if u.func.is_strict {
         w |= SITE_STRICT;

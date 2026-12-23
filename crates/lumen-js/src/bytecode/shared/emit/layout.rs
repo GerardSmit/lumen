@@ -58,6 +58,9 @@ use lumen_vm::bytecode::jit::{Given, Known, Steady};
 use lumen_vm::bytecode::jit::ViewKinds;
 use std::sync::OnceLock;
 
+#[cfg(feature = "jit")]
+mod instances;
+
 // Zero-extending load of a `u32` field into a pointer-typed (`PTR`) IR value.
 #[cfg(target_pointer_width = "64")]
 const PTR_U32: MemKind = MemKind::I64U32;
@@ -1673,24 +1676,44 @@ pub(crate) fn prop_create(
 struct Placed {
     like: crate::value::Specimen,
     proto: usize,
+    /// The handle of its shape, zero for none.
     shape: u64,
+}
+
+/// The shape of an object that is placed like one without properties: its handle, its id in the upper
+/// half, and how many properties it has.
+#[cfg(feature = "jit")]
+struct Shaped {
+    handle: IrValue,
+    id: IrValue,
+    count: usize,
 }
 
 #[cfg(feature = "jit")]
 impl Placed {
     fn new(like: crate::value::Specimen) -> Option<std::rc::Rc<Placed>> {
-        let l = layout().filter(|l| PTR == Type::I64 && l.shape_rc % 8 == 0)?;
+        let l = layout().filter(|l| PTR == Type::I64 && (l.shape_rc % 8, l.shape % 8, l.entries_len % 8) == (0, 4, 0))?;
         let proto = crate::value::Gc::as_ptr(like.made.try_borrow().ok()?.proto.as_ref()?) as usize;
         let &crate::value::BoxWord::Same(shape) = like.head.get(l.shape_rc as usize / 8)? else { return None };
-        (shape != 0).then(|| std::rc::Rc::new(Placed { like, proto, shape }))
+        Some(std::rc::Rc::new(Placed { like, proto, shape }))
     }
 }
 
-/// A new object like the one of `placed`, with `words` for its values, which are of the class `class`.
+/// A new object like the one of `placed`, with `words` for its values, which are of the class `class`,
+/// and of another shape if one is `shaped`.
 #[cfg(feature = "jit")]
-fn place(fb: &mut FunctionBuilder, pins: &mut Vec<Pin>, placed: &std::rc::Rc<Placed>, words: &[IrValue], class: lumen_codegen::MemFlags, miss: Block) -> Option<IrValue> {
+fn place(
+    fb: &mut FunctionBuilder,
+    pins: &mut Vec<Pin>,
+    placed: &std::rc::Rc<Placed>,
+    shaped: Option<Shaped>,
+    words: &[IrValue],
+    class: lumen_codegen::MemFlags,
+    miss: Block,
+) -> Option<IrValue> {
     use crate::value::BoxWord;
     let l = layout()?;
+    let field = |k: usize, at: i32| k == at as usize / 8;
     let (made, proto, shape) = (&placed.like, placed.proto as i64, placed.shape);
     i32::try_from((made.head.len() + words.len()) * 8).ok()?;
     let at = lumen_vm::bytecode::jit::boxes::take_slot(fb, &made.slots, miss);
@@ -1704,16 +1727,21 @@ fn place(fb: &mut FunctionBuilder, pins: &mut Vec<Pin>, placed: &std::rc::Rc<Pla
             k if k == made.object + 1 => super::mem::obj(),
             _ => super::mem::dense(),
         };
-        let w = match word {
-            BoxWord::Same(w) => fb.iconst(Type::I64, w as i64),
-            BoxWord::Within(o) => bin_imm(fb, BinaryOp::Iadd, Type::I64, at, o as i64),
+        let w = match (word, &shaped) {
+            (BoxWord::Same(_), Some(s)) if field(k, l.shape_rc) => s.handle,
+            (BoxWord::Same(w), Some(s)) if field(k, l.shape) => bin_imm(fb, BinaryOp::Bor, Type::I64, s.id, i64::from(w as u32)),
+            (BoxWord::Same(w), Some(s)) if field(k, l.entries_len) => fb.iconst(Type::I64, (w >> 32 << 32 | s.count as u64) as i64),
+            (BoxWord::Same(w), _) => fb.iconst(Type::I64, w as i64),
+            (BoxWord::Within(o), _) => bin_imm(fb, BinaryOp::Iadd, Type::I64, at, o as i64),
         };
         fb.store_with(MemKind::I64, at, w, k as i32 * 8, flags);
     }
-    let shape = fb.iconst(PTR, shape as i64);
-    let n = fb.load_with(PTR_MEM, shape, l.shape_strong, super::mem::rc());
-    let n = bin_imm(fb, BinaryOp::Iadd, PTR, n, 1);
-    fb.store_with(PTR_MEM, shape, n, l.shape_strong, super::mem::rc());
+    let shape = shaped.map(|s| s.handle).or_else(|| (shape != 0).then(|| fb.iconst(PTR, shape as i64)));
+    if let Some(shape) = shape {
+        let n = fb.load_with(PTR_MEM, shape, l.shape_strong, super::mem::rc());
+        let n = bin_imm(fb, BinaryOp::Iadd, PTR, n, 1);
+        fb.store_with(PTR_MEM, shape, n, l.shape_strong, super::mem::rc());
+    }
     // A count that is all ones stays so.
     let proto = fb.iconst(PTR, proto);
     let n = fb.load_with(MemKind::I32, proto, 0, super::mem::rc());
@@ -2102,12 +2130,12 @@ pub struct View {
     given: Option<std::rc::Rc<Given<super::super::JsLang>>>,
     /// By prototype and constant.
     keys: FastMap<(usize, usize), (u64, Pin)>,
-    /// By a class whose instances the unit makes ([`ctor_plan::Made`]) and name, for the names it reads.
-    ///
-    /// [`ctor_plan::Made`]: crate::bytecode::ctor_plan::Made
-    inherited: FastMap<usize, FastMap<Box<str>, Steady>>,
-    makers: Vec<Pin>,
-    reads: Vec<(*const JsProto, usize)>,
+    /// The objects of the constructors that the unit calls, by their prototypes.
+    families: Vec<std::rc::Rc<instances::Family>>,
+    /// The names that the unit reads, and whether an object had none such.
+    reads: Vec<(*const JsProto, usize, bool)>,
+    /// Those that it gave objects of a prototype, by the address of that.
+    stores: Vec<(usize, *const JsProto, usize)>,
     /// The tag of the receivers that the read at a pc of a prototype saw and what it reads from them.
     kinds: FastMap<(usize, usize), (u8, Steady)>,
     /// The engine.
@@ -2225,12 +2253,12 @@ impl View {
 
     /// A new object of the literal `template` with `words` for its values.
     pub(super) fn place_record(&self, fb: &mut FunctionBuilder, pins: &mut Vec<Pin>, template: usize, words: &[IrValue], miss: Block) -> Option<IrValue> {
-        place(fb, pins, self.records.get(&template)?.as_ref()?, words, super::mem::val(), miss)
+        place(fb, pins, self.records.get(&template)?.as_ref()?, None, words, super::mem::val(), miss)
     }
 
     /// A new array of the values of `words`.
     pub(super) fn place_list(&self, fb: &mut FunctionBuilder, pins: &mut Vec<Pin>, words: &[IrValue], miss: Block) -> Option<IrValue> {
-        place(fb, pins, self.lists.get(&words.len())?.as_ref()?, words, super::mem::elem(), miss)
+        place(fb, pins, self.lists.get(&words.len())?.as_ref()?, None, words, super::mem::elem(), miss)
     }
 
     /// Look at the name the instruction `insn` at `pc` of `p` reads or writes; the word it reads if
@@ -2309,9 +2337,11 @@ impl View {
         }
     }
 
-    /// Look at the shapes of the objects that got a property at the site with `ways`.
-    pub(crate) fn look_shapes<'a>(&mut self, ways: impl Iterator<Item = &'a std::cell::Cell<crate::bytecode::IcState>>) {
+    /// Look at the shapes of the objects that got the property that constant `k` of `p` names at the site
+    /// with `ways`.
+    pub(crate) fn look_shapes<'a>(&mut self, p: &JsProto, k: usize, ways: impl Iterator<Item = &'a std::cell::Cell<crate::bytecode::IcState>>) {
         for st in ways.map(std::cell::Cell::get).filter(|st| st.depth == crate::bytecode::IC_CREATE) {
+            self.stores.push((st.slot as usize | (st.mid2_shape as u64).checked_shl(32).unwrap_or(0) as usize, p, k));
             for id in [st.recv_shape, st.holder_shape] {
                 if let Some(shape) = crate::value::jit_shared_shape(id) {
                     self.shapes.insert(id, shape);
@@ -2334,10 +2364,15 @@ impl View {
         (pc, k): (usize, usize),
         ways: impl Iterator<Item = &'a std::cell::Cell<crate::bytecode::IcState>>,
     ) {
-        self.reads.push((p, k));
+        let (mut first, mut count, mut missed) = (None, 0, false);
+        for way in ways.map(std::cell::Cell::get).filter(|way| way.depth != crate::bytecode::IC_EMPTY) {
+            missed |= way.depth == crate::bytecode::IC_ABSENT;
+            first.get_or_insert(way);
+            count += 1;
+        }
+        self.reads.push((p, k, missed));
         let Some(given) = self.given.clone() else { return };
-        let mut seen = ways.map(std::cell::Cell::get).filter(|way| way.depth != crate::bytecode::IC_EMPTY);
-        let Some(first) = seen.next().filter(|way| way.depth == 0 && seen.next().is_none()) else { return };
+        let Some(first) = first.filter(|way| way.depth == 0 && count == 1) else { return };
         for (tag, proto) in [(TAG_STR, &i.string_proto), (super::TAG_NUM, &i.number_proto)] {
             let name = super::super::lang::field_text(p, k);
             let at = {
@@ -2352,36 +2387,6 @@ impl View {
             }
             return;
         }
-    }
-
-    /// Look at the class that `by` is of, whose instances the unit makes.
-    pub(crate) fn look_maker(&mut self, by: &Pin) {
-        self.makers.push(by.clone());
-    }
-
-    /// Look at what the instances of those classes inherit by the names that the unit reads.
-    pub(crate) fn looked(&mut self) {
-        let reads = std::mem::take(&mut self.reads);
-        let Some(given) = self.given.clone() else { return };
-        for by in std::mem::take(&mut self.makers) {
-            let Some(made) = crate::bytecode::ctor_plan::Instances::of(&by) else { continue };
-            let of = self.inherited.entry(made.key()).or_default();
-            for &(p, k) in &reads {
-                // SAFETY: the unit that is looked at keeps its prototypes.
-                let Some(name) = super::super::lang::field_text(unsafe { &*p }, k) else { continue };
-                if of.contains_key(name) {
-                    continue;
-                }
-                if let Some(found) = made.inherits(name, &given) {
-                    of.insert(name.into(), found);
-                }
-            }
-        }
-    }
-
-    /// What the instances of the class with this key inherit as `name`.
-    pub(crate) fn inherited(&self, made: usize, name: &str) -> Option<Steady> {
-        self.inherited.get(&made)?.get(name).cloned()
     }
 
     pub(crate) fn has_key(&self, p: &JsProto, k: usize) -> bool {

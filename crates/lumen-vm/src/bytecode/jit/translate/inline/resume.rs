@@ -60,6 +60,8 @@ struct CallAt {
     callee: Source,
     recv: Option<Source>,
     args: Vec<Source>,
+    /// [`Site::fills`].
+    fills: bool,
 }
 
 #[derive(Default)]
@@ -272,6 +274,9 @@ unsafe fn remade<L: Lang>(lang: &mut L, th: &mut Thread<L>, r: &Resume) -> Resul
         let c: *const Closure<L> = c;
         let caller = th.frames.last().unwrap_unchecked().proto();
         run::note_tail(th, caller, call.pc);
+        if call.fills {
+            lang.jit_fills();
+        }
         if let Err(e) = run::enter(lang, th, c, func, call.args.len(), call.want) {
             on = Err((e, call.pc));
             break;
@@ -328,7 +333,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 None => None,
             };
             let args = b.args.iter().map(|&v| self.value_at(&mut plan, s, v)).collect::<Option<Vec<_>>>()?;
-            call = Some(CallAt { pc: site.pc, a: site.a, want: site.want, callee, recv, args });
+            call = Some(CallAt { pc: site.pc, a: site.a, want: site.want, callee, recv, args, fills: site.fills });
             (b, env, pc) = (site.up, site.env.clone(), site.pc + site.len);
         }
         levels.reverse();

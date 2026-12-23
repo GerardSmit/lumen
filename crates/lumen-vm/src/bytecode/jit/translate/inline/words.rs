@@ -82,7 +82,7 @@ fn fits<L: Lang>(q: &Frozen<L>) -> bool {
     let refusal = if q.code.len() > MOST_WORDS {
         Some(Why::Long(q.code.len()))
     } else {
-        body_refusal(q, Within::Steps, |at, i, within| op_refusal(q, at, i, 0, within))
+        body_refusal(q, 0, Within::Steps)
     };
     if let Some(why) = &refusal {
         crate::bytecode::jit::log_with(|| format!("{} is not entered on words: it {why}", q.name));

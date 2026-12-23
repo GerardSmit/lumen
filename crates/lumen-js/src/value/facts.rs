@@ -16,6 +16,8 @@ const LACKS: u8 = 2;
 const PROTO: u8 = 3;
 /// The variable that the cell is for has the value `word`.
 const VARIABLE: u8 = 4;
+/// There is a writable data property `name`.
+const WRITABLE: u8 = 5;
 
 /// How often facts about one place may end before they are not relied on again: a value of any kind,
 /// a function, and where a value is.
@@ -67,8 +69,10 @@ impl Props {
     /// [`Object::holds`] of a fact about the properties of the object at `at`.
     fn holds(&self, fact: &Fact, at: usize) -> bool {
         let slot = self.slot_of(&fact.name);
-        if fact.kind == LACKS {
-            return slot.is_none();
+        match fact.kind {
+            LACKS => return slot.is_none(),
+            WRITABLE => return slot.is_some_and(|slot| self.place_of(slot).is_some()),
+            _ => {}
         }
         let Some(slot) = slot.filter(|&s| s as u32 == fact.place) else { return false };
         match fact.kind {
@@ -120,39 +124,67 @@ pub(crate) fn property(o: &Gc, name: &str, slot: usize, writes: bool, given: &Gi
     rely(o, given, (PLACE, at), name, place as u64).then(|| given.steady(Known::Place(place)))
 }
 
+/// The object from `o` on up its prototypes that has a property `name`, with its slot, `lacking` having
+/// taken each before it. `None` when one of them does not tell or `lacking` refuses it.
+fn find(o: &Gc, name: &str, mut lacking: impl FnMut(&Gc) -> bool) -> Option<Option<(Gc, usize)>> {
+    let mut at = o.clone();
+    for _ in 0..=MOST_PROTOS {
+        let (slot, proto) = {
+            let b = at.try_borrow().ok().filter(|b| b.tells(name))?;
+            (b.props.slot_of(name), b.proto.clone())
+        };
+        if let Some(slot) = slot {
+            return Some(Some((at, slot)));
+        }
+        if !lacking(&at) {
+            return None;
+        }
+        let Some(proto) = proto else { return Some(None) };
+        at = proto;
+    }
+    None
+}
+
+/// Whether `o` has or inherits a property `name`.
+pub(crate) fn has(o: &Gc, name: &str) -> bool {
+    find(o, name, |_| true).flatten().is_some()
+}
+
 /// What there is to know of the property `name` that `o` has or inherits. Arrays are left out: code that
 /// writes their elements asks whether anything is relied on.
 pub(crate) fn lookup(o: &Gc, name: &str, given: &Given<JsLang>) -> Option<Steady> {
     if o.try_borrow().ok()?.exotic.is_array() {
         return None;
     }
-    let mut lacking: Vec<Gc> = Vec::new();
-    let mut at = o.clone();
-    let found = loop {
-        let (slot, proto) = {
-            let b = at.try_borrow().ok().filter(|b| b.tells(name))?;
-            (b.props.slot_of(name), b.proto.clone())
-        };
-        if let Some(slot) = slot {
-            break property(&at, name, slot, false, given)?;
+    match find(o, name, |o| lacks(o, name, given))? {
+        Some((o, slot)) => property(&o, name, slot, false, given),
+        None => Some(given.steady(Known::Word(PackedValue::bits_of(&Value::Undefined)))),
+    }
+}
+
+/// Take for given that storing the property `name` of an ordinary object with the prototype `proto` that has
+/// none gives it a plain one.
+pub(crate) fn creates(proto: &Gc, name: &str, given: &Given<JsLang>) -> bool {
+    match find(proto, name, |o| lacks(o, name, given)) {
+        Some(Some((o, slot))) => {
+            let place = Fact::NO_PLACE;
+            o.try_borrow().is_ok_and(|b| b.props.place_of(slot).is_some())
+                && o.ended(place) < TRIES_PLACE
+                && rely(&o, given, (WRITABLE, place), name, 0)
         }
-        if lacking.len() == MOST_PROTOS {
-            return None;
-        }
-        lacking.push(at);
-        match proto {
-            Some(proto) => at = proto,
-            None => break given.steady(Known::Word(PackedValue::bits_of(&Value::Undefined))),
-        }
-    };
-    lacking.iter().all(|o| lacks(o, name, given)).then_some(found)
+        found => found.is_some(),
+    }
+}
+
+/// Take for given that `o` keeps its prototype.
+pub(crate) fn keeps_proto(o: &Gc, given: &Given<JsLang>) -> bool {
+    let Some(proto) = o.try_borrow().ok().map(|o| proto_of(&o)) else { return false };
+    o.ended(Fact::NO_PLACE) < TRIES_PLACE && rely(o, given, (PROTO, Fact::NO_PLACE), "", proto)
 }
 
 /// Take for given that `o` has no property `name` of its own and keeps its prototype.
 fn lacks(o: &Gc, name: &str, given: &Given<JsLang>) -> bool {
-    let Some(proto) = o.try_borrow().ok().map(|o| proto_of(&o)) else { return false };
-    let place = Fact::NO_PLACE;
-    o.ended(place) < TRIES_PLACE && rely(o, given, (LACKS, place), name, 0) && rely(o, given, (PROTO, place), "", proto)
+    o.ended(Fact::NO_PLACE) < TRIES_PLACE && rely(o, given, (LACKS, Fact::NO_PLACE), name, 0) && keeps_proto(o, given)
 }
 
 /// The value of `prototype` of the function `class` when that alone tells its instances: its prototype is

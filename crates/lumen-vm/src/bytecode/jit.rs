@@ -1168,6 +1168,8 @@ pub struct FrameLeaves {
     /// `(word, mask)`: a callee may run in place of its call (`Lang::CALL_FEEDBACK`) only at a
     /// site whose bound word `word` has a bit of `mask` set. `None`: never.
     pub inline: Option<(usize, u64)>,
+    /// The same for a callee that fills an object ([`RecordFill`]).
+    pub fills: Option<(usize, u64)>,
 }
 
 /// How native code calls a function without telling the language ([`Lang::frame_enter`]), which
@@ -1628,6 +1630,14 @@ pub struct RecordMake<L: Lang> {
     pub by: Option<RecordBy>,
     /// Where the instruction goes on when it made the object; none: behind it.
     pub next: Option<usize>,
+    /// The function runs then, with the object for its receiver.
+    pub fill: Option<RecordFill>,
+}
+
+impl<L: Lang> Clone for RecordMake<L> {
+    fn clone(&self) -> Self {
+        RecordMake { fields: self.fields.clone(), of: self.of.clone(), by: self.by.clone(), ..*self }
+    }
 }
 
 /// The first value of a field of a [`RecordMake`].
@@ -1640,7 +1650,27 @@ pub enum RecordField<L: Lang> {
     Or(u8, *const L::Value),
 }
 
+impl<L: Lang> Clone for RecordField<L> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<L: Lang> Copy for RecordField<L> {}
+
+/// How the function that makes a [`RecordMake`] fills the object. [`RecordMake::next`] is where the
+/// instruction goes on once it did.
+#[derive(Clone, Copy)]
+pub struct RecordFill {
+    /// The `Call` that the instruction goes on to when it leaves the function to the interpreter: the
+    /// object is below the function then, the arguments behind it ([`Lang::jit_fills`]).
+    pub call: usize,
+    /// The tag of the results that take the place of the object.
+    pub result: Option<u8>,
+}
+
 /// The function a [`RecordMake`] calls.
+#[derive(Clone)]
 pub struct RecordBy {
     pub reg: u8,
     /// Tag and payload word of its value, which [`RecordMake::of`] keeps from being another's.
@@ -1661,6 +1691,13 @@ pub trait RecordKind: std::any::Any {
     /// [`RecordBy::flags`] are on. `view` is the [`Lang::JitView`].
     fn inherited(&self, view: *const u8, q: *const u8, k: usize) -> Option<Steady> {
         let _ = (view, q, k);
+        None
+    }
+    /// What makes the same objects with one more field behind the others, for the store to constant `k` of
+    /// `q`, which names none of theirs, as long as [`RecordBy::flags`] are on. `cells` is the copy of the
+    /// store's inline cache.
+    fn grown(&self, view: *const u8, q: *const u8, k: usize, cells: *const u8) -> Option<Rc<dyn RecordKind>> {
+        let _ = (view, q, k, cells);
         None
     }
     /// Whether `other` makes the same object of the same values.

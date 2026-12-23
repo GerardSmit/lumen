@@ -759,6 +759,16 @@ impl Specimen {
         Self::of(make, heap::INLINE_OFF)
     }
 
+    /// Objects made at `site` ([`heap::Rooms`]) that have no property yet and slots for `room` of them.
+    pub(crate) fn of_empty(proto: &Gc, site: u8, room: usize) -> Option<Specimen> {
+        let make = || {
+            let o = Object::new_with_capacity(Some(proto.clone()), room);
+            o.borrow().props.set_site(site);
+            o
+        };
+        if room > heap::INLINE_PROPS_MAX { None } else { Self::of(make, heap::INLINE_OFF) }
+    }
+
     /// Arrays of `n` elements that are in the box.
     pub(crate) fn of_list(proto: &Gc, n: usize) -> Option<Specimen> {
         let make = || Object::alloc_array_iter(Some(proto.clone()), (0..n).map(|_| Value::Undefined));
@@ -1019,8 +1029,26 @@ impl Object {
     {
         let n = template.entries.len();
         assert!(template.fast_template(heap::INLINE_PROPS_MAX) && values.len() == n);
+        Self::alloc_filled(template, proto, n, values)
+    }
+
+    /// An object of the shape that [`jit_shared_shape`] gave with its handle, whose properties hold
+    /// `values`, made at `site` ([`heap::Rooms`]) with slots for `room` of them at least.
+    #[cfg(feature = "jit")]
+    pub(crate) fn new_shaped(proto: Gc, shape: (u32, usize), (site, room): (u8, usize), values: impl ExactSizeIterator<Item = Value>) -> Gc {
+        // SAFETY: the shapes that code has the handles of stay.
+        let template = unsafe { Props::shaped(shape) };
+        template.set_site(site);
+        assert!(values.len() == template.named_len() && values.len() <= heap::INLINE_PROPS_MAX);
+        Self::alloc_filled(&template, Some(proto), room.max(values.len()).min(heap::INLINE_PROPS_MAX), values)
+    }
+
+    /// An object like `template` but for its values, which fit in the box, as `room` properties do.
+    #[inline(always)]
+    fn alloc_filled(template: &Props, proto: Option<Gc>, room: usize, values: impl ExactSizeIterator<Item = Value>) -> Gc {
+        let n = values.len();
         with_gc_state(|state| unsafe {
-            let class = heap::SlotClass::inline_for(state.rooms.take(template.site(), n));
+            let class = heap::SlotClass::inline_for(state.rooms.take(template.site(), room));
             let p = state.heap.alloc(class as usize);
             let slots = heap::inline_cells(p);
             // Values first (moved in, no refcount traffic), then the header over them. A
@@ -2177,7 +2205,9 @@ pub(crate) fn shape_count() -> usize {
 #[cfg(feature = "jit")]
 pub(crate) use props::{MIRROR_HOLE, jit_props_layout, jit_shared_shape, proto_epoch_addr};
 #[cfg(feature = "jit")]
-pub(crate) use props::{SHAPE_ODD, SHAPE_PLACE, expect_writes, plain_array_shape, slot_in_box};
+pub(crate) use heap::{cells_for, INLINE_PROPS_MAX};
+#[cfg(feature = "jit")]
+pub(crate) use props::{SHAPE_NEAR, SHAPE_ODD, SHAPE_PLACE, expect_writes, plain_array_shape, slot_in_box};
 pub(crate) use props::{intern_key, key_value, view_answers, VIEW_SHAPE};
 
 /// A canonical array-index property key (`"0"`, `"42"` — decimal, no leading zeros, fits u32).

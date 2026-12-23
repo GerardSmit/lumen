@@ -372,9 +372,10 @@ impl<L: Lang> Tr<'_, '_, L> {
             // As it is before the loop.
             let before = if let Iv::Rec(x) = v { Iv::Rec(inside.iter().find(|i| i.1 == x).map_or(x, |i| i.0)) } else { v };
             match v {
-                Iv::Rec(x) => match now.iter().map(|v| if let Iv::Rec(y) = v { Some(*y) } else { None }).collect() {
-                    Some(now) => fields.push((x, if let Iv::Rec(r) = before { r } else { x }, now)),
-                    None => make.push(before),
+                // One that gets fields in the loop is another object after each turn.
+                Iv::Rec(x) => match now.iter().map(|v| if let Iv::Rec(y) = v { Some(*y) } else { None }).collect::<Option<Vec<_>>>() {
+                    Some(now) if now.iter().all(|&y| self.stretch.one_kind(x, y)) => fields.push((x, if let Iv::Rec(r) = before { r } else { x }, now)),
+                    _ => make.push(before),
                 },
                 Iv::Cell(c) if now.iter().all(|x| x.same(v)) => places.push(n + c),
                 _ if now.iter().all(|x| x.same(v)) => {}

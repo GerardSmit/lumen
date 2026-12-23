@@ -31,7 +31,9 @@ use super::{fcc, Fallback, Src, Tr, PAYLOAD, VS};
 use crate::bytecode::jit::analyze::Kind;
 use crate::bytecode::jit::frozen::{Captured, Frozen, Settled, Text};
 use crate::bytecode::jit::profile::Samples;
-use crate::bytecode::jit::{analyze, emit, helpers, off, steady_guard, Bound, EntryReg, ExtJit, GlobalAt, Int32Op, Known, NativeUse, PackFns, Steady, WordGives};
+use crate::bytecode::jit::{
+    analyze, emit, helpers, off, steady_guard, Bound, EntryReg, ExtJit, GlobalAt, Int32Op, Known, NativeUse, PackFns, RecordMake, Steady, WordGives,
+};
 use crate::bytecode::op::{CmpOp, Op, CMP_NEGATE, NIL_NULL};
 use crate::bytecode::{ArithOp, Callee, EachOp, Lang, Proto};
 use crate::exec::native::{HANDLE_AS_I64, PTR, PTR_MEM};
@@ -221,6 +223,8 @@ struct Site<'a, L: Lang> {
     a: usize,
     want: i32,
     callee: Iv,
+    /// The callee fills the object that it has for its receiver ([`RecordFill`]).
+    fills: bool,
 }
 
 impl<L: Lang> Body<'_, L> {
@@ -420,6 +424,23 @@ enum Element {
     At { word: V, index: V },
     /// The one with the first of `words`, or the pair with both; the loop is at `position` then.
     Entry { words: [V; 2], pair: bool, position: V },
+}
+
+/// How the unmade things of the ways into a block meet.
+#[derive(Default)]
+struct Met {
+    /// Those that places name and that are now another value on each way.
+    names: Vec<Iv>,
+    /// By way, unmade objects of one kind that each place has in place of the others.
+    objects: Vec<Vec<usize>>,
+}
+
+impl Met {
+    /// Which of [`Met::objects`] `slots`, of one place on each way, hold.
+    fn object(&self, slots: &[Slot]) -> Option<usize> {
+        let is = |slot: &Slot, r: usize| matches!(slot, Slot::Val(Iv::Rec(x)) if *x == r);
+        self.objects.iter().position(|recs| recs.iter().zip(slots).all(|(&r, slot)| is(slot, r)))
+    }
 }
 
 /// How the values of a register on the ways into a block meet.
@@ -1236,9 +1257,9 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         }
         // What each way made to be like the others.
         let mut new: Vec<Vec<(V, PackFns)>> = vec![Vec::new(); edges.len()];
-        let names = self.alike(body, &mut edges, at, &mut new);
-        let apart = names.as_ref().and_then(|_| self.merges(body, &mut edges, at));
-        let (Some(names), Some(apart)) = (names, apart) else {
+        let met = self.alike(body, &mut edges, at, &mut new);
+        let apart = met.as_ref().and_then(|met| self.merges(body, &mut edges, at, Some(met)));
+        let (Some(met), Some(apart)) = (met, apart) else {
             if let Some(at) = at.filter(|_| body.itself()) {
                 self.stretch.unjoined(at);
             }
@@ -1256,7 +1277,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let point = one.point.filter(|_| !apart);
         let mut made: Vec<(Iv, Option<Iv>)> = Vec::new();
         for &(of, _) in edges.iter().flat_map(|(_, s)| &s.made) {
-            if !made.iter().any(|(x, _)| x.same(of)) && !names.iter().any(|x| x.same(of)) {
+            if !made.iter().any(|(x, _)| x.same(of)) && !met.names.iter().any(|x| x.same(of)) {
                 let now = one.now(of).filter(|now| edges.iter().all(|(_, s)| s.now(of).is_some_and(|x| x.same(*now))));
                 made.push((of, now));
             }
@@ -1267,19 +1288,16 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let words = Self::words().filter(|_| self.stretch.on || n == 1);
         let merged = self.fb.create_block();
         let mut env = Vec::with_capacity(n + cells);
-        let mut params = Vec::new();
+        let (mut params, mut objects) = (Vec::new(), Vec::new());
         for r in 0..n + cells {
             let slots: Vec<Slot> = edges.iter().map(|(_, s)| s.at(r)).collect();
             let slots = self.as_numbers(&edges, slots);
-            env.push(match self.joined_records(body, &edges, &slots) {
-                Some(rec) => Slot::Val(self.join_records(&edges, rec, words, merged, &mut params)?),
-                None => self.join_slots(slots, words, merged, &mut params),
-            });
+            env.push(self.join_values(&edges, &met, slots, words, merged, &mut params, &mut objects)?);
         }
-        for of in names {
+        for &of in &met.names {
             let slots = edges.iter().map(|(_, s)| s.now(of).map_or(Slot::Unknown, Slot::Val)).collect();
-            let now = if let Slot::Val(v) = self.join_slots(slots, words, merged, &mut params) { Some(v) } else { None };
-            made.push((of, now));
+            let joined = self.join_values(&edges, &met, slots, words, merged, &mut params, &mut objects)?;
+            made.push((of, if let Slot::Val(v) = joined { Some(v) } else { None }));
         }
         let reads = edges[0]
             .1
@@ -1362,12 +1380,88 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         self.fb.jump(to, &[]);
     }
 
+    /// How the unmade things meet that places read later name on the ways `edges`, in the registers `live`
+    /// of `body` and, if it `goes_on`, in what it was given; and what cannot meet, of each way.
+    fn meet(&mut self, body: &Body<'_, L>, edges: &[(Block, State)], live: &analyze::RegSet, goes_on: bool) -> (Met, Vec<Vec<Iv>>) {
+        let one = |all: &[Iv]| all.iter().all(|v| v.same(all[0]));
+        // Places that are the same on each way name one thing, which may be another there by now.
+        let (mut met, mut shared) = (Met::default(), self.given_places(body, goes_on));
+        let mut ways: Vec<Vec<Iv>> = Vec::new();
+        for r in (0..edges[0].1.env.len()).filter(|&r| live.contains(r)) {
+            let at = |s: &State| if let Slot::Val(v) = s.at(r) { s.now(v) } else { None };
+            ways.extend(edges.iter().map(|(_, s)| at(s)).collect::<Option<Vec<_>>>());
+        }
+        let (mut stay, mut apart): (Vec<Iv>, Vec<Vec<Iv>>) = (Vec::new(), Vec::new());
+        let mut k = 0;
+        loop {
+            for v in shared.drain(..).filter(|v| v.unmade()) {
+                if met.names.iter().chain(&stay).any(|x| x.same(v)) {
+                    continue;
+                }
+                let Some(now) = edges.iter().map(|(_, s)| s.now(v)).collect::<Option<Vec<_>>>() else { continue };
+                if !one(&now) {
+                    met.names.push(v);
+                }
+                ways.push(now);
+            }
+            let Some(now) = ways.get(k).cloned() else { break };
+            k += 1;
+            let known = |all: &[Vec<Iv>]| all.iter().any(|x| x.iter().zip(&now).all(|(x, y)| x.same(*y)));
+            if !now.iter().any(|v| v.unmade()) || known(&ways[..k - 1]) {
+                continue;
+            }
+            if one(&now) {
+                stay.push(now[0]);
+                match now[0] {
+                    Iv::Rec(r) => shared.extend(&self.stretch.records[r].fields),
+                    Iv::Fn(f) => shared.extend(self.stretch.fns[f].upvals.iter().chain(&self.stretch.fns[f].maker)),
+                    Iv::Cell(c) => {
+                        let held = |s: &State| if let Some(Slot::Val(v)) = s.cells.get(c) { s.now(*v) } else { None };
+                        ways.extend(edges.iter().map(|(_, s)| held(s)).collect::<Option<Vec<_>>>());
+                    }
+                    _ => {}
+                }
+                continue;
+            }
+            let recs: Option<Vec<usize>> = now.iter().map(|v| if let Iv::Rec(r) = v { Some(*r) } else { None }).collect();
+            let Some(recs) = recs.filter(|recs| Self::words().is_some() && recs[1..].iter().all(|&r| self.stretch.one_kind(recs[0], r))) else {
+                apart.push(now);
+                continue;
+            };
+            let fields = (0..self.stretch.records[recs[0]].fields.len()).map(|k| self.fields_of(edges, &recs, k)).collect::<Option<Vec<_>>>();
+            match fields {
+                Some(fields) => ways.extend(fields),
+                None => apart.push(now),
+            }
+            met.objects.push(recs);
+        }
+        // One that is two on another way cannot be one of theirs.
+        let twice = |way: usize, r: usize| {
+            met.objects.iter().filter(|o| o[way] == r).count() > 1 || stay.iter().any(|v| matches!(v, Iv::Rec(x) if *x == r))
+        };
+        for recs in &met.objects {
+            if (0..edges.len()).any(|way| twice(way, recs[way])) {
+                apart.push(recs.iter().map(|&r| Iv::Rec(r)).collect());
+            }
+        }
+        met.objects.retain(|recs| !apart.iter().any(|all| all.iter().zip(recs).all(|(v, r)| matches!(v, Iv::Rec(x) if x == r))));
+        let mut todo: Vec<Vec<Iv>> = vec![Vec::new(); edges.len()];
+        for all in apart {
+            for (to, v) in todo.iter_mut().zip(all) {
+                if v.unmade() && !to.iter().any(|x| x.same(v)) {
+                    to.push(v);
+                }
+            }
+        }
+        (met, todo)
+    }
+
     /// Have what the ways `edges` of [`Tr::merge`] did not make exist where others of them have something
-    /// else in its place, if it is read later. `new` gets the references each of them has of it. The unmade
-    /// things that places name and that are now another value on each way.
-    fn alike(&mut self, body: &Body<'_, L>, edges: &mut [(Block, State)], at: Option<usize>, new: &mut [Vec<(V, PackFns)>]) -> Option<Vec<Iv>> {
-        let mut names: Vec<Iv> = Vec::new();
-        let Some(words) = Self::words().filter(|_| self.stretch.on && body.resumes()) else { return Some(names) };
+    /// else in its place, if it is read later. `new` gets the references each of them has of it.
+    fn alike(&mut self, body: &Body<'_, L>, edges: &mut [(Block, State)], at: Option<usize>, new: &mut [Vec<(V, PackFns)>]) -> Option<Met> {
+        if !self.stretch.on {
+            return Some(Met::default());
+        }
         let live = match at {
             Some(at) => self.live_at(body, at),
             None => {
@@ -1376,54 +1470,11 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 result
             }
         };
-        let n = edges[0].1.env.len();
-        let one = |all: &[Iv]| all.iter().all(|v| v.same(all[0]));
         loop {
-            let mut todo: Vec<Vec<Iv>> = vec![Vec::new(); edges.len()];
-            let mut make = |all: Vec<Iv>| {
-                for (to, v) in todo.iter_mut().zip(all) {
-                    if v.unmade() && !to.iter().any(|x| x.same(v)) {
-                        to.push(v);
-                    }
-                }
+            let (met, todo) = self.meet(body, edges, &live, at.is_some());
+            let Some(words) = Self::words().filter(|_| body.resumes() && todo.iter().any(|all| !all.is_empty())) else {
+                return Some(met);
             };
-            // The places that are looked at: registers, and cells made on none of the ways.
-            let mut places: Vec<usize> = (0..n).filter(|&r| live.contains(r)).collect();
-            let mut reached: Vec<Vec<Iv>> = Vec::with_capacity(edges.len());
-            for (_, s) in edges.iter() {
-                let mut all: Vec<Iv> = Vec::new();
-                for v in self.places(body, s, &live, at.is_some(), &[]) {
-                    if v.unmade() && !all.iter().any(|x| x.same(v)) {
-                        all.push(v);
-                    }
-                }
-                reached.push(all);
-            }
-            for &of in reached[0].iter().filter(|of| reached[1..].iter().all(|all| all.iter().any(|v| v.same(**of)))) {
-                let Some(now) = edges.iter().map(|(_, s)| s.now(of)).collect::<Option<Vec<_>>>() else { continue };
-                if !one(&now) {
-                    names.push(of);
-                    make(now);
-                } else if let Iv::Cell(c) = now[0] {
-                    places.push(n + c);
-                }
-            }
-            for r in places {
-                let now = |s: &State| if let Slot::Val(v) = s.at(r) { s.now(v) } else { None };
-                let Some(now) = edges.iter().map(|(_, s)| now(s)).collect::<Option<Vec<_>>>() else { continue };
-                if one(&now) || !now.iter().any(|v| v.unmade()) {
-                    continue;
-                }
-                let slots: Vec<Slot> = now.iter().map(|&v| Slot::Val(v)).collect();
-                if self.joined_records(body, edges, &slots).is_none() {
-                    make(now);
-                }
-            }
-            if todo.iter().all(Vec::is_empty) {
-                let mut seen: Vec<Iv> = Vec::new();
-                names.retain(|&v| !seen.iter().any(|x| x.same(v)) && (seen.push(v), true).1);
-                return Some(names);
-            }
             if !self.takes() {
                 return None;
             }
@@ -1490,74 +1541,33 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         Slot::Val(v)
     }
 
-    /// The unmade object that is on each of the ways `edges` the one of `recs`, of one shape.
-    fn join_records(&mut self, edges: &[(Block, State)], recs: Vec<usize>, words: Option<PackFns>, merged: Block, params: &mut Vec<(Iv, Vec<Iv>)>) -> Option<Iv> {
+    /// [`Tr::join_slots`], where one unmade object takes the place of those of [`Met::objects`]: `objects`
+    /// are the ones so far.
+    #[allow(clippy::too_many_arguments)]
+    fn join_values(
+        &mut self, edges: &[(Block, State)], met: &Met, slots: Vec<Slot>, words: Option<PackFns>, merged: Block, params: &mut Vec<(Iv, Vec<Iv>)>,
+        objects: &mut Vec<(usize, Iv)>,
+    ) -> Option<Slot> {
+        let Some(at) = met.object(&slots) else { return Some(self.join_slots(slots, words, merged, params)) };
+        if let Some(&(_, v)) = objects.iter().find(|o| o.0 == at) {
+            return Some(Slot::Val(v));
+        }
+        let recs = &met.objects[at];
         let count = self.stretch.records[recs[0]].fields.len();
         let mut fields = Vec::with_capacity(count);
         for k in 0..count {
-            let vals = self.fields_of(edges, &recs, k)?;
-            let inner: Option<Vec<usize>> = vals.iter().map(|v| if let Iv::Rec(r) = v { Some(*r) } else { None }).collect();
-            fields.push(match inner.filter(|r| r.iter().any(|x| *x != r[0])) {
-                Some(inner) => self.join_records(edges, inner, words, merged, params)?,
-                None => match self.join_slots(vals.into_iter().map(Slot::Val).collect(), words, merged, params) {
-                    Slot::Val(v) => v,
-                    _ => return None,
-                },
-            });
+            let slots = self.fields_of(edges, recs, k)?.into_iter().map(Slot::Val).collect();
+            let Slot::Val(v) = self.join_values(edges, met, slots, words, merged, params, objects)? else { return None };
+            fields.push(v);
         }
-        Some(self.stretch.like(recs[0], fields))
+        let v = self.stretch.like(recs[0], fields);
+        objects.push((at, v));
+        Some(Slot::Val(v))
     }
 
     /// Field `k` of the unmade objects `recs`, each on its way of `edges`.
     fn fields_of(&self, edges: &[(Block, State)], recs: &[usize], k: usize) -> Option<Vec<Iv>> {
         recs.iter().zip(edges).map(|(&r, (_, s))| s.now(*self.stretch.records[r].fields.get(k)?)).collect()
-    }
-
-    /// The unmade objects that `slots` hold on the ways `edges`, when one like them can take their
-    /// place: they differ, are of one shape, and nothing else knows them.
-    fn joined_records(&self, body: &Body<'_, L>, edges: &[(Block, State)], slots: &[Slot]) -> Option<Vec<usize>> {
-        let recs: Vec<usize> = slots.iter().map(|s| if let Slot::Val(Iv::Rec(r)) = s { Some(*r) } else { None }).collect::<Option<_>>()?;
-        (recs.iter().any(|r| *r != recs[0]) && Self::words().is_some() && self.one_shape(body, edges, &recs, 0)).then_some(recs)
-    }
-
-    /// Whether [`Tr::join_records`] can join `recs`, each within `owners` other unmade objects.
-    fn one_shape(&self, body: &Body<'_, L>, edges: &[(Block, State)], recs: &[usize], owners: usize) -> bool {
-        let first = &self.stretch.records[recs[0]];
-        let alike = recs.iter().all(|&r| {
-            let rec = &self.stretch.records[r];
-            rec.fields.len() == first.fields.len() && first.of.alike(&*rec.of)
-        });
-        alike
-            && recs.iter().zip(edges).all(|(&r, (_, s))| self.known_by(body, s, r) == 1)
-            && (0..first.fields.len()).all(|k| {
-                let Some(vals) = self.fields_of(edges, recs, k) else { return false };
-                if vals.iter().all(|v| v.same(vals[0])) {
-                    return true;
-                }
-                let inner: Option<Vec<usize>> = vals.iter().map(|v| if let Iv::Rec(r) = v { Some(*r) } else { None }).collect();
-                match inner {
-                    Some(inner) => owners < MAX_DEPTH && self.one_shape(body, edges, &inner, owners + 1),
-                    None => !vals.iter().any(|v| v.unmade()),
-                }
-            })
-    }
-
-    /// How many places name the unmade object `r` in the state `s` of `body`, in the calls it runs
-    /// for or in what the stretch does not make.
-    fn known_by(&self, body: &Body<'_, L>, s: &State, r: usize) -> usize {
-        let is = |v: &Iv| matches!(v, Iv::Rec(x) if *x == r);
-        let slot = |v: &Slot| matches!(v, Slot::Val(v) if is(v));
-        let mut n = s.env.iter().chain(&s.cells).filter(|v| slot(v)).count();
-        n += s.reads.iter().filter(|f| is(&f.obj) || is(&f.value)).count();
-        n += self.stretch.records.iter().flat_map(|rec| &rec.fields).filter(|v| is(v)).count();
-        n += self.stretch.fns.iter().flat_map(|f| &f.upvals).filter(|v| is(v)).count();
-        let mut b = body;
-        loop {
-            n += b.recv.iter().chain(&b.args).chain(&b.func).filter(|v| is(v)).count();
-            let Some(site) = &b.site else { break n };
-            n += site.env.iter().filter(|v| slot(v)).count();
-            b = site.up;
-        }
     }
 
     /// Callee register `r`, from the body or from the call.
@@ -1620,7 +1630,10 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 return Some(Flow::Next);
             }
             if let Some(make) = q.record(at, &i) {
-                return self.make_record(body, s, make);
+                return match make.fill {
+                    Some(fill) => self.make_filled(body, s, make, fill, budget),
+                    None => self.make_record(body, s, make),
+                };
             }
             if let Some(x) = L::jit_ext_words(&i) {
                 let given = x.reads().iter().map(|&r| self.read(body, s, r.into())).collect::<Option<Vec<_>>>()?;
@@ -2300,7 +2313,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 let fs = L::JIT_FIELD.filter(|f| f.words.layout.word_size == 8)?;
                 let (v, mut obj) = (self.read(body, s, ia)?, self.read(body, s, ib)?);
                 if let Iv::Rec(rec) = obj {
-                    if self.set_record_field(s, rec, q, i.k(), v).is_some() {
+                    if self.set_record_field(s, rec, q, i.k(), q.ic(i.ic()), v, bail).is_some() {
                         return Some(Flow::Next);
                     }
                     if self.aot || !body.resumes() {
@@ -2422,7 +2435,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             args.push(self.read(body, s, a + 1 + k)?);
         }
         let recv = if L::CALL_RECEIVER && a > 0 { Some(self.read(body, s, a - 1)?) } else { None };
-        let site = |s: &State| Site { up: body, env: s.env.clone(), pc: at, len: i.len as usize, a, want: c as i32 - 1, callee };
+        let site = |s: &State| Site { up: body, env: s.env.clone(), pc: at, len: i.len as usize, a, want: c as i32 - 1, callee, fills: false };
         let v = if let Iv::Fn(f) = callee {
             let before = (self.fb.mark(), self.stretch.kept(), s.clone(), *budget);
             let of = site(s);
@@ -2607,8 +2620,9 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         };
         *budget -= ways.words;
         let cs = self.spec.call?;
+        let fills = site.as_ref().is_some_and(|s| s.fills);
         if let Some(known) = self.known_call(body, at, callee) {
-            let words = self.bind_known(known)?;
+            let words = self.bind_known(known, fills)?;
             self.guard_epoch(bail);
             self.inlined.push(r);
             let inner = Body {
@@ -2628,6 +2642,9 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 ways: ways.only.clone(),
             };
             return self.descend(&inner, s, budget);
+        }
+        if fills {
+            return None;
         }
         let is_fn = self.iv_tag_is(callee, cs.tag)?;
         self.guard_or(is_fn, bail);
@@ -2705,9 +2722,9 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         self.descend(&inner, s, budget)
     }
 
-    /// What the call `known` binds, if its callee may run in place.
-    fn bind_known(&mut self, known: &Settled<L>) -> Option<Bound> {
-        let (word, mask) = L::JIT_FRAME.and_then(|f| f.inline)?;
+    /// What the call `known` binds, if its callee may run in place, to fill an object or as any other.
+    fn bind_known(&mut self, known: &Settled<L>, fills: bool) -> Option<Bound> {
+        let (word, mask) = L::JIT_FRAME.and_then(|f| if fills { f.fills } else { f.inline })?;
         let bound = known.bound.clone();
         if bound[word] & mask == 0 {
             return None;
@@ -3884,7 +3901,7 @@ fn usual_ways<L: Lang>(q: &Frozen<L>, depth: usize, within: Within) -> Option<Wa
             seen.push((at, i.len as usize, Vec::new()));
             continue;
         }
-        let to: Vec<usize> = match made_past(q, at, &i) {
+        let to: Vec<usize> = match made_by(q, at, &i, depth, within).and_then(|m| m.next) {
             Some(t) => vec![t],
             None => analyze::flow(q, at, &i).0.into_iter().collect(),
         };
@@ -3930,12 +3947,11 @@ fn leaf_refusal<L: Lang>(q: &Frozen<L>, depth: usize, within: Within) -> Option<
     if q.vararg || q.bind || q.code.len() > MAX_WORDS {
         return Some(Why::Long(q.code.len()));
     }
-    body_refusal(q, within, |at, i, within| op_refusal(q, at, i, depth, within))
+    body_refusal(q, depth, within)
 }
 
-/// Why the body of `q` does not evaluate in `within`, where `refusal` says that of the instruction at
-/// a pc.
-fn body_refusal<L: Lang>(q: &Frozen<L>, within: Within, refusal: impl Fn(usize, crate::bytecode::Insn, Within) -> Option<Why>) -> Option<Why> {
+/// Why the body of `q` does not evaluate at call depth `depth` in `within`.
+fn body_refusal<L: Lang>(q: &Frozen<L>, depth: usize, within: Within) -> Option<Why> {
     let loops = within != Within::Call && loops_of(q).is_some();
     let mut live = vec![false; q.code.len() + 1];
     live[0] = true;
@@ -3953,10 +3969,12 @@ fn body_refusal<L: Lang>(q: &Frozen<L>, within: Within, refusal: impl Fn(usize, 
             if !loops {
                 return Some(Why::Back(at));
             }
-        } else if let Some(why) = refusal(at, i, within) {
+        } else if let Some(why) = op_refusal(q, at, i, depth, within) {
             return Some(why);
         }
-        if let Some(t) = made_past(q, at, &i) {
+        // A function that does not fill its object in place after all runs by itself.
+        let sure = |m: &RecordMake<L>| m.fill.is_none() || within != Within::Steps;
+        if let Some(t) = made_by(q, at, &i, depth, within).filter(sure).and_then(|m| m.next) {
             if t <= at || t >= live.len() {
                 return Some(Why::Back(at));
             }
@@ -3995,9 +4013,19 @@ fn body_refusal<L: Lang>(q: &Frozen<L>, within: Within, refusal: impl Fn(usize, 
 }
 
 
-/// Where the instruction `i` at `at` of `q` goes on with an object it made, when that is not behind it.
-fn made_past<L: Lang>(q: &Frozen<L>, at: usize, i: &crate::bytecode::Insn) -> Option<usize> {
-    q.record(at, i)?.next
+/// The object that the instruction `i` at `at` of `q` makes, when code at call depth `depth` can do
+/// without: a function that fills it runs in place.
+fn made_by<L: Lang>(q: &Frozen<L>, at: usize, i: &crate::bytecode::Insn, depth: usize, within: Within) -> Option<RecordMake<L>> {
+    let make = q.record(at, i)?;
+    let Some(fill) = &make.fill else { return Some(make) };
+    let within = match within {
+        Within::Call => return None,
+        Within::Steps => Within::Points,
+        within => within,
+    };
+    let (known, (word, mask)) = (q.filling(fill.call)?, L::JIT_FRAME?.fills?);
+    let fits = depth + 1 < MAX_DEPTH && known.bound[word] & mask != 0 && leaf_ways(known.function(), depth + 1, within).is_ok();
+    fits.then_some(make)
 }
 
 /// Whether register `r` has no number at `at` of `q`, by the instructions just before: a constant, or
@@ -4089,7 +4117,7 @@ fn op_refusal<L: Lang>(q: &Frozen<L>, at: usize, i: crate::bytecode::Insn, depth
         ) => {}
         Some(op) => return Some(Why::Op(op, at)),
         None if matches!(L::jit_ext(&i), ExtJit::Own { .. }) && q.own_key(at).is_some() => {}
-        None if stretch && (q.record(at, &i).is_some() || L::ext_raises(&i) || L::jit_ext_words(&i).is_some()) => {}
+        None if stretch && (made_by(q, at, &i, depth, within).is_some() || L::ext_raises(&i) || L::jit_ext_words(&i).is_some()) => {}
         None if stretch && L::JIT_JOIN.is_some_and(|j| (j.text)(&i).is_some()) => {}
         None if stretch && L::JIT_SEQUENCE.is_some_and(|s| (s.start)(&i).is_some() || (s.close)(&i).is_some() || (s.unpack)(&i).is_some()) => {}
         None if matches!(

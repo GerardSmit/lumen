@@ -473,6 +473,24 @@ impl Props {
         self.ctor_capacity.set(super::with_gc_state(|state| state.rooms.site()));
     }
 
+    /// The number [`Props::number_site`] gave this template, and how many properties its objects get in the
+    /// end as far as that was seen.
+    #[cfg(feature = "jit")]
+    pub(crate) fn room(&self) -> (u8, usize) {
+        let (site, n) = (self.site(), self.named_len());
+        (site, super::with_gc_state(|state| state.rooms.seen(site, n)))
+    }
+
+    /// A map without entries of the shape `id` with the handle `handle`.
+    ///
+    /// # Safety
+    /// [`jit_shared_shape`] gave them.
+    #[cfg(feature = "jit")]
+    pub(in crate::value) unsafe fn shaped((id, handle): (u32, usize)) -> Props {
+        let shape = std::mem::ManuallyDrop::new(std::mem::transmute::<usize, Rc<Shape>>(handle));
+        Props { shape_rc: Some(Rc::clone(&shape)), shape: std::cell::Cell::new(id), ..Props::new() }
+    }
+
     /// Say that an ordinary object was made at the place `site` stands for.
     #[inline]
     pub(in crate::value) fn set_site(&self, site: u8) {

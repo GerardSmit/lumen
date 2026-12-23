@@ -300,6 +300,7 @@ pub(crate) fn jit_record(
             of: std::rc::Rc::new(records::List(count)),
             by: None,
             next: None,
+            fill: None,
         });
     }
     if insn.opcode() != code::NEW_RECORD {
@@ -314,6 +315,7 @@ pub(crate) fn jit_record(
         of: std::rc::Rc::new(records::Literal(template)),
         by: None,
         next: None,
+        fill: None,
     })
 }
 

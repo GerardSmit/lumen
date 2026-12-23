@@ -77,6 +77,15 @@ struct After {
     last: bool,
 }
 
+/// Add what the registers `live` of `env` hold to `to`.
+fn held(env: &[Slot], live: &analyze::RegSet, to: &mut Vec<Iv>) {
+    for (_, slot) in env.iter().enumerate().filter(|&(r, _)| live.contains(r)) {
+        if let Slot::Val(v) = slot {
+            to.push(*v);
+        }
+    }
+}
+
 /// The body of a function that was not made or is known, about to run in place.
 pub(super) struct Entry<'a, L: Lang> {
     q: &'a Frozen<L>,
@@ -153,7 +162,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         }
         let found = leaf_ways(q, depth, Within::Stretch);
         let ways = found.as_ref().as_ref().ok().filter(|w| w.words <= *budget)?;
-        let words = self.bind_known(known)?;
+        let words = self.bind_known(known, false)?;
         *budget -= ways.words;
         self.guard_epoch(body.bail.get());
         self.inlined.push(q);
@@ -623,32 +632,34 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         Some(found)
     }
 
-    /// What the places hold that are read later: the registers `live` of `body`, what it was given if it
-    /// goes on, the same of the functions it runs for, `more`, and what the unmade things among all those
-    /// are made of. Each place gives one, as it names it.
-    pub(super) fn places(&mut self, body: &Body<'_, L>, s: &State, live: &analyze::RegSet, goes_on: bool, more: &[Iv]) -> Vec<Iv> {
-        fn held(env: &[Slot], live: &analyze::RegSet, to: &mut Vec<Iv>) {
-            for (_, slot) in env.iter().enumerate().filter(|&(r, _)| live.contains(r)) {
-                if let Slot::Val(v) = slot {
-                    to.push(*v);
-                }
-            }
-        }
-        let mut all = more.to_vec();
-        held(&s.env, live, &mut all);
-        let (mut b, mut runs) = (body, goes_on);
+    /// What `body` was given, if it `goes_on`, and what the functions it runs for were given and read
+    /// later: the places that instructions do not change.
+    pub(super) fn given_places(&mut self, body: &Body<'_, L>, goes_on: bool) -> Vec<Iv> {
+        let (mut all, mut b, mut runs) = (Vec::new(), body, goes_on);
         loop {
             if runs {
                 all.extend(b.recv.iter().chain(&b.args).chain(&b.func));
                 all.extend(b.made.iter().flat_map(|&f| &self.stretch.fns[f].upvals));
             }
             runs = true;
-            let Some(site) = &b.site else { break };
+            let Some(site) = &b.site else { return all };
+            if site.fills {
+                all.extend(b.recv);
+            }
             b = site.up;
             let mut live = self.live_at(b, site.pc + site.len);
             live.remove(site.a);
             held(&site.env, &live, &mut all);
         }
+    }
+
+    /// What the places hold that are read later: the registers `live` of `body`, what it was given if it
+    /// goes on, the same of the functions it runs for, `more`, and what the unmade things among all those
+    /// are made of. Each place gives one, as it names it.
+    pub(super) fn places(&mut self, body: &Body<'_, L>, s: &State, live: &analyze::RegSet, goes_on: bool, more: &[Iv]) -> Vec<Iv> {
+        let mut all = more.to_vec();
+        held(&s.env, live, &mut all);
+        all.extend(self.given_places(body, goes_on));
         let mut seen: Vec<Iv> = Vec::new();
         let mut k = 0;
         while let Some(&v) = all.get(k) {

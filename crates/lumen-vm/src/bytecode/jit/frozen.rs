@@ -16,7 +16,7 @@ use super::super::op::Op;
 use super::super::{Callee, Closure, Lang, Proto, IC_WAYS};
 use super::profile::Samples;
 use super::translate::{self, Hints, MAX_DEPTH, MAX_WORDS};
-use super::{caches, Given, MathSite, NativeSite, NativeUse, Sample, WordFn, CALL_WORDS};
+use super::{caches, Given, MathSite, NativeSite, NativeUse, RecordMake, Sample, WordFn, CALL_WORDS};
 use crate::exec::IcCopies;
 use crate::value::VmValue;
 
@@ -186,6 +186,8 @@ pub(super) struct Frozen<L: Lang> {
     captured: Option<Captured<L>>,
     /// By pc.
     settled: Vec<(u32, Settled<L>)>,
+    /// What [`Lang::jit_look_new`] gave, by pc.
+    makes: Vec<(u32, RecordMake<L>)>,
     /// [`Lang::jit_own_key`] of the instructions with one, by pc.
     own_keys: Vec<(u32, (u8, usize))>,
 }
@@ -230,6 +232,7 @@ impl<L: Lang> Frozen<L> {
             functions: Vec::new(),
             captured: None,
             settled: Vec::new(),
+            makes: Vec::new(),
             own_keys: p.insns().filter_map(|(pc, i)| Some((pc as u32, own_key(p, &i)?))).collect(),
         }
     }
@@ -284,12 +287,20 @@ impl<L: Lang> Frozen<L> {
         self.own_keys.iter().find(|k| k.0 as usize == pc).map(|k| k.1)
     }
 
+    /// The call at `pc` of the function that fills an object.
+    pub fn filling(&self, pc: usize) -> Option<&Settled<L>> {
+        self.settled.iter().find(|(at, _)| *at as usize == pc).map(|(_, s)| s)
+    }
+
     /// The object that the instruction `i` at `pc` makes ([`Lang::jit_record`]).
-    pub fn record(&self, pc: usize, i: &Insn) -> Option<super::RecordMake<L>> {
+    pub fn record(&self, pc: usize, i: &Insn) -> Option<RecordMake<L>> {
         if i.op().is_some() {
             return None;
         }
-        L::jit_record(self.whole(), pc, i, self.jit.maker_at(pc + i.len as usize - 1))
+        match self.makes.iter().find(|m| m.0 as usize == pc) {
+            Some((_, make)) => Some(make.clone()),
+            None => L::jit_record(self.whole(), pc, i, self.jit.maker_at(pc + i.len as usize - 1)),
+        }
     }
 
     /// The function that constant `k` is.
@@ -646,8 +657,13 @@ impl<L: Lang> Unit<L> {
                 Some(Op::GetGlobal | Op::SetGlobal | Op::SetField) => lang.jit_look(&mut self.view, p, pc, &i, None),
                 Some(Op::GetField) => lang.jit_look(&mut self.view, p, pc, &i, of(i.b())),
                 None => {
-                    if let Some(by) = self.all[k].jit.maker_at(pc + i.len as usize - 1) {
-                        lang.jit_look_maker(&mut self.view, by);
+                    let by = self.all[k].jit.maker_at(pc + i.len as usize - 1);
+                    if let Some((word, make)) = lang.jit_look_new(&mut self.view, (p, pc), &i, &of, by) {
+                        self.know(word);
+                        if let Some(fill) = make.fill {
+                            self.settle(lang, (k, p), fill.call, fill.call, word);
+                        }
+                        self.all[k].makes.push((pc as u32, make));
                     }
                     let given = L::jit_ext_words(&i).and_then(|x| of(x.from[1].into()));
                     lang.jit_look(&mut self.view, p, pc, &i, given);

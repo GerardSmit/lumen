@@ -77,7 +77,7 @@ pub(crate) struct CtorPlan {
     args_once: bool,
     /// Keys first created by a body assignment (OrdinarySet): the prototype chain must prove
     /// them creatable.
-    set_keys: Vec<Rc<str>>,
+    pub(crate) set_keys: Vec<Rc<str>>,
     /// Prototype objects already proven for `set_keys`, with the proto epoch of the proof
     /// (weak: a side table must not keep a prototype — and through `constructor` its class —
     /// alive under the refcount cycle collector).
@@ -212,16 +212,6 @@ impl CtorPlan {
         obj
     }
 
-    /// The instance on `proto` whose properties hold `values`, in the order of the slots.
-    #[cfg(feature = "jit")]
-    fn fill(&self, proto: Gc, values: &[Value]) -> Gc {
-        let obj = Object::new_from_template(Some(proto), &self.template, values.iter().cloned());
-        if self.has_private {
-            self.stamp_private(&obj);
-        }
-        obj
-    }
-
     /// [`CtorPlan::instantiate`] for a caller that discards `args` afterwards: an argument
     /// read by exactly one slot is moved out (left `undefined`) instead of cloned.
     #[inline]
@@ -244,14 +234,16 @@ impl CtorPlan {
 
     #[inline(never)]
     fn stamp_private(&self, obj: &Gc) {
-        let mut b = obj.borrow_mut();
-        for (k, s) in self.slots.iter().enumerate() {
-            if s.private {
-                if let Some(mut p) = b.props.entry_at_mut(k) {
-                    let v = p.value();
-                    *p = Property::data(v, true, false, false);
-                }
-            }
+        hide(obj, self.slots.iter().map(|s| s.private));
+    }
+}
+
+/// Give the entries of `obj` that are private fields their attributes; `private` tells for each.
+pub(crate) fn hide(obj: &Gc, private: impl Iterator<Item = bool>) {
+    for (k, _) in private.enumerate().filter(|&(_, private)| private) {
+        if let Some(mut p) = obj.borrow_mut().props.entry_at_mut(k) {
+            let v = p.value();
+            *p = Property::data(v, true, false, false);
         }
     }
 }
@@ -798,160 +790,6 @@ pub(crate) fn planned(i: &mut Interp, callee: &Value, new_target: &Value) -> Opt
         new_entry_fill(i, c, &plan, &proto, epoch);
     }
     Some((plan, proto))
-}
-
-/// The class a `new` made its instances of, for native code that leaves them out. All the handles are
-/// weak: they keep addresses from being reused, and the code of a method must not keep its class.
-#[cfg(feature = "jit")]
-pub(crate) struct Made {
-    class: WeakGc,
-    plan: Rc<CtorPlan>,
-    /// What an instance inherits from, nearest first.
-    chain: Vec<WeakGc>,
-    /// On until one of the chain changes, or a class the plan spans.
-    flags: Vec<std::sync::Arc<std::sync::atomic::AtomicU32>>,
-}
-
-#[cfg(feature = "jit")]
-impl Made {
-    /// Of class `c`, whose `prototype` property is constant, with a plan.
-    pub(crate) fn of(i: &mut Interp, c: &Gc) -> Option<Made> {
-        let (plan, proto) = planned(i, &Value::Obj(c.clone()), &Value::Obj(c.clone()))?;
-        {
-            let b = c.try_borrow().ok()?;
-            let p = b.props.entry_at(b.props.prototype_slot()? as usize)?;
-            if p.accessor() || p.writable() {
-                return None;
-            }
-        }
-        let (mut chain, mut flags) = (Vec::new(), Vec::new());
-        let mut next = Some(proto);
-        while let Some(o) = next {
-            if chain.len() == 8 || !matches!(o.try_borrow().ok()?.exotic, Exotic::None) {
-                return None;
-            }
-            flags.push(o.watch()?);
-            chain.push(Gc::downgrade(&o));
-            next = o.try_borrow().ok()?.proto.clone();
-        }
-        for (class, _) in &plan.guards {
-            flags.push(class.upgrade()?.watch()?);
-        }
-        Some(Made { class: Gc::downgrade(c), plan, chain, flags })
-    }
-
-    /// Tells the classes of one compile apart.
-    pub(crate) fn key(&self) -> usize {
-        self.class.as_ptr() as usize
-    }
-
-    /// What an instance inherits as `name` that is expected to stay, for as long as [`Made::flags`]
-    /// are on.
-    pub(crate) fn inherits(
-        &self, name: &str, given: &lumen_vm::bytecode::jit::Given<super::shared::JsLang>,
-    ) -> Option<lumen_vm::bytecode::jit::Steady> {
-        let found = self.chain.iter().find_map(|o| {
-            let o = o.upgrade()?;
-            let slot = o.try_borrow().ok()?.props.slot_of(name)?;
-            Some((o, slot))
-        });
-        let (o, slot) = found?;
-        crate::value::facts::property(&o, name, slot, false, given)
-    }
-}
-
-/// [`Made`] as one compile has it: in an `Rc` that belongs to the compile's thread, which only reads
-/// what never changes.
-#[cfg(feature = "jit")]
-pub(crate) struct Instances(Rc<dyn std::any::Any>);
-
-#[cfg(feature = "jit")]
-impl std::ops::Deref for Instances {
-    type Target = Made;
-
-    fn deref(&self) -> &Made {
-        made(&self.0).expect("checked when it was made")
-    }
-}
-
-#[cfg(feature = "jit")]
-fn made(by: &Rc<dyn std::any::Any>) -> Option<&Made> {
-    by.downcast_ref::<Rc<dyn std::any::Any>>()?.downcast_ref()
-}
-
-#[cfg(feature = "jit")]
-impl Instances {
-    pub(crate) fn of(by: &Rc<dyn std::any::Any>) -> Option<Instances> {
-        made(by)?;
-        Some(Instances(by.clone()))
-    }
-
-    /// The object the `new` at `insn`, which goes on at `next`, makes.
-    pub(crate) fn record(self, insn: &lumen_vm::bytecode::Insn, next: usize) -> lumen_vm::bytecode::jit::RecordMake<super::shared::JsLang> {
-        use lumen_vm::bytecode::jit::{RecordBy, RecordField};
-        let (a, argc) = (insn.a() as u8, insn.b() as u16);
-        let field = |s: &PlanSlot| match &s.src {
-            PlanSrc::Arg(k) if *k < argc => RecordField::Reg(a + 1 + *k as u8),
-            PlanSrc::Arg(_) => RecordField::Nil,
-            PlanSrc::ArgOr(k, v) if *k < argc => RecordField::Or(a + 1 + *k as u8, v),
-            PlanSrc::ArgOr(_, v) | PlanSrc::Const(v) => RecordField::Const(v),
-        };
-        lumen_vm::bytecode::jit::RecordMake {
-            dst: a,
-            clears: argc as u8,
-            fields: self.plan.slots.iter().map(field).collect(),
-            by: Some(RecordBy {
-                reg: a,
-                word: (super::shared::emit::TAG_OBJ, self.class.as_ptr() as usize as u64),
-                flags: self.flags.iter().map(|f| f.as_ptr().cast_const()).collect(),
-            }),
-            next: Some(next),
-            of: Rc::new(self),
-        }
-    }
-}
-
-#[cfg(feature = "jit")]
-impl lumen_vm::bytecode::jit::RecordKind for Instances {
-    fn tag(&self) -> u8 {
-        super::shared::emit::TAG_OBJ
-    }
-
-    fn field(&self, q: *const u8, k: usize) -> Option<usize> {
-        // SAFETY: the shared JIT passes a prototype of this language.
-        let name = super::shared::lang::field_text(unsafe { &*q.cast() }, k)?;
-        self.plan.slots.iter().position(|s| !s.private && &*s.key == name)
-    }
-
-    fn inherited(&self, view: *const u8, q: *const u8, k: usize) -> Option<lumen_vm::bytecode::jit::Steady> {
-        // SAFETY: the shared JIT passes the language's view and a prototype of this language.
-        let (view, q) = unsafe { (&*view.cast::<super::shared::emit::layout::View>(), &*q.cast()) };
-        view.inherited(self.key(), super::shared::lang::field_text(q, k)?)
-    }
-
-    fn alike(&self, other: &dyn lumen_vm::bytecode::jit::RecordKind) -> bool {
-        let other = (other as &dyn std::any::Any).downcast_ref::<Instances>();
-        other.is_some_and(|o| Rc::ptr_eq(&self.plan, &o.plan) && self.class.as_ptr() == o.class.as_ptr())
-    }
-
-    fn writes(&self) -> &'static [lumen_codegen::ir::AliasClass] {
-        super::shared::emit::layout::RECORD_WRITES
-    }
-
-    unsafe fn make(&self, _: *mut u8, (values, n): (*const u8, usize), to: *mut u8) {
-        let proto = self.chain[0].upgrade().expect("the class that made it is alive");
-        *to.cast::<Value>() = Value::Obj(self.plan.fill(proto, std::slice::from_raw_parts(values.cast::<Value>(), n)));
-    }
-
-    unsafe fn words(&self, _: *mut u8, words: &[u64], moved: u32) -> u64 {
-        use super::shared::emit::records::{given, handle_of};
-        let proto = self.chain[0].upgrade().expect("the class that made it is alive");
-        handle_of(Value::Obj(self.plan.fill(proto, &given(words, moved).collect::<Vec<_>>())))
-    }
-
-    unsafe fn busy(&self, lang: *mut u8) -> bool {
-        super::shared::emit::records::record_busy(lang)
-    }
 }
 
 /// Constructors the resolved-construct cache holds (a power of two).

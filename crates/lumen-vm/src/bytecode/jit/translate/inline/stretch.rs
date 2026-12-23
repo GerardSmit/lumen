@@ -10,7 +10,7 @@ use super::made::{Lent, ROOM_CLASS};
 use super::resume::Point;
 use crate::bytecode::jit::profile::note_new_way;
 use crate::bytecode::jit::{
-    improve, leave_out, leave_out_on_words, leaving, lose, settled, steady_guard, unsteady, wider, RecordField, RecordKind, RecordMake, Sample,
+    improve, leave_out, leave_out_on_words, leaving, lose, settled, steady_guard, unsteady, wider, RecordField, RecordFill, RecordKind, Sample,
     SequenceSpec, AGAIN_WORD,
 };
 use crate::bytecode::jit::translate::table::seen_elem_path;
@@ -268,9 +268,20 @@ impl Stretching {
 
     /// An unmade object like `r` of `fields`.
     pub(super) fn like(&mut self, r: usize, fields: Vec<Iv>) -> Iv {
-        let Record { of, flags, pc, .. } = &self.records[r];
-        let like = Record { of: of.clone(), flags: flags.clone(), fields, pc: *pc };
-        self.records.push(like);
+        self.instead(r, self.records[r].of.clone(), fields)
+    }
+
+    /// Whether the unmade objects `x` and `y` have the same fields.
+    pub(super) fn one_kind(&self, x: usize, y: usize) -> bool {
+        let (x, y) = (&self.records[x], &self.records[y]);
+        x.fields.len() == y.fields.len() && x.of.alike(&*y.of)
+    }
+
+    /// What the unmade object `r` is once it is one of `of`, of `fields`.
+    fn instead(&mut self, r: usize, of: Rc<dyn RecordKind>, fields: Vec<Iv>) -> Iv {
+        let Record { flags, pc, .. } = &self.records[r];
+        let now = Record { of, flags: flags.clone(), fields, pc: *pc };
+        self.records.push(now);
         Iv::Rec(self.records.len() - 1)
     }
 
@@ -723,7 +734,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 last = Some(k);
             }
             let (pc, i) = self.an.insns[k];
-            let makes = self.p.record(pc, &i);
+            let makes = made_by(self.p, pc, &i, 0, Within::Points);
             let entered = || {
                 let leader = self.an.leader[k];
                 leader && (self.an.headers.iter().any(|h| h.pc == pc) || preds[k].iter().any(|&p| !(first..k).contains(&(p as usize))))
@@ -969,8 +980,9 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// Whether the ways `edges` meet at `at`, in a stretch with every register read later in one
     /// form (its other registers are forgotten): `Some(true)` with different effects, else with the
-    /// same ones pending and one place to go back to.
-    pub(super) fn merges(&mut self, body: &Body<'_, L>, edges: &mut [(Block, State)], at: Option<usize>) -> Option<bool> {
+    /// same ones pending and one place to go back to. `met`: how their unmade things do, where that is
+    /// known.
+    pub(super) fn merges(&mut self, body: &Body<'_, L>, edges: &mut [(Block, State)], at: Option<usize>, met: Option<&Met>) -> Option<bool> {
         let one = &edges[0].1;
         let handled = edges[1..].iter().all(|(_, s)| s.handlers == one.handlers && s.popped == one.popped);
         let same = edges[1..].iter().all(|(_, s)| {
@@ -985,7 +997,12 @@ impl<L: Lang> Tr<'_, '_, L> {
         }
         let n = one.env.len();
         let Some(live) = self.forget_dead(body, edges, at) else { return Some(apart) };
-        for r in (0..n).filter(|&r| body.own.is_some() && live.contains(r)) {
+        if body.own.is_none() {
+            return Some(apart);
+        }
+        let found = if met.is_none() { self.meet(body, edges, &live, true).0 } else { Met::default() };
+        let met = met.unwrap_or(&found);
+        for r in (0..n).filter(|&r| live.contains(r)) {
             let unmade = |s: &State| matches!(s.env[r], Slot::Val(v) if v.unmade());
             let one_value = match edges[0].1.env[r] {
                 Slot::Val(v) => edges.iter().all(|(_, s)| matches!(s.env[r], Slot::Val(w) if w.same(v))),
@@ -994,7 +1011,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             let unknown = edges.iter().any(|(_, s)| matches!(s.env[r], Slot::Unknown));
             if unknown || (edges.iter().any(|(_, s)| unmade(s)) && !one_value) {
                 let slots: Vec<Slot> = edges.iter().map(|(_, s)| s.env[r]).collect();
-                self.joined_records(body, edges, &slots)?;
+                met.object(&slots)?;
             }
         }
         Some(apart)
@@ -1014,7 +1031,7 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// The ways `edges` leave the stretch for the instruction at `t`.
     pub(super) fn leave(&mut self, body: &Body<'_, L>, t: usize, mut edges: Vec<(Block, State)>) {
-        if !self.stretch.stuck() && edges.len() > 1 && self.merges(body, &mut edges, Some(t)).is_some() {
+        if !self.stretch.stuck() && edges.len() > 1 && self.merges(body, &mut edges, Some(t), None).is_some() {
             if let Some(s) = self.merge(body, edges, Some(t)) {
                 self.settle(body, t, s);
             }
@@ -1628,19 +1645,75 @@ impl<L: Lang> Tr<'_, '_, L> {
         s
     }
 
+    /// Guard that the instruction of `body` that makes an object of `make` calls the function that made
+    /// those before.
+    fn made_as_before(&mut self, body: &Body<'_, L>, s: &mut State, make: &RecordMake<L>, bail: Block) -> Option<()> {
+        let Some(by) = &make.by else { return Some(()) };
+        let f = self.read(body, s, by.reg as usize)?;
+        let same = self.iv_is(f, by.word.0, by.word.1)?;
+        self.guard_or(same, bail);
+        self.steady(&by.flags, bail);
+        self.pins.push(Rc::new(make.of.clone()));
+        Some(())
+    }
+
+    /// Evaluate the instruction of `body` that calls a function to fill the object `make` says: that runs
+    /// in place, and the object stays unmade as far as it can.
+    pub(super) fn make_filled(&mut self, body: &Body<'_, L>, s: &mut State, make: RecordMake<L>, fill: RecordFill, budget: &mut usize) -> Option<Flow> {
+        if !self.stretch.on {
+            return None;
+        }
+        let (q, bail) = (body.q, body.bail.get());
+        let (known, call) = (q.filling(fill.call)?, q.insn(fill.call)?);
+        self.made_as_before(body, s, &make, bail)?;
+        let (dst, nargs) = (make.dst as usize, call.b().checked_sub(1)?);
+        let args = (dst + 1..=dst + nargs).map(|r| self.read(body, s, r)).collect::<Option<Vec<_>>>()?;
+        let callee = Iv::Word(self.i64c(known.word as i64), Self::words()?);
+        let flags: Rc<[_]> = make.by.map_or_else(|| Rc::from([]), |by| by.flags.into());
+        self.stretch.records.push(Record { of: make.of, flags, fields: Vec::new(), pc: self.stretch.step });
+        let object = Iv::Rec(self.stretch.records.len() - 1);
+        let site = Site {
+            up: body,
+            env: s.env.clone(),
+            pc: fill.call,
+            len: call.len as usize,
+            a: call.a(),
+            want: call.c() as i32 - 1,
+            callee,
+            fills: true,
+        };
+        let v = self.in_place(body, s, fill.call, known.function(), callee, Some(object), args, Some(site), budget)?;
+        let (v, object) = (s.now(v)?, s.now(object)?);
+        let object = match (v, fill.result) {
+            (_, None) | (Iv::Nil | Iv::Num(_) | Iv::Bool(_), _) => object,
+            (v, Some(tag)) if v.unmade() => if self.unmade_tag(v)? == tag { v } else { object },
+            (Iv::Word(w, words), Some(tag)) if self.word_tag(&words.layout, w).is_some() => {
+                if self.word_tag(&words.layout, w) == Some(tag) { v } else { object }
+            }
+            // The guard would have the function run again.
+            _ if s.fresh => return None,
+            (v, Some(tag)) => {
+                let takes = self.iv_tag_is(v, tag)?;
+                let no = self.i32c(0);
+                let ok = self.fb.icmp(IntCC::Eq, takes, no);
+                self.guard_or(ok, bail);
+                object
+            }
+        };
+        for r in dst + 1..=dst + make.clears as usize {
+            Self::set(s, r, Iv::Nil)?;
+        }
+        Self::set(s, dst, object)?;
+        Some(make.next.map_or(Flow::Next, Flow::Goto))
+    }
+
     /// Evaluate the instruction of `body` that makes the object `make` says, unmade.
     pub(super) fn make_record(&mut self, body: &Body<'_, L>, s: &mut State, make: RecordMake<L>) -> Option<Flow> {
         if !self.stretch.on {
             return None;
         }
         let bail = body.bail.get();
-        if let Some(by) = &make.by {
-            let f = self.read(body, s, by.reg as usize)?;
-            let same = self.iv_is(f, by.word.0, by.word.1)?;
-            self.guard_or(same, bail);
-            self.steady(&by.flags, bail);
-            self.pins.push(Rc::new(make.of.clone()));
-        }
+        self.made_as_before(body, s, &make, bail)?;
         let mut fields = Vec::with_capacity(make.fields.len());
         for field in &make.fields {
             fields.push(match *field {
@@ -1704,17 +1777,29 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.steady_value(s, steady, bail)
     }
 
-    /// Have the field of the unmade object `r` that constant `k` of `q` names hold `v`.
-    pub(super) fn set_record_field(&mut self, s: &mut State, r: usize, q: &Frozen<L>, k: usize, v: Iv) -> Option<()> {
+    /// Have the field of the unmade object `r` that constant `k` of `q` names hold `v`, for an instruction
+    /// with the inline cache `cells`: one that it has or gets.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn set_record_field(&mut self, s: &mut State, r: usize, q: &Frozen<L>, k: usize, cells: *const Cell<L::Ic>, v: Iv, bail: Block) -> Option<()> {
         // An object in itself could not be made from the inside out.
         if self.holds_record(s, v, r) {
             return None;
         }
         let rec = &self.stretch.records[r];
-        let at = rec.of.field(q.at().cast(), k)?;
-        let mut fields = rec.fields.clone();
-        *fields.get_mut(at)? = v;
-        let now = self.stretch.like(r, fields);
+        let (name, mut fields) = (q.at().cast(), rec.fields.clone());
+        let now = match rec.of.field(name, k) {
+            Some(at) => {
+                *fields.get_mut(at)? = v;
+                self.stretch.like(r, fields)
+            }
+            None => {
+                let of = rec.of.grown(std::ptr::from_ref(self.host?).cast(), name, k, cells.cast())?;
+                let flags = rec.flags.clone();
+                self.steady(&flags, bail);
+                fields.push(v);
+                self.stretch.instead(r, of, fields)
+            }
+        };
         s.made.push((Iv::Rec(r), Some(now)));
         Some(())
     }

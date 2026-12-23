@@ -58,9 +58,10 @@ fn new_prep(l: &mut JsLang, th: &mut JsThread, cx: &ExtCtx<'_, JsLang>) -> Resul
     let callee = th.slot(a).clone();
     let r = ctor_plan::construct_with_plan(&mut l.0, &callee, &callee, &th.slots_mut(a + 1, argc)[..]);
     #[cfg(feature = "jit")]
-    if let (Some(Ok(_)), Value::Obj(c)) = (&r, &callee) {
-        let made = || ctor_plan::Made::of(&mut l.0, c).map(|m| std::rc::Rc::new(m) as std::rc::Rc<dyn std::any::Any>);
-        cx.proto.jit.note_maker(cx.pc + cx.insn.len as usize - 1, crate::value::Gc::as_ptr(c) as usize, made);
+    if let Value::Obj(c) = &callee {
+        // Weak: the code of a method must not keep its class.
+        let by = || Some(std::rc::Rc::new(crate::value::Gc::downgrade(c)) as std::rc::Rc<dyn std::any::Any>);
+        cx.proto.jit.note_maker(cx.pc + cx.insn.len as usize - 1, crate::value::Gc::as_ptr(c) as usize, by);
     }
     let r = match r {
         Some(r) => r,
