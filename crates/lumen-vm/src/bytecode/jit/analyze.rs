@@ -486,6 +486,12 @@ impl Analysis {
         Some(self.int_consts[at].2)
     }
 
+    /// The most handlers the frame has at once, where [`Analysis::handlers`] says how many there are.
+    pub(crate) fn most_handlers(&self) -> Option<u32> {
+        let pushes = self.insns.iter().zip(&self.handlers).filter(|((_, i), _)| i.op() == Some(Op::PushHandler));
+        pushes.map(|(_, n)| n + 1).max()
+    }
+
     pub(crate) fn index(&self, pc: usize) -> usize {
         self.at[pc] as usize
     }

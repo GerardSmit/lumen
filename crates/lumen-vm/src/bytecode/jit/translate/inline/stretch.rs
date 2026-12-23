@@ -1148,12 +1148,6 @@ impl<L: Lang> Tr<'_, '_, L> {
         }
         let handlers = !s.handlers.is_empty() || s.popped != 0;
         let entered = if handlers { self.an.handlers.get(first)?.checked_sub(s.popped)? } else { 0 };
-        if !s.handlers.is_empty() {
-            let depth = self.handlers_after(entered + s.handlers.len() as u32);
-            let most = self.fb.load(PTR_MEM, self.th, self.lay.t_hcap);
-            let room = self.fb.icmp(IntCC::Ule, depth, most);
-            self.guard_or(room, bail);
-        }
         let mut way = Some(bail);
         for (r, v) in unmade {
             let words = Self::words()?;

@@ -600,6 +600,13 @@ pub(super) unsafe extern "C" fn h_push_handler<L: Lang>(th: *mut Thread<L>, targ
 
 pub(super) type HPushHandler<L> = unsafe extern "C" fn(*mut Thread<L>, u32, u32);
 
+/// Have memory for `n` handlers in the thread.
+pub(super) unsafe extern "C" fn h_handler_room<L: Lang>(th: *mut Thread<L>, n: usize) {
+    (*th).handlers.have_room(n);
+}
+
+pub(super) type HHandlerRoom<L> = unsafe extern "C" fn(*mut Thread<L>, usize);
+
 /// Run the op at `pc` with the interpreter's semantics (ops native code leaves to the language:
 /// tables, globals, cells, closures, generic arithmetic and comparisons, handlers, boxed moves).
 pub(super) unsafe extern "C" fn h_op<L: Lang>(f: *mut Frame<L>, pc: u32) -> u32 {

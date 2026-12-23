@@ -2336,14 +2336,6 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.binary(BinaryOp::Iadd, own, n)
     }
 
-    /// The length of the thread's handler stack before instruction `k`.
-    fn handlers_at(&mut self, k: usize) -> V {
-        match self.an.handlers.get(k) {
-            Some(&n) => self.handlers_after(n),
-            None => self.fb.load(PTR_MEM, self.th, self.lay.t_hlen),
-        }
-    }
-
     /// Truthiness of register `r` as I32 0 / 1.
     fn truth(&mut self, r: usize, pc: usize) -> V {
         if let (None, true, Some((t, v))) = (self.var(r), L::JIT_FACTS, self.facts.truth) {
@@ -2619,8 +2611,25 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.brif(cond, t, &[], e, &[]);
     }
 
-    /// Make entry `at` of the thread's handler stack the handler at `catch`, which takes its
-    /// exception in register `a`.
+    /// Have memory for all handlers that the frame may have at once, where that is known, so that
+    /// none that it pushes needs to look.
+    fn room_for_handlers(&mut self) {
+        let Some(most) = self.an.most_handlers() else { return };
+        let need = self.handlers_after(most);
+        let have = self.fb.load(PTR_MEM, self.th, self.lay.t_hcap);
+        let room = self.fb.icmp(IntCC::Ule, need, have);
+        let (grow, on) = (self.fb.create_block(), self.fb.create_block());
+        self.fb.brif(room, on, &[], grow, &[]);
+        self.fb.switch_to_block(grow);
+        self.fb.mark_cold();
+        let f = self.helper(helpers::h_handler_room::<L> as helpers::HHandlerRoom<L> as usize, &[PTR, PTR], None);
+        self.fb.call_fn(f, &[self.th, need]);
+        self.fb.jump(on, &[]);
+        self.fb.switch_to_block(on);
+    }
+
+    /// Make entry `at` of the thread's handler stack, for which there is memory, the handler at `catch`,
+    /// which takes its exception in register `a`.
     fn enter_handler(&mut self, at: V, a: usize, catch: usize) {
         let lay = &self.lay;
         let (t_hptr, h_size, h_catch, h_depth, f_base) = (lay.t_hptr, lay.h_size, lay.h_catch, lay.h_depth, lay.f_base);
@@ -2629,7 +2638,9 @@ impl<L: Lang> Tr<'_, '_, L> {
         let off = self.fb.binary(BinaryOp::Imul, at, size);
         let e = self.fb.binary(BinaryOp::Iadd, entries, off);
         let c = self.ptrc(catch as i64);
-        let flags = MemFlags::new(HANDLERS_CLASS).notrap().writeback();
+        // Only what `room_for_handlers` saw to is there wherever this code may move to.
+        let flags = MemFlags::new(HANDLERS_CLASS).writeback();
+        let flags = if self.an.handlers.is_empty() { flags } else { flags.notrap() };
         self.fb.store_with(PTR_MEM, e, c, h_catch, flags);
         let base = if self.hands {
             self.own_base()
@@ -2731,6 +2742,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 self.told();
                 self.told = true;
             }
+            self.room_for_handlers();
         }
         if e == 0 {
             self.param_guards();
@@ -3421,12 +3433,20 @@ impl<L: Lang> Tr<'_, '_, L> {
             Op::GetGlobal if self.table_global_inlines(insn) => self.table_global_get(pc, insn)?,
             // Only the handler stack changes. Ordinary calls and throws
             // still materialize the catch's live registers at their own pc.
+            Op::PushHandler if L::jit_helper(op) && !self.an.handlers.is_empty() => {
+                let catch = insn.target(pc).ok_or("handler target")?;
+                let n = self.an.handlers[self.cur];
+                let at = self.handlers_after(n);
+                self.enter_handler(at, a, catch);
+                let len = self.handlers_after(n + 1);
+                self.fb.store(PTR_MEM, self.th, len, self.lay.t_hlen);
+            }
             // The handler stack is pushed in place while it has room.
             Op::PushHandler if L::jit_helper(op) => {
                 let catch = insn.target(pc).ok_or("handler target")?;
                 let (t_hlen, t_hcap) = (self.lay.t_hlen, self.lay.t_hcap);
                 let th = self.th;
-                let hlen = self.handlers_at(self.cur);
+                let hlen = self.fb.load(PTR_MEM, th, t_hlen);
                 let hcap = self.fb.load(PTR_MEM, th, t_hcap);
                 let room = self.fb.icmp(IntCC::Ult, hlen, hcap);
                 let fast = self.fb.create_block();

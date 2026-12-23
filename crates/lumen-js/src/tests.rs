@@ -13371,6 +13371,27 @@ fn collections_in_parts_lose_nothing_and_find_cycles_of_every_kind() {
 }
 
 #[test]
+fn compiled_code_may_push_the_first_handlers_of_a_thread() {
+    let src = r#"
+        const kept = [{ value: 1, next: null }, undefined, { value: 2, next: 3 }];
+        function each(all) { for (const k of all) if (k) k.next = null; return all[2].next; }
+        function deep(all) {
+            let caught = 0;
+            for (const a of all) for (const b of all) {
+                try { try { if (a === b) throw a; } finally { caught += 10; } } catch (e) { caught += e; }
+            }
+            return caught;
+        }
+        [each(kept), deep([1, 2, 3])].join();
+    "#;
+    for mode in [crate::JitMode::Eager, crate::JitMode::Disabled] {
+        let mut engine = Engine::new();
+        engine.set_jit_mode(mode);
+        assert_eq!(eval_in(&mut engine, src), ",96");
+    }
+}
+
+#[test]
 fn weak_references_die_with_what_a_part_of_the_heap_gave_up() {
     let mut engine = Engine::new();
     let src = r#"

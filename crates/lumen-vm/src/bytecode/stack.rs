@@ -60,6 +60,12 @@ impl<T> Stack<T> {
         self.with_vec(|v| v.reserve(1));
     }
 
+    /// Have memory for `n` elements.
+    #[cfg(feature = "jit")]
+    pub(crate) fn have_room(&mut self, n: usize) {
+        self.with_vec(|v| v.reserve(n.saturating_sub(v.len())));
+    }
+
     #[inline(always)]
     pub(crate) fn pop(&mut self) -> Option<T> {
         if self.len == 0 {
