@@ -65,6 +65,8 @@ pub(crate) const TEXT_WRITES: &[AliasClass] = &[STR, RC];
 pub(crate) const ELEMENT_WRITES: &[AliasClass] = &[OBJ, VAL, LEN, ELEM, DENSE, RC];
 /// What adding a property to an object writes, a prototype maybe.
 pub(crate) const PROPERTY_WRITES: &[AliasClass] = &[OBJ, VAL, LEN, ELEM, DENSE, RC, ICS];
+/// The memory a store under any key writes, also of a typed array.
+pub(crate) const PUT_WRITES: &[AliasClass] = &[OBJ, VAL, LEN, ELEM, DENSE, RC, ICS, TAW, TST, TAB];
 /// What an entry new to a Map or Set writes.
 pub(crate) const ENTRY_WRITES: &[AliasClass] = &[MAPS, RC];
 /// What writing elements of a typed array writes.

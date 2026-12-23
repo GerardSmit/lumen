@@ -4,6 +4,7 @@
 //! [`resume`] makes the frames, objects, cells and functions that were never made.
 use super::stretch::{MadeFn, Miss};
 use super::*;
+use crate::bytecode::jit::words::MOST_OWED;
 use crate::bytecode::jit::{Frame, RecordKind};
 use crate::bytecode::{run, step, Closure, Thread};
 use crate::exec::tier::{exit, EXIT_RESUME, EXIT_THROW};
@@ -35,11 +36,11 @@ struct Rec {
 }
 
 struct Fun {
-    /// The prototype whose `NewClosure` makes it, and of which of its functions.
+    /// The prototype whose `NewClosure` makes it, and which of its functions.
     q: *const u8,
     child: usize,
-    /// The frame that makes it.
-    level: usize,
+    /// The function that makes it; none: that of the first level.
+    maker: Option<Source>,
     upvals: Vec<Source>,
 }
 
@@ -72,8 +73,8 @@ struct Resume {
     fns: Vec<Fun>,
     /// The function's frame first.
     levels: Vec<Level>,
-    /// The function's exception handlers that stay, and those entered since (register, catch pc).
-    handlers: Option<(usize, Vec<(usize, usize)>)>,
+    /// The function's exception handlers that stay, and those entered since.
+    handlers: Option<(usize, Vec<Handler>)>,
     /// The words of `State::owed`.
     owed: Vec<(usize, PackFns)>,
 }
@@ -110,6 +111,8 @@ impl Plan {
 /// The values of a point, made as the frames need them.
 struct Making<'r, L: Lang> {
     of: &'r Resume,
+    /// The function of the first level.
+    own: L::Value,
     leaves: Vec<L::Value>,
     cells: Vec<L::Value>,
     recs: Vec<Option<L::Value>>,
@@ -117,14 +120,14 @@ struct Making<'r, L: Lang> {
 }
 
 impl<L: Lang> Making<'_, L> {
-    fn value(&mut self, lang: &mut L, th: &Thread<L>, s: Source) -> L::Value {
+    fn value(&mut self, lang: &mut L, s: Source) -> L::Value {
         match s {
             Source::Leaf(k) => step::copy_val::<L>(&self.leaves[k]),
             Source::Cell(k) => self.cells[k].clone(),
             Source::Rec(k) => {
                 if self.recs[k].is_none() {
                     let r = &self.of.recs[k];
-                    let fields: Vec<L::Value> = r.fields.iter().map(|&f| self.value(lang, th, f)).collect();
+                    let fields: Vec<L::Value> = r.fields.iter().map(|&f| self.value(lang, f)).collect();
                     let mut made = L::Value::default();
                     // SAFETY: these are what the fields hold.
                     unsafe { r.of.make((lang as *mut L).cast(), (fields.as_ptr().cast(), fields.len()), (&raw mut made).cast()) };
@@ -135,12 +138,14 @@ impl<L: Lang> Making<'_, L> {
             Source::Fn(k) => {
                 if self.fns[k].is_none() {
                     let f = &self.of.fns[k];
-                    let upvals = f.upvals.iter().map(|&u| self.value(lang, th, u)).collect();
-                    // SAFETY: the code keeps the prototype; the frame that makes the function is
-                    // innermost and holds its closure.
-                    let (q, parent) = unsafe { (&*f.q.cast::<Proto<L>>(), &*th.frames.last().unwrap_unchecked().closure) };
-                    let made = lang.new_closure_in(parent, Closure::new(q.protos[f.child].clone(), upvals));
-                    self.fns[k] = Some(made);
+                    let upvals = f.upvals.iter().map(|&u| self.value(lang, u)).collect();
+                    let maker = match f.maker {
+                        Some(maker) => self.value(lang, maker),
+                        None => self.own.clone(),
+                    };
+                    // SAFETY: the code keeps the prototype.
+                    let q = unsafe { &*f.q.cast::<Proto<L>>() };
+                    self.fns[k] = Some(lang.new_closure_by(&maker, Closure::new(q.protos[f.child].clone(), upvals)));
                 }
                 self.fns[k].clone().unwrap_or_default()
             }
@@ -198,6 +203,19 @@ unsafe extern "C" fn resume_on_words<L: Lang>(frame: *mut Frame<L>, r: *const Re
     crate::bytecode::jit::words::finish(lang, th, frame, own, thrown.map(|(e, pc)| (e, pc, true)))
 }
 
+/// [`resume_thrown`] of a function entered on words: what [`resume_on_words`] gives.
+// SAFETY: as for `resume`.
+unsafe extern "C" fn resume_thrown_on_words<L: Lang>(frame: *mut Frame<L>, r: *const Resume, from: *mut Frame<L>) -> u64 {
+    let (lang, th) = helpers::parts(frame);
+    let (thrown, raised) = (std::mem::take(&mut (*from).exception), (*from).tail.raised != 0);
+    let own = th.frames.len() - 1;
+    let (e, pc, raised) = match remade(lang, th, &*r) {
+        Ok(pc) => (thrown, pc, raised),
+        Err((e, pc)) => (e, pc, true),
+    };
+    crate::bytecode::jit::words::finish(lang, th, frame, own, Some((e, pc, raised)))
+}
+
 /// The frames past `depth` are what native code left with.
 fn rebuilt<L: Lang>(th: &mut Thread<L>, depth: usize) {
     th.jit.rebuilt = true;
@@ -224,21 +242,18 @@ unsafe fn remade<L: Lang>(lang: &mut L, th: &mut Thread<L>, r: &Resume) -> Resul
     });
     let leaves = leaves.collect();
     let cells = r.cells.iter().map(|_| lang.new_cell(L::Value::default())).collect();
-    let mut all = Making { of: r, leaves, cells, recs: vec![None; r.recs.len()], fns: vec![None; r.fns.len()] };
-    if let Some((keep, entered)) = &r.handlers {
+    let mut all = Making { of: r, own: th.stack[own.func as usize].clone(), leaves, cells, recs: vec![None; r.recs.len()], fns: vec![None; r.fns.len()] };
+    if let Some((keep, _)) = &r.handlers {
         th.handlers.truncate(own.handlers as usize + keep);
-        for &(slot, catch) in entered {
-            step::push_handler(th, catch, base + slot);
-        }
     }
     // What the registers held may be all that keeps a value named above.
     let mut old = Vec::new();
     let mut on = Ok(0);
     for (k, level) in r.levels.iter().enumerate() {
-        for f in (0..r.fns.len()).filter(|&f| r.fns[f].level == k) {
-            all.value(lang, th, Source::Fn(f));
-        }
         let base = th.frames.last().unwrap_unchecked().base as usize;
+        for h in r.handlers.iter().flat_map(|(_, entered)| entered).filter(|h| h.depth == k) {
+            step::push_handler(th, h.catch, base + h.reg);
+        }
         let mut writes: Vec<(usize, Source)> = level.regs.clone();
         if let Some(call) = &level.call {
             writes.extend(call.recv.map(|v| (call.a - 1, v)));
@@ -246,7 +261,7 @@ unsafe fn remade<L: Lang>(lang: &mut L, th: &mut Thread<L>, r: &Resume) -> Resul
             writes.extend(call.args.iter().enumerate().map(|(n, &v)| (call.a + 1 + n, v)));
         }
         for (at, v) in writes {
-            let v = all.value(lang, th, v);
+            let v = all.value(lang, v);
             old.push(std::mem::replace(&mut th.stack[base + at], v));
         }
         on = Ok(level.pc);
@@ -263,7 +278,7 @@ unsafe fn remade<L: Lang>(lang: &mut L, th: &mut Thread<L>, r: &Resume) -> Resul
         }
     }
     for (k, &v) in r.cells.iter().enumerate() {
-        let v = all.value(lang, th, v);
+        let v = all.value(lang, v);
         L::cell_set(&all.cells[k], v);
     }
     for &(k, words) in &r.owed {
@@ -317,13 +332,16 @@ impl<L: Lang> Tr<'_, '_, L> {
             (b, env, pc) = (site.up, site.env.clone(), site.pc + site.len);
         }
         levels.reverse();
+        if s.owed.len() > MOST_OWED {
+            return None;
+        }
         let owed = s.owed.iter().map(|&(w, words)| (plan.raw(w, MemKind::I64), words)).collect();
         let mut resume = plan.resume;
         resume.levels = levels;
         resume.owed = owed;
         if !s.handlers.is_empty() || s.popped != 0 {
-            let keep = self.an.handlers.get(self.cur)?.checked_sub(s.popped)?;
-            resume.handlers = Some((keep as usize, s.handlers.clone()));
+            let entered = if self.on_words.entered { 0 } else { *self.an.handlers.get(self.cur)? };
+            resume.handlers = Some((entered.checked_sub(s.popped)? as usize, s.handlers.clone()));
         }
         resume.raw = plan.raw.iter().map(|_| Cell::new(0)).collect();
         let block = self.fb.create_block();
@@ -361,11 +379,12 @@ impl<L: Lang> Tr<'_, '_, L> {
                 if let Some(k) = plan.recs.iter().position(|&x| x == r) {
                     return Some(Source::Rec(k));
                 }
-                let (of, fields) = (self.stretch.records[r].of.clone(), self.stretch.records[r].fields.clone());
-                let fields = fields.into_iter().map(|v| self.value_at(plan, s, v)).collect::<Option<_>>()?;
+                let k = plan.recs.len();
                 plan.recs.push(r);
-                plan.resume.recs.push(Rec { of, fields });
-                return Some(Source::Rec(plan.recs.len() - 1));
+                let (of, fields) = (self.stretch.records[r].of.clone(), self.stretch.records[r].fields.clone());
+                plan.resume.recs.push(Rec { of, fields: Vec::new() });
+                plan.resume.recs[k].fields = fields.into_iter().map(|v| self.value_at(plan, s, v)).collect::<Option<_>>()?;
+                return Some(Source::Rec(k));
             }
             Iv::Cell(c) => {
                 if let Some(k) = plan.cells.iter().position(|&x| x == c) {
@@ -384,9 +403,12 @@ impl<L: Lang> Tr<'_, '_, L> {
                 }
                 let k = plan.fns.len();
                 plan.fns.push(f);
-                let MadeFn { q, child, level, ref upvals, .. } = self.stretch.fns[f];
+                let MadeFn { q, child, maker, ref upvals, .. } = self.stretch.fns[f];
                 let upvals = upvals.clone();
-                plan.resume.fns.push(Fun { q, child, level, upvals: Vec::new() });
+                plan.resume.fns.push(Fun { q, child, maker: None, upvals: Vec::new() });
+                if let Some(maker) = maker {
+                    plan.resume.fns[k].maker = Some(self.value_at(plan, s, maker)?);
+                }
                 plan.resume.fns[k].upvals = upvals.into_iter().map(|v| self.value_at(plan, s, v)).collect::<Option<_>>()?;
                 return Some(Source::Fn(k));
             }
@@ -427,10 +449,14 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// The code of the points of an evaluated stretch.
     pub(super) fn leave_points(&mut self) {
-        let missed = if self.on_words.entered { resume_on_words::<L> as *const () } else { resume::<L> as *const () };
+        let [missed, threw] = if self.on_words.entered {
+            [resume_on_words::<L> as *const (), resume_thrown_on_words::<L> as *const ()]
+        } else {
+            [resume::<L> as *const (), resume_thrown::<L> as *const ()]
+        };
         for p in std::mem::take(&mut self.stretch.points) {
             let resume = Rc::new(p.resume);
-            for (b, f) in [(Some(p.block), missed), (p.thrown, resume_thrown::<L> as *const ())] {
+            for (b, f) in [(Some(p.block), missed), (p.thrown, threw)] {
                 let Some(b) = b.filter(|&b| self.fb.is_reached(b)) else { continue };
                 self.fb.switch_to_block(b);
                 self.fb.mark_cold();

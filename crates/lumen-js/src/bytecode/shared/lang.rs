@@ -865,7 +865,20 @@ impl Lang for JsLang {
         }
     }
     fn new_closure(&mut self, c: lumen_vm::bytecode::Closure<Self>) -> Value {
-        super::function_object(&mut self.0, c)
+        let env = self.0.vm_shared.env();
+        super::function_object(&mut self.0, c, env)
+    }
+
+    fn new_closure_by(&mut self, maker: &Value, c: lumen_vm::bytecode::Closure<Self>) -> Value {
+        let env = match maker {
+            Value::Obj(o) => match &o.borrow().call {
+                crate::value::Callable::User(u) => Some(u.env.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let env = env.unwrap_or_else(|| self.0.vm_shared.env());
+        super::function_object(&mut self.0, c, env)
     }
 
     #[inline]
@@ -1081,6 +1094,9 @@ impl Lang for JsLang {
     fn jit_look(&mut self, view: &mut Self::JitView, p: &lumen_vm::bytecode::Proto<Self>, pc: usize, insn: &Insn, object: Option<u64>) -> Option<u64> {
         if insn.op().is_none() {
             view.look_made(&self.0, p, insn);
+            if let Some(class) = object.filter(|_| crate::ir::runtime::is_instance_of(insn)) {
+                view.look_class(&self.0, class);
+            }
             return None;
         }
         if matches!(insn.op(), Some(lumen_vm::bytecode::Op::GetField | lumen_vm::bytecode::Op::SetField)) && !view.has_key(p, insn.k()) {
@@ -1343,6 +1359,7 @@ impl Lang for JsLang {
         entry: Some(crate::builtins::collections::word_entry),
         step: Some(super::emit::layout::step_entry),
         start_entries: Some(crate::ir::runtime::word_start),
+        usual_entries: super::emit::layout::usual_cursors,
         pairs: |at| crate::builtins::collections::LoopAt::of(at).is_some_and(|at| at.kind == 2),
         pair: || std::rc::Rc::new(super::emit::records::List(2)),
     });
@@ -1366,6 +1383,7 @@ impl Lang for JsLang {
         append: Some(crate::builtins::collections::APPEND),
         get_key: Some(crate::builtins::collections::GET_KEY),
         set_key: Some(crate::builtins::collections::SET_KEY),
+        put: Some(crate::builtins::collections::PUT),
         text: Some(crate::builtins::string_words::CHARACTER),
         words: PackFns::direct::<crate::value::JsPack>(),
         tags: 1 << 8,
@@ -1427,6 +1445,7 @@ impl Lang for JsLang {
         set: Some(lumen_vm::bytecode::jit::FieldSet {
             plain_ref: field_plain_ref,
             plain_put: super::emit::layout::prop_put_plain,
+            adds: |view, cells| !super::emit::layout::create_ways(view, cells, site_ways(cells)).is_empty(),
             create: field_create,
         }),
     });

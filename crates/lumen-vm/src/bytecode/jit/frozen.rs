@@ -39,6 +39,7 @@ impl<T: ?Sized + std::fmt::Display> std::fmt::Display for Lent<T> {
 
 /// The instructions of a function.
 pub(super) trait Text<L: Lang> {
+    /// The instruction at `pc`; a `NewClosure` with the pc of its first capture word for `aux2`.
     fn insn(&self, pc: usize) -> Option<Insn>;
 
     /// The words behind the `NewClosure` of child `k` that say what it captures.
@@ -56,12 +57,19 @@ pub(super) trait Text<L: Lang> {
 
 impl<L: Lang> Text<L> for Proto<L> {
     fn insn(&self, pc: usize) -> Option<Insn> {
-        Proto::insn(self, pc)
+        Proto::insn(self, pc).map(|i| with_captures(pc, i))
     }
 
     fn captures(&self, k: usize) -> usize {
         self.protos[k].nupvals as usize
     }
+}
+
+fn with_captures(pc: usize, mut i: Insn) -> Insn {
+    if i.op() == Some(Op::NewClosure) {
+        i.aux2 = pc as u32 + 1;
+    }
+    i
 }
 
 /// What the one closure of a function that code is for captured, which the code has for constants.
@@ -158,7 +166,7 @@ pub(super) struct Frozen<L: Lang> {
 
 impl<L: Lang> Text<L> for Frozen<L> {
     fn insn(&self, pc: usize) -> Option<Insn> {
-        decode::<L>(&self.code, pc)
+        decode::<L>(&self.code, pc).map(|i| with_captures(pc, i))
     }
 
     fn captures(&self, k: usize) -> usize {
@@ -590,7 +598,8 @@ impl<L: Lang> Unit<L> {
                     if let Some(by) = self.all[k].jit.maker_at(pc + i.len as usize - 1) {
                         lang.jit_look_maker(&mut self.view, by);
                     }
-                    lang.jit_look(&mut self.view, p, pc, &i, None);
+                    let given = L::jit_ext_words(&i).and_then(|x| of(x.from[1].into()));
+                    lang.jit_look(&mut self.view, p, pc, &i, given);
                     None
                 }
                 _ => None,

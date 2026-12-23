@@ -81,6 +81,7 @@ pub(crate) const LOOP_WRITES: &[lumen_codegen::ir::AliasClass] = super::mem::LOO
 pub(crate) const WINDOWS: &[lumen_codegen::ir::AliasClass] = &[super::mem::TAW, super::mem::TST, super::mem::RC];
 pub(crate) const ELEMENT_WRITES: &[lumen_codegen::ir::AliasClass] = super::mem::ELEMENT_WRITES;
 pub(crate) const PROPERTY_WRITES: &[lumen_codegen::ir::AliasClass] = super::mem::PROPERTY_WRITES;
+pub(crate) const PUT_WRITES: &[lumen_codegen::ir::AliasClass] = super::mem::PUT_WRITES;
 pub(crate) const ENTRY_WRITES: &[lumen_codegen::ir::AliasClass] = super::mem::ENTRY_WRITES;
 pub(crate) const KEY_MEMO: &[lumen_codegen::ir::AliasClass] = super::mem::KEY_MEMO;
 pub(crate) const VIEW_WRITES: &[lumen_codegen::ir::AliasClass] = super::mem::VIEW_WRITES;
@@ -2062,6 +2063,10 @@ pub struct View {
     stepped: Option<(u32, Watched)>,
     /// What shows that an Array Iterator has no `return`.
     no_return: Option<Watched>,
+    /// What shows that a loop over an iterator of a Map or Set runs what the language gave that.
+    cursors: Option<Watched>,
+    /// By the word of a class, the prototype that `instanceof` looks for.
+    classes: FastMap<u64, Steady>,
     /// How to place the objects of a literal, by its template, and lists, by their length.
     records: FastMap<usize, Option<std::rc::Rc<Placed>>>,
     lists: FastMap<usize, Option<std::rc::Rc<Placed>>>,
@@ -2126,6 +2131,7 @@ impl View {
             no_elements: plain.then(|| Watched::new([i.array_proto.clone(), i.object_proto.clone()])).flatten(),
             stepped: iter_fast::array_proof(i).and_then(|(shape, protos)| Some((shape, Watched::new(protos)?))),
             no_return: iter_fast::no_return_proof(i).and_then(Watched::new),
+            cursors: crate::builtins::quick::usual_cursors(i).and_then(Watched::new),
             ..View::default()
         }
     }
@@ -2217,6 +2223,15 @@ impl View {
         let steady = crate::value::facts::lookup(&object_of(object)?, super::super::lang::field_text(p, k)?, &given)?;
         self.fields.insert((object, std::ptr::from_ref(p) as usize, k), steady);
         word_of(&steady)
+    }
+
+    /// Look at the class in the word `class`, which `instanceof` gets.
+    pub(crate) fn look_class(&mut self, i: &crate::interpreter::Interp, class: u64) {
+        let (Some(given), Some(of)) = (self.given.clone(), object_of(class)) else { return };
+        let key = crate::builtins::well_known_key(i, "hasInstance");
+        if let Some(proto) = key.and_then(|key| crate::value::facts::class(&of, &i.function_proto, &key, &given)) {
+            self.classes.insert(class, proto);
+        }
     }
 
     /// Look at the variable in the cell of the word `cell`; the word it holds if that is expected to stay.
@@ -2460,7 +2475,8 @@ pub(crate) fn global_get(
     Some(GlobalAt::Word(prop_word_gc(fb, l, gc, &ic, miss)))
 }
 
-/// `Lang::JIT_GLOBAL_SET`: the variable the `SetGlobal` at `pc` of `p` assigns, by its cache.
+/// `Lang::JIT_GLOBAL_SET`: the variable or the property of the global object that the `SetGlobal` at `pc`
+/// of `p` assigns, by its cache.
 #[cfg(feature = "jit")]
 pub(crate) fn global_set(
     fb: &mut FunctionBuilder,
@@ -2471,11 +2487,17 @@ pub(crate) fn global_set(
     _: IrValue,
     words: lumen_vm::bytecode::jit::Bound,
     miss: Block,
-) -> Option<(IrValue, i32)> {
-    let Named::Binding { at, assigned: true, .. } = name_guards(fb, view, pins, p, pc, words, miss)? else {
-        return None;
-    };
-    Some((fb.iconst(PTR, *at as i64), 0))
+) -> Option<lumen_vm::bytecode::jit::GlobalPlace> {
+    use lumen_vm::bytecode::jit::GlobalPlace;
+    match name_guards(fb, view, pins, p, pc, words, miss)? {
+        Named::Binding { at, assigned: true, .. } => Some(GlobalPlace::Value(fb.iconst(PTR, *at as i64), 0)),
+        Named::Global { steady: Some(steady), .. } => {
+            let Known::Place(at) = steady.what else { return None };
+            steady.guard(fb, miss);
+            Some(GlobalPlace::Word(fb.iconst(PTR, at as i64)))
+        }
+        _ => None,
+    }
 }
 
 /// The word that code will know for the value of `steady`.
@@ -2526,6 +2548,76 @@ pub(crate) fn plain_sequence(
 pub(crate) fn usual_steps(fb: &mut FunctionBuilder, view: &View, pins: &mut Vec<Pin>, miss: Block) -> Option<()> {
     view.stepped.as_ref()?.1.guard(fb, pins, miss);
     Some(())
+}
+
+/// [`SequenceSpec::usual_entries`](lumen_vm::bytecode::jit::SequenceSpec::usual_entries).
+#[cfg(feature = "jit")]
+pub(crate) fn usual_cursors(fb: &mut FunctionBuilder, view: &View, pins: &mut Vec<Pin>, miss: Block) -> Option<()> {
+    view.cursors.as_ref()?.guard(fb, pins, miss);
+    Some(())
+}
+
+/// [`WordMakes::guard`](lumen_vm::bytecode::jit::WordMakes::guard) of the iterators of Maps, or with `SET`
+/// of Sets.
+#[cfg(feature = "jit")]
+pub(crate) fn is_collection<const SET: bool>(fb: &mut FunctionBuilder, [this, ..]: [IrValue; 3], miss: Block) {
+    use crate::builtins::collection_data::{CollectionData, CollectionKind};
+    let flags = super::mem::maps();
+    let top = bin_imm(fb, BinaryOp::Ushr, Type::I64, this, 48);
+    let is_object = cmp_imm(fb, IntCC::Eq, Type::I64, top, TOP_OBJ);
+    guard(fb, is_object, miss);
+    let gc = bin_imm(fb, BinaryOp::Band, Type::I64, this, PACK_PAYLOAD as i64);
+    let gc = if PTR == Type::I64 { gc } else { fb.convert(ConvOp::Wrap, PTR, gc) };
+    let (at, tag, is) = crate::bytecode::shared::lang::entries_layout();
+    let has = fb.load_with(MemKind::I32U8, gc, tag, flags);
+    let found = cmp_imm(fb, IntCC::Eq, Type::I32, has, is.into());
+    guard(fb, found, miss);
+    let data = fb.load_with(PTR_MEM, gc, at, flags);
+    let kind = fb.load_with(MemKind::I32U8, data, CollectionData::KIND_OFFSET, flags);
+    let want = if SET { CollectionKind::Set } else { CollectionKind::Map };
+    let same = cmp_imm(fb, IntCC::Eq, Type::I32, kind, want as i64);
+    guard(fb, same, miss);
+}
+
+/// [`WordFn::inline`](lumen_vm::bytecode::jit::WordFn::inline) of `instanceof`, for a class that the code
+/// knows and an object with few prototypes.
+#[cfg(feature = "jit")]
+pub(crate) fn instance_word(
+    fb: &mut FunctionBuilder, view: *const u8, _: &mut Vec<Pin>, [v, class, _]: [IrValue; 3], miss: Block,
+) -> Option<IrValue> {
+    use crate::value::PackedValue;
+    const MOST: usize = 4;
+    let l = layout()?;
+    let steady = View::at(view).classes.get(&fb.func.const_bits(class)?)?;
+    let Known::Word(proto) = steady.what else { return None };
+    steady.guard(fb, miss);
+    let [no, yes] = [false, true].map(|b| fb.iconst(Type::I64, PackedValue::bits_of(&crate::value::Value::Bool(b)) as i64));
+    let done = fb.create_block();
+    let found = fb.append_block_param(done, Type::I64);
+    let top = bin_imm(fb, BinaryOp::Ushr, Type::I64, v, 48);
+    let is_object = cmp_imm(fb, IntCC::Eq, Type::I64, top, TOP_OBJ);
+    let object = fb.create_block();
+    fb.brif(is_object, object, &[], done, &[no]);
+    fb.switch_to_block(object);
+    let gc = bin_imm(fb, BinaryOp::Band, Type::I64, v, PACK_PAYLOAD as i64);
+    let mut gc = if PTR == Type::I64 { gc } else { fb.convert(ConvOp::Wrap, PTR, gc) };
+    for _ in 0..MOST {
+        let plain = fb.load_with(MemKind::I32U8, gc, l.ic_plain, super::mem::obj());
+        let plain = cmp_imm(fb, IntCC::Ne, Type::I32, plain, 0);
+        guard(fb, plain, miss);
+        let above = fb.load_with(PTR_MEM, gc, l.proto, super::mem::obj());
+        let is = cmp_imm(fb, IntCC::Eq, PTR, above, (proto & PACK_PAYLOAD) as i64);
+        let (other, more) = (fb.create_block(), fb.create_block());
+        fb.brif(is, done, &[yes], other, &[]);
+        fb.switch_to_block(other);
+        let some = cmp_imm(fb, IntCC::Ne, PTR, above, 0);
+        fb.brif(some, more, &[], done, &[no]);
+        fb.switch_to_block(more);
+        gc = above;
+    }
+    fb.jump(miss, &[]);
+    fb.switch_to_block(done);
+    Some(found)
 }
 
 /// [`SequenceSpec::closes`](lumen_vm::bytecode::jit::SequenceSpec::closes): the iterators of arrays

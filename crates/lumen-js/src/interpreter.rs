@@ -4056,6 +4056,16 @@ impl Interp {
         lkey: &crate::lstr::LStr,
         v: Value,
     ) -> Result<bool, Value> {
+        self.replace_str(o, lkey, v).map(|old| old.is_none_or(|old| matches!(old, Value::Obj(_))))
+    }
+
+    /// [`Interp::fast_set_str`], and the value that the property had, if there was one.
+    pub(crate) fn replace_str(
+        &mut self,
+        o: &Gc,
+        lkey: &crate::lstr::LStr,
+        v: Value,
+    ) -> Result<Option<Value>, Value> {
         let key = lkey.as_str();
         if key
             .as_bytes()
@@ -4077,12 +4087,12 @@ impl Interp {
         if let Some(slot) = self.str_key_slot(&b.props, lkey) {
             return match b.props.entry_at(slot) {
                 Some(p) if !p.accessor() && p.writable() => {
-                    let was_obj = matches!(p.value(), Value::Obj(_));
+                    let old = p.value();
                     b.props
                         .entry_at_mut(slot)
                         .expect("slot just read")
                         .set_value(v);
-                    Ok(was_obj)
+                    Ok(Some(old))
                 }
                 _ => Err(v),
             };
@@ -4110,7 +4120,7 @@ impl Interp {
         }
         b.props
             .insert(std::rc::Rc::<str>::from(lkey), Property::plain(v));
-        Ok(true)
+        Ok(None)
     }
 }
 
@@ -4288,6 +4298,20 @@ impl Interp {
             return self.ta_set_miss(o, idx as usize, value);
         }
         self.set_plain_index(o, idx, v)
+    }
+
+    /// [`Interp::fast_set_elem`]: the value that the element had, undefined where there was none. `None`,
+    /// nothing having changed, when it takes the general path.
+    #[cfg(feature = "jit")]
+    pub(crate) fn replace_elem(&mut self, o: &Gc, n: f64, v: Value) -> Option<Value> {
+        let at = crate::eval::array_index(n)?;
+        let old = {
+            let b = o.try_borrow().ok()?;
+            // The elements of a view are numbers.
+            let found = if b.ic_plain.get() { b.props.find_index(at) } else { None };
+            found.map_or(Value::Undefined, |p| p.value())
+        };
+        self.fast_set_elem(o, n, v).ok().map(|()| old)
     }
 
     /// Set the elements `from..to` of an ordinary Array to `v` as far as that takes no lookup per

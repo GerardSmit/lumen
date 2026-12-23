@@ -8,11 +8,12 @@ use super::string_words::own_word;
 use super::typedarray::{self, tad_fill, ta_set, ta_subarray};
 use super::primitives::nf_number;
 use super::{array_splice, nf_object_entries, nf_object_keys, nf_object_values, norm_index};
-use crate::bytecode::shared::emit::layout::{ELEMENT_WRITES, ENTRY_WRITES, RECORD_WRITES, VIEW_WRITES};
+use crate::bytecode::shared::emit::layout::{is_collection, ELEMENT_WRITES, ENTRY_WRITES, RECORD_WRITES, VIEW_WRITES};
+use crate::bytecode::shared::emit::records::Entries;
 use crate::interpreter::{Interp, MAX_STR_LEN};
 use crate::value::{Callable, Exotic, Gc, NativeFn, Object, PackedValue, Value};
 use lumen_codegen::ir::AliasClass;
-use lumen_vm::bytecode::jit::{WordFn, WordGives};
+use lumen_vm::bytecode::jit::{WordFn, WordGives, WordMakes};
 use lumen_vm::heap::Ref;
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -28,6 +29,7 @@ struct Quick {
     gives: WordGives,
     writes: &'static [AliasClass],
     releases: bool,
+    makes: Option<WordMakes>,
 }
 
 const fn releasing(q: Quick) -> Quick {
@@ -35,32 +37,38 @@ const fn releasing(q: Quick) -> Quick {
 }
 
 const fn quick(native: NativeFn, run: Run, least: u8, args: u8, gives: WordGives, writes: &'static [AliasClass]) -> Quick {
-    Quick { native, run, least, args, gives, writes, releases: false }
+    Quick { native, run, least, args, gives, writes, releases: false, makes: None }
+}
+
+/// The method `native` of Maps, or with `SET` of Sets, that makes an iterator.
+const fn iterates<const SET: bool, const KIND: u8>(native: NativeFn) -> Quick {
+    let makes = Some(WordMakes { of: Entries::<SET, KIND>::of, guard: is_collection::<SET> });
+    Quick { makes, ..quick(native, cursor::<SET, KIND>, 0, 0, WordGives::Own, RECORD_WRITES) }
 }
 
 const COUNT: usize = 20;
 static QUICK: [Quick; COUNT] = {
-    use WordGives::{Kept, Number, Own};
+    use WordGives::{Kept, Number, Own, Truth};
     [
         quick(array_slice, slice, 0, 2, Own, RECORD_WRITES),
         quick(array_concat, concat, 1, 1, Own, RECORD_WRITES),
         quick(array_join, join, 0, 1, Own, RECORD_WRITES),
         quick(array_index_of, index_of, 1, 1, Number, &[]),
-        quick(array_includes, includes, 1, 1, Kept, &[]),
+        quick(array_includes, includes, 1, 1, Truth, &[]),
         quick(nf_object_keys, keys, 1, 1, Own, RECORD_WRITES),
         quick(nf_object_values, values, 1, 1, Own, RECORD_WRITES),
         quick(nf_object_entries, entries, 1, 1, Own, RECORD_WRITES),
         quick(tad_fill, fill, 1, 2, Kept, VIEW_WRITES),
         quick(ta_set, set, 1, 2, Kept, VIEW_WRITES),
         quick(ta_subarray, subarray, 0, 2, Own, RECORD_WRITES),
-        quick(set_values, cursor::<true, 0>, 0, 0, Own, RECORD_WRITES),
-        quick(set_entries, cursor::<true, 2>, 0, 0, Own, RECORD_WRITES),
-        quick(map_values, cursor::<false, 0>, 0, 0, Own, RECORD_WRITES),
-        quick(map_keys, cursor::<false, 1>, 0, 0, Own, RECORD_WRITES),
-        quick(map_entries, cursor::<false, 2>, 0, 0, Own, RECORD_WRITES),
+        iterates::<true, 0>(set_values),
+        iterates::<true, 2>(set_entries),
+        iterates::<false, 0>(map_values),
+        iterates::<false, 1>(map_keys),
+        iterates::<false, 2>(map_entries),
         quick(nf_number, number, 1, 1, Number, &[]),
-        releasing(quick(map_delete, delete::<false>, 1, 1, Kept, ENTRY_WRITES)),
-        releasing(quick(set_delete, delete::<true>, 1, 1, Kept, ENTRY_WRITES)),
+        releasing(quick(map_delete, delete::<false>, 1, 1, Truth, ENTRY_WRITES)),
+        releasing(quick(set_delete, delete::<true>, 1, 1, Truth, ENTRY_WRITES)),
         releasing(quick(array_splice, splice, 1, 2, Own, ELEMENT_WRITES)),
     ]
 };
@@ -83,7 +91,8 @@ pub(crate) fn word_fn(f: NativeFn) -> Option<WordFn> {
         ];
     let at = find(f)?;
     let q = &QUICK[at];
-    Some(WordFn { call: WORDS[at], inline: None, args: q.args, least: q.least, gives: q.gives, writes: q.writes, caches: &[], releases: q.releases })
+    let Quick { args, least, gives, writes, releases, makes, .. } = *q;
+    Some(WordFn { call: WORDS[at], inline: None, args, least, gives, writes, caches: &[], releases, makes })
 }
 
 unsafe extern "C" fn word<const K: usize>(lang: *mut u8, this: u64, a: u64, b: u64) -> u64 {
@@ -153,6 +162,21 @@ pub(crate) fn cursor_usual(i: &Interp, b: &Object) -> bool {
     let bare = b.ic_plain.get() && matches!(b.exotic, Exotic::None) && b.props.is_bare();
     let Some(proto) = b.proto.as_ref().filter(|_| bare) else { return false };
     i.lang.quick.cursors.borrow().iter().any(|p| p.holds(proto)) || cursors_proof(i, proto).is_some()
+}
+
+/// The prototypes that the iterators of Maps and Sets have, when loops over those find only what the
+/// language gave them.
+pub(crate) fn usual_cursors(i: &Interp) -> Option<Vec<Gc>> {
+    let mut all = Vec::with_capacity(4);
+    for key in ["%MapIteratorPrototype%", "%SetIteratorPrototype%"] {
+        let proto = i.extra_protos.get(key)?;
+        if !i.lang.quick.cursors.borrow().iter().any(|p| p.holds(proto)) {
+            cursors_proof(i, proto)?;
+        }
+        all.push(proto.clone());
+        all.push(proto.try_borrow().ok()?.proto.clone()?);
+    }
+    Some(all)
 }
 
 #[cold]

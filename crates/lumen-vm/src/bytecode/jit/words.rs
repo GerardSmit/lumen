@@ -17,7 +17,7 @@ use crate::bytecode::{Closure, Lang, Proto};
 /// The functions run in place around a call, one in another.
 pub(super) const MOST_PLACES: usize = MAX_DEPTH - 1;
 /// The arguments of a call on words, and the parameters of a function entered so.
-pub(super) const MOST_ARGS: usize = 12;
+pub(super) const MOST_ARGS: usize = 16;
 pub(super) const MOST_PARAMS: usize = 8;
 
 /// In the word of [`Tail::at`] and [`Tail::late`]: the rest of it is the address of the [`CallSite`].
@@ -83,14 +83,14 @@ pub(super) fn words<L: Lang>() -> PackFns {
 }
 
 /// The value that `w` is the word of.
-unsafe fn value<L: Lang>(w: u64) -> L::Value {
+pub(super) unsafe fn value<L: Lang>(w: u64) -> L::Value {
     let mut v = std::mem::MaybeUninit::<L::Value>::uninit();
     (words::<L>().unpack)(w, v.as_mut_ptr().cast());
     v.assume_init()
 }
 
 /// The word of `v`, with a reference of its own.
-unsafe fn word<L: Lang>(v: L::Value) -> u64 {
+pub(super) unsafe fn word<L: Lang>(v: L::Value) -> u64 {
     (words::<L>().pack)(std::ptr::from_ref(&v).cast())
 }
 
@@ -269,8 +269,8 @@ pub(super) unsafe extern "C" fn h_enter_words<L: Lang>(f: *mut Frame<L>, given: 
 
 pub(super) type HEnterWords<L> = unsafe extern "C" fn(*mut Frame<L>, *const u64, u32) -> u64;
 
-/// The references of its own that code has around a call on words, at most.
-pub(super) const MOST_OWED: usize = 32;
+/// The references of its own that code has around what may run any code, at most.
+pub(super) const MOST_OWED: usize = 64;
 
 /// The code of `f`, entered on words, returns as a call it made threw what `from` has, which `f` has
 /// then. The `count` words at `owed` are references that the code had.

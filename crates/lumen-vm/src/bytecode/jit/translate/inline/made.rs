@@ -1,9 +1,10 @@
 //! Calls of a stretch that need no function object: natives that work on words, and closures of
 //! the stretch that are run in place, called or walked over a list, without being made.
-use super::stretch::MadeFn;
+use super::stretch::{MadeFn, Out};
 use super::*;
 use crate::bytecode::insn::{a_of, b_of};
-use crate::bytecode::jit::{RecordKind, SlotLayout, WordFn, WordGives};
+use crate::bytecode::jit::steps::{h_fill_cell, h_make_cell, h_make_fn, FnSite, HFillCell, HMakeCell, HMakeFn};
+use crate::bytecode::jit::{GlobalPlace, RecordKind, SlotLayout, WordFn, WordGives};
 use crate::bytecode::{Insn, CAPTURE_REG};
 
 /// An object a stretch makes for a place that keeps it.
@@ -35,14 +36,50 @@ unsafe extern "C" fn make<L: Lang>(lang: *mut u8, m: *const Making) -> u64 {
 pub(super) use crate::bytecode::jit::ROOM_CLASS;
 
 /// The most references that a stretch takes over on one way.
-const MOST_OWED: usize = 8;
+const MOST_TAKEN: usize = 8;
 
 /// The most fields of an object [`make`] makes.
 const MAX_FIELDS: usize = crate::bytecode::jit::MOST_VALUES;
 
+/// A value about to be stored in one of several ways.
+struct Stored {
+    word: V,
+    /// Whether it holds a counted handle, and that; none: it is a number, a boolean or nil.
+    held: Option<(V, V)>,
+    /// The place gets the reference that the code has.
+    moves: bool,
+}
+
+/// The words of the existing values that something is about to be made of, taken while a failed guard
+/// still goes back.
+#[derive(Default)]
+pub(super) struct Lent {
+    words: Vec<(Iv, V)>,
+    /// What is made of those.
+    of: Vec<Iv>,
+    /// The words of the functions that make some of `Stretching::fns`.
+    makers: Vec<(usize, V)>,
+}
+
+impl Lent {
+    fn word(&self, v: Iv) -> Option<V> {
+        self.words.iter().find(|(of, _)| of.same(v)).map(|w| w.1)
+    }
+}
+
+/// What comes behind the store of a value.
+#[derive(Clone, Copy)]
+struct After {
+    /// A value read later is kept by nothing but the place it was read from.
+    borrows: bool,
+    /// The value stored is not read again.
+    last: bool,
+}
+
 /// The body of a function that was not made or is known, about to run in place.
 pub(super) struct Entry<'a, L: Lang> {
     q: &'a Frozen<L>,
+    func: Iv,
     /// `Body::made` and `Body::only`: one of them.
     made: Option<usize>,
     captured: Option<&'a super::super::super::frozen::Captured<L>>,
@@ -75,7 +112,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             let w = *body.q.code.get(next + k)?;
             upvals.push(if a_of(w) as u8 == CAPTURE_REG { self.read(body, s, b_of(w))? } else { self.upvalue(body, s, b_of(w))? });
         }
-        self.stretch.fns.push(MadeFn { q: body.q.at().cast(), f: std::ptr::from_ref(child).cast(), child: i.du(), level: body.depth, upvals, words: body.words, pc: self.stretch.step });
+        self.stretch.fns.push(MadeFn { q: body.q.at().cast(), f: std::ptr::from_ref(child).cast(), child: i.du(), maker: body.func, upvals, words: body.words, pc: self.stretch.step });
         Some((Iv::Fn(self.stretch.fns.len() - 1), next + count))
     }
 
@@ -92,7 +129,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let ways = found.as_ref().as_ref().ok().filter(|w| w.words <= *budget)?;
         *budget -= ways.words;
         self.inlined.push(q);
-        Some(Entry { q, made: Some(f), captured: None, words, only: ways.only.clone() })
+        Some(Entry { q, func: Iv::Fn(f), made: Some(f), captured: None, words, only: ways.only.clone() })
     }
 
     /// The function `f`, which the code's closure keeps, for the native that the instruction at `at` of
@@ -109,7 +146,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         *budget -= ways.words;
         self.guard_epoch(body.bail.get());
         self.inlined.push(q);
-        Some(Entry { q, made: None, captured: q.captured(), words: Some(words), only: ways.only.clone() })
+        Some(Entry { q, func: f, made: None, captured: q.captured(), words: Some(words), only: ways.only.clone() })
     }
 
     /// The call `site` of the unmade function `f`.
@@ -118,7 +155,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let within = if self.calls(site.up) { Within::Points } else { Within::Stretch };
         let e = self.enter_made(f, (depth, within), args.len(), budget)?;
         let bail = Cell::new(site.up.bail.get());
-        let inner = Body { q: e.q, recv, args, upvals: None, only: e.captured, made: e.made, words: e.words, bail, depth, own: None, whole: false, site: Some(site), ways: e.only };
+        let inner = Body { q: e.q, recv, args, upvals: None, only: e.captured, made: e.made, func: Some(e.func), words: e.words, bail, depth, own: None, whole: false, site: Some(site), ways: e.only };
         self.descend(&inner, s, budget)
     }
 
@@ -136,7 +173,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     pub(super) fn place(&mut self, body: &Body<'_, L>, s: &mut State, (at, next): (usize, usize), obj: Iv, index: V, v: Iv) -> Option<()> {
         let es = L::JIT_ELEM?;
         let (plain, words) = (es.plain?, es.words);
-        if !body.resumes() || matches!(v, Iv::Cell(_) | Iv::Fn(_) | Iv::List(_)) {
+        if !body.resumes() || !self.may_make(s, v) {
             return None;
         }
         if !s.writes.is_empty() {
@@ -145,35 +182,188 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let bail = body.bail.get();
         let obj = self.value_addr(obj, es.tags, bail)?;
         let to = (plain.at)(&mut self.fb, obj, index, bail);
-        let borrows = self.borrows(body, s, next);
-        self.replace(s, (to, plain.class), v, words, borrows, bail)?;
-        if !borrows {
-            s.reads.retain(|r| !matches!(r.obj, Iv::Word(..) | Iv::Mem(..)) && !matches!(r.value, Iv::Word(..) | Iv::Mem(..)));
+        let after = self.after(body, s, next, v);
+        self.replace(s, (to, plain.class), v, words, after, bail)?;
+        if !after.borrows {
+            s.forget_lent();
         }
         s.fresh = true;
         Some(())
     }
 
-    /// Store `v`, of any kind, in the field of `obj` that the site of the instruction `i` at `at`
-    /// of `body` found.
-    pub(super) fn put_field(&mut self, body: &Body<'_, L>, s: &mut State, at: usize, i: Insn, obj: Iv, v: Iv) -> Option<()> {
-        let (fs, slot, q) = (L::JIT_FIELD?, L::JIT_SLOT_FIELD?, body.q);
-        let SlotLayout::Word(words) = slot.layout else { return None };
-        if !body.resumes() || matches!(v, Iv::Cell(_) | Iv::Fn(_) | Iv::List(_)) {
+    /// Store `v`, of any kind, as the element `index` of `obj` for the instruction at `at` of `body`,
+    /// before the one at `next`: over another one, or where there was none. `grew`: lists got one at
+    /// their end there.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn put_elem(&mut self, body: &Body<'_, L>, s: &mut State, (at, next): (usize, usize), obj: Iv, index: V, v: Iv, grew: bool) -> Option<()> {
+        let es = L::JIT_ELEM?;
+        let (plain, put, words, host) = (es.plain?, es.put?, es.words, self.host?);
+        if !body.resumes() || !self.may_make(s, v) {
+            return None;
+        }
+        let number = if let Some(Iv::Num(n)) = s.now(v) { Some(n) } else { None };
+        let obj = self.exists_now(body, s, at, obj, words)?;
+        let after = self.after(body, s, next, v);
+        let new = self.stored(body, s, at, v, words, after)?;
+        let bail = body.bail.get();
+        let on = self.word_of(obj, words, bail)?;
+        let key = self.word_of(Iv::Num(index), words, bail)?;
+        let addr = self.value_addr(obj, es.tags, bail)?;
+        let none = self.word_of(Iv::Nil, words, bail)?;
+        let (done, miss) = (self.fb.create_block(), self.fb.create_block());
+        let was = self.fb.append_block_param(done, Type::I64);
+        if let Some(n) = number {
+            es.set_num_fn(false)?(&mut self.fb, addr, index, n, miss);
+            self.fb.jump(done, &[none]);
+        } else {
+            let to = (plain.at)(&mut self.fb, addr, index, miss);
+            let old = self.fb.load_with(MemKind::I64, to, 0, MemFlags::new(plain.class));
+            self.fb.store_with(MemKind::I64, to, new.word, 0, MemFlags::new(plain.class));
+            self.count_stored(&new);
+            self.fb.jump(done, &[old]);
+        }
+        self.fb.switch_to_block(miss);
+        let given = [on, new.word, key];
+        if let Some(append) = es.append.and_then(|f| f.inline).filter(|_| grew) {
+            let miss = self.fb.create_block();
+            let added = append(&mut self.fb, std::ptr::from_ref(host).cast(), &mut self.pins, given, miss).is_some();
+            if added {
+                self.drop_moved(&new, words);
+            }
+            self.fb.jump(if added { done } else { miss }, &[none][..usize::from(added)]);
+            self.fb.switch_to_block(miss);
+        }
+        self.fb.mark_cold();
+        self.put_by_call(put, given, &new, words, done, bail);
+        self.fb.switch_to_block(done);
+        self.stored_now(s, &new);
+        self.goes(s, was, words, after.borrows)?;
+        s.reads.clear();
+        s.fresh = true;
+        Some(())
+    }
+
+    /// Store `v`, of any kind, in the cell `c` for the instruction at `at` of `body`, before the one at
+    /// `next`.
+    pub(super) fn put_cell(&mut self, body: &Body<'_, L>, s: &mut State, (at, next): (usize, usize), c: Iv, v: Iv) -> Option<()> {
+        let cell = self.spec.cell?;
+        let words = cell.packed?;
+        if !body.resumes() || !self.may_make(s, v) {
             return None;
         }
         if !s.writes.is_empty() {
             self.flush(body, s, at)?;
         }
         let bail = body.bail.get();
-        let (cells, name) = (q.ic(i.ic()), std::ptr::from_ref(&q.consts[i.k()]).cast());
-        let addr = self.value_addr(obj, fs.tags, bail)?;
-        let to = (slot.set?)(&mut self.fb, cells, name, addr, bail)?;
-        let borrows = self.borrows(body, s, at + i.len as usize);
-        self.replace(s, (to, slot.class), v, words, borrows, bail)?;
+        let ptr = self.cell_handle(c, bail)?;
+        let known = if let Iv::Word(w, _) = c { self.fb.func.const_bits(w) } else { None };
+        self.guard_unrelied(ptr, known, bail);
+        let past = self.i64c((cell.offset)().into());
+        let to = self.fb.binary(BinaryOp::Iadd, ptr, past);
+        let to = self.i64_to_ptr(to);
+        let after = self.after(body, s, next, v);
+        self.replace(s, (to, cell.class), v, words, after, bail)?;
+        if !after.borrows {
+            s.forget_lent();
+        }
+        s.fresh = true;
+        Some(())
+    }
+
+    /// Store `v`, of any kind, in the variable that the `SetGlobal` at `at` of `body` assigns, before the
+    /// instruction at `next`.
+    pub(super) fn put_global(&mut self, body: &Body<'_, L>, s: &mut State, (at, next): (usize, usize), v: Iv) -> Option<()> {
+        let emit = L::JIT_GLOBAL_SET.filter(|_| !self.aot)?;
+        let (host, bound, words) = (self.host?, body.words?, Self::words()?);
+        if !body.resumes() || !self.may_make(s, v) {
+            return None;
+        }
+        // What was read of variables is what they held then.
+        let live = self.live_at(body, next);
+        self.leave_places(body, s, live, &[v])?;
+        let mut reads = std::mem::take(&mut s.reads);
+        reads.retain(|r| [r.obj, r.value].iter().all(|&v| !matches!(s.now(v), Some(Iv::Mem(..)) | None)));
+        s.reads = reads;
+        if !s.writes.is_empty() {
+            self.flush(body, s, at)?;
+        }
+        let bail = body.bail.get();
+        let place = emit(&mut self.fb, host, &mut self.pins, body.q.whole(), at, self.lang, bound, bail)?;
+        let after = self.after(body, s, next, v);
+        match place {
+            GlobalPlace::Word(to) => {
+                let slot = L::JIT_SLOT_FIELD?;
+                let SlotLayout::Word(words) = slot.layout else { return None };
+                self.replace(s, (to, slot.class), v, words, after, bail)?;
+                // It may be a field that was read of its object.
+                s.reads.clear();
+            }
+            GlobalPlace::Value(p, o) => {
+                self.global_at(p);
+                let old = self.word_of(Iv::Mem(p, o), words, bail)?;
+                let v = s.now(v)?;
+                let own = v.unmade() || after.last && v.word().is_some_and(|w| s.owed.iter().any(|o| o.0 == w));
+                let v = if own { Iv::Word(self.owned(s, v, words, after, bail)?, words) } else { v };
+                let Out::Slot { word, payload, held } = self.value_out(v, Kind::Boxed, bail)? else { return None };
+                if let Some((counted, handle)) = held.filter(|_| !own) {
+                    let counted = counted.unwrap_or_else(|| self.i32c(1));
+                    self.retain(counted, handle);
+                }
+                self.fb.store(MemKind::I64, p, word, o);
+                if let Some(payload) = payload {
+                    self.fb.store(MemKind::I64, p, payload, o + PAYLOAD);
+                }
+                self.goes(s, old, words, after.borrows)?;
+                if !after.borrows {
+                    s.forget_lent();
+                }
+            }
+        }
+        s.fresh = true;
+        Some(())
+    }
+
+    /// Whether `v` can be made here if it was not: what it takes besides itself then stays with a
+    /// reference of the code's own.
+    fn may_make(&mut self, s: &State, v: Iv) -> bool {
+        let mut todo = vec![v];
+        while let Some(v) = todo.pop() {
+            match s.now(v) {
+                Some(Iv::Rec(r)) => todo.extend(&self.stretch.records[r].fields),
+                Some(Iv::Cell(_) | Iv::Fn(_)) => return self.takes(),
+                Some(Iv::List(_)) | None => return false,
+                _ => {}
+            }
+        }
+        true
+    }
+
+    /// Store `v`, of any kind, in the field of `obj` that the site of the instruction `i` at `at`
+    /// of `body` found, or that objects get there.
+    pub(super) fn put_field(&mut self, body: &Body<'_, L>, s: &mut State, at: usize, i: Insn, obj: Iv, v: Iv) -> Option<()> {
+        let (fs, slot, q) = (L::JIT_FIELD?, L::JIT_SLOT_FIELD?, body.q);
+        let SlotLayout::Word(words) = slot.layout else { return None };
+        if !body.resumes() || !self.may_make(s, v) {
+            return None;
+        }
+        let cells = q.ic(i.ic());
+        let after = self.after(body, s, at + i.len as usize, v);
+        let replaces = if self.adds_field(cells) || !self.aot && self.stretch.wide() {
+            self.add_field(body, s, at, i, obj, v, after)?
+        } else {
+            if !s.writes.is_empty() {
+                self.flush(body, s, at)?;
+            }
+            let bail = body.bail.get();
+            let name = std::ptr::from_ref(&q.consts[i.k()]).cast();
+            let addr = self.value_addr(obj, fs.tags, bail)?;
+            let to = (slot.set?)(&mut self.fb, cells, name, addr, bail)?;
+            self.replace(s, (to, slot.class), v, words, after, bail)?;
+            true
+        };
         let key = self.key_of(q, i.k());
         let lent = |v: Iv| matches!(v, Iv::Word(..) | Iv::Mem(..));
-        s.reads.retain(|r| !r.key.may_alias(key) && (borrows || !lent(r.obj) && !lent(r.value)));
+        s.reads.retain(|r| !r.key.may_alias(key) && (after.borrows || !replaces || !lent(r.obj) && !lent(r.value)));
         if let Some(value) = s.now(v) {
             s.reads.push(Field { obj, key, value });
         }
@@ -181,20 +371,177 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         Some(())
     }
 
-    /// Store `v` over the word at `to`, whose reference is released. With `borrows`, it may be all
-    /// that keeps a value the stretch still names: then it must not be the last one.
-    fn replace(&mut self, s: &mut State, (to, class): (V, AliasClass), v: Iv, words: PackFns, borrows: bool, bail: Block) -> Option<()> {
+    /// Whether objects got the field of a store at the site with `cells`.
+    pub(super) fn adds_field(&self, cells: *const Cell<L::Ic>) -> bool {
+        let (Some(set), Some(host)) = (L::JIT_FIELD.and_then(|f| f.set), self.host.filter(|_| !self.aot)) else { return false };
+        (set.adds)(std::ptr::from_ref(host).cast(), cells)
+    }
+
+    /// [`Tr::put_field`] where `obj` may not have the field yet: whether it may have had one.
+    #[allow(clippy::too_many_arguments)]
+    fn add_field(&mut self, body: &Body<'_, L>, s: &mut State, at: usize, i: Insn, obj: Iv, v: Iv, after: After) -> Option<bool> {
+        let (fs, slot, q) = (L::JIT_FIELD?, L::JIT_SLOT_FIELD?, body.q);
+        let (set, words, class) = (fs.set?, fs.words, MemFlags::new(slot.class));
+        let (cells, name) = (q.ic(i.ic()), std::ptr::from_ref(&q.consts[i.k()]).cast());
+        let new = self.stored(body, s, at, v, words, after)?;
+        let bail = body.bail.get();
+        let on = self.word_of(obj, words, bail)?;
+        let addr = self.value_addr(obj, fs.tags, bail)?;
+        let none = self.word_of(Iv::Nil, words, bail)?;
+        let done = self.fb.create_block();
+        let was = self.fb.append_block_param(done, Type::I64);
+        let mut replaces = false;
+        let miss = self.fb.create_block();
+        match slot.set.and_then(|at| at(&mut self.fb, cells, name, addr, miss)) {
+            Some(to) => {
+                let old = self.fb.load_with(MemKind::I64, to, 0, class);
+                self.fb.store_with(MemKind::I64, to, new.word, 0, class);
+                self.count_stored(&new);
+                self.fb.jump(done, &[old]);
+                replaces = true;
+            }
+            None => self.fb.jump(miss, &[]),
+        }
+        self.fb.switch_to_block(miss);
+        let miss = self.fb.create_block();
+        if self.host.is_some_and(|host| (set.create)(&mut self.fb, std::ptr::from_ref(host).cast(), cells, addr, new.word, miss)) {
+            self.count_stored(&new);
+            self.fb.jump(done, &[none]);
+        } else {
+            self.fb.jump(miss, &[]);
+        }
+        self.fb.switch_to_block(miss);
+        let full = (fs.full)(cells);
+        if !full {
+            self.fb.mark_cold();
+        }
+        let find = fs.key.zip(L::JIT_ELEM.and_then(|e| e.put)).filter(|_| full || self.stretch.wide());
+        let named = find.zip(self.host).and_then(|((key, put), host)| Some((put, key(std::ptr::from_ref(host).cast(), q.at().cast(), i.k())?)));
+        match named {
+            Some((put, (key, keep))) => {
+                self.pins.push(keep);
+                let key = self.i64c(key as i64);
+                self.put_by_call(put, [on, new.word, key], &new, words, done, bail);
+                replaces = true;
+            }
+            None => self.fb.jump(bail, &[]),
+        }
+        self.fb.switch_to_block(done);
+        self.stored_now(s, &new);
+        if replaces {
+            self.goes(s, was, words, after.borrows)?;
+        }
+        Some(replaces)
+    }
+
+    /// `obj`, made if it was not, for the store of the instruction at `at` of `body`.
+    fn exists_now(&mut self, body: &Body<'_, L>, s: &mut State, at: usize, obj: Iv, words: PackFns) -> Option<Iv> {
+        Some(match s.now(obj)? {
+            obj if obj.unmade() => Iv::Word(self.given(body, s, at, obj, words)?, words),
+            obj => obj,
+        })
+    }
+
+    /// The word of `v` for the instruction at `at` of `body`. What was not made is, with a reference of the
+    /// code's own, and a failed guard goes back to behind that.
+    pub(super) fn given(&mut self, body: &Body<'_, L>, s: &mut State, at: usize, v: Iv, words: PackFns) -> Option<V> {
+        let (v, bail) = (s.now(v)?, body.bail.get());
+        if !v.unmade() {
+            return self.word_of(v, words, bail);
+        }
+        if !self.takes() {
+            return None;
+        }
+        let mut lent = Lent::default();
+        self.lend(s, v, words, bail, &mut lent)?;
+        let w = self.exist(s, v, words, &lent, &mut Some(bail))?;
+        self.flush(body, s, at)?;
+        Some(w)
+    }
+
+    /// `v`, of any kind, for the store of the instruction at `at` of `body` in one of several ways. No
+    /// other store is pending then.
+    fn stored(&mut self, body: &Body<'_, L>, s: &mut State, at: usize, v: Iv, words: PackFns, after: After) -> Option<Stored> {
+        let bare = matches!(s.now(v)?, Iv::Num(_) | Iv::Nil | Iv::Bool(_));
+        let made = s.now(v)?.unmade();
+        let word = self.given(body, s, at, v, words)?;
+        if !s.writes.is_empty() {
+            self.flush(body, s, at)?;
+        }
+        let held = if bare { None } else { Some(self.handle_in(words, word, body.bail.get())?) };
+        let moves = (made || after.last) && s.owed.iter().any(|o| o.0 == word);
+        Some(Stored { word, held, moves })
+    }
+
+    /// The place that `new` is in now has a reference to it.
+    fn count_stored(&mut self, new: &Stored) {
+        if let Some((counted, handle)) = new.held.filter(|_| !new.moves) {
+            self.retain(counted, handle);
+        }
+    }
+
+    /// The place that `new` is in took a reference besides the one it was to get.
+    fn drop_moved(&mut self, new: &Stored, words: PackFns) {
+        if new.moves {
+            let on = self.fb.create_block();
+            self.release_word(new.word, words, on);
+            self.fb.switch_to_block(on);
+        }
+    }
+
+    /// `new` is stored on every way.
+    fn stored_now(&mut self, s: &mut State, new: &Stored) {
+        if new.moves {
+            s.give(new.word);
+        }
+    }
+
+    /// Store by the call of `put` ([`ElemSpec::put`]) with the words `given`, then go to `done` with what
+    /// was there; to `bail` when that takes the ordinary instruction.
+    ///
+    /// [`ElemSpec::put`]: crate::bytecode::jit::ElemSpec::put
+    fn put_by_call(&mut self, put: WordFn, given: [V; 3], new: &Stored, words: PackFns, done: Block, bail: Block) {
+        let f = self.helper(put.call as usize, &[PTR, Type::I64, Type::I64, Type::I64], Some(Type::I64));
+        let old = self.fb.call_fn_with(f, &[self.lang, given[0], given[1], given[2]], put.call_effects())[0];
+        let hole = self.i64c(words.layout.hole as i64);
+        let ok = self.fb.icmp(IntCC::Ne, old, hole);
+        self.guard_or(ok, bail);
+        self.drop_moved(new, words);
+        self.fb.jump(done, &[old]);
+    }
+
+    /// Whether the code may keep one more value that lost its place until nothing it reads can need that:
+    /// when a value goes tells nobody anything where that runs no code of the language.
+    fn goes_late(&mut self, s: &State) -> bool {
+        let most = if self.on_words.entered { super::steps::MOST_KEPT } else { MOST_TAKEN };
+        self.stretch.on && self.spec.rc.is_some_and(|rc| rc.quiet) && s.owed.len() < most && self.takes()
+    }
+
+    /// The code got the reference of the value of `old`, which lost its place. See [`After::borrows`].
+    fn goes(&mut self, s: &mut State, old: V, words: PackFns, borrows: bool) -> Option<()> {
+        if borrows {
+            return self.goes_late(s).then(|| s.owed.push((old, words)));
+        }
+        let on = self.fb.create_block();
+        self.release_word(old, words, on);
+        self.fb.switch_to_block(on);
+        Some(())
+    }
+
+    /// Store `v` over the word at `to`, whose reference is released. Where a value read later is kept by
+    /// that place alone, it must not be the last one.
+    fn replace(&mut self, s: &mut State, (to, class): (V, AliasClass), v: Iv, words: PackFns, after: After, bail: Block) -> Option<()> {
         let old = self.fb.load_with(MemKind::I64, to, 0, MemFlags::new(class));
-        // When a value goes tells nobody anything where that runs no code of the language.
-        let late = self.stretch.on && self.spec.rc.is_some_and(|rc| rc.quiet);
-        if borrows && late && s.owed.len() < MOST_OWED && self.takes() {
-            let w = self.owned(s, v, words, bail)?;
+        let borrows = after.borrows;
+        if borrows && self.goes_late(s) {
+            let w = self.owned(s, v, words, after, bail)?;
             self.fb.store_with(MemKind::I64, to, w, 0, MemFlags::new(class));
             s.owed.push((old, words));
             return Some(());
         }
         let on = self.fb.create_block();
-        if matches!(v, Iv::Word(..) | Iv::Reg(_) | Iv::Mem(..)) {
+        let own = after.last && v.word().is_some_and(|w| s.owed.iter().any(|o| o.0 == w));
+        if matches!(v, Iv::Word(..) | Iv::Reg(_) | Iv::Mem(..)) && !own {
             // The value that is there already moves no counts.
             let w = self.word_of(v, words, bail)?;
             let same = self.fb.icmp(IntCC::Eq, w, old);
@@ -209,7 +556,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             }
             self.guard_kept(words, old, bail)?;
         }
-        let w = self.owned(s, v, words, bail)?;
+        let w = self.owned(s, v, words, after, bail)?;
         self.fb.store_with(MemKind::I64, to, w, 0, MemFlags::new(class));
         self.release_word(old, words, on);
         self.fb.switch_to_block(on);
@@ -238,78 +585,224 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         Some(())
     }
 
-    /// Whether a value read at `at` of `body` or later, there or in the functions it runs for, is
-    /// one that only the place it was read from keeps.
-    fn borrows(&mut self, body: &Body<'_, L>, s: &State, at: usize) -> bool {
-        let Some(all) = self.read_later(body, s, at, None, &[]) else { return true };
-        all.iter().any(|v| match *v {
-            Iv::Word(w, _) => !self.stays(s, w),
-            Iv::Mem(p, _) => p != self.upvals,
-            _ => false,
-        })
+    /// What is read at `at` of `body` or later, there or in the functions it runs for, when `v` is stored.
+    fn after(&mut self, body: &Body<'_, L>, s: &State, at: usize, v: Iv) -> After {
+        let live = self.live_at(body, at);
+        let one_of = |x: Iv, all: &[Iv]| s.now(x).is_none_or(|x| all.iter().any(|v| v.same(x)));
+        let places = self.places(body, s, &live, true, &[]);
+        let last = s.now(v).is_some_and(|v| !places.iter().any(|&x| one_of(x, &[v])));
+        let (Some(all), Some(made)) = (self.read_later(body, s, live, &[]), self.unmade_in(s, v)) else {
+            return After { borrows: true, last };
+        };
+        // What is made for the place is kept by that alone, and so is what is in it.
+        let borrows = places.iter().any(|&x| one_of(x, &made))
+            || all.iter().any(|v| match *v {
+                Iv::Word(w, _) => !self.stays(s, w),
+                Iv::Mem(p, _) => p != self.upvals,
+                _ => false,
+            });
+        After { borrows, last }
     }
 
-    /// The values read at `at` of `body` or later, there or in the functions it runs for, and `more`,
-    /// but not `result`, the register that the instruction before writes. For one that was not made that
-    /// is what it is of; `None` when one is not known.
-    pub(super) fn read_later(&mut self, body: &Body<'_, L>, s: &State, at: usize, result: Option<usize>, more: &[Iv]) -> Option<Vec<Iv>> {
-        let mut todo = more.to_vec();
-        let (mut b, mut env, mut pc, mut result) = (body, &s.env, at, result);
-        loop {
-            let mut live = self.live_at(b, pc);
-            if let Some(a) = result {
-                live.remove(a);
+    /// The unmade things that `v` is made of, and `v` if it is one.
+    fn unmade_in(&self, s: &State, v: Iv) -> Option<Vec<Iv>> {
+        let (mut found, mut more): (Vec<Iv>, Vec<Iv>) = (Vec::new(), vec![v]);
+        while let Some(v) = more.pop() {
+            let v = s.now(v)?;
+            if v.unmade() && !found.iter().any(|x| x.same(v)) {
+                more.extend(self.parts(s, v)?);
+                found.push(v);
             }
+        }
+        Some(found)
+    }
+
+    /// What the places hold that are read later: the registers `live` of `body`, what it was given if it
+    /// goes on, the same of the functions it runs for, `more`, and what the unmade things among all those
+    /// are made of. Each place gives one, as it names it.
+    pub(super) fn places(&mut self, body: &Body<'_, L>, s: &State, live: &analyze::RegSet, goes_on: bool, more: &[Iv]) -> Vec<Iv> {
+        fn held(env: &[Slot], live: &analyze::RegSet, to: &mut Vec<Iv>) {
             for (_, slot) in env.iter().enumerate().filter(|&(r, _)| live.contains(r)) {
                 if let Slot::Val(v) = slot {
-                    todo.push(*v);
+                    to.push(*v);
                 }
             }
-            todo.extend(b.recv.iter().chain(&b.args));
-            let Some(site) = &b.site else { break };
-            todo.push(site.callee);
-            (b, env, pc, result) = (site.up, &site.env, site.pc + site.len, Some(site.a));
         }
-        let (mut seen, mut all): (Vec<Iv>, Vec<Iv>) = (Vec::new(), Vec::new());
-        while let Some(v) = todo.pop() {
+        let mut all = more.to_vec();
+        held(&s.env, live, &mut all);
+        let (mut b, mut runs) = (body, goes_on);
+        loop {
+            if runs {
+                all.extend(b.recv.iter().chain(&b.args).chain(&b.func));
+                all.extend(b.made.iter().flat_map(|&f| &self.stretch.fns[f].upvals));
+            }
+            runs = true;
+            let Some(site) = &b.site else { break };
+            b = site.up;
+            let mut live = self.live_at(b, site.pc + site.len);
+            live.remove(site.a);
+            held(&site.env, &live, &mut all);
+        }
+        let mut seen: Vec<Iv> = Vec::new();
+        let mut k = 0;
+        while let Some(&v) = all.get(k) {
+            k += 1;
+            let Some(v) = Some(v).filter(|v| v.unmade()).and_then(|v| s.now(v)).filter(|v| v.unmade()) else { continue };
             if seen.iter().any(|x| x.same(v)) {
                 continue;
             }
             seen.push(v);
-            match s.now(v)? {
-                Iv::Rec(r) => todo.extend(&self.stretch.records[r].fields),
-                Iv::Fn(f) => todo.extend(&self.stretch.fns[f].upvals),
-                Iv::Cell(c) => match s.cells.get(c)? {
-                    Slot::Val(v) => todo.push(*v),
-                    _ => return None,
-                },
-                v => all.push(v),
+            match v {
+                Iv::Rec(r) => all.extend(&self.stretch.records[r].fields),
+                Iv::Fn(f) => all.extend(self.stretch.fns[f].upvals.iter().chain(&self.stretch.fns[f].maker)),
+                Iv::Cell(c) => {
+                    if let Some(Slot::Val(v)) = s.cells.get(c) {
+                        all.push(*v);
+                    }
+                }
+                _ => {}
             }
         }
-        Some(all)
+        all
     }
 
-    /// The word of `v` with a reference of its own; the object, if it was not made, is made.
-    fn owned(&mut self, s: &mut State, v: Iv, words: PackFns, bail: Block) -> Option<V> {
-        let Iv::Rec(r) = v else {
-            let w = self.word_of(v, words, bail)?;
-            if !matches!(v, Iv::Num(_) | Iv::Nil | Iv::Bool(_)) {
-                let rc = self.spec.rc?.tags;
-                let (_, payload, tag) = self.unpack(words.layout, w, bail)?;
-                let tag = self.fb.convert(ConvOp::Wrap, Type::I32, tag);
-                let counted = self.in_mask(rc, tag);
-                self.retain(counted, payload);
+    /// The values that are read later in the registers `live` of `body` or by the functions it runs for,
+    /// and `more`. For one that was not made that is what it is of; `None` when one is not known.
+    pub(super) fn read_later(&mut self, body: &Body<'_, L>, s: &State, live: analyze::RegSet, more: &[Iv]) -> Option<Vec<Iv>> {
+        let mut found: Vec<Iv> = Vec::new();
+        for v in self.places(body, s, &live, true, more) {
+            let v = s.now(v)?;
+            if matches!(v, Iv::Cell(c) if !matches!(s.cells.get(c), Some(Slot::Val(_)))) {
+                return None;
             }
+            if !v.unmade() && !found.iter().any(|x| x.same(v)) {
+                found.push(v);
+            }
+        }
+        Some(found)
+    }
+
+    /// The word of `v` with a reference of its own for the place it is stored in; what was not made is made.
+    fn owned(&mut self, s: &mut State, v: Iv, words: PackFns, after: After, bail: Block) -> Option<V> {
+        let v = s.now(v)?;
+        if let Some(w) = v.word().filter(|&w| after.last && s.give(w)) {
             return Some(w);
+        }
+        if v.unmade() {
+            let mut lent = Lent::default();
+            self.lend(s, v, words, bail, &mut lent)?;
+            let w = self.exist(s, v, words, &lent, &mut Some(bail))?;
+            return s.give(w).then_some(w);
+        }
+        let w = self.word_of(v, words, bail)?;
+        if !matches!(v, Iv::Num(_) | Iv::Nil | Iv::Bool(_)) {
+            let rc = self.spec.rc?.tags;
+            let (_, payload, tag) = self.unpack(words.layout, w, bail)?;
+            let tag = self.fb.convert(ConvOp::Wrap, Type::I32, tag);
+            let counted = self.in_mask(rc, tag);
+            self.retain(counted, payload);
+        }
+        Some(w)
+    }
+
+    /// The word of `v`. If it was not made it is, with what else of it was not, of the words `lent`: each
+    /// then has a reference of the code's own. Until something was made, `way` is where to go when the
+    /// ordinary instruction has to run instead.
+    pub(super) fn exist(&mut self, s: &mut State, v: Iv, words: PackFns, lent: &Lent, way: &mut Option<Block>) -> Option<V> {
+        let mut empty = Vec::new();
+        let w = self.exists(s, v, words, lent, way, &mut empty)?;
+        while let Some((c, cell)) = empty.pop() {
+            let Slot::Val(held) = std::mem::replace(s.cells.get_mut(c)?, Slot::Unknown) else { return None };
+            let held = self.exists(s, held, words, lent, way, &mut empty)?;
+            let f = self.helper(h_fill_cell::<L> as HFillCell as usize, &[Type::I64, Type::I64], None);
+            self.fb.call_fn(f, &[cell, held]);
+        }
+        Some(w)
+    }
+
+    /// [`Tr::exist`], but for the cells `empty`, which are still to get what they hold: that may be made of
+    /// them.
+    fn exists(&mut self, s: &mut State, v: Iv, words: PackFns, lent: &Lent, way: &mut Option<Block>, empty: &mut Vec<(usize, V)>) -> Option<V> {
+        let v = s.now(v)?;
+        let w = match v {
+            Iv::Rec(r) => {
+                // It is made from the inside out, the objects in it with it.
+                let mut parts = self.stretch.records[r].fields.clone();
+                while let Some(v) = parts.pop() {
+                    match s.now(v)? {
+                        Iv::Rec(r) => parts.extend(&self.stretch.records[r].fields),
+                        v @ (Iv::Cell(_) | Iv::Fn(_)) => drop(self.exists(s, v, words, lent, way, empty)?),
+                        _ => {}
+                    }
+                }
+                self.make_kept(s, r, words, lent, way.take())?
+            }
+            Iv::Cell(c) => {
+                let Slot::Val(held) = *s.cells.get(c)? else { return None };
+                let held = s.now(held)?;
+                let first = if held.unmade() { self.nil_word(Iv::Nil, words)? } else { lent.word(held).or(held.word())? };
+                let f = self.helper(h_make_cell::<L> as HMakeCell<L> as usize, &[PTR, Type::I64], Some(Type::I64));
+                let w = self.fb.call_fn(f, &[self.lang, first])[0];
+                self.fb.learn(w, self.spec.cell?.tag.into());
+                if held.unmade() {
+                    empty.push((c, w));
+                } else {
+                    s.cells[c] = Slot::Unknown;
+                }
+                s.made.push((v, Some(Iv::Word(w, words))));
+                w
+            }
+            Iv::Fn(f) => {
+                let MadeFn { q, child, maker, ref upvals, .. } = self.stretch.fns[f];
+                let upvals = upvals.clone();
+                let maker = match maker {
+                    Some(maker) => self.exists(s, maker, words, lent, way, empty)?,
+                    None => lent.makers.iter().find(|m| m.0 == f)?.1,
+                };
+                let mut given = vec![maker];
+                for v in upvals {
+                    given.push(self.exists(s, v, words, lent, way, empty)?);
+                }
+                let site = Rc::new(FnSite { of: q, child, captures: given.len() - 1 });
+                let (at, given) = (self.ptrc(Rc::as_ptr(&site) as i64), self.leave_given(&given, 0));
+                self.pins.push(site);
+                let made = self.helper(h_make_fn::<L> as HMakeFn<L> as usize, &[PTR, PTR, PTR], Some(Type::I64));
+                let w = self.fb.call_fn(made, &[self.lang, at, given])[0];
+                self.fb.learn(w, self.spec.call?.tag.into());
+                s.made.push((v, Some(Iv::Word(w, words))));
+                w
+            }
+            Iv::List(_) => return None,
+            v => return lent.word(v).or(v.word()),
         };
-        let mut lent = Vec::new();
-        self.lend(s, r, words, bail, &mut lent)?;
-        self.make_kept(s, r, words, &lent, Some(bail))
+        *way = None;
+        s.owed.push((w, words));
+        Some(w)
+    }
+
+    /// The handle of the list of the `n` words that a walk left.
+    pub(super) fn make_list(&mut self, n: V) -> Option<V> {
+        let f = self.helper(L::JIT_EACH_LIST?.list as usize, &[PTR, PTR], Some(Type::I64));
+        let effects = CallEffects::writes(AliasSet::of(crate::bytecode::jit::translate::RC_CLASS));
+        Some(self.fb.call_fn_with(f, &[self.lang, n], effects)[0])
+    }
+
+    /// What the unmade `v` is made of.
+    fn parts(&self, s: &State, v: Iv) -> Option<Vec<Iv>> {
+        Some(match v {
+            Iv::Rec(r) => self.stretch.records[r].fields.clone(),
+            Iv::Fn(f) => self.stretch.fns[f].upvals.iter().chain(&self.stretch.fns[f].maker).copied().collect(),
+            Iv::Cell(c) => match s.cells.get(c)? {
+                Slot::Val(v) => vec![*v],
+                _ => return None,
+            },
+            _ => return None,
+        })
     }
 
     /// The word of the object of the unmade record `r`, made of the words `lent`, with a reference of
     /// its own; to `bail`, if any, when the ordinary instruction has to run.
-    pub(super) fn make_kept(&mut self, s: &mut State, r: usize, words: PackFns, lent: &[(Iv, V)], bail: Option<Block>) -> Option<V> {
+    fn make_kept(&mut self, s: &mut State, r: usize, words: PackFns, lent: &Lent, bail: Option<Block>) -> Option<V> {
         let w = self.record_word(s, r, words, lent, bail.is_none())?;
         if let Some(bail) = bail {
             // The high bits alone are no value: nothing was made.
@@ -322,29 +815,38 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         Some(w)
     }
 
-    /// The words of the fields of the unmade record `r` and of the unmade records in it, into
-    /// `lent`: every guard of making it.
-    pub(super) fn lend(&mut self, s: &State, r: usize, words: PackFns, bail: Block, lent: &mut Vec<(Iv, V)>) -> Option<()> {
-        let fields = self.stretch.records[r].fields.clone();
-        if fields.len() > MAX_FIELDS {
-            return None;
+    /// The word of `v`, or those of all that it is made of, into `lent`: every guard of having it exist.
+    pub(super) fn lend(&mut self, s: &State, v: Iv, words: PackFns, bail: Block, lent: &mut Lent) -> Option<()> {
+        let v = s.now(v)?;
+        if lent.word(v).is_some() || lent.of.iter().any(|x| x.same(v)) {
+            return Some(());
         }
-        for v in fields {
-            match s.now(v)? {
-                Iv::Rec(r) => self.lend(s, r, words, bail, lent)?,
-                v if lent.iter().any(|(of, _)| of.same(v)) => {}
-                v => {
-                    let w = self.word_of(v, words, bail)?;
-                    lent.push((v, w));
-                }
+        if !v.unmade() {
+            let w = self.word_of(v, words, bail)?;
+            lent.words.push((v, w));
+            return Some(());
+        }
+        lent.of.push(v);
+        let parts = self.parts(s, v)?;
+        match v {
+            Iv::Rec(_) if parts.len() > MAX_FIELDS => return None,
+            Iv::Fn(f) if self.stretch.fns[f].maker.is_none() => {
+                // The function is below its registers.
+                let slots = self.slots();
+                let w = self.word_of(Iv::Mem(slots, -VS), words, bail)?;
+                lent.makers.push((f, w));
             }
+            _ => {}
+        }
+        for v in parts {
+            self.lend(s, v, words, bail, lent)?;
         }
         Some(())
     }
 
     /// The word of the object of the unmade record `r`, its reference with it; the tag alone when
     /// the ordinary instruction has to run, which the maker of an `inner` one tells.
-    fn record_word(&mut self, s: &mut State, r: usize, words: PackFns, lent: &[(Iv, V)], inner: bool) -> Option<V> {
+    fn record_word(&mut self, s: &mut State, r: usize, words: PackFns, lent: &Lent, inner: bool) -> Option<V> {
         let (of, fields) = (self.stretch.records[r].of.clone(), self.stretch.records[r].fields.clone());
         let (mut given, mut moved) = (Vec::with_capacity(fields.len()), 0);
         let bare = |s: &State, v: Iv| matches!(s.now(v), Some(Iv::Num(_) | Iv::Nil | Iv::Bool(_)));
@@ -355,14 +857,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     moved |= 1 << k;
                     self.record_word(s, r, words, lent, true)?
                 }
-                now => match lent.iter().find(|(of, _)| of.same(now)) {
-                    Some(&(_, w)) => w,
-                    // The object of an earlier field.
-                    None => match now {
-                        Iv::Word(w, _) => w,
-                        _ => return None,
-                    },
-                },
+                // One that is no longer unmade is the object of an earlier field.
+                now => lent.word(now).or(now.word())?,
             });
         }
         let &tag = words.layout.by_tag.get(of.tag() as usize)?;
@@ -402,6 +898,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         self.fb.switch_to_block(made);
         let tag = self.i64c(tag as i64);
         let w = self.fb.binary(BinaryOp::Bor, handle, tag);
+        self.fb.learn(w, self.stretch.records[r].tag().into());
         s.made.push((Iv::Rec(r), Some(Iv::Word(w, words))));
         Some(w)
     }
@@ -455,27 +952,56 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         self.fb.switch_to_block(other);
     }
 
-    /// The call at `at` of `body` of a native that works on words.
-    pub(super) fn word_call(&mut self, body: &Body<'_, L>, s: &mut State, at: usize, f: WordFn, recv: Option<Iv>, args: &[Iv]) -> Option<Iv> {
-        let changes = !f.writes.is_empty();
-        if !(f.least as usize..=f.args as usize).contains(&args.len()) || f.gives == WordGives::Own || f.releases || (changes && !body.resumes()) {
+    /// The call of a native that works on words by the instruction at `at` of `body`, before the one at
+    /// `next`; what it gives goes to the register `dst`, if any.
+    pub(super) fn word_call(
+        &mut self, body: &Body<'_, L>, s: &mut State, (at, next, dst): (usize, usize, Option<usize>), f: WordFn, recv: Option<Iv>, args: &[Iv],
+    ) -> Option<Iv> {
+        let (changes, own) = (!f.writes.is_empty(), f.gives == WordGives::Own);
+        if !(f.least as usize..=f.args as usize).contains(&args.len()) || (changes || own || f.releases) && !body.resumes() {
             return None;
         }
         let words = Self::words()?;
         let mut bail = body.bail.get();
         let mut given = [self.i64c(words.layout.hole as i64); 3];
-        let mut texts = Vec::new();
+        if let Some(makes) = f.makes.filter(|_| self.stretch.on && !self.aot) {
+            let mut fields = Vec::with_capacity(1 + args.len());
+            for (v, w) in recv.into_iter().chain(args.iter().copied()).zip(&mut given) {
+                *w = self.word_of(s.now(v)?, words, bail)?;
+                fields.push(Iv::Word(*w, words));
+            }
+            (makes.guard)(&mut self.fb, given, bail);
+            return Some(self.record((makes.of)(), fields));
+        }
+        if (own || f.releases) && !self.takes() {
+            return None;
+        }
+        if f.releases {
+            return self.releasing_call(body, s, (at, next, dst), f, recv, args);
+        }
+        let (mut texts, mut objects, mut lent) = (Vec::new(), Vec::new(), Lent::default());
         for (k, v) in recv.into_iter().chain(args.iter().copied()).enumerate() {
             match s.now(v)? {
-                Iv::Rec(r) if self.unmade_text(v) => {
-                    let mut lent = Vec::new();
-                    self.lend(s, r, words, bail, &mut lent)?;
+                v @ Iv::Rec(r) if self.unmade_text(v) => {
+                    let mut lent = Lent::default();
+                    self.lend(s, v, words, bail, &mut lent)?;
                     texts.push((k, r, lent));
+                }
+                v if v.unmade() => {
+                    self.lend(s, v, words, bail, &mut lent)?;
+                    objects.push((k, v));
                 }
                 v => given[k] = self.word_of(v, words, bail)?,
             }
         }
-        if !s.writes.is_empty() {
+        if !objects.is_empty() && !(body.resumes() && self.takes()) {
+            return None;
+        }
+        let mut way = Some(bail);
+        for &(k, v) in &objects {
+            given[k] = self.exist(s, v, words, &lent, &mut way)?;
+        }
+        if !objects.is_empty() || !s.writes.is_empty() {
             bail = self.flush(body, s, at)?;
         }
         // Texts that only the call needs.
@@ -489,13 +1015,10 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             let w = emit(&mut self.fb, std::ptr::from_ref(host).cast(), &mut self.pins, given, miss)?;
             Some((w, miss))
         });
-        let number = f.gives == WordGives::Number;
-        let as_given = |t: &mut Self, w: V| if number { t.fb.convert(ConvOp::Bitcast, Type::F64, w) } else { w };
-        let result = |w: V| if number { Iv::Num(w) } else { Iv::Word(w, words) };
         let got = fast.map(|(w, miss)| {
             let got = self.fb.create_block();
-            let out = self.fb.append_block_param(got, if number { Type::F64 } else { Type::I64 });
-            let w = as_given(self, w);
+            let out = self.fb.append_block_param(got, if f.gives == WordGives::Number { Type::F64 } else { Type::I64 });
+            let w = self.as_given(f, w);
             self.fb.jump(got, &[w]);
             self.fb.switch_to_block(miss);
             self.fb.mark_cold();
@@ -507,7 +1030,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             self.fb.switch_to_block(got);
             s.reads.clear();
             s.fresh = true;
-            return Some(result(out));
+            return self.word_given(s, f, out);
         }
         let h = self.helper(f.call as usize, &[PTR, Type::I64, Type::I64, Type::I64], Some(Type::I64));
         let mut w = self.fb.call_fn_with(h, &[self.lang, given[0], given[1], given[2]], f.call_effects())[0];
@@ -522,7 +1045,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             self.fb.switch_to_block(on);
         }
         self.guard_or(done, bail);
-        w = as_given(self, w);
+        w = self.as_given(f, w);
         if let Some((got, out)) = got {
             self.fb.jump(got, &[w]);
             self.fb.switch_to_block(got);
@@ -532,7 +1055,56 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             s.reads.clear();
             s.fresh = true;
         }
-        Some(result(w))
+        self.word_given(s, f, w)
+    }
+
+    /// The word `w` that `f` gave as the ways to its result pass it on.
+    fn as_given(&mut self, f: WordFn, w: V) -> V {
+        if f.gives == WordGives::Number { self.fb.convert(ConvOp::Bitcast, Type::F64, w) } else { w }
+    }
+
+    /// The value of `w` ([`Tr::as_given`]).
+    fn word_given(&mut self, s: &mut State, f: WordFn, w: V) -> Option<Iv> {
+        let words = Self::words()?;
+        Some(match f.gives {
+            WordGives::Number => Iv::Num(w),
+            WordGives::Truth => {
+                let (w, one) = (self.fb.convert(ConvOp::Wrap, Type::I32, w), self.i32c(1));
+                Iv::Bool(self.fb.binary(BinaryOp::Band, w, one))
+            }
+            WordGives::Kept => Iv::Word(w, words),
+            WordGives::Own => {
+                s.owed.push((w, words));
+                s.fresh = true;
+                Iv::Word(w, words)
+            }
+        })
+    }
+
+    /// [`Tr::word_call`] of a native that may release what something kept until then.
+    fn releasing_call(
+        &mut self, body: &Body<'_, L>, s: &mut State, (at, next, dst): (usize, usize, Option<usize>), f: WordFn, recv: Option<Iv>, args: &[Iv],
+    ) -> Option<Iv> {
+        let words = Self::words()?;
+        let mut live = self.live_at(body, next);
+        if let Some(dst) = dst {
+            live.remove(dst);
+        }
+        let operands: Vec<Iv> = recv.into_iter().chain(args.iter().copied()).collect();
+        let mut given = self.ready_for_any(body, s, live, &operands, true)?;
+        self.point(body, s, at)?;
+        let bail = self.bail(body, s);
+        body.bail.set(bail);
+        let hole = self.i64c(words.layout.hole as i64);
+        given.resize(3, hole);
+        let h = self.helper(f.call as usize, &[PTR, Type::I64, Type::I64, Type::I64], Some(Type::I64));
+        let w = self.fb.call_fn_with(h, &[self.lang, given[0], given[1], given[2]], f.call_effects())[0];
+        let done = self.fb.icmp(IntCC::Ne, w, hole);
+        self.guard_or(done, bail);
+        let w = self.as_given(f, w);
+        s.reads.clear();
+        s.fresh = true;
+        self.word_given(s, f, w)
     }
 
     /// The call at `at` of `body` of the element walk `op` over `recv` with the function `e`, which has
@@ -540,7 +1112,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn element_walk(&mut self, body: &Body<'_, L>, s: &mut State, at: usize, op: EachOp, e: Entry<'_, L>, recv: Iv, first: Option<Iv>, budget: &mut usize) -> Option<Iv> {
         let (es, len) = (L::JIT_ELEM.filter(|e| e.words.layout.word_size == 8)?, L::JIT_EACH?);
-        if op.lists() && (body.own.is_none() || es.tags.count_ones() != 1) {
+        if op.lists() && (!body.itself() || es.tags.count_ones() != 1 || body.whole && !self.takes()) {
             return None;
         }
         let depth = body.depth + 1;
@@ -604,6 +1176,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             upvals: None,
             only: e.captured,
             made: e.made,
+            func: Some(e.func),
             words: e.words,
             bail: Cell::new(bail),
             depth,
@@ -647,7 +1220,17 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             let k = self.fb.binary(BinaryOp::Fadd, k, one);
             self.fb.jump(head, &[k, n]);
             self.fb.switch_to_block(done);
-            return Some(Iv::List(res));
+            if !body.whole {
+                return Some(Iv::List(res));
+            }
+            let handle = self.make_list(res)?;
+            let tag = es.tags.trailing_zeros();
+            let top = self.i64c(*es.words.layout.by_tag.get(tag as usize)? as i64);
+            let w = self.fb.binary(BinaryOp::Bor, handle, top);
+            self.fb.learn(w, tag.into());
+            s.owed.push((w, es.words));
+            s.fresh = true;
+            return Some(Iv::Word(w, es.words));
         }
         if so_far.is_some() {
             let v = self.value_num(v, bail)?;

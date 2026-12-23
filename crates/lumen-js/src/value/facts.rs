@@ -145,14 +145,27 @@ pub(crate) fn lookup(o: &Gc, name: &str, given: &Given<JsLang>) -> Option<Steady
             None => break given.steady(Known::Word(PackedValue::bits_of(&Value::Undefined))),
         }
     };
-    for o in &lacking {
-        let proto = proto_of(&*o.try_borrow().ok()?);
-        let place = Fact::NO_PLACE;
-        if o.ended(place) >= TRIES_PLACE || !rely(o, given, (LACKS, place), name, 0) || !rely(o, given, (PROTO, place), "", proto) {
-            return None;
-        }
-    }
-    Some(found)
+    lacking.iter().all(|o| lacks(o, name, given)).then_some(found)
+}
+
+/// Take for given that `o` has no property `name` of its own and keeps its prototype.
+fn lacks(o: &Gc, name: &str, given: &Given<JsLang>) -> bool {
+    let Some(proto) = o.try_borrow().ok().map(|o| proto_of(&o)) else { return false };
+    let place = Fact::NO_PLACE;
+    o.ended(place) < TRIES_PLACE && rely(o, given, (LACKS, place), name, 0) && rely(o, given, (PROTO, place), "", proto)
+}
+
+/// The value of `prototype` of the function `class` when that alone tells its instances: its prototype is
+/// `functions`, whose method of the name `asks` cannot change, and it has none of its own.
+pub(crate) fn class(class: &Gc, functions: &Gc, asks: &str, given: &Given<JsLang>) -> Option<Steady> {
+    let slot = {
+        let b = class.try_borrow().ok().filter(|b| matches!(b.call, Callable::User(_)) && b.tells(asks))?;
+        let usual = b.proto.as_ref().is_some_and(|p| Gc::ptr_eq(p, functions)) && b.props.slot_of(asks).is_none();
+        b.props.slot_of("prototype").filter(|_| usual)?
+    };
+    let proto = property(class, "prototype", slot, false, given)?;
+    let object = matches!(proto.what, Known::Word(w) if matches!(value_of(w), Value::Obj(_)));
+    (object && lacks(class, asks, given)).then_some(proto)
 }
 
 /// The value of the variable that `cell` is for, when nothing wrote over a value it had.

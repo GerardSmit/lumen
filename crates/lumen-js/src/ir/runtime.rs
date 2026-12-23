@@ -265,6 +265,7 @@ pub(crate) fn jit(insn: &lumen_vm::bytecode::Insn) -> lumen_vm::bytecode::jit::E
             return ExtJit::Own { dst: a, on: insn.b() as u8, store, site: insn.aux >> 16, leaf: own_site_leaf };
         }
         code::GET_PARENT => return ExtJit::Leaf { writes: Some((a, 1)), leaf: parent_leaf },
+        code::BINARY => return ExtJit::Leaf { writes: Some((a, 1)), leaf: binary_leaf },
         code::NEW_LIST => return ExtJit::Leaf { writes: Some((a, 1)), leaf: list_leaf },
         code::FORMAT => return ExtJit::Leaf { writes: Some((a, 1)), leaf: format_leaf },
         code::APPEND => return ExtJit::Leaf { writes: None, leaf: append_leaf },
@@ -443,23 +444,59 @@ unsafe extern "C" fn all_keys_leaf(lang: *mut u8, proto: *const u8, pc: u32, reg
     0
 }
 
+/// Whether the instruction is `instanceof`.
+#[cfg(feature = "jit")]
+pub(crate) fn is_instance_of(insn: &lumen_vm::bytecode::Insn) -> bool {
+    insn.opcode() == code::BINARY && insn.aux != 0
+}
+
 /// `Lang::jit_ext_words`
 #[cfg(feature = "jit")]
 pub(crate) fn jit_words(insn: &lumen_vm::bytecode::Insn) -> Option<lumen_vm::bytecode::jit::ExtWords> {
     use lumen_vm::bytecode::jit::{ExtWords, WordFn, WordGives};
-    use crate::bytecode::shared::emit::layout::{has_key_word, KEY_MEMO};
+    use crate::bytecode::shared::emit::layout::{has_key_word, instance_word, KEY_MEMO};
     const CONTAINS: WordFn = WordFn {
         call: contains_word,
         inline: Some(has_key_word),
         args: 1,
         least: 1,
-        gives: WordGives::Kept,
+        gives: WordGives::Truth,
         writes: &[],
         caches: KEY_MEMO,
         releases: false,
+        makes: None,
     };
-    let has = insn.opcode() == code::NATIVE && insn.aux == Native::HasAttribute as u32 && insn.c() == 2;
-    has.then_some(ExtWords { call: CONTAINS, first: insn.b() as u8, dst: insn.a() as u8 })
+    const INSTANCE_OF: WordFn = WordFn { call: instance_of_word, inline: Some(instance_word), caches: &[], ..CONTAINS };
+    let [a, b, c] = [insn.a(), insn.b(), insn.c()].map(|r| r as u8);
+    let (call, on, with) = match insn.opcode() {
+        code::NATIVE if insn.aux == Native::HasAttribute as u32 && c == 2 => (CONTAINS, b, b + 1),
+        code::BINARY if is_instance_of(insn) => (INSTANCE_OF, b, c),
+        code::BINARY => (CONTAINS, c, b),
+        _ => return None,
+    };
+    Some(ExtWords { call, from: [on, with, 0], dst: a })
+}
+
+/// `instanceof` as a `WordFn`, where no code runs for it and nothing is thrown.
+#[cfg(feature = "jit")]
+unsafe extern "C" fn instance_of_word(lang: *mut u8, v: u64, class: u64, _: u64) -> u64 {
+    use crate::builtins::collections::{borrowed, kept_word};
+    let i = &(*(lang as *const JsLang)).0;
+    kept_word(i.plain_instance(&borrowed(v), &borrowed(class)).map(Value::Bool))
+}
+
+/// [`code::BINARY`] as an `ExtLeaf`, where no code runs for it and nothing is thrown.
+#[cfg(feature = "jit")]
+unsafe extern "C" fn binary_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
+    let i = &(*(lang as *const JsLang)).0;
+    let p = &*(proto as *const lumen_vm::bytecode::Proto<JsLang>);
+    let (a, b, c) = operands(proto, pc);
+    let regs = regs as *mut Value;
+    let (x, y) = (&*regs.add(b), &*regs.add(c));
+    let is = if p.code[pc as usize + 1] == 0 { contains(i, y, x) } else { i.plain_instance(x, y) };
+    let Some(is) = is else { return 1 };
+    *regs.add(a) = Value::Bool(is);
+    0
 }
 
 /// [`Native::HasAttribute`] of an ordinary object as a `WordFn`.

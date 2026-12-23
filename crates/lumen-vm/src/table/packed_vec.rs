@@ -423,6 +423,23 @@ impl<E: DenseSlot> PackedVec<E> {
         }
     }
 
+    /// Have `p` for element `n`, which is a hole or past the end, with holes of `hole` in front of it then.
+    pub fn place(&mut self, n: usize, p: E, hole: impl FnMut() -> E) {
+        let len = self.len as usize;
+        if n >= len {
+            self.reserve(n + 1 - len);
+            self.resize_with(n, hole);
+            return self.push(p);
+        }
+        self.note(&p);
+        // SAFETY: a live slot, and a hole owns nothing.
+        unsafe {
+            let at = self.ptr.add(n);
+            debug_assert!((*at).is_hole());
+            at.write(p);
+        }
+    }
+
     pub fn extend(&mut self, items: impl Iterator<Item = E>) {
         self.reserve(items.size_hint().0);
         for p in items {

@@ -7128,6 +7128,34 @@ impl Interp {
         Ok(Value::Bool(res))
     }
 
+    /// `l instanceof r` where no code runs for it and nothing is thrown: `r` is a function that inherits
+    /// the immutable default handler directly from the canonical Function.prototype and has an object as
+    /// its own `prototype`, and there is no proxy.
+    pub(crate) fn plain_instance(&self, l: &Value, r: &Value) -> Option<bool> {
+        let Value::Obj(class) = r else { return None };
+        if !self.proxies.is_empty() || !self.ordinary_get_ptr(Gc::as_ptr(class) as usize) {
+            return None;
+        }
+        let key = crate::builtins::well_known_key(self, "hasInstance")?;
+        let class = class.try_borrow().ok()?;
+        let usual = matches!(class.call, Callable::User(_) | Callable::Native(_))
+            && class.proto.as_ref().is_some_and(|p| Gc::ptr_eq(p, &self.function_proto))
+            && !class.props.contains(&key);
+        let proto = class.props.get("prototype").filter(|p| usual && !p.accessor())?.value();
+        let (Value::Obj(proto), Value::Obj(o)) = (&proto, l) else { return matches!(proto, Value::Obj(_)).then_some(false) };
+        let mut at = Gc::as_ptr(o);
+        loop {
+            // SAFETY: `at` is `o` or a prototype held by the object before it, and nothing here
+            // changes one.
+            let above = unsafe { &*at }.try_borrow().ok()?.proto.as_ref().map(Gc::as_ptr);
+            match above {
+                Some(p) if p == Gc::as_ptr(proto) => return Some(true),
+                Some(p) => at = p,
+                None => return Some(false),
+            }
+        }
+    }
+
     fn instanceof(&mut self, l: &Value, r: &Value) -> Result<Value, Abrupt> {
         if !matches!(r, Value::Obj(_)) {
             return Err(self.throw(
@@ -7135,25 +7163,11 @@ impl Interp {
                 "right-hand side of instanceof is not an object",
             ));
         }
+        if let Some(is) = self.plain_instance(l, r) {
+            return Ok(Value::Bool(is));
+        }
         // Defer to a `@@hasInstance` method if the RHS has one.
         if let Some(key) = crate::builtins::well_known_key(self, "hasInstance") {
-            // Ordinary functions inherit the immutable default handler directly from the
-            // canonical Function.prototype. Prove that shape without performing a generic
-            // prototype-chain property read: an own override or altered function prototype
-            // falls through, as do proxies and other side-table exotics.
-            let inherits_default = match r {
-                Value::Obj(o) if self.ordinary_get_ptr(Gc::as_ptr(o) as usize) => {
-                    let b = o.borrow();
-                    b.proto
-                        .as_ref()
-                        .is_some_and(|p| Gc::ptr_eq(p, &self.function_proto))
-                        && !b.props.contains(&key)
-                }
-                _ => false,
-            };
-            if inherits_default {
-                return Ok(Value::Bool(self.ordinary_has_instance(r, l)?));
-            }
             let handler = self.get_member(r, &key)?;
             if handler.is_callable() {
                 // The overwhelmingly common handler is the immutable intrinsic inherited from

@@ -275,7 +275,7 @@ impl EntriesAt {
             let [entries, first, gaps, number, position] = all.map(|x| x as i32);
             let (ptr, len) = lumen_vm::bytecode::jit::vec_layout();
             Some(EntriesAt {
-                kind: std::mem::offset_of!(CollectionData, kind) as i32,
+                kind: CollectionData::KIND_OFFSET,
                 set: CollectionKind::Set as u8,
                 entries: (entries + ptr, entries + len),
                 first,
@@ -308,6 +308,10 @@ impl<T, A: Iterator<Item = T>, B: Iterator<Item = T>> Iterator for Iter<A, B> {
 }
 
 impl CollectionData {
+    /// Where the byte is that tells what it is.
+    #[cfg(feature = "jit")]
+    pub(crate) const KIND_OFFSET: i32 = std::mem::offset_of!(CollectionData, kind) as i32;
+
     pub(crate) fn new(kind: CollectionKind) -> Self {
         let store = match kind {
             CollectionKind::Set | CollectionKind::WeakSet => Store::Keys(Table::default()),

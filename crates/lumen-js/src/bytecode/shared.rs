@@ -285,8 +285,7 @@ fn derived_result(i: &mut Interp, v: Value) -> Result<Value, Abrupt> {
 
 /// The function object of closure `c`, which Lumen IR wrote, over the environment of the running
 /// frame: an ordinary function of the interpreter whose calls run `c`.
-pub(crate) fn function_object(i: &mut Interp, c: Closure<JsLang>) -> Value {
-    let env = i.vm_shared.env();
+pub(crate) fn function_object(i: &mut Interp, c: Closure<JsLang>, env: Env) -> Value {
     let Some(ir) = c.proto.data.ir.as_ref() else { unreachable!("a closure of code that Lumen IR wrote") };
     let func = ir.func.clone();
     let name = c.proto.name.clone();

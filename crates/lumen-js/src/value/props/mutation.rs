@@ -166,33 +166,26 @@ impl Props {
             Err(prop) => prop,
         };
         let index = canonical_index(key);
-        if let Some(n) = index.filter(|_| self.elem_mode.get() && !self.has_far.get()) {
-            self.unpack_for_sparse_fill(n);
-        }
         self.note_entry(&prop);
         let mut prop = prop;
-        if let (Some(n), Some(packed)) = (index, self.elems.packed_ref()) {
-            let n = n as usize;
-            let near = n < packed.len() || (!self.has_far.get() && n <= packed.len() + 256);
+        if let Some(n) = index.filter(|_| self.elems.packed_is_some() || self.elem_mode.get() && self.elementless()) {
+            let len = self.elems.packed_ref().map_or(0, <[_]>::len);
             match prop.into_elem() {
-                Ok(w) if near => {
+                Ok(w) if (n as usize) < len => {
                     self.note_structural();
-                    let packed = self.elems.packed_mut().unwrap();
-                    if n < packed.len() {
-                        packed[n] = w;
-                    } else {
-                        packed.resize_with(n, || PackedValue::pack(Value::Empty));
-                        packed.push(w);
-                    }
+                    self.elems.packed_mut().expect("it has elements")[n as usize] = w;
                     return;
                 }
-                Ok(w) => {
-                    prop = Property::from_elem(w);
-                    self.has_far.set(true);
-                }
+                Ok(w) => match self.place_packed(n, w) {
+                    Ok(()) => return,
+                    Err(w) => {
+                        prop = Property::from_elem(w);
+                        self.has_far.set(true);
+                    }
+                },
                 Err(p) => {
                     prop = p;
-                    if near {
+                    if (n as usize) < len || (!self.has_far.get() && n as usize <= len + 256) {
                         self.unpack_elements();
                     } else {
                         self.has_far.set(true);
@@ -437,10 +430,13 @@ impl Props {
         }
         self.elems.clear_elems();
         self.elems.mirror_reset();
+        self.has_far.set(false);
         for slot in 0..self.named_len() {
             let key = self.shape_rc.as_ref().expect("named keys").key_at(slot);
-            if let Some(n) = canonical_index(key) {
-                self.note_index_inserted(slot, n);
+            match canonical_index(key) {
+                Some(_) if self.elems.packed_is_some() => self.has_far.set(true),
+                Some(n) => self.note_index_inserted(slot, n),
+                None => {}
             }
         }
         for (slot, n) in kept_indices {

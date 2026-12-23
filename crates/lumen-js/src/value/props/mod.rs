@@ -101,8 +101,8 @@ pub struct Props {
     /// `get_mut` / `entry_at_mut` on an index key) invalidates the mirror instead of tracking it.
     /// Some canonical-index key lives ONLY as a named (shape) key (inserted too far past the
     /// dense frontier — see `note_inserted`): `elems` coverage is no longer proof of element
-    /// absence, so the dense append/pop fast paths stand down. One-way (sparse arrays are rare
-    /// and stay sparse).
+    /// absence, so the dense append/pop fast paths stand down. Only a truncation that leaves no
+    /// such key ends it (sparse arrays are rare and stay sparse).
     pub(in crate::value) has_far: std::cell::Cell<bool>,
     /// This `Props` belongs to an `Exotic::Array` object: canonical-index key inserts skip the
     /// shape transition and land in the element region. Array shapes encode the *named*-key

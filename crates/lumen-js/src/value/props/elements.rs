@@ -248,7 +248,7 @@ impl Props {
         Ok(())
     }
 
-    /// Insert an absent canonical index directly into the classic dense map, including a bounded
+    /// Insert an absent canonical index directly into the dense storage, including a bounded
     /// run of holes. The caller has already proved ordinary Array prototype semantics. This is
     /// the numeric-key counterpart of `insert`: it avoids parsing/comparing a decimal key we
     /// already know.
@@ -260,8 +260,11 @@ impl Props {
         if self.has_far.get() || !self.elem_mode.get() {
             return Err(prop);
         }
-        if self.elems.packed_is_some() && !self.unpack_for_sparse_fill(n) {
-            return Err(prop);
+        if self.elems.packed_is_some() || self.elementless() {
+            if self.elems.packed_ref().and_then(|p| p.get(n as usize)).is_some_and(|w| !w.is_hole()) {
+                return Err(prop);
+            }
+            return self.place_packed(n, prop.into_elem()?).map_err(Property::from_elem);
         }
         let n = n as usize;
         let old_len = self.elems.len();

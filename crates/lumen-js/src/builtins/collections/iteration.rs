@@ -100,6 +100,12 @@ pub(crate) struct LoopAt {
 pub(crate) const SEQUENCE: i64 = 2;
 
 impl LoopAt {
+    /// The start of a loop over an iterator of this kind, as in [`Cursor`].
+    #[cfg(feature = "jit")]
+    pub(crate) fn first(kind: u8) -> LoopAt {
+        LoopAt { at: 0, kind }
+    }
+
     /// The start of a loop over a pristine collection.
     pub(crate) fn start(kind: CollectionKind) -> LoopAt {
         LoopAt { at: 0, kind: if kind == CollectionKind::Set { 0 } else { 2 } }

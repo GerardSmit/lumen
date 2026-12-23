@@ -125,16 +125,30 @@ impl Props {
         self.elems.install_packed(PackedVec::default());
     }
 
-    /// A fresh array's empty packed storage gives way to the classic slot map when its first
-    /// element lands past index 0 (a descending fill), as an elementless array's does: holes
-    /// there are mirror pads, not packed `Empty` slots every fill then has to go generic for.
-    /// Returns whether it did.
-    pub(super) fn unpack_for_sparse_fill(&mut self, n: u32) -> bool {
-        if n == 0 || !self.elems.packed_ref().is_some_and(|p| p.is_empty()) || !self.elementless() {
-            return false;
+    /// Give an array's packed storage the element `n`, which it does not have, with holes in front of it
+    /// where it is past the end. Gives `word` back when there is no such storage, or it is too far out: more
+    /// than a few past the end, and not within the length the array was given.
+    pub(super) fn place_packed(&mut self, n: u32, word: crate::value::PackedValue) -> Result<(), crate::value::PackedValue> {
+        const MOST_HOLES: usize = 256;
+        const MOST_WITHIN: usize = 1 << 20;
+        let n = n as usize;
+        if self.has_far.get() || !self.elem_mode.get() {
+            return Err(word);
         }
-        self.elems.drop_packed();
-        true
+        if !self.elems.packed_is_some() && self.elementless() {
+            self.install_empty_packed();
+        }
+        let Some(len) = self.elems.packed_ref().map(<[_]>::len) else { return Err(word) };
+        if n > len + MOST_HOLES {
+            let length = self.length_property().and_then(|p| p.num_value()).unwrap_or(0.0);
+            if n as f64 >= length || n - len > MOST_WITHIN {
+                return Err(word);
+            }
+        }
+        self.note_structural();
+        let packed = self.elems.packed_mut().expect("looked at above");
+        packed.place(n, word, || crate::value::PackedValue::pack(crate::value::Value::Empty));
+        Ok(())
     }
 }
 

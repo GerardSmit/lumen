@@ -162,6 +162,7 @@ fn array_named_insert_displaces_the_element_at_its_slot() {
     for n in 0..3 {
         p.insert(n.to_string(), num(n as f64));
     }
+    p.unpack_elements();
     assert_eq!(p.shape(), shape, "elements never transition an array shape");
     assert_eq!(p.slot_of("length"), Some(0));
     p.insert("tag", num(9.0));
@@ -248,6 +249,71 @@ fn truncation_removes_named_and_element_indices_in_one_pass() {
     assert!(p.get("3").is_none());
     p.insert("3", num(3.0));
     assert_eq!(keys(&p), ["0", "1", "3", "length", "name"]);
+}
+
+#[test]
+fn an_array_filled_in_any_order_keeps_one_word_per_element() {
+    for order in [vec![4, 3, 2, 1, 0], vec![0, 2, 4, 1, 3], vec![200, 7, 0]] {
+        let mut p = Props::new();
+        p.mark_array();
+        p.insert("length", num(0.0));
+        let shape = p.shape();
+        for &n in &order {
+            assert!(p.get(&n.to_string()).is_none());
+            p.insert(n.to_string(), num(n as f64));
+        }
+        assert_eq!(p.shape(), shape);
+        assert!(p.elems.packed_is_some());
+        let mut sorted = order.clone();
+        sorted.sort_unstable();
+        let mut want: Vec<String> = sorted.iter().map(ToString::to_string).collect();
+        want.push("length".into());
+        assert_eq!(keys(&p), want);
+        for n in order {
+            assert_eq!(p.slot_of(&n.to_string()), None);
+            assert_eq!(value_of(&p, &n.to_string()), n as f64);
+        }
+    }
+}
+
+#[test]
+fn an_element_far_out_is_placed_when_the_length_says_that_it_comes() {
+    let fill = |length: f64, first: u32| {
+        let mut p = Props::new();
+        p.mark_array();
+        p.insert("length", num(length));
+        p.insert(first.to_string(), num(1.0));
+        assert_eq!(value_of(&p, &first.to_string()), 1.0);
+        assert!(p.get("5").is_none());
+        p.insert("5", num(2.0));
+        assert_eq!(value_of(&p, "5"), 2.0);
+        assert_eq!(value_of(&p, &first.to_string()), 1.0);
+        p.elems.packed_ref().map(<[_]>::len)
+    };
+    assert_eq!(fill(1000.0, 999), Some(1000));
+    assert_ne!(fill(0.0, 999), Some(1000));
+    assert_ne!(fill(4e9, 3_000_000_000), Some(3_000_000_001));
+}
+
+#[test]
+fn a_truncation_keeps_index_names_below_it() {
+    let mut p = Props::new();
+    p.mark_array();
+    p.insert("length", num(0.0));
+    p.insert("0", num(0.0));
+    p.insert("500", num(5.0));
+    p.insert("3", num(3.0));
+    p.insert("900", num(9.0));
+    p.remove_indices_from(600);
+    assert_eq!(value_of(&p, "3"), 3.0);
+    assert_eq!(value_of(&p, "500"), 5.0);
+    assert!(p.get("900").is_none());
+    p.remove_indices_from(4);
+    assert_eq!(value_of(&p, "3"), 3.0);
+    assert!(p.get("500").is_none());
+    p.unpack_elements();
+    assert_eq!(value_of(&p, "0"), 0.0);
+    assert_eq!(value_of(&p, "3"), 3.0);
 }
 
 #[test]

@@ -6,7 +6,7 @@
 //! before it stored anything. The last compile of a function whose guards keep failing has the
 //! generic code of the same instructions for that instead.
 use super::*;
-use super::made::ROOM_CLASS;
+use super::made::{Lent, ROOM_CLASS};
 use super::resume::Point;
 use crate::bytecode::jit::profile::note_new_way;
 use crate::bytecode::jit::{
@@ -60,8 +60,8 @@ pub(super) struct MadeFn {
     pub(super) child: usize,
     /// That function, as the unit has it.
     pub(super) f: *const u8,
-    /// `Body::depth` and `Body::words` of the body that makes it.
-    pub(super) level: usize,
+    /// `Body::func` and `Body::words` of the body that makes it.
+    pub(super) maker: Option<Iv>,
     pub(super) words: Option<Bound>,
     pub(super) upvals: Vec<Iv>,
     /// The instruction of the stretch it is made under.
@@ -154,6 +154,8 @@ pub(in crate::bytecode::jit::translate) struct Stretching {
     pub(super) giving: bool,
     /// An instruction could not take one as it does not.
     pub(super) wants: bool,
+    /// How many of `State::owed`, the first, the loops around the instruction evaluated keep.
+    pub(super) floor: usize,
 }
 
 /// See [`Stretching::kept`].
@@ -198,6 +200,7 @@ impl Stretching {
             turning: 0,
             giving: false,
             wants: false,
+            floor: 0,
         }
     }
 
@@ -270,6 +273,13 @@ impl Stretching {
         Iv::Rec(self.records.len() - 1)
     }
 
+    /// What a loop over `v` goes over, and from where, when `v` is an iterator that was not made.
+    pub(super) fn unmade_loop(&self, v: Iv) -> Option<(Iv, f64)> {
+        let Iv::Rec(r) = v else { return None };
+        let of = &self.records[r];
+        Some((*of.fields.first()?, of.of.loops()?))
+    }
+
     /// How much there is of what evaluation adds to, for [`Stretching::back_to`].
     pub(super) fn kept(&self) -> Kept {
         Kept {
@@ -300,6 +310,16 @@ impl Stretching {
     /// The instruction at `pc` does not evaluate.
     pub(super) fn fail(&mut self, pc: usize) {
         self.stuck.get_or_insert((pc, false));
+    }
+
+    /// The instruction that the unmade `v` is made under.
+    fn made_at(&self, v: Iv) -> usize {
+        match v {
+            Iv::Rec(r) => self.records[r].pc,
+            Iv::Cell(c) => self.cells[c],
+            Iv::Fn(f) => self.fns[f].pc,
+            _ => self.step,
+        }
     }
 
     /// The ways into the instruction at `pc` do not meet.
@@ -498,7 +518,7 @@ unsafe fn another<L: Lang>(frame: *mut crate::bytecode::jit::Frame<L>, site: &Ot
 }
 
 /// What a register gets at the end of a stretch.
-enum Out {
+pub(super) enum Out {
     Num(V),
     Int(V),
     Bool(V),
@@ -602,6 +622,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             upvals: None,
             only: self.only,
             made: None,
+            func: None,
             words,
             bail: Cell::new(generic),
             depth: 0,
@@ -935,7 +956,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// Whether the ways `edges` meet at `at`, in a stretch with every register read later in one
     /// form (its other registers are forgotten): `Some(true)` with different effects, else with the
     /// same ones pending and one place to go back to.
-    pub(super) fn merges(&mut self, body: &Body<'_, L>, edges: &mut [(Block, State)], at: usize) -> Option<bool> {
+    pub(super) fn merges(&mut self, body: &Body<'_, L>, edges: &mut [(Block, State)], at: Option<usize>) -> Option<bool> {
         let one = &edges[0].1;
         let handled = edges[1..].iter().all(|(_, s)| s.handlers == one.handlers && s.popped == one.popped);
         let same = edges[1..].iter().all(|(_, s)| {
@@ -949,15 +970,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             return None;
         }
         let n = one.env.len();
-        if !self.stretch.on || (body.own.is_none() && n == 1) {
-            return Some(apart);
-        }
-        let live = self.live_at(body, at);
-        for r in 0..n {
-            if !live.contains(r) {
-                edges.iter_mut().for_each(|(_, s)| s.env[r] = Slot::Unknown);
-            }
-        }
+        let Some(live) = self.forget_dead(body, edges, at) else { return Some(apart) };
         for r in (0..n).filter(|&r| body.own.is_some() && live.contains(r)) {
             let unmade = |s: &State| matches!(s.env[r], Slot::Val(v) if v.unmade());
             let one_value = match edges[0].1.env[r] {
@@ -973,10 +986,22 @@ impl<L: Lang> Tr<'_, '_, L> {
         Some(apart)
     }
 
+    /// Forget what the registers hold that nothing reads from the instruction at `at` of `body` on, where
+    /// the ways `edges` of a stretch meet. The others.
+    pub(super) fn forget_dead(&mut self, body: &Body<'_, L>, edges: &mut [(Block, State)], at: Option<usize>) -> Option<analyze::RegSet> {
+        let live = self.live_at(body, at.filter(|_| self.stretch.on)?);
+        for (_, s) in edges {
+            for (_, slot) in s.env.iter_mut().enumerate().filter(|&(r, _)| !live.contains(r)) {
+                *slot = Slot::Unknown;
+            }
+        }
+        Some(live)
+    }
+
     /// The ways `edges` leave the stretch for the instruction at `t`.
     pub(super) fn leave(&mut self, body: &Body<'_, L>, t: usize, mut edges: Vec<(Block, State)>) {
-        if !self.stretch.stuck() && edges.len() > 1 && self.merges(body, &mut edges, t).is_some() {
-            if let Some(s) = self.merge(body, edges, t) {
+        if !self.stretch.stuck() && edges.len() > 1 && self.merges(body, &mut edges, Some(t)).is_some() {
+            if let Some(s) = self.merge(body, edges, Some(t)) {
                 self.settle(body, t, s);
             }
             return;
@@ -1018,9 +1043,10 @@ impl<L: Lang> Tr<'_, '_, L> {
         let live = self.an.live_in[to];
         let mut outs: Vec<(usize, Out)> = Vec::new();
         let mut lists: Vec<(usize, V)> = Vec::new();
-        // The registers that keep an object not made yet, which one, and the words it is made of.
-        let mut recs: Vec<(usize, usize)> = Vec::new();
-        let mut lent = Vec::new();
+        // The registers that keep something not made yet, and the words that is made of.
+        let mut unmade: Vec<(usize, Iv)> = Vec::new();
+        let mut lent = Lent::default();
+        let mut after = s.clone();
         let lost = |r: usize, what: &str| {
             crate::bytecode::jit::log_with(|| format!("register {r} is {what} at {t}"));
         };
@@ -1038,23 +1064,29 @@ impl<L: Lang> Tr<'_, '_, L> {
                 Slot::Val(v) => s.now(v),
                 Slot::Unknown => None,
             };
-            if let Some(Iv::Rec(x)) = v.filter(|_| self.an.kind_in(to, r) == Kind::Boxed) {
-                if Self::words().and_then(|words| self.lend(s, x, words, bail, &mut lent)).is_none() {
+            if let Some(v) = v.filter(|v| v.unmade() && self.an.kind_in(to, r) == Kind::Boxed) {
+                if Self::words().and_then(|words| self.lend(s, v, words, bail, &mut lent)).is_none() {
                     lost(r, "an object that is not made here");
-                    self.stretch.fail(self.stretch.records[x].pc);
+                    self.stretch.fail(self.stretch.made_at(v));
                     return None;
                 }
-                recs.push((r, x));
+                unmade.push((r, v));
                 continue;
             }
             let Some(v) = v else {
                 lost(r, "unknown");
                 return None;
             };
-            let Some(out) = self.value_out(v, self.an.kind_in(to, r), bail) else {
+            let Some(mut out) = self.value_out(v, self.an.kind_in(to, r), bail) else {
                 lost(r, "of no form to keep");
                 return None;
             };
+            // The register gets the reference that is there.
+            if let (Out::Slot { held, .. }, Some(w)) = (&mut out, v.word()) {
+                if after.give(w) {
+                    *held = None;
+                }
+            }
             outs.push((r, out));
         }
         let handlers = !s.handlers.is_empty() || s.popped != 0;
@@ -1065,22 +1097,15 @@ impl<L: Lang> Tr<'_, '_, L> {
             let room = self.fb.icmp(IntCC::Ule, depth, most);
             self.guard_or(room, bail);
         }
-        let mut after = s.clone();
-        for (n, &(r, x)) in recs.iter().enumerate() {
+        let mut way = Some(bail);
+        for (r, v) in unmade {
             let words = Self::words()?;
-            let known = match after.now(Iv::Rec(x)) {
-                Some(Iv::Word(w, _)) => Some(w),
-                _ => None,
-            };
-            let w = match known {
-                Some(w) => w,
-                // Only the first one may decline: nothing was made then.
-                None => self.make_kept(&mut after, x, words, &lent, (n == 0).then_some(bail))?,
-            };
+            let w = self.exist(&mut after, v, words, &lent, &mut way)?;
             let mask = self.i64c(words.layout.payload_mask as i64);
             let handle = self.fb.binary(BinaryOp::Band, w, mask);
-            let word = self.i64c(self.stretch.records[x].tag().into());
-            outs.push((r, Out::Slot { word, payload: Some(handle), held: known.map(|_| (None, handle)) }));
+            let word = self.i64c(self.unmade_tag(v)?.into());
+            let held = (!after.give(w)).then_some((None, handle));
+            outs.push((r, Out::Slot { word, payload: Some(handle), held }));
         }
         // No guard past here.
         self.commit(&s.writes)?;
@@ -1131,22 +1156,22 @@ impl<L: Lang> Tr<'_, '_, L> {
             self.fb.def_var(var, v);
         }
         if handlers {
-            for (k, &(a, catch)) in s.handlers.iter().enumerate() {
+            for (k, h) in s.handlers.iter().enumerate() {
                 let at = self.handlers_after(entered + k as u32);
-                self.enter_handler(at, a, catch);
+                self.enter_handler(at, h.reg, h.catch);
             }
             let depth = self.handlers_after(entered + s.handlers.len() as u32);
             self.fb.store(PTR_MEM, self.th, depth, self.lay.t_hlen);
         }
-        self.pay(s);
+        self.give_up(&after.owed);
         self.an.leader[to] = true;
         self.goto(t);
         Some(())
     }
 
-    /// Give up the references that the stretch took over on the way of the state `s`.
-    pub(super) fn pay(&mut self, s: &State) {
-        for &(w, words) in &s.owed {
+    /// Give up the references `owed` of the code's own.
+    pub(super) fn give_up(&mut self, owed: &[(V, PackFns)]) {
+        for &(w, words) in owed {
             if self.is_plain(&words.layout, w) {
                 continue;
             }
@@ -1168,7 +1193,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     }
 
     /// `v` as a register of kind `kind` holds it.
-    fn value_out(&mut self, v: Iv, kind: Kind, bail: Block) -> Option<Out> {
+    pub(super) fn value_out(&mut self, v: Iv, kind: Kind, bail: Block) -> Option<Out> {
         match kind {
             Kind::Num => return Some(Out::Num(self.value_num(v, bail)?)),
             Kind::Int => {
@@ -1224,16 +1249,8 @@ impl<L: Lang> Tr<'_, '_, L> {
                 let counted = self.in_mask(rc, tag);
                 return Some(Out::Slot { word, payload: Some(payload), held: Some((Some(counted), payload)) });
             }
-            Iv::Rec(r) => {
-                self.stretch.fail(self.stretch.records[r].pc);
-                return None;
-            }
-            Iv::Cell(c) => {
-                self.stretch.fail(self.stretch.cells[c]);
-                return None;
-            }
-            Iv::Fn(f) => {
-                self.stretch.fail(self.stretch.fns[f].pc);
+            Iv::Rec(_) | Iv::Cell(_) | Iv::Fn(_) => {
+                self.stretch.fail(self.stretch.made_at(v));
                 return None;
             }
             Iv::List(_) => return None,
@@ -1665,8 +1682,12 @@ impl<L: Lang> Tr<'_, '_, L> {
     fn holds_record(&self, s: &State, v: Iv, r: usize) -> bool {
         match s.now(v) {
             Some(Iv::Rec(x)) => x == r || self.stretch.records[x].fields.iter().any(|&v| self.holds_record(s, v, r)),
-            // What these hold may change, also to one that holds them.
-            Some(Iv::Cell(_) | Iv::Fn(_) | Iv::List(_)) | None => true,
+            Some(Iv::Fn(f)) => {
+                let of = &self.stretch.fns[f];
+                of.upvals.iter().chain(&of.maker).any(|&v| self.holds_record(s, v, r))
+            }
+            Some(Iv::List(_)) | None => true,
+            // A cell gets what it holds last.
             Some(_) => false,
         }
     }

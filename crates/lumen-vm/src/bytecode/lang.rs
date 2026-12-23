@@ -579,6 +579,17 @@ pub trait Lang: Sized + 'static {
         let _ = parent;
         self.new_closure(c)
     }
+    /// [`Lang::new_closure_in`] for the function `maker`, whether or not that runs now.
+    fn new_closure_by(&mut self, maker: &Self::Value, c: Closure<Self>) -> Self::Value {
+        match Self::callee(maker) {
+            Callee::Closure(parent) => {
+                let parent: *const Closure<Self> = parent;
+                // SAFETY: `maker` keeps it.
+                self.new_closure_in(unsafe { &*parent }, c)
+            }
+            _ => self.new_closure(c),
+        }
+    }
 
     // ---- calls --------------------------------------------------------------------------
 
@@ -1213,8 +1224,8 @@ pub trait Lang: Sized + 'static {
     }
     /// Add to `view` what the emitters need to know for the instruction `insn` at `pc` of `p`: one of
     /// the language, or a read or write of a global, of a field or of a captured cell. `object`: the
-    /// object of the field or the cell, if code will be compiled to know it. The word of the value that
-    /// code will be compiled to know the instruction reads.
+    /// object of the field or the cell, or the first argument of a [`Lang::jit_ext_words`], if code will be
+    /// compiled to know it. The word of the value that code will be compiled to know the instruction reads.
     #[cfg(feature = "jit")]
     fn jit_look(&mut self, view: &mut Self::JitView, p: &Proto<Self>, pc: usize, insn: &Insn, object: Option<u64>) -> Option<u64> {
         let _ = (view, p, pc, insn, object);

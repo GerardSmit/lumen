@@ -609,38 +609,83 @@ pub(super) unsafe extern "C" fn h_fast<L: Lang, const OP: u8>(f: *mut Frame<L>, 
     let p = proto(f);
     let i = insn_of(p, pc as usize, op);
     let regs = (*f).slots;
+    if op == Op::GetGlobal {
+        let cl: &Closure<L> = &*th.frames.last().unwrap_unchecked().closure;
+        let Some(v) = lang.get_global_fast_in(cl, &p.consts[i.k()], p.ic(i.ic())) else { return 1 };
+        step::put::<L>(regs.add(i.a()), v);
+        return 0;
+    }
+    !fast(lang, p, op, &i, regs) as u32
+}
+
+/// Whether the fast hook of the instruction `i` of `p` did it, one that needs no frame, with `regs` for
+/// its registers. Otherwise nothing changed.
+#[inline(always)]
+pub(super) unsafe fn fast<L: Lang>(lang: &mut L, p: &Proto<L>, op: Op, i: &Insn, regs: *mut L::Value) -> bool {
     let (a, b, c) = (i.a(), i.b(), i.c());
     let r = |x: usize| &*regs.add(x);
     let v = match op {
         Op::GetField => lang.get_field_fast(r(b), &p.consts[i.k()], p.ic(i.ic())),
         Op::GetIndex => lang.get_index_fast(r(b), r(c)),
-        Op::GetGlobal => {
-            let cl: &Closure<L> = &*th.frames.last().unwrap_unchecked().closure;
-            lang.get_global_fast_in(cl, &p.consts[i.k()], p.ic(i.ic()))
-        }
-        Op::SetField => return !lang.set_field_fast(r(b), &p.consts[i.k()], r(a), p.ic(i.ic())) as u32,
-        Op::SetIndex => return !lang.set_index_fast(r(b), r(c), r(a)) as u32,
+        Op::SetField => return lang.set_field_fast(r(b), &p.consts[i.k()], r(a), p.ic(i.ic())),
+        Op::SetIndex => return lang.set_index_fast(r(b), r(c), r(a)),
         Op::Method => {
-            let Some((m, recv)) = lang.method_pair_fast(r(b), &p.consts[i.k()], p.ic(i.ic())) else { return 1 };
+            let Some((m, recv)) = lang.method_pair_fast(r(b), &p.consts[i.k()], p.ic(i.ic())) else { return false };
             step::put::<L>(regs.add(a + 1), recv);
             step::put::<L>(regs.add(a), m);
-            return 0;
+            return true;
         }
         _ => None,
     };
-    match v {
-        Some(v) => {
-            step::put::<L>(regs.add(a), v);
-            0
-        }
-        None => 1,
-    }
+    let Some(v) = v else { return false };
+    step::put::<L>(regs.add(a), v);
+    true
 }
 
 #[inline(always)]
 unsafe fn run_op<L: Lang>(f: *mut Frame<L>, pc: usize, op: Op, i: Insn) -> u32 {
     let (lang, th) = parts(f);
-    let p = proto(f);
+    match one_op(lang, th, proto(f), pc, op, i) {
+        Ok(()) => {
+            refresh(f, th);
+            STATUS_OK
+        }
+        Err(e) => fail(f, th, e),
+    }
+}
+
+/// How an instruction that ran by itself went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Ran {
+    On,
+    /// The condition it jumps by holds, or it took its one branch.
+    Held,
+    /// It did nothing: the interpreter has to run it.
+    Again,
+}
+
+/// Run the instruction `i` at `pc` of `p`, the running function of the innermost frame, whose registers
+/// have what it reads. No register is written by one that jumps on a condition.
+pub(super) unsafe fn one<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>, pc: usize, i: Insn) -> Result<Ran, L::Value> {
+    let Some(op) = i.op() else { return one_ext(lang, th, p, pc, i) };
+    let mut regs = step::regs_of(th);
+    let next = pc + i.len as usize;
+    let held = match op {
+        Op::JumpIf | Op::JumpIfNot => step::truthy(lang, th, &mut regs, i.a(), || next)?,
+        Op::JumpIfEq | Op::JumpIfNe | Op::JumpIfLt | Op::JumpIfLe | Op::JumpIfGt | Op::JumpIfGe => {
+            let cop = CmpOp::of(op).expect("comparison");
+            step::compare_truth(lang, th, &mut regs, cop, i.a(), (i.aux & 0xff) as usize, || next)?
+        }
+        op => {
+            one_op(lang, th, p, pc, op.untyped(), i)?;
+            false
+        }
+    };
+    Ok(if held { Ran::Held } else { Ran::On })
+}
+
+#[inline(always)]
+unsafe fn one_op<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>, pc: usize, op: Op, i: Insn) -> Result<(), L::Value> {
     let next = pc + i.len as usize;
     let at = || next;
     // SAFETY: helpers run with the native frame innermost; its closure lives while it does.
@@ -651,7 +696,7 @@ unsafe fn run_op<L: Lang>(f: *mut Frame<L>, pc: usize, op: Op, i: Insn) -> u32 {
         ($e:expr) => {
             match $e {
                 Ok(v) => v,
-                Err(e) => return fail(f, th, e),
+                Err(e) => return Err(e),
             }
         };
     }
@@ -727,13 +772,9 @@ unsafe fn run_op<L: Lang>(f: *mut Frame<L>, pc: usize, op: Op, i: Insn) -> u32 {
             step::push_handler(th, i.target(pc).expect("handler target"), base + a);
         }
         Op::PopHandler => step::pop_handler(th),
-        _ => {
-            let e = lang.vm_error(VmError::BadOp(op as u8));
-            return fail(f, th, e);
-        }
+        _ => return Err(lang.vm_error(VmError::BadOp(op as u8))),
     }
-    refresh(f, th);
-    STATUS_OK
+    Ok(())
 }
 
 /// A compare-and-jump's condition without the inline number path: 0 / 1, or 2 when it threw.
@@ -1002,6 +1043,17 @@ pub(super) unsafe extern "C" fn h_ext<L: Lang>(f: *mut Frame<L>, pc: u32) -> u32
 
 unsafe fn run_ext<L: Lang>(f: *mut Frame<L>, p: &Proto<L>, pc: usize, insn: Insn) -> u32 {
     let (lang, th) = parts(f);
+    let r = match one_ext(lang, th, p, pc, insn) {
+        Ok(Ran::On) => STATUS_OK,
+        Ok(Ran::Held) => 3,
+        Ok(Ran::Again) => STATUS_DEOPT,
+        Err(e) => return fail(f, th, e),
+    };
+    refresh(f, th);
+    r
+}
+
+unsafe fn one_ext<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>, pc: usize, insn: Insn) -> Result<Ran, L::Value> {
     let (base, _) = window(th);
     let fr = th.frames.last_mut().unwrap_unchecked();
     fr.pc = (pc + insn.len as usize) as u32;
@@ -1022,18 +1074,12 @@ unsafe fn run_ext<L: Lang>(f: *mut Frame<L>, p: &Proto<L>, pc: usize, insn: Insn
         super::ExtJit::LeafBranch { branch, .. } => Some(branch),
         _ => None,
     };
-    let r = match flow {
-        Ok(ExtFlow::Next) => STATUS_OK,
-        Ok(ExtFlow::Jump(t)) if t == pc && th.yield_pending() && branch().is_none() => STATUS_DEOPT,
-        Ok(ExtFlow::Jump(t)) if Some(t) == branch() => 3,
-        Ok(_) => {
-            let e = lang.vm_error(VmError::BadOp(insn.opcode()));
-            return fail(f, th, e);
-        }
-        Err(e) => return fail(f, th, e),
-    };
-    refresh(f, th);
-    r
+    match flow? {
+        ExtFlow::Next => Ok(Ran::On),
+        ExtFlow::Jump(t) if t == pc && th.yield_pending() && branch().is_none() => Ok(Ran::Again),
+        ExtFlow::Jump(t) if Some(t) == branch() => Ok(Ran::Held),
+        _ => Err(lang.vm_error(VmError::BadOp(insn.opcode()))),
+    }
 }
 
 /// `helper(frame, x) -> status`.

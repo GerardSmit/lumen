@@ -68,7 +68,7 @@ impl RegSet {
         }
     }
     /// Insert `lo..hi`.
-    fn range(&mut self, lo: usize, hi: usize) {
+    pub(crate) fn range(&mut self, lo: usize, hi: usize) {
         let below = |r: usize| if r >= 64 { u64::MAX } else { (1 << r) - 1 };
         for (k, word) in self.0.iter_mut().enumerate() {
             *word |= below(hi.saturating_sub(64 * k)) & !below(lo.saturating_sub(64 * k));
@@ -77,7 +77,7 @@ impl RegSet {
     pub(crate) fn contains(&self, r: usize) -> bool {
         r < 256 && self.0[r / 64] >> (r % 64) & 1 != 0
     }
-    fn intersect(&self, o: &RegSet) -> RegSet {
+    pub(crate) fn intersect(&self, o: &RegSet) -> RegSet {
         RegSet([self.0[0] & o.0[0], self.0[1] & o.0[1], self.0[2] & o.0[2], self.0[3] & o.0[3]])
     }
     pub(crate) fn minus(&self, o: &RegSet) -> RegSet {
@@ -895,7 +895,7 @@ pub(super) fn op_use_kill<L: Lang>(p: &Frozen<L>, insn: &Insn, n: usize) -> (Reg
     (u, k)
 }
 
-/// The pc of a `NewClosure`.s first capture word, which [`analyze`] keeps in its `aux2` (a
+/// The pc of a `NewClosure`'s first capture word, which [`Text::insn`] keeps in its `aux2` (a
 /// `NewClosure` has no auxiliary words of its own).
 fn insn_pc_after(insn: &Insn) -> usize {
     insn.aux2 as usize
@@ -965,17 +965,37 @@ pub(crate) fn op_uses<L: Lang>(p: &Frozen<L>, insn: &Insn, n: usize) -> RegSet {
     op_use_kill(p, insn, n).0
 }
 
-/// The registers of `p` read later, before the instruction at each pc.
+/// Where an exception goes on that comes out of each instruction, when that is one place on every way.
+fn catch_of_each<L: Lang>(p: &Frozen<L>, insns: &[(usize, Insn)]) -> Option<Vec<Option<usize>>> {
+    let mut at = vec![NONE; p.code.len() + 1];
+    for (k, (pc, _)) in insns.iter().enumerate() {
+        at[*pc] = k as u32;
+    }
+    let flows: Vec<(Succs, bool)> = insns.iter().map(|(pc, i)| flow(p, *pc, i)).collect();
+    let (inner, _) = handler_regions(insns, &flows, &at)?;
+    Some(inner.into_iter().map(|k| (k != NONE).then(|| insns[k as usize].0)).collect())
+}
+
+/// The registers of `p` read later, before the instruction at each pc: also where an exception goes on
+/// that comes out of it.
 pub(super) fn live_before<L: Lang>(p: &Frozen<L>) -> Vec<RegSet> {
     let n = p.max_stack as usize;
     let insns: Vec<(usize, Insn)> = p.insns().collect();
+    let push = |(pc, i): &(usize, Insn)| (i.op() == Some(Op::PushHandler)).then(|| Some((i.target(*pc)?, i.a())))?;
+    let catches: Vec<(usize, usize)> = insns.iter().filter_map(push).collect();
+    let inner = if catches.is_empty() { None } else { catch_of_each(p, &insns) };
     let mut live = vec![RegSet::default(); p.code.len() + 1];
     loop {
         let mut changed = false;
-        for (pc, i) in insns.iter().rev() {
+        for (k, (pc, i)) in insns.iter().enumerate().rev() {
             let (used, killed) = use_kill(p, i, n);
             let out = flow(p, *pc, i).0.into_iter().fold(RegSet::default(), |out, t| live.get(t).map_or(out, |l| out.union(l)));
-            let before = used.union(&out.minus(&killed));
+            let mut before = used.union(&out.minus(&killed));
+            for &(catch, reg) in catches.iter().filter(|c| inner.as_ref().is_none_or(|inner| inner[k] == Some(c.0))) {
+                let mut there = live.get(catch).copied().unwrap_or_default();
+                there.remove(reg);
+                before = before.union(&there);
+            }
             changed |= before != live[*pc];
             live[*pc] = before;
         }
@@ -1321,8 +1341,7 @@ pub(crate) struct Assume<'a> {
 pub(crate) fn analyze<L: Lang>(p: &Frozen<L>, spec: &JitSpec, assume: Assume<'_>) -> Result<Analysis, String> {
     let n = p.max_stack as usize;
     let mut insns: Vec<(usize, Insn)> = p.insns().collect();
-    // Remember each `NewClosure`'s pc for its capture words (see `insn_pc_after`).
-    for (pc, i) in &mut insns {
+    for (_, i) in &mut insns {
         // The existing 64-bit JIT already infers representations and emits
         // guards. Keep narrow ops distinct: their rounding and overflow differ.
         if let Some(op) = i.op() {
@@ -1330,9 +1349,6 @@ pub(crate) fn analyze<L: Lang>(p: &Frozen<L>, spec: &JitSpec, assume: Assume<'_>
             if matches!(op.reg_type(), Some(RegType::I64 | RegType::F64)) {
                 i.word = (i.word & !0xff) | op.untyped() as u32;
             }
-        }
-        if i.op() == Some(Op::NewClosure) {
-            i.aux2 = (*pc + 1) as u32;
         }
     }
     let mut at = vec![u32::MAX; p.code.len() + 1];

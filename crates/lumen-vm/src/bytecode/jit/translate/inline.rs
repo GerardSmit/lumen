@@ -8,6 +8,7 @@ mod loops;
 mod made;
 mod memory;
 mod resume;
+mod steps;
 mod stretch;
 mod texts;
 mod words;
@@ -84,6 +85,11 @@ impl Iv {
         }
     }
 
+    /// Its word, if it is one.
+    fn word(self) -> Option<V> {
+        if let Iv::Word(w, _) = self { Some(w) } else { None }
+    }
+
     /// Whether it is an object that was not made.
     fn unmade(self) -> bool {
         matches!(self, Iv::Rec(_) | Iv::Cell(_) | Iv::Fn(_) | Iv::List(_))
@@ -124,6 +130,8 @@ struct Body<'a, L: Lang> {
     /// Its closure, when the code is for no other.
     only: Option<&'a Captured<L>>,
     made: Option<usize>,
+    /// The function itself; none: the running one of the frame that has the registers.
+    func: Option<Iv>,
     /// The address of the callee's bound words (`Lang::jit_bind`).
     words: Option<Bound>,
     /// Where a failed guard goes.
@@ -148,6 +156,8 @@ enum Within {
     Stretch,
     /// One that can be left anywhere in the body, and so can make calls.
     Points,
+    /// All of a function entered on words, where an instruction can also run by itself.
+    Steps,
 }
 
 /// What [`Tr::run`] evaluates of a callee.
@@ -225,6 +235,16 @@ impl<L: Lang> Body<'_, L> {
     }
 }
 
+/// An exception handler that code entered.
+#[derive(Clone, Copy, PartialEq)]
+struct Handler {
+    /// [`Body::depth`] of the one that did.
+    depth: usize,
+    /// The register that gets the exception, and where it goes on.
+    reg: usize,
+    catch: usize,
+}
+
 /// What is known on one way through a [`Body`].
 #[derive(Clone)]
 struct State {
@@ -233,9 +253,8 @@ struct State {
     reads: Vec<Field>,
     /// The stores to do once no guard is left, in order.
     writes: Vec<Write>,
-    /// The exception handlers it entered and did not leave (register and catch pc), and how many
-    /// entered before it left.
-    handlers: Vec<(usize, usize)>,
+    /// The exception handlers it entered and did not leave, and how many entered before it left.
+    handlers: Vec<Handler>,
     popped: u32,
     /// What the cells hold that were not made, by the number `Iv::Cell` gives them.
     cells: Vec<Slot>,
@@ -299,6 +318,18 @@ impl State {
             Some(&slot) => slot,
             None => self.cells.get(r - self.env.len()).copied().unwrap_or(Slot::Unknown),
         }
+    }
+
+    /// Forget what was read that only the place it was read from keeps.
+    fn forget_lent(&mut self) {
+        let lent = |v: Iv| matches!(v, Iv::Word(..) | Iv::Mem(..));
+        self.reads.retain(|r| !lent(r.obj) && !lent(r.value));
+    }
+
+    /// Give away the code's own reference to the value of `w`: whether there is one.
+    fn give(&mut self, w: V) -> bool {
+        let k = self.owed.iter().rposition(|o| o.0 == w);
+        k.map(|k| self.owed.remove(k)).is_some()
     }
 
     fn wrote_elem(&self) -> bool {
@@ -431,7 +462,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             self.fb.jump(bail, &[]);
             return;
         };
-        let body = Body { q, recv, args, upvals, only: None, made: None, words, bail: bails, depth: 0, own: None, whole: false, site: None, ways: ways.only.clone() };
+        let func = Some(Iv::Reg(a));
+        let body = Body { q, recv, args, upvals, only: None, made: None, func, words, bail: bails, depth: 0, own: None, whole: false, site: None, ways: ways.only.clone() };
         let entry = State::new(q.max_stack as usize);
         let mut budget = MAX_TREE_WORDS.saturating_sub(ways.words);
         if let Some((v, s)) = self.walk(&body, entry, &mut budget) {
@@ -550,8 +582,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         self.before_leaf(insn, writes)?;
         let (slow, join) = (self.fb.create_block(), self.fb.create_block());
         let mut given = [self.i64c(words.layout.hole as i64); 3];
-        for (k, w) in given.iter_mut().enumerate().take(1 + x.call.args as usize) {
-            *w = self.word_borrowed(words, x.first as usize + k, slow);
+        for (w, &r) in given.iter_mut().zip(x.reads()) {
+            *w = self.word_borrowed(words, r.into(), slow);
         }
         let out = self.word_result(x.call, words, given, slow);
         self.word_to(x.dst as usize, out, words, slow, join)?;
@@ -758,6 +790,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             upvals: Some(self.upvals_of(cl)),
             only: None,
             made: None,
+            func: Some(f),
             words: Some(Bound::At(words)),
             bail: Cell::new(bail),
             depth: 1,
@@ -828,7 +861,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         if rets.is_empty() {
             return None;
         }
-        let s = self.merge(body, rets, 0)?;
+        let s = self.merge(body, rets, None)?;
         match s.env[0] {
             Slot::Val(v) => Some((v, State { env: Vec::new(), ..s })),
             _ => {
@@ -890,7 +923,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                         self.fb.jump(b, &[]);
                         edges.insert(0, (b, s));
                     }
-                    if edges.is_empty() { None } else { self.merge(body, edges, at) }
+                    if edges.is_empty() { None } else { self.merge(body, edges, Some(at)) }
                 }
             };
             let mut state = state.and_then(|s| self.ready(body, s, at));
@@ -923,7 +956,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     s.last = at;
                 }
                 let before = (!itself).then(|| (self.fb.mark(), self.stretch.kept(), body.bail.get()));
-                let flow = self.leaf_step(body, &mut s, at, i, budget);
+                let flow = if body.whole { self.any_step(body, &mut s, at, i, budget) } else { self.leaf_step(body, &mut s, at, i, budget) };
                 if flow.is_none() {
                     if let Some((mark, kept, bail)) = before {
                         // What it did so far may lead nowhere.
@@ -972,19 +1005,13 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     self.fb.switch_to_block(taken);
                     if out(target) {
                         self.fb.jump(body.bail.get(), &[]);
-                    } else if rare == Some(target) {
-                        let away = self.strange_way(body, &s, at, i, true);
-                        self.fb.jump(away, &[]);
-                    } else {
+                    } else if rare != Some(target) || !self.end_strange(body, &s, (at, i), target, true) {
                         to(target, (taken, s.clone()));
                     }
                     self.fb.switch_to_block(fall);
                     if out(next) {
                         self.fb.jump(body.bail.get(), &[]);
-                    } else if rare == Some(next) {
-                        let away = self.strange_way(body, &s, at, i, false);
-                        self.fb.jump(away, &[]);
-                    } else {
+                    } else if rare != Some(next) || !self.end_strange(body, &s, (at, i), next, false) {
                         on = Some((next, s));
                     }
                 }
@@ -1078,8 +1105,10 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         if body.itself() {
             s.last = at;
         }
-        let Some(Flow::Ret(v)) = body.q.insn(at).and_then(|i| self.leaf_step(body, &mut s, at, i, budget)) else {
-            if body.itself() {
+        let i = body.q.insn(at)?;
+        let flow = if body.whole { self.any_step(body, &mut s, at, i, budget) } else { self.leaf_step(body, &mut s, at, i, budget) };
+        let Some(Flow::Ret(v)) = flow else {
+            if body.itself() && flow.is_none() {
                 self.stretch.fail(at);
             }
             if !self.fb.is_filled() {
@@ -1091,6 +1120,51 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         self.fb.jump(b, &[]);
         s.env = vec![Slot::Val(v)];
         Some((b, s))
+    }
+
+    /// Evaluate the instruction `i` at `at` of `body`, all of a function entered on words. Where that does
+    /// not do, now or as often as it was tried, it runs by itself, and where it cannot either the
+    /// interpreter goes on. `None` when none of that will do.
+    fn any_step(&mut self, body: &Body<'_, L>, s: &mut State, at: usize, i: crate::bytecode::Insn, budget: &mut usize) -> Option<Flow> {
+        let (tried, alone) = (self.stretch.failed(at) >= stretch::TRIES, steps::runs_alone(body.q, at, &i));
+        let (before, bail) = ((s.clone(), *budget), body.bail.get());
+        for by_itself in [false, true] {
+            if if by_itself { !alone } else { tried && alone } {
+                continue;
+            }
+            let (mark, kept) = (self.fb.mark(), self.stretch.kept());
+            let flow = if by_itself { self.by_itself(body, s, at, &i) } else { self.leaf_step(body, s, at, i, budget) };
+            if flow.is_some() {
+                if by_itself {
+                    crate::bytecode::jit::log_with(|| format!("{}: {:?} at {at} runs by itself", body.q.name, i.op().ok_or(i.opcode())));
+                }
+                return flow;
+            }
+            self.fb.abandon(mark);
+            self.stretch.back_to(kept);
+            self.stretch.unstick();
+            body.bail.set(bail);
+            (*s, *budget) = before.clone();
+        }
+        if self.stretch.wants || tried {
+            return None;
+        }
+        crate::bytecode::jit::log_with(|| format!("{}: {:?} at {at} is left to the interpreter", body.q.name, i.op().ok_or(i.opcode())));
+        self.fb.jump(bail, &[]);
+        Some(Flow::Never)
+    }
+
+    /// End the way that is here with the state `s`, which the branch `i` at `at` of `body` never went, to
+    /// the instruction at `to`: whether that can be done.
+    fn end_strange(&mut self, body: &Body<'_, L>, s: &State, (at, i): (usize, crate::bytecode::Insn), to: usize, jumped: bool) -> bool {
+        let mut s = s.clone();
+        // What the branch did is not to be done again.
+        if s.fresh && self.point(body, &mut s, to).is_none() {
+            return false;
+        }
+        let away = self.strange_way(body, &s, at, i, jumped);
+        self.fb.jump(away, &[]);
+        true
     }
 
     /// `s` before the instruction at `at` of `body`, with a point there if it had effects; `None`,
@@ -1114,42 +1188,18 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     }
 
     /// Join the ways `edges` (blocks not yet ended, with their states) into one block, the
-    /// builder left in it; `None`, every way bailing, when `at`, in a stretch, needs a register
-    /// they left with values of no one form. Where they had different effects, the pending stores
-    /// are done.
-    fn merge(&mut self, body: &Body<'_, L>, mut edges: Vec<(Block, State)>, at: usize) -> Option<State> {
+    /// builder left in it, before the instruction at `at`, or as those that return without one; `None`,
+    /// every way bailing, when that, in a stretch, needs a register they left with values of no one form.
+    /// Where they had different effects, the pending stores are done.
+    fn merge(&mut self, body: &Body<'_, L>, mut edges: Vec<(Block, State)>, at: Option<usize>) -> Option<State> {
         if edges.len() == 1 {
             let (b, s) = edges.pop()?;
             self.fb.switch_to_block(b);
             return Some(s);
         }
         edges.iter_mut().for_each(|(_, s)| s.renew());
-        let Some(apart) = self.merges(body, &mut edges, at) else {
-            if body.itself() {
-                self.stretch.unjoined(at);
-            }
-            for (b, _) in edges {
-                self.fb.switch_to_block(b);
-                self.fb.jump(body.bail.get(), &[]);
-            }
-            return None;
-        };
-        let one = &edges[0].1;
-        let (handlers, popped) = (one.handlers.clone(), one.popped);
-        let writes = if apart { Vec::new() } else { one.writes.clone() };
-        let point = one.point.filter(|_| !apart);
-        let mut made: Vec<(Iv, Option<Iv>)> = Vec::new();
-        for &(of, _) in edges.iter().flat_map(|(_, s)| &s.made) {
-            if !made.iter().any(|(x, _)| x.same(of)) {
-                let now = one.now(of).filter(|now| edges.iter().all(|(_, s)| s.now(of).is_some_and(|x| x.same(*now))));
-                made.push((of, now));
-            }
-        }
-        let n = one.env.len();
-        let cells = edges.iter().map(|(_, s)| s.cells.len()).max().unwrap_or(0);
-        // The registers of a stretch nothing reads again are gone by now.
-        let words = Self::words().filter(|_| self.stretch.on || n == 1);
-        for r in 0..n {
+        self.forget_dead(body, &mut edges, at);
+        for r in 0..edges[0].1.env.len() {
             let entry = |s: &State| matches!(s.env[r], Slot::Entry);
             if edges.iter().any(|(_, s)| entry(s)) && !edges.iter().all(|(_, s)| entry(s)) {
                 for (b, s) in edges.iter_mut().filter(|(_, s)| matches!(s.env[r], Slot::Entry)) {
@@ -1163,6 +1213,37 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 }
             }
         }
+        // What each way made to be like the others.
+        let mut new: Vec<Vec<(V, PackFns)>> = vec![Vec::new(); edges.len()];
+        let names = self.alike(body, &mut edges, at, &mut new);
+        let apart = names.as_ref().and_then(|_| self.merges(body, &mut edges, at));
+        let (Some(names), Some(apart)) = (names, apart) else {
+            if let Some(at) = at.filter(|_| body.itself()) {
+                self.stretch.unjoined(at);
+            }
+            for (b, _) in edges {
+                self.fb.switch_to_block(b);
+                if !self.fb.is_filled() {
+                    self.fb.jump(body.bail.get(), &[]);
+                }
+            }
+            return None;
+        };
+        let one = &edges[0].1;
+        let (handlers, popped) = (one.handlers.clone(), one.popped);
+        let writes = if apart { Vec::new() } else { one.writes.clone() };
+        let point = one.point.filter(|_| !apart);
+        let mut made: Vec<(Iv, Option<Iv>)> = Vec::new();
+        for &(of, _) in edges.iter().flat_map(|(_, s)| &s.made) {
+            if !made.iter().any(|(x, _)| x.same(of)) && !names.iter().any(|x| x.same(of)) {
+                let now = one.now(of).filter(|now| edges.iter().all(|(_, s)| s.now(of).is_some_and(|x| x.same(*now))));
+                made.push((of, now));
+            }
+        }
+        let n = one.env.len();
+        let cells = edges.iter().map(|(_, s)| s.cells.len()).max().unwrap_or(0);
+        // The registers of a stretch nothing reads again are gone by now.
+        let words = Self::words().filter(|_| self.stretch.on || n == 1);
         let merged = self.fb.create_block();
         let mut env = Vec::with_capacity(n + cells);
         let mut params = Vec::new();
@@ -1173,6 +1254,11 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 Some(rec) => Slot::Val(self.join_records(&edges, rec, words, merged, &mut params)?),
                 None => self.join_slots(slots, words, merged, &mut params),
             });
+        }
+        for of in names {
+            let slots = edges.iter().map(|(_, s)| s.now(of).map_or(Slot::Unknown, Slot::Val)).collect();
+            let now = if let Slot::Val(v) = self.join_slots(slots, words, merged, &mut params) { Some(v) } else { None };
+            made.push((of, now));
         }
         let reads = edges[0]
             .1
@@ -1186,15 +1272,25 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         // What all of them owe stays in its place: a loop around finds its own there.
         let same = |k: usize| edges[0].1.owed.get(k).is_some_and(|&(w, _)| edges.iter().all(|(_, s)| s.owed.get(k).is_some_and(|o| o.0 == w)));
         let all = (0..).find(|&k| !same(k)).unwrap_or(0);
+        let mut owed: Vec<(V, PackFns)> = edges[0].1.owed[..all].to_vec();
         for (b, s) in &mut edges {
             let own = s.owed.split_off(all);
             s.owed.extend(own.into_iter().filter(|&(w, words)| !self.is_plain_at(&words.layout, w, *b)));
         }
+        // A value of their own on each way stays that.
+        for (joined, given) in &params {
+            let Iv::Word(w, words) = *joined else { continue };
+            let find = |(v, (_, s)): (&Iv, &(Block, State))| s.owed[all..].iter().position(|o| Some(o.0) == v.word());
+            let Some(at) = given.iter().zip(&edges).map(find).collect::<Option<Vec<_>>>() else { continue };
+            for ((_, s), k) in edges.iter_mut().zip(at) {
+                s.owed.remove(all + k);
+            }
+            owed.push((w, words));
+        }
         // A way that owes less than another owes nil.
         let most = edges.iter().map(|(_, s)| s.owed.len()).max().unwrap_or(0);
-        let mut owed: Vec<(V, PackFns)> = Vec::with_capacity(most);
         let mut unlike = Vec::new();
-        for k in 0..most {
+        for k in all..most {
             let of = |s: &State| s.owed.get(k).copied();
             let (first, words) = edges.iter().find_map(|(_, s)| of(s))?;
             if edges.iter().all(|(_, s)| of(s).is_some_and(|o| o.0 == first)) {
@@ -1206,7 +1302,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         }
         for (way, (b, s)) in edges.iter().enumerate() {
             self.fb.switch_to_block(*b);
-            let bail = self.bail(body, s);
+            let before = self.bail(body, s);
+            let bail = if new[way].is_empty() { before } else { self.fb.create_block() };
             let mut args = Vec::with_capacity(params.len() + unlike.len());
             for (joined, given) in &params {
                 args.push(match (*joined, given[way]) {
@@ -1225,11 +1322,108 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 self.commit(&s.writes)?;
             }
             self.fb.jump(merged, &args);
+            self.undo(bail, &new[way], before);
         }
         self.fb.switch_to_block(merged);
         let cells = env.split_off(n);
         let last = edges.iter().map(|(_, s)| s.last).max()?;
         Some(State { env, reads, writes, handlers, popped, cells, point, fresh: apart, made, last, owed })
+    }
+
+    /// The block `at`, unless nothing goes there: give up the references `made` and go on at `to`.
+    fn undo(&mut self, at: Block, made: &[(V, PackFns)], to: Block) {
+        if made.is_empty() || !self.fb.is_reached(at) {
+            return;
+        }
+        self.fb.switch_to_block(at);
+        self.fb.mark_cold();
+        self.give_up(made);
+        self.fb.jump(to, &[]);
+    }
+
+    /// Have what the ways `edges` of [`Tr::merge`] did not make exist where others of them have something
+    /// else in its place, if it is read later. `new` gets the references each of them has of it. The unmade
+    /// things that places name and that are now another value on each way.
+    fn alike(&mut self, body: &Body<'_, L>, edges: &mut [(Block, State)], at: Option<usize>, new: &mut [Vec<(V, PackFns)>]) -> Option<Vec<Iv>> {
+        let mut names: Vec<Iv> = Vec::new();
+        let Some(words) = Self::words().filter(|_| self.stretch.on && body.resumes()) else { return Some(names) };
+        let live = match at {
+            Some(at) => self.live_at(body, at),
+            None => {
+                let mut result = analyze::RegSet::default();
+                result.insert(0);
+                result
+            }
+        };
+        let n = edges[0].1.env.len();
+        let one = |all: &[Iv]| all.iter().all(|v| v.same(all[0]));
+        loop {
+            let mut todo: Vec<Vec<Iv>> = vec![Vec::new(); edges.len()];
+            let mut make = |all: Vec<Iv>| {
+                for (to, v) in todo.iter_mut().zip(all) {
+                    if v.unmade() && !to.iter().any(|x| x.same(v)) {
+                        to.push(v);
+                    }
+                }
+            };
+            // The places that are looked at: registers, and cells made on none of the ways.
+            let mut places: Vec<usize> = (0..n).filter(|&r| live.contains(r)).collect();
+            let mut reached: Vec<Vec<Iv>> = Vec::with_capacity(edges.len());
+            for (_, s) in edges.iter() {
+                let mut all: Vec<Iv> = Vec::new();
+                for v in self.places(body, s, &live, at.is_some(), &[]) {
+                    if v.unmade() && !all.iter().any(|x| x.same(v)) {
+                        all.push(v);
+                    }
+                }
+                reached.push(all);
+            }
+            for &of in reached[0].iter().filter(|of| reached[1..].iter().all(|all| all.iter().any(|v| v.same(**of)))) {
+                let Some(now) = edges.iter().map(|(_, s)| s.now(of)).collect::<Option<Vec<_>>>() else { continue };
+                if !one(&now) {
+                    names.push(of);
+                    make(now);
+                } else if let Iv::Cell(c) = now[0] {
+                    places.push(n + c);
+                }
+            }
+            for r in places {
+                let now = |s: &State| if let Slot::Val(v) = s.at(r) { s.now(v) } else { None };
+                let Some(now) = edges.iter().map(|(_, s)| now(s)).collect::<Option<Vec<_>>>() else { continue };
+                if one(&now) || !now.iter().any(|v| v.unmade()) {
+                    continue;
+                }
+                let slots: Vec<Slot> = now.iter().map(|&v| Slot::Val(v)).collect();
+                if self.joined_records(body, edges, &slots).is_none() {
+                    make(now);
+                }
+            }
+            if todo.iter().all(Vec::is_empty) {
+                let mut seen: Vec<Iv> = Vec::new();
+                names.retain(|&v| !seen.iter().any(|x| x.same(v)) && (seen.push(v), true).1);
+                return Some(names);
+            }
+            if !self.takes() {
+                return None;
+            }
+            for (((b, s), new), todo) in edges.iter_mut().zip(new.iter_mut()).zip(todo).filter(|(_, todo)| !todo.is_empty()) {
+                self.fb.switch_to_block(*b);
+                let before = self.bail(body, s);
+                let bail = if new.is_empty() { before } else { self.fb.create_block() };
+                let mut lent = made::Lent::default();
+                for &v in &todo {
+                    self.lend(s, v, words, bail, &mut lent)?;
+                }
+                let (mut way, had) = (Some(bail), s.owed.len());
+                for &v in &todo {
+                    self.exist(s, v, words, &lent, &mut way)?;
+                }
+                s.renew();
+                *b = self.fb.current_block()?;
+                self.undo(bail, new, before);
+                new.extend_from_slice(&s.owed[had..]);
+            }
+        }
     }
 
     /// `slots`, of one register on each of the ways `edges`, as numbers where all are known to be such and
@@ -1255,8 +1449,17 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     /// What `slots`, of one register on each way into the block `merged`, are there: the values that
     /// differ become its parameters, `params` keeping what each way gives for them.
     fn join_slots(&mut self, slots: Vec<Slot>, words: Option<PackFns>, merged: Block, params: &mut Vec<(Iv, Vec<Iv>)>) -> Slot {
-        let given = slots.iter().filter_map(|s| if let Slot::Val(v) = s { Some(*v) } else { None }).collect();
-        let v = match join_of(slots, words) {
+        let given: Vec<Iv> = slots.iter().filter_map(|s| if let Slot::Val(v) = s { Some(*v) } else { None }).collect();
+        let join = join_of(slots, words);
+        if let Join::Keep(s) = join {
+            return s;
+        }
+        let like = |v: Iv| matches!((v, &join), (Iv::Num(_), Join::Num) | (Iv::Bool(_), Join::Bool) | (Iv::Word(..), Join::Word(_)));
+        let known = params.iter().find(|(v, of)| like(*v) && of.len() == given.len() && of.iter().zip(&given).all(|(x, y)| x.same(*y)));
+        if let Some(&(v, _)) = known {
+            return Slot::Val(v);
+        }
+        let v = match join {
             Join::Keep(s) => return s,
             Join::Num => Iv::Num(self.fb.append_block_param(merged, Type::F64)),
             Join::Bool => Iv::Bool(self.fb.append_block_param(merged, Type::I32)),
@@ -1329,7 +1532,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         n += self.stretch.fns.iter().flat_map(|f| &f.upvals).filter(|v| is(v)).count();
         let mut b = body;
         loop {
-            n += b.recv.iter().chain(&b.args).filter(|v| is(v)).count();
+            n += b.recv.iter().chain(&b.args).chain(&b.func).filter(|v| is(v)).count();
             let Some(site) = &b.site else { break n };
             n += site.env.iter().filter(|v| slot(v)).count();
             b = site.up;
@@ -1383,6 +1586,9 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let (ia, ib, ic) = (i.a(), i.b(), i.c());
         let Some(op) = i.op() else {
             if L::ext_raises(&i) {
+                if body.whole && steps::runs_alone(q, at, &i) {
+                    return None;
+                }
                 self.fb.jump(bail, &[]);
                 return Some(Flow::Never);
             }
@@ -1396,10 +1602,10 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 return self.make_record(body, s, make);
             }
             if let Some(x) = L::jit_ext_words(&i) {
-                let recv = self.read(body, s, x.first as usize)?;
-                let args = (1..=x.call.args as usize).map(|k| self.read(body, s, x.first as usize + k)).collect::<Option<Vec<_>>>()?;
-                let v = self.word_call(body, s, at, x.call, Some(recv), &args)?;
-                Self::set(s, x.dst as usize, v)?;
+                let given = x.reads().iter().map(|&r| self.read(body, s, r.into())).collect::<Option<Vec<_>>>()?;
+                let dst = x.dst.into();
+                let v = self.word_call(body, s, (at, at + i.len as usize, Some(dst)), x.call, Some(given[0]), &given[1..])?;
+                Self::set(s, dst, v)?;
                 return Some(Flow::Next);
             }
             if let Some((seq, (first, count, src))) = L::JIT_SEQUENCE.and_then(|seq| (seq.unpack)(&i).map(|to| (seq, to))) {
@@ -1426,9 +1632,23 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 }
                 return Some(Flow::Next);
             }
-            if let (Some(seq), Some(host)) = (L::JIT_SEQUENCE.filter(|_| body.own.is_some()), self.host) {
+            if let (Some(seq), Some(host)) = (L::JIT_SEQUENCE.filter(|_| body.itself()), self.host) {
                 if let Some((dst, src)) = (seq.start)(&i) {
                     let v = self.read(body, s, src as usize)?;
+                    if let Some((over, first)) = self.stretch.unmade_loop(v) {
+                        // The loop takes the place of the iterator: nothing may ask later how far it got.
+                        let mut live = self.live_at(body, at + i.len as usize);
+                        live.remove(dst.into());
+                        live.remove(dst as usize + 1);
+                        if self.places(body, s, &live, true, &[]).iter().any(|&x| s.now(x).is_none_or(|x| x.same(v))) {
+                            return None;
+                        }
+                        (seq.usual_entries)(&mut self.fb, host, &mut self.pins, bail)?;
+                        let first = self.fb.f64const(first);
+                        Self::set(s, dst as usize, over)?;
+                        Self::set(s, dst as usize + 1, Iv::Num(first))?;
+                        return Some(Flow::Next);
+                    }
                     if let (Some(start), Some(_)) = (seq.start_entries, q.jit.steps_entries(at + i.len as usize)) {
                         if self.stretch.wide() {
                             return None;
@@ -1545,7 +1765,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     self.deny_tags(v, deny, bail)?;
                     Self::set(s, dst as usize, v)?;
                 }
-                _ => return None,
+                _ => return self.leaf_out(body, s, at, &i),
             }
             return Some(Flow::Next);
         };
@@ -1636,16 +1856,22 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     *s.cells.get_mut(k)? = Slot::Val(v);
                     return Some(Flow::Next);
                 }
+                let kept = |w: V, words: PackFns| self.word_tag(&words.layout, w).is_some_and(|t| self.inline_handles_of(words.layout) >> t & 1 != 0);
+                let any = v.unmade() || matches!(v, Iv::Word(w, words) if kept(w, words)) || body.resumes() && self.stretch.wide();
+                if any {
+                    self.put_cell(body, s, (at, at + i.len as usize), c, v)?;
+                    return Some(Flow::Next);
+                }
                 let w = self.cell_store(c, v, bail)?;
                 s.writes.push(w);
             }
-            Op::PushHandler if body.own.is_some() => s.handlers.push((ia, i.target(at)?)),
-            Op::PopHandler if body.own.is_some() => {
+            Op::PushHandler if body.itself() => s.handlers.push(Handler { depth: body.depth, reg: ia, catch: i.target(at)? }),
+            Op::PopHandler if body.itself() => {
                 if s.handlers.pop().is_none() {
                     s.popped += 1;
                 }
             }
-            Op::IterNext if body.own.is_some() => {
+            Op::IterNext if body.itself() => {
                 let (seq, position) = (self.read(body, s, ib)?, self.read(body, s, ib + 1)?);
                 if let Iv::Rec(r) = seq {
                     self.unmade_next(s, &i, r, position)?;
@@ -1681,15 +1907,24 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 let index = self.read(body, s, ic)?;
                 let obj = self.read(body, s, ib)?;
                 let es = L::JIT_ELEM?;
-                if let Some(f) = es.set_key.filter(|_| body.resumes() && !v.unmade() && self.any_key(q, at, &i, index)) {
-                    self.word_call(body, s, at, f, Some(obj), &[v, index])?;
-                    return Some(Flow::Next);
+                let (last, next) = (at + i.len as usize - 1, at + i.len as usize);
+                if self.any_key(q, at, &i, index) && body.resumes() {
+                    let put = es.put.filter(|_| v.unmade() || self.stretch.wide());
+                    if let Some(f) = put.or(es.set_key) {
+                        self.word_call(body, s, (at, next, None), f, Some(obj), &[v, index])?;
+                        return Some(Flow::Next);
+                    }
                 }
                 let index = self.value_num(index, bail)?;
                 let path = self.seen_path(q, at, &i);
-                let grown = !self.aot && !v.unmade() && q.jit.elem_grew(at + i.len as usize - 1) && !self.stretch.wide();
-                if let Some(f) = es.append.filter(|_| grown && body.resumes()) {
-                    self.word_call(body, s, at, f, Some(obj), &[v, Iv::Num(index)])?;
+                let grew = !self.aot && body.resumes() && q.jit.elem_grew(last);
+                let puts = !self.aot && body.resumes() && !matches!(path, ElemPath::View(_)) && es.put.is_some();
+                if puts && (grew && v.unmade() || self.stretch.wide()) {
+                    self.put_elem(body, s, (at, next), obj, index, v, grew)?;
+                    return Some(Flow::Next);
+                }
+                if let Some(f) = es.append.filter(|_| grew && !v.unmade()) {
+                    self.word_call(body, s, (at, next, None), f, Some(obj), &[v, Iv::Num(index)])?;
                     return Some(Flow::Next);
                 }
                 let any = match v {
@@ -1698,7 +1933,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     _ => true,
                 };
                 if any {
-                    self.place(body, s, (at, at + i.len as usize), obj, index, v)?;
+                    self.place(body, s, (at, next), obj, index, v)?;
                     return Some(Flow::Next);
                 }
                 let n = self.value_num(v, bail)?;
@@ -1774,6 +2009,10 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     }
                 };
                 Self::set(s, ia, w)?;
+            }
+            Op::SetGlobal => {
+                let v = self.read(body, s, ia)?;
+                self.put_global(body, s, (at, at + i.len as usize), v)?;
             }
             Op::Call => return self.leaf_call(body, s, at, i, budget),
             Op::Not => {
@@ -1894,7 +2133,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                             None => {
                                 let cells = q.ic(i.ic());
                                 match self.any_field(fs, cells, qp, i.k()) {
-                                    Some((f, key)) => self.word_call(body, s, at, f, Some(obj), &[key])?,
+                                    Some((f, key)) => self.word_call(body, s, (at, at + i.len as usize, Some(ia)), f, Some(obj), &[key])?,
                                     None => Iv::Word(self.leaf_field(fs.get, cells, addr, qp, at, bail)?, fs.words),
                                 }
                             }
@@ -1916,7 +2155,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 }
                 let text = es.text.filter(|_| !self.aot && !self.stretch.wide() && q.jit.elem_text(at + i.len as usize - 1));
                 if let Some(f) = text.or(es.get_key.filter(|_| self.any_key(q, at, &i, idx))) {
-                    let v = self.word_call(body, s, at, f, Some(obj), &[idx])?;
+                    let v = self.word_call(body, s, (at, at + i.len as usize, Some(ia)), f, Some(obj), &[idx])?;
                     Self::set(s, ia, v)?;
                     return Some(Flow::Next);
                 }
@@ -2034,19 +2273,25 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 Self::set(s, ia, Iv::Bool(v))?;
             }
             Op::SetField => {
-                L::JIT_FIELD.filter(|f| f.words.layout.word_size == 8)?;
-                let (v, obj) = (self.read(body, s, ia)?, self.read(body, s, ib)?);
+                let fs = L::JIT_FIELD.filter(|f| f.words.layout.word_size == 8)?;
+                let (v, mut obj) = (self.read(body, s, ia)?, self.read(body, s, ib)?);
                 if let Iv::Rec(rec) = obj {
-                    self.set_record_field(s, rec, q, i.k(), v)?;
-                    return Some(Flow::Next);
+                    if self.set_record_field(s, rec, q, i.k(), v).is_some() {
+                        return Some(Flow::Next);
+                    }
+                    if self.aot || !body.resumes() {
+                        return None;
+                    }
+                    obj = Iv::Word(self.given(body, s, at, obj, fs.words)?, fs.words);
+                    bail = body.bail.get();
                 }
-                // A value over one that need no release, unless other ones were stored here or storing
-                // one failed.
-                let other = !self.aot && body.resumes() && q.jit.gave_other(at + i.len as usize - 1);
+                // A value over one that need no release, unless other ones were stored here, storing one
+                // failed or objects get the field here.
+                let last = at + i.len as usize - 1;
+                let other = !self.aot && body.resumes() && (q.jit.gave_other(last) || self.adds_field(q.ic(i.ic())));
                 let any = match v {
-                    Iv::Num(_) => false,
                     Iv::Rec(_) | Iv::Cell(_) | Iv::Fn(_) | Iv::List(_) => true,
-                    Iv::Bool(_) => self.stretch.wide(),
+                    Iv::Num(_) | Iv::Bool(_) => body.resumes() && (self.adds_field(q.ic(i.ic())) || self.stretch.wide()),
                     _ => other || self.stretch.wide(),
                 };
                 if any {
@@ -2143,7 +2388,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     fn leaf_call(&mut self, body: &Body<'_, L>, s: &mut State, at: usize, i: crate::bytecode::Insn, budget: &mut usize) -> Option<Flow> {
         let (q, bail) = (body.q, body.bail.get());
         let (a, b, c) = (i.a(), i.b(), i.c());
-        if b == 0 || !(1..=2).contains(&c) {
+        if b == 0 || !(1..=2).contains(&c) || !only_calls(q, at) {
             return None;
         }
         let nargs = b - 1;
@@ -2162,7 +2407,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             self.guard_or(same, bail);
             self.pins.push(site.pin);
             match (site.what, &args[..]) {
-                (NativeUse::Word(f), _) => self.word_call(body, s, at, f, recv, &args)?,
+                (NativeUse::Word(f), _) => self.word_call(body, s, (at, at + i.len as usize, Some(a)), f, recv, &args)?,
                 (NativeUse::Each(op), &[f, ..]) if args.len() == 1 + usize::from(op == EachOp::Fold) => {
                     let (first, takes) = (args.get(1).copied(), 2 + args.len());
                     let e = match f {
@@ -2321,6 +2566,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 upvals: None,
                 only: r.captured(),
                 made: None,
+                func: Some(callee),
                 words: Some(words),
                 bail: Cell::new(bail),
                 depth: body.depth + 1,
@@ -2371,6 +2617,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             upvals: Some(self.upvals_of(cl)),
             only: None,
             made: None,
+            func: Some(callee),
             words: Some(Bound::At(words)),
             bail: Cell::new(bail),
             depth: body.depth + 1,
@@ -2407,7 +2654,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             let same = self.iv_is(Iv::Word(w, fs.words), site.word.0, site.word.1)?;
             self.guard_or(same, body.bail.get());
             self.pins.push(site.pin);
-            return self.word_call(body, s, at, f, Some(obj), &[]);
+            return self.word_call(body, s, (at, last + 1, Some(i.a())), f, Some(obj), &[]);
         }
         let r = body.q.jit.callee_at(last)?;
         leaf_ways(r, body.depth + 1, Within::Call).as_ref().as_ref().ok().filter(|w| w.words <= *budget)?;
@@ -3651,6 +3898,14 @@ fn body_refusal<L: Lang>(q: &Frozen<L>, within: Within, refusal: impl Fn(usize, 
             }
             live[t] = true;
         }
+        if within == Within::Steps && i.op().is_none() {
+            for t in analyze::flow(q, at, &i).0 {
+                if t <= at || t >= live.len() {
+                    return Some(Why::Back(at));
+                }
+                live[t] = true;
+            }
+        }
         if falls && rare != Some(next) && next < live.len() {
             live[next] = true;
         }
@@ -3685,8 +3940,16 @@ fn no_number<L: Lang>(q: &Frozen<L>, at: usize, r: usize, sums: usize) -> bool {
     false
 }
 
+/// Whether the call at `at` of `q` does no more than call.
+fn only_calls<L: Lang>(q: &Frozen<L>, at: usize) -> bool {
+    L::JIT_LATE.is_none_or(|late| (late.site)(q.whole(), at))
+}
+
 /// Why instruction `i` at `at` of `q` cannot be evaluated on values at call depth `depth`.
 fn op_refusal<L: Lang>(q: &Frozen<L>, at: usize, i: crate::bytecode::Insn, depth: usize, within: Within) -> Option<Why> {
+    if within == Within::Steps && steps::fits_alone(q, at, &i) {
+        return None;
+    }
     let stretch = within != Within::Call;
     match i.op() {
         Some(Op::Jump | Op::JumpX) => {}
@@ -3698,6 +3961,9 @@ fn op_refusal<L: Lang>(q: &Frozen<L>, at: usize, i: crate::bytecode::Insn, depth
         Some(Op::Call) => {
             if i.b() == 0 || !(1..=2).contains(&i.c()) {
                 return Some(Why::Arity(at));
+            }
+            if !only_calls(q, at) {
+                return Some(Why::Callees(at));
             }
             // Evaluation tells whether a native, or a function the stretch does not make, will do.
             let native = stretch && q.jit.native_at(at).is_some_and(|s| !matches!(s.what, NativeUse::Raw(_)));
@@ -3727,6 +3993,7 @@ fn op_refusal<L: Lang>(q: &Frozen<L>, at: usize, i: crate::bytecode::Insn, depth
         }
         Some(Op::SetUpvalCell | Op::SetCell) if L::JIT.is_some_and(|j| j.cell.is_some_and(|c| c.packed.is_some())) => {}
         Some(Op::NewCell | Op::NewClosure | Op::SetIndex) if stretch => {}
+        Some(Op::SetGlobal) if stretch && L::JIT_GLOBAL_SET.is_some() => {}
         Some(Op::PowK) if analyze::squares(q, &i) => {}
         Some(
             Op::Nop | Op::Capture | Op::Move | Op::LoadNil | Op::LoadBool | Op::LoadK | Op::GetField | Op::GetIndex | Op::SetField
@@ -3745,6 +4012,7 @@ fn op_refusal<L: Lang>(q: &Frozen<L>, at: usize, i: crate::bytecode::Insn, depth
             ExtJit::LeafRead { .. } | ExtJit::Equal { .. } | ExtJit::LeafBranch { idle: Some(_), .. } | ExtJit::Move { .. }
                 | ExtJit::Int32 { .. }
         ) => {}
+        None if within == Within::Points && steps::is_leaf::<L>(&i) => {}
         None => return Some(Why::Ext(i.opcode(), at)),
     }
     None

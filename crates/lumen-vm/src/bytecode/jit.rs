@@ -54,6 +54,7 @@ mod hint;
 mod layout;
 pub(super) mod profile;
 pub mod record;
+mod steps;
 pub mod boxes;
 pub mod text;
 mod trace;
@@ -392,6 +393,9 @@ pub struct SequenceSpec<L: super::Lang> {
     /// `start_entries(lang, over)`: the position where a loop over the value in the word `over` starts
     /// when it goes over its entries, a NaN when it does not.
     pub start_entries: Option<unsafe extern "C" fn(*mut u8, u64) -> f64>,
+    /// Guards that a loop over an iterator the language just made is what [`RecordKind::loops`] tells: as
+    /// `closes`.
+    pub usual_entries: CloseFn<L>,
     /// Whether the elements from a negative position on are made of two values each.
     pub pairs: fn(f64) -> bool,
     /// What those are.
@@ -620,6 +624,9 @@ pub struct ElemSpec {
     /// The store of any value under any key, as a call with the container, the value and the key.
     /// It needs the ordinary store where the element was a value with a handle.
     pub set_key: Option<WordFn>,
+    /// That store of any value over any other, or where there was none. It gives what was under the
+    /// key, which is the caller's then.
+    pub put: Option<WordFn>,
     pub words: PackFns,
     /// The tags of values with elements the emitters find; they send every other one to `miss`.
     pub tags: u64,
@@ -935,8 +942,16 @@ pub enum GlobalAt {
     At(lumen_codegen::Value, i32),
 }
 
-/// [`Lang::JIT_GLOBAL_SET`]: `(fb, view, pins, p, pc, lang, words, miss)`, gives the address and offset of the
-/// value.
+/// Where a `SetGlobal` stores.
+#[derive(Clone, Copy)]
+pub enum GlobalPlace {
+    /// The value is at an address and an offset.
+    Value(lumen_codegen::Value, i32),
+    /// Its word is at an address, one like those of [`Lang::JIT_SLOT_FIELD`].
+    Word(lumen_codegen::Value),
+}
+
+/// [`Lang::JIT_GLOBAL_SET`]: `(fb, view, pins, p, pc, lang, words, miss)`.
 pub type GlobalSetFn<L> = for<'f, 'p> fn(
     &mut lumen_codegen::FunctionBuilder<'f>,
     &<L as super::Lang>::JitView,
@@ -946,7 +961,7 @@ pub type GlobalSetFn<L> = for<'f, 'p> fn(
     lumen_codegen::Value,
     Bound,
     lumen_codegen::Block,
-) -> Option<(lumen_codegen::Value, i32)>;
+) -> Option<GlobalPlace>;
 
 /// [`Lang::JIT_GLOBAL_GET`]: `(fb, view, pins, p, pc, lang, words, miss)`.
 pub type GlobalGetFn<L> = for<'f, 'p> fn(
@@ -989,6 +1004,8 @@ pub struct FieldSet<I: 'static> {
     /// `plain_put(fb, at, word)`: overwrite the field `plain_ref` found with `word` (encoding
     /// [`IcFieldSpec::words`]), a value that needs no release either.
     pub plain_put: for<'f> fn(&mut lumen_codegen::FunctionBuilder<'f>, lumen_codegen::Value, lumen_codegen::Value),
+    /// `adds(view, cells)`: whether the cells have such states.
+    pub adds: fn(*const u8, *const std::cell::Cell<I>) -> bool,
     /// `create(fb, view, cells, obj, word, miss)`: add the field as the cells' creation states
     /// record, holding `word` (encoding [`IcFieldSpec::words`]; its reference moves in). `view` is
     /// the [`Lang::JitView`].
@@ -1628,6 +1645,11 @@ pub trait RecordKind: std::any::Any {
     fn list(&self) -> bool {
         false
     }
+    /// It is an iterator, and a loop over it one over the entries of its first field from this position
+    /// ([`SequenceSpec::entry`]).
+    fn loops(&self) -> Option<f64> {
+        None
+    }
     /// Memory of the language's own that making it may write.
     fn writes(&self) -> &'static [lumen_codegen::ir::AliasClass];
     /// Write the object whose fields hold the values at `values`, so many, left there, over the value
@@ -1702,19 +1724,35 @@ pub struct WordFn {
     pub caches: &'static [lumen_codegen::ir::AliasClass],
     /// Whether it may release a value that something kept until then, and with it any object.
     pub releases: bool,
+    /// What it makes that code can leave out.
+    pub makes: Option<WordMakes>,
+}
+
+/// The object that a [`WordFn`] makes of its receiver and its arguments, which are its fields.
+#[derive(Clone, Copy)]
+pub struct WordMakes {
+    pub of: fn() -> Rc<dyn RecordKind>,
+    /// `guard(fb, words, miss)`: that it makes one of `words`, those of [`WordFn::call`].
+    pub guard: fn(&mut lumen_codegen::FunctionBuilder<'_>, [lumen_codegen::Value; 3], lumen_codegen::Block),
 }
 
 /// The words of the elements of a list not made yet ([`crate::bytecode::jit::EachList::room`]), and
 /// of the entry a loop is at ([`crate::bytecode::jit::SequenceSpec::entry`]).
 pub const ROOM_CLASS: lumen_codegen::ir::AliasClass = lumen_codegen::ir::AliasClass(8);
 
-/// An extension instruction that is the call of a [`WordFn`]: the receiver is in the register `first`, as
-/// many arguments as it takes are behind it, and the result goes to `dst`.
+/// An extension instruction that is the call of a [`WordFn`] with all the arguments it takes.
 #[derive(Clone, Copy)]
 pub struct ExtWords {
     pub call: WordFn,
-    pub first: u8,
+    /// The registers of the receiver and of the arguments.
+    pub from: [u8; 3],
     pub dst: u8,
+}
+
+impl ExtWords {
+    pub(super) fn reads(&self) -> &[u8] {
+        &self.from[..1 + self.call.args as usize]
+    }
 }
 
 /// What a [`WordFn`] gives.
@@ -1723,6 +1761,8 @@ pub enum WordGives {
     /// A value something else keeps.
     Kept,
     Number,
+    /// A boolean.
+    Truth,
     /// A value that is the caller's.
     Own,
 }
@@ -1862,6 +1902,8 @@ pub(super) struct Slab<L: Lang> {
     pub(super) rebuilt: bool,
     /// How many frames lie above the one whose native code left.
     pub(super) above: u32,
+    /// Registers for an instruction that runs without a frame, empty while none does.
+    room: Vec<L::Value>,
 }
 
 impl<L: Lang> Default for Slab<L> {
@@ -1874,6 +1916,7 @@ impl<L: Lang> Default for Slab<L> {
             ctx: Box::new(Ctx { lang: std::ptr::null_mut(), th: std::ptr::null_mut() }),
             rebuilt: false,
             above: 0,
+            room: Vec::new(),
         }
     }
 }
@@ -1935,6 +1978,14 @@ impl<L: Lang> Slab<L> {
         let count = SLAB_FRAMES.min(self.buf.capacity() - self.buf.len());
         self.buf.extend((0..count).map(|_| Frame { interp: context, ..blank_frame::<L>() }));
         self.free()
+    }
+
+    /// As many empty registers as an instruction can name.
+    fn room(&mut self) -> *mut L::Value {
+        if self.room.is_empty() {
+            self.room.resize_with(256, L::Value::default);
+        }
+        self.room.as_mut_ptr()
     }
 
     /// Have what runs below the code of `f` use the frames past it. What it gives is the `top` to put

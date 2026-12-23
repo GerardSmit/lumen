@@ -64,20 +64,20 @@ pub(crate) fn word_fn(f: NativeFn) -> Option<lumen_vm::bytecode::jit::WordFn> {
     use crate::bytecode::shared::emit::layout::{push_word, ELEMENT_WRITES, ENTRY_WRITES};
     use lumen_vm::bytecode::jit::{WordFn, WordGives::Kept};
     if f as usize == super::nf_array_push as NativeFn as usize {
-        return Some(WordFn { call: word_push, inline: Some(push_word), args: 1, writes: ELEMENT_WRITES, caches: &[], least: 1, gives: Kept, releases: false });
+        return Some(WordFn { call: word_push, inline: Some(push_word), args: 1, writes: ELEMENT_WRITES, caches: &[], least: 1, gives: Kept, releases: false, makes: None });
     }
     if f as usize == super::flat_append as NativeFn as usize {
-        return Some(WordFn { call: word_flat_append, inline: None, args: 2, writes: ELEMENT_WRITES, caches: &[], least: 2, gives: Kept, releases: false });
+        return Some(WordFn { call: word_flat_append, inline: None, args: 2, writes: ELEMENT_WRITES, caches: &[], least: 2, gives: Kept, releases: false, makes: None });
     }
     if f as usize == insert::map_set as NativeFn as usize {
-        return Some(WordFn { call: word_map_set, inline: None, args: 2, writes: ENTRY_WRITES, caches: &[], least: 2, gives: Kept, releases: false });
+        return Some(WordFn { call: word_map_set, inline: None, args: 2, writes: ENTRY_WRITES, caches: &[], least: 2, gives: Kept, releases: false, makes: None });
     }
     if f as usize == insert::set_add as NativeFn as usize {
-        return Some(WordFn { call: word_set_add, inline: None, args: 1, writes: ENTRY_WRITES, caches: &[], least: 1, gives: Kept, releases: false });
+        return Some(WordFn { call: word_set_add, inline: None, args: 1, writes: ENTRY_WRITES, caches: &[], least: 1, gives: Kept, releases: false, makes: None });
     }
     for (getter, call) in [(strong::map_size as NativeFn, word_size::<true> as unsafe extern "C" fn(_, _, _, _) -> _), (strong::set_size, word_size::<false>)] {
         if f as usize == getter as usize {
-            return Some(WordFn { call, inline: None, args: 0, writes: &[], caches: &[], least: 0, gives: lumen_vm::bytecode::jit::WordGives::Number, releases: false });
+            return Some(WordFn { call, inline: None, args: 0, writes: &[], caches: &[], least: 0, gives: lumen_vm::bytecode::jit::WordGives::Number, releases: false, makes: None });
         }
     }
     let call = match lookup::number(f)? {
@@ -88,7 +88,7 @@ pub(crate) fn word_fn(f: NativeFn) -> Option<lumen_vm::bytecode::jit::WordFn> {
         lookup::WEAK_MAP_HAS => word_read::<{ lookup::WEAK_MAP_HAS }>,
         _ => word_read::<{ lookup::WEAK_SET_HAS }>,
     };
-    Some(WordFn { call, inline: None, args: 1, writes: &[], caches: &[], least: 1, gives: Kept, releases: false })
+    Some(WordFn { call, inline: None, args: 1, writes: &[], caches: &[], least: 1, gives: Kept, releases: false, makes: None })
 }
 
 /// `ElemSpec::append` of arrays.
@@ -102,6 +102,7 @@ pub(crate) const APPEND: lumen_vm::bytecode::jit::WordFn = lumen_vm::bytecode::j
     writes: crate::bytecode::shared::emit::layout::ELEMENT_WRITES,
     caches: &[],
     releases: false,
+    makes: None,
 };
 
 /// `ElemSpec::get_key` of objects.
@@ -115,6 +116,7 @@ pub(crate) const GET_KEY: lumen_vm::bytecode::jit::WordFn = lumen_vm::bytecode::
     writes: &[],
     caches: crate::bytecode::shared::emit::layout::KEY_MEMO,
     releases: false,
+    makes: None,
 };
 
 /// `ElemSpec::set_key` of objects.
@@ -128,6 +130,21 @@ pub(crate) const SET_KEY: lumen_vm::bytecode::jit::WordFn = lumen_vm::bytecode::
     writes: crate::bytecode::shared::emit::layout::PROPERTY_WRITES,
     caches: crate::bytecode::shared::emit::layout::KEY_MEMO,
     releases: false,
+    makes: None,
+};
+
+/// `ElemSpec::put` of objects.
+#[cfg(feature = "jit")]
+pub(crate) const PUT: lumen_vm::bytecode::jit::WordFn = lumen_vm::bytecode::jit::WordFn {
+    call: word_put,
+    inline: None,
+    args: 2,
+    least: 2,
+    gives: lumen_vm::bytecode::jit::WordGives::Own,
+    writes: crate::bytecode::shared::emit::layout::PUT_WRITES,
+    caches: &[],
+    releases: false,
+    makes: None,
 };
 
 /// The value the word `bits` names, whose count stays with the word's owner.
@@ -210,6 +227,18 @@ unsafe extern "C" fn word_set_key(lang: *mut u8, this: u64, v: u64, key: u64) ->
         _ => false,
     };
     kept_word(stored.then_some(Value::Undefined))
+}
+
+#[cfg(feature = "jit")]
+unsafe extern "C" fn word_put(lang: *mut u8, this: u64, v: u64, key: u64) -> u64 {
+    let i = &mut (*(lang as *mut crate::bytecode::shared::JsLang)).0;
+    let (this, v, key) = (borrowed(this), borrowed(v), borrowed(key));
+    let Value::Obj(o) = &*this else { return kept_word(None) };
+    super::string_words::own_word(match &*key {
+        Value::Str(k) => i.replace_str(o, k, (*v).clone()).ok().map(Option::unwrap_or_default),
+        Value::Num(n) => i.replace_elem(o, *n, (*v).clone()),
+        _ => None,
+    })
 }
 
 /// The object in the word `this`.

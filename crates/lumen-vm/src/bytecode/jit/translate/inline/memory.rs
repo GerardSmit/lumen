@@ -4,7 +4,7 @@
 use super::*;
 use super::super::memory::payload;
 use super::super::{Action, Region};
-use crate::bytecode::jit::{Frame, MemoryBase, MemoryOp, MemWidth};
+use crate::bytecode::jit::{Frame, GlobalPlace, MemoryBase, MemoryOp, MemWidth};
 use crate::exec::native::PTR_MEM;
 
 #[derive(Clone, Copy)]
@@ -20,41 +20,38 @@ enum Write {
 }
 
 impl<'a, L: Lang> Tr<'a, '_, L> {
-    /// `SetGlobal a, k` through [`Lang::JIT_GLOBAL_SET`], of a value over one that need no release.
+    /// `SetGlobal a, k` through [`Lang::JIT_GLOBAL_SET`].
     pub(in super::super) fn global_set(&mut self, pc: usize, insn: &crate::bytecode::Insn) -> Result<(), String> {
         let emit = L::JIT_GLOBAL_SET.ok_or("no global emitter")?;
         let slow = self.fb.create_block();
         let v = self.own_value(insn.a());
         let words = self.own_words();
         let to = self.host.and_then(|host| emit(&mut self.fb, host, &mut self.pins, self.p.whole(), pc, self.lang, words, slow)).filter(|_| matches!(v, Iv::Num(_) | Iv::Reg(_)));
-        let Some((p, o)) = to else {
-            self.fb.jump(slow, &[]);
-            self.fb.switch_to_block(slow);
-            return self.generic(pc, insn);
-        };
-        self.global_at(p);
         let join = self.fb.create_block();
-        let old = self.fb.load(MemKind::I32U8, p, o);
-        let ok = self.in_mask(self.spec.trivial, old);
-        self.guard_or(ok, slow);
-        match v {
-            Iv::Num(x) => {
-                let tag = self.i64c(self.spec.num_tag as i64);
-                self.fb.store(MemKind::I64, p, tag, o);
-                self.fb.store(MemKind::F64, p, x, o + PAYLOAD);
+        match (to, L::JIT_SLOT_FIELD) {
+            (Some(GlobalPlace::Word(at)), Some(spec)) => self.slot_store(spec, at, insn.a(), slow, join)?,
+            (Some(GlobalPlace::Value(p, o)), _) => {
+                self.global_at(p);
+                if let Iv::Num(x) = v {
+                    let old = self.fb.load(MemKind::I32U8, p, o);
+                    let ok = self.in_mask(self.spec.trivial, old);
+                    self.guard_or(ok, slow);
+                    let tag = self.i64c(self.spec.num_tag as i64);
+                    self.fb.store(MemKind::I64, p, tag, o);
+                    self.fb.store(MemKind::F64, p, x, o + PAYLOAD);
+                } else {
+                    let past = self.ptrc(o.into());
+                    let at = self.fb.binary(BinaryOp::Iadd, p, past);
+                    self.value_store(insn.a(), at, MemFlags::new(L::JIT_GLOBAL_CLASS), slow)?;
+                }
+                self.fb.jump(join, &[]);
             }
             _ => {
-                let tag = self.tag(insn.a());
-                let ok = self.in_mask(self.spec.trivial, tag);
-                self.guard_or(ok, slow);
-                let (s, r) = (self.slots(), Self::roff(insn.a()));
-                for half in [0, 8] {
-                    let w = self.fb.load(MemKind::I64, s, r + half);
-                    self.fb.store(MemKind::I64, p, w, o + half);
-                }
+                self.fb.jump(slow, &[]);
+                self.fb.switch_to_block(slow);
+                return self.generic(pc, insn);
             }
         }
-        self.fb.jump(join, &[]);
         self.fb.switch_to_block(slow);
         self.fb.mark_cold();
         self.generic(pc, insn)?;

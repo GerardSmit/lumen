@@ -83,7 +83,7 @@ fn in_ranges(r: Option<&'static [(u32, u32)]>, cp: u32) -> bool {
 }
 
 fn gcb_class(cp: u32) -> Gcb {
-    use crate::unicode_props::lookup;
+    use lumen_common::unicode_props::lookup;
     match cp {
         0x0D => return Gcb::Cr,
         0x0A => return Gcb::Lf,
