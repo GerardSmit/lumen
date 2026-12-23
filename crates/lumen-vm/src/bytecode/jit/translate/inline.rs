@@ -3364,30 +3364,37 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             }
         }
         let cell = self.spec.cell?;
-        let writes = &s.writes;
-        let written = writes.iter().rev().find_map(|w| match *w {
-            Write::Cell { cell, word, .. } if cell.same(c) => Some(word),
+        let written = s.writes.iter().enumerate().rev().find_map(|(k, w)| match *w {
+            Write::Cell { cell, ptr, word } if cell.same(c) => Some((k + 1, ptr, word)),
             _ => None,
         });
-        if let Some(word) = written {
-            return Some(Iv::Word(word, cell.packed?));
-        }
-        let ptr = self.cell_handle(c, bail)?;
-        let Some(words) = cell.packed else {
-            for w in writes {
-                if let Write::Cell { ptr: other, .. } = *w {
-                    let apart = self.fb.icmp(IntCC::Ne, ptr, other);
-                    self.guard_or(apart, bail);
-                }
-            }
-            return Some(Iv::Mem(ptr, (cell.offset)()));
+        let (since, ptr, written) = match written {
+            Some((k, ptr, word)) => (k, ptr, Some(word)),
+            None => (0, self.cell_handle(c, bail)?, None),
         };
-        let mut held = self.fb.load_with(MemKind::I64, ptr, (cell.offset)(), MemFlags::new(cell.class).stable());
-        for w in writes {
-            if let Write::Cell { ptr: other, word, .. } = *w {
-                let same = self.fb.icmp(IntCC::Eq, ptr, other);
-                held = self.fb.select(same, word, held);
+        // Two values may be the same cell.
+        let others: Vec<(V, V)> = s.writes[since..]
+            .iter()
+            .filter_map(|w| if let Write::Cell { ptr: other, word, .. } = *w { Some((other, word)) } else { None })
+            .collect();
+        let Some(words) = cell.packed else {
+            for &(other, _) in &others {
+                let apart = self.fb.icmp(IntCC::Ne, ptr, other);
+                self.guard_or(apart, bail);
             }
+            return written.is_none().then(|| Iv::Mem(ptr, (cell.offset)()));
+        };
+        let mut held = match written {
+            Some(word) => word,
+            None => self.fb.load_with(MemKind::I64, ptr, (cell.offset)(), MemFlags::new(cell.class).stable()),
+        };
+        for (other, word) in others {
+            held = if other == ptr {
+                word
+            } else {
+                let same = self.fb.icmp(IntCC::Eq, ptr, other);
+                self.fb.select(same, word, held)
+            };
         }
         Some(Iv::Word(held, words))
     }
