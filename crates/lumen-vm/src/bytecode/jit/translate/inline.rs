@@ -2218,6 +2218,9 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             Op::GetField => {
                 let fs = L::JIT_FIELD.filter(|f| f.words.layout.word_size == 8)?;
                 let obj = self.read(body, s, ib)?;
+                if let Some(getter) = self.known_getter(q, i.k(), obj) {
+                    return self.computed_field(body, s, at, &i, obj, Some(getter), budget);
+                }
                 if let Iv::Rec(rec) = obj {
                     let v = self.record_field(s, rec, q.names(i.k()), bail)?;
                     Self::set(s, ia, v)?;
@@ -2231,9 +2234,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     Self::set(s, ia, v)?;
                     return Some(Flow::Next);
                 }
-                if let Some(v) = self.computed_field(body, s, at, &i, obj, budget) {
-                    Self::set(s, ia, v)?;
-                    return Some(Flow::Next);
+                if gets(q, at + i.len as usize - 1, true) {
+                    return self.computed_field(body, s, at, &i, obj, None, budget);
                 }
                 let key = self.key_of(q, i.k());
                 let known = s.reads.iter().find(|r| r.key == key && r.obj.same(obj)).map(|r| r.value);
@@ -2475,6 +2477,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     fn known_value(&mut self, s: &State, what: Known, bail: Block) -> Option<Iv> {
         let words = L::JIT_FIELD?.words;
         match what {
+            Known::Getter(_) => return None,
             Known::Word(w) => {
                 let unit = self.unit;
                 if let Some(v) = unit.value(w) {
@@ -2496,7 +2499,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     /// The word of the value of a place, past the guard of what is known of that.
     pub(super) fn known_word(&mut self, what: Known) -> V {
         match what {
-            Known::Word(w) => self.i64c(w as i64),
+            Known::Word(w) | Known::Getter(w) => self.i64c(w as i64),
             Known::Place(at) => {
                 let at = self.ptrc(at as i64);
                 let class = L::JIT_SLOT_FIELD.map_or(AliasClass::HEAP, |f| f.class);
@@ -2980,27 +2983,79 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         Some(words)
     }
 
-    /// The field that the instruction at `at` of `body` reads from `obj` by calling a function, run in
-    /// place.
-    fn computed_field(&mut self, body: &Body<'_, L>, s: &mut State, at: usize, i: &crate::bytecode::Insn, obj: Iv, budget: &mut usize) -> Option<Iv> {
+    /// The word of the function that reading field `k` of `q` of `obj` calls when that is known while compiling,
+    /// with what tells that it is still.
+    fn known_getter(&self, q: &Frozen<L>, k: usize, obj: Iv) -> Option<(u64, Steady)> {
+        let host = self.host.filter(|_| !self.aot)?;
+        let steady = match obj {
+            Iv::Rec(r) => {
+                let (of, host) = (&self.stretch.records[r].of, std::ptr::from_ref(host).cast());
+                if of.field(q.names(k)).is_some() {
+                    return None;
+                }
+                of.inherited(host, q.names(k))?
+            }
+            Iv::Word(w, _) => L::JIT_STEADY_FIELD?(host, self.fb.func.const_bits(w)?, q.whole(), k)?,
+            _ => return None,
+        };
+        let Known::Getter(word) = steady.what else { return None };
+        Some((word, steady))
+    }
+
+    /// Evaluate the instruction `i` at `at` of `body`, which reads a field of `obj` by calling a function: the
+    /// one that is `known`, or the one that its site found.
+    #[allow(clippy::too_many_arguments)]
+    fn computed_field(
+        &mut self, body: &Body<'_, L>, s: &mut State, at: usize, i: &crate::bytecode::Insn, obj: Iv, known: Option<(u64, Steady)>,
+        budget: &mut usize,
+    ) -> Option<Flow> {
         let fs = L::JIT_FIELD?;
         let getter = fs.getter.filter(|_| !self.aot)?;
-        let last = at + i.len as usize - 1;
-        if let Some((site, f)) = body.q.jit.word_at(last) {
-            let addr = self.value_addr(obj, fs.tags, body.bail.get())?;
-            let cells = body.q.ic(i.ic());
-            let w = getter(&mut self.fb, cells, addr, body.bail.get())?;
-            let same = self.iv_is(Iv::Word(w, fs.words), site.word.0, site.word.1)?;
-            self.guard_or(same, body.bail.get());
-            self.pin(site.pin);
-            return self.word_call(body, s, (at, last + 1, Some(i.a())), f, Some(obj), &[]);
+        let (last, bail) = (at + i.len as usize - 1, body.bail.get());
+        let native = body.q.jit.word_at(last);
+        let settled = known.as_ref().and_then(|known| body.q.settled(at, known.0)).map(|known| known.function());
+        let to = settled.or_else(|| body.q.jit.callee_at(last));
+        if native.is_none() && to.is_none() {
+            return None;
         }
-        let r = body.q.jit.callee_at(last)?;
-        leaf_ways(r, body.depth + 1, Within::Call).as_ref().as_ref().ok().filter(|w| w.words <= *budget)?;
-        let addr = self.value_addr(obj, fs.tags, body.bail.get())?;
-        let cells = body.q.ic(i.ic());
-        let f = getter(&mut self.fb, cells, addr, body.bail.get())?;
-        self.in_place(body, s, at, r, Iv::Word(f, fs.words), Some(obj), Vec::new(), None, budget)
+        let f = match known {
+            Some((word, steady)) => {
+                steady.guard(&mut self.fb, bail);
+                self.i64c(word as i64)
+            }
+            None => {
+                let addr = self.value_addr(obj, fs.tags, bail)?;
+                getter(&mut self.fb, body.q.ic(i.ic()), addr, bail)?
+            }
+        };
+        let f = Iv::Word(f, fs.words);
+        if let Some((site, native)) = native.filter(|_| settled.is_none()) {
+            let same = self.iv_is(f, site.word.0, site.word.1)?;
+            self.guard_or(same, bail);
+            self.pin(site.pin);
+            let v = self.word_call(body, s, (at, last + 1, Some(i.a())), native, Some(obj), &[])?;
+            Self::set(s, i.a(), v)?;
+            return Some(Flow::Next);
+        }
+        let to = to?;
+        if leaf_ways(to, body.depth + 1, Within::Call).as_ref().as_ref().is_ok_and(|ways| ways.words <= *budget) {
+            let before = (self.fb.mark(), self.stretch.kept(), s.clone(), *budget);
+            if let Some(v) = self.in_place(body, s, at, to, f, Some(obj), Vec::new(), None, budget) {
+                Self::set(s, i.a(), v)?;
+                return Some(Flow::Next);
+            }
+            let (mark, kept, state, left) = before;
+            self.fb.abandon(mark);
+            self.stretch.back_to(kept);
+            self.stretch.unstick();
+            body.bail.set(bail);
+            (*s, *budget) = (state, left);
+        }
+        if !self.may_call(body) || !called_on_words(body.q, at, 0, to) || !self.takes() {
+            return None;
+        }
+        let call = crate::bytecode::Insn { word: crate::bytecode::insn::abc(Op::Call as u8, i.a() as u8, 1, 2), aux: 0, aux2: 0, len: i.len };
+        self.call_words(body, s, words::Call { at, i: call, to: Some(to), callee: f, sure: false, passes: false, recv: Some(obj), args: Vec::new() })
     }
 
     /// How to read the field that constant `k` of the prototype at `q` names by its name, for a site
@@ -4423,6 +4478,11 @@ fn no_number<L: Lang>(q: &Frozen<L>, at: usize, r: usize, sums: usize) -> bool {
     false
 }
 
+/// Whether evaluation may do what the `GetField` of `q` whose last word is at `last` calls.
+fn gets<L: Lang>(q: &Frozen<L>, last: usize, stretch: bool) -> bool {
+    q.jit.callee_at(last).is_some() || stretch && q.jit.word_at(last).is_some()
+}
+
 /// Whether the call at `at` of `q` does no more than call.
 fn only_calls<L: Lang>(q: &Frozen<L>, at: usize) -> bool {
     L::JIT_LATE.is_none_or(|late| (late.site)(q.whole(), at))
@@ -4483,7 +4543,7 @@ fn op_refusal<L: Lang>(q: &Frozen<L>, at: usize, i: crate::bytecode::Insn, depth
         Some(Op::GetGlobal) if L::JIT_LEAF_GLOBAL.is_some() => {}
         Some(Op::Add) if !(stretch && L::JIT_JOIN.is_some()) && adds_no_numbers(q, at, &i) => return Some(Why::Op(Op::Add, at)),
         Some(Op::GetField)
-            if L::JIT_FIELD.is_some_and(|f| (f.calls)(q.ic(i.ic())) && (f.getter.is_none() || q.jit.callee_at(at + i.len as usize - 1).is_none())) =>
+            if L::JIT_FIELD.is_some_and(|f| (f.calls)(q.ic(i.ic())) && (f.getter.is_none() || !gets(q, at + i.len as usize - 1, stretch))) =>
         {
             return Some(Why::Op(Op::GetField, at));
         }

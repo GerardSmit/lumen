@@ -220,9 +220,9 @@ impl RecordKind for Instances {
         view.steady(self.inherits_in(view, name)?.value?)
     }
 
-    fn inherits(&self, look: *const u8, name: FieldName) -> Option<u64> {
+    fn inherits(&self, look: *const u8, name: FieldName) -> Option<Known> {
         let (name, false, None) = self.named(name)? else { return None };
-        word_of(facts::lookup(&object_of(self.family.proto)?, name, Look::at(look).given.as_ref()?)?)
+        facts::lookup(&object_of(self.family.proto)?, name, Look::at(look).given.as_ref()?)
     }
 
     // What it has of the engine is only used and dropped on the thread of that.

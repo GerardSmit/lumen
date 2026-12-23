@@ -5004,9 +5004,6 @@ impl Interp {
                     if is_getter && !p.getter().is_some_and(|g| matches!(g, Value::Obj(_))) {
                         return None; // no getter: [[Get]] answers `undefined`
                     }
-                    if is_getter && recv_shape == VIEW_SHAPE {
-                        return None; // [[Get]] computes what the usual ones do
-                    }
                     let v = if is_getter {
                         Value::Undefined
                     } else {

@@ -18,6 +18,8 @@ const PROTO: u8 = 3;
 const VARIABLE: u8 = 4;
 /// There is a writable data property `name`.
 const WRITABLE: u8 = 5;
+/// The accessor property `name` at `place` has the getter `word`.
+const GETTER: u8 = 6;
 
 /// How often facts about one place may end before they are not relied on again: a value of any kind,
 /// a function, and where a value is.
@@ -66,6 +68,11 @@ fn proto_of(o: &Object) -> u64 {
 }
 
 impl Props {
+    /// The getter of the accessor property at `slot`, if it has one.
+    fn getter_at(&self, slot: usize) -> Option<Value> {
+        self.entry_at(slot).filter(|p| p.accessor())?.getter().filter(|f| matches!(f, Value::Obj(_))).cloned()
+    }
+
     /// [`Object::holds`] of a fact about the properties of the object at `at`.
     fn holds(&self, fact: &Fact, at: usize) -> bool {
         let slot = self.slot_of(&fact.name);
@@ -77,6 +84,7 @@ impl Props {
         let Some(slot) = slot.filter(|&s| s as u32 == fact.place) else { return false };
         match fact.kind {
             VALUE => self.data_word(slot) == Some(fact.word) && expect_value(self.shape(), fact.place, at),
+            GETTER => self.getter_at(slot).is_some_and(|f| PackedValue::bits_of(&f) == fact.word),
             _ => self.place_of(slot).is_some_and(|p| p as u64 == fact.word),
         }
     }
@@ -124,6 +132,17 @@ pub(crate) fn property(o: &Gc, name: &str, slot: usize, writes: bool, given: &Gi
     rely(o, given, (PLACE, at), name, place as u64).then_some(Known::Place(place))
 }
 
+/// The getter that reading the accessor property `name` of `o` at `slot` calls.
+fn getter(o: &Gc, name: &str, slot: usize, given: &Given<JsLang>) -> Option<Known> {
+    let f = o.try_borrow().ok()?.props.getter_at(slot)?;
+    let (word, at) = (PackedValue::bits_of(&f), slot as u32);
+    if o.ended(at) >= TRIES_FUNCTION || !rely(o, given, (GETTER, at), name, word) {
+        return None;
+    }
+    given.keep(f);
+    Some(Known::Getter(word))
+}
+
 /// The object from `o` on up its prototypes that has a property `name`, with its slot, `lacking` having
 /// taken each before it. `None` when one of them does not tell or `lacking` refuses it.
 fn find(o: &Gc, name: &str, mut lacking: impl FnMut(&Gc) -> bool) -> Option<Option<(Gc, usize)>> {
@@ -157,7 +176,7 @@ pub(crate) fn lookup(o: &Gc, name: &str, given: &Given<JsLang>) -> Option<Known>
         return None;
     }
     match find(o, name, |o| lacks(o, name, given))? {
-        Some((o, slot)) => property(&o, name, slot, false, given),
+        Some((o, slot)) => property(&o, name, slot, false, given).or_else(|| getter(&o, name, slot, given)),
         None => Some(Known::Word(PackedValue::bits_of(&Value::Undefined))),
     }
 }

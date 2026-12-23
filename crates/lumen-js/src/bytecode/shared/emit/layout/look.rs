@@ -170,12 +170,11 @@ impl Look {
         word
     }
 
-    /// Look at the field that constant `k` of `p` names, of `object`; the word it holds if that is
-    /// expected to stay.
-    pub(crate) fn look_field(&mut self, object: u64, p: &JsProto, k: usize) -> Option<u64> {
+    /// Look at the field that constant `k` of `p` names, of `object`: what is expected to stay of it.
+    pub(crate) fn look_field(&mut self, object: u64, p: &JsProto, k: usize) -> Option<Known> {
         let known = facts::lookup(&object_of(object)?, field_text(p, k)?, self.given.as_ref()?)?;
         self.fields.insert((object, k), known);
-        word_of(known)
+        Some(known)
     }
 
     /// Look at the class in the word `class`, which `instanceof` gets.
@@ -266,8 +265,8 @@ impl Look {
     }
 
     /// The word that reading `name` of an array is expected to give.
-    pub(crate) fn array_reads(&self, name: &str) -> Option<u64> {
-        word_of(of_arrays(self.array_word, name, self.given.as_ref()?)?)
+    pub(crate) fn array_reads(&self, name: &str) -> Option<Known> {
+        of_arrays(self.array_word, name, self.given.as_ref()?)
     }
 }
 

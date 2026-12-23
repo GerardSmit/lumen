@@ -1317,9 +1317,9 @@ pub trait Lang: Sized + 'static {
     /// Add to `look` what the emitters need to know for the instruction `insn` at `pc` of `p`: one of
     /// the language, or a read or write of a global, of a field or of a captured cell. `object`: the
     /// object of the field or the cell, or the first argument of a [`Lang::jit_ext_words`], if code will be
-    /// compiled to know it. The word of the value that code will be compiled to know the instruction reads.
+    /// compiled to know it. What code will be compiled to know of what the instruction reads.
     #[cfg(feature = "jit")]
-    fn jit_look(&mut self, look: &mut Self::JitLook, p: &Proto<Self>, pc: usize, insn: &Insn, object: Option<u64>) -> Option<u64> {
+    fn jit_look(&mut self, look: &mut Self::JitLook, p: &Proto<Self>, pc: usize, insn: &Insn, object: Option<u64>) -> Option<super::jit::Known> {
         let _ = (look, p, pc, insn, object);
         None
     }

@@ -44,7 +44,7 @@ pub(crate) const SHAPE_VIEW: u32 = lumen_vm::table::shapes::SHAPE_NONE;
 
 /// Whether a typed array may answer `name` itself, without a property of that name.
 pub(crate) fn answers(name: &str) -> bool {
-    matches!(name, "Infinity" | "NaN" | "length" | "byteLength" | "byteOffset" | "buffer")
+    matches!(name, "Infinity" | "NaN" | "length")
         || name.as_bytes().first().is_none_or(|b| b.is_ascii_digit() || matches!(b, b'-' | 0))
 }
 pub use lumen_vm::table::ShapeTableCensus;

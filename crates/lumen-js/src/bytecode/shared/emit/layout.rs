@@ -1373,7 +1373,8 @@ pub(crate) fn getter_word<'a>(
         fb.seal_block(hit);
         fb.seal_block(next);
         fb.switch_to_block(hit);
-        if !telling(chain[0]) {
+        // Only typed arrays have the shape of one.
+        if !telling(chain[0]) && chain[0] != crate::value::VIEW_SHAPE {
             exotic_is(fb, l, gc, PLAIN, miss);
         }
         let mut cur = gc;

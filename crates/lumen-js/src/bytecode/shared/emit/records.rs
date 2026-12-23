@@ -109,7 +109,7 @@ impl RecordKind for List {
         View::at(view).array_read(name)
     }
 
-    fn inherits(&self, look: *const u8, name: FieldName) -> Option<u64> {
+    fn inherits(&self, look: *const u8, name: FieldName) -> Option<lumen_vm::bytecode::jit::Known> {
         Look::at(look).array_reads(name_text(name)?)
     }
 

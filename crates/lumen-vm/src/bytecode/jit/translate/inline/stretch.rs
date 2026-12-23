@@ -785,6 +785,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             gain += match i.op() {
                 Some(Op::Call | Op::NewClosure) => 6,
                 Some(Op::GetField) if self.p.jit.callee_at(pc + i.len as usize - 1).is_some() => 6,
+                Some(Op::GetField) if self.p.jit.word_at(pc + i.len as usize - 1).is_some() => 4,
                 Some(Op::NewCell) => 4,
                 Some(Op::IterNext) => 3,
                 Some(Op::GetField | Op::GetIndex | Op::GetUpvalCell | Op::GetCell | Op::GetGlobal | Op::Eq | Op::Ne) => 1,

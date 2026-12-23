@@ -801,8 +801,25 @@ impl<L: Lang> Walker<'_, L> {
     }
 
     /// Look at the instruction `i` at `pc`, whose object is the value of `object`.
-    fn look(&mut self, pc: usize, i: &Insn, object: Option<u64>) -> Option<u64> {
+    fn look(&mut self, pc: usize, i: &Insn, object: Option<u64>) -> Option<Known> {
         self.lang.jit_look(&mut self.found.look, self.p, pc, i, object)
+    }
+
+    /// The word that the `GetField` `i` at `pc` reads from what is `on`, if that is known.
+    fn look_field(&mut self, pc: usize, i: &Insn, on: Option<Held>) -> Option<u64> {
+        let what = if let Some(Held::Of(kind)) = &on {
+            if self.first.is_none() {
+                self.look(pc, i, None);
+            }
+            kind.inherits(std::ptr::from_ref(&self.found.look).cast(), FieldName::Const(std::ptr::from_ref(self.p).cast(), i.k()))
+        } else {
+            self.look(pc, i, on.as_ref().and_then(Held::word))
+        };
+        if let Some(Known::Getter(word)) = what {
+            self.know(word);
+            self.settle((pc, pc + i.len as usize - 1), word, &|n| on.clone().filter(|_| n == 0), 0);
+        }
+        what?.word()
     }
 
     fn walk(mut self) -> Walk<L> {
@@ -834,12 +851,9 @@ impl<L: Lang> Walker<'_, L> {
                     self.call(pc, &i, &held);
                     None
                 }
-                Some(Op::GetField) if !first && matches!(held.at(i.b()), Some(Held::Of(_) | Held::Word(_))) => match held.at(i.b()) {
-                    Some(Held::Of(kind)) => {
-                        kind.inherits(std::ptr::from_ref(&self.found.look).cast(), FieldName::Const(std::ptr::from_ref(p).cast(), i.k()))
-                    }
-                    _ => self.look(pc, &i, of(i.b())),
-                },
+                Some(Op::GetField) if first || matches!(held.at(i.b()), Some(Held::Of(_) | Held::Word(_))) => {
+                    self.look_field(pc, &i, held.at(i.b()).cloned())
+                }
                 Some(_) if !first => self.first.and_then(|w| at(&w.gave, pc)).copied(),
                 Some(Op::NewClosure) => {
                     let child = &p.protos[i.du()];
@@ -861,12 +875,11 @@ impl<L: Lang> Walker<'_, L> {
                         if op == Op::SetUpvalCell {
                             self.found.varies.push(cell);
                         }
-                        self.look(pc, &i, Some(cell))
+                        self.look(pc, &i, Some(cell)).and_then(Known::word)
                     }
                     None => None,
                 },
-                Some(Op::GetGlobal | Op::SetGlobal | Op::SetField) => self.look(pc, &i, None),
-                Some(Op::GetField) => self.look(pc, &i, of(i.b())),
+                Some(Op::GetGlobal | Op::SetGlobal | Op::SetField) => self.look(pc, &i, None).and_then(Known::word),
                 None => {
                     self.make(pc, &i, &mut held);
                     self.gives(pc, &i, &held)

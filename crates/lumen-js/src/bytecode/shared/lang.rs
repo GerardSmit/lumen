@@ -124,7 +124,8 @@ impl JsLang {
                 crate::builtins::typedarray::win_fill(&mut self.0, o).then(|| self.0.plain_length(o))?
             });
         }
-        if let Some(v) = self.0.view_field(o, &name) {
+        // Of others the site finds the getter.
+        if let Some(v) = o.try_borrow().is_ok_and(|b| b.props.shape() != crate::value::VIEW_SHAPE).then(|| self.0.view_field(o, &name)).flatten() {
             return Some(v);
         }
         if ic.get().depth == crate::bytecode::IC_EMPTY {
@@ -1248,7 +1249,7 @@ impl Lang for JsLang {
     }
 
     #[cfg(feature = "jit")]
-    fn jit_look(&mut self, look: &mut Self::JitLook, p: &lumen_vm::bytecode::Proto<Self>, pc: usize, insn: &Insn, object: Option<u64>) -> Option<u64> {
+    fn jit_look(&mut self, look: &mut Self::JitLook, p: &lumen_vm::bytecode::Proto<Self>, pc: usize, insn: &Insn, object: Option<u64>) -> Option<lumen_vm::bytecode::jit::Known> {
         if insn.op().is_none() {
             look.look_made(&self.0, p, insn);
             if let Some(class) = object.filter(|_| crate::ir::runtime::is_instance_of(insn)) {
@@ -1261,7 +1262,7 @@ impl Lang for JsLang {
         }
         match insn.op() {
             Some(lumen_vm::bytecode::Op::GetField) => {}
-            Some(lumen_vm::bytecode::Op::GetUpvalCell) => return look.look_cell(object?),
+            Some(lumen_vm::bytecode::Op::GetUpvalCell) => return look.look_cell(object?).map(lumen_vm::bytecode::jit::Known::Word),
             Some(lumen_vm::bytecode::Op::SetUpvalCell) => {
                 look.write_cell(object?);
                 return None;
@@ -1270,7 +1271,7 @@ impl Lang for JsLang {
                 look.look_shapes(&self.0, insn.k(), site_ways(p.ic(insn.ic())));
                 return None;
             }
-            _ => return look.look_name(&self.0, p, pc, insn),
+            _ => return look.look_name(&self.0, p, pc, insn).map(lumen_vm::bytecode::jit::Known::Word),
         }
         look.look_kind(&self.0, p, (pc, insn.k()), site_ways(p.ic(insn.ic())));
         look.look_field(object?, p, insn.k())

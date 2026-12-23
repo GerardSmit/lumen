@@ -969,6 +969,15 @@ pub enum Known {
     Word(u64),
     /// The address of that word, which code reads and may write over.
     Place(usize),
+    /// Reading it calls the function of this word, with what it is read from for the receiver.
+    Getter(u64),
+}
+
+impl Known {
+    /// The word that code will know for the value.
+    pub fn word(self) -> Option<u64> {
+        if let Known::Word(word) = self { Some(word) } else { None }
+    }
 }
 
 impl Steady {
@@ -1828,9 +1837,9 @@ pub trait RecordKind: std::any::Any {
         let _ = (view, other, without);
         None
     }
-    /// The word of the value that reading `name` is expected to give, of none of its fields. Only the
+    /// What is known of reading `name`, which is that of none of its fields. Only the
     /// language's thread asks, while it looks at a function. `look` is the [`Lang::JitLook`].
-    fn inherits(&self, look: *const u8, name: FieldName) -> Option<u64> {
+    fn inherits(&self, look: *const u8, name: FieldName) -> Option<Known> {
         let _ = (look, name);
         None
     }
