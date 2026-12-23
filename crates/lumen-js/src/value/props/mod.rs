@@ -107,10 +107,10 @@ pub struct Props {
     /// absence, so the dense append/pop fast paths stand down. Only a truncation that leaves no
     /// such key ends it (sparse arrays are rare and stay sparse).
     pub(in crate::value) has_far: std::cell::Cell<bool>,
-    /// This `Props` belongs to an `Exotic::Array` object: canonical-index key inserts skip the
-    /// shape transition and land in the element region. Array shapes encode the *named*-key
-    /// sequence only — elements must not churn it: a stable shape is what lets
-    /// `arr.push(..)`/`arr.length` sites cache at all.
+    /// This `Props` belongs to an `Exotic::Array` object, or got a property under an index:
+    /// canonical-index key inserts skip the shape transition and land in the element region. The
+    /// shape encodes the *named*-key sequence only — elements must not churn it: a stable shape is
+    /// what lets `arr.push(..)`/`arr.length` sites cache at all.
     pub(in crate::value) elem_mode: std::cell::Cell<bool>,
     /// Slack tracking for `new`: when this map belongs to a constructor, the largest small
     /// named-property count its instances finished construction with (0 = unknown). Fresh
@@ -124,8 +124,8 @@ pub struct Props {
     /// [`Props::settle`]), with [`SHAPE_ODD`] or one of [`SHAPE_PLACE`] where
     /// that applies. Bumped to a child on new-key
     /// insert, to a fresh owned id on a structural removal or an owned-shape mutation. Only
-    /// consulted for non-exotic objects and named keys — array shapes encode the named-key
-    /// sequence only, so a shape match never says anything about elements.
+    /// consulted for named keys — shapes encode the named-key sequence only, so a shape match never
+    /// says anything about elements.
     pub(in crate::value) shape: std::cell::Cell<u32>,
     pub(in crate::value) entries: EntryVec,
 }

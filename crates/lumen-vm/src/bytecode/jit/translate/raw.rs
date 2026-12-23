@@ -82,7 +82,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         if want {
             self.raw_result(pc, (a, first, n), &entry, area, join);
         } else {
-            self.math_window(a, first, n);
+            self.math_window(a, first..a + 1 + n, n);
             self.fb.jump(join, &[]);
         }
 
@@ -198,20 +198,20 @@ impl<L: Lang> Tr<'_, '_, L> {
     fn raw_result(&mut self, pc: usize, (a, first, n): (usize, usize, usize), entry: &RawEntry, area: V, join: Block) {
         match entry.ret {
             Raw::Void => {
-                self.math_window(a, first, n);
+                self.math_window(a, first..a + 1 + n, n);
                 if L::UNIT_TAG != self.spec.nil_tag {
                     self.store_tag(a, L::UNIT_TAG);
                 }
             }
             Raw::F64 => {
                 let x = self.fb.load(MemKind::F64, area, 0);
-                self.math_window(a, first, n);
+                self.math_window(a, first..a + 1 + n, n);
                 self.raw_num(a, x);
             }
             Raw::Bool => {
                 let word = self.fb.load(MemKind::I64, area, 0);
                 let b = self.fb.convert(ConvOp::Wrap, Type::I32, word);
-                self.math_window(a, first, n);
+                self.math_window(a, first..a + 1 + n, n);
                 self.raw_bool(a, b);
             }
             raw @ (Raw::I32 | Raw::U32 | Raw::I64 | Raw::U64) => {
@@ -239,7 +239,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                         self.fb.switch_to_block(fits);
                     }
                 }
-                self.math_window(a, first, n);
+                self.math_window(a, first..a + 1 + n, n);
                 if self.floats_only() {
                     let x = self.fb.convert(ConvOp::FromSint, Type::F64, i);
                     self.raw_num(a, x);

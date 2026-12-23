@@ -143,11 +143,14 @@ const PURE: &[(&str, NativeFn, F64Op)] = &[
 fn math_table() -> MathTable {
     let mut fns: Vec<(usize, MathFn)> = PURE
         .iter()
-        .map(|&(_, f, op)| (f as usize, MathFn { many: matches!(op, F64Op::Min | F64Op::Max), ..MathFn::new(op) }))
+        .map(|&(_, f, op)| {
+            let many = matches!(op, F64Op::Min | F64Op::Max);
+            (f as usize, MathFn { many, spare: !many, ..MathFn::new(op) })
+        })
         .collect();
     // Number(x) of a number is x; any other argument takes the call, which converts.
-    fns.push((super::primitives::nf_number as NativeFn as usize, MathFn::new(F64Op::Copy).bools()));
-    fns.push((super::primitives::nf_number_is_integer as NativeFn as usize, MathFn::new(F64Op::Whole).boolean()));
+    fns.push((super::primitives::nf_number as NativeFn as usize, MathFn::new(F64Op::Copy).bools().spare()));
+    fns.push((super::primitives::nf_number_is_integer as NativeFn as usize, MathFn::new(F64Op::Whole).boolean().spare()));
     MathTable::new(&fns)
 }
 
@@ -281,9 +284,7 @@ pub(super) fn install_math(it: &mut Interp) {
     });
     it.def_method(&math, "hypot", 2, nf_math_hypot);
     it.def_method(&math, "imul", 2, nf_math_imul);
-    it.def_method(&math, "random", 0, |_i, _t, _a| {
-        Ok(Value::Num(next_random()))
-    });
+    it.def_method(&math, "random", 0, nf_math_random);
     it.def_method(&math, "log", 1, nf_math_log);
     it.def_method(&math, "log2", 1, nf_math_log2);
     it.def_method(&math, "log10", 1, nf_math_log10);
@@ -300,4 +301,8 @@ pub(super) fn install_math(it: &mut Interp) {
     it.def_method(&math, "min", 2, nf_math_min);
     set_to_string_tag(it, &math, "Math");
     set_builtin(&it.global, "Math", Value::Obj(math));
+}
+
+pub(super) fn nf_math_random(_i: &mut Interp, _t: Value, _a: &[Value]) -> Result<Value, Value> {
+    Ok(Value::Num(next_random()))
 }

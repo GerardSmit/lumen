@@ -213,7 +213,11 @@ impl Props {
         let index = canonical_index(key);
         self.note_entry(&prop);
         let mut prop = prop;
-        if let Some(n) = index.filter(|_| self.elems.packed_is_some() || self.elem_mode.get() && self.elementless()) {
+        if index.is_some() && self.only_named() {
+            self.elem_mode.set(true);
+        }
+        let far = |n| self.has_far.get() && self.far_slot(n).is_some();
+        if let Some(n) = index.filter(|&n| (self.elems.packed_is_some() || self.elem_mode.get() && self.elementless()) && !far(n)) {
             let len = self.elems.packed_ref().map_or(0, <[_]>::len);
             match prop.into_elem() {
                 Ok(w) if (n as usize) < len => {
@@ -265,6 +269,7 @@ impl Props {
             // Farther-out indices become named keys (`has_far`) so they stay reachable by name.
             self.reserve_entry();
             self.entries.push(prop);
+            self.note_storage();
             self.entries.len() - 1
         } else {
             let slot = self.open_named_slot(prop);

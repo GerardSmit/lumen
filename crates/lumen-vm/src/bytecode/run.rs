@@ -670,7 +670,7 @@ pub(super) unsafe fn builtin<L: Lang>(
     let _ = (p, last);
     let math = if L::MATH { lang.math_call(&*w, args) } else { None };
     #[cfg(feature = "jit")]
-    if (L::EACH || L::RAW_ENTRIES) && math.is_none() && jit_feedback(lang) {
+    if (L::EACH || L::RAW_ENTRIES) && math.is_none() && jit_feedback(lang) && !p.jit.use_known::<L>(last, &*w) {
         if let Some(at) = lang.native_called(&*w, args) {
             p.jit.note_use::<L>(last, lang, &*w.add(at), (at != 0).then(|| &*w));
         }

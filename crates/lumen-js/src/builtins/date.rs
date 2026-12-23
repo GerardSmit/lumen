@@ -2,7 +2,7 @@
 
 use super::*;
 
-fn now_ms() -> f64 {
+pub(super) fn now_ms() -> f64 {
     if let Some(ms) = crate::host_now_ms() {
         return ms.trunc();
     }
@@ -142,12 +142,8 @@ fn parts_to_ms(y: i64, mo0: i64, d: i64, h: i64, mi: i64, s: i64, ml: i64) -> f6
 
 fn date_ms(i: &mut Interp, this: &Value) -> Result<f64, Value> {
     // thisTimeValue: the receiver must be a Date (carry the internal time slot), else TypeError.
-    match this {
-        Value::Obj(o) if o.borrow().date_value().is_some() => {}
-        _ => return Err(i.make_error("TypeError", "this is not a Date object")),
-    }
-    let Value::Obj(o) = this else { unreachable!() };
-    Ok(o.borrow().date_value().expect("Date slot was checked"))
+    let ms = this.as_obj().and_then(|o| o.borrow().date_value());
+    ms.ok_or_else(|| i.make_error("TypeError", "this is not a Date object"))
 }
 
 fn store_date_value(object: &crate::value::Gc, milliseconds: f64) {
@@ -164,18 +160,38 @@ fn date_get(i: &mut Interp, this: &Value, sel: u8, local: bool) -> Result<Value,
     } else {
         t
     };
-    let (y, mo, d, h, mi, s, ml, wd) = ms_to_parts(t);
+    let ms = t as i64;
     let v = match sel {
-        0 => y,
-        1 => mo,
-        2 => d,
-        3 => wd,
-        4 => h,
-        5 => mi,
-        6 => s,
-        _ => ml,
+        0..=2 => {
+            let (y, mo, d) = civil_from_days(ms.div_euclid(86_400_000));
+            [y, mo - 1, d][usize::from(sel)]
+        }
+        3 => (ms.div_euclid(86_400_000) + 4).rem_euclid(7),
+        4 => ms.rem_euclid(86_400_000) / 3_600_000,
+        5 => ms.rem_euclid(3_600_000) / 60_000,
+        6 => ms.rem_euclid(60_000) / 1000,
+        _ => ms.rem_euclid(1000),
     };
     Ok(Value::Num(v as f64))
+}
+
+/// The getter of the field `SEL` ([`date_get`]) of local time, or of universal time.
+pub(super) fn nf_date_get<const SEL: u8, const LOCAL: bool>(i: &mut Interp, this: Value, _: &[Value]) -> Result<Value, Value> {
+    date_get(i, &this, SEL, LOCAL)
+}
+
+pub(super) fn nf_date_get_time(i: &mut Interp, this: Value, _: &[Value]) -> Result<Value, Value> {
+    Ok(Value::Num(date_ms(i, &this)?))
+}
+
+pub(super) fn nf_date_get_timezone_offset(i: &mut Interp, this: Value, _: &[Value]) -> Result<Value, Value> {
+    let t = date_ms(i, &this)?;
+    Ok(Value::Num(if t.is_nan() {
+        f64::NAN
+    } else {
+        // Whole minutes, like V8 (an LMT offset's seconds are dropped).
+        (-crate::local_tz::offset_ms(t) / 60_000.0).trunc() + 0.0
+    }))
 }
 
 /// A multi-argument Date setter (setHours, setFullYear, …). Per spec, ALL provided arguments are
@@ -607,12 +623,8 @@ pub(super) fn install_date(it: &mut Interp) {
     let proto = Object::new(Some(it.object_proto.clone()));
     it.extra_protos.insert("Date", proto.clone());
 
-    it.def_method(&proto, "getTime", 0, |i, this, _| {
-        Ok(Value::Num(date_ms(i, &this)?))
-    });
-    it.def_method(&proto, "valueOf", 0, |i, this, _| {
-        Ok(Value::Num(date_ms(i, &this)?))
-    });
+    it.def_method(&proto, "getTime", 0, nf_date_get_time);
+    it.def_method(&proto, "valueOf", 0, nf_date_get_time);
     it.def_method(&proto, "setTime", 1, |i, this, a| {
         date_ms(i, &this)?; // thisTimeValue brand check
         let v = time_clip(ab(i.to_number(&arg(a, 0)))?);
@@ -621,65 +633,25 @@ pub(super) fn install_date(it: &mut Interp) {
         }
         Ok(Value::Num(v))
     });
-    it.def_method(&proto, "getTimezoneOffset", 0, |i, this, _| {
-        let t = date_ms(i, &this)?;
-        Ok(Value::Num(if t.is_nan() {
-            f64::NAN
-        } else {
-            // Whole minutes, like V8 (an LMT offset's seconds are dropped).
-            (-crate::local_tz::offset_ms(t) / 60_000.0).trunc() + 0.0
-        }))
-    });
+    it.def_method(&proto, "getTimezoneOffset", 0, nf_date_get_timezone_offset);
     it.def_method(&proto, "toTemporalInstant", 0, |i, this, _| {
         // RequireInternalSlot([[DateValue]]) then a Temporal.Instant at ms×10^6 ns.
         let ms = date_ms(i, &this)?;
         crate::temporal::instant_from_epoch_ms(i, ms)
     });
-    for (name, sel) in [
-        ("getFullYear", 0u8),
-        ("getMonth", 1),
-        ("getDate", 2),
-        ("getDay", 3),
-        ("getHours", 4),
-        ("getMinutes", 5),
-        ("getSeconds", 6),
-        ("getMilliseconds", 7),
-    ] {
-        let utc = format!("getUTC{}", &name[3..]);
-        match sel {
-            0 => {
-                it.def_method(&proto, name, 0, |i, this, _| date_get(i, &this, 0, true));
-                it.def_method(&proto, &utc, 0, |i, this, _| date_get(i, &this, 0, false));
-            }
-            1 => {
-                it.def_method(&proto, name, 0, |i, this, _| date_get(i, &this, 1, true));
-                it.def_method(&proto, &utc, 0, |i, this, _| date_get(i, &this, 1, false));
-            }
-            2 => {
-                it.def_method(&proto, name, 0, |i, this, _| date_get(i, &this, 2, true));
-                it.def_method(&proto, &utc, 0, |i, this, _| date_get(i, &this, 2, false));
-            }
-            3 => {
-                it.def_method(&proto, name, 0, |i, this, _| date_get(i, &this, 3, true));
-                it.def_method(&proto, &utc, 0, |i, this, _| date_get(i, &this, 3, false));
-            }
-            4 => {
-                it.def_method(&proto, name, 0, |i, this, _| date_get(i, &this, 4, true));
-                it.def_method(&proto, &utc, 0, |i, this, _| date_get(i, &this, 4, false));
-            }
-            5 => {
-                it.def_method(&proto, name, 0, |i, this, _| date_get(i, &this, 5, true));
-                it.def_method(&proto, &utc, 0, |i, this, _| date_get(i, &this, 5, false));
-            }
-            6 => {
-                it.def_method(&proto, name, 0, |i, this, _| date_get(i, &this, 6, true));
-                it.def_method(&proto, &utc, 0, |i, this, _| date_get(i, &this, 6, false));
-            }
-            _ => {
-                it.def_method(&proto, name, 0, |i, this, _| date_get(i, &this, 7, true));
-                it.def_method(&proto, &utc, 0, |i, this, _| date_get(i, &this, 7, false));
-            }
-        }
+    let getters: [(&str, NativeFn, NativeFn); 8] = [
+        ("FullYear", nf_date_get::<0, true>, nf_date_get::<0, false>),
+        ("Month", nf_date_get::<1, true>, nf_date_get::<1, false>),
+        ("Date", nf_date_get::<2, true>, nf_date_get::<2, false>),
+        ("Day", nf_date_get::<3, true>, nf_date_get::<3, false>),
+        ("Hours", nf_date_get::<4, true>, nf_date_get::<4, false>),
+        ("Minutes", nf_date_get::<5, true>, nf_date_get::<5, false>),
+        ("Seconds", nf_date_get::<6, true>, nf_date_get::<6, false>),
+        ("Milliseconds", nf_date_get::<7, true>, nf_date_get::<7, false>),
+    ];
+    for (field, local, universal) in getters {
+        it.def_method(&proto, &format!("get{field}"), 0, local);
+        it.def_method(&proto, &format!("getUTC{field}"), 0, universal);
     }
     it.def_method(&proto, "setFullYear", 3, |i, this, a| {
         date_set_multi(i, &this, 0, a, 3, true)
@@ -854,7 +826,7 @@ pub(super) fn install_date(it: &mut Interp) {
         .borrow_mut()
         .props
         .insert("constructor", Property::builtin(Value::Obj(ctor.clone())));
-    it.def_method(&ctor, "now", 0, |_i, _t, _a| Ok(Value::Num(now_ms())));
+    it.def_method(&ctor, "now", 0, nf_date_now);
     it.def_method(&ctor, "parse", 1, |i, _t, a| {
         let s = ab(i.to_string(&arg(a, 0)))?;
         let v = parse_iso(&s);
@@ -922,4 +894,8 @@ pub(super) fn install_date(it: &mut Interp) {
             .insert(key, Property::data(Value::Obj(prim), false, false, true));
     }
     set_builtin(&it.global, "Date", Value::Obj(ctor));
+}
+
+pub(super) fn nf_date_now(_i: &mut Interp, _t: Value, _a: &[Value]) -> Result<Value, Value> {
+    Ok(Value::Num(now_ms()))
 }

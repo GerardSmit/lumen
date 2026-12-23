@@ -65,12 +65,14 @@ impl<L: Lang> Tr<'_, '_, L> {
         }
         let Some(site) = self.p.jit.math_at(pc) else { return false };
         let (f, at) = (site.call.f, site.call.at as usize);
-        if n != at + 1 + f.op.binary() as usize || self.var(a).is_some() || self.var(a + at).is_some() {
+        let Some(takes) = n.checked_sub(at).and_then(|n| f.takes(n)).filter(|&n| n == 1 + usize::from(f.op.binary())) else { return false };
+        if self.var(a).is_some() || self.var(a + at).is_some() {
             return false;
         }
         let first = a + 1 + at;
+        let taken = first..first + takes;
         let mut args = Vec::with_capacity(2);
-        for r in first..a + 1 + n {
+        for r in taken.clone() {
             let arg = match (self.var(r), self.kind(r)) {
                 (None, _) => Arg::Boxed(r),
                 (Some(v), Kind::Num) => Arg::Num(self.fb.use_var(v)),
@@ -117,7 +119,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             let miss = if own.is_some() { self.fb.create_block() } else { slow };
             let num = self.spec.num_tag;
             let (x, y) = if f.bools { self.math_args_bools(&args, num, miss) } else { self.math_args(&args, num, MemKind::F64, miss) };
-            self.math_floats(&f, x, y, a, first, n, slow);
+            self.math_floats(&f, x, y, a, taken.clone(), n, slow);
             self.fb.jump(join, &[]);
             if own.is_some() {
                 self.fb.switch_to_block(miss);
@@ -126,7 +128,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         if let Some((op, tag)) = own {
             let (x, y) = self.math_args(&args, tag, MemKind::I64, slow);
             let z = self.math_ints(op, x, y, slow);
-            self.math_window(a, first, n);
+            self.math_window(a, taken, n);
             self.raw_int(a, z);
             self.fb.jump(join, &[]);
         }
@@ -193,7 +195,7 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// Compute `f` and store its result in `R(a)`; `slow` before anything is written.
     #[allow(clippy::too_many_arguments)]
-    fn math_floats(&mut self, f: &MathFn, x: V, y: V, a: usize, first: usize, n: usize, slow: Block) {
+    fn math_floats(&mut self, f: &MathFn, x: V, y: V, a: usize, taken: std::ops::Range<usize>, n: usize, slow: Block) {
         let z = match f.op {
             MathOp::Call(g) => {
                 let g = self.helper(g as usize, &[Type::F64], Some(Type::F64));
@@ -214,7 +216,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         if f.boolean {
             let zero = self.fb.f64const(0.0);
             let b = self.fb.fcmp(FloatCC::Ne, z, zero);
-            self.math_window(a, first, n);
+            self.math_window(a, taken, n);
             self.raw_bool(a, b);
             return;
         }
@@ -225,10 +227,10 @@ impl<L: Lang> Tr<'_, '_, L> {
             let ok = self.fb.binary(BinaryOp::Band, above, below);
             self.guard_or(ok, slow);
             let i = self.fb.convert(ConvOp::ToSintSat, Type::I64, z);
-            self.math_window(a, first, n);
+            self.math_window(a, taken, n);
             self.raw_int(a, i);
         } else {
-            self.math_window(a, first, n);
+            self.math_window(a, taken, n);
             self.raw_num(a, z);
         }
     }
@@ -253,12 +255,11 @@ impl<L: Lang> Tr<'_, '_, L> {
         }
     }
 
-    /// Clear the call window, as the return from a call does. The slots from `first` on hold
-    /// numbers, which need no release.
-    pub(super) fn math_window(&mut self, a: usize, first: usize, n: usize) {
+    /// Clear the call window, as the return from a call does. The slots in `numbers` need no release.
+    pub(super) fn math_window(&mut self, a: usize, numbers: std::ops::Range<usize>, n: usize) {
         let nil = self.spec.nil_tag;
         for r in a..=a + n {
-            if r < first {
+            if !numbers.contains(&r) && self.var(r).is_none() {
                 self.drop_reg(r);
             }
             self.store_tag(r, nil);

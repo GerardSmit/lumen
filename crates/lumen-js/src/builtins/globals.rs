@@ -9,19 +9,8 @@ pub(super) fn install_globals(it: &mut Interp) {
         i.console.push(s.to_string());
         Ok(Value::Undefined)
     });
-    global_fn(it, "parseInt", 2, |i, _t, a| {
-        let s = ab(i.to_string(&arg(a, 0)))?;
-        // The radix is ToUint32'd (wrapping), so e.g. 2^32+2 means radix 2 and Infinity means 0.
-        let radix = match arg(a, 1) {
-            Value::Undefined => 0,
-            v => ab(i.to_uint32(&v))?,
-        };
-        Ok(Value::Num(parse_int(&s, radix)))
-    });
-    global_fn(it, "parseFloat", 1, |i, _t, a| {
-        let s = ab(i.to_string(&arg(a, 0)))?;
-        Ok(Value::Num(parse_float(&s)))
-    });
+    global_fn(it, "parseInt", 2, nf_parse_int);
+    global_fn(it, "parseFloat", 1, nf_parse_float);
     // Number.parseInt / Number.parseFloat are the same functions as the globals.
     if let Some(num) = it.global.borrow().props.get("Number").map(|p| p.value()) {
         let pi = it.global.borrow().props.get("parseInt").map(|p| p.value());
@@ -40,12 +29,8 @@ pub(super) fn install_globals(it: &mut Interp) {
                 .insert("parseFloat", Property::builtin(pf));
         }
     }
-    global_fn(it, "isNaN", 1, |i, _t, a| {
-        Ok(Value::Bool(ab(i.to_number(&arg(a, 0)))?.is_nan()))
-    });
-    global_fn(it, "isFinite", 1, |i, _t, a| {
-        Ok(Value::Bool(ab(i.to_number(&arg(a, 0)))?.is_finite()))
-    });
+    global_fn(it, "isNaN", 1, nf_is_nan);
+    global_fn(it, "isFinite", 1, nf_is_finite);
     // Annex B escape/unescape.
     global_fn(it, "escape", 1, |i, _t, a| {
         let s = ab(i.to_string(&arg(a, 0)))?;
@@ -138,6 +123,29 @@ pub(super) fn install_globals(it: &mut Interp) {
     });
     set_builtin(&it.global, "eval", Value::Obj(eval_fn.clone()));
     it.eval_fn = Some(eval_fn);
+}
+
+pub(super) fn nf_is_finite(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
+    Ok(Value::Bool(ab(i.to_number(&arg(a, 0)))?.is_finite()))
+}
+
+pub(super) fn nf_is_nan(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
+    Ok(Value::Bool(ab(i.to_number(&arg(a, 0)))?.is_nan()))
+}
+
+pub(super) fn nf_parse_float(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
+    let s = ab(i.to_string(&arg(a, 0)))?;
+    Ok(Value::Num(parse_float(&s)))
+}
+
+pub(super) fn nf_parse_int(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
+    let s = ab(i.to_string(&arg(a, 0)))?;
+    // The radix is ToUint32'd (wrapping), so e.g. 2^32+2 means radix 2 and Infinity means 0.
+    let radix = match arg(a, 1) {
+        Value::Undefined => 0,
+        v => ab(i.to_uint32(&v))?,
+    };
+    Ok(Value::Num(parse_int(&s, radix)))
 }
 
 pub(super) fn install_console(it: &mut Interp) {

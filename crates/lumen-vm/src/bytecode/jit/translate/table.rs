@@ -896,16 +896,21 @@ impl<L: Lang> Tr<'_, '_, L> {
     }
 
     pub(super) fn num_field_inlines(&self, insn: &Insn) -> bool {
-        insn.op() == Some(Op::GetField)
-            && self.kind(insn.b()) == Kind::Boxed
-            && L::JIT_FIELD
-                .and_then(|f| f.num)
-                .is_some_and(|n| (n.key)(self.p.at().cast(), insn.k()))
+        let of_it = |f: crate::bytecode::jit::IcFieldSpec<L::Ic>| {
+            f.num.is_some_and(|n| (n.key)(self.p.at().cast(), insn.k())) && (self.aot || (f.kinds)(self.p.ic(insn.ic())) == 0)
+        };
+        insn.op() == Some(Op::GetField) && self.kind(insn.b()) == Kind::Boxed && L::JIT_FIELD.is_some_and(of_it)
+    }
+
+    /// The kinds of receivers ([`Lang::jit_is_view`]) that the field read `insn` at `pc` saw.
+    fn receivers(&self, pc: usize, insn: &Insn) -> (bool, bool) {
+        if self.aot { (false, true) } else { self.p.jit.receivers(pc + insn.len as usize - 1) }
     }
 
     /// `GetField` of a key the language computes as a number (`FieldNum`).
     pub(super) fn num_field_get(&mut self, pc: usize, insn: &Insn, next: usize) -> Result<(), String> {
-        let num = L::JIT_FIELD.and_then(|f| f.num).ok_or("no field number")?;
+        let number = L::JIT_FIELD.and_then(|f| f.number(self.p.at().cast(), insn.k(), self.receivers(pc, insn)));
+        let number = number.ok_or("no field number")?;
         let a = insn.a();
         let typed = self.def_kind(a) == Kind::Num;
         if !typed {
@@ -914,8 +919,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         let slow = self.fb.create_block();
         let join = self.fb.create_block();
         let obj = self.slot_addr(insn.b());
-        let seen = if self.aot { (false, true) } else { self.p.jit.receivers(pc + insn.len as usize - 1) };
-        let x = (num.get_fn(seen))(&mut self.fb, obj, slow);
+        let x = number(&mut self.fb, obj, slow);
         if typed {
             self.def_unboxed(a, Kind::Num, x)?;
         } else {
@@ -1122,7 +1126,8 @@ impl<L: Lang> Tr<'_, '_, L> {
             return self.finish_word(pc, insn, a, w, fs.words, slow, join);
         }
         let obj = self.slot_addr(b);
-        let Some(w) = (fs.get)(&mut self.fb, cells, obj, slow) else {
+        let number = fs.number(self.p.at().cast(), insn.k(), self.receivers(pc, insn));
+        let Some(w) = fs.read(&mut self.fb, cells, number, obj, slow) else {
             self.fb.jump(slow, &[]);
             self.fb.switch_to_block(slow);
             return self.generic(pc, insn);

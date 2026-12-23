@@ -237,7 +237,7 @@ fn array_ok_slow(i: &Interp, o: &Gc, shape: u32) -> bool {
     true
 }
 
-fn iter_key(i: &Interp) -> Option<String> {
+fn iter_key(i: &Interp) -> Option<crate::lstr::LStr> {
     i.iterator_sym.as_ref().map(|s| Interp::sym_key(s))
 }
 

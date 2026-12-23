@@ -38,7 +38,7 @@
 //! prototype-chain guard, and [`construct_with_plan`] is the whole operation.
 use crate::ast::{ArrayElem, Expr, Function, Pattern, Stmt};
 use crate::interpreter::{Abrupt, Interp};
-use crate::value::{Callable, Exotic, Gc, Object, Property, Props, Value, WeakGc};
+use crate::value::{Callable, Exotic, Gc, Kinds, Object, Property, Props, Value, WeakGc};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -288,7 +288,7 @@ fn chain_allows_create(proto: &Gc, keys: &[Rc<str>]) -> bool {
             return false;
         }
         let hb = h.borrow();
-        if !(matches!(hb.exotic, Exotic::None) && hb.ic_plain.get()) {
+        if !hb.is_plain(Kinds::ORDINARY) {
             return false;
         }
         let mut bad = false;

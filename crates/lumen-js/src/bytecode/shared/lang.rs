@@ -119,13 +119,15 @@ impl JsLang {
     fn other_field(&mut self, o: &crate::value::Gc, name: &Value, ic: &Cell<IcState>) -> Option<Value> {
         let name = self.field_text(name);
         if name == "length" {
-            return self.0.plain_length(o).or_else(|| {
+            let found = self.0.plain_length(o).or_else(|| {
                 // The next read finds it there.
                 crate::builtins::typedarray::win_fill(&mut self.0, o).then(|| self.0.plain_length(o))?
             });
-        }
+            if found.is_some() {
+                return found;
+            }
         // Of others the site finds the getter.
-        if let Some(v) = o.try_borrow().is_ok_and(|b| b.props.shape() != crate::value::VIEW_SHAPE).then(|| self.0.view_field(o, &name)).flatten() {
+        } else if let Some(v) = o.try_borrow().is_ok_and(|b| b.props.shape() != crate::value::VIEW_SHAPE).then(|| self.0.view_field(o, &name)).flatten() {
             return Some(v);
         }
         if ic.get().depth == crate::bytecode::IC_EMPTY {
@@ -780,6 +782,7 @@ impl Lang for JsLang {
                 crate::bytecode::str_index_fast(s, *n).or_else(|| crate::bytecode::str_index_units(&mut self.0, s, *n))
             }
             (Value::Obj(o), Value::Str(k)) => self.0.fast_get_str(o, k),
+            (Value::Obj(o), Value::Sym(k)) => self.0.find_symbol(o, k, |p| p.value()).map(Option::unwrap_or_default),
             _ => None,
         }
     }
@@ -799,6 +802,7 @@ impl Lang for JsLang {
         match (obj, key) {
             (Value::Obj(o), Value::Num(n)) => self.0.fast_set_elem(o, *n, val.clone()).is_ok(),
             (Value::Obj(o), Value::Str(k)) => self.0.fast_set_str(o, k, val.clone()).is_ok(),
+            (Value::Obj(o), Value::Sym(k)) => self.0.replace_symbol(o, k, val.clone()).is_ok(),
             _ => false,
         }
     }
@@ -825,7 +829,7 @@ impl Lang for JsLang {
     #[cfg_attr(not(feature = "jit"), allow(unused_variables))]
     fn get_field_slow(&mut self, th: &mut JsThread, obj: Value, name: &Value, ic: &Cell<IcState>) -> Result<Value, Value> {
         let name = self.field_name(name);
-        let getter = obj.as_obj().and_then(|o| self.0.try_ic_getter(o, &name, ic));
+        let getter = obj.as_obj().and_then(|o| self.0.try_ic_getter(o, ic));
         if let Some(getter) = getter {
             if let Some(c) = getter.as_obj().and_then(super::direct_closure) {
                 #[cfg(feature = "jit")]
@@ -1367,6 +1371,7 @@ impl Lang for JsLang {
 
     #[cfg(feature = "jit")]
     const JIT_LATE: Option<lumen_vm::bytecode::jit::LateFrames<Self>> = Some(lumen_vm::bytecode::jit::LateFrames {
+        plain: super::native_call::plain_callee,
         callee: super::native_call::late_callee,
         site: super::native_call::plain_call,
         count: super::emit::layout::count_call,
@@ -1691,7 +1696,7 @@ impl Lang for JsLang {
         tags: 1 << super::emit::TAG_OBJ,
         getter: Some(|fb, cells, obj, miss| super::emit::layout::getter_word(fb, obj, site_ways(cells), miss)),
         full: |cells| unsafe { crate::bytecode::PropCaches::full(&*cells) },
-        several: |cells| site_ways(cells).filter(|c| c.get().depth != crate::bytecode::IC_EMPTY).count() > 1,
+        kinds: |cells| site_ways(cells).filter(|c| c.get().depth != crate::bytecode::IC_EMPTY).count(),
         calls: |cells| {
             let getter = |d: u8| d < 0x80 && d & crate::bytecode::IC_GETTER != 0;
             site_ways(cells).any(|c| getter(c.get().depth))
@@ -2126,14 +2131,14 @@ fn kept_value(bits: u64) -> Option<Value> {
 /// The data property `find` gives of the ordinary object or array `o` or its prototypes, as a
 /// borrowed word: `undefined` when none has it, the hole when the read needs code.
 pub(crate) fn leaf_data(o: &crate::value::Gc, find: impl Fn(&crate::value::Props) -> Option<crate::value::PropRef<'_>>) -> u64 {
-    use crate::value::{Exotic, Gc, PackedValue};
+    use crate::value::{Gc, Kinds, PackedValue};
     use lumen_vm::value::PackSpec;
     let hole = <crate::value::JsPack as PackSpec>::HOLE;
     let mut cur = Gc::as_ptr(o);
     for _ in 0..16 {
         // SAFETY: `cur` is `o` or a prototype of an object borrowed below, which holds it.
         let Ok(b) = (unsafe { &*cur }).try_borrow() else { return hole };
-        if !b.ic_plain.get() || !matches!(b.exotic, Exotic::None | Exotic::Array) {
+        if !b.is_plain(Kinds::PLAIN) {
             return hole;
         }
         match find(&b.props) {

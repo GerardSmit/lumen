@@ -326,7 +326,7 @@ impl CollectHost<Object> for JsCollect<'_> {
         self.vm_realms = interp.multi_realm() && interp.realms.values().any(|r| r.collectable);
         if self.vm_realms {
             // Per-realm `arguments` templates are rebuilt on demand; they must not pin a realm.
-            interp.args_tpls.clear();
+            interp.args_tpls = Default::default();
             interp.legacy_fn_cache.borrow_mut().clear();
             for r in interp.realms.values().filter(|r| r.collectable) {
                 r.for_each_object(|o| c.edge(o));
@@ -992,7 +992,7 @@ impl Interp {
             let keys: Vec<Rc<str>> = b.props.iter().take(5).map(|(k, _)| k).collect();
             let name = b.props.get("name").map(|pr| pr.value());
             let kind = match &b.call {
-                Callable::None | Callable::View(_) | Callable::Entries(_) | Callable::Cursor(_) => "object",
+                Callable::None | Callable::View(_) | Callable::Entries(_) | Callable::Cursor(_) | Callable::Slot(_) => "object",
                 Callable::User(_) => "function",
                 _ => "native",
             };

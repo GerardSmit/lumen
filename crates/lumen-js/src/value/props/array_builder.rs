@@ -132,7 +132,7 @@ impl Props {
         const MOST_HOLES: usize = 256;
         const MOST_WITHIN: usize = 1 << 20;
         let n = n as usize;
-        if self.has_far.get() || !self.elem_mode.get() {
+        if !self.elem_mode.get() || self.has_far.get() && self.far_slot(n as u32).is_some() {
             return Err(word);
         }
         if !self.elems.packed_is_some() && self.elementless() {

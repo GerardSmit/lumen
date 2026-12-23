@@ -156,12 +156,14 @@ pub(crate) const PUT: lumen_vm::bytecode::jit::WordFn = lumen_vm::bytecode::jit:
 /// # Safety
 /// `bits` is the word of a live value.
 #[cfg(feature = "jit")]
+#[inline(always)]
 pub(crate) unsafe fn borrowed(bits: u64) -> std::mem::ManuallyDrop<Value> {
     std::mem::ManuallyDrop::new(crate::value::PackedValue::from_bits(bits).into_value())
 }
 
 /// The word of `v`, which something else keeps, or the hole.
 #[cfg(feature = "jit")]
+#[inline(always)]
 pub(crate) fn kept_word(v: Option<Value>) -> u64 {
     use lumen_vm::value::PackSpec;
     v.map_or(<crate::value::JsPack as PackSpec>::HOLE, |v| crate::value::PackedValue::pack(v).bits())
@@ -220,9 +222,15 @@ unsafe extern "C" fn word_get_key(lang: *mut u8, this: u64, key: u64, _: u64) ->
     use crate::value::PackedValue;
     let (this, key) = (borrowed(this), borrowed(key));
     match (&*this, &*key) {
-        (Value::Obj(o), Value::Str(k)) => {
+        (Value::Obj(o), Value::Str(_) | Value::Sym(_)) => {
             let i = &(*(lang as *mut crate::bytecode::shared::JsLang)).0;
-            match i.find_str(o, k, |p| PackedValue::pack(p.value()).bits()) {
+            let read = |p: crate::value::PropRef<'_>| PackedValue::pack(p.value()).bits();
+            let found = match &*key {
+                Value::Str(k) => i.find_str(o, k, read),
+                Value::Sym(k) => i.find_symbol(o, k, read),
+                _ => None,
+            };
+            match found {
                 Some(found) => found.unwrap_or_else(|| PackedValue::pack(Value::Undefined).bits()),
                 None => kept_word(None),
             }
@@ -233,6 +241,10 @@ unsafe extern "C" fn word_get_key(lang: *mut u8, this: u64, key: u64, _: u64) ->
             *n,
             lumen_vm::bytecode::jit::ElemLeaf::ANY,
         ),
+        (Value::Str(s), Value::Str(k)) if k.as_str() == "length" => {
+            let i = &mut (*(lang as *mut crate::bytecode::shared::JsLang)).0;
+            kept_word(Some(Value::Num(i.str_len(s) as f64)))
+        }
         _ => kept_word(None),
     }
 }
@@ -245,6 +257,7 @@ unsafe extern "C" fn word_set_key(lang: *mut u8, this: u64, v: u64, key: u64) ->
     let Value::Obj(o) = &*this else { return kept_word(None) };
     let held = match &*key {
         Value::Str(k) => i.find_str(o, k, |p| handle(&p.value())),
+        Value::Sym(k) => i.find_symbol(o, k, |p| handle(&p.value())),
         Value::Num(n) if o.try_borrow().is_ok_and(|b| b.ic_plain.get()) => i.fast_get_elem(o, *n).map(|v| Some(handle(&v))),
         _ => None,
     };
@@ -253,6 +266,7 @@ unsafe extern "C" fn word_set_key(lang: *mut u8, this: u64, v: u64, key: u64) ->
     }
     let stored = match &*key {
         Value::Str(k) => i.fast_set_str(o, k, (*v).clone()).is_ok(),
+        Value::Sym(k) => i.replace_symbol(o, k, (*v).clone()).is_ok(),
         Value::Num(n) => i.fast_set_elem(o, *n, (*v).clone()).is_ok(),
         _ => false,
     };

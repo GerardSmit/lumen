@@ -888,15 +888,43 @@ pub struct IcFieldSpec<I: 'static> {
     pub full: fn(*const std::cell::Cell<I>) -> bool,
     /// Whether a read that the site saw runs code.
     pub calls: fn(*const std::cell::Cell<I>) -> bool,
+    /// How many kinds of objects they know.
+    pub kinds: fn(*const std::cell::Cell<I>) -> usize,
     /// `key(view, proto, k)`: the word of the name that constant `k` of the prototype at `proto` is,
-    /// Whether they know more than one kind of object.
-    pub several: fn(*const std::cell::Cell<I>) -> bool,
     /// for [`ElemSpec::get_key`] to read a field of any receiver by, and what keeps it.
     pub key: Option<fn(*const u8, *const u8, usize) -> Option<(u64, Pin)>>,
-    /// Fields read as a number computed from the receiver (JS `length`), see [`FieldNum`].
+    /// Fields read as a number computed from the receiver (JS `length`), see [`FieldNum`]. The `cells` never
+    /// know receivers it is computed from, only others that have such a field.
     pub num: Option<FieldNum>,
     /// `SetField` stores, see [`FieldSet`].
     pub set: Option<FieldSet<I>>,
+}
+
+impl<I: 'static> IcFieldSpec<I> {
+    /// How to compute the field that constant `k` of the prototype at `proto` names, for a read whose
+    /// receivers were views, or something else.
+    fn number(&self, proto: *const u8, k: usize, seen: (bool, bool)) -> Option<FieldNumFn> {
+        self.num.filter(|n| (n.key)(proto, k)).map(|n| n.get_fn(seen))
+    }
+
+    /// `get`, and `number` for receivers that the `cells` know nothing of.
+    fn read(
+        &self, fb: &mut lumen_codegen::FunctionBuilder<'_>, cells: *const std::cell::Cell<I>, number: Option<FieldNumFn>,
+        obj: lumen_codegen::Value, miss: lumen_codegen::Block,
+    ) -> Option<lumen_codegen::Value> {
+        let Some(number) = number else { return (self.get)(fb, cells, obj, miss) };
+        let (other, got) = (fb.create_block(), fb.create_block());
+        let word = fb.append_block_param(got, lumen_codegen::Type::I64);
+        if let Some(w) = (self.get)(fb, cells, obj, other) {
+            fb.jump(got, &[w]);
+            fb.switch_to_block(other);
+        }
+        let n = number(fb, obj, miss);
+        let w = fb.convert(lumen_codegen::ConvOp::Bitcast, lumen_codegen::Type::I64, n);
+        fb.jump(got, &[w]);
+        fb.switch_to_block(got);
+        Some(word)
+    }
 }
 
 /// Memory holding a value that a language finds from a site's inline cache and native code
@@ -1017,6 +1045,9 @@ pub type SteadyCellFn<L> = fn(&<L as super::Lang>::JitView, u64) -> Option<Stead
 #[derive(Clone, Copy)]
 pub enum Bound {
     At(lumen_codegen::Value),
+    /// The first of them, which is all that a function takes that is called without telling the language
+    /// ([`LateFrames::plain`]).
+    First(lumen_codegen::Value),
     /// Those of the one function the code is for, which its unit keeps.
     Known(*const [u64; CALL_WORDS]),
 }
@@ -1261,8 +1292,12 @@ pub struct FillLeaves {
 /// How native code calls a function without telling the language ([`Lang::frame_enter`]), which
 /// hears of the call when code asks that is not native ([`Lang::JIT_LATE`]).
 pub struct LateFrames<L: Lang> {
-    /// `(callee)`: whether it may be called so, and then whether it reads its receiver. Its registers
-    /// hold at entry what [`Lang::jit_entry_reg`] says.
+    /// `(callee)`: whether an ordinary call of it makes nothing but lists of its arguments
+    /// ([`EntryReg::List`]), so that it may run in place of one. It holds for as long as
+    /// [`Lang::jit_call_epoch`] stays.
+    pub plain: fn(&crate::bytecode::Proto<L>) -> bool,
+    /// `(callee)`: whether it may be called so, one that is `plain` and makes no list either, and then
+    /// whether it reads its receiver. Its registers hold at entry what [`Lang::jit_entry_reg`] says.
     pub callee: fn(&crate::bytecode::Proto<L>) -> Option<bool>,
     /// `(caller, pc)`: whether the call there may be made so.
     pub site: fn(&crate::bytecode::Proto<L>, usize) -> bool,
@@ -3130,11 +3165,17 @@ impl ProtoJit {
         });
     }
 
+    /// Whether [`ProtoJit::note_use`] of the native `f` would find nothing new.
+    #[inline(always)]
+    pub(super) fn use_known<L: Lang>(&self, last: usize, f: &L::Value) -> bool {
+        let key = callee_key(words_of(f).1 as usize);
+        self.callees.get().and_then(|t| t.get(last)).is_some_and(|c| [key, CALLEE_NATIVE, CALLEE_MANY].contains(&c.get()))
+    }
+
     /// Record that the instruction whose last word is at `last` called the native `f`.
     #[inline]
     pub(super) fn note_use<L: Lang>(&self, last: usize, lang: &L, f: &L::Value, by: Option<&L::Value>) {
-        let key = callee_key(words_of(f).1 as usize);
-        if self.callees.get().and_then(|t| t.get(last)).is_none_or(|c| ![key, CALLEE_NATIVE, CALLEE_MANY].contains(&c.get())) {
+        if !self.use_known::<L>(last, f) {
             self.note_use_slow::<L>(last, lang, f, by);
         }
     }

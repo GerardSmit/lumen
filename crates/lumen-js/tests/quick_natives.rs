@@ -1,0 +1,244 @@
+//! Natives that native code calls without a frame: what they give, throw and run is what an ordinary call does.
+
+#[path = "support/tiers.rs"]
+mod tiers;
+use tiers::check;
+
+/// The usual case of a native gives what the native does.
+#[test]
+fn natives_on_texts_and_numbers() {
+    check(
+        r#"const out = [];
+         (function () { let r; for (let i = 0; i < 1500; i++) r = 'abc'.toUpperCase(); out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) r = 'stra\u00dfe'.toUpperCase(); out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) r = '\u0130'.toLowerCase().length; out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) r = 'A\u03a3'.toLowerCase(); out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) r = '  x '.trim() + '|' + '  x '.trimStart() + '|' + '  x '.trimEnd() + '|'; out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) r = 'ab'.padStart(5, 'xy') + 'ab'.padStart(5) + 'ab'.padStart(1) + 'ab'.padEnd(6, '') + 'ab'.padEnd(4, 'z'); out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) r = 'ab'.padStart(5, '\u00e9'); out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) r = 'a-b-c'.split('-').length + 'abc'.split('').join('|') + 'a-b'.split() + 'a-b-c'.split('-', 2); out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) r = 'aXbX'.replace('X', '$&$&') + 'aXbX'.replaceAll('X', '-') + 'aX'.replace('Y', 'z'); out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) r = 'abab'.lastIndexOf('b') + 'abab'.lastIndexOf('b', 2) + 'abab'.lastIndexOf('c'); out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) r = 'abcdef'.substr(-3, 2) + 'abcdef'.substring(4, 1) + 'abcdef'.slice(-2) + 'abcdef'.slice(1, -1); out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) r = 'a'.localeCompare('b') + 'b'.localeCompare('a') + 'a'.localeCompare('a'); out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) r = 'a'.concat('b', 'c') + 'a'.concat(1, null); out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) r = '\u00e9'.normalize('NFD').length + '\u00e9'.normalize().length; out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) r = (255).toString(16) + (255).toString() + (0.5).toString(2) + (-255).toString(36); out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) r = (0.1).toFixed(20) + ' ' + (1.005).toFixed(2) + ' ' + (1e21).toFixed(2) + ' ' + (-1.5).toFixed(0) + ' ' + (0).toFixed(); out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) r = (123.456).toPrecision(4) + ' ' + (0.00001).toPrecision(1) + ' ' + (123.456).toPrecision(); out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) r = parseInt('12px') + parseInt('0x1f') + parseInt('11', 2) + parseInt(' -7 ') + ' ' + parseInt('') + parseInt(null) + parseInt('z', 36); out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) r = parseFloat('3.5abc') + parseFloat('.5') + ' ' + parseFloat('-0') + parseFloat('e') + parseFloat('1e400'); out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) r = [isNaN('x'), isNaN('1'), isNaN(undefined), isFinite('5'), isFinite('x'), isFinite(null)].join(); out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) r = String.fromCharCode(65, 66) + String.fromCharCode(0xd83d, 0xde00).length + String.fromCharCode(65601); out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) r = String.fromCodePoint(0x1f600).length + String.fromCodePoint(97, 98); out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) r = String(12) + String(null) + String(undefined) + String() + String(true) + String(-0) + String(Symbol('q')) + String([1, [2, 3]]) + String({}); out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) r = [Boolean(''), Boolean('0'), Boolean(NaN), Boolean([]), Boolean()].join(); out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) r = [Object.is(NaN, NaN), Object.is(0, -0), Object.is('a', 'a'), Object.is(1)].join(); out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) r = [Array.isArray([]), Array.isArray({ length: 0 }), Array.isArray(new Proxy([], {})), Array.isArray('x'), Array.isArray()].join(); out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) r = [Object.getPrototypeOf([]) === Array.prototype, Object.getPrototypeOf('x') === String.prototype, Object.getPrototypeOf(Object.create(null))].join(); out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) r = [Number('12'), Number(' 0x10 '), Number(''), Number(true), Number(null), Number(undefined), Number('1_0')].join(); out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) r = 'x'.repeat(3) + 'x'.repeat(0) + '|' + 'abc'.at(-1) + 'abc'.at(5) + 'abc'.charAt(1) + 'abc'.charAt(9) + '|' + 'abc'.charCodeAt(9); out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) r = ['abc'.startsWith('b', 1), 'abc'.endsWith('b', 2), 'abc'.includes('c', 3), 'abc'.includes(''), 'abc'.indexOf('c', -5), 'abc'.indexOf('', 9)].join(); out.push(r); })();
+         out.join('  ')"#,
+        "ABC  STRASSE  2  aς  x|x |  x|  xyxab   ababababzz  éééab  3a|b|ca-ba,b  aXXbXa-b-aX  3  debcdefbcde  0  abca1null  3  ff2550.1-73  0.10000000000000000555 1.00 1e+21 -2 0  123.5 0.00001 123.456  39 NaNNaN35  4 0NaNInfinity  true,false,true,true,false,true  AB2A  2ab  12nullundefinedtrue0Symbol(q)1,2,3[object Object]  false,true,false,true,false  true,false,true,false  true,false,true,false,false  true,true,  12,16,0,1,0,NaN,NaN  xxx|cundefinedb|NaN  true,true,false,true,2,3",
+    );
+}
+
+/// Arguments past those that a native takes, and those that are not there.
+#[test]
+fn natives_with_other_counts_of_arguments() {
+    check(
+        "const out = [];
+         (function () { let r; for (let i = 0; i < 1500; i++) r = ['abc'.indexOf(), 'undefined'.indexOf(), 'abc'.toUpperCase(1, 2, 3), 'a'.padStart(3, 'b', 'c'), 'a'.padStart()].join(); out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) r = [String(1, 2, 3), String.fromCharCode() === '', String.fromCharCode(65, 66, 67, 68, 69, 70, 71)].join(); out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) r = [isNaN(), isFinite(), parseInt(), parseFloat(), Object.is(), 'a'.concat(), 'a'.concat('b', 'c', 'd', 'e')].join(); out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) r = [Math.floor(1.5, 7), Math.floor(), Math.abs(-1, 2, 3), Math.max(), Math.max(1), Math.max(1, 5, 3, 2), Math.min(4, undefined), Math.pow(2), Math.hypot(3, 4, 0)].join(); out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) r = ['abc'.slice(1, 2, 0), 'abc'.substring(1, 2, 0), 'a b'.split(' ', 1, 5), 'aa'.replace('a', 'b', 'c'), 'abc'.at(), 'abc'.charAt(), 'abc'.charCodeAt()].join(); out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) r = [(12).toString(undefined), (1.5).toFixed(undefined), 'x'.repeat(), 'x'.normalize(undefined), [1, 2].join(undefined), [1, 2].slice().length].join(); out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) r = (() => { let n = 0; const o = { valueOf() { n++; return 1; }, toString() { n++; return 'x'; } }; Math.floor(1.5, o); 'abc'.trim(o); isNaN(1, o); parseFloat('1', o); Array.isArray(1, o); return n; })(); out.push(r); })();
+         out.join('  ')",
+        "-1,0,ABC,bba,a  1,true,ABCDEFG  true,false,NaN,NaN,true,a,abcde  1,NaN,1,-Infinity,1,5,NaN,NaN,5  b,b,a,ba,a,a,97  12,2,,x,1,2,2  0",
+    );
+}
+
+/// What a native throws, it throws from each call.
+#[test]
+fn natives_throw_each_time() {
+    check(
+        "function kind(f) { let r = ''; for (let i = 0; i < 300; i++) { try { f(); r = 'none'; } catch (e) { r = e.constructor.name; } } return r; }
+[
+    kind(() => 'x'.repeat(-1)), kind(() => 'x'.repeat(Infinity)), kind(() => (1).toFixed(101)), kind(() => (1).toPrecision(0)),
+    kind(() => (10).toString(1)), kind(() => 'x'.normalize('bad')), kind(() => String.fromCodePoint(-1)), kind(() => String.fromCodePoint(1.5)),
+    kind(() => Object.getPrototypeOf(null)), kind(() => Object.prototype.hasOwnProperty.call(null, 'a')), kind(() => Object.hasOwn(undefined, 'a')),
+    kind(() => Object.assign(null, {})), kind(() => Date.prototype.getTime.call({})), kind(() => Date.prototype.getHours.call(1)),
+    kind(() => Number.prototype.valueOf.call('1')), kind(() => String.prototype.valueOf.call({})), kind(() => Boolean.prototype.toString.call(1)),
+    kind(() => String.prototype.trim.call(null)), kind(() => parseInt(Symbol())), kind(() => `${Symbol()}`), kind(() => 'a'.padStart(Symbol())),
+    kind(() => isNaN(1n)), kind(() => Math.floor(1n)), kind(() => Object.freeze([1]).unshift(0)), kind(() => 'a'.localeCompare(Symbol())),
+].join()",
+        "RangeError,RangeError,RangeError,RangeError,RangeError,RangeError,RangeError,RangeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError",
+    );
+}
+
+/// A native that is given an object runs what the object is converted by, once and in order.
+#[test]
+fn natives_convert_objects_once() {
+    check(
+        "const log = [];
+         const n = v => ({ valueOf() { log.push('v' + v); return v; }, toString() { log.push('s' + v); return String(v); } });
+         function each() {
+             const r = [];
+             r.push(parseInt(n(42)), parseInt('11', n(2)), parseFloat(n(1.5)), isNaN(n(1)), isFinite(n(2)));
+             r.push('ab'.padStart(n(4), n(7)), 'a7b'.split(n(7)).length, 'abc'.slice(n(1), n(2)), 'abc'.indexOf(n(3), n(4)), 'x'.repeat(n(2)));
+             r.push(String(n(5)), Number(n(6)), Math.max(n(3), 2, n(9)), Math.floor(n(2.5)), (255).toString(n(16)), (1).toFixed(n(1)));
+             r.push(String.fromCharCode(n(65), n(66)), 'a1a'.replace(n(1), n(2)), ({ 8: 1 }).hasOwnProperty(n(8)), Object.hasOwn({ 8: 1 }, n(8)));
+             r.push([1, 2, 3].at(n(1)), [1, 2, 3].join(n(0)), 'abc'.concat(n(1), n(2)), [1, 2, 3].slice(n(1)).length, 'a'.localeCompare(n(1)));
+             return r.join();
+         }
+         let last; let steps = '';
+         for (let i = 0; i < 400; i++) { log.length = 0; last = each(); if (i === 0) steps = log.join(' '); else if (steps !== log.join(' ')) last = 'other steps ' + log.join(' '); }
+         last + ' ' + steps",
+        "42,3,1.5,false,true,77ab,2,b,-1,xx,5,6,9,2,ff,1.0,AB,a2a,true,true,2,10203,abc12,2,1 s42 v2 s1.5 v1 v2 v4 s7 s7 v1 v2 s3 v4 v2 s5 v6 v3 v9 v2.5 v16 v1 v65 v66 s1 s2 s8 s8 v1 s0 s1 s2 v1 s1",
+    );
+}
+
+/// Of its own, by every kind of key and of object.
+#[test]
+fn whether_an_object_has_a_property() {
+    check(
+        "const sym = Symbol('s');
+         class P { #x = 1; static has(o) { return o.hasOwnProperty('#x'); } }
+         const list = [1, , 3]; list.extra = 1;
+         const o = { a: 1, 5: 2, get g() { return 1; }, [sym]: 3, length: 9 };
+         const child = Object.create(o); child.own = 1;
+         const args = (function () { return arguments; })(1, 2);
+         function has(o, k) { return o.hasOwnProperty(k); }
+         function hasOwn(o, k) { return Object.hasOwn(o, k); }
+         const of = [o, child, list, 'text', new String('text'), args, function named(a) {}, new Error('e'), new Date(0), 7, true, new Map(), new Uint8Array(2), globalThis];
+         const keys = ['a', 'own', 'g', 'length', 'extra', 'name', 'message', 'toString', 0, 1, 5, '0', '1', '01', -0, 1.5, sym, 'Array', 'size'];
+         let text = '';
+         for (let round = 0; round < 60; round++) {
+             text = '';
+             for (const x of of) { for (const k of keys) text += has(x, k) === hasOwn(x, k) ? +has(x, k) : 'x'; text += ' '; }
+         }
+         text + P.has(new P())",
+        "1011000000100000100 0100000000000000000 0001100010010010000 0001000011011010000 0001000011011010000 0001000011011010000 0001010000000000000 0000001000000000000 0000000000000000000 0000000000000000000 0000000000000000000 0000000000000000000 0000000011011010000 0000000000000000010 false",
+    );
+}
+
+/// In order, through setters, with every kind of key.
+#[test]
+fn assigning_objects_to_others() {
+    check(
+        "const s = Symbol('s'); const log = [];
+         function assign(to, from) { return Object.assign(to, from); }
+         const kinds = [
+             () => [{}, { a: 1, b: 2 }], () => [{ a: 0, z: 1 }, { a: 1, b: 2 }], () => [{ a: 0, b: 0 }, { b: 1, a: 2 }],
+             () => [{ set a(v) { log.push(v); } }, { a: 1 }], () => [{}, { get a() { log.push('g'); return 3; }, b: 1 }],
+             () => [[1, 2, 3], [4, 5]], () => [{ x: 1 }, 'hi'], () => [{}, null], () => [{}, undefined], () => [{}, [7, , 8]],
+             () => [{}, { [s]: 5, a: 1 }], () => [{ 1: 1 }, { 0: 0, 2: 2, b: 1 }], () => [function f() {}, { a: 1 }],
+             () => [{}, Object.create({ inherited: 1 }, { own: { value: 1, enumerable: true }, hidden: { value: 2 } })], () => ['ab', { q: 1 }],
+         ];
+         function show(o) { return Reflect.ownKeys(o).filter(k => typeof o !== 'function' || k === 'a').map(k => String(k) + '=' + String(typeof o === 'object' && k in o ? o[k] : 1)).join('&'); }
+         let out;
+         for (let round = 0; round < 200; round++) { out = kinds.map(k => { const [to, from] = k(); const r = assign(to, from); return show(r) + (r === to || typeof to === 'string'); }); }
+         let failed = 0;
+         for (let i = 0; i < 200; i++) { try { assign(Object.freeze({ a: 1 }), { a: 2 }); } catch (e) { failed += e instanceof TypeError; } }
+         out.join(' ') + ' ' + log.length + ' ' + log.slice(0, 2) + ' ' + failed",
+        "a=1&b=2true a=1&z=1&b=2true a=2&b=1true a=undefinedtrue a=3&b=1true 0=4&1=5&2=3&length=3true 0=h&1=i&x=1true true true 0=7&2=8true a=1&Symbol(s)=5true 0=0&1=1&2=2&b=1true a=1true own=1true 0=a&1=b&length=2&q=1true 400 1,g 200",
+    );
+}
+
+/// Also of one with holes, one that is no array, and one that may not change.
+#[test]
+fn adding_in_front_of_an_array() {
+    check(
+        "function add(a, v) { return a.unshift(v); }
+         let out;
+         for (let round = 0; round < 300; round++) {
+             out = [];
+             const list = []; for (let i = 0; i < 5; i++) out.push(add(list, i)); out.push(list.join(''));
+             const holes = [1, , 3]; add(holes, 0); out.push(holes.length, 2 in holes, holes.join('.'));
+             const like = { length: 2, 0: 'a', 1: 'b' }; out.push(Array.prototype.unshift.call(like, 'c'), like[0] + like[1] + like[2] + like.length);
+             const many = [1]; out.push(many.unshift(2, 3, 4), many.unshift(), many.join(''));
+             const mixed = [1.5, 'a']; add(mixed, {}); out.push(mixed.length, typeof mixed[0], mixed[2]);
+         }
+         out.join()",
+        "1,2,3,4,5,43210,4,false,0.1..3,3,cab3,4,4,2341,3,object,a",
+    );
+}
+
+/// Neither is the same from turn to turn of a loop that reads nothing else.
+#[test]
+fn clocks_and_random_numbers_are_read_each_time() {
+    check(
+        "function wait(ms) { const from = Date.now(); let turns = 0; while (Date.now() - from < ms) turns++; return turns > 0; }
+         function same(n) { const first = Math.random(); let k = 0; for (let i = 0; i < n; i++) if (Math.random() === first) k++; return k; }
+         function between(n) { let low = 1, high = 0; for (let i = 0; i < n; i++) { const r = Math.random(); if (r < low) low = r; if (r > high) high = r; } return low >= 0 && low < 0.1 && high > 0.9 && high < 1; }
+         [wait(5), wait(5), same(20000), between(20000)].join()",
+        "true,true,0,true",
+    );
+}
+
+/// Code that ran the engine's own runs the program's from then on.
+#[test]
+fn natives_that_the_program_replaces() {
+    check(
+        "const date = new Date(5), text = ' a ';
+         function read() { return text.trim() + date.getTime() + Array.isArray([]) + String(1) + isNaN(1) + Math.floor(1.5); }
+         function hot() { let r; for (let i = 0; i < 3000; i++) r = read(); return r; }
+         const out = [hot()];
+         const kept = [String.prototype.trim, Date.prototype.getTime, Array.isArray, isNaN, Math.floor, String];
+         String.prototype.trim = function () { return 'T'; }; out.push(hot());
+         Date.prototype.getTime = function () { return 'D'; }; out.push(hot());
+         Array.isArray = () => 'A'; out.push(hot());
+         globalThis.isNaN = () => 'N'; out.push(hot());
+         Math.floor = () => 'F'; out.push(hot());
+         String.prototype.trim = kept[0]; Date.prototype.getTime = kept[1]; Array.isArray = kept[2]; globalThis.isNaN = kept[3]; Math.floor = kept[4]; out.push(hot());
+         date.getTime = () => 'own'; out.push(hot());
+         out.join(' ')",
+        "a5true1false1 T5true1false1 TDtrue1false1 TDA1false1 TDA1N1 TDA1NF a5true1false1 aowntrue1false1",
+    );
+}
+
+/// Of good, bad and far ones, of subclasses, before and after they are set.
+#[test]
+fn dates_by_their_parts() {
+    check(
+        "class D extends Date { getDay() { return 'day' + super.getDay(); } }
+         const dates = [new Date(0), new Date(1709210096789), new Date(-1), new Date(NaN), new Date(8.64e15), new Date(-8.64e15), new D(86400000), new Date(2024, 1, 29, 12, 34, 56, 789)];
+         function parts(d) {
+             return [d.getTime(), d.valueOf(), d.getFullYear(), d.getMonth(), d.getDate(), d.getDay(), d.getHours(), d.getMinutes(), d.getSeconds(), d.getMilliseconds(), d.getTimezoneOffset(),
+                 d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), d.getUTCDay(), d.getUTCHours(), d.getUTCMinutes(), d.getUTCSeconds(), d.getUTCMilliseconds()].join();
+         }
+         let out; for (let i = 0; i < 400; i++) out = dates.map(parts);
+         const d = new Date(0); let sum = 0; for (let i = 0; i < 4000; i++) { d.setTime(i * 1000); sum += d.getTime() + d.getSeconds(); }
+         out.join(' ') + ' ' + sum + ' ' + (new Date(9) - new Date(4)) + ' ' + (new Date(9) > new Date(4))",
+        "0,0,1970,0,1,4,0,0,0,0,0,1970,0,1,4,0,0,0,0 1709210096789,1709210096789,2024,1,29,4,12,34,56,789,0,2024,1,29,4,12,34,56,789 -1,-1,1969,11,31,3,23,59,59,999,0,1969,11,31,3,23,59,59,999 NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN,NaN 8640000000000000,8640000000000000,275760,8,13,6,0,0,0,0,0,275760,8,13,6,0,0,0,0 -8640000000000000,-8640000000000000,-271821,3,20,2,0,0,0,0,0,-271821,3,20,2,0,0,0,0 86400000,86400000,1970,0,2,day5,0,0,0,0,0,1970,0,2,5,0,0,0,0 1709210096789,1709210096789,2024,1,29,4,12,34,56,789,0,2024,1,29,4,12,34,56,789 7998117600 5 true",
+    );
+}
+
+/// Also of the prototype, and of one that was compiled again.
+#[test]
+fn parts_of_regular_expressions() {
+    check(
+        r#"const all = [/a/, /b/g, /c/gi, /d/my, /e/su, /f/dg, /g\/h/, new RegExp(''), new RegExp('/'), RegExp.prototype];
+         function flags(r) { return [r.global, r.ignoreCase, r.multiline, r.dotAll, r.unicode, r.sticky, r.hasIndices, r.unicodeSets].map(b => b === undefined ? 'u' : +b).join('') + r.source + r.flags; }
+         let out; for (let i = 0; i < 400; i++) out = all.map(flags);
+         const again = /x/g; for (let i = 0; i < 400; i++) flags(again); again.compile('y', 'i');
+         let failed = 0; for (let i = 0; i < 300; i++) { try { flags({ __proto__: RegExp.prototype }); } catch (e) { failed += e instanceof TypeError; } }
+         out.join(' ') + ' ' + flags(again) + ' ' + failed"#,
+        "00000000a 10000000bg 11000000cgi 00100100dmy 00011000esu 10000010fdg 00000000g\\/h 00000000(?:) 00000000\\/ uuuuuuuu(?:) 01000000yi 300",
+    );
+}
+
+#[test]
+fn wrapped_values_give_what_they_hold() {
+    check(
+        "const out = [];
+         (function () { let r; for (let i = 0; i < 1500; i++) r = [new Number(5).valueOf(), (5).valueOf(), new Boolean(false).valueOf(), true.valueOf(), new String('a').valueOf(), 'b'.valueOf(), new String('c').toString(), true.toString(), new Boolean(false).toString()].join(); out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) r = new Number(5) + 1 + new String('a') + (new Boolean(true) + 1); out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) r = typeof new Number(5).valueOf() + typeof new String('').toString() + typeof Object('x').valueOf(); out.push(r); })();
+         out.join('  ')",
+        "5,5,false,true,a,b,c,true,false  6a2  numberstringstring",
+    );
+}

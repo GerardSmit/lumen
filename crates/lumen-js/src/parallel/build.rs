@@ -247,17 +247,12 @@ impl Builder {
                     self.charge(interp, std::mem::size_of::<Object>())?;
                     return Ok(Value::Obj(copied));
                 }
-                if self.structured
-                    && (!matches!(object.borrow().call, crate::value::Callable::None | crate::value::Callable::View(_) | crate::value::Callable::Entries(_))
-                        || interp.class_info.contains_key(&pointer))
+                if self.structured && (!object.borrow().call.is_data() || interp.class_info.contains_key(&pointer))
                 {
                     return Err(interp.make_error("DataCloneError", "unsupported object"));
                 }
                 if interp.proxies.contains_key(&pointer)
-                    || (!matches!(
-                        object.borrow().call,
-                        crate::value::Callable::None | crate::value::Callable::View(_) | crate::value::Callable::Entries(_) | crate::value::Callable::User(_)
-                    ) && !(self.class_objects.contains(&pointer)
+                    || (!object.borrow().call.is_data() && !matches!(object.borrow().call, crate::value::Callable::User(_)) && !(self.class_objects.contains(&pointer)
                             && matches!(
                                 object.borrow().call,
                                 crate::value::Callable::AccessorGet(_)
@@ -392,7 +387,7 @@ impl Builder {
                 }
                 if self.class_objects.contains(&pointer)
                     && (interp.class_info.contains_key(&pointer)
-                        || matches!(object.borrow().call, crate::value::Callable::None | crate::value::Callable::View(_) | crate::value::Callable::Entries(_)))
+                        || object.borrow().call.is_data())
                 {
                     self.copy_class_prototype(interp, object, &copied, depth + 1)?;
                 }
@@ -410,9 +405,7 @@ impl Builder {
         {
             return Ok(Intrinsic::Function);
         }
-        if self.class_objects.contains(&pointer)
-            && matches!(object.borrow().call, crate::value::Callable::None | crate::value::Callable::View(_) | crate::value::Callable::Entries(_))
-        {
+        if self.class_objects.contains(&pointer) && object.borrow().call.is_data() {
             return Ok(Intrinsic::Object);
         }
         if let crate::value::Callable::User(user) = &object.borrow().call {
@@ -429,7 +422,6 @@ impl Builder {
             || object.borrow().props.iter().any(|(key, _)| {
                 Interp::is_private_key(&key)
                     && !self.class_objects.contains(&pointer)
-                    && &*key != crate::value::EXOTIC_SLOT
                     && !(object.borrow().exotic == Exotic::Error
                         && matches!(&*key, "#\u{0}rawstack" | "#\u{0}stack"))
             })

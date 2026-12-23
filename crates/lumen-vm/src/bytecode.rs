@@ -70,7 +70,7 @@ pub use proto::{FrameField, FrameLayout, FrameSlot};
 #[cfg(feature = "hosted")]
 pub use numeric_leaf::{CallBudget, NumericLeaf};
 #[cfg(feature = "hosted")]
-pub use math::{EachOp, F32Op, F64Op, IntArgs, IntMath, MathCall, MathFn, MathOp, MathTable};
+pub use math::{CodeTable, EachOp, F32Op, F64Op, IntArgs, IntMath, MathCall, MathFn, MathOp, MathTable};
 pub use op::{flags, ArithOp, Aux, CmpOp, Format, Op, OpInfo, CAPTURE_REG, CAPTURE_UPVAL, CMP_NEGATE, EXT_BASE, NIL_NULL};
 #[cfg(feature = "hosted")]
 pub use proto::{kind_key, Fold, FoldUses, Moved, LeafOp, Operand, Storage, Builder, Closure, Label, Parts, Proto, VerifyError, IC_WAYS, MAX_REGS};

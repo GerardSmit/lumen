@@ -20,7 +20,7 @@ use crate::builtins::collections::LoopAt;
 use crate::bytecode::generator::{self, Delegated};
 use crate::bytecode::{ext_ops, for_await};
 use crate::interpreter::{ClassInfo, Interp};
-use crate::value::{Callable, Exotic, Gc, Object, Property, Value};
+use crate::value::{Callable, Exotic, Gc, Kinds, Object, Property, Value};
 
 type Flow = Result<ExtFlow<Value>, Value>;
 
@@ -565,7 +565,7 @@ fn note_copied(from: &Value, site: &std::cell::Cell<crate::bytecode::IcState>) {
     if known(site.get()) || unsafe { crate::bytecode::PropCaches::ways(site) }.any(|way| known(way.get())) {
         return;
     }
-    let plain = b.ic_plain.get() && matches!(b.exotic, Exotic::None) && shape & crate::value::SHAPE_ODD == 0;
+    let plain = b.is_plain(Kinds::ORDINARY) && shape & crate::value::SHAPE_ODD == 0;
     if plain && b.props.all_plain() && b.props.names().is_some() {
         // SAFETY: as above.
         unsafe { crate::bytecode::PropCaches::insert(site, crate::bytecode::IcState { recv_shape: shape, depth: 0, ..crate::bytecode::IcState::EMPTY }) };
@@ -1265,7 +1265,7 @@ fn inherited(home: &Value, name: &str) -> Option<Value> {
     let mut at = home.try_borrow().ok()?.proto.clone();
     while let Some(o) = at {
         let b = o.try_borrow().ok()?;
-        if !b.ic_plain.get() || !matches!(b.exotic, Exotic::None | Exotic::Array | Exotic::Error) {
+        if !b.is_plain(Kinds::PLAIN) {
             return None;
         }
         if let Some(p) = b.props.get(name) {

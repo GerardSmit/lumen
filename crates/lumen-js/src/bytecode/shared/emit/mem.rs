@@ -101,11 +101,6 @@ pub(super) fn len() -> MemFlags {
     MemFlags::new(LEN).stable()
 }
 
-/// The value of a property that is maybe an array's.
-pub(super) fn listed() -> MemFlags {
-    MemFlags::new(AliasClass::HEAP).stable()
-}
-
 pub(super) fn elem() -> MemFlags {
     MemFlags::new(ELEM).stable()
 }

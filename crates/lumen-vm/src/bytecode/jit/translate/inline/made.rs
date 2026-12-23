@@ -134,10 +134,11 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         Some((Iv::Fn(self.stretch.fns.len() - 1), next + count))
     }
 
-    /// Whether nothing but its registers is made for a call of `q` with `nargs` arguments.
+    /// Whether nothing but its registers and lists of its arguments is made for a call of `q` with `nargs`
+    /// arguments.
     fn enters_plain(q: &Frozen<L>, nargs: usize) -> bool {
         match L::JIT_LATE {
-            Some(late) => (late.callee)(q.whole()).is_some(),
+            Some(late) => (late.plain)(q.whole()),
             None => !matches!(L::jit_entry_reg(q.whole(), 0, nargs), EntryReg::Unknown),
         }
     }

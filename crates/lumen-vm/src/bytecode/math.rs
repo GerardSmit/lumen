@@ -128,12 +128,14 @@ pub struct MathFn {
     pub bools: bool,
     /// More than two arguments are taken from the left, two at a time.
     pub many: bool,
+    /// Arguments past those it takes are not looked at.
+    pub spare: bool,
 }
 
 impl MathFn {
     /// `op` on floats, its result as it is; integers take the ordinary call.
     pub const fn new(op: F64Op) -> MathFn {
-        MathFn { op, ints: IntArgs::Call, to_int: false, finite: false, boolean: false, bools: false, many: false }
+        MathFn { op, ints: IntArgs::Call, to_int: false, finite: false, boolean: false, bools: false, many: false, spare: false }
     }
     pub const fn ints(self, ints: IntArgs) -> MathFn {
         MathFn { ints, ..self }
@@ -150,15 +152,28 @@ impl MathFn {
     pub const fn finite(self) -> MathFn {
         MathFn { finite: true, ..self }
     }
+    pub const fn spare(self) -> MathFn {
+        MathFn { spare: true, ..self }
+    }
+
+    /// How many of `n` arguments it looks at; `None` when it is not called with that many.
+    #[inline]
+    pub fn takes(&self, n: usize) -> Option<usize> {
+        let takes = 1 + usize::from(self.op.binary());
+        match n {
+            n if n == takes || self.many && n > takes => Some(n),
+            n if self.spare && n > takes => Some(takes),
+            _ => None,
+        }
+    }
 
     /// The result for `args`, or `None` when only the ordinary call gives it.
     #[inline]
     pub fn eval<L: Lang>(&self, args: &[L::Value]) -> Option<L::Value> {
-        let (a, b, rest) = match args {
-            [a] if !self.op.binary() => (a, a, &[][..]),
-            [a, b] if self.op.binary() => (a, b, &[][..]),
-            [a, b, rest @ ..] if self.many => (a, b, rest),
-            _ => return None,
+        let (a, b, rest) = match &args[..self.takes(args.len())?] {
+            [a] => (a, a, &[][..]),
+            [a, b, rest @ ..] => (a, b, rest),
+            [] => return None,
         };
         let num = |v: &L::Value| match L::num(v) {
             None if L::HAS_INT && self.ints == IntArgs::Float => L::int(v).map(|i| i as f64),
@@ -244,22 +259,28 @@ impl EachOp {
 }
 
 /// A language's math functions by the address of their native code.
-pub struct MathTable {
+pub type MathTable = CodeTable<MathFn>;
+
+/// What a language knows of natives, by the address of their code.
+pub struct CodeTable<T> {
     /// Open addressing; the length is a power of two.
-    slots: Box<[(usize, Option<MathFn>)]>,
+    slots: Box<[(usize, Option<T>)]>,
 }
 
-impl MathTable {
-    pub fn new(fns: &[(usize, MathFn)]) -> MathTable {
-        let mut slots: Box<[(usize, Option<MathFn>)]> = vec![(0, None); (fns.len() * 4).next_power_of_two()].into();
+impl<T: Copy> CodeTable<T> {
+    /// The first of `fns` counts for those with the same code.
+    pub fn new(fns: &[(usize, T)]) -> CodeTable<T> {
+        let mut slots: Box<[(usize, Option<T>)]> = vec![(0, None); (fns.len() * 4).next_power_of_two()].into();
         for &(addr, f) in fns {
             let mut k = Self::start(addr, slots.len());
             while slots[k].1.is_some() && slots[k].0 != addr {
                 k = (k + 1) & (slots.len() - 1);
             }
-            slots[k] = (addr, Some(f));
+            if slots[k].1.is_none() {
+                slots[k] = (addr, Some(f));
+            }
         }
-        MathTable { slots }
+        CodeTable { slots }
     }
 
     #[inline(always)]
@@ -268,7 +289,7 @@ impl MathTable {
     }
 
     #[inline]
-    pub fn get(&self, addr: usize) -> Option<&MathFn> {
+    pub fn get(&self, addr: usize) -> Option<&T> {
         let mut k = Self::start(addr, self.slots.len());
         loop {
             match &self.slots[k] {

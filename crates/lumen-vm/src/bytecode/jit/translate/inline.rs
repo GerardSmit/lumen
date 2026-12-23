@@ -2178,6 +2178,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                         let bound = match body.words? {
                             Bound::At(words) => words,
                             Bound::Known(words) => self.ptrc(words as i64),
+                            Bound::First(_) => return None,
                         };
                         let h = self.helper(f as usize, &[PTR, PTR, PTR, Type::I32], Some(Type::I64));
                         let qp = self.ptrc(q.at() as i64);
@@ -2318,27 +2319,21 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                         if s.writes.iter().any(|w| matches!(w, Write::Field { key: at, .. } if at.may_alias(key))) {
                             bail = self.flush(body, s, at)?;
                         }
-                        let qp = q.at().cast();
-                        let num = fs.num.filter(|n| (n.key)(qp, i.k()));
-                        let addr = self.value_addr(obj, if num.is_some() { u64::MAX } else { fs.tags }, bail)?;
-                        let v = match num {
-                            Some(n) => {
-                                // A second way that never runs would keep the loop around it from
-                                // being versioned.
-                                let seen = match () {
-                                    () if self.aot => (false, true),
-                                    () if self.stretch.wide() => (true, true),
-                                    () => q.jit.receivers(at + i.len as usize - 1),
-                                };
-                                Iv::Num(self.leaf_num(n.get_fn(seen), q.ic(i.ic()), addr, qp, at, bail)?)
-                            }
-                            None => {
-                                let cells = q.ic(i.ic());
-                                match self.any_field(fs, cells, qp, i.k()) {
-                                    Some((f, key)) => self.word_call(body, s, (at, at + i.len as usize, Some(ia)), f, Some(obj), &[key])?,
-                                    None => Iv::Word(self.leaf_field(fs.get, cells, addr, qp, at, bail)?, fs.words),
-                                }
-                            }
+                        let (qp, cells) = (q.at().cast(), q.ic(i.ic()));
+                        // A second way that never runs would keep the loop around it from being versioned.
+                        let seen = match () {
+                            () if self.aot => (false, true),
+                            () if self.stretch.wide() => (true, true),
+                            () => q.jit.receivers(at + i.len as usize - 1),
+                        };
+                        let number = fs.number(qp, i.k(), seen);
+                        let addr = self.value_addr(obj, if number.is_some() { u64::MAX } else { fs.tags }, bail)?;
+                        let v = match number {
+                            Some(get) if (fs.kinds)(cells) == 0 => Iv::Num(self.leaf_num(get, cells, addr, qp, at, bail)?),
+                            _ => match self.any_field(fs, cells, qp, i.k()) {
+                                Some((f, key)) => self.word_call(body, s, (at, at + i.len as usize, Some(ia)), f, Some(obj), &[key])?,
+                                None => Iv::Word(self.leaf_field(number, cells, addr, qp, at, bail)?, fs.words),
+                            },
                         };
                         s.reads.push(Field { obj, key, value: v });
                         v
@@ -2694,8 +2689,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             }
         } else if let Some(site) = q.jit.math_at(at) {
             let f = site.call.f;
-            let arity = if f.many { nargs >= 2 } else { nargs == 1 + f.op.binary() as usize };
-            if site.call.at != 0 || !arity || (f.to_int && self.spec.int_tag.is_some()) {
+            let takes = f.takes(nargs)?;
+            if site.call.at != 0 || (f.to_int && self.spec.int_tag.is_some()) {
                 return None;
             }
             let (tag, word) = site.words[0];
@@ -2703,7 +2698,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             self.guard_or(same, bail);
             self.pin(site.pin);
             let mut xs = Vec::with_capacity(2);
-            for &v in &args {
+            for &v in &args[..takes] {
                 xs.push(match v {
                     v if f.bools => self.num_or_bool(v, bail)?,
                     v => self.value_num(v, bail)?,
@@ -2995,10 +2990,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let is_fn = self.iv_tag_is(callee, cs.tag)?;
         self.guard_or(is_fn, bail);
         let key = self.value_handle(callee)?;
-        // What a body in place takes of what it is bound to.
-        let bound = r.insns().any(|(_, i)| matches!(i.op(), Some(Op::GetGlobal | Op::SetGlobal | Op::NewClosure)));
-        if !bound && L::JIT_LATE.is_some_and(|late| (late.site)(q.whole(), at)) {
-            if let Some((closure, _)) = self.function_of(key, r, bail) {
+        if L::JIT_LATE.is_some_and(|late| (late.site)(q.whole(), at)) {
+            if let Some((closure, scope)) = self.function_of(key, r, bail) {
                 self.inlined.push(r);
                 let inner = Body {
                     q: r,
@@ -3008,7 +3001,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     only: None,
                     made: None,
                     func: Some(callee),
-                    words: None,
+                    words: Some(Bound::First(scope)),
                     bail: Cell::new(bail),
                     depth: body.depth + 1,
                     own: None,
@@ -3170,27 +3163,26 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     #[allow(clippy::too_many_arguments)]
     fn leaf_field(
         &mut self,
-        get: for<'f> fn(&mut lumen_codegen::FunctionBuilder<'f>, *const std::cell::Cell<L::Ic>, V, Block) -> Option<V>,
+        number: Option<crate::bytecode::jit::FieldNumFn>,
         cells: *const std::cell::Cell<L::Ic>,
         addr: V,
         qp: *const u8,
         at: usize,
         bail: Block,
     ) -> Option<V> {
-        let several = L::JIT_FIELD.is_some_and(|f| (f.several)(cells));
-        if L::JIT_LEAF_FIELD.is_none() || self.trusts() && !several {
-            return get(&mut self.fb, cells, addr, bail);
+        let fs = L::JIT_FIELD?;
+        if L::JIT_LEAF_FIELD.is_none() || self.trusts() && (fs.kinds)(cells) <= 1 {
+            return fs.read(&mut self.fb, cells, number, addr, bail);
         }
         let got = self.fb.create_block();
         let w = self.fb.append_block_param(got, Type::I64);
         let miss = self.fb.create_block();
-        if let Some(cached) = get(&mut self.fb, cells, addr, miss) {
+        if let Some(cached) = fs.read(&mut self.fb, cells, number, addr, miss) {
             self.fb.jump(got, &[cached]);
         } else if !self.fb.is_filled() {
             self.fb.jump(miss, &[]);
         }
         self.fb.switch_to_block(miss);
-        let fs = L::JIT_FIELD?;
         let full = (fs.full)(cells);
         if !full {
             self.fb.mark_cold();

@@ -23,18 +23,15 @@ impl Props {
         }
     }
 
-    /// Install `elems` as the packed dense elements `0..elems.len()` of an array map that has
-    /// its own `length` and no elements yet (a split view materializing in place: see
-    /// `crate::split_view`). The same storage a compact builtin array of that length gets.
+    /// Install `elems` as the packed dense elements `0..elems.len()` of a map that has no index yet: a
+    /// split view materializing in place (see `crate::split_view`), or an `arguments` object. The same
+    /// storage a compact builtin array of that length gets.
     pub(crate) fn adopt_packed_elements(&mut self, elems: Vec<PackedValue>) {
-        debug_assert!(
-            self.elem_mode.get()
-                && self.elems.packed_ref().is_none_or(|p| p.is_empty())
-                && self.elems.len() == 0
-        );
+        debug_assert!(self.elems.packed_ref().is_none_or(|p| p.is_empty()) && self.elems.len() == 0 && !self.has_far.get());
         if elems.is_empty() {
             return;
         }
+        self.elem_mode.set(true);
         self.elems.install_packed(super::PackedVec::from(elems));
     }
 
@@ -188,6 +185,7 @@ impl Props {
             self.entries.push_word(w);
             self.elems.push(slot as u32);
         }
+        self.note_storage();
     }
 
     /// Dense tail append: insert element `n` when `n` is exactly the dense frontier and no
@@ -234,9 +232,20 @@ impl Props {
         let slot = self.entries.len();
         self.reserve_entry();
         self.entries.push(prop);
+        self.note_storage();
         self.elems.push(slot as u32);
         self.mirror_grow(0, slot);
         Ok(())
+    }
+
+    /// Give the map of an ordinary object the plain data property `n`, an index that it does not have.
+    pub(crate) fn add_index(&mut self, n: u32, v: Value) {
+        if self.only_named() {
+            self.elem_mode.set(true);
+        }
+        if let Err(word) = self.place_packed(n, PackedValue::pack(v)) {
+            self.insert(super::shapes::index_key(n as usize), Property::from_elem(word));
+        }
     }
 
     /// Insert an absent canonical index directly into the dense storage, including a bounded
@@ -248,7 +257,7 @@ impl Props {
         n: u32,
         prop: Property,
     ) -> Result<(), Property> {
-        if self.has_far.get() || !self.elem_mode.get() {
+        if !self.elem_mode.get() || self.has_far.get() && (!self.elems.packed_is_some() || self.far_slot(n).is_some()) {
             return Err(prop);
         }
         if self.elems.packed_is_some() || self.elementless() {
@@ -270,6 +279,7 @@ impl Props {
         let slot = self.entries.len();
         self.reserve_entry();
         self.entries.push(prop);
+        self.note_storage();
         if n < old_len {
             self.elems[n] = slot as u32;
             self.mirror_sync(n, slot, true);
@@ -541,6 +551,7 @@ impl Props {
         let slot = self.entries.len();
         self.reserve_entry();
         self.entries.push(prop);
+        self.note_storage();
         self.elems.push(slot as u32);
         self.mirror_grow(0, slot);
     }

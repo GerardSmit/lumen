@@ -99,7 +99,7 @@ fn visit_call<V: Visitor<Object>>(call: &Callable, v: &mut V) {
                 }
             }
         }
-        Callable::Cell(value) => {
+        Callable::Cell(value) | Callable::Slot(value) => {
             if let Some(p) = value.obj_ptr() {
                 // SAFETY: a packed object word is a live handle; it is only borrowed.
                 v.strong(&ManuallyDrop::new(unsafe { Gc::from_raw(p) }));
@@ -269,10 +269,7 @@ mod tests {
             Value::Num(f64::NEG_INFINITY),
             Value::BigInt(42i64.into()),
             Value::Str("text".into()),
-            Value::Sym(Rc::new(crate::value::SymbolData {
-                id: 123,
-                description: None,
-            })),
+            Value::Sym(Rc::new(crate::value::SymbolData::new(123, None))),
         ];
         for value in values {
             let empty = matches!(value, Value::Empty);

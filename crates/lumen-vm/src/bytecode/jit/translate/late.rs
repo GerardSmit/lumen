@@ -88,12 +88,12 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         self.fb.binary(BinaryOp::Ushr, bytes, shift)
     }
 
-    /// The closure of the function `handle` and the first word it is bound to, when it is one of `q`
-    /// that an ordinary call enters with nothing made; else to `miss`. Functions of one prototype are
-    /// all the same to it, also those made anew for each call.
+    /// The closure of the function `handle` and the first word it is bound to, when it is one of `q`,
+    /// whose calls make nothing but lists of their arguments; else to `miss`. Functions of one prototype
+    /// are all the same to it, also those made anew for each call.
     pub(super) fn function_of(&mut self, handle: V, q: &Frozen<L>, miss: Block) -> Option<(V, V)> {
-        let (late, spec) = (L::JIT_LATE.filter(|_| !self.aot)?, L::JIT_FUNCTION?);
-        (late.callee)(q.whole())?;
+        let spec = L::JIT_FUNCTION?;
+        L::JIT_LATE.filter(|late| !self.aot && (late.plain)(q.whole()))?;
         self.guard_epoch(miss);
         let closure = (spec.closure)(&mut self.fb, handle, Some(miss))?;
         self.guard_proto(closure, q, miss);

@@ -21,7 +21,7 @@ use crate::bytecode::PreparedCall;
 /// The receiver's elements live in `props` with ordinary semantics.
 #[inline(always)]
 fn plain_elems(b: &Object) -> bool {
-    b.ic_plain.get() && matches!(b.exotic, Exotic::Array | Exotic::None)
+    b.is_plain(Kinds::PLAIN)
 }
 
 /// Own plain data element `k` of an ordinary object, read by index (no key string, no chain

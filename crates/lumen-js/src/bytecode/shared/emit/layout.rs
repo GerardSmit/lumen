@@ -45,7 +45,7 @@ use super::{PTR, PTR_MEM, TAG_OBJ, TAG_STR, VALUE_PAYLOAD};
 #[cfg(feature = "jit")]
 use crate::fasthash::FastMap;
 use crate::value::{
-    Exotic, JsPack, Object, MIRROR_HOLE, PACK_BIGINT,
+    Exotic, JsPack, Kinds, Object, MIRROR_HOLE, PACK_BIGINT,
     PACK_BOOL, PACK_EMPTY, PACK_NULL, PACK_OBJ, PACK_STR, PACK_SYM, PACK_UNDEFINED,
     PROP_ACCESSOR, PROP_PLAIN, PROP_WRITABLE, SHAPE_ODD, SHAPE_PLACE, slot_in_box,
 };
@@ -273,36 +273,23 @@ fn telling(shape: u32) -> bool {
     shape & SHAPE_ODD == 0
 }
 
-/// Guard the object's `exotic` byte is one of `kinds` and its `ic_plain` byte is set.
-fn exotic_is(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, kinds: &[Exotic], miss: Block) {
-    // Both bytes at once, without the one bit that two kinds differ in.
-    let differ = match *kinds {
-        [_] => Some(0),
-        [a, b] => Some(a as u8 ^ b as u8).filter(|d| d.is_power_of_two()),
-        _ => None,
-    };
-    let both = cfg!(target_endian = "little") && l.ic_plain & 1 == 0 && l.exotic == l.ic_plain + 1;
-    if let Some(differ) = differ.filter(|_| both) {
-        let mut word = fb.load_with(MemKind::I32U16, gc, l.ic_plain, super::mem::obj());
-        if differ != 0 {
-            word = bin_imm(fb, BinaryOp::Band, Type::I32, word, !(i64::from(differ) << 8));
-        }
-        let want = i64::from(kinds[0] as u8 & !differ) << 8 | 1;
-        let ok = cmp_imm(fb, IntCC::Eq, Type::I32, word, want);
+/// Guard that the object at `gc` is one of `kinds` and nothing else tells how it behaves
+/// ([`Object::is_plain`](crate::value::Object::is_plain)).
+fn exotic_is(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, kinds: Kinds, miss: Block) {
+    let (base, free) = (i64::from(kinds.base), i64::from(kinds.free));
+    let without = |fb: &mut FunctionBuilder, word, bits: i64| if bits == 0 { word } else { bin_imm(fb, BinaryOp::Band, Type::I32, word, !bits) };
+    // Both bytes at once. `ic_plain` is a bool: exactly 0 or 1.
+    if cfg!(target_endian = "little") && l.ic_plain & 1 == 0 && l.exotic == l.ic_plain + 1 {
+        let word = fb.load_with(MemKind::I32U16, gc, l.ic_plain, super::mem::obj());
+        let word = without(fb, word, free << 8);
+        let ok = cmp_imm(fb, IntCC::Eq, Type::I32, word, base << 8 | 1);
         return guard(fb, ok, miss);
     }
-    let ex = fb.load_with(MemKind::I32U8, gc, l.exotic, super::mem::obj());
-    let mut ok = None;
-    for &k in kinds {
-        let c = cmp_imm(fb, IntCC::Eq, Type::I32, ex, k as u8 as i64);
-        ok = Some(match ok {
-            None => c,
-            Some(prev) => fb.binary(BinaryOp::Bor, prev, c),
-        });
-    }
-    // `ic_plain` is a bool byte: exactly 0 or 1.
+    let kind = fb.load_with(MemKind::I32U8, gc, l.exotic, super::mem::obj());
+    let kind = without(fb, kind, free);
+    let ok = cmp_imm(fb, IntCC::Eq, Type::I32, kind, base);
     let plain = fb.load_with(MemKind::I32U8, gc, l.ic_plain, super::mem::obj());
-    let ok = fb.binary(BinaryOp::Band, ok.expect("at least one kind"), plain);
+    let ok = fb.binary(BinaryOp::Band, ok, plain);
     guard(fb, ok, miss);
 }
 
@@ -397,7 +384,7 @@ pub(crate) fn elem_get_word(
         return fb.iconst(Type::I64, 0);
     };
     let gc = object(fb, l, v, miss, false);
-    exotic_is(fb, l, gc, &[Exotic::None, Exotic::Array], miss);
+    exotic_is(fb, l, gc, Kinds::PLAIN, miss);
     let i = fb.index_from_f64(index, PTR, miss);
     let d = dense(fb, l, gc, miss);
     let word = packed_element(fb, l, d, i, miss);
@@ -416,7 +403,7 @@ pub(crate) fn array_element(fb: &mut FunctionBuilder, v: IrValue, index: IrValue
         return fb.iconst(Type::I64, 0);
     };
     let gc = object(fb, l, v, miss, false);
-    exotic_is(fb, l, gc, &[Exotic::Array], miss);
+    exotic_is(fb, l, gc, Kinds::ARRAY, miss);
     let i = fb.index_from_f64(index, PTR, miss);
     let d = dense(fb, l, gc, past);
     let word = packed_element(fb, l, d, i, past);
@@ -430,7 +417,7 @@ pub(crate) fn array_element(fb: &mut FunctionBuilder, v: IrValue, index: IrValue
 /// and the element storage.
 fn any_element(fb: &mut FunctionBuilder, l: &Layout, v: IrValue, index: IrValue, miss: Block) -> (IrValue, IrValue) {
     let gc = object(fb, l, v, miss, true);
-    exotic_is(fb, l, gc, &[Exotic::None, Exotic::Array], miss);
+    exotic_is(fb, l, gc, Kinds::PLAIN, miss);
     let i = fb.index_from_f64(index, PTR, miss);
     let d = dense(fb, l, gc, miss);
     (packed_element(fb, l, d, i, miss), d)
@@ -1077,7 +1064,7 @@ fn array_len(fb: &mut FunctionBuilder, v: IrValue, here: Option<Otherwise>, miss
         let shape = fb.load_with(MemKind::I32, gc, l.shape, super::mem::obj());
         let is_only = cmp_imm(fb, IntCC::Eq, Type::I32, shape, i64::from(only as i32));
         guard(fb, is_only, further);
-        exotic_is(fb, l, gc, &[Exotic::Array], further);
+        exotic_is(fb, l, gc, Kinds::ARRAY, further);
         let base = fb.load_with(PTR_MEM, gc, l.entries_ptr, super::mem::obj());
         let f = length_num(fb, base, miss);
         fb.jump(done, &[f]);
@@ -1116,30 +1103,35 @@ fn array_len(fb: &mut FunctionBuilder, v: IrValue, here: Option<Otherwise>, miss
 
 /// A snapshot of a property inline cache, taken at compile time from `chunk.caches[cache]`.
 ///
-/// Own-property (`depth == 0`) states on ordinary receivers are baked as one `(receiver shape
-/// id, entries slot)` pair per IC way. A shape id pins the ordered named-key list of an
-/// `Exotic::None` map, so the slot is valid on every object of that shape (the interpreter's
-/// `ic_shape_probe` relies on the same fact). Prototype hits (`depth` 1-3) are baked for reads
-/// only, as the shapes of every level from the receiver to the holder: a match of each
-/// intermediate level proves it still lacks the name.
+/// Own-property (`depth == 0`) states are baked as one `(receiver shape id, entries slot)` pair per
+/// IC way. A shape id pins the ordered named-key list of a map, so the slot is valid on every object
+/// of that shape (the interpreter's `ic_shape_probe` relies on the same fact). Prototype hits
+/// (`depth` 1-3) are baked for reads only, as the shapes of every level from the receiver to the
+/// holder: a match of each intermediate level proves it still lacks the name.
 #[derive(Default)]
 pub(crate) struct PropIc {
     ways: Vec<(u32, u32)>,
     /// Nothing is relied on of the values that `ways` find (`IC_OPEN`): who writes there need not tell.
     open: bool,
-    /// Prototype hits: `(shapes, receiver first and holder last; the holder's entry slot; the
-    /// holder may be an Array, and so may the receiver)` (`IC_ARR_KEYCHK`: the name is no index).
-    proto: Vec<(Vec<u32>, u32, bool)>,
+    /// The levels may also be arrays (`IC_ARRAYS`).
+    arrays: bool,
+    /// Prototype hits: the shapes, receiver first and holder last, and the holder's entry slot.
+    proto: Vec<(Vec<u32>, u32)>,
     /// Cached absences (`IC_ABSENT`): the shapes of every level of a prototype chain (receiver
     /// first, ending in `null`) on which the name is missing — the read is `undefined`. Only
     /// reads use these.
-    absent: Vec<(Vec<u32>, bool)>,
+    absent: Vec<Vec<u32>>,
 }
 
 impl PropIc {
     /// Whether some way resolves to an own data property (what writers and lenders use).
     pub(crate) fn has_own(&self) -> bool {
         !self.ways.is_empty()
+    }
+
+    /// The kinds of objects that each level is of, as far as its shape does not tell.
+    fn kinds(&self) -> Kinds {
+        if self.arrays { Kinds::PLAIN } else { Kinds::ORDINARY }
     }
 }
 
@@ -1167,35 +1159,30 @@ impl PropIc {
     }
 
     fn add(&mut self, st: &crate::bytecode::IcState) {
+        use crate::bytecode::{IC_ABSENT, IC_ARRAYS, IC_OPEN};
         let (ways, proto, absent) = (&mut self.ways, &mut self.proto, &mut self.absent);
-        // Exactly 0-3, an array holder allowed past the receiver (`IC_ARR_KEYCHK`); no
-        // `IC_GETTER`, and not EMPTY / ABSENT / CREATE.
-        let keychk = st.depth < 0x80 && st.depth & crate::bytecode::IC_ARR_KEYCHK != 0;
-        let depth = if keychk { st.depth & !crate::bytecode::IC_ARR_KEYCHK } else { st.depth };
-        let mids = match depth {
-            1 => Some(0),
-            2 if st.mid_ok & 1 != 0 => Some(1),
-            3 if st.mid_ok & 3 == 3 => Some(2),
-            _ => None,
-        };
-        if st.depth == 0 && !ways.iter().any(|&(s, _)| s == st.recv_shape) {
-            ways.push((st.recv_shape, st.slot));
-            self.open &= st.mid_ok == crate::bytecode::IC_OPEN;
-        } else if let Some(m) = mids {
-            let mut chain = vec![st.recv_shape];
-            chain.extend_from_slice(&[st.mid_shape, st.mid2_shape][..m]);
-            chain.push(st.holder_shape);
-            if !proto.iter().any(|(c, _, _)| c[0] == st.recv_shape) {
-                proto.push((chain, st.slot, keychk));
+        match st.depth {
+            0 if !ways.iter().any(|&(s, _)| s == st.recv_shape) => {
+                ways.push((st.recv_shape, st.slot));
+                self.open &= st.mid_ok & IC_OPEN != 0;
             }
-        } else if st.depth == crate::bytecode::IC_ABSENT && (1..=4).contains(&st.slot) {
-            let levels = [st.recv_shape, st.mid_shape, st.mid2_shape, st.holder_shape];
-            let exotic = st.mid_ok & crate::bytecode::IC_ABSENT_EXOTIC != 0;
-            let chain = (levels[..st.slot as usize].to_vec(), exotic);
-            if !absent.contains(&chain) {
-                absent.push(chain);
+            depth @ 1..=3 if !proto.iter().any(|(c, _)| c[0] == st.recv_shape) => {
+                let mut chain = vec![st.recv_shape];
+                chain.extend_from_slice(&[st.mid_shape, st.mid2_shape][..depth as usize - 1]);
+                chain.push(st.holder_shape);
+                proto.push((chain, st.slot));
             }
+            IC_ABSENT if (1..=4).contains(&st.slot) => {
+                let levels = [st.recv_shape, st.mid_shape, st.mid2_shape, st.holder_shape];
+                let chain = levels[..st.slot as usize].to_vec();
+                if !absent.contains(&chain) {
+                    absent.push(chain);
+                }
+            }
+            // A getter, or no state of a read.
+            _ => return,
         }
+        self.arrays |= st.mid_ok & IC_ARRAYS != 0;
     }
 }
 
@@ -1225,12 +1212,7 @@ fn prop_word_l(
 
 /// [`prop_word_l`] of the object at `gc`.
 fn prop_word_gc(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, ic: &PropIc, miss: Block) -> IrValue {
-    const PLAIN: &[Exotic] = &[Exotic::None];
-    const NAMED: &[Exotic] = &[Exotic::None, Exotic::Array, Exotic::StrWrap];
-    const ARRAY: &[Exotic] = &[Exotic::None, Exotic::Array];
-    // An absence cached over an Array / String wrapper, or a method an Array holder has,
-    // admits those receivers; own-slot ways still demand an ordinary one.
-    let relaxed = ic.absent.iter().any(|&(_, x)| x) || ic.proto.iter().any(|p| p.2);
+    let kinds = ic.kinds();
     let shape = fb.load_with(MemKind::I32, gc, l.shape, super::mem::obj());
     let got = fb.create_block();
     let bits = fb.append_block_param(got, Type::I64);
@@ -1247,21 +1229,18 @@ fn prop_word_gc(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, ic: &PropIc, 
     for odd in [false, true] {
         let ways = || ic.ways.iter().filter(|w| telling(w.0) != odd);
         let proto = || ic.proto.iter().filter(|p| telling(p.0[0]) != odd);
-        let absent = || ic.absent.iter().filter(|a| telling(a.0[0]) != odd);
+        let absent = || ic.absent.iter().filter(|a| telling(a[0]) != odd);
         if ways().next().is_none() && proto().next().is_none() && absent().next().is_none() {
             continue;
         }
         if odd {
-            exotic_is(fb, l, gc, if relaxed { NAMED } else { PLAIN }, miss);
+            exotic_is(fb, l, gc, kinds, miss);
         }
         let own: Vec<(u32, u32)> = ways().copied().filter(|&(_, slot)| entry_offset(slot).is_some()).collect();
         if odd {
             for &(recv_shape, slot) in &own {
                 let next = of_shape(fb, &[recv_shape]);
-                if relaxed {
-                    exotic_is(fb, l, gc, PLAIN, miss);
-                }
-                let b = odd_word(fb, l, gc, slot, super::mem::val(), miss);
+                let b = odd_word(fb, l, gc, slot, miss);
                 fb.jump(got, &[b]);
                 fb.switch_to_block(next);
             }
@@ -1275,44 +1254,36 @@ fn prop_word_gc(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, ic: &PropIc, 
         }
         // A prototype hit: every level from the receiver to the holder still has the shape the
         // fill saw, and the holder's entry is a data property.
-        for (at, (chain, slot, arrays)) in proto().enumerate() {
-            let alike = |p: &&(Vec<u32>, u32, bool)| p.0[1..] == chain[1..] && (p.1, p.2) == (*slot, *arrays);
+        for (at, (chain, slot)) in proto().enumerate() {
+            let alike = |p: &&(Vec<u32>, u32)| p.0[1..] == chain[1..] && p.1 == *slot;
             if entry_offset(*slot).is_none() || proto().take(at).any(|p| alike(&p)) {
                 continue;
             }
             let shapes: Vec<u32> = proto().filter(alike).map(|p| p.0[0]).collect();
             let next = of_shape(fb, &shapes);
-            if odd && relaxed {
-                exotic_is(fb, l, gc, if *arrays { ARRAY } else { PLAIN }, miss);
-            }
             let mut cur = gc;
-            for (k, &level) in chain[1..].iter().enumerate() {
-                let holder = k + 2 == chain.len();
-                cur = proto_hop(fb, l, cur, level, if holder && *arrays { ARRAY } else { PLAIN }, miss);
+            for &level in &chain[1..] {
+                cur = proto_hop(fb, l, cur, level, kinds, miss);
             }
             let b = match chain.last() {
                 Some(&s) if telling(s) => {
                     let at = own_word(fb, l, cur, shape, &[(s, *slot)]);
                     fb.load_with(MemKind::I64, at, 0, super::mem::val())
                 }
-                _ => odd_word(fb, l, cur, *slot, if *arrays { super::mem::listed() } else { super::mem::val() }, miss),
+                _ => odd_word(fb, l, cur, *slot, miss),
             };
             fb.jump(got, &[b]);
             fb.switch_to_block(next);
         }
         // A cached absence: the receiver and every prototype up to `null` still have the shapes
         // the fill saw (each proves the name is still missing there), so the read is `undefined`.
-        for (at, (chain, exotic)) in absent().enumerate() {
-            let alike = |p: &&(Vec<u32>, bool)| p.0[1..] == chain[1..] && p.1 == *exotic;
+        for (at, chain) in absent().enumerate() {
+            let alike = |p: &&Vec<u32>| p[1..] == chain[1..];
             if absent().take(at).any(|p| alike(&p)) {
                 continue;
             }
-            let kinds = if *exotic { NAMED } else { PLAIN };
-            let shapes: Vec<u32> = absent().filter(alike).map(|p| p.0[0]).collect();
+            let shapes: Vec<u32> = absent().filter(alike).map(|p| p[0]).collect();
             let next = of_shape(fb, &shapes);
-            if odd && relaxed && !*exotic {
-                exotic_is(fb, l, gc, PLAIN, miss);
-            }
             let mut cur = gc;
             for &level in &chain[1..] {
                 cur = proto_hop(fb, l, cur, level, kinds, miss);
@@ -1336,28 +1307,26 @@ fn prop_word_gc(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, ic: &PropIc, 
 pub(crate) fn getter_word<'a>(
     fb: &mut FunctionBuilder, v: IrValue, cells: impl Iterator<Item = &'a std::cell::Cell<crate::bytecode::IcState>>, miss: Block,
 ) -> Option<IrValue> {
-    use crate::bytecode::{IC_ARR_KEYCHK, IC_GETTER};
+    use crate::bytecode::{IC_ARRAYS, IC_GETTER};
     const GET: i32 = std::mem::offset_of!(crate::value::Accessors, get) as i32;
-    const PLAIN: &[Exotic] = &[Exotic::None];
     let l = layout().filter(|_| std::mem::size_of::<usize>() == 8)?;
     let mut ways: Vec<(Vec<u32>, u32)> = Vec::new();
+    let mut kinds = Kinds::ORDINARY;
     for st in cells.map(|c| c.get()) {
-        if st.depth >= 0x80 || st.depth & IC_GETTER == 0 || st.depth & IC_ARR_KEYCHK != 0 {
+        if st.depth >= 0x80 || st.depth & IC_GETTER == 0 {
             continue;
         }
-        let mids = match st.depth & !IC_GETTER {
-            0 | 1 => 0,
-            2 if st.mid_ok & 1 != 0 => 1,
-            3 if st.mid_ok & 3 == 3 => 2,
-            _ => continue,
-        };
+        let depth = usize::from(st.depth & !IC_GETTER);
         let mut chain = vec![st.recv_shape];
-        chain.extend_from_slice(&[st.mid_shape, st.mid2_shape][..mids]);
-        if st.depth & !IC_GETTER != 0 {
+        chain.extend_from_slice(&[st.mid_shape, st.mid2_shape][..depth.saturating_sub(1)]);
+        if depth != 0 {
             chain.push(st.holder_shape);
         }
         if !ways.iter().any(|w| w.0[0] == st.recv_shape) {
             ways.push((chain, st.slot));
+        }
+        if st.mid_ok & IC_ARRAYS != 0 {
+            kinds = Kinds::PLAIN;
         }
     }
     if ways.is_empty() {
@@ -1376,11 +1345,11 @@ pub(crate) fn getter_word<'a>(
         fb.switch_to_block(hit);
         // Only typed arrays have the shape of one.
         if !telling(chain[0]) && chain[0] != crate::value::VIEW_SHAPE {
-            exotic_is(fb, l, gc, PLAIN, miss);
+            exotic_is(fb, l, gc, kinds, miss);
         }
         let mut cur = gc;
         for &level in &chain[1..] {
-            cur = proto_hop(fb, l, cur, level, PLAIN, miss);
+            cur = proto_hop(fb, l, cur, level, kinds, miss);
         }
         let nent = fb.load_with(PTR_U32, cur, l.entries_len, super::mem::obj());
         let inb = cmp_imm(fb, IntCC::Ugt, PTR, nent, slot as i64);
@@ -1491,8 +1460,8 @@ fn all_words(fb: &mut FunctionBuilder, on: IrValue, shapes: &[u32], count: usize
 const WORD: i64 = std::mem::size_of::<u64>() as i64;
 
 /// The word of the data property at `slot` of the object at `gc`, whose shape has that slot but does
-/// not tell what kind of property it is. The word is of the kind of memory `kind`.
-fn odd_word(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, slot: u32, kind: lumen_codegen::MemFlags, miss: Block) -> IrValue {
+/// not tell what kind of property it is.
+fn odd_word(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, slot: u32, miss: Block) -> IrValue {
     let off = entry_offset(slot).unwrap_or(0);
     let nent = fb.load_with(PTR_U32, gc, l.entries_len, super::mem::obj());
     let inb = cmp_imm(fb, IntCC::Ugt, PTR, nent, slot as i64);
@@ -1500,7 +1469,7 @@ fn odd_word(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, slot: u32, kind: 
     let at = fb.iconst(PTR, slot as i64);
     attributes(fb, l, gc, at, (PROP_ACCESSOR, 0), miss);
     let base = l.record_tail().base(fb, gc, at);
-    fb.load_with(MemKind::I64, base, off, kind)
+    fb.load_with(MemKind::I64, base, off, super::mem::val())
 }
 
 /// The prototype of the object at `gc`: present, one of `kinds`, ic-plain and of shape `shape`;
@@ -1510,7 +1479,7 @@ fn proto_hop(
     l: &Layout,
     gc: IrValue,
     shape: u32,
-    kinds: &[Exotic],
+    kinds: Kinds,
     miss: Block,
 ) -> IrValue {
     let p = some_proto(fb, l, gc, miss);
@@ -1607,7 +1576,7 @@ pub(crate) fn prop_create(
     let odd = ways.iter().any(|w| !telling(w.recv));
     let gc = object(fb, l, v, miss, odd);
     if odd {
-        exotic_is(fb, l, gc, &[Exotic::None], miss);
+        exotic_is(fb, l, gc, Kinds::ORDINARY, miss);
     }
     let ext = fb.load_with(MemKind::I32U8, gc, l.extensible, super::mem::obj());
     let pf = fb.load_with(MemKind::I32U8, gc, l.proto_flag, super::mem::obj());
@@ -1916,9 +1885,19 @@ impl Keyed {
     fn new(fb: &mut FunctionBuilder, view: *const u8, key: IrValue, miss: Block) -> Keyed {
         let ways = View::at(view).key_ways;
         let top = bin_imm(fb, BinaryOp::Ushr, Type::I64, key, 48);
+        let at = bin_imm(fb, BinaryOp::Band, Type::I64, key, PACK_PAYLOAD as i64);
         let is_str = cmp_imm(fb, IntCC::Eq, Type::I64, top, (PACK_STR >> 48) as i64);
-        guard(fb, is_str, miss);
-        let text = bin_imm(fb, BinaryOp::Band, Type::I64, key, PACK_PAYLOAD as i64);
+        let (symbol, got) = (fb.create_block(), fb.create_block());
+        let text = fb.append_block_param(got, Type::I64);
+        fb.brif(is_str, got, &[at], symbol, &[]);
+        fb.seal_block(symbol);
+        fb.switch_to_block(symbol);
+        let is_symbol = cmp_imm(fb, IntCC::Eq, Type::I64, top, (PACK_SYM >> 48) as i64);
+        guard(fb, is_symbol, miss);
+        let name = fb.load_with(MemKind::I64, at, crate::value::SymbolData::key_at(), super::mem::str());
+        fb.jump(got, &[name]);
+        fb.seal_block(got);
+        fb.switch_to_block(got);
         Keyed { ways: fb.iconst(PTR, ways as i64), text }
     }
 
@@ -2027,7 +2006,7 @@ fn keyed_word(
     fb.brif(has, own, &[], none, &[]);
     fb.switch_to_block(none);
     let proto = some_proto(fb, l, gc, miss);
-    exotic_is(fb, l, proto, &[Exotic::None], miss);
+    exotic_is(fb, l, proto, Kinds::ORDINARY, miss);
     let shape = fb.load_with(MemKind::I64U32, proto, l.shape, super::mem::obj());
     let slot = key.slot(fb, shape, miss);
     let absent = cmp_imm(fb, IntCC::Eq, Type::I64, slot, ABSENT);
@@ -2122,7 +2101,7 @@ fn prop_ref_l(
             let free = cmp_imm(fb, IntCC::Eq, Type::I32, flag, 0);
             guard(fb, free, miss);
         }
-        exotic_is(fb, l, gc, &[Exotic::None], miss);
+        exotic_is(fb, l, gc, ic.kinds(), miss);
         owned(fb, l, gc, miss);
     }
     for (recv_shape, slot) in odd {
@@ -2184,7 +2163,7 @@ pub(crate) fn live_field(
         fb.switch_to_block(inherited);
         let one = cmp_imm(fb, IntCC::Eq, Type::I32, depth, 1);
         guard(fb, one, miss);
-        exotic_is(fb, l, gc, &[Exotic::None], miss);
+        exotic_is(fb, l, gc, Kinds::ORDINARY, miss);
         let current = fb.load_with(MemKind::I32, gc, l.shape, super::mem::obj());
         let same = fb.icmp(IntCC::Eq, current, shape);
         guard(fb, same, miss);
@@ -2216,7 +2195,7 @@ fn matching_entry(
     write: bool,
     miss: Block,
 ) -> IrValue {
-    exotic_is(fb, l, gc, &[Exotic::None], miss);
+    exotic_is(fb, l, gc, Kinds::ORDINARY, miss);
     let sh = fb.load_with(MemKind::I32, gc, l.shape, super::mem::obj());
     let same = fb.icmp(IntCC::Eq, sh, shape);
     guard(fb, same, miss);
@@ -2478,6 +2457,7 @@ fn name_guards<'v>(
             let e = fb.load_with(PTR_MEM, w, 0, super::mem::scope());
             Some(cmp_imm(fb, IntCC::Eq, PTR, e, name.anchor as i64))
         }
+        Bound::First(e) => Some(cmp_imm(fb, IntCC::Eq, Type::I64, e, name.anchor as i64)),
     };
     if let Some(env) = env {
         guard(fb, env, miss);
@@ -2740,7 +2720,7 @@ struct Counted {
 #[cfg(feature = "jit")]
 fn counted(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, miss: Block) -> Counted {
     unborrowed(fb, l, gc, miss);
-    exotic_is(fb, l, gc, &[Exotic::Array], miss);
+    exotic_is(fb, l, gc, Kinds::ARRAY, miss);
     for (at, want) in [(l.elem_mode, 1), (l.proto_flag, 0), (l.has_far, 0)] {
         let b = fb.load_with(MemKind::I32U8, gc, at, super::mem::obj());
         let ok = cmp_imm(fb, IntCC::Eq, Type::I32, b, want);
@@ -2788,6 +2768,27 @@ fn word_object(fb: &mut FunctionBuilder, this: IrValue, miss: Block) -> IrValue 
     guard(fb, is_obj, miss);
     let gc = bin_imm(fb, BinaryOp::Band, Type::I64, this, PACK_PAYLOAD as i64);
     if PTR == Type::I64 { gc } else { fb.convert(ConvOp::Wrap, PTR, gc) }
+}
+
+/// The value in the internal slot of the object `this`, of the kind `OF` ([`Exotic`](crate::value::Exotic)).
+#[cfg(feature = "jit")]
+pub(crate) fn internal_word<const OF: u8>(
+    fb: &mut FunctionBuilder,
+    _: *const u8,
+    _: &mut Vec<std::rc::Rc<dyn std::any::Any>>,
+    [this, ..]: [IrValue; 3],
+    miss: Block,
+) -> Option<IrValue> {
+    use crate::value::Callable;
+    let l = layout()?;
+    let gc = word_object(fb, this, miss);
+    let call = (crate::value::GC_VALUE_OFFSET + std::mem::offset_of!(Object, call)) as i32;
+    for (at, want) in [(l.exotic, OF), (call, Callable::SLOT)] {
+        let is = fb.load_with(MemKind::I32U8, gc, at, super::mem::obj());
+        let ok = cmp_imm(fb, IntCC::Eq, Type::I32, is, want.into());
+        guard(fb, ok, miss);
+    }
+    Some(fb.load_with(MemKind::I64, gc, call + Callable::HELD_AT as i32, super::mem::obj()))
 }
 
 /// The usual case of `Array.prototype.pop`.

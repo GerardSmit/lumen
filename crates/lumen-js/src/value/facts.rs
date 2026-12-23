@@ -1,7 +1,7 @@
 //! What compiled code takes for given of objects and of the variables that functions share: the
 //! facts of [`lumen_vm::heap`] about an [`Object`].
 use super::props::{expect_value, expects_writes};
-use super::{Callable, Exotic, Gc, Object, PackedValue, Props, Value};
+use super::{Callable, Gc, Kinds, Object, PackedValue, Props, Value};
 use crate::bytecode::shared::JsLang;
 use lumen_vm::bytecode::jit::{Given, Known};
 use lumen_vm::heap::Fact;
@@ -33,13 +33,7 @@ const MOST_PROTOS: usize = 6;
 impl Object {
     /// Whether the entries alone tell whether it has a property `name`.
     fn tells(&self, name: &str) -> bool {
-        self.ic_plain.get()
-            && name.as_bytes().first().is_some_and(|b| !b.is_ascii_digit())
-            && match self.exotic {
-                Exotic::None => true,
-                Exotic::Array | Exotic::StrWrap => name != "length",
-                _ => false,
-            }
+        name.as_bytes().first().is_some_and(|b| !b.is_ascii_digit()) && self.is_plain(Kinds::with(name))
     }
 
     /// [`lumen_vm::heap::GcPayload::holds`].

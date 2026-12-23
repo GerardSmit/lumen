@@ -12,10 +12,10 @@ use super::{in_cell, in_function, in_list, in_object, object_of, telling, word_o
 use crate::bytecode::shared::emit::records::grown_room;
 use crate::bytecode::shared::emit::{TAG_NUM, TAG_STR};
 use crate::bytecode::shared::lang::{field_text, JsLang};
-use crate::bytecode::{IcState, NameHolder, NameState, IC_ABSENT, IC_ARR_KEYCHK, IC_CREATE, IC_EMPTY, IC_GETTER};
+use crate::bytecode::{IcState, NameHolder, NameState, IC_ABSENT, IC_CREATE, IC_EMPTY, IC_GETTER};
 use crate::fasthash::FastMap;
 use crate::interpreter::Interp;
-use crate::value::{facts, Exotic, Gc, PackedValue, Specimen, Value};
+use crate::value::{facts, Gc, Kinds, PackedValue, Specimen, Value};
 
 /// `Lang::JitLook`.
 #[derive(Default)]
@@ -286,7 +286,7 @@ impl Look {
             let name = field_text(p, k);
             let at = {
                 let Ok(b) = proto.try_borrow() else { return };
-                if b.props.shape() != first.recv_shape || !matches!(b.exotic, Exotic::None | Exotic::StrWrap) || !b.ic_plain.get() {
+                if b.props.shape() != first.recv_shape || !b.is_plain(Kinds::PLAIN) {
                     continue;
                 }
                 name.filter(|n| *n != "length" && !n.as_bytes().first().is_none_or(u8::is_ascii_digit)).and_then(|n| b.props.slot_of(n))
@@ -305,7 +305,7 @@ impl Look {
         let read = |way: &IcState| {
             let inherits = match way.depth {
                 IC_ABSENT => true,
-                depth => depth < 0x80 && depth & !(IC_GETTER | IC_ARR_KEYCHK) != 0,
+                depth => depth < 0x80 && depth & !IC_GETTER != 0,
             };
             if !inherits || !telling(way.recv_shape) {
                 return None;

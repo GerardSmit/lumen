@@ -399,7 +399,7 @@ impl Interp {
         let mut cur = Some(o.clone());
         while let Some(c) = cur {
             let Ok(b) = c.try_borrow() else { return false };
-            if !b.ic_plain.get() || !matches!(b.call, Callable::None) {
+            if !b.ic_plain.get() || !matches!(b.call, Callable::None | Callable::Slot(_)) {
                 return false;
             }
             if b.props.get("toString").is_some() {
@@ -451,7 +451,7 @@ impl Inspector<'_> {
         let mut cur = o.try_borrow().map_err(|_| Bail)?.proto.clone();
         while let Some(c) = cur {
             let b = c.try_borrow().map_err(|_| Bail)?;
-            if !b.ic_plain.get() || !matches!(b.call, Callable::None) {
+            if !b.ic_plain.get() || !matches!(b.call, Callable::None | Callable::Slot(_)) {
                 return Err(Bail);
             }
             match b.exotic {
@@ -602,7 +602,7 @@ impl Inspector<'_> {
             (
                 b.exotic,
                 b.ic_plain.get(),
-                !matches!(b.call, Callable::None),
+                !matches!(b.call, Callable::None | Callable::Slot(_)),
             )
         };
         if !ic_plain || callable || self.i.proxies.contains_key(&(Gc::as_ptr(o) as usize)) {

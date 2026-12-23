@@ -6,18 +6,58 @@ use super::collection_data::CollectionKind;
 use super::collections::{borrowed, cursor_of, kept_word, map_clear, map_delete, map_entries, map_keys, map_set_iter_next, map_values, set_clear, set_delete, set_entries, set_values};
 use super::string_words::own_word;
 use super::typedarray::{self, tad_fill, ta_set, ta_subarray};
-use super::primitives::{nf_number, nf_number_is_finite, nf_number_is_integer, nf_number_is_nan};
+use super::primitives::{nf_boolean, nf_number, nf_number_is_finite, nf_number_is_integer, nf_number_is_nan, nf_number_to_fixed, nf_number_to_precision, nf_number_to_string};
+use super::globals::{nf_is_finite, nf_is_nan, nf_parse_float, nf_parse_int};
 use super::{ta_buffer_get, ta_bytelength_get, ta_byteoffset_get, array_splice, nf_array_pop, nf_object_entries, nf_object_keys, nf_object_values, norm_index, pop_dense};
-use crate::bytecode::shared::emit::layout::{is_collection, pop_word, ELEMENT_WRITES, ENTRY_WRITES, RECORD_WRITES, VIEW_WRITES};
+use super::{nf_array_is_array, nf_has_own_property, nf_object_assign, nf_object_get_prototype_of, nf_object_has_own, nf_object_is, nf_string, str_fast, StrFast};
+use crate::bytecode::shared::emit::layout::{internal_word, is_collection, pop_word, ELEMENT_WRITES, ENTRY_WRITES, RECORD_WRITES, VIEW_WRITES};
 use crate::bytecode::shared::emit::records::Entries;
 use crate::interpreter::{Interp, MAX_STR_LEN};
-use crate::value::{Callable, Exotic, Gc, NativeFn, Object, PackedValue, Value};
+use crate::value::{Callable, Exotic, Gc, Kinds, NativeFn, Object, PackedValue, Value};
 use lumen_codegen::ir::AliasClass;
-use lumen_vm::bytecode::jit::{WordFn, WordGives, WordInlineFn, WordMakes};
+use lumen_vm::bytecode::jit::{ManyFn, WordFn, WordGives, WordInlineFn, WordMakes, WordMany};
+use lumen_vm::bytecode::CodeTable;
 use lumen_vm::heap::Ref;
 use std::cell::RefCell;
+use std::sync::OnceLock;
 
-type Run = fn(&mut Interp, &Value, &[Value]) -> Option<Value>;
+type Own = fn(&mut Interp, &Value, &[Value]) -> Option<Value>;
+
+/// How the usual case of a native runs.
+#[derive(Clone, Copy)]
+enum Run {
+    Own(Own),
+    /// As the native itself, which runs no code of the program where its arguments are no objects, nor
+    /// what it is called on if it is a `method`.
+    Itself { method: bool },
+    /// On strings as [`str_fast`] does, else as the method itself.
+    Text(StrFast),
+}
+
+impl Quick {
+    // As a part of what calls it, so that no value goes through memory as a whole that was written in parts.
+    #[inline(always)]
+    fn run(&self, i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
+        let method = match self.run {
+            Run::Own(run) => return run(i, this, args),
+            Run::Text(kind) => {
+                if let Value::Str(s) = this {
+                    if let Some(v) = str_fast(kind, s, args) {
+                        return Some(v);
+                    }
+                }
+                true
+            }
+            Run::Itself { method } => method,
+        };
+        let object = |v: &Value| matches!(v, Value::Obj(_));
+        if method && object(this) || args.iter().any(object) {
+            return None;
+        }
+        // Of an error the ordinary call makes the one to throw, in its frame.
+        (self.native)(i, this.clone(), args).ok()
+    }
+}
 
 struct Quick {
     native: NativeFn,
@@ -39,8 +79,26 @@ const fn in_place(q: Quick, inline: WordInlineFn) -> Quick {
     Quick { inline: Some(inline), ..q }
 }
 
-const fn quick(native: NativeFn, run: Run, least: u8, args: u8, gives: WordGives, writes: &'static [AliasClass]) -> Quick {
+const fn quick(native: NativeFn, run: Own, least: u8, args: u8, gives: WordGives, writes: &'static [AliasClass]) -> Quick {
+    Quick { native, run: Run::Own(run), least, args, gives, writes, releases: false, makes: None, inline: None }
+}
+
+/// A native that runs as `run` says and changes nothing.
+const fn pure(native: NativeFn, run: Run, least: u8, args: u8, gives: WordGives) -> Quick {
+    let writes: &[AliasClass] = if matches!(gives, WordGives::Own) { RECORD_WRITES } else { &[] };
     Quick { native, run, least, args, gives, writes, releases: false, makes: None, inline: None }
+}
+
+const fn method(native: NativeFn, least: u8, args: u8, gives: WordGives) -> Quick {
+    pure(native, Run::Itself { method: true }, least, args, gives)
+}
+
+const fn function(native: NativeFn, least: u8, args: u8, gives: WordGives) -> Quick {
+    pure(native, Run::Itself { method: false }, least, args, gives)
+}
+
+const fn text(native: NativeFn, kind: StrFast, least: u8, args: u8, gives: WordGives) -> Quick {
+    pure(native, Run::Text(kind), least, args, gives)
 }
 
 /// The method `native` of Maps, or with `SET` of Sets, that makes an iterator.
@@ -49,7 +107,7 @@ const fn iterates<const SET: bool, const KIND: u8>(native: NativeFn) -> Quick {
     Quick { makes, ..quick(native, cursor::<SET, KIND>, 0, 0, WordGives::Own, RECORD_WRITES) }
 }
 
-const COUNT: usize = 31;
+const COUNT: usize = 105;
 static QUICK: [Quick; COUNT] = {
     use WordGives::{Kept, Number, Own, Truth};
     [
@@ -84,6 +142,81 @@ static QUICK: [Quick; COUNT] = {
         quick(nf_number_is_finite, |_, _, a| tests(a, f64::is_finite), 1, 1, Truth, &[]),
         quick(nf_number_is_nan, |_, _, a| tests(a, f64::is_nan), 1, 1, Truth, &[]),
         quick(nf_number_is_integer, |_, _, a| tests(a, |n| n.is_finite() && n.fract() == 0.0), 1, 1, Truth, &[]),
+        text(super::nf_str_index_of, StrFast::IndexOf, 1, 2, Number),
+        text(super::nf_str_starts_with, StrFast::StartsWith, 1, 2, Truth),
+        text(super::nf_str_ends_with, StrFast::EndsWith, 1, 2, Truth),
+        text(super::nf_str_includes, StrFast::Includes, 1, 2, Truth),
+        text(super::nf_string_slice, StrFast::Slice, 0, 2, Own),
+        text(super::nf_str_trim, StrFast::Trim, 0, 0, Own),
+        text(super::nf_str_trim_start, StrFast::TrimStart, 0, 0, Own),
+        text(super::nf_str_trim_end, StrFast::TrimEnd, 0, 0, Own),
+        text(super::nf_str_repeat, StrFast::Repeat, 1, 1, Own),
+        text(super::nf_str_at, StrFast::At, 1, 1, Own),
+        text(super::nf_str_to_upper_case, StrFast::ToUpperCase, 0, 0, Own),
+        text(super::nf_str_to_lower_case, StrFast::ToLowerCase, 0, 0, Own),
+        method(super::nf_str_pad_start, 1, 2, Own),
+        method(super::nf_str_pad_end, 1, 2, Own),
+        method(super::nf_string_split, 1, 2, Own),
+        method(super::nf_string_replace, 2, 2, Own),
+        method(super::nf_str_replace_all, 2, 2, Own),
+        method(super::nf_str_last_index_of, 1, 2, Number),
+        method(super::nf_str_substr, 1, 2, Own),
+        method(super::string_substring::substring, 1, 2, Own),
+        method(super::nf_str_locale_compare, 1, 1, Number),
+        method(super::nf_str_concat, 1, 2, Own),
+        method(super::nf_str_normalize, 0, 1, Own),
+        method(nf_number_to_string, 0, 1, Own),
+        method(nf_number_to_fixed, 0, 1, Own),
+        method(nf_number_to_precision, 0, 1, Own),
+        function(nf_parse_int, 1, 2, Number),
+        function(nf_parse_float, 1, 1, Number),
+        function(nf_is_nan, 1, 1, Truth),
+        function(nf_is_finite, 1, 1, Truth),
+        function(super::nf_string_from_char_code, 1, 2, Own),
+        function(super::nf_string_from_code_point, 1, 2, Own),
+        quick(nf_string, string, 0, 1, Own, RECORD_WRITES),
+        quick(nf_boolean, |i, _, a| Some(Value::Bool(i.to_boolean(&a[0]))), 1, 1, Truth, &[]),
+        quick(nf_object_is, |_, _, a| Some(Value::Bool(super::same_value(&a[0], &a[1]))), 2, 2, Truth, &[]),
+        // What time it is, and the next random number, are not read twice.
+        quick(super::date::nf_date_now, |_, _, _| Some(Value::Num(super::date::now_ms())), 0, 0, Number, RECORD_WRITES),
+        quick(super::math::nf_math_random, |_, _, _| Some(Value::Num(super::next_random())), 0, 0, Number, RECORD_WRITES),
+        quick(nf_array_is_array, is_array, 1, 1, Truth, &[]),
+        quick(nf_object_get_prototype_of, prototype_of, 1, 1, Kept, &[]),
+        quick(nf_has_own_property, |i, this, a| has_own(i, this, &a[0]), 1, 1, Truth, &[]),
+        quick(nf_object_has_own, |i, _, a| has_own(i, &a[0], &a[1]), 2, 2, Truth, &[]),
+        releasing(quick(nf_object_assign, assign, 2, 2, Own, RECORD_WRITES)),
+        quick(super::array_fast::array_unshift, unshift, 1, 1, Number, ELEMENT_WRITES),
+        in_place(function(super::date::nf_date_get_time, 0, 0, Number), internal_word::<{ Exotic::Date as u8 }>),
+        function(super::date::nf_date_get_timezone_offset, 0, 0, Number),
+        function(super::date::nf_date_get::<0, true>, 0, 0, Number),
+        function(super::date::nf_date_get::<1, true>, 0, 0, Number),
+        function(super::date::nf_date_get::<2, true>, 0, 0, Number),
+        function(super::date::nf_date_get::<3, true>, 0, 0, Number),
+        function(super::date::nf_date_get::<4, true>, 0, 0, Number),
+        function(super::date::nf_date_get::<5, true>, 0, 0, Number),
+        function(super::date::nf_date_get::<6, true>, 0, 0, Number),
+        function(super::date::nf_date_get::<7, true>, 0, 0, Number),
+        function(super::date::nf_date_get::<0, false>, 0, 0, Number),
+        function(super::date::nf_date_get::<1, false>, 0, 0, Number),
+        function(super::date::nf_date_get::<2, false>, 0, 0, Number),
+        function(super::date::nf_date_get::<3, false>, 0, 0, Number),
+        function(super::date::nf_date_get::<4, false>, 0, 0, Number),
+        function(super::date::nf_date_get::<5, false>, 0, 0, Number),
+        function(super::date::nf_date_get::<6, false>, 0, 0, Number),
+        function(super::date::nf_date_get::<7, false>, 0, 0, Number),
+        function(super::primitives::nf_number_value_of, 0, 0, Number),
+        function(super::primitives::nf_boolean_value_of, 0, 0, Truth),
+        function(super::primitives::nf_boolean_to_string, 0, 0, Own),
+        function(super::nf_string_value_of, 0, 0, Kept),
+        function(super::regexp::re_has_indices_get, 0, 0, Kept),
+        function(super::regexp::re_global_get, 0, 0, Kept),
+        function(super::regexp::re_ignore_case_get, 0, 0, Kept),
+        function(super::regexp::re_multiline_get, 0, 0, Kept),
+        function(super::regexp::re_dot_all_get, 0, 0, Kept),
+        function(super::regexp::re_unicode_get, 0, 0, Kept),
+        function(super::regexp::re_unicode_sets_get, 0, 0, Kept),
+        function(super::regexp::re_sticky_get, 0, 0, Kept),
+        function(super::regexp::re_source_get, 0, 0, Own),
     ]
 };
 
@@ -107,38 +240,67 @@ pub(crate) fn construct(i: &mut Interp, callee: &Value, args: &[Value]) -> Optio
     make(i, proto, args)
 }
 
+#[inline]
 fn find(f: NativeFn) -> Option<usize> {
-    QUICK.iter().position(|q| q.native as usize == f as usize)
+    static NUMBERS: OnceLock<CodeTable<usize>> = OnceLock::new();
+    let numbers = NUMBERS.get_or_init(|| CodeTable::new(&QUICK.iter().enumerate().map(|(k, q)| (q.native as usize, k)).collect::<Vec<_>>()));
+    numbers.get(f as usize).copied()
 }
 
 /// The usual case of a call of `f`; `None`, nothing having changed, when the ordinary call is needed.
 pub(crate) fn try_call(i: &mut Interp, f: NativeFn, this: &Value, args: &[Value]) -> Option<Value> {
     let q = &QUICK[find(f)?];
-    (usize::from(q.least)..=usize::from(q.args)).contains(&args.len()).then(|| (q.run)(i, this, args))?
+    (usize::from(q.least)..=usize::from(q.args)).contains(&args.len()).then(|| q.run(i, this, args))?
 }
 
+/// A [`Quick`] for native code.
+struct Entry {
+    call: unsafe extern "C" fn(*mut u8, u64, u64, u64) -> u64,
+    wide: unsafe extern "C" fn(*mut u8, u64, u64, u64, u64) -> u64,
+    many: ManyFn,
+}
+
+const fn entry<const K: usize>() -> Entry {
+    Entry { call: word::<K>, wide: wide_word::<K>, many: many_words::<K> }
+}
+
+macro_rules! entries {
+    ($($k:literal)*) => { [$(entry::<$k>()),*] };
+}
+
+static ENTRIES: [Entry; COUNT] = entries!(
+    0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39
+    40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79
+    80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 103 104
+);
+
 pub(crate) fn word_fn(f: NativeFn) -> Option<WordFn> {
-    const WORDS: [unsafe extern "C" fn(*mut u8, u64, u64, u64) -> u64; COUNT] =
-        [
-            word::<0>, word::<1>, word::<2>, word::<3>, word::<4>, word::<5>, word::<6>, word::<7>, word::<8>, word::<9>, word::<10>,
-            word::<11>, word::<12>, word::<13>, word::<14>, word::<15>, word::<16>, word::<17>, word::<18>, word::<19>, word::<20>, word::<21>,
-            word::<22>, word::<23>, word::<24>, word::<25>, word::<26>, word::<27>, word::<28>, word::<29>, word::<30>,
-        ];
     let at = find(f)?;
-    let q = &QUICK[at];
+    let (q, entry) = (&QUICK[at], &ENTRIES[at]);
     let Quick { args, least, gives, writes, releases, makes, inline, .. } = *q;
-    let wide: Option<unsafe extern "C" fn(*mut u8, u64, u64, u64, u64) -> u64> = if q.args > 2 { Some(wide_fill) } else { None };
-    Some(WordFn { call: WORDS[at], inline, args, least, gives, writes, caches: &[], releases, makes, wide, many: None })
+    // One that runs as the native itself takes any number, too.
+    let many = (!matches!(q.run, Run::Own(_))).then_some(WordMany { call: entry.many, adds: None });
+    let wide = (args > 2).then_some(entry.wide);
+    Some(WordFn { call: entry.call, inline, args, least, gives, writes, caches: &[], releases, makes, wide, many })
 }
 
 unsafe extern "C" fn word<const K: usize>(lang: *mut u8, this: u64, a: u64, b: u64) -> u64 {
     words(lang, &QUICK[K], this, [a, b])
 }
 
-unsafe extern "C" fn wide_fill(lang: *mut u8, this: u64, a: u64, b: u64, c: u64) -> u64 {
-    const FILL: usize = 8;
-    const { assert!(QUICK[FILL].args == 3) };
-    words(lang, &QUICK[FILL], this, [a, b, c])
+unsafe extern "C" fn wide_word<const K: usize>(lang: *mut u8, this: u64, a: u64, b: u64, c: u64) -> u64 {
+    words(lang, &QUICK[K], this, [a, b, c])
+}
+
+unsafe extern "C" fn many_words<const K: usize>(lang: *mut u8, this: u64, args: *const u64, n: usize) -> u64 {
+    many(lang, &QUICK[K], this, std::slice::from_raw_parts(args, n))
+}
+
+#[inline(never)]
+unsafe fn many(lang: *mut u8, q: &Quick, this: u64, args: &[u64]) -> u64 {
+    let args: Vec<_> = args.iter().map(|&w| borrowed(w)).collect();
+    // SAFETY: `ManuallyDrop` has the layout of what it holds.
+    given(lang, q, this, std::slice::from_raw_parts(args.as_ptr().cast::<Value>(), args.len()))
 }
 
 /// The word of what `q` gives, called on the word `this` with those of `given` that are no holes.
@@ -146,18 +308,24 @@ unsafe extern "C" fn wide_fill(lang: *mut u8, this: u64, a: u64, b: u64, c: u64)
 /// # Safety
 /// `lang` is the language, and the words are of live values.
 unsafe fn words<const N: usize>(lang: *mut u8, q: &Quick, this: u64, given: [u64; N]) -> u64 {
-    use lumen_vm::value::PackSpec;
-    const HOLE: u64 = <crate::value::JsPack as PackSpec>::HOLE;
+    let n = given.iter().take_while(|w| **w != HOLE).count();
+    let args = given.map(|w| if w == HOLE { std::mem::ManuallyDrop::new(Value::Undefined) } else { borrowed(w) });
+    // SAFETY: `ManuallyDrop` has the layout of what it holds.
+    self::given(lang, q, this, std::slice::from_raw_parts(args.as_ptr().cast::<Value>(), n))
+}
+
+const HOLE: u64 = <crate::value::JsPack as lumen_vm::value::PackSpec>::HOLE;
+
+/// [`words`] with the values themselves.
+#[inline(always)]
+unsafe fn given(lang: *mut u8, q: &Quick, this: u64, args: &[Value]) -> u64 {
     let i = &mut (*(lang as *mut crate::bytecode::shared::JsLang)).0;
     if i.terminating || lumen_common::buffer::gc_pressure() {
         return HOLE;
     }
-    let n = given.iter().take_while(|w| **w != HOLE).count();
-    let this = borrowed(this);
-    let args = given.map(|w| if w == HOLE { std::mem::ManuallyDrop::new(Value::Undefined) } else { borrowed(w) });
-    // SAFETY: `ManuallyDrop` has the layout of what it holds.
-    let args = std::slice::from_raw_parts(args.as_ptr().cast::<Value>(), n);
-    let v = (q.run)(i, &this, args);
+    // A free function is called on nothing.
+    let this = if this == HOLE { std::mem::ManuallyDrop::new(Value::Undefined) } else { borrowed(this) };
+    let v = q.run(i, &this, args);
     if matches!(q.gives, WordGives::Own) { own_word(v) } else { kept_word(v) }
 }
 
@@ -285,6 +453,67 @@ fn number(i: &mut Interp, _: &Value, args: &[Value]) -> Option<Value> {
         Value::Obj(_) | Value::Sym(_) | Value::BigInt(_) => None,
         v => i.to_number(v).ok().map(Value::Num),
     }
+}
+
+fn string(i: &mut Interp, _: &Value, args: &[Value]) -> Option<Value> {
+    match args.first() {
+        None => Some(Value::str("")),
+        Some(v @ Value::Str(_)) => Some(v.clone()),
+        Some(Value::Obj(_) | Value::Sym(_)) => None,
+        Some(v) => i.to_string(v).ok().map(Value::Str),
+    }
+}
+
+/// Whether `v` is an array; `None` for a proxy, which stands for something else.
+fn is_array(i: &mut Interp, _: &Value, args: &[Value]) -> Option<Value> {
+    let Value::Obj(o) = &args[0] else { return Some(Value::Bool(false)) };
+    let b = o.try_borrow().ok()?;
+    let array = b.exotic.is_array();
+    (array || b.ic_plain.get() || !i.proxies.contains_key(&(Gc::as_ptr(o) as usize))).then_some(Value::Bool(array))
+}
+
+fn prototype_of(i: &mut Interp, _: &Value, args: &[Value]) -> Option<Value> {
+    let Value::Obj(o) = &args[0] else { return None };
+    let b = i.ordinary(o)?;
+    Some(b.proto.clone().map_or(Value::Null, Value::Obj))
+}
+
+/// Whether the ordinary object or array `on` has a property of its own with the name or index `key`.
+fn has_own(i: &mut Interp, on: &Value, key: &Value) -> Option<Value> {
+    let Value::Obj(o) = on else { return None };
+    let b = o.try_borrow().ok()?;
+    if !b.is_plain(Kinds::PLAIN) {
+        return None;
+    }
+    match key {
+        Value::Str(k) if !Interp::is_private_key(k) => i.has_own_str(&b, k).map(Value::Bool),
+        Value::Num(n) => {
+            let all = b.props.packed_elements()?;
+            let at = *n as usize;
+            (at as f64 == *n && at < all.len() && !all[at].is_hole()).then_some(Value::Bool(true))
+        }
+        _ => None,
+    }
+}
+
+fn assign(i: &mut Interp, _: &Value, args: &[Value]) -> Option<Value> {
+    let (Value::Obj(to), Value::Obj(from)) = (&args[0], &args[1]) else { return None };
+    (i.ordinary(to).is_some() && i.ordinary(from).is_some() && i.assign_props_fast(to, from)).then(|| args[0].clone())
+}
+
+fn unshift(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
+    let o = this.as_obj()?;
+    drop(usual_array(i, this)?);
+    if !i.array_append_unshadowed(o) {
+        return None;
+    }
+    let mut b = o.try_borrow_mut().ok()?;
+    let len = if b.extensible { plain_len(&b)? } else { return None };
+    let n = len.checked_add(args.len() as u32)?;
+    b.props.unshift_packed(len, args).then(|| {
+        store_len(&mut b, n);
+        Value::Num(f64::from(n))
+    })
 }
 
 fn cursor<const SET: bool, const KIND: u8>(i: &mut Interp, this: &Value, _: &[Value]) -> Option<Value> {

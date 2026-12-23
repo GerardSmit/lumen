@@ -205,7 +205,7 @@ fn json_get_tojson(i: &mut Interp, value: &Value) -> Result<Value, Value> {
         loop {
             let next = {
                 let b = cur.borrow();
-                if !b.ic_plain.get() || !matches!(b.exotic, Exotic::None | Exotic::Array) {
+                if !b.is_plain(Kinds::PLAIN) {
                     break;
                 }
                 match b.props.get("toJSON") {
@@ -227,7 +227,7 @@ fn json_get_tojson(i: &mut Interp, value: &Value) -> Result<Value, Value> {
 fn json_get_prop(i: &mut Interp, o: &Gc, ov: &Value, key: &str) -> Result<Value, Value> {
     {
         let b = o.borrow();
-        if b.ic_plain.get() && matches!(b.exotic, Exotic::None | Exotic::Array) {
+        if b.is_plain(Kinds::PLAIN) {
             if let Some(p) = b.props.get(key) {
                 if !p.accessor() {
                     return Ok(p.value());
@@ -255,7 +255,7 @@ impl JsonSer<'_> {
         let mut at = Some(proto.clone());
         while let Some(p) = at {
             let b = p.borrow();
-            if !b.ic_plain.get() || !matches!(b.exotic, Exotic::None) || b.props.get("toJSON").is_some() {
+            if !b.is_plain(Kinds::PLAIN) || b.props.get("toJSON").is_some() {
                 return false;
             }
             b.props.mark_proto();

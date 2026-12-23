@@ -2356,7 +2356,7 @@ impl Interp {
         loop {
             // SAFETY: `o` keeps every level for the duration.
             let b = unsafe { (*cur).try_borrow() }.ok()?;
-            if !(matches!(b.exotic, crate::value::Exotic::None | crate::value::Exotic::Array) && b.ic_plain.get()) {
+            if !b.is_plain(crate::value::Kinds::PLAIN) {
                 return None;
             }
             if b.props.contains(key) {
@@ -7346,7 +7346,7 @@ impl Interp {
     pub(crate) fn to_property_key(&mut self, v: &Value) -> Result<KeyStr, Abrupt> {
         // A symbol key maps to its internal NUL-prefixed key; everything else is its string form.
         if let Value::Sym(s) = v {
-            return Ok(Interp::sym_key(s).into());
+            return Ok(KeyStr::Str(s.key.clone()));
         }
         if let Value::Str(s) = v {
             return Ok(KeyStr::Str(s.clone()));
@@ -7356,13 +7356,13 @@ impl Interp {
         // is a symbol-keyed access.
         let prim = self.to_primitive(v, Hint::String)?;
         if let Value::Sym(s) = &prim {
-            return Ok(Interp::sym_key(s).into());
+            return Ok(KeyStr::Str(s.key.clone()));
         }
         Ok(KeyStr::Str(self.to_string(&prim)?))
     }
 
     /// The internal property key for a well-known symbol (e.g. `Symbol.toPrimitive`).
-    fn well_known_sym_key(&self, name: &str) -> Option<String> {
+    fn well_known_sym_key(&self, name: &str) -> Option<crate::lstr::LStr> {
         let sym = self
             .global
             .borrow()

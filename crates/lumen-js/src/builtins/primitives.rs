@@ -26,31 +26,8 @@ pub(super) fn install_number(it: &mut Interp) {
             &[Value::Num(n)],
         )
     });
-    it.def_method(&np, "toString", 1, |i, this, args| {
-        let n = this_number(i, &this)?;
-        let radix = match arg(args, 0) {
-            Value::Undefined => 10.0,
-            v => {
-                let r = ab(i.to_number(&v))?;
-                if r.is_nan() { 0.0 } else { r.trunc() }
-            }
-        };
-        if !(2.0..=36.0).contains(&radix) {
-            return Err(i.make_error("RangeError", "toString() radix must be between 2 and 36"));
-        }
-        if radix == 10.0 {
-            let mut out = String::new();
-            if lumen_common::float::push_short_fixed(n, &mut out) {
-                return Ok(Value::from_string(out));
-            }
-            Ok(Value::from_string(i.num_to_str(n)))
-        } else {
-            Ok(Value::from_string(to_radix_string(n, radix as u32)))
-        }
-    });
-    it.def_method(&np, "valueOf", 0, |i, this, _| {
-        Ok(Value::Num(this_number(i, &this)?))
-    });
+    it.def_method(&np, "toString", 1, nf_number_to_string);
+    it.def_method(&np, "valueOf", 0, nf_number_value_of);
     it.def_method(&np, "toExponential", 1, |i, this, args| {
         let x = this_number(i, &this)?;
         let fd = arg(args, 0);
@@ -75,54 +52,8 @@ pub(super) fn install_number(it: &mut Interp) {
             matches!(fd, Value::Undefined),
         )))
     });
-    it.def_method(&np, "toPrecision", 1, |i, this, args| {
-        let n = this_number(i, &this)?;
-        if matches!(arg(args, 0), Value::Undefined) {
-            return Ok(Value::from_string(i.num_to_str(n)));
-        }
-        let p = ab(i.to_number(&arg(args, 0)))?;
-        if n.is_nan() {
-            return Ok(Value::str("NaN"));
-        }
-        if n.is_infinite() {
-            return Ok(Value::from_string(i.num_to_str(n)));
-        }
-        if !(1.0..=100.0).contains(&p) {
-            return Err(i.make_error(
-                "RangeError",
-                "toPrecision() argument must be between 1 and 100",
-            ));
-        }
-        Ok(Value::from_string(to_precision(n, p as usize)))
-    });
-    it.def_method(&np, "toFixed", 1, |i, this, args| {
-        let n = this_number(i, &this)?;
-        // ToIntegerOrInfinity(fractionDigits): undefined/NaN → 0, otherwise truncate toward zero.
-        let raw = ab(i.to_number(&arg(args, 0)))?;
-        let d = if raw.is_nan() { 0.0 } else { raw.trunc() };
-        // Spec: fractionDigits in 0..=100, else RangeError (also guards a giant `format!`).
-        if !(0.0..=100.0).contains(&d) {
-            return Err(i.make_error(
-                "RangeError",
-                "toFixed() digits argument must be between 0 and 100",
-            ));
-        }
-        if n.is_nan() {
-            return Ok(Value::str("NaN"));
-        }
-        // For magnitudes ≥ 1e21 toFixed falls back to Number::toString.
-        if n.abs() >= 1e21 {
-            return Ok(Value::from_string(i.num_to_str(n)));
-        }
-        let digits = d as usize;
-        // The sign is `-` only for a strictly-negative value (not -0), and the magnitude is rounded.
-        let body = numfmt::fixed(n, digits, AWAY);
-        Ok(Value::from_string(if n < 0.0 {
-            format!("-{body}")
-        } else {
-            body
-        }))
-    });
+    it.def_method(&np, "toPrecision", 1, nf_number_to_precision);
+    it.def_method(&np, "toFixed", 1, nf_number_to_fixed);
 
     let ctor = it.make_native("Number", 1, nf_number);
     ctor.borrow_mut().props.insert(
@@ -147,6 +78,79 @@ pub(super) fn install_number(it: &mut Interp) {
     });
     it.def_method(&ctor, "isInteger", 1, nf_number_is_integer);
     set_builtin(&it.global, "Number", Value::Obj(ctor));
+}
+
+pub(super) fn nf_number_to_precision(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let n = this_number(i, &this)?;
+    if matches!(arg(args, 0), Value::Undefined) {
+        return Ok(Value::from_string(i.num_to_str(n)));
+    }
+    let p = ab(i.to_number(&arg(args, 0)))?;
+    if n.is_nan() {
+        return Ok(Value::str("NaN"));
+    }
+    if n.is_infinite() {
+        return Ok(Value::from_string(i.num_to_str(n)));
+    }
+    if !(1.0..=100.0).contains(&p) {
+        return Err(i.make_error(
+            "RangeError",
+            "toPrecision() argument must be between 1 and 100",
+        ));
+    }
+    Ok(Value::from_string(to_precision(n, p as usize)))
+}
+
+pub(super) fn nf_number_to_fixed(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let n = this_number(i, &this)?;
+    // ToIntegerOrInfinity(fractionDigits): undefined/NaN → 0, otherwise truncate toward zero.
+    let raw = ab(i.to_number(&arg(args, 0)))?;
+    let d = if raw.is_nan() { 0.0 } else { raw.trunc() };
+    // Spec: fractionDigits in 0..=100, else RangeError (also guards a giant `format!`).
+    if !(0.0..=100.0).contains(&d) {
+        return Err(i.make_error(
+            "RangeError",
+            "toFixed() digits argument must be between 0 and 100",
+        ));
+    }
+    if n.is_nan() {
+        return Ok(Value::str("NaN"));
+    }
+    // For magnitudes ≥ 1e21 toFixed falls back to Number::toString.
+    if n.abs() >= 1e21 {
+        return Ok(Value::from_string(i.num_to_str(n)));
+    }
+    let digits = d as usize;
+    // The sign is `-` only for a strictly-negative value (not -0), and the magnitude is rounded.
+    let body = numfmt::fixed(n, digits, AWAY);
+    Ok(Value::from_string(if n < 0.0 {
+        format!("-{body}")
+    } else {
+        body
+    }))
+}
+
+pub(super) fn nf_number_to_string(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let n = this_number(i, &this)?;
+    let radix = match arg(args, 0) {
+        Value::Undefined => 10.0,
+        v => {
+            let r = ab(i.to_number(&v))?;
+            if r.is_nan() { 0.0 } else { r.trunc() }
+        }
+    };
+    if !(2.0..=36.0).contains(&radix) {
+        return Err(i.make_error("RangeError", "toString() radix must be between 2 and 36"));
+    }
+    if radix == 10.0 {
+        let mut out = String::new();
+        if lumen_common::float::push_short_fixed(n, &mut out) {
+            return Ok(Value::from_string(out));
+        }
+        Ok(Value::from_string(i.num_to_str(n)))
+    } else {
+        Ok(Value::from_string(to_radix_string(n, radix as u32)))
+    }
 }
 
 use lumen_common::float::format as numfmt;
@@ -269,20 +273,9 @@ fn to_radix_string(n: f64, radix: u32) -> String {
 
 pub(super) fn install_boolean(it: &mut Interp) {
     let bp = it.boolean_proto.clone();
-    it.def_method(&bp, "toString", 0, |i, this, _| {
-        Ok(Value::str(if this_boolean(i, &this)? {
-            "true"
-        } else {
-            "false"
-        }))
-    });
-    it.def_method(&bp, "valueOf", 0, |i, this, _| {
-        Ok(Value::Bool(this_boolean(i, &this)?))
-    });
-    let ctor = it.make_native("Boolean", 1, |i, _this, args| {
-        let b = Value::Bool(i.to_boolean(&arg(args, 0)));
-        maybe_box(i, b)
-    });
+    it.def_method(&bp, "toString", 0, nf_boolean_to_string);
+    it.def_method(&bp, "valueOf", 0, nf_boolean_value_of);
+    let ctor = it.make_native("Boolean", 1, nf_boolean);
     ctor.borrow_mut().props.insert(
         "prototype",
         Property::data(Value::Obj(bp.clone()), false, false, false),
@@ -291,6 +284,23 @@ pub(super) fn install_boolean(it: &mut Interp) {
         .props
         .insert("constructor", Property::builtin(Value::Obj(ctor.clone())));
     set_builtin(&it.global, "Boolean", Value::Obj(ctor));
+}
+
+pub(super) fn nf_number_value_of(i: &mut Interp, this: Value, _: &[Value]) -> Result<Value, Value> {
+    Ok(Value::Num(this_number(i, &this)?))
+}
+
+pub(super) fn nf_boolean_to_string(i: &mut Interp, this: Value, _: &[Value]) -> Result<Value, Value> {
+    Ok(Value::str(if this_boolean(i, &this)? { "true" } else { "false" }))
+}
+
+pub(super) fn nf_boolean_value_of(i: &mut Interp, this: Value, _: &[Value]) -> Result<Value, Value> {
+    Ok(Value::Bool(this_boolean(i, &this)?))
+}
+
+pub(super) fn nf_boolean(i: &mut Interp, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let b = Value::Bool(i.to_boolean(&arg(args, 0)));
+    maybe_box(i, b)
 }
 
 /// thisBooleanValue: a Boolean primitive or Boolean wrapper, else TypeError.

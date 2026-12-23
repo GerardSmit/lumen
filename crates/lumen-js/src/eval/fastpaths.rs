@@ -7,7 +7,7 @@
 //! not part of a shape, so each use re-reads the slot and re-checks identity/attributes.
 use crate::fasthash::FastMap;
 use crate::interpreter::Interp;
-use crate::value::{Exotic, Gc, Object, Property, Props, Value};
+use crate::value::{Exotic, Gc, Kinds, Object, Property, Props, Value};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -527,7 +527,7 @@ impl Interp {
             return None;
         }
         let b = o.borrow();
-        if !b.ic_plain.get() || !matches!(b.exotic, Exotic::None | Exotic::Array) {
+        if !b.is_plain(Kinds::PLAIN) {
             return None;
         }
         let mut cur = b.proto.clone();
@@ -538,7 +538,7 @@ impl Interp {
                 return None;
             }
             let pb = p.try_borrow().ok()?;
-            if !pb.ic_plain.get() || !matches!(pb.exotic, Exotic::None | Exotic::Array) {
+            if !pb.is_plain(Kinds::PLAIN) {
                 return None;
             }
             if has_elements(&pb.props) {
@@ -581,7 +581,7 @@ impl Interp {
             return None;
         }
         let b = o.try_borrow().ok()?;
-        let plain = b.ic_plain.get() && matches!(b.exotic, Exotic::None) && (b.props.only_named() || !has_elements(&b.props));
+        let plain = b.is_plain(Kinds::ORDINARY) && (b.props.only_named() || !has_elements(&b.props));
         plain.then_some(b)
     }
 
@@ -598,7 +598,7 @@ impl Interp {
             let Some(p) = above else { break };
             // SAFETY: the object below it holds it, and nothing here changes one.
             let pb = unsafe { &*p }.try_borrow().ok()?;
-            let bare = pb.ic_plain.get() && matches!(pb.exotic, Exotic::None) && pb.props.all_named();
+            let bare = pb.is_plain(Kinds::ORDINARY) && pb.props.all_named();
             if !bare || pb.props.iter_named().any(|(k, prop)| prop.enumerable() && !Interp::is_sym_key(k) && !Interp::is_private_key(k)) {
                 return None;
             }
@@ -689,13 +689,13 @@ impl Interp {
         let Ok(sb) = source.try_borrow() else {
             return false;
         };
-        if !sb.ic_plain.get() || !matches!(sb.exotic, Exotic::None) {
+        if !sb.is_plain(Kinds::ORDINARY) {
             return false;
         }
         let Ok(mut tb) = target.try_borrow_mut() else {
             return false;
         };
-        if !tb.ic_plain.get() || !tb.extensible || !matches!(tb.exotic, Exotic::None) {
+        if !tb.is_plain(Kinds::ORDINARY) || !tb.extensible {
             return false;
         }
         if tb.props.is_blank() {
@@ -717,7 +717,7 @@ impl Interp {
         match from {
             Value::Obj(from) => {
                 let b = from.try_borrow().ok()?;
-                if !b.ic_plain.get() || !matches!(b.exotic, Exotic::None) {
+                if !b.is_plain(Kinds::ORDINARY) {
                     return None;
                 }
                 Object::new_copy(self.object_proto.clone(), &b.props, more)
@@ -737,7 +737,7 @@ impl Interp {
         let Ok(mut b) = on.try_borrow_mut() else {
             return false;
         };
-        b.ic_plain.get() && b.extensible && matches!(b.exotic, Exotic::None) && b.props.define_plain(key, value)
+        b.is_plain(Kinds::ORDINARY) && b.extensible && b.props.define_plain(key, value)
     }
 
     /// `Object.assign(target, source)` for an empty `target` as [`copy_data_props_fast`] does it,
@@ -763,7 +763,7 @@ impl Interp {
                 let Ok(pb) = p.try_borrow() else {
                     return false;
                 };
-                if !pb.ic_plain.get() || !matches!(pb.exotic, Exotic::None) {
+                if !pb.is_plain(Kinds::ORDINARY) {
                     return false;
                 }
                 for (k, _) in sb.props.iter_named() {

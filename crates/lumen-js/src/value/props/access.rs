@@ -283,14 +283,13 @@ impl Props {
     /// The names of a map of enumerable properties without elements, when the map shares its shape.
     pub(crate) fn names(&self) -> Option<Names> {
         let shape = self.shape_rc.as_ref().filter(|s| !s.owned() && s.len() > 0 && !s.hides)?;
-        let named = !self.has_far.get() && self.elems.len() == 0;
         let shown = |slot| self.entry_at(slot).is_some_and(|p| p.enumerable());
-        (named && (0..shape.len()).all(shown)).then(|| Names(shape.clone()))
+        (self.only_named() && (0..shape.len()).all(shown)).then(|| Names(shape.clone()))
     }
 
-    /// Every keyed entry — named keys in slot order, then element-region entries ascending.
-    /// Packed elements have no entries and are not visited (see [`keys`] / [`values`]).
+    /// Every property: named keys in slot order, then the elements ascending.
     pub(crate) fn iter(&self) -> impl Iterator<Item = (Rc<str>, PropRef<'_>)> {
+        let packed = self.elems.packed_ref().unwrap_or(&[]).iter().enumerate();
         self.shape_keys()
             .iter()
             .cloned()
@@ -299,6 +298,7 @@ impl Props {
                 self.element_region()
                     .map(|(n, slot)| (index_key(n), self.entry(slot))),
             )
+            .chain(packed.filter(|(_, word)| !word.is_hole()).map(|(n, word)| (index_key(n), PropRef::elem(word))))
     }
 
     /// Named (shape-keyed) entries only, in slot order, borrowing the keys.

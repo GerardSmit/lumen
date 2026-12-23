@@ -32,7 +32,7 @@ fn re_flag_get(i: &Interp, this: &Value, flag: Option<char>) -> Result<Value, Va
         "RegExp.prototype getter called on a non-RegExp",
     ))
 }
-fn re_source_get(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
+pub(super) fn re_source_get(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
     if let Some(ptr) = map_ptr(&this) {
         if let Some(re) = i.regexps.get(&ptr) {
             if re.source.is_empty() {
@@ -123,7 +123,7 @@ fn re_flags_get(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Valu
 
 macro_rules! regexp_flag_getter {
     ($name:ident, $flag:literal) => {
-        fn $name(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
+        pub(super) fn $name(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
             re_flag_get(i, &this, Some($flag))
         }
     };

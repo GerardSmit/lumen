@@ -95,10 +95,15 @@ pub(super) fn plain_call(caller: &lumen_vm::bytecode::Proto<JsLang>, pc: usize) 
     }
 }
 
+/// `LateFrames::plain`: a function whose entry builds nothing but lists of its arguments.
+pub(super) fn plain_callee(callee: &lumen_vm::bytecode::Proto<JsLang>) -> bool {
+    let written = callee.data.ir.as_ref().is_some_and(|f| f.later.is_none() && !crate::bytecode::reflect::records(&f.func));
+    written && callee.data.fn_flags.get() & (FN_SUSPENDS | FN_DERIVED | FN_CLASS) == 0
+}
+
 /// `LateFrames::callee`: a function whose entry builds nothing.
 pub(super) fn late_callee(callee: &lumen_vm::bytecode::Proto<JsLang>) -> Option<bool> {
-    let flags = callee.data.fn_flags.get();
-    let plain = callee.data.ir.as_ref().is_some_and(|f| f.later.is_none()) && flags & (FN_PLAIN | FN_SUSPENDS | FN_DERIVED | FN_CLASS) == FN_PLAIN;
+    let plain = callee.data.fn_flags.get() & FN_PLAIN != 0 && plain_callee(callee);
     plain.then(|| callee.data.chunk().uses_this())
 }
 

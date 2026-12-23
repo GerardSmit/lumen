@@ -82,9 +82,8 @@ pub struct IcState {
     pub holder_shape: u32,
     pub slot: u32,
     pub depth: u8,
-    /// Bit 0: `mid_shape` was recorded (a `depth ≥ 2` fill whose depth-1 hop was a plain
-    /// ordinary object); bit 1: `mid2_shape` too (depth 3). Flags are needed because shape id 0
-    /// is a real shape (the empty object). [`IC_OPEN`] at a site that stores over a value.
+    /// Bit 0: `mid_shape` was recorded (`depth ≥ 2`); bit 1: `mid2_shape` too (depth 3). [`IC_OPEN`] at a
+    /// site that stores over a value. [`IC_ARRAYS`].
     pub mid_ok: u8,
     /// The intermediate (depth-1) hop's shape for a `depth == 2` hit: a match proves that hop
     /// still lacks the name, making the two-hop shape fast path sound. At a site that stores over a value,
@@ -97,43 +96,48 @@ pub struct IcState {
 }
 
 impl IcState {
-    /// The way of a site that found the entry `slot` of `at`, an object of the shape `shape`, itself.
-    pub(crate) fn own(shape: u32, slot: u32, at: usize) -> IcState {
-        let (mid_shape, mid2_shape) = (at as u32, (at as u64 >> 32) as u32);
-        IcState { recv_shape: shape, holder_shape: shape, slot, depth: 0, mid_ok: 0, mid_shape, mid2_shape }
+    /// The way of a site that found the entry `slot` of `o` itself.
+    pub(crate) fn own(o: &crate::value::Object, slot: u32) -> IcState {
+        let shape = o.props.shape();
+        let mid_ok = if crate::value::Kinds::ORDINARY.has(o.exotic) { 0 } else { IC_ARRAYS };
+        IcState { recv_shape: shape, holder_shape: shape, slot, depth: 0, mid_ok, mid_shape: 0, mid2_shape: 0 }
+    }
+
+    /// This way after it stored over a value of the object at `at`.
+    pub(crate) fn stored_in(self, at: usize) -> IcState {
+        IcState { mid_shape: at as u32, mid2_shape: (at as u64 >> 32) as u32, ..self }
+    }
+
+    /// The kinds that the object of every level is of.
+    #[inline(always)]
+    pub(crate) fn kinds(&self) -> crate::value::Kinds {
+        if self.mid_ok & IC_ARRAYS != 0 { crate::value::Kinds::PLAIN } else { crate::value::Kinds::ORDINARY }
     }
 }
 
-/// `mid_ok` of the way of a site that stores over a value: that it does so again and again is noted
+/// `mid_ok` flag of the way of a site that stores over a value: that it does so again and again is noted
 /// ([`crate::value::expect_writes`]), and code for it need not look whether something relies on that value.
 pub const IC_OPEN: u8 = 1;
+/// `mid_ok` flag of a way of which some level is an array. The name of the site is neither `length` nor an
+/// index then ([`crate::value::Kinds::with`]).
+pub const IC_ARRAYS: u8 = 4;
 pub const IC_EMPTY: u8 = u8::MAX;
 /// `IcState::depth` marker for a cached ABSENT property: on a receiver of `recv_shape`, `name`
-/// is missing along the entire (all `Exotic::None`, all ic-plain) prototype chain. The chain's
+/// is missing along the entire (all plain) prototype chain. The chain's
 /// shapes sit in recv_shape/mid_shape/mid2_shape/holder_shape in walk order with the level
 /// count in `slot` (1-4); a hit re-walks the live chain validating each shape and yields
 /// `undefined`. Shape-only proof is sound for absence: a shape pins the exact key set of a
 /// non-elem-mode map, and every level's exotic/side-table gates are re-checked live.
 pub const IC_ABSENT: u8 = 0xFC;
-/// `mid_ok` flag of an `IC_ABSENT` state: some level is an Array or a String wrapper (the
-/// site's name is neither `length` nor digit-led, so their entries alone decide it).
-pub const IC_ABSENT_EXOTIC: u8 = 4;
 /// Way count of a property IC site; the probes walk all of them (objects of a few kinds, each with or
 /// without some of its optional properties, are that many shapes, and a site with more of them than
 /// ways derives them again and again).
 pub const PROP_IC_WAYS: usize = 8;
-/// Flag bit OR'd into `IcState::depth` when the HOLDER is an `Exotic::Array` (including a
-/// depth-0 array receiver — `arr.length`, and `Array.prototype`, itself an Array exotic, as a
-/// method holder). The named prefix of an array's entries is pinned by its shape like any other
-/// object's (elements live past it), so such a hit validates by shape alone; the flag only tells
-/// the probes which exotic gate the holder must pass. Only meaningful while `depth < 0x80`
-/// (`IC_CREATE`/`IC_EMPTY` have the bit set but are filtered by range first).
-pub const IC_ARR_KEYCHK: u8 = 0x40;
 /// Flag bit OR'd into `IcState::depth` when the resolved entry is an accessor with a getter:
 /// the read calls it (`Interp::get_prop_ic`). The data probes, and every JIT reader of the
 /// states (which want exact depths), ignore such states. Only meaningful while `depth < 0x80`.
 pub const IC_GETTER: u8 = 0x20;
-/// Deepest prototype hop the IC will record; hotter sites deeper than this stay on the slow path.
+/// Deepest prototype hop that a miss looks at. A way has room for the shapes of three.
 pub const IC_MAX_DEPTH: u8 = 4;
 /// `IcState::depth` marker for a property-*creation* cache (constructor `this.x = v` on a fresh
 /// shape): `recv_shape` is the shape BEFORE the insert and `mid_shape` holds the

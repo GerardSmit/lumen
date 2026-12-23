@@ -104,6 +104,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         loops_of(p).ok_or("its loops cross")?;
         let (function, receiver, params) = (Iv::Word(given[0], words), Iv::Word(given[1], words), &given[2..]);
         let away = self.fb.create_block();
+        // That it is entered so may end.
+        self.guard_epoch(away);
         self.guard_only(away);
         let tagged = (0..self.n()).find_map(|r| match L::jit_entry_reg(p.whole(), r, params.len()) {
             EntryReg::ReceiverTagged(tag) => Some(tag),

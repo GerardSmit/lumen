@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 pub(super) use lumen_vm::table::shapes::{NO_BASE, OWNED_THRESHOLD, SHAPE_EMPTY};
 /// Set in a map's shape id ([`Props::shape`](super::Props::shape)) unless the id alone says that
-/// its object is ordinary (`Exotic::None`, `Object::ic_plain`) and that every named entry is a
+/// its object is ordinary (`Kinds::ORDINARY`, `Object::ic_plain`) and that every named entry is a
 /// writable data property of its own. Once set it stays.
 pub(crate) const SHAPE_ODD: u32 = 1 << 30;
 /// What a map's shape id says of where its entries are: [`SHAPE_NEAR`], one of [`split_mark`], or

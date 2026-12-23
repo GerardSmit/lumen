@@ -192,10 +192,7 @@ fn set_creates_own(receiver: &Object, key: &str) -> bool {
     let mut cur = receiver.proto.clone();
     while let Some(p) = cur {
         let b = p.borrow();
-        if !b.ic_plain.get()
-            || !matches!(b.exotic, Exotic::None | Exotic::Array)
-            || b.props.get(key).is_some()
-        {
+        if !b.is_plain(Kinds::PLAIN) || b.props.get(key).is_some() {
             return false;
         }
         cur = b.proto.clone();
@@ -207,15 +204,13 @@ fn set_throw(i: &mut Interp, base: &Value, key: &str, value: Value) -> Result<()
     // Overwriting an existing own writable data property (the shape of every hot builtin write,
     // e.g. a RegExp's `lastIndex` after each exec) needs none of the [[Set]] machinery.
     if let Value::Obj(o) = base {
-        if matches!(o.borrow().exotic, crate::value::Exotic::None)
-            && i.ordinary_get_ptr(Gc::as_ptr(o) as usize)
-        {
+        if o.borrow().is_plain(Kinds::ORDINARY) && i.ordinary_get_ptr(Gc::as_ptr(o) as usize) {
             let mut b = o.borrow_mut();
             if let Some(slot) = b.props.slot_of(key) {
                 if b.props.write_data_slot(slot, &value) {
                     return Ok(());
                 }
-            } else if b.extensible && b.ic_plain.get() && set_creates_own(&b, key) {
+            } else if b.extensible && set_creates_own(&b, key) {
                 // OrdinarySet finding no `key` along an all-ordinary chain: CreateDataProperty
                 // on the extensible receiver.
                 b.props.insert(key, Property::plain(value));
@@ -2803,7 +2798,7 @@ fn is_constructor_value(v: &Value) -> bool {
     matches!(v, Value::Obj(o) if {
         let b = o.borrow();
         match &b.call {
-            Callable::None | Callable::SplitView(_) | Callable::View(_) | Callable::Entries(_) | Callable::Cursor(_) => false,
+            Callable::None | Callable::SplitView(_) | Callable::View(_) | Callable::Entries(_) | Callable::Cursor(_) | Callable::Slot(_) => false,
             // A user function's constructability is determined by its shape: arrows, methods,
             // generators and async functions are never constructors (a generator still has a
             // `prototype` property, so the fallback below would misclassify it).
@@ -2947,7 +2942,7 @@ fn ordered_enum_keys(o: &Gc) -> Vec<Rc<str>> {
 }
 
 /// The property key for `@@toStringTag` (`Symbol.toStringTag`), if Symbol is installed.
-pub(crate) fn to_string_tag_key(i: &Interp) -> Option<String> {
+pub(crate) fn to_string_tag_key(i: &Interp) -> Option<crate::lstr::LStr> {
     let sym = i.global.borrow().props.get("Symbol").map(|p| p.value())?;
     if let Value::Obj(o) = sym {
         if let Some(p) = o.borrow().props.get("toStringTag") {
@@ -3801,25 +3796,7 @@ fn install_object(it: &mut Interp) {
             .collect();
         Ok(i.make_array(syms))
     });
-    it.def_method(&ctor, "getPrototypeOf", 1, |i, _this, args| {
-        match arg(args, 0) {
-            Value::Obj(o) => js_get_prototype_of(i, &Value::Obj(o)),
-            // ToObject coerces a primitive (Object.getPrototypeOf('') → String.prototype).
-            Value::Undefined | Value::Empty | Value::Null => {
-                Err(i.make_error("TypeError", "Cannot convert undefined or null to object"))
-            }
-            Value::Str(_) => Ok(Value::Obj(i.string_proto.clone())),
-            Value::Num(_) => Ok(Value::Obj(i.number_proto.clone())),
-            Value::Bool(_) => Ok(Value::Obj(i.boolean_proto.clone())),
-            Value::Sym(_) => Ok(Value::Obj(i.symbol_proto.clone())),
-            Value::BigInt(_) => Ok(i
-                .extra_protos
-                .get("BigInt")
-                .cloned()
-                .map(Value::Obj)
-                .unwrap_or(Value::Null)),
-        }
-    });
+    it.def_method(&ctor, "getPrototypeOf", 1, nf_object_get_prototype_of);
     it.def_method(&ctor, "setPrototypeOf", 2, |i, _this, args| {
         let proto = arg(args, 1);
         if !matches!(proto, Value::Obj(_) | Value::Null) {
@@ -3983,75 +3960,8 @@ fn install_object(it: &mut Interp) {
         }
         Ok(Value::Bool(js_is_extensible(i, &obj)?))
     });
-    it.def_method(&ctor, "assign", 2, |i, _this, args| {
-        // ToObject(target) — throws a TypeError for null/undefined.
-        let to = to_object_arg(i, arg(args, 0), "Object.assign")?;
-        let to_val = Value::Obj(to.clone());
-        for (n, src) in args.iter().skip(1).enumerate() {
-            if matches!(src, Value::Undefined | Value::Null) {
-                continue;
-            }
-            // An empty ordinary target and a plain data-only source: one bulk copy.
-            if let (0, Value::Obj(so)) = (n, src) {
-                if i.assign_props_fast(&to, so) {
-                    continue;
-                }
-            }
-            let from = Value::Obj(to_object_arg(i, src.clone(), "Object.assign")?);
-            if let Some((t, h)) = proxy_pair(i, &from) {
-                // Proxy source: enumerate all own keys (string + symbol) via the traps, copying each
-                // enumerable one.
-                for key in proxy_own_keys(i, &t, &h)? {
-                    let pk = ab(i.to_property_key(&key))?;
-                    if proxy_key_enumerable(i, &t, &h, &pk)? {
-                        let v = ab(i.get_member(&from, &pk))?;
-                        assign_set(i, &to_val, &pk, v)?;
-                    }
-                }
-                continue;
-            }
-            if let Some(keys) = window_proxy_own_property_keys(i, &from)? {
-                for key_value in keys {
-                    let key = ab(i.to_property_key(&key_value))?;
-                    let descriptor = window_proxy_get_own_property(i, &from, &key)?
-                        .expect("WindowProxy descriptor operation remains registered");
-                    let enumerable = match &descriptor {
-                        Value::Obj(descriptor) => matches!(
-                            descriptor
-                                .borrow()
-                                .props
-                                .get("enumerable")
-                                .map(|property| property.value()),
-                            Some(Value::Bool(true))
-                        ),
-                        _ => false,
-                    };
-                    if enumerable {
-                        let value = ab(i.get_member(&from, &key))?;
-                        assign_set(i, &to_val, &key, value)?;
-                    }
-                }
-                continue;
-            }
-            let o = from.as_obj().unwrap();
-            let keys: Vec<Rc<str>> = {
-                let b = o.borrow();
-                b.props
-                    .ordered_keys()
-                    .into_iter()
-                    .filter(|k| b.props.get(k).map(|p| p.enumerable()).unwrap_or(false))
-                    .collect()
-            };
-            for k in keys {
-                let v = ab(i.get_member(&from, &k))?;
-                assign_set(i, &to_val, &k, v)?;
-            }
-        }
-        Ok(to_val)
-    });
-    it.def_method(&ctor, "is", 2, |_i, _this, args| {
-        Ok(Value::Bool(same_value(&arg(args, 0), &arg(args, 1))))
-    });
+    it.def_method(&ctor, "assign", 2, nf_object_assign);
+    it.def_method(&ctor, "is", 2, nf_object_is);
     it.def_method(&ctor, "values", 1, nf_object_values);
     it.def_method(&ctor, "entries", 1, nf_object_entries);
     it.def_method(&ctor, "fromEntries", 1, |i, _this, args| {
@@ -4123,6 +4033,97 @@ fn install_object(it: &mut Interp) {
     set_builtin(&it.global, "Object", Value::Obj(ctor));
 }
 
+fn nf_object_assign(i: &mut Interp, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    // ToObject(target) — throws a TypeError for null/undefined.
+    let to = to_object_arg(i, arg(args, 0), "Object.assign")?;
+    let to_val = Value::Obj(to.clone());
+    for (n, src) in args.iter().skip(1).enumerate() {
+        if matches!(src, Value::Undefined | Value::Null) {
+            continue;
+        }
+        // An empty ordinary target and a plain data-only source: one bulk copy.
+        if let (0, Value::Obj(so)) = (n, src) {
+            if i.assign_props_fast(&to, so) {
+                continue;
+            }
+        }
+        let from = Value::Obj(to_object_arg(i, src.clone(), "Object.assign")?);
+        if let Some((t, h)) = proxy_pair(i, &from) {
+            // Proxy source: enumerate all own keys (string + symbol) via the traps, copying each
+            // enumerable one.
+            for key in proxy_own_keys(i, &t, &h)? {
+                let pk = ab(i.to_property_key(&key))?;
+                if proxy_key_enumerable(i, &t, &h, &pk)? {
+                    let v = ab(i.get_member(&from, &pk))?;
+                    assign_set(i, &to_val, &pk, v)?;
+                }
+            }
+            continue;
+        }
+        if let Some(keys) = window_proxy_own_property_keys(i, &from)? {
+            for key_value in keys {
+                let key = ab(i.to_property_key(&key_value))?;
+                let descriptor = window_proxy_get_own_property(i, &from, &key)?
+                    .expect("WindowProxy descriptor operation remains registered");
+                let enumerable = match &descriptor {
+                    Value::Obj(descriptor) => matches!(
+                        descriptor
+                            .borrow()
+                            .props
+                            .get("enumerable")
+                            .map(|property| property.value()),
+                        Some(Value::Bool(true))
+                    ),
+                    _ => false,
+                };
+                if enumerable {
+                    let value = ab(i.get_member(&from, &key))?;
+                    assign_set(i, &to_val, &key, value)?;
+                }
+            }
+            continue;
+        }
+        let o = from.as_obj().unwrap();
+        let keys: Vec<Rc<str>> = {
+            let b = o.borrow();
+            b.props
+                .ordered_keys()
+                .into_iter()
+                .filter(|k| b.props.get(k).map(|p| p.enumerable()).unwrap_or(false))
+                .collect()
+        };
+        for k in keys {
+            let v = ab(i.get_member(&from, &k))?;
+            assign_set(i, &to_val, &k, v)?;
+        }
+    }
+    Ok(to_val)
+}
+
+fn nf_object_get_prototype_of(i: &mut Interp, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    match arg(args, 0) {
+        Value::Obj(o) => js_get_prototype_of(i, &Value::Obj(o)),
+        // ToObject coerces a primitive (Object.getPrototypeOf('') → String.prototype).
+        Value::Undefined | Value::Empty | Value::Null => {
+            Err(i.make_error("TypeError", "Cannot convert undefined or null to object"))
+        }
+        Value::Str(_) => Ok(Value::Obj(i.string_proto.clone())),
+        Value::Num(_) => Ok(Value::Obj(i.number_proto.clone())),
+        Value::Bool(_) => Ok(Value::Obj(i.boolean_proto.clone())),
+        Value::Sym(_) => Ok(Value::Obj(i.symbol_proto.clone())),
+        Value::BigInt(_) => Ok(i
+            .extra_protos
+            .get("BigInt")
+            .cloned()
+            .map(Value::Obj)
+            .unwrap_or(Value::Null)),
+    }
+}
+
+fn nf_object_is(_i: &mut Interp, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    Ok(Value::Bool(same_value(&arg(args, 0), &arg(args, 1))))
+}
+
 /// Named entry so the bytecode call cache can recognize and specialize `Object.hasOwn`.
 pub(crate) fn nf_has_own_property(
     i: &mut Interp,
@@ -4143,12 +4144,7 @@ pub(crate) fn nf_has_own_property(
     // those clear `ic_plain`): the own entries decide, with no key copy.
     if let (Some(Value::Str(k)), Value::Obj(o)) = (args.first(), &this) {
         if let Ok(b) = o.try_borrow() {
-            if matches!(
-                b.exotic,
-                crate::value::Exotic::None | crate::value::Exotic::Array
-            ) && b.ic_plain.get()
-                && !Interp::is_private_key(k)
-            {
+            if b.is_plain(Kinds::PLAIN) && !Interp::is_private_key(k) {
                 return Ok(Value::Bool(b.props.contains(k)));
             }
         }
@@ -5249,25 +5245,7 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
     ap.borrow_mut()
         .props
         .insert("constructor", Property::builtin(Value::Obj(ctor.clone())));
-    it.def_method(&ctor, "isArray", 1, |i, _this, args| {
-        // IsArray unwraps Proxies: a proxy of an array is an array (a revoked proxy throws).
-        let mut v = arg(args, 0);
-        loop {
-            match &v {
-                Value::Obj(o) if o.borrow().exotic.is_array() => {
-                    return Ok(Value::Bool(true));
-                }
-                Value::Obj(_) => match proxy_pair(i, &v) {
-                    Some((_, Value::Null)) => {
-                        return Err(i.make_error("TypeError", "proxy is revoked"));
-                    }
-                    Some((target, _)) => v = target,
-                    None => return Ok(Value::Bool(false)),
-                },
-                _ => return Ok(Value::Bool(false)),
-            }
-        }
-    });
+    it.def_method(&ctor, "isArray", 1, nf_array_is_array);
     it.def_method(&ctor, "of", 0, |i, this, args| {
         // If `this` is a constructor, build the result via `new this(len)`; else a plain Array.
         let len = args.len();
@@ -5540,6 +5518,26 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
     #[cfg(feature = "compiler")]
     crate::bytecode::inline_callback::record_intrinsics(it, &ctor);
     set_builtin(&it.global, "Array", Value::Obj(ctor));
+}
+
+fn nf_array_is_array(i: &mut Interp, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    // IsArray unwraps Proxies: a proxy of an array is an array (a revoked proxy throws).
+    let mut v = arg(args, 0);
+    loop {
+        match &v {
+            Value::Obj(o) if o.borrow().exotic.is_array() => {
+                return Ok(Value::Bool(true));
+            }
+            Value::Obj(_) => match proxy_pair(i, &v) {
+                Some((_, Value::Null)) => {
+                    return Err(i.make_error("TypeError", "proxy is revoked"));
+                }
+                Some((target, _)) => v = target,
+                None => return Ok(Value::Bool(false)),
+            },
+            _ => return Ok(Value::Bool(false)),
+        }
+    }
 }
 
 pub(crate) fn nf_array_ctor(i: &mut Interp, _this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -5971,8 +5969,7 @@ fn install_iterator(it: &mut Interp) {
         let iter_key = i
             .iterator_sym
             .clone()
-            .map(|s| Interp::sym_key(&s))
-            .unwrap_or_default();
+            .map_or_else(|| "".into(), |s| Interp::sym_key(&s));
         let mut items = Vec::new();
         let mut methods = Vec::new();
         for v in a {
@@ -6062,7 +6059,7 @@ fn install_iterator(it: &mut Interp) {
             iterator_proto_weird_set(i, this, arg(a, 0), "constructor")
         });
         let set_tag = it.make_native("set [Symbol.toStringTag]", 1, |i, this, a| {
-            let key = to_string_tag_key(i).unwrap_or_default();
+            let key = to_string_tag_key(i).unwrap_or_else(|| "".into());
             iterator_proto_weird_set(i, this, arg(a, 0), &key)
         });
         let acc = |get: Gc, set: Gc| {
@@ -7139,8 +7136,7 @@ fn get_iterator_flattenable(
     let iter_key = i
         .iterator_sym
         .clone()
-        .map(|s| Interp::sym_key(&s))
-        .unwrap_or_default();
+        .map_or_else(|| "".into(), |s| Interp::sym_key(&s));
     let itf = ab(i.get_member(v, &iter_key))?;
     let iter = if matches!(itf, Value::Undefined | Value::Null) {
         v.clone()
@@ -8633,72 +8629,12 @@ fn install_string(it: &mut Interp) {
             .props
             .insert(Interp::sym_key(&sym), Property::builtin(Value::Obj(f)));
     }
-    it.def_method(&sp, "toString", 0, |i, this, _| string_this_value(i, &this));
-    it.def_method(&sp, "valueOf", 0, |i, this, _| string_this_value(i, &this));
+    it.def_method(&sp, "toString", 0, nf_string_value_of);
+    it.def_method(&sp, "valueOf", 0, nf_string_value_of);
     it.def_method(&sp, "charAt", 1, nf_char_at);
     it.def_method(&sp, "charCodeAt", 1, nf_char_code_at);
     it.def_method(&sp, "indexOf", 1, nf_str_index_of);
-    it.def_method(&sp, "lastIndexOf", 1, |i, this, args| {
-        let s = this_string(i, &this)?;
-        let needle = ab(i.to_string(&arg(args, 0)))?;
-        if s.ascii_hint() {
-            // Byte index == unit index; a non-ASCII needle simply can't occur.
-            let len = s.len();
-            let limit = match arg(args, 1) {
-                Value::Undefined => len,
-                v => {
-                    let p = ab(i.to_number(&v))?;
-                    if p.is_nan() {
-                        len
-                    } else {
-                        (p.max(0.0) as usize).min(len)
-                    }
-                }
-            };
-            if !needle.is_ascii() || needle.len() > len {
-                return Ok(Value::Num(-1.0));
-            }
-            let end = (limit + needle.len()).min(len);
-            return Ok(Value::Num(
-                s[..end].rfind(&*needle).map_or(-1.0, |k| k as f64),
-            ));
-        }
-        // Optional `position`: search for the last occurrence starting at or before it.
-        let len = i.str_len(&s);
-        let limit = match arg(args, 1) {
-            Value::Undefined => len,
-            v => {
-                let p = ab(i.to_number(&v))?;
-                if p.is_nan() {
-                    len
-                } else {
-                    (p.max(0.0) as usize).min(len)
-                }
-            }
-        };
-        if needle.is_empty() {
-            return Ok(Value::Num(limit as f64));
-        }
-        if !needle_bytewise(&needle) {
-            let (chars, nchars) = (crate::jstr::units(&s), crate::jstr::units(&needle));
-            let mut found = -1.0;
-            let mut start = 0;
-            while start + nchars.len() <= chars.len() && start <= limit {
-                if chars[start..start + nchars.len()] == nchars[..] {
-                    found = start as f64;
-                }
-                start += 1;
-            }
-            return Ok(Value::Num(found));
-        }
-        // A match ends by unit `limit + n`; one cannot end inside a surrogate pair.
-        let n = crate::str_index::unit_len(&needle);
-        let (end, _) = i.unit_pos(&s, (limit + n).min(len));
-        Ok(Value::Num(match s[..end].rfind(&*needle) {
-            Some(k) => i.unit_of_byte(&s, k) as f64,
-            None => -1.0,
-        }))
-    });
+    it.def_method(&sp, "lastIndexOf", 1, nf_str_last_index_of);
     it.def_method(&sp, "toLocaleLowerCase", 0, |i, this, args| {
         let s = this_string(i, &this)?;
         let lang = locale_case_lang(i, &arg(args, 0))?;
@@ -8709,61 +8645,14 @@ fn install_string(it: &mut Interp) {
         let lang = locale_case_lang(i, &arg(args, 0))?;
         Ok(Value::from_string(locale_upper(&s, lang.as_deref())))
     });
-    it.def_method(&sp, "normalize", 0, |i, this, args| {
-        let s = this_string(i, &this)?;
-        let form = match arg(args, 0) {
-            Value::Undefined => "NFC".to_string(),
-            v => ab(i.to_string(&v))?.to_string(),
-        };
-        if !matches!(form.as_str(), "NFC" | "NFD" | "NFKC" | "NFKD") {
-            return Err(i.make_error(
-                "RangeError",
-                "The normalization form should be one of NFC, NFD, NFKC, NFKD",
-            ));
-        }
-        let cps = crate::jstr::code_points(&s);
-        let out = crate::unicode_norm_impl::normalize(&cps, &form);
-        Ok(Value::from_string(crate::jstr::from_code_points(&out)))
-    });
+    it.def_method(&sp, "normalize", 0, nf_str_normalize);
     it.def_method(&sp, "includes", 1, nf_str_includes);
     it.def_method(&sp, "startsWith", 1, nf_str_starts_with);
     it.def_method(&sp, "endsWith", 1, nf_str_ends_with);
     it.def_method(&sp, "slice", 2, nf_string_slice);
     string_substring::install(it, &sp);
     // Annex B B.2.3.1 String.prototype.substr(start, length).
-    it.def_method(&sp, "substr", 2, |i, this, args| {
-        let s = this_string(i, &this)?;
-        let size = i.str_len(&s) as i64;
-        let n = ab(i.to_number(&arg(args, 0)))?;
-        // ToIntegerOrInfinity truncates first, so -0.5 is +0, not a from-the-end index.
-        let n = n.trunc();
-        let mut start = if n.is_nan() {
-            0
-        } else if n < 0.0 {
-            (size + n as i64).max(0)
-        } else {
-            (n as i64).min(size)
-        };
-        let len = match arg(args, 1) {
-            Value::Undefined => size,
-            v => {
-                let l = ab(i.to_number(&v))?;
-                if l.is_nan() {
-                    0
-                } else {
-                    (l as i64).max(0)
-                }
-            }
-        };
-        let count = len.min(size - start).max(0);
-        if count <= 0 {
-            return Ok(Value::from_string(String::new()));
-        }
-        if start < 0 {
-            start = 0;
-        }
-        Ok(i.unit_slice(&s, start as usize, (start + count) as usize))
-    });
+    it.def_method(&sp, "substr", 2, nf_str_substr);
     // Annex B B.2.3 HTML-wrapper methods (CreateHTML): each wraps the string in a tag.
     it.def_method(&sp, "anchor", 1, |i, t, a| {
         create_html(i, t, "a", "name", &arg(a, 0))
@@ -8829,43 +8718,11 @@ fn install_string(it: &mut Interp) {
         Ok(Value::from_string(fixed))
     });
     it.def_method(&sp, "trim", 0, nf_str_trim);
-    it.def_method(&sp, "localeCompare", 1, |i, this, args| {
-        // RequireObjectCoercible + ToString this, then delegate to Intl.Collator.
-        let a = this_string(i, &this)?;
-        let b = ab(i.to_string(&arg(args, 0)))?;
-        #[cfg(feature = "intl")]
-        if matches!(arg(args, 1), Value::Undefined) && matches!(arg(args, 2), Value::Undefined) {
-            return Ok(Value::Num(
-                match crate::intl::collator::compare_default(a.as_str(), b.as_str()) {
-                    std::cmp::Ordering::Less => -1.0,
-                    std::cmp::Ordering::Equal => 0.0,
-                    std::cmp::Ordering::Greater => 1.0,
-                },
-            ));
-        }
-        let (a, b) = (Value::Str(a), Value::Str(b));
-        intl_delegate(
-            i,
-            "Collator",
-            arg(args, 1),
-            arg(args, 2),
-            "compare",
-            &[a, b],
-        )
-    });
+    it.def_method(&sp, "localeCompare", 1, nf_str_locale_compare);
     it.def_method(&sp, "toLocaleString", 0, |i, this, _| {
         Ok(Value::Str(this_string(i, &this)?))
     });
-    it.def_method(&sp, "concat", 1, |i, this, args| {
-        let mut s = this_string(i, &this)?.to_string();
-        for a in args {
-            s = crate::jstr::concat(&s, &ab(i.to_string(a))?);
-            if s.len() > MAX_STR_LEN {
-                return Err(i.make_error("RangeError", "Invalid string length"));
-            }
-        }
-        Ok(Value::from_string(s))
-    });
+    it.def_method(&sp, "concat", 1, nf_str_concat);
     it.def_method(&sp, "repeat", 1, nf_str_repeat);
     it.def_method(&sp, "split", 2, nf_string_split);
     it.def_method(&sp, "at", 1, nf_str_at);
@@ -8879,12 +8736,8 @@ fn install_string(it: &mut Interp) {
             sp.borrow_mut().props.insert(alias, p);
         }
     }
-    it.def_method(&sp, "padStart", 1, |i, this, args| {
-        string_pad(i, this, args, true)
-    });
-    it.def_method(&sp, "padEnd", 1, |i, this, args| {
-        string_pad(i, this, args, false)
-    });
+    it.def_method(&sp, "padStart", 1, nf_str_pad_start);
+    it.def_method(&sp, "padEnd", 1, nf_str_pad_end);
     it.def_method(&sp, "match", 1, nf_string_match);
     it.def_method(&sp, "search", 1, |i, this, a| {
         // RequireObjectCoercible(this), then dispatch to an Object regexp's @@search.
@@ -8968,98 +8821,9 @@ fn install_string(it: &mut Interp) {
         ab(i.call(matcher, rx, &[Value::Str(s)]))
     });
     it.def_method(&sp, "replace", 2, nf_string_replace);
-    it.def_method(&sp, "replaceAll", 2, |i, this, args| {
-        // RequireObjectCoercible(this) — but keep the raw receiver O for @@replace, which runs
-        // BEFORE ToString(this).
-        if matches!(this, Value::Undefined | Value::Null) {
-            return Err(i.make_error(
-                "TypeError",
-                "String.prototype.replaceAll called on null or undefined",
-            ));
-        }
-        let search = arg(args, 0);
-        // Only an *Object* searchValue is inspected for regexp-ness / @@replace; a primitive's
-        // Symbol.replace is never accessed.
-        if matches!(search, Value::Obj(_)) {
-            // A RegExp search value must be global: read `flags`, require it coercible, and check
-            // for "g" — a non-global (or missing-flags) regexp is a TypeError.
-            if arg_is_regexp(i, &search)? {
-                let flags = ab(i.get_member(&search, "flags"))?;
-                if matches!(flags, Value::Undefined | Value::Null) {
-                    return Err(i.make_error("TypeError", "regexp flags is null or undefined"));
-                }
-                let flags_str = ab(i.to_string(&flags))?;
-                if !flags_str.contains('g') {
-                    return Err(i.make_error(
-                        "TypeError",
-                        "replaceAll must be called with a global RegExp",
-                    ));
-                }
-            }
-            // GetMethod(search, @@replace): if present, delegate with the raw receiver O.
-            if let Some(key) = well_known_key(i, "replace") {
-                let replacer = ab(i.get_member(&search, &key))?;
-                if !matches!(replacer, Value::Undefined | Value::Null) {
-                    if !replacer.is_callable() {
-                        return Err(i.make_error("TypeError", "@@replace is not callable"));
-                    }
-                    return ab(i.call(replacer, search.clone(), &[this.clone(), arg(args, 1)]));
-                }
-            }
-        }
-        let s = this_string(i, &this)?.to_string();
-        let pat = ab(i.to_string(&arg(args, 0)))?;
-        // ToString(replaceValue) happens exactly once, before any matching.
-        let repl = prep_repl(i, &arg(args, 1))?;
-        if pat.is_empty() {
-            // An empty search matches at every position: insert the replacement between each char.
-            let mut out = String::new();
-            let mut byte = 0usize;
-            for (n, ch) in s.chars().enumerate() {
-                out.push_str(&string_replacement(i, &repl, "", &s, byte)?);
-                out.push(ch);
-                byte += ch.len_utf8();
-                if out.len() > MAX_STR_LEN {
-                    return Err(i.make_error("RangeError", "Invalid string length"));
-                }
-                ab(i.poll_native(n))?;
-            }
-            out.push_str(&string_replacement(i, &repl, "", &s, byte)?);
-            return Ok(Value::from_string(out));
-        }
-        let mut out = String::new();
-        let mut rest = s.as_str();
-        let mut base = 0usize;
-        let mut n = 0usize;
-        while let Some(pos) = rest.find(pat.as_ref()) {
-            out.push_str(&rest[..pos]);
-            let rep = string_replacement(i, &repl, pat.as_ref(), &s, base + pos)?;
-            out.push_str(&rep);
-            if out.len() > MAX_STR_LEN {
-                return Err(i.make_error("RangeError", "Invalid string length"));
-            }
-            n += 1;
-            ab(i.poll_native(n))?;
-            rest = &rest[pos + pat.len()..];
-            base += pos + pat.len();
-        }
-        out.push_str(rest);
-        Ok(Value::from_string(out))
-    });
+    it.def_method(&sp, "replaceAll", 2, nf_str_replace_all);
 
-    let ctor = it.make_native("String", 1, |i, _this, args| {
-        let s = match args.first() {
-            None => Value::str(""),
-            // `String(sym)` stringifies a symbol to its descriptive string; `new String(sym)`
-            // instead throws (via ToString below).
-            Some(Value::Sym(s)) if !i.constructing => Value::from_string(format!(
-                "Symbol({})",
-                s.description.as_deref().unwrap_or("")
-            )),
-            Some(v) => Value::Str(ab(i.to_string(v))?),
-        };
-        maybe_box(i, s)
-    });
+    let ctor = it.make_native("String", 1, nf_string);
     ctor.borrow_mut().props.insert(
         "prototype",
         Property::data(Value::Obj(sp.clone()), false, false, false),
@@ -9088,6 +8852,256 @@ fn install_string(it: &mut Interp) {
     });
     it.def_method(&ctor, "fromCodePoint", 1, nf_string_from_code_point);
     set_builtin(&it.global, "String", Value::Obj(ctor));
+}
+
+fn nf_string(i: &mut Interp, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    let s = match args.first() {
+        None => Value::str(""),
+        // `String(sym)` stringifies a symbol to its descriptive string; `new String(sym)`
+        // instead throws (via ToString below).
+        Some(Value::Sym(s)) if !i.constructing => Value::from_string(format!(
+            "Symbol({})",
+            s.description.as_deref().unwrap_or("")
+        )),
+        Some(v) => Value::Str(ab(i.to_string(v))?),
+    };
+    maybe_box(i, s)
+}
+
+fn nf_str_normalize(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let s = this_string(i, &this)?;
+    let form = match arg(args, 0) {
+        Value::Undefined => "NFC".to_string(),
+        v => ab(i.to_string(&v))?.to_string(),
+    };
+    if !matches!(form.as_str(), "NFC" | "NFD" | "NFKC" | "NFKD") {
+        return Err(i.make_error(
+            "RangeError",
+            "The normalization form should be one of NFC, NFD, NFKC, NFKD",
+        ));
+    }
+    let cps = crate::jstr::code_points(&s);
+    let out = crate::unicode_norm_impl::normalize(&cps, &form);
+    Ok(Value::from_string(crate::jstr::from_code_points(&out)))
+}
+
+fn nf_str_replace_all(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
+    // RequireObjectCoercible(this) — but keep the raw receiver O for @@replace, which runs
+    // BEFORE ToString(this).
+    if matches!(this, Value::Undefined | Value::Null) {
+        return Err(i.make_error(
+            "TypeError",
+            "String.prototype.replaceAll called on null or undefined",
+        ));
+    }
+    let search = arg(args, 0);
+    // Only an *Object* searchValue is inspected for regexp-ness / @@replace; a primitive's
+    // Symbol.replace is never accessed.
+    if matches!(search, Value::Obj(_)) {
+        // A RegExp search value must be global: read `flags`, require it coercible, and check
+        // for "g" — a non-global (or missing-flags) regexp is a TypeError.
+        if arg_is_regexp(i, &search)? {
+            let flags = ab(i.get_member(&search, "flags"))?;
+            if matches!(flags, Value::Undefined | Value::Null) {
+                return Err(i.make_error("TypeError", "regexp flags is null or undefined"));
+            }
+            let flags_str = ab(i.to_string(&flags))?;
+            if !flags_str.contains('g') {
+                return Err(i.make_error(
+                    "TypeError",
+                    "replaceAll must be called with a global RegExp",
+                ));
+            }
+        }
+        // GetMethod(search, @@replace): if present, delegate with the raw receiver O.
+        if let Some(key) = well_known_key(i, "replace") {
+            let replacer = ab(i.get_member(&search, &key))?;
+            if !matches!(replacer, Value::Undefined | Value::Null) {
+                if !replacer.is_callable() {
+                    return Err(i.make_error("TypeError", "@@replace is not callable"));
+                }
+                return ab(i.call(replacer, search.clone(), &[this.clone(), arg(args, 1)]));
+            }
+        }
+    }
+    let s = this_string(i, &this)?.to_string();
+    let pat = ab(i.to_string(&arg(args, 0)))?;
+    // ToString(replaceValue) happens exactly once, before any matching.
+    let repl = prep_repl(i, &arg(args, 1))?;
+    if pat.is_empty() {
+        // An empty search matches at every position: insert the replacement between each char.
+        let mut out = String::new();
+        let mut byte = 0usize;
+        for (n, ch) in s.chars().enumerate() {
+            out.push_str(&string_replacement(i, &repl, "", &s, byte)?);
+            out.push(ch);
+            byte += ch.len_utf8();
+            if out.len() > MAX_STR_LEN {
+                return Err(i.make_error("RangeError", "Invalid string length"));
+            }
+            ab(i.poll_native(n))?;
+        }
+        out.push_str(&string_replacement(i, &repl, "", &s, byte)?);
+        return Ok(Value::from_string(out));
+    }
+    let mut out = String::new();
+    let mut rest = s.as_str();
+    let mut base = 0usize;
+    let mut n = 0usize;
+    while let Some(pos) = rest.find(pat.as_ref()) {
+        out.push_str(&rest[..pos]);
+        let rep = string_replacement(i, &repl, pat.as_ref(), &s, base + pos)?;
+        out.push_str(&rep);
+        if out.len() > MAX_STR_LEN {
+            return Err(i.make_error("RangeError", "Invalid string length"));
+        }
+        n += 1;
+        ab(i.poll_native(n))?;
+        rest = &rest[pos + pat.len()..];
+        base += pos + pat.len();
+    }
+    out.push_str(rest);
+    Ok(Value::from_string(out))
+}
+
+fn nf_str_pad_end(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
+    string_pad(i, this, args, false)
+}
+
+fn nf_str_pad_start(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
+    string_pad(i, this, args, true)
+}
+
+fn nf_str_concat(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let mut s = this_string(i, &this)?.to_string();
+    for a in args {
+        s = crate::jstr::concat(&s, &ab(i.to_string(a))?);
+        if s.len() > MAX_STR_LEN {
+            return Err(i.make_error("RangeError", "Invalid string length"));
+        }
+    }
+    Ok(Value::from_string(s))
+}
+
+fn nf_str_locale_compare(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
+    // RequireObjectCoercible + ToString this, then delegate to Intl.Collator.
+    let a = this_string(i, &this)?;
+    let b = ab(i.to_string(&arg(args, 0)))?;
+    #[cfg(feature = "intl")]
+    if matches!(arg(args, 1), Value::Undefined) && matches!(arg(args, 2), Value::Undefined) {
+        return Ok(Value::Num(
+            match crate::intl::collator::compare_default(a.as_str(), b.as_str()) {
+                std::cmp::Ordering::Less => -1.0,
+                std::cmp::Ordering::Equal => 0.0,
+                std::cmp::Ordering::Greater => 1.0,
+            },
+        ));
+    }
+    let (a, b) = (Value::Str(a), Value::Str(b));
+    intl_delegate(
+        i,
+        "Collator",
+        arg(args, 1),
+        arg(args, 2),
+        "compare",
+        &[a, b],
+    )
+}
+
+fn nf_str_substr(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let s = this_string(i, &this)?;
+    let size = i.str_len(&s) as i64;
+    let n = ab(i.to_number(&arg(args, 0)))?;
+    // ToIntegerOrInfinity truncates first, so -0.5 is +0, not a from-the-end index.
+    let n = n.trunc();
+    let mut start = if n.is_nan() {
+        0
+    } else if n < 0.0 {
+        (size + n as i64).max(0)
+    } else {
+        (n as i64).min(size)
+    };
+    let len = match arg(args, 1) {
+        Value::Undefined => size,
+        v => {
+            let l = ab(i.to_number(&v))?;
+            if l.is_nan() {
+                0
+            } else {
+                (l as i64).max(0)
+            }
+        }
+    };
+    let count = len.min(size - start).max(0);
+    if count <= 0 {
+        return Ok(Value::from_string(String::new()));
+    }
+    if start < 0 {
+        start = 0;
+    }
+    Ok(i.unit_slice(&s, start as usize, (start + count) as usize))
+}
+
+fn nf_str_last_index_of(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
+    let s = this_string(i, &this)?;
+    let needle = ab(i.to_string(&arg(args, 0)))?;
+    if s.ascii_hint() {
+        // Byte index == unit index; a non-ASCII needle simply can't occur.
+        let len = s.len();
+        let limit = match arg(args, 1) {
+            Value::Undefined => len,
+            v => {
+                let p = ab(i.to_number(&v))?;
+                if p.is_nan() {
+                    len
+                } else {
+                    (p.max(0.0) as usize).min(len)
+                }
+            }
+        };
+        if !needle.is_ascii() || needle.len() > len {
+            return Ok(Value::Num(-1.0));
+        }
+        let end = (limit + needle.len()).min(len);
+        return Ok(Value::Num(
+            s[..end].rfind(&*needle).map_or(-1.0, |k| k as f64),
+        ));
+    }
+    // Optional `position`: search for the last occurrence starting at or before it.
+    let len = i.str_len(&s);
+    let limit = match arg(args, 1) {
+        Value::Undefined => len,
+        v => {
+            let p = ab(i.to_number(&v))?;
+            if p.is_nan() {
+                len
+            } else {
+                (p.max(0.0) as usize).min(len)
+            }
+        }
+    };
+    if needle.is_empty() {
+        return Ok(Value::Num(limit as f64));
+    }
+    if !needle_bytewise(&needle) {
+        let (chars, nchars) = (crate::jstr::units(&s), crate::jstr::units(&needle));
+        let mut found = -1.0;
+        let mut start = 0;
+        while start + nchars.len() <= chars.len() && start <= limit {
+            if chars[start..start + nchars.len()] == nchars[..] {
+                found = start as f64;
+            }
+            start += 1;
+        }
+        return Ok(Value::Num(found));
+    }
+    // A match ends by unit `limit + n`; one cannot end inside a surrogate pair.
+    let n = crate::str_index::unit_len(&needle);
+    let (end, _) = i.unit_pos(&s, (limit + n).min(len));
+    Ok(Value::Num(match s[..end].rfind(&*needle) {
+        Some(k) => i.unit_of_byte(&s, k) as f64,
+        None => -1.0,
+    }))
 }
 
 pub(crate) fn nf_string_from_char_code(i: &mut Interp, _this: Value, args: &[Value]) -> Result<Value, Value> {
@@ -9240,10 +9254,6 @@ pub(crate) fn box_primitive(i: &mut Interp, v: Value) -> Value {
                 Property::data(Value::Str(crate::jstr::unit_lstr(*u)), false, true, false),
             );
         }
-        b.props.insert(
-            "length",
-            Property::data(Value::Num(units.len() as f64), false, false, false),
-        );
     }
     obj.borrow_mut().set_exotic(exotic, Some(v));
     Value::Obj(obj)
@@ -9334,9 +9344,9 @@ fn string_pad(i: &mut Interp, this: Value, args: &[Value], at_start: bool) -> Re
 /// called with (match, position, whole-string); otherwise `$&` etc. patterns are honored minimally.
 /// thisStringValue: a String primitive or wrapper; anything else is a TypeError (the
 /// String.prototype toString/valueOf methods are not generic).
-fn string_this_value(i: &mut Interp, this: &Value) -> Result<Value, Value> {
-    match this {
-        Value::Str(s) => Ok(Value::Str(s.clone())),
+fn nf_string_value_of(i: &mut Interp, this: Value, _: &[Value]) -> Result<Value, Value> {
+    match &this {
+        Value::Str(_) => Ok(this),
         Value::Obj(o) => match o.borrow().str_wrap() {
             Some(s) => Ok(Value::Str(s)),
             None => Err(i.make_error("TypeError", "not a String object")),

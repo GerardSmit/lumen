@@ -1,7 +1,6 @@
 //! Class instance field definition shared by the compiled tiers.
 use super::{Abrupt, Interp};
-use crate::value::Exotic;
-use crate::value::{Gc, Property, Value};
+use crate::value::{Gc, Kinds, Property, Value};
 use std::rc::Rc;
 
 impl Interp {
@@ -49,7 +48,7 @@ impl Interp {
             let optr = Gc::as_ptr(o) as usize;
             let fast = {
                 let b = o.borrow();
-                b.exotic == Exotic::None && b.extensible && !b.props.contains(key)
+                Kinds::PLAIN.has(b.exotic) && b.extensible && !b.props.contains(key)
             } && (self.proxies.is_empty() || !self.proxies.contains_key(&optr))
                 && (self.typed_arrays.is_empty() || !self.typed_arrays.contains_key(&optr))
                 && (self.deferred_ns.is_empty() || !self.deferred_ns.contains_key(&optr))

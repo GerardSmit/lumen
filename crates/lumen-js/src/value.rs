@@ -393,6 +393,20 @@ mod packed_value_tests {
 pub struct SymbolData {
     pub id: u64,
     pub description: Option<Rc<str>>,
+    /// Its name in property maps ([`crate::interpreter::Interp::sym_key`]).
+    pub(crate) key: crate::lstr::LStr,
+}
+
+impl SymbolData {
+    /// From the word of a symbol to that of its name.
+    #[cfg(feature = "jit")]
+    pub(crate) fn key_at() -> i32 {
+        lumen_vm::bytecode::jit::rc_value::<SymbolData>() as i32 + std::mem::offset_of!(SymbolData, key) as i32
+    }
+
+    pub(crate) fn new(id: u64, description: Option<Rc<str>>) -> SymbolData {
+        SymbolData { id, description, key: format!("\u{0}{id}").into() }
+    }
 }
 
 impl Value {
@@ -487,12 +501,12 @@ impl Value {
 pub(crate) const CALLABLE_USER: u8 = 3;
 
 /// The variants of [`Callable`] that cannot be called, as bits.
-const NOT_CALLABLE: u32 = 1 | 1 << 11 | 0x3f << 13;
+const NOT_CALLABLE: u32 = 1 | 1 << 11 | 0x7f << 13;
 
 /// The kinds of objects, by the first byte of their [`Callable`].
 #[cfg_attr(not(feature = "jit"), allow(dead_code))]
-pub(crate) const OBJECT_KINDS: [u8; 19] = {
-    let (mut kinds, mut tag) = ([lumen_vm::kind::ON_FUNCTION; 19], 0);
+pub(crate) const OBJECT_KINDS: [u8; 20] = {
+    let (mut kinds, mut tag) = ([lumen_vm::kind::ON_FUNCTION; 20], 0);
     while tag < kinds.len() {
         if NOT_CALLABLE >> tag & 1 != 0 {
             kinds[tag] = lumen_vm::kind::ON_OBJECT;
@@ -556,6 +570,8 @@ pub enum Callable {
     Entries(std::ptr::NonNull<crate::builtins::collection_data::CollectionData>),
     /// Not callable: how far a Map or Set iterator is.
     Cursor(Box<crate::builtins::collections::Cursor>),
+    /// Not callable: the value of the internal slot of such an object as [`Exotic`] tells of.
+    Slot(PackedValue) = 19,
 }
 
 /// Cold payloads boxed out of [`Callable`], so every non-callable ordinary object does not pay
@@ -687,8 +703,17 @@ impl Callable {
         NOT_CALLABLE >> unsafe { *(self as *const Callable as *const u8) } & 1 == 0
     }
 
-    /// Where a variant has the address that it holds: behind its byte, as in a `repr(C)` struct.
+    /// Whether an object with it is no function, and all that it is of can be copied.
+    #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
+    pub(crate) fn is_data(&self) -> bool {
+        matches!(self, Callable::None | Callable::View(_) | Callable::Entries(_) | Callable::Slot(_))
+    }
+
+    /// Where a variant has the address or the word that it holds: behind its byte, as in a `repr(C)` struct.
     pub(crate) const HELD_AT: usize = std::mem::align_of::<UserBox>();
+    /// The byte of [`Callable::Slot`].
+    #[cfg(feature = "jit")]
+    pub(crate) const SLOT: u8 = 19;
 
     /// The behavior of a function, for an object that was not made as one.
     #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
@@ -726,35 +751,76 @@ impl Callable {
 }
 
 /// Exotic internal-slot kind of a built-in object. A primitive wrapper's [[NumberData]] /
-/// [[StringData]] / ... and an error's captured stack live in one hidden own entry
-/// ([`EXOTIC_SLOT`]; private-keyed, so no reflection sees it), which keeps the tag one byte.
+/// [[StringData]] / ..., a Date's [[DateValue]] and an error's captured stack are its
+/// [`Callable::Slot`]. The tags are such that the sets of kinds which behave alike are [`Kinds`].
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u8)]
 pub enum Exotic {
-    None,
-    Array,
-    BoolWrap,
-    NumWrap,
-    StrWrap,
-    SymWrap,
-    BigIntWrap,
+    None = 0,
+    /// An `arguments` exotic object. One with an element that is a variable of its function (see
+    /// `Interp::mapped_arguments`) is not `ic_plain`.
+    Arguments = 1,
     /// An error object. Its slot carries the raw call-stack trace captured at construction
     /// (`undefined` when none), which the `stack` getter formats on first read (see
     /// `interpreter::stack_trace`). name/message live as ordinary properties, and the tag lets
     /// `Error.prototype.toString` / the test262 runner recognise an error cheaply.
-    Error,
-    /// An `arguments` exotic object (mapped index/parameter aliasing lives in
-    /// `Interp::mapped_arguments`).
-    Arguments,
+    Error = 2,
+    Date = 3,
+    BoolWrap = 4,
+    NumWrap = 5,
+    SymWrap = 6,
+    BigIntWrap = 7,
+    /// A String object. Its characters and its `length` are properties like others.
+    StrWrap = 8,
+    Array = 16,
     /// A lazy `String.prototype.split` result (see [`crate::split_view`]): an Array from the
     /// outside whose elements are sliced out of the source string on read. Its state lives in
     /// `call` ([`Callable::SplitView`]); its props hold only `length`. `ic_plain` is false and
     /// every `Exotic::Array` fast path misses it; any mutation or direct-props consumer first
     /// materializes it in place into an ordinary `Exotic::Array`.
-    SplitView,
-    /// A Date object. Its [[DateValue]] is stored in the common hidden exotic payload slot.
-    Date,
+    SplitView = 32,
 }
+
+/// The kinds of objects whose tags ([`Exotic`]) differ from `base` in no bit but those of `free`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) struct Kinds {
+    pub(crate) base: u8,
+    pub(crate) free: u8,
+}
+
+impl Kinds {
+    /// The own properties of these are entries, each on its own.
+    pub(crate) const ORDINARY: Kinds = Kinds { base: 0, free: 15 };
+    /// Also arrays. Of those `length` and the elements go together.
+    pub(crate) const PLAIN: Kinds = Kinds { base: 0, free: 31 };
+    pub(crate) const ARRAY: Kinds = Kinds { base: Exotic::Array as u8, free: 0 };
+
+    #[inline(always)]
+    pub(crate) const fn has(self, kind: Exotic) -> bool {
+        kind as u8 & !self.free == self.base
+    }
+
+    /// Those in which a property `name` is an entry on its own.
+    #[inline]
+    pub(crate) fn with(name: &str) -> Kinds {
+        match name.as_bytes().first() {
+            Some(b) if !b.is_ascii_digit() && name != "length" => Kinds::PLAIN,
+            _ => Kinds::ORDINARY,
+        }
+    }
+}
+
+const _: () = {
+    use Exotic::*;
+    let ordinary = [None, Arguments, Error, Date, BoolWrap, NumWrap, SymWrap, BigIntWrap, StrWrap];
+    let mut k = 0;
+    while k < ordinary.len() {
+        assert!(Kinds::ORDINARY.has(ordinary[k]) && Kinds::PLAIN.has(ordinary[k]) && !Kinds::ARRAY.has(ordinary[k]));
+        k += 1;
+    }
+    assert!(!Kinds::ORDINARY.has(Array) && Kinds::PLAIN.has(Array) && Kinds::ARRAY.has(Array));
+    assert!(!Kinds::PLAIN.has(SplitView) && !Kinds::ARRAY.has(SplitView));
+};
 
 impl Exotic {
     /// The spec's IsArray for a non-proxy object: an Array exotic object, including a lazy split
@@ -764,9 +830,6 @@ impl Exotic {
         matches!(self, Exotic::Array | Exotic::SplitView)
     }
 }
-
-/// The hidden own entry holding an exotic object's internal-slot value (see [`Exotic`]).
-pub(crate) const EXOTIC_SLOT: &str = "#\u{0}exotic";
 
 // `Object::drop_in_box` leaves the exotic tag (and the other plain fields) undropped.
 const _: () = assert!(!std::mem::needs_drop::<Exotic>());
@@ -990,6 +1053,12 @@ impl Object {
                     return false;
                 }
             }
+            Callable::Slot(word) => {
+                if !o.props.entries.take_inline_entries(&mut drop_word) {
+                    return false;
+                }
+                drop_word(std::ptr::read(word));
+            }
             Callable::User(user) if user.is_in_box() => {
                 #[cfg(feature = "compiler")]
                 if let Some(body) = &mut user.body {
@@ -1035,21 +1104,34 @@ impl Object {
         self.forget_facts();
     }
 
+    /// Whether nothing but its kind tells how the object behaves, and that is one of `kinds`.
+    #[inline(always)]
+    pub(crate) fn is_plain(&self, kinds: Kinds) -> bool {
+        self.ic_plain.get() && kinds.has(self.exotic)
+    }
+
     /// Give this object an exotic kind together with its internal-slot value.
     pub(crate) fn set_exotic(&mut self, exotic: Exotic, payload: Option<Value>) {
         self.exotic = exotic;
-        self.props.mark_odd();
+        if !Kinds::ORDINARY.has(exotic) {
+            self.props.mark_odd();
+        }
         if let Some(v) = payload {
-            self.props
-                .insert(EXOTIC_SLOT, Property::data(v, false, false, false));
+            debug_assert!(!self.call.is_fn());
+            if let (Value::Str(s), Exotic::StrWrap, false) = (&v, exotic, self.props.contains("length")) {
+                let length = Value::Num(crate::jstr::units(s).len() as f64);
+                self.props.insert("length", Property::data(length, false, false, false));
+            }
+            self.call = Callable::Slot(PackedValue::pack(v));
         }
     }
 
     /// The internal-slot value of a wrapper / error object (see [`Exotic`]).
+    #[inline(always)]
     pub(crate) fn exotic_payload(&self) -> Option<Value> {
-        match self.exotic {
-            Exotic::None | Exotic::Array | Exotic::Arguments | Exotic::SplitView => None,
-            _ => self.props.get(EXOTIC_SLOT).map(|p| p.value()),
+        match &self.call {
+            Callable::Slot(v) => Some(v.unpack()),
+            _ => None,
         }
     }
 
@@ -1067,10 +1149,7 @@ impl Object {
     /// Update [[DateValue]] without changing the object's brand or prototype.
     pub(crate) fn set_date_value(&mut self, milliseconds: f64) {
         debug_assert_eq!(self.exotic, Exotic::Date);
-        self.props.insert(
-            EXOTIC_SLOT,
-            Property::data(Value::Num(milliseconds), false, false, false),
-        );
+        self.call = Callable::Slot(PackedValue::pack(Value::Num(milliseconds)));
     }
 
     /// [[StringData]] of a String wrapper.
@@ -1642,7 +1721,7 @@ impl Object {
 
     #[inline(always)]
     fn alloc_in(proto: Option<Gc>, mut props: Props, exotic: Exotic, class: heap::SlotClass) -> Gc {
-        if exotic != Exotic::None {
+        if !Kinds::ORDINARY.has(exotic) {
             props.mark_odd();
         }
         with_gc_state(|state| {
