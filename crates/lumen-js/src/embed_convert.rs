@@ -3868,10 +3868,12 @@ pub(crate) fn count_host_identity_owner_pins(
     }
 }
 
-pub(crate) fn sweep_host_identity_owner_pin(i: &mut Interp, pointer: usize) {
-    if let Some(entry) = i.host_state.get_mut::<HostObjects>()
-        .and_then(|objects| objects.map.get_mut(&pointer))
-    {
+pub(crate) fn sweep_host_identity_owner_pins(i: &mut Interp, garbage: &[Gc]) {
+    let Some(objects) = i.host_state.get_mut::<HostObjects>().filter(|objects| !objects.map.is_empty()) else {
+        return;
+    };
+    for object in garbage {
+        let Some(entry) = objects.map.get_mut(&(Gc::as_ptr(object) as usize)) else { continue };
         if entry.identity_owner().is_some()
             && (!entry.callbacks_retained || entry.native_values().is_some())
         {

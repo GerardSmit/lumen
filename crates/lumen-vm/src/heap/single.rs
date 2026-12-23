@@ -72,9 +72,9 @@ pub(super) unsafe fn drop_slow<T: GcPayload>(p: NonNull<GcBox<T>>) {
         queue.push(p);
         return;
     }
-    drop_box(p);
+    drop_box(p, drop);
     while let Some(next) = queue.pop() {
-        drop_box(next);
+        drop_box(next, drop);
     }
     queue.active.set(false);
 }

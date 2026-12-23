@@ -637,20 +637,22 @@ impl Interp {
     /// Drop the cached intrinsics and classes that are garbage.
     fn sweep_caches(&mut self, garbage: &[Gc]) {
         #[cfg(feature = "embed")]
-        crate::embed_convert::sweep_host_class_cache(self, garbage);
+        {
+            crate::embed_convert::sweep_host_class_cache(self, garbage);
+            crate::embed_convert::sweep_host_identity_owner_pins(self, garbage);
+            if let Some(registry) = self.host_state.get_mut::<crate::embed_realms::WindowProxyRegistry>() {
+                garbage.iter().for_each(|o| registry.sweep(Gc::as_ptr(o) as usize));
+            }
+        }
         self.lang.sweep_intrinsics(garbage);
         self.ta_cache_clear();
     }
 
-    /// Take an object that is garbage out of every table.
+    /// Take an object that is garbage out of every table, but for those of [`Interp::sweep_caches`].
+    #[inline]
     fn evict_garbage(&mut self, o: &Gc) {
-        let ptr = Gc::as_ptr(o) as usize;
-        #[cfg(feature = "embed")]
-        crate::embed_convert::sweep_host_identity_owner_pin(self, ptr);
-        self.forget_object(ptr);
-        #[cfg(feature = "embed")]
-        if let Some(registry) = self.host_state.get_mut::<crate::embed_realms::WindowProxyRegistry>() {
-            registry.sweep(ptr);
+        if o.gc_side() {
+            self.forget_object(Gc::as_ptr(o) as usize);
         }
     }
 

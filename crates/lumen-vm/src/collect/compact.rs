@@ -17,7 +17,7 @@
 //! and releasing the candidates. A budget limits speculative work, not time.
 
 use super::{reset_boxes, view, Counter, Scratch, Stats};
-use crate::heap::{Cursor, Gc, GcBox, GcPayload, Heap, Visitor, MAX_GC_INDEX};
+use crate::heap::{Cursor, Gc, GcBox, GcPayload, Heap, Scope, Visitor, MAX_GC_INDEX};
 use alloc::vec::Vec;
 
 #[cfg(test)]
@@ -258,7 +258,7 @@ impl Probe {
                         if from == 0 {
                             self.bound = obj.trace_bound();
                         }
-                        T::trace(&obj, from, TRACE_BATCH, &mut Counter::new(false))
+                        T::trace(&obj, from, TRACE_BATCH, &mut Counter::new(Scope::All))
                     }
                     Phase::Roots => {
                         if node.strong() > node.gc_refs() && !node.gc_marked() {
@@ -347,9 +347,10 @@ impl<T: Counted> Visitor<T> for Edges {
 
     fn guarded(&mut self, target: &GcBox<T>, guard: &GcBox<T>) {
         self.weak = true;
-        if super::live_in_trial(guard, self.verifying) {
+        let scope = if self.verifying { Scope::Set } else { Scope::All };
+        if super::live_in_trial(guard, scope) {
             self.strong(target);
-        } else if self.verifying && !super::live_in_trial(target, true) {
+        } else if self.verifying && !super::live_in_trial(target, scope) {
             self.pending = true;
         }
     }
@@ -363,7 +364,7 @@ fn verify<T: Counted>(nodes: &[Gc<T>], skipped: usize) -> Stats {
     for node in nodes {
         node.gc_enter_set();
     }
-    let mut counter = Counter::new(true);
+    let mut counter = Counter::new(Scope::Set);
     for node in nodes {
         T::prepare(node);
         T::trace(&node.borrow(), 0, usize::MAX, &mut counter);

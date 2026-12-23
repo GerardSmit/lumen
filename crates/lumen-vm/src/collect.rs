@@ -29,7 +29,7 @@
 //! garbage itself is held across the sweep, so its destructors cannot free a node whose
 //! side-table entries are still to be evicted.
 
-use crate::heap::{Gc, GcBox, GcPayload, Heap, Visitor};
+use crate::heap::{Gc, GcBox, GcPayload, Heap, Scope, Visitor};
 
 pub mod compact;
 #[cfg(feature = "hosted")]
@@ -228,10 +228,10 @@ pub struct NoHost;
 
 impl<T: GcPayload> CollectHost<T> for NoHost {}
 
-/// The count phase's visitor: every counted edge adds an internal reference to its target (in
-/// a set collection, only to targets in the set).
+/// The count phase's visitor: every counted edge adds an internal reference to its target, if the
+/// collection is over that one.
 pub struct Counter<T> {
-    scoped: bool,
+    scope: Scope,
     /// Join the targets with this candidate instead of counting.
     #[cfg(feature = "hosted")]
     join: Option<(Join, usize)>,
@@ -295,9 +295,9 @@ impl Join {
 }
 
 impl<T: GcPayload> Counter<T> {
-    fn new(scoped: bool) -> Counter<T> {
+    fn new(scope: Scope) -> Counter<T> {
         Counter {
-            scoped,
+            scope,
             #[cfg(feature = "hosted")]
             join: None,
             _p: PhantomData,
@@ -307,7 +307,7 @@ impl<T: GcPayload> Counter<T> {
     /// Join what candidate `k` refers to with it, in `groups`. The boxes hold their own number.
     #[cfg(feature = "hosted")]
     fn joining(groups: Join, k: usize) -> Counter<T> {
-        Counter { scoped: false, join: Some((groups, k)), _p: PhantomData }
+        Counter { scope: Scope::All, join: Some((groups, k)), _p: PhantomData }
     }
 
     #[cfg(feature = "hosted")]
@@ -326,7 +326,7 @@ impl<T: GcPayload> Counter<T> {
             }
             return;
         }
-        if !self.scoped || target.gc_in_set() {
+        if target.gc_within(self.scope) {
             target.gc_add_ref();
         }
     }
@@ -355,10 +355,10 @@ impl<T: GcPayload> Visitor<T> for Counter<T> {
     }
 }
 
-/// A scoped trial cannot reclaim a guard outside its candidate set.
+/// A trial cannot reclaim a guard outside its scope.
 #[inline]
-fn live_in_trial<T: GcPayload>(node: &GcBox<T>, scoped: bool) -> bool {
-    node.gc_marked() || (scoped && !node.gc_in_set())
+fn live_in_trial<T: GcPayload>(node: &GcBox<T>, scope: Scope) -> bool {
+    !node.gc_within(scope) || node.gc_marked()
 }
 
 /// The mark phase's visitor and work list.
@@ -378,16 +378,17 @@ pub struct Marker<T: GcPayload> {
     holder_noted: bool,
     marked: usize,
     parents: Option<FastMap<usize, usize>>,
-    /// A set collection: boxes outside the set count as reachable and are never traced.
-    scoped: bool,
-    /// The marks are those of an estimate (see [`Marker::is_estimate`]).
+    /// Boxes outside it count as reachable and are never traced.
+    scope: Scope,
+    /// The marks are those of an estimate (see [`Marker::is_estimate`]). The program runs while it is
+    /// under way, so it holds the boxes in its lists.
     estimate: bool,
 }
 
 impl<T: GcPayload> Marker<T> {
-    fn new(record_parents: bool, scoped: bool) -> Marker<T> {
+    fn new(record_parents: bool, scope: Scope) -> Marker<T> {
         Marker {
-            scoped,
+            scope,
             estimate: false,
             objects: Vec::new(),
             // Parent diagnostics rely on the whole newly queued range.
@@ -407,10 +408,9 @@ impl<T: GcPayload> Marker<T> {
         }
     }
 
-    /// The marker of one slice of an estimate.
     #[cfg(feature = "hosted")]
     fn estimate() -> Marker<T> {
-        Marker { estimate: true, queue_limit: usize::MAX, ..Marker::new(false, false) }
+        Marker { estimate: true, queue_limit: usize::MAX, ..Marker::new(false, Scope::Old) }
     }
 
     /// Whether the marks only tell what to look at more closely. A box with weak edges of the
@@ -420,25 +420,23 @@ impl<T: GcPayload> Marker<T> {
         self.estimate
     }
 
-    /// Trace the marked `node` from `from` on.
+    /// Let go of the boxes that an estimate holds.
     #[cfg(feature = "hosted")]
-    fn resume(&mut self, node: &Gc<T>, from: usize) {
-        if from == 0 {
-            self.objects.push(Gc::as_ptr(node));
-        } else {
-            self.wide.push((Gc::as_ptr(node), from, false));
+    fn release(self) {
+        debug_assert!(self.estimate);
+        let wide = self.wide.into_iter().map(|w| w.0);
+        for p in self.objects.into_iter().chain(wide).chain(self.weak_holders) {
+            // SAFETY: it was held when it was put there.
+            drop(unsafe { Gc::from_raw(p) });
         }
     }
 
-    /// What is left to trace, and from where.
+    /// The boxes of an estimate that have weak edges.
     #[cfg(feature = "hosted")]
-    fn pause(&mut self) -> impl Iterator<Item = (*const GcBox<T>, usize)> + '_ {
-        self.objects.drain(..).map(|p| (p, 0)).chain(self.wide.drain(..).map(|(p, from, _)| (p, from)))
-    }
-
-    #[cfg(feature = "hosted")]
-    fn take_weak_holders(&mut self) -> Vec<*const GcBox<T>> {
-        core::mem::take(&mut self.weak_holders)
+    fn take_weak_holders(&mut self) -> impl Iterator<Item = Gc<T>> + '_ {
+        debug_assert!(self.estimate);
+        // SAFETY: as in `release`.
+        self.weak_holders.drain(..).map(|p| unsafe { Gc::from_raw(p) })
     }
 
     /// The box being traced has weak edges that its payload does not report.
@@ -449,7 +447,7 @@ impl<T: GcPayload> Marker<T> {
     /// Mark `target` reachable (queued for tracing if it was not).
     #[inline]
     pub fn mark(&mut self, target: &GcBox<T>) {
-        if self.scoped && !target.gc_in_set() {
+        if !target.gc_within(self.scope) {
             return;
         }
         if !target.gc_marked() {
@@ -459,15 +457,18 @@ impl<T: GcPayload> Marker<T> {
                 self.deferred += 1;
             } else {
                 target.gc_set_mark();
+                if self.estimate {
+                    target.hold();
+                }
                 self.objects.push(target);
             }
         }
     }
 
-    /// Whether `b` is known reachable (in a set collection: marked, or outside the set).
+    /// Whether `b` is known reachable: marked, or none of those that the collection is over.
     #[inline]
     pub fn is_marked(&self, b: &GcBox<T>) -> bool {
-        live_in_trial(b, self.scoped)
+        live_in_trial(b, self.scope)
     }
 
     /// Boxes marked so far.
@@ -510,6 +511,10 @@ impl<T: GcPayload> Marker<T> {
     fn note_holder(&mut self) {
         if !self.holder_noted && !self.holder.is_null() {
             self.holder_noted = true;
+            if self.estimate {
+                // SAFETY: the box being traced.
+                unsafe { (*self.holder).hold() };
+            }
             self.weak_holders.push(self.holder);
         }
     }
@@ -546,7 +551,7 @@ impl<T: GcPayload> Visitor<T> for Marker<T> {
         self.note_holder();
         if self.is_marked(guard) {
             self.mark(target);
-        } else if !self.is_marked(target) {
+        } else if !self.estimate && !self.is_marked(target) {
             self.pending.push((guard, target));
         }
     }
@@ -559,14 +564,14 @@ impl<T: GcPayload> Visitor<T> for Marker<T> {
 /// The resurrection recheck's counter: only references into the garbage (unmarked boxes, of the
 /// set in a set collection).
 struct GarbageCounter<T> {
-    scoped: bool,
+    scope: Scope,
     _p: PhantomData<T>,
 }
 
 impl<T: GcPayload> GarbageCounter<T> {
     #[inline]
     fn edge(&mut self, target: &GcBox<T>) {
-        if !target.gc_marked() && (!self.scoped || target.gc_in_set()) {
+        if !live_in_trial(target, self.scope) {
             target.gc_add_ref();
         }
     }
@@ -616,6 +621,10 @@ fn trace_step<T: GcPayload, H: CollectHost<T>>(
     }
     m.holder = core::ptr::null();
     m.note_parents_since(queued, p as usize);
+    if m.estimate && next.is_none() {
+        // SAFETY: `mark` held it.
+        drop(unsafe { Gc::from_raw(p) });
+    }
 }
 
 fn drain<T: GcPayload, H: CollectHost<T>>(host: &mut H, m: &mut Marker<T>) {
@@ -644,7 +653,7 @@ fn drain_some<T: GcPayload, H: CollectHost<T>>(host: &mut H, m: &mut Marker<T>, 
 /// New overflow behind the cursor is picked up by the next pass.
 fn trace_deferred<T: GcPayload, H: CollectHost<T>>(
     heap: &Heap<T>,
-    set: Option<&[Gc<T>]>,
+    set: Option<impl Iterator<Item = *const GcBox<T>>>,
     host: &mut H,
     m: &mut Marker<T>,
 ) {
@@ -660,7 +669,8 @@ fn trace_deferred<T: GcPayload, H: CollectHost<T>>(
         }
     };
     match set {
-        Some(nodes) => nodes.iter().for_each(visit),
+        // SAFETY: nothing is released during marking.
+        Some(nodes) => nodes.for_each(|p| visit(&*unsafe { view(p) })),
         None => heap.for_each_live_gc(&mut visit),
     }
     assert!(found, "a deferred GC edge left the heap");
@@ -670,14 +680,14 @@ fn trace_deferred<T: GcPayload, H: CollectHost<T>>(
 /// the host's conditional edges, to a fixpoint.
 fn mark_all<T: GcPayload, H: CollectHost<T>>(
     heap: &Heap<T>,
-    set: Option<&[Gc<T>]>,
+    set: Option<impl Iterator<Item = *const GcBox<T>> + Clone>,
     host: &mut H,
     m: &mut Marker<T>,
 ) {
     loop {
         drain(host, m);
         if MARK_QUEUE != usize::MAX && m.deferred != 0 {
-            trace_deferred(heap, set, host, m);
+            trace_deferred(heap, set.clone(), host, m);
             continue;
         }
         if host.mark_step(m) {
@@ -700,7 +710,7 @@ pub fn collect<T: GcPayload, H: CollectHost<T>>(heap: &Heap<T>, host: &mut H) ->
     begin(heap, host);
 
     // Count references between heap nodes.
-    let mut counter = Counter::new(false);
+    let mut counter = Counter::new(Scope::All);
     heap.for_each_live_gc(|node| {
         T::trace(&node.borrow(), 0, usize::MAX, &mut counter);
         host.count_node(node, &mut counter);
@@ -708,7 +718,7 @@ pub fn collect<T: GcPayload, H: CollectHost<T>>(heap: &Heap<T>, host: &mut H) ->
     host.extra_edges(&mut counter);
 
     // Roots: nodes with a reference from outside the heap graph.
-    let mut m = Marker::new(host.record_parents(), false);
+    let mut m = Marker::new(host.record_parents(), Scope::All);
     heap.for_each_live(|b| {
         // SAFETY: a live box of this heap.
         let b = unsafe { &*b };
@@ -718,7 +728,7 @@ pub fn collect<T: GcPayload, H: CollectHost<T>>(heap: &Heap<T>, host: &mut H) ->
     });
     host.extra_roots(&mut m);
 
-    mark_all(heap, None, host, &mut m);
+    mark_all(heap, None::<core::iter::Empty<*const GcBox<T>>>, host, &mut m);
     host.weak_pass(&m);
     let marked = m.marked;
     let weak_holders = core::mem::take(&mut m.weak_holders);
@@ -735,7 +745,6 @@ pub fn collect<T: GcPayload, H: CollectHost<T>>(heap: &Heap<T>, host: &mut H) ->
         }
         if !keep_marks {
             node.gc_reset();
-            node.gc_set_old();
         }
     });
     let mut stats = Stats {
@@ -743,22 +752,11 @@ pub fn collect<T: GcPayload, H: CollectHost<T>>(heap: &Heap<T>, host: &mut H) ->
         ..Stats::default()
     };
     if keep_marks {
-        for &h in &weak_holders {
-            // SAFETY: a weak holder was marked, so it is alive (and held by its holders).
-            let holder = unsafe { view(h) };
-            T::sweep_weak_box(&holder, |target| !target.gc_marked());
-        }
-        drop(weak_holders);
-        if H::FINALIZES && !garbage.is_empty() && host.finalize(&garbage) {
-            stats.resurrected = recheck(&mut garbage, false).len();
-        }
-        heap.for_each_live(|b| unsafe {
-            (*b).gc_reset();
-            (*b).gc_set_old();
-        });
+        after_marks(weak_holders, Scope::All, &mut garbage, host, &mut stats);
+        heap.for_each_live(|b| unsafe { (*b).gc_reset() });
     }
     #[cfg(feature = "hosted")]
-    heap.slab.take_young(|_| ());
+    heap.slab.end_young();
     sweep(heap, host, garbage, &mut stats);
     heap.trim_after_collection();
     #[cfg(feature = "hosted")]
@@ -821,18 +819,45 @@ fn examine<T: GcPayload, H: CollectHost<T>>(
     for node in set.iter() {
         node.gc_enter_set();
     }
+    let (marked, weak_holders) = tell(heap, set.iter().map(Gc::as_ptr), Scope::Set, 1, host);
+    let (live, mut garbage) = split_by_mark(core::mem::take(set), marked);
+    *set = live;
+    let mut stats = Stats {
+        marked,
+        ..Stats::default()
+    };
+    set.extend(after_marks(weak_holders, Scope::Set, &mut garbage, host, &mut stats));
+    for node in set.iter().chain(garbage.iter()) {
+        node.gc_reset();
+    }
+    (stats, garbage)
+}
 
-    let mut counter = Counter::new(true);
-    for node in set.iter() {
+/// Mark what is reachable from outside among the boxes of `scope`. `set` goes through these, whose
+/// scratch is reset; the caller has `held` references of its own to each. Returns how many are marked,
+/// and those of them with weak edges.
+///
+/// Nothing is released here: a box stays what it is told to be until the caller does something else.
+fn tell<T: GcPayload, H: CollectHost<T>>(
+    heap: &Heap<T>,
+    set: impl Iterator<Item = *const GcBox<T>> + Clone,
+    scope: Scope,
+    held: u32,
+    host: &mut H,
+) -> (usize, Vec<*const GcBox<T>>) {
+    let mut counter = Counter::new(scope);
+    for p in set.clone() {
+        // SAFETY: here and below, a live box.
+        let node = unsafe { view(p) };
         T::trace(&node.borrow(), 0, usize::MAX, &mut counter);
-        host.count_node(node, &mut counter);
+        host.count_node(&node, &mut counter);
     }
     host.extra_edges(&mut counter);
 
-    // Roots: the set holds each member once more, which is not an outside reference.
-    let mut m = Marker::new(host.record_parents(), true);
-    for node in set.iter() {
-        if node.strong() - 1 > node.gc_refs() {
+    let mut m = Marker::new(host.record_parents(), scope);
+    for p in set.clone() {
+        let node = unsafe { &*p };
+        if node.strong() - held > node.gc_refs() {
             m.mark(node);
         }
     }
@@ -840,48 +865,45 @@ fn examine<T: GcPayload, H: CollectHost<T>>(
 
     mark_all(heap, Some(set), host, &mut m);
     host.weak_pass(&m);
-    let marked = m.marked;
-    let weak_holders = core::mem::take(&mut m.weak_holders);
-    drop(m);
-
-    let (live, mut garbage) = split_by_mark(core::mem::take(set), marked);
-    *set = live;
-    let mut stats = Stats {
-        marked,
-        ..Stats::default()
-    };
-    for &h in &weak_holders {
-        // SAFETY: a weak holder was marked, so it is a held member of the set.
-        let holder = unsafe { view(h) };
-        T::sweep_weak_box(&holder, |t| t.gc_in_set() && !t.gc_marked());
-    }
-    drop(weak_holders);
-    if H::FINALIZES && !garbage.is_empty() && host.finalize(&garbage) {
-        let back = recheck(&mut garbage, true);
-        stats.resurrected = back.len();
-        set.extend(back);
-    }
-    for node in set.iter().chain(garbage.iter()) {
-        node.gc_reset();
-    }
-    (stats, garbage)
+    (m.marked, core::mem::take(&mut m.weak_holders))
 }
 
-/// The end of a collection whose garbage is emptied later: to the language it is gone now, and it
-/// joins `waiting`. Nothing but the garbage itself refers to it any more.
+/// What needs the marks of a collection: weak edges to its garbage go, and finalizers run. Takes out of
+/// the garbage and returns what these made reachable again.
+fn after_marks<T: GcPayload, H: CollectHost<T>>(
+    weak_holders: Vec<*const GcBox<T>>,
+    scope: Scope,
+    garbage: &mut Vec<Gc<T>>,
+    host: &mut H,
+    stats: &mut Stats,
+) -> Vec<Gc<T>> {
+    for h in weak_holders {
+        // SAFETY: a weak holder was marked, so it is alive (and held by its holders).
+        let holder = unsafe { view(h) };
+        T::sweep_weak_box(&holder, |target| !live_in_trial(target, scope));
+    }
+    if !H::FINALIZES || garbage.is_empty() || !host.finalize(garbage) {
+        return Vec::new();
+    }
+    let back = recheck(garbage, scope != Scope::All);
+    stats.resurrected = back.len();
+    back
+}
+
+/// The end of a collection whose garbage is emptied later: to the language it is gone now. Nothing but
+/// the garbage itself refers to it any more.
 #[cfg(feature = "hosted")]
-fn condemn<T: GcPayload, H: CollectHost<T>>(host: &mut H, mut garbage: Vec<Gc<T>>, stats: &mut Stats, waiting: &mut Vec<Gc<T>>) {
+fn condemn<T: GcPayload, H: CollectHost<T>>(host: &mut H, garbage: &mut Vec<Gc<T>>, stats: &mut Stats) {
     let before = garbage.len();
-    host.retain(&mut garbage);
+    host.retain(garbage);
     stats.retained = before - garbage.len();
     stats.garbage = garbage.len();
-    host.evict_all(&garbage);
-    for node in &garbage {
+    host.evict_all(garbage);
+    for node in garbage.iter() {
         host.evict(node);
         node.gc_condemn();
     }
     host.after_clear();
-    waiting.append(&mut garbage);
     host.after_drop();
 }
 
@@ -913,14 +935,15 @@ fn recheck<T: GcPayload>(garbage: &mut Vec<Gc<T>>, scoped: bool) -> Vec<Gc<T>> {
             g.gc_reset();
         }
     }
+    let scope = if scoped { Scope::Set } else { Scope::All };
     let mut counter = GarbageCounter {
-        scoped,
+        scope,
         _p: PhantomData,
     };
     for g in garbage.iter() {
         T::trace(&g.borrow(), 0, usize::MAX, &mut counter);
     }
-    let mut m = Marker::new(false, scoped);
+    let mut m = Marker::new(false, scope);
     // A finalizer can allocate nodes outside the original candidate list.
     // The resurrection walk has no closed set to rescan for deferred marks.
     m.queue_limit = usize::MAX;

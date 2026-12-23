@@ -193,6 +193,7 @@ impl CollectHost<Object> for Part<'_> {
         }
     }
 
+    #[inline]
     fn evict(&mut self, o: &Gc) {
         self.interp.evict_garbage(o);
     }

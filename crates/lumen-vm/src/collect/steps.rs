@@ -3,25 +3,26 @@
 //! A whole [`collect`](super::collect) walks every box and then empties all the garbage, so it takes
 //! as long as the heap is large. Here the work follows what the program makes instead:
 //!
-//! - *Young* boxes are those made since the last look at them. One look is a set collection over them
-//!   alone: what refers to them from elsewhere counts as a holder from outside. The survivors are
-//!   *old* from then on (a bit that stays in the box).
-//! - A *round* looks for old garbage. It estimates in slices, while the program runs in between, what
-//!   is reachable: count the references, mark from the boxes that have more, gather the old boxes left
-//!   without a mark. The estimate is out of date as soon as the program runs, so it decides nothing.
-//!   The candidates are split into groups that do not refer to each other, and a set collection over
-//!   each group, against the graph as it is then, tells garbage from the rest. A wrong estimate costs
-//!   a candidate too many, or leaves garbage for the next round.
+//! - *Young* boxes are those made since the last look at them, as the heap notes for each. One look is a
+//!   set collection over them alone: what refers to them from elsewhere counts as a holder from outside.
+//!   The survivors are *old* from then on.
+//! - A *round* looks for old garbage, once the program holds more boxes than after the last one by some
+//!   part. It estimates in slices, while the program runs in between, what is reachable of the old boxes:
+//!   count the references, mark from the boxes that have more, gather those left without a mark. The
+//!   estimate is out of date as soon as the program runs, so it decides nothing. The candidates are split
+//!   into groups that do not refer to each other, and a set collection over each group, against the graph
+//!   as it is then, tells garbage from the rest. A wrong estimate costs a candidate too many, or leaves
+//!   garbage for the next round.
 //! - What either finds is *condemned*: evicted from the language's tables and dead to every weak
-//!   handle. Emptying it, which is most of the work, is done in slices as well.
+//!   handle. Young garbage is emptied at once, as the cache has it. Emptying the other, which is most of
+//!   the work, is done in slices as well.
 //!
 //! The slices grow with the boxes the program has gained since the last one ([`Heap::keep_up`]), so a
 //! program that makes no garbage pays nothing. One with time to spare gives it ([`Heap::collect_until`]).
 
-use super::{condemn, drain_some, examine, reset_boxes, view, CollectHost, Counter, Join, Marker, Scratch, Stats, MARK_STEP};
-use crate::heap::{Cursor, Gc, GcPayload, Heap, MAX_GC_INDEX};
+use super::{after_marks, condemn, drain_some, examine, reset_boxes, tell, view, CollectHost, Counter, Join, Marker, Scratch, Stats, MARK_STEP};
+use crate::heap::{Cursor, Gc, GcBox, GcPayload, Heap, Scope, MAX_GC_INDEX};
 use alloc::vec::Vec;
-use core::cell::Cell;
 use web_time::Instant;
 
 #[cfg(test)]
@@ -31,7 +32,7 @@ mod tests;
 const YOUNG: i64 = 4096;
 /// Boxes gained before the next safe point is asked for.
 const GRAIN: i64 = 1024;
-/// Survivors of the young looks before the first round, and the least before any other.
+/// The least growth before a round.
 const ROUND: usize = 8192;
 /// Candidates checked at once, unless a group is larger.
 const GROUP: usize = 4096;
@@ -69,24 +70,26 @@ pub(crate) struct Steps<T: GcPayload> {
     from: usize,
     /// The slab's count of trims when the round began: one moves the chunks under the cursor.
     trims: u32,
-    /// Marked boxes to trace, and from where. Counted, as the program may drop them meanwhile.
-    marked: Vec<(Gc<T>, usize)>,
-    /// Reachable boxes with weak edges: they join the candidates, for their edges to be swept.
-    weak: Vec<Gc<T>>,
+    /// The marks of the round. Reachable boxes with weak edges join the candidates in the end, for those
+    /// edges to be swept.
+    marker: Option<Marker<T>>,
     candidates: Vec<Option<Gc<T>>>,
     groups: Join,
     condemned: Vec<Gc<T>>,
+    /// The list of the last look at the young boxes, for its memory: it is empty.
+    young_list: Vec<*const GcBox<T>>,
     /// Live boxes when the last step ended.
     seen: i64,
     /// Boxes gained since the last look at the young ones.
     young: i64,
     /// Units of work the round owes for the boxes gained.
     owed: usize,
-    /// Boxes that became old since the last round began, and how many begin the next.
-    promoted: usize,
+    /// How many of the boxes that there were when the last round began it left alive, and how many more
+    /// boxes than those begin the next.
+    level: i64,
     round_at: usize,
-    /// Boxes that had become old when this round began, and the garbage it found.
-    looked_for: usize,
+    /// How many boxes there were when the round began, and the garbage it found.
+    began: i64,
     found: usize,
     /// Nanoseconds that a box is expected to take in the next look: from the last one.
     pace: u64,
@@ -100,17 +103,17 @@ impl<T: GcPayload> Steps<T> {
             at: Cursor::NONE,
             from: 0,
             trims: 0,
-            marked: Vec::new(),
-            weak: Vec::new(),
+            marker: None,
             candidates: Vec::new(),
             groups: Join::new(),
             condemned: Vec::new(),
+            young_list: Vec::new(),
             seen: 0,
             young: 0,
             owed: 0,
-            promoted: 0,
+            level: 0,
             round_at: ROUND,
-            looked_for: 0,
+            began: 0,
             found: 0,
             pace: 100,
         }
@@ -121,8 +124,6 @@ impl<T: GcPayload> Drop for Steps<T> {
     /// The heap goes, and its boxes with it: like any box still alive then, those held here are not
     /// torn down (their language may be gone already). [`Heap::settle`] is the orderly way.
     fn drop(&mut self) {
-        core::mem::take(&mut self.marked).into_iter().for_each(core::mem::forget);
-        core::mem::take(&mut self.weak).into_iter().for_each(core::mem::forget);
         core::mem::take(&mut self.candidates).into_iter().for_each(core::mem::forget);
         core::mem::take(&mut self.condemned).into_iter().for_each(core::mem::forget);
     }
@@ -147,8 +148,6 @@ impl Budget {
     }
 }
 
-/// The number of live boxes that makes something due.
-pub(crate) type Due = Cell<i64>;
 /// Nothing is ever due, but the heap notes its new boxes for [`Heap::collect_for`].
 const WATCHED: i64 = i64::MAX - 1;
 
@@ -159,13 +158,16 @@ impl<T: GcPayload> Heap<T> {
     ///
     /// [`request_safepoint`]: crate::exec::attention::request_safepoint
     pub fn poll_at(&self, live: i64) {
-        self.due.set(live);
+        self.due().set(live);
+        if let Ok(mut steps) = self.steps.try_borrow_mut() {
+            steps.level = live;
+        }
     }
 
     /// Whether as many boxes are alive as [`Heap::poll_at`] or the last step said.
     #[inline(always)]
     pub fn step_due(&self) -> bool {
-        self.live_objects() >= self.due.get()
+        self.live_objects() >= self.due().get()
     }
 
     /// Do as much as the boxes gained since the last step ask for. `host` reports, with a box, every
@@ -199,13 +201,10 @@ impl<T: GcPayload> Heap<T> {
     /// among those it has.
     pub fn collect_for<H: CollectHost<T>>(&self, host: &mut H, time: core::time::Duration) -> bool {
         let until = Instant::now() + time;
-        if self.due.get() == i64::MAX {
-            self.due.set(WATCHED);
-            // SAFETY: a live box.
-            self.for_each_live(|b| unsafe { (*b).gc_set_old() });
+        if self.due().get() == i64::MAX {
+            self.due().set(WATCHED);
             if let Ok(mut steps) = self.steps.try_borrow_mut() {
                 steps.seen = self.live_objects();
-                steps.promoted = steps.seen.max(0) as usize;
             }
         }
         self.collect_until(host, until).0
@@ -215,10 +214,11 @@ impl<T: GcPayload> Heap<T> {
     /// other collections and a change of owner need it.
     pub fn settle(&self) {
         let Ok(mut steps) = self.steps.try_borrow_mut() else { return };
-        steps.abandon();
-        let held = (core::mem::take(&mut steps.marked), core::mem::take(&mut steps.weak), core::mem::take(&mut steps.candidates));
+        steps.abandon(self);
+        let (marker, candidates) = (steps.marker.take(), core::mem::take(&mut steps.candidates));
         drop(steps);
-        drop(held);
+        marker.into_iter().for_each(Marker::release);
+        drop(candidates);
         let mut all = usize::MAX;
         self.empty(&mut all, None);
         self.rest();
@@ -233,7 +233,7 @@ impl<T: GcPayload> Heap<T> {
     pub(super) fn looked_at_all(&self) {
         if let Ok(mut steps) = self.steps.try_borrow_mut() {
             steps.young = 0;
-            steps.promoted = 0;
+            steps.level = self.live_objects();
         }
         self.rest();
     }
@@ -241,8 +241,8 @@ impl<T: GcPayload> Heap<T> {
     fn rest(&self) {
         let Ok(mut steps) = self.steps.try_borrow_mut() else { return };
         steps.seen = self.live_objects();
-        if self.due.get() < WATCHED {
-            self.due.set(steps.seen + GRAIN);
+        if self.due().get() < WATCHED {
+            self.due().set(steps.seen + GRAIN);
         }
     }
 
@@ -261,14 +261,19 @@ impl<T: GcPayload> Heap<T> {
                     steps.pace -= steps.pace / 4;
                     break false;
                 }
-                steps.look_at_young(self, host);
+                let begin = Instant::now();
+                let (looked_at, garbage) = steps.look_at_young(self, host);
+                drop(steps);
+                garbage.into_iter().for_each(|node| T::clear_box(&node));
+                steps = self.steps.borrow_mut();
+                steps.pace = (begin.elapsed().as_nanos() as u64 / looked_at.max(1) as u64).clamp(20, 2000);
                 if idle {
                     continue;
                 }
             }
             if steps.phase == Phase::Idle {
                 let least = if idle { (self.live_objects().max(0) as usize / 16).max(ROUND / 4) } else { steps.round_at };
-                if steps.promoted < least {
+                if steps.in_use(self).saturating_sub(steps.level) < least as i64 {
                     break true;
                 }
                 steps.begin(self);
@@ -305,38 +310,68 @@ impl<T: GcPayload> Heap<T> {
 }
 
 impl<T: GcPayload> Steps<T> {
-    /// A set collection over the boxes made since the last one.
-    fn look_at_young<H: CollectHost<T>>(&mut self, heap: &Heap<T>, host: &mut H) {
-        let begin = Instant::now();
+    /// A set collection over the boxes made since the last one. Returns how many these are and the garbage
+    /// among them, which is condemned.
+    ///
+    /// It goes over plain pointers: to hold each box for the time would take as long as to look at it.
+    fn look_at_young<H: CollectHost<T>>(&mut self, heap: &Heap<T>, host: &mut H) -> (usize, Vec<Gc<T>>) {
         let state = heap.scratch.replace(Scratch::Dirty);
         if matches!(state, Scratch::Dirty | Scratch::Probing(_)) {
             reset_boxes(heap);
-            self.abandon();
+            self.abandon(heap);
         }
-        let mut set = Vec::with_capacity(self.young.max(0) as usize);
-        heap.slab.take_young(|b| {
-            // SAFETY: a live box; the handle is counted.
-            let node = unsafe { view(b) };
-            if !node.gc_old() && !node.gc_condemned() {
-                set.push((*node).clone());
-            }
+        let mut young = core::mem::take(&mut self.young_list);
+        heap.slab.each_young(|b| {
+            // SAFETY: a live box.
+            unsafe { (*b).gc_reset() };
+            young.push(b.cast_const());
         });
-        let all = set.len();
-        let (mut stats, garbage) = examine(heap, &mut set, host);
-        for node in &set {
-            node.gc_set_old();
-            if self.phase == Phase::Mark && !node.gc_marked() {
-                node.gc_set_mark();
-                self.marked.push((node.clone(), 0));
+        let looked_at = young.len();
+        let (marked, weak_holders) = tell(heap, young.iter().copied(), Scope::Young, 0, host);
+
+        let marks_needed = H::FINALIZES || !weak_holders.is_empty();
+        let mut garbage = Vec::with_capacity(looked_at.saturating_sub(marked));
+        let mut held = Vec::new();
+        young.retain(|&p| {
+            // SAFETY: nothing is released before the end of the walk.
+            let node = unsafe { view(p) };
+            let live = node.gc_marked();
+            if !live {
+                garbage.push((*node).clone());
+            } else if H::FINALIZES {
+                held.push((*node).clone());
             }
+            if !marks_needed {
+                node.gc_reset();
+            }
+            live
+        });
+        let mut stats = Stats { marked, ..Stats::default() };
+        if marks_needed {
+            held.extend(after_marks(weak_holders, Scope::Young, &mut garbage, host, &mut stats));
+            young.extend(held.iter().map(Gc::as_ptr));
+            // SAFETY: finalizers alone could have released any of them, which are held then.
+            young.iter().for_each(|&p| unsafe { (*p).gc_reset() });
+            garbage.iter().for_each(|node| node.gc_reset());
         }
-        self.promoted += set.len();
-        drop(set);
-        condemn(host, garbage, &mut stats, &mut self.condemned);
+        heap.slab.end_young();
+        if let (Phase::Mark, Some(marker)) = (self.phase, &mut self.marker) {
+            // The round has counted no reference to them, and is over the boxes that held any.
+            young.iter().for_each(|&p| marker.mark(unsafe { &*p }));
+        }
+        young.clear();
+        self.young_list = young;
+        drop(held);
+        condemn(host, &mut garbage, &mut stats);
         host.after_sweep(&stats);
         heap.scratch.set(if matches!(state, Scratch::Stepping) { Scratch::Stepping } else { Scratch::Clean });
         self.young = 0;
-        self.pace = (begin.elapsed().as_nanos() as u64 / all.max(1) as u64).clamp(20, 2000);
+        (looked_at, garbage)
+    }
+
+    /// Live boxes, but for those that wait to be emptied.
+    fn in_use(&self, heap: &Heap<T>) -> i64 {
+        heap.live_objects() - self.condemned.len() as i64
     }
 
     fn begin(&mut self, heap: &Heap<T>) {
@@ -345,22 +380,24 @@ impl<T: GcPayload> Steps<T> {
         self.fresh = true;
         self.at = Cursor::NONE;
         self.from = 0;
-        self.looked_for = core::mem::take(&mut self.promoted);
+        self.began = self.in_use(heap);
         self.found = 0;
         self.owed = 0;
     }
 
     /// The marks of the round are void. (The boxes keep them until they are reset.)
-    fn abandon(&mut self) {
+    fn abandon(&mut self, heap: &Heap<T>) {
         self.phase = Phase::Idle;
-        self.promoted = self.promoted.max(self.round_at);
+        self.level = self.level.min(heap.live_objects() - self.round_at as i64);
         self.groups.clear();
     }
 
     fn end(&mut self, heap: &Heap<T>) -> Stats {
-        let live = heap.live_objects().max(0) as usize;
-        // Few candidates died: the heap grows with live data, so the next round can wait.
-        self.round_at = (if self.found < self.looked_for / 8 { live } else { live / 4 }).max(ROUND);
+        let live = self.in_use(heap).max(0) as usize;
+        // Little of what the heap had gained was garbage: it grows with live data, so the next round can wait.
+        let few = (self.found as i64) < (self.began - self.level) / 8;
+        self.round_at = (if few { live } else { live / 4 }).max(ROUND);
+        self.level = self.began - self.found as i64;
         self.phase = Phase::Idle;
         self.candidates = Vec::new();
         self.groups.clear();
@@ -398,9 +435,9 @@ impl<T: GcPayload> Steps<T> {
                     None
                 }),
                 Phase::Count => {
-                    let mut counter = Counter::new(false);
+                    let mut counter = Counter::new(Scope::Old);
                     self.walk(heap, work, |_, node, from| {
-                        if node.gc_condemned() {
+                        if !node.gc_within(Scope::Old) {
                             return None;
                         }
                         let next = T::trace(&node.borrow(), from, MARK_STEP, &mut counter);
@@ -412,7 +449,7 @@ impl<T: GcPayload> Steps<T> {
                 }
                 Phase::Mark => self.mark(heap, host, work),
                 Phase::Gather => self.walk(heap, work, |steps, node, _| {
-                    let candidate = node.gc_old() && !node.gc_marked() && !node.gc_condemned();
+                    let candidate = node.gc_within(Scope::Old) && !node.gc_marked();
                     node.gc_reset();
                     if candidate && steps.candidates.len() < MAX_GC_INDEX {
                         steps.candidates.push(Some(node.clone()));
@@ -430,12 +467,12 @@ impl<T: GcPayload> Steps<T> {
                 self.phase = match self.phase {
                     Phase::Reset => Phase::Count,
                     Phase::Count => {
-                        host.extra_edges(&mut Counter::new(false));
+                        host.extra_edges(&mut Counter::new(Scope::Old));
                         Phase::Mark
                     }
                     Phase::Mark => Phase::Gather,
                     Phase::Gather => {
-                        for node in core::mem::take(&mut self.weak) {
+                        for node in self.marker.iter_mut().flat_map(Marker::take_weak_holders) {
                             if node.gc_refs() == 0 && self.candidates.len() < MAX_GC_INDEX {
                                 node.gc_note_index(self.candidates.len() + 1);
                                 self.candidates.push(Some(node));
@@ -456,8 +493,7 @@ impl<T: GcPayload> Steps<T> {
     fn restart(&mut self) {
         self.at = Cursor::NONE;
         self.from = 0;
-        self.marked.clear();
-        self.weak.clear();
+        self.marker.take().into_iter().for_each(Marker::release);
         self.candidates.clear();
         self.groups.clear();
     }
@@ -482,16 +518,11 @@ impl<T: GcPayload> Steps<T> {
 
     /// Trace marked boxes, and find more of them: those with holders that no box accounts for.
     fn mark<H: CollectHost<T>>(&mut self, heap: &Heap<T>, host: &mut H, work: usize) -> usize {
-        let mut m = Marker::estimate();
-        // Until the end, for a box may be held here alone.
-        let held = core::mem::take(&mut self.marked);
-        for (node, from) in &held {
-            m.resume(node, *from);
-        }
+        let mut m = self.marker.take().unwrap_or_else(Marker::estimate);
         let mut spent = drain_some(host, &mut m, work);
         while spent < work && !m.has_work() {
             let walked = self.walk(heap, (work - spent).min(64), |_, node, _| {
-                if node.strong() > node.gc_refs() && !node.gc_condemned() {
+                if node.strong() > node.gc_refs() {
                     m.mark(node);
                 }
                 None
@@ -504,10 +535,7 @@ impl<T: GcPayload> Steps<T> {
         // The language's own nodes are few, and cannot wait where the program may drop them.
         while host.mark_step(&mut m) {}
         let ended = spent == 0 && !m.has_work();
-        // SAFETY: marked boxes are alive, as nothing was released since.
-        self.marked.extend(m.pause().map(|(p, from)| unsafe { ((*view(p)).clone(), from) }));
-        self.weak.extend(m.take_weak_holders().into_iter().map(|p| unsafe { (*view(p)).clone() }));
-        drop(held);
+        self.marker = Some(m);
         if ended { 0 } else { spent.max(1) }
     }
 
@@ -542,9 +570,10 @@ impl<T: GcPayload> Steps<T> {
         }
         // Held here alone: they die now.
         set.retain(|node| node.strong() > 1);
-        let (mut stats, garbage) = examine(heap, &mut set, host);
+        let (mut stats, mut garbage) = examine(heap, &mut set, host);
         self.found += garbage.len();
-        condemn(host, garbage, &mut stats, &mut self.condemned);
+        condemn(host, &mut garbage, &mut stats);
+        self.condemned.append(&mut garbage);
         host.after_sweep(&stats);
         count
     }

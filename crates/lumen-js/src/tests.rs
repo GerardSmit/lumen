@@ -13371,6 +13371,26 @@ fn collections_in_parts_lose_nothing_and_find_cycles_of_every_kind() {
 }
 
 #[test]
+fn collections_in_parts_find_what_compiled_code_made() {
+    let mut engine = Engine::new();
+    engine.set_jit_mode(crate::JitMode::Eager);
+    // An object that refers to itself is garbage that only a collection finds.
+    let src = r#"
+        function Ring(n) { this.n = n; this.self = this; }
+        globalThis.churn = n => { let last; for (let i = 0; i < n; i++) last = new Ring(i); return last.n; };
+    "#;
+    eval_in(&mut engine, src);
+    engine.collect_garbage();
+    let base = crate::value::live_objects();
+    let mut most = 0;
+    for _ in 0..30 {
+        assert_eq!(eval_in(&mut engine, "churn(20000)"), "19999");
+        most = most.max(crate::value::live_objects() - base);
+    }
+    assert!(most < 40_000, "{most} objects at once");
+}
+
+#[test]
 fn compiled_code_may_push_the_first_handlers_of_a_thread() {
     let src = r#"
         const kept = [{ value: 1, next: null }, undefined, { value: 2, next: 3 }];

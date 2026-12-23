@@ -809,15 +809,23 @@ impl Object {
     /// and that has no call behavior — every literal, `new` instance, iterator result and small
     /// array: drops exactly the fields that own something (entries, element sidecar, shape,
     /// prototype) without the generic drop glue's per-field calls and `Callable` dispatch.
+    /// The objects among its entries go to `later`.
     /// Returns `false`, touching nothing, for any other object (the caller then runs the
     /// ordinary drop). Every other `Object` / `Props` field is plain data.
     ///
     /// # Safety
     /// `this` is a dying object's cell contents (strong count zero), dropped exactly once.
     #[inline(always)]
-    pub(crate) unsafe fn drop_in_box(this: *mut Object) -> bool {
+    pub(crate) unsafe fn drop_in_box(this: *mut Object, mut later: impl FnMut(Gc)) -> bool {
         let o = &mut *this;
-        if !matches!(o.call, Callable::None) || !o.props.entries.drop_inline_entries() {
+        let drop_word = |w: PackedValue| match w.handle::<Gc>(PACK_OBJ) {
+            Some(held) => {
+                std::mem::forget(w);
+                later(std::mem::ManuallyDrop::into_inner(held));
+            }
+            None => drop(w),
+        };
+        if !matches!(o.call, Callable::None) || !o.props.entries.take_inline_entries(drop_word) {
             return false;
         }
         if o.props.elems.is_present() {

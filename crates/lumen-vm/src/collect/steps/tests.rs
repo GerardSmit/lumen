@@ -2,7 +2,7 @@ use super::*;
 use crate::collect::{collect, NoHost};
 use crate::heap::{GcBox, GcScratch, Visitor, WeakGc};
 use alloc::rc::Rc;
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 
 /// A node that knows whether it was emptied, and counts how often nodes are looked at.
 struct Node {
@@ -240,14 +240,40 @@ fn a_program_that_changes_the_graph_between_the_slices_loses_nothing() {
 #[test]
 fn what_is_condemned_is_dead_to_weak_handles_before_it_is_emptied() {
     let w = World::new();
-    let ring = w.ring(YOUNG as usize + 100);
+    let ring = w.ring(5_000);
     let weak: Vec<WeakGc<Node>> = ring.iter().map(Gc::downgrade).collect();
-    drop(ring);
-    w.keep_up();
-    assert!(w.heap.condemned() > 0);
-    assert!(weak.iter().all(|w| w.upgrade().is_none() && w.strong_count() == 0));
     w.all();
-    assert_eq!((w.heap.condemned(), w.heap.live_objects()), (0, 0));
+    drop(ring);
+    // It is old, so it takes a round to find it. The other boxes are what makes one due.
+    let mut kept = Vec::new();
+    while w.heap.condemned() == 0 {
+        kept.push(w.ring(100));
+        w.keep_up();
+        assert!(kept.len() < 1_000);
+    }
+    assert!(w.emptied.borrow()[..5_000].contains(&false));
+    assert!(weak.iter().all(|w| w.upgrade().is_none() && w.strong_count() == 0));
+    w.heap.settle();
+    assert!(!w.emptied.borrow()[..5_000].contains(&false));
+    assert_eq!((w.heap.condemned(), w.heap.live_objects() as usize), (0, 100 * kept.len()));
+}
+
+#[test]
+fn a_heap_of_steady_size_has_no_rounds() {
+    let w = World::new();
+    let mut kept: std::collections::VecDeque<_> = (0..400).map(|_| w.node()).collect();
+    let mut rounds = 0;
+    for _ in 0..200 {
+        // Many outlive a look, but what drops them empties them too.
+        for _ in 0..5_000 {
+            kept.push_back(w.node());
+            if w.heap.step_due() {
+                rounds += w.heap.keep_up(&mut NoHost).is_some() as usize;
+            }
+        }
+        kept.drain(..5_000);
+    }
+    assert!(rounds <= 1, "{rounds} rounds");
 }
 
 #[test]

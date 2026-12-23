@@ -31,9 +31,11 @@ unsafe impl GcPayload for Object {
         self.exotic = Exotic::None;
     }
 
+    const DIES_IN_ANY_ORDER: bool = true;
+
     #[inline(always)]
-    unsafe fn drop_in_box(this: *mut Self) -> bool {
-        Object::drop_in_box(this)
+    unsafe fn drop_in_box(this: *mut Self, later: impl FnMut(Gc)) -> bool {
+        Object::drop_in_box(this, later)
     }
 
     unsafe fn last_but_one(this: *mut GcBox) {

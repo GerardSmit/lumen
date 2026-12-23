@@ -453,12 +453,17 @@ impl<E: Entry> EntryVec<E> {
     /// Drop what the cells hold. The vector is empty then.
     #[inline(always)]
     unsafe fn drop_entries(&mut self) {
+        self.take_entries(drop);
+    }
+
+    #[inline(always)]
+    unsafe fn take_entries(&mut self, mut take: impl FnMut(E::Word)) {
         let len = self.len as usize;
         let runs = self.runs();
         self.len = 0;
         for (run, n) in runs {
             for i in 0..n {
-                std::ptr::drop_in_place(run.add(i));
+                take(std::ptr::read(run.add(i)));
             }
         }
         if self.is_noted() {
@@ -478,14 +483,14 @@ impl<E: Entry> EntryVec<E> {
         self.len == 0
     }
 
-    /// Drop the entries of a vector that has some in its box, for a dying object's fast teardown.
-    /// Returns `false`, doing nothing, for owned or shared storage.
+    /// Take the entries out of a vector that has some in its box, for a dying object's fast teardown: their
+    /// words go to `take`. Returns `false`, doing nothing, for owned or shared storage.
     #[inline(always)]
-    pub fn drop_inline_entries(&mut self) -> bool {
+    pub fn take_inline_entries(&mut self, take: impl FnMut(E::Word)) -> bool {
         if self.cap & (INLINE_FLAG | SPLIT_FLAG) == 0 {
             return false;
         }
-        unsafe { self.drop_entries() };
+        unsafe { self.take_entries(take) };
         if self.is_split() {
             self.resize_split(0);
         }
@@ -942,7 +947,7 @@ mod tests {
         b.entries.push_word(word.clone());
         assert!(!b.entries.is_inline_storage());
         assert_eq!(shown(&b.entries), [(1, 0), (1, 6), (1, 0)]);
-        assert!(!b.entries.drop_inline_entries());
+        assert!(!b.entries.take_inline_entries(drop));
         drop(b);
         assert_eq!(Rc::strong_count(&word), 1);
     }
