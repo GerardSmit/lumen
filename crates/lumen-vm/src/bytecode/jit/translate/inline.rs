@@ -194,6 +194,7 @@ enum Why {
     Calls(Box<str>, usize, Rc<Result<Ways, Why>>),
     Op(Op, usize),
     Ext(u8, usize),
+    Leaves(usize),
 }
 
 impl std::fmt::Display for Why {
@@ -211,6 +212,7 @@ impl std::fmt::Display for Why {
             }
             Why::Op(op, at) => write!(f, "has {op:?} at {at}"),
             Why::Ext(op, at) => write!(f, "has extension op {op} at {at}"),
+            Why::Leaves(at) => write!(f, "keeps leaving at {at}"),
         }
     }
 }
@@ -4567,6 +4569,9 @@ fn adds_no_numbers<L: Lang>(q: &Frozen<L>, at: usize, i: &crate::bytecode::Insn)
 fn op_refusal<L: Lang>(q: &Frozen<L>, at: usize, i: crate::bytecode::Insn, depth: usize, within: Within) -> Option<Why> {
     if within == Within::Steps && steps::fits_alone(q, at, &i) {
         return None;
+    }
+    if within != Within::Steps && q.worn(at) >= stretch::TRIES {
+        return Some(Why::Leaves(at));
     }
     let stretch = within != Within::Call;
     match i.op() {

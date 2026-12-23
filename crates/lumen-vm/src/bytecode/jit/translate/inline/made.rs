@@ -215,10 +215,10 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         if !s.writes.is_empty() {
             self.flush(body, s, at)?;
         }
+        let after = self.room_after(body, s, (at, next), &[obj, v], v, true)?;
         let bail = body.bail.get();
         let obj = self.value_addr(obj, es.tags, bail)?;
         let to = (plain.at)(&mut self.fb, obj, index, bail);
-        let after = self.after(body, s, next, v);
         self.replace(s, (to, plain.class), v, words, after, bail)?;
         if !after.borrows {
             s.forget_lent();
@@ -239,7 +239,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         }
         let number = if let Some(Iv::Num(n)) = s.now(v) { Some(n) } else { None };
         let obj = self.exists_now(body, s, at, obj, words)?;
-        let after = self.after(body, s, next, v);
+        let after = self.room_after(body, s, (at, next), &[obj, index, v], v, false)?;
         let new = self.stored(body, s, at, v, words, after)?;
         let bail = body.bail.get();
         let on = self.word_of(obj, words, bail)?;
@@ -293,6 +293,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         if !s.writes.is_empty() {
             self.flush(body, s, at)?;
         }
+        let after = self.room_after(body, s, (at, next), &[c, v], v, true)?;
         let bail = body.bail.get();
         let ptr = self.cell_handle(c, bail)?;
         let known = if let Iv::Word(w, _) = c { self.fb.func.const_bits(w) } else { None };
@@ -300,7 +301,6 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let past = self.i64c((cell.offset)().into());
         let to = self.fb.binary(BinaryOp::Iadd, ptr, past);
         let to = self.i64_to_ptr(to);
-        let after = self.after(body, s, next, v);
         self.replace(s, (to, cell.class), v, words, after, bail)?;
         if !after.borrows {
             s.forget_lent();
@@ -326,9 +326,9 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         if !s.writes.is_empty() {
             self.flush(body, s, at)?;
         }
+        let after = self.room_after(body, s, (at, next), &[v], v, false)?;
         let bail = body.bail.get();
         let place = emit(&mut self.fb, host, &mut self.pins, body.q.whole(), at, self.lang, bound, bail)?;
-        let after = self.after(body, s, next, v);
         match place {
             GlobalPlace::Word(to) => {
                 let slot = L::JIT_SLOT_FIELD?;
@@ -386,8 +386,9 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             return None;
         }
         let FieldAt { cells, key, k } = field;
-        let after = self.after(body, s, at + i.len as usize, v);
-        let replaces = if self.adds_field(cells) || !self.aot && self.stretch.wide() {
+        let adds = self.adds_field(cells) || !self.aot && self.stretch.wide();
+        let after = self.room_after(body, s, (at, at + i.len as usize), &[obj, v], v, !adds)?;
+        let replaces = if adds {
             self.add_field(body, s, at, field, obj, v, after)?
         } else {
             if !s.writes.is_empty() {
@@ -618,6 +619,27 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         self.fb.brif(shared, on, &[], bail, &[]);
         self.fb.switch_to_block(on);
         Some(())
+    }
+
+    /// [`Tr::after`] at `next`, for the instruction at `at` of `body` that reads `operands` and stores the one
+    /// of them that is `v`. Where the code has no room to keep the value that loses its place, all that is read
+    /// later has a reference of its own then, and what was kept before goes. `guards`: a guard that the value
+    /// does not go will do.
+    fn room_after(&mut self, body: &Body<'_, L>, s: &mut State, (at, next): (usize, usize), operands: &[Iv], v: Iv, guards: bool) -> Option<After> {
+        let after = self.after(body, s, next, v);
+        if !after.borrows || self.goes_late(s) || guards && !self.stretch.wider() {
+            return Some(after);
+        }
+        if !self.takes() {
+            return None;
+        }
+        let live = self.live_at(body, next);
+        self.ready_for_any(body, s, live, operands, true)?;
+        s.forget_lent();
+        self.point(body, s, at)?;
+        let bail = self.bail(body, s);
+        body.bail.set(bail);
+        Some(self.after(body, s, next, v))
     }
 
     /// What is read at `at` of `body` or later, there or in the functions it runs for, when `v` is stored.
