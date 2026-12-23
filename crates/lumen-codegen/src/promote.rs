@@ -18,6 +18,7 @@ use crate::cfg::{Cfg, Loop};
 use crate::ir::*;
 use crate::licm::existing_preheader;
 use crate::opt::memory::address;
+use crate::told;
 
 /// Stores added at a loop's exits, at most.
 const MAX_EXIT_STORES: usize = 4096;
@@ -218,25 +219,27 @@ fn plan(func: &Function, cfg: &Cfg, lp: &Loop) -> Vec<Word> {
         }
     }
     let anchor = anchor.unwrap_or(lp.header);
-    // No unchanging condition decides whether `b` runs.
-    let settled = |b: Block| {
-        let mut x = b;
-        while x != lp.header {
-            let Some(d) = cfg.idom[x.index()] else { return false };
-            if let Some(InstData::Brif { cond, .. }) = func.terminator(d).map(|t| func.inst(t)) {
-                if !defined[func.resolve(*cond).index()] {
-                    return false;
-                }
-            }
-            x = d;
-        }
-        true
-    };
+    let mut asked: Vec<(usize, Block)> = Vec::new();
     for (k, b, flags) in found {
         let w = &mut words[k];
         if !w.readable && w.stored && w.whole {
-            w.readable = flags.notrap || !calls && cfg.dominates(b, anchor) || flags.stable && settled(b);
+            w.readable = flags.notrap || !calls && cfg.dominates(b, anchor);
+            if flags.stable && !w.readable {
+                asked.push((k, b));
+            }
         }
+    }
+    asked.retain(|a| !words[a.0].readable);
+    if !asked.is_empty() {
+        let kept = |i: Inst| {
+            let class = func.mem_flags(i).class;
+            func.mem_flags(i).readonly || !taken.may_touch(class) && !words.iter().any(|w| w.stored && w.class == class)
+        };
+        let settled: Vec<usize> = told::in_loop(func, cfg, lp, &|v| !defined[v.index()], &kept, |ways| {
+            let runs = |&(k, b): &(usize, Block)| ways.always(b, words[k].base).then_some(k);
+            asked.iter().filter_map(runs).collect()
+        });
+        settled.into_iter().for_each(|k| words[k].readable = true);
     }
     words.retain(|w| w.stored && w.whole && w.readable && !taken.may_touch(w.class));
     if exits * words.len() > MAX_EXIT_STORES {

@@ -26,6 +26,7 @@ pub mod opt;
 mod promote;
 mod settle;
 mod sweep;
+mod told;
 #[cfg(any(test, feature = "random"))]
 pub mod random;
 pub mod reducible;

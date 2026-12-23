@@ -65,3 +65,47 @@ fn a_jump_out_of_a_loop_goes_on_with_the_loop_it_names() {
         "[[324.018],[385],[1034,2237.5,1064,977]]",
     );
 }
+
+#[test]
+fn a_load_stays_behind_what_a_loop_inside_found_out() {
+    check(
+        "function fill(p, ...rest) {
+             let i = 0;
+             while (i++ < 6) {
+                 let j = 0;
+                 while (true) {
+                     if (j++) break;
+                     p -= '12'.length;
+                     rest[i] = size = rest.length;
+                 }
+                 last = i;
+             }
+             return p + rest.length * 100 + size + last / 10;
+         }
+         size = 0; last = 0; wrong = 0;
+         for (i = 0; i < 3000; i++) if (fill(i) !== i - 12 + 700 + 6 + 0.6) wrong++;
+         wrong",
+        "0",
+    );
+}
+
+#[test]
+fn loops_of_a_function_made_where_it_is_called() {
+    check(
+        "function num(v) { return v === 'string' ? length : v ? 1 : 0; }
+         function twice(p, q, r, s) {
+             g = x => {
+                 for (var i = 1; i >= 0; i -= 1) {
+                     for (var j = 3; j >= 0; j -= 2) { var a = [num(q)]; p = s; }
+                     x *= -r | 0;
+                 }
+                 return x;
+             };
+             switch (0) { case 0: return g(); }
+         }
+         wrong = 0;
+         for (i = 0; i < 3000; i++) if (!Number.isNaN(twice())) wrong++;
+         wrong",
+        "0",
+    );
+}

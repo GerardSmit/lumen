@@ -2939,6 +2939,85 @@ fn version_runs_the_loads_of_an_invariant_branch_only_on_the_side_taken() {
     assert!(loads_in_nine_iterations(&f, right, 40) <= 2);
 }
 
+/// `for i in 0..n { k = [p+16]; g = [32+8]; [32+8] = 7; r = [p+24]; .. acc += 9 * [r+8] + i }`, where the
+/// load off `r` is only right when `k` is 3, or 4 too when `either`. What tells is out of sight: whether
+/// `k` was 3 is passed on when `g` allows it to be asked, and zero otherwise; or both ways meet.
+fn load_behind_a_condition_out_of_sight(either: bool) -> Function {
+    let mut f = Function::new("version_veiled", licm_sig());
+    let heap = MemFlags::new(AliasClass::HEAP);
+    let other = MemFlags::new(AliasClass::OTHER).notrap();
+    licm_loop(
+        &mut f,
+        |_, _| vec![],
+        |b, p, i, _| {
+            let (asked, met, inner, join) = (b.create_block(), b.create_block(), b.create_block(), b.create_block());
+            let v = b.append_block_param(join, Type::I64);
+            let k = b.load_with(MemKind::I64, p, 16, heap.notrap());
+            let three = b.iconst(Type::I64, 3);
+            let is = b.icmp(IntCC::Eq, k, three);
+            let five = b.iconst(Type::I64, 5);
+            if either {
+                b.brif(is, inner, &[], asked, &[]);
+                b.seal_block(asked);
+                b.switch_to_block(asked);
+                let four = b.iconst(Type::I64, 4);
+                let is = b.icmp(IntCC::Eq, k, four);
+                b.brif(is, inner, &[], met, &[]);
+                b.seal_block(met);
+                b.switch_to_block(met);
+                b.jump(join, &[five]);
+            } else {
+                let flag = b.append_block_param(met, Type::I32);
+                let q = b.iconst(Type::I64, 32);
+                let g = b.load_with(MemKind::I64, q, 8, other);
+                let seven = b.iconst(Type::I64, 7);
+                b.store_with(MemKind::I64, q, seven, 8, other);
+                let (last, no) = (b.iconst(Type::I64, 99), b.iconst(Type::I32, 0));
+                let ask = b.icmp(IntCC::Ne, g, last);
+                b.brif(ask, asked, &[], met, &[no]);
+                b.seal_block(asked);
+                b.switch_to_block(asked);
+                b.jump(met, &[is]);
+                b.seal_block(met);
+                b.switch_to_block(met);
+                b.brif(flag, inner, &[], join, &[five]);
+            }
+            b.seal_block(inner);
+            b.switch_to_block(inner);
+            let r = b.load_with(MemKind::I64, p, 24, heap.notrap());
+            let x = b.load_with(MemKind::I64, r, 8, heap.stable());
+            guard_word(b, x, 1, join);
+            let nine = b.iconst(Type::I64, 9);
+            let y = b.binary(BinaryOp::Imul, x, nine);
+            let s = b.binary(BinaryOp::Iadd, y, i);
+            b.jump(join, &[s]);
+            b.seal_block(join);
+            b.switch_to_block(join);
+            v
+        },
+    );
+    f
+}
+
+#[test]
+fn version_runs_a_stable_load_only_under_conditions_that_are_out_of_sight() {
+    let env = |k: u8, r: u8| {
+        move || {
+            let mut e = licm_env();
+            (e.mem[16], e.mem[24], e.mem[48]) = (k, r, 1);
+            (e.mem[25], e.mem[26]) = (0, if r == 0 { 0xff } else { 0 });
+            e
+        }
+    };
+    for either in [false, true] {
+        let f = load_behind_a_condition_out_of_sight(either);
+        assert!(loads_in_nine_iterations(&f, env(3, 40), 48) <= 2, "{either}");
+        // `[p+24]` is no address.
+        assert_eq!(loads_in_nine_iterations(&f, env(5, 0), 48), 0, "{either}");
+    }
+    assert!(loads_in_nine_iterations(&load_behind_a_condition_out_of_sight(true), env(4, 40), 48) <= 2);
+}
+
 /// `for i in 0..n { x = [p+24]; [p+16]:u8 = i; guard x == 0; acc += 9x + i }` over a class of
 /// its own.
 fn store_beside_a_load(cell: Option<u8>, shift: i64) -> Function {

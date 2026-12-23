@@ -56,8 +56,9 @@
 //! nothing on the way writes any. Nothing that may trap or not return precedes it in its block
 //! or on the way (the rule of `licm`).
 //!
-//! A `stable` load (see `MemFlags`) needs only the invariant conditions leading to it: it is
-//! hoisted from any block that no unfolded branch on an invariant condition decides. A block
+//! A `stable` load (see `MemFlags`) needs only the invariant conditions leading to it (see `told`):
+//! it is hoisted from any block that no unfolded branch on an invariant condition decides, and
+//! runs under those that do name what decides its block. A block
 //! such a branch does decide runs on every iteration or on none, so the dispatcher requires
 //! its folded conditions only when the branch goes its way. What a region's loads depend on besides
 //! are the conditions folded in it so far, and in those around it: they run under those.
@@ -77,6 +78,8 @@ use crate::cfg::{rare_in_loop, Cfg, Loop};
 use crate::ir::*;
 use crate::licm::may_not_continue;
 use crate::opt::memory::{base_offset, cell_address, disjoint};
+use crate::told::{Found, Told, Ways, When, MAX_WAYS};
+pub(crate) use crate::told::Way;
 use lumen_common::fasthash::FastMap;
 
 /// Loops above this many instructions outside rarely executed blocks are not copied.
@@ -92,14 +95,11 @@ const FAIL_STAY: i64 = 128;
 /// How many times as long as before it runs when that fails again.
 const LONGER: i64 = 4;
 
-/// Ways into a block whose parameters are looked at for a choice that does not change, at most.
-const MAX_WAYS: usize = 8;
+/// Blocks between a branch and where its ways meet again that are looked at, at most.
+const MAX_BETWEEN: usize = 32;
 
 /// Instructions a loop may have for each one that the fast copy does without.
 const SIZE_PER_GAIN: usize = 20;
-
-/// Blocks between a branch and where its ways meet again that are looked at, at most.
-const MAX_BETWEEN: usize = 32;
 
 /// Version at most this many loops per function.
 const MAX_LOOPS: usize = 16;
@@ -141,7 +141,7 @@ struct Plan {
     rep: FastMap<Value, Value>,
     /// By block: what the unfolded branches that the fast copy takes to reach it tell of invariant
     /// conditions. The dispatcher requires what `fold` or `guard` say of it only under them.
-    when: Vec<Way>,
+    when: Vec<When>,
     /// For an invariant block parameter that invariant branches choose the value of.
     pick: FastMap<Value, Vec<(Way, Value)>>,
     /// By block: whether what `fold` says of it only decides whether its region is entered.
@@ -471,37 +471,9 @@ fn regions(
     out
 }
 
-/// Conditions that decide branches, with the successor slot they choose: 0 when not zero, 1 when
-/// zero.
-pub(crate) type Way = Vec<(Value, usize)>;
-
 /// Whether some condition chooses differently in `a` and `b`.
 fn apart(a: &Way, b: &Way) -> bool {
     a.iter().any(|&(d, s)| b.iter().any(|&(e, t)| d == e && s != t))
-}
-
-/// Add to `way` what a branch on `cond` going to successor `slot` tells of the values that are
-/// `known`: the condition itself, or those of its parts that hold then.
-fn learn(func: &Function, known: &dyn Fn(Value) -> bool, cond: Value, slot: usize, way: &mut Way) {
-    let mut work = vec![(cond, slot)];
-    while let Some((v, slot)) = work.pop() {
-        let v = func.resolve(v);
-        if known(v) {
-            if !way.contains(&(v, slot)) {
-                way.push((v, slot));
-            }
-            continue;
-        }
-        let ValueDef::Result(i, _) = func.values[v.index()].def else { continue };
-        match *func.inst(i) {
-            InstData::Binary { op: BinaryOp::Band, args: [a, b] } if slot == 0 => work.extend([(b, 0), (a, 0)]),
-            InstData::Binary { op: BinaryOp::Bor, args: [a, b] } if slot == 1 => work.extend([(b, 1), (a, 1)]),
-            InstData::IntCmp { cc: cc @ (IntCC::Ne | IntCC::Eq), args: [a, z] } if crate::opt::const_of(func, func.resolve(z)) == Some(0) => {
-                work.push((a, if cc == IntCC::Ne { slot } else { 1 - slot }));
-            }
-            _ => {}
-        }
-    }
 }
 
 /// Version the innermost loops worth it; whether the function changed.
@@ -1094,8 +1066,10 @@ fn plan_with(
         let mut idom: Vec<usize> = Vec::new();
         let mut fpred: Vec<Vec<(usize, usize)>> = Vec::new();
         // A block on one side of an unfolded invariant branch runs only when the branch goes
-        // its way, on every iteration or on none.
-        let mut when: Vec<Way> = vec![Vec::new(); n];
+        // its way, on every iteration or on none. By position, and for each of several ways in.
+        let mut told: Vec<Told> = Vec::new();
+        let mut told_along: Vec<Vec<Told>> = Vec::new();
+        let found = Found::default();
         for &b in &lp.blocks {
             if !reach[b.index()] || cut[b.index()] {
                 continue;
@@ -1122,26 +1096,21 @@ fn plan_with(
                 }
             }
             idom.push(if d == usize::MAX { 0 } else { d });
+            fpred.push(ways);
             // The branches that lead to `b` through each of its ways, and which pairs of them are
             // apart, once that is asked.
-            let mut into: Vec<Way> = Vec::new();
+            let ways = &fpred[k][..];
             let mut pairs: Option<Vec<u32>> = None;
-            for &(p, s) in ways.iter().take(MAX_WAYS) {
-                let p = order[p];
-                let mut w = when[p.index()].clone();
-                let t = func.terminator(p).expect("a loop block ends in a branch");
-                if let (InstData::Brif { cond, .. }, None) = (func.inst(t), fold[p.index()]) {
-                    learn(func, &|v| is_inv(&inv, v), *cond, s, &mut w);
-                }
-                into.push(w);
-            }
-            if k != 0 {
-                when[b.index()] = match &into[..] {
-                    [one] => one.clone(),
-                    _ => when[order[idom[k]].index()].clone(),
-                };
-            }
             let params = &func.blocks[b.index()].params;
+            let (here, along) = Ways {
+                func, cfg, order: &order, pos: &pos, idom: &idom, into: &fpred, fold: &fold, rep: &rep, at: &told, along: &told_along,
+                steady: &|v| is_inv(&inv, v), kept: &|i| blocked[i.index()] || func.mem_flags(i).readonly || protected(i, &rep),
+                heads: &|b| inner_head[b.index()], found: &found,
+            }
+            .enter(k);
+            told.push(here);
+            told_along.push(along);
+            let into = &told_along[k];
             if b == h {
                 for (k, &p) in params.iter().enumerate() {
                     inv[p.index()] = inv_h[k];
@@ -1195,16 +1164,15 @@ fn plan_with(
                         continue;
                     }
                     let pairs = pairs.get_or_insert_with(|| {
-                        let with = |x: usize| (0..x).filter(|&y| apart(&into[x], &into[y])).fold(0, |all, y| all | 1 << y);
+                        let with = |x: usize| (0..x).filter(|&y| apart(&into[x].way, &into[y].way)).fold(0, |all, y| all | 1 << y);
                         (0..into.len()).map(with).collect()
                     });
                     if (0..from.len()).all(|x| (0..x).all(|y| from[x] == from[y] || pairs[x] >> y & 1 != 0)) {
                         inv[p.index()] = true;
-                        pick.insert(p, into.iter().cloned().zip(from).collect());
+                        pick.insert(p, into.iter().map(|t| t.way.clone()).zip(from).collect());
                     }
                 }
             }
-            fpred.push(ways);
             for &i in &func.blocks[b.index()].insts {
                 let data = func.inst(i);
                 if data.is_terminator() {
@@ -1386,6 +1354,14 @@ fn plan_with(
             let stores = func.blocks[b.index()].insts.iter().any(|&i| matches!(func.inst(i), InstData::Store { .. }));
             wrote.push(stores || fpred[k].iter().any(|&(p, _)| wrote[p]));
         }
+        let was_blocked = blocked.clone();
+        let seen = Ways {
+            func, cfg, order: &order, pos: &pos, idom: &idom, into: &fpred, fold: &fold, rep: &rep, at: &told, along: &told_along,
+            steady: &|v| is_inv(&inv, v), kept: &|i| was_blocked[i.index()] || func.mem_flags(i).readonly || protected(i, &rep),
+            heads: &|b| inner_head[b.index()], found: &found,
+        };
+        // Where loads need to know by which way it was come to.
+        let mut merges: Vec<usize> = Vec::new();
         // Off which addresses the branches so far that vary tested memory that changes.
         let mut tested: Vec<Value> = Vec::new();
         let mut looked = vec![false; nv];
@@ -1397,8 +1373,8 @@ fn plan_with(
                     clear = false;
                     continue;
                 }
-                if !(matches!(data, InstData::Load { .. })
-                    && !func.mem_flags(i).notrap
+                let InstData::Load { addr, .. } = *data else { continue };
+                if !(!func.mem_flags(i).notrap
                     && func.results(i).iter().any(|r| inv[r.index()])
                     && !blocked[i.index()])
                 {
@@ -1411,7 +1387,8 @@ fn plan_with(
                 let mut ok = clear
                     && (spine[k]
                         || func.mem_flags(i).stable
-                            && !reads_off(func, &rep, &pick, &in_loop_val, i, &tested));
+                            && !reads_off(func, &rep, &pick, &in_loop_val, i, &tested)
+                            && !seen.needs_more(k, addr, &mut merges));
                 if clear && !ok {
                     if peeled[k].is_none() {
                         let way = peel(func, &order, &fpred, &idom, &fold, &inv, &in_loop_val, &pos, h, k, &wrote, &peeled, &mut guard);
@@ -1459,6 +1436,10 @@ fn plan_with(
         for &b in &order {
             fast[b.index()] = true;
         }
+        let mut when: Vec<When> = vec![When::default(); n];
+        for (k, &b) in order.iter().enumerate() {
+            when[b.index()] = seen.when(k, &merges);
+        }
         let root = |v: Value, need: &mut Vec<bool>, work: &mut Vec<Value>| {
             let v = func.resolve(v);
             if in_loop_val(v) && inv[v.index()] && !need[v.index()] {
@@ -1471,9 +1452,7 @@ fn plan_with(
                 let data = func.inst(i);
                 if let (Some(_), InstData::Brif { cond, .. }) = (fold[b.index()], data) {
                     root(*cond, &mut need, &mut work);
-                    for &(v, _) in &when[b.index()] {
-                        root(v, &mut need, &mut work);
-                    }
+                    when[b.index()].each_value(&mut |v| root(v, &mut need, &mut work));
                     continue;
                 }
                 let hoisted = !data.is_terminator()
@@ -1512,6 +1491,9 @@ fn plan_with(
                         hoist[i.index()] = true;
                         if matches!(func.inst(i), InstData::Load { .. }) {
                             loads += 1;
+                            if !func.mem_flags(i).notrap {
+                                when[inst_block[i.index()].index()].each_value(&mut |v| root(v, &mut need, &mut work));
+                            }
                         } else {
                             pure += 1;
                         }
@@ -1629,13 +1611,29 @@ pub(crate) fn taken(func: &mut Function, b: Block, way: &Way, made: &mut Taken, 
     all.expect("a way has a condition")
 }
 
+/// Whether a block is come to under `when`, computed like [`taken`]; `None` when it always is.
+fn reached(func: &mut Function, b: Block, when: &When, made: &mut Taken, at: &dyn Fn(Value) -> Value) -> Option<Value> {
+    let mut all = (!when.all.is_empty()).then(|| taken(func, b, &when.all, made, at));
+    for ways in &when.merges {
+        let on: Option<Vec<Value>> = ways.iter().map(|way| reached(func, b, way, made, at)).collect();
+        let Some(one) = on.and_then(|on| on.into_iter().reduce(|x, y| put(func, b, InstData::Binary { op: BinaryOp::Bor, args: [x, y] }))) else {
+            continue;
+        };
+        all = Some(match all {
+            Some(all) => put(func, b, InstData::Binary { op: BinaryOp::Band, args: [all, one] }),
+            None => one,
+        });
+    }
+    all
+}
+
 /// Blocks of the dispatcher that run under the conditions of a region: each condition is a branch
 /// of its own, so that a loop around tells those that never change from the others. They end in a
 /// block that takes whether each condition held, and what the blocks computed: zero where they were
 /// not reached.
 struct Nest {
     /// The region's last block with a condition that holds here, and the invariant branches taken.
-    key: (Option<Block>, Way),
+    key: (Option<Block>, When),
     base: Block,
     /// Decides in `base` whether any of it runs, when something does.
     reached: Option<Value>,
@@ -1652,11 +1650,11 @@ struct Nest {
 
 impl Nest {
     fn open(
-        func: &mut Function, cur: &mut Block, key: (Option<Block>, Way), oks: &FastMap<Block, Value>, made: &mut Taken, at: impl Fn(Value) -> Value,
+        func: &mut Function, cur: &mut Block, key: (Option<Block>, When), oks: &FastMap<Block, Value>, made: &mut Taken, at: &dyn Fn(Value) -> Value,
     ) -> Nest {
         let base = *cur;
         let outside = key.0.map(|d| oks[&d]);
-        let on = (!key.1.is_empty()).then(|| taken(func, base, &key.1, made, at));
+        let on = reached(func, base, &key.1, made, at);
         let reached = match (outside, on) {
             (Some(ok), Some(on)) => Some(put(func, base, InstData::Binary { op: BinaryOp::Band, args: [ok, on] })),
             (ok, on) => ok.or(on),
@@ -1934,7 +1932,7 @@ fn apply(
         }
         let soft = kept.is_some() && plan.soft[b.index()];
         if (guarded || soft) && nest.is_none() {
-            let open = Nest::open(func, &mut cur, key, &oks, &mut made, |v| get(&pmap, &plan.rep, v));
+            let open = Nest::open(func, &mut cur, key, &oks, &mut made, &|v| get(&pmap, &plan.rep, v));
             chain.push(cur);
             nest = Some(open);
         }
@@ -1986,8 +1984,7 @@ fn apply(
                     push(func, InstData::IntCmp { cc, args: [v, z] })
                 };
                 let mut ok = is(func, c, slot);
-                if !when.is_empty() {
-                    let on = taken(func, cur, when, &mut made, |v| get(&pmap, &plan.rep, v));
+                if let Some(on) = reached(func, cur, when, &mut made, &|v| get(&pmap, &plan.rep, v)) {
                     let away = is(func, on, 1);
                     ok = push(func, InstData::Binary { op: BinaryOp::Bor, args: [ok, away] });
                 }
