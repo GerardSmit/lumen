@@ -1898,8 +1898,7 @@ fn droppable(fb: &mut FunctionBuilder, old: IrValue, miss: Block) {
 
 /// I32 1 when the NaN-boxed word `bits` counts a reference or stands for no value.
 fn needs_release(fb: &mut FunctionBuilder, bits: IrValue) -> IrValue {
-    let top = bin_imm(fb, BinaryOp::Ushr, Type::I64, bits, 48);
-    let empty = cmp_imm(fb, IntCC::Eq, Type::I64, top, TOP_EMPTY);
+    let empty = cmp_imm(fb, IntCC::Eq, Type::I64, bits, PACK_EMPTY as i64);
     let counted = cmp_imm(fb, IntCC::Uge, Type::I64, bits, PACK_BIGINT as i64);
     fb.binary(BinaryOp::Bor, empty, counted)
 }

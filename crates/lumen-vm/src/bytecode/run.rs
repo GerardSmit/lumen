@@ -162,10 +162,10 @@ unsafe fn enter_as<L: Lang>(
     }
     if L::SAFEPOINTS {
         th.entry_budget -= 1;
-        if th.entry_budget <= 0 || th.attention & attn::POLL != 0 {
+        if th.entry_budget <= 0 || th.attention & attn::ANY != 0 {
             entry_safepoint(lang, th, func + 1 + nargs)?;
         }
-    } else if th.attention & attn::POLL != 0 {
+    } else if th.attention & attn::ANY != 0 {
         entry_safepoint(lang, th, func + 1 + nargs)?;
     }
     let np = p.nparams as usize;
@@ -432,7 +432,7 @@ fn overflow<L: Lang>(lang: &mut L) -> L::Value {
 #[inline(never)]
 pub(super) fn safepoint<L: Lang>(lang: &mut L, th: &mut Thread<L>, pc: usize) -> Result<(), L::Value> {
     step::slow_entry(th, pc);
-    th.attention &= !attn::POLL;
+    th.attention &= !attn::ANY;
     lang.safepoint(th)
 }
 
@@ -442,7 +442,7 @@ pub(super) fn safepoint<L: Lang>(lang: &mut L, th: &mut Thread<L>, pc: usize) ->
 #[inline(never)]
 fn entry_safepoint<L: Lang>(lang: &mut L, th: &mut Thread<L>, args_end: usize) -> Result<(), L::Value> {
     th.entry_budget = crate::exec::tier::ENTRY_BUDGET;
-    th.attention &= !attn::POLL;
+    th.attention &= !attn::ANY;
     // A reentrant call from the poll must leave the entire incoming
     // window alone. A tail transfer already popped the old frame and
     // can pass more arguments than the remaining caller reserved.
@@ -1107,7 +1107,7 @@ fn dispatch_loop<L: Lang>(
                             load!();
                             continue;
                         }
-                        if L::SAFEPOINTS || th.attention & attn::POLL != 0 {
+                        if L::SAFEPOINTS || th.attention & attn::ANY != 0 {
                             // Already at the loop header, which may be pc 0: blame the header, not the
                             // instruction before the pc as `tri!` does.
                             if let Err(e) = safepoint(lang, th, pc!()) {
@@ -1129,7 +1129,7 @@ fn dispatch_loop<L: Lang>(
                             load!();
                             continue;
                         }
-                        if th.attention & attn::POLL != 0 {
+                        if th.attention & attn::ANY != 0 {
                             if let Err(e) = safepoint(lang, th, pc!()) {
                                 pending = Some((e, (*proto!()).insn_start(pc!()), true));
                                 continue 'outer;

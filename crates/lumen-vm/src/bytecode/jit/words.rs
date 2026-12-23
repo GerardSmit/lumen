@@ -236,7 +236,11 @@ pub(super) unsafe extern "C" fn h_call_words<L: Lang>(f: *mut Frame<L>, site: *c
     }
     let top = th.jit.past(f);
     th.jit.turns.set(0);
-    let r = call(lang, th, site, given, places);
+    th.frames.last_mut().unwrap_unchecked().pc = site.call.next;
+    let r = match helpers::asked(lang, th) {
+        Ok(()) => call(lang, th, site, given, places),
+        Err(e) => Err((e, true)),
+    };
     th.jit.top = top;
     if site.more.get() {
         super::slow_call(lang, th, !site.on_slots);

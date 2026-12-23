@@ -551,10 +551,20 @@ pub(super) unsafe fn bind<L: Lang>(
     (cl, c)
 }
 
+/// Run the safepoint that was asked for, if any, where the innermost frame is about to make a call.
+#[inline(always)]
+pub(super) fn asked<L: Lang>(lang: &mut L, th: &mut Thread<L>) -> Result<(), L::Value> {
+    if L::YIELD_AT_POLL || th.attention & super::super::debug::attn::ANY == 0 {
+        return Ok(());
+    }
+    th.attention &= !super::super::debug::attn::ANY;
+    lang.safepoint(th)
+}
+
 /// A loop header's poll (the thread's attention word nonzero, or the safepoint budget spent),
 /// the frame's pc at the header. A debugger's pause or step-into exits to the interpreter at the
 /// header (status 2: `EXIT_RESUME`), its next backedge moving the frames onto their twins;
-/// otherwise `Lang::safepoint` runs when the language polls or `attn::POLL` is raised.
+/// otherwise `Lang::safepoint` runs when the language polls or one of `attn::ANY` is raised.
 pub(super) unsafe extern "C" fn h_poll<L: Lang>(f: *mut Frame<L>, pc: u32) -> u32 {
     let (lang, th) = parts(f);
     step::slow_entry(th, pc as usize);
@@ -566,10 +576,10 @@ pub(super) unsafe extern "C" fn h_poll<L: Lang>(f: *mut Frame<L>, pc: u32) -> u3
     if super::replaced(proto(f)) {
         return STATUS_DEOPT;
     }
-    if !L::SAFEPOINTS && th.attention & super::super::debug::attn::POLL == 0 {
+    if !L::SAFEPOINTS && th.attention & super::super::debug::attn::ANY == 0 {
         return STATUS_OK;
     }
-    th.attention &= !super::super::debug::attn::POLL;
+    th.attention &= !super::super::debug::attn::ANY;
     match lang.safepoint(th) {
         Ok(()) => {
             refresh(f, th);

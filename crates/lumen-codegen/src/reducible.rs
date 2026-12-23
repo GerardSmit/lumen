@@ -4,8 +4,9 @@
 //! passes then see the cycle as a natural loop; the copy runs only from that entry, so it is
 //! cold, but for the loops inside it.
 
-use crate::cfg::Cfg;
+use crate::cfg::{Cfg, Loop};
 use crate::ir::*;
+use crate::opt::const_of;
 use lumen_common::fasthash::FastMap;
 
 /// Instructions copied per function at most.
@@ -33,6 +34,88 @@ pub fn split_entries(func: &mut Function) -> bool {
         changed = true;
     }
     changed
+}
+
+/// Loops at most that get a header of their own for the loop around them.
+const MAX_NESTS: usize = 16;
+
+/// Tell a loop from the one around it where both have the same header, as in code that is entered at the
+/// header of the inner one: the outer loop gets a block in front of that as its header. Whether there were
+/// any.
+///
+/// The ways back of the inner loop step a number that the others start again, and leave alone one that
+/// those change.
+pub(crate) fn restore_nests(func: &mut Function, cfg_slot: &mut Option<Cfg>) -> bool {
+    let mut changed = false;
+    for _ in 0..MAX_NESTS {
+        func.resolve_aliases();
+        let cfg = cfg_slot.get_or_insert_with(|| Cfg::new(func));
+        let found = cfg.natural_loops().iter().filter(|lp| lp.latches.len() > 1).find_map(|lp| Some((lp.header, inner_latches(func, lp)?)));
+        let Some((h, inner)) = found else { break };
+        let preds = cfg.preds[h.index()].to_vec();
+        let outer = func.create_block();
+        func.blocks[outer.index()].cold = func.blocks[h.index()].cold;
+        let args: ValueList = func.blocks[h.index()].params.clone().into_iter().map(|p| {
+            let ty = func.value_type(p);
+            func.append_block_param(outer, ty)
+        }).collect();
+        for p in preds.into_iter().filter(|p| !inner.contains(p)) {
+            let Some(t) = func.terminator(p) else { continue };
+            func.insts[t.index()].for_each_successor_mut(|c| {
+                if c.block == h {
+                    c.block = outer;
+                }
+            });
+        }
+        let on = func.make_inst(InstData::Jump { dest: BlockCall { block: h, args } });
+        func.blocks[outer.index()].insts.push(on);
+        let at = func.layout.iter().position(|&b| b == h).unwrap_or(func.layout.len());
+        func.layout.insert(at, outer);
+        *cfg_slot = None;
+        changed = true;
+    }
+    changed
+}
+
+/// The latches of `lp` that go back to a loop inside of what the others go back to, if some do.
+fn inner_latches(func: &Function, lp: &Loop) -> Option<Vec<Block>> {
+    let params = &func.blocks[lp.header.index()].params;
+    // What each latch gives each parameter.
+    let mut given: Vec<Vec<Value>> = Vec::with_capacity(lp.latches.len());
+    for &l in &lp.latches {
+        let mut to = func.inst(func.terminator(l)?).successors().into_iter().filter(|c| c.block == lp.header);
+        let call = to.next().filter(|_| to.next().is_none())?;
+        given.push(call.args.iter().map(|&a| func.resolve(a)).collect());
+    }
+    (0..params.len()).find_map(|kept| {
+        let inside: Vec<bool> = given.iter().map(|args| args[kept] == params[kept]).collect();
+        if inside.iter().all(|&i| i) || !inside.contains(&true) {
+            return None;
+        }
+        let counts = |&k: &usize| {
+            given.iter().zip(&inside).all(|(args, &inside)| {
+                let steps = step_of(func, params[k], args[k]);
+                if inside { steps == Some(true) } else { steps.is_none() }
+            })
+        };
+        (0..params.len()).any(|k| counts(&k)).then(|| lp.latches.iter().zip(&inside).filter(|l| *l.1).map(|l| *l.0).collect())
+    })
+}
+
+/// Whether `next` is a constant more or less than `v`, or `v` itself; none when it is something else.
+fn step_of(func: &Function, v: Value, next: Value) -> Option<bool> {
+    if next == v {
+        return Some(false);
+    }
+    let ValueDef::Result(i, 0) = func.values[next.index()].def else { return None };
+    let InstData::Binary { op, args } = *func.inst(i) else { return None };
+    let [a, b] = args.map(|a| func.resolve(a));
+    let steps = match op {
+        BinaryOp::Iadd | BinaryOp::Fadd => a == v && const_of(func, b).is_some() || b == v && const_of(func, a).is_some(),
+        BinaryOp::Isub | BinaryOp::Fsub => a == v && const_of(func, b).is_some(),
+        _ => false,
+    };
+    steps.then_some(true)
 }
 
 struct Split {

@@ -195,7 +195,12 @@ struct Facts {
     wholes: Vec<Value>,
     /// F64 values a test found to be at most this far from zero.
     small: Vec<(Value, i64)>,
+    /// The bits, as I64, of F64 values a test found to be no NaN.
+    ordered: Vec<Value>,
 }
+
+/// The unsigned intervals a word is in, both on one side of the sign.
+type Halves = [(u64, u64); 2];
 
 /// What [`Facts`] held on entering a block.
 struct Mark {
@@ -204,6 +209,7 @@ struct Mark {
     ints: usize,
     wholes: usize,
     small: usize,
+    ordered: usize,
 }
 
 impl Facts {
@@ -223,6 +229,53 @@ impl Facts {
         let of = |n: u64| if small { n as u32 as i32 as i64 } else { n as i64 };
         let (lo, hi) = (known.0.max(of(r.lo)), known.1.min(of(r.hi)));
         if lo <= hi { (lo, hi) } else { known }
+    }
+
+    /// Where the bits of a double that is no NaN are, or what is left of them.
+    fn halves(&self, f: &Function, v: Value) -> Option<Halves> {
+        const SIGN: u64 = 1 << 63;
+        let most = f64::INFINITY.to_bits();
+        let is = |v: Value| {
+            let v = f.resolve(v);
+            self.ordered.iter().rev().take(64).any(|&o| o == v)
+        };
+        if self.ordered.is_empty() || f.value_type(v) != Type::I64 {
+            return None;
+        }
+        let all = [(0, most), (SIGN, SIGN | most)];
+        if is(v) {
+            return Some(all);
+        }
+        let ValueDef::Result(i, 0) = f.values[f.resolve(v).index()].def else { return None };
+        let InstData::Binary { op, args: [x, y] } = *f.inst(i) else { return None };
+        if !is(x) {
+            return None;
+        }
+        match (op, super::const_of(f, y)) {
+            (BinaryOp::Iadd, _) if f.resolve(x) == f.resolve(y) => Some([(0, most << 1); 2]),
+            (BinaryOp::Ushr, Some(by)) => Some(all.map(|(lo, hi)| (lo >> (by & 63), hi >> (by & 63)))),
+            // The upper bits alone keep the order.
+            (BinaryOp::Band, Some(m)) if m != 0 && m == u64::MAX << m.trailing_zeros() => Some(all.map(|(lo, hi)| (lo & m, hi & m))),
+            _ => None,
+        }
+    }
+
+    /// `v cc c` where [`Facts::halves`] tells.
+    fn compare_halves(&self, f: &Function, cc: IntCC, v: Value, c: u64) -> Option<bool> {
+        use IntCC::*;
+        let sign = sign_bit(cc, u64::MAX);
+        let c = c ^ sign;
+        let [a, b] = self.halves(f, v)?.map(|(lo, hi)| {
+            let (lo, hi) = (lo ^ sign, hi ^ sign);
+            match cc {
+                Eq | Ne => (c < lo || c > hi).then_some(cc == Ne),
+                Ult | Slt => (hi < c || lo >= c).then_some(hi < c),
+                Ule | Sle => (hi <= c || lo > c).then_some(hi <= c),
+                Ugt | Sgt => (lo > c || hi <= c).then_some(lo > c),
+                Uge | Sge => (lo >= c || hi < c).then_some(lo >= c),
+            }
+        });
+        a.filter(|_| a == b)
     }
 
     fn int_of(&self, v: Value) -> Option<Value> {
@@ -369,6 +422,14 @@ impl Facts {
     fn compare(&self, f: &Function, cc: IntCC, a: Value, b: Value) -> Option<bool> {
         use IntCC::*;
         let (a, b) = (f.resolve(a), f.resolve(b));
+        let told = match (super::const_of(f, a), super::const_of(f, b)) {
+            (None, Some(c)) => self.compare_halves(f, cc, a, c),
+            (Some(c), None) => self.compare_halves(f, cc.swap(), b, c),
+            _ => None,
+        };
+        if told.is_some() {
+            return told;
+        }
         let ((x_lo, x_hi), (y_lo, y_hi)) = (self.bounds(f, a), self.bounds(f, b));
         let (below, above) = (x_hi < y_lo, x_lo > y_hi);
         match cc {
@@ -696,7 +757,7 @@ fn offset(f: &Function, x: Value) -> Option<(Value, i64)> {
 /// Fold only at the definition or at the specific guarded use. Never change
 /// a dominating expression using an assumption from one of its successors.
 pub(super) fn simplify(f: &mut Function, cfg: &Cfg, seeds: &[(Value, u64, u64)]) -> bool {
-    let mut facts = Facts { values: Vec::new(), signed: Vec::new(), undo: Vec::new(), comparisons: Vec::new(), ints: Vec::new(), wholes: Vec::new(), small: Vec::new() };
+    let mut facts = Facts { values: Vec::new(), signed: Vec::new(), undo: Vec::new(), comparisons: Vec::new(), ints: Vec::new(), wholes: Vec::new(), small: Vec::new(), ordered: Vec::new() };
     facts.grow(f);
     for &(iv, lo, hi) in seeds {
         facts.values[iv.index()] = Range::new(lo, hi);
@@ -721,6 +782,7 @@ pub(super) fn simplify(f: &mut Function, cfg: &Cfg, seeds: &[(Value, u64, u64)])
                 facts.ints.truncate(mark.ints);
                 facts.wholes.truncate(mark.wholes);
                 facts.small.truncate(mark.small);
+                facts.ordered.truncate(mark.ordered);
                 continue;
             }
             Visit::Enter(b) => b,
@@ -731,6 +793,7 @@ pub(super) fn simplify(f: &mut Function, cfg: &Cfg, seeds: &[(Value, u64, u64)])
             ints: facts.ints.len(),
             wholes: facts.wholes.len(),
             small: facts.small.len(),
+            ordered: facts.ordered.len(),
         }));
         if let Some((cond, taken)) = incoming_condition(f, cfg, b) {
             facts.assume(f, cond, taken);

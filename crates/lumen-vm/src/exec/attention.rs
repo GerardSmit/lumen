@@ -1,6 +1,7 @@
 //! Asking the code that runs on this OS thread for a safe point, from where its VM thread is out of
 //! reach: an allocator that crossed a threshold in the middle of a native loop or call.
 
+use crate::bytecode::debug::attn;
 use std::cell::Cell;
 use std::ptr::null_mut;
 
@@ -30,12 +31,21 @@ impl Drop for Running {
 
 /// Have [`Lang::safepoint`](crate::bytecode::Lang::safepoint) run at the next call or loop turn of the
 /// innermost VM thread that runs here, if any does.
+pub fn request_safepoint() {
+    request(attn::POLL);
+}
+
+/// [`request_safepoint`] for what can wait: a loop does not leave its native code for it.
+pub fn suggest_safepoint() {
+    request(attn::SOON);
+}
+
 #[cold]
 #[inline(never)]
-pub fn request_safepoint() {
+fn request(bit: u32) {
     let word = RUNNING.get();
     if !word.is_null() {
         // SAFETY: valid while its thread runs (`Running::new`), and native code reads it at its polls.
-        unsafe { *word |= crate::bytecode::debug::attn::POLL };
+        unsafe { *word |= bit };
     }
 }

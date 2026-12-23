@@ -10,6 +10,7 @@
 
 use crate::cfg::{rare_in_loop, Cfg, Loop};
 use crate::ir::*;
+use crate::settle::way_past;
 use crate::sweep::{self, Front, Sweep};
 use crate::unroll::copy_blocks;
 use crate::version::{repair, taken, Fast, Taken, Way};
@@ -84,7 +85,13 @@ pub(crate) fn unswitch(func: &mut Function, cfg_slot: &mut Option<Cfg>, fast: &[
 /// their usual blocks, entered where it is known what they start with: a place for the test that lets
 /// the copy count in an I64 (see [`crate::opt::induction::follow_whole_counters`]). `fast` gets the copies.
 pub(crate) fn open_doors(func: &mut Function, cfg_slot: &mut Option<Cfg>, fast: &mut Vec<Fast>) -> bool {
-    let mut settled: Vec<Block> = fast.iter().flat_map(|c| [c.slow, c.header]).collect();
+    // A copy that is entered from somewhere the loop it is of cannot be reached from has no way past it.
+    let cfg = cfg_slot.get_or_insert_with(|| Cfg::new(func));
+    let past = |c: &&Fast| {
+        let mut outside = cfg.preds[c.header.index()].iter().copied().filter(|&p| cfg.is_reachable(p) && !cfg.dominates(c.header, p));
+        outside.next().is_some_and(|from| cfg.is_reachable(c.fail) && way_past(func, cfg, from, c.fail).is_some())
+    };
+    let mut settled: Vec<Block> = fast.iter().filter(past).map(|c| c.header).chain(fast.iter().map(|c| c.slow)).collect();
     let mut copied = 0;
     let mut changed = false;
     for _ in 0..MAX_LOOPS {

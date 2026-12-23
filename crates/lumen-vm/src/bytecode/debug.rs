@@ -39,6 +39,10 @@ pub const BREAK: u8 = 255;
 pub mod attn {
     /// Run the language's safepoint at the next poll.
     pub const POLL: u32 = 1;
+    /// The same, but no code is left for it: a loop that would have to goes on.
+    pub const SOON: u32 = 8;
+    /// Every request for the language's safepoint.
+    pub const ANY: u32 = POLL | SOON;
     /// Move the thread's frames onto their debugging twins at the next poll (step into running
     /// code).
     pub const DEBUG: u32 = 2;

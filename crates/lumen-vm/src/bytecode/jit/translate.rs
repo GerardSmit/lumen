@@ -15,6 +15,7 @@ use super::{
     off, ExtJit, FloatMod, I32Op, Int32Op, IntDivSpec, IntRound, JitSpec, Switch, Truth, CLOSURE_CLASS, EXIT_DONE, EXIT_POLL, EXIT_SKIP, EXIT_SUSPEND, STATUS_LEFT, STATUS_SUSPEND,
 };
 use crate::bytecode::insn::Insn;
+use crate::bytecode::debug::attn;
 use crate::bytecode::op::{ArithOp, CmpOp, Op, CMP_NEGATE, NIL_NULL};
 use crate::bytecode::{Lang, Proto};
 use crate::exec::native::{HANDLE_AS_I64, PTR, PTR_MEM, U32_AS_PTR};
@@ -458,6 +459,9 @@ impl Classes {
 
 /// The turns after which a loop inside of another polls itself.
 const INNER_BUDGET: i64 = 8 * SAFEPOINT_BUDGET;
+/// Turns of its loops after which a function entered on words is left, to poll: the interpreter runs
+/// what it has left to do.
+const WORDS_BUDGET: i64 = 64 * SAFEPOINT_BUDGET;
 
 /// The first function of `unit`.
 pub(super) fn build_region<L: Lang>(unit: &Unit<L>, h: &Hints, region: Option<&Region>) -> Result<Built<L>, String> {
@@ -524,7 +528,7 @@ fn fill_region<L: Lang>(
     let counts = counted.map(|_| fb.func.insts.len() - 1);
     let budget = L::SAFEPOINTS.then(|| {
         let v = fb.declare_var(Type::I64);
-        let full = fb.iconst(Type::I64, SAFEPOINT_BUDGET);
+        let full = fb.iconst(Type::I64, if on_words { WORDS_BUDGET } else { SAFEPOINT_BUDGET });
         fb.def_var(v, full);
         v
     });
@@ -2897,11 +2901,18 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.load_with(MemKind::I32, self.th, layout::<L>().t_attention, flags)
     }
 
+    /// What of the thread's attention word native code is left for.
+    fn urgent(&mut self) -> V {
+        let (bits, most) = (self.attention(), self.i32c(i64::from(!attn::SOON as i32)));
+        self.fb.binary(BinaryOp::Band, bits, most)
+    }
+
     /// The safepoint of loop header `pc`, while the thread's attention word is nonzero or
     /// (`Lang::SAFEPOINTS`) every `SAFEPOINT_BUDGET` turns: write the live unboxed registers back
     /// and call `h_poll` with the frame at the header, or leave for the interpreter to do so.
     fn poll_check(&mut self, pc: usize) {
-        let bits = self.attention();
+        let leaves = L::CALL_FEEDBACK && self.left.is_some() && self.outer.is_none() && self.entered.iter().any(|&(lo, hi)| (lo as usize..=hi as usize).contains(&pc));
+        let bits = if leaves { self.urgent() } else { self.attention() };
         let zero = self.i32c(0);
         let mut due = self.fb.icmp(IntCC::Ne, bits, zero);
         let words = self.an.headers.iter().filter(|h| h.pc == pc).map(|h| h.back - pc).max().unwrap_or(0);
@@ -2923,7 +2934,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.brif(due, slow, &[], cont, &[]);
         self.fb.switch_to_block(slow);
         self.fb.mark_cold();
-        if L::CALL_FEEDBACK && self.left.is_some() && self.outer.is_none() && self.entered.iter().any(|&(lo, hi)| (lo as usize..=hi as usize).contains(&pc)) {
+        if leaves {
             // The interpreter polls, and comes back at the end of an iteration.
             let (leave, poll) = (self.fb.create_block(), self.fb.create_block());
             self.fb.brif(bits, leave, &[], poll, &[]);

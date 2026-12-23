@@ -112,6 +112,12 @@ pub(super) unsafe extern "C" fn h_step<L: Lang>(f: *mut Frame<L>, site: *const S
     let own = th.frames.last_mut().unwrap_unchecked();
     own.pc = pc as u32 + u32::from(i.len);
     let base = own.base as usize;
+    if let Err(e) = helpers::asked(lang, th) {
+        (*f).exception = e;
+        (*f).tail.raised = 1;
+        th.jit.top = top;
+        return THREW;
+    }
     let regs = th.stack.as_mut_ptr().add(base);
     site.give::<L>(regs, words);
     let fast = i.op().is_some_and(|op| L::JIT_FAST_HOOKS && helpers::fast(lang, p, op, &i, regs));

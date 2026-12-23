@@ -173,6 +173,7 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
     if !fast {
         dirty |= pass!("narrow", narrow_params(func));
         pass!("compact", compact(func, &mut cfg, &mut []));
+        dirty |= speed && pass!("nests", crate::reducible::restore_nests(func, &mut cfg));
         let loops = pass!(
             "loops",
             !cfg.get_or_insert_with(|| Cfg::new(func))
@@ -339,6 +340,8 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
         pass!("vectorize", vector::vectorize(func));
     }
     if speed && func.layout.len() > 1 {
+        // What nothing reads would keep what it reads out of the exits.
+        pass!("dce", dce(func));
         pass!("sink", sink_into_exits(func, &mut cfg));
     }
     if !fast && func.layout.len() > 1 {
@@ -353,6 +356,7 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
     if speed {
         pass!("tops", compare_tops(func));
         pass!("join", join_compares(func));
+        pass!("invert", invert_negated_branches(func));
     }
     if !fast {
         pass!("compact", compact(func, &mut cfg, &mut []));
@@ -474,9 +478,9 @@ fn compact(func: &mut Function, cfg: &mut Option<Cfg>, copies: &mut [crate::vers
     }
 }
 
-/// `brif (b ^ 1), T, E` on a 0/1 value `b` becomes `brif b, E, T`, so backends can branch on
-/// the flags that produced `b` (a compare, an overflow flag) instead of materializing it. The
-/// edge set is unchanged; only the successor order is.
+/// `brif (b ^ 1), T, E` and `brif (b == 0), T, E` on a 0/1 value `b` become `brif b, E, T`, so backends
+/// can branch on the flags that produced `b` (compares, an overflow flag) instead of materializing it.
+/// The edge set is unchanged; only the successor order is.
 pub fn invert_negated_branches(func: &mut Function) -> bool {
     let is_bool = |func: &Function, v: Value| match func.values[func.resolve(v).index()].def {
         ValueDef::Result(i, n) => match func.inst(i) {
@@ -485,7 +489,7 @@ pub fn invert_negated_branches(func: &mut Function) -> bool {
                 op: UnaryOp::Eqz, ..
             } => n == 0,
             InstData::CheckedBinary { .. } => n == 1,
-            _ => false,
+            _ => is_truth(func, v, 4),
         },
         _ => false,
     };
@@ -496,17 +500,16 @@ pub fn invert_negated_branches(func: &mut Function) -> bool {
         let ValueDef::Result(x, 0) = func.values[func.resolve(cond).index()].def else {
             continue;
         };
-        let InstData::Binary {
-            op: BinaryOp::Bxor,
-            args: [l, r],
-        } = *func.inst(x)
-        else {
-            continue;
-        };
-        let inner = match (const_of(func, l), const_of(func, r)) {
-            (_, Some(1)) if is_bool(func, l) => l,
-            (Some(1), _) if is_bool(func, r) => r,
-            _ => continue,
+        let inner = match *func.inst(x) {
+            InstData::Binary { op: BinaryOp::Bxor, args: [l, r] } => match (const_of(func, l), const_of(func, r)) {
+                (_, Some(1)) if is_bool(func, l) => l,
+                (Some(1), _) if is_bool(func, r) => r,
+                _ => continue,
+            },
+            ref test => match tested_truth(func, test) {
+                Some((b, false)) => b,
+                _ => continue,
+            },
         };
         if let InstData::Brif { cond, then, else_ } = &mut func.insts[t.index()] {
             *cond = inner;

@@ -21,6 +21,7 @@
 //! program that makes no garbage pays nothing. One with time to spare gives it ([`Heap::collect_until`]).
 
 use super::{after_marks, condemn, drain_some, examine, reset_boxes, tell, view, CollectHost, Counter, Join, Marker, Scratch, Stats, Tally, MARK_STEP};
+use crate::exec::attention::{request_safepoint, suggest_safepoint};
 use crate::heap::{bury, Cursor, Gc, GcBox, GcPayload, Heap, Scope, WeakGc, MAX_GC_INDEX};
 use alloc::vec::Vec;
 use web_time::Instant;
@@ -31,8 +32,11 @@ mod tests;
 /// Boxes gained before the next look at the young ones: a fraction of a millisecond of work. What lives
 /// through one costs more than what dies young, so they are not to come too often.
 const YOUNG: i64 = 8192;
-/// Boxes gained before the next safe point is asked for.
+/// Boxes gained before the next safe point is asked for while there is a round, or garbage to empty.
 const GRAIN: i64 = 1024;
+/// Boxes gained past that before native code is left for it. More of them would not be in the cache for the
+/// next look.
+const LATE: i64 = 4 * GRAIN;
 /// The least growth before a round.
 const ROUND: usize = 8192;
 /// Candidates checked at once, unless a group is larger.
@@ -157,8 +161,6 @@ impl<T: GcPayload> Heap<T> {
     /// Ask the running code for a safe point ([`request_safepoint`]) from `live` boxes on, where
     /// [`Heap::step_due`] then holds. Each step sets the next one. A heap that nobody asked this of
     /// never does.
-    ///
-    /// [`request_safepoint`]: crate::exec::attention::request_safepoint
     pub fn poll_at(&self, live: i64) {
         self.due().set(live);
         if let Ok(mut steps) = self.steps.try_borrow_mut() {
@@ -170,6 +172,17 @@ impl<T: GcPayload> Heap<T> {
     #[inline(always)]
     pub fn step_due(&self) -> bool {
         self.live_objects() >= self.due().get()
+    }
+
+    /// A step is due: ask for a safe point, which can wait until it is [`LATE`].
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn ask_for_step(&self) {
+        if self.live_objects() - self.due().get() < LATE {
+            suggest_safepoint();
+        } else {
+            request_safepoint();
+        }
     }
 
     /// Do as much as the boxes gained since the last step ask for. `host` reports, with a box, every
@@ -241,7 +254,9 @@ impl<T: GcPayload> Heap<T> {
         let Ok(mut steps) = self.steps.try_borrow_mut() else { return };
         steps.seen = self.live_objects();
         if self.due().get() < WATCHED {
-            self.due().set(steps.seen + GRAIN);
+            let idle = steps.phase == Phase::Idle && steps.condemned.is_empty();
+            let next = (YOUNG - steps.young).min(steps.round_at as i64 - (steps.seen - steps.level));
+            self.due().set(steps.seen + if idle { next.max(GRAIN) } else { GRAIN });
         }
     }
 

@@ -498,7 +498,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// none; what is left of them after this one, and the constant that is to be the code words that a turn
     /// runs, if anything counts them.
     fn turn_poll(&mut self, at: &State, turns: Option<V>) -> (Option<V>, Option<V>) {
-        let bits = self.attention();
+        let bits = self.urgent();
         let zero = self.i32c(0);
         let mut due = self.fb.icmp(IntCC::Ne, bits, zero);
         let run = self.counted.map(|_| self.fb.iconst_unique(Type::I64, 1));

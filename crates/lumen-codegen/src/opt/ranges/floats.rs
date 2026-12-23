@@ -54,7 +54,7 @@ fn literal(f: &Function, v: Value) -> Option<Whole> {
 }
 
 /// Record what a test of doubles that came out `truth` says of its operands: that one is its own
-/// integer part, or the integer it converts to, or how far from zero it is at most.
+/// integer part, or the integer it converts to, how far from zero it is at most, or no NaN.
 pub(super) fn assume(facts: &mut Facts, f: &Function, cc: FloatCC, [a, b]: [Value; 2], truth: bool) {
     let cc = match cc {
         FloatCC::Ne if !truth => FloatCC::Eq,
@@ -62,6 +62,13 @@ pub(super) fn assume(facts: &mut Facts, f: &Function, cc: FloatCC, [a, b]: [Valu
         _ => return,
     };
     let (a, b) = (f.resolve(a), f.resolve(b));
+    if cc != FloatCC::Ne {
+        for x in [a, b] {
+            if let Some(&InstData::Convert { op: ConvOp::Bitcast, arg, .. }) = made(f, x) {
+                facts.ordered.push(f.resolve(arg));
+            }
+        }
+    }
     match cc {
         FloatCC::Eq => {
             for (x, y) in [(a, b), (b, a)] {

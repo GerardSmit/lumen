@@ -1355,7 +1355,7 @@ impl<T: GcPayload> Heap<T> {
             // SAFETY: the slot was handed out just now.
             unsafe { slab::note_young(*p) };
             if self.step_due() {
-                crate::exec::attention::request_safepoint();
+                self.ask_for_step();
             }
         }
         p
