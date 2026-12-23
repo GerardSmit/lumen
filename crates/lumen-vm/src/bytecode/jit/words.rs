@@ -9,15 +9,14 @@
 
 use std::cell::Cell;
 
-use super::translate::MAX_DEPTH;
 use super::{helpers, hint, Frame, PackFns, Tail};
 use crate::bytecode::lang::Callee;
 use crate::bytecode::run::{builtin, pop_return};
 use crate::bytecode::thread::{self, call_at, Thread};
 use crate::bytecode::{Closure, Lang, Proto};
 
-/// The functions run in place around a call, one in another.
-pub(super) const MOST_PLACES: usize = MAX_DEPTH - 1;
+/// The functions run in place around a call, one in another, that its code has no constants for.
+pub(super) const MOST_PLACES: usize = 4;
 /// The arguments of a call on words, and the parameters of a function entered so.
 pub(super) const MOST_ARGS: usize = 16;
 pub(super) const MOST_PARAMS: usize = 8;

@@ -7,7 +7,8 @@ use super::made::Lent;
 use super::*;
 use crate::bytecode::insn::in_tail;
 use crate::bytecode::jit::words::{
-    declined, h_call_words, h_enter_words, h_leave_words, CallSite, HCallWords, HEnterWords, HLeaveWords, Held, Made, MOST_ARGS, ON_WORDS,
+    declined, h_call_words, h_enter_words, h_leave_words, CallSite, HCallWords, HEnterWords, HLeaveWords, Held, Made, MOST_ARGS, MOST_PLACES,
+    ON_WORDS,
 };
 use crate::bytecode::Insn;
 use lumen_codegen::Signature;
@@ -272,6 +273,9 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             };
             around.push(Made { of, pc: site.pc as u32, next: (site.pc + site.len) as u32, tail: tail(site.up.q, site.pc) });
             b = site.up;
+        }
+        if places.len() > MOST_PLACES {
+            return None;
         }
         around.reverse();
         self.point(body, s, at)?;

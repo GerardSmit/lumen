@@ -22,7 +22,7 @@ use super::super::insn::{decode, Insn};
 use super::super::op::Op;
 use super::super::{Callee, Closure, Lang, PassedArgs, PassedCall, Proto, IC_WAYS};
 use super::profile::Samples;
-use super::translate::{self, Hints, MAX_DEPTH, MAX_WORDS};
+use super::translate::{self, Hints, MAX_WORDS};
 use super::{
     caches, EntryReg, FieldName, Given, Known, MathSite, NativeSite, NativeUse, PassSite, Pin, RecordKind, RecordMake, Sample, WordFn, CALL_WORDS,
 };
@@ -1252,7 +1252,7 @@ impl<L: Lang> Unit<L> {
     /// The code words of function `k` that are looked into; none when it does not run in place.
     fn near(&self, k: usize) -> Option<usize> {
         let f = &self.all[k];
-        if f.depth >= MAX_DEPTH || f.depth != 0 && (f.vararg || f.bind) {
+        if !translate::nests(f, f.depth) || f.depth != 0 && (f.vararg || f.bind) {
             return None;
         }
         Some(if f.depth == 0 || f.code.len() <= MAX_WORDS { usize::MAX } else { NEAR })

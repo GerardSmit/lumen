@@ -52,7 +52,15 @@ const MOST_RETURNS: usize = 5;
 /// How often a body evaluated in part has to get to a return that way.
 const USUAL: f32 = 0.7;
 /// Calls deep, counting the one run in place.
-pub(in crate::bytecode::jit) const MAX_DEPTH: usize = 5;
+const MAX_DEPTH: usize = 5;
+/// Code words of a function that takes less than a call of it, and how deep those may be.
+const SMALL: usize = 24;
+const DEEPEST: usize = 10;
+
+/// Whether `q` may run in place `depth` calls deep.
+pub(in crate::bytecode::jit) fn nests<L: Lang>(q: &Frozen<L>, depth: usize) -> bool {
+    depth < if q.code.len() <= SMALL { DEEPEST } else { MAX_DEPTH }
+}
 
 /// What a callee register holds while its body is evaluated.
 #[derive(Clone, Copy)]
@@ -2883,7 +2891,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             b = site.up;
             twice |= std::ptr::eq(b.q, r);
         }
-        if twice && r.on_words || body.depth + 1 >= MAX_DEPTH {
+        if twice && r.on_words || !nests(r, body.depth + 1) {
             return None;
         }
         let within = match site {
@@ -4488,7 +4496,7 @@ fn fills_in_place<L: Lang>(q: &Frozen<L>, at: usize, depth: usize, within: Withi
     };
     let Some((known, fills)) = q.filling(at).zip(L::JIT_FRAME.and_then(|f| f.fills)) else { return false };
     let r = known.function();
-    if depth + 1 >= MAX_DEPTH || std::ptr::eq(r, q) || known.bound[fills.word] & fills.mask == 0 {
+    if !nests(r, depth + 1) || std::ptr::eq(r, q) || known.bound[fills.word] & fills.mask == 0 {
         return false;
     }
     let ways = leaf_ways(r, depth + 1, within);
@@ -4561,7 +4569,7 @@ fn op_refusal<L: Lang>(q: &Frozen<L>, at: usize, i: crate::bytecode::Insn, depth
             if !native && q.jit.math_at(at).is_none() {
                 // What it calls may be known.
                 let known = |r: &Frozen<L>| {
-                    depth + 1 < MAX_DEPTH && !std::ptr::eq(r, q) && leaf_ways(r, depth + 1, within).is_ok()
+                    nests(r, depth + 1) && !std::ptr::eq(r, q) && leaf_ways(r, depth + 1, within).is_ok()
                         || within == Within::Points && called_on_words(q, at, i.b() - 1, r)
                 };
                 if stretch && q.settled_at(at).any(known) || within == Within::Points && q.may_pass(at) {
@@ -4574,7 +4582,7 @@ fn op_refusal<L: Lang>(q: &Frozen<L>, at: usize, i: crate::bytecode::Insn, depth
                 if within == Within::Points && called_on_words(q, at, i.b() - 1, r) {
                     return None;
                 }
-                if depth + 1 >= MAX_DEPTH || std::ptr::eq(r, q) {
+                if !nests(r, depth + 1) || std::ptr::eq(r, q) {
                     return Some(Why::Deep(at));
                 }
                 let ways = leaf_ways(r, depth + 1, within);

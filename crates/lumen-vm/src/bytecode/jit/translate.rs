@@ -29,7 +29,7 @@ mod facts;
 mod known;
 pub(super) use facts::{plain_regs, written};
 mod inline;
-pub(super) use inline::{Misses, MAX_DEPTH, MAX_WORDS};
+pub(super) use inline::{nests, Misses, MAX_WORDS};
 mod late;
 mod math;
 pub(super) use math::math_inline;

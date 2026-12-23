@@ -163,7 +163,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     pub(super) fn enter_known<'b>(&mut self, body: &Body<'b, L>, at: usize, f: Iv, nargs: usize, budget: &mut usize) -> Option<Entry<'b, L>> {
         let known = self.known_call(body, at, f)?;
         let (q, depth) = (known.function(), body.depth + 1);
-        if depth >= super::MAX_DEPTH || !Self::enters_plain(q, nargs) {
+        if !super::nests(q, depth) || !Self::enters_plain(q, nargs) {
             return None;
         }
         let found = leaf_ways(q, depth, Within::Stretch);
