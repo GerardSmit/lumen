@@ -368,9 +368,13 @@ impl<L: Lang> Tr<'_, '_, L> {
                 continue;
             }
             seen.push(v);
-            let now = backs.iter().map(|(_, b)| b.now(v)).collect::<Option<Vec<_>>>()?;
             // As it is before the loop.
             let before = if let Iv::Rec(x) = v { Iv::Rec(inside.iter().find(|i| i.1 == x).map_or(x, |i| i.0)) } else { v };
+            // One that some ways through a turn make, and others do not, is nothing they all know.
+            let Some(now) = backs.iter().map(|(_, b)| b.now(v)).collect::<Option<Vec<_>>>() else {
+                make.push(before);
+                continue;
+            };
             match v {
                 // One that gets fields in the loop is another object after each turn.
                 Iv::Rec(x) => match now.iter().map(|v| if let Iv::Rec(y) = v { Some(*y) } else { None }).collect::<Option<Vec<_>>>() {
@@ -384,8 +388,11 @@ impl<L: Lang> Tr<'_, '_, L> {
         }
         for k in places {
             let (Slot::Val(before), Slot::Val(now)) = (s.at(k), at.at(k)) else { continue };
-            let given = backs.iter().map(|(_, b)| if let Slot::Val(v) = b.at(k) { b.now(v) } else { None }).collect::<Option<Vec<_>>>()?;
-            let stays = stays(now, &given);
+            let given = backs.iter().map(|(_, b)| if let Slot::Val(v) = b.at(k) { b.now(v) } else { None }).collect::<Option<Vec<_>>>();
+            let Some(given) = given.or_else(|| before.unmade().then(Vec::new)) else {
+                return None;
+            };
+            let stays = !given.is_empty() && stays(now, &given);
             if !stays && before.unmade() {
                 make.push(before);
                 continue;
