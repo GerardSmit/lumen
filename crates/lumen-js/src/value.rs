@@ -2266,6 +2266,14 @@ pub(crate) const PROP_FLAG_MASK: usize = 15;
 /// A writable, enumerable, configurable data property (what every packed element is).
 pub(crate) const PROP_PLAIN: usize = PROP_WRITABLE | PROP_ENUMERABLE | PROP_CONFIGURABLE;
 
+impl Attributes {
+    #[inline]
+    fn accessors(&self) -> Option<&Accessors> {
+        let ptr = self.0 & !PROP_FLAG_MASK;
+        (ptr != 0).then(|| unsafe { &*(ptr as *const Accessors) })
+    }
+}
+
 impl Clone for Attributes {
     #[inline]
     fn clone(&self) -> Self {
@@ -2347,8 +2355,7 @@ impl Property {
     }
     #[inline]
     fn accessors(&self) -> Option<&Accessors> {
-        let ptr = self.meta.0 & !PROP_FLAG_MASK;
-        (ptr != 0).then(|| unsafe { &*(ptr as *const Accessors) })
+        self.meta.accessors()
     }
     #[inline]
     fn accessors_mut(&mut self) -> Option<&mut Accessors> {

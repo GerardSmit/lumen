@@ -20,16 +20,17 @@
 //! The slices grow with the boxes the program has gained since the last one ([`Heap::keep_up`]), so a
 //! program that makes no garbage pays nothing. One with time to spare gives it ([`Heap::collect_until`]).
 
-use super::{after_marks, condemn, drain_some, examine, reset_boxes, tell, view, CollectHost, Counter, Join, Marker, Scratch, Stats, MARK_STEP};
-use crate::heap::{Cursor, Gc, GcBox, GcPayload, Heap, Scope, WeakGc, MAX_GC_INDEX};
+use super::{after_marks, condemn, drain_some, examine, reset_boxes, tell, view, CollectHost, Counter, Join, Marker, Scratch, Stats, Tally, MARK_STEP};
+use crate::heap::{bury, Cursor, Gc, GcBox, GcPayload, Heap, Scope, WeakGc, MAX_GC_INDEX};
 use alloc::vec::Vec;
 use web_time::Instant;
 
 #[cfg(test)]
 mod tests;
 
-/// Boxes gained before the next look at the young ones: about half a millisecond of work.
-const YOUNG: i64 = 4096;
+/// Boxes gained before the next look at the young ones: a fraction of a millisecond of work. What lives
+/// through one costs more than what dies young, so they are not to come too often.
+const YOUNG: i64 = 8192;
 /// Boxes gained before the next safe point is asked for.
 const GRAIN: i64 = 1024;
 /// The least growth before a round.
@@ -262,7 +263,7 @@ impl<T: GcPayload> Heap<T> {
                 let begin = Instant::now();
                 let (looked_at, garbage) = steps.look_at_young(self, host);
                 drop(steps);
-                garbage.into_iter().for_each(|node| T::clear_box(&node));
+                bury(garbage);
                 steps = self.steps.borrow_mut();
                 steps.pace = (begin.elapsed().as_nanos() as u64 / looked_at.max(1) as u64).clamp(20, 2000);
                 if idle {
@@ -438,7 +439,7 @@ impl<T: GcPayload> Steps<T> {
                         if !node.gc_within(Scope::Old) {
                             return None;
                         }
-                        let next = T::trace(&node.borrow(), from, MARK_STEP, &mut counter);
+                        let next = node.trace(from, MARK_STEP, &mut Tally(Scope::Old));
                         if from == 0 {
                             host.count_node(node, &mut counter);
                         }
@@ -546,7 +547,7 @@ impl<T: GcPayload> Steps<T> {
             // SAFETY: it is alive, and nothing is released here.
             let node = unsafe { view(held.as_ptr()) };
             let mut edges = Counter::joining(core::mem::take(&mut self.groups), k);
-            T::trace(&node.borrow(), 0, usize::MAX, &mut edges);
+            node.trace(0, usize::MAX, &mut edges);
             host.count_node(&node, &mut edges);
             self.groups = edges.joined();
         }

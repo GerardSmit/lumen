@@ -474,6 +474,15 @@ impl<T: GcPayload> GcBox<T> {
                 .cast::<Cell<u32>>()
         }
     }
+    /// [`GcPayload::trace`] for the collector, whose visitors borrow no box mutably.
+    #[inline(always)]
+    pub(crate) fn trace<V: Visitor<T>>(&self, from: usize, limit: usize, v: &mut V) -> Option<usize> {
+        if self.borrow.get() >= BORROW_MUT {
+            borrow_panic();
+        }
+        // SAFETY: nothing borrows it mutably until the visit is over.
+        unsafe { &*self.value.get() }.trace(from, limit, v)
+    }
     /// Whether the running collection marked this box reachable.
     #[inline]
     pub fn gc_marked(&self) -> bool {
@@ -931,8 +940,31 @@ impl<T: GcPayload> Teardown<T> {
         if self.running.replace(true) {
             return self.wait(p);
         }
+        drop_box(p, |held| self.wait(NonNull::new_unchecked(Gc::into_raw(held).cast_mut())));
+        self.finish();
+    }
+
+    /// Tear down the boxes `dead`, which nothing refers to but these handles and they themselves.
+    unsafe fn bury(&self, dead: Vec<Gc<T>>) {
+        // No reference of one to another is counted down.
+        dead.iter().for_each(|b| b.strong.set(STRONG_STICKY));
+        let running = self.running.replace(true);
+        for b in &dead {
+            drop_value(b.0, |held| if held.strong.get() == STRONG_STICKY { core::mem::forget(held) } else { drop(held) });
+        }
+        for b in dead.into_iter().map(core::mem::ManuallyDrop::new) {
+            b.strong.set(0);
+            drop_slot(b.0);
+        }
+        if !running {
+            self.finish();
+        }
+    }
+
+    /// Tear down what waits, and what dies with it.
+    #[inline(always)]
+    unsafe fn finish(&self) {
         let later = |held: Gc<T>| self.wait(NonNull::new_unchecked(Gc::into_raw(held).cast_mut()));
-        drop_box(p, later);
         loop {
             let waiting = &mut *self.waiting.get();
             let n = waiting.len();
@@ -956,13 +988,35 @@ impl<T: GcPayload> Teardown<T> {
     }
 }
 
+/// Empty and free the boxes `garbage`, which nothing refers to but these handles and they themselves.
+#[cfg(feature = "hosted")]
+pub(crate) fn bury<T: GcPayload>(garbage: Vec<Gc<T>>) {
+    match garbage.first() {
+        // SAFETY: a box of a heap, whose teardown lives as long.
+        Some(first) if T::DIES_IN_ANY_ORDER => unsafe { slab::teardown(first.0.as_ptr()).bury(garbage) },
+        _ => garbage.into_iter().for_each(|node| T::clear_box(&node)),
+    }
+}
+
+#[inline(always)]
 unsafe fn drop_box<T: GcPayload>(p: NonNull<GcBox<T>>, later: impl FnMut(Gc<T>)) {
-    // The live count sits behind the chunk header, so a drop needs no thread-local lookup.
-    slab::note_dead(p.as_ptr());
+    drop_value(p, later);
+    drop_slot(p);
+}
+
+#[inline(always)]
+unsafe fn drop_value<T: GcPayload>(p: NonNull<GcBox<T>>, later: impl FnMut(Gc<T>)) {
     let value = (*p.as_ptr()).value.get();
     if !T::drop_in_box(value, later) {
         core::ptr::drop_in_place(value);
     }
+}
+
+/// Free the slot of a dead box whose value was dropped, unless weak handles refer to it.
+#[inline(always)]
+unsafe fn drop_slot<T: GcPayload>(p: NonNull<GcBox<T>>) {
+    // The live count sits behind the chunk header, so a drop needs no thread-local lookup.
+    slab::note_dead(p.as_ptr());
     // Release the strong owners' implicit weak reference. The payload flag lives in the weak
     // word; clearing it here lets the count reach zero (the slot's free mark).
     let b = &*p.as_ptr();

@@ -529,8 +529,15 @@ impl<E: Entry> EntryVec<E> {
 
     #[inline]
     pub fn words(&self) -> Words<'_, E::Word> {
-        let [near, rest] = self.runs().map(|(run, n)| unsafe { std::slice::from_raw_parts(run, n) }.iter());
+        let [near, rest] = self.word_runs().map(<[E::Word]>::iter);
         Words { near, rest }
+    }
+
+    /// The words in order, in the two parts of memory they may be in.
+    #[inline(always)]
+    pub fn word_runs(&self) -> [&[E::Word]; 2] {
+        // SAFETY: that many words are there.
+        self.runs().map(|(run, n)| unsafe { std::slice::from_raw_parts(run, n) })
     }
 
     /// [`Self::peek`] of each entry in order.

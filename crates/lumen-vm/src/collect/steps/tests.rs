@@ -370,3 +370,71 @@ fn a_heap_that_is_taken_over_brings_no_half_done_round() {
     collect(&w.heap, &mut NoHost);
     assert_eq!(w.heap.live_objects() as usize, 50 * kept.len());
 }
+
+/// A payload whose garbage is torn down in one go.
+struct Quick {
+    scratch: GcScratch,
+    edges: Vec<Gc<Quick>>,
+    held: Vec<WeakGc<Quick>>,
+    gone: Rc<Cell<usize>>,
+}
+
+unsafe impl GcPayload for Quick {
+    type HandleAlign = ();
+    const SCRATCH_OFFSET: usize = core::mem::offset_of!(Quick, scratch);
+    const DIES_IN_ANY_ORDER: bool = true;
+
+    fn trace<V: Visitor<Self>>(&self, from: usize, limit: usize, v: &mut V) -> Option<usize> {
+        crate::collect::trace_slice(self.edges.iter(), from, limit, |e| v.strong(e))
+    }
+
+    fn clear(&mut self) {
+        self.edges.clear();
+    }
+}
+
+impl Drop for Quick {
+    fn drop(&mut self) {
+        self.gone.set(self.gone.get() + 1);
+    }
+}
+
+#[test]
+fn garbage_torn_down_in_one_go_lets_go_of_the_rest_once() {
+    let heap: Box<Heap<Quick>> = Box::new(unsafe { Heap::new() });
+    heap.poll_at(0);
+    let gone = Rc::new(Cell::new(0));
+    let node = || heap.alloc_box(Quick { scratch: GcScratch::new(), edges: Vec::new(), held: Vec::new(), gone: gone.clone() });
+    let to = |a: &Gc<Quick>, b: &Gc<Quick>| a.borrow_mut().edges.push(b.clone());
+    let ring = |n: usize| {
+        let ring: Vec<_> = (0..n).map(|_| node()).collect();
+        (0..n).for_each(|i| [(i + 1) % n, i, (i * 7) % n].into_iter().for_each(|k| to(&ring[i], &ring[k])));
+        ring
+    };
+    let all = || while !heap.collect_until(&mut NoHost, Instant::now() + core::time::Duration::from_millis(5)).0 {};
+    let (kept, ends) = (node(), node());
+    all();
+    // One of the two old boxes has another holder, and both have many in the garbage.
+    let (young, tail) = (node(), node());
+    let dead = ring(3_000);
+    dead.iter().step_by(3).for_each(|d| [&kept, &ends, &young, &tail].into_iter().for_each(|b| to(d, b)));
+    to(&tail, &ends);
+    let weak: Vec<_> = dead.iter().step_by(10).map(Gc::downgrade).collect();
+    dead[5].borrow_mut().held.extend(weak.iter().cloned());
+    let last = [Gc::downgrade(&ends), Gc::downgrade(&tail)];
+    drop((ends, tail, dead));
+    all();
+    assert_eq!(gone.get(), 3_002);
+    assert_eq!(heap.live_objects(), 2);
+    assert!(weak.iter().chain(&last).all(|w| w.upgrade().is_none()));
+    assert_eq!((Gc::strong_count(&kept), Gc::strong_count(&young)), (1, 1));
+    // The slots go to new boxes once no weak handle has them.
+    let used = heap.slab.census()[0].1;
+    drop((weak, last));
+    assert_eq!(heap.slab.census()[0].1, used - 302);
+    let again = ring(3_000);
+    drop((kept, young));
+    all();
+    assert_eq!((gone.get(), heap.live_objects()), (3_004, 3_000));
+    drop(again);
+}

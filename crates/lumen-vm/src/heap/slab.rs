@@ -63,14 +63,14 @@ const PURGE_DELAY: core::time::Duration = core::time::Duration::from_secs(1);
 struct ChunkHdr<T> {
     /// The free list this chunk's slots return to: its class's [`ClassHeap::free`] in the
     /// owning heap (which must not move). A standalone chunk detached from
-    /// its heap has a null head and is returned on its last slot release.
-    free_head: *const Cell<*mut GcBox<T>>,
+    /// its heap has none and is returned on its last slot release.
+    free: *const FreeList<T>,
     /// The owning heap's live-object count: a dying object decrements it through its chunk,
     /// with no thread-local lookup. The standalone drop queue keeps it alive.
     live: *const LiveCount,
-    /// The owning heap's [`ObjHeap::emptied`] counter. Repointed like `free_head`.
+    /// The owning heap's [`ObjHeap::emptied`] counter. Repointed like `free`.
     emptied: *const Cell<u32>,
-    /// What dies with others of the owning heap. Repointed like `free_head`.
+    /// What dies with others of the owning heap. Repointed like `free`.
     #[cfg(feature = "hosted")]
     teardown: *const Teardown<T>,
     /// Slots currently holding a box (live or weak-only).
@@ -269,8 +269,11 @@ fn chunk_of<T>(p: *const GcBox<T>) -> *mut ChunkHdr<T> {
 pub struct SlotSource {
     /// The address of the first one's address, zero when there is none.
     pub free: usize,
-    /// Where a free slot has the address of the next one.
+    /// Where a free slot has the address of the next one, and of one that is taken later, if it has.
     pub link: i32,
+    pub later: Option<i32>,
+    /// The bytes of a slot.
+    pub size: u32,
     /// The bits of an address that name the chunk, and where in it the count of slots in use is: the lower
     /// half of a word, whose upper half has a bit for each [`YOUNG_LINE`] bytes with new boxes.
     pub chunk: i64,
@@ -289,8 +292,10 @@ pub struct SlotSource {
 pub(super) unsafe fn source_of<T>(p: *const GcBox<T>) -> SlotSource {
     let chunk = &*chunk_of(p);
     SlotSource {
-        free: chunk.free_head as usize,
+        free: chunk.free as usize,
         link: GcBox::<T>::VALUE_OFFSET as i32,
+        later: FreeList::<T>::LATER.then_some((GcBox::<T>::VALUE_OFFSET + size_of::<*mut GcBox<T>>()) as i32),
+        size: chunk.slot_size,
         chunk: !(CHUNK_BYTES as i64 - 1),
         used: {
             #[cfg(all(feature = "hosted", target_endian = "little"))]
@@ -361,6 +366,77 @@ unsafe fn set_free_next<T>(p: *mut GcBox<T>, next: *mut GcBox<T>) {
         .add(GcBox::<T>::VALUE_OFFSET)
         .cast::<*mut GcBox<T>>()
         .write_unaligned(next)
+}
+
+/// The free slots of a class, threaded through their boxes: each has the address of the one listed before
+/// it, which is taken after it, and that of one that is taken [`FreeList::AHEAD`] later. By the time the
+/// program comes to that, it has been fetched: free slots lie anywhere. The second address is a hint alone,
+/// and may be of no slot any more.
+#[repr(C)]
+struct FreeList<T> {
+    head: Cell<*mut GcBox<T>>,
+    /// The heads there were before the last slots were listed, from the oldest at `at` on.
+    #[cfg(feature = "hosted")]
+    heads: [Cell<*mut GcBox<T>>; 8],
+    #[cfg(feature = "hosted")]
+    at: Cell<usize>,
+}
+
+impl<T> FreeList<T> {
+    #[cfg(feature = "hosted")]
+    const AHEAD: usize = 8;
+    /// Whether a slot has room for both addresses.
+    const LATER: bool = cfg!(feature = "hosted") && size_of::<GcBox<T>>() >= GcBox::<T>::VALUE_OFFSET + 2 * size_of::<*mut GcBox<T>>();
+
+    const fn new() -> FreeList<T> {
+        FreeList {
+            head: Cell::new(core::ptr::null_mut()),
+            #[cfg(feature = "hosted")]
+            heads: [const { Cell::new(core::ptr::null_mut()) }; Self::AHEAD],
+            #[cfg(feature = "hosted")]
+            at: Cell::new(0),
+        }
+    }
+
+    /// List the free slot `p`, whose weak count says that it is one.
+    #[inline(always)]
+    unsafe fn push(&self, p: *mut GcBox<T>) {
+        let head = self.head.replace(p);
+        set_free_next(p, head);
+        #[cfg(feature = "hosted")]
+        if Self::LATER {
+            let at = self.at.get() % Self::AHEAD;
+            self.at.set(at + 1);
+            free_later(p).write_unaligned(self.heads[at].replace(head));
+        }
+    }
+
+    #[inline(always)]
+    fn take(&self) -> Option<*mut GcBox<T>> {
+        let p = self.head.get();
+        if p.is_null() {
+            return None;
+        }
+        // SAFETY: a listed slot.
+        unsafe {
+            self.head.set(free_next(p));
+            #[cfg(feature = "hosted")]
+            if Self::LATER {
+                let later = free_later(p).read_unaligned();
+                prefetch(later);
+                if size_of::<GcBox<T>>() > 64 {
+                    prefetch(later.cast::<u8>().wrapping_add(64));
+                }
+            }
+        }
+        Some(p)
+    }
+}
+
+#[cfg(feature = "hosted")]
+#[inline(always)]
+fn free_later<T>(p: *mut GcBox<T>) -> *mut *mut GcBox<T> {
+    p.cast::<u8>().wrapping_add(GcBox::<T>::VALUE_OFFSET).cast::<*mut GcBox<T>>().wrapping_add(1)
 }
 
 #[inline]
@@ -454,8 +530,7 @@ unsafe fn release_granules<T>(c: NonNull<ChunkHdr<T>>, gs: usize) -> usize {
 
 /// One slot class: its free list and chunks.
 struct ClassHeap<T> {
-    /// Head of the class-wide free list (threaded through each free box's second word).
-    free: Cell<*mut GcBox<T>>,
+    free: FreeList<T>,
     /// The chunk bump allocation draws from once the free list is empty, or null.
     cur: Cell<*mut ChunkHdr<T>>,
     /// Full chunks before this index cannot acquire fresh bump space until a
@@ -471,7 +546,7 @@ struct ClassHeap<T> {
 impl<T> ClassHeap<T> {
     const fn new() -> ClassHeap<T> {
         ClassHeap {
-            free: Cell::new(core::ptr::null_mut()),
+            free: FreeList::new(),
             cur: Cell::new(core::ptr::null_mut()),
             next_bump: Cell::new(0),
             #[cfg(feature = "hosted")]
@@ -547,16 +622,16 @@ impl<T: GcPayload> ObjHeap<T> {
     pub(super) fn absorb(&self, other: &Self, live: &LiveCount) {
         assert!(!core::ptr::eq(self, other), "cannot absorb the same heap");
         for (target, source) in self.classes.iter().zip(&other.classes) {
-            let mut head = source.free.replace(core::ptr::null_mut());
+            let mut head = source.free.head.replace(core::ptr::null_mut());
             if !head.is_null() {
                 let first = head;
                 unsafe {
                     while !free_next(head).is_null() {
                         head = free_next(head);
                     }
-                    set_free_next(head, target.free.get());
+                    set_free_next(head, target.free.head.get());
                 }
-                target.free.set(first);
+                target.free.head.set(first);
             }
             source.cur.set(core::ptr::null_mut());
             source.next_bump.set(0);
@@ -565,7 +640,7 @@ impl<T: GcPayload> ObjHeap<T> {
             for chunk in source.chunks().drain(..) {
                 unsafe {
                     let header = &mut *chunk.as_ptr();
-                    header.free_head = &target.free;
+                    header.free = &target.free;
                     header.live = live;
                     header.emptied = &self.emptied;
                     #[cfg(feature = "hosted")]
@@ -620,17 +695,12 @@ impl<T: GcPayload> ObjHeap<T> {
         // The mask keeps the class index in range without a bounds check; an out-of-range
         // class still fails in `alloc_slow`, which indexes `SLOT_SIZES`.
         let h = &self.classes[class & (MAX_CLASSES - 1)];
-        let p = h.free.get();
-        let p = if !p.is_null() {
-            unsafe {
-                let next = free_next(p);
-                prefetch(next);
-                h.free.set(next);
-                (*chunk_of(p)).used += 1;
+        let p = match h.free.take() {
+            Some(p) => {
+                unsafe { (*chunk_of(p)).used += 1 };
+                p
             }
-            p
-        } else {
-            self.alloc_slow(counters, class, max_bytes)?
+            None => self.alloc_slow(counters, class, max_bytes)?,
         };
         // A failed reservation has no slot whose eventual drop could undo this.
         let live = counters.live();
@@ -662,12 +732,8 @@ impl<T: GcPayload> ObjHeap<T> {
                 Some(c) => c,
                 None => {
                     #[cfg(feature = "hosted")]
-                    if self.relist_released(h) {
-                        let p = h.free.get();
-                        unsafe {
-                            h.free.set(free_next(p));
-                            (*chunk_of(p)).used += 1;
-                        }
+                    if let Some(p) = self.relist_released(h).then(|| h.free.take()).flatten() {
+                        unsafe { (*chunk_of(p)).used += 1 };
                         return Ok(p);
                     }
                     // This class has no room. A spare in a different class must
@@ -686,7 +752,7 @@ impl<T: GcPayload> ObjHeap<T> {
                     let c = raw.cast::<ChunkHdr<T>>();
                     unsafe {
                         c.as_ptr().write(ChunkHdr {
-                            free_head: &h.free,
+                            free: &h.free,
                             live,
                             emptied,
                             #[cfg(feature = "hosted")]
@@ -727,13 +793,10 @@ impl<T: GcPayload> ObjHeap<T> {
             let there = ((hdr.committed as usize - SLOTS_OFF) / size).min(hdr.slots as usize);
             let end = there.min(first + (Self::LISTED / size).clamp(1, first.max(1)));
             let c = NonNull::new_unchecked(c);
-            let mut next = core::ptr::null_mut();
             for p in (first + 1..end).rev().map(|i| slot(c, i)) {
                 core::ptr::addr_of_mut!((*p).weak).write(Cell::new(0));
-                set_free_next(p, next);
-                next = p;
+                h.free.push(p);
             }
-            h.free.set(next);
             hdr.bump = end as u32;
             hdr.used += 1;
             Ok(slot(c, first))
@@ -992,7 +1055,7 @@ impl<T> ObjHeap<T> {
             // backwards to push the fullest chunk's free slots last.
             // Trimming under pressure must not allocate a sorting buffer.
             chunks.sort_unstable_by_key(|c| core::cmp::Reverse(unsafe { c.as_ref().used }));
-            let mut head: *mut GcBox<T> = core::ptr::null_mut();
+            h.free.head.set(core::ptr::null_mut());
             for &c in chunks.iter().rev() {
                 let hdr = unsafe { c.as_ref() };
                 if hdr.used == 0 {
@@ -1007,12 +1070,10 @@ impl<T> ObjHeap<T> {
                     }
                     let b = slot(c, i);
                     if is_free(b) {
-                        unsafe { set_free_next(b, head) };
-                        head = b;
+                        unsafe { h.free.push(b) };
                     }
                 }
             }
-            h.free.set(head);
             h.next_bump.set(0);
             #[cfg(feature = "hosted")]
             h.next_released.set(0);
@@ -1029,7 +1090,6 @@ impl<T> ObjHeap<T> {
     #[cfg(feature = "hosted")]
     fn relist_released(&self, h: &ClassHeap<T>) -> bool {
         let gs = granule();
-        let mut head = h.free.get();
         let mut any = false;
         for &c in &h.chunks()[h.next_released.get()..] {
             h.next_released.set(h.next_released.get() + 1);
@@ -1045,16 +1105,14 @@ impl<T> ObjHeap<T> {
                 let b = slot(c, i);
                 unsafe {
                     (*b).weak.set(0);
-                    set_free_next(b, head);
+                    h.free.push(b);
                 }
-                head = b;
                 any = true;
             }
             if any {
                 break;
             }
         }
-        h.free.set(head);
         any
     }
 
@@ -1129,7 +1187,7 @@ impl<T> ObjHeap<T> {
     }
 
     /// Per slot class: `(chunks, slots in use, slots ever handed out, slot size)`.
-    pub(super) fn census(&self) -> [(usize, usize, usize, usize); MAX_CLASSES] {
+    pub(crate) fn census(&self) -> [(usize, usize, usize, usize); MAX_CLASSES] {
         core::array::from_fn(|k| {
             let h = &self.classes[k];
             let (mut used, mut bumped, mut size) = (0, 0, 0);
@@ -1168,7 +1226,7 @@ impl<T> Drop for ObjHeap<T> {
                     self.drops.counters.chunk_removed();
                     unsafe { chunk_free(chunk.as_ptr()) };
                 } else {
-                    hdr.free_head = core::ptr::null();
+                    hdr.free = core::ptr::null();
                     hdr.emptied = core::ptr::null();
                 }
             }
@@ -1185,7 +1243,7 @@ impl<T> Drop for ObjHeap<T> {
         // pointers would dangle once the owning heap is gone, so they are repointed at leaked
         // sinks (slots freed into the sink list are simply never reused).
         let mut sink: Option<&'static LiveCount> = None;
-        let mut free_sink: Option<&'static Cell<*mut u8>> = None;
+        let mut free_sink: Option<&'static FreeList<u8>> = None;
         let mut emptied_sink: Option<&'static Cell<u32>> = None;
         // (Of bytes, as a static thing is of no other type here. It is the same for all.)
         let mut teardown_sink: Option<&'static Teardown<u8>> = None;
@@ -1197,10 +1255,8 @@ impl<T> Drop for ObjHeap<T> {
                 } else {
                     keep_leaked_chunk(c.as_ptr() as usize);
                     hdr.live = *sink.get_or_insert_with(|| Box::leak(Box::new(LiveCount::new(0))));
-                    let sink: *const Cell<*mut u8> = *free_sink.get_or_insert_with(|| {
-                        Box::leak(Box::new(Cell::new(core::ptr::null_mut())))
-                    });
-                    hdr.free_head = sink.cast();
+                    let sink: *const FreeList<u8> = *free_sink.get_or_insert_with(|| Box::leak(Box::new(FreeList::new())));
+                    hdr.free = sink.cast();
                     hdr.emptied =
                         *emptied_sink.get_or_insert_with(|| Box::leak(Box::new(Cell::new(0))));
                     let sink: *const Teardown<u8> = *teardown_sink.get_or_insert_with(|| Box::leak(Box::new(Teardown::new())));
@@ -1272,7 +1328,7 @@ pub(super) unsafe fn free<T>(p: *mut GcBox<T>) {
     let chunk = chunk_of(p);
     let c = &mut *chunk;
     #[cfg(not(feature = "hosted"))]
-    if c.free_head.is_null() {
+    if c.free.is_null() {
         // No heap remains to reuse this slot. A weak handle, or the
         // implicit weak count of a queued destructor, still pins its own.
         c.used -= 1;
@@ -1282,10 +1338,8 @@ pub(super) unsafe fn free<T>(p: *mut GcBox<T>) {
         }
         return;
     }
-    let head = &*c.free_head;
     (*p).weak.set(0);
-    set_free_next(p, head.get());
-    head.set(p);
+    (*c.free).push(p);
     c.used -= 1;
     if c.used == 0 {
         let e = &*c.emptied;

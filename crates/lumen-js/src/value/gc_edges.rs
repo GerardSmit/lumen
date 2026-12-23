@@ -1,7 +1,7 @@
 //! Heap edges for cycle collection, visited in place: no handle is cloned and no property value
 //! is materialized. `Object`'s [`GcPayload`] impl is here: what the shared collector
 //! (`lumen_vm::collect`) traces and clears.
-use super::{heap, Callable, Exotic, Gc, GcBox, JsPacked, Object, Property, Props, Proto, Value};
+use super::{heap, Attributes, Callable, Exotic, Gc, GcBox, JsPacked, Object, PackedValue, Property, Props, Proto, Value};
 use lumen_vm::heap::{GcPayload, Visitor};
 use std::mem::ManuallyDrop;
 
@@ -16,10 +16,21 @@ unsafe impl GcPayload for Object {
 
     /// The head edges (prototype, call behavior) at `from == 0`, then property slots
     /// `from..from + limit` (packed elements, then entries).
-    #[inline]
+    #[inline(always)]
     fn trace<V: Visitor<Self>>(&self, from: usize, limit: usize, v: &mut V) -> Option<usize> {
         if from == 0 {
-            visit_object_head(self, v);
+            if let Some(proto) = &*self.proto {
+                v.strong(proto);
+            }
+            if !matches!(self.call, Callable::None) {
+                visit_call(&self.call, v);
+            }
+            if let Some(runs) = self.props.all_words(limit) {
+                for run in runs {
+                    run.iter().for_each(|w| visit_word(w, &mut |c| v.strong(c)));
+                }
+                return None;
+            }
         }
         self.props.visit_object_refs(from, limit, &mut |c| v.strong(c))
     }
@@ -57,13 +68,10 @@ unsafe impl GcPayload for Object {
     }
 }
 
-/// Visit the edges an object holds outside its property map: its prototype and the objects its
-/// call behavior references.
-fn visit_object_head<V: Visitor<Object>>(object: &Object, v: &mut V) {
-    if let Some(proto) = &*object.proto {
-        v.strong(proto);
-    }
-    match &object.call {
+/// Visit the objects that the call behavior of an object references.
+#[inline(never)]
+fn visit_call<V: Visitor<Object>>(call: &Callable, v: &mut V) {
+    match call {
         Callable::Bound(bound) => {
             v.strong(&bound.target);
             if let Value::Obj(object) = &bound.this {
@@ -159,14 +167,34 @@ impl Props {
         let total = packed.len() + entries;
         let end = total.min(from.saturating_add(limit));
         for i in from..end {
-            if let Some(i) = i.checked_sub(packed.len()) {
-                self.entry(i).visit_object_refs(f);
-            } else if let Some(p) = packed[i].obj_ptr() {
-                // SAFETY: a packed object word is a live handle; it is only borrowed.
-                f(&ManuallyDrop::new(unsafe { Gc::from_raw(p) }));
+            match i.checked_sub(packed.len()) {
+                Some(i) => self.entry(i).visit_object_refs(f),
+                None => visit_word(&packed[i], f),
             }
         }
         (end < total).then_some(end)
+    }
+}
+
+impl Props {
+    /// The words of all property slots when they are what [`Props::visit_object_refs`] visits, `limit` of
+    /// them at most.
+    #[inline(always)]
+    fn all_words(&self, limit: usize) -> Option<[&[PackedValue]; 3]> {
+        if self.entries.is_shared() || self.entries.is_noted() {
+            return None;
+        }
+        let packed = self.elems.packed_ref().unwrap_or(&[]);
+        let [near, rest] = self.entries.word_runs();
+        (packed.len() + near.len() + rest.len() <= limit).then_some([packed, near, rest])
+    }
+}
+
+#[inline(always)]
+fn visit_word(w: &PackedValue, f: &mut impl FnMut(&Gc)) {
+    if let Some(p) = w.obj_ptr() {
+        // SAFETY: a packed object word is a live handle; it is only borrowed.
+        f(&ManuallyDrop::new(unsafe { Gc::from_raw(p) }));
     }
 }
 
@@ -197,15 +225,17 @@ impl Property {
     }
 
     pub(crate) fn visit_object_refs(&self, f: &mut impl FnMut(&Gc)) {
-        if let Some(p) = self.packed.obj_ptr() {
-            // SAFETY: a packed object word is a live handle; it is only borrowed.
-            f(&ManuallyDrop::new(unsafe { Gc::from_raw(p) }));
-        }
-        if let Some(Value::Obj(object)) = self.getter() {
-            f(object);
-        }
-        if let Some(Value::Obj(object)) = self.setter() {
-            f(object);
+        visit_word(&self.packed, f);
+        self.meta.visit_object_refs(f);
+    }
+}
+
+impl Attributes {
+    fn visit_object_refs(&self, f: &mut impl FnMut(&Gc)) {
+        for v in self.accessors().into_iter().flat_map(|a| [&a.get, &a.set]).flatten() {
+            if let Value::Obj(object) = v {
+                f(object);
+            }
         }
     }
 }

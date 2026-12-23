@@ -357,6 +357,28 @@ impl<T: GcPayload> Visitor<T> for Counter<T> {
     }
 }
 
+/// What [`Counter`] does for the edges that payloads tell, when it joins nothing.
+struct Tally(Scope);
+
+impl<T: GcPayload> Visitor<T> for Tally {
+    #[inline(always)]
+    fn strong(&mut self, target: &GcBox<T>) {
+        if target.gc_within(self.0) {
+            target.gc_add_ref();
+        }
+    }
+    #[inline(always)]
+    fn weak(&mut self, target: &GcBox<T>) {
+        self.strong(target);
+    }
+    #[inline(always)]
+    fn guarded(&mut self, target: &GcBox<T>, _guard: &GcBox<T>) {
+        self.strong(target);
+    }
+    #[inline(always)]
+    fn reach(&mut self, _target: &GcBox<T>) {}
+}
+
 /// A trial cannot reclaim a guard outside its scope.
 #[inline]
 fn live_in_trial<T: GcPayload>(node: &GcBox<T>, scope: Scope) -> bool {
@@ -627,7 +649,7 @@ fn trace_step<T: GcPayload, H: CollectHost<T>>(
     m.holder_noted = noted;
     // SAFETY: a marked box is alive and nothing is released during marking.
     let node = unsafe { view(p) };
-    let next = T::trace(&node.borrow(), from, MARK_STEP, m);
+    let next = node.trace(from, MARK_STEP, m);
     if from == 0 {
         host.trace_node(&node, m);
     }
@@ -727,7 +749,7 @@ pub fn collect<T: GcPayload, H: CollectHost<T>>(heap: &Heap<T>, host: &mut H) ->
     // Count references between heap nodes.
     let mut counter = Counter::new(Scope::All);
     heap.for_each_live_gc(|node| {
-        T::trace(&node.borrow(), 0, usize::MAX, &mut counter);
+        node.trace(0, usize::MAX, &mut counter);
         host.count_node(node, &mut counter);
     });
     host.extra_edges(&mut counter);
@@ -853,6 +875,7 @@ fn examine<T: GcPayload, H: CollectHost<T>>(
 /// and those of them with weak edges.
 ///
 /// Nothing is released here: a box stays what it is told to be until the caller does something else.
+#[inline(always)]
 fn tell<T: GcPayload, H: CollectHost<T>>(
     heap: &Heap<T>,
     set: impl Iterator<Item = *const GcBox<T>> + Clone,
@@ -864,7 +887,7 @@ fn tell<T: GcPayload, H: CollectHost<T>>(
     for p in set.clone() {
         // SAFETY: here and below, a live box.
         let node = unsafe { view(p) };
-        T::trace(&node.borrow(), 0, usize::MAX, &mut counter);
+        node.trace(0, usize::MAX, &mut Tally(scope));
         host.count_node(&node, &mut counter);
     }
     host.extra_edges(&mut counter);
@@ -956,7 +979,7 @@ fn recheck<T: GcPayload>(garbage: &mut Vec<Gc<T>>, scoped: bool) -> Vec<Gc<T>> {
         _p: PhantomData,
     };
     for g in garbage.iter() {
-        T::trace(&g.borrow(), 0, usize::MAX, &mut counter);
+        g.trace(0, usize::MAX, &mut counter);
     }
     let mut m = Marker::new(false, scope);
     // A finalizer can allocate nodes outside the original candidate list.
@@ -972,7 +995,7 @@ fn recheck<T: GcPayload>(garbage: &mut Vec<Gc<T>>, scoped: bool) -> Vec<Gc<T>> {
             // SAFETY: held garbage or a box reachable from it, alive while `garbage` is held.
             let node = unsafe { view(p) };
             let mut from = 0;
-            while let Some(next) = T::trace(&node.borrow(), from, MARK_STEP, &mut m) {
+            while let Some(next) = node.trace(from, MARK_STEP, &mut m) {
                 from = next;
             }
             continue;

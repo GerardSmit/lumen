@@ -86,11 +86,9 @@ impl Interp {
     }
 }
 
-impl CollectHost<Object> for Part<'_> {
-    fn count_node(&mut self, o: &Gc, c: &mut Counter<Object>) {
-        if !o.gc_side() {
-            return;
-        }
+impl Part<'_> {
+    #[inline(never)]
+    fn count_tables(&self, o: &Gc, c: &mut Counter<Object>) {
         let ptr = Gc::as_ptr(o) as usize;
         let interp = &*self.interp;
         if interp.gc_pins.contains_key(&ptr) {
@@ -109,6 +107,15 @@ impl CollectHost<Object> for Part<'_> {
             }
         }
         interp.each_side_object(ptr, |o| c.edge(o));
+    }
+}
+
+impl CollectHost<Object> for Part<'_> {
+    #[inline(always)]
+    fn count_node(&mut self, o: &Gc, c: &mut Counter<Object>) {
+        if o.gc_side() {
+            self.count_tables(o, c);
+        }
     }
 
     fn extra_edges(&mut self, c: &mut Counter<Object>) {

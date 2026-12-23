@@ -367,7 +367,7 @@ fn verify<T: Counted>(nodes: &[Gc<T>], skipped: usize) -> Stats {
     let mut counter = Counter::new(Scope::Set);
     for node in nodes {
         T::prepare(node);
-        T::trace(&node.borrow(), 0, usize::MAX, &mut counter);
+        node.trace(0, usize::MAX, &mut counter);
     }
     let mut edges = Edges {
         verifying: true,
@@ -390,7 +390,7 @@ fn verify<T: Counted>(nodes: &[Gc<T>], skipped: usize) -> Stats {
             edges.head = node.gc_refs() as usize;
             edges.weak = false;
             edges.pending = false;
-            T::trace(&node.borrow(), 0, usize::MAX, &mut edges);
+            node.trace(0, usize::MAX, &mut edges);
             if edges.pending {
                 // Thread unresolved holders through their own scratch. The tail
                 // points to itself so every link also acts as a weak-sweep flag.
@@ -406,7 +406,7 @@ fn verify<T: Counted>(nodes: &[Gc<T>], skipped: usize) -> Stats {
         let mut index = pending;
         while index != 0 {
             let node = &nodes[index - 1];
-            T::trace(&node.borrow(), 0, usize::MAX, &mut edges);
+            node.trace(0, usize::MAX, &mut edges);
             let next = node.gc_refs() as usize;
             if next == index { break; }
             index = next;
