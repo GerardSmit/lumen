@@ -138,16 +138,8 @@ pub(super) fn install_number(it: &mut Interp) {
             .props
             .insert(name, Property::data(Value::Num(val), false, false, false));
     }
-    it.def_method(&ctor, "isNaN", 1, |_i, _this, args| {
-        Ok(Value::Bool(
-            matches!(arg(args, 0), Value::Num(n) if n.is_nan()),
-        ))
-    });
-    it.def_method(&ctor, "isFinite", 1, |_i, _this, args| {
-        Ok(Value::Bool(
-            matches!(arg(args, 0), Value::Num(n) if n.is_finite()),
-        ))
-    });
+    it.def_method(&ctor, "isNaN", 1, nf_number_is_nan);
+    it.def_method(&ctor, "isFinite", 1, nf_number_is_finite);
     it.def_method(&ctor, "isSafeInteger", 1, |_i, _this, args| {
         Ok(Value::Bool(
             matches!(arg(args, 0), Value::Num(n) if n.is_finite() && n.fract() == 0.0 && n.abs() <= 9007199254740991.0),
@@ -586,6 +578,16 @@ pub(crate) fn nf_number(i: &mut Interp, _this: Value, args: &[Value]) -> Result<
         Some(v) => ab(i.to_number(v))?,
     };
     maybe_box(i, Value::Num(n))
+}
+
+/// `Number.isNaN(value)`.
+pub(crate) fn nf_number_is_nan(_i: &mut Interp, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    Ok(Value::Bool(matches!(arg(args, 0), Value::Num(n) if n.is_nan())))
+}
+
+/// `Number.isFinite(value)`.
+pub(crate) fn nf_number_is_finite(_i: &mut Interp, _this: Value, args: &[Value]) -> Result<Value, Value> {
+    Ok(Value::Bool(matches!(arg(args, 0), Value::Num(n) if n.is_finite())))
 }
 
 /// `Number.isInteger(value)`.

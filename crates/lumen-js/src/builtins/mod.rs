@@ -8126,6 +8126,26 @@ pub(crate) fn nf_str_trim_end(i: &mut Interp, this: Value, args: &[Value]) -> Re
 
 // ---- String fast paths -----------------------------------------------------------------------
 
+pub(crate) fn nf_str_repeat(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
+    if let Some(v) = str_fast_this(StrFast::Repeat, &this, args) {
+        return Ok(v);
+    }
+    let s = this_string(i, &this)?;
+    let n = ab(i.to_number(&arg(args, 0)))?.trunc();
+    if n < 0.0 || n.is_infinite() {
+        return Err(i.make_error("RangeError", "invalid count value"));
+    }
+    let count = n as usize;
+    if size::repeat(s.len(), count, MAX_STR_LEN).is_err() {
+        return Err(i.make_error("RangeError", "Invalid string length"));
+    }
+    let out = s.repeat(count);
+    if s.ascii_hint() {
+        return Ok(Value::from_string(out));
+    }
+    Ok(Value::from_string(crate::jstr::canonicalize(&out).unwrap_or(out)))
+}
+
 /// The `String.prototype` methods with a pure fast path ([`str_fast`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum StrFast {
@@ -8141,6 +8161,7 @@ pub(crate) enum StrFast {
     TrimEnd,
     ToUpperCase,
     ToLowerCase,
+    Repeat,
 }
 
 /// The first index of `n` in `h`: a plain scan for a short search (`str::find`'s two-way
@@ -8210,6 +8231,18 @@ pub(crate) fn str_fast(k: StrFast, s: &crate::lstr::LStr, args: &[Value]) -> Opt
         StrFast::TrimStart => trimmed(s, true, false),
         StrFast::TrimEnd => trimmed(s, false, true),
         _ if !s.ascii_hint() => return None,
+        StrFast::Repeat => {
+            let n = fast_int_arg(args, 0)?;
+            // A longer one may be one too long.
+            const MOST: usize = 1 << 16;
+            let len = s.len().checked_mul(n as usize).filter(|&len| (0.0..=MOST as f64).contains(&n) && len <= MOST)?;
+            let mut short = [0u8; 64];
+            if let ([c], Some(run)) = (s.as_bytes(), short.get_mut(..len)) {
+                run.fill(*c);
+                return Some(Value::str(std::str::from_utf8(run).unwrap_or_default()));
+            }
+            Value::from_string(s.repeat(n as usize))
+        }
         StrFast::At => {
             let n = fast_int_arg(args, 0)?;
             let idx = if n < 0.0 { n + len as f64 } else { n };
@@ -8801,30 +8834,7 @@ fn install_string(it: &mut Interp) {
         }
         Ok(Value::from_string(s))
     });
-    it.def_method(&sp, "repeat", 1, |i, this, args| {
-        let s = this_string(i, &this)?;
-        let n = ab(i.to_number(&arg(args, 0)))?;
-        if n < 0.0 || n.is_infinite() {
-            return Err(i.make_error("RangeError", "invalid count value"));
-        }
-        let count = n as usize;
-        if size::repeat(s.len(), count, MAX_STR_LEN).is_err() {
-            return Err(i.make_error("RangeError", "Invalid string length"));
-        }
-        if s.ascii_hint() {
-            let len = s.len() * count;
-            let mut short = [0u8; 64];
-            if let ([c], Some(run)) = (s.as_bytes(), short.get_mut(..len)) {
-                run.fill(*c);
-                return Ok(Value::str(std::str::from_utf8(run).unwrap_or_default()));
-            }
-            return Ok(Value::from_string(s.repeat(count)));
-        }
-        let out = s.repeat(count);
-        Ok(Value::from_string(
-            crate::jstr::canonicalize(&out).unwrap_or(out),
-        ))
-    });
+    it.def_method(&sp, "repeat", 1, nf_str_repeat);
     it.def_method(&sp, "split", 2, nf_string_split);
     it.def_method(&sp, "at", 1, nf_str_at);
     it.def_method(&sp, "codePointAt", 1, nf_code_point_at);

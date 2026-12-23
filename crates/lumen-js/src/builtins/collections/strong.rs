@@ -80,6 +80,22 @@ pub(crate) fn set_delete(i: &mut Interp, this: Value, args: &[Value]) -> Result<
     delete(i, &this, args, "Set")
 }
 
+fn clear(i: &mut Interp, this: &Value, kind: &str) -> Result<Value, Value> {
+    let ptr = coll_ptr_kind(i, this, Some(kind))?;
+    if let Some(data) = i.map_data.get_mut(&ptr) {
+        data.clear();
+    }
+    Ok(Value::Undefined)
+}
+
+pub(crate) fn map_clear(i: &mut Interp, this: Value, _: &[Value]) -> Result<Value, Value> {
+    clear(i, &this, "Map")
+}
+
+pub(crate) fn set_clear(i: &mut Interp, this: Value, _: &[Value]) -> Result<Value, Value> {
+    clear(i, &this, "Set")
+}
+
 /// Map and Set share almost everything; `is_set` flips key/value handling and method names.
 pub(super) fn install_map_like(
     it: &mut Interp,
@@ -116,23 +132,7 @@ pub(super) fn install_map_like(
     it.def_method(&proto, "delete", 1, delete_fn);
     // clear/forEach/values/keys/entries/size are shared shapes but must brand-check the exact kind
     // (Set.prototype.clear rejects a Map and vice-versa), so select a kind-specific fn pointer.
-    let clear_fn: NativeFn = if is_set {
-        |i, this, _| {
-            let ptr = coll_ptr_kind(i, &this, Some("Set"))?;
-            if let Some(e) = i.map_data.get_mut(&ptr) {
-                e.clear();
-            }
-            Ok(Value::Undefined)
-        }
-    } else {
-        |i, this, _| {
-            let ptr = coll_ptr_kind(i, &this, Some("Map"))?;
-            if let Some(e) = i.map_data.get_mut(&ptr) {
-                e.clear();
-            }
-            Ok(Value::Undefined)
-        }
-    };
+    let clear_fn: NativeFn = if is_set { set_clear } else { map_clear };
     it.def_method(&proto, "clear", 0, clear_fn);
     let for_each_fn: NativeFn = if is_set {
         |i, this, a| collection_for_each(i, this, a, Some("Set"))

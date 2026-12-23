@@ -21,7 +21,7 @@ pub(crate) use iteration::{cursor_of, loop_over, word_entry, SEQUENCE};
 #[cfg(feature = "jit")]
 pub(crate) use super::collection_data::EntriesAt;
 #[cfg(feature = "jit")]
-pub(crate) use strong::{map_delete, set_delete};
+pub(crate) use strong::{map_clear, map_delete, set_clear, set_delete};
 #[cfg(feature = "jit")]
 pub(crate) use strong::{map_entries, map_keys, map_values, set_entries, set_values};
 use set_methods::install_set_methods;

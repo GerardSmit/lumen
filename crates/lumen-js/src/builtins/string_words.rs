@@ -46,6 +46,9 @@ pub(crate) fn word_fn(f: NativeFn) -> Option<WordFn> {
     if is(super::nf_str_trim) {
         return of(word_fast::<{ StrFast::Trim as u8 }>, 0, 0, Own);
     }
+    if is(super::nf_str_repeat) {
+        return of(word_fast::<{ StrFast::Repeat as u8 }>, 1, 1, Own);
+    }
     None
 }
 
@@ -56,8 +59,8 @@ pub(crate) fn own_word(v: Option<Value>) -> u64 {
 
 /// The methods [`str_fast`] knows, for as far as it does.
 unsafe extern "C" fn word_fast<const K: u8>(_: *mut u8, this: u64, a: u64, b: u64) -> u64 {
-    const KINDS: [StrFast; 6] =
-        [StrFast::StartsWith, StrFast::EndsWith, StrFast::Includes, StrFast::IndexOf, StrFast::Slice, StrFast::Trim];
+    const KINDS: [StrFast; 7] =
+        [StrFast::StartsWith, StrFast::EndsWith, StrFast::Includes, StrFast::IndexOf, StrFast::Slice, StrFast::Trim, StrFast::Repeat];
     let Some(&kind) = KINDS.iter().find(|k| **k as u8 == K) else { return JsPack::HOLE };
     let given = [a, b];
     let n = given.iter().take_while(|w| **w != JsPack::HOLE).count();

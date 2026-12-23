@@ -230,8 +230,10 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         if !self.may_call(body) || !self.takes() {
             return None;
         }
-        // One that a native runs for or passes on, or that does more than call, the helper makes.
-        let direct = !passes && (late.site)(body.q.whole(), at) && body.q.jit.native_at(at).is_none() && body.q.jit.math_at(at).is_none();
+        // One of a native or that a native passes on, or that does more than call, the helper makes. A
+        // function that does the work of a native is called as any other.
+        let native = to.is_none() && (body.q.jit.native_at(at).is_some() || body.q.jit.math_at(at).is_some());
+        let direct = !passes && !native && (late.site)(body.q.whole(), at);
         let (a, next, bail) = (i.a(), at + i.len as usize, body.bail.get());
         let mut operands = vec![callee, recv.unwrap_or(Iv::Nil)];
         operands.extend(&args);

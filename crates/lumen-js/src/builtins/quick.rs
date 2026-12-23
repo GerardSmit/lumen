@@ -3,10 +3,10 @@
 
 use super::array_fast::{array_at, array_concat, array_includes, array_index_of, array_join, array_shift, array_slice, finds_arrays, plain_len, shift_dense, store_len};
 use super::collection_data::CollectionKind;
-use super::collections::{borrowed, cursor_of, kept_word, map_delete, map_entries, map_keys, map_set_iter_next, map_values, set_delete, set_entries, set_values};
+use super::collections::{borrowed, cursor_of, kept_word, map_clear, map_delete, map_entries, map_keys, map_set_iter_next, map_values, set_clear, set_delete, set_entries, set_values};
 use super::string_words::own_word;
 use super::typedarray::{self, tad_fill, ta_set, ta_subarray};
-use super::primitives::nf_number;
+use super::primitives::{nf_number, nf_number_is_finite, nf_number_is_integer, nf_number_is_nan};
 use super::{ta_buffer_get, ta_bytelength_get, ta_byteoffset_get, array_splice, nf_array_pop, nf_object_entries, nf_object_keys, nf_object_values, norm_index, pop_dense};
 use crate::bytecode::shared::emit::layout::{is_collection, pop_word, ELEMENT_WRITES, ENTRY_WRITES, RECORD_WRITES, VIEW_WRITES};
 use crate::bytecode::shared::emit::records::Entries;
@@ -51,7 +51,7 @@ const fn iterates<const SET: bool, const KIND: u8>(native: NativeFn) -> Quick {
     Quick { makes, ..quick(native, cursor::<SET, KIND>, 0, 0, WordGives::Own, RECORD_WRITES) }
 }
 
-const COUNT: usize = 26;
+const COUNT: usize = 31;
 static QUICK: [Quick; COUNT] = {
     use WordGives::{Kept, Number, Own, Truth};
     [
@@ -81,6 +81,11 @@ static QUICK: [Quick; COUNT] = {
         quick(ta_bytelength_get, view_bytes, 0, 0, Number, &[]),
         in_place(quick(nf_array_pop, pop, 0, 0, Own, ELEMENT_WRITES), pop_word),
         quick(array_shift, shift, 0, 0, Own, ELEMENT_WRITES),
+        releasing(quick(map_clear, clear::<false>, 0, 0, Kept, ENTRY_WRITES)),
+        releasing(quick(set_clear, clear::<true>, 0, 0, Kept, ENTRY_WRITES)),
+        quick(nf_number_is_finite, |_, _, a| tests(a, f64::is_finite), 1, 1, Truth, &[]),
+        quick(nf_number_is_nan, |_, _, a| tests(a, f64::is_nan), 1, 1, Truth, &[]),
+        quick(nf_number_is_integer, |_, _, a| tests(a, |n| n.is_finite() && n.fract() == 0.0), 1, 1, Truth, &[]),
     ]
 };
 
@@ -119,7 +124,7 @@ pub(crate) fn word_fn(f: NativeFn) -> Option<WordFn> {
         [
             word::<0>, word::<1>, word::<2>, word::<3>, word::<4>, word::<5>, word::<6>, word::<7>, word::<8>, word::<9>, word::<10>,
             word::<11>, word::<12>, word::<13>, word::<14>, word::<15>, word::<16>, word::<17>, word::<18>, word::<19>, word::<20>, word::<21>,
-            word::<22>, word::<23>, word::<24>, word::<25>,
+            word::<22>, word::<23>, word::<24>, word::<25>, word::<26>, word::<27>, word::<28>, word::<29>, word::<30>,
         ];
     let at = find(f)?;
     let q = &QUICK[at];
@@ -494,6 +499,16 @@ fn delete<const SET: bool>(i: &mut Interp, this: &Value, args: &[Value]) -> Opti
     let data = i.entries_of_mut(this.as_obj()?).filter(|data| data.kind() == kind)?;
     let key = if matches!(args[0], Value::Num(0.0)) { &Value::Num(0.0) } else { &args[0] };
     Some(Value::Bool(data.remove(key)))
+}
+
+fn clear<const SET: bool>(i: &mut Interp, this: &Value, _: &[Value]) -> Option<Value> {
+    let kind = if SET { CollectionKind::Set } else { CollectionKind::Map };
+    i.entries_of_mut(this.as_obj()?).filter(|data| data.kind() == kind)?.clear();
+    Some(Value::Undefined)
+}
+
+fn tests(args: &[Value], what: impl Fn(f64) -> bool) -> Option<Value> {
+    Some(Value::Bool(matches!(args[0], Value::Num(n) if what(n))))
 }
 
 fn splice(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
