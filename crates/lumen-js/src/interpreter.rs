@@ -937,6 +937,9 @@ pub struct Interp {
     pub(crate) unit_strs: [Option<crate::lstr::LStr>; 256],
     /// The texts of numbers made last, by the bits of the number.
     pub(crate) number_texts: lumen_common::memo::Memo<crate::lstr::LStr>,
+    /// Texts joined more than once of the same parts.
+    pub(crate) joined_texts: lumen_common::memo::Memo<crate::bytecode::shared::lang::KeptText>,
+    pub(crate) joined_again: lumen_common::memo::Repeats,
     /// Recursion ceiling for this realm; [`MAX_EVAL_DEPTH`] unless the embedder lowered it.
     pub(crate) max_depth: u32,
     /// Per-class metadata (instance fields + whether the class extends another), keyed by the
@@ -2025,6 +2028,8 @@ impl Interp {
             depth_limit: 0,
             unit_strs: [const { None }; 256],
             number_texts: lumen_common::memo::Memo::new(),
+            joined_texts: lumen_common::memo::Memo::new(),
+            joined_again: Default::default(),
             max_depth: MAX_EVAL_DEPTH,
             class_info: Default::default(),
             ctor_plans: Default::default(),
@@ -4004,7 +4009,7 @@ impl Interp {
     ) -> Option<Option<R>> {
         let index = match lkey.as_str().as_bytes().first() {
             None | Some(0) => return None, // maybe an internal symbol key
-            Some(b) => b.is_ascii_digit(),
+            Some(_) => crate::value::canonical_index(lkey.as_str()),
         };
         let mut cur = Gc::as_ptr(o);
         loop {
@@ -4014,7 +4019,10 @@ impl Interp {
             if !b.ic_plain.get() || !matches!(b.exotic, Exotic::None) {
                 return None;
             }
-            let found = if index && !b.props.all_named() { b.props.get(lkey.as_str()) } else { self.str_key_slot(&b.props, lkey).and_then(|slot| b.props.entry_at(slot)) };
+            let found = match index {
+                Some(n) => b.props.find_index(n),
+                None => self.str_key_slot(&b.props, lkey).and_then(|slot| b.props.entry_at(slot)),
+            };
             if let Some(p) = found {
                 return (!p.accessor()).then(|| Some(read(p)));
             }

@@ -108,6 +108,23 @@ fn write_long(mut acc: u64, fold: u64, bytes: &[u8]) -> u64 {
     )
 }
 
+/// The hash that [`FxHasher`] gives one word, unless nothing was hashed so far: code with this alone calls
+/// nothing.
+#[inline(always)]
+pub fn hash_word(word: u64) -> Option<u64> {
+    #[cfg(feature = "hosted")]
+    let (seed, fold) = {
+        let fold = FOLD.load(Ordering::Acquire);
+        if fold == 0 {
+            return None;
+        }
+        (SEED.load(Ordering::Relaxed), fold)
+    };
+    #[cfg(not(feature = "hosted"))]
+    let (seed, fold) = seeds();
+    Some(folded_multiply(seed ^ word, fold))
+}
+
 pub struct FxHasher {
     acc: u64,
     fold: u64,

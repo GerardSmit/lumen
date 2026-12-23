@@ -28,7 +28,7 @@ fn vectors_match_ir_on_both_abis_with_baseline_and_host_features() {
         for features in [Features::default(), Features::host()] {
             for op in VECTOR_OPS {
                 let f = vector_op_function(op);
-                let config = Config { abi, features, traps: None };
+                let config = Config { abi, features, traps: None, short_calls: false };
                 let compiled = compile(&f, &config).unwrap();
                 let memory = crate::jitmem::ExecMemory::new(&compiled.code).unwrap();
                 for &(a, c) in &pairs {
@@ -71,7 +71,7 @@ fn lane_ops_match_ir() {
     let expected = lane_ops_expected(v, &scalars);
     for abi in [regs::win64(), regs::sysv()] {
         for features in [Features::default(), Features::host()] {
-            let compiled = compile(&f, &Config { abi, features, traps: None }).unwrap();
+            let compiled = compile(&f, &Config { abi, features, traps: None, short_calls: false }).unwrap();
             let memory = crate::jitmem::ExecMemory::new(&compiled.code).unwrap();
             let input = v.to_le_bytes();
             let mut out = vec![0xa5u8; 256];
@@ -139,10 +139,11 @@ fn aligned_loops_and_prefetch_execute_with_the_same_results() {
             abi,
             features: Features::default(),
             traps: None,
+            short_calls: false,
         };
         let c = compile_owned_aligned(f.clone(), &cfg, 64).unwrap();
         assert!(c.code.windows(2).any(|p| p == [0x0f, 0x18]));
-        let (mem, addrs) = load_aligned(&[c], 64, |_, _| None).unwrap();
+        let (mem, addrs) = load_at(&[c], 64, crate::jitmem::Place::Own, |_, _| None).unwrap();
         assert_eq!(addrs[0] % 64, 0);
         let input = [0u8; 16];
         assert_eq!(
@@ -206,6 +207,7 @@ fn full_vectors_survive_spills_calls_and_block_arguments() {
                 abi,
                 features: Features::default(),
                 traps: None,
+                short_calls: false,
             },
         )
         .unwrap();
@@ -257,6 +259,7 @@ fn checked_i32_uses_native_flags_and_matches_wrapped_results() {
                     abi,
                     features: Features::default(),
                     traps: None,
+                    short_calls: false,
                 },
             )
             .unwrap();
@@ -312,6 +315,7 @@ fn checked_i64_branch_fuses_to_jo_and_matches_wrapped_results() {
                     abi,
                     features: Features::default(),
                     traps: None,
+                    short_calls: false,
                 },
             )
             .unwrap();
@@ -392,6 +396,7 @@ fn split_loop_headers_rotate_and_empty_blocks_are_threaded() {
                 abi,
                 features: Features::default(),
                 traps: None,
+                short_calls: false,
             },
         )
         .unwrap();
@@ -439,6 +444,7 @@ fn branches_on_combined_compares_test_twice_without_setcc() {
                         abi,
                         features: Features::default(),
                         traps: None,
+                        short_calls: false,
                     },
                 )
                 .unwrap();
@@ -505,6 +511,7 @@ fn empty_forwarding_blocks_emit_nothing() {
                 abi,
                 features: Features::default(),
                 traps: None,
+                short_calls: false,
             },
         )
         .unwrap();
@@ -546,6 +553,7 @@ fn adds_with_live_operands_use_lea_and_wrap() {
                     abi,
                     features: Features::default(),
                     traps: None,
+                    short_calls: false,
                 },
             )
             .unwrap();
@@ -600,6 +608,7 @@ fn single_bit_tests_use_bt() {
                         abi,
                         features: Features::default(),
                         traps: None,
+                        short_calls: false,
                     },
                 )
                 .unwrap();
@@ -644,6 +653,7 @@ fn atomics_are_inline_and_sequentially_consistent() {
                     abi,
                     features: Features::default(),
                     traps: None,
+                    short_calls: false,
                 },
             )
             .unwrap();

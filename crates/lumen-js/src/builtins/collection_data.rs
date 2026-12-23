@@ -136,6 +136,29 @@ impl<P: Payload> Table<P> {
         true
     }
 
+    /// [`Self::word_at`] of a number, an object or a string as far as a few steps tell.
+    #[inline(always)]
+    fn word_near(&self, key: &PackedValue) -> Option<Option<u64>> {
+        use crate::fasthash::hash_word;
+        // SAFETY: a handle of that tag is a string.
+        if let Some(text) = unsafe { key.handle::<crate::lstr::LStr>(crate::value::PACK_STR) } {
+            let found = self.0.find_near(|| text.known_hash().map(str_key_hash), |stored| stored.bits() == key.bits())?;
+            // Another string there may have the same text, which only its hash rules out.
+            return (found.is_some() || self.0.is_indexed()).then(|| found.map(|entry| P::value(&entry.key, &entry.val).bits()));
+        }
+        let found = match key.as_num() {
+            Some(n) => {
+                let bits = lumen_vm::value::number_key(n);
+                self.0.find_near(|| hash_word(bits).map(|hash| near_integers(n, hash)), |stored| stored.bits() == bits)
+            }
+            None => {
+                let at = key.obj_ptr()? as usize;
+                self.0.find_near(|| hash_word(at as u64), |stored| stored.bits() == key.bits())
+            }
+        }?;
+        Some(found.map(|entry| P::value(&entry.key, &entry.val).bits()))
+    }
+
     /// The word of the value at the key of the word `key`.
     #[inline(always)]
     fn word_at(&self, key: &PackedValue) -> Option<u64> {
@@ -238,9 +261,10 @@ pub(crate) struct CollectionData {
 #[cfg(feature = "jit")]
 #[derive(Clone, Copy)]
 pub(crate) struct EntriesAt {
-    /// The byte that tells what it is, and that byte for a Set.
+    /// The byte that tells what it is, and that byte for a Set and a Map.
     pub(crate) kind: i32,
     pub(crate) set: u8,
+    pub(crate) map: u8,
     /// The pointer to the entries, and how many positions there are.
     pub(crate) entries: (i32, i32),
     /// The sequence number of the first position.
@@ -277,6 +301,7 @@ impl EntriesAt {
             Some(EntriesAt {
                 kind: CollectionData::KIND_OFFSET,
                 set: CollectionKind::Set as u8,
+                map: CollectionKind::Map as u8,
                 entries: (entries + ptr, entries + len),
                 first,
                 gaps: (gaps + ptr, gaps + len),
@@ -362,6 +387,17 @@ impl CollectionData {
         table!(&self.store, t => t.lookup(&key).map(PackedValue::bits))
     }
 
+    /// [`Self::word_at`] of a collection that is one of pairs or not, where a few steps tell what it is:
+    /// `None` when they do not.
+    #[inline(always)]
+    pub(crate) fn word_near(&self, pairs: bool, key: &PackedValue) -> Option<Option<u64>> {
+        match &self.store {
+            Store::Pairs(t) if pairs => t.word_near(key),
+            Store::Keys(t) if !pairs => t.word_near(key),
+            _ => None,
+        }
+    }
+
     /// [`Self::insert`] of copies, for a Set only `key`, unless that would release something: false
     /// then, with nothing changed.
     pub(crate) fn put(&mut self, key: &Value, value: &Value) -> bool {
@@ -384,6 +420,11 @@ impl CollectionData {
         table!(&self.store, t => t.0.find(hash, |stored| {
             matches!(&*stored.get(), Value::Str(value) if value.as_str() == key)
         }).is_some())
+    }
+
+    /// Make room for `more` entries.
+    pub(crate) fn reserve(&mut self, more: usize) {
+        table!(&mut self.store, t => t.0.reserve(more))
     }
 
     pub(crate) fn insert(&mut self, key: Value, value: Value) {
@@ -458,21 +499,22 @@ fn word_hash(key: &PackedValue) -> Option<(u64, u64)> {
 #[inline(always)]
 fn number_hash(n: f64) -> u64 {
     let mut hash = FxHasher::default();
-    let bits = if n.is_nan() {
-        f64::NAN.to_bits()
-    } else if n == 0.0 {
-        0
-    } else {
-        n.to_bits()
-    };
-    hash.write_u64(bits);
-    let index = n as u32;
-    if n >= 0.0 && f64::from(index) == n {
+    hash.write_u64(lumen_vm::value::number_key(n));
+    near_integers(n, hash.finish())
+}
+
+/// The hash of the number `n` in a collection, of the one `hash` that its key has.
+#[inline(always)]
+fn near_integers(n: f64, hash: u64) -> u64 {
+    /// An integer below 2^52 is in the lowest bits of its sum with this.
+    const INTEGER_BITS: f64 = 4_503_599_627_370_496.0;
+    let index = (n + INTEGER_BITS).to_bits() as u32;
+    if f64::from(index) == n {
         // Nearby integers land in nearby index slots (cache locality for ids and counters); the
         // seeded upper half still diverges every longer probe sequence.
-        return hash.finish() & !0xFFFF_FFFF | u64::from(index);
+        return hash & !0xFFFF_FFFF | u64::from(index);
     }
-    hash.finish()
+    hash
 }
 
 #[inline(always)]

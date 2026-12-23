@@ -6,14 +6,18 @@
 //! loop goes on in native code as soon as there is some.
 //!
 //! The builtin stays in charge of everything else: it checks its arguments, makes the result and
-//! runs the first calls itself. A walk has no line in stack traces ([`is_walk`]).
+//! runs the first calls itself. A walk has no line of its own in stack traces ([`shown`]).
+//!
+//! Native code that knows the builtin and its callback enters the walk itself
+//! ([`Thread::note_stand_in`](lumen_vm::bytecode::Thread::note_stand_in)): with the arguments of the
+//! method and the array, from which it starts at the first element.
 use super::*;
 use crate::ast::{Function, Stmt};
 use crate::value::{Callable, Exotic};
 use std::cell::OnceCell;
 
-/// A method's loop from index `k` to `n` of the array `a` with the callback `f`. It gives what the
-/// method gives, `r` for those that build something.
+/// A method's loop from index `k` to `n` of the array `a` with the callback `f`, over all of it when
+/// there is no `n`. It gives what the method gives, `r` for those that build something.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Walk {
     ForEach,
@@ -33,9 +37,15 @@ pub(crate) enum Walk {
     /// A stable merge sort of `a` by the comparator `f`: `r` and `j` are lists of the indices up to
     /// `n`, and it gives the one that has them in order.
     Sort,
+    /// `ForEach` of the Set `a`, which a loop over it goes through as the method does.
+    Values,
+    /// `ForEach` of the Map `a`.
+    Entries,
+    /// `From` for what a loop over `a` finds, which may change on the way.
+    Each,
 }
 
-const COUNT: usize = 11;
+const COUNT: usize = 14;
 
 /// Runs of eight by insertion, then merges of runs that are not in order as they are.
 const SORT: &str = "function w(f,a,n,k,p,q){\"use strict\";\
@@ -46,7 +56,7 @@ if(m<e&&+f(a[p[m-1]],a[p[m]])>0){while(x<m&&y<e)q[z++]=+f(a[p[x]],a[p[y]])>0?p[y
 while(x<m)q[z++]=p[x++];while(y<e)q[z++]=p[y++]}const t=p;p=q;q=t}\
 return p}";
 
-/// A name no function in source text has.
+/// How the names of walks start, as those of no function in source text do. What the loop is of follows.
 const NAME: &str = "%walk%";
 
 impl Walk {
@@ -60,15 +70,61 @@ impl Walk {
             Walk::Every => (has, "if(!f(v,k,a))return false", "return true"),
             Walk::Find => ("", "if(f(v,k,a))return v", ""),
             Walk::FindIndex => ("", "if(f(v,k,a))return k", "return -1"),
+            // Holes at the end are part of the length only.
+            Walk::Map if !whole => (has, "r[k]=f(v,k,a)", "if(r.length!==n)r.length=n;return r"),
             Walk::Map => (has, "r[k]=f(v,k,a)", "return r"),
             Walk::Filter => (has, "if(f(v,k,a))r[j++]=v", "return r"),
             Walk::Reduce => (has, "r=f(r,v,k,a)", "return r"),
             Walk::FlatMap => (has, "j(r,f(v,k,a))", "return r"),
             Walk::From => ("", "r[k]=f(v,k)", "return r"),
             Walk::Sort => return SORT.into(),
+            Walk::Values => return through("f(v,v,a)", ""),
+            Walk::Entries => return through("f(v[1],v[0],a)", ""),
+            Walk::Each => return through("r[k]=f(v,k++)", "return r"),
         };
-        format!("function w(f,a,n,k,r,j){{\"use strict\";for(;k<n;k++){{const v=a[k];{has}{each}}}{end}}}")
+        let takes = if self == Walk::Reduce { "f,r,a,n,k" } else { "f,a,n,k,r,j" };
+        let made = match self {
+            Walk::Map => "r=[];",
+            Walk::Filter => "r=[];j=0;",
+            _ => "",
+        };
+        let all = if whole { String::new() } else { format!("if(n===undefined){{{made}n=a.length;k=0}}") };
+        format!("function w({takes}){{\"use strict\";{all}for(;k<n;k++){{const v=a[k];{has}{each}}}{end}}}")
     }
+
+    /// Whether it is right for every array that the method may be called on.
+    fn general(self) -> bool {
+        !matches!(self, Walk::Values | Walk::Entries | Walk::Each)
+    }
+
+    /// What it takes, in its order.
+    pub(super) fn args(self, f: Value, a: Value, [n, k]: [Value; 2], r: Value, j: Value) -> [Value; 6] {
+        if self == Walk::Reduce { [f, r, a, n, k, j] } else { [f, a, n, k, r, j] }
+    }
+
+    /// The method as stack traces name it.
+    fn method(self) -> &'static str {
+        match self {
+            Walk::ForEach => "Array.forEach",
+            Walk::Some => "Array.some",
+            Walk::Every => "Array.every",
+            Walk::Find => "Array.find",
+            Walk::FindIndex => "Array.findIndex",
+            Walk::Map => "Array.map",
+            Walk::Filter => "Array.filter",
+            Walk::Reduce => "Array.reduce",
+            Walk::FlatMap => "Array.flatMap",
+            Walk::From | Walk::Each => "Function.from",
+            Walk::Sort => "Array.sort",
+            Walk::Values => "Set.forEach",
+            Walk::Entries => "Map.forEach",
+        }
+    }
+}
+
+/// A walk that is a loop over `a` itself.
+fn through(each: &str, end: &str) -> String {
+    format!("function w(f,a,n,k,r,j){{\"use strict\";for(const v of a){each};{end}}}")
 }
 
 /// The walks made, by callback, and the functions they are copies of.
@@ -106,14 +162,17 @@ fn key(callback: &Rc<Function>, op: Walk, whole: bool) -> (usize, u8) {
     (Rc::as_ptr(callback) as usize, 2 * op as u8 + u8::from(whole))
 }
 
-/// The walks kept: a callback whose walk made room for another gets a new one.
+/// The walks kept, and those that native code enters besides: a callback whose walk made room for
+/// another gets a new one.
 const KEPT: usize = 128;
 /// Calls of a callback, made or to come, that are worth a loop of its own.
 const CALLS: u32 = 200;
 
-/// Whether `o`, a function object of a frame, is a walk.
-pub(crate) fn is_walk(o: &Gc) -> bool {
-    o.try_borrow().is_ok_and(|b| matches!(&b.call, Callable::User(u) if u.func.name.as_deref() == Some(NAME)))
+/// The method that `o`, a function object of a frame, is the walk of, if it is one.
+pub(crate) fn shown(o: &Gc) -> Option<String> {
+    let b = o.try_borrow().ok()?;
+    let Callable::User(u) = &b.call else { return None };
+    u.func.name.as_deref()?.strip_prefix(NAME).map(str::to_string)
 }
 
 /// Whether elements of `o` are found the way the bytecode finds them, with no code to run.
@@ -122,8 +181,8 @@ fn plain(i: &Interp, o: &Gc) -> bool {
 }
 
 /// The walk `op` of `callback` over `o`, if it is one over a list of the program, when `left` more
-/// calls are worth one, or why not.
-pub(super) fn of(i: &mut Interp, op: Walk, callback: &Value, o: Option<&Gc>, left: u64) -> Result<Value, No> {
+/// calls are worth one, or why not. With it whether it is for any array.
+pub(super) fn of(i: &mut Interp, op: Walk, callback: &Value, o: Option<&Gc>, left: u64) -> Result<(Value, bool), No> {
     let Value::Obj(c) = callback else { return Err(No::Never) };
     // Every index of a typed array has an element, which only the engine reads.
     let whole = o.is_some_and(|o| i.typed_arrays.contains_key(&(Gc::as_ptr(o) as usize)));
@@ -140,7 +199,7 @@ pub(super) fn of(i: &mut Interp, op: Walk, callback: &Value, o: Option<&Gc>, lef
     let func = match &c.borrow().call {
         Callable::User(u) => {
             if let Some(&at) = i.vm_shared.walks.at.get(&key(&u.func, op, whole)) {
-                return Ok(i.vm_shared.walks.of[at].walk.clone());
+                return Ok((i.vm_shared.walks.of[at].walk.clone(), !whole && op.general()));
             }
             u.func.clone()
         }
@@ -150,18 +209,20 @@ pub(super) fn of(i: &mut Interp, op: Walk, callback: &Value, o: Option<&Gc>, lef
     let made = Made { callback: func, op, whole, walk: walk.clone() };
     let walks = &mut i.vm_shared.walks;
     let name = key(&made.callback, op, whole);
-    let at = if walks.of.len() < KEPT {
-        walks.of.push(made);
-        walks.of.len() - 1
-    } else {
-        let at = walks.next % KEPT;
+    let count = walks.of.len();
+    let idle = |at: &usize| walks.of[*at].walk.as_obj().is_none_or(|w| Gc::strong_count(w) == 1);
+    let room = if count < KEPT { None } else { (0..count).map(|k| (walks.next + k) % count).find(idle) };
+    let at = if let Some(at) = room {
         walks.next = at + 1;
         let old = std::mem::replace(&mut walks.of[at], made);
         walks.at.remove(&key(&old.callback, old.op, old.whole));
         at
+    } else {
+        walks.of.push(made);
+        count
     };
     walks.at.insert(name, at);
-    Ok(walk)
+    Ok((walk, !whole && op.general()))
 }
 
 /// How native code that runs the callback of `filter` or `map` in place makes the result.
@@ -213,7 +274,7 @@ fn make(i: &mut Interp, op: Walk, whole: bool) -> Option<Value> {
         }
     };
     let mut f = (*source).clone();
-    f.name = Some(NAME.into());
+    f.name = Some(format!("{NAME}{}", op.method()).into());
     f.code = OnceCell::new();
     f.fn_maps = OnceCell::new();
     let f = Rc::new(f);

@@ -9,16 +9,16 @@ use super::ast::FnKind;
 use std::fmt;
 
 /// Tag bits for [`TKind::Tags`]: bit `n` is the boxed `Value` tag `n` (`Value::Undefined` 0 …
-/// `Value::Obj` 8), so a check is `(1 << tag) & mask != 0`.
+/// `Value::Obj` 11), so a check is `(1 << tag) & mask != 0`.
 pub mod tag {
     pub const UNDEFINED: u16 = 1 << 0;
     pub const NULL: u16 = 1 << 2;
     pub const BOOL: u16 = 1 << 3;
     pub const NUM: u16 = 1 << 4;
-    pub const BIGINT: u16 = 1 << 5;
-    pub const STR: u16 = 1 << 6;
-    pub const SYM: u16 = 1 << 7;
-    pub const OBJ: u16 = 1 << 8;
+    pub const BIGINT: u16 = 1 << 8;
+    pub const SYM: u16 = 1 << 9;
+    pub const STR: u16 = 1 << 10;
+    pub const OBJ: u16 = 1 << 11;
     pub const ALL: u16 = UNDEFINED | NULL | BOOL | NUM | BIGINT | STR | SYM | OBJ;
 }
 

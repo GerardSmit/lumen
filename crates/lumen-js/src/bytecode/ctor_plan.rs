@@ -902,7 +902,7 @@ impl Instances {
             fields: self.plan.slots.iter().map(field).collect(),
             by: Some(RecordBy {
                 reg: a,
-                word: (8, self.class.as_ptr() as usize as u64),
+                word: (super::shared::emit::TAG_OBJ, self.class.as_ptr() as usize as u64),
                 flags: self.flags.iter().map(|f| f.as_ptr().cast_const()).collect(),
             }),
             next: Some(next),
@@ -914,7 +914,7 @@ impl Instances {
 #[cfg(feature = "jit")]
 impl lumen_vm::bytecode::jit::RecordKind for Instances {
     fn tag(&self) -> u8 {
-        8
+        super::shared::emit::TAG_OBJ
     }
 
     fn field(&self, q: *const u8, k: usize) -> Option<usize> {

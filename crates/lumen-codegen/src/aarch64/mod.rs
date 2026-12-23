@@ -21,6 +21,7 @@ pub mod regs;
 
 use crate::cfg::Cfg;
 use crate::ir::{Function, Signature, Type};
+use crate::jitmem::{ExecMemory, Place};
 use crate::legalize::{legalize, split_critical_edges, Legal};
 use asm::{Asm, LdSt, PairMode, FP, LR, SP};
 use lower::ArgLoc;
@@ -52,15 +53,17 @@ impl Config {
 pub fn load(
     compiled: &[Compiled],
     resolve: impl Fn(u32, &[u64]) -> Option<u64>,
-) -> Result<(crate::jitmem::ExecMemory, Vec<u64>), String> {
-    load_aligned(compiled, 16, resolve)
+) -> Result<(ExecMemory, Vec<u64>), String> {
+    load_at(compiled, 16, Place::Own, resolve)
 }
 
-pub fn load_aligned(
+/// [`load`] with entries at multiples of `alignment`, at `place`.
+pub fn load_at(
     compiled: &[Compiled],
     alignment: usize,
+    place: Place,
     resolve: impl Fn(u32, &[u64]) -> Option<u64>,
-) -> Result<(crate::jitmem::ExecMemory, Vec<u64>), String> {
+) -> Result<(ExecMemory, Vec<u64>), String> {
     if !matches!(alignment, 16 | 64) {
         return Err("aarch64: entry alignment must be 16 or 64".into());
     }
@@ -78,7 +81,7 @@ pub fn load_aligned(
         len += c.code.len();
     }
     let mut result = Ok(Vec::new());
-    let mem = crate::jitmem::ExecMemory::with_len(len, |buf, base| {
+    let mut fill = |buf: &mut [u8], base: u64| {
         if !(base as usize).is_multiple_of(alignment) {
             result = Err("aarch64: executable allocator did not honor entry alignment".into());
             return;
@@ -97,7 +100,14 @@ pub fn load_aligned(
             }
         }
         result = Ok(addrs);
-    })?;
+    };
+    let mem = match place {
+        Place::Own => ExecMemory::with_len(len, fill)?,
+        Place::Thread => match ExecMemory::in_thread([len, 0], |[buf, _], [base, _]| fill(buf, base)) {
+            Err(e) if e == crate::jitmem::EXEC_EXHAUSTED => ExecMemory::with_len(len, fill)?,
+            mem => mem?,
+        },
+    };
     Ok((mem, result?))
 }
 
@@ -167,6 +177,7 @@ pub fn compile_owned_aligned(
         direct_calls,
         symbol_loads,
         stack: frame.bytes(),
+        ..Default::default()
     })
 }
 

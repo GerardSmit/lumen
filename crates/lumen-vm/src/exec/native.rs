@@ -45,9 +45,15 @@ pub struct Loaded {
     pub len: usize,
     /// The start of the machine code (null on wasm32).
     pub start: *const u8,
+    /// Where the code that rarely runs is, and its bytes, if it is not with the rest.
+    pub rare: (*const u8, usize),
 }
 
-/// The function a generated entry is called through: `extern "C" fn(frame) -> exit word`.
+/// The function a generated entry is called through: `fn(frame) -> exit word` of the convention of
+/// [`Signature::own`](lumen_codegen::ir::Signature::own).
+#[cfg(target_arch = "x86_64")]
+pub type Entry<F> = unsafe extern "sysv64" fn(*mut F) -> u64;
+#[cfg(not(target_arch = "x86_64"))]
 pub type Entry<F> = unsafe extern "C" fn(*mut F) -> u64;
 
 pub use backend::{code_bytes, config, generate, load, stack_bytes, Config, Payload};
@@ -93,6 +99,8 @@ mod backend {
             },
             None => native,
         };
+        #[cfg(target_arch = "x86_64")]
+        let native = native::Config { short_calls: true, ..native };
         #[cfg(target_arch = "arm")]
         let _ = features;
         Config { native, alignment }
@@ -116,7 +124,8 @@ mod backend {
         p.stack as usize
     }
 
-    /// Place `compiled` in executable memory, resolving import `id` with `resolve(id, addrs)`
+    /// Place `compiled` among the code of this thread, which alone runs it, resolving import `id` with
+    /// `resolve(id, addrs)`
     /// (`addrs[0]` is the function's own address). When executable memory is exhausted,
     /// `evict(bytes)` may free some (returning whether it did) and the load is retried.
     pub fn load(
@@ -127,7 +136,8 @@ mod backend {
     ) -> Result<Loaded, String> {
         let compiled = [compiled];
         let alignment = cfg.alignment;
-        let mut loaded = native::load_aligned(&compiled, alignment, resolve);
+        let place = || native::load_at(&compiled, alignment, lumen_os::jitmem::Place::Thread, resolve);
+        let mut loaded = place();
         for round in 0..EVICT_ROUNDS {
             if !matches!(&loaded, Err(e) if e == lumen_os::jitmem::EXEC_EXHAUSTED) {
                 break;
@@ -135,13 +145,14 @@ mod backend {
             if !evict(lumen_os::jitmem::last_failed_len().max(1) << round) {
                 break;
             }
-            loaded = native::load_aligned(&compiled, alignment, resolve);
+            loaded = place();
         }
         let (mem, addrs) = loaded?;
         Ok(Loaded {
             entry: addrs[0] as usize,
-            len: mem.len(),
+            len: mem.parts()[0].1,
             start: mem.as_ptr(),
+            rare: mem.parts()[1],
             keep: Box::new(mem),
         })
     }
@@ -203,6 +214,7 @@ mod backend {
             entry: index as usize,
             len: 0,
             start: std::ptr::null(),
+            rare: (std::ptr::null(), 0),
         })
     }
 }

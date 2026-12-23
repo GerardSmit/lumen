@@ -54,6 +54,10 @@ pub struct Asm {
     fixups: Vec<Fixup>,
     short: Vec<bool>,
     jumps: usize,
+    /// Where the code that rarely runs starts, which may be placed away from the rest.
+    pub cut: Option<usize>,
+    /// The displacements from one part to the other, and whether they are to the second.
+    pub across: Vec<(usize, bool)>,
 }
 
 pub const RAX: u8 = 0;
@@ -73,6 +77,8 @@ impl Asm {
             fixups: Vec::new(),
             short,
             jumps: 0,
+            cut: None,
+            across: Vec::new(),
         }
     }
 
@@ -350,15 +356,24 @@ impl Asm {
     /// Resolve every fixup. Returns, per jump, whether its displacement fits in 8 bits.
     pub fn finish(&mut self) -> Result<Vec<bool>, String> {
         let mut fits = vec![false; self.jumps];
+        let behind = |at: usize| self.cut.is_some_and(|cut| at >= cut);
         for f in &self.fixups {
             let target = self.labels[f.label].ok_or("x64: unbound label")? as i64;
+            let from = match f.kind {
+                Kind::Table(base) => self.labels[base].ok_or("x64: unbound label")?,
+                _ => f.pos,
+            };
+            let across = behind(from) != behind(target as usize);
+            if across {
+                self.across.push((f.pos, behind(target as usize)));
+            }
             match f.kind {
                 Kind::Rel32 => {
                     let d = target - f.end as i64;
                     let d = i32::try_from(d).map_err(|_| "x64: displacement out of range")?;
                     self.buf[f.pos..f.pos + 4].copy_from_slice(&d.to_le_bytes());
                     if let Some(j) = f.jump {
-                        fits[j] = i8::try_from(d).is_ok();
+                        fits[j] = !across && i8::try_from(d).is_ok();
                     }
                 }
                 Kind::Rel8 => {

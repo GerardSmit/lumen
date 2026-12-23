@@ -85,7 +85,7 @@ pub struct PackLayoutInfo {
 impl PackLayoutInfo {
     /// Whether every word but those of numbers is not a number as an F64.
     pub fn nans(&self) -> bool {
-        let nan = |(t, &w): (usize, &u64)| t as u8 == self.num_tag || f64::from_bits(w).is_nan();
+        let nan = |(t, &w): (usize, &u64)| t as u8 == self.num_tag || w == 0 || f64::from_bits(w).is_nan();
         self.word_size == 8 && self.by_tag.iter().enumerate().all(nan)
     }
 
@@ -117,7 +117,33 @@ impl PackLayoutInfo {
         // The numbers with a sign end where the least word that is none starts without its own.
         let least = self.by_tag.iter().copied().filter(|&w| w != 0).min()?;
         let one = self.by_tag.iter().filter(|&&w| w == most).count() == 1 && most != self.hole;
-        (one && self.word_size == 8 && self.payload_mask.wrapping_add(1).is_power_of_two() && most == least | 1 << 63).then_some((shift, bits))
+        (one && self.word_size == 8 && self.payload_mask.wrapping_add(1).is_power_of_two() && most >= least | 1 << 63).then_some((shift, bits))
+    }
+
+    /// The value tags (bit `t`) there are, if every one is below 64.
+    pub fn tags(&self) -> Option<u64> {
+        let all = self.by_tag.iter().enumerate().filter(|&(t, &w)| w != 0 || t as u8 == self.num_tag);
+        (self.by_tag.len() <= 64).then(|| all.fold(0, |m, (t, _)| m | 1 << t))
+    }
+
+    /// The least tag bits of a word, shifted down, when a value tag is what the bits of its word are
+    /// above them: the lowest three, and 8 for a word with a sign.
+    pub fn first(&self) -> Option<u64> {
+        let first = self.by_tag.iter().copied().filter(|&w| w != 0).min()? >> self.tag_shift;
+        let is = |(t, &w): (usize, &u64)| {
+            let x = (w >> self.tag_shift).wrapping_sub(first);
+            w == 0 || (x & 7 | x >> 12) == t as u64
+        };
+        (self.word_size == 8 && self.tag_shift == 48 && self.by_tag.iter().enumerate().all(is)).then_some(first)
+    }
+
+    /// The least word of a value with a tag in `tags`, when no other word is above it.
+    pub fn from(&self, tags: u64) -> Option<u64> {
+        let of = |inside: bool| self.by_tag.iter().copied().enumerate().filter(move |&(t, w)| w != 0 && (t < 64 && tags >> t & 1 != 0) == inside);
+        let least = of(true).map(|(_, w)| w).min()?;
+        // Numbers with a sign end where the tags with one start.
+        let signed = self.by_tag.iter().copied().filter(|&w| w != 0).min()? | 1 << 63;
+        (self.word_size == 8 && least >= signed && of(false).all(|(_, w)| w < least)).then_some(least)
     }
 }
 
@@ -586,10 +612,7 @@ macro_rules! pack_spec {
         const _: () = {
             assert!($crate::value::valid_tags(&[$($imm_pack,)* $bool_pack, $($h_pack,)*]));
             assert!($bool_tag == <$V as $crate::value::VmValue>::BOOL_TAG);
-            assert!(
-                $name::TAG_COUNT == [$($imm_tag,)* $bool_tag, $num_tag, $($h_tag,)*].len(),
-                "Value tags must be dense from 0"
-            );
+            assert!($name::TAG_COUNT <= 64);
         };
 
         // Every variant below is an immediate or a direct handle.

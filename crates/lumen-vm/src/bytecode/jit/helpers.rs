@@ -53,6 +53,19 @@ unsafe fn tell<L: Lang>(f: *mut Frame<L>) {
     while !std::ptr::eq(at, first) && (*at.sub(1)).tail.late != 0 {
         at = at.sub(1);
     }
+    // A function without handlers of its own was entered with those there are after it.
+    let (mut k, mut hands) = (f, th.handlers.len());
+    loop {
+        let t = &mut (*k).tail;
+        if t.call().is_none() && proto(k).jit.catches.get() {
+            hands = t.hands;
+        }
+        t.hands = hands;
+        if std::ptr::eq(k, at) {
+            break;
+        }
+        k = k.sub(1);
+    }
     loop {
         if super::words::tell(lang, th, at) {
             if at == f {
@@ -67,20 +80,21 @@ unsafe fn tell<L: Lang>(f: *mut Frame<L>) {
         let from: *const Proto<L> = caller.proto();
         let closure = t.closure as *const Closure<L>;
         let p: *const Proto<L> = &*(*closure).proto;
-        let handlers = th.handlers.len() as u32;
+        let handlers = t.hands as u32;
+        let base = (*at).slots.offset_from(th.stack.as_ptr()) as usize;
         th.frames.push(crate::bytecode::thread::Frame {
             closure,
-            func: t.base as u32 - 1,
-            base: t.base as u32,
-            extent: t.base as u32 + (*p).max_stack as u32,
+            func: base as u32 - 1,
+            base: base as u32,
+            extent: base as u32 + (*p).max_stack as u32,
             pc: 0,
             nvarargs: 0,
             handlers,
             want: t.late as i32 - 1,
             tails: t.tails,
         });
-        (late.enter)(lang, &th.stack[t.base - 1], &*p, &*from, t.at as usize - 1);
-        t.late = 0;
+        (late.enter)(lang, &th.stack[base - 1], &*p, &*from, t.at as usize - 1);
+        (t.base, t.late) = (base, 0);
         if at == f {
             return;
         }
@@ -96,7 +110,10 @@ pub(super) unsafe extern "C" fn h_tell<L: Lang>(f: *mut Frame<L>) {
 pub(super) type HTell<L> = unsafe extern "C" fn(*mut Frame<L>);
 
 #[inline(always)]
-unsafe fn proto<'a, L: Lang>(f: *mut Frame<L>) -> &'a Proto<L> {
+pub(super) unsafe fn proto<'a, L: Lang>(f: *mut Frame<L>) -> &'a Proto<L> {
+    if L::JIT_LATE.is_some() {
+        return &(*(*f).tail.closure.cast::<Closure<L>>()).proto;
+    }
     &*(*f).chunk
 }
 
@@ -266,7 +283,7 @@ pub(super) unsafe fn follow_tails<L: Lang>(f: *mut Frame<L>, mut word: u64) -> (
         // debugger requests and a nested callee's exit to normal dispatch.
         if frame.base != frame.func + 1 || th.attention != 0 || (L::CALL_RECEIVER && frame.func == 0)
             || (*f).slots != th.stack.as_mut_ptr().add(base)
-            || !std::ptr::eq((*f).chunk, frame.proto())
+            || !std::ptr::eq(proto(f), frame.proto())
         {
             break;
         }
@@ -604,14 +621,66 @@ unsafe fn insn_of<L: Lang>(p: &Proto<L>, pc: usize, op: Op) -> Insn {
 /// 1 when the op needs its helper (nothing changed). Only the op's operands are in their slots.
 pub(super) unsafe extern "C" fn h_fast<L: Lang, const OP: u8>(f: *mut Frame<L>, pc: u32) -> u32 {
     let op = Op::from_u8(OP).expect("core op");
-    // A name is found through the running frame.
-    let (lang, th) = if matches!(op, Op::GetIndex | Op::SetIndex) { context(f) } else { parts(f) };
+    if matches!(op, Op::GetIndex | Op::SetIndex | Op::Add | Op::AddK) {
+        return fast_op(f, pc, op);
+    }
+    unseen(f, || fast_op(f, pc, op))
+}
+
+/// Run `op`, which runs no code of the language, where the language may not know of the running
+/// function.
+#[inline(always)]
+unsafe fn unseen<L: Lang>(f: *mut Frame<L>, op: impl FnOnce() -> u32) -> u32 {
+    if L::JIT_LATE.is_none() || (*f).tail.late == 0 {
+        return op();
+    }
+    context(f).0.jit_unseen(Some((proto(f), (*f).tail.scope)));
+    let r = op();
+    context(f).0.jit_unseen(None);
+    r
+}
+
+/// The running closure.
+#[inline(always)]
+unsafe fn running<'a, L: Lang>(f: *mut Frame<L>, th: &Thread<L>) -> &'a Closure<L> {
+    if L::JIT_LATE.is_some() && (*f).tail.late != 0 {
+        return &*(*f).tail.closure.cast();
+    }
+    // SAFETY: helpers run with the native frame innermost; its closure lives while it does.
+    &*th.frames.last().unwrap_unchecked().closure
+}
+
+/// `NewClosure` for [`Lang::JIT_LATE`]: always done.
+pub(super) unsafe extern "C" fn h_closure<L: Lang>(f: *mut Frame<L>, pc: u32) -> u32 {
+    unseen(f, || {
+        let (lang, th) = context(f);
+        let (p, pc) = (proto(f), pc as usize);
+        let i = insn_of(p, pc, Op::NewClosure);
+        let v = step::new_closure(lang, (*f).slots, running(f, th), &p.protos[i.du()], p.code.as_ptr().add(pc + 1));
+        step::put::<L>((*f).slots.add(i.a()), v);
+        lang.gc_step();
+        0
+    })
+}
+
+#[inline(always)]
+unsafe fn fast_op<L: Lang>(f: *mut Frame<L>, pc: u32, op: Op) -> u32 {
+    let (lang, th) = context(f);
     let p = proto(f);
     let i = insn_of(p, pc as usize, op);
     let regs = (*f).slots;
     if op == Op::GetGlobal {
-        let cl: &Closure<L> = &*th.frames.last().unwrap_unchecked().closure;
-        let Some(v) = lang.get_global_fast_in(cl, &p.consts[i.k()], p.ic(i.ic())) else { return 1 };
+        let Some(v) = lang.get_global_fast_in(running(f, th), &p.consts[i.k()], p.ic(i.ic())) else { return 1 };
+        step::put::<L>(regs.add(i.a()), v);
+        return 0;
+    }
+    if matches!(op, Op::Add | Op::AddK) {
+        let after = pc as usize + i.len as usize;
+        let y = if op == Op::AddK { &p.consts[i.c()] } else { &*regs.add(i.c()) };
+        let Some(v) = lang.add_quick(p, after, &*regs.add(i.b()), y) else { return 1 };
+        if L::KIND_FEEDBACK {
+            p.jit.note_kind::<L>(after - 1, &v);
+        }
         step::put::<L>(regs.add(i.a()), v);
         return 0;
     }

@@ -79,7 +79,10 @@ impl ShapeKeys for JsKeys {
 
     #[inline]
     fn hash(key: &str) -> u64 {
-        crate::fasthash::hash_bytes(key.as_bytes())
+        match crate::value::canonical_index(key) {
+            Some(n) => hash_index(n),
+            None => crate::fasthash::hash_bytes(key.as_bytes()),
+        }
     }
 
     /// Pointer-equal (interned) or equal.
@@ -310,6 +313,12 @@ pub(in crate::value) fn array_length_shape() -> Rc<Shape> {
     })
 }
 
+/// The shape id of the arrays that have no named property but `length`.
+#[cfg(feature = "jit")]
+pub(crate) fn plain_array_shape() -> u32 {
+    array_length_shape().id | SHAPE_ODD
+}
+
 /// The `{length, index, input, groups}` shape of a `RegExp.prototype.exec` match array (the
 /// array's own `length`, then the three data properties RegExpBuiltinExec creates in order).
 pub(super) fn exec_result_shape() -> Rc<Shape> {
@@ -344,6 +353,30 @@ thread_local! {
         Rc::from("prototype"),
         Rc::from("constructor"),
     ];
+}
+
+/// [`ShapeKeys::hash`] of the name of index `n`.
+#[inline]
+pub(super) fn hash_index(n: u32) -> u64 {
+    crate::fasthash::hash_bytes(&n.to_le_bytes())
+}
+
+/// Whether `key` is the name of index `n`.
+#[inline]
+pub(super) fn names_index(key: &str, n: u32) -> bool {
+    let bytes = key.as_bytes();
+    if bytes.is_empty() || bytes.len() > 10 || (bytes[0] == b'0' && bytes.len() > 1) {
+        return false;
+    }
+    let mut value = 0u64;
+    for b in bytes {
+        let digit = b.wrapping_sub(b'0');
+        if digit > 9 {
+            return false;
+        }
+        value = value * 10 + u64::from(digit);
+    }
+    value == u64::from(n)
 }
 
 /// The property key for array index `n`, interned for small `n`.

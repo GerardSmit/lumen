@@ -665,6 +665,13 @@ impl Interp {
             self.gc_pins.remove(&ptr);
             return;
         }
+        // Nor is a typed array, but for its buffer.
+        if self.typed_arrays.remove(&ptr).is_some() {
+            self.ta_buffer.remove(&ptr);
+            self.gc_tracked.remove(&ptr);
+            self.gc_pins.remove(&ptr);
+            return;
+        }
         // Most tables are empty in most programs: skip them without hashing.
         macro_rules! evict {
             ($($t:ident),*) => {$(
@@ -676,13 +683,11 @@ impl Interp {
         // (The last two keep the address from being reused.)
         evict!(
             class_info,
-            typed_arrays,
             data_views,
             regexps,
             proxies,
             temporal,
             array_buffers,
-            ta_buffer,
             shared_buffers,
             generators,
             async_gens,

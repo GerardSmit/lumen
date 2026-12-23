@@ -1,13 +1,13 @@
 //! The usual case of natives, for calls that need no frame: no user code runs, nothing is thrown, and
 //! a call that is not usual changes nothing. Native code calls them on words (see [`WordFn`]).
 
-use super::array_fast::{array_concat, array_includes, array_index_of, array_join, array_slice, finds_arrays, plain_len, store_len};
+use super::array_fast::{array_at, array_concat, array_includes, array_index_of, array_join, array_slice, finds_arrays, plain_len, store_len};
 use super::collection_data::CollectionKind;
 use super::collections::{borrowed, cursor_of, kept_word, map_delete, map_entries, map_keys, map_set_iter_next, map_values, set_delete, set_entries, set_values};
 use super::string_words::own_word;
 use super::typedarray::{self, tad_fill, ta_set, ta_subarray};
 use super::primitives::nf_number;
-use super::{array_splice, nf_object_entries, nf_object_keys, nf_object_values, norm_index};
+use super::{ta_buffer_get, ta_bytelength_get, ta_byteoffset_get, array_splice, nf_object_entries, nf_object_keys, nf_object_values, norm_index};
 use crate::bytecode::shared::emit::layout::{is_collection, ELEMENT_WRITES, ENTRY_WRITES, RECORD_WRITES, VIEW_WRITES};
 use crate::bytecode::shared::emit::records::Entries;
 use crate::interpreter::{Interp, MAX_STR_LEN};
@@ -46,7 +46,7 @@ const fn iterates<const SET: bool, const KIND: u8>(native: NativeFn) -> Quick {
     Quick { makes, ..quick(native, cursor::<SET, KIND>, 0, 0, WordGives::Own, RECORD_WRITES) }
 }
 
-const COUNT: usize = 20;
+const COUNT: usize = 24;
 static QUICK: [Quick; COUNT] = {
     use WordGives::{Kept, Number, Own, Truth};
     [
@@ -58,7 +58,7 @@ static QUICK: [Quick; COUNT] = {
         quick(nf_object_keys, keys, 1, 1, Own, RECORD_WRITES),
         quick(nf_object_values, values, 1, 1, Own, RECORD_WRITES),
         quick(nf_object_entries, entries, 1, 1, Own, RECORD_WRITES),
-        quick(tad_fill, fill, 1, 2, Kept, VIEW_WRITES),
+        quick(tad_fill, fill, 1, 3, Kept, VIEW_WRITES),
         quick(ta_set, set, 1, 2, Kept, VIEW_WRITES),
         quick(ta_subarray, subarray, 0, 2, Own, RECORD_WRITES),
         iterates::<true, 0>(set_values),
@@ -70,6 +70,10 @@ static QUICK: [Quick; COUNT] = {
         releasing(quick(map_delete, delete::<false>, 1, 1, Truth, ENTRY_WRITES)),
         releasing(quick(set_delete, delete::<true>, 1, 1, Truth, ENTRY_WRITES)),
         releasing(quick(array_splice, splice, 1, 2, Own, ELEMENT_WRITES)),
+        quick(array_at, at, 1, 1, Kept, &[]),
+        quick(ta_buffer_get, view_buffer, 0, 0, Kept, &[]),
+        quick(ta_byteoffset_get, view_offset, 0, 0, Number, &[]),
+        quick(ta_bytelength_get, view_bytes, 0, 0, Number, &[]),
     ]
 };
 
@@ -87,23 +91,37 @@ pub(crate) fn word_fn(f: NativeFn) -> Option<WordFn> {
     const WORDS: [unsafe extern "C" fn(*mut u8, u64, u64, u64) -> u64; COUNT] =
         [
             word::<0>, word::<1>, word::<2>, word::<3>, word::<4>, word::<5>, word::<6>, word::<7>, word::<8>, word::<9>, word::<10>,
-            word::<11>, word::<12>, word::<13>, word::<14>, word::<15>, word::<16>, word::<17>, word::<18>, word::<19>,
+            word::<11>, word::<12>, word::<13>, word::<14>, word::<15>, word::<16>, word::<17>, word::<18>, word::<19>, word::<20>, word::<21>,
+            word::<22>, word::<23>,
         ];
     let at = find(f)?;
     let q = &QUICK[at];
     let Quick { args, least, gives, writes, releases, makes, .. } = *q;
-    Some(WordFn { call: WORDS[at], inline: None, args, least, gives, writes, caches: &[], releases, makes })
+    let wide: Option<unsafe extern "C" fn(*mut u8, u64, u64, u64, u64) -> u64> = if q.args > 2 { Some(wide_fill) } else { None };
+    Some(WordFn { call: WORDS[at], inline: None, args, least, gives, writes, caches: &[], releases, makes, wide })
 }
 
 unsafe extern "C" fn word<const K: usize>(lang: *mut u8, this: u64, a: u64, b: u64) -> u64 {
+    words(lang, &QUICK[K], this, [a, b])
+}
+
+unsafe extern "C" fn wide_fill(lang: *mut u8, this: u64, a: u64, b: u64, c: u64) -> u64 {
+    const FILL: usize = 8;
+    const { assert!(QUICK[FILL].args == 3) };
+    words(lang, &QUICK[FILL], this, [a, b, c])
+}
+
+/// The word of what `q` gives, called on the word `this` with those of `given` that are no holes.
+///
+/// # Safety
+/// `lang` is the language, and the words are of live values.
+unsafe fn words<const N: usize>(lang: *mut u8, q: &Quick, this: u64, given: [u64; N]) -> u64 {
     use lumen_vm::value::PackSpec;
     const HOLE: u64 = <crate::value::JsPack as PackSpec>::HOLE;
     let i = &mut (*(lang as *mut crate::bytecode::shared::JsLang)).0;
     if i.terminating || lumen_common::buffer::gc_pressure() {
         return HOLE;
     }
-    let q = &QUICK[K];
-    let given = [a, b];
     let n = given.iter().take_while(|w| **w != HOLE).count();
     let this = borrowed(this);
     let args = given.map(|w| if w == HOLE { std::mem::ManuallyDrop::new(Value::Undefined) } else { borrowed(w) });
@@ -144,6 +162,65 @@ pub(crate) struct Proofs {
     views: RefCell<Vec<Unchanged>>,
     /// A loop over an iterator of a Map or Set runs the `next` it was made with, and nothing else.
     cursors: RefCell<Vec<Unchanged>>,
+    /// Arrays inherit no property that is named as a number is written, but for elements.
+    numbers: RefCell<Option<Unchanged>>,
+}
+
+/// Whether the array `o` has no property named as the number `n` that is no index, nor inherits one.
+#[inline]
+pub(crate) fn lacks_number(i: &Interp, o: &Gc) -> bool {
+    let known = || i.lang.quick.numbers.borrow().as_ref().is_some_and(|p| p.holds(&i.array_proto));
+    bare_array(i, o).is_some() && (known() || numbers_proof(i).is_some())
+}
+
+#[cold]
+fn numbers_proof(i: &Interp) -> Option<()> {
+    let b = i.array_proto.try_borrow().ok()?;
+    let above = b.proto.as_ref()?;
+    let top = above.try_borrow().ok()?;
+    let number = |name: &str| name.starts_with(|c: char| c == '-' || c.is_ascii_digit()) || matches!(name, "NaN" | "Infinity");
+    let plain = |b: &Object| b.ic_plain.get() && !b.props.iter_named().any(|(name, _)| number(name));
+    if !plain(&b) || !plain(&top) || top.proto.is_some() {
+        return None;
+    }
+    *i.lang.quick.numbers.borrow_mut() = Some(Unchanged::of(&[&i.array_proto, above])?);
+    Some(())
+}
+
+fn at(_: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
+    let (Value::Obj(o), Value::Num(n)) = (this, &args[0]) else { return None };
+    let b = o.try_borrow().ok().filter(|b| matches!(b.exotic, Exotic::Array) && b.ic_plain.get())?;
+    let all = b.props.packed_elements()?;
+    if !matches!(b.props.length_property()?.value(), Value::Num(len) if len == all.len() as f64) {
+        return None;
+    }
+    let n = if n.is_nan() { 0.0 } else { n.trunc() };
+    let k = if n < 0.0 { all.len() as f64 + n } else { n };
+    if k < 0.0 || k >= all.len() as f64 {
+        return Some(Value::Undefined);
+    }
+    Some(&all[k as usize]).filter(|v| !v.is_hole()).map(PackedValue::unpack)
+}
+
+/// The view `this`, what it views, and how many elements it has.
+fn view(i: &Interp, this: &Value) -> Option<(usize, crate::value::TaInfo, usize)> {
+    let Value::Obj(o) = this else { return None };
+    let at = Gc::as_ptr(o) as usize;
+    let info = *i.typed_arrays.get(&at)?;
+    Some((at, info, i.ta_len(&info)?))
+}
+
+fn view_buffer(i: &mut Interp, this: &Value, _: &[Value]) -> Option<Value> {
+    i.ta_buffer.get(&view(i, this)?.0).cloned()
+}
+
+fn view_offset(i: &mut Interp, this: &Value, _: &[Value]) -> Option<Value> {
+    Some(Value::Num(view(i, this)?.1.offset as f64))
+}
+
+fn view_bytes(i: &mut Interp, this: &Value, _: &[Value]) -> Option<Value> {
+    let (_, info, len) = view(i, this)?;
+    Some(Value::Num((len * info.kind.elsize()) as f64))
 }
 
 fn number(i: &mut Interp, _: &Value, args: &[Value]) -> Option<Value> {
@@ -452,7 +529,10 @@ fn fill(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
         return None;
     }
     let from = position(args.get(1), len, 0)?;
-    typedarray::fill_elements(i, &info, n, from, len);
+    let to = position(args.get(2), len, len)?;
+    if from < to {
+        typedarray::fill_elements(i, &info, n, from, to);
+    }
     Some(this.clone())
 }
 

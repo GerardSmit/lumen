@@ -40,8 +40,8 @@ pub struct Origins<'a> {
     /// Fields (bit `i`: `fields[i]`) whose memory holds pointers into itself: loads from it
     /// yield its origin as well as object memory.
     pub inward: u16,
-    /// Addresses known while compiling that are of origin `fields[known.1]`.
-    pub known: (&'a [i64], usize),
+    /// `(address, field)`: an address known while compiling that is of origin `fields[field]`.
+    pub known: &'a [(i64, usize)],
 }
 
 const O_HEADER: u16 = 1;
@@ -92,7 +92,9 @@ pub fn classify_with_writebacks(func: &mut Function, o: &Origins<'_>, private: &
                         }
                     }
                     InstData::IntCmp { .. } | InstData::FloatCmp { .. } => 0,
-                    InstData::Iconst { imm, .. } if o.known.0.contains(imm) => field_bit(o.known.1),
+                    InstData::Iconst { imm, .. } if o.known.iter().any(|k| k.0 == *imm) => {
+                        o.known.iter().filter(|k| k.0 == *imm).fold(0, |m, k| m | field_bit(k.1))
+                    }
                     InstData::Call { .. } | InstData::CallIndirect { .. } => O_OTHER,
                     d if d.is_terminator() => {
                         for c in d.successors().iter() {
@@ -193,7 +195,7 @@ mod tests {
             derived: &[],
             marked: &[],
             inward: 0,
-            known: (&[], 0),
+            known: &[],
         };
         let mut baseline = f.clone();
         classify(&mut baseline, &origins);

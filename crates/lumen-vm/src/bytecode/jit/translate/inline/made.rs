@@ -3,6 +3,7 @@
 use super::stretch::{MadeFn, Out};
 use super::*;
 use crate::bytecode::insn::{a_of, b_of};
+use crate::bytecode::jit::frozen::StandIn;
 use crate::bytecode::jit::steps::{h_fill_cell, h_make_cell, h_make_fn, FnSite, HFillCell, HMakeCell, HMakeFn};
 use crate::bytecode::jit::{GlobalPlace, RecordKind, SlotLayout, WordFn, WordGives};
 use crate::bytecode::{Insn, CAPTURE_REG};
@@ -105,24 +106,34 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         if !self.stretch.on {
             return None;
         }
-        let (child, next) = (body.q.child(i.du())?, at + i.len as usize);
-        let count = child.nupvals as usize;
+        let next = at + i.len as usize;
+        // One that never ran is not looked into: it can be made.
+        let child = body.q.child(i.du());
+        let count = body.q.whole().protos.get(i.du())?.nupvals as usize;
         let mut upvals = Vec::with_capacity(count);
         for k in 0..count {
             let w = *body.q.code.get(next + k)?;
             upvals.push(if a_of(w) as u8 == CAPTURE_REG { self.read(body, s, b_of(w))? } else { self.upvalue(body, s, b_of(w))? });
         }
-        self.stretch.fns.push(MadeFn { q: body.q.at().cast(), f: std::ptr::from_ref(child).cast(), child: i.du(), maker: body.func, upvals, words: body.words, pc: self.stretch.step });
+        self.stretch.fns.push(MadeFn { q: body.q.at().cast(), f: child.map(|f| std::ptr::from_ref(f).cast()), child: i.du(), maker: body.func, upvals, words: body.words, pc: self.stretch.step });
         Some((Iv::Fn(self.stretch.fns.len() - 1), next + count))
+    }
+
+    /// Whether nothing but its registers is made for a call of `q` with `nargs` arguments.
+    fn enters_plain(q: &Frozen<L>, nargs: usize) -> bool {
+        match L::JIT_LATE {
+            Some(late) => (late.callee)(q.whole()).is_some(),
+            None => !matches!(L::jit_entry_reg(q.whole(), 0, nargs), EntryReg::Unknown),
+        }
     }
 
     /// The body of the unmade function `f`, if it runs in place for `nargs` arguments.
     pub(super) fn enter_made(&mut self, f: usize, (depth, within): (usize, Within), nargs: usize, budget: &mut usize) -> Option<Entry<'a, L>> {
         let made = &self.stretch.fns[f];
         // SAFETY: the unit has the functions evaluated.
-        let q: &'a Frozen<L> = unsafe { &*made.f.cast() };
+        let q: &'a Frozen<L> = unsafe { &*made.f?.cast() };
         let words = made.words;
-        if matches!(L::jit_entry_reg(q.whole(), 0, nargs), EntryReg::Unknown) {
+        if !Self::enters_plain(q, nargs) {
             return None;
         }
         let found = leaf_ways(q, depth, within);
@@ -137,7 +148,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     pub(super) fn enter_known<'b>(&mut self, body: &Body<'b, L>, at: usize, f: Iv, nargs: usize, budget: &mut usize) -> Option<Entry<'b, L>> {
         let known = self.known_call(body, at, f)?;
         let (q, depth) = (known.function(), body.depth + 1);
-        if depth >= super::MAX_DEPTH || matches!(L::jit_entry_reg(q.whole(), 0, nargs), EntryReg::Unknown) {
+        if depth >= super::MAX_DEPTH || !Self::enters_plain(q, nargs) {
             return None;
         }
         let found = leaf_ways(q, depth, Within::Stretch);
@@ -566,14 +577,9 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     /// Guard that dropping a reference to the value of `old` frees nothing.
     fn guard_kept(&mut self, words: PackFns, old: V, bail: Block) -> Option<()> {
         let rc = self.spec.rc?;
-        let (_, payload, tag) = self.unpack(words.layout, old, bail)?;
-        let tag = self.fb.convert(ConvOp::Wrap, Type::I32, tag);
-        let (some, count, on) = (self.fb.create_block(), self.fb.create_block(), self.fb.create_block());
-        let free = self.in_mask(self.spec.trivial, tag);
-        self.fb.brif(free, on, &[], some, &[]);
-        self.fb.switch_to_block(some);
-        let counted = self.in_mask(rc.tags, tag);
-        self.fb.brif(counted, count, &[], bail, &[]);
+        let (counted, payload) = self.counted_word(words.layout, old)?;
+        let (count, on) = (self.fb.create_block(), self.fb.create_block());
+        self.fb.brif(counted, count, &[], on, &[]);
         self.fb.switch_to_block(count);
         let (kind, ty) = if rc.wide { (MemKind::I64, Type::I64) } else { (MemKind::I32, Type::I32) };
         let ptr = self.i64_to_ptr(payload);
@@ -696,11 +702,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         }
         let w = self.word_of(v, words, bail)?;
         if !matches!(v, Iv::Num(_) | Iv::Nil | Iv::Bool(_)) {
-            let rc = self.spec.rc?.tags;
-            let (_, payload, tag) = self.unpack(words.layout, w, bail)?;
-            let tag = self.fb.convert(ConvOp::Wrap, Type::I32, tag);
-            let counted = self.in_mask(rc, tag);
-            self.retain(counted, payload);
+            let (counted, handle) = self.handle_in(words, w, bail)?;
+            self.retain(counted, handle);
         }
         Some(w)
     }
@@ -908,9 +911,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     pub(super) fn handle_in(&mut self, words: PackFns, w: V, miss: Block) -> Option<(V, V)> {
         let lay = words.layout;
         let rc = self.spec.rc?.tags;
-        if let Some(counted) = self.word_holds_handle(lay, w) {
-            let mask = self.i64c(lay.payload_mask as i64);
-            return Some((counted, self.fb.binary(BinaryOp::Band, w, mask)));
+        if let Some(found) = self.counted_word(lay, w) {
+            return Some(found);
         }
         let (_, payload, tag) = self.unpack(lay, w, miss)?;
         let tag = self.fb.convert(ConvOp::Wrap, Type::I32, tag);
@@ -943,9 +945,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         self.fb.jump(if put.is_some() { join } else { miss }, &[]);
         self.fb.switch_to_block(miss);
         self.fb.mark_cold();
-        let h = self.helper(f.call as usize, &[PTR, Type::I64, Type::I64, Type::I64], Some(Type::I64));
-        let effects = CallEffects::writes(f.effects());
-        let w = self.fb.call_fn_with(h, &[self.lang, given[0], given[1], given[2]], effects)[0];
+        let w = self.call_word(&f, &given, CallEffects::writes(f.effects()));
         let hole = self.i64c(words.layout.hole as i64);
         let done = self.fb.icmp(IntCC::Ne, w, hole);
         self.fb.brif(done, join, &[], other, &[]);
@@ -963,14 +963,14 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         }
         let words = Self::words()?;
         let mut bail = body.bail.get();
-        let mut given = [self.i64c(words.layout.hole as i64); 3];
+        let mut given = vec![self.i64c(words.layout.hole as i64); 3.max(1 + args.len())];
         if let Some(makes) = f.makes.filter(|_| self.stretch.on && !self.aot) {
             let mut fields = Vec::with_capacity(1 + args.len());
             for (v, w) in recv.into_iter().chain(args.iter().copied()).zip(&mut given) {
                 *w = self.word_of(s.now(v)?, words, bail)?;
                 fields.push(Iv::Word(*w, words));
             }
-            (makes.guard)(&mut self.fb, given, bail);
+            (makes.guard)(&mut self.fb, given[..].try_into().ok()?, bail);
             return Some(self.record((makes.of)(), fields));
         }
         if (own || f.releases) && !self.takes() {
@@ -1012,7 +1012,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let inline = f.inline.filter(|_| !self.aot && texts.is_empty()).zip(self.host);
         let fast = inline.and_then(|(emit, host)| {
             let miss = self.fb.create_block();
-            let w = emit(&mut self.fb, std::ptr::from_ref(host).cast(), &mut self.pins, given, miss)?;
+            let w = emit(&mut self.fb, std::ptr::from_ref(host).cast(), &mut self.pins, given[..].try_into().ok()?, miss)?;
             Some((w, miss))
         });
         let got = fast.map(|(w, miss)| {
@@ -1032,8 +1032,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             s.fresh = true;
             return self.word_given(s, f, out);
         }
-        let h = self.helper(f.call as usize, &[PTR, Type::I64, Type::I64, Type::I64], Some(Type::I64));
-        let mut w = self.fb.call_fn_with(h, &[self.lang, given[0], given[1], given[2]], f.call_effects())[0];
+        let mut w = self.call_word(&f, &given, f.call_effects());
         let hole = self.i64c(words.layout.hole as i64);
         let mut done = self.fb.icmp(IntCC::Ne, w, hole);
         for &(k, ..) in &texts {
@@ -1096,9 +1095,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let bail = self.bail(body, s);
         body.bail.set(bail);
         let hole = self.i64c(words.layout.hole as i64);
-        given.resize(3, hole);
-        let h = self.helper(f.call as usize, &[PTR, Type::I64, Type::I64, Type::I64], Some(Type::I64));
-        let w = self.fb.call_fn_with(h, &[self.lang, given[0], given[1], given[2]], f.call_effects())[0];
+        given.resize(given.len().max(3), hole);
+        let w = self.call_word(&f, &given, f.call_effects());
         let done = self.fb.icmp(IntCC::Ne, w, hole);
         self.guard_or(done, bail);
         let w = self.as_given(f, w);
@@ -1107,12 +1105,43 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         self.word_given(s, f, w)
     }
 
+    /// The value of the call at `at` of `body` of the element walk `op` over `recv` with `args`, whose
+    /// callback runs in place.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn walk_in_place(&mut self, body: &Body<'_, L>, s: &mut State, at: usize, op: EachOp, recv: Iv, args: &[Iv], budget: &mut usize) -> Option<Iv> {
+        let takes = 2 + args.len();
+        let e = match args[0] {
+            Iv::Fn(f) => self.enter_made(f, (body.depth + 1, Within::Stretch), takes, budget)?,
+            f => self.enter_known(body, at, f, takes, budget)?,
+        };
+        self.element_walk(body, s, at, op, e, recv, args.get(1).copied(), budget)
+    }
+
+    /// The call at `at` of `body` of the element walk `op` over `recv` with `args`, by `stand`, which does
+    /// its work.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn call_stand_in(
+        &mut self, body: &Body<'_, L>, s: &mut State, (at, i): (usize, Insn), op: EachOp, stand: &StandIn<L>, [callee, recv]: [Iv; 2],
+        mut args: Vec<Iv>,
+    ) -> Option<Flow> {
+        if let Iv::Fn(f) = args[0] {
+            if self.stretch.fns[f].f != Some(std::ptr::from_ref(stand.callback()).cast()) {
+                return None;
+            }
+        }
+        let site = body.q.jit.native_at(at)?;
+        self.guard_stand_in([callee, recv, args[0]], &site, op, stand, body.bail.get())?;
+        args.push(recv);
+        let function = Iv::Word(self.i64c(stand.word as i64), Self::words()?);
+        self.call_words(body, s, super::words::Call { at, i, to: Some(stand.function()), callee: function, sure: true, recv: None, args })
+    }
+
     /// The call at `at` of `body` of the element walk `op` over `recv` with the function `e`, which has
     /// no effects. A fold starts with `first` and is one of numbers.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn element_walk(&mut self, body: &Body<'_, L>, s: &mut State, at: usize, op: EachOp, e: Entry<'_, L>, recv: Iv, first: Option<Iv>, budget: &mut usize) -> Option<Iv> {
         let (es, len) = (L::JIT_ELEM.filter(|e| e.words.layout.word_size == 8)?, L::JIT_EACH?);
-        if op.lists() && (!body.itself() || es.tags.count_ones() != 1 || body.whole && !self.takes()) {
+        if op == EachOp::Visit || op.lists() && (!body.itself() || es.tags.count_ones() != 1 || body.whole && !self.takes()) {
             return None;
         }
         let depth = body.depth + 1;
@@ -1140,6 +1169,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             EachOp::Find => Type::I64,
             EachOp::FindIndex | EachOp::Fold => Type::F64,
             EachOp::Filter | EachOp::Map => PTR,
+            EachOp::Visit => return None,
         };
         let res = self.fb.append_block_param(done, ty);
         let head = self.fb.create_block();
@@ -1163,6 +1193,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             EachOp::FindIndex => self.fb.f64const(-1.0),
             EachOp::Filter | EachOp::Map => left?,
             EachOp::Fold => so_far?,
+            EachOp::Visit => return None,
         };
         self.fb.jump(done, &[miss]);
 
@@ -1257,7 +1288,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             EachOp::All => self.i32c(0),
             EachOp::Find => elem,
             EachOp::FindIndex => k,
-            EachOp::Filter | EachOp::Map | EachOp::Fold => return None,
+            EachOp::Filter | EachOp::Map | EachOp::Fold | EachOp::Visit => return None,
         };
         self.fb.jump(done, &[hit]);
         self.fb.switch_to_block(done);
@@ -1266,6 +1297,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             EachOp::Find => Iv::Word(res, es.words),
             EachOp::FindIndex | EachOp::Fold => Iv::Num(res),
             EachOp::Filter | EachOp::Map => Iv::List(res),
+            EachOp::Visit => return None,
         })
     }
 }

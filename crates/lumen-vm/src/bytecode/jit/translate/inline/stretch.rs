@@ -28,7 +28,7 @@ const MAX_TRIES: usize = 48;
 /// Values a stretch keeps out of the registers, at least.
 const MIN_GAIN: i32 = 2;
 /// What it takes to compile a code word again, in instructions run through the generic code instead.
-const WORD_COST: usize = 256;
+const WORD_COST: usize = 128;
 /// Nanoseconds such an instruction takes.
 const GENERIC: u64 = 3;
 /// Nanoseconds a leaf call takes longer than what it does in place.
@@ -44,7 +44,7 @@ pub(super) struct Record {
     flags: Rc<[*const u32]>,
     pub(super) fields: Vec<Iv>,
     /// The instruction of the stretch it is made under.
-    pc: usize,
+    pub(super) pc: usize,
 }
 
 impl Record {
@@ -58,8 +58,8 @@ pub(super) struct MadeFn {
     /// The prototype whose `NewClosure` makes it, and of which of its functions.
     pub(super) q: *const u8,
     pub(super) child: usize,
-    /// That function, as the unit has it.
-    pub(super) f: *const u8,
+    /// That function, if the unit has it.
+    pub(super) f: Option<*const u8>,
     /// `Body::func` and `Body::words` of the body that makes it.
     pub(super) maker: Option<Iv>,
     pub(super) words: Option<Bound>,
@@ -131,10 +131,9 @@ pub(in crate::bytecode::jit::translate) struct Stretching {
     shut: Vec<usize>,
     starts: Vec<usize>,
     tries: usize,
-    /// The last stretch: the generic code of its instructions starts none.
-    first: usize,
-    end: usize,
-    /// Instructions between that are not evaluated.
+    /// Whether a stretch evaluated an instruction: its generic code starts none.
+    evaluated: Vec<bool>,
+    /// The instructions within the stretch that are not evaluated: ways through it end there.
     pub(super) holes: Vec<usize>,
     /// Whether an instruction stops a stretch, once known.
     stops: Vec<Option<bool>>,
@@ -146,6 +145,8 @@ pub(in crate::bytecode::jit::translate) struct Stretching {
     /// The blocks failed guards go to, the point they go back to and what counts them.
     blamed: Vec<(Block, Option<usize>, *const Miss)>,
     misses: Rc<Misses>,
+    /// What [`Tr::word_of`] knows of the tags.
+    tops: Option<i64>,
     /// `Miss::most` of the stretch evaluated.
     most: u32,
     /// The loops around the instruction evaluated that the stretch evaluates.
@@ -187,8 +188,7 @@ impl Stretching {
             shut: Vec::new(),
             starts: Vec::new(),
             tries: 0,
-            first: 0,
-            end: 0,
+            evaluated: Vec::new(),
             holes: Vec::new(),
             stops: Vec::new(),
             preds: None,
@@ -196,6 +196,7 @@ impl Stretching {
             stuck: None,
             blamed: Vec::new(),
             misses: Rc::default(),
+            tops: None,
             most: 0,
             turning: 0,
             giving: false,
@@ -211,7 +212,7 @@ impl Stretching {
 
     /// Whether instruction `k` was evaluated, its own code left to failed guards.
     pub(in crate::bytecode::jit::translate) fn behind(&self, k: usize) -> bool {
-        (self.first..self.end).contains(&k) && !self.holes.contains(&k)
+        self.evaluated.get(k) == Some(&true)
     }
 
     pub(in crate::bytecode::jit::translate) fn misses(&self) -> Rc<Misses> {
@@ -526,32 +527,6 @@ pub(super) enum Out {
     Slot { word: V, payload: Option<V>, held: Option<(Option<V>, V)> },
 }
 
-/// For an encoding whose tags its top bits (the sign and the four bits above `tag_shift`) tell
-/// apart: per sign, the tags by those bits, four bits each; 15 for a word whose tag is not in
-/// `known`.
-fn tag_tables(lay: &PackLayoutInfo, known: u64) -> Option<[u64; 2]> {
-    let mut tables = [u64::MAX; 2];
-    let mut seen: Vec<(usize, u64, u64)> = Vec::new();
-    for (t, &word) in lay.by_tag.iter().enumerate() {
-        if t as u8 == lay.num_tag {
-            continue;
-        }
-        let (sign, at) = ((word >> 63) as usize, word >> lay.tag_shift & 15);
-        match seen.iter().find(|s| (s.0, s.1) == (sign, at)) {
-            Some(s) if s.2 == word => {
-                tables[sign] |= 15 << (4 * at);
-                continue;
-            }
-            Some(_) => return None,
-            None => seen.push((sign, at, word)),
-        }
-        if t < 15 && known >> t & 1 != 0 && word != lay.hole {
-            tables[sign] &= !((15 ^ t as u64) << (4 * at));
-        }
-    }
-    Some(tables)
-}
-
 impl<L: Lang> Tr<'_, '_, L> {
     /// What counts the leaf calls of the element access at `at` of `q`, compiled for `path`.
     pub(super) fn elem_misses(&mut self, q: &Frozen<L>, at: usize, i: &Insn, path: ElemPath) -> V {
@@ -584,7 +559,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     pub(in crate::bytecode::jit::translate) fn stretch(&mut self, k: usize) {
         let fits = L::CALL_FEEDBACK && L::JIT_FACTS && !self.aot && self.outer.is_none() && self.borrowed == 0;
         let plain = self.spec.rc.is_some() && self.spec.int_tag.is_none() && Self::words().is_some();
-        if !fits || !plain || k < self.stretch.end || cfg!(target_family = "wasm") {
+        if !fits || !plain || self.stretch.behind(k) || cfg!(target_family = "wasm") {
             return;
         }
         while let Some(end) = self.stretch_end(k) {
@@ -592,7 +567,10 @@ impl<L: Lang> Tr<'_, '_, L> {
                 return;
             }
             if self.evaluate(k, end) {
-                (self.stretch.first, self.stretch.end) = (k, end);
+                self.stretch.evaluated.resize(self.an.insns.len(), false);
+                for k in (k..end).filter(|k| !self.stretch.holes.contains(k)) {
+                    self.stretch.evaluated[k] = true;
+                }
                 return;
             }
             self.stretch.tries += 1;
@@ -610,9 +588,9 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.jump(run, &[]);
         self.fb.switch_to_block(run);
         // Guards that failed before may again: the generic code is there for those.
-        let again = (first..end).any(|k| self.stretch.failed(self.an.insns[k].0) != 0);
+        let again = (first..end).any(|k| !self.stretch.holes.contains(&k) && self.stretch.failed(self.an.insns[k].0) != 0);
         let leaves = self.left.is_some() && !again;
-        let (lost, least) = if leaves { ((leaving(self.p.whole()) / GENERIC) as usize, 32) } else { (end - first, 256) };
+        let (lost, least) = if leaves { ((leaving(self.p.whole()) / GENERIC) as usize, 8) } else { (end - first, 256) };
         self.stretch.most = (self.p.code.len() * WORD_COST / lost).max(least) as u32;
         let words = Some(self.own_words());
         let body = Body {
@@ -679,7 +657,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// Evaluate all of the function as `body`, whose ways that return `end` finishes.
     pub(super) fn evaluate_whole(&mut self, body: &Body<'_, L>, mut end: impl FnMut(&mut Self, Block, State) -> Option<()>) -> Result<(), String> {
         let lost = (leaving(self.p.whole()) / GENERIC) as usize;
-        self.stretch.most = (self.p.code.len() * WORD_COST / lost.max(1)).max(32) as u32;
+        self.stretch.most = (self.p.code.len() * WORD_COST / lost.max(1)).max(8) as u32;
         self.stretch.on = true;
         let entry = State { fresh: true, ..State::new(self.n()) };
         for (b, s) in self.run(body, entry, &mut { MAX_CALLEE_WORDS }) {
@@ -722,40 +700,56 @@ impl<L: Lang> Tr<'_, '_, L> {
         preds
     }
 
-    /// Where the stretch from instruction `first` ends (exclusive): the longest run entered only
-    /// at its start whose instructions all evaluate on the ways feedback saw taken. `None` when it
-    /// would keep next to nothing out of the registers.
+    /// Where the stretch from instruction `first` ends (exclusive): the longest run whose instructions
+    /// evaluate on the ways feedback saw taken, and that keeps more than next to nothing out of the
+    /// registers. `None` when there is none. A way ends early at an instruction that does not
+    /// evaluate or that is entered from elsewhere (`Stretching::holes`), as long as others go on.
     fn stretch_end(&mut self, first: usize) -> Option<usize> {
         let preds = self.predecessors();
         let count = self.an.insns.len();
         let mut reached = vec![false; MAX_LEN + 1];
         reached[0] = true;
+        // Those that a way comes to that left the stretch.
+        let mut outside = vec![false; MAX_LEN + 1];
         let (mut far, mut end, mut gain) = (first, first, 0i32);
         let mut written = analyze::RegSet::default();
+        // The registers with a function made here: one read later is made after all.
+        let mut fns: Vec<(usize, usize)> = Vec::new();
         self.stretch.holes.clear();
+        let mut last = None;
         while end < count && end - first < MAX_LEN && end <= far {
             let k = end;
+            if k != first && reached[k - first] && self.pays(k, &written, gain - self.kept_fns(k, &fns)) {
+                last = Some(k);
+            }
             let (pc, i) = self.an.insns[k];
             let makes = self.p.record(pc, &i);
-            // An instruction that no other follows only ends its way: those past it go on.
-            if k != first && far > k && reached[k - first] && analyze::flow(self.p, pc, &i).0.iter().all(|&t| t <= pc) && self.stops(k) {
+            let entered = || {
+                let leader = self.an.leader[k];
+                leader && (self.an.headers.iter().any(|h| h.pc == pc) || preds[k].iter().any(|&p| !(first..k).contains(&(p as usize))))
+            };
+            let away = k != first && (outside[k - first] || entered());
+            if !away && !reached[k - first] {
+                end += 1;
+                continue;
+            }
+            if away || self.stops(k) || (k != first && self.stretch.starts.contains(&k)) {
+                if k == first || far <= k {
+                    break;
+                }
                 self.stretch.holes.push(k);
                 end += 1;
+                for t in analyze::flow(self.p, pc, &i).0 {
+                    let at = self.an.at.get(t).map_or(usize::MAX, |&at| at as usize);
+                    if at > k && at - first <= MAX_LEN {
+                        outside[at - first] = true;
+                    }
+                }
                 continue;
-            }
-            let entered = || self.an.headers.iter().any(|h| h.pc == pc) || preds[k].iter().any(|&p| !(first..k).contains(&(p as usize)));
-            if k != first && self.an.leader[k] && entered() {
-                break;
-            }
-            if !reached[k - first] {
-                end += 1;
-                continue;
-            }
-            if self.stops(k) || (k != first && self.stretch.starts.contains(&k)) {
-                break;
             }
             gain += match i.op() {
                 Some(Op::Call | Op::NewClosure) => 6,
+                Some(Op::GetField) if self.p.jit.callee_at(pc + i.len as usize - 1).is_some() => 6,
                 Some(Op::NewCell) => 4,
                 Some(Op::IterNext) => 3,
                 Some(Op::GetField | Op::GetIndex | Op::GetUpvalCell | Op::GetCell | Op::GetGlobal | Op::Eq | Op::Ne) => 1,
@@ -769,6 +763,12 @@ impl<L: Lang> Tr<'_, '_, L> {
                 None => 1,
                 _ => 0,
             };
+            fns.retain(|&(r, _)| !self.an.defs[k].contains(r));
+            match i.op() {
+                Some(Op::NewClosure) => fns.push((i.a(), k)),
+                Some(Op::Move) => fns.extend(fns.iter().find(|f| f.0 == i.b()).map(|f| (i.a(), f.1))),
+                _ => {}
+            }
             written = written.union(&self.an.defs[k]);
             end += 1;
             if matches!(self.p.jit.native_at(pc).map(|site| site.what), Some(NativeUse::Each(op)) if op.lists()) {
@@ -786,9 +786,22 @@ impl<L: Lang> Tr<'_, '_, L> {
                 }
             }
         }
+        if end > first && self.pays(end, &written, gain - self.kept_fns(end, &fns)) { Some(end) } else { last }
+    }
+
+    /// The gain of those of the functions `fns`, by register and maker, that are read past `end`.
+    fn kept_fns(&self, end: usize, fns: &[(usize, usize)]) -> i32 {
+        let live = |r: usize| self.an.live_in.get(end).is_some_and(|live| live.contains(r));
+        let mut kept: Vec<usize> = fns.iter().filter(|f| live(f.0)).map(|f| f.1).collect();
+        kept.dedup();
+        6 * kept.len() as i32
+    }
+
+    /// Whether a stretch up to instruction `end` that writes the registers `written` keeps enough
+    /// out of them, of the `gain` values it makes.
+    fn pays(&self, end: usize, written: &analyze::RegSet, gain: i32) -> bool {
         let kept = |r: &usize| self.an.live_in.get(end).is_some_and(|live| live.contains(*r)) && self.an.kind_in(end, *r) == Kind::Boxed;
-        let out = written.iter().filter(kept).count() as i32;
-        (end > first && gain - out >= MIN_GAIN).then_some(end)
+        gain >= MIN_GAIN && gain - written.iter().filter(kept).count() as i32 >= MIN_GAIN
     }
 
     /// Whether instruction `k` does not evaluate on values.
@@ -836,6 +849,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 let default_nil = unsafe { *std::ptr::from_ref(&L::Value::default()).cast::<u8>() } == self.spec.nil_tag;
                 !(default_nil && L::JIT_ELEM.is_some() && L::JIT_SEQUENCE.is_some())
             }
+            Some(Op::Add) if self.aot && adds_no_numbers(self.p, pc, &i) => true,
             _ => op_refusal(self.p, pc, i, 0, Within::Points).is_some(),
         }
     }
@@ -1182,7 +1196,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     }
 
     /// Count one more owner of `handle` if `counted`.
-    pub(super) fn retain(&mut self, counted: V, handle: V) {
+    pub(in crate::bytecode::jit::translate) fn retain(&mut self, counted: V, handle: V) {
         let (count, on) = (self.fb.create_block(), self.fb.create_block());
         self.fb.brif(counted, count, &[], on, &[]);
         self.fb.switch_to_block(count);
@@ -1245,8 +1259,13 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
             Iv::Word(w, words) => {
                 let (word, payload, tag) = self.unpack(words.layout, w, bail)?;
-                let tag = self.fb.convert(ConvOp::Wrap, Type::I32, tag);
-                let counted = self.in_mask(rc, tag);
+                let counted = match self.counted_word(words.layout, w) {
+                    Some((counted, _)) => counted,
+                    None => {
+                        let tag = self.fb.convert(ConvOp::Wrap, Type::I32, tag);
+                        self.in_mask(rc, tag)
+                    }
+                };
                 return Some(Out::Slot { word, payload: Some(payload), held: Some((Some(counted), payload)) });
             }
             Iv::Rec(_) | Iv::Cell(_) | Iv::Fn(_) => {
@@ -1270,8 +1289,8 @@ impl<L: Lang> Tr<'_, '_, L> {
     }
 
     /// The tag word, the payload word and the tag of the value the word `w` stands for; to `bail`
-    /// for the hole and for a value whose copy takes more than a count.
-    pub(super) fn unpack(&mut self, lay: PackLayoutInfo, w: V, bail: Block) -> Option<(V, V, V)> {
+    /// for the hole. `None`, with nothing done, for an encoding that has no simple rule for that.
+    pub(in crate::bytecode::jit::translate) fn unpack(&mut self, lay: PackLayoutInfo, w: V, bail: Block) -> Option<(V, V, V)> {
         let handles = self.inline_handles_of(lay);
         if let Some(tag) = self.word_tag(&lay, w).filter(|&t| t == lay.num_tag || handles >> t & 1 != 0) {
             let mask = self.i64c(if tag == lay.num_tag { -1 } else { lay.payload_mask as i64 });
@@ -1279,32 +1298,32 @@ impl<L: Lang> Tr<'_, '_, L> {
             return Some((tag, payload, tag));
         }
         let known = self.spec.trivial | handles;
-        let [pos, neg] = tag_tables(&lay, known)?;
+        let first = lay.first().filter(|_| lay.tags().is_some_and(|all| all & !known == 0))?;
+        let hole = self.i64c(lay.hole as i64);
+        let some = self.fb.icmp(IntCC::Ne, w, hole);
+        self.guard_or(some, bail);
         let isn = self.word_is_num(lay, w);
-        let shift = self.i64c(lay.tag_shift as i64 - 2);
-        let at = self.fb.binary(BinaryOp::Ushr, w, shift);
-        let nibble = self.i64c(15 << 2);
-        let at = self.fb.binary(BinaryOp::Band, at, nibble);
-        let zero = self.i64c(0);
-        let minus = self.fb.icmp(IntCC::Slt, w, zero);
-        let (pos, neg) = (self.i64c(pos as i64), self.i64c(neg as i64));
-        let table = self.fb.select(minus, neg, pos);
-        let tag = self.fb.binary(BinaryOp::Ushr, table, at);
-        let low = self.i64c(15);
-        let tag = self.fb.binary(BinaryOp::Band, tag, low);
+        let (shift, first) = (self.i64c(lay.tag_shift.into()), self.i64c(first as i64));
+        let top = self.fb.binary(BinaryOp::Ushr, w, shift);
+        let above = self.fb.binary(BinaryOp::Isub, top, first);
+        let (low, sign) = (self.i64c(7), self.i64c(12));
+        let low = self.fb.binary(BinaryOp::Band, above, low);
+        let sign = self.fb.binary(BinaryOp::Ushr, above, sign);
+        let tag = self.fb.binary(BinaryOp::Bor, low, sign);
         let num = self.i64c(lay.num_tag as i64);
         let tag = self.fb.select(isn, num, tag);
-        let ok = self.fb.icmp(IntCC::Ne, tag, low);
-        self.guard_or(ok, bail);
         let mask = self.i64c(lay.payload_mask as i64);
-        let payload = self.fb.binary(BinaryOp::Band, w, mask);
-        let one = self.i64c(1);
-        let b = self.fb.binary(BinaryOp::Band, w, one);
-        let (bool_word, bool_payload) = self.bool_words(b);
-        let bool_tag = self.i64c(<L::Value as VmValue>::BOOL_TAG as i64);
-        let is_bool = self.fb.icmp(IntCC::Eq, tag, bool_tag);
-        let word = self.fb.select(is_bool, bool_word, tag);
-        let payload = self.fb.select(is_bool, bool_payload, payload);
+        let mut payload = self.fb.binary(BinaryOp::Band, w, mask);
+        let mut word = tag;
+        if Self::BOOL != PAYLOAD {
+            let one = self.i64c(1);
+            let b = self.fb.binary(BinaryOp::Band, w, one);
+            let (bool_word, bool_payload) = self.bool_words(b);
+            let bool_tag = self.i64c(<L::Value as VmValue>::BOOL_TAG as i64);
+            let is_bool = self.fb.icmp(IntCC::Eq, tag, bool_tag);
+            word = self.fb.select(is_bool, bool_word, tag);
+            payload = self.fb.select(is_bool, bool_payload, payload);
+        }
         let payload = self.fb.select(isn, w, payload);
         Some((word, payload, tag))
     }
@@ -1334,23 +1353,27 @@ impl<L: Lang> Tr<'_, '_, L> {
         let x = self.fb.convert(ConvOp::Bitcast, Type::F64, bits);
         let num = self.num_word_of(lay, x);
         let is_num = self.is_tag(tag, lay.num_tag);
-        // The table outlives the process's code; the guard above keeps the tag in it.
-        let table = self.ptrc(lay.by_tag.as_ptr() as i64);
-        let eight = self.ptrc(8);
+        // Per tag, the bits of the word above the payload and which bits of the payload to keep.
+        let table = *self.stretch.tops.get_or_insert_with(|| {
+            let own = if HANDLE_AS_I64 == MemKind::I64 { u64::MAX } else { u32::MAX.into() };
+            let keep = |t: usize| if t < 64 && handles >> t & 1 != 0 { own } else { u64::from(t == bool_tag as usize && Self::BOOL == PAYLOAD) };
+            let rows: Box<[[u64; 2]]> = lay.by_tag.iter().enumerate().map(|(t, &top)| [top, keep(t)]).collect();
+            let at = rows.as_ptr() as i64;
+            self.pins.push(Rc::new(rows));
+            at
+        });
+        let table = self.ptrc(table);
+        let row = self.ptrc(16);
         let at = self.i32_to_ptr(tag);
-        let at = self.fb.binary(BinaryOp::Imul, at, eight);
+        let at = self.fb.binary(BinaryOp::Imul, at, row);
         let at = self.fb.binary(BinaryOp::Iadd, table, at);
-        let top = self.fb.load(MemKind::I64, at, 0);
-        let handle = self.in_mask(handles, tag);
-        let zero = self.i64c(0);
-        let own = match HANDLE_AS_I64 {
-            MemKind::I64 => bits,
-            narrow => self.fb.load(narrow, base, o + PAYLOAD),
-        };
-        let payload = self.fb.select(handle, own, zero);
-        let b = self.fb.load(MemKind::I64U8, base, o + Self::BOOL);
-        let is_bool = self.is_tag(tag, bool_tag);
-        let payload = self.fb.select(is_bool, b, payload);
+        let (top, keep) = (self.fb.load(MemKind::I64, at, 0), self.fb.load(MemKind::I64, at, 8));
+        let mut payload = self.fb.binary(BinaryOp::Band, bits, keep);
+        if Self::BOOL != PAYLOAD {
+            let b = self.fb.load(MemKind::I64U8, base, o + Self::BOOL);
+            let is_bool = self.is_tag(tag, bool_tag);
+            payload = self.fb.select(is_bool, b, payload);
+        }
         let word = self.fb.binary(BinaryOp::Bor, top, payload);
         Some(self.fb.select(is_num, num, word))
     }
@@ -1418,10 +1441,9 @@ impl<L: Lang> Tr<'_, '_, L> {
     pub(super) fn sequence_next(&mut self, body: &Body<'_, L>, mut s: State, i: &Insn, to: Element) -> Option<State> {
         let es = L::JIT_ELEM.filter(|e| e.words.layout.word_size == 8)?;
         let (v, next) = match to {
-            Element::At { on, index } => {
-                let w = (es.get)(&mut self.fb, on, index, body.bail.get());
+            Element::At { word, index } => {
                 let one = self.fb.f64const(1.0);
-                (Iv::Word(w, es.words), self.fb.binary(BinaryOp::Fadd, index, one))
+                (Iv::Word(word, es.words), self.fb.binary(BinaryOp::Fadd, index, one))
             }
             Element::Entry { words, pair, position } => {
                 let [first, second] = words.map(|w| Iv::Word(w, es.words));
@@ -1440,6 +1462,25 @@ impl<L: Lang> Tr<'_, '_, L> {
         Self::set(&mut s, i.a(), v)?;
         Self::set(&mut s, i.c(), Iv::Bool(yes))?;
         Some(s)
+    }
+
+    /// The word of the element at `index` of the sequence at `on`, and whether there is one.
+    pub(super) fn next_element(&mut self, on: V, index: V, bail: Block) -> Option<(V, V)> {
+        let seq = L::JIT_SEQUENCE?;
+        let (met, past) = (self.fb.create_block(), self.fb.create_block());
+        let [word, more] = [Type::I64, Type::I32].map(|ty| self.fb.append_block_param(met, ty));
+        let w = (seq.at)(&mut self.fb, on, index, past, bail);
+        let (yes, no) = (self.i32c(1), self.i32c(0));
+        self.fb.jump(met, &[w, yes]);
+        self.fb.switch_to_block(past);
+        self.fb.mark_cold();
+        let n = (seq.len_native)(&mut self.fb, on, bail);
+        let end = self.fb.fcmp(FloatCC::Ge, index, n);
+        self.guard_or(end, bail);
+        let none = self.i64c(0);
+        self.fb.jump(met, &[none, no]);
+        self.fb.switch_to_block(met);
+        Some((word, more))
     }
 
     /// The step of a loop over the entries of `over` from `position`, and whether there is one.
@@ -1532,7 +1573,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         let lay = es.words.layout;
         let yes = self.i32c(1);
         let (ended, none) = (self.plain_word(lay, Iv::Bool(yes))?, self.plain_word(lay, Iv::Nil)?);
-        let n = (L::JIT_SEQUENCE?.len)(&mut self.fb, on, bail);
+        let n = (L::JIT_SEQUENCE?.len_native)(&mut self.fb, on, bail);
         let mut more = self.fb.fcmp(FloatCC::Lt, index, n);
         if let Some(stands) = stands {
             more = self.fb.binary(BinaryOp::Band, stands, more);
@@ -1561,7 +1602,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     ) -> Option<()> {
         let es = L::JIT_ELEM.filter(|e| e.words.layout.word_size == 8)?;
         let on = self.value_addr(v, es.tags, bail)?;
-        let n = (seq.len)(&mut self.fb, on, bail);
+        let n = (seq.len_native)(&mut self.fb, on, bail);
         for k in 0..count {
             let (step, done) = (self.fb.create_block(), self.fb.create_block());
             let element = self.fb.append_block_param(done, Type::I64);
@@ -1689,43 +1730,6 @@ impl<L: Lang> Tr<'_, '_, L> {
             Some(Iv::List(_)) | None => true,
             // A cell gets what it holds last.
             Some(_) => false,
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tables_tell_the_tags_of_words_apart() {
-        static TAGS: [u64; 9] = [
-            0x7FF9 << 48,
-            0x7FFA << 48,
-            0x7FFB << 48,
-            0x7FFC << 48,
-            0,
-            0x7FFD << 48,
-            0x7FFE << 48,
-            0x7FFF << 48,
-            0xFFF9 << 48,
-        ];
-        let lay = PackLayoutInfo {
-            word_size: 8,
-            payload_mask: (1 << 48) - 1,
-            tag_shift: 48,
-            canon_nan: 0x7FF8 << 48,
-            hole: TAGS[1],
-            by_tag: &TAGS,
-            bool_tag: 3,
-            num_tag: 4,
-        };
-        let known = 0b1_0100_1101;
-        let tables = tag_tables(&lay, known).expect("the tags differ");
-        for (t, &w) in TAGS.iter().enumerate().filter(|&(t, _)| t != 4) {
-            let found = tables[(w >> 63) as usize] >> (4 * (w >> 48 & 15)) & 15;
-            let told = known >> t & 1 != 0 && t != 1;
-            assert_eq!(found, if told { t as u64 } else { 15 }, "tag {t}");
         }
     }
 }

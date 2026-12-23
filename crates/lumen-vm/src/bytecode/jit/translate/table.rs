@@ -373,6 +373,24 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// [`Tr::commit_block`].
     pub(super) fn store_word_with(&mut self, words: PackFns, a: usize, w: V, join: Block, commit: Block) {
         let lay = words.layout;
+        let hole = self.fb.create_block();
+        if let Some((w0, w1, _)) = self.unpack(lay, w, hole) {
+            if !self.own_word && self.borrow_def != Some(a) {
+                if let Some((counted, handle)) = self.counted_word(lay, w) {
+                    self.retain(counted, handle);
+                }
+            }
+            self.fb.jump(commit, &[w0, w1]);
+            self.fb.switch_to_block(hole);
+        } else {
+            self.fb.jump(hole, &[]);
+            self.fb.switch_to_block(hole);
+            self.store_word_by_tag(lay, a, w, commit);
+        }
+        self.store_word_rest(words, a, w, join);
+    }
+
+    fn store_word_by_tag(&mut self, lay: PackLayoutInfo, a: usize, w: V, commit: Block) {
         let handles = self.inline_handles_of(lay);
         let bt = <L::Value as VmValue>::BOOL_TAG;
         let npm = self.i64c(!lay.payload_mask as i64);
@@ -417,6 +435,9 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
             self.fb.switch_to_block(next);
         }
+    }
+
+    fn store_word_rest(&mut self, words: PackFns, a: usize, w: V, join: Block) {
         self.fb.mark_cold();
         if self.borrow_def == Some(a) {
             // The encoding's `unpack` makes a counted value: run the instruction itself.
@@ -893,8 +914,8 @@ impl<L: Lang> Tr<'_, '_, L> {
         let slow = self.fb.create_block();
         let join = self.fb.create_block();
         let obj = self.slot_addr(insn.b());
-        let views = !self.aot && self.p.jit.saw_view(pc + insn.len as usize - 1);
-        let x = (num.get_fn(views))(&mut self.fb, obj, slow);
+        let seen = if self.aot { (false, true) } else { self.p.jit.receivers(pc + insn.len as usize - 1) };
+        let x = (num.get_fn(seen))(&mut self.fb, obj, slow);
         if typed {
             self.def_unboxed(a, Kind::Num, x)?;
         } else {
@@ -983,6 +1004,35 @@ impl<L: Lang> Tr<'_, '_, L> {
             ElemPath::Ordinary => (es.get)(&mut self.fb, obj, idx, slow),
             ElemPath::Both => (es.get_fn(self.aot))(&mut self.fb, obj, idx, slow),
         };
+        self.finish_word(pc, insn, a, w, es.words, slow, join)
+    }
+
+    /// How the access `insn` at `pc` finds an element by a key, where the keys were no numbers.
+    pub(super) fn keyed(&self, pc: usize, insn: &Insn) -> Option<crate::bytecode::jit::WordFn> {
+        let es = L::JIT_ELEM.filter(|e| e.words.layout.word_size == 8 && !self.aot && self.outer.is_none())?;
+        let boxed = |r: usize| self.kind(r) == Kind::Boxed;
+        let sets = insn.op() == Some(Op::SetIndex);
+        let fit = boxed(insn.b()) && boxed(insn.c()) && (!sets || matches!(self.kind(insn.a()), Kind::Boxed | Kind::Num | Kind::Bool));
+        (if sets { es.set_key } else { es.get_key }).filter(|_| fit && self.p.jit.elem_named(pc + insn.len as usize - 1))
+    }
+
+    /// The access [`Tr::keyed`] gave a function for.
+    pub(super) fn keyed_access(&mut self, pc: usize, insn: &Insn) -> Result<(), String> {
+        let (f, es) = self.keyed(pc, insn).zip(L::JIT_ELEM).ok_or("no keyed access")?;
+        let (a, b, c) = (insn.a(), insn.b(), insn.c());
+        let (slow, join) = (self.fb.create_block(), self.fb.create_block());
+        if insn.op() == Some(Op::SetIndex) {
+            let given = [b, a, c].map(|r| self.word_borrowed(es.words, r, slow));
+            self.word_result(f, es.words, &given, slow);
+            self.fb.jump(join, &[]);
+            self.fb.switch_to_block(slow);
+            self.fb.mark_cold();
+            return self.generic_join(pc, insn, join);
+        }
+        self.boxed(a)?;
+        let hole = self.i64c(es.words.layout.hole as i64);
+        let given = [self.word_borrowed(es.words, b, slow), self.word_borrowed(es.words, c, slow), hole];
+        let w = self.word_result(f, es.words, &given, slow);
         self.finish_word(pc, insn, a, w, es.words, slow, join)
     }
 
@@ -1171,24 +1221,23 @@ impl<L: Lang> Tr<'_, '_, L> {
             self.fb.jump(join, &[]);
             return;
         }
-        let rel = self.fb.create_block();
         if self.word_tag(&lay, old).is_some_and(|t| self.inline_handles_of(lay) >> t & 1 != 0) {
+            let rel = self.fb.create_block();
             let mask = self.i64c(lay.payload_mask as i64);
             let ptr = self.fb.binary(BinaryOp::Band, old, mask);
             self.count_down(ptr, rel, join);
             self.release_last(old, words, rel, join);
             return;
         }
-        if let Some(held) = self.word_holds_handle(lay, old) {
-            let hd = self.fb.create_block();
-            self.fb.brif(held, hd, &[], join, &[]);
-            self.fb.switch_to_block(hd);
-            let pm = self.i64c(lay.payload_mask as i64);
-            let ptr = self.fb.binary(BinaryOp::Band, old, pm);
+        if let Some((counted, ptr)) = self.counted_word(lay, old) {
+            let (count, rel) = (self.fb.create_block(), self.fb.create_block());
+            self.fb.brif(counted, count, &[], join, &[]);
+            self.fb.switch_to_block(count);
             self.count_down(ptr, rel, join);
             self.release_last(old, words, rel, join);
             return;
         }
+        let rel = self.fb.create_block();
         let not_num = self.fb.create_block();
         let isn = self.word_is_num(lay, old);
         self.fb.brif(isn, join, &[], not_num, &[]);
@@ -1270,6 +1319,13 @@ impl<L: Lang> Tr<'_, '_, L> {
         let effects = self.drops();
         self.fb.call_fn_with(f, &[old], effects);
         self.fb.jump(join, &[]);
+    }
+
+    /// Whether the word `w` holds a counted handle, and the handle if so ([`Tr::word_holds_handle`]).
+    pub(super) fn counted_word(&mut self, lay: PackLayoutInfo, w: V) -> Option<(V, V)> {
+        let counted = self.word_holds_handle(lay, w)?;
+        let mask = self.i64c(lay.payload_mask as i64);
+        Some((counted, self.fb.binary(BinaryOp::Band, w, mask)))
     }
 
     /// The word (encoding `words`) of `R(r)` without taking a reference: a number, nil, a

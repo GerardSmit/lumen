@@ -63,7 +63,7 @@ pub(super) struct CallSite {
 
 impl Tail {
     /// The call that a frame entered on words is of, while the thread does not know of it.
-    fn call(&self) -> Option<*const CallSite> {
+    pub(super) fn call(&self) -> Option<*const CallSite> {
         let word = (self.late as u64) << 32 | self.at as u64;
         (word & ON_WORDS != 0).then_some((word & !ON_WORDS) as usize as *const CallSite)
     }
@@ -100,18 +100,18 @@ pub(super) unsafe fn tell<L: Lang>(lang: &mut L, th: &mut Thread<L>, f: *mut Fra
     let Some(site) = (*f).tail.call() else { return false };
     for made in (*site).around.iter().chain([&(*site).call]) {
         let func = (*f).tail.word_of(made.of);
-        push(lang, th, func, made);
+        push(lang, th, func, made, (*f).tail.hands as u32);
     }
     let own = th.frames.last().unwrap_unchecked();
     (*f).chunk = own.proto();
     let t = &mut (*f).tail;
-    (t.base, t.site, t.at, t.late) = (own.base as usize, site, 0, 0);
+    (t.base, t.closure, t.site, t.at, t.late) = (own.base as usize, own.closure.cast(), site, 0, 0);
     true
 }
 
 /// Push the frame of the call `made` of the function of the word `func`, which gives nothing back. Its
-/// registers are empty.
-unsafe fn push<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: u64, made: &Made) {
+/// registers are empty. `handlers` are those that the thread had then.
+unsafe fn push<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: u64, made: &Made, handlers: u32) {
     let late = L::JIT_LATE.unwrap_unchecked();
     let caller = th.frames.last_mut().unwrap_unchecked();
     caller.pc = made.next;
@@ -123,7 +123,6 @@ unsafe fn push<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: u64, made: &Made
     let p: *const Proto<L> = &*(*c).proto;
     let extent = at + 1 + (*p).max_stack as usize;
     th.ensure(extent);
-    let handlers = th.handlers.len() as u32;
     th.frames.push(thread::Frame {
         closure: c,
         func: at as u32,
@@ -169,7 +168,7 @@ unsafe fn call<L: Lang>(lang: &mut L, th: &mut Thread<L>, site: &CallSite, given
             Held::Place(k) => places[k],
             Held::Frame => unreachable!("the function called itself"),
         };
-        push(lang, th, func, made);
+        push(lang, th, func, made, th.handlers.len() as u32);
     }
     let caller = th.frames.last_mut().unwrap_unchecked();
     caller.pc = site.call.next;

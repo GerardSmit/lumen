@@ -44,6 +44,8 @@ pub(super) struct Call<'a, L: Lang> {
     /// The function it was always of so far.
     pub(super) to: Option<&'a Frozen<L>>,
     pub(super) callee: Iv,
+    /// The callee is of it for sure.
+    pub(super) sure: bool,
     pub(super) recv: Option<Iv>,
     pub(super) args: Vec<Iv>,
 }
@@ -222,7 +224,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     /// Make the call `call` of `body` on words.
     pub(super) fn call_words(&mut self, body: &Body<'_, L>, s: &mut State, call: Call<'_, L>) -> Option<Flow> {
         let (late, spec, words) = (L::JIT_LATE?, L::JIT_FUNCTION?, Self::words()?);
-        let Call { at, i, to, callee, recv, args } = call;
+        let Call { at, i, to, callee, sure, recv, args } = call;
         if !self.may_call(body) || !self.takes() {
             return None;
         }
@@ -242,18 +244,13 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let live = self.live_at(body, next).minus(&gone);
         self.leave_places(body, s, live, &operands)?;
         let callee = s.now(callee)?;
-        let known = self.known_call(body, at, callee).is_some();
-        if let Some(to) = to.filter(|_| !known) {
+        let known = sure || self.known_call(body, at, callee).is_some();
+        if let Some(to) = to.filter(|_| !known && !matches!(callee, Iv::Fn(_))) {
             let is_fn = self.iv_tag_is(callee, self.spec.call?.tag)?;
             self.guard_or(is_fn, bail);
             let handle = self.value_handle(callee)?;
             let closure = (spec.closure)(&mut self.fb, handle, Some(bail))?;
-            let held = self.fb.load_with(PTR_MEM, closure, self.lay.cl_proto, super::super::CLOSURE_PROTO);
-            let past = self.ptrc(self.lay.rc_value as i64);
-            let proto = self.fb.binary(BinaryOp::Iadd, held, past);
-            let want = self.ptrc(to.at() as i64);
-            let same = self.fb.icmp(IntCC::Eq, proto, want);
-            self.guard_or(same, bail);
+            self.guard_proto(closure, to, bail);
         }
         self.guard_epoch(bail);
         self.inlined.extend(to.map(std::ptr::from_ref));
@@ -399,15 +396,24 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         Some(Flow::Next)
     }
 
-    /// The register stack may have moved: where the function's registers are now.
+    /// The register stack may have moved, if the thread was told of the function's call: where its
+    /// registers are now.
     fn find_slots(&mut self) {
-        let base = self.own_base();
+        let late = self.fb.load(MemKind::I32, self.frame, off::LATE);
+        let zero = self.i32c(0);
+        let told = self.fb.icmp(IntCC::Eq, late, zero);
+        let (find, on) = (self.fb.create_block(), self.fb.create_block());
+        self.fb.brif(told, find, &[], on, &[]);
+        self.fb.switch_to_block(find);
+        let base = self.fb.load_with(PTR_MEM, self.frame, off::BASE, MemFlags::new(AliasClass::FRAME).notrap());
         let size = self.ptrc(VS as i64);
         let at = self.fb.binary(BinaryOp::Imul, base, size);
         let all = self.fb.load(PTR_MEM, self.th, self.lay.t_sptr);
         let slots = self.fb.binary(BinaryOp::Iadd, all, at);
         self.fb.store_with(PTR_MEM, self.frame, slots, off::SLOTS, MemFlags::new(AliasClass::FRAME));
         self.reload();
+        self.fb.jump(on, &[]);
+        self.fb.switch_to_block(on);
     }
 }
 
@@ -415,5 +421,5 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
 pub(in crate::bytecode::jit::translate) fn signature(count: usize) -> Signature {
     let mut params = vec![PTR];
     params.resize(3 + count, Type::I64);
-    Signature::new(params, vec![Type::I64])
+    Signature::own(params, vec![Type::I64])
 }

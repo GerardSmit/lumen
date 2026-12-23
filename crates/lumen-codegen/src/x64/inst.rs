@@ -106,6 +106,7 @@ pub enum AluOp {
     And,
     Sub,
     Xor,
+    Adc,
 }
 
 impl AluOp {
@@ -114,6 +115,7 @@ impl AluOp {
         match self {
             AluOp::Add => 0,
             AluOp::Or => 1,
+            AluOp::Adc => 2,
             AluOp::And => 4,
             AluOp::Sub => 5,
             AluOp::Xor => 6,

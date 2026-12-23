@@ -600,7 +600,13 @@ pub(super) unsafe fn builtin<L: Lang>(
         }
     }
     let v = if let Some(m) = math {
-        let Some(v) = args.get(m.at as usize..).and_then(|a| m.f.eval::<L>(a)) else { return false };
+        let Some(v) = args.get(m.at as usize..).and_then(|a| m.f.eval::<L>(a)) else {
+            #[cfg(feature = "jit")]
+            if L::EACH && m.at == 0 && jit_feedback(lang) {
+                p.jit.note_no_math::<L>(last, lang, &*w);
+            }
+            return false;
+        };
         #[cfg(feature = "jit")]
         if jit_feedback(lang) {
             p.jit.note_math::<L>(last, &m, &*w, args);
@@ -1477,8 +1483,8 @@ fn dispatch_loop<L: Lang>(
                     Op::GetField => reads!(GetField, {
                         let (ki, ic) = keyic!();
                         #[cfg(feature = "jit")]
-                        if feedback && L::JIT_FIELD.is_some() && lang.jit_is_view(&*regs.add(b_of(w))) {
-                            (*proto!()).jit.note_view(pc!() - 1);
+                        if feedback && L::JIT_FIELD.is_some() {
+                            (*proto!()).jit.note_receiver(pc!() - 1, lang.jit_is_view(&*regs.add(b_of(w))));
                         }
                         let (name, icc) = (&k!(ki), (*proto!()).ic(ic));
                         tri!(step::get_field(lang, th, &mut regs, a_of(w), b_of(w), name, icc, at!()));

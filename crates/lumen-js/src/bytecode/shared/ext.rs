@@ -130,6 +130,14 @@ pub(super) unsafe extern "C" fn new_leaf(lang: *mut u8, proto: *const u8, pc: u3
             return 2;
         }
     }
+    if let (1, Value::Obj(f)) = (argc, callee) {
+        if let Some(v) = crate::builtins::collections::construct_of(i, f, &*regs.add(1)) {
+            i.gc_tick = tick;
+            *regs.add(1) = Value::Undefined;
+            *regs = v;
+            return 2;
+        }
+    }
     if let Some((plan, proto)) = ctor_plan::planned(i, callee, callee) {
         i.gc_tick = tick;
         i.cur_site = SITE_PC | p.code[pc as usize + 1];

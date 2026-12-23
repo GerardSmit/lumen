@@ -172,7 +172,7 @@ impl RecordKind for Joined {
 
     unsafe fn words(&self, lang: *mut u8, words: &[u64], moved: u32) -> u64 {
         let l = &mut *lang.cast::<JsLang>();
-        let short = l.join_short(std::slice::from_raw_parts(words.as_ptr().cast::<PackedValue>(), words.len()).iter().map(PackedValue::get));
+        let short = l.joined_often(std::slice::from_raw_parts(words.as_ptr().cast::<PackedValue>(), words.len()));
         let given = given(words, moved);
         let text = match short {
             Some(text) => {

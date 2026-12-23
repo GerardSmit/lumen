@@ -75,16 +75,24 @@ entity!(Inst, "inst");
 entity!(FuncRef, "fn");
 entity!(SigRef, "sig");
 
-/// A function signature. Generated code follows the platform C calling convention for it.
+/// A function signature. Generated code follows the platform C calling convention for it, unless it
+/// is [`Signature::own`].
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Default)]
 pub struct Signature {
     pub params: Vec<Type>,
     pub results: Vec<Type>,
+    pub own: bool,
 }
 
 impl Signature {
     pub fn new(params: Vec<Type>, results: Vec<Type>) -> Signature {
-        Signature { params, results }
+        Signature { params, results, own: false }
+    }
+
+    /// The signature of a function that mostly generated code calls. On x86-64 it follows the System V
+    /// convention on every platform: it saves no float register. The other backends use the platform's.
+    pub fn own(params: Vec<Type>, results: Vec<Type>) -> Signature {
+        Signature { params, results, own: true }
     }
 }
 

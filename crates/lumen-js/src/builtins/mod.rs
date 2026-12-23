@@ -5298,6 +5298,16 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
                     }
                 }
             }
+            #[cfg(feature = "compiler")]
+            if (!use_ctor || own_realm_ctor) && mapfn.is_callable() && i.array_prototypes_unshadowed() {
+                if let Some(n) = source.as_obj().and_then(|o| crate::bytecode::iter_fast::plain_count(i, o)) {
+                    let mut mapper = crate::bytecode::PreparedCall::new(i, mapfn.clone(), this_arg.clone());
+                    if mapper.walks(i, crate::bytecode::walk::Walk::Each, None, n) {
+                        let built = i.make_array_with_room(Vec::new(), n.min(1 << 16) as usize);
+                        return mapper.walk(i, &source, 0, n, built, Value::Undefined);
+                    }
+                }
+            }
             let arr = if use_ctor {
                 ab(i.construct(this, &[]))?
             } else {
@@ -5336,21 +5346,16 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
                     return Ok(i.make_array(out));
                 }
                 let mut out: Vec<Value> = Vec::new();
+                let mut mapper = crate::bytecode::PreparedCall::new(i, mapfn, this_arg);
                 while let Some(raw) = collections::map_set_iter_step(i, &it_obj) {
-                    let v = if mapfn.is_callable() {
-                        let k = out.len();
-                        let r = i.call(mapfn.clone(), this_arg.clone(), &[raw, Value::Num(k as f64)]);
-                        match ab(r) {
-                            Ok(v) => v,
-                            Err(e) => {
-                                i.iterator_close(&iter);
-                                return Err(e);
-                            }
+                    let r = mapper.call(i, &mut [raw, Value::Num(out.len() as f64)]);
+                    match ab(r) {
+                        Ok(v) => out.push(v),
+                        Err(e) => {
+                            i.iterator_close(&iter);
+                            return Err(e);
                         }
-                    } else {
-                        raw
-                    };
-                    out.push(v);
+                    }
                 }
                 return Ok(i.make_array(out));
             }
@@ -5547,10 +5552,10 @@ fn array_find_index(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value
 }
 
 /// The element walk native `f` (by its address) runs: `Array.prototype`'s `some`, `every`,
-/// `find`, `findIndex`, `filter`, `map` and `reduce`.
+/// `find`, `findIndex`, `filter`, `map`, `reduce` and `forEach`.
 pub(crate) fn each_fn(f: usize) -> Option<lumen_vm::bytecode::EachOp> {
     use lumen_vm::bytecode::EachOp;
-    let walks: [(NativeFn, EachOp); 7] = [
+    let walks: [(NativeFn, EachOp); 8] = [
         (array_some, EachOp::Any),
         (array_every, EachOp::All),
         (array_find_value, EachOp::Find),
@@ -5558,6 +5563,7 @@ pub(crate) fn each_fn(f: usize) -> Option<lumen_vm::bytecode::EachOp> {
         (array_fast::array_filter, EachOp::Filter),
         (array_fast::array_map, EachOp::Map),
         (array_reduce_up, EachOp::Fold),
+        (array_fast::array_for_each, EachOp::Visit),
     ];
     walks.iter().find(|(g, _)| *g as usize == f).map(|&(_, op)| op)
 }

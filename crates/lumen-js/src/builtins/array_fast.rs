@@ -463,13 +463,7 @@ pub(super) fn array_map(i: &mut Interp, this: Value, args: &[Value]) -> Result<V
         if out.slow.is_none() && f.walks(i, Walk::Map, Some(&o), len - k) {
             // The length may be far more than the elements there are.
             out.slow = Some(i.make_array_with_room(std::mem::take(&mut out.fast), len.min(1 << 16) as usize));
-            out.slow = Some(f.walk(i, &ov, k, len, out.slow.take().unwrap_or_default(), Value::Undefined)?);
-            let r = out.finish(i, None)?;
-            // Holes at the end are part of the length only.
-            if len_of(i, r.as_obj().unwrap_or(&o))? != len {
-                set_length_throw(i, &r, len as f64)?;
-            }
-            return Ok(r);
+            return f.walk(i, &ov, k, len, out.slow.take().unwrap_or_default(), Value::Undefined);
         }
         if let Some(v) = has_get(i, &o, &ov, k)? {
             let mapped = f.call3(i, v, Value::Num(k as f64), &ov)?;
@@ -1295,7 +1289,11 @@ pub(super) fn array_sort(i: &mut Interp, this: Value, args: &[Value]) -> Result<
     let len = checked_len_of(i, &o)?;
     // SortIndexedProperties: read only the present indices (holes are skipped, not read).
     let mut items = Vec::with_capacity(len);
-    for k in 0..len {
+    let read = {
+        let b = o.borrow();
+        if plain_elems(&b) { b.props.copy_dense_run(0, u32::try_from(len).unwrap_or(u32::MAX), &mut items) } else { 0 }
+    };
+    for k in read as usize..len {
         if let Some(v) = has_get(i, &o, &ov, k as u64)? {
             items.push(v);
         }
@@ -1303,7 +1301,12 @@ pub(super) fn array_sort(i: &mut Interp, this: Value, args: &[Value]) -> Result<
     let item_count = items.len();
     sort_values(i, &mut items, &cmp)?;
     // Set(O, k, v, true): a failed write (non-writable element) always throws.
-    for (k, v) in items.into_iter().enumerate() {
+    let mut items = items.into_iter();
+    let written = {
+        let mut b = o.borrow_mut();
+        if plain_elems(&b) { b.props.replace_packed(&mut items) } else { 0 }
+    };
+    for (k, v) in (written..).zip(items) {
         set_elem(i, &o, &ov, k as u64, v)?;
     }
     // Vacated trailing indices (originally holes, or beyond the present count) are deleted

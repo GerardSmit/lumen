@@ -224,8 +224,7 @@ impl SlotIndex {
     }
 
     #[inline]
-    fn get<P: ShapeKeys>(&self, keys: &[P::Key], key: &P::Ref) -> Option<u32> {
-        let h = P::hash(key);
+    fn get<P: ShapeKeys>(&self, keys: &[P::Key], h: u64, is: impl Fn(&P::Key) -> bool) -> Option<u32> {
         match &self.buckets {
             Buckets::Narrow(b) => {
                 let tag = (h >> 56) as u32;
@@ -237,7 +236,7 @@ impl SlotIndex {
                         return None;
                     }
                     let slot = e & NARROW_SLOT_MASK;
-                    if e >> 24 == tag && P::key_eq(&keys[slot as usize], key) {
+                    if e >> 24 == tag && is(&keys[slot as usize]) {
                         return Some(slot);
                     }
                     i = (i + 1) & mask;
@@ -252,7 +251,7 @@ impl SlotIndex {
                     if e == EMPTY_BUCKET {
                         return None;
                     }
-                    if (e >> 32) as u32 == tag && P::key_eq(&keys[e as u32 as usize], key) {
+                    if (e >> 32) as u32 == tag && is(&keys[e as u32 as usize]) {
                         return Some(e as u32);
                     }
                     i = (i + 1) & mask;
@@ -437,8 +436,15 @@ impl<P: ShapeKeys> Shape<P> {
             let slot = self.special[i];
             return (slot != NO_SLOT).then_some(slot);
         }
+        self.find_by(|| P::hash(key), |k| P::key_eq(k, key))
+    }
+
+    /// The slot of the key that `is` tells and that [`ShapeKeys::hash`] gives `hash` for. It is none of
+    /// the special ones.
+    #[inline(always)]
+    pub fn find_by(&self, hash: impl Fn() -> u64, is: impl Fn(&P::Key) -> bool) -> Option<u32> {
         if let Some(index) = self.index.get() {
-            return index.get::<P>(self.keys(), key);
+            return index.get::<P>(self.keys(), hash(), is);
         }
         if self.len as usize > INDEX_THRESHOLD {
             // A shape an object grows through (an object literal or constructor adding its
@@ -449,14 +455,14 @@ impl<P: ShapeKeys> Shape<P> {
                 if flat.get().is_none() && self.index.take_probe() {
                     return self
                         .chain()
-                        .find(|(_, k)| P::key_eq(k, key))
+                        .find(|(_, k)| is(k))
                         .map(|(s, _)| s.len - 1);
                 }
             }
             return self
                 .index
                 .get_or_init(|| self.make_index())
-                .get::<P>(self.keys(), key);
+                .get::<P>(self.keys(), hash(), is);
         }
         let flat: &[P::Key] = match &self.keys {
             Keys::Owned(keys) => keys,
@@ -465,12 +471,12 @@ impl<P: ShapeKeys> Shape<P> {
                 None => {
                     return self
                         .chain()
-                        .find(|(_, k)| P::key_eq(k, key))
+                        .find(|(_, k)| is(k))
                         .map(|(s, _)| s.len - 1);
                 }
             },
         };
-        flat.iter().position(|k| P::key_eq(k, key)).map(|i| i as u32)
+        flat.iter().position(is).map(|i| i as u32)
     }
 
     /// [`Shape::find`] for the existence check before inserting `key`. A shared shape past the

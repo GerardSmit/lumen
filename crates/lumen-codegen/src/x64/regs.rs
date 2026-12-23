@@ -127,6 +127,21 @@ fn clobbers_of(callee_saved: RegSet) -> RegSet {
 }
 
 impl Abi {
+    /// The convention of [`Signature::own`](crate::ir::Signature::own) in code for this ABI.
+    pub fn own(&self) -> Abi {
+        let s = sysv();
+        Abi {
+            int_args: s.int_args,
+            float_args: s.float_args,
+            positional: s.positional,
+            shadow: s.shadow,
+            callee_saved: s.callee_saved,
+            call_clobbers: s.call_clobbers,
+            win64: self.win64,
+            fscratch: self.fscratch,
+        }
+    }
+
     /// Allocation order: caller-saved first, then callee-saved (RyuJIT's `REG_VAR_ORDER`).
     pub fn reg_info(&self) -> RegInfo {
         let ints_caller = [RAX, RCX, RDX, R8, R9, RSI, RDI];

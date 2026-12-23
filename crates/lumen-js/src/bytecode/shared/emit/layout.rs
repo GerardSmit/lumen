@@ -98,24 +98,22 @@ const _: () = assert!(
 );
 
 // The NaN-box tags, as the top 16 bits of a property's value word. Numbers are every word whose
-// top 16 bits, sign masked off, lie below the first tag (`PACK_UNDEFINED`); the one negative
-// tag (`PACK_OBJ`) masks onto that first tag, so `(top & 0x7fff) < TOP_UNDEFINED` is "Num".
+// top 16 bits, sign masked off, lie below the first tag (`PACK_UNDEFINED`); the tags with a
+// sign mask onto that one or later ones, so `(top & 0x7fff) < TOP_UNDEFINED` is "Num".
 const TOP_UNDEFINED: i64 = (PACK_UNDEFINED >> 48) as i64;
 const TOP_EMPTY: i64 = (PACK_EMPTY >> 48) as i64;
 const TOP_NULL: i64 = (PACK_NULL >> 48) as i64;
 const TOP_BOOL: i64 = (PACK_BOOL >> 48) as i64;
 const TOP_BIGINT: i64 = (PACK_BIGINT >> 48) as i64;
-const TOP_SYM: i64 = (PACK_SYM >> 48) as i64;
 const TOP_OBJ: i64 = (PACK_OBJ >> 48) as i64;
 
 const _: () = {
     // Every tag sits at or above the number cut-off once the sign is masked off, and the
-    // refcounted tags are exactly BIGINT..=SYM plus OBJ.
+    // refcounted words are exactly those from BIGINT on, objects the last of them.
     assert!(TOP_UNDEFINED == 0x7ff9);
-    assert!((TOP_OBJ & 0x7fff) == TOP_UNDEFINED);
+    assert!((TOP_BIGINT & 0x7fff) == TOP_UNDEFINED);
     assert!(TOP_EMPTY > TOP_UNDEFINED && TOP_NULL > TOP_UNDEFINED && TOP_BOOL > TOP_UNDEFINED);
-    assert!(TOP_BIGINT + 1 == (PACK_STR >> 48) as i64 && (PACK_STR >> 48) as i64 + 1 == TOP_SYM);
-    assert!(TOP_SYM == 0x7fff);
+    assert!(PACK_BIGINT < PACK_SYM && PACK_SYM < PACK_STR && PACK_STR < PACK_OBJ);
     // The canonical NaN is itself a number word.
     assert!(((PACK_CANON_NAN >> 48) as i64 & 0x7fff) + 1 == TOP_UNDEFINED);
     assert!((MIRROR_HOLE >> 48) as i64 & 0x7fff < TOP_UNDEFINED);
@@ -395,6 +393,25 @@ pub(crate) fn elem_get_word(
     bits
 }
 
+/// [`SequenceSpec::at`](lumen_vm::bytecode::jit::SequenceSpec::at): the packed elements of a plain array.
+/// Its `length` is never below their number.
+#[cfg(feature = "jit")]
+pub(crate) fn array_element(fb: &mut FunctionBuilder, v: IrValue, index: IrValue, past: Block, miss: Block) -> IrValue {
+    let Some(l) = layout() else {
+        always_miss(fb, miss);
+        return fb.iconst(Type::I64, 0);
+    };
+    let gc = object(fb, l, v, miss, false);
+    exotic_is(fb, l, gc, &[Exotic::Array], miss);
+    let i = fb.index_from_f64(index, PTR, miss);
+    let d = dense(fb, l, gc, past);
+    let word = packed_element(fb, l, d, i, past);
+    let bits = fb.load_with(MemKind::I64, word, 0, super::mem::elem());
+    let there = cmp_imm(fb, IntCC::Ne, Type::I64, bits, crate::value::PACK_EMPTY as i64);
+    guard(fb, there, miss);
+    bits
+}
+
 /// The element `index` of the array or plain object `v` when it is packed: the address of its word,
 /// and the element storage.
 fn any_element(fb: &mut FunctionBuilder, l: &Layout, v: IrValue, index: IrValue, miss: Block) -> (IrValue, IrValue) {
@@ -613,16 +630,10 @@ fn ta_find(fb: &mut FunctionBuilder, g: &TaGeo, gc: IrValue, miss: Block) -> IrV
 /// The memory [`lumen_vm::bytecode::jit::SequenceSpec::entry`] writes.
 const CURSOR_CLASS: lumen_codegen::ir::AliasClass = lumen_vm::bytecode::jit::ROOM_CLASS;
 
-/// `SequenceSpec::step`: the next entry of the Map or Set `over`, which is at the next position.
-pub(crate) fn step_entry(fb: &mut FunctionBuilder, over: IrValue, position: IrValue, pair: bool, on: Block, miss: Block) {
-    use crate::builtins::collections::{EntriesAt, SEQUENCE};
-    use lumen_vm::table::ordered_map::OrderedMap;
-    type Pairs = OrderedMap<crate::value::PackedValue, crate::value::PackedValue>;
+/// The entries of the Map or Set of the word `over` and the byte that tells which of them it is.
+fn entries_of(fb: &mut FunctionBuilder, over: IrValue, miss: Block) -> Option<(crate::builtins::collections::EntriesAt, IrValue, IrValue)> {
+    let to = crate::builtins::collections::EntriesAt::get().filter(|_| std::mem::size_of::<usize>() == 8)?;
     let flags = super::mem::maps();
-    let Some(EntriesAt { kind, set, entries, first, gaps, hint }) = EntriesAt::get().filter(|_| std::mem::size_of::<usize>() == 8) else {
-        fb.jump(miss, &[]);
-        return;
-    };
     let top = bin_imm(fb, BinaryOp::Ushr, Type::I64, over, 48);
     let is_object = cmp_imm(fb, IntCC::Eq, Type::I64, top, TOP_OBJ);
     guard(fb, is_object, miss);
@@ -632,7 +643,20 @@ pub(crate) fn step_entry(fb: &mut FunctionBuilder, over: IrValue, position: IrVa
     let found = cmp_imm(fb, IntCC::Eq, Type::I32, has, is as i64);
     guard(fb, found, miss);
     let data = fb.load_with(PTR_MEM, gc, at, flags);
-    let which = fb.load_with(MemKind::I32U8, data, kind, flags);
+    let which = fb.load_with(MemKind::I32U8, data, to.kind, flags);
+    Some((to, data, which))
+}
+
+/// `SequenceSpec::step`: the next entry of the Map or Set `over`, which is at the next position.
+pub(crate) fn step_entry(fb: &mut FunctionBuilder, over: IrValue, position: IrValue, pair: bool, on: Block, miss: Block) {
+    use crate::builtins::collections::{EntriesAt, SEQUENCE};
+    use lumen_vm::table::ordered_map::OrderedMap;
+    type Pairs = OrderedMap<crate::value::PackedValue, crate::value::PackedValue>;
+    let flags = super::mem::maps();
+    let Some((EntriesAt { set, entries, first, gaps, hint, .. }, data, which)) = entries_of(fb, over, miss) else {
+        fb.jump(miss, &[]);
+        return;
+    };
     let other = fb.load_with(MemKind::I64, data, gaps.1, flags);
     let dense = cmp_imm(fb, IntCC::Eq, Type::I64, other, 0);
     // A position is one less than the negative of four times the sequence number and the kind.
@@ -961,7 +985,21 @@ pub(crate) fn elem_view_put(fb: &mut FunctionBuilder, at: IrValue, n: IrValue, k
 
 /// `v.length` for an `Array` or an all-ASCII string, as F64. Misses otherwise.
 pub(crate) fn length(fb: &mut FunctionBuilder, v: IrValue, miss: Block) -> IrValue {
-    array_len(fb, v, miss)
+    array_len(fb, v, None, miss)
+}
+
+/// [`length`] in code for this process only.
+#[cfg(feature = "jit")]
+pub(crate) fn length_here(fb: &mut FunctionBuilder, v: IrValue, miss: Block) -> IrValue {
+    array_len(fb, v, Some(Otherwise::Rare), miss)
+}
+
+/// [`length`] of a typed array.
+pub(crate) fn length_view(fb: &mut FunctionBuilder, v: IrValue, miss: Block) -> IrValue {
+    match (layout(), ta_geo()) {
+        (Some(l), Some(g)) => ta_length(fb, l, &g, v, miss),
+        _ => length(fb, v, miss),
+    }
 }
 
 /// [`length`], then typed arrays through the element window.
@@ -970,7 +1008,7 @@ pub(crate) fn length_native(fb: &mut FunctionBuilder, v: IrValue, miss: Block) -
         return length(fb, v, miss);
     };
     let view = fb.create_block();
-    let n = array_len(fb, v, view);
+    let n = array_len(fb, v, Some(Otherwise::Usual), view);
     let join = fb.create_block();
     let out = fb.append_block_param(join, Type::F64);
     fb.jump(join, &[n]);
@@ -983,11 +1021,19 @@ pub(crate) fn length_native(fb: &mut FunctionBuilder, v: IrValue, miss: Block) -
     out
 }
 
+/// How often [`array_len`] is of something else than the usual array.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Otherwise {
+    Rare,
+    Usual,
+}
+
 /// Strings: the byte length when the all-ASCII hint is set (otherwise UTF-16 length differs
 /// from the UTF-8 byte count: miss). Arrays (`Exotic::Array`, ic-plain): the own `length` data
 /// property, found through the shape's `len_slot` memo like `Props::length_property`. Typed
-/// arrays miss.
-fn array_len(fb: &mut FunctionBuilder, v: IrValue, miss: Block) -> IrValue {
+/// arrays miss. `here`: the code is for this process only, and what it finds other than arrays
+/// whose one named property is `length`.
+fn array_len(fb: &mut FunctionBuilder, v: IrValue, here: Option<Otherwise>, miss: Block) -> IrValue {
     let Some(l) = layout() else {
         always_miss(fb, miss);
         return fb.f64const(0.0);
@@ -1010,6 +1056,23 @@ fn array_len(fb: &mut FunctionBuilder, v: IrValue, miss: Block) -> IrValue {
 
     fb.switch_to_block(other);
     let gc = object(fb, l, v, miss, false);
+    if let Some(otherwise) = here {
+        // Nearly every array has no other named property, so that it is the first one.
+        let further = fb.create_block();
+        let only = crate::value::plain_array_shape();
+        let shape = fb.load_with(MemKind::I32, gc, l.shape, super::mem::obj());
+        let is_only = cmp_imm(fb, IntCC::Eq, Type::I32, shape, i64::from(only as i32));
+        guard(fb, is_only, further);
+        exotic_is(fb, l, gc, &[Exotic::Array], further);
+        let base = fb.load_with(PTR_MEM, gc, l.entries_ptr, super::mem::obj());
+        let f = length_num(fb, base, miss);
+        fb.jump(done, &[f]);
+        fb.seal_block(further);
+        fb.switch_to_block(further);
+        if otherwise == Otherwise::Rare {
+            fb.mark_cold();
+        }
+    }
     // An ic-plain Array, or a split view (not ic-plain, but its map is an array map holding
     // the own `length` data property the same way; its elements are never read inline).
     let ex = fb.load_with(MemKind::I32U8, gc, l.exotic, super::mem::obj());
@@ -1315,7 +1378,7 @@ pub(crate) fn getter_word<'a>(
         guard(fb, computed, miss);
         let pair = bin_imm(fb, BinaryOp::Band, PTR, meta, !(crate::value::PROP_FLAG_MASK as i64));
         let tag = fb.load_with(MemKind::I32U8, pair, GET, super::mem::obj());
-        let is_object = cmp_imm(fb, IntCC::Eq, Type::I32, tag, 8);
+        let is_object = cmp_imm(fb, IntCC::Eq, Type::I32, tag, TAG_OBJ as i64);
         guard(fb, is_object, miss);
         let f = fb.load_with(PTR_MEM, pair, GET + 8, super::mem::obj());
         let f = bin_imm(fb, BinaryOp::Bor, Type::I64, f, PACK_OBJ as i64);
@@ -1699,11 +1762,8 @@ fn droppable(fb: &mut FunctionBuilder, old: IrValue, miss: Block) {
 fn needs_release(fb: &mut FunctionBuilder, bits: IrValue) -> IrValue {
     let top = bin_imm(fb, BinaryOp::Ushr, Type::I64, bits, 48);
     let empty = cmp_imm(fb, IntCC::Eq, Type::I64, top, TOP_EMPTY);
-    let from = bin_imm(fb, BinaryOp::Isub, Type::I64, top, TOP_BIGINT);
-    let rc_prim = cmp_imm(fb, IntCC::Ule, Type::I64, from, TOP_SYM - TOP_BIGINT);
-    let obj = cmp_imm(fb, IntCC::Eq, Type::I64, top, TOP_OBJ);
-    let bad = fb.binary(BinaryOp::Bor, empty, rc_prim);
-    fb.binary(BinaryOp::Bor, bad, obj)
+    let counted = cmp_imm(fb, IntCC::Uge, Type::I64, bits, PACK_BIGINT as i64);
+    fb.binary(BinaryOp::Bor, empty, counted)
 }
 
 /// A key in native code: the header address of its string and the memo of its slots.

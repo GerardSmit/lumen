@@ -23,7 +23,16 @@ pub(crate) struct PreparedCall {
     #[cfg(feature = "compiler")]
     walks: bool,
     #[cfg(feature = "compiler")]
-    walk: Option<Value>,
+    walk: Option<Walk>,
+}
+
+/// A walk that calls go on in.
+#[cfg(feature = "compiler")]
+struct Walk {
+    op: super::walk::Walk,
+    function: Value,
+    /// It is for any array.
+    general: bool,
 }
 
 enum Kind {
@@ -65,8 +74,8 @@ impl PreparedCall {
     #[cfg(feature = "compiler")]
     fn find_walk(&mut self, i: &mut Interp, op: super::walk::Walk, o: Option<&Gc>, left: u64) -> bool {
         match super::walk::of(i, op, &self.callee, o, left) {
-            Ok(w) => {
-                self.walk = Some(w);
+            Ok((function, general)) => {
+                self.walk = Some(Walk { op, function, general });
                 true
             }
             Err(why) => {
@@ -80,15 +89,16 @@ impl PreparedCall {
     /// with what the method built so far and what else the loop takes.
     #[cfg(feature = "compiler")]
     pub(crate) fn walk(&mut self, i: &mut Interp, obj: &Value, from: u64, len: u64, built: Value, more: Value) -> Result<Value, Value> {
-        let walk = self.walk.take().unwrap_or_default();
+        let Some(Walk { op, function: walk, general }) = self.walk.take() else { return Ok(built) };
         i.vm_shared.callbacks = i.vm_shared.callbacks.wrapping_add(1);
         let n = |k: u64| Value::Num(k as f64);
-        let mut args = [self.callee.clone(), obj.clone(), n(len), n(from), built, more];
-        if i.depth < i.depth_limit {
-            shared::call_direct(i, &walk, &Value::Undefined, &mut args).map_err(thrown)
-        } else {
-            i.call(walk, Value::Undefined, &args).map_err(thrown)
+        let mut args = op.args(self.callee.clone(), obj.clone(), [n(len), n(from)], built, more);
+        if i.depth >= i.depth_limit {
+            return i.call(walk, Value::Undefined, &args).map_err(thrown);
         }
+        let r = shared::call_direct(i, &walk, &Value::Undefined, &mut args).map_err(thrown);
+        i.vm_shared.walked = general.then(|| (walk, self.callee.clone()));
+        r
     }
 
     /// Call the callee with the prepared `this`. It takes the arguments, or clones them when the call

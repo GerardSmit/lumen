@@ -24,7 +24,8 @@ pub(super) fn collection_for_each(
     a: &[Value],
     want: Option<&str>,
 ) -> Result<Value, Value> {
-    let ptr = coll_ptr_kind(i, &this, want)?;
+    coll_ptr_kind(i, &this, want)?;
+    let Some(over) = this.as_obj() else { return Ok(Value::Undefined) };
     let cb = arg(a, 0);
     if !cb.is_callable() {
         return Err(i.make_error("TypeError", "forEach callback is not callable"));
@@ -34,10 +35,17 @@ pub(super) fn collection_for_each(
     // entries appended during the callback are visited and deleted entries are skipped.
     let mut idx = 0u64;
     let mut f = crate::bytecode::PreparedCall::new(i, cb, cb_this);
+    #[cfg(feature = "compiler")]
+    if let Some(n) = crate::bytecode::iter_fast::plain_count(i, over) {
+        use crate::bytecode::walk::Walk;
+        let set = i.entries_of(over).is_some_and(|e| e.kind() == CollectionKind::Set);
+        if f.walks(i, if set { Walk::Values } else { Walk::Entries }, None, n) {
+            return f.walk(i, &this, 0, n, Value::Undefined, Value::Undefined);
+        }
+    }
     loop {
         let entry = i
-            .map_data
-            .get(&ptr)
+            .entries_of(over)
             .and_then(|e| e.next(&mut idx).map(|(k, v)| (k.unpack(), v.unpack())));
         let (k, v) = match entry {
             Some(kv) => kv,

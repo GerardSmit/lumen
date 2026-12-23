@@ -12,7 +12,7 @@
 //! operations; [`Config::v7`] picks `movw`/`movt`, `dmb` and `rbit` or their ARMv6 sequences.
 //!
 //! External calls load the callee's address into `r12` (`movw`/`movt`, or `mov` and three `orr`
-//! on ARMv6) and `blx r12`; each load is a [`Reloc`] (the shared type) that [`load_aligned`] patches. Runtime helpers
+//! on ARMv6) and `blx r12`; each load is a [`Reloc`] (the shared type) that [`load_at`] patches. Runtime helpers
 //! ([`rt`]) are embedded by absolute address.
 
 pub mod asm;
@@ -27,6 +27,7 @@ mod tests;
 
 use crate::cfg::Cfg;
 use crate::ir::Function;
+use crate::jitmem::{ExecMemory, Place};
 use crate::legalize::{legalize, split_critical_edges, Legal};
 pub use regs::Abi;
 
@@ -100,15 +101,17 @@ pub fn host_idiv() -> bool {
 pub fn load(
     compiled: &[Compiled],
     resolve: impl Fn(u32, &[u64]) -> Option<u64>,
-) -> Result<(crate::jitmem::ExecMemory, Vec<u64>), String> {
-    load_aligned(compiled, 16, resolve)
+) -> Result<(ExecMemory, Vec<u64>), String> {
+    load_at(compiled, 16, Place::Own, resolve)
 }
 
-pub fn load_aligned(
+/// [`load`] with entries at multiples of `alignment`, at `place`.
+pub fn load_at(
     compiled: &[Compiled],
     alignment: usize,
+    place: Place,
     resolve: impl Fn(u32, &[u64]) -> Option<u64>,
-) -> Result<(crate::jitmem::ExecMemory, Vec<u64>), String> {
+) -> Result<(ExecMemory, Vec<u64>), String> {
     if !matches!(alignment, 4 | 16 | 64) {
         return Err("arm32: entry alignment must be 4, 16 or 64".into());
     }
@@ -126,7 +129,7 @@ pub fn load_aligned(
         len += c.code.len();
     }
     let mut result = Ok(Vec::new());
-    let mem = crate::jitmem::ExecMemory::with_len(len, |buf, base| {
+    let mut fill = |buf: &mut [u8], base: u64| {
         if !(base as usize).is_multiple_of(alignment) {
             result = Err("arm32: executable allocator did not honor entry alignment".into());
             return;
@@ -148,7 +151,14 @@ pub fn load_aligned(
             }
         }
         result = Ok(addrs);
-    })?;
+    };
+    let mem = match place {
+        Place::Own => ExecMemory::with_len(len, fill)?,
+        Place::Thread => match ExecMemory::in_thread([len, 0], |[buf, _], [base, _]| fill(buf, base)) {
+            Err(e) if e == crate::jitmem::EXEC_EXHAUSTED => ExecMemory::with_len(len, fill)?,
+            mem => mem?,
+        },
+    };
     Ok((mem, result?))
 }
 
@@ -197,12 +207,9 @@ pub fn compile_owned_aligned(
     let frame = emit::Frame::new(&alloc, lowered.outgoing)?;
     let (code, relocs) = emit::Emitter::new(&lowered.vcode, &alloc, &frame, cfg.v7).emit()?;
     Ok(Compiled {
-        unwind: Vec::new(),
-        windows_unwind: Vec::new(),
         code,
         relocs,
-        direct_calls: Vec::new(),
-        symbol_loads: Vec::new(),
         stack: frame.bytes(),
+        ..Default::default()
     })
 }

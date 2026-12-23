@@ -58,6 +58,29 @@ impl<T> Memo<T> {
     }
 }
 
+/// Tells what comes back soon, by a word that stands for it, from what comes once.
+pub struct Repeats {
+    seen: Box<[u32; Repeats::PLACES]>,
+}
+
+impl Default for Repeats {
+    fn default() -> Repeats {
+        Repeats { seen: Box::new([0; Repeats::PLACES]) }
+    }
+}
+
+impl Repeats {
+    const PLACES: usize = 1 << 12;
+
+    /// Whether `word` was here before and nothing took its place since.
+    #[inline]
+    pub fn again(&mut self, word: u64) -> bool {
+        let mixed = word.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let (place, tag) = ((mixed >> (64 - Repeats::PLACES.trailing_zeros())) as usize, mixed as u32 | 1);
+        core::mem::replace(&mut self.seen[place], tag) == tag
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::Memo;

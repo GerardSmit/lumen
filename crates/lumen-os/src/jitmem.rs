@@ -5,6 +5,9 @@ use std::cell::{Cell, RefCell};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
+mod region;
+use region::Region;
+
 /// A bare-metal embedder's executable-page services. Allocation must return RW/NX
 /// storage; sealing must finish cache maintenance and change it to RO/X.
 #[derive(Clone, Copy)]
@@ -88,10 +91,25 @@ fn exhausted(len: usize, shared: bool) -> String {
     EXEC_EXHAUSTED.into()
 }
 
+/// Where code goes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Place {
+    /// On pages of its own: any thread may run it.
+    Own,
+    /// Among the other code of the thread that adds it, which is the only one to run it.
+    Thread,
+}
+
+/// The addresses all code [placed](Place::Thread) among that of this thread is at, if there are such.
+pub fn thread_addresses() -> Option<std::ops::Range<u64>> {
+    Region::here().map(|r| r.addresses())
+}
+
 /// A block of executable code, freed on drop.
 pub struct ExecMemory {
-    ptr: *mut u8,
-    len: usize,
+    /// What runs often and what rarely does, or all of it and nothing.
+    parts: [(*mut u8, usize); 2],
+    region: Option<std::rc::Rc<Region>>,
     budget: Option<Arc<Budget>>,
 }
 
@@ -104,7 +122,55 @@ impl ExecMemory {
     /// Allocate `len` bytes, let `fill` write them (it also gets the final base address, for
     /// absolute relocations), then make them executable.
     pub fn with_len(len: usize, fill: impl FnOnce(&mut [u8], u64)) -> Result<ExecMemory, String> {
-        let len = len.max(1);
+        ExecMemory::reserve(len.max(1), |len| {
+            let ptr = unsafe { sys::alloc(len) };
+            if ptr.is_null() {
+                return Err(exhausted(len, true));
+            }
+            fill(
+                unsafe { std::slice::from_raw_parts_mut(ptr, len) },
+                ptr as u64,
+            );
+            if !unsafe { sys::make_exec(ptr, len) } {
+                unsafe { sys::free_exec(ptr, len) };
+                return Err(NOT_EXECUTABLE.into());
+            }
+            Ok(([(ptr, len), (std::ptr::null_mut(), 0)], None))
+        })
+    }
+
+    /// [`with_len`](Self::with_len) among the code of this thread: the bytes that run often and those
+    /// that rarely do. [`EXEC_EXHAUSTED`] if there is no such place or no room there.
+    pub fn in_thread(
+        lens: [usize; 2],
+        fill: impl FnOnce([&mut [u8]; 2], [u64; 2]),
+    ) -> Result<ExecMemory, String> {
+        ExecMemory::reserve(lens[0] + lens[1], |_| {
+            let region = Region::here().ok_or(EXEC_EXHAUSTED)?;
+            let at = region.take(lens).ok_or(EXEC_EXHAUSTED)?;
+            let parts = [(at[0], lens[0]), (at[1], lens[1])];
+            // SAFETY: nothing else refers to the memory, and this thread runs no code while it is here.
+            let done = unsafe {
+                parts.iter().all(|&(p, n)| Region::open(p, n)) && {
+                    fill(parts.map(|(p, n)| std::slice::from_raw_parts_mut(p, n)), at.map(|p| p as u64));
+                    true
+                } & parts.iter().all(|&(p, n)| Region::close(p, n))
+            };
+            if !done {
+                for (part, (p, n)) in parts.into_iter().enumerate() {
+                    region.give(part, p, n);
+                }
+                return Err(NOT_EXECUTABLE.into());
+            }
+            Ok((parts, Some(region)))
+        })
+    }
+
+    /// Run `make` on `len`, counted against the budget of the thread.
+    fn reserve(
+        len: usize,
+        make: impl FnOnce(usize) -> Result<Made, String>,
+    ) -> Result<ExecMemory, String> {
         let budget = THREAD_BUDGET.with(|b| b.borrow().clone());
         if let Some(b) = &budget {
             if b.used.fetch_add(len, Ordering::Relaxed) + len > b.limit {
@@ -112,40 +178,38 @@ impl ExecMemory {
                 return Err(exhausted(len, false));
             }
         }
-        let release = |budget: &Option<Arc<Budget>>| {
-            if let Some(b) = budget {
-                b.used.fetch_sub(len, Ordering::Relaxed);
+        match make(len) {
+            Ok((parts, region)) => Ok(ExecMemory { parts, region, budget }),
+            Err(e) => {
+                if let Some(b) = &budget {
+                    b.used.fetch_sub(len, Ordering::Relaxed);
+                }
+                Err(e)
             }
-        };
-        let ptr = unsafe { sys::alloc(len) };
-        if ptr.is_null() {
-            release(&budget);
-            return Err(exhausted(len, true));
         }
-        fill(
-            unsafe { std::slice::from_raw_parts_mut(ptr, len) },
-            ptr as u64,
-        );
-        if !unsafe { sys::make_exec(ptr, len) } {
-            unsafe { sys::free_exec(ptr, len) };
-            release(&budget);
-            return Err("jit: cannot make memory executable".into());
-        }
-        Ok(ExecMemory { ptr, len, budget })
     }
 
     pub fn as_ptr(&self) -> *const u8 {
-        self.ptr
+        self.parts[0].0
     }
 
     pub fn len(&self) -> usize {
-        self.len
+        self.parts[0].1 + self.parts[1].1
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len == 0
+        self.len() == 0
+    }
+
+    /// Where the bytes that run often are, and those that rarely do.
+    pub fn parts(&self) -> [(*const u8, usize); 2] {
+        self.parts.map(|(p, n)| (p.cast_const(), n))
     }
 }
+
+type Made = ([(*mut u8, usize); 2], Option<std::rc::Rc<Region>>);
+
+const NOT_EXECUTABLE: &str = "jit: cannot make memory executable";
 
 /// `len` bytes of zeroed, never-freed read-write memory straight from the OS (null where there
 /// is none). Pages cost physical memory only once touched, unlike a zeroed heap block.
@@ -226,9 +290,16 @@ impl Drop for DataMemory {
 
 impl Drop for ExecMemory {
     fn drop(&mut self) {
-        unsafe { sys::free_exec(self.ptr, self.len) }
+        match &self.region {
+            Some(region) => {
+                for (part, (p, n)) in self.parts.into_iter().enumerate() {
+                    region.give(part, p, n);
+                }
+            }
+            None => unsafe { sys::free_exec(self.parts[0].0, self.parts[0].1) },
+        }
         if let Some(b) = &self.budget {
-            b.used.fetch_sub(self.len, Ordering::Relaxed);
+            b.used.fetch_sub(self.len(), Ordering::Relaxed);
         }
         EXEC_FREED.fetch_add(1, Ordering::Relaxed);
     }
@@ -274,6 +345,19 @@ mod sys {
     pub unsafe fn make_exec(mem: *mut u8, len: usize) -> bool {
         pthread_jit_write_protect_np(1);
         sys_icache_invalidate(mem, len);
+        true
+    }
+
+    pub unsafe fn reserve(len: usize, _near: usize) -> *mut u8 {
+        let mem = alloc(len);
+        if !mem.is_null() {
+            pthread_jit_write_protect_np(1);
+        }
+        mem
+    }
+
+    pub unsafe fn open(_mem: *mut u8, _len: usize) -> bool {
+        pthread_jit_write_protect_np(0);
         true
     }
 
@@ -401,6 +485,29 @@ mod sys {
         alloc(len)
     }
 
+    pub unsafe fn reserve(len: usize, near: usize) -> *mut u8 {
+        const STEP: usize = 64 << 20;
+        let reach = (1 << 31) - 2 * STEP - len;
+        // The heap grows from behind the program, so look before it.
+        for back in (1..=reach / STEP).map(|k| k * STEP) {
+            let Some(hint) = (near & !(STEP - 1)).checked_sub(back).filter(|&h| h != 0) else { break };
+            let flags = MAP_PRIVATE_ANON | libc::MAP_NORESERVE;
+            let mem = mmap(hint as *mut u8, len, libc::PROT_NONE, flags, -1, 0);
+            if mem as isize == -1 {
+                break;
+            }
+            if near.abs_diff(mem as usize) <= reach {
+                return mem;
+            }
+            munmap(mem, len);
+        }
+        std::ptr::null_mut()
+    }
+
+    pub unsafe fn open(mem: *mut u8, len: usize) -> bool {
+        mprotect(mem, len, PROT_READ | PROT_WRITE) == 0
+    }
+
     pub unsafe fn make_exec(mem: *mut u8, len: usize) -> bool {
         flush_icache(mem, len);
         mprotect(mem, len, PROT_READ | PROT_EXEC) == 0
@@ -417,11 +524,29 @@ mod sys {
     extern "system" {
         fn VirtualAlloc(addr: *mut u8, len: usize, kind: u32, protect: u32) -> *mut u8;
         fn VirtualProtect(addr: *mut u8, len: usize, protect: u32, old: *mut u32) -> i32;
+        fn VirtualQuery(addr: *const u8, info: *mut Info, len: usize) -> usize;
         fn VirtualFree(addr: *mut u8, len: usize, kind: u32) -> i32;
         fn FlushInstructionCache(process: *mut u8, addr: *const u8, len: usize) -> i32;
         fn GetCurrentProcess() -> *mut u8;
     }
-    const MEM_COMMIT_RESERVE: u32 = 0x1000 | 0x2000;
+    /// `MEMORY_BASIC_INFORMATION`.
+    #[repr(C)]
+    struct Info {
+        base: usize,
+        allocation: usize,
+        allocation_protect: u32,
+        partition: u16,
+        len: usize,
+        state: u32,
+        protect: u32,
+        kind: u32,
+    }
+
+    const MEM_COMMIT: u32 = 0x1000;
+    const MEM_RESERVE: u32 = 0x2000;
+    const MEM_FREE: u32 = 0x10000;
+    const PAGE_NOACCESS: u32 = 0x01;
+    const MEM_COMMIT_RESERVE: u32 = MEM_COMMIT | MEM_RESERVE;
     const MEM_RELEASE: u32 = 0x8000;
     const PAGE_READWRITE: u32 = 0x04;
     const PAGE_EXECUTE_READ: u32 = 0x20;
@@ -437,6 +562,38 @@ mod sys {
 
     pub unsafe fn alloc_data(len: usize) -> *mut u8 {
         alloc(len)
+    }
+
+    pub unsafe fn reserve(len: usize, near: usize) -> *mut u8 {
+        const GRANULE: usize = 1 << 16;
+        const IMAGE: usize = 128 << 20;
+        let reach = (1usize << 31) - IMAGE - len;
+        let mut found: Option<usize> = None;
+        let mut at = near.saturating_sub(reach).max(GRANULE);
+        while at < near.saturating_add(reach) {
+            let mut info = std::mem::zeroed::<Info>();
+            if VirtualQuery(at as *const u8, &mut info, std::mem::size_of::<Info>()) == 0 {
+                break;
+            }
+            let end = info.base + info.len;
+            let start = info.base.next_multiple_of(GRANULE);
+            if info.state == MEM_FREE && start + len <= end {
+                // The nearest place before the program, else the nearest behind it.
+                if start > near {
+                    found = found.or(Some(start));
+                    break;
+                }
+                found = Some((end - len) / GRANULE * GRANULE);
+            }
+            at = end;
+        }
+        found.map_or(std::ptr::null_mut(), |at| VirtualAlloc(at as *mut u8, len, MEM_RESERVE, PAGE_NOACCESS))
+    }
+
+    pub unsafe fn open(mem: *mut u8, len: usize) -> bool {
+        let mut old = 0;
+        !VirtualAlloc(mem, len, MEM_COMMIT, PAGE_READWRITE).is_null()
+            && VirtualProtect(mem, len, PAGE_READWRITE, &mut old) != 0
     }
 
     pub unsafe fn make_exec(mem: *mut u8, len: usize) -> bool {
@@ -466,6 +623,14 @@ mod sys {
         std::ptr::null_mut()
     }
 
+    pub unsafe fn reserve(_len: usize, _near: usize) -> *mut u8 {
+        std::ptr::null_mut()
+    }
+
+    pub unsafe fn open(_mem: *mut u8, _len: usize) -> bool {
+        false
+    }
+
     pub unsafe fn make_exec(memory: *mut u8, len: usize) -> bool {
         super::NATIVE_BACKEND
             .get()
@@ -486,6 +651,12 @@ mod sys {
     }
     pub unsafe fn alloc_data(_len: usize) -> *mut u8 {
         std::ptr::null_mut()
+    }
+    pub unsafe fn reserve(_len: usize, _near: usize) -> *mut u8 {
+        std::ptr::null_mut()
+    }
+    pub unsafe fn open(_mem: *mut u8, _len: usize) -> bool {
+        false
     }
     pub unsafe fn make_exec(_mem: *mut u8, _len: usize) -> bool {
         false

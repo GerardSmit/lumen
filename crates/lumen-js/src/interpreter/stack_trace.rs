@@ -1082,7 +1082,18 @@ impl Interp {
                 break;
             }
             #[cfg(feature = "compiler")]
-            if fr.fn_ptr != 0 && crate::bytecode::walk::is_walk(&fr.callee()) {
+            if let Some(method) = (fr.fn_ptr != 0).then(|| crate::bytecode::walk::shown(&fr.callee())).flatten() {
+                // Native code entered it when no native did.
+                if natives.get(cursor).is_none_or(|c| c.frames != k) {
+                    out.extend([
+                        Value::Undefined,
+                        Value::Num(-1.0),
+                        Value::Num(0.0),
+                        Value::Num((F_PSEUDO | F_NATIVE) as f64),
+                        Value::from_string(method),
+                    ]);
+                    count += 1;
+                }
                 continue;
             }
             let site = super::frames::site_pos(if k + 1 == n {

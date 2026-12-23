@@ -248,8 +248,10 @@ pub(crate) fn jit(insn: &lumen_vm::bytecode::Insn) -> lumen_vm::bytecode::jit::E
         code::ITERATE if c != code::ITERATE_RECORD => return ExtJit::Leaf { writes: Some((a, 2)), leaf: iterate_leaf },
         code::DEFINE if insn.aux & 1 != 0 => return ExtJit::Leaf { writes: None, leaf: define_leaf },
         code::NATIVE => match Native::ALL.get(insn.aux as usize) {
-            // Only an object (tag 8) converts.
-            Some(Native::ToKey) => return ExtJit::Move { dst: a, src: insn.b() as u8, deny: 1 << 8, holes: false },
+            // Only an object converts.
+            Some(Native::ToKey) => {
+                return ExtJit::Move { dst: a, src: insn.b() as u8, deny: 1 << crate::bytecode::shared::emit::TAG_OBJ, holes: false };
+            }
             // Only `undefined` (tag 0) and `null` (tag 2) stand for the global object.
             Some(Native::NilToGlobals) => return ExtJit::Move { dst: a, src: insn.b() as u8, deny: 1 << 0 | 1 << 2, holes: false },
             Some(Native::CopyProperties) => return ExtJit::Leaf { writes: Some((a, 1)), leaf: copy_leaf },
@@ -465,6 +467,7 @@ pub(crate) fn jit_words(insn: &lumen_vm::bytecode::Insn) -> Option<lumen_vm::byt
         caches: KEY_MEMO,
         releases: false,
         makes: None,
+        wide: None,
     };
     const INSTANCE_OF: WordFn = WordFn { call: instance_of_word, inline: Some(instance_word), caches: &[], ..CONTAINS };
     let [a, b, c] = [insn.a(), insn.b(), insn.c()].map(|r| r as u8);
@@ -695,7 +698,7 @@ unsafe extern "C" fn iterate_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs
     if i.terminating {
         return 1;
     }
-    let held = || held_by_loop(p, c_of(w), o, |r| &*regs.add(r));
+    let held = || held_by_loop(p, a, c_of(w), o, |r| &*regs.add(r));
     let Some((iterator, position)) = loop_of(i, o, held) else { return 1 };
     *regs.add(a) = iterator;
     *regs.add(a + 1) = position;
@@ -780,11 +783,11 @@ pub(crate) unsafe extern "C" fn word_start(lang: *mut u8, over: u64) -> f64 {
 }
 
 /// How many handles of `o` the registers `reg` of a frame of `p` have that nothing reads after the
-/// [`code::ITERATE`] over it whose last operand is `c`.
-fn held_by_loop<'a>(p: &lumen_vm::bytecode::Proto<JsLang>, c: usize, o: &Gc, reg: impl Fn(usize) -> &'a Value) -> usize {
+/// [`code::ITERATE`] over it into the two from `a` on, whose last operand is `c`.
+fn held_by_loop<'a>(p: &lumen_vm::bytecode::Proto<JsLang>, a: usize, c: usize, o: &Gc, reg: impl Fn(usize) -> &'a Value) -> usize {
     let live = c.checked_sub(code::ITERATE_LAST.into()).and_then(|n| p.data.ir.as_ref()?.lives.get(n));
     let Some(live) = live else { return 0 };
-    let read = |r: usize| live[r >> 6] >> (r & 63) & 1 != 0;
+    let read = |r: usize| r != a && r != a + 1 && live[r >> 6] >> (r & 63) & 1 != 0;
     (0..usize::from(p.max_stack).min(256)).filter(|&r| !read(r) && matches!(reg(r), Value::Obj(x) if Gc::ptr_eq(x, o))).count()
 }
 
@@ -1581,7 +1584,7 @@ pub(crate) fn run(l: &mut JsLang, th: &mut Thread<JsLang>, cx: &ExtCtx<'_, JsLan
             let kept_record = c == usize::from(code::ITERATE_RECORD);
             let found = match th.slot(base + b) {
                 Value::Obj(o) if !kept_record => {
-                    loop_of(&l.0, o, || held_by_loop(cx.proto, c, o, |r| th.slot(base + r)))
+                    loop_of(&l.0, o, || held_by_loop(cx.proto, a, c, o, |r| th.slot(base + r)))
                 }
                 _ => None,
             };

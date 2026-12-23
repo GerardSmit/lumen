@@ -195,10 +195,10 @@ pub enum Value {
     Num(f64) = 4,
     /// BigInt, approximated with `i128` (exact within ±2^127; tests beyond that range fail rather
     /// than implementing arbitrary precision).
-    BigInt(crate::bigint::JsBigInt) = 5,
-    Str(crate::lstr::LStr) = 6,
-    Sym(Rc<SymbolData>) = 7,
-    Obj(Gc) = 8,
+    BigInt(crate::bigint::JsBigInt) = 8,
+    Sym(Rc<SymbolData>) = 9,
+    Str(crate::lstr::LStr) = 10,
+    Obj(Gc) = 11,
 }
 
 /// Bump the payload's refcount, then copy the whole 16-byte value in one move. The derived
@@ -238,10 +238,11 @@ pub(crate) const PACK_UNDEFINED: u64 = 0x7ff9_0000_0000_0000;
 pub(crate) const PACK_EMPTY: u64 = 0x7ffa_0000_0000_0000;
 pub(crate) const PACK_NULL: u64 = 0x7ffb_0000_0000_0000;
 pub(crate) const PACK_BOOL: u64 = 0x7ffc_0000_0000_0000;
-pub(crate) const PACK_BIGINT: u64 = 0x7ffd_0000_0000_0000;
-pub(crate) const PACK_STR: u64 = 0x7ffe_0000_0000_0000;
-pub(crate) const PACK_SYM: u64 = 0x7fff_0000_0000_0000;
-pub(crate) const PACK_OBJ: u64 = 0xfff9_0000_0000_0000;
+// The counted ones are above every other word, and objects above all.
+pub(crate) const PACK_BIGINT: u64 = 0xfff9_0000_0000_0000;
+pub(crate) const PACK_SYM: u64 = 0xfffa_0000_0000_0000;
+pub(crate) const PACK_STR: u64 = 0xfffb_0000_0000_0000;
+pub(crate) const PACK_OBJ: u64 = 0xfffc_0000_0000_0000;
 
 lumen_vm::pack_spec! {
     /// The NaN-box tag table of [`Value`].
@@ -256,16 +257,12 @@ lumen_vm::pack_spec! {
         bool: Bool = 3 => PACK_BOOL,
         number: Num = 4,
         handles: {
-            BigInt(crate::bigint::JsBigInt) = 5 => PACK_BIGINT,
-            Str(crate::lstr::LStr) = 6 => PACK_STR,
-            Sym(Rc<SymbolData>) = 7 => PACK_SYM,
-            Obj(Gc) = 8 => PACK_OBJ,
+            BigInt(crate::bigint::JsBigInt) = 8 => PACK_BIGINT,
+            Sym(Rc<SymbolData>) = 9 => PACK_SYM,
+            Str(crate::lstr::LStr) = 10 => PACK_STR,
+            Obj(Gc) = 11 => PACK_OBJ,
         },
-        is_handle: |bits| {
-            // PACK_BIGINT/STR/SYM are 0x7ffd..=0x7fff in the top 16 bits; PACK_OBJ is 0xfff9.
-            let top = bits >> 48;
-            ((PACK_BIGINT >> 48)..=(PACK_SYM >> 48)).contains(&top) || top == PACK_OBJ >> 48
-        },
+        is_handle: |bits| { bits >= PACK_BIGINT },
     }
 }
 
@@ -611,6 +608,15 @@ impl Callable {
             #[cfg(feature = "compiler")]
             body: None,
         }))
+    }
+
+    /// [`Callable::user`] of a function that Lumen IR wrote; `direct`: calls enter `body` as it is.
+    #[cfg(feature = "compiler")]
+    #[inline]
+    pub(crate) fn made(func: Rc<Function>, env: Env, body: Rc<lumen_vm::bytecode::Closure<crate::bytecode::JsLang>>, direct: bool) -> Callable {
+        let _mem = crate::memstats::enter_refining(crate::memstats::Cat::Functions);
+        let entered = if direct { Rc::as_ptr(&body).cast() } else { std::ptr::null() };
+        Callable::User(Box::new(UserCallable { func, env, direct: std::cell::Cell::new(entered), body: Some(body) }))
     }
 
     pub(crate) fn wrapped_shadow(realm: usize, target: Value) -> Callable {
@@ -1260,6 +1266,27 @@ impl Object {
     #[inline]
     pub(crate) fn new_with_parts(proto: Option<Gc>, props: Props, exotic: Exotic) -> Gc {
         Self::alloc_in(proto, props, exotic, heap::SlotClass::Plain)
+    }
+
+    /// The function object of `call`; without `plain`, one that caches and fast paths miss.
+    #[inline]
+    pub(crate) fn new_function(proto: Gc, props: Props, call: Callable, plain: bool, builds: bool) -> Gc {
+        if !plain {
+            props.mark_odd();
+        }
+        with_gc_state(|state| {
+            let object = Object {
+                proto: Some(proto),
+                props,
+                call,
+                exotic: Exotic::None,
+                extensible: true,
+                ic_plain: Cell::new(plain),
+                is_constructor: builds,
+                gc_internal: lumen_vm::heap::GcScratch::new(),
+            };
+            gc_alloc(state, object, heap::SlotClass::Plain)
+        })
     }
 
     #[inline(always)]
@@ -2150,7 +2177,7 @@ pub(crate) fn shape_count() -> usize {
 #[cfg(feature = "jit")]
 pub(crate) use props::{MIRROR_HOLE, jit_props_layout, jit_shared_shape, proto_epoch_addr};
 #[cfg(feature = "jit")]
-pub(crate) use props::{SHAPE_ODD, SHAPE_PLACE, expect_writes, slot_in_box};
+pub(crate) use props::{SHAPE_ODD, SHAPE_PLACE, expect_writes, plain_array_shape, slot_in_box};
 pub(crate) use props::{intern_key, key_value, view_answers, VIEW_SHAPE};
 
 /// A canonical array-index property key (`"0"`, `"42"` — decimal, no leading zeros, fits u32).

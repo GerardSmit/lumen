@@ -5,7 +5,7 @@ use crate::value::{PackedValue, PropRef, Property, Value};
 use shapes::SHAPE_EMPTY;
 pub(crate) use shapes::{SHAPE_NEAR, SHAPE_ODD, SHAPE_PLACE, SHAPE_VIEW};
 #[cfg(feature = "jit")]
-pub(crate) use shapes::{expect_value, expect_writes, expects_writes, slot_in_box};
+pub(crate) use shapes::{expect_value, expect_writes, expects_writes, plain_array_shape, slot_in_box};
 use std::rc::Rc;
 mod access;
 mod array_builder;

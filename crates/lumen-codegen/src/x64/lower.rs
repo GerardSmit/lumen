@@ -105,9 +105,13 @@ fn int_cc(cc: IntCC) -> CC {
     }
 }
 
+/// A wide constant stays in its register for a use that is at most so many instructions on.
+const NEAR: usize = 16;
+
 struct Lower<'a> {
     f: &'a Function,
     abi: &'a Abi,
+    own: Abi,
     feat: &'a Features,
     vc: VCode<MInst>,
     vregs: Vec<Option<VReg>>,
@@ -125,6 +129,9 @@ struct Lower<'a> {
     bmap: Vec<usize>,
     outgoing: u32,
     has_traps: bool,
+    /// Wide constants in registers of the block being made since its last call: the constant, its
+    /// register and the last instruction that took it from there.
+    near: Vec<(u64, VReg, usize)>,
 }
 
 pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi, feat: &Features) -> Result<Lowered, String> {
@@ -143,6 +150,9 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi, feat: &Features) -> Result<Lowe
     }
     if f.sig.results.len() > 1 {
         return Err("x64: multiple results are not supported".into());
+    }
+    if std::iter::once(&f.sig).chain(&f.sigs).any(|s| s.own && s.params.iter().any(|t| !t.is_int())) {
+        return Err("x64: a float parameter of generated code's own convention may be in a scratch register".into());
     }
     let nv = f.values.len();
     let mut alias: Vec<Value> = (0..nv as u32).map(Value).collect();
@@ -278,6 +288,7 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi, feat: &Features) -> Result<Lowe
                     single(*r, b)
                         && matches!(f.inst(u),
                             InstData::Brif { cond, .. } | InstData::Select { cond, .. } | InstData::TrapIf { cond, .. } if cond == r)
+                        || single(*r, b) && carried(f, u).is_some_and(|(c, _)| c == i)
                 }
                 // An address is computed by each load and store that uses it, unless that keeps
                 // values for it that nothing else needs.
@@ -449,6 +460,7 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi, feat: &Features) -> Result<Lowe
     let mut l = Lower {
         f,
         abi,
+        own: abi.own(),
         feat,
         // About one and a half machine instructions per IR instruction.
         vc: VCode::with_capacity(f.insts.len() + f.insts.len() / 2 + 16),
@@ -461,6 +473,7 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi, feat: &Features) -> Result<Lowe
         bmap,
         outgoing: 0,
         has_traps: false,
+        near: Vec::new(),
     };
 
     if pre_entry {
@@ -485,6 +498,7 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi, feat: &Features) -> Result<Lowe
     for &b in &order {
         let start = l.vc.insts.len();
         l.block_start = start;
+        l.near.clear();
         let bparams = f.blocks[b.index()].params.clone();
         let params = if b == entry && !pre_entry {
             let targets: Vec<VReg> = bparams.iter().map(|&p| l.vreg(p)).collect();
@@ -523,6 +537,24 @@ fn constant(f: &Function, v: Value) -> Option<i64> {
         },
         _ => None,
     }
+}
+
+/// The compare in the sum `at` of its first operand and one more where that is below a constant,
+/// unsigned: the compare leaves this in the carry.
+fn carried(f: &Function, at: Inst) -> Option<(Inst, Value)> {
+    let InstData::Binary { op: BinaryOp::Iadd, args: [x, y] } = *f.inst(at) else { return None };
+    let below = |v: Value, of: Value| match f.values[v.index()].def {
+        ValueDef::Result(i, 0) => match *f.inst(i) {
+            InstData::IntCmp { cc: IntCC::Ult, args: [low, most] } if low == of && constant(f, most).is_some() => Some(i),
+            InstData::IntCmp { cc: IntCC::Ne, args: [low, most] } if low == of && constant(f, most) == Some(-1) => Some(i),
+            _ => None,
+        },
+        _ => None,
+    };
+    if constant(f, x).is_some() || constant(f, y).is_some() {
+        return None;
+    }
+    below(y, x).map(|c| (c, x)).or_else(|| below(x, y).map(|c| (c, y)))
 }
 
 /// Mark the shifts for nothing but compares that `Lower::int_cmp` does without (see [`Function::top`]).
@@ -751,8 +783,20 @@ impl Lower<'_> {
             Some(InstData::Iconst { .. })
             | Some(InstData::F32const { .. })
             | Some(InstData::F64const { .. }) => {
+                let wide = self.iconst(v).filter(|&bits| u32::try_from(bits).is_err() && i32::try_from(bits as i64).is_err());
+                let now = self.vc.insts.len();
+                if let Some(known) = wide.and_then(|bits| self.near.iter_mut().find(|n| n.0 == bits)) {
+                    if now - known.2 <= NEAR {
+                        known.2 = now;
+                        return known.1;
+                    }
+                }
                 let r = self.fresh(self.ty(self.alias[v.index()]));
                 self.copy_into(r, v);
+                if let Some(bits) = wide {
+                    self.near.retain(|n| n.0 != bits);
+                    self.near.push((bits, r, now));
+                }
                 r
             }
             _ => self.vreg(v),
@@ -813,7 +857,7 @@ impl Lower<'_> {
     /// I32 parameters (the ABI leaves their upper halves undefined).
     fn args(&mut self, targets: &[VReg]) {
         let tys = self.f.sig.params.clone();
-        let (locs, _) = arg_locs(self.abi, &tys);
+        let (locs, _) = arg_locs(self.abi_of(&self.f.sig), &tys);
         let mut regs = Vec::new();
         let mut stack = Vec::new();
         let mut post = Vec::new();
@@ -1059,6 +1103,10 @@ impl Lower<'_> {
         plain(self.use_val(addr), offset)
     }
 
+    fn abi_of(&self, sig: &Signature) -> &Abi {
+        if sig.own { &self.own } else { self.abi }
+    }
+
     fn call(
         &mut self,
         sig: &Signature,
@@ -1070,7 +1118,7 @@ impl Lower<'_> {
             return Err("x64: calls with multiple results are not supported".into());
         }
         let vals: Vec<VReg> = args.iter().map(|&a| self.use_val(a)).collect();
-        let (locs, size) = arg_locs(self.abi, &sig.params);
+        let (locs, size) = arg_locs(self.abi_of(sig), &sig.params);
         self.outgoing = self.outgoing.max(size);
         let mut reg_args = Vec::new();
         let mut stack_args = Vec::new();
@@ -1096,12 +1144,13 @@ impl Lower<'_> {
                 rets.push((dst, ret_reg(t)));
             }
         }
+        self.near.clear();
         self.push(MInst::Call(Box::new(CallInfo {
             target,
             reg_args,
             stack_args,
             rets,
-            clobbers: self.abi.call_clobbers,
+            clobbers: self.abi_of(sig).call_clobbers,
         })));
         if let Some(m) = post {
             self.push(m);
@@ -1632,6 +1681,16 @@ impl Lower<'_> {
             let addr = Amode { base: self.use_val(base), index: Some(self.use_val(index)), scale, disp: 0 };
             self.push(MInst::Lea { size, dst, addr });
             return Ok(());
+        }
+        if let (Iadd, ValueDef::Result(at, 0)) = (op, self.f.values[r.index()].def) {
+            if let Some((c, x)) = carried(self.f, at).filter(|&(c, _)| self.sunk[self.f.results(c)[0].index()]) {
+                let InstData::IntCmp { args: [_, most], .. } = *self.f.inst(c) else { unreachable!() };
+                self.copy_into(dst, x);
+                let b = self.reg_imm(most, size);
+                self.push(MInst::Cmp { size, a: dst, b });
+                self.push(MInst::Alu { op: AluOp::Adc, size, dst, src: RegImm::Imm(0) });
+                return Ok(());
+            }
         }
         for (x, y) in [(a, b), (b, a)] {
             let Some((_, addr)) = self.loaded(y) else { continue };

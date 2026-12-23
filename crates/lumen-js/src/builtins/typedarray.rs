@@ -1513,6 +1513,25 @@ pub(super) fn make_view(i: &mut Interp, proto: Option<Gc>, info: TaInfo, buffer:
     obj
 }
 
+/// The elements of a view of `kind` with the numbers of the array `list`, when it has nothing else and a loop
+/// over it runs only the language's code.
+fn list_bytes(i: &Interp, list: &Value, kind: TaKind) -> Option<Vec<u8>> {
+    let Value::Obj(o) = list else { return None };
+    if kind.is_bigint() || !crate::bytecode::iter_fast::array_ok(i, o) {
+        return None;
+    }
+    let b = o.try_borrow().ok()?;
+    let all = b.props.packed_elements()?;
+    if super::array_fast::plain_len(&b)? as usize != all.len() || all.len().saturating_mul(kind.elsize()) > MAX_BUFFER_BYTES {
+        return None;
+    }
+    let mut bytes = vec![0; all.len() * kind.elsize()];
+    for (out, v) in bytes.chunks_exact_mut(kind.elsize()).zip(all) {
+        kind.write(v.as_num()?, out);
+    }
+    Some(bytes)
+}
+
 fn ta_construct(i: &mut Interp, args: &[Value], kind: TaKind) -> Result<Value, Value> {
     // With an Object first argument (buffer / typed array / iterable) — or none —
     // AllocateTypedArray runs before the argument coercions: newTarget's `prototype` getter
@@ -1649,6 +1668,12 @@ fn ta_construct(i: &mut Interp, args: &[Value], kind: TaKind) -> Result<Value, V
                     ab(i.ta_store(&info, idx, &v))?;
                 }
             }
+            (bv, bp, 0, len, false)
+        }
+        Some(other) if let Some(bytes) = list_bytes(i, other, kind) => {
+            let len = bytes.len() / es;
+            i.release_dead();
+            let (bv, bp) = array_buffer_from_store(i, ByteStore::new(bytes).into());
             (bv, bp, 0, len, false)
         }
         Some(other) => {
@@ -2344,26 +2369,41 @@ fn ta_from(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> 
     if using_iter.is_callable() {
         // Iterable source: collect all values (reusing the already-fetched @@iterator), then
         // construct the target and fill it.
-        let mut items = ab(i.iterate_with(&source, using_iter))?;
-        let len_args = [Value::Num(items.len() as f64)];
+        let plain = source.as_obj().filter(|o| crate::bytecode::iter_fast::array_ok(i, o));
+        // A constructor of the language goes through an array the same way.
+        if plain.is_some() && !mapfn.is_callable()
+            && this.as_obj().is_some_and(|c| matches!(c.borrow().call, Callable::Native(f) if constructor_kind(f).is_some()))
+        {
+            return ab(i.construct(this, &[source]));
+        }
+        let copy = plain.and_then(|o| {
+            let b = o.borrow();
+            let n = b.props.packed_elements()?.len();
+            (super::array_fast::plain_len(&b)? as usize == n).then(|| Object::slice_packed(&b, 0, n, i.array_proto.clone()).map(|copy| (copy, n)))?
+        });
+        let (list, len) = match copy {
+            Some(copy) => copy,
+            None => {
+                let items = ab(i.iterate_with(&source, using_iter))?;
+                let n = items.len();
+                (Object::new_array_from_vec(Some(i.array_proto.clone()), items), n)
+            }
+        };
+        let len_args = [Value::Num(len as f64)];
         let ta = ab(i.construct(this, &len_args))?;
         let ta = ta_validate_created(i, ta, &len_args, true)?;
         let info = ta_info_of(i, &ta)?;
         let mut f = mapfn.is_callable().then(|| crate::bytecode::PreparedCall::new(i, mapfn, this_arg));
-        for k in 0..items.len() {
-            let val = match &mut f {
-                Some(f) => {
-                    #[cfg(feature = "compiler")]
-                    if f.walks(i, Walk::From, None, (items.len() - k) as u64) {
-                        let len = items.len();
-                        let list = i.make_array(items);
-                        return f.walk(i, &list, k as u64, len as u64, ta, Value::Undefined);
-                    }
-                    let v = std::mem::take(&mut items[k]);
-                    ab(f.call(i, &mut [v, Value::Num(k as f64)]))?
-                }
-                None => std::mem::take(&mut items[k]),
-            };
+        for k in 0..len {
+            #[cfg(feature = "compiler")]
+            if f.as_mut().is_some_and(|f| f.walks(i, Walk::From, None, (len - k) as u64)) {
+                let Some(mut f) = f else { break };
+                return f.walk(i, &Value::Obj(list), k as u64, len as u64, ta, Value::Undefined);
+            }
+            let mut val = super::array_fast::own_elem(&list, k as u64).unwrap_or(Value::Undefined);
+            if let Some(f) = &mut f {
+                val = ab(f.call(i, &mut [val, Value::Num(k as f64)]))?;
+            }
             put(i, &ta, &info, k, &val)?;
         }
         return Ok(ta);

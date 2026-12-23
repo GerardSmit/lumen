@@ -49,7 +49,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         let callee = self.read(body, s, a)?;
         let args = (1..i.b()).map(|k| self.read(body, s, a + k)).collect::<Option<Vec<_>>>()?;
         let recv = if L::CALL_RECEIVER && a > 0 { Some(self.read(body, s, a - 1)?) } else { None };
-        self.call_words(body, s, words::Call { at, i: *i, to: None, callee, recv, args })
+        self.call_words(body, s, words::Call { at, i: *i, to: None, callee, sure: false, recv, args })
     }
 
     /// Have every place that what comes may write, and that is read later in the registers `live` of

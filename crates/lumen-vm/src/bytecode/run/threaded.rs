@@ -17,7 +17,7 @@ use super::super::insn::{a_of, b_of, c_of, d_of, e_of, op_of, Insn};
 #[cfg(feature = "jit")]
 use super::super::jit::Outcome;
 #[cfg(feature = "jit")]
-use super::super::jit::profile::{note_access, note_elem, note_kind, note_plain, note_step, note_view, note_way};
+use super::super::jit::profile::{note_access, note_elem, note_kind, note_plain, note_receiver, note_step, note_way};
 use super::super::lang::Callee;
 use super::super::op::{ArithOp, CmpOp, Op, CMP_NEGATE, EXT_BASE, NIL_NULL};
 use super::super::thread::Thread;
@@ -592,8 +592,8 @@ ops! {
         let lang = &mut *(*st).lang;
         let Some(v) = lang.get_field_fast(of, &*consts.add(key), (*(*st).proto).ic(ic)) else { return ip };
         #[cfg(feature = "jit")]
-        if let Some(s) = (*st).sample(to).filter(|_| L::JIT_FIELD.is_some() && lang.jit_is_view(of)) {
-            note_view(s);
+        if let Some(s) = (*st).sample(to).filter(|_| L::JIT_FIELD.is_some()) {
+            note_receiver(s, lang.jit_is_view(of));
         }
         note(st, to, &v);
         step::put::<L>(regs.add(a_of(w)), v);

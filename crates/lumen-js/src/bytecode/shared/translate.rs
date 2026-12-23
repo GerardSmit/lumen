@@ -99,6 +99,8 @@ pub(crate) struct IrFunction {
     pub(crate) lives: Box<[[u64; 4]]>,
     /// What the code is written from when something calls it. `chunk` is empty until then.
     pub(crate) later: Option<std::rc::Rc<crate::ir::Later>>,
+    /// Set by the first function object made of it.
+    pub(crate) mould: std::cell::OnceCell<Mould>,
 }
 
 /// The key that the entries in the cache of one site are for.
@@ -137,6 +139,15 @@ impl OwnKey {
         }
         room
     }
+}
+
+/// What all function objects of one ordinary function are made with.
+pub(crate) struct Mould {
+    pub(crate) props: crate::value::Props,
+    pub(crate) plain: bool,
+    pub(crate) builds: bool,
+    /// Calls enter their code as it is, once its flags are known and allow it.
+    pub(crate) direct: bool,
 }
 
 /// What a container literal that holds only constants makes.

@@ -895,7 +895,7 @@ impl StrCore {
 
     /// The cached hash if computed (0 otherwise); never flattens.
     #[inline]
-    fn hash_if_known(&self) -> u32 {
+    pub(super) fn hash_if_known(&self) -> u32 {
         #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
         if self.is_cons() {
             let c = unsafe { &*(self.p.as_ptr() as *const ConsHdr) };

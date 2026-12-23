@@ -291,6 +291,8 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
                 // What nothing reads any more would still take numbers for floating-point ones.
                 pass!("dce", dce(func));
                 dirty |= pass!("whole", induction::follow_whole_counters(func, &mut cfg, &copies));
+                let graph = cfg.get_or_insert_with(|| Cfg::new(func));
+                dirty |= pass!("small", induction::follow_small_counters(func, graph));
                 dirty |= pass!("integers", integers::keep_integers(func, &mut cfg, &copies));
                 dirty |= pass!("starts", integers::bound_starts(func, &mut cfg, &copies));
                 dirty |= pass!("unswitch", crate::unswitch::unswitch(func, &mut cfg, &copies));

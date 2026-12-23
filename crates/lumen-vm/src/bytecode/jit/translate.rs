@@ -189,6 +189,8 @@ pub(crate) struct Rest {
     pub counts: Option<usize>,
     /// `Native::onward`.
     pub onward: bool,
+    /// `ProtoJit::catches`.
+    pub catches: bool,
     pub entries: Vec<Vec<(u8, Kind)>>,
     /// The call-site caches (`CallCell`s) the code addresses.
     pub cells: Rc<dyn std::any::Any>,
@@ -265,6 +267,8 @@ struct Tr<'a, 'f, L: Lang> {
     start: Option<Block>,
     /// The thread has the running frame from its entry on (see [`Tr::told`]).
     told: bool,
+    /// The frame says how many handlers there were at entry ([`super::Tail::hands`]).
+    hands: bool,
     /// The loops native code is entered at, which the interpreter comes back to: header and last
     /// backedge.
     entered: Vec<(u32, u32)>,
@@ -338,6 +342,7 @@ pub(super) fn assumed<L: Lang>(
     p: &Frozen<L>,
     spec: &JitSpec,
     h: &Hints,
+    window: Option<analyze::Window>,
 ) -> Result<(Analysis, Vec<u32>, Vec<u32>, Vec<u32>), String> {
     let mut widen = h.widen_pcs.clone();
     widen.sort_unstable();
@@ -358,6 +363,7 @@ pub(super) fn assumed<L: Lang>(
         hole_regs: RegSet::from_bits(h.hole_regs),
         speculate: h.speculate,
         aot: h.aot,
+        window,
     };
     inline::forget_ways();
     let an = analyze::analyze(p, spec, assume)?;
@@ -437,7 +443,10 @@ impl<L: Lang> Uses<L> {
 pub(super) struct Classes {
     jf_interp: i32,
     ctx_th: i32,
-    globals: (Vec<i64>, AliasClass),
+    /// Addresses known while compiling, and which of the fields below they are of.
+    known: Vec<(i64, usize)>,
+    /// The class of what is found by name.
+    globals: AliasClass,
 }
 
 impl Classes {
@@ -451,7 +460,7 @@ const INNER_BUDGET: i64 = 8 * SAFEPOINT_BUDGET;
 
 /// The first function of `unit`.
 pub(super) fn build_region<L: Lang>(unit: &Unit<L>, h: &Hints, region: Option<&Region>) -> Result<Built<L>, String> {
-    let mut func = Function::reusing(format!("vm:{}", &*unit.root().name), Signature::new(vec![PTR], vec![Type::I64]));
+    let mut func = Function::reusing(format!("vm:{}", &*unit.root().name), Signature::own(vec![PTR], vec![Type::I64]));
     let (rest, classes, uses) = fill_region(&mut func, unit, h, region, false)?;
     Ok(Built { func, classes, rest, uses })
 }
@@ -477,7 +486,7 @@ fn fill_region<L: Lang>(
     }
     let h_exit_pcs = h.exit_pcs.clone();
     let inner_pcs = h.inner_pcs.clone();
-    let (an, widen, ints, nums) = assumed(p, &spec, h)?;
+    let (an, widen, ints, nums) = assumed(p, &spec, h, late::window(p.whole(), h.aot || on_words))?;
     // Numbers get the usual one where they become words.
     func.any_nan = true;
     func.top = L::JIT_ELEM.and_then(|e| e.words.layout.top());
@@ -489,9 +498,23 @@ fn fill_region<L: Lang>(
     let frame = params[0];
     // The JIT frame and its interpreter context are always valid while the code runs.
     let ro = MemFlags::new(AliasClass::FRAME).readonly().notrap();
-    let consts = fb.load_with(PTR_MEM, frame, off::CONSTS, ro);
-    let upvals = fb.load_with(PTR_MEM, frame, off::UPVALS, ro);
     let lay = layout::<L>();
+    let (consts, upvals) = if on_words {
+        let consts = fb.iconst(PTR, p.consts.as_ptr() as i64);
+        (consts, consts)
+    } else if L::JIT_LATE.is_some() {
+        let captured = MemFlags::new(CLOSURE_CLASS).readonly().stable();
+        let closure = fb.load_with(PTR_MEM, frame, off::CLOSURE, ro);
+        let consts = if h.aot {
+            let rc = fb.load_with(PTR_MEM, closure, lay.cl_proto, CLOSURE_PROTO);
+            fb.load_with(PTR_MEM, rc, lay.rc_value + lay.p_dconsts, ro)
+        } else {
+            fb.iconst(PTR, p.consts.as_ptr() as i64)
+        };
+        (consts, fb.load_with(PTR_MEM, closure, lay.cl_upvals, captured))
+    } else {
+        (fb.load_with(PTR_MEM, frame, off::CONSTS, ro), fb.load_with(PTR_MEM, frame, off::UPVALS, ro))
+    };
     let interp = fb.load_with(PTR_MEM, frame, lay.jf_interp, ro);
     let th = fb.load_with(PTR_MEM, interp, lay.ctx_th, ro);
     let lang = fb.load_with(PTR_MEM, interp, lay.ctx_lang, ro);
@@ -553,6 +576,7 @@ fn fill_region<L: Lang>(
         slow_all: h.slow_all,
         start: None,
         told: false,
+        hands: false,
         entered: Vec::new(),
         inner: Vec::new(),
         cut: None,
@@ -677,6 +701,7 @@ fn fill_region<L: Lang>(
         syms,
         stretch,
         onward,
+        hands,
         globals,
         ..
     } = tr;
@@ -694,8 +719,10 @@ fn fill_region<L: Lang>(
     fb.finish();
     steady.sort_unstable();
     steady.dedup();
-    let classes = Classes { jf_interp: lay.jf_interp, ctx_th: lay.ctx_th, globals: (globals, L::JIT_GLOBAL_CLASS) };
     stretch.misses().work.set(super::WARM_WORK);
+    let consts = (p.consts.as_ptr() as i64, 1);
+    let known = globals.into_iter().map(|at| (at, 6)).chain((!p.consts.is_empty()).then_some(consts)).collect();
+    let classes = Classes { jf_interp: lay.jf_interp, ctx_th: lay.ctx_th, known, globals: L::JIT_GLOBAL_CLASS };
     guarded.sort_unstable();
     guarded.dedup();
     read_guards.sort_unstable();
@@ -726,6 +753,7 @@ fn fill_region<L: Lang>(
             misses: stretch.misses(),
             counts,
             onward,
+            catches: hands,
             entries,
             cells: Rc::new(()),
         },
@@ -784,7 +812,7 @@ fn classify(func: &mut Function, c: &Classes) {
         field(i32::MIN, THREAD_CLASS),
         // The captured values of a callee, once its prototype was checked.
         Field { offset: i32::MIN, class: AliasClass(12), notrap: false, stable: true, readonly: true },
-        Field { offset: i32::MIN, class: c.globals.1, notrap: false, stable: true, readonly: false },
+        Field { offset: i32::MIN, class: c.globals, notrap: false, stable: true, readonly: false },
     ];
     crate::exec::mem_class::classify_with_writebacks(
         func,
@@ -794,7 +822,7 @@ fn classify(func: &mut Function, c: &Classes) {
             derived: &[(3, c.ctx_th, 4)],
             marked: &[(CLOSURE_CLASS, 5)],
             inward: 0,
-            known: (&c.globals.0, 6),
+            known: &c.known,
         },
         &[AliasClass::FRAME, SLOTS_CLASS, THREAD_CLASS],
     );
@@ -937,6 +965,24 @@ impl<L: Lang> Tr<'_, '_, L> {
     }
     /// Whether bit `tag` of `mask` is set.
     fn in_mask(&mut self, mask: u64, tag: V) -> V {
+        if let Some(all) = L::JIT_FIELD.and_then(|f| f.words.layout.tags()) {
+            // One compare for all tags, all but one, one, those below another or from one on.
+            let (inside, outside) = (mask & all, all & !mask);
+            let by = |cc: IntCC, k: u32| Some((cc, k));
+            let test = match (inside, outside) {
+                (0, _) => return self.i32c(0),
+                (_, 0) => return self.i32c(1),
+                (i, _) if i.is_power_of_two() => by(IntCC::Eq, i.trailing_zeros()),
+                (_, o) if o.is_power_of_two() => by(IntCC::Ne, o.trailing_zeros()),
+                (i, o) if o.ilog2() < i.trailing_zeros() => by(IntCC::Uge, i.trailing_zeros()),
+                (i, o) if i.ilog2() < o.trailing_zeros() => by(IntCC::Ult, o.trailing_zeros()),
+                _ => None,
+            };
+            if let Some((cc, k)) = test {
+                let k = self.i32c(k.into());
+                return self.fb.icmp(cc, tag, k);
+            }
+        }
         // The lowest tags, or one tag: a compare.
         if mask != 0 && mask & (mask + 1) == 0 {
             let k = self.i32c(mask.trailing_ones() as i64);
@@ -1369,6 +1415,12 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// [`Tr::drop_reg`] for slot `idx` of the frame (signed: -1 is the callee slot).
     fn drop_slot(&mut self, idx: i32) {
+        let inline = idx < 0 || self.counts_inline();
+        self.release_slot(idx, inline);
+    }
+
+    /// [`Tr::drop_slot`], which counts down `inline` or calls for that.
+    fn release_slot(&mut self, idx: i32, inline: bool) {
         if usize::try_from(idx).is_ok_and(|r| self.plain.get(r) == Some(&true) || (r < 64 && self.borrowed >> r & 1 != 0)) {
             return;
         }
@@ -1389,7 +1441,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         let not_triv = self.fb.create_block();
         let call = self.fb.create_block();
         let handle = |tags: u64| known.is_some_and(|t| t < 64 && tags >> t & 1 != 0);
-        let inline = self.spec.rc.is_some_and(|rc| handle(rc.tags)) || idx < 0 || self.counts_inline();
+        let inline = inline || self.spec.rc.is_some_and(|rc| handle(rc.tags));
         self.fb.brif(triv, cont, &[], if inline { not_triv } else { call }, &[]);
         if inline {
             self.fb.switch_to_block(not_triv);
@@ -1892,16 +1944,32 @@ impl<L: Lang> Tr<'_, '_, L> {
         let s = self.slots();
         let index = self.fb.load(MemKind::F64, s, Self::roff(position) + PAYLOAD);
         let on = self.slot_addr(b);
-        let end = default_nil.then(|| {
-            let n = (seq.len)(&mut self.fb, on, slow);
-            let more = self.fb.fcmp(FloatCC::Lt, index, n);
-            let (step, end) = (self.fb.create_block(), self.fb.create_block());
-            self.fb.brif(more, step, &[], end, &[]);
-            self.fb.switch_to_block(step);
-            end
-        });
         let get = if self.aot { elem.get } else { elem.get_native.unwrap_or(elem.get) };
-        let w = get(&mut self.fb, on, index, slow);
+        let len = if self.aot { seq.len } else { seq.len_native };
+        let (w, end) = if !default_nil {
+            (get(&mut self.fb, on, index, slow), None)
+        } else {
+            let (met, past, other) = (self.fb.create_block(), self.fb.create_block(), self.fb.create_block());
+            let word = self.fb.append_block_param(met, Type::I64);
+            let w = (seq.at)(&mut self.fb, on, index, past, other);
+            self.fb.jump(met, &[w]);
+            // One that keeps its elements another way.
+            self.fb.switch_to_block(other);
+            self.fb.mark_cold();
+            let n = len(&mut self.fb, on, slow);
+            let more = self.fb.fcmp(FloatCC::Lt, index, n);
+            self.guard_or(more, slow);
+            let w = get(&mut self.fb, on, index, slow);
+            self.fb.jump(met, &[w]);
+            self.fb.switch_to_block(past);
+            let n = len(&mut self.fb, on, slow);
+            let over = self.fb.fcmp(FloatCC::Ge, index, n);
+            self.guard_or(over, slow);
+            let end = self.fb.create_block();
+            self.fb.jump(end, &[]);
+            self.fb.switch_to_block(met);
+            (word, Some(end))
+        };
         let stored = self.fb.create_block();
         self.word_to(a, w, elem.words, slow, stored)?;
         self.fb.switch_to_block(stored);
@@ -1997,9 +2065,13 @@ impl<L: Lang> Tr<'_, '_, L> {
             Some(_) if self.is_plain(&lay, w) => return Some(self.i32c(0)),
             _ => {}
         }
-        let all = lay.by_tag.iter().enumerate().take(64).filter(|(_, &w)| w != 0).fold(0u64, |m, (t, _)| m | 1 << t);
+        let all = lay.tags()?;
         if handles == 0 || all & !(self.spec.trivial | handles) != 0 {
             return None;
+        }
+        if let Some(from) = lay.from(all & !self.spec.trivial) {
+            let from = self.i64c(from as i64);
+            return Some(self.fb.icmp(IntCC::Uge, w, from));
         }
         let step = lay.payload_mask.wrapping_add(1);
         let mut heads: Vec<u64> = lay.by_tag.iter().enumerate().take(64).filter(|(t, _)| handles >> t & 1 != 0).map(|(_, &w)| w).collect();
@@ -2034,6 +2106,12 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// Whether word `w` (encoding `lay`) is a number or a value of a tag that holds no handle.
     fn word_holds_no_handle(&mut self, lay: crate::value::PackLayoutInfo, w: V) -> V {
+        if let Some(from) = lay.tags().and_then(|all| lay.from(all & !self.spec.trivial)) {
+            let (from, hole) = (self.i64c(from as i64), self.i64c(lay.hole as i64));
+            let below = self.fb.icmp(IntCC::Ult, w, from);
+            let some = self.fb.icmp(IntCC::Ne, w, hole);
+            return self.fb.binary(BinaryOp::Band, below, some);
+        }
         let mut ok = self.word_is_num(lay, w);
         let npm = self.i64c(!lay.payload_mask as i64);
         let hi = self.fb.binary(BinaryOp::Band, w, npm);
@@ -2248,8 +2326,12 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// The length of the thread's handler stack with `n` handlers of the own frame on it.
     fn handlers_after(&mut self, n: u32) -> V {
-        let fr = self.own_frame();
-        let own = self.fb.load_with(U32_AS_PTR, fr, self.lay.f_handlers, OWN_FRAME);
+        let own = if self.hands {
+            self.fb.load(PTR_MEM, self.frame, off::HANDS)
+        } else {
+            let fr = self.own_frame();
+            self.fb.load_with(U32_AS_PTR, fr, self.lay.f_handlers, OWN_FRAME)
+        };
         let n = self.ptrc(n as i64);
         self.fb.binary(BinaryOp::Iadd, own, n)
     }
@@ -2474,8 +2556,12 @@ impl<L: Lang> Tr<'_, '_, L> {
         let c = self.ptrc(catch as i64);
         let flags = MemFlags::new(HANDLERS_CLASS).notrap().writeback();
         self.fb.store_with(PTR_MEM, e, c, h_catch, flags);
-        let fr = self.own_frame();
-        let base = self.fb.load_with(U32_AS_PTR, fr, f_base, OWN_FRAME);
+        let base = if self.hands {
+            self.own_base()
+        } else {
+            let fr = self.own_frame();
+            self.fb.load_with(U32_AS_PTR, fr, f_base, OWN_FRAME)
+        };
         let ra = self.ptrc(a as i64);
         let depth = self.fb.binary(BinaryOp::Iadd, base, ra);
         self.fb.store_with(PTR_MEM, e, depth, h_depth, flags);
@@ -2496,6 +2582,11 @@ impl<L: Lang> Tr<'_, '_, L> {
                 Some(n) if !l => n,
                 _ => self.fb.create_block(),
             });
+        }
+        if pcs.len() == 1 && nope.is_none() {
+            self.fb.jump(blocks[0], &[]);
+            self.fb.switch_to_block(blocks[0]);
+            return vec![self.entry_at(0, pcs[0])];
         }
         let resume = self.fb.load(MemKind::I64, self.frame, off::RESUME);
         let idx = self.fb.convert(ConvOp::Wrap, Type::I32, resume);
@@ -2543,9 +2634,19 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// Entry `e` (at `pc`) from the current block: its guards, then the jump to `pc`. Returns
     /// the unboxed registers it guards.
     fn entry_at(&mut self, e: usize, pc: usize) -> Vec<(u8, Kind)> {
-        if e == 0 && self.outer.is_none() && self.p.insns().any(|(_, i)| i.op() == Some(Op::PushHandler)) {
-            self.told();
-            self.told = true;
+        // A call that only native code knows of made sure of the registers.
+        let ready = (e == 0 && L::JIT_LATE.is_some() && self.outer.is_none() && !self.aot)
+            .then(|| self.fb.load(MemKind::I32, self.frame, off::LATE));
+        if self.outer.is_none() && self.p.insns().any(|(_, i)| i.op() == Some(Op::PushHandler)) {
+            if L::JIT_LATE.is_some() && !self.aot {
+                self.hands = false;
+                let own = if e == 0 { self.fb.load(PTR_MEM, self.th, self.lay.t_hlen) } else { self.handlers_after(0) };
+                self.fb.store(PTR_MEM, self.frame, own, off::HANDS);
+                self.hands = true;
+            } else if e == 0 {
+                self.told();
+                self.told = true;
+            }
         }
         if e == 0 {
             self.param_guards();
@@ -2595,18 +2696,46 @@ impl<L: Lang> Tr<'_, '_, L> {
                 self.fb.def_var(var, v);
             }
         }
+        let on = ready.map(|late| {
+            let (on, check) = (self.fb.create_block(), self.fb.create_block());
+            let zero = self.i32c(0);
+            let ready = self.fb.icmp(IntCC::Ne, late, zero);
+            let called = self.fb.create_block();
+            self.fb.brif(ready, called, &[], check, &[]);
+            self.fb.switch_to_block(called);
+            // Every so often such a call is made for real, which counts.
+            self.entry_poll(false);
+            self.fb.jump(on, &[]);
+            self.fb.switch_to_block(check);
+            on
+        });
         if L::JIT_FACTS {
             self.check_plain_entry(live, fail);
-        }
-        let drops: Vec<usize> = self.an.entry_drop[e].iter().filter(|&r| r < self.n()).collect();
-        if e == 0 {
-            self.drop_regs(&drops, true);
-        } else if !drops.is_empty() {
-            self.drop_slots_at_entry(&drops);
         }
         let release: Vec<usize> = self.an.entry_release[e].iter().filter(|&r| r < self.n()).collect();
         if !release.is_empty() {
             self.release_counted(&release);
+        }
+        let mut drops: Vec<usize> = self.an.entry_drop[e].iter().filter(|&r| r < self.n()).collect();
+        if let Some(on) = on {
+            // What such a call leaves with nothing to release in it.
+            let empty = late::window(self.p.whole(), self.aot).map_or(RegSet::default(), |w| w.nil.union(&w.scratch));
+            let (bare, others): (Vec<usize>, Vec<usize>) = drops.iter().partition(|&&r| empty.contains(r));
+            if !bare.is_empty() {
+                self.release_counted(&bare);
+            }
+            self.entry_poll(true);
+            self.fb.jump(on, &[]);
+            self.fb.switch_to_block(on);
+            for r in bare {
+                self.store_tag(r, self.spec.nil_tag);
+            }
+            drops = others;
+        }
+        if e == 0 {
+            self.drop_regs(&drops, true);
+        } else if !drops.is_empty() {
+            self.drop_slots_at_entry(&drops);
         }
         for (r, deny) in self.an.entry_holes[e].clone() {
             let t = self.tag(r as usize);
@@ -2616,7 +2745,9 @@ impl<L: Lang> Tr<'_, '_, L> {
             self.fb.switch_to_block(cont);
         }
         if e == 0 {
-            self.entry_poll();
+            if on.is_none() {
+                self.entry_poll(true);
+            }
             if self.first && !self.onward {
                 let started = self.ptrc(std::ptr::from_ref(&self.stretch.misses().started) as i64);
                 let one = self.i32c(1);
@@ -2718,13 +2849,14 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// The function entry's safepoint, while the thread's attention word is nonzero or
     /// (`Lang::SAFEPOINTS`) every `ENTRY_BUDGET` entries of the thread: recursion without loops
-    /// polls too. The registers are still in their slots, so nothing is written back.
-    fn entry_poll(&mut self) {
+    /// polls too. The registers are still in their slots, so nothing is written back. Only a
+    /// `counted` entry is one of those.
+    fn entry_poll(&mut self, counted: bool) {
         let lay = layout::<L>();
         let bits = self.fb.load(MemKind::I32, self.th, lay.t_attention);
         let zero = self.i32c(0);
         let mut due = self.fb.icmp(IntCC::Ne, bits, zero);
-        if L::SAFEPOINTS {
+        if L::SAFEPOINTS && counted {
             let b = self.fb.load(MemKind::I32, self.th, lay.t_entry_budget);
             let one = self.i32c(1);
             let b1 = self.fb.binary(BinaryOp::Isub, b, one);
@@ -2739,7 +2871,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.brif(due, slow, &[], cont, &[]);
         self.fb.switch_to_block(slow);
         self.fb.mark_cold();
-        if L::SAFEPOINTS {
+        if L::SAFEPOINTS && counted {
             let full = self.i32c(ENTRY_BUDGET as i64);
             self.fb.store(MemKind::I32, self.th, full, lay.t_entry_budget);
         }
@@ -2791,7 +2923,8 @@ impl<L: Lang> Tr<'_, '_, L> {
                     continue;
                 }
                 self.fb.switch_to_block(b);
-                if L::BRANCH_FEEDBACK && self.an.incoming.get(k) == Some(&super::profile::Incoming::Rare) {
+                use super::profile::Incoming;
+                if L::BRANCH_FEEDBACK && matches!(self.an.incoming.get(k), Some(Incoming::Rare | Incoming::Seldom)) {
                     self.fb.mark_cold();
                 }
                 self.enter(k);
@@ -3184,6 +3317,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 }
             }
             Op::GetIndex | Op::GetField if self.def_kind(a) == Kind::Num => self.typed_read(pc, insn, next)?,
+            Op::GetIndex | Op::SetIndex if self.keyed(pc, insn).is_some() => self.keyed_access(pc, insn)?,
             Op::SetUpvalCell | Op::SetCell if self.cell_num_set_inlines(insn) => self.cell_num_set(pc, insn)?,
             Op::GetIndex if self.get_index_inlines(insn) => self.get_index_inline(pc, insn)?,
             Op::SetIndex if self.set_index_inlines(insn) => self.set_index_inline(pc, insn)?,
@@ -3224,6 +3358,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 self.fb.jump(join, &[]);
                 self.fb.switch_to_block(grow);
                 self.fb.mark_cold();
+                self.told();
                 let f = self.helper(
                     helpers::h_push_handler::<L> as helpers::HPushHandler<L> as usize,
                     &[PTR, Type::I32, Type::I32],
@@ -3237,7 +3372,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
             // Drops the frame's innermost handler, if it has one.
             Op::PopHandler if L::jit_helper(op) => {
-                let (t_hlen, f_handlers) = (self.lay.t_hlen, self.lay.f_handlers);
+                let t_hlen = self.lay.t_hlen;
                 let th = self.th;
                 if let Some(&n) = self.an.handlers.get(self.cur) {
                     let left = self.handlers_after(n.saturating_sub(1));
@@ -3245,8 +3380,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                     return Ok(());
                 }
                 let hlen = self.fb.load(PTR_MEM, th, t_hlen);
-                let fr = self.own_frame();
-                let own = self.fb.load_with(U32_AS_PTR, fr, f_handlers, OWN_FRAME);
+                let own = self.handlers_after(0);
                 let some = self.fb.icmp(IntCC::Ugt, hlen, own);
                 let one = self.ptrc(1);
                 let less = self.fb.binary(BinaryOp::Isub, hlen, one);
@@ -5494,7 +5628,11 @@ fn fast_hook<L: Lang>(op: Op) -> Option<usize> {
             }
         };
     }
-    one!(GetIndex, SetIndex, GetField, SetField, Method, GetGlobal)
+    match op {
+        Op::NewClosure if L::JIT_LATE.is_some() => Some(helpers::h_closure::<L> as helpers::H1<L> as usize),
+        Op::Add | Op::AddK if !L::JIT_ADD_QUICK => None,
+        _ => one!(GetIndex, SetIndex, GetField, SetField, Method, GetGlobal, Add, AddK),
+    }
 }
 
 /// How [`Tr::move_boxed`] copies a value it does not handle inline.
@@ -5605,7 +5743,10 @@ impl<L: Lang> Tr<'_, '_, L> {
         if c == 2 && nargs.is_some_and(|n| self.inline_constant_call(pc, a, n) || self.forward_call(pc, a, n) || self.each_call(pc, a, n)) {
             return;
         }
-        if self.compact_call(pc, a) {
+        if nargs.is_some_and(|n| self.stand_in_call((pc, a, n, c))) {
+            return;
+        }
+        if self.compact_call(pc, a) || (!self.aot && L::JIT_FRAME.is_some() && self.p.jit.only_natives(pc)) {
             let st = self.call_pc(helpers::h_call::<L> as helpers::H1<L> as usize, pc, None);
             self.status(st, pc);
             return;
@@ -5636,15 +5777,12 @@ impl<L: Lang> Tr<'_, '_, L> {
             lay.p_dentry,
             lay.p_dconsts,
         );
-        let (jfs, jf_slots, jf_consts, jf_interp, jf_resume, jf_chunk, jf_upvals, jf_raised) = (
+        let (jfs, jf_slots, jf_consts, jf_chunk, jf_upvals) = (
             lay.jf_size,
             lay.jf_slots,
             lay.jf_consts,
-            lay.jf_interp,
-            lay.jf_resume,
             lay.jf_chunk,
             lay.jf_upvals,
-            lay.jf_raised,
         );
         let th = self.th;
         let slow = self.fb.create_block();
@@ -5654,6 +5792,13 @@ impl<L: Lang> Tr<'_, '_, L> {
         let t = self.tag(a);
         let is_fn = self.is_tag(t, cs.tag);
         self.guard_or(is_fn, slow);
+        let leaf = self.inline_target(pc, c);
+        let splice = if leaf.is_none() { self.splice_target(pc) } else { None };
+        if let Some((n, late)) = nargs.filter(|_| leaf.is_none() && splice.is_none()).and_then(|n| Some((n, self.late((pc, a, n, c))?))) {
+            self.late_call((pc, a, n, c), late, slow, join);
+            self.slow_call(pc, slow, join);
+            return;
+        }
         // With frame leaves the site caches its callees: `cell` is the way holding this one
         // (null when the site resolved it without binding).
         let (cl, cell) = match (L::JIT_FRAME, L::JIT_RESOLVE) {
@@ -5695,8 +5840,6 @@ impl<L: Lang> Tr<'_, '_, L> {
         let rcw = self.fb.load_with(PTR_MEM, cl, cl_proto, CLOSURE_PROTO);
         let ro = self.ptrc(rc_value as i64);
         let p = self.fb.binary(BinaryOp::Iadd, rcw, ro);
-        let leaf = self.inline_target(pc, c);
-        let splice = if leaf.is_none() { self.splice_target(pc) } else { None };
         if let (Some(q), Some(cellp), Some(n), Some((word, mask))) = (leaf, cell, nargs, L::JIT_FRAME.and_then(|f| f.inline)) {
             // The site's bound way names the prototype the interpreter saw, and the language
             // allows running it in place.
@@ -5732,12 +5875,6 @@ impl<L: Lang> Tr<'_, '_, L> {
                 return;
             }
         }
-        if let (Some(way), Some(n), None) = (cell, nargs, &splice) {
-            if self.late_call((pc, a, n, c), &late::Callee { closure: cl, way, proto: p }, slow, join) {
-                self.slow_call(pc, slow, join);
-                return;
-            }
-        }
         self.told();
         let entry = self.fb.load(PTR_MEM, p, p_dentry);
         let z = self.ptrc(0);
@@ -5749,7 +5886,11 @@ impl<L: Lang> Tr<'_, '_, L> {
         if L::DIRECT_LEAVES && self.outer.is_none() && c == 2
             && nargs.is_some_and(|n| crate::bytecode::NumericLeaf::may_recur(self.p.whole(), n))
         {
-            let current = self.fb.load(PTR_MEM, self.frame, jf_chunk);
+            let current = if L::JIT_LATE.is_some() && !self.aot {
+                self.ptrc(self.p.at() as i64)
+            } else {
+                self.fb.load(PTR_MEM, self.frame, jf_chunk)
+            };
             let same = self.fb.icmp(IntCC::Eq, p, current);
             let attempt = self.fb.create_block();
             let call = self.fb.create_block();
@@ -5904,16 +6045,14 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.store(PTR_MEM, jf, cslots, jf_slots);
         let dc = self.fb.load(PTR_MEM, p, p_dconsts);
         self.fb.store(PTR_MEM, jf, dc, jf_consts);
-        self.fb.store(PTR_MEM, jf, self.interp, jf_interp);
-        let z64 = self.i64c(0);
-        self.fb.store(MemKind::I64, jf, z64, jf_resume);
         self.fb.store(PTR_MEM, jf, p, jf_chunk);
+        self.fb.store(PTR_MEM, jf, cl, off::CLOSURE);
+        if L::JIT_LATE.is_some() {
+            let base = self.i32_to_ptr(nb);
+            self.fb.store(PTR_MEM, jf, base, off::BASE);
+        }
         let up = self.fb.load_with(PTR_MEM, cl, cl_upvals, MemFlags::new(CLOSURE_CLASS).readonly().stable());
         self.fb.store(PTR_MEM, jf, up, jf_upvals);
-        let one64 = self.i64c(1);
-        self.fb.store(MemKind::I64, jf, one64, jf_raised);
-        let base = self.i32_to_ptr(nb);
-        self.fb.store(PTR_MEM, jf, base, off::BASE);
         if L::JIT_LATE.is_some() {
             self.fb.store(MemKind::I32, jf, z32, off::LATE);
         }
@@ -5969,7 +6108,7 @@ impl<L: Lang> Tr<'_, '_, L> {
 
         let after = self.fb.create_block();
         let word = self.fb.append_block_param(after, Type::I64);
-        let sig = self.fb.func.import_signature(Signature::new(vec![PTR], vec![Type::I64]));
+        let sig = self.fb.func.import_signature(Signature::own(vec![PTR], vec![Type::I64]));
         if let Some((s, ok)) = splice {
             let body = self.fb.create_block();
             let call = self.fb.create_block();
@@ -6107,7 +6246,6 @@ impl<L: Lang> Tr<'_, '_, L> {
         // The results are placed for a caller that takes them (or none), whose count it is.
         let place = self.fb.create_block();
         let taken = self.fb.append_block_param(place, Type::I32);
-        let count = self.fb.append_block_param(place, PTR);
         if L::FRAME_HOOKS {
             // The hook sees the results in their slots (and may replace them).
             for r in a..a + n {
@@ -6115,13 +6253,18 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
         }
         if L::JIT_LATE.is_some() && !self.told {
-            // Nobody knows of the call: it has no handlers and nothing lies above its registers.
+            // Nobody knows of the call: nothing lies above its registers.
             let late = self.fb.load(MemKind::I32, self.frame, off::LATE);
             let (here, told) = (self.fb.create_block(), self.fb.create_block());
             let zero = self.i32c(0);
             let known = self.fb.icmp(IntCC::Eq, late, zero);
             self.fb.brif(known, told, &[], here, &[]);
             self.fb.switch_to_block(here);
+            if self.hands && self.an.handlers.get(self.cur) != Some(&0) {
+                let (now, own) = (self.fb.load(PTR_MEM, th, t_hlen), self.handlers_after(0));
+                let left = self.fb.icmp(IntCC::Eq, now, own);
+                self.guard_or(left, slow);
+            }
             let (all, one) = (self.i32c(n as i64 + 1), self.i32c(1));
             let exact = self.fb.icmp(IntCC::Eq, late, all);
             if n != 1 {
@@ -6129,9 +6272,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 let ok = self.fb.binary(BinaryOp::Bor, exact, none);
                 self.guard_or(ok, slow);
             }
-            let want = self.fb.binary(BinaryOp::Isub, late, one);
-            let want = self.i32_to_ptr(want);
-            self.fb.jump(place, &[exact, want]);
+            self.fb.jump(place, &[exact]);
             self.fb.switch_to_block(told);
         }
         let flen = self.fb.load(PTR_MEM, th, t_flen);
@@ -6169,8 +6310,10 @@ impl<L: Lang> Tr<'_, '_, L> {
         }
         let below = self.fb.binary(BinaryOp::Isub, flen, one);
         self.fb.store(PTR_MEM, th, below, t_flen);
-        let count_told = self.i32_to_ptr(want);
-        self.fb.jump(place, &[exact, count_told]);
+        let count = self.i32_to_ptr(want);
+        let top = self.fb.binary(BinaryOp::Iadd, func, count);
+        self.fb.store(PTR_MEM, th, top, t_top);
+        self.fb.jump(place, &[exact]);
 
         self.fb.switch_to_block(slow);
         self.fb.mark_cold();
@@ -6193,7 +6336,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             self.fb.jump(all, &[]);
             self.fb.switch_to_block(all);
         }
-        self.place_values(pc, a, n, count, taken);
+        self.place_values(pc, a, n, taken);
     }
 
     /// `Lang::frame_leave` of the running frame, which the language knows, returning `n` values from
@@ -6221,10 +6364,8 @@ impl<L: Lang> Tr<'_, '_, L> {
     }
 
     /// Place the `n` results of the frame, which is popped, from its function's slot on. The caller
-    /// takes `count` of them: all, if `taken`, or none. Its other registers are released.
-    fn place_values(&mut self, pc: usize, a: usize, n: usize, count: V, taken: V) {
-        let t_top = self.lay.t_top;
-        let th = self.th;
+    /// takes all of them, if `taken`, or none. Its other registers are released.
+    fn place_values(&mut self, pc: usize, a: usize, n: usize, taken: V) {
         let nil = self.spec.nil_tag;
         let mut moved = RegSet::default();
         for i in 0..n {
@@ -6268,18 +6409,35 @@ impl<L: Lang> Tr<'_, '_, L> {
             let t = self.i32c(nil as i64);
             self.fb.store(MemKind::I32U8, s, t, -VS);
         }
-        let clear: Vec<usize> =
-            (n.saturating_sub(1)..self.p.max_stack as usize).filter(|&r| !moved.contains(r)).collect();
-        let held: Vec<usize> = clear.iter().copied().filter(|&r| self.an.dirty[self.cur].contains(r)).collect();
-        self.drop_regs(&held, false);
-        for &r in &clear {
+        // What is left above the results needs no release, whatever it is.
+        let rest: Vec<usize> = (n.saturating_sub(1)..self.p.max_stack as usize)
+            .filter(|&r| !moved.contains(r) && self.an.dirty[self.cur].contains(r) && !self.known_trivial(r))
+            .collect();
+        let counted = |tag: u8| self.spec.rc.is_some_and(|rc| tag < 64 && rc.tags >> tag & 1 != 0);
+        let (known, others): (Vec<usize>, Vec<usize>) =
+            rest.into_iter().filter(|&r| !self.clean.contains(r)).partition(|&r| self.facts.tags[r].is_some_and(counted) || r < 64 && self.borrowed >> r & 1 != 0);
+        for r in known {
+            self.drop_reg(r);
             self.store_tag(r, nil);
         }
-        let base = self.own_base();
-        let one = self.ptrc(1);
-        let func = self.fb.binary(BinaryOp::Isub, base, one);
-        let top = self.fb.binary(BinaryOp::Iadd, func, count);
-        self.fb.store(PTR_MEM, th, top, t_top);
+        if !others.is_empty() {
+            let any = self.any_counted(&others);
+            let (some, cont) = (self.fb.create_block(), self.fb.create_block());
+            self.fb.brif(any, some, &[], cont, &[]);
+            self.fb.switch_to_block(some);
+            if others.len() <= MOST_COUNTED / 2 {
+                for &r in &others {
+                    self.release_slot(r as i32, true);
+                }
+            } else {
+                self.call_with_masks(helpers::h_release_mask::<L>, &others, false);
+            }
+            for &r in &others {
+                self.store_tag(r, nil);
+            }
+            self.fb.jump(cont, &[]);
+            self.fb.switch_to_block(cont);
+        }
         let w = self.i64c(exit(pc, EXIT_DONE) as i64);
         self.ret_word(w);
     }

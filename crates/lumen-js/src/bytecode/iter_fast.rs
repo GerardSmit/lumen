@@ -190,6 +190,22 @@ pub(crate) fn closes_free(i: &Interp, over: &Value, at: f64) -> bool {
     i.extra_protos.get(key).is_some_and(|ip| coll_return_absent(i, ip))
 }
 
+/// How many elements a loop over `o` finds as it is now, when that runs no code but the loop's own, also
+/// where it is left early.
+#[cfg(feature = "compiler")]
+pub(crate) fn plain_count(i: &Interp, o: &Gc) -> Option<u64> {
+    if array_ok(i, o) {
+        let len = o.try_borrow().ok()?.props.length_property()?.num_value()?;
+        return i.array_iter_return_absent().then_some(len as u64);
+    }
+    let kind = coll_ok(i, o)?;
+    let key = if kind == CollectionKind::Set { "%SetIteratorPrototype%" } else { "%MapIteratorPrototype%" };
+    if !coll_return_absent(i, i.extra_protos.get(key)?) {
+        return None;
+    }
+    Some(i.entries_of(o)?.len() as u64)
+}
+
 #[cold]
 fn array_ok_slow(i: &Interp, o: &Gc, shape: u32) -> bool {
     if !i.pristine_array_iteration(o) {

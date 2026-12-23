@@ -16,7 +16,7 @@ use super::super::op::Op;
 use super::super::{Callee, Closure, Lang, Proto, IC_WAYS};
 use super::profile::Samples;
 use super::translate::{self, Hints, MAX_DEPTH, MAX_WORDS};
-use super::{Given, MathSite, NativeSite, NativeUse, Sample, WordFn, CALL_WORDS};
+use super::{caches, Given, MathSite, NativeSite, NativeUse, Sample, WordFn, CALL_WORDS};
 use crate::exec::IcCopies;
 use crate::value::VmValue;
 
@@ -112,6 +112,32 @@ pub(super) struct Settled<L: Lang> {
     pub word: u64,
     f: *const Frozen<L>,
     pub bound: Rc<[u64; CALL_WORDS]>,
+}
+
+/// The function that did the work of a native ([`Thread::note_stand_in`](super::super::Thread::note_stand_in)).
+pub(super) struct StandIn<L: Lang> {
+    f: *const Frozen<L>,
+    of: *const Frozen<L>,
+    /// Its value: tag and payload word, and the word of it in the encoding of words.
+    pub value: (u8, u64),
+    pub word: u64,
+    pub closure: *const Closure<L>,
+    /// The first word that calls of it are bound to.
+    pub scope: u64,
+    pub pin: Rc<dyn std::any::Any>,
+}
+
+impl<L: Lang> StandIn<L> {
+    pub fn function(&self) -> &Frozen<L> {
+        // SAFETY: the unit has it.
+        unsafe { &*self.f }
+    }
+
+    /// The function its callback was one of.
+    pub fn callback(&self) -> &Frozen<L> {
+        // SAFETY: as above.
+        unsafe { &*self.of }
+    }
 }
 
 impl<L: Lang> Settled<L> {
@@ -292,10 +318,13 @@ pub(super) struct Seen<L: Lang> {
     pub(super) natives: Vec<NativeSite>,
     pub(super) math: Vec<MathSite>,
     pub(super) callees: Vec<(u32, *const Frozen<L>)>,
+    pub(super) stand_ins: Vec<(u32, StandIn<L>)>,
     /// Those of calls that had a few.
     pub(super) several: Vec<(u32, Vec<*const Frozen<L>>)>,
     /// The calls of functions that may all have code that is entered on words, by their last word.
     pub(super) on_words: Vec<u32>,
+    /// The calls, by their last word, of natives only that have nothing to run in place.
+    pub(super) only_natives: Vec<u32>,
     pub(super) makers: Vec<(u32, Rc<dyn std::any::Any>)>,
 }
 
@@ -315,6 +344,11 @@ impl<L: Lang> Seen<L> {
     /// The native every call so far of the instruction ending at `last` ran.
     pub fn native_at(&self, last: usize) -> Option<NativeSite> {
         self.natives.iter().find(|m| m.last as usize == last).cloned()
+    }
+
+    /// Whether the instruction ending at `last` called only natives that have nothing to run in place.
+    pub fn only_natives(&self, last: usize) -> bool {
+        self.only_natives.contains(&(last as u32))
     }
 
     /// [`Seen::native_at`] for one that works on words.
@@ -344,6 +378,11 @@ impl<L: Lang> Seen<L> {
     /// The one prototype the call instruction ending at `last` entered.
     pub fn callee_at(&self, last: usize) -> Option<&Frozen<L>> {
         find(&self.callees, last)
+    }
+
+    /// The function that did the work of the native that the call instruction ending at `last` ran.
+    pub fn stand_in_at(&self, last: usize) -> Option<&StandIn<L>> {
+        self.stand_ins.iter().find(|s| s.0 as usize == last).map(|s| &s.1)
     }
 
     /// The few prototypes that the call instruction ending at `last` entered.
@@ -544,6 +583,20 @@ impl<L: Lang> Unit<L> {
                 let q = self.add(&q.clone(), Some(q), inner);
                 self.all[k].jit.callees.push((last, q));
             }
+        }
+        for (last, pin, of) in p.jit.stand_ins::<L>() {
+            let Some(v) = caches::pinned::<L>(&pin).filter(|_| (last as usize) < near) else { continue };
+            let (Callee::Closure(c), Some(word)) = (L::callee(&v), word_of::<L>(&v)) else { continue };
+            let stand = StandIn {
+                f: self.add(&c.proto, Some(c.proto.clone()), inner),
+                of: self.add(&of.clone(), Some(of), inner),
+                value: super::words_of(&v),
+                word,
+                closure: c,
+                scope: lang.jit_bind(&v, p, last as usize)[0],
+                pin: Rc::new(pin),
+            };
+            self.all[k].jit.stand_ins.push((last, stand));
         }
         for (last, of) in p.jit.several::<L>() {
             if L::JIT_FUNCTION.is_some() && (last as usize) < near {

@@ -1336,6 +1336,19 @@ pub(crate) struct Assume<'a> {
     pub speculate: bool,
     /// An image has no interpreter feedback and cannot widen by recompiling.
     pub aot: bool,
+    /// See [`Window`].
+    pub window: Option<Window>,
+}
+
+/// The registers above its parameters that hold nothing counted when a call enters the function: a
+/// call that only native code knows of hands them over so, and the entry of another releases
+/// `scratch`.
+#[derive(Clone, Copy)]
+pub(crate) struct Window {
+    /// Those every call sets to nil.
+    pub nil: RegSet,
+    /// Those a call leaves as they are, which nothing reads before it writes them.
+    pub scratch: RegSet,
 }
 
 pub(crate) fn analyze<L: Lang>(p: &Frozen<L>, spec: &JitSpec, assume: Assume<'_>) -> Result<Analysis, String> {
@@ -1367,6 +1380,8 @@ pub(crate) fn analyze<L: Lang>(p: &Frozen<L>, spec: &JitSpec, assume: Assume<'_>
 
     let mut headers = Vec::new();
     let mut catches = Vec::new();
+    // By catch: the register the exception is put in, whatever that held before.
+    let mut caught: Vec<RegSet> = Vec::new();
     use super::profile::Incoming;
     let profile = L::BRANCH_FEEDBACK && !assume.aot && !p.jit.samples.is_empty();
     let mut incoming = if profile { vec![Incoming::None; count] } else { Vec::new() };
@@ -1378,7 +1393,8 @@ pub(crate) fn analyze<L: Lang>(p: &Frozen<L>, spec: &JitSpec, assume: Assume<'_>
         let next = pc + i.len as usize;
         let (succ, exits) = &flows[k];
         if profile {
-            Incoming::observe(&mut incoming, &p.jit, *pc, *i, &at, succ);
+            let seldom = if succ.len() == 2 { p.seldom_way(*pc, *i) } else { None };
+            Incoming::observe(&mut incoming, &p.jit, *pc, *i, &at, succ, seldom);
         }
         let target = i.target(*pc);
         if i.op() == Some(Op::PushHandler) {
@@ -1388,7 +1404,10 @@ pub(crate) fn analyze<L: Lang>(p: &Frozen<L>, spec: &JitSpec, assume: Assume<'_>
             }
             if catches.is_empty() {
                 catches.resize(count, false);
+                caught.resize(count, RegSet::default());
             }
+            let into = RegSet::from_one(i.a() as usize);
+            caught[catch] = if catches[catch] { caught[catch].intersect(&into) } else { into };
             catches[catch] = true;
         } else if i.op().is_some_and(|op| op.has(flags::BACK)) {
             if let Some(head) = target {
@@ -1475,7 +1494,10 @@ pub(crate) fn analyze<L: Lang>(p: &Frozen<L>, spec: &JitSpec, assume: Assume<'_>
         match &regions {
             // Inside a handler's region any instruction may end in a throw: a native exit there
             // can resume an interpreter that throws.
-            Some(h) if h[k] != NONE => out = out.union(&live_in[h[k] as usize]),
+            Some(h) if h[k] != NONE => {
+                let h = h[k] as usize;
+                out = out.union(&live_in[h].minus(&caught[h]));
+            }
             Some(_) => {}
             None if !catches.is_empty() && i.op().is_none_or(|op| op.has(flags::SLOW) || op.has(flags::CALL)) => {
                 out = out.union(catch_live)
@@ -1495,7 +1517,7 @@ pub(crate) fn analyze<L: Lang>(p: &Frozen<L>, spec: &JitSpec, assume: Assume<'_>
             if inn != live_in[k] {
                 live_in[k] = inn;
                 if !catches.is_empty() && catches[k] {
-                    catch_live = catch_live.union(&inn);
+                    catch_live = catch_live.union(&inn.minus(&caught[k]));
                 }
                 changed = true;
             }
@@ -1972,13 +1994,16 @@ pub(crate) fn analyze<L: Lang>(p: &Frozen<L>, spec: &JitSpec, assume: Assume<'_>
             continue;
         }
         let live = live_in[ek];
-        let want = if e == 0 { loop_unboxed } else { unboxed_any };
-        let drop = want.minus(&live);
+        let window = assume.window.filter(|_| e == 0);
         // Without exact liveness a handler may still read a register that looks dead.
+        let scratch = window.filter(|_| !global).map_or(RegSet::default(), |w| w.scratch.minus(&live));
+        let empty = window.map_or(scratch, |w| scratch.union(&w.nil));
+        let want = if e == 0 { loop_unboxed } else { unboxed_any };
+        let drop = want.minus(&live).minus(&empty);
         let release = if global {
             RegSet::default()
         } else {
-            (if e == 0 { loop_defs } else { RegSet::all(n) }).minus(&live).minus(&drop).minus(&params)
+            (if e == 0 { loop_defs } else { RegSet::all(n) }).minus(&live).minus(&drop).minus(&params).minus(&empty).union(&scratch)
         };
         let guarded = kin[ek][0].union(&kin[ek][1]).union(&kin[ek][2]);
         let guarded = RegSet([
@@ -1987,7 +2012,7 @@ pub(crate) fn analyze<L: Lang>(p: &Frozen<L>, spec: &JitSpec, assume: Assume<'_>
             guarded.0[2] & live.0[2],
             guarded.0[3] & live.0[3],
         ]);
-        let d = RegSet::all(n).minus(&drop).minus(&release).minus(&guarded);
+        let d = RegSet::all(n).minus(&drop).minus(&release).minus(&guarded).minus(&empty);
         dirty[ek] = dirty[ek].union(&d);
         entry_drop.push(drop);
         entry_release.push(release);

@@ -258,83 +258,121 @@ fn buckets_for(n: usize) -> usize {
     buckets
 }
 
+/// Eight buckets: their control bytes, and the positions of the entries they are for next to those, so that
+/// a hit mostly takes one cache line.
+#[derive(Clone, Copy, Debug)]
+struct Group {
+    ctrl: [u8; GROUP],
+    pos: [u32; GROUP],
+}
+
+impl Group {
+    const EMPTY: Group = Group { ctrl: [CTRL_EMPTY; GROUP], pos: [0; GROUP] };
+}
+
 /// Open-addressed index from hash to entry position, probed eight control bytes at a time like
 /// hashbrown's SwissTable (SWAR, as its generic fallback): a miss usually costs one load of
 /// control bytes and a hit touches a single position and entry.
 #[derive(Clone, Debug, Default)]
 struct Index {
-    ctrl: Box<[u8]>,
-    pos: Box<[u32]>,
+    groups: Box<[Group]>,
 }
 
 impl Index {
     /// An index of `buckets` (a power of two, at least `GROUP`) buckets.
     fn new(buckets: usize) -> Self {
-        Index {
-            ctrl: vec![CTRL_EMPTY; buckets].into_boxed_slice(),
-            pos: vec![0; buckets].into_boxed_slice(),
-        }
+        Index { groups: vec![Group::EMPTY; buckets / GROUP].into_boxed_slice() }
     }
 
     /// As [`Index::new`], reporting an exhausted allocator.
     fn try_new(buckets: usize) -> Option<Self> {
-        let mut ctrl = Vec::new();
-        ctrl.try_reserve_exact(buckets).ok()?;
-        ctrl.resize(buckets, CTRL_EMPTY);
-        let mut pos = Vec::new();
-        pos.try_reserve_exact(buckets).ok()?;
-        pos.resize(buckets, 0);
-        Some(Index {
-            ctrl: ctrl.into_boxed_slice(),
-            pos: pos.into_boxed_slice(),
-        })
+        let mut groups = Vec::new();
+        groups.try_reserve_exact(buckets / GROUP).ok()?;
+        groups.resize(buckets / GROUP, Group::EMPTY);
+        Some(Index { groups: groups.into_boxed_slice() })
     }
 
     #[inline]
     fn buckets(&self) -> usize {
-        self.ctrl.len()
+        self.groups.len() * GROUP
     }
 
     #[inline]
     fn is_empty(&self) -> bool {
-        self.ctrl.is_empty()
+        self.groups.is_empty()
     }
 
+    /// The group that probes for `hash` start at.
+    #[inline(always)]
+    fn first(&self, hash: u64) -> usize {
+        hash as usize / GROUP & (self.groups.len() - 1)
+    }
+
+    /// The control bytes of group `at`.
+    #[inline(always)]
+    fn group(&self, at: usize) -> u64 {
+        debug_assert!(at < self.groups.len());
+        // SAFETY: probes stay below the number of groups, a power of two.
+        u64::from_le_bytes(unsafe { self.groups.get_unchecked(at) }.ctrl)
+    }
+
+    /// The position that bucket `k` of group `at` is for.
+    #[inline(always)]
+    fn pos(&self, at: usize, k: usize) -> usize {
+        // SAFETY: as in `group`.
+        unsafe { self.groups.get_unchecked(at) }.pos[k % GROUP] as usize
+    }
+
+    /// Whether there is a bucket `bucket`, and it is for no position.
     #[inline]
-    fn group(&self, start: usize) -> u64 {
-        debug_assert!(start + GROUP <= self.ctrl.len());
-        // SAFETY: groups are aligned to `GROUP` within a power-of-two `ctrl` of at least
-        // `GROUP` bytes, so `start + GROUP <= ctrl.len()`.
-        u64::from_le(unsafe { core::ptr::read_unaligned(self.ctrl.as_ptr().add(start).cast()) })
+    fn is_free(&self, bucket: usize) -> bool {
+        self.groups.get(bucket / GROUP).is_some_and(|g| g.ctrl[bucket % GROUP] & CTRL_DELETED != 0)
+    }
+
+    #[inline(always)]
+    fn ctrl_mut(&mut self, bucket: usize) -> &mut u8 {
+        &mut self.groups[bucket / GROUP].ctrl[bucket % GROUP]
     }
 
     /// Visit the positions of buckets tagged like `hash`, in probe order, until `visit`
-    /// returns true; returns that bucket and its position. Triangular probing over aligned
-    /// groups visits every group once.
+    /// returns true; returns that bucket and its position. Triangular probing over the
+    /// groups visits every one once.
     #[inline]
     fn find(&self, hash: u64, mut visit: impl FnMut(usize) -> bool) -> Option<(usize, usize)> {
-        let mask = self.ctrl.len() - 1;
         let tag = tag_of(hash);
-        let mut start = hash as usize & mask & !(GROUP - 1);
+        let mut at = self.first(hash);
         let mut stride = 0;
         loop {
-            let group = self.group(start);
+            let group = self.group(at);
             let mut candidates = matching(group, tag);
             while candidates != 0 {
-                let bucket = start + candidates.trailing_zeros() as usize / 8;
-                // SAFETY: `bucket < ctrl.len() == pos.len()`.
-                let pos = unsafe { *self.pos.get_unchecked(bucket) } as usize;
+                let k = candidates.trailing_zeros() as usize / 8;
+                let pos = self.pos(at, k);
                 if visit(pos) {
-                    return Some((bucket, pos));
+                    return Some((at * GROUP + k, pos));
                 }
                 candidates &= candidates - 1;
             }
             if empties(group) != 0 {
                 return None;
             }
-            stride += GROUP;
-            start = (start + stride) & mask;
+            stride += 1;
+            at = (at + stride) & (self.groups.len() - 1);
         }
+    }
+
+    /// [`Index::find`] as far as the first group and the first bucket in it that is tagged like `hash`.
+    /// `None` when it takes more than that.
+    #[inline(always)]
+    fn find_near(&self, hash: u64, visit: impl FnOnce(usize) -> bool) -> Option<Option<usize>> {
+        let at = self.first(hash);
+        let group = self.group(at);
+        let candidates = matching(group, tag_of(hash));
+        if candidates == 0 {
+            return (empties(group) != 0).then_some(None);
+        }
+        let pos = self.pos(at, candidates.trailing_zeros() as usize / 8);
+        visit(pos).then_some(Some(pos))
     }
 
     /// As [`Index::find`], but on a miss returns the bucket [`Index::insert`] would fill.
@@ -344,18 +382,15 @@ impl Index {
         hash: u64,
         mut visit: impl FnMut(usize) -> bool,
     ) -> Result<usize, usize> {
-        let mask = self.ctrl.len() - 1;
         let tag = tag_of(hash);
-        let mut start = hash as usize & mask & !(GROUP - 1);
+        let mut at = self.first(hash);
         let mut stride = 0;
         let mut free = None;
         loop {
-            let group = self.group(start);
+            let group = self.group(at);
             let mut candidates = matching(group, tag);
             while candidates != 0 {
-                let bucket = start + candidates.trailing_zeros() as usize / 8;
-                // SAFETY: `bucket < ctrl.len() == pos.len()`.
-                let pos = unsafe { *self.pos.get_unchecked(bucket) } as usize;
+                let pos = self.pos(at, candidates.trailing_zeros() as usize / 8);
                 if visit(pos) {
                     return Ok(pos);
                 }
@@ -363,50 +398,46 @@ impl Index {
             }
             let open = group & MSB;
             if free.is_none() && open != 0 {
-                free = Some(start + open.trailing_zeros() as usize / 8);
+                free = Some(at * GROUP + open.trailing_zeros() as usize / 8);
             }
             if empties(group) != 0 {
                 // An empty bucket is open, so `free` is set by now.
-                return Err(free.unwrap_or(start));
+                return Err(free.unwrap_or(at * GROUP));
             }
-            stride += GROUP;
-            start = (start + stride) & mask;
+            stride += 1;
+            at = (at + stride) & (self.groups.len() - 1);
         }
     }
 
     #[inline]
     fn fill(&mut self, bucket: usize, hash: u64, pos: u32) {
-        self.ctrl[bucket] = tag_of(hash);
-        self.pos[bucket] = pos;
+        let group = &mut self.groups[bucket / GROUP];
+        group.ctrl[bucket % GROUP] = tag_of(hash);
+        group.pos[bucket % GROUP] = pos;
     }
 
     /// Record `pos` under `hash`. The caller keeps at least one bucket empty.
     #[inline]
     fn insert(&mut self, hash: u64, pos: u32) {
-        let mask = self.ctrl.len() - 1;
-        let mut start = hash as usize & mask & !(GROUP - 1);
+        let mut at = self.first(hash);
         let mut stride = 0;
         loop {
-            let free = self.group(start) & MSB;
+            let free = self.group(at) & MSB;
             if free != 0 {
-                self.fill(start + free.trailing_zeros() as usize / 8, hash, pos);
+                self.fill(at * GROUP + free.trailing_zeros() as usize / 8, hash, pos);
                 return;
             }
-            stride += GROUP;
-            start = (start + stride) & mask;
+            stride += 1;
+            at = (at + stride) & (self.groups.len() - 1);
         }
     }
 
     #[inline]
     fn erase(&mut self, bucket: usize) {
-        let start = bucket & !(GROUP - 1);
         // A probe stops at the first group with an empty bucket, so none continues past this
         // group if it already has one, and the bucket can become empty rather than deleted.
-        self.ctrl[bucket] = if empties(self.group(start)) != 0 {
-            CTRL_EMPTY
-        } else {
-            CTRL_DELETED
-        };
+        let ends = empties(self.group(bucket / GROUP)) != 0;
+        *self.ctrl_mut(bucket) = if ends { CTRL_EMPTY } else { CTRL_DELETED };
     }
 }
 
@@ -691,6 +722,27 @@ impl<K, V> OrderedMap<K, V> {
         Some(unsafe { self.entries.get_unchecked(pos).live().unwrap_unchecked() })
     }
 
+    /// Whether entries are found by their hash, not by a look at each.
+    #[inline(always)]
+    pub fn is_indexed(&self) -> bool {
+        !self.index.is_empty()
+    }
+
+    /// [`OrderedMap::find_entry`] as far as a few steps tell, `None` when they do not. It has no loop
+    /// but the one over the entries of a map without an index, which need no hash: `hash` is asked for one
+    /// otherwise.
+    #[inline(always)]
+    pub fn find_near(&self, hash: impl FnOnce() -> Option<u64>, mut matches: impl FnMut(&K) -> bool) -> Option<Option<&Entry<K, V>>> {
+        if self.index.is_empty() {
+            return Some(self.entries.iter().filter_map(Slot::live).find(|e| matches(&e.key)));
+        }
+        let hash = hash()? & HASH_MASK;
+        // SAFETY: the index only holds positions below `entries.len()`.
+        let at = |pos| unsafe { self.entries.get_unchecked(pos) };
+        let found = self.index.find_near(hash, |pos| at(pos).live().is_some_and(|e| e.hash == hash && matches(&e.key)))?;
+        Some(found.and_then(|pos| at(pos).live()))
+    }
+
     /// The position after which `next(t, key)` resumes: the live or dead
     /// ([`OrderedMap::remove_keep_key`]) entry whose key `matches`, then the next live position
     /// after it. `Err(())` when there is no such key.
@@ -891,11 +943,7 @@ impl<K, V> OrderedMap<K, V> {
             match vacant {
                 Some(v)
                     if v.epoch == self.epoch
-                        && self
-                            .index
-                            .ctrl
-                            .get(v.bucket)
-                            .is_some_and(|&c| c & 0x80 != 0) =>
+                        && self.index.is_free(v.bucket) =>
                 {
                     self.index.fill(v.bucket, hash, idx as u32)
                 }
@@ -1387,11 +1435,11 @@ mod tests {
         }
         for pos in 0..n {
             let (bucket, found) = index.find(hash, |p| p == pos).unwrap();
-            assert_eq!((index.pos[bucket] as usize, found), (pos, pos));
+            assert_eq!((index.pos(bucket / GROUP, bucket % GROUP), found), (pos, pos));
         }
         let (bucket, _) = index.find(hash, |p| p == 3).unwrap();
         index.erase(bucket);
-        assert_eq!(index.ctrl[bucket], CTRL_DELETED);
+        assert_eq!(*index.ctrl_mut(bucket), CTRL_DELETED);
         assert!(index.find(hash, |p| p == 3).is_none());
         assert!(index.find(hash, |p| p == n - 1).is_some());
         assert!(index.find(1 << 55, |_| true).is_none());

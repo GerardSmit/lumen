@@ -146,17 +146,8 @@ impl Props {
 
     /// The slot of index `n` among the named properties.
     pub(super) fn far_slot(&self, n: u32) -> Option<usize> {
-        let mut text = [0u8; 10];
-        let (mut at, mut rest) = (text.len(), n);
-        loop {
-            at -= 1;
-            text[at] = b'0' + (rest % 10) as u8;
-            rest /= 10;
-            if rest == 0 {
-                break;
-            }
-        }
-        self.find(std::str::from_utf8(&text[at..]).ok()?)
+        let slot = self.shape_rc.as_ref()?.find_by(|| super::shapes::hash_index(n), |k| super::shapes::names_index(k, n));
+        slot.map(|s| s as usize)
     }
 
     /// Overwrite the value of index `n` where it is a named property that takes any.
@@ -350,6 +341,19 @@ impl Props {
     #[inline]
     pub(crate) fn packed_elements(&self) -> Option<&[PackedValue]> {
         self.elems.packed_ref()
+    }
+
+    /// Put what `values` gives in the place of the packed elements from the first on, for as long as there
+    /// are both; returns how many that were.
+    pub(crate) fn replace_packed(&mut self, values: &mut impl Iterator<Item = Value>) -> usize {
+        let Some(packed) = self.elems.packed_mut() else { return 0 };
+        let mut n = 0;
+        while let Some(p) = packed.get_value_mut(n).filter(|p| !p.is_hole()) {
+            let Some(v) = values.next() else { break };
+            *p = PackedValue::pack(v);
+            n += 1;
+        }
+        n
     }
 
     /// Set the elements `from..to` of an array to `v`, overwriting packed elements and appending

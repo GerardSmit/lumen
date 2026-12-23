@@ -157,7 +157,7 @@ impl Interp {
         let mut leaf = None;
         for (k, fr) in self.fn_frames.iter().enumerate() {
             #[cfg(feature = "compiler")]
-            if k + 1 != total && fr.fn_ptr != 0 && crate::bytecode::walk::is_walk(&fr.callee()) {
+            if k + 1 != total && fr.fn_ptr != 0 && crate::bytecode::walk::shown(&fr.callee()).is_some() {
                 continue;
             }
             let id = self.cpuprof_frame(&mut prof.table, fr).unwrap_or(prof.unknown());

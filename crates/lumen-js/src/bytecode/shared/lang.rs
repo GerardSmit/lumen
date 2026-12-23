@@ -23,6 +23,38 @@ pub struct JsLang(pub(crate) Interp);
 
 pub(crate) type JsThread = Thread<JsLang>;
 
+/// A text with the parts it was joined of, which it keeps. The first ones are next to it, so that few
+/// parts take one look at memory.
+pub(crate) struct KeptText {
+    parts: [crate::value::PackedValue; KeptText::NEAR],
+    more: Box<[crate::value::PackedValue]>,
+    text: crate::lstr::LStr,
+}
+
+#[cfg(feature = "jit")]
+impl KeptText {
+    fn new(parts: &[crate::value::PackedValue], text: crate::lstr::LStr) -> KeptText {
+        let kept = |p: &crate::value::PackedValue| crate::value::PackedValue::pack(p.unpack());
+        let near = std::array::from_fn(|k| parts.get(k).map_or_else(|| crate::value::PackedValue::pack(Value::Empty), kept));
+        KeptText { parts: near, more: parts.iter().skip(Self::NEAR).map(kept).collect(), text }
+    }
+
+    /// Whether it is joined of `parts`. No part is the empty value.
+    #[inline]
+    fn is_of(&self, parts: &[crate::value::PackedValue]) -> bool {
+        let same = |(x, y): (&crate::value::PackedValue, &crate::value::PackedValue)| x.bits() == y.bits();
+        let near = parts.len().min(Self::NEAR);
+        self.more.len() == parts.len() - near
+            && self.parts.iter().zip(parts).all(same)
+            && (near == Self::NEAR || self.parts[near].bits() == crate::value::PackedValue::pack(Value::Empty).bits())
+            && self.more.iter().zip(&parts[near..]).all(same)
+    }
+}
+
+impl KeptText {
+    const NEAR: usize = 4;
+}
+
 /// A call: its place in the function's code, and that code.
 type CallSite = Option<(usize, *const crate::bytecode::Chunk)>;
 
@@ -98,6 +130,23 @@ impl JsLang {
         self.0.try_ic_get(o, name, ic)
     }
 
+    /// [`JsLang::join_short`], which gives the same text again for parts that it often gets.
+    #[cfg(feature = "jit")]
+    pub(crate) fn joined_often(&mut self, parts: &[crate::value::PackedValue]) -> Option<crate::lstr::LStr> {
+        const KEPT: usize = 64;
+        let i = &mut self.0;
+        let word = parts.iter().fold(0u64, |h, p| (h.rotate_left(23) ^ p.bits()).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+        if let Some(kept) = i.joined_texts.get(word).filter(|kept| kept.is_of(parts)) {
+            return Some(kept.text.clone());
+        }
+        let text = self.join_short(parts.iter().map(crate::value::PackedValue::get))?;
+        let i = &mut self.0;
+        if text.len() <= KEPT && i.joined_again.again(word) {
+            i.joined_texts.put(word, KeptText::new(parts, text.clone()));
+        }
+        Some(text)
+    }
+
     /// The text of strings and numbers one after another when it is short.
     pub(crate) fn join_short<V: std::ops::Deref<Target = Value>>(&mut self, parts: impl Iterator<Item = V>) -> Option<crate::lstr::LStr> {
         const MOST: usize = 256;
@@ -134,9 +183,9 @@ impl JsLang {
     fn field_text<'a>(&self, key: &'a Value) -> &'a str {
         match key {
             Value::Num(n) => {
-                let f = self.0.vm_shared.frames.last().expect("a JS frame runs");
-                // SAFETY: the frame's chunk is alive while the frame runs, and its names never change.
-                unsafe { &(&*f.chunk).names[*n as usize] }
+                let chunk: *const crate::bytecode::Chunk = self.0.vm_shared.running().0;
+                // SAFETY: the chunk is alive while the function runs, and its names never change.
+                unsafe { &(&*chunk).names[*n as usize] }
             }
             Value::Str(s) => s.as_str(),
             _ => unreachable!("field keys are name indices or text"),
@@ -230,11 +279,11 @@ impl Lang for JsLang {
     // by content: the helper's.
     #[cfg(feature = "jit")]
     const JIT_EQ: Option<lumen_vm::bytecode::jit::EqSpec> = Some(lumen_vm::bytecode::jit::EqSpec {
-        identity: 1 << 3 | 1 << 4 | 1 << 8,
+        identity: 1 << 3 | 1 << 4 | 1 << super::emit::TAG_OBJ,
         unit: 1 << 0 | 1 << 2,
-        distinct: 0x1ff,
+        distinct: 0xf1f,
         sized: Some(lumen_vm::bytecode::jit::SizedEq {
-            tags: 1 << 6,
+            tags: 1 << super::emit::TAG_STR,
             len: crate::lstr::LSTR_LEN_OFFSET as i32,
             hash: Some((lumen_vm::string::HASH_OFFSET as i32, lumen_vm::string::HASH_MIN)),
             hash_of: Some(lumen_vm::string::raw_hash),
@@ -248,8 +297,8 @@ impl Lang for JsLang {
         num_tag: 4,
         nil_tag: 0,
         null_tag: Some(2),
-        // Undefined, Empty, Null, Bool, Num.
-        trivial: 0b1_1111,
+        // Undefined, Empty, Null, Bool, Num, and three tags that no value has.
+        trivial: 0xff,
         truth: &[
             Truth::False,
             Truth::False,
@@ -257,8 +306,11 @@ impl Lang for JsLang {
             Truth::Bool,
             Truth::NonzeroNotNan,
             Truth::Slow,
-            Truth::Len(crate::lstr::LSTR_LEN_OFFSET as i32),
+            Truth::Slow,
+            Truth::Slow,
+            Truth::Slow,
             Truth::True,
+            Truth::Len(crate::lstr::LSTR_LEN_OFFSET as i32),
             // The [[IsHTMLDDA]] objects are never `ic_plain`.
             Truth::Flag(
                 (crate::value::GC_VALUE_OFFSET + std::mem::offset_of!(crate::value::Object, ic_plain)) as i32,
@@ -267,9 +319,10 @@ impl Lang for JsLang {
         ],
         ieee: &[ArithOp::Add, ArithOp::Sub, ArithOp::Mul, ArithOp::Div],
         // Strings (`StrCore`) and objects (`Gc`) count in a saturating `u32` at the start of
-        // their allocation; symbols and BigInts are `Rc`s (released by helpers).
+        // their allocation. So do symbols and BigInts, as far as this can tell: they are `Rc`s,
+        // whose count of owners is a little-endian `usize` there that never needs its upper half.
         rc: Some(RcSpec {
-            tags: 1 << 6 | 1 << 8,
+            tags: 0xf00,
             offset: 0,
             wide: false,
             sticky: true,
@@ -277,7 +330,7 @@ impl Lang for JsLang {
         }),
         // A cell is an object whose `Callable` is `Cell`, holding one NaN-boxed word.
         cell: Some(lumen_vm::bytecode::jit::CellSpec {
-            tag: 8,
+            tag: super::emit::TAG_OBJ,
             offset: cell_offset,
             packed: Some(PackFns::direct::<crate::value::JsPack>()),
             kind: Some(cell_kind),
@@ -286,7 +339,7 @@ impl Lang for JsLang {
             relied: Some(super::emit::layout::borrow_offset),
         }),
         call: Some(CallSpec {
-            tag: 8,
+            tag: super::emit::TAG_OBJ,
             kind: None,
             closure: || 0,
         }),
@@ -400,7 +453,7 @@ impl Lang for JsLang {
                     x: b,
                     y: c,
                     negate: insn.opcode() == ext::LOOSE_NE,
-                    identity: BIT(3) | BIT(4) | BIT(7) | BIT(8),
+                    identity: BIT(3) | BIT(4) | BIT(9) | BIT(super::emit::TAG_OBJ),
                     alike: BIT(0) | BIT(2),
                     loose: Some(&super::HTML_DDA),
                 }
@@ -513,6 +566,27 @@ impl Lang for JsLang {
             _ => None,
         };
         joined.map(Value::Str)
+    }
+
+    #[cfg(feature = "jit")]
+    const JIT_ADD_QUICK: bool = true;
+
+    #[cfg(feature = "jit")]
+    #[inline]
+    fn add_quick(&mut self, p: &lumen_vm::bytecode::Proto<Self>, after: usize, a: &Value, b: &Value) -> Option<Value> {
+        use crate::value::PackedValue;
+        match (a, b) {
+            (Value::Str(_), Value::Str(_)) => {}
+            // (See [`Self::add_borrowed`].)
+            (Value::Str(_), Value::Num(_)) | (Value::Num(_), Value::Str(_)) if p.data.mark(after).is_none() => {}
+            _ => return None,
+        }
+        // SAFETY: the words are not released, so both stay the values' own.
+        let words = std::mem::ManuallyDrop::new([a, b].map(|v| PackedValue::pack(unsafe { std::ptr::read(v) })));
+        match self.joined_often(&*words) {
+            Some(text) => Some(Value::Str(text)),
+            None => Self::add_borrowed(p, after, a, b),
+        }
     }
 
     fn arith_slow(&mut self, th: &mut JsThread, op: ArithOp, a: Value, b: Value) -> Result<Value, Value> {
@@ -782,8 +856,7 @@ impl Lang for JsLang {
         let Value::Num(op) = name else { return self.get_global_fast(name, ic) };
         let chunk = cl.proto.data.chunk();
         let (_, c) = chunk.name_op(*op as usize);
-        let f = self.0.vm_shared.frames.last()?;
-        chunk.name_ic_hit(&self.0, &f.env, c)
+        chunk.name_ic_hit(&self.0, self.0.vm_shared.running().1, c)
     }
 
     fn get_global_slow_in(
@@ -925,6 +998,10 @@ impl Lang for JsLang {
             }
         }
         let outer = std::mem::take(&mut self.0.vm_shared.callbacks);
+        #[cfg(feature = "compiler")]
+        {
+            self.0.vm_shared.walked = None;
+        }
         // Consult the actual callee on each invocation, including at a JIT call site.
         // The native wrapper knows its argument layouts even for an aliased op.
         let result = if let Some(f) = leaf {
@@ -943,6 +1020,12 @@ impl Lang for JsLang {
         let turns = std::mem::replace(&mut self.0.vm_shared.callbacks, outer);
         if turns != 0 {
             th.native_looped(turns);
+            #[cfg(all(feature = "jit", feature = "compiler"))]
+            if let Some((walk, callback)) = self.0.vm_shared.walked.take() {
+                if let Some(c) = callback.as_obj().and_then(super::direct_closure) {
+                    th.note_stand_in(&walk, &c.proto);
+                }
+            }
         }
         match result {
             Ok(v) => {
@@ -1161,6 +1244,14 @@ impl Lang for JsLang {
 
     #[inline]
     #[cfg(feature = "jit")]
+    fn jit_unseen(&mut self, running: Option<(&lumen_vm::bytecode::Proto<Self>, u64)>) {
+        // SAFETY: `jit_scope` and `jit_bind` give the address of an environment that the function keeps.
+        let env = |scope: u64| std::mem::ManuallyDrop::new(unsafe { crate::interpreter::Env::from_raw(scope as usize as *const _) });
+        self.0.vm_shared.unseen = running.map(|(p, scope)| (std::ptr::from_ref(p.data.chunk()), env(scope)));
+    }
+
+    #[inline]
+    #[cfg(feature = "jit")]
     fn jit_scope(&self) -> u64 {
         self.0.vm_shared.frames.last().map_or(0, |f| std::rc::Rc::as_ptr(&f.env) as u64)
     }
@@ -1238,7 +1329,7 @@ impl Lang for JsLang {
         Some(super::emit::layout::length);
     #[cfg(feature = "jit")]
     const JIT_JOIN: Option<lumen_vm::bytecode::jit::JoinSpec> = Some(lumen_vm::bytecode::jit::JoinSpec {
-        tag: 6,
+        tag: super::emit::TAG_STR,
         of: || std::rc::Rc::new(super::emit::records::Joined),
         others: 1 | 1 << 2 | 1 << 3 | 1 << 4,
         // SAFETY: the shared JIT passes a prototype of this language.
@@ -1326,7 +1417,7 @@ impl Lang for JsLang {
         if flags & FN_STRICT != 0 {
             EntryReg::Receiver
         } else {
-            EntryReg::ReceiverTagged(8)
+            EntryReg::ReceiverTagged(super::emit::TAG_OBJ)
         }
     }
 
@@ -1349,6 +1440,8 @@ impl Lang for JsLang {
     #[cfg(feature = "jit")]
     const JIT_SEQUENCE: Option<lumen_vm::bytecode::jit::SequenceSpec<Self>> = Some(lumen_vm::bytecode::jit::SequenceSpec {
         len: super::emit::layout::length,
+        at: super::emit::layout::array_element,
+        len_native: super::emit::layout::length_here,
         start: crate::ir::runtime::loop_start,
         steps: super::emit::layout::plain_sequence,
         close: crate::ir::runtime::loop_close,
@@ -1386,7 +1479,7 @@ impl Lang for JsLang {
         put: Some(crate::builtins::collections::PUT),
         text: Some(crate::builtins::string_words::CHARACTER),
         words: PackFns::direct::<crate::value::JsPack>(),
-        tags: 1 << 8,
+        tags: 1 << super::emit::TAG_OBJ,
     });
 
     #[cfg(feature = "jit")]
@@ -1428,7 +1521,7 @@ impl Lang for JsLang {
     const JIT_FIELD: Option<IcFieldSpec<crate::bytecode::IcState>> = Some(IcFieldSpec {
         get: field_get,
         words: PackFns::direct::<crate::value::JsPack>(),
-        tags: 1 << 8,
+        tags: 1 << super::emit::TAG_OBJ,
         getter: Some(|fb, cells, obj, miss| super::emit::layout::getter_word(fb, obj, site_ways(cells), miss)),
         full: |cells| unsafe { crate::bytecode::PropCaches::full(&*cells) },
         several: |cells| site_ways(cells).filter(|c| c.get().depth != crate::bytecode::IC_EMPTY).count() > 1,
@@ -1441,6 +1534,7 @@ impl Lang for JsLang {
             key: length_key,
             get: super::emit::layout::length,
             get_native: Some(super::emit::layout::length_native),
+            get_view: Some(super::emit::layout::length_view),
         }),
         set: Some(lumen_vm::bytecode::jit::FieldSet {
             plain_ref: field_plain_ref,
@@ -1885,7 +1979,7 @@ unsafe extern "C" fn leaf_elem_at(lang: *mut u8, obj: *const u8, n: f64, code: u
 /// `ElemLeaf::fill` of [`Lang::JIT_LEAF_ELEM`], for typed arrays.
 #[cfg(feature = "jit")]
 unsafe extern "C" fn leaf_fill(lang: *mut u8, word: u64) {
-    let v = std::mem::ManuallyDrop::new(crate::value::value_from_words(8, word));
+    let v = std::mem::ManuallyDrop::new(crate::value::value_from_words(super::emit::TAG_OBJ.into(), word));
     if let Value::Obj(o) = &*v {
         crate::builtins::typedarray::win_fill(&mut (*(lang as *mut JsLang)).0, o);
     }
@@ -1913,13 +2007,16 @@ pub(crate) unsafe extern "C" fn leaf_elem(lang: *mut u8, obj: *const u8, n: f64,
 /// `ElemLeaf::plain` of [`Lang::JIT_LEAF_ELEM`]: element `n` of the ordinary object or array at
 /// `obj`.
 #[cfg(feature = "jit")]
-unsafe extern "C" fn leaf_plain(_: *mut u8, obj: *const u8, n: f64) -> u64 {
+unsafe extern "C" fn leaf_plain(lang: *mut u8, obj: *const u8, n: f64) -> u64 {
     use lumen_vm::value::PackSpec;
     use std::io::Write;
     let hole = <crate::value::JsPack as PackSpec>::HOLE;
     let Value::Obj(o) = &*(obj as *const Value) else { return hole };
     if let Some(k) = crate::eval::array_index(n) {
         return leaf_data(o, |props| props.find_index(k));
+    }
+    if crate::builtins::quick::lacks_number(&(*(lang as *mut JsLang)).0, o) {
+        return crate::value::PackedValue::pack(Value::Undefined).bits();
     }
     if !(-1e9..0.0).contains(&n) || n.fract() != 0.0 {
         return hole;

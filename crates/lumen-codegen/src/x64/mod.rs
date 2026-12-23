@@ -15,6 +15,7 @@ pub mod regs;
 use crate::cfg::Cfg;
 use crate::ir::{Function, Signature, Type};
 use crate::legalize::{legalize, split_critical_edges, Legal};
+use crate::jitmem::{ExecMemory, Place};
 use asm::{Asm, RM};
 use lower::ArgLoc;
 pub use regs::Abi;
@@ -71,6 +72,8 @@ pub struct Config {
     pub abi: Abi,
     pub features: Features,
     pub traps: Option<TrapConfig>,
+    /// Call external functions by [`Compiled::calls`]. Only [`load_at`] links such code.
+    pub short_calls: bool,
 }
 
 impl Config {
@@ -79,6 +82,7 @@ impl Config {
             abi: regs::host_abi(),
             features: Features::host(),
             traps,
+            short_calls: false,
         }
     }
 }
@@ -90,11 +94,18 @@ pub struct Reloc {
     pub func_id: u32,
 }
 
+#[derive(Default)]
 pub struct Compiled {
     pub unwind: Vec<u8>,
     pub windows_unwind: Vec<u8>,
     pub code: Vec<u8>,
+    /// Where the part of the code that rarely runs starts. The parts may be placed apart: the
+    /// displacements between them are `across`, with whether they are to the second.
+    pub rare: usize,
+    pub across: Vec<(usize, bool)>,
     pub relocs: Vec<Reloc>,
+    /// Where calls have the 32-bit displacement of an external function.
+    pub calls: Vec<Reloc>,
     /// AArch64 direct-call instructions, paired with their function ids.
     /// Empty for x86-64. Used when converting host output to GOT-based AOT code.
     pub direct_calls: Vec<Reloc>,
@@ -107,8 +118,8 @@ pub struct Compiled {
 impl Compiled {
     /// Patch every relocation with the address `resolve` gives its function.
     pub fn link(&mut self, resolve: impl Fn(u32) -> Option<u64>) -> Result<(), String> {
-        if !self.symbol_loads.is_empty() {
-            return Err("symbol addresses require native AOT linking".into());
+        if !self.symbol_loads.is_empty() || !self.calls.is_empty() {
+            return Err("symbol addresses and short calls require native linking".into());
         }
         for r in &self.relocs {
             let addr =
@@ -126,14 +137,16 @@ pub fn load(
     compiled: &[Compiled],
     resolve: impl Fn(u32, &[u64]) -> Option<u64>,
 ) -> Result<(crate::jitmem::ExecMemory, Vec<u64>), String> {
-    load_aligned(compiled, 16, resolve)
+    load_at(compiled, 16, Place::Own, resolve)
 }
 
-pub fn load_aligned(
+/// [`load`] with entries at multiples of `alignment`, at `place`.
+pub fn load_at(
     compiled: &[Compiled],
     alignment: usize,
+    place: Place,
     resolve: impl Fn(u32, &[u64]) -> Option<u64>,
-) -> Result<(crate::jitmem::ExecMemory, Vec<u64>), String> {
+) -> Result<(ExecMemory, Vec<u64>), String> {
     if !matches!(alignment, 16 | 64) {
         return Err("x64: entry alignment must be 16 or 64".into());
     }
@@ -143,29 +156,108 @@ pub fn load_aligned(
     {
         return Err("symbol addresses require native AOT linking".into());
     }
-    let mut offs = Vec::with_capacity(compiled.len());
-    let mut len = 0;
-    for c in compiled {
-        len = (len + alignment - 1) & !(alignment - 1);
-        offs.push(len);
-        len += c.code.len();
-    }
-    let mut result = Ok(Vec::new());
-    let mem = crate::jitmem::ExecMemory::with_len(len, |buf, base| {
-        buf.fill(0xcc);
-        let addrs: Vec<u64> = offs.iter().map(|&o| base + o as u64).collect();
-        for (c, &o) in compiled.iter().zip(&offs) {
-            buf[o..o + c.code.len()].copy_from_slice(&c.code);
-            for r in &c.relocs {
-                let Some(a) = resolve(r.func_id, &addrs) else {
-                    result = Err(format!("x64: unresolved fn {}", r.func_id));
-                    return;
-                };
-                buf[o + r.offset..o + r.offset + 8].copy_from_slice(&a.to_le_bytes());
+    if place == Place::Thread {
+        if let Some(within) = crate::jitmem::thread_addresses() {
+            match put(compiled, alignment, Some(within), &resolve) {
+                Err(e) if e == crate::jitmem::EXEC_EXHAUSTED => {}
+                done => return done,
             }
         }
-        result = Ok(addrs);
-    })?;
+    }
+    put(compiled, alignment, None, &resolve)
+}
+
+/// A jump to a function no displacement reaches: `jmp [rip]` and the address.
+const FAR_LEN: usize = 16;
+
+/// Place code `within` the addresses of this thread, its two parts apart, or else on pages of its own.
+fn put(
+    compiled: &[Compiled],
+    alignment: usize,
+    within: Option<std::ops::Range<u64>>,
+    resolve: &dyn Fn(u32, &[u64]) -> Option<u64>,
+) -> Result<(ExecMemory, Vec<u64>), String> {
+    let unresolved = |id: u32| format!("x64: unresolved fn {id}");
+    let mut lens = [0usize; 2];
+    // By function, where its parts are in those of the memory.
+    let mut offs = Vec::with_capacity(compiled.len());
+    for c in compiled {
+        let at = lens.map(|len| len.next_multiple_of(alignment));
+        lens = [at[0] + c.rare, at[1] + c.code.len() - c.rare];
+        offs.push(at);
+    }
+    let nowhere = vec![0; compiled.len()];
+    let mut far: Vec<u32> = Vec::new();
+    for r in compiled.iter().flat_map(|c| &c.calls) {
+        let to = resolve(r.func_id, &nowhere).ok_or_else(|| unresolved(r.func_id))?;
+        let near = |from: u64| i32::try_from(to.wrapping_sub(from) as i64).is_ok();
+        if !within.as_ref().is_some_and(|w| near(w.start) && near(w.end)) && !far.contains(&r.func_id) {
+            far.push(r.func_id);
+        }
+    }
+    let jumps = lens[1].next_multiple_of(FAR_LEN);
+    if !far.is_empty() {
+        lens[1] = jumps + far.len() * FAR_LEN;
+    }
+    let mut result: Result<Vec<u64>, String> = Ok(Vec::new());
+    let mut fill = |mut bufs: [&mut [u8]; 2], bases: [u64; 2]| {
+        for buf in &mut bufs {
+            buf.fill(0xcc);
+        }
+        let addrs: Vec<u64> = offs.iter().map(|o| bases[0] + o[0] as u64).collect();
+        let mut link = || -> Result<(), String> {
+            for (k, &id) in far.iter().enumerate() {
+                let to = resolve(id, &addrs).ok_or_else(|| unresolved(id))?;
+                let jump = &mut bufs[1][jumps + k * FAR_LEN..][..14];
+                jump[..6].copy_from_slice(&[0xff, 0x25, 0, 0, 0, 0]);
+                jump[6..].copy_from_slice(&to.to_le_bytes());
+            }
+            for (c, o) in compiled.iter().zip(&offs) {
+                let (often, rarely) = c.code.split_at(c.rare);
+                bufs[0][o[0]..][..often.len()].copy_from_slice(often);
+                bufs[1][o[1]..][..rarely.len()].copy_from_slice(rarely);
+                let at = |offset: usize| {
+                    let part = (offset >= c.rare) as usize;
+                    (part, o[part] + offset - part * c.rare)
+                };
+                let apart = (bases[1] + o[1] as u64).wrapping_sub(bases[0] + (o[0] + c.rare) as u64) as i64;
+                for &(offset, forth) in &c.across {
+                    let (part, k) = at(offset);
+                    let field = &mut bufs[part][k..][..4];
+                    let was = i32::from_le_bytes(field.try_into().expect("four bytes")) as i64;
+                    let now = i32::try_from(if forth { was + apart } else { was - apart });
+                    field.copy_from_slice(&now.map_err(|_| "x64: displacement out of range")?.to_le_bytes());
+                }
+                for r in &c.relocs {
+                    let to = resolve(r.func_id, &addrs).ok_or_else(|| unresolved(r.func_id))?;
+                    let (part, k) = at(r.offset);
+                    bufs[part][k..][..8].copy_from_slice(&to.to_le_bytes());
+                }
+                for r in &c.calls {
+                    let to = match far.iter().position(|&id| id == r.func_id) {
+                        Some(k) => bases[1] + (jumps + k * FAR_LEN) as u64,
+                        None => resolve(r.func_id, &addrs).ok_or_else(|| unresolved(r.func_id))?,
+                    };
+                    let (part, k) = at(r.offset);
+                    let from = bases[part] + k as u64 + 4;
+                    let d = i32::try_from(to.wrapping_sub(from) as i64).map_err(|_| "x64: call out of range")?;
+                    bufs[part][k..][..4].copy_from_slice(&d.to_le_bytes());
+                }
+            }
+            Ok(())
+        };
+        result = link().map(|()| addrs);
+    };
+    let mem = match within {
+        Some(_) => ExecMemory::in_thread(lens, fill),
+        None => {
+            let second = lens[0].next_multiple_of(alignment);
+            ExecMemory::with_len(second + lens[1], |buf, base| {
+                let (first, rest) = buf.split_at_mut(second);
+                fill([first, rest], [base, base + second as u64])
+            })
+        }
+    }?;
     Ok((mem, result?))
 }
 
@@ -208,7 +300,7 @@ pub fn compile_owned_aligned(
     // The IR is no longer needed: free it before the allocator's tables are built.
     let ctx_first = f.sig.params.first() == Some(&Type::I64);
     let vectors = f.values.iter().any(|v| v.ty == Type::V128);
-    let mut registers = cfg.abi.reg_info();
+    let mut registers = if f.sig.own { cfg.abi.own() } else { cfg.abi }.reg_info();
     registers.split = !f.quick;
     drop(graph);
     f.give_back();
@@ -224,28 +316,18 @@ pub fn compile_owned_aligned(
     }
     let frame = emit::Frame::with_vectors(&alloc, lowered.outgoing, needs_ctx, vectors);
     let traps = cfg.traps.as_ref();
-    let (_, mut fits, _, _, _, _) =
-        emit::Emitter::new(&lowered.vcode, &alloc, &cfg.abi, &frame, traps, Vec::new())
+    let emitter = |fits| {
+        emit::Emitter::new(&lowered.vcode, &alloc, &cfg.abi, &frame, traps, fits)
             .with_alignment(alignment)
-            .emit()?;
+            .with_short_calls(cfg.short_calls)
+    };
+    let (_, mut fits) = emitter(Vec::new()).emit()?;
     // Padding can grow when branches shrink. Keep long branches in aligned mode
     // so both layout passes use identical instruction lengths.
     if alignment > 1 {
         fits.fill(false);
     }
-    let (code, _, relocs, symbol_loads, unwind, windows_unwind) =
-        emit::Emitter::new(&lowered.vcode, &alloc, &cfg.abi, &frame, traps, fits)
-            .with_alignment(alignment)
-            .emit()?;
-    Ok(Compiled {
-        unwind,
-        windows_unwind,
-        code,
-        relocs,
-        direct_calls: Vec::new(),
-        symbol_loads,
-        stack: frame.bytes(),
-    })
+    Ok(emitter(fits).emit()?.0)
 }
 
 /// The callee-saved registers of either ABI, which the trampoline saves unconditionally.

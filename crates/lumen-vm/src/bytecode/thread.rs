@@ -89,6 +89,8 @@ pub(super) const RAW_WORDS: usize = 8;
 /// `Default` (cleared when a frame returns or unwinds, so refcounted objects die on time).
 pub struct Thread<L: Lang> {
     pub(super) stack: Stack<L::Value>,
+    /// Past the last slot of `stack`.
+    pub(super) stack_end: *const L::Value,
     /// End of the values of a multi-result op (`B == 0` / `C == 0`), and the push point of a
     /// native's results. Always `<= stack.len()`.
     pub(super) top: usize,
@@ -148,6 +150,7 @@ impl<L: Lang> Thread<L> {
 
     fn from_buffers(stack: Vec<L::Value>, out: Vec<L::Value>) -> Self {
         Thread {
+            stack_end: stack.as_ptr_range().end,
             stack: Stack::from_vec(stack),
             top: 0,
             floor: 0,
@@ -272,6 +275,7 @@ impl<L: Lang> Thread<L> {
     fn grow(&mut self, len: usize) {
         let n = len.max(self.stack.len() * 2).max(64);
         self.stack.resize_with(n, Default::default);
+        self.stack_end = self.stack.as_ptr_range().end;
     }
 
     /// Reset the slots above the top to the default value. Called from a native, they are dead
@@ -299,6 +303,17 @@ impl<L: Lang> Thread<L> {
     pub fn note_native(&self, lang: &L, f: &L::Value) {
         if let Some(frame) = self.frames.last().filter(|_| L::CALL_FEEDBACK) {
             frame.proto().jit.note_use::<L>((frame.pc as usize).saturating_sub(1), lang, f, None);
+        }
+    }
+
+    /// The native that the innermost frame is past calling, one of [`Lang::each_call`], had `f` do its
+    /// work for a callback of `of`. `f` does the same for any call of it that has a receiver of the
+    /// kind [`Lang::JIT_EACH`] takes: it gets the native's arguments and then the receiver, and shows as
+    /// the native where a program can see it. It stays for as long as something refers to it.
+    #[cfg(feature = "jit")]
+    pub fn note_stand_in(&self, f: &L::Value, of: &std::rc::Rc<Proto<L>>) {
+        if let Some(frame) = self.frames.last().filter(|_| L::CALL_FEEDBACK) {
+            frame.proto().jit.note_stand_in::<L>((frame.pc as usize).saturating_sub(1), f, of);
         }
     }
 

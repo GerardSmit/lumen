@@ -2,7 +2,7 @@
 //! recurrence. No reassociation or approximate floating-point math.
 use super::{edge_arg, Cfg, Constants, Edges, Loop};
 use crate::ir::*;
-use crate::cfg::rare_in_loop;
+use crate::cfg::{rare_in_loop, slow_paths};
 use crate::settle::way_past;
 use crate::unroll::peel_one;
 use crate::version::Fast;
@@ -219,6 +219,171 @@ pub fn narrow_float_counters(f: &mut Function, cfg: &Cfg) -> bool {
         f.resolve_aliases();
     }
     changed
+}
+
+/// Whether an iteration of `lp` that takes no slow way reads `v`, other than to pass it on over the edge
+/// `back` and in what `except` tells.
+fn read_often(f: &Function, cfg: &Cfg, lp: &Loop, slow: &[bool], v: Value, back: (Block, usize), except: impl Fn(Inst) -> bool) -> bool {
+    lp.blocks.iter().filter(|b| !slow[b.index()]).any(|&b| {
+        f.blocks[b.index()].insts.iter().any(|&i| {
+            let data = f.inst(i);
+            if data.is_terminator() {
+                let mut read = false;
+                if !matches!(data, InstData::Brif { .. } | InstData::Jump { .. }) {
+                    data.for_each_arg(|a| read |= f.resolve(a) == v);
+                } else {
+                    read = data.successors().iter().enumerate().any(|(slot, c)| {
+                        (b, slot) != back
+                            && contains(cfg, lp, c.block)
+                            && !slow[c.block.index()]
+                            && c.args.iter().any(|&a| f.resolve(a) == v)
+                    });
+                }
+                return read;
+            }
+            let mut read = false;
+            data.for_each_arg(|a| read |= f.resolve(a) == v);
+            read && !except(i)
+        })
+    })
+}
+
+/// Outside the fast copies: count in an I64 what no iteration goes on without finding to be an integer,
+/// and a small one.
+///
+/// The F64 a loop starts with may be any. When it is no integer the first iteration is the last one, so
+/// that the tests, which do not change then, are made before the loop; what else reads the counter there
+/// gets the F64 itself.
+pub(crate) fn follow_small_counters(f: &mut Function, cfg: &Cfg) -> bool {
+    let mut constants = Constants::default();
+    let mut changed = false;
+    let slow = slow_paths(f, cfg);
+    for lp in cfg.natural_loops() {
+        let h = lp.header;
+        let Some(edges) = Edges::new(f, cfg, h) else { continue };
+        let (ph, latch) = (edges.enter.0, edges.back.0);
+        let mut at = 0;
+        while at < f.blocks[h.index()].params.len() {
+            let k = at;
+            at += 1;
+            let iv = f.blocks[h.index()].params[k];
+            if f.value_type(iv) != Type::F64 {
+                continue;
+            }
+            let next = edge_arg(f, edges.back, k);
+            let Some((step, delta)) = increment(f, iv, next) else { continue };
+            let u = uses(f, cfg, lp, latch, iv);
+            if !u.whole || !u.small || u.ints.is_empty() {
+                continue;
+            }
+            let initial = edge_arg(f, edges.enter, k);
+            let known = literal(f, initial).filter(|_| const_of(f, initial) != Some((-0.0f64).to_bits()));
+            let limit = u.limit.map(|l| l.1);
+            let read = known.is_none()
+                && (read_often(f, cfg, lp, &slow, iv, edges.back, |i| {
+                    i == step || Some(i) == limit || matches!(f.inst(i), InstData::Convert { op: ConvOp::ToSintAny, .. }) || u.checks.iter().any(|c| c.0 == i)
+                }) || read_often(f, cfg, lp, &slow, next, edges.back, |_| false));
+
+            let mut before: Vec<Inst> = Vec::new();
+            let mut make = |f: &mut Function, data: InstData| {
+                let i = f.make_inst(data);
+                before.push(i);
+                f.results(i)[0]
+            };
+            let (start, whole) = match known {
+                Some(n) => (constants.get(f, Type::I64, i64::from(n) as u64), None),
+                None => {
+                    let n = make(f, InstData::Convert { op: ConvOp::ToSintAny, to: Type::I64, arg: initial });
+                    let back = make(f, InstData::Convert { op: ConvOp::FromSint, to: Type::F64, arg: n });
+                    (n, Some(make(f, InstData::FloatCmp { cc: FloatCC::Eq, args: [back, initial] })))
+                }
+            };
+            let below = u.limit.filter(|_| !read).map(|(limit, test)| {
+                let mut end = small_end(f, &mut constants, limit, &mut make);
+                if let Some(whole) = whole {
+                    let first = make(f, InstData::FloatCmp { cc: FloatCC::Lt, args: [initial, limit] });
+                    let [yes, no] = [i64::MAX, i64::MIN].map(|n| constants.get(f, Type::I64, n as u64));
+                    let once = make(f, InstData::Select { cond: first, if_true: yes, if_false: no });
+                    end = make(f, InstData::Select { cond: whole, if_true: end, if_false: once });
+                }
+                (test, end)
+            });
+            let body = &mut f.blocks[ph.index()].insts;
+            let end = body.len() - 1;
+            body.splice(end..end, before);
+
+            let counter = f.append_block_param(h, Type::I64);
+            let stride = constants.get(f, Type::I64, i64::from(delta) as u64);
+            let update = f.make_inst(InstData::Binary { op: BinaryOp::Iadd, args: [counter, stride] });
+            let body = &mut f.blocks[latch.index()].insts;
+            body.insert(body.len() - 1, update);
+            let next = f.results(update)[0];
+            for ((from, slot), arg) in [(edges.enter, start), (edges.back, next)] {
+                let t = f.terminator(from).expect("an edge comes from a branch");
+                f.insts[t.index()].successor_mut(slot).args.push(arg);
+            }
+            for (i, holds) in u.checks {
+                match whole {
+                    None => f.insts[i.index()] = InstData::Iconst { ty: Type::I32, imm: i64::from(holds) },
+                    Some(whole) => {
+                        let zero = constants.get(f, Type::I32, 0);
+                        let cc = if holds { IntCC::Ne } else { IntCC::Eq };
+                        f.insts[i.index()] = InstData::IntCmp { cc, args: [whole, zero] };
+                    }
+                }
+            }
+            for v in u.ints {
+                f.replace_uses(v, counter);
+            }
+            changed = true;
+            if read {
+                f.resolve_aliases();
+                continue;
+            }
+            if let Some((test, end)) = below {
+                f.insts[test.index()] = InstData::IntCmp { cc: IntCC::Slt, args: [counter, end] };
+            }
+            let mut made = vec![f.make_inst(InstData::Convert { op: ConvOp::FromSint, to: Type::F64, arg: counter })];
+            let mut number = f.results(made[0])[0];
+            if whole.is_some() {
+                let first = f.make_inst(InstData::IntCmp { cc: IntCC::Eq, args: [counter, start] });
+                let pick = f.make_inst(InstData::Select { cond: f.results(first)[0], if_true: initial, if_false: number });
+                made.extend([first, pick]);
+                number = f.results(pick)[0];
+            }
+            f.blocks[h.index()].insts.splice(0..0, made);
+            f.replace_uses(iv, number);
+            f.resolve_aliases();
+            let incoming: Vec<(Inst, u32)> = [edges.enter, edges.back]
+                .iter()
+                .map(|&(from, slot)| (f.terminator(from).expect("an edge comes from a branch"), slot as u32))
+                .collect();
+            let mut drop = vec![false; f.blocks[h.index()].params.len()];
+            drop[k] = true;
+            remove_params(f, h, &drop, &incoming);
+            at = k;
+        }
+    }
+    constants.insert(f);
+    changed
+}
+
+/// The I64 that just the integers below the F64 `limit` are below, with what `make` adds. No integer but
+/// those that a loop starts with is far from zero.
+fn small_end(f: &mut Function, constants: &mut Constants, limit: Value, make: &mut impl FnMut(&mut Function, InstData) -> Value) -> Value {
+    if let Some(ExactI32::Imm(_) | ExactI32::Value(_)) = exact_i32_operand(f, limit) {
+        return whole_end(f, constants, limit, make);
+    }
+    const TOP: f64 = 9223372036854775808.0;
+    let (top, bottom) = (constants.get(f, Type::F64, TOP.to_bits()), constants.get(f, Type::F64, (-TOP).to_bits()));
+    let up = make(f, InstData::Unary { op: UnaryOp::Ceil, arg: limit });
+    let end = make(f, InstData::Convert { op: ConvOp::ToSintAny, to: Type::I64, arg: up });
+    let [most, least] = [i64::MAX, i64::MIN].map(|n| constants.get(f, Type::I64, n as u64));
+    let under = make(f, InstData::FloatCmp { cc: FloatCC::Lt, args: [limit, top] });
+    let end = make(f, InstData::Select { cond: under, if_true: end, if_false: most });
+    // Not of what is no number either.
+    let over = make(f, InstData::FloatCmp { cc: FloatCC::Gt, args: [limit, bottom] });
+    make(f, InstData::Select { cond: over, if_true: end, if_false: least })
 }
 
 /// The F64 that `v` is the conversion to I64 of.

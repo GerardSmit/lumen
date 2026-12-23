@@ -227,12 +227,19 @@ pub enum EachOp {
     /// Its second argument goes to the first call, before the element, and what a call returns to the
     /// next one. Returns the last result.
     Fold,
+    /// Returns nil at the end.
+    Visit,
 }
 
 impl EachOp {
     /// Whether it returns a new list.
     pub fn lists(self) -> bool {
         matches!(self, EachOp::Filter | EachOp::Map)
+    }
+
+    /// The arguments it takes.
+    pub fn args(self) -> usize {
+        1 + usize::from(self == EachOp::Fold)
     }
 }
 

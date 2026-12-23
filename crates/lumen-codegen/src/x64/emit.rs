@@ -95,6 +95,9 @@ impl Frame {
     }
 }
 
+/// A jump to one of up to so many targets compares instead of reading a table.
+const FEW: usize = 4;
+
 pub struct Emitter<'a> {
     code: &'a VCode<MInst>,
     alloc: &'a Allocation,
@@ -112,6 +115,9 @@ pub struct Emitter<'a> {
     consts: Vec<(u64, u64, Label)>,
     tables: Vec<(Label, Vec<Label>)>,
     pub relocs: Vec<Reloc>,
+    /// Emit calls of external functions as displacements, in `calls`.
+    short_calls: bool,
+    calls: Vec<Reloc>,
     pub symbol_loads: Vec<Reloc>,
     operands: Vec<Operand>,
     /// Scratch registers assigned to spilled operands of the current instruction.
@@ -210,6 +216,8 @@ impl<'a> Emitter<'a> {
             consts: Vec::new(),
             tables: Vec::new(),
             relocs: Vec::new(),
+            short_calls: false,
+            calls: Vec::new(),
             symbol_loads: Vec::new(),
             operands: Vec::new(),
             map: Vec::new(),
@@ -229,6 +237,11 @@ impl<'a> Emitter<'a> {
 
     pub fn with_alignment(mut self, alignment: usize) -> Self {
         self.alignment = alignment;
+        self
+    }
+
+    pub fn with_short_calls(mut self, short: bool) -> Self {
+        self.short_calls = short;
         self
     }
 
@@ -498,6 +511,29 @@ impl<'a> Emitter<'a> {
         l
     }
 
+    /// Jump to the one of `targets` that `index` says, or to `default`, by comparing: one compare
+    /// tells two apart.
+    fn few_ways(&mut self, index: u8, targets: &[usize], default: usize) -> Result<(), String> {
+        let mut k = 0;
+        while k < targets.len() {
+            let pair = k + 1 < targets.len();
+            self.a.alu_imm(false, 7, RM::Reg(index), (k + usize::from(pair)) as i32);
+            if pair {
+                let (low, _) = self.way(targets[k]);
+                self.a.jcc(CC::B.code(), low);
+                k += 1;
+            }
+            let (l, _) = self.way(targets[k]);
+            self.a.jcc(CC::E.code(), l);
+            k += 1;
+        }
+        let (l, to) = self.way(default);
+        if to != Some(self.next) {
+            self.a.jmp(l);
+        }
+        Ok(())
+    }
+
     /// Jump to `l` when `cc` holds.
     fn jcc_to(&mut self, cc: CC, l: Label) {
         match cc {
@@ -517,9 +553,8 @@ impl<'a> Emitter<'a> {
 
     // ----- function -----
 
-    pub fn emit(
-        mut self,
-    ) -> Result<(Vec<u8>, Vec<bool>, Vec<Reloc>, Vec<Reloc>, Vec<u8>, Vec<u8>), String> {
+    /// The code, and which of its jumps can be short.
+    pub fn emit(mut self) -> Result<(super::Compiled, Vec<bool>), String> {
         self.prologue();
         let nb = self.code.blocks.len();
         // Forwarding blocks emit nothing: every branch to one goes to its destination, and a
@@ -534,13 +569,22 @@ impl<'a> Emitter<'a> {
             }
         }
         let mut last = None;
+        // Behind it only what rarely runs.
+        let cut = self.code.blocks.iter().rposition(|b| !b.cold).map_or(nb, |b| b + 1);
         for bi in 0..nb {
+            if bi == cut {
+                self.edge_moves(false);
+                self.pool();
+                self.a.align(self.alignment.max(16), 0xcc);
+                self.a.cut = Some(self.a.pos());
+                last = None;
+            }
             let l = self.blocks[bi];
             if skip[bi] {
                 self.a.bind(l);
                 continue;
             }
-            self.next = (bi + 1..nb).find(|&b| !skip[b]).unwrap_or(nb);
+            self.next = (bi + 1..nb).find(|&b| !skip[b]).filter(|&b| bi >= cut || b < cut).unwrap_or(nb);
             if self.alignment > 1
                 && self.code.blocks.iter().enumerate().any(|(from, block)| {
                     from >= bi
@@ -581,12 +625,7 @@ impl<'a> Emitter<'a> {
                 self.edit(alloc.edits.after(i));
             }
         }
-        for (moves, to, l) in std::mem::take(&mut self.stubs) {
-            self.a.bind(l);
-            self.parallel(moves);
-            let to = self.blocks[to];
-            self.a.jmp(to);
-        }
+        self.edge_moves(true);
         for (there, back, to, bits) in std::mem::take(&mut self.nans) {
             self.a.bind(there);
             match to {
@@ -613,6 +652,43 @@ impl<'a> Emitter<'a> {
             self.a.mov_imm(asm::RAX, code as u64 + 1, true);
             self.a.ret();
         }
+        self.pool();
+        let fits = self.a.finish()?;
+        let windows = if self.abi.win64 {
+            self.cfi.windows(self.prologue_len)?
+        } else {
+            Vec::new()
+        };
+        let compiled = super::Compiled {
+            unwind: self.cfi.bytes,
+            windows_unwind: windows,
+            rare: self.a.cut.unwrap_or(self.a.buf.len()),
+            across: self.a.across,
+            code: self.a.buf,
+            relocs: self.relocs,
+            calls: self.calls,
+            direct_calls: Vec::new(),
+            symbol_loads: self.symbol_loads,
+            stack: self.frame.bytes(),
+        };
+        Ok((compiled, fits))
+    }
+
+    /// The moves on the ways to blocks, but for those to blocks that rarely run unless `all`.
+    fn edge_moves(&mut self, all: bool) {
+        let (now, later) = std::mem::take(&mut self.stubs).into_iter().partition(|s| all || !self.code.blocks[s.1].cold);
+        self.stubs = later;
+        let now: Vec<(Vec<Move>, usize, Label)> = now;
+        for (moves, to, l) in now {
+            self.a.bind(l);
+            self.parallel(moves);
+            let to = self.blocks[to];
+            self.a.jmp(to);
+        }
+    }
+
+    /// The tables and constants the code so far reads.
+    fn pool(&mut self) {
         for (table, targets) in std::mem::take(&mut self.tables) {
             self.a.align(4, 0xcc);
             self.a.bind(table);
@@ -628,20 +704,6 @@ impl<'a> Emitter<'a> {
                 self.a.u64(hi);
             }
         }
-        let fits = self.a.finish()?;
-        let windows = if self.abi.win64 {
-            self.cfi.windows(self.prologue_len)?
-        } else {
-            Vec::new()
-        };
-        Ok((
-            self.a.buf,
-            fits,
-            self.relocs,
-            self.symbol_loads,
-            self.cfi.bytes,
-            windows,
-        ))
     }
 
     fn prologue(&mut self) {
@@ -1402,6 +1464,14 @@ impl<'a> Emitter<'a> {
                     .collect();
                 self.parallel(moves);
                 match target {
+                    CallTarget::Func(id) if self.short_calls => {
+                        self.a.byte(0xe8);
+                        self.calls.push(Reloc {
+                            offset: self.a.pos(),
+                            func_id: *id,
+                        });
+                        self.a.u32(0);
+                    }
                     CallTarget::Func(id) => {
                         // mov r11, imm64 (patched); call r11
                         self.a.bytes(&[0x49, 0xbb]);
@@ -1481,6 +1551,9 @@ impl<'a> Emitter<'a> {
                 default,
             } => {
                 let i = self.r(*index);
+                if targets.len() <= FEW {
+                    return self.few_ways(i, targets, *default);
+                }
                 self.a.alu_imm(false, 7, RM::Reg(i), targets.len() as i32);
                 let (dl, _) = self.way(*default);
                 self.a.jcc(CC::AE.code(), dl);

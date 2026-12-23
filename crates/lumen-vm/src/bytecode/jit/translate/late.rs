@@ -4,26 +4,49 @@
 //! it ([`helpers::tell`]). Most calls return before anything did.
 
 use lumen_codegen::ir::{BinaryOp, IntCC, MemFlags, MemKind, Signature, Type};
-use lumen_codegen::{AliasClass, Block, Value as V};
+use lumen_codegen::{AliasClass, Block, FunctionBuilder, Value as V};
 
-use super::{Tr, CLOSURE_CLASS, PAYLOAD, PTR, PTR_MEM, SITE_WORDS, VS};
-use crate::bytecode::jit::{helpers, off, Bound, EntryReg};
-use crate::bytecode::Lang;
+use super::inline::Iv;
+use super::{Tr, CLOSURE_PROTO, PAYLOAD, PTR, PTR_MEM, VS};
+use crate::bytecode::jit::analyze::{RegSet, Window};
+use crate::bytecode::jit::frozen::{Frozen, StandIn};
+use crate::bytecode::jit::{helpers, off, Bound, EntryReg, NativeSite, NativeUse};
+use crate::bytecode::{EachOp, Lang, Proto};
 
-/// What a frame's native record says of it never changes while it runs.
-fn own() -> MemFlags {
-    MemFlags::new(AliasClass::FRAME).readonly().notrap()
+/// The registers of `p` that every call hands over with nothing to release in them.
+pub(super) fn window<L: Lang>(p: &Proto<L>, aot: bool) -> Option<Window> {
+    if L::JIT_LATE.is_none() || aot || p.vararg || p.bind {
+        return None;
+    }
+    let mut w = Window { nil: RegSet::default(), scratch: RegSet::default() };
+    let params = p.nparams as usize;
+    let of = |r| L::jit_entry_reg(p, r, params);
+    if params > 0 && of(0) == EntryReg::Unknown {
+        return None;
+    }
+    for r in params..p.max_stack as usize {
+        match of(r) {
+            EntryReg::Nil => w.nil.insert(r),
+            EntryReg::Unknown => w.scratch.insert(r),
+            _ => {}
+        }
+    }
+    Some(w)
 }
 
-/// The call that [`Tr::late_call`] makes: the closure, the way of the site that holds it and its
-/// prototype.
-pub(super) struct Callee {
-    pub(super) closure: V,
-    pub(super) way: V,
-    pub(super) proto: V,
+/// A call that [`Tr::late_call`] makes.
+pub(super) struct Late<'a, L: Lang> {
+    q: &'a Frozen<L>,
+    count: for<'f> fn(&mut FunctionBuilder<'f>, V, Block),
+    /// The registers of the callee that get nil, and the one that gets the receiver, with the tag that
+    /// it has to have.
+    nils: Vec<usize>,
+    receiver: Option<(usize, Option<u8>)>,
+    /// It is made instead of the one of the native in the register of the callee.
+    stand: Option<&'a StandIn<L>>,
 }
 
-impl<L: Lang> Tr<'_, '_, L> {
+impl<'a, L: Lang> Tr<'a, '_, L> {
     /// Tell the thread and the language of the running frame, before code that goes by what they
     /// keep of it.
     pub(super) fn told(&mut self) {
@@ -59,21 +82,48 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// The index of the running frame's register 0.
     pub(super) fn own_base(&mut self) -> V {
-        self.fb.load_with(PTR_MEM, self.frame, off::BASE, own())
+        let (first, slots) = (self.fb.load(PTR_MEM, self.th, self.lay.t_sptr), self.slots());
+        let bytes = self.fb.binary(BinaryOp::Isub, slots, first);
+        let shift = self.ptrc(VS.trailing_zeros().into());
+        self.fb.binary(BinaryOp::Ushr, bytes, shift)
     }
 
-    /// The call at `pc` of the function in `R(a)` with the `n` arguments after it for `c - 1`
-    /// results, when one prototype was seen there that can be entered so. It continues at `join`, or
-    /// at `slow` with nothing done.
-    pub(super) fn late_call(&mut self, (pc, a, n, c): (usize, usize, usize, usize), to: &Callee, slow: Block, join: Block) -> bool {
-        let Some(late) = L::JIT_LATE.filter(|_| !self.aot && self.outer.is_none() && a > 0 && (1..=2).contains(&c)) else {
-            return false;
-        };
-        let Some(q) = self.p.jit.callee_at(pc) else { return false };
+    /// The closure of the function `handle` and the first word it is bound to, when it is one of `q`
+    /// that an ordinary call enters with nothing made; else to `miss`. Functions of one prototype are
+    /// all the same to it, also those made anew for each call.
+    pub(super) fn function_of(&mut self, handle: V, q: &Frozen<L>, miss: Block) -> Option<(V, V)> {
+        let (late, spec) = (L::JIT_LATE.filter(|_| !self.aot)?, L::JIT_FUNCTION?);
+        (late.callee)(q.whole())?;
+        self.guard_epoch(miss);
+        let closure = (spec.closure)(&mut self.fb, handle, Some(miss))?;
+        self.guard_proto(closure, q, miss);
+        let scope = (spec.scope)(&mut self.fb, handle);
+        Some((closure, scope))
+    }
+
+    /// To `miss` unless `closure` is one of `q`.
+    pub(super) fn guard_proto(&mut self, closure: V, q: &Frozen<L>, miss: Block) {
+        let held = self.fb.load_with(PTR_MEM, closure, self.lay.cl_proto, CLOSURE_PROTO);
+        let past = self.ptrc(self.lay.rc_value as i64);
+        let proto = self.fb.binary(BinaryOp::Iadd, held, past);
+        let want = self.ptrc(q.at() as i64);
+        let same = self.fb.icmp(IntCC::Eq, proto, want);
+        self.guard_or(same, miss);
+    }
+
+    /// The call at `pc` of the function in `R(a)` with `n` arguments for `c - 1` results, when one
+    /// prototype was seen there that can be entered so.
+    pub(super) fn late(&self, at: (usize, usize, usize, usize)) -> Option<Late<'a, L>> {
+        self.late_of(self.p.jit.callee_at(at.0)?, at)
+    }
+
+    /// The same for a call that is of `q`.
+    fn late_of(&self, q: &'a Frozen<L>, (pc, a, n, c): (usize, usize, usize, usize)) -> Option<Late<'a, L>> {
+        let late = L::JIT_LATE.filter(|_| !self.aot && L::JIT_FUNCTION.is_some() && self.outer.is_none() && a > 0 && (1..=2).contains(&c))?;
         if q.vararg || q.bind || q.locked {
-            return false;
+            return None;
         }
-        let Some(reads_receiver) = (late.callee)(q.whole()).filter(|_| (late.site)(self.p.whole(), pc)) else { return false };
+        let reads_receiver = (late.callee)(q.whole()).filter(|_| (late.site)(self.p.whole(), pc))?;
         let mut nils = Vec::new();
         let mut receiver = None;
         for r in 0..q.max_stack as usize {
@@ -84,20 +134,79 @@ impl<L: Lang> Tr<'_, '_, L> {
                 EntryReg::Nil | EntryReg::Receiver | EntryReg::ReceiverTagged(_) => nils.push(r),
                 EntryReg::Unknown if r < n => nils.push(r),
                 EntryReg::Unknown => break,
-                EntryReg::Arg(_) => return false,
+                EntryReg::Arg(_) => return None,
             }
         }
+        Some(Late { q, count: late.count, nils, receiver, stand: None })
+    }
+
+    /// The call at `pc` of the native in `R(a)` with the `n` arguments after it, when one function did
+    /// its work so far: a call of that with the receiver behind the arguments.
+    pub(super) fn stand_in_call(&mut self, (pc, a, n, c): (usize, usize, usize, usize)) -> bool {
+        let p = self.p;
+        let (Some(site), Some(stand)) = (p.jit.native_at(pc), p.jit.stand_in_at(pc)) else { return false };
+        let NativeUse::Each(op) = site.what else { return false };
+        if n != op.args() || (a - 1..=a + 1).any(|r| self.var(r).is_some()) {
+            return false;
+        }
+        let Some(late) = self.late_of(stand.function(), (pc, a, n + 1, c)) else { return false };
+        let late = Late { receiver: Some((n, None)), stand: Some(stand), ..late };
+        let (slow, join) = (self.fb.create_block(), self.fb.create_block());
+        if self.guard_stand_in([Iv::Reg(a), Iv::Reg(a - 1), Iv::Reg(a + 1)], &site, op, stand, slow).is_some() {
+            self.late_call((pc, a, n, c), late, slow, join);
+        } else if !self.fb.is_filled() {
+            self.fb.jump(slow, &[]);
+        }
+        self.slow_call(pc, slow, join);
+        true
+    }
+
+    /// To `miss` unless `stand` does the work of the call that `site` is for: of `callee` with the
+    /// receiver `recv` and the callback `f`.
+    pub(super) fn guard_stand_in(&mut self, [callee, recv, f]: [Iv; 3], site: &NativeSite, op: EachOp, stand: &StandIn<L>, miss: Block) -> Option<()> {
+        let (spec, len, tags) = (L::JIT_FUNCTION?, L::JIT_EACH?, L::JIT_ELEM?.tags);
+        self.pins.extend([site.pin.clone(), stand.pin.clone()]);
+        let same = self.iv_is(callee, site.word.0, site.word.1)?;
+        self.guard_or(same, miss);
+        self.guard_epoch(miss);
+        if !matches!(f, Iv::Fn(_)) {
+            let is_fn = self.iv_tag_is(f, self.spec.call?.tag)?;
+            self.guard_or(is_fn, miss);
+            let handle = self.value_handle(f)?;
+            let closure = (spec.closure)(&mut self.fb, handle, Some(miss))?;
+            self.guard_proto(closure, stand.callback(), miss);
+        }
+        let list = self.value_addr(recv, tags, miss)?;
+        len(&mut self.fb, list, miss);
+        if op.lists() {
+            let room = self.helper(L::JIT_EACH_LIST?.room as usize, &[PTR, PTR, Type::F64], Some(PTR));
+            let none = self.fb.f64const(0.0);
+            let room = self.fb.call_fn(room, &[self.lang, list, none])[0];
+            let null = self.ptrc(0);
+            let makes = self.fb.icmp(IntCC::Ne, room, null);
+            self.guard_or(makes, miss);
+        }
+        Some(())
+    }
+
+    /// Make the call `late` at `pc` of the function in `R(a)` with the `n` arguments after it for
+    /// `c - 1` results. It continues at `join`, or at `slow` with nothing done.
+    pub(super) fn late_call(&mut self, (pc, a, n, c): (usize, usize, usize, usize), late: Late<'a, L>, slow: Block, join: Block) {
+        let Late { q, count, nils, receiver, stand } = late;
+        let (closure, scope) = match stand {
+            Some(stand) => (self.ptrc(stand.closure as i64), self.i64c(stand.scope as i64)),
+            None => {
+                let handle = self.value_handle(Iv::Reg(a)).expect("a register has its handle");
+                self.function_of(handle, q, slow).expect("a function that is called so")
+            }
+        };
         let lay = &self.lay;
-        let (p_dentry, p_dconsts, cl_upvals, c_words) = (lay.p_dentry, lay.p_dconsts, lay.cl_upvals, lay.c_words);
-        let (t_jtop, t_jend, t_slen, jfs) = (lay.t_jtop, lay.t_jend, lay.t_slen, lay.jf_size);
+        let p_dentry = lay.p_dentry;
+        let (t_jtop, t_jend, t_send, jfs) = (lay.t_jtop, lay.t_jend, lay.t_send, lay.jf_size);
         let th = self.th;
         self.inlined.push(q);
         let proto = self.ptrc(q.at() as i64);
-        let same = self.fb.icmp(IntCC::Eq, to.proto, proto);
-        self.guard_or(same, slow);
         let zero = self.ptrc(0);
-        let bound = self.fb.icmp(IntCC::Ne, to.way, zero);
-        self.guard_or(bound, slow);
         let entry = self.fb.load(PTR_MEM, proto, p_dentry);
         let has = self.fb.icmp(IntCC::Ne, entry, zero);
         self.guard_or(has, slow);
@@ -105,14 +214,13 @@ impl<L: Lang> Tr<'_, '_, L> {
         let end = self.fb.load(PTR_MEM, th, t_jend);
         let free = self.fb.icmp(IntCC::Ne, jf, end);
         self.guard_or(free, slow);
-        let own_base = self.own_base();
-        let past = self.ptrc((a + 1 + q.max_stack as usize) as i64);
-        let extent = self.fb.binary(BinaryOp::Iadd, own_base, past);
-        let len = self.fb.load(PTR_MEM, th, t_slen);
-        let fits = self.fb.icmp(IntCC::Ule, extent, len);
+        let (own, past) = (self.slots(), self.ptrc((a + 1 + q.max_stack as usize) as i64 * VS as i64));
+        let extent = self.fb.binary(BinaryOp::Iadd, own, past);
+        let end = self.fb.load(PTR_MEM, th, t_send);
+        let fits = self.fb.icmp(IntCC::Ule, extent, end);
         self.guard_or(fits, slow);
         let tails = (L::TAIL_NEST != 0).then(|| {
-            let tails = self.fb.load_with(MemKind::I32, self.frame, off::TAILS, own());
+            let tails = self.fb.load_with(MemKind::I32, self.frame, off::TAILS, MemFlags::new(AliasClass::FRAME).readonly().notrap());
             self.count_tail(pc, tails, slow)
         });
         // Something is due, which is no reason to compile this again.
@@ -123,8 +231,26 @@ impl<L: Lang> Tr<'_, '_, L> {
             let ok = self.is_tag(t, tag);
             self.guard_or(ok, full);
         }
-        (late.count)(&mut self.fb, self.lang, full);
+        count(&mut self.fb, self.lang, full);
+        if let Some(stand) = stand {
+            self.drop_reg(a);
+            let (tag, word) = stand.value;
+            let function = self.ptrc(word as i64);
+            self.rc_inc_ptr(function);
+            self.store_tag(a, tag);
+            let (s, word) = (self.slots(), self.i64c(word as i64));
+            self.fb.store(MemKind::I64, s, word, Self::roff(a) + PAYLOAD);
+            self.facts.forget(a);
+        }
 
+        // The callee's registers that nothing sets hold nothing to release.
+        let set = |at: usize| nils.contains(&(at - a - 1)) || receiver.is_some_and(|(r, _)| r == at - a - 1);
+        let left: Vec<usize> = (a + 1 + n..self.n())
+            .filter(|&at| !set(at) && self.an.dirty[self.cur].contains(at) && !self.known_trivial(at) && !self.clean.contains(at))
+            .collect();
+        if !left.is_empty() {
+            self.release_counted(&left);
+        }
         let nil = self.i64c(self.spec.nil_tag as i64);
         for r in nils {
             let at = a + 1 + r;
@@ -153,22 +279,10 @@ impl<L: Lang> Tr<'_, '_, L> {
 
         let win = self.ptrc((a as i64 + 1) * VS as i64);
         let slots = self.fb.binary(BinaryOp::Iadd, s, win);
-        let first = self.ptrc(a as i64 + 1);
-        let base = self.fb.binary(BinaryOp::Iadd, own_base, first);
-        let consts = self.fb.load(PTR_MEM, proto, p_dconsts);
-        let upvals = self.fb.load_with(PTR_MEM, to.closure, cl_upvals, MemFlags::new(CLOSURE_CLASS).readonly().stable());
-        let scope = self.fb.load_with(MemKind::I64, to.way, c_words, SITE_WORDS);
         self.fb.store(PTR_MEM, jf, slots, self.lay.jf_slots);
-        self.fb.store(PTR_MEM, jf, consts, self.lay.jf_consts);
-        self.fb.store(PTR_MEM, jf, self.interp, self.lay.jf_interp);
-        let none = self.i64c(0);
-        self.fb.store(MemKind::I64, jf, none, self.lay.jf_resume);
-        self.fb.store(PTR_MEM, jf, proto, self.lay.jf_chunk);
-        self.fb.store(PTR_MEM, jf, upvals, off::UPVALS);
+        self.fb.store(PTR_MEM, jf, closure, off::CLOSURE);
         let one = self.i64c(1);
         self.fb.store(MemKind::I64, jf, one, off::RAISED);
-        self.fb.store(PTR_MEM, jf, base, off::BASE);
-        self.fb.store(PTR_MEM, jf, to.closure, off::CLOSURE);
         self.fb.store(MemKind::I64, jf, scope, off::SCOPE);
         let (at, wanted) = (self.i32c(pc as i64 + 1), self.i32c(c as i64));
         self.fb.store(MemKind::I32, jf, at, off::AT);
@@ -179,7 +293,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         let size = self.ptrc(jfs as i64);
         let next = self.fb.binary(BinaryOp::Iadd, jf, size);
         self.fb.store(PTR_MEM, th, next, t_jtop);
-        let sig = self.fb.func.import_signature(Signature::new(vec![PTR], vec![Type::I64]));
+        let sig = self.fb.func.import_signature(Signature::own(vec![PTR], vec![Type::I64]));
         let word = self.fb.call_indirect(sig, entry, &[jf])[0];
         self.returned(pc, (word, jf), a, join);
 
@@ -188,6 +302,5 @@ impl<L: Lang> Tr<'_, '_, L> {
         let st = self.call_pc(helpers::h_call::<L> as helpers::H1<L> as usize, pc, None);
         self.status(st, pc);
         self.fb.jump(join, &[]);
-        true
     }
 }

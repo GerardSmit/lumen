@@ -52,6 +52,11 @@ struct Pin<L: Lang> {
     dead: RefCell<Vec<Box<dyn Any>>>,
 }
 
+/// The one value of `pin`, if it lives.
+pub(super) fn pinned<L: Lang>(pin: &Rc<dyn Any>) -> Option<L::Value> {
+    pin.downcast_ref::<Pin<L>>()?.values.borrow().first().cloned()
+}
+
 /// Keep the words of `values` theirs for as long as the result lives.
 pub(super) fn pin<L: Lang>(values: Vec<L::Value>) -> Rc<dyn Any> {
     pin_for::<L>(values, std::ptr::null())

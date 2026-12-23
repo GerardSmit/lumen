@@ -130,10 +130,16 @@ pub(crate) struct State {
     frames: Vec<Frame>,
     /// A non-throw completion travelling as the uncatchable `Empty` (see `JsLang::abrupt`).
     abrupt: Option<Abrupt>,
+    /// The code and the environment of the running function where `frames` has nothing of it (see
+    /// `Lang::jit_unseen`).
+    unseen: Option<(*const Chunk, std::mem::ManuallyDrop<Env>)>,
     /// The next direct frame is a `[[Construct]]` (set by `ext::NEW_PREP`).
     construct_next: bool,
     /// The callbacks the running native called so far (see `Thread::native_looped`).
     pub(crate) callbacks: u32,
+    /// The walk that did the work of the native called last, and its callback.
+    #[cfg(feature = "compiler")]
+    pub(crate) walked: Option<(Value, Value)>,
     #[cfg(feature = "compiler")]
     pub(crate) walks: super::walk::Walks,
     /// Where native code leaves the elements of an array that a method will return (see
@@ -288,6 +294,13 @@ fn derived_result(i: &mut Interp, v: Value) -> Result<Value, Abrupt> {
 pub(crate) fn function_object(i: &mut Interp, c: Closure<JsLang>, env: Env) -> Value {
     let Some(ir) = c.proto.data.ir.as_ref() else { unreachable!("a closure of code that Lumen IR wrote") };
     let func = ir.func.clone();
+    let usual = !func.is_generator && !func.is_async && !super::reflect::is_legacy(&func) && !i.multi_realm();
+    if let Some(m) = ir.mould.get().filter(|_| usual) {
+        let (props, plain, builds) = (m.props.clone(), m.plain, m.builds);
+        let direct = m.direct && enters_directly(&c.proto);
+        let call = crate::value::Callable::made(func, env, Rc::new(c), direct);
+        return Value::Obj(crate::value::Object::new_function(i.function_proto.clone(), props, call, plain, builds));
+    }
     let name = c.proto.name.clone();
     let v = if name.is_empty() {
         i.make_function(func, env)
@@ -299,8 +312,18 @@ pub(crate) fn function_object(i: &mut Interp, c: Closure<JsLang>, env: Env) -> V
         v
     };
     if let Value::Obj(o) = &v {
-        if let crate::value::Callable::User(u) = &mut o.borrow_mut().call {
+        let mut b = o.borrow_mut();
+        if usual {
+            let mut props = b.props.clone();
+            props.share_entries();
+            // Every environment that the code makes its functions in is within the same others.
+            let direct = matches!(&b.call, crate::value::Callable::User(u) if u.env.try_borrow().is_ok_and(|e| !e.under_with()));
+            let _ = ir.mould.set(Mould { props, plain: b.ic_plain.get(), builds: b.is_constructor, direct });
+        }
+        if let crate::value::Callable::User(u) = &mut b.call {
             u.body = Some(Rc::new(c));
+            // Native code enters a function it made without a look at this.
+            resolve_direct_slow(u);
         }
     }
     v
@@ -354,12 +377,26 @@ pub(crate) fn run_main(i: &mut Interp, c: &Closure<JsLang>, env: &Env, this: Val
 }
 
 pub(crate) use lang::strict_equals;
-pub(crate) use translate::{ext as extension, Data, IrFunction, Literal, Mark, OwnKey, Spelled, Template, FN_ARROW, FN_DERIVED, FN_PLAIN, FN_PRIMED, FN_STRICT, FN_SUSPENDS};
+pub(crate) use translate::{ext as extension, Data, IrFunction, Literal, Mark, Mould, OwnKey, Spelled, Template, FN_ARROW, FN_DERIVED, FN_PLAIN, FN_PRIMED, FN_STRICT, FN_SUSPENDS};
 
 impl State {
     /// The environment of the innermost frame.
     pub(crate) fn env(&self) -> Env {
-        Env::clone(&self.frames.last().expect("a JS frame runs").env)
+        self.running().1.clone()
+    }
+
+    /// The code and the environment of the running function.
+    #[inline(always)]
+    fn running(&self) -> (&Chunk, &Env) {
+        let (chunk, env) = match &self.unseen {
+            Some((chunk, env)) => (*chunk, &**env),
+            None => {
+                let f = self.frames.last().expect("a JS frame runs");
+                (f.chunk, &*f.env)
+            }
+        };
+        // SAFETY: the chunk is alive while the function runs.
+        (unsafe { &*chunk }, env)
     }
 }
 
@@ -422,6 +459,13 @@ pub(crate) static HTML_DDA: lumen_vm::bytecode::jit::Switch = lumen_vm::bytecode
 /// objects are not trusted.
 static ANY_NO_DIRECT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Whether an ordinary call runs the code of `p` on the caller's thread.
+#[inline]
+fn enters_directly(p: &lumen_vm::bytecode::Proto<JsLang>) -> bool {
+    let flags = p.data.fn_flags.get();
+    flags & (translate::FN_KNOWN | translate::FN_SUSPENDS | translate::FN_DERIVED) == translate::FN_KNOWN
+}
+
 /// [`direct_closure`] without the cache; caches a closure that stays valid for the function
 /// object (its chunk never changes).
 #[cold]
@@ -431,8 +475,7 @@ fn resolve_direct_slow(u: &crate::value::UserCallable) -> Option<*const Closure<
         return None;
     }
     if let Some(body) = &u.body {
-        let flags = body.proto.data.fn_flags.get();
-        if flags & translate::FN_KNOWN == 0 || flags & (translate::FN_SUSPENDS | translate::FN_DERIVED) != 0 || u.env.try_borrow().map_or(true, |e| e.under_with()) {
+        if !enters_directly(&body.proto) || u.env.try_borrow().map_or(true, |e| e.under_with()) {
             return None;
         }
         let c = Rc::as_ptr(body);

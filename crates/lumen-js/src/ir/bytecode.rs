@@ -827,7 +827,7 @@ impl Target<JsLang> for Bytecode<'_> {
         }
         let ir = IrFunction {
             func, chunk: self.empty.clone(), cleanup: Box::default(), templates: Box::default(), own_keys: Box::default(),
-            literals: Box::default(), lives: Box::default(), later: Some(later.clone()),
+            literals: Box::default(), lives: Box::default(), later: Some(later.clone()), mould: Default::default(),
         };
         Some(Data::later(ir, flags))
     }
@@ -895,7 +895,7 @@ impl Target<JsLang> for Bytecode<'_> {
         if f.traits.primed {
             flags |= FN_PRIMED;
         }
-        Data::ir(IrFunction { func, chunk, cleanup: cleanup.into_boxed_slice(), templates, own_keys, literals, lives, later: None }, flags, calls, marks)
+        Data::ir(IrFunction { func, chunk, cleanup: cleanup.into_boxed_slice(), templates, own_keys, literals, lives, later: None, mould: Default::default() }, flags, calls, marks)
     }
 
     fn operation(&self, function: &Function, op: &Op, out: &mut Out<'_, JsLang>) -> Result<bool, String> {

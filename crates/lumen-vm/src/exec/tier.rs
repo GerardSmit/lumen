@@ -121,6 +121,8 @@ const FN_CALLS_PER_OP: u32 = 64;
 const FN_WORK: u32 = 100_000;
 /// The least calls before that, so that most of what it does has been seen.
 const FN_CALLS: u32 = 64;
+/// What entering the interpreter for a call takes, in words it runs.
+const FN_ENTRY: u32 = 48;
 
 /// Whether `calls` calls of a function of `ops` words are worth its first compile.
 #[inline]
@@ -128,7 +130,7 @@ pub fn calls_enough(calls: u32, ops: usize) -> bool {
     if cfg!(target_family = "wasm") {
         return calls >= FN_CALLS_PER_OP.saturating_mul(ops as u32);
     }
-    calls >= FN_CALLS && calls.saturating_mul(ops as u32) >= FN_WORK
+    calls >= FN_CALLS && calls.saturating_mul(ops as u32 + FN_ENTRY) >= FN_WORK
 }
 
 /// Resume exits at one pc before its speculation there is widened.

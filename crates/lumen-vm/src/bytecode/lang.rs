@@ -298,6 +298,14 @@ pub trait Lang: Sized + 'static {
         let _ = (proto, pc_after, a, b);
         None
     }
+    /// Whether native code asks [`Lang::add_quick`] first where an addition is not one of numbers.
+    #[cfg(feature = "jit")]
+    const JIT_ADD_QUICK: bool = false;
+    /// [`Lang::add_borrowed`] with what the language keeps to be quick, of any operands.
+    #[cfg(feature = "jit")]
+    fn add_quick(&mut self, proto: &Proto<Self>, pc_after: usize, a: &Self::Value, b: &Self::Value) -> Option<Self::Value> {
+        Self::add_borrowed(proto, pc_after, a, b)
+    }
     /// Arithmetic on anything else (coercion, metamethods, dunders, errors).
     fn arith_slow(
         &mut self,
@@ -1297,6 +1305,13 @@ pub trait Lang: Sized + 'static {
     /// [`Lang::throw_at`].
     #[cfg(feature = "jit")]
     const JIT_FUNCTION: Option<crate::bytecode::jit::FunctionSpec> = None;
+    /// Until this is called with `None`, the running function is not the innermost one the language
+    /// knows ([`Lang::JIT_LATE`]) but one of this prototype and first word of [`Lang::jit_bind`].
+    #[cfg(feature = "jit")]
+    #[inline]
+    fn jit_unseen(&mut self, running: Option<(&Proto<Self>, u64)>) {
+        let _ = running;
+    }
     /// The first word of what [`Lang::jit_bind`] would give for the innermost frame's function.
     #[cfg(feature = "jit")]
     fn jit_scope(&self) -> u64 {
