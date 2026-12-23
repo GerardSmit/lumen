@@ -1163,7 +1163,10 @@ impl Lang for JsLang {
     }
 
     fn first_line(p: &lumen_vm::bytecode::Proto<Self>) -> u32 {
-        p.data.ir.as_ref().map_or(0, |ir| ir.func.source.first_line())
+        p.data.ir.as_ref().map_or(0, |ir| match &*ir.func.lazy.borrow() {
+            Some(body) => body.line,
+            None => ir.func.source.first_line(),
+        })
     }
 
     #[cfg(feature = "jit")]
