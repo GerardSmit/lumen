@@ -1114,6 +1114,8 @@ fn array_len(fb: &mut FunctionBuilder, v: IrValue, here: Option<Otherwise>, miss
 #[derive(Default)]
 pub(crate) struct PropIc {
     ways: Vec<(u32, u32)>,
+    /// Nothing is relied on of the values that `ways` find (`IC_OPEN`): who writes there need not tell.
+    open: bool,
     /// Prototype hits: `(shapes, receiver first and holder last; the holder's entry slot; the
     /// holder may be an Array, and so may the receiver)` (`IC_ARR_KEYCHK`: the name is no index).
     proto: Vec<(Vec<u32>, u32, bool)>,
@@ -1132,7 +1134,7 @@ impl PropIc {
 
 /// The [`PropIc`] of a site's cache cells.
 pub(crate) fn prop_ic_cells<'a>(cells: impl Iterator<Item = &'a std::cell::Cell<crate::bytecode::IcState>>) -> Option<PropIc> {
-    let mut ic = PropIc::default();
+    let mut ic = PropIc { open: true, ..PropIc::default() };
     for c in cells {
         ic.add(&c.get());
     }
@@ -1167,6 +1169,7 @@ impl PropIc {
         };
         if st.depth == 0 && !ways.iter().any(|&(s, _)| s == st.recv_shape) {
             ways.push((st.recv_shape, st.slot));
+            self.open &= st.mid_ok == crate::bytecode::IC_OPEN;
         } else if let Some(m) = mids {
             let mut chain = vec![st.recv_shape];
             chain.extend_from_slice(&[st.mid_shape, st.mid2_shape][..m]);
@@ -1973,7 +1976,7 @@ fn prop_ref_l(
     ic: &PropIc,
     miss: Block,
 ) -> IrValue {
-    let gc = object(fb, l, v, miss, false);
+    let gc = object(fb, l, v, miss, !ic.open);
     let shape = fb.load_with(MemKind::I32, gc, l.shape, super::mem::obj());
     let got = fb.create_block();
     let word = fb.append_block_param(got, PTR);
@@ -1995,12 +1998,13 @@ fn prop_ref_l(
         fb.switch_to_block(next);
     }
     if !odd.is_empty() {
-        // A site's ways are no secret to what is relied on.
-        let flag = fb.load_with(MemKind::I32U16, gc, l.borrow, super::mem::obj());
-        #[cfg(feature = "jit")]
-        let flag = bin_imm(fb, BinaryOp::Band, Type::I32, flag, i64::from(!lumen_vm::heap::RELIED));
-        let free = cmp_imm(fb, IntCC::Eq, Type::I32, flag, 0);
-        guard(fb, free, miss);
+        if ic.open {
+            let flag = fb.load_with(MemKind::I32U16, gc, l.borrow, super::mem::obj());
+            #[cfg(feature = "jit")]
+            let flag = bin_imm(fb, BinaryOp::Band, Type::I32, flag, i64::from(!lumen_vm::heap::RELIED));
+            let free = cmp_imm(fb, IntCC::Eq, Type::I32, flag, 0);
+            guard(fb, free, miss);
+        }
         exotic_is(fb, l, gc, &[Exotic::None], miss);
         owned(fb, l, gc, miss);
     }

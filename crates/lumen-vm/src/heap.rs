@@ -630,15 +630,17 @@ impl<T> Drop for RefMut<'_, T> {
 }
 impl<T> RefMut<'_, T> {
     /// End a borrow in which nothing changed but the value at `place`, a part of the payload as facts
-    /// about it number them.
+    /// about it number them. Whether anything about the box was taken for given.
     #[inline(always)]
-    pub fn wrote(self, place: u32) {
+    pub fn wrote(self, place: u32) -> bool {
         let this = core::mem::ManuallyDrop::new(self);
-        if this.0.borrow.get() == BORROW_MUT {
-            this.0.borrow.set(0);
-        } else {
+        let relied = this.0.borrow.get() != BORROW_MUT;
+        if relied {
             this.0.changed(Some(place));
+        } else {
+            this.0.borrow.set(0);
         }
+        relied
     }
 }
 

@@ -4553,10 +4553,36 @@ impl Interp {
     #[inline(always)]
     pub(crate) fn ic_own_put(o: &Gc, v: &Value, cache: &std::cell::Cell<crate::bytecode::IcState>) -> bool {
         let Ok(mut b) = o.try_borrow_mut() else { return false };
-        match Self::ic_own_state(&b, cache) {
-            Some(st) => b.props.write_data_slot(st.slot as usize, v),
-            None => false,
+        if !matches!(b.exotic, Exotic::None) || !b.ic_plain.get() {
+            return false;
         }
+        let shape = b.props.shape();
+        let Some(way) = Self::ic_ways(cache).find(|way| way.get().depth == 0 && way.get().recv_shape == shape) else { return false };
+        let slot = way.get().slot;
+        if !b.props.write_data_slot(slot as usize, v) {
+            return false;
+        }
+        Self::stored_again(way, o, b.wrote(slot));
+        true
+    }
+
+    /// The site of `way` stored over a value of `o`, as it did before. Once that is the same object, or one
+    /// of which something is `relied` on, the value is no constant for any object of the shape, and code for
+    /// the site will not tell of it.
+    #[inline(always)]
+    fn stored_again(way: &std::cell::Cell<crate::bytecode::IcState>, o: &Gc, relied: bool) {
+        #[cfg(feature = "jit")]
+        if way.get().mid_ok != crate::bytecode::IC_OPEN {
+            let st = way.get();
+            let mut now = crate::bytecode::IcState::own(st.recv_shape, st.slot, Gc::as_ptr(o) as usize);
+            if relied || (now.mid_shape, now.mid2_shape) == (st.mid_shape, st.mid2_shape) {
+                crate::value::expect_writes(st.recv_shape, st.slot);
+                now.mid_ok = crate::bytecode::IC_OPEN;
+            }
+            way.set(now);
+        }
+        #[cfg(not(feature = "jit"))]
+        let _ = (way, o, relied);
     }
 
     /// Make such a site find the entry `name` of objects like `o`.
@@ -4566,10 +4592,7 @@ impl Interp {
             return;
         }
         let Some(slot) = b.props.slot_of(name) else { return };
-        let shape = b.props.shape();
-        let st = crate::bytecode::IcState {
-            depth: 0, slot: slot as u32, recv_shape: shape, holder_shape: shape, mid_ok: 0, mid_shape: 0, mid2_shape: 0,
-        };
+        let st = crate::bytecode::IcState::own(b.props.shape(), slot as u32, 0);
         // SAFETY: as `ic_ways`.
         unsafe { crate::bytecode::PropCaches::insert(cache, st) }
     }
@@ -5159,7 +5182,7 @@ impl Interp {
             }
             if st.depth == 0 {
                 if b.props.write_data_slot(st.slot as usize, v) {
-                    b.wrote(st.slot);
+                    Self::stored_again(way, o, b.wrote(st.slot));
                     return true;
                 }
             } else if st.depth == crate::bytecode::IC_CREATE {
@@ -5202,8 +5225,7 @@ impl Interp {
         let cached = self.stub_cache.borrow().get_field(shape, name);
         if let Some(st) = cached {
             if st.depth == 0 && b.props.write_data_slot(st.slot as usize, v) {
-                Self::note_store(st);
-                self.ic_insert(cache, st);
+                self.ic_insert(cache, crate::bytecode::IcState::own(shape, st.slot, Gc::as_ptr(o) as usize));
                 b.wrote(st.slot);
                 return true;
             }
@@ -5214,16 +5236,7 @@ impl Interp {
                     return false; // setter, or non-writable (strict-throw) — slow path
                 }
                 let shape = b.props.shape();
-                let st = crate::bytecode::IcState {
-                    depth: 0,
-                    slot: slot as u32,
-                    recv_shape: shape,
-                    holder_shape: shape,
-                    mid_ok: 0,
-                    mid_shape: 0,
-                    mid2_shape: 0,
-                };
-                Self::note_store(st);
+                let st = crate::bytecode::IcState::own(shape, slot as u32, Gc::as_ptr(o) as usize);
                 self.ic_insert(cache, st);
                 // Mirror into the stub cache (see the probe above).
                 self.stub_cache.borrow_mut().insert_field(shape, name, st);
@@ -5232,16 +5245,6 @@ impl Interp {
             }
             None => self.try_ic_create(o, b, name, v, cache),
         }
-    }
-
-    /// A store site found the value that it writes over by `st`: that is no constant for any object of the
-    /// shape, and code for the site will not tell.
-    #[inline]
-    fn note_store(st: crate::bytecode::IcState) {
-        #[cfg(feature = "jit")]
-        crate::value::expect_writes(st.recv_shape, st.slot);
-        #[cfg(not(feature = "jit"))]
-        let _ = st;
     }
 
     /// Property *creation* through the set IC (see [`crate::bytecode::IC_CREATE`]): the hot

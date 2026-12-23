@@ -84,10 +84,11 @@ pub struct IcState {
     pub depth: u8,
     /// Bit 0: `mid_shape` was recorded (a `depth ≥ 2` fill whose depth-1 hop was a plain
     /// ordinary object); bit 1: `mid2_shape` too (depth 3). Flags are needed because shape id 0
-    /// is a real shape (the empty object).
+    /// is a real shape (the empty object). [`IC_OPEN`] at a site that stores over a value.
     pub mid_ok: u8,
     /// The intermediate (depth-1) hop's shape for a `depth == 2` hit: a match proves that hop
-    /// still lacks the name, making the two-hop shape fast path sound.
+    /// still lacks the name, making the two-hop shape fast path sound. At a site that stores over a value,
+    /// this and `mid2_shape` are the halves of the address of the object it did so in last.
     pub mid_shape: u32,
     /// The depth-2 hop's shape for a `depth == 3` hit (three-level class hierarchies put base
     /// methods three hops from an instance; without this they'd re-walk every access). Recorded
@@ -95,6 +96,17 @@ pub struct IcState {
     pub mid2_shape: u32,
 }
 
+impl IcState {
+    /// The way of a site that found the entry `slot` of `at`, an object of the shape `shape`, itself.
+    pub(crate) fn own(shape: u32, slot: u32, at: usize) -> IcState {
+        let (mid_shape, mid2_shape) = (at as u32, (at as u64 >> 32) as u32);
+        IcState { recv_shape: shape, holder_shape: shape, slot, depth: 0, mid_ok: 0, mid_shape, mid2_shape }
+    }
+}
+
+/// `mid_ok` of the way of a site that stores over a value: that it does so again and again is noted
+/// ([`crate::value::expect_writes`]), and code for it need not look whether something relies on that value.
+pub const IC_OPEN: u8 = 1;
 pub const IC_EMPTY: u8 = u8::MAX;
 /// `IcState::depth` marker for a cached ABSENT property: on a receiver of `recv_shape`, `name`
 /// is missing along the entire (all `Exotic::None`, all ic-plain) prototype chain. The chain's
