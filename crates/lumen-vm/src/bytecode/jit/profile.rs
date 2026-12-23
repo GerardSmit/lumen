@@ -266,44 +266,6 @@ const NEAR: usize = 8;
 const AROUND: usize = 64;
 
 impl<L: Lang> Frozen<L> {
-    /// The successor of the conditional jump `insn` at `pc` that is taken once in some fifteen
-    /// times at most: one that stays in the loops around it, and leads to no loop of its own, whose
-    /// iterations may be many.
-    pub(super) fn seldom_way(&self, pc: usize, insn: Insn) -> Option<usize> {
-        let next = pc + insn.len as usize;
-        let jumping = match self.jit.feedback(next - 1) & 0xff {
-            0x0f | 0x1f => true,
-            0xf0 | 0xf1 => false,
-            _ => return None,
-        };
-        let target = insn.target(pc).filter(|&t| t != next && counted(insn))?;
-        let mut loops = self.insns().filter(|(_, i)| i.op() == Some(Op::JumpBack)).filter_map(|(back, i)| Some(i.target(back)?..=back));
-        if loops.any(|body| body.contains(&pc) && leaves(pc, insn, body) == Some(jumping)) {
-            return None;
-        }
-        let (seldom, usual) = if jumping { (target, next) } else { (next, target) };
-        let walk = |from: usize, most: usize, past: &[usize]| {
-            let mut seen: Vec<usize> = Vec::with_capacity(most);
-            let mut work = vec![from];
-            let mut loops = false;
-            while let Some(at) = work.pop() {
-                if seen.contains(&at) || past.contains(&at) {
-                    continue;
-                }
-                let Some(i) = self.insn(at).filter(|_| seen.len() < most) else { return (seen, true) };
-                seen.push(at);
-                match i.op() {
-                    Some(Op::JumpBack) => loops |= i.target(at).is_none_or(|head| head > pc),
-                    _ => work.extend(analyze::flow(self, at, &i).0),
-                }
-            }
-            (seen, loops)
-        };
-        let (around, _) = walk(usual, AROUND, &[]);
-        let (_, loops) = walk(seldom, 2 * AROUND, &around);
-        (!loops).then_some(seldom)
-    }
-
     /// The [`Samples::rare_edge`] of the conditional jump `insn` at `pc` that is worth a guard:
     /// one that is not back on the other way, or at the end of the loop or the function, after a
     /// few instructions that need no feedback.
@@ -452,8 +414,6 @@ pub(super) enum Incoming {
     #[default]
     None,
     Rare,
-    /// Taken now and then ([`Frozen::seldom_way`]).
-    Seldom,
     Normal,
 }
 
@@ -465,7 +425,6 @@ impl Incoming {
         insn: Insn,
         at: &[u32],
         succ: &[usize],
-        seldom: Option<usize>,
     ) {
         let rare = if succ.len() == 2 {
             jit.rare_edge(pc, insn)
@@ -476,7 +435,6 @@ impl Incoming {
             let entry = &mut dest[at[s] as usize];
             *entry = match *entry {
                 Self::None if rare == Some(s) => Self::Rare,
-                Self::None if seldom == Some(s) => Self::Seldom,
                 _ => Self::Normal,
             };
         }
@@ -553,10 +511,9 @@ mod tests {
             branch(Op::JumpIfNot, 1, 2),
             &at,
             &[1, 3],
-            None,
         );
         assert!(dest[1] == Incoming::Normal && dest[3] == Incoming::Rare);
-        Incoming::observe(&mut dest, &jit, 2, branch(Op::Jump, 1, 0), &at, &[3], None);
+        Incoming::observe(&mut dest, &jit, 2, branch(Op::Jump, 1, 0), &at, &[3]);
         assert!(dest[3] == Incoming::Normal);
         Incoming::observe(
             &mut dest,
@@ -565,7 +522,6 @@ mod tests {
             branch(Op::JumpIfNot, 1, 2),
             &at,
             &[1, 3],
-            None,
         );
         assert!(dest[3] == Incoming::Normal);
     }

@@ -1033,7 +1033,6 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 Some((Flow::Branch(cond, negate, target), s, i)) => {
                     let next = at + i.len as usize;
                     let rare = q.rare_way(at, i).filter(|_| !self.stretch.wide());
-                    let seldom = q.seldom_way(at, i);
                     let out = |t: usize| body.ways.as_ref().is_some_and(|ways| !ways[t]);
                     let (yes, no) = (self.fb.create_block(), self.fb.create_block());
                     self.fb.brif(cond, yes, &[], no, &[]);
@@ -1042,18 +1041,12 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     if out(target) {
                         self.fb.jump(body.bail.get(), &[]);
                     } else if rare != Some(target) || !self.end_strange(body, &s, (at, i), target, true) {
-                        if seldom == Some(target) {
-                            self.fb.mark_cold();
-                        }
                         to(target, (taken, s.clone()));
                     }
                     self.fb.switch_to_block(fall);
                     if out(next) {
                         self.fb.jump(body.bail.get(), &[]);
                     } else if rare != Some(next) || !self.end_strange(body, &s, (at, i), next, false) {
-                        if seldom == Some(next) {
-                            self.fb.mark_cold();
-                        }
                         on = Some((next, s));
                     }
                 }

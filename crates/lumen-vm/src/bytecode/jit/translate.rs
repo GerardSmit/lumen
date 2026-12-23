@@ -2923,8 +2923,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                     continue;
                 }
                 self.fb.switch_to_block(b);
-                use super::profile::Incoming;
-                if L::BRANCH_FEEDBACK && matches!(self.an.incoming.get(k), Some(Incoming::Rare | Incoming::Seldom)) {
+                if L::BRANCH_FEEDBACK && self.an.incoming.get(k) == Some(&super::profile::Incoming::Rare) {
                     self.fb.mark_cold();
                 }
                 self.enter(k);

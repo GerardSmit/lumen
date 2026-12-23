@@ -1394,8 +1394,7 @@ pub(crate) fn analyze<L: Lang>(p: &Frozen<L>, spec: &JitSpec, assume: Assume<'_>
         let next = pc + i.len as usize;
         let (succ, exits) = &flows[k];
         if profile {
-            let seldom = if succ.len() == 2 { p.seldom_way(*pc, *i) } else { None };
-            Incoming::observe(&mut incoming, &p.jit, *pc, *i, &at, succ, seldom);
+            Incoming::observe(&mut incoming, &p.jit, *pc, *i, &at, succ);
         }
         let target = i.target(*pc);
         if i.op() == Some(Op::PushHandler) {
