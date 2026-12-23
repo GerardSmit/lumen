@@ -1286,7 +1286,6 @@ fn helper(l: &mut JsLang, at: usize) -> Result<Value, Value> {
         return Ok(p.value());
     }
     let own: Option<(usize, crate::value::NativeFn)> = match name {
-        "%arguments" => Some((1, |_, _, args| Ok(args.first().cloned().unwrap_or_default()))),
         "%privateKey" => Some((1, private_key)),
         "%setParent" => Some((5, set_parent)),
         _ => None,

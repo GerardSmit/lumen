@@ -15,6 +15,8 @@ use crate::exec::tier::SAFEPOINT_BUDGET;
 
 /// Evaluations of a loop at most.
 const TRIES: usize = 10;
+/// Turns of a loop at most that are evaluated one after another.
+const EACH: usize = 8;
 /// Turns after which the interpreter goes on, to poll.
 const TURNS: i64 = 8 * SAFEPOINT_BUDGET;
 
@@ -92,9 +94,49 @@ pub(super) fn loops_of<L: Lang>(q: &Frozen<L>) -> Option<Vec<(usize, usize)>> {
 }
 
 impl<L: Lang> Tr<'_, '_, L> {
+    /// Evaluate the loop `h..end` of `body` from `s`, the state before it, turn after turn, where what is
+    /// known decides whether there is another: over the elements of a list that was not made, for one.
+    fn each_turn(&mut self, body: &Body<'_, L>, s: &State, h: usize, end: usize, budget: &mut usize) -> Option<Ends> {
+        let of = (std::ptr::from_ref(body.q).cast::<u8>(), h);
+        if self.stretch.open.contains(&of) {
+            return None;
+        }
+        let (mark, kept, left, bail) = (self.fb.mark(), self.stretch.kept(), *budget, body.bail.get());
+        let (mut all, mut at) = (Ends::default(), Some(s.clone()));
+        for turn in 0..=EACH {
+            let words = if turn == 0 { 0 } else { end - h };
+            let (Some(s), true) = (at.take(), turn < EACH && *budget >= words) else { break };
+            *budget -= words;
+            self.stretch.deciding = true;
+            let ends = self.region(body, (h, end), Some(h), s, budget);
+            if self.stretch.undecided || self.stretch.stuck() {
+                break;
+            }
+            all.rets.extend(ends.rets);
+            for (t, ways) in ends.leaves {
+                all.leaves.entry(t).or_default().extend(ways);
+            }
+            if ends.backs.is_empty() {
+                return Some(all);
+            }
+            at = self.merge(body, ends.backs, Some(h));
+        }
+        self.stretch.undecided = false;
+        self.stretch.unstick();
+        self.stretch.open.push(of);
+        self.fb.abandon(mark);
+        self.stretch.back_to(kept);
+        body.bail.set(bail);
+        *budget = left;
+        None
+    }
+
     /// Evaluate the loop `h..end` of `body` from `s`, the state before it; `None` when it does not
     /// evaluate.
     pub(super) fn looped(&mut self, body: &Body<'_, L>, mut s: State, h: usize, end: usize, budget: &mut usize) -> Option<Ends> {
+        if let Some(ends) = self.each_turn(body, &s, h, end, budget) {
+            return Some(ends);
+        }
         s.renew();
         if !s.writes.is_empty() {
             self.flush(body, &mut s, h)?;

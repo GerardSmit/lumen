@@ -272,7 +272,7 @@ pub(super) fn messages() -> Vec<(u32, &'static str)> {
 /// each.
 pub(super) const HELPERS: &[(&str, &str)] = &[
     ("%decorate", "@"), ("%transform", "@"), ("%metadata", "@"), ("%runInitializers", "@"), ("%defineMetadata", "@"),
-    ("%setParent", "super"), ("%privateKey", "#|accessor"), ("%arguments", "arguments"),
+    ("%setParent", "super"), ("%privateKey", "#|accessor"),
 ];
 
 /// The [`PRELUDE`] part with this trigger.

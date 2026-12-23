@@ -96,6 +96,9 @@ pub(super) struct Target {
     pub plain: bool,
 }
 
+/// The helper that makes the object of a list of arguments.
+pub(super) const ARGUMENTS_OBJECT: &str = "%arguments";
+
 /// How the `arguments` of a sloppy function with plain parameters follows them.
 #[derive(Clone, Copy)]
 enum Mapping {
@@ -169,8 +172,9 @@ pub(super) struct Compiler<'a> {
     pub quoted: bool,
     /// The function of the source that each function of the module comes from.
     pub sources: BTreeMap<FuncId, Rc<Function>>,
-    /// The register that receives the `arguments` list of a function that uses it, by function.
-    pub arguments: BTreeMap<FuncId, Reg>,
+    /// The registers that receive the `arguments` list of a function that uses it, and the object made of
+    /// it where the program can change that, by function.
+    pub arguments: BTreeMap<FuncId, (Reg, Option<Reg>)>,
     /// A module function returns the value of its last expression statement.
     pub completes: bool,
     /// The constructors of derived classes.
@@ -445,7 +449,7 @@ impl<'a> Compiler<'a> {
         if uses_arguments {
             let list = self.reg();
             self.emit(Op::RestList { dst: list, tuple: false });
-            self.arguments.insert(at, list);
+            self.arguments.insert(at, (list, None));
             let simple = f.params.iter().all(|p| !p.rest && p.default.is_none() && matches!(p.pattern, Pattern::Ident(_)));
             let mapped = simple && !f.is_strict;
             let names = scope::parameter_names(f);
@@ -455,7 +459,8 @@ impl<'a> Compiler<'a> {
             // changes it; else it is an object of its own whose length is a property.
             if facts.exposed(scope) || assigned(true) {
                 let object = self.reg();
-                self.helper("%arguments", &[list], object);
+                self.helper(ARGUMENTS_OBJECT, &[list], object);
+                self.arguments.insert(at, (list, Some(object)));
                 self.declare_value(scope, ARGUMENTS, object)?;
                 if mapped { mapping = Mapping::Object { object, list }; }
             } else {

@@ -23,7 +23,7 @@ use lumen_vm::bytecode::{Closure, Op as B, Proto};
 use lumen_vm::ir::encode::{self, Out, Placed, Target};
 use lumen_vm::ir::{Arith, Compare, Const, FuncId, Function, Inst, Intrinsic, Library, Module, Op, Position, Reg, Results, Rules, Spread};
 
-use super::function::Compiler;
+use super::function::{Compiler, ARGUMENTS_OBJECT};
 use super::runtime::{code, Native};
 use super::scope::lexical_names;
 use super::scope::Facts;
@@ -154,7 +154,7 @@ struct Unit {
 struct Part {
     functions: BTreeMap<FuncId, Function>,
     main: FuncId,
-    arguments: BTreeMap<FuncId, Reg>,
+    arguments: BTreeMap<FuncId, (Reg, Option<Reg>)>,
     derived: BTreeSet<FuncId>,
     suspends: bool,
     strict: bool,
@@ -422,7 +422,8 @@ fn slot(n: usize) -> Result<u16, String> {
 /// parameters. The receiver of a method moves to register 0 and its parameters one up; the
 /// `arguments` list, the rest list and the arguments after the parameters come from the hidden
 /// registers; a call without a receiver gets an undefined one.
-fn lay_out(f: &mut Function, arguments: Option<Reg>, derived: &BTreeSet<FuncId>) -> Result<Layout, String> {
+fn lay_out(f: &mut Function, arguments: Option<(Reg, Option<Reg>)>, derived: &BTreeSet<FuncId>) -> Result<Layout, String> {
+    let (arguments, object) = arguments.map_or((None, None), |(list, object)| (Some(list), object));
     let method = usize::from(f.traits.method);
     let params = f.params.checked_sub(method).ok_or("a method without a receiver")?;
     let mut reads = vec![false; f.regs.max(f.params)];
@@ -494,6 +495,11 @@ fn lay_out(f: &mut Function, arguments: Option<Reg>, derived: &BTreeSet<FuncId>)
                     put(Op::Const { dst: key, value: Const::Num(k as f64) });
                     put(Op::GetIndex { dst: first + k, on: list, key });
                 }
+            }
+            // The list is that object.
+            Op::GetGlobal { name: Const::Text(name), .. } if name == ARGUMENTS_OBJECT.as_bytes() => {}
+            Op::Call { results: Results::To { first, count: 1 }, .. } if Some(first) == object => {
+                put(Op::Copy { dst: first, src: arguments.ok_or("an object without its list")? });
             }
             Op::Call { callee, receiver: None, args, results } => {
                 let receiver = fresh();

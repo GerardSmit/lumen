@@ -952,6 +952,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     /// as one (`Tr::looped`), so every way into an instruction is known when evaluation reaches it.
     fn region(&mut self, body: &Body<'_, L>, (first, end): (usize, usize), head: Option<usize>, entry: State, budget: &mut usize) -> Ends {
         let q = body.q;
+        let mut deciding = std::mem::take(&mut self.stretch.deciding);
+        let leaves_it = |at: usize, len: usize, target: usize| (first..end).contains(&target) != (first..end).contains(&(at + len));
         let (own, itself) = (body.own.is_some(), body.itself());
         let loops = if own || !self.stretch.on { Vec::new() } else { loops_of(q).unwrap_or_default() };
         let holes: Vec<usize> = self.stretch.holes.iter().filter(|_| own).map(|&k| self.an.insns[k].0).collect();
@@ -1056,12 +1058,19 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             // One way of a branch whose condition is known.
             let flow = flow.map(|(flow, s, i)| {
                 let Flow::Branch(cond, negate, target) = flow else { return (flow, s, i) };
-                let Some(bits) = self.fb.func.const_bits(cond) else { return (flow, s, i) };
+                let Some(bits) = self.fb.func.const_bits(cond) else {
+                    self.stretch.undecided |= deciding && leaves_it(at, i.len as usize, target);
+                    return (flow, s, i);
+                };
+                deciding &= !leaves_it(at, i.len as usize, target);
                 let taken = (bits as u32 != 0) != negate;
                 let goes = if taken { target } else { at + i.len as usize };
                 let out = body.ways.as_ref().is_some_and(|ways| !ways[goes]);
                 (if out { flow } else if taken { Flow::Goto(target) } else { Flow::Next }, s, i)
             });
+            if self.stretch.undecided {
+                break;
+            }
             let mut to = |t: usize, way: (Block, State)| {
                 let ways = if (first..end).contains(&t) && !holes.contains(&t) { &mut pending } else { &mut leaves };
                 ways.entry(t).or_default().push(way);
@@ -1148,7 +1157,11 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 Some((Flow::Ways(ways), _, i)) => {
                     for (b, s) in ways {
                         self.fb.switch_to_block(b);
+                        self.stretch.deciding = deciding;
                         let ends = self.region(body, (at + i.len as usize, end), None, s, budget);
+                        if self.stretch.undecided {
+                            break;
+                        }
                         rets.extend(ends.rets);
                         backs.extend(ends.backs);
                         for (t, ways) in ends.leaves {

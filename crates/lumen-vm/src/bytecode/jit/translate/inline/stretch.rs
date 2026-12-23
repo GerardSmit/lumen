@@ -185,6 +185,12 @@ pub(in crate::bytecode::jit::translate) struct Stretching {
     pub(super) wants: bool,
     /// How many of `State::owed`, the first, the loops around the instruction evaluated keep.
     pub(super) floor: usize,
+    /// The part of a body evaluated next is a turn of a loop that goes on turn by turn, and whether one
+    /// could not: what is known does not decide if there is another.
+    pub(super) deciding: bool,
+    pub(super) undecided: bool,
+    /// Such loops, by their body and first pc.
+    pub(super) open: Vec<(*const u8, usize)>,
 }
 
 /// See [`Stretching::enter`].
@@ -229,6 +235,9 @@ impl Stretching {
             giving: false,
             wants: false,
             floor: 0,
+            deciding: false,
+            undecided: false,
+            open: Vec::new(),
         }
     }
 

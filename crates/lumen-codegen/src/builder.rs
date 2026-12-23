@@ -750,6 +750,9 @@ impl<'a> FunctionBuilder<'a> {
         self.konst(Type::F64, bits, InstData::F64const { bits })
     }
     pub fn unary(&mut self, op: UnaryOp, arg: Value) -> Value {
+        if let (Some(x), ty @ Type::F64) = (self.known(arg), self.func.value_type(arg)) {
+            return self.f64const_bits(crate::eval::unary(op, ty, x));
+        }
         self.push1(InstData::Unary { op, arg })
     }
     pub fn binary(&mut self, op: BinaryOp, a: Value, b: Value) -> Value {
@@ -758,9 +761,13 @@ impl<'a> FunctionBuilder<'a> {
             return a;
         }
         let ty = self.func.value_type(a);
-        if let (Some(x), Some(y), true) = (self.known(a), self.known(b), ty.is_int()) {
+        if let (Some(x), Some(y), true) = (self.known(a), self.known(b), ty.is_int() || ty == Type::F64) {
             if let Some(z) = crate::eval::binary(op, ty, x, y) {
-                return self.iconst(ty, if ty == Type::I32 { z as u32 as i32 as i64 } else { z as i64 });
+                return match ty {
+                    Type::F64 => self.f64const_bits(z),
+                    Type::I32 => self.iconst(ty, z as u32 as i32 as i64),
+                    _ => self.iconst(ty, z as i64),
+                };
             }
         }
         self.push1(InstData::Binary { op, args: [a, b] })
@@ -918,6 +925,9 @@ impl<'a> FunctionBuilder<'a> {
         self.push1(InstData::IntCmp { cc, args: [a, b] })
     }
     pub fn fcmp(&mut self, cc: FloatCC, a: Value, b: Value) -> Value {
+        if let (Some(x), Some(y)) = (self.known(a), self.known(b)) {
+            return self.iconst(Type::I32, crate::eval::fcmp(cc, self.func.value_type(a), x, y) as i64);
+        }
         self.push1(InstData::FloatCmp { cc, args: [a, b] })
     }
     pub fn select(&mut self, cond: Value, if_true: Value, if_false: Value) -> Value {
