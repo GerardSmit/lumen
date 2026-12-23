@@ -1167,7 +1167,8 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
             let v = match *slot {
                 Slot::Entry => continue,
-                Slot::Val(Iv::Reg(x)) if x == r => continue,
+                // What it has in its slot is there already, but the code after may want it in a variable.
+                Slot::Val(Iv::Reg(x)) if x == r && self.an.kind_in(to, r) == Kind::Boxed => continue,
                 Slot::Val(Iv::List(n)) if self.an.kind_in(to, r) == Kind::Boxed => {
                     lists.push((r, n));
                     continue;
