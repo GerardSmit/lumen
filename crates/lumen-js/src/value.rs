@@ -734,10 +734,18 @@ impl Specimen {
     /// differ in anything else.
     fn of(make: impl Fn() -> Gc, head: usize) -> Option<Specimen> {
         let (a, b) = (make(), make());
+        if [&a, &b].iter().any(|o| !matches!(o.borrow().call, Callable::None)) {
+            return None;
+        }
+        const CALL: usize = GC_VALUE_OFFSET + std::mem::offset_of!(Object, call);
+        const _: () = assert!(CALL % 8 == 0 && std::mem::size_of::<Callable>() % 8 == 0);
         let words = |o: &Gc| {
             let at = Gc::as_ptr(o).cast::<u64>();
-            // SAFETY: the box is that long. What it pads its fields with may be anything.
-            (0..head / 8).map(|k| unsafe { at.add(k).read_volatile() }).collect::<Vec<_>>()
+            // SAFETY: the box is that long.
+            let mut words = (0..head / 8).map(|k| unsafe { at.add(k).read_volatile() }).collect::<Vec<_>>();
+            // `Callable::None` is a byte that is 0. Behind it is what the slot held before.
+            words[CALL / 8..][..std::mem::size_of::<Callable>() / 8].fill(0);
+            words
         };
         let from = |o: &Gc, w: u64| (w as usize).wrapping_sub(Gc::as_ptr(o) as usize);
         let head = words(&a).into_iter().zip(words(&b)).map(|(x, y)| match (from(&a, x), from(&b, y)) {
