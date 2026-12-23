@@ -1156,6 +1156,8 @@ impl<L: Lang> Tr<'_, '_, L> {
         let mut lists: Vec<(usize, V)> = Vec::new();
         // The registers that keep something not made yet, and the words that is made of.
         let mut unmade: Vec<(usize, Iv)> = Vec::new();
+        // The registers whose slots have what is read later already.
+        let mut kept = analyze::RegSet::default();
         let mut lent = Lent::default();
         let mut after = s.clone();
         let lost = |r: usize, what: &str| {
@@ -1166,9 +1168,15 @@ impl<L: Lang> Tr<'_, '_, L> {
                 continue;
             }
             let v = match *slot {
-                Slot::Entry => continue,
+                Slot::Entry => {
+                    kept.insert(r);
+                    continue;
+                }
                 // What it has in its slot is there already, but the code after may want it in a variable.
-                Slot::Val(Iv::Reg(x)) if x == r && self.an.kind_in(to, r) == Kind::Boxed => continue,
+                Slot::Val(Iv::Reg(x)) if x == r && self.an.kind_in(to, r) == Kind::Boxed => {
+                    kept.insert(r);
+                    continue;
+                }
                 Slot::Val(Iv::List(n)) if self.an.kind_in(to, r) == Kind::Boxed => {
                     lists.push((r, n));
                     continue;
@@ -1233,7 +1241,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
         }
         // The generic code would have released what these held.
-        let gone = self.an.dirty[first].minus(&self.an.dirty[to]);
+        let gone = self.an.dirty[first].minus(&self.an.dirty[to]).minus(&kept);
         let n = self.n();
         let slots: Vec<usize> = outs.iter().filter(|(_, out)| matches!(out, Out::Slot { .. })).map(|o| o.0).collect();
         let gone: Vec<usize> = gone.iter().filter(|&r| r < n && !slots.contains(&r)).collect();

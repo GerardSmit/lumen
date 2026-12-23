@@ -36,3 +36,33 @@ fn a_parameter_that_is_put_back_unchanged_keeps_its_value() {
         "{}",
     );
 }
+
+#[test]
+fn a_number_given_back_stays_in_a_variable_that_may_hold_anything() {
+    check(
+        "function num(v) { return typeof v === 'number' ? v : typeof v === 'string' ? v.length : v ? 1 : 0; }
+         function first(list, p, q, name) {
+           list = [1, 2, 3];
+           p = num(p);
+           list[0] = 1;
+           if (name === 'none') p = q;
+           if (name !== `p${p}q`) for (let i = 0; i < list.length; i++) name += i;
+           return p;
+         }
+         function second(list, p, q) {
+           list = [1, 2, 3];
+           p = num(p);
+           list[0] = 1;
+           switch (1) { case 'y': p = p ? 1 : q; }
+           if (`p${p}q`) for (let i = 0; i < list.length; i++) last = i;
+           return p;
+         }
+         let last = 0; const seen = {};
+         function note(k, i, x, want) { if (x !== want) (seen[k] ||= []).push(i); }
+         for (let i = 0; i < 3000; i++) {
+           note('first', i, first(0, i / 2, {}, 'k'), i / 2); note('second', i, second(0, i, {}), i);
+         }
+         JSON.stringify(seen)",
+        "{}",
+    );
+}
