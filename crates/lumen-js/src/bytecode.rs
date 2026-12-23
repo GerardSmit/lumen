@@ -505,6 +505,13 @@ impl Chunk {
     /// Seed the rest parameter's slot (if any) from the arguments past the positional ones.
     #[inline]
     #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
+    /// Whether slot `r` has the rest parameter; none when it has not the `arguments` either.
+    #[cfg(feature = "jit")]
+    fn list_in(&self, r: usize) -> Option<bool> {
+        let is = |slot: Option<u16>| slot.is_some_and(|slot| slot as usize == r);
+        if is(self.rest_slot) { Some(true) } else { is(self.arguments_slot).then_some(false) }
+    }
+
     fn seed_rest(&self, i: &mut Interp, slots: &mut [Value], args: &[Value]) {
         if let Some(s) = self.rest_slot {
             // One allocation (a single box for short lists) straight from the argument slice.

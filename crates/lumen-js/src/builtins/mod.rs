@@ -80,6 +80,19 @@ pub(crate) fn default_has_instance(
     Ok(Value::Bool(ab(i.ordinary_has_instance(&this, &arg(a, 0)))?))
 }
 
+/// How the native `f` passes a call of it on, if that is all it does.
+#[cfg_attr(not(feature = "compiler"), allow(dead_code))]
+pub(crate) fn passed_call(f: NativeFn) -> Option<lumen_vm::bytecode::PassedCall> {
+    use lumen_vm::bytecode::{PassedArgs, PassedCall};
+    let of = |callee, how| PassedCall { callee, receiver: callee + 1, args: callee + 2, how };
+    match f as usize {
+        f if f == function_proto::nf_function_call as NativeFn as usize => Some(of(0, PassedArgs::Each)),
+        f if f == nf_function_apply as NativeFn as usize => Some(of(0, PassedArgs::List { optional: true })),
+        f if f == reflect::reflect_apply as NativeFn as usize => Some(of(1, PassedArgs::List { optional: false })),
+        _ => None,
+    }
+}
+
 /// `Function.prototype.apply`.
 pub(crate) fn nf_function_apply(
     i: &mut Interp,

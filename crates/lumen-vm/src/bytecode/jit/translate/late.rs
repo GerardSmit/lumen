@@ -21,7 +21,7 @@ pub(super) fn window<L: Lang>(p: &Proto<L>, aot: bool) -> Option<Window> {
     let mut w = Window { nil: RegSet::default(), scratch: RegSet::default() };
     let params = p.nparams as usize;
     let of = |r| L::jit_entry_reg(p, r, params);
-    if params > 0 && of(0) == EntryReg::Unknown {
+    if params > 0 && of(0) == EntryReg::Unknown || (0..p.max_stack.into()).any(|r| matches!(of(r), EntryReg::List { .. })) {
         return None;
     }
     for r in params..p.max_stack as usize {
@@ -134,7 +134,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 EntryReg::Nil | EntryReg::Receiver | EntryReg::ReceiverTagged(_) => nils.push(r),
                 EntryReg::Unknown if r < n => nils.push(r),
                 EntryReg::Unknown => break,
-                EntryReg::Arg(_) => return None,
+                EntryReg::Arg(_) | EntryReg::List { .. } => return None,
             }
         }
         Some(Late { q, count: late.count, nils, receiver, stand: None })

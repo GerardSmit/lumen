@@ -4,9 +4,9 @@
 
 #[cfg(feature = "jit")]
 use super::jit::{self, Outcome};
-use super::run::{dispatch, eager, enter, enter_quick, native_sync, ret_move, write_callee, Exit};
+use super::run::{dispatch, eager, enter, enter_quick, native_sync, pass_on, ret_move, write_callee, Exit};
 #[cfg(feature = "jit")]
-use super::run::{finish_native, note_tail, other, pop_return};
+use super::run::{builtin, finish_native, note_tail, other, pop_return};
 use super::{Closure, Lang, NativeCall, NativeRet, CallOther, Callee, Proto, VmError};
 use super::stack::Stack;
 use super::step;
@@ -102,6 +102,8 @@ pub struct Thread<L: Lang> {
     pub(super) out: Vec<L::Value>,
     /// Extra resume values after the one in `Resume::Next`.
     pub(super) extra: Vec<L::Value>,
+    /// Where the elements of a list go that a call passes on ([`Lang::passed_list`]). Empty in between.
+    pub(super) passed: Vec<L::Value>,
     /// Where resume values land: `(slot, want)`.
     pub(super) resume: Option<(usize, i32)>,
     /// Dispatch loops running on this thread.
@@ -158,6 +160,7 @@ impl<L: Lang> Thread<L> {
             handlers: Stack::new(),
             out,
             extra: Vec::new(),
+            passed: Vec::new(),
             resume: None,
             nest: 0,
             limit: 0,
@@ -741,6 +744,10 @@ fn invoke<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usize, mut nargs: usi
                 }
             }
             Callee::Other => {
+                if let Some(n) = pass_on(lang, th, func, nargs, false) {
+                    nargs = n;
+                    continue;
+                }
                 th.floor = func + 1;
                 th.top = func + 1 + nargs;
                 match lang.call_other(th, NativeCall { func, nargs }) {
@@ -778,7 +785,15 @@ pub(super) fn call_at<L: Lang>(
     want: i32,
     call: Option<(&Proto<L>, usize)>,
 ) -> Result<(), (L::Value, bool)> {
+    let mut again = false;
     loop {
+        let callee = L::callee(&th.stack[func]);
+        if again && (L::MATH || L::NATIVE_LEAVES) && matches!(callee, Callee::Native | Callee::Other) {
+            // SAFETY: the window is in the stack.
+            if call.is_some_and(|(p, pc)| unsafe { builtin(lang, th, p, pc, func, nargs, want) }) {
+                return Ok(());
+            }
+        }
         match L::callee(&th.stack[func]) {
             Callee::Closure(c) => {
                 let c = c as *const Closure<L>;
@@ -815,7 +830,7 @@ pub(super) fn call_at<L: Lang>(
                     unsafe { finish_native(th, func, n, want) };
                     return Ok(());
                 }
-                Ok(CallOther::Retry { nargs: n }) => nargs = n,
+                Ok(CallOther::Retry { nargs: n }) => (nargs, again) = (n, true),
                 Err(e) => return Err((e, true)),
             },
         }

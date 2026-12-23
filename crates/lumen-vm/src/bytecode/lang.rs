@@ -59,6 +59,28 @@ pub enum CallOther {
     Retry { nargs: usize },
 }
 
+/// A call that is one of another value it has: what is called passes it on, as a method that calls its
+/// receiver does. Places count the values of a call from the receiver, 0, and the first argument, 1; one
+/// that is not there has the empty value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PassedCall {
+    /// What is called, and what becomes its receiver.
+    pub callee: u8,
+    pub receiver: u8,
+    /// Where its arguments are.
+    pub args: u8,
+    pub how: PassedArgs,
+}
+
+/// What a [`PassedCall`] finds at the place of its arguments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PassedArgs {
+    /// The first of them, and the others behind it.
+    Each,
+    /// A list of them. None is an empty one if it is `optional`.
+    List { optional: bool },
+}
+
 /// [`Lang::frame_enter`]: the call a frame was pushed for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FrameEntry {
@@ -634,6 +656,26 @@ pub trait Lang: Sized + 'static {
     fn call_other(&mut self, th: &mut Thread<Self>, call: NativeCall) -> Result<CallOther, Self::Value> {
         let f = th.slot(call.func).clone();
         Err(self.vm_error(VmError::NotCallable(&f)))
+    }
+
+    /// How `f`, a value of kind [`Callee::Other`], passes a call of it on, if it does. The answer depends
+    /// only on `f`. Such a call is made as the one it stands for, without [`Lang::call_other`], unless its
+    /// values do not allow that.
+    #[inline]
+    fn passes_call(&self, f: &Self::Value) -> Option<PassedCall> {
+        let _ = f;
+        None
+    }
+    /// Whether a passed call of `f`, of kind [`Callee::Other`], is made as any other call of it.
+    fn takes_passed(&self, f: &Self::Value) -> bool {
+        let _ = f;
+        false
+    }
+    /// Add the elements of `list` to `to` for a [`PassedArgs::List`], where reading them runs no code:
+    /// whether it does.
+    fn passed_list(&self, list: &Self::Value, optional: bool, to: &mut Vec<Self::Value>) -> bool {
+        let _ = (list, optional, to);
+        false
     }
 
     /// Write the code of `f`, a [`Callee::Shell`], which something calls. An error is thrown at the call.
@@ -1496,6 +1538,13 @@ pub trait Lang: Sized + 'static {
     fn jit_entry_reg(p: &Proto<Self>, r: usize, nargs: usize) -> EntryReg {
         let _ = (p, r, nargs);
         EntryReg::Unknown
+    }
+    /// The list of so many values that register `r` of `p` holds at entry ([`EntryReg::List`]). A call
+    /// makes a new one.
+    #[cfg(feature = "jit")]
+    fn jit_entry_list(p: &Proto<Self>, r: usize, count: usize) -> Option<std::rc::Rc<dyn super::jit::RecordKind>> {
+        let _ = (p, r, count);
+        None
     }
     /// Whether and when prototypes compile; read at frame entries, so keep it cheap.
     #[inline(always)]

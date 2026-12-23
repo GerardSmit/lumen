@@ -969,31 +969,28 @@ impl Lang for JsLang {
         self.lift(r)
     }
 
+    #[inline]
+    fn passes_call(&self, f: &Value) -> Option<lumen_vm::bytecode::PassedCall> {
+        self.0.leaf_native(f).and_then(crate::builtins::passed_call)
+    }
+
+    fn takes_passed(&self, f: &Value) -> bool {
+        f.is_callable()
+    }
+
+    fn passed_list(&self, list: &Value, optional: bool, to: &mut Vec<Value>) -> bool {
+        match list {
+            Value::Undefined | Value::Null => optional,
+            Value::Obj(list) => self.0.plain_elements(list, to),
+            _ => false,
+        }
+    }
+
     fn call_other(&mut self, th: &mut JsThread, call: NativeCall) -> Result<CallOther, Value> {
         let callee = th.slot(call.func);
         let this = th.slot(call.func - 1).clone();
         let site = self.call_site(th);
         let leaf = self.0.leaf_native(callee);
-        // `f.call(receiver, ...args)` of a function with a frame runs `f` in a frame of this
-        // thread, as a direct call would, instead of nesting a run of the VM under the native.
-        if leaf.is_some_and(|f| f as usize == crate::builtins::function_proto::nf_function_call as crate::value::NativeFn as usize) {
-            if let Value::Obj(target) = &this {
-                let r = super::ensure_written(&mut self.0, &this);
-                self.lift(r)?;
-                if super::direct_closure(target).is_some() {
-                    let (first, n) = (call.first(), call.nargs);
-                    let receiver = if n > 0 { th.slot(first).clone() } else { Value::Undefined };
-                    for k in 1..n {
-                        let v = th.slot(first + k).clone();
-                        th.set_slot(first + k - 1, v);
-                    }
-                    if n > 0 { th.set_slot(first + n - 1, Value::Undefined); }
-                    th.set_callee(&call, this);
-                    th.window_mut(call.func - 1, call.func)[0] = receiver;
-                    return Ok(CallOther::Retry { nargs: n.saturating_sub(1) });
-                }
-            }
-        }
         let outer = std::mem::take(&mut self.0.vm_shared.callbacks);
         #[cfg(feature = "compiler")]
         {
@@ -1329,8 +1326,8 @@ impl Lang for JsLang {
 
     #[cfg(feature = "jit")]
     #[inline]
-    fn native_called(&self, _: &Value, _: &[Value]) -> Option<usize> {
-        Some(0)
+    fn native_called(&self, f: &Value, _: &[Value]) -> Option<usize> {
+        self.passes_call(f).is_none().then_some(0)
     }
 
     #[cfg(feature = "jit")]
@@ -1406,18 +1403,21 @@ impl Lang for JsLang {
 
     #[cfg(feature = "jit")]
     fn jit_entry_reg(p: &lumen_vm::bytecode::Proto<Self>, r: usize, nargs: usize) -> lumen_vm::bytecode::jit::EntryReg {
-        use super::translate::{FN_ARROW, FN_PLAIN, FN_STRICT};
+        use super::translate::{FN_ARROW, FN_KNOWN, FN_STRICT, FN_SUSPENDS};
         use lumen_vm::bytecode::jit::EntryReg;
         let flags = p.data.fn_flags.get();
         let chunk = p.data.chunk();
-        if flags & FN_PLAIN == 0 {
+        if flags & (FN_KNOWN | FN_SUSPENDS) != FN_KNOWN {
             return EntryReg::Unknown;
         }
         if r < chunk.n_params {
             return if r < nargs { EntryReg::Arg(r) } else { EntryReg::Nil };
         }
         if r < chunk.n_slots {
-            return EntryReg::Nil;
+            return match chunk.list_in(r) {
+                Some(rest) => EntryReg::List { from: if rest { chunk.n_params } else { 0 }, function: !rest && names_function(p) },
+                None => EntryReg::Nil,
+            };
         }
         if r > chunk.n_slots || flags & FN_ARROW != 0 {
             return EntryReg::Unknown;
@@ -1428,6 +1428,12 @@ impl Lang for JsLang {
         } else {
             EntryReg::ReceiverTagged(super::emit::TAG_OBJ)
         }
+    }
+
+    #[cfg(feature = "jit")]
+    fn jit_entry_list(p: &lumen_vm::bytecode::Proto<Self>, r: usize, count: usize) -> Option<std::rc::Rc<dyn lumen_vm::bytecode::jit::RecordKind>> {
+        use super::emit::records::{Arguments, List};
+        Some(if p.data.chunk().list_in(r)? { std::rc::Rc::new(List(count)) } else { std::rc::Rc::new(Arguments { count, callee: names_function(p) }) })
     }
 
     #[cfg(feature = "jit")]
@@ -2062,6 +2068,12 @@ pub(crate) fn field_text(p: &lumen_vm::bytecode::Proto<JsLang>, k: usize) -> Opt
         Value::Str(s) => Some(s.as_str()),
         _ => None,
     }
+}
+
+/// Whether the `arguments` of the function `p` have it as their `callee`.
+#[cfg(feature = "jit")]
+fn names_function(p: &lumen_vm::bytecode::Proto<JsLang>) -> bool {
+    p.data.ir.as_ref().is_some_and(|ir| crate::interpreter::names_callee(&ir.func))
 }
 
 /// Where an object of variant `c` keeps the payload of its `Callable`, past the object's handle

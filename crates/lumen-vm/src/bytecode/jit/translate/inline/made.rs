@@ -5,7 +5,7 @@ use super::*;
 use crate::bytecode::insn::{a_of, b_of};
 use crate::bytecode::jit::frozen::StandIn;
 use crate::bytecode::jit::steps::{h_fill_cell, h_make_cell, h_make_fn, FnSite, HFillCell, HMakeCell, HMakeFn};
-use crate::bytecode::jit::{GlobalPlace, RecordKind, SlotLayout, WordFn, WordGives};
+use crate::bytecode::jit::{GlobalPlace, RecordKind, SlotLayout, WordFn, WordGives, MOST_VALUES};
 use crate::bytecode::{Insn, CAPTURE_REG};
 
 /// An object a stretch makes for a place that keeps it.
@@ -182,6 +182,16 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     /// What `inner` returns, run from `s`, which then has its effects too.
     pub(super) fn descend(&mut self, inner: &Body<'_, L>, s: &mut State, budget: &mut usize) -> Option<Iv> {
         let env = std::mem::replace(&mut s.env, vec![Slot::Entry; inner.q.max_stack as usize]);
+        // The lists of its arguments are there from the start: both ways of a branch have the same one.
+        for r in 0..if self.stretch.on { s.env.len() } else { 0 } {
+            let EntryReg::List { from, function } = L::jit_entry_reg(inner.q.whole(), r, inner.args.len()) else { continue };
+            let mut fields = inner.args.get(from..).unwrap_or_default().to_vec();
+            let Some(of) = L::jit_entry_list(inner.q.whole(), r, fields.len()).filter(|_| fields.len() <= MOST_VALUES) else { continue };
+            if function {
+                fields.push(inner.func?);
+            }
+            s.env[r] = Slot::Val(self.record(of, fields));
+        }
         let (v, after) = self.walk(inner, s.clone(), budget)?;
         *s = State { env, ..after };
         Some(v)
@@ -1144,7 +1154,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         self.guard_stand_in([callee, recv, args[0]], &site, op, stand, body.bail.get())?;
         args.push(recv);
         let function = Iv::Word(self.i64c(stand.word as i64), Self::words()?);
-        self.call_words(body, s, super::words::Call { at, i, to: Some(stand.function()), callee: function, sure: true, recv: None, args })
+        self.call_words(body, s, super::words::Call { at, i, to: Some(stand.function()), callee: function, sure: true, passes: false, recv: None, args })
     }
 
     /// The call at `at` of `body` of the element walk `op` over `recv` with the function `e`, which has

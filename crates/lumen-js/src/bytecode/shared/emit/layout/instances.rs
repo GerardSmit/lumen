@@ -166,6 +166,11 @@ impl RecordKind for Instances {
         self.family.names.get()?.get(self.named(q, k)?.0)?.value
     }
 
+    fn inherits(&self, view: *const u8, q: *const u8, k: usize) -> Option<u64> {
+        let (name, None) = self.named(q, k)? else { return None };
+        super::word_of(&facts::lookup(&object_of(self.family.proto)?, name, View::at(view).given.as_ref()?)?)
+    }
+
     fn grown(&self, view: *const u8, q: *const u8, k: usize, cells: *const u8) -> Option<Rc<dyn RecordKind>> {
         let name = self.named(q, k)?.0;
         if self.keys.len() == INLINE_PROPS_MAX || !self.family.names.get()?.get(name)?.creates {

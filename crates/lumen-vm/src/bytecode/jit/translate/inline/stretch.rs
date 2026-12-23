@@ -1535,7 +1535,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// Guard that a loop over `v` steps by index.
     pub(super) fn steps_by_index(&mut self, seq: &SequenceSpec<L>, host: &L::JitView, v: Iv, bail: Block) -> Option<()> {
         if let Iv::Rec(r) = v {
-            return self.stretch.records[r].of.list().then(|| (seq.usual)(&mut self.fb, host, &mut self.pins, bail))?;
+            return self.stretch.records[r].of.steps().then(|| (seq.usual)(&mut self.fb, host, &mut self.pins, bail))?;
         }
         let on = self.value_addr(v, L::JIT_ELEM?.tags, bail)?;
         (seq.steps)(&mut self.fb, host, &mut self.pins, on, bail)
@@ -1543,11 +1543,12 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// The element of the unmade list `r` that `index` names, when that is known; none past the end.
     pub(super) fn unmade_element(&self, r: usize, index: Iv) -> Option<Option<Iv>> {
-        let rec = self.stretch.records.get(r).filter(|r| r.of.list())?;
+        let rec = self.stretch.records.get(r)?;
+        let elements = rec.fields.get(..rec.of.elements()?)?;
         let Iv::Num(x) = index else { return None };
         let at = f64::from_bits(self.fb.func.const_bits(x)?);
         let k = at as usize;
-        (k as f64 == at).then(|| rec.fields.get(k).copied())
+        (k as f64 == at).then(|| elements.get(k).copied())
     }
 
     /// The step `i` of a loop over the unmade list `r` at `position`.
@@ -1733,6 +1734,10 @@ impl<L: Lang> Tr<'_, '_, L> {
                 },
             });
         }
+        // Reading an element that is not there finds what the list inherits.
+        if make.of.elements().is_some() && fields.iter().any(|&v| self.is_hole(v)) {
+            return None;
+        }
         let flags = make.by.map_or_else(|| Rc::from([]), |by| by.flags.into());
         self.stretch.records.push(Record { of: make.of, flags, fields, pc: self.stretch.step });
         let dst = make.dst as usize;
@@ -1741,6 +1746,11 @@ impl<L: Lang> Tr<'_, '_, L> {
         }
         Self::set(s, dst, Iv::Rec(self.stretch.records.len() - 1))?;
         Some(make.next.map_or(Flow::Next, Flow::Goto))
+    }
+
+    /// Whether `v` is known to be the hole of its encoding.
+    fn is_hole(&self, v: Iv) -> bool {
+        matches!(v, Iv::Word(w, words) if self.fb.func.const_bits(w) == Some(words.layout.hole))
     }
 
     /// The object of `fields` that is one of `of`, which nothing else makes.
@@ -1770,6 +1780,9 @@ impl<L: Lang> Tr<'_, '_, L> {
         let (rec, name) = (&self.stretch.records[r], q.at().cast());
         if let Some(at) = rec.of.field(name, k) {
             return rec.fields.get(at).copied();
+        }
+        if let Some(n) = rec.of.elements().filter(|_| rec.of.counts(name, k)) {
+            return Some(Iv::Num(self.fb.f64const(n as f64)));
         }
         let steady = rec.of.inherited(std::ptr::from_ref(self.host?).cast(), name, k)?;
         let flags = rec.flags.clone();

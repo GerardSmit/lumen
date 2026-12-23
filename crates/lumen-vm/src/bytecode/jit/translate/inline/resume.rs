@@ -258,6 +258,8 @@ unsafe fn remade<L: Lang>(lang: &mut L, th: &mut Thread<L>, r: &Resume) -> Resul
         }
         let mut writes: Vec<(usize, Source)> = level.regs.clone();
         if let Some(call) = &level.call {
+            // One that was passed on may have more arguments than the caller has registers.
+            th.ensure(base + call.a + 1 + call.args.len());
             writes.extend(call.recv.map(|v| (call.a - 1, v)));
             writes.push((call.a, call.callee));
             writes.extend(call.args.iter().enumerate().map(|(n, &v)| (call.a + 1 + n, v)));

@@ -46,6 +46,8 @@ pub(super) struct Call<'a, L: Lang> {
     pub(super) callee: Iv,
     /// The callee is of it for sure.
     pub(super) sure: bool,
+    /// The callee passes the call on.
+    pub(super) passes: bool,
     pub(super) recv: Option<Iv>,
     pub(super) args: Vec<Iv>,
 }
@@ -224,12 +226,12 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     /// Make the call `call` of `body` on words.
     pub(super) fn call_words(&mut self, body: &Body<'_, L>, s: &mut State, call: Call<'_, L>) -> Option<Flow> {
         let (late, spec, words) = (L::JIT_LATE?, L::JIT_FUNCTION?, Self::words()?);
-        let Call { at, i, to, callee, sure, recv, args } = call;
+        let Call { at, i, to, callee, sure, passes, recv, args } = call;
         if !self.may_call(body) || !self.takes() {
             return None;
         }
-        // One that a native runs for, or that does more than call, the helper makes.
-        let direct = (late.site)(body.q.whole(), at) && body.q.jit.native_at(at).is_none() && body.q.jit.math_at(at).is_none();
+        // One that a native runs for or passes on, or that does more than call, the helper makes.
+        let direct = !passes && (late.site)(body.q.whole(), at) && body.q.jit.native_at(at).is_none() && body.q.jit.math_at(at).is_none();
         let (a, next, bail) = (i.a(), at + i.len as usize, body.bail.get());
         let mut operands = vec![callee, recv.unwrap_or(Iv::Nil)];
         operands.extend(&args);

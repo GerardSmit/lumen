@@ -13,10 +13,10 @@ use lumen_common::fasthash::{FastMap, FastSet};
 
 use super::super::insn::{decode, Insn};
 use super::super::op::Op;
-use super::super::{Callee, Closure, Lang, Proto, IC_WAYS};
+use super::super::{Callee, Closure, Lang, PassedArgs, PassedCall, Proto, IC_WAYS};
 use super::profile::Samples;
 use super::translate::{self, Hints, MAX_DEPTH, MAX_WORDS};
-use super::{caches, Given, MathSite, NativeSite, NativeUse, RecordMake, Sample, WordFn, CALL_WORDS};
+use super::{caches, EntryReg, Given, MathSite, NativeSite, NativeUse, PassSite, RecordKind, RecordMake, Sample, WordFn, CALL_WORDS};
 use crate::exec::IcCopies;
 use crate::value::VmValue;
 
@@ -114,6 +114,62 @@ pub(super) struct Settled<L: Lang> {
     pub bound: Rc<[u64; CALL_WORDS]>,
 }
 
+/// What a register is taken to hold: the value of a word, or an object that code makes.
+#[derive(Clone)]
+enum Held {
+    Word(u64),
+    Of(Rc<dyn RecordKind>),
+}
+
+impl Held {
+    fn same(&self, other: &Held) -> bool {
+        match (self, other) {
+            (Held::Word(a), Held::Word(b)) => a == b,
+            (Held::Of(a), Held::Of(b)) => a.alike(&**b),
+            _ => false,
+        }
+    }
+
+    fn word(&self) -> Option<u64> {
+        if let Held::Word(w) = self { Some(*w) } else { None }
+    }
+}
+
+/// What the registers are taken to hold on the way through a function.
+#[derive(Default)]
+struct Registers {
+    held: Vec<(usize, Held)>,
+    /// What a register holds from an instruction further on.
+    later: Vec<(usize, usize, Held)>,
+}
+
+impl Registers {
+    fn at(&self, r: usize) -> Option<&Held> {
+        self.held.iter().find(|h| h.0 == r).map(|h| &h.1)
+    }
+
+    fn word(&self, r: usize) -> Option<u64> {
+        self.at(r)?.word()
+    }
+
+    fn put(&mut self, r: usize, what: Held) {
+        self.held.retain(|h| h.0 != r);
+        self.held.push((r, what));
+    }
+
+    fn come_to(&mut self, pc: usize) {
+        while let Some(k) = self.later.iter().position(|l| l.0 == pc) {
+            let (_, r, what) = self.later.swap_remove(k);
+            self.put(r, what);
+        }
+    }
+
+    fn forget(&mut self, written: Option<Vec<(usize, usize)>>) {
+        let Some(written) = written else { return self.held.clear() };
+        self.held.retain(|&(r, _)| !written.iter().any(|&(first, n)| (first..first.saturating_add(n)).contains(&r)));
+    }
+}
+
 /// The function that did the work of a native ([`Thread::note_stand_in`](super::super::Thread::note_stand_in)).
 pub(super) struct StandIn<L: Lang> {
     f: *const Frozen<L>,
@@ -186,6 +242,10 @@ pub(super) struct Frozen<L: Lang> {
     captured: Option<Captured<L>>,
     /// By pc.
     settled: Vec<(u32, Settled<L>)>,
+    /// The calls that a value of this word passes on, by pc.
+    passes: Vec<(u32, u64, PassedCall)>,
+    /// The words of the values that instructions were read to give, by pc.
+    gave: Vec<(u32, u64)>,
     /// What [`Lang::jit_look_new`] gave, by pc.
     makes: Vec<(u32, RecordMake<L>)>,
     /// [`Lang::jit_own_key`] of the instructions with one, by pc.
@@ -232,6 +292,8 @@ impl<L: Lang> Frozen<L> {
             functions: Vec::new(),
             captured: None,
             settled: Vec::new(),
+            passes: Vec::new(),
+            gave: Vec::new(),
             makes: Vec::new(),
             own_keys: p.insns().filter_map(|(pc, i)| Some((pc as u32, own_key(p, &i)?))).collect(),
         }
@@ -282,6 +344,21 @@ impl<L: Lang> Frozen<L> {
         self.settled.iter().find(|(at, s)| *at as usize == pc && s.word == word).map(|(_, s)| s)
     }
 
+    /// The functions that code may have for the callee of the call at `pc`.
+    pub fn settled_at(&self, pc: usize) -> impl Iterator<Item = &Frozen<L>> {
+        self.settled.iter().filter(move |(at, _)| *at as usize == pc).map(|(_, s)| s.function())
+    }
+
+    /// How the value of `word` passes the call at `pc` on, if it does.
+    pub fn passes(&self, pc: usize, word: u64) -> Option<PassedCall> {
+        self.passes.iter().find(|p| p.0 as usize == pc && p.1 == word).map(|p| p.2)
+    }
+
+    /// Whether the call at `pc` may be one that what it calls passes on.
+    pub fn may_pass(&self, pc: usize) -> bool {
+        self.passes.iter().any(|p| p.0 as usize == pc) || self.jit.passed_on(pc)
+    }
+
     /// [`Lang::jit_own_key`] of the instruction at `pc`.
     pub fn own_key(&self, pc: usize) -> Option<(u8, usize)> {
         self.own_keys.iter().find(|k| k.0 as usize == pc).map(|k| k.1)
@@ -327,6 +404,7 @@ pub(super) struct Seen<L: Lang> {
     pub(super) cells: *const Cell<Sample>,
     pub(super) declined: Box<[u8]>,
     pub(super) natives: Vec<NativeSite>,
+    pub(super) passes: Vec<PassSite>,
     pub(super) math: Vec<MathSite>,
     pub(super) callees: Vec<(u32, *const Frozen<L>)>,
     pub(super) stand_ins: Vec<(u32, StandIn<L>)>,
@@ -353,6 +431,16 @@ impl<L: Lang> Seen<L> {
     /// The native every call so far of the instruction ending at `last` ran.
     pub fn native_at(&self, last: usize) -> Option<NativeSite> {
         self.natives.iter().find(|m| m.last as usize == last).cloned()
+    }
+
+    /// What passed every call so far of the instruction ending at `last` on, and how.
+    pub fn passes_at(&self, last: usize) -> Option<(&PassSite, PassedCall)> {
+        self.passes.iter().find(|p| p.last as usize == last).and_then(|p| Some((p, p.call?)))
+    }
+
+    /// Whether calls of the instruction ending at `last` were passed on.
+    pub fn passed_on(&self, last: usize) -> bool {
+        self.passes.iter().any(|p| p.last as usize == last)
     }
 
     /// Whether the instruction ending at `last` called only natives that have nothing to run in place.
@@ -415,6 +503,9 @@ const MOST_LOOKS: usize = 4;
 /// it does at first may.
 const NEAR: usize = 2 * MAX_WORDS;
 
+/// How often the functions of a unit are looked at for what a call gives them.
+const MOST_GIVEN: usize = 64;
+
 /// A function that is compiled and those that building may look into.
 pub(super) struct Unit<L: Lang> {
     /// The function first.
@@ -432,6 +523,8 @@ pub(super) struct Unit<L: Lang> {
     pub own: Option<Rc<[u64; CALL_WORDS]>>,
     /// [`Lang::jit_apart`].
     apart: bool,
+    /// What calls give the registers of functions, by index of the function.
+    given_to: Vec<(usize, Vec<(usize, Held)>)>,
     pub view: L::JitView,
 }
 
@@ -453,6 +546,7 @@ impl<L: Lang> Unit<L> {
             given: Rc::new(Given::new(p, bare)),
             own: None,
             apart: false,
+            given_to: Vec::new(),
             view: Default::default(),
         }
     }
@@ -492,10 +586,17 @@ impl<L: Lang> Unit<L> {
             }
             unit.capture(0, c);
         }
-        let mut k = 0;
-        while k < unit.all.len() {
-            unit.look(lang, k);
-            k += 1;
+        let (mut seen, mut given) = (0, 0);
+        loop {
+            if seen < unit.all.len() {
+                unit.look(lang, seen);
+                seen += 1;
+            } else if let Some((k, held)) = unit.given_to.get(given).cloned() {
+                unit.walk(lang, k, Registers { held, ..Registers::default() }, false);
+                given += 1;
+            } else {
+                break;
+            }
         }
         lang.jit_looked(&mut unit.view);
         unit
@@ -556,8 +657,11 @@ impl<L: Lang> Unit<L> {
         });
     }
 
-    /// The call at `pc` of `p`, function `k`, whose callee is the value of `word`.
-    fn settle(&mut self, lang: &mut L, (k, p): (usize, &Proto<L>), pc: usize, last: usize, word: u64) {
+    /// The call at `pc` of `p`, function `k`, whose callee is the value of `word`. `gives`: what its receiver,
+    /// 0, and its arguments are taken to be, of which it has so many.
+    fn settle(
+        &mut self, lang: &mut L, (k, p): (usize, &Proto<L>), (pc, last): (usize, usize), word: u64, gives: &dyn Fn(usize) -> Option<Held>, count: usize,
+    ) {
         let Some(v) = self.values.get(&word).cloned() else { return };
         let v = &v;
         let Callee::Closure(c) = L::callee(v) else { return };
@@ -567,6 +671,10 @@ impl<L: Lang> Unit<L> {
         let f = self.add(&q.clone(), Some(q), self.all[k].depth + 1);
         // SAFETY: as in `find`.
         let at = self.known[&unsafe { (*f).at() }];
+        self.give(at, gives, count);
+        if self.all[k].settled(pc, word).is_some() {
+            return;
+        }
         match self.all[at].captured() {
             // It is for the closure looked at first.
             Some(first) if !std::iter::zip(&first.values, &c.upvals).all(|(a, b)| same(a, b)) => return,
@@ -577,16 +685,39 @@ impl<L: Lang> Unit<L> {
         self.all[k].settled.push((pc as u32, Settled { word, f, bound }));
     }
 
-    /// Add what function `k` of the unit refers to.
-    fn look(&mut self, lang: &mut L, k: usize) {
+    /// Have function `k` looked at for a call that gives it what `gives` says ([`Unit::settle`]).
+    fn give(&mut self, k: usize, gives: &dyn Fn(usize) -> Option<Held>, count: usize) {
         let f = &self.all[k];
-        let (depth, inner) = (f.depth, f.depth + 1);
-        if depth >= MAX_DEPTH || depth != 0 && (f.vararg || f.bind) {
+        if self.given_to.len() == MOST_GIVEN || f.vararg || f.bind {
             return;
         }
-        let near = if depth == 0 || f.code.len() <= MAX_WORDS { usize::MAX } else { NEAR };
+        let entry = |r: usize| match L::jit_entry_reg(f.whole(), r, count) {
+            EntryReg::Arg(n) => gives(1 + n),
+            EntryReg::Receiver | EntryReg::ReceiverTagged(_) => gives(0),
+            _ => None,
+        };
+        let held: Vec<(usize, Held)> = (0..f.max_stack as usize).filter_map(|r| Some((r, entry(r)?))).collect();
+        let same = |other: &[(usize, Held)]| other.len() == held.len() && other.iter().zip(&held).all(|(a, b)| a.0 == b.0 && a.1.same(&b.1));
+        if !held.is_empty() && !self.given_to.iter().any(|(of, other)| *of == k && same(other)) {
+            self.given_to.push((k, held));
+        }
+    }
+
+    /// The code words of function `k` that are looked into; none when it does not run in place.
+    fn near(&self, k: usize) -> Option<usize> {
+        let f = &self.all[k];
+        if f.depth >= MAX_DEPTH || f.depth != 0 && (f.vararg || f.bind) {
+            return None;
+        }
+        Some(if f.depth == 0 || f.code.len() <= MAX_WORDS { usize::MAX } else { NEAR })
+    }
+
+    /// Add what function `k` of the unit refers to.
+    fn look(&mut self, lang: &mut L, k: usize) {
+        let Some(near) = self.near(k) else { return };
+        let (p, inner) = (self.all[k].proto, self.all[k].depth + 1);
         // SAFETY: the unit keeps it, or its caller does.
-        let p = unsafe { &*f.proto };
+        let p = unsafe { &*p };
         for (last, q) in p.jit.callees::<L>() {
             if (last as usize) < near {
                 let q = self.add(&q.clone(), Some(q), inner);
@@ -613,11 +744,44 @@ impl<L: Lang> Unit<L> {
                 self.all[k].jit.several.push((last, of));
             }
         }
-        // The values that registers were read to hold.
-        let mut held: Vec<(usize, u64)> = Vec::new();
+        self.walk(lang, k, Registers::default(), true);
+    }
+
+    /// Go through function `k`, whose registers hold `held` at first, for the calls in it and what they
+    /// call. `first`: nothing was read of it yet.
+    fn walk(&mut self, lang: &mut L, k: usize, mut held: Registers, first: bool) {
+        let Some(near) = self.near(k) else { return };
+        let (p, inner) = (self.all[k].proto, self.all[k].depth + 1);
+        // SAFETY: as in `Unit::look`.
+        let p = unsafe { &*p };
         for (pc, i) in p.insns().take_while(|&(pc, _)| pc < near) {
-            let of = |r: usize| held.iter().find(|h| h.0 == r).map(|h| h.1);
+            held.come_to(pc);
+            let moves = match i.op() {
+                Some(Op::Move) => Some((i.a(), i.b())),
+                None => match L::jit_ext(&i) {
+                    super::ExtJit::Move { dst, src, .. } => Some((dst.into(), src.into())),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some((to, from)) = moves {
+                match held.at(from).cloned() {
+                    Some(what) => held.put(to, what),
+                    None => held.forget(Some(vec![(to, 1)])),
+                }
+                continue;
+            }
+            let of = |r: usize| held.word(r);
             let got = match i.op() {
+                Some(Op::Call) => {
+                    self.look_call(lang, (k, p), (pc, &i), &held);
+                    None
+                }
+                Some(Op::GetField) if !first && held.at(i.b()).is_some() => match held.at(i.b()) {
+                    Some(Held::Of(kind)) => kind.inherits(std::ptr::from_ref(&self.view).cast(), std::ptr::from_ref(p).cast(), i.k()),
+                    _ => lang.jit_look(&mut self.view, p, pc, &i, of(i.b())),
+                },
+                Some(_) if !first => self.all[k].gave.iter().find(|g| g.0 as usize == pc).map(|g| g.1),
                 Some(Op::NewClosure) => {
                     let child = &p.protos[i.du()];
                     if L::CALL_FEEDBACK && !child.shell && child.code.len() <= NEAR {
@@ -634,7 +798,6 @@ impl<L: Lang> Unit<L> {
                     }
                     None
                 }
-                Some(Op::Move) => of(i.b()),
                 Some(Op::GetUpval) => self.all[k].captured().and_then(|c| *c.words.get(i.b())?),
                 Some(op @ (Op::GetUpvalCell | Op::SetUpvalCell)) => match self.all[k].captured().and_then(|c| *c.words.get(i.b())?) {
                     Some(cell) => {
@@ -645,39 +808,70 @@ impl<L: Lang> Unit<L> {
                     }
                     None => None,
                 },
-                Some(Op::Call) => {
-                    let last = pc + i.len as usize - 1;
-                    // A native may call its first argument.
-                    let walks = matches!(self.all[k].jit.native_at(last), Some(NativeSite { what: NativeUse::Each(_), .. }));
-                    for word in [of(i.a()), of(i.a() + 1).filter(|_| walks)].into_iter().flatten() {
-                        self.settle(lang, (k, p), pc, last, word);
-                    }
-                    None
-                }
                 Some(Op::GetGlobal | Op::SetGlobal | Op::SetField) => lang.jit_look(&mut self.view, p, pc, &i, None),
                 Some(Op::GetField) => lang.jit_look(&mut self.view, p, pc, &i, of(i.b())),
                 None => {
-                    let by = self.all[k].jit.maker_at(pc + i.len as usize - 1);
-                    if let Some((word, make)) = lang.jit_look_new(&mut self.view, (p, pc), &i, &of, by) {
-                        self.know(word);
-                        if let Some(fill) = make.fill {
-                            self.settle(lang, (k, p), fill.call, fill.call, word);
-                        }
-                        self.all[k].makes.push((pc as u32, make));
-                    }
                     let given = L::jit_ext_words(&i).and_then(|x| of(x.from[1].into()));
-                    lang.jit_look(&mut self.view, p, pc, &i, given);
+                    let known = self.all[k].makes.iter().find(|m| m.0 as usize == pc).map(|m| (None, m.1.clone()));
+                    let by = self.all[k].jit.maker_at(pc + i.len as usize - 1);
+                    let made = known.or_else(|| lang.jit_look_new(&mut self.view, (p, pc), &i, &of, by).map(|(word, make)| (Some(word), make)));
+                    if let Some((word, make)) = made {
+                        if let Some(at) = make.next {
+                            held.later.push((at, make.dst.into(), Held::Of(make.of.clone())));
+                        }
+                        if let Some(word) = word {
+                            self.know(word);
+                            self.all[k].makes.push((pc as u32, make.clone()));
+                        }
+                        let word = word.or_else(|| self.all[k].filling(pc + i.len as usize).map(|s| s.word));
+                        if let Some((fill, word)) = make.fill.zip(word) {
+                            let gives = |n: usize| if n == 0 { Some(Held::Of(make.of.clone())) } else { held.at(make.dst as usize + n).cloned() };
+                            self.settle(lang, (k, p), (fill.call, fill.call), word, &gives, make.clears.into());
+                        }
+                    }
+                    if first {
+                        lang.jit_look(&mut self.view, p, pc, &i, given);
+                    }
                     None
                 }
                 _ => None,
             };
-            if !held.is_empty() {
-                let written = translate::written::<L>(&i);
-                held.retain(|&(r, _)| written.is_some_and(|w| !w.iter().any(|&(first, n)| (first..first.saturating_add(n)).contains(&r))));
-            }
+            held.forget(translate::written::<L>(&i).map(|w| w.to_vec()));
             if let Some(word) = got {
                 self.know(word);
-                held.push((i.a(), word));
+                held.put(i.a(), Held::Word(word));
+                if first {
+                    self.all[k].gave.push((pc as u32, word));
+                }
+            }
+        }
+    }
+
+    /// The call `i` at `pc` of `p`, function `k`, with what the registers hold before it.
+    fn look_call(&mut self, lang: &mut L, (k, p): (usize, &Proto<L>), (pc, i): (usize, &Insn), held: &Registers) {
+        let (a, last) = (i.a(), pc + i.len as usize - 1);
+        let nargs = i.b().saturating_sub(1);
+        // The receiver is below the function.
+        let place = |k: usize| if k == 0 { a.checked_sub(1).filter(|_| L::CALL_RECEIVER) } else { (k <= nargs).then_some(a + k) };
+        let known = held.word(a).and_then(|w| Some((w, lang.passes_call(self.values.get(&w)?)?)));
+        if let Some((word, call)) = known.filter(|&(word, _)| self.all[k].passes(pc, word).is_none()) {
+            self.all[k].passes.push((pc as u32, word, call));
+        }
+        let call = known.map(|x| x.1).or_else(|| self.all[k].jit.passes_at(last).map(|x| x.1));
+        let get = |k: usize| held.at(place(k)?).cloned();
+        let gives = |n: usize| match call {
+            None => get(n),
+            Some(call) if n == 0 => get(call.receiver.into()),
+            Some(call) => get(call.args as usize + n - 1).filter(|_| call.how == PassedArgs::Each),
+        };
+        let callee = call.map_or_else(|| held.at(a).cloned(), |call| get(call.callee.into()));
+        if let Some(word) = callee.and_then(|f| f.word()) {
+            self.settle(lang, (k, p), (pc, last), word, &gives, (nargs + 1).saturating_sub(call.map_or(1, |call| call.args.into())));
+        }
+        // A native may call its first argument.
+        if matches!(self.all[k].jit.native_at(last), Some(NativeSite { what: NativeUse::Each(_), .. })) {
+            if let Some(word) = gives(1).and_then(|f| f.word()) {
+                self.settle(lang, (k, p), (pc, last), word, &|_| None, 0);
             }
         }
     }

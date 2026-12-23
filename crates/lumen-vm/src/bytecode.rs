@@ -55,7 +55,7 @@ pub use insn::{decode_core, Insn};
 pub use insn::{decode, Insns};
 #[cfg(feature = "hosted")]
 pub use lang::{
-    power, CallOther, Callee, ExtCtx, ExtFlow, ForPart, FrameEntry, IterStep, Lang, NativeCall, NativeRet, Site, VmError,
+    power, CallOther, Callee, ExtCtx, ExtFlow, ForPart, FrameEntry, IterStep, Lang, NativeCall, NativeRet, PassedArgs, PassedCall, Site, VmError,
 };
 #[cfg(feature = "hosted")]
 pub use memory::{ArrayLayout, ElementOp, MemWidth, MemoryBase, MemoryOp};

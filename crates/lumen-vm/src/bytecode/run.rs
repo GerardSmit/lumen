@@ -14,7 +14,7 @@ mod threaded;
 use super::insn::{a_of, b_of, c_of, d_of, e_of, in_tail, op_of, Insn, DEFINES};
 #[cfg(feature = "jit")]
 use super::jit::{self, JitMode, Outcome};
-use super::lang::{CallOther, Callee, ExtCtx, ExtFlow, IterStep, NativeCall, NativeRet, Site, VmError};
+use super::lang::{CallOther, Callee, ExtCtx, ExtFlow, IterStep, NativeCall, NativeRet, PassedArgs, Site, VmError};
 use super::op::{ArithOp, CmpOp, Op, RegType, CMP_NEGATE, EXT_BASE, NIL_NULL};
 use super::debug::{attn, on_break, poll, BreakFlow, BREAK};
 use super::step;
@@ -550,6 +550,9 @@ pub(super) fn native_sync<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usize
 #[cold]
 #[inline(never)]
 pub(super) fn other<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usize, nargs: usize) -> Result<CallOther, L::Value> {
+    if let Some(nargs) = pass_on(lang, th, func, nargs, true) {
+        return Ok(CallOther::Retry { nargs });
+    }
     #[cfg(feature = "jit")]
     if let Some(f) = th.frames.last().filter(|_| L::CALL_FEEDBACK) {
         f.proto().jit.note_slow((f.pc as usize).wrapping_sub(1));
@@ -557,6 +560,70 @@ pub(super) fn other<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usize, narg
     th.floor = func + 1;
     th.top = func + 1 + nargs;
     lang.call_other(th, NativeCall { func, nargs })
+}
+
+/// Make the call in the window at `func` the one it stands for, if what it calls passes it on
+/// ([`Lang::passes_call`]): with how many arguments. `noted`: the innermost frame is past the instruction
+/// that makes it.
+pub(super) fn pass_on<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usize, nargs: usize, noted: bool) -> Option<usize> {
+    let call = lang.passes_call(&th.stack[func])?;
+    let place = |k: u8| match k {
+        0 => (L::CALL_RECEIVER && func > 0).then(|| func - 1),
+        k => (k as usize <= nargs).then_some(func + k as usize),
+    };
+    let callee = place(call.callee)?;
+    let f = &th.stack[callee];
+    if matches!(L::callee(f), Callee::Other) && !lang.takes_passed(f) {
+        return None;
+    }
+    let list = match call.how {
+        PassedArgs::Each => None,
+        PassedArgs::List { optional } => {
+            let mut list = std::mem::take(&mut th.passed);
+            if !place(call.args).map_or(optional, |k| lang.passed_list(&th.stack[k], optional, &mut list)) {
+                list.clear();
+                th.passed = list;
+                return None;
+            }
+            Some(list)
+        }
+    };
+    let take = |th: &mut Thread<L>, k: u8| place(k).map(|k| std::mem::take(&mut th.stack[k])).unwrap_or_default();
+    let receiver = take(th, call.receiver);
+    let f = take(th, call.callee);
+    let passes = std::mem::replace(&mut th.stack[func], f);
+    if L::CALL_RECEIVER && func > 0 {
+        th.stack[func - 1] = receiver;
+    }
+    let first = func + 1;
+    let count = match list {
+        None => {
+            let from = call.args as usize;
+            let count = (nargs + 1).saturating_sub(from);
+            for k in 0..count {
+                th.stack.swap(first + k, func + from + k);
+            }
+            count
+        }
+        Some(mut list) => {
+            let count = list.len();
+            th.ensure(first + count);
+            for (k, v) in list.drain(..).enumerate() {
+                th.stack[first + k] = v;
+            }
+            th.passed = list;
+            count
+        }
+    };
+    th.stack[first..first + nargs].iter_mut().skip(count).for_each(|v| *v = Default::default());
+    #[cfg(feature = "jit")]
+    if let Some(f) = th.frames.last().filter(|_| noted && L::CALL_FEEDBACK && jit_feedback(lang)) {
+        f.proto().jit.note_passed::<L>((f.pc as usize).wrapping_sub(1), call, &passes);
+    }
+    #[cfg(not(feature = "jit"))]
+    let _ = noted;
+    drop(passes);
+    Some(count)
 }
 
 /// Has the language write the function in slot `func`, which a call wants to run.
@@ -1280,7 +1347,10 @@ fn dispatch_loop<L: Lang>(
                                         reload!();
                                         break;
                                     }
-                                    CallOther::Retry { nargs: n } => nargs = n,
+                                    CallOther::Retry { nargs: n } => {
+                                        nargs = n;
+                                        reload!();
+                                    }
                                 },
                             }
                         }

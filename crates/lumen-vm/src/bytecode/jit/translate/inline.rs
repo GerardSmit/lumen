@@ -35,7 +35,7 @@ use crate::bytecode::jit::{
     analyze, emit, helpers, off, steady_guard, Bound, EntryReg, ExtJit, GlobalAt, Int32Op, Known, NativeUse, PackFns, RecordMake, Steady, WordGives,
 };
 use crate::bytecode::op::{CmpOp, Op, CMP_NEGATE, NIL_NULL};
-use crate::bytecode::{ArithOp, Callee, EachOp, Lang, Proto};
+use crate::bytecode::{ArithOp, Callee, EachOp, Lang, PassedArgs, PassedCall, Proto};
 use crate::exec::native::{HANDLE_AS_I64, PTR, PTR_MEM};
 use crate::value::{PackLayoutInfo, VmValue};
 
@@ -1599,7 +1599,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 v
             }
             EntryReg::Nil => Iv::Nil,
-            EntryReg::Unknown => return None,
+            // See `Tr::descend`.
+            EntryReg::List { .. } | EntryReg::Unknown => return None,
         };
         *env.get_mut(r)? = Slot::Val(v);
         Some(v)
@@ -2428,13 +2429,19 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         if b == 0 || !(1..=2).contains(&c) || !only_calls(q, at) {
             return None;
         }
-        let nargs = b - 1;
-        let callee = self.read(body, s, a)?;
-        let mut args = Vec::with_capacity(nargs);
-        for k in 0..nargs {
-            args.push(self.read(body, s, a + 1 + k)?);
+        let mut callee = self.read(body, s, a)?;
+        let mut args = (a + 1..a + b).map(|r| self.read(body, s, r)).collect::<Option<Vec<_>>>()?;
+        let mut recv = if L::CALL_RECEIVER && a > 0 { Some(self.read(body, s, a - 1)?) } else { None };
+        if let Some(call) = self.passed(body, at, callee)? {
+            let Some(given) = self.passed_values(s, call, recv, &args) else {
+                if !self.may_call(body) || args.len() > crate::bytecode::jit::words::MOST_ARGS || !self.takes() {
+                    return None;
+                }
+                return self.call_words(body, s, words::Call { at, i, to: None, callee, sure: false, passes: true, recv, args });
+            };
+            (callee, recv, args) = given;
         }
-        let recv = if L::CALL_RECEIVER && a > 0 { Some(self.read(body, s, a - 1)?) } else { None };
+        let nargs = args.len();
         let site = |s: &State| Site { up: body, env: s.env.clone(), pc: at, len: i.len as usize, a, want: c as i32 - 1, callee, fills: false };
         let v = if let Iv::Fn(f) = callee {
             let before = (self.fb.mark(), self.stretch.kept(), s.clone(), *budget);
@@ -2453,7 +2460,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     self.stretch.unstick();
                     body.bail.set(bail);
                     (*s, *budget) = (state, left);
-                    return self.call_words(body, s, words::Call { at, i, to: Some(to), callee, sure: false, recv, args });
+                    return self.call_words(body, s, words::Call { at, i, to: Some(to), callee, sure: false, passes: false, recv, args });
                 }
             }
         } else if let Some(site) = q.jit.native_at(at) {
@@ -2535,7 +2542,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 if !self.may_call(body) || !any_on_words(q, at, nargs) || !self.takes() {
                     return None;
                 }
-                return self.call_words(body, s, words::Call { at, i, to: None, callee, sure: false, recv, args });
+                return self.call_words(body, s, words::Call { at, i, to: None, callee, sure: false, passes: false, recv, args });
             };
             if !self.may_call(body) || !called_on_words(q, at, nargs, r) {
                 let site = site(s);
@@ -2558,15 +2565,54 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 match placed {
                     Some(v) => v,
                     None if !self.takes() => return None,
-                    None => return self.call_words(body, s, words::Call { at, i, to: Some(r), callee, sure: false, recv, args }),
+                    None => return self.call_words(body, s, words::Call { at, i, to: Some(r), callee, sure: false, passes: false, recv, args }),
                 }
             }
         };
-        for k in a + 1..=a + nargs {
+        for k in a + 1..a + b {
             *s.env.get_mut(k)? = Slot::Unknown;
         }
         Self::set(s, a, if c == 1 { Iv::Nil } else { v })?;
         Some(Flow::Next)
+    }
+
+    /// How `callee` passes the call at `at` of `body` on, if it does ([`Lang::passes_call`]): past a guard
+    /// that it is what did so before, unless that is known.
+    fn passed(&mut self, body: &Body<'_, L>, at: usize, callee: Iv) -> Option<Option<PassedCall>> {
+        let q = body.q;
+        let word = match callee {
+            Iv::Word(w, _) => self.fb.func.const_bits(w),
+            _ => None,
+        };
+        if let Some(call) = word.and_then(|w| q.passes(at, w)) {
+            return Some(Some(call));
+        }
+        if callee.unmade() || !q.jit.passed_on(at) || word.is_some_and(|w| q.settled(at, w).is_some()) {
+            return Some(None);
+        }
+        let (site, call) = q.jit.passes_at(at)?;
+        let same = self.iv_is(callee, site.word.0, site.word.1)?;
+        self.guard_or(same, body.bail.get());
+        self.pins.push(site.pin.clone());
+        Some(Some(call))
+    }
+
+    /// What the call with the receiver `recv` and `args` calls, with what receiver and arguments, when it is
+    /// passed on as `call` says. None when code does not have all of them.
+    fn passed_values(&self, s: &State, call: PassedCall, recv: Option<Iv>, args: &[Iv]) -> Option<(Iv, Option<Iv>, Vec<Iv>)> {
+        let place = |k: u8| if k == 0 { recv } else { args.get(k as usize - 1).copied() };
+        let given = match call.how {
+            PassedArgs::Each => args.get(call.args as usize - 1..).unwrap_or_default().to_vec(),
+            PassedArgs::List { optional } => match place(call.args).unwrap_or(Iv::Nil) {
+                Iv::Nil if optional => Vec::new(),
+                Iv::Rec(r) => {
+                    let list = &self.stretch.records[r];
+                    list.fields.get(..list.of.elements()?)?.iter().map(|&v| s.now(v)).collect::<Option<_>>()?
+                }
+                _ => return None,
+            },
+        };
+        Some((place(call.callee)?, Some(place(call.receiver).unwrap_or(Iv::Nil)), given))
     }
 
     /// Whether instructions of `body` can make calls.
@@ -4081,6 +4127,11 @@ fn op_refusal<L: Lang>(q: &Frozen<L>, at: usize, i: crate::bytecode::Insn, depth
             // Evaluation tells whether a native, or a function the stretch does not make, will do.
             let native = stretch && q.jit.native_at(at).is_some_and(|s| !matches!(s.what, NativeUse::Raw(_)));
             if !native && q.jit.math_at(at).is_none() {
+                // The callee may be known where `q` runs in place.
+                let known = |r: &Frozen<L>| depth + 1 < MAX_DEPTH && !std::ptr::eq(r, q) && leaf_ways(r, depth + 1, within).is_ok();
+                if stretch && depth != 0 && q.settled_at(at).any(known) || within == Within::Points && q.may_pass(at) {
+                    return None;
+                }
                 let Some(r) = q.jit.callee_at(at) else {
                     let any = within == Within::Points && any_on_words(q, at, i.b() - 1);
                     return (!any).then_some(Why::Callees(at));

@@ -9,8 +9,8 @@ use translate::{FN_ARROW, FN_CLASS, FN_DERIVED, FN_PLAIN, FN_STRICT, FN_SUSPENDS
 const SITE_FAST: u64 = 1 << 32;
 const SITE_STRICT: u64 = 1 << 33;
 const SITE_ARROW: u64 = 1 << 34;
-/// An ordinary call (not a construct) of a callee whose entry builds nothing: its body may run
-/// in place of the call (`FrameLeaves::inline`).
+/// An ordinary call (not a construct) of a callee whose entry builds nothing but lists of its
+/// arguments: its body may run in place of the call (`FrameLeaves::inline`).
 pub(super) const SITE_INLINE: u64 = 1 << 35;
 /// The site is a `new`: only there can a `[[Construct]]` be pending.
 const SITE_NEW: u64 = 1 << 36;
@@ -18,8 +18,8 @@ const SITE_NEW: u64 = 1 << 36;
 const SITE_THIS: u64 = 1 << 37;
 /// The callee is a class constructor, which only a `[[Construct]]` may enter.
 const SITE_CLASS: u64 = 1 << 38;
-/// A construct of a callee whose entry builds nothing but the instance: its body may run in place
-/// (`FrameLeaves::fills`).
+/// A construct of a callee whose entry builds nothing but the instance and lists of its arguments: its
+/// body may run in place (`FrameLeaves::fills`).
 pub(super) const SITE_FILLS: u64 = 1 << 39;
 /// Where a `SITE_FAST` word holds the callee's parameter and slot counts (each below
 /// `1 << SITE_COUNT_BITS`).
@@ -51,9 +51,9 @@ pub(super) fn bind_site(i: &Interp, callee: &Value, caller: &lumen_vm::bytecode:
         caller.data.fn_flags.set(fn_flags_of(u, chunk));
     }
     let site = caller.data.call_site(pc).map_or(NO_SITE, |p| SITE_PC | p as u32);
-    let simple = !crate::bytecode::reflect::records(&u.func)
-        && chunk.arguments_slot.is_none()
-        && chunk.rest_slot.is_none()
+    let in_place = !crate::bytecode::reflect::records(&u.func);
+    let simple = in_place
+        && plain_parameters(chunk)
         && chunk.n_params < (1 << SITE_COUNT_BITS)
         && chunk.n_slots < (1 << SITE_COUNT_BITS);
     let mut w = site as u64;
@@ -71,10 +71,10 @@ pub(super) fn bind_site(i: &Interp, callee: &Value, caller: &lumen_vm::bytecode:
     if class.is_some() {
         w |= SITE_CLASS;
     }
-    if simple && plain_call && class.is_none() {
+    if in_place && plain_call && class.is_none() {
         w |= SITE_INLINE;
     }
-    if simple && !plain_call && class.is_none_or(crate::bytecode::is_bare_base) {
+    if in_place && !plain_call && class.is_none_or(crate::bytecode::is_bare_base) {
         w |= SITE_FILLS;
     }
     if u.func.is_strict {

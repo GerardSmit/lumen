@@ -1218,6 +1218,9 @@ pub enum EntryReg {
     ReceiverTagged(u8),
     /// The language's nil (`JitSpec::nil_tag`).
     Nil,
+    /// A list of the call's arguments from this one on ([`Lang::jit_entry_list`]), which with `function`
+    /// has the function for its last field.
+    List { from: usize, function: bool },
     /// Anything else: a callee reading it is not run in place.
     Unknown,
 }
@@ -1700,10 +1703,25 @@ pub trait RecordKind: std::any::Any {
         let _ = (view, q, k, cells);
         None
     }
+    /// The word of the value that reading constant `k` of `q` is expected to give, which names none of its
+    /// fields. Only the language's thread asks, while it looks at the functions of a unit.
+    fn inherits(&self, view: *const u8, q: *const u8, k: usize) -> Option<u64> {
+        let _ = (view, q, k);
+        None
+    }
     /// Whether `other` makes the same object of the same values.
     fn alike(&self, other: &dyn RecordKind) -> bool;
-    /// The fields are elements: the first one is at 0.
-    fn list(&self) -> bool {
+    /// How many of its fields are elements: the first ones, from 0.
+    fn elements(&self) -> Option<usize> {
+        None
+    }
+    /// Whether reading constant `k` of `q` gives how many elements it has.
+    fn counts(&self, q: *const u8, k: usize) -> bool {
+        let _ = (q, k);
+        false
+    }
+    /// A loop over it steps through its elements by index ([`SequenceSpec`]).
+    fn steps(&self) -> bool {
         false
     }
     /// It is an iterator, and a loop over it one over the entries of its first field from this position
@@ -2578,6 +2596,8 @@ pub struct ProtoJit {
     /// The element walks called ([`Lang::each_call`]), at the sites `callees` holds the payload
     /// of one value for.
     natives: RefCell<Vec<NativeSite>>,
+    /// The calls that what they call passed on.
+    passes: RefCell<Vec<PassSite>>,
     stand_ins: RefCell<Vec<StandIn>>,
     /// See [`ProtoJit::note_maker`].
     makers: RefCell<Vec<(u32, Rc<dyn std::any::Any>)>>,
@@ -2594,6 +2614,19 @@ pub(super) struct NativeSite {
     /// Those of the called value, where the native is the call's first argument.
     pub(super) by: Option<(u8, u64)>,
     /// What keeps the words those values'.
+    pub(super) pin: Rc<dyn std::any::Any>,
+}
+
+/// A call site whose callee passed the call on ([`Lang::passes_call`]). What the site has of callees is
+/// of those that it was passed to.
+#[derive(Clone)]
+pub(super) struct PassSite {
+    last: u32,
+    /// None once it had callees that do so in several ways, or by another value.
+    call: Option<super::PassedCall>,
+    /// Tag and payload word of what passes it on.
+    pub(super) word: (u8, u64),
+    /// What keeps the word that value's.
     pub(super) pin: Rc<dyn std::any::Any>,
 }
 
@@ -2862,6 +2895,17 @@ impl ProtoJit {
         self.natives.borrow_mut().push(NativeSite { last: last as u32, what, word, by: by.map(words_of), pin });
     }
 
+    /// Record that `f` passed on the call of the instruction whose last word is at `last`.
+    pub(super) fn note_passed<L: Lang>(&self, last: usize, call: super::PassedCall, f: &L::Value) {
+        let word = words_of(f);
+        let mut all = self.passes.borrow_mut();
+        match all.iter_mut().find(|p| p.last as usize == last) {
+            Some(p) if p.word == word => {}
+            Some(p) => p.call = None,
+            None => all.push(PassSite { last: last as u32, call: Some(call), word, pin: caches::pin::<L>(vec![f.clone()]) }),
+        }
+    }
+
     /// Record that `f` did the work of the native that the instruction whose last word is at `last`
     /// called, for a callback of `of`.
     pub(super) fn note_stand_in<L: Lang>(&self, last: usize, f: &L::Value, of: &Rc<super::Proto<L>>) {
@@ -2966,6 +3010,7 @@ impl ProtoJit {
             declined: self.declined.get().map_or_else(Box::default, |t| t.iter().map(Cell::get).collect()),
             natives: self.natives.borrow().iter().filter(|m| known(&m.last)).map(|m| NativeSite { pin: own(&m.pin), ..m.clone() }).collect(),
             math: self.math.borrow().iter().filter(|m| known(&m.last)).map(|m| MathSite { pin: own(&m.pin), ..m.clone() }).collect(),
+            passes: self.passes.borrow().iter().map(|p| PassSite { pin: own(&p.pin), ..p.clone() }).collect(),
             callees: Vec::new(),
             stand_ins: Vec::new(),
             several: Vec::new(),

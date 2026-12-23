@@ -73,7 +73,15 @@ impl RecordKind for List {
         (other as &dyn std::any::Any).downcast_ref::<List>().is_some_and(|o| self.0 == o.0)
     }
 
-    fn list(&self) -> bool {
+    fn elements(&self) -> Option<usize> {
+        Some(self.0)
+    }
+
+    fn counts(&self, q: *const u8, k: usize) -> bool {
+        names(q, k, "length")
+    }
+
+    fn steps(&self) -> bool {
         true
     }
 
@@ -92,6 +100,66 @@ impl RecordKind for List {
 
     fn place(&self, fb: &mut FunctionBuilder<'_>, view: *const u8, pins: &mut Pins, words: &[IrValue], miss: Block) -> Option<IrValue> {
         View::at(view).place_list(fb, pins, words, miss)
+    }
+
+    unsafe fn busy(&self, lang: *mut u8) -> bool {
+        record_busy(lang)
+    }
+}
+
+/// Whether the constant `k` of the prototype `q` is the name `name`.
+fn names(q: *const u8, k: usize, name: &str) -> bool {
+    // SAFETY: the shared JIT passes a prototype of this language.
+    field_text(unsafe { &*q.cast::<Proto<JsLang>>() }, k) == Some(name)
+}
+
+/// The `arguments` of a call with so many. With `callee` the function comes behind them, which the object
+/// has by that name.
+pub(crate) struct Arguments {
+    pub(crate) count: usize,
+    pub(crate) callee: bool,
+}
+
+impl Arguments {
+    /// The object of these values.
+    fn object(&self, lang: *mut u8, values: &[Value]) -> Value {
+        let (args, callee) = values.split_at(self.count);
+        // SAFETY: the shared JIT passes the language.
+        Value::Obj(unsafe { (*lang.cast::<JsLang>()).0.arguments_of(args, callee.first().and_then(Value::as_obj)) })
+    }
+}
+
+impl RecordKind for Arguments {
+    fn tag(&self) -> u8 {
+        TAG_OBJ
+    }
+
+    fn field(&self, q: *const u8, k: usize) -> Option<usize> {
+        (self.callee && names(q, k, "callee")).then_some(self.count)
+    }
+
+    fn alike(&self, other: &dyn RecordKind) -> bool {
+        (other as &dyn std::any::Any).downcast_ref::<Arguments>().is_some_and(|o| (self.count, self.callee) == (o.count, o.callee))
+    }
+
+    fn elements(&self) -> Option<usize> {
+        Some(self.count)
+    }
+
+    fn counts(&self, q: *const u8, k: usize) -> bool {
+        names(q, k, "length")
+    }
+
+    fn writes(&self) -> &'static [AliasClass] {
+        RECORD_WRITES
+    }
+
+    unsafe fn make(&self, lang: *mut u8, (values, n): (*const u8, usize), to: *mut u8) {
+        *to.cast::<Value>() = self.object(lang, std::slice::from_raw_parts(values.cast(), n));
+    }
+
+    unsafe fn words(&self, lang: *mut u8, words: &[u64], moved: u32) -> u64 {
+        handle_of(self.object(lang, &given(words, moved).collect::<Vec<_>>()))
     }
 
     unsafe fn busy(&self, lang: *mut u8) -> bool {

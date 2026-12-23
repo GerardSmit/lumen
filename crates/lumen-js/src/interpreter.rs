@@ -1484,6 +1484,11 @@ pub const MAX_STR_LEN: usize = 1 << 26; // ~67M
 const _: () = assert!(MAX_STR_LEN < MAX_ARRAY_OP_LEN, "split relies on it");
 
 /// ToLength of a number. The result can be past what an address holds on 32-bit targets.
+/// Whether the `arguments` of `func` have it as their `callee`: a sloppy function with simple parameters.
+pub(crate) fn names_callee(func: &Function) -> bool {
+    !func.is_strict && func.params.iter().all(|p| !p.rest && p.default.is_none() && matches!(p.pattern, Pattern::Ident(_)))
+}
+
 pub(crate) fn length_of_number(n: f64) -> u64 {
     // The cast takes NaN and everything below zero to zero.
     (n as u64).min(9_007_199_254_740_991)
@@ -6631,6 +6636,32 @@ impl Interp {
         Ok(len as usize)
     }
 
+    /// Add the elements of the array or `arguments` object `list` to `to`, if it has them all itself, as
+    /// plain values, and not too many: whether it does.
+    #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
+    pub(crate) fn plain_elements(&self, list: &Gc, to: &mut Vec<Value>) -> bool {
+        const MOST: usize = 1024;
+        let at = Gc::as_ptr(list) as usize;
+        if !self.ordinary_get_ptr(at) || !self.mapped_arguments.is_empty() && self.mapped_arguments.contains_key(&at) {
+            return false;
+        }
+        let Ok(b) = list.try_borrow() else { return false };
+        let length = match b.exotic {
+            crate::value::Exotic::Array => b.props.length_property(),
+            crate::value::Exotic::Arguments => b.props.get("length").filter(|p| !p.accessor()),
+            _ => None,
+        };
+        let Some(Value::Num(n)) = length.map(|p| p.value()) else { return false };
+        let len = n as usize;
+        if len as f64 != n || len > MOST {
+            return false;
+        }
+        let values = (0..len).map_while(|k| b.props.get_index(k as u32).filter(|p| !p.accessor()).map(|p| p.value()));
+        let before = to.len();
+        to.extend(values);
+        to.len() - before == len
+    }
+
     /// ToLength of an array-like's `length` property (coercing string/object lengths), clamped to
     /// the 2^53-1 spec maximum.
     pub(crate) fn to_length(&mut self, obj: &Gc) -> Result<u64, Abrupt> {
@@ -7998,54 +8029,9 @@ impl Interp {
         scope: Option<&Env>,
         fn_obj: &Gc,
     ) -> Gc {
-        let simple_params = func
-            .params
-            .iter()
-            .all(|p| !p.rest && p.default.is_none() && matches!(p.pattern, Pattern::Ident(_)));
-        let unmapped = func.is_strict || !simple_params;
-        const TPL_MAX: usize = 8;
-        let props = if args.len() <= TPL_MAX {
-            let k = 2 * args.len() + unmapped as usize;
-            if self.args_tpls.len() <= k {
-                self.args_tpls.resize_with(2 * TPL_MAX + 2, || None);
-            }
-            let realm = Gc::as_ptr(&self.array_proto) as usize;
-            if self.args_tpls[k].as_ref().is_none_or(|t| t.2 != realm) {
-                let holes = vec![Value::Undefined; args.len()];
-                let mut p = self.arguments_props(&holes, unmapped, fn_obj);
-                let slot = p.slot_of("callee").unwrap_or(usize::MAX);
-                // The template must not keep the first activation's function alive.
-                if let Some(mut c) = p.entry_at_mut(slot).filter(|c| !c.accessor()) {
-                    c.set_value(Value::Undefined);
-                }
-                self.args_tpls[k] = Some((p, slot, realm));
-            }
-            let (tpl, slot, _) = self.args_tpls[k].as_ref().expect("template built above");
-            let (mut p, slot) = (tpl.clone(), *slot);
-            let mut ok = true;
-            for (idx, v) in args.iter().enumerate() {
-                ok &= p.set_index_value(idx as u32, v.clone()).is_ok();
-            }
-            if !unmapped {
-                match p.entry_at_mut(slot) {
-                    Some(mut c) if !c.accessor() => c.set_value(Value::Obj(fn_obj.clone())),
-                    _ => ok = false,
-                }
-            }
-            if ok {
-                p
-            } else {
-                self.arguments_props(args, unmapped, fn_obj)
-            }
-        } else {
-            self.arguments_props(args, unmapped, fn_obj)
-        };
-        let ao = Object::new_with_parts(
-            Some(self.object_proto.clone()),
-            props,
-            crate::value::Exotic::Arguments,
-        );
-        if !unmapped {
+        let named = names_callee(func);
+        let ao = self.arguments_of(args, named.then_some(fn_obj));
+        if named {
             // Mapped: indices alias the parameter bindings (which live in `scope`). With
             // duplicate parameter names only the LAST occurrence is mapped — earlier indices
             // stay plain data properties holding the original argument values.
@@ -8078,10 +8064,58 @@ impl Interp {
         ao
     }
 
+    /// An `arguments` object of `args` without an index that is mapped. `callee`: the function, where the
+    /// object names it ([`names_callee`]).
+    pub(crate) fn arguments_of(&mut self, args: &[Value], callee: Option<&Gc>) -> Gc {
+        let unmapped = callee.is_none();
+        const TPL_MAX: usize = 8;
+        let props = if args.len() <= TPL_MAX {
+            let k = 2 * args.len() + unmapped as usize;
+            if self.args_tpls.len() <= k {
+                self.args_tpls.resize_with(2 * TPL_MAX + 2, || None);
+            }
+            let realm = Gc::as_ptr(&self.array_proto) as usize;
+            if self.args_tpls[k].as_ref().is_none_or(|t| t.2 != realm) {
+                let holes = vec![Value::Undefined; args.len()];
+                let mut p = self.arguments_props(&holes, callee);
+                let slot = p.slot_of("callee").unwrap_or(usize::MAX);
+                // The template must not keep the first activation's function alive.
+                if let Some(mut c) = p.entry_at_mut(slot).filter(|c| !c.accessor()) {
+                    c.set_value(Value::Undefined);
+                }
+                self.args_tpls[k] = Some((p, slot, realm));
+            }
+            let (tpl, slot, _) = self.args_tpls[k].as_ref().expect("template built above");
+            let (mut p, slot) = (tpl.clone(), *slot);
+            let mut ok = true;
+            for (idx, v) in args.iter().enumerate() {
+                ok &= p.set_index_value(idx as u32, v.clone()).is_ok();
+            }
+            if let Some(callee) = callee {
+                match p.entry_at_mut(slot) {
+                    Some(mut c) if !c.accessor() => c.set_value(Value::Obj(callee.clone())),
+                    _ => ok = false,
+                }
+            }
+            if ok {
+                p
+            } else {
+                self.arguments_props(args, callee)
+            }
+        } else {
+            self.arguments_props(args, callee)
+        };
+        Object::new_with_parts(
+            Some(self.object_proto.clone()),
+            props,
+            crate::value::Exotic::Arguments,
+        )
+    }
+
     /// The own properties of an `arguments` object over `args` (see
-    /// [`Interp::make_arguments_object_in`]): the indices, `length`, `@@iterator` and `callee`
-    /// (the %ThrowTypeError% accessor pair when `unmapped`, else `fn_obj`).
-    fn arguments_props(&self, args: &[Value], unmapped: bool, fn_obj: &Gc) -> crate::value::Props {
+    /// [`Interp::arguments_of`]): the indices, `length`, `@@iterator` and `callee`
+    /// (the %ThrowTypeError% accessor pair without one).
+    fn arguments_props(&self, args: &[Value], callee: Option<&Gc>) -> crate::value::Props {
         let mut p = crate::value::Props::new();
         for (idx, v) in args.iter().enumerate() {
             p.insert(
@@ -8104,7 +8138,12 @@ impl Interp {
                 p.insert(Self::sym_key(&sym), Property::builtin(v));
             }
         }
-        if unmapped {
+        if let Some(callee) = callee {
+            p.insert(
+                "callee",
+                crate::value::Property::data(Value::Obj(callee.clone()), true, false, true),
+            );
+        } else {
             if let Some(tte) = self.extra_protos.get("%ThrowTypeError%").cloned() {
                 p.insert(
                     "callee",
@@ -8116,11 +8155,6 @@ impl Interp {
                     ),
                 );
             }
-        } else {
-            p.insert(
-                "callee",
-                crate::value::Property::data(Value::Obj(fn_obj.clone()), true, false, true),
-            );
         }
         p
     }
