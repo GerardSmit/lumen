@@ -164,7 +164,7 @@ fn reads<L: Lang>(i: &Insn, words: &[u32], r: usize) -> bool {
         Op::Nop | Op::LoadNil | Op::LoadBool | Op::LoadInt | Op::LoadK | Op::LoadKX | Op::GetUpval | Op::GetUpvalCell
         | Op::Capture | Op::GetGlobal | Op::Jump | Op::JumpBack | Op::JumpX | Op::Varargs | Op::PushHandler
         | Op::PopHandler => false,
-        Op::Move | Op::NewCell | Op::GetCell | Op::GetField | Op::Method | Op::Neg | Op::Not | Op::Len | Op::AddK
+        Op::Move | Op::NewCell | Op::GetCell | Op::GetField | Op::Method | Op::Neg | Op::Not | Op::IsKind | Op::Len | Op::AddK
         | Op::SubK | Op::MulK | Op::DivK | Op::IDivK | Op::ModK | Op::PowK => r == b,
         Op::IterNext => r == b || r == b + 1,
         Op::SetUpvalCell | Op::SetGlobal | Op::JumpIf | Op::JumpIfNot | Op::JumpIfNil | Op::MoveTo => r == a,
@@ -533,7 +533,7 @@ impl<L: Lang> Folder<'_, L> {
                 Act::K(..) | Act::Load(_) => {}
                 Act::Keep if matches!(i.op(), Some(
                     Op::Move | Op::LoadInt | Op::LoadK | Op::LoadKX | Op::GetField | Op::GetIndex
-                    | Op::Neg | Op::Not | Op::Len | Op::Add | Op::Sub | Op::Mul | Op::Div | Op::IDiv
+                    | Op::Neg | Op::Not | Op::IsKind | Op::Len | Op::Add | Op::Sub | Op::Mul | Op::Div | Op::IDiv
                     | Op::Mod | Op::Pow | Op::AddK | Op::SubK | Op::MulK | Op::DivK | Op::IDivK
                     | Op::ModK | Op::PowK | Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge
                 )) => {}
@@ -615,7 +615,7 @@ impl<L: Lang> Folder<'_, L> {
                 let mut aux = i.aux;
                 let replace = |r| if r == dst { src } else { r };
                 match op {
-                    Op::Move | Op::GetField | Op::Neg | Op::Not | Op::Len => b = replace(b),
+                    Op::Move | Op::GetField | Op::Neg | Op::Not | Op::IsKind | Op::Len => b = replace(b),
                     op if takes_k(op) => b = replace(b),
                     Op::GetIndex | Op::Add | Op::Sub | Op::Mul | Op::Div | Op::IDiv | Op::Mod | Op::Pow
                     | Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge => {

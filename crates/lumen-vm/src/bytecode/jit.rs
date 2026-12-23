@@ -74,6 +74,7 @@ use super::op::{flags, ArithOp, CmpOp, Op};
 use super::thread::Thread;
 use super::{Insn, Lang, Proto};
 use crate::exec::native;
+use crate::kind::Kinds;
 use crate::exec::tier::{
     calls_enough, exit_kind, exit_pc, note_deopt, CompileSlot, Starvation, EXIT_ENTRY_FAIL, EXIT_RESUME, FIRST_LOOP_HEAT, LOOP_HEAT,
     EXIT_RETURN, EXIT_THROW, FS_CODE, FS_COLD, FS_COMPILING, FS_DEAD,
@@ -165,6 +166,51 @@ pub enum Truth {
     Len(i32),
 }
 
+/// The kind of the values of one tag ([`JitSpec::kinds`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TagKind {
+    /// An `ON_*` number of [`crate::kind`].
+    Is(u8),
+    /// A handle: the kind that the byte `at` past its pointer stands for in `kinds`, which has at most
+    /// 32. Once the switch of `odd` is on, a value may also be of the kind there, and
+    /// `Lang::kind_of` tells which.
+    Byte { at: i32, kinds: &'static [u8], odd: Option<(&'static Switch, u8)> },
+    /// `Lang::kind_of` tells it.
+    Ask,
+}
+
+/// [`JitSpec::kinds`] of a language whose tags all have one kind.
+pub const fn tag_kinds<const N: usize>(kinds: [u8; N]) -> [TagKind; N] {
+    let (mut out, mut tag) = ([TagKind::Ask; N], 0);
+    while tag < N {
+        out[tag] = TagKind::Is(kinds[tag]);
+        tag += 1;
+    }
+    out
+}
+
+/// What the tag of a value says about [`Op::IsKind`].
+struct KindTest {
+    /// The tags of which every value is of one of the kinds, and those of which none is.
+    yes: u64,
+    no: u64,
+    /// The tags of which some are.
+    some: Vec<(u8, KindByte)>,
+    /// Every other tag, or there is none.
+    whole: bool,
+}
+
+/// How a byte of an object says whether it is of one of the kinds of an [`Op::IsKind`].
+#[derive(Clone, Copy)]
+struct KindByte {
+    /// How far the byte is past the pointer of the handle.
+    at: i32,
+    /// The values of the byte, as bits, that say so.
+    set: u32,
+    /// It says nothing once this is on.
+    odd: Option<&'static Switch>,
+}
+
 /// Handles native code may count inline ([`JitSpec::rc`]): the strong count of the object a
 /// handle payload points to is the `u64` (`wide`) or `u32` at `offset`; a `sticky` count stays
 /// at its maximum. The last reference is always released by a helper (`Drop` runs in Rust).
@@ -195,6 +241,8 @@ pub struct JitSpec {
     pub trivial: u64,
     /// Truthiness by tag; tags past the end are [`Truth::Slow`].
     pub truth: &'static [Truth],
+    /// The kinds of the values of every tag ([`Op::IsKind`]).
+    pub kinds: &'static [TagKind],
     /// Operators `Lang::arith_num` computes as plain IEEE arithmetic (always `Some`): inlined.
     /// The others call `Lang::arith_num` through a helper.
     pub ieee: &'static [ArithOp],
@@ -1242,6 +1290,32 @@ pub struct LenSpec {
 impl JitSpec {
     fn truth_of(&self, tag: u8) -> Truth {
         self.truth.get(tag as usize).copied().unwrap_or(Truth::Slow)
+    }
+
+    fn kind_test(&self, kinds: Kinds) -> KindTest {
+        let mut test = KindTest { yes: 0, no: 0, some: Vec::new(), whole: !self.kinds.is_empty() };
+        for (tag, kind) in self.kinds.iter().enumerate().take(64) {
+            let (any, all) = match *kind {
+                TagKind::Is(k) => (kinds.has(k), kinds.has(k)),
+                TagKind::Byte { kinds: of, odd, .. } => {
+                    let mut has = of.iter().copied().chain(odd.map(|o| o.1)).map(|k| kinds.has(k));
+                    (has.clone().any(|h| h), has.all(|h| h))
+                }
+                TagKind::Ask => {
+                    test.whole = false;
+                    continue;
+                }
+            };
+            match *kind {
+                _ if all => test.yes |= 1 << tag,
+                TagKind::Byte { at, kinds: of, odd } if any => {
+                    let set = of.iter().take(32).enumerate().filter(|(_, k)| kinds.has(**k)).fold(0, |set, (b, _)| set | 1 << b);
+                    test.some.push((tag as u8, KindByte { at, set, odd: odd.map(|o| o.0) }));
+                }
+                _ => test.no |= 1 << tag,
+            }
+        }
+        test
     }
 
     fn is_ieee(&self, op: ArithOp) -> bool {
@@ -3260,7 +3334,7 @@ fn method_candidate<L: Lang>(p: &Proto<L>) -> bool {
             Some(Op::Call) if i.b() != 0 && i.c() != 0 && L::jit_helper(Op::Call) => calls += 1,
             Some(op) if ArithOp::of(op).is_some() || CmpOp::of(op).is_some() || op == Op::Neg => work += 1,
             Some(Op::Nop | Op::Move | Op::LoadNil | Op::LoadBool | Op::LoadInt | Op::LoadK | Op::LoadKX
-                | Op::GetUpval | Op::Not | Op::Jump | Op::JumpX | Op::JumpIf | Op::JumpIfNot | Op::JumpIfNil | Op::Return) => {}
+                | Op::GetUpval | Op::Not | Op::IsKind | Op::Jump | Op::JumpX | Op::JumpIf | Op::JumpIfNot | Op::JumpIfNil | Op::Return) => {}
             Some(_) => return false,
             None if L::jit_memory(&i).is_some() => memory += 1,
             None => match L::jit_ext(&i) {

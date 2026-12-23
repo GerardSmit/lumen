@@ -16,6 +16,7 @@ use crate::bytecode::insn::Insn;
 use crate::bytecode::op::{ArithOp, CmpOp, Op, CMP_NEGATE, NIL_NULL};
 use crate::bytecode::{Lang, Proto};
 use crate::exec::native::{HANDLE_AS_I64, PTR, PTR_MEM, U32_AS_PTR};
+use crate::kind::Kinds;
 use crate::exec::tier::{exit, ENTRY_BUDGET, SAFEPOINT_BUDGET, EXIT_ENTRY_FAIL, EXIT_RESUME, EXIT_RETURN, EXIT_THROW};
 use crate::value::{VmValue, VALUE_LAYOUT};
 use std::rc::Rc;
@@ -2452,6 +2453,81 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.switch_to_block(join);
         res
     }
+    /// Whether register `r` is of one of `kinds` ([`Op::IsKind`]), as I32 0 / 1.
+    fn kind_test(&mut self, r: usize, kinds: Kinds) -> V {
+        let test = self.spec.kind_test(kinds);
+        if self.var(r).is_some() {
+            let tag = match self.kind(r) {
+                Kind::Bool => <L::Value as VmValue>::BOOL_TAG,
+                Kind::Int => self.int_tag(),
+                _ => self.spec.num_tag,
+            };
+            if (test.yes | test.no) >> tag & 1 != 0 {
+                return self.i32c((test.yes >> tag & 1) as i64);
+            }
+            self.sync(r);
+        }
+        let t = self.tag(r);
+        if test.whole && test.some.is_empty() {
+            return self.in_mask(test.yes, t);
+        }
+        let join = self.fb.create_block();
+        let res = self.fb.append_block_param(join, Type::I32);
+        let ask = self.fb.create_block();
+        if test.yes | test.no != 0 {
+            let told = self.in_mask(test.yes | test.no, t);
+            let (by_tag, other) = (self.fb.create_block(), self.fb.create_block());
+            self.fb.brif(told, by_tag, &[], other, &[]);
+            self.fb.switch_to_block(by_tag);
+            let is = self.in_mask(test.yes, t);
+            self.fb.jump(join, &[is]);
+            self.fb.switch_to_block(other);
+        }
+        for (n, &(tag, byte)) in test.some.iter().enumerate() {
+            let other = self.fb.create_block();
+            if !test.whole || n + 1 < test.some.len() {
+                let is_t = self.is_tag(t, tag);
+                let hit = self.fb.create_block();
+                self.fb.brif(is_t, hit, &[], other, &[]);
+                self.fb.switch_to_block(hit);
+            }
+            let s = self.slots();
+            let ptr = self.fb.load(PTR_MEM, s, Self::roff(r) + PAYLOAD);
+            let is = self.kind_by_byte(ptr, byte, ask);
+            self.fb.jump(join, &[is]);
+            self.fb.switch_to_block(other);
+        }
+        self.fb.jump(ask, &[]);
+        self.fb.switch_to_block(ask);
+        self.fb.mark_cold();
+        let h = self.helper(helpers::h_is_kind::<L> as unsafe extern "C" fn(*const L, *const L::Value, u32) -> u32 as usize, &[PTR, PTR, Type::I32], Some(Type::I32));
+        let (at, of) = (self.slot_addr(r), self.i32c(i64::from(kinds.0 as i32)));
+        let is = self.fb.call_fn_with(h, &[self.lang, at, of], CallEffects::READONLY)[0];
+        self.fb.jump(join, &[is]);
+        self.fb.switch_to_block(join);
+        res
+    }
+
+    /// Whether the object whose handle is `ptr` is of one of the kinds that `byte` tells; to `ask` when
+    /// it does not tell.
+    pub(super) fn kind_by_byte(&mut self, ptr: V, byte: super::KindByte, ask: Block) -> V {
+        if let Some(switch) = byte.odd {
+            let is_off = self.is_off(switch);
+            self.guard_or(is_off, ask);
+        }
+        if byte.set == 0 {
+            return self.i32c(0);
+        }
+        let b = self.fb.load(MemKind::I32U8, ptr, byte.at);
+        if byte.set.is_power_of_two() {
+            let k = self.i32c(byte.set.trailing_zeros().into());
+            return self.fb.icmp(IntCC::Eq, b, k);
+        }
+        let (set, one) = (self.i32c(i64::from(byte.set as i32)), self.i32c(1));
+        let bit = self.fb.binary(BinaryOp::Ushr, set, b);
+        self.fb.binary(BinaryOp::Band, bit, one)
+    }
+
     /// The truth of a value with tag `t` at `base + o` whose tag's rule reads its handle
     /// ([`Truth::Flag`], [`Truth::Len`]) to `join`; others fall through.
     pub(super) fn handle_truth(&mut self, t: V, base: V, o: i32, join: Block) {
@@ -3462,6 +3538,12 @@ impl<L: Lang> Tr<'_, '_, L> {
                     self.fb.switch_to_block(slow);
                     self.generic_join(pc, insn, join)?;
                 }
+            }
+            Op::IsKind => {
+                let is = self.kind_test(b, Kinds(insn.aux));
+                let negate = self.i32c((insn.c() != 0).into());
+                let is = self.fb.binary(BinaryOp::Bxor, is, negate);
+                self.bool_result(a, is)?;
             }
             Op::Not => {
                 let t = self.truth(b, pc);

@@ -164,6 +164,10 @@ fn fold(op: &Op, rules: Rules, consts: &BTreeMap<Reg, Const>, ty: &dyn Fn(Reg) -
             None => return None,
         },
         Op::Compare { dst, op: cmp, lhs, rhs } => Op::Const { dst: *dst, value: Const::Bool(compare(*cmp, c(lhs)?, c(rhs)?)?) },
+        Op::IsKind { dst, src, kinds, negate } => {
+            let kind = c(src).and_then(infer::const_kind).or_else(|| infer::type_kind(ty(*src)))?;
+            Op::Const { dst: *dst, value: Const::Bool(kinds.has(kind) != *negate) }
+        }
         Op::Convert { dst, src, to, .. } => match c(src) {
             Some(k) => Op::Const { dst: *dst, value: convert(k, *to)? },
             None if ty(*src) != Type::Any && ty(*src) == infer::convert_type(*to) => Op::Copy { dst: *dst, src: *src },
@@ -308,7 +312,7 @@ fn propagate(op: &mut Op, copies: &BTreeMap<Reg, Reg>, ty: &dyn Fn(Reg) -> Type)
             if !*in_place { at(lhs); }
             if let Operand::Reg(r) = rhs { at(r); }
         }
-        Op::Negate { src, .. } | Op::Invert { src, .. } | Op::Truth { src, .. } | Op::Convert { src, .. }
+        Op::Negate { src, .. } | Op::Invert { src, .. } | Op::Truth { src, .. } | Op::IsKind { src, .. } | Op::Convert { src, .. }
         | Op::Increment { src, .. } | Op::Length { src, .. } => at(src),
         Op::Compare { lhs, rhs, .. } | Op::BranchCompare { lhs, rhs, .. } => { at(lhs); at(rhs); }
         Op::Branch { test, .. } | Op::BranchNil { test, .. } => at(test),
@@ -356,7 +360,7 @@ fn pure(op: &Op, rules: Rules, types: &Types, pc: usize) -> bool {
     let ty = |r: &Reg| types.get(pc, *r);
     match op {
         Op::Const { .. } | Op::Copy { .. } | Op::Clear { .. } | Op::NewCell { .. } | Op::Closure { .. } | Op::GetCapture { .. }
-        | Op::ArgCount { .. } | Op::NewTarget { .. } | Op::RestList { .. } | Op::Literal { .. } => true,
+        | Op::ArgCount { .. } | Op::NewTarget { .. } | Op::RestList { .. } | Op::Literal { .. } | Op::IsKind { .. } => true,
         Op::Varargs { results: Results::To { .. } } => true,
         Op::GetGlobal { optional, .. } => *optional,
         Op::New { kind, .. } | Op::NewSized { kind, .. } => matches!(*kind, abi::LIST | abi::TUPLE),

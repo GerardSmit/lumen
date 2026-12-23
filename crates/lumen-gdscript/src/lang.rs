@@ -897,6 +897,7 @@ impl Lang for Runtime {
         null_tag: None,
         trivial: 1 << 0 | 1 << 1 | 1 << 2 | 1 << 3,
         truth: &[Truth::False, Truth::Bool, Truth::Nonzero, Truth::Slow],
+        kinds: &const { lumen_vm::bytecode::jit::tag_kinds(crate::value::KINDS) },
         ieee: &[ArithOp::Add, ArithOp::Sub, ArithOp::Mul, ArithOp::Div],
         rc: Some(RcSpec {
             tags: 1 << 4 | 1 << 5 | 1 << 6 | 1 << 7 | 1 << 8 | 1 << 9 | 1 << 10 | 1 << 11 | 1 << 12 | 1 << 13 | 1 << 14 | 1 << 15 | 1 << 16,
@@ -1045,6 +1046,11 @@ impl Lang for Runtime {
             CmpOp::Ge => Op::Ge,
         };
         ops::binop(self, o, &a, &b)
+    }
+
+    #[inline]
+    fn kind_of(&self, v: &Value) -> u8 {
+        crate::value::KINDS[v.tag() as usize]
     }
 
     #[inline(always)]

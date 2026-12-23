@@ -1,7 +1,7 @@
 //! Expressions.
 
 use lumen_vm::aot_abi::dynamic::{Intrinsic as I, LIST, MISSING, OBJECT};
-use lumen_vm::ir::{run, Args, Arith, Compare, Const, Op, Operand, Reg, Results};
+use lumen_vm::ir::{run, Args, Arith, Compare, Const, Kinds, Op, Operand, Reg, Results};
 
 use super::function::{literal, Compiler, Kind, Member, Place, Res, Variable};
 use super::scope::{self, assigns, id, Opens, Text, CLASS, HOME, NEW_TARGET, PROTOTYPE, THIS};
@@ -51,6 +51,17 @@ fn comparison(op: &str) -> Option<(Compare, bool)> {
 }
 
 fn bare(e: &Expr) -> &Expr { if let Expr::Paren(e) = e { bare(e) } else { e } }
+
+/// `typeof x` compared with a text: `x`, the kinds of the values that `typeof` gives that text for,
+/// and whether the comparison is true for the others.
+fn type_test<'a>(op: &str, left: &'a Expr, right: &'a Expr) -> Option<(&'a Expr, Kinds, bool)> {
+    let (compare, negate) = comparison(op)?;
+    if !matches!(compare, Compare::Eq | Compare::Ne | Compare::Strict) { return None; }
+    [(left, right), (right, left)].into_iter().find_map(|(of, text)| match (bare(of), bare(text)) {
+        (Expr::Unary { op: "typeof", arg }, Expr::Str(name)) => Some((&**arg, super::library::kinds_named(name), negate != (compare == Compare::Ne))),
+        _ => None,
+    })
+}
 
 /// The parts of a template, which are all converted to text.
 fn template<'a>(e: &'a Expr, parts: &mut Vec<&'a Expr>) -> bool {
@@ -327,14 +338,7 @@ impl Compiler<'_> {
     fn unary(&mut self, op: &str, arg: &Expr, dst: Reg) -> Res {
         match op {
             "typeof" => {
-                let src = self.reg();
-                match bare(arg) {
-                    Expr::Ident(name) => {
-                        let target = self.variable(name)?;
-                        self.get(&target, src, true)?;
-                    }
-                    arg => self.expr(arg, src)?,
-                }
+                let src = self.typed(arg)?;
                 let (end, name) = (self.b().label(), self.reg());
                 self.emit(Op::library(name, I::TypeName, [src]));
                 self.emit(Op::BranchNil { test: src, when: false, empty: true, to: end });
@@ -362,6 +366,20 @@ impl Compiler<'_> {
             }
         }
         Ok(())
+    }
+
+    /// The operand of `typeof`, which may name what does not exist.
+    fn typed(&mut self, arg: &Expr) -> Res<Reg> {
+        if let Some((_, r)) = self.register_of(arg)? { return Ok(r); }
+        let src = self.reg();
+        match bare(arg) {
+            Expr::Ident(name) => {
+                let target = self.variable(name)?;
+                self.get(&target, src, true)?;
+            }
+            arg => self.expr(arg, src)?,
+        }
+        Ok(src)
     }
 
     fn delete(&mut self, arg: &Expr, dst: Reg) -> Res {
@@ -413,6 +431,11 @@ impl Compiler<'_> {
     }
 
     fn binary(&mut self, op: &str, left: &Expr, right: &Expr, dst: Reg) -> Res {
+        if let Some((arg, kinds, negate)) = type_test(op, left, right) {
+            let src = self.typed(arg)?;
+            self.emit(Op::IsKind { dst, src, kinds, negate });
+            return Ok(());
+        }
         if op == "+" {
             let mut parts = Vec::new();
             if template(left, &mut parts) && template(right, &mut parts) { return self.concat(&parts, dst); }
@@ -484,7 +507,12 @@ impl Compiler<'_> {
                 self.b().bind(end);
                 return Ok(());
             }
-            Expr::Binary { op, left, right } => if let Some((compare, negate)) = comparison(op) {
+            Expr::Binary { op, left, right } => if let Some((arg, kinds, negate)) = type_test(op, left, right) {
+                let (src, is) = (self.typed(arg)?, self.reg());
+                self.emit(Op::IsKind { dst: is, src, kinds, negate: false });
+                self.b().branch(is, when != negate, to);
+                return Ok(());
+            } else if let Some((compare, negate)) = comparison(op) {
                 let when = when != negate;
                 let equal = matches!(compare, Compare::Eq | Compare::Ne | Compare::Strict);
                 let (when_nil, loose) = (when != (compare == Compare::Ne), compare != Compare::Strict);

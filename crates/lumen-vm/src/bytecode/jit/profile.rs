@@ -371,6 +371,7 @@ fn plain(op: Op) -> bool {
                 | Op::GetUpvalCell
                 | Op::GetCell
                 | Op::Not
+                | Op::IsKind
                 | Op::Neg
                 | Op::Jump
                 | Op::JumpX

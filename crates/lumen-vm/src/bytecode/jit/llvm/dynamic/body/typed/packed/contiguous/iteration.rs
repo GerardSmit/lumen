@@ -16,6 +16,7 @@ enum Term {
     Number(Arg),
     Borrow(Owner),
     Text(Vec<u8>),
+    Truth(bool),
     Empty,
 }
 
@@ -189,6 +190,15 @@ impl Iteration {
                     let name = number_name?;
                     if !name.is_ascii() || name.len() > abi::SHORT_BYTES { return None; }
                     Some((dst, Term::Text(name.to_vec())))
+                }
+                Op::IsKind { dst, src, kinds, negate } => {
+                    p.number(src)?;
+                    Some((dst, Term::Truth(kinds.has(abi::ON_NUMBER) != negate)))
+                }
+                Op::Branch { test, when, to } if to > pc && to <= end => {
+                    let Some(Term::Truth(is)) = p.regs.get(&(test as u32)) else { return None };
+                    if *is == when { next = to; }
+                    None
                 }
                 Op::BranchCompare { op, lhs, rhs, when, to } if to > pc && to <= end => {
                     if let (Compare::Strict, Some(Term::Text(x)), Some(Term::Text(y))) =

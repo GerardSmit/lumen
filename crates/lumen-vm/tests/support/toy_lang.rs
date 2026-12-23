@@ -54,6 +54,12 @@ impl Value {
     }
 }
 
+/// The kinds of the values, by tag.
+pub const KINDS: [u8; 11] = {
+    use lumen_vm::kind::*;
+    [ON_NIL, ON_BOOL, ON_NUMBER, ON_TEXT, ON_FUNCTION, ON_FUNCTION, ON_MAP, ON_OBJECT, ON_FIBER, ON_INTEGER, ON_OPAQUE]
+};
+
 impl PartialEq for Value {
     fn eq(&self, o: &Value) -> bool {
         match (self, o) {
@@ -299,6 +305,7 @@ impl Lang for Toy {
             Truth::Nonzero,
             Truth::True,
         ],
+        kinds: &const { lumen_vm::bytecode::jit::tag_kinds(KINDS) },
         ieee: &[ArithOp::Add, ArithOp::Sub, ArithOp::Mul, ArithOp::Div],
         // `Rc`: the strong count is the first word of the allocation the pointer names.
         rc: Some(RcSpec {
@@ -529,6 +536,11 @@ impl Lang for Toy {
             _ => return Err(err(format!("attempt to compare {a:?} with {b:?}"))),
         };
         Ok(Value::Bool(r))
+    }
+
+    fn kind_of(&self, v: &Value) -> u8 {
+        // SAFETY: `repr(u8)`: the first byte is the tag.
+        KINDS[unsafe { *(v as *const Value as *const u8) } as usize]
     }
 
     #[inline(always)]

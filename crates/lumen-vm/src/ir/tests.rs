@@ -152,6 +152,7 @@ fn every_operation_lowers() {
         Op::Increment { dst: 0, src: 1, by: -1 }, Op::Increment { dst: 2, src: 2, by: 1 }, Op::Define { on: 0, key: 1, src: 2, enumerable: false },
         Op::NewCopy { dst: 0, kind: abi::OBJECT, from: 1, room: 2 }, Op::NewCopy { dst: 1, kind: abi::MAP, from: 1, room: 0 }, Op::DefineField { on: 0, name: name(), src: 2 },
         Op::IterateAsync { dst: 0, src: 1 }, Op::NextAsync { dst: 1, iterator: 0, has: 2 }, Op::NextAsync { dst: 0, iterator: 0, has: 2 }, Op::CloseAsync { iterator: 0 },
+        Op::IsKind { dst: 4, src: 1, kinds: Kinds::of(&[abi::ON_TEXT, abi::ON_NIL]), negate: true },
         Op::library(0, Intrinsic::Length, [1]), Op::Line { line: 3, chunk: name() },
         Op::Literal { dst: 0, value: Const::Spelled(std::sync::Arc::new("{ a: [1, .5, 'x'], \"b\": !0, }".into())).into(), maps: abi::OBJECT },
         Op::Literal { dst: 0, value: Const::Map(vec![(name(), Const::List(vec![Const::Int(1)]))]).into(), maps: abi::OBJECT },
@@ -188,7 +189,7 @@ fn every_operation_lowers() {
     let text = compile(m).unwrap_or_else(|why| panic!("{why}\n{shown}"));
     for name in [
         "lumen_d1_unpack", "lumen_d1_await", "lumen_d1_set_slice", "lumen_d1_increment", "lumen_d1_define", "lumen_d1_get_private", "lumen_d1_set_private", "lumen_d1_new_target",
-        "lumen_d1_iterate_async", "lumen_d1_next_async", "lumen_d1_close_iterator",
+        "lumen_d1_iterate_async", "lumen_d1_next_async", "lumen_d1_close_iterator", "lumen_d1_is_kind",
     ] {
         assert!(text.windows(name.len()).any(|w| w == name.as_bytes()), "{name}");
     }
@@ -1145,6 +1146,45 @@ fn operations_on_known_numbers_become_constants() {
     let code = &m.functions[0].code;
     assert_eq!(code.iter().map(|i| i.op.clone()).collect::<Vec<_>>(), [Op::Const { dst: 2, value: Const::Int(5) }, Op::Return { values: Args::one(2) }]);
     assert_eq!(code[0].at.line, 7);
+}
+
+#[test]
+fn the_kind_of_a_known_value_is_told_before_it_runs() {
+    use crate::kind::*;
+    let of = |kinds: &[u8]| Kinds::of(kinds);
+    for (value, kinds, negate, is) in [
+        (Const::text("a"), of(&[ON_TEXT]), false, true),
+        (Const::Int(1), of(&[ON_NUMBER, ON_INTEGER]), false, true),
+        (Const::Num(1.5), of(&[ON_TEXT]), true, true),
+        (Const::Nil, of(&[ON_NIL]).others(), false, false),
+        (Const::Null, of(&[ON_NIL]), true, true),
+        (Const::Bool(true), Kinds::default(), false, false),
+    ] {
+        let mut b = Builder::new("f", 0);
+        let r = b.regs(2);
+        b.constant(r, value);
+        b.emit(Op::IsKind { dst: r + 1, src: r, kinds, negate });
+        b.ret([r + 1]);
+        assert_eq!(optimized(b.finish().unwrap()), [Op::Const { dst: 1, value: Const::Bool(is) }, Op::Return { values: Args::one(1) }]);
+    }
+    // A parameter that is known to be a number, and one of which nothing is known.
+    for (ty, tests) in [(Type::Num, 0), (Type::Any, 1)] {
+        let mut b = typed_params(&[ty]);
+        let r = b.reg();
+        b.emit(Op::IsKind { dst: r, src: 0, kinds: of(&[ON_NUMBER]), negate: false });
+        b.ret([r]);
+        assert_eq!(optimized(b.finish().unwrap()).iter().filter(|op| matches!(op, Op::IsKind { .. })).count(), tests);
+    }
+    // What the test tells holds where it is true.
+    let mut b = Builder::new("f", 1);
+    let (r, other) = (b.reg(), b.label());
+    b.emit(Op::IsKind { dst: r, src: 0, kinds: of(&[ON_BOOL]), negate: false });
+    b.branch(r, false, other);
+    b.ret([0]);
+    b.bind(other);
+    b.constant(r, Const::Bool(false));
+    b.ret([r]);
+    assert_eq!(inferred(vec![b.finish().unwrap()])[0].result, Type::Bool);
 }
 
 #[test]

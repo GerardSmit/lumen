@@ -10,9 +10,10 @@ use lumen_vm::bytecode::{
     Site, Thread, VmError,
 };
 #[cfg(feature = "jit")]
-use lumen_vm::bytecode::jit::{CallSpec, ExtJit, IntDivSpec, IntRound, JitSpec, RcSpec, Truth};
+use lumen_vm::bytecode::jit::{CallSpec, ExtJit, IntDivSpec, IntRound, JitSpec, RcSpec, TagKind, Truth};
 use lumen_vm::bytecode::Insn;
 use lumen_vm::exec::IcSlot;
+use lumen_vm::kind::*;
 #[cfg(feature = "jit")]
 use lumen_vm::heap::GcBox;
 
@@ -146,6 +147,16 @@ impl Lang for Interp {
             Truth::Nonzero,
             Truth::Nonzero,
             Truth::Slow,
+        ],
+        kinds: &[
+            TagKind::Is(ON_NIL),
+            TagKind::Is(ON_NIL),
+            TagKind::Is(ON_OBJECT),
+            TagKind::Is(ON_OBJECT),
+            TagKind::Is(ON_BOOL),
+            TagKind::Is(ON_INTEGER),
+            TagKind::Is(ON_NUMBER),
+            TagKind::Ask,
         ],
         // `Div` raises on a zero divisor.
         ieee: &[ArithOp::Add, ArithOp::Sub, ArithOp::Mul],
@@ -491,6 +502,31 @@ impl Lang for Interp {
         drop((a, b));
         self.clear_dead(th);
         r
+    }
+
+    fn kind_of(&self, v: &Value) -> u8 {
+        match v {
+            Value::Unbound | Value::None => ON_NIL,
+            Value::NotImplemented | Value::Ellipsis => ON_OBJECT,
+            Value::Bool(_) => ON_BOOL,
+            Value::Int(_) => ON_INTEGER,
+            Value::Float(_) => ON_NUMBER,
+            Value::Obj(o) => match &o.kind {
+                Kind::Str(_) => ON_TEXT,
+                Kind::Int(_) => ON_INTEGER,
+                Kind::Float(_) => ON_NUMBER,
+                Kind::Tuple(_) => ON_TUPLE,
+                Kind::List(_) => ON_LIST,
+                Kind::Dict(_) => ON_MAP,
+                Kind::Set(_) => ON_SET,
+                Kind::FrozenSet(_) => ON_FROZEN_SET,
+                Kind::Bytes(_) | Kind::ByteArray(_) => ON_BUFFER,
+                Kind::Type(_) => ON_CLASS,
+                Kind::Function(_) | Kind::Method(..) | Kind::Native(_) => ON_FUNCTION,
+                Kind::Generator(_) => ON_ITERATOR,
+                _ => ON_OBJECT,
+            },
+        }
     }
 
     #[inline(always)]

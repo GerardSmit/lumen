@@ -682,7 +682,7 @@ fn verify<L: Lang>(
         match op.untyped() {
             Op::Nop | Op::PopHandler => {}
             Op::Capture => return Err(err("capture outside a closure".into())),
-            Op::Move | Op::NewCell | Op::GetCell | Op::SetCell | Op::Neg | Op::Not | Op::Len => {
+            Op::Move | Op::NewCell | Op::GetCell | Op::SetCell | Op::Neg | Op::Not | Op::Len | Op::IsKind => {
                 reg(a);
                 reg(b);
             }

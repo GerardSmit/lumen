@@ -275,6 +275,9 @@ ops! {
     /// `R(C) = ` whether there was one ([`Lang::next_value`](super::Lang::next_value)). With a
     /// number in `R(B + 1)`, `R(B)` is a sequence and that the index of its next element.
     IterNext = Abc, None, SLOW;
+    /// `R(A) = (the kind of R(B) is one of aux) != (C != 0)`: kinds as [`Kinds`](crate::kind::Kinds),
+    /// which [`Lang::kind_of`](super::Lang::kind_of) tells.
+    IsKind = Abc, One;
 }
 
 /// [`Op::Capture`] kind: the enclosing frame's register.

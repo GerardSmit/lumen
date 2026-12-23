@@ -486,12 +486,29 @@ impl Value {
 /// The first byte of a [`Callable::User`].
 pub(crate) const CALLABLE_USER: u8 = 3;
 
+/// The variants of [`Callable`] that cannot be called, as bits.
+const NOT_CALLABLE: u32 = 1 | 1 << 11 | 0x3f << 13;
+
+/// The kinds of objects, by the first byte of their [`Callable`].
+#[cfg_attr(not(feature = "jit"), allow(dead_code))]
+pub(crate) const OBJECT_KINDS: [u8; 19] = {
+    let (mut kinds, mut tag) = ([lumen_vm::kind::ON_FUNCTION; 19], 0);
+    while tag < kinds.len() {
+        if NOT_CALLABLE >> tag & 1 != 0 {
+            kinds[tag] = lumen_vm::kind::ON_OBJECT;
+        }
+        tag += 1;
+    }
+    kinds
+};
+
 /// How an object can be called. Most objects are not callable (`None`). `repr(u8)`: the first
-/// byte is the variant, which native code reads to tell a cell from other objects.
+/// byte is the variant, which native code reads to tell a function from other objects
+/// ([`NOT_CALLABLE`]).
 #[derive(Clone)]
 #[repr(u8)]
 pub enum Callable {
-    None,
+    None = 0,
     Native(NativeFn),
     /// A native function carrying captured state (see [`NativeClosure`]).
     NativeData(Rc<NativeCallable>),
@@ -517,14 +534,14 @@ pub enum Callable {
     /// A decorator `context.access.set`: performs `args[0][name] = args[1]`.
     PropSet(Rc<Rc<str>>),
     /// Not callable: a promise's internal slots (see `eval::promise_fast`).
-    Promise(Box<crate::eval::promise_fast::PromiseSlot>),
+    Promise(Box<crate::eval::promise_fast::PromiseSlot>) = 11,
     /// A promise resolving function (`true`: resolve, `false`: reject); the pair shares the
     /// cell, which holds the promise and the [[AlreadyResolved]] flag. The `bool` fits next to the
     /// tag, behind the pointer it would take a word of every object.
     Resolver(bool, Rc<crate::eval::promise_fast::ResolverCell>),
     /// Not callable: a lazy split result's source string and piece offsets (see
     /// [`Exotic::SplitView`]).
-    SplitView(Rc<crate::split_view::SplitView>),
+    SplitView(Rc<crate::split_view::SplitView>) = 13,
     /// Not callable, and no script can reach it: a variable that closures share.
     #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
     Cell(PackedValue),
@@ -585,17 +602,8 @@ impl Callable {
     /// Whether this is a function behavior (neither `None` nor a non-callable slot variant).
     #[inline]
     pub(crate) fn is_fn(&self) -> bool {
-        !matches!(
-            self,
-            Callable::None
-                | Callable::Promise(_)
-                | Callable::SplitView(_)
-                | Callable::Cell(_)
-                | Callable::Iterator(_)
-                | Callable::View(_)
-                | Callable::Entries(_)
-                | Callable::Cursor(_)
-        )
+        // SAFETY: `repr(u8)`: the first byte is the variant.
+        NOT_CALLABLE >> unsafe { *(self as *const Callable as *const u8) } & 1 == 0
     }
 
     pub(crate) fn user(func: Rc<Function>, env: Env) -> Callable {

@@ -166,6 +166,7 @@ impl Lang for Runtime {
         null_tag: Some(14),
         trivial: TRIVIAL,
         truth: &[Truth::False, Truth::Bool, Truth::Nonzero, Truth::Slow],
+        kinds: &const { lumen_vm::bytecode::jit::tag_kinds(crate::value::KINDS) },
         ieee: &[ArithOp::Add, ArithOp::Sub, ArithOp::Mul],
         rc: Some(RcSpec { tags: 1 << 4 | 0x3FC0, offset: 0, wide: false, sticky: true, quiet: false }),
         cell: Some(CellSpec { tag: T_CELL, offset: cell_offset, packed: None, kind: None, kind_class: lumen_vm::bytecode::jit::HEAP, class: lumen_vm::bytecode::jit::HEAP, relied: None }),
@@ -277,6 +278,11 @@ impl Lang for Runtime {
 
     fn compare_slow(&mut self, _th: &mut VmThread, op: CmpOp, a: Value, b: Value) -> R<Value> {
         ops::compare(op, &a, &b).map(Value::Bool)
+    }
+
+    #[inline]
+    fn kind_of(&self, v: &Value) -> u8 {
+        crate::value::KINDS[v.tag() as usize]
     }
 
     #[inline(always)]

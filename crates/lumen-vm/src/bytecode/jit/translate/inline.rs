@@ -37,6 +37,7 @@ use crate::bytecode::jit::{
 use crate::bytecode::op::{CmpOp, Op, CMP_NEGATE, NIL_NULL};
 use crate::bytecode::{ArithOp, Callee, EachOp, Lang, PassedArgs, PassedCall, Proto};
 use crate::exec::native::{HANDLE_AS_I64, PTR, PTR_MEM};
+use crate::kind::Kinds;
 use crate::value::{PackLayoutInfo, VmValue};
 
 /// Code words of the longest body run in place.
@@ -2044,6 +2045,13 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 self.put_global(body, s, (at, at + i.len as usize), v)?;
             }
             Op::Call => return self.leaf_call(body, s, at, i, budget),
+            Op::IsKind => {
+                let v = self.read(body, s, ib)?;
+                let is = self.iv_kind(v, Kinds(i.aux), bail)?;
+                let negate = self.i32c((ic != 0).into());
+                let is = self.fb.binary(BinaryOp::Bxor, is, negate);
+                Self::set(s, ia, Iv::Bool(is))?;
+            }
             Op::Not => {
                 let v = self.read(body, s, ib)?;
                 let t = self.iv_truth(v, bail)?;
@@ -3213,6 +3221,84 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         Some(())
     }
 
+    /// Whether `v` is of one of `kinds` ([`Op::IsKind`]), as an `I32` 0 / 1; a value whose tag and object
+    /// do not tell bails.
+    fn iv_kind(&mut self, v: Iv, kinds: Kinds, bail: Block) -> Option<V> {
+        use crate::kind::ON_FUNCTION;
+        use crate::bytecode::jit::TagKind;
+        if let Iv::Fn(_) = v {
+            return Some(self.i32c(kinds.has(ON_FUNCTION).into()));
+        }
+        let test = self.spec.kind_test(kinds);
+        if let Some(tag) = self.unmade_tag(v) {
+            let one = |k: u8| kinds.has(k);
+            let is = match self.spec.kinds.get(tag as usize)? {
+                TagKind::Is(k) => one(*k),
+                // What code makes that is no function.
+                TagKind::Byte { kinds: of, .. } => {
+                    let mut of = of.iter().copied().filter(|&k| k != ON_FUNCTION);
+                    let is = of.next().map(one)?;
+                    if of.any(|k| one(k) != is) {
+                        return None;
+                    }
+                    is
+                }
+                TagKind::Ask => return None,
+            };
+            return Some(self.i32c(is.into()));
+        }
+        let own = match v {
+            Iv::Num(_) => Some(self.spec.num_tag),
+            Iv::Bool(_) => Some(<L::Value as VmValue>::BOOL_TAG),
+            Iv::Nil => Some(self.spec.nil_tag),
+            Iv::Word(w, words) => self.word_tag(&words.layout, w),
+            _ => None,
+        };
+        if let Some(tag) = own.filter(|&t| (test.yes | test.no) >> t & 1 != 0) {
+            return Some(self.i32c((test.yes >> tag & 1) as i64));
+        }
+        let hole = |t: u8| matches!(v, Iv::Word(_, words) if words.layout.by_tag.get(t as usize) == Some(&words.layout.hole));
+        let mut is = match v {
+            Iv::Reg(_) | Iv::Mem(..) => {
+                let t = match v {
+                    Iv::Reg(r) => self.tag(r),
+                    Iv::Mem(p, o) => self.fb.load(MemKind::I32U8, p, o),
+                    _ => return None,
+                };
+                self.in_mask(test.yes, t)
+            }
+            _ => {
+                let mut is = self.i32c(0);
+                for tag in (0..64).filter(|&t| test.yes >> t & 1 != 0 && !hole(t)) {
+                    let this = self.iv_tag_is(v, tag)?;
+                    is = self.fb.binary(BinaryOp::Bor, is, this);
+                }
+                is
+            }
+        };
+        if !test.whole {
+            for tag in (0..self.spec.kinds.len().min(64) as u8).filter(|&t| self.spec.kinds[t as usize] == TagKind::Ask && !hole(t)) {
+                let (asks, one) = (self.iv_tag_is(v, tag)?, self.i32c(1));
+                let ok = self.fb.binary(BinaryOp::Bxor, asks, one);
+                self.guard_or(ok, bail);
+            }
+        }
+        for &(tag, byte) in &test.some {
+            let of_tag = self.iv_tag_is(v, tag)?;
+            let (hit, join) = (self.fb.create_block(), self.fb.create_block());
+            let res = self.fb.append_block_param(join, Type::I32);
+            self.fb.brif(of_tag, hit, &[], join, &[is]);
+            self.fb.switch_to_block(hit);
+            let h = self.value_handle(v)?;
+            let ptr = if PTR == Type::I64 { h } else { self.fb.convert(ConvOp::Wrap, PTR, h) };
+            let by_byte = self.kind_by_byte(ptr, byte, bail);
+            self.fb.jump(join, &[by_byte]);
+            self.fb.switch_to_block(join);
+            is = res;
+        }
+        Some(is)
+    }
+
     /// The truthiness of `v` as an `I32` 0 / 1 when its tag decides it (`JitSpec::truth`);
     /// another value bails.
     fn iv_truth(&mut self, v: Iv, bail: Block) -> Option<V> {
@@ -4200,7 +4286,7 @@ fn op_refusal<L: Lang>(q: &Frozen<L>, at: usize, i: crate::bytecode::Insn, depth
         Some(
             Op::Nop | Op::Capture | Op::Move | Op::LoadNil | Op::LoadBool | Op::LoadK | Op::GetField | Op::GetIndex | Op::SetField
             | Op::Add | Op::Sub | Op::Mul | Op::Div | Op::AddK | Op::SubK | Op::MulK | Op::DivK | Op::Lt | Op::Le
-            | Op::Gt | Op::Ge | Op::Not | Op::Neg | Op::JumpIf | Op::JumpIfNot | Op::JumpIfEq | Op::JumpIfNe
+            | Op::Gt | Op::Ge | Op::Not | Op::IsKind | Op::Neg | Op::JumpIf | Op::JumpIfNot | Op::JumpIfEq | Op::JumpIfNe
             | Op::JumpIfNil | Op::GetUpval | Op::GetUpvalCell | Op::GetCell | Op::LoadInt | Op::Mod | Op::ModK | Op::Eq
             | Op::Ne | Op::JumpIfLt | Op::JumpIfLe | Op::JumpIfGt | Op::JumpIfGe,
         ) => {}

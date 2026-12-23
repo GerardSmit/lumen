@@ -85,6 +85,15 @@ pub const TYPE_NAMES: [&str; 13] = [
     "userdata", "thread", "buffer", "class", "object",
 ];
 
+/// The kinds of the values, by tag.
+pub const KINDS: [u8; 13] = {
+    use lumen_vm::kind::*;
+    [
+        ON_NIL, ON_BOOL, ON_NUMBER, ON_VALUE, ON_TEXT, ON_MAP, ON_FUNCTION, ON_OPAQUE, ON_OPAQUE, ON_FIBER, ON_BUFFER, ON_CLASS,
+        ON_OBJECT,
+    ]
+};
+
 impl Value {
     #[inline]
     pub fn tag(&self) -> u8 {

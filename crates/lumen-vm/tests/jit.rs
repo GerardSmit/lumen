@@ -1713,6 +1713,65 @@ fn checked_read_of_an_integer_counter_compiles() {
     assert!(proto_of(&f).jit.has_code());
 }
 
+/// `f(x)`: is `x` of one of `kinds`? `loop(x, n)`: how often it is in `n` turns.
+#[test]
+fn every_tier_tells_the_same_kind() {
+    use lumen_vm::kind::*;
+    let values = [
+        Value::Nil,
+        Value::Bool(true),
+        num(1.5),
+        s("a"),
+        func({
+            let mut b = Builder::<Toy>::new("other", 0, false);
+            b.abc(Op::Return, 0, 1, 0);
+            build(b)
+        }),
+        native(hole_fn),
+        table(&[]),
+    ];
+    let sets = [
+        Kinds::default(),
+        Kinds::of(&[ON_NIL]),
+        Kinds::of(&[ON_NUMBER, ON_INTEGER]),
+        Kinds::of(&[ON_TEXT, ON_MAP]),
+        Kinds::of(&[ON_FUNCTION]),
+        Kinds::of(&[ON_FUNCTION, ON_NIL, ON_BOOL]).others(),
+    ];
+    for kinds in sets {
+        for negate in [false, true] {
+            let mut b = Builder::<Toy>::new("is", 1, false);
+            b.abc(Op::IsKind, 1, 0, negate.into());
+            b.aux(kinds.0);
+            b.abc(Op::Return, 1, 2, 0);
+            let f = func(build(b));
+
+            let mut b = Builder::<Toy>::new("loop", 2, false);
+            let one = b.konst(num(1.0));
+            b.load_int(2, 0).unwrap();
+            b.load_int(3, 0).unwrap();
+            let head = b.pc();
+            let exit = b.cmp_jump(Op::JumpIfGe, 3, 1, false);
+            b.abc(Op::AddK, 3, 3, one as u8);
+            b.abc(Op::IsKind, 4, 0, negate.into());
+            b.aux(kinds.0);
+            let not = b.jump(Op::JumpIfNot, 4);
+            b.abc(Op::AddK, 2, 2, one as u8);
+            b.here(not).unwrap();
+            b.jump_to(Op::JumpBack, 0, None, head).unwrap();
+            b.here(exit).unwrap();
+            b.abc(Op::Return, 2, 2, 0);
+            let looped = func(build(b));
+            for (tag, v) in values.iter().enumerate() {
+                let is = kinds.has(KINDS[tag]) != negate;
+                assert_eq!(both(&f, std::slice::from_ref(v)), Ok(vec![Value::Bool(is)]), "{kinds:?} {tag}");
+                assert_eq!(both(&looped, &[v.clone(), num(3000.0)]), Ok(vec![num(if is { 3000.0 } else { 0.0 })]), "{kinds:?} {tag}");
+            }
+            assert!(proto_of(&f).jit.has_code() && proto_of(&looped).jit.has_code());
+        }
+    }
+}
+
 #[test]
 fn marked_calls_nest_a_bounded_number_of_frames() {
     thread_local! {

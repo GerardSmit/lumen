@@ -14,6 +14,7 @@ use crate::bytecode::run::{builtin, finish_native, native, pop_return, suspend_v
 use crate::bytecode::thread::{call_at, land, Thread};
 use crate::bytecode::{Closure, Lang, Proto};
 use crate::exec::{STATUS_OK, STATUS_THROW};
+use crate::kind::Kinds;
 use crate::value::VALUE_LAYOUT;
 
 /// Native-stack headroom below which calls from native code deopt (the interpreter then makes
@@ -833,6 +834,10 @@ unsafe fn one_op<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>, pc: us
             let t = tri!(step::truthy(lang, th, &mut regs, b, at));
             set!(a, L::from_bool(!t));
         }
+        Op::IsKind => {
+            let is = Kinds(i.aux).has(lang.kind_of(&*regs.add(b)));
+            set!(a, L::from_bool(is != (c != 0)));
+        }
         Op::Len => {
             tri!(step::len(lang, th, &mut regs, a, b, at));
         }
@@ -876,6 +881,11 @@ pub(super) unsafe extern "C" fn h_cmp<L: Lang>(f: *mut Frame<L>, pc: u32) -> u32
             2
         }
     }
+}
+
+/// Whether the value at `v` is of one of `kinds` ([`Op::IsKind`]): 0 / 1.
+pub(super) unsafe extern "C" fn h_is_kind<L: Lang>(lang: *const L, v: *const L::Value, kinds: u32) -> u32 {
+    Kinds(kinds).has((*lang).kind_of(&*v)) as u32
 }
 
 /// Truthiness of register `r` for the op at `pc`: 0 / 1, or 2 when it threw.

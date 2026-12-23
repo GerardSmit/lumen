@@ -1180,6 +1180,11 @@ service! {
         r.set(a, Value::bool(t != (imm != 0)));
         Ok(())
     }
+    fn lumen_d1_is_kind(ctx, r, a, b, c, imm) {
+        let kind = super::library::kind_of(ctx, &r.get(b));
+        r.set(a, Value::bool(crate::kind::Kinds(imm).has(kind) != (c != 0)));
+        Ok(())
+    }
     fn lumen_d1_compare(ctx, r, a, b, c, imm) {
         let t = ctx.compare(imm, &r.get(b), &r.get(c))?;
         r.set(a, Value::bool(t));

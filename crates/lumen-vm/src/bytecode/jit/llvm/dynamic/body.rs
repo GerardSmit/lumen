@@ -1002,6 +1002,46 @@ impl Lower<'_, '_, '_> {
         self.or(miss, slow)
     }
 
+    /// Whether the value is of one of `kinds`, inverted with `negate`. The tag tells the kind of all but
+    /// references.
+    fn is_kind(&mut self, dst: u32, at: u32, kinds: ir::Kinds, negate: bool) -> Result<(), String> {
+        const TAGS: [u32; 10] = [
+            abi::NIL, abi::NULL, abi::HOLE, abi::BOOL, abi::INT, abi::NUM, abi::INT32, abi::FLOAT32, abi::NATIVE, abi::SHORT,
+        ];
+        const NO_REFERENCE: ir::Kinds = ir::Kinds::of(&[abi::ON_NIL, abi::ON_NULL, abi::ON_BOOL, abi::ON_INTEGER, abi::ON_NUMBER]);
+        let slow = |l: &mut Self| l.call(Service::IsKind, dst, at, u32::from(negate), kinds.0);
+        let tag = self.tag_of(at);
+        if let Some(kind) = tag.and_then(abi::simple_type_kind) {
+            let is = self.int(u32::from(kinds.has(kind) != negate));
+            return self.store_flag(dst, is);
+        }
+        if tag.is_some() || self.cold() { return slow(self); }
+        let set = |of: &dyn Fn(u8) -> bool| {
+            TAGS.iter().filter(|&&t| abi::simple_type_kind(t).is_some_and(of)).fold(0, |set, t| set | 1 << t)
+        };
+        let (told, yes) = (set(&|_| true), set(&|k| kinds.has(k)));
+        let tag = self.tag(at);
+        let (one, last) = (self.int(1), self.int(31));
+        // References and what the runtime adds later count as the highest tag.
+        let small = self.b.icmp(IntCC::Ult, tag, last);
+        let tag = self.b.select(small, tag, last);
+        let test = |l: &mut Self, set: u32| {
+            let set = l.int(set);
+            let bit = l.b.binary(Bin::Ushr, set, tag);
+            l.b.binary(Bin::Band, bit, one)
+        };
+        let by_tag = kinds.0 & NO_REFERENCE.others().0 == 0;
+        let miss = self.b.create_block();
+        if !by_tag {
+            let told = test(self, told);
+            self.check(told, miss);
+        }
+        let is = test(self, yes);
+        let is = if negate { self.b.binary(Bin::Bxor, is, one) } else { is };
+        self.store_flag(dst, is)?;
+        if by_tag { Ok(()) } else { self.or(miss, slow) }
+    }
+
     /// Inline words need no constant-table load or reference counting.
     /// Always keep the image entry and the complete header, including aux.
     fn load_text(&mut self, dst: u32, k: u32, short: Option<abi::Word>) -> Result<(), String> {
@@ -2865,6 +2905,7 @@ impl Lower<'_, '_, '_> {
                 }
             }
             Op::Compare { dst, op, lhs, rhs } => self.compare_into(r(dst), *op, r(lhs), r(rhs))?,
+            Op::IsKind { dst, src, kinds, negate } => self.is_kind(r(dst), r(src), *kinds, *negate)?,
             Op::Convert { dst, src, to, narrow } => if !self.convert_known(r(dst), r(src), *to)? {
                 self.call(Service::Convert, r(dst), r(src), *narrow as u32, *to)?;
             },

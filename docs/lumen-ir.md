@@ -88,7 +88,7 @@ Branch targets are positions in `code`. While a function is written, they are la
 | Values | `Const` `Copy` `Clear` |
 | Shared variables | `NewCell` `GetCell` `SetCell` `GetCapture` `GetCapturedCell` `SetCapturedCell` `Closure` |
 | Globals | `GetGlobal` `SetGlobal` |
-| Arithmetic | `Binary` `Negate` `Invert` `Truth` `Compare` `Convert` `Increment` `Length` `Concat` `Format` |
+| Arithmetic | `Binary` `Negate` `Invert` `Truth` `Compare` `IsKind` `Convert` `Increment` `Length` `Concat` `Format` |
 | Access | `GetIndex` `SetIndex` `GetField` `SetField` `GetPath` `GetHostField` `GetPrivate` `SetPrivate` `Method` `Delete` `Contains` `GetSlice` `SetSlice` `GetParent` `Define` `Accessor` |
 | Containers and objects | `New` `NewObject` `NewClass` `NewSized` `NewFilled` `NewRepeated` `UseLayout` `Append` `Extend` `SetRun` `CopyValue` `GetPrototype` `SetPrototype` `InstanceOf` |
 | Calls | `Call` `TailCall` `CallList` `Construct` `Return` `Varargs` `RestList` `ArgCount` `NewTarget` |

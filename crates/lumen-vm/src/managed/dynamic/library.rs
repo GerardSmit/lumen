@@ -1181,23 +1181,29 @@ fn default_kind_name(kind: u8) -> &'static str {
     }
 }
 
-fn type_name(ctx: &Context, v: &Value) -> Res<Value> {
+/// The kind the module's library names `v` by.
+pub(super) fn kind_of(ctx: &Context, v: &Value) -> u8 {
+    let named = |kind: u8| ctx.state().module.kind_names.iter().any(|(k, _)| *k == kind);
     let callable = ctx.rules().has(Rules::PROTOTYPE_FIELD)
         && match v.table_kind() {
             Some(abi::CLASS) => true,
             Some(abi::OBJECT) => ctx.hook(v, abi::Hook::Call).is_some(),
             _ => false,
         };
-    let kind = match v.tag() {
+    match v.tag() {
         abi::REF | abi::TEXT if super::text::is_symbol(v) => abi::ON_SYMBOL,
         #[cfg(feature = "aot-bigint")]
-        abi::REF | abi::BIG_UINT if ctx.is_big(v) && ctx.state().module.kind_names.iter().any(|(k, _)| *k == abi::ON_BIGINT) => abi::ON_BIGINT,
+        abi::REF | abi::BIG_UINT if ctx.is_big(v) && named(abi::ON_BIGINT) => abi::ON_BIGINT,
         abi::REF if callable => abi::ON_FUNCTION,
-        abi::REF if v.read_table(|t| t.opaque) == Some(true) && ctx.state().module.kind_names.iter().any(|(k, _)| *k == abi::ON_OPAQUE) => abi::ON_OPAQUE,
-        abi::REF if v.table_kind() == Some(abi::CLASS) && ctx.state().module.kind_names.iter().any(|(k, _)| *k == abi::ON_CLASS) => abi::ON_CLASS,
-        abi::REF if v.table_kind() == Some(abi::VALUE) && ctx.state().module.kind_names.iter().any(|(k, _)| *k == abi::ON_VALUE) => abi::ON_VALUE,
+        abi::REF if v.read_table(|t| t.opaque) == Some(true) && named(abi::ON_OPAQUE) => abi::ON_OPAQUE,
+        abi::REF if v.table_kind() == Some(abi::CLASS) && named(abi::ON_CLASS) => abi::ON_CLASS,
+        abi::REF if v.table_kind() == Some(abi::VALUE) && named(abi::ON_VALUE) => abi::ON_VALUE,
         tag => abi::simple_type_kind(tag).or_else(|| receiver_kind(v)).unwrap_or(abi::ON_OBJECT),
-    };
+    }
+}
+
+fn type_name(ctx: &Context, v: &Value) -> Res<Value> {
+    let kind = kind_of(ctx, v);
     let names = &ctx.state().module.kind_names;
     let named = |k: u8| names.iter().find(|(kk, _)| *kk == k).map(|(_, c)| *c);
     let found = abi::declared_type_name(kind, v.tag(), named);

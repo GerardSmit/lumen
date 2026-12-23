@@ -163,6 +163,10 @@ impl<L: Lang> Out<'_, L> {
                 let Some((code, _)) = compare(*op).filter(|_| self.target.compares(*op)) else { return Ok(false) };
                 self.b.abc(code, byte(*dst)?, byte(*lhs)?, byte(*rhs)?);
             }
+            Op::IsKind { dst, src, kinds, negate } => {
+                self.b.abc(B::IsKind, byte(*dst)?, byte(*src)?, u8::from(*negate));
+                self.b.aux(kinds.0);
+            }
             Op::Length { dst, src } => { self.b.abc(B::Len, byte(*dst)?, byte(*src)?, 0); }
             Op::Concat { dst, parts } => {
                 let first = run(parts)?.ok_or("a concatenation of nothing")?;

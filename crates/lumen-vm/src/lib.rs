@@ -19,6 +19,7 @@ extern crate alloc;
 #[cfg_attr(feature = "heap", macro_use)]
 extern crate std;
 
+pub mod kind;
 #[cfg(feature = "aot-abi")]
 pub mod aot_abi;
 #[cfg(feature = "aot-managed")]

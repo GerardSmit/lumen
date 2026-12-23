@@ -4,7 +4,7 @@ use std::cell::Cell;
 
 #[cfg(feature = "jit")]
 use lumen_vm::bytecode::jit::{
-    CallSpec, ElemSpec, ExtJit, IcFieldSpec, Int32Op, JitMode, JitSpec, PackFns, RcSpec, Truth,
+    CallSpec, ElemSpec, ExtJit, IcFieldSpec, Int32Op, JitMode, JitSpec, PackFns, RcSpec, TagKind, Truth,
 };
 use lumen_vm::bytecode::{
     ArithOp, CallOther, Callee, CmpOp, ExtCtx, ExtFlow, FoldUses, FrameEntry, Insn, Lang, MathCall, Moved, NativeCall,
@@ -320,6 +320,28 @@ impl Lang for JsLang {
                 &super::HTML_DDA,
             ),
         ],
+        kinds: {
+            use lumen_vm::kind::*;
+            &[
+                TagKind::Is(ON_NIL),
+                TagKind::Is(ON_NIL),
+                TagKind::Is(ON_NULL),
+                TagKind::Is(ON_BOOL),
+                TagKind::Is(ON_NUMBER),
+                // Three tags that no value has.
+                TagKind::Is(ON_NIL),
+                TagKind::Is(ON_NIL),
+                TagKind::Is(ON_NIL),
+                TagKind::Is(ON_BIGINT),
+                TagKind::Is(ON_SYMBOL),
+                TagKind::Is(ON_TEXT),
+                TagKind::Byte {
+                    at: (crate::value::GC_VALUE_OFFSET + std::mem::offset_of!(crate::value::Object, call)) as i32,
+                    kinds: &crate::value::OBJECT_KINDS,
+                    odd: Some((&super::HTML_DDA, ON_NIL)),
+                },
+            ]
+        },
         ieee: &[ArithOp::Add, ArithOp::Sub, ArithOp::Mul, ArithOp::Div],
         // Strings (`StrCore`) and objects (`Gc`) count in a saturating `u32` at the start of
         // their allocation. So do symbols and BigInts, as far as this can tell: they are `Rc`s,
@@ -658,6 +680,23 @@ impl Lang for JsLang {
         Ok(self.0.to_boolean(&v))
     }
 
+    #[inline]
+    fn kind_of(&self, v: &Value) -> u8 {
+        use lumen_vm::kind::*;
+        match v {
+            Value::Undefined | Value::Empty => ON_NIL,
+            Value::Null => ON_NULL,
+            Value::Bool(_) => ON_BOOL,
+            Value::Num(_) => ON_NUMBER,
+            Value::BigInt(_) => ON_BIGINT,
+            Value::Sym(_) => ON_SYMBOL,
+            Value::Str(_) => ON_TEXT,
+            Value::Obj(_) if self.0.is_htmldda(v) => ON_NIL,
+            Value::Obj(o) if o.borrow().call.is_fn() => ON_FUNCTION,
+            Value::Obj(_) => ON_OBJECT,
+        }
+    }
+
     #[inline(always)]
     fn truthy(v: &Value) -> Option<bool> {
         if let Value::Bool(b) = v {
@@ -778,6 +817,7 @@ impl Lang for JsLang {
         }
     }
 
+    #[cfg_attr(not(feature = "jit"), allow(unused_variables))]
     fn get_field_slow(&mut self, th: &mut JsThread, obj: Value, name: &Value, ic: &Cell<IcState>) -> Result<Value, Value> {
         let name = self.field_name(name);
         let getter = obj.as_obj().and_then(|o| self.0.try_ic_getter(o, &name, ic));

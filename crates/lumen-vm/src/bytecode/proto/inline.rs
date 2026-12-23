@@ -124,7 +124,7 @@ impl<L: Lang> Builder<L> {
                 Some(Op::LoadInt) => None,
                 Some(Op::LoadBool) if c == 0 => None,
                 Some(Op::LoadNil) if b == 0 => None,
-                Some(Op::Move | Op::Neg | Op::Not) => Some(LeafOp::Unary),
+                Some(Op::Move | Op::Neg | Op::Not | Op::IsKind) => Some(LeafOp::Unary),
                 Some(Op::Add | Op::Sub | Op::Mul | Op::Div | Op::IDiv | Op::Mod | Op::Pow
                     | Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge) => Some(LeafOp::Binary),
                 None => {

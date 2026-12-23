@@ -8,6 +8,7 @@ use lumen_vm::aot_abi::dynamic::{
 };
 #[cfg(feature = "aot-dynamic")]
 use lumen_vm::ir::{Const, Global};
+use lumen_vm::kind::Kinds;
 
 #[cfg(feature = "aot-dynamic")]
 fn native(name: &str, id: I) -> (String, Global) {
@@ -236,6 +237,24 @@ pub(super) fn kind_names() -> Vec<(u8, &'static str)> {
         (ON_LIST, "object"), (ON_MAP, "object"), (ON_SET, "object"), (ON_OBJECT, "object"),
         (ON_PROMISE, "object"), (ON_REGEX, "object"), (ON_BUFFER, "object"), (ON_TYPED, "object"), (ON_NIL, "undefined"), (ON_NULL, "null"),
         (ON_SYMBOL, "symbol"), (ON_BIGINT, "bigint")]
+}
+
+/// The kinds of the values that `typeof` gives this text for.
+pub(super) fn kinds_named(text: &str) -> Kinds {
+    use lumen_vm::kind::*;
+    const NO_OBJECT: Kinds =
+        Kinds::of(&[ON_TEXT, ON_NUMBER, ON_INTEGER, ON_BOOL, ON_NIL, ON_SYMBOL, ON_BIGINT, ON_FUNCTION]);
+    match text {
+        "string" => Kinds::of(&[ON_TEXT]),
+        "number" => Kinds::of(&[ON_NUMBER, ON_INTEGER]),
+        "boolean" => Kinds::of(&[ON_BOOL]),
+        "undefined" => Kinds::of(&[ON_NIL]),
+        "symbol" => Kinds::of(&[ON_SYMBOL]),
+        "bigint" => Kinds::of(&[ON_BIGINT]),
+        "function" => Kinds::of(&[ON_FUNCTION]),
+        "object" => NO_OBJECT.others(),
+        _ => Kinds::default(),
+    }
 }
 
 #[cfg(feature = "aot-dynamic")]

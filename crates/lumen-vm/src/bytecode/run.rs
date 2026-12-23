@@ -21,6 +21,7 @@ use super::step;
 use super::thread::{Frame, Thread};
 use super::{Closure, Lang, Proto};
 use crate::exec::{over_depth, unwind, FrameOps, Handler, Suspend};
+use crate::kind::Kinds;
 
 /// How a run of the loop ended (errors are the `Err` side).
 pub enum Exit<V> {
@@ -1601,6 +1602,12 @@ fn dispatch_loop<L: Lang>(
                     Op::Not => {
                         let t = truthy!(b_of(w));
                         set!(a_of(w), L::from_bool(!t));
+                    }
+                    Op::IsKind => {
+                        let kinds = Kinds(*ip);
+                        ip = ip.add(1);
+                        let is = kinds.has(lang.kind_of(&r!(b_of(w))));
+                        set!(a_of(w), L::from_bool(is != (c_of(w) != 0)));
                     }
                     Op::Len => {
                         tri!(step::len(lang, th, &mut regs, a_of(w), b_of(w), at!()));

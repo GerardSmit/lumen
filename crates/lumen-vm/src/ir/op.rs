@@ -2,6 +2,7 @@
 use super::{Const, FuncId, Intrinsic, LayoutId, Reg, Type};
 use crate::aot_abi::dynamic as abi;
 use crate::bytecode::{ArithOp, CmpOp};
+use crate::kind::Kinds;
 use std::sync::Arc;
 
 /// What a class declares before its body runs, for languages whose instances have no other members.
@@ -243,6 +244,9 @@ pub enum Op {
     /// The truth of a value as a bool, inverted with `negate`.
     Truth { dst: Reg, src: Reg, negate: bool },
     Compare { dst: Reg, op: Compare, lhs: Reg, rhs: Reg },
+    /// Whether the value is of one of `kinds` as a bool, inverted with `negate`. A value has one kind,
+    /// the one that the library names it by.
+    IsKind { dst: Reg, src: Reg, kinds: Kinds, negate: bool },
     /// `to` is a tag of `aot_abi::dynamic`: NUM, INT, BOOL, INT32, FLOAT32, or REF for text.
     Convert { dst: Reg, src: Reg, to: u32, narrow: Narrow },
     /// Add `by` to a number of any kind, which keeps its kind. Other values are converted to one first.
@@ -446,7 +450,7 @@ impl Op {
             Self::Const { dst, .. } | Self::Literal { dst, .. } | Self::GetCapture { dst, .. } | Self::GetCapturedCell { dst, .. }
             | Self::NewSized { dst, .. } | Self::GetPath { dst, .. } | Self::GetGlobal { dst, .. } | Self::RestList { dst, .. } | Self::ArgCount { dst } | Self::NewTarget { dst } => f(*dst, true),
             Self::Copy { dst, src } | Self::NewCell { dst, src } | Self::Negate { dst, src } | Self::Invert { dst, src }
-            | Self::Truth { dst, src, .. } | Self::Convert { dst, src, .. } | Self::Length { dst, src }
+            | Self::Truth { dst, src, .. } | Self::IsKind { dst, src, .. } | Self::Convert { dst, src, .. } | Self::Length { dst, src }
             | Self::CopyValue { dst, src } | Self::GetPrototype { dst, src } | Self::Iterate { dst, src, .. }
             | Self::Await { dst, src } | Self::Delegate { dst, src } | Self::Increment { dst, src, .. } | Self::IterateAsync { dst, src }
             | Self::GetCell { dst, cell: src, .. }

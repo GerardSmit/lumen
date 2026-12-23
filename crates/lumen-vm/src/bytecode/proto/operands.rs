@@ -51,7 +51,7 @@ fn core_operands(i: &Insn) -> Option<([Operand; 3], Option<u8>)> {
     Some((
         match i.op()?.untyped() {
             Op::Nop | Op::Jump | Op::JumpBack | Op::JumpX => [None; 3],
-            Op::Move | Op::Neg | Op::Not => [Write, Read, None],
+            Op::Move | Op::Neg | Op::Not | Op::IsKind => [Write, Read, None],
             Op::LoadNil => [Writes(b.checked_add(1)?), None, None],
             Op::LoadBool if c == 0 => [Write, None, None],
             Op::LoadInt | Op::LoadK | Op::LoadKX => [Write, None, None],

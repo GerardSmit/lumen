@@ -57,6 +57,15 @@ pub const T_OBJECT: u8 = 10;
 pub const T_FUNC: u8 = 14;
 pub const T_CELL: u8 = 15;
 
+/// The kinds of the values, by tag.
+pub const KINDS: [u8; 17] = {
+    use lumen_vm::kind::*;
+    [
+        ON_NIL, ON_BOOL, ON_INTEGER, ON_NUMBER, ON_TEXT, ON_SYMBOL, ON_TEXT, ON_LIST, ON_MAP, ON_TYPED, ON_OBJECT, ON_FUNCTION,
+        ON_OBJECT, ON_CLASS, ON_FUNCTION, ON_OBJECT, ON_VALUE,
+    ]
+};
+
 /// Godot's `Variant::Type` numbering (`TYPE_*` constants, `typeof`).
 pub mod vt {
     pub const NIL: i64 = 0;

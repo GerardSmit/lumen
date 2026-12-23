@@ -59,7 +59,7 @@ pub(super) fn steps<L: Lang>(p: &frozen::Frozen<L>, pc: usize, i: &Insn) -> bool
         op.untyped(),
         Op::GetGlobal | Op::SetGlobal | Op::GetIndex | Op::SetIndex | Op::GetField | Op::SetField | Op::Method | Op::GetUpvalCell
             | Op::SetUpvalCell | Op::GetCell | Op::SetCell | Op::Add | Op::Sub | Op::Mul | Op::Div | Op::IDiv | Op::Mod | Op::Pow | Op::AddK
-            | Op::SubK | Op::MulK | Op::DivK | Op::IDivK | Op::ModK | Op::PowK | Op::Neg | Op::Not | Op::Len | Op::Concat | Op::IterNext | Op::Eq
+            | Op::SubK | Op::MulK | Op::DivK | Op::IDivK | Op::ModK | Op::PowK | Op::Neg | Op::Not | Op::IsKind | Op::Len | Op::Concat | Op::IterNext | Op::Eq
             | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::JumpIf | Op::JumpIfNot | Op::JumpIfEq | Op::JumpIfNe | Op::JumpIfLt | Op::JumpIfLe
             | Op::JumpIfGt | Op::JumpIfGe
     )

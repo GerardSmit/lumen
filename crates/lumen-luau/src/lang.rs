@@ -1112,6 +1112,7 @@ impl Lang for Runtime {
             Truth::True,
             Truth::True,
         ],
+        kinds: &const { lumen_vm::bytecode::jit::tag_kinds(crate::value::KINDS) },
         ieee: &[ArithOp::Add, ArithOp::Sub, ArithOp::Mul, ArithOp::Div],
         // Strings (`StrCore`) and objects (`Gc`) both count in a saturating `u32` at the start of
         // the allocation their handle points to.
@@ -1306,6 +1307,11 @@ impl Lang for Runtime {
             CmpOp::Ge => ops::le(self, &b, &a),
         };
         self.lr(r)
+    }
+
+    #[inline]
+    fn kind_of(&self, v: &Value) -> u8 {
+        crate::value::KINDS[v.tag() as usize]
     }
 
     #[inline(always)]

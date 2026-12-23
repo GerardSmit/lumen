@@ -13,7 +13,7 @@
 //! lets a recursive function find the type of its own result.
 //!
 //! The analysis is exact about nothing it does not say: a register without an entry holds any value.
-use super::{Arith, Compare, Const, FuncId, Function, Handler, LayoutId, Module, Op, Operand, Reg, Results, Type};
+use super::{Arith, Compare, Const, FuncId, Function, Handler, Kinds, LayoutId, Module, Op, Operand, Reg, Results, Type};
 use crate::aot_abi::dynamic::{self as abi, Intrinsic, Rules};
 use crate::bytecode::{ArithOp, CmpOp};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -102,6 +102,25 @@ pub fn const_type(value: &Const) -> Option<Type> {
         Const::Text(_) => Type::Text,
         _ => return None,
     })
+}
+
+/// The kind of the values of this type, see [`Op::IsKind`].
+pub(super) fn type_kind(ty: Type) -> Option<u8> {
+    Some(match ty {
+        Type::Bool => abi::ON_BOOL,
+        Type::Int | Type::Int32 => abi::ON_INTEGER,
+        Type::Num | Type::Float32 => abi::ON_NUMBER,
+        Type::Text => abi::ON_TEXT,
+        Type::Any | Type::Object(_) => return None,
+    })
+}
+
+pub(super) fn const_kind(value: &Const) -> Option<u8> {
+    match value {
+        Const::Nil | Const::Hole => Some(abi::ON_NIL),
+        Const::Null => Some(abi::ON_NULL),
+        value => type_kind(const_type(value)?),
+    }
 }
 
 /// What an operation on two numbers produces, when the numbers compute it themselves. Whether
@@ -1071,6 +1090,11 @@ impl Fun<'_> {
                 if let Some(t) = invert_type(rules, st.ty(*src)) { out.push((*dst, Slot::Is(t))); }
             }
             Op::Truth { dst, .. } | Op::Contains { dst, .. } => out.push((*dst, Slot::Is(Type::Bool))),
+            Op::IsKind { dst, src, kinds, negate } => {
+                out.push((*dst, Slot::Is(Type::Bool)));
+                let ty = [Type::Bool, Type::Text].into_iter().find(|t| type_kind(*t).is_some_and(|k| *kinds == Kinds::of(&[k])));
+                if let (Some(ty), true) = (ty, src != dst) { tests.push((*dst, Test::Is { reg: *src, ty, same: !negate })); }
+            }
             Op::Compare { dst, op: c, lhs, rhs } => {
                 if matches!(c, Compare::Same | Compare::Strict) || scalar(st.ty(*lhs)) && scalar(st.ty(*rhs)) { out.push((*dst, Slot::Is(Type::Bool))); }
                 if let Some((x, ty, same)) = tag_test(st, *c, *lhs, *rhs) {

@@ -60,6 +60,15 @@ pub const T_STR: u8 = 4;
 pub const T_FUNC: u8 = 9;
 pub const T_CELL: u8 = 10;
 
+/// The kinds of the values, by tag.
+pub const KINDS: [u8; 15] = {
+    use lumen_vm::kind::*;
+    [
+        ON_NIL, ON_BOOL, ON_INTEGER, ON_NUMBER, ON_TEXT, ON_TEXT, ON_LIST, ON_VALUE, ON_OBJECT, ON_FUNCTION, ON_OBJECT, ON_OBJECT,
+        ON_SET, ON_OBJECT, ON_NULL,
+    ]
+};
+
 impl Value {
     #[inline(always)]
     pub fn tag(&self) -> u8 {

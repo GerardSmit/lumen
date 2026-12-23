@@ -376,6 +376,10 @@ pub trait Lang: Sized + 'static {
         }
     }
 
+    /// The kind of a value, an `ON_*` number of [`crate::kind`]: the one by which the library of the
+    /// language names it ([`Op::IsKind`](super::Op::IsKind)).
+    fn kind_of(&self, v: &Self::Value) -> u8;
+
     /// Truthiness without calling back; `None` defers to [`Lang::truthy_slow`] (`__bool__`).
     fn truthy(v: &Self::Value) -> Option<bool>;
     fn truthy_slow(&mut self, th: &mut Thread<Self>, v: Self::Value) -> Result<bool, Self::Value> {

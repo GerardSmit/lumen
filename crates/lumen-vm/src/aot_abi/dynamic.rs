@@ -23,6 +23,7 @@
 //! registers, then appends the pack when its count operand is 0.
 use super::Effects;
 pub use super::{BOUNDS, MISSING, TYPE};
+pub use crate::kind::*;
 
 /// One tagged value. Integers are sign extended and handles zero extended to
 /// 64 bits, so compiled code never depends on byte order or pointer width.
@@ -1039,6 +1040,8 @@ services! {
     Test = 7, "aot-dynamic", lumen_d1_test, ANY;
     /// `R(a) = BOOL(R(b) op R(c))`, `imm` in `bytecode::CmpOp` order.
     Compare = 8, "aot-dynamic", lumen_d1_compare, ANY;
+    /// `R(a) = BOOL(kind(R(b)) in imm != (c != 0))`, see `ir::Op::IsKind`.
+    IsKind = 14, "aot-dynamic", lumen_d1_is_kind, PURE;
     /// `R(a) = length of R(b)`.
     Len = 9, "aot-dynamic", lumen_d1_len, ANY;
     /// `R(a) = R(b) .. R(b+1) .. ... .. R(c)`, formatted and joined once.
@@ -2416,47 +2419,6 @@ pub const REGEX_LIST_ARGUMENTS: u32 = 4;
 /// `RegexSplit` splits at every match, empty ones included, and `limit` counts splits.
 pub const REGEX_EVERY_MATCH: u32 = 8;
 
-/// Receiver kinds for the method table in a module image.
-pub const ON_TEXT: u8 = 0;
-pub const ON_LIST: u8 = 1;
-pub const ON_MAP: u8 = 2;
-pub const ON_SET: u8 = 3;
-pub const ON_FUNCTION: u8 = 4;
-pub const ON_NUMBER: u8 = 5;
-pub const ON_ITERATOR: u8 = 6;
-pub const ON_PROMISE: u8 = 7;
-pub const ON_TUPLE: u8 = 8;
-pub const ON_OBJECT: u8 = 9;
-pub const ON_BOOL: u8 = 10;
-pub const ON_FIBER: u8 = 11;
-/// Only used to name kinds: absent values and integers.
-pub const ON_NIL: u8 = 12;
-pub const ON_INTEGER: u8 = 13;
-/// Spellings of NIL, NULL and the booleans, as displayed.
-pub const ON_NULL: u8 = 14;
-pub const ON_TRUE: u8 = 15;
-pub const ON_FALSE: u8 = 16;
-/// A compiled regular expression. Unlike the kinds named only for display, it takes methods.
-pub const ON_REGEX: u8 = 17;
-/// A byte buffer. Needs `aot-buffer`.
-pub const ON_BUFFER: u8 = 18;
-/// A VALUE table, named apart from other objects only when the module names it.
-pub const ON_VALUE: u8 = 19;
-/// An object made only for its identity and prototype.
-pub const ON_OPAQUE: u8 = 20;
-/// A class object.
-pub const ON_CLASS: u8 = 24;
-/// A symbol, named apart from text only when the module names it.
-pub const ON_SYMBOL: u8 = 21;
-/// An integer beyond 64 bits, named apart from other numbers only when the module names it.
-pub const ON_BIGINT: u8 = 22;
-/// A typed view of a buffer. Needs `aot-buffer`.
-pub const ON_TYPED: u8 = 23;
-/// The largest receiver kind.
-/// A set that rejects writes.
-pub const ON_FROZEN_SET: u8 = 25;
-
-pub const ON_LAST: u8 = ON_FROZEN_SET;
 /// Element kinds of a typed view, in the order of the shared element table.
 pub const ELEM_I8: u32 = 0;
 pub const ELEM_U8: u32 = 1;

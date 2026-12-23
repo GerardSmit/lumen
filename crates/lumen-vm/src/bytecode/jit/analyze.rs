@@ -382,7 +382,7 @@ pub(crate) struct Analysis {
 fn trivial_write<L: Lang>(p: &Frozen<L>, insn: &Insn, r: usize, dirty: &RegSet, kin: &[RegSet; 3]) -> bool {
     let numeric = |x: usize| kin[0].contains(x) || kin[1].contains(x);
     match insn.op() {
-        Some(Op::LoadNil | Op::LoadInt | Op::LoadBool) => true,
+        Some(Op::LoadNil | Op::LoadInt | Op::LoadBool | Op::IsKind) => true,
         // The flag is a boolean and the position a number or that, whatever the iterator.
         Some(Op::IterNext) => r == insn.c() || r == insn.b() + 1,
         // Numbers compare natively.
@@ -782,7 +782,7 @@ pub(super) fn op_use_kill<L: Lang>(p: &Frozen<L>, insn: &Insn, n: usize) -> (Reg
             k.insert(a)
         }
         Op::SetUpvalCell | Op::SetGlobal => u.insert(a),
-        Op::NewCell | Op::GetCell | Op::GetField | Op::Neg | Op::Not | Op::Len => {
+        Op::NewCell | Op::GetCell | Op::GetField | Op::Neg | Op::Not | Op::IsKind | Op::Len => {
             u.insert(b);
             k.insert(a);
         }
@@ -1163,7 +1163,7 @@ fn writes<L: Lang>(
         | Op::AddF32 | Op::SubF32 | Op::MulF32 | Op::DivF32 | Op::RemF32 => out.push((a, Kind::Boxed)),
         Op::Move => out.push((a, kinds[b])),
         Op::LoadNil => boxed_range(out, a, a + b + 1),
-        Op::LoadBool | Op::Not => out.push((a, Kind::Bool)),
+        Op::LoadBool | Op::Not | Op::IsKind => out.push((a, Kind::Bool)),
         Op::LoadInt => out.push((a, const_kind::<L>(spec, &L::from_int(insn.d() as i64)))),
         Op::LoadK | Op::LoadKX => {
             let k = if op == Op::LoadK { insn.du() } else { insn.aux as usize };
@@ -1284,7 +1284,7 @@ fn predict_boxed_arithmetic<L: Lang>(
             Some(Op::Move) => boxed.contains(i.b()),
             // Even when a comparison runs through a language helper and
             // leaves a boxed result, it typically produces a boolean.
-            Some(Op::LoadBool | Op::Not | Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::Concat) => true,
+            Some(Op::LoadBool | Op::Not | Op::IsKind | Op::Eq | Op::Ne | Op::Lt | Op::Le | Op::Gt | Op::Ge | Op::Concat) => true,
             Some(op) if op == Op::Neg || ArithOp::of(op).is_some() => {
                 let rhs = op != Op::Neg && if is_k(op) { literal(i.c()) } else { boxed.contains(i.c()) };
                 let generic = boxed.contains(i.b()) || rhs;

@@ -22,6 +22,7 @@ use super::super::lang::Callee;
 use super::super::op::{ArithOp, CmpOp, Op, CMP_NEGATE, EXT_BASE, NIL_NULL};
 use super::super::thread::Thread;
 use super::super::{step, Closure, Lang, Proto};
+use crate::kind::Kinds;
 
 type Ip = *const u32;
 /// The convention with the most registers that a function need not save.
@@ -460,6 +461,11 @@ ops! {
         step::put::<L>(regs.add(a_of(w)), L::from_bool(!t));
         next(ip.add(1), regs, consts, st)
     }
+    is_kind(ip, regs, consts, st, w) {
+        let is = Kinds(*ip.add(1)).has((*(*st).lang).kind_of(&*regs.add(b_of(w))));
+        step::put::<L>(regs.add(a_of(w)), L::from_bool(is != (c_of(w) != 0)));
+        next(ip.add(2), regs, consts, st)
+    }
 
     compare<const OP: u8>(ip, regs, consts, st, w) {
         let dst = regs.add(a_of(w));
@@ -807,6 +813,7 @@ impl<L: Lang> Table<L> {
         t[Op::PowK as usize] = arith_rest::<L, 6, true>;
         t[Op::Neg as usize] = neg::<L>;
         t[Op::Not as usize] = not::<L>;
+        t[Op::IsKind as usize] = is_kind::<L>;
         t[Op::Eq as usize] = compare::<L, 0>;
         t[Op::Ne as usize] = compare::<L, 1>;
         t[Op::Lt as usize] = compare::<L, 2>;

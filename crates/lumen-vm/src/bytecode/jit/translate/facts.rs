@@ -82,7 +82,7 @@ pub(in crate::bytecode::jit) fn written<L: Lang>(insn: &Insn) -> Option<[(usize,
         // What a handler writes when it is entered is the language's: `Lang::jit_outside_writes`.
         Op::Return | Op::PushHandler | Op::PopHandler | Op::Nop | Op::Jump | Op::JumpBack | Op::JumpX | Op::JumpIf | Op::JumpIfNot | Op::JumpIfNil | Op::JumpIfEq
         | Op::JumpIfNe | Op::JumpIfLt | Op::JumpIfLe | Op::JumpIfGt | Op::JumpIfGe => [NONE; 3],
-        Op::Move | Op::LoadK | Op::LoadKX | Op::LoadInt | Op::LoadBool | Op::Not | Op::Neg | Op::Eq | Op::Ne | Op::Lt
+        Op::Move | Op::LoadK | Op::LoadKX | Op::LoadInt | Op::LoadBool | Op::Not | Op::IsKind | Op::Neg | Op::Eq | Op::Ne | Op::Lt
         | Op::Le | Op::Gt | Op::Ge | Op::Add | Op::Sub | Op::Mul | Op::Div | Op::IDiv | Op::Mod | Op::Pow | Op::AddK
         | Op::SubK | Op::MulK | Op::DivK | Op::IDivK | Op::ModK | Op::PowK | Op::AddI32 | Op::SubI32 | Op::MulI32
         | Op::DivI32 | Op::RemI32 | Op::AddI64 | Op::SubI64 | Op::MulI64 | Op::DivI64 | Op::RemI64 | Op::AddF32
