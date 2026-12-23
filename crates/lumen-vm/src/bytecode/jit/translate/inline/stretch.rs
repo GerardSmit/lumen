@@ -796,7 +796,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                     end += 1;
                     continue;
                 }
-                None if L::JIT_SEQUENCE.is_some_and(|s| (s.unpack)(&i).is_some()) => 4,
+                None if L::JIT_SEQUENCE.is_some_and(|s| (s.unpack)(&i).is_some() || (s.extend)(&i).is_some()) => 4,
                 None => 1,
                 _ => 0,
             };
@@ -1661,6 +1661,84 @@ impl<L: Lang> Tr<'_, '_, L> {
             Self::set(s, first + k, Iv::Word(element, es.words))?;
         }
         Some(())
+    }
+
+    /// Evaluate the instruction `i` at `at` of `body` when it adds so many values to a list that was not
+    /// made: whether it does.
+    pub(super) fn adds_unmade(&mut self, body: &Body<'_, L>, s: &mut State, at: usize, i: &Insn, bail: Block) -> Option<bool> {
+        let (Some(seq), Some(host)) = (L::JIT_SEQUENCE, self.host.filter(|_| self.stretch.on)) else { return Some(false) };
+        let (append, extend) = ((seq.append)(i), (seq.extend)(i));
+        let Some(to) = append.map(|a| a.0).or(extend.map(|e| e.0)) else { return Some(false) };
+        let Iv::Rec(r) = self.read(body, s, to.into())? else { return Some(false) };
+        let rec = &self.stretch.records[r];
+        if !rec.of.steps() || rec.of.elements() != Some(rec.fields.len()) {
+            return Some(false);
+        }
+        let mut fields = rec.fields.clone();
+        if let Some((_, first, count)) = append {
+            for k in 0..count {
+                fields.push(self.read(body, s, (first + k).into())?);
+            }
+        } else if let Some((_, from)) = extend {
+            let from = self.read(body, s, from.into())?;
+            if let Iv::Rec(x) = from {
+                if !self.stretch.records[x].of.steps() {
+                    return Some(false);
+                }
+                self.steps_by_index(&seq, host, from, bail)?;
+                fields.extend(&self.stretch.records[x].fields);
+            } else {
+                let count = body.q.jit.count(at + i.len as usize - 1).filter(|n| fields.len() + n <= crate::bytecode::jit::MOST_VALUES);
+                let Some(count) = count.filter(|_| !from.unmade() && !self.stretch.wide()) else { return Some(false) };
+                self.steps_by_index(&seq, host, from, bail)?;
+                fields.extend(self.elements_of(from, count, bail)?);
+            }
+        }
+        self.list_now(s, r, fields, false)?;
+        Some(true)
+    }
+
+    /// The `count` elements of the list `from`, which has as many.
+    pub(super) fn elements_of(&mut self, from: Iv, count: usize, bail: Block) -> Option<Vec<Iv>> {
+        let es = L::JIT_ELEM.filter(|e| e.words.layout.word_size == 8)?;
+        let on = self.value_addr(from, es.tags, bail)?;
+        let (n, now) = (self.fb.f64const(count as f64), (L::JIT_SEQUENCE?.len_native)(&mut self.fb, on, bail));
+        let same = self.fb.fcmp(FloatCC::Eq, n, now);
+        self.guard_or(same, bail);
+        let mut all = Vec::with_capacity(count);
+        for k in 0..count {
+            let index = self.fb.f64const(k as f64);
+            all.push(Iv::Word((es.get)(&mut self.fb, on, index, bail), es.words));
+        }
+        Some(all)
+    }
+
+    /// Have the list `r`, not made yet, have `fields` for its elements, and room for more when it `grows`.
+    fn list_now(&mut self, s: &mut State, r: usize, fields: Vec<Iv>, grows: bool) -> Option<()> {
+        if fields.len() > crate::bytecode::jit::MOST_VALUES || fields.iter().any(|&v| self.is_hole(v) || self.holds_record(s, v, r)) {
+            return None;
+        }
+        let now = self.stretch.instead(r, (L::JIT_SEQUENCE?.list)(fields.len(), grows), fields);
+        s.made.push((Iv::Rec(r), Some(now)));
+        Some(())
+    }
+
+    /// Have the list `on`, if it is one not made yet with room for `args`, have those behind its last
+    /// element, past what `adds` looks at: how many it then has.
+    pub(super) fn add_unmade(&mut self, s: &mut State, adds: crate::bytecode::jit::AddsFn, on: Iv, args: &[Iv], bail: Block) -> Option<Option<Iv>> {
+        let (Iv::Rec(r), Some(host), true) = (on, self.host, self.stretch.on && !self.aot) else { return Some(None) };
+        let rec = &self.stretch.records[r];
+        let count = rec.fields.len() + args.len();
+        if !rec.of.steps() || rec.of.elements() != Some(rec.fields.len()) || count > crate::bytecode::jit::MOST_VALUES {
+            return Some(None);
+        }
+        let fields: Vec<Iv> = rec.fields.iter().chain(args).copied().collect();
+        if fields.iter().any(|&v| self.is_hole(v) || self.holds_record(s, v, r)) {
+            return Some(None);
+        }
+        adds(&mut self.fb, std::ptr::from_ref(host).cast(), &mut self.pins, bail)?;
+        self.list_now(s, r, fields, true)?;
+        Some(Some(Iv::Num(self.fb.f64const(count as f64))))
     }
 
     /// `s` after the step `i` past the last element of a sequence.

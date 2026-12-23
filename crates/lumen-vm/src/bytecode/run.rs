@@ -619,7 +619,7 @@ pub(super) fn pass_on<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usize, na
     th.stack[first..first + nargs].iter_mut().skip(count).for_each(|v| *v = Default::default());
     #[cfg(feature = "jit")]
     if let Some(f) = th.frames.last().filter(|_| noted && L::CALL_FEEDBACK && jit_feedback(lang)) {
-        f.proto().jit.note_passed::<L>((f.pc as usize).wrapping_sub(1), call, &passes);
+        f.proto().jit.note_passed::<L>((f.pc as usize).wrapping_sub(1), call, &passes, count);
     }
     #[cfg(not(feature = "jit"))]
     let _ = noted;

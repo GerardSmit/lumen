@@ -1661,6 +1661,9 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 }
                 return Some(Flow::Next);
             }
+            if self.adds_unmade(body, s, at, &i, bail)? {
+                return Some(Flow::Next);
+            }
             if let (Some(seq), Some(host)) = (L::JIT_SEQUENCE.filter(|_| body.itself()), self.host) {
                 if let Some((dst, src)) = (seq.start)(&i) {
                     let v = self.read(body, s, src as usize)?;
@@ -2442,7 +2445,10 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let mut args = (a + 1..a + b).map(|r| self.read(body, s, r)).collect::<Option<Vec<_>>>()?;
         let mut recv = if L::CALL_RECEIVER && a > 0 { Some(self.read(body, s, a - 1)?) } else { None };
         if let Some(call) = self.passed(body, at, callee)? {
-            let Some(given) = self.passed_values(s, call, recv, &args) else {
+            let Some(given) = self.passed_values(body, s, at, call, recv, &args)? else {
+                if let Some(v) = self.listed_native(body, s, (at, &i), call, recv, &args)? {
+                    return self.called(s, &i, v);
+                }
                 if !self.may_call(body) || args.len() > crate::bytecode::jit::words::MOST_ARGS || !self.takes() {
                     return None;
                 }
@@ -2578,11 +2584,34 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 }
             }
         };
-        for k in a + 1..a + b {
+        self.called(s, &i, v)
+    }
+
+    /// Go on behind the call `i`, which gave `v`.
+    fn called(&self, s: &mut State, i: &crate::bytecode::Insn, v: Iv) -> Option<Flow> {
+        for k in i.a() + 1..i.a() + i.b() {
             *s.env.get_mut(k)? = Slot::Unknown;
         }
-        Self::set(s, a, if c == 1 { Iv::Nil } else { v })?;
+        Self::set(s, i.a(), if i.c() == 1 { Iv::Nil } else { v })?;
         Some(Flow::Next)
+    }
+
+    /// What the native on words that the call `i` at `at` is passed to gives for the elements of a list,
+    /// if it takes any number of them.
+    fn listed_native(
+        &mut self, body: &Body<'_, L>, s: &mut State, (at, i): (usize, &crate::bytecode::Insn), call: PassedCall, recv: Option<Iv>, args: &[Iv],
+    ) -> Option<Option<Iv>> {
+        let place = |k: u8| if k == 0 { recv } else { args.get(k as usize - 1).copied() };
+        let (PassedArgs::List { .. }, Some((site, f))) = (call.how, body.q.jit.word_at(at)) else { return Some(None) };
+        let (Some(callee), Some(list)) = (place(call.callee), place(call.args)) else { return Some(None) };
+        if f.many.is_none() || f.releases || list.unmade() || callee.unmade() {
+            return Some(None);
+        }
+        let same = self.iv_is(callee, site.word.0, site.word.1)?;
+        self.guard_or(same, body.bail.get());
+        self.pins.push(site.pin);
+        let to = (at, at + i.len as usize, Some(i.a()));
+        self.word_call_with(body, s, to, f, Some(place(call.receiver).unwrap_or(Iv::Nil)), &[list], true).map(Some)
     }
 
     /// How `callee` passes the call at `at` of `body` on, if it does ([`Lang::passes_call`]): past a guard
@@ -2606,9 +2635,12 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         Some(Some(call))
     }
 
-    /// What the call with the receiver `recv` and `args` calls, with what receiver and arguments, when it is
-    /// passed on as `call` says. None when code does not have all of them.
-    fn passed_values(&self, s: &State, call: PassedCall, recv: Option<Iv>, args: &[Iv]) -> Option<(Iv, Option<Iv>, Vec<Iv>)> {
+    /// What the call at `at` of `body` with the receiver `recv` and `args` calls, with what receiver and
+    /// arguments, when it is passed on as `call` says; no value when code does not have all of them.
+    #[allow(clippy::type_complexity)]
+    fn passed_values(
+        &mut self, body: &Body<'_, L>, s: &State, at: usize, call: PassedCall, recv: Option<Iv>, args: &[Iv],
+    ) -> Option<Option<(Iv, Option<Iv>, Vec<Iv>)>> {
         let place = |k: u8| if k == 0 { recv } else { args.get(k as usize - 1).copied() };
         let given = match call.how {
             PassedArgs::Each => args.get(call.args as usize - 1..).unwrap_or_default().to_vec(),
@@ -2616,12 +2648,19 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 Iv::Nil if optional => Vec::new(),
                 Iv::Rec(r) => {
                     let list = &self.stretch.records[r];
-                    list.fields.get(..list.of.elements()?)?.iter().map(|&v| s.now(v)).collect::<Option<_>>()?
+                    let fields = list.of.elements().and_then(|n| list.fields.get(..n));
+                    let Some(given) = fields.and_then(|all| all.iter().map(|&v| s.now(v)).collect()) else { return Some(None) };
+                    given
                 }
-                _ => return None,
+                list => {
+                    let count = body.q.jit.passes_at(at).and_then(|(site, _)| site.count).filter(|&n| n <= crate::bytecode::jit::MOST_VALUES);
+                    let Some(count) = count.filter(|_| self.stretch.on && !self.aot && !list.unmade() && !self.stretch.wide()) else { return Some(None) };
+                    self.elements_of(list, count, body.bail.get())?
+                }
             },
         };
-        Some((place(call.callee)?, Some(place(call.receiver).unwrap_or(Iv::Nil)), given))
+        let Some(callee) = place(call.callee) else { return Some(None) };
+        Some(Some((callee, Some(place(call.receiver).unwrap_or(Iv::Nil)), given)))
     }
 
     /// Whether instructions of `body` can make calls.
@@ -4295,6 +4334,7 @@ fn op_refusal<L: Lang>(q: &Frozen<L>, at: usize, i: crate::bytecode::Insn, depth
         None if stretch && (made_by(q, at, &i, depth, within).is_some() || L::ext_raises(&i) || L::jit_ext_words(&i).is_some()) => {}
         None if stretch && L::JIT_JOIN.is_some_and(|j| (j.text)(&i).is_some()) => {}
         None if stretch && L::JIT_SEQUENCE.is_some_and(|s| (s.start)(&i).is_some() || (s.close)(&i).is_some() || (s.unpack)(&i).is_some()) => {}
+        None if stretch && L::JIT_SEQUENCE.is_some_and(|s| (s.extend)(&i).is_some() || (s.append)(&i).is_some()) => {}
         None if matches!(
             L::jit_ext(&i),
             ExtJit::LeafRead { .. } | ExtJit::Equal { .. } | ExtJit::LeafBranch { idle: Some(_), .. } | ExtJit::Move { .. }

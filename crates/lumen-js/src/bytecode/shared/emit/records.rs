@@ -9,7 +9,7 @@ use crate::builtins::collections::{cursor_of, LoopAt};
 use crate::value::{PackedValue, Value};
 use lumen_codegen::ir::AliasClass;
 use lumen_codegen::{Block, FunctionBuilder, Value as IrValue};
-use lumen_vm::bytecode::jit::RecordKind;
+use lumen_vm::bytecode::jit::{RecordKind, Steady};
 use lumen_vm::bytecode::Proto;
 
 /// The objects of a literal, of a prototype that the code that makes them keeps.
@@ -57,8 +57,23 @@ impl RecordKind for Literal {
     }
 }
 
-/// An array of this many values.
-pub(crate) struct List(pub(crate) usize);
+/// An array of `count` values.
+pub(crate) struct List {
+    pub(crate) count: usize,
+    /// It has room for more.
+    pub(crate) grows: bool,
+}
+
+impl List {
+    pub(crate) fn of(count: usize) -> List {
+        List { count, grows: false }
+    }
+}
+
+/// The room of an array of `count` elements that grew to that.
+pub(super) fn grown_room(count: usize) -> usize {
+    count.next_power_of_two().max(4)
+}
 
 impl RecordKind for List {
     fn tag(&self) -> u8 {
@@ -70,11 +85,21 @@ impl RecordKind for List {
     }
 
     fn alike(&self, other: &dyn RecordKind) -> bool {
-        (other as &dyn std::any::Any).downcast_ref::<List>().is_some_and(|o| self.0 == o.0)
+        (other as &dyn std::any::Any).downcast_ref::<List>().is_some_and(|o| self.count == o.count)
     }
 
     fn elements(&self) -> Option<usize> {
-        Some(self.0)
+        Some(self.count)
+    }
+
+    fn inherited(&self, view: *const u8, q: *const u8, k: usize) -> Option<Steady> {
+        // SAFETY: as in `names`.
+        View::at(view).array_read(field_text(unsafe { &*q.cast::<Proto<JsLang>>() }, k)?)
+    }
+
+    fn inherits(&self, view: *const u8, q: *const u8, k: usize) -> Option<u64> {
+        // SAFETY: as in `names`.
+        View::at(view).array_reads(field_text(unsafe { &*q.cast::<Proto<JsLang>>() }, k)?)
     }
 
     fn counts(&self, q: *const u8, k: usize) -> bool {
@@ -95,11 +120,16 @@ impl RecordKind for List {
     }
 
     unsafe fn words(&self, lang: *mut u8, words: &[u64], moved: u32) -> u64 {
-        handle_of((*(lang as *mut JsLang)).0.make_array_iter(given(words, moved)))
+        let i = &mut (*(lang as *mut JsLang)).0;
+        handle_of(if self.grows {
+            i.make_array_with_room(given(words, moved).collect(), grown_room(words.len()))
+        } else {
+            i.make_array_iter(given(words, moved))
+        })
     }
 
     fn place(&self, fb: &mut FunctionBuilder<'_>, view: *const u8, pins: &mut Pins, words: &[IrValue], miss: Block) -> Option<IrValue> {
-        View::at(view).place_list(fb, pins, words, miss)
+        View::at(view).place_list(fb, pins, words, self.grows, miss)
     }
 
     unsafe fn busy(&self, lang: *mut u8) -> bool {

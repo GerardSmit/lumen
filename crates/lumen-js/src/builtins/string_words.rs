@@ -10,20 +10,20 @@ use lumen_vm::value::PackSpec;
 
 /// `ElemSpec::text`: the string of one code unit.
 pub(crate) const CHARACTER: WordFn =
-    WordFn { call: word_character, inline: Some(character_word), args: 1, least: 1, gives: WordGives::Kept, writes: &[], caches: &[], releases: false, makes: None, wide: None };
+    WordFn { call: word_character, inline: Some(character_word), args: 1, least: 1, gives: WordGives::Kept, writes: &[], caches: &[], releases: false, makes: None, wide: None, many: None };
 
 pub(crate) fn word_fn(f: NativeFn) -> Option<WordFn> {
     use WordGives::{Kept, Number, Own};
     let is = |g: NativeFn| f as usize == g as usize;
     let of = |call, args, least, gives| {
         let writes = if gives == Own { RECORD_WRITES } else { &[] };
-        Some(WordFn { call, inline: None, args, least, gives, writes, caches: &[], releases: false, makes: None, wide: None })
+        Some(WordFn { call, inline: None, args, least, gives, writes, caches: &[], releases: false, makes: None, wide: None, many: None })
     };
     if is(super::nf_char_code_at) {
-        return Some(WordFn { call: word_unit, inline: Some(unit_word), args: 1, least: 1, gives: Number, writes: &[], caches: &[], releases: false, makes: None, wide: None });
+        return Some(WordFn { call: word_unit, inline: Some(unit_word), args: 1, least: 1, gives: Number, writes: &[], caches: &[], releases: false, makes: None, wide: None, many: None });
     }
     if is(super::nf_code_point_at) {
-        return Some(WordFn { call: word_point, inline: Some(unit_word), args: 1, least: 1, gives: Kept, writes: &[], caches: &[], releases: false, makes: None, wide: None });
+        return Some(WordFn { call: word_point, inline: Some(unit_word), args: 1, least: 1, gives: Kept, writes: &[], caches: &[], releases: false, makes: None, wide: None, many: None });
     }
     if is(super::nf_char_at) {
         return Some(CHARACTER);

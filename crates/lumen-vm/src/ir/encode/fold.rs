@@ -6,16 +6,26 @@ use crate::ir::fit::moved;
 use crate::ir::{successors, Args, Compare, Const, Function, Inst, Intrinsic, Op, Reg, Results};
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Services that are ordinary functions are called like any other.
-pub(super) fn services(f: &mut Function, calls: &dyn Fn(Intrinsic) -> bool) {
-    if !f.code.iter().any(|i| matches!(i.op, Op::Library { id, .. } if calls(id))) { return; }
-    let callee = f.regs;
-    f.regs += 1;
+/// Services that are ordinary functions are called like any other, with nil for a receiver where the
+/// interpreter's calls have one (`receives`).
+pub(super) fn services(f: &mut Function, calls: &dyn Fn(Intrinsic) -> bool, receives: bool) {
+    let most = f.code.iter().filter_map(|i| if let Op::Library { id, args, .. } = &i.op { calls(*id).then_some(args.len()) } else { None }).max();
+    let Some(most) = most else { return };
+    let callee = f.regs + usize::from(receives);
+    f.regs = callee + 1 + if receives { most } else { 0 };
     let mut places = Vec::with_capacity(f.code.len() + 1);
     let mut code = Vec::with_capacity(f.code.len());
     for Inst { op, at, rules } in std::mem::take(&mut f.code) {
         places.push(code.len());
         match op {
+            Op::Library { dst, id, args } if calls(id) && receives => {
+                let placed: Vec<Reg> = (callee + 1..=callee + args.len()).collect();
+                let (receiver, results) = (Some(callee - 1), Results::To { first: callee, count: 1 });
+                let mut ops = vec![Op::Const { dst: callee - 1, value: Const::Nil }, Op::Const { dst: callee, value: Const::Native(id) }];
+                ops.extend(placed.iter().zip(args).map(|(&dst, src)| Op::Copy { dst, src }));
+                ops.extend([Op::Call { callee, receiver, args: placed.into(), results }, Op::Copy { dst, src: callee }]);
+                code.extend(ops.into_iter().map(|op| Inst { op, at, rules }));
+            }
             Op::Library { dst, id, args } if calls(id) => {
                 code.push(Inst { op: Op::Const { dst: callee, value: Const::Native(id) }, at, rules });
                 let results = Results::To { first: dst, count: 1 };

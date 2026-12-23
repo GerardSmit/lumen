@@ -150,7 +150,6 @@ pub(crate) enum Native {
     ToKey,
     ObjectAssign,
     Freeze,
-    ApplyWithReceiver,
     ConstructList,
     ConstructorCall,
     RegexCompile,
@@ -175,8 +174,8 @@ pub(crate) enum Native {
 }
 
 impl Native {
-    const ALL: [Native; 27] = [
-        Self::TypeName, Self::HasAttribute, Self::ToKey, Self::ObjectAssign, Self::Freeze, Self::ApplyWithReceiver,
+    const ALL: [Native; 26] = [
+        Self::TypeName, Self::HasAttribute, Self::ToKey, Self::ObjectAssign, Self::Freeze,
         Self::ConstructList, Self::ConstructorCall, Self::RegexCompile, Self::NilToGlobals, Self::ListSlice,
         Self::Globals, Self::AllKeys, Self::PromiseResolve, Self::BreakIntoDebugger, Self::CopyProperties,
         Self::ShareElement, Self::HasGlobal, Self::GetOwn, Self::SetOwn, Self::AddOwn, Self::HasOwn, Self::ToObject,
@@ -191,7 +190,6 @@ impl Native {
             Intrinsic::ObjectAssign => Self::ObjectAssign,
             Intrinsic::CopyProperties => Self::CopyProperties,
             Intrinsic::Freeze => Self::Freeze,
-            Intrinsic::ApplyWithReceiver => Self::ApplyWithReceiver,
             Intrinsic::ConstructList => Self::ConstructList,
             Intrinsic::ConstructorCall => Self::ConstructorCall,
             Intrinsic::RegexCompile => Self::RegexCompile,
@@ -297,7 +295,7 @@ pub(crate) fn jit_record(
             dst: insn.a() as u8,
             clears: 0,
             fields: (first..first + count).map(|r| RecordField::Reg(r as u8)).collect(),
-            of: std::rc::Rc::new(records::List(count)),
+            of: std::rc::Rc::new(records::List::of(count)),
             by: None,
             next: None,
             fill: None,
@@ -469,7 +467,7 @@ pub(crate) fn jit_words(insn: &lumen_vm::bytecode::Insn) -> Option<lumen_vm::byt
         caches: KEY_MEMO,
         releases: false,
         makes: None,
-        wide: None,
+        wide: None, many: None,
     };
     const INSTANCE_OF: WordFn = WordFn { call: instance_of_word, inline: Some(instance_word), caches: &[], ..CONTAINS };
     let [a, b, c] = [insn.a(), insn.b(), insn.c()].map(|r| r as u8);
@@ -644,8 +642,10 @@ unsafe extern "C" fn extend_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs:
     let (a, b, _) = operands(proto, pc);
     let regs = regs as *const Value;
     let (Value::Obj(list), Value::Obj(from)) = (&*regs.add(a), &*regs.add(b)) else { return 1 };
+    let note = |n| (*(proto as *const lumen_vm::bytecode::Proto<JsLang>)).jit.note_count(pc as usize + 1, n);
     if !crate::bytecode::iter_fast::array_ok(i, from) {
         let Some(items) = spread_entries(i, &*regs.add(b)) else { return 1 };
+        note(usize::MAX);
         append(list, items);
         return 0;
     }
@@ -654,12 +654,14 @@ unsafe extern "C" fn extend_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs:
         let len = b.props.length_property().map(|p| p.value());
         if let (Some(all), Some(Value::Num(len))) = (b.props.packed_elements(), len) {
             if all.len() as f64 == len && !all.iter().any(crate::value::PackedValue::is_hole) {
+                note(all.len());
                 ext_ops::append_to(list, all.iter().map(crate::value::PackedValue::unpack), false);
                 return 0;
             }
         }
     }
     let Some(items) = i.dense_array_values(from) else { return 1 };
+    note(usize::MAX);
     append(list, items);
     0
 }
@@ -760,6 +762,18 @@ pub(crate) fn formats(insn: &lumen_vm::bytecode::Insn) -> Option<(u8, u8)> {
 #[cfg(feature = "jit")]
 pub(crate) fn unpacks(insn: &lumen_vm::bytecode::Insn) -> Option<(u8, u8, u8)> {
     (insn.opcode() == code::UNPACK).then_some((insn.a() as u8, insn.c() as u8, insn.b() as u8))
+}
+
+/// The registers of the list that [`code::EXTEND`] adds to and of what it goes over.
+#[cfg(feature = "jit")]
+pub(crate) fn extends(insn: &lumen_vm::bytecode::Insn) -> Option<(u8, u8)> {
+    (insn.opcode() == code::EXTEND && insn.c() == 0).then_some((insn.a() as u8, insn.b() as u8))
+}
+
+/// The registers of the list that [`code::APPEND`] adds to and of the first value, and how many there are.
+#[cfg(feature = "jit")]
+pub(crate) fn appends(insn: &lumen_vm::bytecode::Insn) -> Option<(u8, u8, u8)> {
+    (insn.opcode() == code::APPEND).then_some((insn.a() as u8, insn.b() as u8, insn.c() as u8))
 }
 
 /// `SequenceSpec::next`: [`next_fast`] into the slot `to`.
@@ -1481,6 +1495,8 @@ pub(crate) fn run(l: &mut JsLang, th: &mut Thread<JsLang>, cx: &ExtCtx<'_, JsLan
             } else {
                 let all = l.0.iterate(&from);
                 let all = l.lift(all)?;
+                #[cfg(feature = "jit")]
+                cx.proto.jit.note_count(cx.pc + cx.insn.len as usize - 1, usize::MAX);
                 append(&list, all);
             }
         }
@@ -1538,18 +1554,7 @@ pub(crate) fn run(l: &mut JsLang, th: &mut Thread<JsLang>, cx: &ExtCtx<'_, JsLan
                 th.set_slot(base + a, Value::Undefined);
                 return Ok(ExtFlow::Next);
             }
-            let value = match native(l, which, &args) {
-                Ok(v) => v,
-                Err(e) if matches!(which, Native::ApplyWithReceiver) => {
-                    let site = cx.proto.data.call_site(cx.pc);
-                    let e = match site {
-                        Some(site) => crate::bytecode::call_error(&mut l.0, cx.proto.data.chunk(), site, &args[0], crate::interpreter::Abrupt::Throw(e)),
-                        None => crate::interpreter::Abrupt::Throw(e),
-                    };
-                    return Err(l.abrupt(e));
-                }
-                Err(e) => return Err(e),
-            };
+            let value = native(l, which, &args)?;
             th.set_slot(base + a, value);
         }
         code::CHECK_SET => {
@@ -1852,11 +1857,6 @@ fn native(l: &mut JsLang, which: Native, args: &[Value]) -> Result<Value, Value>
             let v = arg(0);
             l.0.freeze_object(&v);
             v
-        }
-        Native::ApplyWithReceiver => {
-            let list = list_values(l, &arg(2))?;
-            let r = l.0.call(arg(0), arg(1), &list);
-            l.lift(r)?
         }
         Native::ConstructList => {
             let list = list_values(l, &arg(1))?;

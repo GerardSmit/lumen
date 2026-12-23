@@ -130,7 +130,7 @@ pub(crate) fn word_fn(f: NativeFn) -> Option<WordFn> {
     let q = &QUICK[at];
     let Quick { args, least, gives, writes, releases, makes, inline, .. } = *q;
     let wide: Option<unsafe extern "C" fn(*mut u8, u64, u64, u64, u64) -> u64> = if q.args > 2 { Some(wide_fill) } else { None };
-    Some(WordFn { call: WORDS[at], inline, args, least, gives, writes, caches: &[], releases, makes, wide })
+    Some(WordFn { call: WORDS[at], inline, args, least, gives, writes, caches: &[], releases, makes, wide, many: None })
 }
 
 unsafe extern "C" fn word<const K: usize>(lang: *mut u8, this: u64, a: u64, b: u64) -> u64 {

@@ -237,7 +237,7 @@ impl View {
                 dst: a,
                 clears: argc as u8,
                 fields: (0..argc).map(|k| RecordField::Reg(a + 1 + k as u8)).collect(),
-                of: Rc::new(super::super::records::List(argc)),
+                of: Rc::new(super::super::records::List::of(argc)),
                 by: Some(RecordBy { reg: a, word: (TAG_OBJ, Gc::as_ptr(&class) as usize as u64), flags: Vec::new() }),
                 next: Some(insn.aux2 as usize),
                 fill: None,
@@ -303,12 +303,35 @@ impl View {
         family
     }
 
+    /// What there is to know of the property `name` of the prototype of arrays, on the engine's thread.
+    fn array_steady(&self, name: &str) -> Option<Steady> {
+        let of = object_of(self.array_word)?;
+        let slot = of.try_borrow().ok()?.props.slot_of(name).filter(|_| name != "length" && !name.as_bytes().first().is_none_or(u8::is_ascii_digit))?;
+        facts::property(&of, name, slot, false, self.given.as_ref()?)
+    }
+
+    /// The word that reading `name` of an array is expected to give, on the engine's thread.
+    pub(crate) fn array_reads(&self, name: &str) -> Option<u64> {
+        super::word_of(&self.array_steady(name)?)
+    }
+
+    /// What reading `name` of an array gives that has no property but its elements.
+    pub(crate) fn array_read(&self, name: &str) -> Option<Steady> {
+        self.arrays.get(name).copied()
+    }
+
     /// Look at what the objects of all families inherit by the names that the unit reads and stores.
     pub(crate) fn looked(&mut self) {
         let (reads, stores) = (std::mem::take(&mut self.reads), std::mem::take(&mut self.stores));
         let Some(given) = self.given.clone() else { return };
         // SAFETY: the unit that is looked at keeps its prototypes.
         let text = |p: *const super::JsProto, k: usize| field_text(unsafe { &*p }, k);
+        for &(p, k, _) in &reads {
+            let Some(name) = text(p, k).filter(|name| !self.arrays.contains_key(*name)) else { continue };
+            if let Some(read) = self.array_steady(name) {
+                self.arrays.insert(name.into(), read);
+            }
+        }
         for family in &self.families {
             let Some(of) = object_of(family.proto) else { continue };
             let mut names: FastMap<Box<str>, Inherits> = FastMap::default();

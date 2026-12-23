@@ -108,6 +108,15 @@ pub(in crate::bytecode) fn note_step<L: Lang>(cell: &Cell<Sample>, position: &L:
     cell.set(cell.get() | how);
 }
 
+/// How many elements [`note_count`] keeps apart.
+const MOST_COUNT: usize = Sample::MAX as usize - 2;
+
+/// An instruction with this sample took `n` elements.
+pub(super) fn note_count(cell: &Cell<Sample>, n: usize) {
+    let now = if n > MOST_COUNT { Sample::MAX } else { n as Sample + 1 };
+    cell.set(if cell.get() == 0 || cell.get() == now { now } else { Sample::MAX });
+}
+
 /// The key of an element access with this sample is no number.
 #[inline(always)]
 pub(in crate::bytecode) fn note_named(cell: &Cell<Sample>) {
@@ -177,6 +186,12 @@ impl ProtoJit {
 pub(super) trait Samples {
     /// Of the instruction whose last word is at `last`.
     fn feedback(&self, last: usize) -> Sample;
+
+    /// How many elements the instruction ending at `last` took each time.
+    fn count(&self, last: usize) -> Option<usize> {
+        let n = self.feedback(last);
+        (n != 0 && n != Sample::MAX).then(|| n as usize - 1)
+    }
 
     /// Whether the element access ending at `last` had keys that are no numbers.
     fn elem_named(&self, last: usize) -> bool {

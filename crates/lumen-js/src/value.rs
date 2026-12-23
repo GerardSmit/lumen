@@ -785,9 +785,9 @@ impl Specimen {
         if room > heap::INLINE_PROPS_MAX { None } else { Self::of(make, heap::INLINE_OFF) }
     }
 
-    /// Arrays of `n` elements that are in the box.
-    pub(crate) fn of_list(proto: &Gc, n: usize) -> Option<Specimen> {
-        let make = || Object::alloc_array_iter(Some(proto.clone()), (0..n).map(|_| Value::Undefined));
+    /// Arrays of `n` elements that are in the box, with room for `room`.
+    pub(crate) fn of_list(proto: &Gc, n: usize, room: usize) -> Option<Specimen> {
+        let make = || Object::alloc_array_iter(Some(proto.clone()), (0..n).map(|_| Value::Undefined), room);
         if n > heap::ARRAY_SLOTS_MAX { None } else { Self::of(make, heap::ARRAY_ELEMENTS) }
     }
 }
@@ -1106,14 +1106,14 @@ impl Object {
     }
 
     /// The one-box array of [`Object::alloc_array`] over an exact-size iterator of at most
-    /// [`heap::ARRAY_SLOTS_MAX`] values.
+    /// [`heap::ARRAY_SLOTS_MAX`] values, with room for `room` in all if so many fit.
     #[inline]
-    fn alloc_array_iter(proto: Option<Gc>, values: impl ExactSizeIterator<Item = Value>) -> Gc {
+    fn alloc_array_iter(proto: Option<Gc>, values: impl ExactSizeIterator<Item = Value>, room: usize) -> Gc {
         let len = values.len();
         assert!(len <= heap::ARRAY_SLOTS_MAX);
         let shape = props::array_length_shape();
         with_gc_state(|state| unsafe {
-            let class = heap::SlotClass::array_for(len);
+            let class = heap::SlotClass::array_for(if room > len { room.min(heap::ARRAY_SLOTS_MAX) } else { len });
             let p = state.heap.alloc(class as usize);
             let named = heap::inline_cells(p);
             named.write(PackedValue::pack(Value::Num(len as f64)));
@@ -1145,7 +1145,7 @@ impl Object {
     ) -> Gc {
         let len = values.len();
         if len <= heap::ARRAY_SLOTS_MAX {
-            return Self::alloc_array_iter(proto, values);
+            return Self::alloc_array_iter(proto, values, 0);
         }
         Self::new_array_parts(
             proto,
@@ -1175,7 +1175,10 @@ impl Object {
 
     /// [`Object::new_array_from_vec`] with room for `room` elements in all.
     pub(crate) fn new_array_with_room(proto: Option<Gc>, values: Vec<Value>, room: usize) -> Gc {
-        if room <= heap::ARRAY_SLOTS_MAX.max(values.len()) {
+        if values.len() <= heap::ARRAY_SLOTS_MAX && room <= heap::ARRAY_SLOTS_MAX {
+            return Self::alloc_array_iter(proto, values.into_iter(), room);
+        }
+        if room <= values.len() {
             return Self::new_array_from_vec(proto, values);
         }
         let len = values.len();

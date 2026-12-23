@@ -135,6 +135,8 @@ pub(crate) struct State {
     unseen: Option<(*const Chunk, std::mem::ManuallyDrop<Env>)>,
     /// The next direct frame is a `[[Construct]]` (set by `ext::NEW_PREP`).
     construct_next: bool,
+    /// See [`Interp::call_list`].
+    call_list: std::cell::OnceCell<Value>,
     /// The callbacks the running native called so far (see `Thread::native_looped`).
     pub(crate) callbacks: u32,
     /// The walk that did the work of the native called last, and its callback.
@@ -148,6 +150,14 @@ pub(crate) struct State {
     pub(crate) room: Vec<u64>,
     /// The debugger attached to JS on the shared loop (`debugger;` stops in it).
     pub(crate) debug: lumen_vm::bytecode::debug::DebugSlot<JsLang>,
+}
+
+impl Interp {
+    /// The function that calls its first argument, on the receiver that the second one is, with what the
+    /// array in the third one has. No script finds it.
+    pub(crate) fn call_list(&self) -> &Value {
+        self.vm_shared.call_list.get_or_init(|| Value::Obj(self.make_native("", 3, crate::builtins::nf_call_list)))
+    }
 }
 
 impl State {

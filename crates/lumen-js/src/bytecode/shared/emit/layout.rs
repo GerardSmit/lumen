@@ -2149,6 +2149,7 @@ pub struct View {
     /// `StrKeyIc::ways`.
     key_ways: usize,
     array_proto: usize,
+    array_word: u64,
     /// What shows that arrays inherit no elements.
     no_elements: Option<Watched>,
     /// The shape of arrays that loops step by index, and what shows it.
@@ -2161,7 +2162,9 @@ pub struct View {
     classes: FastMap<u64, Steady>,
     /// How to place the objects of a literal, by its template, and lists, by their length.
     records: FastMap<usize, Option<std::rc::Rc<Placed>>>,
-    lists: FastMap<usize, Option<std::rc::Rc<Placed>>>,
+    /// What arrays inherit, by its name.
+    arrays: FastMap<Box<str>, Steady>,
+    lists: FastMap<(usize, bool), Option<std::rc::Rc<Placed>>>,
 }
 
 #[cfg(feature = "jit")]
@@ -2220,6 +2223,7 @@ impl View {
             lang: std::ptr::from_ref(i) as usize,
             key_ways: i.str_key_ic.ways as usize,
             array_proto: crate::value::Gc::as_ptr(&i.array_proto) as usize,
+            array_word: crate::value::PackedValue::bits_of(&crate::value::Value::Obj(i.array_proto.clone())),
             no_elements: plain.then(|| Watched::new([i.array_proto.clone(), i.object_proto.clone()])).flatten(),
             stepped: iter_fast::array_proof(i).and_then(|(shape, protos)| Some((shape, Watched::new(protos)?))),
             no_return: iter_fast::no_return_proof(i).and_then(Watched::new),
@@ -2253,9 +2257,13 @@ impl View {
         }
     }
 
-    /// Look at how arrays of `len` elements are placed.
+    /// Look at how arrays of `len` elements are placed, and what those become that get a few more.
     fn look_list(&mut self, i: &crate::interpreter::Interp, len: usize) {
-        self.lists.entry(len).or_insert_with(|| Placed::new(crate::value::Specimen::of_list(&i.array_proto, len)?));
+        let placed = |len, room| Placed::new(crate::value::Specimen::of_list(&i.array_proto, len, room)?);
+        self.lists.entry((len, false)).or_insert_with(|| placed(len, 0));
+        for more in len + 1..=super::records::grown_room(0) {
+            self.lists.entry((more, true)).or_insert_with(|| placed(more, super::records::grown_room(more)));
+        }
     }
 
     /// A new object of the literal `template` with `words` for its values.
@@ -2264,8 +2272,8 @@ impl View {
     }
 
     /// A new array of the values of `words`.
-    pub(super) fn place_list(&self, fb: &mut FunctionBuilder, pins: &mut Vec<Pin>, words: &[IrValue], miss: Block) -> Option<IrValue> {
-        place(fb, pins, self.lists.get(&words.len())?.as_ref()?, None, words, super::mem::elem(), miss)
+    pub(super) fn place_list(&self, fb: &mut FunctionBuilder, pins: &mut Vec<Pin>, words: &[IrValue], grows: bool, miss: Block) -> Option<IrValue> {
+        place(fb, pins, self.lists.get(&(words.len(), grows))?.as_ref()?, None, words, super::mem::elem(), miss)
     }
 
     /// Look at the name the instruction `insn` at `pc` of `p` reads or writes; the word it reads if
@@ -2716,6 +2724,13 @@ pub(crate) fn push_word(
     miss: Block,
 ) -> Option<IrValue> {
     append(fb, view, pins, this, v, None, miss)
+}
+
+/// `WordMany::adds`: what is set behind the last element of an array becomes one of its elements.
+#[cfg(feature = "jit")]
+pub(crate) fn inherits_no_elements(fb: &mut FunctionBuilder, view: *const u8, pins: &mut Vec<Pin>, miss: Block) -> Option<()> {
+    View::at(view).no_elements.as_ref()?.guard(fb, pins, miss);
+    Some(())
 }
 
 /// The inline case of the element store that adds one: [`push_word`] where the index is the length.

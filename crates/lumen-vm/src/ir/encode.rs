@@ -97,8 +97,8 @@ pub struct Placed {
 pub type Protos<'a, L> = &'a dyn Fn(FuncId) -> Option<Rc<Proto<L>>>;
 
 /// Gives every function the calls it can make and finds the types of its registers.
-fn fit(module: &mut Module, calls: &dyn Fn(Intrinsic) -> bool, apart: bool) -> Vec<Types> {
-    module.functions.iter_mut().for_each(|f| fold::services(f, calls));
+fn fit(module: &mut Module, calls: &dyn Fn(Intrinsic) -> bool, receives: bool, apart: bool) -> Vec<Types> {
+    module.functions.iter_mut().for_each(|f| fold::services(f, calls, receives));
     module.fit();
     if super::logging() { eprintln!("[ir] program\n{module}"); }
     if !apart { return infer::module(module); }
@@ -117,7 +117,7 @@ pub struct Prepared {
 impl Prepared {
     /// A [prepared](Module::prepare) module, fitted and typed as a whole.
     pub fn new<L: Lang>(mut module: Module, target: &dyn Target<L>) -> Self {
-        let types = fit(&mut module, &|id| target.calls(id), false);
+        let types = fit(&mut module, &|id| target.calls(id), L::CALL_RECEIVER, false);
         let ready = vec![true; module.functions.len()];
         Self { module, types, ready }
     }
@@ -135,7 +135,7 @@ impl Prepared {
         if std::mem::replace(ready, true) { return Ok(()); }
         super::opt::function(&mut self.module, id)?;
         let f = &mut self.module.functions[id];
-        fold::services(f, &|service| target.calls(service));
+        fold::services(f, &|service| target.calls(service), L::CALL_RECEIVER);
         super::fit::function(f);
         self.types[id] = infer::function(&self.module, id);
         Ok(())
@@ -205,7 +205,7 @@ impl Ready {
             let shaped = module.functions.iter().map(|_| Some(Err(why.clone()))).collect();
             return Self { module, types: vec![], shaped };
         }
-        let types = fit(&mut module, calls, apart);
+        let types = fit(&mut module, calls, needs.receives, apart);
         let shaped = lumen_os::parallel::each(&module.functions, super::MUCH, |f| f.code.len(), |f| (!f.traits.elsewhere).then(|| shape(f, needs)));
         Self { module, types, shaped }
     }
@@ -232,15 +232,16 @@ pub struct Needs {
     /// The comparisons with an instruction of the interpreter.
     compares: Vec<Compare>,
     steps: bool,
+    receives: bool,
 }
 
 impl Needs {
-    /// From [`Target::compares`] and [`Target::steps`].
-    pub fn new(compares: impl Fn(Compare) -> bool, steps: bool) -> Self {
-        Self { compares: Compare::ALL.into_iter().filter(|&op| ops::compare(op).is_some() && compares(op)).collect(), steps }
+    /// From [`Target::compares`], [`Target::steps`] and [`Lang::CALL_RECEIVER`].
+    pub fn new(compares: impl Fn(Compare) -> bool, steps: bool, receives: bool) -> Self {
+        Self { compares: Compare::ALL.into_iter().filter(|&op| ops::compare(op).is_some() && compares(op)).collect(), steps, receives }
     }
 
-    fn of<L: Lang>(target: &dyn Target<L>) -> Self { Self::new(|op| target.compares(op), target.steps()) }
+    fn of<L: Lang>(target: &dyn Target<L>) -> Self { Self::new(|op| target.compares(op), target.steps(), L::CALL_RECEIVER) }
 }
 
 /// A function with its instructions as they will be written, and the places of its registers.

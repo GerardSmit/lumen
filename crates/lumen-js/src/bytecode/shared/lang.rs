@@ -1054,6 +1054,8 @@ impl Lang for JsLang {
             }
             result
         };
+        // What a call with a list calls is what fails.
+        let listed = leaf.is_some_and(|f| f as usize == crate::builtins::nf_call_list as crate::value::NativeFn as usize);
         let turns = std::mem::replace(&mut self.0.vm_shared.callbacks, outer);
         if turns != 0 {
             th.native_looped(turns);
@@ -1069,7 +1071,7 @@ impl Lang for JsLang {
                 th.push(v);
                 Ok(CallOther::Return(1))
             }
-            Err(e) => Err(self.call_failed(site, callee, e)),
+            Err(e) => Err(self.call_failed(site, if listed { &th.args(&call)[0] } else { callee }, e)),
         }
     }
 
@@ -1483,7 +1485,7 @@ impl Lang for JsLang {
     #[cfg(feature = "jit")]
     fn jit_entry_list(p: &lumen_vm::bytecode::Proto<Self>, r: usize, count: usize) -> Option<std::rc::Rc<dyn lumen_vm::bytecode::jit::RecordKind>> {
         use super::emit::records::{Arguments, List};
-        Some(if p.data.chunk().list_in(r)? { std::rc::Rc::new(List(count)) } else { std::rc::Rc::new(Arguments { count, callee: names_function(p) }) })
+        Some(if p.data.chunk().list_in(r)? { std::rc::Rc::new(List::of(count)) } else { std::rc::Rc::new(Arguments { count, callee: names_function(p) }) })
     }
 
     #[cfg(feature = "jit")]
@@ -1514,12 +1516,16 @@ impl Lang for JsLang {
         next: Some(crate::ir::runtime::next_leaf),
         usual: super::emit::layout::usual_steps,
         unpack: crate::ir::runtime::unpacks,
+        extend: crate::ir::runtime::extends,
+        append: crate::ir::runtime::appends,
+        list: |count, grows| std::rc::Rc::new(super::emit::records::List { count, grows }),
+        given: crate::builtins::collections::given_elements,
         entry: Some(crate::builtins::collections::word_entry),
         step: Some(super::emit::layout::step_entry),
         start_entries: Some(crate::ir::runtime::word_start),
         usual_entries: super::emit::layout::usual_cursors,
         pairs: |at| crate::builtins::collections::LoopAt::of(at).is_some_and(|at| at.kind == 2),
-        pair: || std::rc::Rc::new(super::emit::records::List(2)),
+        pair: || std::rc::Rc::new(super::emit::records::List::of(2)),
     });
 
     #[cfg(feature = "jit")]

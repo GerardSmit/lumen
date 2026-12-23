@@ -88,9 +88,18 @@ pub(crate) fn passed_call(f: NativeFn) -> Option<lumen_vm::bytecode::PassedCall>
     match f as usize {
         f if f == function_proto::nf_function_call as NativeFn as usize => Some(of(0, PassedArgs::Each)),
         f if f == nf_function_apply as NativeFn as usize => Some(of(0, PassedArgs::List { optional: true })),
-        f if f == reflect::reflect_apply as NativeFn as usize => Some(of(1, PassedArgs::List { optional: false })),
+        f if f == reflect::reflect_apply as NativeFn as usize || f == nf_call_list as NativeFn as usize => {
+            Some(of(1, PassedArgs::List { optional: false }))
+        }
         _ => None,
     }
+}
+
+/// [`Interp::call_list`].
+pub(crate) fn nf_call_list(i: &mut Interp, _: Value, args: &[Value]) -> Result<Value, Value> {
+    crate::bytecode::reflect::native_transparent(i);
+    let list = apply_arg_list(i, arg(args, 2))?;
+    ab(i.call(arg(args, 0), arg(args, 1), &list))
 }
 
 /// `Function.prototype.apply`.
@@ -4898,6 +4907,12 @@ pub(crate) fn nf_array_push(i: &mut Interp, this: Value, args: &[Value]) -> Resu
 /// `push` of one value onto a plain array whose tail is its dense frontier (the dense path of
 /// [`nf_array_push`]): the new length, or `None`, nothing changed, when that path does not apply.
 pub(crate) fn push_dense(i: &mut Interp, this: &Value, v: &Value) -> Option<Value> {
+    push_all_dense(i, this, std::iter::once(v.clone()))
+}
+
+/// [`push_dense`] of all of `values`.
+#[inline]
+pub(crate) fn push_all_dense(i: &mut Interp, this: &Value, values: impl ExactSizeIterator<Item = Value>) -> Option<Value> {
     let Value::Obj(o) = this else { return None };
     i.materialize(o);
     if !matches!(o.borrow().exotic, Exotic::Array)
@@ -4910,15 +4925,20 @@ pub(crate) fn push_dense(i: &mut Interp, this: &Value, v: &Value) -> Option<Valu
     let mut b = o.try_borrow_mut().ok()?;
     let len = match b.props.length_property() {
         Some(p) if !p.accessor() && p.writable() => match p.value() {
-            Value::Num(n) if n.trunc() == n && (0.0..u32::MAX as f64).contains(&n) => n as u32,
+            Value::Num(n) if n.trunc() == n && (0.0..=(u32::MAX as f64 - values.len() as f64)).contains(&n) => n as u32,
             _ => return None,
         },
         _ => return None,
     };
-    if !b.props.append_element(len, Property::plain(v.clone())) {
-        return None;
+    let first = len;
+    let mut len = len;
+    for v in values {
+        if !b.props.append_element(len, Property::plain(v)) {
+            (first..len).rev().for_each(|k| drop(b.props.pop_last_element(k)));
+            return None;
+        }
+        len += 1;
     }
-    let len = len + 1;
     if !matches!(b.props.length_property().map(|p| p.value()), Some(Value::Num(n)) if n == len as f64) {
         let s = b.props.slot_of("length")?;
         b.props.entry_at_mut(s)?.set_value(Value::Num(len as f64));

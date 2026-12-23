@@ -434,6 +434,16 @@ pub struct SequenceSpec<L: super::Lang> {
     /// The registers that an instruction puts the first elements of a sequence in, the first one and
     /// how many, the default value where there is none, and the register of the sequence.
     pub unpack: fn(&super::Insn) -> Option<(u8, u8, u8)>,
+    /// The registers of an instruction that adds the elements of the value in the second one to the list
+    /// in the first one.
+    pub extend: fn(&super::Insn) -> Option<(u8, u8)>,
+    /// The register of the list that an instruction adds values to, that of the first of them, and how many.
+    pub append: fn(&super::Insn) -> Option<(u8, u8, u8)>,
+    /// What makes a list of so many elements, with room for more when it `grows`.
+    pub list: fn(usize, bool) -> Rc<dyn RecordKind>,
+    /// `given(lang, call, this, list)`: what `call` gives for the elements of `list`; the hole, having
+    /// changed nothing, also where it cannot take them as they are.
+    pub given: unsafe extern "C" fn(*mut u8, ManyFn, u64, u64) -> u64,
     /// `entry(lang, over, position, pair, to)`: a step of a loop that goes over the entries of the
     /// value in the word `over`, which its position, a negative number, tells: the next position,
     /// with the word of the element at `to` (with `pair`, the words of the two values its element is
@@ -1887,7 +1897,24 @@ pub struct WordFn {
     pub makes: Option<WordMakes>,
     /// `call` with a third argument.
     pub wide: Option<unsafe extern "C" fn(*mut u8, u64, u64, u64, u64) -> u64>,
+    /// `call` for any number of arguments.
+    pub many: Option<WordMany>,
 }
+
+/// A [`WordFn`] with any number of arguments.
+#[derive(Clone, Copy)]
+pub struct WordMany {
+    /// `call(lang, this, args, n)`, with the words of the arguments at `args`.
+    pub call: ManyFn,
+    /// What shows that it only adds them behind the last element of a list the language just made, and
+    /// gives how many that then has: `(fb, view, pins, miss)`, as [`WordInlineFn`].
+    pub adds: Option<AddsFn>,
+}
+
+pub type ManyFn = unsafe extern "C" fn(*mut u8, u64, *const u64, usize) -> u64;
+
+/// [`WordMany::adds`].
+pub type AddsFn = for<'f> fn(&mut lumen_codegen::FunctionBuilder<'f>, *const u8, &mut Vec<Rc<dyn std::any::Any>>, lumen_codegen::Block) -> Option<()>;
 
 /// The object that a [`WordFn`] makes of its receiver and its arguments, which are its fields.
 #[derive(Clone, Copy)]
@@ -2713,6 +2740,8 @@ pub(super) struct PassSite {
     pub(super) word: (u8, u64),
     /// What keeps the word that value's.
     pub(super) pin: Rc<dyn std::any::Any>,
+    /// With how many arguments, while they were always as many.
+    pub(super) count: Option<usize>,
 }
 
 /// The function that did the work of the native of a call site ([`Thread::note_stand_in`]).
@@ -2981,14 +3010,15 @@ impl ProtoJit {
         self.natives.borrow_mut().push(NativeSite { last: last as u32, what, word, by: by.map(words_of), pin });
     }
 
-    /// Record that `f` passed on the call of the instruction whose last word is at `last`.
-    pub(super) fn note_passed<L: Lang>(&self, last: usize, call: super::PassedCall, f: &L::Value) {
+    /// Record that `f` passed on the call of the instruction whose last word is at `last`, with `count`
+    /// arguments.
+    pub(super) fn note_passed<L: Lang>(&self, last: usize, call: super::PassedCall, f: &L::Value, count: usize) {
         let word = words_of(f);
         let mut all = self.passes.borrow_mut();
         match all.iter_mut().find(|p| p.last as usize == last) {
-            Some(p) if p.word == word => {}
+            Some(p) if p.word == word => p.count = p.count.filter(|&n| n == count),
             Some(p) => p.call = None,
-            None => all.push(PassSite { last: last as u32, call: Some(call), word, pin: caches::pin::<L>(vec![f.clone()]) }),
+            None => all.push(PassSite { last: last as u32, call: Some(call), word, pin: caches::pin::<L>(vec![f.clone()]), count: Some(count) }),
         }
     }
 
@@ -3027,6 +3057,13 @@ impl ProtoJit {
         if let Some(word) = lang.word_call(f) {
             self.math.borrow_mut().retain(|m| m.last as usize != last);
             self.set_native::<L>(last, c, NativeUse::Word(word), f, None);
+        }
+    }
+
+    /// Record that the instruction whose last word is at `last` took `n` elements.
+    pub fn note_count(&self, last: usize, n: usize) {
+        if let Some(cell) = self.feedback_cell(last) {
+            profile::note_count(cell, n);
         }
     }
 

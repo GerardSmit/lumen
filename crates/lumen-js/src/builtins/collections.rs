@@ -61,23 +61,23 @@ pub(crate) fn try_call(i: &mut Interp, f: NativeFn, this: &Value, args: &[Value]
 /// native code: they take and give words.
 #[cfg(feature = "jit")]
 pub(crate) fn word_fn(f: NativeFn) -> Option<lumen_vm::bytecode::jit::WordFn> {
-    use crate::bytecode::shared::emit::layout::{push_word, ELEMENT_WRITES, ENTRY_WRITES};
-    use lumen_vm::bytecode::jit::{WordFn, WordGives::Kept};
+    use crate::bytecode::shared::emit::layout::{inherits_no_elements, push_word, ELEMENT_WRITES, ENTRY_WRITES};
+    use lumen_vm::bytecode::jit::{WordFn, WordGives::Kept, WordMany};
     if f as usize == super::nf_array_push as NativeFn as usize {
-        return Some(WordFn { call: word_push, inline: Some(push_word), args: 1, writes: ELEMENT_WRITES, caches: &[], least: 1, gives: Kept, releases: false, makes: None, wide: None });
+        return Some(WordFn { call: word_push, inline: Some(push_word), args: 1, writes: ELEMENT_WRITES, caches: &[], least: 1, gives: Kept, releases: false, makes: None, wide: None, many: Some(WordMany { call: words_push, adds: Some(inherits_no_elements) }) });
     }
     if f as usize == super::flat_append as NativeFn as usize {
-        return Some(WordFn { call: word_flat_append, inline: None, args: 2, writes: ELEMENT_WRITES, caches: &[], least: 2, gives: Kept, releases: false, makes: None, wide: None });
+        return Some(WordFn { call: word_flat_append, inline: None, args: 2, writes: ELEMENT_WRITES, caches: &[], least: 2, gives: Kept, releases: false, makes: None, wide: None, many: None });
     }
     if f as usize == insert::map_set as NativeFn as usize {
-        return Some(WordFn { call: word_map_set, inline: None, args: 2, writes: ENTRY_WRITES, caches: &[], least: 2, gives: Kept, releases: false, makes: None, wide: None });
+        return Some(WordFn { call: word_map_set, inline: None, args: 2, writes: ENTRY_WRITES, caches: &[], least: 2, gives: Kept, releases: false, makes: None, wide: None, many: None });
     }
     if f as usize == insert::set_add as NativeFn as usize {
-        return Some(WordFn { call: word_set_add, inline: None, args: 1, writes: ENTRY_WRITES, caches: &[], least: 1, gives: Kept, releases: false, makes: None, wide: None });
+        return Some(WordFn { call: word_set_add, inline: None, args: 1, writes: ENTRY_WRITES, caches: &[], least: 1, gives: Kept, releases: false, makes: None, wide: None, many: None });
     }
     for (getter, call) in [(strong::map_size as NativeFn, word_size::<true> as unsafe extern "C" fn(_, _, _, _) -> _), (strong::set_size, word_size::<false>)] {
         if f as usize == getter as usize {
-            return Some(WordFn { call, inline: None, args: 0, writes: &[], caches: &[], least: 0, gives: lumen_vm::bytecode::jit::WordGives::Number, releases: false, makes: None, wide: None });
+            return Some(WordFn { call, inline: None, args: 0, writes: &[], caches: &[], least: 0, gives: lumen_vm::bytecode::jit::WordGives::Number, releases: false, makes: None, wide: None, many: None });
         }
     }
     let call = match lookup::number(f)? {
@@ -88,7 +88,7 @@ pub(crate) fn word_fn(f: NativeFn) -> Option<lumen_vm::bytecode::jit::WordFn> {
         lookup::WEAK_MAP_HAS => word_read::<{ lookup::WEAK_MAP_HAS }>,
         _ => word_read::<{ lookup::WEAK_SET_HAS }>,
     };
-    Some(WordFn { call, inline: None, args: 1, writes: &[], caches: &[], least: 1, gives: Kept, releases: false, makes: None, wide: None })
+    Some(WordFn { call, inline: None, args: 1, writes: &[], caches: &[], least: 1, gives: Kept, releases: false, makes: None, wide: None, many: None })
 }
 
 /// `ElemSpec::append` of arrays.
@@ -103,7 +103,7 @@ pub(crate) const APPEND: lumen_vm::bytecode::jit::WordFn = lumen_vm::bytecode::j
     caches: &[],
     releases: false,
     makes: None,
-    wide: None,
+    wide: None, many: None,
 };
 
 /// `ElemSpec::get_key` of objects.
@@ -118,7 +118,7 @@ pub(crate) const GET_KEY: lumen_vm::bytecode::jit::WordFn = lumen_vm::bytecode::
     caches: crate::bytecode::shared::emit::layout::KEY_MEMO,
     releases: false,
     makes: None,
-    wide: None,
+    wide: None, many: None,
 };
 
 /// `ElemSpec::set_key` of objects.
@@ -133,7 +133,7 @@ pub(crate) const SET_KEY: lumen_vm::bytecode::jit::WordFn = lumen_vm::bytecode::
     caches: crate::bytecode::shared::emit::layout::KEY_MEMO,
     releases: false,
     makes: None,
-    wide: None,
+    wide: None, many: None,
 };
 
 /// `ElemSpec::put` of objects.
@@ -148,7 +148,7 @@ pub(crate) const PUT: lumen_vm::bytecode::jit::WordFn = lumen_vm::bytecode::jit:
     caches: &[],
     releases: false,
     makes: None,
-    wide: None,
+    wide: None, many: None,
 };
 
 /// The value the word `bits` names, whose count stays with the word's owner.
@@ -171,6 +171,32 @@ pub(crate) fn kept_word(v: Option<Value>) -> u64 {
 unsafe extern "C" fn word_push(lang: *mut u8, this: u64, v: u64, _: u64) -> u64 {
     let i = &mut (*(lang as *mut crate::bytecode::shared::JsLang)).0;
     kept_word(super::push_dense(i, &borrowed(this), &borrowed(v)))
+}
+
+#[cfg(feature = "jit")]
+unsafe extern "C" fn words_push(lang: *mut u8, this: u64, args: *const u64, n: usize) -> u64 {
+    let i = &mut (*(lang as *mut crate::bytecode::shared::JsLang)).0;
+    let args = std::slice::from_raw_parts(args, n).iter().map(|&v| Value::clone(&borrowed(v)));
+    kept_word(super::push_all_dense(i, &borrowed(this), args))
+}
+
+/// `SequenceSpec::given` of arrays.
+#[cfg(feature = "jit")]
+pub(crate) unsafe extern "C" fn given_elements(lang: *mut u8, call: lumen_vm::bytecode::jit::ManyFn, this: u64, list: u64) -> u64 {
+    let Value::Obj(o) = &*borrowed(list) else { return kept_word(None) };
+    let Ok(b) = o.try_borrow() else { return kept_word(None) };
+    let len = b.props.length_property().map(|p| p.value());
+    match (b.props.packed_elements(), len) {
+        (Some(all), Some(Value::Num(len)))
+            if this != list
+                && matches!(b.exotic, crate::value::Exotic::Array)
+                && all.len() as f64 == len
+                && !all.iter().any(crate::value::PackedValue::is_hole) =>
+        {
+            call(lang, this, all.as_ptr().cast(), all.len())
+        }
+        _ => kept_word(None),
+    }
 }
 
 #[cfg(feature = "jit")]

@@ -21,7 +21,7 @@ use lumen_os::parallel::Ahead;
 use lumen_vm::aot_abi::dynamic as abi;
 use lumen_vm::bytecode::{Closure, Op as B, Proto};
 use lumen_vm::ir::encode::{self, Out, Placed, Target};
-use lumen_vm::ir::{Arith, Compare, Const, FuncId, Function, Inst, Library, Module, Op, Position, Reg, Results, Rules, Spread};
+use lumen_vm::ir::{Arith, Compare, Const, FuncId, Function, Inst, Intrinsic, Library, Module, Op, Position, Reg, Results, Rules, Spread};
 
 use super::function::Compiler;
 use super::runtime::{code, Native};
@@ -292,8 +292,13 @@ fn make(part: Part) -> Result<Made, String> {
             }
         }
     }
-    let ready = encode::Ready::new(module, &|_| false, &encode::Needs::new(compares, true), part.apart);
+    let ready = encode::Ready::new(module, &calls, &encode::Needs::new(compares, true, true), part.apart);
     Ok(Made { ready, layouts, symbols })
+}
+
+/// A call with a list is one of a function that passes it on.
+fn calls(service: Intrinsic) -> bool {
+    service == Intrinsic::ApplyWithReceiver
 }
 
 /// The interpreter's `Eq` is `===`; `==` and SameValue are instructions of their own.
@@ -786,6 +791,7 @@ impl Target<JsLang> for Bytecode<'_> {
                     .collect();
                 Value::BigInt(crate::bigint::JsBigInt::from_words(*negative, words))
             }
+            Const::Native(Intrinsic::ApplyWithReceiver) => self.i.call_list().clone(),
             Const::Symbol(name) => self.symbols.get(name).cloned().ok_or("a symbol that is not well known")?,
             _ => return Err("a constant the interpreter has no value for".into()),
         })
@@ -799,6 +805,10 @@ impl Target<JsLang> for Bytecode<'_> {
 
     fn compares(&self, op: Compare) -> bool {
         compares(op)
+    }
+
+    fn calls(&self, service: Intrinsic) -> bool {
+        calls(service)
     }
 
     fn takes(&self, _: &Function, op: &Op) -> bool {
@@ -1043,9 +1053,6 @@ impl Target<JsLang> for Bytecode<'_> {
                     return Ok(true);
                 }
                 put(out, code::NATIVE, (byte(*dst)?, first(args)?, size(args.len())?), native as u32);
-                if matches!(native, Native::ApplyWithReceiver) {
-                    self.site(function, at, false, 0);
-                }
             }
             Op::CheckSet { src, name } => {
                 let k = out.constant(name)?;

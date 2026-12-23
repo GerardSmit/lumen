@@ -983,12 +983,29 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     pub(super) fn word_call(
         &mut self, body: &Body<'_, L>, s: &mut State, (at, next, dst): (usize, usize, Option<usize>), f: WordFn, recv: Option<Iv>, args: &[Iv],
     ) -> Option<Iv> {
+        self.word_call_with(body, s, (at, next, dst), f, recv, args, false)
+    }
+
+    /// [`Tr::word_call`]; when `listed`, with the elements of the one list in `args`, which is made.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn word_call_with(
+        &mut self, body: &Body<'_, L>, s: &mut State, (at, next, dst): (usize, usize, Option<usize>), f: WordFn, recv: Option<Iv>, args: &[Iv],
+        listed: bool,
+    ) -> Option<Iv> {
         let (changes, own) = (!f.writes.is_empty(), f.gives == WordGives::Own);
-        if !(f.least as usize..=f.args as usize).contains(&args.len()) || (changes || own || f.releases) && !body.resumes() {
+        let many = f.many.filter(|_| (listed || args.len() > f.args as usize) && !f.releases && f.makes.is_none() && !self.aot);
+        let fits = many.is_some() || (f.least as usize..=f.args as usize).contains(&args.len());
+        if !fits || (changes || own || f.releases) && !body.resumes() {
             return None;
         }
         let words = Self::words()?;
         let mut bail = body.bail.get();
+        if let (Some(adds), Some(on), false) = (f.many.and_then(|m| m.adds), recv, listed) {
+            let on = s.now(on)?;
+            if let Some(n) = self.add_unmade(s, adds, on, args, bail)? {
+                return Some(n);
+            }
+        }
         let mut given = vec![self.i64c(words.layout.hole as i64); 3.max(1 + args.len())];
         if let Some(makes) = f.makes.filter(|_| self.stretch.on && !self.aot) {
             let mut fields = Vec::with_capacity(1 + args.len());
@@ -1035,7 +1052,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             given[*k] = self.record_word(s, *r, words, lent, false)?;
             s.made.pop();
         }
-        let inline = f.inline.filter(|_| !self.aot && texts.is_empty()).zip(self.host);
+        let inline = f.inline.filter(|_| !self.aot && texts.is_empty() && many.is_none()).zip(self.host);
         let fast = inline.and_then(|(emit, host)| {
             let miss = self.fb.create_block();
             let w = emit(&mut self.fb, std::ptr::from_ref(host).cast(), &mut self.pins, given[..].try_into().ok()?, miss)?;
@@ -1058,7 +1075,21 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             s.fresh = true;
             return self.word_given(s, f, out);
         }
-        let mut w = self.call_word(&f, &given, f.call_effects());
+        let mut w = match many {
+            Some(many) => {
+                let effects = CallEffects::writes(f.effects());
+                if listed {
+                    let h = self.helper(L::JIT_SEQUENCE?.given as usize, &[PTR, PTR, Type::I64, Type::I64], Some(Type::I64));
+                    let call = self.ptrc(many.call as usize as i64);
+                    self.fb.call_fn_with(h, &[self.lang, call, given[0], given[1]], effects)[0]
+                } else {
+                    let (from, n) = (self.leave_given(&given[1..], 0), self.ptrc(args.len() as i64));
+                    let h = self.helper(many.call as usize, &[PTR, Type::I64, PTR, PTR], Some(Type::I64));
+                    self.fb.call_fn_with(h, &[self.lang, given[0], from, n], effects)[0]
+                }
+            }
+            None => self.call_word(&f, &given, f.call_effects()),
+        };
         let hole = self.i64c(words.layout.hole as i64);
         let mut done = self.fb.icmp(IntCC::Ne, w, hole);
         for &(k, ..) in &texts {
