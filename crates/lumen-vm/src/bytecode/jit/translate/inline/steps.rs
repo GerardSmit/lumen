@@ -191,7 +191,11 @@ impl<L: Lang> Tr<'_, '_, L> {
         let operands = p.reads.iter().map(|r| self.read(body, s, r)).collect::<Option<Vec<_>>>()?;
         // What a handler here gets to is made of the registers as they are now.
         let hold = !s.handlers.is_empty();
-        let given = self.ready_for_any(body, s, p.after.minus(&p.writes), &operands, hold)?;
+        let mut live = p.after.minus(&p.writes);
+        if hold {
+            live = live.union(&self.live_at(body, at));
+        }
+        let given = self.ready_for_any(body, s, live, &operands, hold)?;
         self.point(body, s, at)?;
         let bail = self.bail(body, s);
         body.bail.set(bail);

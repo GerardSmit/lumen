@@ -1265,7 +1265,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     ) -> Option<Iv> {
         let words = Self::words()?;
         let mut live = self.live_at(body, next);
-        if let Some(dst) = dst {
+        // A handler may read what the register had before.
+        if let Some(dst) = dst.filter(|&dst| !self.live_at(body, at).contains(dst)) {
             live.remove(dst);
         }
         let operands: Vec<Iv> = recv.into_iter().chain(args.iter().copied()).collect();
