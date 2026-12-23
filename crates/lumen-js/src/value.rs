@@ -513,7 +513,7 @@ pub enum Callable {
     /// A native function carrying captured state (see [`NativeClosure`]).
     NativeData(Rc<NativeCallable>),
     /// An interpreted function: its AST plus the lexical environment it closed over.
-    User(Box<UserCallable>) = CALLABLE_USER,
+    User(UserBox) = CALLABLE_USER,
     /// The result of `Function.prototype.bind`.
     Bound(Box<BoundCallable>),
     /// A ShadowRealm wrapped function: `target` is a callable inside the sub-realm identified by
@@ -571,7 +571,7 @@ pub struct NativeCallable {
     pub(crate) func: Rc<NativeClosure>,
 }
 
-#[derive(Clone)]
+/// What a user function is of.
 pub struct UserCallable {
     pub(crate) func: Rc<Function>,
     pub(crate) env: Env,
@@ -582,7 +582,88 @@ pub struct UserCallable {
     /// The body and the captured variables of a function that Lumen IR wrote. Calls run it instead of
     /// the code of `func`, which then only describes the function.
     #[cfg(feature = "compiler")]
-    pub(crate) body: Option<Rc<lumen_vm::bytecode::Closure<crate::bytecode::JsLang>>>,
+    pub(crate) body: Option<lumen_vm::bytecode::Closure<crate::bytecode::JsLang>>,
+}
+
+impl UserCallable {
+    #[inline(always)]
+    fn new(func: Rc<Function>, env: Env) -> UserCallable {
+        UserCallable {
+            func,
+            env,
+            #[cfg(feature = "compiler")]
+            direct: std::cell::Cell::new(std::ptr::null()),
+            #[cfg(feature = "compiler")]
+            body: None,
+        }
+    }
+}
+
+impl Clone for UserCallable {
+    fn clone(&self) -> Self {
+        UserCallable {
+            // A body of its own is at another address.
+            #[cfg(feature = "compiler")]
+            direct: std::cell::Cell::new(if self.body.is_some() { std::ptr::null() } else { self.direct.get() }),
+            #[cfg(feature = "compiler")]
+            body: self.body.clone(),
+            ..UserCallable::new(self.func.clone(), self.env.clone())
+        }
+    }
+}
+
+/// A [`UserCallable`]: in the box of the function object that this is in, which was made as one
+/// ([`Object::new_function`]) and has it and what it captured behind it, or in an allocation of its own.
+/// Like the slots of an object it belongs to the box then, and nothing moves it out of there.
+pub struct UserBox(std::ptr::NonNull<UserCallable>);
+
+impl UserBox {
+    fn new(user: UserCallable) -> UserBox {
+        let _mem = crate::memstats::enter_refining(crate::memstats::Cat::Functions);
+        UserBox(std::ptr::NonNull::from(Box::leak(Box::new(user))))
+    }
+
+    #[inline(always)]
+    fn is_in_box(&self) -> bool {
+        self.0.as_ptr() as usize == (std::ptr::from_ref(self) as usize).wrapping_add(heap::FUNCTION_AWAY)
+    }
+}
+
+impl std::ops::Deref for UserBox {
+    type Target = UserCallable;
+    #[inline(always)]
+    fn deref(&self) -> &UserCallable {
+        // SAFETY: it lives as long as this.
+        unsafe { self.0.as_ref() }
+    }
+}
+
+impl std::ops::DerefMut for UserBox {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut UserCallable {
+        // SAFETY: as for `deref`, and nothing else has it.
+        unsafe { self.0.as_mut() }
+    }
+}
+
+impl Clone for UserBox {
+    fn clone(&self) -> Self {
+        UserBox::new((**self).clone())
+    }
+}
+
+impl Drop for UserBox {
+    #[inline]
+    fn drop(&mut self) {
+        // SAFETY: it is dropped once, and an allocation of its own is that of `new`.
+        unsafe {
+            if self.is_in_box() {
+                self.0.as_ptr().drop_in_place();
+            } else {
+                drop(Box::from_raw(self.0.as_ptr()));
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -606,25 +687,22 @@ impl Callable {
         NOT_CALLABLE >> unsafe { *(self as *const Callable as *const u8) } & 1 == 0
     }
 
+    /// Where a variant has the address that it holds: behind its byte, as in a `repr(C)` struct.
+    pub(crate) const HELD_AT: usize = std::mem::align_of::<UserBox>();
+
+    /// The behavior of a function, for an object that was not made as one.
+    #[cfg_attr(not(feature = "parallel"), allow(dead_code))]
     pub(crate) fn user(func: Rc<Function>, env: Env) -> Callable {
-        let _mem = crate::memstats::enter_refining(crate::memstats::Cat::Functions);
-        Callable::User(Box::new(UserCallable {
-            func,
-            env,
-            #[cfg(feature = "compiler")]
-            direct: std::cell::Cell::new(std::ptr::null()),
-            #[cfg(feature = "compiler")]
-            body: None,
-        }))
+        Callable::User(UserBox::new(UserCallable::new(func, env)))
     }
 
-    /// [`Callable::user`] of a function that Lumen IR wrote; `direct`: calls enter `body` as it is.
-    #[cfg(feature = "compiler")]
+    /// What a call of a user function needs, without a copy of what it captured.
     #[inline]
-    pub(crate) fn made(func: Rc<Function>, env: Env, body: Rc<lumen_vm::bytecode::Closure<crate::bytecode::JsLang>>, direct: bool) -> Callable {
-        let _mem = crate::memstats::enter_refining(crate::memstats::Cat::Functions);
-        let entered = if direct { Rc::as_ptr(&body).cast() } else { std::ptr::null() };
-        Callable::User(Box::new(UserCallable { func, env, direct: std::cell::Cell::new(entered), body: Some(body) }))
+    pub(crate) fn user_parts(&self) -> Option<(Rc<Function>, Env)> {
+        match self {
+            Callable::User(user) => Some((user.func.clone(), user.env.clone())),
+            _ => None,
+        }
     }
 
     pub(crate) fn wrapped_shadow(realm: usize, target: Value) -> Callable {
@@ -807,9 +885,9 @@ impl Specimen {
 impl Object {
     /// Fast teardown of a dying object whose property entries live in its box's inline slots
     /// and that has no call behavior — every literal, `new` instance, iterator result and small
-    /// array: drops exactly the fields that own something (entries, element sidecar, shape,
-    /// prototype) without the generic drop glue's per-field calls and `Callable` dispatch.
-    /// The objects among its entries go to `later`.
+    /// array — and of a function or variable that has all it is of in its box: drops exactly the
+    /// fields that own something without the generic drop glue's per-field calls and `Callable`
+    /// dispatch. The objects it refers to there go to `later`.
     /// Returns `false`, touching nothing, for any other object (the caller then runs the
     /// ordinary drop). Every other `Object` / `Props` field is plain data.
     ///
@@ -818,15 +896,35 @@ impl Object {
     #[inline(always)]
     pub(crate) unsafe fn drop_in_box(this: *mut Object, mut later: impl FnMut(Gc)) -> bool {
         let o = &mut *this;
-        let drop_word = |w: PackedValue| match w.handle::<Gc>(PACK_OBJ) {
+        let mut drop_word = |w: PackedValue| match w.handle::<Gc>(PACK_OBJ) {
             Some(held) => {
                 std::mem::forget(w);
                 later(std::mem::ManuallyDrop::into_inner(held));
             }
             None => drop(w),
         };
-        if !matches!(o.call, Callable::None) || !o.props.entries.take_inline_entries(drop_word) {
-            return false;
+        match &mut o.call {
+            Callable::None => {
+                if !o.props.entries.take_inline_entries(drop_word) {
+                    return false;
+                }
+            }
+            Callable::User(user) if user.is_in_box() => {
+                #[cfg(feature = "compiler")]
+                if let Some(body) = &mut user.body {
+                    body.upvals.take(|v| match v {
+                        Value::Obj(held) => later(held),
+                        v => drop(v),
+                    });
+                }
+                user.0.as_ptr().drop_in_place();
+                std::ptr::drop_in_place(std::ptr::addr_of_mut!(o.props.entries));
+            }
+            Callable::Cell(word) => {
+                drop_word(std::ptr::read(word));
+                std::ptr::drop_in_place(std::ptr::addr_of_mut!(o.props.entries));
+            }
+            _ => return false,
         }
         if o.props.elems.is_present() {
             std::ptr::drop_in_place(std::ptr::addr_of_mut!(o.props.elems));
@@ -1358,26 +1456,106 @@ impl Object {
         Self::alloc_in(proto, props, exotic, heap::SlotClass::Plain)
     }
 
-    /// The function object of `call`; without `plain`, one that caches and fast paths miss.
+    /// The function object of `func` in `env`. One of the first `kind` is an object that caches and fast
+    /// paths take, one of the second a constructor.
     #[inline]
-    pub(crate) fn new_function(proto: Gc, mut props: Props, call: Callable, plain: bool, builds: bool) -> Gc {
+    pub(crate) fn new_function(proto: Gc, props: Props, kind: (bool, bool), func: Rc<Function>, env: Env) -> Gc {
+        Self::function_box(proto, props, kind, heap::SlotClass::function_for(0), |at| unsafe {
+            at.write(UserCallable::new(func, env));
+        })
+    }
+
+    /// [`Object::new_function`] for one that Lumen IR wrote: it runs `code` with the values of `captured`.
+    /// `direct`: calls enter that as it is.
+    #[cfg(feature = "compiler")]
+    #[inline]
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_closure(
+        proto: Gc,
+        props: Props,
+        kind: (bool, bool),
+        func: Rc<Function>,
+        env: Env,
+        code: &Rc<lumen_vm::bytecode::Proto<crate::bytecode::JsLang>>,
+        captured: impl ExactSizeIterator<Item = Value>,
+        direct: bool,
+    ) -> Gc {
+        use lumen_vm::bytecode::{Captures, Closure};
+        let n = captured.len();
+        let fits = n <= heap::CAPTURED_MAX;
+        let class = heap::SlotClass::function_for(if fits { n } else { 0 });
+        Self::function_box(proto, props, kind, class, |at| unsafe {
+            let captured = if fits {
+                let (to, mut len) = (heap::captured(at), 0);
+                for v in captured.take(n) {
+                    to.add(len).write(v);
+                    len += 1;
+                }
+                Captures::beside(std::ptr::NonNull::new_unchecked(to), len)
+            } else {
+                captured.collect()
+            };
+            let body = Some(Closure::over(code.clone(), captured));
+            at.write(UserCallable { body, ..UserCallable::new(func, env) });
+            if let Some(body) = (*at).body.as_ref().filter(|_| direct) {
+                (*at).direct.set(std::ptr::from_ref(body).cast());
+            }
+        })
+    }
+
+    /// The object of a function that `user` writes into its box, which only fills it.
+    #[inline(always)]
+    fn function_box(
+        proto: Gc,
+        mut props: Props,
+        (plain, builds): (bool, bool),
+        class: heap::SlotClass,
+        user: impl FnOnce(*mut UserCallable),
+    ) -> Gc {
         if !plain {
             props.mark_odd();
         }
         let proto = Some(proto);
         with_gc_state(|state| {
             props.settle(state, &proto);
-            let object = Object {
-                proto: Proto(proto),
+            let p = state.heap.alloc(class as usize);
+            // SAFETY: the box is new, and has room for what the function is of.
+            unsafe {
+                let of = heap::function(p);
+                user(of);
+                p.write(ObjCell::new(Object {
+                    proto: Proto(proto),
+                    props,
+                    call: Callable::User(UserBox(std::ptr::NonNull::new_unchecked(of))),
+                    exotic: Exotic::None,
+                    extensible: true,
+                    ic_plain: Cell::new(plain),
+                    is_constructor: builds,
+                    gc_internal: lumen_vm::heap::GcScratch::new(),
+                }));
+                Gc::from_raw(p)
+            }
+        })
+    }
+
+    /// A variable that closures share, which holds `v`.
+    #[cfg(feature = "compiler")]
+    #[inline]
+    pub(crate) fn new_cell(v: Value) -> Gc {
+        let mut props = Props::new();
+        with_gc_state(|state| {
+            props.settle(state, &None);
+            let cell = Object {
+                proto: Proto(None),
                 props,
-                call,
+                call: Callable::Cell(PackedValue::pack(v)),
                 exotic: Exotic::None,
                 extensible: true,
-                ic_plain: Cell::new(plain),
-                is_constructor: builds,
+                ic_plain: Cell::new(true),
+                is_constructor: false,
                 gc_internal: lumen_vm::heap::GcScratch::new(),
             };
-            gc_alloc(state, object, heap::SlotClass::Plain)
+            gc_alloc(state, cell, heap::SlotClass::Plain)
         })
     }
 

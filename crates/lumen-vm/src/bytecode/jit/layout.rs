@@ -9,7 +9,7 @@ use std::rc::Rc;
 use super::{CallCell, Ctx, Frame as JFrame, ProtoJit, Slab, Tail};
 use crate::bytecode::stack::Stack;
 use crate::bytecode::thread::{Frame, Thread};
-use crate::bytecode::{Closure, Lang, Proto};
+use crate::bytecode::{Captures, Closure, Lang, Proto};
 use crate::exec::{Handler, JitFrame};
 
 #[derive(Hash)]
@@ -90,16 +90,6 @@ pub(super) fn fingerprint<L: Lang>() -> u64 {
     hash.finish()
 }
 
-/// Where a boxed slice keeps its data pointer.
-fn box_slice_ptr() -> i32 {
-    let b: Box<[u64]> = Box::new([7]);
-    let p = b.as_ptr() as usize;
-    // SAFETY: a boxed slice is two words.
-    let words: [usize; 2] = unsafe { std::mem::transmute_copy(&b) };
-    let at = words.iter().position(|&w| w == p).expect("boxed slice data pointer");
-    (at * size_of::<usize>()) as i32
-}
-
 /// From an `Rc<T>`'s word to its value, for `T` aligned as `A`.
 pub(super) fn rc_value<A>() -> i32 {
     #[repr(C)]
@@ -151,7 +141,7 @@ pub(super) fn layout<L: Lang>() -> Layout {
         ctx_th: i(offset_of!(Ctx<L>, th)),
         ctx_lang: i(offset_of!(Ctx<L>, lang)),
         cl_proto: i(offset_of!(Closure<L>, proto)),
-        cl_upvals: i(offset_of!(Closure<L>, upvals)) + box_slice_ptr(),
+        cl_upvals: i(offset_of!(Closure<L>, upvals) + Captures::<L::Value>::AT),
         rc_value: rc_value::<Proto<L>>(),
         p_nparams: i(offset_of!(Proto<L>, nparams)),
         p_bind: i(offset_of!(Proto<L>, bind)),

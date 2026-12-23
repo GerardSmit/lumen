@@ -11,7 +11,7 @@ impl Interp {
     pub(super) fn call_ir_async(
         &mut self,
         func: &Rc<Function>,
-        body: Rc<lumen_vm::bytecode::Closure<crate::bytecode::JsLang>>,
+        body: crate::bytecode::shared::FnBody,
         closure: &Env,
         this: &Value,
         args: &[Value],

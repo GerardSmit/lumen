@@ -18,7 +18,7 @@ use super::super::mem::RECORD_WRITES;
 use super::super::records::{given, handle_of, name_text, record_busy, Literal};
 use super::super::{PTR, PTR_MEM, TAG_OBJ};
 use super::look::of_arrays;
-use super::{cmp_imm, guard, object_of, place, word_of, Look, Pin, Placed, Shaped, View};
+use super::{cmp_imm, guard, object_of, place, Look, Pin, Placed, Shaped, View};
 use crate::bytecode::ctor_plan::{self, CtorPlan, PlanSrc};
 use crate::bytecode::shared::lang::{field_text, site_ways, JsLang};
 use crate::bytecode::{IcState, IC_CREATE};

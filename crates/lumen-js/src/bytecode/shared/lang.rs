@@ -955,9 +955,7 @@ impl Lang for JsLang {
     }
 
     fn new_cell(&mut self, v: Value) -> Value {
-        let cell = crate::value::Object::new_bare(None);
-        cell.borrow_mut().call = crate::value::Callable::Cell(crate::value::PackedValue::pack(v));
-        Value::Obj(cell)
+        Value::Obj(crate::value::Object::new_cell(v))
     }
     #[inline]
     fn cell_get(cell: &Value) -> Value {
@@ -982,12 +980,31 @@ impl Lang for JsLang {
             crate::value::set_cell(o, v);
         }
     }
-    fn new_closure(&mut self, c: lumen_vm::bytecode::Closure<Self>) -> Value {
+    fn new_closure(&mut self, mut c: lumen_vm::bytecode::Closure<Self>) -> Value {
         let env = self.0.vm_shared.env();
-        super::function_object(&mut self.0, c, env)
+        let mut captured = Vec::with_capacity(c.upvals.len());
+        c.upvals.take(|v| captured.push(v));
+        super::function_object(&mut self.0, &c.proto, captured.into_iter(), env)
     }
 
-    fn new_closure_by(&mut self, maker: &Value, c: lumen_vm::bytecode::Closure<Self>) -> Value {
+    #[inline]
+    fn new_closure_with(
+        &mut self,
+        _: &lumen_vm::bytecode::Closure<Self>,
+        proto: &std::rc::Rc<lumen_vm::bytecode::Proto<Self>>,
+        captured: impl ExactSizeIterator<Item = Value>,
+    ) -> Value {
+        let env = self.0.vm_shared.env();
+        super::function_object(&mut self.0, proto, captured, env)
+    }
+
+    #[inline]
+    fn new_closure_by(
+        &mut self,
+        maker: &Value,
+        proto: &std::rc::Rc<lumen_vm::bytecode::Proto<Self>>,
+        captured: impl ExactSizeIterator<Item = Value>,
+    ) -> Value {
         let env = match maker {
             Value::Obj(o) => match &o.borrow().call {
                 crate::value::Callable::User(u) => Some(u.env.clone()),
@@ -996,7 +1013,7 @@ impl Lang for JsLang {
             _ => None,
         };
         let env = env.unwrap_or_else(|| self.0.vm_shared.env());
-        super::function_object(&mut self.0, c, env)
+        super::function_object(&mut self.0, proto, captured, env)
     }
 
     #[inline]

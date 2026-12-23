@@ -91,7 +91,7 @@ pub(super) struct Captured<L: Lang> {
 
 impl<L: Lang> Captured<L> {
     fn of(c: &Closure<L>) -> Captured<L> {
-        let values = c.upvals.clone();
+        let values = c.upvals.iter().cloned().collect::<Box<[_]>>();
         let words = values.iter().map(word_of::<L>).collect();
         Captured { values, words }
     }
@@ -1208,7 +1208,7 @@ impl<L: Lang> Unit<L> {
         }
         match self.all[at].captured() {
             // It is for the closure looked at first.
-            Some(first) if !std::iter::zip(&first.values, &c.upvals).all(|(a, b)| same(a, b)) => return,
+            Some(first) if !std::iter::zip(&first.values, c.upvals.iter()).all(|(a, b)| same(a, b)) => return,
             Some(_) => {}
             None if at == 0 => return,
             None => self.capture(at, c),

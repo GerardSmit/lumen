@@ -5387,43 +5387,44 @@ impl Interp {
             .get(&ptr)
             .map(|i| i.derived)
             .unwrap_or(false);
+        let user = obj.borrow().call.user_parts();
+        if let Some((func, env)) = user {
+            // A parent with a constructor template stamps it onto `this` (no code runs).
+            if let Some(r) = crate::bytecode::ctor_plan::run_plan_on(self, ctor, this, args) {
+                return r;
+            }
+            #[cfg(feature = "compiler")]
+            if is_class {
+                if let Some(r) =
+                    crate::bytecode::class_fields::run_class_ctor_on(self, ctor, this, args)
+                {
+                    return r;
+                }
+            }
+            // A base class initializes its fields before its body runs; a derived class does so
+            // inside its own `super()`. (A construct inside an initializer must not consume
+            // the pending new.target.)
+            if is_class && !derived {
+                let nt = std::mem::take(&mut self.pending_new_target);
+                self.init_instance_fields(ctor, this)?;
+                self.pending_new_target = nt;
+            }
+            // A `super(...)` call is legal only directly within a *derived* constructor body.
+            let saved_super = self.super_call_ok;
+            self.super_call_ok = is_class && derived;
+            let r = self.call_user(&func, env, this.clone(), args, true, &obj);
+            self.super_call_ok = saved_super;
+            return r;
+        }
         let call = obj.borrow().call.clone();
         match call {
+            Callable::User(_) => unreachable!("a user function"),
             // A bound-function parent constructs through its target with the bound arguments
             // prepended (BoundFunction [[Construct]]).
             Callable::Bound(bound) => {
                 let mut all = bound.args.clone();
                 all.extend_from_slice(args);
                 self.run_constructor_on(&Value::Obj(bound.target), this, &all)
-            }
-            Callable::User(user) => {
-                // A parent with a constructor template stamps it onto `this` (no code runs).
-                if let Some(r) = crate::bytecode::ctor_plan::run_plan_on(self, ctor, this, args) {
-                    return r;
-                }
-                #[cfg(feature = "compiler")]
-                if is_class {
-                    if let Some(r) =
-                        crate::bytecode::class_fields::run_class_ctor_on(self, ctor, this, args)
-                    {
-                        return r;
-                    }
-                }
-                // A base class initializes its fields before its body runs; a derived class does so
-                // inside its own `super()`. (A construct inside an initializer must not consume
-                // the pending new.target.)
-                if is_class && !derived {
-                    let nt = std::mem::take(&mut self.pending_new_target);
-                    self.init_instance_fields(ctor, this)?;
-                    self.pending_new_target = nt;
-                }
-                // A `super(...)` call is legal only directly within a *derived* constructor body.
-                let saved_super = self.super_call_ok;
-                self.super_call_ok = is_class && derived;
-                let r =
-                    self.call_user(&user.func, user.env.clone(), this.clone(), args, true, &obj);
-                self.super_call_ok = saved_super;
-                r
             }
             Callable::Native(_) | Callable::NativeData(_) => {
                 // Native parent (e.g. Error/Map): a super() call is a construct, so set the flag for

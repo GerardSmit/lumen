@@ -3407,7 +3407,7 @@ fn inline_calls<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>) -> Call
     if log_enabled() && proto.tier.calls.get() == c.proto.tier.calls.get() {
         log(format_args!("{}: {} words with its callees in place, {} before", proto.label(), proto.code.len(), c.proto.code.len()));
     }
-    let better = super::Closure::new(proto, c.upvals.clone());
+    let better = super::Closure::over(proto, c.upvals.clone());
     lang.set_better(&th.stack[f.func as usize].clone(), better);
     calls
 }

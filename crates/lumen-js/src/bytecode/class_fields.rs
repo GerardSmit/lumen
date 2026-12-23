@@ -49,6 +49,7 @@ fn class_ctor(
         || i.multi_realm()
         || (!i.proxies.is_empty() && i.proxies.contains_key(&key))
         || u.env.borrow().under_with()
+        || u.body.is_none()
     {
         return None;
     }
@@ -57,7 +58,7 @@ fn class_ctor(
         env: u.env.clone(),
         strict: f.is_strict,
         arrow: false,
-        body: u.body.clone()?,
+        body: super::shared::FnBody::Of(o.clone()),
     };
     Some((ic, derived))
 }

@@ -3724,8 +3724,7 @@ impl Interp {
                 props.insert(key,property);
             }
         }
-        let obj = Object::new_with_parts(Some(fn_proto), props, Exotic::None);
-        obj.borrow_mut().call = Callable::user(func.clone(), env);
+        let obj = Object::new_function(fn_proto, props, (true, false), func.clone(), env);
         if lazy {
             // Every inline cache and fast path misses a non-plain object, so the missing
             // `prototype` is only ever observed through a path that materializes it first.
@@ -7663,7 +7662,7 @@ impl Interp {
             self.new_target = saved_nt;
             return result;
         }
-        let call = obj.borrow().call.clone();
+        let user = obj.borrow().call.user_parts();
         // A plain call is never constructing (only `new` sets the flag). Clearing it here keeps a
         // wrapper constructor invoked as a function — `Number(x)` — from boxing. `new.target` is
         // likewise cleared so a native constructor called *as a function* during an outer `new`
@@ -7672,10 +7671,32 @@ impl Interp {
         let saved_nt = self.new_target.clone();
         self.constructing = false;
         // An arrow inherits the enclosing new.target lexically — don't clear it for one.
-        if !matches!(&call, Callable::User(user) if user.func.is_arrow) {
+        if !matches!(&user, Some((func, _)) if func.is_arrow) {
             self.new_target = Value::Undefined;
         }
-        let r = match call {
+        let r = if let Some((func, env)) = user {
+            // A class constructor cannot be [[Call]]ed. (Empty-map guard: this runs on every
+            // single call, and most programs define no classes.)
+            // (Not an early return: `constructing`/`new_target` are restored below.)
+            if !self.class_info.is_empty() && self.class_info.contains_key(&(Gc::as_ptr(&obj) as usize)) {
+                let msg = format!("Class constructor {} cannot be invoked without 'new'", func.name.as_deref().unwrap_or(""));
+                Err(self.throw("TypeError", &msg))
+            } else {
+                self.call_user(&func, env, this, args, false, &obj)
+            }
+        } else {
+            self.call_other(&obj, this, args)
+        };
+        self.constructing = saved_ctor;
+        self.new_target = saved_nt;
+        r
+    }
+
+    /// The call of an object that is no user function.
+    fn call_other(&mut self, obj: &Gc, this: Value, args: &[Value]) -> Result<Value, Abrupt> {
+        let call = obj.borrow().call.clone();
+        match call {
+            Callable::User(_) => unreachable!("a user function"),
             Callable::None
             | Callable::Promise(_)
             | Callable::SplitView(_)
@@ -7689,22 +7710,6 @@ impl Interp {
             Callable::Native(_) | Callable::NativeData(_) => self
                 .dispatch_native(&call, this, args)
                 .map_err(Abrupt::Throw),
-            Callable::User(user) => {
-                // A class constructor cannot be [[Call]]ed. (Empty-map guard: this runs on every
-                // single call, and most programs define no classes.)
-                // (Not an early return: `constructing`/`new_target` are restored below.)
-                if !self.class_info.is_empty()
-                    && self.class_info.contains_key(&(Gc::as_ptr(&obj) as usize))
-                {
-                    let msg = format!(
-                        "Class constructor {} cannot be invoked without 'new'",
-                        user.func.name.as_deref().unwrap_or("")
-                    );
-                    Err(self.throw("TypeError", &msg))
-                } else {
-                    self.call_user(&user.func, user.env.clone(), this, args, false, &obj)
-                }
-            }
             Callable::Bound(bound) => {
                 let mut all = bound.args.clone();
                 all.extend_from_slice(args);
@@ -7811,10 +7816,7 @@ impl Interp {
                 let val = args.get(1).cloned().unwrap_or(Value::Undefined);
                 self.set_member(&recv, &key, val).map(|_| Value::Undefined)
             }
-        };
-        self.constructing = saved_ctor;
-        self.new_target = saved_nt;
-        r
+        }
     }
 
     /// Read an auto-accessor's backing field off `this`, throwing if `this` lacks the slot.
@@ -8243,7 +8245,7 @@ impl Interp {
     fn call_ir(
         &mut self,
         func: &Rc<Function>,
-        body: Rc<lumen_vm::bytecode::Closure<crate::bytecode::JsLang>>,
+        body: crate::bytecode::shared::FnBody,
         closure: Env,
         this: Value,
         args: &[Value],
@@ -8428,7 +8430,8 @@ impl Interp {
         {
             let chunk = func.code.get_or_init(|| crate::ir::compile_function(self, func));
             let body = chunk.as_ref().and_then(|c| crate::bytecode::shared::closure(c)).map(|c| {
-                Rc::new(lumen_vm::bytecode::Closure::new(c.proto.clone(), Box::new([])))
+                let own = lumen_vm::bytecode::Closure::over(c.proto.clone(), Default::default());
+                crate::bytecode::shared::FnBody::Own(Box::new(own))
             });
             if let Some(body) = body {
                 return self.call_ir(func, body, closure, this, args, is_construct, fn_obj);
@@ -9403,8 +9406,13 @@ impl Interp {
                 return Ok(result);
             }
         }
+        let user = obj.borrow().call.user_parts();
+        if let Some((func, env)) = user {
+            return self.construct_user(&callee, &obj, &func, env, new_target, args);
+        }
         let call = obj.borrow().call.clone();
         match call {
+            Callable::User(_) => unreachable!("a user function"),
             Callable::Native(_) | Callable::NativeData(_) => {
                 // A native non-constructor (a method, global function, Math fn) has no own
                 // `prototype` property; only real built-in constructors do. Reject `new` on the rest.
@@ -9428,97 +9436,6 @@ impl Interp {
                 self.constructing = saved;
                 self.new_target = saved_nt;
                 r
-            }
-            Callable::User(user) => {
-                // A constructor template (no code runs), else a compiled class body as a frame.
-                if let Some(r) = crate::bytecode::ctor_plan::construct_with_plan(
-                    self,
-                    &callee,
-                    &new_target,
-                    args,
-                ) {
-                    return r;
-                }
-                #[cfg(feature = "compiler")]
-                if let Some(r) =
-                    crate::bytecode::class_fields::construct_class(self, &callee, &new_target, args)
-                {
-                    return r;
-                }
-                // Arrows, concise methods, getters/setters, generators and async functions have no
-                // [[Construct]].
-                if user.func.is_arrow
-                    || user.func.is_method
-                    || user.func.is_generator
-                    || user.func.is_async
-                {
-                    return Err(self.throw("TypeError", "this function is not a constructor"));
-                }
-                let ctor_key = Gc::as_ptr(&obj) as usize;
-                let derived = self
-                    .class_info
-                    .get(&ctor_key)
-                    .is_some_and(|info| info.derived);
-                // Derived constructors bind the object returned by super(). Their
-                // uninitialized receiver must not observe new.target.prototype before
-                // the base constructor has performed its own validation.
-                // OrdinaryCreateFromConstructor: a base instance's prototype comes from
-                // new.target; a non-object `prototype` falls back to new.target's realm's
-                // %Object.prototype% (GetFunctionRealm).
-                let proto = if derived {
-                    None
-                } else {
-                    match self.get_member(&new_target, "prototype")? {
-                        Value::Obj(p) => Some(p),
-                        _ => {
-                            let realm = match &new_target {
-                                Value::Obj(nt) => self.get_function_realm_global(nt)?,
-                                _ => None,
-                            };
-                            realm
-                                .and_then(|g| self.realms.get(&g).map(|rs| rs.object_proto.clone()))
-                                .or_else(|| Some(self.object_proto.clone()))
-                        }
-                    }
-                };
-                let learned_capacity = if derived {
-                    0
-                } else {
-                    self.learned_construct_capacity(&obj)
-                };
-                let this = Object::new_with_capacity(proto, learned_capacity);
-                let this_val = Value::Obj(this.clone());
-                self.pending_new_target = new_target.clone();
-                // Class constructors run field initializers (and, when derived, defer `this` setup
-                // to `super()`); plain function constructors just run their body.
-                let ret = if self.class_info.contains_key(&ctor_key) {
-                    self.run_constructor_on(&callee, &this_val, args)?
-                } else {
-                    self.call_user(
-                        &user.func,
-                        user.env.clone(),
-                        this_val.clone(),
-                        args,
-                        true,
-                        &obj,
-                    )?
-                };
-                // A forwarding constructor's own body may contain no direct field stores. Record
-                // the small final named-map size after a successful call so its next instance has
-                // spare capacity for the property-creation caches. The hint changes only
-                // allocation size; all writes still perform their normal live semantic guards.
-                let observed = if derived {
-                    ret.as_obj().unwrap_or(&this)
-                } else {
-                    &this
-                };
-                self.observe_construct_capacity(&obj, observed);
-                // A constructor explicitly returning an object overrides the instance;
-                // derived-constructor return/`this` validation already happened in call_user.
-                Ok(match ret {
-                    Value::Obj(_) => ret,
-                    _ => this_val,
-                })
             }
             Callable::Bound(bound) => {
                 let mut all = bound.args.clone();
@@ -9548,6 +9465,89 @@ impl Interp {
             | Callable::PropGet(_)
             | Callable::PropSet(_) => Err(self.throw("TypeError", "value is not a constructor")),
         }
+    }
+
+    /// `new` of the user function `obj`, which is `callee`.
+    fn construct_user(
+        &mut self,
+        callee: &Value,
+        obj: &Gc,
+        func: &Rc<Function>,
+        env: Env,
+        new_target: Value,
+        args: &[Value],
+    ) -> Result<Value, Abrupt> {
+        // A constructor template (no code runs), else a compiled class body as a frame.
+        if let Some(r) = crate::bytecode::ctor_plan::construct_with_plan(self, callee, &new_target, args) {
+            return r;
+        }
+        #[cfg(feature = "compiler")]
+        if let Some(r) = crate::bytecode::class_fields::construct_class(self, callee, &new_target, args) {
+            return r;
+        }
+        // Arrows, concise methods, getters/setters, generators and async functions have no
+        // [[Construct]].
+        if func.is_arrow || func.is_method || func.is_generator || func.is_async {
+            return Err(self.throw("TypeError", "this function is not a constructor"));
+        }
+        let ctor_key = Gc::as_ptr(obj) as usize;
+        let derived = self
+            .class_info
+            .get(&ctor_key)
+            .is_some_and(|info| info.derived);
+        // Derived constructors bind the object returned by super(). Their
+        // uninitialized receiver must not observe new.target.prototype before
+        // the base constructor has performed its own validation.
+        // OrdinaryCreateFromConstructor: a base instance's prototype comes from
+        // new.target; a non-object `prototype` falls back to new.target's realm's
+        // %Object.prototype% (GetFunctionRealm).
+        let proto = if derived {
+            None
+        } else {
+            match self.get_member(&new_target, "prototype")? {
+                Value::Obj(p) => Some(p),
+                _ => {
+                    let realm = match &new_target {
+                        Value::Obj(nt) => self.get_function_realm_global(nt)?,
+                        _ => None,
+                    };
+                    realm
+                        .and_then(|g| self.realms.get(&g).map(|rs| rs.object_proto.clone()))
+                        .or_else(|| Some(self.object_proto.clone()))
+                }
+            }
+        };
+        let learned_capacity = if derived {
+            0
+        } else {
+            self.learned_construct_capacity(obj)
+        };
+        let this = Object::new_with_capacity(proto, learned_capacity);
+        let this_val = Value::Obj(this.clone());
+        self.pending_new_target = new_target.clone();
+        // Class constructors run field initializers (and, when derived, defer `this` setup
+        // to `super()`); plain function constructors just run their body.
+        let ret = if self.class_info.contains_key(&ctor_key) {
+            self.run_constructor_on(callee, &this_val, args)?
+        } else {
+            self.call_user(func, env, this_val.clone(), args, true, obj)?
+        };
+        // A forwarding constructor's own body may contain no direct field stores. Record
+        // the small final named-map size after a successful call so its next instance has
+        // spare capacity for the property-creation caches. The hint changes only
+        // allocation size; all writes still perform their normal live semantic guards.
+        let observed = if derived {
+            ret.as_obj().unwrap_or(&this)
+        } else {
+            &this
+        };
+        self.observe_construct_capacity(obj, observed);
+        // A constructor explicitly returning an object overrides the instance;
+        // derived-constructor return/`this` validation already happened in call_user.
+        Ok(match ret {
+            Value::Obj(_) => ret,
+            _ => this_val,
+        })
     }
 
     // ----- program / statement execution ------------------------------------------------------

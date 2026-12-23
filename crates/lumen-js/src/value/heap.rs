@@ -7,7 +7,7 @@
 //! to it through `GcPayload for Object`) and where they start in a box.
 
 use super::props::DenseBuffers;
-use super::{GcBox, PackedValue};
+use super::{Callable, GcBox, Object, PackedValue, UserCallable, Value, GC_VALUE_OFFSET};
 
 /// Cells trailing a [`SlotClass::Inline2`] box. Each holds the value of a property. Properties that
 /// are not all plain need as many again (see `EntryVec`).
@@ -59,6 +59,16 @@ const DENSE_OFF: usize = round_up(
 /// Offset of the first element slot of an array box.
 #[cfg(feature = "jit")]
 pub(super) const ARRAY_ELEMENTS: usize = DENSE_OFF + std::mem::size_of::<DenseBuffers>();
+
+/// Offset of what a function is of in the box of its object.
+const FUNCTION_OFF: usize = round_up(std::mem::size_of::<GcBox>(), std::mem::align_of::<UserCallable>());
+/// Offset of the values that a function captured, if its box has them.
+const CAPTURED_OFF: usize = round_up(FUNCTION_OFF + std::mem::size_of::<UserCallable>(), std::mem::align_of::<Value>());
+/// The most values that a function captured and has in its box.
+#[cfg_attr(not(feature = "compiler"), allow(dead_code))]
+pub(super) const CAPTURED_MAX: usize = (SlotClass::Inline32.size() - CAPTURED_OFF) / std::mem::size_of::<Value>();
+/// From where the object of a function keeps the address of what it is of to that in its box.
+pub(super) const FUNCTION_AWAY: usize = FUNCTION_OFF - GC_VALUE_OFFSET - std::mem::offset_of!(Object, call) - Callable::HELD_AT;
 /// The bytes of the largest box.
 #[cfg(feature = "jit")]
 pub(super) const BOX_MAX: usize = SlotClass::Inline32.size();
@@ -79,7 +89,7 @@ const fn array_size(k: usize) -> usize {
 /// The box sizes; the discriminant is the slab's class index.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum SlotClass {
-    /// A bare [`GcBox`]: functions and every object built around an existing map.
+    /// A bare [`GcBox`]: every object built around an existing map.
     Plain = 0,
     /// A [`GcBox`] followed by [`INLINE_PROPS_NARROW`] cells: objects known to get
     /// one or two properties (a literal or constructor template that size).
@@ -191,6 +201,26 @@ impl SlotClass {
             SlotClass::Inline32
         }
     }
+    /// The class of a function that captured `n` values (at most [`CAPTURED_MAX`]): what it is of
+    /// and those lie where another object has its properties.
+    #[inline(always)]
+    pub(super) const fn function_for(n: usize) -> SlotClass {
+        use SlotClass::*;
+        const FITS: [SlotClass; CAPTURED_MAX + 1] = {
+            let by_size = [Inline2, Inline, Inline6, Inline8, Inline12, Inline16, Inline24, Inline32];
+            let (mut fits, mut n) = ([Inline32; CAPTURED_MAX + 1], 0);
+            while n <= CAPTURED_MAX {
+                let mut k = 0;
+                while by_size[k].size() < CAPTURED_OFF + n * std::mem::size_of::<Value>() {
+                    k += 1;
+                }
+                fits[n] = by_size[k];
+                n += 1;
+            }
+            fits
+        };
+        FITS[n]
+    }
     /// The array class for `n` initial elements: the smallest whose slots hold them, and room
     /// for a few pushes for an empty array. Longer arrays keep their elements on the heap.
     #[inline(always)]
@@ -219,7 +249,21 @@ pub(super) fn inline_dense(b: *mut GcBox) -> *mut DenseBuffers {
     unsafe { b.cast::<u8>().add(DENSE_OFF).cast::<DenseBuffers>() }
 }
 
+/// Where a function box has what its function is of.
+#[inline(always)]
+pub(super) fn function(b: *mut GcBox) -> *mut UserCallable {
+    unsafe { b.cast::<u8>().add(FUNCTION_OFF).cast::<UserCallable>() }
+}
+
+/// Where the values lie that a function captured which has them in its box, from what [`function`] gives.
+#[cfg(feature = "compiler")]
+#[inline(always)]
+pub(super) fn captured(of: *mut UserCallable) -> *mut Value {
+    unsafe { of.cast::<u8>().add(CAPTURED_OFF - FUNCTION_OFF).cast::<Value>() }
+}
+
 const _: () = assert!(CLASSES <= lumen_vm::heap::MAX_CLASSES);
+const _: () = assert!(std::mem::align_of::<UserCallable>() <= SLOT_ALIGN_ALL && std::mem::align_of::<Value>() <= SLOT_ALIGN_ALL);
 const _: () = assert!(lumen_vm::heap::SLOTS_OFF.is_multiple_of(SLOT_ALIGN_ALL));
 const _: () = assert!(SlotClass::Inline32 as usize + 1 == CLASSES);
 // Inline storage must stay within `EntryVec`'s reach check (see `props::entries`).

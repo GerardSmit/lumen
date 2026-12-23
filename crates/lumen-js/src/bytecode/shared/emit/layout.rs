@@ -2348,9 +2348,7 @@ fn user_callable(fb: &mut FunctionBuilder, gc: IrValue, miss: Option<Block>) -> 
         let user = cmp_imm(fb, IntCC::Eq, Type::I32, kind, i64::from(crate::value::CALLABLE_USER));
         guard(fb, user, miss);
     }
-    // `Callable` is `repr(u8)`: what a variant has comes behind its byte, as in a `repr(C)` struct.
-    let at = call + std::mem::align_of::<Box<crate::value::UserCallable>>();
-    fb.load_with(PTR_MEM, gc, at as i32, super::mem::obj())
+    fb.load_with(PTR_MEM, gc, (call + crate::value::Callable::HELD_AT) as i32, super::mem::obj())
 }
 
 /// `FunctionSpec::closure`: what `direct_closure` keeps in the function object at `gc`.

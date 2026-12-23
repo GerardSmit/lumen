@@ -22,7 +22,7 @@ use std::rc::Rc;
 use super::insn::{self, decode, Insn, Insns, D_MAX, D_MIN, E_MAX, E_MIN};
 use super::op::{Aux, Format, Op, CAPTURE_REG, CAPTURE_UPVAL, CMP_NEGATE, EXT_BASE, NIL_NULL};
 use super::debug::{Code, DebugInfo, LocalVar, UpvalName};
-use super::Lang;
+use super::{Captures, Lang};
 #[cfg(feature = "jit")]
 use super::jit::ProtoJit;
 use crate::exec::tier::TierCounters;
@@ -206,13 +206,19 @@ impl<L: Lang> Proto<L> {
 pub struct Closure<L: Lang> {
     pub proto: Rc<Proto<L>>,
     /// Native code made for the only closure there is of a prototype takes these for constants.
-    pub upvals: Box<[L::Value]>,
-    /// Made by [`Closure::new`], which counts it.
+    pub upvals: Captures<L::Value>,
+    /// Made by [`Closure::over`], which counts it.
     _counted: (),
 }
 
 impl<L: Lang> Closure<L> {
     pub fn new(proto: Rc<Proto<L>>, upvals: Box<[L::Value]>) -> Closure<L> {
+        Closure::over(proto, upvals.into())
+    }
+
+    /// The closure of `proto` that captured `upvals`.
+    #[inline]
+    pub fn over(proto: Rc<Proto<L>>, upvals: Captures<L::Value>) -> Closure<L> {
         let before = proto.closures.get();
         proto.closures.set(before.saturating_add(1));
         #[cfg(feature = "jit")]
@@ -221,6 +227,13 @@ impl<L: Lang> Closure<L> {
             crate::heap::changed_at(proto.closures.as_ptr() as usize);
         }
         Closure { proto, upvals, _counted: () }
+    }
+}
+
+impl<L: Lang> Clone for Closure<L> {
+    /// The same closure once more, not another one of its prototype: what it captured is the same.
+    fn clone(&self) -> Self {
+        Closure { proto: self.proto.clone(), upvals: self.upvals.clone(), _counted: () }
     }
 }
 

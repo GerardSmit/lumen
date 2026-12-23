@@ -109,19 +109,12 @@ fn visit_object_head<V: Visitor<Object>>(object: &Object, v: &mut V) {
                 }
             }
         }
-        // Function objects that share a body (a proxy of a function) share one reference per
-        // captured variable, so none of them may count it.
         #[cfg(feature = "compiler")]
         Callable::User(user) => {
             let Some(body) = &user.body else { return };
-            let owned = std::rc::Rc::strong_count(body) == 1;
             for captured in body.upvals.iter() {
                 if let Value::Obj(object) = captured {
-                    if owned {
-                        v.strong(object);
-                    } else {
-                        v.reach(object);
-                    }
+                    v.strong(object);
                 }
             }
         }

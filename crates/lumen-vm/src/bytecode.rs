@@ -38,6 +38,8 @@ pub mod op;
 #[cfg(feature = "portable-interpreter")]
 pub mod portable;
 #[cfg(feature = "hosted")]
+mod captures;
+#[cfg(feature = "hosted")]
 mod park;
 #[cfg(feature = "hosted")]
 mod proto;
@@ -57,6 +59,8 @@ pub use insn::{decode, Insns};
 pub use lang::{
     power, CallOther, Callee, ExtCtx, ExtFlow, ForPart, FrameEntry, IterStep, Lang, NativeCall, NativeRet, PassedArgs, PassedCall, Site, VmError,
 };
+#[cfg(feature = "hosted")]
+pub use captures::Captures;
 #[cfg(feature = "hosted")]
 pub use memory::{ArrayLayout, ElementOp, MemWidth, MemoryBase, MemoryOp};
 #[cfg(feature = "hosted")]

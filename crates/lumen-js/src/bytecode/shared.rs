@@ -17,7 +17,7 @@ mod translate;
 
 use std::rc::Rc;
 
-use lumen_vm::bytecode::{call1_on, call_closure, Closure, FrameEntry};
+use lumen_vm::bytecode::{call1_on, call_closure, Closure, FrameEntry, Proto};
 
 pub use lang::JsLang;
 pub(crate) use lang::JsThread;
@@ -327,18 +327,32 @@ fn derived_result(i: &mut Interp, v: Value) -> Result<Value, Abrupt> {
     }
 }
 
-/// The function object of closure `c`, which Lumen IR wrote, over the environment of the running
-/// frame: an ordinary function of the interpreter whose calls run `c`.
-pub(crate) fn function_object(i: &mut Interp, c: Closure<JsLang>, env: Env) -> Value {
+/// The function object of `code`, which Lumen IR wrote, with the values of `captured` and over `env`: an
+/// ordinary function of the interpreter whose calls run that.
+#[inline]
+pub(crate) fn function_object(
+    i: &mut Interp,
+    code: &Rc<Proto<JsLang>>,
+    captured: impl ExactSizeIterator<Item = Value>,
+    env: Env,
+) -> Value {
+    let Some(ir) = code.data.ir.as_ref() else { unreachable!("a closure of code that Lumen IR wrote") };
+    let func = &ir.func;
+    let usual = !func.is_generator && !func.is_async && !super::reflect::is_legacy(func) && !i.multi_realm();
+    if let Some(m) = ir.mould.get().filter(|_| usual) {
+        let (kind, direct) = ((m.plain, m.builds), m.direct && enters_directly(code));
+        let proto = i.function_proto.clone();
+        return Value::Obj(crate::value::Object::new_closure(proto, m.props.clone(), kind, func.clone(), env, code, captured, direct));
+    }
+    first_function(i, Closure::over(code.clone(), captured.collect()), env, usual)
+}
+
+/// [`function_object`] of closure `c` for a kind of function that no mould is for, or that has none yet.
+#[cold]
+#[inline(never)]
+fn first_function(i: &mut Interp, c: Closure<JsLang>, env: Env, usual: bool) -> Value {
     let Some(ir) = c.proto.data.ir.as_ref() else { unreachable!("a closure of code that Lumen IR wrote") };
     let func = ir.func.clone();
-    let usual = !func.is_generator && !func.is_async && !super::reflect::is_legacy(&func) && !i.multi_realm();
-    if let Some(m) = ir.mould.get().filter(|_| usual) {
-        let (props, plain, builds) = (m.props.clone(), m.plain, m.builds);
-        let direct = m.direct && enters_directly(&c.proto);
-        let call = crate::value::Callable::made(func, env, Rc::new(c), direct);
-        return Value::Obj(crate::value::Object::new_function(i.function_proto.clone(), props, call, plain, builds));
-    }
     let name = c.proto.name.clone();
     let v = if name.is_empty() {
         i.make_function(func, env)
@@ -359,7 +373,7 @@ pub(crate) fn function_object(i: &mut Interp, c: Closure<JsLang>, env: Env) -> V
             let _ = ir.mould.set(Mould { props, plain: b.ic_plain.get(), builds: b.is_constructor, direct });
         }
         if let crate::value::Callable::User(u) = &mut b.call {
-            u.body = Some(Rc::new(c));
+            u.body = Some(c);
             // Native code enters a function it made without a look at this.
             resolve_direct_slow(u);
         }
@@ -367,10 +381,32 @@ pub(crate) fn function_object(i: &mut Interp, c: Closure<JsLang>, env: Env) -> V
     v
 }
 
+/// What a call runs: the body of a function object that Lumen IR wrote, or a closure made for the call.
+pub(crate) enum FnBody {
+    Of(crate::value::Gc),
+    Own(Box<Closure<JsLang>>),
+}
+
+impl std::ops::Deref for FnBody {
+    type Target = Closure<JsLang>;
+    fn deref(&self) -> &Closure<JsLang> {
+        match self {
+            FnBody::Own(c) => c,
+            FnBody::Of(o) => {
+                // SAFETY: only an object without a body gets one, and it has it for as long as it is there.
+                match unsafe { o.try_borrow_unguarded() }.map(|o| &o.call) {
+                    Ok(crate::value::Callable::User(u)) => u.body.as_ref().expect("a function with a body"),
+                    _ => unreachable!("a function with a body"),
+                }
+            }
+        }
+    }
+}
+
 /// The body of a function object that Lumen IR wrote.
-pub(crate) fn body_of(o: &crate::value::Gc) -> Option<Rc<Closure<JsLang>>> {
+pub(crate) fn body_of(o: &crate::value::Gc) -> Option<FnBody> {
     match &o.try_borrow().ok()?.call {
-        crate::value::Callable::User(u) => u.body.clone(),
+        crate::value::Callable::User(u) => u.body.as_ref().map(|_| FnBody::Of(o.clone())),
         _ => None,
     }
 }
@@ -389,14 +425,14 @@ pub(crate) fn is_shell(o: &crate::value::Gc) -> bool {
 #[inline]
 pub(crate) fn ensure_written(i: &mut Interp, callee: &Value) -> Result<(), Abrupt> {
     let Value::Obj(o) = callee else { return Ok(()) };
-    let body = match o.try_borrow().as_deref().map(|o| &o.call) {
+    let code = match o.try_borrow().as_deref().map(|o| &o.call) {
         Ok(crate::value::Callable::User(u)) => match &u.body {
-            Some(body) if body.proto.data.unwritten() => body.clone(),
+            Some(body) if body.proto.data.unwritten() => body.proto.clone(),
             _ => return Ok(()),
         },
         _ => return Ok(()),
     };
-    crate::ir::write(i, &body.proto)
+    crate::ir::write(i, &code)
 }
 
 /// Run the main function of a script or module that Lumen IR wrote, in the environment `env` with
@@ -516,8 +552,8 @@ fn resolve_direct_slow(u: &crate::value::UserCallable) -> Option<*const Closure<
         if !enters_directly(&body.proto) || u.env.try_borrow().map_or(true, |e| e.under_with()) {
             return None;
         }
-        let c = Rc::as_ptr(body);
-        u.direct.set(c as *const u8);
+        let c = std::ptr::from_ref(body);
+        u.direct.set(c.cast());
         return Some(c);
     }
     let Some(Some(chunk)) = u.func.code.get() else {

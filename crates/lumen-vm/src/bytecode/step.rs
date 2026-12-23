@@ -723,21 +723,16 @@ pub(super) unsafe fn new_closure<L: Lang>(
     child: &Rc<Proto<L>>,
     caps: *const u32,
 ) -> L::Value {
-    let n = child.nupvals as usize;
-    let mut ups = Vec::with_capacity(n);
-    for j in 0..n {
+    let captured = (0..child.nupvals as usize).map(|j| {
         let cw = *caps.add(j);
         let i = super::insn::b_of(cw);
-        ups.push(if super::insn::a_of(cw) as u8 == CAPTURE_REG {
+        if super::insn::a_of(cw) as u8 == CAPTURE_REG {
             copy_val::<L>(&*regs.add(i))
         } else {
             copy_val::<L>(parent.upvals.get_unchecked(i))
-        });
-    }
-    lang.new_closure_in(
-        parent,
-        Closure::new(child.clone(), ups.into_boxed_slice()),
-    )
+        }
+    });
+    lang.new_closure_with(parent, child, captured)
 }
 
 /// `PushHandler`: a throw continues at `catch_pc` with the exception in slot `slot`.

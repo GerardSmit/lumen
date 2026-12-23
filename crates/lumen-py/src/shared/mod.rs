@@ -279,7 +279,7 @@ impl FnSlot {
         }
         let code = f.code.borrow().clone();
         let proto = CodeSlot::twin(&code)?.clone();
-        Some(self.twin.adopt(Closure::new(proto, plain.upvals.clone())))
+        Some(self.twin.adopt(Closure::over(proto, plain.upvals.clone())))
     }
 
     /// [`FnSlot::traced`] when calls run the closure in place.

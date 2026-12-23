@@ -583,12 +583,12 @@ pub(crate) fn construct_body(i: &mut Interp, ctor: &Value, inst: Gc, new_target:
     let callee = match ctor {
         Value::Obj(o) => match &o.borrow().call {
             crate::value::Callable::User(u) => match (u.func.code.get(), &u.body) {
-                (Some(Some(chunk)), Some(body)) => Some(InlineCallee {
+                (Some(Some(chunk)), Some(_)) => Some(InlineCallee {
                     chunk: chunk.clone(),
                     env: u.env.clone(),
                     strict: u.func.is_strict,
                     arrow: false,
-                    body: body.clone(),
+                    body: shared::FnBody::Of(o.clone()),
                 }),
                 _ => None,
             },
@@ -664,7 +664,7 @@ pub(crate) struct InlineCallee {
     strict: bool,
     arrow: bool,
     /// The function that runs.
-    body: Rc<lumen_vm::bytecode::Closure<shared::JsLang>>,
+    body: shared::FnBody,
 }
 
 /// A callee that [`call_compiled`] can run.
@@ -682,8 +682,7 @@ pub(crate) fn compiled_callee(i: &Interp, callee: &Value) -> Option<InlineCallee
     let Some(Some(chunk)) = f.code.get() else {
         return None;
     };
-    let body = u.body.as_ref()?;
-    if reflect::records(f) {
+    if u.body.is_none() || reflect::records(f) {
         return None;
     }
     if f.is_generator
@@ -708,7 +707,7 @@ pub(crate) fn compiled_callee(i: &Interp, callee: &Value) -> Option<InlineCallee
         env: u.env.clone(),
         strict: f.is_strict,
         arrow: f.is_arrow,
-        body: body.clone(),
+        body: shared::FnBody::Of(o.clone()),
     })
 }
 

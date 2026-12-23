@@ -11,6 +11,7 @@
 //! does not promise to. So a backward jump looks whether the stack grew, and builds that are not
 //! optimized return to [`run`] after each op instead.
 
+#[cfg(feature = "jit")]
 use std::cell::Cell;
 
 use super::super::insn::{a_of, b_of, c_of, d_of, e_of, op_of, Insn};

@@ -342,7 +342,7 @@ pub(crate) fn run_module(i: &mut Interp, body: &[Stmt], env: &crate::interpreter
 /// [`run_module`] runs one that awaits nothing.
 pub(crate) fn suspend_module(i: &mut Interp, body: &[Stmt], env: &crate::interpreter::Env) -> Option<Result<IrCoro, Abrupt>> {
     let proto = prepare(i, body, true)?;
-    let closure = Rc::new(adopt(i, proto));
+    let closure = crate::bytecode::shared::FnBody::Own(Box::new(adopt(i, proto)));
     Some(IrCoro::new(i, closure, env.clone(), Value::Undefined, &[], Kind { strict: true, async_generator: false }))
 }
 

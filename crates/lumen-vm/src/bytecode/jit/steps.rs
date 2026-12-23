@@ -7,7 +7,7 @@ use super::words::{value, word};
 use super::{analyze, frozen, ExtJit, ExtLeaf, Frame};
 use crate::bytecode::insn::Insn;
 use crate::bytecode::op::Op;
-use crate::bytecode::{Closure, Lang, Proto};
+use crate::bytecode::{Lang, Proto};
 
 /// An instruction that runs by itself.
 #[derive(Debug)]
@@ -158,9 +158,8 @@ pub(super) unsafe extern "C" fn h_make_fn<L: Lang>(lang: *mut L, site: *const Fn
     let (lang, site) = (&mut *lang, &*site);
     let q = &*site.of.cast::<Proto<L>>();
     let maker = value::<L>(*given);
-    let captured = (1..=site.captures).map(|k| value::<L>(*given.add(k))).collect();
-    let made = lang.new_closure_by(&maker, Closure::new(q.protos[site.child].clone(), captured));
-    word::<L>(made)
+    let captured = (0..site.captures).map(|k| value::<L>(*given.add(1 + k)));
+    word::<L>(lang.new_closure_by(&maker, &q.protos[site.child], captured))
 }
 
 pub(super) type HMakeFn<L> = unsafe extern "C" fn(*mut L, *const FnSite, *const u64) -> u64;

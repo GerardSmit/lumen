@@ -140,14 +140,14 @@ impl<L: Lang> Making<'_, L> {
             Source::Fn(k) => {
                 if self.fns[k].is_none() {
                     let f = &self.of.fns[k];
-                    let upvals = f.upvals.iter().map(|&u| self.value(lang, u)).collect();
+                    let captured = f.upvals.iter().map(|&u| self.value(lang, u)).collect::<Vec<_>>();
                     let maker = match f.maker {
                         Some(maker) => self.value(lang, maker),
                         None => self.own.clone(),
                     };
                     // SAFETY: the code keeps the prototype.
                     let q = unsafe { &*f.q.cast::<Proto<L>>() };
-                    self.fns[k] = Some(lang.new_closure_by(&maker, Closure::new(q.protos[f.child].clone(), upvals)));
+                    self.fns[k] = Some(lang.new_closure_by(&maker, &q.protos[f.child], captured.into_iter()));
                 }
                 self.fns[k].clone().unwrap_or_default()
             }

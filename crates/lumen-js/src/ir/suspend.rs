@@ -1,17 +1,15 @@
 //! Generators and asynchronous functions whose bodies Lumen IR wrote. The body runs on a thread of
 //! the shared loop of its own, which parks at each `yield` and `await` and continues where it
 //! stopped when the generator or the promise resumes it.
-use std::rc::Rc;
-
-use lumen_vm::bytecode::{Closure, Insn, Op as B, Proto};
+use lumen_vm::bytecode::{Insn, Op as B, Proto};
 use lumen_vm::exec::{Body, Delivery};
 
 use super::runtime::code;
-use crate::bytecode::shared::{enter_root, leave_root, take_abrupt, JsLang, JsThread};
+use crate::bytecode::shared::{enter_root, leave_root, take_abrupt, FnBody, JsLang, JsThread};
 use crate::coroutine::{Resume, Suspend};
 use crate::interpreter::stack_trace::ResumeFrame;
 use crate::interpreter::{Abrupt, Env, Interp};
-use crate::value::{Callable, Object, PackedValue, Value};
+use crate::value::{Callable, Object, Value};
 
 /// The driver side of a suspended body, as [`crate::coroutine::Coroutine`] holds it.
 pub struct IrCoro {
@@ -37,7 +35,7 @@ impl From<&crate::ast::Function> for Kind {
 struct IrBody {
     th: JsThread,
     /// The function the thread runs. The thread's frame points at it.
-    closure: Rc<Closure<JsLang>>,
+    closure: FnBody,
     env: Env,
     strict: bool,
     /// An async generator: the value a `return()` sends it at a `yield` is awaited first.
@@ -60,7 +58,7 @@ impl IrCoro {
     /// A body over `closure` with its arguments in place, parked before its first instruction.
     pub(crate) fn new(
         i: &mut Interp,
-        closure: Rc<Closure<JsLang>>,
+        closure: FnBody,
         env: Env,
         this: Value,
         args: &[Value],
@@ -73,7 +71,7 @@ impl IrCoro {
         let mut th = JsThread::default();
         th.set_yieldable(true);
         // SAFETY: the body keeps `closure` for as long as the thread has frames.
-        let r = unsafe { th.prepare_closure(JsLang::of(i), Rc::as_ptr(&closure), slots.into_iter()) };
+        let r = unsafe { th.prepare_closure(JsLang::of(i), &raw const *closure, slots.into_iter()) };
         if let Err(v) = r {
             return Err(thrown(i, v));
         }
@@ -208,9 +206,7 @@ pub(crate) fn returning(th: &mut JsThread, proto: &Proto<JsLang>, value: Value) 
             .collect();
         th.reset_top_handlers(0, &kept);
     }
-    let marker = Object::new_bare(None);
-    marker.borrow_mut().call = Callable::Cell(PackedValue::pack(value));
-    Value::Obj(marker)
+    Value::Obj(Object::new_cell(value))
 }
 
 /// The value that [`returning`] carries, when `v` is its marker.

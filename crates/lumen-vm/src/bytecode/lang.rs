@@ -12,6 +12,7 @@
 //! ([`Thread::set_slot`] at or above `base`); nothing may write below them.
 
 use std::cell::Cell;
+use std::rc::Rc;
 
 #[cfg(feature = "jit")]
 use super::jit::{ElemClass, ElemSpec, EntryReg, EqSpec, ExtJit, FrameLeaves, IcFieldSpec, JitMode, JitSpec, SlotSpec, TableSpec, CALL_WORDS};
@@ -620,15 +621,32 @@ pub trait Lang: Sized + 'static {
         let _ = parent;
         self.new_closure(c)
     }
-    /// [`Lang::new_closure_in`] for the function `maker`, whether or not that runs now.
-    fn new_closure_by(&mut self, maker: &Self::Value, c: Closure<Self>) -> Self::Value {
+    /// [`Lang::new_closure_in`] of a closure of `proto` that captures the values of `captured`, for a
+    /// language that has its functions and what they captured in one allocation. `captured` only copies
+    /// values.
+    #[inline(always)]
+    fn new_closure_with(
+        &mut self,
+        parent: &Closure<Self>,
+        proto: &Rc<Proto<Self>>,
+        captured: impl ExactSizeIterator<Item = Self::Value>,
+    ) -> Self::Value {
+        self.new_closure_in(parent, Closure::over(proto.clone(), captured.collect()))
+    }
+    /// [`Lang::new_closure_with`] for the function `maker`, whether or not that runs now.
+    fn new_closure_by(
+        &mut self,
+        maker: &Self::Value,
+        proto: &Rc<Proto<Self>>,
+        captured: impl ExactSizeIterator<Item = Self::Value>,
+    ) -> Self::Value {
         match Self::callee(maker) {
             Callee::Closure(parent) => {
                 let parent: *const Closure<Self> = parent;
                 // SAFETY: `maker` keeps it.
-                self.new_closure_in(unsafe { &*parent }, c)
+                self.new_closure_with(unsafe { &*parent }, proto, captured)
             }
-            _ => self.new_closure(c),
+            _ => self.new_closure(Closure::over(proto.clone(), captured.collect())),
         }
     }
 
