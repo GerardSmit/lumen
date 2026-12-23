@@ -828,6 +828,38 @@ fn trivial_parameters_are_removed() {
     assert_eq!(run(&f, &mut e, &[5, 0]).unwrap(), vec![10]);
 }
 
+/// What comes after blocks that go round without a way in finds no value for a variable, in finite time.
+#[test]
+fn a_variable_behind_a_loop_that_nothing_enters() {
+    for blocks in [1, 2, 31, 32, 33, 100] {
+        let mut f = Function::new("r", Signature::new(vec![Type::I64], vec![Type::I64]));
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let (x, given) = (b.declare_var(Type::I64), b.block_params(entry)[0]);
+        b.def_var(x, given);
+        let more = b.iconst(Type::I32, 1);
+        let read = b.use_var(x);
+        b.ret(&[read]);
+        let ring: Vec<_> = (0..blocks).map(|_| b.create_block()).collect();
+        let behind = b.create_block();
+        for (k, &at) in ring.iter().enumerate() {
+            b.switch_to_block(at);
+            match ring.get(k + 1) {
+                Some(&next) => b.jump(next, &[]),
+                None => b.brif(more, ring[0], &[], behind, &[]),
+            };
+        }
+        b.seal_all_blocks();
+        b.switch_to_block(behind);
+        let none = b.use_var(x);
+        b.ret(&[none]);
+        b.finish();
+        opt::optimize(&mut f);
+        verify::verify(&f).unwrap();
+        assert_eq!(run(&f, &mut env(), &[5]).unwrap(), vec![5]);
+    }
+}
+
 #[test]
 fn constant_branches_fold_away() {
     let mut f = Function::new("c", Signature::new(vec![], vec![Type::I32]));

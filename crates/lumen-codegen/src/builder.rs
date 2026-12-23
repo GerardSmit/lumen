@@ -534,13 +534,20 @@ impl<'a> FunctionBuilder<'a> {
     }
 
     fn read(&mut self, block: Block, var: Variable) -> Value {
+        self.read_on(block, var, 0)
+    }
+
+    /// [`FunctionBuilder::read`] at a block from which that of the read is `way` blocks away.
+    fn read_on(&mut self, block: Block, var: Variable, way: usize) -> Value {
         let (mut at, mut passed) = (block, 0u32);
         let val = loop {
             if let Some(v) = self.noted(at, var) {
                 break v;
             }
             if passed != 0 && passed % NOTE_EVERY == 0 {
-                let v = self.read(at, var);
+                let way = way + passed as usize;
+                // More than there are: they go round in a loop that nothing enters.
+                let v = if way > self.work.blocks.len() { self.zero_at_entry(self.var_type(var)) } else { self.read_on(at, var, way) };
                 self.note(at, var, v);
                 break v;
             }
