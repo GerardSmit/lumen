@@ -21,7 +21,7 @@ pub(crate) mod collection_data;
 pub(crate) mod collections;
 use collections::brand::{coll_ptr, coll_ptr_kind};
 pub(crate) mod dataview;
-mod date;
+pub(crate) mod date;
 #[cfg(feature = "embed")]
 pub(crate) use date::time_clip;
 mod disposable;
@@ -3202,9 +3202,7 @@ fn install_object(it: &mut Interp) {
         };
         Ok(Value::str(format!("[object {tag}]")))
     });
-    it.def_method(&op, "valueOf", 0, |i, this, _args| {
-        to_object_arg(i, this, "Object.prototype.valueOf").map(Value::Obj)
-    });
+    it.def_method(&op, "valueOf", 0, object_value_of);
     // Object.prototype.toLocaleString(): the default just invokes `this.toString()`.
     it.def_method(&op, "toLocaleString", 0, |i, this, _args| {
         let to_string = ab(i.get_member(&this, "toString"))?;
@@ -7071,6 +7069,21 @@ pub(crate) fn character_at(text: &crate::lstr::LStr, at: usize) -> Option<(Value
         len += second.len_utf8();
     }
     Some((Value::str(&rest[..len]), at + len))
+}
+
+fn object_value_of(i: &mut Interp, this: Value, _: &[Value]) -> Result<Value, Value> {
+    to_object_arg(i, this, "Object.prototype.valueOf").map(Value::Obj)
+}
+
+/// What the conversion method `f` of the language gives for the object `o`, when it takes no call to tell:
+/// no primitive value is `None`.
+pub(crate) fn converts(f: &Gc, o: &Gc) -> Option<Option<Value>> {
+    let f = native_of(f)?;
+    if is_native(f, object_value_of) {
+        return Some(None);
+    }
+    is_native(f, date::nf_date_get_time).then_some(())?;
+    Some(Some(Value::Num(o.borrow().date_value()?)))
 }
 
 fn native_of(f: &Gc) -> Option<NativeFn> {
