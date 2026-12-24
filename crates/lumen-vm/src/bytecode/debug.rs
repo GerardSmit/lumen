@@ -327,8 +327,12 @@ pub fn line_breakpoint<L: Lang>(p: &Rc<Proto<L>>, line: u32, on: bool) -> Vec<(R
     out
 }
 
-/// `f` on `p` and every prototype nested in it, parents first.
+/// `f` on `p` and every prototype nested in it, parents first. A [shell](Proto::shell) has no code to
+/// stop in yet: its language tells of the function ([`loaded`]) when it is written.
 pub fn walk<L: Lang>(p: &Rc<Proto<L>>, f: &mut impl FnMut(&Rc<Proto<L>>)) {
+    if p.shell {
+        return;
+    }
     f(p);
     for c in p.protos.iter() {
         walk(c, f);

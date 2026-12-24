@@ -77,8 +77,9 @@ impl Session {
         }
     }
 
-    pub fn next(&mut self) -> Json {
-        self.msgs.recv_timeout(Duration::from_secs(20)).expect("no message from the server")
+    fn next(&mut self, wanted: &str) -> Json {
+        let got = self.msgs.recv_timeout(Duration::from_secs(20));
+        got.unwrap_or_else(|e| panic!("no {wanted} from the server: {e}; before it: {:?}", self.events))
     }
 
     pub fn send(&mut self, command: &str, args: Json) -> i64 {
@@ -93,7 +94,7 @@ impl Session {
     pub fn request(&mut self, command: &str, args: Json) -> Json {
         let seq = self.send(command, args);
         loop {
-            let m = self.next();
+            let m = self.next(command);
             if m["type"] == "response" && m["request_seq"] == seq {
                 assert_eq!(m["success"], true, "{command} failed: {m}");
                 return m["body"].clone();
@@ -107,7 +108,7 @@ impl Session {
             return self.events.remove(i)["body"].clone();
         }
         loop {
-            let m = self.next();
+            let m = self.next(name);
             if m["type"] == "event" && m["event"] == name {
                 return m["body"].clone();
             }

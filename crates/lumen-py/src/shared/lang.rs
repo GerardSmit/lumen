@@ -796,7 +796,7 @@ impl Lang for Interp {
 
     /// A frame moved onto its debugging twin holds the twin closure in an opaque object.
     fn new_closure_in(&mut self, _parent: &Closure<Self>, c: Closure<Self>) -> Value {
-        if c.proto.data.ir {
+        if c.proto.data.ir && !c.proto.data.twin {
             return self.new_closure(c);
         }
         crate::builtins::native::new_opaque(&self.types.object.clone(), c)
