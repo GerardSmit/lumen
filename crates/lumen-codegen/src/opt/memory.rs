@@ -5,7 +5,13 @@ use crate::ir::*;
 /// Peel a bounded chain of constant pointer adjustments. An I32 address
 /// is zero-extended *before* applying the memory displacement in the IR
 /// interpreter. Folding through a wrapping I32 add would change that order.
+/// Where words have upper bits that no address has ([`Function::top`]), the offset is
+/// that of the lower ones: it tells addresses apart, but does not make one ([`place`] does).
 pub(crate) fn base_offset(f: &Function, addr: Value) -> (Value, i64) {
+    peeled(f, addr, f.top)
+}
+
+fn peeled(f: &Function, addr: Value, top: Option<(u8, u64)>) -> (Value, i64) {
     let mut v = f.resolve(addr);
     let mut off = 0i64;
     if f.value_type(v) == Type::I64 {
@@ -30,17 +36,16 @@ pub(crate) fn base_offset(f: &Function, addr: Value) -> (Value, i64) {
                     let Some(k) = const_of(f, b) else { break };
                     (a, (k as i64).wrapping_neg())
                 }
-                // The lower bits of a word come from such a sum as well where the ones above are known
-                // ([`Function::top`]): what is there is in both, whichever way either was found.
-                BinaryOp::Band => {
-                    let low = |by: u8| const_of(f, b) == Some((1 << by) - 1);
-                    let Some((by, top)) = f.top.filter(|&(by, _)| low(by)) else { break };
-                    (a, ((top << by) as i64).wrapping_neg())
-                }
+                BinaryOp::Band if top.is_some_and(|(by, _)| const_of(f, b) == Some((1 << by) - 1)) => (a, 0),
                 _ => break,
             };
             off = off.wrapping_add(delta);
             v = f.resolve(base);
+        }
+        // Whether the bits above were taken off a word, by a mask or a sum, or `v` never had them.
+        if let Some((by, _)) = top {
+            let above = 64 - u32::from(by);
+            off = off << above >> above;
         }
     }
     (v, off)
@@ -66,6 +71,12 @@ pub(crate) fn cell_address(
 pub(crate) fn address(f: &Function, addr: Value, offset: i32, cell: i64) -> (Value, i64) {
     let addr = f.resolve(addr);
     cell_address(addr, offset as i64, base_offset(f, addr), cell)
+}
+
+/// [`address`] whose base and offset an access may be made with.
+pub(crate) fn place(f: &Function, addr: Value, offset: i32, cell: i64) -> (Value, i64) {
+    let addr = f.resolve(addr);
+    cell_address(addr, offset as i64, peeled(f, addr, None), cell)
 }
 
 /// Same-base byte ranges, including a tagged store's entire cells. Compare

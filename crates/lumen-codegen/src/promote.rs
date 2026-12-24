@@ -17,7 +17,7 @@
 use crate::cfg::{Cfg, Loop};
 use crate::ir::*;
 use crate::licm::existing_preheader;
-use crate::opt::memory::address;
+use crate::opt::memory::place;
 use crate::told;
 
 /// Stores added at a loop's exits, at most.
@@ -166,7 +166,7 @@ fn plan(func: &Function, cfg: &Cfg, lp: &Loop) -> Vec<Word> {
                 taken = taken.union(AliasSet::of(class));
             }
             taken = taken.union(AliasSet::parts(class)).union(AliasSet::around(class));
-            let (base, at) = address(func, addr, offset, func.cell(class));
+            let (base, at) = place(func, addr, offset, func.cell(class));
             if store && flags.is_fresh() && defined[base.index()] {
                 continue;
             }
@@ -419,7 +419,7 @@ fn apply(func: &mut Function, cfg: &Cfg, lp: &Loop, words: &[Word]) {
         for &i in inner.blocks.iter().flat_map(|b| &func.blocks[b.index()].insts) {
             if let InstData::Store { addr, offset, .. } = *func.inst(i) {
                 let class = func.mem_flags(i).class;
-                let (base, at) = address(func, addr, offset, func.cell(class));
+                let (base, at) = place(func, addr, offset, func.cell(class));
                 for (k, w) in words.iter().enumerate() {
                     own[k] |= w.class == class && w.base == base && w.at == at.div_euclid(8) * 8;
                 }
@@ -464,7 +464,7 @@ fn apply(func: &mut Function, cfg: &Cfg, lp: &Loop, words: &[Word]) {
             };
             let class = out.func.mem_flags(i).class;
             let hit = words.iter().any(|w| w.class == class).then(|| {
-                let (base, at) = address(out.func, addr, offset, out.func.cell(class));
+                let (base, at) = place(out.func, addr, offset, out.func.cell(class));
                 words
                     .iter()
                     .position(|w| w.class == class && w.base == base && w.at == at.div_euclid(8) * 8)
