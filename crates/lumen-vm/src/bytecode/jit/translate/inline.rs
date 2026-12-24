@@ -1718,7 +1718,9 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         };
         let owns = |s: &State| result(s).and_then(|v| s.now(v)?.word()).is_some_and(|w| s.owed.iter().any(|o| o.0 == w));
         let some = edges.iter().any(|(_, s)| owns(s));
-        for ((_, s), (gone, lost)) in edges.iter_mut().zip(&mut all) {
+        for ((b, s), (gone, lost)) in edges.iter_mut().zip(&mut all) {
+            // Another way may know that a word is of a number which is of an object on this one.
+            self.fb.switch_to_block(*b);
             let more: Vec<Iv> = result(s).into_iter().collect();
             let Some(later) = self.read_later(body, s, live, on, &more) else { continue };
             if later.iter().any(|v| matches!(v, Iv::Mem(p, _) if *p != self.upvals) || matches!(v, Iv::List(_))) {
