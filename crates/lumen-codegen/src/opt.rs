@@ -14,11 +14,13 @@ use std::rc::Rc;
 
 mod alike;
 mod apart;
+mod carry;
 mod choices;
 mod flow;
 mod gather;
 pub(crate) mod induction;
 pub(crate) mod integers;
+mod halves;
 mod lockstep;
 mod offsets;
 mod place;
@@ -247,6 +249,7 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
                         if pass!("reload", reload::reload(func, &mut cfg)) {
                             pass!("forward", forward_loads(func, &mut cfg, level));
                         }
+                        pass!("carry", carry::carry(func, &mut cfg));
                         pass!("params", simplify_params(func));
                         pass!("licm", crate::licm::licm_cached(func, &mut cfg));
                         // Reads that nothing uses any more keep memory out of values.
@@ -419,6 +422,9 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
         let graph = cfg.get_or_insert_with(|| Cfg::new(func));
         pass!("flow", flow::simplify(func, graph, level));
         cfg = None;
+    }
+    if speed {
+        pass!("halves", halves::low_sums(func));
     }
     pass!("dce", dce(func));
     if speed && pass!("gather", gather::gather(func, &mut cfg)) {
@@ -1493,14 +1499,7 @@ fn forward_loads(func: &mut Function, cfg_slot: &mut Option<Cfg>, level: OptLeve
                             unchanged = true;
                             return true;
                         }
-                        e.readonly
-                            || flags.is_fresh() && e.addr != addr
-                            || (class.is_known()
-                                && e.class.is_known()
-                                && !class.may_alias(e.class))
-                            || e.addr == addr && memory::disjoint(
-                                func.value_type(addr), offset, kind.bytes(), cell, e.offset, e.kind.bytes(),
-                            )
+                        e.readonly || memory::spares(func, &flags, (addr, offset, kind), (e.addr, e.offset, e.kind, e.class))
                     };
                     if !known.iter().all(&mut stays) {
                         Rc::make_mut(&mut known).retain(stays);
@@ -1693,6 +1692,11 @@ fn unpacked(func: &Function, w: Value, mask: Value) -> Option<Value> {
     (lower || mask & 1 != 0 && set & mask == 0 && is_truth(func, narrow(func, x), 4)).then_some(x)
 }
 
+/// The bits of 1 as a float of type `ty`.
+fn float_one(ty: Type) -> u64 {
+    if ty == Type::F64 { 1f64.to_bits() } else { 1f32.to_bits().into() }
+}
+
 /// An identity that makes `inst` equal to one of its operands.
 fn identity(func: &Function, data: &InstData) -> Option<Value> {
     use BinaryOp::*;
@@ -1729,6 +1733,10 @@ fn identity(func: &Function, data: &InstData) -> Option<Value> {
                 Imul if cb == Some(1) => Some(*a),
                 Imul if ca == Some(1) => Some(*b),
                 Sdiv | Udiv if cb == Some(1) => Some(*a),
+                // All but the bits of a NaN are the operand's.
+                Fmul | Fdiv if func.any_nan && cb == Some(float_one(ty)) => Some(*a),
+                Fmul if func.any_nan && ca == Some(float_one(ty)) => Some(*b),
+                Fsub if func.any_nan && cb == Some(0) => Some(*a),
                 Band if cb == Some(ones) => Some(*a),
                 Band if ca == Some(ones) => Some(*b),
                 Band if (ca.is_some() || cb.is_some()) && unpacked(func, *a, *b).or_else(|| unpacked(func, *b, *a)).is_some() =>

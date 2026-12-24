@@ -67,11 +67,30 @@ pub(super) struct Lent {
     of: Vec<Iv>,
     /// The words of the functions that make some of `Stretching::fns`.
     makers: Vec<(usize, V)>,
+    /// Those that are read nowhere but in one place of what is made: that may take over their reference.
+    last: Vec<V>,
 }
 
 impl Lent {
     fn word(&self, v: Iv) -> Option<V> {
         self.words.iter().find(|(of, _)| of.same(v)).map(|w| w.1)
+    }
+
+    /// Find [`Lent::last`] where nothing but the values `all` is read from now on in state `s`. The code
+    /// has a reference to each of `owed`.
+    pub(super) fn find_last<L: Lang>(&mut self, tr: &Tr<'_, '_, L>, s: &State, all: &[Iv], owed: &[(V, PackFns)]) {
+        let (mut todo, mut unmade, mut read) = (all.to_vec(), Vec::<Iv>::new(), Vec::new());
+        while let Some(v) = todo.pop() {
+            let Some(v) = s.now(v) else { return };
+            if !v.unmade() {
+                read.extend(self.word(v).or(v.word()));
+            } else if !unmade.iter().any(|x| x.same(v)) {
+                unmade.push(v);
+                let Some(parts) = tr.parts(s, v) else { return };
+                todo.extend(parts);
+            }
+        }
+        self.last = owed.iter().map(|o| o.0).filter(|w| read.iter().filter(|r| *r == w).count() == 1).collect();
     }
 }
 
@@ -1127,11 +1146,20 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     self.record_word(s, r, words, lent, true)?.0
                 }
                 // One that is no longer unmade is the object of an earlier field.
-                now => lent.word(now).or(now.word())?,
+                now => {
+                    let w = lent.word(now).or(now.word())?;
+                    if of.always() && lent.last.contains(&w) && s.give(w) {
+                        moved |= 1 << k;
+                    }
+                    w
+                }
             });
         }
         let &tag = words.layout.by_tag.get(of.tag() as usize)?;
         let place = |tr: &mut Self, view, miss| {
+            if of.always() {
+                return if moved == 1 { of.extend(&mut tr.fb, &given, miss) } else { None };
+            }
             for (k, &w) in given.iter().enumerate() {
                 tr.guard_write(Iv::Word(w, words), &of.takes(view, k), miss)?;
             }
@@ -1160,7 +1188,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let w = self.fb.binary(BinaryOp::Bor, handle, tag);
         self.fb.learn(w, self.stretch.records[r].tag().into());
         s.made.push((Iv::Rec(r), Some(Iv::Word(w, words))));
-        Some((w, declines))
+        Some((w, declines && !of.always()))
     }
 
     /// Whether the word `w` holds a counted handle, and its bits for the handle; to `miss` for a value

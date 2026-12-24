@@ -11,7 +11,8 @@
 //! before the loop.
 use super::made::{Lent, On};
 use super::*;
-use crate::bytecode::jit::translate::INNER_BUDGET;
+use crate::bytecode::jit::translate::{INNER_BUDGET, WORDS_BUDGET};
+use crate::bytecode::jit::words::{h_call_goes_on, HCallGoesOn};
 
 /// Evaluations of a loop at most.
 const TRIES: usize = 10;
@@ -100,9 +101,30 @@ const MANY: f32 = 16.0;
 
 /// Whether a call of `q` most likely takes so long, in its loops and those of what it calls, that it gains
 /// nothing from being part of the code around it, which would only take longer to compile, once for each
-/// such call. A function that calls what it is given does gain.
+/// such call. A function that calls what it is given does gain, and one that [computes with](computes_with) it
+/// may.
 pub(super) fn runs_long<L: Lang>(q: &Frozen<L>) -> bool {
     work(q, 3).is_some_and(|words| words >= LONG)
+}
+
+/// Whether a loop of `q` computes with what a call gives it in register `r`. Where that is a constant, what the
+/// loop does is known better in place, however long it runs.
+pub(super) fn computes_with<L: Lang>(q: &Frozen<L>, r: usize) -> bool {
+    let Some(loops) = loops_of(q).filter(|all| !all.is_empty()) else { return false };
+    let mut seen = vec![false; q.code.len()];
+    let mut work = vec![0];
+    while let Some(at) = work.pop() {
+        let Some(i) = q.insn(at).filter(|_| !std::mem::replace(&mut seen[at], true)) else { continue };
+        let arith = i.op().is_some_and(|op| ArithOp::of(op).is_some());
+        if arith && loops.iter().any(|&(h, end)| (h..end).contains(&at)) && analyze::uses(q, &i, q.max_stack as usize).contains(r) {
+            return true;
+        }
+        let kept = super::super::facts::written::<L>(&i).is_some_and(|all| !all.iter().any(|&(first, n)| (first..first.saturating_add(n)).contains(&r)));
+        if kept {
+            work.extend(analyze::flow(q, at, &i).0.into_iter().filter(|&t| t < seen.len()));
+        }
+    }
+    false
 }
 
 /// About how many code words a call of `q` runs, with those of what it calls, `deep` calls deep; `None` when
@@ -430,6 +452,9 @@ impl<L: Lang> Tr<'_, '_, L> {
                     None => counts.push(self.handle_in(Self::words()?, w, bail)?),
                 }
             }
+            if giving && e.writes.is_empty() {
+                lent.find_last(self, &e, &given, &e.owed[kept..]);
+            }
             let mut way = Some(bail);
             for (arg, v) in args.iter_mut().zip(given).filter(|(arg, _)| arg.is_none()) {
                 let w = self.exist(&mut e, v, Self::words()?, &lent, &mut way)?;
@@ -588,7 +613,8 @@ impl<L: Lang> Tr<'_, '_, L> {
     }
 
     /// The safepoint of a loop in the state `at` of its header: leave for the interpreter when the
-    /// thread asks for it, or after many turns. `turns` is how many are left when the function counts
+    /// thread asks for it, or after many turns, unless code that is entered on words finds that there is nothing
+    /// to leave for. `turns` is how many are left when the function counts
     /// none; what is left of them after this one, and the constant that is to be the code words that a turn
     /// runs, if anything counts them.
     fn turn_poll(&mut self, at: &State, turns: Option<V>) -> (Option<V>, Option<V>) {
@@ -600,22 +626,35 @@ impl<L: Lang> Tr<'_, '_, L> {
             due = self.count_run(run, due);
         }
         let left = turns.or_else(|| self.budget.map(|b| self.fb.use_var(b)));
-        let left = left.map(|n| {
+        let mut left = left.map(|n| {
             let one = self.i64c(1);
             let n = self.fb.binary(BinaryOp::Isub, n, one);
-            // The loop around it polls for both, unless that takes too long. The interpreter goes on then.
+            // The loop around it polls for both, unless that takes too long.
             let none = self.i64c(0);
             let over = self.fb.icmp(IntCC::Slt, n, none);
             due = self.fb.binary(BinaryOp::Bor, due, over);
             n
         });
+        let on = self.fb.create_block();
+        let away = self.idle_way(at);
+        match left.filter(|_| self.on_words.entered && run.is_none()) {
+            Some(n) => {
+                left = Some(self.fb.append_block_param(on, Type::I64));
+                let ask = self.fb.create_block();
+                self.fb.brif(due, ask, &[], on, &[n]);
+                self.fb.switch_to_block(ask);
+                self.fb.mark_cold();
+                let f = self.helper(h_call_goes_on::<L> as HCallGoesOn<L> as usize, &[PTR], Some(Type::I32));
+                let idle = self.fb.call_fn_with(f, &[self.frame], CallEffects::writes(AliasSet::of(AliasClass::HEAP)))[0];
+                let full = self.i64c(if turns.is_some() { INNER_BUDGET } else { INNER_BUDGET + WORDS_BUDGET });
+                self.fb.brif(idle, on, &[full], away, &[]);
+            }
+            None => self.fb.brif(due, away, &[], on, &[]),
+        }
+        self.fb.switch_to_block(on);
         if let (Some(b), Some(n), None) = (self.budget, left, turns) {
             self.fb.def_var(b, n);
         }
-        let on = self.fb.create_block();
-        let away = self.idle_way(at);
-        self.fb.brif(due, away, &[], on, &[]);
-        self.fb.switch_to_block(on);
         (turns.and(left), run)
     }
 }

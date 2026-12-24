@@ -305,6 +305,11 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi, feat: &Features) -> Result<Lowe
     }
     lasting.retain(|x| x.1 > 1);
     let lasts = |v: Value| constant(v).is_some_and(|c| lasting.iter().any(|x| x.0 == c));
+    let made_at = |v: Value| match f.values[v.index()].def {
+        ValueDef::Result(i, _) => inst_block[i.index()],
+        ValueDef::Param(b, _) => Some(b),
+        _ => None,
+    };
     let single = |v: Value, b: Block| uses[v.index()] == 1 && user[v.index()].is_some_and(|u| inst_block[u.index()] == Some(b));
     for &b in &cfg.rpo {
         for &i in &f.blocks[b.index()].insts {
@@ -323,7 +328,8 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi, feat: &Features) -> Result<Lowe
                     if f.value_type(*r) == Type::I64 && addressed[r.index()] == uses[r.index()] =>
                 {
                     let [x, y] = scaled.get(r).map_or([x, y], |s| [s.0, s.1]);
-                    let kept = |v: Value| uses[v.index()] > 1;
+                    // What an iteration does not make is there for the next one in any case.
+                    let kept = |v: Value| uses[v.index()] > 1 || made_at(v).is_some_and(|m| cfg.loop_depth[m.index()] < cfg.loop_depth[b.index()]);
                     let near = depth[r.index()] <= cfg.loop_depth[b.index()];
                     single(*r, b) || near && lasts(y) || (uses[r.index()] <= 4 && (small(x) || small(y) || near && kept(x) && kept(y)))
                 }

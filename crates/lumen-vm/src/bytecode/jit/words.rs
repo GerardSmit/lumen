@@ -9,11 +9,15 @@
 
 use std::cell::Cell;
 
-use super::{helpers, hint, Frame, PackFns, Tail};
+use lumen_codegen::opt::OptLevel;
+
+use super::{caches, helpers, hint, Ctx, Frame, JitMode, PackFns, Tail};
+use crate::bytecode::insn::in_tail;
 use crate::bytecode::lang::Callee;
 use crate::bytecode::run::{builtin, pop_return};
 use crate::bytecode::thread::{self, call_at, Thread};
 use crate::bytecode::{Closure, CmpOp, Lang, Proto};
+use crate::exec::native;
 
 /// The functions run in place around a call, one in another, that its code has no constants for.
 pub(super) const MOST_PLACES: usize = 4;
@@ -251,6 +255,110 @@ unsafe fn call<L: Lang>(lang: &mut L, th: &mut Thread<L>, site: &CallSite, given
     r
 }
 
+/// The convention is that of the function it enters ([`native::Entry`]).
+#[cfg(target_arch = "x86_64")]
+type Enter<L> = unsafe extern "sysv64" fn(*mut Frame<L>, usize, *const u64) -> u64;
+#[cfg(not(target_arch = "x86_64"))]
+type Enter<L> = unsafe extern "C" fn(*mut Frame<L>, usize, *const u64) -> u64;
+
+/// Code that enters a function on words that are in memory: the frame for it, its entry and the words, which
+/// are those of a call ([`CallSite::given`]).
+pub(super) struct Given<L: Lang> {
+    /// None where it could not be made.
+    enter: Option<Enter<L>>,
+    _keep: Option<Box<dyn std::any::Any>>,
+}
+
+impl<L: Lang> Given<L> {
+    /// For functions of `count` parameters.
+    fn new(count: usize) -> Given<L> {
+        let cfg = native::config(16, None, native::wasm_host());
+        let made = super::generate(super::translate::enter_given(count), &cfg, "enter on words", OptLevel::Fast, &|| true);
+        match made.and_then(|code| native::load(code, &cfg, &|_, _| None, &mut |_| false)) {
+            // SAFETY: the function was built with this signature.
+            Ok(l) => Given { enter: Some(unsafe { std::mem::transmute::<usize, Enter<L>>(l.entry) }), _keep: Some(l.keep) },
+            Err(_) => Given { enter: None, _keep: None },
+        }
+    }
+}
+
+/// Make the call that ends before `pc` of the function `caller`, whose frame is innermost and has its registers
+/// in place, on words: `nargs` arguments behind the closure `c` at the register `slot`, where its result comes
+/// if one is wanted. None, with nothing changed, when it is to be made another way. The error says whether the
+/// call itself raised it.
+///
+/// # Safety
+/// As for `run::enter`.
+// What it has on the stack would keep the op that calls it from ending in a jump.
+#[inline(never)]
+pub(in crate::bytecode) unsafe fn call_given<L: Lang>(
+    lang: &mut L, th: &mut Thread<L>, c: *const Closure<L>, slot: *mut L::Value, nargs: usize, want: i32, (caller, pc): (&Proto<L>, usize),
+) -> Option<Result<(), (L::Value, bool)>> {
+    let (late, p) = (L::JIT_LATE?, &*(*c).proto);
+    let entry = p.jit.on_words.entry.get();
+    if entry == 0 {
+        if p.jit.hot.get() && !super::makes_lists(p) {
+            super::ask_words(lang, &*c, &*slot, nargs);
+        }
+        return None;
+    }
+    let (count, at) = (p.nparams as usize, pc - 1);
+    let tail = L::TAIL_NEST != 0 && in_tail(caller.code[at], caller.code[pc]);
+    if tail || !(0..=1).contains(&want) || L::YIELD_ANYWHERE && th.yieldable || th.attention != 0 || lang.jit_mode() == JitMode::Off
+        || (late.callee)(p).is_none() || !(late.site)(caller, at) || !helpers::calls_may_nest(th)
+    {
+        return None;
+    }
+    let enter = th.jit.given[count].get_or_insert_with(|| Given::new(count)).enter?;
+    let ctx = Ctx { lang: lang as *mut L, th: th as *mut Thread<L> };
+    let last = th.jit.enter(ctx, true);
+    let f = th.jit.top;
+    if f >= th.jit.words_end {
+        th.jit.left(last);
+        return None;
+    }
+    let pack = words::<L>().pack;
+    let func = slot.offset_from(th.stack.as_ptr()) as usize;
+    let nil = L::Value::default();
+    let mut given = [0; 2 + MOST_ARGS];
+    given[0] = pack(slot.cast());
+    given[1] = pack(if L::CALL_RECEIVER && func > 0 { slot.sub(1) } else { &raw const nil }.cast());
+    for k in 0..count {
+        given[2 + k] = pack(if k < nargs { slot.add(1 + k) } else { &raw const nil }.cast());
+    }
+    let site = CallSite {
+        around: Vec::new(),
+        call: Made { of: Held::Frame, pc: at as u32, next: pc as u32, tail: false },
+        given: 2 + count,
+        places: 0,
+        on_slots: true,
+        any: true,
+        noted: caller.jit.noted.get(),
+        more: Cell::new(false),
+    };
+    let own = th.frames.last_mut().unwrap_unchecked();
+    own.pc = pc as u32;
+    let tails = std::mem::replace(&mut th.jit.tails, own.tails);
+    let of = std::ptr::from_ref(&site) as u64 | ON_WORDS;
+    (*f).tail.func = given[0];
+    ((*f).tail.at, (*f).tail.late) = (of as u32, (of >> 32) as u32);
+    let w = caches::entered::<L, _>(th, || enter(f, entry, given.as_ptr()));
+    th.jit.tails = tails;
+    let r = if w == words::<L>().layout.hole { Err((std::mem::take(&mut (*f).exception), (*f).tail.raised != 0)) } else { Ok(value::<L>(w)) };
+    th.jit.left(last);
+    let release = words::<L>().release;
+    if r.is_ok() {
+        release(w);
+    }
+    for &w in &given[..2 + count] {
+        release(w);
+    }
+    for k in func + 1..=func + nargs {
+        th.stack[k] = L::Value::default();
+    }
+    Some(r.map(|v| th.stack[func] = if want == 1 { v } else { L::Value::default() }))
+}
+
 /// What [`h_call_words`] gives where the interpreter has to make the call, no word at all: this time, or
 /// each time as the function is `never` entered on words.
 pub(super) const fn declined(hole: u64, never: bool) -> u64 {
@@ -302,8 +410,8 @@ pub(super) unsafe extern "C" fn h_call_words<L: Lang>(f: *mut Frame<L>, site: *c
     })
 }
 
-/// Whether a call for which [`LateFrames::count`](super::LateFrames::count) found something due can go on as
-/// others do: nobody has to know of the calls that it is in.
+/// Whether a call for which [`LateFrames::count`](super::LateFrames::count) found something due, or a loop that
+/// polls, can go on as others do: nobody has to know of the calls that it is in.
 pub(super) unsafe extern "C" fn h_call_goes_on<L: Lang>(f: *mut Frame<L>) -> u32 {
     let (lang, th) = helpers::context(f);
     let idle = L::JIT_LATE.unwrap_unchecked().idle;

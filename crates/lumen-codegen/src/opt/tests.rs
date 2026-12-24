@@ -1404,3 +1404,195 @@ fn parameter_chains_in_reverse_layout_are_compressed() {
     }
     assert_eq!(run(&f, &[19]).0, Ok(vec![19]));
 }
+
+/// A loop of `n` iterations in which `turn` gets the count from 0 and gives what the next one starts with
+/// besides it; the last of that is the result.
+fn counted(b: &mut FunctionBuilder, n: Value, first: Value, turn: impl FnOnce(&mut FunctionBuilder, Value, Value) -> Value) {
+    let (head, body, end) = (b.create_block(), b.create_block(), b.create_block());
+    let i = b.append_block_param(head, I64);
+    let ty = b.func.value_type(first);
+    let sum = b.append_block_param(head, ty);
+    let zero = b.iconst(I64, 0);
+    b.jump(head, &[zero, first]);
+    b.switch_to_block(head);
+    let more = b.icmp(IntCC::Slt, i, n);
+    b.brif(more, body, &[], end, &[]);
+    b.switch_to_block(body);
+    let next = turn(b, i, sum);
+    let one = b.iconst(I64, 1);
+    let i = b.binary(Iadd, i, one);
+    b.jump(head, &[i, next]);
+    b.switch_to_block(end);
+    b.ret(&[sum]);
+}
+
+fn same_after(f: &Function, inputs: &[Vec<u64>], pass: impl FnOnce(&mut Function) -> bool) -> (Function, bool) {
+    let mut out = f.clone();
+    let changed = pass(&mut out);
+    verify::verify(&out).unwrap_or_else(|e| panic!("{e}\n{out}"));
+    for args in inputs {
+        assert_eq!(run(&out, args), run(f, args), "{args:?}\n{f}\n{out}");
+    }
+    (out, changed)
+}
+
+#[test]
+fn what_an_iteration_stores_is_what_the_next_one_starts_with() {
+    let flags = MemFlags::new(AliasClass(16)).stable();
+    // Two ways that store different values meet before the loop starts again.
+    let f = build(&[I64, I64], &[I64], |b, a| {
+        let first = b.iconst(I64, 0);
+        counted(b, a[1], first, |b, i, sum| {
+            let (odd, even, join) = (b.create_block(), b.create_block(), b.create_block());
+            let v = b.load_with(MemKind::I64, a[0], 8, flags);
+            let sum = b.binary(Iadd, sum, v);
+            let one = b.iconst(I64, 1);
+            let low = b.binary(Band, i, one);
+            let zero = b.iconst(I64, 0);
+            let c = b.icmp(IntCC::Ne, low, zero);
+            b.brif(c, odd, &[], even, &[]);
+            b.switch_to_block(odd);
+            let x = b.binary(Bxor, v, i);
+            b.store_with(MemKind::I64, a[0], x, 8, flags);
+            b.jump(join, &[]);
+            b.switch_to_block(even);
+            let x = b.binary(Iadd, v, one);
+            b.store_with(MemKind::I64, a[0], x, 8, flags);
+            b.jump(join, &[]);
+            b.switch_to_block(join);
+            sum
+        });
+    });
+    let (out, changed) = same_after(&f, &[vec![16, 0], vec![16, 1], vec![16, 9]], |f| carry::carry(f, &mut None));
+    assert!(changed);
+    let load = |i: &Inst| matches!(out.inst(*i), InstData::Load { .. });
+    assert_eq!(count(&out, |d| matches!(d, InstData::Load { .. })), 1, "{out}");
+    assert!(out.blocks[out.entry().index()].insts.iter().any(load), "{out}");
+}
+
+#[test]
+fn a_load_does_not_run_ahead_of_what_checks_its_object() {
+    let flags = MemFlags::new(AliasClass(16)).stable();
+    // The kind of the object is read again in each iteration, as the loop writes such memory. What is not of
+    // that kind ends before the field.
+    let f = build(&[I64, I64], &[I64], |b, a| {
+        let first = b.iconst(I64, 0);
+        let (yes, no) = (b.create_block(), b.create_block());
+        counted(b, a[1], first, |b, i, sum| {
+            let kind = b.load_with(MemKind::I32, a[0], 0, flags);
+            let known = b.iconst(I32, (43i64 * 16) & 0xff | ((43 * 17) & 0xff) << 8 | ((43 * 18) & 0xff) << 16 | ((43 * 19) & 0xff) << 24);
+            let c = b.icmp(IntCC::Eq, kind, known);
+            b.brif(c, yes, &[], no, &[]);
+            b.switch_to_block(no);
+            b.mark_cold();
+            b.ret(&[sum]);
+            b.switch_to_block(yes);
+            let v = b.load_with(MemKind::I64, a[0], 200, flags);
+            let v = b.binary(Iadd, v, i);
+            b.store_with(MemKind::I64, a[0], v, 200, flags);
+            b.binary(Iadd, sum, v)
+        });
+    });
+    let inputs = [vec![16, 0], vec![16, 5], vec![248, 3], vec![100, 3]];
+    same_after(&f, &inputs, |f| carry::carry(f, &mut None));
+    all(&f, &inputs);
+}
+
+#[test]
+fn the_low_half_of_a_sum_takes_no_wide_values() {
+    let sum = |op: BinaryOp, twice: bool| {
+        build(&[I32, I32, I64], &[I64], |b, a| {
+            let x = b.convert(ConvOp::Sext, I64, a[0]);
+            let y = b.convert(ConvOp::Uext, I64, a[1]);
+            let s = b.binary(op, x, y);
+            let s = b.binary(Isub, s, a[2]);
+            let low = b.convert(ConvOp::Wrap, I32, s);
+            let low = b.convert(ConvOp::Uext, I64, low);
+            let out = if twice { b.binary(Bxor, low, s) } else { low };
+            b.ret(&[out]);
+        })
+    };
+    let big = u32::MAX as u64;
+    let inputs = [vec![big, big, 1], vec![1 << 31, 1 << 31, 0], vec![7, 9, u64::MAX], vec![big, 1, 1 << 40]];
+    for op in [Iadd, Isub, Band, Bor, Bxor] {
+        let (out, changed) = same_after(&sum(op, false), &inputs, halves::low_sums);
+        assert!(changed && count(&out, |d| matches!(d, InstData::Binary { args, .. } if out.value_type(args[0]) == I32)) == 2, "{out}");
+        // The sum is needed as a whole all the same.
+        assert!(!same_after(&sum(op, true), &inputs, halves::low_sums).1);
+    }
+}
+
+#[test]
+fn a_test_that_a_loop_ends_by_and_one_that_never_changes_are_made_ahead() {
+    // What asks whether to stop is one branch: on a flag that stays as it is, and on a count of its own.
+    let f = build(&[I64, I64, I32], &[I64], |b, a| {
+        let (head, go, body, stop, end) = (b.create_block(), b.create_block(), b.create_block(), b.create_block(), b.create_block());
+        let [i, left, sum] = [(); 3].map(|_| b.append_block_param(head, I64));
+        let zero = b.iconst(I64, 0);
+        b.jump(head, &[zero, a[1], zero]);
+        b.switch_to_block(head);
+        b.mark_many_trips();
+        let one = b.iconst(I64, 1);
+        let less = b.binary(Isub, left, one);
+        let out = b.icmp(IntCC::Slt, less, zero);
+        let any = b.binary(Bor, a[2], out);
+        b.brif(any, stop, &[], go, &[]);
+        b.switch_to_block(stop);
+        b.mark_cold();
+        let minus = b.binary(Isub, zero, sum);
+        b.ret(&[minus]);
+        b.switch_to_block(go);
+        let more = b.icmp(IntCC::Slt, i, a[0]);
+        b.brif(more, body, &[], end, &[]);
+        b.switch_to_block(body);
+        let sq = b.binary(Imul, i, i);
+        let sum2 = b.binary(Iadd, sum, sq);
+        let next = b.binary(Iadd, i, one);
+        b.jump(head, &[next, less, sum2]);
+        b.switch_to_block(end);
+        b.ret(&[sum]);
+    });
+    let minus = -3i64 as u64;
+    let inputs = [
+        vec![0, 0, 0], vec![0, 1, 0], vec![5, 100, 0], vec![5, 6, 0], vec![5, 5, 0], vec![5, 4, 0], vec![5, 100, 1], vec![minus, 9, 0], vec![9, minus, 0],
+    ];
+    all(&f, &inputs);
+}
+
+#[test]
+fn an_address_of_two_values_from_outside_a_loop_reads_the_same() {
+    let f = build(&[I64, I64, I64], &[I64], |b, a| {
+        let first = b.iconst(I64, 0);
+        counted(b, a[2], first, |b, i, sum| {
+            let three = b.iconst(I64, 3);
+            let by = b.binary(Ishl, i, three);
+            let x = b.binary(Iadd, a[0], by);
+            let y = b.binary(Iadd, a[1], by);
+            let v = b.load(MemKind::I64, x, 0);
+            let w = b.load(MemKind::I64, y, 0);
+            let v = b.binary(Iadd, v, w);
+            b.store(MemKind::I64, y, v, 0);
+            b.binary(Bxor, sum, v)
+        });
+    });
+    for level in LEVELS {
+        let out = optimized(&f, level, &[vec![0, 64, 4]]);
+        #[cfg(target_arch = "x86_64")]
+        {
+            let code = crate::x64::compile(&out, &crate::x64::Config::host(None)).unwrap();
+            let (_keep, addrs) = crate::x64::load(&[code], |_, _| None).unwrap();
+            // SAFETY: a host-ABI function of three integers, the first two of them addresses of memory that is
+            // valid for what it reads and writes; `_keep` keeps the code.
+            let run: extern "C" fn(*mut u64, *mut u64, u64) -> u64 = unsafe { std::mem::transmute(addrs[0] as usize) };
+            let mut mem: Vec<u64> = (0..32).map(|i| i * 0x0101_0101_0305).collect();
+            let mut want = mem.clone();
+            let mut sum = 0;
+            for i in 0..4 {
+                want[8 + i] = want[8 + i].wrapping_add(want[i]);
+                sum ^= want[8 + i];
+            }
+            let at = mem.as_mut_ptr();
+            assert_eq!((run(at, at.wrapping_add(8), 4), &mem), (sum, &want), "{level:?}");
+        }
+    }
+}

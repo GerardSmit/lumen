@@ -19,7 +19,7 @@ pub(in crate::bytecode::jit) use stretch::Misses;
 pub(super) use stretch::Stretching;
 pub(super) use words::{signature, OnWords};
 
-use loops::{loops_of, runs_long, Ends};
+use loops::{computes_with, loops_of, runs_long, Ends};
 use made::On;
 use words::{any_on_words, called_on_words};
 
@@ -3031,7 +3031,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 self.in_place(body, s, at, r, callee, recv, args, Some(site), budget)?
             } else {
                 // One in place that keeps failing is called.
-                let alone = self.stretch.wider() || !recv.iter().chain(&args).any(|v| v.unmade()) && runs_long(r);
+                let alone = self.stretch.wider() || !recv.iter().chain(&args).any(|v| v.unmade()) && runs_long(r) && !(self.on_words.entered && self.gives_constants(r, &args));
                 let before = (!alone).then(|| (self.fb.mark(), self.stretch.kept(), s.clone(), *budget));
                 let placed = before.and_then(|(mark, kept, state, left)| {
                     let site = site(s);
@@ -3235,6 +3235,14 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let may = self.stretch.gives_back();
         self.stretch.wants |= !may;
         may
+    }
+
+    /// Whether one of `args`, for a call of `q`, is a constant that a loop there computes with.
+    fn gives_constants(&self, q: &Frozen<L>, args: &[Iv]) -> bool {
+        let constant = |v: &Iv| matches!(v, Iv::Num(v) | Iv::Word(v, _) if self.fb.func.const_bits(*v).is_some());
+        args.iter().any(constant) && (0..q.max_stack as usize).any(|r| {
+            matches!(L::jit_entry_reg(q.whole(), r, args.len()), EntryReg::Arg(k) if args.get(k).is_some_and(constant)) && computes_with(q, r)
+        })
     }
 
     /// The value of the call that the instruction at `at` of `body` makes of `callee`, whose prototype

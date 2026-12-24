@@ -1,7 +1,7 @@
 //! Reads of strings ([`crate::string`]) in native code.
 
 use crate::exec::native::{PTR, PTR_MEM};
-use crate::string::{ASCII_HINT, CAP_OFFSET, CONS, CONS_FLAT_OFFSET, DATA_OFFSET, LEN_OFFSET, VIEW, VIEW_OFF_OFFSET, VIEW_ROOT_OFFSET};
+use crate::string::{ASCII_HINT, CAP_MASK, CAP_OFFSET, CONS, CONS_FLAT_OFFSET, CONS_MIN, DATA_OFFSET, HASH_OFFSET, LEN_OFFSET, STRONG_OFFSET, VIEW, VIEW_MIN, VIEW_OFF_OFFSET, VIEW_ROOT_OFFSET};
 use lumen_codegen::{BinaryOp, Block, ConvOp, FunctionBuilder, IntCC, MemFlags, MemKind, Type, Value};
 
 /// The length (`I64`) of the string whose header is at `text`, which counts characters too: anything
@@ -66,4 +66,35 @@ pub fn ascii_at(fb: &mut FunctionBuilder<'_>, text: Value, at: Value, flags: Mem
     let byte = fb.scaled_addr(from, at, 1);
     let unit = fb.load_with(MemKind::I32U8, byte, DATA_OFFSET as i32, flags);
     fb.convert(ConvOp::Uext, Type::I64, unit)
+}
+
+/// Put the string of one ASCII character whose header is at `one` behind the one at `text`, in place. To `miss`,
+/// nothing being done, when `one` is any other, `text` has no room, or there is another reference to it.
+/// `counts` is the memory of the reference counts.
+pub fn append_one(fb: &mut FunctionBuilder<'_>, text: Value, one: Value, (flags, counts): (MemFlags, MemFlags), miss: Block) {
+    // One that short has its bytes behind its header, and one that has them elsewhere has no room.
+    const { assert!(CONS_MIN > 1 && VIEW_MIN > 1) };
+    let single = fb.iconst(Type::I64, 1);
+    let n = ascii_len(fb, one, flags, miss);
+    let is = fb.icmp(IntCC::Eq, n, single);
+    fb.guard(is, miss);
+    let strong = fb.load_with(MemKind::I32, text, STRONG_OFFSET as i32, counts);
+    let alone = fb.iconst(Type::I32, 1);
+    let is = fb.icmp(IntCC::Eq, strong, alone);
+    fb.guard(is, miss);
+    let len = fb.load_with(MemKind::I64U32, text, LEN_OFFSET as i32, flags);
+    let cap = fb.load_with(MemKind::I64U32, text, CAP_OFFSET as i32, flags);
+    let mask = fb.iconst(Type::I64, i64::from(CAP_MASK));
+    let room = fb.binary(BinaryOp::Band, cap, mask);
+    let fits = fb.icmp(IntCC::Ult, len, room);
+    fb.guard(fits, miss);
+    let byte = fb.load_with(MemKind::I32U8, one, DATA_OFFSET as i32, flags);
+    let at = if PTR == Type::I64 { len } else { fb.convert(ConvOp::Wrap, PTR, len) };
+    let to = fb.scaled_addr(text, at, 1);
+    fb.store_with(MemKind::I32U8, to, byte, DATA_OFFSET as i32, flags);
+    let longer = fb.binary(BinaryOp::Iadd, len, single);
+    let longer = fb.convert(ConvOp::Wrap, Type::I32, longer);
+    fb.store_with(MemKind::I32, text, longer, LEN_OFFSET as i32, flags);
+    let unknown = fb.iconst(Type::I32, 0);
+    fb.store_with(MemKind::I32, text, unknown, HASH_OFFSET as i32, flags);
 }

@@ -1,5 +1,6 @@
 //! What the shared JIT asks about the objects and texts that native code makes.
 
+use std::mem::ManuallyDrop;
 use std::sync::Arc;
 
 use super::layout::{Look, View};
@@ -8,9 +9,11 @@ use super::{TAG_OBJ, TAG_STR};
 use crate::bytecode::shared::lang::{field_text, JsLang};
 use crate::bytecode::shared::{Pattern, Template};
 use crate::builtins::collections::{cursor_of, LoopAt, LIST};
-use crate::value::{PackedValue, Value};
+use crate::lstr::LStr;
+use crate::value::{PackedValue, Value, PACK_STR};
 use lumen_codegen::ir::AliasClass;
 use lumen_codegen::{Block, FunctionBuilder, Value as IrValue};
+use lumen_common::float::IntegerBuffer;
 use lumen_vm::bytecode::jit::{FieldName, MayWrite, RecordKind, Steady};
 use lumen_vm::bytecode::Proto;
 
@@ -333,6 +336,15 @@ impl RecordKind for Joined {
         (other as &dyn std::any::Any).is::<Joined>()
     }
 
+    fn always(&self) -> bool {
+        true
+    }
+
+    fn extend(&self, fb: &mut FunctionBuilder<'_>, words: &[IrValue], miss: Block) -> Option<IrValue> {
+        let &[text, one] = words else { return None };
+        super::layout::append_character(fb, text, one, miss)
+    }
+
     fn writes(&self) -> &'static [AliasClass] {
         TEXT_WRITES
     }
@@ -344,6 +356,9 @@ impl RecordKind for Joined {
 
     unsafe fn words(&self, lang: *mut u8, words: &[u64], moved: u32) -> u64 {
         let l = &mut *lang.cast::<JsLang>();
+        if let Some(text) = extended(words, moved) {
+            return handle_of(Value::Str(text));
+        }
         let short = l.joined_often(std::slice::from_raw_parts(words.as_ptr().cast::<PackedValue>(), words.len()));
         let given = given(words, moved);
         let text = match short {
@@ -359,6 +374,54 @@ impl RecordKind for Joined {
     unsafe fn busy(&self, _: *mut u8) -> bool {
         false
     }
+}
+
+/// The text of `words` where the first is a text that they have the only reference to, or the empty
+/// text, and the others are texts and whole numbers: the first one with those behind it. The references
+/// of `moved` are taken over then.
+///
+/// # Safety
+/// They are words of live values.
+unsafe fn extended(words: &[u64], moved: u32) -> Option<LStr> {
+    let values = std::slice::from_raw_parts(words.as_ptr().cast::<PackedValue>(), words.len());
+    let text = |v: &PackedValue| v.handle::<LStr>(PACK_STR);
+    let (first, rest) = values.split_first()?;
+    let mut first = text(first)?;
+    let is_moved = |k: usize| moved >> k & 1 != 0;
+    if first.is_empty() {
+        let [only] = rest else { return None };
+        let only = text(only)?;
+        if is_moved(0) {
+            drop(ManuallyDrop::into_inner(first));
+        }
+        return Some(if is_moved(1) { ManuallyDrop::into_inner(only) } else { LStr::clone(&only) });
+    }
+    // A long one that is shared stays a part of the new one instead of being copied.
+    if !is_moved(0) || first.is_cons() || (first.strong_count() != 1 && first.len() >= lumen_vm::string::CONS_MIN) {
+        return None;
+    }
+    let joins = |v: &PackedValue| match (text(v), v.as_num()) {
+        // The second half of a pair joins the first in one character.
+        (Some(s), _) => s.len() <= first.len().max(64) && s.as_bytes().first() != Some(&0xF4),
+        (_, Some(n)) => IntegerBuffer::default().exact(n).is_some(),
+        _ => false,
+    };
+    if !rest.iter().all(joins) {
+        return None;
+    }
+    for (k, v) in rest.iter().enumerate() {
+        match (text(v), v.as_num()) {
+            (Some(s), _) => {
+                first.push(&s);
+                if is_moved(k + 1) {
+                    drop(ManuallyDrop::into_inner(s));
+                }
+            }
+            (_, Some(n)) => first.push(IntegerBuffer::default().exact(n).unwrap_or_default()),
+            _ => {}
+        }
+    }
+    Some(ManuallyDrop::into_inner(first))
 }
 
 /// What the leaf of an instruction may write when it only makes a record or a list, starts a loop or

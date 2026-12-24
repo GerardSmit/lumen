@@ -3120,6 +3120,18 @@ fn ascii_unit(fb: &mut FunctionBuilder, this: IrValue, at: IrValue, past: Block,
     lumen_vm::bytecode::jit::text::ascii_at(fb, header, at, super::mem::str(), past, miss)
 }
 
+/// The handle of the string `this`, which nothing else refers to, once the character `one` is behind it.
+#[cfg(feature = "jit")]
+pub(crate) fn append_character(fb: &mut FunctionBuilder, this: IrValue, one: IrValue, miss: Block) -> Option<IrValue> {
+    if PTR != Type::I64 {
+        return None;
+    }
+    let (this, one) = (text(fb, this, miss), text(fb, one, miss));
+    let counts = lumen_codegen::MemFlags::new(super::mem::RC);
+    lumen_vm::bytecode::jit::text::append_one(fb, this, one, (super::mem::str(), counts), miss);
+    Some(this)
+}
+
 /// The usual case of `String.prototype.charCodeAt` and `codePointAt`.
 #[cfg(feature = "jit")]
 pub(crate) fn unit_word(

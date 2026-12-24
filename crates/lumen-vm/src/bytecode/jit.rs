@@ -62,6 +62,7 @@ pub mod text;
 mod trace;
 mod translate;
 mod words;
+pub(super) use words::call_given;
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -2070,6 +2071,11 @@ pub trait RecordKind: std::any::Any {
     fn loops(&self) -> Option<f64> {
         None
     }
+    /// Whether [`RecordKind::words`] always makes it: no work that waits comes first, and there is no
+    /// [`RecordKind::place`].
+    fn always(&self) -> bool {
+        false
+    }
     /// Memory of the language's own that making it may write.
     fn writes(&self) -> &'static [lumen_codegen::ir::AliasClass];
     /// Write the object whose fields hold the values at `values`, so many, left there, over the value
@@ -2093,6 +2099,14 @@ pub trait RecordKind: std::any::Any {
         miss: lumen_codegen::Block,
     ) -> Option<lumen_codegen::Value> {
         let _ = (fb, view, pins, words, miss);
+        None
+    }
+    /// What [`RecordKind::words`] does, in place, with `words` when only the first gives its reference; to `miss`,
+    /// nothing being done, when that takes the call. `None` when it always does. Asked where [`RecordKind::always`].
+    fn extend(
+        &self, fb: &mut lumen_codegen::FunctionBuilder<'_>, words: &[lumen_codegen::Value], miss: lumen_codegen::Block,
+    ) -> Option<lumen_codegen::Value> {
+        let _ = (fb, words, miss);
         None
     }
     /// The values that [`RecordKind::place`] may write in field `k`.
@@ -2419,6 +2433,8 @@ pub(super) struct Slab<L: Lang> {
     room: Vec<L::Value>,
     /// The turns that loops of natives over a callback made since it was cleared.
     pub(super) turns: Cell<u32>,
+    /// What enters a function on words that are in memory, by the number of its parameters ([`words::Given`]).
+    given: [Option<words::Given<L>>; words::MOST_ARGS + 1],
 }
 
 /// What [`Slab::enter`] found, for [`Slab::left`].
@@ -2442,6 +2458,7 @@ impl<L: Lang> Default for Slab<L> {
             above: 0,
             room: Vec::new(),
             turns: Cell::new(0),
+            given: Default::default(),
         }
     }
 }
