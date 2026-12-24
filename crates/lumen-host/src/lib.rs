@@ -1375,15 +1375,17 @@ pub fn write_std_fd(ctx: &mut Ctx, fd: u32, bytes: &[u8]) -> std::io::Result<()>
     }
 }
 
-/// `std::fs::canonicalize` as Node's `realpath` reports it. On Windows std returns verbatim paths
-/// (`\\?\C:\dir`, `\\?\UNC\server\share`), which Node never shows a program: they leak into
-/// `__filename`, `require.cache` keys and paths handed to Node APIs that reject them.
+/// The absolute path of `path` with links followed, as Node's `realpath` reports it: on Windows
+/// neither a verbatim path (`\\?\C:\dir`, `\\?\UNC\server\share`) nor another spelling of a name.
+/// It becomes `__filename`, a key of `require.cache` and an argument of Node APIs.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn canonicalize(path: impl AsRef<std::path::Path>) -> std::io::Result<std::path::PathBuf> {
     if let Some(real) = sysfs::scoped_realpath(path.as_ref()) {
         return real;
     }
-    std::fs::canonicalize(path).map(strip_verbatim)
+    lumen_os::fs::follow_links(&path.as_ref().to_string_lossy())
+        .map(std::path::PathBuf::from)
+        .map_err(std::io::Error::from)
 }
 
 #[cfg(target_arch = "wasm32")]

@@ -1227,6 +1227,45 @@ pub fn realpath(path: &str) -> R<String> {
     Ok(strip_verbatim(&t.to_string_lossy()))
 }
 
+/// `path` with the links on its way followed and every other part as it was given. [`realpath`] on
+/// Windows also writes short names (`PROGRA~1`) out and corrects upper and lower case, so that a file
+/// gets another name than the one a program found it by.
+#[cfg(not(windows))]
+pub fn follow_links(path: &str) -> R<String> {
+    realpath(path)
+}
+
+#[cfg(windows)]
+pub fn follow_links(path: &str) -> R<String> {
+    use std::path::{absolute, Component, Path, PathBuf};
+    /// Links followed before it is taken for a circle.
+    const LINKS: usize = 64;
+
+    let given = |p: &Path| strip_verbatim(&p.to_string_lossy());
+    let mut whole = absolute(path)?;
+    let real = realpath(path)?;
+    // Nothing but case differs, so there is no link: the usual path costs one question.
+    if given(&whole).to_lowercase() == real.to_lowercase() {
+        return Ok(given(&whole));
+    }
+    for _ in 0..LINKS {
+        let mut at = PathBuf::new();
+        let mut parts = whole.components();
+        let target = loop {
+            let Some(part) = parts.next() else { return Ok(given(&whole)) };
+            at.push(part);
+            if matches!(part, Component::Normal(_)) && std::fs::symlink_metadata(&at)?.file_type().is_symlink() {
+                break readlink(&at.to_string_lossy())?;
+            }
+        };
+        at.pop();
+        at.push(target);
+        at.extend(parts);
+        whole = absolute(at)?;
+    }
+    Err(FsError("ELOOP"))
+}
+
 /// Copy a file. `mode` bits: 1 = fail if the destination exists, 4 = require a copy-on-write
 /// clone (unsupported).
 pub fn copy_file(src: &str, dst: &str, mode: u32) -> R<()> {
@@ -1587,5 +1626,34 @@ mod tests {
         assert_ne!(a, b);
         rmdir(&a).unwrap();
         rmdir(&b).unwrap();
+    }
+}
+
+#[cfg(all(test, windows))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn following_links_leaves_the_spelling_of_names_alone() {
+        let root = mkdtemp(&std::env::temp_dir().join("lumen-os-links-").to_string_lossy()).unwrap();
+        let at = |rest: &str| format!(r"{root}\{rest}");
+        std::fs::create_dir_all(at(r"Real\Deep")).unwrap();
+        std::fs::write(at(r"Real\Deep\File.txt"), "").unwrap();
+        symlink(&at("Real"), &at("link"), 2).unwrap();
+        symlink(&at("link"), &at("again"), 2).unwrap();
+
+        assert_eq!(follow_links(&at(r"real\DEEP\file.txt")).unwrap(), at(r"real\DEEP\file.txt"));
+        assert_eq!(follow_links(&at(r"Real\.\Deep\..\Deep\File.txt")).unwrap(), at(r"Real\Deep\File.txt"));
+        assert_eq!(follow_links(&at("link")).unwrap(), at("Real"));
+        assert_eq!(follow_links(&at(r"again\deep\file.txt")).unwrap(), at(r"Real\deep\file.txt"));
+        assert_eq!(follow_links(&at(r"link\none")).unwrap_err().0, "ENOENT");
+
+        for link in ["again", "link"] {
+            std::fs::remove_dir(at(link)).unwrap();
+        }
+        std::fs::remove_file(at(r"Real\Deep\File.txt")).unwrap();
+        for dir in [r"Real\Deep", "Real", ""] {
+            std::fs::remove_dir(at(dir)).unwrap();
+        }
     }
 }
