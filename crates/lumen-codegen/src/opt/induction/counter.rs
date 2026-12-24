@@ -49,7 +49,7 @@ fn guard(
     delta: i32,
 ) -> Option<(Inst, IntCC, ExactI32)> {
     for &b in &lp.blocks {
-        let InstData::Brif { cond, then, else_ } = f.inst(f.terminator(b)?) else {
+        let InstData::Brif { cond, then, else_, .. } = f.inst(f.terminator(b)?) else {
             continue;
         };
         let ValueDef::Result(test, 0) = f.values[f.resolve(*cond).index()].def else {
@@ -603,7 +603,7 @@ fn found_whole(f: &Function, cfg: &Cfg, v: Value, at: Block) -> Option<Value> {
     let mut to = at;
     for _ in 0..64 {
         let Some(b) = cfg.idom.get(to.index()).copied().flatten().filter(|&b| b != to) else { break };
-        if let Some(&InstData::Brif { cond, ref then, ref else_ }) = f.terminator(b).map(|t| f.inst(t)) {
+        if let Some(&InstData::Brif { cond, ref then, ref else_, .. }) = f.terminator(b).map(|t| f.inst(t)) {
             let on = |side: Block| then.block != else_.block && cfg.preds[side.index()] == [b] && cfg.dominates(side, at);
             let side = if on(then.block) { Some(true) } else { on(else_.block).then_some(false) };
             if let (Some(side), ValueDef::Result(test, 0)) = (side, f.values[f.resolve(cond).index()].def) {
@@ -696,27 +696,45 @@ fn near(f: &Function, cfg: &Cfg, v: Value, at: Block, depth: u32) -> bool {
             return true;
         }
     }
-    // A test on the way there.
+    tested_within(f, cfg, v, at).is_some_and(|most| most <= NEAR as u64)
+}
+
+/// How far from zero the I64 `v` is at most where `at` ends, by a test that every way there passed.
+pub(crate) fn tested_within(f: &Function, cfg: &Cfg, v: Value, at: Block) -> Option<u64> {
+    let v = f.resolve(v);
     let mut to = at;
     for _ in 0..64 {
-        let Some(b) = cfg.idom.get(to.index()).copied().flatten().filter(|&b| b != to) else { break };
-        if let Some(&InstData::Brif { cond, ref then, ref else_ }) = f.terminator(b).map(|t| f.inst(t)) {
-            let on = then.block != else_.block && cfg.preds[then.block.index()] == [b] && cfg.dominates(then.block, at);
-            if let (true, ValueDef::Result(test, 0)) = (on, f.values[f.resolve(cond).index()].def) {
-                if let InstData::IntCmp { cc: IntCC::Ule, args: [x, span] } = *f.inst(test) {
-                    let (of, n) = offset(f, x);
-                    let span = const_of(f, span).and_then(|s| i64::try_from(s).ok());
-                    if let (true, Some(span), Some(least)) = (of == v, span, n.checked_neg()) {
-                        if least >= -NEAR && least.checked_add(span).is_some_and(|most| most <= NEAR) {
-                            return true;
-                        }
-                    }
+        let b = cfg.idom.get(to.index()).copied().flatten().filter(|&b| b != to)?;
+        if let Some(&InstData::Brif { cond, ref then, ref else_, .. }) = f.terminator(b).map(|t| f.inst(t)) {
+            if then.block != else_.block && cfg.preds[then.block.index()] == [b] && cfg.dominates(then.block, at) {
+                if let Some(most) = says_within(f, cond, v, 6) {
+                    return Some(most);
                 }
             }
         }
         to = b;
     }
-    false
+    None
+}
+
+/// How far from zero the I64 `v` is at most when `cond` holds, which may be made of tests that all do.
+fn says_within(f: &Function, cond: Value, v: Value, depth: u32) -> Option<u64> {
+    let ValueDef::Result(test, 0) = f.values[f.resolve(cond).index()].def else { return None };
+    match *f.inst(test) {
+        InstData::Binary { op: BinaryOp::Band, args: [a, b] } if depth > 0 => {
+            says_within(f, a, v, depth - 1).or_else(|| says_within(f, b, v, depth - 1))
+        }
+        InstData::IntCmp { cc: IntCC::Ule, args: [x, span] } => {
+            let (of, n) = offset(f, x);
+            if of != v {
+                return None;
+            }
+            let span = i64::try_from(const_of(f, span)?).ok()?;
+            let least = n.checked_neg()?;
+            Some(least.unsigned_abs().max(least.checked_add(span)?.unsigned_abs()))
+        }
+        _ => None,
+    }
 }
 
 /// Of a loop that goes on while the I64 `iv` is below an F64 it does not change, or is at most that: the
@@ -979,6 +997,7 @@ fn follow(f: &mut Function, cfg: &Cfg, lp: &Loop, copy: &Fast, constants: &mut C
             cond: all.expect("there is a test"),
             then: BlockCall { block: next, args: ValueList::new() },
             else_: BlockCall { block: copy.fail, args: past.expect("only a counter with a way past it needs a test").into() },
+            odds: Odds::default(),
         });
         f.blocks[ph.index()].insts.push(br);
         f.blocks[next.index()].insts.push(enter);

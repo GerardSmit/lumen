@@ -1198,7 +1198,14 @@ impl<'a> FunctionBuilder<'a> {
     pub fn brif_kept(&mut self, cond: Value, then: Block, then_args: &[Value], else_: Block, else_args: &[Value]) {
         let then = self.call(then, then_args);
         let else_ = self.call(else_, else_args);
-        self.push(InstData::Brif { cond, then, else_ });
+        self.push(InstData::Brif { cond, then, else_, odds: Odds::default() });
+    }
+    /// The branch just made went one way `then` times and the other way `else_` times.
+    pub fn mark_odds(&mut self, then: u32, else_: u32) {
+        let Some(&last) = self.func.insts.len().checked_sub(1).as_ref() else { return };
+        if let InstData::Brif { odds, .. } = &mut self.func.insts[last] {
+            *odds = Odds::of(then, else_);
+        }
     }
     pub fn br_table(
         &mut self,

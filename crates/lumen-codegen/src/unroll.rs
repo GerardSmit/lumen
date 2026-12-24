@@ -222,7 +222,7 @@ fn analyze(func: &Function, cfg: &Cfg, lp: &Loop) -> Option<Plan> {
     let (latch, latch_slot) = edges.back;
     // The test.
     let term = func.terminator(h)?;
-    let InstData::Brif { cond, then, else_ } = func.inst(term) else {
+    let InstData::Brif { cond, then, else_, .. } = func.inst(term) else {
         return None;
     };
     let (body, exit, cont_on_true) =

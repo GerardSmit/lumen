@@ -178,7 +178,7 @@ fn pointers(f: &mut Function, cfg: &Cfg) -> bool {
     // The blocks that such branches lead to, the ones around others first.
     let mut known: FastMap<Value, Vec<Block>> = FastMap::default();
     for &b in &cfg.rpo {
-        let Some(InstData::Brif { cond, then, else_ }) = f.terminator(b).map(|t| f.inst(t)) else { continue };
+        let Some(InstData::Brif { cond, then, else_, .. }) = f.terminator(b).map(|t| f.inst(t)) else { continue };
         let Some(&InstData::IntCmp { cc, args: [w, k] }) = made(f, *cond).map(|i| f.inst(i)) else { continue };
         let on = match cc {
             IntCC::Uge => then.block,

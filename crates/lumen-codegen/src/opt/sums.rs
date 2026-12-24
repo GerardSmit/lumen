@@ -165,7 +165,7 @@ pub(super) fn low_bits(f: &mut Function, cfg_slot: &mut Option<Cfg>) -> bool {
         let [quick, rare, join] = [(); 3].map(|_| f.create_block());
         let n = f.append_block_param(join, Type::I32);
         let to = |block: Block, args: Vec<Value>| BlockCall { block, args: args.into() };
-        put_end(f, block, InstData::Brif { cond: is_small, then: to(quick, vec![]), else_: to(rare, vec![]) });
+        put_end(f, block, InstData::Brif { cond: is_small, then: to(quick, vec![]), else_: to(rare, vec![]), odds: Odds::default() });
 
         let wide = tested.iter().map(|&(small, _)| put(f, quick, InstData::Convert { op: ConvOp::Sext, to: Type::I64, arg: small }));
         let others: Vec<(Value, Value)> = others.iter().copied().zip(wide.collect::<Vec<_>>()).collect();
@@ -254,7 +254,7 @@ pub(super) fn test_terms(f: &mut Function, cfg_slot: &mut Option<Cfg>, all: bool
         let [quick, rare, join] = [(); 3].map(|_| f.create_block());
         let n = f.append_block_param(join, Type::I64);
         let to = |block: Block, args: Vec<Value>| BlockCall { block, args: args.into() };
-        put_end(f, block, InstData::Brif { cond: is_small, then: to(quick, vec![]), else_: to(rare, vec![]) });
+        put_end(f, block, InstData::Brif { cond: is_small, then: to(quick, vec![]), else_: to(rare, vec![]), odds: Odds::default() });
 
         let small = put(f, quick, InstData::Convert { op: ConvOp::Sext, to: Type::I64, arg: small });
         let v = compute(f, &cfg, quick, sum, &[(other, small)]);
@@ -267,7 +267,7 @@ pub(super) fn test_terms(f: &mut Function, cfg_slot: &mut Option<Cfg>, all: bool
         let mut ways = f.inst(end).successors().into_iter().cloned().collect::<Vec<_>>();
         let miss = ways.remove(1 - slot);
         let hit = ways.remove(0);
-        put_end(f, rare, InstData::Brif { cond: same, then: to(join, vec![v]), else_: miss });
+        put_end(f, rare, InstData::Brif { cond: same, then: to(join, vec![v]), else_: miss, odds: Odds::default() });
         let first = hit.block;
         put_end(f, join, InstData::Jump { dest: hit });
 

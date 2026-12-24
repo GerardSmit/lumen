@@ -160,7 +160,7 @@ pub(super) fn drop_implied(f: &mut Function, cfg: &mut Option<Cfg>) -> bool {
     let mut changed = false;
     for &b in &graph.rpo {
         let Some(t) = f.terminator(b) else { continue };
-        let InstData::Brif { cond, then, else_ } = f.inst(t).clone() else { continue };
+        let InstData::Brif { cond, then, else_, .. } = f.inst(t).clone() else { continue };
         let ValueDef::Result(test, 0) = f.values[f.resolve(cond).index()].def else { continue };
         let InstData::IntCmp { cc, args: [x, k] } = *f.inst(test) else { continue };
         let Some(k) = const_of(f, k) else { continue };
@@ -174,7 +174,7 @@ pub(super) fn drop_implied(f: &mut Function, cfg: &mut Option<Cfg>) -> bool {
             continue;
         }
         let Some((&last, body)) = f.blocks[next.index()].insts.split_last() else { continue };
-        let InstData::Brif { cond: second, then: yes, else_: no } = f.inst(last) else { continue };
+        let InstData::Brif { cond: second, then: yes, else_: no, .. } = f.inst(last) else { continue };
         if !body.iter().all(|&i| f.inst(i).is_pure() && f.results(i).len() == 1) {
             continue;
         }
@@ -190,7 +190,7 @@ pub(super) fn drop_implied(f: &mut Function, cfg: &mut Option<Cfg>) -> bool {
         let (then, else_) = if cc == IntCC::Ne { (fails, off.clone()) } else { (off.clone(), fails) };
         let which = f.create_block();
         f.blocks[which.index()].cold = true;
-        let br = f.make_inst(InstData::Brif { cond, then, else_ });
+        let br = f.make_inst(InstData::Brif { cond, then, else_, odds: Odds::default() });
         f.blocks[which.index()].insts.push(br);
         f.layout.push(which);
         *f.insts[last.index()].successor_mut(slot) = BlockCall { block: which, args: ValueList::new() };
@@ -234,7 +234,7 @@ fn one_of(f: &Function, cond: Value) -> Option<Vec<[Value; 2]>> {
 /// knows the first `old` blocks.
 fn drop_membership(f: &mut Function, cfg: &Cfg, b: Block, old: usize) -> bool {
     let Some(t) = f.terminator(b) else { return false };
-    let InstData::Brif { cond, then: on, else_: off } = f.inst(t).clone() else { return false };
+    let InstData::Brif { cond, then: on, else_: off, .. } = f.inst(t).clone() else { return false };
     if !f.blocks[off.block.index()].cold || !on.args.is_empty() {
         return false;
     }
@@ -244,7 +244,7 @@ fn drop_membership(f: &mut Function, cfg: &Cfg, b: Block, old: usize) -> bool {
     let (mut from, mut at) = (b, on.block);
     while left.len() > 1 && at.index() < old && !f.blocks[at.index()].cold && cfg.preds[at.index()] == [from] && at != b {
         let Some((&last, body)) = f.blocks[at.index()].insts.split_last() else { break };
-        let InstData::Brif { cond: next, then, else_ } = f.inst(last) else { break };
+        let InstData::Brif { cond: next, then, else_, .. } = f.inst(last) else { break };
         // Those are carried out for other values as well now.
         if then.block == else_.block || !body.iter().all(|&i| f.results(i).len() == 1 && harmless(f, i)) {
             break;
@@ -281,7 +281,7 @@ fn drop_membership(f: &mut Function, cfg: &Cfg, b: Block, old: usize) -> bool {
         let trap = f.make_inst(InstData::Jump { dest: off.clone() });
         f.blocks[which.index()].insts.push(trap);
         let cond = any_of(f, which, left);
-        f.insts[trap.index()] = InstData::Brif { cond, then: to, else_: off.clone() };
+        f.insts[trap.index()] = InstData::Brif { cond, then: to, else_: off.clone(), odds: Odds::default() };
         *f.insts[last.index()].successor_mut(slot) = BlockCall { block: which, args: ValueList::new() };
         which
     };
@@ -341,7 +341,7 @@ fn decided(f: &Function, cfg: &Cfg, budget: &mut usize) -> Vec<Way> {
             continue;
         }
         let Some((&t, body)) = block.insts.split_last() else { continue };
-        let InstData::Brif { cond, then, else_ } = f.inst(t) else { continue };
+        let InstData::Brif { cond, then, else_, .. } = f.inst(t) else { continue };
         if cfg.heads_loop(then.block) || cfg.heads_loop(else_.block) || !body.iter().all(|&i| f.inst(i).is_pure() && f.results(i).len() == 1) {
             continue;
         }
@@ -384,7 +384,7 @@ fn taken(f: &Function, cfg: &Cfg, p: Block, b: Block) -> Known {
         if from == b {
             break;
         }
-        if let Some(InstData::Brif { cond, then, else_ }) = f.terminator(from).map(|t| f.inst(t)) {
+        if let Some(InstData::Brif { cond, then, else_, .. }) = f.terminator(from).map(|t| f.inst(t)) {
             if then.block != else_.block {
                 holds(f, *cond, then.block == to, &mut known, 4);
             }

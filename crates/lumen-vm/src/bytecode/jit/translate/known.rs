@@ -14,19 +14,74 @@ const ORDERED: u64 = 1 << 8;
 /// In place of the tag: the value has one of those whose bits are from [`TAGS`] on.
 const SOME: u64 = 1 << 9;
 const TAGS: u32 = 16;
+/// Every tag that [`SOME`] can name.
+const ALL: u64 = (1 << (64 - TAGS)) - 1;
+
+/// What a condition tells of the word `of`: where it holds, and where it does not. It is so wherever the
+/// condition is, whatever else is known there.
+#[derive(Clone, Copy)]
+pub(super) struct Proof {
+    of: V,
+    yes: Option<u64>,
+    no: Option<u64>,
+}
+
+/// What is learnt of a word with one of `tags`.
+fn one_of(tags: u64) -> Option<u64> {
+    if tags.is_power_of_two() {
+        Some(tags.trailing_zeros().into())
+    } else {
+        (tags & !ALL == 0 && tags != 0).then_some(SOME | tags << TAGS)
+    }
+}
+
+/// The tags that a word has of which `what` was learnt.
+fn tags_of(what: u64) -> u64 {
+    if what & SOME != 0 { what >> TAGS } else { 1 << (what as u8) }
+}
+
 /// How deep an expression of numbers is looked into.
 const DEPTH: u32 = 6;
 
 impl<L: Lang> Tr<'_, '_, L> {
     /// Where `cond` holds, the word `w` is of a value with the tag `tag`: an `ordered` one is no NaN.
     pub(super) fn tells(&mut self, cond: V, w: V, tag: u8, ordered: bool) {
-        self.proofs.insert(cond.0, (w, u64::from(tag) | if ordered { ORDERED } else { 0 }));
+        let yes = Some(u64::from(tag) | if ordered { ORDERED } else { 0 });
+        self.proofs.insert(cond.0, Proof { of: w, yes, no: None });
+    }
+
+    /// `cond` is whether the tag of the word `w` is in `tags`.
+    pub(super) fn decides(&mut self, cond: V, w: V, tags: u64) {
+        if self.fb.func.const_bits(cond).is_none() {
+            self.proofs.insert(cond.0, Proof { of: w, yes: one_of(tags), no: one_of(ALL & !tags) });
+        }
+    }
+
+    /// `not` is whether `cond` does not hold.
+    pub(super) fn negates(&mut self, not: V, cond: V) {
+        if let Some(&Proof { of, yes, no }) = self.proofs.get(&cond.0) {
+            self.proofs.insert(not.0, Proof { of, yes: no, no: yes });
+        }
     }
 
     /// `cond` holds from here on.
     pub(super) fn holds(&mut self, cond: V) {
-        if let Some(&(w, what)) = self.proofs.get(&cond.0) {
-            self.fb.learn(w, what);
+        self.went(cond, true);
+    }
+
+    /// `cond` holds from here on, or it does not.
+    pub(super) fn went(&mut self, cond: V, holds: bool) {
+        let Some(&Proof { of, yes, no }) = self.proofs.get(&cond.0) else { return };
+        let Some(what) = (if holds { yes } else { no }) else { return };
+        let both = self.fb.learnt(of).map(|before| (before, tags_of(before) & tags_of(what)));
+        match both {
+            // It was known to be one of fewer.
+            Some((before, tags)) if what & ORDERED == 0 && tags != 0 => {
+                if tags != tags_of(before) {
+                    self.learn_tags(of, tags);
+                }
+            }
+            _ => self.fb.learn(of, what),
         }
     }
 
@@ -44,10 +99,8 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// The value of the word `w` has one of `tags` from here on.
     pub(super) fn learn_tags(&mut self, w: V, tags: u64) {
-        if tags.is_power_of_two() {
-            self.fb.learn(w, tags.trailing_zeros().into());
-        } else if tags >> (64 - TAGS) == 0 {
-            self.fb.learn(w, SOME | tags << TAGS);
+        if let Some(what) = one_of(tags) {
+            self.fb.learn(w, what);
         }
     }
 
@@ -55,7 +108,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     fn word_tags_at(&self, lay: &PackLayoutInfo, w: V, b: Block) -> Option<u64> {
         match self.fb.func.const_bits(w) {
             Some(bits) => lay.tag_of(bits).filter(|&t| t < 64).map(|t| 1 << t),
-            None => self.fb.learnt_at(w, b).map(|what| if what & SOME != 0 { what >> TAGS } else { 1 << (what as u8) }),
+            None => self.fb.learnt_at(w, b).map(tags_of),
         }
     }
 
@@ -76,9 +129,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         };
         let unit = self.i64c(*lay.by_tag.get(one.trailing_zeros() as usize)? as i64);
         let is = self.fb.icmp(cc, w, unit);
-        if yes.is_power_of_two() {
-            self.tells(is, w, yes.trailing_zeros() as u8, false);
-        }
+        self.decides(is, w, if cc == IntCC::Eq { one } else { ALL & !one });
         Some(is)
     }
 

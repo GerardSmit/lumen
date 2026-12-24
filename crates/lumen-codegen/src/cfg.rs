@@ -1,6 +1,6 @@
 //! Control-flow analyses: reverse postorder, dominators and natural-loop depth.
 
-use crate::ir::{Block, Function, Inst};
+use crate::ir::{Block, Function, Inst, InstData};
 
 /// Per-block lists in one allocation, indexed by block number.
 pub struct Adj {
@@ -441,7 +441,6 @@ pub(crate) fn native_layout(f: &Function, cfg: &Cfg) -> (Vec<Block>, Vec<bool>) 
 /// then falls through to the test and only the branch back to the body
 /// runs each iteration. A dedicated header can travel with its test.
 fn rotate_loops(f: &Function, cfg: &Cfg, order: &mut [Block]) {
-    use crate::ir::InstData;
     let branch = |b| {
         f.terminator(b)
             .is_some_and(|t| matches!(f.inst(t), InstData::Brif { .. }))
@@ -572,8 +571,7 @@ impl Ways<'_> {
     /// `blocks` in reverse postorder, the first one the start; they end at `ends`, or without any at
     /// the blocks nothing follows.
     fn unmark(&mut self, f: &mut Function, cfg: &Cfg, blocks: &[Block], ends: &[Block]) {
-        use crate::ir::InstData;
-        blocks.iter().for_each(|b| self.inside[b.index()] = true);
+            blocks.iter().for_each(|b| self.inside[b.index()] = true);
         for &b in blocks.iter().rev() {
             let data = &f.blocks[b.index()];
             let own = if data.cold && self.copied.get(b.index()) != Some(&true) {
@@ -696,6 +694,118 @@ pub(crate) fn loop_depths(f: &Function, cfg: &Cfg) -> Vec<u32> {
     depth
 }
 
+/// The share of a way that is rarely gone, and of one out of a loop, next to one that is as likely as others.
+const RARELY: f64 = 1.0 / 1024.0;
+const LEAVES: f64 = 1.0 / 7.0;
+/// The most iterations a loop is taken to run.
+const TRIPS: f64 = 64.0;
+/// Bounds of what a block is estimated to run.
+const OFTEN: f64 = (1u64 << 24) as f64;
+const SELDOM: f64 = RARELY * RARELY;
+
+/// How often blocks run, estimated from [`crate::ir::Odds`] and `cold` ones being rare.
+struct Flow<'a> {
+    cfg: &'a Cfg,
+    /// The ways on from each block, with their shares: `ways[of[b].0..of[b].1]`.
+    of: Vec<(u32, u32)>,
+    ways: Vec<(Block, f64)>,
+    /// How often each block runs.
+    often: Vec<f64>,
+    /// How often the loop a block heads is gone through each time; 1 for others.
+    turns: Vec<f64>,
+}
+
+impl Flow<'_> {
+    /// Go through `blocks`, in reverse postorder, the first one run once. How often it is come back to.
+    fn run(&mut self, blocks: &[Block]) -> f64 {
+        let Flow { cfg, of, ways, often, turns } = self;
+        blocks.iter().for_each(|b| often[b.index()] = 0.0);
+        let start = blocks[0];
+        let mut back = 0.0;
+        for &b in blocks {
+            let own = &mut often[b.index()];
+            *own = if b == start { 1.0 } else { (*own * turns[b.index()]).clamp(SELDOM, OFTEN) };
+            let own = *own;
+            let (from, to) = of[b.index()];
+            for &(s, share) in &ways[from as usize..to as usize] {
+                if s == start {
+                    back += own * share;
+                } else if !cfg.dominates(s, b) {
+                    often[s.index()] += own * share;
+                }
+            }
+        }
+        back
+    }
+}
+
+/// How often each block runs each time the function does, estimated.
+pub(crate) fn frequencies(f: &Function, cfg: &Cfg, cold: impl Fn(Block) -> bool) -> Vec<f64> {
+    let loops = cfg.natural_loops();
+    let n = f.blocks.len();
+    // The innermost loop of each block, and the loop around each.
+    const NONE: usize = usize::MAX;
+    let (mut inner, mut around) = (vec![NONE; n], vec![NONE; loops.len()]);
+    for (k, lp) in loops.iter().enumerate() {
+        for b in &lp.blocks {
+            // (Loops around others come after them.)
+            let mut at = inner[b.index()];
+            if at == NONE {
+                inner[b.index()] = k;
+            }
+            while at != NONE && at != k {
+                let next = around[at];
+                if next == NONE {
+                    around[at] = k;
+                }
+                at = next;
+            }
+        }
+    }
+    let within = |b: Block, l: usize| std::iter::successors(Some(inner[b.index()]), |&k| (k != NONE).then(|| around[k])).any(|k| k == l);
+    let mut flow = Flow { cfg, of: vec![(0, 0); n], ways: Vec::with_capacity(2 * n), often: vec![0.0; n], turns: vec![1.0; n] };
+    for &b in &cfg.rpo {
+        let Some(t) = f.terminator(b) else { continue };
+        let next = f.inst(t).successors();
+        let known = match f.inst(t) {
+            InstData::Brif { odds, .. } if odds.0 != 0 => Some(f64::from(odds.0) / 256.0),
+            _ => None,
+        };
+        let l = inner[b.index()];
+        let from = flow.ways.len();
+        let mut all = 0.0;
+        for (slot, c) in next.iter().enumerate() {
+            let share = match known {
+                _ if cold(c.block) && !cold(b) => RARELY,
+                Some(odds) => if slot == 0 { odds } else { 1.0 - odds },
+                _ if l != NONE && !within(c.block, l) => LEAVES,
+                _ => 1.0,
+            };
+            all += share;
+            flow.ways.push((c.block, share));
+        }
+        for (s, share) in &mut flow.ways[from..] {
+            // (A rare way stays one also when there is no other.)
+            if cold(b) || !cold(*s) {
+                *share /= all;
+            }
+        }
+        flow.of[b.index()] = (from as u32, flow.ways.len() as u32);
+    }
+    for lp in loops {
+        let head = &f.blocks[lp.header.index()];
+        let turns = match head.trips {
+            0 => 1.0 / (1.0 - flow.run(&lp.blocks).min(1.0 - 1.0 / TRIPS)),
+            n => f64::from(n),
+        };
+        flow.turns[lp.header.index()] = turns;
+    }
+    if !cfg.rpo.is_empty() {
+        flow.run(&cfg.rpo);
+    }
+    flow.often
+}
+
 /// Lower priority than the loop body, or explicitly marked cold. When
 /// every block leads to an exit only the explicit marks distinguish paths.
 pub(crate) fn slow_paths(f: &Function, cfg: &Cfg) -> Vec<bool> {
@@ -713,7 +823,6 @@ pub(crate) fn slow_paths(f: &Function, cfg: &Cfg) -> Vec<bool> {
 /// cycle. No path to such an edge is exit-only. All remaining successors
 /// are known in one backwards traversal, independent of layout order.
 pub fn cold_blocks(f: &Function, cfg: &Cfg, order: &[Block]) -> Vec<bool> {
-    use crate::ir::InstData;
     let mut cold = vec![false; f.blocks.len()];
     for &b in order {
         cold[b.index()] = cfg.is_reachable(b)

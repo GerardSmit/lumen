@@ -6,7 +6,7 @@ use crate::eval;
 use crate::ir::*;
 
 mod counter;
-pub(crate) use counter::{follow_small_counters, follow_whole_counters, lacks_door, whole_limits};
+pub(crate) use counter::{follow_small_counters, follow_whole_counters, lacks_door, tested_within, whole_limits};
 pub use counter::narrow_float_counters;
 
 #[derive(Clone, Copy)]
@@ -41,7 +41,7 @@ impl Edges {
     }
 }
 
-fn edge_arg(f: &Function, (p, slot): (Block, usize), index: usize) -> Value {
+pub(super) fn edge_arg(f: &Function, (p, slot): (Block, usize), index: usize) -> Value {
     f.resolve(f.inst(f.terminator(p).unwrap()).successors()[slot].args[index])
 }
 
@@ -76,7 +76,7 @@ fn bounds(
     step: u64,
 ) -> Option<u64> {
     let h = lp.header;
-    let InstData::Brif { cond, then, else_ } = f.inst(f.terminator(h)?) else {
+    let InstData::Brif { cond, then, else_, .. } = f.inst(f.terminator(h)?) else {
         return None;
     };
     let ValueDef::Result(test, 0) = f.values[cond.index()].def else {

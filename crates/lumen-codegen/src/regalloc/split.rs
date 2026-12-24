@@ -83,7 +83,7 @@ const CLOSER: usize = 2;
 /// Nodes looked at for one function, over all values and registers.
 const MAX_WORK: usize = 600_000;
 /// What the references of a value have to weigh: some in a loop.
-const LEAST: f64 = 16.0;
+const LEAST: f64 = 4.0;
 
 struct Node {
     block: u32,
@@ -276,11 +276,6 @@ pub(super) struct Output {
     pub pieces: Vec<Piece>,
 }
 
-/// What a block's references weigh: next to nothing in a rare one.
-pub(super) fn weight(depth: u32, cold: bool) -> f64 {
-    if cold { 8f64.powi(depth.min(3) as i32) / 1024.0 } else { 8f64.powi(depth.min(6) as i32) }
-}
-
 pub(super) fn split<I: MachInst>(input: &Input<'_, I>, assigned: &mut [Vec<(u32, u32, u32)>], used: &mut RegSet) -> Output {
     let Input { code, info, ops, op_start, clobbers, locs, seg_offsets, seg_items } = *input;
     let nv = locs.len();
@@ -295,7 +290,7 @@ pub(super) fn split<I: MachInst>(input: &Input<'_, I>, assigned: &mut [Vec<(u32,
     for (bi, b) in code.blocks.iter().enumerate() {
         first_node.push(nodes.len() as u32);
         let (mut start, mut call, mut leaves) = (use_pos(b.start), None, None);
-        let weight = weight(b.loop_depth, b.cold);
+        let weight = b.often;
         for i in b.start..b.end {
             node_of.push(nodes.len() as u32);
             let inst = &code.insts[i];

@@ -52,15 +52,16 @@ const MAX_TREE_WORDS: usize = 192;
 const MOST_RETURNS: usize = 5;
 /// How often a body evaluated in part has to get to a return that way.
 const USUAL: f32 = 0.7;
-/// Calls deep, counting the one run in place.
-const MAX_DEPTH: usize = 5;
+/// Calls deep, counting the one run in place, that a function of any length may be. With each call more only half
+/// as long a one: what runs there runs no less often, but there are more and more of them.
+const MAX_DEPTH: usize = 4;
 /// Code words of a function that takes less than a call of it, and how deep those may be.
 const SMALL: usize = 24;
 const DEEPEST: usize = 10;
 
 /// Whether `q` may run in place `depth` calls deep.
 pub(in crate::bytecode::jit) fn nests<L: Lang>(q: &Frozen<L>, depth: usize) -> bool {
-    depth < if q.code.len() <= SMALL { DEEPEST } else { MAX_DEPTH }
+    depth <= MAX_DEPTH || depth < DEEPEST && q.code.len() <= SMALL.max(MAX_WORDS >> (depth - MAX_DEPTH))
 }
 
 /// What a callee register holds while its body is evaluated.
@@ -361,6 +362,8 @@ struct Field {
     obj: Iv,
     key: Key,
     value: Iv,
+    /// The value is what the place of the field has, not what some function gave for it.
+    placed: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -1132,14 +1135,20 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     let out = |t: usize| body.ways.as_ref().is_some_and(|ways| !ways[t]);
                     let (yes, no) = (self.fb.create_block(), self.fb.create_block());
                     self.fb.brif(cond, yes, &[], no, &[]);
+                    if let Some((jumped, fell)) = q.jit.ways(at, i) {
+                        let (then, other) = if negate { (fell, jumped) } else { (jumped, fell) };
+                        self.fb.mark_odds(then, other);
+                    }
                     let (taken, fall) = if negate { (no, yes) } else { (yes, no) };
                     self.fb.switch_to_block(taken);
+                    self.went(cond, !negate);
                     if out(target) {
                         self.end_unusual(body, &s, target);
                     } else if rare != Some(target) || !self.end_strange(body, &s, (at, i), target, true) {
                         ways.to(target, (taken, s.clone()));
                     }
                     self.fb.switch_to_block(fall);
+                    self.went(cond, negate);
                     if out(next) {
                         self.end_unusual(body, &s, next);
                     } else if rare != Some(next) || !self.end_strange(body, &s, (at, i), next, false) {
@@ -1455,13 +1464,25 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             let own = s.owed.split_off(all);
             s.owed.extend(own.into_iter().filter(|&(w, words)| !self.is_plain_at(&words.layout, w, *b)));
         }
-        // A value of their own on each way stays that.
+        // A value of their own on each way stays that, as does one that needs no reference on some of them.
         for (joined, given) in &params {
             let Iv::Word(w, words) = *joined else { continue };
-            let find = |(v, (_, s)): (&Iv, &(Block, State))| s.owed[all..].iter().position(|o| Some(o.0) == v.word());
+            let find = |(v, (b, s)): (&Iv, &(Block, State))| {
+                let own = s.owed[all..].iter().position(|o| Some(o.0) == v.word());
+                let bare = || match *v {
+                    Iv::Word(w, words) => self.is_plain_at(&words.layout, w, *b),
+                    v => matches!(v, Iv::Num(_) | Iv::Nil | Iv::Bool(_)),
+                };
+                if own.is_some() || bare() { Some(own) } else { None }
+            };
             let Some(at) = given.iter().zip(&edges).map(find).collect::<Option<Vec<_>>>() else { continue };
+            if at.iter().all(Option::is_none) {
+                continue;
+            }
             for ((_, s), k) in edges.iter_mut().zip(at) {
-                s.owed.remove(all + k);
+                if let Some(k) = k {
+                    s.owed.remove(all + k);
+                }
             }
             owed.push((w, words));
         }
@@ -1693,7 +1714,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     needs.push(w);
                 }
             }
-            if goes.is_empty() && !(some && !needs.is_empty()) || needs.len() > goes.len() + usize::from(some) {
+            // (To pass on what goes takes a test of it later, a reference of what stays two counts.)
+            if goes.is_empty() && !(some && !needs.is_empty()) || 2 * needs.len() > goes.len() + 2 * usize::from(some) {
                 continue;
             }
             s.owed.truncate(same);
@@ -2061,7 +2083,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                         let addr = self.value_addr(obj, fs.tags, bail)?;
                         let read = |tr: &mut Self| tr.fb.name_field(key.name, |fb| (fs.get)(fb, cells, addr, bail));
                         let v = Iv::Word(self.field_word(cells, false, bail, read)?.0, fs.words);
-                        s.reads.push(Field { obj, key, value: v });
+                        s.reads.push(Field { obj, key, value: v, placed: true });
                         v
                     };
                     Self::set(s, dst as usize, result)?;
@@ -2079,7 +2101,9 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     };
                     let v = if negate {
                         let one = self.i32c(1);
-                        self.fb.binary(BinaryOp::Bxor, e, one)
+                        let not = self.fb.binary(BinaryOp::Bxor, e, one);
+                        self.negates(not, e);
+                        not
                     } else {
                         e
                     };
@@ -2129,6 +2153,11 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     Iv::Reg(r) => Some(Some(self.tag(r))),
                     Iv::Mem(p, o) => Some(Some(self.fb.load(MemKind::I32U8, p, o))),
                     Iv::Word(w, words) => {
+                        let null = self.spec.null_tag.filter(|_| i.aux & NIL_NULL != 0);
+                        let nils = 1 << self.spec.nil_tag | null.map_or(0, |t| 1 << t);
+                        if let Some(is) = self.among(&words.layout, w, nils) {
+                            return Some(Flow::Branch(is, negate, target));
+                        }
                         let nilw = self.nil_word(Iv::Nil, words)?;
                         let mut nil = self.fb.icmp(IntCC::Eq, w, nilw);
                         if let (true, Some(null)) = (i.aux & NIL_NULL != 0, self.spec.null_tag) {
@@ -2137,6 +2166,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                             let is_null = self.fb.icmp(IntCC::Eq, w, c);
                             nil = self.fb.binary(BinaryOp::Bor, nil, is_null);
                         }
+                        self.decides(nil, w, nils);
                         return Some(Flow::Branch(nil, negate, target));
                     }
                 };
@@ -2517,14 +2547,18 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                         };
                         let (number, tags) = fs.number(qp, i.k(), seen).map_or((None, fs.tags), |(get, tags)| (Some(get), tags));
                         let addr = self.value_addr(obj, tags, bail)?;
+                        let mut placed = true;
                         let v = match number {
                             Some(get) if (fs.kinds)(cells) == 0 => Iv::Num(self.leaf_num(get, cells, addr, qp, at, bail)?),
                             _ => match self.any_field(fs, cells, qp, i.k()) {
-                                Some((f, key)) => self.word_call(body, s, (at, at + i.len as usize, Some(ia)), f, Some(obj), &[key])?,
+                                Some((f, key)) => {
+                                    placed = false;
+                                    self.word_call(body, s, (at, at + i.len as usize, Some(ia)), f, Some(obj), &[key])?
+                                }
                                 None => Iv::Word(self.leaf_field(number, (cells, key.name), addr, qp, at, bail)?, fs.words),
                             },
                         };
-                        s.reads.push(Field { obj, key, value: v });
+                        s.reads.push(Field { obj, key, value: v, placed });
                         v
                     }
                 };
@@ -2653,8 +2687,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     let y = self.read(body, s, ic)?;
                     self.operand(y, bail)?
                 };
-                let bop = emit::float_op(ArithOp::of(op)?)?;
-                let v = self.fb.binary(bop, x, y);
+                let v = emit::float_arith(&mut self.fb, ArithOp::of(op)?, x, y)?;
                 Self::set(s, ia, Iv::Num(v))?;
             }
             Op::PowK if analyze::squares(q, &i) => {
@@ -3957,6 +3990,37 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         Some(is)
     }
 
+    /// The truthiness of the word `w`, which has one of the tags `may`, where those alone decide it: `yes` are
+    /// true and `no` are false, as are handles with a switch while that is off.
+    fn known_truth(&mut self, w: V, words: PackFns, may: u64, (mut yes, no): (u64, u64), bail: Block) -> Option<V> {
+        use crate::bytecode::jit::Truth;
+        let v = Iv::Word(w, words);
+        if may == 1 << self.spec.num_tag && words.layout.nans() {
+            let x = self.fb.convert(ConvOp::Bitcast, Type::F64, w);
+            return self.num_truth(x);
+        }
+        let mut given = false;
+        for t in (0..64).filter(|t| may >> t & 1 != 0) {
+            if let Truth::Flag(_, switch) = self.spec.truth_of(t) {
+                self.take_off(switch)?;
+                yes |= 1 << t;
+                given = true;
+            }
+        }
+        if may & !(yes | no) != 0 {
+            return None;
+        }
+        if given {
+            self.guard_given(bail);
+        }
+        if let Some(is) = self.among(&words.layout, w, yes & may) {
+            return Some(is);
+        }
+        let is = self.in_tags(v, yes & may)?;
+        self.decides(is, w, yes & may);
+        Some(is)
+    }
+
     /// The truthiness of `v` as an `I32` 0 / 1 when its tag decides it (`JitSpec::truth`);
     /// another value bails.
     fn iv_truth(&mut self, v: Iv, bail: Block) -> Option<V> {
@@ -3984,6 +4048,12 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             Iv::Bool(_) => return None,
             _ => {}
         }
+        let may = self.fb.current_block().and_then(|b| self.tags_at(v, b)).unwrap_or(u64::MAX);
+        if let Iv::Word(w, words) = v {
+            if let Some(is) = self.known_truth(w, words, may, (tmask, fmask), bail) {
+                return Some(is);
+            }
+        }
         let join = self.fb.create_block();
         let res = self.fb.append_block_param(join, Type::I32);
         match v {
@@ -4002,7 +4072,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 let hi = self.fb.binary(BinaryOp::Band, w, npm);
                 for (t, &bw) in lay.by_tag.iter().enumerate().take(64) {
                     let t = t as u8;
-                    if t == lay.num_tag || bw == lay.hole || lay.by_tag.iter().filter(|&&x| x == bw).count() != 1 {
+                    if may >> t & 1 == 0 || t == lay.num_tag || bw == lay.hole || lay.by_tag.iter().filter(|&&x| x == bw).count() != 1 {
                         continue;
                     }
                     let val = if t == bool_tag && spec.truth_of(t) == Truth::Bool {
@@ -4027,7 +4097,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                         Truth::Len(off) => (off, None),
                         _ => continue,
                     };
-                    if bw == lay.hole || lay.by_tag.iter().filter(|&&x| x == bw).count() != 1 {
+                    if may >> t & 1 == 0 || bw == lay.hole || lay.by_tag.iter().filter(|&&x| x == bw).count() != 1 {
                         continue;
                     }
                     let c = self.i64c(bw as i64);
@@ -4337,7 +4407,12 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 if loose.is_some() && !one.unmade() {
                     self.guard_given(bail);
                 }
-                return self.unless_top(w, words, alike, |t| t.in_tags(other, alike));
+                if let Some(is) = self.among(&words.layout, w, alike) {
+                    return Some(is);
+                }
+                let is = self.unless_top(w, words, alike, |t| t.in_tags(other, alike))?;
+                self.decides(is, w, alike);
+                return Some(is);
             }
         }
         if let (Iv::Num(n), Iv::Word(w, words)) | (Iv::Word(w, words), Iv::Num(n)) = (x, y) {
@@ -4824,7 +4899,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             None => (set.plain_ref)(fb, cells, addr, bail),
         })?;
         s.reads.retain(|r| !r.key.may_alias(key));
-        s.reads.push(Field { obj, key, value: v });
+        s.reads.push(Field { obj, key, value: v, placed: true });
         s.writes.push(Write::Field { obj, key, at, word });
         Some(())
     }

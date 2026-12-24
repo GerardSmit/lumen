@@ -479,7 +479,7 @@ impl Emitter<'_> {
         let term = f.terminator(x).ok_or("wasm: block without terminator")?;
         match f.inst(term) {
             InstData::Jump { dest } => self.branch(x, dest),
-            InstData::Brif { cond, then, else_ } => {
+            InstData::Brif { cond, then, else_, .. } => {
                 // A plain `br` arm (label target, no copies) becomes a `br_if`.
                 if let Some(frame) = self.plain_br(x, then) {
                     self.condition(*cond, false)?;

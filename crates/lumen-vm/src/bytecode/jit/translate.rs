@@ -336,7 +336,7 @@ struct Tr<'a, 'f, L: Lang> {
     /// The word being stored is owned already.
     own_word: bool,
     /// What conditions tell of words ([`Tr::tells`]).
-    proofs: lumen_common::fasthash::FastMap<u32, (V, u64)>,
+    proofs: lumen_common::fasthash::FastMap<u32, known::Proof>,
     /// What evaluates runs of the function's instructions on values (see `inline::stretch`).
     stretch: inline::Stretching,
     on_words: inline::OnWords,
@@ -2622,10 +2622,15 @@ impl<L: Lang> Tr<'_, '_, L> {
         let b = self.to(pc);
         self.fb.jump(b, &[]);
     }
-    fn branch(&mut self, cond: V, then_pc: usize, else_pc: usize) {
+    /// The conditional jump `insn` at `pc`, on to `then_pc` when `cond`.
+    fn branch(&mut self, pc: usize, insn: &Insn, cond: V, then_pc: usize, else_pc: usize) {
         let t = self.to(then_pc);
         let e = self.to(else_pc);
         self.fb.brif(cond, t, &[], e, &[]);
+        if let Some((jumped, fell)) = self.p.jit.ways(pc, *insn) {
+            let (yes, no) = if insn.target(pc) == Some(then_pc) { (jumped, fell) } else { (fell, jumped) };
+            self.fb.mark_odds(yes, no);
+        }
     }
 
     /// Have memory for all handlers that the frame may have at once, where that is known, so that
@@ -3595,8 +3600,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 let z = if op == Op::PowK && analyze::squares(self.p, insn) {
                     self.fb.binary(BinaryOp::Fmul, x, x)
                 } else if self.spec.is_ieee(aop) {
-                    let bop = emit::float_op(aop).ok_or_else(|| format!("{aop:?} is not an IEEE operation"))?;
-                    self.fb.binary(bop, x, y)
+                    emit::float_arith(&mut self.fb, aop, x, y).ok_or_else(|| format!("{aop:?} is not an IEEE operation"))?
                 } else if let (ArithOp::Mod, Some(fm)) = (aop, self.spec.float_mod) {
                     self.float_mod(fm, x, y)
                 } else {
@@ -3704,9 +3708,9 @@ impl<L: Lang> Tr<'_, '_, L> {
                 let t = self.truth(a, pc);
                 let target = insn.target(pc).ok_or("jump target")?;
                 if op == Op::JumpIf {
-                    self.branch(t, target, next);
+                    self.branch(pc, insn, t, target, next);
                 } else {
-                    self.branch(t, next, target);
+                    self.branch(pc, insn, t, next, target);
                 }
             }
             Op::JumpIfNil => {
@@ -3723,9 +3727,9 @@ impl<L: Lang> Tr<'_, '_, L> {
                     nil = self.fb.select(nil, nil, is_null);
                 }
                 if insn.aux & CMP_NEGATE != 0 {
-                    self.branch(nil, next, target);
+                    self.branch(pc, insn, nil, next, target);
                 } else {
-                    self.branch(nil, target, next);
+                    self.branch(pc, insn, nil, target, next);
                 }
             }
             Op::JumpIfEq | Op::JumpIfNe | Op::JumpIfLt | Op::JumpIfLe | Op::JumpIfGt | Op::JumpIfGe => {
@@ -3788,9 +3792,9 @@ impl<L: Lang> Tr<'_, '_, L> {
                     self.cmp_helper(pc, a, y)
                 };
                 if negate {
-                    self.branch(t, next, target);
+                    self.branch(pc, insn, t, next, target);
                 } else {
-                    self.branch(t, target, next);
+                    self.branch(pc, insn, t, target, next);
                 }
             }
             Op::Call if c == 2 && self.def_kind(a) == Kind::Num => {
@@ -3823,7 +3827,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 let step = self.int_in(a + 1, pc);
                 let i = self.int_in(a + 2, pc);
                 let go = emit::within_limit(&mut self.fb, step, i, lim, true);
-                self.branch(go, next, insn.target(pc).ok_or("for target")?);
+                self.branch(pc, insn, go, next, insn.target(pc).ok_or("for target")?);
             }
             Op::ForNLoop if analyze::int_loop(&self.kv, a, !self.widened(pc), self.int_fb(pc)) && self.int_index(a + 2, pc) => {
                 let lim = self.int_in(a, pc);
@@ -3846,7 +3850,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 let step = self.num_in(a + 1, pc);
                 let i = self.num_in(a + 2, pc);
                 let go = emit::within_limit(&mut self.fb, step, i, lim, true);
-                self.branch(go, next, insn.target(pc).ok_or("for target")?);
+                self.branch(pc, insn, go, next, insn.target(pc).ok_or("for target")?);
             }
             Op::ForNLoop => {
 
@@ -5758,7 +5762,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         if let Some(t) = branch {
             let three = self.i32c(3);
             let jump = self.fb.icmp(IntCC::Eq, st, three);
-            self.branch(jump, t, next);
+            self.branch(pc, insn, jump, t, next);
         }
         Ok(())
     }

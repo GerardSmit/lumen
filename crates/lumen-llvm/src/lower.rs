@@ -689,6 +689,7 @@ impl Lower<'_> {
                 cond,
                 ref then,
                 ref else_,
+                ..
             } => {
                 (api.LLVMBuildCondBr)(
                     b,

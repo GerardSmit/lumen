@@ -1220,7 +1220,7 @@ impl Lower<'_, '_, '_> {
     /// `op` on two doubles as the runtime's float arithmetic computes it. Only for an operator
     /// [`Self::float_arith_known`] accepts.
     fn float_arith(&mut self, op: ArithOp, x: Value, y: Value, miss: Option<Block>) -> Result<Value, String> {
-        if let Some(float) = emit::float_op(op) { return Ok(self.b.binary(float, x, y)); }
+        if let Some(v) = emit::float_arith(&mut self.b, op, x, y) { return Ok(v); }
         if op == ArithOp::Pow {
             let pair = super::native::Pair::power(self.rules);
             let f = pair.import(self.build, &mut self.b, &mut self.refs)?;

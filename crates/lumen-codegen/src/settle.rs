@@ -209,7 +209,7 @@ fn settle(func: &mut Function, cfg: &Cfg, lp: &Loop, copy: Fast) -> bool {
         if !lp.latches.iter().all(|&l| cfg.dominates(b, l)) {
             continue;
         }
-        let Some(&InstData::Brif { cond, ref then, ref else_ }) = func.terminator(b).map(|t| func.inst(t)) else {
+        let Some(&InstData::Brif { cond, ref then, ref else_, .. }) = func.terminator(b).map(|t| func.inst(t)) else {
             continue;
         };
         let stays = match (inside(then.block), inside(else_.block)) {
@@ -263,6 +263,7 @@ fn settle(func: &mut Function, cfg: &Cfg, lp: &Loop, copy: Fast) -> bool {
             cond,
             then: BlockCall { block: next, args: ValueList::new() },
             else_: BlockCall { block: copy.fail, args: past.into() },
+            odds: Odds::default(),
         });
         func.blocks[cur.index()].insts.push(br);
         let at = func.layout.iter().position(|&b| b == cur).map_or(func.layout.len(), |k| k + 1);

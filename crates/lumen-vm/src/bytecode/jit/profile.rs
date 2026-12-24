@@ -386,6 +386,13 @@ pub(super) trait Samples {
         first == Some(true)
     }
 
+    /// How often the conditional jump `insn` at `pc` jumped and how often it fell through; `None` for another
+    /// instruction and one that never ran.
+    fn ways(&self, pc: usize, insn: Insn) -> Option<(u32, u32)> {
+        let (fell, jumped) = self.branch_counts(pc, insn);
+        (counted(insn) && fell + jumped != 0).then_some((jumped, fell))
+    }
+
     /// The share of the runs of the conditional jump `insn` at `pc` that jumped; `None` for
     /// another instruction and one that never ran.
     fn jumped(&self, pc: usize, insn: Insn) -> Option<f32> {

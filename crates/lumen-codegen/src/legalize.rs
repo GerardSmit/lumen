@@ -556,6 +556,7 @@ fn brif(func: &mut Function, from: Block, cond: Value, then: Block, else_: Block
                 block: else_,
                 args: ValueList::new(),
             },
+            odds: Odds::default(),
         },
     );
 }
@@ -803,7 +804,7 @@ fn convert_for_tests(func: &mut Function) {
     }
     for b in func.layout.clone() {
         let Some(t) = func.terminator(b) else { continue };
-        let InstData::Brif { cond, then, else_ } = func.inst(t).clone() else { continue };
+        let InstData::Brif { cond, then, else_, .. } = func.inst(t).clone() else { continue };
         if func.blocks[b.index()].cold || !func.blocks[else_.block.index()].cold || into[then.block.index()] != 1 {
             continue;
         }
@@ -844,7 +845,7 @@ fn convert_for_tests(func: &mut Function) {
                 all = append(func, from, InstData::Binary { op: BinaryOp::Band, args: [all, one] }).unwrap();
             }
             let next = new_block_after(func, from);
-            let data = InstData::Brif { cond: all, then: BlockCall { block: next, args: ValueList::new() }, else_: else_.clone() };
+            let data = InstData::Brif { cond: all, then: BlockCall { block: next, args: ValueList::new() }, else_: else_.clone(), odds: Odds::default() };
             append(func, from, data);
             from = next;
         }
@@ -861,7 +862,7 @@ fn convert_for_tests(func: &mut Function) {
             brif(func, from, small, fast, odd);
             jump(func, fast, join, vec![wide]);
             let is = number(func, odd, x);
-            append(func, odd, InstData::Brif { cond: is, then: BlockCall { block: slow, args: ValueList::new() }, else_: else_.clone() });
+            append(func, odd, InstData::Brif { cond: is, then: BlockCall { block: slow, args: ValueList::new() }, else_: else_.clone(), odds: Odds::default() });
             let r = reduced(func, slow, x).1;
             jump(func, slow, join, vec![r]);
             let one = func.append_block_param(join, Type::I64);

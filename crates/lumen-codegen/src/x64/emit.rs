@@ -655,7 +655,16 @@ impl<'a> Emitter<'a> {
         let mut last = None;
         // Behind it only what rarely runs.
         let cut = self.code.blocks.iter().rposition(|b| !b.cold).map_or(nb, |b| b + 1);
-        for bi in 0..nb {
+        let mut order = crate::machinst::emission_order(&self.code.blocks, &self.fwd, cut);
+        let mut place = vec![usize::MAX; nb];
+        order.extend(cut..nb);
+        order.iter().enumerate().for_each(|(k, &b)| place[b] = k);
+        // (No code comes to them.)
+        for bi in (0..cut).filter(|&b| skip[b]) {
+            let l = self.blocks[bi];
+            self.a.bind(l);
+        }
+        for (at, &bi) in order.iter().enumerate() {
             if bi == cut {
                 self.edge_moves(false);
                 self.pool();
@@ -668,10 +677,11 @@ impl<'a> Emitter<'a> {
                 self.a.bind(l);
                 continue;
             }
-            self.next = (bi + 1..nb).find(|&b| !skip[b]).filter(|&b| bi >= cut || b < cut).unwrap_or(nb);
+            self.next = order[at + 1..].iter().copied().find(|&b| !skip[b]).filter(|&b| bi >= cut || b < cut).unwrap_or(nb);
             if self.alignment > 1
                 && self.code.blocks.iter().enumerate().any(|(from, block)| {
-                    from >= bi
+                    place[from] != usize::MAX
+                        && place[from] >= at
                         && self.code.insts[block.start..block.end]
                             .iter()
                             .any(|i| match i {

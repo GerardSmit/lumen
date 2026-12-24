@@ -6,6 +6,7 @@
 //! places where ways meet: loops inside of others, their copies, a step that only some iterations
 //! make. Numbers that meet are kept in the same way, when more is done with them that takes integers
 //! than that takes an F64.
+use super::induction::tested_within;
 use super::{const_of, incoming_all, remove_params, signed_float_condition, Constants};
 use crate::cfg::Cfg;
 use crate::ir::*;
@@ -85,7 +86,11 @@ fn reach_within(f: &Function, cfg: &Cfg, v: Value, depth: u32, open: &mut Vec<Va
                         continue;
                     };
                     if f.resolve(arg) != v {
-                        most = most.max(reach_within(f, cfg, arg, depth - 1, open, left));
+                        let mut size = reach_within(f, cfg, arg, depth - 1, open, left);
+                        if size == NONE && !short {
+                            size = fits(tested_within(f, cfg, arg, p));
+                        }
+                        most = most.max(size);
                     }
                 }
             }
@@ -218,7 +223,7 @@ impl Limits {
         let mut limits = Limits(FastMap::default());
         let mut all = Vec::new();
         for &b in cfg.rpo.iter().filter(|_| !of.is_empty()) {
-            let Some(&InstData::Brif { cond, ref then, ref else_ }) = f.terminator(b).map(|t| f.inst(t)) else { continue };
+            let Some(&InstData::Brif { cond, ref then, ref else_, .. }) = f.terminator(b).map(|t| f.inst(t)) else { continue };
             for (to, holds) in [(then.block, true), (else_.block, false)] {
                 if then.block == else_.block || cfg.preds[to.index()].len() != 1 {
                     continue;
@@ -944,7 +949,7 @@ pub(crate) fn test_door(f: &mut Function, door: &Door, all: &[Value], past: &[Va
     }
     let next = f.create_block();
     let args = past.iter().map(|&a| f.resolve(a)).collect();
-    let br = f.make_inst(InstData::Brif { cond: every, then: BlockCall { block: next, args: ValueList::new() }, else_: BlockCall { block: *fail, args } });
+    let br = f.make_inst(InstData::Brif { cond: every, then: BlockCall { block: next, args: ValueList::new() }, else_: BlockCall { block: *fail, args }, odds: Odds::default() });
     f.blocks[from.index()].insts.push(br);
     f.blocks[next.index()].insts.push(enter);
     let at = f.layout.iter().position(|b| b == from).map_or(f.layout.len(), |k| k + 1);

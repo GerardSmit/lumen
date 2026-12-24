@@ -235,12 +235,56 @@ pub struct VBlock {
     pub start: usize,
     pub end: usize,
     pub succs: Vec<usize>,
-    pub loop_depth: u32,
+    /// How often it runs each time the function does, estimated.
+    pub often: f64,
     /// Rarely executed (a slow path or exit). Calls here do not block the caller-saved
     /// registers of values live across them: the emitter saves and restores those registers
     /// around the call instead (see [crate::regalloc::Allocation::call_saves]). Only backends
     /// whose emitter does that set it.
     pub cold: bool,
+}
+
+/// The order to emit the first `cut` of `blocks` in, so that the ways gone most go on in the block behind. A
+/// branch to a block goes to the one `goes` says; those that it leads past are not in the order.
+pub(crate) fn emission_order(blocks: &[VBlock], goes: &[usize], cut: usize) -> Vec<usize> {
+    const NONE: usize = usize::MAX;
+    let there = |b: usize| b < cut && (b == 0 || goes[b] == b);
+    let mut preds = vec![0u32; blocks.len()];
+    blocks.iter().for_each(|b| b.succs.iter().for_each(|&s| preds[s] += 1));
+    let mut ways: Vec<(f64, usize, usize)> = Vec::new();
+    for (b, block) in blocks[..cut].iter().enumerate().filter(|&(b, _)| there(b)) {
+        // What only this block leads to runs as often as the way there is gone. The others share the rest.
+        let own = |s: usize| (preds[s] == 1).then_some(blocks[s].often);
+        let known: f64 = block.succs.iter().filter_map(|&s| own(s)).sum();
+        let shared: f64 = block.succs.iter().filter(|&&s| own(s).is_none()).map(|&s| blocks[s].often).sum();
+        for &s in &block.succs {
+            let share = own(s).unwrap_or_else(|| (block.often - known).max(0.0) * blocks[s].often / shared.max(f64::MIN_POSITIVE));
+            let to = goes[s];
+            if there(to) && to != 0 && to != b {
+                ways.push((share, b, to));
+            }
+        }
+    }
+    // Of ways gone as often, the one to the block that is next as they are.
+    ways.sort_by(|x, y| y.0.total_cmp(&x.0).then_with(|| (y.2 > y.1).cmp(&(x.2 > x.1))).then_with(|| x.2.abs_diff(x.1).cmp(&y.2.abs_diff(y.1))));
+    let (mut next, mut first, mut led) = (vec![NONE; cut], (0..cut).collect::<Vec<_>>(), vec![false; cut]);
+    // By the first block of a chain: its last.
+    let mut last: Vec<usize> = (0..cut).collect();
+    for (_, b, to) in ways {
+        if next[b] != NONE || led[to] || first[b] == to {
+            continue;
+        }
+        (next[b], led[to]) = (to, true);
+        let head = first[b];
+        last[head] = last[to];
+        let end = last[to];
+        first[end] = head;
+    }
+    let mut order = Vec::with_capacity(cut);
+    for head in (0..cut).filter(|&b| there(b) && !led[b]) {
+        order.extend(std::iter::successors(Some(head), |&b| (next[b] != NONE).then(|| next[b])));
+    }
+    order
 }
 
 /// Lowered code for one function.
@@ -287,8 +331,8 @@ impl<I: MachInst> fmt::Display for VCode<I> {
         for (bi, b) in self.blocks.iter().enumerate() {
             writeln!(
                 f,
-                "vblock{bi}{:?} (depth {}) -> {:?}:",
-                b.params, b.loop_depth, b.succs
+                "vblock{bi}{:?} (often {}) -> {:?}:",
+                b.params, b.often, b.succs
             )?;
             for i in b.start..b.end {
                 writeln!(f, "  {i:4}: {:?}", self.insts[i])?;

@@ -191,7 +191,7 @@ pub(super) fn join_value(
     for (&p, arg) in preds.iter().zip(&mut args) {
         let fact = ends[p.index()]
             .iter()
-            .find(|e| e.addr == load.addr && e.offset == load.offset && e.kind == load.kind);
+            .find(|e| f.resolve(e.addr) == load.addr && e.offset == load.offset && e.kind == load.kind);
         *arg = fact.map(|e| f.resolve(e.value));
         let cold = f.blocks[p.index()].cold;
         usual |= arg.is_some() && !cold;

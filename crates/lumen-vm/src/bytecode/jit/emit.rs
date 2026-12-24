@@ -55,6 +55,16 @@ pub fn float_op(op: ArithOp) -> Option<BinaryOp> {
     })
 }
 
+/// `x op y` on floats, for the operations that [`float_op`] has. Less zero, a number stays what it is: that is
+/// how a language without a conversion of its own writes one.
+pub fn float_arith(fb: &mut FunctionBuilder<'_>, op: ArithOp, x: Value, y: Value) -> Option<Value> {
+    let operation = float_op(op)?;
+    if op == ArithOp::Sub && fb.func.const_bits(y) == Some(0) {
+        return Some(x);
+    }
+    Some(fb.binary(operation, x, y))
+}
+
 /// The wrapping integer operation of `op`.
 pub fn wrapping_op(op: ArithOp) -> Option<BinaryOp> {
     Some(match op {

@@ -90,7 +90,7 @@ struct Run {
 fn run(f: &Function, cfg: &Cfg, b: Block, slot: usize, fixed: impl Fn(Value) -> bool) -> Option<Run> {
     let rare = |c: &BlockCall| f.blocks[c.block.index()].cold;
     let branch = |b: Block| match f.inst(f.terminator(b)?) {
-        InstData::Brif { cond, then, else_ } if then.block != else_.block => Some((*cond, [then, else_])),
+        InstData::Brif { cond, then, else_, .. } if then.block != else_.block => Some((*cond, [then, else_])),
         _ => None,
     };
     let (cond, to) = branch(b).filter(|(cond, _)| fixed(*cond))?;
@@ -145,7 +145,7 @@ impl Run {
         let to = |block| BlockCall { block, args: ValueList::new() };
         let test = |s: &Step, on: BlockCall| {
             let (then, else_) = if s.slot == 0 { (s.off.clone(), on) } else { (on, s.off.clone()) };
-            InstData::Brif { cond: s.cond, then, else_ }
+            InstData::Brif { cond: s.cond, then, else_, odds: Odds::default() }
         };
         let mut on = self.on;
         for s in self.steps.iter().rev().filter(|s| !s.fixed) {
@@ -169,7 +169,7 @@ impl Run {
             off = to(which);
         }
         if let Some(t) = f.terminator(b) {
-            f.insts[t.index()] = InstData::Brif { cond: all, then: on, else_: off };
+            f.insts[t.index()] = InstData::Brif { cond: all, then: on, else_: off, odds: Odds::default() };
         }
     }
 }

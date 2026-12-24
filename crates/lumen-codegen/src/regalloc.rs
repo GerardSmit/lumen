@@ -14,7 +14,7 @@
 //! Selection follows the RyuJIT order in simplified form: the hinted register (move source,
 //! fixed operand) if free, then the allocation order (caller-saved first). When nothing is free, a
 //! value takes the register of values that are together used less often than it is (a use counts
-//! `8^loop_depth`, and next to nothing in cold blocks), or of ones that are used less often for the
+//! as often as its block runs, see [`crate::cfg::frequencies`]), or of ones that are used less often for the
 //! time they are live: one register serves many short values of a loop. Values that lose their
 //! register look for another one. What has none in the end goes to the stack, and gets
 //! registers for parts of its life ([`split`]), on targets whose emitter knows of them.
@@ -272,7 +272,7 @@ pub fn allocate<I: MachInst>(code: &VCode<I>, info: &RegInfo) -> Allocation {
         hi[v.index()] = hi[v.index()].max(p);
     };
     for (bi, b) in code.blocks.iter().enumerate() {
-        let w = split::weight(b.loop_depth, b.cold);
+        let w = b.often;
         let entry = use_pos(b.start);
         let exit = def_pos(b.end - 1);
         for &p in &b.params {

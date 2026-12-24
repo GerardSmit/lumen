@@ -135,7 +135,7 @@ pub fn run(func: &Function, env: &mut dyn Env, args: &[u64]) -> Result<Vec<u64>,
                     }
                 }
                 InstData::Jump { dest } => next = Some(dest),
-                InstData::Brif { cond, then, else_ } => {
+                InstData::Brif { cond, then, else_, .. } => {
                     next = Some(if get(&vals, *cond) as u32 != 0 {
                         then
                     } else {

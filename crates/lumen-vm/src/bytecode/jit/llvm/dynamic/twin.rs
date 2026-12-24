@@ -2142,7 +2142,7 @@ impl Numbers<'_, '_> {
                 let bad = self.b.fcmp(FloatCC::Eq, y, zero);
                 self.bail_if(bad);
             }
-            if let Some(float) = emit::float_op(op) { return self.b.binary(float, x, y); }
+            if let Some(v) = emit::float_arith(&mut self.b, op, x, y) { return v; }
             return match op {
                 ArithOp::IDiv => {
                     let q = self.b.binary(Bin::Fdiv, x, y);

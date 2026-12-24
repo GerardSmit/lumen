@@ -19,6 +19,7 @@ mod flow;
 mod gather;
 pub(crate) mod induction;
 pub(crate) mod integers;
+mod lockstep;
 mod place;
 pub use induction::narrow_float_counters;
 pub(crate) mod memory;
@@ -400,6 +401,11 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
         // What nothing reads would keep what it reads out of the exits.
         pass!("dce", dce(func));
         pass!("sink", sink_into_exits(func, &mut cfg));
+        let graph = cfg.get_or_insert_with(|| Cfg::new(func));
+        if pass!("lockstep", lockstep::one_counter(func, graph)) {
+            pass!("dce", dce(func));
+            pass!("sink", sink_into_exits(func, &mut cfg));
+        }
     }
     if !fast && func.layout.len() > 1 {
         let graph = cfg.get_or_insert_with(|| Cfg::new(func));
@@ -570,9 +576,10 @@ pub fn invert_negated_branches(func: &mut Function) -> bool {
                 _ => continue,
             },
         };
-        if let InstData::Brif { cond, then, else_ } = &mut func.insts[t.index()] {
+        if let InstData::Brif { cond, then, else_, odds } = &mut func.insts[t.index()] {
             *cond = inner;
             std::mem::swap(then, else_);
+            *odds = odds.flipped();
             changed = true;
         }
     }
@@ -605,7 +612,7 @@ fn incoming_condition(func: &Function, cfg: &Cfg, b: Block) -> Option<(Value, bo
     if b == func.entry() {
         return None;
     }
-    let InstData::Brif { cond, then, else_ } = func.inst(func.terminator(pred)?) else {
+    let InstData::Brif { cond, then, else_, .. } = func.inst(func.terminator(pred)?) else {
         return None;
     };
     let taken = then.block == b;
@@ -1318,6 +1325,14 @@ fn forward_loads(func: &mut Function, cfg_slot: &mut Option<Cfg>, level: OptLeve
     let mut changed = false;
     let mut removed: Vec<Inst> = Vec::new();
     let mut join_budget = if speed { KNOWN_MOST } else { 16 };
+    let mut heads = vec![false; func.blocks.len()];
+    for &b in cfg.rpo.iter().filter(|_| speed) {
+        heads[b.index()] = cfg.preds[b.index()].iter().any(|p| cfg.rpo_index[p.index()] >= cfg.rpo_index[b.index()]);
+    }
+    // The loop header whose memory each block ends with, if nothing on the one way from there wrote any, and
+    // the loads of that: what they read may come with each turn.
+    let mut since: Vec<Option<Block>> = vec![None; func.blocks.len()];
+    let mut carried: Vec<(Block, Block, Inst, Known)> = Vec::new();
     for &b in &cfg.rpo {
         let preds = &cfg.preds[b.index()];
         let mut merge = false;
@@ -1325,7 +1340,7 @@ fn forward_loads(func: &mut Function, cfg_slot: &mut Option<Cfg>, level: OptLeve
         let mut known = match &cfg.preds[b.index()] {
             [p] if !local && cfg.rpo_index[p.index()] < cfg.rpo_index[b.index()] => {
                 // The last block to go on from there may change the facts where they are.
-                if cfg.succs[p.index()].iter().all(|s| cfg.rpo_index[s.index()] <= cfg.rpo_index[b.index()]) {
+                if cfg.succs[p.index()].iter().all(|s| cfg.rpo_index[s.index()] <= cfg.rpo_index[b.index()] && !heads[s.index()]) {
                     std::mem::replace(&mut ends[p.index()], none.clone())
                 } else {
                     ends[p.index()].clone()
@@ -1350,9 +1365,19 @@ fn forward_loads(func: &mut Function, cfg_slot: &mut Option<Cfg>, level: OptLeve
             }
             _ => none.clone(),
         };
+        let mut head = match &cfg.preds[b.index()] {
+            _ if heads[b.index()] => Some(b),
+            [p] => since[p.index()],
+            _ => None,
+        };
         removed.clear();
         for k in 0..func.blocks[b.index()].insts.len() {
             let inst = func.blocks[b.index()].insts[k];
+            if head.is_some() && !matches!(func.inst(inst), InstData::Load { .. } | InstData::Prefetch { .. } | InstData::TrapIf { .. })
+                && !func.inst(inst).is_pure() && !func.inst(inst).is_terminator()
+            {
+                head = None;
+            }
             match *func.inst(inst) {
                 InstData::Load { kind, addr, offset } => {
                     let result = func.results(inst)[0];
@@ -1401,6 +1426,9 @@ fn forward_loads(func: &mut Function, cfg_slot: &mut Option<Cfg>, level: OptLeve
                                 changed = true;
                                 join_budget -= 1;
                             }
+                        }
+                        if let Some(h) = head.filter(|_| removed.last() != Some(&inst)) {
+                            carried.push((h, b, inst, fact));
                         }
                         Rc::make_mut(&mut known).push(fact);
                     }
@@ -1480,8 +1508,22 @@ fn forward_loads(func: &mut Function, cfg_slot: &mut Option<Cfg>, level: OptLeve
             }
         }
         remove_in_order(&mut func.blocks[b.index()].insts, &removed);
+        since[b.index()] = head;
         if !local && !cfg.succs[b.index()].is_empty() {
             ends[b.index()] = known;
+        }
+    }
+    for (h, b, inst, mut fact) in carried {
+        fact.addr = func.resolve(fact.addr);
+        let preds = &cfg.preds[h.index()];
+        let has = |p: &Block| ends[p.index()].iter().any(|e| func.resolve(e.addr) == fact.addr && e.offset == fact.offset && e.kind == fact.kind);
+        if preds.len() > memory::WAYS || !preds.iter().all(has) {
+            continue;
+        }
+        if let Some(v) = memory::join_value(func, &ends, preds, h, inst, &fact) {
+            func.replace_uses(func.results(inst)[0], v);
+            func.blocks[b.index()].insts.retain(|&i| i != inst);
+            changed = true;
         }
     }
     func.resolve_aliases();
@@ -2118,7 +2160,7 @@ fn gvn_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) {
 
             // Branch folding.
             match func.inst(inst) {
-                InstData::Brif { cond, then, else_ } => {
+                InstData::Brif { cond, then, else_, .. } => {
                     let folded = if let Some(c) = const_of(func, *cond) {
                         Some(if c as u32 != 0 { then } else { else_ })
                     } else if let Some(&Some(t)) = facts.get(func.resolve(*cond).index()) {
@@ -2365,7 +2407,7 @@ fn carry_facts(func: &mut Function, inst: Inst, facts: &[Option<bool>], constant
     };
     match &mut data {
         InstData::Jump { dest } => pass(func, dest, None),
-        InstData::Brif { cond, then, else_ } => {
+        InstData::Brif { cond, then, else_, .. } => {
             let cond = func.resolve(*cond);
             pass(func, then, Some((cond, true)));
             pass(func, else_, Some((cond, false)));
@@ -2611,11 +2653,12 @@ fn split_ways_out(func: &mut Function, cfg: &Cfg) -> bool {
             }
         }
     }
+    let made = depths_made(func, cfg, &depth);
     let moves = |func: &Function, v: Value, rare: bool| {
         passed[v.index()]
             && (!wanted[v.index()] || rare && free[v.index()])
             && const_of(func, v).is_none()
-            && matches!(func.values[v.index()].def, ValueDef::Result(i, 0) if func.inst(i).is_pure() && func.results(i).len() == 1 && (rare || takes_one(func, i)))
+            && matches!(func.values[v.index()].def, ValueDef::Result(i, 0) if func.inst(i).is_pure() && func.results(i).len() == 1 && (rare || takes_one(func, i, &made, made[v.index()])))
     };
     let mut changed = false;
     for &b in cfg.rpo.iter().filter(|b| !cold[b.index()]) {
@@ -2639,10 +2682,21 @@ fn split_ways_out(func: &mut Function, cfg: &Cfg) -> bool {
     changed
 }
 
-/// Whether `i` keeps no more values than the one it makes, constants aside.
-fn takes_one(func: &Function, i: Inst) -> bool {
+/// How many loops are around what makes each value.
+fn depths_made(func: &Function, cfg: &Cfg, depth: &[u32]) -> Vec<u32> {
+    let mut made = vec![0; func.values.len()];
+    for &b in &cfg.rpo {
+        let block = &func.blocks[b.index()];
+        block.params.iter().chain(block.insts.iter().flat_map(|&i| func.results(i))).for_each(|v| made[v.index()] = depth[b.index()]);
+    }
+    made
+}
+
+/// Whether `i`, with `deep` loops around it, keeps no more values than the one it makes: a constant is none,
+/// and what comes from outside of the loop is there all through it anyway. `made` is from [`depths_made`].
+fn takes_one(func: &Function, i: Inst, made: &[u32], deep: u32) -> bool {
     let mut kept = 0;
-    func.inst(i).for_each_arg(|a| kept += usize::from(const_of(func, a).is_none()));
+    func.inst(i).for_each_arg(|a| kept += usize::from(const_of(func, a).is_none() && made.get(a.index()).is_none_or(|&d| d >= deep)));
     kept <= 1
 }
 
@@ -2727,6 +2781,7 @@ fn sink_with(func: &mut Function, cfg: &Cfg) {
         }
     }
     let free = in_addresses(func, cfg, &cold);
+    let made = depths_made(func, cfg, &depth);
     let mut gone = vec![false; func.insts.len()];
     let mut targets: Vec<Block> = Vec::new();
     for &b in cfg.rpo.iter().rev() {
@@ -2744,7 +2799,7 @@ fn sink_with(func: &mut Function, cfg: &Cfg) {
             let at = uses.list(r);
             // What a loop computes for the code after it alone is computed there, unless more values would have
             // to be kept for that.
-            let one = takes_one(func, i);
+            let one = takes_one(func, i, &made, depth[b.index()]);
             let away = |u: Block| cold[u.index()] || one && depth[u.index()] < depth[b.index()];
             let stays = at.iter().any(|&u| u == b || !away(u));
             if at.is_empty() || (stays && !free[r.index()]) {

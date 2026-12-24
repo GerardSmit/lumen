@@ -260,7 +260,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let bail = body.bail.get();
         let obj = self.value_addr(obj, es.tags, bail)?;
         let to = (plain.at)(&mut self.fb, obj, index, bail);
-        self.replace(s, (to, plain.class, None), v, words, after, bail)?;
+        self.replace(s, (to, plain.class, None), None, v, words, after, bail)?;
         if !after.borrows {
             s.forget_lent();
         }
@@ -342,7 +342,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let past = self.i64c((cell.offset)().into());
         let to = self.fb.binary(BinaryOp::Iadd, ptr, past);
         let to = self.i64_to_ptr(to);
-        self.replace(s, (to, cell.class, None), v, words, after, bail)?;
+        self.replace(s, (to, cell.class, None), None, v, words, after, bail)?;
         if !after.borrows {
             s.forget_lent();
         }
@@ -374,7 +374,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             GlobalPlace::Word(to) => {
                 let slot = L::JIT_SLOT_FIELD?;
                 let SlotLayout::Word(words) = slot.layout else { return None };
-                self.replace(s, (to, slot.class, None), v, words, after, bail)?;
+                self.replace(s, (to, slot.class, None), None, v, words, after, bail)?;
                 // It may be a field that was read of its object.
                 s.reads.clear();
             }
@@ -444,13 +444,20 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             let was = values.reads.filter(|_| self.guard_given(bail));
             let to = (slot.set?)(&mut self.fb, cells, name, addr, bail)?;
             let class = self.class_of(slot.class, key);
-            self.replace(s, (to, class, was), v, words, after, bail)?;
+            // What it was read to be there is one value with that, also for who counts references.
+            let there = s.reads.iter().find(|r| r.placed && r.key == key && r.obj.same(obj)).and_then(|r| s.now(r.value));
+            let old = match there {
+                Some(Iv::Word(w, _)) => Some(w),
+                Some(v @ (Iv::Num(_) | Iv::Nil | Iv::Bool(_))) => self.plain_word(words.layout, v),
+                _ => None,
+            };
+            self.replace(s, (to, class, was), old, v, words, after, bail)?;
             true
         };
         let lent = |v: Iv| matches!(v, Iv::Word(..) | Iv::Mem(..));
         s.reads.retain(|r| !r.key.may_alias(key) && (after.borrows || !replaces || !lent(r.obj) && !lent(r.value)));
         if let Some(value) = s.now(v) {
-            s.reads.push(Field { obj, key, value });
+            s.reads.push(Field { obj, key, value, placed: true });
         }
         s.fresh = true;
         Some(())
@@ -626,11 +633,11 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         Some(())
     }
 
-    /// Store `v` over the word at `to`, whose reference is released. `was`: the tags that the value there may have. Where a value read later is kept by
-    /// that place alone, it must not be the last one.
+    /// Store `v` over the word at `to`, whose reference is released. `was`: the tags that the value there may have, `old`:
+    /// its word, where that is known. Where a value read later is kept by that place alone, it must not be the last one.
     #[allow(clippy::too_many_arguments)]
-    fn replace(&mut self, s: &mut State, (to, class, was): (V, AliasClass, Option<u64>), v: Iv, words: PackFns, after: After, bail: Block) -> Option<()> {
-        let old = self.fb.load_with(MemKind::I64, to, 0, MemFlags::new(class));
+    fn replace(&mut self, s: &mut State, (to, class, was): (V, AliasClass, Option<u64>), old: Option<V>, v: Iv, words: PackFns, after: After, bail: Block) -> Option<()> {
+        let old = old.unwrap_or_else(|| self.fb.load_with(MemKind::I64, to, 0, MemFlags::new(class)));
         if let Some(tags) = was {
             self.learn_tags(old, tags);
         }
@@ -638,7 +645,9 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         if borrows && self.goes_late(s) {
             let w = self.owned(s, v, words, after, bail)?;
             self.fb.store_with(MemKind::I64, to, w, 0, MemFlags::new(class));
-            s.owed.push((old, words));
+            if !self.is_plain(&words.layout, old) {
+                s.owed.push((old, words));
+            }
             return Some(());
         }
         let on = self.fb.create_block();

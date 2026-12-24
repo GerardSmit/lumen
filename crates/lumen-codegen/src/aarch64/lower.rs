@@ -1074,7 +1074,8 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi) -> Result<Lowered, String> {
 
     let entry = f.entry();
     let pre_entry = !cfg.preds[entry.index()].is_empty();
-    let (order, _) = crate::cfg::native_layout(f, cfg);
+    let (order, rare) = crate::cfg::native_layout(f, cfg);
+    let often = crate::cfg::frequencies(f, cfg, |b| rare[b.index()]);
     let mut bmap = vec![usize::MAX; f.blocks.len()];
     for (i, &b) in order.iter().enumerate() {
         bmap[b.index()] = i + pre_entry as usize;
@@ -1108,7 +1109,7 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi) -> Result<Lowered, String> {
             start: 0,
             end: l.vc.insts.len(),
             succs: vec![1],
-            loop_depth: 0,
+            often: 1.0,
             cold: false,
         });
     }
@@ -1132,7 +1133,7 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi) -> Result<Lowered, String> {
             start,
             end: l.vc.insts.len(),
             succs,
-            loop_depth: cfg.loop_depth[b.index()],
+            often: often[b.index()],
             cold: false,
         });
     }
@@ -1697,7 +1698,7 @@ impl Lower<'_> {
                     args,
                 });
             }
-            InstData::Brif { cond, then, else_ } => {
+            InstData::Brif { cond, then, else_, .. } => {
                 if !then.args.is_empty() || !else_.args.is_empty() {
                     return Err("aarch64: brif with arguments (critical edges not split)".into());
                 }

@@ -213,7 +213,7 @@ fn tests_of(func: &Function, cfg: &Cfg, lp: &Loop) -> Option<(Plan, usize)> {
     // Each test, the way it is expected to go when there is one, and how many branches it decides.
     let mut tests: Vec<(Value, Option<usize>, usize)> = Vec::new();
     for &b in &usual {
-        let InstData::Brif { cond, then, else_ } = func.inst(func.terminator(b)?) else { continue };
+        let InstData::Brif { cond, then, else_, .. } = func.inst(func.terminator(b)?) else { continue };
         let cond = func.resolve(*cond);
         if changes[cond.index()] || then.block == else_.block {
             continue;
@@ -305,7 +305,7 @@ fn copy_for(func: &mut Function, cfg_slot: &mut Option<Cfg>, plan: &Plan, way: &
         let on = func.make_inst(InstData::Jump { dest: std::mem::replace(&mut to, BlockCall { block: inside, args: ValueList::new() }) });
         func.blocks[inside.index()].insts.push(on);
     }
-    let enter = func.make_inst(InstData::Brif { cond, then: to, else_: BlockCall { block: h, args } });
+    let enter = func.make_inst(InstData::Brif { cond, then: to, else_: BlockCall { block: h, args }, odds: Odds::default() });
     func.blocks[door.index()].insts.push(enter);
     let at = func.layout.iter().position(|&b| b == h).unwrap_or(func.layout.len());
     func.layout.splice(at..at, std::iter::once(door).chain(inside).chain(plan.usual.iter().map(|b| twins[b])));

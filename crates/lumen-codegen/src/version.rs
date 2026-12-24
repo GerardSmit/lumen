@@ -822,7 +822,7 @@ fn peel(
         let t = func.terminator(d).expect("a loop block ends in a branch");
         match func.inst(t) {
             InstData::Jump { .. } => {}
-            InstData::Brif { cond, then, else_ } => {
+            InstData::Brif { cond, then, else_, .. } => {
                 let cond = func.resolve(*cond);
                 let other = if s == 0 { else_.block } else { then.block };
                 // An invariant condition decides the arm once: the dispatcher runs its loads only
@@ -1177,7 +1177,7 @@ fn plan_with(
             for &i in &func.blocks[b.index()].insts {
                 let data = func.inst(i);
                 if data.is_terminator() {
-                    if let InstData::Brif { cond, then, else_ } = data {
+                    if let InstData::Brif { cond, then, else_, .. } = data {
                         if !cold[b.index()] && !stays[b.index()] && is_inv(&inv, func.resolve(*cond)) {
                             match (good(b, then.block), good(b, else_.block)) {
                                 (true, false) => fold[b.index()] = Some(0),
@@ -1679,7 +1679,7 @@ impl Nest {
         self.key.0 = Some(b);
         let to = |block| BlockCall { block, args: ValueList::new() };
         let (then, else_) = if slot == 0 { (to(next), to(out)) } else { (to(out), to(next)) };
-        let br = func.make_inst(InstData::Brif { cond, then, else_ });
+        let br = func.make_inst(InstData::Brif { cond, then, else_, odds: Odds::default() });
         func.blocks[cur.index()].insts.push(br);
         *cur = next;
         out
@@ -1716,7 +1716,7 @@ impl Nest {
         let enter = func.make_inst(match self.reached {
             Some(cond) => {
                 let outside = std::iter::repeat_n(self.outside.unwrap_or(yes), n).chain(zeros.iter().copied()).collect();
-                InstData::Brif { cond, then: first, else_: BlockCall { block: merge, args: outside } }
+                InstData::Brif { cond, then: first, else_: BlockCall { block: merge, args: outside }, odds: Odds::default() }
             }
             None => InstData::Jump { dest: first },
         });
@@ -2042,6 +2042,7 @@ fn apply(
                     block: else_,
                     args: ValueList::new(),
                 },
+                odds: Odds::default(),
             });
             func.blocks[cur.index()].insts.push(br);
             cur = next;
@@ -2093,6 +2094,7 @@ fn apply(
             cond: oks[&plan.gate[b.index()].expect("a region has a last condition")],
             then: BlockCall { block: twin[&b], args: args[..].into() },
             else_: BlockCall { block: b, args: args.into() },
+            odds: Odds::default(),
         });
         func.blocks[g.index()].insts.push(br);
     }
@@ -2214,6 +2216,7 @@ fn apply(
                 block: ph,
                 args: lp_params.iter().copied().chain([hl]).collect(),
             },
+            odds: Odds::default(),
         });
         func.blocks[lt.index()]
             .insts

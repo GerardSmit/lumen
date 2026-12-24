@@ -554,6 +554,7 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi, feat: &Features) -> Result<Lowe
     if f.values.iter().any(|v| v.ty == Type::V128) {
         cold.fill(false);
     }
+    let often = crate::cfg::frequencies(f, cfg, |b| cold[b.index()]);
     let mut bmap = vec![usize::MAX; f.blocks.len()];
     for (i, &b) in order.iter().enumerate() {
         bmap[b.index()] = i + pre_entry as usize;
@@ -598,7 +599,7 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi, feat: &Features) -> Result<Lowe
             start: 0,
             end: l.vc.insts.len(),
             succs: vec![1],
-            loop_depth: 0,
+            often: 1.0,
             cold: false,
         });
     }
@@ -629,7 +630,7 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi, feat: &Features) -> Result<Lowe
             start,
             end: l.vc.insts.len(),
             succs,
-            loop_depth: cfg.loop_depth[b.index()],
+            often: often[b.index()],
             cold: cold[b.index()],
         });
     }
@@ -738,7 +739,7 @@ fn number_pairs(f: &Function, cfg: &Cfg, sunk: &[bool]) -> (FastMap<Value, (Valu
         b
     };
     let branch = |b: Block| match f.inst(f.terminator(b)?) {
-        InstData::Brif { cond, then, else_ } => Some((*cond, told_number(f, *cond, sunk)?, then.block, else_.block)),
+        InstData::Brif { cond, then, else_, .. } => Some((*cond, told_number(f, *cond, sunk)?, then.block, else_.block)),
         _ => None,
     };
     for &b in &cfg.rpo {
@@ -1623,7 +1624,7 @@ impl Lower<'_> {
                     args,
                 });
             }
-            InstData::Brif { cond, then, else_ } => {
+            InstData::Brif { cond, then, else_, .. } => {
                 if !then.args.is_empty() || !else_.args.is_empty() {
                     return Err("x64: brif with arguments (critical edges not split)".into());
                 }

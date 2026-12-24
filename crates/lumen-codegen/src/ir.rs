@@ -676,6 +676,35 @@ pub struct BlockCall {
     pub args: ValueList,
 }
 
+/// How often a branch goes its first way, of 256 times; 0 when that is not known. Only an estimate: branches are
+/// the same whatever their odds.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Odds(pub u8);
+
+impl Odds {
+    /// Those of a branch that went the first way `then` times and the other one `else_` times.
+    pub fn of(then: u32, else_: u32) -> Odds {
+        // (A way that was never gone may still be.)
+        let share = 256 * (u64::from(then) + 1) / (u64::from(then) + u64::from(else_) + 2);
+        Odds(share.clamp(1, 255) as u8)
+    }
+
+    /// Those of the branch with its ways changed about.
+    pub fn flipped(self) -> Odds {
+        Odds(self.0.wrapping_neg())
+    }
+}
+
+impl PartialEq for Odds {
+    fn eq(&self, _: &Odds) -> bool {
+        true
+    }
+}
+impl Eq for Odds {}
+impl std::hash::Hash for Odds {
+    fn hash<H: std::hash::Hasher>(&self, _: &mut H) {}
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum InstData {
     /// Optional read-prefetch hint; never changes program semantics or accesses memory in the oracle.
@@ -795,6 +824,7 @@ pub enum InstData {
         cond: Value,
         then: BlockCall,
         else_: BlockCall,
+        odds: Odds,
     },
     /// Branch to `targets[index]`, or `default` when `index` (I32, unsigned) is out of range.
     BrTable {
@@ -973,7 +1003,7 @@ impl InstData {
             }
             InstData::TrapIf { cond, .. } => f(*cond),
             InstData::Jump { dest } => dest.args.iter().for_each(|&a| f(a)),
-            InstData::Brif { cond, then, else_ } => {
+            InstData::Brif { cond, then, else_, .. } => {
                 f(*cond);
                 then.args.iter().for_each(|&a| f(a));
                 else_.args.iter().for_each(|&a| f(a));
@@ -1045,7 +1075,7 @@ impl InstData {
             }
             InstData::TrapIf { cond, .. } => *cond = f(*cond),
             InstData::Jump { dest } => call(dest, &mut f),
-            InstData::Brif { cond, then, else_ } => {
+            InstData::Brif { cond, then, else_, .. } => {
                 *cond = f(*cond);
                 call(then, &mut f);
                 call(else_, &mut f);

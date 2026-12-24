@@ -98,7 +98,7 @@ pub(super) fn stronger_first(f: &mut Function, cfg: &Cfg) -> bool {
     let mut changed = false;
     for &b in &cfg.rpo {
         let Some(t) = f.terminator(b).filter(|_| !f.blocks[b.index()].cold) else { continue };
-        let InstData::Brif { cond, ref then, ref else_ } = *f.inst(t) else { continue };
+        let InstData::Brif { cond, ref then, ref else_, .. } = *f.inst(t) else { continue };
         let (next, nan) = (then.clone(), else_.clone());
         let n = next.block;
         if !next.args.is_empty() || n == nan.block || cfg.preds[n.index()] != [b] || !f.blocks[nan.block.index()].cold {
@@ -106,7 +106,7 @@ pub(super) fn stronger_first(f: &mut Function, cfg: &Cfg) -> bool {
         }
         let Some(x) = no_nan(f, cond) else { continue };
         let Some((&end, body)) = f.blocks[n.index()].insts.split_last() else { continue };
-        let InstData::Brif { cond: second, then: ref yes, ref else_ } = *f.inst(end) else { continue };
+        let InstData::Brif { cond: second, then: ref yes, ref else_, .. } = *f.inst(end) else { continue };
         let calm = |&i: &Inst| match f.inst(i) {
             InstData::Convert { op, .. } => !matches!(op, ConvOp::ToSint | ConvOp::ToUint),
             InstData::Binary { op, .. } => !matches!(op, BinaryOp::Sdiv | BinaryOp::Udiv | BinaryOp::Srem | BinaryOp::Urem),
@@ -131,7 +131,7 @@ pub(super) fn stronger_first(f: &mut Function, cfg: &Cfg) -> bool {
         let (yes, no) = (yes.clone(), else_.clone());
         let which = f.create_block();
         f.blocks[which.index()].cold = true;
-        let tell = f.make_inst(InstData::Brif { cond, then: no, else_: nan });
+        let tell = f.make_inst(InstData::Brif { cond, then: no, else_: nan, odds: Odds::default() });
         f.blocks[which.index()].insts.push(tell);
         f.layout.push(which);
         let mut moved = std::mem::take(&mut f.blocks[n.index()].insts);
@@ -140,7 +140,7 @@ pub(super) fn stronger_first(f: &mut Function, cfg: &Cfg) -> bool {
         insts.pop();
         insts.append(&mut moved);
         insts.push(end);
-        f.insts[end.index()] = InstData::Brif { cond: second, then: yes, else_: BlockCall { block: which, args: ValueList::new() } };
+        f.insts[end.index()] = InstData::Brif { cond: second, then: yes, else_: BlockCall { block: which, args: ValueList::new() }, odds: Odds::default() };
         f.layout.retain(|&l| l != n);
         changed = true;
         // (What follows in `b` now is seen the next time.)
@@ -188,7 +188,7 @@ fn arm<'a>(f: &'a Function, cfg: &Cfg, head: Block, edge: &BlockCall) -> Option<
 /// Replace edges to one join with a single jump and at most one integer
 /// select. Only Speed may execute additional work on a formerly untaken arm.
 fn select(f: &mut Function, cfg: &Cfg, b: Block, term: Inst, speed: bool) -> bool {
-    let InstData::Brif { cond, then, else_ } = f.inst(term) else {
+    let InstData::Brif { cond, then, else_, .. } = f.inst(term) else {
         return false;
     };
     let (a, c) = if then.block == else_.block {
