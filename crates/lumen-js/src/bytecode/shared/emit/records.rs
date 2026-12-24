@@ -32,6 +32,10 @@ impl RecordKind for Literal {
         true
     }
 
+    fn inherited(&self, view: *const u8, name: FieldName) -> Option<Steady> {
+        super::layout::ordinary_like(view, self)?.inherited(view, name)
+    }
+
     fn grown(&self, view: *const u8, name: FieldName, cells: *const u8) -> Option<Arc<dyn RecordKind>> {
         super::layout::ordinary_like(view, self)?.grown(view, name, cells)
     }

@@ -738,14 +738,8 @@ impl Compiler<'_> {
         self.constant(at, "constructor");
         self.emit(Op::library(keys, I::AllKeys, [keys, at]));
         // Only an object can lose a property while the loop runs.
-        let (kind, name, live, decided) = (self.reg(), self.reg(), self.reg(), self.b().label());
-        self.emit(Op::library(kind, I::TypeName, [object]));
-        self.constant(name, "object");
-        self.emit(Op::Compare { dst: live, op: Compare::Strict, lhs: kind, rhs: name });
-        self.b().branch(live, true, decided);
-        self.constant(name, "function");
-        self.emit(Op::Compare { dst: live, op: Compare::Strict, lhs: kind, rhs: name });
-        self.b().bind(decided);
+        let live = self.reg();
+        self.emit(Op::IsKind { dst: live, src: object, kinds: super::library::any_object(), negate: false });
         self.constant(at, Const::Num(0.0));
         self.emit(Op::Length { dst: count, src: keys });
         self.b().bind(head);

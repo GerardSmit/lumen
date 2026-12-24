@@ -2900,6 +2900,21 @@ fn word_object(fb: &mut FunctionBuilder, this: IrValue, miss: Block) -> IrValue 
     if PTR == Type::I64 { gc } else { fb.convert(ConvOp::Wrap, PTR, gc) }
 }
 
+/// The `length` of an array of the usual kind.
+#[cfg(feature = "jit")]
+pub(crate) fn length_word(
+    fb: &mut FunctionBuilder,
+    _: *const u8,
+    _: &mut Vec<Pin>,
+    [this, ..]: [IrValue; 3],
+    miss: Block,
+) -> Option<IrValue> {
+    let l = layout()?;
+    let gc = word_object(fb, this, miss);
+    let at = own_length(fb, l, gc, true, miss);
+    Some(fb.load_with(MemKind::I64, at, 0, super::mem::len()))
+}
+
 /// The value in the internal slot of the object `this`, of the kind `OF` ([`Exotic`](crate::value::Exotic)).
 #[cfg(feature = "jit")]
 pub(crate) fn internal_word<const OF: u8>(

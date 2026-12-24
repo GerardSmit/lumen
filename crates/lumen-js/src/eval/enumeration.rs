@@ -30,19 +30,33 @@ impl Interp {
             .collect())
     }
 
+    /// The prototype of the object that a primitive value is converted to.
+    pub(crate) fn primitive_proto(&self, v: &Value) -> Option<Gc> {
+        match v {
+            Value::Str(_) => Some(self.string_proto.clone()),
+            Value::Num(_) => Some(self.number_proto.clone()),
+            Value::Bool(_) => Some(self.boolean_proto.clone()),
+            Value::Sym(_) => Some(self.symbol_proto.clone()),
+            Value::BigInt(_) => self.extra_protos.get("BigInt").cloned(),
+            _ => None,
+        }
+    }
+
     fn enum_keys(&mut self, v: &Value) -> Result<Vec<Rc<str>>, Abrupt> {
         let mut seen: std::collections::HashSet<Rc<str>> = std::collections::HashSet::new();
         let mut out = Vec::new();
         // A string primitive enumerates its index keys (ToObject makes them own properties).
         if let Value::Str(sv) = v {
             for k in 0..crate::jstr::unit_len(sv) {
-                out.push(crate::value::intern_key(&k.to_string()));
+                let k = crate::value::intern_key(&k.to_string());
+                seen.insert(k.clone());
+                out.push(k);
             }
-            return Ok(out);
+            seen.insert(crate::value::intern_key("length"));
         }
         let mut cur = match v {
             Value::Obj(o) => Some(o.clone()),
-            _ => None,
+            _ => self.primitive_proto(v),
         };
         while let Some(o) = cur {
             // Key enumeration reads the property map: a split view becomes an Array first.

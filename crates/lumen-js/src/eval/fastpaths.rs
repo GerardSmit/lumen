@@ -113,6 +113,8 @@ pub(crate) struct LangCaches {
     /// last held; the chain's objects were marked as prototypes then, so any structural change
     /// on them (a new `return`), a prototype swap or a `defineProperty` moves the epoch.
     ret_absent: std::cell::Cell<(u32, usize)>,
+    /// The same, with the address of `Object.prototype`, of that having no enumerable property.
+    none_shown: std::cell::Cell<(u32, usize)>,
     /// A fresh Array Iterator's property map (`__ai_target`/`__ai_index`/`__ai_kind`), and the
     /// slots of those three keys under its shape.
     iter_template: RefCell<Option<(Props, [u32; 3])>>,
@@ -584,8 +586,13 @@ impl Interp {
             return None;
         }
         let mut above = b.proto.as_ref().map(Gc::as_ptr);
+        let root = (crate::value::proto_epoch(), Gc::as_ptr(&self.object_proto) as usize);
         for _ in 0..16 {
             let Some(p) = above else { break };
+            if p as usize == root.1 && self.lang.none_shown.get() == root {
+                above = None;
+                break;
+            }
             // SAFETY: the object below it holds it, and nothing here changes one.
             let pb = unsafe { &*p }.try_borrow().ok()?;
             let bare = pb.is_plain(Kinds::ORDINARY) && pb.props.all_named();
@@ -593,6 +600,10 @@ impl Interp {
                 return None;
             }
             above = pb.proto.as_ref().map(Gc::as_ptr);
+            if p as usize == root.1 && above.is_none() && root.0 != u32::MAX {
+                pb.props.mark_proto();
+                self.lang.none_shown.set(root);
+            }
         }
         if above.is_some() {
             return None;

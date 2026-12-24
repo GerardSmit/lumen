@@ -242,8 +242,6 @@ pub(super) fn kind_names() -> Vec<(u8, &'static str)> {
 /// The kinds of the values that `typeof` gives this text for.
 pub(super) fn kinds_named(text: &str) -> Kinds {
     use lumen_vm::kind::*;
-    const NO_OBJECT: Kinds =
-        Kinds::of(&[ON_TEXT, ON_NUMBER, ON_INTEGER, ON_BOOL, ON_NIL, ON_SYMBOL, ON_BIGINT, ON_FUNCTION]);
     match text {
         "string" => Kinds::of(&[ON_TEXT]),
         "number" => Kinds::of(&[ON_NUMBER, ON_INTEGER]),
@@ -252,9 +250,15 @@ pub(super) fn kinds_named(text: &str) -> Kinds {
         "symbol" => Kinds::of(&[ON_SYMBOL]),
         "bigint" => Kinds::of(&[ON_BIGINT]),
         "function" => Kinds::of(&[ON_FUNCTION]),
-        "object" => NO_OBJECT.others(),
+        "object" => Kinds::of(&[ON_TEXT, ON_NUMBER, ON_INTEGER, ON_BOOL, ON_NIL, ON_SYMBOL, ON_BIGINT, ON_FUNCTION]).others(),
         _ => Kinds::default(),
     }
+}
+
+/// Those of objects and functions, and of null.
+pub(super) fn any_object() -> Kinds {
+    use lumen_vm::kind::*;
+    Kinds::of(&[ON_TEXT, ON_NUMBER, ON_INTEGER, ON_BOOL, ON_NIL, ON_SYMBOL, ON_BIGINT]).others()
 }
 
 #[cfg(feature = "aot-dynamic")]

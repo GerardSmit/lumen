@@ -484,6 +484,12 @@ unsafe extern "C" fn all_keys_leaf(lang: *mut u8, proto: *const u8, pc: u32, reg
     0
 }
 
+/// [`all_keys_leaf`] on words.
+#[cfg(feature = "jit")]
+unsafe extern "C" fn all_keys_word(lang: *mut u8, of: u64, _: u64, _: u64) -> u64 {
+    crate::builtins::string_words::own_word((*(lang as *mut JsLang)).0.for_in_list(&crate::builtins::collections::borrowed(of)))
+}
+
 /// Whether the instruction is `instanceof`.
 #[cfg(feature = "jit")]
 pub(crate) fn is_instance_of(insn: &lumen_vm::bytecode::Insn) -> bool {
@@ -513,10 +519,21 @@ pub(crate) fn jit_words(insn: &lumen_vm::bytecode::Insn) -> Option<lumen_vm::byt
         makes: None,
         wide: None, many: None, counts: None,
     };
+    const KEYS: WordFn = WordFn {
+        call: all_keys_word,
+        inline: None,
+        args: 0,
+        least: 0,
+        gives: WordGives::Own,
+        writes: crate::bytecode::shared::emit::layout::LIST_WRITES,
+        caches: &[],
+        ..CONTAINS
+    };
     const INSTANCE_OF: WordFn = WordFn { call: instance_of_word, inline: Some(instance_word), caches: &[], ..CONTAINS };
     let [a, b, c] = [insn.a(), insn.b(), insn.c()].map(|r| r as u8);
     let (call, on, with) = match insn.opcode() {
         code::NATIVE if insn.aux == Native::HasAttribute as u32 && c == 2 => (CONTAINS, b, b + 1),
+        code::NATIVE if insn.aux == Native::AllKeys as u32 => (KEYS, b, 0),
         code::BINARY if is_instance_of(insn) => (INSTANCE_OF, b, c),
         code::BINARY => (CONTAINS, c, b),
         _ => return None,

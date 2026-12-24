@@ -670,6 +670,21 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     pub(super) fn ext_words(&mut self, pc: usize, insn: &crate::bytecode::Insn, x: crate::bytecode::jit::ExtWords) -> Result<bool, String> {
         let (ExtJit::Leaf { writes, leaf }, Some(words), false) = (L::jit_ext(insn), Self::words(), self.aot) else { return Ok(false) };
         self.before_leaf(insn, writes)?;
+        self.words_or(words, x, |t| t.ext_leaf(pc, insn, writes, leaf))?;
+        Ok(true)
+    }
+
+    /// The `Len` `insn` through [`Lang::JIT_LEN`].
+    pub(super) fn len_words(&mut self, pc: usize, insn: &crate::bytecode::Insn) -> Result<(), String> {
+        let (Some(x), Some(words)) = (crate::bytecode::jit::ExtWords::length::<L>(insn), Self::words()) else {
+            return self.generic(pc, insn);
+        };
+        self.before_leaf(insn, Some((x.dst, 1)))?;
+        self.words_or(words, x, |t| t.generic(pc, insn))
+    }
+
+    /// The call `x`, and `other` when it needs the ordinary instruction.
+    fn words_or(&mut self, words: PackFns, x: crate::bytecode::jit::ExtWords, other: impl FnOnce(&mut Self) -> Result<(), String>) -> Result<(), String> {
         let (slow, join) = (self.fb.create_block(), self.fb.create_block());
         let mut given = [self.i64c(words.layout.hole as i64); 3];
         for (w, &r) in given.iter_mut().zip(x.reads()) {
@@ -679,12 +694,12 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         self.word_to(x.dst as usize, out, words, slow, join)?;
         self.fb.switch_to_block(slow);
         self.fb.mark_cold();
-        self.ext_leaf(pc, insn, writes, leaf)?;
+        other(self)?;
         if !self.fb.is_filled() {
             self.fb.jump(join, &[]);
         }
         self.fb.switch_to_block(join);
-        Ok(true)
+        Ok(())
     }
 
     /// What the function of `f` gives for `given`: the receiver and two arguments or three, holes for those
@@ -1811,6 +1826,15 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         Some(())
     }
 
+    /// Evaluate the instruction `i` at `at` of `body`, the call `x`.
+    fn words_step(&mut self, body: &Body<'_, L>, s: &mut State, at: usize, i: &crate::bytecode::Insn, x: crate::bytecode::jit::ExtWords) -> Option<Flow> {
+        let given = x.reads().iter().map(|&r| self.read(body, s, r.into())).collect::<Option<Vec<_>>>()?;
+        let dst = x.dst.into();
+        let v = self.word_call(body, s, (at, at + i.len as usize, Some(dst)), x.call, Some(given[0]), &given[1..])?;
+        Self::set(s, dst, v)?;
+        Some(Flow::Next)
+    }
+
     /// Evaluate the instruction `i` at `at` of `body`; `None` when it does not qualify (the
     /// way bails).
     fn leaf_step(&mut self, body: &Body<'_, L>, s: &mut State, at: usize, i: crate::bytecode::Insn, budget: &mut usize) -> Option<Flow> {
@@ -1856,11 +1880,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 }
             }
             if let Some(x) = L::jit_ext_words(&i) {
-                let given = x.reads().iter().map(|&r| self.read(body, s, r.into())).collect::<Option<Vec<_>>>()?;
-                let dst = x.dst.into();
-                let v = self.word_call(body, s, (at, at + i.len as usize, Some(dst)), x.call, Some(given[0]), &given[1..])?;
-                Self::set(s, dst, v)?;
-                return Some(Flow::Next);
+                return self.words_step(body, s, at, &i, x);
             }
             if let Some((seq, (first, count, src))) = L::JIT_SEQUENCE.and_then(|seq| (seq.unpack)(&i).map(|to| (seq, to))) {
                 let host = self.host?;
@@ -2510,6 +2530,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 };
                 Self::set(s, ia, v)?;
             }
+            Op::Len => return self.words_step(body, s, at, &i, crate::bytecode::jit::ExtWords::length::<L>(&i)?),
             Op::GetIndex => {
                 let es = L::JIT_ELEM.filter(|e| e.words.layout.word_size == 8)?;
                 let mut obj = self.read(body, s, ib)?;
@@ -5166,6 +5187,7 @@ fn op_refusal<L: Lang>(q: &Frozen<L>, at: usize, i: crate::bytecode::Insn, depth
         Some(Op::NewCell | Op::NewClosure | Op::SetIndex) if stretch => {}
         Some(Op::SetGlobal) if stretch && L::JIT_GLOBAL_SET.is_some() => {}
         Some(Op::PowK) if analyze::squares(q, &i) => {}
+        Some(Op::Len) if stretch && L::JIT_LEN.is_some() => {}
         Some(
             Op::Nop | Op::Capture | Op::Move | Op::LoadNil | Op::LoadBool | Op::LoadK | Op::GetField | Op::GetIndex | Op::SetField
             | Op::Add | Op::Sub | Op::Mul | Op::Div | Op::AddK | Op::SubK | Op::MulK | Op::DivK | Op::Lt | Op::Le

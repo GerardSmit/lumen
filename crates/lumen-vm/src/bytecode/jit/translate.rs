@@ -3461,6 +3461,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             Op::GetIndex if self.get_index_elem_inlines(insn) => self.get_index_elem(pc, insn)?,
             Op::SetIndex if self.set_index_elem_inlines(insn) => self.set_index_elem(pc, insn)?,
             Op::Len if self.len_inlines(insn) => self.len_inline(pc, insn)?,
+            Op::Len if L::JIT_LEN.is_some() && !self.aot => self.len_words(pc, insn)?,
             Op::GetField if self.num_field_inlines(insn) => self.num_field_get(pc, insn, next)?,
             Op::GetField if self.get_field_inlines(insn) => self.get_field_inline(pc, insn)?,
             Op::GetField if self.ic_field_inlines(insn) => self.ic_field_get(pc, insn)?,

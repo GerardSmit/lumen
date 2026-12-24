@@ -312,6 +312,10 @@ impl Look {
     ) {
         let ways: Vec<IcState> = ways.map(Cell::get).filter(|way| way.depth != IC_EMPTY).collect();
         let (first, count, missed) = (ways.first().copied(), ways.len(), ways.iter().any(|way| way.depth == IC_ABSENT));
+        // Literals without such a property.
+        if missed {
+            self.look_ordinary(i);
+        }
         if !full {
             if let Some(all) = field_text(p, k).and_then(|name| self.by_shape(name, &ways)).filter(|all| !all.is_empty()) {
                 self.sorts.insert(pc, all);

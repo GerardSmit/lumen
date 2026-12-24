@@ -91,6 +91,27 @@ pub(crate) fn word_fn(f: NativeFn) -> Option<lumen_vm::bytecode::jit::WordFn> {
     Some(WordFn { call, inline: None, args: 1, writes: &[], caches: &[], least: 1, gives: Kept, releases: false, makes: None, wide: None, many: None, counts: None })
 }
 
+/// `Lang::len_fast` of the language.
+#[cfg(feature = "jit")]
+pub(crate) const LENGTH: lumen_vm::bytecode::jit::WordFn = lumen_vm::bytecode::jit::WordFn {
+    call: word_length,
+    inline: Some(crate::bytecode::shared::emit::layout::length_word),
+    args: 0,
+    least: 0,
+    gives: lumen_vm::bytecode::jit::WordGives::Number,
+    writes: &[],
+    caches: &[],
+    releases: false,
+    makes: None,
+    wide: None, many: None, counts: None,
+};
+
+#[cfg(feature = "jit")]
+unsafe extern "C" fn word_length(lang: *mut u8, of: u64, _: u64, _: u64) -> u64 {
+    let i = &(*(lang as *const crate::bytecode::shared::lang::JsLang)).0;
+    kept_word(borrowed(of).as_obj().and_then(|o| i.plain_length(o)))
+}
+
 /// `ElemSpec::append` of arrays.
 #[cfg(feature = "jit")]
 pub(crate) const APPEND: lumen_vm::bytecode::jit::WordFn = lumen_vm::bytecode::jit::WordFn {

@@ -2225,6 +2225,11 @@ pub struct ExtWords {
 }
 
 impl ExtWords {
+    /// The call of [`Lang::JIT_LEN`] that the `Len` `insn` is.
+    pub(super) fn length<L: Lang>(insn: &Insn) -> Option<ExtWords> {
+        Some(ExtWords { call: L::JIT_LEN?, from: [insn.b() as u8, 0, 0], dst: insn.a() as u8 })
+    }
+
     pub(super) fn reads(&self) -> &[u8] {
         &self.from[..1 + self.call.args as usize]
     }

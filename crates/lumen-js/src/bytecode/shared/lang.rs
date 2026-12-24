@@ -445,6 +445,9 @@ impl Lang for JsLang {
     }
 
     #[cfg(feature = "jit")]
+    const JIT_LEN: Option<lumen_vm::bytecode::jit::WordFn> = Some(crate::builtins::collections::LENGTH);
+
+    #[cfg(feature = "jit")]
     fn jit_ext_words(insn: &Insn) -> Option<lumen_vm::bytecode::jit::ExtWords> {
         ((ext::IR..ext::IR_END).contains(&insn.opcode())).then(|| crate::ir::runtime::jit_words(insn)).flatten()
     }

@@ -1780,6 +1780,9 @@ pub trait Lang: Sized + 'static {
         let _ = (p, pc, insn, by);
         None
     }
+    /// What gives the length of a value as [`Lang::len_fast`] does, on words.
+    #[cfg(feature = "jit")]
+    const JIT_LEN: Option<super::jit::WordFn> = None;
     /// What extension instruction `insn` calls, when that works on words.
     #[cfg(feature = "jit")]
     fn jit_ext_words(insn: &Insn) -> Option<super::jit::ExtWords> {

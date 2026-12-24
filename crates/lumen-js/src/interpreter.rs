@@ -6063,15 +6063,7 @@ impl Interp {
             // prototype chain still handles the write, with the primitive as receiver; otherwise
             // the write fails — a silent no-op in sloppy mode, a TypeError in strict mode.
             _ => {
-                let proto = match base {
-                    Value::Str(_) => Some(self.string_proto.clone()),
-                    Value::Num(_) => Some(self.number_proto.clone()),
-                    Value::Bool(_) => Some(self.boolean_proto.clone()),
-                    Value::Sym(_) => Some(self.symbol_proto.clone()),
-                    Value::BigInt(_) => self.extra_protos.get("BigInt").cloned(),
-                    _ => None,
-                };
-                let mut cur = proto;
+                let mut cur = self.primitive_proto(base);
                 while let Some(o) = cur {
                     self.materialize(&o);
                     // A proxy on the chain (or any accessor) takes over with the original receiver.
