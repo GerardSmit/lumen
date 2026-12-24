@@ -17,7 +17,7 @@ use crate::licm::make_preheader;
 use crate::unroll::copy_blocks;
 use crate::version::repair_where;
 
-/// Instructions copied in a function, at most.
+/// Instructions copied in a function, at most, and no more than half of what it has.
 const MOST: usize = 8000;
 
 /// Give the ways on from cold blocks that write what usual ones read a copy of the blocks they lead to.
@@ -63,7 +63,8 @@ pub(super) fn apart(f: &mut Function, slot: &mut Option<Cfg>) -> Vec<Block> {
     let usual = reached(&mut cfg.rpo.iter().filter(|b| heads[b.index()]).flat_map(on));
     let region: Vec<Block> = cfg.rpo.iter().copied().filter(|b| inside[b.index()]).collect();
     let size: usize = region.iter().map(|b| f.blocks[b.index()].insts.len()).sum();
-    if size > MOST || amid.is_empty() && !region.iter().any(|&b| usual[b.index()] && !cold(b)) {
+    let most = MOST.min(crate::version::live_insts(f) / 2);
+    if size > most || amid.is_empty() && !region.iter().any(|&b| usual[b.index()] && !cold(b)) {
         return Vec::new();
     }
     let hot: Vec<Block> = region.iter().copied().filter(|&b| !cold(b)).collect();
