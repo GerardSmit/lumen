@@ -96,7 +96,7 @@ pub struct Proto<L: Lang> {
     /// Serialized with the bytecode even when the host only interprets it.
     pub(super) native_hint: Cell<bool>,
     guards: RefCell<Box<[u64]>>,
-    /// How many closures were made of it.
+    /// How many closures were made of it ([`Proto::note_function`]).
     pub(in crate::bytecode) closures: Cell<u32>,
     /// It has no code yet, only what closures of it need. The language writes it before anything
     /// runs it ([`Proto::fill`]).
@@ -129,6 +129,17 @@ impl<L: Lang> Proto<L> {
         let at = Rc::as_ptr(shell).cast_mut();
         // SAFETY: the pointer covers the value, which nothing else looks at (see above).
         drop(unsafe { std::mem::replace(&mut *at, written) });
+    }
+
+    /// One more function runs the code, a closure or what the language has for one ([`Closure::shared`]).
+    pub fn note_function(&self) {
+        let before = self.closures.get();
+        self.closures.set(before.saturating_add(1));
+        #[cfg(feature = "jit")]
+        if before == 1 {
+            // Code may be for the one there was.
+            crate::heap::changed_at(self.closures.as_ptr() as usize);
+        }
     }
 
     /// Whether so many closures were made of it that one more is nothing that code has to be told of.
@@ -212,7 +223,7 @@ pub struct Closure<L: Lang> {
     pub proto: Rc<Proto<L>>,
     /// Native code made for the only closure there is of a prototype takes these for constants.
     pub upvals: Captures<L::Value>,
-    /// Made by [`Closure::over`], which counts it.
+    /// Made by [`Closure::over`], which counts it, or [`Closure::shared`].
     _counted: (),
 }
 
@@ -224,14 +235,15 @@ impl<L: Lang> Closure<L> {
     /// The closure of `proto` that captured `upvals`.
     #[inline]
     pub fn over(proto: Rc<Proto<L>>, upvals: Captures<L::Value>) -> Closure<L> {
-        let before = proto.closures.get();
-        proto.closures.set(before.saturating_add(1));
-        #[cfg(feature = "jit")]
-        if before == 1 {
-            // Code may be for the one there was.
-            crate::heap::changed_at(proto.closures.as_ptr() as usize);
-        }
+        proto.note_function();
         Closure { proto, upvals, _counted: () }
+    }
+
+    /// A closure that captured nothing, for several functions of the language that differ in what it keeps
+    /// for them itself. It is none of them: the language has to tell of each
+    /// ([`Proto::note_function`]) before that runs.
+    pub fn shared(proto: Rc<Proto<L>>) -> Closure<L> {
+        Closure { proto, upvals: Default::default(), _counted: () }
     }
 }
 

@@ -36,4 +36,4 @@ macro_rules! programs {
     )*};
 }
 
-programs! { absent_fields argument_lists bound_functions chosen_elements counted_results element_searches instances iterators math_arguments names_visited setters super_lookups text_numbers text_parts truths }
+programs! { absent_fields argument_lists bound_functions chosen_elements counted_results element_searches instances iterators math_arguments names_visited scopes_apart setters super_lookups text_numbers text_parts truths }

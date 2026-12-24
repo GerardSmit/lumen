@@ -619,11 +619,14 @@ fn resolve_direct_slow(u: &crate::value::UserCallable) -> Option<*const Closure<
     if chunk.is_derived() || u.func.is_generator || u.func.is_async {
         return None;
     }
-    let c = chunk.shared.get()?.as_deref()? as *const Closure<JsLang>;
+    let c = chunk.shared.get()?.as_deref()?;
     if u.env.try_borrow().map_or(true, |e| e.under_with()) {
         return None;
     }
-    u.direct.set(c as *const u8);
+    if u.direct.get().is_null() {
+        c.proto.note_function();
+    }
+    u.direct.set(std::ptr::from_ref(c).cast());
     Some(c)
 }
 

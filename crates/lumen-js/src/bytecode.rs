@@ -588,6 +588,10 @@ pub fn run(
     let Some(c) = shared::closure(chunk) else {
         return Err(i.throw("EvalError", "function has no compiled body"));
     };
+    if shared::direct_closure(callee).is_none() {
+        // It may be one that was not told of yet.
+        c.proto.note_function();
+    }
     run_body(i, chunk, c, callee, env, this_val, args)
 }
 

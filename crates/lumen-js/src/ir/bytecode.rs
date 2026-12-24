@@ -387,7 +387,7 @@ pub(crate) fn compile_function(i: &Interp, func: &Rc<ast::Function>) -> Option<R
         return None;
     }
     let chunk = proto.data.ir.as_ref()?.chunk.clone();
-    chunk.close(Closure::new(proto, Box::new([])));
+    chunk.close(Closure::shared(proto));
     Some(chunk)
 }
 
