@@ -860,6 +860,7 @@ pub fn percent_decode_except(src: &[u8], keep: impl Fn(u8) -> bool) -> Option<Ve
 /// The text that `src` spells: a run of `%XX` escapes is the UTF-8 form of characters, which go into
 /// the result as `spelling` says. An escape of a byte in `keep`, all of them ASCII, stays as it is
 /// written. `None` for a malformed escape and for bytes that are no UTF-8.
+#[cfg(feature = "portable-text")]
 pub fn percent_decode_text(src: &str, keep: impl Fn(u8) -> bool, spelling: crate::smuggle::Spelling) -> Option<String> {
     let bytes = src.as_bytes();
     let mut out = String::with_capacity(src.len());
@@ -911,6 +912,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(feature = "portable-text")]
     fn escaped_text_takes_the_spelling_of_its_strings() {
         use crate::smuggle::Spelling;
         let decode = |s: &str, spelling| percent_decode_text(s, |b| b == b';', spelling);
