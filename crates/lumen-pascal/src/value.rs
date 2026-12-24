@@ -13,7 +13,8 @@ pub type PStr = Utf8Str;
 
 #[derive(Clone, Default)]
 #[cfg_attr(target_pointer_width = "64", repr(u8))]
-#[cfg_attr(not(target_pointer_width = "64"), repr(C, u8))]
+#[cfg_attr(all(target_pointer_width = "32", not(target_arch = "x86")), repr(C, u8))]
+#[cfg_attr(target_arch = "x86", repr(C, u64, align(8)))]
 pub enum Value {
     /// `nil`, and an unassigned `Variant`.
     #[default]

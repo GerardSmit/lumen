@@ -6,7 +6,8 @@
 //! A language's `Value` is 16 bytes: the tag byte at offset 0 and every payload at offset 8. On
 //! 64-bit hosts that is `repr(u8)` with fixed discriminants (a `bool` then sits at byte 1); 32-bit
 //! hosts use `repr(C, u8)`, whose payload union is aligned like `f64`, so 4-byte handles (and a
-//! `bool`) also sit at byte 8. A little-endian 64-bit host may use `repr(C, u64)` instead: its
+//! `bool`) also sit at byte 8. 32-bit x86 aligns `f64` to 4 only, so a language uses
+//! `repr(C, u64, align(8))` there and the tag fills the first word. A little-endian 64-bit host may use `repr(C, u64)` instead: its
 //! `bool` sits at byte 8, the tag fills its word, and moving a value never splits it unevenly. Handles are one pointer wide and refcounted, so cloning one is a
 //! count increment that returns the same pointer. Bytes 12..16 of a handle on a 32-bit host are
 //! padding: read handles pointer-wide.
