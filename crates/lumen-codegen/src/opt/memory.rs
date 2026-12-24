@@ -94,6 +94,17 @@ pub(crate) fn disjoint(ty: Type, store: i64, bytes: u32, cell: i64, load: i64, w
         && (start.wrapping_sub(load) as u64 & mask) >= width as u64
 }
 
+/// Whether a store with `flags` to `(addr, offset, kind)` leaves alone what `(addr, offset, kind, class)` of
+/// `other` has, both as [`address`] gives them.
+pub(super) fn spares(
+    f: &Function, flags: &MemFlags, (addr, offset, kind): (Value, i64, MemKind), other: (Value, i64, MemKind, AliasClass),
+) -> bool {
+    let class = flags.class;
+    flags.is_fresh() && other.0 != addr
+        || class.is_known() && other.3.is_known() && !class.may_alias(other.3)
+        || other.0 == addr && disjoint(f.value_type(addr), offset, kind.bytes(), f.cell(class), other.1, other.2.bytes())
+}
+
 /// The value `load`, a load of `kind`, has where a store or load of the kind `held`, which is wider or
 /// another type of the same size, left `value`, `past` bytes before its address: a value there is, or
 /// what `load` becomes. Behind the first byte only a constant is seen through.

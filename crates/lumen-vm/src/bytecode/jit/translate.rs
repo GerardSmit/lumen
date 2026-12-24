@@ -467,8 +467,8 @@ impl Classes {
 
 /// The turns that are left when a loop polls, which one inside of another only does when there are none.
 const INNER_BUDGET: i64 = 8 * SAFEPOINT_BUDGET;
-/// Turns of its loops after which a function entered on words is left, to poll: the interpreter runs
-/// what it has left to do.
+/// Turns of its loops after which a function entered on words polls. It is left when there is something to do:
+/// the interpreter runs the rest.
 const WORDS_BUDGET: i64 = 64 * SAFEPOINT_BUDGET;
 
 /// The first function of `unit`.
@@ -476,6 +476,21 @@ pub(super) fn build_region<L: Lang>(unit: &Unit<L>, h: &Hints, region: Option<&R
     let mut func = Function::reusing(format!("vm:{}", &*unit.root().name), Signature::own(vec![PTR], vec![Type::I64]));
     let (rest, classes, uses) = fill_region(&mut func, unit, h, region, false)?;
     Ok(Built { func, classes, rest, uses })
+}
+
+/// Code that enters a function of `count` parameters on words that are in memory ([`super::words::Given`]).
+pub(super) fn enter_given(count: usize) -> Function {
+    let mut func = Function::new("enter on words", Signature::own(vec![PTR; 3], vec![Type::I64]));
+    let mut fb = FunctionBuilder::new(&mut func);
+    let start = fb.create_entry_block();
+    let [frame, entry, given] = fb.block_params(start)[..] else { unreachable!("three parameters") };
+    let mut params = vec![frame];
+    params.extend((0..2 + count).map(|k| fb.load(MemKind::I64, given, 8 * k as i32)));
+    let sig = fb.func.import_signature(inline::signature(count));
+    let w = fb.call_indirect(sig, entry, &params)[0];
+    fb.ret(&[w]);
+    fb.finish();
+    func
 }
 
 /// The first function of `unit`, for its code that is entered on words.

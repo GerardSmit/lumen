@@ -40,6 +40,8 @@ struct Test {
 pub(crate) struct Sweep {
     clock: Clock,
     tests: Vec<Test>,
+    /// What else those branches are on, that is the same in every iteration and has to be zero.
+    zeros: Vec<Value>,
 }
 
 struct Lines<'a> {
@@ -84,10 +86,19 @@ impl Lines<'_> {
     /// The number that changes in the condition of the branch `b` ends in, what it is compared with,
     /// what holds when the branch goes to `slot`, and how it grows.
     fn test(&self, b: Block, slot: usize) -> Option<(Value, Value, IntCC, i64)> {
+        self.compare(self.cond(b)?, slot == 0)
+    }
+
+    fn cond(&self, b: Block) -> Option<Value> {
         let InstData::Brif { cond, .. } = self.func.inst(self.func.terminator(b)?) else { return None };
-        let ValueDef::Result(i, 0) = self.func.values[self.func.resolve(*cond).index()].def else { return None };
+        Some(self.func.resolve(*cond))
+    }
+
+    /// [`Lines::test`] for the comparison `v`, which comes out as `holds`.
+    fn compare(&self, v: Value, holds: bool) -> Option<(Value, Value, IntCC, i64)> {
+        let ValueDef::Result(i, 0) = self.func.values[v.index()].def else { return None };
         let InstData::IntCmp { cc, args: [x, y] } = *self.func.inst(i) else { return None };
-        let cc = if slot == 0 { cc } else { cc.inverse() };
+        let cc = if holds { cc } else { cc.inverse() };
         if matches!(cc, IntCC::Eq | IntCC::Ne) {
             return None;
         }
@@ -97,6 +108,33 @@ impl Lines<'_> {
             (0, slope) => Some((y, x, cc.swap(), slope)),
             _ => None,
         }
+    }
+
+    /// Whether the branch `b` ends in goes to `slot` in every iteration when what is found does: the numbers
+    /// that change, into `tests`, and what does not, into `zeros`. Its condition may be any of several.
+    fn all_of(&self, b: Block, slot: usize, within: bool, tests: &mut Vec<Test>, zeros: &mut Vec<Value>) -> Option<()> {
+        let (mut todo, mut found, mut same) = (vec![self.cond(b)?], Vec::new(), Vec::new());
+        while let Some(v) = todo.pop() {
+            if let Some((x, limit, cc, slope)) = self.compare(v, slot == 0) {
+                found.push(Test { b, slot, x, limit, cc, slope, within });
+                continue;
+            }
+            if slot == 0 {
+                return None;
+            }
+            if !self.changes[v.index()] {
+                same.push(v);
+                continue;
+            }
+            let ValueDef::Result(i, 0) = self.func.values[v.index()].def else { return None };
+            let InstData::Binary { op: BinaryOp::Bor, args } = *self.func.inst(i) else { return None };
+            todo.extend(args.map(|a| self.func.resolve(a)));
+        }
+        if !found.is_empty() {
+            tests.append(&mut found);
+            zeros.append(&mut same);
+        }
+        Some(())
     }
 }
 
@@ -149,16 +187,15 @@ pub(crate) fn find(func: &Function, cfg: &Cfg, lp: &Loop, usual: &[Block], rare:
             (is_less(cc) == (slope > 0) && slope.unsigned_abs().is_power_of_two()).then_some((body, Clock { x, limit, cc, slope }))
         })
     })?;
-    let tests: Vec<Test> = usual
-        .iter()
-        .filter_map(|&b| {
-            let to = ways(b)?;
-            let slot = (0..2).find(|&s| seldom(to[1 - s]) && usual.contains(&to[s]))?;
-            let (x, limit, cc, slope) = lines.test(b, slot)?;
-            Some(Test { b, slot, x, limit, cc, slope, within: cfg.dominates(body, b) })
-        })
-        .collect();
-    (!tests.is_empty()).then_some(Sweep { clock, tests })
+    let (mut tests, mut zeros) = (Vec::new(), Vec::new());
+    for &b in usual {
+        let Some(to) = ways(b) else { continue };
+        if let Some(slot) = (0..2).find(|&s| seldom(to[1 - s]) && usual.contains(&to[s])) {
+            // One that depends on anything else stays.
+            let _ = lines.all_of(b, slot, cfg.dominates(body, b), &mut tests, &mut zeros);
+        }
+    }
+    (!tests.is_empty()).then_some(Sweep { clock, tests, zeros })
 }
 
 /// Code in front of a loop, at the end of the block `door`.
@@ -212,7 +249,7 @@ impl<'a> Front<'a> {
 
 impl Sweep {
     pub(crate) fn len(&self) -> usize {
-        self.tests.len()
+        self.tests.iter().enumerate().filter(|(k, t)| self.tests[..*k].iter().all(|o| o.b != t.b)).count()
     }
 
     /// Where the branch that `b` ends in always goes, if it is one of the tests.
@@ -278,6 +315,11 @@ impl Sweep {
             let end = if is_less(t.cc) == (t.slope > 0) { to } else { from };
             let limit = front.first(t.limit);
             all.push(front.put(InstData::IntCmp { cc: t.cc, args: [end, limit] }));
+        }
+        for &v in &self.zeros {
+            let v = front.first(v);
+            let zero = front.put(InstData::Iconst { ty: front.func.value_type(v), imm: 0 });
+            all.push(front.put(InstData::IntCmp { cc: IntCC::Eq, args: [v, zero] }));
         }
         all
     }

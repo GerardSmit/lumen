@@ -685,6 +685,36 @@ impl Writes {
     }
 }
 
+/// In which part of the iterations each block of a fast copy runs, by the odds of the branches it keeps: `ways`
+/// has the position in `order` and the successor slot of those that lead to each block. What is in a loop inside
+/// counts once.
+fn shares(func: &Function, order: &[Block], ways: &[Vec<(usize, usize)>]) -> Vec<f32> {
+    let mut kept = vec![[false; 2]; order.len()];
+    for &(p, slot) in ways.iter().flatten().filter(|w| w.1 < 2) {
+        kept[p][slot] = true;
+    }
+    let mut runs = vec![1.0f32; order.len()];
+    for k in 1..order.len() {
+        runs[k] = ways[k]
+            .iter()
+            .map(|&(p, slot)| {
+                let t = func.terminator(order[p]).expect("a loop block ends in a branch");
+                let part = match func.inst(t) {
+                    InstData::Brif { odds, .. } if kept[p] == [true; 2] => {
+                        let then = if odds.0 == 0 { 0.5 } else { f32::from(odds.0) / 256.0 };
+                        if slot == 0 { then } else { 1.0 - then }
+                    }
+                    InstData::Brif { .. } | InstData::Jump { .. } => 1.0,
+                    data => 1.0 / data.successors().len() as f32,
+                };
+                runs[p] * part
+            })
+            .sum::<f32>()
+            .min(1.0);
+    }
+    runs
+}
+
 /// The nearest common dominator of two positions (`idom` points to smaller positions).
 fn meet(idom: &[usize], mut x: usize, mut y: usize) -> usize {
     while x != y {
@@ -1532,8 +1562,22 @@ fn plan_with(
         let pure = pure - consts;
         let gain = 2 * folds + loads + pure;
         let size: usize = order.iter().map(|b| func.blocks[b.index()].insts.len()).sum();
-        if folds + loads == 0 || gain < 4 || gain * SIZE_PER_GAIN < size {
+        if folds + loads == 0 || gain < 4 {
             return Ok(None);
+        }
+        // Much of a big loop runs in few of its iterations, what heads it in each.
+        if gain * SIZE_PER_GAIN < size {
+            let runs = shares(func, &order, &fpred);
+            let (mut spared, mut run) = (0.0, 0.0);
+            for (&b, often) in order.iter().zip(runs) {
+                let insts = &func.blocks[b.index()].insts;
+                let gone = |i: &&Inst| hoist[i.index()] && !func.results(**i).iter().any(|&v| crate::opt::const_of(func, v).is_some());
+                spared += often * (insts.iter().filter(gone).count() + 2 * usize::from(fold[b.index()].is_some())) as f32;
+                run += often * insts.len() as f32;
+            }
+            if spared * (SIZE_PER_GAIN as f32) < run {
+                return Ok(None);
+            }
         }
         let mut soft = vec![false; n];
         let mut under = vec![None; n];

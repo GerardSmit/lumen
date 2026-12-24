@@ -730,7 +730,16 @@ ops! {
             let (s, slot, want) = (&mut *st, regs.add(a_of(w)), c_of(w) as i32 - 1);
             let Callee::Closure(c) = L::callee(&*slot) else { return ip };
             let (c, caller) = (c as *const Closure<L>, &*s.proto);
-            let at = Some((caller, ip.add(1).offset_from(caller.code.as_ptr()) as usize));
+            let pc = ip.add(1).offset_from(caller.code.as_ptr()) as usize;
+            match super::super::jit::call_given(&mut *s.lang, &mut *s.th, c, slot, b_of(w) - 1, want, (caller, pc)) {
+                None => {}
+                Some(Ok(())) => return go_back(st),
+                Some(Err((e, raised))) => {
+                    s.out = Some(Outcome::Throw(e, pc - 1, raised));
+                    return ip;
+                }
+            }
+            let at = Some((caller, pc));
             if super::enter_quick::<L, true>(&mut *s.lang, &mut *s.th, c, slot, b_of(w) - 1, want, at, s.eager) {
                 return match super::super::jit::run(&mut *s.lang, &mut *s.th, 0) {
                     Outcome::Returned(..) if (&(*s.th).frames).len() != s.stop => go_back(st),
