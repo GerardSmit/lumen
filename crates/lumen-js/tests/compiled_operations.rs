@@ -38,6 +38,6 @@ macro_rules! programs {
 
 programs! {
     absent_fields argument_lists bound_functions chosen_elements counted_results element_searches
-    instances iterators joined_texts math_arguments names_visited scopes_apart setters super_lookups
-    text_numbers text_parts truths
+    instances iterators joined_texts math_arguments names_visited numbered_literals scopes_apart
+    setters super_lookups text_numbers text_parts truths
 }

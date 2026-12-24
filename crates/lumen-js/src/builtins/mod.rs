@@ -4036,6 +4036,11 @@ fn define_own_property(i: &mut Interp, o: &Gc, key: &str, desc: &Value) -> Resul
     }
     i.defer_trigger(o, Some(key))?;
     let d = build_partial(i, desc)?;
+    define_partial(i, o, key, &d)
+}
+
+/// [`define_own_property`] of an object that is no window's proxy.
+fn define_partial(i: &mut Interp, o: &Gc, key: &str, d: &PartialDesc) -> Result<bool, Abrupt> {
     // ArgumentsExoticObject [[DefineOwnProperty]]: sync the live parameter value into the
     // ordinary property first; after a successful ordinary define, a plain value write goes
     // through the map, and only an accessor or writable:false severs the alias.
@@ -4047,7 +4052,7 @@ fn define_own_property(i: &mut Interp, o: &Gc, key: &str, desc: &Value) -> Resul
                 p.set_value(cur);
             }
         }
-        let allowed = define_own_property_ordinary(i, o, key, &d)?;
+        let allowed = define_own_property_ordinary(i, o, key, d)?;
         if !allowed {
             return Ok(false);
         }
@@ -4063,7 +4068,7 @@ fn define_own_property(i: &mut Interp, o: &Gc, key: &str, desc: &Value) -> Resul
         }
         return Ok(true);
     }
-    define_own_property_ordinary(i, o, key, &d)
+    define_own_property_ordinary(i, o, key, d)
 }
 
 fn define_own_property_ordinary(
@@ -5903,15 +5908,24 @@ pub(crate) fn cdp_or_throw(
             }
         }
     }
-    let desc = i.new_object();
-    set_data(&desc, "value", v);
-    set_data(&desc, "writable", Value::Bool(true));
-    set_data(&desc, "enumerable", Value::Bool(true));
-    set_data(&desc, "configurable", Value::Bool(true));
-    let r = if let Some((t, h)) = proxy_pair(i, target) {
-        proxy_define_property(i, &t, &h, key, &Value::Obj(desc))
+    let pair = proxy_pair(i, target);
+    #[cfg(feature = "embed")]
+    let guarded = i.is_window_proxy(o);
+    #[cfg(not(feature = "embed"))]
+    let guarded = false;
+    let r = if pair.is_none() && !guarded {
+        let yes = Some(true);
+        define_partial(i, o, key, &PartialDesc { value: Some(v), writable: yes, enumerable: yes, configurable: yes, ..Default::default() })
     } else {
-        define_own_property(i, o, key, &Value::Obj(desc))
+        let desc = i.new_object();
+        set_data(&desc, "value", v);
+        set_data(&desc, "writable", Value::Bool(true));
+        set_data(&desc, "enumerable", Value::Bool(true));
+        set_data(&desc, "configurable", Value::Bool(true));
+        match pair {
+            Some((t, h)) => proxy_define_property(i, &t, &h, key, &Value::Obj(desc)),
+            None => define_own_property(i, o, key, &Value::Obj(desc)),
+        }
     };
     match r {
         Ok(true) => Ok(()),
