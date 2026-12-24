@@ -5,7 +5,7 @@ on:
     paths:
       - ".github/workflows/consoles.yml"
       - "examples/console-gc/**"
-      - "scripts/bench-engines/*aot.py"
+      - "scripts/bench-engines/*.py"
       - "crates/lumen-vm/**"
       - "crates/lumen-bind/**"
       - "crates/lumen-aot/**"

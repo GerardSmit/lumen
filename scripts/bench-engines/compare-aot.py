@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Compare the bytecode interpreter and ahead-of-time compiled code with QuickJS-ng.
 
-Pass the bench.js used by Ember's docs/benchmarking.md unchanged. The script
-provides the timing loop. Only the R lines are measured, never compilation.
+Pass the bench.js next to this file unchanged. The script provides the timing
+loop. Only the R lines are measured, never compilation.
 """
 import argparse
 import hashlib
@@ -10,11 +10,12 @@ import json
 import math
 import os
 from pathlib import Path
-import subprocess
 import sys
 import tempfile
 import time
 from types import SimpleNamespace
+
+from compare import only, results_of, run
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "examples/console-gc"))
@@ -25,15 +26,6 @@ CASES = ("loop", "calls", "nbody", "matrix", "typedArray", "entities", "alloc",
 SUFFIX = ".exe" if os.name == "nt" else ""
 
 
-def run(command, **settings):
-    env = {k: v for k, v in os.environ.items() if not k.startswith("LUMEN_")}
-    p = subprocess.run(command, env={**env, **settings}, timeout=600,
-                       capture_output=True, encoding="utf-8", errors="replace")
-    if p.returncode:
-        raise RuntimeError(f"{command[0]} exited with {p.returncode}\n{p.stderr[-3000:]}")
-    return p
-
-
 def measure(command, env, tests, expected):
     p = run(command, **env)
     # The interpreter must stay one. A mode regression must fail the
@@ -41,10 +33,7 @@ def measure(command, env, tests, expected):
     if "lumen-opt id=" in p.stderr:
         raise RuntimeError(f"unexpected runtime compilation in {command[0]}")
     times = {}
-    for line in p.stdout.splitlines():
-        if not line.startswith("R "):
-            continue
-        _, name, elapsed, result = line.split(maxsplit=3)
+    for name, ms, result in results_of(p.stdout):
         if name in times or name not in tests:
             raise ValueError(f"duplicate or unexpected result for {name}")
         # The suite joins differing results from its inner rounds with '/'.
@@ -53,7 +42,6 @@ def measure(command, env, tests, expected):
             raise ValueError(f"{name} returned inconsistent or non-finite results: {result}")
         if result != expected.setdefault(name, result):
             raise ValueError(f"{name} returned {result}, expected {expected[name]}")
-        ms = float(elapsed)
         if not math.isfinite(ms) or ms <= 0:
             raise ValueError(f"invalid timing for {name}: {ms}")
         times[name] = ms
@@ -111,9 +99,7 @@ def main():
         # A concurrent checkout update must not change the workload between
         # compiling the program and timing the engines in separate processes.
         script = Path(work) / "bench.js"
-        if args.only:
-            source = f'var ONLY = "{args.only}";\n'.encode() + source
-        script.write_bytes(source)
+        script.write_bytes(only(source, args.only))
         exe, cost = build(tools, script, Path(work), args.level)
         print(f"Executable {cost['executable_bytes']} bytes, level {args.level}, "
               f"compile process {cost['compile_process_ms']:.1f} ms", flush=True)

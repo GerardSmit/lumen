@@ -1,0 +1,122 @@
+# Comparing Lumen with other JavaScript engines
+
+`scripts/bench-engines/` holds a small benchmark that runs the same program on Lumen (with and
+without the JIT), QuickJS-ng and Node, and prints the best time of each test.
+
+This is separate from `scripts/run-benches.sh` (Rust bench harness) and `scripts/run-v8bench.sh` /
+`scripts/bench-compare.sh` (the V8 v7 suite). [js-benchmark.md](js-benchmark.md) runs the same
+programs compiled ahead of time.
+
+## Requirements
+
+| Tool | Version used | Needed for |
+|---|---|---|
+| Rust | 1.98.0 | building Lumen |
+| Python 3 | 3.12 | the runner |
+| Node | 24.12.0 | the `node` column (optional) |
+| QuickJS-ng | 0.18.0 (`6ec2310`) | the `qjs` column (optional) |
+| CMake, Ninja, clang | | building QuickJS-ng |
+
+The commands below are PowerShell, run from the Lumen repository root.
+
+## 1. Build Lumen
+
+```powershell
+cargo build --release -p lumen-js --bin lumen
+```
+
+The program is `target\release\lumen.exe`. The `jit` feature is on by default.
+
+Build `-p lumen-js --bin lumen`, not `-p lumen-cli`: the latter writes `lumen-cli.exe` and leaves
+an older `lumen.exe` in place, which is then measured by mistake. Check the file's time before a
+run.
+
+A release build uses fat LTO and can take over 15 minutes. `--profile fast` builds much quicker
+and is useful while working, but its numbers are lower; compare two builds only when both used the
+same profile.
+
+To measure a change, keep a copy of the earlier program first:
+
+```powershell
+Copy-Item target\release\lumen.exe target\lumen-old.exe
+```
+
+## 2. Build QuickJS-ng
+
+```powershell
+cmake -S path\to\quickjs -B path\to\qjs-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang
+```
+
+```powershell
+cmake --build path\to\qjs-build --target qjs_exe
+```
+
+## 3. Run
+
+```powershell
+python scripts\bench-engines\compare.py target\release\lumen.exe --old target\lumen-old.exe --qjs path\to\qjs-build\qjs.exe
+```
+
+| Option | Meaning |
+|---|---|
+| first argument | the Lumen program to measure |
+| `--old` | an earlier Lumen program, adds the `old-*` columns |
+| `--qjs` | the QuickJS program |
+| `--node` | the Node program (default: `node` from `PATH`) |
+| `--rounds` | how many times each engine runs (default 2), the best time counts |
+| `--only` | run one test, for example `--only nbody` |
+
+The `*-nojit` columns set the environment variable `LUMEN_NO_JIT=1`. Other `LUMEN_*` variables of
+the shell are not passed on. An engine that exits with an error stops the run.
+
+## What is measured
+
+`bench.js` has 14 tests: `loop`, `calls` (recursive Fibonacci), `nbody`, `matrix`, `typedArray`
+(sieve), `entities` (classes, inheritance, `super`), `alloc` (binary trees), `vectors` (`new` in a
+loop), `closures` (`map`/`filter`/`reduce`), `sort` (with a comparator), `strings`, `map`, `json`
+and `regexp`.
+
+- Each test runs repeatedly for at least 1.5 seconds and at least 3 times. Short tests run several
+  iterations per timing, because `Date.now()` has millisecond resolution.
+- The printed time is the best one, in milliseconds per iteration. Lower is better.
+- Every test returns a value, checked on every run. If engines disagree, or one engine's runs
+  disagree (`first/other`), the line ends with `RESULT DIFFERS`.
+- The `geomean` lines are the geometric mean of the per-test ratios.
+
+These are microbenchmarks. They show where an engine is slow, not how fast a whole program will
+be.
+
+## Getting stable numbers
+
+Close other heavy work, above all other builds and test runs. On a busy machine, single results
+moved by 10 to 30 percent between runs. Run again before trusting a difference of that size.
+
+## Profiling one test
+
+Native profiles were taken with Linux `perf` under WSL, on a release build of the same commit:
+
+```bash
+cargo build --release -p lumen-js --bin lumen
+printf 'var ONLY="nbody";\n' | cat - scripts/bench-engines/bench.js > /tmp/only.js
+perf record -e cpu-clock:u -F 2000 -o /tmp/perf.data target/release/lumen /tmp/only.js
+perf report -i /tmp/perf.data --no-children --percent-limit 0.6 --stdio
+```
+
+Set `LUMEN_NO_JIT=1` to profile the interpreter. With the JIT on, compiled code shows as
+`[JIT]` addresses without names.
+
+`LUMEN_VM_JIT_LOG=1` prints what the JIT compiles, inlines and gives up on.
+
+## Correctness checks
+
+The benchmark only compares return values. Run the tests before trusting a speed change:
+
+```powershell
+cargo test --workspace --profile ci --exclude test262-runner --exclude node-compat-runner --no-fail-fast
+```
+
+`test262-runner` and `node-compat-runner` need their external test suites and are run with
+`scripts/run-test262.sh` and `scripts/run-node-compat.sh`.
+
+Tests of compiled code compare the result without the JIT against the result with it, see
+`same_with_and_without_jit` in `crates/lumen-js/src/tests.rs`.

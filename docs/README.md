@@ -12,6 +12,7 @@ Start with the [top-level README](../README.md).
   passes. Read it before touching a frontend or the lowering.
 - [Shared IR optimization](ir-optimizer.md) covers optimization levels, pass statistics and memory contracts.
 - [AOT code and data sharing](aot-deduplication.md) covers deduplication, identity guarantees, size measurements and rollout gates.
+- [Comparing Lumen with other JavaScript engines](benchmarking.md) runs one small suite on Lumen, QuickJS-ng and Node.
 - [Comparing JavaScript execution modes](js-benchmark.md) compares the interpreter and compiled programs with QuickJS-ng.
 - [lumen-vm.md](lumen-vm.md): the shared VM core in full (heap, collector, values, strings,
   tables, exec, bytecode, JIT, performance gate).
