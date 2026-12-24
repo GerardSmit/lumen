@@ -1,2 +1,3 @@
 # Expected-output fixtures are compared byte for byte; keep LF on Windows checkouts.
 *.expected text eol=lf
+crates/lumen-js/tests/fixtures/compiled/*.txt text eol=lf
