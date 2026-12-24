@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use lumen_vm::aot_abi::dynamic::Intrinsic;
-use lumen_vm::bytecode::{ExtCtx, ExtFlow, Thread};
+use lumen_vm::bytecode::{ExtCtx, ExtFlow, Thread, Went};
 use lumen_vm::exec::Suspend;
 use lumen_vm::ir::Const;
 
@@ -1010,6 +1010,9 @@ fn key_of(l: &mut JsLang, key: &Value) -> Result<Rc<str>, Value> {
 /// The iterator, its `next` method and the state of an iterator record. The state is `true` once
 /// the iterator is done; `yield*` keeps the kind of its last resume there as a number, and `for
 /// await` its own state (see `crate::bytecode::for_await`).
+/// How a round of `yield*` was resumed when the iterator already gave its last value, which was sent.
+pub(super) const ENDED: f64 = 3.0;
+
 pub(super) fn record(v: &Value) -> Option<[Value; 3]> {
     let Value::Obj(o) = v else { return None };
     let b = o.borrow();
@@ -1132,6 +1135,15 @@ pub(crate) fn next_fast(i: &Interp, iterator: &Value, position: &mut Value) -> O
 /// The next value of the iterator that [`code::ITERATE`] put in slots `at` and `at + 1`, `None` once
 /// it is done. An error from it finishes it.
 pub(crate) fn step(l: &mut JsLang, th: &mut Thread<JsLang>, at: usize) -> Result<Option<Value>, Value> {
+    if let (Value::Obj(_), Value::Obj(_)) = (th.slot(at + 1), th.slot(at)) {
+        let (iterator, next, mut v) = (th.slot(at).clone(), th.slot(at + 1).clone(), Value::Undefined);
+        if let Some(went) = crate::builtins::go_on(&mut l.0, &iterator, &next, &mut v) {
+            if went == Went::Yielded && !l.0.yield_raw_result {
+                return Ok(Some(v));
+            }
+            return went_on(l, th, at, went, v);
+        }
+    }
     let (iterator, mut position) = (th.slot(at).clone(), th.slot(at + 1).clone());
     if let Some(value) = next_fast(&l.0, &iterator, &mut position) {
         th.window_mut(at + 1, at + 2)[0] = position;
@@ -1156,6 +1168,24 @@ pub(crate) fn step(l: &mut JsLang, th: &mut Thread<JsLang>, at: usize) -> Result
     let step = crate::builtins::array_iterator::step_at(&mut l.0, &iterator, index)?;
     if step.is_some() {
         th.window_mut(at + 1, at + 2)[0] = Value::Num(index + 1.0);
+    }
+    Ok(step)
+}
+
+/// [`step`] with what came of resuming a generator, when that is no plain value.
+#[cold]
+#[inline(never)]
+fn went_on(l: &mut JsLang, th: &mut Thread<JsLang>, at: usize, went: Went, v: Value) -> Result<Option<Value>, Value> {
+    let state = std::mem::replace(&mut th.window_mut(at + 1, at + 2)[0], Value::Bool(true));
+    if went != Went::Yielded {
+        return if went == Went::Threw { Err(v) } else { Ok(None) };
+    }
+    // The result object of another iterator.
+    l.0.yield_raw_result = false;
+    let r = l.0.iterator_result(&v);
+    let step = l.lift(r)?;
+    if step.is_some() {
+        th.window_mut(at + 1, at + 2)[0] = state;
     }
     Ok(step)
 }
@@ -1939,6 +1969,29 @@ pub(crate) fn run(l: &mut JsLang, th: &mut Thread<JsLang>, cx: &ExtCtx<'_, JsLan
                 Value::Num(mode) => (reg(th, a), mode),
                 _ => (Value::Undefined, 0.0),
             };
+            if mode == ENDED {
+                set_state(&rec, Value::Bool(true));
+                th.set_slot(base + a, received);
+                return Ok(ExtFlow::Next);
+            }
+            if mode == 0.0 {
+                if let Some(given) = crate::builtins::generator_sent(&mut l.0, &iterator, &next, received.clone()) {
+                    use crate::builtins::Given;
+                    let v = match given? {
+                        Given::Object(result) => {
+                            l.0.yield_raw_result = true;
+                            result
+                        }
+                        Given::Value(v) => v,
+                        Given::End(v) => {
+                            set_state(&rec, Value::Bool(true));
+                            th.set_slot(base + a, v);
+                            return Ok(ExtFlow::Next);
+                        }
+                    };
+                    return Ok(ExtFlow::Suspend { s: Suspend::Yield(v), dst: a as u8, want: 1 });
+                }
+            }
             let mut stack = vec![received, Value::Num(mode)];
             let r = generator::delegate_step(&mut l.0, &[iterator, next], 0, &mut stack);
             match l.lift(r)? {

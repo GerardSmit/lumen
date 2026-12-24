@@ -12,7 +12,7 @@ use super::trace::{Action, Region};
 use super::frozen::{Captured, Frozen, Text, Unit};
 use super::profile::Samples;
 use super::{
-    off, ExtJit, FloatMod, I32Op, Int32Op, IntDivSpec, IntRound, JitSpec, Switch, Truth, CLOSURE_CLASS, EXIT_DONE, EXIT_POLL, EXIT_SKIP, EXIT_SUSPEND, STATUS_LEFT, STATUS_SUSPEND,
+    off, ExtJit, FloatMod, I32Op, Int32Op, IntDivSpec, IntRound, JitSpec, Switch, Truth, CLOSURE_CLASS, EXIT_DONE, EXIT_POLL, EXIT_SKIP, EXIT_SUSPEND, EXIT_YIELD, STATUS_LEFT, STATUS_SUSPEND,
 };
 use crate::bytecode::insn::Insn;
 use crate::bytecode::debug::attn;
@@ -345,7 +345,7 @@ struct Tr<'a, 'f, L: Lang> {
     on_words: inline::OnWords,
 }
 
-/// The analysis of `p` under `h`, and the sorted pcs it widens, runs on integers and runs on
+/// The analysis of `p` under `h` (`whole`: for code that has all the entries), and the sorted pcs it widens, runs on integers and runs on
 /// numbers.
 #[allow(clippy::type_complexity)]
 pub(super) fn assumed<L: Lang>(
@@ -353,6 +353,7 @@ pub(super) fn assumed<L: Lang>(
     spec: &JitSpec,
     h: &Hints,
     window: Option<analyze::Window>,
+    whole: bool,
 ) -> Result<(Analysis, Vec<u32>, Vec<u32>, Vec<u32>), String> {
     let mut widen = h.widen_pcs.clone();
     widen.sort_unstable();
@@ -374,6 +375,7 @@ pub(super) fn assumed<L: Lang>(
         hole_regs: RegSet::from_bits(h.hole_regs),
         speculate: h.speculate,
         aot: h.aot,
+        resumes: !h.aot && whole,
         window,
     };
     inline::forget_ways();
@@ -499,7 +501,7 @@ fn fill_region<L: Lang>(
     }
     let h_exit_pcs = h.exit_pcs.clone();
     let inner_pcs = h.inner_pcs.clone();
-    let (an, widen, ints, nums) = assumed(p, &spec, h, late::window(p.whole(), h.aot || on_words))?;
+    let (an, widen, ints, nums) = assumed(p, &spec, h, late::window(p.whole(), h.aot || on_words), region.is_none() && !on_words)?;
     // Numbers get the usual one where they become words.
     func.any_nan = true;
     func.top = L::JIT_ELEM.and_then(|e| e.words.layout.top());
@@ -673,6 +675,7 @@ fn fill_region<L: Lang>(
                 h as u32
             })
             .collect();
+        let osr: Vec<u32> = osr.into_iter().chain(tr.an.resumes.iter().map(|&pc| pc as u32)).collect();
         let enter: Vec<bool> = osr.iter().map(|&h| h != u32::MAX).collect();
         tr.inner = inner;
         let entries = tr.entries(&enter);
@@ -2685,7 +2688,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// `enter[i]` is whether loop header `i` gets an entry; the others dispatch to one block
     /// that fails the entry.
     fn entries(&mut self, enter: &[bool]) -> Vec<Vec<(u8, Kind)>> {
-        let pcs: Vec<usize> = std::iter::once(0).chain(self.an.headers.iter().map(|h| h.pc)).collect();
+        let pcs: Vec<usize> = std::iter::once(0).chain(self.an.headers.iter().map(|h| h.pc)).chain(self.an.resumes.iter().copied()).collect();
         let has_entry: Vec<bool> = std::iter::once(true).chain(enter.iter().copied()).collect();
         let nope = if has_entry.iter().all(|&l| l) && self.inner.is_empty() { None } else { Some(self.fb.create_block()) };
         let mut blocks: Vec<Block> = Vec::with_capacity(pcs.len());
@@ -3824,7 +3827,8 @@ impl<L: Lang> Tr<'_, '_, L> {
                     self.exit(pc, EXIT_RETURN);
                 }
             }
-            Op::TailCall | Op::Varargs | Op::Yield => self.exit(pc, EXIT_RESUME),
+            Op::TailCall | Op::Varargs => self.exit(pc, EXIT_RESUME),
+            Op::Yield => self.exit(pc, EXIT_YIELD),
             Op::MoveFrom | Op::MoveTo | Op::CallWide | Op::Raise | Op::Lower => return Err("wide register".into()),
             Op::ForNPrep if analyze::int_loop(&self.kv, a, !self.widened(pc), self.int_fb(pc)) && self.int_index(a + 2, pc) => {
                 let lim = self.int_in(a, pc);

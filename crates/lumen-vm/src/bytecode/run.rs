@@ -811,6 +811,20 @@ pub(super) unsafe fn finish_native<L: Lang>(th: &mut Thread<L>, func: usize, n: 
     }
 }
 
+/// Park the thread at the `Yield` `w` of its innermost frame, whose pc is behind it.
+#[inline]
+pub(super) fn yielded<L: Lang>(th: &mut Thread<L>, w: u32) -> L::Value {
+    let first = th.frames.last().map_or(0, |f| f.base as usize) + a_of(w);
+    let (b, want) = (b_of(w), c_of(w) as i32 - 1);
+    if b == 2 {
+        th.out.clear();
+        th.resume = Some((first, want));
+        return std::mem::take(&mut th.stack[first]);
+    }
+    let n = if b != 0 { b - 1 } else { th.top.saturating_sub(first) };
+    suspend_values(th, first, n, first, want)
+}
+
 /// Park the thread at a suspension: the first value is the suspension's, the rest go to `out`.
 #[cold]
 #[inline(never)]
@@ -950,20 +964,33 @@ fn throw<L: Lang>(
 }
 
 /// Run the innermost frame of `th` until frame `stop` returns or the thread suspends, first
-/// throwing `pending` `(exception, pc, raised)` there (see [`throw`]). `jit_entry`:
-/// the frame was just entered and its native code is to run (see [`enter`]).
+/// throwing `pending` `(exception, pc, raised)` there (see [`throw`]).
+/// `jit_entry`: the entry at which its native code is to run, 0 when it was just entered (see [`enter`]).
 #[inline]
 pub(super) fn dispatch<L: Lang>(
     lang: &mut L,
     th: &mut Thread<L>,
     stop: usize,
     pending: Option<(L::Value, usize, bool)>,
-    jit_entry: bool,
+    jit_entry: Option<u32>,
 ) -> Result<Exit<L::Value>, L::Value> {
     let outer = std::mem::replace(&mut th.loop_stop, stop as u32);
     // SAFETY: the thread stays in place while it runs.
     let _running = unsafe { crate::exec::attention::Running::new(&mut th.attention) };
-    let r = dispatch_loop(lang, th, stop, pending, jit_entry);
+    #[cfg(feature = "jit")]
+    let r = match jit_entry.map(|entry| jit::run(lang, th, entry)) {
+        Some(Outcome::Suspend(v)) => Ok(Exit::Suspend(Suspend::Yield(v))),
+        Some(Outcome::Returned(func, count)) if th.frames.len() == stop => {
+            th.top = func + count;
+            Ok(Exit::Return(count))
+        }
+        ran => dispatch_loop(lang, th, stop, pending, ran),
+    };
+    #[cfg(not(feature = "jit"))]
+    let r = {
+        debug_assert!(jit_entry.is_none());
+        dispatch_loop(lang, th, stop, pending)
+    };
     th.loop_stop = outer;
     r
 }
@@ -974,19 +1001,14 @@ fn dispatch_loop<L: Lang>(
     th: &mut Thread<L>,
     stop: usize,
     mut pending: Option<(L::Value, usize, bool)>,
-    jit_entry: bool,
+    #[cfg(feature = "jit")] mut ran: Option<Outcome<L::Value>>,
 ) -> Result<Exit<L::Value>, L::Value> {
     // A policy change during a callback may cost samples until the next
     // dispatch. Entry and backedge checks always use the current policy.
     #[cfg(feature = "jit")]
     let feedback = (L::CALL_FEEDBACK || L::KIND_FEEDBACK || L::BRANCH_FEEDBACK) && jit_feedback(lang);
-    #[cfg(feature = "jit")]
-    let mut start_native = jit_entry;
     #[cfg(not(feature = "jit"))]
-    let feedback = {
-        debug_assert!(!jit_entry);
-        false
-    };
+    let feedback = false;
     // Only the instruction pointer, registers, constants and closure live in locals (they stay
     // in machine registers); everything else is re-derived from the frame on slower paths.
     let mut cl: *const Closure<L>;
@@ -1190,9 +1212,8 @@ fn dispatch_loop<L: Lang>(
             }
             load!();
             #[cfg(feature = "jit")]
-            if start_native {
-                start_native = false;
-                native!(0);
+            if let Some(out) = ran.take() {
+                outcome!(out);
             }
             'dispatch: loop {
                 if threaded::ON {
@@ -1898,11 +1919,8 @@ fn dispatch_loop<L: Lang>(
                         if !(th.yieldable && th.nest == 1) {
                             tri!(Err(lang.vm_error(VmError::YieldOutside)));
                         }
-                        let (a, b) = (a_of(w), b_of(w));
-                        let n = if b != 0 { b - 1 } else { th.top.saturating_sub(base!() + a) };
                         save!(pc!());
-                        let v = suspend_values(th, base!() + a, n, base!() + a, c_of(w) as i32 - 1);
-                        return Ok(Exit::Suspend(Suspend::Yield(v)));
+                        return Ok(Exit::Suspend(Suspend::Yield(yielded(th, w))));
                     }
                 }
             }

@@ -88,7 +88,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             return None;
         }
         let h = q.hints.as_ref()?;
-        let (an, widen, ints, nums) = assumed::<L>(q, &self.spec, h, None).ok()?;
+        let (an, widen, ints, nums) = assumed::<L>(q, &self.spec, h, None, false).ok()?;
         if !an.headers.is_empty() {
             return None;
         }

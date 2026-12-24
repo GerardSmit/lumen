@@ -553,6 +553,16 @@ impl<L: Lang> Thread<L> {
         }
     }
 
+    /// The first of the `n` values that the outermost function returned; the others go to `out`.
+    fn returned(&mut self, n: usize) -> L::Value {
+        let start = self.top - n;
+        let mut vals = self.stack[start..self.top].iter_mut().map(std::mem::take);
+        let first = vals.next().unwrap_or_default();
+        self.out.extend(vals);
+        self.top = start;
+        first
+    }
+
     /// Write resume values at the parked suspension point.
     fn deliver_values(&mut self, first: L::Value) {
         let Some((dst, want)) = self.resume.take() else {
@@ -663,7 +673,7 @@ pub unsafe fn call_closure_with<L: Lang>(
         th.stack[at] = func;
         let stop = th.frames.len() - 1;
         th.nest += 1;
-        let r = dispatch(lang, th, stop, None, nat);
+        let r = dispatch(lang, th, stop, None, nat.then_some(0));
         th.nest -= 1;
         match r? {
             Exit::Return(n) => Ok(Rets { start: at, n }),
@@ -731,7 +741,7 @@ fn invoke<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usize, mut nargs: usi
                     };
                 }
                 th.nest += 1;
-                let r = dispatch(lang, th, stop, None, nat);
+                let r = dispatch(lang, th, stop, None, nat.then_some(0));
                 th.nest -= 1;
                 return match r? {
                     Exit::Return(n) => Ok(Rets { start: func, n }),
@@ -857,7 +867,7 @@ pub(super) fn interpret<L: Lang>(
     pending: Option<(L::Value, usize, bool)>,
 ) -> Result<(), (L::Value, bool)> {
     th.nest += 1;
-    let r = dispatch(lang, th, stop, pending, false);
+    let r = dispatch(lang, th, stop, pending, None);
     th.nest -= 1;
     match r {
         Ok(Exit::Return(_)) => Ok(()),
@@ -925,9 +935,42 @@ pub fn run<L: Lang>(lang: &mut L, th: &mut Thread<L>, pending: Option<L::Value>)
         let pc = th.frames.last().map_or(0, |f| (f.pc as usize).saturating_sub(1));
         (e, pc, true)
     });
-    let r = dispatch(lang, th, 0, pending, false);
+    #[cfg(feature = "jit")]
+    let entry = if pending.is_none() { jit::on_resume(lang, th) } else { None };
+    #[cfg(not(feature = "jit"))]
+    let entry = None;
+    let r = dispatch(lang, th, 0, pending, entry);
     th.nest = 0;
     r
+}
+
+/// What a thread that [`go_on`] ran stopped for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Went {
+    Yielded,
+    Awaits,
+    Returned,
+    Threw,
+}
+
+/// Go on with a thread that is parked at a suspension which takes one value, `v`, until it stops again:
+/// what that gives is in `v` then, and any more values where [`run`] puts them.
+pub fn go_on<L: Lang>(lang: &mut L, th: &mut Thread<L>, v: &mut L::Value) -> Went {
+    if let (Some((dst, 1)), true) = (th.resume, th.extra.is_empty() && !th.frames.is_empty()) {
+        th.resume = None;
+        std::mem::swap(&mut th.stack[dst], v);
+    } else {
+        th.deliver_values(std::mem::take(v));
+    }
+    let (first, went) = match run(lang, th, None) {
+        Ok(Exit::Suspend(Suspend::Yield(x))) => (x, Went::Yielded),
+        Ok(Exit::Suspend(Suspend::Await(x))) => (x, Went::Awaits),
+        Ok(Exit::Suspend(Suspend::Done(x))) => (x, Went::Returned),
+        Ok(Exit::Suspend(Suspend::Throw(x))) | Err(x) => (x, Went::Threw),
+        Ok(Exit::Return(n)) => (th.returned(n), Went::Returned),
+    };
+    *v = first;
+    went
 }
 
 /// A coroutine over `f(args...)`: a yieldable thread from the language's frame pool.
@@ -963,14 +1006,7 @@ impl<L: Lang> Body<L, L::Value> for Thread<L> {
 
     fn run(&mut self, host: &mut L, pending_throw: Option<L::Value>) -> Suspend<L::Value> {
         match run(host, self, pending_throw) {
-            Ok(Exit::Return(n)) => {
-                let start = self.top - n;
-                let mut vals = self.stack[start..self.top].iter_mut().map(std::mem::take);
-                let first = vals.next().unwrap_or_default();
-                self.out.extend(vals);
-                self.top = start;
-                Suspend::Done(first)
-            }
+            Ok(Exit::Return(n)) => Suspend::Done(self.returned(n)),
             Ok(Exit::Suspend(s)) => s,
             Err(e) => Suspend::Throw(e),
         }

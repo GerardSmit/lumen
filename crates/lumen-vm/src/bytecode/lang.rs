@@ -1634,6 +1634,12 @@ pub trait Lang: Sized + 'static {
     #[cfg(feature = "jit")]
     const JIT_EACH_LIST: Option<super::jit::EachList> = None;
 
+    /// Whether extension `insn` may suspend the thread, which goes on behind it when it is resumed.
+    fn ext_suspends(insn: &Insn) -> bool {
+        let _ = insn;
+        false
+    }
+
     /// Whether extension `insn` always raises: nothing runs behind it.
     fn ext_raises(insn: &Insn) -> bool {
         let _ = insn;
