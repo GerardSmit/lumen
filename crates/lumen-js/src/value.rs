@@ -903,6 +903,12 @@ fn rc_word<T>(rc: &Rc<T>) -> usize {
     unsafe { std::mem::transmute_copy(rc) }
 }
 
+/// Drop a word that refers to something, but to no object.
+#[inline(never)]
+fn release_other(w: PackedValue) {
+    drop(w);
+}
+
 #[cfg(feature = "jit")]
 impl Specimen {
     /// Where the callable of an object is in its box.
@@ -1097,6 +1103,31 @@ impl Object {
         }
         if o.props.elems.is_present() {
             std::ptr::drop_in_place(std::ptr::addr_of_mut!(o.props.elems));
+        }
+        std::ptr::drop_in_place(std::ptr::addr_of_mut!(o.props.shape_rc));
+        std::ptr::drop_in_place(std::ptr::addr_of_mut!(o.proto));
+        true
+    }
+
+    /// [`Object::drop_in_box`] for a literal or an instance that has all its properties in its box.
+    ///
+    /// # Safety
+    /// As there.
+    #[inline(always)]
+    pub(crate) unsafe fn drop_words(this: *mut Object, mut later: impl FnMut(Gc)) -> bool {
+        let o = &mut *this;
+        if !matches!(o.call, Callable::None) || o.props.elems.is_present() {
+            return false;
+        }
+        let Some(words) = o.props.entries.words_in_box() else { return false };
+        for w in words {
+            let Some(held) = w.handle::<Gc>(PACK_OBJ) else {
+                if w.needs_drop() {
+                    release_other(std::ptr::read(w));
+                }
+                continue;
+            };
+            if held.is_loose() { held.give_back() } else { later(std::mem::ManuallyDrop::into_inner(held)) }
         }
         std::ptr::drop_in_place(std::ptr::addr_of_mut!(o.props.shape_rc));
         std::ptr::drop_in_place(std::ptr::addr_of_mut!(o.proto));

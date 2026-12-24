@@ -793,7 +793,7 @@ pub fn collect<T: GcPayload, H: CollectHost<T>>(heap: &Heap<T>, host: &mut H) ->
         heap.for_each_live(|b| unsafe { (*b).gc_reset() });
     }
     #[cfg(feature = "hosted")]
-    heap.slab.end_young();
+    heap.slab.take_young(|_| {});
     sweep(heap, host, garbage, &mut stats);
     heap.trim_after_collection();
     #[cfg(feature = "hosted")]

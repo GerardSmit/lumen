@@ -49,6 +49,11 @@ unsafe impl GcPayload for Object {
         Object::drop_in_box(this, later)
     }
 
+    #[inline(always)]
+    unsafe fn drop_words(this: *mut Self, later: impl FnMut(Gc)) -> bool {
+        Object::drop_words(this, later)
+    }
+
     unsafe fn last_but_one(this: *mut GcBox) {
         super::fn_pair_release(this)
     }

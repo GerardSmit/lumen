@@ -988,6 +988,17 @@ pub trait Lang: Sized + 'static {
         false
     }
 
+    /// Tear down what the word `w` refers to, whose count just reached zero. `false`, with nothing done, for
+    /// what is to be released as usual, by a handle that counts.
+    ///
+    /// # Safety
+    /// `w` is a word of a field, and what it refers to is there.
+    #[inline(always)]
+    unsafe fn let_die(w: u64) -> bool {
+        let _ = w;
+        false
+    }
+
     /// The interpreter offers extension instructions to [`Lang::ext_fast_for`] first.
     const EXT_FAST: bool = false;
     /// Run extension instruction `insn` on the frame's registers without the frame bookkeeping

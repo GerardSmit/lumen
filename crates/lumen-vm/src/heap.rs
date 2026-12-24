@@ -66,9 +66,9 @@ pub const MIN_GC_DEBT: usize = match PROFILE {
     Profile::Minimal => 32 << 10,
 };
 
+#[cfg(feature = "hosted")]
+pub(crate) use slab::note_young;
 pub use slab::{granule as release_granule, SlotSource, CHUNK_BYTES, MAX_CLASSES, SLOTS_OFF};
-#[cfg(feature = "jit")]
-pub(crate) use slab::YOUNG_LINE;
 
 /// A strong count at this value never changes again: an object with 2^32 references is
 /// immortal rather than wrapping into a premature free.
@@ -105,9 +105,11 @@ const GC_DEFERRED: u32 = match PROFILE {
 const GC_SIDE: u32 = 1 << 27;
 /// Proven garbage that waits to be emptied: gone for every weak handle.
 const GC_CONDEMNED: u32 = 1 << 26;
+/// The box was made since [`slab::ObjHeap::take_young`] last looked. Every box starts with it.
+const GC_NEW: u32 = if cfg!(feature = "hosted") { 1 << 25 } else { 0 };
 /// What stays in the scratch word between collections.
-const GC_KEPT: u32 = GC_SIDE | GC_CONDEMNED;
-pub(crate) const MAX_GC_INDEX: usize = (GC_CONDEMNED - 1) as usize;
+const GC_KEPT: u32 = GC_SIDE | GC_CONDEMNED | GC_NEW;
+pub(crate) const MAX_GC_INDEX: usize = if GC_NEW != 0 { GC_NEW as usize - 1 } else { GC_CONDEMNED as usize - 1 };
 
 /// The boxes that a collection is over. Any other box is alive to it, and holds from outside what it
 /// refers to.
@@ -136,7 +138,7 @@ pub struct GcScratch(Cell<u32>);
 impl GcScratch {
     #[inline(always)]
     pub const fn new() -> GcScratch {
-        GcScratch(Cell::new(0))
+        GcScratch(Cell::new(GC_NEW))
     }
 }
 
@@ -233,6 +235,18 @@ pub unsafe trait GcPayload: Sized + 'static {
     /// `this` is a dying payload (strong count zero), dropped exactly once.
     #[inline(always)]
     unsafe fn drop_in_box(this: *mut Self, later: impl FnMut(Gc<Self>)) -> bool {
+        let _ = (this, later);
+        false
+    }
+
+    /// [`GcPayload::drop_in_box`] for what most boxes that die young are: a few words, all in the box. It
+    /// drops the handles itself, but for those that something may die with: these go to `later`. To be short
+    /// it returns `false` for everything that needs more.
+    ///
+    /// # Safety
+    /// As there.
+    #[inline(always)]
+    unsafe fn drop_words(this: *mut Self, later: impl FnMut(Gc<Self>)) -> bool {
         let _ = (this, later);
         false
     }
@@ -403,6 +417,14 @@ impl<T> GcBox<T> {
     pub fn strong(&self) -> u32 {
         self.strong.get()
     }
+    /// Whether nothing but its owners ever knew of the box: no weak handle, flag, borrow or watch.
+    #[inline(always)]
+    fn is_let_go(&self) -> bool {
+        const { assert!(core::mem::offset_of!(Self, weak) % 4 == 0 && core::mem::offset_of!(Self, borrow) == core::mem::offset_of!(Self, weak) + 2) };
+        // SAFETY: both halves are the box's own, and aligned as one word.
+        let both = unsafe { core::ptr::from_ref(&self.weak).cast::<[u16; 2]>().read() };
+        both == [1, 0]
+    }
     /// Whether the payload's [`WEAK_FLAG`] is set.
     #[inline(always)]
     pub fn flagged(&self) -> bool {
@@ -528,7 +550,7 @@ impl<T: GcPayload> GcBox<T> {
             #[cfg(feature = "hosted")]
             Scope::Young => unsafe { slab::is_young(self) },
             #[cfg(feature = "hosted")]
-            Scope::Old => !(unsafe { slab::is_young(self) } || self.gc_condemned()),
+            Scope::Old => self.gc_scratch().get() & (GC_NEW | GC_CONDEMNED) == 0,
         }
     }
     /// Keep the slot of this box taken, for a list of plain pointers to what may die meanwhile.
@@ -589,6 +611,14 @@ impl<T: GcPayload> GcBox<T> {
     #[inline]
     pub(crate) fn gc_condemned(&self) -> bool {
         self.gc_scratch().get() & GC_CONDEMNED != 0
+    }
+    /// Whether the box was new, which it is no more.
+    #[inline(always)]
+    pub(crate) fn gc_take_new(&self) -> bool {
+        let c = self.scratch_cell();
+        let new = c.get() & GC_NEW != 0;
+        c.set(c.get() & !GC_NEW);
+        new
     }
     /// Remember a number of the box's own in place of its count, outside any collection.
     #[inline]
@@ -829,8 +859,40 @@ unsafe fn drop_last<T: GcPayload>(p: NonNull<GcBox<T>>) {
     let b = p.as_ref();
     if b.strong.get() != STRONG_STICKY {
         b.strong.set(0);
-        drop_slow(p);
+        die(p);
     }
+}
+
+/// Tear down the box `p`, whose count just reached zero.
+///
+/// # Safety
+/// `p` is such a box, and nobody else does that.
+#[inline(never)]
+pub unsafe fn die<T: GcPayload>(p: NonNull<GcBox<T>>) {
+    let b = &*p.as_ptr();
+    #[cfg(feature = "hosted")]
+    if T::DIES_IN_ANY_ORDER && b.is_let_go() {
+        let mut nested = false;
+        let later = |held: Gc<T>| {
+            nested = true;
+            slab::teardown(p.as_ptr()).wait(NonNull::new_unchecked(Gc::into_raw(held).cast_mut()));
+        };
+        if T::drop_words(b.value.get(), later) {
+            let teardown = slab::teardown(p.as_ptr());
+            slab::note_dead(p.as_ptr());
+            slab::free(p.as_ptr());
+            if nested {
+                teardown.go_on();
+            }
+            return;
+        }
+    }
+    die_slow(p);
+}
+
+#[inline(never)]
+unsafe fn die_slow<T: GcPayload>(p: NonNull<GcBox<T>>) {
+    drop_slow(p);
 }
 
 impl<T: GcPayload> core::ops::Deref for Gc<T> {
@@ -944,6 +1006,14 @@ impl<T: GcPayload> Teardown<T> {
         self.finish();
     }
 
+    /// Tear down what waits, unless that is under way.
+    #[inline(never)]
+    unsafe fn go_on(&self) {
+        if !self.running.replace(true) {
+            self.finish();
+        }
+    }
+
     /// Tear down the boxes `dead`, which nothing refers to but these handles and they themselves.
     unsafe fn bury(&self, dead: Vec<Gc<T>>) {
         // No reference of one to another is counted down.
@@ -999,7 +1069,12 @@ pub(crate) fn bury<T: GcPayload>(garbage: Vec<Gc<T>>) {
 }
 
 #[inline(always)]
-unsafe fn drop_box<T: GcPayload>(p: NonNull<GcBox<T>>, later: impl FnMut(Gc<T>)) {
+unsafe fn drop_box<T: GcPayload>(p: NonNull<GcBox<T>>, mut later: impl FnMut(Gc<T>)) {
+    let b = &*p.as_ptr();
+    if b.is_let_go() && T::drop_words(b.value.get(), &mut later) {
+        slab::note_dead(p.as_ptr());
+        return slab::free(p.as_ptr());
+    }
     drop_value(p, later);
     drop_slot(p);
 }
@@ -1166,10 +1241,15 @@ impl Default for LiveCount {
 /// threads can read them through [`HeapStats`]. A handle outliving the heap
 /// keeps only the counters alive.
 pub struct RealmCounters {
-    live: LiveCount,
+    /// How many more objects there can be before there are `due`.
+    left: LiveCount,
     /// The count of live objects that makes a step of the collector due ([`Heap::poll_at`]).
-    #[cfg(feature = "hosted")]
     due: LiveCount,
+    /// The address of the slab's marks for new boxes, and the bits that are left of the number of one.
+    #[cfg(feature = "hosted")]
+    marks: LiveCount,
+    #[cfg(feature = "hosted")]
+    mark_bits: LiveCount,
     /// Slab chunks mapped for this heap (each [`CHUNK_BYTES`] of address space).
     #[cfg(feature = "hosted")]
     chunks: AtomicUsize,
@@ -1185,9 +1265,12 @@ pub struct RealmCounters {
 impl Default for RealmCounters {
     fn default() -> Self {
         RealmCounters {
-            live: LiveCount::new(0),
+            left: LiveCount::new(Self::NEVER),
+            due: LiveCount::new(Self::NEVER),
             #[cfg(feature = "hosted")]
-            due: LiveCount::new(i64::MAX),
+            marks: LiveCount::new(0),
+            #[cfg(feature = "hosted")]
+            mark_bits: LiveCount::new(0),
             chunks: Default::default(),
             coroutine_nanos: Default::default(),
         }
@@ -1196,13 +1279,32 @@ impl Default for RealmCounters {
 
 impl RealmCounters {
     #[cfg(feature = "hosted")]
-    pub(crate) const LIVE: usize = core::mem::offset_of!(RealmCounters, live);
+    pub(crate) const LEFT: usize = core::mem::offset_of!(RealmCounters, left);
     #[cfg(feature = "hosted")]
-    pub(crate) const DUE: usize = core::mem::offset_of!(RealmCounters, due);
+    pub(crate) const MARKS: usize = core::mem::offset_of!(RealmCounters, marks);
+    #[cfg(feature = "hosted")]
+    pub(crate) const MARK_BITS: usize = core::mem::offset_of!(RealmCounters, mark_bits);
+    /// More objects than there ever are.
+    pub(crate) const NEVER: i64 = 1 << 62;
 
+    /// How many objects are alive.
     #[inline(always)]
-    pub fn live(&self) -> &LiveCount {
-        &self.live
+    pub fn live(&self) -> i64 {
+        self.due.get() - self.left.get()
+    }
+    #[cfg(feature = "hosted")]
+    #[inline(always)]
+    pub(crate) fn left(&self) -> i64 {
+        self.left.get()
+    }
+    /// There are `more` live objects.
+    fn add_live(&self, more: i64) {
+        self.left.set(self.left.get() - more);
+    }
+    #[cfg(feature = "hosted")]
+    fn set_due(&self, due: i64) {
+        self.left.set(due - self.live());
+        self.due.set(due);
     }
     #[inline]
     pub fn chunk_added(&self) {
@@ -1240,7 +1342,7 @@ impl HeapStats {
     }
     /// Live objects right now (may lag one allocation behind on another thread).
     pub fn live_objects(&self) -> i64 {
-        self.0.live.get()
+        self.0.live()
     }
     /// Bytes of address space the object slab holds (whole chunks, used or spare).
     pub fn slab_bytes(&self) -> u64 {
@@ -1351,12 +1453,8 @@ impl<T: GcPayload> Heap<T> {
     pub fn try_alloc(&self, class: usize, max_bytes: usize) -> Result<*mut GcBox<T>, SlabError> {
         let p = self.slab.try_alloc(&self.counters, class, max_bytes);
         #[cfg(feature = "hosted")]
-        if let (Ok(p), true) = (&p, self.due().get() != i64::MAX) {
-            // SAFETY: the slot was handed out just now.
-            unsafe { slab::note_young(*p) };
-            if self.step_due() {
-                self.ask_for_step();
-            }
+        if p.is_ok() && self.step_due() {
+            self.ask_for_step();
         }
         p
     }
@@ -1384,8 +1482,13 @@ impl<T: GcPayload> Heap<T> {
 
     #[cfg(feature = "hosted")]
     #[inline(always)]
-    pub(crate) fn due(&self) -> &LiveCount {
-        &self.counters.due
+    pub(crate) fn due(&self) -> i64 {
+        self.counters.due.get()
+    }
+
+    #[cfg(feature = "hosted")]
+    pub(crate) fn set_due(&self, live: i64) {
+        self.counters.set_due(live);
     }
 
     pub fn stats(&self) -> HeapStats {
@@ -1397,12 +1500,12 @@ impl<T: GcPayload> Heap<T> {
     #[inline]
     pub fn owns(&self, object: &Gc<T>) -> bool {
         // SAFETY: the handle keeps its chunk alive, including after detachment.
-        unsafe { slab::owned_by(Gc::as_ptr(object), self.counters.live()) }
+        unsafe { slab::owned_by(Gc::as_ptr(object), &self.counters) }
     }
 
     #[inline]
     pub fn live_objects(&self) -> i64 {
-        self.counters.live.get()
+        self.counters.live()
     }
 
     /// Visit every box whose payload is alive (strong count above zero). `f` must not allocate
@@ -1436,7 +1539,7 @@ impl<T: GcPayload> Heap<T> {
     /// Return empty chunks to the system, keeping at most `keep` spares per class, and
     /// rebuild the free lists fullest chunk first.
     pub fn trim(&self, keep: usize) {
-        self.slab.trim(keep);
+        self.slab.trim(self.live_objects(), keep);
         self.counters.note_chunks(self.slab.chunk_count());
     }
 
@@ -1469,7 +1572,7 @@ impl<T: GcPayload> Heap<T> {
     /// Return every empty chunk, and the whole pages inside runs of free slots of the others, to
     /// the system. For a quiescent host after a collection. Returns the bytes handed back.
     pub fn release_unused(&self) -> usize {
-        let bytes = self.slab.release_unused();
+        let bytes = self.slab.release_unused(self.live_objects());
         self.counters.note_chunks(self.slab.chunk_count());
         bytes
     }
@@ -1479,7 +1582,7 @@ impl<T: GcPayload> Heap<T> {
     /// Returns whether chunks were freed.
     #[inline]
     pub fn trim_if_emptied(&self, spare: usize) -> bool {
-        let trimmed = self.slab.trim_if_emptied(spare);
+        let trimmed = self.slab.trim_if_emptied(self.live_objects(), spare);
         if trimmed {
             self.counters.note_chunks(self.slab.chunk_count());
         }
@@ -1489,6 +1592,11 @@ impl<T: GcPayload> Heap<T> {
     /// Per slot class: `(chunks, slots in use, slots ever handed out, slot size)`.
     pub fn census(&self) -> [(usize, usize, usize, usize); MAX_CLASSES] {
         self.slab.census()
+    }
+
+    /// Bytes of the slots of live objects.
+    pub fn live_bytes(&self) -> usize {
+        self.slab.bytes_of(self.live_objects())
     }
 
     pub fn chunk_count(&self) -> usize {
@@ -1516,13 +1624,14 @@ impl<T: GcPayload> Heap<T> {
             self.settle();
             other.settle();
             // Taking over a large heap is no reason to look at all of it at once.
-            other.slab.end_young();
+            other.slab.take_young(|_| {});
         }
         crate::collect::reset_probe(self);
         crate::collect::reset_probe(other);
-        let live = self.counters.live();
-        self.slab.absorb(&other.slab, live);
-        live.set(live.get() + other.counters.live().replace(0));
+        self.slab.absorb(&other.slab, &self.counters);
+        let theirs = other.live_objects();
+        self.counters.add_live(theirs);
+        other.counters.add_live(-theirs);
         self.counters.note_chunks(self.slab.chunk_count());
         other.counters.note_chunks(0);
     }

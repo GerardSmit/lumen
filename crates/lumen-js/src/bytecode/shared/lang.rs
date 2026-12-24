@@ -1810,6 +1810,14 @@ impl Lang for JsLang {
     }
 
     #[inline]
+    unsafe fn let_die(w: u64) -> bool {
+        let w = std::mem::ManuallyDrop::new(crate::value::PackedValue::from_bits(w));
+        let Some(at) = crate::value::JsPacked::obj_ptr(&*w) else { return false };
+        // SAFETY: the caller's.
+        unsafe { lumen_vm::heap::die(std::ptr::NonNull::new_unchecked(at.cast_mut())) };
+        true
+    }
+
     fn passes_handler(exc: &Value, p: &lumen_vm::bytecode::Proto<JsLang>, pc: usize) -> bool {
         p.data.ir.as_ref().is_some_and(|ir| crate::ir::suspend::is_closing(exc) && !ir.cleanup.contains(&(pc as u32)))
     }

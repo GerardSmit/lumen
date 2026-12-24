@@ -343,7 +343,6 @@ fn select(ctx: &Context, args: &[Value]) -> Res<Value> {
 impl Context {
     /// Bytes of the slots in use, in kilobytes.
     fn live_kilobytes(&self) -> f64 {
-        let bytes: usize = self.heap.census().iter().map(|&(_, used, _, size)| used.saturating_mul(size)).sum();
-        bytes as f64 / 1024.0
+        self.heap.live_bytes() as f64 / 1024.0
     }
 }

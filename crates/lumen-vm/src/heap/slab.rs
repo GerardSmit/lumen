@@ -16,9 +16,14 @@
 //! never handed out. A free pushes onto that list through its chunk header's pointer to it.
 //! Chunks that become empty are returned to the system by [`ObjHeap::trim`], which the
 //! collector calls after a sweep and which rebuilds the lists fullest-chunk-first, so sparse
-//! chunks drain. Objects that die by reference count never reach a sweep, so a free that empties
-//! a chunk bumps a per-heap counter, and [`ObjHeap::trim_if_emptied`] (polled at the
-//! interpreter's safe points) trims once enough chunks have emptied and stayed so.
+//! chunks drain. Objects that die by reference count never reach a sweep, so
+//! [`ObjHeap::trim_if_emptied`] (polled at the interpreter's safe points) trims once enough chunks
+//! have emptied and stayed so. Neither taking a slot nor freeing one says how full its chunk is: the
+//! slots tell, when somebody asks. (Small heaps keep a count per chunk, to give each back at once.)
+//!
+//! New boxes are found by [`Marks`], a byte for each [`LINE`] of memory in one table of the heap, and
+//! by a bit in the box. Chunks start at multiples of their size, so their headers share few places of
+//! the processor's caches: that is why taking a slot leaves them alone.
 //!
 //! Exclusivity follows the heap: it is touched by one thread at a time, so chunk headers are
 //! plain fields.
@@ -28,6 +33,8 @@ use super::single::Drops;
 #[cfg(feature = "hosted")]
 use super::Teardown;
 use super::{GcBox, GcPayload, LiveCount, Profile, RealmCounters, SlabError, PROFILE};
+#[cfg(feature = "hosted")]
+use super::SPARE_CHUNKS;
 use alloc::alloc::Layout;
 #[cfg(feature = "hosted")]
 use alloc::boxed::Box;
@@ -45,12 +52,18 @@ pub const CHUNK_BYTES: usize = match PROFILE {
 };
 /// A chunk's header.
 const HEADER: usize = 64;
-/// A bit for each 16 bytes of a chunk, after its header: boxes made since the last
-/// [`ObjHeap::end_young`] start in them.
+/// A bit for each 16 bytes of a chunk, after its header: boxes that are [young](is_young) start in them.
 const YOUNG_BYTES: usize = if cfg!(feature = "hosted") { CHUNK_BYTES / 128 } else { 0 };
 /// Bytes of a chunk that a cache line of those bits covers.
 #[cfg(feature = "hosted")]
-pub(crate) const YOUNG_LINE: usize = 64 * 128;
+const YOUNG_LINE: usize = 64 * 128;
+/// Bytes of a chunk for which one of the [`Marks`] stands.
+#[cfg(feature = "hosted")]
+const LINE: usize = 1 << LINE_SHIFT;
+#[cfg(feature = "hosted")]
+const LINE_SHIFT: u32 = 10;
+/// Whether each chunk counts its slots in use. Without that, [`count`] does when it is asked.
+const COUNTS: bool = !cfg!(feature = "hosted") || !matches!(PROFILE, Profile::Standard);
 /// Slots start at a cache-line boundary after the header and what follows it.
 pub const SLOTS_OFF: usize = HEADER + YOUNG_BYTES;
 /// The most slot classes a payload may declare.
@@ -65,18 +78,18 @@ struct ChunkHdr<T> {
     /// owning heap (which must not move). A standalone chunk detached from
     /// its heap has none and is returned on its last slot release.
     free: *const FreeList<T>,
-    /// The owning heap's live-object count: a dying object decrements it through its chunk,
+    /// The owning heap's [`RealmCounters::left`]: a dying object increments it through its chunk,
     /// with no thread-local lookup. The standalone drop queue keeps it alive.
-    live: *const LiveCount,
+    left: *const LiveCount,
     /// The owning heap's [`ObjHeap::emptied`] counter. Repointed like `free`.
     emptied: *const Cell<u32>,
     /// What dies with others of the owning heap. Repointed like `free`.
     #[cfg(feature = "hosted")]
     teardown: *const Teardown<T>,
-    /// Slots currently holding a box (live or weak-only).
+    /// Slots holding a box (live or weak-only): now if chunks [count](COUNTS) them, else when
+    /// [`count`] last did.
     used: u32,
-    /// The cache lines of the bits for young boxes that have any set. Native code writes it and `used` as
-    /// one word.
+    /// The cache lines of the bits for young boxes that have any set.
     #[cfg(feature = "hosted")]
     young: u32,
     /// Slots `[0, bump)` have been handed out or listed as free at least once (the rest were never touched).
@@ -274,17 +287,18 @@ pub struct SlotSource {
     pub later: Option<i32>,
     /// The bytes of a slot.
     pub size: u32,
-    /// The bits of an address that name the chunk, and where in it the count of slots in use is: the lower
-    /// half of a word, whose upper half has a bit for each [`YOUNG_LINE`] bytes with new boxes.
-    pub chunk: i64,
-    pub used: i32,
-    /// Where in the chunk the words are that have a bit for each 16 bytes in which a new box starts.
-    pub young: i32,
-    /// The address of the count of live objects (64 bits), and of the count that makes a step of the
-    /// collector due.
-    pub live: usize,
+    /// The address of a word that counts down with each new box. The heap wants to be asked for the
+    /// one that would leave nothing.
+    pub left: usize,
+    /// Where the marks of new boxes are: the address of the first one's address, and that of the bits
+    /// that are left of the number of one. Such a number is an address without its last `line` bits.
     #[cfg(feature = "hosted")]
-    pub due: usize,
+    pub marks: (usize, usize),
+    #[cfg(feature = "hosted")]
+    pub line: u32,
+    /// If chunks count their slots in use: the bits of an address that name the chunk, and where in it that
+    /// count of 32 bits is.
+    pub used: Option<(i64, i32)>,
 }
 
 /// # Safety
@@ -296,23 +310,22 @@ pub(super) unsafe fn source_of<T>(p: *const GcBox<T>) -> SlotSource {
         link: GcBox::<T>::VALUE_OFFSET as i32,
         later: FreeList::<T>::LATER.then_some((GcBox::<T>::VALUE_OFFSET + size_of::<*mut GcBox<T>>()) as i32),
         size: chunk.slot_size,
-        chunk: !(CHUNK_BYTES as i64 - 1),
-        used: {
-            #[cfg(all(feature = "hosted", target_endian = "little"))]
-            const { assert!(core::mem::offset_of!(ChunkHdr<T>, used) % 8 == 0 && core::mem::offset_of!(ChunkHdr<T>, young) % 8 == 4) };
-            core::mem::offset_of!(ChunkHdr<T>, used) as i32
-        },
-        young: HEADER as i32,
-        live: chunk.live as usize,
+        left: chunk.left as usize,
         #[cfg(feature = "hosted")]
-        due: chunk.live as usize - super::RealmCounters::LIVE + super::RealmCounters::DUE,
+        marks: {
+            let counters = chunk.left as usize - RealmCounters::LEFT;
+            (counters + RealmCounters::MARKS, counters + RealmCounters::MARK_BITS)
+        },
+        #[cfg(feature = "hosted")]
+        line: LINE_SHIFT,
+        used: COUNTS.then_some((!(CHUNK_BYTES as i64 - 1), core::mem::offset_of!(ChunkHdr<T>, used) as i32)),
     }
 }
 
 /// # Safety
 /// The handle pins the slot and its chunk for the whole comparison.
-pub(super) unsafe fn owned_by<T>(p: *const GcBox<T>, live: &LiveCount) -> bool {
-    core::ptr::eq((*chunk_of(p)).live, live)
+pub(super) unsafe fn owned_by<T>(p: *const GcBox<T>, counters: &RealmCounters) -> bool {
+    core::ptr::eq((*chunk_of(p)).left, &counters.left)
 }
 
 /// # Safety
@@ -442,6 +455,86 @@ fn free_later<T>(p: *mut GcBox<T>) -> *mut *mut GcBox<T> {
 #[inline]
 fn is_free<T>(b: *const GcBox<T>) -> bool {
     unsafe { (*b).weak.get() == 0 }
+}
+
+/// The slots of a chunk that were handed out at least once and whose pages are there, by their number.
+#[inline]
+fn slots_there<T>(c: NonNull<ChunkHdr<T>>, range: core::ops::Range<usize>) -> impl DoubleEndedIterator<Item = *mut GcBox<T>> {
+    // SAFETY: a chunk of a heap. Nothing hands out slots or pages during the walk.
+    let hdr = unsafe { c.as_ref() };
+    let (released, size) = (hdr.released, hdr.slot_size as usize);
+    let gs = if released != 0 { granule() } else { 0 };
+    (range.start..range.end.min(hdr.bump as usize))
+        .filter(move |&i| gs == 0 || slot_granule_mask(i, size, gs) & released == 0)
+        .map(move |i| slot(c, i))
+}
+
+/// Have the header of `c` say how many of its slots are in use.
+fn count<T>(c: NonNull<ChunkHdr<T>>) -> u32 {
+    if !COUNTS {
+        let used = slots_there(c, 0..usize::MAX).filter(|&b| !is_free(b)).count() as u32;
+        // SAFETY: a chunk of a heap, which nothing else looks at meanwhile.
+        unsafe { (*c.as_ptr()).used = used };
+    }
+    // SAFETY: as above.
+    unsafe { c.as_ref().used }
+}
+
+fn is_empty<T>(c: NonNull<ChunkHdr<T>>) -> bool {
+    if COUNTS {
+        // SAFETY: a chunk of a heap.
+        return unsafe { c.as_ref().used } == 0;
+    }
+    slots_there(c, 0..usize::MAX).all(|b| is_free(b))
+}
+
+/// A byte for each [`LINE`] of the memory of a heap, set when a new box starts there. Lines share one when
+/// their addresses differ by a multiple of what the table covers. That is more than the heap has, but its
+/// chunks can lie far apart.
+#[cfg(feature = "hosted")]
+struct Marks(UnsafeCell<Box<[Cell<u8>]>>);
+
+#[cfg(feature = "hosted")]
+impl Marks {
+    const PER_CHUNK: usize = CHUNK_BYTES / LINE;
+
+    /// Those of the chunk `c`.
+    fn of<T>(&self, c: NonNull<ChunkHdr<T>>) -> &[Cell<u8>] {
+        // SAFETY: only `reserve` replaces the table, which nobody calls who looks at it.
+        let all = unsafe { &*self.0.get() };
+        let at = (c.as_ptr().addr() >> LINE_SHIFT) & (all.len() - 1);
+        &all[at..at + Self::PER_CHUNK]
+    }
+
+    #[inline(always)]
+    fn set<T>(&self, p: *mut GcBox<T>) {
+        // SAFETY: as in `of`.
+        let all = unsafe { &*self.0.get() };
+        if let Some(mark) = all.get((p.addr() >> LINE_SHIFT) & all.len().wrapping_sub(1)) {
+            mark.set(1);
+        }
+    }
+
+    /// Have room for `chunks`, the one at `new` and those there are.
+    fn reserve<T>(&self, counters: &RealmCounters, chunks: usize, there: impl Iterator<Item = NonNull<ChunkHdr<T>>>) {
+        // SAFETY: as in `of`.
+        let len = unsafe { &*self.0.get() }.len();
+        let want = (chunks * Self::PER_CHUNK * 4).next_power_of_two();
+        if want <= len {
+            return;
+        }
+        let more = Marks(UnsafeCell::new((0..want).map(|_| Cell::new(0)).collect()));
+        if len != 0 {
+            for c in there {
+                more.of(c).iter().zip(self.of(c)).for_each(|(to, from)| to.set(to.get() | from.get()));
+            }
+        }
+        // SAFETY: as in `of`.
+        let all = unsafe { &mut *self.0.get() };
+        *all = more.0.into_inner();
+        counters.marks.set(all.as_ptr() as i64);
+        counters.mark_bits.set(want as i64 - 1);
+    }
 }
 
 /// Bytes per releasable granule: the system page size, or zero where pages cannot be handed
@@ -579,8 +672,13 @@ impl<T> ClassHeap<T> {
 /// exists (chunks point at its free-list heads).
 pub(crate) struct ObjHeap<T> {
     classes: [ClassHeap<T>; MAX_CLASSES],
-    /// Frees that left a chunk empty since the last trim (see [`ObjHeap::trim_if_emptied`]).
+    /// Frees that left a chunk empty since the last trim, if chunks [count](COUNTS).
     emptied: Cell<u32>,
+    #[cfg(feature = "hosted")]
+    marks: Marks,
+    /// With fewer live objects than this, enough chunks can be empty to look at them.
+    #[cfg(feature = "hosted")]
+    sparse: Cell<i64>,
     #[cfg(feature = "hosted")]
     teardown: Teardown<T>,
     #[cfg(feature = "hosted")]
@@ -619,8 +717,15 @@ impl<T: GcPayload> ObjHeap<T> {
     /// Move all chunks from an exclusively owned heap, preserving box addresses.
     /// Both heaps must stay pinned, and no allocator or collector may run during
     /// the move. The caller transfers the live count.
-    pub(super) fn absorb(&self, other: &Self, live: &LiveCount) {
+    pub(super) fn absorb(&self, other: &Self, counters: &RealmCounters) {
         assert!(!core::ptr::eq(self, other), "cannot absorb the same heap");
+        #[cfg(feature = "hosted")]
+        {
+            self.marks.reserve(counters, self.chunk_count() + other.chunk_count(), self.chunks());
+            let theirs: i64 = other.chunks().map(|c| i64::from(unsafe { c.as_ref().slots })).sum();
+            self.sparse.set(self.sparse.get() + theirs);
+            other.sparse.set(0);
+        }
         for (target, source) in self.classes.iter().zip(&other.classes) {
             let mut head = source.free.head.replace(core::ptr::null_mut());
             if !head.is_null() {
@@ -641,7 +746,7 @@ impl<T: GcPayload> ObjHeap<T> {
                 unsafe {
                     let header = &mut *chunk.as_ptr();
                     header.free = &target.free;
-                    header.live = live;
+                    header.left = &counters.left;
                     header.emptied = &self.emptied;
                     #[cfg(feature = "hosted")]
                     {
@@ -669,6 +774,10 @@ impl<T: GcPayload> ObjHeap<T> {
             classes: const { [const { ClassHeap::new() }; MAX_CLASSES] },
             emptied: Cell::new(0),
             #[cfg(feature = "hosted")]
+            marks: Marks(UnsafeCell::new(Box::default())),
+            #[cfg(feature = "hosted")]
+            sparse: Cell::new(0),
+            #[cfg(feature = "hosted")]
             teardown: Teardown::new(),
             #[cfg(feature = "hosted")]
             trims: Cell::new(0),
@@ -683,7 +792,7 @@ impl<T: GcPayload> ObjHeap<T> {
     /// anything can observe it (in particular a nonzero weak count, which is what marks the
     /// slot in use).
     ///
-    /// The live count is bumped here (and decremented through the chunk by [`note_dead`]).
+    /// The object is counted here (and no more, through its chunk, after [`note_dead`]).
     #[inline(always)]
     pub(super) fn try_alloc(
         &self,
@@ -697,14 +806,17 @@ impl<T: GcPayload> ObjHeap<T> {
         let h = &self.classes[class & (MAX_CLASSES - 1)];
         let p = match h.free.take() {
             Some(p) => {
-                unsafe { (*chunk_of(p)).used += 1 };
+                if COUNTS {
+                    unsafe { (*chunk_of(p)).used += 1 };
+                }
                 p
             }
             None => self.alloc_slow(counters, class, max_bytes)?,
         };
         // A failed reservation has no slot whose eventual drop could undo this.
-        let live = counters.live();
-        live.set(live.get() + 1);
+        counters.left.set(counters.left.get() - 1);
+        #[cfg(feature = "hosted")]
+        self.marks.set(p);
         Ok(p)
     }
 
@@ -723,7 +835,6 @@ impl<T: GcPayload> ObjHeap<T> {
         max_bytes: usize,
     ) -> Result<*mut GcBox<T>, SlabError> {
         let slot_size = T::SLOT_SIZES[class];
-        let live = counters.live();
         let emptied = &self.emptied;
         let h = &self.classes[class];
         let mut c = h.cur.get();
@@ -753,7 +864,7 @@ impl<T: GcPayload> ObjHeap<T> {
                     unsafe {
                         c.as_ptr().write(ChunkHdr {
                             free: &h.free,
-                            live,
+                            left: &counters.left,
                             emptied,
                             #[cfg(feature = "hosted")]
                             teardown: &self.teardown,
@@ -770,6 +881,13 @@ impl<T: GcPayload> ObjHeap<T> {
                         });
                         raw.as_ptr().add(HEADER).write_bytes(0, YOUNG_BYTES);
                     };
+                    #[cfg(feature = "hosted")]
+                    {
+                        self.marks.reserve(counters, self.chunk_count() + 1, self.chunks());
+                        let slots = (CHUNK_BYTES - SLOTS_OFF) as i64 / slot_size as i64;
+                        let first = if self.chunk_count() == 0 { SPARE_CHUNKS as i64 * slots } else { 0 };
+                        self.sparse.set(self.sparse.get() + slots - first);
+                    }
                     chunks.push(c);
                     h.next_bump.set(chunks.len());
                     #[cfg(feature = "hosted")]
@@ -805,6 +923,10 @@ impl<T: GcPayload> ObjHeap<T> {
 }
 
 impl<T> ObjHeap<T> {
+    fn chunks(&self) -> impl Iterator<Item = NonNull<ChunkHdr<T>>> + '_ {
+        self.classes.iter().flat_map(|h| h.chunks().iter().copied())
+    }
+
     pub(crate) fn cursor(&self) -> Cursor {
         Cursor {
             class: 0,
@@ -849,7 +971,7 @@ impl<T> ObjHeap<T> {
             // SAFETY: this chunk belongs to the heap and tracing cannot
             // mutate the graph or run the mutator. Recheck on the next poll.
             let hdr = unsafe { c.as_ref() };
-            let end = if hdr.used == 0 { 0 } else { hdr.bump as usize };
+            let end = if COUNTS && hdr.used == 0 { 0 } else { hdr.bump as usize };
             let released = hdr.released;
             let gs = if released != 0 { granule() } else { 0 };
             let mut work = 0;
@@ -885,25 +1007,51 @@ impl<T> ObjHeap<T> {
     /// Visit every box whose value is alive (strong count above zero). `f` must not allocate
     /// or free heap objects (it may take counted handles).
     pub(super) fn for_each_live(&self, mut f: impl FnMut(*mut GcBox<T>)) {
-        for h in &self.classes {
-            for &c in h.chunks().iter() {
-                let hdr = unsafe { c.as_ref() };
-                if hdr.used == 0 {
+        for c in self.chunks() {
+            if COUNTS && is_empty(c) {
+                continue;
+            }
+            for b in slots_there(c, 0..usize::MAX) {
+                if !is_free(b) && unsafe { (*b).strong.get() } > 0 {
+                    f(b);
+                }
+            }
+        }
+    }
+
+    /// Visit the live boxes that are new, and are not any more.
+    #[cfg(feature = "hosted")]
+    pub(crate) fn take_young(&self, mut f: impl FnMut(*mut GcBox<T>))
+    where
+        T: GcPayload,
+    {
+        for c in self.chunks() {
+            let marks = self.marks.of(c);
+            let size = unsafe { c.as_ref().slot_size } as usize;
+            // The first slot that starts at an offset in the chunk or after it.
+            let from = |at: usize| at.saturating_sub(SLOTS_OFF).div_ceil(size);
+            let mut line = 0;
+            while line < marks.len() {
+                if marks[line].get() == 0 {
+                    line += 1;
                     continue;
                 }
-                let released = hdr.released;
-                let gs = if released != 0 { granule() } else { 0 };
-                for i in 0..hdr.bump as usize {
-                    if gs != 0 && slot_granule_mask(i, hdr.slot_size as usize, gs) & released != 0 {
-                        continue;
-                    }
-                    let b = slot(c, i);
-                    if !is_free(b) && unsafe { (*b).strong.get() } > 0 {
+                let first = line;
+                while line < marks.len() && marks[line].get() != 0 {
+                    line += 1;
+                }
+                for b in slots_there(c, from(first * LINE)..from(line * LINE)) {
+                    // SAFETY: a slot in use holds a whole box.
+                    if !is_free(b) && unsafe { (*b).strong.get() > 0 && (*b).gc_take_new() } {
                         f(b);
                     }
                 }
             }
         }
+        // Not before all of them are done: chunks may share marks.
+        self.chunks().for_each(|c| self.marks.of(c).iter().for_each(|m| m.set(0)));
+        #[cfg(debug_assertions)]
+        self.for_each_live(|b| debug_assert!(!unsafe { (*b).gc_take_new() }, "a new box without a mark"));
     }
 
     /// No box is [young](is_young) any more.
@@ -923,52 +1071,6 @@ impl<T> ObjHeap<T> {
         }
     }
 
-    /// Visit the live boxes that are [young](is_young).
-    #[cfg(feature = "hosted")]
-    pub(crate) fn each_young(&self, mut f: impl FnMut(*mut GcBox<T>)) {
-        const WORDS: usize = 8;
-        for h in &self.classes {
-            for &c in h.chunks().iter() {
-                let (mut lines, size, bump, released) = {
-                    // SAFETY: a chunk of this heap.
-                    let hdr = unsafe { c.as_ref() };
-                    (hdr.young, hdr.slot_size as usize, hdr.bump as usize, hdr.released)
-                };
-                if lines == 0 {
-                    continue;
-                }
-                // `n / size` for the offsets `n` in a chunk: too large by less than a part of `size`.
-                let inverse = (1u64 << 32).div_ceil(size as u64);
-                let above = |n: usize| ((n + size - 1) as u64 * inverse >> 32) as usize;
-                let gs = if released != 0 { granule() } else { 0 };
-                while lines != 0 {
-                    let line = lines.trailing_zeros() as usize;
-                    lines &= lines - 1;
-                    for w in 0..WORDS {
-                        let word = line * WORDS + w;
-                        // SAFETY: the bits follow the header.
-                        let bytes = unsafe { c.as_ptr().cast::<u8>().add(HEADER).cast::<u64>().add(word).read() };
-                        let mut bits = u64::from_le(bytes);
-                        while bits != 0 {
-                            // The slots that start in these 16 bytes.
-                            let from = (word * 64 + bits.trailing_zeros() as usize) * 16 - SLOTS_OFF;
-                            bits &= bits - 1;
-                            for i in above(from)..above(from + 16).min(bump) {
-                                if gs != 0 && slot_granule_mask(i, size, gs) & released != 0 {
-                                    continue;
-                                }
-                                let b = slot(c, i);
-                                if !is_free(b) && unsafe { (*b).strong.get() } > 0 {
-                                    f(b);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     /// How often chunks were given back or put in another order.
     #[cfg(feature = "hosted")]
     pub(crate) fn trims(&self) -> u32 {
@@ -980,8 +1082,12 @@ impl<T> ObjHeap<T> {
     /// class's free list: the kept empty chunks start over as untouched bump space, and the
     /// free slots of partly used chunks are listed fullest chunk first, so allocation refills
     /// dense chunks and sparse ones get a chance to drain and be returned.
-    pub(super) fn trim(&self, keep: usize) {
+    pub(super) fn trim(&self, live: i64, keep: usize) {
         self.trim_impl(keep, usize::MAX, false);
+        #[cfg(feature = "hosted")]
+        self.note_sparse(live);
+        #[cfg(not(feature = "hosted"))]
+        let _ = live;
     }
 
     /// The small profiles have one allowance shared by all classes. Never let a
@@ -996,8 +1102,13 @@ impl<T> ObjHeap<T> {
 
     /// Return every empty chunk, and the whole pages inside runs of free slots of the others,
     /// to the system. For a quiescent host after a collection. Returns the bytes handed back.
-    pub(super) fn release_unused(&self) -> usize {
-        self.trim_impl(0, 0, true)
+    pub(super) fn release_unused(&self, live: i64) -> usize {
+        let bytes = self.trim_impl(0, 0, true);
+        #[cfg(feature = "hosted")]
+        self.note_sparse(live);
+        #[cfg(not(feature = "hosted"))]
+        let _ = live;
+        bytes
     }
 
     /// Bytes of slot memory currently handed back by page-level release.
@@ -1025,10 +1136,10 @@ impl<T> ObjHeap<T> {
             let chunks = h.chunks();
             let mut spare = 0;
             chunks.retain(|&c| {
-                let hdr = unsafe { &mut *c.as_ptr() };
-                if hdr.used != 0 {
+                if count(c) != 0 {
                     return true;
                 }
+                let hdr = unsafe { &mut *c.as_ptr() };
                 if spare < keep && remaining != 0 {
                     spare += 1;
                     remaining -= 1;
@@ -1061,14 +1172,7 @@ impl<T> ObjHeap<T> {
                 if hdr.used == 0 {
                     continue;
                 }
-                let released = hdr.released;
-                for i in (0..hdr.bump as usize).rev() {
-                    if released != 0
-                        && slot_granule_mask(i, hdr.slot_size as usize, gs) & released != 0
-                    {
-                        continue;
-                    }
-                    let b = slot(c, i);
+                for b in slots_there(c, 0..usize::MAX).rev() {
                     if is_free(b) {
                         unsafe { h.free.push(b) };
                     }
@@ -1122,17 +1226,18 @@ impl<T> ObjHeap<T> {
     /// refills the same chunks instead of unmapping and faulting them back in. Returns whether
     /// chunks were freed.
     ///
-    /// A counter compare while nothing is pending; while a purge is pending (only after a
-    /// burst of frees), a clock read. Scans read one header per chunk.
+    /// A compare of `live`, the number of live objects, while nothing is pending; while a purge is
+    /// pending (only after a burst of frees), a clock read.
     #[inline]
-    pub(super) fn trim_if_emptied(&self, spare: usize) -> bool {
+    pub(super) fn trim_if_emptied(&self, live: i64, spare: usize) -> bool {
         #[cfg(feature = "hosted")]
         if PROFILE == Profile::Standard {
-            if (self.emptied.get() as usize) < spare && self.purge_at.get().is_none() {
+            if live >= self.sparse.get() && self.purge_at.get().is_none() {
                 return false;
             }
-            return self.trim_if_emptied_slow(spare);
+            return self.trim_if_emptied_slow(live, spare);
         }
+        let _ = live;
         let keep = match PROFILE {
             Profile::Minimal => 0,
             Profile::Embedded => spare.min(1),
@@ -1153,37 +1258,36 @@ impl<T> ObjHeap<T> {
     #[cold]
     #[inline(never)]
     #[cfg(feature = "hosted")]
-    fn trim_if_emptied_slow(&self, spare: usize) -> bool {
+    fn trim_if_emptied_slow(&self, live: i64, spare: usize) -> bool {
         let now = web_time::Instant::now();
         match self.purge_at.get() {
             Some(at) if now < at => return false,
             Some(_) => {
                 self.purge_at.set(None);
                 if self.empty_chunks() > spare {
-                    self.trim(spare / 4);
+                    self.trim(live, spare / 4);
                     return true;
                 }
+                self.note_sparse(live);
             }
-            None => {
-                self.emptied.set(0);
-                if self.empty_chunks() > spare {
-                    self.purge_at.set(Some(now + PURGE_DELAY));
-                }
-            }
+            None => self.purge_at.set(Some(now + PURGE_DELAY)),
         }
         false
     }
 
+    /// Look at the chunks again once as many objects have died as fit [`SPARE_CHUNKS`] of them.
+    #[cfg(feature = "hosted")]
+    fn note_sparse(&self, live: i64) {
+        let (mut chunks, mut slots) = (0, 0);
+        for c in self.chunks() {
+            chunks += 1;
+            slots += i64::from(unsafe { c.as_ref().slots });
+        }
+        self.sparse.set(if chunks == 0 { 0 } else { live - SPARE_CHUNKS as i64 * (slots / chunks) });
+    }
+
     fn empty_chunks(&self) -> usize {
-        self.classes
-            .iter()
-            .map(|h| {
-                h.chunks()
-                    .iter()
-                    .filter(|c| unsafe { c.as_ref().used == 0 })
-                    .count()
-            })
-            .sum()
+        self.chunks().filter(|&c| is_empty(c)).count()
     }
 
     /// Per slot class: `(chunks, slots in use, slots ever handed out, slot size)`.
@@ -1191,14 +1295,23 @@ impl<T> ObjHeap<T> {
         core::array::from_fn(|k| {
             let h = &self.classes[k];
             let (mut used, mut bumped, mut size) = (0, 0, 0);
-            for c in h.chunks().iter() {
+            for &c in h.chunks().iter() {
+                used += count(c) as usize;
                 let hdr = unsafe { c.as_ref() };
-                used += hdr.used as usize;
                 bumped += hdr.bump as usize;
                 size = hdr.slot_size as usize;
             }
             (h.chunks().len(), used, bumped, size)
         })
+    }
+
+    /// Bytes of the slots that `live` boxes take.
+    pub(super) fn bytes_of(&self, live: i64) -> usize {
+        let mut classes = self.classes.iter().filter_map(|h| h.chunks().first());
+        match (classes.next(), classes.next()) {
+            (Some(c), None) => live.max(0) as usize * unsafe { c.as_ref().slot_size } as usize,
+            _ => self.census().iter().map(|&(_, used, _, size)| used * size).sum(),
+        }
     }
 
     pub(super) fn expire_purge_delay(&self) {
@@ -1242,19 +1355,19 @@ impl<T> Drop for ObjHeap<T> {
         // them. Empty chunks go back to the system. A leaked chunk's live-count and free-list
         // pointers would dangle once the owning heap is gone, so they are repointed at leaked
         // sinks (slots freed into the sink list are simply never reused).
-        let mut sink: Option<&'static LiveCount> = None;
+        let mut left_sink: Option<&'static LiveCount> = None;
         let mut free_sink: Option<&'static FreeList<u8>> = None;
         let mut emptied_sink: Option<&'static Cell<u32>> = None;
         // (Of bytes, as a static thing is of no other type here. It is the same for all.)
         let mut teardown_sink: Option<&'static Teardown<u8>> = None;
         for h in &self.classes {
             for &c in h.chunks().iter() {
-                let hdr = unsafe { &mut *c.as_ptr() };
-                if hdr.used == 0 {
+                if is_empty(c) {
                     unsafe { chunk_free(c.as_ptr()) };
                 } else {
+                    let hdr = unsafe { &mut *c.as_ptr() };
                     keep_leaked_chunk(c.as_ptr() as usize);
-                    hdr.live = *sink.get_or_insert_with(|| Box::leak(Box::new(LiveCount::new(0))));
+                    hdr.left = *left_sink.get_or_insert_with(|| Box::leak(Box::new(LiveCount::new(0))));
                     let sink: *const FreeList<u8> = *free_sink.get_or_insert_with(|| Box::leak(Box::new(FreeList::new())));
                     hdr.free = sink.cast();
                     hdr.emptied =
@@ -1279,8 +1392,8 @@ fn keep_leaked_chunk(c: usize) {
     }
 }
 
-/// Whether the box was made since the last [`ObjHeap::end_young`] in a heap that notes that. Looks at the
-/// chunk alone, not at the box.
+/// Whether [`note_young`] was told of the box since the last [`ObjHeap::end_young`]. Looks at the chunk
+/// alone, not at the box.
 ///
 /// # Safety
 /// `p` must be a slot handed out by [`ObjHeap::try_alloc`] whose chunk is still mapped.
@@ -1292,13 +1405,13 @@ pub(super) unsafe fn is_young<T>(p: *const GcBox<T>) -> bool {
     byte >> (at / 16 % 8) & 1 != 0
 }
 
-/// Note a new box as [young](is_young).
+/// Have a box be [young](is_young).
 ///
 /// # Safety
 /// `p` must be a slot handed out by [`ObjHeap::try_alloc`] whose chunk is still mapped.
 #[cfg(feature = "hosted")]
 #[inline(always)]
-pub(super) unsafe fn note_young<T>(p: *mut GcBox<T>) {
+pub(crate) unsafe fn note_young<T>(p: *mut GcBox<T>) {
     let chunk = chunk_of(p);
     let at = p.addr() & (CHUNK_BYTES - 1);
     (*chunk).young |= 1 << (at / YOUNG_LINE);
@@ -1312,8 +1425,8 @@ pub(super) unsafe fn note_young<T>(p: *mut GcBox<T>) {
 /// `p` must be a box allocated by [`ObjHeap::try_alloc`] whose chunk is still mapped.
 #[inline(always)]
 pub(super) unsafe fn note_dead<T>(p: *mut GcBox<T>) {
-    let live = &*(*chunk_of(p)).live;
-    live.set(live.get() - 1);
+    let left = &*(*chunk_of(p)).left;
+    left.set(left.get() + 1);
 }
 
 /// Return a box's slot to its class's free list. The value must already be dropped and both
@@ -1340,9 +1453,11 @@ pub(super) unsafe fn free<T>(p: *mut GcBox<T>) {
     }
     (*p).weak.set(0);
     (*c.free).push(p);
-    c.used -= 1;
-    if c.used == 0 {
-        let e = &*c.emptied;
-        e.set(e.get().saturating_add(1));
+    if COUNTS {
+        c.used -= 1;
+        if c.used == 0 {
+            let e = &*c.emptied;
+            e.set(e.get().saturating_add(1));
+        }
     }
 }

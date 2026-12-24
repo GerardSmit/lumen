@@ -103,6 +103,9 @@ pub(super) unsafe extern "C" fn h_release_taken<L: Lang>(w: u64) {
         n if rc.sticky && n == most - 1 => most,
         _ => return,
     };
+    if left == 0 && L::let_die(w) {
+        return;
+    }
     if rc.wide { at.cast::<u64>().write(back) } else { at.cast::<u32>().write(back as u32) }
     if left == 0 {
         (words.release)(w);

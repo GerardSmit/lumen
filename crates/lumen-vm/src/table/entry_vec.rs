@@ -488,6 +488,14 @@ impl<E: Entry> EntryVec<E> {
         self.len == 0
     }
 
+    /// The words of a vector that has all of them in its box, and no notes.
+    #[inline(always)]
+    pub fn words_in_box(&self) -> Option<&[E::Word]> {
+        let kept = self.cap & (SPLIT_FLAG | INLINE_FLAG | NOTED_FLAG | SHARED_FLAG);
+        // SAFETY: `len` words are there.
+        (kept == INLINE_FLAG).then(|| unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len as usize) })
+    }
+
     /// Take the entries out of a vector that has some in its box, for a dying object's fast teardown: their
     /// words go to `take`. Returns `false`, doing nothing, for owned or shared storage.
     #[inline(always)]

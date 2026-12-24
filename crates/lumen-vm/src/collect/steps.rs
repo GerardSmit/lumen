@@ -22,7 +22,7 @@
 
 use super::{after_marks, condemn, drain_some, examine, reset_boxes, tell, view, CollectHost, Counter, Join, Marker, Scratch, Stats, Tally, MARK_STEP};
 use crate::exec::attention::{request_safepoint, suggest_safepoint};
-use crate::heap::{bury, Cursor, Gc, GcBox, GcPayload, Heap, Scope, WeakGc, MAX_GC_INDEX};
+use crate::heap::{bury, note_young, Cursor, Gc, GcBox, GcPayload, Heap, RealmCounters, Scope, WeakGc, MAX_GC_INDEX};
 use alloc::vec::Vec;
 use web_time::Instant;
 
@@ -155,30 +155,39 @@ impl Budget {
 }
 
 /// Nothing is ever due, but the heap notes its new boxes for [`Heap::collect_for`].
-const WATCHED: i64 = i64::MAX - 1;
+const WATCHED: i64 = RealmCounters::NEVER - 1;
 
 impl<T: GcPayload> Heap<T> {
     /// Ask the running code for a safe point ([`request_safepoint`]) from `live` boxes on, where
     /// [`Heap::step_due`] then holds. Each step sets the next one. A heap that nobody asked this of
     /// never does.
     pub fn poll_at(&self, live: i64) {
-        self.due().set(live);
+        self.watch();
+        self.set_due(live);
         if let Ok(mut steps) = self.steps.try_borrow_mut() {
             steps.level = live;
+        }
+    }
+
+    /// Note the new boxes from now on. Those there are count as old ones.
+    fn watch(&self) {
+        if self.due() == RealmCounters::NEVER {
+            self.slab.take_young(|_| {});
+            self.set_due(WATCHED);
         }
     }
 
     /// Whether as many boxes are alive as [`Heap::poll_at`] or the last step said.
     #[inline(always)]
     pub fn step_due(&self) -> bool {
-        self.live_objects() >= self.due().get()
+        self.counters().left() <= 0
     }
 
     /// A step is due: ask for a safe point, which can wait until it is [`LATE`].
     #[cold]
     #[inline(never)]
     pub(crate) fn ask_for_step(&self) {
-        if self.live_objects() - self.due().get() < LATE {
+        if self.live_objects() - self.due() < LATE {
             suggest_safepoint();
         } else {
             request_safepoint();
@@ -216,8 +225,8 @@ impl<T: GcPayload> Heap<T> {
     /// among those it has.
     pub fn collect_for<H: CollectHost<T>>(&self, host: &mut H, time: core::time::Duration) -> bool {
         let until = Instant::now() + time;
-        if self.due().get() == i64::MAX {
-            self.due().set(WATCHED);
+        if self.due() == RealmCounters::NEVER {
+            self.watch();
             if let Ok(mut steps) = self.steps.try_borrow_mut() {
                 steps.seen = self.live_objects();
             }
@@ -253,10 +262,10 @@ impl<T: GcPayload> Heap<T> {
     fn rest(&self) {
         let Ok(mut steps) = self.steps.try_borrow_mut() else { return };
         steps.seen = self.live_objects();
-        if self.due().get() < WATCHED {
+        if self.due() < WATCHED {
             let idle = steps.phase == Phase::Idle && steps.condemned.is_empty();
             let next = (YOUNG - steps.young).min(steps.round_at as i64 - (steps.seen - steps.level));
-            self.due().set(steps.seen + if idle { next.max(GRAIN) } else { GRAIN });
+            self.set_due(steps.seen + if idle { next.max(GRAIN) } else { GRAIN });
         }
     }
 
@@ -335,9 +344,12 @@ impl<T: GcPayload> Steps<T> {
             self.abandon(heap);
         }
         let mut young = core::mem::take(&mut self.young_list);
-        heap.slab.each_young(|b| {
+        heap.slab.take_young(|b| {
             // SAFETY: a live box.
-            unsafe { (*b).gc_reset() };
+            unsafe {
+                (*b).gc_reset();
+                note_young(b);
+            }
             young.push(b.cast_const());
         });
         let looked_at = young.len();
