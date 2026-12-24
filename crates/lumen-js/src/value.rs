@@ -1091,8 +1091,10 @@ impl Object {
             Callable::User(user) if user.is_in_box() => {
                 #[cfg(feature = "compiler")]
                 if let Some(body) = &mut user.body {
+                    // Most of what a function captured outlives it and was used lately: no use in waiting for it.
                     body.upvals.take(|v| match v {
-                        Value::Obj(held) => later(held),
+                        Value::Obj(held) if Gc::strong_count(&held) == 1 => later(held),
+                        v @ (Value::Num(_) | Value::Bool(_) | Value::Undefined | Value::Null) => std::mem::forget(v),
                         v => drop(v),
                     });
                 }

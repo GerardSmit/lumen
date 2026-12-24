@@ -434,6 +434,18 @@ impl<T> GcBox<T> {
         let both = unsafe { core::ptr::from_ref(&self.weak).cast::<[u16; 2]>().read() };
         both == [1, 0]
     }
+    /// Whether the box has one owner and [is let go](Self::is_let_go) but for that one.
+    #[cfg(feature = "hosted")]
+    #[inline(always)]
+    fn is_owned_once(&self) -> bool {
+        const { assert!(core::mem::offset_of!(Self, strong) == 0 && core::mem::offset_of!(Self, weak) == 4 && core::mem::offset_of!(Self, borrow) == 6) };
+        let once = const {
+            let ([a, b, c, d], [e, f]) = (1u32.to_ne_bytes(), 1u16.to_ne_bytes());
+            u64::from_ne_bytes([a, b, c, d, e, f, 0, 0])
+        };
+        // SAFETY: the three counts are the box's own, and follow each other without a gap.
+        unsafe { core::ptr::from_ref(self).cast::<u64>().read_unaligned() == once }
+    }
     /// Whether the payload's [`WEAK_FLAG`] is set.
     #[inline(always)]
     pub fn flagged(&self) -> bool {
@@ -905,17 +917,21 @@ pub unsafe fn die<T: GcPayload>(p: NonNull<GcBox<T>>) {
     let b = &*p.as_ptr();
     #[cfg(feature = "hosted")]
     if T::DIES_IN_ANY_ORDER && b.is_let_go() {
-        let mut nested = false;
+        let mut first: *mut GcBox<T> = core::ptr::null_mut();
         let later = |held: Gc<T>| {
-            nested = true;
-            slab::teardown(p.as_ptr()).wait(NonNull::new_unchecked(Gc::into_raw(held).cast_mut()));
+            let held = Gc::into_raw(held).cast_mut();
+            if first.is_null() {
+                first = held;
+            } else {
+                slab::teardown(p.as_ptr()).wait(NonNull::new_unchecked(held));
+            }
         };
         if T::drop_words(b.value.get(), later) {
             let teardown = slab::teardown(p.as_ptr());
             slab::note_dead(p.as_ptr());
             slab::free(p.as_ptr());
-            if nested {
-                teardown.go_on();
+            if let Some(first) = NonNull::new(first) {
+                teardown.go_on(first);
             }
             return;
         }
@@ -1081,15 +1097,16 @@ impl<T: GcPayload> Teardown<T> {
             return self.wait(p);
         }
         drop_box(p, |held| self.wait(NonNull::new_unchecked(Gc::into_raw(held).cast_mut())));
-        self.finish();
+        self.finish(None);
     }
 
-    /// Tear down what waits, unless that is under way.
+    /// Tear down `first` and what waits, unless that is under way: then it waits, too.
     #[inline(never)]
-    unsafe fn go_on(&self) {
-        if !self.running.replace(true) {
-            self.finish();
+    unsafe fn go_on(&self, first: NonNull<GcBox<T>>) {
+        if self.running.replace(true) {
+            return self.wait(first);
         }
+        self.finish(Some(first));
     }
 
     /// Tear down the boxes `dead`, which nothing refers to but these handles and they themselves.
@@ -1105,23 +1122,53 @@ impl<T: GcPayload> Teardown<T> {
             drop_slot(b.0);
         }
         if !running {
-            self.finish();
+            self.finish(None);
         }
     }
 
-    /// Tear down what waits, and what dies with it.
+    /// Tear down `next` and what waits, and what dies with it.
     #[inline(always)]
-    unsafe fn finish(&self) {
+    unsafe fn finish(&self, first: Option<NonNull<GcBox<T>>>) {
         let later = |held: Gc<T>| self.wait(NonNull::new_unchecked(Gc::into_raw(held).cast_mut()));
-        while let Some(p) = self.take() {
-            match p.as_ref().strong.get() {
-                0 => drop_box(p, later),
-                1 => {
-                    p.as_ref().strong.set(0);
-                    drop_box(p, later);
+        let mut now = first;
+        loop {
+            let p = match now {
+                Some(p) => p,
+                None => match self.take() {
+                    Some(p) => p,
+                    None => break,
+                },
+            };
+            let mut next = None;
+            let b = p.as_ref();
+            if b.is_owned_once() {
+                b.strong.set(0);
+                // Where nothing else waits, there is no use in having the one that comes next wait.
+                let on = |held: Gc<T>| {
+                    if next.is_none() && self.count.get() == 0 {
+                        next = NonNull::new(Gc::into_raw(held).cast_mut());
+                    } else {
+                        later(held);
+                    }
+                };
+                if T::drop_words(b.value.get(), on) {
+                    slab::note_dead(p.as_ptr());
+                    slab::free(p.as_ptr());
+                } else {
+                    drop_value(p, later);
+                    drop_slot(p);
                 }
-                _ => drop(Gc::of(p)),
+            } else {
+                match b.strong.get() {
+                    0 => drop_box(p, later),
+                    1 => {
+                        b.strong.set(0);
+                        drop_box(p, later);
+                    }
+                    _ => drop(Gc::of(p)),
+                }
             }
+            now = next;
         }
         self.running.set(false);
     }
