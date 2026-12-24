@@ -109,6 +109,24 @@ fn byte_strings_concatenate_through_cons_and_views() {
 }
 
 #[test]
+fn a_long_text_is_not_copied_to_join_it_at_either_end() {
+    let long = ByteStr::from(vec![b'x'; 300]);
+    let (a, none) = (ByteStr::from(&b"ab"[..]), ByteStr::from(&b""[..]));
+    let after = ByteStr::concat_all(&[&a, &a, &long]);
+    assert!(after.is_cons() && after.len() == 304);
+    assert!(after.starts_with(b"ababx") && after.ends_with(b"x"));
+    for parts in [[&none, &long], [&long, &none]] {
+        assert_eq!(ByteStr::concat_all(&parts).as_ptr(), long.as_ptr());
+    }
+    let mut grown = long.clone();
+    for _ in 0..100_000 {
+        grown = ByteStr::concat_all(&[&a, &grown]);
+    }
+    assert!(grown.len() == 200_300 && grown.starts_with(b"abab"));
+    assert_eq!(&grown[199_998..200_002], b"abxx");
+}
+
+#[test]
 fn append_in_place_only_when_unique() {
     let mut s = Utf8Str::from("ab").concat_grown("c");
     let p = s.as_str().as_ptr();
