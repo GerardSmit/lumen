@@ -796,6 +796,12 @@ ops! {
             aux2: if len > 2 { *ip.add(2) } else { 0 },
             len: len as u8,
         };
+        #[cfg(feature = "jit")]
+        if L::KIND_FEEDBACK {
+            if let Some(((x, y), sample)) = L::compares(&insn).zip(s.sample(ip.add(len))) {
+                note_compared::<L>(sample, &*regs.add(x), &*regs.add(y));
+            }
+        }
         let fast = L::EXT_FAST && (lang.ext_fast_for(&insn, regs, consts) || lang.ext_fast_state(s.th as usize, &insn, regs));
         if !fast && !(L::EXT_LEAF && lang.ext_leaf(p, ip.offset_from(p.code.as_ptr()) as usize, &insn, regs)) {
             return ip;

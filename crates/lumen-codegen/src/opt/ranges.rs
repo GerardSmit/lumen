@@ -658,7 +658,7 @@ impl Facts {
                 (r.lo as i64, r.hi as i64)
             }
             InstData::Convert { op: ConvOp::Wrap, arg, .. } => of(arg),
-            InstData::Convert { op: ConvOp::ToSint | ConvOp::ToSintAny | ConvOp::ToSintSat, arg, .. } => floats::ends(self, f, arg)?,
+            InstData::Convert { op: ConvOp::ToSint | ConvOp::ToSintAny | ConvOp::ToSintSat | ConvOp::ToSintWhole, arg, .. } => floats::ends(self, f, arg)?,
             InstData::Select { if_true, if_false, .. } => {
                 let (a, b) = (of(if_true), of(if_false));
                 (a.0.min(b.0), a.1.max(b.1))

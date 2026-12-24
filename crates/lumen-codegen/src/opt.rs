@@ -20,6 +20,7 @@ mod gather;
 pub(crate) mod induction;
 pub(crate) mod integers;
 mod lockstep;
+mod offsets;
 mod place;
 pub use induction::narrow_float_counters;
 pub(crate) mod memory;
@@ -389,6 +390,13 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
             pass!("limits", induction::whole_limits(func, graph));
         }
     }
+    pass!("given", use_given(func));
+    if speed && pass!("offsets", offsets::share(func)) {
+        pass!("gvn", gvn_cached(func, &mut cfg));
+        if cfg.is_none() {
+            pass!("reachable", keep_reachable(func, &mut cfg));
+        }
+    }
     if level == OptLevel::Speed && simd128 {
         pass!("vectorize", vector::vectorize(func));
     }
@@ -427,6 +435,29 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
         pass!("compact", compact(func, &mut cfg, &mut []));
     }
     Some(stats.finish())
+}
+
+/// What still needs a number that was [known](ConvOp::ToSintWhole) to be an integer uses it as it was given,
+/// not converted back.
+fn use_given(func: &mut Function) {
+    for b in func.layout.clone() {
+        for k in 0..func.blocks[b.index()].insts.len() {
+            let i = func.blocks[b.index()].insts[k];
+            let InstData::Convert { op, to, arg } = *func.inst(i) else { continue };
+            let given = match (op, to) {
+                (ConvOp::FromSint, Type::F64) => func.whole_source(func.results(i)[0]),
+                (ConvOp::Bitcast, Type::I64) => match func.def_of(arg) {
+                    Some(&InstData::Convert { op: ConvOp::Bitcast, arg: word, .. }) => Some(func.resolve(word)),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(given) = given {
+                let result = func.results(i)[0];
+                func.replace_uses(result, given);
+            }
+        }
+    }
 }
 
 /// The top bits of a word alone, only compared with constants, are shifted down: they and the constants
@@ -2108,13 +2139,13 @@ fn gvn_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) {
             // Recover an exact integer without an FP conversion when bit
             // operations or array indexing consume an unboxed local.
             if let InstData::Convert {
-                op: op @ (ConvOp::ToInt32Modulo | ConvOp::ToSintSat | ConvOp::ToSintAny | ConvOp::ToSint),
+                op: op @ (ConvOp::ToInt32Modulo | ConvOp::ToSintSat | ConvOp::ToSintAny | ConvOp::ToSintWhole | ConvOp::ToSint),
                 to,
                 arg,
             } = func.inst(inst)
             {
                 // One that does not fit gives any number.
-                if let (ConvOp::ToSintAny, Type::I32, Some(whole)) = (*op, *to, func.i64_source(*arg)) {
+                if let (ConvOp::ToSintAny | ConvOp::ToSintWhole, Type::I32, Some(whole)) = (*op, *to, func.i64_source(*arg)) {
                     func.insts[inst.index()] = InstData::Convert { op: ConvOp::Wrap, to: Type::I32, arg: whole };
                 } else if let Some(integer) = func.i32_roundtrip(*arg, *op) {
                     if *to == Type::I32 {

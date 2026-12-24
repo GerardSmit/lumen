@@ -109,8 +109,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         for w in later.iter().filter_map(|v| v.word()) {
             if !self.stays(s, w) && !lost.iter().any(|x| x.0 == w) {
                 let counted = self.word_holds_handle(words.layout, w)?;
-                let mask = self.i64c(words.layout.payload_mask as i64);
-                lost.push((w, (counted, self.fb.binary(BinaryOp::Band, w, mask))));
+                lost.push((w, (counted, self.handle_of_word(&words.layout, w))));
             }
         }
         let is_read = |w: V| all_stay || given.contains(&w) || later.iter().any(|v| v.word() == Some(w));

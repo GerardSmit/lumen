@@ -248,6 +248,9 @@ pub struct VBlock {
 /// branch to a block goes to the one `goes` says; those that it leads past are not in the order.
 pub(crate) fn emission_order(blocks: &[VBlock], goes: &[usize], cut: usize) -> Vec<usize> {
     const NONE: usize = usize::MAX;
+    /// What a jump less is worth next to a branch that is not taken: more than what little leaves a loop on
+    /// the way through it, so that the test of the loop comes last.
+    const JUMP: f64 = 1.25;
     let there = |b: usize| b < cut && (b == 0 || goes[b] == b);
     let mut preds = vec![0u32; blocks.len()];
     blocks.iter().for_each(|b| b.succs.iter().for_each(|&s| preds[s] += 1));
@@ -261,7 +264,8 @@ pub(crate) fn emission_order(blocks: &[VBlock], goes: &[usize], cut: usize) -> V
             let share = own(s).unwrap_or_else(|| (block.often - known).max(0.0) * blocks[s].often / shared.max(f64::MIN_POSITIVE));
             let to = goes[s];
             if there(to) && to != 0 && to != b {
-                ways.push((share, b, to));
+                // Behind the only way on there is no jump at all.
+                ways.push((if block.succs.len() == 1 { JUMP * share } else { share }, b, to));
             }
         }
     }

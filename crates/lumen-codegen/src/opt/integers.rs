@@ -158,7 +158,7 @@ fn lost_zeros(f: &Function, cfg: &Cfg) -> Vec<bool> {
         }
         let blind = match data {
             InstData::Binary { op: BinaryOp::Fadd | BinaryOp::Fsub | BinaryOp::Fmul, .. } | InstData::FloatCmp { .. } => true,
-            InstData::Convert { op: ConvOp::ToSintAny | ConvOp::ToSint | ConvOp::ToSintSat | ConvOp::ToInt32Modulo, .. } => true,
+            InstData::Convert { op: ConvOp::ToSintAny | ConvOp::ToSint | ConvOp::ToSintSat | ConvOp::ToSintWhole | ConvOp::ToInt32Modulo, .. } => true,
             _ => false,
         };
         if !blind {
@@ -480,7 +480,7 @@ pub(crate) fn keep_integers(f: &mut Function, cfg_slot: &mut Option<Cfg>, copies
         for &i in &f.blocks[b.index()].insts {
             let data = f.inst(i);
             match *data {
-                InstData::Convert { op: ConvOp::ToSintAny | ConvOp::ToSint | ConvOp::ToSintSat | ConvOp::ToInt32Modulo, arg, .. } if whole(arg) => {
+                InstData::Convert { op: ConvOp::ToSintAny | ConvOp::ToSint | ConvOp::ToSintSat | ConvOp::ToSintWhole | ConvOp::ToInt32Modulo, arg, .. } if whole(arg) => {
                     gain[arg.index()] += w.max(1);
                     continue;
                 }
@@ -662,7 +662,7 @@ pub(crate) fn keep_integers(f: &mut Function, cfg_slot: &mut Option<Cfg>, copies
                     swap.push((f.results(i)[0], s));
                     continue;
                 }
-                InstData::Convert { op: ConvOp::ToSintAny | ConvOp::ToSint, to: Type::I32, arg } if is(arg) => {
+                InstData::Convert { op: ConvOp::ToSintAny | ConvOp::ToSint | ConvOp::ToSintWhole, to: Type::I32, arg } if is(arg) => {
                     narrowed.push((i, int(f, &mut constants, &mut put, arg).expect("an integer")));
                 }
                 InstData::Convert { op: ConvOp::ToInt32Modulo, arg, .. } if is(arg) => {

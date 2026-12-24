@@ -16,9 +16,12 @@ const UNDEFINED: u16 = BITS[0];
 const NULL: u16 = BITS[2];
 const BOOL: u16 = BITS[3];
 const NUMBER: u16 = 1 << 4;
-/// The bits of all tags.
+/// Beside that of numbers: there is one that is not the length of an array below 2^31.
 #[cfg(feature = "jit")]
-pub(crate) const ANY: u16 = 0xfff;
+const BROKEN: u16 = 1 << MayWrite::BROKEN;
+/// All bits.
+#[cfg(feature = "jit")]
+pub(crate) const ANY: u16 = 0xfff | BROKEN;
 /// Compiled code relies on it that there are no others.
 #[cfg(feature = "jit")]
 const RELIED: u16 = 1 << 15;
@@ -52,17 +55,20 @@ impl Props {
         self.shape_rc.as_deref().filter(|shape| !odd && !shape.owned())
     }
 
-    /// The bit of the value at `slot`, for [`Props::tell`] once there is another one.
+    /// The bits of the value at `slot`, for [`Props::tell`] once there is another one.
     #[inline(always)]
     pub(super) fn bit_at(&self, slot: usize) -> u16 {
-        self.entries.word(slot).map_or(0, |word| bit_of(word.bits()))
+        let Some(word) = self.entries.word(slot).map(|word| word.bits()) else { return 0 };
+        let bit = bit_of(word);
+        let length = || slot == 0 && self.elem_mode.get() && lumen_vm::table::f64_exact_i32(f64::from_bits(word));
+        if bit == NUMBER && !length() { NUMBER | BROKEN } else { bit }
     }
 
-    /// The property at `slot`, whose value had the bit `was`, has another one.
+    /// The property at `slot`, whose value had the bits `was`, has another one.
     #[inline(always)]
     pub(super) fn tell(&self, slot: usize, was: u16) {
         let bit = self.bit_at(slot);
-        if bit != was {
+        if bit & !was != 0 {
             self.tell_of(slot, bit);
         }
     }
@@ -93,6 +99,14 @@ impl Props {
         }
     }
 
+    /// The number at `slot` is the length `len` now, and was a smaller one.
+    #[inline(always)]
+    pub(super) fn tell_length(&self, slot: usize, len: f64) {
+        if len > i32::MAX.into() {
+            self.tell_of(slot, NUMBER | BROKEN);
+        }
+    }
+
     /// Code writes over the value at `slot` without telling.
     pub(crate) fn open_slot(&self, slot: usize) {
         self.tell_of(slot, ANY);
@@ -108,6 +122,9 @@ impl Props {
 
     #[inline(always)]
     pub(super) fn tell(&self, _: usize, _: u16) {}
+
+    #[inline(always)]
+    pub(super) fn tell_length(&self, _: usize, _: f64) {}
 
     #[inline(always)]
     pub(super) fn tell_last(&self) {}
@@ -160,21 +177,27 @@ impl Seen {
     pub(crate) const NONE: Seen = Seen { tags: 0, steady: false, at: 0 };
 
     pub(crate) fn may_write(self) -> MayWrite {
-        MayWrite { tags: self.bits(), now: if self.at == 0 { Vec::new() } else { vec![self.at] } }
+        MayWrite { tags: self.bits(), whole: self.whole(), now: if self.at == 0 { Vec::new() } else { vec![self.at] } }
     }
 
     /// The bits of the tags, all there are for [`Seen::ANY`].
     pub(crate) fn bits(self) -> u64 {
-        if self.tags == ANY { u64::MAX } else { self.tags.into() }
+        if self.tags == ANY { u64::MAX } else { (self.tags & !BROKEN).into() }
+    }
+
+    /// All numbers are integers of 32 bits, and none negative zero.
+    pub(crate) fn whole(self) -> bool {
+        self.tags & BROKEN == 0
     }
 
     /// What the last key of `node`, which stays, tells code that rests on `flag`.
     fn of(node: &Shape, flag: Option<&Flag>) -> Seen {
         let tags = node.seen.get() & ANY;
         let at = node.seen.as_ptr() as usize;
-        let plain = tags & !(NUMBER | BOOL) == 0;
+        let plain = tags & !(NUMBER | BROKEN | BOOL) == 0;
         // Of others the code would still have to test for each.
-        let few = tags.count_ones() == 1 || tags.count_ones() == 2 && (plain || tags & (UNDEFINED | NULL) != 0);
+        let count = (tags & !BROKEN).count_ones();
+        let few = count == 1 || count == 2 && (plain || tags & (UNDEFINED | NULL) != 0);
         if tags == 0 || few && flag.is_none() {
             return Seen { tags, steady: false, at };
         }

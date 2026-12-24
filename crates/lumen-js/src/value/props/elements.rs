@@ -53,6 +53,7 @@ impl Props {
     pub(crate) fn first_length(&mut self, len: u32) {
         debug_assert!(self.only_length());
         *self.entries.word_mut(0).expect("the length") = PackedValue::pack(Value::Num(len.into()));
+        self.tell_length(0, len.into());
     }
 
     /// Whether `length` is the only named property.
@@ -119,6 +120,7 @@ impl Props {
     fn count_to(&mut self, slot: usize, len: u32) -> f64 {
         let n = len as f64 + 1.0;
         *self.entries.word_mut(slot).expect("the length") = PackedValue::pack(Value::Num(n));
+        self.tell_length(slot, n);
         n
     }
 

@@ -35,7 +35,7 @@ use crate::bytecode::jit::analyze::Kind;
 use crate::bytecode::jit::frozen::{Captured, Frozen, Settled, Text};
 use crate::bytecode::jit::profile::{Samples, ALL_WAYS};
 use crate::bytecode::jit::{
-    analyze, emit, helpers, off, Bound, EntryReg, ExtJit, FieldName, GlobalAt, Int32Op, Known, NativeUse, OwnUse, PackFns, RecordKind,
+    analyze, emit, helpers, off, Bound, EntryReg, ExtJit, FieldName, GlobalAt, Int32Op, Known, MayWrite, NativeUse, OwnUse, PackFns, RecordKind,
     RecordMake, Steady, WordGives,
 };
 use crate::bytecode::op::{CmpOp, Op, CMP_NEGATE, NIL_NULL};
@@ -1750,7 +1750,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         for ((slot, w), (b, _)) in slots.iter_mut().zip(words).zip(edges) {
             let Some(w) = w else { continue };
             self.fb.switch_to_block(*b);
-            *slot = Slot::Val(Iv::Num(self.fb.convert(ConvOp::Bitcast, Type::F64, w)));
+            *slot = Slot::Val(Iv::Num(self.number_of(w)));
         }
         slots
     }
@@ -3509,6 +3509,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let w = self.fb.append_block_param(got, Type::I64);
         let miss = self.fb.create_block();
         let mut tags = None;
+        let whole = number.is_none() && self.field_values(cells).whole;
         if let Some((cached, of)) = read(self, miss) {
             tags = of.filter(|_| self.trusts());
             self.fb.jump(got, &[cached]);
@@ -3528,12 +3529,15 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let found = self.fb.icmp(IntCC::Ne, r, hole);
         self.guard_or(found, bail);
         if let Some(tags) = tags {
-            self.guard_tags(Iv::Word(r, fs.words), tags, bail)?;
+            self.guard_write(Iv::Word(r, fs.words), &MayWrite { tags, whole, now: Vec::new() }, bail)?;
         }
         self.fb.jump(got, &[r]);
         self.fb.switch_to_block(got);
         if let Some(tags) = tags {
             self.learn_tags(w, tags);
+            if whole {
+                self.learn_whole(w);
+            }
         }
         Some(w)
     }
@@ -3996,7 +4000,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         use crate::bytecode::jit::Truth;
         let v = Iv::Word(w, words);
         if may == 1 << self.spec.num_tag && words.layout.nans() {
-            let x = self.fb.convert(ConvOp::Bitcast, Type::F64, w);
+            let x = self.number_of(w);
             return self.num_truth(x);
         }
         let mut given = false;
@@ -4173,8 +4177,11 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 }
             },
             Iv::Word(w, words) => {
-                let x = self.fb.convert(ConvOp::Bitcast, Type::F64, w);
                 let known = self.word_tag(&words.layout, w);
+                if known == Some(words.layout.num_tag) {
+                    return Some(self.number_of(w));
+                }
+                let x = self.fb.convert(ConvOp::Bitcast, Type::F64, w);
                 if self.aot || !words.layout.nans() || known.is_some() {
                     let ok = self.word_is_num(words.layout, w);
                     self.guard_or(ok, bail);
@@ -4213,6 +4220,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let Some(nil) = L::NIL_NUM.filter(|_| matches!(v, Iv::Nil) || !matches!(v, Iv::Num(_)) && self.stretch.loose()) else { return self.value_num(v, bail) };
         let (number, none, x) = match v {
             Iv::Nil => return Some(self.fb.f64const(nil)),
+            Iv::Word(w, words) if self.word_tag(&words.layout, w) == Some(words.layout.num_tag) => return Some(self.number_of(w)),
             Iv::Word(w, words) if !self.aot && words.layout.nans() => {
                 let x = self.fb.convert(ConvOp::Bitcast, Type::F64, w);
                 let ok = self.fb.fcmp(FloatCC::Eq, x, x);
@@ -4311,7 +4319,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 if let Some(same) = self.is_word_of(lay, w, n) {
                     return Some(same);
                 }
-                let x = self.fb.convert(ConvOp::Bitcast, Type::F64, w);
+                let x = if self.word_tag(&lay, w) == Some(lay.num_tag) { self.number_of(w) } else { self.fb.convert(ConvOp::Bitcast, Type::F64, w) };
                 if lay.nans() {
                     return Some(self.fb.fcmp(FloatCC::Eq, x, n));
                 }
@@ -4332,13 +4340,12 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     }
 
     /// Whether `x` equals `y`, where the compare ending at `last` of `q` had two numbers each time; any other
-    /// pair goes to `bail`. `None`, with nothing done, where it had others or one of these is known.
+    /// pair goes to `bail`. `None`, with nothing done, where it had others or one of these is known to be none.
     fn numbers_equal(&mut self, q: &Frozen<L>, last: usize, x: Iv, y: Iv, bail: Block) -> Option<V> {
-        // (What is known to be a number is equal to no other value: that takes no guard.)
         let number = |v: Iv| match v {
             Iv::Reg(_) | Iv::Mem(..) => true,
             Iv::Word(w, words) => {
-                self.fb.func.const_bits(w).is_none() && self.word_tag(&words.layout, w).is_none()
+                self.fb.func.const_bits(w).is_none() && self.word_tag(&words.layout, w).is_none_or(|tag| tag == words.layout.num_tag)
             }
             _ => false,
         };
@@ -4794,7 +4801,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 let npm = self.i64c(!lay.payload_mask as i64);
                 let hi = self.fb.binary(BinaryOp::Band, w, npm);
                 let pm = self.i64c(lay.payload_mask as i64);
-                let pay = self.fb.binary(BinaryOp::Band, w, pm);
+                let mut pay = self.fb.binary(BinaryOp::Band, w, pm);
                 let tag = if handles.is_power_of_two() {
                     let t = handles.trailing_zeros();
                     if self.word_tag(&lay, w) != Some(t as u8) {
@@ -4807,6 +4814,9 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                         };
                         self.tells(ok, w, t as u8, false);
                         self.guard_or(ok, bail);
+                    }
+                    if self.word_tag(&lay, w) == Some(t as u8) {
+                        pay = self.handle_of_word(&lay, w);
                     }
                     self.i64c(t as i64)
                 } else {
@@ -4842,7 +4852,11 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             }
             Iv::Mem(p, o) => Some(self.fb.load(HANDLE_AS_I64, p, o + PAYLOAD)),
             Iv::Word(w, words) => {
-                let m = self.i64c(words.layout.payload_mask as i64);
+                let lay = words.layout;
+                if self.word_tag(&lay, w).is_some() {
+                    return Some(self.handle_of_word(&lay, w));
+                }
+                let m = self.i64c(lay.payload_mask as i64);
                 Some(self.fb.binary(BinaryOp::Band, w, m))
             }
             _ => None,

@@ -259,6 +259,9 @@ pub enum ConvOp {
     /// integer, or 0: converted back, not the operand again (but for the power of two just past
     /// the greatest). Tests cheaply whether a float is an integer.
     ToSintAny,
+    /// The signed integer that the float is. It is known to be one, and not negative zero, wherever the
+    /// result is used; of others it gives what [`ConvOp::ToSintAny`] does.
+    ToSintWhole,
     /// Truncate and reduce modulo 2^32 (what ECMAScript calls ToInt32); NaN/infinity -> 0.
     ToInt32Modulo,
     /// F32 → F64.
@@ -1834,6 +1837,15 @@ impl Function {
         }
     }
 
+    /// The F64 that `v` is, when it was made of the I32 that one [is](ConvOp::ToSintWhole).
+    pub fn whole_source(&self, v: Value) -> Option<Value> {
+        let int = self.exact_i32_source(v)?;
+        match *self.def_of(int)? {
+            InstData::Convert { op: ConvOp::ToSintWhole, arg, .. } if self.value_type(arg) == Type::F64 => Some(self.resolve(arg)),
+            _ => None,
+        }
+    }
+
     /// The I64 that `v` (an F64) was converted from with `FromSint`, if it was.
     pub fn i64_source(&self, v: Value) -> Option<Value> {
         let ValueDef::Result(inst, 0) = self.values[self.resolve(v).index()].def else {
@@ -1848,7 +1860,7 @@ impl Function {
     /// Recover the original bits through an exact I32 to F64 conversion.
     /// Unsigned input above i32::MAX only round-trips via modulo 2^32.
     pub fn i32_roundtrip(&self, v: Value, op: ConvOp) -> Option<Value> {
-        if !matches!(op, ConvOp::ToInt32Modulo | ConvOp::ToSint | ConvOp::ToSintSat | ConvOp::ToSintAny) {
+        if !matches!(op, ConvOp::ToInt32Modulo | ConvOp::ToSint | ConvOp::ToSintSat | ConvOp::ToSintAny | ConvOp::ToSintWhole) {
             return None;
         }
         let ValueDef::Result(inst, 0) = self.values[self.resolve(v).index()].def else {

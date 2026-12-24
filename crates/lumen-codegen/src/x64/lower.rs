@@ -483,6 +483,7 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi, feat: &Features) -> Result<Lowe
                     let other = if x == r { y } else { x };
                     match kind {
                         MemKind::I32U8 => constant(other).is_some_and(|k| k <= 0xff),
+                        MemKind::I32U16 => constant(other).is_some_and(|k| k <= 0x7f),
                         _ => whole && (fits(other) || (constant(other).is_none() && plain && !sunk[other.index()])),
                     }
                 }
@@ -604,10 +605,15 @@ pub fn lower(f: &Function, cfg: &Cfg, abi: &Abi, feat: &Features) -> Result<Lowe
         });
     }
 
+    let mut before = None;
     for &b in &order {
         let start = l.vc.insts.len();
         l.block_start = start;
-        l.near.clear();
+        // What the only way here has in registers is still there.
+        if before.is_none_or(|before| cfg.preds[b.index()][..] != [before]) {
+            l.near.clear();
+        }
+        before = Some(b);
         let bparams = f.blocks[b.index()].params.clone();
         let params = if b == entry && !pre_entry {
             let targets: Vec<VReg> = bparams.iter().map(|&p| l.vreg(p)).collect();
@@ -1143,7 +1149,7 @@ impl Lower<'_> {
                     None => RegImm::Reg(self.use_val(other)),
                 };
                 self.push(MInst::CmpMem { bytes, addr, b });
-                return int_cc(if bytes == 1 { unsigned(cc) } else { cc });
+                return int_cc(if bytes < 4 { unsigned(cc) } else { cc });
             }
         }
         if self.imm(b, size) == Some(0) {
@@ -1290,6 +1296,14 @@ impl Lower<'_> {
                     }
                 }
                 return Amode { base: self.use_val(a), index: Some(self.use_val(b)), scale: 0, disp: offset };
+            }
+        }
+        if let Some(bits) = self.iconst(addr).filter(|&bits| i32::try_from(bits as i64).is_err()) {
+            let now = self.vc.insts.len();
+            let from = |other: u64| i32::try_from((bits.wrapping_sub(other) as i64).checked_add(offset.into())?).ok();
+            if let Some((known, disp)) = self.near.iter_mut().filter(|n| now - n.2 <= NEAR).find_map(|n| from(n.0).map(|disp| (n, disp))) {
+                known.2 = now;
+                return plain(known.1, disp);
             }
         }
         plain(self.use_val(addr), offset)
@@ -2195,7 +2209,7 @@ impl Lower<'_> {
                 });
             }
             // Out of range or for NaN the hardware gives the least integer.
-            ConvOp::ToSint | ConvOp::ToSintAny => {
+            ConvOp::ToSint | ConvOp::ToSintAny | ConvOp::ToSintWhole => {
                 let src = self.use_val(arg);
                 self.push(MInst::CvtFloatToInt {
                     dst_size: size_of(to),

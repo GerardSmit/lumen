@@ -30,6 +30,13 @@ pub(crate) fn base_offset(f: &Function, addr: Value) -> (Value, i64) {
                     let Some(k) = const_of(f, b) else { break };
                     (a, (k as i64).wrapping_neg())
                 }
+                // The lower bits of a word come from such a sum as well where the ones above are known
+                // ([`Function::top`]): what is there is in both, whichever way either was found.
+                BinaryOp::Band => {
+                    let low = |by: u8| const_of(f, b) == Some((1 << by) - 1);
+                    let Some((by, top)) = f.top.filter(|&(by, _)| low(by)) else { break };
+                    (a, ((top << by) as i64).wrapping_neg())
+                }
                 _ => break,
             };
             off = off.wrapping_add(delta);

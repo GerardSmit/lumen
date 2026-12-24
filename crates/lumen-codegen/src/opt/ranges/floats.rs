@@ -248,6 +248,26 @@ fn remainder_of(facts: &Facts, f: &Function, r: Value, n: Value) -> bool {
     facts.int_of(f.resolve(n)).is_some_and(|x| f.resolve(x) == f.resolve(of))
 }
 
+/// The number whose bits one of `a` and `b` is, when the other is the bits of what its low 32 bits as an
+/// integer are, with the least and greatest that it can be. It is an integer at hand, and no negative zero.
+fn narrow_of(f: &Function, facts: &Facts, a: Value, b: Value) -> Option<(Value, i64, i64)> {
+    let of_bits = |v: Value| match made(f, v) {
+        Some(&InstData::Convert { op: ConvOp::Bitcast, to: Type::I64, arg }) => Some(f.resolve(arg)),
+        _ => None,
+    };
+    let (a, b) = (of_bits(a)?, of_bits(b)?);
+    [(a, b), (b, a)].into_iter().find_map(|(back, n)| {
+        let low = f.exact_i32_source(back)?;
+        let same = match *made(f, low)? {
+            InstData::Convert { op: ConvOp::ToSintAny, arg, .. } => f.resolve(arg) == n,
+            InstData::Convert { op: ConvOp::Wrap, arg, .. } => facts.int_of(n).is_some_and(|x| f.resolve(x) == f.resolve(arg)),
+            _ => false,
+        };
+        let x = whole(facts, f, n, DEPTH).filter(|x| same && !x.minus && at_hand(facts, f, n, DEPTH))?;
+        Some((n, x.lo, x.hi))
+    })
+}
+
 /// New instructions, to go before the one looked at.
 struct Fresh<'a> {
     facts: &'a mut Facts,
@@ -340,13 +360,13 @@ impl Fresh<'_> {
 /// Use integers for `inst` where its operands are; with the instructions it then needs before it.
 pub(super) fn rewrite(f: &mut Function, facts: &mut Facts, constants: &mut Constants, inst: Inst) -> Option<(Change, Vec<Inst>)> {
     match *f.inst(inst) {
-        InstData::Convert { op: op @ (ConvOp::ToSint | ConvOp::ToSintAny | ConvOp::ToSintSat | ConvOp::ToInt32Modulo), to, arg } => {
+        InstData::Convert { op: op @ (ConvOp::ToSint | ConvOp::ToSintAny | ConvOp::ToSintSat | ConvOp::ToSintWhole | ConvOp::ToInt32Modulo), to, arg } => {
             let x = whole(facts, f, arg, DEPTH)?;
             if op == ConvOp::ToInt32Modulo {
                 if !at_hand(facts, f, arg, DEPTH) {
                     return None;
                 }
-            } else if to == Type::I32 && (x.lo < i32::MIN.into() || x.hi > i32::MAX.into()) {
+            } else if to == Type::I32 && op != ConvOp::ToSintWhole && (x.lo < i32::MIN.into() || x.hi > i32::MAX.into()) {
                 return None;
             }
             let arg = f.resolve(arg);
@@ -390,6 +410,22 @@ pub(super) fn rewrite(f: &mut Function, facts: &mut Facts, constants: &mut Const
             });
             let insts = fresh.insts;
             f.insts[inst.index()] = InstData::IntCmp { cc: signed_float_condition(cc), args };
+            Some((Change::Edited, insts))
+        }
+        // Whether a number is one of 32 bits, by the bits of what converting it there and back gives.
+        InstData::IntCmp { cc: cc @ (IntCC::Eq | IntCC::Ne), args: [a, b] } if narrow_of(f, facts, a, b).is_some() => {
+            let (n, lo, hi) = narrow_of(f, facts, a, b)?;
+            let (least, greatest) = (i64::from(i32::MIN), i64::from(i32::MAX));
+            if lo >= least && hi <= greatest {
+                f.insts[inst.index()] = InstData::Iconst { ty: Type::I32, imm: (cc == IntCC::Eq).into() };
+                return Some((Change::Edited, Vec::new()));
+            }
+            let mut fresh = Fresh { facts, constants, insts: Vec::new() };
+            let x = fresh.int(f, n);
+            let (up, size) = (fresh.literal(f, Type::I64, -least), fresh.literal(f, Type::I64, 1 << 32));
+            let from = fresh.push(f, InstData::Binary { op: BinaryOp::Iadd, args: [x, up] });
+            let insts = fresh.insts;
+            f.insts[inst.index()] = InstData::IntCmp { cc: if cc == IntCC::Eq { IntCC::Ult } else { IntCC::Uge }, args: [from, size] };
             Some((Change::Edited, insts))
         }
         // The bits of an integer against those of something else.

@@ -1438,8 +1438,8 @@ impl<L: Lang> Tr<'_, '_, L> {
     pub(in crate::bytecode::jit::translate) fn unpack(&mut self, lay: PackLayoutInfo, w: V, bail: Block) -> Option<(V, V, V)> {
         let handles = self.inline_handles_of(lay);
         if let Some(tag) = self.word_tag(&lay, w).filter(|&t| t == lay.num_tag || handles >> t & 1 != 0) {
-            let mask = self.i64c(if tag == lay.num_tag { -1 } else { lay.payload_mask as i64 });
-            let (payload, tag) = (self.fb.binary(BinaryOp::Band, w, mask), self.i64c(tag.into()));
+            let payload = if tag == lay.num_tag { w } else { self.handle_of_word(&lay, w) };
+            let (payload, tag) = (payload, self.i64c(tag.into()));
             return Some((tag, payload, tag));
         }
         let known = self.spec.trivial | handles;

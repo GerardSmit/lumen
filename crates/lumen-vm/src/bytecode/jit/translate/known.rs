@@ -1,16 +1,19 @@
 //! What the way here tells of packed words: past a guard that a word is of a value with some tag, that
 //! is known of it (`FunctionBuilder::learn`). It is not tested again then, and a value that holds no
 //! handle takes no part in counting references.
-use super::super::{FieldValues, MayWrite};
+use super::super::{emit, FieldValues, MayWrite};
 use super::inline::Iv;
-use super::{Tr, V};
+use super::{Tr, PAYLOAD, V};
 use crate::bytecode::Lang;
+use crate::exec::native::PTR;
 use crate::value::PackLayoutInfo;
 use crate::value::VmValue;
 use lumen_codegen::{BinaryOp, Block, ConvOp, InstData, IntCC, MemFlags, MemKind, Type, UnaryOp};
 
 /// Beside the tag: it is a number other than NaN.
 const ORDERED: u64 = 1 << 8;
+/// Beside the tags: where it is a number, that is an integer of 32 bits and not negative zero.
+const WHOLE: u64 = 1 << 10;
 /// In place of the tag: the value has one of those whose bits are from [`TAGS`] on.
 const SOME: u64 = 1 << 9;
 const TAGS: u32 = 16;
@@ -73,6 +76,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     pub(super) fn went(&mut self, cond: V, holds: bool) {
         let Some(&Proof { of, yes, no }) = self.proofs.get(&cond.0) else { return };
         let Some(what) = (if holds { yes } else { no }) else { return };
+        let whole = self.is_whole_word(of);
         let both = self.fb.learnt(of).map(|before| (before, tags_of(before) & tags_of(what)));
         match both {
             // It was known to be one of fewer.
@@ -82,6 +86,9 @@ impl<L: Lang> Tr<'_, '_, L> {
                 }
             }
             _ => self.fb.learn(of, what),
+        }
+        if whole {
+            self.learn_whole(of);
         }
     }
 
@@ -102,6 +109,117 @@ impl<L: Lang> Tr<'_, '_, L> {
         if let Some(what) = one_of(tags) {
             self.fb.learn(w, what);
         }
+    }
+
+    /// The word `w`, of which the tags are known, is of an integer of 32 bits and not negative zero from here
+    /// on, where it is of a number.
+    pub(super) fn learn_whole(&mut self, w: V) {
+        if let Some(what) = self.fb.learnt(w) {
+            self.fb.learn(w, what | WHOLE | ORDERED);
+        }
+    }
+
+    fn is_whole_word(&self, w: V) -> bool {
+        self.fb.learnt(w).is_some_and(|what| what & WHOLE != 0)
+    }
+
+    /// The handle in the word `w`, which is only used where `w` holds one.
+    pub(super) fn handle_of_word(&mut self, lay: &PackLayoutInfo, w: V) -> V {
+        let mask = self.i64c(lay.payload_mask as i64);
+        // Loads and stores take the bits above the handle off themselves where it is known what they are.
+        let may = self.fb.current_block().and_then(|b| self.word_tags_at(lay, w, b)).map(|tags| tags & self.inline_handles_of(*lay));
+        let bits = lay.top().map(|(shift, top)| top << shift).filter(|_| PTR == Type::I64 && !self.aot);
+        let sure = may.filter(|tags| tags.is_power_of_two()).and_then(|tags| lay.by_tag.get(tags.trailing_zeros() as usize).copied());
+        let Some(bits) = bits.filter(|&bits| sure == Some(bits)) else { return self.fb.binary(BinaryOp::Band, w, mask) };
+        match self.fb.func.def_of(w) {
+            // A word made of a handle.
+            Some(&InstData::Binary { op: BinaryOp::Bor, args: [handle, top] }) if self.fb.func.const_bits(top) == Some(bits) => {
+                self.fb.binary(BinaryOp::Band, handle, mask)
+            }
+            _ => {
+                let less = self.i64c(bits.wrapping_neg() as i64);
+                self.fb.binary(BinaryOp::Iadd, w, less)
+            }
+        }
+    }
+
+    /// The number that the word `w` of one is.
+    pub(super) fn number_of(&mut self, w: V) -> V {
+        let n = self.fb.convert(ConvOp::Bitcast, Type::F64, w);
+        if !self.is_whole_word(w) {
+            return n;
+        }
+        let int = self.fb.convert(ConvOp::ToSintWhole, Type::I32, n);
+        self.fb.convert(ConvOp::FromSint, Type::F64, int)
+    }
+
+    /// Whether the number `n` is known to be an integer of 32 bits and not negative zero.
+    fn is_whole(&self, n: V) -> bool {
+        let f = &*self.fb.func;
+        match f.const_bits(n) {
+            Some(bits) => crate::table::f64_exact_i32(f64::from_bits(bits)),
+            None => f.exact_i32_source(n).is_some(),
+        }
+    }
+
+    /// Whether the number `n` is one. No word of another value looks like one either.
+    pub(super) fn whole_test(&mut self, n: V) -> V {
+        if self.is_whole(n) {
+            return self.i32c(1);
+        }
+        let int = self.fb.convert(ConvOp::ToSintAny, Type::I32, n);
+        let back = self.fb.convert(ConvOp::FromSint, Type::F64, int);
+        let (back, bits) = (self.fb.convert(ConvOp::Bitcast, Type::I64, back), self.fb.convert(ConvOp::Bitcast, Type::I64, n));
+        self.fb.icmp(IntCC::Eq, back, bits)
+    }
+
+    /// Whether `v` is one of the values that `may` be written whatever is noted.
+    fn allowed(&mut self, v: Iv, may: &MayWrite) -> Option<V> {
+        let num = 1 << self.spec.num_tag;
+        let others = may.tags & !num;
+        if !may.whole || may.tags & num == 0 {
+            return self.has_tag(v, may.tags);
+        }
+        match v {
+            Iv::Num(n) => Some(self.whole_test(n)),
+            Iv::Word(w, words) => {
+                let b = self.fb.current_block()?;
+                if self.is_whole_word(w) || self.word_tags_at(&words.layout, w, b).is_some_and(|tags| tags & num == 0) {
+                    return self.has_tag(v, may.tags);
+                }
+                let n = self.fb.convert(ConvOp::Bitcast, Type::F64, w);
+                let whole = self.whole_test(n);
+                if others == 0 {
+                    return Some(whole);
+                }
+                let other = self.in_tags(v, others)?;
+                Some(self.fb.binary(BinaryOp::Bor, whole, other))
+            }
+            Iv::Reg(_) | Iv::Mem(..) => {
+                let (tag, n) = self.tag_and_number(v)?;
+                let broken = self.broken(tag, n);
+                let is = self.has_tag(v, may.tags)?;
+                let whole = emit::not(&mut self.fb, broken);
+                Some(self.fb.binary(BinaryOp::Band, is, whole))
+            }
+            _ => self.has_tag(v, may.tags),
+        }
+    }
+
+    /// The tag in memory of `v`, and its number if it is one.
+    fn tag_and_number(&mut self, v: Iv) -> Option<(V, V)> {
+        Some(match v {
+            Iv::Reg(r) => (self.tag(r), self.payload_f64(r)),
+            Iv::Mem(p, o) => (self.fb.load(MemKind::I32U8, p, o), self.fb.load(MemKind::F64, p, o + PAYLOAD)),
+            _ => return None,
+        })
+    }
+
+    /// Whether a value of `tag` is a number, `n` then, that [`MayWrite::whole`] leaves out.
+    pub(super) fn broken(&mut self, tag: V, n: V) -> V {
+        let (number, whole) = (self.is_tag(tag, self.spec.num_tag), self.whole_test(n));
+        let not = emit::not(&mut self.fb, whole);
+        self.fb.binary(BinaryOp::Band, number, not)
     }
 
     /// The tags that the value of the word `w` may have at the end of the block `b`, where that is known.
@@ -157,7 +275,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         if may.is_any() {
             return Some(());
         }
-        let is = self.has_tag(v, may.tags)?;
+        let is = self.allowed(v, may)?;
         if self.fb.func.const_bits(is).is_some_and(|k| k != 0) {
             return Some(());
         }
@@ -165,7 +283,11 @@ impl<L: Lang> Tr<'_, '_, L> {
             self.guard_or(is, miss);
             if let Iv::Word(w, words) = v {
                 let known = self.fb.current_block().and_then(|b| self.word_tags_at(&words.layout, w, b));
+                let whole = may.whole || self.is_whole_word(w);
                 self.learn_tags(w, known.map_or(may.tags, |known| known & may.tags));
+                if whole {
+                    self.learn_whole(w);
+                }
             }
             return Some(());
         }
@@ -185,14 +307,26 @@ impl<L: Lang> Tr<'_, '_, L> {
                 self.i32c(of)
             }
         };
-        self.guard_noted(tag, may, miss);
+        let number = match v {
+            Iv::Num(n) => Some(n),
+            Iv::Word(w, _) => Some(self.fb.convert(ConvOp::Bitcast, Type::F64, w)),
+            v => self.tag_and_number(v).map(|(_, n)| n),
+        };
+        self.guard_noted(tag, number, may, miss);
         self.fb.jump(on, &[]);
         self.fb.switch_to_block(on);
         Some(())
     }
 
-    /// Guard that a value of `tag` may be written by what is noted now.
-    pub(super) fn guard_noted(&mut self, tag: V, may: &MayWrite, miss: Block) {
+    /// Guard that a value of `tag`, which is `number` if it is one, may be written by what is noted now.
+    pub(super) fn guard_noted(&mut self, tag: V, number: Option<V>, may: &MayWrite, miss: Block) {
+        let tag = match number.filter(|_| may.whole) {
+            Some(n) => {
+                let (broken, bit) = (self.broken(tag, n), self.i32c(MayWrite::BROKEN.into()));
+                self.fb.select(broken, bit, tag)
+            }
+            None => tag,
+        };
         let mut all = self.i32c(1);
         for &at in &may.now {
             let at = self.ptrc(at as i64);
@@ -201,11 +335,6 @@ impl<L: Lang> Tr<'_, '_, L> {
             all = self.fb.binary(BinaryOp::Band, all, has);
         }
         self.guard_or(all, miss);
-    }
-
-    /// Guard that `v` has one of `tags`.
-    pub(super) fn guard_tags(&mut self, v: Iv, tags: u64, miss: Block) -> Option<()> {
-        self.guard_write(v, &MayWrite { tags, now: Vec::new() }, miss)
     }
 
     /// What there is to know of the values of the field that `cells` find.
@@ -222,11 +351,15 @@ impl<L: Lang> Tr<'_, '_, L> {
     pub(super) fn field_word(
         &mut self, cells: *const std::cell::Cell<L::Ic>, number: bool, miss: Block, read: impl FnOnce(&mut Self) -> Option<V>,
     ) -> Option<(V, Option<u64>)> {
-        let tags = self.field_values(cells).reads.filter(|_| self.guard_given(miss));
+        let values = self.field_values(cells);
+        let tags = values.reads.filter(|_| self.guard_given(miss));
         let tags = tags.map(|tags| if number { tags | 1 << self.spec.num_tag } else { tags });
         let w = read(self)?;
         if let Some(tags) = tags {
             self.learn_tags(w, tags);
+            if values.whole && !number {
+                self.learn_whole(w);
+            }
         }
         Some((w, tags))
     }
@@ -252,7 +385,7 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// The word that the number `n` was taken from.
     pub(super) fn word_of_number(&self, lay: &PackLayoutInfo, n: V) -> Option<V> {
-        match self.fb.func.def_of(n)? {
+        match self.fb.func.def_of(self.fb.func.whole_source(n).unwrap_or(n))? {
             &InstData::Convert { op: ConvOp::Bitcast, to: Type::F64, arg } => (self.word_tag(lay, arg) == Some(lay.num_tag)).then_some(arg),
             _ => None,
         }

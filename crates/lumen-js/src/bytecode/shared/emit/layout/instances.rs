@@ -326,7 +326,7 @@ impl RecordKind for Instances {
     fn takes(&self, _: *const u8, k: usize) -> MayWrite {
         match (&self.seen, self.shape.seen.get(k)) {
             (Some(seen), _) => seen.get(k).copied().unwrap_or(Seen::NONE).may_write(),
-            (None, Some(seen)) => MayWrite { tags: 0, now: vec![seen.as_ptr() as usize] },
+            (None, Some(seen)) => MayWrite { tags: 0, whole: true, now: vec![seen.as_ptr() as usize] },
             _ => MayWrite::NONE,
         }
     }

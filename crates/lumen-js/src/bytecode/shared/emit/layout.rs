@@ -1524,13 +1524,14 @@ pub(crate) struct CreateWay {
 pub(crate) fn field_values(view: *const u8, cells: *const std::cell::Cell<crate::bytecode::IcState>) -> FieldValues {
     use crate::bytecode::{IC_ABSENT, IC_CREATE, IC_EMPTY};
     let view = View::at(view);
-    let mut all = FieldValues { reads: Some(0), writes: MayWrite::ANY, adds: MayWrite::ANY };
+    let mut all = FieldValues { reads: Some(0), whole: true, writes: MayWrite::ANY, adds: MayWrite::ANY };
     for way in super::super::lang::site_ways(cells).map(std::cell::Cell::get) {
         match way.depth {
             IC_EMPTY => {}
             0 => {
                 let seen = view.seen(way.recv_shape, way.slot);
                 all.reads = all.reads.filter(|_| seen.steady).map(|tags| tags | seen.bits());
+                all.whole &= seen.whole();
                 all.writes = all.writes.and(seen.may_write());
             }
             IC_ABSENT => all.reads = all.reads.map(|tags| tags | 1 << super::TAG_UNDEFINED),

@@ -1183,6 +1183,10 @@ impl<L: Lang> Tr<'_, '_, L> {
         if let Some(set) = fs.set.filter(|_| matches!(self.kind(a), Kind::Num | Kind::Boxed) && tags.tags >> self.spec.num_tag & 1 != 0) {
             let miss = self.fb.create_block();
             let n = self.num_or(a, miss);
+            if tags.whole {
+                let whole = self.whole_test(n);
+                self.guard_or(whole, miss);
+            }
             match (set.plain_ref)(&mut self.fb, cells, obj, miss) {
                 Some(at) => {
                     let w = self.num_word_of(fs.words.layout, n);
@@ -1227,7 +1231,12 @@ impl<L: Lang> Tr<'_, '_, L> {
             Kind::Int => Some(self.int_tag()),
             _ => None,
         };
-        if tag.is_some_and(|tag| may.tags >> tag & 1 != 0) {
+        let number = match self.kind(r) {
+            Kind::Num if may.whole => Some(self.num_or(r, miss)),
+            Kind::Boxed if may.whole => Some(self.payload_f64(r)),
+            _ => None,
+        };
+        if number.is_none() && tag.is_some_and(|tag| may.tags >> tag & 1 != 0) {
             return;
         }
         let t = match tag {
@@ -1235,10 +1244,15 @@ impl<L: Lang> Tr<'_, '_, L> {
             None => self.tag(r),
         };
         if may.now.is_empty() {
+            if let Some(n) = number {
+                let broken = self.broken(t, n);
+                let whole = crate::bytecode::jit::emit::not(&mut self.fb, broken);
+                self.guard_or(whole, miss);
+            }
             let is = self.in_mask(may.tags, t);
             self.guard_or(is, miss);
         } else {
-            self.guard_noted(t, may, miss);
+            self.guard_noted(t, number, may, miss);
         }
     }
 
@@ -1269,8 +1283,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             return;
         }
         if self.word_tag(&lay, old).is_some_and(|t| self.inline_handles_of(lay) >> t & 1 != 0) {
-            let mask = self.i64c(lay.payload_mask as i64);
-            let ptr = self.fb.binary(BinaryOp::Band, old, mask);
+            let ptr = self.handle_of_word(&lay, old);
             self.count_down((old, words), ptr, join);
             return;
         }
@@ -1364,8 +1377,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// Whether the word `w` holds a counted handle, and the handle if so ([`Tr::word_holds_handle`]).
     pub(super) fn counted_word(&mut self, lay: PackLayoutInfo, w: V) -> Option<(V, V)> {
         let counted = self.word_holds_handle(lay, w)?;
-        let mask = self.i64c(lay.payload_mask as i64);
-        Some((counted, self.fb.binary(BinaryOp::Band, w, mask)))
+        Some((counted, self.handle_of_word(&lay, w)))
     }
 
     /// The word (encoding `words`) of `R(r)` without taking a reference: a number, nil, a

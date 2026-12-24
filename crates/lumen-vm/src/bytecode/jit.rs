@@ -937,14 +937,20 @@ pub struct IcFieldSpec<I: 'static> {
 pub struct MayWrite {
     /// The bits of their tags.
     pub tags: u64,
+    /// Numbers only where they are integers of 32 bits, and not negative zero: of a language whose words
+    /// have numbers as their bits.
+    pub whole: bool,
     /// The addresses of the `u16` with the bits of each that `tags` has in common, which get more in time.
     /// Without any, `tags` will do.
     pub now: Vec<usize>,
 }
 
 impl MayWrite {
-    pub const ANY: MayWrite = MayWrite { tags: u64::MAX, now: Vec::new() };
-    pub const NONE: MayWrite = MayWrite { tags: 0, now: Vec::new() };
+    pub const ANY: MayWrite = MayWrite { tags: u64::MAX, whole: false, now: Vec::new() };
+    pub const NONE: MayWrite = MayWrite { tags: 0, whole: false, now: Vec::new() };
+    /// The bit in what `now` tells, above those of all tags, that there are numbers which `whole` leaves out.
+    /// Where it is, that of numbers is as well.
+    pub const BROKEN: u32 = 12;
 
     pub fn is_any(&self) -> bool {
         self.tags == u64::MAX
@@ -953,6 +959,7 @@ impl MayWrite {
     /// Those that may be written in `other` as well.
     pub fn and(mut self, other: MayWrite) -> MayWrite {
         self.tags &= other.tags;
+        self.whole |= other.whole;
         self.now.extend(other.now);
         self
     }
@@ -963,6 +970,8 @@ impl MayWrite {
 pub struct FieldValues {
     /// The bits of the tags of those there are, for as long as all holds that the unit takes for given.
     pub reads: Option<u64>,
+    /// The numbers among those are what [`MayWrite::whole`] allows.
+    pub whole: bool,
     /// Those that code may write over another one, or give an object that gets the field.
     pub writes: MayWrite,
     pub adds: MayWrite,
@@ -970,9 +979,9 @@ pub struct FieldValues {
 
 impl FieldValues {
     /// Nobody keeps account of them.
-    const FREE: FieldValues = FieldValues { reads: None, writes: MayWrite::ANY, adds: MayWrite::ANY };
+    const FREE: FieldValues = FieldValues { reads: None, whole: false, writes: MayWrite::ANY, adds: MayWrite::ANY };
     /// Nothing is known.
-    const UNKNOWN: FieldValues = FieldValues { reads: None, writes: MayWrite::NONE, adds: MayWrite::NONE };
+    const UNKNOWN: FieldValues = FieldValues { reads: None, whole: false, writes: MayWrite::NONE, adds: MayWrite::NONE };
 }
 
 impl<I: 'static> IcFieldSpec<I> {

@@ -135,7 +135,7 @@ impl Lower<'_> {
             FromUint => op::UITOFP,
             ToSint => op::FPTOSI,
             ToUint => op::FPTOUI,
-            ToSintSat | ToSintAny | ToUintSat => {
+            ToSintSat | ToSintAny | ToSintWhole | ToUintSat => {
                 let name = if op != ToUintSat {
                     "llvm.fptosi.sat"
                 } else {
