@@ -795,8 +795,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             }
             b = site.up;
             runs |= !Self::only_returns(b, site.pc + site.len, Some(site.a), handlers);
-            let mut live = self.live_at(b, site.pc + site.len);
-            live.remove(site.a);
+            let live = self.live_past(b, (site.pc, site.pc + site.len), analyze::RegSet::from_one(site.a));
             held(&site.env, &live, &mut all);
         }
     }
@@ -1374,11 +1373,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         &mut self, body: &Body<'_, L>, s: &mut State, (at, next, dst): (usize, usize, Option<usize>), f: WordFn, recv: Option<Iv>, args: &[Iv],
     ) -> Option<Iv> {
         let words = Self::words()?;
-        let mut live = self.live_at(body, next);
-        // A handler may read what the register had before.
-        if let Some(dst) = dst.filter(|&dst| !self.live_at(body, at).contains(dst)) {
-            live.remove(dst);
-        }
+        let live = self.live_past(body, (at, next), dst.map_or_else(Default::default, analyze::RegSet::from_one));
         let operands: Vec<Iv> = recv.into_iter().chain(args.iter().copied()).collect();
         let mut given = self.ready_for_any(body, s, live, On::Here, &operands, true)?;
         self.point(body, s, at)?;

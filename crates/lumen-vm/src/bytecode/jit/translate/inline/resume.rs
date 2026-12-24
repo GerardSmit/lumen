@@ -320,10 +320,11 @@ impl<L: Lang> Tr<'_, '_, L> {
         let mut levels = Vec::new();
         let (mut b, mut env, mut pc, mut call) = (body, s.env.clone(), at, None::<CallAt>);
         loop {
-            let mut live = self.live_at(b, past.filter(|_| levels.is_empty()).map_or(pc, |site| site.pc + site.len));
-            if let Some(a) = call.as_ref().map(|c| c.a).or(past.filter(|_| levels.is_empty()).map(|site| site.a)) {
-                live.remove(a);
-            }
+            let around = call.as_ref().map(|c| (c.pc, pc, c.a));
+            let live = match around.or(past.filter(|_| levels.is_empty()).map(|site| (site.pc, site.pc + site.len, site.a))) {
+                Some((at, next, a)) => self.live_past(b, (at, next), analyze::RegSet::from_one(a)),
+                None => self.live_at(b, pc),
+            };
             let mut regs = Vec::new();
             for r in (0..env.len()).filter(|&r| live.contains(r)) {
                 let v = match env[r] {
@@ -448,15 +449,27 @@ impl<L: Lang> Tr<'_, '_, L> {
         if body.own.is_some() {
             return self.an.live_in[self.an.index(pc)];
         }
-        let q: *const u8 = body.q.at().cast();
-        let lives = match self.stretch.lives.iter().find(|(p, _)| *p == q) {
-            Some((_, lives)) => lives,
-            None => {
-                self.stretch.lives.push((q, analyze::live_before(body.q)));
-                &self.stretch.lives[self.stretch.lives.len() - 1].1
-            }
-        };
-        lives.get(pc).copied().unwrap_or_default()
+        self.lives_of(body.q).0.get(pc).copied().unwrap_or_default()
+    }
+
+    /// The registers of `body` read where an exception goes on that comes out of the instruction at `pc`.
+    fn caught_at(&mut self, body: &Body<'_, L>, pc: usize) -> analyze::RegSet {
+        self.lives_of(body.q).1.get(pc).copied().unwrap_or_default()
+    }
+
+    /// The registers of `body` read later than the call at `at`, before the instruction at `next`, which
+    /// writes those of `gone`: where it throws they have what they had.
+    pub(super) fn live_past(&mut self, body: &Body<'_, L>, (at, next): (usize, usize), gone: analyze::RegSet) -> analyze::RegSet {
+        self.live_at(body, next).minus(&gone).union(&self.caught_at(body, at))
+    }
+
+    fn lives_of(&mut self, q: &Frozen<L>) -> &(Vec<analyze::RegSet>, Vec<analyze::RegSet>) {
+        let of: *const u8 = q.at().cast();
+        let k = self.stretch.lives.iter().position(|(p, _)| *p == of).unwrap_or_else(|| {
+            self.stretch.lives.push((of, analyze::live_before(q)));
+            self.stretch.lives.len() - 1
+        });
+        &self.stretch.lives[k].1
     }
 
     /// Whether all that is of use of the value that the instruction before `pc` of `body` writes to the

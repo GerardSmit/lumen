@@ -159,7 +159,7 @@ pub(in crate::bytecode::jit::translate) struct Stretching {
     pub(super) choices: Vec<super::sorts::Choice>,
     pub(super) points: Vec<Point>,
     /// `analyze::live_before` of the prototypes run in place.
-    pub(super) lives: Vec<(*const u8, Vec<analyze::RegSet>)>,
+    pub(super) lives: Vec<(*const u8, (Vec<analyze::RegSet>, Vec<analyze::RegSet>))>,
     /// Instructions no stretch evaluates, and those that can only start one.
     shut: Vec<usize>,
     starts: Vec<usize>,
