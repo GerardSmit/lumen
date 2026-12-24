@@ -97,7 +97,7 @@ pub(super) fn open_flows(w: &mut Work) -> Result<(), String> {
     // The places behind the last register count as registers too.
     w.f.regs = w.f.code.iter().filter_map(|i| fixed_end(&i.op)).map(|last| last + 2).fold(w.f.regs, usize::max);
     if !w.f.code.iter().any(|i| { let (takes, leaves) = i.op.open(); takes || leaves }) { return Ok(()); }
-    let live = live::analyze(w)?;
+    let live = live::analyze(w, false)?;
     let n = w.f.code.len();
     let keeps = |op: &Op| matches!(op, Op::Nop | Op::Reached | Op::Const { .. } | Op::Copy { .. } | Op::Line { .. } | Op::Leave | Op::Jump { .. });
     let mut pending: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
@@ -152,7 +152,7 @@ pub(super) fn open_flows(w: &mut Work) -> Result<(), String> {
         // Whether a register holds nothing else while these values are open.
         let free = |r: Reg| r >= known || class.iter().filter(|&role| role % 2 == 1).all(|role| {
             let from = role / 2;
-            !live.out[from].has(r) && (0..n).all(|at| !pending[at].contains(&from) || !matches!(w.f.code[at].op, Op::Const { dst, .. } | Op::Copy { dst, .. } if dst == r))
+            !live.read_after(from, r) && (0..n).all(|at| !pending[at].contains(&from) || !matches!(w.f.code[at].op, Op::Const { dst, .. } | Op::Copy { dst, .. } if dst == r))
         });
         let mut starts: Vec<Reg> = vec![];
         for &role in class {

@@ -4,7 +4,7 @@
 //! at the same time never share a place, except both sides of a `Copy`. A call runs its callee
 //! frame over everything above its window, so what is alive across the call lives below it.
 use super::fold::movable;
-use super::live::{Bits, Live, Row};
+use super::live::{each_bit, Lists, Live};
 use super::rewrite::{runs, Work};
 use crate::ir::{Op, Reg};
 use std::collections::BTreeSet;
@@ -18,14 +18,12 @@ pub(super) enum Loc {
 }
 
 /// What a call or an operation with open values asks of the registers around it.
-pub(super) struct Window {
-    pub at: usize,
+struct Window {
+    at: usize,
     /// The lowest register the operation takes over: nothing that survives it may sit there or above.
-    pub anchor: Reg,
+    anchor: Reg,
     /// The registers the callee takes over.
-    pub members: Vec<Reg>,
-    /// What is alive afterwards.
-    pub survivors: Vec<Reg>,
+    members: Vec<Reg>,
 }
 
 pub(super) enum Failure {
@@ -42,6 +40,12 @@ pub(super) struct Assignment {
     pub wide: usize,
     /// Calls run raised above every register instead of in windows (see [`allocate`]).
     pub raise: bool,
+    taken: Taken,
+}
+
+impl Assignment {
+    /// Whether the narrow register `place` holds a value that is read after instruction `at`.
+    pub fn kept(&self, at: usize, place: u8) -> bool { blocked(&self.taken.kept(at + 1), usize::from(place)) }
 }
 
 /// The place after the last fixed register of an operation that takes open values.
@@ -53,195 +57,36 @@ pub(super) fn fixed_end(op: &Op) -> Option<Reg> {
     }
 }
 
-pub(super) fn windows(w: &Work, live: &Live) -> Vec<Window> {
+/// The lowest register that instruction `at` takes over, when it takes everything above it too.
+pub(super) fn window(w: &Work, at: usize) -> Option<Reg> {
+    match &w.f.code[at].op {
+        Op::Call { callee, receiver, .. } => Some(receiver.unwrap_or(*callee)),
+        Op::Construct { class, .. } => Some(*class),
+        Op::ForInNext { at: base, .. } => Some(base + 3),
+        op if op.open().1 => w.outs.get(&at).copied(),
+        _ => None,
+    }
+}
+
+/// In the order of the instructions.
+fn windows(w: &Work) -> Vec<Window> {
     let mut out = vec![];
     for (at, inst) in w.f.code.iter().enumerate() {
-        let (anchor, members) = match &inst.op {
+        let Some(anchor) = window(w, at) else { continue };
+        let members = match &inst.op {
             // A callee may take its receiver out of its place below the callee.
-            Op::Call { callee, receiver, args, .. } => {
-                let mut members: Vec<Reg> = receiver.iter().copied().collect();
-                members.push(*callee);
-                members.extend(&args.regs);
-                (receiver.unwrap_or(*callee), members)
-            }
-            Op::Construct { class, args, .. } => (*class, std::iter::once(*class).chain(args.iter().copied()).collect()),
-            Op::ForInNext { at: base, .. } => (base + 3, vec![]),
-            op if op.open().1 => match w.outs.get(&at) { Some(&a) => (a, vec![]), None => continue },
-            _ => continue,
+            Op::Call { callee, receiver, args, .. } => receiver.iter().chain([callee]).chain(&args.regs).copied().collect(),
+            Op::Construct { class, args, .. } => std::iter::once(*class).chain(args.iter().copied()).collect(),
+            _ => vec![],
         };
-        let survivors = live.out[at].iter().filter(|r| !live.defs[at].contains(r)).collect();
-        out.push(Window { at, anchor, members, survivors });
+        out.push(Window { at, anchor, members });
     }
     out
 }
 
-/// Whether an operation may write a register that it also reads.
-fn shares(op: &Op) -> bool {
-    matches!(op, Op::Copy { .. } | Op::Const { .. } | Op::Binary { .. } | Op::Negate { .. } | Op::Truth { .. } | Op::Compare { .. }
-        | Op::Length { .. } | Op::GetIndex { .. } | Op::GetField { .. } | Op::GetCell { .. } | Op::NewCell { .. } | Op::Concat { .. }
-        | Op::Closure { .. } | Op::GetGlobal { .. } | Op::GetCapture { .. } | Op::GetCapturedCell { .. } | Op::Call { .. }
-        | Op::TailCall { .. } | Op::Return { .. } | Op::Yield { .. } | Op::Varargs { .. } | Op::ForPrep { .. } | Op::ForLoop { .. }
-        | Op::ForInPrep { .. } | Op::ForInNext { .. } | Op::ForInLoop { .. } | Op::Clear { .. } | Op::Enter { .. })
-}
-
-pub(super) struct Graph {
-    /// Words in a row of the matrix, which a graph of at most [`MATRIX`] registers is: row `v`,
-    /// `bits[v * words..(v + 1) * words]`, holds the registers that may not share a place with
-    /// `v`. Zero without one.
-    words: usize,
-    bits: Vec<u64>,
-    /// Without the matrix, the registers that may not share a place with `v` are
-    /// `adj[start[v]..start[v + 1]]`, maybe more than once.
-    start: Vec<u32>,
-    adj: Vec<u32>,
-    /// The pairs, while the graph is built.
-    edges: Vec<(u32, u32)>,
-    hints: Vec<Vec<u32>>,
-}
-
-/// The most registers whose graph is a bit matrix (8 MiB).
-const MATRIX: usize = 1 << 13;
-
-impl Graph {
-    fn new(regs: usize) -> Self {
-        let words = if regs <= MATRIX { regs.div_ceil(64) } else { 0 };
-        Self { words, bits: vec![0; regs * words], start: vec![], adj: vec![], edges: vec![], hints: vec![vec![]; regs] }
-    }
-
-    fn edge(&mut self, a: Reg, b: Reg) {
-        if a == b { return; }
-        if self.words != 0 {
-            self.bits[a * self.words + b / 64] |= 1 << (b % 64);
-        } else {
-            self.edges.push((a as u32, b as u32));
-        }
-    }
-
-    /// Edges from `a` to the registers of `set` but those of `but`.
-    fn edges(&mut self, a: Reg, set: &Row, but: [Option<Reg>; 2]) {
-        if self.words == 0 {
-            for v in set.iter() { if !but.contains(&Some(v)) { self.edge(a, v); } }
-            return;
-        }
-        let row = &mut self.bits[a * self.words..(a + 1) * self.words];
-        let had = but.map(|x| x.map(|x| (x, row[x / 64] >> (x % 64) & 1 != 0)));
-        row.iter_mut().zip(set.words()).for_each(|(r, s)| *r |= s);
-        for (x, had) in had.into_iter().flatten() {
-            if !had { row[x / 64] &= !(1 << (x % 64)); }
-        }
-    }
-
-    fn neighbors(&self, v: Reg) -> impl Iterator<Item = usize> + '_ {
-        let (row, list) = if self.words != 0 {
-            (&self.bits[v * self.words..(v + 1) * self.words], &[][..])
-        } else {
-            (&[][..], &self.adj[self.start[v] as usize..self.start[v + 1] as usize])
-        };
-        let bits = row.iter().enumerate().flat_map(|(k, &bits)| {
-            let mut rest = bits;
-            std::iter::from_fn(move || {
-                (rest != 0).then(|| {
-                    let b = rest.trailing_zeros() as usize;
-                    rest &= rest - 1;
-                    k * 64 + b
-                })
-            })
-        });
-        bits.chain(list.iter().map(|&u| u as usize))
-    }
-
-    fn finish(&mut self, regs: usize) {
-        if self.words != 0 {
-            let w = self.words;
-            for a in 0..regs {
-                for k in 0..w {
-                    let mut rest = self.bits[a * w + k];
-                    while rest != 0 {
-                        let b = k * 64 + rest.trailing_zeros() as usize;
-                        rest &= rest - 1;
-                        self.bits[b * w + a / 64] |= 1 << (a % 64);
-                    }
-                }
-            }
-            for a in 0..regs { self.bits[a * w + a / 64] &= !(1 << (a % 64)); }
-            return;
-        }
-        let mut start = vec![0u32; regs + 1];
-        for &(a, b) in &self.edges {
-            start[a as usize + 1] += 1;
-            start[b as usize + 1] += 1;
-        }
-        for v in 0..regs { start[v + 1] += start[v]; }
-        let mut fill = start.clone();
-        let mut adj = vec![0u32; self.edges.len() * 2];
-        for &(a, b) in &self.edges {
-            adj[fill[a as usize] as usize] = b;
-            fill[a as usize] += 1;
-            adj[fill[b as usize] as usize] = a;
-            fill[b as usize] += 1;
-        }
-        self.edges = Vec::new();
-        self.start = start;
-        self.adj = adj;
-    }
-}
-
-/// What may not share a place, and the copies that would rather do so.
-pub(super) fn graph(w: &Work, live: &Live) -> Graph {
-    let regs = w.f.regs;
-    let mut g = Graph::new(regs);
-    for (at, inst) in w.f.code.iter().enumerate() {
-        let copy = match inst.op { Op::Copy { dst, src } => Some((dst, src)), _ => None };
-        if let Some((d, s)) = copy {
-            g.hints[d].push(s as u32);
-            g.hints[s].push(d as u32);
-        }
-        let strict = !shares(&inst.op);
-        // The next operation copies the result to `v`: holding it there one operation early only
-        // shows a named variable its new value early. (A copy that feeds a copy keeps its source,
-        // whose register the encoder clears once a variable holds the value.)
-        let fed = match w.f.code.get(at + 1).map(|i| &i.op) {
-            Some(&Op::Copy { dst, src }) if copy.is_none() && crate::ir::successors(at, &inst.op).eq([at + 1]) => Some((src, dst)),
-            _ => None,
-        };
-        for &d in &live.defs[at] {
-            let but = |pair: Option<(Reg, Reg)>| pair.filter(|&(a, _)| a == d).map(|(_, b)| b);
-            g.edges(d, &live.out[at], [but(copy), but(fed)]);
-            for &other in &live.defs[at] { g.edge(d, other); }
-            if strict { for &u in &live.uses[at] { g.edge(d, u); } }
-        }
-    }
-    let entry: Vec<Reg> = live.into[0].iter().collect();
-    for &a in &entry { g.edges(a, &live.into[0], [Some(a), None]); }
-    let handlers: BTreeSet<(usize, Reg)> = live.caught.iter().flatten().map(|h| (h.at, h.value)).collect();
-    for (at, value) in handlers { g.edges(value, &live.into[at], [Some(value), None]); }
-    g.finish(regs);
-    for list in &mut g.hints {
-        list.sort_unstable();
-        list.dedup();
-    }
-    g
-}
-
-struct Node {
-    lo: Reg,
-    len: usize,
-    start: usize,
-}
-
-type Mask = [u64; 4];
-
-fn blocked(mask: &Mask, reg: usize) -> bool { reg >= 256 || mask[reg / 64] >> (reg % 64) & 1 != 0 }
-
-/// Places every register, using at most `limit` narrow registers. Registers that do not fit move to
-/// wide ones when `spill` allows it. With `raise`, calls give no windows: each runs with register 0
-/// raised above everything the frame keeps, so what survives it may be anywhere.
-pub(super) fn allocate(w: &Work, live: &Live, g: &Graph, limit: usize, spill: bool, raise: bool) -> Result<Assignment, Failure> {
-    let regs = w.f.regs;
-    let params = w.f.params;
-    let wins = if raise { Vec::new() } else { windows(w, live) };
-
-    let mut link = vec![false; regs + 1];
+/// By register: whether the next one must have the place behind it.
+pub(super) fn linked(w: &Work) -> Vec<bool> {
+    let mut link = vec![false; w.f.regs + 1];
     for inst in &w.f.code {
         for (first, len) in runs(&inst.op) { (first..first + len - 1).for_each(|r| link[r] = true); }
     }
@@ -250,7 +95,189 @@ pub(super) fn allocate(w: &Work, live: &Live, g: &Graph, limit: usize, spill: bo
         let op = &w.f.code[at].op;
         if op.open().0 { if let Some(last) = fixed_end(op) { if last + 1 == anchor { link[last] = true; } } }
     }
+    link
+}
 
+/// Whether an operation may write a register that it also reads.
+pub(super) fn shares(op: &Op) -> bool {
+    matches!(op, Op::Copy { .. } | Op::Const { .. } | Op::Binary { .. } | Op::Negate { .. } | Op::Truth { .. } | Op::Compare { .. }
+        | Op::Length { .. } | Op::GetIndex { .. } | Op::GetField { .. } | Op::GetCell { .. } | Op::NewCell { .. } | Op::Concat { .. }
+        | Op::Closure { .. } | Op::GetGlobal { .. } | Op::GetCapture { .. } | Op::GetCapturedCell { .. } | Op::Call { .. }
+        | Op::TailCall { .. } | Op::Return { .. } | Op::Yield { .. } | Op::Varargs { .. } | Op::ForPrep { .. } | Op::ForLoop { .. }
+        | Op::ForInPrep { .. } | Op::ForInNext { .. } | Op::ForInLoop { .. } | Op::Clear { .. } | Op::Enter { .. })
+}
+
+/// Where registers are written, and where their values must stay. A register cannot be in a place
+/// that is written while its value stays there, or that holds a value that stays where it is written.
+///
+/// Position 0 is the start of the function, `at + 1` is instruction `at`, and one position for every
+/// value a handler receives follows.
+pub(super) struct Conflicts {
+    positions: usize,
+    /// By register: where it is written.
+    writes: Lists<u32>,
+    /// By register: the starts of the function and of handlers where it holds a value that is read.
+    /// Where else its value stays is in [`Live::kept`].
+    arrives: Lists<u32>,
+    /// By register: the operations that read it and cannot write a register that they read.
+    reads: Lists<u32>,
+    /// By register, in order: where it or the other register is written while the value of the one
+    /// not written stays, and still both may share a place, because one is copied to the other.
+    pairs: Lists<(u32, u32)>,
+}
+
+pub(super) fn conflicts(w: &Work, live: &Live) -> Conflicts {
+    let (n, regs) = (w.f.code.len(), w.f.regs);
+    let (mut writes, mut arrives, mut reads, mut pairs) = (Vec::with_capacity(live.defs.all().len() + 8), vec![], vec![], vec![]);
+    for r in live.entering(0) {
+        writes.push((r as u32, 0));
+        arrives.push((r as u32, 0));
+    }
+    for (at, inst) in w.f.code.iter().enumerate() {
+        let p = at as u32 + 1;
+        writes.extend(live.defs[at].iter().map(|&d| (d as u32, p)));
+        if !shares(&inst.op) && !live.defs[at].is_empty() { reads.extend(live.uses[at].iter().map(|&u| (u as u32, p))); }
+        let pair = match (&inst.op, w.f.code.get(at + 1).map(|i| &i.op)) {
+            (&Op::Copy { dst, src }, _) => Some((dst, src)),
+            // The next operation copies the result to `dst`: holding it there one operation early only
+            // shows a named variable its new value early. (A copy that feeds a copy keeps its source,
+            // whose register the encoder clears once a variable holds the value.)
+            (op, Some(&Op::Copy { dst, src })) if crate::ir::successors(at, op).eq([at + 1]) && live.defs[at].contains(&src) => Some((src, dst)),
+            _ => None,
+        };
+        if let Some((a, b)) = pair.filter(|(a, b)| a != b) { pairs.extend([(a as u32, (p, b as u32)), (b as u32, (p, a as u32))]); }
+    }
+    let handlers: BTreeSet<(usize, Reg)> = live.caught.iter().flatten().map(|h| (h.at, h.value)).collect();
+    let mut positions = n + 1;
+    for (at, value) in handlers {
+        writes.push((value as u32, positions as u32));
+        arrives.extend(live.entering(at).filter(|&r| r != value).map(|r| (r as u32, positions as u32)));
+        positions += 1;
+    }
+    Conflicts {
+        positions, writes: Lists::group(regs, &writes), arrives: Lists::group(regs, &arrives), reads: Lists::group(regs, &reads),
+        pairs: Lists::group(regs, &pairs),
+    }
+}
+
+/// The places taken at a position.
+#[derive(Clone, Copy, Default)]
+struct At {
+    /// By values that stay, where fewer than all 64 positions around it have them there.
+    kept: Mask,
+    written: Mask,
+    read: Mask,
+}
+
+/// The places of the registers that have one, by position.
+struct Taken {
+    at: Vec<At>,
+    /// By 64 positions: the places that hold values that stay at every one of them.
+    throughout: Vec<Mask>,
+    /// By 64 positions: the places written at some of them.
+    written: Vec<Mask>,
+}
+
+/// The 64 positions that a range reaches, by their number, and which of them are in it.
+fn words((from, to): (u32, u32)) -> impl Iterator<Item = (usize, u64)> {
+    let (first, last) = (from as usize / 64, to as usize / 64);
+    (first..=last).map(move |k| {
+        let low = if k == first { !0 << (from % 64) } else { !0 };
+        let high = if k == last { !0 >> (63 - to % 64) } else { !0 };
+        (k, low & high)
+    })
+}
+
+impl Taken {
+    fn new(positions: usize) -> Self {
+        let words = positions.div_ceil(64);
+        Self { at: vec![At::default(); positions], throughout: vec![[0; 4]; words], written: vec![[0; 4]; words] }
+    }
+
+    fn kept(&self, p: usize) -> Mask { either(&self.at[p].kept, &self.throughout[p / 64]) }
+
+    /// The places register `v` cannot have. `near` is empty.
+    fn blocked(&self, v: Reg, live: &Live, c: &Conflicts, loc: &[Loc], near: &mut Vec<(u32, u8)>) -> Mask {
+        near.clear();
+        near.extend(c.pairs[v].iter().filter_map(|&(p, other)| match loc[other as usize] { Loc::Reg(place) => Some((p, place)), _ => None }));
+        // The places taken at `p`, without the one of a register that `v` may share it with.
+        let but = |mut mask: Mask, p: u32| {
+            if let Ok(k) = near.binary_search_by_key(&p, |n| n.0) { remove(&mut mask, near[k].1); }
+            mask
+        };
+        let mut out = [0; 4];
+        for &p in &c.writes[v] {
+            let at = &self.at[p as usize];
+            out = either(&out, &either(&but(self.kept(p as usize), p), &either(&at.written, &at.read)));
+        }
+        let stays = live.kept[v].iter().map(|&(from, to)| (from + 1, to + 1)).chain(c.arrives[v].iter().map(|&p| (p, p)));
+        for (k, bits) in stays.flat_map(words) {
+            let some = &self.written[k];
+            if (0..4).all(|w| some[w] & !out[w] == 0) { continue; }
+            if bits == !0 && near.get(near.partition_point(|n| (n.0 as usize) < k * 64)).is_none_or(|n| n.0 as usize / 64 != k) {
+                out = either(&out, some);
+                continue;
+            }
+            for p in each_bit(k, bits) { out = either(&out, &but(self.at[p].written, p as u32)); }
+        }
+        for &p in &c.reads[v] { out = either(&out, &self.at[p as usize].written); }
+        out
+    }
+
+    /// Register `v` gets `place`.
+    fn take(&mut self, v: Reg, place: u8, live: &Live, c: &Conflicts) {
+        for &p in &c.writes[v] {
+            insert(&mut self.at[p as usize].written, place);
+            insert(&mut self.written[p as usize / 64], place);
+        }
+        let stays = live.kept[v].iter().map(|&(from, to)| (from + 1, to + 1)).chain(c.arrives[v].iter().map(|&p| (p, p)));
+        for (k, bits) in stays.flat_map(words) {
+            if bits == !0 { insert(&mut self.throughout[k], place); } else { for p in each_bit(k, bits) { insert(&mut self.at[p].kept, place); } }
+        }
+        for &p in &c.reads[v] { insert(&mut self.at[p as usize].read, place); }
+    }
+
+    /// The places of the values that survive instruction `at`.
+    fn surviving(&self, at: usize, live: &Live, c: &Conflicts, loc: &[Loc]) -> Mask {
+        let mut out = self.kept(at + 1);
+        for &d in &live.defs[at] {
+            let Loc::Reg(place) = loc[d] else { continue };
+            let mut other = c.pairs[d].iter().filter(|&&(p, _)| p as usize == at + 1).map(|&(_, other)| other as usize);
+            if !other.any(|r| loc[r] == Loc::Reg(place) && live.survives(at, r)) { remove(&mut out, place); }
+        }
+        out
+    }
+}
+
+struct Node {
+    lo: Reg,
+    len: usize,
+    start: usize,
+}
+
+/// A set of narrow registers.
+type Mask = [u64; 4];
+
+fn either(a: &Mask, b: &Mask) -> Mask { [a[0] | b[0], a[1] | b[1], a[2] | b[2], a[3] | b[3]] }
+fn insert(mask: &mut Mask, reg: u8) { mask[reg as usize / 64] |= 1 << (reg % 64); }
+fn remove(mask: &mut Mask, reg: u8) { mask[reg as usize / 64] &= !(1 << (reg % 64)); }
+fn highest(mask: &Mask) -> Option<usize> { (0..4).rev().find(|&w| mask[w] != 0).map(|w| w * 64 + 63 - mask[w].leading_zeros() as usize) }
+
+fn blocked(mask: &Mask, reg: usize) -> bool { reg >= 256 || mask[reg / 64] >> (reg % 64) & 1 != 0 }
+
+/// The instructions from which a function goes on after a window that cannot be placed, to find the
+/// others at once: it takes longer to start over than a few copies more cost.
+const LARGE: usize = 1_000;
+
+/// Places every register, using at most `limit` narrow registers. Registers that do not fit move to
+/// wide ones when `spill` allows it. With `raise`, calls give no windows: each runs with register 0
+/// raised above everything the frame keeps, so what survives it may be anywhere.
+pub(super) fn allocate(w: &Work, live: &Live, c: &Conflicts, limit: usize, spill: bool, raise: bool) -> Result<Assignment, Failure> {
+    let regs = w.f.regs;
+    let params = w.f.params;
+    let wins = if raise { Vec::new() } else { windows(w) };
+
+    let link = linked(w);
     let mut node_of = vec![0usize; regs];
     let mut nodes: Vec<Node> = vec![];
     for v in 0..regs {
@@ -263,17 +290,10 @@ pub(super) fn allocate(w: &Work, live: &Live, g: &Graph, limit: usize, spill: bo
         }
     }
     let mut referenced = vec![false; regs];
-    // Only a register live for the first time can move a start.
-    let mut seen = Bits::new(regs);
-    for at in 0..w.f.code.len() {
-        for &r in live.defs[at].iter().chain(&live.uses[at]) { referenced[r] = true; }
-        let n = &mut nodes;
-        let mut touch = |r: usize| {
-            let node = &mut n[node_of[r]];
-            node.start = node.start.min(at);
-        };
-        live.defs[at].iter().for_each(|&r| touch(r));
-        live.into[at].each_new(&mut seen, &mut touch);
+    for &r in live.defs.all().iter().chain(live.uses.all()) { referenced[r] = true; }
+    for (r, &at) in live.first.iter().enumerate() {
+        let node = &mut nodes[node_of[r]];
+        node.start = node.start.min(at as usize);
     }
     // A handler receives a value, also when it has no use for it.
     for (at, value) in live.caught.iter().flatten().chain(&w.f.frame_handler).map(|h| (h.at, h.value)) {
@@ -282,107 +302,125 @@ pub(super) fn allocate(w: &Work, live: &Live, g: &Graph, limit: usize, spill: bo
         node.start = node.start.min(at);
     }
 
-    let mut pinned = vec![false; regs];
-    for win in &wins { for &s in &win.survivors { pinned[s] = true; } }
-    for h in live.caught.iter().flatten() { pinned[h.value] = true; }
-    if let Some(h) = w.f.frame_handler { pinned[h.value] = true; }
-    for &a in w.anchors.values().chain(w.outs.values()) { pinned[a] = true; }
+    // By 64 positions: the windows, and those whose anchor has a place.
+    let (mut open, mut anchored_at) = (vec![0u64; c.positions.div_ceil(64)], vec![0u64; c.positions.div_ceil(64)]);
+    for win in &wins { open[(win.at + 1) / 64] |= 1 << ((win.at + 1) % 64); }
+    let survived = |v: Reg, among: &[u64]| -> Vec<usize> {
+        let near = live.kept[v].iter().map(|&(from, to)| (from + 1, to + 1)).flat_map(words);
+        near.flat_map(|(k, bits)| each_bit(k, bits & among[k])).map(|p| p - 1).filter(|&at| !live.defs[at].contains(&v)).collect()
+    };
+    let window = |at: usize| wins.binary_search_by_key(&at, |win| win.at).ok().map(|k| &wins[k]);
+    let mut held = vec![false; regs];
+    for h in live.caught.iter().flatten() { held[h.value] = true; }
+    if let Some(h) = w.f.frame_handler { held[h.value] = true; }
+    for &a in w.anchors.values().chain(w.outs.values()) { held[a] = true; }
     for inst in &w.f.code {
-        if let Op::Enter { value, .. } = inst.op { pinned[value] = true; }
+        if let Op::Enter { value, .. } = inst.op { held[value] = true; }
     }
-    let mut anchored = vec![false; nodes.len()];
-    for win in &wins { anchored[node_of[win.anchor]] = true; }
-    let mut survives: Vec<Vec<usize>> = vec![vec![]; regs];
-    for (n, win) in wins.iter().enumerate() { for &s in &win.survivors { survives[s].push(n); } }
+    let pinned = |v: Reg| held[v] || !survived(v, &open).is_empty();
     let mut anchors_in: Vec<Vec<usize>> = vec![vec![]; nodes.len()];
     for (n, win) in wins.iter().enumerate() { anchors_in[node_of[win.anchor]].push(n); }
 
     // The windows to move: those that are in trouble, or else those that hold a value they need elsewhere.
-    let to_move = |bad: Vec<usize>, near: Vec<Reg>| {
-        let others = near.iter().flat_map(|&r| anchors_in[node_of[r]].iter().map(|&k| wins[k].at)).collect();
-        let mut out = if bad.iter().any(|&at| movable(w, at)) { bad } else { [bad, others].concat() };
+    let to_move = |bad: Vec<usize>, near: &dyn Fn(Reg) -> bool| {
+        let others = || -> Vec<usize> { (0..regs).filter(|&r| near(r)).flat_map(|r| anchors_in[node_of[r]].iter().map(|&k| wins[k].at)).collect() };
+        let mut out = if bad.iter().any(|&at| movable(w, at)) { bad } else { [bad, others()].concat() };
         out.sort_unstable();
         out.dedup();
         out
     };
     let mut loc = vec![Loc::Unused; regs];
+    let mut taken = Taken::new(c.positions);
     let mut done = vec![false; nodes.len()];
     let name = &w.f.name;
     for (n, node) in nodes.iter().enumerate() {
         if node.lo >= params { continue; }
         if node.lo + node.len > 256 { return Err(Failure::Exhausted(format!("{name}: parameters and the registers behind them need more than 256 registers"))); }
-        (node.lo..node.lo + node.len).for_each(|v| loc[v] = Loc::Reg(v as u8));
+        for v in node.lo..node.lo + node.len {
+            loc[v] = Loc::Reg(v as u8);
+            taken.take(v, v as u8, live, c);
+        }
+        for &k in &anchors_in[n] { anchored_at[(wins[k].at + 1) / 64] |= 1 << ((wins[k].at + 1) % 64); }
         done[n] = true;
     }
     let mut order: Vec<usize> = (0..nodes.len()).filter(|&n| !done[n]).collect();
-    order.sort_by_key(|&n| (anchored[n], nodes[n].start, nodes[n].lo));
+    order.sort_by_key(|&n| (!anchors_in[n].is_empty(), nodes[n].start, nodes[n].lo));
     // Raised, nothing but runs and pinned values needs a narrow register: they go first, and the
     // others take what is left before they move to wide ones.
-    if raise { order.sort_by_key(|&n| nodes[n].len == 1 && !pinned[nodes[n].lo]); }
+    if raise { order.sort_by_cached_key(|&n| nodes[n].len == 1 && !pinned(nodes[n].lo)); }
 
     let mut slots = 0usize;
+    let (mut masks, mut near) = (Vec::new(), Vec::new());
+    let mut stuck: Vec<usize> = Vec::new();
     for n in order {
         let node = &nodes[n];
-        let members: Vec<Reg> = (node.lo..node.lo + node.len).collect();
-        if members.iter().all(|&v| !referenced[v]) && node.len == 1 { continue; }
-        let masks: Vec<Mask> = members.iter().map(|&v| {
-            let mut m: Mask = [0; 4];
-            for u in g.neighbors(v) {
-                if let Loc::Reg(c) = loc[u] { m[c as usize / 64] |= 1 << (c % 64); }
-            }
-            m
-        }).collect();
+        let members = node.lo..node.lo + node.len;
+        if node.len == 1 && !referenced[node.lo] { continue; }
+        masks.clear();
+        masks.extend(members.clone().map(|v| taken.blocked(v, live, c, &loc, &mut near)));
         let top = limit.saturating_sub(node.len);
         let mut low = 0usize;
-        for &win in &anchors_in[n] {
-            let (win, j) = (&wins[win], wins[win].anchor - node.lo);
-            for &s in &win.survivors {
-                if let Loc::Reg(c) = loc[s] { low = low.max((c as usize + 1).saturating_sub(j)); }
-            }
+        for &k in &anchors_in[n] {
+            let j = wins[k].anchor - node.lo;
+            if let Some(place) = highest(&taken.surviving(wins[k].at, live, c, &loc)) { low = low.max((place + 1).saturating_sub(j)); }
         }
         let mut high = top;
-        for (j, &v) in members.iter().enumerate() {
-            for &win in &survives[v] {
-                if let Loc::Reg(a) = loc[wins[win].anchor] { high = high.min((a as usize).saturating_sub(1 + j)); }
+        for (j, v) in members.clone().enumerate() {
+            for at in survived(v, &anchored_at) {
+                if let Some(Loc::Reg(a)) = window(at).map(|win| loc[win.anchor]) { high = high.min((a as usize).saturating_sub(1 + j)); }
             }
         }
-        let fits = |base: usize| members.iter().enumerate().all(|(j, _)| !blocked(&masks[j], base + j));
+        let fits = |base: usize| masks.iter().enumerate().all(|(j, mask)| !blocked(mask, base + j));
         let preferred = (node.len == 1).then(|| {
-            g.hints[node.lo].iter().filter_map(|&h| match loc[h as usize] { Loc::Reg(c) => Some(c as usize), _ => None })
-                .find(|&c| (low..=high).contains(&c) && fits(c))
+            let places = c.pairs[node.lo].iter().filter_map(|&(_, other)| match loc[other as usize] { Loc::Reg(c) => Some((other, c as usize)), _ => None });
+            places.filter(|&(_, c)| (low..=high).contains(&c) && fits(c)).min().map(|(_, c)| c)
         }).flatten();
         let found = preferred.or_else(|| (low..=high.min(top)).find(|&base| fits(base)));
         match found {
-            Some(base) => members.iter().enumerate().for_each(|(j, &v)| loc[v] = Loc::Reg((base + j) as u8)),
-            None if node.len == 1 && spill && !pinned[node.lo] => {
+            Some(base) => {
+                for (j, v) in members.enumerate() {
+                    loc[v] = Loc::Reg((base + j) as u8);
+                    taken.take(v, (base + j) as u8, live, c);
+                }
+                for &k in &anchors_in[n] { anchored_at[(wins[k].at + 1) / 64] |= 1 << ((wins[k].at + 1) % 64); }
+            }
+            None if node.len == 1 && spill && !pinned(node.lo) => {
                 loc[node.lo] = Loc::Wide(256 + slots as u16);
                 slots += 1;
             }
             None => {
                 if (0..=top).any(|base| fits(base)) {
                     let mut bad: Vec<usize> = anchors_in[n].iter().map(|&k| wins[k].at).collect();
-                    bad.extend(members.iter().flat_map(|&v| survives[v].iter().map(|&k| wins[k].at)));
-                    let near = anchors_in[n].iter().flat_map(|&k| wins[k].survivors.iter().copied()).collect();
-                    return Err(Failure::Windows(to_move(bad, near)));
+                    bad.extend(members.flat_map(|v| survived(v, &open)));
+                    stuck.extend(to_move(bad, &|r| anchors_in[n].iter().any(|&k| live.survives(wins[k].at, r))));
+                    if w.f.code.len() >= LARGE { continue; }
                 }
+                if !stuck.is_empty() { break; }
                 return Err(Failure::Exhausted(format!(
                     "{name}: more than {limit} registers are alive at once{}", if spill { " across calls" } else { "" })));
             }
         }
     }
 
-    let (mut bad, mut near) = (vec![], vec![]);
-    for win in &wins {
-        let Loc::Reg(a) = loc[win.anchor] else { continue };
-        let inside = win.members.iter().any(|m| win.survivors.contains(m));
-        let above = win.survivors.iter().any(|&s| matches!(loc[s], Loc::Reg(c) if c >= a));
-        if inside || above {
-            bad.push(win.at);
-            near.extend(win.survivors.iter().copied().filter(|&s| matches!(loc[s], Loc::Reg(c) if c >= a)));
-        }
+    if !stuck.is_empty() {
+        stuck.sort_unstable();
+        stuck.dedup();
+        return Err(Failure::Windows(stuck));
     }
-    if !bad.is_empty() { return Err(Failure::Windows(to_move(bad, near))); }
+    let mut bad = vec![];
+    for (k, win) in wins.iter().enumerate() {
+        let Loc::Reg(a) = loc[win.anchor] else { continue };
+        let inside = win.members.iter().any(|&m| live.survives(win.at, m));
+        if inside || highest(&taken.surviving(win.at, live, c, &loc)).is_some_and(|place| place >= usize::from(a)) { bad.push(k); }
+    }
+    if !bad.is_empty() {
+        let above = |r: Reg| bad.iter().any(|&k: &usize| match (loc[wins[k].anchor], loc[r]) {
+            (Loc::Reg(a), Loc::Reg(c)) => c >= a && live.survives(wins[k].at, r),
+            _ => false,
+        });
+        return Err(Failure::Windows(to_move(bad.iter().map(|&k| wins[k].at).collect(), &above)));
+    }
 
     let used = loc.iter().filter_map(|l| match l { Loc::Reg(c) => Some(*c as usize + 1), _ => None }).max().unwrap_or(0);
-    Ok(Assignment { loc, used, wide: if slots == 0 { 0 } else { 256 + slots }, raise })
+    Ok(Assignment { loc, used, wide: if slots == 0 { 0 } else { 256 + slots }, raise, taken })
 }

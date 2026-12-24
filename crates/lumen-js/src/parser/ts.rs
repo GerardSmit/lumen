@@ -358,7 +358,7 @@ pub(super) struct Snap {
     single_stmt: bool,
     in_static_block: bool,
     pending_private: usize,
-    private_scope: Option<Rc<PrivateScope>>,
+    private_scope: Option<std::sync::Arc<PrivateScope>>,
     in_field_init: bool,
     lazy: bool,
 }
@@ -732,6 +732,7 @@ impl Parser {
                     start_div: !regex,
                     offset: c as u32,
                     skim_min_depth: None,
+                    skim_all: false,
                     record_hints: false,
                 },
             )

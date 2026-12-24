@@ -16,17 +16,17 @@ const ROUNDS: usize = 5;
 /// Branches looked at above a way.
 const ABOVE: usize = 8;
 
-/// The values that are constants, and how comparisons came out.
+/// The values that are constants (few), and how comparisons came out.
 #[derive(Clone, Default)]
 struct Known {
-    values: FastMap<Value, u64>,
+    values: Vec<(Value, u64)>,
     tests: Vec<(IntCC, [Value; 2], bool)>,
 }
 
 impl Known {
     fn get(&self, f: &Function, v: Value) -> Option<u64> {
         let v = f.resolve(v);
-        if let Some(c) = self.values.get(&v).copied().or_else(|| const_of(f, v)) {
+        if let Some(c) = self.given(v).or_else(|| const_of(f, v)) {
             return Some(c);
         }
         let ValueDef::Result(i, 0) = f.values[v.index()].def else { return None };
@@ -43,8 +43,27 @@ impl Known {
         })
     }
 
+    fn given(&self, v: Value) -> Option<u64> {
+        self.values.iter().find(|k| k.0 == v).map(|k| k.1)
+    }
+
+    /// `v` is `c`, unless something is known of it.
     fn add(&mut self, v: Value, c: u64) {
-        self.values.entry(v).or_insert(c);
+        if self.given(v).is_none() {
+            self.values.push((v, c));
+        }
+    }
+
+    fn set(&mut self, v: Value, c: u64) {
+        match self.values.iter_mut().find(|k| k.0 == v) {
+            Some(k) => k.1 = c,
+            None => self.values.push((v, c)),
+        }
+    }
+
+    fn clear(&mut self) {
+        self.values.clear();
+        self.tests.clear();
     }
 }
 
@@ -125,20 +144,18 @@ struct Way {
 }
 
 fn decided(f: &Function, cfg: &Cfg, budget: &mut usize) -> Vec<Way> {
-    let mut header = vec![false; f.blocks.len()];
-    for lp in cfg.natural_loops() {
-        header[lp.header.index()] = true;
-    }
+    let is_header = |b: Block| cfg.preds[b.index()].iter().any(|&p| cfg.dominates(b, p));
+    let mut known = Known::default();
     let mut ways = Vec::new();
     for &b in &cfg.rpo {
         let block = &f.blocks[b.index()];
         let preds = &cfg.preds[b.index()];
-        if block.cold || block.insts.len() > MAX_BLOCK || preds.len() < 2 || header[b.index()] || b == f.entry() {
+        if block.cold || block.insts.len() > MAX_BLOCK || preds.len() < 2 || b == f.entry() || is_header(b) {
             continue;
         }
         let Some((&t, body)) = block.insts.split_last() else { continue };
         let InstData::Brif { cond, then, else_ } = f.inst(t) else { continue };
-        if header[then.block.index()] || header[else_.block.index()] || !body.iter().all(|&i| f.inst(i).is_pure() && f.results(i).len() == 1) {
+        if !body.iter().all(|&i| f.inst(i).is_pure() && f.results(i).len() == 1) || is_header(then.block) || is_header(else_.block) {
             continue;
         }
         let mut edges: [Vec<(Inst, usize, Known)>; 2] = [Vec::new(), Vec::new()];
@@ -150,10 +167,11 @@ fn decided(f: &Function, cfg: &Cfg, budget: &mut usize) -> Vec<Way> {
                 if !matches!(f.inst(pt), InstData::Jump { .. } | InstData::Brif { .. }) {
                     continue;
                 }
-                let mut known = taken(f, cfg, p, b);
+                known.clear();
+                taken(f, cfg, p, b, &mut known);
                 evaluate(f, &block.params, &call.args, body, &mut known);
                 if let Some(c) = known.get(f, *cond) {
-                    edges[usize::from(c == 0)].push((pt, slot, known));
+                    edges[usize::from(c == 0)].push((pt, slot, known.clone()));
                 }
             }
         }
@@ -169,9 +187,8 @@ fn decided(f: &Function, cfg: &Cfg, budget: &mut usize) -> Vec<Way> {
     ways
 }
 
-/// What the branches taken on the only way to `p`, and from there to `b`, tell.
-fn taken(f: &Function, cfg: &Cfg, p: Block, b: Block) -> Known {
-    let mut known = Known::default();
+/// Add what the branches taken on the only way to `p`, and from there to `b`, tell.
+fn taken(f: &Function, cfg: &Cfg, p: Block, b: Block, known: &mut Known) {
     let (mut from, mut to) = (p, b);
     for _ in 0..ABOVE {
         if from == b {
@@ -179,13 +196,12 @@ fn taken(f: &Function, cfg: &Cfg, p: Block, b: Block) -> Known {
         }
         if let Some(InstData::Brif { cond, then, else_ }) = f.terminator(from).map(|t| f.inst(t)) {
             if then.block != else_.block {
-                holds(f, *cond, then.block == to, &mut known, 4);
+                holds(f, *cond, then.block == to, known, 4);
             }
         }
         let [above] = cfg.preds[from.index()][..] else { break };
         (from, to) = (above, from);
     }
-    known
 }
 
 /// Add what `cond` being nonzero or zero tells.
@@ -218,12 +234,15 @@ fn holds(f: &Function, cond: Value, truth: bool, known: &mut Known, depth: usize
 /// Add the values of `body` that are constants when the parameters are `args`, and those
 /// parameters.
 fn evaluate(f: &Function, params: &[Value], args: &[Value], body: &[Inst], known: &mut Known) {
-    let passed: Vec<(Value, u64)> = params
-        .iter()
-        .zip(args)
-        .filter_map(|(&p, &a)| Some((p, known.get(f, a)?)))
-        .collect();
-    known.values.extend(passed);
+    let before = known.values.len();
+    for (&p, &a) in params.iter().zip(args) {
+        // (What is passed is what it was before the block: that of a parameter is not yet given.)
+        let a = f.resolve(a);
+        let given = known.values[..before].iter().find(|k| k.0 == a).map(|k| k.1);
+        if let Some(c) = given.or_else(|| if params.contains(&a) { None } else { known.get(f, a) }) {
+            known.values.push((p, c));
+        }
+    }
     if known.values.is_empty() && known.tests.is_empty() {
         return;
     }
@@ -247,7 +266,7 @@ fn evaluate(f: &Function, params: &[Value], args: &[Value], body: &[Inst], known
             }
         };
         if let Some(c) = result {
-            known.values.insert(f.results(i)[0], c);
+            known.set(f.results(i)[0], c);
         }
     }
 }
@@ -256,6 +275,8 @@ fn redirect(f: &mut Function, ways: Vec<Way>) -> Cfg {
     let n_old = f.values.len();
     let mut twins: FastMap<Value, Value> = FastMap::default();
     let mut region = Vec::with_capacity(ways.len());
+    // By block, its copy.
+    let mut copies: Vec<Option<Block>> = vec![None; f.blocks.len()];
     for Way { block: b, slot, edges } in ways {
         // Only what this block defines: other blocks are copied for ways of their own.
         let mut own: FastMap<Value, Value> = FastMap::default();
@@ -269,18 +290,18 @@ fn redirect(f: &mut Function, ways: Vec<Way>) -> Cfg {
         // What every one of these ways agrees on is a constant in the copy.
         let insts = f.blocks[b.index()].insts.clone();
         let (&t, body) = insts.split_last().expect("a block ends in a branch");
-        let mut agreed: Option<FastMap<Value, u64>> = None;
+        let mut agreed: Option<Vec<(Value, u64)>> = None;
         for (_, _, one) in &edges {
             match &mut agreed {
                 None => agreed = Some(one.values.clone()),
-                Some(all) => all.retain(|v, c| one.values.get(v) == Some(c)),
+                Some(all) => all.retain(|&(v, c)| one.given(v) == Some(c)),
             }
         }
         let agreed = agreed.unwrap_or_default();
         for &i in body {
             let out = f.results(i)[0];
-            let mut data = match agreed.get(&out) {
-                Some(&c) => const_data(f.value_type(out), c),
+            let mut data = match agreed.iter().find(|k| k.0 == out) {
+                Some(&(_, c)) => const_data(f.value_type(out), c),
                 None => f.inst(i).clone(),
             };
             data.map_args(|a| own.get(&a).copied().unwrap_or(a));
@@ -297,10 +318,15 @@ fn redirect(f: &mut Function, ways: Vec<Way>) -> Cfg {
         for (pt, at, _) in edges {
             f.insts[pt.index()].successor_mut(at).block = copy;
         }
-        let at = f.layout.iter().position(|&x| x == b).unwrap_or(f.layout.len());
-        f.layout.insert(at, copy);
+        copies[b.index()] = Some(copy);
         region.push(b);
         twins.extend(own);
+    }
+    let before = std::mem::take(&mut f.layout);
+    f.layout.reserve(before.len() + region.len());
+    for b in before {
+        f.layout.extend(copies[b.index()]);
+        f.layout.push(b);
     }
     let cfg = Cfg::new(f);
     repair(f, &cfg, &region, &twins, n_old);

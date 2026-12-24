@@ -1172,6 +1172,9 @@ pub struct BlockData {
     pub insts: Vec<Inst>,
     /// Rarely executed (a slow path or exit): values only such blocks read are computed there.
     pub cold: bool,
+    /// Of sixteen runs of the branch that alone goes to it, how many do (a profile's estimate); 0
+    /// when that is not known.
+    pub share: u8,
     /// Heads a loop that runs few iterations each time it is entered (a profile's estimate):
     /// a versioned copy's dispatcher would cost more than the copy saves.
     pub few_trips: bool,
@@ -1212,7 +1215,7 @@ impl Eq for SpareBlocks {}
 /// when they are new, and blocks another thread than the one that made them gives back.
 static SPARE: std::sync::Mutex<Vec<Function>> = std::sync::Mutex::new(Vec::new());
 /// How many functions are kept, and up to how many instructions.
-const MAX_SPARE: usize = 8;
+const MAX_SPARE: usize = 4;
 const MAX_SPARE_INSTS: usize = 1 << 16;
 
 /// What is known of one instruction besides its data.
@@ -1284,7 +1287,7 @@ impl Function {
     fn clear(&mut self) {
         let mut blocks = std::mem::take(&mut self.blocks);
         for b in &mut blocks {
-            (b.cold, b.few_trips, b.trips, b.leaves) = (false, false, 0, None);
+            (b.cold, b.share, b.few_trips, b.trips, b.leaves) = (false, 0, false, 0, None);
             b.params.clear();
             b.insts.clear();
         }
@@ -1368,7 +1371,7 @@ impl Function {
         for (n, &b) in layout.iter().enumerate() {
             let old = &mut self.blocks[b.index()];
             let new = &mut to.blocks[n];
-            (new.cold, new.few_trips, new.trips) = (old.cold, old.few_trips, old.trips);
+            (new.cold, new.share, new.few_trips, new.trips) = (old.cold, old.share, old.few_trips, old.trips);
             new.leaves = old.leaves.map(|l| block_of[l.index()]).filter(|&l| l != NONE).map(Block);
             std::mem::swap(&mut new.params, &mut old.params);
             std::mem::swap(&mut new.insts, &mut old.insts);
@@ -1765,6 +1768,28 @@ impl Function {
         self.pending_aliases
     }
 
+    /// Write the operands of `inst` through their alias chains.
+    #[inline]
+    pub(crate) fn resolve_args(&mut self, inst: Inst) {
+        let values = &self.values;
+        self.insts[inst.index()].map_args(|mut v| {
+            while let ValueDef::Alias(to) = values[v.index()].def {
+                v = to;
+            }
+            v
+        });
+    }
+
+    /// Say that no instruction in a block names an alias any more.
+    pub(crate) fn aliases_resolved(&mut self) {
+        debug_assert!(self.layout.iter().flat_map(|b| &self.blocks[b.index()].insts).all(|i| {
+            let mut all = true;
+            self.insts[i.index()].for_each_arg(|a| all &= self.resolve(a) == a);
+            all
+        }));
+        self.pending_aliases = false;
+    }
+
     /// Rewrite every operand through its alias chain.
     pub fn resolve_aliases(&mut self) {
         if !self.pending_aliases {
@@ -1846,7 +1871,11 @@ impl fmt::Display for Function {
                 }
                 write!(f, "{p}: {:?}", self.value_type(p))?;
             }
-            writeln!(f, "):{}", if data.cold { " cold" } else { "" })?;
+            write!(f, "):{}", if data.cold { " cold" } else { "" })?;
+            match data.share {
+                0 => writeln!(f)?,
+                share => writeln!(f, " {share}/16")?,
+            }
             for &inst in &data.insts {
                 let results = self.results(inst);
                 write!(f, "    ")?;

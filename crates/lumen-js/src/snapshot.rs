@@ -213,7 +213,7 @@ struct Reader<'a> {
     /// The source every decoded range points into.
     src: crate::srctext::Src,
     /// Private-name scopes decoded so far, in definition order (see `Writer::scopes`).
-    scopes: Vec<Rc<PrivateScope>>,
+    scopes: Vec<std::sync::Arc<PrivateScope>>,
     /// When collecting: every decoded function by function index (a slot is reserved when the
     /// function is entered, filled once it is built — the writer's preorder numbering).
     funcs: Option<Vec<Option<Rc<Function>>>>,
@@ -628,7 +628,7 @@ fn encode_body(body: &[Stmt], lazy: &LazyBody, src: &crate::srctext::Src, expr_b
     // The body's own private scope is the decoder's scope 0, so its nested functions keep
     // sharing it with the function they are written in.
     if let Some(scope) = &lazy.private_scope {
-        w.scopes.insert(Rc::as_ptr(scope), 0);
+        w.scopes.insert(std::sync::Arc::as_ptr(scope), 0);
     }
     enc_body_header(&mut w, lazy, expr_body);
     enc_stmts(&mut w, body);
@@ -1947,7 +1947,7 @@ fn dec_expr(r: &mut Reader) -> R<Expr> {
         },
         33 => Expr::ImportMeta,
         34 => Expr::NewTarget,
-        35 => Expr::Data(r.str()?.into()),
+        35 => Expr::Data(std::sync::Arc::new(lumen_common::json::Spelled::new(r.str()?))),
         t => return Err(format!("snapshot: bad Expr tag {t}")),
     })
 }
@@ -2249,12 +2249,12 @@ fn dec_fnsource(r: &mut Reader) -> R<FnSource> {
 /// A class's private-name scope, by identity: defined inline (parent first, then its names) the
 /// first time a lazy body refers to it, referenced by definition index afterwards, so every
 /// method of a class shares one `Rc` after decode just as after a parse.
-fn enc_scope(w: &mut Writer, s: &Option<Rc<PrivateScope>>) {
+fn enc_scope(w: &mut Writer, s: &Option<std::sync::Arc<PrivateScope>>) {
     let Some(s) = s else {
         w.u8(0);
         return;
     };
-    let key = Rc::as_ptr(s);
+    let key = std::sync::Arc::as_ptr(s);
     if let Some(&id) = w.scopes.get(&key) {
         w.u8(1);
         w.uv(id as u64);
@@ -2270,7 +2270,7 @@ fn enc_scope(w: &mut Writer, s: &Option<Rc<PrivateScope>>) {
     let id = w.scopes.len() as u32;
     w.scopes.insert(key, id);
 }
-fn dec_scope(r: &mut Reader) -> R<Option<Rc<PrivateScope>>> {
+fn dec_scope(r: &mut Reader) -> R<Option<std::sync::Arc<PrivateScope>>> {
     r.deeper()?;
     Ok(match r.u8()? {
         0 => None,
@@ -2290,8 +2290,8 @@ fn dec_scope(r: &mut Reader) -> R<Option<Rc<PrivateScope>>> {
             for _ in 0..n {
                 names.push(r.str()?);
             }
-            let scope = Rc::new(PrivateScope {
-                names: OnceCell::from(names),
+            let scope = std::sync::Arc::new(PrivateScope {
+                names: std::sync::OnceLock::from(names),
                 parent,
             });
             r.scopes.push(scope.clone());

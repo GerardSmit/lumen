@@ -20,9 +20,9 @@ fn work(f: Function) -> Work {
 fn color(w: &mut Work, limit: usize, spill: bool) -> Result<(Live, Assignment), String> {
     loop {
         fold::cover(w);
-        let live = live::analyze(w).unwrap();
-        let graph = assign::graph(w, &live);
-        match assign::allocate(w, &live, &graph, limit, spill, false) {
+        let live = live::analyze(w, false).unwrap();
+        let conflicts = assign::conflicts(w, &live);
+        match assign::allocate(w, &live, &conflicts, limit, spill, false) {
             Ok(a) => return Ok((live, a)),
             Err(Failure::Windows(bad)) => fold::rebuild_calls(w, &bad)?,
             Err(Failure::Exhausted(why)) => return Err(why),
@@ -105,7 +105,7 @@ fn what_lives_across_a_call_sits_below_its_window() {
     for (at, inst) in w.f.code.iter().enumerate() {
         let Op::Call { callee, .. } = &inst.op else { continue };
         calls += 1;
-        for v in live.out[at].iter().filter(|v| !live.defs[at].contains(v)) {
+        for v in (0..w.f.regs).filter(|&v| live.survives(at, v)) {
             assert!(reg(a.loc[v]) < reg(a.loc[*callee]), "register {v} is alive across the call");
         }
     }
@@ -122,7 +122,7 @@ fn an_argument_that_is_needed_later_is_copied_into_a_window() {
     let (live, a) = color(&mut w, 255, false).unwrap();
     for (at, inst) in w.f.code.iter().enumerate() {
         let Op::Call { callee, args, .. } = &inst.op else { continue };
-        for v in live.out[at].iter().filter(|v| !live.defs[at].contains(v)) {
+        for v in (0..w.f.regs).filter(|&v| live.survives(at, v)) {
             assert!(!args.regs.contains(&v) && v != *callee);
             assert!(reg(a.loc[v]) < reg(a.loc[*callee]));
         }
@@ -160,7 +160,7 @@ fn a_handler_keeps_what_it_reads_alive_in_the_guarded_part() {
     b.ret([e]);
     let mut w = work(b.finish().unwrap());
     let (live, a) = color(&mut w, 255, false).unwrap();
-    assert!(live.into[1].has(0));
+    assert!(live.read_after(1, 0));
     assert_ne!(a.loc[t], a.loc[0]);
 }
 

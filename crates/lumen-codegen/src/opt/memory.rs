@@ -1,5 +1,5 @@
 //! Address reasoning shared by load forwarding and loop versioning.
-use super::{const_data, const_of, through_memory, Known};
+use super::{const_data, const_of, through_memory, Ends, Known};
 use crate::ir::*;
 
 /// Peel a bounded chain of constant pointer adjustments. An I32 address
@@ -104,6 +104,11 @@ pub(super) fn narrowed(f: &mut Function, load: Inst, kind: MemKind, held: MemKin
     matches!(*f.inst(from), InstData::Load { kind: k, .. } if k == kind).then_some(arg)
 }
 
+/// Whether [`narrowed`] makes anything of a load of `kind`.
+pub(super) fn may_narrow(kind: MemKind) -> bool {
+    !matches!(kind, MemKind::F32 | MemKind::V128)
+}
+
 /// The kinds of access [`narrowed`] sees through.
 pub(super) const WIDE: [MemKind; 3] = [MemKind::I64, MemKind::I32, MemKind::F64];
 
@@ -112,14 +117,15 @@ pub(super) const WIDE: [MemKind; 3] = [MemKind::I64, MemKind::I32, MemKind::F64]
 /// on demand, so a join alone never adds register pressure.
 pub(super) fn join_value(
     f: &mut Function,
-    ends: &[Vec<Known>],
+    ends: &Ends,
     preds: &[Block],
     block: Block,
     load: &Known,
 ) -> Option<Value> {
     let mut args = [load.value; 4];
     for (&p, arg) in preds.iter().zip(&mut args) {
-        let fact = ends[p.index()]
+        let fact = ends
+            .of(p)
             .iter()
             .find(|e| e.addr == load.addr && e.offset == load.offset && e.kind == load.kind)?;
         *arg = f.resolve(fact.value);

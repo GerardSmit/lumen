@@ -13,6 +13,9 @@ use core::fmt;
 
 pub use crate::smuggle::Spelling;
 
+mod tape;
+pub use tape::{Item, Spelled, Tape};
+
 // ---- quoting ----------------------------------------------------------------------------------
 
 /// Which characters a quoted string escapes, and how.

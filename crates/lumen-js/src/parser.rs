@@ -9,6 +9,7 @@ use crate::srctext::Src;
 use crate::token::{Keyword, Name, Punct, RegexTok, SubToks, Tok, TokVec, Token, TplPart, KEYWORDS};
 use std::rc::Rc;
 
+mod apart;
 mod early_errors;
 mod jsx;
 mod preparse;
@@ -106,6 +107,17 @@ pub fn lazy_bodies() -> bool {
 
 thread_local! {
     static EAGER_OVERRIDE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static KEPT_BODIES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Run `f`, which parses a program that will be compiled as a whole when `whole`: its function bodies
+/// are all needed soon, so they are parsed with it and not skipped. Each can still be released and
+/// parsed again.
+pub(crate) fn keeping_bodies<R>(whole: bool, f: impl FnOnce() -> R) -> R {
+    let before = KEPT_BODIES.replace(whole);
+    let r = f();
+    KEPT_BODIES.set(before);
+    r
 }
 
 /// Run `f` with every function body parsed eagerly on this thread — for a test that asserts a
@@ -183,12 +195,13 @@ fn lex_source(
     jsx: bool,
     lazy: bool,
     eager_outermost: bool,
+    apart: bool,
 ) -> Result<Lexed, ParseError> {
     for piece in pieces {
         crate::bytecode::reflect::note_source(piece);
     }
     let len: usize = pieces.iter().map(|p| p.len()).sum();
-    let skim = lazy && !ts && !jsx && len >= SKIM_MIN_BYTES;
+    let skim = apart || lazy && !KEPT_BODIES.get() && !ts && !jsx && len >= SKIM_MIN_BYTES;
     let opts = LexOpts {
         ts,
         jsx,
@@ -196,6 +209,7 @@ fn lex_source(
         start_div: false,
         offset: 0,
         skim_min_depth: skim.then_some(u32::from(eager_outermost)),
+        skim_all: apart,
         record_hints: skim,
     };
     let lexed = tokenize_pieces(pieces, html, 1, opts).map_err(|e| ParseError {
@@ -303,6 +317,36 @@ fn parse_script_shared(
     cjs: bool,
     jsx_options: Option<&JsxOptions>,
 ) -> Result<(Vec<Stmt>, Option<String>, bool), ParseError> {
+    let parse = |shared, apart| {
+        parse_script_on(
+            src, shared, strict, allow_new_target, allow_super, private_names, lazy, eager_outermost, ts, cjs, jsx_options, apart,
+        )
+    };
+    if shared.is_none() && lazy && !eager_outermost && !ts && jsx_options.is_none() && apart::worth(src) {
+        if let Ok(parsed) = parse(None, true) {
+            return Ok(parsed);
+        }
+    }
+    parse(shared, false)
+}
+
+/// `apart`: other threads parse the function bodies. An error then says only that a parse on this
+/// thread alone is needed, which finds the right one.
+#[allow(clippy::too_many_arguments)]
+fn parse_script_on(
+    src: &str,
+    shared: Option<Src>,
+    strict: bool,
+    allow_new_target: bool,
+    allow_super: bool,
+    private_names: &[String],
+    lazy: bool,
+    eager_outermost: bool,
+    ts: bool,
+    cjs: bool,
+    jsx_options: Option<&JsxOptions>,
+    apart: bool,
+) -> Result<(Vec<Stmt>, Option<String>, bool), ParseError> {
     let _mem = crate::memstats::enter(crate::memstats::Cat::Parse);
     let _phase = crate::cpuprof::phase(crate::cpuprof::Phase::Parse);
     let whole;
@@ -319,10 +363,13 @@ fn parse_script_shared(
         ts: ts_state,
         docs,
         skim_hints,
-    } = lex_source(pieces, true, ts, jsx_options.is_some(), lazy, eager_outermost)?;
+    } = lex_source(pieces, true, ts, jsx_options.is_some(), lazy, eager_outermost, apart)?;
+    if apart && !docs.is_empty() {
+        return Err(ParseError::unavailable("a source with documented types"));
+    }
     let private_scope = (!private_names.is_empty()).then(|| {
-        Rc::new(PrivateScope {
-            names: std::cell::OnceCell::from(private_names.to_vec()),
+        std::sync::Arc::new(PrivateScope {
+            names: private_names.to_vec().into(),
             parent: None,
         })
     });
@@ -332,8 +379,13 @@ fn parse_script_shared(
         bracket_tables: Default::default(),
         lex_scratch: LexScratch::with_hints(skim_hints),
         pos: 0,
-        src: shared.map_or_else(|| SrcMap::whole(src), SrcMap::whole_src),
+        src: match shared {
+            Some(shared) => SrcMap::whole_src(shared),
+            None if apart => SrcMap::whole_src(Src::Shared(src.into())),
+            None => SrcMap::whole(src),
+        },
         lazy,
+        keeps: KEPT_BODIES.get(),
         eager_outermost,
         private_scope,
         in_field_init: false,
@@ -372,10 +424,13 @@ fn parse_script_shared(
         checking: false,
         pending_private: Vec::new(),
         ts: ts_state,
+        apart: apart.then(apart::Apart::new),
+        made: None,
     };
     let strict_prologue = p.has_use_strict_prologue();
     p.strict = p.strict || strict_prologue;
     let body = p.parse_stmts_until_eof();
+    p.finish_apart()?;
     let (body, text) = match body {
         Ok(mut b) => {
             if let Some(jsx) = &p.jsx {
@@ -563,6 +618,25 @@ fn parse_module_impl(
     jsx_options: Option<&JsxOptions>,
     print_jsx: bool,
 ) -> Result<(Vec<Stmt>, Option<String>), ParseError> {
+    let parse = |apart| parse_module_on(src, ts, allow_return, lazy, jsx_options, print_jsx, apart);
+    if lazy && !ts && jsx_options.is_none() && apart::worth(src) {
+        if let Ok(parsed) = parse(true) {
+            return Ok(parsed);
+        }
+    }
+    parse(false)
+}
+
+/// `apart`: see [`parse_script_on`].
+fn parse_module_on(
+    src: &str,
+    ts: bool,
+    allow_return: bool,
+    lazy: bool,
+    jsx_options: Option<&JsxOptions>,
+    print_jsx: bool,
+    apart: bool,
+) -> Result<(Vec<Stmt>, Option<String>), ParseError> {
     let _mem = crate::memstats::enter(crate::memstats::Cat::Parse);
     let _phase = crate::cpuprof::phase(crate::cpuprof::Phase::Parse);
     let Lexed {
@@ -570,15 +644,19 @@ fn parse_module_impl(
         ts: ts_state,
         docs,
         skim_hints,
-    } = lex_source(&[src], false, ts, jsx_options.is_some(), lazy, false)?;
+    } = lex_source(&[src], false, ts, jsx_options.is_some(), lazy, false, apart)?;
+    if apart && !docs.is_empty() {
+        return Err(ParseError::unavailable("a source with documented types"));
+    }
     let mut p = Parser {
         jsx: jsx_options.map(|options| Rc::new(jsx::JsxState::new(src, options))),
         toks: Rc::new(tokens),
         bracket_tables: Default::default(),
         lex_scratch: LexScratch::with_hints(skim_hints),
         pos: 0,
-        src: SrcMap::whole(src),
+        src: if apart { SrcMap::whole_src(Src::Shared(src.into())) } else { SrcMap::whole(src) },
         lazy,
+        keeps: KEPT_BODIES.get(),
         eager_outermost: false,
         private_scope: None,
         in_field_init: false,
@@ -617,8 +695,11 @@ fn parse_module_impl(
         checking: false,
         pending_private: Vec::new(),
         ts: ts_state,
+        apart: apart.then(apart::Apart::new),
+        made: None,
     };
     let body = p.parse_stmts_until_eof();
+    p.finish_apart()?;
     let (body, mut text) = match body {
         Ok(mut b) => {
             if let Some(jsx) = &p.jsx {
@@ -845,16 +926,46 @@ fn parse_lazy_body_text(lazy: &LazyBody, func: &Function) -> Result<Vec<Stmt>, P
             line: e.line,
             at_eof: false,
         })?;
-    let tokens = lexed.tokens;
+    let mut p = Parser::of_body(lazy, lexed.tokens, scratch.with_new_hints(lexed.skim_hints));
+    let body = p.whole_body(func.expr_body)?;
+    if let Some(dup) = params_body_lexical_clash(&func.params, &body) {
+        return p.err_semantic(format!("Identifier '{dup}' has already been declared"));
+    }
+    let mut st = lazy
+        .private_scope
+        .as_ref()
+        .map(PrivateScope::visible_names)
+        .unwrap_or_default();
+    pn_stmts(&body, &mut st).map_err(|message| ParseError {
+        at_eof: false,
+        message,
+        line: lazy.line,
+    })?;
+    // A bundle's wrapper function body is the whole bundle, parsed here on first call.
+    let toks = std::mem::replace(&mut p.toks, Rc::new(TokVec::default()));
+    let mut scratch = std::mem::take(&mut p.lex_scratch);
+    drop(p);
+    if let Ok(toks) = Rc::try_unwrap(toks) {
+        scratch.recycle(toks);
+    }
+    crate::lexer::give_lazy_scratch(scratch);
+    release_parse_scratch(e - s);
+    Ok(body)
+}
+
+impl Parser {
+    /// A parser of `tokens`, the body `lazy` in the context it was written in.
+    fn of_body(lazy: &LazyBody, tokens: TokVec, lex_scratch: LexScratch) -> Parser {
     let ctx = lazy.ctx;
-    let mut p = Parser {
+    Parser {
         jsx: None,
         toks: Rc::new(tokens),
         bracket_tables: Default::default(),
-        lex_scratch: scratch.with_new_hints(lexed.skim_hints),
+        lex_scratch,
         pos: 0,
         src: SrcMap::new(lazy.src.clone(), lazy.start, lazy.end),
         lazy: true,
+        keeps: false,
         eager_outermost: false,
         private_scope: lazy.private_scope.clone(),
         in_field_init: ctx.in_field_init,
@@ -893,42 +1004,24 @@ fn parse_lazy_body_text(lazy: &LazyBody, func: &Function) -> Result<Vec<Stmt>, P
         checking: false,
         pending_private: Vec::new(),
         ts: None,
-    };
-    let body = if func.expr_body {
-        vec![Stmt::Return(Some(p.parse_assign()?))]
-    } else {
-        p.expect_punct("{")?;
-        p.parse_block_body()?
-    };
-    if !p.at_eof() {
-        return p.err("unexpected token after function body");
+        apart: None,
+        made: None,
     }
-    if let Some(e) = p.proto_dups.pop() {
-        return Err(e);
     }
-    if let Some(dup) = params_body_lexical_clash(&func.params, &body) {
-        return p.err_semantic(format!("Identifier '{dup}' has already been declared"));
+
+    /// The one body that the tokens are.
+    fn whole_body(&mut self, expression: bool) -> Result<Vec<Stmt>, ParseError> {
+        let body = if expression {
+            vec![Stmt::Return(Some(self.parse_assign()?))]
+        } else {
+            self.expect_punct("{")?;
+            self.parse_block_body()?
+        };
+        if !self.at_eof() {
+            return self.err("unexpected token after function body");
+        }
+        self.proto_dups.pop().map_or(Ok(body), Err)
     }
-    let mut st = lazy
-        .private_scope
-        .as_ref()
-        .map(PrivateScope::visible_names)
-        .unwrap_or_default();
-    pn_stmts(&body, &mut st).map_err(|message| ParseError {
-        at_eof: false,
-        message,
-        line: lazy.line,
-    })?;
-    // A bundle's wrapper function body is the whole bundle, parsed here on first call.
-    let toks = std::mem::replace(&mut p.toks, Rc::new(TokVec::default()));
-    let mut scratch = std::mem::take(&mut p.lex_scratch);
-    drop(p);
-    if let Ok(toks) = Rc::try_unwrap(toks) {
-        scratch.recycle(toks);
-    }
-    crate::lexer::give_lazy_scratch(scratch);
-    release_parse_scratch(e - s);
-    Ok(body)
 }
 
 /// Recursion-depth ceiling for the parser. Beyond this we bail with a SyntaxError rather than
@@ -998,10 +1091,12 @@ struct Parser {
     src: SrcMap,
     /// Skip function bodies (see [`Parser::parse_function_body`]).
     lazy: bool,
+    /// Parse them at once even so (see [`keeping_bodies`]).
+    keeps: bool,
     /// Parse a top-level function's body eagerly even so (see [`parse_dynamic_function`]).
     eager_outermost: bool,
     /// The innermost class being parsed, handed to skipped bodies for their private-name check.
-    private_scope: Option<Rc<PrivateScope>>,
+    private_scope: Option<std::sync::Arc<PrivateScope>>,
     /// Inside a class field initializer (where `arguments` is an early error; survives arrows).
     in_field_init: bool,
     strict: bool,
@@ -1086,11 +1181,15 @@ struct Parser {
     pending_private: Vec<PendingPrivate>,
     /// TypeScript mode (see [`ts`]); `None` for JavaScript, which it costs nothing.
     ts: Option<Box<ts::TsState>>,
+    /// Takes the function bodies for other threads to parse.
+    apart: Option<Box<apart::Apart>>,
+    /// The functions made on a thread that parses for another one, which registers them.
+    made: Option<Vec<Rc<Function>>>,
 }
 
 /// See [`Parser::pending_private`].
 struct PendingPrivate {
-    scope: Option<Rc<PrivateScope>>,
+    scope: Option<std::sync::Arc<PrivateScope>>,
     names: Vec<String>,
     line: u32,
 }
@@ -1107,8 +1206,15 @@ impl Parser {
         // in a large module graph.
         f.params.shrink_to_fit();
         let f = Rc::new(f);
-        if !self.checking && f.lazy.borrow().is_some() {
-            crate::value::register_lazy_function(&f);
+        if self.checking || f.lazy.borrow().is_none() {
+            return f;
+        }
+        match &mut self.made {
+            Some(made) => made.push(f.clone()),
+            None => crate::value::register_lazy_function(&f),
+        }
+        if let Some(apart) = self.apart.as_mut().filter(|_| f.body.borrow().is_none()) {
+            apart.wants_body(&f);
         }
         f
     }
@@ -1121,6 +1227,8 @@ enum Body {
     Eager(Vec<Stmt>),
     Reloadable(LazyBody, Vec<Stmt>),
     Lazy(LazyBody, Option<Vec<String>>),
+    /// Another thread parses it ([`apart::Apart`]).
+    Elsewhere(LazyBody),
 }
 
 impl Body {
@@ -1133,7 +1241,7 @@ impl Body {
                 let pnames = param_names(params);
                 lexical.iter().find(|l| pnames.contains(l)).cloned()
             }
-            Body::Lazy(_, None) => None,
+            Body::Lazy(_, None) | Body::Elsewhere(_) => None,
         }
     }
     fn cells(
@@ -1151,7 +1259,7 @@ impl Body {
                 std::cell::RefCell::new(Some(Rc::new(b))),
                 std::cell::RefCell::new(Some(Box::new(l))),
             ),
-            Body::Lazy(l, _) => (
+            Body::Lazy(l, _) | Body::Elsewhere(l) => (
                 std::cell::RefCell::new(None),
                 std::cell::RefCell::new(Some(Box::new(l))),
             ),
@@ -3962,6 +4070,7 @@ impl Parser {
             pos: 0,
             src: SrcMap::new(self.src.src.clone(), self.src.base, self.src.base + end),
             lazy: self.lazy,
+            keeps: self.keeps,
             eager_outermost: false,
             private_scope: self.private_scope.clone(),
             in_field_init: self.in_field_init,
@@ -4000,9 +4109,12 @@ impl Parser {
             checking: self.checking,
             pending_private: Vec::new(),
             ts: self.ts.take(),
+            apart: None,
+            made: self.made.take(),
         };
         let e = sub.parse_expr();
         self.ts = sub.ts.take();
+        self.made = sub.made.take();
         let e = e?;
         if !matches!(sub.cur(), Tok::Eof) {
             return sub.err(format!("unexpected token {:?}", sub.cur()));
@@ -4069,7 +4181,11 @@ impl Parser {
         let offset = self.src.byte_range(start, start).map_or(0, |(b, _)| b);
         Ok(Expr::TaggedTemplate {
             tag: Box::new(tag),
-            site: template_site(&self.src.src, offset, &quasis),
+            site: match self.made {
+                // The sites have one registry, that of the interpreter's thread.
+                Some(_) => return self.err("a template of another thread"),
+                None => template_site(&self.src.src, offset, &quasis),
+            },
             quasis: quasis.into_boxed_slice(),
             subs,
         })
@@ -4579,8 +4695,8 @@ impl Parser {
         };
         self.expect_punct("{")?;
         let sderived = std::mem::replace(&mut self.in_derived_class, superclass.is_some());
-        let scope = Rc::new(PrivateScope {
-            names: std::cell::OnceCell::new(),
+        let scope = std::sync::Arc::new(PrivateScope {
+            names: std::sync::OnceLock::new(),
             parent: self.private_scope.take(),
         });
         self.private_scope = Some(scope.clone());
@@ -5065,6 +5181,10 @@ impl Parser {
         let open = self.pos;
         let stub = &self.toks[open + 1];
         let (start, end, line) = (stub.start, stub.end, stub.line());
+        if let Some(left) = self.leave_body((start, end, line), is_arrow) {
+            self.pos = open + 3;
+            return Ok(left);
+        }
         let after = |i: usize| self.toks.get(i).map(|t| &t.kind);
         let tail = (
             matches!(after(open + 3), Some(Tok::Punct(Punct::LParen))),
@@ -5077,7 +5197,8 @@ impl Parser {
             .expect("skimmed range lies inside the lexed source");
         let opts = LexOpts {
             offset: start,
-            skim_min_depth: ((e - s) as usize >= SKIM_MIN_BYTES).then_some(0),
+            skim_min_depth: (self.apart.is_some() || (e - s) as usize >= SKIM_MIN_BYTES).then_some(0),
+            skim_all: self.apart.is_some(),
             ..LexOpts::default()
         };
         let pieces = self
@@ -5132,7 +5253,7 @@ impl Parser {
         let private_scope = self.private_scope.clone();
         let mut skipped = None;
         let mut skipped_close = 0;
-        if self.lazy && !(self.eager_outermost && self.fn_depth == 0) {
+        if self.lazy && !self.keeps && !(self.eager_outermost && self.fn_depth == 0) {
             if let Some(close) = self.matching_brace(open) {
                 let next = |i: usize| self.toks.get(i).map(|t| &t.kind);
                 let called_after = match tail {

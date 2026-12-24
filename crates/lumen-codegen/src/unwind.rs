@@ -4,6 +4,8 @@
 pub struct Cfi {
     pub bytes: Vec<u8>,
     pc: usize,
+    /// Where in `bytes` each advance has its distance, and the place in the code it goes to.
+    advances: Vec<(usize, usize)>,
     windows: Vec<Vec<u8>>,
 }
 
@@ -22,9 +24,19 @@ impl Cfi {
     pub fn at(&mut self, pc: usize) {
         if pc != self.pc {
             self.bytes.push(4); // DW_CFA_advance_loc4
+            self.advances.push((self.bytes.len(), pc));
             self.bytes
                 .extend_from_slice(&((pc - self.pc) as u32).to_le_bytes());
             self.pc = pc;
+        }
+    }
+    /// The code after the prologue moved; `follow` tells where to of places in it, in their order.
+    pub fn moved(&mut self, follow: impl FnOnce(&mut dyn Iterator<Item = &mut usize>)) {
+        follow(&mut self.advances.iter_mut().map(|a| &mut a.1));
+        let mut pc = 0;
+        for &(at, to) in &self.advances {
+            self.bytes[at..at + 4].copy_from_slice(&((to - pc) as u32).to_le_bytes());
+            pc = to;
         }
     }
     pub fn cfa(&mut self, reg: u8, offset: u32) {

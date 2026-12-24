@@ -57,8 +57,10 @@ pub mod record;
 pub mod text;
 mod trace;
 mod translate;
+mod turns;
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -72,7 +74,7 @@ use super::thread::Thread;
 use super::{Insn, Lang, Proto};
 use crate::exec::native;
 use crate::exec::tier::{
-    calls_enough, exit_kind, exit_pc, note_deopt, CompileSlot, Starvation, EXIT_ENTRY_FAIL, EXIT_RESUME, FIRST_LOOP_HEAT, LOOP_HEAT,
+    calls_enough, exit_kind, exit_pc, note_deopt, CompileSlot, Starvation, EXIT_ENTRY_FAIL, EXIT_RESUME, LONG_LOOP_HEAT, FIRST_LOOP_HEAT, LOOP_HEAT,
     EXIT_RETURN, EXIT_THROW, FS_CODE, FS_COLD, FS_COMPILING, FS_DEAD,
     FS_PENDING, MAX_COMPILES, MAX_ENTRY_FAILS, STARVED_BACKOFF,
 };
@@ -696,12 +698,14 @@ pub struct ElemViewRef {
     pub put: for<'f> fn(&mut lumen_codegen::FunctionBuilder<'f>, lumen_codegen::Value, lumen_codegen::Value, u8),
 }
 
-/// A store of any word over an element that needs no release, the guards apart from the store.
+/// A store of any word over an element, the guards apart from the store.
 #[derive(Clone, Copy)]
 pub struct ElemPlainRef {
     /// `at(fb, obj, index, miss)`: where the element's word is. Changes nothing that shows: at most
     /// it ends a proof that the storage keeps about its elements.
     pub at: ElemGetFn,
+    /// `old(fb, at)`: the word that is there, whose reference the store has to release.
+    pub old: for<'f> fn(&mut lumen_codegen::FunctionBuilder<'f>, lumen_codegen::Value) -> lumen_codegen::Value,
     /// `put(fb, at, word)`: the element becomes `word` (encoding [`ElemSpec::words`]), whose
     /// reference moves in.
     pub put: for<'f> fn(&mut lumen_codegen::FunctionBuilder<'f>, lumen_codegen::Value, lumen_codegen::Value),
@@ -863,6 +867,18 @@ pub(crate) const STEADY_CLASS: lumen_codegen::ir::AliasClass = lumen_codegen::ir
 
 /// [`Lang::JIT_KIND_FIELD`]: `(view, p, pc)`. Gives the tag of the values.
 pub type KindFieldFn<L> = fn(&<L as Lang>::JitView, &crate::bytecode::Proto<L>, usize) -> Option<(u8, Steady)>;
+
+/// [`Lang::JIT_INHERITED_FIELD`]: `(fb, view, pins, p, pc, addr, getter, miss)`.
+pub type InheritedFieldFn<L> = for<'f> fn(
+    &mut lumen_codegen::FunctionBuilder<'f>,
+    &<L as Lang>::JitView,
+    &mut Vec<Rc<dyn std::any::Any>>,
+    &crate::bytecode::Proto<L>,
+    usize,
+    lumen_codegen::Value,
+    bool,
+    lumen_codegen::Block,
+) -> Option<lumen_codegen::Value>;
 
 /// [`Lang::JIT_STEADY_FIELD`]: `(view, object, p, k)`, the object as a word.
 pub type SteadyFieldFn<L> = fn(&<L as super::Lang>::JitView, u64, &crate::bytecode::Proto<L>, usize) -> Option<Steady>;
@@ -1493,6 +1509,10 @@ pub struct RecordMake {
     /// `make(lang, p, insn, values, to)`: write the object made of the `count` values at `values`,
     /// left there, over the value at `to`.
     pub make: unsafe fn(*mut u8, *const u8, &Insn, *const u8, *mut u8),
+    /// `words(lang, p, insn, words, moved)`: the handle of the object made of the `count` values
+    /// whose words ([`Lang::JIT_ELEM`]) are at `words`. It takes over the references of those in
+    /// `moved` (bit `k`: value `k`).
+    pub words: unsafe fn(*mut u8, *const u8, &Insn, *const u64, u32) -> u64,
     /// `busy(lang)`: work waits that only the ordinary instruction gets to.
     pub busy: unsafe fn(*mut u8) -> bool,
     /// The values are elements: the first one is at 0.
@@ -1625,6 +1645,9 @@ pub(super) struct Slab<L: Lang> {
     pub(super) rebuilt: bool,
     /// How many frames lie above the one whose native code left.
     pub(super) above: u32,
+    /// Where the callee of the frame was that native code entered from outside returned from last, and
+    /// how many results its caller wanted.
+    returned: (u32, i32),
 }
 
 impl<L: Lang> Default for Slab<L> {
@@ -1635,6 +1658,7 @@ impl<L: Lang> Default for Slab<L> {
             buf: Vec::new(),
             rebuilt: false,
             above: 0,
+            returned: (0, 0),
         }
     }
 }
@@ -1869,6 +1893,8 @@ struct Start {
     func: Option<(lumen_codegen::Function, translate::Classes)>,
     /// [`translate::Rest::counts`].
     counts: Option<usize>,
+    /// [`translate::Rest::externs`].
+    externs: Vec<u64>,
     cut: Option<translate::Cut>,
     settle: Settle,
 }
@@ -1885,13 +1911,11 @@ struct Built {
     held: Option<Held>,
 }
 
-/// A job for the workers that is not sent yet. It is in the slot when the quick code is there, unless
-/// there were too many: then the IR has to be built anew.
-struct Held {
-    job: Arc<Mutex<Option<native::worker::Job>>>,
-    /// Counted in [`HELD`].
-    insts: usize,
-}
+/// A job for the workers that is not sent yet. It is in the slot when the quick code is there, until
+/// it has to make room for later ones: then the IR has to be built anew.
+struct Held(HeldSlot);
+
+type HeldSlot = Arc<Mutex<Option<native::worker::Job>>>;
 
 /// IR for a job that may never run, which then gives the memory back.
 struct Loan(Option<lumen_codegen::Function>);
@@ -1910,18 +1934,53 @@ impl Drop for Loan {
     }
 }
 
-/// The IR instructions of all jobs in [`Held`]s of the process, and how many there may be: they take
-/// some hundred bytes each.
-static HELD: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+/// The jobs in [`Held`]s of the process with the IR instructions of each, the oldest first.
+static HELD: Mutex<VecDeque<(HeldSlot, usize)>> = Mutex::new(VecDeque::new());
+/// How many instructions those may have in all. They take some hundred bytes each.
 const HELD_MAX: usize = 100_000;
 
-impl Drop for Held {
-    fn drop(&mut self) {
-        HELD.fetch_sub(self.insts, Ordering::Relaxed);
+/// Put `job`, of `insts` instructions, in `slot`. The functions that have waited longest without
+/// showing to be worth theirs are the least likely to.
+fn hold(slot: &HeldSlot, job: native::worker::Job, insts: usize) {
+    *lock(slot) = Some(job);
+    let mut held = lock(&HELD);
+    held.push_back((slot.clone(), insts));
+    let mut all: usize = held.iter().map(|&(_, insts)| insts).sum();
+    let mut gone = Vec::new();
+    while all > HELD_MAX {
+        let Some((old, insts)) = held.pop_front() else { break };
+        all -= insts;
+        gone.push(old);
+    }
+    drop(held);
+    for old in gone {
+        let job = lock(&old).take();
+        drop(job);
     }
 }
 
-type Compiled = CompileSlot<Result<native::Payload, String>>;
+impl Drop for Held {
+    fn drop(&mut self) {
+        let mut held = lock(&HELD);
+        let at = held.iter().position(|(slot, _)| Arc::ptr_eq(slot, &self.0));
+        let gone = at.and_then(|at| held.remove(at));
+        drop(held);
+        drop(gone);
+    }
+}
+
+type Compiled = CompileSlot<Result<Code, String>>;
+
+/// Machine code that nothing ran yet.
+struct Code(native::Loaded);
+
+// SAFETY: it owns its memory, which any thread may free and no thread has a place in.
+unsafe impl Send for Code {}
+
+/// Put `payload` where it can run. `externs`: [`translate::Rest::externs`].
+fn load(payload: native::Payload, externs: &[u64], cfg: &native::Config) -> Result<Code, String> {
+    native::load(payload, cfg, &|id, _| externs.get(id as usize).copied(), &mut |_| false).map(Code)
+}
 
 impl Drop for Pending {
     fn drop(&mut self) {
@@ -2003,8 +2062,11 @@ fn forget<L: Lang>(p: &Proto<L>) {
 
 /// IR below this many instructions is optimized at once.
 const QUICK_INSTS: usize = if cfg!(target_family = "wasm") { 1500 } else { 400 };
-/// The code words quickly compiled code runs before it is optimized.
-const WARM_WORK: i64 = if cfg!(target_family = "wasm") { 1_000_000 } else { 300_000 };
+/// The code words quickly compiled code runs before it is optimized, for each instruction of its IR:
+/// about as long as that takes, so what stops running before then costs no more than twice what it had to.
+const WARM_WORDS: i64 = if cfg!(target_family = "wasm") { 4_000 } else { 1_500 };
+/// The code words left to run that a loop is optimized for at once.
+const LONG_WORK: i64 = if cfg!(target_family = "wasm") { 1_000_000 } else { 300_000 };
 /// Optimizing compiles of a unit given up because its quick code showed a wrong guess.
 const GIVEN_UP_MAX: u32 = 6;
 
@@ -2017,6 +2079,10 @@ pub struct ProtoJit {
     /// a read or a pair of branch counters. These opcodes are disjoint.
     /// Allocated on the first sample, never just to translate or load code.
     fb: std::cell::OnceCell<Box<[Cell<Sample>]>>,
+    /// The long counts of `fb` when a compile, of this or of what calls it, first saw enough of them.
+    /// Later the interpreter runs mostly what native code left at, which is no measure of how often
+    /// branches go which way.
+    first: std::cell::OnceCell<Box<[Cell<u16>]>>,
     /// `Lang::CALL_FEEDBACK`: per code word, the [`callee_key`] of the prototype the call instruction
     /// ending there entered in the interpreter (0: none yet, [`CALLEE_MANY`]: more than one),
     /// allocated at the first call; `callee_keep` holds a weak reference to each one recorded.
@@ -2151,7 +2217,7 @@ fn words_of<V: crate::value::VmValue>(v: &V) -> (u8, u64) {
 }
 
 /// The feedback of an instruction.
-pub(super) type Sample = u16;
+pub(super) type Sample = u32;
 /// Feedback bits: the instruction produced a number / a value of another kind.
 pub(super) const FB_NUM: Sample = 1;
 pub(super) const FB_OTHER: Sample = 2;
@@ -2167,6 +2233,9 @@ const FB_ELEM_GREW: Sample = 1 << 4;
 const FB_ELEM_NAMED: Sample = 1 << 5;
 /// With no view seen: an element site's container was a text.
 const FB_ELEM_TEXT: Sample = 1 << 6;
+/// The tags of what an instruction produced, one bit each from this one on; the last bit stands for
+/// all higher tags.
+const FB_TAGS: u32 = 20;
 /// A step of a loop went by index, over entries, or over entries that make pairs.
 const FB_STEP_INDEX: Sample = 1;
 const FB_STEP_ENTRY: Sample = 2;
@@ -2362,11 +2431,20 @@ impl ProtoJit {
 
     /// The feedback so far, without those prototypes.
     fn seen<L: Lang>(&self) -> frozen::Seen<L> {
+        if let Some(t) = self.fb.get() {
+            let first = self.first.get_or_init(|| t.iter().map(|_| Cell::new(0)).collect());
+            for (first, now) in first.iter().zip(t) {
+                if first.get() == 0 {
+                    first.set(profile::enough_counts(now.get()));
+                }
+            }
+        }
         let own = |pin: &Rc<dyn std::any::Any>| -> Rc<dyn std::any::Any> { Rc::new(pin.clone()) };
         let known = |last: &u32| self.one_callee(*last);
         frozen::Seen {
             samples: self.fb.get().map_or_else(Box::default, |t| t.iter().map(Cell::get).collect()),
             cells: self.fb.get().map_or(std::ptr::null(), |t| t.as_ptr()),
+            first: self.first.get().map_or_else(Box::default, |t| t.iter().map(Cell::get).collect()),
             declined: self.declined.get().map_or_else(Box::default, |t| t.iter().map(Cell::get).collect()),
             natives: self.natives.borrow().iter().filter(|m| known(&m.last)).map(|m| NativeSite { pin: own(&m.pin), ..m.clone() }).collect(),
             math: self.math.borrow().iter().filter(|m| known(&m.last)).map(|m| MathSite { pin: own(&m.pin), ..m.clone() }).collect(),
@@ -2707,22 +2785,47 @@ pub(super) enum Outcome<V> {
     Suspend(V),
 }
 
+impl<V> Outcome<V> {
+    /// The frame that [`run_at`] ran last returned.
+    #[inline(always)]
+    pub fn returned<L: Lang<Value = V>>(th: &Thread<L>) -> Self {
+        let (func, want) = th.jit.returned;
+        Outcome::Returned(func as usize, want as usize)
+    }
+}
+
 /// Run the innermost frame's native code from entry `entry` (0: pc 0, `k`: the `k`-th loop
 /// header, with the frame's pc saved there).
+#[inline(always)]
+pub(super) fn run<L: Lang>(lang: &mut L, th: &mut Thread<L>, entry: u32) -> Outcome<L::Value> {
+    let mut out = None;
+    if run_at(lang, th, entry, &mut out) {
+        return Outcome::returned(th);
+    }
+    out.unwrap_or(Outcome::Resume)
+}
+
+/// [`run`]: true for [`Outcome::returned`], the common end, which is told in a register. `out` gets any
+/// other.
 #[inline(never)]
-pub(super) fn run<L: Lang>(lang: &mut L, th: &mut Thread<L>, mut entry: u32) -> Outcome<L::Value> {
+pub(super) fn run_at<L: Lang>(lang: &mut L, th: &mut Thread<L>, mut entry: u32, out: &mut Option<Outcome<L::Value>>) -> bool {
     loop {
         let mut again = 0;
-        let out = run_from(lang, th, entry, &mut again);
+        let left = run_from(lang, th, entry, &mut again);
         if again == 0 {
-            return out;
+            if left.is_some() {
+                *out = left;
+                return false;
+            }
+            return true;
         }
         entry = again;
     }
 }
 
-/// [`run`]; `again`: the entry to go on at, when the code left to poll.
-fn run_from<L: Lang>(lang: &mut L, th: &mut Thread<L>, entry: u32, again: &mut u32) -> Outcome<L::Value> {
+/// [`run_at`]; `again`: the entry to go on at, when the code left to poll.
+#[inline(always)]
+fn run_from<L: Lang>(lang: &mut L, th: &mut Thread<L>, entry: u32, again: &mut u32) -> Option<Outcome<L::Value>> {
     // SAFETY: called with a frame on the stack.
     let f = unsafe { *th.frames.last().unwrap_unchecked() };
     let depth = th.frames.len();
@@ -2730,28 +2833,24 @@ fn run_from<L: Lang>(lang: &mut L, th: &mut Thread<L>, entry: u32, again: &mut u
     if entry == 0 {
         install_finished();
     }
-    let Some(mut native) = p.jit.native.borrow().clone() else {
-        return Outcome::Resume;
-    };
+    let found = p.jit.native.borrow().as_ref().map(|n| if entry == 0 && !n.trace { n.at_start().clone() } else { n.clone() });
+    let Some(mut native) = found else { return Some(Outcome::Resume) };
     // Trace indices select a payload. Each payload has exactly one local
     // entry, with its own register guards, exits and widening metadata.
     let entry = if native.trace {
         if entry == 0 {
-            return Outcome::Resume;
+            return Some(Outcome::Resume);
         }
         for _ in 1..entry {
-            let Some(next) = native.next_trace.get() else { return Outcome::Resume };
+            let Some(next) = native.next_trace.get() else { return Some(Outcome::Resume) };
             native = next.clone();
         }
         1
     } else if entry & QUICK_ENTRY != 0 {
-        let Some(quick) = native.quick.clone() else { return Outcome::Resume };
+        let Some(quick) = native.quick.clone() else { return Some(Outcome::Resume) };
         native = quick;
         entry & !QUICK_ENTRY
     } else {
-        if entry == 0 && native.start.is_some() {
-            native = native.at_start().clone();
-        }
         entry
     };
     th.jit.ensure();
@@ -2771,11 +2870,12 @@ fn run_from<L: Lang>(lang: &mut L, th: &mut Thread<L>, entry: u32, again: &mut u
         }
     });
     if exit_kind(word) == EXIT_DONE {
-        return Outcome::Returned(f.func as usize, f.want as usize);
+        th.jit.returned = (f.func, f.want);
+        return None;
     }
     th.jit.above = 0;
     let own = (!replaced && th.frames.len() == depth).then_some((&native, entry));
-    left(lang, th, &mut jf, word, own, again)
+    Some(left(lang, th, &mut jf, word, own, again))
 }
 
 /// Native code left with `word`, `jf` its frame: what is learned of that, and how the innermost frame
@@ -3407,7 +3507,7 @@ fn compile<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>, header: Opti
     let closure = unsafe { &*f.closure };
     let keep = Some(&closure.proto).filter(|q| std::ptr::eq(&***q, p)).cloned();
     let only = Some(closure).filter(|_| keep.is_some() && p.closures.get() == 1);
-    compile_from(lang, p, keep, &th.stack[f.base as usize..f.extent as usize], header, only);
+    compile_from(lang, p, keep, &th.stack[f.base as usize..f.extent as usize], &closure.upvals, header, only);
 }
 
 thread_local! {
@@ -3443,7 +3543,7 @@ impl Drop for Pause {
 /// do it.
 ///
 /// `only`: the closure it runs for, when there is no other.
-fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, keep: Option<Rc<Proto<L>>>, regs: &[L::Value], header: Option<usize>, only: Option<&super::Closure<L>>) {
+fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, keep: Option<Rc<Proto<L>>>, regs: &[L::Value], upvals: &[L::Value], header: Option<usize>, only: Option<&super::Closure<L>>) {
     if p.debug.locked() || lang.jit_mode() == JitMode::AotOnly {
         return;
     }
@@ -3453,13 +3553,15 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, keep: Option<Rc<Proto<L>>>,
         return;
     }
     let now = p.tier.calls.get().wrapping_add(p.tier.ticks.get());
-    if header.is_some() && !p.native_requested() && j.compiles.get() == 0 && p.inlined.is_none() && (now as usize) < p.code.len().saturating_sub(LARGE_WORDS) * LARGE_HEAT {
+    let first = header.filter(|_| !p.native_requested() && j.compiles.get() == 0 && p.inlined.is_none());
+    let long = now >= LONG_LOOP_HEAT && first.is_some_and(|pc| turns::words_left(lang, &turns::At { p, regs, upvals }, pc) >= LONG_WORK as f64);
+    if first.is_some() && !long && (now as usize) < p.code.len().saturating_sub(LARGE_WORDS) * LARGE_HEAT {
         return;
     }
     // The browser compiles the compiler too, the first time it runs: one loop has to be worth that.
     static USED: AtomicBool = AtomicBool::new(!cfg!(target_family = "wasm"));
     if !p.native_requested() {
-        let heat = if USED.load(Ordering::Relaxed) { LOOP_HEAT } else { FIRST_LOOP_HEAT };
+        let heat = if long { LONG_LOOP_HEAT } else if USED.load(Ordering::Relaxed) { LOOP_HEAT } else { FIRST_LOOP_HEAT };
         if header.is_some() && (now < heat || p.superseded()) || Pause::active() {
             return;
         }
@@ -3541,7 +3643,10 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, keep: Option<Rc<Proto<L>>>,
     let keep = keep.filter(|_| background);
     let unit = frozen::Unit::new(lang, p, keep.clone(), only);
     if let Some(keep) = keep {
-        send(p, keep, unit, hints, cfg);
+        if long {
+            j.hot.set(true);
+        }
+        send(p, keep, unit, hints, cfg, long);
         return;
     }
     let start = log_enabled().then(Instant::now);
@@ -3560,7 +3665,6 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, keep: Option<Rc<Proto<L>>>,
     if let Some(start) = start {
         log(format_args!("{}: {} instructions built in {} us", p.name, func.insts.len(), start.elapsed().as_micros()));
     }
-    let slot = CompileSlot::default();
     let name = if dump_target().is_some() { p.name.to_string() } else { String::new() };
     classes.apply(&mut func);
     match rest.cut.take().filter(|_| func.insts.len() >= QUICK_INSTS) {
@@ -3570,9 +3674,8 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, keep: Option<Rc<Proto<L>>>,
         }
         None => rest.inner.clear(),
     }
-    slot.publish(generate(func, &cfg, &name, OptLevel::Balanced, &|| true));
-    let generated = slot.take().unwrap_or_else(|| Err("compile lost its result".into()));
-    install(p, generated, rest, &cfg);
+    let code = generate(func, &cfg, &name, OptLevel::Balanced, &|| true).and_then(|payload| load(payload, &rest.externs, &cfg));
+    install(p, code, rest);
 }
 
 /// Report that there is no IR for `p`.
@@ -3585,41 +3688,46 @@ fn refused<L: Lang>(p: &Proto<L>, why: &str) {
     }
 }
 
-/// Have `p`, the first function of `unit`, compiled on another thread.
-fn send<L: Lang>(p: &Proto<L>, keep: Rc<Proto<L>>, unit: frozen::Unit<L>, hints: translate::Hints, cfg: native::Config) {
+/// Have `p`, the first function of `unit`, compiled on another thread. `long`: it is in a loop that will
+/// run a lot.
+fn send<L: Lang>(p: &Proto<L>, keep: Rc<Proto<L>>, unit: frozen::Unit<L>, hints: translate::Hints, cfg: native::Config, long: bool) {
     let j = &p.jit;
     let (patient, hot, words) = (j.patient.get(), j.hot.get(), p.code.len());
     let name = if dump_target().is_some() || log_enabled() { p.name.to_string() } else { String::new() };
     let asked = log_enabled().then(Instant::now);
+    let mut unit = unit;
     let start = move || {
         let build = std::panic::AssertUnwindSafe(|| translate::build_region(&unit, &hints, None));
-        match std::panic::catch_unwind(build).unwrap_or_else(|_| Err("building the IR panicked".into())) {
+        let built = std::panic::catch_unwind(build).unwrap_or_else(|_| Err("building the IR panicked".into()));
+        unit.slim();
+        match built {
             Ok(translate::Built { func, classes, mut rest, uses }) => {
                 let cut = rest.cut.clone().filter(|_| func.insts.len() >= QUICK_INSTS);
                 if cut.is_none() {
                     rest.inner.clear();
                 }
-                let counts = rest.counts;
+                let (counts, externs) = (rest.counts, std::mem::take(&mut rest.externs));
                 let settle = move || {
                     // SAFETY: `unit` is still there.
                     rest.cells = unsafe { uses.keep() };
                     drop(unit);
                     (Ok(rest), keep as Rc<dyn std::any::Any>)
                 };
-                Start { func: Some((func, classes)), counts, cut, settle: Box::new(settle) }
+                Start { func: Some((func, classes)), counts, externs, cut, settle: Box::new(settle) }
             }
             Err(e) => {
                 let settle = move || {
                     drop(unit);
                     (Err(e), keep as Rc<dyn std::any::Any>)
                 };
-                Start { func: None, counts: None, cut: None, settle: Box::new(settle) }
+                Start { func: None, counts: None, externs: Vec::new(), cut: None, settle: Box::new(settle) }
             }
         }
     };
     let at = Arc::new(Underway { start: Mutex::new(Some(Handed(Box::new(start)))), ..Underway::default() });
     let there = at.clone();
-    let job: native::worker::Job = Box::new(move || compile_there(there, cfg, name, asked, patient, hot));
+    let budget = lumen_os::jitmem::ExecBudget::current();
+    let job: native::worker::Job = Box::new(move || compile_there(there, cfg, budget, name, asked, patient, hot, long));
     let sent = if patient { native::worker::send_later(job, words) } else { native::worker::send(job) };
     if let Err(job) = sent {
         job();
@@ -3637,10 +3745,13 @@ fn send<L: Lang>(p: &Proto<L>, keep: Rc<Proto<L>>, unit: frozen::Unit<L>, hints:
 
 /// The part of a compile that another thread does: the IR, quickly compiled code when that is worth
 /// it, and the optimized code, which waits when the function has not shown to be worth that.
-fn compile_there(at: Arc<Underway>, cfg: native::Config, name: String, asked: Option<Instant>, patient: bool, hot: bool) {
+#[allow(clippy::too_many_arguments)]
+fn compile_there(
+    at: Arc<Underway>, cfg: native::Config, budget: lumen_os::jitmem::ExecBudget, name: String, asked: Option<Instant>, patient: bool, hot: bool, long: bool,
+) {
     let Some(start) = lock(&at.start).take() else { return };
     let from = asked.map(|t| t.elapsed());
-    let Start { func, counts, cut, settle } = start.take()();
+    let Start { func, counts, externs, cut, settle } = start.take()();
     let Some((mut func, classes)) = func else {
         at.built.publish(Handed(Built { settle, quick: false, held: None }));
         FINISHED.fetch_add(1, Ordering::Release);
@@ -3652,17 +3763,16 @@ fn compile_there(at: Arc<Underway>, cfg: native::Config, name: String, asked: Op
         log(format_args!("{name}: {work} instructions built in {} us, waited {} us", took.as_micros(), from.as_micros()));
     }
     let quick = work >= QUICK_INSTS && !patient || cut.is_some();
-    let held = (quick && !patient && !hot).then(|| {
-        let insts = if HELD.load(Ordering::Relaxed) + work > HELD_MAX { 0 } else { work };
-        HELD.fetch_add(insts, Ordering::Relaxed);
-        Held { job: Arc::default(), insts }
-    });
-    let hold = held.as_ref().map(|h| (h.job.clone(), h.insts != 0));
+    let held = (quick && !patient && !hot).then(|| Held(Arc::default()));
+    let waits = held.as_ref().map(|h| h.0.clone());
     at.built.publish(Handed(Built { settle, quick, held }));
     let asker = at.clone();
     let publish = move |to: &Compiled, func: lumen_codegen::Function, level| {
         let (from, size) = (asked.map(|t| t.elapsed()), func.insts.len());
-        let made = std::panic::AssertUnwindSafe(|| generate(func, &cfg, &name, level, &|| !asker.dropped.load(Ordering::Relaxed)));
+        let made = std::panic::AssertUnwindSafe(|| {
+            let payload = generate(func, &cfg, &name, level, &|| !asker.dropped.load(Ordering::Relaxed))?;
+            budget.charge(|| load(payload, &externs, &cfg))
+        });
         to.publish(std::panic::catch_unwind(made).unwrap_or_else(|_| Err("background compile panicked".into())));
         FINISHED.fetch_add(1, Ordering::Release);
         if let (Some(asked), Some(from)) = (asked, from) {
@@ -3675,7 +3785,13 @@ fn compile_there(at: Arc<Underway>, cfg: native::Config, name: String, asked: Op
         publish(&at.best, func, OptLevel::Balanced);
         return;
     }
-    let mut first = func.duplicate();
+    let mut first = if waits.is_some() {
+        // What waits takes no more memory than it needs.
+        let tight = func.clone();
+        std::mem::replace(&mut func, tight)
+    } else {
+        func.duplicate()
+    };
     if let Some(lumen_codegen::InstData::Iconst { imm, .. }) = counts.map(|at| &mut first.insts[at]) {
         *imm = 1;
     }
@@ -3690,15 +3806,15 @@ fn compile_there(at: Arc<Underway>, cfg: native::Config, name: String, asked: Op
             publish_best(&there.best, func.take(), OptLevel::Balanced);
         }
     });
-    if let Some((job, kept)) = hold {
-        if kept {
-            *lock(&job) = Some(optimize);
-        }
+    if let Some(slot) = waits {
+        hold(&slot, optimize, work);
         publish(&at.quick, first, OptLevel::Fast);
         return;
     }
+    // What runs waits for the optimized code.
+    let sent = if long { native::worker::send(optimize) } else { native::worker::send_later(optimize, work) };
     publish(&at.quick, first, OptLevel::Fast);
-    if let Err(job) = native::worker::send_later(optimize, work) {
+    if let Err(job) = sent {
         job();
     }
 }
@@ -3839,18 +3955,18 @@ fn poll<L: Lang>(p: &Proto<L>) -> bool {
         *pending = None;
     }
     drop(pending);
-    let cfg = native::config(16, None, native::wasm_host());
+    lumen_os::jitmem::accept_code();
     if let Some(quick) = quick.filter(|_| code.is_none() || !rest.inner.is_empty()) {
-        install(p, quick, translate::Rest { inner: Vec::new(), ..rest.clone() }, &cfg);
+        install(p, quick, translate::Rest { inner: Vec::new(), ..rest.clone() });
     }
     if let Some(code) = code {
         rest.leave_out_inner();
-        install(p, code, rest, &cfg);
+        install(p, code, rest);
     }
     true
 }
 
-/// Native code of `p` polls: when that is quick code and it ran for [`WARM_WORK`], have it optimized.
+/// Native code of `p` polls: when that is quick code and it ran for long enough ([`WARM_WORDS`]), have it optimized.
 pub(super) fn warm<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>) {
     let j = &p.jit;
     let again = j.native.borrow().as_ref().is_some_and(|n| n.onward && n.started());
@@ -3869,7 +3985,7 @@ pub(super) fn warm<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>) {
     if log_enabled() {
         log(format_args!("{}: runs a lot", p.name));
     }
-    let job = lock(&held.job).take();
+    let job = lock(&held.0).take();
     match job.map(native::worker::send) {
         Some(Ok(())) => {}
         Some(Err(job)) => job(),
@@ -3890,23 +4006,9 @@ pub(super) fn replaced<L: Lang>(p: &Proto<L>) -> bool {
     before != code() && p.tier.fstate.get() == FS_CODE
 }
 
-fn install<L: Lang>(
-    p: &Proto<L>,
-    generated: Result<native::Payload, String>,
-    rest: translate::Rest,
-    cfg: &native::Config,
-) {
-    let loaded = generated.and_then(|payload| {
-        let externs = &rest.externs;
-        native::load(
-            payload,
-            cfg,
-            &|id, _| externs.get(id as usize).copied(),
-            &mut |_| false,
-        )
-    });
-    match loaded {
-        Ok(l) => {
+fn install<L: Lang>(p: &Proto<L>, code: Result<Code, String>, rest: translate::Rest) {
+    match code {
+        Ok(Code(l)) => {
             if log_enabled() {
                 #[cfg(target_arch = "wasm32")]
                 log(format_args!("{}: compiled at Wasm table slot {}, {} loop entries, {} words, heat {}", p.name, l.entry, rest.osr.len(), p.code.len(), p.tier.calls.get().wrapping_add(p.tier.ticks.get())));

@@ -1,8 +1,8 @@
 //! x86-64 instruction encoding: REX/VEX prefixes, ModRM/SIB addressing, labels and fixups.
 //!
-//! Jumps are sized in two passes (docs/jit-notes/lowering-emit.md): the first pass emits every
-//! jump long and records which displacements fit in 8 bits; the second emits those short. Since
-//! shortening only ever moves code closer together, every jump that fit in pass 1 still fits.
+//! Every jump is emitted long. At the end those whose displacements fit in 8 bits become short ones,
+//! and the code after them moves up. As that only ever moves code closer together, every jump that
+//! fit before still does.
 
 pub type Label = usize;
 
@@ -18,6 +18,8 @@ pub enum RM {
     },
     /// `[rip + label]`
     Rip(Label),
+    /// `[rip + distance]` of an address, for the loader to fill in.
+    At(u64),
 }
 
 impl RM {
@@ -33,27 +35,51 @@ impl RM {
 #[derive(Clone, Copy)]
 enum Kind {
     Rel32,
+    /// The displacement of a jump.
+    Jump,
+    /// That of one made short.
     Rel8,
     /// A jump-table entry: `label - base` as i32.
-    Table(Label),
+    Table(u32),
 }
 
 struct Fixup {
-    pos: usize,
-    /// The address displacements are relative to (end of the instruction).
-    end: usize,
-    label: Label,
+    pos: u32,
+    /// From there to the address displacements are relative to (the end of the instruction).
+    left: u32,
+    label: u32,
     kind: Kind,
-    /// Jump sequence number, for shortening.
-    jump: Option<usize>,
 }
+
+const UNBOUND: u32 = u32::MAX;
 
 pub struct Asm {
     pub buf: Vec<u8>,
-    labels: Vec<Option<usize>>,
+    labels: Vec<u32>,
+    /// The labels in the order they were bound in.
+    bound: Vec<u32>,
     fixups: Vec<Fixup>,
-    short: Vec<bool>,
-    jumps: usize,
+    /// Padding: from where, to a multiple of what, and with what.
+    aligned: Vec<(u32, u32, u8)>,
+    /// The places of the distances to addresses.
+    pub near: Vec<super::Near>,
+}
+
+/// Where code went when jumps became short: from each place on, how far up it moved.
+#[derive(Default)]
+pub struct Moved(Vec<(u32, u32)>);
+
+impl Moved {
+    /// Where the `places`, which are in order, are now.
+    pub fn follow<'a>(&self, places: impl Iterator<Item = &'a mut usize>) {
+        let (mut k, mut by) = (0, 0);
+        for p in places {
+            while let Some(&(_, up)) = self.0.get(k).filter(|m| m.0 as usize <= *p) {
+                (k, by) = (k + 1, up);
+            }
+            *p -= by as usize;
+        }
+    }
 }
 
 pub const RAX: u8 = 0;
@@ -65,25 +91,32 @@ pub const R10: u8 = 10;
 pub const R11: u8 = 11;
 
 impl Asm {
-    /// `short[i]`: emit the `i`th jump in its 8-bit form.
-    pub fn new(short: Vec<bool>) -> Asm {
+    /// With room for about `bytes` of code.
+    pub fn new(bytes: usize) -> Asm {
         Asm {
-            buf: Vec::with_capacity(1024),
+            buf: Vec::with_capacity(bytes),
             labels: Vec::new(),
+            bound: Vec::new(),
             fixups: Vec::new(),
-            short,
-            jumps: 0,
+            aligned: Vec::new(),
+            near: Vec::new(),
         }
     }
 
     pub fn new_label(&mut self) -> Label {
-        self.labels.push(None);
+        self.labels.push(UNBOUND);
         self.labels.len() - 1
     }
 
     pub fn bind(&mut self, l: Label) {
-        debug_assert!(self.labels[l].is_none(), "label bound twice");
-        self.labels[l] = Some(self.buf.len());
+        debug_assert!(self.labels[l] == UNBOUND, "label bound twice");
+        self.labels[l] = self.buf.len() as u32;
+        self.bound.push(l as u32);
+    }
+
+    fn fix(&mut self, label: Label, kind: Kind, left: usize) {
+        self.fixups.push(Fixup { pos: self.buf.len() as u32, left: left as u32, label: label as u32, kind });
+        self.u32(0);
     }
 
     pub fn pos(&self) -> usize {
@@ -107,6 +140,7 @@ impl Asm {
     }
 
     pub fn align(&mut self, n: usize, fill: u8) {
+        self.aligned.push((self.buf.len() as u32, n as u32, fill));
         while !self.buf.len().is_multiple_of(n) {
             self.buf.push(fill);
         }
@@ -114,14 +148,7 @@ impl Asm {
 
     /// A jump-table entry holding `target - base`.
     pub fn table_entry(&mut self, target: Label, base: Label) {
-        self.fixups.push(Fixup {
-            pos: self.buf.len(),
-            end: 0,
-            label: target,
-            kind: Kind::Table(base),
-            jump: None,
-        });
-        self.u32(0);
+        self.fix(target, Kind::Table(base as u32), 0);
     }
 
     /// Emit `[pfx] [REX] opc modrm [sib] [disp]`; `imm_len` immediate bytes must follow (they
@@ -137,21 +164,31 @@ impl Asm {
         byte: bool,
         imm_len: usize,
     ) {
-        if pfx != 0 {
-            self.buf.push(pfx);
-        }
         let (b, x) = match rm {
             RM::Reg(r) => (r >> 3, 0),
             RM::Mem { base, index, .. } => (base >> 3, index.map_or(0, |i| i.0 >> 3)),
-            RM::Rip(_) => (0, 0),
+            RM::Rip(_) | RM::At(_) => (0, 0),
         };
         let r = (reg >> 3) & 1;
         let byte_rex = byte && ((4..8).contains(&reg) || matches!(rm, RM::Reg(4..=7)));
-        if w || r != 0 || x != 0 || b != 0 || byte_rex {
-            self.buf
-                .push(0x40 | (w as u8) << 3 | r << 2 | (x & 1) << 1 | (b & 1));
+        let at = self.buf.len();
+        self.buf.resize(at + 16, 0);
+        let out: &mut [u8; 16] = (&mut self.buf[at..]).try_into().expect("16 bytes");
+        let mut n = 0;
+        let mut put = |b: u8| {
+            out[n & 15] = b;
+            n += 1;
+        };
+        if pfx != 0 {
+            put(pfx);
         }
-        self.buf.extend_from_slice(opc);
+        if w || r != 0 || x != 0 || b != 0 || byte_rex {
+            put(0x40 | (w as u8) << 3 | r << 2 | (x & 1) << 1 | (b & 1));
+        }
+        for &b in opc {
+            put(b);
+        }
+        self.buf.truncate(at + n);
         self.modrm(reg, rm, imm_len);
     }
 
@@ -168,29 +205,27 @@ impl Asm {
                 } else {
                     2
                 };
-                if index.is_some() || b7 == 4 {
-                    self.buf.push(md << 6 | reg | 4);
-                    let (idx, sc) = index.unwrap_or((4, 0));
-                    self.buf.push(sc << 6 | (idx & 7) << 3 | b7);
+                let (idx, sc) = index.unwrap_or((4, 0));
+                let sib = index.is_some() || b7 == 4;
+                let first = md << 6 | reg | if sib { 4 } else { b7 };
+                // The bytes from the lowest up, of which the first few count.
+                let disp = disp as u32 as u64;
+                let (bytes, before) = if sib {
+                    (first as u64 | ((sc << 6 | (idx & 7) << 3 | b7) as u64) << 8 | disp << 16, 2)
                 } else {
-                    self.buf.push(md << 6 | reg | b7);
-                }
-                match md {
-                    1 => self.buf.push(disp as i8 as u8),
-                    2 => self.u32(disp as u32),
-                    _ => {}
-                }
+                    (first as u64 | disp << 8, 1)
+                };
+                let at = self.buf.len();
+                self.buf.extend_from_slice(&bytes.to_le_bytes());
+                self.buf.truncate(at + before + [0, 1, 4][md as usize]);
             }
             RM::Rip(l) => {
                 self.buf.push(reg | 5);
-                let pos = self.buf.len();
-                self.fixups.push(Fixup {
-                    pos,
-                    end: pos + 4 + imm_len,
-                    label: l,
-                    kind: Kind::Rel32,
-                    jump: None,
-                });
+                self.fix(l, Kind::Rel32, 4 + imm_len);
+            }
+            RM::At(to) => {
+                self.buf.push(reg | 5);
+                self.near.push(super::Near { offset: self.buf.len(), to: to.wrapping_sub(4 + imm_len as u64) });
                 self.u32(0);
             }
         }
@@ -201,7 +236,7 @@ impl Asm {
         let (b, x) = match rm {
             RM::Reg(r) => (r >> 3, 0),
             RM::Mem { base, index, .. } => (base >> 3, index.map_or(0, |i| i.0 >> 3)),
-            RM::Rip(_) => (0, 0),
+            RM::Rip(_) | RM::At(_) => (0, 0),
         };
         let r = (reg >> 3) & 1;
         self.buf.push(0xc4);
@@ -212,57 +247,20 @@ impl Asm {
         self.modrm(reg, rm, 0);
     }
 
-    fn next_short(&mut self) -> (bool, usize) {
-        let i = self.jumps;
-        self.jumps += 1;
-        (self.short.get(i).copied().unwrap_or(false), i)
-    }
-
-    fn rel(&mut self, l: Label, short: bool, jump: usize) {
-        let pos = self.buf.len();
-        let (kind, n) = if short {
-            (Kind::Rel8, 1)
-        } else {
-            (Kind::Rel32, 4)
-        };
-        self.fixups.push(Fixup {
-            pos,
-            end: pos + n,
-            label: l,
-            kind,
-            jump: Some(jump),
-        });
-        self.buf.extend(std::iter::repeat_n(0, n));
-    }
-
     pub fn jmp(&mut self, l: Label) {
-        let (short, i) = self.next_short();
-        self.buf.push(if short { 0xeb } else { 0xe9 });
-        self.rel(l, short, i);
+        self.buf.push(0xe9);
+        self.fix(l, Kind::Jump, 4);
     }
 
     /// `jcc` with a hardware condition code.
     pub fn jcc(&mut self, cc: u8, l: Label) {
-        let (short, i) = self.next_short();
-        if short {
-            self.buf.push(0x70 + cc);
-        } else {
-            self.buf.extend_from_slice(&[0x0f, 0x80 + cc]);
-        }
-        self.rel(l, short, i);
+        self.buf.extend_from_slice(&[0x0f, 0x80 + cc]);
+        self.fix(l, Kind::Jump, 4);
     }
 
     /// Fixed-size `call rel32` or `lea`-style displacement to a label.
     pub fn rel32(&mut self, l: Label) {
-        let pos = self.buf.len();
-        self.fixups.push(Fixup {
-            pos,
-            end: pos + 4,
-            label: l,
-            kind: Kind::Rel32,
-            jump: None,
-        });
-        self.u32(0);
+        self.fix(l, Kind::Rel32, 4);
     }
 
     pub fn push(&mut self, r: u8) {
@@ -347,35 +345,104 @@ impl Asm {
         self.buf.push(0xc3);
     }
 
-    /// Resolve every fixup. Returns, per jump, whether its displacement fits in 8 bits.
-    pub fn finish(&mut self) -> Result<Vec<bool>, String> {
-        let mut fits = vec![false; self.jumps];
+    /// How far label `l` is from the end of the instruction with `f`.
+    fn distance(&self, f: &Fixup) -> Result<i64, String> {
+        match self.labels[f.label as usize] {
+            UNBOUND => Err("x64: unbound label".into()),
+            to => Ok(to as i64 - (f.pos + f.left) as i64),
+        }
+    }
+
+    /// Resolve every fixup, with jumps made short that can be if `shorten`. Returns where code went.
+    pub fn finish(&mut self, shorten: bool) -> Result<Moved, String> {
+        let moved = if shorten { self.shorten()? } else { Moved::default() };
         for f in &self.fixups {
-            let target = self.labels[f.label].ok_or("x64: unbound label")? as i64;
-            match f.kind {
-                Kind::Rel32 => {
-                    let d = target - f.end as i64;
-                    let d = i32::try_from(d).map_err(|_| "x64: displacement out of range")?;
-                    self.buf[f.pos..f.pos + 4].copy_from_slice(&d.to_le_bytes());
-                    if let Some(j) = f.jump {
-                        fits[j] = i8::try_from(d).is_ok();
-                    }
-                }
+            let at = f.pos as usize;
+            let d = self.distance(f)?;
+            let d = match f.kind {
                 Kind::Rel8 => {
-                    let d = i8::try_from(target - f.end as i64)
-                        .map_err(|_| "x64: short jump out of range")?;
-                    self.buf[f.pos] = d as u8;
-                    if let Some(j) = f.jump {
-                        fits[j] = true;
-                    }
+                    self.buf[at] = i8::try_from(d).map_err(|_| "x64: short jump out of range")? as u8;
+                    continue;
                 }
+                Kind::Rel32 | Kind::Jump => i32::try_from(d).map_err(|_| "x64: displacement out of range")?,
                 Kind::Table(base) => {
-                    let b = self.labels[base].ok_or("x64: unbound label")? as i64;
-                    let d = (target - b) as i32;
-                    self.buf[f.pos..f.pos + 4].copy_from_slice(&d.to_le_bytes());
+                    let base = self.labels[base as usize];
+                    if base == UNBOUND {
+                        return Err("x64: unbound label".into());
+                    }
+                    self.labels[f.label as usize].wrapping_sub(base) as i32
                 }
+            };
+            self.buf[at..at + 4].copy_from_slice(&d.to_le_bytes());
+        }
+        Ok(moved)
+    }
+
+    fn shorten(&mut self) -> Result<Moved, String> {
+        for k in 0..self.fixups.len() {
+            let f = &self.fixups[k];
+            if matches!(f.kind, Kind::Jump) && i8::try_from(self.distance(f)?).is_ok() {
+                self.fixups[k].kind = Kind::Rel8;
             }
         }
-        Ok(fits)
+        let mut moved: Vec<(u32, u32)> = Vec::new();
+        // What is before `from` has moved, to before `to`.
+        let (mut from, mut to) = (0usize, 0usize);
+        let mut padding = self.aligned.iter().peekable();
+        let mut fixups = self.fixups.iter_mut().peekable();
+        let buf = &mut self.buf;
+        let up = |buf: &mut Vec<u8>, from: &mut usize, to: &mut usize, end: usize| {
+            if from != to {
+                buf.copy_within(*from..end, *to);
+            }
+            *to += end - *from;
+            *from = end;
+        };
+        loop {
+            let pad = padding.peek().map_or(u32::MAX, |p| p.0);
+            // (Nothing is both, and padding comes before what is after it.)
+            if fixups.peek().is_some_and(|f| f.pos < pad) {
+                let f = fixups.next().expect("one more");
+                let pos = f.pos as usize;
+                if !matches!(f.kind, Kind::Rel8) {
+                    f.pos -= (from - to) as u32;
+                    continue;
+                }
+                // `jmp` has one byte before its displacement, and `jcc` two.
+                let (start, short) = match buf[pos - 1] {
+                    0xe9 => (pos - 1, 0xeb),
+                    cc => (pos - 2, cc - 0x10),
+                };
+                up(buf, &mut from, &mut to, start);
+                buf[to] = short;
+                f.pos = to as u32 + 1;
+                f.left = 1;
+                to += 2;
+                from = pos + 4;
+                moved.push((from as u32, (from - to) as u32));
+            } else if let Some(&(at, n, fill)) = padding.next() {
+                up(buf, &mut from, &mut to, at as usize);
+                from = from.next_multiple_of(n as usize);
+                let end = to.next_multiple_of(n as usize);
+                buf[to..end].fill(fill);
+                to = end;
+                moved.push((from as u32, (from - to) as u32));
+            } else {
+                break;
+            }
+        }
+        let end = buf.len();
+        up(buf, &mut from, &mut to, end);
+        buf.truncate(to);
+        let moved = Moved(moved);
+        let (mut k, mut by) = (0, 0);
+        for &l in &self.bound {
+            let p = &mut self.labels[l as usize];
+            while let Some(&(_, up)) = moved.0.get(k).filter(|m| m.0 <= *p) {
+                (k, by) = (k + 1, up);
+            }
+            *p -= by;
+        }
+        Ok(moved)
     }
 }

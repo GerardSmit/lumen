@@ -1,5 +1,5 @@
 //! Lumen IR written as the interpreter's bytecode: the entry that compiles one classic script, and
-//! the [`Target`] that gives the shared encoder what the interpreter needs.
+//! the [`Writes`] and [`Values`] that give the shared encoder what the interpreter needs.
 //!
 //! The interpreter has its own built-ins, classes and modules, so a script is compiled without the
 //! prelude of the native route. Its globals are found by name in the interpreter's environment at
@@ -13,20 +13,21 @@
 
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 use lumen_os::parallel::Ahead;
 
 use lumen_vm::aot_abi::dynamic as abi;
 use lumen_vm::bytecode::{Closure, Op as B, Proto};
-use lumen_vm::ir::encode::{self, Out, Placed, Target};
+use lumen_vm::ir::encode::{self, Out, Placed, Values, Writes};
 use lumen_vm::ir::{Arith, Compare, Const, FuncId, Function, Inst, Library, Module, Op, Position, Reg, Results, Rules, Spread};
 
-use super::function::Compiler;
+use super::function::{Compiler, Numbers};
 use super::runtime::{code, Native, INIT};
 use super::scope::lexical_names;
-use super::scope::Facts;
+use super::scope::{Facts, Node, Source};
 use super::{rules, scan, Lowered, ModuleInfo, Program};
 use crate::ast::{self, Expr, Stmt, NO_POS};
 use crate::bytecode::shared::{extension as ext, Data, IrFunction, JsLang, Literal, Mark, Spelled, Template, FN_ARROW, FN_DERIVED, FN_PLAIN, FN_PRIMED, FN_STRICT, FN_SUSPENDS};
@@ -110,41 +111,82 @@ pub(crate) fn compile(
     if !facts.texts.is_empty() || !facts.evaluated.is_empty() {
         return Err("a script that runs text as code".into());
     }
-    let empty = Chunk::for_ir(&IrFrame::default(), false);
-    let unit = Rc::new(Unit { program, facts, strict, id: next_id(), numbers: Cell::default(), empty, ahead: Ahead::new(make) });
     let debug = i.vm_shared.debug.attached();
-    let mut c = unit.compiler(debug);
+    let front = Box::new(Front {
+        waits: debug || facts.fixed || facts.functions() < FEW,
+        program, facts, strict, id: next_id(), numbers: Numbers::default(), debug: AtomicBool::new(debug), count: AtomicUsize::new(0),
+        pieces: Ahead::with_stack(lumen_common::stack::THREAD_STACK_SIZE, |piece: Piece| piece.done()),
+    });
+    let unit = Rc::new(Unit { front, empty: Chunk::for_ir(&IrFrame::default(), false) });
+    let mut c = unit.front.compiler();
     c.completes = true;
     c.lazily = !debug && alone.is_none();
     let main = c.module("<script>", &lowered[0].body, strict, false)?;
-    let open = alone.and_then(|f| c.sources.iter().find(|(_, s)| Rc::ptr_eq(s, f)).map(|(&id, _)| id));
-    let compiled = unit.compiled(c, main, true);
-    let mut left: VecDeque<Rc<Later>> = compiled.later.values().cloned().collect();
-    if Ahead::<Part, Result<Made, String>>::helps() {
-        for _ in 0..MOST_AHEAD {
-            let Some(later) = left.pop_front() else { break };
-            later.compile(debug, true)?;
-            left.extend(later.code.borrow().iter().flat_map(|(code, _)| code.later.values().cloned()));
-        }
-    }
-    unit.write(i, compiled, open, None)
+    let open = alone.and_then(|f| c.sources.iter().find(|(_, s)| s.is(f)).map(|(&id, _)| id));
+    unit.write(i, unit.front.compiled(c, main)?, open, None)
 }
+
+/// A program with fewer functions than this is compiled before a thread that helps is there.
+const FEW: usize = 8;
 
 /// The most functions that are compiled before anything calls them. Programs with more use few of them.
 const MOST_AHEAD: usize = 4_000;
 
 /// A program whose functions are written when something calls them.
 struct Unit {
+    front: Box<Front>,
+    /// What stands for the chunk of a function that is not written.
+    empty: Rc<Chunk>,
+}
+
+impl Drop for Unit {
+    fn drop(&mut self) { self.front.pieces.end(); }
+}
+
+/// What compiles the functions of a program, each on the thread of the interpreter or on one that is
+/// ahead of it.
+struct Front {
     program: Program,
     facts: Facts,
     strict: bool,
     /// Tells its private names and hidden globals from those of other programs.
     id: u32,
-    /// Where its compilers go on numbering.
-    numbers: Cell<(u32, usize)>,
-    /// What stands for the chunk of a function that is not written.
-    empty: Rc<Chunk>,
-    ahead: Ahead<Part, Result<Made, String>>,
+    numbers: Numbers,
+    debug: AtomicBool,
+    /// Nothing is compiled before something calls it.
+    waits: bool,
+    /// The functions that were left.
+    count: AtomicUsize,
+    pieces: Ahead<Piece, Result<Compiled, String>>,
+}
+
+/// A function that nothing called yet.
+struct Piece {
+    front: *const Front,
+    function: super::function::Later,
+}
+
+// SAFETY: [`Unit`] keeps `front` until no other thread has a piece. What a front holds does not change
+// after the scan, but for the syntax tree, whose reference counts and cells have no lock. A thread that
+// compiles a piece takes nothing from the tree but the body of its function and references to the
+// functions declared in it, and has left both when the piece is done; no two pieces have one function.
+// The thread of the interpreter reads the body of a function and what it declares only when its piece
+// is done ([`Front::facts`] keeps every function, so it can let go of the rest of the tree at any time),
+// and copies no body ([`ast::Function::without_body`]) because a program with a function that cannot be
+// parsed again `waits`.
+unsafe impl Send for Piece {}
+
+impl Piece {
+    fn done(self) -> Result<Compiled, String> {
+        // SAFETY: see above.
+        let front = unsafe { &*self.front };
+        let mut c = front.compiler();
+        c.lazily = !c.debug;
+        let (maker, at) = c.resume(&self.function)?;
+        let mut done = front.compiled(c, maker)?;
+        done.at = at;
+        Ok(done)
+    }
 }
 
 /// Compiled functions, for any thread to make ready.
@@ -155,54 +197,62 @@ struct Part {
     derived: BTreeSet<FuncId>,
     suspends: bool,
     strict: bool,
+    /// [`Unit::id`].
+    id: u32,
     /// The functions are typed each on its own.
     apart: bool,
 }
 
-/// What only the thread of the interpreter can write.
+/// Functions that miss only what the thread of the interpreter makes.
 struct Made {
-    ready: encode::Ready,
+    drafts: encode::Drafts<JsLang>,
+    writer: Writer,
     layouts: BTreeMap<FuncId, Layout>,
     /// The well-known symbols and the helpers it uses.
     symbols: BTreeSet<Vec<u8>>,
     helpers: BTreeSet<&'static str>,
 }
 
-enum Work {
-    /// The number of the piece in [`Unit::ahead`].
-    Ahead(usize),
-    Here(Box<Part>),
-}
+// SAFETY: a `Writer` puts no values in the drafts, and what the two of them have a reference count of is
+// theirs alone.
+unsafe impl Send for Made {}
 
 /// Functions between their compilation and their bytecode.
 struct Compiled {
-    work: Work,
-    sources: BTreeMap<FuncId, Rc<ast::Function>>,
-    later: BTreeMap<FuncId, Rc<Later>>,
+    made: Made,
+    sources: BTreeMap<FuncId, Source>,
+    later: BTreeMap<FuncId, Left>,
+    /// The function that was left, whose closure the main function makes.
+    at: FuncId,
+}
+
+// SAFETY: a function of the source that is not part of the program belongs to `sources` alone.
+unsafe impl Send for Compiled {}
+
+/// A function that was left.
+#[derive(Clone, Copy)]
+struct Left {
+    /// Its number in [`Front::pieces`].
+    piece: usize,
+    node: Node,
+    derived: bool,
 }
 
 /// A function that nothing called yet.
+#[derive(Clone)]
 pub(crate) struct Later {
     unit: Rc<Unit>,
-    function: super::function::Later,
-    /// A function that makes the closure of it, and its number, once it is compiled.
-    code: RefCell<Option<(Compiled, FuncId)>>,
+    left: Left,
 }
 
 impl Later {
-    fn compile(&self, debug: bool, ahead: bool) -> Result<(), String> {
-        if self.code.borrow().is_some() { return Ok(()); }
-        let mut c = self.unit.compiler(debug);
-        c.lazily = !debug;
-        let (maker, at) = c.resume(&self.function)?;
-        *self.code.borrow_mut() = Some((self.unit.compiled(c, maker, ahead), at));
-        Ok(())
-    }
-
     fn write(&self, i: &Interp, shown: Rc<ast::Function>) -> Result<(Proto<JsLang>, BTreeSet<&'static str>), String> {
-        self.compile(i.vm_shared.debug.attached(), false)?;
-        let (compiled, at) = self.code.take().ok_or("a function that is written already")?;
+        let front = &self.unit.front;
+        front.debug.store(i.vm_shared.debug.attached(), Ordering::Relaxed);
+        let compiled = front.pieces.take(self.left.piece).ok_or("a function that is written already")??;
+        let at = compiled.at;
         let (maker, helpers) = self.unit.write(i, compiled, None, Some((at, shown)))?;
+        front.facts.release(self.left.node);
         let made = Rc::into_inner(maker).and_then(|maker| maker.protos.into_vec().into_iter().next()).and_then(Rc::into_inner);
         Ok((made.ok_or("a function without its closure")?, helpers))
     }
@@ -228,46 +278,47 @@ pub(crate) fn write(i: &mut Interp, shell: &Rc<Proto<JsLang>>) -> Result<(), Abr
     Ok(())
 }
 
-impl Unit {
-    fn compiler(&self, debug: bool) -> Compiler<'_> {
-        let mut c = Compiler::new(&self.program, &self.facts);
-        c.number_from(self.numbers.get());
-        c.debug = debug;
+impl Front {
+    fn compiler(&self) -> Compiler<'_> {
+        let mut c = Compiler::new(&self.program, &self.facts, &self.numbers);
+        c.debug = self.debug.load(Ordering::Relaxed);
         c
     }
 
-    /// What `c` compiled, with the function `main`. Other threads go on with it when it is `ahead` of
-    /// its first call.
-    fn compiled(self: &Rc<Self>, c: Compiler<'_>, main: FuncId, ahead: bool) -> Compiled {
-        self.numbers.set(c.numbers());
-        let later = c.later.into_iter().map(|(id, function)| (id, Rc::new(Later { unit: self.clone(), function, code: RefCell::default() }))).collect();
-        let part = Part {
-            functions: c.functions, main, arguments: c.arguments, derived: c.derived, suspends: c.suspends, strict: self.strict, apart: c.lazily,
-        };
-        let work = if ahead { Work::Ahead(self.ahead.add(part)) } else { Work::Here(Box::new(part)) };
-        Compiled { work, sources: c.sources, later }
+    /// What `c` compiled, with the function `main`. Other threads go on with what it left.
+    fn compiled(&self, c: Compiler<'_>, main: FuncId) -> Result<Compiled, String> {
+        let later = c.later.into_iter().map(|(id, function)| {
+            let (node, derived) = (function.function, function.derived());
+            let piece = Piece { front: self, function };
+            let ahead = !self.waits && self.count.fetch_add(1, Ordering::Relaxed) < MOST_AHEAD;
+            let piece = if ahead { self.pieces.add(piece) } else { self.pieces.keep(piece) };
+            (id, Left { piece, node, derived })
+        });
+        let later = later.collect();
+        let made = make(Part {
+            functions: c.functions, main, arguments: c.arguments, derived: c.derived, suspends: c.suspends, strict: self.strict, id: self.id, apart: c.lazily,
+        })?;
+        Ok(Compiled { made, sources: c.sources, later, at: main })
     }
+}
 
+impl Unit {
     /// The bytecode of the main function of `compiled`, and the helpers it calls. The chunk of `open`
     /// starts without a closure. `shown` is a function that function objects have already.
     fn write(
-        &self, i: &Interp, compiled: Compiled, open: Option<FuncId>, shown: Option<(FuncId, Rc<ast::Function>)>,
+        self: &Rc<Self>, i: &Interp, compiled: Compiled, open: Option<FuncId>, shown: Option<(FuncId, Rc<ast::Function>)>,
     ) -> Result<(Rc<Proto<JsLang>>, BTreeSet<&'static str>), String> {
-        let Compiled { work, sources, later } = compiled;
-        let made = match work {
-            Work::Ahead(piece) => self.ahead.take(piece).ok_or("a function that no thread finished")??,
-            Work::Here(part) => make(*part)?,
-        };
-        let Made { mut ready, layouts, symbols, helpers } = made;
+        let Compiled { made, sources, later, .. } = compiled;
+        let Made { mut drafts, writer, layouts, symbols, helpers } = made;
         let symbol = |name: Vec<u8>| {
             let key = std::str::from_utf8(&name).ok().and_then(|n| n.strip_prefix("Symbol."));
             let symbol = key.and_then(|k| crate::builtins::well_known_key(i, k)).and_then(|k| i.sym_from_key(&k));
             Ok((name, symbol.ok_or("a symbol that is not well known")?))
         };
         let symbols = symbols.into_iter().map(symbol).collect::<Result<_, String>>()?;
-        let target = Bytecode { i, id: self.id, sources, layouts, refs: RefCell::default(), symbols, open, later, empty: self.empty.clone(), shown };
-        let protos: Vec<Rc<Proto<JsLang>>> = ready.write(&target)?;
-        let main = protos.get(ready.module.init[0]).cloned().ok_or("a script without a main function")?;
+        let target = Bytecode { i, writer, unit: self, sources, layouts, symbols, open, later, shown };
+        let protos: Vec<Rc<Proto<JsLang>>> = drafts.finish(&target)?;
+        let main = protos.get(drafts.module.init[0]).cloned().ok_or("a script without a main function")?;
         Ok((main, helpers))
     }
 }
@@ -299,8 +350,12 @@ fn make(part: Part) -> Result<Made, String> {
             }
         }
     }
-    let ready = encode::Ready::new(module, &|_| false, &encode::Needs::new(compares, true), part.apart);
-    Ok(Made { ready, layouts, symbols, helpers })
+    let writer = Writer { id: part.id, refs: RefCell::default() };
+    let mut drafts = encode::Drafts::new(module, &writer, part.apart);
+    for f in &mut drafts.module.functions {
+        (f.code, f.locals) = (Vec::new(), Vec::new());
+    }
+    Ok(Made { drafts, writer, layouts, symbols, helpers })
 }
 
 /// The interpreter's `Eq` is `===`; `==` and SameValue are instructions of their own.
@@ -570,7 +625,7 @@ struct Refs {
     /// By instruction: arithmetic with update semantics, by the word after it.
     marks: BTreeMap<usize, (usize, Mark)>,
     templates: Vec<Template>,
-    literals: Vec<Literal>,
+    literals: Vec<Const>,
 }
 
 impl Refs {
@@ -599,20 +654,26 @@ impl Refs {
     }
 }
 
-/// What the encoder asks the interpreter for.
+/// What writes the operations of the interpreter, and what they refer to by number.
+struct Writer {
+    /// [`Unit::id`].
+    id: u32,
+    refs: RefCell<BTreeMap<FuncId, Refs>>,
+}
+
+/// The values of what a [`Writer`] wrote.
 struct Bytecode<'a> {
     i: &'a Interp,
-    id: u32,
-    sources: BTreeMap<FuncId, Rc<ast::Function>>,
+    writer: Writer,
+    unit: &'a Rc<Unit>,
+    sources: BTreeMap<FuncId, Source>,
     layouts: BTreeMap<FuncId, Layout>,
-    refs: RefCell<BTreeMap<FuncId, Refs>>,
     /// The well-known symbols the module names, from the interpreter that runs it.
     symbols: BTreeMap<Vec<u8>, Value>,
     /// The function whose chunk starts without a closure.
     open: Option<FuncId>,
-    /// The functions that are compiled when something calls them, and what stands for their chunk.
-    later: BTreeMap<FuncId, Rc<Later>>,
-    empty: Rc<Chunk>,
+    /// The functions that are compiled when something calls them.
+    later: BTreeMap<FuncId, Left>,
     /// A function that function objects have already.
     shown: Option<(FuncId, Rc<ast::Function>)>,
 }
@@ -661,7 +722,7 @@ fn offset(at: Position) -> u32 {
     }
 }
 
-impl Bytecode<'_> {
+impl Writer {
     /// The property key a text of the frontend spells: its constructor and private names become keys
     /// of the interpreter that no script can write.
     fn key<'t>(&self, text: &'t str) -> Cow<'t, str> {
@@ -739,28 +800,11 @@ impl Bytecode<'_> {
 
     /// The aux word of a container of constants.
     fn literal(&self, function: &Function, value: &Const) -> Result<u32, String> {
-        let made = match value {
-            Const::Spelled(text) => Literal::Spelled(Box::new(Spelled { text: text.clone(), again: Cell::new(false), made: OnceCell::new() })),
-            value => super::runtime::made(&|c| self.constant(c), value, &mut HashMap::new())?,
-        };
+        if !matches!(value, Const::Spelled(_)) && !holds(value) { return Err("a constant the interpreter has no value for".into()); }
         let mut all = self.refs.borrow_mut();
         let literals = &mut all.entry(function.origin).or_default().literals;
-        literals.push(made);
+        literals.push(value.clone());
         Ok(literals.len() as u32 - 1)
-    }
-
-    /// The function of the source that function objects of `f` have, without its chunk.
-    fn shown(&self, f: &Function, strict: bool) -> Rc<ast::Function> {
-        if let Some((_, shown)) = self.shown.as_ref().filter(|(id, _)| *id == f.origin) {
-            return shown.clone();
-        }
-        let mut func = match self.sources.get(&f.origin) {
-            Some(source) => source.without_body(),
-            None => ast::Function::synthetic(Some(f.name.clone()), Vec::new(), strict, true),
-        };
-        func.code = OnceCell::new();
-        func.fn_maps = OnceCell::new();
-        Rc::new(func)
     }
 
     fn mark(&self, function: &Function, at: usize, after: usize, mark: Mark) {
@@ -768,11 +812,36 @@ impl Bytecode<'_> {
     }
 }
 
-impl Target<JsLang> for Bytecode<'_> {
-    fn steps(&self) -> bool {
-        true
+/// Whether an `Op::Literal` can have it.
+fn holds(value: &Const) -> bool {
+    match value {
+        Const::List(items) => items.iter().all(holds),
+        Const::Map(pairs) => pairs.iter().all(|(k, v)| holds(k) && holds(v)),
+        Const::Nil | Const::Null | Const::Hole | Const::Bool(_) | Const::Num(_) | Const::Int(_) | Const::Int32(_) | Const::Float32(_)
+        | Const::Text(_) | Const::Big { .. } => true,
+        _ => false,
+    }
+}
+
+impl Bytecode<'_> {
+    fn literal(&self, value: &Const) -> Literal {
+        match value {
+            Const::Spelled(text) => Literal::Spelled(Box::new(Spelled { text: text.clone(), again: Cell::new(false), made: OnceCell::new() })),
+            value => super::runtime::made(&|c| self.constant(c), value, &mut HashMap::new()).expect("a constant that has a value"),
+        }
     }
 
+    /// The function of the source that function objects of `f` have, without its chunk.
+    fn shown(&self, f: &Function, strict: bool) -> Rc<ast::Function> {
+        if let Some((_, shown)) = self.shown.as_ref().filter(|(id, _)| *id == f.origin) {
+            return shown.clone();
+        }
+        let written = self.sources.get(&f.origin).and_then(|source| self.unit.front.facts.shown(source));
+        Rc::new(written.unwrap_or_else(|| ast::Function::synthetic(Some(f.name.clone()), Vec::new(), strict, true)))
+    }
+}
+
+impl Values<JsLang> for Bytecode<'_> {
     fn constant(&self, value: &Const) -> Result<Value, String> {
         Ok(match value {
             Const::Nil => Value::Undefined,
@@ -783,7 +852,7 @@ impl Target<JsLang> for Bytecode<'_> {
             Const::Int(n) => Value::Num(*n as f64),
             Const::Int32(n) => Value::Num(f64::from(*n)),
             Const::Float32(n) => Value::Num(f64::from(*n)),
-            Const::Text(_) => match self.text(value).unwrap_or_default() {
+            Const::Text(_) => match self.writer.text(value).unwrap_or_default() {
                 text => self.i.program_text(&text),
             },
             Const::Big { negative, magnitude } => {
@@ -802,27 +871,9 @@ impl Target<JsLang> for Bytecode<'_> {
         })
     }
 
-    fn small(&self, value: &Const) -> Option<i16> {
-        let Const::Num(n) = value else { return None };
-        let small = *n as i16;
-        (f64::from(small).to_bits() == n.to_bits()).then_some(small)
-    }
-
-    fn compares(&self, op: Compare) -> bool {
-        compares(op)
-    }
-
-    fn takes(&self, f: &Function, op: &Op) -> bool {
-        match op {
-            Op::GetField { .. } | Op::SetField { .. } | Op::DefineField { .. } | Op::GetGlobal { .. } | Op::SetGlobal { .. } | Op::Increment { .. } | Op::Yield { .. } => true,
-            Op::Return { .. } => f.traits.generator && f.traits.asynchronous,
-            _ => false,
-        }
-    }
-
     fn later(&self, module: &Module, function: FuncId) -> Option<Data> {
         let f = &module.functions[function];
-        let later = self.later.get(&f.origin)?;
+        let left = *self.later.get(&f.origin)?;
         let func = self.shown(f, true);
         let mut flags = 0;
         if func.is_strict {
@@ -831,23 +882,24 @@ impl Target<JsLang> for Bytecode<'_> {
         if func.is_arrow {
             flags |= FN_ARROW;
         }
-        if later.function.derived() {
+        if left.derived {
             flags |= FN_DERIVED;
         }
         if func.is_generator || func.is_async {
             flags |= FN_SUSPENDS;
         }
         let ir = IrFunction {
-            func, chunk: self.empty.clone(), cleanup: Box::default(), templates: Box::default(), literals: Box::default(), later: Some(later.clone()),
+            func, chunk: self.unit.empty.clone(), cleanup: Box::default(), templates: Box::default(), literals: Box::default(),
+            later: Some(Later { unit: self.unit.clone(), left }),
         };
         Some(Data::later(ir, flags))
     }
 
     fn data(&self, module: &Module, function: FuncId, placed: &Placed) -> Data {
         let f = &module.functions[function];
-        let mut refs = self.refs.borrow_mut().remove(&f.origin).unwrap_or_default();
+        let mut refs = self.writer.refs.borrow_mut().remove(&f.origin).unwrap_or_default();
         let templates = std::mem::take(&mut refs.templates).into_boxed_slice();
-        let literals = std::mem::take(&mut refs.literals).into_boxed_slice();
+        let literals = refs.literals.iter().map(|value| self.literal(value)).collect();
         let layout = self.layouts.get(&f.origin).copied().unwrap_or_default();
         let place = |at: usize, words: usize| placed.main.get(at).map(|&pc| pc + words);
         let mut calls = vec![u32::MAX; placed.end + 1];
@@ -905,6 +957,30 @@ impl Target<JsLang> for Bytecode<'_> {
             flags |= FN_PRIMED;
         }
         Data::ir(IrFunction { func, chunk, cleanup: cleanup.into_boxed_slice(), templates, literals, later: None }, flags, calls, marks)
+    }
+}
+
+impl Writes<JsLang> for Writer {
+    fn steps(&self) -> bool {
+        true
+    }
+
+    fn small(&self, value: &Const) -> Option<i16> {
+        let Const::Num(n) = value else { return None };
+        let small = *n as i16;
+        (f64::from(small).to_bits() == n.to_bits()).then_some(small)
+    }
+
+    fn compares(&self, op: Compare) -> bool {
+        compares(op)
+    }
+
+    fn takes(&self, f: &Function, op: &Op) -> bool {
+        match op {
+            Op::GetField { .. } | Op::SetField { .. } | Op::DefineField { .. } | Op::GetGlobal { .. } | Op::SetGlobal { .. } | Op::Increment { .. } | Op::Yield { .. } => true,
+            Op::Return { .. } => f.traits.generator && f.traits.asynchronous,
+            _ => false,
+        }
     }
 
     fn operation(&self, function: &Function, op: &Op, out: &mut Out<'_, JsLang>) -> Result<bool, String> {
@@ -1082,8 +1158,8 @@ impl Target<JsLang> for Bytecode<'_> {
                 let (a, b) = (byte(*callee)?, if args.open { 0 } else { count(args.regs.len())? });
                 out.abc(B::TailCall, a, b, 0);
                 self.site(function, at, false, 0);
-                // Where the frame stays after all, the call returns here.
-                out.abc(B::Return, a, 0, 0);
+                // Where the frame stays, the call returns here.
+                out.abc(B::Return, a, 2, 0);
             }
             Op::Construct { dst, class, args } => {
                 if !behind(*class, args) {

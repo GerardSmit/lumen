@@ -88,7 +88,7 @@ struct Split<'a> {
     live: &'a Live,
     sets: Sets,
     /// The value in every register where control arrives from more than one place.
-    into: Vec<Option<Vec<usize>>>,
+    into: Vec<Option<Vec<u32>>>,
     work: Vec<usize>,
     /// The exceptions, by the place and register of their handler.
     caught: BTreeMap<(usize, Reg), usize>,
@@ -103,15 +103,14 @@ impl Split<'_> {
     }
 
     /// Control continues at `to` with these values. `exception` replaces the one in its register.
-    fn arrive(&mut self, to: usize, state: &[usize], exception: Option<(Reg, usize)>) {
-        let value = |r: Reg| match exception { Some((at, id)) if at == r => id, _ => state[r] };
+    fn arrive(&mut self, to: usize, state: &[u32], exception: Option<(Reg, usize)>) {
+        let value = |r: Reg| match exception { Some((at, id)) if at == r => id as u32, _ => state[r] };
         let Some(old) = &self.into[to] else {
             self.into[to] = Some((0..state.len()).map(value).collect());
             self.work.push(to);
             return;
         };
-        let pairs: Vec<(usize, usize)> = self.live.into[to].iter().map(|r| (old[r], value(r))).filter(|(a, b)| a != b).collect();
-        for (a, b) in pairs { self.sets.join(a, b); }
+        for (a, b) in self.live.entering(to).map(|r| (old[r], value(r))).filter(|(a, b)| a != b) { self.sets.join(a as usize, b as usize); }
     }
 }
 
@@ -121,7 +120,7 @@ pub(super) fn split(w: &mut Work) -> Result<(), String> {
     let mut values = 0usize;
     for inst in &w.f.code { inst.op.visit(&mut |_, written| values += usize::from(written)); }
     if w.f.code.len().saturating_mul(values) >= HUGE { return Ok(()); }
-    let live = live::analyze(w)?;
+    let live = live::analyze(w, false)?;
     let (n, regs, params) = (w.f.code.len(), w.f.regs, w.f.params);
     let mut joins = vec![false; n + 1];
     for inst in &w.f.code {
@@ -131,12 +130,14 @@ pub(super) fn split(w: &mut Work) -> Result<(), String> {
     if let Some(h) = w.f.frame_handler { joins[h.at] = true; }
     let mut s = Split { live: &live, sets: Sets::default(), into: vec![None; n], work: vec![0], caught: BTreeMap::new() };
     let entry: Vec<usize> = (0..regs).map(|r| s.sets.add(r)).collect();
-    s.into[0] = Some(entry.clone());
+    s.into[0] = Some(entry.iter().map(|&id| id as u32).collect());
     // What every instruction names: the values of its registers, in `flat` at `spans[at]`.
     let (mut flat, mut spans, mut here): (Vec<(Reg, usize)>, Vec<(u32, u32)>, Vec<(Reg, usize)>) = (vec![], vec![(0, 0); n], vec![]);
     let mut lines: Vec<(usize, usize)> = vec![];
+    let mut state: Vec<u32> = vec![];
     while let Some(start) = s.work.pop() {
-        let Some(mut state) = s.into[start].clone() else { continue };
+        let Some(into) = &s.into[start] else { continue };
+        state.clone_from(into);
         let mut at = start;
         loop {
             let op = &w.f.code[at].op;
@@ -145,7 +146,7 @@ pub(super) fn split(w: &mut Work) -> Result<(), String> {
                 s.arrive(h.at, &state, Some((h.value, id)));
             }
             here.clear();
-            here.extend(live.uses[at].iter().map(|&r| (r, state[r])));
+            here.extend(live.uses[at].iter().map(|&r| (r, state[r] as usize)));
             if let Op::Enter { handler, value, .. } = *op {
                 let id = s.exception(handler, value);
                 here.push((value, id));
@@ -155,15 +156,15 @@ pub(super) fn split(w: &mut Work) -> Result<(), String> {
                 for &d in &live.defs[at] {
                     let id = named(&here, d).unwrap_or_else(|| s.sets.add(d));
                     here.push((d, id));
-                    state[d] = id;
+                    state[d] = id as u32;
                 }
             }
-            regs_mut(&mut w.f.code[at].op, &mut |r| if named(&here, *r).is_none() { here.push((*r, state[*r])); });
+            regs_mut(&mut w.f.code[at].op, &mut |r| if named(&here, *r).is_none() { here.push((*r, state[*r] as usize)); });
             let op = &w.f.code[at].op;
             let mut needs = runs(op);
             if let Op::ForInLoop { at, .. } = op { needs.push((*at, 4)); }
             for (first, len) in needs {
-                let ids: Vec<usize> = (first..first + len).map(|r| named(&here, r).unwrap_or(state[r])).collect();
+                let ids: Vec<usize> = (first..first + len).map(|r| named(&here, r).unwrap_or(state[r] as usize)).collect();
                 lines.extend(ids.windows(2).map(|p| (p[0], p[1])));
             }
             if let Some(&anchor) = w.anchors.get(&at) {

@@ -1,6 +1,6 @@
 //! Control-flow analyses: reverse postorder, dominators and natural-loop depth.
 
-use crate::ir::{Block, Function, Inst};
+use crate::ir::{Block, Function, Inst, InstData};
 
 /// Per-block lists in one allocation, indexed by block number.
 pub struct Adj {
@@ -118,39 +118,44 @@ impl Cfg {
         let n = func.blocks.len();
         let mut succs = Adj::with_blocks(n);
         let mut preds = Adj::with_blocks(n);
-        for &b in &func.layout {
+        // List where `b` goes, each block once, and count the ways into those. The offsets of the
+        // predecessors are unused until the prefix sum below: they have each target's last source,
+        // so a large branch table costs one pass, even with repeated targets.
+        let mut list = |b: Block, succs: &mut Adj| {
             let start = succs.items.len();
-            // The predecessor offsets are unused until the prefix sum below.
-            // Use them to mark each target's last source, so a large branch
-            // table costs one pass, even with repeated targets.
             let mark = b.0 + 1;
             for x in func.successors(b) {
-                let last = &mut preds.ranges[x.index()].0;
+                let (last, count) = &mut preds.ranges[x.index()];
                 if *last != mark {
                     *last = mark;
+                    *count += 1;
                     succs.items.push(x);
                 }
             }
             succs.ranges[b.index()] = (start as u32, (succs.items.len() - start) as u32);
-        }
+            start
+        };
 
-        let mut rpo = Vec::new();
+        let mut rpo = Vec::with_capacity(func.layout.len());
         // The same walk in preorder, with the preorder number of each block's tree parent.
-        let mut order: Vec<Block> = Vec::new();
-        let mut parent: Vec<u32> = Vec::new();
+        let mut order: Vec<Block> = Vec::with_capacity(func.layout.len());
+        let mut parent: Vec<u32> = Vec::with_capacity(func.layout.len());
         let mut visited = vec![false; n];
         if !func.layout.is_empty() {
             let entry = func.entry();
-            let mut stack = vec![(entry, 0usize, 0u32)];
+            // A block, which of the listed ones it goes to next, and its number.
+            let mut stack = vec![(entry, list(entry, &mut succs), 0u32)];
             order.push(entry);
             parent.push(0);
             visited[entry.index()] = true;
-            while let Some(&mut (b, ref mut i, number)) = stack.last_mut() {
-                if let Some(&s) = succs[b.index()].get(*i) {
-                    *i += 1;
+            while let Some(&mut (b, ref mut next, number)) = stack.last_mut() {
+                let (start, len) = succs.ranges[b.index()];
+                if *next < (start + len) as usize {
+                    let s = succs.items[*next];
+                    *next += 1;
                     if !visited[s.index()] {
                         visited[s.index()] = true;
-                        stack.push((s, 0, order.len() as u32));
+                        stack.push((s, list(s, &mut succs), order.len() as u32));
                         order.push(s);
                         parent.push(number);
                     }
@@ -166,11 +171,6 @@ impl Cfg {
             rpo_index[b.index()] = i;
         }
 
-        for &b in &rpo {
-            for &s in &succs[b.index()] {
-                preds.ranges[s.index()].1 += 1;
-            }
-        }
         let mut total = 0u32;
         for r in &mut preds.ranges {
             r.0 = total;
@@ -178,8 +178,10 @@ impl Cfg {
             r.1 = 0;
         }
         preds.items = vec![Block(0); total as usize];
-        for &b in &rpo {
+        let mut forward = true;
+        for (i, &b) in rpo.iter().enumerate() {
             for &s in &succs[b.index()] {
+                forward &= rpo_index[s.index()] > i;
                 let r = &mut preds.ranges[s.index()];
                 preds.items[(r.0 + r.1) as usize] = b;
                 r.1 += 1;
@@ -187,11 +189,7 @@ impl Cfg {
         }
 
         let mut idom: Vec<Option<Block>> = vec![None; n];
-        // Where every edge leads forward, one pass sees each block after all its predecessors.
-        let forward = rpo
-            .iter()
-            .enumerate()
-            .all(|(i, b)| preds[b.index()].iter().all(|p| rpo_index[p.index()] < i));
+        // Where every edge        let mut idom: Vec<Option<Block>> = vec![None; n];
         // In the preorder of the walk, a block's number exceeds its dominators'.
         for (&b, &d) in order.iter().zip(&immediate_dominators(&order, parent, &preds)) {
             idom[b.index()] = Some(order[d as usize]);
@@ -260,6 +258,22 @@ impl Cfg {
         }
         let (pa, pb) = (self.dom_pre[a.index()], self.dom_pre[b.index()]);
         pa <= pb && pb < pa + self.dom_size[a.index()]
+    }
+
+    /// The number of `b` in a walk of the dominator tree that has a block before those below it, in the
+    /// order of [`Cfg::cached_dom_children`], and the first number after those.
+    pub(crate) fn dom_span(&self, b: Block) -> (u32, u32) {
+        let start = self.dom_pre[b.index()];
+        (start, start + self.dom_size[b.index()])
+    }
+
+    /// Whether every cycle has one block that all ways into it come through.
+    pub(crate) fn is_reducible(&self) -> bool {
+        self.forward
+            || self.rpo.iter().all(|&b| {
+                let back = |p: &&Block| self.rpo_index[p.index()] >= self.rpo_index[b.index()];
+                self.preds[b.index()].iter().filter(back).all(|&p| self.dominates(b, p))
+            })
     }
 
     /// The nearest block dominating both `a` and `b` (both reachable).
@@ -523,8 +537,8 @@ pub fn rarely_run(f: &Function, cfg: &Cfg, order: &[Block]) -> Vec<bool> {
 }
 
 /// A rare path that is the only way through is not rare: where every way on from a block that is
-/// not rare is marked cold, the cheapest one is unmarked, up to where the ways end (a latch, for the
-/// ways around a loop, and a return).
+/// not rare comes to a cold one, one of them is unmarked, up to where the ways end (a latch, for the
+/// ways around a loop, and a return). That is the cheapest one, of those that do something before.
 pub(crate) fn warm_only_ways(f: &mut Function, cfg: &Cfg) {
     if !f.layout.iter().any(|b| f.blocks[b.index()].cold) {
         return;
@@ -535,7 +549,9 @@ pub(crate) fn warm_only_ways(f: &mut Function, cfg: &Cfg) {
         warm: vec![false; f.blocks.len()],
     };
     for lp in cfg.natural_loops() {
-        ways.unmark(f, cfg, &lp.blocks, &lp.latches);
+        if lp.blocks.iter().any(|b| f.blocks[b.index()].cold) {
+            ways.unmark(f, cfg, &lp.blocks, &lp.latches);
+        }
     }
     ways.unmark(f, cfg, &cfg.rpo, &[]);
 }
@@ -576,16 +592,19 @@ impl Ways {
             if !self.warm[b.index()] {
                 continue;
             }
-            let on: Vec<Block> = self.onward(f, cfg, b).collect();
             let mut any = false;
-            for &s in &on {
-                if !self.leads_to_cold(f, cfg, s) {
+            for s in f.successors(b) {
+                if self.is_onward(cfg, b, s) && !self.leads_to_cold(f, cfg, s) {
                     self.warm[s.index()] = true;
                     any = true;
                 }
             }
-            let best = on.into_iter().min_by_key(|s| self.cost[s.index()]).filter(|s| self.cost[s.index()] != u64::MAX);
-            if let Some(s) = best.filter(|_| !any && !ends.contains(&b)) {
+            if any || ends.contains(&b) {
+                continue;
+            }
+            let ends_somewhere = self.onward(f, cfg, b).filter(|s| self.cost[s.index()] != u64::MAX);
+            let best = ends_somewhere.min_by_key(|&s| (self.starts_cold(f, cfg, s), self.cost[s.index()]));
+            if let Some(s) = best {
                 f.blocks[s.index()].cold = false;
                 self.warm[s.index()] = true;
             }
@@ -599,7 +618,23 @@ impl Ways {
 
     /// The blocks after `b` that are no way back.
     fn onward<'a>(&'a self, f: &'a Function, cfg: &'a Cfg, b: Block) -> impl Iterator<Item = Block> + 'a {
-        f.successors(b).filter(move |s| self.inside[s.index()] && cfg.rpo_index[s.index()] > cfg.rpo_index[b.index()])
+        f.successors(b).filter(move |&s| self.is_onward(cfg, b, s))
+    }
+
+    fn is_onward(&self, cfg: &Cfg, b: Block, s: Block) -> bool {
+        self.inside[s.index()] && cfg.rpo_index[s.index()] > cfg.rpo_index[b.index()]
+    }
+
+    /// Whether `b` is cold, or only the edge to such a block.
+    fn starts_cold(&self, f: &Function, cfg: &Cfg, mut b: Block) -> bool {
+        while !f.blocks[b.index()].cold {
+            let only = f.terminator(b).is_some_and(|t| f.blocks[b.index()].insts.first() == Some(&t) && f.inst(t).successors().len() == 1);
+            match self.onward(f, cfg, b).next() {
+                Some(s) if only => b = s,
+                _ => return false,
+            }
+        }
+        true
     }
 
     /// Whether `b` is cold, or goes to a cold block whatever happens (the miss edge of a guard).
@@ -622,10 +657,20 @@ impl Ways {
 fn marked_paths(f: &Function, cfg: &Cfg) -> Vec<bool> {
     let mut marked = vec![false; f.blocks.len()];
     for &b in &cfg.rpo {
-        marked[b.index()] =
-            f.blocks[b.index()].cold || cfg.idom[b.index()].is_some_and(|d| marked[d.index()]);
+        marked[b.index()] = f.blocks[b.index()].cold
+            || cfg.idom[b.index()].is_some_and(|d| marked[d.index()])
+            || only_from(cfg, b, |p| marked[p.index()]);
     }
     marked
+}
+
+/// Whether all ways to `b` but those back to a loop come from blocks that `of` holds for.
+fn only_from(cfg: &Cfg, b: Block, of: impl Fn(Block) -> bool) -> bool {
+    let mut before = cfg.preds[b.index()]
+        .iter()
+        .filter(|p| cfg.is_reachable(**p) && cfg.rpo_index[p.index()] < cfg.rpo_index[b.index()])
+        .peekable();
+    before.peek().is_some() && before.all(|&p| of(p))
 }
 
 /// Blocks marked cold by the front end and those they dominate, in `order`.
@@ -638,7 +683,7 @@ pub fn marked_cold(f: &Function, cfg: &Cfg, order: &[Block]) -> Vec<bool> {
     cold
 }
 
-/// The blocks of `lp` an iteration rarely runs: marked cold, only reached through such a block, or
+/// The blocks of `lp` an iteration rarely runs: marked cold, only reached through such blocks, or
 /// only leading to such blocks (a guard's miss edge through a jump).
 pub(crate) fn rare_in_loop(f: &Function, cfg: &Cfg, lp: &Loop) -> Vec<bool> {
     let mut inside = vec![false; f.blocks.len()];
@@ -648,7 +693,9 @@ pub(crate) fn rare_in_loop(f: &Function, cfg: &Cfg, lp: &Loop) -> Vec<bool> {
     let mut rare = vec![false; f.blocks.len()];
     for &b in &lp.blocks {
         let up = cfg.idom[b.index()].filter(|&d| d != b && inside[d.index()]);
-        rare[b.index()] = f.blocks[b.index()].cold || up.is_some_and(|d| rare[d.index()]);
+        rare[b.index()] = f.blocks[b.index()].cold
+            || up.is_some_and(|d| rare[d.index()])
+            || b != lp.header && only_from(cfg, b, |p| rare[p.index()]);
     }
     loop {
         let mut more = false;
@@ -669,6 +716,103 @@ pub(crate) fn rare_in_loop(f: &Function, cfg: &Cfg, lp: &Loop) -> Vec<bool> {
     }
 }
 
+/// What of the iterations of a loop runs a block at most for the block to be one that few run: tried
+/// in this order.
+const FEW: [f32; 2] = [1.0 / 4.0, 1.0 / 16.0];
+
+/// What of its iterations may come to those blocks at most.
+const LEAVE: f32 = 1.0 / 5.0;
+
+/// The blocks of `lp` that few of its iterations run, by what is known of its branches
+/// ([`crate::ir::BlockData::share`]). A way nothing is known of counts as always taken, one from a
+/// block that is `rare` ([`rare_in_loop`]) as never, and a loop inside as left by each of its ways out
+/// whenever it is entered.
+pub(crate) fn seldom_in_loop(f: &Function, cfg: &Cfg, lp: &Loop, rare: &[bool]) -> Option<(Vec<bool>, f32)> {
+    const NONE: u32 = u32::MAX;
+    let n = f.blocks.len();
+    if lp.blocks.iter().all(|b| f.blocks[b.index()].share == 0) {
+        return None;
+    }
+    let mut inside = vec![false; n];
+    for b in &lp.blocks {
+        inside[b.index()] = true;
+    }
+    // The innermost loop inside of `lp` that a block is in, and the one around that, by header.
+    let (mut inner, mut around) = (vec![NONE; n], vec![NONE; n]);
+    for l in cfg.natural_loops().iter().filter(|l| l.header != lp.header && inside[l.header.index()]) {
+        let h = l.header.index() as u32;
+        for b in &l.blocks {
+            match inner[b.index()] {
+                NONE => inner[b.index()] = h,
+                i if i == b.index() as u32 && around[b.index()] == NONE => around[b.index()] = h,
+                _ => {}
+            }
+        }
+    }
+    let within = |mut l: u32, of: u32| {
+        while l != NONE && l != of {
+            l = around[l as usize];
+        }
+        l == of
+    };
+    let share = |p: Block, b: Block| {
+        let known = |b: Block| match f.blocks[b.index()].share {
+            s if s != 0 && cfg.preds[b.index()].len() == 1 => Some(f32::from(s) / 16.0),
+            _ => None,
+        };
+        let Some(InstData::Brif { then, else_, .. }) = f.terminator(p).map(|t| f.inst(t)) else { return 1.0 };
+        if then.block == else_.block {
+            return 1.0;
+        }
+        let other = if then.block == b { else_.block } else { then.block };
+        known(b).or_else(|| known(other).map(|s| 1.0 - s)).unwrap_or(1.0)
+    };
+    // The outermost loop inside of `lp` that has `p` but not `b`.
+    let left = |p: Block, b: Block| {
+        let mut from = inner[p.index()];
+        if from == NONE || within(inner[b.index()], from) {
+            return None;
+        }
+        while around[from as usize] != NONE && !within(inner[b.index()], around[from as usize]) {
+            from = around[from as usize];
+        }
+        Some(from as usize)
+    };
+    let mut often = vec![0f32; n];
+    often[lp.header.index()] = 1.0;
+    for &b in lp.blocks[1..].iter().filter(|b| !rare[b.index()]) {
+        let mut sum = 0.0;
+        for &p in cfg.preds[b.index()].iter().filter(|p| inside[p.index()] && cfg.rpo_index[p.index()] < cfg.rpo_index[b.index()]) {
+            sum += match left(p, b) {
+                Some(header) => often[header],
+                None => often[p.index()] * share(p, b),
+            };
+        }
+        // Ways that nothing is known of add up to more than there is where they join.
+        let above = cfg.idom[b.index()].expect("a reachable block");
+        let most = often[left(above, b).unwrap_or(above.index())];
+        often[b.index()] = f32::min(sum, most);
+    }
+    let top = |b: Block| {
+        let (mut top, mut l) = (b.index(), inner[b.index()]);
+        while l != NONE {
+            (top, l) = (l as usize, around[l as usize]);
+        }
+        top
+    };
+    FEW.into_iter().find_map(|few| {
+        let mut seldom = vec![false; n];
+        let known = lp.blocks[1..].iter().filter(|b| !rare[b.index()]);
+        known.for_each(|&b| seldom[b.index()] = often[top(b)] <= few);
+        let mut leave = 0.0;
+        for &b in lp.blocks.iter().filter(|b| seldom[b.index()]) {
+            let into = cfg.preds[b.index()].iter().filter(|p| inside[p.index()] && !seldom[p.index()]);
+            leave += into.map(|&p| often[top(p)] * share(p, b)).sum::<f32>();
+        }
+        (leave > 0.0 && leave <= LEAVE).then_some((seldom, leave))
+    })
+}
+
 /// Lower priority than the loop body, or explicitly marked cold. When
 /// every block leads to an exit only the explicit marks distinguish paths.
 pub(crate) fn slow_paths(f: &Function, cfg: &Cfg) -> Vec<bool> {
@@ -686,7 +830,6 @@ pub(crate) fn slow_paths(f: &Function, cfg: &Cfg) -> Vec<bool> {
 /// cycle. No path to such an edge is exit-only. All remaining successors
 /// are known in one backwards traversal, independent of layout order.
 pub fn cold_blocks(f: &Function, cfg: &Cfg, order: &[Block]) -> Vec<bool> {
-    use crate::ir::InstData;
     let mut cold = vec![false; f.blocks.len()];
     for &b in order {
         cold[b.index()] = cfg.is_reachable(b)

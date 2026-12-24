@@ -12,7 +12,7 @@ use crate::bytecode::jit::profile::note_branch;
 use crate::bytecode::jit::{improve, leave_out, leaving, lose, settled, unsteady, wider, RecordMake, Sample, SequenceSpec, AGAIN_WORD};
 use crate::bytecode::jit::translate::table::seen_elem_path;
 use crate::bytecode::Insn;
-use lumen_codegen::ir::ValueDef;
+use lumen_common::fasthash::FastMap;
 use lumen_codegen::InstData;
 use std::cell::RefCell;
 use std::rc::Weak;
@@ -111,6 +111,8 @@ pub(in crate::bytecode::jit::translate) struct Stretching {
     loose: bool,
     /// Whether another try with one more of these set evaluates the instruction in another way.
     another_way: Rc<Cell<bool>>,
+    /// The tags that words had where they come from.
+    pub(super) tags: FastMap<V, u32>,
     /// The instruction each cell that was not made is made under.
     pub(super) cells: Vec<usize>,
     pub(super) fns: Vec<MadeFn>,
@@ -165,6 +167,7 @@ impl Stretching {
             wider: false,
             loose: false,
             another_way: Rc::default(),
+            tags: FastMap::default(),
             cells: Vec::new(),
             fns: Vec::new(),
             points: Vec::new(),
@@ -723,7 +726,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             return true;
         }
         match i.op() {
-            Some(Op::PushHandler | Op::PopHandler) => self.an.handlers.is_empty(),
+            Some(Op::PushHandler | Op::PopHandler) => self.p.regions.is_none(),
             Some(Op::SetIndex) => L::JIT_TABLE.is_some() || L::JIT_ELEM.and_then(|e| e.set_num_fn(false)).is_none(),
             Some(Op::IterNext) => {
                 // SAFETY: a `VmValue` starts with its tag.
@@ -850,12 +853,11 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// same ones pending and one place to go back to.
     pub(super) fn merges(&mut self, body: &Body<'_, L>, edges: &mut [(Block, State)], at: usize) -> Option<bool> {
         let one = &edges[0].1;
-        let handled = edges[1..].iter().all(|(_, s)| s.handlers == one.handlers && s.popped == one.popped);
         let same = edges[1..].iter().all(|(_, s)| {
             s.writes.len() == one.writes.len() && s.writes.iter().zip(&one.writes).all(|(x, y)| x.same(*y)) && s.point == one.point
         });
         let apart = !same || edges.iter().any(|(_, s)| s.fresh);
-        if !handled || (apart && !(self.stretch.on && body.resumes())) {
+        if apart && !(self.stretch.on && body.resumes()) {
             return None;
         }
         let n = one.env.len();
@@ -967,14 +969,6 @@ impl<L: Lang> Tr<'_, '_, L> {
             };
             outs.push((r, out));
         }
-        let handlers = !s.handlers.is_empty() || s.popped != 0;
-        let entered = if handlers { self.an.handlers.get(first)?.checked_sub(s.popped)? } else { 0 };
-        if !s.handlers.is_empty() {
-            let depth = self.handlers_after(entered + s.handlers.len() as u32);
-            let most = self.fb.load(PTR_MEM, self.th, self.lay.t_hcap);
-            let room = self.fb.icmp(IntCC::Ule, depth, most);
-            self.guard_or(room, bail);
-        }
         let mut after = s.clone();
         for (n, &(r, x)) in recs.iter().enumerate() {
             let words = Self::words()?;
@@ -1039,14 +1033,6 @@ impl<L: Lang> Tr<'_, '_, L> {
             };
             let var = self.var_of(r, kind)?;
             self.fb.def_var(var, v);
-        }
-        if handlers {
-            for (k, &(a, catch)) in s.handlers.iter().enumerate() {
-                let at = self.handlers_after(entered + k as u32);
-                self.enter_handler(at, a, catch);
-            }
-            let depth = self.handlers_after(entered + s.handlers.len() as u32);
-            self.fb.store(PTR_MEM, self.th, depth, self.lay.t_hlen);
         }
         self.an.leader[to] = true;
         self.goto(t);
@@ -1155,12 +1141,13 @@ impl<L: Lang> Tr<'_, '_, L> {
         let known = self.spec.trivial | self.inline_handles_of(lay);
         let [pos, neg] = tag_tables(&lay, known)?;
         let isn = self.word_is_num(lay, w);
-        let shift = self.i64c(lay.tag_shift as i64 - 2);
-        let at = self.fb.binary(BinaryOp::Ushr, w, shift);
+        let top = self.top_of(lay, w);
+        let two = self.i64c(2);
+        let at = self.fb.binary(BinaryOp::Ishl, top, two);
         let nibble = self.i64c(15 << 2);
         let at = self.fb.binary(BinaryOp::Band, at, nibble);
-        let zero = self.i64c(0);
-        let minus = self.fb.icmp(IntCC::Slt, w, zero);
+        let sign = self.i64c(1 << (63 - lay.tag_shift));
+        let minus = self.fb.icmp(IntCC::Uge, top, sign);
         let (pos, neg) = (self.i64c(pos as i64), self.i64c(neg as i64));
         let table = self.fb.select(minus, neg, pos);
         let tag = self.fb.binary(BinaryOp::Ushr, table, at);

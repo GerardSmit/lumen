@@ -221,6 +221,152 @@ pub fn float_rem_whole(fb: &mut FunctionBuilder<'_>, x: Value, y: Value, miss: B
     fb.binary(BinaryOp::Fcopysign, rf, x)
 }
 
+/// The remainder of two doubles, the sign that of `x` (C's `fmod`), exact. Quotients from 2^26 on,
+/// an infinite or zero divisor and what is no number continue at `miss`.
+pub fn float_rem(fb: &mut FunctionBuilder<'_>, x: Value, y: Value, miss: Block) -> Value {
+    let (parts, done) = (fb.create_block(), fb.create_block());
+    let out = fb.append_block_param(done, Type::F64);
+    let whole = float_rem_whole(fb, x, y, parts);
+    fb.jump(done, &[whole]);
+    fb.switch_to_block(parts);
+    // The upper 27 bits of the divisor and the rest: a quotient of 26 bits times either is exact, and
+    // so are both differences, the last one being the remainder or, where the quotient was rounded
+    // up, the divisor below it.
+    let bits = fb.convert(ConvOp::Bitcast, Type::I64, y);
+    let mask = fb.iconst(Type::I64, !0x3ff_ffff);
+    let bits = fb.binary(BinaryOp::Band, bits, mask);
+    let high = fb.convert(ConvOp::Bitcast, Type::F64, bits);
+    let low = fb.binary(BinaryOp::Fsub, y, high);
+    let q = fb.binary(BinaryOp::Fdiv, x, y);
+    let q = fb.unary(UnaryOp::Trunc, q);
+    let p = fb.binary(BinaryOp::Fmul, q, high);
+    let r = fb.binary(BinaryOp::Fsub, x, p);
+    let p = fb.binary(BinaryOp::Fmul, q, low);
+    let r = fb.binary(BinaryOp::Fsub, r, p);
+    // As the remainder of magnitudes.
+    let (zero, one) = (fb.f64const(0.0), fb.f64const(1.0));
+    let sign = fb.binary(BinaryOp::Fcopysign, one, x);
+    let r = fb.binary(BinaryOp::Fmul, r, sign);
+    let size = fb.unary(UnaryOp::Fabs, y);
+    let below = fb.fcmp(FloatCC::Lt, r, zero);
+    let up = fb.binary(BinaryOp::Fadd, r, size);
+    let r = fb.select(below, up, r);
+    let few = magnitude_below(fb, q, 67108864.0);
+    let fits = fb.fcmp(FloatCC::Lt, r, size);
+    let ok = fb.binary(BinaryOp::Band, few, fits);
+    fb.guard(ok, miss);
+    let r = fb.binary(BinaryOp::Fcopysign, r, x);
+    fb.jump(done, &[r]);
+    fb.switch_to_block(done);
+    out
+}
+
+/// The whole number nearest to the double `x`, up from halfway between two; a zero has its sign.
+pub fn half_up(fb: &mut FunctionBuilder<'_>, x: Value) -> Value {
+    let below = fb.unary(UnaryOp::Floor, x);
+    let part = fb.binary(BinaryOp::Fsub, x, below);
+    let (half, one) = (fb.f64const(0.5), fb.f64const(1.0));
+    let up = fb.fcmp(FloatCC::Ge, part, half);
+    let above = fb.binary(BinaryOp::Fadd, below, one);
+    let near = fb.select(up, above, below);
+    fb.binary(BinaryOp::Fcopysign, near, x)
+}
+
+/// The sine or, with `cosine`, the cosine of the double `x`: what [`lumen_common::float::trig`]
+/// computes, operation by operation. The angles it leaves to `libm` continue at `miss`.
+pub fn sine(fb: &mut FunctionBuilder<'_>, x: Value, cosine: bool, miss: Block) -> Value {
+    use lumen_common::float::trig::*;
+    use BinaryOp::{Fadd, Fmul, Fsub};
+    let quarters = fb.f64const(PER_QUARTER);
+    let n = fb.binary(Fmul, x, quarters);
+    let n = fb.unary(UnaryOp::Nearest, n);
+    let (quarter, rest) = (fb.f64const(QUARTER), fb.f64const(QUARTER_REST));
+    let turned = fb.binary(Fmul, n, quarter);
+    let r = fb.binary(Fsub, x, turned);
+    let rest = fb.binary(Fmul, n, rest);
+    let y = fb.binary(Fsub, r, rest);
+    let size = fb.unary(UnaryOp::Fabs, x);
+    let left = fb.unary(UnaryOp::Fabs, y);
+    let (large, least) = (fb.f64const(LARGE), fb.f64const(LEAST_LEFT));
+    let least = fb.binary(Fmul, size, least);
+    let small = fb.fcmp(FloatCC::Lt, size, large);
+    let enough = fb.fcmp(FloatCC::Ge, left, least);
+    let ok = fb.binary(BinaryOp::Band, small, enough);
+    fb.guard(ok, miss);
+    let tail = fb.binary(Fsub, r, y);
+    let tail = fb.binary(Fsub, tail, rest);
+    let quarter = fb.convert(ConvOp::ToSint, Type::I32, n);
+
+    let z = fb.binary(Fmul, y, y);
+    let w = fb.binary(Fmul, z, z);
+    // `a + z * b`.
+    let step = |fb: &mut FunctionBuilder<'_>, a: f64, b: Value| {
+        let a = fb.f64const(a);
+        let b = fb.binary(Fmul, z, b);
+        fb.binary(Fadd, a, b)
+    };
+    let half = fb.f64const(0.5);
+    let one = fb.iconst(Type::I32, 1);
+    let odd = fb.binary(BinaryOp::Band, quarter, one);
+    let (of_sine, of_cosine, join) = (fb.create_block(), fb.create_block(), fb.create_block());
+    let part = fb.append_block_param(join, Type::F64);
+    let (odd_part, even_part) = if cosine { (of_sine, of_cosine) } else { (of_cosine, of_sine) };
+    fb.brif(odd, odd_part, &[], even_part, &[]);
+
+    fb.switch_to_block(of_sine);
+    let last = fb.f64const(SINE[3]);
+    let low = step(fb, SINE[2], last);
+    let low = step(fb, SINE[1], low);
+    let last = fb.f64const(SINE[5]);
+    let high = step(fb, SINE[4], last);
+    let zw = fb.binary(Fmul, z, w);
+    let high = fb.binary(Fmul, zw, high);
+    let r = fb.binary(Fadd, low, high);
+    let v = fb.binary(Fmul, z, y);
+    let first = fb.f64const(SINE[0]);
+    let first = fb.binary(Fmul, v, first);
+    let vr = fb.binary(Fmul, v, r);
+    let t = fb.binary(Fmul, half, tail);
+    let t = fb.binary(Fsub, t, vr);
+    let t = fb.binary(Fmul, z, t);
+    let t = fb.binary(Fsub, t, tail);
+    let t = fb.binary(Fsub, t, first);
+    let sine = fb.binary(Fsub, y, t);
+    fb.jump(join, &[sine]);
+
+    fb.switch_to_block(of_cosine);
+    let last = fb.f64const(COSINE[2]);
+    let low = step(fb, COSINE[1], last);
+    let low = step(fb, COSINE[0], low);
+    let low = fb.binary(Fmul, z, low);
+    let last = fb.f64const(COSINE[5]);
+    let high = step(fb, COSINE[4], last);
+    let high = step(fb, COSINE[3], high);
+    let ww = fb.binary(Fmul, w, w);
+    let high = fb.binary(Fmul, ww, high);
+    let r = fb.binary(Fadd, low, high);
+    let whole = fb.f64const(1.0);
+    let h = fb.binary(Fmul, half, z);
+    let near = fb.binary(Fsub, whole, h);
+    let t = fb.binary(Fsub, whole, near);
+    let t = fb.binary(Fsub, t, h);
+    let zr = fb.binary(Fmul, z, r);
+    let yt = fb.binary(Fmul, y, tail);
+    let u = fb.binary(Fsub, zr, yt);
+    let t = fb.binary(Fadd, t, u);
+    let cos = fb.binary(Fadd, near, t);
+    fb.jump(join, &[cos]);
+
+    // The sign, one or minus one, as a factor: a branch on it would often go the unexpected way.
+    fb.switch_to_block(join);
+    let turned = if cosine { fb.binary(BinaryOp::Iadd, quarter, one) } else { quarter };
+    let two = fb.iconst(Type::I32, 2);
+    let flips = fb.binary(BinaryOp::Band, turned, two);
+    let sign = fb.binary(BinaryOp::Isub, one, flips);
+    let sign = fb.convert(ConvOp::FromSint, Type::F64, sign);
+    fb.binary(Fmul, part, sign)
+}
+
 // ---- numbers and integers -----------------------------------------------------------------
 
 /// Whether the I64 `i` is within `lo..=hi`.

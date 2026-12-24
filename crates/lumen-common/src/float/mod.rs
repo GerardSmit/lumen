@@ -21,6 +21,8 @@ mod norm;
 #[cfg(feature = "hosted")]
 mod normal;
 mod shortest;
+#[cfg(feature = "hosted")]
+pub mod trig;
 #[cfg(any(feature = "printf", feature = "portable-numbers-text"))]
 pub mod text;
 

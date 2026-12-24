@@ -460,6 +460,23 @@ impl Chunk {
         })
     }
 
+    /// A chunk like this one with empty caches, open for a closure.
+    #[cfg(feature = "compiler")]
+    pub(crate) fn again(&self) -> Rc<Chunk> {
+        let caches = self.ops.len();
+        Rc::new(Chunk {
+            ops: self.ops.clone(),
+            names: self.names.clone(),
+            positions: self.positions.clone(),
+            name_caches: vec![std::cell::Cell::new(NameIc::EMPTY); caches],
+            name_chains: vec![std::cell::Cell::new(NameChain::EMPTY); caches],
+            name_paths: (0..caches).map(|_| std::cell::RefCell::new(None)).collect(),
+            name_pins: std::cell::RefCell::new(vec![None; caches]),
+            shared: std::cell::OnceCell::new(),
+            ..*self
+        })
+    }
+
     /// Give a chunk [`Chunk::for_ir`] left open the closure that runs it.
     #[cfg(feature = "compiler")]
     pub(crate) fn close(&self, closure: lumen_vm::bytecode::Closure<shared::JsLang>) {
@@ -1046,9 +1063,9 @@ impl Chunk {
             return None;
         }
         for hop in 0..depth {
-            // SAFETY: `word` is the anchor (held by the caller's env chain) or a parent of a
-            // scope just borrowed, which owns it; no JS runs during this walk.
-            let scope = unsafe { &*word }.try_borrow().ok()?;
+            // SAFETY: `word` is the anchor (held by the caller's env chain) or a parent of the
+            // scope before, which owns it; nothing changes during this walk.
+            let scope = unsafe { (*word).try_borrow_unguarded() }.ok()?;
             let want = if hop == 0 { ic.gen } else { chain.gens[hop - 1] };
             if scope.vars.generation() != want {
                 return None;
@@ -1058,10 +1075,12 @@ impl Chunk {
         if word != Rc::as_ptr(&i.global_env) {
             return None;
         }
-        if i.global_env.try_borrow().ok()?.vars.generation() != ic.act_gen {
+        // SAFETY: as above.
+        if unsafe { i.global_env.try_borrow_unguarded() }.ok()?.vars.generation() != ic.act_gen {
             return None;
         }
-        let g = i.global.borrow();
+        // SAFETY: as above.
+        let g = unsafe { i.global.try_borrow_unguarded() }.ok()?;
         if !matches!(g.exotic, crate::value::Exotic::None) || g.props.shape() != (ic.binding >> 32) as u32 {
             return None;
         }

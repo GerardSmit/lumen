@@ -2,27 +2,30 @@
 //!
 //! Dynamic values are told apart by comparing and masking small tag numbers, and each operation
 //! tests its operands again. A value known to be one of a few numbers answers later tests; one
-//! known to be a single number is that constant.
+//! known to be a single number, however large, is that constant.
 
 use super::const_of;
 use crate::ir::*;
 use lumen_common::fasthash::FastMap;
 
-/// The numbers below 64 by bit, and whether any larger one is possible.
+/// The numbers below 64 by bit, and whether any larger one is possible: `one`, when it can only be that.
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Set {
     small: u64,
     large: bool,
+    one: Option<u64>,
 }
 
-const ANY: Set = Set { small: u64::MAX, large: true };
+const ANY: Set = Set { small: u64::MAX, large: true, one: None };
 
 /// A condition that depends on one value: true for the numbers in `small`, false for the others
-/// below 64, and `large` (when known) for all from 64 on.
+/// below 64, and `large` (when known) for all from 64 on. `one`: whether it tells that number, from 64
+/// on, from all others, and is true for it.
 struct Test {
     value: Value,
     small: u64,
     large: Option<bool>,
+    one: Option<(u64, bool)>,
 }
 
 /// What is known in the current dominator scope.
@@ -67,8 +70,14 @@ fn bit_of(func: &Function, v: Value) -> Option<(Value, u64)> {
     Some((root(func, n), k))
 }
 
+/// A number of the width of `v`.
+fn of_width(func: &Function, v: Value, n: u64) -> u64 {
+    if func.value_type(v) == Type::I32 { n as u32 as u64 } else { n }
+}
+
 fn test(func: &Function, cc: IntCC, args: [Value; 2]) -> Option<Test> {
-    let c = const_of(func, args[1])?;
+    let c = of_width(func, args[1], const_of(func, args[1])?);
+    let mut one = None;
     let (value, small, large) = match cc {
         IntCC::Eq | IntCC::Ne => {
             if let (0, Some((value, k))) = (c, bit_of(func, args[0])) {
@@ -76,6 +85,7 @@ fn test(func: &Function, cc: IntCC, args: [Value; 2]) -> Option<Test> {
             } else if c < 64 {
                 (root(func, args[0]), 1 << c, Some(false))
             } else {
+                one = Some((c, cc == IntCC::Eq));
                 (root(func, args[0]), 0, None)
             }
         }
@@ -85,9 +95,9 @@ fn test(func: &Function, cc: IntCC, args: [Value; 2]) -> Option<Test> {
     };
     let negated = matches!(cc, IntCC::Ne | IntCC::Uge | IntCC::Ugt);
     Some(if negated {
-        Test { value, small: !small, large: large.map(|l| !l) }
+        Test { value, small: !small, large: large.map(|l| !l), one }
     } else {
-        Test { value, small, large }
+        Test { value, small, large, one }
     })
 }
 
@@ -113,9 +123,11 @@ impl Sets {
         let Some(t) = test(func, cc, args) else { return };
         let old = self.known.get(&t.value).copied();
         let was = old.unwrap_or(ANY);
+        let large = was.large && t.large.is_none_or(|l| l == truth);
         let now = Set {
             small: was.small & if truth { t.small } else { !t.small },
-            large: was.large && t.large.is_none_or(|l| l == truth),
+            large,
+            one: t.one.filter(|&(_, is)| is == truth).map(|(c, _)| c).or(was.one).filter(|_| large),
         };
         // (Nothing left: the edge is never taken.)
         if now == was || now.small == 0 && !now.large {
@@ -132,6 +144,9 @@ impl Sets {
         }
         let t = test(func, cc, args)?;
         let s = self.known.get(&t.value)?;
+        if let (Some((c, is)), Some(one), 0) = (t.one, s.one, s.small) {
+            return Some((one == c) == is);
+        }
         if s.small & !t.small == 0 && (!s.large || t.large == Some(true)) {
             Some(true)
         } else if s.small & t.small == 0 && (!s.large || t.large == Some(false)) {
@@ -147,6 +162,9 @@ impl Sets {
             return None;
         }
         let s = self.known.get(&root(func, v))?;
-        (!s.large && s.small.is_power_of_two()).then(|| s.small.trailing_zeros() as u64)
+        if s.large {
+            return s.one.filter(|_| s.small == 0);
+        }
+        s.small.is_power_of_two().then(|| s.small.trailing_zeros() as u64)
     }
 }

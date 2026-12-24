@@ -282,7 +282,10 @@ impl Props {
                 .iter()
                 .position(PackedValue::is_hole)
                 .unwrap_or(run.len());
-            out.extend(run[..n].iter().map(PackedValue::unpack));
+            out.reserve(n);
+            for v in &run[..n] {
+                crate::value::push_value(out, v.unpack());
+            }
             return n as u32;
         }
         let mut k = start;

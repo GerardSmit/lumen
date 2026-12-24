@@ -2,16 +2,18 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use lumen_vm::aot_abi::dynamic::{Intrinsic as I, TYPE};
 use lumen_vm::ir::{fold_binary, Args, Builder, Capture, Compare, Const, FuncId, Function as Code, Label, Local, Op, Reg, Results, Type};
 
 use super::annotations::Annotations;
 use super::expr::arith;
-use super::scope::{self, id, Facts, Id, Opens, ARGUMENTS, DEFAULT, NEW_TARGET, RECEIVER, THIS, WITH};
+use super::scope::{self, id, node, Facts, Id, Node, Opens, Source, ARGUMENTS, DEFAULT, NEW_TARGET, RECEIVER, THIS, WITH};
 use super::{rules, Program};
 use crate::ast::*;
-use crate::fasthash::FastMap;
+use crate::fasthash::{FastMap, FastSet};
 use crate::interpreter::{collect_hoist_ops, unwrap_export};
 
 pub(super) type Res<T = ()> = Result<T, String>;
@@ -49,7 +51,7 @@ pub(super) struct Variable {
     pub kind: Kind,
     /// It can be read before its declaration ran.
     pub checked: bool,
-    pub name: Rc<str>,
+    pub name: Arc<str>,
 }
 
 impl Variable {
@@ -62,17 +64,17 @@ pub(super) struct Scope {
     pub id: Id,
     pub names: FastMap<String, Variable>,
     /// The private names of a class: the variable that holds the key of each, and whether it is a method that cannot be assigned.
-    pub private: Rc<FastMap<String, (String, bool)>>,
+    pub private: Arc<FastMap<String, (String, bool)>>,
 }
 
 /// A function that is compiled when something calls it, with what it uses of what is around it.
 pub(super) struct Later {
-    function: Rc<Function>,
-    text: Rc<Function>,
+    /// The node of the function, and that of its class. See [`Facts::function`].
+    pub function: Node,
+    class: Option<Node>,
     name: String,
     home: Option<&'static str>,
     role: Role,
-    class: Option<Rc<Class>>,
     module: usize,
     /// The scopes around it, outermost first, with the variables that it uses. A captured one is in the
     /// register with the number of its capture.
@@ -152,26 +154,44 @@ pub(super) struct Member<'a> {
     pub class: Option<&'a Rc<Class>>,
 }
 
+impl<'a> Member<'a> {
+    /// The class that function objects show instead of the function, which is its constructor.
+    fn shown(&self) -> Option<&'a Class> {
+        self.class.filter(|_| matches!(self.role, Role::Constructor { .. })).map(|class| &**class)
+    }
+}
+
 impl Default for Member<'_> {
     fn default() -> Self { Self { name: None, home: None, role: Role::Plain, class: None } }
 }
 
+/// Numbers for variables and functions, of which no two compilers of a program use one.
+#[derive(Default)]
+pub(super) struct Numbers {
+    keys: AtomicU32,
+    serial: AtomicUsize,
+}
+
+/// A compiler takes this many at once.
+const TAKEN: usize = 32;
+
 pub(super) struct Compiler<'a> {
     pub program: &'a Program,
     pub facts: &'a Facts,
+    numbers: &'a Numbers,
     /// The module being compiled.
     pub module: usize,
     pub functions: BTreeMap<FuncId, Code>,
     pub frames: Vec<Frame>,
-    keys: u32,
-    /// Numbers things that need a name of their own.
-    pub serial: usize,
+    /// The numbers that it took and did not use yet.
+    keys: std::ops::Range<u32>,
+    serials: std::ops::Range<usize>,
     /// Some function can be suspended.
     pub suspends: bool,
     /// What is compiled comes from text in the program, so its positions are not those of the file.
     pub quoted: bool,
     /// The function of the source that each function of the module comes from.
-    pub sources: BTreeMap<FuncId, Rc<Function>>,
+    pub sources: BTreeMap<FuncId, Source>,
     /// The register that receives the `arguments` list of a function that uses it, by function.
     pub arguments: BTreeMap<FuncId, Reg>,
     /// A module function returns the value of its last expression statement.
@@ -186,22 +206,19 @@ pub(super) struct Compiler<'a> {
     pub lazily: bool,
     /// Those that were left.
     pub later: BTreeMap<FuncId, Later>,
+    left: FastSet<Node>,
     /// What the next function captures before it asks for anything.
     captured: Vec<(u32, Capture)>,
 }
 
 impl<'a> Compiler<'a> {
-    pub fn new(program: &'a Program, facts: &'a Facts) -> Self {
+    pub fn new(program: &'a Program, facts: &'a Facts, numbers: &'a Numbers) -> Self {
         Self {
-            program, facts, module: 0, functions: BTreeMap::new(), frames: vec![], keys: 0, serial: 0, suspends: false, quoted: false,
+            program, facts, numbers, module: 0, functions: BTreeMap::new(), frames: vec![], keys: 0..0, serials: 0..0, left: FastSet::default(), suspends: false, quoted: false,
             sources: BTreeMap::new(), arguments: BTreeMap::new(), completes: false, derived: BTreeSet::new(),
             debug: false, annotations: vec![], lazily: false, later: BTreeMap::new(), captured: vec![],
         }
     }
-
-    /// Go on numbering after what was compiled before.
-    pub fn number_from(&mut self, (keys, serial): (u32, usize)) { (self.keys, self.serial) = (keys, serial); }
-    pub fn numbers(&self) -> (u32, usize) { (self.keys, self.serial) }
 
     pub fn f(&mut self) -> &mut Frame { self.frames.last_mut().expect("a function is being compiled") }
     pub fn b(&mut self) -> &mut Builder { &mut self.f().b }
@@ -215,8 +232,11 @@ impl<'a> Compiler<'a> {
         Ok(out)
     }
     pub fn serial(&mut self) -> usize {
-        self.serial += 1;
-        self.serial
+        if self.serials.is_empty() {
+            let first = self.numbers.serial.fetch_add(TAKEN, Ordering::Relaxed) + 1;
+            self.serials = first..first + TAKEN;
+        }
+        self.serials.next().unwrap_or_default()
     }
 
     // Functions.
@@ -306,19 +326,17 @@ impl<'a> Compiler<'a> {
             itself = Some(cell);
         }
         let at = self.serial();
-        let text = match member.class {
-            Some(class) if matches!(member.role, Role::Constructor { .. }) => {
-                let mut whole = (**f).clone();
-                if class.source.is_some() { whole.source = class.source.clone(); }
-                whole.fields = scope::plain_fields(class);
-                Rc::new(whole)
-            }
-            _ => f.clone(),
-        };
         let name = member.name.or(f.name.as_deref()).filter(|n| *n != DEFAULT).unwrap_or(if f.name.is_some() { "default" } else { "" });
         member.home = member.home.or_else(|| self.frames.last().and_then(|f| f.home));
-        if !self.postpone(at, f, &text, name, member, dst)? {
-            self.write_function(at, f, &text, name, member)?;
+        if self.left.contains(&node(&**f)) {
+            // It is in a statement that is compiled more than once. What is left of it is compiled
+            // only once.
+            let lazily = std::mem::replace(&mut self.lazily, false);
+            self.write_function(at, f, name, member)?;
+            self.lazily = lazily;
+            self.close_function(at, dst)?;
+        } else if !self.postpone(at, f, name, member, dst)? {
+            self.write_function(at, f, name, member)?;
             self.close_function(at, dst)?;
         }
         if let Some(cell) = itself { self.emit(Op::SetCell { cell, src: dst }); }
@@ -328,7 +346,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// Leave `f` for later. False when it must be compiled now.
-    fn postpone(&mut self, at: FuncId, f: &Rc<Function>, text: &Rc<Function>, name: &str, member: Member, dst: Reg) -> Res<bool> {
+    fn postpone(&mut self, at: FuncId, f: &Rc<Function>, name: &str, member: Member, dst: Reg) -> Res<bool> {
         if !self.lazily { return Ok(false); }
         let facts = self.facts;
         let Some(uses) = facts.free(id(Opens::Function, &**f)) else { return Ok(false) };
@@ -364,11 +382,12 @@ impl<'a> Compiler<'a> {
         let mut code = Code { name: name.into(), captures: captures.len(), ..Code::default() };
         code.traits.elsewhere = true;
         self.functions.insert(at, code);
+        self.left.insert(node(&**f));
         self.later.insert(at, Later {
-            function: f.clone(), text: text.clone(), name: name.into(), home: member.home, role: member.role, class: member.class.cloned(),
+            function: node(&**f), class: member.class.map(|class| node(&**class)), name: name.into(), home: member.home, role: member.role,
             module: self.module, scopes, captures: captures.iter().map(|&(key, _)| key).collect(),
         });
-        self.sources.insert(at, text.clone());
+        self.sources.insert(at, facts.source(f, member.shown()));
         self.emit(Op::Closure { dst, function: at, captures: captures.into_iter().map(|(_, c)| c).collect() });
         Ok(true)
     }
@@ -377,14 +396,17 @@ impl<'a> Compiler<'a> {
     /// captures and that returns the closure of it, and the function itself.
     pub fn resume(&mut self, later: &Later) -> Res<(FuncId, FuncId)> {
         self.module = later.module;
+        let facts = self.facts;
+        let function = facts.function(later.function).ok_or("a function without its node")?;
+        let class = later.class.and_then(|class| facts.class(class));
         let (maker, at) = (self.serial(), self.serial());
         let mut frame = self.frame("", later.captures.len(), true);
         frame.scopes = later.scopes.clone();
         self.frames.push(frame);
         let dst = self.reg();
-        let member = Member { name: Some(&later.name), home: later.home, role: later.role, class: later.class.as_ref() };
+        let member = Member { name: Some(&later.name), home: later.home, role: later.role, class };
         self.captured = later.captures.iter().enumerate().map(|(n, &key)| (key, Capture::Reg(n))).collect();
-        self.write_function(at, &later.function, &later.text, &later.name, member)?;
+        self.write_function(at, function, &later.name, member)?;
         self.close_function(at, dst)?;
         self.b().ret(vec![dst]);
         let frame = self.frames.pop().ok_or("no function to end")?;
@@ -393,10 +415,12 @@ impl<'a> Compiler<'a> {
     }
 
     /// The code of `f`, in a frame that the caller closes.
-    fn write_function(&mut self, at: FuncId, f: &Rc<Function>, text: &Rc<Function>, name: &str, member: Member) -> Res {
+    fn write_function(&mut self, at: FuncId, f: &Rc<Function>, name: &str, member: Member) -> Res {
         let annotations = self.annotations.get(self.module).and_then(Option::as_ref);
-        let expected = annotations.map_or_else(FastMap::default, |a| a.variables(f, text));
-        self.sources.insert(at, text.clone());
+        let expected = annotations.map_or_else(FastMap::default, |a| {
+            a.variables(f, member.shown().map(|class| &class.source).filter(|source| source.is_some()).unwrap_or(&f.source))
+        });
+        self.sources.insert(at, self.facts.source(f, member.shown()));
         if member.role == (Role::Constructor { derived: true }) { self.derived.insert(at); }
         let uses_arguments = !f.is_arrow && f.scan_flags() & SCAN_ARGUMENTS != 0 && !scope::parameter_names(f).iter().any(|n| n == ARGUMENTS);
         let receiver = usize::from(!f.is_arrow);
@@ -673,15 +697,19 @@ impl<'a> Compiler<'a> {
     // Scopes and variables.
 
     pub fn scopes(&mut self) -> &mut Vec<Scope> { &mut self.f().scopes }
-    pub fn open(&mut self, id: Id) { self.scopes().push(Scope { id, names: FastMap::default(), private: Rc::default() }); }
+    pub fn open(&mut self, id: Id) { self.scopes().push(Scope { id, names: FastMap::default(), private: Arc::default() }); }
 
     pub fn bind(&mut self, name: &str, place: Place, kind: Kind, checked: bool) {
-        self.keys += 1;
+        if self.keys.is_empty() {
+            let first = self.numbers.keys.fetch_add(TAKEN as u32, Ordering::Relaxed) + 1;
+            self.keys = first..first + TAKEN as u32;
+        }
+        let key = self.keys.next().unwrap_or_default();
         let shown = match &place {
             Place::Reg(reg) | Place::Cell(reg) if self.debug && !name.starts_with('%') && !matches!(name, THIS | NEW_TARGET) => Some(*reg),
             _ => None,
         };
-        let var = Variable { key: self.keys, place, kind, checked, name: name.into() };
+        let var = Variable { key, place, kind, checked, name: name.into() };
         if let Some(s) = self.scopes().last_mut() { s.names.insert(name.into(), var); }
         if let Some(reg) = shown {
             let from = self.b().here();

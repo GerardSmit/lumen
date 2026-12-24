@@ -1538,7 +1538,7 @@ impl Interp {
         if crate::native_ops::dynamic_code_disabled() {
             return Err(self.throw("EvalError", crate::native_ops::DYNAMIC_CODE));
         }
-        let (body, strict) = crate::parser::parse_classic_script(source)
+        let (body, strict) = crate::parser::keeping_bodies(self.compiles_whole(), || crate::parser::parse_classic_script(source))
             .map_err(|error| self.throw("SyntaxError", format!("{} (line {})", error.message, error.line)))?;
         let source_context = context.clone();
         let previous = self.classic_script_context.replace(context);

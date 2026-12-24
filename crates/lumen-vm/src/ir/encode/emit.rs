@@ -1,11 +1,11 @@
 //! Writes the instructions of one function, with the registers the allocator chose.
-use super::assign::Loc;
+use super::assign::{Assignment, Loc};
 use super::live::Live;
 use super::rewrite::{regs_mut, Work};
-use super::{Handled, Placed, Target};
+use super::{Handled, Placed, Writes};
 use crate::bytecode::{self as bc, Lang};
 use crate::ir::infer::Types;
-use crate::ir::{Const, FuncId, Function, Number, Op, Operand, Reg, Rules, Type};
+use crate::ir::{Const, FuncId, Function, Module, Number, Op, Operand, Reg, Rules, Type};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Deref, DerefMut};
 
@@ -40,12 +40,13 @@ impl From<bc::VerifyError> for Emit {
 /// The bytecode being written, and what a language needs to write the operations it owns.
 pub struct Out<'a, L: Lang> {
     pub(super) b: bc::Builder<L>,
-    pub(super) target: &'a dyn Target<L>,
+    pub(super) writes: &'a dyn Writes<L>,
     pub(super) w: &'a Work,
     pub(super) live: &'a Live,
+    pub(super) assignment: &'a Assignment,
     pub(super) loc: &'a [Loc],
     pub(super) types: &'a Types,
-    pub(super) protos: super::Protos<'a, L>,
+    pub(super) module: &'a Module,
     pub(super) function: &'a Function,
     pub(super) places: Vec<Option<usize>>,
     pub(super) pending: Vec<Pending>,
@@ -61,7 +62,8 @@ pub struct Out<'a, L: Lang> {
     /// Operands that the instruction in progress replaced, see [`Out::changes`].
     pub(super) changed: Vec<u8>,
     pub(super) consts: BTreeMap<Vec<u8>, u32>,
-    pub(super) children: BTreeMap<FuncId, u32>,
+    pub(super) constants: Vec<(u32, Const)>,
+    pub(super) children: Vec<FuncId>,
     pub(super) open: Option<u8>,
     pub(super) open_out: Option<u8>,
     pub(super) at: usize,
@@ -95,9 +97,7 @@ impl<L: Lang> Out<'_, L> {
 
     /// Whether a value that is read after the operation being written lives in the bytecode
     /// register `place`. A language that releases values deterministically takes the others.
-    pub fn kept(&self, place: u8) -> bool {
-        self.live.out[self.at].iter().any(|r| self.loc.get(r) == Some(&Loc::Reg(place)))
-    }
+    pub fn kept(&self, place: u8) -> bool { self.assignment.kept(self.at, place) }
 
     /// The register where the open values that the operation takes start.
     pub fn open(&self) -> Option<u8> { self.open }
@@ -111,7 +111,7 @@ impl<L: Lang> Out<'_, L> {
     pub fn unplaced(&self) -> &Op { &self.w.f.code[self.at].op }
 
     /// Whether the iterator of the operation being written has a register for its position behind it
-    /// (see [`Target::steps`]).
+    /// (see [`Writes::steps`]).
     pub fn paired(&self) -> bool { self.w.paired(self.unplaced()).is_some() }
 
     /// The constant that register `r` of [`Out::unplaced`] holds, when an instruction earlier in the
@@ -131,17 +131,23 @@ impl<L: Lang> Out<'_, L> {
 
     /// What is known of a register before the instruction in progress.
     pub(super) fn type_of(&self, r: Reg) -> Type {
-        self.w.sources.get(r).map_or(Type::Any, |&source| self.types.get(self.origin(), source))
+        self.w.source(self.origin(), r).map_or(Type::Any, |source| self.types.get(self.origin(), source))
     }
 
     /// The index of a constant in the pool of the function. Equal constants share one.
     pub fn constant(&mut self, c: &Const) -> Result<u32, String> {
         let key = const_key(c);
         if let Some(&k) = key.as_ref().and_then(|key| self.consts.get(key)) { return Ok(k); }
-        let value = self.target.constant(c)?;
-        let k = self.b.konst(value);
+        let k = self.pooled(c);
         if let Some(key) = key { self.consts.insert(key, k); }
         Ok(k)
+    }
+
+    /// A new place in the pool, which gets the value of `c` later.
+    fn pooled(&mut self, c: &Const) -> u32 {
+        let k = self.b.konst(L::Value::default());
+        self.constants.push((k, c.clone()));
+        k
     }
 
     /// The index of the first of constants that follow each other in the pool. Equal runs share them.
@@ -153,10 +159,9 @@ impl<L: Lang> Out<'_, L> {
             Some(all)
         });
         if let Some(&k) = key.as_ref().and_then(|key| self.consts.get(key)) { return Ok(k); }
-        let values = run.iter().map(|c| self.target.constant(c)).collect::<Result<Vec<_>, _>>()?;
         let mut first = None;
-        for value in values {
-            let k = self.b.konst(value);
+        for c in run {
+            let k = self.pooled(c);
             first.get_or_insert(k);
         }
         let first = first.ok_or("an empty run of constants")?;
@@ -318,8 +323,8 @@ impl<L: Lang> Out<'_, L> {
         let code = &self.w.f.code;
         let Op::Compare { dst, op, lhs, rhs } = &code[i].op else { return None };
         let Op::Branch { test, when, to } = code.get(i + 1)?.op else { return None };
-        let fits = super::ops::compare(*op).is_some() && self.target.compares(*op);
-        (fits && test == *dst && !self.targets[i + 1] && !self.live.out[i + 1].has(*dst))
+        let fits = super::ops::compare(*op).is_some() && self.writes.compares(*op);
+        (fits && test == *dst && !self.targets[i + 1] && !self.live.read_after(i + 1, *dst))
             .then_some(Op::BranchCompare { op: *op, lhs: *lhs, rhs: *rhs, when, to })
     }
 
@@ -333,7 +338,7 @@ impl<L: Lang> Out<'_, L> {
                 self.mains[i] = self.b.pc();
                 self.copy_reg(*dst, *src)?;
                 let variable = self.w.f.locals.iter().any(|l| l.reg == *dst && l.from <= i + 1 && i < l.to);
-                if variable && self.target.releases() && !matches!(self.types.get(i, *src), Type::Bool | Type::Int | Type::Int32 | Type::Num) {
+                if variable && self.writes.releases() && !matches!(self.types.get(i, *src), Type::Bool | Type::Int | Type::Int32 | Type::Num) {
                     if let (Loc::Reg(d), Loc::Reg(s)) = (self.loc[*dst], self.loc[*src]) {
                         if d != s && !self.kept(s) { self.b.abc(bc::Op::LoadNil, s, 0, 0); }
                     }
@@ -365,9 +370,9 @@ impl<L: Lang> Out<'_, L> {
             self.b.aux(by);
         }
         self.mains[i] = self.b.pc();
-        let (target, function) = (self.target, self.function);
-        if target.takes(function, &m) || !self.core(i, op, &m)? {
-            if !target.operation(function, &m, self)? {
+        let (writes, function) = (self.writes, self.function);
+        if writes.takes(function, &m) || !self.core(i, op, &m)? {
+            if !writes.operation(function, &m, self)? {
                 return Err(Emit::Error(format!("no instruction for {m:?}")));
             }
             // The verifier sizes the frame from shared instructions only.
@@ -421,7 +426,7 @@ impl<L: Lang> Out<'_, L> {
     /// languages store with the function.
     pub(super) fn run(mut self, params: usize) -> Result<Written<L>, Emit> {
         let n = self.w.f.code.len();
-        let entry: Vec<Reg> = self.live.into[0].iter().filter(|&v| v >= params).collect();
+        let entry: Vec<Reg> = self.live.entering(0).filter(|&v| v >= params).collect();
         for v in entry {
             self.held = 0;
             self.clear_regs(v, 1)?;
@@ -467,7 +472,8 @@ impl<L: Lang> Out<'_, L> {
         }
         let loc = self.loc;
         let mut places_of: Vec<BTreeSet<u16>> = vec![BTreeSet::new(); self.function.regs];
-        for (r, &source) in w.sources.iter().enumerate() {
+        let named = w.names.iter().flat_map(|(&r, parts)| parts.iter().map(move |part| (r, part.1)));
+        for (r, source) in w.sources.iter().copied().enumerate().chain(named) {
             let Some(places) = places_of.get_mut(source) else { continue };
             match loc.get(r) {
                 Some(Loc::Reg(c)) => places.insert(u16::from(*c)),
@@ -482,13 +488,15 @@ impl<L: Lang> Out<'_, L> {
             None => None,
         };
         let placed = Placed { start, main, end, frame_handler, handlers, registers };
-        Ok(Written { b: self.b, placed, places })
+        Ok(Written { b: self.b, constants: self.constants, children: self.children, placed, places })
     }
 }
 
 /// A function written as bytecode, before its debug data and language data.
 pub(super) struct Written<L: Lang> {
     pub b: bc::Builder<L>,
+    pub constants: Vec<(u32, Const)>,
+    pub children: Vec<FuncId>,
     pub placed: Placed,
     /// Where each instruction of the work list starts.
     pub places: Vec<usize>,

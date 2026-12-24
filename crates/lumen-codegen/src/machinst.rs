@@ -78,11 +78,14 @@ impl RegSet {
         self.0 == 0
     }
     pub fn iter(self) -> impl Iterator<Item = PReg> {
-        (0..64).filter(move |b| self.0 & (1 << b) != 0).map(|b| {
-            if b >= 32 {
-                PReg::float(b as u8 - 32)
-            } else {
-                PReg::int(b as u8)
+        let mut left = self.0;
+        std::iter::from_fn(move || {
+            let b = left.trailing_zeros() as u8;
+            left &= left.wrapping_sub(1);
+            match b {
+                64.. => None,
+                32.. => Some(PReg::float(b - 32)),
+                _ => Some(PReg::int(b)),
             }
         })
     }
@@ -320,22 +323,28 @@ pub struct Move {
 pub fn sequence_parallel_moves(moves: &[Move], scratch: impl Fn(RegClass) -> PReg) -> Vec<Move> {
     let mut pending: Vec<Move> = moves.iter().copied().filter(|m| m.src != m.dst).collect();
     let mut out = Vec::with_capacity(pending.len() + 1);
+    sequence_moves(&mut pending, scratch, |m| out.push(m));
+    out
+}
+
+/// [`sequence_parallel_moves`] of the `pending` ones, all of which move something; they are used up.
+pub fn sequence_moves(pending: &mut Vec<Move>, scratch: impl Fn(RegClass) -> PReg, mut out: impl FnMut(Move)) {
     while !pending.is_empty() {
         let ready = pending
             .iter()
             .position(|m| !pending.iter().any(|o| o.src == m.dst));
         match ready {
-            Some(i) => out.push(pending.remove(i)),
+            Some(i) => out(pending.remove(i)),
             None => {
                 // Every destination is still needed as a source: a cycle. Move one source aside.
                 let m = pending[0];
                 let tmp = Loc::Reg(scratch(m.class));
-                out.push(Move {
+                out(Move {
                     src: m.src,
                     dst: tmp,
                     class: m.class,
                 });
-                for p in &mut pending {
+                for p in pending.iter_mut() {
                     if p.src == m.src {
                         p.src = tmp;
                     }
@@ -343,5 +352,4 @@ pub fn sequence_parallel_moves(moves: &[Move], scratch: impl Fn(RegClass) -> PRe
             }
         }
     }
-    out
 }

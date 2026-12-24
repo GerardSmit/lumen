@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use lumen_vm::aot_abi::dynamic as abi;
 use lumen_vm::bytecode::Op as B;
-use lumen_vm::ir::encode::{Out, Placed, Target};
+use lumen_vm::ir::encode::{Out, Placed, Values, Writes};
 use lumen_vm::ir::{Arith, Compare, Const, FuncId, Function, Intrinsic, Module, Op, Operand, Reg};
 
 use crate::extops::{self as ex, Bits, Conv};
@@ -112,22 +112,7 @@ fn bits_of(op: &Arith) -> Option<Bits> {
     })
 }
 
-impl Target<Runtime> for Bytecode {
-    fn constant(&self, value: &Const) -> Result<Value, String> {
-        Ok(match value {
-            Const::Nil | Const::Hole => Value::Nil,
-            Const::Null => Value::Null,
-            Const::Bool(b) => Value::Bool(*b),
-            Const::Int(n) => Value::Int(*n),
-            Const::Int32(n) => Value::Int(i64::from(*n)),
-            Const::Num(x) => Value::Float(*x),
-            Const::Float32(x) => Value::Float(f64::from(*x)),
-            Const::Text(t) => Value::str(std::str::from_utf8(t).map_err(|_| "text that is not UTF-8".to_string())?),
-            Const::Native(id) => self.native(id)?,
-            other => return Err(format!("Pascal has no constant {other:?}")),
-        })
-    }
-
+impl Writes<Runtime> for Bytecode {
     fn small(&self, value: &Const) -> Option<i16> {
         match value {
             Const::Int(n) => i16::try_from(*n).ok(),
@@ -138,19 +123,6 @@ impl Target<Runtime> for Bytecode {
 
     fn calls(&self, id: Intrinsic) -> bool {
         matches!(id, Intrinsic::Max)
-    }
-
-    fn data(&self, module: &Module, function: FuncId, placed: &Placed) -> PasProto {
-        let f = &module.functions[function];
-        let name: Rc<str> = if module.init.contains(&function) { "".into() } else { f.name.as_str().into() };
-        let mut cols: Vec<(u32, u32)> = Vec::new();
-        for (i, inst) in f.code.iter().enumerate() {
-            let col = u32::from(inst.at.column);
-            if cols.last().is_none_or(|c| c.1 != col) {
-                cols.push((placed.start[i] as u32, col));
-            }
-        }
-        PasProto { name, cols }
     }
 
     fn operation(&self, _: &Function, op: &Op, out: &mut Out<'_, Runtime>) -> Result<bool, String> {
@@ -242,6 +214,36 @@ impl Target<Runtime> for Bytecode {
             _ => return Ok(false),
         }
         Ok(true)
+    }
+}
+
+impl Values<Runtime> for Bytecode {
+    fn constant(&self, value: &Const) -> Result<Value, String> {
+        Ok(match value {
+            Const::Nil | Const::Hole => Value::Nil,
+            Const::Null => Value::Null,
+            Const::Bool(b) => Value::Bool(*b),
+            Const::Int(n) => Value::Int(*n),
+            Const::Int32(n) => Value::Int(i64::from(*n)),
+            Const::Num(x) => Value::Float(*x),
+            Const::Float32(x) => Value::Float(f64::from(*x)),
+            Const::Text(t) => Value::str(std::str::from_utf8(t).map_err(|_| "text that is not UTF-8".to_string())?),
+            Const::Native(id) => self.native(id)?,
+            other => return Err(format!("Pascal has no constant {other:?}")),
+        })
+    }
+
+    fn data(&self, module: &Module, function: FuncId, placed: &Placed) -> PasProto {
+        let f = &module.functions[function];
+        let name: Rc<str> = if module.init.contains(&function) { "".into() } else { f.name.as_str().into() };
+        let mut cols: Vec<(u32, u32)> = Vec::new();
+        for (i, inst) in f.code.iter().enumerate() {
+            let col = u32::from(inst.at.column);
+            if cols.last().is_none_or(|c| c.1 != col) {
+                cols.push((placed.start[i] as u32, col));
+            }
+        }
+        PasProto { name, cols }
     }
 }
 

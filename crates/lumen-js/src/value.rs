@@ -233,6 +233,61 @@ lumen_vm::assert_value_layout!(Value, num: Value::Num(-1.5), bool: Value::Bool(t
 // property by eight bytes without coupling the experiment to every interpreter pattern match.
 pub(crate) type PackedValue = lumen_vm::value::Packed<JsPack>;
 
+#[cfg(feature = "jit")]
+pub(crate) use heap::{ARRAY_SLOTS_MAX, INLINE_PROPS_WIDE};
+
+/// The words of the values of an object to be made.
+#[cfg(feature = "jit")]
+#[derive(Clone, Copy)]
+pub(crate) struct Given<'a> {
+    words: &'a [u64],
+    /// Those (bit `k`: value `k`) whose reference the object takes over.
+    moved: u32,
+}
+
+#[cfg(feature = "jit")]
+impl<'a> Given<'a> {
+    /// # Safety
+    /// The words are those of live values, and nothing else releases the references of the `moved`
+    /// ones. [`Given::take`] runs once.
+    pub(crate) unsafe fn new(words: &'a [u64], moved: u32) -> Self {
+        Given { words, moved }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.words.len()
+    }
+
+    #[inline]
+    fn word(&self, k: usize) -> std::mem::ManuallyDrop<PackedValue> {
+        // SAFETY: see [`Given::new`]; this borrows what the word holds.
+        std::mem::ManuallyDrop::new(unsafe { PackedValue::from_bits(self.words[k]) })
+    }
+
+    /// The values, if all of them (as many as a record has room for) are numbers.
+    #[cfg(feature = "embed")]
+    pub(crate) fn numbers(&self) -> Option<[f64; lumen_vm::table::entry_vec::RECORD_SLOTS]> {
+        let mut out = [0.0; lumen_vm::table::entry_vec::RECORD_SLOTS];
+        for (k, to) in out.iter_mut().enumerate().take(self.len()) {
+            *to = self.word(k).as_num()?;
+        }
+        Some(out)
+    }
+
+    pub(crate) fn has_hole(&self) -> bool {
+        (0..self.len()).any(|k| self.word(k).is_hole())
+    }
+
+    /// Each value with a reference of its own.
+    #[inline]
+    pub(crate) fn take(self) -> impl ExactSizeIterator<Item = PackedValue> + 'a {
+        (0..self.len()).map(move |k| {
+            let v = self.word(k);
+            if self.moved >> k & 1 != 0 { std::mem::ManuallyDrop::into_inner(v) } else { PackedValue::clone(&v) }
+        })
+    }
+}
+
 pub(crate) const PACK_UNDEFINED: u64 = 0x7ff9_0000_0000_0000;
 pub(crate) const PACK_EMPTY: u64 = 0x7ffa_0000_0000_0000;
 pub(crate) const PACK_NULL: u64 = 0x7ffb_0000_0000_0000;
@@ -964,6 +1019,15 @@ impl Object {
     where
         I: ExactSizeIterator<Item = Value>,
     {
+        Self::alloc_from_template_words(template, proto, values.map(PackedValue::pack))
+    }
+
+    /// [`Object::alloc_from_template_iter`] of values that are packed.
+    #[inline]
+    pub(crate) fn alloc_from_template_words<I>(template: &Props, proto: Option<Gc>, values: I) -> Gc
+    where
+        I: ExactSizeIterator<Item = PackedValue>,
+    {
         let n = template.entries.len();
         assert!(template.fast_template(heap::INLINE_PROPS_WIDE) && values.len() == n);
         let class = heap::SlotClass::inline_for(n);
@@ -976,7 +1040,7 @@ impl Object {
             let mut k = 0;
             for v in values.take(n) {
                 slots.add(k).write(Property {
-                    packed: PackedValue::pack(v),
+                    packed: v,
                     meta: PROP_WRITABLE | PROP_ENUMERABLE | PROP_CONFIGURABLE,
                 });
                 k += 1;
@@ -1015,6 +1079,12 @@ impl Object {
     /// [`heap::ARRAY_SLOTS_MAX`] values.
     #[inline]
     fn alloc_array_iter(proto: Option<Gc>, values: impl ExactSizeIterator<Item = Value>) -> Gc {
+        Self::alloc_array_words(proto, values.map(PackedValue::pack))
+    }
+
+    /// The array of at most [`heap::ARRAY_SLOTS_MAX`] packed values.
+    #[inline]
+    pub(crate) fn alloc_array_words(proto: Option<Gc>, values: impl ExactSizeIterator<Item = PackedValue>) -> Gc {
         let len = values.len();
         assert!(len <= heap::ARRAY_SLOTS_MAX);
         let shape = props::array_length_shape();
@@ -1023,7 +1093,7 @@ impl Object {
             let p = state.heap.alloc(class as usize);
             let named = heap::inline_props(p);
             named.write(array_length(len));
-            let elems = props::DenseStorage::write_in_box(
+            let elems = props::DenseStorage::write_words_in_box(
                 heap::inline_dense(p),
                 class.array_slots(),
                 values,

@@ -11,6 +11,7 @@ use crate::lstr::LStr;
 use lumen_os::mmap::FileBytes;
 use std::borrow::Cow;
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 
 const DYN_TAIL: &str = "\n}";
 const DYN_BODY_MARK: &str = "\n) {\n";
@@ -49,12 +50,15 @@ impl DynSrc {
 #[derive(Clone)]
 pub enum Src {
     Flat(Rc<str>),
+    /// Threads that parse parts of it have it as well.
+    Shared(Arc<str>),
     Dyn(Rc<DynSrc>),
     Mapped(Rc<MappedText>),
 }
 
 pub enum SrcWeak {
     Flat(Weak<str>),
+    Shared(std::sync::Weak<str>),
     Dyn(Weak<DynSrc>),
     Mapped(Weak<MappedText>),
 }
@@ -63,6 +67,7 @@ impl SrcWeak {
     pub fn strong_count(&self) -> usize {
         match self {
             SrcWeak::Flat(w) => w.strong_count(),
+            SrcWeak::Shared(w) => w.strong_count(),
             SrcWeak::Dyn(w) => w.strong_count(),
             SrcWeak::Mapped(w) => w.strong_count(),
         }
@@ -92,6 +97,8 @@ impl PartialEq for Src {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Src::Flat(a), Src::Flat(b)) => a == b,
+            (Src::Shared(a), Src::Shared(b)) => a == b,
+            (Src::Flat(a), Src::Shared(b)) | (Src::Shared(b), Src::Flat(a)) => **a == **b,
             (Src::Dyn(a), Src::Dyn(b)) => Rc::ptr_eq(a, b),
             (Src::Mapped(a), Src::Mapped(b)) => Rc::ptr_eq(a, b),
             _ => false,
@@ -121,6 +128,7 @@ impl Src {
     pub fn len(&self) -> usize {
         match self {
             Src::Flat(s) => s.len(),
+            Src::Shared(s) => s.len(),
             Src::Dyn(d) => d.parts().iter().map(|p| p.len()).sum(),
             Src::Mapped(m) => m.text.len(),
         }
@@ -131,6 +139,7 @@ impl Src {
     pub fn flat(&self) -> &Rc<str> {
         match self {
             Src::Flat(s) => s,
+            Src::Shared(_) => unreachable!("a source that threads parse together is never typed or JSX"),
             Src::Dyn(_) => unreachable!("a dynamic function source is never typed or JSX"),
             Src::Mapped(_) => unreachable!("a mapped source is a classic script, never typed or JSX"),
         }
@@ -144,6 +153,7 @@ impl Src {
     pub fn is_char_boundary(&self, at: usize) -> bool {
         match self {
             Src::Flat(s) => s.is_char_boundary(at),
+            Src::Shared(s) => s.is_char_boundary(at),
             Src::Mapped(m) => m.text.is_char_boundary(at),
             Src::Dyn(d) => {
                 let mut lo = 0usize;
@@ -163,6 +173,7 @@ impl Src {
     pub fn key(&self) -> usize {
         match self {
             Src::Flat(s) => Rc::as_ptr(s) as *const u8 as usize,
+            Src::Shared(s) => Arc::as_ptr(s) as *const u8 as usize,
             Src::Dyn(d) => Rc::as_ptr(d) as *const u8 as usize,
             Src::Mapped(m) => Rc::as_ptr(m) as *const u8 as usize,
         }
@@ -171,6 +182,7 @@ impl Src {
     pub fn downgrade(&self) -> SrcWeak {
         match self {
             Src::Flat(s) => SrcWeak::Flat(Rc::downgrade(s)),
+            Src::Shared(s) => SrcWeak::Shared(Arc::downgrade(s)),
             Src::Dyn(d) => SrcWeak::Dyn(Rc::downgrade(d)),
             Src::Mapped(m) => SrcWeak::Mapped(Rc::downgrade(m)),
         }
@@ -180,6 +192,7 @@ impl Src {
     pub fn body_start(&self) -> Option<u32> {
         match self {
             Src::Flat(s) => s.find(DYN_BODY_MARK).map(|at| (at + DYN_BODY_MARK.len()) as u32),
+            Src::Shared(s) => s.find(DYN_BODY_MARK).map(|at| (at + DYN_BODY_MARK.len()) as u32),
             Src::Dyn(d) => Some(d.head.len() as u32),
             Src::Mapped(_) => None,
         }
@@ -200,6 +213,10 @@ impl Src {
             let dynamic;
             let parts: &[&str] = match self {
                 Src::Flat(s) => {
+                    flat = [&**s];
+                    &flat
+                }
+                Src::Shared(s) => {
                     flat = [&**s];
                     &flat
                 }

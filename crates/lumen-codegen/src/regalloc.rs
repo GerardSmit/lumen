@@ -34,16 +34,24 @@ pub struct Allocation {
     /// Callee-saved registers the function must preserve.
     pub used_callee_saved: RegSet,
     /// Calls in cold blocks (instruction index, sorted) and the registers holding values live
-    /// across each that the call overwrites: the emitter stores register k of the list to
+    /// across each that the call overwrites: the emitter stores the `k`th register of the set to
     /// spill slot save_slots + k before the call and reloads it after.
-    pub call_saves: Vec<(u32, Vec<PReg>)>,
+    pub call_saves: Vec<(u32, RegSet)>,
     /// The first spill slot of the call save area.
     pub save_slots: u32,
+    /// The operands of all instructions, and where each one's start.
+    ops: Vec<Operand>,
+    op_start: Vec<u32>,
 }
 
 impl Allocation {
     pub fn loc(&self, v: VReg) -> Loc {
         self.locs[v.index()]
+    }
+
+    /// The operands of instruction `i`.
+    pub fn operands(&self, i: usize) -> &[Operand] {
+        &self.ops[self.op_start[i] as usize..self.op_start[i + 1] as usize]
     }
 }
 
@@ -62,26 +70,31 @@ fn def_pos(i: usize) -> u32 {
     2 * i as u32 + 1
 }
 
-/// `pairs` grouped by key (`0..n`) into one allocation, each group in input order.
+/// Pairs grouped by key (`0..n`) into one allocation, each group in input order.
 struct Groups<T> {
     offsets: Vec<u32>,
     items: Vec<T>,
 }
 
 impl<T: Copy + Default> Groups<T> {
-    fn new(n: usize, pairs: &[(u32, T)]) -> Groups<T> {
-        let mut offsets = vec![0u32; n + 1];
-        for &(k, _) in pairs {
-            offsets[k as usize + 1] += 1;
+    fn new(n: usize, pairs: impl Iterator<Item = (u32, T)> + Clone) -> Groups<T> {
+        // Counted two further on, so that filling a group moves its start to where the next one's is.
+        let mut offsets = vec![0u32; n + 2];
+        let mut len = 0;
+        for (k, _) in pairs.clone() {
+            offsets[k as usize + 2] += 1;
+            len += 1;
         }
-        for i in 0..n {
-            offsets[i + 1] += offsets[i];
+        let mut sum = 0;
+        for o in &mut offsets {
+            sum += *o;
+            *o = sum;
         }
-        let mut items = vec![T::default(); pairs.len()];
-        let mut next = offsets.clone();
-        for &(k, t) in pairs {
-            items[next[k as usize] as usize] = t;
-            next[k as usize] += 1;
+        let mut items = vec![T::default(); len];
+        for (k, t) in pairs {
+            let at = &mut offsets[k as usize + 1];
+            items[*at as usize] = t;
+            *at += 1;
         }
         Groups { offsets, items }
     }
@@ -89,6 +102,66 @@ impl<T: Copy + Default> Groups<T> {
     #[inline]
     fn of(&self, k: usize) -> &[T] {
         &self.items[self.offsets[k] as usize..self.offsets[k + 1] as usize]
+    }
+}
+
+/// What a register is taken for: from, to and by which value. A register's are sorted and disjoint.
+type Held = (u32, u32, u32);
+
+/// The first of `list` that ends at `s` or later. (Values come mostly in the order they start in, which
+/// puts it near the end.)
+fn seek(list: &[Held], s: u32) -> usize {
+    let (mut end, mut step) = (list.len(), 1);
+    while end > 0 {
+        let at = end.saturating_sub(step);
+        if list[at].1 < s {
+            return at + 1 + list[at + 1..end].partition_point(|x| x.1 < s);
+        }
+        end = at;
+        step *= 2;
+    }
+    0
+}
+
+/// The first of `list` from `at` on that ends at `s` or later.
+fn seek_on(list: &[Held], mut at: usize, s: u32) -> usize {
+    let mut step = 1;
+    while at < list.len() && list[at].1 < s {
+        let far = at + step;
+        if far >= list.len() || list[far].1 >= s {
+            return at + 1 + list[at + 1..far.min(list.len())].partition_point(|x| x.1 < s);
+        }
+        at = far;
+        step *= 2;
+    }
+    at
+}
+
+/// Whether one of `list` overlaps one of `segs`.
+fn overlaps(list: &[Held], segs: &[(u32, u32)]) -> bool {
+    let mut at = seek(list, segs[0].0);
+    for &(s, e) in segs {
+        at = seek_on(list, at, s);
+        match list.get(at) {
+            Some(x) if x.0 <= e => return true,
+            Some(_) => {}
+            None => return false,
+        }
+    }
+    false
+}
+
+/// Put the `segs` of value `v`, which overlap nothing there, into `list`.
+fn hold(list: &mut Vec<Held>, segs: &[(u32, u32)], v: u32) {
+    let mut end = list.len();
+    let mut to = end + segs.len();
+    list.resize(to, (0, 0, 0));
+    for &(s, e) in segs.iter().rev() {
+        let at = seek(&list[..end], s);
+        list.copy_within(at..end, to - (end - at));
+        to -= end - at + 1;
+        list[to] = (s, e, v);
+        end = at;
     }
 }
 
@@ -109,13 +182,12 @@ pub fn allocate<I: MachInst>(code: &VCode<I>, info: &RegInfo) -> Allocation {
     let mut op_start: Vec<u32> = Vec::with_capacity(code.insts.len() + 1);
     let mut gen_pairs: Vec<(u32, u32)> = Vec::new();
     let mut kill_pairs: Vec<(u32, u32)> = Vec::new();
-    let mut kill_at = vec![NONE; nv];
-    let mut gen_at = vec![NONE; nv];
+    // The last block that defined each value, and the last one that read it first.
+    let mut seen = vec![(NONE, NONE); nv];
     for (bi, b) in code.blocks.iter().enumerate() {
         let bu = bi as u32;
         for &p in &b.params {
-            if kill_at[p.index()] != bu {
-                kill_at[p.index()] = bu;
+            if std::mem::replace(&mut seen[p.index()].0, bu) != bu {
                 kill_pairs.push((bu, p.0));
             }
         }
@@ -125,133 +197,122 @@ pub fn allocate<I: MachInst>(code: &VCode<I>, info: &RegInfo) -> Allocation {
             let first = ops.len();
             code.insts[i].operands(&mut ops);
             let these = &ops[first..];
-            for o in these {
-                let v = o.vreg.index();
-                if o.kind != OperandKind::Def && kill_at[v] != bu && gen_at[v] != bu {
-                    gen_at[v] = bu;
+            for o in these.iter().filter(|o| o.kind != OperandKind::Def) {
+                let s = &mut seen[o.vreg.index()];
+                if s.0 != bu && s.1 != bu {
+                    s.1 = bu;
                     gen_pairs.push((bu, o.vreg.0));
                 }
             }
-            for o in these {
-                let v = o.vreg.index();
-                if o.kind != OperandKind::Use && kill_at[v] != bu {
-                    kill_at[v] = bu;
+            for o in these.iter().filter(|o| o.kind != OperandKind::Use) {
+                if std::mem::replace(&mut seen[o.vreg.index()].0, bu) != bu {
                     kill_pairs.push((bu, o.vreg.0));
                 }
             }
         }
     }
     op_start.push(ops.len() as u32);
-    drop((kill_at, gen_at));
+    drop(seen);
     // Liveness per global value by path exploration: from each block where it is upward-exposed,
     // walk predecessors (live out of each) until a block that defines it. Linear in the total
     // size of the live ranges, where dense per-block bitsets were blocks x globals per pass.
-    let mut pred_pairs: Vec<(u32, u32)> = Vec::new();
-    for (bi, b) in code.blocks.iter().enumerate() {
-        for &s in &b.succs {
-            pred_pairs.push((s as u32, bi as u32));
-        }
-    }
-    let preds = Groups::new(nb, &pred_pairs);
-    drop(pred_pairs);
-    let mut is_global = vec![false; nv];
+    let edges = code.blocks.iter().enumerate().flat_map(|(bi, b)| b.succs.iter().map(move |&s| (s as u32, bi as u32)));
+    let preds = Groups::new(nb, edges);
+    let gen_of = Groups::new(nv, gen_pairs.iter().map(|&(b, v)| (v, b)));
     let mut globals: Vec<u32> = Vec::new();
-    for &(_, v) in &gen_pairs {
-        if !std::mem::replace(&mut is_global[v as usize], true) {
+    // Each value once, in the order of its first block.
+    for &(b, v) in &gen_pairs {
+        if gen_of.of(v as usize)[0] == b {
             globals.push(v);
         }
     }
-    let gen_of = Groups::new(
-        nv,
-        &gen_pairs.iter().map(|&(b, v)| (v, b)).collect::<Vec<_>>(),
-    );
-    let kill_of = Groups::new(
-        nv,
-        &kill_pairs
-            .iter()
-            .filter(|&&(_, v)| is_global[v as usize])
-            .map(|&(b, v)| (v, b))
-            .collect::<Vec<_>>(),
-    );
-    drop((gen_pairs, kill_pairs, is_global));
+    let kill_of = Groups::new(nv, kill_pairs.iter().filter(|&&(_, v)| !gen_of.of(v as usize).is_empty()).map(|&(b, v)| (v, b)));
+    drop((gen_pairs, kill_pairs));
     let mut live_in_pairs: Vec<(u32, u32)> = Vec::new();
     let mut live_out_pairs: Vec<(u32, u32)> = Vec::new();
-    // `mark[b] == stamp` flags for the value being walked (one stamp per value).
-    let (mut in_mark, mut out_mark) = (vec![0u32; nb], vec![0u32; nb]);
-    let mut kill_mark = vec![0u32; nb];
+    // By block, the last value that was found live into it, live out of it, and defined in it.
+    let mut marks = vec![[0u32; 3]; nb];
     let mut work: Vec<u32> = Vec::new();
     for (gi, &v) in globals.iter().enumerate() {
         let stamp = gi as u32 + 1;
         for &b in kill_of.of(v as usize) {
-            kill_mark[b as usize] = stamp;
+            marks[b as usize][2] = stamp;
         }
         for &b in gen_of.of(v as usize) {
-            if in_mark[b as usize] != stamp {
-                in_mark[b as usize] = stamp;
+            if std::mem::replace(&mut marks[b as usize][0], stamp) != stamp {
                 live_in_pairs.push((b, v));
                 work.push(b);
             }
         }
         while let Some(b) = work.pop() {
             for &p in preds.of(b as usize) {
-                let pi = p as usize;
-                if out_mark[pi] == stamp {
+                let m = &mut marks[p as usize];
+                if m[1] == stamp {
                     continue;
                 }
-                out_mark[pi] = stamp;
+                m[1] = stamp;
                 live_out_pairs.push((p, v));
-                if kill_mark[pi] != stamp && in_mark[pi] != stamp {
-                    in_mark[pi] = stamp;
+                if m[2] != stamp && m[0] != stamp {
+                    m[0] = stamp;
                     live_in_pairs.push((p, v));
                     work.push(p);
                 }
             }
         }
     }
-    let live_in = Groups::new(nb, &live_in_pairs);
-    let live_out = Groups::new(nb, &live_out_pairs);
-    drop((gen_of, kill_of, preds, in_mark, out_mark, kill_mark));
+    let live_in = Groups::new(nb, live_in_pairs.iter().copied());
+    let live_out = Groups::new(nb, live_out_pairs.iter().copied());
+    drop((gen_of, kill_of, preds, marks));
     drop((live_in_pairs, live_out_pairs));
 
     // ----- intervals: per-block live segments (lifetime holes) -----
     // Segments per value as linked entries (value-order is block order, so each list arrives
     // sorted; adjacent ones merge), flattened once complete.
-    let mut seg_head = vec![NONE; nv];
-    let mut seg_tail = vec![NONE; nv];
+    #[derive(Clone)]
+    struct Life {
+        /// Where it is live in the current block.
+        lo: u32,
+        hi: u32,
+        /// Its first and last segment.
+        head: u32,
+        tail: u32,
+        weight: f64,
+        /// How long it is live: positions, by how often they run.
+        length: f64,
+    }
+    let mut lives = vec![Life { lo: NONE, hi: 0, head: NONE, tail: NONE, weight: 0.0, length: 0.0 }; nv];
     let mut seg_pool: Vec<(u32, u32, u32)> = Vec::with_capacity(nv + nv / 2);
-    let mut weight = vec![0f64; nv];
-    // How long each value is live: positions, by how often they run.
-    let mut length = vec![0f64; nv];
     let mut hint: Vec<Option<PReg>> = vec![None; nv];
     // Values that want to share a register: copy source/destination, jump argument/parameter.
     let mut related_pairs: Vec<(u32, VReg)> = Vec::new();
-    // Clobber positions per physical register (sorted, since instructions are visited in order).
-    let mut clobbers: Vec<Vec<u32>> = vec![Vec::new(); 64];
+    // The registers that instructions overwrite, but for the calls below, and how many such
+    // instructions there are before each one.
+    let mut clobbers: Vec<RegSet> = Vec::new();
+    let mut before: Vec<u32> = Vec::with_capacity(code.insts.len() + 1);
     // Cold calls whose clobbers are saved around them instead: (instruction, clobbers).
     let mut cold_calls: Vec<(u32, RegSet)> = Vec::new();
-    // Per block: the (lo, hi) of each value touched in it, then flushed into the segments.
-    let mut lo = vec![u32::MAX; nv];
-    let mut hi = vec![0u32; nv];
     let mut touched: Vec<VReg> = Vec::new();
-    let touch = |v: VReg, p: u32, lo: &mut Vec<u32>, hi: &mut Vec<u32>, t: &mut Vec<VReg>| {
-        if lo[v.index()] == u32::MAX {
-            t.push(v);
-        }
-        lo[v.index()] = lo[v.index()].min(p);
-        hi[v.index()] = hi[v.index()].max(p);
-    };
     for (bi, b) in code.blocks.iter().enumerate() {
         let w = if b.cold { 8f64.powi(b.loop_depth.min(3) as i32) / 1024.0 } else { 8f64.powi(b.loop_depth.min(6) as i32) };
         let entry = use_pos(b.start);
         let exit = def_pos(b.end - 1);
-        for &p in &b.params {
-            touch(p, entry, &mut lo, &mut hi, &mut touched);
-            weight[p.index()] += w;
-        }
-        for (set, pos) in [(live_in.of(bi), entry), (live_out.of(bi), exit)] {
-            for &v in set {
-                touch(VReg(v), pos, &mut lo, &mut hi, &mut touched);
+        let mut touch = |v: VReg, from: u32, to: u32, w: f64| {
+            let l = &mut lives[v.index()];
+            if l.lo == NONE {
+                touched.push(v);
             }
+            l.lo = l.lo.min(from);
+            l.hi = l.hi.max(to);
+            l.weight += w;
+        };
+        for &p in &b.params {
+            touch(p, entry, entry, w);
+        }
+        for &v in live_in.of(bi) {
+            touch(VReg(v), entry, entry, 0.0);
+        }
+        for &v in live_out.of(bi) {
+            touch(VReg(v), exit, exit, 0.0);
         }
         for i in b.start..b.end {
             let inst = &code.insts[i];
@@ -261,22 +322,15 @@ pub fn allocate<I: MachInst>(code: &VCode<I>, info: &RegInfo) -> Allocation {
                 clob = RegSet::EMPTY;
             }
             for o in &ops[op_start[i] as usize..op_start[i + 1] as usize] {
-                let v = o.vreg;
-                weight[v.index()] += w;
-                match o.kind {
-                    OperandKind::Use => {
-                        let p = if o.late { def_pos(i) } else { use_pos(i) };
-                        touch(v, p, &mut lo, &mut hi, &mut touched);
-                    }
-                    OperandKind::Def => touch(v, def_pos(i), &mut lo, &mut hi, &mut touched),
-                    OperandKind::Mod => {
-                        touch(v, use_pos(i), &mut lo, &mut hi, &mut touched);
-                        touch(v, def_pos(i), &mut lo, &mut hi, &mut touched);
-                    }
-                }
+                let (from, to) = match o.kind {
+                    OperandKind::Use if !o.late => (use_pos(i), use_pos(i)),
+                    OperandKind::Mod => (use_pos(i), def_pos(i)),
+                    _ => (def_pos(i), def_pos(i)),
+                };
+                touch(o.vreg, from, to, w);
                 if let Constraint::Fixed(r) = o.constraint {
                     clob.insert(r);
-                    hint[v.index()].get_or_insert(r);
+                    hint[o.vreg.index()].get_or_insert(r);
                 }
             }
             if let Some((dst, src)) = inst.as_move() {
@@ -289,40 +343,39 @@ pub fn allocate<I: MachInst>(code: &VCode<I>, info: &RegInfo) -> Allocation {
                     related_pairs.push((p.0, a));
                 }
             }
-            for r in clob.iter() {
-                clobbers[r.bit() as usize].push(def_pos(i));
+            before.push(clobbers.len() as u32);
+            if !clob.is_empty() {
+                clobbers.push(clob);
             }
         }
         for v in touched.drain(..) {
-            let vi = v.index();
-            let (l, h) = (lo[vi], hi[vi]);
-            length[vi] += (h - l + 1) as f64 * w;
-            let tail = seg_tail[vi];
-            if tail != NONE && seg_pool[tail as usize].1 + 1 >= l {
-                let last = &mut seg_pool[tail as usize];
+            let life = &mut lives[v.index()];
+            let (l, h) = (life.lo, life.hi);
+            (life.lo, life.hi) = (NONE, 0);
+            life.length += (h - l + 1) as f64 * w;
+            if life.tail != NONE && seg_pool[life.tail as usize].1 + 1 >= l {
+                let last = &mut seg_pool[life.tail as usize];
                 last.1 = last.1.max(h);
-            } else {
-                let at = seg_pool.len() as u32;
-                seg_pool.push((l, h, NONE));
-                if tail == NONE {
-                    seg_head[vi] = at;
-                } else {
-                    seg_pool[tail as usize].2 = at;
-                }
-                seg_tail[vi] = at;
+                continue;
             }
-            lo[vi] = u32::MAX;
-            hi[vi] = 0;
+            let at = seg_pool.len() as u32;
+            seg_pool.push((l, h, NONE));
+            match life.tail {
+                NONE => life.head = at,
+                tail => seg_pool[tail as usize].2 = at,
+            }
+            life.tail = at;
         }
     }
-    drop((live_in, live_out, ops, op_start));
-    let related = Groups::new(nv, &related_pairs);
+    before.push(clobbers.len() as u32);
+    drop((live_in, live_out));
+    let related = Groups::new(nv, related_pairs.iter().copied());
     drop(related_pairs);
     let mut seg_offsets = Vec::with_capacity(nv + 1);
     let mut seg_items: Vec<(u32, u32)> = Vec::with_capacity(seg_pool.len());
-    for &head in &seg_head {
+    for life in &lives {
         seg_offsets.push(seg_items.len() as u32);
-        let mut at = head;
+        let mut at = life.head;
         while at != NONE {
             let (l, h, next) = seg_pool[at as usize];
             seg_items.push((l, h));
@@ -330,82 +383,58 @@ pub fn allocate<I: MachInst>(code: &VCode<I>, info: &RegInfo) -> Allocation {
         }
     }
     seg_offsets.push(seg_items.len() as u32);
-    drop((seg_head, seg_tail, seg_pool));
+    drop(seg_pool);
     let segs = |v: usize| &seg_items[seg_offsets[v] as usize..seg_offsets[v + 1] as usize];
-    // Spill weight per position covered: a short value is costly to spill and frees little.
-    let density: Vec<f64> = weight.iter().zip(&length).map(|(w, l)| w / l.max(f64::MIN_POSITIVE)).collect();
+    // How often each value is used, and that per position covered: a short value is costly to spill
+    // and frees little.
+    let weights: Vec<(f64, f64)> = lives.iter().map(|l| (l.weight, l.weight / l.length.max(f64::MIN_POSITIVE))).collect();
+    drop(lives);
 
     // Values by first position (ties by number): a counting sort over the positions.
-    let order: Vec<usize> = {
-        let positions = 2 * code.insts.len() + 2;
-        let mut count = vec![0u32; positions + 1];
-        let mut n = 0;
-        for v in 0..nv {
-            if !segs(v).is_empty() {
-                count[segs(v)[0].0 as usize + 1] += 1;
-                n += 1;
-            }
-        }
-        for i in 0..positions {
-            count[i + 1] += count[i];
-        }
-        let mut order = vec![0usize; n];
-        for v in 0..nv {
-            if !segs(v).is_empty() {
-                let at = &mut count[segs(v)[0].0 as usize];
-                order[*at as usize] = v;
-                *at += 1;
-            }
-        }
-        order
+    let order: Vec<u32> = {
+        let live = |&v: &u32| seg_offsets[v as usize] != seg_offsets[v as usize + 1];
+        let first = |v: u32| seg_items[seg_offsets[v as usize] as usize].0;
+        Groups::new(2 * code.insts.len() + 1, (0..nv as u32).filter(live).map(|v| (first(v), v))).items
     };
 
-    // Registers a call clobbers all share one position list: look each distinct list up once
-    // per value.
-    let clobber_class: Vec<u8> = (0..64)
-        .map(|r| (0..=r).find(|&q| clobbers[q] == clobbers[r]).unwrap() as u8)
-        .collect();
-    let clobber_memo: [std::cell::Cell<(u32, bool)>; 64] =
-        [const { std::cell::Cell::new((0, false)) }; 64];
-    // Whether register `r` is overwritten strictly inside `(s, e]` of one of `v`'s segments.
-    let clobbered = |r: PReg, v: usize| -> bool {
-        let class = clobber_class[r.bit() as usize] as usize;
-        let (stamp, known) = clobber_memo[class].get();
-        if stamp == v as u32 + 1 {
-            return known;
+    // The registers overwritten strictly inside `(s, e]` of one of `v`'s segments.
+    const MANY: usize = 64;
+    let many: Vec<u64> = clobbers.chunks(MANY).map(|c| c.iter().fold(0, |all, s| all | s.0)).collect();
+    let every = many.iter().fold(0, |all, s| all | s);
+    let clobbered = |v: usize| -> RegSet {
+        let mut set = 0u64;
+        for &(s, e) in segs(v) {
+            // Those from the first instruction that writes after `s` up to the first that does after `e`.
+            let mut k = before[s.div_ceil(2) as usize] as usize;
+            let end = before[e.div_ceil(2) as usize] as usize;
+            while k < end && set != every {
+                if k % MANY == 0 && k + MANY <= end {
+                    set |= many[k / MANY];
+                    k += MANY;
+                } else {
+                    set |= clobbers[k].0;
+                    k += 1;
+                }
+            }
         }
-        let list = &clobbers[class];
-        let hit = segs(v).iter().any(|&(s, e)| {
-            let i = list.partition_point(|&p| p <= s);
-            i < list.len() && list[i] <= e
-        });
-        clobber_memo[class].set((v as u32 + 1, hit));
-        hit
+        RegSet(set)
     };
-    // Whether any of register `r`'s segments overlaps value `v`.
-    let overlaps = |assigned: &[Vec<(u32, u32, u32)>], r: PReg, v: usize| -> bool {
-        let list = &assigned[r.bit() as usize];
-        segs(v).iter().any(|&(s, e)| {
-            let i = list.partition_point(|x| x.1 < s);
-            i < list.len() && list[i].0 <= e
-        })
-    };
-    // Owners of register `r`'s segments that overlap value `v`, how often they are used together, and
-    // the greatest of their densities; `None` when they are used more than `most` and one is denser
-    // than `dense`.
-    let overlapping = |assigned: &[Vec<(u32, u32, u32)>], r: PReg, v: usize, most: f64, dense: f64, out: &mut Vec<u32>| -> Option<f64> {
-        let list = &assigned[r.bit() as usize];
+    // The owners of what overlaps value `v` in `list`, and how often they are used together; `None`
+    // when they are used more than `v` and one is denser than `dense`.
+    let overlapping = |list: &[Held], v: usize, dense: f64, out: &mut Vec<u32>| -> Option<f64> {
         out.clear();
         let (mut sum, mut top) = (0.0, 0.0f64);
+        let mut from = seek(list, segs(v)[0].0);
         for &(s, e) in segs(v) {
-            let mut i = list.partition_point(|x| x.1 < s);
+            from = seek_on(list, from, s);
+            let mut i = from;
             while i < list.len() && list[i].0 <= e {
                 let o = list[i].2;
                 if out.last() != Some(&o) && !out.contains(&o) {
                     out.push(o);
-                    sum += weight[o as usize];
-                    top = top.max(density[o as usize]);
-                    if sum >= most && top >= dense {
+                    sum += weights[o as usize].0;
+                    top = top.max(weights[o as usize].1);
+                    if sum >= weights[v].0 && top >= dense {
                         return None;
                     }
                 }
@@ -420,44 +449,55 @@ pub fn allocate<I: MachInst>(code: &VCode<I>, info: &RegInfo) -> Allocation {
     let mut locs = vec![Loc::None; nv];
     let mut used_callee_saved = RegSet::EMPTY;
     let allowed = [RegSet::of(&info.order[0]), RegSet::of(&info.order[1])];
-    // Segments assigned to each physical register, sorted and disjoint: (start, end, vreg).
-    let mut assigned: Vec<Vec<(u32, u32, u32)>> = vec![Vec::new(); 64];
-    let mut queue: std::collections::VecDeque<u32> = order.iter().map(|&v| v as u32).collect();
+    let mut assigned: Vec<Vec<Held>> = vec![Vec::new(); 64];
+    let mut queue = order.clone();
+    let mut next = 0;
     let mut lost = vec![0u8; nv];
     let mut spilled: Vec<u32> = Vec::new();
     let (mut owners, mut fewest) = (Vec::new(), Vec::new());
     let mut last = false;
     loop {
-        let Some(v) = queue.pop_front() else {
+        let Some(&v) = queue.get(next) else {
             // Registers may have become free since these were looked at.
             if std::mem::replace(&mut last, true) || spilled.is_empty() {
                 break;
             }
-            spilled.sort_by(|&a, &b| weight[b as usize].total_cmp(&weight[a as usize]).then(a.cmp(&b)));
-            queue.extend(spilled.drain(..));
+            spilled.sort_by(|&a, &b| weights[b as usize].0.total_cmp(&weights[a as usize].0).then(a.cmp(&b)));
+            queue.clear();
+            next = 0;
+            queue.append(&mut spilled);
             continue;
         };
+        next += 1;
         let v = v as usize;
-        let class = code.class(VReg(v as u32));
-        let ci = class_index(class);
-        let usable = |r: PReg| r.class == class && allowed[ci].contains(r) && !clobbered(r, v);
-        let free = |assigned: &[Vec<(u32, u32, u32)>], r: PReg| {
-            usable(r) && !overlaps(assigned, r, v)
+        let ci = class_index(code.class(VReg(v as u32)));
+        let usable = RegSet(allowed[ci].0 & !clobbered(v).0);
+        // What was found taken for it.
+        let mut taken = RegSet::EMPTY;
+        let mut free = |r: PReg| {
+            if !usable.contains(r) || taken.contains(r) {
+                return false;
+            }
+            let free = !overlaps(&assigned[r.bit() as usize], segs(v));
+            if !free {
+                taken.insert(r);
+            }
+            free
         };
         let related_reg = related.of(v).iter().find_map(|s| match locs[s.index()] {
-            Loc::Reg(r) if free(&assigned, r) => Some(r),
+            Loc::Reg(r) if free(r) => Some(r),
             _ => None,
         });
         let mut choice = related_reg
-            .or(hint[v].filter(|&r| free(&assigned, r)))
-            .or_else(|| info.order[ci].iter().copied().find(|&r| free(&assigned, r)));
+            .or_else(|| hint[v].filter(|&r| free(r)))
+            .or_else(|| info.order[ci].iter().copied().find(|&r| free(r)));
         if choice.is_none() && !last {
             // (A value that lost its register twice only takes one from what is used less.)
-            let dense = if lost[v] < 2 { density[v] } else { 0.0 };
+            let dense = if lost[v] < 2 { weights[v].1 } else { 0.0 };
             let mut best: Option<(PReg, f64)> = None;
-            for &r in info.order[ci].iter().filter(|&&r| usable(r)) {
+            for &r in info.order[ci].iter().filter(|&&r| usable.contains(r)) {
                 let most = best.map_or(f64::MAX, |b| b.1);
-                match overlapping(&assigned, r, v, weight[v], dense, &mut owners) {
+                match overlapping(&assigned[r.bit() as usize], v, dense, &mut owners) {
                     Some(sum) if sum < most => {
                         best = Some((r, sum));
                         std::mem::swap(&mut owners, &mut fewest);
@@ -466,12 +506,22 @@ pub fn allocate<I: MachInst>(code: &VCode<I>, info: &RegInfo) -> Allocation {
                 }
             }
             if let Some((r, _)) = best {
-                assigned[r.bit() as usize].retain(|x| !fewest.contains(&x.2));
+                let list = &mut assigned[r.bit() as usize];
+                let starts = fewest.iter().map(|&o| (segs(o as usize)[0].0, segs(o as usize).last().unwrap().0));
+                let (first, end) = starts.fold((NONE, 0), |(a, b), (first, end)| (a.min(first), b.max(end)));
+                let (mut to, end) = (seek(list, first), seek(list, end) + 1);
+                for i in to..end {
+                    if !fewest.contains(&list[i].2) {
+                        list[to] = list[i];
+                        to += 1;
+                    }
+                }
+                list.drain(to..end);
                 for &o in &fewest {
                     locs[o as usize] = Loc::None;
                     lost[o as usize] = lost[o as usize].saturating_add(1);
                     if lost[o as usize] <= MAX_LOST {
-                        queue.push_back(o);
+                        queue.push(o);
                     } else {
                         spilled.push(o);
                     }
@@ -485,11 +535,7 @@ pub fn allocate<I: MachInst>(code: &VCode<I>, info: &RegInfo) -> Allocation {
                 if info.callee_saved.contains(r) {
                     used_callee_saved.insert(r);
                 }
-                let list = &mut assigned[r.bit() as usize];
-                for &(s, e) in segs(v) {
-                    let i = list.partition_point(|x| x.0 < s);
-                    list.insert(i, (s, e, v as u32));
-                }
+                hold(&mut assigned[r.bit() as usize], segs(v), v as u32);
             }
             None => spilled.push(v as u32),
         }
@@ -502,18 +548,16 @@ pub fn allocate<I: MachInst>(code: &VCode<I>, info: &RegInfo) -> Allocation {
     // arguments, a copy's ends) when their segments are disjoint, which turns the edge move
     // between two spilled values into nothing; otherwise a slot whose values all ended before
     // it starts.
-    let spilled: Vec<usize> = order
-        .iter()
-        .copied()
-        .filter(|&v| matches!(locs[v], Loc::Stack(_)))
-        .collect();
-    let mut slot_segs: Vec<Vec<(u32, u32)>> = Vec::new();
+    let mut slots: Vec<Vec<Held>> = Vec::new();
     let mut slot_end: Vec<u32> = Vec::new();
     let mut slot_free: Vec<bool> = Vec::new();
     let mut busy: std::collections::BinaryHeap<std::cmp::Reverse<(u32, u32)>> =
         std::collections::BinaryHeap::new();
     let mut free_slots: Vec<u32> = Vec::new();
-    for v in spilled {
+    for v in order.iter().map(|&v| v as usize) {
+        if !matches!(locs[v], Loc::Stack(_)) {
+            continue;
+        }
         let (start, end) = (segs(v)[0].0, segs(v).last().unwrap().1);
         while let Some(&std::cmp::Reverse((e, slot))) = busy.peek() {
             if e >= start {
@@ -525,14 +569,8 @@ pub fn allocate<I: MachInst>(code: &VCode<I>, info: &RegInfo) -> Allocation {
                 free_slots.push(slot);
             }
         }
-        let fits = |list: &Vec<(u32, u32)>| {
-            segs(v).iter().all(|&(s, e)| {
-                let i = list.partition_point(|x| x.1 < s);
-                i >= list.len() || list[i].0 > e
-            })
-        };
         let mut slot = related.of(v).iter().find_map(|r| match locs[r.index()] {
-            Loc::Stack(s) if s != u32::MAX && fits(&slot_segs[s as usize]) => Some(s),
+            Loc::Stack(s) if s != u32::MAX && !overlaps(&slots[s as usize], segs(v)) => Some(s),
             _ => None,
         });
         if slot.is_none() {
@@ -544,40 +582,38 @@ pub fn allocate<I: MachInst>(code: &VCode<I>, info: &RegInfo) -> Allocation {
             }
         }
         let slot = slot.unwrap_or_else(|| {
-            slot_segs.push(Vec::new());
+            slots.push(Vec::new());
             slot_end.push(0);
             slot_free.push(false);
-            slot_segs.len() as u32 - 1
+            slots.len() as u32 - 1
         });
         let si = slot as usize;
         slot_free[si] = false;
-        let list = &mut slot_segs[si];
-        for &(s, e) in segs(v) {
-            let i = list.partition_point(|x| x.0 < s);
-            list.insert(i, (s, e));
-        }
+        hold(&mut slots[si], segs(v), v as u32);
         slot_end[si] = slot_end[si].max(end);
         busy.push(std::cmp::Reverse((slot_end[si], slot)));
         locs[v] = Loc::Stack(slot);
     }
-    let mut num_slots = slot_segs.len() as u32;
+    let mut num_slots = slots.len() as u32;
 
     // A value is saved around a cold call when it is live both before and after it in a
     // register the call overwrites (fixed operands still blocked such registers above).
     let mut call_saves = Vec::new();
     let mut save_area = 0;
+    let mut at_call = [0usize; 64];
     for (i, clob) in cold_calls {
         let at = def_pos(i as usize);
-        let mut regs: Vec<PReg> = Vec::new();
+        let mut regs = RegSet::EMPTY;
         for r in clob.iter() {
             let list = &assigned[r.bit() as usize];
-            let k = list.partition_point(|x| x.1 <= at);
-            if k < list.len() && list[k].0 < at && matches!(locs[list[k].2 as usize], Loc::Reg(_)) {
-                regs.push(r);
+            let k = &mut at_call[r.bit() as usize];
+            *k = seek_on(list, *k, at + 1);
+            if *k < list.len() && list[*k].0 < at {
+                regs.insert(r);
             }
         }
         if !regs.is_empty() {
-            save_area = save_area.max(regs.len() as u32);
+            save_area = save_area.max(regs.0.count_ones());
             call_saves.push((i, regs));
         }
     }
@@ -590,5 +626,7 @@ pub fn allocate<I: MachInst>(code: &VCode<I>, info: &RegInfo) -> Allocation {
         used_callee_saved,
         call_saves,
         save_slots,
+        ops,
+        op_start,
     }
 }

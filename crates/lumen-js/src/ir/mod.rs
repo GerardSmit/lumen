@@ -570,7 +570,8 @@ fn build(sources: &[(String, String)], strict_module: bool, native: &dyn Fn(&str
         let (line, _) = program.position(*o, *pos).unwrap_or((0, 0));
         return Err(format!("{}:{line}: {msg}", paths[*o]));
     }
-    let mut c = Compiler::new(&program, &facts);
+    let numbers = Default::default();
+    let mut c = Compiler::new(&program, &facts, &numbers);
     c.annotations = order.iter().map(|&n| parsed[n].annotations.take()).collect();
     let waits: Vec<bool> = lowered.iter().map(|l| strict_module && awaits_at_top(&l.body)).collect();
     let mut ids = Vec::new();

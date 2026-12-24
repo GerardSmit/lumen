@@ -9,6 +9,9 @@ fn unavailable<T>() -> Result<T, ParseError> {
 pub fn with_eager_bodies<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
+pub(crate) fn keeping_bodies<R>(_: bool, f: impl FnOnce() -> R) -> R {
+    f()
+}
 pub fn last_error_span() -> (u32, u32) {
     (0, 0)
 }

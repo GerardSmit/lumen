@@ -36,8 +36,8 @@ impl Annotations {
 
     /// The types of the parameters and variables of `f` by name, whose signature is that of `signed`: the
     /// class for a constructor. A name with several types has none.
-    pub fn variables(&self, f: &Function, signed: &Function) -> FastMap<String, Type> {
-        let (Some((from, to)), Some((start, _))) = (self.range(f), self.range(signed)) else { return FastMap::default() };
+    pub fn variables(&self, f: &Function, signed: &FnSource) -> FastMap<String, Type> {
+        let (Some((from, to)), Some((start, _))) = (self.range(&f.source), self.range(signed)) else { return FastMap::default() };
         let mut found: BTreeMap<u32, Option<Type>> = BTreeMap::new();
         #[cfg(feature = "typed")]
         if let Some(types) = self.checked.as_ref().and_then(|t| t.fn_at(start)) {
@@ -60,8 +60,8 @@ impl Annotations {
         names.into_iter().filter_map(|(name, ty)| Some((name, ty?))).collect()
     }
 
-    fn range(&self, f: &Function) -> Option<(u32, u32)> {
-        match &f.source {
+    fn range(&self, source: &FnSource) -> Option<(u32, u32)> {
+        match source {
             FnSource::Range { src: Src::Flat(text), start, end } if Rc::ptr_eq(text, &self.text) => Some((*start, *end)),
             _ => None,
         }

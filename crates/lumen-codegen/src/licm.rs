@@ -300,45 +300,32 @@ pub(crate) fn licm_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) -> bo
         return false;
     }
 
-    let mut made = false;
-    {
-        let mut s = Scratch::new(func);
-        let mut stamp = 0u32;
-        let mut needs: Vec<usize> = Vec::new();
-        for (k, lp) in loops.iter().enumerate() {
-            if lp.header == entry {
-                continue;
-            }
-            let hoist = analyze(func, &cfg, lp, &mut s);
-            for &i in &hoist {
-                s.hoisted[i.index()] = false;
-            }
-            if hoist.is_empty() {
-                continue;
-            }
-            let mark = &s.mark;
-            let st = s.stamp;
-            if existing_preheader(func, &cfg, lp.header, |b| mark[b.index()] == st).is_none() {
-                needs.push(k);
-            }
+    // (Of the blocks that lead to a header, those in its loop are the ones it dominates.)
+    let mut scratch: Option<Scratch> = None;
+    let mut needs: Vec<Block> = Vec::new();
+    for lp in loops.iter().filter(|lp| lp.header != entry) {
+        let h = lp.header;
+        if existing_preheader(func, &cfg, h, |b| cfg.dominates(h, b)).is_some() {
+            continue;
         }
-        let mut mark = vec![0u32; func.blocks.len()];
-        for k in needs {
-            let lp = &loops[k];
-            stamp += 1;
-            for &b in &lp.blocks {
-                mark[b.index()] = stamp;
-            }
-            let st = stamp;
-            make_preheader(func, &cfg, lp.header, |b| mark.get(b.index()) == Some(&st));
-            made = true;
+        let s = scratch.get_or_insert_with(|| Scratch::new(func));
+        let hoist = analyze(func, &cfg, lp, s);
+        for &i in &hoist {
+            s.hoisted[i.index()] = false;
         }
+        if !hoist.is_empty() {
+            needs.push(h);
+        }
+    }
+    let made = !needs.is_empty();
+    for &h in &needs {
+        make_preheader(func, &cfg, h, |b| cfg.dominates(h, b));
     }
     if made {
         cfg = Cfg::new(func);
     }
 
-    let mut s = Scratch::new(func);
+    let mut s = scratch.filter(|_| !made).unwrap_or_else(|| Scratch::new(func));
     let mut changed = made;
     for lp in cfg.natural_loops() {
         let h = lp.header;
@@ -346,9 +333,7 @@ pub(crate) fn licm_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) -> bo
             continue;
         }
         let hoist = analyze(func, &cfg, lp, &mut s);
-        let mark = &s.mark;
-        let st = s.stamp;
-        let ph = existing_preheader(func, &cfg, h, |b| mark[b.index()] == st);
+        let ph = existing_preheader(func, &cfg, h, |b| cfg.dominates(h, b));
         let Some(ph) = ph.filter(|_| !hoist.is_empty()) else {
             for &i in &hoist {
                 s.hoisted[i.index()] = false;

@@ -81,13 +81,25 @@ const ALL: [CC; 16] = [
     CC::G,
 ];
 
-/// A memory operand `[base + index << scale + disp]`.
+/// A memory operand `[base + index << scale + disp]`, or without a base the address `at`, which is
+/// near ([`super::Config::near`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Amode {
-    pub base: VReg,
+    pub base: Option<VReg>,
     pub index: Option<VReg>,
     pub scale: u8,
     pub disp: i32,
+    pub at: u64,
+}
+
+impl Amode {
+    pub fn new(base: VReg, index: Option<VReg>, scale: u8, disp: i32) -> Amode {
+        Amode { base: Some(base), index, scale, disp, at: 0 }
+    }
+
+    pub fn near(at: u64) -> Amode {
+        Amode { base: None, index: None, scale: 0, disp: 0, at }
+    }
 }
 
 /// A register (or its spill slot), or an immediate.
@@ -560,10 +572,7 @@ pub enum MInst {
 }
 
 fn amode_uses(a: &Amode, out: &mut Vec<Operand>) {
-    out.push(Operand::use_reg(a.base));
-    if let Some(i) = a.index {
-        out.push(Operand::use_reg(i));
-    }
+    out.extend([a.base, a.index].into_iter().flatten().map(Operand::use_reg));
 }
 
 impl MachInst for MInst {

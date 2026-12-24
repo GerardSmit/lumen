@@ -44,6 +44,19 @@ impl Interp {
         ))
     }
 
+    /// [`Interp::make_array_iter`] of packed values, none of them a hole.
+    #[cfg(feature = "jit")]
+    pub(crate) fn make_array_words(&self, given: crate::value::Given<'_>) -> crate::value::Gc {
+        if given.len() <= crate::value::ARRAY_SLOTS_MAX && compact_arrays() {
+            note_compact();
+            return Object::alloc_array_words(Some(self.array_proto.clone()), given.take());
+        }
+        match self.make_array_iter(given.take().map(crate::value::PackedValue::into_value)) {
+            Value::Obj(o) => o,
+            _ => unreachable!("an array is an object"),
+        }
+    }
+
     /// The `RegExp.prototype.exec` match array: packed captures and the `index` / `input` /
     /// `groups` data properties, built in their final shape (no per-property transitions).
     pub(crate) fn make_exec_result(

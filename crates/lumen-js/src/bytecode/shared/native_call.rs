@@ -141,19 +141,9 @@ unsafe fn enter(i: &mut Interp, call: Entry, regs: *mut Value, nargs: usize) -> 
     }
     i.fn_frames.push(crate::interpreter::FnFrame { fn_ptr, coro: i.cur_coro, caller_site: site, strict, construct, extra: None });
     i.cur_site = crate::interpreter::frames::NO_SITE;
-    let this_in = std::mem::take(&mut *regs.sub(2));
-    if construct {
-        // The instance stays below the callee for the return.
-        put(regs.sub(2), this_in.clone());
-    }
-    let this_val = if !this {
-        discard(this_in);
-        Value::Undefined
-    } else if strict || construct || matches!(this_in, Value::Obj(_)) {
-        this_in
-    } else {
-        i.bind_compiled_this_flags(false, &*chunk, this_in, false)
-    };
+    let receiver = regs.sub(2);
+    let bound = (this && !strict && !construct && !matches!(*receiver, Value::Obj(_)))
+        .then(|| i.bind_compiled_this_flags(false, &*chunk, std::mem::take(&mut *receiver), false));
     let bits = F_DIRECT
         | bit(construct, F_CONSTRUCT)
         | bit(saved_ctor, F_CTOR)
@@ -170,7 +160,23 @@ unsafe fn enter(i: &mut Interp, call: Entry, regs: *mut Value, nargs: usize) -> 
     for k in np.min(nargs)..nargs {
         put(regs.add(k), Value::Undefined);
     }
-    put(regs.add(ns), this_val);
+    let own = regs.add(ns);
+    if let Some(bound) = bound {
+        put(own, bound);
+    } else if !this {
+        put(own, Value::Undefined);
+    } else if construct {
+        put(own, (*receiver).clone());
+    } else {
+        // The caller wrote it in pieces, from which one load of the whole does not forward.
+        put(own, Value::Undefined);
+        lumen_vm::value::copy_words(receiver, own);
+        receiver.write(Value::Undefined);
+    }
+    // (The instance stays below the callee for the return.)
+    if !this && !construct {
+        put(receiver, Value::Undefined);
+    }
     // SAFETY: see [`Entry::env`]; the frame borrows it (no `F_OWNED`).
     let env = std::mem::ManuallyDrop::new(Env::from_raw(env));
     i.vm_shared.push_frame(Frame { chunk, env, bits, saved_nt });

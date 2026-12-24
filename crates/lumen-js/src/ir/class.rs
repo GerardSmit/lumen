@@ -536,7 +536,7 @@ impl Compiler<'_> {
 
     fn private_insert(&mut self, name: &str, var: String, method: bool) -> Res {
         let scope = self.scopes().last_mut().ok_or("no scope")?;
-        Rc::make_mut(&mut scope.private).entry(name.to_string()).or_insert((var, method));
+        std::sync::Arc::make_mut(&mut scope.private).entry(name.to_string()).or_insert((var, method));
         Ok(())
     }
 }

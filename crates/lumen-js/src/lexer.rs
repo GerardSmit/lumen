@@ -283,11 +283,15 @@ struct Lexer<'a> {
     last_close_fn_head: bool,
     /// Parallel to `br.braces`: the `{` opens a `function` body.
     fn_brace_stack: Vec<bool>,
+    /// One entry per open `{` while skimming: it opened the body of a class.
+    class_braces: Vec<bool>,
     /// `function` bodies currently open.
     fn_depth: u32,
     /// Replace the tokens of each `function` body nested in at least this many others with
     /// [`Tok::Skim`] (see [`LexOpts::skim_min_depth`]).
     skim_min_depth: Option<u32>,
+    /// See [`LexOpts::skim_all`].
+    skim_all: bool,
     skim_open: Option<SkimMark>,
     /// TypeScript source: a postfix non-null `!` (`x!`) ends an expression, so a `/` after it is
     /// a division.
@@ -372,6 +376,9 @@ pub(crate) struct LexOpts {
     /// tokens of a body being skimmed are dropped as they are lexed, so even one huge body is
     /// never held whole.
     pub skim_min_depth: Option<u32>,
+    /// Skim the bodies of methods and of the arrow functions in a block too, but not that of a function
+    /// around the whole program.
+    pub skim_all: bool,
     /// Record the bodies skimmed over (see [`SkimHints`]) in [`Lexed::skim_hints`].
     pub record_hints: bool,
 }
@@ -497,8 +504,10 @@ pub(crate) fn tokenize_pieces_with(
         fn_paren_stack: Vec::new(),
         last_close_fn_head: false,
         fn_brace_stack: Vec::new(),
+        class_braces: Vec::new(),
         fn_depth: 0,
         skim_min_depth: opts.skim_min_depth,
+        skim_all: opts.skim_all,
         skim_open: None,
         ts: opts.ts,
         jsx: opts.jsx,
@@ -721,9 +730,15 @@ impl<'a> Lexer<'a> {
                 let class_body = self.br.open_brace(prev);
                 if let Some(min) = self.skim_min_depth {
                     let fn_body = !class_body
-                        && self.last_close_fn_head
-                        && prev == Prev::Punct(Punct::RParen);
+                        && match prev {
+                            Prev::Punct(Punct::RParen) => {
+                                self.last_close_fn_head || self.skim_all && self.class_braces.last() == Some(&true)
+                            }
+                            Prev::Punct(Punct::Arrow) => self.skim_all && !self.fn_brace_stack.is_empty(),
+                            _ => false,
+                        };
                     self.fn_brace_stack.push(fn_body);
+                    self.class_braces.push(class_body);
                     if fn_body {
                         if self.skim_open.is_none() && self.fn_depth >= min {
                             self.skim_open = Some(SkimMark {
@@ -740,6 +755,7 @@ impl<'a> Lexer<'a> {
             }
             Tok::Punct(Punct::RBrace) => {
                 self.br.close_brace();
+                self.class_braces.pop();
                 if self.skim_min_depth.is_some() && self.fn_brace_stack.pop().unwrap_or(false) {
                     self.fn_depth = self.fn_depth.saturating_sub(1);
                     if let Some(mark) = self.skim_open.filter(|m| m.brace_depth == self.br.braces.len()) {
@@ -1102,6 +1118,19 @@ impl<'a> Lexer<'a> {
         let is_star = |back: usize| {
             matches!(self.tok_back(back).map(|t| &t.kind), Some(Tok::Punct(Punct::Star)))
         };
+        if self.skim_all && self.fn_brace_stack.is_empty() {
+            let around = (0..=2).find(|&back| is_function(back)).and_then(|back| self.tok_back(back + 1));
+            let called = matches!(
+                around.map(|t| &t.kind),
+                Some(
+                    Tok::Punct(Punct::LParen | Punct::Bang | Punct::Tilde | Punct::Plus | Punct::Minus)
+                        | Tok::Keyword(Keyword::Void)
+                )
+            );
+            if called {
+                return false;
+            }
+        }
         let is_ident = matches!(self.tok_back(0).map(|t| &t.kind), Some(Tok::Ident(_)));
         is_function(0)
             || (is_star(0) && is_function(1))
@@ -1619,7 +1648,7 @@ impl<'a> Lexer<'a> {
             ),
             std::mem::take(&mut self.start_div),
             std::mem::take(&mut self.fn_paren_stack),
-            std::mem::take(&mut self.fn_brace_stack),
+            (std::mem::take(&mut self.fn_brace_stack), std::mem::take(&mut self.class_braces)),
             std::mem::take(&mut self.fn_depth),
             self.skim_min_depth.take(),
             self.skim_open.take(),
@@ -1645,7 +1674,7 @@ impl<'a> Lexer<'a> {
         self.br = saved.1;
         self.start_div = saved.2;
         self.fn_paren_stack = saved.3;
-        self.fn_brace_stack = saved.4;
+        (self.fn_brace_stack, self.class_braces) = saved.4;
         self.fn_depth = saved.5;
         self.skim_min_depth = saved.6;
         self.skim_open = saved.7;

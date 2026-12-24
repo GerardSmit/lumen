@@ -43,6 +43,15 @@ pub const SHAPE_EMPTY: u32 = 0;
 /// A bit no shape id has, for what an object adds to the copy of the id it keeps.
 pub const SHAPE_FLAG: u32 = 1 << 30;
 
+/// Set in the id of a shared shape with more than [`RECORD_SLOTS`](super::record::RECORD_SLOTS) keys.
+const LONG: u32 = 1;
+
+/// Whether the shape `id` alone says that it has too many keys for an object to keep its values as a
+/// record ([`super::record`]).
+pub const fn is_long(id: u32) -> bool {
+    id & LONG != 0 && id <= MAX_SHARED_ID
+}
+
 /// Key count up to which a shape answers lookups by a linear scan of its key list; past it a hash
 /// index.
 pub const INDEX_THRESHOLD: usize = 8;
@@ -760,7 +769,7 @@ impl<P: ShapeKeys> ShapeTable<P> {
                 sweep_at: 0,
             },
             by_id,
-            next_id: SHAPE_EMPTY + 1,
+            next_id: SHAPE_EMPTY + 2 * LONG,
             children: Default::default(),
             removals: Default::default(),
             pinned: Default::default(),
@@ -814,12 +823,13 @@ impl<P: ShapeKeys> ShapeTable<P> {
             self.sweep();
         }
         let n = self.children.get(&parent.id).copied().unwrap_or(0);
-        if capped && (n >= MAX_TRANSITIONS || self.next_id > MAX_SHARED_ID) {
+        if capped && (n >= MAX_TRANSITIONS || self.next_id | LONG >= MAX_SHARED_ID) {
             return None;
         }
-        let id = self.next_id;
-        assert!(id <= MAX_SHARED_ID, "shape table exhausted");
-        self.next_id += 1;
+        let long = parent.len() + 1 > super::record::RECORD_SLOTS;
+        let id = self.next_id | if long { LONG } else { 0 };
+        assert!(id < MAX_SHARED_ID, "shape table exhausted");
+        self.next_id += 2 * LONG;
         let child = Rc::new(Shape::child(parent, id, key.clone()));
         self.by_id.insert(id, child.clone());
         self.transitions.insert(
@@ -872,7 +882,7 @@ impl<P: ShapeKeys> ShapeTable<P> {
         for key in later.iter().rev() {
             to = self.transition(&to, key.borrow(), true)?;
         }
-        let made = self.next_id - first;
+        let made = (self.next_id - first) / (2 * LONG);
         if made != 0 {
             to.churn.set(from.churn.get() + made);
         }

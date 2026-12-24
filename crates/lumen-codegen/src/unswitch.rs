@@ -146,7 +146,7 @@ fn copy_for(func: &mut Function, cfg_slot: &mut Option<Cfg>, plan: &Plan, way: &
     for &b in &plan.usual {
         let twin = twins[&b];
         let (data, old) = (func.blocks[b.index()].clone(), &mut func.blocks[twin.index()]);
-        (old.few_trips, old.trips) = (data.few_trips, data.trips);
+        (old.share, old.few_trips, old.trips) = (data.share, data.few_trips, data.trips);
         let t = func.terminator(twin).expect("a loop block ends in a branch");
         if let InstData::Brif { cond, then, else_ } = func.inst(t) {
             let cond = func.resolve(*cond);

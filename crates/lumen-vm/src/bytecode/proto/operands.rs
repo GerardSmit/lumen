@@ -39,7 +39,7 @@ pub enum Storage {
 
 /// Whether control may also arrive at the instruction after the current
 /// one. LoadBool always takes its explicit target, even for an offset of zero.
-pub(super) fn falls_through(i: &Insn) -> bool {
+pub(in crate::bytecode) fn falls_through(i: &Insn) -> bool {
     !i.op().is_some_and(|op| op.has(crate::bytecode::flags::TERM) || op == Op::LoadBool)
 }
 

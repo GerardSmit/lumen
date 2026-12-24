@@ -93,7 +93,7 @@ pub(crate) struct IrFunction {
     /// The containers of constants, by the aux word of their instruction.
     pub(crate) literals: Box<[Literal]>,
     /// What the code is written from when something calls it. `chunk` is empty until then.
-    pub(crate) later: Option<std::rc::Rc<crate::ir::Later>>,
+    pub(crate) later: Option<crate::ir::Later>,
 }
 
 /// What a container literal that holds only constants makes.
@@ -109,7 +109,7 @@ pub(crate) enum Literal {
 
 /// A literal that is made of its text the first time, which is the only one for most large ones.
 pub(crate) struct Spelled {
-    pub(crate) text: std::sync::Arc<String>,
+    pub(crate) text: std::sync::Arc<lumen_common::json::Spelled>,
     pub(crate) again: std::cell::Cell<bool>,
     /// What later ones are made of.
     pub(crate) made: std::cell::OnceCell<Literal>,
@@ -135,6 +135,15 @@ impl Data {
             this: ir.chunk.uses_this(),
             ir: Some(ir),
         }
+    }
+
+    /// The data of a copy of this prototype, which has no literals, for the function `func` with the chunk
+    /// `chunk`.
+    pub(crate) fn again(&self, func: std::rc::Rc<crate::ast::Function>, chunk: std::rc::Rc<Chunk>) -> Option<Data> {
+        let ir = self.ir.as_ref().filter(|ir| ir.templates.is_empty() && ir.literals.is_empty() && ir.later.is_none())?;
+        let cleanup = ir.cleanup.clone();
+        let ir = IrFunction { func, chunk, cleanup, templates: Box::default(), literals: Box::default(), later: None };
+        Some(Data::ir(ir, self.fn_flags.get(), self.calls.to_vec(), self.marks.to_vec()))
     }
 
     /// The data of a prototype without code yet, whose flags are not all known.

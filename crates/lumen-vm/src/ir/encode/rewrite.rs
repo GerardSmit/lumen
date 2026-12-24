@@ -139,6 +139,9 @@ pub(super) struct Work {
     pub origin: Vec<usize>,
     /// The register of the module's function that each register comes from. Added ones have none.
     pub sources: Vec<Reg>,
+    /// By register: the parts of the module's function, from one instruction to another, in which it
+    /// stands for another register of it.
+    pub names: BTreeMap<Reg, Vec<((usize, usize), Reg)>>,
     /// Instructions the encoder added.
     pub helper: Vec<bool>,
     /// By instruction that takes open values: the register where they start.
@@ -156,7 +159,13 @@ pub(super) struct Work {
 impl Work {
     pub fn new(f: &Function) -> Self {
         let n = f.code.len();
-        Self { f: f.clone(), origin: (0..n).collect(), sources: (0..f.regs).collect(), helper: vec![false; n], anchors: BTreeMap::new(), outs: BTreeMap::new(), own: BTreeSet::new(), apart: BTreeSet::new(), pairs: BTreeSet::new() }
+        Self { f: f.clone(), origin: (0..n).collect(), sources: (0..f.regs).collect(), names: BTreeMap::new(), helper: vec![false; n], anchors: BTreeMap::new(), outs: BTreeMap::new(), own: BTreeSet::new(), apart: BTreeSet::new(), pairs: BTreeSet::new() }
+    }
+
+    /// The register of the module's function that `r` stands for in its instruction `at`.
+    pub fn source(&self, at: usize, r: Reg) -> Option<Reg> {
+        let part = self.names.get(&r).and_then(|parts| parts.iter().find(|((from, to), _)| (*from..=*to).contains(&at)));
+        part.map(|p| p.1).or_else(|| self.sources.get(r).copied())
     }
 
     /// The iterator that `op` makes or uses, when it has a register for its position behind it.

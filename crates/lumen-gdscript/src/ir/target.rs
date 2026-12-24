@@ -9,7 +9,7 @@ use std::rc::Rc;
 use lumen_vm::aot_abi::dynamic as abi;
 use lumen_vm::bytecode::Op as B;
 use lumen_vm::heap::Gc;
-use lumen_vm::ir::encode::{Out, Placed, Target};
+use lumen_vm::ir::encode::{Out, Placed, Values, Writes};
 use lumen_vm::ir::{Arith, Compare, Const, FuncId, Function, Intrinsic, Module, Op, Over, Reg, Type};
 
 use super::FnInfo;
@@ -127,20 +127,7 @@ impl Bytecode {
     }
 }
 
-impl Target<Runtime> for Bytecode {
-    fn constant(&self, value: &Const) -> Result<Value, String> {
-        Ok(match value {
-            Const::Nil | Const::Null => Value::Nil,
-            Const::Bool(b) => Value::Bool(*b),
-            Const::Int(i) => Value::Int(*i),
-            Const::Num(n) => Value::Float(*n),
-            Const::Text(t) => Value::string(text(t)),
-            Const::Symbol(t) => Value::name(&text(t)),
-            Const::Native(id) => self.services.iter().find(|(s, _)| s == id).map(|(_, v)| v.clone()).ok_or_else(|| format!("the interpreter has no function for {id:?}"))?,
-            other => return Err(format!("GDScript has no constant {other:?}")),
-        })
-    }
-
+impl Writes<Runtime> for Bytecode {
     fn small(&self, value: &Const) -> Option<i16> {
         match value {
             Const::Int(n) => i16::try_from(*n).ok(),
@@ -158,32 +145,6 @@ impl Target<Runtime> for Bytecode {
 
     fn compares(&self, op: Compare) -> bool {
         !matches!(op, Compare::Same | Compare::Strict)
-    }
-
-    fn data(&self, module: &Module, function: FuncId, placed: &Placed) -> GdProto {
-        let f = &module.functions[function];
-        let info = self.infos.get(&f.origin).cloned().unwrap_or(FnInfo { nuser: 0, required: 0, rest: false, coroutine: false, is_static: false });
-        let locals = f
-            .locals
-            .iter()
-            .filter_map(|l| {
-                let reg = placed.registers.get(l.reg).copied().flatten().and_then(|r| u8::try_from(r).ok())?;
-                Some((reg, l.name.clone()))
-            })
-            .collect();
-        GdProto {
-            path: self.path.clone(),
-            func: f.name.as_str().into(),
-            types: self.types.borrow().get(&f.origin).cloned().unwrap_or_default(),
-            nuser: info.nuser,
-            required: info.required,
-            rest: info.rest,
-            coroutine: info.coroutine,
-            is_static: info.is_static,
-            ret: self.results.get(&f.origin).cloned().unwrap_or(TypeSpec::Variant),
-            locals,
-            catch: placed.frame_handler,
-        }
     }
 
     fn operation(&self, function: &Function, op: &Op, out: &mut Out<'_, Runtime>) -> Result<bool, String> {
@@ -273,5 +234,46 @@ impl Target<Runtime> for Bytecode {
             _ => return Ok(false),
         }
         Ok(true)
+    }
+}
+
+impl Values<Runtime> for Bytecode {
+    fn constant(&self, value: &Const) -> Result<Value, String> {
+        Ok(match value {
+            Const::Nil | Const::Null => Value::Nil,
+            Const::Bool(b) => Value::Bool(*b),
+            Const::Int(i) => Value::Int(*i),
+            Const::Num(n) => Value::Float(*n),
+            Const::Text(t) => Value::string(text(t)),
+            Const::Symbol(t) => Value::name(&text(t)),
+            Const::Native(id) => self.services.iter().find(|(s, _)| s == id).map(|(_, v)| v.clone()).ok_or_else(|| format!("the interpreter has no function for {id:?}"))?,
+            other => return Err(format!("GDScript has no constant {other:?}")),
+        })
+    }
+
+    fn data(&self, module: &Module, function: FuncId, placed: &Placed) -> GdProto {
+        let f = &module.functions[function];
+        let info = self.infos.get(&f.origin).cloned().unwrap_or(FnInfo { nuser: 0, required: 0, rest: false, coroutine: false, is_static: false });
+        let locals = f
+            .locals
+            .iter()
+            .filter_map(|l| {
+                let reg = placed.registers.get(l.reg).copied().flatten().and_then(|r| u8::try_from(r).ok())?;
+                Some((reg, l.name.clone()))
+            })
+            .collect();
+        GdProto {
+            path: self.path.clone(),
+            func: f.name.as_str().into(),
+            types: self.types.borrow().get(&f.origin).cloned().unwrap_or_default(),
+            nuser: info.nuser,
+            required: info.required,
+            rest: info.rest,
+            coroutine: info.coroutine,
+            is_static: info.is_static,
+            ret: self.results.get(&f.origin).cloned().unwrap_or(TypeSpec::Variant),
+            locals,
+            catch: placed.frame_handler,
+        }
     }
 }

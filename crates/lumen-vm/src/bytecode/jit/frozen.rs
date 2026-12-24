@@ -11,8 +11,9 @@ use std::rc::Rc;
 
 use lumen_common::fasthash::FastMap;
 
-use super::super::insn::{decode, Insn};
+use super::super::insn::{decode, op_of, Insn};
 use super::super::op::Op;
+use super::super::run::tail_wants;
 use super::super::{Callee, Closure, Lang, Proto, IC_WAYS};
 use super::profile::Samples;
 use super::translate::{self, Hints, MAX_DEPTH, MAX_WORDS};
@@ -120,7 +121,10 @@ pub(super) struct Frozen<L: Lang> {
     keep: Option<Rc<Proto<L>>>,
     /// Calls from the function that is compiled.
     depth: usize,
+    /// Its words, with tail calls that keep the frame ([`tail_wants`]) as calls.
     pub code: Box<[u32]>,
+    /// Where those tail calls are.
+    tails: Box<[u32]>,
     pub consts: Lent<[L::Value]>,
     pub name: Lent<str>,
     pub nparams: u8,
@@ -130,6 +134,8 @@ pub(super) struct Frozen<L: Lang> {
     pub max_stack: u16,
     pub jit: Seen<L>,
     ics: IcCopies<L::Ic, IC_WAYS>,
+    /// [`Proto::regions`].
+    pub regions: Option<std::sync::Arc<crate::bytecode::Regions>>,
     /// `Proto::param_guards`, of the function that is compiled.
     pub guards: Box<[u64]>,
     /// `TierCounters::generation`.
@@ -164,11 +170,13 @@ impl<L: Lang> Frozen<L> {
     fn of(p: &Proto<L>, keep: Option<Rc<Proto<L>>>, depth: usize) -> Frozen<L> {
         let mut code: Box<[u32]> = p.code[..].into();
         p.debug.originals(&mut code);
+        let tails = keep_frames(p, &mut code);
         Frozen {
             proto: p,
             keep,
             depth,
             code,
+            tails,
             consts: Lent(&*p.consts),
             name: Lent(&*p.name),
             nparams: p.nparams,
@@ -178,6 +186,7 @@ impl<L: Lang> Frozen<L> {
             max_stack: p.max_stack,
             jit: p.jit.seen(),
             ics: IcCopies::new(&p.ics),
+            regions: p.regions().cloned(),
             guards: if depth == 0 { p.param_guards() } else { Box::default() },
             generation: p.tier.generation.get(),
             locked: p.debug.locked(),
@@ -211,6 +220,11 @@ impl<L: Lang> Frozen<L> {
         self.whole().is_start(pc)
     }
 
+    /// Whether the call at `pc` is a tail call, which only a shallow stack keeps the frame of.
+    pub fn is_tail(&self, pc: usize) -> bool {
+        self.tails.binary_search(&(pc as u32)).is_ok()
+    }
+
     /// The states the inline cache `slot` had, by its first way (see [`IcCopies::original`]).
     pub fn ic(&self, slot: usize) -> *const Cell<L::Ic> {
         self.ics.at(slot)
@@ -242,6 +256,22 @@ impl<L: Lang> Frozen<L> {
     }
 }
 
+/// Make the tail calls of `p` that keep the frame while the stack is shallow calls: where they are.
+fn keep_frames<L: Lang>(p: &Proto<L>, code: &mut [u32]) -> Box<[u32]> {
+    if !code.iter().any(|&w| op_of(w) == Op::TailCall as u8) {
+        return Box::default();
+    }
+    let calls = p.insns().filter(|(_, i)| i.op() == Some(Op::TailCall) && i.b() != 0 && i.c() == 0).map(|(pc, _)| pc);
+    let kept = calls.filter(|&pc| match tail_wants(code, pc + 1) {
+        Some(n) if n < 255 => {
+            code[pc] = u32::from(Op::Call as u8) | code[pc] & 0x00ff_ff00 | (n as u32 + 1) << 24;
+            true
+        }
+        _ => false,
+    });
+    kept.map(|pc| pc as u32).collect()
+}
+
 fn find<L: Lang>(list: &[(u32, *const Frozen<L>)], k: usize) -> Option<&Frozen<L>> {
     let &(_, f) = list.iter().find(|(at, _)| *at as usize == k)?;
     // SAFETY: the unit has all functions its functions refer to, at fixed addresses.
@@ -254,6 +284,8 @@ pub(super) struct Seen<L: Lang> {
     pub(super) samples: Box<[Sample]>,
     /// The samples themselves.
     pub(super) cells: *const Cell<Sample>,
+    /// [`ProtoJit::first`](super::ProtoJit).
+    pub(super) first: Box<[u16]>,
     pub(super) declined: Box<[u8]>,
     pub(super) natives: Vec<NativeSite>,
     pub(super) math: Vec<MathSite>,
@@ -263,6 +295,10 @@ pub(super) struct Seen<L: Lang> {
 impl<L: Lang> Samples for Seen<L> {
     fn feedback(&self, last: usize) -> Sample {
         self.samples.get(last).copied().unwrap_or(0)
+    }
+
+    fn first(&self, last: usize) -> u16 {
+        self.first.get(last).copied().unwrap_or(0)
     }
 }
 
@@ -311,13 +347,29 @@ fn same<V: VmValue>(a: &V, b: &V) -> bool {
 /// it does at first may.
 const NEAR: usize = 2 * MAX_WORDS;
 
+/// Whether building has a use for a function of so many code words, called so deep: one that is too
+/// long to run in place may still do so in part, and few of those far down do.
+fn worth(words: usize, depth: usize) -> bool {
+    match depth {
+        0..=2 => true,
+        3 => words <= MAX_WORDS,
+        _ => depth < MAX_DEPTH && words <= MAX_WORDS / 3,
+    }
+}
+
+/// The code words looked at for what they refer to, those of the function itself and its nearest
+/// callees first. Building has no use for all of a large tree of calls.
+const LOOKED: usize = 3000;
+
 /// A function that is compiled and those that building may look into.
 pub(super) struct Unit<L: Lang> {
     /// The function first.
     all: Vec<Box<Frozen<L>>>,
     known: FastMap<*const Proto<L>, usize>,
-    /// The values behind the words that are captured.
+    /// The values behind the words that are captured, or that a place is expected to go on holding.
     values: FastMap<u64, *const L::Value>,
+    /// The latter.
+    held: Vec<Box<L::Value>>,
     /// `Lang::jit_call_epoch` as it was.
     pub epoch: u32,
     pub view: L::JitView,
@@ -326,7 +378,7 @@ pub(super) struct Unit<L: Lang> {
 impl<L: Lang> Unit<L> {
     /// `p` alone, for code that rests on nothing it did.
     pub fn alone(p: &Proto<L>) -> Unit<L> {
-        let mut unit = Unit { all: Vec::new(), known: FastMap::default(), values: FastMap::default(), epoch: 0, view: Default::default() };
+        let mut unit = Unit { all: Vec::new(), known: FastMap::default(), values: FastMap::default(), held: Vec::new(), epoch: 0, view: Default::default() };
         unit.add(p, None, 0);
         unit
     }
@@ -336,17 +388,29 @@ impl<L: Lang> Unit<L> {
         let epoch = lang.jit_call_epoch();
         // SAFETY: it lives as long as the language.
         let epoch = if epoch.is_null() { 0 } else { unsafe { *epoch } };
-        let mut unit = Unit { all: Vec::new(), known: FastMap::default(), values: FastMap::default(), epoch, view: lang.jit_view() };
+        let mut unit = Unit { all: Vec::new(), known: FastMap::default(), values: FastMap::default(), held: Vec::new(), epoch, view: lang.jit_view() };
         unit.add(p, keep, 0);
         if let Some(c) = only {
             unit.capture(0, c);
         }
-        let mut k = 0;
-        while k < unit.all.len() {
+        let (mut k, mut words) = (0, 0);
+        while k < unit.all.len() && words < LOOKED {
+            words += unit.all[k].code.len();
             unit.look(lang, k);
             k += 1;
         }
         unit
+    }
+
+    /// Free what only building needs and counts no references, on any thread.
+    pub fn slim(&mut self) {
+        for f in &mut self.all {
+            let f = &mut **f;
+            (f.code, f.tails, f.guards, f.hints) = (Box::default(), Box::default(), Box::default(), None);
+            (f.children, f.functions, f.ics) = (Vec::new(), Vec::new(), IcCopies::default());
+            let j = &mut f.jit;
+            (j.samples, j.first, j.declined, j.callees) = (Box::default(), Box::default(), Box::default(), Vec::new());
+        }
     }
 
     pub fn root(&self) -> &Frozen<L> {
@@ -380,6 +444,21 @@ impl<L: Lang> Unit<L> {
         }
     }
 
+    /// Know the function that `word` is.
+    fn hold(&mut self, word: u64) {
+        let Some(fields) = L::JIT_FIELD.filter(|_| !self.values.contains_key(&word)) else { return };
+        let mut v = Box::new(std::mem::MaybeUninit::<L::Value>::uninit());
+        // SAFETY: the word is of a value the view keeps, and `unpack` writes the whole value.
+        let v = unsafe {
+            (fields.words.unpack)(word, v.as_mut_ptr().cast());
+            Box::from_raw(Box::into_raw(v).cast::<L::Value>())
+        };
+        if matches!(L::callee(&v), Callee::Closure(_)) {
+            self.values.insert(word, &*v);
+            self.held.push(v);
+        }
+    }
+
     /// Whether something captured is the value of `word`, which stays what it is then.
     pub fn is_captured(&self, word: u64) -> bool {
         self.values.contains_key(&word)
@@ -395,8 +474,12 @@ impl<L: Lang> Unit<L> {
         let c = unsafe { &*std::ptr::from_ref(c) };
         let seen = self.all[k].jit.callee_at(last).map(|f| f.keep().clone());
         let q = seen.filter(|q| Rc::ptr_eq(q, &c.proto) || Rc::ptr_eq(q, &c.proto.base())).unwrap_or_else(|| c.proto.clone());
+        let inner = self.all[k].depth + 1;
+        if !worth(q.code.len(), inner) {
+            return;
+        }
         let bound = Rc::new(lang.jit_bind(v, p, pc));
-        let f = self.add(&q.clone(), Some(q), self.all[k].depth + 1);
+        let f = self.add(&q.clone(), Some(q), inner);
         // SAFETY: as in `find`.
         let at = self.known[&unsafe { (*f).at() }];
         match self.all[at].captured() {
@@ -413,26 +496,28 @@ impl<L: Lang> Unit<L> {
     fn look(&mut self, lang: &mut L, k: usize) {
         let f = &self.all[k];
         let (depth, inner) = (f.depth, f.depth + 1);
-        if depth >= MAX_DEPTH || depth != 0 && (f.vararg || f.bind) {
+        if depth != 0 && (f.vararg || f.bind) {
             return;
         }
-        let near = if depth == 0 || f.code.len() <= MAX_WORDS { usize::MAX } else { NEAR };
+        // What runs in place in part mostly calls nothing on the way.
+        let whole = depth == 0 || f.code.len() <= MAX_WORDS;
+        let worth = |words: usize| whole && worth(words, inner);
         // SAFETY: the unit keeps it, or its caller does.
         let p = unsafe { &*f.proto };
         for (last, q) in p.jit.callees::<L>() {
-            if (last as usize) < near {
+            if worth(q.code.len()) {
                 let q = self.add(&q.clone(), Some(q), inner);
                 self.all[k].jit.callees.push((last, q));
             }
         }
         // The values that registers were read to hold.
         let mut held: Vec<(usize, u64)> = Vec::new();
-        for (pc, i) in p.insns().take_while(|&(pc, _)| pc < near) {
+        for (pc, i) in p.insns().take_while(|&(pc, _)| whole || pc < NEAR) {
             let of = |r: usize| held.iter().find(|h| h.0 == r).map(|h| h.1);
             let got = match i.op() {
                 Some(Op::NewClosure) => {
                     let child = &p.protos[i.du()];
-                    if L::CALL_FEEDBACK && !child.shell && child.code.len() <= NEAR {
+                    if L::CALL_FEEDBACK && !child.shell && child.code.len() <= NEAR && worth(child.code.len()) {
                         let q = self.add(child, Some(child.clone()), inner);
                         self.all[k].children.push((i.du() as u32, q));
                     }
@@ -449,7 +534,7 @@ impl<L: Lang> Unit<L> {
                 Some(Op::Move) => of(i.b()),
                 Some(Op::GetUpval) => self.all[k].captured().and_then(|c| *c.words.get(i.b())?),
                 Some(Op::Call) => {
-                    if let Some(word) = of(i.a()) {
+                    if let Some(word) = of(i.a()).filter(|_| whole) {
                         self.settle(lang, (k, p), pc, pc + i.len as usize - 1, word);
                     }
                     None
@@ -458,6 +543,9 @@ impl<L: Lang> Unit<L> {
                 Some(Op::GetField) => lang.jit_look(&mut self.view, p, pc, &i, of(i.b())),
                 _ => None,
             };
+            if let (Some(word), Some(Op::GetGlobal | Op::GetField)) = (got, i.op()) {
+                self.hold(word);
+            }
             if !held.is_empty() {
                 let written = translate::written::<L>(&i);
                 held.retain(|&(r, _)| written.is_some_and(|w| !w.iter().any(|&(first, n)| (first..first.saturating_add(n)).contains(&r))));

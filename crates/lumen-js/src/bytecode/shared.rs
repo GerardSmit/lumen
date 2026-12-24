@@ -163,7 +163,8 @@ impl State {
     fn pop_direct(&mut self) -> Option<(u8, *const Chunk, Option<Value>)> {
         let n = self.frames.len();
         let top = self.frames.last_mut()?;
-        let (bits, chunk, nt) = (top.bits, top.chunk, top.saved_nt.take());
+        let (bits, chunk) = (top.bits, top.chunk);
+        let nt = if top.saved_nt.is_some() { top.saved_nt.take() } else { None };
         if bits & F_OWNED == 0 {
             // SAFETY: the frame's environment is borrowed (never dropped) and `saved_nt` was
             // taken, so nothing is left to drop.

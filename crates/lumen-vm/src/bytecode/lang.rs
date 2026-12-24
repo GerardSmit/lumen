@@ -746,6 +746,11 @@ pub trait Lang: Sized + 'static {
         let _ = (iterator, position);
         None
     }
+    /// How many elements `sequence` has, which [`Op::IterNext`] steps by index.
+    fn length(&self, sequence: &Self::Value) -> Option<usize> {
+        let _ = sequence;
+        None
+    }
     /// [`Op::IterNext`]: the next value of the iterator that the language put in slots `at` and
     /// `at + 1` for a loop over values, `None` once it is done.
     fn next_value(&mut self, th: &mut Thread<Self>, at: usize) -> Result<Option<Self::Value>, Self::Value> {
@@ -857,6 +862,13 @@ pub trait Lang: Sized + 'static {
     #[inline]
     fn catchable(exc: &Self::Value) -> bool {
         let _ = exc;
+        true
+    }
+
+    /// Whether the handler of `p` at `catch` takes `exc`; else the one around it is asked.
+    #[inline]
+    fn takes(p: &Proto<Self>, catch: usize, exc: &Self::Value) -> bool {
+        let _ = (p, catch, exc);
         true
     }
 
@@ -1188,6 +1200,11 @@ pub trait Lang: Sized + 'static {
     /// language expects that to stay.
     #[cfg(feature = "jit")]
     const JIT_KIND_FIELD: Option<super::jit::KindFieldFn<Self>> = None;
+    /// The word that the `GetField` at a pc of a prototype reads from the value at an address, where
+    /// all receivers its site saw inherit the field and that is expected to stay; `getter`: the
+    /// function that computes it, for a field that is computed. Goes to `miss` for other receivers.
+    #[cfg(feature = "jit")]
+    const JIT_INHERITED_FIELD: Option<super::jit::InheritedFieldFn<Self>> = None;
     /// The value the `GetField` at `pc` of prototype `p` reads from the value at `obj` when its
     /// cache misses, in a callee native code runs in place (see `FrameLeaves::inline`): its word
     /// in the packed layout of [`Lang::JIT_FIELD`], borrowed, or the layout's hole when the read

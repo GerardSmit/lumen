@@ -260,7 +260,7 @@ fn successors<L: Lang>(it: &Item<L::Value>, mut to: impl FnMut(usize)) {
     }
 }
 
-fn ext_target<L: Lang>(i: &Insn) -> Option<usize> {
+pub(in crate::bytecode) fn ext_target<L: Lang>(i: &Insn) -> Option<usize> {
     L::ext_target_aux(i).map(|k| if k == 1 { i.aux } else { i.aux2 } as usize)
 }
 

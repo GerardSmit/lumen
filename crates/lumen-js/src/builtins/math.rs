@@ -52,8 +52,8 @@ pure_fn! {
     log2, nf_math_log2, f64::log2;
     log10, nf_math_log10, f64::log10;
     exp, nf_math_exp, f64::exp;
-    sin, nf_math_sin, f64::sin;
-    cos, nf_math_cos, f64::cos;
+    sin, nf_math_sin, lumen_common::float::trig::sin;
+    cos, nf_math_cos, lumen_common::float::trig::cos;
     tan, nf_math_tan, f64::tan;
     asin, nf_math_asin, f64::asin;
     acos, nf_math_acos, f64::acos;
@@ -110,7 +110,7 @@ const PURE: &[(&str, NativeFn, F64Op)] = &[
     ("trunc", nf_math_trunc, F64Op::Trunc),
     ("min", nf_math_min, F64Op::Min),
     ("max", nf_math_max, F64Op::Max),
-    ("round", nf_math_round, F64Op::Call(round)),
+    ("round", nf_math_round, F64Op::HalfUp),
     ("sign", nf_math_sign, F64Op::Call(sign)),
     ("clz32", nf_math_clz32, F64Op::Call(clz32)),
     ("fround", nf_math_fround, F64Op::Call(fround)),
@@ -127,8 +127,8 @@ const PURE: &[(&str, NativeFn, F64Op)] = &[
     ("log2", nf_math_log2, F64Op::Call(log2)),
     ("log10", nf_math_log10, F64Op::Call(log10)),
     ("exp", nf_math_exp, F64Op::Call(exp)),
-    ("sin", nf_math_sin, F64Op::Call(sin)),
-    ("cos", nf_math_cos, F64Op::Call(cos)),
+    ("sin", nf_math_sin, F64Op::Sin(sin)),
+    ("cos", nf_math_cos, F64Op::Cos(cos)),
     ("tan", nf_math_tan, F64Op::Call(tan)),
     ("asin", nf_math_asin, F64Op::Call(asin)),
     ("acos", nf_math_acos, F64Op::Call(acos)),

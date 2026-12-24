@@ -385,12 +385,7 @@ fn plain_element(fb: &mut FunctionBuilder, l: &Layout, v: IrValue, index: IrValu
     exotic_is(fb, l, gc, &[Exotic::None, Exotic::Array], miss);
     let i = fb.index_from_f64(index, PTR, miss);
     let d = dense(fb, l, gc, miss);
-    let word = packed_element(fb, l, d, i, miss);
-    let old = fb.load_with(MemKind::I64, word, 0, super::mem::val());
-    let bad = needs_release(fb, old);
-    let droppable = cmp_imm(fb, IntCC::Eq, Type::I32, bad, 0);
-    guard(fb, droppable, miss);
-    (word, d)
+    (packed_element(fb, l, d, i, miss), d)
 }
 
 /// The packed elements of the storage `d` may hold a handle from here on: they are released and
@@ -400,15 +395,24 @@ fn holds_handles(fb: &mut FunctionBuilder, l: &Layout, d: IrValue) {
     fb.store_with(MemKind::I32U8, d, no, l.packed_flat, super::mem::proof());
 }
 
-/// `ElemPlainRef::at`: the word [`plain_element`] finds.
+/// `ElemPlainRef::at`: the word [`plain_element`] finds, which is none of a hole.
 pub(crate) fn elem_plain_at(fb: &mut FunctionBuilder, v: IrValue, index: IrValue, miss: Block) -> IrValue {
     let Some(l) = layout() else {
         always_miss(fb, miss);
         return fb.iconst(PTR, 0);
     };
     let (word, d) = plain_element(fb, l, v, index, miss);
+    let old = elem_plain_old(fb, word);
+    let top = bin_imm(fb, BinaryOp::Ushr, Type::I64, old, 48);
+    let some = cmp_imm(fb, IntCC::Ne, Type::I64, top, TOP_EMPTY);
+    guard(fb, some, miss);
     holds_handles(fb, l, d);
     word
+}
+
+/// `ElemPlainRef::old`.
+pub(crate) fn elem_plain_old(fb: &mut FunctionBuilder, word: IrValue) -> IrValue {
+    fb.load_with(MemKind::I64, word, 0, super::mem::val())
 }
 
 /// `v[index] = n` (n F64) overwriting an existing dense `Array` element that currently holds a
@@ -428,6 +432,10 @@ pub(crate) fn elem_set_num(
         return;
     };
     let (word, _) = plain_element(fb, l, v, index, miss);
+    let old = fb.load_with(MemKind::I64, word, 0, super::mem::val());
+    let bad = needs_release(fb, old);
+    let droppable = cmp_imm(fb, IntCC::Eq, Type::I32, bad, 0);
+    guard(fb, droppable, miss);
     // `PackedValue::pack(Num(n))`: raw bits, NaN canonicalized.
     let packed = num_word(fb, n);
     fb.store_with(MemKind::I64, word, packed, 0, super::mem::val());
@@ -1085,7 +1093,7 @@ fn prop_word_gc(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, ic: &PropIc, 
             let b = match chain.last() {
                 Some(&s) if telling(s) => {
                     // A holder that is a small record has its functions elsewhere.
-                    if cfg!(feature = "embed") {
+                    if cfg!(feature = "embed") && may_be_record(&(s, *slot)) {
                         let nent = fb.load_with(PTR_U32, cur, l.entries_len, super::mem::obj());
                         let inb = cmp_imm(fb, IntCC::Ugt, PTR, nent, *slot as i64);
                         guard(fb, inb, miss);
@@ -1217,6 +1225,11 @@ fn shape_among(fb: &mut FunctionBuilder, shape: IrValue, want: &[u32]) -> IrValu
     })
 }
 
+/// Whether an object of this shape may have the value at the slot in a record.
+fn may_be_record(&(shape, slot): &(u32, u32)) -> bool {
+    (slot as usize) < RECORD_SLOTS && !lumen_vm::table::shapes::is_long(shape)
+}
+
 /// The address of the word of a data property of the object at `gc`, which has the shape `shape` of
 /// one of `ways`, each telling and with the slot of the property. `records`: a small object may keep
 /// its words alone, one after another, instead of entries with descriptors.
@@ -1240,7 +1253,7 @@ fn own_word(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, shape: IrValue, w
     }
     let base = fb.load_with(PTR_MEM, gc, l.entries_ptr, super::mem::obj());
     let same = slots == [0] && l.prop_packed == 0;
-    let at = if records && !same && slots.iter().any(|&s| (s as usize) < RECORD_SLOTS) {
+    let at = if records && !same && ways.iter().any(may_be_record) {
         let cap = fb.load_with(MemKind::I32, gc, l.entries_cap, super::mem::obj());
         let record = cmp_imm(fb, IntCC::Eq, Type::I32, cap, INLINE_FLAG as i32 as i64);
         fb.select(record, at[1], at[0])
@@ -1689,7 +1702,7 @@ fn prop_ref_l(
         let shapes: Vec<u32> = told.iter().map(|w| w.0).collect();
         let next = of_shape(fb, &shapes);
         let embed = cfg!(feature = "embed");
-        if embed && !records && told.iter().any(|w| (w.1 as usize) < RECORD_SLOTS) {
+        if embed && !records && told.iter().any(may_be_record) {
             let cap = fb.load_with(MemKind::I32, gc, l.entries_cap, super::mem::obj());
             let entries = cmp_imm(fb, IntCC::Ne, Type::I32, cap, INLINE_FLAG as i32 as i64);
             guard(fb, entries, miss);
@@ -1727,7 +1740,7 @@ fn prop_ref_l(
     word
 }
 
-/// Store at the address returned by `prop_plain_ref`. Neither value needs a drop.
+/// Store at the address of a property or an element. What was there is released apart from this.
 pub(crate) fn prop_put_plain(fb: &mut FunctionBuilder, addr: IrValue, word: IrValue) {
     fb.store_with(MemKind::I64, addr, word, 0, super::mem::val());
 }
@@ -1841,6 +1854,9 @@ pub struct View {
     keys: FastMap<(usize, usize), (u64, Pin)>,
     /// The tag of the receivers that the read at a pc of a prototype saw and what it reads from them.
     kinds: FastMap<(usize, usize), (u8, Steady)>,
+    /// What the reads at a pc of a prototype find in what their receivers inherit from; whether they
+    /// call it.
+    inherited: FastMap<(usize, usize), (bool, Vec<Inherited>)>,
     /// The engine.
     lang: usize,
     /// What `jit_shared_shape` gives, by id.
@@ -1879,6 +1895,62 @@ impl Watched {
             lumen_vm::bytecode::jit::steady_guard(fb, at, miss);
         }
         pins.push(self.pin.clone());
+    }
+}
+
+/// What a name is on the prototype `parent` and those above it for as long as none of them changes.
+#[cfg(feature = "jit")]
+struct Inherited {
+    /// The shapes of the receivers, which tell that they do not have the name themselves.
+    shapes: Vec<u32>,
+    parent: usize,
+    watched: Watched,
+    word: u64,
+}
+
+#[cfg(feature = "jit")]
+impl Inherited {
+    /// `name` as objects with the prototype `parent` inherit it; whether it is a getter.
+    fn find(parent: crate::value::Gc, name: &str) -> Option<(Inherited, bool)> {
+        use crate::value::Value;
+        const MOST: usize = 4;
+        let at = crate::value::Gc::as_ptr(&parent) as usize;
+        let (mut chain, mut next) = (Vec::new(), Some(parent));
+        let (mut value, mut getter) = (Value::Undefined, false);
+        while let Some(o) = next {
+            let b = o.try_borrow().ok()?;
+            let named = matches!(b.exotic, Exotic::None | Exotic::Array | Exotic::StrWrap) && b.ic_plain.get();
+            if !named || chain.len() == MOST {
+                return None;
+            }
+            if let Some(p) = b.props.slot_of(name).and_then(|slot| b.props.entry_at(slot)) {
+                getter = p.accessor();
+                value = if getter { p.getter().filter(|g| matches!(g, Value::Obj(_)))?.clone() } else { p.value() };
+                drop(b);
+                chain.push(o);
+                break;
+            }
+            next = b.proto.clone();
+            drop(b);
+            chain.push(o);
+        }
+        let value = crate::value::PackedValue::pack(value);
+        let word = value.bits();
+        let Watched { flags, pin } = Watched::new(chain)?;
+        let watched = Watched { flags, pin: std::rc::Rc::new((pin, value)) };
+        Some((Inherited { shapes: Vec::new(), parent: at, watched, word }, getter))
+    }
+
+    /// The word, for a receiver at `gc` of one of the shapes.
+    fn read(&self, fb: &mut FunctionBuilder, l: &Layout, pins: &mut Vec<Pin>, gc: IrValue, miss: Block) -> IrValue {
+        if !self.shapes.iter().all(|&s| telling(s)) {
+            exotic_is(fb, l, gc, &[Exotic::None, Exotic::Array, Exotic::StrWrap], miss);
+        }
+        let p = fb.load_with(PTR_MEM, gc, l.proto, super::mem::obj());
+        let same = cmp_imm(fb, IntCC::Eq, PTR, p, self.parent as i64);
+        guard(fb, same, miss);
+        self.watched.guard(fb, pins, miss);
+        fb.iconst(Type::I64, self.word as i64)
     }
 }
 
@@ -2008,6 +2080,43 @@ impl View {
             }
             return;
         }
+    }
+
+    /// Look at the read of field `k` at `pc` of `p`, whose cache has `ways`: the word it gives, when
+    /// all receivers inherit the same.
+    pub(crate) fn look_inherited<'a>(
+        &mut self,
+        i: &crate::interpreter::Interp,
+        p: &JsProto,
+        (pc, k): (usize, usize),
+        ways: impl Iterator<Item = &'a std::cell::Cell<crate::bytecode::IcState>>,
+    ) -> Option<u64> {
+        use crate::bytecode::{IC_ABSENT, IC_ARR_KEYCHK, IC_EMPTY, IC_GETTER};
+        let name = super::super::lang::field_text(p, k)?;
+        if name == "length" || name.as_bytes().first().is_none_or(u8::is_ascii_digit) {
+            return None;
+        }
+        let mut found: Vec<Inherited> = Vec::new();
+        let mut computed = None;
+        for st in ways.map(std::cell::Cell::get).filter(|st| st.depth != IC_EMPTY) {
+            let inherits = st.depth == IC_ABSENT || st.depth < 0x80 && st.depth & !(IC_GETTER | IC_ARR_KEYCHK) != 0;
+            let parent = i.parent_of(st.recv_shape).filter(|_| inherits)?;
+            let at = crate::value::Gc::as_ptr(&parent) as usize;
+            if let Some(known) = found.iter_mut().find(|f| f.parent == at) {
+                known.shapes.push(st.recv_shape);
+                continue;
+            }
+            let (mut one, getter) = Inherited::find(parent, name)?;
+            if *computed.get_or_insert(getter) != getter {
+                return None;
+            }
+            one.shapes.push(st.recv_shape);
+            found.push(one);
+        }
+        let getter = computed?;
+        let word = found.iter().all(|f| f.word == found[0].word).then_some(found[0].word);
+        self.inherited.insert((std::ptr::from_ref(p) as usize, pc), (getter, found));
+        word.filter(|_| !getter)
     }
 
     pub(crate) fn has_key(&self, p: &JsProto, k: usize) -> bool {
@@ -2395,6 +2504,44 @@ pub(crate) fn character_word(
 #[cfg(feature = "jit")]
 pub(crate) fn kind_field(view: &View, p: &JsProto, pc: usize) -> Option<(u8, Steady)> {
     view.kinds.get(&(std::ptr::from_ref(p) as usize, pc)).cloned()
+}
+
+/// `Lang::JIT_INHERITED_FIELD`: what prototypes that are expected to stay as they are have.
+#[cfg(feature = "jit")]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn inherited_field(
+    fb: &mut FunctionBuilder, view: &View, pins: &mut Vec<Pin>, p: &JsProto, pc: usize, v: IrValue, getter: bool, miss: Block,
+) -> Option<IrValue> {
+    let l = layout()?;
+    let (_, all) = view.inherited.get(&(std::ptr::from_ref(p) as usize, pc)).filter(|f| f.0 == getter)?;
+    let gc = object(fb, l, v, miss, false);
+    let shape = fb.load_with(MemKind::I32, gc, l.shape, super::mem::obj());
+    let (last, others) = all.split_last()?;
+    if others.is_empty() {
+        let same = shape_among(fb, shape, &last.shapes);
+        guard(fb, same, miss);
+        return Some(last.read(fb, l, pins, gc, miss));
+    }
+    let got = fb.create_block();
+    let word = fb.append_block_param(got, Type::I64);
+    for one in others {
+        let (hit, next) = (fb.create_block(), fb.create_block());
+        let same = shape_among(fb, shape, &one.shapes);
+        fb.brif(same, hit, &[], next, &[]);
+        fb.seal_block(hit);
+        fb.seal_block(next);
+        fb.switch_to_block(hit);
+        let w = one.read(fb, l, pins, gc, miss);
+        fb.jump(got, &[w]);
+        fb.switch_to_block(next);
+    }
+    let same = shape_among(fb, shape, &last.shapes);
+    guard(fb, same, miss);
+    let w = last.read(fb, l, pins, gc, miss);
+    fb.jump(got, &[w]);
+    fb.seal_block(got);
+    fb.switch_to_block(got);
+    Some(word)
 }
 
 /// `Lang::JIT_STEADY_FIELD`: [`steady`] for an own property.

@@ -870,6 +870,10 @@ pub struct Interp {
     /// cached state compares the encoded raw prototype address.
     #[cfg(feature = "compiler")]
     pub(crate) creation_pins: crate::fasthash::FastMap<usize, crate::value::WeakGc>,
+    /// What the objects of a shape that inherited a cached read have as their prototype; `None` once
+    /// that is more than one object.
+    #[cfg(feature = "jit")]
+    parents: RefCell<crate::fasthash::FastMap<u32, Option<crate::value::WeakGc>>>,
     /// The coroutine body currently executing through this interpreter (0 = the main driver);
     /// stamps `FnFrame::coro` so a dead worker's frames can be evicted precisely.
     pub(crate) cur_coro: u32,
@@ -2034,6 +2038,8 @@ impl Interp {
             stub_cache: Default::default(),
             #[cfg(feature = "compiler")]
             creation_pins: Default::default(),
+            #[cfg(feature = "jit")]
+            parents: Default::default(),
             cur_coro: 0,
             inline_ic_safe: std::cell::Cell::new(true),
             str_units: Vec::new(),
@@ -4377,6 +4383,16 @@ impl Interp {
         hb.props.data_at(st.slot as usize)
     }
 
+    /// [`Interp::ic_data_hit`] by another way of the site than its first.
+    #[inline(always)]
+    pub(crate) fn ic_other_hit(base: &Value, cache: &std::cell::Cell<crate::bytecode::IcState>) -> Option<Value> {
+        let Value::Obj(o) = base else { return None };
+        // SAFETY: as for `ic_data_hit`.
+        let shape = unsafe { o.try_borrow_unguarded() }.ok()?.props.shape();
+        let way = Self::ic_ways(cache).skip(1).find(|way| way.get().recv_shape == shape)?;
+        Self::ic_data_hit(base, way)
+    }
+
     /// [`Interp::ic_data_hit`] for a primitive string receiver: a data property of
     /// `String.prototype` itself (the state [`Interp::get_prop_ic`] caches for `"x".method`).
     /// `length` is the string's own and never read from the prototype.
@@ -4760,6 +4776,25 @@ impl Interp {
         None
     }
 
+    /// `o`, of shape `shape`, inherited what a cached read gave.
+    fn note_parent(&self, shape: u32, o: &Gc) {
+        #[cfg(feature = "jit")]
+        if let Some(p) = o.borrow().proto.as_ref() {
+            let mut all = self.parents.borrow_mut();
+            let known = all.entry(shape).or_insert_with(|| Some(Gc::downgrade(p)));
+            if let Some(other) = known.as_ref().filter(|k| k.as_ptr() != Gc::as_ptr(p)) {
+                *known = (other.strong_count() == 0).then(|| Gc::downgrade(p));
+            }
+        }
+        let _ = (shape, o);
+    }
+
+    /// The prototype of the objects of shape `shape`, as far as cached reads saw them.
+    #[cfg(feature = "jit")]
+    pub(crate) fn parent_of(&self, shape: u32) -> Option<Gc> {
+        self.parents.borrow().get(&shape)?.as_ref()?.upgrade()
+    }
+
     /// [`try_ic_get`]'s miss path: re-derive the resolution by a raw-pointer chain walk and
     /// refill the cache. Split out so the shape fast path's early bail-outs can tail into it.
     fn ic_get_rederive(
@@ -4856,6 +4891,9 @@ impl Interp {
                         mid2_shape: mid2_shape.unwrap_or(0),
                     };
                     self.ic_insert(cache, st);
+                    if depth != 0 {
+                        self.note_parent(recv_shape, o);
+                    }
                     if is_getter {
                         // The caller's full [[Get]] calls it this time; later reads hit
                         // `try_ic_getter` (the stub cache keeps data resolutions only).
@@ -4894,6 +4932,7 @@ impl Interp {
                                 mid2_shape: absent_shapes[2],
                             };
                             self.ic_insert(cache, st);
+                            self.note_parent(recv_shape, o);
                             self.stub_cache.borrow_mut().insert_field(recv_shape, name, st);
                             return Some(Value::Undefined);
                         }
@@ -9522,6 +9561,14 @@ impl Interp {
                 .map_err(abrupt_value)?;
         }
         Ok(())
+    }
+
+    /// Whether programs are compiled as a whole before they run, which needs all of their syntax tree.
+    pub(crate) fn compiles_whole(&self) -> bool {
+        #[cfg(feature = "compiler")]
+        return self.tier != crate::bytecode::Tier::Interp;
+        #[cfg(not(feature = "compiler"))]
+        false
     }
 
     fn run_program_body(&mut self, body: &[Stmt]) -> Result<Value, Value> {

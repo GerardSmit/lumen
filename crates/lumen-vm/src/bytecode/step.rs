@@ -45,7 +45,7 @@ pub(super) unsafe fn put<L: Lang>(slot: *mut L::Value, v: L::Value) {
 /// [`put`] for what a call left in memory: it was written in two pieces, from which one load of the
 /// whole does not forward.
 #[inline(always)]
-unsafe fn put_returned<L: Lang>(slot: *mut L::Value, v: L::Value) {
+pub(super) unsafe fn put_returned<L: Lang>(slot: *mut L::Value, v: L::Value) {
     if !L::trivial(&*slot) {
         ptr::drop_in_place(slot);
     }
@@ -732,7 +732,8 @@ pub(super) unsafe fn new_closure<L: Lang>(
     )
 }
 
-/// `PushHandler`: a throw continues at `catch_pc` with the exception in slot `slot`.
+/// `PushHandler` without [`Proto::regions`]: a throw continues at `catch_pc` with the exception in
+/// slot `slot`.
 #[inline(always)]
 pub(super) fn push_handler<L: Lang>(th: &mut Thread<L>, catch_pc: usize, slot: usize) {
     th.handlers.push(Handler {
@@ -741,7 +742,7 @@ pub(super) fn push_handler<L: Lang>(th: &mut Thread<L>, catch_pc: usize, slot: u
     });
 }
 
-/// `PopHandler`: drop the frame's innermost handler (none left: nothing).
+/// `PopHandler` without [`Proto::regions`]: drop the frame's innermost handler (none left: nothing).
 #[inline(always)]
 pub(super) fn pop_handler<L: Lang>(th: &mut Thread<L>) {
     // SAFETY: ops run with their frame innermost.

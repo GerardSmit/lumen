@@ -5883,6 +5883,28 @@ impl Interp {
         ))
     }
 
+    /// [`Interp::make_plain_object_templated`] of packed values.
+    #[cfg(feature = "jit")]
+    pub(crate) fn make_plain_object_words(
+        &mut self,
+        tmpl: &std::cell::OnceCell<crate::value::Props>,
+        keys: &[std::rc::Rc<str>],
+        given: crate::value::Given<'_>,
+    ) -> Gc {
+        let map = Self::plain_template(tmpl, keys);
+        #[cfg(feature = "embed")]
+        if self.record_fields.hints.prefers_inline(map.shape()) && map.float_template(given.len()) {
+            if let Some(numbers) = given.numbers() {
+                return crate::value::Object::new_float_record(self.object_proto.clone(), map, numbers);
+            }
+        }
+        let proto = Some(self.object_proto.clone());
+        if map.fast_template(crate::value::INLINE_PROPS_WIDE) {
+            return crate::value::Object::alloc_from_template_words(map, proto, given.take());
+        }
+        crate::value::Object::new_from_template(proto, map, given.take().map(crate::value::PackedValue::into_value))
+    }
+
     pub(crate) fn plain_template<'a>(
         tmpl: &'a std::cell::OnceCell<crate::value::Props>,
         keys: &[std::rc::Rc<str>],

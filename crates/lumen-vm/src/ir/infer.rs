@@ -751,7 +751,6 @@ fn analyze(cx: &Cx<'_>, id: FuncId) -> Option<(Types, Effects)> {
     }
     let mut plain = vec![0u64; f.regs.div_ceil(64)];
     for (r, _) in held.iter().enumerate().filter(|(_, h)| !**h) { plain[r / 64] |= 1 << (r % 64); }
-    seen.sort_unstable_by_key(|&(pc, r, _)| (pc, r));
     seen.dedup_by_key(|e| (e.0, e.1));
     let mut starts = vec![0u32; n + 1];
     let mut known = Vec::with_capacity(seen.len());
@@ -877,10 +876,12 @@ impl Fun<'_> {
 
     fn note(&mut self, pc: usize, op: &Op, st: &State) {
         let seen = &mut self.seen;
+        let start = seen.len();
         op.visit(&mut |r, _| {
             let t = st.ty(r);
             if t != Type::Any { seen.push((pc as u32, r as u32, t)); }
         });
+        seen[start..].sort_by_key(|e| e.1);
     }
 
     /// Note which registers `op` may have left a reference in, from the state after it.

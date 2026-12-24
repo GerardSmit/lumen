@@ -42,6 +42,74 @@ pub(super) fn liveness(f: &Function, pads: &[Vec<usize>], words: usize) -> Vec<u
     }
 }
 
+/// Which instructions only write registers that nothing reads, of those that are `idle` and not kept
+/// for what else they do. What only another one of them reads counts as unread.
+pub(super) fn unread(f: &Function, pads: &[Vec<usize>], idle: &[bool]) -> Vec<bool> {
+    let (n, words) = (f.code.len(), f.regs.div_ceil(64).max(1));
+    let mut leader = vec![false; n + 1];
+    leader[0] = true;
+    for (at, i) in f.code.iter().enumerate() {
+        if let Some(to) = i.op.target() {
+            leader[to] = true;
+            leader[at + 1] = true;
+        }
+        if i.op.ends() { leader[at + 1] = true; }
+        for &h in &pads[at] { leader[h] = true; }
+        if at > 0 && pads[at] != pads[at - 1] { leader[at] = true; }
+    }
+    let starts: Vec<usize> = (0..n).filter(|&at| leader[at]).collect();
+    let mut block = vec![0; n];
+    for (b, &s) in starts.iter().enumerate() { block[s] = b; }
+    // The registers some path reads before writing them, at the start of every block.
+    let mut live = vec![0u64; starts.len() * words];
+    let mut row = vec![0u64; words];
+    let mut unread = vec![false; n];
+    // The step at which the set of a block last grew, and the one that last went through the block.
+    let (mut grew, mut seen, mut step) = (vec![1usize; starts.len()], vec![0usize; starts.len()], 1);
+    let mut again = true;
+    while again {
+        again = false;
+        for b in (0..starts.len()).rev() {
+            let (start, end) = (starts[b], starts.get(b + 1).copied().unwrap_or(n));
+            let after = || successors(end - 1, &f.code[end - 1].op).filter(|&s| s < n);
+            if !after().chain(pads[start].iter().copied()).any(|s| grew[block[s]] > seen[b]) && seen[b] != 0 { continue; }
+            step += 1;
+            seen[b] = step;
+            let merge = |row: &mut [u64], live: &[u64], at: usize| {
+                for (w, from) in row.iter_mut().zip(&live[block[at] * words..]) { *w |= from; }
+            };
+            row.fill(0);
+            for s in after() { merge(&mut row, &live, s); }
+            for at in (start..end).rev() {
+                let op = &f.code[at].op;
+                // The exception arrives where the handler starts.
+                let writes = !matches!(op, Op::Enter { .. });
+                unread[at] = idle[at] && writes && {
+                    let (mut some, mut wanted) = (false, false);
+                    op.visit(&mut |r, written| if written {
+                        some = true;
+                        wanted |= row[r / 64] >> (r % 64) & 1 != 0;
+                    });
+                    some && !wanted
+                };
+                if !unread[at] {
+                    if writes { op.visit(&mut |w, written| if written { row[w / 64] &= !(1 << (w % 64)) }); }
+                    op.visit(&mut |r, written| if !written { row[r / 64] |= 1 << (r % 64) });
+                }
+                for &h in &pads[at] { merge(&mut row, &live, h); }
+            }
+            let slot = &mut live[b * words..(b + 1) * words];
+            if slot[..] != row[..] {
+                slot.copy_from_slice(&row);
+                step += 1;
+                grew[b] = step;
+                again = true;
+            }
+        }
+    }
+    unread
+}
+
 /// The handlers that guard each operation.
 pub(crate) fn pads(f: &Function, flow: &Flow) -> Vec<Vec<usize>> {
     let mut pads: Vec<Vec<usize>> = vec![Vec::new(); f.code.len()];

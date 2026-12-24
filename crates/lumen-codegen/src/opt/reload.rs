@@ -4,10 +4,10 @@
 //! a loop entry) whose ways in differ. Two loads of one address and version read the same. Unlike
 //! `forward_loads` this does not look at the address of a write, only at its class.
 
+use super::table::{Key, Table};
 use super::{memory, store_forwards};
 use crate::cfg::Cfg;
 use crate::ir::*;
-use lumen_common::fasthash::FastMap;
 
 const CLASSES: usize = AliasClass::LAST as usize + 1;
 /// Rounds the versions get to settle in.
@@ -39,9 +39,14 @@ fn left(b: usize, c: usize) -> u32 {
 fn versions(func: &Function, cfg: &Cfg, writes: &[u32]) -> Option<Vec<Versions>> {
     let mut at = vec![[0; CLASSES]; func.blocks.len()];
     let mut seen = vec![false; func.blocks.len()];
+    // Whether a block before it is another one than when it was looked at.
+    let mut stale = vec![true; func.blocks.len()];
     for _ in 0..ROUNDS {
         let mut changed = false;
         for &b in &cfg.rpo {
+            if !std::mem::take(&mut stale[b.index()]) {
+                continue;
+            }
             let mut now: Option<Versions> = None;
             for &p in &cfg.preds[b.index()] {
                 if !seen[p.index()] {
@@ -78,9 +83,12 @@ fn versions(func: &Function, cfg: &Cfg, writes: &[u32]) -> Option<Vec<Versions>>
                     }
                 }
             }
-            changed |= !seen[b.index()] || at[b.index()] != now;
-            at[b.index()] = now;
-            seen[b.index()] = true;
+            if !seen[b.index()] || at[b.index()] != now {
+                changed = true;
+                at[b.index()] = now;
+                seen[b.index()] = true;
+                cfg.succs[b.index()].iter().for_each(|s| stale[s.index()] = true);
+            }
         }
         if !changed {
             return Some(at);
@@ -89,7 +97,9 @@ fn versions(func: &Function, cfg: &Cfg, writes: &[u32]) -> Option<Vec<Versions>>
     None
 }
 
-type Key = (Value, i64, MemKind, u8, u32);
+fn key(addr: Value, offset: i64, kind: MemKind, class: u8, version: u32) -> Key {
+    [u64::from(addr.0) | (kind as u64) << 32 | u64::from(class) << 40, offset as u64, version.into()]
+}
 
 pub(super) fn reload(func: &mut Function, cfg_slot: &mut Option<Cfg>) -> bool {
     if !func.layout.iter().any(|b| func.blocks[b.index()].insts.iter().any(|&i| matches!(func.inst(i), InstData::Load { .. }))) {
@@ -107,26 +117,12 @@ pub(super) fn reload(func: &mut Function, cfg_slot: &mut Option<Cfg>) -> bool {
     let children = cfg.cached_dom_children();
     // Versions within a block, which no other block sees.
     let mut fresh = left(func.blocks.len(), CLASSES);
-    let mut known: FastMap<Key, Value> = FastMap::default();
-    let mut log: Vec<Key> = Vec::new();
+    let mut known = Table::with_room(cfg.rpo.len());
     let mut removed: Vec<Inst> = Vec::new();
     let mut changed = false;
-    enum Step {
-        Enter(Block),
-        Leave(usize),
-    }
-    let mut stack = vec![Step::Enter(func.entry())];
-    while let Some(step) = stack.pop() {
-        let b = match step {
-            Step::Enter(b) => b,
-            Step::Leave(mark) => {
-                for k in log.drain(mark..) {
-                    known.remove(&k);
-                }
-                continue;
-            }
-        };
-        stack.push(Step::Leave(log.len()));
+    let mut stack = vec![func.entry()];
+    while let Some(b) = stack.pop() {
+        let span = cfg.dom_span(b);
         let mut now = at[b.index()];
         let mut last = [usize::MAX; CLASSES];
         let mut left_to_find = writes[b.index()];
@@ -159,22 +155,24 @@ pub(super) fn reload(func: &mut Function, cfg_slot: &mut Option<Cfg>) -> bool {
             let flags = func.mem_flags(inst);
             let (addr, offset) = memory::address(func, addr, offset, func.cell(flags.class));
             let class = flags.class.clamped().0;
-            let key = if flags.readonly { (addr, offset, kind, u8::MAX, 0) } else { (addr, offset, kind, class, now[class as usize]) };
+            let (class, version) = if flags.readonly { (u8::MAX, 0) } else { (class, now[class as usize]) };
+            let own = key(addr, offset, kind, class, version);
             if let InstData::Store { value, .. } = *func.inst(inst) {
                 let value = func.resolve(value);
-                if !flags.readonly && store_forwards(func, kind, value) && known.insert(key, value).is_none() {
-                    log.push(key);
+                if !flags.readonly && store_forwards(func, kind, value) {
+                    known.set(own, value, span);
                 }
                 continue;
             }
             let result = func.results(inst)[0];
-            if let Some(&v) = known.get(&key) {
+            if let Some(v) = known.get(&own, span.0) {
                 let v = func.resolve(v);
                 func.replace_uses(result, v);
                 removed.push(inst);
                 changed = true;
             } else {
-                let wide = memory::WIDE.iter().find_map(|&k| known.get(&(key.0, key.1, k, key.3, key.4)).map(|&v| (k, v)));
+                let wide = |k: MemKind| Some((k, known.get(&key(addr, offset, k, class, version), span.0)?));
+                let wide = memory::WIDE.into_iter().filter(|&k| k != kind && memory::may_narrow(kind)).find_map(wide);
                 if let Some(v) = wide.and_then(|(held, value)| memory::narrowed(func, inst, kind, held, value)) {
                     if v != result {
                         func.replace_uses(result, v);
@@ -183,13 +181,12 @@ pub(super) fn reload(func: &mut Function, cfg_slot: &mut Option<Cfg>) -> bool {
                     changed = true;
                     continue;
                 }
-                known.insert(key, result);
-                log.push(key);
+                known.set(own, result, span);
             }
         }
         super::remove_in_order(&mut func.blocks[b.index()].insts, &removed);
         for &c in children[b.index()].iter().rev() {
-            stack.push(Step::Enter(c));
+            stack.push(c);
         }
     }
     func.resolve_aliases();

@@ -433,6 +433,10 @@ impl Lang for JsLang {
     fn next_value_fast(&mut self, iterator: &Value, position: &mut Value) -> Option<Option<Value>> {
         crate::ir::runtime::next_fast(&self.0, iterator, position)
     }
+    fn length(&self, sequence: &Value) -> Option<usize> {
+        let Value::Obj(o) = sequence else { return None };
+        self.0.plain_length(o).and_then(|n| Self::num(&n)).map(|n| n as usize)
+    }
     fn next_value(&mut self, th: &mut JsThread, at: usize) -> Result<Option<Value>, Value> {
         crate::ir::runtime::step(self, th, at)
     }
@@ -656,7 +660,15 @@ impl Lang for JsLang {
     #[inline(always)]
     fn get_field_fast(&mut self, obj: &Value, name: &Value, ic: &Cell<IcState>) -> Option<Value> {
         match obj {
-            Value::Obj(o) => Interp::ic_data_hit(obj, ic).or_else(|| self.other_field(o, name, ic)),
+            Value::Obj(o) => {
+                if let Some(v) = Interp::ic_data_hit(obj, ic) {
+                    return Some(v);
+                }
+                if let Some(v) = Interp::ic_other_hit(obj, ic) {
+                    return Some(v);
+                }
+                self.other_field(o, name, ic)
+            }
             Value::Str(_) => self.0.ic_string_proto_hit(self.field_text(name), ic),
             _ => None,
         }
@@ -1027,11 +1039,14 @@ impl Lang for JsLang {
             _ => return view.look_name(&self.0, p, pc, insn),
         }
         view.look_kind(&self.0, p, (pc, insn.k()), site_ways(p.ic(insn.ic())));
-        view.look_field(object?, p, insn.k())
+        let inherited = view.look_inherited(&self.0, p, (pc, insn.k()), site_ways(p.ic(insn.ic())));
+        object.and_then(|o| view.look_field(o, p, insn.k())).or(inherited)
     }
 
     #[cfg(feature = "jit")]
     const JIT_STEADY_FIELD: Option<lumen_vm::bytecode::jit::SteadyFieldFn<Self>> = Some(super::emit::layout::steady_field);
+    #[cfg(feature = "jit")]
+    const JIT_INHERITED_FIELD: Option<lumen_vm::bytecode::jit::InheritedFieldFn<Self>> = Some(super::emit::layout::inherited_field);
     #[cfg(feature = "jit")]
     const JIT_KIND_FIELD: Option<lumen_vm::bytecode::jit::KindFieldFn<Self>> = Some(super::emit::layout::kind_field);
 
@@ -1210,6 +1225,7 @@ impl Lang for JsLang {
         }),
         plain: Some(lumen_vm::bytecode::jit::ElemPlainRef {
             at: super::emit::layout::elem_plain_at,
+            old: super::emit::layout::elem_plain_old,
             put: super::emit::layout::prop_put_plain,
         }),
         append: Some(crate::builtins::collections::APPEND),
@@ -1361,6 +1377,11 @@ impl Lang for JsLang {
     #[inline]
     fn catchable(exc: &Value) -> bool {
         !matches!(exc, Value::Empty)
+    }
+
+    #[inline]
+    fn takes(p: &lumen_vm::bytecode::Proto<Self>, catch: usize, exc: &Value) -> bool {
+        !crate::ir::suspend::passed_by(p, catch, exc)
     }
 
     #[inline(always)]

@@ -326,9 +326,6 @@ pub(crate) struct Analysis {
     pub insns: Vec<(usize, Insn)>,
     /// Instruction index by pc (`u32::MAX` inside an instruction).
     pub at: Vec<u32>,
-    /// The handlers the frame has on the handler stack before each instruction. Empty without
-    /// handlers, or when that depends on the path.
-    pub handlers: Vec<u32>,
     /// Reachable in native code from an entry.
     pub reachable: Vec<bool>,
     /// Starts a basic block.
@@ -559,50 +556,6 @@ impl Webs {
 }
 
 const NONE: u32 = u32::MAX;
-
-/// The catch (an instruction index) of the innermost handler active before each instruction, or
-/// [`NONE`], and how many the frame has then; `None` when two paths reach an instruction with
-/// different handler stacks.
-fn handler_regions(insns: &[(usize, Insn)], flows: &[(Succs, bool)], at: &[u32]) -> Option<(Vec<u32>, Vec<u32>)> {
-    let count = insns.len();
-    let mut stack_in: Vec<Option<Vec<u32>>> = vec![None; count];
-    let mut work = Vec::new();
-    let put = |stack_in: &mut Vec<Option<Vec<u32>>>, work: &mut Vec<usize>, k: usize, s: &[u32]| match &stack_in[k] {
-        Some(old) => old.as_slice() == s,
-        None => {
-            stack_in[k] = Some(s.to_vec());
-            work.push(k);
-            true
-        }
-    };
-    if count > 0 {
-        put(&mut stack_in, &mut work, 0, &[]);
-    }
-    while let Some(k) = work.pop() {
-        let s = stack_in[k].clone().expect("handler stack");
-        let (pc, i) = &insns[k];
-        let mut out = s.clone();
-        match i.op() {
-            Some(Op::PushHandler) => {
-                let c = *at.get(i.target(*pc)?)? as usize;
-                if c >= count || !put(&mut stack_in, &mut work, c, &s) {
-                    return None;
-                }
-                out.push(c as u32);
-            }
-            Some(Op::PopHandler) => {
-                out.pop();
-            }
-            _ => {}
-        }
-        for &t in &flows[k].0 {
-            if !put(&mut stack_in, &mut work, at[t] as usize, &out) {
-                return None;
-            }
-        }
-    }
-    Some(stack_in.iter().map(|s| s.as_ref().map_or((NONE, 0), |s| (s.last().copied().unwrap_or(NONE), s.len() as u32))).unzip())
-}
 
 /// Rank of `r` among the members of `s` (its index in iteration order).
 fn rank(s: &RegSet, r: usize) -> u32 {
@@ -1340,7 +1293,8 @@ pub(crate) fn analyze<L: Lang>(p: &Frozen<L>, spec: &JitSpec, assume: Assume<'_>
     }
 
     let mut headers = Vec::new();
-    let mut catches = Vec::new();
+    // By instruction a handler starts at: the register every way there puts the exception in.
+    let mut catches: Vec<Option<RegSet>> = Vec::new();
     use super::profile::Incoming;
     let profile = L::BRANCH_FEEDBACK && !assume.aot && !p.jit.samples.is_empty();
     let mut incoming = if profile { vec![Incoming::None; count] } else { Vec::new() };
@@ -1361,9 +1315,11 @@ pub(crate) fn analyze<L: Lang>(p: &Frozen<L>, spec: &JitSpec, assume: Assume<'_>
                 return Err(format!("invalid catch target at {pc}"));
             }
             if catches.is_empty() {
-                catches.resize(count, false);
+                catches.resize(count, None);
             }
-            catches[catch] = true;
+            let mut taken = RegSet::default();
+            taken.insert(i.a());
+            catches[catch] = Some(catches[catch].map_or(taken, |old| old.intersect(&taken)));
         } else if i.op().is_some_and(|op| op.has(flags::BACK)) {
             if let Some(head) = target {
                 headers.push(LoopHeader { pc: head, back: *pc, exits: false, idle: false });
@@ -1383,9 +1339,18 @@ pub(crate) fn analyze<L: Lang>(p: &Frozen<L>, spec: &JitSpec, assume: Assume<'_>
     if let Some(first) = incoming.first_mut() {
         *first = Incoming::Normal;
     }
-    let found = if catches.is_empty() { None } else { handler_regions(&insns, &flows, &at) };
-    let (regions, handlers) = found.unzip();
-    let handlers = handlers.unwrap_or_default();
+    // The catch (an instruction index) of the innermost handler active before each instruction, and the
+    // register that takes the exception.
+    let regions: Option<Vec<(u32, RegSet)>> = p.regions.as_ref().filter(|_| !catches.is_empty()).map(|regions| {
+        let catch = |&(pc, _): &(usize, Insn)| {
+            let mut taken = RegSet::default();
+            regions.at(pc).next().map_or((NONE, taken), |r| {
+                taken.insert(r.reg.into());
+                (at[r.catch as usize], taken)
+            })
+        };
+        insns.iter().map(catch).collect()
+    });
     // Keep the last backedge to each header. A straight-line exit at
     // every iteration makes OSR pointless. A branch that could bypass
     // that exit means the loop remains eligible.
@@ -1426,7 +1391,8 @@ pub(crate) fn analyze<L: Lang>(p: &Frozen<L>, spec: &JitSpec, assume: Assume<'_>
         }
     }
 
-    // Liveness (interpreter semantics). A throw anywhere may continue at a catch pc.
+    // Liveness (interpreter semantics). A throw anywhere may continue at a catch pc, with the exception
+    // over what its register held.
     // A catch contributes to every possible throw. Its live set can
     // only grow, so accumulate each change once instead of scanning
     // every handler at every throwing instruction. A function without
@@ -1449,7 +1415,7 @@ pub(crate) fn analyze<L: Lang>(p: &Frozen<L>, spec: &JitSpec, assume: Assume<'_>
         match &regions {
             // Inside a handler's region any instruction may end in a throw: a native exit there
             // can resume an interpreter that throws.
-            Some(h) if h[k] != NONE => out = out.union(&live_in[h[k] as usize]),
+            Some(h) if h[k].0 != NONE => out = out.union(&live_in[h[k].0 as usize].minus(&h[k].1)),
             Some(_) => {}
             None if !catches.is_empty() && i.op().is_none_or(|op| op.has(flags::SLOW) || op.has(flags::CALL)) => {
                 out = out.union(catch_live)
@@ -1468,8 +1434,8 @@ pub(crate) fn analyze<L: Lang>(p: &Frozen<L>, spec: &JitSpec, assume: Assume<'_>
             // exceptional edge only the catch register is overwritten.
             if inn != live_in[k] {
                 live_in[k] = inn;
-                if !catches.is_empty() && catches[k] {
-                    catch_live = catch_live.union(&inn);
+                if let Some(Some(taken)) = catches.get(k) {
+                    catch_live = catch_live.union(&inn.minus(taken));
                 }
                 changed = true;
             }
@@ -2003,7 +1969,6 @@ pub(crate) fn analyze<L: Lang>(p: &Frozen<L>, spec: &JitSpec, assume: Assume<'_>
     let (move_init, entry_holes) = checked_moves_proven::<L>(p, &insns, &flows, &at, &reachable, &entry_ks, &defs, &live_in, &kin, &assume.hole_regs, n);
 
     Ok(Analysis {
-        handlers,
         move_init,
         entry_holes,
         insns,

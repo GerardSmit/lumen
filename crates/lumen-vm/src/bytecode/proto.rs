@@ -5,6 +5,8 @@ mod compact;
 mod fold;
 mod inline;
 mod operands;
+pub(super) use fold::ext_target;
+pub(super) use operands::falls_through;
 mod promote;
 #[cfg(feature = "jit")]
 mod splice;
@@ -96,6 +98,7 @@ pub struct Proto<L: Lang> {
     /// Serialized with the bytecode even when the host only interprets it.
     pub(super) native_hint: Cell<bool>,
     guards: RefCell<Box<[u64]>>,
+    regions: std::cell::OnceCell<Option<std::sync::Arc<super::Regions>>>,
     /// How many closures were made of it.
     pub(in crate::bytecode) closures: Cell<u32>,
     /// It has no code yet, only what closures of it need. The language writes it before anything
@@ -129,6 +132,12 @@ impl<L: Lang> Proto<L> {
         let at = Rc::as_ptr(shell).cast_mut();
         // SAFETY: the pointer covers the value, which nothing else looks at (see above).
         drop(unsafe { std::mem::replace(&mut *at, written) });
+    }
+
+    /// The handlers active at each instruction; `None` when that depends on the way there: the
+    /// frame's `PushHandler`s then keep them on the thread's handler stack.
+    pub fn regions(&self) -> Option<&std::sync::Arc<super::Regions>> {
+        self.regions.get_or_init(|| super::Regions::of(self).map(std::sync::Arc::new)).as_ref()
     }
 
     /// The source line of the instruction at `pc` (0 when unknown).
@@ -361,6 +370,11 @@ impl<L: Lang> Builder<L> {
         (self.consts.len() - 1) as u32
     }
 
+    /// Replace constant `k`, which a [`Builder::konst`] gave the number of.
+    pub fn set_konst(&mut self, k: u32, v: L::Value) {
+        self.consts[k as usize] = v;
+    }
+
     pub fn child(&mut self, p: Rc<Proto<L>>) -> u32 {
         self.protos.push(p);
         (self.protos.len() - 1) as u32
@@ -572,6 +586,7 @@ impl<L: Lang> Builder<L> {
             jit: ProtoJit::new(code.len()),
             native_hint: Cell::new(false),
             guards: RefCell::default(),
+            regions: Default::default(),
             numeric: Default::default(),
             tier: TierCounters::default(),
             code: Code::new(code),
@@ -956,6 +971,7 @@ impl<L: Lang> Proto<L> {
             ic_count: self.ic_count,
             native_hint: Cell::new(false),
             guards: RefCell::default(),
+            regions: Default::default(),
             numeric: Default::default(),
             tier: TierCounters::default(),
             nparams: self.nparams,

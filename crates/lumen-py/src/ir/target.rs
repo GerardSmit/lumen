@@ -8,7 +8,7 @@ use std::rc::{Rc, Weak};
 
 use lumen_vm::aot_abi::dynamic::{self as abi, Intrinsic};
 use lumen_vm::bytecode::{Op as B, Proto};
-use lumen_vm::ir::encode::{Out, Placed, Prepared, Target};
+use lumen_vm::ir::encode::{Out, Placed, Prepared, Values, Writes};
 use lumen_vm::ir::{Arith, Const, FuncId, Function, Module, Op, Operand, Reg, Results, Spread};
 
 use super::natives;
@@ -206,27 +206,7 @@ fn big(negative: bool, magnitude: &[u8]) -> Value {
     Value::big(BigInt::from_words(negative, words))
 }
 
-impl Target<Interp> for Bytecode {
-    fn constant(&self, value: &Const) -> Result<Value, String> {
-        Ok(match value {
-            Const::Nil | Const::Null => Value::None,
-            Const::Hole => Value::Unbound,
-            Const::Bool(b) => Value::Bool(*b),
-            Const::Int(n) => Value::Int(*n),
-            Const::Num(n) => Value::Float(*n),
-            Const::Text(t) => Value::str(std::str::from_utf8(t).map_err(|e| e.to_string())?),
-            Const::Bytes(b) => Value::bytes(b.clone()),
-            Const::Big { negative, magnitude } => big(*negative, magnitude),
-            Const::Tuple(items) => Value::tuple(items.iter().map(|c| self.constant(c)).collect::<Result<_, _>>()?),
-            Const::FrozenSet(items) => {
-                let items = items.iter().map(|c| self.constant(c)).collect::<Result<Vec<_>, _>>()?;
-                crate::compile::frozenset(items).ok_or("a frozenset constant that cannot be made")?
-            }
-            Const::Native(id) => natives::service(*id).ok_or_else(|| format!("the interpreter has no service {id:?}"))?,
-            other => return Err(format!("Python has no constant {other:?}")),
-        })
-    }
-
+impl Writes<Interp> for Bytecode {
     fn small(&self, value: &Const) -> Option<i16> {
         match value {
             Const::Int(n) => i16::try_from(*n).ok(),
@@ -241,46 +221,6 @@ impl Target<Interp> for Bytecode {
 
     fn calls(&self, service: Intrinsic) -> bool {
         natives::serves(service)
-    }
-
-    fn data(&self, module: &Module, function: FuncId, placed: &Placed) -> PyProto {
-        let f = &module.functions[function];
-        let code = self.codes.borrow().get(&function).and_then(Weak::upgrade).expect("a code object for every function");
-        let (lines, info) = self.lines(f, placed);
-        let _ = code.line_table.set(lines);
-        let _ = code.info.set(info);
-        let words = placed.start.last().copied().unwrap_or(0);
-        let mut pcmap = vec![0u32; words];
-        for (i, span) in placed.start.windows(2).enumerate() {
-            for slot in pcmap.iter_mut().take(span[1]).skip(span[0]) {
-                *slot = i as u32;
-            }
-        }
-        let mut inplace: Vec<u32> = f
-            .code
-            .iter()
-            .enumerate()
-            .filter(|(_, i)| matches!(i.op, Op::Binary { in_place: true, .. }))
-            .filter_map(|(i, _)| placed.main.get(i).map(|&w| w as u32))
-            .collect();
-        inplace.sort_unstable();
-        let nlocals = code.varnames.len() as u16;
-        PyProto {
-            code: Rc::downgrade(&code),
-            pcmap: pcmap.into(),
-            inplace: inplace.into(),
-            nlocals,
-            low: nlocals,
-            hi_base: 0,
-            cell_base: 0,
-            ncells: 0,
-            nconsts: 0,
-            dead: Box::new([]),
-            gen: f.traits.generator || f.traits.asynchronous,
-            ns_at: f.captures,
-            twin: false,
-            ir: true,
-        }
     }
 
     fn releases(&self) -> bool { true }
@@ -491,6 +431,68 @@ impl Target<Interp> for Bytecode {
             }
         }
         Ok(true)
+    }
+}
+
+impl Values<Interp> for Bytecode {
+    fn constant(&self, value: &Const) -> Result<Value, String> {
+        Ok(match value {
+            Const::Nil | Const::Null => Value::None,
+            Const::Hole => Value::Unbound,
+            Const::Bool(b) => Value::Bool(*b),
+            Const::Int(n) => Value::Int(*n),
+            Const::Num(n) => Value::Float(*n),
+            Const::Text(t) => Value::str(std::str::from_utf8(t).map_err(|e| e.to_string())?),
+            Const::Bytes(b) => Value::bytes(b.clone()),
+            Const::Big { negative, magnitude } => big(*negative, magnitude),
+            Const::Tuple(items) => Value::tuple(items.iter().map(|c| self.constant(c)).collect::<Result<_, _>>()?),
+            Const::FrozenSet(items) => {
+                let items = items.iter().map(|c| self.constant(c)).collect::<Result<Vec<_>, _>>()?;
+                crate::compile::frozenset(items).ok_or("a frozenset constant that cannot be made")?
+            }
+            Const::Native(id) => natives::service(*id).ok_or_else(|| format!("the interpreter has no service {id:?}"))?,
+            other => return Err(format!("Python has no constant {other:?}")),
+        })
+    }
+
+    fn data(&self, module: &Module, function: FuncId, placed: &Placed) -> PyProto {
+        let f = &module.functions[function];
+        let code = self.codes.borrow().get(&function).and_then(Weak::upgrade).expect("a code object for every function");
+        let (lines, info) = self.lines(f, placed);
+        let _ = code.line_table.set(lines);
+        let _ = code.info.set(info);
+        let words = placed.start.last().copied().unwrap_or(0);
+        let mut pcmap = vec![0u32; words];
+        for (i, span) in placed.start.windows(2).enumerate() {
+            for slot in pcmap.iter_mut().take(span[1]).skip(span[0]) {
+                *slot = i as u32;
+            }
+        }
+        let mut inplace: Vec<u32> = f
+            .code
+            .iter()
+            .enumerate()
+            .filter(|(_, i)| matches!(i.op, Op::Binary { in_place: true, .. }))
+            .filter_map(|(i, _)| placed.main.get(i).map(|&w| w as u32))
+            .collect();
+        inplace.sort_unstable();
+        let nlocals = code.varnames.len() as u16;
+        PyProto {
+            code: Rc::downgrade(&code),
+            pcmap: pcmap.into(),
+            inplace: inplace.into(),
+            nlocals,
+            low: nlocals,
+            hi_base: 0,
+            cell_base: 0,
+            ncells: 0,
+            nconsts: 0,
+            dead: Box::new([]),
+            gen: f.traits.generator || f.traits.asynchronous,
+            ns_at: f.captures,
+            twin: false,
+            ir: true,
+        }
     }
 }
 

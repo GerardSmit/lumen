@@ -192,18 +192,31 @@ impl<E: DenseSlot> DenseStorage<E> {
         k: usize,
         values: impl ExactSizeIterator<Item = E::Value>,
     ) -> Self {
+        Self::write_words_in_box(slot, k, values.map(E::pack))
+    }
+
+    /// [`write_in_box`](DenseStorage::write_in_box) of values that are packed.
+    ///
+    /// # Safety
+    /// As [`write_in_box`](DenseStorage::write_in_box).
+    #[inline(always)]
+    pub unsafe fn write_words_in_box(
+        slot: *mut DenseBuffers<E>,
+        k: usize,
+        values: impl ExactSizeIterator<Item = E>,
+    ) -> Self {
         let len = values.len();
         let packed = if len <= k {
             let buf = in_box_slots(slot);
             let mut n = 0;
             for v in values.take(k) {
-                buf.add(n).write(E::pack(v));
+                buf.add(n).write(v);
                 n += 1;
             }
             PackedVec::inline_raw(buf, n, k)
         } else {
             let mut v = Vec::with_capacity(len);
-            v.extend(values.map(E::pack));
+            v.extend(values);
             PackedVec::from(v)
         };
         slot.write(DenseBuffers {

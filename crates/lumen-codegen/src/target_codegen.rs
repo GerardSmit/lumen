@@ -51,6 +51,7 @@ fn compile_owned(
                     abi,
                     features: x64::Features::from_bits(target.features),
                     traps,
+                    near: None,
                 },
             )
         }

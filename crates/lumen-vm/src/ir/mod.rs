@@ -80,7 +80,7 @@ pub enum Const {
     Map(Vec<(Const, Const)>),
     /// A list or map of constants by its spelling, which `lumen_common::json::Options::LITERAL`
     /// reads. Only [`Op::Literal`] takes one: large ones are best left as they are until then.
-    Spelled(Arc<String>),
+    Spelled(Arc<lumen_common::json::Spelled>),
 }
 
 impl Const {

@@ -28,38 +28,34 @@ pub struct Legal {
 }
 
 pub fn legalize(func: &mut Function, legal: Legal) {
+    // What has to be rewritten, with the block it was in; expansions queue what they create.
+    let mut work: Vec<(Inst, Block)> = Vec::new();
     for k in 0..func.layout.len() {
-        for n in 0..func.blocks[func.layout[k].index()].insts.len() {
-            let i = func.blocks[func.layout[k].index()].insts[n];
+        let b = func.layout[k];
+        for n in 0..func.blocks[b.index()].insts.len() {
+            let i = func.blocks[b.index()].insts[n];
             // (A register holds an I32 with its upper half zero.)
             if let InstData::Convert { op: ConvOp::Sext, to, arg } = *func.inst(i) {
                 if never_negative(func, arg) {
                     func.insts[i.index()] = InstData::Convert { op: ConvOp::Uext, to, arg };
                 }
+            } else if needs_rewrite(func, func.inst(i), legal) {
+                work.push((i, b));
             }
         }
     }
-    // Work over a snapshot of placed instructions; expansions queue what they create.
-    let mut work: Vec<Inst> = Vec::with_capacity(func.insts.len());
-    for &b in &func.layout {
-        work.extend_from_slice(&func.blocks[b.index()].insts);
+    if work.is_empty() {
+        return func.resolve_aliases();
     }
     work.reverse();
-    // The block each placed instruction was in (a hint: expansions move instructions, which
-    // `locate` then finds by a full scan).
-    let mut home: Vec<Option<Block>> = vec![None; func.insts.len()];
-    for &b in &func.layout {
-        for &i in &func.blocks[b.index()].insts {
-            home[i.index()] = Some(b);
-        }
-    }
-    while let Some(inst) = work.pop() {
+    let mut order = Order::new(func);
+    while let Some((inst, home)) = work.pop() {
         if !needs_rewrite(func, func.inst(inst), legal) {
             continue;
         }
         let data = func.inst(inst).clone();
-        let hint = home.get(inst.index()).copied().flatten();
-        let Some((block, pos)) = locate(func, inst, hint) else {
+        let block = order.rest(home);
+        let Some(pos) = func.blocks[block.index()].insts.iter().position(|&i| i == inst) else {
             continue;
         };
         match data {
@@ -318,7 +314,7 @@ pub fn legalize(func: &mut Function, legal: Legal) {
                         arg: wide,
                     };
                 } else {
-                    expand_from_u64(func, block, pos, inst, to, arg);
+                    expand_from_u64(func, &mut order, home, block, pos, inst, to, arg);
                 }
             }
             InstData::Convert {
@@ -343,7 +339,7 @@ pub fn legalize(func: &mut Function, legal: Legal) {
                         arg: wide,
                     };
                 } else {
-                    expand_to_u64(func, block, pos, inst, arg);
+                    expand_to_u64(func, &mut order, home, block, pos, inst, arg);
                 }
             }
             InstData::Convert {
@@ -351,8 +347,7 @@ pub fn legalize(func: &mut Function, legal: Legal) {
                 arg,
                 ..
             } if !legal.js_to_i32 && func.value_type(arg) == Type::F64 => {
-                let created = expand_js_to_i32(func, block, pos, inst, arg, legal);
-                work.push(created);
+                work.push(expand_js_to_i32(func, &mut order, home, block, pos, inst, arg, legal));
             }
             InstData::Convert {
                 op: ConvOp::ToJsInt32,
@@ -417,20 +412,55 @@ pub fn legalize(func: &mut Function, legal: Legal) {
                     to: Type::I32,
                     arg: reduced,
                 };
-                work.push(inst);
+                work.push((inst, home));
             }
             InstData::Convert {
                 op: op @ (ConvOp::ToSintSat | ConvOp::ToUintSat),
                 to,
                 arg,
             } if !legal.to_int_sat => {
-                let created = expand_sat(func, block, pos, inst, op == ConvOp::ToSintSat, to, arg);
-                work.extend(created);
+                work.push(expand_sat(func, &mut order, home, block, pos, inst, op == ConvOp::ToSintSat, to, arg));
             }
             _ => {}
         }
     }
+    order.apply(func);
     func.resolve_aliases();
+}
+
+/// The order of the blocks while some are split.
+struct Order {
+    /// The block after each one.
+    next: Vec<Option<Block>>,
+    /// Where the last instructions of a block that was split are.
+    rests: Vec<Option<Block>>,
+}
+
+impl Order {
+    fn new(func: &Function) -> Order {
+        let mut next = vec![None; func.blocks.len()];
+        for pair in func.layout.windows(2) {
+            next[pair[0].index()] = Some(pair[1]);
+        }
+        Order { next, rests: vec![None; func.blocks.len()] }
+    }
+
+    /// The block that has the end of what was `b` at first.
+    fn rest(&self, b: Block) -> Block {
+        self.rests[b.index()].unwrap_or(b)
+    }
+
+    fn insert_after(&mut self, after: Block, b: Block) {
+        self.next.resize(b.index() + 1, None);
+        self.rests.resize(b.index() + 1, None);
+        self.next[b.index()] = self.next[after.index()].replace(b);
+    }
+
+    fn apply(self, func: &mut Function) {
+        let first = func.entry();
+        func.layout.clear();
+        func.layout.extend(std::iter::successors(Some(first), |b| self.next[b.index()]));
+    }
 }
 
 /// Whether `v` is an integer constant other than -1: a remainder by it cannot fault.
@@ -481,20 +511,6 @@ fn needs_rewrite(func: &Function, data: &InstData, legal: Legal) -> bool {
     }
 }
 
-fn locate(func: &Function, inst: Inst, hint: Option<Block>) -> Option<(Block, usize)> {
-    if let Some(b) = hint {
-        if let Some(p) = func.blocks[b.index()].insts.iter().position(|&i| i == inst) {
-            return Some((b, p));
-        }
-    }
-    for &b in &func.layout {
-        if let Some(p) = func.blocks[b.index()].insts.iter().position(|&i| i == inst) {
-            return Some((b, p));
-        }
-    }
-    None
-}
-
 /// Insert a single-result instruction at `pos` in `block`.
 fn insert(func: &mut Function, block: Block, pos: usize, data: InstData) -> Value {
     let inst = func.make_inst(data);
@@ -508,18 +524,18 @@ fn append(func: &mut Function, block: Block, data: InstData) -> Option<Value> {
     func.results(inst).first().copied()
 }
 
-fn new_block_after(func: &mut Function, after: Block) -> Block {
+fn new_block_after(func: &mut Function, order: &mut Order, after: Block) -> Block {
     let b = func.create_block();
-    let at = func.layout.iter().position(|&x| x == after).unwrap();
-    func.layout.insert(at + 1, b);
+    order.insert_after(after, b);
     b
 }
 
 /// Split `block` before instruction index `pos`: the instructions from `pos` on (which must start
 /// with `inst`, removed) move to a new join block whose single parameter replaces `inst`'s result.
 /// Returns `(join, param)`; `block` is left unterminated.
-fn split_at(func: &mut Function, block: Block, pos: usize, inst: Inst, ty: Type) -> (Block, Value) {
-    let join = new_block_after(func, block);
+fn split_at(func: &mut Function, order: &mut Order, home: Block, block: Block, pos: usize, inst: Inst, ty: Type) -> (Block, Value) {
+    let join = new_block_after(func, order, block);
+    order.rests[home.index()] = Some(join);
     let tail = func.blocks[block.index()].insts.split_off(pos);
     debug_assert_eq!(tail[0], inst);
     func.blocks[join.index()].insts = tail[1..].to_vec();
@@ -569,10 +585,10 @@ fn fconst(ty: Type, v: f64) -> InstData {
 
 /// `u64 → float`: values below 2^63 convert signed; larger ones are halved (keeping the low bit
 /// for correct rounding), converted, and doubled.
-fn expand_from_u64(func: &mut Function, block: Block, pos: usize, inst: Inst, to: Type, x: Value) {
-    let (join, _) = split_at(func, block, pos, inst, to);
-    let small = new_block_after(func, block);
-    let big = new_block_after(func, small);
+fn expand_from_u64(func: &mut Function, order: &mut Order, home: Block, block: Block, pos: usize, inst: Inst, to: Type, x: Value) {
+    let (join, _) = split_at(func, order, home, block, pos, inst, to);
+    let small = new_block_after(func, order, block);
+    let big = new_block_after(func, order, small);
     let zero = append(
         func,
         block,
@@ -664,11 +680,11 @@ fn expand_from_u64(func: &mut Function, block: Block, pos: usize, inst: Inst, to
 }
 
 /// Unchecked `float → u64` for inputs in `[0, 2^64)`.
-fn expand_to_u64(func: &mut Function, block: Block, pos: usize, inst: Inst, x: Value) {
+fn expand_to_u64(func: &mut Function, order: &mut Order, home: Block, block: Block, pos: usize, inst: Inst, x: Value) {
     let fty = func.value_type(x);
-    let (join, _) = split_at(func, block, pos, inst, Type::I64);
-    let small = new_block_after(func, block);
-    let big = new_block_after(func, small);
+    let (join, _) = split_at(func, order, home, block, pos, inst, Type::I64);
+    let small = new_block_after(func, order, block);
+    let big = new_block_after(func, order, small);
     let c = append(func, block, fconst(fty, 9223372036854775808.0)).unwrap();
     let ge = append(
         func,
@@ -735,11 +751,12 @@ fn expand_to_u64(func: &mut Function, block: Block, pos: usize, inst: Inst, x: V
 
 /// `ToInt32` of a double: below 2^63 in magnitude the truncation to 64 bits is exact and its low
 /// half is the result; NaN, the infinities and larger magnitudes take the reduction modulo 2^32
-/// in a cold block. Returns the saturating conversion there, which may need legalizing itself.
-fn expand_js_to_i32(func: &mut Function, block: Block, pos: usize, inst: Inst, x: Value, legal: Legal) -> Inst {
-    let (join, _) = split_at(func, block, pos, inst, Type::I32);
-    let fast = new_block_after(func, block);
-    let slow = new_block_after(func, fast);
+/// in a cold block. Returns the saturating conversion there, which may need legalizing itself, with
+/// its block.
+fn expand_js_to_i32(func: &mut Function, order: &mut Order, home: Block, block: Block, pos: usize, inst: Inst, x: Value, legal: Legal) -> (Inst, Block) {
+    let (join, _) = split_at(func, order, home, block, pos, inst, Type::I32);
+    let fast = new_block_after(func, order, block);
+    let slow = new_block_after(func, order, fast);
     func.blocks[slow.index()].cold = true;
     let wide = if legal.least_out_of_range {
         let wide = append(func, block, InstData::Convert { op: ConvOp::ToSint, to: Type::I64, arg: x }).unwrap();
@@ -767,20 +784,22 @@ fn expand_js_to_i32(func: &mut Function, block: Block, pos: usize, inst: Inst, x
     func.blocks[slow.index()].insts.push(conv);
     let r = func.results(conv)[0];
     jump(func, slow, join, vec![r]);
-    conv
+    (conv, slow)
 }
 
 /// Saturating truncation: NaN → 0, below range → MIN, above → MAX, else the unchecked form.
-/// Returns created instructions that may need legalizing themselves.
+/// Returns the conversion, which may need legalizing itself, with its block.
 fn expand_sat(
     func: &mut Function,
+    order: &mut Order,
+    home: Block,
     block: Block,
     pos: usize,
     inst: Inst,
     signed: bool,
     to: Type,
     x: Value,
-) -> Vec<Inst> {
+) -> (Inst, Block) {
     let fty = func.value_type(x);
     // Exclusive bounds: in range iff lo < x < hi (see the wasm translator's `trunc`).
     let (lo, hi): (f64, f64) = match (to, signed, fty) {
@@ -799,13 +818,13 @@ fn expand_sat(
         (Type::I64, false) => (0, -1),
         _ => unreachable!(),
     };
-    let (join, _) = split_at(func, block, pos, inst, to);
-    let nan_b = new_block_after(func, block);
-    let lo_b = new_block_after(func, nan_b);
-    let min_b = new_block_after(func, lo_b);
-    let hi_b = new_block_after(func, min_b);
-    let max_b = new_block_after(func, hi_b);
-    let conv_b = new_block_after(func, max_b);
+    let (join, _) = split_at(func, order, home, block, pos, inst, to);
+    let nan_b = new_block_after(func, order, block);
+    let lo_b = new_block_after(func, order, nan_b);
+    let min_b = new_block_after(func, order, lo_b);
+    let hi_b = new_block_after(func, order, min_b);
+    let max_b = new_block_after(func, order, hi_b);
+    let conv_b = new_block_after(func, order, max_b);
 
     let nan = append(
         func,
@@ -857,7 +876,7 @@ fn expand_sat(
     func.blocks[conv_b.index()].insts.push(conv);
     let r = func.results(conv)[0];
     jump(func, conv_b, join, vec![r]);
-    vec![conv]
+    (conv, conv_b)
 }
 
 /// Split every critical edge that carries block arguments, so parallel moves for block

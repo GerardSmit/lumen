@@ -60,7 +60,7 @@ pub struct FrameInfo<'a, L: Lang> {
     pub base: usize,
     /// The instruction it runs (for callers: their call instruction).
     pub pc: usize,
-    /// The length of [`Thread::handler_stack`] when the frame was entered: the frame owns the
+    /// The length of the thread's handler stack when the frame was entered: the frame owns the
     /// handlers from this index up to the next inner frame's.
     pub handlers: usize,
 }
@@ -235,18 +235,15 @@ impl<L: Lang> Thread<L> {
         })
     }
 
-    /// Every active handler of the thread, outermost first (each frame's are above the
-    /// previous frame's; [`FrameInfo::handlers`] says where a frame's start).
-    pub fn handler_stack(&self) -> &[Handler] {
-        &self.handlers
-    }
-
     /// The handler a throw would reach first: the frame owning it (0 = innermost, as in
     /// [`frames`](Self::frames)) and its index among that frame's handlers (0 = outermost).
     pub fn catcher(&self) -> Option<(usize, usize)> {
-        let h = self.handlers.len().checked_sub(1)?;
-        let (i, f) = self.frames.iter().rev().enumerate().find(|(_, f)| (f.handlers as usize) <= h)?;
-        Some((i, h - f.handlers as usize))
+        let mut end = self.handlers.len();
+        self.frames().enumerate().find_map(|(k, f)| {
+            let kept = std::mem::replace(&mut end, f.handlers) - f.handlers;
+            let n = f.closure.proto.regions().map_or(kept, |r| r.at(f.pc).count());
+            n.checked_sub(1).map(|last| (k, last))
+        })
     }
 
     #[inline(always)]
@@ -367,17 +364,12 @@ impl<L: Lang> Thread<L> {
         std::mem::take(&mut self.stack[base + r])
     }
 
-    /// The number of exception handlers the innermost frame has pushed and not popped.
-    pub fn top_handlers(&self) -> usize {
-        let own = self.frames.last().map_or(0, |f| f.handlers as usize);
-        self.handlers.len().saturating_sub(own)
-    }
-
     /// Re-roots the innermost frame's handler stack: keeps its `keep` outermost handlers and
     /// pushes `push` (catch pc, exception register) after them, outermost first. For a
-    /// debugger moving a frame into or out of `try` blocks (Python's `f_lineno` jumps).
+    /// debugger moving a frame into or out of `try` blocks (Python's `f_lineno` jumps). With
+    /// [`Proto::regions`] where the frame is tells them.
     pub fn reset_top_handlers(&mut self, keep: usize, push: &[(usize, usize)]) {
-        let Some(f) = self.frames.last() else { return };
+        let Some(f) = self.frames.last().filter(|f| f.proto().regions().is_none()) else { return };
         let (own, base) = (f.handlers as usize, f.base as usize);
         self.handlers.truncate(own + keep.min(self.handlers.len() - own));
         for &(catch_pc, reg) in push {

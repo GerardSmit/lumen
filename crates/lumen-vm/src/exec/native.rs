@@ -86,6 +86,8 @@ mod backend {
             None => native,
         };
         #[cfg(target_arch = "x86_64")]
+        let native = native::Config { near: lumen_os::jitmem::code_range(), ..native };
+        #[cfg(target_arch = "x86_64")]
         let native = match features {
             Some(bits) => native::Config {
                 features: native::Features::from_bits(bits),

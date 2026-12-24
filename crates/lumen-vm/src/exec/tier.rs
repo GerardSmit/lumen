@@ -97,11 +97,15 @@ pub struct JitFrame<V, H, C, T> {
 // ---- tier thresholds and states --------------------------------------------------------------
 
 /// Backward jumps a code unit takes between looks at its loops (a power of two, minus one).
-pub const TICK_MASK: u32 = (1 << 9) - 1;
+pub const TICK_MASK: u32 = if cfg!(target_family = "wasm") { (1 << 9) - 1 } else { (1 << 7) - 1 };
+/// The same while a compile of it is underway.
+const WAITING_MASK: u32 = (1 << 4) - 1;
 /// Loop turns and calls of a unit before its first loop compiles. More in the browser, where a
 /// compile is a WebAssembly module round trip through the embedder (about 0.15 ms against tens of
 /// microseconds natively).
-pub const LOOP_HEAT: u32 = if cfg!(target_family = "wasm") { 1 << 12 } else { TICK_MASK + 1 };
+pub const LOOP_HEAT: u32 = if cfg!(target_family = "wasm") { 1 << 12 } else { 1 << 9 };
+/// The same for a loop that has a lot left to run.
+pub const LONG_LOOP_HEAT: u32 = if cfg!(target_family = "wasm") { LOOP_HEAT } else { TICK_MASK + 1 };
 /// Loop turns and calls before the first compile of a program, in the browser.
 pub const FIRST_LOOP_HEAT: u32 = 4 * LOOP_HEAT;
 /// Entry-guard failures (a local changed kind) before a unit is recompiled for the new kinds.
@@ -118,7 +122,7 @@ pub const CALL_MASK: u32 = if cfg!(target_family = "wasm") { (1 << 7) - 1 } else
 const FN_CALLS_PER_OP: u32 = 64;
 /// The words of the calls a function makes before its first compile elsewhere: what interpreting them
 /// takes is about what a compile costs the program, most of which is done on other threads.
-const FN_WORK: u32 = 100_000;
+const FN_WORK: u32 = 12_000;
 /// The least calls before that, so that most of what it does has been seen.
 const FN_CALLS: u32 = 64;
 
@@ -214,7 +218,12 @@ impl TierCounters {
     pub fn backedge_due(&self, eager: impl FnOnce() -> bool) -> bool {
         let t = self.ticks.get().wrapping_add(1);
         self.ticks.set(t);
-        t & TICK_MASK == 0 || self.has_code.get() || eager()
+        t & self.tick_mask() == 0 || self.has_code.get() || eager()
+    }
+
+    #[inline(always)]
+    fn tick_mask(&self) -> u32 {
+        if self.fstate.get() == FS_COMPILING { WAITING_MASK } else { TICK_MASK }
     }
 
     /// Count the tick of a backward jump at which the backedge hook has nothing to do; at another,
@@ -222,7 +231,7 @@ impl TierCounters {
     #[inline(always)]
     pub fn backedge_quiet(&self, eager: bool) -> bool {
         let t = self.ticks.get().wrapping_add(1);
-        let quiet = t & TICK_MASK != 0 && !self.has_code.get() && !eager;
+        let quiet = t & self.tick_mask() != 0 && !self.has_code.get() && !eager;
         if quiet {
             self.ticks.set(t);
         }

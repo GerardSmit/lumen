@@ -16,18 +16,25 @@ const MAX_SPLITS: usize = 16;
 
 /// Split entries until every cycle has one, within the budget; whether the function changed.
 pub fn split_entries(func: &mut Function) -> bool {
+    split_entries_cached(func, &mut None)
+}
+
+/// [`split_entries`] over `cfg_slot` when present (it must describe `func`); afterwards it describes
+/// `func` or is `None`.
+pub(crate) fn split_entries_cached(func: &mut Function, cfg_slot: &mut Option<Cfg>) -> bool {
     if func.layout.len() < 3 {
         return false;
     }
     let mut budget = MAX_COPIED;
     let mut changed = false;
     for _ in 0..MAX_SPLITS {
-        let cfg = Cfg::new(func);
-        let Some(split) = find_split(func, &cfg) else { break };
-        let size: usize = split.copied.iter().map(|b| func.blocks[b.index()].insts.len()).sum();
-        if size > budget {
+        let cfg = cfg_slot.take().unwrap_or_else(|| Cfg::new(func));
+        let split = if cfg.is_reducible() { None } else { find_split(func, &cfg) };
+        let size_of = |split: &Split| split.copied.iter().map(|b| func.blocks[b.index()].insts.len()).sum::<usize>();
+        let Some((split, size)) = split.map(|s| (size_of(&s), s)).filter(|s| s.0 <= budget).map(|(n, s)| (s, n)) else {
+            *cfg_slot = Some(cfg);
             break;
-        }
+        };
         budget -= size;
         apply(func, &cfg, &split);
         changed = true;
@@ -178,6 +185,7 @@ fn apply(func: &mut Function, cfg: &Cfg, split: &Split) {
     for &b in &order {
         let c = func.create_block();
         func.blocks[c.index()].cold = func.blocks[b.index()].cold || !looped[b.index()];
+        func.blocks[c.index()].share = func.blocks[b.index()].share;
         func.blocks[c.index()].few_trips = func.blocks[b.index()].few_trips;
         func.blocks[c.index()].trips = func.blocks[b.index()].trips;
         func.blocks[c.index()].leaves = func.blocks[b.index()].leaves;

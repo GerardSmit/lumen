@@ -6,7 +6,7 @@
 use std::rc::Rc;
 
 use super::{Frame, STATUS_DEOPT, STATUS_LEFT, STATUS_SUSPEND};
-use crate::bytecode::insn::{a_of, b_of, c_of, Insn};
+use crate::bytecode::insn::{a_of, b_of, c_of, op_of, Insn};
 use crate::bytecode::step;
 use crate::bytecode::lang::{Callee, ExtCtx, ExtFlow, IterStep, NativeRet, VmError};
 use crate::bytecode::op::{ArithOp, Aux, CmpOp, Op};
@@ -145,6 +145,19 @@ pub(super) unsafe extern "C" fn h_drop_mask<L: Lang>(slots: *mut L::Value, base:
             }
         }
         *v = Default::default();
+    }
+}
+
+/// [`h_drop_mask`] for slots that are overwritten next, of a language whose drops see no frame
+/// ([`super::RcSpec::quiet`]): they keep the words of what was released.
+pub(super) unsafe extern "C" fn h_release_mask<L: Lang>(slots: *mut L::Value, base: u32, mask: u64) {
+    let slots = slots.add(base as usize);
+    let mut m = mask;
+    while m != 0 {
+        let i = m.trailing_zeros();
+        m &= m - 1;
+        let [w0, w1] = slots.add(i as usize).cast::<[u64; 2]>().read();
+        h_drop_words::<L>(w0, w1);
     }
 }
 
@@ -557,7 +570,7 @@ pub(super) unsafe extern "C" fn h_fast<L: Lang, const OP: u8>(f: *mut Frame<L>, 
     };
     match v {
         Some(v) => {
-            step::put::<L>(regs.add(a), v);
+            step::put_returned::<L>(regs.add(a), v);
             0
         }
         None => 1,
@@ -649,6 +662,7 @@ unsafe fn run_op<L: Lang>(f: *mut Frame<L>, pc: usize, op: Op, i: Insn) -> u32 {
             tri!(step::compare(lang, th, &mut regs, a, cop, b, c, at));
         }
         Op::ForGenPrep => tri!(step::for_gen_prep(lang, th, &mut regs, a, next)),
+        Op::PushHandler | Op::PopHandler if p.regions().is_some() => {}
         Op::PushHandler => {
             let (base, _) = window(th);
             step::push_handler(th, i.target(pc).expect("handler target"), base + a);
@@ -729,7 +743,10 @@ pub(super) unsafe extern "C" fn h_call<L: Lang>(f: *mut Frame<L>, pc: u32) -> u3
     let (a, b, c) = (a_of(w), b_of(w), crate::bytecode::insn::c_of(w));
     let func = base + a;
     let nargs = if b != 0 { b - 1 } else { th.top.saturating_sub(func + 1) };
-    let want = c as i32 - 1;
+    let want = match crate::bytecode::run::tail_wants(&p.code, pc as usize + 1) {
+        Some(n) if op_of(w) == Op::TailCall as u8 => n as i32,
+        _ => c as i32 - 1,
+    };
     if L::INLINE_CALLS {
         p.note_call(pc as usize, (nargs != 0).then(|| &th.stack[func + 1]));
     }

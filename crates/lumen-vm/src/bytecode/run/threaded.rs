@@ -98,8 +98,8 @@ impl<L: Lang> State<L> {
         self.upvals = cl.upvals.as_ptr();
         #[cfg(feature = "jit")]
         if self.feedback {
-            const { assert!(size_of::<super::super::jit::Sample>() * 2 == size_of::<u32>()) };
-            self.samples = cl.proto.jit.samples().expose_provenance().wrapping_sub(cl.proto.code.as_ptr().addr() / 2) + 1;
+            const { assert!(size_of::<super::super::jit::Sample>() == size_of::<u32>()) };
+            self.samples = cl.proto.jit.samples().expose_provenance().wrapping_sub(cl.proto.code.as_ptr().addr()) + 1;
         }
     }
 
@@ -126,7 +126,7 @@ impl<L: Lang> State<L> {
     #[cfg(feature = "jit")]
     #[inline(always)]
     unsafe fn sample(&self, next: Ip) -> Option<&Cell<super::super::jit::Sample>> {
-        let at = self.samples.wrapping_add(next.addr() / 2).wrapping_sub(1 + size_of::<super::super::jit::Sample>());
+        let at = self.samples.wrapping_add(next.addr()).wrapping_sub(1 + size_of::<super::super::jit::Sample>());
         (self.samples != 0).then(|| &*std::ptr::with_exposed_provenance(at))
     }
 }
@@ -226,6 +226,12 @@ unsafe fn go<L: Lang>(cl: *const Closure<L>, ip: Ip, regs: *mut L::Value, st: *m
         return ip.byte_add(1);
     }
     next(ip, regs, consts, st)
+}
+
+/// The results that the call `w` at `ip` wants: for a tail call, those of the return after it.
+#[inline(always)]
+unsafe fn wants(ip: Ip, w: u32) -> i32 {
+    if op_of(w) == Op::Call as u8 { c_of(w) as i32 - 1 } else { b_of(*ip.add(1)) as i32 - 1 }
 }
 
 /// Go on in the innermost frame, whose call returned.
@@ -596,7 +602,7 @@ ops! {
             note_view(s);
         }
         note(st, to, &v);
-        step::put::<L>(regs.add(a_of(w)), v);
+        step::put_returned::<L>(regs.add(a_of(w)), v);
         next(to, regs, consts, st)
     }
 
@@ -629,7 +635,7 @@ ops! {
     get_global(ip, regs, consts, st, w) {
         let (key, ic, to) = key_ic(ip, w);
         let Some(v) = (*(*st).lang).get_global_fast_in(&*(*st).cl, &*consts.add(key), (*(*st).proto).ic(ic)) else { return ip };
-        step::put::<L>(regs.add(a_of(w)), v);
+        step::put_returned::<L>(regs.add(a_of(w)), v);
         next(to, regs, consts, st)
     }
 
@@ -668,30 +674,40 @@ ops! {
                 caller.note_call(pc - 1, (nargs != 0).then(|| &*slot.add(1)));
             }
         }
-        let want = c_of(w) as i32 - 1;
+        let want = wants(ip, w);
         if !super::enter_quick::<L, false>(&mut *s.lang, &mut *s.th, c, slot, nargs, want, Some((caller, pc)), s.eager) {
             return call_code(ip, regs, consts, st);
         }
         let p = &(*c).proto;
         go(c, p.code.as_ptr(), slot.add(1), st)
     }
+    /// A tail call that keeps the frame.
+    tail_call(ip, regs, consts, st, _w) {
+        let s = &*st;
+        let code = &*(*s.proto).code;
+        let at = ip.add(1).offset_from(code.as_ptr()) as usize;
+        if (&(*s.th).frames).len() >= super::TAIL_DEPTH || super::tail_wants(code, at).is_none() {
+            return ip;
+        }
+        call::<L>(ip, regs, consts, st)
+    }
     /// A call of a function that has native code.
     #[inline(never)]
     call_code(ip, regs, _consts, st, w) {
         #[cfg(feature = "jit")]
         {
-            let (s, slot, want) = (&mut *st, regs.add(a_of(w)), c_of(w) as i32 - 1);
+            let (s, slot, want) = (&mut *st, regs.add(a_of(w)), wants(ip, w));
             let Callee::Closure(c) = L::callee(&*slot) else { return ip };
             let (c, caller) = (c as *const Closure<L>, &*s.proto);
             let at = Some((caller, ip.add(1).offset_from(caller.code.as_ptr()) as usize));
             if super::enter_quick::<L, true>(&mut *s.lang, &mut *s.th, c, slot, b_of(w) - 1, want, at, s.eager) {
-                return match super::super::jit::run(&mut *s.lang, &mut *s.th, 0) {
-                    Outcome::Returned(..) if (&(*s.th).frames).len() != s.stop => go_back(st),
-                    out => {
-                        s.out = Some(out);
-                        ip
+                if super::super::jit::run_at(&mut *s.lang, &mut *s.th, 0, &mut s.out) {
+                    if (&(*s.th).frames).len() != s.stop {
+                        return go_back(st);
                     }
-                };
+                    s.out = Some(Outcome::returned(&*s.th));
+                }
+                return ip;
             }
         }
         let _ = (regs, st, w);
@@ -704,7 +720,7 @@ ops! {
             let last = ip.offset_from(p.code.as_ptr()) as usize;
             th.frames.last_mut().unwrap_unchecked().pc = last as u32 + 1;
             let func = slot.offset_from(th.stack.as_ptr()) as usize;
-            if super::builtin(&mut *s.lang, th, p, last, func, b_of(w) - 1, c_of(w) as i32 - 1) {
+            if super::builtin(&mut *s.lang, th, p, last, func, b_of(w) - 1, wants(ip, w)) {
                 return next(ip.add(1), regs, consts, st);
             }
             s.tried = true;
@@ -757,14 +773,18 @@ ops! {
     }
 
     push_handler(ip, regs, consts, st, w) {
-        let th = &mut *(*st).th;
-        let to = ip.offset(1 + d_of(w)).offset_from((*(*st).proto).code.as_ptr());
-        let base = th.frames.last().unwrap_unchecked().base as usize;
-        step::push_handler(th, to as usize, base + a_of(w));
+        if (*(*st).proto).regions().is_none() {
+            let th = &mut *(*st).th;
+            let to = ip.offset(1 + d_of(w)).offset_from((*(*st).proto).code.as_ptr());
+            let base = th.frames.last().unwrap_unchecked().base as usize;
+            step::push_handler(th, to as usize, base + a_of(w));
+        }
         next(ip.add(1), regs, consts, st)
     }
     pop_handler(ip, regs, consts, st, _w) {
-        step::pop_handler(&mut *(*st).th);
+        if (*(*st).proto).regions().is_none() {
+            step::pop_handler(&mut *(*st).th);
+        }
         next(ip.add(1), regs, consts, st)
     }
 }
@@ -828,6 +848,7 @@ impl<L: Lang> Table<L> {
         t[Op::GetGlobal as usize] = get_global::<L>;
         t[Op::IterNext as usize] = iter_next::<L>;
         t[Op::Call as usize] = call::<L>;
+        t[Op::TailCall as usize] = tail_call::<L>;
         t[Op::Return as usize] = ret::<L>;
         t[Op::PushHandler as usize] = push_handler::<L>;
         t[Op::PopHandler as usize] = pop_handler::<L>;

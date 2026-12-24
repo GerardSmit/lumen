@@ -111,7 +111,7 @@ impl Body<Interp, Value> for IrBody {
         match signal {
             Resume::Return(v) if insn.op() == Some(B::Yield) => {
                 self.th.deliver_resume(&[]);
-                let marker = returning(&mut self.th, &self.closure.proto, v);
+                let marker = returning(v);
                 Delivery::Run { pending_throw: Some(marker) }
             }
             other => <JsThread as Body<JsLang, Value>>::deliver(&mut self.th, other),
@@ -145,23 +145,19 @@ impl Body<Interp, Value> for IrBody {
     }
 }
 
-/// Finish the parked or running body with `value`, as `return(value)` of a generator does: only the
-/// handlers that also run when a suspended function is closed stay, and the value that this
-/// returns is thrown through them. The body completes with `value` when it arrives at the top.
-pub(crate) fn returning(th: &mut JsThread, proto: &Proto<JsLang>, value: Value) -> Value {
-    if let (Some(ir), Some((_, base))) = (proto.data.ir.as_ref(), th.frame_func_base()) {
-        let own = th.top_handlers();
-        let all = th.handler_stack();
-        let kept: Vec<(usize, usize)> = all[all.len() - own..]
-            .iter()
-            .filter(|h| ir.cleanup.contains(&(h.catch_pc as u32)))
-            .map(|h| (h.catch_pc, h.stack_depth - base))
-            .collect();
-        th.reset_top_handlers(0, &kept);
-    }
+/// What to throw into the parked or running body to finish it with `value`, as `return(value)` of a
+/// generator does: only the handlers that also run when a suspended function is closed take it
+/// ([`passed_by`]). The body completes with `value` when it arrives at the top.
+pub(crate) fn returning(value: Value) -> Value {
     let marker = Object::new_bare(None);
     marker.borrow_mut().call = Callable::Cell(PackedValue::pack(value));
     Value::Obj(marker)
+}
+
+/// Whether `exc` is what [`returning`] made and the handler of `p` at `catch` is none for it.
+pub(crate) fn passed_by(p: &Proto<JsLang>, catch: usize, exc: &Value) -> bool {
+    let cleans = || p.data.ir.as_ref().is_none_or(|ir| ir.cleanup.contains(&(catch as u32)));
+    returned(exc).is_some() && !cleans()
 }
 
 /// The value that [`returning`] carries, when `v` is its marker.

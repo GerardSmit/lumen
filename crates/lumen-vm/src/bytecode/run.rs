@@ -239,6 +239,17 @@ pub(super) unsafe fn enter_tail<L: Lang>(
     }
 }
 
+/// Frames below which a tail call keeps its own, where that is as good ([`tail_wants`]).
+pub(super) const TAIL_DEPTH: usize = 500;
+
+/// How many values the `Return` at `at` gives, right after a tail call, if it says. Such a call can as
+/// well be a call before that return: code for it can have the callee in place, and a stack trace has
+/// both. It is one while the stack is shallow, so that any number of tail calls still fits in it.
+#[inline(always)]
+pub(super) fn tail_wants(code: &[u32], at: usize) -> Option<usize> {
+    code.get(at).filter(|&&w| op_of(w) == Op::Return as u8 && b_of(w) != 0).map(|&w| b_of(w) - 1)
+}
+
 /// Whether a `TailCall` runs as a call instead, wanting every result for the `Return` after it: the
 /// language keeps the frame ([`Lang::tail_call_ok`]), or a frame at the bottom of the stack has no
 /// slot below it for the receiver.
@@ -553,7 +564,11 @@ pub(super) unsafe fn builtin<L: Lang>(
     if L::KIND_FEEDBACK && want == 1 && jit_feedback(lang) {
         p.jit.note_kind::<L>(last, &v);
     }
-    step::put::<L>(w, if want == 1 { v } else { Default::default() });
+    if want == 1 {
+        step::put_returned::<L>(w, v);
+    } else {
+        step::put::<L>(w, Default::default());
+    }
     for i in 1..=nargs {
         step::put::<L>(w.add(i), Default::default());
     }
@@ -668,6 +683,8 @@ struct Unwinder<'a, L: Lang> {
     lang: &'a mut L,
     th: &'a mut Thread<L>,
     stop: usize,
+    /// The instruction of the innermost frame that throws.
+    pc: usize,
     exc: Option<L::Value>,
 }
 
@@ -675,14 +692,24 @@ impl<L: Lang> FrameOps<()> for Unwinder<'_, L> {
     fn pop_handler(&mut self) -> Option<Handler> {
         self.th.settle();
         let f = self.th.frames.last()?;
-        if self.th.handlers.len() > f.handlers as usize {
-            self.th.handlers.pop()
-        } else if L::FRAME_CATCH {
-            let (catch_pc, reg) = L::frame_catch(f.proto())?;
-            Some(Handler { catch_pc, stack_depth: f.base as usize + reg as usize })
+        let (p, base) = (f.proto(), f.base as usize);
+        let takes = |catch: usize| self.exc.as_ref().is_none_or(|exc| L::takes(p, catch, exc));
+        if let Some(regions) = p.regions() {
+            if let Some(r) = regions.at(self.pc).find(|r| takes(r.catch as usize)) {
+                return Some(Handler { catch_pc: r.catch as usize, stack_depth: base + r.reg as usize });
+            }
         } else {
-            None
+            while self.th.handlers.len() > f.handlers as usize {
+                if let Some(h) = self.th.handlers.pop().filter(|h| takes(h.catch_pc)) {
+                    return Some(h);
+                }
+            }
         }
+        if L::FRAME_CATCH {
+            let (catch_pc, reg) = L::frame_catch(p)?;
+            return Some(Handler { catch_pc, stack_depth: base + reg as usize });
+        }
+        None
     }
 
     fn deliver(&mut self, h: Handler, _: ()) {
@@ -704,8 +731,9 @@ impl<L: Lang> FrameOps<()> for Unwinder<'_, L> {
         }
         self.th.pop_frame(self.lang);
         let f = *self.th.frames.last().expect("caller frame");
+        self.pc = (f.pc as usize).saturating_sub(1);
         if let Some(exc) = self.exc.as_mut() {
-            passes(self.lang, exc, &f, (f.pc as usize).saturating_sub(1), false);
+            passes(self.lang, exc, &f, self.pc, false);
         }
         true
     }
@@ -725,6 +753,9 @@ fn throw<L: Lang>(
     pc: usize,
     raised: bool,
 ) -> Result<(), L::Value> {
+    // Where [`Thread::frames`] says the frame is.
+    let at = pc as u32 + u32::from(th.nest == 0);
+    th.frames.last_mut().expect("frame").pc = at;
     if raised {
         super::debug::on_throw(lang, th, &exc, pc);
     }
@@ -743,6 +774,7 @@ fn throw<L: Lang>(
         lang: &mut *lang,
         th: &mut *th,
         stop,
+        pc,
         exc: Some(exc),
     };
     match unwind(&mut u, ()) {
@@ -1504,11 +1536,11 @@ fn dispatch_loop<L: Lang>(
                         };
                         call!(func, nargs, c_of(w) as i32 - 1);
                     }
-                    Op::TailCall if keeps_frame(lang, th) => {
+                    Op::TailCall if keeps_frame(lang, th) || (th.frames.len() < TAIL_DEPTH && tail_wants(&(*proto!()).code, pc!()).is_some()) => {
                         let b = b_of(w);
                         let func = base!() + a_of(w);
                         let nargs = if b != 0 { b - 1 } else { th.top.saturating_sub(func + 1) };
-                        call!(func, nargs, -1);
+                        call!(func, nargs, tail_wants(&(*proto!()).code, pc!()).map_or(-1, |n| n as i32));
                     }
                     Op::TailCall => {
                         let (a, b) = (a_of(w), b_of(w));
@@ -1661,10 +1693,16 @@ fn dispatch_loop<L: Lang>(
                         }
                     }
                     Op::PushHandler => {
-                        let target = (pc!() as isize + d_of(w)) as usize;
-                        step::push_handler(th, target, base!() + a_of(w));
+                        if (*proto!()).regions().is_none() {
+                            let target = (pc!() as isize + d_of(w)) as usize;
+                            step::push_handler(th, target, base!() + a_of(w));
+                        }
                     }
-                    Op::PopHandler => step::pop_handler(th),
+                    Op::PopHandler => {
+                        if (*proto!()).regions().is_none() {
+                            step::pop_handler(th);
+                        }
+                    }
                     Op::Yield => {
                         if !(th.yieldable && th.nest == 1) {
                             tri!(Err(lang.vm_error(VmError::YieldOutside)));

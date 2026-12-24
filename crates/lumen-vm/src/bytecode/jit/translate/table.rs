@@ -24,6 +24,12 @@ use crate::table::packed_vec::{PACKED_FLAT, PACKED_LEN, PACKED_PLAIN, PACKED_PTR
 use crate::value::{PackLayoutInfo, VmValue};
 
 impl PackLayoutInfo {
+    /// Whether the word of every value that is no number is a NaN as an F64.
+    pub(super) fn others_are_nan(&self) -> bool {
+        let nan = |(t, &w): (usize, &u64)| t as u8 == self.num_tag || f64::from_bits(w).is_nan();
+        self.word_size == 8 && f64::from_bits(self.hole).is_nan() && self.by_tag.iter().enumerate().all(nan)
+    }
+
     /// Classify a NaN-boxed word using this layout's first reserved tag.
     pub fn emit_is_number(&self, fb: &mut lumen_codegen::FunctionBuilder<'_>, word: V) -> V {
         let shift = fb.iconst(Type::I64, self.tag_shift as i64);
@@ -1027,7 +1033,9 @@ impl<L: Lang> Tr<'_, '_, L> {
             return self.finish_word(pc, insn, a, w, fs.words, slow, join);
         }
         let obj = self.slot_addr(b);
-        let Some(w) = (fs.get)(&mut self.fb, cells, obj, slow) else {
+        let known = !(fs.full)(cells) && !(fs.calls)(cells) && !self.p.jit.often_slow(pc + insn.len as usize - 1);
+        let inherited = if known { self.inherited(self.p, pc, obj, false, slow) } else { None };
+        let Some(w) = inherited.or_else(|| (fs.get)(&mut self.fb, cells, obj, slow)) else {
             self.fb.jump(slow, &[]);
             self.fb.switch_to_block(slow);
             return self.generic(pc, insn);
@@ -1286,13 +1294,25 @@ impl<L: Lang> Tr<'_, '_, L> {
         let slow = self.fb.create_block();
         let join = self.fb.create_block();
         let idx = self.num_or(c, slow);
-        let n = self.num_or(a, slow);
+        let any = es.plain.filter(|_| !self.aot && self.kind(a) == Kind::Boxed && !matches!(path, ElemPath::View(_)));
+        let other = if any.is_some() { self.fb.create_block() } else { slow };
+        // (Both ways need it.)
         let obj = self.slot_addr(b);
+        let n = self.num_or(a, other);
         match (path, es.set_num_view) {
             (ElemPath::View(kind), Some(view)) => view(&mut self.fb, obj, idx, n, kind, slow),
             _ => set(&mut self.fb, obj, idx, n, slow),
         }
         self.fb.jump(join, &[]);
+        if let Some(plain) = any {
+            self.fb.switch_to_block(other);
+            let w = self.word_borrowed(es.words, a, slow);
+            let to = (plain.at)(&mut self.fb, obj, idx, slow);
+            let old = (plain.old)(&mut self.fb, to);
+            self.retain_borrowed(es.words, a);
+            (plain.put)(&mut self.fb, to, w);
+            self.release_word(old, es.words, join);
+        }
 
         self.fb.switch_to_block(slow);
         if !self.aot && self.p.jit.elem_grew(pc + insn.len as usize - 1) {

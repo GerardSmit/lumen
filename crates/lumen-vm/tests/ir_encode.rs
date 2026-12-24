@@ -6,24 +6,13 @@ mod support;
 use std::rc::Rc;
 
 use lumen_vm::bytecode::Proto;
-use lumen_vm::ir::encode::{self, Out, Placed, Target};
+use lumen_vm::ir::encode::{self, Out, Placed, Values, Writes};
 use lumen_vm::ir::{Args, Arith, Builder, Capture, Compare, Const, Function, Intrinsic, Module, Op, Results, Type};
 use support::toy::*;
 
 struct ToyTarget;
 
-impl Target<Toy> for ToyTarget {
-    fn constant(&self, value: &Const) -> Result<Value, String> {
-        Ok(match value {
-            Const::Nil => Value::Nil,
-            Const::Bool(b) => Value::Bool(*b),
-            Const::Int(i) => Value::Num(*i as f64),
-            Const::Num(n) => Value::Num(*n),
-            Const::Text(t) => Value::str(&String::from_utf8_lossy(t)),
-            other => return Err(format!("the toy language has no constant {other:?}")),
-        })
-    }
-
+impl Writes<Toy> for ToyTarget {
     fn small(&self, value: &Const) -> Option<i16> {
         match value {
             Const::Int(i) => i16::try_from(*i).ok(),
@@ -31,8 +20,6 @@ impl Target<Toy> for ToyTarget {
             _ => None,
         }
     }
-
-    fn data(&self, _: &Module, _: usize, _: &Placed) {}
 
     fn operation(&self, _: &Function, op: &Op, out: &mut Out<'_, Toy>) -> Result<bool, String> {
         match op {
@@ -50,6 +37,21 @@ impl Target<Toy> for ToyTarget {
             _ => Ok(false),
         }
     }
+}
+
+impl Values<Toy> for ToyTarget {
+    fn constant(&self, value: &Const) -> Result<Value, String> {
+        Ok(match value {
+            Const::Nil => Value::Nil,
+            Const::Bool(b) => Value::Bool(*b),
+            Const::Int(i) => Value::Num(*i as f64),
+            Const::Num(n) => Value::Num(*n),
+            Const::Text(t) => Value::str(&String::from_utf8_lossy(t)),
+            other => return Err(format!("the toy language has no constant {other:?}")),
+        })
+    }
+
+    fn data(&self, _: &Module, _: usize, _: &Placed) {}
 }
 
 fn encode(functions: Vec<Function>) -> Result<Vec<Rc<Proto<Toy>>>, String> {

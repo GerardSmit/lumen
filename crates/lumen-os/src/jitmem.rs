@@ -68,6 +68,34 @@ pub fn set_thread_exec_limit(bytes: Option<usize>) {
     });
 }
 
+/// The budget of a thread ([`set_thread_exec_limit`]), for code that another thread allocates for it.
+#[derive(Clone)]
+pub struct ExecBudget(Option<Arc<Budget>>);
+
+impl ExecBudget {
+    pub fn current() -> Self {
+        Self(THREAD_BUDGET.with(|b| b.borrow().clone()))
+    }
+
+    /// What `f` allocates counts against it.
+    pub fn charge<R>(&self, f: impl FnOnce() -> R) -> R {
+        let own = THREAD_BUDGET.with(|b| b.replace(self.0.clone()));
+        let r = f();
+        THREAD_BUDGET.with(|b| b.replace(own));
+        r
+    }
+}
+
+/// Code that another thread made executable can run on this one from now on.
+#[inline]
+pub fn accept_code() {
+    // SAFETY: only makes the processor fetch its next instructions anew.
+    #[cfg(target_arch = "aarch64")]
+    unsafe {
+        std::arch::asm!("isb", options(nomem, nostack, preserves_flags))
+    };
+}
+
 struct Budget {
     limit: usize,
     used: AtomicUsize,
@@ -92,7 +120,141 @@ fn exhausted(len: usize, shared: bool) -> String {
 pub struct ExecMemory {
     ptr: *mut u8,
     len: usize,
+    /// The pages it lies in.
+    pages: *mut u8,
+    mapped: usize,
     budget: Option<Arc<Budget>>,
+}
+
+/// Where in its first page the next code starts, and the bytes of the pages for `len` bytes of it.
+/// The caches place code by its address within a page or a few: were it all to start alike, what runs
+/// most would compete for the same few places.
+fn placed(len: usize) -> (usize, usize) {
+    const LINE: usize = 64;
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    // A bare-metal arena has no room to give away.
+    if cfg!(not(any(windows, unix))) {
+        return (0, len);
+    }
+    let page = page_size();
+    // Coprime to the lines of a page: every one gets its turn.
+    let start = NEXT.fetch_add(11, Ordering::Relaxed) % (page / LINE) * LINE;
+    (start, (start + len).next_multiple_of(page))
+}
+
+fn page_size() -> usize {
+    static SIZE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *SIZE.get_or_init(|| (host_page_size() as usize).max(4096))
+}
+
+/// Pages for code. Those of one mapping each may start only every 64 KiB, so they are parts of larger
+/// reservations.
+#[cfg(windows)]
+mod pool {
+    use super::sys;
+    use std::collections::BTreeMap;
+    use std::sync::{Mutex, MutexGuard};
+
+    const RESERVED: usize = 16 << 20;
+    /// The first reservation, which most programs do with. It is address space, not memory.
+    const FIRST: usize = if cfg!(target_pointer_width = "64") { 256 << 20 } else { RESERVED };
+
+    struct Region {
+        base: usize,
+        len: usize,
+        /// The bytes free from an offset on.
+        free: BTreeMap<usize, usize>,
+    }
+
+    static REGIONS: Mutex<Vec<Region>> = Mutex::new(Vec::new());
+
+    fn regions() -> MutexGuard<'static, Vec<Region>> {
+        REGIONS.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    impl Region {
+        fn take(&mut self, len: usize) -> Option<usize> {
+            let (at, room) = self.free.iter().find(|(_, &room)| room >= len).map(|(&at, &room)| (at, room))?;
+            self.free.remove(&at);
+            if room > len {
+                self.free.insert(at + len, room - len);
+            }
+            Some(at)
+        }
+
+        fn give(&mut self, mut at: usize, mut len: usize) {
+            if let Some(after) = self.free.remove(&(at + len)) {
+                len += after;
+            }
+            if let Some((&before, &room)) = self.free.range(..at).next_back().filter(|(&before, &room)| before + room == at) {
+                (at, len) = (before, room + len);
+            }
+            self.free.insert(at, len);
+        }
+    }
+
+    fn reserve(all: &mut Vec<Region>, len: usize) -> Option<(usize, usize)> {
+        // SAFETY: no memory is touched.
+        let base = unsafe { sys::reserve(len) } as usize;
+        (base != 0).then(|| {
+            all.push(Region { base, len, free: BTreeMap::from([(0, len)]) });
+            (base, base + len)
+        })
+    }
+
+    pub fn range() -> Option<(usize, usize)> {
+        let mut all = regions();
+        match all.first() {
+            Some(r) => Some((r.base, r.base + r.len)),
+            None => reserve(&mut all, FIRST),
+        }
+    }
+
+    pub unsafe fn alloc(len: usize) -> *mut u8 {
+        let mut all = regions();
+        let had = all.iter_mut().enumerate().find_map(|(k, r)| r.take(len).map(|at| (k, at)));
+        let (k, at) = match had {
+            Some(found) => found,
+            None => {
+                let first = if all.is_empty() { reserve(&mut all, FIRST.max(len)) } else { None };
+                if first.or_else(|| reserve(&mut all, len.next_multiple_of(RESERVED))).is_none() {
+                    return std::ptr::null_mut();
+                }
+                let k = all.len() - 1;
+                let Some(at) = all[k].take(len) else { return std::ptr::null_mut() };
+                (k, at)
+            }
+        };
+        let ptr = (all[k].base + at) as *mut u8;
+        if !sys::commit(ptr, len) {
+            all[k].give(at, len);
+            return std::ptr::null_mut();
+        }
+        ptr
+    }
+
+    pub unsafe fn free(ptr: *mut u8, len: usize) {
+        let mut all = regions();
+        let at = ptr as usize;
+        let Some(region) = all.iter_mut().find(|r| (r.base..r.base + r.len).contains(&at)) else { return };
+        sys::decommit(ptr, len);
+        region.give(at - region.base, len);
+    }
+}
+
+#[cfg(not(windows))]
+mod pool {
+    pub use super::sys::{alloc, free_exec as free};
+
+    pub fn range() -> Option<(usize, usize)> {
+        None
+    }
+}
+
+/// Between which addresses new code goes while there is room, when that is known: code for there can
+/// refer to what is near by its distance.
+pub fn code_range() -> Option<(u64, u64)> {
+    pool::range().map(|(from, to)| (from as u64, to as u64))
 }
 
 impl ExecMemory {
@@ -117,21 +279,24 @@ impl ExecMemory {
                 b.used.fetch_sub(len, Ordering::Relaxed);
             }
         };
-        let ptr = unsafe { sys::alloc(len) };
-        if ptr.is_null() {
+        let (start, mapped) = placed(len);
+        let pages = unsafe { pool::alloc(mapped) };
+        if pages.is_null() {
             release(&budget);
             return Err(exhausted(len, true));
         }
+        // SAFETY: `len` bytes from `start` on are in the pages.
+        let ptr = unsafe { pages.add(start) };
         fill(
             unsafe { std::slice::from_raw_parts_mut(ptr, len) },
             ptr as u64,
         );
-        if !unsafe { sys::make_exec(ptr, len) } {
-            unsafe { sys::free_exec(ptr, len) };
+        if !unsafe { sys::make_exec(pages, mapped) } {
+            unsafe { pool::free(pages, mapped) };
             release(&budget);
             return Err("jit: cannot make memory executable".into());
         }
-        Ok(ExecMemory { ptr, len, budget })
+        Ok(ExecMemory { ptr, len, pages, mapped, budget })
     }
 
     pub fn as_ptr(&self) -> *const u8 {
@@ -226,7 +391,7 @@ impl Drop for DataMemory {
 
 impl Drop for ExecMemory {
     fn drop(&mut self) {
-        unsafe { sys::free_exec(self.ptr, self.len) }
+        unsafe { pool::free(self.pages, self.mapped) }
         if let Some(b) = &self.budget {
             b.used.fetch_sub(self.len, Ordering::Relaxed);
         }
@@ -422,7 +587,11 @@ mod sys {
         fn GetCurrentProcess() -> *mut u8;
     }
     const MEM_COMMIT_RESERVE: u32 = 0x1000 | 0x2000;
+    const MEM_COMMIT: u32 = 0x1000;
+    const MEM_RESERVE: u32 = 0x2000;
+    const MEM_DECOMMIT: u32 = 0x4000;
     const MEM_RELEASE: u32 = 0x8000;
+    const PAGE_NOACCESS: u32 = 0x01;
     const PAGE_READWRITE: u32 = 0x04;
     const PAGE_EXECUTE_READ: u32 = 0x20;
 
@@ -437,6 +606,20 @@ mod sys {
 
     pub unsafe fn alloc_data(len: usize) -> *mut u8 {
         alloc(len)
+    }
+
+    /// Address space without memory.
+    pub unsafe fn reserve(len: usize) -> *mut u8 {
+        VirtualAlloc(std::ptr::null_mut(), len, MEM_RESERVE, PAGE_NOACCESS)
+    }
+
+    /// Give the pages at `mem` memory that can be written.
+    pub unsafe fn commit(mem: *mut u8, len: usize) -> bool {
+        !VirtualAlloc(mem, len, MEM_COMMIT, PAGE_READWRITE).is_null()
+    }
+
+    pub unsafe fn decommit(mem: *mut u8, len: usize) {
+        VirtualFree(mem, len, MEM_DECOMMIT);
     }
 
     pub unsafe fn make_exec(mem: *mut u8, len: usize) -> bool {

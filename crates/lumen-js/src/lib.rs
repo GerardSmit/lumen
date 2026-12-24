@@ -664,7 +664,7 @@ impl Engine {
     /// `"use strict"` directive in the source also enables it.
     pub fn eval(&mut self, src: &str, strict: bool) -> Result<Completion, ParseError> {
         crate::native_ops::require_compiler(crate::native_ops::DYNAMIC_CODE)?;
-        let body = parser::parse_script(src, strict)?;
+        let body = parser::keeping_bodies(self.interp.compiles_whole(), || parser::parse_script(src, strict))?;
         // A top-level `"use strict"` directive prologue turns on strict mode for the whole script.
         let directive_strict = matches!(
             body.first(),
@@ -1237,7 +1237,7 @@ impl Engine {
         src: &str,
     ) -> Result<Result<embed::Value, embed::Value>, ParseError> {
         crate::native_ops::require_compiler(crate::native_ops::DYNAMIC_CODE)?;
-        let body = parser::parse_script(src, false)?;
+        let body = parser::keeping_bodies(self.interp.compiles_whole(), || parser::parse_script(src, false))?;
         let directive_strict = matches!(
             body.first(),
             Some(ast::Stmt::Expr(ast::Expr::Str(s))) if &**s == "use strict"

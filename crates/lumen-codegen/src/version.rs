@@ -10,7 +10,9 @@
 //! offset stays protected). A cold block that may write memory a load of the hot ones needs
 //! protected, or passes a value of its own back to the hot ones, is *cut*: the fast copy branches to
 //! the original block instead (a slow path calling into the runtime may write anything), finishing
-//! the iteration in the original loop. The other cold blocks are copied as they are. A load with an invariant address of protected memory is
+//! the iteration in the original loop. The other cold blocks are copied as they are. So are blocks that
+//! few iterations run by the profile, unless there are many: then all of them are cut, and the fast
+//! copy is what most iterations run. A load with an invariant address of protected memory is
 //! then invariant in the fast copy, and so is everything pure computed from invariant values.
 //!
 //! The header's parameters are assumed invariant (each entering the fast copy holds the value
@@ -73,7 +75,7 @@
 //! ValueList of the original loop reaching code both copies now reach (the exits, and the blocks
 //! the cut edges enter) get block parameters merging the two definitions.
 
-use crate::cfg::{rare_in_loop, Cfg, Loop};
+use crate::cfg::{rare_in_loop, seldom_in_loop, Cfg, Loop};
 use crate::ir::*;
 use crate::licm::may_not_continue;
 use crate::opt::memory::{base_offset, cell_address, disjoint};
@@ -97,6 +99,13 @@ const MAX_WAYS: usize = 8;
 
 /// Instructions a loop may have for each one that the fast copy does without.
 const SIZE_PER_GAIN: usize = 20;
+
+/// Instructions that few iterations run by the profile which the fast copy has as well, at most.
+const MAX_SELDOM: usize = 60;
+
+/// What it costs to leave the fast copy and come back to it, in iterations of it: those that the
+/// original runs, and what the dispatcher tests.
+const PER_LEAVE: f32 = 4.0;
 
 /// Blocks between a branch and where its ways meet again that are looked at, at most.
 const MAX_BETWEEN: usize = 32;
@@ -152,6 +161,8 @@ struct Plan {
     gate: Vec<Option<Block>>,
     /// Where the dispatcher goes when it does not let the fast copy run; none for the original loop.
     way_out: Option<WayOut>,
+    /// About how many instructions an iteration of the fast copy does without.
+    gain: usize,
 }
 
 impl Plan {
@@ -571,16 +582,35 @@ pub(crate) fn version_loops_cached(func: &mut Function, cfg_slot: &mut Option<Cf
                 looked.push(h);
             }
             let cold = rare_in_loop(func, &cfg, lp);
-            let size: usize = lp
-                .blocks
-                .iter()
-                .filter(|b| !cold[b.index()])
-                .map(|b| func.blocks[b.index()].insts.len())
-                .sum();
-            if size > MAX_LOOP_INSTS || grown + size > limit {
+            let insts = |of: &dyn Fn(usize) -> bool| -> usize {
+                lp.blocks.iter().filter(|b| of(b.index())).map(|b| func.blocks[b.index()].insts.len()).sum()
+            };
+            let mut size = insts(&|b| !cold[b]);
+            let mut plan_for = |size: usize, cold: &[bool], cut: &[bool]| {
+                let fits = size <= MAX_LOOP_INSTS && grown + size <= limit;
+                fits.then(|| plan(func, &cfg, lp, cold, cut, places.get_or_init(|| Places::of(func)))).flatten()
+            };
+            let mut found = None;
+            if let Some((mut few, leave)) = seldom_in_loop(func, &cfg, lp, &cold) {
+                few.iter_mut().zip(&cold).for_each(|(few, cold)| *few &= !cold);
+                let away = insts(&|b| few[b]);
+                let without: Vec<bool> = few.iter().zip(&cold).map(|(a, b)| a | b).collect();
+                if away <= MAX_SELDOM {
+                    few.fill(false);
+                }
+                found = plan_for(size - away, &without, &few)
+                    .filter(|p| !nest || !p.leaves_inner(func, lp, loops))
+                    .map(|p| (p.gain as f32 * (1.0 - leave * PER_LEAVE), size - away, p));
+            }
+            if found.is_none() && (size > MAX_LOOP_INSTS || grown + size > limit) {
                 continue;
             }
-            let plan = plan(func, &cfg, lp, &cold, places.get_or_init(|| Places::of(func)));
+            let mut plan = plan_for(size, &cold, &[]);
+            if let Some((gain, small, seldom)) = found {
+                if plan.as_ref().is_none_or(|p| gain > p.gain as f32) {
+                    (size, plan) = (small, Some(seldom));
+                }
+            }
             if nest && plan.as_ref().is_none_or(|p| p.leaves_inner(func, lp, loops)) {
                 continue;
             }
@@ -647,27 +677,40 @@ pub(crate) fn version_loops_cached(func: &mut Function, cfg_slot: &mut Option<Cf
 #[derive(Default)]
 struct Writes {
     calls: AliasSet,
-    /// Class, address, first byte and the one past the last.
-    stores: Vec<(AliasClass, Value, i64, i64)>,
+    stores: Vec<Stored>,
+}
+
+/// A store: its class and address, the first byte and the one past the last, and the address as a base
+/// and the distance from it.
+#[derive(Clone, Copy)]
+struct Stored {
+    class: AliasClass,
+    addr: Value,
+    lo: i64,
+    hi: i64,
+    from: (Value, i64),
 }
 
 impl Writes {
     fn of(func: &Function, b: Block) -> Writes {
         let mut w = Writes::default();
+        let stored = |class: AliasClass, addr: Value, offset: i32, bytes: u32| {
+            let lo = i64::from(offset);
+            Stored { class, addr, lo, hi: lo + i64::from(bytes), from: base_offset(func, addr) }
+        };
         for &i in &func.blocks[b.index()].insts {
             match *func.inst(i) {
                 InstData::Store { kind, addr, offset, .. } if func.mem_flags(i).class.is_known() => {
-                    let lo = offset as i64;
-                    w.stores.push((func.mem_flags(i).class, func.resolve(addr), lo, lo + kind.bytes() as i64));
+                    w.stores.push(stored(func.mem_flags(i).class, func.resolve(addr), offset, kind.bytes()));
                 }
-                _ => match func.call_writes_at(i) {
+                InstData::Store { .. } | InstData::Call { .. } | InstData::CallIndirect { .. } => match func.call_writes_at(i) {
                     Some((rest, (c, addr, offset, bytes))) if c.is_known() => {
-                        let lo = offset as i64;
-                        w.stores.push((c, addr, lo, lo + bytes as i64));
+                        w.stores.push(stored(c, addr, offset, bytes));
                         w.calls = w.calls.union(rest);
                     }
                     _ => w.calls = w.calls.union(func.writes(i)),
                 },
+                _ => {}
             }
         }
         w
@@ -682,15 +725,18 @@ impl Writes {
     /// compared through `rep`: block parameters that hold one value on the hot path (a pointer
     /// merged with its reload on a cold path) stand for that value.
     fn spare(&self, func: &Function, i: Inst, rep: &FastMap<Value, Value>) -> bool {
-        let c = func.mem_flags(i).class;
         let InstData::Load { kind, addr, offset } = *func.inst(i) else {
             return false;
         };
+        let c = func.mem_flags(i).class;
         if !c.is_known() || self.calls.may_touch(c) {
             return false;
         }
-        let canon = |v: Value| {
-            let (mut b, mut d) = base_offset(func, v);
+        let mut touching = self.stores.iter().filter(|s| s.class.may_alias(c)).peekable();
+        if touching.peek().is_none() {
+            return true;
+        }
+        let follow = |(mut b, mut d): (Value, i64)| {
             for _ in 0..4 {
                 let Some(&r) = rep.get(&b) else { break };
                 let (b2, d2) = base_offset(func, r);
@@ -699,15 +745,12 @@ impl Writes {
             }
             (b, d)
         };
-        let (a, lo) = cell_address(addr, offset as i64, canon(addr), func.cell(c));
-        self.stores.iter().all(|&(sc, sa, slo, shi)| {
-            if !sc.may_alias(c) {
-                return true;
-            }
+        let (a, lo) = cell_address(addr, offset as i64, follow(base_offset(func, addr)), func.cell(c));
+        touching.all(|s| {
             // A store into a cell (a tagged value) clobbers the whole cell.
-            let g = func.cell(sc);
-            let (sb, start) = cell_address(sa, slo, canon(sa), g);
-            sb == a && disjoint(func.value_type(a), start, (shi - slo) as u32, g, lo, kind.bytes())
+            let g = func.cell(s.class);
+            let (sb, start) = cell_address(s.addr, s.lo, follow(s.from), g);
+            sb == a && disjoint(func.value_type(a), start, (s.hi - s.lo) as u32, g, lo, kind.bytes())
         })
     }
 }
@@ -996,23 +1039,37 @@ impl Places {
     }
 }
 
-/// `cold`: the blocks of `lp` that rarely run (`rare_in_loop`).
-fn plan(func: &Function, cfg: &Cfg, lp: &Loop, cold: &[bool], places: &Places) -> Option<Plan> {
+/// `cold`: the blocks of `lp` that rarely run (`rare_in_loop`), of which the fast copy is to have none
+/// of `away`.
+fn plan(func: &Function, cfg: &Cfg, lp: &Loop, cold: &[bool], away: &[bool], places: &Places) -> Option<Plan> {
     let mut in_loop = vec![false; func.blocks.len()];
     for &b in &lp.blocks {
         in_loop[b.index()] = true;
     }
-    let mut way_out = WayOut::of(func, cfg, &in_loop, lp.header, &places.inst_block);
+    let mut defined = vec![false; func.values.len()];
+    for block in lp.blocks.iter().map(|b| &func.blocks[b.index()]) {
+        for v in block.params.iter().chain(block.insts.iter().flat_map(|&i| func.results(i))) {
+            defined[v.index()] = matches!(func.values[v.index()].def, ValueDef::Param(..) | ValueDef::Result(..));
+        }
+    }
+    let inside = Inside { blocks: in_loop, values: defined };
+    let mut way_out = WayOut::of(func, cfg, &inside.blocks, lp.header, &places.inst_block);
     let mut steady: Option<Vec<Inst>> = None;
     while way_out.is_some() {
         let once_more = steady.is_none();
-        match plan_with(func, cfg, lp, cold, places, &mut way_out, steady.as_deref()) {
+        match plan_with(func, cfg, lp, &inside, (cold, away), places, &mut way_out, steady.as_deref()) {
             Ok(plan) => return plan,
             Err(Original(loads)) if once_more => steady = Some(loads),
             Err(_) => break,
         }
     }
-    plan_with(func, cfg, lp, cold, places, &mut None, steady.as_deref()).unwrap_or(None)
+    plan_with(func, cfg, lp, &inside, (cold, away), places, &mut None, steady.as_deref()).unwrap_or(None)
+}
+
+/// What is in a loop, by block and by value.
+struct Inside {
+    blocks: Vec<bool>,
+    values: Vec<bool>,
 }
 
 /// The loop needs its original for the sake of these loads, which do not change without the rare
@@ -1021,17 +1078,15 @@ struct Original(Vec<Inst>);
 
 /// [`plan`], without the original loop when there is a `way_out`, which the plan takes. `steady`:
 /// the loads that no block of the fast copy may write to, when they are known.
+#[allow(clippy::too_many_arguments)]
 fn plan_with(
-    func: &Function, cfg: &Cfg, lp: &Loop, cold: &[bool], places: &Places, way_out: &mut Option<WayOut>, steady: Option<&[Inst]>,
+    func: &Function, cfg: &Cfg, lp: &Loop, inside: &Inside, (cold, away): (&[bool], &[bool]), places: &Places, way_out: &mut Option<WayOut>, steady: Option<&[Inst]>,
 ) -> Result<Option<Plan>, Original> {
     let n = func.blocks.len();
     let h = lp.header;
-    let mut in_loop = vec![false; n];
-    for &b in &lp.blocks {
-        in_loop[b.index()] = true;
-    }
+    let in_loop = &inside.blocks[..];
     let inst_block = &places.inst_block[..];
-    let in_loop_val = |v: Value| def_block(func, inst_block, v).is_some_and(|b| in_loop[b.index()]);
+    let in_loop_val = |v: Value| inside.values[v.index()];
     // Where loops inside start again. (Not by dominance: the original copy of a versioned loop is
     // also entered at the blocks its fast copy leaves for.)
     let returns = |p: Block, b: Block| cfg.rpo_index[p.index()] >= cfg.rpo_index[b.index()];
@@ -1057,7 +1112,7 @@ fn plan_with(
     // original loop, and those that go on with values of their own.
     let mut cut = cold.to_vec();
     let own_value = |v: Value| def_block(func, inst_block, func.resolve(v)).is_some_and(|b| cold[b.index()]);
-    for b in lp.blocks.iter().filter(|b| cold[b.index()]) {
+    for b in lp.blocks.iter().filter(|b| cold[b.index()] && !away.get(b.index()).is_some_and(|&a| a)) {
         let own = Writes::of(func, *b);
         let t = func.terminator(*b).expect("a loop block ends in a branch");
         let back = func.inst(t).successors();
@@ -1067,7 +1122,12 @@ fn plan_with(
             writes.add(own);
         }
     }
-    let protected = |i: Inst, rep: &FastMap<Value, Value>| writes.spare(func, i, rep);
+    // (What nothing touches stays so when more addresses are known to be one.)
+    let mut untouched = vec![false; func.insts.len()];
+    for i in &watched {
+        untouched[i.index()] = true;
+    }
+    let protected = |i: Inst, rep: &FastMap<Value, Value>| untouched[i.index()] || writes.spare(func, i, rep);
     // Whether the way from `a` to `b` is one the fast copy goes on by, when another can be ruled out.
     let good = |a: Block, b: Block| in_loop[b.index()] && !cut[b.index()] && (cold[a.index()] || !cold[b.index()]);
 
@@ -1573,6 +1633,7 @@ fn plan_with(
             rep,
             when,
             pick,
+            gain,
         }));
     }
 }
@@ -1822,6 +1883,7 @@ fn apply(
         .map(|&b| {
             let t = func.create_block();
             func.blocks[t.index()].cold = func.blocks[b.index()].cold;
+            func.blocks[t.index()].share = func.blocks[b.index()].share;
             func.blocks[t.index()].leaves = func.blocks[b.index()].leaves;
             func.blocks[t.index()].few_trips = func.blocks[b.index()].few_trips;
             func.blocks[t.index()].trips = func.blocks[b.index()].trips;
@@ -2239,11 +2301,17 @@ fn apply(
 /// from `n_old` on are the copies'.
 pub(crate) fn repair(func: &mut Function, cfg: &Cfg, region: &[Block], vmap: &FastMap<Value, Value>, n_old: usize) {
     let n = func.blocks.len();
-    let inst_block = inst_blocks(func);
-    let mut in_loop = vec![false; n];
+    // By value, one more than the block of the region that defines it; 0 for others.
+    let mut home = vec![0u32; n_old];
     for &b in region {
-        in_loop[b.index()] = true;
+        let block = &func.blocks[b.index()];
+        for v in block.params.iter().chain(block.insts.iter().flat_map(|&i| func.results(i))) {
+            if let Some(at) = home.get_mut(v.index()) {
+                *at = b.0 + 1;
+            }
+        }
     }
+    let mut inst_block = vec![Block(u32::MAX); func.insts.len()];
     // Uses no longer dominated by their definition: the value and the block, by value.
     let mut broken: Vec<(Value, Block)> = Vec::new();
     for &b in &func.layout {
@@ -2251,14 +2319,12 @@ pub(crate) fn repair(func: &mut Function, cfg: &Cfg, region: &[Block], vmap: &Fa
             continue;
         }
         for &i in &func.blocks[b.index()].insts {
+            inst_block[i.index()] = b;
             func.inst(i).for_each_arg(|a| {
-                if a.index() >= n_old {
-                    return;
-                }
-                let Some(d) = def_block(func, &inst_block, a) else {
+                let Some(d) = home.get(a.index()).and_then(|d| d.checked_sub(1)).map(Block) else {
                     return;
                 };
-                if !in_loop[d.index()] || d == b || cfg.dominates(d, b) {
+                if d == b || cfg.dominates(d, b) {
                     return;
                 }
                 if broken.last() != Some(&(a, b)) {
@@ -2267,38 +2333,37 @@ pub(crate) fn repair(func: &mut Function, cfg: &Cfg, region: &[Block], vmap: &Fa
             });
         }
     }
+    if broken.is_empty() {
+        return;
+    }
     broken.sort_by_key(|u| u.0 .0);
     broken.dedup();
     // What a use block reads instead of a value.
     let mut instead: Vec<(Block, Value, Value)> = Vec::new();
-    // By block: the block where ways last met before it, and how many blocks after that one it is.
-    let mut chain: Vec<(Block, u32)> = (0..n as u32).map(|b| (Block(b), 0)).collect();
-    for &b in &cfg.rpo {
-        if let [p] = cfg.preds[b.index()][..] {
-            let (top, k) = chain[p.index()];
-            chain[b.index()] = (top, k + 1);
-        }
-    }
+    let trees = Trees::new(cfg, n);
     // By block, for the value at hand: the last one that needs it there, and its parameter for it.
     let mut phi = vec![(0u32, Value(0)); n];
     let mut work: Vec<Block> = Vec::new();
     let mut between: Vec<Block> = Vec::new();
     for (turn, uses) in (1u32..).zip(broken.chunk_by(|a, b| a.0 == b.0)) {
         let v = uses[0].0;
-        let d = def_block(func, &inst_block, v).expect("a placed definition");
+        let d = Block(home[v.index()] - 1);
         let twin = vmap.get(&v).map(|&t| func.resolve(t));
-        let twin = twin.and_then(|t| Some((chain[def_block(func, &inst_block, t)?.index()], t)));
+        let twin = twin.and_then(|t| Some((def_block(func, &inst_block, t)?, t)));
         let ty = func.value_type(v);
-        // The last definition in the first `k` blocks from `top` on.
-        let defs = [Some((chain[d.index()], v)), twin];
-        let made = |(top, k): (Block, u32)| {
-            defs.iter().flatten().filter(|((t, at), _)| *t == top && *at < k).max_by_key(|((_, at), _)| *at).map(|&(_, x)| x)
+        // The last definition on the way to the start of a block, or to its end, from where ways
+        // last met before it.
+        let defs = [Some((d, v)), twin];
+        let made = |(b, end): (Block, bool)| {
+            let on_the_way = |&&(d, _): &&(Block, Value)| trees.leads(d, b) && (end || d != b);
+            defs.iter().flatten().filter(on_the_way).max_by_key(|(d, _)| trees.start[d.index()]).map(|&(_, x)| x)
         };
-        let before = |b: Block| chain[b.index()];
-        let after = |b: Block| (chain[b.index()].0, chain[b.index()].1 + 1);
+        let before = |b: Block| (b, false);
+        let after = |b: Block| (b, true);
+        let top = |at: (Block, bool)| trees.top[at.0.index()];
         // A parameter where ways meet between the definitions and the uses.
         between.clear();
-        work.extend(uses.iter().map(|u| before(u.1)).filter(|&at| made(at).is_none()).map(|at| at.0));
+        work.extend(uses.iter().map(|u| before(u.1)).filter(|&at| made(at).is_none()).map(top));
         while let Some(b) = work.pop() {
             let preds = &cfg.preds[b.index()];
             if phi[b.index()].0 == turn || preds.is_empty() {
@@ -2306,11 +2371,12 @@ pub(crate) fn repair(func: &mut Function, cfg: &Cfg, region: &[Block], vmap: &Fa
             }
             phi[b.index()] = (turn, func.append_block_param(b, ty));
             between.push(b);
-            work.extend(preds.iter().map(|&p| after(p)).filter(|&at| made(at).is_none()).map(|at| at.0));
+            work.extend(preds.iter().map(|&p| after(p)).filter(|&at| made(at).is_none()).map(top));
         }
         let mut undef: Option<Value> = None;
-        let mut at = |func: &mut Function, at: (Block, u32)| -> Value {
-            made(at).or_else(|| (phi[at.0.index()].0 == turn).then(|| phi[at.0.index()].1)).unwrap_or_else(|| {
+        let mut at = |func: &mut Function, at: (Block, bool)| -> Value {
+            let met = phi[top(at).index()];
+            made(at).or_else(|| (met.0 == turn).then_some(met.1)).unwrap_or_else(|| {
                 debug_assert!(false, "{v} has no definition reaching {}", at.0);
                 *undef.get_or_insert_with(|| zero_of(func, ty))
             })
@@ -2339,17 +2405,65 @@ pub(crate) fn repair(func: &mut Function, cfg: &Cfg, region: &[Block], vmap: &Fa
         }
     }
     instead.sort_by_key(|u| u.0 .0);
-    let mut now: Vec<Value> = (0..n_old as u32).map(Value).collect();
+    // By value, one more than what the block at hand reads instead; 0 for itself.
+    let mut now = vec![0u32; n_old];
     for all in instead.chunk_by(|a, b| a.0 == b.0) {
         for &(_, v, r) in all {
-            now[v.index()] = r;
+            now[v.index()] = r.0 + 1;
         }
         for &i in &func.blocks[all[0].0.index()].insts {
-            func.insts[i.index()].map_args(|a| now.get(a.index()).copied().unwrap_or(a));
+            func.insts[i.index()].map_args(|a| now.get(a.index()).and_then(|r| r.checked_sub(1)).map_or(a, Value));
         }
         for &(_, v, _) in all {
-            now[v.index()] = v;
+            now[v.index()] = 0;
         }
+    }
+}
+
+/// The blocks as trees: a block that only one other leads to is below that one, and the block where
+/// ways meet is the top of its tree.
+struct Trees {
+    top: Vec<Block>,
+    /// The number of a block, and the first one after those of the blocks below it.
+    start: Vec<u32>,
+    end: Vec<u32>,
+}
+
+impl Trees {
+    fn new(cfg: &Cfg, n: usize) -> Trees {
+        let above = |b: Block| match cfg.preds[b.index()][..] {
+            [p] => Some(p),
+            _ => None,
+        };
+        let mut size = vec![1u32; n];
+        for &b in cfg.rpo.iter().rev() {
+            if let Some(p) = above(b) {
+                size[p.index()] += size[b.index()];
+            }
+        }
+        let (mut start, mut end) = (vec![0; n], vec![0; n]);
+        let mut top: Vec<Block> = (0..n as u32).map(Block).collect();
+        // By block, the number for the next one below it.
+        let mut next = vec![0; n];
+        let mut free = 1;
+        for &b in &cfg.rpo {
+            let from = match above(b) {
+                Some(p) => {
+                    top[b.index()] = top[p.index()];
+                    &mut next[p.index()]
+                }
+                None => &mut free,
+            };
+            let at = *from;
+            *from += size[b.index()];
+            (start[b.index()], end[b.index()], next[b.index()]) = (at, at + size[b.index()], at + 1);
+        }
+        Trees { top, start, end }
+    }
+
+    /// Whether every way from the top of `b`'s tree to `b` goes through `a`.
+    fn leads(&self, a: Block, b: Block) -> bool {
+        (self.start[a.index()]..self.end[a.index()]).contains(&self.start[b.index()])
     }
 }
 

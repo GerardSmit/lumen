@@ -2173,7 +2173,7 @@ impl Numbers<'_, '_> {
             let fine = emit::all(self.b, &tests);
             self.branch(fine, false, self.bail);
         }
-        emit::float_rem_whole(self.b, x, y, self.bail)
+        emit::float_rem(self.b, x, y, self.bail)
     }
 
     /// Start or advance the counted loop in `r`. Whether its body runs.

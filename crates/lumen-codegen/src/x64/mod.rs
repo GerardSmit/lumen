@@ -71,6 +71,9 @@ pub struct Config {
     pub abi: Abi,
     pub features: Features,
     pub traps: Option<TrapConfig>,
+    /// The addresses between which the code will be loaded, if it goes nowhere else: it then refers
+    /// to constant addresses that are close enough by their distance.
+    pub near: Option<(u64, u64)>,
 }
 
 impl Config {
@@ -79,7 +82,14 @@ impl Config {
             abi: regs::host_abi(),
             features: Features::host(),
             traps,
+            near: None,
         }
+    }
+
+    /// Whether every place in the code reaches the address `to` with a displacement of 32 bits.
+    fn reaches(near: Option<(u64, u64)>, to: u64) -> bool {
+        const FAR: u64 = (1 << 31) - (1 << 16);
+        near.is_some_and(|(from, end)| to.saturating_add(FAR) > end && to < from.saturating_add(FAR))
     }
 }
 
@@ -88,6 +98,13 @@ impl Config {
 pub struct Reloc {
     pub offset: usize,
     pub func_id: u32,
+}
+
+/// The distance to an address, of 32 bits, to patch at `offset`: from there to `to`.
+#[derive(Clone, Copy, Debug)]
+pub struct Near {
+    pub offset: usize,
+    pub to: u64,
 }
 
 pub struct Compiled {
@@ -100,6 +117,8 @@ pub struct Compiled {
     pub direct_calls: Vec<Reloc>,
     /// Native AOT symbolic-address loads; `offset` identifies the patch field.
     pub symbol_loads: Vec<Reloc>,
+    /// See [`Config::near`].
+    pub near: Vec<Near>,
 }
 
 impl Compiled {
@@ -107,6 +126,9 @@ impl Compiled {
     pub fn link(&mut self, resolve: impl Fn(u32) -> Option<u64>) -> Result<(), String> {
         if !self.symbol_loads.is_empty() {
             return Err("symbol addresses require native AOT linking".into());
+        }
+        if !self.near.is_empty() {
+            return Err("x64: distances are known once the code is loaded".into());
         }
         for r in &self.relocs {
             let addr =
@@ -161,6 +183,15 @@ pub fn load_aligned(
                 };
                 buf[o + r.offset..o + r.offset + 8].copy_from_slice(&a.to_le_bytes());
             }
+            for n in &c.near {
+                let at = o + n.offset;
+                let Ok(far) = i32::try_from(n.to.wrapping_sub(base + at as u64) as i64) else {
+                    // The memory the code was compiled for is used up.
+                    result = Err(crate::jitmem::EXEC_EXHAUSTED.into());
+                    return;
+                };
+                buf[at..at + 4].copy_from_slice(&far.to_le_bytes());
+            }
         }
         result = Ok(addrs);
     })?;
@@ -202,7 +233,7 @@ pub fn compile_owned_aligned(
     crate::opt::remove_unreachable(&mut f);
     split_critical_edges(&mut f);
     let graph = Cfg::with_loops(&f);
-    let lowered = lower::lower(&f, &graph, &cfg.abi, &cfg.features)?;
+    let lowered = lower::lower(&f, &graph, &cfg.abi, &cfg.features, cfg.near)?;
     // The IR is no longer needed: free it before the allocator's tables are built.
     let ctx_first = f.sig.params.first() == Some(&Type::I64);
     let vectors = f.values.iter().any(|v| v.ty == Type::V128);
@@ -220,18 +251,10 @@ pub fn compile_owned_aligned(
     }
     let frame = emit::Frame::with_vectors(&alloc, lowered.outgoing, needs_ctx, vectors);
     let traps = cfg.traps.as_ref();
-    let (_, mut fits, _, _, _, _) =
-        emit::Emitter::new(&lowered.vcode, &alloc, &cfg.abi, &frame, traps, Vec::new())
+    let (code, relocs, symbol_loads, near, unwind, windows_unwind) =
+        emit::Emitter::new(&lowered.vcode, &alloc, &cfg.abi, &frame, traps)
             .with_alignment(alignment)
-            .emit()?;
-    // Padding can grow when branches shrink. Keep long branches in aligned mode
-    // so both layout passes use identical instruction lengths.
-    if alignment > 1 {
-        fits.fill(false);
-    }
-    let (code, _, relocs, symbol_loads, unwind, windows_unwind) =
-        emit::Emitter::new(&lowered.vcode, &alloc, &cfg.abi, &frame, traps, fits)
-            .with_alignment(alignment)
+            .with_near(cfg.near)
             .emit()?;
     Ok(Compiled {
         unwind,
@@ -240,6 +263,7 @@ pub fn compile_owned_aligned(
         relocs,
         direct_calls: Vec::new(),
         symbol_loads,
+        near,
     })
 }
 
@@ -269,7 +293,7 @@ pub fn trampoline(sig: &Signature, cfg: &Config) -> Result<Vec<u8>, String> {
     let off = tc.entry_sp_offset;
     let (ctx_s, prev_s, slots_s, resume_s) = (-64, -72, -80, -88);
     let xmm_base = -256;
-    let mut a = Asm::new(Vec::new());
+    let mut a = Asm::new(1024);
     let common = a.new_label();
     let resume = a.new_label();
 
@@ -373,7 +397,7 @@ pub fn trampoline(sig: &Signature, cfg: &Config) -> Result<Vec<u8>, String> {
         0,
     );
     a.jmp(common);
-    a.finish()?;
+    a.finish(true)?;
     Ok(a.buf)
 }
 

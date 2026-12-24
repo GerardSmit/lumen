@@ -248,6 +248,7 @@ pub(crate) fn jit_record(
         field: record_field,
         alike: record_alike,
         make: record_make,
+        words: record_words,
         busy: record_busy,
         list: false,
         writes: crate::bytecode::shared::emit::layout::RECORD_WRITES,
@@ -264,6 +265,7 @@ pub(crate) const PAIR: lumen_vm::bytecode::jit::RecordMake = lumen_vm::bytecode:
     field: |_, _, _, _| None,
     alike: |_, insn, _, other| listed(insn) == listed(other),
     make: list_make,
+    words: list_words,
     busy: record_busy,
     list: true,
     writes: crate::bytecode::shared::emit::layout::RECORD_WRITES,
@@ -288,6 +290,29 @@ unsafe fn list_make(lang: *mut u8, _: *const u8, insn: &lumen_vm::bytecode::Insn
 
 fn list_of(i: &mut Interp, items: &[Value]) -> Value {
     if items.iter().any(|v| matches!(v, Value::Empty)) { array(i, items.to_vec()) } else { i.make_array_iter(items.iter().cloned()) }
+}
+
+/// `RecordMake::words` of an array.
+///
+/// # Safety
+/// As [`list_make`], for the words of the values.
+#[cfg(feature = "jit")]
+unsafe fn list_words(lang: *mut u8, _: *const u8, insn: &lumen_vm::bytecode::Insn, words: *const u64, moved: u32) -> u64 {
+    let i = &mut (*(lang as *mut JsLang)).0;
+    let given = crate::value::Given::new(std::slice::from_raw_parts(words, listed(insn)), moved);
+    if !given.has_hole() {
+        return handle(i.make_array_words(given));
+    }
+    match array(i, given.take().map(crate::value::PackedValue::into_value).collect()) {
+        Value::Obj(o) => handle(o),
+        _ => unreachable!("an array is an object"),
+    }
+}
+
+/// The payload of the value of `o`, its reference with it.
+#[cfg(feature = "jit")]
+fn handle(o: crate::value::Gc) -> u64 {
+    crate::value::Gc::word(&std::mem::ManuallyDrop::new(o)) as u64
 }
 
 /// `RecordMake::field`: the literal's own property of that name.
@@ -333,6 +358,22 @@ unsafe fn record_make(lang: *mut u8, p: *const u8, insn: &lumen_vm::bytecode::In
     if let Some(t) = p.data.ir.as_ref().and_then(|f| f.templates.get(insn.aux as usize)) {
         *to.cast::<Value>() = i.make_plain_object_templated(&t.props, &t.keys, values.iter().cloned());
     }
+}
+
+/// `RecordMake::words`.
+///
+/// # Safety
+/// As [`record_make`], for the words of the values.
+#[cfg(feature = "jit")]
+unsafe fn record_words(lang: *mut u8, p: *const u8, insn: &lumen_vm::bytecode::Insn, words: *const u64, moved: u32) -> u64 {
+    let i = &mut (*(lang as *mut JsLang)).0;
+    let p = &*p.cast::<lumen_vm::bytecode::Proto<JsLang>>();
+    let given = crate::value::Given::new(std::slice::from_raw_parts(words, insn.c()), moved);
+    let Some(t) = p.data.ir.as_ref().and_then(|f| f.templates.get(insn.aux as usize)) else {
+        given.take().for_each(drop);
+        return 0;
+    };
+    handle(i.make_plain_object_words(&t.props, &t.keys, given))
 }
 
 /// The registers an op of this module reads, for the ops native code runs through a leaf.
@@ -1375,7 +1416,7 @@ pub(crate) fn run(l: &mut JsLang, th: &mut Thread<JsLang>, cx: &ExtCtx<'_, JsLan
                     let value = stack.pop().unwrap_or_default();
                     set_state(&rec, Value::Bool(true));
                     if returning {
-                        return Err(super::suspend::returning(th, cx.proto, value));
+                        return Err(super::suspend::returning(value));
                     }
                     th.set_slot(base + a, value);
                 }

@@ -67,7 +67,7 @@ impl<L: Lang> Out<'_, L> {
         match c {
             Const::Nil => { self.b.abc(B::LoadNil, a, 0, 0); }
             Const::Bool(v) => { self.b.abc(B::LoadBool, a, u8::from(*v), 0); }
-            _ => match self.target.small(c) {
+            _ => match self.writes.small(c) {
                 Some(n) => { self.b.load_int(a, i64::from(n)).ok_or("a small integer that does not fit")?; }
                 None => {
                     let k = self.constant(c)?;
@@ -160,7 +160,7 @@ impl<L: Lang> Out<'_, L> {
                 if !negate { self.b.abc(B::Not, d, d, 0); }
             }
             Op::Compare { dst, op, lhs, rhs } => {
-                let Some((code, _)) = compare(*op).filter(|_| self.target.compares(*op)) else { return Ok(false) };
+                let Some((code, _)) = compare(*op).filter(|_| self.writes.compares(*op)) else { return Ok(false) };
                 self.b.abc(code, byte(*dst)?, byte(*lhs)?, byte(*rhs)?);
             }
             Op::Length { dst, src } => { self.b.abc(B::Len, byte(*dst)?, byte(*src)?, 0); }
@@ -284,30 +284,25 @@ impl<L: Lang> Out<'_, L> {
     }
 
     fn write_closure(&mut self, dst: u8, function: usize, captures: &[Capture]) -> Result<(), String> {
-        let proto = (self.protos)(function).ok_or("a closure of a function that has no bytecode")?;
-        let child = match self.children.get(&function) {
-            Some(&c) => c,
-            None => {
-                let c = self.b.child(proto.clone());
-                self.children.insert(function, c);
-                c
-            }
-        };
-        let mut caps = Vec::with_capacity(usize::from(proto.nupvals));
+        let wanted = self.module.functions.get(function).ok_or("a closure of no function")?.captures;
+        let child = self.children.iter().position(|&f| f == function).unwrap_or_else(|| {
+            self.children.push(function);
+            self.children.len() - 1
+        });
+        let mut caps = Vec::with_capacity(wanted);
         for c in captures {
             caps.push(match c {
                 Capture::Reg(r) => (CAPTURE_REG, byte(*r)?),
                 Capture::Outer(n) => (CAPTURE_UPVAL, byte(*n)?),
             });
         }
-        let wanted = usize::from(proto.nupvals);
         if caps.len() > wanted { return Err(format!("{} captures for a function that takes {wanted}", caps.len())); }
         if caps.len() < wanted {
             let t = self.temp()?;
             self.b.abc(B::LoadNil, t, 0, 0);
             caps.resize(wanted, (CAPTURE_REG, t));
         }
-        self.b.closure(dst, child, &caps);
+        self.b.closure(dst, child as u32, &caps);
         Ok(())
     }
 }

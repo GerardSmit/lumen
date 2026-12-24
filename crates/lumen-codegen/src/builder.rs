@@ -99,6 +99,7 @@ fn connect(st: &mut BlockState, edges: &mut Vec<Edge>, (from, term): (Block, Ins
 pub struct Mark {
     block: Block,
     insts: usize,
+    consts: usize,
     layout: usize,
     edges: usize,
 }
@@ -221,7 +222,7 @@ impl<'a> FunctionBuilder<'a> {
         self.marked = self.work.edges.len();
         let block = self.cur.expect("no current block");
         let insts = self.func.blocks[block.index()].insts.len();
-        Mark { block, insts, layout: self.func.layout.len(), edges: self.work.edges.len() }
+        Mark { block, insts, consts: self.n_consts, layout: self.func.layout.len(), edges: self.work.edges.len() }
     }
 
     /// Go back to `mark`: what was emitted since is not part of the function.
@@ -232,7 +233,9 @@ impl<'a> FunctionBuilder<'a> {
             to.n_preds -= 1;
         }
         self.func.layout.truncate(mark.layout);
-        self.func.blocks[mark.block.index()].insts.truncate(mark.insts);
+        // Constants stay: they are at the start of the first block.
+        let consts = if self.func.layout.first() == Some(&mark.block) { self.n_consts - mark.consts } else { 0 };
+        self.func.blocks[mark.block.index()].insts.truncate(mark.insts + consts);
         self.cur = Some(mark.block);
     }
 
@@ -353,6 +356,12 @@ impl<'a> FunctionBuilder<'a> {
         if let Some(b) = self.cur {
             self.func.blocks[b.index()].cold = true;
         }
+    }
+
+    /// `share` of sixteen runs of the branch that alone goes to `block` do
+    /// ([`crate::ir::BlockData::share`]).
+    pub fn mark_share(&mut self, block: Block, share: u8) {
+        self.func.blocks[block.index()].share = share.min(16);
     }
 
     /// `block` leaves the loop that `header` heads for good, from the start of an iteration

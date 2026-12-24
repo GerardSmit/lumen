@@ -74,8 +74,6 @@ struct Resume {
     fns: Vec<Fun>,
     /// The function's frame first.
     levels: Vec<Level>,
-    /// The function's exception handlers that stay, and those entered since (register, catch pc).
-    handlers: Option<(usize, Vec<(usize, usize)>)>,
 }
 
 /// A place a stretch can be left at after effects.
@@ -175,12 +173,6 @@ unsafe extern "C" fn resume<L: Lang>(frame: *mut Frame<L>, r: *const Resume, mis
     let leaves = leaves.collect();
     let cells = r.cells.iter().map(|_| lang.new_cell(L::Value::default())).collect();
     let mut all = Making { of: r, leaves, cells, recs: vec![None; r.recs.len()], fns: vec![None; r.fns.len()] };
-    if let Some((keep, entered)) = &r.handlers {
-        th.handlers.truncate(own.handlers as usize + keep);
-        for &(slot, catch) in entered {
-            step::push_handler(th, catch, base + slot);
-        }
-    }
     // What the registers held may be all that keeps a value named above.
     let mut old = Vec::new();
     let mut word = 0;
@@ -263,10 +255,6 @@ impl<L: Lang> Tr<'_, '_, L> {
         levels.reverse();
         let mut resume = plan.resume;
         resume.levels = levels;
-        if !s.handlers.is_empty() || s.popped != 0 {
-            let keep = self.an.handlers.get(self.cur)?.checked_sub(s.popped)?;
-            resume.handlers = Some((keep as usize, s.handlers.clone()));
-        }
         resume.raw = plan.raw.iter().map(|_| Cell::new(0)).collect();
         let block = self.fb.create_block();
         self.fb.append_block_param(block, PTR);

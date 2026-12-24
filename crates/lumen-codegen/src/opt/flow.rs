@@ -193,7 +193,11 @@ pub(super) fn simplify(f: &mut Function, cfg: &Cfg, level: OptLevel) {
                 break;
             }
             let mut body = std::mem::take(&mut f.blocks[next.index()].insts);
+            let share = f.blocks[next.index()].share;
             let block = &mut f.blocks[b.index()];
+            if block.share == 0 {
+                block.share = share;
+            }
             block.insts.pop();
             block.insts.append(&mut body);
         }

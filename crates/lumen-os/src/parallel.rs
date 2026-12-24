@@ -6,16 +6,16 @@ use std::time::Duration;
 const MOST: usize = 8;
 
 /// Call `f` with every item, and give what it returns in their order. Other threads help when the
-/// `weight` of all items together is at least `worth`; the heaviest items go first. A target without
-/// threads does the same on the one it has.
+/// `weight` of all items together is at least `worth`, as many as finish with the heaviest item, which
+/// goes first. A target without threads does the same on the one it has.
 pub fn each<T: Send, R: Send>(
     items: impl IntoIterator<Item = T>, worth: usize, weight: impl Fn(&T) -> usize, f: impl Fn(T) -> R + Sync,
 ) -> Vec<R> {
     let mut items: Vec<(usize, usize, T)> = items.into_iter().enumerate().map(|(at, item)| (weight(&item), at, item)).collect();
     let all: usize = items.iter().map(|i| i.0).sum();
-    let threads = match items.len() {
-        0 | 1 => 1,
-        n if all >= worth => crate::sched::current().available_parallelism().get().min(MOST).min(n),
+    let heaviest = items.iter().map(|i| i.0).max().unwrap_or(0).max(1);
+    let threads = match all.div_ceil(heaviest).min(items.len()) {
+        n if n > 1 && all >= worth => crate::sched::current().available_parallelism().get().min(MOST).min(n),
         _ => 1,
     };
     if threads == 1 { return items.into_iter().map(|(_, _, item)| f(item)).collect(); }
@@ -48,6 +48,9 @@ pub fn each<T: Send, R: Send>(
 
 const STACK: usize = 8 << 20;
 
+/// How often [`Ahead::take`] looks again before it sleeps.
+const SPINS: usize = 200;
+
 /// How long a thread of an [`Ahead`] waits for more to do.
 const PATIENCE: Duration = Duration::from_millis(50);
 
@@ -59,6 +62,7 @@ pub struct Ahead<T, R>(Arc<Shared<T, R>>);
 
 struct Shared<T, R> {
     run: fn(T) -> R,
+    stack: usize,
     state: Mutex<State<T, R>>,
     added: Condvar,
     finished: Condvar,
@@ -70,11 +74,15 @@ struct State<T, R> {
     next: usize,
     threads: usize,
     idle: usize,
+    /// The threads that are doing a piece.
+    busy: usize,
     closed: bool,
 }
 
 enum Piece<T, R> {
     Left(T),
+    /// For whoever takes it.
+    Kept(T),
     Begun,
     Done(R),
     /// Someone took it, or doing it panicked.
@@ -97,6 +105,7 @@ impl<T, R> Shared<T, R> {
                 continue;
             };
             state.next = at + 1;
+            state.busy += 1;
             let Piece::Left(item) = std::mem::replace(&mut state.pieces[at], Piece::Begun) else { unreachable!("the piece is left") };
             drop(state);
             let mut end = End { shared: self, at, result: None };
@@ -118,16 +127,21 @@ struct End<'a, T, R> {
 impl<T, R> Drop for End<'_, T, R> {
     fn drop(&mut self) {
         let mut state = self.shared.state();
-        state.pieces[self.at] = self.result.take().map_or(Piece::Gone, Piece::Done);
+        let result = self.result.take().map_or(Piece::Gone, Piece::Done);
+        if let Some(piece) = state.pieces.get_mut(self.at) { *piece = result; }
+        state.busy -= 1;
         drop(state);
         self.shared.finished.notify_all();
     }
 }
 
 impl<T: Send + 'static, R: Send + 'static> Ahead<T, R> {
-    pub fn new(run: fn(T) -> R) -> Self {
-        let state = State { pieces: Vec::new(), next: 0, threads: 0, idle: 0, closed: false };
-        Self(Arc::new(Shared { run, state: Mutex::new(state), added: Condvar::new(), finished: Condvar::new() }))
+    pub fn new(run: fn(T) -> R) -> Self { Self::with_stack(STACK, run) }
+
+    /// Its threads have `stack` bytes of stack.
+    pub fn with_stack(stack: usize, run: fn(T) -> R) -> Self {
+        let state = State { pieces: Vec::new(), next: 0, threads: 0, idle: 0, busy: 0, closed: false };
+        Self(Arc::new(Shared { run, stack, state: Mutex::new(state), added: Condvar::new(), finished: Condvar::new() }))
     }
 
     /// Whether any thread helps.
@@ -138,6 +152,7 @@ impl<T: Send + 'static, R: Send + 'static> Ahead<T, R> {
         let mut state = self.0.state();
         state.pieces.push(Piece::Left(item));
         let at = state.pieces.len() - 1;
+        if state.closed { return at; }
         let start = state.idle == 0 && state.threads < helpers();
         state.threads += usize::from(start);
         drop(state);
@@ -146,16 +161,41 @@ impl<T: Send + 'static, R: Send + 'static> Ahead<T, R> {
             return at;
         }
         let shared = self.0.clone();
-        if std::thread::Builder::new().stack_size(STACK).spawn(move || shared.help()).is_err() { self.0.state().threads -= 1; }
+        if std::thread::Builder::new().stack_size(self.0.stack).spawn(move || shared.help()).is_err() { self.0.state().threads -= 1; }
         at
+    }
+
+    /// Like [`Ahead::add`] for a piece that no other thread starts on.
+    pub fn keep(&self, item: T) -> usize {
+        let mut state = self.0.state();
+        state.pieces.push(Piece::Kept(item));
+        state.pieces.len() - 1
+    }
+
+    /// Forget the pieces, once no other thread is doing one.
+    pub fn end(&self) {
+        let mut state = self.0.state();
+        state.closed = true;
+        while state.busy > 0 { state = self.0.finished.wait(state).unwrap_or_else(|e| e.into_inner()); }
+        let left = std::mem::take(&mut state.pieces);
+        drop(state);
+        self.0.added.notify_all();
+        drop(left);
     }
 
     /// The result of piece `at`. None for one that was taken before or that panicked.
     pub fn take(&self, at: usize) -> Option<R> {
         let mut state = self.0.state();
+        // Most pieces are done sooner than a thread that sleeps is awake again.
+        for _ in 0..SPINS {
+            if !matches!(state.pieces.get(at), Some(Piece::Begun)) { break; }
+            drop(state);
+            for _ in 0..64 { std::hint::spin_loop(); }
+            state = self.0.state();
+        }
         loop {
             match std::mem::replace(state.pieces.get_mut(at)?, Piece::Gone) {
-                Piece::Left(item) => {
+                Piece::Left(item) | Piece::Kept(item) => {
                     drop(state);
                     return Some((self.0.run)(item));
                 }

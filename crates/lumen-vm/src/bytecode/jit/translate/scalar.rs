@@ -98,7 +98,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             ScalarOp::Bitcast { .. } | ScalarOp::FloatConvert { .. } | ScalarOp::IsNaN { .. } | ScalarOp::Neg { .. }
             | ScalarOp::I32ToF32 { .. } | ScalarOp::F32ToI32 { .. } | ScalarOp::IntConvert { .. } => false,
             ScalarOp::F32 { op } => op.binary(),
-            ScalarOp::F64 { op: F64Op::Call(_) | F64Op::Call2(_) } => {
+            ScalarOp::F64 { op: F64Op::Call(_) | F64Op::Call2(_) | F64Op::Sin(_) | F64Op::Cos(_) } => {
                 return self.ext_leaf_branch(pc, i, writes, leaf, None);
             }
             ScalarOp::F64 { op } => op.binary(),
@@ -188,7 +188,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 let a = self.source(x, float, MemKind::F32, miss);
                 let b = if op.binary() { self.source(y, float, MemKind::F32, miss) } else { a };
                 let z = match op {
-                    F32Op::Call(f) => {
+                    F32Op::Call(f) | F32Op::Sin(f) | F32Op::Cos(f) => {
                         let bits = self.fb.convert(ConvOp::Bitcast, Type::I32, a);
                         let f = self.helper(f as usize, &[Type::I32], Some(Type::I32));
                         let z = self.fb.call_fn(f, &[bits])[0];

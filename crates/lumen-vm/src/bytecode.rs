@@ -42,6 +42,8 @@ mod park;
 #[cfg(feature = "hosted")]
 mod proto;
 #[cfg(feature = "hosted")]
+mod regions;
+#[cfg(feature = "hosted")]
 mod run;
 #[cfg(feature = "hosted")]
 mod stack;
@@ -63,6 +65,8 @@ pub use memory::{ArrayLayout, ElementOp, MemWidth, MemoryBase, MemoryOp};
 pub use locals::{LocalFlow, PendingLocals};
 #[cfg(feature = "hosted")]
 pub use proto::{FrameField, FrameLayout, FrameSlot};
+
+pub use regions::{Region, Regions};
 #[cfg(feature = "hosted")]
 pub use numeric_leaf::{CallBudget, NumericLeaf};
 #[cfg(feature = "hosted")]

@@ -1166,7 +1166,7 @@ impl Lower<'_, '_, '_> {
         }
         if op == ArithOp::Mod {
             if self.rules.has(Rules::FLOOR_MOD) { return Ok(emit::float_floor_mod(&mut self.b, x, y)); }
-            return Ok(emit::float_rem_whole(&mut self.b, x, y, miss.ok_or("remainder without a fallback")?));
+            return Ok(emit::float_rem(&mut self.b, x, y, miss.ok_or("remainder without a fallback")?));
         }
         let q = self.b.binary(Bin::Fdiv, x, y);
         Ok(self.b.unary(if self.rules.has(Rules::FLOOR_MOD) { UnaryOp::Floor } else { UnaryOp::Trunc }, q))

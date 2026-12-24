@@ -166,6 +166,7 @@ pub fn compile_owned_aligned(
         relocs,
         direct_calls,
         symbol_loads,
+        near: Vec::new(),
     })
 }
 

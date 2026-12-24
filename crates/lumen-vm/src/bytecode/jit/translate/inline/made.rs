@@ -22,30 +22,15 @@ struct Making {
 
 /// The handle of the object of `m`; zero, nothing made, when the ordinary instruction has to run.
 // SAFETY: native code passes its interpreter and a `Making` its payload owns, the fields stored.
-unsafe extern "C" fn make<L: Lang>(lang: *mut u8, m: *const Making) -> u64 {
+unsafe extern "C" fn make(lang: *mut u8, m: *const Making) -> u64 {
     let m = &*m;
-    let take = || {
+    if !m.inner && (m.make.busy)(lang) {
         for (_, w) in m.fields.iter().enumerate().filter(|&(k, _)| m.moved >> k & 1 != 0) {
             (m.words.release)(w.get());
         }
-    };
-    if !m.inner && (m.make.busy)(lang) {
-        take();
         return 0;
     }
-    let mut fields: [std::mem::MaybeUninit<L::Value>; MAX_FIELDS] = [const { std::mem::MaybeUninit::uninit() }; MAX_FIELDS];
-    for (to, w) in fields.iter_mut().zip(&m.fields) {
-        (m.words.unpack)(w.get(), to.as_mut_ptr().cast());
-    }
-    let mut made = L::Value::default();
-    (m.make.make)(lang, m.q, &m.insn, fields.as_ptr().cast(), (&raw mut made).cast());
-    for v in &mut fields[..m.fields.len()] {
-        v.assume_init_drop();
-    }
-    take();
-    let handle = crate::bytecode::jit::words_of(&made).1;
-    std::mem::forget(made);
-    handle
+    (m.make.words)(lang, m.q, &m.insn, m.fields.as_ptr().cast(), m.moved)
 }
 
 /// The words of the elements of a list not made yet ([`crate::bytecode::jit::EachList::room`]), and
@@ -139,8 +124,19 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let bail = body.bail.get();
         let obj = self.value_addr(obj, es.tags, bail)?;
         let to = (plain.at)(&mut self.fb, obj, index, bail);
+        let old = (plain.old)(&mut self.fb, to);
+        // The last reference may be all that keeps a value the stretch still names.
+        let borrows = self.borrows(body, s, at + body.q.insn(at)?.len as usize);
+        if borrows {
+            self.guard_kept(words, old, bail)?;
+        }
         let w = self.owned(s, v, words, bail)?;
         (plain.put)(&mut self.fb, to, w);
+        let on = self.fb.create_block();
+        self.release_word(old, words, on);
+        self.fb.switch_to_block(on);
+        let lent = |v: Iv| matches!(v, Iv::Word(..) | Iv::Mem(..));
+        s.reads.retain(|r| borrows || !lent(r.obj) && !lent(r.value));
         s.fresh = true;
         Some(())
     }
@@ -328,7 +324,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         }
         let at = self.ptrc(Rc::as_ptr(&m) as i64);
         self.pins.push(m);
-        let h = self.helper(self::make::<L> as *const () as usize, &[PTR, PTR], Some(Type::I64));
+        let h = self.helper(self::make as *const () as usize, &[PTR, PTR], Some(Type::I64));
         let writes = make.writes.iter().fold(AliasSet::NONE, |set, &class| set.with(class));
         let handle = self.fb.call_fn_with(h, &[self.lang, at], CallEffects::writes(writes))[0];
         let tag = self.i64c(tag as i64);
@@ -405,14 +401,6 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             self.fb.mark_cold();
             (got, out)
         });
-        if let Some((got, out)) = got.filter(|_| changes && self.stretch.on && self.leaves_here() && !self.stretch.wide()) {
-            // What the usual case does not cover moves memory that the loop reads.
-            self.fb.jump(bail, &[]);
-            self.fb.switch_to_block(got);
-            s.reads.clear();
-            s.fresh = true;
-            return Some(result(out));
-        }
         let h = self.helper(f.call as usize, &[PTR, Type::I64, Type::I64, Type::I64], Some(Type::I64));
         let effects = match f.effects() {
             AliasSet::NONE => CallEffects::reads(AliasSet::of(AliasClass::HEAP)),

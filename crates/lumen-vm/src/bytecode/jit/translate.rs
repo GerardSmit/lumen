@@ -648,11 +648,12 @@ fn fill_region<L: Lang>(
             }
         }
     }
+    let size = fb.func.insts.len();
     fb.finish();
     steady.sort_unstable();
     steady.dedup();
     let classes = Classes { jf_interp: lay.jf_interp, ctx_th: lay.ctx_th };
-    stretch.misses().work.set(super::WARM_WORK);
+    stretch.misses().work.set(size as i64 * super::WARM_WORDS);
     guarded.sort_unstable();
     guarded.dedup();
     read_guards.sort_unstable();
@@ -696,6 +697,9 @@ fn fill_region<L: Lang>(
         },
     ))
 }
+
+/// What quickly compiled code counts of its own work ([`Misses::work`]).
+const WORK: MemFlags = MemFlags { class: AliasClass(31), notrap: true, ..MemFlags::DEFAULT };
 
 /// Reference counts of shared handles.
 const RC_CLASS: AliasClass = AliasClass(6);
@@ -1414,23 +1418,27 @@ impl<L: Lang> Tr<'_, '_, L> {
         }
     }
 
-    /// One `h_drop_mask` call per 64 registers of `regs`.
+    /// One helper call per 64 registers of `regs` that releases what they hold, which must be
+    /// overwritten next.
     fn call_drop_mask(&mut self, regs: &[usize]) {
-        let f = self.helper(
-            helpers::h_drop_mask::<L> as helpers::HDropMask<L> as usize,
-            &[PTR, Type::I32, Type::I64],
-            None,
-        );
+        // A drop that sees no frame leaves the slots alone: a loop whose registers are released on a
+        // way that is taken now and then keeps what it knows of the others.
+        let quiet = self.spec.rc.is_some_and(|rc| rc.quiet);
+        let address = if quiet { helpers::h_release_mask::<L> } else { helpers::h_drop_mask::<L> } as helpers::HDropMask<L> as usize;
+        let f = self.helper(address, &[PTR, Type::I32, Type::I64], None);
         let drops = self.drops();
         let words = regs.iter().max().map_or(0, |m| m / 64 + 1);
         for w in 0..words {
             let mask = regs.iter().filter(|&&r| r / 64 == w).fold(0u64, |m, &r| m | 1u64 << (r % 64));
             if mask != 0 {
-                let (lo, hi) = (mask.trailing_zeros(), mask.ilog2());
-                let at = lumen_codegen::ArgWrite {
-                    arg: 0, class: SLOTS_CLASS, offset: Self::roff(w * 64 + lo as usize), bytes: (hi - lo + 1) * VS as u32,
-                };
-                let effects = CallEffects { reads: drops.reads.with(SLOTS_CLASS), writes: drops.writes.with(SLOTS_CLASS), at: Some(at), ..drops };
+                let mut effects = CallEffects { reads: drops.reads.with(SLOTS_CLASS), ..drops };
+                if !quiet {
+                    let (lo, hi) = (mask.trailing_zeros(), mask.ilog2());
+                    effects.writes = drops.writes.with(SLOTS_CLASS);
+                    effects.at = Some(lumen_codegen::ArgWrite {
+                        arg: 0, class: SLOTS_CLASS, offset: Self::roff(w * 64 + lo as usize), bytes: (hi - lo + 1) * VS as u32,
+                    });
+                }
                 let (slots, base, bits) = (self.slots(), self.i32c((w * 64) as i64), self.i64c(mask as i64));
                 self.fb.call_fn_with(f, &[slots, base, bits], effects);
             }
@@ -1470,7 +1478,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
             return;
         }
-        self.release_counted(regs);
+        self.release_counted(regs, false);
         if nil {
             for &r in regs {
                 self.store_tag(r, nil_tag);
@@ -1521,9 +1529,10 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.icmp(IntCC::Ne, hit, zero)
     }
 
-    /// The cold helper drops the selected slots and leaves them nil. If all
-    /// the tags were already trivial the hot path need not write anything.
-    fn release_counted(&mut self, regs: &[usize]) {
+    /// Release what the slots of `regs` hold. When `kept` they are not overwritten next: those that
+    /// were released are nil then, and if all the tags were trivial the hot path need not write
+    /// anything.
+    fn release_counted(&mut self, regs: &[usize], kept: bool) {
         let any = self.any_counted(regs);
         let call = self.fb.create_block();
         let cont = self.fb.create_block();
@@ -1531,6 +1540,11 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.switch_to_block(call);
         self.fb.mark_cold();
         self.call_drop_mask(regs);
+        if kept {
+            for &r in regs {
+                self.store_tag(r, self.spec.nil_tag);
+            }
+        }
         self.fb.jump(cont, &[]);
         self.fb.switch_to_block(cont);
     }
@@ -1552,7 +1566,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             self.fb.switch_to_block(cont);
         }
         if !scratch.is_empty() {
-            self.release_counted(&scratch);
+            self.release_counted(&scratch, true);
         }
     }
 
@@ -1816,16 +1830,10 @@ impl<L: Lang> Tr<'_, '_, L> {
         let s = self.slots();
         let index = self.fb.load(MemKind::F64, s, Self::roff(position) + PAYLOAD);
         let on = self.slot_addr(b);
-        let end = default_nil.then(|| {
-            let n = (seq.len)(&mut self.fb, on, slow);
-            let more = self.fb.fcmp(FloatCC::Lt, index, n);
-            let (step, end) = (self.fb.create_block(), self.fb.create_block());
-            self.fb.brif(more, step, &[], end, &[]);
-            self.fb.switch_to_block(step);
-            end
-        });
+        // Where there is an element the sequence is longer: its length is asked where there is none.
+        let end = default_nil.then(|| self.fb.create_block());
         let get = if self.aot { elem.get } else { elem.get_native.unwrap_or(elem.get) };
-        let w = get(&mut self.fb, on, index, slow);
+        let w = get(&mut self.fb, on, index, end.unwrap_or(slow));
         let stored = self.fb.create_block();
         self.word_to(a, w, elem.words, slow, stored)?;
         self.fb.switch_to_block(stored);
@@ -1838,6 +1846,9 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.jump(done, &[yes][..usize::from(tells)]);
         if let Some(end) = end {
             self.fb.switch_to_block(end);
+            let n = (seq.len)(&mut self.fb, on, slow);
+            let over = self.fb.fcmp(FloatCC::Ge, index, n);
+            self.guard_or(over, slow);
             self.drop_regs(&[a], true);
             let (yes, no) = (self.i32c(1), self.i32c(0));
             self.store_bool(position, yes)?;
@@ -1934,9 +1945,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     }
 
     /// Whether the profile has loop `self.an.headers[h]` leave after a few iterations per entry:
-    /// one of its exits is taken at least once for every eight times it stays. The counts are four
-    /// bits, halved together when staying saturates: a loop running long between exits shows two
-    /// exits over a saturated count until it next stays.
+    /// one of its exits is taken at least once for every eight times it stays.
     fn few_trips(&self, h: usize) -> Option<u8> {
         if !L::BRANCH_FEEDBACK || self.aot {
             return None;
@@ -1951,14 +1960,14 @@ impl<L: Lang> Tr<'_, '_, L> {
             );
             let target = i.target(pc).filter(|_| conditional)?;
             let next = pc + i.len as usize;
-            let (fell, jumped) = self.p.jit.branch_counts(pc, i);
+            let (fell, jumped) = self.p.jit.odds(pc, i);
             let (stay, leave) = match (inside(next), inside(target)) {
                 (true, false) => (fell, jumped),
                 (false, true) => (jumped, fell),
                 _ => return None,
             };
             let steady = self.p.jit.steady_run(pc, i);
-            let few = leave > 0 && (stay as u32) < 8 * leave as u32 && (stay, leave) != (15, 2);
+            let few = leave > 0 && stay < 8 * leave;
             (few || steady.is_some()).then(|| steady.unwrap_or(0))
         })
     }
@@ -2116,22 +2125,6 @@ impl<L: Lang> Tr<'_, '_, L> {
         let off = self.fb.binary(BinaryOp::Imul, flen, fsz);
         let end = self.fb.binary(BinaryOp::Iadd, fptr, off);
         self.fb.binary(BinaryOp::Isub, end, fsz)
-    }
-
-    /// The length of the thread's handler stack with `n` handlers of the own frame on it.
-    fn handlers_after(&mut self, n: u32) -> V {
-        let fr = self.own_frame();
-        let own = self.fb.load_with(U32_AS_PTR, fr, self.lay.f_handlers, OWN_FRAME);
-        let n = self.ptrc(n as i64);
-        self.fb.binary(BinaryOp::Iadd, own, n)
-    }
-
-    /// The length of the thread's handler stack before instruction `k`.
-    fn handlers_at(&mut self, k: usize) -> V {
-        match self.an.handlers.get(k) {
-            Some(&n) => self.handlers_after(n),
-            None => self.fb.load(PTR_MEM, self.th, self.lay.t_hlen),
-        }
     }
 
     /// Truthiness of register `r` as I32 0 / 1.
@@ -2461,7 +2454,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         }
         let release: Vec<usize> = self.an.entry_release[e].iter().filter(|&r| r < self.n()).collect();
         if !release.is_empty() {
-            self.release_counted(&release);
+            self.release_counted(&release, true);
         }
         for (r, deny) in self.an.entry_holes[e].clone() {
             let t = self.tag(r as usize);
@@ -2500,20 +2493,35 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.brif_kept(counted, count, &[], cont, &[due]);
         self.fb.switch_to_block(count);
         let (at, words) = (self.ptrc(work), self.i64c(words.max(1) as i64));
-        let had = self.fb.load(MemKind::I64, at, 0);
+        let had = self.fb.load_with(MemKind::I64, at, 0, WORK);
         let left = self.fb.binary(BinaryOp::Isub, had, words);
-        self.fb.store(MemKind::I64, at, left, 0);
+        self.fb.store_with(MemKind::I64, at, left, 0, WORK);
         let zero = self.i64c(0);
         let out = self.fb.icmp(IntCC::Sle, left, zero);
         self.fb.brif(out, over, &[], cont, &[due]);
         self.fb.switch_to_block(over);
         self.fb.mark_cold();
-        let (at, again, spent, one) = (self.ptrc(work), self.i64c(super::WARM_WORK), self.ptrc(spent), self.i32c(1));
-        self.fb.store(MemKind::I64, at, again, 0);
-        self.fb.store(MemKind::I32, spent, one, 0);
+        let (at, again, spent, one) = (self.ptrc(work), self.i64c(super::LONG_WORK), self.ptrc(spent), self.i32c(1));
+        self.fb.store_with(MemKind::I64, at, again, 0, WORK);
+        self.fb.store_with(MemKind::I32, spent, one, 0, WORK);
         self.fb.jump(cont, &[one]);
         self.fb.switch_to_block(cont);
         result
+    }
+
+    /// Count `words` run in place in quickly compiled code; the next [`Self::count_work`] acts on it.
+    fn spend(&mut self, words: usize) {
+        let Some(counted) = self.counted else { return };
+        let (count, cont) = (self.fb.create_block(), self.fb.create_block());
+        self.fb.brif_kept(counted, count, &[], cont, &[]);
+        self.fb.switch_to_block(count);
+        let work = self.ptrc(std::ptr::from_ref(&self.stretch.misses().work) as i64);
+        let words = self.i64c(words as i64);
+        let had = self.fb.load_with(MemKind::I64, work, 0, WORK);
+        let left = self.fb.binary(BinaryOp::Isub, had, words);
+        self.fb.store_with(MemKind::I64, work, left, 0, WORK);
+        self.fb.jump(cont, &[]);
+        self.fb.switch_to_block(cont);
     }
 
     /// The safepoint of loop header `pc`, while the thread's attention word is nonzero or
@@ -2646,8 +2654,10 @@ impl<L: Lang> Tr<'_, '_, L> {
                     continue;
                 }
                 self.fb.switch_to_block(b);
-                if L::BRANCH_FEEDBACK && self.an.incoming.get(k) == Some(&super::profile::Incoming::Rare) {
-                    self.fb.mark_cold();
+                match self.an.incoming.get(k).filter(|_| L::BRANCH_FEEDBACK) {
+                    Some(super::profile::Incoming::Rare) => self.fb.mark_cold(),
+                    Some(&super::profile::Incoming::Of(share)) => self.fb.mark_share(b, share),
+                    _ => {}
                 }
                 self.enter(k);
             } else if self.fb.is_filled() {
@@ -2812,6 +2822,19 @@ impl<L: Lang> Tr<'_, '_, L> {
         }
         if b != 0 && self.word_native(pc, a, b - 1, c)? {
             return Ok(());
+        }
+        if self.p.is_tail(pc) {
+            // In a deep stack the interpreter gives the callee this frame.
+            let frames = self.fb.load(PTR_MEM, self.th, self.lay.t_flen);
+            let most = self.ptrc(crate::bytecode::run::TAIL_DEPTH as i64);
+            let shallow = self.fb.icmp(IntCC::Ult, frames, most);
+            let deep = self.fb.create_block();
+            self.guard_or(shallow, deep);
+            let go = self.fb.current_block().expect("a guard goes on");
+            self.fb.switch_to_block(deep);
+            self.fb.mark_cold();
+            self.exit(pc, EXIT_RESUME);
+            self.fb.switch_to_block(go);
         }
         if self.spec.call.is_some() {
             if b == 0 || !self.inline_memory_call(pc, a, b - 1, c, region)? {
@@ -3053,6 +3076,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             Op::GetGlobal if !self.aot && L::JIT_GLOBAL_GET.is_some() => self.global_get(pc, insn)?,
             Op::SetGlobal if !self.aot && L::JIT_GLOBAL_SET.is_some() => self.global_set(pc, insn)?,
             Op::GetGlobal if self.slot_global_inlines() => self.slot_global_get(pc, insn)?,
+            Op::PushHandler | Op::PopHandler if self.p.regions.is_some() => {}
             // Only the handler stack changes. Ordinary calls and throws
             // still materialize the catch's live registers at their own pc.
             // The handler stack is pushed in place while it has room.
@@ -3060,7 +3084,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 let catch = insn.target(pc).ok_or("handler target")?;
                 let (t_hlen, t_hcap) = (self.lay.t_hlen, self.lay.t_hcap);
                 let th = self.th;
-                let hlen = self.handlers_at(self.cur);
+                let hlen = self.fb.load(PTR_MEM, th, self.lay.t_hlen);
                 let hcap = self.fb.load(PTR_MEM, th, t_hcap);
                 let room = self.fb.icmp(IntCC::Ult, hlen, hcap);
                 let fast = self.fb.create_block();
@@ -3090,11 +3114,6 @@ impl<L: Lang> Tr<'_, '_, L> {
             Op::PopHandler if L::jit_helper(op) => {
                 let (t_hlen, f_handlers) = (self.lay.t_hlen, self.lay.f_handlers);
                 let th = self.th;
-                if let Some(&n) = self.an.handlers.get(self.cur) {
-                    let left = self.handlers_after(n.saturating_sub(1));
-                    self.fb.store(PTR_MEM, th, left, t_hlen);
-                    return Ok(());
-                }
                 let hlen = self.fb.load(PTR_MEM, th, t_hlen);
                 let fr = self.own_frame();
                 let own = self.fb.load_with(U32_AS_PTR, fr, f_handlers, OWN_FRAME);
@@ -3607,13 +3626,11 @@ impl<L: Lang> Tr<'_, '_, L> {
         if fm == FloatMod::Floored {
             return emit::float_floor_mod(&mut self.fb, x, y);
         }
-        // Operands that are integers of magnitude at most 2^53 (so `Srem` is `fmod` exactly) take
-        // the integer remainder; a zero result has the dividend's sign. Everything else (fractions,
-        // NaN, infinities, a zero divisor) is the helper's.
+        // What is no number, a zero or infinite divisor and very large quotients are the helper's.
         let slow = self.fb.create_block();
         let join = self.fb.create_block();
         let res = self.fb.append_block_param(join, Type::F64);
-        let z = emit::float_rem_whole(&mut self.fb, x, y, slow);
+        let z = emit::float_rem(&mut self.fb, x, y, slow);
         self.fb.jump(join, &[z]);
         self.fb.switch_to_block(slow);
         self.fb.mark_cold();
@@ -5458,10 +5475,11 @@ impl<L: Lang> Tr<'_, '_, L> {
         let ro = self.ptrc(rc_value as i64);
         let p = self.fb.binary(BinaryOp::Iadd, rcw, ro);
         let leaf = self.inline_target(pc, c);
-        let splice = if leaf.is_none() { self.splice_target(pc) } else { None };
+        let mut splice = if leaf.is_none() { self.splice_target(pc) } else { None };
         if let (Some(q), Some(cellp), Some(n), Some((word, mask))) = (leaf, cell, nargs, L::JIT_FRAME.and_then(|f| f.inline)) {
             // The site's bound way names the prototype the interpreter saw, and the language
             // allows running it in place.
+            let before = self.before();
             let call = self.fb.create_block();
             let z = self.ptrc(0);
             let bound = self.fb.icmp(IntCC::Ne, cellp, z);
@@ -5482,16 +5500,20 @@ impl<L: Lang> Tr<'_, '_, L> {
             self.inlined.push(q);
             let wo = self.ptrc(self.lay.c_words as i64);
             let words = self.fb.binary(BinaryOp::Iadd, cellp, wo);
-            self.inline_leaf(pc, &q, a, n, c, cl, words, call, join);
-            self.fb.switch_to_block(call);
-            // The interpreter saw the body that runs in place: a call of anything else is rare.
-            self.fb.mark_cold();
-            if self.skip(pc) {
-                self.fb.switch_to_block(slow);
+            if self.inline_leaf(pc, &q, a, n, c, cl, words, call, join) {
+                self.fb.switch_to_block(call);
+                // The interpreter saw the body that runs in place: a call of anything else is rare.
                 self.fb.mark_cold();
-                self.exit(pc, EXIT_SKIP);
-                self.fb.switch_to_block(join);
-                return;
+                if self.skip(pc) {
+                    self.fb.switch_to_block(slow);
+                    self.fb.mark_cold();
+                    self.exit(pc, EXIT_SKIP);
+                    self.fb.switch_to_block(join);
+                    return;
+                }
+            } else {
+                self.retract(before);
+                splice = self.splice_target(pc);
             }
         }
         let entry = self.fb.load(PTR_MEM, p, p_dentry);

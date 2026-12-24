@@ -555,6 +555,7 @@ impl Interp {
         // A module from a loaded precompiled bundle decodes its AST instead of parsing.
         let t_parse = std::time::Instant::now();
         let source_len=src.len();
+        let whole = self.compiles_whole();
         let parsed = (|| -> Result<_,Abrupt> {
         let synthetic_default = if key.module_type() == Some("text") {
             Some(Value::from_string(std::mem::take(&mut src)))
@@ -583,7 +584,7 @@ impl Interp {
                         .map_err(|message| self.throw("SyntaxError", message))?;
                 }
                 options.filename = key.to_string();
-                crate::parser::parse_module_jsx(&src, ts, &options).map_err(|e| {
+                crate::parser::keeping_bodies(whole, || crate::parser::parse_module_jsx(&src, ts, &options)).map_err(|e| {
                     let (start, _) = crate::parser::last_error_span();
                     let column = src
                         .get(..start as usize)
@@ -601,9 +602,9 @@ impl Interp {
                 })?
             }
             // A `.ts`/`.mts`/`.cts` module is TypeScript (the parser's strip-only mode).
-            None if crate::typescript::is_ts_path(key) => crate::parser::parse_module_ts(&src)
+            None if crate::typescript::is_ts_path(key) => crate::parser::keeping_bodies(whole, || crate::parser::parse_module_ts(&src))
                 .map_err(|e| self.throw_ts_syntax(e, &file_url(key), &src))?,
-            None => crate::parser::parse_module(&src)
+            None => crate::parser::keeping_bodies(whole, || crate::parser::parse_module(&src))
                 .map_err(|e| self.throw("SyntaxError", e.message))?,
         } };
         Ok((synthetic_default,body))

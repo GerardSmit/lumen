@@ -89,6 +89,25 @@ pub(super) struct Facts {
     free: FastMap<Id, Vec<String>>,
     /// The program has a `with` statement.
     pub withs: bool,
+    /// The functions and classes of the program, by their node.
+    functions: FastMap<Node, Rc<Function>>,
+    classes: FastMap<Node, Rc<Class>>,
+    /// Some function has no text that its body can be parsed from again.
+    pub fixed: bool,
+}
+
+/// What function objects say of a function: the one that is written, or the class it is the
+/// constructor of.
+pub(super) struct Source {
+    function: Written,
+    class: Option<Node>,
+}
+
+enum Written {
+    /// A function of the program.
+    There(Node),
+    /// One that the compiler made.
+    Made(Rc<Function>),
 }
 
 #[derive(Clone)]
@@ -97,6 +116,16 @@ pub(super) enum Text {
     Function(Rc<Function>),
     /// The text is not a program.
     Malformed(String),
+}
+
+impl Source {
+    /// It is `f` itself.
+    pub fn is(&self, f: &Rc<Function>) -> bool {
+        match &self.function {
+            Written::There(at) => *at == node(&**f),
+            Written::Made(made) => Rc::ptr_eq(made, f),
+        }
+    }
 }
 
 impl Facts {
@@ -122,6 +151,35 @@ impl Facts {
     pub fn late(&self, f: &Function) -> bool { self.late.contains(&node(f)) }
     /// The variables around it that a function uses, when it is sure to compile.
     pub fn free(&self, scope: Id) -> Option<&[String]> { self.free.get(&scope).map(|names| &names[..]) }
+    pub fn function(&self, at: Node) -> Option<&Rc<Function>> { self.functions.get(&at) }
+    pub fn class(&self, at: Node) -> Option<&Rc<Class>> { self.classes.get(&at) }
+    pub fn functions(&self) -> usize { self.functions.len() }
+
+    pub fn source(&self, f: &Rc<Function>, class: Option<&Class>) -> Source {
+        let function = if self.functions.contains_key(&node(&**f)) { Written::There(node(&**f)) } else { Written::Made(f.clone()) };
+        Source { function, class: class.map(|class| node(class)) }
+    }
+
+    /// The function for function objects of `source`, without its body when that can be parsed again.
+    pub fn shown(&self, source: &Source) -> Option<Function> {
+        let mut f = match &source.function {
+            Written::There(at) => self.functions.get(at)?.without_body(),
+            Written::Made(f) => f.without_body(),
+        };
+        if let Some(class) = source.class {
+            let class = self.classes.get(&class)?;
+            if class.source.is_some() { f.source = class.source.clone(); }
+            f.fields = plain_fields(class);
+        }
+        Some(f)
+    }
+
+    /// Nothing reads the body of the function any more.
+    pub fn release(&self, at: Node) {
+        let Some(f) = self.functions.get(&at).filter(|f| f.lazy.borrow().is_some()) else { return };
+        f.body.take();
+    }
+
     /// The `arguments` of the function is written or handed on.
     pub fn exposed(&self, scope: Id) -> bool { self.exposed.contains(&scope) }
 }
@@ -193,7 +251,7 @@ pub(super) fn is_instance_field(m: &ClassMember) -> bool {
 
 /// The fields of the instances of `class` and their initializers, if each is an ordinary property
 /// with a written name and nothing else happens to an instance before the constructor's body.
-pub(super) fn plain_fields(class: &Class) -> Option<Rc<[(Rc<str>, Option<Expr>)]>> {
+fn plain_fields(class: &Class) -> Option<Rc<[(Rc<str>, Option<Expr>)]>> {
     if is_decorated(class) || class.members.iter().any(needs_brand) { return None; }
     class.members.iter().filter(|m| is_instance_field(m)).map(|m| {
         let key: Rc<str> = match &m.key {
@@ -324,6 +382,25 @@ struct Scope {
     skips: bool,
 }
 
+impl Name {
+    /// What a use of it says now.
+    fn missing(&self) -> Fact {
+        let mut fact = Fact::default();
+        if !self.set { fact.add(Fact::EARLY); }
+        if !self.settled { fact.add(Fact::LOOSE); }
+        fact
+    }
+}
+
+impl Ahead {
+    fn note(&mut self, name: &str, k: usize, missing: Fact) {
+        match self.names.get_mut(name) {
+            Some(known) => known.1.add(missing),
+            None => { self.names.insert(name.to_string(), (k, missing)); }
+        }
+    }
+}
+
 impl Scope {
     /// Declare `name`, which is `set` from now on or was before.
     fn declare(&mut self, name: String, set: bool) -> &mut Name {
@@ -335,6 +412,15 @@ impl Scope {
 
 /// More values than this in one list may not fit an instruction.
 const MANY: usize = 200;
+
+/// What a function that is visited before its place among the statements is known names of what is
+/// around it, before that has its first value.
+struct Ahead {
+    /// The scopes around the function.
+    outer: usize,
+    /// By name: the number of its scope, and what the use says of it when nothing ran since.
+    names: FastMap<String, (usize, Fact)>,
+}
 
 /// What a function uses of what is around it.
 #[derive(Default)]
@@ -354,26 +440,27 @@ pub(super) struct Scan {
     uses: Vec<Uses>,
     count: usize,
     strict: Vec<bool>,
-    /// `Facts::late` is known.
-    placed: bool,
+    /// The functions around this one, innermost last, whose place is not known yet.
+    ahead: Vec<Ahead>,
+    /// The program has names of [`Facts::evaluated`]: all functions are there from the start.
+    evaluates: bool,
     /// Every use of a function with a number, in order.
     mentions: Vec<u32>,
     numbered: u32,
 }
 
 impl Scan {
-    /// A scan after `first`, which found names and functions that it could not take into account.
+    /// A scan after `first`, which found names that it could not take into account.
     pub fn again(first: Facts) -> Scan {
-        let mut scan = Scan { placed: true, ..Scan::default() };
         // A function that `eval` declares can replace one of the program.
-        if first.evaluated.is_empty() { scan.facts.late = first.late; }
+        let mut scan = Scan { evaluates: true, ..Scan::default() };
         scan.facts.texts = first.texts;
         scan.facts.evaluated = first.evaluated;
         scan
     }
 
     /// Whether the facts found leave out what only [`Scan::again`] knows.
-    pub fn incomplete(&self) -> bool { !self.placed && !(self.facts.evaluated.is_empty() && self.facts.late.is_empty()) }
+    pub fn incomplete(&self) -> bool { !self.evaluates && !self.facts.evaluated.is_empty() }
 
     fn open(&mut self, id: Id, names: impl IntoIterator<Item = (String, bool)>) {
         let function = self.here();
@@ -421,11 +508,15 @@ impl Scan {
 
     fn refer(&mut self, name: &str) {
         let here = self.here();
-        for scope in self.scopes.iter_mut().rev() {
+        for (k, scope) in self.scopes.iter_mut().enumerate().rev() {
             if scope.id.0 == Opens::With && scope.function != here { scope.declare(WITH.into(), true).fact.add(Fact::SHARED); }
             let Some(found) = scope.names.get_mut(name) else { continue };
-            if !found.set { found.fact.add(Fact::EARLY); }
-            if !found.settled { found.fact.add(Fact::LOOSE); }
+            let missing = found.missing();
+            match self.ahead.last_mut().filter(|a| k < a.outer) {
+                _ if missing == Fact::default() => {}
+                Some(a) => a.note(name, k, missing),
+                None => found.fact.add(missing),
+            }
             self.mentions.extend(found.function);
             if scope.function != here {
                 found.fact.add(Fact::SHARED);
@@ -435,6 +526,22 @@ impl Scan {
             }
             return;
         }
+    }
+
+    /// Something names `name` of scope `k`, of which `missing` holds.
+    fn note(&mut self, name: &str, k: usize, missing: Fact) {
+        if missing == Fact::default() { return; }
+        match self.ahead.last_mut().filter(|a| k < a.outer) {
+            Some(a) => a.note(name, k, missing),
+            None => if let Some(found) = self.scopes[k].names.get_mut(name) { found.fact.add(missing); },
+        }
+    }
+
+    /// Visit `f` before it is known where it is declared: what depends on that.
+    fn function_ahead(&mut self, f: &Rc<Function>) -> FastMap<String, (usize, Fact)> {
+        self.ahead.push(Ahead { outer: self.scopes.len(), names: FastMap::default() });
+        self.function(f);
+        self.ahead.pop().map(|a| a.names).unwrap_or_default()
     }
 
     /// `name` of the innermost scope has its first value.
@@ -531,35 +638,62 @@ impl Scan {
         let numbers: FastMap<&str, u32> =
             functions.iter().filter_map(|(n, _)| Some((n.as_str(), self.scopes[at].names.get(n)?.function?))).collect();
         let mut spans = FastMap::default();
+        // What each function names too early, unless it is declared late.
+        let mut hasty = Vec::with_capacity(functions.len());
         for (name, f) in &functions {
-            if self.placed && self.facts.late(f) { continue; }
             let from = self.mentions.len();
-            self.function(f);
-            self.settle(name);
+            hasty.push(self.function_ahead(f));
             if let Some(&number) = numbers.get(name.as_str()) { spans.insert(number, from..self.mentions.len()); }
         }
+        // A statement that names one of them has it from the start.
+        functions.iter().for_each(|(name, _)| self.settle(name));
+        let order: FastMap<&str, usize> = functions.iter().enumerate().rev().map(|(k, (n, _))| (n.as_str(), k)).collect();
+        // By function: how many are declared late before it, when it is declared late.
+        let mut late: Vec<Option<usize>> = vec![None; functions.len()];
+        let mut declared = 0;
         // The functions of this body that can have been called.
         let mut called = FastSet::default();
         for s in body {
             let from = self.mentions.len();
             match s {
-                Stmt::FuncDecl(f) if self.placed && self.facts.late(f) => {
-                    self.function(f);
-                    f.name.iter().for_each(|n| self.settle(n));
-                }
-                Stmt::FuncDecl(f) if !self.placed => {
-                    let number = numbers.get(f.name.as_deref().unwrap_or(DEFAULT));
-                    if number.is_some_and(|n| !called.contains(n)) { self.facts.late.insert(node(&**f)); }
+                Stmt::FuncDecl(f) => {
+                    let name = f.name.as_deref().unwrap_or(DEFAULT);
+                    if self.evaluates || numbers.get(name).is_none_or(|n| called.contains(n)) { continue; }
+                    let Some(&k) = order.get(name) else { continue };
+                    self.facts.late.insert(node(&**f));
+                    late[k] = Some(declared);
+                    declared += 1;
+                    for (name, (scope, _)) in hasty[k].iter().filter(|(n, (s, _))| *s != at || !order.contains_key(n.as_str())) {
+                        let missing = self.scopes[*scope].names.get(name).map(Name::missing).unwrap_or_default();
+                        self.note(name, *scope, missing);
+                    }
                 }
                 Stmt::VarDecl { kind: DeclKind::Var, decls } => self.variables(decls),
                 s => self.stmt(s),
             }
-            if self.placed || numbers.is_empty() { continue; }
+            if self.evaluates || numbers.is_empty() { continue; }
             let mut work = vec![from..self.mentions.len()];
             while let Some(span) = work.pop() {
                 for number in &self.mentions[span] {
                     let Some(inside) = spans.get(number) else { continue };
                     if called.insert(*number) { work.push(inside.clone()); }
+                }
+            }
+        }
+        for (k, names) in hasty.iter().enumerate() {
+            for (name, &(scope, missing)) in names {
+                match order.get(name.as_str()).filter(|_| scope == at) {
+                    // The functions there from the start come one after the other, and then those declared late.
+                    Some(&other) => {
+                        let there = match (late[k], late[other]) {
+                            (None, None) => other < k,
+                            (Some(k), Some(other)) => other < k,
+                            (k, _) => k.is_some(),
+                        };
+                        if !there { self.note(name, scope, Fact::LOOSE); }
+                    }
+                    None if late[k].is_none() => self.note(name, scope, missing),
+                    None => {}
                 }
             }
         }
@@ -582,6 +716,8 @@ impl Scan {
     fn function_with(&mut self, f: &Rc<Function>, derived: bool) {
         // The scopes in it are known by their nodes.
         f.keep_body();
+        self.facts.functions.insert(node(&**f), f.clone());
+        self.facts.fixed |= f.lazy.borrow().is_none();
         let own = f.name.as_ref().filter(|_| f.is_fn_expr && !f.is_arrow);
         if let Some(name) = own { self.open(id(Opens::Name, &**f), [(name.clone(), true)]); }
         self.enter(f.is_strict);
@@ -871,9 +1007,9 @@ impl Scan {
                 self.close();
             }
             Some(Text::Function(f)) => {
-                let outer = std::mem::take(&mut self.scopes);
+                let outer = (std::mem::take(&mut self.scopes), std::mem::take(&mut self.ahead));
                 self.function(&f);
-                self.scopes = outer;
+                (self.scopes, self.ahead) = outer;
             }
             _ => {}
         }
@@ -1007,6 +1143,7 @@ impl Scan {
     }
 
     fn class(&mut self, c: &Rc<Class>) {
+        self.facts.classes.insert(node(&**c), c.clone());
         let fixed = [PROTOTYPE, CLASS, PARENT, FIELDS, INITIALIZERS, CLASS_INITIALIZERS, METADATA];
         let mut names: Vec<_> = fixed.iter().map(|n| (n.to_string(), true)).collect();
         names.extend(c.name.clone().map(|n| (n, false)));

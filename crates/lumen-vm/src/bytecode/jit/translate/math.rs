@@ -3,7 +3,7 @@
 //! compares the called value with it and computes the result in place.
 
 use super::*;
-use crate::bytecode::math::{IntArgs, IntMath, MathFn, MathOp, INT_MIN};
+use crate::bytecode::math::{F64Op, IntArgs, IntMath, MathFn, MathOp, INT_MIN};
 
 /// What is known of an argument before the call.
 #[derive(Clone, Copy)]
@@ -43,11 +43,37 @@ pub(in crate::bytecode::jit) fn math_inline<A, B>(fb: &mut FunctionBuilder<'_>, 
             let (x, y) = (emit::to_int32(fb, x), emit::to_int32(fb, y));
             emit::wrapping_mul(fb, x, y)
         }
-        MathOp::WrapMul | MathOp::Call(_) | MathOp::Call2(_) => return None,
+        MathOp::HalfUp if fb.func.value_type(x) == Type::F64 => emit::half_up(fb, x),
+        MathOp::HalfUp | MathOp::WrapMul | MathOp::Sin(_) | MathOp::Cos(_) | MathOp::Call(_) | MathOp::Call2(_) => return None,
     })
 }
 
 impl<L: Lang> Tr<'_, '_, L> {
+    /// `op` on doubles, whichever form it has.
+    pub(super) fn math_value(&mut self, op: &F64Op, x: V, y: V) -> V {
+        let call = |t: &mut Self, f: usize, args: &[V]| {
+            let f = t.helper(f, &[Type::F64; 2][..args.len()], Some(Type::F64));
+            t.fb.call_fn_with(f, args, CallEffects::READNONE)[0]
+        };
+        match *op {
+            MathOp::Call(f) => call(self, f as usize, &[x]),
+            MathOp::Call2(f) => call(self, f as usize, &[x, y]),
+            MathOp::Sin(f) | MathOp::Cos(f) => {
+                let (other, done) = (self.fb.create_block(), self.fb.create_block());
+                let out = self.fb.append_block_param(done, Type::F64);
+                let z = emit::sine(&mut self.fb, x, matches!(op, MathOp::Cos(_)), other);
+                self.fb.jump(done, &[z]);
+                self.fb.switch_to_block(other);
+                self.fb.mark_cold();
+                let z = call(self, f as usize, &[x]);
+                self.fb.jump(done, &[z]);
+                self.fb.switch_to_block(done);
+                out
+            }
+            _ => math_inline(&mut self.fb, op, x, y).expect("an operation of its own"),
+        }
+    }
+
     /// The call at `pc` of the value in `R(a)` with `n` arguments for one result, when the site
     /// called one math function so far; `used` are the registers a call reads.
     pub(super) fn math_call(&mut self, pc: usize, a: usize, n: usize, used: &RegSet) -> bool {
@@ -185,17 +211,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// Compute `f` and store its result in `R(a)`; `slow` before anything is written.
     #[allow(clippy::too_many_arguments)]
     fn math_floats(&mut self, f: &MathFn, x: V, y: V, a: usize, first: usize, n: usize, slow: Block) {
-        let z = match f.op {
-            MathOp::Call(g) => {
-                let g = self.helper(g as usize, &[Type::F64], Some(Type::F64));
-                self.fb.call_fn(g, &[x])[0]
-            }
-            MathOp::Call2(g) => {
-                let g = self.helper(g as usize, &[Type::F64, Type::F64], Some(Type::F64));
-                self.fb.call_fn(g, &[x, y])[0]
-            }
-            _ => math_inline(&mut self.fb, &f.op, x, y).expect("an operation of its own"),
-        };
+        let z = self.math_value(&f.op, x, y);
         if f.finite {
             // Zero for a finite number, else NaN.
             let d = self.fb.binary(BinaryOp::Fsub, z, z);

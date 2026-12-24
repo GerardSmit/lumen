@@ -11,18 +11,14 @@
 //!   about the copy that the original lacks.
 //! - Typed forms: an operation whose operands have known types becomes the operation made for them,
 //!   such as [`Op::Increment`] for adding a small whole number.
-//! - Dead operations: an operation without effects whose results nothing reads goes.
+//! - Dead operations: an operation without effects goes when at most others that go read its results.
 //!
 //! What is known about constants and copies ends where control can arrive from elsewhere.
 use super::infer::{self, Types};
-use super::live::{bit, liveness, pads, MAX_WORDS};
-use super::{successors, Arith, Compare, Const, Flow, FuncId, Function, Module, Op, Operand, Reg, Results, Type};
+use super::live::{pads, unread};
+use super::{Arith, Compare, Const, Flow, FuncId, Function, Module, Op, Operand, Reg, Results, Type};
 use crate::aot_abi::dynamic::{self as abi, Rules};
 use crate::bytecode::ArithOp;
-use std::collections::{BTreeMap, BTreeSet};
-
-/// Rounds of removal: an operation that only fed a removed one goes in the next.
-const MAX_ROUNDS: usize = 8;
 
 pub(super) fn module(m: &mut Module) {
     let types = infer::module(m);
@@ -45,17 +41,42 @@ pub(super) fn function(m: &mut Module, id: FuncId) -> Result<(), String> {
     Ok(())
 }
 
-#[derive(Default)]
+/// What a register holds since the write in step `since`.
+#[derive(Clone, Default)]
+struct Held {
+    /// The step that last wrote the register.
+    written: u32,
+    since: u32,
+    value: Option<Const>,
+    /// The older register it holds a copy of, which has not been written after `since`.
+    copy: Option<Reg>,
+}
+
+/// What is known of the registers, by the steps since the start of the function.
 struct Known {
-    consts: BTreeMap<Reg, Const>,
-    /// Registers that hold a copy of an older register.
-    copies: BTreeMap<Reg, Reg>,
+    held: Vec<Held>,
+    step: u32,
+    /// Nothing from before this step is known.
+    start: u32,
+    /// Whether some register holds a copy.
+    copies: bool,
 }
 
 impl Known {
+    fn new(regs: usize) -> Self { Self { held: vec![Held::default(); regs], step: 1, start: 1, copies: false } }
+
     fn clear(&mut self) {
-        self.consts.clear();
-        self.copies.clear();
+        self.step += 1;
+        self.start = self.step;
+        self.copies = false;
+    }
+
+    fn value(&self, r: Reg) -> Option<&Const> { self.held.get(r).filter(|h| h.since >= self.start)?.value.as_ref() }
+
+    fn original(&self, r: Reg) -> Option<Reg> {
+        if !self.copies { return None; }
+        let held = self.held.get(r).filter(|h| h.since >= self.start)?;
+        held.copy.filter(|&from| self.held[from].written <= held.since)
     }
 
     fn apply(&mut self, op: &Op) {
@@ -64,26 +85,22 @@ impl Known {
             Op::Enter { .. } => return,
             // Reads of the register keep the narrower type.
             Op::Typed { reg, .. } => {
-                self.copies.remove(reg);
+                if let Some(h) = self.held.get_mut(*reg) { h.copy = None; }
                 return;
             }
             _ => {}
         }
-        let (consts, copies) = (&mut self.consts, &mut self.copies);
+        let (value, copy) = match op {
+            Op::Const { value, .. } if known_const(value) => (Some(value.clone()), None),
+            Op::Copy { dst, src } if dst != src => (self.value(*src).cloned(), Some(*src)),
+            _ => (None, None),
+        };
+        self.step += 1;
+        self.copies |= copy.is_some();
+        let (held, step) = (&mut self.held, self.step);
         op.visit(&mut |w, written| {
-            if !written { return; }
-            consts.remove(&w);
-            copies.remove(&w);
-            if !copies.is_empty() { copies.retain(|_, src| *src != w); }
+            if let Some(h) = held.get_mut(w).filter(|_| written) { *h = Held { written: step, since: step, value: value.clone(), copy }; }
         });
-        match op {
-            Op::Const { dst, value } if known_const(value) => { self.consts.insert(*dst, value.clone()); }
-            Op::Copy { dst, src } if dst != src => {
-                if let Some(c) = self.consts.get(src).cloned() { self.consts.insert(*dst, c); }
-                self.copies.insert(*dst, *src);
-            }
-            _ => {}
-        }
     }
 }
 
@@ -103,14 +120,14 @@ fn forward(f: &mut Function, types: &Types, base: Rules) {
     }
     if let Some(h) = f.frame_handler { leader[h.at] = true; }
     let own = f.rules;
-    let mut known = Known::default();
+    let mut known = Known::new(f.regs);
     for pc in 0..n {
         if leader[pc] { known.clear(); }
         let inst = &mut f.code[pc];
         let rules = inst.rules.or(own).unwrap_or(base);
         let ty = |r: Reg| types.get(pc, r);
-        if let Some(op) = fold(&inst.op, rules, &known.consts, &ty) { inst.op = op; }
-        propagate(&mut inst.op, &known.copies, &ty);
+        if let Some(op) = fold(&inst.op, rules, &known, &ty) { inst.op = op; }
+        propagate(&mut inst.op, &known, &ty);
         known.apply(&inst.op);
     }
 }
@@ -118,8 +135,8 @@ fn forward(f: &mut Function, types: &Types, base: Rules) {
 fn jump_if(taken: bool, to: usize) -> Op { if taken { Op::Jump { to } } else { Op::Nop } }
 
 /// What a replacement of the operation computes the same, when there is one.
-fn fold(op: &Op, rules: Rules, consts: &BTreeMap<Reg, Const>, ty: &dyn Fn(Reg) -> Type) -> Option<Op> {
-    let c = |r: &Reg| consts.get(r);
+fn fold(op: &Op, rules: Rules, known: &Known, ty: &dyn Fn(Reg) -> Type) -> Option<Op> {
+    let c = |r: &Reg| known.value(*r);
     Some(match op {
         Op::Binary { dst, op: a, lhs, rhs, in_place } => {
             let right = match rhs { Operand::Const(k) => Some(k), Operand::Reg(r) => c(r) };
@@ -292,11 +309,11 @@ fn convert(c: &Const, to: u32) -> Option<Const> {
 }
 
 /// Read the original of a copy where the copy itself says nothing more.
-fn propagate(op: &mut Op, copies: &BTreeMap<Reg, Reg>, ty: &dyn Fn(Reg) -> Type) {
-    if copies.is_empty() { return; }
+fn propagate(op: &mut Op, known: &Known, ty: &dyn Fn(Reg) -> Type) {
+    if !known.copies { return; }
     let at = |r: &mut Reg| {
         if ty(*r) == Type::Any {
-            if let Some(&original) = copies.get(&*r) { *r = original; }
+            if let Some(original) = known.original(*r) { *r = original; }
         }
     };
     match op {
@@ -382,29 +399,16 @@ fn pure(op: &Op, rules: Rules, types: &Types, pc: usize) -> bool {
 }
 
 fn remove_dead(f: &mut Function, types: &Types, base: Rules) {
-    let n = f.code.len();
-    let words = f.regs.div_ceil(64).max(1);
-    if n == 0 || n.saturating_mul(words) > MAX_WORDS { return; }
+    if f.code.is_empty() { return; }
     let Ok(flow) = Flow::of(f) else { return };
-    let pads = pads(f, &flow);
-    let named: BTreeSet<Reg> = f.locals.iter().map(|l| l.reg).collect();
+    let mut named = vec![false; f.regs];
+    for l in &f.locals { named[l.reg] = true; }
     let own = f.rules;
-    let mut writes = Vec::new();
-    for _ in 0..MAX_ROUNDS {
-        let live = liveness(f, &pads, words);
-        let mut removed = false;
-        for pc in 0..n {
-            let inst = &f.code[pc];
-            let rules = inst.rules.or(own).unwrap_or(base);
-            if !pure(&inst.op, rules, types, pc) { continue; }
-            writes.clear();
-            if !matches!(inst.op, Op::Enter { .. }) { inst.op.visit(&mut |r, written| if written { writes.push(r) }); }
-            if writes.is_empty() { continue; }
-            let wanted = |w: &Reg| named.contains(w) || successors(pc, &inst.op).any(|s| s < n && bit(&live[s * words..(s + 1) * words], *w));
-            if writes.iter().any(wanted) { continue; }
-            f.code[pc].op = Op::Nop;
-            removed = true;
-        }
-        if !removed { return; }
-    }
+    let idle: Vec<bool> = f.code.iter().enumerate().map(|(pc, i)| {
+        let mut shown = false;
+        i.op.visit(&mut |r, written| shown |= written && named[r]);
+        !shown && pure(&i.op, i.rules.or(own).unwrap_or(base), types, pc)
+    }).collect();
+    let unread = unread(f, &pads(f, &flow), &idle);
+    for (i, _) in f.code.iter_mut().zip(unread).filter(|(_, unread)| *unread) { i.op = Op::Nop; }
 }

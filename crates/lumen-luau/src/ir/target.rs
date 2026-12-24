@@ -2,7 +2,7 @@
 use std::collections::BTreeMap;
 
 use lumen_vm::aot_abi::dynamic as abi;
-use lumen_vm::ir::encode::{Out, Placed, Target};
+use lumen_vm::ir::encode::{Out, Placed, Values, Writes};
 use lumen_vm::ir::{Const, FuncId, Function, Intrinsic, Module, Op, Reg};
 
 use crate::compile::{ClassShape, CompileTarget};
@@ -20,25 +20,11 @@ fn byte(r: Reg) -> Result<u8, String> {
     u8::try_from(r).map_err(|_| format!("register {r} does not fit an operand"))
 }
 
-impl Target<Runtime> for Bytecode {
-    fn constant(&self, value: &Const) -> Result<Value, String> {
-        Ok(match value {
-            Const::Nil => Value::Nil,
-            Const::Bool(b) => Value::Bool(*b),
-            Const::Num(n) => Value::Num(*n),
-            Const::Text(t) => Runtime::str_const(t),
-            other => return Err(format!("Luau has no constant {other:?}")),
-        })
-    }
-
+impl Writes<Runtime> for Bytecode {
     fn small(&self, value: &Const) -> Option<i16> {
         let Const::Num(n) = value else { return None };
         let small = *n as i16;
         (f64::from(small).to_bits() == n.to_bits()).then_some(small)
-    }
-
-    fn data(&self, module: &Module, function: FuncId, _: &Placed) -> ProtoInfo {
-        self.infos[&module.functions[function].origin].clone()
     }
 
     fn operation(&self, _: &Function, op: &Op, out: &mut Out<'_, Runtime>) -> Result<bool, String> {
@@ -107,5 +93,21 @@ impl Target<Runtime> for Bytecode {
             _ => return Ok(false),
         }
         Ok(true)
+    }
+}
+
+impl Values<Runtime> for Bytecode {
+    fn constant(&self, value: &Const) -> Result<Value, String> {
+        Ok(match value {
+            Const::Nil => Value::Nil,
+            Const::Bool(b) => Value::Bool(*b),
+            Const::Num(n) => Value::Num(*n),
+            Const::Text(t) => Runtime::str_const(t),
+            other => return Err(format!("Luau has no constant {other:?}")),
+        })
+    }
+
+    fn data(&self, module: &Module, function: FuncId, _: &Placed) -> ProtoInfo {
+        self.infos[&module.functions[function].origin].clone()
     }
 }

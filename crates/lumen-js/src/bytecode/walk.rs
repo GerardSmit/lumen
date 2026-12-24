@@ -71,7 +71,7 @@ impl Walk {
     }
 }
 
-/// The walks made, by callback, and the functions they are copies of.
+/// The walks made, by callback, and the functions they are copies of, whose code nothing runs.
 #[derive(Default)]
 pub(crate) struct Walks {
     of: Vec<Made>,
@@ -114,6 +114,15 @@ fn plain(i: &Interp, o: &Gc) -> bool {
     matches!(o.borrow().exotic, Exotic::Array) && i.ordinary_get_ptr(Gc::as_ptr(o) as usize) && i.array_append_unshadowed(o)
 }
 
+/// Whether `callback` was called [`CALLS`] times, or often enough to have native code, whose calls are not counted.
+fn runs_often(callback: &lumen_vm::bytecode::Proto<shared::JsLang>) -> bool {
+    #[cfg(feature = "jit")]
+    if callback.jit.has_code() {
+        return true;
+    }
+    callback.tier.calls.get() >= CALLS
+}
+
 /// The walk `op` of `callback` over `o`, if it is one over a list of the program, when `left` more
 /// calls are worth one, or why not.
 pub(super) fn of(i: &mut Interp, op: Walk, callback: &Value, o: Option<&Gc>, left: usize) -> Result<Value, No> {
@@ -127,7 +136,7 @@ pub(super) fn of(i: &mut Interp, op: Walk, callback: &Value, o: Option<&Gc>, lef
         return Err(No::Never);
     }
     let Some(closure) = shared::direct_closure(c) else { return Err(No::Never) };
-    if left < CALLS as usize && closure.proto.tier.calls.get() < CALLS {
+    if left < CALLS as usize && !runs_often(&closure.proto) {
         return Err(No::NotYet);
     }
     let func = match &c.borrow().call {
@@ -193,19 +202,25 @@ fn make(i: &mut Interp, op: Walk, whole: bool) -> Option<Value> {
         None => {
             let body = crate::parser::parse_script(&op.source(whole), false).ok()?;
             let Some(Stmt::FuncDecl(f)) = body.into_iter().next() else { return None };
-            f.ensure_body().ok()?;
+            let f = Rc::new(Function { name: Some(NAME.into()), ..(*f).clone() });
+            let code = crate::ir::compile_function(i, &f)?;
+            f.release_body();
+            let _ = f.code.set(Some(code));
             i.vm_shared.walks.sources[op as usize][usize::from(whole)] = Some(f.clone());
             f
         }
     };
-    let mut f = (*source).clone();
-    f.name = Some(NAME.into());
-    f.code = OnceCell::new();
-    f.fn_maps = OnceCell::new();
-    let f = Rc::new(f);
-    let code = crate::ir::compile_function(i, &f)?;
-    f.release_body();
-    let _ = f.code.set(Some(code));
+    let written = source.code.get()?.as_ref()?;
+    let proto = &shared::closure(written)?.proto;
+    let copy = || Function { code: OnceCell::new(), fn_maps: OnceCell::new(), ..source.without_body() };
+    let chunk = written.again();
+    let shown = Rc::new(copy());
+    let _ = shown.code.set(Some(chunk.clone()));
+    let data = proto.data.again(shown, chunk.clone())?;
+    let proto = Rc::new(proto.specialize(0, &[], data).ok()?);
+    chunk.close(lumen_vm::bytecode::Closure::new(proto, Box::new([])));
+    let f = Rc::new(copy());
+    let _ = f.code.set(Some(chunk));
     let env = i.global_env.clone();
     Some(i.make_function(f, env))
 }

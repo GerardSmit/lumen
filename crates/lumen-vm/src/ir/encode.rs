@@ -6,6 +6,7 @@
 mod assign;
 mod emit;
 mod fold;
+mod gather;
 mod live;
 mod ops;
 mod rewrite;
@@ -25,14 +26,13 @@ use rewrite::{runs, Work};
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
-/// What a language's interpreter needs beyond the shared instructions.
-pub trait Target<L: Lang> {
-    /// The value of a constant.
-    fn constant(&self, value: &Const) -> Result<L::Value, String>;
+/// How a language writes what its interpreter needs beyond the shared instructions. This takes none of
+/// its values, so that any thread can write a function ([`Drafts`]).
+pub trait Writes<L: Lang> {
     /// The integer `n` when `LoadInt` of `n` makes exactly this constant. Other constants are loaded
     /// from the constant pool.
     fn small(&self, value: &Const) -> Option<i16> { let _ = value; None }
-    /// Whether a service of the runtime is an ordinary function in the interpreter. `constant` gives
+    /// Whether a service of the runtime is an ordinary function in the interpreter. [`Values::constant`] gives
     /// it as a value, and using the service becomes a call.
     fn calls(&self, service: Intrinsic) -> bool { let _ = service; false }
     /// Whether the interpreter's own instruction does what a comparison asks. `operation` writes the
@@ -49,12 +49,6 @@ pub trait Target<L: Lang> {
     /// Whether an iterator takes two registers: a sequence stepped by index and the index of its next
     /// element, or any other iterator and nothing (see [`bc::Op::IterNext`]).
     fn steps(&self) -> bool { false }
-    /// The data of a function whose code is [elsewhere](super::Traits::elsewhere). Its bytecode is a
-    /// [shell](Proto::shell).
-    fn later(&self, module: &Module, function: FuncId) -> Option<L::ProtoData> { let _ = (module, function); None }
-    /// The data of a function that the language keeps with its bytecode, such as the places of its
-    /// handlers or of operations with a meaning of their own.
-    fn data(&self, module: &Module, function: FuncId, placed: &Placed) -> L::ProtoData;
     /// Write an operation the shared instructions cannot express. Its registers are the registers of
     /// the bytecode, runs of them are consecutive, and its branch targets are indexes that
     /// [`Out::place`] and [`Out::refer`] understand. `function` is the function of the module it
@@ -64,6 +58,22 @@ pub trait Target<L: Lang> {
     /// instruction uses without naming them need [`bc::Builder::reserve`].
     fn operation(&self, function: &Function, op: &Op, out: &mut Out<'_, L>) -> Result<bool, String>;
 }
+
+/// The values of a language in the functions of a module.
+pub trait Values<L: Lang> {
+    fn constant(&self, value: &Const) -> Result<L::Value, String>;
+    /// The data of a function whose code is [elsewhere](super::Traits::elsewhere). Its bytecode is a
+    /// [shell](Proto::shell).
+    fn later(&self, module: &Module, function: FuncId) -> Option<L::ProtoData> { let _ = (module, function); None }
+    /// The data of a function that the language keeps with its bytecode, such as the places of its
+    /// handlers or of operations with a meaning of their own.
+    fn data(&self, module: &Module, function: FuncId, placed: &Placed) -> L::ProtoData;
+}
+
+/// A language that writes functions and gives their values on one thread.
+pub trait Target<L: Lang>: Writes<L> + Values<L> {}
+
+impl<L: Lang, T: Writes<L> + Values<L>> Target<L> for T {}
 
 /// An error handler as written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -145,8 +155,8 @@ impl Prepared {
     /// what `protos` gives for its function, which may be a [`Prepared::shell`].
     pub fn function<L: Lang>(&self, target: &dyn Target<L>, id: FuncId, protos: Protos<'_, L>) -> Result<Proto<L>, String> {
         if self.ready.get(id) != Some(&true) { return Err(format!("function {id} is not ready to be written")); }
-        let ready = shape(&self.module.functions[id], &Needs::of(target))?;
-        function(&self.module, target, &self.types[id], id, ready, protos)
+        let shaped = shape(&self.module.functions[id], &Needs::of(target))?;
+        Draft::new(&self.module, target, &self.types[id], id, shaped)?.finish(&self.module, target, id, protos)
     }
 
     /// Drops the body of function `id` once it is written.
@@ -177,60 +187,62 @@ fn shell<L: Lang>(f: &Function, data: L::ProtoData) -> Result<Proto<L>, String> 
 /// The functions of the module, in its order. A closure refers to the bytecode of its function, so
 /// functions that create each other cannot be written.
 pub fn module<L: Lang>(module: &mut Module, target: &dyn Target<L>) -> Result<Vec<Rc<Proto<L>>>, String> {
-    let mut ready = Ready::new(std::mem::take(module), &|id| target.calls(id), &Needs::of(target), false);
-    let protos = ready.write(target);
-    *module = ready.module;
+    let mut drafts = Drafts::new(std::mem::take(module), target, false);
+    let protos = drafts.finish(target);
+    *module = drafts.module;
     protos
 }
 
-/// A module with everything done to write it that takes no values of the language, so that any thread
-/// can make it ready.
-pub struct Ready {
+/// A module whose functions are written, but for the values of the language in them.
+pub struct Drafts<L: Lang> {
     pub module: Module,
-    types: Vec<Types>,
-    shaped: Vec<Option<Result<Shaped, String>>>,
+    drafts: Vec<Option<Result<Draft<L>, String>>>,
 }
 
-impl Ready {
-    /// `module` is prepared, and `calls` is [`Target::calls`]. What functions tell about each other is
-    /// not looked for when they are `apart`.
-    pub fn new(mut module: Module, calls: &dyn Fn(Intrinsic) -> bool, needs: &Needs, apart: bool) -> Self {
-        let types = fit(&mut module, calls, apart);
-        let shaped = lumen_os::parallel::each(&module.functions, super::MUCH, |f| f.code.len(), |f| (!f.traits.elsewhere).then(|| shape(f, needs)));
-        Self { module, types, shaped }
+impl<L: Lang> Drafts<L> {
+    /// `module` is prepared. What functions tell about each other is not looked for when they are
+    /// `apart`.
+    pub fn new(mut module: Module, writes: &dyn Writes<L>, apart: bool) -> Self {
+        let types = fit(&mut module, &|id| writes.calls(id), apart);
+        let needs = Needs::of(writes);
+        let shaped = lumen_os::parallel::each(&module.functions, super::MUCH, |f| f.code.len(), |f| (!f.traits.elsewhere).then(|| shape(f, &needs)));
+        let none = Types::default();
+        let draft = |(id, shaped): (FuncId, Option<Result<Shaped, String>>)| {
+            Some(shaped?.and_then(|shaped| Draft::new(&module, writes, types.get(id).unwrap_or(&none), id, shaped)))
+        };
+        let drafts = shaped.into_iter().enumerate().map(draft).collect();
+        Self { module, drafts }
     }
 
     /// The functions, in the order of the module. A closure refers to the bytecode of its function, so
-    /// functions that create each other cannot be written.
-    pub fn write<L: Lang>(&mut self, target: &dyn Target<L>) -> Result<Vec<Rc<Proto<L>>>, String> {
-        let Self { module, types, shaped } = self;
+    /// functions that create each other cannot be finished.
+    pub fn finish(&mut self, values: &dyn Values<L>) -> Result<Vec<Rc<Proto<L>>>, String> {
+        let Self { module, drafts } = self;
         let mut done: Vec<Option<Rc<Proto<L>>>> = Vec::with_capacity(module.functions.len());
         for (id, f) in module.functions.iter().enumerate() {
             done.push(match f.traits.elsewhere {
-                true => Some(Rc::new(shell(f, target.later(module, id).ok_or("a function without its code")?)?)),
+                true => Some(Rc::new(shell(f, values.later(module, id).ok_or("a function without its code")?)?)),
                 false => None,
             });
         }
         let mut active = vec![];
-        for id in 0..module.functions.len() { build(module, target, types, id, shaped, &mut done, &mut active)?; }
+        for id in 0..module.functions.len() { build(module, values, id, drafts, &mut done, &mut active)?; }
         Ok(done.into_iter().flatten().collect())
     }
 }
 
 /// What the registers and the order of the instructions of a function depend on, of the target.
-pub struct Needs {
+struct Needs {
     /// The comparisons with an instruction of the interpreter.
     compares: Vec<Compare>,
     steps: bool,
 }
 
 impl Needs {
-    /// From [`Target::compares`] and [`Target::steps`].
-    pub fn new(compares: impl Fn(Compare) -> bool, steps: bool) -> Self {
-        Self { compares: Compare::ALL.into_iter().filter(|&op| ops::compare(op).is_some() && compares(op)).collect(), steps }
+    fn of<L: Lang, W: Writes<L> + ?Sized>(writes: &W) -> Self {
+        let compares = |&op: &Compare| ops::compare(op).is_some() && writes.compares(op);
+        Self { compares: Compare::ALL.into_iter().filter(compares).collect(), steps: writes.steps() }
     }
-
-    fn of<L: Lang>(target: &dyn Target<L>) -> Self { Self::new(|op| target.compares(op), target.steps()) }
 }
 
 /// A function with its instructions as they will be written, and the places of its registers.
@@ -242,7 +254,7 @@ struct Shaped {
 }
 
 fn shape(f: &Function, needs: &Needs) -> Result<Shaped, String> {
-    let fail = |why: String| format!("cannot encode {}: {why}", f.name);
+    let fail = |why: String| cannot(f, why);
     let mut w = Work::new(f);
     fold::cover(&mut w);
     fold::thread_jumps(&mut w);
@@ -258,76 +270,96 @@ fn shape(f: &Function, needs: &Needs) -> Result<Shaped, String> {
 }
 
 fn build<L: Lang>(
-    m: &Module, target: &dyn Target<L>, types: &[Types], id: FuncId, shaped: &mut [Option<Result<Shaped, String>>],
+    m: &Module, values: &dyn Values<L>, id: FuncId, drafts: &mut [Option<Result<Draft<L>, String>>],
     done: &mut Vec<Option<Rc<Proto<L>>>>, active: &mut Vec<FuncId>,
 ) -> Result<(), String> {
     if done[id].is_some() { return Ok(()); }
     if active.contains(&id) {
         return Err(format!("cannot encode {}: it and a function it creates closures of create each other, which bytecode cannot hold", m.functions[id].name));
     }
+    let draft = drafts[id].take().ok_or("a function that is already written")??;
     active.push(id);
-    for inst in &m.functions[id].code {
-        if let Op::Closure { function, .. } = inst.op { build(m, target, types, function, shaped, done, active)?; }
-    }
+    for &function in &draft.children { build(m, values, function, drafts, done, active)?; }
     active.pop();
-    let none = Types::default();
-    let ready = shaped[id].take().ok_or("a function that is already written")??;
-    let p = function(m, target, types.get(id).unwrap_or(&none), id, ready, &|f| done.get(f).cloned().flatten())?;
+    let p = draft.finish(m, values, id, &|f| done.get(f).cloned().flatten())?;
     done[id] = Some(Rc::new(p));
     Ok(())
 }
 
-fn function<L: Lang>(
-    m: &Module, target: &dyn Target<L>, types: &Types, id: FuncId, ready: Shaped, protos: Protos<'_, L>,
-) -> Result<Proto<L>, String> {
-    let f = &m.functions[id];
-    let fail = |why: String| format!("cannot encode {}: {why}", f.name);
-    let nparams = u8::try_from(f.params).map_err(|_| fail(format!("{} parameters", f.params)))?;
-    let nupvals = u8::try_from(f.captures).map_err(|_| fail(format!("{} captures", f.captures)))?;
-    let Shaped { w, live, assignment, scratch } = ready;
-    let targets = jump_targets(&w);
-    let n = w.f.code.len();
-    let mut far = false;
-    let written = loop {
-        let mut b = bc::Builder::<L>::new(&f.name, nparams, f.traits.variadic);
-        b.upvals(nupvals).bind(target.binds(f));
-        let out = Out {
-            b, target, w: &w, live: &live, loc: &assignment.loc, types, protos, function: f, places: vec![None; n + 1],
-            pending: vec![], rules: m.function_rules(f), far, raise: assignment.raise.then(|| assignment.wide.max(256) as u32), scratch, held: 0, changed: vec![], consts: BTreeMap::new(), children: BTreeMap::new(), open: None,
-            open_out: None, at: 0, last_term: false, targets: targets.clone(), handled: vec![], mains: vec![0; n], usual: m.usual,
-        };
-        match out.run(f.params) {
-            Ok(done) => break done,
-            Err(Emit::TooFar) if !far => far = true,
-            Err(Emit::TooFar) => return Err(fail("a branch is out of range".into())),
-            Err(Emit::Error(why)) => return Err(fail(why)),
-        }
-    };
-    let mut b = written.b;
-    b.reserve_wide(assignment.wide);
-    b.upval_names(f.captured.iter().map(|c| bc::debug::UpvalName { name: Rc::from(&*c.name), cell: c.cell }).collect());
-    let cells: BTreeSet<Reg> = w.f.code.iter().filter_map(|i| match i.op {
-        Op::NewCell { dst: r, .. } | Op::GetCell { cell: r, .. } | Op::SetCell { cell: r, .. } => Some(r),
-        _ => None,
-    }).collect();
-    for l in &w.f.locals {
-        let place = match assignment.loc.get(l.reg) {
-            Some(Loc::Reg(c)) => u16::from(*c),
-            Some(Loc::Wide(wide)) => *wide,
-            _ => continue,
-        };
-        b.local_wide(&l.name, place, written.places[l.from], written.places[l.to], cells.contains(&l.reg));
-    }
-    let data = target.data(m, id, &written.placed);
-    let proto = b.finish(data).map_err(|why| fail(why.to_string()))?;
-    if super::logging() { eprintln!("[ir] bytecode of {}\n{}", f.name, proto.disassemble()); }
-    #[cfg(feature = "jit")]
-    {
-        let masks = guards::<L>(f);
-        if masks.iter().any(|&mask| mask != 0) { proto.set_param_guards(masks); }
-    }
-    Ok(proto)
+/// The bytecode of a function without what takes values of the language: its constants, the functions
+/// it makes closures of and its data.
+struct Draft<L: Lang> {
+    b: bc::Builder<L>,
+    /// By their number in the pool, which holds nil values for them.
+    constants: Vec<(u32, Const)>,
+    /// In the order of [`Proto::protos`].
+    children: Vec<FuncId>,
+    placed: Placed,
 }
+
+impl<L: Lang> Draft<L> {
+    fn new(m: &Module, writes: &dyn Writes<L>, types: &Types, id: FuncId, shaped: Shaped) -> Result<Self, String> {
+        let f = &m.functions[id];
+        let fail = |why: String| cannot(f, why);
+        let nparams = u8::try_from(f.params).map_err(|_| fail(format!("{} parameters", f.params)))?;
+        let nupvals = u8::try_from(f.captures).map_err(|_| fail(format!("{} captures", f.captures)))?;
+        let Shaped { w, live, assignment, scratch } = shaped;
+        let targets = jump_targets(&w);
+        let n = w.f.code.len();
+        let mut far = false;
+        let written = loop {
+            let mut b = bc::Builder::<L>::new(&f.name, nparams, f.traits.variadic);
+            b.upvals(nupvals).bind(writes.binds(f));
+            let out = Out {
+                b, writes, w: &w, live: &live, assignment: &assignment, loc: &assignment.loc, types, module: m, function: f, places: vec![None; n + 1],
+                pending: vec![], rules: m.function_rules(f), far, raise: assignment.raise.then(|| assignment.wide.max(256) as u32), scratch, held: 0, changed: vec![],
+                consts: BTreeMap::new(), constants: vec![], children: vec![], open: None,
+                open_out: None, at: 0, last_term: false, targets: targets.clone(), handled: vec![], mains: vec![0; n], usual: m.usual,
+            };
+            match out.run(f.params) {
+                Ok(done) => break done,
+                Err(Emit::TooFar) if !far => far = true,
+                Err(Emit::TooFar) => return Err(fail("a branch is out of range".into())),
+                Err(Emit::Error(why)) => return Err(fail(why)),
+            }
+        };
+        let mut b = written.b;
+        b.reserve_wide(assignment.wide);
+        b.upval_names(f.captured.iter().map(|c| bc::debug::UpvalName { name: Rc::from(&*c.name), cell: c.cell }).collect());
+        let cells: BTreeSet<Reg> = w.f.code.iter().filter_map(|i| match i.op {
+            Op::NewCell { dst: r, .. } | Op::GetCell { cell: r, .. } | Op::SetCell { cell: r, .. } => Some(r),
+            _ => None,
+        }).collect();
+        for l in &w.f.locals {
+            let place = match assignment.loc.get(l.reg) {
+                Some(Loc::Reg(c)) => u16::from(*c),
+                Some(Loc::Wide(wide)) => *wide,
+                _ => continue,
+            };
+            b.local_wide(&l.name, place, written.places[l.from], written.places[l.to], cells.contains(&l.reg));
+        }
+        Ok(Self { b, constants: written.constants, children: written.children, placed: written.placed })
+    }
+
+    fn finish(self, m: &Module, values: &dyn Values<L>, id: FuncId, protos: Protos<'_, L>) -> Result<Proto<L>, String> {
+        let f = &m.functions[id];
+        let fail = |why: String| cannot(f, why);
+        let Self { mut b, constants, children, placed } = self;
+        for (k, c) in &constants { b.set_konst(*k, values.constant(c).map_err(fail)?); }
+        for child in children { b.child(protos(child).ok_or("a closure of a function that has no bytecode")?); }
+        let data = values.data(m, id, &placed);
+        let proto = b.finish(data).map_err(|why| fail(why.to_string()))?;
+        if super::logging() { eprintln!("[ir] bytecode of {}\n{}", f.name, proto.disassemble()); }
+        #[cfg(feature = "jit")]
+        {
+            let masks = guards::<L>(f);
+            if masks.iter().any(|&mask| mask != 0) { proto.set_param_guards(masks); }
+        }
+        Ok(proto)
+    }
+}
+
+fn cannot(f: &Function, why: String) -> String { format!("cannot encode {}: {why}", f.name) }
 
 /// The tags that the types of the parameters promise.
 #[cfg(feature = "jit")]
@@ -350,21 +382,26 @@ const TEMPS: usize = 4;
 /// temporary values.
 fn place(w: &mut Work) -> Result<(Live, Assignment, usize), String> {
     let (mut spill, mut raise, mut limit, mut rebuilt) = (false, false, 256 - TEMPS, 0);
-    // Only rebuilt calls change the code; the other retries keep its liveness and graph.
-    let mut known: Option<(Live, assign::Graph)> = None;
+    // Only rebuilt calls change the code; the other retries keep what is known of its registers.
+    let mut known: Option<(Live, assign::Conflicts)> = None;
+    fold::cover(w);
+    let live = live::analyze(w, true)?;
+    if !gather::gather(w, &live) {
+        let conflicts = assign::conflicts(w, &live);
+        known = Some((live, conflicts));
+    }
     loop {
         fold::cover(w);
-        let (live, graph) = match &known {
-            Some((live, graph)) => (live, graph),
+        let (live, conflicts) = match &known {
+            Some((live, conflicts)) => (live, conflicts),
             None => {
-                let mut live = live::analyze(w)?;
-                live.show(&w.f.locals);
-                let graph = assign::graph(w, &live);
-                let (live, graph) = known.insert((live, graph));
-                (&*live, &*graph)
+                let live = live::analyze(w, true)?;
+                let conflicts = assign::conflicts(w, &live);
+                let (live, conflicts) = known.insert((live, conflicts));
+                (&*live, &*conflicts)
             }
         };
-        match assign::allocate(w, live, graph, limit, spill, raise) {
+        match assign::allocate(w, live, conflicts, limit, spill, raise) {
             Ok(assignment) => {
                 let free = if spill { limit } else { assignment.used };
                 return Ok((known.unwrap().0, assignment, free));

@@ -174,6 +174,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             self.point(body, &mut at, h)?;
         }
         let turns = self.turn_poll(&at, turns);
+        self.spend(end - h);
         let mut ends = self.region(body, (h, end), Some(h), at.clone(), budget);
         if self.stretch.stuck() {
             return None;
@@ -181,7 +182,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         let mut backs = std::mem::take(&mut ends.backs);
         for (_, b) in &mut backs {
             b.renew();
-            if b.handlers != at.handlers || b.popped != at.popped || (!body.resumes() && (b.fresh || !b.writes.is_empty())) {
+            if !body.resumes() && (b.fresh || !b.writes.is_empty()) {
                 return None;
             }
         }

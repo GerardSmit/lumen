@@ -239,7 +239,7 @@ pub struct LazyBody {
     pub ctx: LazyCtx,
     /// The innermost class the body is written in (its private names, and its enclosing
     /// classes' through `parent`), for the body's private-name check.
-    pub private_scope: Option<Rc<PrivateScope>>,
+    pub private_scope: Option<std::sync::Arc<PrivateScope>>,
     /// An ahead-of-time function's body: encoded statements in the blob, decoded (instead of
     /// parsed from `src`, which is then empty) on first use — see `crate::precompiled`.
     pub aot: Option<Rc<crate::precompiled::AotBody>>,
@@ -263,14 +263,14 @@ impl std::fmt::Debug for LazyBody {
 /// method body may reference a name declared after it), chained to the enclosing class's.
 #[derive(Debug, Default)]
 pub struct PrivateScope {
-    pub names: std::cell::OnceCell<Vec<String>>,
-    pub parent: Option<Rc<PrivateScope>>,
+    pub names: std::sync::OnceLock<Vec<String>>,
+    pub parent: Option<std::sync::Arc<PrivateScope>>,
 }
 
 impl PrivateScope {
     /// The declared names of this class and every enclosing one, innermost last.
     #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
-    pub fn visible_names(self: &Rc<Self>) -> Vec<Vec<String>> {
+    pub fn visible_names(self: &std::sync::Arc<Self>) -> Vec<Vec<String>> {
         let mut chain = Vec::new();
         let mut cur = Some(self.clone());
         while let Some(s) = cur {
@@ -424,7 +424,7 @@ pub enum Expr {
     Object(Vec<PropDef>),
     /// A large array or object literal of nothing but constants, by its spelling, which
     /// `lumen_common::json::Options::LITERAL` reads.
-    Data(std::sync::Arc<String>),
+    Data(std::sync::Arc<lumen_common::json::Spelled>),
     Func(Rc<Function>),
     Class(Rc<Class>),
     /// `yield expr` / `yield* expr` (only inside a generator).
@@ -802,14 +802,34 @@ impl Function {
         self.scan.set(self.scan.get() | SCAN_KEPT);
     }
 
-    /// A copy that parses the body again when something reads it, where that is possible.
+    /// A copy that parses the body again when something reads it, where that is possible. Another thread
+    /// can read the body of one that is parsed again meanwhile.
     pub fn without_body(&self) -> Function {
-        let copy = Function { body: std::cell::RefCell::new(None), ..self.clone() };
-        copy.scan.set(copy.scan.get() & !SCAN_KEPT);
-        if copy.lazy.borrow().is_none() {
-            *copy.body.borrow_mut() = self.parsed_body();
+        use std::cell::{Cell, OnceCell, RefCell};
+        let lazy = self.lazy.borrow().clone();
+        let body = if lazy.is_none() { self.parsed_body() } else { None };
+        Function {
+            name: self.name.clone(),
+            params: self.params.clone(),
+            body: RefCell::new(body),
+            lazy: RefCell::new(lazy),
+            body_used: Cell::new(false),
+            lazy_error: self.lazy_error.clone(),
+            is_arrow: self.is_arrow,
+            is_strict: self.is_strict,
+            expr_body: self.expr_body,
+            is_generator: self.is_generator,
+            is_async: self.is_async,
+            is_method: self.is_method,
+            fields: self.fields.clone(),
+            is_fn_expr: self.is_fn_expr,
+            source: self.source.clone(),
+            scan: Cell::new(self.scan.get() & !SCAN_KEPT),
+            hoist: RefCell::new(None),
+            calls: Cell::new(self.calls.get()),
+            code: OnceCell::new(),
+            fn_maps: OnceCell::new(),
         }
-        copy
     }
 
     pub fn source(&self) -> Option<Rc<str>> {
@@ -845,26 +865,35 @@ impl Function {
         if cached & SCAN_DONE != 0 {
             return cached;
         }
-        let mut flags = SCAN_DONE;
+        // A lazy body that fails to parse never runs; the flags only need to be safe, and the
+        // conservative set costs nothing more than an unused binding.
+        let failed = if self.ensure_body().is_err() { SCAN_ARGUMENTS | SCAN_NEW_TARGET | SCAN_THIS } else { 0 };
+        self.set_scanned(failed | body_flags(&self.body()))
+    }
+
+    /// Know what [`Function::scan_flags`] tells, when `body` is the [`body_flags`] of its body.
+    pub(crate) fn set_scanned(&self, body: u8) -> u8 {
+        let mut flags = SCAN_DONE | body;
         for p in &self.params {
             scan_pattern(&p.pattern, &mut flags);
             if let Some(d) = &p.default {
                 scan_expr(d, &mut flags);
             }
         }
-        // A lazy body that fails to parse never runs; the flags only need to be safe, and the
-        // conservative set costs nothing more than an unused binding.
-        if self.ensure_body().is_err() {
-            flags |= SCAN_ARGUMENTS | SCAN_NEW_TARGET | SCAN_THIS;
-        }
-        scan_stmts(&self.body(), &mut flags);
-        flags |= cached & (SCAN_HOME_CHECKED | SCAN_NEEDS_HOME | SCAN_KEPT);
+        flags |= self.scan.get() & (SCAN_HOME_CHECKED | SCAN_NEEDS_HOME | SCAN_KEPT);
         self.scan.set(flags);
         flags
     }
 }
 
 const SCAN_ALL: u8 = SCAN_DONE | SCAN_ARGUMENTS | SCAN_NEW_TARGET | SCAN_THIS | SCAN_HAS_LOOP;
+
+/// What the statements of a body add to [`Function::scan_flags`].
+pub(crate) fn body_flags(body: &[Stmt]) -> u8 {
+    let mut flags = SCAN_DONE;
+    scan_stmts(body, &mut flags);
+    flags
+}
 
 fn scan_stmts(body: &[Stmt], flags: &mut u8) {
     for s in body {

@@ -126,6 +126,12 @@ pub struct IcCopies<S: IcSlot, const WAYS: usize> {
     sites: Box<[Copied<S, WAYS>]>,
 }
 
+impl<S: IcSlot, const WAYS: usize> Default for IcCopies<S, WAYS> {
+    fn default() -> Self {
+        IcCopies { sites: Box::default() }
+    }
+}
+
 impl<S: IcSlot, const WAYS: usize> IcCopies<S, WAYS> {
     pub fn new(of: &IcSites<S, WAYS>) -> Self {
         let all = if of.len == 0 { &[][..] } else { of.sites.get().map_or_else(|| of.allocate(), |s| s) };
@@ -156,6 +162,14 @@ impl<S: IcSlot, const WAYS: usize> IcCopies<S, WAYS> {
             0 => &raw const (*of).first,
             k => (*of).more.get().map_or(std::ptr::null(), |w| &w[k]),
         }
+    }
+
+    /// Whether the site has seen one thing only.
+    ///
+    /// # Safety
+    /// `first` comes from [`IcCopies::at`].
+    pub unsafe fn one(first: *const Cell<S>) -> bool {
+        !(*first).get().is_empty() && (*first.cast::<Copied<S, WAYS>>()).site.more.get().is_none()
     }
 }
 

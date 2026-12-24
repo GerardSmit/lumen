@@ -23,6 +23,11 @@ pub enum MathOp<U, B> {
     Trunc,
     /// 1 when the operand is a finite integer, else 0.
     Whole,
+    /// To the nearest whole number, up from halfway between two, a zero keeping its sign.
+    HalfUp,
+    /// The sine and the cosine of [`lumen_common::float::trig`], which the function computes.
+    Sin(U),
+    Cos(U),
     /// A pure function.
     Call(U),
     /// NaN if either is, and -0 below +0.
@@ -59,7 +64,11 @@ impl F64Op {
             MathOp::Ceil => x.ceil(),
             MathOp::Trunc => x.trunc(),
             MathOp::Whole => ((x - x.trunc()) == 0.0) as u8 as f64,
-            MathOp::Call(f) => f(x),
+            MathOp::HalfUp => {
+                let below = x.floor();
+                (if x - below >= 0.5 { below + 1.0 } else { below }).copysign(x)
+            }
+            MathOp::Sin(f) | MathOp::Cos(f) | MathOp::Call(f) => f(x),
             MathOp::Min => Extremum::Min.ieee_f64(x, y),
             MathOp::Max => Extremum::Max.ieee_f64(x, y),
             MathOp::Select { op, swap: false } => if op.num(x, y) { x } else { y },

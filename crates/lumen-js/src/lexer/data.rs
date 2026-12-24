@@ -7,6 +7,9 @@ use lumen_common::json;
 /// How many constants a literal has to hold.
 const MANY: usize = 32;
 
+/// How long a literal is at least that another thread starts to read right away.
+const LONG: usize = 1 << 15;
+
 /// How often on average a byte is read for nothing before no more literals are tried.
 const TRIES: usize = 8;
 
@@ -64,10 +67,23 @@ impl Lexer<'_> {
         let text = &rest[..len];
         let lines = text.bytes().filter(|&b| b == b'\n').count() as u32;
         self.pos += len;
-        self.push(Tok::Data(Packed::new(std::sync::Arc::new(text.to_owned()))));
+        self.push(Tok::Data(Packed::new(std::sync::Arc::new(spelled(text)))));
         self.line += lines;
         true
     }
+}
+
+fn spelled(text: &str) -> json::Spelled {
+    use lumen_os::parallel::Ahead;
+    type Read = Ahead<std::sync::Arc<String>, Option<json::Tape>>;
+    if text.len() < LONG || !Read::helps() {
+        return json::Spelled::new(text);
+    }
+    json::Spelled::ahead(text, |text| {
+        let read = Read::new(|text| json::Tape::read(&text, json::Options::LITERAL).ok());
+        let at = read.add(text);
+        move || read.take(at).flatten()
+    })
 }
 
 /// Counts the constants of a literal, and fails at what evaluation would have to treat specially.

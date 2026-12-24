@@ -810,116 +810,69 @@ impl<'a> json::Sink<'a> for JsSink<'_, 'a> {
     }
 }
 
-/// What a large literal of constants in a program makes (see `Expr::Data`).
-pub(crate) fn literal(i: &mut Interp, text: &str) -> Result<Value, Value> {
-    let js = JsSink::new(i, text);
-    let mut sink = LiteralSink { js, names: Vec::new(), values: Vec::new(), last: Rc::default(), templates: Default::default() };
-    json::Parser::new(text, json::Options::LITERAL).document(&mut sink)
+/// What a large literal of constants in a program makes (see `Expr::Data`). Its objects are made as
+/// those of other literals are, from a template with room for all their fields.
+pub(crate) fn literal(i: &mut Interp, spelled: &json::Spelled) -> Result<Value, Value> {
+    let tape = spelled.values().map_err(|e| parse_error(i, spelled, e))?;
+    let mut texts = vec![Value::Undefined; tape.texts()];
+    let mut names: Vec<Option<Rc<str>>> = vec![None; tape.texts()];
+    let mut alike: Vec<Option<Alike>> = (0..tape.kinds()).map(|_| None).collect();
+    let mut values: Vec<Value> = Vec::new();
+    for item in tape.items() {
+        let value = match *item {
+            json::Item::Null => Value::Null,
+            json::Item::Bool(b) => Value::Bool(b),
+            json::Item::Number(n) => Value::Num(n),
+            json::Item::Text(at) => {
+                let text = &mut texts[at as usize];
+                if matches!(text, Value::Undefined) {
+                    *text = i.program_text(tape.text(at));
+                }
+                text.clone()
+            }
+            json::Item::List(count) => {
+                let items = values.drain(values.len() - count as usize..).collect();
+                i.make_array(items)
+            }
+            json::Item::Object(kind) => {
+                let alike = alike[kind as usize].get_or_insert_with(|| {
+                    let name = |&at: &u32| names[at as usize].get_or_insert_with(|| Rc::from(tape.text(at))).clone();
+                    Alike::new(tape.keys(kind).iter().map(name).collect())
+                });
+                let from = values.len() - alike.keys.len();
+                if alike.plain {
+                    i.make_plain_object_templated(&alike.props, &alike.keys, values.drain(from..))
+                } else {
+                    let on = i.new_object();
+                    let mut object = on.borrow_mut();
+                    for (key, value) in alike.keys.iter().zip(values.drain(from..)) {
+                        object.props.insert(key.clone(), Property::plain(value));
+                    }
+                    drop(object);
+                    Value::Obj(on)
+                }
+            }
+        };
+        values.push(value);
+    }
+    Ok(values.pop().unwrap_or(Value::Undefined))
 }
 
-/// The keys of objects, and the shape they share once the first is made.
-#[derive(Default)]
+/// The keys of objects of a literal, and the shape they share once the first is made.
 struct Alike {
     keys: Box<[Rc<str>]>,
     props: std::cell::OnceCell<crate::value::Props>,
+    /// They can have a template.
+    plain: bool,
 }
 
-/// [`JsSink`] for a literal of the program. Its objects are made as those of other literals are,
-/// from a template with room for all their fields, and its short strings are shared.
-struct LiteralSink<'i, 'a> {
-    js: JsSink<'i, 'a>,
-    /// The keys and values of the objects and arrays being read, the innermost ones last.
-    names: Vec<Rc<str>>,
-    values: Vec<Value>,
-    last: Rc<Alike>,
-    templates: crate::fasthash::FastMap<Box<[Rc<str>]>, Rc<Alike>>,
-}
-
-impl LiteralSink<'_, '_> {
-    /// The template of objects with the last keys from `from` on, if they can have one.
-    fn alike(&mut self, from: usize) -> Option<Rc<Alike>> {
+impl Alike {
+    fn new(keys: Box<[Rc<str>]>) -> Alike {
         const MOST: usize = 16;
-        let names = &self.names[from..];
-        if names.len() == self.last.keys.len() && names.iter().zip(&self.last.keys).all(|(a, b)| Rc::ptr_eq(a, b)) {
-            return Some(self.last.clone()).filter(|_| !names.is_empty());
-        }
-        if !self.templates.contains_key(names) {
-            let index = |name: &str| !name.is_empty() && name.bytes().all(|c| c.is_ascii_digit());
-            let plain = |(k, name): (usize, &Rc<str>)| !index(name) && !names[..k].contains(name);
-            if names.is_empty() || names.len() > MOST || !names.iter().enumerate().all(plain) {
-                return None;
-            }
-            let alike = Alike { keys: names.into(), ..Alike::default() };
-            self.templates.insert(names.into(), Rc::new(alike));
-        }
-        self.last = self.templates.get(names)?.clone();
-        Some(self.last.clone())
-    }
-}
-
-impl<'a> json::Sink<'a> for LiteralSink<'_, 'a> {
-    type Value = Value;
-    type Key = Rc<str>;
-    /// Where its keys and its values start.
-    type Object = (usize, usize);
-    type Array = usize;
-    type Error = Value;
-
-    fn error(&mut self, e: json::Error) -> Value {
-        self.js.error(e)
-    }
-    fn enter(&mut self, array: bool) -> Result<(), Value> {
-        self.js.enter(array)
-    }
-    fn null(&mut self) -> Result<Value, Value> {
-        self.js.null()
-    }
-    fn bool(&mut self, b: bool) -> Result<Value, Value> {
-        self.js.bool(b)
-    }
-    fn number(&mut self, n: json::Number<'a>) -> Result<Value, Value> {
-        self.js.number(n)
-    }
-    fn string(&mut self, s: json::Str<'a>) -> Result<Value, Value> {
-        Ok(self.js.i.program_text(&js_text(s)))
-    }
-    fn constant(&mut self, c: json::Constant) -> Result<Value, Value> {
-        self.js.constant(c)
-    }
-    fn object(&mut self) -> Result<Self::Object, Value> {
-        Ok((self.names.len(), self.values.len()))
-    }
-    fn key(&mut self, s: json::Str<'a>) -> Result<Rc<str>, Value> {
-        self.js.key(s)
-    }
-    #[inline]
-    fn member(&mut self, _: &mut Self::Object, key: Rc<str>, v: Value) -> Result<(), Value> {
-        self.names.push(key);
-        self.values.push(v);
-        Ok(())
-    }
-    fn end_object(&mut self, (names, values): Self::Object) -> Result<Value, Value> {
-        if let Some(alike) = self.alike(names) {
-            self.names.truncate(names);
-            return Ok(self.js.i.make_plain_object_templated(&alike.props, &alike.keys, self.values.drain(values..)));
-        }
-        let mut on = self.js.object()?;
-        for (key, v) in self.names.drain(names..).zip(self.values.drain(values..)) {
-            self.js.member(&mut on, key, v)?;
-        }
-        self.js.end_object(on)
-    }
-    fn array(&mut self) -> Result<usize, Value> {
-        Ok(self.values.len())
-    }
-    #[inline]
-    fn element(&mut self, _: &mut usize, v: Value) -> Result<(), Value> {
-        self.values.push(v);
-        Ok(())
-    }
-    fn end_array(&mut self, from: usize) -> Result<Value, Value> {
-        let items = self.values.drain(from..).collect();
-        self.js.end_array(items)
+        let index = |name: &str| !name.is_empty() && name.bytes().all(|c| c.is_ascii_digit());
+        let plain = |(k, name): (usize, &Rc<str>)| !index(name) && !keys[..k].contains(name);
+        let plain = !keys.is_empty() && keys.len() <= MOST && keys.iter().enumerate().all(plain);
+        Alike { keys, props: Default::default(), plain }
     }
 }
 
