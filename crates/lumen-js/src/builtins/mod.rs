@@ -7148,41 +7148,64 @@ pub(crate) fn is_generator(v: &Value) -> bool {
 /// A step of `iterator` by its function `next`, when that resumes a generator: its value, or the result
 /// object it passed on. `None` for another iterator.
 pub(crate) fn generator_step(i: &mut Interp, iterator: &Value, next: &Value) -> Option<Result<Result<Option<Value>, Value>, Value>> {
-    native_of(next.as_obj()?).filter(|&f| is_native(f, generator_next))?;
-    let given = resume_generator(i, iterator, crate::coroutine::Resume::Next(Value::Undefined));
-    Some(given.map(|given| match given {
+    Some(generator_sent(i, iterator, next, Value::Undefined)?.map(|given| match given {
         Given::Object(result) => Err(result),
         Given::Value(v) => Ok(Some(v)),
         Given::End(_) => Ok(None),
     }))
 }
 
+/// [`generator_step`] of a generator parked in the most usual way, with `v` sent, which holds what came of it
+/// then. `None`, with nothing done, for any other.
+pub(crate) fn go_on(i: &mut Interp, iterator: &Value, next: &Value, v: &mut Value) -> Option<crate::coroutine::Went> {
+    native_of(next.as_obj()?).filter(|&f| is_native(f, generator_next))?;
+    body_of(iterator)?.with(|body| body.go_on(i, v))?
+}
+
+/// The body of a generator.
+fn body_of(generator: &Value) -> Option<Rc<crate::coroutine::Suspended>> {
+    match &generator.as_obj()?.borrow().call {
+        Callable::Generator(body) => Some(body.clone()),
+        _ => None,
+    }
+}
+
 /// What a generator gives when it stops.
-enum Given {
+pub(crate) enum Given {
     /// The result of an iterator that it goes over.
     Object(Value),
     Value(Value),
     End(Value),
 }
 
+/// What `iterator` gives when its function `next` is called with `v`, when that resumes a generator.
+pub(crate) fn generator_sent(i: &mut Interp, iterator: &Value, next: &Value, v: Value) -> Option<Result<Given, Value>> {
+    native_of(next.as_obj()?).filter(|&f| is_native(f, generator_next))?;
+    Some(resume_generator(i, iterator, crate::coroutine::Resume::Next(v)))
+}
+
 fn resume_generator(i: &mut Interp, this: &Value, signal: crate::coroutine::Resume) -> Result<Given, Value> {
     use crate::coroutine::{Resume, Suspend};
-    let body = match this {
-        Value::Obj(o) => match &o.borrow().call {
-            Callable::Generator(body) => Some(body.clone()),
-            _ => None,
-        },
-        _ => None,
-    };
-    let Some(body) = body else {
+    let Some(body) = body_of(this) else {
         return Err(i.make_error("TypeError", "Generator method called on a non-generator"));
     };
-    let ran = body.with(|body| match (body.done(), signal) {
+    let ran = body.with(|body| {
+        let signal = match signal {
+            Resume::Next(mut v) => match body.go_on(i, &mut v) {
+                Some(crate::coroutine::Went::Yielded) => return Suspend::Yield(v),
+                Some(crate::coroutine::Went::Awaits) => return Suspend::Await(v),
+                Some(crate::coroutine::Went::Returned) => return Suspend::Done(v),
+                Some(crate::coroutine::Went::Threw) => return Suspend::Throw(v),
+                None => Resume::Next(v),
+            },
+            signal => signal,
+        };
+        match (body.done(), signal) {
         (true, Resume::Throw(e)) => Suspend::Throw(e),
         (true, Resume::Return(v)) => Suspend::Done(v),
         (true, Resume::Next(_)) => Suspend::Done(Value::Undefined),
         (false, signal) => body.resume(i, signal),
-    });
+    }});
     let Some(suspend) = ran else {
         return Err(i.make_error("TypeError", "Generator is already running"));
     };

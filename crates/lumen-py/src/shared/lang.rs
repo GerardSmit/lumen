@@ -929,6 +929,10 @@ impl Lang for Interp {
         true
     }
 
+    fn ext_suspends(insn: &Insn) -> bool {
+        insn.opcode() == YIELD
+    }
+
     fn ext_len(op: u8, _word: u32) -> usize {
         super::ext::ext_len(op)
     }

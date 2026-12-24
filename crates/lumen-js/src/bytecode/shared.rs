@@ -534,6 +534,14 @@ pub(crate) fn enter_root(i: &mut Interp, chunk: &Chunk, env: Env) {
     i.vm_shared.push_frame(Frame::root(chunk, env));
 }
 
+/// [`enter_root`] with an environment that outlives the frame.
+///
+/// # Safety
+/// `env` stays as it is until [`leave_root`].
+pub(crate) unsafe fn enter_root_in(i: &mut Interp, chunk: &Chunk, env: &Env) {
+    i.vm_shared.push_frame(Frame { chunk, env: std::mem::ManuallyDrop::new(std::ptr::read(env)), bits: 0, saved_nt: None });
+}
+
 pub(crate) fn leave_root(i: &mut Interp) {
     drop(i.vm_shared.pop_frame());
 }

@@ -27,6 +27,7 @@ use std::sync::Mutex;
 
 use crate::interpreter::Interp;
 use crate::value::Value;
+pub(crate) use lumen_vm::bytecode::Went;
 use lumen_vm::exec::Resumable;
 
 /// Driver → generator: resume the body (`next(v)`, `return(v)`, `throw(e)` at the suspended
@@ -189,6 +190,22 @@ impl Coroutine {
         if let Some(saved) = saved_realm { i.restore_realm(&saved); }
         s
     }
+    /// [`Coroutine::resume`] with `next(v)`, where that goes the most usual way: what came of it is in `v`
+    /// then. `None`, with nothing done, for another.
+    #[cfg(feature = "compiler")]
+    pub(crate) fn go_on(&mut self, i: &mut Interp, v: &mut Value) -> Option<Went> {
+        let Coroutine::Ir(c) = self else { return None };
+        if !c.started() || matches!(c.frame, crate::interpreter::stack_trace::ResumeFrame::Script(_)) {
+            return None;
+        }
+        let pushed = i.enter_resume_frame(&c.frame, true);
+        let went = i.with_script_entry(|i| c.go_on(i, v));
+        i.leave_resume_frame(pushed);
+        went
+    }
+    #[cfg(not(feature = "compiler"))]
+    pub(crate) fn go_on(&mut self, _: &mut Interp, _: &mut Value) -> Option<Went> { None }
+
     /// The frame (function or module body) the body's resumes run under.
     pub(crate) fn set_frame(&mut self, frame: crate::interpreter::stack_trace::ResumeFrame) {
         match self {

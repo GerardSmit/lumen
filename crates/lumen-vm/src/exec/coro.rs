@@ -182,6 +182,24 @@ impl<F> Coroutine<F> {
         self.frame.take()
     }
 
+    /// Run the frame of a suspended body with `f`, which tells whether the body ended, instead of with
+    /// [`Coroutine::resume`]. `None` where it is not suspended.
+    #[inline]
+    pub fn again<H: ?Sized, V: Default, R>(&mut self, host: &mut H, f: impl FnOnce(&mut H, &mut F) -> (R, bool)) -> Option<R>
+    where
+        F: Body<H, V>,
+    {
+        let frame = self.frame.as_mut().filter(|_| self.phase == Phase::Suspended)?;
+        self.phase = Phase::Running;
+        let (r, ended) = f(host, frame);
+        if !ended {
+            self.phase = Phase::Suspended;
+        } else if let Some(f) = self.finish() {
+            f.release(host);
+        }
+        Some(r)
+    }
+
     /// Run the body to its next suspension: the shared resume protocol over a [`Body`] frame.
     ///
     /// Done answers `Done(V::default())`. Created takes a `Next` as the start (its value is

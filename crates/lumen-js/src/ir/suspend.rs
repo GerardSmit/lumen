@@ -1,11 +1,11 @@
 //! Generators and asynchronous functions whose bodies Lumen IR wrote. The body runs on a thread of
 //! the shared loop of its own, which parks at each `yield` and `await` and continues where it
 //! stopped when the generator or the promise resumes it.
-use lumen_vm::bytecode::{Insn, Op as B};
+use lumen_vm::bytecode::{go_on, Insn, Op as B, Went};
 use lumen_vm::exec::{Body, Delivery};
 
 use super::runtime::code;
-use crate::bytecode::shared::{body_ended, body_thread, enter_root, leave_root, take_abrupt, FnBody, JsLang, JsThread};
+use crate::bytecode::shared::{body_ended, body_thread, enter_root_in, leave_root, take_abrupt, FnBody, JsLang, JsThread};
 use crate::coroutine::{Resume, Suspend};
 use crate::interpreter::stack_trace::ResumeFrame;
 use crate::interpreter::{Abrupt, Env, Interp};
@@ -44,6 +44,8 @@ struct IrBody {
     yielded: bool,
     /// The value of a `return()` is awaited.
     returning: bool,
+    /// Where it was parked last, and the instruction there with its start.
+    last: Option<(usize, (usize, Insn))>,
 }
 
 /// The completion of a thrown value: a `Value::Empty` stands for the one the shared loop kept.
@@ -85,6 +87,7 @@ impl IrCoro {
                 unwraps: kind.async_generator,
                 yielded: false,
                 returning: false,
+                last: None,
             }),
             frame: ResumeFrame::default(),
         })
@@ -92,6 +95,44 @@ impl IrCoro {
 
     pub(crate) fn resume(&mut self, i: &mut Interp, signal: Resume) -> Suspend {
         self.body.resume(i, signal)
+    }
+
+    /// [`IrCoro::resume`] with `next(v)` where the body goes on in the most usual way: what came of it is in
+    /// `v` then. `None`, with nothing done, for another.
+    pub(crate) fn go_on(&mut self, i: &mut Interp, v: &mut Value) -> Option<Went> {
+        let f = self.body.frame_mut()?;
+        if f.unwraps || f.returning {
+            return None;
+        }
+        let (start, insn) = f.parked()?;
+        if insn.op() == Some(B::Yield) || insn.opcode() == code::AWAIT {
+            return self.body.again(i, |i, f| f.go_on(i, v));
+        }
+        if insn.opcode() != code::DELEGATE {
+            return None;
+        }
+        // The generator that it goes over gives its values to whoever resumes this one, without a round of
+        // `yield*` for each.
+        let record = f.th.frame_reg_mut(0, insn.b())?;
+        let [iterator, next, _] = super::runtime::record(record)?;
+        let went = crate::builtins::go_on(i, &iterator, &next, v)?;
+        if went == Went::Yielded {
+            return Some(went);
+        }
+        self.body.again(i, |i, f| {
+            let Went::Returned = went else {
+                f.th.deliver_resume(&[]);
+                return f.went(i, Some(std::mem::take(v)), v);
+            };
+            if let Some(r) = f.th.frame_reg_mut(0, insn.b()) {
+                super::runtime::set_state(r, Value::Num(super::runtime::ENDED));
+            }
+            if let Some(r) = f.th.frame_reg_mut(0, insn.a()) {
+                *r = std::mem::take(v);
+            }
+            f.th.set_parked_pc(start);
+            f.went(i, None, v)
+        })
     }
 
     pub(crate) fn done(&self) -> bool {
@@ -104,12 +145,67 @@ impl IrCoro {
 }
 
 impl IrBody {
+    /// `run` with what the interpreter keeps for the function that runs set for the body.
+    #[inline]
+    fn within<R>(&mut self, i: &mut Interp, run: impl FnOnce(&mut Interp, &mut JsThread) -> R) -> R {
+        let saved_strict = std::mem::replace(&mut i.strict, self.strict);
+        let saved_tco = std::mem::replace(&mut i.tco_ok, false);
+        let saved_target = std::mem::replace(&mut i.new_target, Value::Undefined);
+        // SAFETY: the body keeps its environment.
+        unsafe { enter_root_in(i, self.closure.proto.data.chunk(), &self.env) };
+        let r = run(i, &mut self.th);
+        leave_root(i);
+        i.strict = saved_strict;
+        i.tco_ok = saved_tco;
+        i.new_target = saved_target;
+        r
+    }
+
+    /// [`IrCoro::go_on`], where the parked instruction takes `v`; and whether the body ended.
+    fn go_on(&mut self, i: &mut Interp, v: &mut Value) -> (Went, bool) {
+        let went = self.within(i, |i, th| go_on(JsLang::of(i), th, v));
+        self.ended(i, went, v)
+    }
+
+    /// [`IrBody::go_on`] with nothing to take but, if there is one, what is thrown there.
+    fn went(&mut self, i: &mut Interp, pending_throw: Option<Value>, v: &mut Value) -> (Went, bool) {
+        let s = self.within(i, |i, th| <JsThread as Body<JsLang, Value>>::run(th, JsLang::of(i), pending_throw));
+        let (first, went) = match s {
+            Suspend::Yield(x) => (x, Went::Yielded),
+            Suspend::Await(x) => (x, Went::Awaits),
+            Suspend::Done(x) => (x, Went::Returned),
+            Suspend::Throw(x) => (x, Went::Threw),
+        };
+        *v = first;
+        self.ended(i, went, v)
+    }
+
+    #[inline]
+    fn ended(&mut self, i: &mut Interp, mut went: Went, v: &mut Value) -> (Went, bool) {
+        self.yielded = went == Went::Yielded;
+        if went == Went::Threw {
+            (*v, went) = match thrown(i, std::mem::take(v)) {
+                Abrupt::Throw(e) => match returned(&e) {
+                    Some(v) => (v, Went::Returned),
+                    None => (e, Went::Threw),
+                },
+                _ => (Value::Undefined, Went::Returned),
+            };
+        }
+        (went, matches!(went, Went::Returned | Went::Threw))
+    }
+
     /// The instruction the body is parked at, and where it starts.
-    fn parked(&self) -> Option<(usize, Insn)> {
+    fn parked(&mut self) -> Option<(usize, Insn)> {
         let after = self.th.parked_pc()?;
+        if let Some((_, found)) = self.last.filter(|l| l.0 == after) {
+            return Some(found);
+        }
         let proto = &self.closure.proto;
         let start = proto.insn_start(after.checked_sub(1)?);
-        Some((start, proto.insn(start)?))
+        let found = (start, proto.insn(start)?);
+        self.last = Some((after, found));
+        Some(found)
     }
 }
 
@@ -165,25 +261,12 @@ impl Body<Interp, Value> for IrBody {
     }
 
     fn run(&mut self, i: &mut Interp, pending_throw: Option<Value>) -> Suspend {
-        let saved_strict = std::mem::replace(&mut i.strict, self.strict);
-        let saved_tco = std::mem::replace(&mut i.tco_ok, false);
-        let saved_target = std::mem::replace(&mut i.new_target, Value::Undefined);
-        enter_root(i, self.closure.proto.data.chunk(), self.env.clone());
-        let s = <JsThread as Body<JsLang, Value>>::run(&mut self.th, JsLang::of(i), pending_throw);
-        leave_root(i);
-        i.strict = saved_strict;
-        i.tco_ok = saved_tco;
-        i.new_target = saved_target;
-        self.yielded = matches!(s, Suspend::Yield(_));
-        match s {
-            Suspend::Throw(v) => match thrown(i, v) {
-                Abrupt::Throw(e) => match returned(&e) {
-                    Some(v) => Suspend::Done(v),
-                    None => Suspend::Throw(e),
-                },
-                _ => Suspend::Done(Value::Undefined),
-            },
-            other => other,
+        let mut v = Value::Undefined;
+        match self.went(i, pending_throw, &mut v).0 {
+            Went::Yielded => Suspend::Yield(v),
+            Went::Awaits => Suspend::Await(v),
+            Went::Returned => Suspend::Done(v),
+            Went::Threw => Suspend::Throw(v),
         }
     }
 

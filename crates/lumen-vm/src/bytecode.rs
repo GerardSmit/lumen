@@ -79,7 +79,7 @@ pub use proto::Inlined;
 #[cfg(feature = "hosted")]
 pub use run::Exit;
 #[cfg(feature = "hosted")]
-pub use thread::{call, call1, call1_on, call_closure, call_closure_with, coroutine, run, FrameInfo, Rets, Thread, DEFAULT_MAX_DEPTH};
+pub use thread::{go_on, Went, call, call1, call1_on, call_closure, call_closure_with, coroutine, run, FrameInfo, Rets, Thread, DEFAULT_MAX_DEPTH};
 
 /// What a loop over a sequence whose steps give the index of the element alone has more in its position than
 /// that index.

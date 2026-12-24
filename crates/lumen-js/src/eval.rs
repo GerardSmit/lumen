@@ -1512,14 +1512,19 @@ impl Interp {
             },
             None => self.call(next.clone(), iter.clone(), &[])?,
         };
+        self.iterator_result(&res)
+    }
+
+    /// The value that the result object `res` of an iterator holds, `None` for that of the end.
+    pub(crate) fn iterator_result(&mut self, res: &Value) -> Result<Option<Value>, Abrupt> {
         if !matches!(res, Value::Obj(_)) {
             return Err(self.throw("TypeError", "iterator result is not an object"));
         }
-        let done = self.get_member(&res, "done")?;
+        let done = self.get_member(res, "done")?;
         if self.to_boolean(&done) {
             Ok(None)
         } else {
-            Ok(Some(self.get_member(&res, "value")?))
+            Ok(Some(self.get_member(res, "value")?))
         }
     }
     /// IteratorStep of a Map/Set iterator driven by the intrinsic Map/Set Iterator `next`: the
