@@ -727,13 +727,7 @@ impl<'c, 'a> Fx<'c, 'a> {
                         self.b.emit(Op::InstanceOf { dst: c, src: exc, class: cls });
                         self.b.branch(c, false, next);
                     }
-                    if let Some(n) = &h.name {
-                        self.name_store(n, exc)?;
-                    }
-                    self.stmts(&h.body)?;
-                    if let Some(n) = &h.name {
-                        self.name_del(n)?;
-                    }
+                    self.clause(h, exc)?;
                     self.b.jump(done);
                 }
                 Some(rem) => {
@@ -745,13 +739,7 @@ impl<'c, 'a> Fx<'c, 'a> {
                     let c = self.b.reg();
                     self.b.emit(Op::Truth { dst: c, src: matched, negate: false });
                     self.b.branch(c, false, next);
-                    if let Some(n) = &h.name {
-                        self.name_store(n, matched)?;
-                    }
-                    self.stmts(&h.body)?;
-                    if let Some(n) = &h.name {
-                        self.name_del(n)?;
-                    }
+                    self.clause(h, matched)?;
                 }
             }
             self.b.bind(next);
@@ -769,6 +757,22 @@ impl<'c, 'a> Fx<'c, 'a> {
         self.b.bind(done);
         let _ = self.b.begin_last();
         self.handled_set(prev);
+        self.b.end_last();
+        Ok(())
+    }
+
+    /// The body of the clause `h`, with its name for the exception in `exc`. The name is gone after it,
+    /// however it ends and whatever it did with the name.
+    fn clause(&mut self, h: &'a ExceptHandler, exc: Reg) -> R<()> {
+        let Some(name) = &h.name else { return self.stmts(&h.body) };
+        self.name_store(name, exc)?;
+        self.b.open_finally();
+        self.stmts(&h.body)?;
+        let _ = self.b.begin_last();
+        let none = self.b.reg();
+        self.b.constant(none, Const::Nil);
+        self.name_store(name, none)?;
+        self.name_del(name)?;
         self.b.end_last();
         Ok(())
     }
