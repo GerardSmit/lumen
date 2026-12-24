@@ -102,6 +102,7 @@ struct Cause {
     spot: Spot,
     another_way: Rc<Cell<bool>>,
     way: Option<(*const Cell<Sample>, bool)>,
+    leaves: bool,
     polls: bool,
 }
 
@@ -118,6 +119,8 @@ pub(super) struct Miss {
     /// The guard is of a way a branch never went: the branch's sample, which the code keeps, and
     /// whether the way is its jump.
     way: Option<(*const Cell<Sample>, bool)>,
+    /// The way of the branch is one that the function in place does not have there.
+    leaves: bool,
     /// No guard: a loop polls.
     polls: bool,
     code: Rc<Misses>,
@@ -337,7 +340,7 @@ impl Stretching {
 
     /// What a guard of the instruction evaluated that fails is put down to.
     fn cause(&self, way: Option<(*const Cell<Sample>, bool)>, polls: bool) -> Cause {
-        Cause { spot: self.now.spot.clone(), another_way: self.now.another_way.clone(), way, polls }
+        Cause { spot: self.now.spot.clone(), another_way: self.now.another_way.clone(), way, leaves: false, polls }
     }
 
     /// How much there is of what evaluation adds to, for [`Stretching::back_to`].
@@ -443,7 +446,7 @@ impl Miss {
 
     /// How often code was compiled again for this. (A way that a branch went is known from then on.)
     fn times(&self) -> u32 {
-        if self.way.is_some() { 0 } else { self.spot.level.into() }
+        if self.way.is_some() || self.leaves { 0 } else { self.spot.level.into() }
     }
 }
 
@@ -476,9 +479,9 @@ impl Misses {
             match m.way {
                 // SAFETY: the prototype of the branch is there.
                 Some((sample, jumped)) if home.lives() => note_new_way(unsafe { &*sample }, jumped),
-                Some(_) => {}
+                None if m.leaves && wears => home.leave(*pc),
                 None if wears => home.wear(*pc, if m.another_way.get() { level + 1 } else { TRIES as u8 }),
-                None => {}
+                _ => {}
             }
             if !name.is_empty() {
                 all += &format!("{}{name}@{pc}", if all.is_empty() { "" } else { ", " });
@@ -996,15 +999,27 @@ impl<L: Lang> Tr<'_, '_, L> {
         b
     }
 
+    /// The block to go to in state `s` when the branch evaluated goes where the function in place does not
+    /// have it here.
+    pub(super) fn uncovered_way(&mut self, body: &Body<'_, L>, s: &State) -> Block {
+        if !self.stretch.on {
+            return body.bail.get();
+        }
+        let b = self.fb.create_block();
+        let cause = Cause { leaves: true, ..self.stretch.cause(None, false) };
+        self.stretch.blamed.push((b, s.point, cause));
+        b
+    }
+
     /// What counts the guards that fail for `cause`.
     fn miss(&mut self, cause: Cause) -> *const Miss {
-        let Cause { spot, another_way, way, polls } = cause;
+        let Cause { spot, another_way, way, leaves, polls } = cause;
         let code = if polls {
             Rc::new(Misses { of: Cell::new(self.p.at() as usize), told: Cell::new(true), ..Misses::default() })
         } else {
             self.stretch.misses.clone()
         };
-        let miss = Rc::new(Miss { count: Cell::new(0), most: self.stretch.most, spot, lost: Cell::new(0), another_way, way, polls, code });
+        let miss = Rc::new(Miss { count: Cell::new(0), most: self.stretch.most, spot, lost: Cell::new(0), another_way, way, leaves, polls, code });
         if !polls {
             self.stretch.misses.sites.borrow_mut().push(Rc::downgrade(&miss));
         }

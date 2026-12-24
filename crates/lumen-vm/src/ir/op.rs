@@ -338,6 +338,8 @@ pub enum Op {
     ArgCount { dst: Reg },
     /// The class whose construction called the running function, or NIL for an ordinary call.
     NewTarget { dst: Reg },
+    /// The function that runs: the value that was called.
+    Running { dst: Reg },
 
     // Types.
     /// From here on, the value in `reg` has this type. Without `proven` that is checked.
@@ -448,7 +450,8 @@ impl Op {
         match self {
             Self::Nop | Self::Reached | Self::Leave | Self::Fail { .. } | Self::Line { .. } | Self::Jump { .. } => {}
             Self::Const { dst, .. } | Self::Literal { dst, .. } | Self::GetCapture { dst, .. } | Self::GetCapturedCell { dst, .. }
-            | Self::NewSized { dst, .. } | Self::GetPath { dst, .. } | Self::GetGlobal { dst, .. } | Self::RestList { dst, .. } | Self::ArgCount { dst } | Self::NewTarget { dst } => f(*dst, true),
+            | Self::NewSized { dst, .. } | Self::GetPath { dst, .. } | Self::GetGlobal { dst, .. } | Self::RestList { dst, .. } | Self::ArgCount { dst } | Self::NewTarget { dst }
+            | Self::Running { dst } => f(*dst, true),
             Self::Copy { dst, src } | Self::NewCell { dst, src } | Self::Negate { dst, src } | Self::Invert { dst, src }
             | Self::Truth { dst, src, .. } | Self::IsKind { dst, src, .. } | Self::Convert { dst, src, .. } | Self::Length { dst, src }
             | Self::CopyValue { dst, src } | Self::GetPrototype { dst, src } | Self::Iterate { dst, src, .. }

@@ -121,6 +121,7 @@ impl<L: Lang> Out<'_, L> {
             Op::GetCapture { dst, index } => { self.b.abc(B::GetUpval, byte(*dst)?, byte(*index)?, 0); }
             Op::GetCapturedCell { dst, index } => { self.b.abc(B::GetUpvalCell, byte(*dst)?, byte(*index)?, 0); }
             Op::SetCapturedCell { index, src } => { self.b.abc(B::SetUpvalCell, byte(*src)?, byte(*index)?, 0); }
+            Op::Running { dst } => { self.b.abc(B::Running, byte(*dst)?, 0, 0); }
             Op::Closure { dst, function, captures } => self.write_closure(byte(*dst)?, *function, captures)?,
             Op::GetGlobal { dst, name, optional: false } => {
                 let k = self.constant(name)?;

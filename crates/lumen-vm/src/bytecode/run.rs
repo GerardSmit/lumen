@@ -227,14 +227,14 @@ pub(super) unsafe fn enter_tail<L: Lang>(
     hold: usize,
 ) -> Result<bool, L::Value> {
     // An argument may point into storage owned by this
-    // activation. Reserve one hidden slot below the new
-    // base, independent of fixed/variadic argument count.
+    // activation. Reserve one hidden slot below the
+    // function, independent of fixed/variadic argument count.
     let base = th.frames.last().unwrap_unchecked().base as usize;
     let owner = (hold != 0).then(|| th.stack[base + hold - 1].clone());
     let mut f = th.frames.pop().unwrap_unchecked();
     th.handlers.truncate(f.handlers as usize);
     let result = f.func as usize;
-    let dst = result + usize::from(owner.is_some());
+    let dst = result + if owner.is_some() { 2 } else { 0 };
     // Keep the old closure valid in case a safepoint
     // raises while the old frame still has to unwind.
     let previous = std::mem::take(&mut th.stack[result]);
@@ -252,11 +252,10 @@ pub(super) unsafe fn enter_tail<L: Lang>(
     match enter_as(lang, th, c, dst, nargs, f.want, true) {
         Ok(native) => {
             if let Some(owner) = owner {
-                // enter may have grown the stack. Put the
-                // function back in the caller's result slot
-                // and keep the owner where it used to be.
-                let callee = std::mem::replace(&mut th.stack[dst], owner);
-                th.stack[result] = callee;
+                // enter may have grown the stack. The function
+                // is in the caller's result slot as well.
+                th.stack[result] = th.stack[dst].clone();
+                th.stack[result + 1] = owner;
                 th.frames.last_mut().unwrap_unchecked().func = f.func;
             }
             drop(previous);
@@ -821,9 +820,13 @@ impl<L: Lang> FrameOps<()> for Unwinder<'_, L> {
     fn pop_handler(&mut self) -> Option<Handler> {
         self.th.settle();
         let f = self.th.frames.last()?;
-        if self.th.handlers.len() > f.handlers as usize {
-            self.th.handlers.pop()
-        } else if L::FRAME_CATCH {
+        while self.th.handlers.len() > f.handlers as usize {
+            let h = self.th.handlers.pop()?;
+            if !self.exc.as_ref().is_some_and(|e| L::passes_handler(e, f.proto(), h.catch_pc)) {
+                return Some(h);
+            }
+        }
+        if L::FRAME_CATCH {
             let (catch_pc, reg) = L::frame_catch(f.proto())?;
             Some(Handler { catch_pc, stack_depth: f.base as usize + reg as usize })
         } else {
@@ -1505,6 +1508,7 @@ fn dispatch_loop<L: Lang>(
                     }
                     Op::GetUpval => set!(a_of(w), dup!(ups!().get_unchecked(b_of(w)))),
                     Op::GetUpvalCell => set!(a_of(w), L::cell_get(ups!().get_unchecked(b_of(w)))),
+                    Op::Running => set!(a_of(w), th.running_function().clone()),
                     Op::SetUpvalCell => {
                         let v = dup!(&r!(a_of(w)));
                         L::cell_set(ups!().get_unchecked(b_of(w)), v);

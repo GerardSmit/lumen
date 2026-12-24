@@ -1838,6 +1838,17 @@ impl Lower<'_, '_, '_> {
     /// The address of capture `index` of the running function, when it has captures. Otherwise
     /// control goes to `slow`.
     fn capture(&mut self, index: u32, slow: Block) -> Value {
+        let at = self.running_at();
+        let tag = self.b.load(MemKind::I32, at, abi::TAG_OFFSET as i32);
+        let reference = self.int(abi::REF);
+        let is_object = self.b.icmp(IntCC::Eq, tag, reference);
+        self.check(is_object, slow);
+        let function = self.b.load(MemKind::I64, at, abi::BITS_OFFSET as i32);
+        self.capture_at(function, index, slow)
+    }
+
+    /// The address of the word of the running function in its activation.
+    fn running_at(&mut self) -> Value {
         use std::mem::{offset_of, size_of};
         let stack = self.b.load(MemKind::I64, self.ctx, 0);
         let depth = self.b.load(MemKind::I64, stack, offset_of!(abi::CallStack, depth) as i32);
@@ -1846,13 +1857,8 @@ impl Lower<'_, '_, '_> {
         let below = self.b.binary(Bin::Isub, depth, one);
         let skip = self.b.binary(Bin::Imul, below, size);
         let frame = self.b.binary(Bin::Iadd, frames, skip);
-        let held = offset_of!(abi::Frame, function) as i32;
-        let tag = self.b.load(MemKind::I32, frame, held + abi::TAG_OFFSET as i32);
-        let reference = self.int(abi::REF);
-        let is_object = self.b.icmp(IntCC::Eq, tag, reference);
-        self.check(is_object, slow);
-        let function = self.b.load(MemKind::I64, frame, held + abi::BITS_OFFSET as i32);
-        self.capture_at(function, index, slow)
+        let held = self.b.iconst(Type::I64, offset_of!(abi::Frame, function) as i64);
+        self.b.binary(Bin::Iadd, frame, held)
     }
 
     /// The caller has proved the exact image function and its capture count.
@@ -3037,6 +3043,11 @@ impl Lower<'_, '_, '_> {
             Op::RestList { dst, tuple } => self.call(Service::RestList, r(dst), 0, 0, u32::from(*tuple))?,
             Op::ArgCount { dst } => self.call(Service::ArgCount, r(dst), 0, 0, 0)?,
             Op::NewTarget { dst } => self.call(Service::NewTarget, r(dst), 0, 0, 0)?,
+            Op::Running { dst } if self.cold() => self.call(Service::Running, r(dst), 0, 0, 0)?,
+            Op::Running { dst } => {
+                let at = self.running_at();
+                self.read_slot(r(dst), at, None, None)?;
+            }
 
             Op::ForPrep { at, exit } => {
                 self.call(Service::ForPrep, r(at), s, 0, 0)?;

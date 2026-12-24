@@ -19,7 +19,6 @@ use crate::bytecode::{Closure, Lang, Proto};
 pub(super) const MOST_PLACES: usize = 4;
 /// The arguments of a call on words, and the parameters of a function entered so.
 pub(super) const MOST_ARGS: usize = 16;
-pub(super) const MOST_PARAMS: usize = 8;
 
 /// In the word of [`Tail::at`] and [`Tail::late`]: the rest of it is the address of the [`CallSite`].
 pub(super) const ON_WORDS: u64 = 1 << 63;
@@ -291,7 +290,7 @@ pub(super) unsafe extern "C" fn h_enter_words<L: Lang>(f: *mut Frame<L>, given: 
         helpers::parts(f.sub(1));
     }
     let site = &*(*f).tail.call().expect("entered on words just now");
-    let mut all = [0; 2 + MOST_PARAMS];
+    let mut all = [0; 2 + MOST_ARGS];
     all[0] = (*f).tail.word_of(site.call.of);
     super::entry_on_words_failed(lang, &value::<L>(all[0]));
     std::ptr::copy_nonoverlapping(given, all.as_mut_ptr().add(1), 1 + count as usize);

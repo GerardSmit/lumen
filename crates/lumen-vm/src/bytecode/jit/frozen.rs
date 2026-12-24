@@ -257,8 +257,9 @@ pub(super) struct Frozen<L: Lang> {
     /// Its [`Proto::label`] where someone wants to know it.
     pub name: Arc<str>,
     pub home: Arc<Home>,
-    /// [`Home::worn`] as it was.
+    /// [`Home::worn`] and [`Home::leaves`] as they were.
     worn: Box<[(u32, u8)]>,
+    leaves: Box<[u32]>,
     pub nparams: u8,
     pub nupvals: u8,
     pub vararg: bool,
@@ -324,6 +325,7 @@ impl<L: Lang> Frozen<L> {
             consts: Lent(&*p.consts),
             name: if super::log_enabled() || super::dump_target().is_some() { p.label().into() } else { Arc::default() },
             worn: home.worn(),
+            leaves: home.leaves(),
             home,
             nparams: p.nparams,
             nupvals: p.nupvals,
@@ -354,6 +356,11 @@ impl<L: Lang> Frozen<L> {
     /// failing: first it takes what else there may be, then it runs as it is.
     pub fn worn(&self, pc: usize) -> usize {
         self.worn.iter().find(|w| w.0 as usize == pc).map_or(0, |w| w.1 as usize)
+    }
+
+    /// Whether the branch at `pc` often goes where the function does not run in place.
+    pub fn leaves(&self, pc: usize) -> bool {
+        self.leaves.contains(&(pc as u32))
     }
 
     /// Its address, which code is compiled to know it by.

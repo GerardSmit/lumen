@@ -11,7 +11,7 @@ fn layout(i: &Insn) -> Option<(usize, usize)> {
         Nop | Jump | JumpBack | JumpX => (0, 0),
         LoadNil => (1, i.b() + 1),
         ForNPrep | ForNLoop => (1, 3),
-        LoadBool | LoadInt | LoadK | LoadKX | GetUpval | GetUpvalCell | SetUpvalCell
+        LoadBool | LoadInt | LoadK | LoadKX | GetUpval | GetUpvalCell | SetUpvalCell | Running
         | JumpIf | JumpIfNot | JumpIfNil => (1, 1),
         Move | NewCell | GetCell | SetCell | Neg | Not | Len
         | AddK | SubK | MulK | DivK | IDivK | ModK | PowK => (2, 1),

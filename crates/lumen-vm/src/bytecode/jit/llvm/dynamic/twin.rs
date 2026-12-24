@@ -181,6 +181,8 @@ pub(super) enum Act {
     Clear { first: u32, count: u32 },
     Copy(u32, u32),
     Func(u32, u32),
+    /// The function that runs.
+    Itself(u32),
     Arith(ir::Arith, u32, u32, Rhs),
     Cmp(CmpOp, u32, u32, u32),
     Truth { dst: u32, src: u32, negate: bool },
@@ -909,6 +911,7 @@ impl<'a> Analysis<'a> {
                     Act::Capture { closure, index: n as u32, from: from as u32, outer }
                 })).collect();
             }
+            Op::Running { dst } => Act::Itself(*dst as u32),
             Op::GetGlobal { dst, name, .. } => text(name).map_or_else(effect, |name| Act::Global(*dst as u32, name)),
             Op::SetGlobal { name, src } => text(name).map_or(Act::Unknown, |name| Act::StoreGlobal(name, *src as u32)),
             Op::Binary { dst, op, lhs, rhs, .. } => {
@@ -1163,6 +1166,7 @@ impl<'a> Analysis<'a> {
             }
             Act::Copy(a, b) => { let k = regs.get(b).copied(); put(regs, *a, k); }
             Act::Func(a, n) => put(regs, *a, Some(Kind::Func(*n))),
+            Act::Itself(a) => put(regs, *a, Some(Kind::Func(u))),
             Act::Arith(op, a, x, y) => {
                 let k = match (regs.get(x), rhs_kind(regs, y)) { (Some(&x), Some(y)) => arith_kind(self.ir.rules_at(self.unit(u), pc), *op, x, y), _ => None };
                 if twin && k.is_none() { return Err(()); }
@@ -1617,7 +1621,7 @@ impl<'a> Analysis<'a> {
                     match &act {
                         Act::Func(a, _) => { fresh.insert(*a); }
                         Act::Copy(a, b) => if fresh.contains(b) { fresh.insert(*a); } else { fresh.remove(a); },
-                        Act::Set(a, _) | Act::NewCell(a, _) | Act::GetCell(a, _) | Act::Upvalue(a, _) => { fresh.remove(a); }
+                        Act::Set(a, _) | Act::NewCell(a, _) | Act::GetCell(a, _) | Act::Upvalue(a, _) | Act::Itself(a) => { fresh.remove(a); }
                         Act::Capture { .. } | Act::SetCell(..) | Act::SetUpvalue(..) | Act::StoreGlobal(..) | Act::Nop | Act::Line => {}
                         _ => fresh.clear(),
                     }

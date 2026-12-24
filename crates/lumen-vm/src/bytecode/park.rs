@@ -8,10 +8,10 @@ use super::{Closure, Lang, VmError};
 use crate::exec::depth_ceiling;
 
 impl<L: Lang> Thread<L> {
-    /// [`Thread::prepare`] of closure `c` itself, its arguments moved in from `args` (the
-    /// function slot holds the default value): for a language whose function values do not hold
-    /// a `Closure` the loop can find, or whose calls of the function must not run it (a
-    /// generator function's call builds the generator).
+    /// [`Thread::prepare`] of closure `c` itself, its arguments moved in from `args`: for a
+    /// language whose function values do not hold a `Closure` the loop can find, or whose calls
+    /// of the function must not run it (a generator function's call builds the generator). The
+    /// function slot holds `func`, the function, once the frame is entered.
     ///
     /// # Safety
     /// `c` stays alive and unmoved while the thread has frames.
@@ -19,6 +19,7 @@ impl<L: Lang> Thread<L> {
         &mut self,
         lang: &mut L,
         c: *const Closure<L>,
+        func: L::Value,
         args: impl ExactSizeIterator<Item = L::Value>,
     ) -> Result<(), L::Value> {
         assert!(self.frames.is_empty() && self.nest == 0, "prepare on a busy thread");
@@ -34,7 +35,10 @@ impl<L: Lang> Thread<L> {
             return Err(lang.vm_error(VmError::StackOverflow));
         }
         match enter(lang, self, c, 0, nargs, -1) {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                self.stack[0] = func;
+                Ok(())
+            }
             Err(e) => {
                 self.set_top(0);
                 Err(e)

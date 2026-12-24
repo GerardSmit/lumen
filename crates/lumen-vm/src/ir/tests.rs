@@ -182,9 +182,10 @@ fn every_operation_lowers() {
     b.emit(Op::Throw { value: 3, keeps_frames: true });
     let mut f = b.finish().unwrap();
     f.traits.asynchronous = true;
-    let mut g = Builder::new("g", 1);
+    let mut g = Builder::new("g", 2);
     g.emit(Op::NewTarget { dst: 0 });
-    g.ret([0]);
+    g.emit(Op::Running { dst: 1 });
+    g.ret([0, 1]);
     let m = module(vec![f, g.finish().unwrap()]);
     let shown = m.to_string();
     let text = compile(m).unwrap_or_else(|why| panic!("{why}\n{shown}"));

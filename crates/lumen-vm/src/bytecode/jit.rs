@@ -3617,7 +3617,7 @@ fn method_candidate<L: Lang>(p: &Proto<L>) -> bool {
             Some(Op::Call) if i.b() != 0 && i.c() != 0 && L::jit_helper(Op::Call) => calls += 1,
             Some(op) if ArithOp::of(op).is_some() || CmpOp::of(op).is_some() || op == Op::Neg => work += 1,
             Some(Op::Nop | Op::Move | Op::LoadNil | Op::LoadBool | Op::LoadInt | Op::LoadK | Op::LoadKX
-                | Op::GetUpval | Op::Not | Op::IsKind | Op::Jump | Op::JumpX | Op::JumpIf | Op::JumpIfNot | Op::JumpIfNil | Op::Return) => {}
+                | Op::GetUpval | Op::Running | Op::Not | Op::IsKind | Op::Jump | Op::JumpX | Op::JumpIf | Op::JumpIfNot | Op::JumpIfNil | Op::Return) => {}
             Some(_) => return false,
             None if L::jit_memory(&i).is_some() => memory += 1,
             None => match L::jit_ext(&i) {
@@ -5074,7 +5074,7 @@ const WORDS_MAX: u32 = 12;
 /// Whether `p` can have code that is entered on words.
 fn takes_words<L: Lang>(p: &Proto<L>) -> bool {
     let late = L::JIT_LATE.is_some_and(|late| (late.callee)(p).is_some());
-    late && L::JIT_FUNCTION.is_some() && !p.vararg && !p.bind && !p.debug.locked() && p.nparams as usize <= words::MOST_PARAMS
+    late && L::JIT_FUNCTION.is_some() && !p.vararg && !p.bind && !p.debug.locked() && p.nparams as usize <= words::MOST_ARGS
 }
 
 /// [`takes_words`] when it was not tried in vain.

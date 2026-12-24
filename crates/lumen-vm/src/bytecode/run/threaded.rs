@@ -371,6 +371,13 @@ ops! {
         step::copy_slot::<L>(regs.add(a_of(w)), (*st).upvals.add(b_of(w)));
         next(ip.add(1), regs, consts, st)
     }
+    running(ip, regs, consts, st, w) {
+        let th = &*(*st).th;
+        if quick_copy::<L>(regs.add(a_of(w)), th.stack.as_ptr().add(th.frames.last().unwrap_unchecked().func as usize)) {
+            return next(ip.add(1), regs, consts, st);
+        }
+        ip
+    }
     /// The content of the cell in an upvalue (`UP`) or a register.
     get_cell<const UP: bool>(ip, regs, consts, st, w) {
         let dst = regs.add(a_of(w));
@@ -794,6 +801,7 @@ impl<L: Lang> Table<L> {
         t[Op::LoadBool as usize] = load_bool::<L>;
         t[Op::LoadNil as usize] = load_nil::<L>;
         t[Op::GetUpval as usize] = get_upval::<L>;
+        t[Op::Running as usize] = running::<L>;
         t[Op::GetUpvalCell as usize] = get_cell::<L, true>;
         t[Op::GetCell as usize] = get_cell::<L, false>;
         t[Op::SetUpvalCell as usize] = set_upval_cell::<L>;

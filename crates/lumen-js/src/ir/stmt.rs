@@ -324,7 +324,7 @@ impl Compiler<'_> {
             && (1..=MOST).contains(&elems.len())
             && elems.iter().all(|e| match e {
                 ArrayPatElem::Hole => true,
-                ArrayPatElem::Elem { pattern: Pattern::Ident(name), default: None } => !self.facts.shared(at, name),
+                ArrayPatElem::Elem { pattern: Pattern::Ident(name), default: None } => !self.facts.celled(at, name),
                 _ => false,
             })
     }
@@ -532,7 +532,10 @@ impl Compiler<'_> {
     }
 
     fn bind_caught(&mut self, pattern: &Pattern, error: Reg) -> Res {
-        for n in names_in(pattern) { self.declare_unset(&n, DeclKind::Let)?; }
+        let names: Vec<_> = names_in(pattern).into_iter().map(|n| (n, DeclKind::Let)).collect();
+        let at = self.scopes().last().ok_or("no scope")?.id;
+        self.declare_early(at, &names)?;
+        for (n, kind) in &names { self.declare_unset(n, *kind)?; }
         self.bind_pattern(pattern, error, Some(DeclKind::Let))
     }
 
@@ -692,10 +695,15 @@ impl Compiler<'_> {
     /// One round of a loop over values.
     fn round(&mut self, kind: Option<DeclKind>, names: &[(String, DeclKind)], left: &Pattern, value: Reg, body: &Stmt) -> Res {
         for (name, _) in names {
-            // A closure keeps the variable of its round.
-            if let Some(Place::Cell(cell)) = self.own(name).map(|v| v.place) {
-                self.constant(cell, Const::Hole);
-                self.emit(Op::NewCell { dst: cell, src: cell });
+            let Some(var) = self.own(name) else { continue };
+            match var.place {
+                // A closure keeps the variable of its round.
+                Place::Cell(cell) => {
+                    self.constant(cell, Const::Hole);
+                    self.emit(Op::NewCell { dst: cell, src: cell });
+                }
+                Place::Reg(r) if var.checked => self.constant(r, Const::Hole),
+                _ => {}
             }
         }
         match (kind, left) {

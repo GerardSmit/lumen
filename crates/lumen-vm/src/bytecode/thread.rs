@@ -380,12 +380,20 @@ impl<L: Lang> Thread<L> {
         self.frames.last().map(|f| (f.func as usize, f.base as usize))
     }
 
+    /// The function that runs: that of the innermost frame. It is right below register 0 too, unless the
+    /// function takes any number of arguments.
+    #[inline(always)]
+    pub(super) fn running_function(&self) -> &L::Value {
+        let f = self.frames.last().expect("a frame");
+        &self.stack[f.func as usize]
+    }
+
     /// Additional storage retained by a fixed-argument tail transfer.
     /// A variadic frame can also have a gap below its register window.
     #[inline]
     pub fn tail_owner(&self) -> Option<&L::Value> {
         let f = self.frames.last()?;
-        (f.base == f.func + 2 && !f.proto().vararg).then(|| &self.stack[f.func as usize + 1])
+        (f.base == f.func + 3 && !f.proto().vararg).then(|| &self.stack[f.func as usize + 1])
     }
 
     /// Take the value of register `r` of the innermost frame, leaving the empty value: a slow
@@ -394,12 +402,6 @@ impl<L: Lang> Thread<L> {
     pub fn take_reg(&mut self, r: usize) -> L::Value {
         let base = self.frames.last().expect("a frame").base as usize;
         std::mem::take(&mut self.stack[base + r])
-    }
-
-    /// The number of exception handlers the innermost frame has pushed and not popped.
-    pub fn top_handlers(&self) -> usize {
-        let own = self.frames.last().map_or(0, |f| f.handlers as usize);
-        self.handlers.len().saturating_sub(own)
     }
 
     /// Re-roots the innermost frame's handler stack: keeps its `keep` outermost handlers and
@@ -610,7 +612,7 @@ pub fn call1_on<L: Lang>(
 
 /// [`call`] of closure `c` itself, its arguments moved in from `args`: for a language whose
 /// function values do not hold a `Closure` the loop can find ([`Lang::callee`]). The callee's
-/// slot holds the default value.
+/// slot holds the default value while the frame is entered, and `func`, the function, from then on.
 ///
 /// # Safety
 /// `c` stays alive and unmoved until the call returns.
@@ -618,10 +620,11 @@ pub unsafe fn call_closure<L: Lang>(
     lang: &mut L,
     th: &mut Thread<L>,
     c: *const Closure<L>,
+    func: L::Value,
     args: impl ExactSizeIterator<Item = L::Value>,
 ) -> Result<Rets, L::Value> {
     let nargs = args.len();
-    call_closure_with(lang, th, c, nargs, |win| {
+    call_closure_with(lang, th, c, func, nargs, |win| {
         for (w, a) in win.iter_mut().zip(args) {
             *w = a;
         }
@@ -637,6 +640,7 @@ pub unsafe fn call_closure_with<L: Lang>(
     lang: &mut L,
     th: &mut Thread<L>,
     c: *const Closure<L>,
+    func: L::Value,
     nargs: usize,
     fill: impl FnOnce(&mut [L::Value]),
 ) -> Result<Rets, L::Value> {
@@ -651,6 +655,7 @@ pub unsafe fn call_closure_with<L: Lang>(
             return Err(lang.vm_error(VmError::StackOverflow));
         }
         let nat = enter(lang, th, c, at, nargs, -1)?;
+        th.stack[at] = func;
         let stop = th.frames.len() - 1;
         th.nest += 1;
         let r = dispatch(lang, th, stop, None, nat);

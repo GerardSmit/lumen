@@ -196,5 +196,9 @@ name = "math_calls"
 required-features = ["jit"]
 
 [[test]]
+name = "running"
+required-features = ["jit"]
+
+[[test]]
 name = "variants"
 required-features = ["hosted"]

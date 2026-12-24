@@ -5,6 +5,10 @@
 
 use std::rc::Rc;
 
+use lumen_vm::ir::sharing::{Sharing, Variable, Way};
+
+use super::expr::bare;
+use super::function::name_of;
 use crate::ast::*;
 use crate::fasthash::{FastMap, FastSet};
 use crate::interpreter::{collect_hoist_ops, hoisted_names, pattern_idents, unwrap_export};
@@ -62,6 +66,8 @@ impl Fact {
     const ASSIGNED_INSIDE: Fact = Fact(8);
     /// Something names it before it has the value it keeps.
     const LOOSE: Fact = Fact(16);
+    /// A closure needs the variable itself: it assigns it, or something else can after it was created.
+    const CELLED: Fact = Fact(32);
 
     fn has(self, other: Fact) -> bool { self.0 & other.0 == other.0 }
     fn add(&mut self, other: Fact) { self.0 |= other.0; }
@@ -84,6 +90,8 @@ pub(super) struct Facts {
     exposed: FastSet<Id>,
     /// Functions that nothing can call before their declaration, in the statements of a function.
     late: FastSet<Node>,
+    /// The variable around it that holds a function whenever that runs, for those that use it.
+    holders: FastMap<Node, String>,
     /// By the scope of a function, or of the fields of a class: the variables around it that it and
     /// the functions in it use. Not of one that holds what may not compile.
     free: FastMap<Id, Vec<String>>,
@@ -116,8 +124,12 @@ impl Facts {
         let fact = self.of(scope, name);
         scope.0 != Opens::Module && !fact.has(Fact::LOOSE) && !fact.has(Fact::ASSIGNED)
     }
-    /// Closures share the variable itself, not only the value it always has.
-    pub fn celled(&self, scope: Id, name: &str) -> bool { self.shared(scope, name) && !self.constant(scope, name) }
+    /// Closures share the variable itself, not only the value it has when they are created.
+    pub fn celled(&self, scope: Id, name: &str) -> bool {
+        self.shared(scope, name) && (scope.0 == Opens::Module || self.of(scope, name).has(Fact::CELLED))
+    }
+    /// The variable around the function that holds it whenever it runs, when the function uses it.
+    pub fn holder(&self, f: &Function) -> Option<&str> { self.holders.get(&node(f)).map(|n| &n[..]) }
     /// The function is created where it is declared, not with the function around it.
     pub fn late(&self, f: &Function) -> bool { self.late.contains(&node(f)) }
     /// The variables around it that a function uses, when it is sure to compile.
@@ -134,6 +146,12 @@ fn is_arguments(e: &Expr) -> bool {
         _ => false,
     }
 }
+
+/// The function that the expression makes.
+fn function_in(e: &Expr) -> Option<&Rc<Function>> { if let Expr::Func(f) = bare(e) { Some(f) } else { None } }
+
+/// The name that a function expression has inside itself.
+pub(super) fn own_name(f: &Function) -> Option<&str> { f.name.as_deref().filter(|_| f.is_fn_expr && !f.is_arrow) }
 
 /// Whether the expression is a property of `arguments`.
 fn in_arguments(e: &Expr) -> bool {
@@ -329,8 +347,9 @@ pub(super) fn assigns(e: &Expr, name: &str) -> bool {
     })
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct Name {
+    variable: Variable,
     /// Its declaration ran.
     set: bool,
     /// It got its first value.
@@ -339,6 +358,10 @@ struct Name {
     /// by nothing else.
     function: Option<u32>,
     fact: Fact,
+    /// The function that it is about to get is visited.
+    awaits: bool,
+    /// What the uses of it by functions that it holds add when it is not all that names those.
+    held: Fact,
 }
 
 struct Scope {
@@ -347,16 +370,33 @@ struct Scope {
     names: FastMap<String, Name>,
     /// A declaration here can be skipped, so its name is never known to be set.
     skips: bool,
+    /// Functions that use the variable they are the value of.
+    holds: Vec<(String, Node)>,
 }
 
 impl Scope {
     /// Declare `name`, which is `set` from now on or was before.
-    fn declare(&mut self, name: String, set: bool) -> &mut Name {
-        let known = self.names.entry(name).or_default();
+    fn declare(&mut self, sharing: &mut Sharing, name: String, set: bool) -> &mut Name {
+        let known = self.names.entry(name).or_insert_with(|| {
+            Name { variable: sharing.variable(), set, settled: false, function: None, fact: Fact::default(), awaits: false, held: Fact::default() }
+        });
         known.set |= set;
         known
     }
 }
+
+/// A statement that `break` and `continue` can leave.
+struct Target {
+    function: usize,
+    labels: Vec<String>,
+    kind: Leaves,
+    /// The ways to its end and to the next round of the loop that it is.
+    ended: Way,
+    next: Way,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Leaves { Loop, Switch, Labeled }
 
 /// More values than this in one list may not fit an instruction.
 const MANY: usize = 200;
@@ -389,6 +429,10 @@ pub(super) struct Scan {
     scopes: Vec<Scope>,
     /// The running functions, innermost last.
     functions: Vec<usize>,
+    sharing: Sharing,
+    /// What jumps can leave, innermost last, and the labels of the statement that comes next.
+    targets: Vec<Target>,
+    labels: Vec<String>,
     uses: Vec<Uses>,
     count: usize,
     strict: Vec<bool>,
@@ -419,13 +463,21 @@ impl Scan {
     pub fn incomplete(&self) -> bool { !self.placed && !(self.facts.evaluated.is_empty() && self.facts.late.is_empty()) }
 
     fn open(&mut self, id: Id, names: impl IntoIterator<Item = (String, bool)>) {
-        let function = self.here();
-        let mut scope = Scope { id, function, names: FastMap::default(), skips: false };
-        for (name, set) in names { scope.declare(name, set); }
+        let mut scope = Scope { id, function: self.here(), names: FastMap::default(), skips: false, holds: vec![] };
+        for (name, set) in names { scope.declare(&mut self.sharing, name, set); }
         self.scopes.push(scope);
     }
+    /// Declare `name` in the scope `at`.
+    fn declare(&mut self, at: usize, name: String, set: bool) -> &mut Name { self.scopes[at].declare(&mut self.sharing, name, set) }
     fn close(&mut self) {
-        let Some(scope) = self.scopes.pop() else { return };
+        let Some(mut scope) = self.scopes.pop() else { return };
+        for found in scope.names.values_mut() {
+            if self.sharing.is_shared(found.variable) { found.fact.add(Fact::CELLED); }
+        }
+        for (name, f) in scope.holds {
+            let Some(found) = scope.names.get_mut(&name) else { continue };
+            if found.fact.has(Fact::CELLED) { found.fact.add(found.held); } else { self.facts.holders.insert(f, name); }
+        }
         let mut names = scope.names.into_iter().filter(|(_, n)| n.fact != Fact::default()).map(|(name, n)| (name, n.fact)).peekable();
         if names.peek().is_none() { return; }
         let known = self.facts.names.entry(scope.id).or_default();
@@ -434,12 +486,14 @@ impl Scan {
     fn enter(&mut self, strict: bool) {
         self.count += 1;
         self.functions.push(self.count);
+        self.sharing.enter();
         self.uses.push(Uses::default());
         self.strict.push(strict);
     }
     /// End the function, or the fields of a class, whose scope is `at`.
     fn exit(&mut self, at: Id) {
         self.functions.pop();
+        self.sharing.leave();
         self.strict.pop();
         let Some(Uses { names, mut doubtful }) = self.uses.pop() else { return };
         doubtful |= names.len() > MOST_CAPTURES;
@@ -467,19 +521,131 @@ impl Scan {
         let here = self.here();
         for scope in self.scopes.iter_mut().rev() {
             if scope.id.0 == Opens::With && scope.function != here {
-                scope.declare(WITH.into(), true).fact.add(Fact::SHARED);
+                scope.declare(&mut self.sharing, WITH.into(), true).fact.add(Fact::SHARED);
                 if let Some(uses) = self.uses.last_mut() { uses.add(WITH, scope.function); }
             }
             let Some(found) = scope.names.get_mut(name) else { continue };
-            if !found.set { found.fact.add(Fact::EARLY); }
-            if !found.settled { found.fact.add(Fact::LOOSE); }
             self.mentions.extend(found.function);
+            let mut fact = Fact::default();
+            if !found.set { fact.add(Fact::EARLY); }
+            if !found.settled { fact.add(Fact::LOOSE); }
             if scope.function != here {
-                found.fact.add(Fact::SHARED);
+                fact.add(Fact::SHARED);
                 if let Some(uses) = self.uses.last_mut() { uses.add(name, scope.function); }
+                if found.awaits {
+                    found.held.add(fact);
+                    return;
+                }
+                self.sharing.uses(found.variable);
+                if !found.set { self.sharing.share(found.variable); }
             }
+            found.fact.add(fact);
             return;
         }
+    }
+
+    /// Visit a loop. `round` visits what it repeats and gives the way that leaves it without a jump. The
+    /// variables from `own` on are others in each round.
+    fn repeat(&mut self, labels: Vec<String>, own: Variable, round: impl FnOnce(&mut Self) -> Way) {
+        let start = self.sharing.round(own);
+        let (left, ended) = self.target(labels, Leaves::Loop, round);
+        self.sharing.again(&start);
+        let back = self.sharing.way();
+        // What leaves it can have been through all of the rounds before.
+        self.passing(&back);
+        let left = left.or(ended);
+        self.sharing.go_on(if left.is_open() { left.or(back) } else { left });
+    }
+
+    /// Visit what `break` and `continue` can leave. What the visit gives, and the way that jumps take to the end.
+    fn target<T>(&mut self, labels: Vec<String>, kind: Leaves, visit: impl FnOnce(&mut Self) -> T) -> (T, Way) {
+        self.targets.push(Target { function: self.here(), labels, kind, ended: Way::NONE, next: Way::NONE });
+        let out = visit(self);
+        (out, self.targets.pop().map_or(Way::NONE, |t| t.ended))
+    }
+
+    /// The jumps of the loop to its next round arrive here.
+    fn next_round(&mut self) {
+        let Some(next) = self.targets.last_mut().map(|t| std::mem::take(&mut t.next)) else { return };
+        self.arrive(next);
+    }
+
+    /// `way` leads to here too.
+    fn arrive(&mut self, way: Way) {
+        let way = self.sharing.way().or(way);
+        self.sharing.go_on(way);
+    }
+
+    /// Jumps that were visited can have come by `way`.
+    fn passing(&mut self, way: &Way) {
+        let here = self.here();
+        for t in self.targets.iter_mut().rev().take_while(|t| t.function == here) {
+            for to in [&mut t.ended, &mut t.next] {
+                if to.is_open() { *to = std::mem::take(to).or(way.clone()); }
+            }
+        }
+    }
+
+    /// `break`, or `continue` with `next`.
+    fn jump(&mut self, label: Option<&str>, next: bool) {
+        let here = self.here();
+        let mut inner = self.targets.iter_mut().rev().take_while(|t| t.function == here);
+        let found = inner.find(|t| match label {
+            Some(label) => t.labels.iter().any(|l| l == label),
+            None => t.kind == Leaves::Loop || t.kind == Leaves::Switch && !next,
+        });
+        let Some(found) = found else { return };
+        let to = if next { &mut found.next } else { &mut found.ended };
+        *to = std::mem::take(to).or(self.sharing.way());
+        self.sharing.stop();
+    }
+
+    /// Visit `one` or `other`.
+    fn either(&mut self, one: impl FnOnce(&mut Self), other: impl FnOnce(&mut Self)) {
+        let before = self.sharing.way();
+        one(self);
+        let way = self.sharing.way();
+        self.sharing.go_on(before);
+        other(self);
+        self.arrive(way);
+    }
+
+    /// `name` has a value from here on. A closure created before needs the variable itself.
+    fn given(&mut self, name: &str) {
+        let Some(found) = self.scopes.iter().rev().find_map(|s| s.names.get(name)) else { return };
+        self.sharing.given(found.variable);
+    }
+
+    /// Visit `value`, which `gives` then puts in `to`.
+    fn valued(&mut self, to: Option<&str>, value: &Expr, gives: impl FnOnce(&mut Self)) {
+        match (to, function_in(value)) {
+            (Some(name), Some(f)) => self.holding(name, f, gives),
+            _ => {
+                self.expr(value);
+                gives(self);
+            }
+        }
+    }
+
+    /// Visit `f`, which `gives` then puts in the variable `name`. Until something else gives that a
+    /// value, it is `f` whenever `f` runs.
+    fn holding(&mut self, name: &str, f: &Rc<Function>, gives: impl FnOnce(&mut Self)) {
+        let here = self.here();
+        let at = self.scopes.iter().rposition(|s| s.names.contains_key(name)).filter(|&at| {
+            let scope = &self.scopes[at];
+            scope.function == here && scope.id.0 != Opens::Module && !self.scopes[at..].iter().any(|s| s.id.0 == Opens::With)
+        });
+        let awaits = |s: &mut Self, on: bool| {
+            if let Some(found) = at.and_then(|at| s.scopes[at].names.get_mut(name)) { found.awaits = on; }
+        };
+        awaits(self, true);
+        self.function(f);
+        awaits(self, false);
+        gives(self);
+        let Some(scope) = at.map(|at| &mut self.scopes[at]) else { return };
+        let Some(found) = scope.names.get(name).filter(|n| n.held != Fact::default()) else { return };
+        self.sharing.uses(found.variable);
+        scope.holds.push((name.to_string(), node(&**f)));
     }
 
     /// Something uses the private name `name`.
@@ -499,6 +665,7 @@ impl Scan {
 
     /// The program assigns `name`.
     fn wrote(&mut self, name: &str) {
+        self.given(name);
         let here = self.here();
         let Some(scope) = self.declaring(name) else { return };
         let inside = scope.function != here;
@@ -524,6 +691,7 @@ impl Scan {
 
     /// The declaration of `name` ran.
     fn set(&mut self, name: &str) {
+        self.given(name);
         let Some(scope) = self.declaring(name).filter(|s| !s.skips) else { return };
         if let Some(found) = scope.names.get_mut(name) { (found.set, found.settled) = (true, true); }
     }
@@ -551,12 +719,15 @@ impl Scan {
                 HoistOp::Var(n) | HoistOp::VarForce(n) => (n, None),
                 HoistOp::AnnexB(n, _) => {
                     // Its block sets the variable each time it runs.
-                    self.scopes[at].declare(n.clone(), true).fact.add(Fact::LOOSE);
+                    let found = self.declare(at, n.clone(), true);
+                    found.fact.add(Fact::LOOSE);
+                    let variable = found.variable;
+                    self.sharing.share(variable);
                     (n, None)
                 }
                 HoistOp::Fn(n, f) => (n, Some(f)),
             };
-            self.scopes[at].declare(name.clone(), true);
+            self.declare(at, name.clone(), true);
             match f {
                 Some(f) => {
                     if !declared.insert(name.clone()) { others.insert(name.clone()); }
@@ -568,7 +739,7 @@ impl Scan {
         others.extend(params.iter().cloned());
         for (name, _) in &functions {
             let number = self.numbered;
-            let found = self.scopes[at].declare(name.clone(), true);
+            let found = self.declare(at, name.clone(), true);
             if others.contains(name) {
                 found.fact.add(Fact::LOOSE);
             } else if scope.0 != Opens::Module {
@@ -576,16 +747,15 @@ impl Scan {
                 self.numbered += 1;
             }
         }
-        for name in self.facts.evaluated.get(&scope).cloned().unwrap_or_default() { self.scopes[at].declare(name, true); }
-        for (name, _) in lexical_names(body) { self.scopes[at].declare(name, false); }
+        for name in self.facts.evaluated.get(&scope).cloned().unwrap_or_default() { self.declare(at, name, true); }
+        for (name, _) in lexical_names(body) { self.declare(at, name, false); }
         let numbers: FastMap<&str, u32> =
             functions.iter().filter_map(|(n, _)| Some((n.as_str(), self.scopes[at].names.get(n)?.function?))).collect();
         let mut spans = FastMap::default();
         for (name, f) in &functions {
             if self.placed && self.facts.late(f) { continue; }
             let from = self.mentions.len();
-            self.function(f);
-            self.settle(name);
+            self.declares_function(name, f);
             if let Some(&number) = numbers.get(name.as_str()) { spans.insert(number, from..self.mentions.len()); }
         }
         // The functions of this body that can have been called.
@@ -594,8 +764,7 @@ impl Scan {
             let from = self.mentions.len();
             match s {
                 Stmt::FuncDecl(f) if self.placed && self.facts.late(f) => {
-                    self.function(f);
-                    f.name.iter().for_each(|n| self.settle(n));
+                    self.declares_function(f.name.as_deref().unwrap_or(DEFAULT), f);
                 }
                 Stmt::FuncDecl(f) if !self.placed => {
                     let number = numbers.get(f.name.as_deref().unwrap_or(DEFAULT));
@@ -615,15 +784,28 @@ impl Scan {
         }
     }
 
+    /// The function `f` declared as `name` of the innermost scope is created.
+    fn declares_function(&mut self, name: &str, f: &Rc<Function>) {
+        self.holding(name, f, |s| {
+            s.given(name);
+            s.settle(name);
+        });
+    }
+
     /// `var` among the statements of a function: the first value of a variable is no assignment.
     fn variables(&mut self, decls: &[(Pattern, Option<Expr>)]) {
         for (pattern, value) in decls {
             let Some(v) = value else { continue };
-            self.expr(v);
-            let names = names_in(pattern);
-            let known = self.scopes.last().is_none_or(|s| names.iter().any(|n| s.names.get(n).is_some_and(|n| n.settled)));
-            self.pattern(pattern, known);
-            if !known { names.iter().for_each(|n| self.settle(n)); }
+            self.valued(name_of(pattern), v, |s| {
+                let names = names_in(pattern);
+                let known = s.scopes.last().is_none_or(|s| names.iter().any(|n| s.names.get(n).is_some_and(|n| n.settled)));
+                s.pattern(pattern, known);
+                if known { return; }
+                for n in &names {
+                    s.given(n);
+                    s.settle(n);
+                }
+            });
         }
     }
 
@@ -632,9 +814,9 @@ impl Scan {
     fn function_with(&mut self, f: &Rc<Function>, derived: bool) {
         // The scopes in it are known by their nodes.
         f.keep_body();
-        let own = f.name.as_ref().filter(|_| f.is_fn_expr && !f.is_arrow);
-        if let Some(name) = own { self.open(id(Opens::Name, &**f), [(name.clone(), true)]); }
         self.enter(f.is_strict);
+        let own = own_name(f);
+        if let Some(name) = own { self.open(id(Opens::Name, &**f), [(name.to_string(), true)]); }
         let mut names = Vec::new();
         if !f.is_arrow {
             names.extend([(THIS.to_string(), !derived), (NEW_TARGET.to_string(), true)]);
@@ -667,36 +849,72 @@ impl Scan {
             self.close();
         }
         self.close();
-        self.exit(id(Opens::Function, &**f));
         if own.is_some() { self.close(); }
+        self.exit(id(Opens::Function, &**f));
     }
 
-    /// Open the scope of a statement list and visit the functions it declares.
-    fn block<'a>(&mut self, at: Id, stmts: impl IntoIterator<Item = &'a Stmt> + Clone, extra: Vec<String>, skips: bool) {
+    /// Open the scope of a statement list and visit the functions it declares, after what `first` gives
+    /// the names `extra`.
+    fn block<'a>(
+        &mut self, at: Id, stmts: impl IntoIterator<Item = &'a Stmt> + Clone, extra: Vec<String>, skips: bool, first: impl FnOnce(&mut Self),
+    ) {
         let mut names: Vec<_> = lexical_names(stmts.clone()).into_iter().map(|(n, _)| (n, false)).collect();
         let functions = block_functions(stmts);
-        names.extend(functions.iter().filter_map(|f| f.name.clone()).chain(extra).map(|n| (n, true)));
+        names.extend(functions.iter().filter_map(|f| f.name.clone()).map(|n| (n, true)));
+        names.extend(extra.into_iter().map(|n| (n, false)));
         self.open(at, names);
         if let Some(scope) = self.scopes.last_mut() { scope.skips = skips; }
-        functions.iter().for_each(|f| self.function(f));
+        first(self);
+        for f in &functions { self.holding(f.name.as_deref().unwrap_or(DEFAULT), f, |s| s.given(f.name.as_deref().unwrap_or(DEFAULT))); }
     }
 
-    fn list(&mut self, at: Id, stmts: &[Stmt], extra: Vec<String>) {
-        self.block(at, stmts, extra, false);
+    fn list(&mut self, at: Id, stmts: &[Stmt]) {
+        self.block(at, stmts, vec![], false, |_| {});
         stmts.iter().for_each(|s| self.stmt(s));
         self.close();
     }
 
     fn decls(&mut self, kind: DeclKind, decls: &[(Pattern, Option<Expr>)]) {
         for (pattern, value) in decls {
-            if let Some(v) = value { self.expr(v); }
-            self.pattern(pattern, kind == DeclKind::Var && value.is_some());
-            if kind != DeclKind::Var { names_in(pattern).iter().for_each(|n| self.set(n)); }
+            let gives = |s: &mut Self| {
+                s.pattern(pattern, kind == DeclKind::Var && value.is_some());
+                if kind != DeclKind::Var { names_in(pattern).iter().for_each(|n| s.set(n)); }
+            };
+            match value {
+                Some(value) => self.valued(name_of(pattern), value, gives),
+                None => gives(self),
+            }
         }
     }
 
     fn stmt(&mut self, s: &Stmt) {
+        let mut labels = std::mem::take(&mut self.labels);
         match s {
+            Stmt::Labeled { label, body } => {
+                labels.push(label.clone());
+                self.labels = labels;
+                self.branch(body);
+                self.labels.clear();
+            }
+            Stmt::While { .. } | Stmt::DoWhile { .. } | Stmt::For { .. } | Stmt::ForInOf { .. } => self.repeats(s, labels),
+            Stmt::Switch { disc, cases } => {
+                self.expr(disc);
+                self.block(id(Opens::Block, cases), cases.iter().flat_map(|c| &c.body), vec![], true, |_| {});
+                cases.iter().filter_map(|c| c.test.as_ref()).for_each(|t| self.expr(t));
+                let start = self.sharing.way();
+                let (_, ended) = self.target(labels, Leaves::Switch, |s| {
+                    for c in cases {
+                        s.arrive(start.clone());
+                        c.body.iter().for_each(|x| s.stmt(x));
+                    }
+                });
+                self.arrive(ended.or(start));
+                self.close();
+            }
+            s if !labels.is_empty() => {
+                let (_, ended) = self.target(labels, Leaves::Labeled, |scan| scan.stmt(s));
+                self.arrive(ended);
+            }
             Stmt::Expr(e) => {
                 self.expr(e);
                 // A constructor whose own statement calls its parent has a receiver from here on.
@@ -710,72 +928,50 @@ impl Scan {
                 }
             }
             Stmt::VarDecl { kind, decls } => self.decls(*kind, decls),
-            Stmt::FuncDecl(_) | Stmt::Empty | Stmt::Debugger | Stmt::Break(_) | Stmt::Continue(_) | Stmt::Import(_)
-            | Stmt::ExportNamed { .. } | Stmt::ExportAll { .. } => {}
-            Stmt::Return(e) => e.iter().for_each(|e| self.expr(e)),
-            Stmt::Throw(e) => self.expr(e),
+            Stmt::FuncDecl(_) | Stmt::Empty | Stmt::Debugger | Stmt::Import(_) | Stmt::ExportNamed { .. } | Stmt::ExportAll { .. } => {}
+            Stmt::Break(label) => self.jump(label.as_deref(), false),
+            Stmt::Continue(label) => self.jump(label.as_deref(), true),
+            Stmt::Return(e) => {
+                e.iter().for_each(|e| self.expr(e));
+                self.sharing.stop();
+            }
+            Stmt::Throw(e) => {
+                self.expr(e);
+                self.sharing.stop();
+            }
             Stmt::If { test, cons, alt } => {
                 self.expr(test);
-                self.branch(cons);
-                if let Some(a) = alt { self.branch(a); }
+                self.either(|s| s.branch(cons), |s| alt.iter().for_each(|a| s.branch(a)));
             }
-            Stmt::Block(body) => self.list(id(Opens::Block, body), body, vec![]),
-            Stmt::While { test, body } => {
-                self.expr(test);
-                self.branch(body);
-            }
-            Stmt::DoWhile { body, test } => {
-                self.branch(body);
-                self.expr(test);
-            }
-            Stmt::For { init, test, update, body } => {
-                let mut names = Vec::new();
-                if let Some(ForInit::VarDecl { kind, decls }) = init.as_deref() {
-                    if *kind != DeclKind::Var { declared(*kind, decls, &mut names); }
-                }
-                let at = init.as_deref().filter(|_| !names.is_empty()).map(|i| id(Opens::Loop, i));
-                if let Some(at) = at { self.open(at, names.into_iter().map(|(n, _)| (n, false))); }
-                match init.as_deref() {
-                    Some(ForInit::VarDecl { kind, decls }) => self.decls(*kind, decls),
-                    Some(ForInit::Expr(e)) => self.expr(e),
-                    None => {}
-                }
-                if let Some(t) = test { self.expr(t); }
-                self.branch(body);
-                if let Some(u) = update { self.expr(u); }
-                if at.is_some() { self.close(); }
-            }
-            Stmt::ForInOf { decl, left, right, body, .. } => {
-                let own = matches!(decl, Some(k) if *k != DeclKind::Var);
-                let names = if own { names_in(left) } else { vec![] };
-                self.open(id(Opens::Loop, left), names.iter().map(|n| (n.clone(), false)));
-                if is_arguments(right) { self.refer(ARGUMENTS) } else { self.expr(right) }
-                self.pattern(left, !own);
-                names.iter().for_each(|n| self.set(n));
-                self.branch(body);
-                self.close();
-            }
+            Stmt::Block(body) => self.list(id(Opens::Block, body), body),
             Stmt::Try { block, handler, finalizer } => {
-                self.list(id(Opens::Block, block), block, vec![]);
+                let (before, start) = (self.sharing.way(), self.sharing.point());
+                self.list(id(Opens::Block, block), block);
+                // Anything in it can throw, or stop the function.
+                let stopped = |s: &Self| if before.is_open() { before.clone().or(s.sharing.all_since(start)) } else { Way::NONE };
                 if let Some(h) = handler {
-                    self.block(id(Opens::Catch, &**h), &h.1, h.0.iter().flat_map(names_in).collect(), false);
-                    if let Some(p) = &h.0 {
-                        self.pattern(p, false);
-                        names_in(p).iter().for_each(|n| self.settle(n));
-                    }
+                    let done = self.sharing.way();
+                    self.sharing.go_on(stopped(self));
+                    self.block(id(Opens::Catch, &**h), &h.1, h.0.iter().flat_map(names_in).collect(), false, |s| {
+                        let Some(p) = &h.0 else { return };
+                        s.pattern(p, false);
+                        names_in(p).iter().for_each(|n| s.set(n));
+                    });
                     h.1.iter().for_each(|s| self.stmt(s));
                     self.close();
+                    self.arrive(done);
                 }
-                if let Some(f) = finalizer { self.list(id(Opens::Block, f), f, vec![]); }
+                if let Some(f) = finalizer {
+                    let (done, last) = (self.sharing.way(), self.sharing.point());
+                    self.sharing.go_on(stopped(self));
+                    self.list(id(Opens::Block, f), f);
+                    // Jumps go on where they lead to once it is done.
+                    let through = self.sharing.all_since(last);
+                    self.passing(&through);
+                    let on = done.is_open() && self.sharing.way().is_open();
+                    self.sharing.go_on(if on { done.or(through) } else { Way::NONE });
+                }
             }
-            Stmt::Switch { disc, cases } => {
-                self.expr(disc);
-                self.block(id(Opens::Block, cases), cases.iter().flat_map(|c| &c.body), vec![], true);
-                cases.iter().filter_map(|c| c.test.as_ref()).for_each(|t| self.expr(t));
-                cases.iter().flat_map(|c| &c.body).for_each(|s| self.stmt(s));
-                self.close();
-            }
-            Stmt::Labeled { body, .. } => self.branch(body),
             Stmt::With { obj, body } => {
                 self.facts.withs = true;
                 self.expr(obj);
@@ -795,10 +991,76 @@ impl Scan {
         }
     }
 
+    fn repeats(&mut self, s: &Stmt, labels: Vec<String>) {
+        let next = self.sharing.next();
+        match s {
+            Stmt::While { test, body } => self.repeat(labels, next, |s| {
+                s.expr(test);
+                let left = s.sharing.way();
+                s.branch(body);
+                s.next_round();
+                left
+            }),
+            Stmt::DoWhile { body, test } => self.repeat(labels, next, |s| {
+                s.branch(body);
+                s.next_round();
+                s.expr(test);
+                s.sharing.way()
+            }),
+            Stmt::For { init, test, update, body } => {
+                let mut names = Vec::new();
+                if let Some(ForInit::VarDecl { kind, decls }) = init.as_deref() {
+                    if *kind != DeclKind::Var { declared(*kind, decls, &mut names); }
+                }
+                let at = init.as_deref().filter(|_| !names.is_empty()).map(|i| id(Opens::Loop, i));
+                if let Some(at) = at { self.open(at, names.into_iter().map(|(n, _)| (n, false))); }
+                match init.as_deref() {
+                    Some(ForInit::VarDecl { kind, decls }) => self.decls(*kind, decls),
+                    Some(ForInit::Expr(e)) => self.expr(e),
+                    None => {}
+                }
+                // Each round has variables of its own, which start with the values that those before had.
+                let renew = |s: &mut Self| {
+                    let Some(scope) = s.scopes.last().filter(|_| at.is_some()) else { return };
+                    scope.names.values().for_each(|n| s.sharing.renew(n.variable));
+                };
+                renew(self);
+                self.repeat(labels, self.sharing.next(), |s| {
+                    let left = test.as_deref().map_or(Way::NONE, |t| {
+                        s.expr(t);
+                        s.sharing.way()
+                    });
+                    s.branch(body);
+                    s.next_round();
+                    renew(s);
+                    if let Some(u) = update { s.expr(u); }
+                    left
+                });
+                if at.is_some() { self.close(); }
+            }
+            Stmt::ForInOf { decl, left, right, body, .. } => {
+                let own = matches!(decl, Some(k) if *k != DeclKind::Var);
+                let names = if own { names_in(left) } else { vec![] };
+                self.open(id(Opens::Loop, left), names.iter().map(|n| (n.clone(), false)));
+                if is_arguments(right) { self.refer(ARGUMENTS) } else { self.expr(right) }
+                self.repeat(labels, next, |s| {
+                    let left_at = s.sharing.way();
+                    s.pattern(left, !own);
+                    names.iter().for_each(|n| s.set(n));
+                    s.branch(body);
+                    s.next_round();
+                    left_at
+                });
+                self.close();
+            }
+            _ => unreachable!("a loop"),
+        }
+    }
+
     /// A statement that is the body of another one. A function declared there has its own block.
     fn branch(&mut self, s: &Stmt) {
         if !matches!(s, Stmt::FuncDecl(_)) { return self.stmt(s); }
-        self.block(id(Opens::Block, s), [s], vec![], false);
+        self.block(id(Opens::Block, s), [s], vec![], false, |_| {});
         self.close();
     }
 
@@ -925,9 +1187,16 @@ impl Scan {
                 let lexical = lexical_names(&*body).into_iter().map(|(n, _)| (n, false));
                 self.open(id(Opens::Block, &*body), names.into_iter().map(|n| (n, true)).chain(lexical).collect::<Vec<_>>());
                 for op in &ops {
-                    if let HoistOp::Fn(n, f) = op {
-                        self.refer(n);
-                        self.function(f);
+                    match op {
+                        HoistOp::Fn(n, f) => {
+                            self.refer(n);
+                            self.function(f);
+                            self.given(n);
+                        }
+                        HoistOp::AnnexB(n, _) => {
+                            if let Some(v) = self.declaring(n).and_then(|s| s.names.get(n)).map(|n| n.variable) { self.sharing.share(v); }
+                        }
+                        HoistOp::Var(_) | HoistOp::VarForce(_) => {}
                     }
                 }
                 body.iter().for_each(|s| self.stmt(s));
@@ -1009,23 +1278,23 @@ impl Scan {
                 self.expr(left);
                 self.expr(right);
             }
-            Expr::Assign { target, value, .. } => {
-                match &**target {
-                    t @ (Expr::Array(_) | Expr::Object(_)) => match crate::parser::destructuring_target(t) {
+            Expr::Assign { op, target, value } => match &**target {
+                t @ (Expr::Array(_) | Expr::Object(_)) => {
+                    self.expr(value);
+                    match crate::parser::destructuring_target(t) {
                         Some(p) => self.pattern(&p, true),
                         None => self.expr(t),
-                    },
-                    t => {
-                        self.assigning(t);
-                        self.expr(t);
                     }
                 }
-                self.expr(value);
-            }
+                t => {
+                    self.expr(t);
+                    let name = match bare(t) { Expr::Ident(n) if *op == "=" => Some(&n[..]), _ => None };
+                    self.valued(name, value, |s| s.assigning(t));
+                }
+            },
             Expr::Cond { test, cons, alt } => {
                 self.expr(test);
-                self.expr(cons);
-                self.expr(alt);
+                self.either(|s| s.expr(cons), |s| s.expr(alt));
             }
             Expr::Call { callee, args, pos, .. } => {
                 match &**callee {
@@ -1043,6 +1312,7 @@ impl Scan {
                     }
                 }
                 self.reading_args(callee, args);
+                if matches!(**callee, Expr::Super) { self.given(THIS); }
             }
             Expr::New { callee, args, pos } => {
                 match &**callee {
@@ -1071,18 +1341,32 @@ impl Scan {
 
     fn class(&mut self, c: &Rc<Class>) {
         self.strict.push(true);
+        // The parts of a class are visited in another order than they are evaluated in.
+        self.repeat(vec![], self.sharing.next(), |s| {
+            s.parts(c);
+            s.sharing.way()
+        });
+        self.strict.pop();
+    }
+
+    fn parts(&mut self, c: &Rc<Class>) {
         let fixed = [PROTOTYPE, CLASS, PARENT, FIELDS, INITIALIZERS, CLASS_INITIALIZERS, METADATA];
-        let mut names: Vec<_> = fixed.iter().map(|n| (n.to_string(), true)).collect();
+        let mut names: Vec<_> = fixed.iter().map(|n| (n.to_string(), false)).collect();
         names.extend(c.name.clone().map(|n| (n, false)));
         for (i, m) in c.members.iter().enumerate() {
-            if matches!(m.key, PropKey::Computed(_)) { names.push((key_name(i), true)); }
-            if !m.decorators.is_empty() { names.push((transforms_name(i), true)); }
+            if matches!(m.key, PropKey::Computed(_)) { names.push((key_name(i), false)); }
+            if !m.decorators.is_empty() { names.push((transforms_name(i), false)); }
         }
+        // The keys of private names are there from the start, their functions are not.
         let private = private_names(c);
-        names.extend(private.iter().flat_map(|(n, kind, _)| private_vars(n, *kind)).map(|n| (n, true)));
+        for (name, kind, _) in &private {
+            let vars = private_vars(name, *kind).into_iter();
+            names.extend(vars.map(|n| { let key = *kind == Private::Field || n == brand_var(name); (n, key) }));
+        }
         self.open(id(Opens::Class, &**c), names);
         c.decorators.iter().for_each(|d| self.expr(d));
         if let Some(s) = &c.superclass { self.expr(s); }
+        [PROTOTYPE, CLASS, PARENT].iter().for_each(|n| self.set(n));
         for m in &c.members {
             m.decorators.iter().for_each(|d| self.expr(d));
             self.key(&m.key);
@@ -1115,6 +1399,5 @@ impl Scan {
             self.close();
         }
         self.close();
-        self.strict.pop();
     }
 }

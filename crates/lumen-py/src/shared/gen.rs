@@ -32,7 +32,7 @@ impl Interp {
         th.set_yieldable(true);
         // SAFETY: the generator's frame keeps the function, which owns the closure, for as long
         // as the thread has frames.
-        if let Err(e) = unsafe { th.prepare_closure(self, cl, params.into_iter()) } {
+        if let Err(e) = unsafe { th.prepare_closure(self, cl, Value::default(), params.into_iter()) } {
             return Err(match e {
                 Value::Obj(o) => o,
                 _ => self.new_exc_str("SystemError", "a non-exception was raised"),

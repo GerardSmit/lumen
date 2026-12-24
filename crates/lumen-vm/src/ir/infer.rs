@@ -743,7 +743,7 @@ fn analyze(cx: &Cx<'_>, id: FuncId) -> Option<(Types, Effects)> {
         if let Some(r) = held.get_mut(h.value) { *r = true; }
     }
     let mut fun = Fun {
-        cx, f, pads, leader, entry: vec![None; n], work: Vec::new(), lost: BTreeSet::new(), budget: BUDGET,
+        cx, id, f, pads, leader, entry: vec![None; n], work: Vec::new(), lost: BTreeSet::new(), budget: BUDGET,
         replay: false, seen: Vec::new(), fx: Effects::default(), out: Vec::new(), tests: Vec::new(),
         held, copies: Vec::new(), leaves: Vec::new(),
     };
@@ -798,6 +798,7 @@ fn analyze(cx: &Cx<'_>, id: FuncId) -> Option<(Types, Effects)> {
 /// The analysis of one function.
 struct Fun<'a> {
     cx: &'a Cx<'a>,
+    id: FuncId,
     f: &'a Function,
     /// The handlers that can receive control from each instruction.
     pads: Vec<Vec<Handler>>,
@@ -1081,6 +1082,7 @@ impl Fun<'_> {
             Op::Const { dst, value } => out.extend(const_slot(value).map(|s| (*dst, s))),
             Op::Copy { dst, src } | Op::CopyValue { dst, src } => out.extend(st.regs.get(src).map(|s| (*dst, s.clone()))),
             Op::Closure { dst, function, .. } => out.push((*dst, Slot::Func(*function))),
+            Op::Running { dst } => out.push((*dst, Slot::Func(self.id))),
             Op::GetGlobal { dst, name, .. } => out.extend(self.cx.global(name).map(|g| (*dst, Slot::Func(g)))),
             Op::Binary { dst, op: arith, lhs, rhs, .. } => {
                 let y = match rhs { Operand::Reg(r) => st.ty(*r), Operand::Const(c) => const_type(c).unwrap_or(Type::Any) };

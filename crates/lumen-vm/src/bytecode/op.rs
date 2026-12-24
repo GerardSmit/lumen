@@ -278,6 +278,8 @@ ops! {
     /// `R(A) = (the kind of R(B) is one of aux) != (C != 0)`: kinds as [`Kinds`](crate::kind::Kinds),
     /// which [`Lang::kind_of`](super::Lang::kind_of) tells.
     IsKind = Abc, One;
+    /// `R(A) =` the function that runs.
+    Running = Abc, None;
 }
 
 /// [`Op::Capture`] kind: the enclosing frame's register.

@@ -811,6 +811,7 @@ unsafe fn one_op<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>, pc: us
         Op::LoadKX => set!(a, p.consts[i.aux as usize].clone()),
         Op::GetUpval => set!(a, cl.upvals[b].clone()),
         Op::GetUpvalCell => set!(a, L::cell_get(&cl.upvals[b])),
+        Op::Running => set!(a, th.running_function().clone()),
         Op::SetUpvalCell => L::cell_set(&cl.upvals[b], (*regs.add(a)).clone()),
         Op::NewCell => {
             let v = (*regs.add(b)).clone();

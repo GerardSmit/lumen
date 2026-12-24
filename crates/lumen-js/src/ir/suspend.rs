@@ -1,7 +1,7 @@
 //! Generators and asynchronous functions whose bodies Lumen IR wrote. The body runs on a thread of
 //! the shared loop of its own, which parks at each `yield` and `await` and continues where it
 //! stopped when the generator or the promise resumes it.
-use lumen_vm::bytecode::{Insn, Op as B, Proto};
+use lumen_vm::bytecode::{Insn, Op as B};
 use lumen_vm::exec::{Body, Delivery};
 
 use super::runtime::code;
@@ -55,10 +55,12 @@ fn thrown(i: &mut Interp, v: Value) -> Abrupt {
 }
 
 impl IrCoro {
-    /// A body over `closure` with its arguments in place, parked before its first instruction.
+    /// A body over `closure`, the code of `callee`, with its arguments in place, parked before its first
+    /// instruction.
     pub(crate) fn new(
         i: &mut Interp,
         closure: FnBody,
+        callee: Value,
         env: Env,
         this: Value,
         args: &[Value],
@@ -71,7 +73,7 @@ impl IrCoro {
         let mut th = JsThread::default();
         th.set_yieldable(true);
         // SAFETY: the body keeps `closure` for as long as the thread has frames.
-        let r = unsafe { th.prepare_closure(JsLang::of(i), &raw const *closure, slots.into_iter()) };
+        let r = unsafe { th.prepare_closure(JsLang::of(i), &raw const *closure, callee, slots.into_iter()) };
         if let Err(v) = r {
             return Err(thrown(i, v));
         }
@@ -157,8 +159,7 @@ impl Body<Interp, Value> for IrBody {
         match signal {
             Resume::Return(v) if insn.op() == Some(B::Yield) => {
                 self.th.deliver_resume(&[]);
-                let marker = returning(&mut self.th, &self.closure.proto, v);
-                Delivery::Run { pending_throw: Some(marker) }
+                Delivery::Run { pending_throw: Some(closing(v)) }
             }
             other => <JsThread as Body<JsLang, Value>>::deliver(&mut self.th, other),
         }
@@ -192,24 +193,18 @@ impl Body<Interp, Value> for IrBody {
     }
 }
 
-/// Finish the parked or running body with `value`, as `return(value)` of a generator does: only the
-/// handlers that also run when a suspended function is closed stay, and the value that this
-/// returns is thrown through them. The body completes with `value` when it arrives at the top.
-pub(crate) fn returning(th: &mut JsThread, proto: &Proto<JsLang>, value: Value) -> Value {
-    if let (Some(ir), Some((_, base))) = (proto.data.ir.as_ref(), th.frame_func_base()) {
-        let own = th.top_handlers();
-        let all = th.handler_stack();
-        let kept: Vec<(usize, usize)> = all[all.len() - own..]
-            .iter()
-            .filter(|h| ir.cleanup.contains(&(h.catch_pc as u32)))
-            .map(|h| (h.catch_pc, h.stack_depth - base))
-            .collect();
-        th.reset_top_handlers(0, &kept);
-    }
+/// What a body throws where it stopped to finish with `value`, as `return(value)` of a generator does. It
+/// only reaches the handlers that also run when a suspended function is closed. The body completes with
+/// `value` when it arrives at the top.
+pub(crate) fn closing(value: Value) -> Value {
     Value::Obj(Object::new_cell(value))
 }
 
-/// The value that [`returning`] carries, when `v` is its marker.
+pub(crate) fn is_closing(v: &Value) -> bool {
+    matches!(v, Value::Obj(o) if matches!(o.borrow().call, Callable::Cell(_)))
+}
+
+/// The value that the body is to finish with, when `v` is what [`closing`] gives.
 pub(crate) fn returned(v: &Value) -> Option<Value> {
     let Value::Obj(o) = v else { return None };
     let b = o.borrow();

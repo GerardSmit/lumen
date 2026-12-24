@@ -91,7 +91,7 @@ Branch targets are positions in `code`. While a function is written, they are la
 | Arithmetic | `Binary` `Negate` `Invert` `Truth` `Compare` `IsKind` `Convert` `Increment` `Length` `Concat` `Format` |
 | Access | `GetIndex` `SetIndex` `GetField` `SetField` `GetPath` `GetHostField` `GetPrivate` `SetPrivate` `Method` `Delete` `Contains` `GetSlice` `SetSlice` `GetParent` `Define` `Accessor` |
 | Containers and objects | `New` `NewObject` `NewClass` `NewSized` `NewFilled` `NewRepeated` `UseLayout` `Append` `Extend` `SetRun` `CopyValue` `GetPrototype` `SetPrototype` `InstanceOf` |
-| Calls | `Call` `TailCall` `CallList` `Construct` `Return` `Varargs` `RestList` `ArgCount` `NewTarget` |
+| Calls | `Call` `TailCall` `CallList` `Construct` `Return` `Varargs` `RestList` `ArgCount` `NewTarget` `Running` |
 | Loops | `ForPrep` `ForLoop` `ForInPrep` `ForInNext` `ForInLoop` `Iterate` `Next` `Unpack` `CloseIterator` `IterateAsync` `NextAsync` `CloseAsync` |
 | Errors | `Throw` `Fail` `CheckSet` `Enter` `Leave` |
 | Lifetime | `Release` |
@@ -110,7 +110,8 @@ and adds no copy when they already are.
 `Increment` adds a small integer to a number of any kind and keeps the kind (doubles, 64 and 32 bit
 integers inline, the rest and every overflow in the runtime). `NewTarget` reads the class whose
 construction entered the function; only functions that contain it keep it in their frame, and nested
-ordinary calls see NIL. `Define` stores an own property without setters or prototypes; with
+ordinary calls see NIL. `Running` reads the function that runs: one that calls itself through a name that
+nothing assigns needs no capture for that, and so no cell and no cycle. `Define` stores an own property without setters or prototypes; with
 `enumerable: false`, iteration and key listing skip it. `IterateAsync`, `NextAsync` and `CloseAsync`
 need an asynchronous function and suspend through the same `Await` as every other wait: an
 asynchronous generator is its own iterator, `Hook::IterateAsync` names the iterator of other objects

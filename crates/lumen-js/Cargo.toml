@@ -116,6 +116,14 @@ name = "captured_defaults"
 required-features = ["compiler"]
 
 [[test]]
+name = "closed_generators"
+required-features = ["compiler"]
+
+[[test]]
+name = "closure_values"
+required-features = ["compiler"]
+
+[[test]]
 name = "closure_props"
 required-features = ["compiler"]
 

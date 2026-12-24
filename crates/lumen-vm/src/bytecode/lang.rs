@@ -980,6 +980,13 @@ pub trait Lang: Sized + 'static {
         let _ = exc;
         true
     }
+    /// Whether the handler at `pc` of `p` lets `exc` by: what a suspended function is closed with
+    /// only reaches the handlers whose code runs in any case.
+    #[inline]
+    fn passes_handler(exc: &Self::Value, p: &Proto<Self>, pc: usize) -> bool {
+        let _ = (exc, p, pc);
+        false
+    }
 
     /// The interpreter offers extension instructions to [`Lang::ext_fast_for`] first.
     const EXT_FAST: bool = false;

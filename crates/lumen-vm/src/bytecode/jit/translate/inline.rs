@@ -1117,13 +1117,15 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     let (taken, fall) = if negate { (no, yes) } else { (yes, no) };
                     self.fb.switch_to_block(taken);
                     if out(target) {
-                        self.fb.jump(body.bail.get(), &[]);
+                        let away = self.uncovered_way(body, &s);
+                        self.fb.jump(away, &[]);
                     } else if rare != Some(target) || !self.end_strange(body, &s, (at, i), target, true) {
                         ways.to(target, (taken, s.clone()));
                     }
                     self.fb.switch_to_block(fall);
                     if out(next) {
-                        self.fb.jump(body.bail.get(), &[]);
+                        let away = self.uncovered_way(body, &s);
+                        self.fb.jump(away, &[]);
                     } else if rare != Some(next) || !self.end_strange(body, &s, (at, i), next, false) {
                         on = Some((next, s));
                     }
@@ -2092,6 +2094,10 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             }
             Op::GetUpval => {
                 let v = self.upvalue(body, s, ib)?;
+                Self::set(s, ia, v)?;
+            }
+            Op::Running => {
+                let v = self.running(body)?;
                 Self::set(s, ia, v)?;
             }
             Op::GetUpvalCell => {
@@ -3419,6 +3425,17 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let b = self.fb.convert(ConvOp::FromUint, Type::F64, b);
         let x = self.fb.convert(ConvOp::Bitcast, Type::F64, w);
         Some(self.fb.select(number, x, b))
+    }
+
+    /// The function that `body` is of.
+    fn running(&mut self, body: &Body<'_, L>) -> Option<Iv> {
+        if body.func.is_some() || self.p.vararg {
+            return body.func;
+        }
+        let (words, slots) = (Self::words()?, self.slots());
+        let w = self.word_of(Iv::Mem(slots, -VS), words, body.bail.get())?;
+        self.on_words.stay.push(w);
+        Some(Iv::Word(w, words))
     }
 
     /// Captured variable `k` of `body`.
@@ -4831,7 +4848,7 @@ fn op_refusal<L: Lang>(q: &Frozen<L>, at: usize, i: crate::bytecode::Insn, depth
     if within == Within::Steps && steps::fits_alone(q, at, &i) {
         return None;
     }
-    if within != Within::Steps && q.worn(at) >= stretch::TRIES {
+    if within != Within::Steps && (q.worn(at) >= stretch::TRIES || q.leaves(at)) {
         return Some(Why::Leaves(at));
     }
     let stretch = within != Within::Call;
@@ -4894,7 +4911,7 @@ fn op_refusal<L: Lang>(q: &Frozen<L>, at: usize, i: crate::bytecode::Insn, depth
             Op::Nop | Op::Capture | Op::Move | Op::LoadNil | Op::LoadBool | Op::LoadK | Op::GetField | Op::GetIndex | Op::SetField
             | Op::Add | Op::Sub | Op::Mul | Op::Div | Op::AddK | Op::SubK | Op::MulK | Op::DivK | Op::Lt | Op::Le
             | Op::Gt | Op::Ge | Op::Not | Op::IsKind | Op::Neg | Op::JumpIf | Op::JumpIfNot | Op::JumpIfEq | Op::JumpIfNe
-            | Op::JumpIfNil | Op::GetUpval | Op::GetUpvalCell | Op::GetCell | Op::LoadInt | Op::Mod | Op::ModK | Op::Eq
+            | Op::JumpIfNil | Op::GetUpval | Op::GetUpvalCell | Op::Running | Op::GetCell | Op::LoadInt | Op::Mod | Op::ModK | Op::Eq
             | Op::Ne | Op::JumpIfLt | Op::JumpIfLe | Op::JumpIfGt | Op::JumpIfGe,
         ) => {}
         Some(op) => return Some(Why::Op(op, at)),

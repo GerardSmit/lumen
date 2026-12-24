@@ -28,6 +28,8 @@ pub(super) struct Home {
     /// The instructions whose guards kept failing when evaluated on values, by pc, and how much less they
     /// are to assume for that.
     worn: Mutex<Vec<(u32, u8)>>,
+    /// The branches that often go where the function does not run in place.
+    leaves: Mutex<Vec<u32>>,
 }
 
 impl Home {
@@ -38,6 +40,18 @@ impl Home {
 
     pub(super) fn worn(&self) -> Box<[(u32, u8)]> {
         self.worn.lock().unwrap_or_else(PoisonError::into_inner)[..].into()
+    }
+
+    pub(super) fn leaves(&self) -> Box<[u32]> {
+        self.leaves.lock().unwrap_or_else(PoisonError::into_inner)[..].into()
+    }
+
+    /// The function in place is left too often by the branch at `pc`.
+    pub(super) fn leave(&self, pc: u32) {
+        let mut leaves = self.leaves.lock().unwrap_or_else(PoisonError::into_inner);
+        if !leaves.contains(&pc) {
+            leaves.push(pc);
+        }
     }
 
     /// The guards of the instruction at `pc` fail in code for which it assumed less by one than `level`.
@@ -439,6 +453,7 @@ fn plain(op: Op) -> bool {
                 | Op::LoadK
                 | Op::LoadKX
                 | Op::GetUpval
+                | Op::Running
                 | Op::GetUpvalCell
                 | Op::GetCell
                 | Op::Not

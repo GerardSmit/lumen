@@ -1211,6 +1211,8 @@ services! {
     /// `R(a) =` the class whose construction called the running function, or NIL. Only functions
     /// with [`READS_NEW_TARGET`] have one.
     NewTarget = 73, "aot-dynamic", lumen_d1_new_target, ANY;
+    /// `R(a) =` the running function.
+    Running = 79, "aot-dynamic", lumen_d1_running, ANY;
 
     /// OK when `R(a)` is function `imm` of the module, neither bound nor with bound arguments.
     /// Any other status says no and leaves nothing pending.

@@ -1894,6 +1894,12 @@ service! {
         r.set(a, target);
         Ok(())
     }
+    fn lumen_d1_running(ctx, r, a, b, c, imm) {
+        let function = ctx.state().activations.borrow().last().map(|a| a.function.clone());
+        let Some(function) = function else { return ctx.raise(abi::MALFORMED) };
+        r.set(a, function);
+        Ok(())
+    }
     fn lumen_d1_rest_list(ctx, r, a, b, c, imm) {
         let total = ctx.vararg_count();
         let mut items = Vec::new();

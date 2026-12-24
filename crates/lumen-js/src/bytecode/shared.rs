@@ -252,13 +252,14 @@ pub(crate) fn closure(chunk: &Chunk) -> Option<&Closure<JsLang>> {
     chunk.shared.get()?.as_deref()
 }
 
-/// Run `chunk`'s function `c` with its slots already seeded (`slots`, drained) and `this`
-/// bound, in run environment `env`.
+/// Run `chunk`'s function `c`, the code of `callee`, with its slots already seeded (`slots`,
+/// drained) and `this` bound, in run environment `env`.
 #[inline(never)]
 pub(crate) fn run_frame(
     i: &mut Interp,
     chunk: &Chunk,
     c: &Closure<JsLang>,
+    callee: Value,
     env: &Env,
     slots: &mut Vec<Value>,
     this_val: Value,
@@ -268,7 +269,7 @@ pub(crate) fn run_frame(
     let args = slots.drain(..).chain(std::iter::once(this_val));
     let lang = JsLang::of(i);
     // SAFETY: the chunk owns `c` and outlives this call.
-    let r = unsafe { call_closure(lang, &mut th, c, ExactLen(args, chunk.n_slots + 1)) };
+    let r = unsafe { call_closure(lang, &mut th, c, callee, ExactLen(args, chunk.n_slots + 1)) };
     let out = match r {
         Ok(rets) => {
             let v = th.rets(rets).first().cloned().unwrap_or_default();
@@ -475,7 +476,7 @@ pub(crate) fn run_main(i: &mut Interp, c: &Closure<JsLang>, env: &Env, this: Val
     let mut slots = vec![Value::Undefined; chunk.n_slots];
     let saved_strict = std::mem::replace(&mut i.strict, c.proto.data.fn_flags.get() & translate::FN_STRICT != 0);
     let saved_tco = std::mem::replace(&mut i.tco_ok, false);
-    let r = run_frame(i, chunk, c, env, &mut slots, this);
+    let r = run_frame(i, chunk, c, Value::Undefined, env, &mut slots, this);
     i.strict = saved_strict;
     i.tco_ok = saved_tco;
     r

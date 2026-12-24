@@ -205,6 +205,9 @@ enum Src {
     Reg(usize),
     Const(usize),
     Upval(usize),
+    /// The function of the frame, which is right below register 0 where the frame has none of the
+    /// arguments there.
+    Running,
     /// At a pointer plus an offset (a cell's value).
     Mem(V, i32),
 }
@@ -882,6 +885,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             Src::Reg(r) => (self.slots(), Self::roff(r)),
             Src::Const(k) => (self.consts, k as i32 * VS),
             Src::Upval(u) => (self.upvals, u as i32 * VS),
+            Src::Running => (self.slots(), -VS),
             Src::Mem(p, o) => (p, o),
         }
     }
@@ -1749,6 +1753,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         }
         match op {
             Op::GetUpval => {}
+            Op::Running if !self.p.vararg => {}
             Op::GetUpvalCell if self.spec.cell.is_some_and(|c| c.packed.is_some()) => {}
             // A cell read into its own register releases the cell: only when the slot holds a
             // borrowed copy of it.
@@ -3380,6 +3385,14 @@ impl<L: Lang> Tr<'_, '_, L> {
                     self.move_boxed(a, Src::Upval(b), pc, Fallback::Op);
                 }
             }
+            Op::Running if !self.p.vararg => {
+                self.boxed(a)?;
+                if self.borrow_def == Some(a) {
+                    self.borrow_boxed(a, Src::Running, pc);
+                } else {
+                    self.move_boxed(a, Src::Running, pc, Fallback::Op);
+                }
+            }
             Op::GetUpvalCell | Op::GetCell
                 if self.spec.cell.is_some_and(|c| c.packed.is_some() || !(op == Op::GetCell && a == b)) =>
             {
@@ -3506,7 +3519,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
             Op::GetUpvalCell | Op::SetUpvalCell | Op::NewCell | Op::GetCell | Op::SetCell | Op::NewClosure
             | Op::GetGlobal | Op::SetGlobal | Op::GetIndex | Op::SetIndex | Op::GetField | Op::SetField
-            | Op::Method | Op::Len | Op::Concat | Op::PushHandler | Op::PopHandler | Op::IterNext => {
+            | Op::Method | Op::Len | Op::Concat | Op::PushHandler | Op::PopHandler | Op::IterNext | Op::Running => {
                 self.generic(pc, insn)?;
                 if op == Op::NewClosure && !self.fb.is_filled() {
                     let skip = self.p.captures(insn.du());

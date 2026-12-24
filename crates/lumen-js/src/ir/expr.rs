@@ -50,7 +50,7 @@ fn comparison(op: &str) -> Option<(Compare, bool)> {
     })
 }
 
-fn bare(e: &Expr) -> &Expr { if let Expr::Paren(e) = e { bare(e) } else { e } }
+pub(super) fn bare(e: &Expr) -> &Expr { if let Expr::Paren(e) = e { bare(e) } else { e } }
 
 /// `typeof x` compared with a text: `x`, the kinds of the values that `typeof` gives that text for,
 /// and whether the comparison is true for the others.

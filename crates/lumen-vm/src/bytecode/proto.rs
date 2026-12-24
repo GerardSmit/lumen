@@ -709,7 +709,7 @@ fn verify<L: Lang>(
                 reg(a);
                 targets.push((pc, next + c));
             }
-            Op::LoadInt => reg(a),
+            Op::LoadInt | Op::Running => reg(a),
             Op::LoadK => {
                 reg(a);
                 k(i.du())?;

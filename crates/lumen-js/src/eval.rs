@@ -84,6 +84,34 @@ impl PartialEq<str> for KeyStr {
     }
 }
 
+/// Declare the names of `pattern` in `env`, where they cannot be read until they are given their values.
+fn declare_unset(pattern: &Pattern, env: &Env) {
+    let mut names = Vec::new();
+    pattern_idents(pattern, &mut names);
+    let mut scope = env.borrow_mut();
+    for n in names {
+        let unset = Binding {
+            value: Value::Undefined,
+            mutable: true,
+            strict_immutable: false,
+            initialized: false,
+            import: false,
+            deletable: false,
+        };
+        scope.vars.insert(n, unset);
+    }
+}
+
+/// The environment of one round of a loop over values, with what its head declares.
+fn round_scope(left: &Pattern, mode: BindMode, env: &Env) -> Env {
+    let scope = new_scope(Some(env.clone()));
+    // Only the defaults and keys in a pattern can read what is not there yet.
+    if matches!(mode, BindMode::Lexical(_)) && !matches!(left, Pattern::Ident(_)) {
+        declare_unset(left, &scope);
+    }
+    scope
+}
+
 impl Interp {
     // ----- statements -------------------------------------------------------------------------
 
@@ -1086,21 +1114,7 @@ impl Interp {
             Some(DeclKind::Let | DeclKind::Const | DeclKind::Using | DeclKind::AwaitUsing)
         ) {
             let tdz = new_scope(Some(env.clone()));
-            let mut names = Vec::new();
-            pattern_idents(left, &mut names);
-            for n in names {
-                tdz.borrow_mut().vars.insert(
-                    n,
-                    Binding {
-                        value: Value::Undefined,
-                        mutable: true,
-                        strict_immutable: false,
-                        initialized: false,
-                        import: false,
-                        deletable: false,
-                    },
-                );
-            }
+            declare_unset(left, &tdz);
             self.eval(right, &tdz)?
         } else {
             self.eval(right, env)?
@@ -1194,7 +1208,7 @@ impl Interp {
                     return Ok(LoopStep::Done(Value::Empty));
                 }
                 step_failed = false;
-                let iter_env = new_scope(Some(env.clone()));
+                let iter_env = round_scope(left, mode, env);
                 let bv = me.for_of_iteration(left, v, mode, body, &iter_env, dispose)?;
                 Ok(LoopStep::Continue(bv))
             });
@@ -1226,7 +1240,7 @@ impl Interp {
                     }
                 };
                 step_failed = false;
-                let iter_env = new_scope(Some(env.clone()));
+                let iter_env = round_scope(left, mode, env);
                 let bv = me.for_of_iteration(left, v, mode, body, &iter_env, dispose)?;
                 Ok(LoopStep::Continue(bv))
             });
@@ -1258,7 +1272,7 @@ impl Interp {
                 }
                 break v;
             };
-            let iter_env = new_scope(Some(env.clone()));
+            let iter_env = round_scope(left, mode, env);
             me.bind_pattern(left, v, &iter_env, mode)?;
             let bv = me.exec_stmt(body, &iter_env)?;
             Ok(LoopStep::Continue(bv))
@@ -1690,6 +1704,9 @@ impl Interp {
                     // block environment.
                     let body_env = if let Some(pat) = param {
                         let catch_env = new_catch_scope(env.clone());
+                        if !matches!(pat, Pattern::Ident(_)) {
+                            declare_unset(pat, &catch_env);
+                        }
                         self.bind_pattern(pat, ex, &catch_env, BindMode::Lexical(false))?;
                         new_scope(Some(catch_env))
                     } else {

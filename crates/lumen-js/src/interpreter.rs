@@ -8153,7 +8153,7 @@ impl Interp {
             self.in_field_init_code = false;
             self.in_async_gen_body = false;
         }
-        let r = crate::bytecode::run_body(self, chunk, &body, &closure, this_val, args);
+        let r = crate::bytecode::run_body(self, chunk, &body, fn_obj, &closure, this_val, args);
         self.strict = saved_strict;
         self.tco_ok = saved_tco;
         self.in_field_init_code = saved_field_init;
@@ -8173,6 +8173,7 @@ impl Interp {
         &mut self,
         func: &Rc<Function>,
         chunk: &Rc<crate::bytecode::Chunk>,
+        fn_obj: &Gc,
         closure: &Env,
         this_val: Value,
         args: &[Value],
@@ -8189,7 +8190,7 @@ impl Interp {
             self.in_field_init_code = false;
             self.in_async_gen_body = false;
         }
-        let r = crate::bytecode::run(self, chunk, closure, this_val, args);
+        let r = crate::bytecode::run(self, chunk, fn_obj, closure, this_val, args);
         self.strict = saved_strict;
         self.tco_ok = saved_tco;
         self.in_field_init_code = saved_field_init;
@@ -8383,7 +8384,7 @@ impl Interp {
                     None
                 };
                 let r =
-                    self.run_compiled_chunk(func, &chunk, &closure, this_val, args, is_construct);
+                    self.run_compiled_chunk(func, &chunk, fn_obj, &closure, this_val, args, is_construct);
                 if let Some(nt) = saved_new_target {
                     self.new_target = nt;
                 }

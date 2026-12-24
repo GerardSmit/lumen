@@ -24,8 +24,10 @@ pub(super) enum Place {
     Cell(Reg),
     /// The same of an enclosing function.
     Captured(usize),
-    /// The value of a variable of an enclosing function that never gets another.
+    /// The value of a variable of an enclosing function that gets no other after this function was created.
     Held(usize),
+    /// The function that runs.
+    Running,
     Global(String),
     Const(Const),
     /// The exports of a module.
@@ -304,19 +306,7 @@ impl<'a> Compiler<'a> {
 
     /// The closure of `f` in `dst`. Only the last operation writes `dst`.
     pub fn function(&mut self, f: &Rc<Function>, mut member: Member, dst: Reg) -> Res<FuncId> {
-        let own = f.name.as_deref().filter(|_| f.is_fn_expr && !f.is_arrow);
-        let name_scope = id(Opens::Name, &**f);
         let mark = self.b().mark();
-        let mut itself = None;
-        let used = own.filter(|n| self.facts.shared(name_scope, n));
-        self.open(name_scope);
-        if let Some(name) = used {
-            let cell = self.reg();
-            self.emit(Op::Const { dst: cell, value: Const::Nil });
-            self.emit(Op::NewCell { dst: cell, src: cell });
-            self.bind(name, Place::Cell(cell), Kind::Own, false);
-            itself = Some(cell);
-        }
         let at = self.serial();
         let text = match member.class {
             Some(class) if matches!(member.role, Role::Constructor { .. }) => {
@@ -333,8 +323,6 @@ impl<'a> Compiler<'a> {
             self.write_function(at, f, &text, name, member)?;
             self.close_function(at, dst)?;
         }
-        if let Some(cell) = itself { self.emit(Op::SetCell { cell, src: dst }); }
-        self.scopes().pop();
         self.b().release(mark);
         Ok(at)
     }
@@ -355,7 +343,7 @@ impl<'a> Compiler<'a> {
         self.frames.push(frame);
         let mut used: BTreeMap<(usize, usize), FastMap<String, Variable>> = BTreeMap::new();
         let mut found = Vec::new();
-        for name in uses.iter().chain(fields) {
+        for name in uses.iter().chain(fields).filter(|n| facts.holder(f) != Some(&n[..])) {
             if name == WITH {
                 found.extend(self.withs().map(|at| (name, at)));
             } else {
@@ -438,6 +426,12 @@ impl<'a> Compiler<'a> {
         frame.captures = std::mem::take(&mut self.captured);
         frame.expected = expected;
         self.frames.push(frame);
+        // What always holds the function while it runs, and its own name before that.
+        self.open(id(Opens::Name, &**f));
+        let facts = self.facts;
+        for (name, kind) in facts.holder(f).map(|n| (n, Kind::Variable)).into_iter().chain(scope::own_name(f).map(|n| (n, Kind::Own))) {
+            self.bind(name, Place::Running, kind, false);
+        }
         let first = if uses_arguments && plain > 0 { self.b().regs(plain) } else { receiver };
         if uses_arguments {
             self.b().function().required = receiver;
@@ -536,7 +530,7 @@ impl<'a> Compiler<'a> {
             // The receiver is not there until the parent returned it.
             let unset = self.reg();
             self.emit(Op::Const { dst: unset, value: Const::Hole });
-            let place = if self.facts.shared(scope, THIS) {
+            let place = if self.facts.celled(scope, THIS) {
                 self.emit(Op::NewCell { dst: unset, src: unset });
                 Place::Cell(unset)
             } else {
@@ -785,7 +779,7 @@ impl<'a> Compiler<'a> {
             } else {
                 let unset = self.reg();
                 self.emit(Op::Const { dst: unset, value: Const::Hole });
-                if self.facts.shared(at, name) {
+                if self.facts.celled(at, name) {
                     self.emit(Op::NewCell { dst: unset, src: unset });
                     Place::Cell(unset)
                 } else {
@@ -851,6 +845,13 @@ impl<'a> Compiler<'a> {
         let (mut capture, place): (_, fn(usize) -> Place) = match var.place {
             Place::Cell(r) => (Capture::Reg(r), Place::Captured),
             Place::Reg(r) => (Capture::Reg(r), Place::Held),
+            Place::Running => {
+                let known = self.frames[depth + 1].captures.iter().any(|(k, _)| *k == var.key);
+                let b = &mut self.frames[depth].b;
+                let r = b.reg();
+                if !known { b.emit(Op::Running { dst: r }); }
+                (Capture::Reg(r), Place::Held)
+            }
             Place::Captured(_) | Place::Held(_) => return Err("a closure uses a variable that is not shared".into()),
             _ => return Ok(var),
         };
@@ -870,7 +871,8 @@ impl<'a> Compiler<'a> {
         for (depth, frame) in self.frames.iter().enumerate().rev() {
             for (n, scope) in frame.scopes.iter().enumerate().rev() {
                 let Some(var) = scope.names.get(name) else { continue };
-                if depth + 1 < self.frames.len() && matches!(var.place, Place::Reg(_)) && !self.facts.constant(scope.id, name) {
+                let held = || self.facts.shared(scope.id, name) && !self.facts.celled(scope.id, name);
+                if depth + 1 < self.frames.len() && matches!(var.place, Place::Reg(_)) && !held() {
                     return Err(format!("a closure uses `{name}`, which is not shared"));
                 }
                 return Ok(Some((depth, n, var.clone())));
@@ -928,6 +930,7 @@ impl<'a> Compiler<'a> {
             Place::Cell(cell) => self.emit(Op::GetCell { dst, cell: *cell, unset: false }),
             Place::Captured(index) => self.emit(Op::GetCapturedCell { dst, index: *index }),
             Place::Held(index) => self.emit(Op::GetCapture { dst, index: *index }),
+            Place::Running => self.emit(Op::Running { dst }),
             Place::Global(name) => self.emit(Op::GetGlobal { dst, name: name.as_str().into(), optional: false }),
             Place::Const(value) => self.emit(Op::Const { dst, value: value.clone() }),
             Place::Globals => self.emit(Op::library(dst, I::Globals, [])),
@@ -965,7 +968,7 @@ impl<'a> Compiler<'a> {
             }
             Place::Captured(index) => self.emit(Op::SetCapturedCell { index: *index, src }),
             Place::Global(name) => self.emit(Op::SetGlobal { name: name.as_str().into(), src }),
-            Place::Held(_) => return Err(format!("a closure sets `{}`, which has one value", var.name)),
+            Place::Held(_) | Place::Running => return Err(format!("a function sets `{}`, which keeps its value", var.name)),
             Place::Const(_) | Place::Namespace(_) | Place::Globals => self.emit(Op::Fail { code: TYPE }),
         }
         Ok(())

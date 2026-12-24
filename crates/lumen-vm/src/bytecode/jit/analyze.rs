@@ -784,7 +784,7 @@ pub(super) fn op_use_kill<L: Lang>(p: &Frozen<L>, insn: &Insn, n: usize) -> (Reg
             k.insert(a);
         }
         Op::LoadNil => k.range(a, a + b + 1),
-        Op::LoadBool | Op::LoadInt | Op::LoadK | Op::LoadKX | Op::GetUpval | Op::GetUpvalCell | Op::GetGlobal => {
+        Op::LoadBool | Op::LoadInt | Op::LoadK | Op::LoadKX | Op::GetUpval | Op::GetUpvalCell | Op::GetGlobal | Op::Running => {
             k.insert(a)
         }
         Op::SetUpvalCell | Op::SetGlobal => u.insert(a),
@@ -1190,7 +1190,7 @@ fn writes<L: Lang>(
             out.push((a, Kind::Num))
         }
         Op::GetUpval | Op::GetUpvalCell | Op::NewCell | Op::GetCell | Op::NewClosure | Op::GetGlobal | Op::GetIndex | Op::GetField
-        | Op::Len | Op::Concat => out.push((a, Kind::Boxed)),
+        | Op::Len | Op::Concat | Op::Running => out.push((a, Kind::Boxed)),
         Op::Method => boxed_range(out, a, a + 2),
         Op::Add | Op::Sub | Op::Mul | Op::Div | Op::IDiv | Op::Mod | Op::Pow | Op::AddK | Op::SubK
         | Op::MulK | Op::DivK | Op::IDivK | Op::ModK | Op::PowK | Op::Neg => {

@@ -161,7 +161,7 @@ fn reads<L: Lang>(i: &Insn, words: &[u32], r: usize) -> bool {
         };
     };
     match op.untyped() {
-        Op::Nop | Op::LoadNil | Op::LoadBool | Op::LoadInt | Op::LoadK | Op::LoadKX | Op::GetUpval | Op::GetUpvalCell
+        Op::Nop | Op::LoadNil | Op::LoadBool | Op::LoadInt | Op::LoadK | Op::LoadKX | Op::GetUpval | Op::GetUpvalCell | Op::Running
         | Op::Capture | Op::GetGlobal | Op::Jump | Op::JumpBack | Op::JumpX | Op::Varargs | Op::PushHandler
         | Op::PopHandler => false,
         Op::Move | Op::NewCell | Op::GetCell | Op::GetField | Op::Method | Op::Neg | Op::Not | Op::IsKind | Op::Len | Op::AddK

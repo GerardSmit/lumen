@@ -10,7 +10,7 @@ pub(super) fn regs_mut(op: &mut Op, f: &mut dyn FnMut(&mut Reg)) {
     match op {
         Op::Nop | Op::Reached | Op::Leave | Op::Fail { .. } | Op::Line { .. } | Op::Jump { .. } => {}
         Op::Const { dst, .. } | Op::Literal { dst, .. } | Op::GetCapture { dst, .. } | Op::GetCapturedCell { dst, .. } | Op::GetGlobal { dst, .. }
-        | Op::NewSized { dst, .. } | Op::GetPath { dst, .. } | Op::RestList { dst, .. } | Op::ArgCount { dst } | Op::NewTarget { dst } => f(dst),
+        | Op::NewSized { dst, .. } | Op::GetPath { dst, .. } | Op::RestList { dst, .. } | Op::ArgCount { dst } | Op::NewTarget { dst } | Op::Running { dst } => f(dst),
         Op::Copy { dst, src } | Op::NewCell { dst, src } | Op::Negate { dst, src } | Op::Invert { dst, src }
         | Op::Truth { dst, src, .. } | Op::IsKind { dst, src, .. } | Op::Convert { dst, src, .. } | Op::Length { dst, src } | Op::CopyValue { dst, src }
         | Op::GetPrototype { dst, src } | Op::Iterate { dst, src, .. } | Op::Await { dst, src } | Op::Delegate { dst, src }

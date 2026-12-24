@@ -1846,7 +1846,7 @@ pub(crate) fn run(l: &mut JsLang, th: &mut Thread<JsLang>, cx: &ExtCtx<'_, JsLan
                     let value = stack.pop().unwrap_or_default();
                     set_state(&rec, Value::Bool(true));
                     if returning {
-                        return Err(super::suspend::returning(th, cx.proto, value));
+                        return Err(super::suspend::closing(value));
                     }
                     th.set_slot(base + a, value);
                 }
@@ -1861,7 +1861,7 @@ pub(crate) fn run(l: &mut JsLang, th: &mut Thread<JsLang>, cx: &ExtCtx<'_, JsLan
             let s = match l.lift(r)? {
                 Delegated::Await(v) => Suspend::Await(v),
                 Delegated::Yield(v) => Suspend::Yield(v),
-                Delegated::Done { value, returning: true } => return Err(super::suspend::returning(th, cx.proto, value)),
+                Delegated::Done { value, returning: true } => return Err(super::suspend::closing(value)),
                 Delegated::Done { value, .. } => {
                     th.set_slot(base + a, value);
                     return Ok(ExtFlow::Next);
@@ -2046,7 +2046,7 @@ fn native(l: &mut JsLang, which: Native, args: &[Value]) -> Result<Value, Value>
             l.0.declare_function(&name, arg(1), &env);
             Value::Undefined
         }
-        Native::IsClosing => Value::Bool(super::suspend::returned(&arg(0)).is_some()),
+        Native::IsClosing => Value::Bool(super::suspend::is_closing(&arg(0))),
         Native::GetFieldFor => {
             let on = arg(0);
             if matches!(on, Value::Undefined | Value::Null) {

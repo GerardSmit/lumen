@@ -90,7 +90,7 @@ pub(in crate::bytecode::jit) fn written<L: Lang>(insn: &Insn) -> Option<[(usize,
         | Op::RemF64 => one(a),
         // Code their slow paths run (getters, metamethods) gets frames of its own.
         Op::GetUpval | Op::GetUpvalCell | Op::NewCell | Op::GetCell | Op::NewClosure | Op::GetGlobal | Op::GetIndex
-        | Op::GetField | Op::Len | Op::MoveFrom => one(a),
+        | Op::GetField | Op::Len | Op::MoveFrom | Op::Running => one(a),
         Op::Method => [(a, 2), NONE, NONE],
         Op::SetUpvalCell | Op::SetCell | Op::SetGlobal | Op::SetIndex | Op::SetField => [NONE; 3],
         Op::MoveTo => one(insn.aux as usize),

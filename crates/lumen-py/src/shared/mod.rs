@@ -460,7 +460,7 @@ impl Interp {
         self.push_seg(tp, std::ptr::null());
         // SAFETY: the caller keeps the closure alive for the call; `tp` points into `boxed`,
         // which is not touched otherwise until the call returns.
-        let r = unsafe { call_closure(self, &mut *tp, cl, params.into_iter()) };
+        let r = unsafe { call_closure(self, &mut *tp, cl, Value::default(), params.into_iter()) };
         let th = &mut *boxed;
         self.pop_seg();
         let out = match r {

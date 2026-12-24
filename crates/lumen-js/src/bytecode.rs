@@ -559,16 +559,17 @@ impl std::fmt::Debug for Chunk {
 }
 
 #[cfg(not(feature = "compiler"))]
-pub fn run(i: &mut Interp, _: &Chunk, _: &Env, _: Value, _: &[Value]) -> Result<Value, Abrupt> {
+pub fn run(i: &mut Interp, _: &Chunk, _: &Gc, _: &Env, _: Value, _: &[Value]) -> Result<Value, Abrupt> {
     Err(i.throw("EvalError", "bytecode execution is not available in this build"))
 }
 
-/// Execute the body that Lumen IR wrote for `chunk`. `env` is the root for free-name resolution.
-/// Parameters seed straight into slots; `this_val` is the already-bound `this`.
+/// Execute the body that Lumen IR wrote for `chunk`, that of the function `callee`. `env` is the root
+/// for free-name resolution. Parameters seed straight into slots; `this_val` is the already-bound `this`.
 #[cfg(feature = "compiler")]
 pub fn run(
     i: &mut Interp,
     chunk: &Chunk,
+    callee: &Gc,
     env: &Env,
     this_val: Value,
     args: &[Value],
@@ -576,7 +577,7 @@ pub fn run(
     let Some(c) = shared::closure(chunk) else {
         return Err(i.throw("EvalError", "function has no compiled body"));
     };
-    run_body(i, chunk, c, env, this_val, args)
+    run_body(i, chunk, c, callee, env, this_val, args)
 }
 
 /// Run the constructor `ctor` on the instance `inst` that a derived class made, as `super(...)` does:
@@ -613,13 +614,14 @@ pub(crate) fn run_body(
     i: &mut Interp,
     chunk: &Chunk,
     body: &lumen_vm::bytecode::Closure<shared::JsLang>,
+    callee: &Gc,
     env: &Env,
     this_val: Value,
     args: &[Value],
 ) -> Result<Value, Abrupt> {
     let (mut slots, stack) = i.vm_pool.take();
     body_slots(i, chunk, args, &mut slots);
-    let r = shared::run_frame(i, chunk, body, env, &mut slots, this_val);
+    let r = shared::run_frame(i, chunk, body, Value::Obj(callee.clone()), env, &mut slots, this_val);
     i.vm_pool.give(slots, stack);
     r
 }
@@ -906,10 +908,10 @@ fn run_frame_one(
     let mut rec = i.vm_frame_one.take().unwrap_or_default();
     enter_frame(i, &mut rec, callee, this, instance, &c, args);
     let r = {
-        let InlineFrame { env, this_val, slots, .. } = &mut *rec;
+        let InlineFrame { callee, env, this_val, slots, .. } = &mut *rec;
         let env = env.as_ref().expect("entered frame");
         let this = std::mem::take(this_val);
-        shared::run_frame(i, &c.chunk, &c.body, env, slots, this)
+        shared::run_frame(i, &c.chunk, &c.body, callee.clone(), env, slots, this)
     };
     leave_frame(i, &mut rec);
     i.vm_frame_one.put(rec);

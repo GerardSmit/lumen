@@ -1810,6 +1810,11 @@ impl Lang for JsLang {
     }
 
     #[inline]
+    fn passes_handler(exc: &Value, p: &lumen_vm::bytecode::Proto<JsLang>, pc: usize) -> bool {
+        p.data.ir.as_ref().is_some_and(|ir| crate::ir::suspend::is_closing(exc) && !ir.cleanup.contains(&(pc as u32)))
+    }
+
+    #[inline]
     fn catchable(&self, exc: &Value) -> bool {
         // A `catch` around the body of a loop must not keep a stopped realm running.
         !matches!(exc, Value::Empty) && !self.0.terminating
@@ -1832,8 +1837,6 @@ impl Lang for JsLang {
     }
 }
 
-/// The store of a binding that is still in its dead zone initializes it. A declaration does that; code
-/// that assigns a variable before its declaration ran reads it first, which fails.
 /// Whether the running function awaits the result of `call` next and nothing else reads it.
 fn awaits_result(th: &JsThread, call: &NativeCall) -> bool {
     use crate::ir::runtime::code;

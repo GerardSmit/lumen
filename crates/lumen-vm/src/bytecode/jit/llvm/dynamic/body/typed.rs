@@ -103,7 +103,7 @@ fn uses(act: &Act, regs: &Regs, suspends: bool) -> Option<Uses> {
         }),
         Act::Set(r, _) => holds(vec![], *r, Some(Kind::Object)),
         Act::Copy(a, b) => holds(vec![*b], *a, regs.get(b).copied().filter(|k| k.ty().is_none())),
-        Act::Func(a, _) => holds(vec![], *a, Some(Kind::Object)),
+        Act::Func(a, _) | Act::Itself(a) => holds(vec![], *a, Some(Kind::Object)),
         Act::Arith(op, a, x, y) => {
             let mut reads = vec![*x];
             if let Rhs::Reg(y) = y { reads.push(*y); }

@@ -79,7 +79,7 @@ pub(super) fn windows(w: &Work, live: &Live) -> Vec<Window> {
 fn shares(op: &Op) -> bool {
     matches!(op, Op::Copy { .. } | Op::Const { .. } | Op::Binary { .. } | Op::Negate { .. } | Op::Truth { .. } | Op::Compare { .. } | Op::IsKind { .. }
         | Op::Length { .. } | Op::GetIndex { .. } | Op::GetField { .. } | Op::GetCell { .. } | Op::NewCell { .. } | Op::Concat { .. }
-        | Op::Closure { .. } | Op::GetGlobal { .. } | Op::GetCapture { .. } | Op::GetCapturedCell { .. } | Op::Call { .. }
+        | Op::Closure { .. } | Op::GetGlobal { .. } | Op::GetCapture { .. } | Op::GetCapturedCell { .. } | Op::Running { .. } | Op::Call { .. }
         | Op::TailCall { .. } | Op::Return { .. } | Op::Yield { .. } | Op::Varargs { .. } | Op::ForPrep { .. } | Op::ForLoop { .. }
         | Op::ForInPrep { .. } | Op::ForInNext { .. } | Op::ForInLoop { .. } | Op::Clear { .. } | Op::Enter { .. })
 }
