@@ -284,6 +284,16 @@ pub(super) unsafe extern "C" fn h_call_words<L: Lang>(f: *mut Frame<L>, site: *c
     })
 }
 
+/// Whether a call for which [`LateFrames::count`](super::LateFrames::count) found something due can go on as
+/// others do: nobody has to know of the calls that it is in.
+pub(super) unsafe extern "C" fn h_call_goes_on<L: Lang>(f: *mut Frame<L>) -> u32 {
+    let (lang, th) = helpers::context(f);
+    let idle = L::JIT_LATE.unwrap_unchecked().idle;
+    u32::from(th.attention == 0 && !super::any_finished() && helpers::calls_may_nest(th) && idle(lang))
+}
+
+pub(super) type HCallGoesOn<L> = unsafe extern "C" fn(*mut Frame<L>) -> u32;
+
 pub(super) type HCallWords<L> = unsafe extern "C" fn(*mut Frame<L>, *const CallSite, *const u64) -> u64;
 
 /// The function that `f` was entered for declines, whose receiver and `count` parameters are at `given`:

@@ -1658,6 +1658,11 @@ impl<T: GcPayload> Heap<T> {
         trimmed
     }
 
+    /// Whether [`Heap::trim_if_emptied`] has anything to look at.
+    pub fn trim_due(&self) -> bool {
+        self.slab.trim_due(self.live_objects())
+    }
+
     /// Per slot class: `(chunks, slots in use, slots ever handed out, slot size)`.
     pub fn census(&self) -> [(usize, usize, usize, usize); MAX_CLASSES] {
         self.slab.census()

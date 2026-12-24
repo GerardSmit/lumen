@@ -1422,6 +1422,7 @@ impl Lang for JsLang {
         callee: super::native_call::late_callee,
         site: super::native_call::plain_call,
         count: super::emit::layout::count_call,
+        idle: |lang| lang.0.count_idle_call(),
         enter: super::native_call::enter_late,
     });
 

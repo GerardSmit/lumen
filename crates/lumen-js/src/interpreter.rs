@@ -6823,6 +6823,26 @@ impl Interp {
         Some(v)
     }
 
+    /// Count a call for which a poll is due, unless [`Interp::gc_check`] had something to do.
+    #[cfg(feature = "jit")]
+    pub(crate) fn count_idle_call(&mut self) -> bool {
+        let live = crate::value::live_objects();
+        self.loose_next = self.loose_next.min(live + self.loose_step);
+        let idle = !self.terminating
+            && !crate::cpuprof::pending()
+            && self.stop.poll_is_idle()
+            && self.heap_limit == 0
+            && !crate::value::any_died()
+            && scope_registry_len() <= self.scope_gc_next
+            && !crate::value::cold_body_flush_due()
+            && !lumen_common::buffer::gc_pressure()
+            && live < self.loose_next
+            && live <= self.whole_at()
+            && crate::value::with_gc_heap(|heap| !heap.step_due() && !heap.trim_due());
+        self.gc_tick = self.gc_tick.wrapping_add(u32::from(idle));
+        idle
+    }
+
     /// Allocation safe point. When live objects pass the floating threshold, run the cycle
     /// collector; if genuine retention still exceeds `MAX_LIVE`, throw rather than exhaust RAM.
     pub(crate) fn gc_check(&mut self) -> Result<(), Abrupt> {

@@ -199,6 +199,11 @@ impl StopFlags {
         }
     }
 
+    /// Whether no flag is raised, so that [`StopFlags::poll`] would do nothing.
+    pub fn poll_is_idle(&self) -> bool {
+        self.poll_hard() == Abort::None && self.yield_hook.as_ref().is_none_or(|y| !y.flag.load(Relaxed))
+    }
+
     #[inline]
     fn poll_hard(&self) -> Abort {
         if self.interrupt.as_ref().is_some_and(|f| f.load(Relaxed)) {

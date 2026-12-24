@@ -26,12 +26,6 @@ pub fn take_slot(fb: &mut FunctionBuilder<'_>, from: &SlotSource, more: impl FnO
     let some = fb.icmp(IntCC::Ne, slot, none);
     fb.guard(some, miss);
     let next = fb.load_with(PTR_MEM, slot, from.link, MemFlags::new(AliasClass::UNKNOWN).notrap());
-    if let Some(later) = from.later {
-        let later = fb.load_with(PTR_MEM, slot, later, MemFlags::new(AliasClass::UNKNOWN).notrap());
-        for line in (0..from.size.min(128) as i32).step_by(64) {
-            fb.prefetch(later, line);
-        }
-    }
     fb.store_with(PTR_MEM, head, next, 0, own);
     fb.store_with(MemKind::I64, count, left, 0, own);
     let (marks, bits) = (fb.iconst(PTR, from.marks.0 as i64), fb.iconst(PTR, from.marks.1 as i64));

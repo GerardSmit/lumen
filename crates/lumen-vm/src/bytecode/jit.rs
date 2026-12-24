@@ -1414,6 +1414,8 @@ pub struct LateFrames<L: Lang> {
     pub site: fn(&crate::bytecode::Proto<L>, usize) -> bool,
     /// `(fb, lang, due)`: count a call, or branch to `due`, having changed nothing, when it has to do more.
     pub count: for<'f> fn(&mut lumen_codegen::FunctionBuilder<'f>, lumen_codegen::Value, lumen_codegen::Block),
+    /// Whether what `count` found due comes to nothing. Then the call is counted.
+    pub idle: fn(&mut L) -> bool,
     /// `(lang, function, callee, caller, pc)`: [`Lang::frame_enter`] for a call that was counted and
     /// whose registers are in place. The calls around it were told before.
     ///
@@ -2875,6 +2877,11 @@ thread_local! {
     /// [`FINISHED`] when this thread last installed what was there.
     static LOOKED: Cell<u32> = const { Cell::new(0) };
     static WAITING: RefCell<Vec<Waiting>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Whether there is code that this thread may wait for and did not look at.
+pub(super) fn any_finished() -> bool {
+    LOOKED.get() != FINISHED.load(Ordering::Relaxed)
 }
 
 /// Install the code this thread waits for that is done.

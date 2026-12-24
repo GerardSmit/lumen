@@ -7,8 +7,8 @@ use super::made::{Lent, On};
 use super::*;
 use crate::bytecode::insn::in_tail;
 use crate::bytecode::jit::words::{
-    declined, h_call_words, h_enter_words, h_leave_words, CallSite, HCallWords, HEnterWords, HLeaveWords, Held, Made, MOST_ARGS, MOST_PLACES,
-    ON_WORDS,
+    declined, h_call_goes_on, h_call_words, h_enter_words, h_leave_words, CallSite, HCallGoesOn, HCallWords, HEnterWords, HLeaveWords, Held, Made,
+    MOST_ARGS, MOST_PLACES, ON_WORDS,
 };
 use crate::bytecode::Insn;
 use lumen_codegen::Signature;
@@ -310,7 +310,15 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let waits = (own + usize::from(site.call.tail)) as i64;
 
         if direct {
-            (late.count)(&mut self.fb, self.lang, slow);
+            let (due, counted) = (self.fb.create_block(), self.fb.create_block());
+            (late.count)(&mut self.fb, self.lang, due);
+            self.fb.jump(counted, &[]);
+            self.fb.switch_to_block(due);
+            self.fb.mark_cold();
+            let f = self.helper(h_call_goes_on::<L> as HCallGoesOn<L> as usize, &[PTR], Some(Type::I32));
+            let on = self.fb.call_fn(f, &[self.frame])[0];
+            self.fb.brif(on, counted, &[], slow, &[]);
+            self.fb.switch_to_block(counted);
             let rec = if self.on_words.entered {
                 let size = self.ptrc(self.lay.jf_size as i64);
                 self.fb.binary(BinaryOp::Iadd, self.frame, size)
