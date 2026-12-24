@@ -1224,13 +1224,17 @@ struct IdleCollectionProbe {
 
 fn idle_loop_reclaims_setup_cycles(worker_loop: bool) {
     let (mut rt, out, _) = test_runtime();
+    // Held until all of them exist: those let go one by one are collected while the loop runs.
     let source = r#"
         const retained = { offset: 2 };
         globalThis.onDone = n => console.log('retained', n + retained.offset);
+        let setup = [];
         for (let n = 0; n < 12000; n++) {
             const garbage = {};
             garbage.self = garbage;
+            setup.push(garbage);
         }
+        setup = null;
         0;
     "#;
     match rt.engine().eval(source, false).expect("setup parses") {

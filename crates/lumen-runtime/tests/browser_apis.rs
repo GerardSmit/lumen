@@ -124,7 +124,17 @@ fn payload_server(delay: Duration, mime: &str, body: Vec<u8>) -> (String, thread
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/data", listener.local_addr().unwrap());
     let task = thread::spawn(move || {
-        let (mut stream, _) = listener.accept().unwrap();
+        // A client whose request timed out may never have connected.
+        listener.set_nonblocking(true).unwrap();
+        let until = std::time::Instant::now() + Duration::from_secs(5);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(_) if std::time::Instant::now() < until => thread::sleep(Duration::from_millis(1)),
+                Err(_) => return String::new(),
+            }
+        };
+        stream.set_nonblocking(false).unwrap();
         stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         let mut received = Vec::new();
         let mut byte = [0; 1];
@@ -176,7 +186,7 @@ fn xhr_completed_upload_does_not_emit_upload_timeout_for_a_slow_response() {
     let mut runtime = Runtime::new();
     evaluate(&mut runtime, &format!(r#"
         var slowUpload=new XMLHttpRequest(),slowEvents=[];
-        slowUpload.open('POST','{url}');slowUpload.timeout=200;
+        slowUpload.open('POST','{url}');slowUpload.upload.onloadend=()=>slowUpload.timeout=1;
         for(const type of ['load','timeout','error','loadend'])
           slowUpload.upload.addEventListener(type,()=>slowEvents.push('upload:'+type));
         slowUpload.ontimeout=()=>slowEvents.push('request:timeout');slowUpload.send('bytes');
@@ -467,34 +477,40 @@ fn fetch_prepares_async_request_body_and_cancels_pending_source() {
 /// The peer deliberately never responds. Cancellation must close its connection,
 /// rather than merely dropping JavaScript callbacks while a worker waits for I/O.
 #[cfg(feature = "fetch")]
-fn stalled_server() -> (String, thread::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/stalled", listener.local_addr().unwrap());
-    let task = thread::spawn(move || {
+/// A server that never answers a request to the first address and tells at the second one that such a
+/// request has arrived. How long a connection takes says nothing then: a busy machine needs a second.
+fn stalled_server() -> (String, String, thread::JoinHandle<()>) {
+    fn request(listener: &TcpListener) -> std::net::TcpStream {
         let (mut stream, _) = listener.accept().unwrap();
-        stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-        let mut request = Vec::new();
-        let mut byte = [0; 1];
+        stream.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
+        let (mut request, mut byte) = (Vec::new(), [0; 1]);
         while !request.ends_with(b"\r\n\r\n") {
-            assert_eq!(stream.read(&mut byte).unwrap(), 1, "request must reach the server before abort");
+            assert_eq!(stream.read(&mut byte).unwrap(), 1, "the request must arrive whole");
             request.push(byte[0]);
         }
-        assert_eq!(stream.read(&mut byte).unwrap(), 0, "abort must shut down the active socket");
+        stream
+    }
+    let (stalled, arrived) = (TcpListener::bind("127.0.0.1:0").unwrap(), TcpListener::bind("127.0.0.1:0").unwrap());
+    let url = |listener: &TcpListener| format!("http://{}/", listener.local_addr().unwrap());
+    let urls = (url(&stalled), url(&arrived));
+    let task = thread::spawn(move || {
+        let mut stream = request(&stalled);
+        request(&arrived).write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").unwrap();
+        assert_eq!(stream.read(&mut [0; 1]).unwrap(), 0, "abort must shut down the active socket");
     });
-    (url, task)
+    (urls.0, urls.1, task)
 }
 
 #[test]
 #[cfg(feature = "fetch")]
-#[cfg(feature = "timers")]
 fn fetch_abort_closes_transport_and_removes_pending_task() {
-    let (url, task) = stalled_server();
+    let (url, arrived, task) = stalled_server();
     let mut runtime = Runtime::new();
     evaluate(&mut runtime, &format!(r#"
         var controller = new AbortController(), result = '';
         fetch('{url}', {{signal: controller.signal}}).then(
           () => result = 'unexpected response', error => result = error.name === 'AbortError' ? error.name : String(error) + '\n' + error.stack);
-        setTimeout(() => controller.abort(), 100);
+        fetch('{arrived}').then(() => controller.abort());
     "#));
     evaluate(&mut runtime, "if (result !== 'AbortError') throw new Error('abort result: ' + result)");
     task.join().unwrap();
@@ -503,14 +519,15 @@ fn fetch_abort_closes_transport_and_removes_pending_task() {
 #[test]
 #[cfg(feature = "fetch")]
 fn xhr_timeout_closes_transport() {
-    let (url, task) = stalled_server();
+    let (url, arrived, task) = stalled_server();
     let mut runtime = Runtime::new();
     evaluate(&mut runtime, &format!(r#"
         var xhr = new XMLHttpRequest(), result = [];
-        xhr.open('GET', '{url}'); xhr.timeout = 100;
+        xhr.open('GET', '{url}');
         xhr.ontimeout = () => result.push('timeout');
         xhr.onloadend = () => result.push('loadend');
         xhr.send();
+        fetch('{arrived}').then(() => xhr.timeout = 1);
     "#));
     assert_script(&mut runtime, "result.join(',') === 'timeout,loadend' && xhr.status === 0");
     task.join().unwrap();
