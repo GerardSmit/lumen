@@ -1457,6 +1457,7 @@ dependencies = [
  "unicode-script",
  "unicode-segmentation",
  "wuff",
+ "zmij",
  "zstd",
 ]
 

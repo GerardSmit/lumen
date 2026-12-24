@@ -127,6 +127,8 @@ lzma = ["hosted", "dep:lzma-rust2", "dep:sha2"]
 crypt = ["hosted", "dep:bcrypt"]
 
 [dependencies]
+# Shortest digits that read back as the same float (`float::shortest`); no_std, no dependencies.
+zmij = "1"
 # Stack-buffer formatting for exact integrals and decimal significands.
 itoa = { version = "1", default-features = false, optional = true }
 tiny-skia-path = { version = "=0.11.4", default-features=false, features=["no-std-float"], optional=true }

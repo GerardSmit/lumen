@@ -17,7 +17,22 @@ pub fn memrchr(b: u8, hay: &[u8]) -> Option<usize> {
 /// Index of the first occurrence of `needle` in `hay` (0 for an empty needle).
 #[inline]
 pub fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
-    memchr::memmem::find(hay, needle)
+    // Setting up a search takes longer than one through a short text.
+    const SHORT: usize = 256;
+    let (&first, rest) = match needle.split_first() {
+        Some(parts) if hay.len() <= SHORT || needle.len() == 1 => parts,
+        _ => return memchr::memmem::find(hay, needle),
+    };
+    let starts = hay.len().checked_sub(rest.len())?;
+    let mut from = 0;
+    while let Some(k) = memchr::memchr(first, &hay[from..starts]) {
+        let at = from + k;
+        if hay[at + 1..at + needle.len()] == *rest {
+            return Some(at);
+        }
+        from = at + 1;
+    }
+    None
 }
 
 /// Index of the last occurrence of `needle` in `hay` (`hay.len()` for an empty needle).

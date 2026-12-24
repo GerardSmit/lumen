@@ -400,6 +400,21 @@ pub fn parse_number_with(s: &str, style: NumberStyle) -> Option<f64> {
 /// longest valid run of digits counts and only `0x` is a radix prefix. Otherwise the whole text must be digits, with single
 /// underscores allowed between them.
 pub fn parse_integer(s: &str, radix: u32, prefix: bool) -> Option<f64> {
+    if matches!(radix, 0 | 10) {
+        // Decimal digits alone, few enough to be exact. The other forms have a letter behind a zero.
+        let (mut value, mut digits) = (0u64, 0);
+        let mut rest = s.as_bytes().iter();
+        let next = loop {
+            match rest.next() {
+                Some(d) if d.is_ascii_digit() => (value, digits) = (value.wrapping_mul(10).wrapping_add(u64::from(d - b'0')), digits + 1),
+                next => break next,
+            }
+        };
+        let done = next.is_none() || prefix && !next.is_some_and(u8::is_ascii_alphabetic);
+        if done && (1..=15).contains(&digits) {
+            return Some(value as f64);
+        }
+    }
     let t = trim_space(s);
     let (negative, body) = match t.as_bytes().first()? {
         b'-' => (true, &t[1..]),
@@ -489,6 +504,12 @@ mod tests {
         assert_eq!(parse_number_with("-0x10", Plain), Some(-16.0));
         assert_eq!(parse_integer("ff", 16, false), Some(255.0));
         assert_eq!(parse_integer("12px", 10, true), Some(12.0));
+        assert_eq!(parse_integer("12.7", 10, true), Some(12.0));
+        assert_eq!(parse_integer("12.7", 0, false), None);
+        assert_eq!(parse_integer("007", 0, true), Some(7.0));
+        assert_eq!(parse_integer("", 10, true), None);
+        assert_eq!(parse_integer("999999999999999", 10, true), Some(999999999999999.0));
+        assert_eq!(parse_integer("12345678901234567890", 10, true), Some(12345678901234567890.0));
         assert_eq!(parse_integer("12px", 10, false), None);
         assert_eq!(parse_integer("0x1f", 0, true), Some(31.0));
         assert_eq!(parse_integer("0b11", 0, true), Some(0.0));

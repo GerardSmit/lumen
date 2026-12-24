@@ -2,8 +2,6 @@
 //! CPython's `repr(float)` define them: the fewest digits that read back as the same double, and
 //! among those the digit string closest to the exact value, ties to even.
 
-use core::fmt::Write;
-
 /// The significant digits of a finite, nonzero double: value = 0.`digits` × 10^`decpt`.
 pub struct Digits {
     buf: [u8; 32],
@@ -27,88 +25,37 @@ impl Digits {
     }
 }
 
-struct Buf {
-    buf: [u8; 32],
-    len: usize,
-}
-
-impl Write for Buf {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        let end = self.len + s.len();
-        if end > self.buf.len() {
-            return Err(core::fmt::Error);
-        }
-        self.buf[self.len..end].copy_from_slice(s.as_bytes());
-        self.len = end;
-        Ok(())
-    }
-}
-
-fn sci(args: core::fmt::Arguments<'_>) -> Digits {
-    let mut b = Buf {
-        buf: [0; 32],
-        len: 0,
-    };
-    let _ = b.write_fmt(args);
-    let s = &b.buf[..b.len];
-    let e = s.iter().position(|&c| c == b'e').unwrap_or(s.len());
-    let mut d = Digits {
-        buf: [0; 32],
-        len: 0,
-        decpt: 0,
-    };
-    for &c in &s[..e] {
-        if c.is_ascii_digit() {
-            d.buf[d.len as usize] = c;
-            d.len += 1;
+/// The digits of `text`: a number with a point or an exponent, or both.
+fn digits(text: &str) -> Digits {
+    let mut d = Digits { buf: [0; 32], len: 0, decpt: 0 };
+    let (number, exp) = text.split_once('e').unwrap_or((text, "0"));
+    let mut point = None;
+    for &c in number.as_bytes() {
+        match c {
+            b'.' => point = Some(d.len),
+            b'0' if d.len == 0 => d.decpt -= i32::from(point.is_some()),
+            _ => {
+                d.buf[usize::from(d.len)] = c;
+                d.len += 1;
+            }
         }
     }
-    while d.len > 1 && d.buf[d.len as usize - 1] == b'0' {
+    d.decpt += i32::from(point.unwrap_or(d.len)) + exp.parse::<i32>().unwrap_or(0);
+    while d.len > 1 && d.buf[usize::from(d.len) - 1] == b'0' {
         d.len -= 1;
     }
-    let mut exp = 0i32;
-    let mut neg = false;
-    for &c in &s[(e + 1).min(s.len())..] {
-        match c {
-            b'-' => neg = true,
-            b'0'..=b'9' => exp = exp * 10 + (c - b'0') as i32,
-            _ => {}
-        }
-    }
-    d.decpt = if neg { -exp } else { exp } + 1;
     d
 }
 
 /// Shortest digits of `|v|` that read back as the same single-precision value; `v` must be
 /// finite and nonzero.
 pub fn shortest_f32(v: f32) -> Digits {
-    sci(format_args!("{:e}", v.abs()))
+    digits(zmij::Buffer::new().format_finite(v.abs()))
 }
 
 /// Shortest digits of `|v|`; `v` must be finite and nonzero.
 pub fn shortest(v: f64) -> Digits {
-    let v = v.abs();
-    let d = sci(format_args!("{:e}", v));
-    // Below 16 digits at most one candidate lies in the rounding interval (the decimal spacing
-    // exceeds an ulp). At 16 and 17 there can be two; core's shortest mode does not break the
-    // tie to even, so take the correctly rounded string of that length when it reads back.
-    if d.len() < 16 {
-        return d;
-    }
-    let r = sci(format_args!("{:.*e}", d.len() - 1, v));
-    let mut b = Buf {
-        buf: [0; 32],
-        len: 0,
-    };
-    let _ = write!(b, "{}e{}", r.as_str(), r.decpt - r.len() as i32);
-    let back = core::str::from_utf8(&b.buf[..b.len])
-        .ok()
-        .and_then(|s| s.parse::<f64>().ok());
-    if back == Some(v) && r.len() <= d.len() {
-        r
-    } else {
-        d
-    }
+    digits(zmij::Buffer::new().format_finite(v.abs()))
 }
 
 #[cfg(test)]
@@ -134,5 +81,49 @@ mod tests {
         assert_eq!(show(5e-324), ("5".into(), -323));
         assert_eq!(show(f64::MAX), ("17976931348623157".into(), 309));
         assert_eq!(show(100.0), ("1".into(), 3));
+    }
+
+    /// The digits of `v` in as few as `core` finds: those next to `v`, the even ones of two as near.
+    fn nearest(v: f64) -> (String, i32) {
+        let read = |text: String| {
+            let (number, exp) = text.split_once('e').unwrap();
+            let kept: String = number.chars().filter(|c| *c != '.').collect();
+            let kept = kept.trim_end_matches('0');
+            (kept.to_string(), exp.parse::<i32>().unwrap() + 1)
+        };
+        let few = read(format!("{v:e}"));
+        let near = read(format!("{:.*e}", few.0.len() - 1, v));
+        let back = format!("0.{}e{}", near.0, near.1).parse::<f64>();
+        if back == Ok(v) { near } else { few }
+    }
+
+    #[test]
+    fn finds_what_core_finds() {
+        let mut bits = 0x9E37_79B9_7F4A_7C15u64;
+        for k in 0..200_000u32 {
+            bits ^= bits << 13;
+            bits ^= bits >> 7;
+            bits ^= bits << 17;
+            let all = [
+                f64::from_bits(bits & !(1 << 63)),
+                (bits >> 11) as f64 / (1u64 << 53) as f64,
+                (bits >> 40) as f64 / 100.0,
+                f64::from_bits(u64::from(k % 2047) << 52),
+                f64::from_bits((u64::from(k % 2047 + 1) << 52) - 1),
+                f64::from(k),
+            ];
+            for v in all.into_iter().filter(|v| v.is_finite() && *v != 0.0) {
+                assert_eq!(show(v), nearest(v), "{v:e}");
+            }
+        }
+    }
+
+    #[test]
+    fn single_precision() {
+        let show = |v: f32| (shortest_f32(v).as_str().to_string(), shortest_f32(v).decpt);
+        assert_eq!(show(0.1), ("1".into(), 0));
+        assert_eq!(show(16777216.0), ("16777216".into(), 8));
+        assert_eq!(show(f32::MIN_POSITIVE), ("11754944".into(), -37));
+        assert_eq!(show(1e-45), ("1".into(), -44));
     }
 }
