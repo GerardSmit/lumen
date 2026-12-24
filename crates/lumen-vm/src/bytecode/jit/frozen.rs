@@ -300,6 +300,10 @@ pub(super) struct Frozen<L: Lang> {
     pub apart: bool,
     /// Whether a call of it ran.
     ran: bool,
+    /// It was called again after its first compile, or more than once before.
+    pub again: bool,
+    /// See [`Frozen::untold`].
+    pub untold: std::sync::OnceLock<Box<[usize]>>,
     /// The functions in it of which no call ran.
     idle: Box<[u32]>,
     /// What a compile of it would start from, where that is asked.
@@ -359,6 +363,8 @@ impl<L: Lang> Frozen<L> {
             lists: super::may_take_words(p).1,
             apart: false,
             ran: has_run(p),
+            again: p.jit.called_again(&p.tier),
+            untold: std::sync::OnceLock::new(),
             idle: p.protos.iter().enumerate().filter(|(_, q)| !has_run(q)).map(|(k, _)| k as u32).collect(),
             hints: None,
             children: Vec::new(),

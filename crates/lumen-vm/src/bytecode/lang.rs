@@ -1639,8 +1639,8 @@ pub trait Lang: Sized + 'static {
         false
     }
 
-    /// Whether a store at `key` of the list `v` adds an element right behind its last one
-    /// ([`ElemSpec::append`]).
+    /// Whether a store at `key` of the list `v` adds an element right behind its last one or where it
+    /// has a hole ([`ElemSpec::append`]).
     #[cfg(feature = "jit")]
     fn jit_elem_grows(&self, v: &Self::Value, key: &Self::Value) -> bool {
         let _ = (v, key);

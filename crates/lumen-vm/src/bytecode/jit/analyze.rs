@@ -273,7 +273,7 @@ fn read_mixed<L: Lang>(p: &Frozen<L>, pc: usize, insn: &Insn) -> bool {
 
 /// Whether the interpreter saw the read `insn` at `pc` produce numbers and nothing else: such a
 /// read is speculated on whatever consumes it (a value kept in a variable across a loop, say).
-fn read_numbers<L: Lang>(p: &Frozen<L>, pc: usize, insn: &Insn) -> bool {
+pub(super) fn read_numbers<L: Lang>(p: &Frozen<L>, pc: usize, insn: &Insn) -> bool {
     L::KIND_FEEDBACK && p.jit.feedback(pc + insn.len as usize - 1) & (super::FB_NUM | super::FB_OTHER) == super::FB_NUM
 }
 

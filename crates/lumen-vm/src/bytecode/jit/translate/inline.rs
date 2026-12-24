@@ -2610,6 +2610,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 let whole = obj;
                 let obj = self.value_addr(obj, es.tags, bail)?;
                 let other = q.jit.gave_other(at + i.len as usize - 1) || self.stretch.wide();
+                let numbers = !other && analyze::read_numbers(q, at, &i);
                 let leaf = leaf.filter(|_| !self.trusts());
                 let miss = if leaf.is_some() { self.fb.create_block() } else { bail };
                 let w = match (path, es.get_view) {
@@ -2619,7 +2620,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 };
                 let Some(leaf) = leaf else {
                     let number = matches!(path, ElemPath::View(_));
-                    let v = if number { Iv::Num(self.fb.convert(ConvOp::Bitcast, Type::F64, w)) } else { Iv::Word(w, es.words) };
+                    let v = if number { Iv::Num(self.fb.convert(ConvOp::Bitcast, Type::F64, w)) } else { self.element_read(Iv::Word(w, es.words), numbers, bail)? };
                     Self::set(s, ia, v)?;
                     return Some(Flow::Next);
                 };
@@ -2657,7 +2658,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     let x = self.fb.convert(ConvOp::Bitcast, Type::F64, w);
                     Iv::Num(self.or_leaf(Type::F64, x, miss, read)?)
                 } else {
-                    Iv::Word(self.or_leaf(Type::I64, w, miss, read)?, es.words)
+                    let w = self.or_leaf(Type::I64, w, miss, read)?;
+                    self.element_read(Iv::Word(w, es.words), numbers, bail)?
                 };
                 Self::set(s, ia, v)?;
             }
@@ -3585,6 +3587,12 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         self.fb.call_fn_with(f, &[self.lang, word], leaf.effects().early());
         self.fb.jump(bail, &[]);
         true
+    }
+
+    /// The element `v` that was read, as a number where all were `numbers` so far: asked at once, that is one
+    /// question with whether there is an element.
+    fn element_read(&mut self, v: Iv, numbers: bool, bail: Block) -> Option<Iv> {
+        Some(if numbers { Iv::Num(self.value_num(v, bail)?) } else { v })
     }
 
     /// `v` (of type `ty`), or from `miss` what `leaf` finds instead off the usual way, unless it

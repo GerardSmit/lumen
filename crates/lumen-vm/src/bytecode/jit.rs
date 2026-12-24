@@ -718,7 +718,7 @@ pub struct ElemSpec {
     pub view_ref: Option<ElemViewRef>,
     /// A store of any value over an element `get` reads.
     pub plain: Option<ElemPlainRef>,
-    /// The store of a new element right behind the last one of a list, as a call with the list, the
+    /// The store of a new element right behind the last one of a list or in a hole, as a call with the list, the
     /// value and the index ([`super::Lang::jit_elem_grows`]).
     pub append: Option<WordFn>,
     /// The read of the element under any key, as a call with the container and the key.
@@ -3211,6 +3211,12 @@ const FB_STEP_TEXT: Sample = 64;
 
 
 impl ProtoJit {
+    /// Whether the function, whose calls `tier` counts, was called again after its first compile, or more than
+    /// once before.
+    fn called_again(&self, tier: &crate::exec::tier::TierCounters) -> bool {
+        self.called.get() || tier.calls.get() > 1 || self.native.borrow().as_ref().is_some_and(|n| n.started())
+    }
+
     /// What a compile of the prototype starts from now, entered with registers `regs` (at loop
     /// header `header`, if any). `once`: the only call so far, if there was no other, is a long one.
     fn hints(&self, regs: Vec<analyze::Held>, header: Option<usize>, call_epoch: usize, eager: bool, once: bool) -> translate::Hints {
@@ -4857,7 +4863,7 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, keep: Option<Rc<Proto<L>>>,
     j.compiles.set(j.compiles.get() + 1);
     let since = j.since.get().unwrap_or_else(Instant::now);
     j.since.set(Some(since));
-    let called = j.called.get() || p.tier.calls.get() > 1 || j.native.borrow().as_ref().is_some_and(|n| n.started());
+    let called = j.called_again(&p.tier);
     j.called.set(called);
     let once = since.elapsed() >= LONG_CALL;
     USED.store(true, Ordering::Relaxed);

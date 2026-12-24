@@ -136,10 +136,35 @@ impl JsLang {
         self.0.try_ic_get(o, name, ic)
     }
 
-    /// [`JsLang::join_short`], which gives the same text again for parts that it often gets.
+    /// The field `name` of a text, number or truth value where it is data: its own length, or what the
+    /// prototype of such values has.
+    fn primitive_field(&mut self, v: &Value, name: &str, ic: &Cell<IcState>) -> Option<Value> {
+        let proto = match v {
+            Value::Str(s) if name == "length" => return Some(Value::Num(self.0.str_len(s) as f64)),
+            Value::Str(_) => &self.0.string_proto,
+            Value::Num(_) => &self.0.number_proto,
+            Value::Bool(_) => &self.0.boolean_proto,
+            _ => return None,
+        };
+        // Index keys are of the text itself.
+        if name.as_bytes().first().is_none_or(u8::is_ascii_digit) {
+            return None;
+        }
+        self.0.try_ic_get(proto, name, ic).or_else(|| kept_value(leaf_data(proto, |props| props.get(name))))
+    }
+
+    /// [`JsLang::join_short`], which gives the same text again for parts that it often gets. Two texts
+    /// that are too long for that may have any length.
     #[cfg(feature = "jit")]
     pub(crate) fn joined_often(&mut self, parts: &[crate::value::PackedValue]) -> Option<crate::lstr::LStr> {
         const KEPT: usize = 64;
+        if let [a, b] = parts {
+            if let (Value::Str(a), Value::Str(b)) = (&*a.get(), &*b.get()) {
+                if (KEPT + 1..=crate::interpreter::MAX_STR_LEN).contains(&(a.len() + b.len())) {
+                    return crate::lstr::LStr::concat_all(&[a, b]);
+                }
+            }
+        }
         let i = &mut self.0;
         let word = parts.iter().fold(0u64, |h, p| (h.rotate_left(23) ^ p.bits()).wrapping_mul(0x9E37_79B9_7F4A_7C15));
         if let Some(kept) = i.joined_texts.get(word).filter(|kept| kept.is_of(parts)) {
@@ -1713,7 +1738,7 @@ impl Lang for JsLang {
         o.try_borrow().is_ok_and(|b| {
             let is = |len: f64| len == *n;
             matches!(b.exotic, crate::value::Exotic::Array)
-                && (b.props.packed_elements().is_some_and(|all| is(all.len() as f64))
+                && (b.props.packed_elements().is_some_and(|all| is(all.len() as f64) || crate::eval::array_index(*n).and_then(|at| all.get(at as usize)).is_some_and(|e| e.is_hole()))
                     || matches!(b.props.length_property().map(|p| p.value()), Some(Value::Num(len)) if is(len)))
         })
     }

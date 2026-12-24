@@ -2802,7 +2802,8 @@ pub(crate) fn inherits_no_elements(fb: &mut FunctionBuilder, view: *const u8, pi
     Some(())
 }
 
-/// The inline case of the element store that adds one: [`push_word`] where the index is the length.
+/// The inline case of the element store that adds one: [`push_word`] where the index is the length, and
+/// the same without a new length where the array has a hole.
 #[cfg(feature = "jit")]
 pub(crate) fn append_word(
     fb: &mut FunctionBuilder,
@@ -3023,10 +3024,23 @@ fn append(
     }
     watched.guard(fb, pins, miss);
     let mut all = counted(fb, l, gc, (view.plain_arrays, index.is_some()), miss);
+    let place = fb.create_block();
+    let [at, more, bits] = [PTR, PTR, Type::I64].map(|t| fb.append_block_param(place, t));
     if let Some(index) = index {
-        let bits = fb.convert(ConvOp::Bitcast, Type::I64, all.count);
-        let ok = fb.icmp(IntCC::Eq, bits, index);
-        guard(fb, ok, miss);
+        let count = fb.convert(ConvOp::Bitcast, Type::I64, all.count);
+        let behind = fb.icmp(IntCC::Eq, count, index);
+        let (end, within) = (fb.create_block(), fb.create_block());
+        fb.brif(behind, end, &[], within, &[]);
+        fb.switch_to_block(within);
+        let index = fb.convert(ConvOp::Bitcast, Type::F64, index);
+        let i = fb.index_from_f64(index, PTR, miss);
+        fb.guard_in_bounds(i, all.len, miss);
+        let slot = fb.scaled_addr(all.first, i, ELEM_SIZE);
+        let there = fb.load_with(MemKind::I64, slot, 0, super::mem::elem());
+        let hole = cmp_imm(fb, IntCC::Eq, Type::I64, there, crate::value::PACK_EMPTY as i64);
+        guard(fb, hole, miss);
+        fb.jump(place, &[slot, all.len, all.known]);
+        fb.switch_to_block(end);
     }
     let cap = fb.load_with(PTR_U32, all.store, l.packed_cap, super::mem::dense());
     let ok = fb.icmp(IntCC::Ult, all.len, cap);
@@ -3044,11 +3058,26 @@ fn append(
     fb.jump(room, &[moved]);
     fb.switch_to_block(room);
     all.first = first;
+    let behind = fb.scaled_addr(all.first, all.len, ELEM_SIZE);
+    let longer = bin_imm(fb, BinaryOp::Iadd, PTR, all.len, 1);
+    let one = fb.f64const(1.0);
+    let count = fb.binary(BinaryOp::Fadd, all.count, one);
+    let mut length = fb.convert(ConvOp::Bitcast, Type::I64, count);
+    if index.is_some() {
+        let known = fb.convert(ConvOp::Bitcast, Type::F64, all.known);
+        let long = fb.fcmp(FloatCC::Gt, known, all.count);
+        length = fb.select(long, all.known, length);
+    }
+    fb.jump(place, &[behind, longer, length]);
+    fb.switch_to_block(place);
 
     // Only what stores a handle counts it and ends the proof that there are none.
-    let (handle, put) = (fb.create_block(), fb.create_block());
+    let (other, handle, put) = (fb.create_block(), fb.create_block(), fb.create_block());
     let num = is_num_bits(fb, v);
-    fb.brif(num, put, &[], handle, &[]);
+    fb.brif(num, put, &[], other, &[]);
+    fb.switch_to_block(other);
+    let held = needs_release(fb, v);
+    fb.brif(held, handle, &[], put, &[]);
     fb.switch_to_block(handle);
     let top = bin_imm(fb, BinaryOp::Ushr, Type::I64, v, 48);
     let is_obj = cmp_imm(fb, IntCC::Eq, Type::I64, top, TOP_OBJ);
@@ -3066,18 +3095,8 @@ fn append(
     holds_handles(fb, l, all.store);
     fb.jump(put, &[]);
     fb.switch_to_block(put);
-    let at = fb.scaled_addr(all.first, all.len, ELEM_SIZE);
     fb.store_with(MemKind::I64, at, v, 0, super::mem::elem());
-    let more = bin_imm(fb, BinaryOp::Iadd, PTR, all.len, 1);
-    let one = fb.f64const(1.0);
-    let mut count = fb.binary(BinaryOp::Fadd, all.count, one);
-    if index.is_some() {
-        let known = fb.convert(ConvOp::Bitcast, Type::F64, all.known);
-        let longer = fb.fcmp(FloatCC::Gt, known, all.count);
-        let bits = fb.convert(ConvOp::Bitcast, Type::I64, count);
-        let bits = fb.select(longer, all.known, bits);
-        count = fb.convert(ConvOp::Bitcast, Type::F64, bits);
-    }
+    let count = fb.convert(ConvOp::Bitcast, Type::F64, bits);
     Some(count_is(fb, l, &all, more, count))
 }
 
