@@ -3901,27 +3901,35 @@ impl Interp {
         while !self.pending_async_waits.is_empty() || !self.pending_timers.is_empty() {
             let now = web_time::Instant::now();
             let mut resolved_any = false;
+            // The woken first, then those whose time is over, in the order in which it ended: a thread
+            // that got no turn for a while finds several.
+            let mut ended = Vec::new();
             let mut i = 0;
             while i < self.pending_async_waits.len() {
                 let Some(outcome) = self.pending_async_waits[i].outcome(now) else {
                     i += 1;
                     continue;
                 };
-                let promise = self.pending_async_waits.remove(i).promise.clone();
+                let wait = self.pending_async_waits.remove(i);
+                ended.push((wait.deadline.filter(|_| outcome != "ok"), wait.promise.clone(), outcome));
+            }
+            ended.sort_by_key(|(over, ..)| *over);
+            for (_, promise, outcome) in ended {
                 self.resolve_promise(&promise, Value::str(outcome));
                 resolved_any = true;
             }
             // Fire due host timers ($262.agent.setTimeout), earliest first.
-            let mut due: Vec<Value> = Vec::new();
+            let mut due = Vec::new();
             self.pending_timers.retain(|(f, deadline)| {
                 if *deadline <= now {
-                    due.push(f.clone());
+                    due.push((*deadline, f.clone()));
                     false
                 } else {
                     true
                 }
             });
-            for f in due {
+            due.sort_by_key(|(deadline, _)| *deadline);
+            for (_, f) in due {
                 let _ = self.call(f, Value::Undefined, &[]);
                 resolved_any = true;
             }
