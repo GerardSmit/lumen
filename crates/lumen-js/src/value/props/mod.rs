@@ -24,7 +24,7 @@ pub(crate) use access::Names;
 pub(in crate::value) use shapes::{Shape, ShapeTable, array_length_shape, exec_result_shape};
 pub(crate) use shapes::{bump_proto_epoch, fn_key, proto_epoch, shape_table_census};
 pub(crate) use shapes::{answers as view_answers, SHAPE_VIEW as VIEW_SHAPE};
-pub(crate) use shapes::{intern_key, key_value};
+pub(crate) use shapes::{index_text, intern_key, key_value};
 #[cfg(feature = "jit")]
 pub(crate) use shapes::{jit_shared_shape, proto_epoch_addr};
 #[cfg(feature = "jit")]

@@ -1615,6 +1615,15 @@ impl Interp {
             Value::Obj(o) if self.pristine_array_iteration(o) => {
                 return self.pristine_array_values(v, o);
             }
+            Value::Obj(o) if self.plain_list_iteration(o) => {
+                let mut out = Vec::new();
+                while let Some(value) = crate::builtins::array_iterator::step_at(self, v, out.len() as f64).map_err(Abrupt::Throw)? {
+                    self.poll_native(out.len())?;
+                    self.check_grow(&out)?;
+                    out.push(value);
+                }
+                return Ok(out);
+            }
             _ => {}
         }
         // General iterator protocol.

@@ -1,0 +1,70 @@
+0
+ 1, 1,2,3, 3:1,2,3, 1,B,3, 1,2,3,undefined,undefined,five, 1,2, 1,2,1; ownown, 1,got,3 TypeError 0,1,2,3,933 6x
+Uint8Array 1,2,44,4,41441
+Int16Array 1,2,300,4,413001
+Float64Array 1,2,300,4,413001
+Float32Array 1,2,300,4,413001
+Uint8ClampedArray 1,2,255,4,412551
+Sub 1,2,44,4,41441
+Own sub,1subundefined0
+Len 1,2,44,4,41441
+1,2,3,3130
+0undefinedundefined0
+7
+0000000000 4
+00TypeError
+0TypeError
+1239
+1 1
+2 1
+1undefined3
+1proto3
+1g
+0:11:undefined2:3012
+1,2,3,9 4 1 4 1
+201
+ 1, 1,2,3, 3:1,2,3, 1,B,3, 1,2,3,undefined,undefined,five, 1,2, 1,2,1; ownown, 1,got,3 TypeError 0,1,2,3,933 6x
+Uint8Array patched,1patchedundefined0
+Int16Array patched,1patchedundefined0
+Float64Array patched,1patchedundefined0
+Float32Array patched,1patchedundefined0
+Uint8ClampedArray patched,1patchedundefined0
+Sub patched,1patchedundefined0
+Own sub,1subundefined0
+Len patched,1patchedundefined0
+patched,1patchedundefined0
+patched,1patchedundefined0
+7
+patched 8
+patched
+patched
+patched
+patched patched
+1undefined3
+1proto3
+1g
+0:11:undefined2:3012
+patched 1 1 1 1
+301
+ n1, n1,n2,n3, 3:n1,n2,n3, n1,nB,n3, n1,n2,n3,nundefined,nundefined,nfive, n1,n2, n1,n2,n1; ownnown, n1,ngot,n3 TypeError 0,n1,n2,n3,9NaN3 6x
+Uint8Array patched,1patchedundefined0
+Int16Array patched,1patchedundefined0
+Float64Array patched,1patchedundefined0
+Float32Array patched,1patchedundefined0
+Uint8ClampedArray patched,1patchedundefined0
+Sub patched,1patchedundefined0
+Own sub,1subundefined0
+Len patched,1patchedundefined0
+patched,1patchedundefined0
+patched,1patchedundefined0
+7
+patched 8
+patched
+patched
+patched
+patched patched
+n1nundefinedn3
+n1nproton3
+n1ng
+n:0n:1n:2n0n1n2
+patched 1 1 1 1

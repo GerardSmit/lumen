@@ -2571,6 +2571,11 @@ fn win_with<R>(o: &Gc, f: impl FnOnce(&TaWin) -> Option<R>) -> Option<R> {
     }
 }
 
+/// Whether `f` is the method that iterates the values of typed arrays.
+pub(crate) fn gives_values(f: super::NativeFn) -> bool {
+    f as usize == tad_values as super::NativeFn as usize
+}
+
 /// Drop the record of `o`: what it views, or where, changed.
 pub(crate) fn win_forget(o: &Gc) {
     if matches!(o.borrow().call, Callable::View(_)) {

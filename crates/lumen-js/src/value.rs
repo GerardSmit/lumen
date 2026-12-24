@@ -2773,7 +2773,7 @@ pub(crate) use props::{MIRROR_HOLE, is_early, jit_bare_shape, jit_props_layout, 
 pub(crate) use heap::{cells_for, INLINE_PROPS_MAX};
 #[cfg(feature = "jit")]
 pub(crate) use props::{Seen, SHAPE_NEAR, SHAPE_ODD, PLAIN_ARRAY_SHAPE, SHAPE_PLACE, expect_writes, slot_in_box};
-pub(crate) use props::{intern_key, key_value, view_answers, VIEW_SHAPE};
+pub(crate) use props::{index_text, intern_key, key_value, view_answers, VIEW_SHAPE};
 
 /// A canonical array-index property key (`"0"`, `"42"` — decimal, no leading zeros, fits u32).
 #[inline(always)]

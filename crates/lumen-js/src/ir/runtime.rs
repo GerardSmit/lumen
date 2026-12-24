@@ -972,6 +972,9 @@ fn loop_of(i: &Interp, o: &Gc, held: impl Fn() -> usize) -> Option<(Value, Value
     if let Some(kind) = crate::bytecode::iter_fast::coll_ok(i, o) {
         return Some((Value::Obj(o.clone()), Value::Num(LoopAt::start(kind).number())));
     }
+    if i.plain_list_iteration(o) {
+        return Some((Value::Obj(o.clone()), Value::Num(0.0)));
+    }
     #[cfg(feature = "jit")]
     return crate::builtins::collections::loop_over(i, o, Gc::strong_count(o) == held());
     #[cfg(not(feature = "jit"))]
@@ -1040,11 +1043,19 @@ fn done(state: &Value) -> bool {
 fn element(array: &Value, index: f64) -> Option<Option<Value>> {
     let Value::Obj(array) = array else { return None };
     let a = array.try_borrow().ok()?;
-    if !a.ic_plain.get() || !matches!(a.exotic, Exotic::Array) {
+    let len = match a.exotic {
+        Exotic::Array if a.ic_plain.get() => a.props.length_property()?.value(),
+        Exotic::Arguments if a.ic_plain.get() => a.props.get("length").filter(|p| !p.accessor())?.value(),
+        Exotic::None => {
+            let len = crate::builtins::typedarray::win_len(array)?;
+            return Some(if index < len as f64 { Some(crate::builtins::typedarray::win_get(array, index as usize)?) } else { None });
+        }
+        _ => return None,
+    };
+    let Value::Num(len) = len else { return None };
+    if len < 0.0 || len.fract() != 0.0 {
         return None;
     }
-    let len = a.props.length_property()?;
-    let Value::Num(len) = len.value() else { return None };
     if index >= len {
         return Some(None);
     }
@@ -1136,18 +1147,17 @@ pub(crate) fn step(l: &mut JsLang, th: &mut Thread<JsLang>, at: usize) -> Result
         }
         return Ok(step);
     };
-    // A hole or an accessor element, which the Array Iterator reads with [[Get]].
-    let (place, kind) = place_of(index);
-    let r = l.0.get_member(&iterator, "length").and_then(|len| {
-        if !matches!(len, Value::Num(n) if place < n) {
-            return Ok(None);
-        }
-        let v = if kind == 1 { Value::Undefined } else { l.0.get_member(&iterator, &(place as u64).to_string())? };
-        Ok(Some(given_at(&l.0, place, v, kind)))
-    });
-    let after = if matches!(r, Ok(Some(_))) { Value::Num(index + 1.0) } else { Value::Bool(true) };
-    th.window_mut(at + 1, at + 2)[0] = after;
-    r.map_err(|e| l.abrupt(e))
+    if let Value::Obj(o) = &iterator {
+        // The next step finds the elements of a typed array there.
+        crate::builtins::typedarray::win_fill(&mut l.0, o);
+    }
+    // One that fails is done.
+    th.window_mut(at + 1, at + 2)[0] = Value::Bool(true);
+    let step = crate::builtins::array_iterator::step_at(&mut l.0, &iterator, index)?;
+    if step.is_some() {
+        th.window_mut(at + 1, at + 2)[0] = Value::Num(index + 1.0);
+    }
+    Ok(step)
 }
 
 fn not_an_iterator(l: &mut JsLang) -> Value {
