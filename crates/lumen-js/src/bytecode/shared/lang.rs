@@ -1651,6 +1651,10 @@ impl Lang for JsLang {
         data.moved(moved);
     }
 
+    fn ext_suspends(insn: &Insn) -> bool {
+        insn.opcode() == crate::ir::runtime::code::AWAIT
+    }
+
     #[cfg(feature = "jit")]
     fn jit_entry_reg(p: &lumen_vm::bytecode::Proto<Self>, r: usize, nargs: usize) -> lumen_vm::bytecode::jit::EntryReg {
         use super::translate::{FN_ARROW, FN_KNOWN, FN_STRICT, FN_SUSPENDS};

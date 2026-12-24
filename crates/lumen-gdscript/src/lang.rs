@@ -1536,6 +1536,10 @@ impl Lang for Runtime {
 
     // ---- extension ops ----------------------------------------------------------------------------
 
+    fn ext_suspends(insn: &Insn) -> bool {
+        insn.opcode() == ext::AWAIT
+    }
+
     fn ext_len(op: u8, _word: u32) -> usize {
         ext::len(op)
     }

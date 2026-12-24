@@ -362,6 +362,8 @@ pub(crate) struct Analysis {
     pub(super) incoming: Vec<super::profile::Incoming>,
     /// Loop headers (OSR entries), by pc.
     pub headers: Vec<LoopHeader>,
+    /// Where a suspended thread goes on, by pc: behind what suspends it, but for `headers`.
+    pub resumes: Vec<usize>,
     /// Registers live before each instruction (interpreter semantics).
     pub live_in: Vec<RegSet>,
     /// Unboxed kinds before each instruction (`[Num, Int, Bool]`): of its live registers, or of
@@ -373,7 +375,7 @@ pub(crate) struct Analysis {
     /// Slots that may hold a value with drop glue before each instruction (an unboxed write
     /// then releases it first, so the slot of a live unboxed register is always trivial).
     pub dirty: Vec<RegSet>,
-    /// Per entry (pc 0, then `headers`): registers released and set to nil before jumping in.
+    /// Per entry (pc 0, then `headers` and `resumes`): registers released and set to nil before jumping in.
     pub entry_drop: Vec<RegSet>,
     /// Per entry: dead registers whose counted values are released before jumping in (at pc 0
     /// those written in a loop, at a loop entry all), so that their slots start out trivial.
@@ -1372,6 +1374,8 @@ pub(crate) struct Assume<'a> {
     pub speculate: bool,
     /// An image has no interpreter feedback and cannot widen by recompiling.
     pub aot: bool,
+    /// The code is entered where a suspended thread goes on.
+    pub resumes: bool,
     /// See [`Window`].
     pub window: Option<Window>,
 }
@@ -1415,6 +1419,7 @@ pub(crate) fn analyze<L: Lang>(p: &Frozen<L>, spec: &JitSpec, assume: Assume<'_>
     }
 
     let mut headers = Vec::new();
+    let mut resumes = Vec::new();
     let mut catches = Vec::new();
     // By catch: the register the exception is put in, whatever that held before.
     let mut caught: Vec<RegSet> = Vec::new();
@@ -1449,8 +1454,12 @@ pub(crate) fn analyze<L: Lang>(p: &Frozen<L>, spec: &JitSpec, assume: Assume<'_>
                 headers.push(LoopHeader { pc: head, back: *pc, exits: false, idle: false });
             }
         }
+        let suspends = assume.resumes && i.op().map_or_else(|| L::ext_suspends(i), |op| op == Op::Yield);
+        if suspends && next < p.code.len() && at[next] != u32::MAX {
+            resumes.push(next);
+        }
         // A jump to the next instruction still ends its block.
-        let ends = *exits || succ.len() != 1 || succ.first() != Some(&next) || target.is_some();
+        let ends = suspends || *exits || succ.len() != 1 || succ.first() != Some(&next) || target.is_some();
         for &s in succ {
             if s != next || ends {
                 leader[at[s] as usize] = true;
@@ -1471,6 +1480,10 @@ pub(crate) fn analyze<L: Lang>(p: &Frozen<L>, spec: &JitSpec, assume: Assume<'_>
     // that exit means the loop remains eligible.
     headers.sort_unstable_by_key(|h| (h.pc, std::cmp::Reverse(h.back)));
     headers.dedup_by_key(|h| h.pc);
+    resumes.retain(|&pc| headers.binary_search_by_key(&pc, |h| h.pc).is_err());
+    for &pc in resumes.iter().filter(|_| profile) {
+        incoming[at[pc] as usize] = Incoming::Normal;
+    }
     let loops: Vec<_> = headers.iter().map(|h| (h.pc, h.back)).collect();
     for h in &mut headers {
         h.back = end_of((h.pc, h.back), &loops);
@@ -1496,7 +1509,8 @@ pub(crate) fn analyze<L: Lang>(p: &Frozen<L>, spec: &JitSpec, assume: Assume<'_>
 
     // Native reachability from the entries.
     let mut reachable = vec![false; count];
-    let mut work: Vec<usize> = std::iter::once(0).chain(headers.iter().map(|h| at[h.pc] as usize)).collect();
+    let entry_ks: Vec<usize> = std::iter::once(0).chain(headers.iter().map(|h| h.pc).chain(resumes.iter().copied()).map(|pc| at[pc] as usize)).collect();
+    let mut work = entry_ks.clone();
     while let Some(k) = work.pop() {
         if k >= count || reachable[k] {
             continue;
@@ -1582,7 +1596,6 @@ pub(crate) fn analyze<L: Lang>(p: &Frozen<L>, spec: &JitSpec, assume: Assume<'_>
     for k in 0..count {
         def_base[k + 1] = def_base[k] + defs[k].count();
     }
-    let entry_ks: Vec<usize> = std::iter::once(0).chain(headers.iter().map(|h| at[h.pc] as usize)).collect();
     let mut entry_base = Vec::with_capacity(entry_ks.len());
     let mut next_id = def_base[count];
     for &ek in &entry_ks {
@@ -2095,6 +2108,7 @@ pub(crate) fn analyze<L: Lang>(p: &Frozen<L>, spec: &JitSpec, assume: Assume<'_>
         leader,
         incoming,
         headers,
+        resumes,
         live_in,
         kin,
         defs,

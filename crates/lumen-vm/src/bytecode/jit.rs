@@ -112,6 +112,8 @@ const _: () = assert!(EXIT_POLL != EXIT_RESUME && EXIT_POLL != EXIT_THROW && EXI
 /// An exit kind of the shared JIT: what goes on at `pc` is not in the code, as it was not seen to
 /// run there, or not to be needed in the loop it heads.
 pub(super) const EXIT_SKIP: u64 = 7;
+/// An exit kind of the shared JIT: the thread suspends with what the `Yield` at `pc` gives.
+pub(super) const EXIT_YIELD: u64 = 8;
 const _: () = assert!(EXIT_SKIP != EXIT_RESUME && EXIT_SKIP != EXIT_THROW && EXIT_SKIP != EXIT_RETURN && EXIT_SKIP != EXIT_ENTRY_FAIL);
 
 /// Frames of the per-thread slab native code calls native code on ([`Slab`]), and the most there get to
@@ -3917,6 +3919,44 @@ fn leaf_op<L: Lang>(i: &Insn) -> bool {
     }
 }
 
+/// The thread `th` goes on where it was suspended, or starts: the entry of the native code of its innermost
+/// function there, compiling that first when due. A resume counts like a call.
+#[inline]
+pub(super) fn on_resume<L: Lang>(lang: &mut L, th: &mut Thread<L>) -> Option<u32> {
+    let f = th.frames.last()?;
+    // SAFETY: the frame keeps its function.
+    let p = unsafe { &*std::rc::Rc::as_ptr(&(*f.closure).proto) };
+    if th.attention != 0 || p.debug.trapped() || !p.tier.entry_due(|| super::run::eager(lang)) {
+        return None;
+    }
+    resumed(lang, th, p, f.pc as usize)
+}
+
+#[inline(never)]
+fn resumed<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>, pc: usize) -> Option<u32> {
+    let mode = lang.jit_mode();
+    if !enabled(lang) || matches!(mode, JitMode::Traces | JitMode::LeafLoops) {
+        return None;
+    }
+    match p.tier.fstate.get() {
+        FS_DEAD => return None,
+        FS_COMPILING => _ = poll(p),
+        FS_CODE => {}
+        st => {
+            if st == FS_PENDING || mode == JitMode::Eager || calls_enough(p.tier.calls.get(), p.code.len()) {
+                compile(lang, th, p, Some(pc).filter(|&pc| pc != 0));
+            }
+        }
+    }
+    if p.tier.fstate.get() != FS_CODE {
+        return None;
+    }
+    match pc {
+        0 => Some(0),
+        pc => Some(p.jit.native.borrow().as_ref()?.osr_entry(pc)).filter(|&entry| entry != 0),
+    }
+}
+
 /// A backedge counter of `p` fired with the frame at loop header `pc`: the native entry to take
 /// there (0: keep interpreting), compiling first when due.
 #[cold]
@@ -4091,6 +4131,13 @@ pub(super) fn left<L: Lang>(
             }
         }
         return Outcome::Resume;
+    }
+    if kind == EXIT_YIELD {
+        let suspends = th.yieldable && th.nest == 1 && !th.yield_pending();
+        let f = th.frames.last_mut().expect("the frame that yields");
+        f.pc = pc as u32 + u32::from(suspends);
+        let w = f.proto().code[pc];
+        return if suspends { Outcome::Suspend(super::run::yielded(th, w)) } else { Outcome::Resume };
     }
     if kind == EXIT_POLL {
         let f = th.frames.last_mut().expect("the frame that polls");
