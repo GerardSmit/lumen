@@ -7850,18 +7850,9 @@ pub(crate) enum StrFast {
     Repeat,
 }
 
-/// The first index of `n` in `h`: a plain scan for a short search (`str::find`'s two-way
-/// searcher costs more to set up than that takes), else that searcher.
+/// The first index of `n` in `h`.
 fn find_str(h: &str, n: &str) -> Option<usize> {
-    if n.len() > 8 || h.len() > 256 {
-        return h.find(n);
-    }
-    let (h, n) = (h.as_bytes(), n.as_bytes());
-    let Some((&first, rest)) = n.split_first() else {
-        return Some(0);
-    };
-    let last = h.len().checked_sub(n.len())?;
-    (0..=last).find(|&k| h[k] == first && &h[k + 1..k + n.len()] == rest)
+    lumen_common::search::find(h.as_bytes(), n.as_bytes())
 }
 
 /// The ASCII string `s` in one case. A short one is converted on the stack and copied once into
@@ -7905,6 +7896,8 @@ fn fast_int_arg(args: &[Value], k: usize) -> Option<f64> {
 /// run JS or throw (String needles, Number positions) and `s` is all-ASCII where positions are
 /// involved: exactly the method's result, with no observable step skipped. `None` defers to
 /// the full method.
+// Callers know `k`: only what it does is left of this.
+#[inline(always)]
 pub(crate) fn str_fast(k: StrFast, s: &crate::lstr::LStr, args: &[Value]) -> Option<Value> {
     let len = s.len() as i64;
     let clamp = |n: f64| n.clamp(0.0, len as f64) as usize;
@@ -7962,7 +7955,7 @@ pub(crate) fn str_fast(k: StrFast, s: &crate::lstr::LStr, args: &[Value]) -> Opt
         StrFast::Includes => {
             let n = needle()?;
             let pos = clamp(fast_int_arg(args, 1)?);
-            Value::Bool(n.is_ascii() && find_str(&s[pos..], n).is_some())
+            Value::Bool(find_str(&s[pos..], n).is_some())
         }
         StrFast::IndexOf => {
             let n = needle()?;

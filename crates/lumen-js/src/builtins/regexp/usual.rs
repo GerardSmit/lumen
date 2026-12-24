@@ -151,6 +151,17 @@ impl Bare<'_> {
         Ok(if all.is_empty() { Value::Null } else { i.make_array(all) })
     }
 
+    /// Whether `s.match(re)` finds something, after which all is as that leaves it.
+    pub fn matches_in(&self, i: &mut Interp, s: &LStr) -> Result<bool, Stop> {
+        if !self.re.global {
+            return self.test(i, s);
+        }
+        let (text, mut some) = (i.re_texts.text(s, self.re.unicode), false);
+        self.every(i, s, &text, |_| some = true)?;
+        self.set_last(0);
+        Ok(some)
+    }
+
     /// `s.search(re)`
     pub fn search(&self, i: &mut Interp, s: &LStr) -> Made {
         let text = i.re_texts.text(s, self.re.unicode);
@@ -405,6 +416,19 @@ pub(in crate::builtins) mod quick {
     pub fn test(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
         let re = usual(i, this)?;
         with_text(i, args, |i, s| unless(re.test(i, s))).map(Value::Bool)
+    }
+
+    /// Whether [`exec`] finds something.
+    #[inline(always)]
+    pub fn matches(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
+        let re = bare(i, this)?;
+        with_text(i, args, |i, s| unless(re.test(i, s))).map(Value::Bool)
+    }
+
+    /// Whether [`string_match`] finds something.
+    pub fn string_matches(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
+        let Value::Str(s) = this else { return None };
+        unless(usual(i, args.first()?)?.matches_in(i, s)).map(Value::Bool)
     }
 
     pub fn string_match(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {

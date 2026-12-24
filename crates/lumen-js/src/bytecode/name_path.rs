@@ -317,7 +317,9 @@ impl Chunk {
         if let Some(b) = path.binding_ptr(env, true) {
             drop(paths);
             // SAFETY: the path's guards prove the binding live and unmoved.
-            unsafe { (*b).value = value };
+            let b = unsafe { &mut *b };
+            b.value = value;
+            b.note_assigned();
             return Ok(());
         }
         match path.global_slot(interp, env) {

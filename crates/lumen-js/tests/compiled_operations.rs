@@ -36,4 +36,4 @@ macro_rules! programs {
     )*};
 }
 
-programs! { argument_lists bound_functions chosen_elements iterators math_arguments setters text_parts truths }
+programs! { argument_lists bound_functions chosen_elements counted_results element_searches instances iterators math_arguments setters super_lookups text_numbers text_parts truths }

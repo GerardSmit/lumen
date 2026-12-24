@@ -2859,7 +2859,11 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             self.guard_or(same, bail);
             self.pin(site.pin);
             match (site.what, &args[..]) {
-                (NativeUse::Word(f), _) => self.word_call(body, s, (at, at + i.len as usize, Some(a)), f, recv, &args)?,
+                (NativeUse::Word(f), _) => {
+                    let next = at + i.len as usize;
+                    let f = f.counting().filter(|_| self.only_counts(body, next, a)).unwrap_or(f);
+                    self.word_call(body, s, (at, next, Some(a)), f, recv, &args)?
+                }
                 (NativeUse::Each(op), _) if args.len() == op.args() => {
                     let before = (self.fb.mark(), self.stretch.kept(), s.clone(), *budget);
                     match self.walk_in_place(body, s, at, op, recv?, &args, budget) {
@@ -3169,7 +3173,9 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             b = site.up;
             twice |= std::ptr::eq(b.q, r);
         }
-        if twice && r.on_words != 0 || !nests(r, body.depth + 1) {
+        // One that lists its arguments mostly passes them on, each time to another function, and in place
+        // it makes no list.
+        if twice && r.on_words != 0 && !r.lists || !nests(r, body.depth + 1) {
             crate::bytecode::jit::log_with(|| format!("{}: callee {} is too deep", q.name, r.name));
             return None;
         }

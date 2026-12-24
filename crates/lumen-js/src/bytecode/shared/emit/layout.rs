@@ -2590,7 +2590,19 @@ pub(crate) fn global_get(
             return Some(GlobalAt::Known(*known));
         }
         Named::Global { env, shape, slot, .. } => (*env, *shape, *slot),
-        Named::Binding { word: Some(word), .. } => return Some(GlobalAt::Known(Known::Word(*word))),
+        Named::Binding { at, word: Some(word), assigned } => {
+            if *assigned {
+                // It is the object that it was.
+                let at = fb.iconst(PTR, *at as i64);
+                let tag = fb.load(MemKind::I32U8, at, 0);
+                let is_object = cmp_imm(fb, IntCC::Eq, Type::I32, tag, super::TAG_OBJ as i64);
+                guard(fb, is_object, miss);
+                let object = fb.load(PTR_MEM, at, super::VALUE_PAYLOAD);
+                let same = cmp_imm(fb, IntCC::Eq, PTR, object, (word & PACK_PAYLOAD) as i64);
+                guard(fb, same, miss);
+            }
+            return Some(GlobalAt::Known(Known::Word(*word)));
+        }
         Named::Binding { at, .. } => return Some(GlobalAt::At(fb.iconst(PTR, *at as i64), 0)),
     };
     let interp = offset_of!(super::super::JsLang, 0) as i32;

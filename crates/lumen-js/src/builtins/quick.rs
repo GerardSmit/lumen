@@ -70,10 +70,16 @@ struct Quick {
     releases: bool,
     makes: Option<WordMakes>,
     inline: Option<WordInlineFn>,
+    counts: Option<Own>,
 }
 
 const fn releasing(q: Quick) -> Quick {
     Quick { releases: true, ..q }
+}
+
+/// `q`, which does what `counts` does but for the result, of which that gives only what it counts as in a condition.
+const fn counting(q: Quick, counts: Own) -> Quick {
+    Quick { counts: Some(counts), ..q }
 }
 
 const fn in_place(q: Quick, inline: WordInlineFn) -> Quick {
@@ -81,13 +87,13 @@ const fn in_place(q: Quick, inline: WordInlineFn) -> Quick {
 }
 
 const fn quick(native: NativeFn, run: Own, least: u8, args: u8, gives: WordGives, writes: &'static [AliasClass]) -> Quick {
-    Quick { native, run: Run::Own(run), least, args, gives, writes, releases: false, makes: None, inline: None }
+    Quick { native, run: Run::Own(run), least, args, gives, writes, releases: false, makes: None, inline: None, counts: None }
 }
 
 /// A native that runs as `run` says and changes nothing.
 const fn pure(native: NativeFn, run: Run, least: u8, args: u8, gives: WordGives) -> Quick {
     let writes: &[AliasClass] = if matches!(gives, WordGives::Own) { LIST_WRITES } else { &[] };
-    Quick { native, run, least, args, gives, writes, releases: false, makes: None, inline: None }
+    Quick { native, run, least, args, gives, writes, releases: false, makes: None, inline: None, counts: None }
 }
 
 const fn method(native: NativeFn, least: u8, args: u8, gives: WordGives) -> Quick {
@@ -134,7 +140,7 @@ static QUICK: [Quick; COUNT] = {
         quick(nf_number, number, 1, 1, Number, &[]),
         releasing(quick(map_delete, delete::<false>, 1, 1, Truth, ENTRY_WRITES)),
         releasing(quick(set_delete, delete::<true>, 1, 1, Truth, ENTRY_WRITES)),
-        releasing(quick(array_splice, splice, 1, 2, Own, ELEMENT_WRITES)),
+        counting(releasing(quick(array_splice, splice, 1, 2, Own, ELEMENT_WRITES)), |i, this, a| removed(i, this, a).map(|_| Value::Bool(true))),
         quick(array_at, at, 1, 1, Kept, &[]),
         quick(ta_buffer_get, view_buffer, 0, 0, Kept, &[]),
         quick(ta_byteoffset_get, view_offset, 0, 0, Number, &[]),
@@ -163,9 +169,9 @@ static QUICK: [Quick; COUNT] = {
         quick(super::nf_string_split, super::regexp::strings::quick_split, 1, 2, Own, MATCH_WRITES),
         quick(super::nf_string_replace, |i, this, a| super::replace::quick_replace(i, this, a, false), 2, 2, Own, MATCH_WRITES),
         quick(super::nf_str_replace_all, |i, this, a| super::replace::quick_replace(i, this, a, true), 2, 2, Own, MATCH_WRITES),
-        quick(super::nf_string_match, super::regexp::usual::quick::string_match, 1, 1, Own, MATCH_WRITES),
+        counting(quick(super::nf_string_match, super::regexp::usual::quick::string_match, 1, 1, Own, MATCH_WRITES), super::regexp::usual::quick::string_matches),
         quick(super::nf_string_search, super::regexp::usual::quick::search, 1, 1, Number, MATCH_WRITES),
-        quick(super::regexp::regexp_exec, super::regexp::usual::quick::exec, 1, 1, Own, MATCH_WRITES),
+        counting(quick(super::regexp::regexp_exec, super::regexp::usual::quick::exec, 1, 1, Own, MATCH_WRITES), super::regexp::usual::quick::matches),
         quick(super::regexp::re_test, super::regexp::usual::quick::test, 1, 1, Truth, MATCH_WRITES),
         method(super::nf_str_last_index_of, 1, 2, Number),
         method(super::nf_str_substr, 1, 2, Own),
@@ -276,6 +282,7 @@ pub(crate) fn make_fn(f: NativeFn) -> Option<WordFn> {
         makes: None,
         wide: Some(made_wide),
         many: None,
+        counts: None,
     })
 }
 
@@ -305,10 +312,11 @@ struct Entry {
     call: unsafe extern "C" fn(*mut u8, u64, u64, u64) -> u64,
     wide: unsafe extern "C" fn(*mut u8, u64, u64, u64, u64) -> u64,
     many: ManyFn,
+    counts: unsafe extern "C" fn(*mut u8, u64, u64, u64) -> u64,
 }
 
 const fn entry<const K: usize>() -> Entry {
-    Entry { call: word::<K>, wide: wide_word::<K>, many: many_words::<K> }
+    Entry { call: word::<K>, wide: wide_word::<K>, many: many_words::<K>, counts: counted::<K> }
 }
 
 macro_rules! entries {
@@ -328,7 +336,7 @@ pub(crate) fn word_fn(f: NativeFn) -> Option<WordFn> {
     // One that runs as the native itself takes any number, too.
     let many = (!matches!(q.run, Run::Own(_))).then_some(WordMany { call: entry.many, adds: None });
     let wide = (args > 2).then_some(entry.wide);
-    Some(WordFn { call: entry.call, inline, args, least, gives, writes, caches: &[], releases, makes, wide, many })
+    Some(WordFn { call: entry.call, inline, args, least, gives, writes, caches: &[], releases, makes, wide, many, counts: q.counts.map(|_| entry.counts) })
 }
 
 // Which native it is is known here, so that it runs as a part of these where it is small.
@@ -342,6 +350,10 @@ unsafe extern "C" fn wide_word<const K: usize>(lang: *mut u8, this: u64, a: u64,
 
 unsafe extern "C" fn many_words<const K: usize>(lang: *mut u8, this: u64, args: *const u64, n: usize) -> u64 {
     many(lang, &QUICK[K], this, std::slice::from_raw_parts(args, n))
+}
+
+unsafe extern "C" fn counted<const K: usize>(lang: *mut u8, this: u64, a: u64, b: u64) -> u64 {
+    kept_word(on_words(lang, this, [a, b], |i, this, args| QUICK[K].counts?(i, this, args)))
 }
 
 #[inline(never)]
@@ -802,16 +814,20 @@ fn search(i: &Interp, this: &Value, v: &Value, same: impl Fn(&Value, &Value) -> 
     let b = usual_array(i, this)?;
     let Value::Num(len) = b.props.length_property()?.value() else { return None };
     let all = b.props.packed_elements().filter(|all| all.len() as f64 == len)?;
-    let by_word = match v {
-        Value::Num(n) => *n != 0.0 && !n.is_nan(),
-        Value::Str(_) | Value::BigInt(_) => false,
-        _ => true,
-    };
     let want = PackedValue::bits_of(v);
-    let at = if by_word {
-        all.iter().position(|e| e.bits() == want || e.is_hole())
-    } else {
-        all.iter().position(|e| e.bits() == want && !matches!(v, Value::Num(_)) || e.is_hole() || same(&e.get(), v))
+    // SAFETY: the elements are live values.
+    let value = |e: &PackedValue| unsafe { borrowed(e.bits()) };
+    let at = match v {
+        Value::Num(n) if *n == 0.0 || n.is_nan() => all.iter().position(|e| e.is_hole() || same(&value(e), v)),
+        Value::Str(s) => all.iter().position(|e| e.bits() == want || e.is_hole() || matches!(&*value(e), Value::Str(e) if e == s)),
+        Value::BigInt(_) => all.iter().position(|e| e.is_hole() || same(&value(e), v)),
+        _ => {
+            const MANY: usize = 8;
+            let ends = |e: &PackedValue| e.bits() == want || e.is_hole();
+            // Without a branch for each of them.
+            let before = all.chunks_exact(MANY).take_while(|some| !some.iter().fold(false, |found, e| found | ends(e))).count() * MANY;
+            all[before..].iter().position(ends).map(|k| before + k)
+        }
     };
     // What a hole reads as is for the ordinary call to find out.
     at.is_none_or(|at| !all[at].is_hole()).then_some(at)
@@ -835,6 +851,11 @@ fn tests(args: &[Value], what: impl Fn(f64) -> bool) -> Option<Value> {
 }
 
 fn splice(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
+    removed(i, this, args).map(|removed| i.make_array(removed))
+}
+
+/// What `splice` takes out of the array `this`.
+fn removed(i: &Interp, this: &Value, args: &[Value]) -> Option<Vec<Value>> {
     let (len, from, count) = {
         let b = usual_array(i, this)?;
         let len = b.props.packed_elements()?.len();
@@ -852,8 +873,7 @@ fn splice(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
     let mut b = this.as_obj()?.try_borrow_mut().ok()?;
     let removed = b.props.splice_packed(len as u32, from, count, &[])?;
     store_len(&mut b, (len - count) as u32);
-    drop(b);
-    Some(i.make_array(removed))
+    Some(removed)
 }
 
 fn index_of(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {

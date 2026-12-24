@@ -511,7 +511,7 @@ pub(crate) fn jit_words(insn: &lumen_vm::bytecode::Insn) -> Option<lumen_vm::byt
         caches: KEY_MEMO,
         releases: false,
         makes: None,
-        wide: None, many: None,
+        wide: None, many: None, counts: None,
     };
     const INSTANCE_OF: WordFn = WordFn { call: instance_of_word, inline: Some(instance_word), caches: &[], ..CONTAINS };
     let [a, b, c] = [insn.a(), insn.b(), insn.c()].map(|r| r as u8);

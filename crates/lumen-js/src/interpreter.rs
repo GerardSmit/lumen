@@ -508,7 +508,7 @@ pub struct Binding {
     /// For an *immutable* binding (`mutable == false`): whether it was created strict. A `const`
     /// (CreateImmutableBinding(_, true)) always throws on reassignment; a named function
     /// expression's own name (CreateImmutableBinding(_, false)) is a silent no-op in sloppy code
-    /// and throws only under strict mode. Irrelevant when `mutable` is true.
+    /// and throws only under strict mode. For a mutable one see [`Binding::varies`].
     pub strict_immutable: bool,
 }
 
@@ -517,6 +517,17 @@ const _: () = assert!(std::mem::size_of::<Binding>() == 24);
 const _: () = assert!(std::mem::size_of::<Scope>() == 56);
 
 impl Binding {
+    /// Whether code was seen to assign the mutable binding after it was initialized. Not every write tells.
+    pub(crate) fn varies(&self) -> bool {
+        self.strict_immutable
+    }
+
+    /// Note that code assigns the mutable binding.
+    pub(crate) fn note_assigned(&mut self) {
+        debug_assert!(self.mutable);
+        self.strict_immutable = true;
+    }
+
     pub(crate) fn data(value: Value, mutable: bool, initialized: bool) -> Binding {
         Binding {
             value,
@@ -919,6 +930,8 @@ pub struct Interp {
     pub(crate) unit_strs: [Option<crate::lstr::LStr>; 256],
     /// The texts of numbers made last, by the bits of the number.
     pub(crate) number_texts: lumen_common::memo::Memo<crate::lstr::LStr>,
+    pub(crate) numbers_again: lumen_common::memo::Repeats,
+    pub(crate) number_out: String,
     /// Texts joined more than once of the same parts.
     #[cfg(feature = "compiler")]
     pub(crate) joined_texts: lumen_common::memo::Memo<crate::bytecode::shared::lang::KeptText>,
@@ -2021,6 +2034,8 @@ impl Interp {
             depth_limit: 0,
             unit_strs: std::array::from_fn(|unit| (unit < 128).then(|| crate::jstr::unit_lstr(unit as u16))),
             number_texts: lumen_common::memo::Memo::new(),
+            numbers_again: Default::default(),
+            number_out: String::new(),
             #[cfg(feature = "compiler")]
             joined_texts: lumen_common::memo::Memo::new(),
             #[cfg(feature = "compiler")]

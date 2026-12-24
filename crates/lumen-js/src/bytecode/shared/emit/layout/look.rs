@@ -89,7 +89,7 @@ pub(super) struct Name {
 
 pub(super) enum Named {
     Global { env: usize, shape: u32, slot: u32, steady: Option<Known> },
-    /// The value at `at`; `word` when it never changes and owns nothing.
+    /// The value at `at`; `word` when it is expected to stay: it does unless the binding can be `assigned`.
     Binding { at: usize, word: Option<u64>, assigned: bool },
 }
 
@@ -197,11 +197,17 @@ impl Look {
                 if !b.initialized {
                     return None;
                 }
-                let word = (!b.mutable).then(|| PackedValue::bits_of(&b.value));
+                let assigned = b.mutable && !import;
+                if assigned && insn.op() == Some(Op::SetGlobal) {
+                    // SAFETY: as above; only a mark is set, which nothing holds a reference to.
+                    unsafe { (*at.cast_mut()).note_assigned() };
+                }
+                let stays = !b.mutable || assigned && !b.varies() && matches!(b.value, Value::Obj(_));
+                let word = stays.then(|| PackedValue::bits_of(&b.value));
                 if word.is_some() {
                     given.keep(b.value.clone());
                 }
-                (Named::Binding { at: std::ptr::from_ref(&b.value) as usize, word, assigned: b.mutable && !import }, word)
+                (Named::Binding { at: std::ptr::from_ref(&b.value) as usize, word, assigned }, word)
             }
         };
         let (mut rests, mut gens) = (false, Vec::new());

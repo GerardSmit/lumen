@@ -459,6 +459,28 @@ impl<L: Lang> Tr<'_, '_, L> {
         lives.get(pc).copied().unwrap_or_default()
     }
 
+    /// Whether all that is of use of the value that the instruction before `pc` of `body` writes to the
+    /// register `r` is what it counts as in a condition.
+    pub(super) fn only_counts(&mut self, body: &Body<'_, L>, mut pc: usize, mut r: usize) -> bool {
+        while self.live_at(body, pc).contains(r) {
+            let Some(i) = body.q.insn(pc) else { return false };
+            let next = pc + i.len as usize;
+            match i.op() {
+                Some(Op::Move) if i.b() == r => {
+                    if self.live_at(body, next).contains(r) {
+                        return false;
+                    }
+                    (pc, r) = (next, i.a());
+                }
+                Some(Op::JumpIf | Op::JumpIfNot) if i.a() == r => {
+                    return i.target(pc).is_some_and(|to| [next, to].into_iter().all(|to| !self.live_at(body, to).contains(r)));
+                }
+                _ => return false,
+            }
+        }
+        true
+    }
+
     /// Do the pending stores of `s` and go on with the instruction at `at` behind them: where its
     /// failed guards go now.
     pub(super) fn flush(&mut self, body: &Body<'_, L>, s: &mut State, at: usize) -> Option<Block> {

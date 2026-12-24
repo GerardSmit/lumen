@@ -1,0 +1,266 @@
+  0 0 true true true true 0
+ a -1 -1 false false false false -1
+ o -1 -1 false false false false -1
+ hello -1 -1 false false false false -1
+ aab -1 -1 false false false false -1
+ needle -1 -1 false false false false -1
+ x -1 -1 false false false false -1
+ é -1 -1 false false false false -1
+ zz -1 -1 false false false false -1
+ ld h -1 -1 false false false false -1
+ lo -1 -1 false false false false -1
+NaN NaN NaN NaN NaN 0   undefined 
+a  0 1 true true true true 1
+a a 0 -1 true false true true 0
+a o -1 -1 false false false false -1
+a hello -1 -1 false false false false -1
+a aab -1 -1 false false false false -1
+a needle -1 -1 false false false false -1
+a x -1 -1 false false false false -1
+a é -1 -1 false false false false -1
+a zz -1 -1 false false false false -1
+a ld h -1 -1 false false false false -1
+a lo -1 -1 false false false false -1
+NaN NaN 10 NaN NaN NaN  A a 
+hello world hello  0 3 true true true true 17
+hello world hello a -1 -1 false false false false -1
+hello world hello o 4 4 true true false true 16
+hello world hello hello 0 12 true true true true 12
+hello world hello aab -1 -1 false false false false -1
+hello world hello needle -1 -1 false false false false -1
+hello world hello x -1 -1 false false false false -1
+hello world hello é -1 -1 false false false false -1
+hello world hello zz -1 -1 false false false false -1
+hello world hello ld h 9 9 true true false false 9
+hello world hello lo 3 3 true true false true 15
+NaN NaN NaN NaN NaN NaN llo world hell RLD HELLO o e
+aaaaaaaaab  0 3 true true true true 10
+aaaaaaaaab a 0 3 true true true false 8
+aaaaaaaaab o -1 -1 false false false false -1
+aaaaaaaaab hello -1 -1 false false false false -1
+aaaaaaaaab aab 7 7 true true false true 7
+aaaaaaaaab needle -1 -1 false false false false -1
+aaaaaaaaab x -1 -1 false false false false -1
+aaaaaaaaab é -1 -1 false false false false -1
+aaaaaaaaab zz -1 -1 false false false false -1
+aaaaaaaaab ld h -1 -1 false false false false -1
+aaaaaaaaab lo -1 -1 false false false false -1
+NaN NaN 733007751851 NaN NaN NaN aaaaaaa AAAAAAAAB b a
+long  0 3 true true true true 306
+long a -1 -1 false false false false -1
+long o -1 -1 false false false false -1
+long hello -1 -1 false false false false -1
+long aab -1 -1 false false false false -1
+long needle 300 300 true true false true 300
+long x 0 3 true true true false 299
+long é -1 -1 false false false false -1
+long zz -1 -1 false false false false -1
+long ld h -1 -1 false false false false -1
+long lo -1 -1 false false false false -1
+NaN NaN NaN NaN NaN NaN xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxneedl XXXNEEDLE e x
+é1  0 2 true true true true 2
+é1 a -1 -1 false false false false -1
+é1 o -1 -1 false false false false -1
+é1 hello -1 -1 false false false false -1
+é1 aab -1 -1 false false false false -1
+é1 needle -1 -1 false false false false -1
+é1 x -1 -1 false false false false -1
+é1 é 0 -1 true false true false 0
+é1 zz -1 -1 false false false false -1
+é1 ld h -1 -1 false false false false -1
+é1 lo -1 -1 false false false false -1
+NaN NaN NaN NaN NaN NaN  É1 1 1
+0x1f  0 3 true true true true 4
+0x1f a -1 -1 false false false false -1
+0x1f o -1 -1 false false false false -1
+0x1f hello -1 -1 false false false false -1
+0x1f aab -1 -1 false false false false -1
+0x1f needle -1 -1 false false false false -1
+0x1f x 1 -1 true false false false 1
+0x1f é -1 -1 false false false false -1
+0x1f zz -1 -1 false false false false -1
+0x1f ld h -1 -1 false false false false -1
+0x1f lo -1 -1 false false false false -1
+31 0 31 0 NaN 31 1 0X1F f x
+12px  0 3 true true true true 4
+12px a -1 -1 false false false false -1
+12px o -1 -1 false false false false -1
+12px hello -1 -1 false false false false -1
+12px aab -1 -1 false false false false -1
+12px needle -1 -1 false false false false -1
+12px x 3 3 true true false true 3
+12px é -1 -1 false false false false -1
+12px zz -1 -1 false false false false -1
+12px ld h -1 -1 false false false false -1
+12px lo -1 -1 false false false false -1
+12 12 18 1 NaN NaN p 12PX x 2
+  42   0 3 true true true true 5
+  42  a -1 -1 false false false false -1
+  42  o -1 -1 false false false false -1
+  42  hello -1 -1 false false false false -1
+  42  aab -1 -1 false false false false -1
+  42  needle -1 -1 false false false false -1
+  42  x -1 -1 false false false false -1
+  42  é -1 -1 false false false false -1
+  42  zz -1 -1 false false false false -1
+  42  ld h -1 -1 false false false false -1
+  42  lo -1 -1 false false false false -1
+42 42 66 NaN NaN 42 42   42     
+-7  0 2 true true true true 2
+-7 a -1 -1 false false false false -1
+-7 o -1 -1 false false false false -1
+-7 hello -1 -1 false false false false -1
+-7 aab -1 -1 false false false false -1
+-7 needle -1 -1 false false false false -1
+-7 x -1 -1 false false false false -1
+-7 é -1 -1 false false false false -1
+-7 zz -1 -1 false false false false -1
+-7 ld h -1 -1 false false false false -1
+-7 lo -1 -1 false false false false -1
+-7 -7 -7 NaN NaN -7  -7 7 7
++8  0 2 true true true true 2
++8 a -1 -1 false false false false -1
++8 o -1 -1 false false false false -1
++8 hello -1 -1 false false false false -1
++8 aab -1 -1 false false false false -1
++8 needle -1 -1 false false false false -1
++8 x -1 -1 false false false false -1
++8 é -1 -1 false false false false -1
++8 zz -1 -1 false false false false -1
++8 ld h -1 -1 false false false false -1
++8 lo -1 -1 false false false false -1
+8 8 8 NaN NaN 8  +8 8 8
+12.9  0 3 true true true true 4
+12.9 a -1 -1 false false false false -1
+12.9 o -1 -1 false false false false -1
+12.9 hello -1 -1 false false false false -1
+12.9 aab -1 -1 false false false false -1
+12.9 needle -1 -1 false false false false -1
+12.9 x -1 -1 false false false false -1
+12.9 é -1 -1 false false false false -1
+12.9 zz -1 -1 false false false false -1
+12.9 ld h -1 -1 false false false false -1
+12.9 lo -1 -1 false false false false -1
+12 12 18 1 NaN 12.9 . 12.9 9 2
+007  0 3 true true true true 3
+007 a -1 -1 false false false false -1
+007 o -1 -1 false false false false -1
+007 hello -1 -1 false false false false -1
+007 aab -1 -1 false false false false -1
+007 needle -1 -1 false false false false -1
+007 x -1 -1 false false false false -1
+007 é -1 -1 false false false false -1
+007 zz -1 -1 false false false false -1
+007 ld h -1 -1 false false false false -1
+007 lo -1 -1 false false false false -1
+7 7 7 0 NaN 7  007 7 0
+1e3  0 3 true true true true 3
+1e3 a -1 -1 false false false false -1
+1e3 o -1 -1 false false false false -1
+1e3 hello -1 -1 false false false false -1
+1e3 aab -1 -1 false false false false -1
+1e3 needle -1 -1 false false false false -1
+1e3 x -1 -1 false false false false -1
+1e3 é -1 -1 false false false false -1
+1e3 zz -1 -1 false false false false -1
+1e3 ld h -1 -1 false false false false -1
+1e3 lo -1 -1 false false false false -1
+1 1 483 1 NaN 1000  1E3 3 e
+999999999999999  0 3 true true true true 15
+999999999999999 a -1 -1 false false false false -1
+999999999999999 o -1 -1 false false false false -1
+999999999999999 hello -1 -1 false false false false -1
+999999999999999 aab -1 -1 false false false false -1
+999999999999999 needle -1 -1 false false false false -1
+999999999999999 x -1 -1 false false false false -1
+999999999999999 é -1 -1 false false false false -1
+999999999999999 zz -1 -1 false false false false -1
+999999999999999 ld h -1 -1 false false false false -1
+999999999999999 lo -1 -1 false false false false -1
+999999999999999 999999999999999 691752902764108200 NaN NaN 999999999999999 999999999999 999999999 9 9
+12345678901234567890  0 3 true true true true 20
+12345678901234567890 a -1 -1 false false false false -1
+12345678901234567890 o -1 -1 false false false false -1
+12345678901234567890 hello -1 -1 false false false false -1
+12345678901234567890 aab -1 -1 false false false false -1
+12345678901234567890 needle -1 -1 false false false false -1
+12345678901234567890 x -1 -1 false false false false -1
+12345678901234567890 é -1 -1 false false false false -1
+12345678901234567890 zz -1 -1 false false false false -1
+12345678901234567890 ld h -1 -1 false false false false -1
+12345678901234567890 lo -1 -1 false false false false -1
+12345678901234567000 12345678901234567000 8.596805827197883e+22 1 NaN 12345678901234567000 34567890123456789 234567890 0 2
+-  0 1 true true true true 1
+- a -1 -1 false false false false -1
+- o -1 -1 false false false false -1
+- hello -1 -1 false false false false -1
+- aab -1 -1 false false false false -1
+- needle -1 -1 false false false false -1
+- x -1 -1 false false false false -1
+- é -1 -1 false false false false -1
+- zz -1 -1 false false false false -1
+- ld h -1 -1 false false false false -1
+- lo -1 -1 false false false false -1
+NaN NaN NaN NaN NaN NaN  - - 
+.5  0 2 true true true true 2
+.5 a -1 -1 false false false false -1
+.5 o -1 -1 false false false false -1
+.5 hello -1 -1 false false false false -1
+.5 aab -1 -1 false false false false -1
+.5 needle -1 -1 false false false false -1
+.5 x -1 -1 false false false false -1
+.5 é -1 -1 false false false false -1
+.5 zz -1 -1 false false false false -1
+.5 ld h -1 -1 false false false false -1
+.5 lo -1 -1 false false false false -1
+NaN NaN NaN NaN NaN 0.5  .5 5 5
+Infinity  0 3 true true true true 8
+Infinity a -1 -1 false false false false -1
+Infinity o -1 -1 false false false false -1
+Infinity hello -1 -1 false false false false -1
+Infinity aab -1 -1 false false false false -1
+Infinity needle -1 -1 false false false false -1
+Infinity x -1 -1 false false false false -1
+Infinity é -1 -1 false false false false -1
+Infinity zz -1 -1 false false false false -1
+Infinity ld h -1 -1 false false false false -1
+Infinity lo -1 -1 false false false false -1
+NaN NaN NaN NaN NaN Infinity finit INFINITY y n
+0b11  0 3 true true true true 4
+0b11 a -1 -1 false false false false -1
+0b11 o -1 -1 false false false false -1
+0b11 hello -1 -1 false false false false -1
+0b11 aab -1 -1 false false false false -1
+0b11 needle -1 -1 false false false false -1
+0b11 x -1 -1 false false false false -1
+0b11 é -1 -1 false false false false -1
+0b11 zz -1 -1 false false false false -1
+0b11 ld h -1 -1 false false false false -1
+0b11 lo -1 -1 false false false false -1
+0 0 2833 0 NaN 3 1 0B11 1 b
+١٢  0 2 true true true true 2
+١٢ a -1 -1 false false false false -1
+١٢ o -1 -1 false false false false -1
+١٢ hello -1 -1 false false false false -1
+١٢ aab -1 -1 false false false false -1
+١٢ needle -1 -1 false false false false -1
+١٢ x -1 -1 false false false false -1
+١٢ é -1 -1 false false false false -1
+١٢ zz -1 -1 false false false false -1
+١٢ ld h -1 -1 false false false false -1
+١٢ lo -1 -1 false false false false -1
+NaN NaN NaN NaN NaN NaN  ١٢ ٢ ٢
+0 0 0
+0 0 0
+0 0 0
+-0 -0 -0
+1 1 1
+-1 -1 -1
+0 0 0
+1 1 1
+100000000000000000000 100000000000000000000 1152921504606847000
+-123 -123 -83
+NaN NaN NaN
+NaN NaN NaN
+2147483648 2147483648 9020
+9007199254740992 9007199254740992 NaN

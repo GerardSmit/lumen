@@ -219,17 +219,30 @@ pub(crate) fn lacks(o: &Gc, name: &str, given: &Given<JsLang>) -> bool {
     o.try_borrow().is_ok_and(|o| o.tells(name)) && o.ended(Fact::NO_PLACE) < TRIES_PLACE && rely(o, given, (LACKS, Fact::NO_PLACE), name, 0) && keeps_proto(o, given)
 }
 
-/// The value of `prototype` of the function `class` when that alone tells its instances: its prototype is
-/// `functions`, whose method of the name `asks` cannot change, and it has none of its own.
+/// The value of `prototype` of the function `class` when that alone tells its instances: it inherits from
+/// `functions`, whose method of the name `asks` cannot change, and nothing before that has one.
 pub(crate) fn class(class: &Gc, functions: &Gc, asks: &str, given: &Given<JsLang>) -> Option<Known> {
     let slot = {
-        let b = class.try_borrow().ok().filter(|b| matches!(b.call, Callable::User(_)) && b.tells(asks))?;
-        let usual = b.proto.as_ref().is_some_and(|p| Gc::ptr_eq(p, functions)) && b.props.slot_of(asks).is_none();
-        b.props.slot_of("prototype").filter(|_| usual)?
+        let b = class.try_borrow().ok().filter(|b| matches!(b.call, Callable::User(_) | Callable::Native(_)))?;
+        b.props.slot_of("prototype")?
     };
+    let mut at = class.clone();
+    for _ in 0..MOST_PROTOS {
+        if Gc::ptr_eq(&at, functions) {
+            break;
+        }
+        let above = at.try_borrow().ok()?.proto.clone()?;
+        if at.try_borrow().ok()?.props.slot_of(asks).is_some() || !lacks(&at, asks, given) {
+            return None;
+        }
+        at = above;
+    }
+    if !Gc::ptr_eq(&at, functions) {
+        return None;
+    }
     let proto = property(class, "prototype", slot, false, given)?;
     let object = matches!(proto, Known::Word(w) if matches!(value_of(w), Value::Obj(_)));
-    (object && lacks(class, asks, given)).then_some(proto)
+    object.then_some(proto)
 }
 
 /// The value of the variable that `cell` is for, when nothing wrote over a value it had.

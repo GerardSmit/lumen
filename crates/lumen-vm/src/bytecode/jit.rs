@@ -2178,6 +2178,9 @@ pub struct WordFn {
     pub wide: Option<unsafe extern "C" fn(*mut u8, u64, u64, u64, u64) -> u64>,
     /// `call` for any number of arguments.
     pub many: Option<WordMany>,
+    /// Does what `call` does, but gives no more of its result than what that counts as in a condition: a
+    /// boolean, or the hole.
+    pub counts: Option<unsafe extern "C" fn(*mut u8, u64, u64, u64) -> u64>,
 }
 
 /// A [`WordFn`] with any number of arguments.
@@ -2250,6 +2253,12 @@ pub enum WordGives {
 }
 
 impl WordFn {
+    /// The same native where only what its result counts as in a condition is of use.
+    pub(super) fn counting(self) -> Option<WordFn> {
+        let call = self.counts?;
+        Some(WordFn { call, inline: None, gives: WordGives::Truth, makes: None, wide: None, many: None, counts: None, ..self })
+    }
+
     /// What a call of `call` does to memory.
     pub(super) fn call_effects(&self) -> lumen_codegen::CallEffects {
         use lumen_codegen::{ir::AliasClass, AliasSet, CallEffects};

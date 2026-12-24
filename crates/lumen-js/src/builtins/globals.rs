@@ -139,6 +139,12 @@ pub(super) fn nf_parse_float(i: &mut Interp, _t: Value, a: &[Value]) -> Result<V
 }
 
 pub(super) fn nf_parse_int(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
+    // The text of such a number starts with its integer part.
+    if let [Value::Num(n)] | [Value::Num(n), Value::Undefined] = a {
+        if *n == 0.0 || (1e-6..1e21).contains(&n.abs()) {
+            return Ok(Value::Num(if *n == 0.0 { 0.0 } else { n.trunc() }));
+        }
+    }
     let s = ab(i.to_string(&arg(a, 0)))?;
     // The radix is ToUint32'd (wrapping), so e.g. 2^32+2 means radix 2 and Infinity means 0.
     let radix = match arg(a, 1) {

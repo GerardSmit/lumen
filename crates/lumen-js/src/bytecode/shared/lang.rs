@@ -169,7 +169,7 @@ impl JsLang {
                 Value::Str(s) if s.len() <= MOST => put(s.as_str().as_bytes())?,
                 Value::Num(n) => match lumen_common::float::IntegerBuffer::default().exact(*n) {
                     Some(text) => put(text.as_bytes())?,
-                    None => put(self.0.number_kept(*n).as_str().as_bytes())?,
+                    None => self.0.with_number(*n, |text| put(text.as_bytes()))?,
                 },
                 Value::Bool(b) => put(if *b { b"true" } else { b"false" })?,
                 Value::Undefined => put(b"undefined")?,
@@ -1378,9 +1378,9 @@ impl Lang for JsLang {
 
     #[cfg(feature = "jit")]
     fn jit_look_gives(
-        &mut self, look: &mut Self::JitLook, _: &lumen_vm::bytecode::Proto<Self>, insn: &Insn, held: &dyn Fn(usize) -> Option<u64>,
+        &mut self, look: &mut Self::JitLook, p: &lumen_vm::bytecode::Proto<Self>, insn: &Insn, held: &dyn Fn(usize) -> Option<u64>,
     ) -> Option<lumen_vm::bytecode::jit::Known> {
-        look.look_gives(&self.0, insn, held)
+        look.look_gives(&self.0, p, insn, held)
     }
 
     #[cfg(feature = "jit")]
@@ -2135,7 +2135,7 @@ unsafe extern "C" fn written_length(lang: *mut u8, word: u64) -> f64 {
         Value::Num(n) => match lumen_common::float::IntegerBuffer::default().exact(n) {
             Some(text) => text.len(),
             // SAFETY: the caller's.
-            None => unsafe { &mut (*lang.cast::<JsLang>()).0 }.number_kept(n).len(),
+            None => unsafe { &mut (*lang.cast::<JsLang>()).0 }.with_number(n, str::len),
         },
         Value::Bool(b) => if b { "true".len() } else { "false".len() },
         Value::Null => "null".len(),

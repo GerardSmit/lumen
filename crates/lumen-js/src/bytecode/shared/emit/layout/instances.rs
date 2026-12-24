@@ -426,8 +426,14 @@ impl Look {
 
     /// Look at what `insn` finds in the objects whose words `held` gives by register
     /// ([`Lang::jit_look_gives`](lumen_vm::bytecode::Lang::jit_look_gives)).
-    pub(crate) fn look_gives(&mut self, i: &Interp, insn: &Insn, held: &dyn Fn(usize) -> Option<u64>) -> Option<Known> {
+    pub(crate) fn look_gives(&mut self, i: &Interp, p: &super::JsProto, insn: &Insn, held: &dyn Fn(usize) -> Option<u64>) -> Option<Known> {
         use crate::ir::runtime::{asks_own, code};
+        if insn.opcode() == code::GET_PARENT {
+            let (given, home) = (self.given.clone()?, object_of(held(insn.c())?)?);
+            let parent = home.try_borrow().ok()?.proto.clone()?;
+            let found = facts::lookup(&parent, crate::bytecode::shared::lang::field_text(p, insn.aux as usize)?, &given)?;
+            return facts::keeps_proto(&home, &given).then_some(found).filter(|found| !matches!(found, Known::Getter(_)));
+        }
         let (own, asks) = (insn.opcode() == code::GET_OWN, asks_own(insn));
         if !own && !asks && insn.opcode() != code::GET_PROTOTYPE {
             return None;

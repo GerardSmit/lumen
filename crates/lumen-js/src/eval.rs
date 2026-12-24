@@ -7114,19 +7114,26 @@ impl Interp {
     }
 
     /// `l instanceof r` where no code runs for it and nothing is thrown: `r` is a function that inherits
-    /// the immutable default handler directly from the canonical Function.prototype and has an object as
-    /// its own `prototype`, and there is no proxy.
+    /// the immutable default handler from the canonical Function.prototype, by way of functions that it
+    /// extends if any, and has an object as its own `prototype`, and there is no proxy.
     pub(crate) fn plain_instance(&self, l: &Value, r: &Value) -> Option<bool> {
         let Value::Obj(class) = r else { return None };
         if !self.proxies.is_empty() || !self.ordinary_get_ptr(Gc::as_ptr(class) as usize) {
             return None;
         }
         let key = crate::builtins::well_known_key(self, "hasInstance")?;
+        let mut at = Gc::as_ptr(class);
+        while at != Gc::as_ptr(&self.function_proto) {
+            // SAFETY: `at` is `class` or a prototype held by the object before it, and nothing here
+            // changes one.
+            let b = unsafe { &*at }.try_borrow().ok()?;
+            if !matches!(b.call, Callable::User(_) | Callable::Native(_)) || !b.is_plain(Kinds::PLAIN) || b.props.contains(&key) {
+                return None;
+            }
+            at = Gc::as_ptr(b.proto.as_ref()?);
+        }
         let class = class.try_borrow().ok()?;
-        let usual = matches!(class.call, Callable::User(_) | Callable::Native(_))
-            && class.proto.as_ref().is_some_and(|p| Gc::ptr_eq(p, &self.function_proto))
-            && !class.props.contains(&key);
-        let proto = class.props.get("prototype").filter(|p| usual && !p.accessor())?.value();
+        let proto = class.props.get("prototype").filter(|p| !p.accessor())?.value();
         let (Value::Obj(proto), Value::Obj(o)) = (&proto, l) else { return matches!(proto, Value::Obj(_)).then_some(false) };
         let mut at = Gc::as_ptr(o);
         loop {
@@ -7320,27 +7327,44 @@ impl Interp {
     /// The text of `n`.
     #[inline]
     pub(crate) fn number_text(&mut self, n: f64) -> crate::lstr::LStr {
-        self.number_kept(n).clone()
+        match self.number_texts.get(n.to_bits()) {
+            Some(text) => text.clone(),
+            None => self.number_made(n, |text| crate::lstr::LStr::from(text)),
+        }
     }
 
-    /// The text of `n`, as it is kept for the next time.
-    pub(crate) fn number_kept(&mut self, n: f64) -> &crate::lstr::LStr {
-        let bits = n.to_bits();
-        if self.number_texts.get(bits).is_none() {
-            let text = match lumen_common::float::IntegerBuffer::default().exact(n) {
-                Some(text) => crate::lstr::LStr::from(text),
-                None => crate::lstr::LStr::from(self.num_to_str(n).as_str()),
-            };
-            self.number_texts.put(bits, text);
+    /// What `with` gives for the text of `n`.
+    pub(crate) fn with_number<T>(&mut self, n: f64, with: impl FnOnce(&str) -> T) -> T {
+        match self.number_texts.get(n.to_bits()) {
+            Some(text) => with(text),
+            None => self.number_made(n, with),
         }
-        self.number_texts.get(bits).expect("it is there now")
+    }
+
+    /// [`Interp::with_number`] of one that is not kept. The text of a number that comes back is.
+    fn number_made<T>(&mut self, n: f64, with: impl FnOnce(&str) -> T) -> T {
+        let (mut whole, mut out) = (lumen_common::float::IntegerBuffer::default(), std::mem::take(&mut self.number_out));
+        let text = match whole.exact(n) {
+            Some(text) => text,
+            None => {
+                out.clear();
+                lumen_common::float::text::push_number(&mut out, n, lumen_common::float::text::NumberStyle::Ecma);
+                &out
+            }
+        };
+        if self.numbers_again.again(n.to_bits()) {
+            self.number_texts.put(n.to_bits(), crate::lstr::LStr::from(text));
+        }
+        let made = with(text);
+        self.number_out = out;
+        made
     }
 
     /// Append the text of `n`.
     pub(crate) fn push_number(&mut self, out: &mut String, n: f64) {
         match lumen_common::float::IntegerBuffer::default().exact(n) {
             Some(text) => out.push_str(text),
-            None => out.push_str(self.number_kept(n).as_str()),
+            None => self.with_number(n, |text| out.push_str(text)),
         }
     }
 
@@ -7426,54 +7450,9 @@ impl Interp {
     /// ECMAScript `Number::toString` (base 10): the shortest round-tripping digit string, formatted
     /// fixed or exponential per the spec's exponent thresholds (≥1e21 or <1e-6 → exponential).
     pub(crate) fn num_to_str(&self, n: f64) -> String {
-        // Integer fast path: array indices and loop counters dominate ToString(Number) traffic,
-        // and integers never need the shortest-float machinery. (-0.0 correctly prints "0".)
-        if let Some(text) = lumen_common::float::IntegerBuffer::default().exact(n) {
-            return text.to_owned();
-        }
-        if n.is_nan() {
-            return "NaN".to_string();
-        }
-        if n == 0.0 {
-            return "0".to_string();
-        }
-        if n.is_infinite() {
-            return if n > 0.0 {
-                "Infinity".to_string()
-            } else {
-                "-Infinity".to_string()
-            };
-        }
-        let neg = n < 0.0;
-        let d = lumen_common::float::shortest(n);
-        let digits = d.as_str();
-        let k = digits.len() as i32;
-        let np = d.decpt; // the spec's `n`: value = digits × 10^(n-k)
-        let body = if k <= np && np <= 21 {
-            format!("{}{}", digits, "0".repeat((np - k) as usize))
-        } else if 0 < np && np <= 21 {
-            format!("{}.{}", &digits[..np as usize], &digits[np as usize..])
-        } else if -6 < np && np <= 0 {
-            format!("0.{}{}", "0".repeat((-np) as usize), digits)
-        } else {
-            let exp_part = np - 1;
-            let sign = if exp_part >= 0 { "+" } else { "-" };
-            if k == 1 {
-                format!("{}e{}{}", digits, sign, exp_part.abs())
-            } else {
-                format!(
-                    "{}.{}e{}{}",
-                    &digits[..1],
-                    &digits[1..],
-                    sign,
-                    exp_part.abs()
-                )
-            }
-        };
-        if neg {
-            format!("-{body}")
-        } else {
-            body
+        match lumen_common::float::IntegerBuffer::default().exact(n) {
+            Some(text) => text.to_owned(),
+            None => lumen_common::float::text::format_number(n, lumen_common::float::text::NumberStyle::Ecma),
         }
     }
 
