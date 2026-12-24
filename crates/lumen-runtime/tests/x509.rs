@@ -34,10 +34,14 @@ fn x509_parses_and_verifies_openssl_certificate() {
     std::fs::create_dir_all(&dir).unwrap();
     let cert = dir.join("cert.pem");
     let key = dir.join("key.pem");
+    // The settings that come with openssl may add extensions of their own to those below.
+    let settings = dir.join("openssl.cnf");
+    std::fs::write(&settings, "[req]\ndistinguished_name = dn\n[dn]\n").unwrap();
     let status = Command::new("openssl")
         .args(["req", "-x509", "-newkey", "rsa:2048", "-sha256", "-days", "2", "-nodes"])
         .arg("-keyout").arg(&key)
         .arg("-out").arg(&cert)
+        .arg("-config").arg(&settings)
         .args([
             "-subj", "/C=GB/O=Lumen Test/CN=example.test",
             "-addext", "basicConstraints=critical,CA:false",
@@ -85,4 +89,24 @@ fn x509_parses_and_verifies_openssl_certificate() {
             "32 true",
         ]
     );
+}
+
+/// A certificate that says both that it is an authority and that it is none is taken for none, as OpenSSL
+/// does, and has not issued anything.
+#[test]
+fn a_certificate_that_contradicts_itself_is_no_authority() {
+    let mut rt = Runtime::new();
+    let source = format!(
+        r#"
+          const c = require("node:crypto");
+          const cert = new c.X509Certificate({pem:?});
+          const got = [cert.ca, cert.checkIssued(cert), cert.verify(cert.publicKey), cert.checkHost("www.example.org")];
+          if (got.join() !== "false,false,true,*.example.org") throw new Error(got.join());
+        "#,
+        pem = include_str!("fixtures/x509/two-constraints.pem"),
+    );
+    match rt.eval(&source).expect("X509 script parses") {
+        Completion::Value(_) => {}
+        Completion::Throw { name, message } => panic!("uncaught {name}: {message}"),
+    }
 }

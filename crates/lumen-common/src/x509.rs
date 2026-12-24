@@ -173,8 +173,19 @@ pub fn parse_cert(der: &[u8]) -> Option<Cert<'_>> {
 }
 
 impl<'a> Cert<'a> {
+    /// The value of the extension `oid`. `None` when there are several: they may contradict each other.
     pub fn ext(&self, oid: &str) -> Option<&'a [u8]> {
-        self.extensions.iter().find(|e| e.oid == oid).map(|e| e.value)
+        let mut found = self.extensions.iter().filter(|e| e.oid == oid);
+        let first = found.next()?;
+        found.next().is_none().then_some(first.value)
+    }
+
+    /// Whether an extension that says what the certificate is good for occurs twice, which RFC 5280
+    /// forbids (4.2). Such a certificate is not to be trusted for anything.
+    pub fn contradicts_itself(&self) -> bool {
+        [OID_SAN, OID_EKU, OID_BASIC_CONSTRAINTS, OID_KEY_USAGE, OID_SKI, OID_AKI]
+            .iter()
+            .any(|oid| self.extensions.iter().filter(|e| e.oid == *oid).count() > 1)
     }
 }
 

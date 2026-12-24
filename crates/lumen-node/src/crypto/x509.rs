@@ -404,7 +404,7 @@ pub(crate) mod bindings {
 
     /// `X509_check_ca(cert) == 1`.
     fn is_ca(cert: &Cert) -> bool {
-        if key_usage(cert).is_some_and(|ku| ku & KU_KEY_CERT_SIGN == 0) {
+        if cert.contradicts_itself() || key_usage(cert).is_some_and(|ku| ku & KU_KEY_CERT_SIGN == 0) {
             return false;
         }
         let Some(ext) = cert.ext(OID_BASIC_CONSTRAINTS) else {
@@ -425,6 +425,9 @@ pub(crate) mod bindings {
 
     /// `X509_check_issued(issuer, subject) == X509_V_OK`.
     fn check_issued(issuer: &Cert, subject: &Cert) -> bool {
+        if issuer.contradicts_itself() || subject.contradicts_itself() {
+            return false;
+        }
         match (
             canonical_name(issuer.subject.value),
             canonical_name(subject.issuer.value),
