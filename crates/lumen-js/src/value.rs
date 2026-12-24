@@ -1013,7 +1013,8 @@ impl Specimen {
         if !template.fast_template(heap::INLINE_PROPS_MAX) {
             return None;
         }
-        let make = || Object::alloc_from_template_iter(template, Some(proto.clone()), (0..n).map(|_| Value::Undefined));
+        // They only show what a box is like: their values are none that objects have.
+        let make = || Object::alloc_filled::<false>(template, Some(proto.clone()), n, (0..n).map(|_| Value::Undefined));
         Self::of(make, heap::INLINE_OFF)
     }
 
@@ -1298,9 +1299,20 @@ impl Object {
     }
 
     /// The number of a place that makes objects (see [`heap::Rooms`]).
-    #[cfg(feature = "compiler")]
     pub(crate) fn new_site() -> u8 {
         with_gc_state(|state| state.rooms.site())
+    }
+
+    /// [`heap::Rooms::built`].
+    #[inline]
+    pub(crate) fn built_at(site: u8) -> usize {
+        with_gc_state(|state| state.rooms.built(site))
+    }
+
+    /// [`heap::Rooms::note_built`].
+    #[inline]
+    pub(crate) fn note_built(site: u8, n: usize) {
+        with_gc_state(|state| state.rooms.note_built(site, n));
     }
 
     /// An empty object made at the place that the number `site` stands for, zero for none: with room for
@@ -1364,6 +1376,7 @@ impl Object {
             let p = state.heap.alloc(class as usize);
             let mut props = from.copy_inline_raw(heap::inline_cells(p), class.inline_cells());
             props.settle(state, &proto);
+            props.tell_all();
             p.write(ObjCell::new(Object {
                 proto: Proto(proto),
                 props,
@@ -1413,7 +1426,7 @@ impl Object {
     {
         let n = template.entries.len();
         assert!(template.fast_template(heap::INLINE_PROPS_MAX) && values.len() == n);
-        Self::alloc_filled(template, proto, n, values)
+        Self::alloc_filled::<true>(template, proto, n, values)
     }
 
     /// How many properties the objects made at `site` get in the end as far as that was seen, `n` of them at
@@ -1431,12 +1444,13 @@ impl Object {
         let template = unsafe { Props::shaped(shape) };
         template.set_site(site);
         assert!(values.len() == template.named_len() && values.len() <= heap::INLINE_PROPS_MAX);
-        Self::alloc_filled(&template, Some(proto), room.max(values.len()).min(heap::INLINE_PROPS_MAX), values)
+        Self::alloc_filled::<true>(&template, Some(proto), room.max(values.len()).min(heap::INLINE_PROPS_MAX), values)
     }
 
-    /// An object like `template` but for its values, which fit in the box, as `room` properties do.
+    /// An object like `template` but for its values, which fit in the box, as `room` properties do. Its shape is
+    /// told of them if it `TELLS`.
     #[inline(always)]
-    fn alloc_filled(template: &Props, proto: Option<Gc>, room: usize, values: impl ExactSizeIterator<Item = Value>) -> Gc {
+    fn alloc_filled<const TELLS: bool>(template: &Props, proto: Option<Gc>, room: usize, values: impl ExactSizeIterator<Item = Value>) -> Gc {
         let n = values.len();
         with_gc_state(|state| unsafe {
             let class = heap::SlotClass::inline_for(state.rooms.take(template.site(), room));
@@ -1453,6 +1467,9 @@ impl Object {
             debug_assert_eq!(k, n);
             let mut props = template.instantiate_inline_raw(slots, k, class.inline_cells());
             props.settle(state, &proto);
+            if TELLS {
+                props.tell_all();
+            }
             p.write(ObjCell::new(Object {
                 proto: Proto(proto),
                 props,
@@ -2750,7 +2767,7 @@ pub(crate) use props::{MIRROR_HOLE, is_early, jit_bare_shape, jit_props_layout, 
 #[cfg(feature = "jit")]
 pub(crate) use heap::{cells_for, INLINE_PROPS_MAX};
 #[cfg(feature = "jit")]
-pub(crate) use props::{SHAPE_NEAR, SHAPE_ODD, PLAIN_ARRAY_SHAPE, SHAPE_PLACE, expect_writes, slot_in_box};
+pub(crate) use props::{Seen, SHAPE_NEAR, SHAPE_ODD, PLAIN_ARRAY_SHAPE, SHAPE_PLACE, expect_writes, slot_in_box};
 pub(crate) use props::{intern_key, key_value, view_answers, VIEW_SHAPE};
 
 /// A canonical array-index property key (`"0"`, `"42"` — decimal, no leading zeros, fits u32).

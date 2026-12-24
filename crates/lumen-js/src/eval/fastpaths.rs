@@ -772,7 +772,7 @@ impl Interp {
     /// What CreateIterResultObject makes, but for its values.
     pub(crate) fn iter_result_template(&self) -> &Props {
         self.lang.iter_result.get_or_init(|| {
-            let mut props = Props::on(&self.object_proto);
+            let mut props = Props::on(&self.object_proto).as_template();
             for key in ["value", "done"] {
                 props.insert(key, Property::plain(Value::Undefined));
             }

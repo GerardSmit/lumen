@@ -1285,6 +1285,9 @@ impl Lang for JsLang {
     fn jit_look(&mut self, look: &mut Self::JitLook, p: &lumen_vm::bytecode::Proto<Self>, pc: usize, insn: &Insn, object: Option<u64>) -> Option<lumen_vm::bytecode::jit::Known> {
         if insn.op().is_none() {
             look.look_made(&self.0, p, insn);
+            if let ExtJit::Own { site, .. } = Self::jit_ext(insn) {
+                look.look_values(site_ways(p.ic(site as usize)));
+            }
             if let Some(class) = object.filter(|_| crate::ir::runtime::is_instance_of(insn)) {
                 look.look_class(&self.0, class);
             }
@@ -1310,6 +1313,7 @@ impl Lang for JsLang {
             }
             Some(lumen_vm::bytecode::Op::SetField) => {
                 look.look_shapes(&self.0, insn.k(), site_ways(p.ic(insn.ic())));
+                look.look_values(site_ways(p.ic(insn.ic())));
                 return None;
             }
             _ => return look.look_name(&self.0, p, pc, insn).map(lumen_vm::bytecode::jit::Known::Word),
@@ -1318,6 +1322,7 @@ impl Lang for JsLang {
         // SAFETY: they are those of a live site.
         let full = unsafe { crate::bytecode::PropCaches::full(&*cells) };
         look.look_kind(&self.0, p, (pc, insn.k()), site_ways(cells), full);
+        look.look_values(site_ways(cells));
         look.look_field(object?, p, insn.k())
     }
 
@@ -1709,6 +1714,7 @@ impl Lang for JsLang {
         get: field_get,
         words: PackFns::direct::<crate::value::JsPack>(),
         tags: 1 << super::emit::TAG_OBJ,
+        values: Some(super::emit::layout::field_values),
         getter: Some(|fb, cells, obj, miss| super::emit::layout::getter_word(fb, obj, site_ways(cells), miss)),
         full: |cells| unsafe { crate::bytecode::PropCaches::full(&*cells) },
         kinds: |cells| site_ways(cells).filter(|c| c.get().depth != crate::bytecode::IC_EMPTY).count(),

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use super::layout::{Look, View};
-use super::mem::{RECORD_WRITES, TEXT_WRITES};
+use super::mem::{LIST_WRITES, RECORD_WRITES, TEXT_WRITES};
 use super::{TAG_OBJ, TAG_STR};
 use crate::bytecode::shared::lang::{field_text, JsLang};
 use crate::bytecode::shared::{Pattern, Template};
@@ -11,7 +11,7 @@ use crate::builtins::collections::{cursor_of, LoopAt};
 use crate::value::{PackedValue, Value};
 use lumen_codegen::ir::AliasClass;
 use lumen_codegen::{Block, FunctionBuilder, Value as IrValue};
-use lumen_vm::bytecode::jit::{FieldName, RecordKind, Steady};
+use lumen_vm::bytecode::jit::{FieldName, MayWrite, RecordKind, Steady};
 use lumen_vm::bytecode::Proto;
 
 /// The objects of a literal, of a prototype that the code that makes them keeps.
@@ -65,6 +65,10 @@ impl RecordKind for Literal {
         View::at(view).place_record(fb, pins, self.0 as usize, words)
     }
 
+    fn takes(&self, view: *const u8, k: usize) -> MayWrite {
+        View::at(view).record_takes(self.0 as usize, k)
+    }
+
     unsafe fn busy(&self, lang: *mut u8) -> bool {
         record_busy(lang)
     }
@@ -102,7 +106,7 @@ impl RecordKind for Matcher {
     }
 
     fn writes(&self) -> &'static [AliasClass] {
-        RECORD_WRITES
+        LIST_WRITES
     }
 
     unsafe fn make(&self, lang: *mut u8, (values, _): (*const u8, usize), to: *mut u8) {
@@ -174,7 +178,7 @@ impl RecordKind for List {
     }
 
     fn writes(&self) -> &'static [AliasClass] {
-        RECORD_WRITES
+        LIST_WRITES
     }
 
     unsafe fn make(&self, lang: *mut u8, (values, n): (*const u8, usize), to: *mut u8) {
@@ -244,7 +248,7 @@ impl RecordKind for Arguments {
     }
 
     fn writes(&self) -> &'static [AliasClass] {
-        RECORD_WRITES
+        LIST_WRITES
     }
 
     unsafe fn make(&self, lang: *mut u8, (values, n): (*const u8, usize), to: *mut u8) {
@@ -288,7 +292,7 @@ impl<const SET: bool, const KIND: u8> RecordKind for Entries<SET, KIND> {
     }
 
     fn writes(&self) -> &'static [AliasClass] {
-        RECORD_WRITES
+        LIST_WRITES
     }
 
     unsafe fn make(&self, lang: *mut u8, (values, _): (*const u8, usize), to: *mut u8) {

@@ -2065,10 +2065,11 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// tell them and only take a count to copy.
     fn word_holds_handle(&mut self, lay: crate::value::PackLayoutInfo, w: V) -> Option<V> {
         let handles = self.inline_handles_of(lay);
-        match self.word_tag(&lay, w) {
-            Some(t) if handles >> t & 1 != 0 => return Some(self.i32c(1)),
-            Some(_) if self.is_plain(&lay, w) => return Some(self.i32c(0)),
-            _ => {}
+        if self.is_plain(&lay, w) {
+            return Some(self.i32c(0));
+        }
+        if let Some(is) = self.among(&lay, w, handles) {
+            return Some(is);
         }
         let all = lay.tags()?;
         if handles == 0 || all & !(self.spec.trivial | handles) != 0 {
@@ -2111,6 +2112,9 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// Whether word `w` (encoding `lay`) is a number or a value of a tag that holds no handle.
     fn word_holds_no_handle(&mut self, lay: crate::value::PackLayoutInfo, w: V) -> V {
+        if let Some(is) = self.among(&lay, w, self.spec.trivial | 1 << lay.num_tag) {
+            return is;
+        }
         if let Some(from) = lay.tags().and_then(|all| lay.from(all & !self.spec.trivial)) {
             let (from, hole) = (self.i64c(from as i64), self.i64c(lay.hole as i64));
             let below = self.fb.icmp(IntCC::Ult, w, from);
@@ -2161,11 +2165,11 @@ impl<L: Lang> Tr<'_, '_, L> {
             return;
         }
         let (head, back) = (self.an.headers[h].pc, self.an.headers[h].back);
-        let body = &self.an.insns[self.an.at[head] as usize..];
-        if let Some((_, trips)) = self.p.jit.few_trips(body.iter().copied(), head..=back) {
+        let body = &self.an.insns[self.an.at[head] as usize..=self.an.at[back] as usize];
+        if let Some((_, trips)) = self.p.jit.few_trips(body) {
             crate::bytecode::jit::log_with(|| format!("{}: loop at {head} runs {trips} times each", self.p.name));
             self.fb.mark_few_trips(trips);
-        } else if self.p.jit.many_trips(body.iter().copied(), head..=back) {
+        } else if self.p.jit.many_trips(body) {
             self.fb.mark_many_trips();
         }
     }
@@ -5533,8 +5537,8 @@ impl<L: Lang> Tr<'_, '_, L> {
             self.store_tag(dst, self.spec.nil_tag);
             self.fb.jump(join, &[]);
         } else {
-            match (fs.get)(&mut self.fb, cells, obj, slow) {
-                Some(w) => self.word_to(dst, w, fs.words, slow, join)?,
+            match self.field_word(cells, false, slow, |tr| (fs.get)(&mut tr.fb, cells, obj, slow)) {
+                Some((w, _)) => self.word_to(dst, w, fs.words, slow, join)?,
                 None => self.fb.jump(slow, &[]),
             }
         }

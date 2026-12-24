@@ -12,7 +12,7 @@ use lumen_codegen::{AliasClass, AliasSet, BinaryOp, Block, CallEffects, ConvOp, 
 use super::{Fallback, Src, Sym, Tr, PAYLOAD, RC_CLASS, VS};
 use crate::bytecode::insn::Insn;
 use crate::bytecode::jit::analyze::{self, Kind};
-use crate::bytecode::jit::ViewKinds;
+use crate::bytecode::jit::{MayWrite, ViewKinds};
 use crate::bytecode::jit::{
     emit, off, ArraySpec, FieldNumFn, FieldSpec, GlobalAt, PackFns, SlotAccess, SlotLayout, SlotSpec, TableSpec,
     Width, Zero,
@@ -172,8 +172,8 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// Whether word `w` holds a number (its bits above the payload are no tag).
     pub(super) fn word_is_num(&mut self, lay: PackLayoutInfo, w: V) -> V {
-        if let Some(tag) = self.word_tag(&lay, w) {
-            return self.i32c((tag == lay.num_tag).into());
+        if let Some(is) = self.among(&lay, w, 1 << lay.num_tag) {
+            return is;
         }
         let is = lay.emit_is_number(&mut self.fb, w);
         self.tells(is, w, lay.num_tag, false);
@@ -1128,7 +1128,8 @@ impl<L: Lang> Tr<'_, '_, L> {
         }
         let obj = self.slot_addr(b);
         let number = self.field_number(pc, insn);
-        let Some(w) = fs.read(&mut self.fb, cells, number, obj, slow) else {
+        let read = self.field_word(cells, number.is_some(), slow, |tr| fs.read(&mut tr.fb, cells, number, obj, slow));
+        let Some((w, _)) = read else {
             self.fb.jump(slow, &[]);
             self.fb.switch_to_block(slow);
             return self.generic(pc, insn);
@@ -1155,6 +1156,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         let name = &self.p.consts[insn.k()] as *const L::Value as *const u8;
         self.cached_store(fs, cells, name, obj, a, join)?;
         let miss = self.fb.create_block();
+        self.guard_register(a, &self.field_values(cells).adds, miss);
         let w = self.word_borrowed(fs.words, a, miss);
         if self.host.is_some_and(|host| (set.create)(&mut self.fb, std::ptr::from_ref(host).cast(), cells, obj, w, miss)) {
             self.retain_borrowed(fs.words, a);
@@ -1177,7 +1179,8 @@ impl<L: Lang> Tr<'_, '_, L> {
     pub(super) fn cached_store(
         &mut self, fs: crate::bytecode::jit::IcFieldSpec<L::Ic>, cells: *const std::cell::Cell<L::Ic>, name: *const u8, obj: V, a: usize, join: Block,
     ) -> Result<(), String> {
-        if let Some(set) = fs.set.filter(|_| matches!(self.kind(a), Kind::Num | Kind::Boxed)) {
+        let tags = self.field_values(cells).writes;
+        if let Some(set) = fs.set.filter(|_| matches!(self.kind(a), Kind::Num | Kind::Boxed) && tags.tags >> self.spec.num_tag & 1 != 0) {
             let miss = self.fb.create_block();
             let n = self.num_or(a, miss);
             match (set.plain_ref)(&mut self.fb, cells, obj, miss) {
@@ -1192,6 +1195,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         }
         if let Some(spec) = L::JIT_SLOT_FIELD.filter(|s| s.set.is_some()) {
             let miss = self.fb.create_block();
+            self.guard_register(a, &tags, miss);
             match spec.set.and_then(|f| f(&mut self.fb, cells, name, obj, miss)) {
                 Some(at) => self.slot_store(spec, at, a, miss, join)?,
                 None => self.fb.jump(miss, &[]),
@@ -1199,6 +1203,43 @@ impl<L: Lang> Tr<'_, '_, L> {
             self.fb.switch_to_block(miss);
         }
         Ok(())
+    }
+
+    /// Guard that the values of the words `x` and `y` have the same tag.
+    fn guard_alike(&mut self, lay: PackLayoutInfo, x: V, y: V, miss: Block) {
+        let numbers = (self.word_is_num(lay, x), self.word_is_num(lay, y));
+        let numbers = self.fb.binary(BinaryOp::Band, numbers.0, numbers.1);
+        let (differ, head, zero) = (self.fb.binary(BinaryOp::Bxor, x, y), self.i64c(!lay.payload_mask as i64), self.i64c(0));
+        let differ = self.fb.binary(BinaryOp::Band, differ, head);
+        let same = self.fb.icmp(IntCC::Eq, differ, zero);
+        let alike = self.fb.binary(BinaryOp::Bor, numbers, same);
+        self.guard_or(alike, miss);
+    }
+
+    /// [`Tr::guard_write`] of the value of `R(r)`.
+    fn guard_register(&mut self, r: usize, may: &MayWrite, miss: Block) {
+        if may.is_any() {
+            return;
+        }
+        let tag = match self.kind(r) {
+            Kind::Num => Some(self.spec.num_tag),
+            Kind::Bool => Some(<L::Value as VmValue>::BOOL_TAG),
+            Kind::Int => Some(self.int_tag()),
+            _ => None,
+        };
+        if tag.is_some_and(|tag| may.tags >> tag & 1 != 0) {
+            return;
+        }
+        let t = match tag {
+            Some(tag) => self.i32c(tag.into()),
+            None => self.tag(r),
+        };
+        if may.now.is_empty() {
+            let is = self.in_mask(may.tags, t);
+            self.guard_or(is, miss);
+        } else {
+            self.guard_noted(t, may, miss);
+        }
     }
 
     /// Take the reference the stored word [`Tr::word_borrowed`] made of `R(r)` holds.
@@ -1654,6 +1695,9 @@ impl<L: Lang> Tr<'_, '_, L> {
                 let w = self.word_borrowed(words, a, slow);
                 let class = MemFlags::new(spec.class);
                 let old = self.fb.load_with(MemKind::I64, at, 0, class);
+                if self.aot && L::JIT_FIELD.is_some_and(|f| f.values.is_some()) {
+                    self.guard_alike(words.layout, w, old, slow);
+                }
                 self.fb.store_with(MemKind::I64, at, w, 0, class);
                 self.retain_borrowed(words, a);
                 self.release_word(old, words, join);

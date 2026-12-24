@@ -332,19 +332,50 @@ struct Room {
     /// For how many more objects `slots` counts, and how many that were at first.
     left: std::cell::Cell<u16>,
     given: std::cell::Cell<u16>,
+    /// The most that one had when its constructor was done.
+    built: std::cell::Cell<u8>,
+}
+
+/// For how many objects a site remembers at most what one of them needed.
+const ROOM_KEPT: u16 = 1 << 12;
+
+impl Room {
+    const fn new() -> Room {
+        use std::cell::Cell;
+        Room { slots: Cell::new(0), left: Cell::new(0), given: Cell::new(8), built: Cell::new(0) }
+    }
 }
 
 impl Rooms {
     pub(crate) const fn new() -> Rooms {
-        const NONE: Room = Room { slots: std::cell::Cell::new(0), left: std::cell::Cell::new(0), given: std::cell::Cell::new(8) };
-        Rooms { of: [NONE; 256], next: std::cell::Cell::new(0) }
+        Rooms { of: [const { Room::new() }; 256], next: std::cell::Cell::new(0) }
     }
 
     /// The number of a new site. Zero stands for none.
     pub(crate) fn site(&self) -> u8 {
         let site = self.next.get() % 255 + 1;
         self.next.set(site);
+        // What it was before has it to learn again.
+        let room = &self.of[site as usize];
+        room.slots.set(0);
+        room.left.set(0);
+        room.built.set(0);
         site
+    }
+
+    /// The most properties that an object of `site` had when its constructor was done, zero if none is known.
+    #[inline(always)]
+    pub(crate) fn built(&self, site: u8) -> usize {
+        self.of[site as usize].built.get() as usize
+    }
+
+    /// The constructor of an object of `site` is done, which has `n` properties.
+    #[inline(always)]
+    pub(crate) fn note_built(&self, site: u8, n: usize) {
+        let room = &self.of[site as usize];
+        if n > room.built.get() as usize && site != 0 {
+            room.built.set(n.min(u8::MAX as usize) as u8);
+        }
     }
 
     /// How many slots the next object of `site` should have, which gets `n` properties at once.
@@ -353,17 +384,18 @@ impl Rooms {
         let room = &self.of[site as usize];
         let left = room.left.get();
         if left == 0 {
+            // This one shows whether they still get more.
+            room.slots.set(0);
             return n;
         }
         room.left.set(left - 1);
         n.max(room.slots.get() as usize)
     }
 
-    /// [`Rooms::take`] without counting it as an object.
+    /// [`Rooms::take`] without counting it as an object, for code that makes many.
     #[cfg(feature = "jit")]
     pub(crate) fn seen(&self, site: u8, n: usize) -> usize {
-        let room = &self.of[site as usize];
-        if room.left.get() == 0 { n } else { n.max(room.slots.get() as usize) }
+        n.max(self.of[site as usize].slots.get() as usize)
     }
 
     /// An object of `site` had no slot for its property number `n`.
@@ -379,7 +411,7 @@ impl Rooms {
             return;
         }
         if room.left.get() == 0 {
-            room.given.set((room.given.get() * 2).min(256));
+            room.given.set((room.given.get() * 2).min(ROOM_KEPT));
         }
         room.left.set(room.given.get());
         room.slots.set(room.slots.get().max(n as u8));

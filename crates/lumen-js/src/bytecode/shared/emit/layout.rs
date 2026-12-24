@@ -54,8 +54,10 @@ use lumen_codegen::{
     BinaryOp, Block, ConvOp, FloatCC, FunctionBuilder, IntCC, MemKind, Type, Value as IrValue,
 };
 #[cfg(feature = "jit")]
-use lumen_vm::bytecode::jit::{FieldName, Given, Known, Pin as Shared, Steady, Walk};
+use lumen_vm::bytecode::jit::{FieldName, FieldValues, Given, Known, MayWrite, Pin as Shared, Steady, Walk};
 use lumen_vm::bytecode::jit::ViewKinds;
+#[cfg(feature = "jit")]
+use crate::value::Seen;
 #[cfg(feature = "jit")]
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -83,6 +85,7 @@ pub(crate) const CELLS: lumen_codegen::ir::AliasClass = super::mem::CELL;
 pub(crate) const HEADERS: lumen_codegen::ir::AliasClass = super::mem::OBJ;
 /// What making or refilling a record writes.
 pub(crate) const RECORD_WRITES: &[lumen_codegen::ir::AliasClass] = super::mem::RECORD_WRITES;
+pub(crate) const LIST_WRITES: &[lumen_codegen::ir::AliasClass] = super::mem::LIST_WRITES;
 pub(crate) const MAKE_WRITES: &[lumen_codegen::ir::AliasClass] = super::mem::MAKE_WRITES;
 pub(crate) const MATCH_WRITES: &[lumen_codegen::ir::AliasClass] = super::mem::MATCH_WRITES;
 
@@ -1515,6 +1518,33 @@ pub(crate) struct CreateWay {
     child_rc: usize,
 }
 
+/// `IcFieldSpec::values`.
+#[cfg(feature = "jit")]
+pub(crate) fn field_values(view: *const u8, cells: *const std::cell::Cell<crate::bytecode::IcState>) -> FieldValues {
+    use crate::bytecode::{IC_ABSENT, IC_CREATE, IC_EMPTY};
+    let view = View::at(view);
+    let mut all = FieldValues { reads: Some(0), writes: MayWrite::ANY, adds: MayWrite::ANY };
+    for way in super::super::lang::site_ways(cells).map(std::cell::Cell::get) {
+        match way.depth {
+            IC_EMPTY => {}
+            0 => {
+                let seen = view.seen(way.recv_shape, way.slot);
+                all.reads = all.reads.filter(|_| seen.steady).map(|tags| tags | seen.bits());
+                all.writes = all.writes.and(seen.may_write());
+            }
+            IC_ABSENT => all.reads = all.reads.map(|tags| tags | 1 << super::TAG_UNDEFINED),
+            IC_CREATE => {
+                let count = view.all().shapes.get(&way.holder_shape).map_or(0, |shape| shape.1);
+                let seen = count.checked_sub(1).map_or(Seen::NONE, |slot| view.seen(way.holder_shape, slot));
+                all.adds = all.adds.and(seen.may_write());
+            }
+            _ => all.reads = None,
+        }
+    }
+    all.reads = all.reads.filter(|&tags| tags != 0);
+    all
+}
+
 /// The creation ways (see [`CreateWay`]) of a set site's cache cells.
 pub(crate) fn create_ways<'a>(
     view: *const u8,
@@ -1692,6 +1722,8 @@ struct Placed {
     proto: usize,
     shape: u64,
     memory: Memory,
+    /// What there is to know of its values, if it was looked up.
+    seen: Option<Vec<Seen>>,
 }
 
 /// Which memory the word is that is so many bytes into a box, behind its counts.
@@ -1742,7 +1774,15 @@ impl Placed {
         let &crate::value::BoxWord::Same(shape) = like.head.get(l.shape_rc as usize / 8)? else { return None };
         // Only its count is for other threads.
         #[allow(clippy::arc_with_non_send_sync)]
-        Some(Arc::new(Placed { like, proto, shape, memory }))
+        Some(Arc::new(Placed { like, proto, shape, memory, seen: None }))
+    }
+
+    /// The same of an object with values that its shape is told of. What there is to know of those rests on `flag`.
+    fn told(like: crate::value::Specimen, memory: Memory, flag: Option<&lumen_vm::heap::Flag>) -> Option<Arc<Placed>> {
+        let mut placed = Placed::new(like, memory)?;
+        let seen = placed.shape().and_then(|(id, _)| Seen::all(id, flag));
+        Arc::get_mut(&mut placed)?.seen = seen;
+        Some(placed)
     }
 
     /// The id and the handle of its shape.
@@ -2059,6 +2099,14 @@ pub(crate) fn set_key_word(
     let old = fb.load_with(MemKind::I64, at, 0, lumen_codegen::MemFlags::new(super::mem::VAL));
     droppable(fb, old, miss);
     droppable(fb, v, miss);
+    // The shape was told of values with the tag of the one that is there.
+    let numbers = (is_num_bits(fb, old), is_num_bits(fb, v));
+    let numbers = fb.binary(BinaryOp::Band, numbers.0, numbers.1);
+    let differ = fb.binary(BinaryOp::Bxor, old, v);
+    let differ = bin_imm(fb, BinaryOp::Ushr, Type::I64, differ, 48);
+    let alike = cmp_imm(fb, IntCC::Eq, Type::I64, differ, 0);
+    let alike = fb.binary(BinaryOp::Bor, alike, numbers);
+    guard(fb, alike, miss);
     prop_put_plain(fb, at, v);
     Some(fb.iconst(Type::I64, PACK_UNDEFINED as i64))
 }
@@ -2273,6 +2321,7 @@ struct All {
     cells: FastMap<u64, Known>,
     classes: FastMap<u64, Known>,
     shapes: FastMap<u32, (usize, u32)>,
+    seen: FastMap<(u32, u32), Seen>,
     ordinary: Option<Arc<instances::Family>>,
     records: FastMap<usize, Arc<Placed>>,
     lists: FastMap<(usize, bool), Arc<Placed>>,
@@ -2349,6 +2398,12 @@ impl View {
                 all.cells.extend(look.cells.iter().copied());
                 all.classes.extend(look.classes.iter().copied());
                 all.shapes.extend(look.shapes.iter().copied());
+                for &(at, seen) in &look.seen {
+                    let one = all.seen.entry(at).or_insert(seen);
+                    if seen.steady {
+                        *one = seen;
+                    }
+                }
                 all.ordinary = all.ordinary.or_else(|| look.ordinary.clone());
                 let placed = |(at, placed): &(usize, Option<_>)| Some((*at, Arc::clone(placed.as_ref()?)));
                 all.records.extend(look.records.iter().filter_map(placed));
@@ -2374,6 +2429,19 @@ impl View {
     /// A new object of the literal with the template or pattern `template`, with `words` for its values.
     pub(super) fn place_record(&self, fb: &mut FunctionBuilder, pins: &mut Vec<Pin>, template: usize, words: &[IrValue]) -> Option<IrValue> {
         place(fb, pins, self.all().records.get(&template)?, None, words)
+    }
+
+    /// The values that [`View::place_record`] may write in the field `k` of the objects of the literal with
+    /// `template`.
+    pub(super) fn record_takes(&self, template: usize, k: usize) -> MayWrite {
+        let placed = self.all().records.get(&template);
+        placed.and_then(|placed| placed.seen.as_ref()?.get(k)).copied().unwrap_or(Seen::NONE).may_write()
+    }
+
+    /// What there is to know of the values at `slot` of objects of `shape`, that some site was seen to find.
+    fn seen(&self, shape: u32, slot: u32) -> Seen {
+        let find = || self.all().seen.get(&(shape & !SHAPE_PLACE, slot)).copied();
+        if telling(shape) { find().unwrap_or(Seen::NONE) } else { Seen::ANY }
     }
 
     /// A new array of the values of `words`.

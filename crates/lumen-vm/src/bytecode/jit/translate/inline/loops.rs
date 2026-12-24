@@ -48,6 +48,8 @@ struct Carried {
     form: Form,
     /// It was taken for a number and is not always one.
     mixed: bool,
+    /// The tags of the words that a turn was found to give, besides those that come into the loop.
+    tags: u64,
 }
 
 impl Carried {
@@ -57,30 +59,30 @@ impl Carried {
             Iv::Bool(_) => Form::Bool,
             _ => Form::Word,
         };
-        Carried { place, form, mixed: false }
+        Carried { place, form, mixed: false, tags: 0 }
     }
 }
 
-/// The loops of `q`, each by its first pc and the end of the last jump back to it; `None` when one
-/// is entered anywhere else.
+/// The loops of `q`, each by its first pc and where its code ends ([`analyze::end_of`]); `None` when one is
+/// entered anywhere else.
 pub(super) fn loops_of<L: Lang>(q: &Frozen<L>) -> Option<Vec<(usize, usize)>> {
     if q.apart {
         return None;
     }
     let mut loops: Vec<(usize, usize)> = Vec::new();
     for (pc, i) in q.insns().filter(|(_, i)| i.op() == Some(Op::JumpBack)) {
-        let (h, end) = (i.target(pc).filter(|&t| t <= pc)?, pc + i.len as usize);
+        let h = i.target(pc).filter(|&t| t <= pc)?;
         match loops.iter_mut().find(|l| l.0 == h) {
-            Some(l) => l.1 = end,
-            None => loops.push((h, end)),
+            Some(l) => l.1 = pc,
+            None => loops.push((h, pc)),
         }
     }
     if loops.is_empty() {
         return Some(loops);
     }
-    let crosses = |x: (usize, usize), y: (usize, usize)| x.0 < y.0 && y.0 < x.1 && x.1 < y.1;
-    if loops.iter().any(|&x| loops.iter().any(|&y| crosses(x, y))) {
-        return None;
+    let ends: Vec<_> = loops.iter().map(|&l| analyze::end_of(l, &loops)).collect();
+    for (l, last) in loops.iter_mut().zip(ends) {
+        l.1 = last + q.insn(last)?.len as usize;
     }
     for (pc, i) in q.insns() {
         let into = |t: usize| loops.iter().any(|&(h, end)| h < t && t < end && !(h..end).contains(&pc));
@@ -110,7 +112,7 @@ fn work<L: Lang>(q: &Frozen<L>, deep: usize) -> Option<f32> {
     let insns: Vec<_> = q.insns().collect();
     let turns = |&(h, end): &(usize, usize)| {
         let body = &insns[insns.partition_point(|i| i.0 < h)..insns.partition_point(|i| i.0 < end)];
-        match q.jit.few_trips(body.iter().copied(), h..=end - 1) {
+        match q.jit.few_trips(body) {
             _ if q.jit.idle(body) => 1.0,
             Some((_, n)) if n != 0 => f32::from(n),
             Some(_) => MANY / 4.0,
@@ -305,8 +307,11 @@ impl<L: Lang> Tr<'_, '_, L> {
         let mut changed: Vec<(usize, Vec<Iv>)> = Vec::new();
         // The parameters that are words, and what comes in for them.
         let mut words: Vec<(V, V)> = Vec::new();
-        for c in &*carried {
+        // The tags they are taken to have, by what is carried.
+        let mut kinds: Vec<Option<(V, u64)>> = vec![None; carried.len()];
+        for (k, c) in carried.iter().enumerate() {
             let given = self.carried_value(s, c.place)?;
+            let tags = self.fb.current_block().and_then(|b| self.tags_at(given, b)).filter(|_| c.tags != u64::MAX);
             let given = self.formed(given, c.form, bail)?;
             args.push(given);
             let v = match c.form {
@@ -315,6 +320,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 Form::Word => {
                     let w = self.fb.append_block_param(head, Type::I64);
                     words.push((w, given));
+                    kinds[k] = tags.map(|tags| (w, tags | c.tags));
                     Iv::Word(w, Self::words()?)
                 }
             };
@@ -350,12 +356,13 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.stretch.floor = if giving { kept } else { at.owed.len() };
         self.fb.jump(head, &args);
         self.fb.switch_to_block(head);
+        kinds.iter().flatten().for_each(|&(w, tags)| self.learn_tags(w, tags));
         // How many they are for one caller says nothing about another.
         if L::BRANCH_FEEDBACK {
-            let insns = || body.q.insns().skip_while(|i| i.0 < h);
-            if body.q.jit.few_trips(insns(), h..=end - 1).is_some_and(|x| x.0) {
+            let insns: Vec<_> = body.q.insns().skip_while(|i| i.0 < h).take_while(|i| i.0 < end).collect();
+            if body.q.jit.few_trips(&insns).is_some_and(|x| x.0) {
                 self.fb.mark_few_trips(0);
-            } else if body.q.jit.many_trips(insns(), h..=end - 1) {
+            } else if body.q.jit.many_trips(&insns) {
                 self.fb.mark_many_trips();
             }
         }
@@ -374,13 +381,28 @@ impl<L: Lang> Tr<'_, '_, L> {
             self.fb.set_unique(run, (before - *budget).max(1) as i64);
         }
         let mut backs = std::mem::take(&mut ends.backs);
-        for (_, b) in &mut backs {
+        for (at_end, b) in &mut backs {
+            self.fb.switch_to_block(*at_end);
             b.renew();
             if b.handlers != at.handlers || b.popped != at.popped || (!body.resumes() && (b.fresh || !b.writes.is_empty())) {
                 return None;
             }
         }
         if self.differs(body, s, &at, h, &backs, &inside, carried, make)? {
+            return Some(None);
+        }
+        let mut other = false;
+        for (c, kind) in carried.iter_mut().zip(&kinds) {
+            let Some((_, tags)) = *kind else { continue };
+            for (b, e) in &backs {
+                let given = self.carried_value(e, c.place).and_then(|v| self.tags_at(v, *b)).unwrap_or(u64::MAX);
+                if given & !tags != 0 {
+                    c.tags |= given;
+                    other = true;
+                }
+            }
+        }
+        if other {
             return Some(None);
         }
         for (b, mut e) in backs {
@@ -618,7 +640,7 @@ fn carry(carried: &mut Vec<Carried>, place: Place, before: Iv, stays: bool, give
         Form::Word
     };
     match known {
-        None => carried.push(Carried { place, form, mixed: false }),
+        None => carried.push(Carried { place, form, mixed: false, tags: 0 }),
         Some(c) if c.form == form => return Some(false),
         Some(c) => (c.mixed, c.form) = (c.form != Form::Word, form),
     }

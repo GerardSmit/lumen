@@ -125,7 +125,9 @@ impl Props {
                 _ => self.mirror_invalidate(),
             }
         }
+        let was = self.bit_at(slot as usize);
         *self.entries.word_mut(slot as usize).expect("looked at above") = PackedValue::pack(v);
+        self.tell(slot as usize, was);
         Ok(())
     }
 

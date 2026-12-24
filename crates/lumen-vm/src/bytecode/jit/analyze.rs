@@ -311,7 +311,32 @@ pub(crate) fn cmp_unboxed(spec: &JitSpec, insn: &Insn, kinds: &[Kind]) -> bool {
     (x == y || spec.num_ints) && matches!(x, Kind::Num | Kind::Int) && matches!(y, Kind::Num | Kind::Int)
 }
 
-/// The span of all backedges to one OSR entry. Computed while the
+/// The last instruction of the loop from `pc` on whose last jump back is at `back`: that of the last of
+/// `loops` that starts in it, given by the same. Code can end with such a loop, which is then left by a jump
+/// back.
+pub(super) fn end_of((pc, mut back): (usize, usize), loops: &[(usize, usize)]) -> usize {
+    while let Some(on) = loops.iter().filter(|l| pc < l.0 && l.0 <= back && l.1 > back).map(|l| l.1).max() {
+        back = on;
+    }
+    back
+}
+
+/// Where the way to `to` leads over jumps, the first one back being the last.
+pub(super) fn leads(insn: impl Fn(usize) -> Option<Insn>, mut to: usize) -> usize {
+    const MOST: usize = 8;
+    for _ in 0..MOST {
+        let jump = insn(to).filter(|i| matches!(i.op(), Some(Op::Jump | Op::JumpX | Op::JumpBack)));
+        let Some(t) = jump.and_then(|i| i.target(to)) else { break };
+        let back = t <= to;
+        to = t;
+        if back {
+            break;
+        }
+    }
+    to
+}
+
+/// The span of a loop with one OSR entry ([`end_of`]). Computed while the
 /// decoded control-flow edges are available and reused by translation.
 pub(crate) struct LoopHeader {
     pub pc: usize,
@@ -1444,7 +1469,9 @@ pub(crate) fn analyze<L: Lang>(p: &Frozen<L>, spec: &JitSpec, assume: Assume<'_>
     // that exit means the loop remains eligible.
     headers.sort_unstable_by_key(|h| (h.pc, std::cmp::Reverse(h.back)));
     headers.dedup_by_key(|h| h.pc);
+    let loops: Vec<_> = headers.iter().map(|h| (h.pc, h.back)).collect();
     for h in &mut headers {
+        h.back = end_of((h.pc, h.back), &loops);
         let k = at[h.pc] as usize;
         for j in k..=at[h.back] as usize {
             let (succ, exits) = &flows[j];

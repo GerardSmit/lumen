@@ -19,6 +19,7 @@ const _: () = assert!(
 );
 
 /// `Value` tags (see `Value`'s layout note).
+pub(crate) const TAG_UNDEFINED: u8 = 0;
 pub(crate) const TAG_NUM: u8 = 4;
 pub(crate) const TAG_STR: u8 = 10;
 pub(crate) const TAG_OBJ: u8 = 11;

@@ -321,13 +321,12 @@ pub(super) trait Samples {
         (sample >> 23 & 1 == 0 && run != 0 && run != RUN).then_some(run as u8)
     }
 
-    /// Whether the loop `body`, with the instructions `insns` from its first one on, is left after a few
-    /// iterations per entry: one of its exits is taken at least once for every eight times it stays. And how
+    /// Whether the loop of the instructions `body` is left after a few iterations per entry: one of its exits is taken at least once for every eight times it stays. And how
     /// many iterations the last entries had, if all had as many, else 0; `None` when neither is so.
-    fn few_trips(&self, insns: impl Iterator<Item = (usize, Insn)>, body: std::ops::RangeInclusive<usize>) -> Option<(bool, u8)> {
-        insns.take_while(|(pc, _)| pc <= body.end()).find_map(|(pc, i)| {
+    fn few_trips(&self, body: &[(usize, Insn)]) -> Option<(bool, u8)> {
+        body.iter().find_map(|&(pc, i)| {
             let (fell, jumped) = self.branch_counts(pc, i);
-            let (stay, leave) = if leaves(pc, i, body.clone())? { (fell, jumped) } else { (jumped, fell) };
+            let (stay, leave) = if leaves(pc, i, body)? { (fell, jumped) } else { (jumped, fell) };
             let steady = self.steady_run(pc, i);
             let few = leave > 0 && stay < 8 * leave;
             (few || steady.is_some()).then(|| (few, steady.unwrap_or(0)))
@@ -336,11 +335,11 @@ pub(super) trait Samples {
 
     /// Whether such a loop runs many iterations per entry: the first of its exits that was taken more than
     /// once, or that it went past often, is taken seldom.
-    fn many_trips(&self, insns: impl Iterator<Item = (usize, Insn)>, body: std::ops::RangeInclusive<usize>) -> bool {
+    fn many_trips(&self, body: &[(usize, Insn)]) -> bool {
         const MANY: u32 = 12;
-        let first = insns.take_while(|(pc, _)| pc <= body.end()).find_map(|(pc, i)| {
+        let first = body.iter().find_map(|&(pc, i)| {
             let (fell, jumped) = self.branch_counts(pc, i);
-            let (stay, leave) = if leaves(pc, i, body.clone())? { (fell, jumped) } else { (jumped, fell) };
+            let (stay, leave) = if leaves(pc, i, body)? { (fell, jumped) } else { (jumped, fell) };
             (leave > 1 || stay >= 2 * MANY).then_some(stay >= MANY * leave)
         });
         first == Some(true)
@@ -436,10 +435,19 @@ impl<L: Lang> crate::bytecode::Proto<L> {
     fn leaving(&self) -> Box<[Leaving]> {
         let insns = self.insns().collect::<Vec<_>>();
         let mut all = Vec::new();
-        for &(back, i) in &insns {
-            let Some(head) = i.target(back).filter(|_| i.op() == Some(Op::JumpBack)) else { continue };
-            for &(at, i) in insns.iter().filter(|x| (head..=back).contains(&x.0)) {
-                if let Some(jumping) = leaves(at, i, head..=back) {
+        let mut loops: Vec<(usize, usize)> = Vec::new();
+        for &(back, i) in insns.iter().filter(|x| x.1.op() == Some(Op::JumpBack)) {
+            let Some(head) = i.target(back) else { continue };
+            match loops.iter_mut().find(|l| l.0 == head) {
+                Some(l) => l.1 = back,
+                None => loops.push((head, back)),
+            }
+        }
+        for &l in &loops {
+            let (head, back) = (l.0, analyze::end_of(l, &loops));
+            let body = &insns[insns.partition_point(|x| x.0 < head)..insns.partition_point(|x| x.0 <= back)];
+            for &(at, i) in body {
+                if let Some(jumping) = leaves(at, i, body) {
                     all.push(Leaving { head: head as u32, back: back as u32, last: at as u32 + u32::from(i.len) - 1, jumping });
                 }
             }
@@ -458,11 +466,14 @@ pub(super) struct Leaving {
     jumping: bool,
 }
 
-/// Whether jumping is what leaves the loop at `body`, where one way of the conditional jump `insn`
-/// at `pc` does.
-pub(super) fn leaves(pc: usize, insn: Insn, body: std::ops::RangeInclusive<usize>) -> Option<bool> {
+/// Whether jumping is what leaves the loop of the instructions `body`, where one way of the conditional
+/// jump `insn` at `pc` does.
+fn leaves(pc: usize, insn: Insn, body: &[(usize, Insn)]) -> Option<bool> {
     let target = insn.target(pc).filter(|_| counted(insn))?;
-    let (falling, jumping) = (!body.contains(&(pc + insn.len as usize)), !body.contains(&target));
+    let at = |pc: usize| body.binary_search_by_key(&pc, |x| x.0).ok().map(|k| body[k].1);
+    let all = body.first()?.0..=body.last()?.0;
+    let out = |to: usize| !all.contains(&analyze::leads(at, to));
+    let (falling, jumping) = (out(pc + insn.len as usize), out(target));
     (falling != jumping).then_some(jumping)
 }
 

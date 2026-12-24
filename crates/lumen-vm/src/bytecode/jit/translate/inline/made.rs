@@ -254,7 +254,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let bail = body.bail.get();
         let obj = self.value_addr(obj, es.tags, bail)?;
         let to = (plain.at)(&mut self.fb, obj, index, bail);
-        self.replace(s, (to, plain.class), v, words, after, bail)?;
+        self.replace(s, (to, plain.class, None), v, words, after, bail)?;
         if !after.borrows {
             s.forget_lent();
         }
@@ -336,7 +336,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let past = self.i64c((cell.offset)().into());
         let to = self.fb.binary(BinaryOp::Iadd, ptr, past);
         let to = self.i64_to_ptr(to);
-        self.replace(s, (to, cell.class), v, words, after, bail)?;
+        self.replace(s, (to, cell.class, None), v, words, after, bail)?;
         if !after.borrows {
             s.forget_lent();
         }
@@ -368,7 +368,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             GlobalPlace::Word(to) => {
                 let slot = L::JIT_SLOT_FIELD?;
                 let SlotLayout::Word(words) = slot.layout else { return None };
-                self.replace(s, (to, slot.class), v, words, after, bail)?;
+                self.replace(s, (to, slot.class, None), v, words, after, bail)?;
                 // It may be a field that was read of its object.
                 s.reads.clear();
             }
@@ -432,9 +432,13 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             let bail = body.bail.get();
             let name = k.map_or(std::ptr::null(), |k| std::ptr::from_ref(&q.consts[k]).cast());
             let addr = self.value_addr(obj, fs.tags, bail)?;
+            let values = self.field_values(cells);
+            let v = s.now(v)?;
+            self.guard_write(v, &values.writes, bail)?;
+            let was = values.reads.filter(|_| self.guard_given(bail));
             let to = (slot.set?)(&mut self.fb, cells, name, addr, bail)?;
             let class = self.class_of(slot.class, key);
-            self.replace(s, (to, class), v, words, after, bail)?;
+            self.replace(s, (to, class, was), v, words, after, bail)?;
             true
         };
         let lent = |v: Iv| matches!(v, Iv::Word(..) | Iv::Mem(..));
@@ -467,7 +471,13 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let was = self.fb.append_block_param(done, Type::I64);
         let mut replaces = false;
         let miss = self.fb.create_block();
-        match slot.set.and_then(|at| at(&mut self.fb, cells, name, addr, miss)) {
+        let (values, stored) = (self.field_values(cells), Iv::Word(new.word, words));
+        let own = slot.set.and_then(|at| {
+            let to = at(&mut self.fb, cells, name, addr, miss)?;
+            self.guard_write(stored, &values.writes, miss)?;
+            Some(to)
+        });
+        match own {
             Some(to) => {
                 let old = self.fb.load_with(MemKind::I64, to, 0, class);
                 self.fb.store_with(MemKind::I64, to, new.word, 0, class);
@@ -480,6 +490,9 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         self.fb.switch_to_block(miss);
         let miss = self.fb.create_block();
         let host = self.host.map(|host| std::ptr::from_ref(host).cast());
+        if self.adds_field(cells) {
+            self.guard_write(stored, &values.adds, miss)?;
+        }
         if host.is_some_and(|host| self.fb.name_field(field.key.name, |fb| (set.create)(fb, host, cells, addr, new.word, miss))) {
             self.count_stored(&new);
             self.fb.jump(done, &[none]);
@@ -607,10 +620,14 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         Some(())
     }
 
-    /// Store `v` over the word at `to`, whose reference is released. Where a value read later is kept by
+    /// Store `v` over the word at `to`, whose reference is released. `was`: the tags that the value there may have. Where a value read later is kept by
     /// that place alone, it must not be the last one.
-    fn replace(&mut self, s: &mut State, (to, class): (V, AliasClass), v: Iv, words: PackFns, after: After, bail: Block) -> Option<()> {
+    #[allow(clippy::too_many_arguments)]
+    fn replace(&mut self, s: &mut State, (to, class, was): (V, AliasClass, Option<u64>), v: Iv, words: PackFns, after: After, bail: Block) -> Option<()> {
         let old = self.fb.load_with(MemKind::I64, to, 0, MemFlags::new(class));
+        if let Some(tags) = was {
+            self.learn_tags(old, tags);
+        }
         let borrows = after.borrows;
         if borrows && self.goes_late(s) {
             let w = self.owned(s, v, words, after, bail)?;
@@ -1101,6 +1118,9 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         }
         let &tag = words.layout.by_tag.get(of.tag() as usize)?;
         let place = |tr: &mut Self, view, miss| {
+            for (k, &w) in given.iter().enumerate() {
+                tr.guard_write(Iv::Word(w, words), &of.takes(view, k), miss)?;
+            }
             let mut held = Vec::new();
             for (_, &w) in given.iter().enumerate().filter(|&(k, _)| moved >> k & 1 == 0 && counted[k]) {
                 held.push(tr.handle_in(words, w, miss)?);

@@ -191,7 +191,9 @@ impl Props {
             return false;
         }
         self.leave_mirror(slot);
+        let was = self.bit_at(slot);
         *self.entries.word_mut(slot).expect("below the length") = PackedValue::pack(value.clone());
+        self.tell(slot, was);
         true
     }
 
@@ -355,15 +357,18 @@ impl Props {
 pub(crate) struct PropMut<'a> {
     props: &'a mut Props,
     slot: usize,
+    /// [`Props::bit_at`] the slot before.
+    was: u16,
     prop: ManuallyDrop<Property>,
 }
 
 impl<'a> PropMut<'a> {
     #[inline]
     fn new(props: &'a mut Props, slot: usize) -> Option<PropMut<'a>> {
+        let was = props.bit_at(slot);
         // SAFETY: the drop settles it, and the map is borrowed until then.
         let prop = ManuallyDrop::new(unsafe { props.entries.lift(slot)? });
-        Some(PropMut { props, slot, prop })
+        Some(PropMut { props, slot, was, prop })
     }
 }
 
@@ -379,6 +384,7 @@ impl Drop for PropMut<'_> {
         if noted != self.props.entries.is_noted() {
             self.props.note_storage();
         }
+        self.props.tell(self.slot, self.was);
     }
 }
 

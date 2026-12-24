@@ -514,6 +514,16 @@ unsafe extern "C" fn unfit<L: Lang>(frame: *mut crate::bytecode::jit::Frame<L>, 
     0
 }
 
+/// See [`Other::learned`].
+#[derive(Clone, Copy, PartialEq)]
+enum Learned {
+    Nothing,
+    /// Containers that only the first ones of a kind were taken to be like
+    /// ([`IcSlot::is_early`](crate::exec::IcSlot::is_early)).
+    Early,
+    More,
+}
+
 /// An access that native code makes in place for the containers it had seen.
 pub(super) struct Other {
     /// Calls of the leaf left until another container is looked for, of `most`; none when 0.
@@ -527,8 +537,10 @@ pub(super) struct Other {
     elem: Option<(bool, ElemPath)>,
     /// The cells of a field's cache.
     cells: *const u8,
-    /// Whether they have something by now that the code is not made for.
-    learned: Option<Box<dyn Fn() -> bool>>,
+    /// What they have by now that the code is not made for.
+    learned: Option<Box<dyn Fn() -> Learned>>,
+    /// The instruction.
+    spot: Spot,
     code: Rc<Misses>,
 }
 
@@ -596,15 +608,18 @@ unsafe fn another<L: Lang>(frame: *mut crate::bytecode::jit::Frame<L>, site: &Ot
         if path.covers(seen_elem_path::<L>(&q.jit, site.last, set, false)) {
             return;
         }
-    } else if site.learned.as_ref().is_some_and(|learned| !learned()) {
-        return;
     }
-    if site.code.told.get() {
+    let learned = site.learned.as_ref().map_or(Learned::More, |learned| learned());
+    if learned == Learned::Nothing || site.code.told.get() {
         return;
     }
     let p = &*(site.code.of.get() as *const Proto<L>);
     if lose(p, u64::from(site.most) * LEAF, p.jit.widened.get()) && settled(p) && wider(p) {
         site.code.told.set(true);
+        if learned == Learned::Early {
+            // There are more of them.
+            site.spot.home.wear(site.spot.pc, 1);
+        }
         if site.code.on_words.get() {
             if crate::bytecode::jit::log_enabled() {
                 let at = (q.label(), site.last, site.elem.is_some());
@@ -642,17 +657,25 @@ impl<L: Lang> Tr<'_, '_, L> {
             let live = crate::exec::IcCopies::<L::Ic, { crate::bytecode::IC_WAYS }>::original(cells, 0);
             (live, Sites::<L>::states(&*cells).collect::<Vec<_>>())
         };
-        let expected = move |now: &L::Ic| known.iter().any(|then| then.covers(now) || now.is_early(then));
         // SAFETY: the code keeps the prototype, whose cells do not move.
-        let learned = move || unsafe { Sites::<L>::states(&*live) }.any(|now| !expected(&now));
+        let learned = move || unsafe { Sites::<L>::states(&*live) }.fold(Learned::Nothing, |all, now| {
+            if known.iter().any(|then| then.covers(&now)) {
+                all
+            } else if all != Learned::More && known.iter().any(|then| now.is_early(then)) {
+                Learned::Early
+            } else {
+                Learned::More
+            }
+        });
         self.other_site(q, at, None, (live.cast(), Some(Box::new(learned))), full)
     }
 
     fn other_site(
-        &mut self, q: *const u8, last: usize, elem: Option<(bool, ElemPath)>, (cells, learned): (*const u8, Option<Box<dyn Fn() -> bool>>), full: bool,
+        &mut self, q: *const u8, last: usize, elem: Option<(bool, ElemPath)>, (cells, learned): (*const u8, Option<Box<dyn Fn() -> Learned>>), full: bool,
     ) -> V {
         let most = if full { 0 } else { (self.p.code.len() * LEAVES) as u32 };
-        let site = Rc::new(Other { left: Cell::new(most), most, q, last, elem, cells, learned, code: self.stretch.misses.clone() });
+        let (spot, code) = (self.stretch.now.spot.clone(), self.stretch.misses.clone());
+        let site = Rc::new(Other { left: Cell::new(most), most, q, last, elem, cells, learned, spot, code });
         let to = self.ptrc(Rc::as_ptr(&site) as i64);
         self.pins.push(site);
         to

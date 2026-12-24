@@ -100,7 +100,7 @@ impl CtorPlan {
             set_keys,
             guards,
         } = parts;
-        let mut template = Props::new();
+        let mut template = Props::new().as_template();
         for s in &slots {
             template.insert(s.key.clone(), Property::plain(Value::Undefined));
         }

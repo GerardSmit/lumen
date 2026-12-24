@@ -891,6 +891,9 @@ pub struct IcFieldSpec<I: 'static> {
     pub words: PackFns,
     /// The tags of receivers `get` and `set` find fields of; they send every other one to `miss`.
     pub tags: u64,
+    /// `values(view, cells)`: the values of the field that the `cells` find, where the language keeps account of
+    /// them: code may write one of another tag only by a call then. `view` is the [`Lang::JitView`].
+    pub values: Option<fn(*const u8, *const std::cell::Cell<I>) -> FieldValues>,
     /// As `get`, for a field that a function computes: the word of that function, which the read calls
     /// with the receiver. `None`, emitting nothing, when the cells tell of none.
     pub getter: Option<for<'f> fn(
@@ -913,6 +916,49 @@ pub struct IcFieldSpec<I: 'static> {
     pub num: Option<FieldNum>,
     /// `SetField` stores, see [`FieldSet`].
     pub set: Option<FieldSet<I>>,
+}
+
+/// The values that code may write in a place of which the language keeps account.
+#[derive(Clone, Debug)]
+pub struct MayWrite {
+    /// The bits of their tags.
+    pub tags: u64,
+    /// The addresses of the `u16` with the bits of each that `tags` has in common, which get more in time.
+    /// Without any, `tags` will do.
+    pub now: Vec<usize>,
+}
+
+impl MayWrite {
+    pub const ANY: MayWrite = MayWrite { tags: u64::MAX, now: Vec::new() };
+    pub const NONE: MayWrite = MayWrite { tags: 0, now: Vec::new() };
+
+    pub fn is_any(&self) -> bool {
+        self.tags == u64::MAX
+    }
+
+    /// Those that may be written in `other` as well.
+    pub fn and(mut self, other: MayWrite) -> MayWrite {
+        self.tags &= other.tags;
+        self.now.extend(other.now);
+        self
+    }
+}
+
+/// The values of a field (see [`IcFieldSpec::values`]).
+#[derive(Clone, Debug)]
+pub struct FieldValues {
+    /// The bits of the tags of those there are, for as long as all holds that the unit takes for given.
+    pub reads: Option<u64>,
+    /// Those that code may write over another one, or give an object that gets the field.
+    pub writes: MayWrite,
+    pub adds: MayWrite,
+}
+
+impl FieldValues {
+    /// Nobody keeps account of them.
+    const FREE: FieldValues = FieldValues { reads: None, writes: MayWrite::ANY, adds: MayWrite::ANY };
+    /// Nothing is known.
+    const UNKNOWN: FieldValues = FieldValues { reads: None, writes: MayWrite::NONE, adds: MayWrite::NONE };
 }
 
 impl<I: 'static> IcFieldSpec<I> {
@@ -2016,6 +2062,11 @@ pub trait RecordKind: std::any::Any {
     ) -> Option<lumen_codegen::Value> {
         let _ = (fb, view, pins, words, miss);
         None
+    }
+    /// The values that [`RecordKind::place`] may write in field `k`.
+    fn takes(&self, view: *const u8, k: usize) -> MayWrite {
+        let _ = (view, k);
+        MayWrite::ANY
     }
     /// Whether work waits that only the ordinary instruction gets to.
     ///

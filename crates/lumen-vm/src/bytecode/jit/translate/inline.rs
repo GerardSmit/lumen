@@ -985,7 +985,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     fn region(&mut self, body: &Body<'_, L>, (first, end): (usize, usize), head: Option<usize>, entry: State, budget: &mut usize) -> Ends {
         let q = body.q;
         let mut deciding = std::mem::take(&mut self.stretch.deciding);
-        let leaves_it = |at: usize, len: usize, target: usize| (first..end).contains(&target) != (first..end).contains(&(at + len));
+        let stays = |to: usize| (first..end).contains(&analyze::leads(|at| q.insn(at), to));
+        let leaves_it = |at: usize, len: usize, target: usize| stays(target) != stays(at + len);
         let (own, itself) = (body.own.is_some(), body.itself());
         let loops = if own || !self.stretch.on { Vec::new() } else { loops_of(q).unwrap_or_default() };
         let holes = self.stretch.holes.iter().filter(|_| own).map(|&k| self.an.insns[k].0).collect();
@@ -1355,7 +1356,11 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             self.fb.switch_to_block(b);
             return Some(s);
         }
-        edges.iter_mut().for_each(|(_, s)| s.renew());
+        for (b, s) in &mut edges {
+            // What is known at its end is asked for below.
+            self.fb.switch_to_block(*b);
+            s.renew();
+        }
         self.forget_dead(body, &mut edges, at);
         for r in 0..edges[0].1.env.len() {
             let entry = |s: &State| matches!(s.env[r], Slot::Entry);
@@ -1456,6 +1461,14 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             owed.push((self.fb.append_block_param(merged, Type::I64), words));
             unlike.push((k, words));
         }
+        let kinds: Vec<(V, u64)> = params
+            .iter()
+            .filter_map(|(joined, given)| {
+                let Iv::Word(w, _) = *joined else { return None };
+                let tags = given.iter().zip(&edges).map(|(&v, (b, _))| self.tags_at(v, *b));
+                Some((w, tags.reduce(|x, y| Some(x? | y?))??))
+            })
+            .collect();
         for (way, (b, s)) in edges.iter().enumerate() {
             self.fb.switch_to_block(*b);
             let before = self.bail(body, s);
@@ -1487,6 +1500,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             self.undo(bail, &new[way], before);
         }
         self.fb.switch_to_block(merged);
+        kinds.into_iter().for_each(|(w, tags)| self.learn_tags(w, tags));
         let cells = env.split_off(n);
         let last = edges.iter().map(|(_, s)| s.last).max()?;
         Some(State { env, reads, writes, handlers, popped, cells, point, fresh: apart, made, last, owed })
@@ -2014,7 +2028,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     } else {
                         self.unwritten(s, obj, key, bail)?;
                         let addr = self.value_addr(obj, fs.tags, bail)?;
-                        let v = Iv::Word(self.fb.name_field(key.name, |fb| (fs.get)(fb, cells, addr, bail))?, fs.words);
+                        let read = |tr: &mut Self| tr.fb.name_field(key.name, |fb| (fs.get)(fb, cells, addr, bail));
+                        let v = Iv::Word(self.field_word(cells, false, bail, read)?.0, fs.words);
                         s.reads.push(Field { obj, key, value: v });
                         v
                     };
@@ -3299,13 +3314,18 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         bail: Block,
     ) -> Option<V> {
         let fs = L::JIT_FIELD?;
+        let read = |tr: &mut Self, miss: Block| {
+            tr.field_word(cells, number.is_some(), miss, |tr| tr.fb.name_field(name, |fb| fs.read(fb, cells, number, addr, miss)))
+        };
         if L::JIT_LEAF_FIELD.is_none() || self.trusts() && (fs.kinds)(cells) <= 1 {
-            return self.fb.name_field(name, |fb| fs.read(fb, cells, number, addr, bail));
+            return read(self, bail).map(|got| got.0);
         }
         let got = self.fb.create_block();
         let w = self.fb.append_block_param(got, Type::I64);
         let miss = self.fb.create_block();
-        if let Some(cached) = self.fb.name_field(name, |fb| fs.read(fb, cells, number, addr, miss)) {
+        let mut tags = None;
+        if let Some((cached, of)) = read(self, miss) {
+            tags = of.filter(|_| self.trusts());
             self.fb.jump(got, &[cached]);
         } else if !self.fb.is_filled() {
             self.fb.jump(miss, &[]);
@@ -3322,8 +3342,14 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let hole = self.i64c(fs.words.layout.hole as i64);
         let found = self.fb.icmp(IntCC::Ne, r, hole);
         self.guard_or(found, bail);
+        if let Some(tags) = tags {
+            self.guard_tags(Iv::Word(r, fs.words), tags, bail)?;
+        }
         self.fb.jump(got, &[r]);
         self.fb.switch_to_block(got);
+        if let Some(tags) = tags {
+            self.learn_tags(w, tags);
+        }
         Some(w)
     }
 
@@ -3604,7 +3630,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     }
 
     /// The tag of an object that was not made.
-    fn unmade_tag(&self, v: Iv) -> Option<u8> {
+    pub(super) fn unmade_tag(&self, v: Iv) -> Option<u8> {
         match v {
             Iv::Rec(r) => Some(self.stretch.records[r].of.tag()),
             Iv::Cell(_) => self.spec.cell.map(|c| c.tag),
@@ -3626,11 +3652,11 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             }
             Iv::Word(w, words) => {
                 let lay = words.layout;
+                if let Some(is) = self.among(&lay, w, 1 << tag) {
+                    return Some(is);
+                }
                 if tag == lay.num_tag {
                     return Some(self.word_is_num(lay, w));
-                }
-                if let Some(own) = self.word_tag(&lay, w) {
-                    return Some(self.i32c((tag == own).into()));
                 }
                 let bw = *lay.by_tag.get(tag as usize)?;
                 if lay.by_tag.iter().filter(|&&x| x == bw).count() != 1 || bw == lay.hole {
@@ -4290,7 +4316,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     }
 
     /// Whether the tag of `v` is in `tags`, as an `I32` truth value.
-    fn in_tags(&mut self, v: Iv, tags: u64) -> Option<V> {
+    pub(super) fn in_tags(&mut self, v: Iv, tags: u64) -> Option<V> {
         let known = |t: u8| (tags >> t & 1) as i64;
         Some(match v {
             Iv::Num(_) => self.i32c(known(self.spec.num_tag)),
@@ -4310,6 +4336,9 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             }
             Iv::Word(w, words) => {
                 let lay = words.layout;
+                if let Some(is) = self.among(&lay, w, tags) {
+                    return Some(is);
+                }
                 let told = |w: u64| w != lay.hole && lay.by_tag.iter().filter(|&&o| o == w).count() == 1;
                 let of: Vec<u64> = (0..64).filter(|t| tags >> t & 1 != 0).map(|t| lay.by_tag.get(t).copied().filter(|&w| told(w))).collect::<Option<_>>()?;
                 let head = !lay.payload_mask;
@@ -4542,8 +4571,13 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 let tag = if handles.is_power_of_two() {
                     let t = handles.trailing_zeros();
                     if self.word_tag(&lay, w) != Some(t as u8) {
-                        let c = self.i64c(*lay.by_tag.get(t as usize)? as i64);
-                        let ok = self.fb.icmp(IntCC::Eq, hi, c);
+                        let ok = match self.among(&lay, w, handles) {
+                            Some(ok) => ok,
+                            None => {
+                                let c = self.i64c(*lay.by_tag.get(t as usize)? as i64);
+                                self.fb.icmp(IntCC::Eq, hi, c)
+                            }
+                        };
                         self.tells(ok, w, t as u8, false);
                         self.guard_or(ok, bail);
                     }
@@ -4628,8 +4662,15 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let fs = L::JIT_FIELD?;
         let word = self.plain_word(fs.words.layout, v)?;
         let addr = self.value_addr(obj, fs.tags, bail)?;
-        let set = fs.set?;
-        let at = self.fb.name_field(key.name, |fb| (set.plain_ref)(fb, cells, addr, bail))?;
+        let (set, values) = (fs.set?, self.field_values(cells));
+        self.guard_write(v, &values.writes, bail)?;
+        // Any value that needs a release would have been told of.
+        let plain = values.reads.is_some_and(|tags| tags & !(self.spec.trivial | 1 << self.spec.num_tag) == 0);
+        let find = L::JIT_SLOT_FIELD.and_then(|f| f.set).filter(|_| plain && self.guard_given(bail));
+        let at = self.fb.name_field(key.name, |fb| match find {
+            Some(find) => find(fb, cells, std::ptr::null(), addr, bail),
+            None => (set.plain_ref)(fb, cells, addr, bail),
+        })?;
         s.reads.retain(|r| !r.key.may_alias(key));
         s.reads.push(Field { obj, key, value: v });
         s.writes.push(Write::Field { obj, key, at, word });

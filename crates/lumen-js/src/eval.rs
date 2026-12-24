@@ -5824,7 +5824,7 @@ impl Interp {
         keys: &[std::rc::Rc<str>],
     ) -> &'a crate::value::Props {
         tmpl.get_or_init(|| {
-            let mut p = crate::value::Props::on(&self.object_proto);
+            let mut p = crate::value::Props::on(&self.object_proto).as_template();
             for k in keys {
                 p.insert(k.clone(), crate::value::Property::plain(Value::Undefined));
             }

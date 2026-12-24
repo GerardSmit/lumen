@@ -47,6 +47,7 @@ impl Props {
             shape
         };
         self.set_shape(shape);
+        self.tell_all();
     }
 
     /// Have the shape tell that the object of this map has the prototype `proto`. That of an odd one need
@@ -67,6 +68,7 @@ impl Props {
         let root = root_shape(state, proto);
         let shape = self.shape_rc.take().expect("it has keys");
         self.set_shape(shape_on(shape, root));
+        self.tell_all();
     }
 
     /// An empty map for objects with the prototype `proto`.
@@ -101,6 +103,13 @@ impl Props {
         self.shape_rc = Some(shape);
     }
 
+    /// Install the shape `next` that comes after this map's by a key whose property it has now.
+    #[inline]
+    fn step_to(&mut self, next: Rc<Shape>) {
+        self.set_shape(next);
+        self.tell_last();
+    }
+
     /// Detach to an owned shape holding the current key list (a structural change that is not
     /// a tree transition follows).
     fn detach_shape(&mut self) -> &mut Shape {
@@ -128,7 +137,7 @@ impl Props {
         if shared && self.named_len() < OWNED_THRESHOLD {
             if let Some(child) = shape_transition(self.shape_rc.as_ref(), self.root(), key) {
                 let key = child.last_key().expect("transition adds a key").clone();
-                self.set_shape(child);
+                self.step_to(child);
                 return key;
             }
         }
@@ -181,7 +190,7 @@ impl Props {
         debug_assert_eq!(child.last_key().map(|k| &**k), Some(key));
         debug_assert_eq!(child.len(), self.named_len() + 1);
         let slot = self.open_named_slot(prop);
-        self.set_shape(child);
+        self.step_to(child);
         self.note_inserted(slot, key);
         true
     }
@@ -200,7 +209,7 @@ impl Props {
         self.note_structural();
         self.note_entry(&prop);
         self.open_named_slot(prop);
-        self.set_shape(child);
+        self.step_to(child);
         Ok(())
     }
 
@@ -243,8 +252,10 @@ impl Props {
             }
         }
         if let Some(i) = self.slot_of_for_insert(key) {
+            let was = self.bit_at(i);
             drop(self.entries.replace(i, prop));
             self.note_storage();
+            self.tell(i, was);
             if self.elems.mirror_flags() & MIRROR_OK != 0
                 && key.as_bytes().first().is_some_and(|b| b.is_ascii_digit())
             {
@@ -362,6 +373,7 @@ impl Props {
         }
         self.shape.set(shape_rc.as_ref().map_or(root, |s| s.id) | self.marks());
         self.shape_rc = shape_rc;
+        self.tell_all();
         true
     }
 
@@ -529,7 +541,10 @@ impl Props {
                     self.shape_rc = None;
                     self.shape.set(self.marks() | rest.id);
                 }
-                Some(rest) => self.set_shape(rest),
+                Some(rest) => {
+                    self.set_shape(rest);
+                    self.tell_all();
+                }
                 None => {
                     self.detach_shape().remove_key(i);
                     self.reid_owned_shape();

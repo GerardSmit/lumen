@@ -16,7 +16,7 @@ use crate::bytecode::shared::Literal;
 use crate::bytecode::{IcState, NameHolder, NameState, IC_ABSENT, IC_CREATE, IC_EMPTY, IC_GETTER};
 use crate::fasthash::FastMap;
 use crate::interpreter::Interp;
-use crate::value::{facts, Gc, Kinds, PackedValue, Specimen, Value};
+use crate::value::{facts, jit_shared_shape, Gc, Kinds, PackedValue, Seen, Specimen, Value, SHAPE_PLACE};
 
 /// `Lang::JitLook`.
 #[derive(Default)]
@@ -45,6 +45,8 @@ pub struct Look {
     pub(super) classes: Vec<(u64, Known)>,
     /// What `jit_shared_shape` gives, by id.
     pub(super) shapes: Vec<(u32, (usize, u32))>,
+    /// What there is to know of the values of properties, by the shape without its place and the slot.
+    pub(super) seen: Vec<((u32, u32), Seen)>,
     /// How to place the objects of a literal, by its template or pattern, and lists, by their length and whether they
     /// grew to that.
     pub(super) records: Vec<(usize, Option<Arc<Placed>>)>,
@@ -135,7 +137,9 @@ impl Look {
                     let props = i.plain_template(&t.props, &t.keys);
                     let all = props.named_len() == t.keys.len();
                     let like = if all { Specimen::of_record(&i.object_proto, props) } else { None };
-                    self.records.push((at, like.and_then(|like| Placed::new(like, in_object))));
+                    let given = self.given.as_ref();
+                    let flag = given.and_then(|given| given.flag());
+                    self.records.push((at, like.and_then(|like| Placed::told(like, in_object, flag))));
                 }
             }
             code::NEW_LITERAL if insn.b() == 1 => {
@@ -182,6 +186,9 @@ impl Look {
             NameHolder::Global { env, shape, slot } => {
                 let writes = insn.op() == Some(Op::SetGlobal);
                 let steady = facts::property(&i.global, chunk.name_text(name), slot as usize, writes, &given);
+                if writes {
+                    i.global.try_borrow().ok()?.props.open_slot(slot as usize);
+                }
                 (Named::Global { env, shape, slot, steady }, steady.and_then(word_of))
             }
             NameHolder::Binding { at, import } => {
@@ -258,6 +265,24 @@ impl Look {
                 if self.shapes.iter().all(|s| s.0 != id) {
                     self.shapes.extend(crate::value::jit_shared_shape(id).map(|shape| (id, shape)));
                 }
+            }
+        }
+    }
+
+    /// Look at the values of the properties that the `ways` of a site find or add.
+    pub(crate) fn look_values<'a>(&mut self, ways: impl Iterator<Item = &'a Cell<IcState>>) {
+        for way in ways.map(Cell::get) {
+            let (shape, slot) = match way.depth {
+                0 => (way.recv_shape, Some(way.slot)),
+                IC_CREATE => (way.holder_shape, jit_shared_shape(way.holder_shape).and_then(|(_, count)| count.checked_sub(1))),
+                _ => continue,
+            };
+            let Some(slot) = slot.filter(|_| telling(shape)) else { continue };
+            let at = (shape & !SHAPE_PLACE, slot);
+            if self.seen.iter().all(|seen| seen.0 != at) {
+                let flag = self.given.as_ref().and_then(|given| given.flag());
+                // Nobody asks what values the objects of a shape of their own have.
+                self.seen.push((at, Seen::at(at.0, slot, flag).unwrap_or(Seen::ANY)));
             }
         }
     }

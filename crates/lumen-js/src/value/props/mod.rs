@@ -14,9 +14,12 @@ mod mirror;
 mod mutation;
 #[cfg(feature = "embed")]
 mod record;
+mod seen;
 mod shapes;
 #[cfg(test)]
 mod tests;
+#[cfg(feature = "jit")]
+pub(crate) use seen::Seen;
 pub(crate) use access::Names;
 pub(in crate::value) use shapes::{Shape, ShapeTable, array_length_shape, exec_result_shape};
 pub(crate) use shapes::{bump_proto_epoch, fn_key, proto_epoch, shape_table_census};
@@ -112,13 +115,9 @@ pub struct Props {
     /// shape encodes the *named*-key sequence only — elements must not churn it: a stable shape is
     /// what lets `arr.push(..)`/`arr.length` sites cache at all.
     pub(in crate::value) elem_mode: std::cell::Cell<bool>,
-    /// Slack tracking for `new`: when this map belongs to a constructor, the largest small
-    /// named-property count its instances finished construction with (0 = unknown). Fresh
-    /// instances reserve that many entry slots, so the creation-IC appends of `this.x = ...`
-    /// never regrow. Lives in the map's padding byte; per closure, like the object identity it
-    /// used to be keyed by. Of any other object, and of a template of them, it is the number of the
-    /// site that makes them (see [`super::heap::Rooms`]).
-    pub(in crate::value) ctor_capacity: std::cell::Cell<u8>,
+    /// The number of the site that makes the object (see [`super::heap::Rooms`]), zero for none. Of a
+    /// template, and of a constructor, that of the objects made of it. Lives in the map's padding byte.
+    pub(in crate::value) site: std::cell::Cell<u8>,
     /// The shape's id, duplicated from `shape_rc` for the inline caches (a 32-bit compare), or while
     /// that is `None` the id of the shape without keys that goes with the object's prototype (see
     /// [`Props::settle`]), with [`SHAPE_ODD`] or one of [`SHAPE_PLACE`] where
@@ -136,6 +135,9 @@ const PROTO: u8 = 1;
 /// (`super::facts`), so that none is added in a way that tells nobody.
 #[cfg(feature = "jit")]
 const RELIED: u8 = 2;
+/// Bit of [`Props::proto_flag`]: the map is of no object. What it holds tells nothing of the values that
+/// objects like it have.
+const TEMPLATE: u8 = 4;
 
 /// A property map's values (see [`lumen_vm::table::EntryVec`]).
 pub(in crate::value) type EntryVec = lumen_vm::table::EntryVec<Property>;
@@ -270,7 +272,7 @@ impl Clone for Props {
     /// two objects never mutate one key list.
     fn clone(&self) -> Props {
         let shape_rc = self.clone_shape_rc();
-        Props {
+        let copy = Props {
             entries: self.entries.clone(),
             proto_flag: std::cell::Cell::new(0),
             shape: self.id_for(&shape_rc),
@@ -278,8 +280,12 @@ impl Clone for Props {
             elems: self.elems.clone(),
             has_far: std::cell::Cell::new(self.has_far.get()),
             elem_mode: std::cell::Cell::new(self.elem_mode.get()),
-            ctor_capacity: std::cell::Cell::new(0),
+            site: std::cell::Cell::new(0),
+        };
+        if self.is_template() {
+            copy.tell_all();
         }
+        copy
     }
 }
 
@@ -326,7 +332,7 @@ impl Props {
             proto_flag: std::cell::Cell::new(0),
             has_far: std::cell::Cell::new(false),
             elem_mode: std::cell::Cell::new(false),
-            ctor_capacity: std::cell::Cell::new(0),
+            site: std::cell::Cell::new(0),
         }
     }
 
@@ -345,7 +351,7 @@ impl Props {
         entries.extend_words(values.by_ref().map(PackedValue::pack));
         debug_assert!(values.next().is_none());
         let shape_rc = self.clone_shape_rc();
-        Props {
+        let made = Props {
             entries,
             proto_flag: std::cell::Cell::new(0),
             shape: self.id_for(&shape_rc),
@@ -353,8 +359,10 @@ impl Props {
             elems: self.elems.clone(),
             has_far: std::cell::Cell::new(self.has_far.get()),
             elem_mode: std::cell::Cell::new(self.elem_mode.get()),
-            ctor_capacity: self.ctor_capacity.clone(),
-        }
+            site: self.site.clone(),
+        };
+        made.tell_all();
+        made
     }
 
     /// Whether [`crate::value::Object::new_from_template`] may build an instance of this
@@ -377,7 +385,7 @@ impl Props {
             elems: DenseStorage::default(),
             has_far: std::cell::Cell::new(self.has_far.get()),
             elem_mode: std::cell::Cell::new(false),
-            ctor_capacity: self.ctor_capacity.clone(),
+            site: self.site.clone(),
         }
     }
 
@@ -416,7 +424,7 @@ impl Props {
             elems: DenseStorage::default(),
             has_far: std::cell::Cell::new(self.has_far.get()),
             elem_mode: std::cell::Cell::new(false),
-            ctor_capacity: self.ctor_capacity.clone(),
+            site: self.site.clone(),
         }
     }
 
@@ -431,6 +439,7 @@ impl Props {
         assert_eq!(self.entries.len(), 0, "template instance already filled");
         self.entries.extend_words(values.map(PackedValue::pack));
         self.note_storage();
+        self.tell_all();
     }
 
     /// Complete an [`instantiate_shell`](Props::instantiate_shell) map of `template` with copies of
@@ -438,6 +447,7 @@ impl Props {
     pub(in crate::value) fn fill_like(&mut self, template: &Props) {
         self.entries.extend_exact(template.entries.entries().map(|p| Property::clone(&p)));
         self.note_storage();
+        self.tell_all();
     }
 
     /// The property at `slot`, which there is.
@@ -458,7 +468,7 @@ impl Props {
 
     /// Number this template as a site of its own (see [`super::heap::Rooms`]).
     pub(crate) fn number_site(&self) {
-        self.ctor_capacity.set(super::with_gc_state(|state| state.rooms.site()));
+        self.site.set(super::with_gc_state(|state| state.rooms.site()));
     }
 
     /// The number [`Props::number_site`] gave this template, and how many properties its objects get in the
@@ -479,23 +489,25 @@ impl Props {
         Props { shape_rc: Some(Rc::clone(&shape)), shape: std::cell::Cell::new(id), ..Props::new() }
     }
 
-    /// Say that an ordinary object was made at the place `site` stands for.
+    /// Say that an ordinary object was made at the place `site` stands for, or that those of this
+    /// constructor are.
     #[inline]
-    pub(in crate::value) fn set_site(&self, site: u8) {
-        self.ctor_capacity.set(site);
+    pub(crate) fn set_site(&self, site: u8) {
+        self.site.set(site);
     }
 
-    /// The number [`Props::number_site`] gave.
+    /// The number [`Props::set_site`] or [`Props::number_site`] gave.
     #[inline(always)]
-    pub(in crate::value) fn site(&self) -> u8 {
-        self.ctor_capacity.get()
+    pub(crate) fn site(&self) -> u8 {
+        self.site.get()
     }
 
     /// The object has no slot for its property number `n` where they are now.
     #[cold]
     #[inline(never)]
     pub(super) fn outgrow(&self, n: usize) {
-        if self.site() != 0 && !self.elem_mode.get() {
+        // A constructor is no object of its site.
+        if self.site() != 0 && !self.elem_mode.get() && self.odd() == 0 {
             super::with_gc_state(|state| state.rooms.outgrown(self.site(), n));
         }
     }
@@ -545,6 +557,17 @@ impl Props {
     /// Whether this map still holds `template`'s shared entry block untouched.
     pub(crate) fn shares_entries_with(&self, template: &Props) -> bool {
         self.entries.shares_with(&template.entries)
+    }
+
+    /// This map as one that objects are made after (see [`TEMPLATE`]).
+    pub(crate) fn as_template(self) -> Props {
+        self.proto_flag.set(self.proto_flag.get() | TEMPLATE);
+        self
+    }
+
+    #[inline(always)]
+    fn is_template(&self) -> bool {
+        self.proto_flag.get() & TEMPLATE != 0
     }
 
     #[inline]
@@ -692,20 +715,6 @@ impl Props {
     #[inline]
     pub(crate) fn named_len(&self) -> usize {
         self.shape_rc.as_ref().map_or(0, |s| s.len())
-    }
-
-    /// The instance capacity learned for this constructor's map (see `ctor_capacity`).
-    #[inline]
-    pub(crate) fn construct_capacity_hint(&self) -> usize {
-        self.ctor_capacity.get() as usize
-    }
-
-    /// Record an instance's final size (see [`Props::observed_instance_capacity`]).
-    #[inline]
-    pub(crate) fn note_construct_capacity(&self, observed: usize) {
-        if observed > self.ctor_capacity.get() as usize {
-            self.ctor_capacity.set(observed.min(u8::MAX as usize) as u8);
-        }
     }
 
     /// Release entry capacity a freshly constructed instance reserved from its constructor's

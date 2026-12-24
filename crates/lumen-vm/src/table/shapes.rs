@@ -108,6 +108,9 @@ pub struct Shape<P: ShapeKeys> {
     keys: Keys<P>,
     /// Shapes made for the removals on the way here (see [`ShapeTable::without`]).
     churn: Cell<u32>,
+    /// What the language notes of the values under the last key, of all objects of this shape and of those
+    /// that come from it by adding keys.
+    pub seen: Cell<u16>,
     /// Built lazily on a lookup once `len > INDEX_THRESHOLD`; an owned shape keeps it current on
     /// append and drops it on any other structural change.
     index: IndexCell,
@@ -306,6 +309,7 @@ impl<P: ShapeKeys> Shape<P> {
                 flat: OnceCell::new(),
             },
             churn: Cell::new(0),
+            seen: Cell::new(0),
             index: IndexCell::new(),
         }
     }
@@ -328,6 +332,7 @@ impl<P: ShapeKeys> Shape<P> {
                 flat: OnceCell::new(),
             },
             churn: Cell::new(parent.churn.get()),
+            seen: Cell::new(0),
             index: IndexCell::new(),
         }
     }
@@ -342,6 +347,7 @@ impl<P: ShapeKeys> Shape<P> {
             base,
             keys: Keys::Owned(keys),
             churn: Cell::new(0),
+            seen: Cell::new(0),
             index: IndexCell::new(),
         };
         shape.remember_special_slots();

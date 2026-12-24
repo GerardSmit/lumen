@@ -58,8 +58,11 @@ pub(super) const TAB: AliasClass = AliasClass(28);
 
 /// The proof that packed elements hold no handles. Compiled code only ends it.
 pub(super) const PROOF: AliasClass = AliasClass(30);
-/// What making an object of values writes besides the memory it takes: their counts.
-pub(crate) const RECORD_WRITES: &[AliasClass] = &[RC];
+/// What making a list, a text or another object without named properties writes besides the memory it takes:
+/// the counts of values.
+pub(crate) const LIST_WRITES: &[AliasClass] = &[RC];
+/// What making an object of values writes besides that: its shape may be told of one of a new kind.
+pub(crate) const RECORD_WRITES: &[AliasClass] = &[RC, lumen_vm::bytecode::jit::STEADY_CLASS];
 /// What making a function writes: the first one of its kind may make an object a prototype.
 pub(crate) const MAKE_WRITES: &[AliasClass] = &[RC, lumen_vm::bytecode::jit::STEADY_CLASS];
 /// What matching with a pattern writes: the `lastIndex` of that, and counts.

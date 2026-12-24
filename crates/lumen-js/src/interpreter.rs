@@ -8240,35 +8240,44 @@ impl Interp {
         r
     }
 
-    /// Slack tracking: the small final named-map size this constructor's instances reached
-    /// (stored on the constructor's own map, see `Props::construct_capacity_hint`). Before there is one,
-    /// what its code says, so that the first instance has its properties where later ones have them.
+    /// The number of the place that the instances of `constructor` are made at (zero for none), and how many
+    /// properties they had when they were constructed. Before there is one, that is what its code says, so
+    /// that the first instance has its properties where later ones have them.
     #[inline]
-    pub(crate) fn learned_construct_capacity(&self, constructor: &Gc) -> usize {
-        let Ok(c) = constructor.try_borrow() else { return 0 };
-        match c.props.construct_capacity_hint() {
-            0 => Self::written_construct_capacity(&c),
-            learned => learned,
+    pub(crate) fn learned_construct_capacity(constructor: &Gc) -> (u8, usize) {
+        let Ok(c) = constructor.try_borrow() else { return (0, 0) };
+        let site = Self::construct_site(&c);
+        match Object::built_at(site) {
+            0 => (site, Self::written_construct_capacity(&c)),
+            learned => (site, learned),
         }
     }
 
     /// An instance of `constructor`, of which `proto` is the prototype, with room for what others got.
     #[inline]
     pub(crate) fn empty_instance(&self, constructor: &Gc, proto: Option<Gc>) -> Gc {
-        Object::new_at(proto, Self::construct_site(constructor), self.learned_construct_capacity(constructor))
+        let (site, size) = Self::learned_construct_capacity(constructor);
+        Object::new_at(proto, site, size)
     }
 
-    /// The number of the place that the instances of `constructor` are made at, zero for none.
+    /// The number of the place that the instances of `constructor` are made at.
     #[inline]
-    pub(crate) fn construct_site(constructor: &Gc) -> u8 {
+    fn construct_site(constructor: &Object) -> u8 {
+        let own = constructor.props.site();
         #[cfg(feature = "compiler")]
-        if let Ok(c) = constructor.try_borrow() {
-            if let Callable::User(u) = &c.call {
-                return u.body.as_ref().map_or(0, |b| crate::bytecode::shared::instance_site(&b.proto));
+        if let Callable::User(u) = &constructor.call {
+            if let Some(body) = &u.body {
+                let site = crate::bytecode::shared::instance_site(&body.proto, own);
+                if site != own {
+                    constructor.props.set_site(site);
+                }
+                return site;
             }
         }
-        let _ = constructor;
-        0
+        if own == 0 {
+            constructor.props.set_site(Object::new_site());
+        }
+        constructor.props.site()
     }
 
     #[cold]
@@ -8297,7 +8306,8 @@ impl Interp {
             return;
         }
         if let Ok(c) = constructor.try_borrow() {
-            c.props.note_construct_capacity(observed);
+            let own = c.props.site();
+            Object::note_built(if own == 0 { Self::construct_site(&c) } else { own }, observed);
         }
     }
 

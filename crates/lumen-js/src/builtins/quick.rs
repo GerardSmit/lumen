@@ -10,7 +10,7 @@ use super::primitives::{nf_boolean, nf_number, nf_number_is_finite, nf_number_is
 use super::globals::{nf_is_finite, nf_is_nan, nf_parse_float, nf_parse_int};
 use super::{ta_buffer_get, ta_bytelength_get, ta_byteoffset_get, array_splice, nf_array_pop, nf_object_entries, nf_object_keys, nf_object_values, norm_index, pop_dense};
 use super::{nf_array_is_array, nf_has_own_property, nf_object_assign, nf_object_get_prototype_of, nf_object_has_own, nf_object_is, nf_string, str_fast, StrFast};
-use crate::bytecode::shared::emit::layout::{internal_word, is_collection, pop_word, ELEMENT_WRITES, ENTRY_WRITES, MATCH_WRITES, RECORD_WRITES, VIEW_WRITES};
+use crate::bytecode::shared::emit::layout::{internal_word, is_collection, pop_word, ELEMENT_WRITES, ENTRY_WRITES, LIST_WRITES, MATCH_WRITES, RECORD_WRITES, VIEW_WRITES};
 use crate::bytecode::shared::emit::records::Entries;
 use crate::interpreter::{Interp, MAX_STR_LEN};
 use crate::value::{Callable, Exotic, Gc, Kinds, NativeFn, Object, PackedValue, Value};
@@ -85,7 +85,7 @@ const fn quick(native: NativeFn, run: Own, least: u8, args: u8, gives: WordGives
 
 /// A native that runs as `run` says and changes nothing.
 const fn pure(native: NativeFn, run: Run, least: u8, args: u8, gives: WordGives) -> Quick {
-    let writes: &[AliasClass] = if matches!(gives, WordGives::Own) { RECORD_WRITES } else { &[] };
+    let writes: &[AliasClass] = if matches!(gives, WordGives::Own) { LIST_WRITES } else { &[] };
     Quick { native, run, least, args, gives, writes, releases: false, makes: None, inline: None }
 }
 
@@ -104,24 +104,24 @@ const fn text(native: NativeFn, kind: StrFast, least: u8, args: u8, gives: WordG
 /// The method `native` of Maps, or with `SET` of Sets, that makes an iterator.
 const fn iterates<const SET: bool, const KIND: u8>(native: NativeFn) -> Quick {
     let makes = Some(WordMakes { of: Entries::<SET, KIND>::of, guard: is_collection::<SET> });
-    Quick { makes, ..quick(native, cursor::<SET, KIND>, 0, 0, WordGives::Own, RECORD_WRITES) }
+    Quick { makes, ..quick(native, cursor::<SET, KIND>, 0, 0, WordGives::Own, LIST_WRITES) }
 }
 
 const COUNT: usize = 109;
 static QUICK: [Quick; COUNT] = {
     use WordGives::{Kept, Number, Own, Truth};
     [
-        quick(array_slice, slice, 0, 2, Own, RECORD_WRITES),
-        quick(array_concat, concat, 1, 1, Own, RECORD_WRITES),
-        quick(array_join, join, 0, 1, Own, RECORD_WRITES),
+        quick(array_slice, slice, 0, 2, Own, LIST_WRITES),
+        quick(array_concat, concat, 1, 1, Own, LIST_WRITES),
+        quick(array_join, join, 0, 1, Own, LIST_WRITES),
         quick(array_index_of, index_of, 1, 1, Number, &[]),
         quick(array_includes, includes, 1, 1, Truth, &[]),
-        quick(nf_object_keys, keys, 1, 1, Own, RECORD_WRITES),
-        quick(nf_object_values, values, 1, 1, Own, RECORD_WRITES),
-        quick(nf_object_entries, entries, 1, 1, Own, RECORD_WRITES),
+        quick(nf_object_keys, keys, 1, 1, Own, LIST_WRITES),
+        quick(nf_object_values, values, 1, 1, Own, LIST_WRITES),
+        quick(nf_object_entries, entries, 1, 1, Own, LIST_WRITES),
         quick(tad_fill, fill, 1, 3, Kept, VIEW_WRITES),
         quick(ta_set, set, 1, 2, Kept, VIEW_WRITES),
-        quick(ta_subarray, subarray, 0, 2, Own, RECORD_WRITES),
+        quick(ta_subarray, subarray, 0, 2, Own, LIST_WRITES),
         iterates::<true, 0>(set_values),
         iterates::<true, 2>(set_entries),
         iterates::<false, 0>(map_values),
@@ -178,12 +178,12 @@ static QUICK: [Quick; COUNT] = {
         function(nf_is_finite, 1, 1, Truth),
         function(super::nf_string_from_char_code, 1, 2, Own),
         function(super::nf_string_from_code_point, 1, 2, Own),
-        quick(nf_string, string, 0, 1, Own, RECORD_WRITES),
+        quick(nf_string, string, 0, 1, Own, LIST_WRITES),
         quick(nf_boolean, |i, _, a| Some(Value::Bool(i.to_boolean(&a[0]))), 1, 1, Truth, &[]),
         quick(nf_object_is, |_, _, a| Some(Value::Bool(super::same_value(&a[0], &a[1]))), 2, 2, Truth, &[]),
         // What time it is, and the next random number, are not read twice.
-        quick(super::date::nf_date_now, |_, _, _| Some(Value::Num(super::date::now_ms())), 0, 0, Number, RECORD_WRITES),
-        quick(super::math::nf_math_random, |_, _, _| Some(Value::Num(super::next_random())), 0, 0, Number, RECORD_WRITES),
+        quick(super::date::nf_date_now, |_, _, _| Some(Value::Num(super::date::now_ms())), 0, 0, Number, LIST_WRITES),
+        quick(super::math::nf_math_random, |_, _, _| Some(Value::Num(super::next_random())), 0, 0, Number, LIST_WRITES),
         quick(nf_array_is_array, is_array, 1, 1, Truth, &[]),
         quick(nf_object_get_prototype_of, prototype_of, 1, 1, Kept, &[]),
         quick(nf_has_own_property, |i, this, a| has_own(i, this, &a[0]), 1, 1, Truth, &[]),
