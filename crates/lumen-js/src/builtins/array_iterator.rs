@@ -189,8 +189,7 @@ fn step<const FAST: bool>(i: &mut Interp, this: &Value) -> Result<Option<Value>,
             (idx, kind)
         }
     };
-    let len = target_len(i, &target)?;
-    if idx >= len {
+    if idx >= target_len(i, &target)? {
         ab(i.set_member(this, "__ai_target", Value::Undefined))?;
         return Ok(None);
     }
@@ -199,17 +198,31 @@ fn step<const FAST: bool>(i: &mut Interp, this: &Value) -> Result<Option<Value>,
     } else {
         ab(i.set_member(this, "__ai_index", Value::Num((idx + 1) as f64)))?;
     }
+    given(i, &target, idx, kind).map(Some)
+}
+
+/// What an iterator of this kind over `target` gives for the element at `idx`.
+fn given(i: &mut Interp, target: &Value, idx: usize, kind: u8) -> Result<Value, Value> {
     if kind == 1 {
-        return Ok(Some(Value::Num(idx as f64)));
+        return Ok(Value::Num(idx as f64));
     }
-    let elem = match &target {
-        Value::Obj(o) => super::array_fast::get_elem(i, o, &target, idx as u64)?,
-        _ => ab(i.get_member(&target, &idx.to_string()))?,
+    let elem = match target {
+        Value::Obj(o) => super::array_fast::get_elem(i, o, target, idx as u64)?,
+        _ => ab(i.get_member(target, &idx.to_string()))?,
     };
-    Ok(Some(match kind {
+    Ok(match kind {
         2 => i.make_array(vec![Value::Num(idx as f64), elem]),
         _ => elem,
-    }))
+    })
+}
+
+/// The step of an iterator over `target` that is at `position`, `None` once it is done.
+pub(crate) fn step_at(i: &mut Interp, target: &Value, position: f64) -> Result<Option<Value>, Value> {
+    let (index, kind) = place_of(position);
+    if index as usize >= target_len(i, target)? {
+        return Ok(None);
+    }
+    given(i, target, index as usize, kind).map(Some)
 }
 
 fn target_len(i: &mut Interp, target: &Value) -> Result<usize, Value> {

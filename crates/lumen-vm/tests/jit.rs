@@ -1819,3 +1819,50 @@ fn marked_calls_nest_a_bounded_number_of_frames() {
         assert_eq!(run(&mut toy, 1, 5000.0), 9, "{mode:?}");
     }
 }
+
+/// `f(g, n)`: `s = 0; for i = 1, n do s = g(s) end; return s`.
+fn call_loop() -> Value {
+    let mut b = Builder::<Toy>::new("call_loop", 2, false);
+    b.load_int(2, 0).unwrap();
+    b.abc(Op::Move, 3, 1, 0);
+    b.load_int(4, 1).unwrap();
+    b.load_int(5, 1).unwrap();
+    let exit = b.jump(Op::ForNPrep, 3);
+    let body = b.pc();
+    b.abc(Op::Move, 7, 0, 0);
+    b.abc(Op::Move, 8, 2, 0);
+    b.abc(Op::Call, 7, 2, 2);
+    b.abc(Op::Move, 2, 7, 0);
+    b.jump_to(Op::ForNLoop, 3, None, body).unwrap();
+    b.here(exit).unwrap();
+    b.abc(Op::Return, 2, 2, 0);
+    func(build(b))
+}
+
+/// `g(x): return x + 1`, too short to compile for its own calls soon.
+fn increment(vararg: bool) -> Value {
+    let mut b = Builder::<Toy>::new("increment", 1, vararg);
+    let one = b.konst(num(1.0));
+    b.abc(Op::AddK, 1, 0, one as u8);
+    b.abc(Op::Return, 1, 2, 0);
+    func(build(b))
+}
+
+#[test]
+fn a_loop_on_a_coroutine_stays_native_until_its_callee_is_too() {
+    let run = |g: &Value| {
+        let f = call_loop();
+        let mut t = toy(JitMode::On);
+        let mut co = coroutine(&mut t, f.clone(), &[g.clone(), num(5000.0)]).unwrap();
+        match co.resume(&mut t, Resume::Next(Value::Nil)) {
+            Suspend::Done(v) => assert_eq!(v, num(5000.0)),
+            other => panic!("{}", describe(other)),
+        }
+        proto_of(&f).jit.compiles()
+    };
+    let g = increment(false);
+    assert_eq!(run(&g), 1);
+    assert!(proto_of(&g).jit.has_code());
+    // Native code never calls this one directly, so the loop is left to the interpreter.
+    assert_eq!(run(&increment(true)), 2);
+}

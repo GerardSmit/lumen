@@ -1290,7 +1290,6 @@ pub struct Interp {
     /// Accessing a property of one evaluates the module (then the entry is removed).
     pub(crate) deferred_ns: crate::fasthash::FastMap<usize, crate::modules::DeferredModuleKey>,
     /// [`Interp::fast_get_str`]'s own-property memo.
-    #[cfg(feature = "compiler")]
     pub(crate) str_key_ic: StrKeyIc,
     /// The strings of the texts in programs, one for each text (see [`Interp::text_of`]).
     pub(crate) texts: std::cell::RefCell<crate::fasthash::FastMap<Rc<str>, crate::lstr::LStr>>,
@@ -2188,7 +2187,6 @@ impl Interp {
             decorator_metadata: None,
             annexb_fn_sync: Default::default(),
             deferred_ns: Default::default(),
-            #[cfg(feature = "compiler")]
             str_key_ic: StrKeyIc::new(),
             texts: Default::default(),
             deferred_ns_objs: Default::default(),
@@ -4002,8 +4000,8 @@ impl Interp {
     }
 }
 
-#[cfg(feature = "compiler")]
 impl Interp {
+    #[cfg(feature = "compiler")]
     #[inline]
     /// `o[key]` for a String `key` that is not an array index, when `o` and every object on
     /// its prototype chain up to the one holding `key` are plain (no exotic behavior, no side
@@ -4105,6 +4103,7 @@ impl Interp {
     /// `key` on its (plain) prototype chain, so the property is created on `o`. Runs no JS.
     /// `Ok(true)` when it created the property or replaced an object (facts derived from the old
     /// value are stale); `Err(v)` = take the generic path (ownership comes back).
+    #[cfg(feature = "compiler")]
     pub(crate) fn fast_set_str(
         &mut self,
         o: &Gc,
@@ -4115,6 +4114,7 @@ impl Interp {
     }
 
     /// [`Interp::fast_set_str`], and the value that the property had, if there was one.
+    #[cfg(feature = "compiler")]
     pub(crate) fn replace_str(
         &mut self,
         o: &Gc,
@@ -4128,10 +4128,12 @@ impl Interp {
     }
 
     /// [`Interp::replace_str`] with a symbol for the key.
+    #[cfg(feature = "compiler")]
     pub(crate) fn replace_symbol(&mut self, o: &Gc, key: &SymbolData, v: Value) -> Result<Option<Value>, Value> {
         self.replace_key(o, &key.key, v)
     }
 
+    #[cfg(feature = "compiler")]
     #[inline(always)]
     fn replace_key(&mut self, o: &Gc, lkey: &crate::lstr::LStr, v: Value) -> Result<Option<Value>, Value> {
         let key = lkey.as_str();
@@ -10180,18 +10182,14 @@ impl Default for Interp {
 /// [`Interp::str_key_ic`]'s way count (a power of two) and shape multiplier: an entry is in way
 /// `((shape * STR_KEY_MIX) >> 48 ^ key >> 4) % STR_KEY_IC_LEN & !1` or the next one, which native code
 /// computes inline too.
-#[cfg(feature = "compiler")]
 pub(crate) const STR_KEY_IC_LEN: usize = 2048;
-#[cfg(feature = "compiler")]
 pub(crate) const STR_KEY_MIX: u64 = 0x9E37_79B9_7F4A_7C15;
-#[cfg(feature = "compiler")]
 const _: () = assert!(STR_KEY_IC_LEN.is_power_of_two());
 
 /// One way of [`StrKeyIc`]: own non-index `key` sits at entry `slot` of every object of
 /// `shape`, or none of them has it ([`StrKeyMemo::ABSENT`]). The key is held alive, so its address (the
 /// identity compared, which is the word native code reads) is never reused while memoized; that of an
 /// empty way is null.
-#[cfg(feature = "compiler")]
 #[repr(C)]
 pub(crate) struct StrKeyMemo {
     pub(crate) key: Option<crate::lstr::LStr>,
@@ -10199,22 +10197,18 @@ pub(crate) struct StrKeyMemo {
     pub(crate) slot: u32,
 }
 
-#[cfg(feature = "compiler")]
 const _: () = assert!(std::mem::size_of::<StrKeyMemo>() == std::mem::size_of::<usize>() + 8);
 
-#[cfg(feature = "compiler")]
 impl StrKeyMemo {
     pub(crate) const ABSENT: u32 = u32::MAX;
 }
 
 /// [`Interp::fast_get_str`]'s memo of own-property slots by (shape id, key string identity), two ways
 /// for each hash. The ways never move, so native code probes them in place.
-#[cfg(feature = "compiler")]
 pub(crate) struct StrKeyIc {
     pub(crate) ways: *mut StrKeyMemo,
 }
 
-#[cfg(feature = "compiler")]
 impl StrKeyIc {
     fn new() -> StrKeyIc {
         let ways: Box<[StrKeyMemo]> = (0..STR_KEY_IC_LEN)
@@ -10226,7 +10220,6 @@ impl StrKeyIc {
     }
 }
 
-#[cfg(feature = "compiler")]
 impl Drop for StrKeyIc {
     fn drop(&mut self) {
         // SAFETY: `ways` came from `Box::into_raw` of `STR_KEY_IC_LEN` ways in `new`.

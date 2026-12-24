@@ -1091,8 +1091,10 @@ impl Object {
             Callable::User(user) if user.is_in_box() => {
                 #[cfg(feature = "compiler")]
                 if let Some(body) = &mut user.body {
+                    // Most of what a function captured outlives it and was used lately: no use in waiting for it.
                     body.upvals.take(|v| match v {
-                        Value::Obj(held) => later(held),
+                        Value::Obj(held) if Gc::strong_count(&held) == 1 => later(held),
+                        v @ (Value::Num(_) | Value::Bool(_) | Value::Undefined | Value::Null) => std::mem::forget(v),
                         v => drop(v),
                     });
                 }
@@ -2771,7 +2773,7 @@ pub(crate) use props::{MIRROR_HOLE, is_early, jit_bare_shape, jit_props_layout, 
 pub(crate) use heap::{cells_for, INLINE_PROPS_MAX};
 #[cfg(feature = "jit")]
 pub(crate) use props::{Seen, SHAPE_NEAR, SHAPE_ODD, PLAIN_ARRAY_SHAPE, SHAPE_PLACE, expect_writes, slot_in_box};
-pub(crate) use props::{intern_key, key_value, view_answers, VIEW_SHAPE};
+pub(crate) use props::{index_text, intern_key, key_value, view_answers, VIEW_SHAPE};
 
 /// A canonical array-index property key (`"0"`, `"42"` — decimal, no leading zeros, fits u32).
 #[inline(always)]

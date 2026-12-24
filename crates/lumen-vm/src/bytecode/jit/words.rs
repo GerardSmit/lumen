@@ -13,7 +13,7 @@ use super::{helpers, hint, Frame, PackFns, Tail};
 use crate::bytecode::lang::Callee;
 use crate::bytecode::run::{builtin, pop_return};
 use crate::bytecode::thread::{self, call_at, Thread};
-use crate::bytecode::{Closure, Lang, Proto};
+use crate::bytecode::{Closure, CmpOp, Lang, Proto};
 
 /// The functions run in place around a call, one in another, that its code has no constants for.
 pub(super) const MOST_PLACES: usize = 4;
@@ -125,6 +125,24 @@ pub(super) unsafe fn value<L: Lang>(w: u64) -> L::Value {
 /// The word of `v`, with a reference of its own.
 pub(super) unsafe fn word<L: Lang>(v: L::Value) -> u64 {
     (words::<L>().pack)(std::ptr::from_ref(&v).cast())
+}
+
+/// The word of the number that the value of `w`, which something else keeps, [counts as](Lang::counts_as), or
+/// the hole.
+pub(super) unsafe extern "C" fn h_counts<L: Lang>(lang: *const L, w: u64, adds: u32) -> u64 {
+    let v = std::mem::ManuallyDrop::new(value::<L>(w));
+    match crate::bytecode::step::number_of(&*lang, &v, adds != 0) {
+        Some(n) => word::<L>(L::from_num(n)),
+        None => words::<L>().layout.hole,
+    }
+}
+
+/// Whether the comparison numbered `op` holds for the values of `x` and `y`, which something else keeps:
+/// 0 / 1, or 2 where [`Lang::compare_fast`] does not tell.
+pub(super) unsafe extern "C" fn h_ordered<L: Lang>(x: u64, y: u64, op: u32) -> u32 {
+    let (x, y) = (std::mem::ManuallyDrop::new(value::<L>(x)), std::mem::ManuallyDrop::new(value::<L>(y)));
+    let op = [CmpOp::Eq, CmpOp::Ne, CmpOp::Lt, CmpOp::Le, CmpOp::Gt, CmpOp::Ge][op as usize];
+    crate::bytecode::step::cmp_fast::<L>(op, &x, &y).map_or(2, u32::from)
 }
 
 /// Tell the thread and the language of the call that `f`, a frame entered on words, is of, if they do

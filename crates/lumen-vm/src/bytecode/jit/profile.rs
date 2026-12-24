@@ -430,6 +430,9 @@ impl<L: Lang> Frozen<L> {
     /// few instructions that need no feedback.
     pub(super) fn rare_way(&self, pc: usize, insn: Insn) -> Option<usize> {
         let rare = self.jit.rare_edge(pc, insn)?;
+        if self.untold().contains(&(pc + insn.len as usize - 1)) {
+            return None;
+        }
         let after = |at: usize, i: Insn| analyze::flow(self, at, &i).0;
         let mut around = Vec::with_capacity(AROUND);
         let mut work: Vec<usize> = after(pc, insn).into_iter().filter(|&t| t != rare).collect();
@@ -460,6 +463,20 @@ impl<L: Lang> Frozen<L> {
         }
         None
     }
+
+    /// The last words of the jumps that leave a loop which was left, as the function was called again, without
+    /// any of them having been seen to do so: each may be what native code left it by.
+    fn untold(&self) -> &[usize] {
+        self.untold.get_or_init(|| {
+            if !self.again {
+                return Box::default();
+            }
+            let all = leaving(&self.insns().collect::<Vec<_>>());
+            let seen = |l: &Leaving| self.jit.feedback(l.last as usize) >> (u32::from(l.jumping) * 8) & MOST != 0;
+            let told = |l: &Leaving| all.iter().any(|o| o.head == l.head && seen(o));
+            all.iter().filter(|l| !told(l)).map(|l| l.last as usize).collect()
+        })
+    }
 }
 
 impl<L: Lang> crate::bytecode::Proto<L> {
@@ -467,7 +484,7 @@ impl<L: Lang> crate::bytecode::Proto<L> {
     /// left, but not how often they went on in native code.
     pub(super) fn left_loops(&self, pc: usize) {
         let pc = pc as u32;
-        for l in self.jit.leaving.get_or_init(|| self.leaving()) {
+        for l in self.jit.leaving.get_or_init(|| leaving(&self.insns().collect::<Vec<_>>())) {
             if l.head > pc || pc > l.back {
                 continue;
             }
@@ -478,30 +495,29 @@ impl<L: Lang> crate::bytecode::Proto<L> {
             }
         }
     }
+}
 
-    /// The conditional jumps that leave a loop, for each loop they leave.
-    fn leaving(&self) -> Box<[Leaving]> {
-        let insns = self.insns().collect::<Vec<_>>();
-        let mut all = Vec::new();
-        let mut loops: Vec<(usize, usize)> = Vec::new();
-        for &(back, i) in insns.iter().filter(|x| x.1.op() == Some(Op::JumpBack)) {
-            let Some(head) = i.target(back) else { continue };
-            match loops.iter_mut().find(|l| l.0 == head) {
-                Some(l) => l.1 = back,
-                None => loops.push((head, back)),
-            }
+/// The conditional jumps among `insns` that leave a loop, for each loop they leave.
+fn leaving(insns: &[(usize, Insn)]) -> Box<[Leaving]> {
+    let mut all = Vec::new();
+    let mut loops: Vec<(usize, usize)> = Vec::new();
+    for &(back, i) in insns.iter().filter(|x| x.1.op() == Some(Op::JumpBack)) {
+        let Some(head) = i.target(back) else { continue };
+        match loops.iter_mut().find(|l| l.0 == head) {
+            Some(l) => l.1 = back,
+            None => loops.push((head, back)),
         }
-        for &l in &loops {
-            let (head, back) = (l.0, analyze::end_of(l, &loops));
-            let body = &insns[insns.partition_point(|x| x.0 < head)..insns.partition_point(|x| x.0 <= back)];
-            for &(at, i) in body {
-                if let Some(jumping) = leaves(at, i, body) {
-                    all.push(Leaving { head: head as u32, back: back as u32, last: at as u32 + u32::from(i.len) - 1, jumping });
-                }
-            }
-        }
-        all.into()
     }
+    for &l in &loops {
+        let (head, back) = (l.0, analyze::end_of(l, &loops));
+        let body = &insns[insns.partition_point(|x| x.0 < head)..insns.partition_point(|x| x.0 <= back)];
+        for &(at, i) in body {
+            if let Some(jumping) = leaves(at, i, body) {
+                all.push(Leaving { head: head as u32, back: back as u32, last: at as u32 + u32::from(i.len) - 1, jumping });
+            }
+        }
+    }
+    all.into()
 }
 
 /// A conditional jump that leaves a loop.

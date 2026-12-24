@@ -631,26 +631,30 @@ impl StrCore {
         self.len() == 0
     }
 
-    /// All of `parts` concatenated. A long first part (a growing accumulator in
-    /// `s = s + a + b`) stays a lazy concatenation (`cons`, the layer's) with the rest;
+    /// All of `parts` concatenated. A long part at either end (a growing accumulator in `s = s + a + b`
+    /// or `s = a + b + s`) stays a lazy concatenation (`cons`, the layer's) with the rest;
     /// everything else is one allocation.
     #[cfg(feature = "hosted")]
     pub fn concat_all_with(
         parts: &[&StrCore],
-        cons: impl FnOnce(&StrCore, &StrCore) -> Option<StrCore>,
+        cons: impl Fn(&StrCore, &StrCore) -> Option<StrCore>,
     ) -> StrCore {
-        if let [first, rest @ ..] = parts {
-            if first.len() >= CONS_MIN && !rest.is_empty() {
-                let tail = match rest {
-                    [one] => (*one).clone(),
-                    _ => StrCore::concat_cores(rest),
-                };
-                if let Some(c) = cons(first, &tail) {
-                    return c;
-                }
-            }
-        }
-        StrCore::concat_cores(parts)
+        let one = |parts: &[&StrCore]| match parts {
+            [one] => (*one).clone(),
+            _ => StrCore::concat_cores(parts),
+        };
+        let joined = match parts {
+            [first, rest @ ..] if first.len() >= CONS_MIN => match one(rest) {
+                rest if rest.is_empty() => Some((*first).clone()),
+                rest => cons(first, &rest),
+            },
+            [rest @ .., last] if last.len() >= CONS_MIN => match one(rest) {
+                rest if rest.is_empty() => Some((*last).clone()),
+                rest => cons(&rest, last),
+            },
+            _ => None,
+        };
+        joined.unwrap_or_else(|| StrCore::concat_cores(parts))
     }
 
     /// The parts' bytes concatenated in one allocation.

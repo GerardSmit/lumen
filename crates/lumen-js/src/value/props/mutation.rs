@@ -378,10 +378,14 @@ impl Props {
     }
 
     /// Give an ordinary extensible object the plain data property `key`, in place of one of its own
-    /// if that is as plain. `false`: `key` may be an index, or the property is another kind.
+    /// if that is as plain. `false`: the property is another kind, or `key` may be an index and there is one.
     pub(crate) fn define_plain(&mut self, key: &str, value: &Value) -> bool {
         if key.as_bytes().first().is_none_or(u8::is_ascii_digit) {
-            return false;
+            if key.is_empty() || self.contains(key) {
+                return false;
+            }
+            self.insert(key, Property::plain(value.clone()));
+            return true;
         }
         if self.insert_step(key, Property::plain(value.clone())).is_ok() {
             return true;

@@ -1018,6 +1018,21 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         loop {
             self.begin_at(body, at);
             let mut edges = ways.pending.remove(&at).unwrap_or_default();
+            // Planning does not get to a return behind a way that is rare as a rule. A stretch ends there.
+            if own && q.insn(at).is_some_and(|i| i.op() == Some(Op::Return)) {
+                if let Some(s) = cur.take() {
+                    let b = self.fb.create_block();
+                    self.fb.jump(b, &[]);
+                    edges.push((b, s));
+                }
+                self.stretch.holes.push(self.an.index(at));
+                ways.leaves.entry(at).or_default().extend(edges);
+                match ways.next_reached() {
+                    Some(t) => at = t,
+                    None => break,
+                }
+                continue;
+            }
             if !edges.is_empty() && edges.len() < MOST_RETURNS && q.insn(at).is_some_and(|i| i.op() == Some(Op::Return)) {
                 if let Some(s) = cur.take() {
                     let b = self.fb.create_block();
@@ -1298,12 +1313,15 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let (tried, alone) = (self.stretch.is_worn(), steps::runs_alone(body.q, at, &i));
         let (before, bail) = ((s.clone(), *budget), body.bail.get());
         for by_itself in [false, true] {
-            if if by_itself { !alone } else { tried && alone } {
+            // A call goes on in a function that has guards of its own.
+            if if by_itself { !alone } else { tried && alone && i.op() == Some(Op::Call) } {
                 continue;
             }
             let (mark, kept) = (self.fb.mark(), self.stretch.kept());
             let flow = if by_itself { self.by_itself(body, s, at, &i) } else { self.leaf_step(body, s, at, i, budget) };
-            if flow.is_some() {
+            // Worn out, it is evaluated only where nothing it assumes can fail.
+            let sure = by_itself || !(tried && alone) || !self.may_fail(&kept);
+            if flow.is_some() && sure {
                 if by_itself {
                     crate::bytecode::jit::log_with(|| format!("{}: {:?} at {at} runs by itself", body.q.name, i.op().ok_or(i.opcode())));
                 }
@@ -2001,9 +2019,9 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             match L::jit_ext(&i) {
                 ExtJit::Int32 { op, dst, x, y } => {
                     let x = self.read(body, s, x as usize)?;
-                    let x = self.operand(x, bail)?;
+                    let x = self.operand(x, false, bail)?;
                     let y = self.read(body, s, y as usize)?;
-                    let y = self.operand(y, bail)?;
+                    let y = self.operand(y, false, bail)?;
                     let (x, y) = (emit::to_int32(&mut self.fb, x), emit::to_int32(&mut self.fb, y));
                     let z = self.fb.binary(emit::bits_op(op), x, y);
                     let conv = if op == Int32Op::UShr { ConvOp::FromUint } else { ConvOp::FromSint };
@@ -2140,8 +2158,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     };
                     return Some(Flow::Branch(e, negate != (op == Op::JumpIfNe), target));
                 }
-                let (x, y) = (self.operand(x, bail)?, self.operand(y, bail)?);
-                let cond = self.fb.fcmp(fcc(CmpOp::of(op)?), x, y);
+                let cond = self.ordered(CmpOp::of(op)?, x, y, bail)?;
                 return Some(Flow::Branch(cond, negate, target));
             }
             Op::JumpIfNil => {
@@ -2546,7 +2563,10 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                             () => Some(q.jit.receivers(at + i.len as usize - 1)),
                         };
                         let (number, tags) = fs.number(qp, i.k(), seen).map_or((None, fs.tags), |(get, tags)| (Some(get), tags));
-                        let addr = self.value_addr(obj, tags, bail)?;
+                        // Of receivers without an address in place, the leaf finds the field too.
+                        let any = !self.aot && self.stretch.wide() && L::JIT_LEAF_FIELD.is_some() && matches!(obj, Iv::Word(..)) && !(fs.full)(cells);
+                        let other = any.then(|| self.fb.create_block());
+                        let addr = self.value_addr(obj, tags, other.unwrap_or(bail))?;
                         let mut placed = true;
                         let v = match number {
                             Some(get) if (fs.kinds)(cells) == 0 => Iv::Num(self.leaf_num(get, cells, addr, qp, at, bail)?),
@@ -2557,6 +2577,10 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                                 }
                                 None => Iv::Word(self.leaf_field(number, (cells, key.name), addr, qp, at, bail)?, fs.words),
                             },
+                        };
+                        let v = match (other, obj) {
+                            (Some(other), Iv::Word(w, _)) => self.or_field_of(v, other, w, (qp, at, cells), bail)?,
+                            _ => v,
                         };
                         s.reads.push(Field { obj, key, value: v, placed });
                         v
@@ -2610,6 +2634,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 let whole = obj;
                 let obj = self.value_addr(obj, es.tags, bail)?;
                 let other = q.jit.gave_other(at + i.len as usize - 1) || self.stretch.wide();
+                let numbers = !other && analyze::read_numbers(q, at, &i);
                 let leaf = leaf.filter(|_| !self.trusts());
                 let miss = if leaf.is_some() { self.fb.create_block() } else { bail };
                 let w = match (path, es.get_view) {
@@ -2619,7 +2644,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 };
                 let Some(leaf) = leaf else {
                     let number = matches!(path, ElemPath::View(_));
-                    let v = if number { Iv::Num(self.fb.convert(ConvOp::Bitcast, Type::F64, w)) } else { Iv::Word(w, es.words) };
+                    let v = if number { Iv::Num(self.fb.convert(ConvOp::Bitcast, Type::F64, w)) } else { self.element_read(Iv::Word(w, es.words), numbers, bail)? };
                     Self::set(s, ia, v)?;
                     return Some(Flow::Next);
                 };
@@ -2657,7 +2682,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     let x = self.fb.convert(ConvOp::Bitcast, Type::F64, w);
                     Iv::Num(self.or_leaf(Type::F64, x, miss, read)?)
                 } else {
-                    Iv::Word(self.or_leaf(Type::I64, w, miss, read)?, es.words)
+                    let w = self.or_leaf(Type::I64, w, miss, read)?;
+                    self.element_read(Iv::Word(w, es.words), numbers, bail)?
                 };
                 Self::set(s, ia, v)?;
             }
@@ -2679,13 +2705,14 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                         return Some(Flow::Next);
                     }
                 }
-                let x = self.operand(x, bail)?;
+                let adds = matches!(op, Op::Add | Op::AddK);
+                let x = self.operand(x, adds, bail)?;
                 let y = if matches!(op, Op::AddK | Op::SubK | Op::MulK | Op::DivK) {
                     let k = L::num(q.consts.get(ic)?)?;
                     self.fb.f64const(k)
                 } else {
                     let y = self.read(body, s, ic)?;
-                    self.operand(y, bail)?
+                    self.operand(y, adds, bail)?
                 };
                 let v = emit::float_arith(&mut self.fb, ArithOp::of(op)?, x, y)?;
                 Self::set(s, ia, Iv::Num(v))?;
@@ -2698,18 +2725,15 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             }
             Op::Neg => {
                 let x = self.read(body, s, ib)?;
-                let x = self.value_num(x, bail)?;
+                let x = self.operand(x, false, bail)?;
                 // `-0.0 - x` is the negation of every number, zeros and NaN included.
                 let zero = self.fb.f64const(-0.0);
                 let v = self.fb.binary(BinaryOp::Fsub, zero, x);
                 Self::set(s, ia, Iv::Num(v))?;
             }
             op @ (Op::Lt | Op::Le | Op::Gt | Op::Ge) => {
-                let x = self.read(body, s, ib)?;
-                let x = self.operand(x, bail)?;
-                let y = self.read(body, s, ic)?;
-                let y = self.operand(y, bail)?;
-                let v = self.fb.fcmp(fcc(CmpOp::of(op)?), x, y);
+                let (x, y) = (self.read(body, s, ib)?, self.read(body, s, ic)?);
+                let v = self.ordered(CmpOp::of(op)?, x, y, bail)?;
                 Self::set(s, ia, Iv::Bool(v))?;
             }
             Op::SetField => {
@@ -3542,6 +3566,28 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         Some(w)
     }
 
+    /// `v`, or from `other` what `Lang::JIT_LEAF_FIELD` finds for the `GetField` at `at` of `q` in the value
+    /// of `w`.
+    fn or_field_of(
+        &mut self, v: Iv, other: Block, w: V, (q, at, cells): (*const u8, usize, *const std::cell::Cell<L::Ic>), bail: Block,
+    ) -> Option<Iv> {
+        let words = L::JIT_FIELD?.words;
+        let got = self.fb.create_block();
+        let all = self.fb.append_block_param(got, Type::I64);
+        let usual = self.word_of(v, words, bail)?;
+        self.fb.jump(got, &[usual]);
+        self.fb.switch_to_block(other);
+        let site = self.field_misses(q, at, cells, true);
+        let f = self.helper(stretch::field_of_word::<L> as *const () as usize, &[PTR, PTR, Type::I64], Some(Type::I64));
+        let found = self.fb.call_fn_with(f, &[self.lang, site, w], CallEffects::READONLY)[0];
+        let hole = self.i64c(words.layout.hole as i64);
+        let some = self.fb.icmp(IntCC::Ne, found, hole);
+        self.guard_or(some, bail);
+        self.fb.jump(got, &[found]);
+        self.fb.switch_to_block(got);
+        Some(Iv::Word(all, words))
+    }
+
     /// Whether the instruction evaluated goes by what its site saw alone: no guard of it was found to
     /// fail, which has the function compiled again.
     fn trusts(&self) -> bool {
@@ -3585,6 +3631,12 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         self.fb.call_fn_with(f, &[self.lang, word], leaf.effects().early());
         self.fb.jump(bail, &[]);
         true
+    }
+
+    /// The element `v` that was read, as a number where all were `numbers` so far: asked at once, that is one
+    /// question with whether there is an element.
+    fn element_read(&mut self, v: Iv, numbers: bool, bail: Block) -> Option<Iv> {
+        Some(if numbers { Iv::Num(self.value_num(v, bail)?) } else { v })
     }
 
     /// `v` (of type `ty`), or from `miss` what `leaf` finds instead off the usual way, unless it
@@ -4215,8 +4267,73 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         }
     }
 
-    /// The number `v` is or counts as for an operator on numbers ([`Lang::NIL_NUM`]).
-    fn operand(&mut self, v: Iv, bail: Block) -> Option<V> {
+    /// The number that `v` counts as, whatever it is.
+    fn counted(&mut self, v: Iv, words: PackFns, adds: bool, bail: Block) -> Option<V> {
+        let w = self.word_of(v, words, bail)?;
+        let (other, on) = (self.fb.create_block(), self.fb.create_block());
+        let n = self.fb.append_block_param(on, Type::F64);
+        // Every other word is none as a number either.
+        let x = self.fb.convert(ConvOp::Bitcast, Type::F64, w);
+        let number = self.fb.fcmp(FloatCC::Eq, x, x);
+        self.fb.brif(number, on, &[x], other, &[]);
+        self.fb.switch_to_block(other);
+        self.fb.mark_cold();
+        let f = self.helper(crate::bytecode::jit::words::h_counts::<L> as *const () as usize, &[PTR, Type::I64, Type::I32], Some(Type::I64));
+        let adds = self.i32c(adds.into());
+        let got = self.fb.call_fn_with(f, &[self.lang, w, adds], CallEffects::READONLY)[0];
+        let hole = self.i64c(words.layout.hole as i64);
+        let some = self.fb.icmp(IntCC::Ne, got, hole);
+        self.guard_or(some, bail);
+        let x = self.fb.convert(ConvOp::Bitcast, Type::F64, got);
+        self.fb.jump(on, &[x]);
+        self.fb.switch_to_block(on);
+        Some(n)
+    }
+
+    /// Whether `op`, which orders values, holds for `x` and `y` (an `I32` truth value). Where not only
+    /// numbers were seen, what are none compare by [`Lang::compare_fast`].
+    fn ordered(&mut self, op: CmpOp, x: Iv, y: Iv, bail: Block) -> Option<V> {
+        let numbers = matches!((x, y), (Iv::Num(_), Iv::Num(_)));
+        let words = Self::words().filter(|words| !self.aot && words.layout.nans() && !numbers && !x.unmade() && !y.unmade());
+        let Some(words) = words.filter(|_| self.stretch.wide()) else {
+            let (x, y) = (self.operand(x, false, bail)?, self.operand(y, false, bail)?);
+            return Some(self.fb.fcmp(fcc(op), x, y));
+        };
+        let (wx, wy) = (self.word_of(x, words, bail)?, self.word_of(y, words, bail)?);
+        let (other, on) = (self.fb.create_block(), self.fb.create_block());
+        let is = self.fb.append_block_param(on, Type::I32);
+        let [a, b] = [(x, wx), (y, wy)].map(|(v, w)| match v {
+            Iv::Num(n) => n,
+            _ => {
+                // Every other word is none as a number either.
+                let n = self.fb.convert(ConvOp::Bitcast, Type::F64, w);
+                let number = self.fb.fcmp(FloatCC::Eq, n, n);
+                self.guard_or(number, other);
+                n
+            }
+        });
+        let holds = self.fb.fcmp(fcc(op), a, b);
+        self.fb.jump(on, &[holds]);
+        self.fb.switch_to_block(other);
+        let f = self.helper(crate::bytecode::jit::words::h_ordered::<L> as *const () as usize, &[Type::I64, Type::I64, Type::I32], Some(Type::I32));
+        let which = self.i32c(op as i64);
+        let got = self.fb.call_fn_with(f, &[wx, wy, which], CallEffects::READONLY)[0];
+        let two = self.i32c(2);
+        let told = self.fb.icmp(IntCC::Ne, got, two);
+        self.guard_or(told, bail);
+        self.fb.jump(on, &[got]);
+        self.fb.switch_to_block(on);
+        Some(is)
+    }
+
+    /// The number `v` is or counts as for an operator on numbers ([`Lang::NIL_NUM`], [`Lang::counts_as`]).
+    fn operand(&mut self, v: Iv, adds: bool, bail: Block) -> Option<V> {
+        if let Some(words) = Self::words().filter(|words| !self.aot && words.layout.nans() && !v.unmade() && !matches!(v, Iv::Nil | Iv::Num(_))) {
+            let number = matches!(v, Iv::Word(w, words) if self.word_tag(&words.layout, w) == Some(words.layout.num_tag));
+            if !number && L::COUNTS && self.stretch.wide() {
+                return self.counted(v, words, adds, bail);
+            }
+        }
         let Some(nil) = L::NIL_NUM.filter(|_| matches!(v, Iv::Nil) || !matches!(v, Iv::Num(_)) && self.stretch.loose()) else { return self.value_num(v, bail) };
         let (number, none, x) = match v {
             Iv::Nil => return Some(self.fb.f64const(nil)),

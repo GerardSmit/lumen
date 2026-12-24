@@ -457,8 +457,18 @@ static DEPOT: std::sync::Mutex<Depot> =
 /// How many lists the depot has of each class, to look without the lock.
 static DEPOT_HAS: [std::sync::atomic::AtomicU8; NUM_CLASSES] = [const { std::sync::atomic::AtomicU8::new(0) }; NUM_CLASSES];
 
-fn depot() -> std::sync::MutexGuard<'static, Depot> {
-    DEPOT.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+/// The depot, unless another thread holds on to it. A process that ends may have stopped that thread
+/// for good, while this one still frees its memory.
+fn depot() -> Option<std::sync::MutexGuard<'static, Depot>> {
+    const TRIES: u32 = 256;
+    for _ in 0..TRIES {
+        match DEPOT.try_lock() {
+            Ok(depot) => return Some(depot),
+            Err(std::sync::TryLockError::Poisoned(depot)) => return Some(depot.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => std::hint::spin_loop(),
+        }
+    }
+    None
 }
 
 impl Depot {
@@ -493,7 +503,9 @@ unsafe fn refill(c: &Cache, class: usize) -> *mut u8 {
         if c.guard.get() == GUARD_NONE {
             register_guard(c);
         }
-        depot().take(&c.lists, class);
+        if let Some(mut depot) = depot() {
+            depot.take(&c.lists, class);
+        }
         let p = c.lists.take(class);
         if !p.is_null() {
             stat!(cached(-(class_layout(class).size() as isize)));
@@ -508,7 +520,9 @@ unsafe fn refill(c: &Cache, class: usize) -> *mut u8 {
 #[cold]
 #[inline(never)]
 unsafe fn overflow(c: &Cache, class: usize, p: *mut u8) {
-    depot().give(&c.lists, class);
+    if let Some(mut depot) = depot() {
+        depot.give(&c.lists, class);
+    }
     if c.lists.keep(class, p) {
         stat!(cached(class_layout(class).size() as isize));
         return;
@@ -523,7 +537,7 @@ pub fn hand_over() {
     if c.lists.bytes() == 0 {
         return;
     }
-    let mut depot = depot();
+    let Some(mut depot) = depot() else { return };
     for class in 0..NUM_CLASSES {
         if c.lists.count(class) != 0 {
             depot.give(&c.lists, class);
@@ -546,6 +560,11 @@ static ENDING: AtomicBool = AtomicBool::new(false);
 /// The process is about to end: the blocks that threads keep go with it, not one by one before it.
 pub fn abandon() {
     ENDING.store(true, Relaxed);
+}
+
+/// Whether [`abandon`] was called.
+pub fn is_ending() -> bool {
+    ENDING.load(Relaxed)
 }
 
 impl Drop for Guard {
@@ -752,7 +771,7 @@ fn drain(cache: &Cache) {
 pub fn trim() {
     let _ = CACHE.try_with(|c| {
         drain(c);
-        let mut depot = depot();
+        let Some(mut depot) = depot() else { return };
         for class in 0..NUM_CLASSES {
             while DEPOT_HAS[class].load(Relaxed) != 0 {
                 depot.take(&c.lists, class);

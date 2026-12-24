@@ -362,6 +362,11 @@ impl Props {
         self.elems.packed_ref()
     }
 
+    /// [`Props::packed_elements`] when no element is kept elsewhere.
+    pub(crate) fn only_packed(&self) -> Option<&[PackedValue]> {
+        self.elems.packed_ref().filter(|_| self.element_region().next().is_none())
+    }
+
     /// Put what `values` gives in the place of the packed elements from the first on, for as long as there
     /// are both; returns how many that were.
     pub(crate) fn replace_packed(&mut self, values: &mut impl Iterator<Item = Value>) -> usize {

@@ -44,6 +44,19 @@ thread_local! {
     static ASCII_UNITS: [crate::lstr::LStr; 128] =
         std::array::from_fn(|unit| unit_str(unit as u16).into());
     static EMPTY: crate::lstr::LStr = "".into();
+    static METHOD_NAMES: [crate::lstr::LStr; 2] = ["toString", "valueOf"].map(Into::into);
+    static TYPE_NAMES: [crate::lstr::LStr; 8] =
+        ["undefined", "object", "boolean", "number", "bigint", "string", "symbol", "function"].map(Into::into);
+}
+
+/// The text of the type `name` (see `Value::type_of`), which stays.
+pub(crate) fn type_name(name: &str) -> crate::lstr::LStr {
+    TYPE_NAMES.with(|all| all.iter().find(|text| text.as_str() == name).cloned()).unwrap_or_else(|| name.into())
+}
+
+/// The shared text of the name of a method that converts objects.
+pub(crate) fn method_name(name: &str) -> Option<crate::lstr::LStr> {
+    METHOD_NAMES.with(|all| all.iter().find(|text| text.as_str() == name).cloned())
 }
 
 /// The string of no units.

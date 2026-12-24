@@ -458,6 +458,7 @@ fn use_given(func: &mut Function) {
             }
         }
     }
+    func.resolve_aliases();
 }
 
 /// The top bits of a word alone, only compared with constants, are shifted down: they and the constants

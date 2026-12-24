@@ -36,4 +36,10 @@ macro_rules! programs {
     )*};
 }
 
-programs! { absent_fields argument_lists bound_functions chosen_elements counted_results element_searches instances iterators math_arguments names_visited scopes_apart setters super_lookups text_numbers text_parts truths }
+programs! {
+    absent_fields added_elements argument_lists bound_functions chosen_elements converted_objects
+    counted_as_numbers counted_results deep_objects element_searches inherited_names instances
+    iterators joined_texts lengths_and_signs lists_with_holes loops_over_lists math_arguments
+    names_visited numbered_literals primitive_fields return_on_a_rare_way scopes_apart setters
+    super_lookups text_numbers text_parts truths values_before_throws values_past_throws
+}

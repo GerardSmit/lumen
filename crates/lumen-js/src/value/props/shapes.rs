@@ -331,6 +331,14 @@ pub(crate) fn key_value(key: &Rc<str>) -> crate::lstr::LStr {
     })
 }
 
+/// The string value for the index `n`.
+pub(crate) fn index_text(n: usize) -> crate::lstr::LStr {
+    if n < SMALL_INDICES {
+        return INDEX_TEXTS.with(|k| k[n].clone());
+    }
+    crate::lstr::LStr::from(n.to_string().as_str())
+}
+
 /// Whether `key` already has a transition out of shape `parent` (so `parent` lacks it).
 fn has_transition(parent: u32, key: &str) -> bool {
     with_shapes(|t| t.tree.has_transition(parent, key))
@@ -459,10 +467,13 @@ pub(crate) fn shape_table_census() -> ShapeTableCensus {
     with_shapes(|t| t.tree.census())
 }
 
+const SMALL_INDICES: usize = 64;
+
 thread_local! {
     /// Interned key strings for small array indices — every dense array element key "0".."63"
     /// shares one allocation per thread instead of allocating per element.
-    static INDEX_KEYS: Vec<Rc<str>> = (0..64).map(|i| Rc::from(i.to_string().as_str())).collect();
+    static INDEX_KEYS: Vec<Rc<str>> = (0..SMALL_INDICES).map(|i| Rc::from(i.to_string().as_str())).collect();
+    static INDEX_TEXTS: Vec<crate::lstr::LStr> = (0..SMALL_INDICES).map(|i| crate::lstr::LStr::from(i.to_string().as_str())).collect();
     /// Interned keys for the properties every function object carries — closure creation in a
     /// hot loop would otherwise allocate each key string per closure.
     static FN_KEYS: [Rc<str>; 4] = [
@@ -499,7 +510,7 @@ pub(super) fn names_index(key: &str, n: u32) -> bool {
 
 /// The property key for array index `n`, interned for small `n`.
 pub(crate) fn index_key(n: usize) -> Rc<str> {
-    if n < 64 {
+    if n < SMALL_INDICES {
         INDEX_KEYS.with(|k| k[n].clone())
     } else {
         Rc::from(n.to_string().as_str())

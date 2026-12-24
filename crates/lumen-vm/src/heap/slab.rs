@@ -1600,6 +1600,9 @@ impl<T> Drop for ObjHeap<T> {
 #[cfg(feature = "hosted")]
 impl<T> Drop for ObjHeap<T> {
     fn drop(&mut self) {
+        if lumen_common::fastalloc::is_ending() {
+            return;
+        }
         // Boxes still in use belong to objects that outlive this heap's thread (process exit,
         // or handles leaked across threads); their chunks are leaked rather than freed under
         // them. Empty chunks go back to the system. A leaked chunk's live-count and free-list

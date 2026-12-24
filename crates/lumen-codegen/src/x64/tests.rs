@@ -816,6 +816,73 @@ fn high_pressure_across_calls() {
     }
 }
 
+/// More values than there are registers, made in a loop and used after calls and tests, some by calls alone:
+/// they are in registers for parts of their lives.
+#[test]
+fn values_passed_to_calls_keep_their_slots() {
+    use Type::*;
+    for seed in 1..=60 {
+        let mut r = Rng(seed * 0x9e37_79b9 + 1);
+        let mut f = Function::new("passed", Signature::new(params(), vec![I64]));
+        let mix = f.import_function(mix_sig(), 1);
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let ps = b.block_params(entry).to_vec();
+        let mut given: Vec<Value> = (0..6).map(|k| b.iconst(I64, k * 7919 + 1)).collect();
+        for v in &mut given {
+            *v = b.binary(BinaryOp::Imul, ps[4], *v);
+        }
+        let (zero, one, limit) = (b.iconst(I64, 0), b.iconst(I64, 1), b.iconst(I64, 9));
+        let (head, body, exit) = (b.create_block(), b.create_block(), b.create_block());
+        let (i, acc) = (b.append_block_param(head, I64), b.append_block_param(head, I64));
+        b.jump(head, &[zero, zero]);
+        b.switch_to_block(head);
+        let more = b.icmp(IntCC::Slt, i, limit);
+        b.brif(more, body, &[], exit, &[]);
+        b.switch_to_block(body);
+        let (mut vals, mut sum) = (given.clone(), acc);
+        for k in 0..12 {
+            let made = b.binary(BinaryOp::Iadd, vals[r.below(vals.len() as u64) as usize], sum);
+            vals.push(made);
+            if r.below(2) == 0 {
+                let x = vals[r.below(vals.len() as u64) as usize];
+                sum = b.call_fn(mix, &[x, ps[6], ps[3], ps[5]])[0];
+            }
+            let (x, y) = (vals[r.below(vals.len() as u64) as usize], vals[r.below(vals.len() as u64) as usize]);
+            let bits = b.iconst(I64, 1 << (k % 4));
+            let test = b.binary(BinaryOp::Band, if r.below(2) == 0 { i } else { x }, bits);
+            let test = b.icmp(IntCC::Eq, test, zero);
+            let (other, join) = (b.create_block(), b.create_block());
+            let new = b.append_block_param(join, I64);
+            b.brif(test, other, &[], join, &[sum]);
+            b.switch_to_block(other);
+            let got = b.call_fn(mix, &[sum, ps[6], ps[3], ps[5]])[0];
+            let test = b.binary(BinaryOp::Band, got, bits);
+            let test = b.icmp(IntCC::Eq, test, zero);
+            let inner = b.create_block();
+            b.brif(test, inner, &[], join, &[got]);
+            b.switch_to_block(inner);
+            let got = b.call_fn(mix, &[made, ps[6], ps[3], ps[5]])[0];
+            b.jump(join, &[got]);
+            b.switch_to_block(join);
+            sum = b.binary(BinaryOp::Bxor, new, made);
+            sum = b.binary(BinaryOp::Iadd, sum, x);
+            sum = b.binary(BinaryOp::Bxor, sum, y);
+        }
+        for &v in vals.iter().rev().step_by(2) {
+            sum = b.binary(BinaryOp::Iadd, sum, v);
+        }
+        let next = b.binary(BinaryOp::Iadd, i, one);
+        b.jump(head, &[next, sum]);
+        b.switch_to_block(exit);
+        b.ret(&[acc]);
+        b.finish();
+        for args in arg_sets().into_iter().take(2) {
+            check(&f, &args);
+        }
+    }
+}
+
 /// Loop-carried values of both classes live across a call on a cold path: the call saves the
 /// caller-saved registers they occupy instead of pushing them into callee-saved ones or spills.
 #[test]

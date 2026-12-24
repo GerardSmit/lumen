@@ -973,6 +973,7 @@ fn step_value(
         kind,
         UpdKind::PreInc | UpdKind::PostInc | UpdKind::IncDiscard
     );
+    let old = if matches!(old, Value::Num(_)) { old } else { i.to_numeric(old)? };
     Ok(match old {
         Value::BigInt(n) => {
             let new = match n.checked_step(inc) {

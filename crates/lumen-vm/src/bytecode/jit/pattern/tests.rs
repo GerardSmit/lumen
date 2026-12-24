@@ -306,7 +306,7 @@ impl Case {
         let differs = catch_unwind(AssertUnwindSafe(|| {
             self.inputs.iter().zip(all).find_map(|((input, width, opts), want)| {
                 let got = exec(&coded, input, *width, *opts);
-                (want.is_ok() && got.is_ok() && want != got).then(|| {
+                (want.is_ok() && want != got).then(|| {
                     format!("{input:X?} width {width} {opts:?}\n   matcher: {want:?}\n   code:    {got:?}")
                 })
             })
@@ -333,6 +333,19 @@ impl Case {
             }
             return self;
         }
+    }
+}
+
+/// In Python a round that takes nothing is the last: what follows then asks for its other ways, not for more rounds.
+#[test]
+fn lazy_rounds_that_take_nothing_end() {
+    let a = || Box::new(Node::Repeat(Box::new(Node::Char(0x61)), 0, Some(1), true));
+    for (min, max) in [(0, None), (1, None), (2, None), (0, Some(3)), (1, Some(200))] {
+        let node = Node::Concat(vec![Node::Repeat(a(), min, max, false), Node::Char(0x79)]);
+        let texts: [&[u32]; 5] = [&[], &[0x61], &[0x61, 0x61, 0x61], &[0x61, 0x61, 0x79], &[0x62, 0x79]];
+        let inputs = texts.map(|t| (t.to_vec(), 1, ExecOptions::default())).to_vec();
+        let case = Case { node, groups: 0, options: Options::python(), inputs };
+        assert_eq!(case.differs(&mut 0), None, "{min} to {max:?}");
     }
 }
 

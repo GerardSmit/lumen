@@ -248,7 +248,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         }
         let mut gone = analyze::RegSet::default();
         gone.range(a, a + i.b());
-        let live = self.live_at(body, next).minus(&gone);
+        let live = self.live_past(body, (at, next), gone);
         let past = (next, (i.c() == 2).then_some(a));
         let on = On::Past(past.0, past.1);
         self.leave_places(body, s, live, on, &operands)?;

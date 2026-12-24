@@ -159,7 +159,7 @@ pub(in crate::bytecode::jit::translate) struct Stretching {
     pub(super) choices: Vec<super::sorts::Choice>,
     pub(super) points: Vec<Point>,
     /// `analyze::live_before` of the prototypes run in place.
-    pub(super) lives: Vec<(*const u8, Vec<analyze::RegSet>)>,
+    pub(super) lives: Vec<(*const u8, (Vec<analyze::RegSet>, Vec<analyze::RegSet>))>,
     /// Instructions no stretch evaluates, and those that can only start one.
     shut: Vec<usize>,
     starts: Vec<usize>,
@@ -196,6 +196,8 @@ pub(in crate::bytecode::jit::translate) struct Stretching {
     pub(super) undecided: bool,
     /// Such loops, by their body and first pc.
     pub(super) open: Vec<(*const u8, usize)>,
+    /// The words of callees evaluated in place, at most.
+    pub(in crate::bytecode::jit::translate) room: usize,
 }
 
 /// See [`Stretching::enter`].
@@ -243,6 +245,7 @@ impl Stretching {
             deciding: false,
             undecided: false,
             open: Vec::new(),
+            room: MAX_CALLEE_WORDS,
         }
     }
 
@@ -573,6 +576,15 @@ pub(super) unsafe extern "C" fn other_field<L: Lang>(frame: *mut crate::bytecode
     leaf((*(*frame).interp).lang.cast(), obj, site.q, site.last as u32, site.cells)
 }
 
+/// [`Lang::JIT_LEAF_FIELD`] of the value of `w`, which something else keeps.
+// SAFETY: native code passes the language, an `Other` its payload owns and a word.
+pub(super) unsafe extern "C" fn field_of_word<L: Lang>(lang: *mut L, site: *const Other, w: u64) -> u64 {
+    let site = &*site;
+    let v = std::mem::ManuallyDrop::new(crate::bytecode::jit::words::value::<L>(w));
+    let leaf = L::JIT_LEAF_FIELD.unwrap_unchecked();
+    leaf(lang.cast(), std::ptr::from_ref(&*v).cast(), site.q, site.last as u32, site.cells)
+}
+
 /// `FieldSet::put` of [`Lang::JIT_FIELD`], counted.
 // SAFETY: as for `count_other`, with words for the values.
 pub(super) unsafe extern "C" fn other_put<L: Lang>(frame: *mut crate::bytecode::jit::Frame<L>, site: *const Other, on: u64, word: u64, name: u64) -> u64 {
@@ -748,7 +760,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         };
         let (facts, clean) = (self.facts.clone(), self.clean);
         self.stretch.on = true;
-        self.run(&body, State::new(self.n()), &mut { MAX_CALLEE_WORDS });
+        self.run(&body, State::new(self.n()), &mut { self.stretch.room });
         self.stretch.on = false;
         self.stretch.now = Now::of(self.p, false);
         (self.facts, self.clean) = (facts, clean);
@@ -798,7 +810,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.stretch.on = true;
         let mut entry = State { fresh: true, ..State::new(self.n()) };
         self.enter_lists(body, &mut entry.env);
-        for (b, s) in self.run(body, entry, &mut { MAX_CALLEE_WORDS }) {
+        for (b, s) in self.run(body, entry, &mut { self.stretch.room }) {
             if !self.stretch.stuck() && end(self, b, s).is_none() {
                 self.stretch.fail(self.stretch.step);
             }
@@ -1006,6 +1018,12 @@ impl<L: Lang> Tr<'_, '_, L> {
         let cause = self.stretch.cause(None, false);
         self.stretch.blamed.push((b, point, cause));
         b
+    }
+
+    /// Whether what was emitted since `kept`, for the instruction evaluated, has guards that may fail.
+    pub(super) fn may_fail(&self, kept: &Kept) -> bool {
+        let to = |b: Block| self.fb.is_reached(b);
+        self.stretch.now.bails.iter().any(|&(_, b)| to(b)) || self.stretch.blamed.iter().skip(kept.blamed).any(|&(b, ..)| to(b))
     }
 
     /// The block to go to where the branch `i` at `at` of `body` takes, in state `s`, a way it never
