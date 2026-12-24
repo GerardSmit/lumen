@@ -25,11 +25,12 @@ pub(crate) const ARRAY_CELLS: usize = 2;
 /// The element slots of the box of an array that is made empty ([`SlotClass::Array4`]).
 const ARRAY_SLOTS: usize = 4;
 /// Number of slot classes.
-pub(crate) const CLASSES: usize = 12;
+pub(crate) const CLASSES: usize = 13;
 /// Slot class names, by index (the `LUMEN_MEM_STATS` report).
 pub(crate) const CLASS_NAMES: [&str; CLASSES] = [
     "plain", "inline2", "inline4", "inline8", "array0", "array2", "array4", "inline6", "inline12", "inline16",
     "inline24", "inline32",
+    "inline48",
 ];
 
 const fn round_up(n: usize, align: usize) -> usize {
@@ -68,12 +69,12 @@ pub(super) const FUNCTION_OFF: usize = round_up(std::mem::size_of::<GcBox>(), st
 pub(super) const CAPTURED_OFF: usize = round_up(FUNCTION_OFF + std::mem::size_of::<UserCallable>(), std::mem::align_of::<Value>());
 /// The most values that a function captured and has in its box.
 #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
-pub(super) const CAPTURED_MAX: usize = (SlotClass::Inline32.size() - CAPTURED_OFF) / std::mem::size_of::<Value>();
+pub(super) const CAPTURED_MAX: usize = (SlotClass::Inline48.size() - CAPTURED_OFF) / std::mem::size_of::<Value>();
 /// From where the object of a function keeps the address of what it is of to that in its box.
 pub(super) const FUNCTION_AWAY: usize = FUNCTION_OFF - GC_VALUE_OFFSET - std::mem::offset_of!(Object, call) - Callable::HELD_AT;
 /// The bytes of the largest box.
 #[cfg(feature = "jit")]
-pub(super) const BOX_MAX: usize = SlotClass::Inline32.size();
+pub(super) const BOX_MAX: usize = SlotClass::Inline48.size();
 /// Alignment every slot start must satisfy (`GcPayload::SLOT_ALIGN`).
 pub(super) const SLOT_ALIGN_ALL: usize = max(SLOT_ALIGN, std::mem::align_of::<DenseBuffers>());
 
@@ -119,6 +120,8 @@ pub(super) enum SlotClass {
     Inline16 = 9,
     Inline24 = 10,
     Inline32 = 11,
+    /// Functions that captured many values.
+    Inline48 = 12,
 }
 
 /// Bytes per slot of each class, by class index (`GcPayload::SLOT_SIZES`).
@@ -135,6 +138,7 @@ pub(super) const SLOT_SIZES: [usize; CLASSES] = [
     SlotClass::Inline16.size(),
     SlotClass::Inline24.size(),
     SlotClass::Inline32.size(),
+    SlotClass::Inline48.size(),
 ];
 
 impl SlotClass {
@@ -149,6 +153,7 @@ impl SlotClass {
             SlotClass::Inline16 => inline_size(16),
             SlotClass::Inline24 => inline_size(24),
             SlotClass::Inline32 => inline_size(INLINE_PROPS_MAX),
+            SlotClass::Inline48 => inline_size(48),
             SlotClass::Array0 | SlotClass::Array2 | SlotClass::Array4 => {
                 array_size(self.array_slots())
             }
@@ -167,6 +172,7 @@ impl SlotClass {
             SlotClass::Inline16 => 16,
             SlotClass::Inline24 => 24,
             SlotClass::Inline32 => INLINE_PROPS_MAX,
+            SlotClass::Inline48 => 48,
             SlotClass::Array0 | SlotClass::Array2 | SlotClass::Array4 => ARRAY_CELLS,
         }
     }
@@ -209,8 +215,8 @@ impl SlotClass {
     pub(super) const fn function_for(n: usize) -> SlotClass {
         use SlotClass::*;
         const FITS: [SlotClass; CAPTURED_MAX + 1] = {
-            let by_size = [Inline2, Inline, Inline6, Inline8, Inline12, Inline16, Inline24, Inline32];
-            let (mut fits, mut n) = ([Inline32; CAPTURED_MAX + 1], 0);
+            let by_size = [Inline2, Inline, Inline6, Inline8, Inline12, Inline16, Inline24, Inline32, Inline48];
+            let (mut fits, mut n) = ([Inline48; CAPTURED_MAX + 1], 0);
             while n <= CAPTURED_MAX {
                 let mut k = 0;
                 while by_size[k].size() < CAPTURED_OFF + n * std::mem::size_of::<Value>() {
@@ -301,7 +307,7 @@ pub(super) fn captured(of: *mut UserCallable) -> *mut Value {
 const _: () = assert!(CLASSES <= lumen_vm::heap::MAX_CLASSES);
 const _: () = assert!(std::mem::align_of::<UserCallable>() <= SLOT_ALIGN_ALL && std::mem::align_of::<Value>() <= SLOT_ALIGN_ALL);
 const _: () = assert!(lumen_vm::heap::SLOTS_OFF.is_multiple_of(SLOT_ALIGN_ALL));
-const _: () = assert!(SlotClass::Inline32 as usize + 1 == CLASSES);
+const _: () = assert!(SlotClass::Inline48 as usize + 1 == CLASSES);
 // Inline storage must stay within `EntryVec`'s reach check (see `props::entries`).
 const _: () = assert!(INLINE_OFF <= 224);
 // The slots of a box lie behind the entry vector of its object (see `EntryVec`'s split mode).
