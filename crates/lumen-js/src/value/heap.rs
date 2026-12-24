@@ -58,7 +58,6 @@ const fn dense_off(cells: usize) -> usize {
 /// Offset of an array box's element sidecar.
 const DENSE_OFF: usize = dense_off(ARRAY_CELLS);
 /// Offset of the first element slot of an array box.
-#[cfg(feature = "jit")]
 pub(super) const ARRAY_ELEMENTS: usize = DENSE_OFF + std::mem::size_of::<DenseBuffers>();
 /// The most elements that an array which is made with them has in its box.
 pub(crate) const ARRAY_BOX_MAX: usize = (SlotClass::Inline32.size() - ARRAY_ELEMENTS) / std::mem::size_of::<PackedValue>();
