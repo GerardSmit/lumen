@@ -22,8 +22,8 @@ pub(crate) const INLINE_PROPS_WIDE: usize = 8;
 pub(crate) const INLINE_PROPS_MAX: usize = 32;
 /// Cells of an array box: its `length` and what attributes that has (more named keys spill to the heap).
 pub(crate) const ARRAY_CELLS: usize = 2;
-/// The most element slots an array box carries ([`SlotClass::Array4`]).
-pub(crate) const ARRAY_SLOTS_MAX: usize = 4;
+/// The element slots of the box of an array that is made empty ([`SlotClass::Array4`]).
+const ARRAY_SLOTS: usize = 4;
 /// Number of slot classes.
 pub(crate) const CLASSES: usize = 12;
 /// Slot class names, by index (the `LUMEN_MEM_STATS` report).
@@ -60,6 +60,8 @@ const DENSE_OFF: usize = dense_off(ARRAY_CELLS);
 /// Offset of the first element slot of an array box.
 #[cfg(feature = "jit")]
 pub(super) const ARRAY_ELEMENTS: usize = DENSE_OFF + std::mem::size_of::<DenseBuffers>();
+/// The most elements that an array which is made with them has in its box.
+pub(crate) const ARRAY_BOX_MAX: usize = (SlotClass::Inline32.size() - ARRAY_ELEMENTS) / std::mem::size_of::<PackedValue>();
 
 /// Offset of what a function is of in the box of its object.
 pub(super) const FUNCTION_OFF: usize = round_up(std::mem::size_of::<GcBox>(), std::mem::align_of::<UserCallable>());
@@ -106,7 +108,7 @@ pub(super) enum SlotClass {
     /// An [`Array0`](SlotClass::Array0) box followed by two element slots its packed elements
     /// start out in: a small array is one block.
     Array2 = 5,
-    /// As [`Array2`](SlotClass::Array2) with [`ARRAY_SLOTS_MAX`] element slots.
+    /// As [`Array2`](SlotClass::Array2) with [`ARRAY_SLOTS`] element slots.
     Array4 = 6,
     /// A [`GcBox`] followed by [`INLINE_PROPS_MID`] cells: objects of five or six
     /// properties (a six-field value class such as a matrix) without the two spare slots of
@@ -174,7 +176,7 @@ impl SlotClass {
     pub(super) const fn array_slots(self) -> usize {
         match self {
             SlotClass::Array2 => 2,
-            SlotClass::Array4 => ARRAY_SLOTS_MAX,
+            SlotClass::Array4 => ARRAY_SLOTS,
             _ => 0,
         }
     }
@@ -252,19 +254,17 @@ impl SlotClass {
         let (class, room) = const { table(CELLS) }[n.min(MOST)];
         (class, room as usize)
     }
-    /// The array class for `n` initial elements: the smallest whose slots hold them, and room
-    /// for a few pushes for an empty array. Longer arrays keep their elements on the heap.
+    /// The class for an array of `n` initial elements, and its element slots: the smallest that holds
+    /// them, and room for a few pushes for an empty array. More than [`ARRAY_BOX_MAX`] are kept elsewhere.
     #[inline(always)]
-    pub(super) const fn array_for(n: usize) -> SlotClass {
-        if n == 0 {
-            SlotClass::Array4
-        } else if n <= 2 {
-            SlotClass::Array2
-        } else if n <= ARRAY_SLOTS_MAX {
-            SlotClass::Array4
-        } else {
-            SlotClass::Array0
-        }
+    pub(super) fn array_for(n: usize) -> (SlotClass, usize) {
+        let class = match n {
+            1 | 2 => SlotClass::Array2,
+            0..=ARRAY_SLOTS => SlotClass::Array4,
+            _ if n > ARRAY_BOX_MAX => SlotClass::Array0,
+            _ => return Self::listed::<ARRAY_CELLS>(n),
+        };
+        (class, class.array_slots())
     }
 }
 
