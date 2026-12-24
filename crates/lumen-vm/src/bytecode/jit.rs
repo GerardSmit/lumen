@@ -78,7 +78,7 @@ use super::{Insn, Lang, Proto};
 use crate::exec::native;
 use crate::kind::Kinds;
 use crate::exec::tier::{
-    calls_enough, exit_kind, exit_pc, note_deopt, CompileSlot, Starvation, EXIT_ENTRY_FAIL, EXIT_RESUME, FIRST_LOOP_HEAT, LOOP_HEAT,
+    calls_enough, exit_kind, exit_pc, note_deopt, CompileSlot, Starvation, EXIT_ENTRY_FAIL, EXIT_RESUME, FIRST_LOOP_HEAT, FN_CALLS, LOOP_HEAT,
     EXIT_RETURN, EXIT_THROW, FS_CODE, FS_COLD, FS_COMPILING, FS_DEAD,
     FS_PENDING, MAX_COMPILES, MAX_ENTRY_FAILS, STARVED_BACKOFF,
 };
@@ -4179,7 +4179,7 @@ pub(super) fn left<L: Lang>(
                     ip.jit.loose_pcs.borrow_mut().extend(seen);
                     recompile(lang, th, ip, "surprises");
                 }
-            } else if code.as_ref().is_some_and(|n| n.osr_covers(pc)) && worn(ip, pc) {
+            } else if code.as_ref().is_some_and(|n| n.osr_covers(pc)) && !awaits_callee(lang, th, ip, inner.base as usize, pc) && worn(ip, pc) {
                 if log_enabled() {
                     let op = ip.insn(pc).and_then(|i| i.op());
                     log(format_args!("{}: native code keeps leaving its loop at pc {pc} ({op:?})", ip.label()));
@@ -4368,6 +4368,26 @@ fn worn<L: Lang>(p: &Proto<L>, pc: usize) -> bool {
         return often;
     }
     lose(p, leaving(p), p.jit.widened.get()) && wider(p)
+}
+
+/// Whether native code of `p` left at `pc` to call a function that has no native code yet, and will
+/// have: on a thread that may yield, native code only calls other native code. That is no wrong guess.
+/// The callee compiles as soon as enough of what it does was seen, as its calls cost its caller too.
+fn awaits_callee<L: Lang>(lang: &L, th: &Thread<L>, p: &Proto<L>, base: usize, pc: usize) -> bool {
+    if !matches!(lang.jit_mode(), JitMode::On | JitMode::Background) {
+        return false;
+    }
+    let Some(i) = p.insn(pc).filter(|i| i.op() == Some(Op::Call)) else { return false };
+    let Some(super::Callee::Closure(c)) = th.stack.get(base + i.a()).map(L::callee) else { return false };
+    let q: &Proto<L> = &c.proto;
+    if q.debug.locked() || q.jit.compiles.get() >= MAX_COMPILES || q.jit.starved.get().is_starved() {
+        return false;
+    }
+    let tier = &q.tier;
+    if tier.fstate.get() == FS_COLD && tier.calls.get() >= FN_CALLS {
+        tier.fstate.set(FS_PENDING);
+    }
+    matches!(tier.fstate.get(), FS_COLD | FS_PENDING | FS_COMPILING)
 }
 
 /// Drop `p`'s native code (running activations keep their `Rc`) and let the tier state decide
