@@ -347,6 +347,15 @@ pub trait Lang: Sized + 'static {
         a: Self::Value,
         b: Self::Value,
     ) -> Result<Self::Value, Self::Value>;
+    /// Whether there are values that [`Lang::counts_as`] gives a number for.
+    const COUNTS: bool = false;
+    /// The number that `v`, which is none, counts as for arithmetic, where that runs no code and throws
+    /// nothing. `adds`: for an addition, which may do something else with it.
+    #[inline(always)]
+    fn counts_as(&self, v: &Self::Value, adds: bool) -> Option<f64> {
+        let _ = (v, adds);
+        None
+    }
     /// Unary minus on a non-number.
     fn neg_slow(&mut self, th: &mut Thread<Self>, a: Self::Value) -> Result<Self::Value, Self::Value>;
 

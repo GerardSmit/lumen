@@ -573,6 +573,15 @@ pub(super) unsafe extern "C" fn other_field<L: Lang>(frame: *mut crate::bytecode
     leaf((*(*frame).interp).lang.cast(), obj, site.q, site.last as u32, site.cells)
 }
 
+/// [`Lang::JIT_LEAF_FIELD`] of the value of `w`, which something else keeps.
+// SAFETY: native code passes the language, an `Other` its payload owns and a word.
+pub(super) unsafe extern "C" fn field_of_word<L: Lang>(lang: *mut L, site: *const Other, w: u64) -> u64 {
+    let site = &*site;
+    let v = std::mem::ManuallyDrop::new(crate::bytecode::jit::words::value::<L>(w));
+    let leaf = L::JIT_LEAF_FIELD.unwrap_unchecked();
+    leaf(lang.cast(), std::ptr::from_ref(&*v).cast(), site.q, site.last as u32, site.cells)
+}
+
 /// `FieldSet::put` of [`Lang::JIT_FIELD`], counted.
 // SAFETY: as for `count_other`, with words for the values.
 pub(super) unsafe extern "C" fn other_put<L: Lang>(frame: *mut crate::bytecode::jit::Frame<L>, site: *const Other, on: u64, word: u64, name: u64) -> u64 {
@@ -1006,6 +1015,12 @@ impl<L: Lang> Tr<'_, '_, L> {
         let cause = self.stretch.cause(None, false);
         self.stretch.blamed.push((b, point, cause));
         b
+    }
+
+    /// Whether what was emitted since `kept`, for the instruction evaluated, has guards that may fail.
+    pub(super) fn may_fail(&self, kept: &Kept) -> bool {
+        let to = |b: Block| self.fb.is_reached(b);
+        self.stretch.now.bails.iter().any(|&(_, b)| to(b)) || self.stretch.blamed.iter().skip(kept.blamed).any(|&(b, ..)| to(b))
     }
 
     /// The block to go to where the branch `i` at `at` of `body` takes, in state `s`, a way it never

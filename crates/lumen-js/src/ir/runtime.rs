@@ -261,6 +261,7 @@ pub(crate) fn jit(insn: &lumen_vm::bytecode::Insn) -> lumen_vm::bytecode::jit::E
             // Only `undefined` (tag 0) and `null` (tag 2) stand for the global object.
             Some(Native::NilToGlobals) => return ExtJit::Move { dst: a, src: insn.b() as u8, deny: 1 << 0 | 1 << 2, holes: false },
             Some(Native::AllKeys) => return ExtJit::Leaf { writes: Some((a, 1)), leaf: all_keys_leaf },
+            Some(Native::TypeName) => return ExtJit::Leaf { writes: Some((a, 1)), leaf: type_name_leaf },
             Some(Native::HasAttribute) if c == 2 => return ExtJit::Leaf { writes: Some((a, 1)), leaf: contains_leaf },
             Some(Native::HasOwn) => {
                 return ExtJit::Leaf { writes: Some((a, 1)), leaf: own_leaf };
@@ -474,6 +475,27 @@ unsafe extern "C" fn define_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs:
     u32::from(!define_fast(&(*(lang as *const JsLang)).0, &*regs.add(a), &*regs.add(b), &*regs.add(c)))
 }
 
+/// What `typeof` gives for `v`: one of the texts that stay.
+fn type_name(i: &crate::interpreter::Interp, v: &Value) -> Value {
+    Value::Str(crate::jstr::type_name(if i.is_htmldda(v) { "undefined" } else { v.type_of() }))
+}
+
+/// [`Native::TypeName`] as an `ExtLeaf`.
+#[cfg(feature = "jit")]
+unsafe extern "C" fn type_name_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
+    let (a, b, _) = operands(proto, pc);
+    let regs = regs as *mut Value;
+    *regs.add(a) = type_name(&(*(lang as *const JsLang)).0, &*regs.add(b));
+    0
+}
+
+/// [`type_name_leaf`] on words.
+#[cfg(feature = "jit")]
+unsafe extern "C" fn type_name_word(lang: *mut u8, of: u64, _: u64, _: u64) -> u64 {
+    use crate::builtins::collections::{borrowed, kept_word};
+    kept_word(Some(type_name(&(*(lang as *const JsLang)).0, &borrowed(of))))
+}
+
 /// [`Native::AllKeys`] as an `ExtLeaf`.
 #[cfg(feature = "jit")]
 unsafe extern "C" fn all_keys_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
@@ -529,11 +551,13 @@ pub(crate) fn jit_words(insn: &lumen_vm::bytecode::Insn) -> Option<lumen_vm::byt
         caches: &[],
         ..CONTAINS
     };
+    const TYPE_NAME: WordFn = WordFn { call: type_name_word, inline: None, args: 0, least: 0, gives: WordGives::Kept, caches: &[], ..CONTAINS };
     const INSTANCE_OF: WordFn = WordFn { call: instance_of_word, inline: Some(instance_word), caches: &[], ..CONTAINS };
     let [a, b, c] = [insn.a(), insn.b(), insn.c()].map(|r| r as u8);
     let (call, on, with) = match insn.opcode() {
         code::NATIVE if insn.aux == Native::HasAttribute as u32 && c == 2 => (CONTAINS, b, b + 1),
         code::NATIVE if insn.aux == Native::AllKeys as u32 => (KEYS, b, 0),
+        code::NATIVE if insn.aux == Native::TypeName as u32 => (TYPE_NAME, b, 0),
         code::BINARY if is_instance_of(insn) => (INSTANCE_OF, b, c),
         code::BINARY => (CONTAINS, c, b),
         _ => return None,
@@ -2007,8 +2031,7 @@ fn native(l: &mut JsLang, which: Native, args: &[Value]) -> Result<Value, Value>
     let arg = |k: usize| args.get(k).cloned().unwrap_or_default();
     Ok(match which {
         Native::TypeName => {
-            let v = arg(0);
-            Value::str(if l.0.is_htmldda(&v) { "undefined" } else { v.type_of() })
+            type_name(&l.0, &arg(0))
         }
         Native::HasAttribute => {
             let r = l.0.binary("in", arg(1), arg(0));

@@ -292,6 +292,19 @@ fn other_truthy(v: &Value) -> Option<bool> {
     })
 }
 
+/// The number that the primitive value `v` counts as (see `Lang::counts_as`).
+fn plain_number(v: &Value, adds: bool) -> Option<f64> {
+    match v {
+        Value::Num(n) => Some(*n),
+        Value::Bool(b) => Some(f64::from(u8::from(*b))),
+        Value::Null => Some(0.0),
+        Value::Undefined => Some(f64::NAN),
+        // An addition joins it.
+        Value::Str(s) if !adds => Some(crate::eval::parse_number(s)),
+        _ => None,
+    }
+}
+
 impl Lang for JsLang {
     type Value = Value;
     type Ic = IcState;
@@ -684,6 +697,16 @@ impl Lang for JsLang {
         self.lift(r)
     }
 
+    const COUNTS: bool = true;
+
+    #[inline]
+    fn counts_as(&self, v: &Value, adds: bool) -> Option<f64> {
+        match v {
+            Value::Obj(o) if !adds => crate::builtins::date::counts_as(&self.0, o),
+            _ => plain_number(v, adds),
+        }
+    }
+
     fn neg_slow(&mut self, _: &mut JsThread, a: Value) -> Result<Value, Value> {
         let r = crate::native_ops::unary(&mut self.0, "-", a);
         self.lift(r)
@@ -714,7 +737,12 @@ impl Lang for JsLang {
         match op {
             CmpOp::Eq => Some(strict_equals(a, b)),
             CmpOp::Ne => Some(!strict_equals(a, b)),
-            _ => None,
+            _ => {
+                if let (Value::Str(a), Value::Str(b)) = (a, b) {
+                    return Some(op.holds(crate::jstr::cmp_units(a, b)));
+                }
+                Some(op.num(plain_number(a, false)?, plain_number(b, false)?))
+            }
         }
     }
 
@@ -862,7 +890,10 @@ impl Lang for JsLang {
     fn get_field_fast(&mut self, obj: &Value, name: &Value, ic: &Cell<IcState>) -> Option<Value> {
         match obj {
             Value::Obj(o) => Interp::ic_data_hit(obj, ic).or_else(|| self.other_field(o, name, ic)),
-            Value::Str(_) => self.0.ic_string_proto_hit(self.field_text(name), ic),
+            Value::Str(_) | Value::Num(_) | Value::Bool(_) => {
+                let name = self.field_text(name);
+                self.0.ic_string_proto_hit(name, ic).filter(|_| matches!(obj, Value::Str(_))).or_else(|| self.primitive_field(obj, name, ic))
+            }
             _ => None,
         }
     }
@@ -2181,9 +2212,13 @@ unsafe extern "C" fn leaf_field(lang: *mut u8, obj: *const u8, proto: *const u8,
     let hole = <crate::value::JsPack as PackSpec>::HOLE;
     let kept = |v: Value| crate::value::PackedValue::pack(v).bits();
     let i = &(*(lang as *const JsLang)).0;
-    // The object or its prototype keeps the value, so its word stays valid once the copy is released.
-    let Value::Obj(o) = &*(obj as *const Value) else { return hole };
     let cache = &*cells.cast();
+    let Value::Obj(o) = &*(obj as *const Value) else {
+        let Some(insn) = (*(proto as *const lumen_vm::bytecode::Proto<JsLang>)).insn(pc as usize) else { return hole };
+        let Some(name) = field_text(&*(proto as *const lumen_vm::bytecode::Proto<JsLang>), insn.k()) else { return hole };
+        return (*(lang as *mut JsLang)).primitive_field(&*(obj as *const Value), name, cache).map_or(hole, kept);
+    };
+    // The object or its prototype keeps the value, so its word stays valid once the copy is released.
     if let Some(word) = Interp::ic_own_word(o, cache) {
         return word;
     }

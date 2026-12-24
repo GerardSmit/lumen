@@ -7899,7 +7899,7 @@ pub(crate) fn array_index(n: f64) -> Option<u32> {
 
 /// Parse a string to a Number per the (simplified) StringToNumber grammar: trimmed, empty → 0,
 /// supports decimals, `Infinity`, and `0x`/`0o`/`0b` radix prefixes.
-fn parse_number(s: &str) -> f64 {
+pub(crate) fn parse_number(s: &str) -> f64 {
     // Plain decimal digits (ids, ports, counts): exact below 2^53, no trimming or validation.
     let b = s.as_bytes();
     if !b.is_empty() && b.len() <= 15 && b.iter().all(u8::is_ascii_digit) {

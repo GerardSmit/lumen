@@ -38,7 +38,7 @@ macro_rules! programs {
 
 programs! {
     absent_fields added_elements argument_lists bound_functions chosen_elements converted_objects
-    counted_results deep_objects element_searches instances iterators joined_texts lists_with_holes
-    math_arguments names_visited numbered_literals scopes_apart setters super_lookups text_numbers
-    text_parts truths
+    counted_as_numbers counted_results deep_objects element_searches instances iterators
+    joined_texts lengths_and_signs lists_with_holes math_arguments names_visited numbered_literals
+    primitive_fields scopes_apart setters super_lookups text_numbers text_parts truths
 }
