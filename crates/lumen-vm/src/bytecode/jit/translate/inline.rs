@@ -1018,6 +1018,21 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         loop {
             self.begin_at(body, at);
             let mut edges = ways.pending.remove(&at).unwrap_or_default();
+            // Planning does not get to a return behind a way that is rare as a rule. A stretch ends there.
+            if own && q.insn(at).is_some_and(|i| i.op() == Some(Op::Return)) {
+                if let Some(s) = cur.take() {
+                    let b = self.fb.create_block();
+                    self.fb.jump(b, &[]);
+                    edges.push((b, s));
+                }
+                self.stretch.holes.push(self.an.index(at));
+                ways.leaves.entry(at).or_default().extend(edges);
+                match ways.next_reached() {
+                    Some(t) => at = t,
+                    None => break,
+                }
+                continue;
+            }
             if !edges.is_empty() && edges.len() < MOST_RETURNS && q.insn(at).is_some_and(|i| i.op() == Some(Op::Return)) {
                 if let Some(s) = cur.take() {
                     let b = self.fb.create_block();
