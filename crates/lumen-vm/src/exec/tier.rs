@@ -120,7 +120,7 @@ const FN_CALLS_PER_OP: u32 = 64;
 /// takes is about what a compile costs the program, most of which is done on other threads.
 const FN_WORK: u32 = 100_000;
 /// The least calls before that, so that most of what it does has been seen.
-const FN_CALLS: u32 = 64;
+pub const FN_CALLS: u32 = 64;
 /// What entering the interpreter for a call takes, in words it runs.
 const FN_ENTRY: u32 = 48;
 

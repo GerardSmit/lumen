@@ -1254,6 +1254,15 @@ impl Lang for Runtime {
         self.lr(r)
     }
 
+    const COUNTS: bool = true;
+
+    fn counts_as(&self, v: &Value, _: bool) -> Option<f64> {
+        match v {
+            Value::Str(_) => ops::to_number(v),
+            _ => None,
+        }
+    }
+
     fn neg_slow(&mut self, th: &mut VmThread, a: Value) -> Result<Value, Value> {
         self.th = th;
         let r = ops::unm(self, &a);

@@ -49,7 +49,7 @@ impl RegSet {
         s.range(0, n);
         s
     }
-    fn from_one(r: usize) -> RegSet {
+    pub(super) fn from_one(r: usize) -> RegSet {
         let mut s = RegSet::default();
         s.insert(r);
         s
@@ -273,7 +273,7 @@ fn read_mixed<L: Lang>(p: &Frozen<L>, pc: usize, insn: &Insn) -> bool {
 
 /// Whether the interpreter saw the read `insn` at `pc` produce numbers and nothing else: such a
 /// read is speculated on whatever consumes it (a value kept in a variable across a loop, say).
-fn read_numbers<L: Lang>(p: &Frozen<L>, pc: usize, insn: &Insn) -> bool {
+pub(super) fn read_numbers<L: Lang>(p: &Frozen<L>, pc: usize, insn: &Insn) -> bool {
     L::KIND_FEEDBACK && p.jit.feedback(pc + insn.len as usize - 1) & (super::FB_NUM | super::FB_OTHER) == super::FB_NUM
 }
 
@@ -1008,8 +1008,8 @@ fn catch_of_each<L: Lang>(p: &Frozen<L>, insns: &[(usize, Insn)]) -> Option<Vec<
 }
 
 /// The registers of `p` read later, before the instruction at each pc: also where an exception goes on
-/// that comes out of it.
-pub(super) fn live_before<L: Lang>(p: &Frozen<L>) -> Vec<RegSet> {
+/// that comes out of it. And those among them that are read where the exception goes on.
+pub(super) fn live_before<L: Lang>(p: &Frozen<L>) -> (Vec<RegSet>, Vec<RegSet>) {
     let n = p.max_stack as usize;
     let insns: Vec<(usize, Insn)> = p.insns().collect();
     let raises = |i: &Insn| i.op().is_none() && L::ext_raises(i);
@@ -1017,6 +1017,7 @@ pub(super) fn live_before<L: Lang>(p: &Frozen<L>) -> Vec<RegSet> {
     let catches: Vec<(usize, usize)> = insns.iter().filter_map(push).collect();
     let inner = if catches.is_empty() { None } else { catch_of_each(p, &insns) };
     let mut live = vec![RegSet::default(); p.code.len() + 1];
+    let mut caught = if catches.is_empty() { Vec::new() } else { live.clone() };
     loop {
         let mut changed = false;
         for (k, (pc, i)) in insns.iter().enumerate().rev() {
@@ -1028,12 +1029,13 @@ pub(super) fn live_before<L: Lang>(p: &Frozen<L>) -> Vec<RegSet> {
                 let mut there = live.get(catch).copied().unwrap_or_default();
                 there.remove(reg);
                 before = before.union(&there);
+                caught[*pc] = caught[*pc].union(&there);
             }
             changed |= before != live[*pc];
             live[*pc] = before;
         }
         if !changed {
-            return live;
+            return (live, caught);
         }
     }
 }
@@ -1520,35 +1522,30 @@ pub(crate) fn analyze<L: Lang>(p: &Frozen<L>, spec: &JitSpec, assume: Assume<'_>
         predict_boxed_arithmetic(p, spec, &insns, &flows, &at, &uk, &mut live_in, assume.widen_pcs);
         debug_assert!(live_in.iter().all(|s| *s == RegSet::default()));
     }
-    let live_out_of = |k: usize, live_in: &[RegSet], catch_live: &RegSet| {
-        let mut out = RegSet::default();
-        for &s in &flows[k].0 {
-            out = out.union(&live_in[at[s] as usize]);
-        }
+    // What the handler reads that a throw of an instruction goes on at.
+    let live_thrown = |k: usize, live_in: &[RegSet], catch_live: &RegSet| {
         let i = &insns[k].1;
         match &regions {
             // Inside a handler's region any instruction may end in a throw: a native exit there
             // can resume an interpreter that throws.
             Some(h) if h[k] != NONE => {
                 let h = h[k] as usize;
-                out = out.union(&live_in[h].minus(&caught[h]));
+                live_in[h].minus(&caught[h])
             }
-            Some(_) => {}
-            None if !catches.is_empty() && i.op().is_none_or(|op| op.has(flags::SLOW) || op.has(flags::CALL)) => {
-                out = out.union(catch_live)
-            }
-            None => {}
+            None if !catches.is_empty() && i.op().is_none_or(|op| op.has(flags::SLOW) || op.has(flags::CALL)) => *catch_live,
+            _ => RegSet::default(),
         }
-        out
+    };
+    let live_next = |k: usize, live_in: &[RegSet]| {
+        flows[k].0.iter().fold(RegSet::default(), |out, &s| out.union(&live_in[at[s] as usize]))
     };
     loop {
         let mut changed = false;
         for k in (0..count).rev() {
-            let out = live_out_of(k, &live_in, &catch_live);
             let (u, kill) = &uk[k];
-            let inn = u.union(&out.minus(kill));
-            // A failed call does not define its normal result. On the
-            // exceptional edge only the catch register is overwritten.
+            // An instruction that throws leaves what it would have written as it was: of what the handler
+            // reads, only the register of the exception is written on the way.
+            let inn = u.union(&live_next(k, &live_in).minus(kill)).union(&live_thrown(k, &live_in, &catch_live));
             if inn != live_in[k] {
                 live_in[k] = inn;
                 if !catches.is_empty() && catches[k] {
@@ -1561,7 +1558,7 @@ pub(crate) fn analyze<L: Lang>(p: &Frozen<L>, spec: &JitSpec, assume: Assume<'_>
             break;
         }
     }
-    let live_out: Vec<RegSet> = (0..count).map(|k| live_out_of(k, &live_in, &catch_live)).collect();
+    let live_out: Vec<RegSet> = (0..count).map(|k| live_next(k, &live_in).union(&live_thrown(k, &live_in, &catch_live))).collect();
 
     // Values: each register write, and each register live at an entry. Values that meet where
     // their register is live form a web; each web gets one kind.

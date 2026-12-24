@@ -138,7 +138,7 @@ struct Held {
     /// The value is in the register at the start and at the end of the node.
     enters: bool,
     leaves: bool,
-    /// It is stored on the ways out of the piece, not where it is made.
+    /// It is stored on the ways out of the piece, not where it is made. Where the node loads it, it is not.
     stores: bool,
 }
 
@@ -596,7 +596,9 @@ pub(super) fn split<I: MachInst>(input: &Input<'_, I>, assigned: &mut [Vec<(u32,
                     let g = root(up, n as u32);
                     let (of, s) = (&groups[g as usize], &spots[n]);
                     if of.gain > 0.5 {
-                        picked.push((g, n as u32, s.ins != 0, s.outs != 0 || of.stores && s.leaving));
+                        // One that loads the value has it in the slot as well.
+                        let stores = of.stores && (s.ins != 0 || live[n].made);
+                        picked.push((g, n as u32, s.ins != 0, s.outs != 0 || stores && s.leaving));
                     }
                 }
                 picked[first..].sort_by_key(|p| p.0);
@@ -628,7 +630,7 @@ pub(super) fn split<I: MachInst>(input: &Input<'_, I>, assigned: &mut [Vec<(u32,
                     list.insert(k, (start, end, v));
                     busy[l.node as usize] |= 1 << bit;
                     found.push((v, Piece { start, end, reg: p.reg }));
-                    held[n as usize] = Held { reg: Some(p.reg), enters, leaves, stores: p.stores };
+                    held[n as usize] = Held { reg: Some(p.reg), enters, leaves, stores: p.stores && (enters || l.made) };
                 }
             }
             if !taken || live[1..].iter().zip(&held[1..]).all(|(l, h)| h.reg.is_some() || l.gain < 1.0) {

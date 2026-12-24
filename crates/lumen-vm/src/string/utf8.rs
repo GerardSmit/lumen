@@ -254,7 +254,7 @@ impl Utf8Str {
     }
 
     /// All of `parts` concatenated, `None` when a smuggled surrogate pair would form across a
-    /// seam. A long first part (a growing accumulator in `s = s + a + b`) stays a lazy
+    /// seam. A long part at either end (a growing accumulator in `s = s + a + b`) stays a lazy
     /// concatenation with the rest; everything else is one allocation.
     pub fn concat_all(parts: &[&Utf8Str]) -> Option<Utf8Str> {
         if parts.windows(2).any(|w| w[0].last_high() && w[1].first_low()) {

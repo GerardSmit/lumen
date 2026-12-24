@@ -444,6 +444,19 @@ impl CmpOp {
         })
     }
 
+    /// Whether it holds for two values of which the first is `order` to the second.
+    #[inline(always)]
+    pub fn holds(self, order: core::cmp::Ordering) -> bool {
+        match self {
+            CmpOp::Eq => order.is_eq(),
+            CmpOp::Ne => order.is_ne(),
+            CmpOp::Lt => order.is_lt(),
+            CmpOp::Le => order.is_le(),
+            CmpOp::Gt => order.is_gt(),
+            CmpOp::Ge => order.is_ge(),
+        }
+    }
+
     /// IEEE comparison of two numbers.
     #[inline(always)]
     pub fn num(self, a: f64, b: f64) -> bool {

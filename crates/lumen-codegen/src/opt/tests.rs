@@ -763,6 +763,78 @@ fn canonical_addresses_and_whole_cells_block_unsafe_forwarding() {
     assert!(memory::disjoint(I64, -8, 8, 1, 0, 8));
 }
 
+/// A pointer is one address with what a mask or a sum leaves of it, whether it had the upper bits of a word
+/// ([`Function::top`]) or not.
+#[test]
+fn upper_bits_of_a_word_do_not_tell_addresses_apart() {
+    let top = 0xfffcu64;
+    let mut f = build(&[I64, I64, I64], &[I64], |b, a| {
+        let flags = MemFlags::new(AliasClass::STACK);
+        let mask = b.iconst(I64, (1 << 48) - 1);
+        let masked = b.binary(Band, a[0], mask);
+        b.store_with(MemKind::I64, masked, a[1], 0, flags);
+        b.store_with(MemKind::I64, a[0], a[2], 0, flags);
+        let out = b.load_with(MemKind::I64, masked, 0, flags);
+        b.ret(&[out]);
+    });
+    f.top = Some((48, top));
+    let out = optimized(&f, OptLevel::Speed, &[vec![8, 1, 2], vec![16, 345, 7]]);
+    assert_eq!(count(&out, |d| matches!(d, InstData::Load { .. })), 0);
+
+    let f = {
+        let mut f = build(&[I64, I64, I64], &[I64], |b, a| {
+            let flags = MemFlags::new(AliasClass::STACK);
+            let (mask, less) = (b.iconst(I64, (1 << 48) - 1), b.iconst(I64, ((top << 48) as i64).wrapping_neg()));
+            let (masked, sum) = (b.binary(Band, a[0], mask), b.binary(Iadd, a[0], less));
+            b.store_with(MemKind::I64, masked, a[1], 0, flags);
+            b.store_with(MemKind::I64, sum, a[2], 0, flags);
+            let out = b.load_with(MemKind::I64, masked, 0, flags);
+            b.ret(&[out]);
+        });
+        f.top = Some((48, top));
+        f
+    };
+    optimized(&f, OptLevel::Speed, &[vec![top << 48 | 8, 1, 2]]);
+}
+
+/// What a loop keeps in a register is read and written back at an address, never at the word that it was
+/// taken from.
+#[test]
+fn memory_kept_over_a_loop_is_not_accessed_at_a_word() {
+    let top = 0xfffcu64;
+    for sum in [false, true] {
+        let mut f = build(&[I64, I64], &[I64], |b, a| {
+            let flags = MemFlags::new(AliasClass::STACK).notrap().writeback();
+            let addr = if sum {
+                let less = b.iconst(I64, ((top << 48) as i64).wrapping_neg());
+                b.binary(Iadd, a[0], less)
+            } else {
+                let mask = b.iconst(I64, (1 << 48) - 1);
+                b.binary(Band, a[0], mask)
+            };
+            let (head, body, end) = (b.create_block(), b.create_block(), b.create_block());
+            let left = b.append_block_param(head, I64);
+            b.jump(head, &[a[1]]);
+            b.switch_to_block(head);
+            let zero = b.iconst(I64, 0);
+            let more = b.icmp(IntCC::Ne, left, zero);
+            b.brif(more, body, &[], end, &[]);
+            b.switch_to_block(body);
+            let v = b.load_with(MemKind::I64, addr, 8, flags);
+            let v = b.binary(Iadd, v, left);
+            b.store_with(MemKind::I64, addr, v, 8, flags);
+            let one = b.iconst(I64, 1);
+            let less = b.binary(Isub, left, one);
+            b.jump(head, &[less]);
+            b.switch_to_block(end);
+            let out = b.load_with(MemKind::I64, addr, 8, flags);
+            b.ret(&[out]);
+        });
+        f.top = Some((48, top));
+        all(&f, &[vec![top << 48 | 16, 0], vec![top << 48 | 16, 5]]);
+    }
+}
+
 #[test]
 fn private_fields_become_ssa_across_merges_and_loops() {
     let f = build(&[I64, I32, I32], &[I32], |b, a| {

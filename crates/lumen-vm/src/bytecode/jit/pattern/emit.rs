@@ -980,6 +980,8 @@ impl Emit<'_> {
         let kept = self.kept.len();
         let (pos, zero) = (self.place(at), self.num(0));
         let (to, count) = (self.keep(pos), self.keep(zero));
+        // Whether the round before took nothing and so was the last: only its other ways are left then.
+        let done = (!js && !greedy && body.least == 0).then(|| self.keep(zero));
         let (head, round, miss, out) = (self.block(), self.block(), self.block(), self.block());
         // Where the round before is entered again.
         let back = self.block();
@@ -1051,7 +1053,14 @@ impl Emit<'_> {
         self.b.def_var(count, n);
         self.b.def_var(to, pos);
         match none {
-            Some(some) => self.b.brif(some, head, &[], out, &[]),
+            Some(some) => {
+                if let Some(done) = done {
+                    let (one, zero) = (self.num(1), self.num(0));
+                    let none = self.b.select(some, zero, one);
+                    self.b.def_var(done, none);
+                }
+                self.b.brif(some, head, &[], out, &[])
+            }
             None => self.b.jump(head, &[]),
         }
 
@@ -1106,7 +1115,14 @@ impl Emit<'_> {
         if !greedy {
             self.at(more);
             self.step();
-            self.b.jump(round, &[]);
+            match done {
+                Some(done) => {
+                    let done = self.b.use_var(done);
+                    let done = self.cmp(IntCC::Ne, done, 0);
+                    self.b.brif(done, back, &[], round, &[]);
+                }
+                None => self.b.jump(round, &[]),
+            }
         }
         let more = if greedy && ends {
             self.kept.truncate(kept);

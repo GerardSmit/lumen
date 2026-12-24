@@ -274,6 +274,39 @@ impl Interp {
             && holds(self.lang.aip_next.get(&ab.props, "next"), next)
     }
 
+    /// Whether iterating `o`, the `arguments` of a call or a typed array, runs no code and is exactly the
+    /// intrinsic Array Iterator over it.
+    pub(crate) fn plain_list_iteration(&self, o: &Gc) -> bool {
+        // SAFETY (all unguarded borrows here): pure reads; nothing below can borrow mutably.
+        let Ok(b) = (unsafe { o.try_borrow_unguarded() }) else { return false };
+        let (listed, view) = (b.exotic == Exotic::Arguments && b.ic_plain.get(), b.exotic == Exotic::None && !b.ic_plain.get());
+        if !listed && !(view && self.typed_arrays.contains_key(&(Gc::as_ptr(o) as usize)) && self.ta_meta_intrinsic(b, 0)) {
+            return false;
+        }
+        let (Some((values, next, aip)), Some(key)) = (self.iter_intrinsics(), self.iter_sym_key()) else { return false };
+        let find = |props: &crate::value::Props| props.get(&key).map(|p| (!p.accessor()).then(|| p.value()));
+        let mut found = find(&b.props);
+        let mut above = b.proto.clone();
+        while let (None, Some(p)) = (&found, &above) {
+            let Ok(b) = (unsafe { p.try_borrow_unguarded() }) else { return false };
+            if !b.ic_plain.get() {
+                return false;
+            }
+            found = find(&b.props);
+            let up = b.proto.clone();
+            above = up;
+        }
+        let Some(Some(Value::Obj(f))) = found else { return false };
+        let usual = match listed {
+            true => Gc::as_ptr(&f) as usize == values,
+            false => matches!(f.borrow().call, crate::value::Callable::Native(f) if crate::builtins::typedarray::gives_values(f)),
+        };
+        // SAFETY: `aip` points into the memo, which is not replaced during this call.
+        usual && unsafe { (*aip).try_borrow_unguarded() }.is_ok_and(|ab| {
+            ab.ic_plain.get() && matches!(ab.exotic, Exotic::None) && holds(self.lang.aip_next.get(&ab.props, "next"), next)
+        })
+    }
+
     /// Whether an Array Iterator fresh from [`Interp::new_array_iterator`] (no own `return`)
     /// has no `return` method anywhere on its prototype chain — IteratorClose is then a no-op.
     pub(crate) fn array_iter_return_absent(&self) -> bool {
@@ -524,6 +557,7 @@ impl Interp {
         }
         let mut cur = b.proto.clone();
         let mut depth = 0;
+        let mut showing = 0;
         while let Some(p) = cur {
             depth += 1;
             if depth > 16 || Gc::ptr_eq(&p, o) {
@@ -538,14 +572,42 @@ impl Interp {
             }
             for (k, prop) in pb.props.iter_named() {
                 if prop.enumerable() && !Interp::is_sym_key(k) && !Interp::is_private_key(k) {
-                    return None;
+                    showing = depth;
+                    break;
                 }
             }
             cur = pb.proto.clone();
         }
+        let mut out = self.own_shown(&b)?;
+        let mut below = vec![o.clone()];
+        for _ in 0..showing {
+            let p = below.last()?.borrow().proto.clone()?;
+            let pb = p.borrow();
+            for key in self.named_enum_keys(&pb)? {
+                let Value::Str(name) = &key else { return None };
+                // One that does not show still hides those of the same name above it.
+                if !below.iter().any(|o| o.borrow().props.get(name.as_str()).is_some()) {
+                    out.push(key);
+                }
+            }
+            drop(pb);
+            below.push(p);
+        }
+        Some(out)
+    }
+
+    /// The names of the enumerable own properties of `b`, elements first.
+    fn own_shown(&self, b: &crate::value::Object) -> Option<Vec<Value>> {
         if !b.props.all_named() && has_elements(&b.props) {
             // Index keys first (ascending), then named keys: the reflection order, filtered.
             let mut out = Vec::new();
+            if let Some((elements, named)) = b.props.only_packed().zip(self.named_enum_keys(b)) {
+                out.reserve(elements.len() + named.len());
+                let there = (0..elements.len()).filter(|&n| !elements[n].is_hole());
+                out.extend(there.map(|n| Value::Str(crate::value::index_text(n))));
+                out.extend(named);
+                return Some(out);
+            }
             for k in b.props.ordered_keys() {
                 if Interp::is_sym_key(&k) || Interp::is_private_key(&k) {
                     continue;
@@ -556,7 +618,7 @@ impl Interp {
             }
             return Some(out);
         }
-        self.named_enum_keys(&b)
+        self.named_enum_keys(b)
     }
 
     /// `Object.keys(o)` of a plain ordinary object without elements: its own enumerable string

@@ -357,12 +357,25 @@ pub(super) unsafe fn arith_miss<L: Lang>(
             return Ok(());
         }
     }
-    let v = arith_slow(lang, th, after, op, (*x).clone(), (*y).clone());
+    let v = match (number_of(lang, &*x, op == ArithOp::Add), number_of(lang, &*y, op == ArithOp::Add)) {
+        (Some(p), Some(q)) if !L::HAS_INT => L::arith_num(op, p, q).map(L::from_num),
+        _ => None,
+    };
+    let v = match v {
+        Some(v) => Ok(v),
+        None => arith_slow(lang, th, after, op, (*x).clone(), (*y).clone()),
+    };
     #[cfg(feature = "jit")]
     if let (true, Ok(v), Some(f)) = (L::KIND_FEEDBACK, &v, th.frames.last()) {
         f.proto().jit.note_kind::<L>(after - 1, v);
     }
     settle(th, regs, a, v)
+}
+
+/// The number that `v` is or [counts as](Lang::counts_as).
+#[inline(always)]
+pub(super) fn number_of<L: Lang>(lang: &L, v: &L::Value, adds: bool) -> Option<f64> {
+    L::num(v).or_else(|| lang.counts_as(v, adds))
 }
 
 /// `R(a) = -R(b)`.
@@ -376,7 +389,7 @@ pub(super) unsafe fn neg<L: Lang>(
     at: impl FnOnce() -> usize,
 ) -> Done<L::Value> {
     let x = &*(*regs).add(b);
-    if let Some(n) = L::num(x) {
+    if let Some(n) = number_of(lang, x, false) {
         put::<L>((*regs).add(a), L::from_num(-n));
         return Ok(());
     }

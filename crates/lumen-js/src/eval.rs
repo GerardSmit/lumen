@@ -1615,6 +1615,15 @@ impl Interp {
             Value::Obj(o) if self.pristine_array_iteration(o) => {
                 return self.pristine_array_values(v, o);
             }
+            Value::Obj(o) if self.plain_list_iteration(o) => {
+                let mut out = Vec::new();
+                while let Some(value) = crate::builtins::array_iterator::step_at(self, v, out.len() as f64).map_err(Abrupt::Throw)? {
+                    self.poll_native(out.len())?;
+                    self.check_grow(&out)?;
+                    out.push(value);
+                }
+                return Ok(out);
+            }
             _ => {}
         }
         // General iterator protocol.
@@ -6350,6 +6359,7 @@ impl Interp {
         // Resolve the reference once, then GetValue/PutValue through it (spec Reference semantics).
         let mut lref = self.resolve_reference(arg, env)?;
         let old = self.get_reference(&mut lref)?;
+        let old = self.to_numeric(old)?;
         if let Value::BigInt(n) = old {
             let new = match n.checked_step(op == "++") {
                 Ok(v) => v,
@@ -7263,6 +7273,15 @@ impl Interp {
         }
     }
 
+    /// ToNumeric: a BigInt stays one, also out of an object.
+    pub(crate) fn to_numeric(&mut self, v: Value) -> Result<Value, Abrupt> {
+        let v = if matches!(v, Value::Obj(_)) { self.to_primitive(&v, Hint::Number)? } else { v };
+        Ok(match v {
+            Value::BigInt(_) => v,
+            v => Value::Num(self.to_number(&v)?),
+        })
+    }
+
     pub fn to_number(&mut self, v: &Value) -> Result<f64, Abrupt> {
         Ok(match v {
             Value::Undefined | Value::Empty => f64::NAN,
@@ -7386,22 +7405,17 @@ impl Interp {
         Ok(KeyStr::Str(self.to_string(&prim)?))
     }
 
-    /// The internal property key for a well-known symbol (e.g. `Symbol.toPrimitive`).
-    fn well_known_sym_key(&self, name: &str) -> Option<crate::lstr::LStr> {
-        let sym = self
-            .global
-            .borrow()
-            .props
-            .get("Symbol")
-            .map(|p| p.value())?;
-        if let Value::Obj(o) = sym {
-            if let Some(p) = o.borrow().props.get(name) {
-                if let Value::Sym(d) = p.value() {
-                    return Some(Interp::sym_key(&d));
-                }
-            }
+    /// The value of `o[Symbol.toPrimitive]`, when finding it runs no code.
+    pub(crate) fn conversion(&self, o: &Gc) -> Option<Option<Value>> {
+        match self.wk_syms.get(TO_PRIMITIVE) {
+            Some((_, Value::Sym(symbol), _)) => self.find_symbol(o, symbol, |p| p.value()),
+            _ => None,
         }
-        None
+    }
+
+    /// The value of the method `name` of `o`, one of [`crate::jstr::METHOD_NAMES`], when finding it runs no code.
+    pub(crate) fn found_text(&self, o: &Gc, name: &str) -> Option<Option<Value>> {
+        self.find_str(o, &crate::jstr::method_name(name)?, |p| p.value())
     }
 
     pub(crate) fn to_primitive(&mut self, v: &Value, hint: Hint) -> Result<Value, Abrupt> {
@@ -7409,14 +7423,20 @@ impl Interp {
             Value::Obj(o) => o.clone(),
             _ => return Ok(v.clone()),
         };
+        let mut first_text = matches!(hint, Hint::String);
         // A `@@toPrimitive` method takes precedence over valueOf/toString.
-        if let Some(key) = self.well_known_sym_key("toPrimitive") {
-            let f = self.get_member(&Value::Obj(obj.clone()), &key)?;
+        if let Some(Value::Sym(symbol)) = self.wk_syms.get(TO_PRIMITIVE).map(|s| s.1.clone()) {
+            let f = match self.conversion(&obj) {
+                Some(found) => found.unwrap_or(Value::Undefined),
+                None => self.get_member(v, &symbol.key)?,
+            };
             // GetMethod: a present-but-non-callable @@toPrimitive (not undefined/null) is a TypeError.
             if !matches!(f, Value::Undefined | Value::Null) && !f.is_callable() {
                 return Err(self.throw("TypeError", "@@toPrimitive is not callable"));
             }
-            if f.is_callable() {
+            if f.as_obj().is_some_and(crate::builtins::date::converts_dates) {
+                first_text = !matches!(hint, Hint::Number);
+            } else if f.is_callable() {
                 let hint_str = match hint {
                     Hint::String => "string",
                     Hint::Number => "number",
@@ -7431,12 +7451,17 @@ impl Interp {
                 return Ok(r);
             }
         }
-        let order: [&str; 2] = match hint {
-            Hint::String => ["toString", "valueOf"],
-            _ => ["valueOf", "toString"],
-        };
+        let order: [&str; 2] = if first_text { ["toString", "valueOf"] } else { ["valueOf", "toString"] };
         for method in order {
-            let f = self.get_member(&Value::Obj(obj.clone()), method)?;
+            let f = match self.found_text(&obj, method) {
+                Some(found) => found.unwrap_or(Value::Undefined),
+                None => self.get_member(v, method)?,
+            };
+            match f.as_obj().and_then(|f| crate::builtins::converts(f, &obj)) {
+                Some(Some(value)) => return Ok(value),
+                Some(None) => continue,
+                None => {}
+            }
             if f.is_callable() {
                 let r = self.call(f, v.clone(), &[])?;
                 if !matches!(r, Value::Obj(_)) {
@@ -7596,6 +7621,9 @@ fn opt_obj(o: &Option<Gc>) -> Value {
         None => Value::Undefined,
     }
 }
+
+/// Where `Symbol.toPrimitive` is in [`Interp::wk_syms`].
+const TO_PRIMITIVE: usize = 10;
 
 /// The synthesized default derived constructor's rest parameter: a name no source text can
 /// spell, so the only spread of it is the constructor's own `super(...)`, which passes the
@@ -7880,7 +7908,7 @@ pub(crate) fn array_index(n: f64) -> Option<u32> {
 
 /// Parse a string to a Number per the (simplified) StringToNumber grammar: trimmed, empty → 0,
 /// supports decimals, `Infinity`, and `0x`/`0o`/`0b` radix prefixes.
-fn parse_number(s: &str) -> f64 {
+pub(crate) fn parse_number(s: &str) -> f64 {
     // Plain decimal digits (ids, ports, counts): exact below 2^53, no trimming or validation.
     let b = s.as_bytes();
     if !b.is_empty() && b.len() <= 15 && b.iter().all(u8::is_ascii_digit) {

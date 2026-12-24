@@ -164,12 +164,13 @@ impl Interp {
         })
     }
 
-    /// `length` of the Array or TypedArray `o` where nothing on the way of the read can run code.
+    /// `length` of the Array, TypedArray or `arguments` `o` where nothing on the way of the read can run code.
     pub(crate) fn plain_length(&self, o: &Gc) -> Option<Value> {
         // SAFETY: pure reads; nothing below can borrow mutably.
         let b = unsafe { o.try_borrow_unguarded() }.ok()?;
         match b.exotic {
             Exotic::Array if b.ic_plain.get() => b.props.length_property().filter(|p| !p.accessor()).map(|p| p.value()),
+            Exotic::Arguments => b.props.get("length").filter(|p| !p.accessor()).map(|p| p.value()),
             Exotic::None if !b.ic_plain.get() => {
                 let n = crate::builtins::typedarray::win_len(o)?;
                 self.ta_meta_intrinsic(b, 0).then_some(Value::Num(n as f64))

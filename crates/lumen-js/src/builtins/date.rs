@@ -857,7 +857,32 @@ pub(super) fn install_date(it: &mut Interp) {
         ))))
     });
     // Date.prototype[@@toPrimitive]: "number" hint uses valueOf, "string"/"default" use toString.
-    let prim = it.make_native("[Symbol.toPrimitive]", 1, |i, this, a| {
+    let prim = it.make_native("[Symbol.toPrimitive]", 1, date_to_primitive);
+    if let Some(key) = well_known_key(it, "toPrimitive") {
+        // @@toPrimitive is non-writable (unlike ordinary builtin methods).
+        proto
+            .borrow_mut()
+            .props
+            .insert(key, Property::data(Value::Obj(prim), false, false, true));
+    }
+    set_builtin(&it.global, "Date", Value::Obj(ctor));
+}
+
+/// Whether `f` is what converts dates.
+pub(crate) fn converts_dates(f: &Gc) -> bool {
+    super::native_of(f).is_some_and(|f| super::is_native(f, date_to_primitive))
+}
+
+/// The time of the date `o`, when that is what its conversion to a number gives and runs no code.
+pub(crate) fn counts_as(i: &Interp, o: &Gc) -> Option<f64> {
+    let time = o.try_borrow().ok()?.date_value()?;
+    let own = |v: Value, is: fn(&Gc) -> bool| v.as_obj().is_some_and(is);
+    let usual = own(i.conversion(o)??, converts_dates)
+        && own(i.found_text(o, "valueOf")??, |f| super::native_of(f).is_some_and(|f| super::is_native(f, nf_date_get_time)));
+    usual.then_some(time)
+}
+
+fn date_to_primitive(i: &mut Interp, this: Value, a: &[Value]) -> Result<Value, Value> {
         if !matches!(this, Value::Obj(_)) {
             return Err(i.make_error(
                 "TypeError",
@@ -885,15 +910,6 @@ pub(super) fn install_date(it: &mut Interp) {
             }
         }
         Err(i.make_error("TypeError", "cannot convert Date to a primitive value"))
-    });
-    if let Some(key) = well_known_key(it, "toPrimitive") {
-        // @@toPrimitive is non-writable (unlike ordinary builtin methods).
-        proto
-            .borrow_mut()
-            .props
-            .insert(key, Property::data(Value::Obj(prim), false, false, true));
-    }
-    set_builtin(&it.global, "Date", Value::Obj(ctor));
 }
 
 pub(super) fn nf_date_now(_i: &mut Interp, _t: Value, _a: &[Value]) -> Result<Value, Value> {

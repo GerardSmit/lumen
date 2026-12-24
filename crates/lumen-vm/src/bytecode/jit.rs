@@ -78,7 +78,7 @@ use super::{Insn, Lang, Proto};
 use crate::exec::native;
 use crate::kind::Kinds;
 use crate::exec::tier::{
-    calls_enough, exit_kind, exit_pc, note_deopt, CompileSlot, Starvation, EXIT_ENTRY_FAIL, EXIT_RESUME, FIRST_LOOP_HEAT, LOOP_HEAT,
+    calls_enough, exit_kind, exit_pc, note_deopt, CompileSlot, Starvation, EXIT_ENTRY_FAIL, EXIT_RESUME, FIRST_LOOP_HEAT, FN_CALLS, LOOP_HEAT,
     EXIT_RETURN, EXIT_THROW, FS_CODE, FS_COLD, FS_COMPILING, FS_DEAD,
     FS_PENDING, MAX_COMPILES, MAX_ENTRY_FAILS, STARVED_BACKOFF,
 };
@@ -718,7 +718,7 @@ pub struct ElemSpec {
     pub view_ref: Option<ElemViewRef>,
     /// A store of any value over an element `get` reads.
     pub plain: Option<ElemPlainRef>,
-    /// The store of a new element right behind the last one of a list, as a call with the list, the
+    /// The store of a new element right behind the last one of a list or in a hole, as a call with the list, the
     /// value and the index ([`super::Lang::jit_elem_grows`]).
     pub append: Option<WordFn>,
     /// The read of the element under any key, as a call with the container and the key.
@@ -3137,6 +3137,8 @@ struct OnWords {
     pending: Option<Pending>,
     /// Compiles so far.
     compiles: u32,
+    /// Those of them whose code took too much of the stack.
+    large: u8,
     /// There is to be none.
     refused: bool,
     /// What was refused could not be told from what was seen so far: it may be asked for again when the
@@ -3211,6 +3213,12 @@ const FB_STEP_TEXT: Sample = 64;
 
 
 impl ProtoJit {
+    /// Whether the function, whose calls `tier` counts, was called again after its first compile, or more than
+    /// once before.
+    fn called_again(&self, tier: &crate::exec::tier::TierCounters) -> bool {
+        self.called.get() || tier.calls.get() > 1 || self.native.borrow().as_ref().is_some_and(|n| n.started())
+    }
+
     /// What a compile of the prototype starts from now, entered with registers `regs` (at loop
     /// header `header`, if any). `once`: the only call so far, if there was no other, is a long one.
     fn hints(&self, regs: Vec<analyze::Held>, header: Option<usize>, call_epoch: usize, eager: bool, once: bool) -> translate::Hints {
@@ -3237,6 +3245,7 @@ impl ProtoJit {
             leave: !eager && self.left_out.get() < LEFT_OUT_MAX,
             plain: Vec::new(),
             given: None,
+            large: 0,
             speculate: !eager,
             call_epoch,
             aot: false,
@@ -4179,7 +4188,7 @@ pub(super) fn left<L: Lang>(
                     ip.jit.loose_pcs.borrow_mut().extend(seen);
                     recompile(lang, th, ip, "surprises");
                 }
-            } else if code.as_ref().is_some_and(|n| n.osr_covers(pc)) && worn(ip, pc) {
+            } else if code.as_ref().is_some_and(|n| n.osr_covers(pc)) && !awaits_callee(lang, th, ip, inner.base as usize, pc) && worn(ip, pc) {
                 if log_enabled() {
                     let op = ip.insn(pc).and_then(|i| i.op());
                     log(format_args!("{}: native code keeps leaving its loop at pc {pc} ({op:?})", ip.label()));
@@ -4368,6 +4377,26 @@ fn worn<L: Lang>(p: &Proto<L>, pc: usize) -> bool {
         return often;
     }
     lose(p, leaving(p), p.jit.widened.get()) && wider(p)
+}
+
+/// Whether native code of `p` left at `pc` to call a function that has no native code yet, and will
+/// have: on a thread that may yield, native code only calls other native code. That is no wrong guess.
+/// The callee compiles as soon as enough of what it does was seen, as its calls cost its caller too.
+fn awaits_callee<L: Lang>(lang: &L, th: &Thread<L>, p: &Proto<L>, base: usize, pc: usize) -> bool {
+    if !matches!(lang.jit_mode(), JitMode::On | JitMode::Background) {
+        return false;
+    }
+    let Some(i) = p.insn(pc).filter(|i| i.op() == Some(Op::Call)) else { return false };
+    let Some(super::Callee::Closure(c)) = th.stack.get(base + i.a()).map(L::callee) else { return false };
+    let q: &Proto<L> = &c.proto;
+    if q.debug.locked() || q.jit.compiles.get() >= MAX_COMPILES || q.jit.starved.get().is_starved() {
+        return false;
+    }
+    let tier = &q.tier;
+    if tier.fstate.get() == FS_COLD && tier.calls.get() >= FN_CALLS {
+        tier.fstate.set(FS_PENDING);
+    }
+    matches!(tier.fstate.get(), FS_COLD | FS_PENDING | FS_COMPILING)
 }
 
 /// Drop `p`'s native code (running activations keep their `Rc`) and let the tier state decide
@@ -4837,7 +4866,7 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, keep: Option<Rc<Proto<L>>>,
     j.compiles.set(j.compiles.get() + 1);
     let since = j.since.get().unwrap_or_else(Instant::now);
     j.since.set(Some(since));
-    let called = j.called.get() || p.tier.calls.get() > 1 || j.native.borrow().as_ref().is_some_and(|n| n.started());
+    let called = j.called_again(&p.tier);
     j.called.set(called);
     let once = since.elapsed() >= LONG_CALL;
     USED.store(true, Ordering::Relaxed);
@@ -5296,6 +5325,9 @@ fn place_translated<L: Lang>(p: &Proto<L>, rest: translate::Rest, entry: usize, 
     place(p, Native::of(rest, entry, keep));
 }
 
+/// How often code that is entered on words is made to take less of the stack.
+const LARGE_MAX: u8 = 4;
+
 /// Compiles of the code of a function that is entered on words, at most.
 const WORDS_MAX: u32 = 12;
 
@@ -5369,6 +5401,7 @@ fn send_words<L: Lang>(lang: &mut L, c: &super::Closure<L>, func: &L::Value, giv
     let mut hints = j.hints(Vec::new(), None, lang.jit_call_epoch() as usize, false, false);
     hints.first = false;
     hints.given = given;
+    hints.large = j.words_code(given).borrow().large;
     let cfg = native::config(16, None, native::wasm_host());
     let unit = frozen::Unit::new(lang, p, Some(p.clone()), func);
     let background = lang.jit_mode() == JitMode::Background && native::worker::available();
@@ -5438,9 +5471,11 @@ fn poll_words_for<L: Lang>(p: &Proto<L>, given: PerCount, keeps: &mut Vec<Rc<dyn
     let rest = q.rest.clone().expect("built before it is compiled");
     drop(q);
     let cfg = native::config(16, None, native::wasm_host());
+    let large = Cell::new(false);
     let fits = |payload: native::Payload| {
         let stack = native::stack_bytes(&payload);
-        if stack > WORDS_STACK { Err(format!("it takes {stack} bytes of the stack")) } else { Ok(payload) }
+        large.set(stack > WORDS_STACK);
+        if large.get() { Err(format!("it takes {stack} bytes of the stack")) } else { Ok(payload) }
     };
     let load = |payload| native::load(payload, &cfg, &|id, _| rest.externs.get(id as usize).copied(), &mut |_| false);
     match code.and_then(fits).and_then(load) {
@@ -5464,7 +5499,11 @@ fn poll_words_for<L: Lang>(p: &Proto<L>, given: PerCount, keeps: &mut Vec<Rc<dyn
             if log_enabled() {
                 log(format_args!("{} on words: compile failed: {e}", p.label()));
             }
-            code_of.borrow_mut().refused = true;
+            let mut w = code_of.borrow_mut();
+            w.large += u8::from(large.get());
+            // It is asked for again, to be smaller.
+            w.refused = !large.get() || w.large > LARGE_MAX;
+            drop(w);
             // What there is was to be replaced as it leaves too often.
             retire_words(p, given);
         }

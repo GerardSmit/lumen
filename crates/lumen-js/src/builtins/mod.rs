@@ -21,7 +21,7 @@ pub(crate) mod collection_data;
 pub(crate) mod collections;
 use collections::brand::{coll_ptr, coll_ptr_kind};
 pub(crate) mod dataview;
-mod date;
+pub(crate) mod date;
 #[cfg(feature = "embed")]
 pub(crate) use date::time_clip;
 mod disposable;
@@ -3202,9 +3202,7 @@ fn install_object(it: &mut Interp) {
         };
         Ok(Value::str(format!("[object {tag}]")))
     });
-    it.def_method(&op, "valueOf", 0, |i, this, _args| {
-        to_object_arg(i, this, "Object.prototype.valueOf").map(Value::Obj)
-    });
+    it.def_method(&op, "valueOf", 0, object_value_of);
     // Object.prototype.toLocaleString(): the default just invokes `this.toString()`.
     it.def_method(&op, "toLocaleString", 0, |i, this, _args| {
         let to_string = ab(i.get_member(&this, "toString"))?;
@@ -4036,6 +4034,11 @@ fn define_own_property(i: &mut Interp, o: &Gc, key: &str, desc: &Value) -> Resul
     }
     i.defer_trigger(o, Some(key))?;
     let d = build_partial(i, desc)?;
+    define_partial(i, o, key, &d)
+}
+
+/// [`define_own_property`] of an object that is no window's proxy.
+fn define_partial(i: &mut Interp, o: &Gc, key: &str, d: &PartialDesc) -> Result<bool, Abrupt> {
     // ArgumentsExoticObject [[DefineOwnProperty]]: sync the live parameter value into the
     // ordinary property first; after a successful ordinary define, a plain value write goes
     // through the map, and only an accessor or writable:false severs the alias.
@@ -4047,7 +4050,7 @@ fn define_own_property(i: &mut Interp, o: &Gc, key: &str, desc: &Value) -> Resul
                 p.set_value(cur);
             }
         }
-        let allowed = define_own_property_ordinary(i, o, key, &d)?;
+        let allowed = define_own_property_ordinary(i, o, key, d)?;
         if !allowed {
             return Ok(false);
         }
@@ -4063,7 +4066,7 @@ fn define_own_property(i: &mut Interp, o: &Gc, key: &str, desc: &Value) -> Resul
         }
         return Ok(true);
     }
-    define_own_property_ordinary(i, o, key, &d)
+    define_own_property_ordinary(i, o, key, d)
 }
 
 fn define_own_property_ordinary(
@@ -5903,15 +5906,24 @@ pub(crate) fn cdp_or_throw(
             }
         }
     }
-    let desc = i.new_object();
-    set_data(&desc, "value", v);
-    set_data(&desc, "writable", Value::Bool(true));
-    set_data(&desc, "enumerable", Value::Bool(true));
-    set_data(&desc, "configurable", Value::Bool(true));
-    let r = if let Some((t, h)) = proxy_pair(i, target) {
-        proxy_define_property(i, &t, &h, key, &Value::Obj(desc))
+    let pair = proxy_pair(i, target);
+    #[cfg(feature = "embed")]
+    let guarded = i.is_window_proxy(o);
+    #[cfg(not(feature = "embed"))]
+    let guarded = false;
+    let r = if pair.is_none() && !guarded {
+        let yes = Some(true);
+        define_partial(i, o, key, &PartialDesc { value: Some(v), writable: yes, enumerable: yes, configurable: yes, ..Default::default() })
     } else {
-        define_own_property(i, o, key, &Value::Obj(desc))
+        let desc = i.new_object();
+        set_data(&desc, "value", v);
+        set_data(&desc, "writable", Value::Bool(true));
+        set_data(&desc, "enumerable", Value::Bool(true));
+        set_data(&desc, "configurable", Value::Bool(true));
+        match pair {
+            Some((t, h)) => proxy_define_property(i, &t, &h, key, &Value::Obj(desc)),
+            None => define_own_property(i, o, key, &Value::Obj(desc)),
+        }
     };
     match r {
         Ok(true) => Ok(()),
@@ -7057,6 +7069,21 @@ pub(crate) fn character_at(text: &crate::lstr::LStr, at: usize) -> Option<(Value
         len += second.len_utf8();
     }
     Some((Value::str(&rest[..len]), at + len))
+}
+
+fn object_value_of(i: &mut Interp, this: Value, _: &[Value]) -> Result<Value, Value> {
+    to_object_arg(i, this, "Object.prototype.valueOf").map(Value::Obj)
+}
+
+/// What the conversion method `f` of the language gives for the object `o`, when it takes no call to tell:
+/// no primitive value is `None`.
+pub(crate) fn converts(f: &Gc, o: &Gc) -> Option<Option<Value>> {
+    let f = native_of(f)?;
+    if is_native(f, object_value_of) {
+        return Some(None);
+    }
+    is_native(f, date::nf_date_get_time).then_some(())?;
+    Some(Some(Value::Num(o.borrow().date_value()?)))
 }
 
 fn native_of(f: &Gc) -> Option<NativeFn> {
