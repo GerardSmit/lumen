@@ -55,13 +55,13 @@ pub(super) struct Call<'a, L: Lang> {
 
 /// Whether the call at `at` of `q` with `nargs` arguments can be made on words when it is of `r`.
 pub(super) fn called_on_words<L: Lang>(q: &Frozen<L>, at: usize, nargs: usize, r: &Frozen<L>) -> bool {
-    nargs <= MOST_ARGS && r.on_words && L::JIT_LATE.is_some_and(|late| (late.site)(q.whole(), at)) && fits(r)
+    nargs <= MOST_ARGS && r.on_words >> nargs & 1 != 0 && L::JIT_LATE.is_some_and(|late| (late.site)(q.whole(), at)) && fits(r)
 }
 
 /// The same for one that is of any of the few functions it was of so far.
 pub(super) fn any_on_words<L: Lang>(q: &Frozen<L>, at: usize, nargs: usize) -> bool {
     let site = nargs <= MOST_ARGS && L::JIT_LATE.is_some_and(|late| (late.site)(q.whole(), at));
-    site && q.jit.several_at(at).is_some_and(|mut all| all.all(|r| r.on_words && fits(r)))
+    site && q.jit.several_at(at).is_some_and(|mut all| all.all(|r| r.on_words >> nargs & 1 != 0 && !r.lists && fits(r)))
 }
 
 thread_local! {
@@ -321,7 +321,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             let free = self.fb.icmp(IntCC::Ult, rec, end);
             self.guard_or(free, slow);
             let (proto, count) = match to {
-                Some(to) => (self.ptrc(to.at() as i64), to.nparams as usize),
+                Some(to) => (self.ptrc(to.at() as i64), if to.lists { given.len() - 2 } else { to.nparams as usize }),
                 None => {
                     let callee = Iv::Word(given[0], words);
                     let is_fn = self.iv_tag_is(callee, self.spec.call?.tag)?;
@@ -341,8 +341,15 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     (proto, count)
                 }
             };
-            let entry = self.fb.load(PTR_MEM, proto, self.lay.p_words);
             let zero = self.ptrc(0);
+            let entry = if to.is_some_and(|to| to.lists) {
+                let all = self.fb.load(PTR_MEM, proto, self.lay.p_listed);
+                let some = self.fb.icmp(IntCC::Ne, all, zero);
+                self.guard_or(some, slow);
+                self.fb.load(PTR_MEM, all, self.lay.listed_size * count as i32 + self.lay.listed_entry)
+            } else {
+                self.fb.load(PTR_MEM, proto, self.lay.p_words)
+            };
             let has = self.fb.icmp(IntCC::Ne, entry, zero);
             self.guard_or(has, slow);
             if site.call.tail {

@@ -145,7 +145,9 @@ fn math_table() -> MathTable {
         .iter()
         .map(|&(_, f, op)| {
             let many = matches!(op, F64Op::Min | F64Op::Max);
-            (f as usize, MathFn { many, spare: !many, ..MathFn::new(op) })
+            // `hypot` takes any number of them too, but is no fold of its form for two.
+            let spare = !many && f as usize != nf_math_hypot as NativeFn as usize;
+            (f as usize, MathFn { many, spare, ..MathFn::new(op) })
         })
         .collect();
     // Number(x) of a number is x; any other argument takes the call, which converts.

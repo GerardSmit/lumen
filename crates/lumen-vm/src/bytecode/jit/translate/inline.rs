@@ -2519,9 +2519,19 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 }
                 let idx = self.read(body, s, ic)?;
                 if let Iv::Rec(r) = obj {
-                    let v = self.unmade_element(r, idx).flatten()?;
-                    Self::set(s, ia, v)?;
-                    return Some(Flow::Next);
+                    let v = match self.unmade_element(r, idx) {
+                        Some(v) => v,
+                        None => self.unmade_choice(s, r, idx, es.words, bail),
+                    };
+                    if let Some(v) = v {
+                        Self::set(s, ia, v)?;
+                        return Some(Flow::Next);
+                    }
+                    if self.aot || !body.resumes() {
+                        return None;
+                    }
+                    obj = Iv::Word(self.given(body, s, at, obj, es.words)?, es.words);
+                    bail = body.bail.get();
                 }
                 let last = at + i.len as usize - 1;
                 if let Some(f) = es.get_key.filter(|_| self.likely_number(q, last, idx)) {
@@ -3159,7 +3169,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             b = site.up;
             twice |= std::ptr::eq(b.q, r);
         }
-        if twice && r.on_words || !nests(r, body.depth + 1) {
+        if twice && r.on_words != 0 || !nests(r, body.depth + 1) {
             crate::bytecode::jit::log_with(|| format!("{}: callee {} is too deep", q.name, r.name));
             return None;
         }

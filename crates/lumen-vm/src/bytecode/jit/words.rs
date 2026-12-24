@@ -257,7 +257,8 @@ pub(super) unsafe extern "C" fn h_call_words<L: Lang>(f: *mut Frame<L>, site: *c
     }
     super::install_finished();
     let func = value::<L>(given[0]);
-    let never = matches!(L::callee(&func), Callee::Closure(c) if !super::ask_words(lang, c, &func));
+    // A call that may be of several functions finds no code of one that makes lists of its arguments.
+    let never = matches!(L::callee(&func), Callee::Closure(c) if site.any && super::makes_lists(&c.proto) || !super::ask_words(lang, c, &func, site.given - 2));
     drop(func);
     if never && !site.any {
         return declined(hole, true);
@@ -271,7 +272,7 @@ pub(super) unsafe extern "C" fn h_call_words<L: Lang>(f: *mut Frame<L>, site: *c
     };
     th.jit.top = top;
     if site.more.get() {
-        super::slow_call(lang, th, !site.on_slots);
+        super::slow_call(lang, th, if site.on_slots { None } else { given_of(f) });
     }
     if site.on_slots {
         helpers::refresh(f, th);
@@ -295,7 +296,7 @@ pub(super) unsafe extern "C" fn h_enter_words<L: Lang>(f: *mut Frame<L>, given: 
     let site = &*(*f).tail.call().expect("entered on words just now");
     let mut all = [0; 2 + MOST_ARGS];
     all[0] = (*f).tail.word_of(site.call.of);
-    super::entry_on_words_failed(lang, &value::<L>(all[0]));
+    super::entry_on_words_failed(lang, &value::<L>(all[0]), count as usize);
     std::ptr::copy_nonoverlapping(given, all.as_mut_ptr().add(1), 1 + count as usize);
     let places = (*f).tail.places;
     (*f).tail.late = 0;
@@ -339,8 +340,19 @@ pub(super) unsafe fn again<L: Lang>(lang: &mut L, f: *mut Frame<L>) {
     let site = t.call().unwrap_or(t.site);
     let func = value::<L>(t.word_of((*site).call.of));
     if let Callee::Closure(c) = L::callee(&func) {
-        super::send_words(lang, c, &func);
+        if let Some(given) = super::given_for(&c.proto, (*site).given - 2) {
+            super::send_words(lang, c, &func, given);
+        }
     }
+}
+
+/// What the code is for that runs for `f`, entered on words.
+unsafe fn given_of<L: Lang>(f: *mut Frame<L>) -> Option<super::PerCount> {
+    let t = &(*f).tail;
+    let site = t.call().unwrap_or(t.site);
+    let func = value::<L>(t.word_of((*site).call.of));
+    let Callee::Closure(c) = L::callee(&func) else { return None };
+    super::given_for(&c.proto, (*site).given - 2)
 }
 
 /// Go on in the interpreter with what a function entered on words has left to do, `f` its native frame

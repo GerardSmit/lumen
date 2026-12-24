@@ -94,6 +94,8 @@ pub(crate) struct Hints {
     pub inner_pcs: Option<Vec<u32>>,
     /// [`plain_regs`].
     pub plain: Vec<bool>,
+    /// The arguments of the calls that the code is entered on words for, of a function that makes lists of them.
+    pub given: super::PerCount,
     /// Guard operands of unknown kinds as numbers (off for prototypes asked to run natively,
     /// which take the generic path instead and stay native).
     pub speculate: bool,
@@ -476,7 +478,7 @@ pub(super) fn build_region<L: Lang>(unit: &Unit<L>, h: &Hints, region: Option<&R
 /// The first function of `unit`, for its code that is entered on words.
 pub(super) fn build_words<L: Lang>(unit: &Unit<L>, h: &Hints) -> Result<Built<L>, String> {
     let p = unit.root();
-    let mut func = Function::reusing(format!("vm:{} on words", &*p.name), inline::signature(p.nparams as usize));
+    let mut func = Function::reusing(format!("vm:{} on words", &*p.name), inline::signature(h.given.unwrap_or(p.nparams) as usize));
     let (rest, classes, uses) = fill_region(&mut func, unit, h, None, true)?;
     Ok(Built { func, classes, rest, uses })
 }
@@ -629,6 +631,7 @@ fn fill_region<L: Lang>(
     let misses = tr.stretch.misses();
     misses.of.set(p.at() as usize);
     misses.on_words.set(on_words);
+    misses.given.set(h.given);
     // A loop that leaves native code on every iteration (a generator's `yield`) would pay an
     // entry and an exit per iteration: it gets no entry and stays interpreted when resumed.
     // So does a loop whose code kept leaving it at a pc that nothing can widen.

@@ -40,6 +40,9 @@ const LEAF: u64 = 20;
 /// How often an instruction is evaluated with failing guards before it no longer is.
 pub(super) const TRIES: usize = 3;
 
+/// The elements of an unmade list that one is chosen from with the index in a register.
+const MOST_CHOICES: usize = 6;
+
 /// An object a stretch does not make.
 pub(super) struct Record {
     pub(super) of: Arc<dyn RecordKind>,
@@ -131,6 +134,7 @@ pub(in crate::bytecode::jit) struct Misses {
     pub(in crate::bytecode::jit) of: Cell<usize>,
     /// The code is entered on words.
     pub(in crate::bytecode::jit) on_words: Cell<bool>,
+    pub(in crate::bytecode::jit) given: Cell<crate::bytecode::jit::PerCount>,
     /// The code was entered at its start, when it was made for that to be known ([`Hints::first`]).
     ///
     /// [`Hints::first`]: crate::bytecode::jit::translate::Hints::first
@@ -411,7 +415,7 @@ impl Miss {
             crate::bytecode::jit::polled(lang, th, p, pc);
             return;
         }
-        if self.costs(p, leaving(p), false) {
+        if self.costs(p, leaving(p), None) {
             leave_out(lang, th, p, &self.code);
         }
     }
@@ -431,13 +435,13 @@ impl Miss {
         let p = &c.proto;
         // What is left may be long in any code, so that no single failure tells much.
         let most = p.code.len() as u64 * AGAIN_WORD / LEAST_LEFT;
-        if self.costs(p, ns.clamp(leaving(p), most.max(leaving(p))), true) {
+        if self.costs(p, ns.clamp(leaving(p), most.max(leaving(p))), Some(self.code.given.get())) {
             leave_out_on_words(lang, c, func, &self.code);
         }
     }
 
     /// A failure of the guard cost `ns` nanoseconds: whether to compile `p` again for it.
-    fn costs<L: Lang>(&self, p: &Proto<L>, ns: u64, on_words: bool) -> bool {
+    fn costs<L: Lang>(&self, p: &Proto<L>, ns: u64, on_words: Option<crate::bytecode::jit::PerCount>) -> bool {
         self.lost.set(self.lost.get() + ns);
         !self.code.told.get() && (lose(p, ns, self.times()) || unsteady(p, on_words))
     }
@@ -508,7 +512,7 @@ unsafe extern "C" fn unfit<L: Lang>(frame: *mut crate::bytecode::jit::Frame<L>, 
         return u32::from(settled(p));
     }
     miss.lost.set(miss.lost.get() + Miss::cost(p.code.len()));
-    if lose(p, Miss::cost(p.code.len()), miss.times()) || unsteady(p, false) {
+    if lose(p, Miss::cost(p.code.len()), miss.times()) || unsteady(p, None) {
         let (lang, th) = helpers::parts(frame);
         leave_out(lang, th, p, &miss.code);
     }
@@ -792,7 +796,8 @@ impl<L: Lang> Tr<'_, '_, L> {
         let lost = (leaving(self.p.whole()) / GENERIC) as usize;
         self.stretch.most = (self.p.code.len() * WORD_COST / lost.max(1)).max(8) as u32;
         self.stretch.on = true;
-        let entry = State { fresh: true, ..State::new(self.n()) };
+        let mut entry = State { fresh: true, ..State::new(self.n()) };
+        self.enter_lists(body, &mut entry.env);
         for (b, s) in self.run(body, entry, &mut { MAX_CALLEE_WORDS }) {
             if !self.stretch.stuck() && end(self, b, s).is_none() {
                 self.stretch.fail(self.stretch.step);
@@ -1712,6 +1717,33 @@ impl<L: Lang> Tr<'_, '_, L> {
         let at = f64::from_bits(self.fb.func.const_bits(x)?);
         let k = at as usize;
         (k as f64 == at).then(|| elements.get(k).copied())
+    }
+
+    /// The element of the unmade list `r` that the number `index` names, which only the running code knows;
+    /// to `bail` when there is none. `None` for a list that is better made.
+    pub(super) fn unmade_choice(&mut self, s: &State, r: usize, index: Iv, words: PackFns, bail: Block) -> Option<Iv> {
+        let rec = self.stretch.records.get(r)?;
+        let elements = rec.fields.get(..rec.of.elements()?).filter(|e| (1..=MOST_CHOICES).contains(&e.len()))?;
+        let elements = elements.iter().map(|&v| s.now(v).filter(|v| !v.unmade())).collect::<Option<Vec<_>>>()?;
+        let Iv::Num(index) = index else { return None };
+        let numbers = elements.iter().all(|v| matches!(v, Iv::Num(_)));
+        let mut of = Vec::with_capacity(elements.len());
+        for v in elements {
+            of.push(match v {
+                Iv::Num(x) if numbers => x,
+                v => self.word_of(v, words, bail)?,
+            });
+        }
+        let first = self.fb.f64const(0.0);
+        let (mut chosen, mut some) = (of[0], self.fb.fcmp(FloatCC::Eq, index, first));
+        for (k, &v) in of.iter().enumerate().skip(1) {
+            let at = self.fb.f64const(k as f64);
+            let this = self.fb.fcmp(FloatCC::Eq, index, at);
+            chosen = self.fb.select(this, v, chosen);
+            some = self.fb.binary(BinaryOp::Bor, some, this);
+        }
+        self.guard_or(some, bail);
+        Some(if numbers { Iv::Num(chosen) } else { Iv::Word(chosen, words) })
     }
 
     /// The step `i` of a loop over the unmade list `r` at `position`.

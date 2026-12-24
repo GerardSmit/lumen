@@ -1011,7 +1011,7 @@ pub(super) unsafe extern "C" fn h_call<L: Lang>(f: *mut Frame<L>, pc: u32) -> u3
     let r = call_at(lang, th, func, nargs, want, Some((p, pc as usize)));
     super::hint::unmark(th, mark);
     if p.jit.told.get() != p.jit.noted.get() {
-        super::slow_call(lang, th, false);
+        super::slow_call(lang, th, None);
     }
     match r {
         Ok(()) => {

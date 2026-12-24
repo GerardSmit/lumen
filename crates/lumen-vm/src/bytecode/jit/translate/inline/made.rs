@@ -220,19 +220,25 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         self.descend(&inner, s, budget)
     }
 
-    /// What `inner` returns, run from `s`, which then has its effects too.
-    pub(super) fn descend(&mut self, inner: &Body<'_, L>, s: &mut State, budget: &mut usize) -> Option<Iv> {
-        let env = std::mem::replace(&mut s.env, vec![Slot::Entry; inner.q.max_stack as usize]);
-        // The lists of its arguments are there from the start: both ways of a branch have the same one.
-        for r in 0..if self.stretch.on { s.env.len() } else { 0 } {
+    /// The lists of the arguments of `inner` are in its registers `env` from the start: both ways of a branch
+    /// have the same one.
+    pub(super) fn enter_lists(&mut self, inner: &Body<'_, L>, env: &mut [Slot]) {
+        for r in 0..if self.stretch.on { env.len() } else { 0 } {
             let EntryReg::List { from, function } = L::jit_entry_reg(inner.q.whole(), r, inner.args.len()) else { continue };
             let mut fields = inner.args.get(from..).unwrap_or_default().to_vec();
             let Some(of) = L::jit_entry_list(inner.q.whole(), r, fields.len()).filter(|_| fields.len() <= MOST_VALUES) else { continue };
             if function {
-                fields.push(inner.func?);
+                let Some(func) = inner.func else { continue };
+                fields.push(func);
             }
-            s.env[r] = Slot::Val(self.record(of, fields));
+            env[r] = Slot::Val(self.record(of, fields));
         }
+    }
+
+    /// What `inner` returns, run from `s`, which then has its effects too.
+    pub(super) fn descend(&mut self, inner: &Body<'_, L>, s: &mut State, budget: &mut usize) -> Option<Iv> {
+        let env = std::mem::replace(&mut s.env, vec![Slot::Entry; inner.q.max_stack as usize]);
+        self.enter_lists(inner, &mut s.env);
         let (v, after) = self.walk(inner, s.clone(), budget)?;
         *s = State { env, ..after };
         Some(v)

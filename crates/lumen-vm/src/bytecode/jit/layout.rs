@@ -61,6 +61,10 @@ pub(super) struct Layout {
     pub p_dentry: i32,
     pub p_dconsts: i32,
     pub p_words: i32,
+    /// `ProtoJit::listed_at`, the size of one there, and where that has its entry.
+    pub p_listed: i32,
+    pub listed_size: i32,
+    pub listed_entry: i32,
     /// `jit::Frame`.
     pub jf_size: i32,
     pub jf_exception: i32,
@@ -161,7 +165,10 @@ pub(super) fn layout<L: Lang>() -> Layout {
         p_max_stack: i(offset_of!(Proto<L>, max_stack)),
         p_dentry: i(p_jit + offset_of!(ProtoJit, dentry)),
         p_dconsts: i(p_jit + offset_of!(ProtoJit, dconsts)),
-        p_words: i(p_jit + offset_of!(ProtoJit, on_words)),
+        p_words: i(p_jit + offset_of!(ProtoJit, on_words) + offset_of!(super::WordCode, entry)),
+        p_listed: i(p_jit + offset_of!(ProtoJit, listed_at)),
+        listed_size: i(size_of::<super::WordCode>()),
+        listed_entry: i(offset_of!(super::WordCode, entry)),
         jf_size: i(size_of::<JFrame<L>>()),
         jf_exception: i(offset_of!(JFrame<L>, exception)),
         jf_slots: i(offset_of!(JFrame<L>, slots)),

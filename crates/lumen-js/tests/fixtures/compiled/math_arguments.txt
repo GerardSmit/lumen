@@ -1,0 +1,23 @@
+a threw err
+b threw err
+c threw err
+d threw err
+e threw err
+f threw err
+g threw err
+h 3.872983346207417
+i 4
+j 5.0990195135927845
+k threw err
+l 11.874342087037917
+5
+0
+3
+NaN
+NaN
+0
+-Infinity
+5
+1
+2
+15361864.898275478

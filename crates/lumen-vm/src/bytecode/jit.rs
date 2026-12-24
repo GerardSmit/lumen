@@ -1408,8 +1408,7 @@ pub struct LateFrames<L: Lang> {
     /// ([`EntryReg::List`]), so that it may run in place of one. It holds for as long as
     /// [`Lang::jit_call_epoch`] stays.
     pub plain: fn(&crate::bytecode::Proto<L>) -> bool,
-    /// `(callee)`: whether it may be called so, one that is `plain` and makes no list either, and then
-    /// whether it reads its receiver. Its registers hold at entry what [`Lang::jit_entry_reg`] says.
+    /// `(callee)`: whether it may be called so, one that is `plain`, and then whether it reads its receiver. Its registers hold at entry what [`Lang::jit_entry_reg`] says.
     pub callee: fn(&crate::bytecode::Proto<L>) -> Option<bool>,
     /// `(caller, pc)`: whether the call there may be made so.
     pub site: fn(&crate::bytecode::Proto<L>, usize) -> bool,
@@ -2372,7 +2371,7 @@ fn blank_frame<L: Lang>() -> Frame<L> {
 
 /// A thread's frames for native code called directly from native code: `top` is the next free
 /// one (a direct call takes it and gives it back when the callee returns), `end` the end of
-/// the buffer; both are null until a native run allocates it. A free frame's `exception` is
+/// those for direct calls; both are null until a native run allocates some. A free frame's `exception` is
 /// the empty value, its `resume` 0 and its interpreter context the thread's.
 pub(super) struct Slab<L: Lang> {
     pub(super) top: *mut Frame<L>,
@@ -2381,7 +2380,10 @@ pub(super) struct Slab<L: Lang> {
     pub(super) words_end: *mut Frame<L>,
     /// Calls in tail position that wait for the native code that runs (see [`Lang::TAIL_NEST`]).
     pub(super) tails: u32,
-    buf: Vec<Frame<L>>,
+    /// The frames, [`SLAB_FRAMES`] at a time, and the part of them in use: native code that runs below
+    /// other native code goes on in the next one when little is left.
+    parts: Vec<Box<[Frame<L>]>>,
+    at: usize,
     ctx: Box<Ctx<L>>,
     /// Native code left and made the innermost frames itself, or left a call it could have made to
     /// the dispatch loop: the pc it left with is no guard of the code there.
@@ -2394,6 +2396,13 @@ pub(super) struct Slab<L: Lang> {
     pub(super) turns: Cell<u32>,
 }
 
+/// What [`Slab::enter`] found, for [`Slab::left`].
+struct Entered<L: Lang> {
+    ctx: Ctx<L>,
+    at: usize,
+    ends: [*mut Frame<L>; 3],
+}
+
 impl<L: Lang> Default for Slab<L> {
     fn default() -> Self {
         Slab {
@@ -2401,7 +2410,8 @@ impl<L: Lang> Default for Slab<L> {
             end: std::ptr::null_mut(),
             words_end: std::ptr::null_mut(),
             tails: 0,
-            buf: Vec::new(),
+            parts: Vec::new(),
+            at: 0,
             ctx: Box::new(Ctx { lang: std::ptr::null_mut(), th: std::ptr::null_mut() }),
             rebuilt: false,
             above: 0,
@@ -2412,62 +2422,72 @@ impl<L: Lang> Default for Slab<L> {
 }
 
 impl<L: Lang> Slab<L> {
-    /// The first frame of the buffer.
+    /// The first frame of the part in use.
     pub(super) fn first(&self) -> *const Frame<L> {
-        self.buf.as_ptr()
+        self.parts[self.at].as_ptr()
     }
 
     /// Have frames for the native code of the thread of `ctx` to go on, `words`: for functions entered
     /// on words too, as many as the native stack has room for. What it gives is for [`Slab::left`].
     #[inline(always)]
-    fn enter(&mut self, ctx: Ctx<L>, words: bool) -> (Ctx<L>, [*mut Frame<L>; 2]) {
+    fn enter(&mut self, ctx: Ctx<L>, words: bool) -> Entered<L> {
         if self.top.is_null() {
-            self.alloc();
+            self.onward();
         }
-        let last = (std::mem::replace(&mut *self.ctx, ctx), [self.end, self.words_end]);
+        let last = Entered {
+            ctx: std::mem::replace(&mut *self.ctx, ctx),
+            at: self.at,
+            ends: [self.top, self.end, self.words_end],
+        };
         self.words_end = std::ptr::null_mut();
         if L::JIT_FUNCTION.is_some() {
             if words {
                 let room = lumen_common::stack::headroom().unwrap_or(0).saturating_sub(helpers::CALL_HEADROOM) / WORDS_STACK;
                 let free = self.free();
-                let free = if free < SLAB_FRAMES / 2 && free < room { self.more() } else { free };
+                let free = if free < SLAB_FRAMES / 2 && free < room { self.onward() } else { free };
                 self.words_end = self.top.wrapping_add(room.min(free));
             }
-            // Functions entered on words may have used those that others end at.
-            self.end = self.buf.as_mut_ptr().wrapping_add(SLAB_FRAMES).max(self.top);
+            // Those that others end at are the first ones only.
+            self.end = if self.at == 0 { self.stop() } else { self.top };
         }
         last
     }
 
     /// The native code entered last left.
     #[inline(always)]
-    fn left(&mut self, (ctx, ends): (Ctx<L>, [*mut Frame<L>; 2])) {
-        *self.ctx = ctx;
-        [self.end, self.words_end] = ends;
+    fn left(&mut self, last: Entered<L>) {
+        *self.ctx = last.ctx;
+        self.at = last.at;
+        [self.top, self.end, self.words_end] = last.ends;
+    }
+
+    /// Past the last frame of the part in use.
+    fn stop(&self) -> *mut Frame<L> {
+        self.first().cast_mut().wrapping_add(SLAB_FRAMES)
     }
 
     /// The frames from `top` on.
     fn free(&self) -> usize {
-        // SAFETY: `top` is in the buffer.
-        self.buf.len() - unsafe { self.top.cast_const().offset_from(self.buf.as_ptr()) } as usize
+        // SAFETY: both are in the part in use, or at its end.
+        unsafe { self.stop().offset_from(self.top) as usize }
     }
 
-    #[cold]
-    fn alloc(&mut self) {
-        self.buf.reserve_exact(if L::JIT_FUNCTION.is_some() { SLAB_MOST } else { SLAB_FRAMES });
-        self.top = self.buf.as_mut_ptr();
-        self.more();
-        self.end = self.top.wrapping_add(self.buf.len());
-    }
-
-    /// Have more frames, unless there are [`SLAB_MOST`]: how many there are from `top` on.
+    /// Go on in the next part, unless there are [`SLAB_MOST`] frames: how many there are from `top` on.
     #[cold]
     #[inline(never)]
-    fn more(&mut self) -> usize {
-        let context: *mut Ctx<L> = &mut *self.ctx;
-        let count = SLAB_FRAMES.min(self.buf.capacity() - self.buf.len());
-        self.buf.extend((0..count).map(|_| Frame { interp: context, ..blank_frame::<L>() }));
-        self.free()
+    fn onward(&mut self) -> usize {
+        let next = if self.parts.is_empty() { 0 } else { self.at + 1 };
+        if next == self.parts.len() {
+            if next == SLAB_MOST / SLAB_FRAMES {
+                return self.free();
+            }
+            let context: *mut Ctx<L> = &mut *self.ctx;
+            self.parts.push((0..SLAB_FRAMES).map(|_| Frame { interp: context, ..blank_frame::<L>() }).collect());
+        }
+        self.at = next;
+        self.top = self.parts[next].as_mut_ptr();
+        self.end = self.stop();
+        SLAB_FRAMES
     }
 
     /// As many empty registers as an instruction can name.
@@ -2482,8 +2502,8 @@ impl<L: Lang> Slab<L> {
     /// back.
     fn past(&mut self, f: *mut Frame<L>) -> *mut Frame<L> {
         let top = self.top;
-        if self.buf.as_ptr_range().contains(&f.cast_const()) {
-            // SAFETY: it is in the buffer.
+        if self.parts[self.at].as_ptr_range().contains(&f.cast_const()) {
+            // SAFETY: it is one of them.
             self.top = unsafe { f.add(1) };
         }
         top
@@ -2915,9 +2935,12 @@ pub struct ProtoJit {
     /// directly) and the constants it runs against.
     pub(super) dentry: Cell<usize>,
     pub(super) dconsts: Cell<usize>,
-    /// The entry of the code that takes the arguments on words (0: none), and what there is to that.
-    on_words: Cell<usize>,
-    words_code: RefCell<OnWords>,
+    /// The code that takes the arguments on words.
+    on_words: WordCode,
+    /// That of a function that makes lists of its arguments, by the number of these ([`PerCount`]), and where
+    /// native code finds it.
+    listed: std::cell::OnceCell<Box<[WordCode; MOST_LISTED]>>,
+    listed_at: Cell<usize>,
     /// Its native code pushes handlers, and keeps [`Tail::hands`].
     pub(super) catches: Cell<bool>,
     /// What [`Proto::left_loops`] goes through.
@@ -3063,6 +3086,20 @@ struct StandIn {
     of: std::rc::Weak<dyn std::any::Any>,
 }
 
+/// How many arguments the code is for that a function is entered on words in, when it makes lists of them:
+/// it is compiled for each number of its own.
+type PerCount = Option<u8>;
+
+/// The numbers of arguments that there is such code for: those below this.
+const MOST_LISTED: usize = 6;
+
+/// The entry of the code that is entered on words (0: none), and what there is to that.
+#[derive(Default)]
+struct WordCode {
+    entry: Cell<usize>,
+    code: RefCell<OnWords>,
+}
+
 /// The code of a function that is entered on words ([`words`]).
 #[derive(Default)]
 struct OnWords {
@@ -3169,11 +3206,29 @@ impl ProtoJit {
             inner_pcs: (!eager && self.inner_pcs.borrow().len() < INNER_MAX).then(|| self.inner_pcs.borrow().clone()),
             leave: !eager && self.left_out.get() < LEFT_OUT_MAX,
             plain: Vec::new(),
+            given: None,
             speculate: !eager,
             call_epoch,
             aot: false,
             slots: Vec::new(),
         }
+    }
+
+    /// The code that is entered on words with `given` arguments.
+    fn word_code(&self, given: PerCount) -> &WordCode {
+        let Some(n) = given else { return &self.on_words };
+        let all = self.listed.get_or_init(Default::default);
+        self.listed_at.set(all.as_ptr() as usize);
+        &all[n as usize]
+    }
+
+    fn words_code(&self, given: PerCount) -> &RefCell<OnWords> {
+        &self.word_code(given).code
+    }
+
+    /// All there is that is entered on words: by [`PerCount`], its `None` first.
+    fn all_words(&self) -> impl Iterator<Item = &WordCode> {
+        std::iter::once(&self.on_words).chain(self.listed.get().into_iter().flat_map(|all| all.iter()))
     }
 
     /// The JIT state of a prototype of `words` code words.
@@ -4295,7 +4350,8 @@ fn retire<L: Lang>(p: &Proto<L>, why: &str) {
     if let Some(old) = p.jit.native.replace(None) {
         p.jit.old.borrow_mut().push(old);
     }
-    retire_words(p);
+    retire_words(p, None);
+    (0..p.jit.listed.get().map_or(0, |all| all.len())).for_each(|n| retire_words(p, Some(n as u8)));
     p.jit.entry_fails.set(0);
     p.jit.deopts.borrow_mut().clear();
     p.tier.has_code.set(false);
@@ -4387,7 +4443,7 @@ fn wider<L: Lang>(p: &Proto<L>) -> bool {
 /// compile it again with them recorded.
 fn leave_out<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>, misses: &translate::Misses) {
     let words = p.code.len();
-    let as_good = if unsteady(p, false) { Some("a steady value changed") } else { misses.new_ways(words).then_some("a way never taken before") };
+    let as_good = if unsteady(p, None) { Some("a steady value changed") } else { misses.new_ways(words).then_some("a way never taken before") };
     if let Some(why) = as_good {
         // The instructions are as good as they were.
         if give_up(p) {
@@ -4417,12 +4473,11 @@ fn learn<L: Lang>(p: &Proto<L>) {
 }
 
 /// Whether something the native code of `p`, or that of it `on_words`, took a value from has changed since.
-fn unsteady<L: Lang>(p: &Proto<L>, on_words: bool) -> bool {
+fn unsteady<L: Lang>(p: &Proto<L>, on_words: Option<PerCount>) -> bool {
     let changed = |n: &Rc<Native>| !n.is_steady();
-    if on_words {
-        p.jit.words_code.borrow().code.as_ref().is_some_and(changed)
-    } else {
-        p.jit.native.borrow().as_ref().is_some_and(changed)
+    match on_words {
+        Some(given) => p.jit.words_code(given).borrow().code.as_ref().is_some_and(changed),
+        None => p.jit.native.borrow().as_ref().is_some_and(changed),
     }
 }
 
@@ -4573,9 +4628,9 @@ fn settled<L: Lang>(p: &Proto<L>) -> bool {
 const SLOW_CALL: u64 = 60;
 const SLOW_TURN: u64 = 40;
 
-/// The code of the innermost function, `on_words` that which is entered so, had the runtime make a call though
+/// The code of the innermost function, that which is entered `on_words` if it is, had the runtime make a call though
 /// more is known of the calls there than when it was compiled: have it compiled again when that adds up.
-fn slow_call<L: Lang>(lang: &mut L, th: &mut Thread<L>, on_words: bool) {
+fn slow_call<L: Lang>(lang: &mut L, th: &mut Thread<L>, on_words: Option<PerCount>) {
     let own = th.frames.last().expect("the frame that called");
     // SAFETY: the frame keeps it.
     let p: &Proto<L> = unsafe { &*std::ptr::from_ref(own.proto()) };
@@ -4584,14 +4639,14 @@ fn slow_call<L: Lang>(lang: &mut L, th: &mut Thread<L>, on_words: bool) {
     if !lose(p, lost, p.jit.widened.get()) {
         return;
     }
-    if !on_words {
+    let Some(given) = on_words else {
         if settled(p) && wider(p) {
             improve(lang, th, p, "more is known of its calls");
         }
         return;
-    }
+    };
     let ready = {
-        let w = p.jit.words_code.borrow();
+        let w = p.jit.words_code(given).borrow();
         w.code.is_some() && w.pending.is_none() && w.compiles + 1 < WORDS_MAX
     };
     let func = th.stack[func].clone();
@@ -4601,7 +4656,7 @@ fn slow_call<L: Lang>(lang: &mut L, th: &mut Thread<L>, on_words: bool) {
         }
         p.jit.widened.set(p.jit.widened.get() + 1);
         p.jit.lost.set(0);
-        send_words(lang, c, &func);
+        send_words(lang, c, &func, given);
     }
 }
 
@@ -5181,9 +5236,11 @@ fn install<L: Lang>(
             s.clear();
             p.jit.starved.set(s);
             place_translated(p, rest, l.entry, l.keep);
-            let mut w = p.jit.words_code.borrow_mut();
-            if std::mem::take(&mut w.unseen) {
-                w.refused = false;
+            for w in p.jit.all_words() {
+                let mut w = w.code.borrow_mut();
+                if std::mem::take(&mut w.unseen) {
+                    w.refused = false;
+                }
             }
         }
         Err(e) if e == lumen_os::jitmem::EXEC_EXHAUSTED => {
@@ -5218,32 +5275,54 @@ fn takes_words<L: Lang>(p: &Proto<L>) -> bool {
     late && L::JIT_FUNCTION.is_some() && !p.vararg && !p.bind && !p.debug.locked() && p.nparams as usize <= words::MOST_ARGS
 }
 
-/// [`takes_words`] when it was not tried in vain.
-fn may_take_words<L: Lang>(p: &Proto<L>) -> bool {
-    takes_words(p) && !p.jit.words_code.borrow().refused
+/// Whether a call of `p` makes lists of its arguments.
+fn makes_lists<L: Lang>(p: &Proto<L>) -> bool {
+    p.jit.listed.get().is_some() || (0..p.max_stack as usize).any(|r| matches!(L::jit_entry_reg(p, r, 0), EntryReg::List { .. }))
 }
 
-/// Ask for the code of the function `func`, whose closure is `c`, that is entered on words, unless there is
-/// some: whether there may be.
-fn ask_words<L: Lang>(lang: &mut L, c: &super::Closure<L>, func: &L::Value) -> bool {
+/// The code of `p` for a call on words with `nargs` arguments, if it can have some.
+fn given_for<L: Lang>(p: &Proto<L>, nargs: usize) -> Option<PerCount> {
+    if !makes_lists(p) {
+        return Some(None);
+    }
+    (nargs < MOST_LISTED).then_some(Some(nargs as u8))
+}
+
+/// The numbers of arguments, as a set of bits, that `p` can be entered on words with, as far as that was not
+/// tried in vain, and whether it makes lists of them.
+fn may_take_words<L: Lang>(p: &Proto<L>) -> (u32, bool) {
+    if !takes_words(p) {
+        return (0, false);
+    }
+    if !makes_lists(p) {
+        return (if p.jit.on_words.code.borrow().refused { 0 } else { u32::MAX }, false);
+    }
+    let refused = |n: usize| p.jit.listed.get().is_some_and(|all| all[n].code.borrow().refused);
+    ((0..MOST_LISTED).filter(|&n| !refused(n)).fold(0, |set, n| set | 1 << n), true)
+}
+
+/// Ask for the code of the function `func`, whose closure is `c`, that is entered on words with `nargs`
+/// arguments, unless there is some: whether there may be.
+fn ask_words<L: Lang>(lang: &mut L, c: &super::Closure<L>, func: &L::Value, nargs: usize) -> bool {
     let j = &c.proto.jit;
+    let Some(given) = given_for(&c.proto, nargs) else { return false };
     let ask = {
-        let mut w = j.words_code.borrow_mut();
+        let mut w = j.words_code(given).borrow_mut();
         let none = w.code.is_none() && w.pending.is_none() && !w.refused;
         w.refused |= none && !takes_words(&c.proto);
         none && !w.refused
     };
     if ask {
-        send_words(lang, c, func);
+        send_words(lang, c, func, given);
     }
-    !j.words_code.borrow().refused
+    !j.words_code(given).borrow().refused
 }
 
 /// Have the code of the function `func`, whose closure is `c`, compiled that is entered on words.
-fn send_words<L: Lang>(lang: &mut L, c: &super::Closure<L>, func: &L::Value) {
+fn send_words<L: Lang>(lang: &mut L, c: &super::Closure<L>, func: &L::Value, given: PerCount) {
     let (p, j) = (&c.proto, &c.proto.jit);
     {
-        let mut w = j.words_code.borrow_mut();
+        let mut w = j.words_code(given).borrow_mut();
         if w.pending.is_some() {
             return;
         }
@@ -5252,20 +5331,21 @@ fn send_words<L: Lang>(lang: &mut L, c: &super::Closure<L>, func: &L::Value) {
         }
         if w.refused {
             drop(w);
-            retire_words(p);
+            retire_words(p, given);
             return;
         }
         w.compiles += 1;
     }
     let mut hints = j.hints(Vec::new(), None, lang.jit_call_epoch() as usize, false, false);
     hints.first = false;
+    hints.given = given;
     let cfg = native::config(16, None, native::wasm_host());
     let unit = frozen::Unit::new(lang, p, Some(p.clone()), func);
     let background = lang.jit_mode() == JitMode::Background && native::worker::available();
     let (at, job) = under_way(p.clone(), unit, hints, cfg, translate::build_words, (true, false));
     WAITING.with_borrow_mut(|w| w.push((at.clone(), Rc::as_ptr(p).cast(), [poll_words_erased::<L>, forget_words_erased::<L>])));
     let pending = Pending { at, rest: None, quick: false, patient: true, held: None, generation: p.tier.generation.get() };
-    j.words_code.borrow_mut().pending = Some(pending);
+    j.words_code(given).borrow_mut().pending = Some(pending);
     let left = if background { native::worker::send_later(job, p.code.len()).err() } else { Some(job) };
     if let Some(job) = left {
         job();
@@ -5278,41 +5358,50 @@ unsafe fn poll_words_erased<L: Lang>(p: *const ()) {
 }
 
 unsafe fn forget_words_erased<L: Lang>(p: *const ()) {
-    let pending = (*p.cast::<Proto<L>>()).jit.words_code.borrow_mut().pending.take();
-    drop(pending);
+    for w in (*p.cast::<Proto<L>>()).jit.all_words() {
+        let pending = w.code.borrow_mut().pending.take();
+        drop(pending);
+    }
 }
 
 /// Install the code of `p` that is entered on words, once it is there.
 fn poll_words<L: Lang>(p: &Proto<L>) {
     // Dropped after all that looks at `p`.
-    let mut _keep = None;
-    let Some(mut q) = p.jit.words_code.borrow_mut().pending.take() else { return };
+    let mut keep = Vec::new();
+    for k in 0..p.jit.all_words().count() {
+        poll_words_for(p, k.checked_sub(1).map(|n| n as u8), &mut keep);
+    }
+}
+
+fn poll_words_for<L: Lang>(p: &Proto<L>, given: PerCount, keeps: &mut Vec<Rc<dyn std::any::Any>>) {
+    let code_of = p.jit.words_code(given);
+    let Some(mut q) = code_of.borrow_mut().pending.take() else { return };
     if q.generation != p.tier.generation.get() {
         return;
     }
     if q.rest.is_none() {
         let Some(built) = Some(&q.at.built).filter(|b| b.is_done()).and_then(CompileSlot::take) else {
-            p.jit.words_code.borrow_mut().pending = Some(q);
+            code_of.borrow_mut().pending = Some(q);
             return;
         };
         let (rest, keep) = (built.take().settle)();
-        _keep = Some(keep);
+        keeps.push(keep);
         match rest {
             Ok(rest) => q.rest = Some(rest),
             Err(e) => {
                 if log_enabled() {
                     log(format_args!("{} on words: not compiled: {e}", p.label()));
                 }
-                let mut w = p.jit.words_code.borrow_mut();
+                let mut w = code_of.borrow_mut();
                 (w.refused, w.unseen) = (true, true);
                 drop(w);
-                retire_words(p);
+                retire_words(p, given);
                 return;
             }
         }
     }
     if !q.at.best.is_done() {
-        p.jit.words_code.borrow_mut().pending = Some(q);
+        code_of.borrow_mut().pending = Some(q);
         return;
     }
     let code = q.at.best.take().unwrap_or_else(|| Err("compile lost its result".into()));
@@ -5331,65 +5420,67 @@ fn poll_words<L: Lang>(p: &Proto<L>) {
             }
             caches::installed(p, &rest.cells);
             let code = Rc::new(Native::of(rest, l.entry, l.keep));
-            retire_words(p);
+            retire_words(p, given);
             if !code.is_steady() {
                 // It is asked for again.
-                let mut w = p.jit.words_code.borrow_mut();
+                let mut w = code_of.borrow_mut();
                 w.compiles = w.compiles.saturating_sub(1);
                 return;
             }
-            p.jit.on_words.set(l.entry);
-            p.jit.words_code.borrow_mut().code = Some(code);
+            p.jit.word_code(given).entry.set(l.entry);
+            code_of.borrow_mut().code = Some(code);
         }
         Err(e) => {
             if log_enabled() {
                 log(format_args!("{} on words: compile failed: {e}", p.label()));
             }
-            p.jit.words_code.borrow_mut().refused = true;
+            code_of.borrow_mut().refused = true;
             // What there is was to be replaced as it leaves too often.
-            retire_words(p);
+            retire_words(p, given);
         }
     }
 }
 
 /// Drop the code of `p` that is entered on words (its running activations go on in it).
-fn retire_words<L: Lang>(p: &Proto<L>) {
-    p.jit.on_words.set(0);
-    let old = p.jit.words_code.borrow_mut().code.take();
+fn retire_words<L: Lang>(p: &Proto<L>, given: PerCount) {
+    let w = p.jit.word_code(given);
+    w.entry.set(0);
+    let old = w.code.borrow_mut().code.take();
     p.jit.old.borrow_mut().extend(old);
 }
 
 /// The code of the function `func` that is entered on words left at once: have it compiled again if
 /// something it took for given changed.
-fn entry_on_words_failed<L: Lang>(lang: &mut L, func: &L::Value) {
+fn entry_on_words_failed<L: Lang>(lang: &mut L, func: &L::Value, nargs: usize) {
     let super::Callee::Closure(c) = L::callee(func) else { return };
-    if unsteady(&c.proto, true) {
-        retire_words(&c.proto);
-        free_compile(&c.proto);
-        send_words(lang, c, func);
+    let Some(given) = given_for(&c.proto, nargs) else { return };
+    if unsteady(&c.proto, Some(given)) {
+        retire_words(&c.proto, given);
+        free_compile(&c.proto, given);
+        send_words(lang, c, func, given);
     }
 }
 
 /// The next compile of the code of `p` that is entered on words does not count: no guess was wrong.
-fn free_compile<L: Lang>(p: &Proto<L>) {
-    let mut w = p.jit.words_code.borrow_mut();
+fn free_compile<L: Lang>(p: &Proto<L>, given: PerCount) {
+    let mut w = p.jit.words_code(given).borrow_mut();
     w.compiles = w.compiles.saturating_sub(1);
 }
 
 /// [`leave_out`] for the code that is entered on words of the function `func`, whose closure is `c`.
 fn leave_out_on_words<L: Lang>(lang: &mut L, c: &super::Closure<L>, func: &L::Value, misses: &translate::Misses) {
-    let p = &c.proto;
-    if p.jit.words_code.borrow().pending.is_some() {
+    let (p, given) = (&c.proto, misses.given.get());
+    if p.jit.words_code(given).borrow().pending.is_some() {
         return;
     }
-    let changed = unsteady(p, true);
+    let changed = unsteady(p, Some(given));
     let failing = misses.learn(p.code.len(), true, !changed);
     if changed {
-        free_compile(p);
+        free_compile(p, given);
     }
     log_with(|| format!("{} on words: {}, guards of {failing} fail", p.label(), if changed { "a steady value changed" } else { "again" }));
     p.jit.lost.set(0);
-    send_words(lang, c, func);
+    send_words(lang, c, func, given);
 }
 
 fn place<L: Lang>(p: &Proto<L>, mut code: Native) {

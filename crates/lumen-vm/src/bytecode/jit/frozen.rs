@@ -293,7 +293,9 @@ pub(super) struct Frozen<L: Lang> {
     /// It has native code or is getting it.
     pub native: bool,
     /// It may have code that is entered on words.
-    pub on_words: bool,
+    /// See `may_take_words`.
+    pub on_words: u32,
+    pub lists: bool,
     /// Its loops run in its own code only ([`Lang::jit_apart`]).
     pub apart: bool,
     /// Whether a call of it ran.
@@ -353,7 +355,8 @@ impl<L: Lang> Frozen<L> {
             locked: p.debug.locked(),
             entry: p.jit.dentry.get(),
             native: p.jit.dentry.get() != 0 || p.jit.pending.borrow().is_some(),
-            on_words: super::may_take_words(p),
+            on_words: super::may_take_words(p).0,
+            lists: super::may_take_words(p).1,
             apart: false,
             ran: has_run(p),
             idle: p.protos.iter().enumerate().filter(|(_, q)| !has_run(q)).map(|(k, _)| k as u32).collect(),

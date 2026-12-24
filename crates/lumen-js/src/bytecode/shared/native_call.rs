@@ -104,10 +104,9 @@ pub(super) fn plain_callee(callee: &lumen_vm::bytecode::Proto<JsLang>) -> bool {
     written && callee.data.fn_flags.get() & (FN_SUSPENDS | FN_DERIVED | FN_CLASS) == 0
 }
 
-/// `LateFrames::callee`: a function whose entry builds nothing.
+/// `LateFrames::callee`.
 pub(super) fn late_callee(callee: &lumen_vm::bytecode::Proto<JsLang>) -> Option<bool> {
-    let plain = callee.data.fn_flags.get() & FN_PLAIN != 0 && plain_callee(callee);
-    plain.then(|| callee.data.chunk().uses_this())
+    plain_callee(callee).then(|| callee.data.chunk().uses_this())
 }
 
 /// `LateFrames::enter`: what [`enter`] does of a call but for its registers and the count of calls.

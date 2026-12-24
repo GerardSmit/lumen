@@ -19,7 +19,7 @@
 //! Computed from the frame stack on the read (the same walk a stack trace does, see
 //! `interpreter::stack_trace`): the innermost activation of `f`, then the next frame below it
 //! that is a function (top-level and eval code are skipped). `null` when there is none, when it
-//! is strict, or when `f` was called back from a native function: a native tags
+//! is strict, a generator or asynchronous (V8 shows these two), or when `f` was called back from a native function: a native tags
 //! `Interp::cur_site` with `SITE_NATIVE` while it runs (see `Interp::dispatch_native`), and the
 //! callback's frame records that tag as its caller site. Natives V8 implements as call
 //! adaptors or C++ builtins (`Function.prototype.call` / `apply`, `Reflect.apply` /
@@ -228,11 +228,10 @@ pub(crate) fn read_caller(i: &mut Interp, this: &Value) -> Value {
             if fr.fn_ptr == 0 {
                 continue;
             }
-            return if fr.strict {
-                Value::Null
-            } else {
-                Value::Obj(fr.callee())
-            };
+            let callee = fr.callee();
+            // One that suspends has no caller to show, nor is it one.
+            let suspends = matches!(&callee.borrow().call, Callable::User(u) if u.func.is_generator || u.func.is_async);
+            return if fr.strict || suspends { Value::Null } else { Value::Obj(callee) };
         }
     })
 }
@@ -526,6 +525,9 @@ mod tests {
             out.push(outer() === outer, inner(), so(), [1].map(inner)[0],
                 inner.call() === null, (function cc() { return inner.call() === cc; })(),
                 (function ev() { return eval("inner()") === ev; })());
+            function* gen() { yield inner(); }
+            (async function () { out.push(inner()); })();
+            out.push(gen().next().value, [...gen()][0]);
             out.push(["length", "name", "arguments", "caller", "prototype"].join() ===
                 Object.getOwnPropertyNames(function () {}).join());
             var dc = Object.getOwnPropertyDescriptor(inner, "caller");
@@ -535,7 +537,7 @@ mod tests {
             try { (function () { "use strict"; }).arguments; } catch (e) { out.push(e.name); }
             out.join("|")
         "#;
-        let want = "false,10,2,3/3,2,true||1/1|1,2/2|1,9/2|0,1,2,3|true||||true|true|true|true|\
+        let want = "false,10,2,3/3,2,true||1/1|1,2/2|1,9/2|0,1,2,3|true||||true|true|true||||true|\
                     function,,false,false|\
                     false|TypeError|TypeError";
         for tier in [Tier::Interp, Tier::Bytecode] {
