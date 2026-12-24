@@ -1878,7 +1878,7 @@ fn compared_top(f: &Function, cc: IntCC, a: Value, b: Value) -> Option<(IntCC, V
     let InstData::Binary { op, args: [word, n] } = *f.inst(i) else { return None };
     let n = const_of(f, n)?;
     let upper = match op {
-        BinaryOp::Ushr => to == top && n == by.into(),
+        BinaryOp::Ushr => to == top && n == u64::from(by),
         BinaryOp::Band => to == top << by && n == u64::MAX << by,
         _ => false,
     };
