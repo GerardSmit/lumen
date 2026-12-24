@@ -895,7 +895,8 @@ return layouts inside the owning runtime.
 
 The [VM JIT](../crates/lumen-vm/src/bytecode/jit/record.rs) supports both packed
 tagged words and [separate integer and float tags](../crates/lumen-vm/src/table/record/numeric.rs).
-A host with an inline `EntryVec` uses `Tail` after guarding its shape and descriptors.
+A host whose objects hold an `EntryVec` uses `Tail`, after guarding the shape, to find
+a slot in the object's box or in a buffer.
 A host using `NumericRecord<K>` can supply `Lang::JIT_RECORD_FIELD` and
 `Lang::JIT_RECORD_INDEX` to locate the storage and prove that direct access is safe.
 The VM emits the slot guards, loads and stores, including tag updates and optional
@@ -924,11 +925,10 @@ assert demo.stretch({'max_x': 3, 'min_x': 1}) == {'min_x': 1, 'max_x': 6}
 **JavaScript.** The shape tracks which keys exist, so `p.z = undefined` and
 `delete p.z` remain distinct. Using a default requires a fresh check for inherited
 properties. Getters, proxies and coercions use ordinary conversion in field order.
-After a successful binding conversion the engine can pack the original object in
-place. Later literals and results can use smaller boxes. This includes constructing
-`{x, y}` and then assigning `p.z = 5`. A native append checks extensibility,
-the prototype and its epoch before publishing the new shape. A reference, a custom
-descriptor or a fifth key restores ordinary property entries on the same object.
+An object keeps one tagged word per property, for any value and any number of keys, and
+the words of a small object are in its own box. So there is no separate layout for
+records: a conversion reads the words of the object it is given, and a result is an
+ordinary object made from the template of its field list.
 
 **Python.** [PyHost](../crates/lumen-py/src/bind/record.rs) reads snake_case dict
 keys or instance attributes and returns a built-in dict. Small exact dictionaries

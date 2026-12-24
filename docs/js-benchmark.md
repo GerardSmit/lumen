@@ -6,19 +6,19 @@ native images, an older form of ahead-of-time code that Lumen no longer has. The
 [LLVM backend](llvm.md), so its AOT numbers cannot be compared with those tables.
 
 [compare-aot.py](../scripts/bench-engines/compare-aot.py) runs the 14 JavaScript
-microbenchmarks from Ember's `third_party/lumen/docs/benchmarking.md`. Supply the
-same `scripts/bench-engines/bench.js` from that checkout (the file is not in the Lumen repository). Its own timing loop
-and returned values are used unchanged for the full suite.
+microbenchmarks of [bench.js](../scripts/bench-engines/bench.js). Its own timing loop
+and returned values are used unchanged for the full suite. [benchmarking.md](benchmarking.md)
+compares the same programs with the JIT and with Node.
 
 ## Reproduce the comparison
 
-Run these commands in PowerShell from the Lumen repository root. Set the first
-two paths to your own checkouts. The reference QuickJS-ng revision is `6ec2310`
+Run these commands in PowerShell from the Lumen repository root. Set `$quickjs`
+to your own checkout. The reference QuickJS-ng revision is `6ec2310`
 (0.18.0). Use a release build of the CLI. The runner builds the runtime library itself, with
 optimization. It needs `clang` on PATH.
 
 ```powershell
-$bench = "../ember/third_party/lumen/scripts/bench-engines/bench.js"
+$bench = "scripts/bench-engines/bench.js"
 $quickjs = "../quickjs"
 cargo build --locked --release -p lumen-cli --no-default-features --features js,llvm
 cmake -S $quickjs -B target/ir-qjs-build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang
@@ -122,7 +122,7 @@ the best milliseconds per iteration in that run. Lower times are better.
 | json | 90.000 | 36.500 | 38.000 | 2.47x | 2.37x |
 | regexp | 6.000 | 6.111 | 5.091 | 0.98x | 1.18x |
 
-Source SHA-256 is `439c00bee6dc2fad262f48c261f91dad81d903129a97799609ed905ad8d6de41`.
+Source SHA-256 is `439c00bee6dc2fad262f48c261f91dad81d903129a97799609ed905ad8d6de41`, with LF line endings.
 
 ## Image compilation
 
