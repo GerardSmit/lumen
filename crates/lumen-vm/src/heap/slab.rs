@@ -349,7 +349,7 @@ fn slot<T>(chunk: NonNull<ChunkHdr<T>>, i: usize) -> *mut GcBox<T> {
 
 /// Have the memory at `p`, which may be no address at all, in the cache soon.
 #[inline(always)]
-pub(super) fn prefetch<T>(p: *const T) {
+pub(crate) fn prefetch<T>(p: *const T) {
     #[cfg(target_arch = "x86_64")]
     // SAFETY: every such processor has the instruction, which never faults.
     unsafe {
@@ -362,7 +362,7 @@ pub(super) fn prefetch<T>(p: *const T) {
 /// [`prefetch`] of the box at `p`, which may be of two lines or more.
 #[cfg(feature = "hosted")]
 #[inline(always)]
-pub(super) fn prefetch_box<T>(p: *const GcBox<T>) {
+pub(crate) fn prefetch_box<T>(p: *const GcBox<T>) {
     prefetch(p);
     let size = size_of::<GcBox<T>>();
     if size > 64 {

@@ -234,9 +234,9 @@ impl<T: GcPayload> CollectHost<T> for NoHost {}
 /// collection is over that one.
 pub struct Counter<T> {
     scope: Scope,
-    /// Join the targets with this candidate instead of counting.
+    /// Join the targets with a candidate instead of counting.
     #[cfg(feature = "hosted")]
-    join: Option<(Join, usize)>,
+    join: Option<Joining<T>>,
     _p: PhantomData<T>,
 }
 
@@ -283,16 +283,63 @@ impl Join {
         }
     }
 
-    /// Visit the group of `i`.
-    fn each(&self, i: usize, mut f: impl FnMut(usize)) {
+    /// Join candidate `a` with `target`, if that is one.
+    #[inline(always)]
+    fn join_box<T: GcPayload>(&mut self, a: usize, target: &GcBox<T>) {
+        // A payload moved to another box took its number along: any number will do then.
+        if let Some(b) = (target.gc_refs() as usize).checked_sub(1).filter(|&n| n < self.next.len()) {
+            self.join(a, b);
+        }
+    }
+
+    /// Visit the group of `i`, unless that was done. Nothing is joined any more.
+    fn take(&mut self, i: usize, mut f: impl FnMut(usize)) {
+        const TAKEN: u32 = u32::MAX;
+        if self.parent[i] == TAKEN {
+            return;
+        }
         let mut k = i;
         loop {
+            self.parent[k] = TAKEN;
             f(k);
             k = self.next[k] as usize;
             if k == i {
                 return;
             }
         }
+    }
+}
+
+/// Joins what candidate `with` refers to with it.
+#[cfg(feature = "hosted")]
+struct Joining<T> {
+    groups: Join,
+    with: usize,
+    soon: Soon<T>,
+    /// The candidates that refer to those in `soon`.
+    from: [usize; AHEAD],
+}
+
+#[cfg(feature = "hosted")]
+impl<T: GcPayload> Joining<T> {
+    #[inline(always)]
+    fn edge(&mut self, target: &GcBox<T>) {
+        let from = core::mem::replace(&mut self.from[self.soon.at % AHEAD], self.with);
+        if let Some(p) = self.soon.put(target) {
+            // SAFETY: nothing is released while boxes wait.
+            self.groups.join_box(from, unsafe { &*p });
+        }
+    }
+
+    fn end(mut self) -> Join {
+        let at = self.soon.at;
+        for (k, &p) in self.soon.next.iter().enumerate().filter(|_| at != 0) {
+            if !p.is_null() {
+                // SAFETY: as in `edge`.
+                self.groups.join_box(self.from[k], unsafe { &*p });
+            }
+        }
+        self.groups
     }
 }
 
@@ -306,27 +353,29 @@ impl<T: GcPayload> Counter<T> {
         }
     }
 
-    /// Join what candidate `k` refers to with it, in `groups`. The boxes hold their own number.
+    /// Join the candidates in `groups` that refer to each other. The boxes hold their own number.
     #[cfg(feature = "hosted")]
-    fn joining(groups: Join, k: usize) -> Counter<T> {
-        Counter { scope: Scope::All, join: Some((groups, k)), _p: PhantomData }
+    fn joining(groups: Join) -> Counter<T> {
+        Counter { scope: Scope::All, join: Some(Joining { groups, with: 0, soon: Soon::new(), from: [0; AHEAD] }), _p: PhantomData }
+    }
+
+    /// The next edges are those of candidate `k`.
+    #[cfg(feature = "hosted")]
+    fn join_with(&mut self, k: usize) {
+        self.join.as_mut().expect("joins").with = k;
     }
 
     #[cfg(feature = "hosted")]
     fn joined(self) -> Join {
-        self.join.map(|j| j.0).unwrap_or_default()
+        self.join.map(Joining::end).unwrap_or_default()
     }
 
     /// Count one internal reference to `target`.
     #[inline(always)]
     pub fn edge(&mut self, target: &GcBox<T>) {
         #[cfg(feature = "hosted")]
-        if let Some((groups, k)) = &mut self.join {
-            // A payload moved to another box took its number along: any number will do then.
-            if let Some(other) = (target.gc_refs() as usize).checked_sub(1).filter(|&n| n < groups.next.len()) {
-                groups.join(*k, other);
-            }
-            return;
+        if let Some(join) = &mut self.join {
+            return join.edge(target);
         }
         if target.gc_within(self.scope) {
             target.gc_add_ref();
@@ -357,14 +406,76 @@ impl<T: GcPayload> Visitor<T> for Counter<T> {
     }
 }
 
-/// What [`Counter`] does for the edges that payloads tell, when it joins nothing.
-struct Tally(Scope);
+/// Boxes whose turn comes a little later, when they are in the cache: what an edge leads to may be anywhere.
+struct Soon<T> {
+    next: [*const GcBox<T>; AHEAD],
+    at: usize,
+}
 
-impl<T: GcPayload> Visitor<T> for Tally {
+const AHEAD: usize = match crate::heap::PROFILE {
+    crate::heap::Profile::Standard => 16,
+    _ => 1,
+};
+
+impl<T: GcPayload> Soon<T> {
+    const fn new() -> Soon<T> {
+        Soon { next: [core::ptr::null(); AHEAD], at: 0 }
+    }
+
+    /// `target` waits. Returns the one whose turn it is.
+    #[inline(always)]
+    fn put(&mut self, target: &GcBox<T>) -> Option<*const GcBox<T>> {
+        #[cfg(feature = "hosted")]
+        crate::heap::fetch_at(target);
+        let first = core::mem::replace(&mut self.next[self.at % AHEAD], target);
+        self.at = self.at.wrapping_add(1);
+        (!first.is_null()).then_some(first)
+    }
+
+    /// Take out all that wait.
+    #[inline]
+    fn rest(&mut self) -> impl Iterator<Item = *const GcBox<T>> {
+        let at = core::mem::take(&mut self.at);
+        let next = core::mem::replace(&mut self.next, [core::ptr::null(); AHEAD]);
+        (0..if at == 0 { 0 } else { AHEAD }).map(move |k| next[(at + k) % AHEAD]).filter(|p| !p.is_null())
+    }
+}
+
+/// What [`Counter`] does for the edges that payloads tell, when it joins nothing. The counts are right once
+/// it has [ended](Tally::end).
+struct Tally<T: GcPayload> {
+    scope: Scope,
+    soon: Soon<T>,
+}
+
+impl<T: GcPayload> Tally<T> {
+    fn new(scope: Scope) -> Tally<T> {
+        Tally { scope, soon: Soon::new() }
+    }
+
+    fn end(mut self) {
+        let scope = self.scope;
+        // SAFETY: nothing was released since they were put there.
+        self.soon.rest().for_each(|p| count(unsafe { &*p }, scope));
+    }
+}
+
+#[inline(always)]
+fn count<T: GcPayload>(target: &GcBox<T>, scope: Scope) {
+    if target.gc_within(scope) {
+        target.gc_add_ref();
+    }
+}
+
+impl<T: GcPayload> Visitor<T> for Tally<T> {
     #[inline(always)]
     fn strong(&mut self, target: &GcBox<T>) {
-        if target.gc_within(self.0) {
-            target.gc_add_ref();
+        if target.gc_ruled_out(self.scope) {
+            return;
+        }
+        if let Some(p) = self.soon.put(target) {
+            // SAFETY: as in `end`.
+            count(unsafe { &*p }, self.scope);
         }
     }
     #[inline(always)]
@@ -388,6 +499,8 @@ fn live_in_trial<T: GcPayload>(node: &GcBox<T>, scope: Scope) -> bool {
 /// The mark phase's visitor and work list.
 pub struct Marker<T: GcPayload> {
     objects: Vec<*const GcBox<T>>,
+    /// Boxes to mark, found while tracing. None waits once [`drain_some`] is done.
+    soon: Soon<T>,
     queue_limit: usize,
     deferred: usize,
     /// Paused trace, resume position and whether a weak sweep is already
@@ -415,6 +528,7 @@ impl<T: GcPayload> Marker<T> {
             scope,
             estimate: false,
             objects: Vec::new(),
+            soon: Soon::new(),
             // Parent diagnostics rely on the whole newly queued range.
             queue_limit: if record_parents {
                 usize::MAX
@@ -488,6 +602,27 @@ impl<T: GcPayload> Marker<T> {
                 self.objects.push(target);
             }
         }
+    }
+
+    /// [`Marker::mark`] of a box that was found while tracing, a little later.
+    #[inline(always)]
+    fn mark_soon(&mut self, target: &GcBox<T>) {
+        if target.gc_ruled_out(self.scope) {
+            return;
+        }
+        if self.parents.is_some() {
+            return self.mark(target);
+        }
+        if let Some(p) = self.soon.put(target) {
+            // SAFETY: nothing is released while boxes wait.
+            self.mark(unsafe { &*p });
+        }
+    }
+
+    /// Mark the boxes that wait for it.
+    fn mark_waiting(&mut self) {
+        // SAFETY: as in `mark_soon`.
+        self.soon.rest().for_each(|p| self.mark(unsafe { &*p }));
     }
 
     /// Whether `b` is known reachable: marked, or none of those that the collection is over.
@@ -566,7 +701,7 @@ impl<T: GcPayload> Marker<T> {
 impl<T: GcPayload> Visitor<T> for Marker<T> {
     #[inline(always)]
     fn strong(&mut self, target: &GcBox<T>) {
-        self.mark(target);
+        self.mark_soon(target);
     }
     #[inline]
     fn weak(&mut self, _target: &GcBox<T>) {
@@ -575,6 +710,7 @@ impl<T: GcPayload> Visitor<T> for Marker<T> {
     #[inline]
     fn guarded(&mut self, target: &GcBox<T>, guard: &GcBox<T>) {
         self.note_holder();
+        self.mark_waiting();
         if self.is_marked(guard) {
             self.mark(target);
         } else if !self.estimate && !self.is_marked(target) {
@@ -583,7 +719,7 @@ impl<T: GcPayload> Visitor<T> for Marker<T> {
     }
     #[inline(always)]
     fn reach(&mut self, target: &GcBox<T>) {
-        self.mark(target);
+        self.mark_soon(target);
     }
 }
 
@@ -677,10 +813,15 @@ fn drain_some<T: GcPayload, H: CollectHost<T>>(host: &mut H, m: &mut Marker<T>, 
         } else if let Some((p, from, noted)) = m.wide.pop() {
             trace_step(host, m, p, from, noted);
         } else {
-            break;
+            m.mark_waiting();
+            if m.objects.is_empty() {
+                break;
+            }
+            continue;
         }
         n += 1;
     }
+    m.mark_waiting();
     n
 }
 
@@ -884,12 +1025,14 @@ fn tell<T: GcPayload, H: CollectHost<T>>(
     host: &mut H,
 ) -> (usize, Vec<*const GcBox<T>>) {
     let mut counter = Counter::new(scope);
+    let mut tally = Tally::new(scope);
     for p in set.clone() {
         // SAFETY: here and below, a live box.
         let node = unsafe { view(p) };
-        node.trace(0, usize::MAX, &mut Tally(scope));
+        node.trace(0, usize::MAX, &mut tally);
         host.count_node(&node, &mut counter);
     }
+    tally.end();
     host.extra_edges(&mut counter);
 
     let mut m = Marker::new(host.record_parents(), scope);
@@ -997,6 +1140,9 @@ fn recheck<T: GcPayload>(garbage: &mut Vec<Gc<T>>, scoped: bool) -> Vec<Gc<T>> {
             let mut from = 0;
             while let Some(next) = node.trace(from, MARK_STEP, &mut m) {
                 from = next;
+            }
+            if m.objects.is_empty() {
+                m.mark_waiting();
             }
             continue;
         }

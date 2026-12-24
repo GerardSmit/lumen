@@ -562,6 +562,15 @@ impl<T: GcPayload> GcBox<T> {
             Scope::Old => self.gc_scratch().get() & (GC_NEW | GC_CONDEMNED) == 0,
         }
     }
+    /// Whether it is known without a look at the box that it is not [within](GcBox::gc_within) `scope`.
+    #[inline(always)]
+    pub(crate) fn gc_ruled_out(&self, scope: Scope) -> bool {
+        match scope {
+            #[cfg(feature = "hosted")]
+            Scope::Young => !self.gc_within(scope),
+            _ => false,
+        }
+    }
     /// Keep the slot of this box taken, for a list of plain pointers to what may die meanwhile.
     /// [`WeakGc::held`] is the way back.
     #[cfg(feature = "hosted")]
@@ -636,6 +645,21 @@ impl<T: GcPayload> GcBox<T> {
         let c = self.gc_scratch();
         c.set(c.get() & GC_KEPT | index as u32);
     }
+}
+
+/// Have the box at `p`, which may be gone, in the cache soon.
+#[cfg(feature = "hosted")]
+#[inline(always)]
+pub(crate) fn fetch_at<T: GcPayload>(p: *const GcBox<T>) {
+    slab::prefetch_box(p);
+}
+
+/// The same of what the payload of `b`, which is there, holds outside it.
+#[cfg(feature = "hosted")]
+#[inline(always)]
+pub(crate) fn fetch_held<T: GcPayload>(b: &GcBox<T>) {
+    // SAFETY: a live box.
+    unsafe { T::fetch_held(b.value.get(), |held| slab::prefetch(held)) };
 }
 
 /// Whether `b` is as good as dead to a weak handle: it died, or it is garbage that is not emptied yet.

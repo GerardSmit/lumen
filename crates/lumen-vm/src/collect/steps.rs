@@ -22,7 +22,7 @@
 
 use super::{after_marks, condemn, drain_some, examine, reset_boxes, tell, view, CollectHost, Counter, Join, Marker, Scratch, Stats, Tally, MARK_STEP};
 use crate::exec::attention::{request_safepoint, suggest_safepoint};
-use crate::heap::{bury, note_young, Cursor, Gc, GcBox, GcPayload, Heap, RealmCounters, Scope, WeakGc, MAX_GC_INDEX};
+use crate::heap::{bury, fetch_at, fetch_held, note_young, Cursor, Gc, GcBox, GcPayload, Heap, RealmCounters, Scope, WeakGc, MAX_GC_INDEX};
 use alloc::vec::Vec;
 use web_time::Instant;
 
@@ -30,8 +30,10 @@ use web_time::Instant;
 mod tests;
 
 /// Boxes gained before the next look at the young ones: a fraction of a millisecond of work. What lives
-/// through one costs more than what dies young, so they are not to come too often.
+/// through one costs more than what dies young, so they are not to come too often: while many do, there are
+/// more boxes from one to the next, up to a bound for the time that one takes.
 const YOUNG: i64 = 8192;
+const MOST_YOUNG: i64 = 4 * YOUNG;
 /// Boxes gained before the next safe point is asked for while there is a round, or garbage to empty.
 const GRAIN: i64 = 1024;
 /// Boxes gained past that before native code is left for it. More of them would not be in the cache for the
@@ -49,6 +51,8 @@ const EMPTY: usize = 2;
 /// Units of work between two looks at the clock, and boxes emptied.
 const CLOCK: usize = 128;
 const EMPTY_CLOCK: usize = 32;
+/// How many boxes later the one is that is fetched while one is looked at.
+const FETCH: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Phase {
@@ -88,6 +92,8 @@ pub(crate) struct Steps<T: GcPayload> {
     seen: i64,
     /// Boxes gained since the last look at the young ones.
     young: i64,
+    /// How many of them make the next look due.
+    young_at: i64,
     /// Units of work the round owes for the boxes gained.
     owed: usize,
     /// How many of the boxes that there were when the last round began it left alive, and how many more
@@ -116,6 +122,7 @@ impl<T: GcPayload> Steps<T> {
             young_list: Vec::new(),
             seen: 0,
             young: 0,
+            young_at: YOUNG,
             owed: 0,
             level: 0,
             round_at: ROUND,
@@ -264,7 +271,7 @@ impl<T: GcPayload> Heap<T> {
         steps.seen = self.live_objects();
         if self.due() < WATCHED {
             let idle = steps.phase == Phase::Idle && steps.condemned.is_empty();
-            let next = (YOUNG - steps.young).min(steps.round_at as i64 - (steps.seen - steps.level));
+            let next = (steps.young_at - steps.young).min(steps.round_at as i64 - (steps.seen - steps.level));
             self.set_due(steps.seen + if idle { next.max(GRAIN) } else { GRAIN });
         }
     }
@@ -278,7 +285,7 @@ impl<T: GcPayload> Heap<T> {
                 break false;
             }
             let mut steps = self.steps.borrow_mut();
-            if steps.young >= if idle { GRAIN } else { YOUNG } {
+            if steps.young >= if idle { GRAIN } else { steps.young_at } {
                 if budget.boxes(steps.pace) < steps.young as usize {
                     // Not for ever, though: the last look may have been a slow one, or no budget enough.
                     steps.pace -= steps.pace / 4;
@@ -323,6 +330,12 @@ impl<T: GcPayload> Heap<T> {
             if *most == 0 || (n % EMPTY_CLOCK == 0 && until.is_some_and(|t| Instant::now() >= t)) {
                 self.steps.borrow_mut().condemned.push(node);
                 return false;
+            }
+            {
+                let steps = self.steps.borrow();
+                let ahead = |k: usize| steps.condemned.len().checked_sub(k).map(|at| &steps.condemned[at]);
+                ahead(FETCH).into_iter().for_each(|later| fetch_at(Gc::as_ptr(later)));
+                ahead(FETCH / 2).into_iter().for_each(|later| fetch_held(later));
             }
             T::clear_box(&node);
             drop(node);
@@ -392,6 +405,12 @@ impl<T: GcPayload> Steps<T> {
         host.after_sweep(&stats);
         heap.scratch.set(if matches!(state, Scratch::Stepping) { Scratch::Stepping } else { Scratch::Clean });
         self.young = 0;
+        let live = looked_at - garbage.len();
+        if live > looked_at / 2 {
+            self.young_at = (self.young_at * 2).min(MOST_YOUNG);
+        } else if live < looked_at / 8 {
+            self.young_at = (self.young_at / 2).max(YOUNG);
+        }
         (looked_at, garbage)
     }
 
@@ -422,7 +441,7 @@ impl<T: GcPayload> Steps<T> {
         let live = self.in_use(heap).max(0) as usize;
         // Little of what the heap had gained was garbage: it grows with live data, so the next round can wait.
         let few = (self.found as i64) < (self.began - self.level) / 8;
-        self.round_at = (if few { live } else { live / 4 }).max(ROUND);
+        self.round_at = (if few { live } else { live / 2 }).max(ROUND);
         self.level = self.began - self.found as i64;
         self.phase = Phase::Idle;
         self.candidates = Vec::new();
@@ -462,16 +481,19 @@ impl<T: GcPayload> Steps<T> {
                 }),
                 Phase::Count => {
                     let mut counter = Counter::new(Scope::Old);
-                    self.walk(heap, work, |_, node, from| {
+                    let mut tally = Tally::new(Scope::Old);
+                    let spent = self.walk(heap, work, |_, node, from| {
                         if !node.gc_within(Scope::Old) {
                             return None;
                         }
-                        let next = node.trace(from, MARK_STEP, &mut Tally(Scope::Old));
+                        let next = node.trace(from, MARK_STEP, &mut tally);
                         if from == 0 {
                             host.count_node(node, &mut counter);
                         }
                         next
-                    })
+                    });
+                    tally.end();
+                    spent
                 }
                 Phase::Mark => self.mark(heap, host, work),
                 Phase::Gather => self.walk(heap, work, |steps, node, _| {
@@ -566,31 +588,46 @@ impl<T: GcPayload> Steps<T> {
         if ended { 0 } else { spent.max(1) }
     }
 
+    /// Have candidate `k`, if there is one, in the cache soon.
+    #[inline(always)]
+    fn fetch_candidate(&self, k: usize) {
+        if let Some(Some(held)) = self.candidates.get(k) {
+            fetch_at(held.as_ptr());
+        }
+    }
+
     /// Join the candidates that candidate `i` and those after it refer to.
     fn join<H: CollectHost<T>>(&mut self, host: &mut H, i: usize, work: usize) -> usize {
         let end = (i + work).min(self.candidates.len());
+        let mut edges = Counter::joining(core::mem::take(&mut self.groups));
         for k in i..end {
+            self.fetch_candidate(k + FETCH);
             let Some(held) = self.candidates[k].as_ref().filter(|held| held.strong_count() > 0) else { continue };
             // SAFETY: it is alive, and nothing is released here.
             let node = unsafe { view(held.as_ptr()) };
-            let mut edges = Counter::joining(core::mem::take(&mut self.groups), k);
+            edges.join_with(k);
             node.trace(0, usize::MAX, &mut edges);
             host.count_node(&node, &mut edges);
-            self.groups = edges.joined();
         }
+        self.groups = edges.joined();
         self.phase = Phase::Join(end);
         end - i
     }
 
     /// Check the next groups of candidates, about `most` boxes, by a set collection.
     fn check<H: CollectHost<T>>(&mut self, heap: &Heap<T>, host: &mut H, i: usize, most: usize) -> usize {
-        let mut set = Vec::new();
+        let mut numbers = Vec::new();
         let mut next = i;
-        while next < self.candidates.len() && set.len() < most {
-            if self.candidates[next].is_some() {
-                self.groups.each(next, |k| set.extend(self.candidates[k].take().and_then(|held| held.upgrade())));
-            }
+        while next < self.candidates.len() && numbers.len() < most {
+            self.groups.take(next, |k| numbers.push(k));
             next += 1;
+        }
+        let mut set = Vec::with_capacity(numbers.len());
+        for (at, &k) in numbers.iter().enumerate() {
+            if let Some(&later) = numbers.get(at + FETCH) {
+                self.fetch_candidate(later);
+            }
+            set.extend(self.candidates[k].take().and_then(|held| held.upgrade()));
         }
         self.phase = Phase::Check(next);
         let count = set.len();
