@@ -196,6 +196,8 @@ pub(in crate::bytecode::jit::translate) struct Stretching {
     pub(super) undecided: bool,
     /// Such loops, by their body and first pc.
     pub(super) open: Vec<(*const u8, usize)>,
+    /// The words of callees evaluated in place, at most.
+    pub(in crate::bytecode::jit::translate) room: usize,
 }
 
 /// See [`Stretching::enter`].
@@ -243,6 +245,7 @@ impl Stretching {
             deciding: false,
             undecided: false,
             open: Vec::new(),
+            room: MAX_CALLEE_WORDS,
         }
     }
 
@@ -757,7 +760,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         };
         let (facts, clean) = (self.facts.clone(), self.clean);
         self.stretch.on = true;
-        self.run(&body, State::new(self.n()), &mut { MAX_CALLEE_WORDS });
+        self.run(&body, State::new(self.n()), &mut { self.stretch.room });
         self.stretch.on = false;
         self.stretch.now = Now::of(self.p, false);
         (self.facts, self.clean) = (facts, clean);
@@ -807,7 +810,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.stretch.on = true;
         let mut entry = State { fresh: true, ..State::new(self.n()) };
         self.enter_lists(body, &mut entry.env);
-        for (b, s) in self.run(body, entry, &mut { MAX_CALLEE_WORDS }) {
+        for (b, s) in self.run(body, entry, &mut { self.stretch.room }) {
             if !self.stretch.stuck() && end(self, b, s).is_none() {
                 self.stretch.fail(self.stretch.step);
             }

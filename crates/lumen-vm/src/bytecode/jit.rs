@@ -3137,6 +3137,8 @@ struct OnWords {
     pending: Option<Pending>,
     /// Compiles so far.
     compiles: u32,
+    /// Those of them whose code took too much of the stack.
+    large: u8,
     /// There is to be none.
     refused: bool,
     /// What was refused could not be told from what was seen so far: it may be asked for again when the
@@ -3243,6 +3245,7 @@ impl ProtoJit {
             leave: !eager && self.left_out.get() < LEFT_OUT_MAX,
             plain: Vec::new(),
             given: None,
+            large: 0,
             speculate: !eager,
             call_epoch,
             aot: false,
@@ -5322,6 +5325,9 @@ fn place_translated<L: Lang>(p: &Proto<L>, rest: translate::Rest, entry: usize, 
     place(p, Native::of(rest, entry, keep));
 }
 
+/// How often code that is entered on words is made to take less of the stack.
+const LARGE_MAX: u8 = 4;
+
 /// Compiles of the code of a function that is entered on words, at most.
 const WORDS_MAX: u32 = 12;
 
@@ -5395,6 +5401,7 @@ fn send_words<L: Lang>(lang: &mut L, c: &super::Closure<L>, func: &L::Value, giv
     let mut hints = j.hints(Vec::new(), None, lang.jit_call_epoch() as usize, false, false);
     hints.first = false;
     hints.given = given;
+    hints.large = j.words_code(given).borrow().large;
     let cfg = native::config(16, None, native::wasm_host());
     let unit = frozen::Unit::new(lang, p, Some(p.clone()), func);
     let background = lang.jit_mode() == JitMode::Background && native::worker::available();
@@ -5464,9 +5471,11 @@ fn poll_words_for<L: Lang>(p: &Proto<L>, given: PerCount, keeps: &mut Vec<Rc<dyn
     let rest = q.rest.clone().expect("built before it is compiled");
     drop(q);
     let cfg = native::config(16, None, native::wasm_host());
+    let large = Cell::new(false);
     let fits = |payload: native::Payload| {
         let stack = native::stack_bytes(&payload);
-        if stack > WORDS_STACK { Err(format!("it takes {stack} bytes of the stack")) } else { Ok(payload) }
+        large.set(stack > WORDS_STACK);
+        if large.get() { Err(format!("it takes {stack} bytes of the stack")) } else { Ok(payload) }
     };
     let load = |payload| native::load(payload, &cfg, &|id, _| rest.externs.get(id as usize).copied(), &mut |_| false);
     match code.and_then(fits).and_then(load) {
@@ -5490,7 +5499,11 @@ fn poll_words_for<L: Lang>(p: &Proto<L>, given: PerCount, keeps: &mut Vec<Rc<dyn
             if log_enabled() {
                 log(format_args!("{} on words: compile failed: {e}", p.label()));
             }
-            code_of.borrow_mut().refused = true;
+            let mut w = code_of.borrow_mut();
+            w.large += u8::from(large.get());
+            // It is asked for again, to be smaller.
+            w.refused = !large.get() || w.large > LARGE_MAX;
+            drop(w);
             // What there is was to be replaced as it leaves too often.
             retire_words(p, given);
         }
