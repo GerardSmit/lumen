@@ -533,6 +533,11 @@ pub(super) unsafe fn iter_next<L: Lang>(
 ) -> Done<L::Value> {
     let step = match lang.next_value_fast(&*(*regs).add(b), &mut *(*regs).add(b + 1)) {
         Some(step) => step,
+        None if L::asks(&*(*regs).add(b + 1)) => {
+            put::<L>((*regs).add(a), L::Value::default());
+            put::<L>((*regs).add(c), L::Value::default());
+            return Ok(());
+        }
         None => {
             op_entry(th, at());
             let base = th.frames.last().unwrap_unchecked().base as usize;

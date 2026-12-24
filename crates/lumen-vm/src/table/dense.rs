@@ -3,7 +3,7 @@
 //! The language owns the element semantics (which values may be packed, when the mirror may
 //! hold an element, how keys map to indices); this module owns the storage and its layout. JS
 //! arrays use `DenseStorage<PackedValue>` (`crates/lumen-js/src/value/props`).
-use super::packed_vec::{DenseSlot, NoSlot, PackedVec};
+use super::packed_vec::{DenseSlot, Facts, NoSlot, PackedVec};
 use std::ptr::NonNull;
 
 /// Dense slot map hole marker: `elems[n] == NO_SLOT` names no entry (also caps how many entries
@@ -202,19 +202,22 @@ impl<E: DenseSlot> DenseStorage<E> {
     #[inline(always)]
     pub unsafe fn write_packed_in_box(slot: *mut DenseBuffers<E>, k: usize, values: impl ExactSizeIterator<Item = E>) -> Self {
         let len = values.len();
+        let mut facts = Facts::default();
         let packed = if len <= k {
             let buf = in_box_slots(slot);
             let mut n = 0;
             for v in values.take(k) {
+                facts.see(&v);
                 buf.add(n).write(v);
                 n += 1;
             }
             PackedVec::inline_raw(buf, n, k)
         } else {
             let mut v = Vec::with_capacity(len);
-            v.extend(values);
+            v.extend(values.inspect(|v| facts.see(v)));
             PackedVec::from(v)
         };
+        packed.know(facts);
         slot.write(DenseBuffers {
             packed,
             classic: None,

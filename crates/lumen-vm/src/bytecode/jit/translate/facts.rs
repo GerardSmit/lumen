@@ -39,6 +39,14 @@ impl Facts {
         }
     }
 
+    /// Register `a` got the value of `b`.
+    pub fn copy(&mut self, a: usize, b: usize) {
+        if a != b {
+            self.forget(a);
+            (self.tags[a], self.held[a]) = (self.tags[b], self.held[b]);
+        }
+    }
+
     /// Keep what `other` agrees with.
     fn meet(&mut self, other: &Facts) {
         for r in 0..self.tags.len() {
@@ -267,10 +275,9 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// `R(a) = R(b)` for a source whose tag is known and which needs no count.
     pub(super) fn move_trivial(&mut self, a: usize, b: usize) {
-        let held = self.facts.held[b];
         match self.facts.tags[b].filter(|_| L::JIT_FACTS) {
             Some(tag) if a != b && tag != <L::Value as VmValue>::BOOL_TAG => {
-                let (kind, v) = match held {
+                let (kind, v) = match self.facts.held[b] {
                     Some(h) => (h.kind, h.v),
                     None => {
                         let kind = Self::payload_kind(tag);
@@ -281,11 +288,11 @@ impl<L: Lang> Tr<'_, '_, L> {
                     }
                 };
                 self.memory_result(a as u8, tag, kind, v);
-                self.facts.held[a] = self.facts.held[b];
+                self.facts.copy(a, b);
             }
             _ => {
                 self.copy_boxed(a, Src::Reg(b));
-                (self.facts.tags[a], self.facts.held[a]) = (self.facts.tags[b], held);
+                self.facts.copy(a, b);
             }
         }
     }

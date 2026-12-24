@@ -211,7 +211,7 @@ mod tests {
             MemFlags::new(AliasClass(6)),
         ];
         assert_eq!(stores(&f), expected);
-        assert!(stores(&baseline).iter().all(|flags| !flags.writeback));
+        assert!(stores(&baseline).iter().all(|flags| !flags.is_writeback()));
         opt::optimize_verified(&mut f, opt::OptLevel::Balanced, false).unwrap();
         assert_eq!(stores(&f), &expected[1..]);
     }

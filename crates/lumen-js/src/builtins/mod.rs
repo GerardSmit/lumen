@@ -15,7 +15,7 @@ mod array_fast;
 pub(crate) use array_fast::flat_append;
 #[cfg(feature = "jit")]
 pub(crate) use array_fast::makes_arrays;
-mod array_iterator;
+pub(crate) mod array_iterator;
 mod atomics;
 pub(crate) mod collection_data;
 pub(crate) mod collections;
@@ -2380,7 +2380,7 @@ fn is_constructor_value(v: &Value) -> bool {
     matches!(v, Value::Obj(o) if {
         let b = o.borrow();
         match &b.call {
-            Callable::None | Callable::SplitView(_) | Callable::View(_) | Callable::Entries(_) | Callable::Cursor(_) | Callable::Slot(_) | Callable::Pattern(_) => false,
+            Callable::None | Callable::SplitView(_) | Callable::View(_) | Callable::Entries(_) | Callable::Cursor(_) | Callable::Slot(_) | Callable::Pattern(_) | Callable::Generator(_) => false,
             // A user function's constructability is determined by its shape: arrows, methods,
             // generators and async functions are never constructors (a generator still has a
             // `prototype` property, so the fallback below would misclassify it).
@@ -4803,18 +4803,9 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
         }
         Ok(ov)
     });
-    it.def_method(ap, "values", 0, |i, this, _| {
-        arr_require_coercible(i, &this)?;
-        Ok(make_array_iterator(i, this, 0))
-    });
-    it.def_method(ap, "keys", 0, |i, this, _| {
-        arr_require_coercible(i, &this)?;
-        Ok(make_array_iterator(i, this, 1))
-    });
-    it.def_method(ap, "entries", 0, |i, this, _| {
-        arr_require_coercible(i, &this)?;
-        Ok(make_array_iterator(i, this, 2))
-    });
+    it.def_method(ap, "values", 0, array_iterates::<0>);
+    it.def_method(ap, "keys", 0, array_iterates::<1>);
+    it.def_method(ap, "entries", 0, array_iterates::<2>);
     // `arr[Symbol.iterator]` is `Array.prototype.values`.
     if let Some(sym) = it.iterator_sym.clone() {
         let values_fn = ap.borrow().props.get("values").map(|p| p.value()).unwrap();
@@ -6990,6 +6981,12 @@ pub(crate) fn array_iterator_step_with(
     array_iterator::is_next(f).then(|| array_iterator::step_with(i, f, this))
 }
 
+/// The methods of arrays that make an iterator. `KIND`: 0 for values, 1 for keys, 2 for pairs of both.
+pub(crate) fn array_iterates<const KIND: u8>(i: &mut Interp, this: Value, _: &[Value]) -> Result<Value, Value> {
+    arr_require_coercible(i, &this)?;
+    Ok(make_array_iterator(i, this, KIND))
+}
+
 /// [`make_array_iterator`] for the language fast paths (`eval::fastpaths`).
 pub(crate) fn make_array_iterator_pub(i: &Interp, target: Value, kind: u8) -> Value {
     let proto = i
@@ -7037,64 +7034,137 @@ fn string_iter_next(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, 
         Some(Value::Num(n)) => n as usize,
         _ => 0,
     };
-    let mut rest = s[idx.min(s.len())..].chars();
-    let Some(ch) = rest.next() else {
+    let Some((character, next)) = character_at(&s, idx) else {
         // Exhausted: clear the string so the iterator stays done.
         set_internal(&o, "__si_str", Value::Undefined);
         return Ok(i.iter_result_obj(Value::Undefined, true));
     };
-    // A smuggled surrogate pair is one code point: yield both scalars together.
-    if let Some(next) = rest.next() {
-        if crate::jstr::paired_char(ch, next).is_some() {
-            set_internal(
-                &o,
-                "__si_index",
-                Value::Num((idx + ch.len_utf8() + next.len_utf8()) as f64),
-            );
-            let mut both = String::new();
-            both.push(ch);
-            both.push(next);
-            return Ok(i.iter_result_obj(Value::from_string(both), false));
-        }
+    set_internal(&o, "__si_index", Value::Num(next as f64));
+    Ok(i.iter_result_obj(character, false))
+}
+
+/// The code point of `text` at byte `at`, and where the next one starts.
+pub(crate) fn character_at(text: &crate::lstr::LStr, at: usize) -> Option<(Value, usize)> {
+    let rest = text.as_str().get(at..)?;
+    let mut characters = rest.chars();
+    let first = characters.next()?;
+    if first.is_ascii() {
+        return Some((Value::Str(crate::jstr::unit_lstr(first as u16)), at + 1));
     }
-    set_internal(&o, "__si_index", Value::Num((idx + ch.len_utf8()) as f64));
-    Ok(i.iter_result_obj(Value::from_string(ch.to_string()), false))
+    let mut len = first.len_utf8();
+    // Two halves of a surrogate pair that were kept apart are one code point.
+    if let Some(second) = characters.next().filter(|&c| crate::jstr::paired_char(first, c).is_some()) {
+        len += second.len_utf8();
+    }
+    Some((Value::str(&rest[..len]), at + len))
+}
+
+fn native_of(f: &Gc) -> Option<NativeFn> {
+    match f.try_borrow().ok()?.call {
+        Callable::Native(f) => Some(f),
+        _ => None,
+    }
+}
+
+fn is_native(f: NativeFn, g: NativeFn) -> bool { f as usize == g as usize }
+
+/// Whether `make` and `next` are the functions that go over the characters of a text.
+pub(crate) fn steps_texts(make: &Gc, next: &Gc) -> bool {
+    native_of(make).is_some_and(|f| is_native(f, string_iterator)) && native_of(next).is_some_and(|f| is_native(f, string_iter_next))
+}
+
+/// Whether `next` is a function of the language whose steps need no call and no result object.
+pub(crate) fn steps_itself(next: &Gc) -> bool {
+    native_of(next).is_some_and(|f| array_iterator::is_next(f) || is_native(f, collections::map_set_iter_next) || is_native(f, generator_next))
+}
+
+/// The step of `iterator` by its function `next`, when that runs no code and needs no result object.
+pub(crate) fn quick_step(i: &Interp, next: &Gc, iterator: &Value) -> Option<Option<Value>> {
+    let f = native_of(next)?;
+    if array_iterator::is_next(f) {
+        i.array_iter_step_fast(iterator)
+    } else if is_native(f, collections::map_set_iter_next) {
+        collections::map_set_iter_try_step(i, iterator.as_obj()?)
+    } else {
+        None
+    }
+}
+
+fn string_iterator(i: &mut Interp, this: Value, _: &[Value]) -> Result<Value, Value> {
+    let s = this_string(i, &this)?;
+    let obj = Object::new(i.extra_protos.get("%StringIteratorPrototype%").cloned());
+    set_internal(&obj, "__si_str", Value::Str(s));
+    set_internal(&obj, "__si_index", Value::Num(0.0));
+    Ok(Value::Obj(obj))
 }
 
 /// `next()` for a generator object built by `make_generator`: walk the buffered values, then throw
 /// any stored error, then return `{ value: <return>, done: true }`.
 /// Drive a generator's coroutine with a resume signal, returning its `{value, done}` (or propagating
-/// a throw). The generators map doubles as the brand check.
+/// a throw).
 fn drive_generator(
     i: &mut Interp,
     this: &Value,
     signal: crate::coroutine::Resume,
 ) -> Result<Value, Value> {
+    Ok(match resume_generator(i, this, signal)? {
+        Given::Object(result) => result,
+        Given::Value(v) => iter_result(i, v, false),
+        Given::End(v) => iter_result(i, v, true),
+    })
+}
+
+pub(crate) fn is_generator(v: &Value) -> bool {
+    matches!(v, Value::Obj(o) if matches!(o.borrow().call, Callable::Generator(_)))
+}
+
+/// A step of `iterator` by its function `next`, when that resumes a generator: its value, or the result
+/// object it passed on. `None` for another iterator.
+pub(crate) fn generator_step(i: &mut Interp, iterator: &Value, next: &Value) -> Option<Result<Result<Option<Value>, Value>, Value>> {
+    native_of(next.as_obj()?).filter(|&f| is_native(f, generator_next))?;
+    let given = resume_generator(i, iterator, crate::coroutine::Resume::Next(Value::Undefined));
+    Some(given.map(|given| match given {
+        Given::Object(result) => Err(result),
+        Given::Value(v) => Ok(Some(v)),
+        Given::End(_) => Ok(None),
+    }))
+}
+
+/// What a generator gives when it stops.
+enum Given {
+    /// The result of an iterator that it goes over.
+    Object(Value),
+    Value(Value),
+    End(Value),
+}
+
+fn resume_generator(i: &mut Interp, this: &Value, signal: crate::coroutine::Resume) -> Result<Given, Value> {
     use crate::coroutine::{Resume, Suspend};
-    let key = match this {
-        Value::Obj(o) => Gc::as_ptr(o) as usize,
-        _ => return Err(i.make_error("TypeError", "Generator method called on a non-generator")),
+    let body = match this {
+        Value::Obj(o) => match &o.borrow().call {
+            Callable::Generator(body) => Some(body.clone()),
+            _ => None,
+        },
+        _ => None,
     };
-    let mut coro = match i.generators.remove(&key) {
-        Some(c) => c,
-        None => return Err(i.make_error("TypeError", "Generator method called on a non-generator")),
+    let Some(body) = body else {
+        return Err(i.make_error("TypeError", "Generator method called on a non-generator"));
     };
-    if coro.done() {
-        i.generators.insert(key, coro);
-        return match signal {
-            Resume::Throw(e) => Err(e),
-            Resume::Return(v) => Ok(iter_result(i, v, true)),
-            Resume::Next(_) => Ok(iter_result(i, Value::Undefined, true)),
-        };
-    }
-    let suspend = coro.resume(i, signal);
-    i.generators.insert(key, coro);
+    let ran = body.with(|body| match (body.done(), signal) {
+        (true, Resume::Throw(e)) => Suspend::Throw(e),
+        (true, Resume::Return(v)) => Suspend::Done(v),
+        (true, Resume::Next(_)) => Suspend::Done(Value::Undefined),
+        (false, signal) => body.resume(i, signal),
+    });
+    let Some(suspend) = ran else {
+        return Err(i.make_error("TypeError", "Generator is already running"));
+    };
     // A `yield*` forwards the inner iterator's result object unwrapped.
     let raw = std::mem::take(&mut i.yield_raw_result);
     match suspend {
-        Suspend::Yield(v) if raw && matches!(v, Value::Obj(_)) => Ok(v),
-        Suspend::Yield(v) => Ok(iter_result(i, v, false)),
-        Suspend::Done(v) => Ok(iter_result(i, v, true)),
+        Suspend::Yield(v) if raw && matches!(v, Value::Obj(_)) => Ok(Given::Object(v)),
+        Suspend::Yield(v) => Ok(Given::Value(v)),
+        Suspend::Done(v) => Ok(Given::End(v)),
         Suspend::Throw(e) => Err(e),
         Suspend::Await(_) => Err(i.make_error("TypeError", "await in a non-async generator")),
     }
@@ -8015,13 +8085,7 @@ fn install_string(it: &mut Interp) {
     let sp = it.string_proto.clone();
     // String.prototype[@@iterator]: a lazy String Iterator over the receiver, by code point.
     if let Some(sym) = it.iterator_sym.clone() {
-        let f = it.make_native("[Symbol.iterator]", 0, |i, this, _| {
-            let s = this_string(i, &this)?;
-            let obj = Object::new(i.extra_protos.get("%StringIteratorPrototype%").cloned());
-            set_internal(&obj, "__si_str", Value::Str(s));
-            set_internal(&obj, "__si_index", Value::Num(0.0));
-            Ok(Value::Obj(obj))
-        });
+        let f = it.make_native("[Symbol.iterator]", 0, string_iterator);
         sp.borrow_mut()
             .props
             .insert(Interp::sym_key(&sym), Property::builtin(Value::Obj(f)));

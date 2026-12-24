@@ -18,6 +18,7 @@ use crate::builtins::collection_data::CollectionKind;
 use crate::interpreter::Interp;
 use crate::value::{proto_epoch, Exotic, Gc, Value};
 
+const TEXT_ITERATOR: &str = "%StringIteratorPrototype%";
 const MAP_ITER_FN: &str = "%MapIteratorFnIntrinsic%";
 const SET_ITER_FN: &str = "%SetIteratorFnIntrinsic%";
 const MAP_NEXT_FN: &str = "%MapIteratorNextIntrinsic%";
@@ -55,11 +56,12 @@ pub(crate) struct IterProof {
     arr: RefCell<Option<Proof>>,
     /// Map, Set.
     coll: [RefCell<Option<Proof>>; 2],
+    text: RefCell<Option<Proof>>,
 }
 
 impl IterProof {
-    fn caches(&self) -> [&RefCell<Option<Proof>>; 3] {
-        [&self.arr, &self.coll[0], &self.coll[1]]
+    fn caches(&self) -> [&RefCell<Option<Proof>>; 4] {
+        [&self.arr, &self.coll[0], &self.coll[1], &self.text]
     }
 
     pub(crate) fn count_intrinsic_edges(&self, visit: &mut dyn FnMut(&Gc)) {
@@ -183,7 +185,9 @@ fn coll_return_absent(i: &Interp, ip: &Gc) -> bool {
 /// Whether leaving a loop at the position `at` in `over` early has nothing to call.
 pub(crate) fn closes_free(i: &Interp, over: &Value, at: f64) -> bool {
     if at >= 0.0 {
-        return i.array_iter_return_absent();
+        let text = matches!(over, Value::Str(_));
+        let absent = |i: &Interp| i.extra_protos.get(TEXT_ITERATOR).is_some_and(|ip| coll_return_absent(i, ip));
+        return if text { absent(i) } else { i.array_iter_return_absent() };
     }
     let kind = over.as_obj().and_then(|o| i.entries_of(o)).map(|data| data.kind());
     let key = if kind == Some(CollectionKind::Set) { "%SetIteratorPrototype%" } else { "%MapIteratorPrototype%" };
@@ -278,6 +282,24 @@ fn remember(
         return;
     }
     *cell.borrow_mut() = Some(p);
+}
+
+/// The protector for primitive texts.
+#[inline]
+pub(crate) fn text_ok(i: &Interp) -> bool {
+    i.lang.iter_proof.text.borrow().as_ref().is_some_and(|p| p.holds(&i.string_proto, 0)) || text_ok_slow(i)
+}
+
+#[cold]
+fn text_ok_slow(i: &Interp) -> bool {
+    let (Some(key), Some(ip)) = (iter_key(i), i.extra_protos.get(TEXT_ITERATOR)) else { return false };
+    let function = |of: &Gc, key: &str| of.borrow().props.get(key).filter(|p| !p.accessor()).and_then(|p| p.value().as_obj().cloned());
+    let (Some(make), Some(next)) = (function(&i.string_proto, &key), function(ip, "next")) else { return false };
+    if !crate::builtins::steps_texts(&make, &next) {
+        return false;
+    }
+    remember(&i.lang.iter_proof.text, i.string_proto.clone(), ip.clone(), &key, "next", make, next, 0);
+    true
 }
 
 /// The protector for Maps (`set == false`) and Sets: `o` is a genuine Map/Set of this realm on

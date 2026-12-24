@@ -671,10 +671,21 @@ ops! {
 
     iter_next(ip, regs, consts, st, w) {
         let b = b_of(w);
-        let Some(step) = (*(*st).lang).next_value_fast(&*regs.add(b), &mut *regs.add(b + 1)) else { return ip };
+        let Some(step) = (*(*st).lang).next_value_fast(&*regs.add(b), &mut *regs.add(b + 1)) else {
+            if !L::asks(&*regs.add(b + 1)) {
+                return ip;
+            }
+            #[cfg(feature = "jit")]
+            if let Some(s) = (*st).sample(ip.add(1)) {
+                note_step::<L>(s, &*regs.add(b), &*regs.add(b + 1));
+            }
+            step::put::<L>(regs.add(a_of(w)), L::Value::default());
+            step::put::<L>(regs.add(c_of(w)), L::Value::default());
+            return next(ip.add(1), regs, consts, st);
+        };
         #[cfg(feature = "jit")]
         if let Some(s) = (*st).sample(ip.add(1)) {
-            note_step::<L>(s, &*regs.add(b + 1));
+            note_step::<L>(s, &*regs.add(b), &*regs.add(b + 1));
         }
         let has = step.is_some();
         step::put::<L>(regs.add(a_of(w)), step.unwrap_or_default());

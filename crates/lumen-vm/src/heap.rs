@@ -239,9 +239,8 @@ pub unsafe trait GcPayload: Sized + 'static {
         false
     }
 
-    /// [`GcPayload::drop_in_box`] for what most boxes that die young are: a few words, all in the box. It
-    /// drops the handles itself, but for those that something may die with: these go to `later`. To be short
-    /// it returns `false` for everything that needs more.
+    /// [`GcPayload::drop_in_box`] for what most boxes that die young are: a few words, all in the box. To be
+    /// short it returns `false` for everything that needs more.
     ///
     /// # Safety
     /// As there.
@@ -249,6 +248,16 @@ pub unsafe trait GcPayload: Sized + 'static {
     unsafe fn drop_words(this: *mut Self, later: impl FnMut(Gc<Self>)) -> bool {
         let _ = (this, later);
         false
+    }
+
+    /// Give `fetch` the addresses that the teardown of a dying payload will read, but for those of the
+    /// handles that it leaves to others.
+    ///
+    /// # Safety
+    /// `this` is a live or a dying payload.
+    #[inline(always)]
+    unsafe fn fetch_held(this: *const Self, fetch: impl FnMut(*const u8)) {
+        let _ = (this, fetch);
     }
 
     /// Called (when [`GcPayload::LAST_BUT_ONE`]) as a box carrying [`WEAK_FLAG`] drops to one
@@ -965,32 +974,77 @@ unsafe fn drop_box_erased<T: GcPayload>(p: NonNull<u8>) {
 /// The boxes of a heap whose holder died: handles that are to be dropped, and dead boxes (their count is
 /// zero) to tear down.
 ///
-/// Each is likely to be anywhere in memory. Those that wait are fetched in the meantime.
+/// Each is likely to be anywhere in memory. The next ones are fetched while they wait.
 #[cfg(feature = "hosted")]
 pub(crate) struct Teardown<T> {
     running: Cell<bool>,
+    next: [Cell<*mut GcBox<T>>; AHEAD],
+    first: Cell<usize>,
+    count: Cell<usize>,
+    /// Those that `next` had no room for.
     waiting: core::cell::UnsafeCell<Vec<NonNull<GcBox<T>>>>,
 }
+
+/// How many boxes are fetched at a time.
+#[cfg(feature = "hosted")]
+const AHEAD: usize = 32;
 
 #[cfg(feature = "hosted")]
 impl<T> Teardown<T> {
     pub(crate) const fn new() -> Teardown<T> {
-        Teardown { running: Cell::new(false), waiting: core::cell::UnsafeCell::new(Vec::new()) }
+        Teardown {
+            running: Cell::new(false),
+            next: [const { Cell::new(core::ptr::null_mut()) }; AHEAD],
+            first: Cell::new(0),
+            count: Cell::new(0),
+            waiting: core::cell::UnsafeCell::new(Vec::new()),
+        }
     }
 }
 
 #[cfg(feature = "hosted")]
 impl<T: GcPayload> Teardown<T> {
-    /// How many others are looked at between the arrival of a box and its turn, if there are so many.
-    const AHEAD: usize = 8;
     /// Room that stays for the next time.
     const KEPT: usize = 4096;
 
     #[inline(always)]
     unsafe fn wait(&self, p: NonNull<GcBox<T>>) {
-        slab::prefetch(p.as_ptr());
-        // SAFETY: no reference to the list is held while other code runs.
-        (*self.waiting.get()).push(p);
+        let n = self.count.get();
+        if n == AHEAD {
+            // SAFETY: no reference to the list is held while other code runs.
+            return (*self.waiting.get()).push(p);
+        }
+        slab::prefetch_box(p.as_ptr());
+        self.next[(self.first.get() + n) % AHEAD].set(p.as_ptr());
+        self.count.set(n + 1);
+    }
+
+    /// The box whose turn it is.
+    #[inline(always)]
+    unsafe fn take(&self) -> Option<NonNull<GcBox<T>>> {
+        let n = self.count.get();
+        if n == 0 {
+            return None;
+        }
+        let at = self.first.get();
+        let p = self.next[at % AHEAD].get();
+        if n > AHEAD / 2 {
+            // Arrived by now, unlike what it refers to.
+            let later = self.next[(at + AHEAD / 2) % AHEAD].get();
+            T::fetch_held((*later).value.get(), |held| slab::prefetch(held));
+        }
+        self.first.set((at + 1) % AHEAD);
+        self.count.set(n - 1);
+        if n == AHEAD {
+            // SAFETY: as in `wait`.
+            let waiting = &mut *self.waiting.get();
+            match waiting.pop() {
+                Some(more) => self.wait(more),
+                None if waiting.capacity() > Self::KEPT => *waiting = Vec::new(),
+                None => {}
+            }
+        }
+        Some(NonNull::new_unchecked(p))
     }
 
     /// Tear down the box `p`, whose count just reached zero, and what dies with it.
@@ -1035,16 +1089,7 @@ impl<T: GcPayload> Teardown<T> {
     #[inline(always)]
     unsafe fn finish(&self) {
         let later = |held: Gc<T>| self.wait(NonNull::new_unchecked(Gc::into_raw(held).cast_mut()));
-        loop {
-            let waiting = &mut *self.waiting.get();
-            let n = waiting.len();
-            if n == 0 {
-                if waiting.capacity() > Self::KEPT {
-                    *waiting = Vec::new();
-                }
-                break;
-            }
-            let p = waiting.swap_remove(n.saturating_sub(Self::AHEAD));
+        while let Some(p) = self.take() {
             match p.as_ref().strong.get() {
                 0 => drop_box(p, later),
                 1 => {

@@ -125,6 +125,9 @@ pub(super) fn runs(op: &Op) -> Vec<(Reg, usize)> {
     out
 }
 
+/// The first target of a branch in code for [`Work::add`] that is one of the instructions of that code.
+pub(super) const ADDED: usize = usize::MAX / 2;
+
 /// A replacement for one instruction.
 pub(super) struct Edit {
     pub before: Vec<Op>,
@@ -195,6 +198,39 @@ impl Work {
             *map = std::mem::take(map).into_iter().filter(|(i, _)| keep[*i]).map(|(i, a)| (places[i], a)).collect();
         }
         moved(&mut self.f, &places);
+    }
+
+    /// Put code behind instructions. A target from [`ADDED`] on is one of the instructions added there.
+    pub fn add(&mut self, mut added: BTreeMap<usize, Vec<Op>>) {
+        if added.is_empty() { return; }
+        let (mut places, mut now) = (Vec::with_capacity(self.f.code.len() + 1), 0);
+        for at in 0..self.f.code.len() {
+            places.push(now);
+            now += 1 + added.get(&at).map_or(0, Vec::len);
+        }
+        places.push(now);
+        moved(&mut self.f, &places);
+        let old = std::mem::take(&mut self.f.code);
+        let (mut origin, mut helper) = (Vec::with_capacity(now), Vec::with_capacity(now));
+        for (at, inst) in old.into_iter().enumerate() {
+            let (line, rules, from) = (inst.at, inst.rules, self.origin[at]);
+            self.f.code.push(inst);
+            origin.push(from);
+            helper.push(self.helper[at]);
+            let first = self.f.code.len();
+            for mut op in added.remove(&at).unwrap_or_default() {
+                if let Some(to) = op.target_mut() {
+                    *to = if *to >= ADDED { first + *to - ADDED } else { places[*to] };
+                }
+                self.f.code.push(Inst { op, at: line, rules });
+                origin.push(from);
+                helper.push(true);
+            }
+        }
+        (self.origin, self.helper) = (origin, helper);
+        for map in [&mut self.anchors, &mut self.outs] {
+            *map = std::mem::take(map).into_iter().map(|(at, a)| (places[at], a)).collect();
+        }
     }
 
     /// Replace instructions. Branches to a replaced instruction arrive at its first added one.

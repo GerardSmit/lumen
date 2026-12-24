@@ -264,14 +264,14 @@ fn deep_array_flat_throws() {
 }
 
 #[test]
-fn bound_function_chain_throws() {
+fn bound_function_chain_is_called_and_construction_throws() {
     assert_eq!(
         on_small_stack(
             "let f = function () {}; for (let i = 0; i < 1e5; i++) f = f.bind(null); \
              let r = []; for (const op of [() => f(), () => new f()]) \
              try { op(); r.push('no error') } catch (e) { r.push(e.name) } r.join()"
         ),
-        "RangeError,RangeError"
+        "no error,RangeError"
     );
 }
 

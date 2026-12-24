@@ -5,7 +5,7 @@ use lumen_vm::bytecode::{Insn, Op as B};
 use lumen_vm::exec::{Body, Delivery};
 
 use super::runtime::code;
-use crate::bytecode::shared::{enter_root, leave_root, take_abrupt, FnBody, JsLang, JsThread};
+use crate::bytecode::shared::{body_ended, body_thread, enter_root, leave_root, take_abrupt, FnBody, JsLang, JsThread};
 use crate::coroutine::{Resume, Suspend};
 use crate::interpreter::stack_trace::ResumeFrame;
 use crate::interpreter::{Abrupt, Env, Interp};
@@ -33,7 +33,7 @@ impl From<&crate::ast::Function> for Kind {
 
 /// The parked frame of an [`IrCoro`].
 struct IrBody {
-    th: JsThread,
+    th: Box<JsThread>,
     /// The function the thread runs. The thread's frame points at it.
     closure: FnBody,
     env: Env,
@@ -70,8 +70,7 @@ impl IrCoro {
         let mut slots = Vec::with_capacity(chunk.n_slots + 1);
         crate::bytecode::body_slots(i, chunk, args, &mut slots);
         slots.push(this);
-        let mut th = JsThread::default();
-        th.set_yieldable(true);
+        let mut th = body_thread(i);
         // SAFETY: the body keeps `closure` for as long as the thread has frames.
         let r = unsafe { th.prepare_closure(JsLang::of(i), &raw const *closure, callee, slots.into_iter()) };
         if let Err(v) = r {
@@ -189,7 +188,7 @@ impl Body<Interp, Value> for IrBody {
     }
 
     fn release(self, i: &mut Interp) {
-        <JsThread as Body<JsLang, Value>>::release(self.th, JsLang::of(i));
+        body_ended(i, self.th);
     }
 }
 

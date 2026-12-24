@@ -75,6 +75,58 @@ impl<L: Lang> Tr<'_, '_, L> {
         plain.then(|| Part { parts: vec![v], text: Some(self.i32c(0)) })
     }
 
+    /// The text `v`, made now, for the instruction at `at` of `body`.
+    pub(super) fn made_text(&mut self, body: &Body<'_, L>, s: &mut State, at: usize, v: Iv, words: PackFns) -> Option<Iv> {
+        if !body.resumes() && s.now(v)?.unmade() {
+            return None;
+        }
+        self.exists_now(body, s, at, v, words)
+    }
+
+    /// Field `k` of the prototype at `q` of the text `v`, which was not made, if that is its length: what
+    /// its parts have together.
+    pub(super) fn unmade_length(&mut self, v: Iv, (q, k): (*const u8, usize), bail: Block) -> Option<V> {
+        let (join, num) = (self.joins()?, L::JIT_FIELD?.num.filter(|n| (n.key)(q, k))?);
+        let Iv::Rec(r) = v else { return None };
+        let mut all = None;
+        for part in self.stretch.records[r].fields.clone() {
+            let n = self.part_length(&join, num.get_here, part, bail)?;
+            all = Some(match all {
+                Some(before) => self.fb.binary(BinaryOp::Fadd, before, n),
+                None => n,
+            });
+        }
+        all
+    }
+
+    fn part_length(&mut self, join: &JoinSpec, get: crate::bytecode::jit::FieldNumFn, part: Iv, bail: Block) -> Option<V> {
+        if self.known_text(part) {
+            let at = self.value_addr(part, 1 << join.tag, bail)?;
+            return Some(get(&mut self.fb, at, bail));
+        }
+        let words = Self::words()?;
+        let (rest, on) = (self.fb.create_block(), self.fb.create_block());
+        let n = self.fb.append_block_param(on, Type::F64);
+        if let Iv::Word(..) = part {
+            let is = self.iv_tag_is(part, join.tag)?;
+            let text = self.fb.create_block();
+            self.fb.brif(is, text, &[], rest, &[]);
+            self.fb.switch_to_block(text);
+            let at = self.value_addr(part, 1 << join.tag, bail)?;
+            let got = get(&mut self.fb, at, bail);
+            self.fb.jump(on, &[got]);
+        } else {
+            self.fb.jump(rest, &[]);
+        }
+        self.fb.switch_to_block(rest);
+        let w = self.word_of(part, words, bail)?;
+        let f = self.helper(join.length as *const () as usize, &[PTR, Type::I64], Some(Type::F64));
+        let got = self.fb.call_fn_with(f, &[self.lang, w], CallEffects::READONLY)[0];
+        self.fb.jump(on, &[got]);
+        self.fb.switch_to_block(on);
+        Some(n)
+    }
+
     /// The text of the values `of`. With `needs`, one of them is a text, else to `bail`.
     pub(super) fn join_texts(&mut self, s: &State, of: &[Iv], needs: bool, bail: Block) -> Option<Iv> {
         let join = self.joins()?;

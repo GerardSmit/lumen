@@ -416,7 +416,8 @@ impl Builder {
                 _ => Intrinsic::Function,
             });
         }
-        if interp.generators.contains_key(&pointer)
+        if matches!(object.borrow().call, crate::value::Callable::Generator(_))
+            || interp.generators.contains_key(&pointer)
             || interp.is_weak_object(pointer)
             || interp.module_ns.contains_key(&pointer)
             || object.borrow().props.iter().any(|(key, _)| {

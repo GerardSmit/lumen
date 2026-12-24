@@ -1920,14 +1920,22 @@ impl<L: Lang> Tr<'_, '_, L> {
             let f = self.helper(next as usize, &[PTR, PTR, PTR], Some(Type::I32));
             let (at, to) = (self.slot_addr(b), self.slot_addr(a));
             let r = self.fb.call_fn(f, &[self.lang, at, to])[0];
-            let two = self.i32c(2);
-            let stepped = self.fb.icmp(IntCC::Ne, r, two);
+            let (one, two) = (self.i32c(1), self.i32c(2));
+            let stepped = self.fb.icmp(IntCC::Ule, r, one);
             let (put, other) = (self.fb.create_block(), self.fb.create_block());
             self.fb.brif(stepped, put, &[], other, &[]);
             self.fb.switch_to_block(put);
             self.store_bool(c, r)?;
             self.fb.jump(done, &[r][..usize::from(tv.is_some())]);
             self.fb.switch_to_block(other);
+            let (asked, helped) = (self.fb.create_block(), self.fb.create_block());
+            let helps = self.fb.icmp(IntCC::Eq, r, two);
+            self.fb.brif(helps, helped, &[], asked, &[]);
+            self.fb.switch_to_block(asked);
+            self.drop_regs(&[c], true);
+            let no = self.i32c(0);
+            self.fb.jump(done, &[no][..usize::from(tv.is_some())]);
+            self.fb.switch_to_block(helped);
             self.fb.mark_cold();
         }
         match (branch, tv) {
@@ -3311,7 +3319,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                         self.move_boxed(a, Src::Reg(b), pc, Fallback::Move(a, b));
                     }
                     if !self.known_trivial(b) {
-                        (self.facts.tags[a], self.facts.held[a]) = (self.facts.tags[b], self.facts.held[b]);
+                        self.facts.copy(a, b);
                     }
                     if transfer {
                         self.facts.forget(b);

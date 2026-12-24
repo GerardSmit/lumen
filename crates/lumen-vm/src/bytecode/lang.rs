@@ -83,6 +83,9 @@ pub enum PassedArgs {
     Each,
     /// A list of them. None is an empty one if it is `optional`.
     List { optional: bool },
+    /// The first of them, and the others behind it, all behind those that what passes the call on has. It
+    /// has what is called and the receiver as well ([`Lang::held_call`]).
+    Held,
 }
 
 /// [`Lang::frame_enter`]: the call a frame was pushed for.
@@ -695,6 +698,11 @@ pub trait Lang: Sized + 'static {
         let _ = f;
         None
     }
+    /// For an `f` that passes calls on as [`PassedArgs::Held`]: add what it calls, the receiver of that and
+    /// its first arguments to `to`. `f` always has the same ones.
+    fn held_call(&self, f: &Self::Value, to: &mut Vec<Self::Value>) {
+        let _ = (f, to);
+    }
     /// Whether a passed call of `f`, of kind [`Callee::Other`], is made as any other call of it.
     fn takes_passed(&self, f: &Self::Value) -> bool {
         let _ = f;
@@ -866,6 +874,13 @@ pub trait Lang: Sized + 'static {
     fn next_value_fast(&mut self, iterator: &Self::Value, position: &mut Self::Value) -> Option<Option<Self::Value>> {
         let _ = (iterator, position);
         None
+    }
+    /// Whether the loop itself asks the iterator with `position` for its next value: [`Op::IterNext`] then
+    /// gives nil for whether there is one.
+    #[inline(always)]
+    fn asks(position: &Self::Value) -> bool {
+        let _ = position;
+        false
     }
     /// [`Op::IterNext`]: the next value of the iterator that the language put in slots `at` and
     /// `at + 1` for a loop over values, `None` once it is done.
@@ -1413,6 +1428,9 @@ pub trait Lang: Sized + 'static {
     /// What a cell known while compiling holds, where the language expects that to stay.
     #[cfg(feature = "jit")]
     const JIT_STEADY_CELL: Option<super::jit::SteadyCellFn<Self>> = None;
+    /// [`Lang::held_call`] of any value that has as much for a call.
+    #[cfg(feature = "jit")]
+    const JIT_HELD: Option<super::jit::HeldFn> = None;
     /// What the `GetField` at a pc of a prototype reads from every value of the one kind its site
     /// saw, where one object holds the fields of all of them (as the methods of texts) and the
     /// language expects that to stay.

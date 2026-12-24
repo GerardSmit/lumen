@@ -127,6 +127,8 @@ pub(super) fn call_epoch() -> *const u32 {
 pub(crate) struct State {
     /// Idle threads (one per nested run).
     threads: Vec<Box<JsThread>>,
+    /// The threads of generators and asynchronous functions that ended.
+    ended: Vec<Box<JsThread>>,
     frames: Vec<Frame>,
     /// A non-throw completion travelling as the uncatchable `Empty` (see `JsLang::abrupt`).
     abrupt: Option<Abrupt>,
@@ -292,6 +294,26 @@ pub(crate) fn run_frame(
         out.and_then(|v| derived_result(i, v))
     } else {
         out
+    }
+}
+
+/// A thread for the body of a generator or an asynchronous function.
+pub(crate) fn body_thread(i: &mut Interp) -> Box<JsThread> {
+    i.vm_shared.ended.pop().unwrap_or_else(|| {
+        let mut th = Box::<JsThread>::default();
+        th.set_yieldable(true);
+        th
+    })
+}
+
+/// The body on `th`, which [`body_thread`] gave, ended.
+pub(crate) fn body_ended(i: &mut Interp, mut th: Box<JsThread>) {
+    // The most that are kept, and the most slots that one of them has.
+    const MOST: usize = 64;
+    const SLOTS: usize = 256;
+    if i.vm_shared.ended.len() < MOST && th.slots() <= SLOTS {
+        th.reset();
+        i.vm_shared.ended.push(th);
     }
 }
 

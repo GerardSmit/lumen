@@ -287,13 +287,30 @@ fn make(part: Part) -> Result<Made, String> {
     for f in module.functions.iter_mut().filter(|f| !f.traits.elsewhere) {
         layouts.insert(f.origin, lay_out(f, part.arguments.get(&f.origin).copied(), &part.derived)?);
         for inst in &f.code {
-            if let Op::Const { value: Const::Symbol(name), .. } = &inst.op {
-                symbols.insert(name.clone());
+            match &inst.op {
+                Op::Const { value: Const::Symbol(name), .. } => { symbols.insert(name.clone()); }
+                Op::Iterate { .. } => { symbols.insert(ITERATOR.to_vec()); }
+                _ => {}
             }
         }
     }
-    let ready = encode::Ready::new(module, &calls, &encode::Needs::new(compares, true, true), part.apart);
+    let ready = encode::Ready::new(module, &calls, &encode::Needs::new(compares, Some(asks()), true), part.apart);
     Ok(Made { ready, layouts, symbols })
+}
+
+const ITERATOR: &[u8] = b"Symbol.iterator";
+
+fn asks() -> encode::Asks {
+    use lumen_vm::kind::{Kinds, ON_FUNCTION, ON_OBJECT};
+    encode::Asks {
+        iterator: Const::Symbol(ITERATOR.to_vec()),
+        next: Const::from("next"),
+        done: Const::from("done"),
+        value: Const::from("value"),
+        functions: Kinds::of(&[ON_FUNCTION]),
+        objects: Kinds::of(&[ON_FUNCTION, ON_OBJECT]),
+        fails: [code::NOT_ITERABLE, code::NO_ITERATOR, code::NO_RESULT],
+    }
 }
 
 /// A call with a list is one of a function that passes it on.
@@ -674,7 +691,15 @@ impl Bytecode<'_> {
 
     /// The constant of a field name: its number among the names of the function.
     fn field(&self, function: &Function, name: &Const, out: &mut Out<'_, JsLang>) -> Result<u32, String> {
-        let Some(text) = self.text(name) else { return out.constant(name) };
+        let symbol = |name| match self.symbols.get(name)? {
+            Value::Sym(s) => Some(Interp::sym_key(s)),
+            _ => None,
+        };
+        let text = match name {
+            Const::Symbol(name) => symbol(name).map(|key| Cow::Owned(key.as_str().to_string())),
+            name => self.text(name),
+        };
+        let Some(text) = text else { return out.constant(name) };
         let n = self.refs.borrow_mut().entry(function.origin).or_default().name(&text);
         out.constant(&Const::Num(f64::from(n)))
     }
@@ -779,8 +804,8 @@ impl Bytecode<'_> {
 }
 
 impl Target<JsLang> for Bytecode<'_> {
-    fn steps(&self) -> bool {
-        true
+    fn steps(&self) -> Option<encode::Asks> {
+        Some(asks())
     }
 
     fn constant(&self, value: &Const) -> Result<Value, String> {
@@ -1122,8 +1147,9 @@ impl Target<JsLang> for Bytecode<'_> {
                 let b = if args.open { 0 } else { count(args.regs.len())? };
                 let called = if let Op::Call { callee, .. } = out.unplaced() { out.known(*callee) } else { None };
                 let constructs = matches!(called, Some(Const::Native(Intrinsic::ConstructorCall)));
+                let behind = out.behind();
                 out.abc(B::Call, byte(*callee)?, b, c);
-                self.site(function, at, constructs, 0);
+                self.site(function, at, constructs, behind);
             }
             Op::TailCall { callee, receiver: Some(receiver), args } => {
                 if *receiver + 1 != *callee {

@@ -86,12 +86,24 @@ fn new_cursor(i: &Interp, over: &Gc, kind: u8) -> Value {
     Value::Obj(obj)
 }
 
-/// The iterator of the Map (or Set, if `set`) `this` that a method of theirs makes.
+/// What the iterators of the language go over.
 #[cfg(feature = "jit")]
-pub(crate) fn cursor_of(i: &Interp, this: &Value, set: bool, kind: u8) -> Option<Value> {
+pub(crate) const MAP: u8 = 0;
+#[cfg(feature = "jit")]
+pub(crate) const SET: u8 = 1;
+#[cfg(feature = "jit")]
+pub(crate) const LIST: u8 = 2;
+
+/// The iterator of `this`, `of` one of [`MAP`], [`SET`] and [`LIST`], that a method of theirs makes.
+#[cfg(feature = "jit")]
+pub(crate) fn cursor_of(i: &Interp, this: &Value, of: u8, kind: u8) -> Option<Value> {
     let over = this.as_obj()?;
+    if of == LIST {
+        let list = matches!(over.try_borrow().ok()?.exotic, crate::value::Exotic::Array);
+        return list.then(|| crate::builtins::make_array_iterator_pub(i, this.clone(), kind));
+    }
     let is = i.entries_of(over)?.kind();
-    (is == if set { CollectionKind::Set } else { CollectionKind::Map }).then(|| new_cursor(i, over, kind))
+    (is == if of == SET { CollectionKind::Set } else { CollectionKind::Map }).then(|| new_cursor(i, over, kind))
 }
 
 /// Where a loop over a Map or Set itself is, without an iterator object: a negative number, which a
@@ -169,7 +181,7 @@ pub(crate) fn loop_step(i: &Interp, over: &Gc, position: &mut f64) -> Option<Opt
 #[cfg(feature = "jit")]
 pub(crate) fn loop_over(i: &Interp, o: &Gc, alone: bool) -> Option<(Value, Value)> {
     let b = o.try_borrow().ok()?;
-    let Callable::Cursor(cursor) = &b.call else { return None };
+    let Callable::Cursor(cursor) = &b.call else { return alone.then(|| crate::builtins::array_iterator::loop_over(i, o))? };
     if !crate::builtins::quick::cursor_usual(i, &b) {
         return None;
     }

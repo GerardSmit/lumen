@@ -14,7 +14,7 @@ mod threaded;
 use super::insn::{a_of, b_of, c_of, d_of, e_of, in_tail, op_of, Insn, DEFINES};
 #[cfg(feature = "jit")]
 use super::jit::{self, JitMode, Outcome};
-use super::lang::{CallOther, Callee, ExtCtx, ExtFlow, IterStep, NativeCall, NativeRet, PassedArgs, Site, VmError};
+use super::lang::{CallOther, Callee, ExtCtx, ExtFlow, IterStep, NativeCall, NativeRet, PassedArgs, PassedCall, Site, VmError};
 use super::op::{ArithOp, CmpOp, Op, RegType, CMP_NEGATE, EXT_BASE, NIL_NULL};
 use super::debug::{attn, on_break, poll, BreakFlow, BREAK};
 use super::step;
@@ -567,6 +567,9 @@ pub(super) fn other<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usize, narg
 /// that makes it.
 pub(super) fn pass_on<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usize, nargs: usize, noted: bool) -> Option<usize> {
     let call = lang.passes_call(&th.stack[func])?;
+    if call.how == PassedArgs::Held {
+        return pass_held(lang, th, func, nargs, call, noted);
+    }
     let place = |k: u8| match k {
         0 => (L::CALL_RECEIVER && func > 0).then(|| func - 1),
         k => (k as usize <= nargs).then_some(func + k as usize),
@@ -577,7 +580,7 @@ pub(super) fn pass_on<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usize, na
         return None;
     }
     let list = match call.how {
-        PassedArgs::Each => None,
+        PassedArgs::Each | PassedArgs::Held => None,
         PassedArgs::List { optional } => {
             let mut list = std::mem::take(&mut th.passed);
             if !place(call.args).map_or(optional, |k| lang.passed_list(&th.stack[k], optional, &mut list)) {
@@ -624,13 +627,52 @@ pub(super) fn pass_on<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usize, na
         }
     };
     th.stack[first..first + nargs].iter_mut().skip(count).for_each(|v| *v = Default::default());
+    note_passed(lang, th, call, &passes, count, noted);
+    drop(passes);
+    Some(count)
+}
+
+/// Keep that `passes` passed the call of the innermost frame on.
+#[inline]
+fn note_passed<L: Lang>(lang: &L, th: &Thread<L>, call: PassedCall, passes: &L::Value, count: usize, noted: bool) {
     #[cfg(feature = "jit")]
     if let Some(f) = th.frames.last().filter(|_| noted && L::CALL_FEEDBACK && jit_feedback(lang)) {
-        f.proto().jit.note_passed::<L>((f.pc as usize).wrapping_sub(1), call, &passes, count);
+        f.proto().jit.note_passed::<L>((f.pc as usize).wrapping_sub(1), call, (passes, lang), count);
     }
     #[cfg(not(feature = "jit"))]
-    let _ = noted;
-    drop(passes);
+    let _ = (lang, th, call, passes, count, noted);
+}
+
+/// [`pass_on`] for [`PassedArgs::Held`].
+fn pass_held<L: Lang>(lang: &mut L, th: &mut Thread<L>, func: usize, nargs: usize, call: PassedCall, noted: bool) -> Option<usize> {
+    let mut held = std::mem::take(&mut th.passed);
+    lang.held_call(&th.stack[func], &mut held);
+    let made = match held.first() {
+        Some(f) => (!L::CALL_RECEIVER || func > 0) && (!matches!(L::callee(f), Callee::Other) || lang.takes_passed(f)),
+        None => false,
+    };
+    if !made {
+        held.clear();
+        th.passed = held;
+        return None;
+    }
+    let (first, more) = (func + 1, held.len().saturating_sub(2));
+    let count = nargs + more;
+    th.ensure(first + count);
+    for k in (0..nargs).rev() {
+        th.stack.swap(first + k, first + more + k);
+    }
+    let mut parts = held.drain(..);
+    let passes = std::mem::replace(&mut th.stack[func], parts.next().unwrap_or_default());
+    let receiver = parts.next().unwrap_or_default();
+    if L::CALL_RECEIVER {
+        th.stack[func - 1] = receiver;
+    }
+    for (k, v) in parts.enumerate() {
+        th.stack[first + k] = v;
+    }
+    th.passed = held;
+    note_passed(lang, th, call, &passes, count, noted);
     Some(count)
 }
 
@@ -1666,7 +1708,7 @@ fn dispatch_loop<L: Lang>(
                         tri!(step::iter_next(lang, th, &mut regs, a_of(w), b_of(w), c_of(w), at!()));
                         #[cfg(feature = "jit")]
                         if L::JIT_SEQUENCE.is_some() {
-                            (*proto!()).jit.note_step::<L>(pc!() - 1, &*regs.add(b_of(w) + 1));
+                            (*proto!()).jit.note_step::<L>(pc!() - 1, &*regs.add(b_of(w)), &*regs.add(b_of(w) + 1));
                         }
                     }
                     Op::JumpIfNil => {

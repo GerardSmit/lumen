@@ -1,0 +1,67 @@
+36
+throw iter,0,1,n
+done iter,0,1,d
+value iter,0,1,v
+break iter,0,1,2,3,ret
+body iter,0,1,2,3,ret,b
+ret iter,0,1,2,3
+none iter,0,1,2,3,4,5,6,ret
+throw 0,7,0,n0,n1,x
+short n0,n1,0,7,0,n2,1,2
+rest 1,3,2
+none 0,7,0,n0,n1,r,0,1
+TypeError
+TypeError
+TypeError
+TypeError
+TypeError
+TypeError
+TypeError
+TypeError
+TypeError
+TypeError
+TypeError
+TypeError
+1|a|1|é|2|😀|1|z
+
+2|😀|1|x
+h
+x 😀 y,z
+3 3 3
+21 2000
+4 4000
+19
+gen
+0:3;1:1;2:2;012312312
+6
+28
+11
+26
+3,3,4,0,3,6
+10 1
+9
+1|r
+1|a|1|b|1|c
+3|<a>|3|<b>
+closed object
+60
+6
+9941rqponmlkjihgfedcbazyxwvutsrqponmlkjihgfedcbazyxwvutsrqponmlkjihgfedcbazyxwvutsrqponmlkjihgfedcbazyxwvutsrqponmlkjihgfedcbazyxwvutsrqponmlkjihgfedcbazyxwvutsrqponmlkjihgfedcbazyxwvutsrqponmlkjihgfedcbacba
+9941 esäk
+pots
+19 6
+8 70 NaN
+16:1,2,1,3,3,6
+[[0,"x"],[1,"y"]]
+012
+ret undefined
+ret undefined
+ret undefined
+ret undefined
+ret undefined
+ret undefined
+ret 6,9
+15
+8
+72
+79

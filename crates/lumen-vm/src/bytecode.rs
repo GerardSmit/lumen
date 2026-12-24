@@ -80,3 +80,9 @@ pub use proto::Inlined;
 pub use run::Exit;
 #[cfg(feature = "hosted")]
 pub use thread::{call, call1, call1_on, call_closure, call_closure_with, coroutine, run, FrameInfo, Rets, Thread, DEFAULT_MAX_DEPTH};
+
+/// What a loop over a sequence whose steps give the index of the element alone has more in its position than
+/// that index.
+pub const PLACE: f64 = 0.25;
+/// The same for one whose steps give a pair of the index and the element.
+pub const PLACED: f64 = 0.5;

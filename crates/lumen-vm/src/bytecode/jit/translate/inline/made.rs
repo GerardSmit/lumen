@@ -526,8 +526,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         Some(replaces)
     }
 
-    /// `obj`, made if it was not, for the store of the instruction at `at` of `body`.
-    fn exists_now(&mut self, body: &Body<'_, L>, s: &mut State, at: usize, obj: Iv, words: PackFns) -> Option<Iv> {
+    /// `obj`, made if it was not, for the instruction at `at` of `body`.
+    pub(super) fn exists_now(&mut self, body: &Body<'_, L>, s: &mut State, at: usize, obj: Iv, words: PackFns) -> Option<Iv> {
         Some(match s.now(obj)? {
             obj if obj.unmade() => Iv::Word(self.given(body, s, at, obj, words)?, words),
             obj => obj,

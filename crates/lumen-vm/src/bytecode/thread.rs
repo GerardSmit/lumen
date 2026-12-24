@@ -288,6 +288,11 @@ impl<L: Lang> Thread<L> {
         self.clear(self.top, self.stack.len());
     }
 
+    /// How many slots the stack has.
+    pub fn slots(&self) -> usize {
+        self.stack.len()
+    }
+
     /// Slot `i` (any slot below the stack length).
     pub fn slot(&self, i: usize) -> &L::Value {
         &self.stack[i]

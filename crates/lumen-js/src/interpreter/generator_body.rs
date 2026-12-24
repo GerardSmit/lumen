@@ -28,14 +28,6 @@ impl Interp {
             }
         }
         let gen_proto = fn_obj.borrow().props.get("prototype").map(|p| p.value());
-        let obj = self.make_generator(func.is_async, gen_proto);
-        if let Value::Obj(o) = &obj {
-            self.gc_pin(o);
-            self.generators.insert(Gc::as_ptr(o) as usize, coro);
-            if func.is_async {
-                self.async_gens.insert(Gc::as_ptr(o) as usize);
-            }
-        }
-        Ok(obj)
+        Ok(self.make_generator(func.is_async, gen_proto, coro))
     }
 }

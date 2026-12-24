@@ -8,6 +8,7 @@
 //! far (four bits), how often the last time before it changed (three), and whether that was another
 //! number than the time before (one).
 
+use crate::bytecode::{PLACE, PLACED};
 use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -15,7 +16,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use super::frozen::{Frozen, Text};
 use super::{
     analyze, ElemClass, ProtoJit, Receivers, Sample, ViewKinds, FB_ELEM_GREW, FB_ELEM_NAMED, FB_ELEM_PLAIN, FB_ELEM_TEXT, FB_ELEM_VIEW, FB_EQ_NUMS, FB_EQ_OTHER, FB_FIELD_OTHER, FB_KINDS, FB_NUM, FB_OTHER,
-    FB_STEP_ENTRY, FB_STEP_INDEX, FB_STEP_PAIR,
+    FB_STEP_ASKED, FB_STEP_ENTRY, FB_STEP_INDEX, FB_STEP_PAIR, FB_STEP_PLACE, FB_STEP_PLACED, FB_STEP_TEXT,
 };
 use crate::bytecode::op::ArithOp;
 use crate::bytecode::op::CmpOp;
@@ -154,12 +155,22 @@ pub(in crate::bytecode) fn note_elem(cell: &Cell<Sample>, class: ElemClass) {
     }
 }
 
-/// A step of a loop with this sample went on to `position`.
+/// A step of a loop over `over` with this sample went on to `position`.
 #[inline(always)]
-pub(in crate::bytecode) fn note_step<L: Lang>(cell: &Cell<Sample>, position: &L::Value) {
+pub(in crate::bytecode) fn note_step<L: Lang>(cell: &Cell<Sample>, over: &L::Value, position: &L::Value) {
+    if L::asks(position) {
+        cell.set(cell.get() | FB_STEP_ASKED);
+    }
     let (Some(seq), Some(at)) = (L::JIT_SEQUENCE, L::num(position)) else { return };
+    // SAFETY: a `VmValue` starts with its tag.
+    let tag = unsafe { *std::ptr::from_ref(over).cast::<u8>() };
     let how = match at {
-        at if at >= 0.0 => FB_STEP_INDEX,
+        _ if seq.text.is_some_and(|text| text.tag == tag) => FB_STEP_TEXT,
+        at if at >= 0.0 => match at.fract() {
+            PLACE => FB_STEP_PLACE,
+            PLACED => FB_STEP_PLACED,
+            _ => FB_STEP_INDEX,
+        },
         at if (seq.pairs)(at) => FB_STEP_PAIR,
         _ => FB_STEP_ENTRY,
     };
@@ -234,9 +245,20 @@ impl ProtoJit {
     }
 
     #[inline(always)]
-    pub(in crate::bytecode) fn note_step<L: Lang>(&self, last: usize, position: &L::Value) {
+    pub(in crate::bytecode) fn note_step<L: Lang>(&self, last: usize, over: &L::Value, position: &L::Value) {
         if let Some(cell) = self.feedback_cell(last) {
-            note_step::<L>(cell, position);
+            note_step::<L>(cell, over, position);
+        }
+    }
+
+    /// The instruction ending at `last` started a loop over `over` at `position`; at the default value, the loop asks
+    /// for an iterator.
+    pub fn note_start<L: Lang>(&self, last: usize, over: &L::Value, position: &L::Value) {
+        let Some(cell) = self.feedback_cell(last) else { return };
+        if L::is_nil(position) {
+            cell.set(cell.get() | FB_STEP_ASKED);
+        } else {
+            note_step::<L>(cell, over, position);
         }
     }
 
@@ -276,6 +298,25 @@ pub(super) trait Samples {
             FB_STEP_PAIR => Some(true),
             _ => None,
         }
+    }
+
+    /// Whether the steps of the loop at `last` all gave the index of an element, and whether with that.
+    fn steps_placed(&self, last: usize) -> Option<bool> {
+        match self.feedback(last) {
+            FB_STEP_PLACE => Some(false),
+            FB_STEP_PLACED => Some(true),
+            _ => None,
+        }
+    }
+
+    /// Whether the loop with the start or the step at `last` went through texts only.
+    fn steps_text(&self, last: usize) -> bool {
+        self.feedback(last) == FB_STEP_TEXT
+    }
+
+    /// Whether the loop with the start or the step at `last` asked its iterators each time.
+    fn steps_asked(&self, last: usize) -> bool {
+        self.feedback(last) == FB_STEP_ASKED
     }
 
     /// Whether the element store ending at `last` added elements to lists and saw nothing else.

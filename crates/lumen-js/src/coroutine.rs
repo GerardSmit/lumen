@@ -89,7 +89,8 @@ pub fn in_async_gen() -> bool {
     ASYNC_GEN.with(|c| c.get())
 }
 
-/// The driver side of one coroutine, stored on the generator object in `Interp.generators`. Either
+/// The driver side of one coroutine, in the object of a generator ([`Suspended`]), in
+/// `Interp.generators` for an async one. Either
 /// an OS-thread-backed coroutine (generators, and async bodies the bytecode compiler declined), a
 /// frame-based one (code that Lumen IR wrote, ahead-of-time native code) or the steps of a native —
 /// all implement [`lumen_vm::exec::Resumable`], so `drive_async`/`drive_generator` are agnostic.
@@ -100,6 +101,29 @@ pub enum Coroutine {
     Ir(Box<crate::ir::suspend::IrCoro>),
     /// A body that is a function from every resume to the suspension after it.
     Steps(StepCoro),
+}
+
+/// The body of a generator, which belongs to its object ([`crate::value::Callable::Generator`]).
+pub struct Suspended {
+    body: std::cell::UnsafeCell<Coroutine>,
+    running: std::cell::Cell<bool>,
+}
+
+impl Suspended {
+    pub(crate) fn new(body: Coroutine) -> std::rc::Rc<Suspended> {
+        std::rc::Rc::new(Suspended { body: body.into(), running: false.into() })
+    }
+
+    /// What `f` makes of the body, `None` while the body runs. One that panics counts as running for good.
+    pub(crate) fn with<R>(&self, f: impl FnOnce(&mut Coroutine) -> R) -> Option<R> {
+        if self.running.replace(true) {
+            return None;
+        }
+        // SAFETY: `running` was clear, so nothing else has the body.
+        let r = f(unsafe { &mut *self.body.get() });
+        self.running.set(false);
+        Some(r)
+    }
 }
 
 pub struct StepCoro {

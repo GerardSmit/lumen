@@ -501,12 +501,12 @@ impl Value {
 pub(crate) const CALLABLE_USER: u8 = 3;
 
 /// The variants of [`Callable`] that cannot be called, as bits.
-const NOT_CALLABLE: u32 = 1 | 1 << 11 | 0xff << 13;
+const NOT_CALLABLE: u32 = 1 | 1 << 11 | 0x1ff << 13;
 
 /// The kinds of objects, by the first byte of their [`Callable`].
 #[cfg_attr(not(feature = "jit"), allow(dead_code))]
-pub(crate) const OBJECT_KINDS: [u8; 21] = {
-    let (mut kinds, mut tag) = ([lumen_vm::kind::ON_FUNCTION; 21], 0);
+pub(crate) const OBJECT_KINDS: [u8; 22] = {
+    let (mut kinds, mut tag) = ([lumen_vm::kind::ON_FUNCTION; 22], 0);
     while tag < kinds.len() {
         if NOT_CALLABLE >> tag & 1 != 0 {
             kinds[tag] = lumen_vm::kind::ON_OBJECT;
@@ -574,6 +574,8 @@ pub enum Callable {
     Slot(PackedValue) = 19,
     /// Not callable: the compiled pattern of a RegExp.
     Pattern(Rc<crate::regex::Regex>),
+    /// Not callable: the body of a generator.
+    Generator(Rc<crate::coroutine::Suspended>),
 }
 
 /// Cold payloads boxed out of [`Callable`], so every non-callable ordinary object does not pay
@@ -582,7 +584,7 @@ pub enum Callable {
 pub struct BoundCallable {
     pub(crate) target: Gc,
     pub(crate) this: Value,
-    pub(crate) args: Vec<Value>,
+    pub(crate) args: Box<[Value]>,
 }
 
 pub struct NativeCallable {
@@ -740,7 +742,7 @@ impl Callable {
     }
 
     pub(crate) fn bound(target: Gc, this: Value, args: Vec<Value>) -> Callable {
-        Callable::Bound(Box::new(BoundCallable { target, this, args }))
+        Callable::Bound(Box::new(BoundCallable { target, this, args: args.into() }))
     }
 
     pub(crate) fn wrapped_cross(realm: usize, parent: usize, target: Value) -> Callable {
@@ -1039,9 +1041,10 @@ impl Specimen {
         if room > heap::INLINE_PROPS_MAX { None } else { Self::of(make, heap::INLINE_OFF) }
     }
 
-    /// Arrays of `n` elements that are in the box, with room for `room`.
+    /// Arrays of `n` elements that are in the box, with room for `room`. Nothing is known of what these are,
+    /// as of a hole.
     pub(crate) fn of_list(proto: &Gc, n: usize, room: usize) -> Option<Specimen> {
-        let make = || Object::alloc_array_iter(Some(proto.clone()), (0..n).map(|_| Value::Undefined), room);
+        let make = || Object::alloc_array_iter(Some(proto.clone()), (0..n).map(|_| Value::Empty), room);
         if n > heap::ARRAY_BOX_MAX { None } else { Self::of(make, heap::ARRAY_ELEMENTS) }
     }
 }
@@ -1128,7 +1131,7 @@ impl Object {
                 }
                 continue;
             };
-            if held.is_loose() { held.give_back() } else { later(std::mem::ManuallyDrop::into_inner(held)) }
+            later(std::mem::ManuallyDrop::into_inner(held));
         }
         std::ptr::drop_in_place(std::ptr::addr_of_mut!(o.props.shape_rc));
         std::ptr::drop_in_place(std::ptr::addr_of_mut!(o.proto));

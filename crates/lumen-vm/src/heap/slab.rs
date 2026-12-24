@@ -359,6 +359,19 @@ pub(super) fn prefetch<T>(p: *const T) {
     let _ = p;
 }
 
+/// [`prefetch`] of the box at `p`, which may be of two lines or more.
+#[cfg(feature = "hosted")]
+#[inline(always)]
+pub(super) fn prefetch_box<T>(p: *const GcBox<T>) {
+    prefetch(p);
+    let size = size_of::<GcBox<T>>();
+    if size > 64 {
+        prefetch(p.cast::<u8>().wrapping_add(64));
+        // Its slot may go on behind it.
+        prefetch(p.cast::<u8>().wrapping_add(size + 32));
+    }
+}
+
 /// The free list's link lives in a dead box's first word after the 8-byte header, whose zero
 /// weak count (bytes 4..6) marks the slot free. A pointer-sized step from the box start is the
 /// same place on 64-bit targets, but on 32-bit it lands on the header itself: the link
@@ -436,10 +449,7 @@ impl<T> FreeList<T> {
             #[cfg(feature = "hosted")]
             if Self::LATER {
                 let later = free_later(p).read_unaligned();
-                prefetch(later);
-                if size_of::<GcBox<T>>() > 64 {
-                    prefetch(later.cast::<u8>().wrapping_add(64));
-                }
+                prefetch_box(later);
             }
         }
         Some(p)

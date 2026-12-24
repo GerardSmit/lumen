@@ -96,6 +96,27 @@ fn is_flat<E: DenseSlot>(p: &E) -> bool {
     !p.is_hole() && !p.needs_drop()
 }
 
+/// What is known of the elements that were seen so far: the proofs of a [`PackedVec`].
+#[derive(Clone, Copy)]
+pub(super) struct Facts {
+    plain: bool,
+    flat: bool,
+}
+
+impl Default for Facts {
+    fn default() -> Facts {
+        Facts { plain: true, flat: true }
+    }
+}
+
+impl Facts {
+    #[inline(always)]
+    pub(super) fn see<E: DenseSlot>(&mut self, p: &E) {
+        self.plain &= is_plain(p);
+        self.flat &= is_flat(p);
+    }
+}
+
 /// Drop `len` words at `ptr`, skipping those that hold no handle.
 unsafe fn drop_elems<E: DenseSlot>(ptr: *mut E, len: usize) {
     for k in 0..len {
@@ -229,6 +250,19 @@ impl<E: DenseSlot> PackedVec<E> {
         p.plain.set(true);
         p.flat.set(true);
         p
+    }
+
+    /// `facts` are of all elements.
+    #[inline(always)]
+    pub(super) fn know(&self, facts: Facts) {
+        self.plain.set(facts.plain);
+        self.flat.set(facts.flat);
+    }
+
+    /// Where the elements are that are not in the box of their owner.
+    #[inline(always)]
+    pub fn elsewhere(&self) -> Option<*const E> {
+        (!self.inline && !self.ptr.is_null()).then_some(self.ptr.cast_const())
     }
 
     /// Record `p`'s effect on the proofs as it joins the elements.

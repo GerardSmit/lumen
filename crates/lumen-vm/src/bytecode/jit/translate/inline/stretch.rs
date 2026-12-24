@@ -5,6 +5,7 @@
 //! do not cover is left to the interpreter: a failed guard goes back to the start of the stretch,
 //! before it stored anything. The last compile of a function whose guards keep failing has the
 //! generic code of the same instructions for that instead.
+use crate::bytecode::{PLACE, PLACED};
 use super::*;
 use super::made::{Lent, On, ROOM_CLASS};
 use super::resume::Point;
@@ -882,7 +883,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
             gain += match i.op() {
                 Some(Op::Call | Op::NewClosure) => 6,
-                Some(Op::GetField) if self.p.jit.callee_at(pc + i.len as usize - 1).is_some() => 6,
+                Some(Op::GetField | Op::SetField) if self.p.jit.callee_at(pc + i.len as usize - 1).is_some() => 6,
                 Some(Op::GetField) if self.p.jit.word_at(pc + i.len as usize - 1).is_some() => 4,
                 Some(Op::NewCell) => 4,
                 Some(Op::IterNext) => 3,
@@ -1588,15 +1589,11 @@ impl<L: Lang> Tr<'_, '_, L> {
                 (Iv::Word(word, es.words), self.fb.binary(BinaryOp::Fadd, index, one))
             }
             Element::Entry { words, pair, position } => {
-                let [first, second] = words.map(|w| Iv::Word(w, es.words));
-                let v = if pair {
-                    let (of, pc) = ((L::JIT_SEQUENCE?.pair)(), self.stretch.step);
-                    self.stretch.records.push(Record { of, fields: vec![first, second], pc });
-                    Iv::Rec(self.stretch.records.len() - 1)
-                } else {
-                    first
-                };
-                (v, position)
+                let both = words.map(|w| Iv::Word(w, es.words));
+                (self.element_of(both, pair)?, position)
+            }
+            Element::Placed { word, index, pair, position } => {
+                (self.element_of([Iv::Num(index), Iv::Word(word, es.words)], pair)?, position)
             }
         };
         let yes = self.i32c(1);
@@ -1604,6 +1601,47 @@ impl<L: Lang> Tr<'_, '_, L> {
         Self::set(&mut s, i.a(), v)?;
         Self::set(&mut s, i.c(), Iv::Bool(yes))?;
         Some(s)
+    }
+
+    /// The first of `both`, or the pair of them.
+    fn element_of(&mut self, both: [Iv; 2], pair: bool) -> Option<Iv> {
+        if !pair {
+            return Some(both[0]);
+        }
+        let (of, pc) = ((L::JIT_SEQUENCE?.pair)(), self.stretch.step);
+        self.stretch.records.push(Record { of, fields: both.to_vec(), pc });
+        Some(Iv::Rec(self.stretch.records.len() - 1))
+    }
+
+    /// The step of a loop over `seq` that gives the index of the element, `position` being that and what
+    /// tells whether it gives the element too, and whether there is one.
+    pub(super) fn next_placed(&mut self, seq: Iv, position: Iv, pair: bool, bail: Block) -> Option<(Element, V)> {
+        let position = self.value_num(position, bail)?;
+        let more = self.fb.f64const(if pair { PLACED } else { PLACE });
+        let index = self.fb.binary(BinaryOp::Fsub, position, more);
+        let on = self.value_addr(seq, L::JIT_ELEM?.tags, bail)?;
+        let (word, there) = self.next_element(on, index, bail)?;
+        let one = self.fb.f64const(1.0);
+        let position = self.fb.binary(BinaryOp::Fadd, position, one);
+        Some((Element::Placed { word, index, pair, position }, there))
+    }
+
+    /// The step of a loop over the characters of the text `over` from `position`, and whether there is one.
+    pub(super) fn next_character(&mut self, over: Iv, position: Iv, bail: Block) -> Option<(Element, V)> {
+        let text = L::JIT_SEQUENCE?.text.filter(|_| !self.aot)?;
+        let host = std::ptr::from_ref(self.host?).cast();
+        let index = self.value_num(position, bail)?;
+        let over = self.word_of(over, Self::words()?, bail)?;
+        let (met, past) = (self.fb.create_block(), self.fb.create_block());
+        let [word, more] = [Type::I64, Type::I32].map(|ty| self.fb.append_block_param(met, ty));
+        let w = (text.at)(&mut self.fb, host, [over, index], past, bail)?;
+        let (yes, no, none) = (self.i32c(1), self.i32c(0), self.i64c(0));
+        self.fb.jump(met, &[w, yes]);
+        self.fb.switch_to_block(past);
+        self.fb.mark_cold();
+        self.fb.jump(met, &[none, no]);
+        self.fb.switch_to_block(met);
+        Some((Element::At { word, index }, more))
     }
 
     /// The word of the element at `index` of the sequence at `on`, and whether there is one.

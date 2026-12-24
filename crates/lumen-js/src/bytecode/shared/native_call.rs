@@ -90,8 +90,11 @@ pub(super) fn bind_site(i: &Interp, callee: &Value, caller: &lumen_vm::bytecode:
 pub(super) fn plain_call(caller: &lumen_vm::bytecode::Proto<JsLang>, pc: usize) -> bool {
     match caller.data.call_site(pc) {
         Some(p) => !matches!(caller.data.chunk().ops[p], crate::bytecode::Op::New(_)),
-        // Reading a field calls its getter.
-        None => caller.insn(pc).and_then(|i| i.op()) == Some(lumen_vm::bytecode::Op::GetField),
+        // Reading a field calls its getter, writing one its setter.
+        None => {
+            use lumen_vm::bytecode::Op;
+            matches!(caller.insn(pc).and_then(|i| i.op()), Some(Op::GetField | Op::SetField))
+        }
     }
 }
 

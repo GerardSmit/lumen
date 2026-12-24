@@ -1,9 +1,10 @@
 //! Changes to the IR that the bytecode needs or that make the interpreter faster.
 use super::assign::fixed_end;
 use super::live;
-use super::rewrite::{clobbers, runs, Edit, Work};
+use super::rewrite::{clobbers, runs, Edit, Work, ADDED};
+use super::Asks;
 use crate::ir::fit::moved;
-use crate::ir::{successors, Args, Compare, Const, Function, Inst, Intrinsic, Op, Reg, Results};
+use crate::ir::{successors, Args, Compare, Const, Function, Inst, Intrinsic, Op, Over, Reg, Results};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Services that are ordinary functions are called like any other, with nil for a receiver where the
@@ -195,7 +196,7 @@ pub(super) fn open_flows(w: &mut Work) -> Result<(), String> {
 }
 
 /// Give every iterator of the function a pair of registers, itself and its position.
-pub(super) fn iterators(w: &mut Work) {
+pub(super) fn iterators(w: &mut Work, asks: &Asks) {
     let made: BTreeSet<Reg> = w.f.code.iter().filter_map(|i| match i.op { Op::Iterate { dst, .. } => Some(dst), _ => None }).collect();
     let pairs: BTreeMap<Reg, Reg> = made.into_iter().map(|r| (r, w.fresh(2))).collect();
     w.pairs.extend(pairs.values().copied());
@@ -213,6 +214,84 @@ pub(super) fn iterators(w: &mut Work) {
         inst.op.visit(&mut |r, written| if written { holds.remove(&r); });
         holds.extend(made);
     }
+    ask(w, asks);
+}
+
+/// Behind each start of a loop and each step that the language may leave to the loop, the code that
+/// calls the iterator. A start leaves no position then, and a step does not tell whether there is a value.
+fn ask(w: &mut Work, asks: &Asks) {
+    let mut added = BTreeMap::new();
+    for at in 0..w.f.code.len() {
+        let code = match w.f.code[at].op {
+            Op::Iterate { dst, over: Over::Default, .. } if w.pairs.contains(&dst) => start(w, asks, at, dst),
+            Op::Next { dst, iterator, has } if w.pairs.contains(&iterator) => {
+                let test = match w.f.code.get(at + 1).map(|i| &i.op) {
+                    Some(&Op::Branch { test, when: false, to }) if test == has => Some(to),
+                    _ => None,
+                };
+                if test.is_some() { w.f.code[at + 1].op = Op::Nop; }
+                next(w, asks, at, (dst, iterator, has), test)
+            }
+            _ => continue,
+        };
+        added.insert(at, code);
+    }
+    w.add(added);
+}
+
+fn start(w: &mut Work, asks: &Asks, at: usize, iterator: Reg) -> Vec<Op> {
+    let (position, ready) = (iterator + 1, at + 1);
+    let receiver = w.fresh(2);
+    let (callee, next, is) = (receiver + 1, w.fresh(1), w.fresh(1));
+    vec![
+        Op::BranchNil { test: position, when: false, empty: false, to: ready },
+        Op::GetField { dst: callee, on: iterator, name: asks.iterator.clone(), called: true },
+        Op::IsKind { dst: is, src: callee, kinds: asks.functions, negate: false },
+        Op::Branch { test: is, when: true, to: ADDED + 5 },
+        Op::Fail { code: asks.fails[0] },
+        Op::Copy { dst: receiver, src: iterator },
+        Op::Call { callee, receiver: Some(receiver), args: Args::default(), results: Results::To { first: callee, count: 1 } },
+        Op::IsKind { dst: is, src: callee, kinds: asks.objects, negate: false },
+        Op::Branch { test: is, when: true, to: ADDED + 10 },
+        Op::Fail { code: asks.fails[1] },
+        Op::GetField { dst: next, on: callee, name: asks.next.clone(), called: false },
+        Op::Copy { dst: iterator, src: callee },
+        Op::IsKind { dst: is, src: next, kinds: asks.functions, negate: false },
+        Op::Branch { test: is, when: false, to: ready },
+        Op::Copy { dst: position, src: next },
+    ]
+}
+
+/// `out`: where the loop goes on without a value.
+fn next(w: &mut Work, asks: &Asks, at: usize, (dst, iterator, has): (Reg, Reg, Reg), out: Option<usize>) -> Vec<Op> {
+    let position = iterator + 1;
+    let receiver = w.fresh(2);
+    let (callee, kept, is) = (receiver + 1, w.fresh(1), w.fresh(1));
+    let mut code = vec![];
+    if out.is_some() { code.push(Op::Branch { test: has, when: true, to: at + 1 }); }
+    let out = out.unwrap_or(at + 1);
+    code.push(Op::BranchNil { test: has, when: false, empty: false, to: out });
+    let first = ADDED + code.len();
+    code.extend([
+        Op::Copy { dst: kept, src: position },
+        // An iterator that fails or ends is not closed any more.
+        Op::Const { dst: position, value: Const::Bool(true) },
+        Op::Copy { dst: receiver, src: iterator },
+        Op::Copy { dst: callee, src: kept },
+        Op::Call { callee, receiver: Some(receiver), args: Args::default(), results: Results::To { first: callee, count: 1 } },
+        Op::IsKind { dst: is, src: callee, kinds: asks.objects, negate: false },
+        Op::Branch { test: is, when: true, to: first + 8 },
+        Op::Fail { code: asks.fails[2] },
+        Op::GetField { dst: is, on: callee, name: asks.done.clone(), called: false },
+        Op::Branch { test: is, when: false, to: first + 13 },
+        Op::Const { dst: has, value: Const::Bool(false) },
+        Op::Const { dst, value: Const::Nil },
+        Op::Jump { to: out },
+        Op::GetField { dst, on: callee, name: asks.value.clone(), called: false },
+        Op::Copy { dst: position, src: kept },
+        Op::Const { dst: has, value: Const::Bool(true) },
+    ]);
+    code
 }
 
 /// Move the open values that cannot start behind the fixed ones where those are.

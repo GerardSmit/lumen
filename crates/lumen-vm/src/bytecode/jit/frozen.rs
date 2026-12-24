@@ -98,6 +98,22 @@ impl<L: Lang> Captured<L> {
 }
 
 /// The word of `v`, unless it is a number, a boolean or the nil value.
+/// The words of what `f`, which passes calls on as `call`, has for them ([`Lang::held_call`]). It keeps them.
+pub(super) fn held_words<L: Lang>(lang: &L, call: PassedCall, f: &L::Value) -> Option<Arc<[u64]>> {
+    let words = L::JIT_FIELD.map(|f| f.words).filter(|w| w.layout.word_size == 8 && call.how == PassedArgs::Held)?;
+    let mut held = Vec::new();
+    lang.held_call(f, &mut held);
+    let word = |v: &L::Value| {
+        // SAFETY: a value is packed; the reference that takes is released, and `f` has its own.
+        unsafe {
+            let w = (words.pack)(std::ptr::from_ref(v).cast());
+            (words.release)(w);
+            w
+        }
+    };
+    (held.len() >= 2).then(|| held.iter().map(word).collect())
+}
+
 fn word_of<L: Lang>(v: &L::Value) -> Option<u64> {
     if L::num(v).is_some() {
         return None;
@@ -429,6 +445,13 @@ impl<L: Lang> Frozen<L> {
     /// How the value of `word` passes the call at `pc` on, if it does.
     pub fn passes(&self, pc: usize, word: u64) -> Option<PassedCall> {
         self.walks.iter().flat_map(|w| &w.passes).find(|p| p.0 as usize == pc && p.1 == word).map(|p| p.2)
+    }
+
+    /// The words that what passes the call at `pc` on has for it ([`Lang::held_call`]): the value of `word`
+    /// if that is known, else the one that did so before.
+    pub fn held(&self, pc: usize, word: Option<u64>) -> Option<&[u64]> {
+        let known = self.walks.iter().flat_map(|w| &w.helds).find(|h| Some(h.0) == word).map(|h| &*h.1);
+        known.or_else(|| self.jit.passes_at(pc).filter(|p| !p.0.several)?.0.held.as_deref())
     }
 
     /// Whether the call at `pc` may be one that what it calls passes on.
@@ -796,6 +819,8 @@ pub struct Walk<L: Lang> {
     calls: Vec<Called<L>>,
     /// The calls that a value of this word passes on, by pc.
     passes: Vec<(u32, u64, PassedCall)>,
+    /// What those have for it ([`Lang::held_call`]), by that word.
+    helds: Vec<(u64, Arc<[u64]>)>,
     /// What instructions were read to give, by pc.
     gave: Vec<(u32, Held)>,
     gives: Vec<Gives>,
@@ -1040,20 +1065,39 @@ impl<L: Lang> Walker<'_, L> {
             Some(Held::Const(k)) => self.p.consts.get(*k).and_then(|f| Some((word_of::<L>(f)?, self.lang.passes_call(f)?))),
             f => f.and_then(Held::word).and_then(|w| Some((w, self.lang.passes_call(self.values.get(&w)?)?))),
         };
+        let seen = || self.notes.passes.iter().find(|p| p.last as usize == last).filter(|p| p.call.is_some());
+        let mut words = None;
         if let Some((word, call)) = known {
             self.found.passes.push((pc as u32, word, call));
+            words = value_of::<L>(word).and_then(|f| held_words(self.lang, call, &f));
+            self.found.helds.extend(words.clone().map(|words| (word, words)));
+        } else if let Some(p) = seen() {
+            words = p.held.clone();
         }
-        let seen = || self.notes.passes.iter().find(|p| p.last as usize == last)?.call;
-        let call = known.map(|x| x.1).or_else(seen);
+        // They are the same as long as what has them is.
+        words.iter().flat_map(|all| all.iter()).for_each(|&w| self.know(w));
+        let call = known.map(|x| x.1).or_else(|| seen()?.call);
         let get = |k: usize| held.at(place(k)?).cloned();
         let gives = |n: usize| match call {
             None => get(n),
+            Some(PassedCall { how: PassedArgs::Held, .. }) => {
+                let words = words.as_deref()?;
+                words.get(1 + n).map(|&w| Held::Word(w)).or_else(|| get((n + 3).checked_sub(words.len())?))
+            }
             Some(call) if n == 0 => get(call.receiver.into()),
             Some(call) => get(call.args as usize + n - 1).filter(|_| call.how == PassedArgs::Each),
         };
-        let callee = call.map_or_else(|| held.at(a).cloned(), |call| get(call.callee.into()));
+        let callee = match call {
+            Some(PassedCall { how: PassedArgs::Held, .. }) => words.as_ref().map(|all| Held::Word(all[0])),
+            Some(call) => get(call.callee.into()),
+            None => held.at(a).cloned(),
+        };
+        let count = match call {
+            Some(PassedCall { how: PassedArgs::Held, .. }) => nargs + words.as_ref().map_or(0, |all| all.len() - 2),
+            call => (nargs + 1).saturating_sub(call.map_or(1, |call| call.args.into())),
+        };
         for &word in callee.iter().flat_map(Held::words) {
-            self.settle((pc, last), word, &gives, (nargs + 1).saturating_sub(call.map_or(1, |call| call.args.into())));
+            self.settle((pc, last), word, &gives, count);
         }
         // A native may call its first argument.
         if self.notes.natives.iter().any(|n| n.last as usize == last && matches!(n.what, NativeUse::Each(_))) {
@@ -1343,6 +1387,7 @@ impl<L: Lang> Unit<L> {
                 functions: Vec::new(),
                 calls: Vec::new(),
                 passes: Vec::new(),
+                helds: Vec::new(),
                 gave: Vec::new(),
                 gives: Vec::new(),
                 makes: Vec::new(),

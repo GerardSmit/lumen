@@ -7,7 +7,7 @@ use super::mem::{LIST_WRITES, RECORD_WRITES, TEXT_WRITES};
 use super::{TAG_OBJ, TAG_STR};
 use crate::bytecode::shared::lang::{field_text, JsLang};
 use crate::bytecode::shared::{Pattern, Template};
-use crate::builtins::collections::{cursor_of, LoopAt};
+use crate::builtins::collections::{cursor_of, LoopAt, LIST};
 use crate::value::{PackedValue, Value};
 use lumen_codegen::ir::AliasClass;
 use lumen_codegen::{Block, FunctionBuilder, Value as IrValue};
@@ -264,17 +264,17 @@ impl RecordKind for Arguments {
     }
 }
 
-/// The iterator that a method of a Map, or with `SET` of a Set, makes. `KIND`: see
-/// [`crate::builtins::collections::Cursor`].
-pub(crate) struct Entries<const SET: bool, const KIND: u8>;
+/// The iterator that a method of a Map, a Set or an array (`OF`, see
+/// [`crate::builtins::collections::cursor_of`]) makes. `KIND`: see [`crate::builtins::collections::Cursor`].
+pub(crate) struct Entries<const OF: u8, const KIND: u8>;
 
-impl<const SET: bool, const KIND: u8> Entries<SET, KIND> {
+impl<const OF: u8, const KIND: u8> Entries<OF, KIND> {
     pub(crate) fn of() -> std::sync::Arc<dyn RecordKind> {
         std::sync::Arc::new(Self)
     }
 }
 
-impl<const SET: bool, const KIND: u8> RecordKind for Entries<SET, KIND> {
+impl<const OF: u8, const KIND: u8> RecordKind for Entries<OF, KIND> {
     fn tag(&self) -> u8 {
         TAG_OBJ
     }
@@ -288,7 +288,10 @@ impl<const SET: bool, const KIND: u8> RecordKind for Entries<SET, KIND> {
     }
 
     fn loops(&self) -> Option<f64> {
-        Some(LoopAt::first(KIND).number())
+        Some(match OF {
+            LIST => crate::builtins::array_iterator::MORE[usize::from(KIND)],
+            _ => LoopAt::first(KIND).number(),
+        })
     }
 
     fn writes(&self) -> &'static [AliasClass] {
@@ -297,12 +300,12 @@ impl<const SET: bool, const KIND: u8> RecordKind for Entries<SET, KIND> {
 
     unsafe fn make(&self, lang: *mut u8, (values, _): (*const u8, usize), to: *mut u8) {
         let i = &(*(lang as *mut JsLang)).0;
-        *to.cast::<Value>() = cursor_of(i, &*values.cast::<Value>(), SET, KIND).unwrap_or_default();
+        *to.cast::<Value>() = cursor_of(i, &*values.cast::<Value>(), OF, KIND).unwrap_or_default();
     }
 
     unsafe fn words(&self, lang: *mut u8, words: &[u64], moved: u32) -> u64 {
         let i = &(*(lang as *mut JsLang)).0;
-        given(words, moved).next().and_then(|over| cursor_of(i, &over, SET, KIND)).map_or(0, handle_of)
+        given(words, moved).next().and_then(|over| cursor_of(i, &over, OF, KIND)).map_or(0, handle_of)
     }
 
     unsafe fn busy(&self, lang: *mut u8) -> bool {

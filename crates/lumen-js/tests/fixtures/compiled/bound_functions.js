@@ -1,0 +1,19 @@
+const out = [], log = (...a) => out.push(a.map(String).join(' '));
+function add(a, b, c) { return a * 100 + b * 10 + (c === undefined ? 0 : c); } function self() { return this; } function count() { return arguments.length + ':' + [...arguments].join(); } function strict() { 'use strict'; return typeof this; } function loose() { return typeof this; }
+const o = { k: 3, get(x) { return this.k + x; } };
+const b1 = add.bind(null, 1), b2 = add.bind(null, 1, 2), b3 = add.bind(null, 1, 2, 3), g = o.get.bind(o), g5 = o.get.bind(o, 5), c2 = count.bind(0, 'x', 'y'), bb = b1.bind({}, 7), s7 = strict.bind(7), l7 = loose.bind(7), un = self.bind(undefined), arrow = ((x, y) => x - y).bind(null, 9);
+const loop = (f, n) => { let k = 0; for (let i = 0; i < n; i++) { const v = f(i, i & 1); k += typeof v === 'number' ? v : String(v).length; } return k; };
+for (const f of [b1, b2, b3, g, g5, c2, bb, s7, l7, un, arrow]) { let k = 0; for (let i = 0; i < 3000; i++) { const v = f(i, i & 1); k += typeof v === 'number' ? v : String(v).length; } log(k, f.name, f.length); }
+for (let r = 0; r < 3; r++) for (const f of [b1, b2, b3, g, g5, c2, bb, s7, l7, arrow]) log(loop(f, 500));
+function one(n) { let k = 0; for (let i = 0; i < n; i++) k += b1(i) + g(i) + bb(i) + g5(); return k; } for (let r = 0; r < 4; r++) log(one(3000));
+function kept(n) { const f = add.bind(null, n); let k = 0; for (let i = 0; i < n; i++) k += f(i); return k; } for (let r = 0; r < 4; r++) log(kept(2000 + r));
+function fresh(n) { let k = 0; for (let i = 0; i < n; i++) k += add.bind(null, i)(i & 3, 1); return k; } for (let r = 0; r < 4; r++) log(fresh(1000));
+const has = Function.prototype.call.bind(Object.prototype.hasOwnProperty), sl = Function.prototype.call.bind(Array.prototype.slice), ap = Function.prototype.apply.bind(add); function un2(n) { let k = 0; const h = { a: 1 }; for (let i = 0; i < n; i++) { k += has(h, 'a') ? 1 : 0; k += has(h, 'b') ? 9 : 0; k += sl([1, 2, 3], 1).length; k += ap(null, [1, i]); } return k; } for (let r = 0; r < 4; r++) log(un2(1000));
+const max = Math.max.bind(Math, 5), push = Array.prototype.push.bind(out), floor = Math.floor.bind(null); function nat(n) { let k = 0; for (let i = 0; i < n; i++) k += max(i & 15) + floor(i / 3); return k; } for (let r = 0; r < 4; r++) log(nat(1000)); push('p');
+class C { constructor(...a) { this.a = a; this.t = new.target === C; } } const BC = C.bind(null, 1, 2); function news(n) { let k = 0; for (let i = 0; i < n; i++) { const v = new BC(i); k += v.a.length + (v.t ? 1 : 0) + (v instanceof BC ? 1 : 0); } return k; } for (let r = 0; r < 3; r++) log(news(500)); try { BC(); } catch (e) { log(e.name, e.message); }
+function thr(x) { if (x > 295) throw new RangeError('no ' + x + this.k); return x; } const bt = thr.bind(o); function tr(n) { let k = 0; for (let i = 0; i < n; i++) { try { k += bt(i); } catch (e) { k += e.message.length; } } return k; } for (let r = 0; r < 3; r++) log(tr(300)); 
+log([1, 2, 3].map(add.bind(null, 4)).join(), [3, 1, 2].sort(((d, a, b) => d * (a - b)).bind(null, -1)).join());
+function nt() { return new.target === undefined; } const bnt = nt.bind(); function Outer() { this.v = bnt(); } log(new Outer().v);
+function many(...a) { return a.length; } const bm = many.bind(null, ...Array(20).fill(1)); let m = 0; for (let i = 0; i < 2000; i++) m += bm(1, 2, 3); log(m);
+const rec = function f(n) { return n ? br(n - 1) + 1 : 0; }, br = rec.bind(null); log(br(500)); { const deep = function () { return bd(); }, bd = deep.bind(null); try { bd(); } catch (e) { log(e.name); } }
+async function as(x) { await null; return x + this.k; } const ba = as.bind(o, 4); (async () => { let k = 0; for (let i = 0; i < 300; i++) k += await ba(); log(k); function* gn(a, b) { yield a; yield b; } const bg = gn.bind(null, 1); let z = 0; for (let i = 0; i < 300; i++) for (const v of bg(i)) z += v; log(z); console.log(out.join('\n')); })();

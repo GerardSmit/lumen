@@ -491,6 +491,8 @@ enum Element {
     At { word: V, index: V },
     /// The one with the first of `words`, or the pair with both; the loop is at `position` then.
     Entry { words: [V; 2], pair: bool, position: V },
+    /// The one at `index`, in `word`: that index, or the pair of both; the loop is at `position` then.
+    Placed { word: V, index: V, pair: bool, position: V },
 }
 
 /// How the unmade things of the ways into a block meet.
@@ -1904,7 +1906,16 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                         Self::set(s, dst as usize + 1, Iv::Num(first))?;
                         return Some(Flow::Next);
                     }
-                    if let (Some(start), Some(_)) = (seq.start_entries, q.jit.steps_entries(at + i.len as usize)) {
+                    let last = at + i.len as usize - 1;
+                    if q.jit.steps_asked(last) {
+                        Self::set(s, dst as usize, v)?;
+                        Self::set(s, dst as usize + 1, Iv::Nil)?;
+                        return Some(Flow::Next);
+                    }
+                    if q.jit.steps_placed(last).is_some() {
+                        return None;
+                    }
+                    if let (Some(start), true) = (seq.start_entries, q.jit.steps_text(last) || q.jit.steps_entries(last).is_some()) {
                         if self.stretch.wide() {
                             return None;
                         }
@@ -2178,8 +2189,34 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     self.unmade_next(s, &i, r, position)?;
                     return Some(Flow::Next);
                 }
-                if let Some(pair) = q.jit.steps_entries(at) {
-                    let (to, more) = self.next_entry(seq, position, pair, bail)?;
+                if q.jit.steps_asked(at) {
+                    match position {
+                        Iv::Rec(_) | Iv::Fn(_) => {}
+                        position => {
+                            let words = Self::words()?;
+                            let function = Iv::Word(self.word_of(position, words, bail)?, words);
+                            self.value_addr(function, L::JIT_ELEM?.tags, bail)?;
+                        }
+                    }
+                    Self::set(s, ia, Iv::Nil)?;
+                    Self::set(s, ic, Iv::Nil)?;
+                    return Some(Flow::Next);
+                }
+                let entries = q.jit.steps_entries(at);
+                if let Some(pair) = entries.or_else(|| q.jit.steps_placed(at)) {
+                    let (to, more) = match entries {
+                        Some(_) => self.next_entry(seq, position, pair, bail)?,
+                        None => self.next_placed(seq, position, pair, bail)?,
+                    };
+                    if self.tested(at, &i) {
+                        return Some(Flow::Step { to, more });
+                    }
+                    self.guard_or(more, bail);
+                    *s = self.sequence_next(s.clone(), &i, to)?;
+                    return Some(Flow::Next);
+                }
+                if q.jit.steps_text(at) {
+                    let (to, more) = self.next_character(seq, position, bail)?;
                     if self.tested(at, &i) {
                         return Some(Flow::Step { to, more });
                     }
@@ -2406,7 +2443,15 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             }
             Op::GetField => {
                 let fs = L::JIT_FIELD.filter(|f| f.words.layout.word_size == 8)?;
-                let obj = self.read(body, s, ib)?;
+                let mut obj = self.read(body, s, ib)?;
+                if self.unmade_text(obj) {
+                    if let Some(n) = self.unmade_length(obj, (q.at().cast(), i.k()), bail) {
+                        Self::set(s, ia, Iv::Num(n))?;
+                        return Some(Flow::Next);
+                    }
+                    obj = self.made_text(body, s, at, obj, fs.words)?;
+                    bail = body.bail.get();
+                }
                 let getter = match self.known_getter(q, i.k(), obj) {
                     None => self.sorted_getter(q, at, obj, bail),
                     getter => getter,
@@ -2467,7 +2512,11 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             }
             Op::GetIndex => {
                 let es = L::JIT_ELEM.filter(|e| e.words.layout.word_size == 8)?;
-                let obj = self.read(body, s, ib)?;
+                let mut obj = self.read(body, s, ib)?;
+                if self.unmade_text(obj) {
+                    obj = self.made_text(body, s, at, obj, es.words)?;
+                    bail = body.bail.get();
+                }
                 let idx = self.read(body, s, ic)?;
                 if let Iv::Rec(r) = obj {
                     let v = self.unmade_element(r, idx).flatten()?;
@@ -2611,6 +2660,9 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     }
                     obj = Iv::Word(self.given(body, s, at, obj, fs.words)?, fs.words);
                     bail = body.bail.get();
+                }
+                if (fs.calls)(q.ic(i.ic())) && q.jit.callee_at(at + i.len as usize - 1).is_some() {
+                    return self.computed_put(body, s, at, &i, obj, v, budget);
                 }
                 // A value over one that need no release, unless other ones were stored here, storing one
                 // failed or objects get the field here.
@@ -2759,7 +2811,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     ) -> Option<Flow> {
         let (q, bail, a, c) = (body.q, body.bail.get(), i.a(), i.c());
         if let Some(call) = self.passed(body, at, callee)? {
-            let Some(given) = self.passed_values(body, s, at, call, recv, &args)? else {
+            let Some(given) = self.passed_values(body, s, at, (call, callee), recv, &args)? else {
                 if let Some(v) = self.listed_native(body, s, (at, &i), call, recv, &args)? {
                     return self.called(s, &i, v);
                 }
@@ -2924,7 +2976,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             return None;
         }
         let target = args.get(usize::from(call.fills?).checked_sub(1)?).copied()?;
-        let (callee, object, args) = self.passed_values(body, s, at, call, recv, &args)??;
+        let (callee, object, args) = self.passed_values(body, s, at, (call, callee), recv, &args)??;
         let object = object.filter(|v| matches!(v, Iv::Rec(_)))?;
         let r = self.known_call(body, at, callee)?.function();
         let site = Site { up: body, env: s.env.clone(), pc: at, len: i.len as usize, a, want: i.c() as i32 - 1, callee, fills: Some(target) };
@@ -3014,6 +3066,9 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             return Some(None);
         }
         let (site, call) = q.jit.passes_at(at)?;
+        if site.several {
+            return Some(Some(call));
+        }
         let same = self.iv_is(callee, site.word.0, site.word.1)?;
         self.guard_or(same, body.bail.get());
         self.pin(site.pin.clone());
@@ -3024,10 +3079,34 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     /// arguments, when it is passed on as `call` says; no value when code does not have all of them.
     #[allow(clippy::type_complexity)]
     fn passed_values(
-        &mut self, body: &Body<'_, L>, s: &State, at: usize, call: PassedCall, recv: Option<Iv>, args: &[Iv],
+        &mut self, body: &Body<'_, L>, s: &State, at: usize, (call, callee): (PassedCall, Iv), recv: Option<Iv>, args: &[Iv],
     ) -> Option<Option<(Iv, Option<Iv>, Vec<Iv>)>> {
         let place = |k: u8| if k == 0 { recv } else { args.get(k as usize - 1).copied() };
         let given = match call.how {
+            PassedArgs::Held => {
+                let word = if let Iv::Word(w, _) = callee { self.fb.func.const_bits(w) } else { None };
+                let Some(held) = body.q.held(at, word) else {
+                    let several = body.q.jit.passes_at(at).filter(|(site, _)| site.several);
+                    let count = several.and_then(|(site, _)| site.held.as_ref()).map(|all| all.len() - 2);
+                    let (Some(count), Some(read)) = (count, L::JIT_HELD) else { return Some(None) };
+                    let (words, bail) = (Self::words()?, body.bail.get());
+                    let of = self.word_of(callee, words, bail)?;
+                    let [called, receiver, first] = read(&mut self.fb, of, count, bail)?;
+                    let mut all = vec![self.word_of(Iv::Mem(receiver, 0), words, bail)?];
+                    for k in 0..count {
+                        all.push(self.word_of(Iv::Mem(first, (k * size_of::<L::Value>()) as i32), words, bail)?);
+                    }
+                    let mut all = all.into_iter().map(|w| Iv::Word(w, words));
+                    let receiver = all.next();
+                    return Some(Some((Iv::Word(called, words), receiver, all.chain(args.iter().copied()).collect())));
+                };
+                let mut all = Vec::with_capacity(held.len() + args.len());
+                for &w in held {
+                    all.push(self.known_value(s, Known::Word(w), body.bail.get())?);
+                }
+                let given = all.split_off(2);
+                return Some(Some((all[0], Some(all[1]), given.into_iter().chain(args.iter().copied()).collect())));
+            }
             PassedArgs::Each => args.get(call.args as usize - 1..).unwrap_or_default().to_vec(),
             PassedArgs::List { optional } => match place(call.args).unwrap_or(Iv::Nil) {
                 Iv::Nil if optional => Vec::new(),
@@ -3289,6 +3368,42 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         }
         let call = crate::bytecode::Insn { word: crate::bytecode::insn::abc(Op::Call as u8, i.a() as u8, 1, 2), aux: 0, aux2: 0, len: i.len };
         self.call_words(body, s, words::Call { at, i: call, to: Some(to), callee: f, sure: false, passes: false, recv: Some(obj), args: Vec::new() })
+    }
+
+    /// Evaluate the instruction `i` at `at` of `body`, which stores `v` in a field of `obj` by calling the
+    /// function that its site found.
+    #[allow(clippy::too_many_arguments)]
+    fn computed_put(
+        &mut self, body: &Body<'_, L>, s: &mut State, at: usize, i: &crate::bytecode::Insn, obj: Iv, v: Iv, budget: &mut usize,
+    ) -> Option<Flow> {
+        let (fs, q, bail) = (L::JIT_FIELD?, body.q, body.bail.get());
+        let setter = fs.set?.setter.filter(|_| !self.aot)?;
+        let to = q.jit.callee_at(at + i.len as usize - 1)?;
+        // Behind the registers, with the receiver before it, where no instruction reads what it gives.
+        let a = u8::try_from(q.max_stack as usize + 1).ok()?;
+        let addr = self.value_addr(obj, fs.tags, bail)?;
+        let cells = self.cells_of(q, i.ic());
+        let f = setter(&mut self.fb, cells, addr, bail)?;
+        let f = Iv::Word(f, fs.words);
+        let called = self.may_call(body) && called_on_words(q, at, 1, to);
+        if !(called && (self.stretch.wider() || !obj.unmade() && !v.unmade() && runs_long(to))) {
+            let before = (self.fb.mark(), self.stretch.kept(), s.clone(), *budget);
+            let site = Site { up: body, env: s.env.clone(), pc: at, len: i.len as usize, a: a.into(), want: 0, callee: f, fills: None };
+            if self.in_place(body, s, at, to, f, Some(obj), vec![v], Some(site), budget).is_some() {
+                return Some(Flow::Next);
+            }
+            let (mark, kept, state, left) = before;
+            self.fb.abandon(mark);
+            self.stretch.back_to(kept);
+            self.stretch.unstick();
+            body.bail.set(bail);
+            (*s, *budget) = (state, left);
+        }
+        if !called || !self.takes() {
+            return None;
+        }
+        let call = crate::bytecode::Insn { word: crate::bytecode::insn::abc(Op::Call as u8, a, 2, 1), aux: 0, aux2: 0, len: i.len };
+        self.call_words(body, s, words::Call { at, i: call, to: Some(to), callee: f, sure: false, passes: false, recv: Some(obj), args: vec![v] })
     }
 
     /// How to read the field that constant `k` of the prototype at `q` names by its name, for a site
@@ -5022,6 +5137,14 @@ fn op_refusal<L: Lang>(q: &Frozen<L>, at: usize, i: crate::bytecode::Insn, depth
             if L::JIT_FIELD.is_some_and(|f| (f.calls)(q.ic(i.ic())) && (f.getter.is_none() || !gets(q, at + i.len as usize - 1, stretch))) =>
         {
             return Some(Why::Op(Op::GetField, at));
+        }
+        Some(Op::SetField)
+            if L::JIT_FIELD.is_some_and(|f| {
+                let called = stretch && f.set.is_some_and(|s| s.setter.is_some()) && q.jit.callee_at(at + i.len as usize - 1).is_some();
+                (f.calls)(q.ic(i.ic())) && !called
+            }) =>
+        {
+            return Some(Why::Op(Op::SetField, at));
         }
         Some(Op::SetUpvalCell | Op::SetCell) if L::JIT.is_some_and(|j| j.cell.is_some_and(|c| c.packed.is_some())) => {}
         Some(Op::NewCell | Op::NewClosure | Op::SetIndex) if stretch => {}

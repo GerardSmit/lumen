@@ -16,7 +16,7 @@ mod webs;
 pub use emit::Out;
 
 use super::infer::{self, Types};
-use super::{Compare, Const, FuncId, Function, Intrinsic, Module, Op, Reg};
+use super::{Compare, Const, FuncId, Function, Intrinsic, Kinds, Module, Op, Reg};
 use crate::bytecode::{self as bc, Lang, Proto};
 use assign::{Assignment, Failure, Loc};
 use emit::Emit;
@@ -46,9 +46,10 @@ pub trait Target<L: Lang> {
     /// Whether a value goes as soon as nothing holds it, so that what its going runs (a finalizer)
     /// runs then. A copy to a variable that reads a register for the last time then clears it.
     fn releases(&self) -> bool { false }
-    /// Whether an iterator takes two registers: a sequence stepped by index and the index of its next
-    /// element, or any other iterator and nothing (see [`bc::Op::IterNext`]).
-    fn steps(&self) -> bool { false }
+    /// How a loop asks an iterator for its values, when one takes two registers: a sequence stepped by
+    /// index and the index of its next element, or any other iterator and what tells how to go on (see
+    /// [`bc::Op::IterNext`]).
+    fn steps(&self) -> Option<Asks> { None }
     /// The data of a function whose code is [elsewhere](super::Traits::elsewhere). Its bytecode is a
     /// [shell](Proto::shell).
     fn later(&self, module: &Module, function: FuncId) -> Option<L::ProtoData> { let _ = (module, function); None }
@@ -231,13 +232,30 @@ impl Ready {
 pub struct Needs {
     /// The comparisons with an instruction of the interpreter.
     compares: Vec<Compare>,
-    steps: bool,
+    steps: Option<Asks>,
     receives: bool,
+}
+
+/// The code for a loop over an iterator that the language does not step itself: the loop calls the
+/// functions of the iterator.
+pub struct Asks {
+    /// The field of what is looped over with the function that makes an iterator.
+    pub iterator: Const,
+    /// The field of an iterator with the function that gives its next result.
+    pub next: Const,
+    /// The fields of a result: whether there is no value, and the value.
+    pub done: Const,
+    pub value: Const,
+    pub functions: Kinds,
+    pub objects: Kinds,
+    /// The failures of something without a function for an iterator, of an iterator that is no object
+    /// and of a result that is none.
+    pub fails: [u32; 3],
 }
 
 impl Needs {
     /// From [`Target::compares`], [`Target::steps`] and [`Lang::CALL_RECEIVER`].
-    pub fn new(compares: impl Fn(Compare) -> bool, steps: bool, receives: bool) -> Self {
+    pub fn new(compares: impl Fn(Compare) -> bool, steps: Option<Asks>, receives: bool) -> Self {
         Self { compares: Compare::ALL.into_iter().filter(|&op| ops::compare(op).is_some() && compares(op)).collect(), steps, receives }
     }
 
@@ -262,7 +280,7 @@ fn shape(f: &Function, needs: &Needs) -> Result<Shaped, String> {
     fold::open_flows(&mut w).map_err(fail)?;
     fold::cover(&mut w);
     webs::split(&mut w).map_err(fail)?;
-    if needs.steps { fold::iterators(&mut w); }
+    if let Some(asks) = &needs.steps { fold::iterators(&mut w, asks); }
     fold::place_open(&mut w).map_err(fail)?;
     let (live, assignment, scratch) = place(&mut w).map_err(fail)?;
     Ok(Shaped { w, live, assignment, scratch })

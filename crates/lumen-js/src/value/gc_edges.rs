@@ -54,6 +54,19 @@ unsafe impl GcPayload for Object {
         Object::drop_words(this, later)
     }
 
+    #[inline(always)]
+    unsafe fn fetch_held(this: *const Self, mut fetch: impl FnMut(*const u8)) {
+        let props = &(*this).props;
+        for w in props.entries.words_in_box().unwrap_or_default() {
+            if w.needs_drop() && w.obj_ptr().is_none() {
+                fetch(w.payload() as usize as *const u8);
+            }
+        }
+        if let Some(elements) = props.elems.as_deref().and_then(|d| d.packed.elsewhere()) {
+            fetch(elements.cast());
+        }
+    }
+
     unsafe fn last_but_one(this: *mut GcBox) {
         super::fn_pair_release(this)
     }

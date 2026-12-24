@@ -10,6 +10,7 @@ extern crate alloc;
 #[macro_use]
 extern crate std;
 pub mod access;
+pub mod short_bytes;
 pub mod hexcolor;
 
 #[cfg(any(feature = "hosted", feature = "portable-regex"))]

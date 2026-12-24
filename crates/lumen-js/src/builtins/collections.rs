@@ -17,7 +17,7 @@ pub(crate) use iteration::map_set_iter_next;
 pub(crate) use iteration::map_set_iter_preview;
 pub(crate) use iteration::{loop_step, map_set_iter_drain, map_set_iter_step, map_set_iter_try_step, Cursor, LoopAt};
 #[cfg(feature = "jit")]
-pub(crate) use iteration::{cursor_of, loop_over, word_entry, SEQUENCE};
+pub(crate) use iteration::{cursor_of, loop_over, word_entry, LIST, MAP, SEQUENCE, SET};
 #[cfg(feature = "jit")]
 pub(crate) use super::collection_data::EntriesAt;
 #[cfg(feature = "jit")]

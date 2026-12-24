@@ -440,11 +440,14 @@ pub struct SequenceSpec<L: super::Lang> {
     pub closes: CloseFn<L>,
     /// `next(lang, at, to)`: step the iterator at `at` without running code. 1 with the element at
     /// `to`, 0 with the default value there once it is done, 2, changing nothing, when it takes the
-    /// op's helper.
+    /// op's helper, 3 with the default value there when the loop asks it itself
+    /// ([`Lang::asks`](super::Lang::asks)).
     pub next: Option<unsafe extern "C" fn(*mut u8, *mut u8, *mut u8) -> u32>,
     /// Guards that a loop over a list the language just made ([`RecordMake::list`]) steps by index:
     /// as `closes`.
     pub usual: CloseFn<L>,
+    /// The steps through the characters of a text.
+    pub text: Option<TextSteps>,
     /// The registers that an instruction puts the first elements of a sequence in, the first one and
     /// how many, the default value where there is none, and the register of the sequence.
     pub unpack: fn(&super::Insn) -> Option<(u8, u8, u8)>,
@@ -494,6 +497,17 @@ pub type ElementFn = fn(
 
 /// [`SequenceSpec::entry`].
 pub type EntryFn = unsafe extern "C" fn(*mut u8, u64, f64, u32, *mut u64) -> f64;
+
+/// [`SequenceSpec::text`].
+#[derive(Clone, Copy)]
+pub struct TextSteps {
+    /// The tag of a text.
+    pub tag: u8,
+    /// `at(fb, view, text, index, past, miss)`: the word of the character at `index` of the text in the word
+    /// `text`, which the language keeps, where the next one is at the index behind it. To `past` behind the
+    /// last one.
+    pub at: fn(&mut lumen_codegen::FunctionBuilder<'_>, *const u8, [lumen_codegen::Value; 2], lumen_codegen::Block, lumen_codegen::Block) -> Option<lumen_codegen::Value>,
+}
 
 /// [`SequenceSpec::step`].
 pub type StepFn = fn(
@@ -904,7 +918,7 @@ pub struct IcFieldSpec<I: 'static> {
     ) -> Option<lumen_codegen::Value>>,
     /// Whether the site saw more receivers than its `cells` keep.
     pub full: fn(*const std::cell::Cell<I>) -> bool,
-    /// Whether a read that the site saw runs code.
+    /// Whether a read or store that the site saw runs code.
     pub calls: fn(*const std::cell::Cell<I>) -> bool,
     /// How many kinds of objects they know.
     pub kinds: fn(*const std::cell::Cell<I>) -> usize,
@@ -1214,6 +1228,14 @@ pub struct FieldSet<I: 'static> {
     pub put: unsafe extern "C" fn(*mut u8, u64, u64, u64, *const u8) -> u64,
     /// What `put` writes.
     pub writes: &'static [lumen_codegen::ir::AliasClass],
+    /// [`IcFieldSpec::getter`] for a store: the word of the function that it calls with the receiver and
+    /// the value.
+    pub setter: Option<for<'f> fn(
+        &mut lumen_codegen::FunctionBuilder<'f>,
+        *const std::cell::Cell<I>,
+        lumen_codegen::Value,
+        lumen_codegen::Block,
+    ) -> Option<lumen_codegen::Value>>,
 }
 
 /// A `GetField` key whose value the language computes as a number from the receiver's layout
@@ -2122,6 +2144,9 @@ pub struct JoinSpec {
     /// `short(fb, text, miss)`: guard that the text whose handle is `text` is short enough for
     /// [`MOST_VALUES`] of them to join.
     pub short: fn(&mut lumen_codegen::FunctionBuilder<'_>, lumen_codegen::Value, lumen_codegen::Block),
+    /// `length(lang, word)`: how long the text is that the value of `word`, one of `others`, joins as, in
+    /// the measure of [`FieldNum`].
+    pub length: unsafe extern "C" fn(*mut u8, u64) -> f64,
     /// The registers of an instruction that writes the text of the value in the second one to the
     /// first one.
     pub text: fn(&Insn) -> Option<(u8, u8)>,
@@ -2170,6 +2195,11 @@ pub type ManyFn = unsafe extern "C" fn(*mut u8, u64, *const u64, usize) -> u64;
 
 /// [`WordMany::adds`].
 pub type AddsFn = for<'f> fn(&mut lumen_codegen::FunctionBuilder<'f>, *const u8, &mut Vec<Rc<dyn std::any::Any>>, lumen_codegen::Block) -> Option<()>;
+
+/// `(fb, word, count, miss)`: what the value in `word` has for the calls that it passes on
+/// ([`Lang::held_call`](super::Lang::held_call)), with `count` arguments: the word of what is called, and the
+/// addresses of the receiver and of the arguments, one value after another. To `miss` for any other value.
+pub type HeldFn = fn(&mut lumen_codegen::FunctionBuilder<'_>, lumen_codegen::Value, usize, lumen_codegen::Block) -> Option<[lumen_codegen::Value; 3]>;
 
 /// The object that a [`WordFn`] makes of its receiver and its arguments, which are its fields.
 #[derive(Clone, Copy)]
@@ -3019,6 +3049,10 @@ pub(super) struct PassSite {
     pub(super) pin: Pin,
     /// With how many arguments, while they were always as many.
     pub(super) count: Option<usize>,
+    /// The words of [`Lang::held_call`].
+    pub(super) held: Option<Arc<[u64]>>,
+    /// Several values passed it on, each with as many words.
+    pub(super) several: bool,
 }
 
 /// The function that did the work of the native of a call site ([`Thread::note_stand_in`]).
@@ -3101,6 +3135,13 @@ const FB_EQ_OTHER: Sample = 1 << 25;
 const FB_STEP_INDEX: Sample = 1;
 const FB_STEP_ENTRY: Sample = 2;
 const FB_STEP_PAIR: Sample = 4;
+/// The loop asked its iterator itself.
+const FB_STEP_ASKED: Sample = 8;
+/// The step gave the index of the element, or that and the element.
+const FB_STEP_PLACE: Sample = 16;
+const FB_STEP_PLACED: Sample = 32;
+const FB_STEP_TEXT: Sample = 64;
+
 
 impl ProtoJit {
     /// What a compile of the prototype starts from now, entered with registers `regs` (at loop
@@ -3326,15 +3367,23 @@ impl ProtoJit {
 
     /// Record that `f` passed on the call of the instruction whose last word is at `last`, with `count`
     /// arguments.
-    pub(super) fn note_passed<L: Lang>(&self, last: usize, call: super::PassedCall, f: &L::Value, count: usize) {
+    pub(super) fn note_passed<L: Lang>(&self, last: usize, call: super::PassedCall, (f, lang): (&L::Value, &L), count: usize) {
         let word = words_of(f);
         let mut all = self.passes.borrow_mut();
         match all.iter_mut().find(|p| p.last as usize == last) {
             Some(p) if p.word == word && p.count.is_none_or(|n| n == count) => return,
             Some(p) if p.word == word => p.count = None,
             Some(p) if p.call.is_none() => return,
+            Some(p) if L::JIT_HELD.is_some() && p.call == Some(call) && call.how == super::PassedArgs::Held => {
+                let alike = p.held.as_ref().is_some_and(|all| frozen::held_words(lang, call, f).is_some_and(|now| now.len() == all.len()));
+                match alike {
+                    true if p.several => return,
+                    true => p.several = true,
+                    false => p.call = None,
+                }
+            }
             Some(p) => p.call = None,
-            None => all.push(PassSite { last: last as u32, call: Some(call), word, pin: caches::pin::<L>(vec![f.clone()]), count: Some(count) }),
+            None => all.push(PassSite { last: last as u32, call: Some(call), word, pin: caches::pin::<L>(vec![f.clone()]), count: Some(count), held: frozen::held_words(lang, call, f), several: false }),
         }
         self.note();
     }

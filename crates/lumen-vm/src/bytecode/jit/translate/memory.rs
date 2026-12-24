@@ -213,6 +213,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         if self.facts.tags[r] != Some(tag) {
             self.store_tag(r, tag);
         }
+        self.facts.forget(r);
         self.facts.tags[r] = Some(tag);
         self.hold(r, value, kind, false);
         let slots = self.slots();

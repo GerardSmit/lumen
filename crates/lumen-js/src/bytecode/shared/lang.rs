@@ -156,16 +156,13 @@ impl JsLang {
     /// The text of strings and numbers one after another when it is short.
     pub(crate) fn join_short<V: std::ops::Deref<Target = Value>>(&mut self, parts: impl Iterator<Item = V>) -> Option<crate::lstr::LStr> {
         const MOST: usize = 256;
-        let mut out = [0u8; MOST];
-        let mut at = 0;
+        let mut out = lumen_common::short_bytes::ShortBytes::<MOST>::default();
         let mut put = |text: &[u8]| {
             // The second half of a pair joins the first in one character. Alone it is one of the last plane.
-            if at != 0 && text.first() == Some(&0xF4) {
+            if !out.is_empty() && text.first() == Some(&0xF4) {
                 return None;
             }
-            out.get_mut(at..at + text.len())?.copy_from_slice(text);
-            at += text.len();
-            Some(())
+            out.push(text)
         };
         for v in parts {
             match &*v {
@@ -181,7 +178,7 @@ impl JsLang {
             }
         }
         // SAFETY: texts one after another are text.
-        Some(crate::lstr::LStr::from(unsafe { std::str::from_utf8_unchecked(&out[..at]) }))
+        Some(crate::lstr::LStr::from(unsafe { std::str::from_utf8_unchecked(out.as_bytes()) }))
     }
 
     /// A field key is a name index of the frame's chunk, or the text itself in code that Lumen IR wrote.
@@ -571,6 +568,10 @@ impl Lang for JsLang {
         matches!(v, Value::Null)
     }
     #[inline(always)]
+    fn asks(position: &Value) -> bool {
+        crate::ir::runtime::asked(position)
+    }
+    #[inline(always)]
     fn next_value_fast(&mut self, iterator: &Value, position: &mut Value) -> Option<Option<Value>> {
         crate::ir::runtime::next_fast(&self.0, iterator, position)
     }
@@ -872,15 +873,27 @@ impl Lang for JsLang {
         }
     }
 
+    #[cfg_attr(not(feature = "jit"), allow(unused_variables))]
     fn set_field_slow(
         &mut self,
-        _: &mut JsThread,
+        th: &mut JsThread,
         obj: Value,
         name: &Value,
         val: Value,
         ic: &Cell<IcState>,
     ) -> Result<(), Value> {
         let name = self.field_name(name);
+        if let Some(o) = obj.as_obj() {
+            // What a function has of its own hides what it inherits.
+            self.0.materialize_fn(o);
+            if let Some(setter) = self.0.try_ic_setter(o, &name, ic) {
+                if let Some(c) = setter.as_obj().and_then(super::direct_closure) {
+                    #[cfg(feature = "jit")]
+                    th.note_callee(c);
+                    return lumen_vm::bytecode::call1_on(self, th, obj, setter, std::iter::once(val)).map(drop);
+                }
+            }
+        }
         let r = self.0.set_prop_ic(&obj, &name, val, ic);
         self.lift(r)
     }
@@ -1052,7 +1065,21 @@ impl Lang for JsLang {
 
     #[inline]
     fn passes_call(&self, f: &Value) -> Option<lumen_vm::bytecode::PassedCall> {
+        use lumen_vm::bytecode::{PassedArgs, PassedCall};
+        if let Value::Obj(o) = f {
+            if matches!(&o.try_borrow().ok()?.call, crate::value::Callable::Bound(_)) {
+                return Some(PassedCall { callee: 0, receiver: 0, args: 1, how: PassedArgs::Held, fills: None });
+            }
+        }
         self.0.leaf_native(f).and_then(crate::builtins::passed_call)
+    }
+
+    fn held_call(&self, f: &Value, to: &mut Vec<Value>) {
+        let Value::Obj(o) = f else { return };
+        if let crate::value::Callable::Bound(bound) = &o.borrow().call {
+            to.extend([Value::Obj(bound.target.clone()), bound.this.clone()]);
+            to.extend(bound.args.iter().cloned());
+        }
     }
 
     fn takes_passed(&self, f: &Value) -> bool {
@@ -1503,6 +1530,7 @@ impl Lang for JsLang {
         // SAFETY: the shared JIT passes a prototype of this language.
         adds: |p, after| unsafe { &*p.cast::<lumen_vm::bytecode::Proto<JsLang>>() }.data.mark(after).is_none(),
         short: super::emit::layout::guard_short,
+        length: written_length,
         text: crate::ir::runtime::formats,
     });
 
@@ -1615,6 +1643,9 @@ impl Lang for JsLang {
     }
 
     #[cfg(feature = "jit")]
+    const JIT_HELD: Option<lumen_vm::bytecode::jit::HeldFn> = Some(super::emit::layout::held_by);
+
+    #[cfg(feature = "jit")]
     const JIT_SEQUENCE: Option<lumen_vm::bytecode::jit::SequenceSpec<Self>> = Some(lumen_vm::bytecode::jit::SequenceSpec {
         len: super::emit::layout::length,
         at: super::emit::layout::array_element,
@@ -1625,6 +1656,7 @@ impl Lang for JsLang {
         closes: super::emit::layout::plain_close,
         next: Some(crate::ir::runtime::next_leaf),
         usual: super::emit::layout::usual_steps,
+        text: Some(lumen_vm::bytecode::jit::TextSteps { tag: super::emit::TAG_STR, at: super::emit::layout::step_character }),
         unpack: crate::ir::runtime::unpacks,
         extend: crate::ir::runtime::extends,
         append: crate::ir::runtime::appends,
@@ -1715,7 +1747,7 @@ impl Lang for JsLang {
         words: PackFns::direct::<crate::value::JsPack>(),
         tags: 1 << super::emit::TAG_OBJ,
         values: Some(super::emit::layout::field_values),
-        getter: Some(|fb, cells, obj, miss| super::emit::layout::getter_word(fb, obj, site_ways(cells), miss)),
+        getter: Some(|fb, cells, obj, miss| super::emit::layout::accessor_word(fb, obj, site_ways(cells), std::mem::offset_of!(crate::value::Accessors, get), miss)),
         full: |cells| unsafe { crate::bytecode::PropCaches::full(&*cells) },
         kinds: |cells| site_ways(cells).filter(|c| c.get().depth != crate::bytecode::IC_EMPTY).count(),
         calls: |cells| {
@@ -1738,6 +1770,7 @@ impl Lang for JsLang {
             create: field_create,
             put: field_put,
             writes: super::emit::layout::PROPERTY_WRITES,
+            setter: Some(|fb, cells, obj, miss| super::emit::layout::accessor_word(fb, obj, site_ways(cells), std::mem::offset_of!(crate::value::Accessors, set), miss)),
         }),
     });
 
@@ -2091,6 +2124,26 @@ unsafe extern "C" fn leaf_global(lang: *mut u8, words: *const u64, proto: *const
     }
 }
 
+/// How long the text of the value of `word` is, which is a number, a truth value or nothing.
+///
+/// # Safety
+/// `lang` is the interpreter.
+#[cfg(feature = "jit")]
+unsafe extern "C" fn written_length(lang: *mut u8, word: u64) -> f64 {
+    let v = std::mem::ManuallyDrop::new(crate::value::PackedValue::from_bits(word)).unpack();
+    let n = match v {
+        Value::Num(n) => match lumen_common::float::IntegerBuffer::default().exact(n) {
+            Some(text) => text.len(),
+            // SAFETY: the caller's.
+            None => unsafe { &mut (*lang.cast::<JsLang>()).0 }.number_kept(n).len(),
+        },
+        Value::Bool(b) => if b { "true".len() } else { "false".len() },
+        Value::Null => "null".len(),
+        _ => "undefined".len(),
+    };
+    n as f64
+}
+
 /// `Lang::JIT_LEAF_FIELD`: the data property the `GetField` at `pc` of `p` names, found on the
 /// ordinary object or array at `obj` or its prototypes (nothing found: `undefined`).
 #[cfg(feature = "jit")]
@@ -2291,6 +2344,23 @@ fn callable_layout(c: &crate::value::Callable, payload: *const u8) -> (i32, i32,
     let kind = unsafe { *(base as *const u8) };
     let call = crate::value::GC_VALUE_OFFSET + std::mem::offset_of!(crate::value::Object, call);
     ((call + (payload as usize - base)) as i32, call as i32, kind)
+}
+
+/// [`callable_layout`] of a bound function: the pointer to what it has bound, and where that has the pointer
+/// to its arguments and their number.
+#[cfg(feature = "jit")]
+pub(super) fn bound_layout() -> ((i32, i32, u8), (i32, i32)) {
+    static AT: std::sync::OnceLock<((i32, i32, u8), (i32, i32))> = std::sync::OnceLock::new();
+    *AT.get_or_init(|| {
+        let c = crate::value::Callable::bound(crate::value::Object::new_bare(None), Value::Undefined, vec![Value::Null; 3]);
+        let crate::value::Callable::Bound(v) = &c else { unreachable!() };
+        let args = std::ptr::from_ref(&v.args).cast::<usize>();
+        // SAFETY: a boxed slice is a pointer and a length, in an order that the language does not promise.
+        let swapped = unsafe { *args } == v.args.len();
+        let at = std::mem::offset_of!(crate::value::BoundCallable, args) as i32;
+        let word = std::mem::size_of::<usize>() as i32;
+        (callable_layout(&c, std::ptr::from_ref(v).cast()), if swapped { (at + word, at) } else { (at, at + word) })
+    })
 }
 
 /// [`callable_layout`] of a cell: its value word.

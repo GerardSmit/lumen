@@ -3,14 +3,15 @@
 
 use super::array_fast::{array_at, array_concat, array_includes, array_index_of, array_join, array_shift, array_slice, finds_arrays, plain_len, shift_dense, store_len};
 use super::collection_data::CollectionKind;
-use super::collections::{borrowed, cursor_of, kept_word, map_clear, map_delete, map_entries, map_keys, map_set_iter_next, map_values, set_clear, set_delete, set_entries, set_values};
+use super::array_iterates;
+use super::collections::{LIST, MAP, SET, borrowed, cursor_of, kept_word, map_clear, map_delete, map_entries, map_keys, map_set_iter_next, map_values, set_clear, set_delete, set_entries, set_values};
 use super::string_words::own_word;
 use super::typedarray::{self, tad_fill, ta_set, ta_subarray};
 use super::primitives::{nf_boolean, nf_number, nf_number_is_finite, nf_number_is_integer, nf_number_is_nan, nf_number_to_fixed, nf_number_to_precision, nf_number_to_string};
 use super::globals::{nf_is_finite, nf_is_nan, nf_parse_float, nf_parse_int};
 use super::{ta_buffer_get, ta_bytelength_get, ta_byteoffset_get, array_splice, nf_array_pop, nf_object_entries, nf_object_keys, nf_object_values, norm_index, pop_dense};
 use super::{nf_array_is_array, nf_has_own_property, nf_object_assign, nf_object_get_prototype_of, nf_object_has_own, nf_object_is, nf_string, str_fast, StrFast};
-use crate::bytecode::shared::emit::layout::{internal_word, is_collection, pop_word, ELEMENT_WRITES, ENTRY_WRITES, LIST_WRITES, MATCH_WRITES, RECORD_WRITES, VIEW_WRITES};
+use crate::bytecode::shared::emit::layout::{internal_word, is_iterable, pop_word, ELEMENT_WRITES, ENTRY_WRITES, LIST_WRITES, MATCH_WRITES, RECORD_WRITES, VIEW_WRITES};
 use crate::bytecode::shared::emit::records::Entries;
 use crate::interpreter::{Interp, MAX_STR_LEN};
 use crate::value::{Callable, Exotic, Gc, Kinds, NativeFn, Object, PackedValue, Value};
@@ -101,13 +102,13 @@ const fn text(native: NativeFn, kind: StrFast, least: u8, args: u8, gives: WordG
     pure(native, Run::Text(kind), least, args, gives)
 }
 
-/// The method `native` of Maps, or with `SET` of Sets, that makes an iterator.
-const fn iterates<const SET: bool, const KIND: u8>(native: NativeFn) -> Quick {
-    let makes = Some(WordMakes { of: Entries::<SET, KIND>::of, guard: is_collection::<SET> });
-    Quick { makes, ..quick(native, cursor::<SET, KIND>, 0, 0, WordGives::Own, LIST_WRITES) }
+/// The method `native` of Maps, Sets or arrays (`OF`) that makes an iterator.
+const fn iterates<const OF: u8, const KIND: u8>(native: NativeFn) -> Quick {
+    let makes = Some(WordMakes { of: Entries::<OF, KIND>::of, guard: is_iterable::<OF> });
+    Quick { makes, ..quick(native, cursor::<OF, KIND>, 0, 0, WordGives::Own, LIST_WRITES) }
 }
 
-const COUNT: usize = 109;
+const COUNT: usize = 112;
 static QUICK: [Quick; COUNT] = {
     use WordGives::{Kept, Number, Own, Truth};
     [
@@ -122,11 +123,14 @@ static QUICK: [Quick; COUNT] = {
         quick(tad_fill, fill, 1, 3, Kept, VIEW_WRITES),
         quick(ta_set, set, 1, 2, Kept, VIEW_WRITES),
         quick(ta_subarray, subarray, 0, 2, Own, LIST_WRITES),
-        iterates::<true, 0>(set_values),
-        iterates::<true, 2>(set_entries),
-        iterates::<false, 0>(map_values),
-        iterates::<false, 1>(map_keys),
-        iterates::<false, 2>(map_entries),
+        iterates::<SET, 0>(set_values),
+        iterates::<SET, 2>(set_entries),
+        iterates::<MAP, 0>(map_values),
+        iterates::<MAP, 1>(map_keys),
+        iterates::<MAP, 2>(map_entries),
+        iterates::<LIST, 0>(array_iterates::<0>),
+        iterates::<LIST, 1>(array_iterates::<1>),
+        iterates::<LIST, 2>(array_iterates::<2>),
         quick(nf_number, number, 1, 1, Number, &[]),
         releasing(quick(map_delete, delete::<false>, 1, 1, Truth, ENTRY_WRITES)),
         releasing(quick(set_delete, delete::<true>, 1, 1, Truth, ENTRY_WRITES)),
@@ -314,7 +318,7 @@ macro_rules! entries {
 static ENTRIES: [Entry; COUNT] = entries!(
     0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39
     40 41 42 43 44 45 46 47 48 49 50 51 52 53 54 55 56 57 58 59 60 61 62 63 64 65 66 67 68 69 70 71 72 73 74 75 76 77 78 79
-    80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 103 104 105 106 107 108
+    80 81 82 83 84 85 86 87 88 89 90 91 92 93 94 95 96 97 98 99 100 101 102 103 104 105 106 107 108 109 110 111
 );
 
 pub(crate) fn word_fn(f: NativeFn) -> Option<WordFn> {
@@ -583,22 +587,27 @@ fn unshift(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
     })
 }
 
-fn cursor<const SET: bool, const KIND: u8>(i: &mut Interp, this: &Value, _: &[Value]) -> Option<Value> {
-    cursor_of(i, this, SET, KIND)
+fn cursor<const OF: u8, const KIND: u8>(i: &mut Interp, this: &Value, _: &[Value]) -> Option<Value> {
+    cursor_of(i, this, OF, KIND)
 }
 
 /// Whether a loop over the iterator `b` of a Map or Set finds only what the language gave it.
 pub(crate) fn cursor_usual(i: &Interp, b: &Object) -> bool {
     let bare = b.ic_plain.get() && matches!(b.exotic, Exotic::None) && b.props.is_bare();
-    let Some(proto) = b.proto.as_ref().filter(|_| bare) else { return false };
+    b.proto.as_ref().is_some_and(|proto| bare && iterator_usual(i, proto))
+}
+
+/// Whether a loop over an iterator of a Map, a Set or an array with the prototype `proto` finds what the
+/// language gave that.
+pub(crate) fn iterator_usual(i: &Interp, proto: &Gc) -> bool {
     i.lang.quick.cursors.borrow().iter().any(|p| p.holds(proto)) || cursors_proof(i, proto).is_some()
 }
 
-/// The prototypes that the iterators of Maps and Sets have, when loops over those find only what the
+/// The prototypes that the iterators of Maps, Sets and arrays have, when loops over those find only what the
 /// language gave them.
 pub(crate) fn usual_cursors(i: &Interp) -> Option<Vec<Gc>> {
-    let mut all = Vec::with_capacity(4);
-    for key in ["%MapIteratorPrototype%", "%SetIteratorPrototype%"] {
+    let mut all = Vec::with_capacity(6);
+    for key in ["%MapIteratorPrototype%", "%SetIteratorPrototype%", "%ArrayIteratorPrototype%"] {
         let proto = i.extra_protos.get(key)?;
         if !i.lang.quick.cursors.borrow().iter().any(|p| p.holds(proto)) {
             cursors_proof(i, proto)?;
@@ -616,12 +625,13 @@ fn cursors_proof(i: &Interp, proto: &Gc) -> Option<()> {
     let above = b.proto.as_ref()?;
     let top = above.try_borrow().ok()?;
     let plain = |b: &Object| b.ic_plain.get() && matches!(b.exotic, Exotic::None);
-    let native = |b: &Object, name: &str, f: NativeFn| {
+    let steps = |f: NativeFn| f as usize == map_set_iter_next as NativeFn as usize || super::array_iterator::is_next(f);
+    let native = |b: &Object, name: &str, is: &dyn Fn(NativeFn) -> bool| {
         let held = b.props.get(name).filter(|p| !p.accessor()).map(|p| p.value());
         let held = held.as_ref().and_then(|v| v.as_obj()?.try_borrow().ok());
-        held.is_some_and(|b| matches!(b.call, Callable::Native(g) if g as usize == f as usize))
+        held.is_some_and(|b| matches!(b.call, Callable::Native(g) if is(g)))
     };
-    if !plain(&b) || !plain(&top) || b.props.get(&key).is_some() || !native(&b, "next", map_set_iter_next) || !native(&top, &key, super::return_this) {
+    if !plain(&b) || !plain(&top) || b.props.get(&key).is_some() || !native(&b, "next", &steps) || !native(&top, &key, &|f| f as usize == super::return_this as NativeFn as usize) {
         return None;
     }
     let proof = Unchanged::of(&[proto, above])?;

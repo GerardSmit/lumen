@@ -120,6 +120,13 @@ impl<L: Lang> Out<'_, L> {
     /// The instruction of the module's function that the operation comes from.
     pub fn origin(&self) -> usize { self.w.origin[self.at] }
 
+    /// How many words behind the instruction that is [`Out::origin`] itself the next word is.
+    pub fn behind(&self) -> usize {
+        let w = self.w;
+        let main = (0..=self.at).rev().take_while(|&j| w.origin[j] == w.origin[self.at]).find(|&j| !w.helper[j]);
+        main.map_or(0, |j| self.b.pc() - self.mains[j])
+    }
+
     /// The operation in progress with the registers of the function, before they were placed. Its
     /// registers are those [`Out::known`] takes.
     pub fn unplaced(&self) -> &Op { &self.w.f.code[self.at].op }

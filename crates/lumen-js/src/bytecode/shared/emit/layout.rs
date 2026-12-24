@@ -1305,13 +1305,14 @@ fn prop_word_gc(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, ic: &PropIc, 
     bits
 }
 
-/// The word of the function that reading `v.<prop>` calls, by the ways of a site that found a getter:
-/// guard `v` is an object with one of their shapes and what is there a getter.
-pub(crate) fn getter_word<'a>(
-    fb: &mut FunctionBuilder, v: IrValue, cells: impl Iterator<Item = &'a std::cell::Cell<crate::bytecode::IcState>>, miss: Block,
+/// The word of the function that `v.<prop>` calls, by the ways of a site that found an accessor: guard
+/// `v` is an object with one of their shapes and what is there has a function `of` bytes into its
+/// [`Accessors`](crate::value::Accessors).
+pub(crate) fn accessor_word<'a>(
+    fb: &mut FunctionBuilder, v: IrValue, cells: impl Iterator<Item = &'a std::cell::Cell<crate::bytecode::IcState>>, of: usize, miss: Block,
 ) -> Option<IrValue> {
     use crate::bytecode::{IC_ARRAYS, IC_GETTER};
-    const GET: i32 = std::mem::offset_of!(crate::value::Accessors, get) as i32;
+    let of = i32::try_from(of).ok()?;
     let l = layout().filter(|_| std::mem::size_of::<usize>() == 8)?;
     let mut ways: Vec<(Vec<u32>, u32)> = Vec::new();
     let mut kinds = Kinds::ORDINARY;
@@ -1367,10 +1368,10 @@ pub(crate) fn getter_word<'a>(
         let computed = cmp_imm(fb, IntCC::Ne, PTR, flag, 0);
         guard(fb, computed, miss);
         let pair = bin_imm(fb, BinaryOp::Band, PTR, meta, !(crate::value::PROP_FLAG_MASK as i64));
-        let tag = fb.load_with(MemKind::I32U8, pair, GET, super::mem::obj());
+        let tag = fb.load_with(MemKind::I32U8, pair, of, super::mem::obj());
         let is_object = cmp_imm(fb, IntCC::Eq, Type::I32, tag, TAG_OBJ as i64);
         guard(fb, is_object, miss);
-        let f = fb.load_with(PTR_MEM, pair, GET + 8, super::mem::obj());
+        let f = fb.load_with(PTR_MEM, pair, of + 8, super::mem::obj());
         let f = bin_imm(fb, BinaryOp::Bor, Type::I64, f, PACK_OBJ as i64);
         fb.jump(got, &[f]);
         fb.switch_to_block(next);
@@ -2363,6 +2364,7 @@ impl View {
         let plain = i.array_prototypes_unshadowed();
         // Finding it out makes objects, which is for this thread.
         layout();
+        crate::bytecode::shared::lang::bound_layout();
         View {
             given: Some(given),
             lang: std::ptr::from_ref(i) as usize,
@@ -2683,24 +2685,31 @@ pub(crate) fn usual_cursors(fb: &mut FunctionBuilder, view: &View, pins: &mut Ve
     Some(())
 }
 
-/// [`WordMakes::guard`](lumen_vm::bytecode::jit::WordMakes::guard) of the iterators of Maps, or with `SET`
-/// of Sets.
+/// [`WordMakes::guard`](lumen_vm::bytecode::jit::WordMakes::guard) of the iterators of Maps, Sets or arrays
+/// (`OF`).
 #[cfg(feature = "jit")]
-pub(crate) fn is_collection<const SET: bool>(fb: &mut FunctionBuilder, [this, ..]: [IrValue; 3], miss: Block) {
+pub(crate) fn is_iterable<const OF: u8>(fb: &mut FunctionBuilder, [this, ..]: [IrValue; 3], miss: Block) {
     use crate::builtins::collection_data::{CollectionData, CollectionKind};
+    use crate::builtins::collections::{LIST, SET};
     let flags = super::mem::maps();
     let top = bin_imm(fb, BinaryOp::Ushr, Type::I64, this, 48);
     let is_object = cmp_imm(fb, IntCC::Eq, Type::I64, top, TOP_OBJ);
     guard(fb, is_object, miss);
     let gc = bin_imm(fb, BinaryOp::Band, Type::I64, this, PACK_PAYLOAD as i64);
     let gc = if PTR == Type::I64 { gc } else { fb.convert(ConvOp::Wrap, PTR, gc) };
+    if OF == LIST {
+        return match layout() {
+            Some(l) => exotic_is(fb, l, gc, Kinds::ARRAY, miss),
+            None => always_miss(fb, miss),
+        };
+    }
     let (at, tag, is) = crate::bytecode::shared::lang::entries_layout();
     let has = fb.load_with(MemKind::I32U8, gc, tag, flags);
     let found = cmp_imm(fb, IntCC::Eq, Type::I32, has, is.into());
     guard(fb, found, miss);
     let data = fb.load_with(PTR_MEM, gc, at, flags);
     let kind = fb.load_with(MemKind::I32U8, data, CollectionData::KIND_OFFSET, flags);
-    let want = if SET { CollectionKind::Set } else { CollectionKind::Map };
+    let want = if OF == SET { CollectionKind::Set } else { CollectionKind::Map };
     let same = cmp_imm(fb, IntCC::Eq, Type::I32, kind, want as i64);
     guard(fb, same, miss);
 }
@@ -2900,6 +2909,26 @@ pub(crate) fn internal_word<const OF: u8>(
     Some(fb.load_with(MemKind::I64, gc, call + Callable::HELD_AT as i32, super::mem::obj()))
 }
 
+/// [`Lang::JIT_HELD`](lumen_vm::bytecode::Lang::JIT_HELD) of bound functions.
+#[cfg(feature = "jit")]
+pub(crate) fn held_by(fb: &mut FunctionBuilder, word: IrValue, count: usize, miss: Block) -> Option<[IrValue; 3]> {
+    use crate::value::BoundCallable;
+    let ((at, kind, is), (args, len)) = crate::bytecode::shared::lang::bound_layout();
+    let gc = word_object(fb, word, miss);
+    let has = fb.load_with(MemKind::I32U8, gc, kind, super::mem::obj());
+    let bound = cmp_imm(fb, IntCC::Eq, Type::I32, has, is.into());
+    guard(fb, bound, miss);
+    let of = fb.load_with(PTR_MEM, gc, at, super::mem::obj());
+    let held = fb.load(PTR_MEM, of, len);
+    let same = cmp_imm(fb, IntCC::Eq, PTR, held, count as i64);
+    guard(fb, same, miss);
+    let target = fb.load(PTR_MEM, of, std::mem::offset_of!(BoundCallable, target) as i32);
+    let target = if PTR == Type::I64 { target } else { fb.convert(ConvOp::Uext, Type::I64, target) };
+    let target = bin_imm(fb, BinaryOp::Bor, Type::I64, target, TOP_OBJ << 48);
+    let this = bin_imm(fb, BinaryOp::Iadd, PTR, of, std::mem::offset_of!(BoundCallable, this) as i64);
+    Some([target, this, fb.load(PTR_MEM, of, args)])
+}
+
 /// The usual case of `Array.prototype.pop`.
 #[cfg(feature = "jit")]
 pub(crate) fn pop_word(
@@ -3035,13 +3064,13 @@ fn text(fb: &mut FunctionBuilder, v: IrValue, miss: Block) -> IrValue {
 
 /// The unit at the number `at` (a word) of the string `this`, known to be ASCII.
 #[cfg(feature = "jit")]
-fn ascii_unit(fb: &mut FunctionBuilder, this: IrValue, at: IrValue, miss: Block) -> IrValue {
+fn ascii_unit(fb: &mut FunctionBuilder, this: IrValue, at: IrValue, past: Block, miss: Block) -> IrValue {
     let header = text(fb, this, miss);
     let num = is_num_bits(fb, at);
     guard(fb, num, miss);
     let at = fb.convert(ConvOp::Bitcast, Type::F64, at);
     let at = fb.index_from_f64(at, PTR, miss);
-    lumen_vm::bytecode::jit::text::ascii_at(fb, header, at, super::mem::str(), miss)
+    lumen_vm::bytecode::jit::text::ascii_at(fb, header, at, super::mem::str(), past, miss)
 }
 
 /// The usual case of `String.prototype.charCodeAt` and `codePointAt`.
@@ -3056,7 +3085,7 @@ pub(crate) fn unit_word(
     if PTR != Type::I64 {
         return None;
     }
-    let unit = ascii_unit(fb, this, at, miss);
+    let unit = ascii_unit(fb, this, at, miss, miss);
     let n = fb.convert(ConvOp::FromSint, Type::F64, unit);
     Some(fb.convert(ConvOp::Bitcast, Type::I64, n))
 }
@@ -3070,11 +3099,28 @@ pub(crate) fn character_word(
     [this, at, _]: [IrValue; 3],
     miss: Block,
 ) -> Option<IrValue> {
-    const { assert!(std::mem::size_of::<Option<crate::lstr::LStr>>() == std::mem::size_of::<usize>()) };
     if PTR != Type::I64 {
         return None;
     }
-    let unit = ascii_unit(fb, this, at, miss);
+    let unit = ascii_unit(fb, this, at, miss, miss);
+    Some(unit_text(fb, view, unit, miss))
+}
+
+/// `TextSteps::at`.
+#[cfg(feature = "jit")]
+pub(crate) fn step_character(fb: &mut FunctionBuilder, view: *const u8, [text, index]: [IrValue; 2], past: Block, miss: Block) -> Option<IrValue> {
+    if PTR != Type::I64 {
+        return None;
+    }
+    let at = fb.convert(ConvOp::Bitcast, Type::I64, index);
+    let unit = ascii_unit(fb, text, at, past, miss);
+    Some(unit_text(fb, view, unit, miss))
+}
+
+/// The word of the string of the unit `unit`, which is below 256.
+#[cfg(feature = "jit")]
+fn unit_text(fb: &mut FunctionBuilder, view: *const u8, unit: IrValue, miss: Block) -> IrValue {
+    const { assert!(std::mem::size_of::<Option<crate::lstr::LStr>>() == std::mem::size_of::<usize>()) };
     use crate::interpreter::Interp;
     use std::mem::offset_of;
     let made = View::at(view).lang + offset_of!(Interp, unit_strs);
@@ -3083,7 +3129,7 @@ pub(crate) fn character_word(
     let header = fb.load_with(PTR_MEM, place, 0, super::mem::str());
     let is = cmp_imm(fb, IntCC::Ne, PTR, header, 0);
     guard(fb, is, miss);
-    Some(bin_imm(fb, BinaryOp::Bor, Type::I64, header, PACK_STR as i64))
+    bin_imm(fb, BinaryOp::Bor, Type::I64, header, PACK_STR as i64)
 }
 
 /// `SortSpec::of`: the shape of the object at `gc`, which tells its prototype.

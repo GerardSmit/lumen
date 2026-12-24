@@ -1,0 +1,39 @@
+//! Operations that compiled code has forms of its own for do what they do in Node, whose output is kept beside
+//! the programs.
+use lumen_js::Completion;
+
+#[path = "support/mode.rs"]
+mod mode;
+use mode::Mode;
+
+fn check(name: &str, program: &str, expected: &str) {
+    let modes = [
+        Mode::Bytecode,
+        #[cfg(feature = "jit")]
+        Mode::Hot,
+        #[cfg(feature = "jit")]
+        Mode::Eager,
+    ];
+    for mode in modes {
+        let mut engine = mode.engine(0);
+        let script = format!("const printed = [], console = {{ log(text) {{ printed.push(text); }} }};\n{program}");
+        for (source, wanted) in [(script.as_str(), None), ("printed.join('\\n').trimEnd()", Some(expected.trim_end()))] {
+            match engine.eval(source, false).unwrap() {
+                Completion::Value(value) => assert_eq!(wanted.unwrap_or(&value), value, "{name}, {mode:?}"),
+                Completion::Throw { name: error, message } => panic!("{name}, {mode:?}: {error}: {message}"),
+            }
+        }
+    }
+}
+
+macro_rules! programs {
+    ($($name:ident)*) => {$(
+        #[test]
+        fn $name() {
+            let program = include_str!(concat!("fixtures/compiled/", stringify!($name), ".js"));
+            check(stringify!($name), program, include_str!(concat!("fixtures/compiled/", stringify!($name), ".txt")));
+        }
+    )*};
+}
+
+programs! { bound_functions iterators setters text_parts truths }

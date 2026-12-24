@@ -407,9 +407,9 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         if !self.on_words.entered {
             self.find_slots();
         }
-        for k in a + 1..a + i.b() {
-            *s.env.get_mut(k)? = Slot::Unknown;
-        }
+        // An instruction that is no call makes it behind the registers.
+        let beyond = s.env.len();
+        s.env[(a + 1).min(beyond)..(a + i.b()).min(beyond)].fill(Slot::Unknown);
         s.reads.clear();
         s.fresh = true;
         if i.c() == 2 && self.live_at(body, next).contains(a) {
@@ -419,7 +419,9 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             let on = self.fb.create_block();
             self.release_word(result, words, on);
             self.fb.switch_to_block(on);
-            *s.env.get_mut(a)? = Slot::Unknown;
+            if let Some(slot) = s.env.get_mut(a) {
+                *slot = Slot::Unknown;
+            }
         }
         Some(Flow::Next)
     }

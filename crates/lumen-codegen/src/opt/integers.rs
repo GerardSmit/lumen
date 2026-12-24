@@ -76,8 +76,16 @@ fn reach_within(f: &Function, cfg: &Cfg, v: Value, depth: u32, open: &mut Vec<Va
                     break;
                 };
                 for c in f.inst(t).successors() {
-                    if c.block == b && f.resolve(c.args[k as usize]) != v && most != NONE {
-                        most = most.max(reach_within(f, cfg, c.args[k as usize], depth - 1, open, left));
+                    if c.block != b || most == NONE {
+                        continue;
+                    }
+                    // (A parameter that the ways to its block do not give a value yet.)
+                    let Some(&arg) = c.args.get(k as usize) else {
+                        most = NONE;
+                        continue;
+                    };
+                    if f.resolve(arg) != v {
+                        most = most.max(reach_within(f, cfg, arg, depth - 1, open, left));
                     }
                 }
             }

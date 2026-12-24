@@ -48,6 +48,7 @@ use alloc::alloc::{alloc, dealloc, Layout};
 use alloc::vec::Vec;
 use core::cell::Cell;
 use core::ptr::NonNull;
+use lumen_common::short_bytes::copy_short;
 
 #[repr(C, align(8))]
 pub(super) struct Header {
@@ -300,7 +301,7 @@ impl StrCore {
                 spare: Cell::new(0),
             });
             let data = (p.as_ptr() as *mut u8).add(HDR);
-            core::ptr::copy_nonoverlapping(content.as_ptr(), data, content.len());
+            copy_short(content.as_ptr(), data, content.len());
             Some(StrCore { p })
         }
     }
@@ -422,13 +423,18 @@ impl StrCore {
     /// The parts concatenated in one allocation. None when it is too large or memory ran out.
     pub fn try_concat_n(parts: &[&[u8]]) -> Option<StrCore> {
         let total = parts.iter().try_fold(0usize, |sum, p| sum.checked_add(p.len()))?;
-        StrCore::try_filled(total, |out| {
-            let mut at = 0;
-            for p in parts {
-                out[at..at + p.len()].copy_from_slice(p);
-                at += p.len();
-            }
-        })
+        let s = StrCore::try_alloc(b"", u32::try_from(total).ok()?)?;
+        let mut at = (s.p.as_ptr() as *mut u8).wrapping_add(HDR);
+        let mut ascii = true;
+        for p in parts {
+            // SAFETY: the buffer has room for all of the parts and nothing else refers to it yet.
+            unsafe { copy_short(p.as_ptr(), at, p.len()) };
+            at = at.wrapping_add(p.len());
+            ascii &= p.is_ascii();
+        }
+        s.hdr().len.set(total as u32);
+        s.and_ascii(ascii);
+        Some(s)
     }
 
     /// A string of `len` bytes that `fill` writes, in one allocation. None when it is too large
@@ -863,7 +869,7 @@ impl StrCore {
         }
         unsafe {
             let data = (self.p.as_ptr() as *mut u8).add(HDR);
-            copy_small(data.add(len), x.as_ptr(), n);
+            copy_short(x.as_ptr(), data.add(len), n);
         }
         h.len.set((len + n) as u32);
         h.spare.set(0);
@@ -936,26 +942,6 @@ impl StrCore {
         s.hdr().len.set(need as u32);
         s.and_ascii(x.is_ascii());
         s
-    }
-}
-
-/// `copy_nonoverlapping` with fixed-size copies for the tiny appends that dominate string
-/// building (no `memcpy` call for up to 8 bytes).
-#[inline(always)]
-#[cfg(feature = "hosted")]
-unsafe fn copy_small(dst: *mut u8, src: *const u8, n: usize) {
-    match n {
-        0 => {}
-        1 => *dst = *src,
-        2..=3 => {
-            core::ptr::copy_nonoverlapping(src, dst, 2);
-            core::ptr::copy_nonoverlapping(src.add(n - 2), dst.add(n - 2), 2);
-        }
-        4..=8 => {
-            core::ptr::copy_nonoverlapping(src, dst, 4);
-            core::ptr::copy_nonoverlapping(src.add(n - 4), dst.add(n - 4), 4);
-        }
-        _ => core::ptr::copy_nonoverlapping(src, dst, n),
     }
 }
 

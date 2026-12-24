@@ -1448,15 +1448,6 @@ impl Interp {
 
     /// GetIterator: returns (iterator, next-method).
     pub(crate) fn get_iterator(&mut self, v: &Value) -> Result<(Value, Value), Abrupt> {
-        // A primitive string iterates by code point (it has no own @@iterator method here).
-        if let Value::Str(s) = v {
-            let chars: Vec<Value> = s
-                .chars()
-                .map(|c| Value::from_string(c.to_string()))
-                .collect();
-            let arr = self.make_array(chars);
-            return self.get_iterator(&arr);
-        }
         // A pristine Array: `@@iterator` is the intrinsic `values` (no user code runs to find or
         // call it) — build its iterator directly and hand back the intrinsic `next`.
         if let Value::Obj(o) = v {
@@ -1495,7 +1486,7 @@ impl Interp {
         next: &Value,
     ) -> Result<Option<Value>, Abrupt> {
         // The intrinsic Array Iterator `next`: step without the call or its result object.
-        if let Value::Obj(nf) = next {
+        if let (Value::Obj(nf), false) = (next, crate::builtins::is_generator(iter)) {
             if self.is_array_iter_next(nf) {
                 if let Some(step) = self.array_iter_step_fast(iter) {
                     return Ok(step);
@@ -1514,7 +1505,13 @@ impl Interp {
                 return Ok(step);
             }
         }
-        let res = self.call(next.clone(), iter.clone(), &[])?;
+        let res = match crate::builtins::generator_step(self, iter, next) {
+            Some(step) => match step.map_err(Abrupt::Throw)? {
+                Ok(step) => return Ok(step),
+                Err(res) => res,
+            },
+            None => self.call(next.clone(), iter.clone(), &[])?,
+        };
         if !matches!(res, Value::Obj(_)) {
             return Err(self.throw("TypeError", "iterator result is not an object"));
         }
@@ -5425,7 +5422,7 @@ impl Interp {
             // A bound-function parent constructs through its target with the bound arguments
             // prepended (BoundFunction [[Construct]]).
             Callable::Bound(bound) => {
-                let mut all = bound.args.clone();
+                let mut all = bound.args.to_vec();
                 all.extend_from_slice(args);
                 self.run_constructor_on(&Value::Obj(bound.target), this, &all)
             }

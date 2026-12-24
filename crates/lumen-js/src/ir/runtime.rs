@@ -6,6 +6,7 @@
 //!
 //! An iterator lives in a register as a record that no script can reach: the iterator, its `next`
 //! method and a state (see [`record`]).
+use crate::builtins::array_iterator::{iterator_at, place_of};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -90,6 +91,10 @@ pub(crate) mod code {
     /// undefined. The index is `true` once the loop is over. With `c` set, `R(a)` alone is always a
     /// record, for `yield*`.
     pub const ITERATE: u8 = ext::IR + 20;
+    /// Failures of a loop that calls its iterator.
+    pub const NOT_ITERABLE: u32 = 1;
+    pub const NO_ITERATOR: u32 = 2;
+    pub const NO_RESULT: u32 = 3;
     /// `c` of an [`ITERATE`] that makes a record of the iterator.
     pub const ITERATE_RECORD: u8 = 1;
     /// `c` of an [`ITERATE`] whose source is not read again: this and the number of the registers in
@@ -780,12 +785,10 @@ unsafe extern "C" fn iterate_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs
     let (a, b) = (a_of(w), b_of(w));
     let regs = regs as *mut Value;
     let src = &*regs.add(b);
-    let Value::Obj(o) = src else { return 1 };
     if i.terminating {
         return 1;
     }
-    let held = || held_by_loop(p, a, c_of(w), o, |r| &*regs.add(r));
-    let Some((iterator, position)) = loop_of(i, o, held) else { return 1 };
+    let Some((iterator, position)) = started(i, src, |o| held_by_loop(p, a, c_of(w), o, |r| &*regs.add(r))) else { return 1 };
     *regs.add(a) = iterator;
     *regs.add(a + 1) = position;
     0
@@ -863,10 +866,24 @@ pub(crate) fn appends(insn: &lumen_vm::bytecode::Insn) -> Option<(u8, u8, u8)> {
 pub(crate) unsafe extern "C" fn next_leaf(lang: *mut u8, at: *mut u8, to: *mut u8) -> u32 {
     let i = &(*(lang as *mut JsLang)).0;
     let at = at as *mut Value;
-    let Some(step) = next_fast(i, &*at, &mut *at.add(1)) else { return 2 };
+    let Some(step) = next_fast(i, &*at, &mut *at.add(1)) else {
+        if !asked(&*at.add(1)) {
+            return 2;
+        }
+        *(to as *mut Value) = Value::Undefined;
+        return 3;
+    };
     let has = step.is_some();
     *(to as *mut Value) = step.unwrap_or(Value::Undefined);
     u32::from(has)
+}
+
+/// Where a loop over the characters of `text` starts. Its steps are quick once it is known what it is made of.
+fn first_character(text: &crate::lstr::LStr) -> f64 {
+    if !text.ascii_hint() && text.as_str().is_ascii() {
+        text.mark_ascii();
+    }
+    0.0
 }
 
 /// `SequenceSpec::start_entries`.
@@ -876,8 +893,13 @@ pub(crate) unsafe extern "C" fn next_leaf(lang: *mut u8, at: *mut u8, to: *mut u
 #[cfg(feature = "jit")]
 pub(crate) unsafe extern "C" fn word_start(lang: *mut u8, over: u64) -> f64 {
     let over = crate::builtins::collections::borrowed(over);
-    let Value::Obj(o) = &*over else { return f64::NAN };
-    crate::bytecode::iter_fast::coll_ok(&(*(lang as *const JsLang)).0, o).map_or(f64::NAN, |kind| LoopAt::start(kind).number())
+    let i = &(*(lang as *const JsLang)).0;
+    let o = match &*over {
+        Value::Obj(o) => o,
+        Value::Str(text) if crate::bytecode::iter_fast::text_ok(i) => return first_character(text),
+        _ => return f64::NAN,
+    };
+    crate::bytecode::iter_fast::coll_ok(i, o).map_or(f64::NAN, |kind| LoopAt::start(kind).number())
 }
 
 /// How many handles of `o` the registers `reg` of a frame of `p` have that nothing reads after the
@@ -887,6 +909,17 @@ fn held_by_loop<'a>(p: &lumen_vm::bytecode::Proto<JsLang>, a: usize, c: usize, o
     let Some(live) = live else { return 0 };
     let read = |r: usize| r != a && r != a + 1 && live[r >> 6] >> (r & 63) & 1 != 0;
     (0..usize::from(p.max_stack).min(256)).filter(|&r| !read(r) && matches!(reg(r), Value::Obj(x) if Gc::ptr_eq(x, o))).count()
+}
+
+/// What [`code::ITERATE`] leaves for a loop over `v`. Without a position, the loop asks the value for an
+/// iterator itself.
+fn started(i: &Interp, v: &Value, held: impl Fn(&Gc) -> usize) -> Option<(Value, Value)> {
+    match v {
+        Value::Obj(o) => Some(loop_of(i, o, || held(o)).unwrap_or_else(|| (v.clone(), Value::Undefined))),
+        Value::Str(text) if crate::bytecode::iter_fast::text_ok(i) => Some((v.clone(), Value::Num(first_character(text)))),
+        Value::Str(_) => Some((v.clone(), Value::Undefined)),
+        _ => None,
+    }
 }
 
 /// What a loop over `o` goes over and its position there, when it finds nothing but what the language
@@ -981,9 +1014,26 @@ fn element(array: &Value, index: f64) -> Option<Option<Value>> {
     Some(Some(e.value())).filter(|v| !matches!(v, Some(Value::Empty)))
 }
 
+/// What the step of an array iterator of this kind gives at `place`, where `v` is.
+#[inline(always)]
+fn given_at(i: &Interp, place: f64, v: Value, kind: u8) -> Value {
+    match kind {
+        0 => v,
+        1 => Value::Num(place),
+        _ => i.make_array_iter([Value::Num(place), v].into_iter()),
+    }
+}
+
+/// [`lumen_vm::bytecode::Lang::asks`]: the iterator has a `next` that the language does not step itself.
+#[inline(always)]
+pub(crate) fn asked(position: &Value) -> bool {
+    matches!(position, Value::Obj(next) if !crate::builtins::steps_itself(next))
+}
+
 /// [`lumen_vm::bytecode::Lang::next_value_fast`] for the iterator of [`code::ITERATE`].
-/// The position is the index in an array, a [`LoopAt`] in a Map or Set, null for an iterator of
-/// those whose `next` is the built-in one, and `true` once it is done.
+/// The position is the index in an array or a text, a [`LoopAt`] in a Map or Set, null for an iterator of
+/// those whose `next` is the built-in one, the function `next` of another iterator, and `true` once it
+/// is done.
 #[inline(always)]
 pub(crate) fn next_fast(i: &Interp, iterator: &Value, position: &mut Value) -> Option<Option<Value>> {
     let index = match position {
@@ -1004,14 +1054,27 @@ pub(crate) fn next_fast(i: &Interp, iterator: &Value, position: &mut Value) -> O
             return Some(step);
         }
         Value::Bool(true) => return Some(None),
+        Value::Obj(next) => {
+            let step = crate::builtins::quick_step(i, next, iterator)?;
+            if step.is_none() {
+                *position = Value::Bool(true);
+            }
+            return Some(step);
+        }
         _ => return None,
     };
-    let value = element(iterator, index)?;
+    if let Value::Str(text) = iterator {
+        let step = crate::builtins::character_at(text, index as usize);
+        *position = step.as_ref().map_or(Value::Bool(true), |(_, next)| Value::Num(*next as f64));
+        return Some(step.map(|(character, _)| character));
+    }
+    let (place, kind) = place_of(index);
+    let value = element(iterator, place)?;
     *position = match value {
         Some(_) => Value::Num(index + 1.0),
         None => Value::Bool(true),
     };
-    Some(value)
+    Some(value.map(|v| given_at(i, place, v, kind)))
 }
 
 /// The next value of the iterator that [`code::ITERATE`] put in slots `at` and `at + 1`, `None` once
@@ -1022,37 +1085,28 @@ pub(crate) fn step(l: &mut JsLang, th: &mut Thread<JsLang>, at: usize) -> Result
         th.window_mut(at + 1, at + 2)[0] = position;
         return Ok(value);
     }
-    let Value::Num(index) = position else { return step_record(l, &iterator) };
+    let Value::Num(index) = position else {
+        // One that fails is done.
+        th.window_mut(at + 1, at + 2)[0] = Value::Bool(true);
+        let r = l.0.iterator_step(&iterator, &position);
+        let step = l.lift(r)?;
+        if step.is_some() {
+            th.window_mut(at + 1, at + 2)[0] = position;
+        }
+        return Ok(step);
+    };
     // A hole or an accessor element, which the Array Iterator reads with [[Get]].
+    let (place, kind) = place_of(index);
     let r = l.0.get_member(&iterator, "length").and_then(|len| {
-        if !matches!(len, Value::Num(n) if index < n) {
+        if !matches!(len, Value::Num(n) if place < n) {
             return Ok(None);
         }
-        l.0.get_member(&iterator, &(index as u64).to_string()).map(Some)
+        let v = if kind == 1 { Value::Undefined } else { l.0.get_member(&iterator, &(place as u64).to_string())? };
+        Ok(Some(given_at(&l.0, place, v, kind)))
     });
     let after = if matches!(r, Ok(Some(_))) { Value::Num(index + 1.0) } else { Value::Bool(true) };
     th.window_mut(at + 1, at + 2)[0] = after;
     r.map_err(|e| l.abrupt(e))
-}
-
-/// The next value of iterator record `rec`, `None` once it is done. An error from the iterator
-/// finishes it.
-fn step_record(l: &mut JsLang, rec: &Value) -> Result<Option<Value>, Value> {
-    let Some([iterator, next, state]) = record(rec) else { return Err(not_an_iterator(l)) };
-    if done(&state) {
-        return Ok(None);
-    }
-    match l.0.iterator_step(&iterator, &next) {
-        Ok(Some(v)) => Ok(Some(v)),
-        Ok(None) => {
-            set_state(rec, Value::Bool(true));
-            Ok(None)
-        }
-        Err(e) => {
-            set_state(rec, Value::Bool(true));
-            Err(l.abrupt(e))
-        }
-    }
 }
 
 fn not_an_iterator(l: &mut JsLang) -> Value {
@@ -1639,6 +1693,9 @@ pub(crate) fn run(l: &mut JsLang, th: &mut Thread<JsLang>, cx: &ExtCtx<'_, JsLan
             let (kind, message) = match aux {
                 lumen_vm::aot_abi::MISSING => ("ReferenceError", "invalid reference"),
                 lumen_vm::aot_abi::BOUNDS => ("RangeError", "index out of range"),
+                code::NOT_ITERABLE => ("TypeError", "value is not iterable"),
+                code::NO_ITERATOR => ("TypeError", "@@iterator returned a non-object"),
+                code::NO_RESULT => ("TypeError", "iterator result is not an object"),
                 _ => ("TypeError", "invalid operation"),
             };
             return Err(error(l, kind, message));
@@ -1699,49 +1756,45 @@ pub(crate) fn run(l: &mut JsLang, th: &mut Thread<JsLang>, cx: &ExtCtx<'_, JsLan
         }
         code::ITERATE => {
             let kept_record = c == usize::from(code::ITERATE_RECORD);
-            let found = match th.slot(base + b) {
-                Value::Obj(o) if !kept_record => {
-                    loop_of(&l.0, o, || held_by_loop(cx.proto, a, c, o, |r| th.slot(base + r)))
-                }
-                _ => None,
+            let found = match kept_record {
+                false => started(&l.0, th.slot(base + b), |o| held_by_loop(cx.proto, a, c, o, |r| th.slot(base + r))),
+                true => None,
             };
             let (iterator, position) = match found {
                 Some(found) => found,
                 None => {
                     let r = l.0.get_iterator(&reg(th, b));
                     let (iterator, next) = l.lift(r)?;
-                    if !kept_record && l.0.is_coll_cursor(&iterator, &next) {
-                        (iterator, Value::Null)
-                    } else {
-                        (new_record([iterator, next, Value::Bool(false)]), Value::Undefined)
+                    if kept_record {
+                        th.set_slot(base + a, new_record([iterator, next, Value::Bool(false)]));
+                        return Ok(ExtFlow::Next);
                     }
+                    (iterator, if next.is_callable() { next } else { Value::Undefined })
                 }
             };
+            #[cfg(feature = "jit")]
+            cx.proto.jit.note_start::<JsLang>(cx.pc + cx.insn.len as usize - 1, &iterator, &position);
             th.set_slot(base + a, iterator);
-            if !kept_record {
-                th.set_slot(base + a + 1, position);
-            }
+            th.set_slot(base + a + 1, position);
         }
         code::CLOSE => {
             let (iterator, position) = (reg(th, a), reg(th, a + 1));
             let (mut value, mut called) = (Value::Undefined, false);
-            let open = match (&position, record(&iterator)) {
+            let open = match &position {
                 // The loop made no iterator: one with a `return` to call gets one now.
-                (Value::Num(at), _) if crate::bytecode::iter_fast::closes_free(&l.0, &iterator, *at) => None,
-                (Value::Num(at), _) => Some(match (LoopAt::of(*at), &iterator) {
+                Value::Num(at) if crate::bytecode::iter_fast::closes_free(&l.0, &iterator, *at) => None,
+                Value::Num(at) => Some(match (LoopAt::of(*at), &iterator) {
                     (Some(at), Value::Obj(over)) => at.cursor(&l.0, over),
-                    _ => l.0.new_array_iterator(&iterator),
+                    (_, Value::Str(_)) => {
+                        let r = l.0.get_iterator(&iterator);
+                        l.lift(r)?.0
+                    }
+                    _ => iterator_at(&l.0, &iterator, *at),
                 }),
-                (Value::Null, _) => Some(iterator.clone()),
-                (Value::Undefined, Some([own, _, state])) if !done(&state) => {
-                    set_state(&iterator, Value::Bool(true));
-                    Some(own)
-                }
-                _ => None,
+                Value::Bool(_) => None,
+                _ => Some(iterator.clone()),
             };
-            if matches!(position, Value::Num(_) | Value::Null) {
-                th.set_slot(base + a + 1, Value::Bool(true));
-            }
+            th.set_slot(base + a + 1, Value::Bool(true));
             if let Some(iterator) = open {
                 if aux == 0 {
                     let r = l.0.iterator_close_normal(&iterator);

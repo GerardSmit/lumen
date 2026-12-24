@@ -1155,7 +1155,7 @@ pub struct Interp {
     /// [`Interp::deferred_microtasks`].
     #[cfg_attr(not(feature = "embed"), allow(dead_code))]
     pub(crate) deferred_microtask_queue: Option<Rc<RefCell<Vec<Value>>>>,
-    /// Live generator coroutines, keyed by the generator object's pointer (see [`crate::coroutine`]).
+    /// Coroutines of async generators, keyed by the generator object's pointer (see [`crate::coroutine`]).
     pub(crate) generators: crate::fasthash::FastMap<usize, crate::coroutine::Coroutine>,
     /// Live-object count above which the next allocation safe point runs the cycle collector.
     pub(crate) gc_next: i64,
@@ -2019,7 +2019,7 @@ impl Interp {
             strict: false,
             depth: 0,
             depth_limit: 0,
-            unit_strs: [const { None }; 256],
+            unit_strs: std::array::from_fn(|unit| (unit < 128).then(|| crate::jstr::unit_lstr(unit as u16))),
             number_texts: lumen_common::memo::Memo::new(),
             #[cfg(feature = "compiler")]
             joined_texts: lumen_common::memo::Memo::new(),
@@ -3146,9 +3146,8 @@ impl Interp {
         self.ta_len(&info)?.checked_mul(info.kind.elsize())
     }
 
-    /// Build the generator/iterator object whose `next`/`return`/`throw` drive its coroutine (stored
-    /// separately in `self.generators`).
-    fn make_generator(&mut self, is_async: bool, gen_proto: Option<Value>) -> Value {
+    /// Build the generator/iterator object whose `next`/`return`/`throw` drive its coroutine `body`.
+    fn make_generator(&mut self, is_async: bool, gen_proto: Option<Value>, body: crate::coroutine::Coroutine) -> Value {
         // GetPrototypeFromConstructor: the instance's [[Prototype]] is the generator function's
         // `.prototype` (which chains to %GeneratorPrototype% / %AsyncGeneratorPrototype%, where
         // next/return/throw and @@asyncIterator live), else the intrinsic directly.
@@ -3162,7 +3161,16 @@ impl Interp {
             _ => self.extra_protos.get(intrinsic).cloned(),
         }
         .or_else(|| Some(self.object_proto.clone()));
-        Value::Obj(Object::new(proto))
+        let o = Object::new(proto);
+        if is_async {
+            // The reactions of the promises that it awaits know it by its address.
+            self.gc_pin(&o);
+            self.generators.insert(Gc::as_ptr(&o) as usize, body);
+            self.async_gens.insert(Gc::as_ptr(&o) as usize);
+        } else {
+            o.borrow_mut().call = Callable::Generator(crate::coroutine::Suspended::new(body));
+        }
+        Value::Obj(o)
     }
 
     /// Execute a thread-affine host call on the realm's owning native thread. Async
@@ -5037,10 +5045,8 @@ impl Interp {
     }
 
     /// The setter `o.<name> = v` calls, from the site's setter states (`IC_GETTER` on a set site),
-    /// or by filling one when the receiver is a plain object without an own `name`
-    /// whose immediate prototype holds `name` as an accessor with a setter: the shape of a class
-    /// instance and an accessor (a decorated `accessor` field) on its class's prototype.
-    fn try_ic_setter(
+    /// or by filling one when plain objects lead to an accessor with a setter.
+    pub(crate) fn try_ic_setter(
         &self,
         o: &Gc,
         name: &str,
@@ -5060,37 +5066,40 @@ impl Interp {
             return None;
         }
         let kinds = Kinds::with(name);
-        let b = o.try_borrow().ok()?;
-        if !b.is_plain(kinds) || b.props.slot_of(name).is_some() {
-            return None;
+        let mut cur = head;
+        let mut shapes = [0; 4];
+        let mut flag = 0;
+        for depth in 0..shapes.len() {
+            // SAFETY: `o` keeps every object of the chain alive, and nothing here changes one.
+            let b = unsafe { &*cur }.try_borrow().ok()?;
+            if !b.is_plain(kinds) {
+                return None;
+            }
+            shapes[depth] = b.props.shape();
+            if !Kinds::ORDINARY.has(b.exotic) {
+                flag = IC_ARRAYS;
+            }
+            let Some(slot) = b.props.slot_of(name) else {
+                cur = Gc::as_ptr(b.proto.as_ref()?);
+                continue;
+            };
+            let p = b.props.entry_at(slot)?;
+            let setter = p.accessor().then(|| p.setter().cloned())??;
+            self.ic_insert(
+                cache,
+                IcState {
+                    depth: depth as u8 | IC_GETTER,
+                    slot: slot as u32,
+                    recv_shape: shapes[0],
+                    holder_shape: shapes[depth],
+                    mid_ok: flag | (depth >= 2) as u8 | ((depth >= 3) as u8) << 1,
+                    mid_shape: if depth >= 2 { shapes[1] } else { 0 },
+                    mid2_shape: if depth >= 3 { shapes[2] } else { 0 },
+                },
+            );
+            return Some(setter);
         }
-        let recv_shape = b.props.shape();
-        let receiver = b.exotic;
-        let proto = b.proto.clone()?;
-        drop(b);
-        let pb = proto.try_borrow().ok()?;
-        if !pb.is_plain(kinds) {
-            return None;
-        }
-        let slot = pb.props.slot_of(name)?;
-        let p = pb.props.entry_at(slot)?;
-        if !p.accessor() {
-            return None;
-        }
-        let setter = p.setter().cloned()?;
-        self.ic_insert(
-            cache,
-            IcState {
-                depth: 1 | IC_GETTER,
-                slot: slot as u32,
-                recv_shape,
-                holder_shape: pb.props.shape(),
-                mid_ok: if Kinds::ORDINARY.has(receiver) && Kinds::ORDINARY.has(pb.exotic) { 0 } else { IC_ARRAYS },
-                mid_shape: 0,
-                mid2_shape: 0,
-            },
-        );
-        Some(setter)
+        None
     }
 
     /// The `SetProp` inline-cache fast path; `false` means "take the slow path". Writes cache
@@ -7611,6 +7620,7 @@ impl Interp {
             | Callable::Entries(_)
             | Callable::Slot(_)
             | Callable::Pattern(_)
+            | Callable::Generator(_)
             | Callable::Cursor(_) => {
                 Err(self.throw("TypeError", "value is not a function"))
             }
@@ -7618,7 +7628,7 @@ impl Interp {
                 .dispatch_native(&call, this, args)
                 .map_err(Abrupt::Throw),
             Callable::Bound(bound) => {
-                let mut all = bound.args.clone();
+                let mut all = bound.args.to_vec();
                 all.extend_from_slice(args);
                 self.call(Value::Obj(bound.target), bound.this, &all)
             }
@@ -8817,15 +8827,7 @@ impl Interp {
                 }
             };
         coro.set_frame(self.resume_frame_for(&frame_func, false));
-        let obj = self.make_generator(is_async, gen_proto);
-        if let Value::Obj(o) = &obj {
-            self.gc_pin(o);
-            self.generators.insert(Gc::as_ptr(o) as usize, coro);
-            if is_async {
-                self.async_gens.insert(Gc::as_ptr(o) as usize);
-            }
-        }
-        Ok(obj)
+        Ok(self.make_generator(is_async, gen_proto, coro))
     }
 
     /// Start an async function: spawn its coroutine, return a promise that settles when the body
@@ -9354,7 +9356,7 @@ impl Interp {
                 r
             }
             Callable::Bound(bound) => {
-                let mut all = bound.args.clone();
+                let mut all = bound.args.to_vec();
                 all.extend_from_slice(args);
                 // BoundFunction [[Construct]]: if new.target is the bound function itself, use the
                 // bound target as new.target instead.
@@ -9374,6 +9376,7 @@ impl Interp {
             | Callable::Entries(_)
             | Callable::Slot(_)
             | Callable::Pattern(_)
+            | Callable::Generator(_)
             | Callable::Cursor(_)
             | Callable::Resolver(..)
             | Callable::WrappedShadow(_)

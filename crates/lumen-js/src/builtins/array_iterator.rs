@@ -96,6 +96,44 @@ fn next<const FAST: bool>(i: &mut Interp, this: Value, _args: &[Value]) -> Resul
     })
 }
 
+/// What an Array Iterator that nothing else looks at goes over and the position of a loop there, when that
+/// is an ordinary array.
+#[cfg(feature = "jit")]
+pub(crate) fn loop_over(i: &Interp, o: &crate::value::Gc) -> Option<(Value, Value)> {
+    {
+        let b = o.try_borrow().ok()?;
+        let held = b.props.named_len() == 3 && b.props.contains("__ai_kind");
+        if !held || !super::quick::iterator_usual(i, b.proto.as_ref()?) {
+            return None;
+        }
+    }
+    let State { target, index, kind } = own_state(&Value::Obj(o.clone()))?;
+    let plain = target.as_obj()?.try_borrow().is_ok_and(|b| b.ic_plain.get() && matches!(b.exotic, Exotic::Array));
+    let more = *MORE.get(usize::from(kind))?;
+    plain.then(|| (target, Value::Num(index as f64 + more)))
+}
+
+/// What the position of a loop has more than the index, by the kind of iterator.
+pub(crate) const MORE: [f64; 3] = [0.0, lumen_vm::bytecode::PLACE, lumen_vm::bytecode::PLACED];
+
+/// The index and the kind of iterator that `position` tells.
+#[inline(always)]
+pub(crate) fn place_of(position: f64) -> (f64, u8) {
+    let index = position.floor();
+    let more = position - index;
+    (index, if more == MORE[0] { 0 } else if more == MORE[1] { 1 } else { 2 })
+}
+
+/// The iterator of `target` that goes on at `position`.
+pub(crate) fn iterator_at(i: &Interp, target: &Value, position: f64) -> Value {
+    let (index, kind) = place_of(position);
+    let iterator = super::make_array_iterator_pub(i, target.clone(), kind);
+    if let Value::Obj(o) = &iterator {
+        super::set_internal(o, "__ai_index", Value::Num(index));
+    }
+    iterator
+}
+
 /// Whether `f` is an intrinsic %ArrayIteratorPrototype%.next.
 pub(super) fn is_next(f: super::NativeFn) -> bool {
     f as usize == fast as super::NativeFn as usize

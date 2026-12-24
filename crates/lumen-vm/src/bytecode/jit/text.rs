@@ -24,9 +24,9 @@ pub fn guard_length(fb: &mut FunctionBuilder<'_>, text: Value, most: u32, flags:
 }
 
 /// The character `at` (an integer as wide as an address) of the string whose header is at `text`, as
-/// `I64`. To `miss` when there is none, when the string is not known to be ASCII, and when its bytes
-/// are not in one place yet.
-pub fn ascii_at(fb: &mut FunctionBuilder<'_>, text: Value, at: Value, flags: MemFlags, miss: Block) -> Value {
+/// `I64`. To `past` when there is none, and to `miss` when the string is not known to be ASCII and when its
+/// bytes are not in one place yet.
+pub fn ascii_at(fb: &mut FunctionBuilder<'_>, text: Value, at: Value, flags: MemFlags, past: Block, miss: Block) -> Value {
     let cap = fb.load_with(MemKind::I32, text, CAP_OFFSET as i32, flags);
     let test = |fb: &mut FunctionBuilder<'_>, bits: u32, want: u32| {
         let bits = fb.iconst(Type::I32, i64::from(bits as i32));
@@ -36,7 +36,7 @@ pub fn ascii_at(fb: &mut FunctionBuilder<'_>, text: Value, at: Value, flags: Mem
     };
     let kind = if PTR == Type::I64 { MemKind::I64U32 } else { MemKind::I32 };
     let len = fb.load_with(kind, text, LEN_OFFSET as i32, flags);
-    fb.guard_in_bounds(at, len, miss);
+    fb.guard_in_bounds(at, len, past);
 
     let [near, far, view, joined, found] = std::array::from_fn(|_| fb.create_block());
     let from = fb.append_block_param(found, PTR);
