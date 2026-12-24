@@ -115,9 +115,11 @@ pub const PACKED_PLAIN: usize = std::mem::offset_of!(PackedVec<NoSlot>, plain);
 pub const PACKED_FLAT: usize = std::mem::offset_of!(PackedVec<NoSlot>, flat);
 const _: () = assert!(std::mem::size_of::<Cell<bool>>() == 1);
 
+/// `n` slots, of which there are never more than a signed integer of 32 bits has: native code takes the
+/// position of an element for one.
 #[inline]
 fn u32_len(n: usize) -> u32 {
-    u32::try_from(n).expect("packed elements exceed u32 capacity")
+    i32::try_from(n).expect("packed elements exceed their capacity") as u32
 }
 
 impl<E: DenseSlot> PackedVec<E> {
@@ -362,8 +364,8 @@ impl<E: DenseSlot> PackedVec<E> {
             *self = Self {
                 ptr: unsafe { base.add(slack) },
                 len: u32_len(len),
-                cap: u32_len(fresh.capacity() - slack),
-                head: u32_len(slack),
+                cap: u32_len(fresh.capacity()) - slack as u32,
+                head: slack as u32,
                 plain: Cell::new(plain),
                 flat: Cell::new(flat),
                 inline: false,

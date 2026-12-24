@@ -467,6 +467,12 @@ impl Lang for JsLang {
     }
 
     #[cfg(feature = "jit")]
+    #[inline(always)]
+    fn compares(insn: &Insn) -> Option<(usize, usize)> {
+        matches!(insn.opcode(), ext::LOOSE_EQ | ext::LOOSE_NE).then(|| (insn.b(), insn.c()))
+    }
+
+    #[cfg(feature = "jit")]
     fn jit_ext(insn: &Insn) -> ExtJit {
         let (a, b, c) = (insn.a() as u8, insn.b() as u8, insn.c() as u8);
         match insn.opcode() {
@@ -1317,7 +1323,7 @@ impl Lang for JsLang {
 
     #[cfg(feature = "jit")]
     const JIT_SORT: Option<lumen_vm::bytecode::jit::SortSpec> =
-        Some(lumen_vm::bytecode::jit::SortSpec { tag: super::emit::TAG_OBJ, of: super::emit::layout::shape_at });
+        Some(lumen_vm::bytecode::jit::SortSpec { tag: super::emit::TAG_OBJ, of: super::emit::layout::shape_at, is_early: crate::value::is_early });
 
     #[cfg(feature = "jit")]
     fn jit_sorts(look: &Self::JitLook, pc: usize) -> &[(u32, lumen_vm::bytecode::jit::Known)] {
@@ -1713,7 +1719,9 @@ impl Lang for JsLang {
         key: Some(|view, p, k| unsafe { (*view.cast::<super::emit::layout::View>()).key(p, k) }),
         num: Some(lumen_vm::bytecode::jit::FieldNum {
             key: length_key,
+            tags: 1 << super::emit::TAG_OBJ | 1 << super::emit::TAG_STR,
             get: super::emit::layout::length,
+            get_here: super::emit::layout::length_here,
             get_native: Some(super::emit::layout::length_native),
             get_view: Some(super::emit::layout::length_view),
         }),

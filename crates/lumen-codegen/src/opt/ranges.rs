@@ -314,7 +314,7 @@ struct Facts {
     wholes: Vec<Value>,
     /// F64 values a test found to be at most this far from zero.
     small: Vec<(Value, i64)>,
-    /// The bits, as I64, of F64 values a test found to be no NaN.
+    /// F64 values a test found to be no NaN, and their bits as I64.
     ordered: Vec<Value>,
 }
 
@@ -354,13 +354,20 @@ impl Facts {
     fn halves(&self, f: &Function, v: Value) -> Option<Halves> {
         const SIGN: u64 = 1 << 63;
         let most = f64::INFINITY.to_bits();
-        let is = |v: Value| {
-            let v = f.resolve(v);
-            self.ordered.iter().rev().take(64).any(|&o| o == v)
-        };
-        if self.ordered.is_empty() || f.value_type(v) != Type::I64 {
+        if f.value_type(v) != Type::I64 {
             return None;
         }
+        let is = |v: Value| {
+            let v = f.resolve(v);
+            let made_of = match f.values[v.index()].def {
+                ValueDef::Result(i, 0) => match *f.inst(i) {
+                    InstData::Convert { op: ConvOp::Bitcast, arg, .. } => Some(arg),
+                    _ => None,
+                },
+                _ => None,
+            };
+            self.ordered.iter().rev().take(64).any(|&o| o == v) || made_of.is_some_and(|x| floats::no_nan(self, f, x, 2))
+        };
         let all = [(0, most), (SIGN, SIGN | most)];
         if is(v) {
             return Some(all);
@@ -384,7 +391,16 @@ impl Facts {
         use IntCC::*;
         let sign = sign_bit(cc, u64::MAX);
         let c = c ^ sign;
-        let [a, b] = self.halves(f, v)?.map(|(lo, hi)| {
+        // A number, with one NaN for any other.
+        let nan = super::usual_nan(f, f.resolve(v)).map(|(_, nan)| nan);
+        let all = match nan {
+            Some(_) => {
+                let most = f64::INFINITY.to_bits();
+                [(0, most), (1 << 63, 1 << 63 | most)]
+            }
+            None => self.halves(f, v)?,
+        };
+        let tell = |(lo, hi): (u64, u64)| {
             let (lo, hi) = (lo ^ sign, hi ^ sign);
             match cc {
                 Eq | Ne => (c < lo || c > hi).then_some(cc == Ne),
@@ -393,8 +409,9 @@ impl Facts {
                 Ugt | Sgt => (lo > c || hi <= c).then_some(lo > c),
                 Uge | Sge => (lo >= c || hi < c).then_some(lo >= c),
             }
-        });
-        a.filter(|_| a == b)
+        };
+        let [a, b] = all.map(tell);
+        a.filter(|_| a == b && nan.is_none_or(|n| tell((n, n)) == a))
     }
 
     /// Whether some bits of a word, `v`, cannot be the constant `c`: no word from there to where all its other
@@ -438,6 +455,21 @@ impl Facts {
         }
         self.values[out.index()] = r;
         self.signed[out.index()] = ends;
+    }
+
+    /// Record what the parameters of `b`, which is no loop's header, can be: any of what the ways into it pass.
+    fn meet(&mut self, f: &Function, cfg: &Cfg, b: Block) {
+        let calls = || cfg.preds[b.index()].iter().filter_map(|&p| f.terminator(p)).flat_map(|t| f.inst(t).successors()).filter(|c| c.block == b);
+        for (k, &v) in f.blocks[b.index()].params.iter().enumerate().filter(|(_, &v)| f.value_type(v).is_int()) {
+            let all = calls().map(|c| {
+                let a = f.resolve(c.args[k]);
+                (self.get(f, a), self.bounds(f, a))
+            });
+            if let Some((r, ends)) = all.reduce(|(r, x), (s, y)| (r.merge(s), (x.0.min(y.0), x.1.max(y.1)))) {
+                self.values[v.index()] = r;
+                self.signed[v.index()] = ends;
+            }
+        }
     }
 
     fn literal(&mut self, f: &Function, v: Value, bits: u64) {
@@ -657,6 +689,7 @@ impl Facts {
     fn result(&self, f: &Function, inst: Inst, ty: Type) -> Option<Range> {
         let range = |v| self.get(f, v);
         let r = match *f.inst(inst) {
+            InstData::Load { kind: MemKind::I64U32, .. } if f.mem_flags(inst).length => Range::new(0, i32::MAX as u64),
             InstData::Load { kind, .. } if !kind.is_signed() && kind.bytes() < 8 => {
                 Range::new(0, (1u64 << (kind.bytes() * 8)) - 1)
             }
@@ -845,6 +878,8 @@ pub(super) fn simplify(f: &mut Function, cfg: &Cfg, seeds: &[(Value, u64, u64)])
                     facts.constrain_signed(iv, lo, hi);
                 }
             }
+        } else {
+            facts.meet(f, cfg, b);
         }
         removed.clear();
         let mut k = 0;
@@ -909,6 +944,21 @@ pub(super) fn simplify(f: &mut Function, cfg: &Cfg, seeds: &[(Value, u64, u64)])
             }
             facts.define(f, inst);
             let r = facts.values[out.index()];
+            if let InstData::Convert { op: op @ (ConvOp::Sext | ConvOp::Uext), arg, .. } = *f.inst(inst) {
+                let low = match f.values[f.resolve(arg).index()].def {
+                    ValueDef::Result(i, 0) => f.inst(i).clone(),
+                    _ => InstData::Iconst { ty: Type::I32, imm: 0 },
+                };
+                let most = if op == ConvOp::Sext { i32::MAX as u64 } else { u32::MAX.into() };
+                if let InstData::Convert { op: ConvOp::Wrap, arg: whole, .. } = low {
+                    if facts.get(f, whole).hi <= most {
+                        f.replace_uses(out, f.resolve(whole));
+                        removed.push(inst);
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
             // The targets have the upper half of a natural number clear already.
             if let InstData::Convert { op: ConvOp::Sext, to, arg } = *f.inst(inst) {
                 if facts.get(f, arg).hi <= i32::MAX as u64 {

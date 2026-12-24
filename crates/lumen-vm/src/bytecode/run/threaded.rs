@@ -18,7 +18,7 @@ use super::super::insn::{a_of, b_of, c_of, d_of, e_of, op_of, Insn};
 #[cfg(feature = "jit")]
 use super::super::jit::Outcome;
 #[cfg(feature = "jit")]
-use super::super::jit::profile::{note_access, note_elem, note_kind, note_plain, note_receiver, note_step, note_way};
+use super::super::jit::profile::{note_access, note_compared, note_elem, note_kind, note_plain, note_receiver, note_step, note_way};
 use super::super::lang::Callee;
 use super::super::op::{ArithOp, CmpOp, Op, CMP_NEGATE, EXT_BASE, NIL_NULL};
 use super::super::thread::Thread;
@@ -100,8 +100,8 @@ impl<L: Lang> State<L> {
         self.upvals = cl.upvals.as_ptr();
         #[cfg(feature = "jit")]
         if self.feedback {
-            const { assert!(size_of::<super::super::jit::Sample>() * 2 == size_of::<u32>()) };
-            self.samples = cl.proto.jit.samples().expose_provenance().wrapping_sub(cl.proto.code.as_ptr().addr() / 2) + 1;
+            const { assert!(size_of::<super::super::jit::Sample>() == size_of::<u32>()) };
+            self.samples = cl.proto.jit.samples().expose_provenance().wrapping_sub(cl.proto.code.as_ptr().addr()) + 1;
         }
     }
 
@@ -128,7 +128,7 @@ impl<L: Lang> State<L> {
     #[cfg(feature = "jit")]
     #[inline(always)]
     unsafe fn sample(&self, next: Ip) -> Option<&Cell<super::super::jit::Sample>> {
-        let at = self.samples.wrapping_add(next.addr() / 2).wrapping_sub(1 + size_of::<super::super::jit::Sample>());
+        let at = self.samples.wrapping_add(next.addr()).wrapping_sub(1 + size_of::<super::super::jit::Sample>());
         (self.samples != 0).then(|| &*std::ptr::with_exposed_provenance(at))
     }
 }
@@ -306,7 +306,7 @@ unsafe fn branch<L: Lang>(taken: bool, by: isize, ip: Ip, regs: *mut L::Value, c
     if taken {
         #[cfg(feature = "jit")]
         if let Some(s) = (*st).sample(ip).filter(|_| L::BRANCH_FEEDBACK) {
-            note_way::<4>(s);
+            note_way::<8>(s);
         }
         next::<L>(ip.offset(by), regs, consts, st)
     } else {
@@ -316,6 +316,18 @@ unsafe fn branch<L: Lang>(taken: bool, by: isize, ip: Ip, regs: *mut L::Value, c
         }
         next::<L>(ip, regs, consts, st)
     }
+}
+
+/// The instruction before `ip` compares `x` and `y` for equality.
+#[inline(always)]
+unsafe fn compared<L: Lang>(st: *mut State<L>, ip: Ip, x: &L::Value, y: &L::Value) {
+    #[cfg(feature = "jit")]
+    if L::KIND_FEEDBACK {
+        if let Some(s) = (*st).sample(ip) {
+            note_compared::<L>(s, x, y);
+        }
+    }
+    let _ = (st, ip, x, y);
 }
 
 /// What a read of an element or a field gave, for native code.
@@ -477,6 +489,9 @@ ops! {
 
     compare<const OP: u8>(ip, regs, consts, st, w) {
         let dst = regs.add(a_of(w));
+        if OP < 2 {
+            compared::<L>(st, ip.add(1), &*regs.add(b_of(w)), &*regs.add(c_of(w)));
+        }
         if let (Some(p), Some(q), true) = (L::num(&*regs.add(b_of(w))), L::num(&*regs.add(c_of(w))), L::trivial(&*dst)) {
             dst.write(L::from_bool(cmp_op(OP).num(p, q)));
             return next(ip.add(1), regs, consts, st);
@@ -512,6 +527,9 @@ ops! {
 
     jump_cmp<const OP: u8>(ip, regs, consts, st, w) {
         let aux = *ip.add(1);
+        if OP < 2 {
+            compared::<L>(st, ip.add(2), &*regs.add(a_of(w)), &*regs.add((aux & 0xff) as usize));
+        }
         if let (Some(p), Some(q)) = (L::num(&*regs.add(a_of(w))), L::num(&*regs.add((aux & 0xff) as usize))) {
             let t = cmp_op(OP).num(p, q);
             return branch(t != (aux & CMP_NEGATE != 0), d_of(w), ip.add(2), regs, consts, st);
@@ -606,8 +624,8 @@ ops! {
         let lang = &mut *(*st).lang;
         let Some(v) = lang.get_field_fast(of, &*consts.add(key), (*(*st).proto).ic(ic)) else { return ip };
         #[cfg(feature = "jit")]
-        if let Some(s) = (*st).sample(to).filter(|_| L::JIT_FIELD.is_some()) {
-            note_receiver(s, lang.jit_is_view(of));
+        if let Some(s) = (*st).sample(to) {
+            note_receiver(s, &*lang, of);
         }
         note(st, to, &v);
         step::put::<L>(regs.add(a_of(w)), v);

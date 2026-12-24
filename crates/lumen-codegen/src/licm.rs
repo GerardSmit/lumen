@@ -134,6 +134,9 @@ impl Scratch {
 /// The instructions to hoist out of `lp`, in order, with their `hoisted` flags set. Constants
 /// are never hoisted alone: one moves only when a hoisted instruction uses it.
 fn analyze(func: &Function, cfg: &Cfg, lp: &Loop, s: &mut Scratch) -> Vec<Inst> {
+    if !lp.turns(func) {
+        return Vec::new();
+    }
     s.stamp += 1;
     let stamp = s.stamp;
     for &b in &lp.blocks {
@@ -169,7 +172,7 @@ fn analyze(func: &Function, cfg: &Cfg, lp: &Loop, s: &mut Scratch) -> Vec<Inst> 
                 let class = func.mem_flags(i).class;
                 let cell = func.cell(class);
                 let (base, at) = crate::opt::memory::address(func, addr, offset, cell);
-                stores.push((AliasSet::of(class), base, at, kind.bytes(), cell));
+                stores.push((func.writes(i), base, at, kind.bytes(), cell));
             } else if let Some((rest, (class, addr, offset, bytes))) = func.call_writes_at(i) {
                 let cell = func.cell(class);
                 let (base, at) = crate::opt::memory::address(func, addr, offset, cell);

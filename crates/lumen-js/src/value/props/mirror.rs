@@ -164,7 +164,7 @@ impl Props {
             self.elems.push(slot as u32);
             self.mirror_grow(pads, slot);
         } else {
-            self.has_far.set(true);
+            self.go_far();
         }
     }
 }

@@ -320,7 +320,8 @@ impl MemKind {
 
 /// A region of memory for alias analysis: accesses in two different known classes never overlap,
 /// except that [`AliasClass::HEAP`] contains the parts numbered [`AliasClass::HEAP_PARTS`]
-/// (disjoint from one another), which front ends use to tell apart kinds of heap memory.
+/// (disjoint from one another), which front ends use to tell apart kinds of heap memory, and one of
+/// these, [`AliasClass::FIELDS`], those numbered [`AliasClass::FIELD_PARTS`].
 /// [`AliasClass::UNKNOWN`] may overlap anything; the other predefined classes describe the JIT's
 /// memory, and front ends may number further disjoint regions up to [`AliasClass::LAST`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
@@ -338,9 +339,14 @@ impl AliasClass {
     /// What an engine keeps of the free memory for its objects. A call that writes anything may take
     /// some or give some back.
     pub const BOXES: AliasClass = AliasClass(31);
-    pub const LAST: u8 = 31;
+    pub const LAST: u8 = 63;
     /// The numbers of the parts of [`AliasClass::HEAP`].
     pub const HEAP_PARTS: std::ops::RangeInclusive<u8> = 16..=27;
+    /// The values of the fields of objects, a part of [`AliasClass::HEAP`].
+    pub const FIELDS: AliasClass = AliasClass(17);
+    /// The numbers of the parts of [`AliasClass::FIELDS`]: the fields with different names are never in
+    /// one place ([`crate::FunctionBuilder::field_part`]).
+    pub const FIELD_PARTS: std::ops::RangeInclusive<u8> = 32..=63;
 
     pub fn is_known(self) -> bool {
         self.0 != 0
@@ -360,28 +366,44 @@ impl AliasClass {
 /// A set of [`AliasClass`]es (bit `n` is class `n`); a set holding [`AliasClass::UNKNOWN`]
 /// is [`AliasSet::ALL`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct AliasSet(pub u32);
+pub struct AliasSet(pub u64);
 
 impl AliasSet {
     pub const NONE: AliasSet = AliasSet(0);
-    pub const ALL: AliasSet = AliasSet(u32::MAX);
+    pub const ALL: AliasSet = AliasSet(u64::MAX);
 
-    /// The memory an access in `class` may touch: the class, and for [`AliasClass::HEAP`] its
-    /// parts, or for one of the parts the heap as a whole. [`AliasSet::may_touch`] tests one
-    /// class, so a part's set does not reach its sibling parts.
+    const FIELD_PARTS: AliasSet = AliasSet(u64::MAX << *AliasClass::FIELD_PARTS.start());
+    const HEAP_PARTS: AliasSet =
+        AliasSet((1 << (*AliasClass::HEAP_PARTS.end() + 1)) - (1 << *AliasClass::HEAP_PARTS.start()) | AliasSet::FIELD_PARTS.0);
+
+    /// The memory an access in `class` may touch: the class, and for [`AliasClass::HEAP`] and
+    /// [`AliasClass::FIELDS`] their parts, or for one of the parts what that is a part of.
+    /// [`AliasSet::may_touch`] tests one class, so a part's set does not reach its sibling parts.
     pub fn of(class: AliasClass) -> AliasSet {
         if !class.is_known() {
             return AliasSet::ALL;
         }
         let c = class.clamped().0;
-        let parts = AliasClass::HEAP_PARTS;
-        if c == AliasClass::HEAP.0 {
-            let mask = (1u32 << (parts.end() + 1)) - (1u32 << parts.start());
-            AliasSet(1 << c | mask)
-        } else if parts.contains(&c) {
-            AliasSet(1 << c | 1 << AliasClass::HEAP.0)
+        AliasSet(1 << c).union(AliasSet::parts(class)).union(AliasSet::around(class))
+    }
+
+    /// The parts of `class`.
+    pub fn parts(class: AliasClass) -> AliasSet {
+        match class {
+            AliasClass::HEAP => AliasSet::HEAP_PARTS,
+            AliasClass::FIELDS => AliasSet::FIELD_PARTS,
+            _ => AliasSet::NONE,
+        }
+    }
+
+    /// The classes that `class` is a part of.
+    pub fn around(class: AliasClass) -> AliasSet {
+        if AliasClass::HEAP_PARTS.contains(&class.0) {
+            AliasSet(1 << AliasClass::HEAP.0)
+        } else if AliasClass::FIELD_PARTS.contains(&class.0) {
+            AliasSet(1 << AliasClass::HEAP.0 | 1 << AliasClass::FIELDS.0)
         } else {
-            AliasSet(1 << c)
+            AliasSet::NONE
         }
     }
 
@@ -389,18 +411,12 @@ impl AliasSet {
         self.union(AliasSet::of(class))
     }
 
-    /// The set minus a known class (`ALL.without(FRAME)`: everything but the frame); without
-    /// [`AliasClass::HEAP`], also without its parts.
+    /// The set minus a known class (`ALL.without(FRAME)`: everything but the frame) and its parts.
     pub fn without(self, class: AliasClass) -> AliasSet {
         if !class.is_known() {
             return self;
         }
-        let c = class.clamped().0;
-        if c == AliasClass::HEAP.0 {
-            AliasSet(self.0 & !AliasSet::of(class).0)
-        } else {
-            AliasSet(self.0 & !(1 << c))
-        }
+        AliasSet(self.0 & !(1 << class.clamped().0 | AliasSet::parts(class).0))
     }
 
     pub fn union(self, other: AliasSet) -> AliasSet {
@@ -419,6 +435,21 @@ impl AliasSet {
             self.0 != 0
         }
     }
+}
+
+/// What is known of what a store writes to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum StoreTo {
+    #[default]
+    Any,
+    /// Private, writable, non-atomic storage. The store cannot trap and
+    /// only the bytes visible to later observations matter. This permits
+    /// removing an unchanged or completely overwritten write, never moving
+    /// the store across a guard or omitting a barrier.
+    Writeback,
+    /// Memory that was given out after everything read so far was: no other address that is known by then
+    /// leads there.
+    Fresh,
 }
 
 /// What the optimizer may assume about a load or store; the default assumes nothing.
@@ -446,12 +477,10 @@ pub struct MemFlags {
     /// derivatives. Its final contents are unobservable on return or trap.
     /// The optimizer must still prove that the pointer does not escape.
     pub scratch: bool,
-    /// Private, writable, non-atomic storage. The store cannot trap and
-    /// only the bytes visible to later observations matter. This permits
-    /// removing an unchanged or completely overwritten write, never moving
-    /// the store across a guard or omitting a barrier.
-    pub writeback: bool,
-    /// The integer there is a length, an offset or a position: from 0 up to at most 2^40.
+    /// What is known of a store.
+    pub store: StoreTo,
+    /// The integer there is a length, an offset or a position: from 0 up to at most 2^40, and one of 32
+    /// bits is not negative as a signed number either.
     pub length: bool,
 }
 
@@ -463,7 +492,7 @@ impl MemFlags {
         stable: false,
         packable: false,
         scratch: false,
-        writeback: false,
+        store: StoreTo::Any,
         length: false,
     };
 
@@ -491,7 +520,7 @@ impl MemFlags {
     }
 
     pub fn writeback(mut self) -> MemFlags {
-        self.writeback = true;
+        self.store = StoreTo::Writeback;
         self
     }
 
@@ -503,6 +532,19 @@ impl MemFlags {
     pub fn stable(mut self) -> MemFlags {
         self.stable = true;
         self
+    }
+
+    pub fn fresh(mut self) -> MemFlags {
+        self.store = StoreTo::Fresh;
+        self
+    }
+
+    pub fn is_writeback(self) -> bool {
+        self.store == StoreTo::Writeback
+    }
+
+    pub fn is_fresh(self) -> bool {
+        self.store == StoreTo::Fresh
     }
 
     pub fn length(mut self) -> MemFlags {
@@ -530,7 +572,7 @@ impl fmt::Display for MemFlags {
         if self.scratch {
             write!(f, " scratch")?;
         }
-        if self.writeback {
+        if self.is_writeback() {
             write!(f, " writeback")?;
         }
         if self.packable {
@@ -538,6 +580,9 @@ impl fmt::Display for MemFlags {
         }
         if self.stable {
             write!(f, " stable")?;
+        }
+        if self.is_fresh() {
+            write!(f, " fresh")?;
         }
         if self.length {
             write!(f, " length")?;
@@ -1192,6 +1237,9 @@ pub struct BlockData {
     /// Heads a loop that runs few iterations each time it is entered (a profile's estimate):
     /// a versioned copy's dispatcher would cost more than the copy saves.
     pub few_trips: bool,
+    /// Heads a loop that runs many iterations each time: what is tested once in front of it instead of in
+    /// each of them costs next to nothing.
+    pub many_trips: bool,
     /// Of such a loop, the iterations each time when that is always the same number; else 0.
     pub trips: u8,
     /// Heads a loop that may be left at the start of any iteration, for good: this block, which the
@@ -1310,7 +1358,7 @@ impl Function {
     fn clear(&mut self) {
         let mut blocks = std::mem::take(&mut self.blocks);
         for b in &mut blocks {
-            (b.cold, b.few_trips, b.trips, b.leaves) = (false, false, 0, None);
+            (b.cold, b.few_trips, b.many_trips, b.trips, b.leaves) = (false, false, false, 0, None);
             b.params.clear();
             b.insts.clear();
         }
@@ -1399,7 +1447,7 @@ impl Function {
         for (n, &b) in layout.iter().enumerate() {
             let old = &mut self.blocks[b.index()];
             let new = &mut to.blocks[n];
-            (new.cold, new.few_trips, new.trips) = (old.cold, old.few_trips, old.trips);
+            (new.cold, new.few_trips, new.many_trips, new.trips) = (old.cold, old.few_trips, old.many_trips, old.trips);
             new.leaves = old.leaves.map(|l| block_of[l.index()]).filter(|&l| l != NONE).map(Block);
             std::mem::swap(&mut new.params, &mut old.params);
             std::mem::swap(&mut new.insts, &mut old.insts);
@@ -1637,9 +1685,10 @@ impl Function {
         Some((e.writes.without(at.class), (at.class, base, at.offset, at.bytes)))
     }
 
-    /// The memory `inst` may write.
+    /// The memory `inst` may write that something was read from before.
     pub fn writes(&self, inst: Inst) -> AliasSet {
         match self.inst(inst) {
+            InstData::Store { .. } if self.mem_flags(inst).is_fresh() => AliasSet::NONE,
             InstData::Store { .. } => AliasSet::of(self.mem_flags(inst).class),
             InstData::Call { .. } | InstData::CallIndirect { .. } => self.call_effects(inst).writes,
             _ => AliasSet::NONE,

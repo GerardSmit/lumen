@@ -5,7 +5,7 @@ use crate::value::{PackedValue, PropRef, Property, Value};
 use shapes::SHAPE_EMPTY;
 pub(crate) use shapes::{SHAPE_NEAR, SHAPE_ODD, SHAPE_PLACE, SHAPE_VIEW};
 #[cfg(feature = "jit")]
-pub(crate) use shapes::{expect_value, expect_writes, expects_writes, plain_array_shape, slot_in_box};
+pub(crate) use shapes::{expect_value, expect_writes, expects_writes, slot_in_box, PLAIN_ARRAY_SHAPE};
 use std::rc::Rc;
 mod access;
 mod array_builder;
@@ -25,7 +25,7 @@ pub(crate) use shapes::{intern_key, key_value};
 #[cfg(feature = "jit")]
 pub(crate) use shapes::{jit_shared_shape, proto_epoch_addr};
 #[cfg(feature = "jit")]
-pub(crate) use shapes::{jit_bare_shape, jit_shape_on, shape_names, told_proto};
+pub(crate) use shapes::{is_early, jit_bare_shape, jit_shape_on, shape_names, told_proto};
 pub(in crate::value) use shapes::end_base;
 /// Sizes for a heap census (`LUMEN_HEAP_CENSUS`): entries used / reserved, how many of them are
 /// named (shape-keyed), whether a dense sidecar exists, and whether the shape is owned by this
@@ -556,6 +556,7 @@ impl Props {
     #[inline]
     pub(crate) fn mark_proto(&self) {
         self.proto_flag.set(self.proto_flag.get() | PROTO);
+        self.end_plain_array();
     }
 
     /// See [`RELIED`].
@@ -567,6 +568,7 @@ impl Props {
     #[cfg(feature = "jit")]
     pub(in crate::value) fn mark_relied(&self) {
         self.proto_flag.set(self.proto_flag.get() | RELIED);
+        self.end_plain_array();
     }
 
     /// Bump the creation-IC epoch if this object is a marked prototype (called by every
@@ -590,6 +592,34 @@ impl Props {
         self.shape.get() & !SHAPE_PLACE
     }
 
+    /// This is the map of a new array, of the prototype that arrays have (see [`PLAIN_ARRAY_SHAPE`]).
+    #[inline]
+    pub(in crate::value) fn mark_plain_array(&self) {
+        debug_assert!(self.entries.len() == 1 && self.entries.is_inline_storage());
+        debug_assert!(self.elem_mode.get() && !self.has_far.get() && self.proto_flag.get() == 0);
+        self.shape.set(PLAIN_ARRAY_SHAPE);
+    }
+
+    #[inline]
+    pub(in crate::value) fn is_plain_array(&self) -> bool {
+        self.shape.get() == PLAIN_ARRAY_SHAPE
+    }
+
+    /// The array is none of the usual ones from here on.
+    #[inline]
+    pub(crate) fn end_plain_array(&self) {
+        if self.is_plain_array() {
+            self.mark_odd();
+        }
+    }
+
+    /// Some elements are found by their names only.
+    #[inline]
+    pub(super) fn go_far(&self) {
+        self.has_far.set(true);
+        self.end_plain_array();
+    }
+
     /// The object is exotic, or an entry is no writable data property (see [`SHAPE_ODD`]).
     #[inline]
     pub(crate) fn mark_odd(&self) {
@@ -609,7 +639,8 @@ impl Props {
     /// The entries may be somewhere else now, under the same shape.
     #[inline]
     pub(super) fn note_storage(&self) {
-        if self.shape.get() != SHAPE_VIEW {
+        let stays = self.is_plain_array() && self.entries.len() == 1 && self.entries.is_inline_storage();
+        if !stays && self.shape.get() != SHAPE_VIEW {
             self.shape.set(self.shape_of_keys() | self.marks());
         }
     }

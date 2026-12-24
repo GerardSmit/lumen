@@ -1239,6 +1239,10 @@ fn dispatch_loop<L: Lang>(
                 }
                 macro_rules! cmp_val {
                     ($cop:expr) => {{
+                        #[cfg(feature = "jit")]
+                        if feedback && L::KIND_FEEDBACK && matches!($cop, CmpOp::Eq | CmpOp::Ne) {
+                            (*proto!()).jit.note_compared::<L>(pc!() - 1, &r!(b_of(w)), &r!(c_of(w)));
+                        }
                         tri!(step::compare(lang, th, &mut regs, a_of(w), $cop, b_of(w), c_of(w), at!()));
                     }};
                 }
@@ -1259,6 +1263,10 @@ fn dispatch_loop<L: Lang>(
                         let aux = *ip;
                         ip = ip.add(1);
                         let y = (aux & 0xff) as usize;
+                        #[cfg(feature = "jit")]
+                        if feedback && L::KIND_FEEDBACK && matches!($cop, CmpOp::Eq | CmpOp::Ne) {
+                            (*proto!()).jit.note_compared::<L>(pc!() - 1, &r!(a_of(w)), &r!(y));
+                        }
                         let t = match step::cmp_fast::<L>($cop, &r!(a_of(w)), &r!(y)) {
                             Some(t) => t,
                             None => tri!(step::compare_truth_miss(lang, th, &mut regs, $cop, a_of(w), y, at!())),
@@ -1404,6 +1412,12 @@ fn dispatch_loop<L: Lang>(
                             aux2: if len > 2 { *ip.add(1) } else { 0 },
                             len: len as u8,
                         };
+                        #[cfg(feature = "jit")]
+                        if feedback && L::KIND_FEEDBACK {
+                            if let Some((x, y)) = L::compares(&insn) {
+                                (*proto!()).jit.note_compared::<L>(start + len - 1, &*regs.add(x), &*regs.add(y));
+                            }
+                        }
                         if (!L::EXT_FAST
                             || (!lang.ext_fast_for(&insn, regs, consts)
                                 && !lang.ext_fast_state(th as *mut _ as usize, &insn, regs)))
@@ -1567,7 +1581,7 @@ fn dispatch_loop<L: Lang>(
                         let (ki, ic) = keyic!();
                         #[cfg(feature = "jit")]
                         if feedback && L::JIT_FIELD.is_some() {
-                            (*proto!()).jit.note_receiver(pc!() - 1, lang.jit_is_view(&*regs.add(b_of(w))));
+                            (*proto!()).jit.note_receiver(pc!() - 1, &*lang, &*regs.add(b_of(w)));
                         }
                         let (name, icc) = (&k!(ki), (*proto!()).ic(ic));
                         tri!(step::get_field(lang, th, &mut regs, a_of(w), b_of(w), name, icc, at!()));

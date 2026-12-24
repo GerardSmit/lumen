@@ -135,12 +135,7 @@ pub(crate) fn construct_class(
             _ => i.object_proto.clone(),
         })
     };
-    let capacity = if derived {
-        0
-    } else {
-        i.learned_construct_capacity(c)
-    };
-    let inst = crate::value::Object::new_with_capacity(proto, capacity);
+    let inst = if derived { crate::value::Object::new(proto) } else { i.empty_instance(c, proto) };
     let this = Value::Obj(inst.clone());
     if !derived {
         if let Err(e) = i.init_instance_fields(callee, &this) {

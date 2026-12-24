@@ -1136,7 +1136,12 @@ impl Object {
 
     /// Give this object the prototype `proto`.
     pub(crate) fn set_proto(&mut self, proto: Option<Gc>) {
-        with_gc_state(|state| self.props.settle(state, &proto));
+        with_gc_state(|state| {
+            self.props.settle(state, &proto);
+            if !state.arrays_have(&proto) {
+                self.props.end_plain_array();
+            }
+        });
         self.proto = Proto(proto);
     }
 
@@ -1152,6 +1157,12 @@ impl Object {
         self.props.mark_odd();
         #[cfg(feature = "jit")]
         self.forget_facts();
+    }
+
+    /// The object gets no more properties.
+    pub(crate) fn prevent_extensions(&mut self) {
+        self.extensible = false;
+        self.props.end_plain_array();
     }
 
     /// Whether nothing but its kind tells how the object behaves, and that is one of `kinds`.
@@ -1284,6 +1295,12 @@ impl Object {
         } else {
             Self::new_with_parts(proto, Props::with_capacity(property_capacity), Exotic::None)
         }
+    }
+
+    /// The number of a place that makes objects (see [`heap::Rooms`]).
+    #[cfg(feature = "compiler")]
+    pub(crate) fn new_site() -> u8 {
+        with_gc_state(|state| state.rooms.site())
     }
 
     /// An empty object made at the place that the number `site` stands for, zero for none: with room for
@@ -1479,9 +1496,13 @@ impl Object {
             named.write(PackedValue::pack(Value::Num(len as f64)));
             named.add(heap::ARRAY_CELLS - 1).cast::<Attributes>().write(Attributes(PROP_WRITABLE));
             let elems = props::DenseStorage::write_in_box(heap::inline_dense(p), slots, values);
+            let props = Props::array_inline_raw(shape, named, (1, heap::ARRAY_CELLS), elems);
+            if state.arrays_have(&proto) {
+                props.mark_plain_array();
+            }
             p.write(ObjCell::new(Object {
                 proto: Proto(proto),
-                props: Props::array_inline_raw(shape, named, (1, heap::ARRAY_CELLS), elems),
+                props,
                 call: Callable::None,
                 exotic: Exotic::Array,
                 extensible: true,
@@ -1644,6 +1665,7 @@ impl Object {
         fill: impl FnOnce(&mut props::DenseStorage, *mut props::DenseBuffers, usize),
     ) -> Gc {
         let (class, slots) = heap::SlotClass::array_for(len);
+        let usual = N == 1 && with_gc_state(|state| state.arrays_have(&proto));
         let obj = Self::alloc_in(proto, shell, Exotic::Array, class);
         let bx = Gc::as_ptr(&obj) as *mut GcBox;
         {
@@ -1651,6 +1673,9 @@ impl Object {
             b.props.entries.extend_exact(named.into_iter());
             // An array-class box: its sidecar area is unused until now.
             fill(&mut b.props.elems, heap::inline_dense(bx), slots);
+            if usual {
+                b.props.mark_plain_array();
+            }
         }
         obj
     }
@@ -1836,6 +1861,8 @@ pub(crate) struct GcState {
     /// between the driver and its coroutine workers, so their shapes must resolve on either. They hold
     /// prototypes, weakly, so they go before the heap.
     pub(in crate::value) shapes: RefCell<props::ShapeTable>,
+    /// See [`GcState::arrays_have`].
+    array_proto: RefCell<Option<WeakGc>>,
     /// The object slab and its counters (live objects, slab size, coroutine time), the latter
     /// shared with [`HeapStats`] handles.
     pub(crate) heap: lumen_vm::heap::Heap<Object>,
@@ -1876,10 +1903,19 @@ impl GcState {
             lazy_fns_next: Cell::new(LAZY_FNS_PRUNE_MIN),
             body_bytes_since_flush: Cell::new(0),
             shapes: RefCell::new(props::ShapeTable::new()),
+            array_proto: RefCell::new(None),
             rooms: heap::Rooms::new(),
             scope_epoch: Cell::new(0),
             scope_serial: Cell::new(0),
         })
+    }
+
+    /// Whether `proto` is the prototype that the arrays of [`PLAIN_ARRAY_SHAPE`](props::PLAIN_ARRAY_SHAPE)
+    /// have: that of the first realm on this heap.
+    #[inline(always)]
+    pub(crate) fn arrays_have(&self, proto: &Option<Gc>) -> bool {
+        let known = self.array_proto.borrow();
+        matches!((&*known, proto), (Some(known), Some(proto)) if known.as_ptr() == Gc::as_ptr(proto))
     }
 
     /// Requires exclusive ownership of `other`; no realm may run on either
@@ -1921,6 +1957,23 @@ pub(in crate::value) fn try_with_gc_state<R>(f: impl FnOnce(&GcState) -> R) -> O
 /// Run `f` on this thread's object heap (the collector's entry).
 pub(crate) fn with_gc_heap<R>(f: impl FnOnce(&lumen_vm::heap::Heap<Object>) -> R) -> R {
     GcTls::with(|state| f(&state.heap))
+}
+
+/// A realm whose arrays have the prototype `proto` starts (see [`GcState::arrays_have`]).
+pub(crate) fn start_arrays(proto: &Gc) {
+    with_gc_state(|state| {
+        let mut known = state.array_proto.borrow_mut();
+        // The arrays with the last one are gone with it.
+        if known.as_ref().is_none_or(|known| known.strong_count() == 0) {
+            *known = Some(Gc::downgrade(proto));
+        }
+    });
+}
+
+/// Whether arrays with the prototype `proto` are [`PLAIN_ARRAY_SHAPE`]s.
+#[cfg(feature = "jit")]
+pub(crate) fn arrays_start_from(proto: &Gc) -> bool {
+    with_gc_state(|state| state.arrays_have(&Some(proto.clone())))
 }
 
 /// Whether this thread's heap state is still reachable (false during thread-local teardown).
@@ -2693,11 +2746,11 @@ pub(crate) fn shape_count() -> usize {
     shape_table_census().shapes
 }
 #[cfg(feature = "jit")]
-pub(crate) use props::{MIRROR_HOLE, jit_bare_shape, jit_props_layout, jit_shape_on, jit_shared_shape, proto_epoch_addr, shape_names, told_proto};
+pub(crate) use props::{MIRROR_HOLE, is_early, jit_bare_shape, jit_props_layout, jit_shape_on, jit_shared_shape, proto_epoch_addr, shape_names, told_proto};
 #[cfg(feature = "jit")]
 pub(crate) use heap::{cells_for, INLINE_PROPS_MAX};
 #[cfg(feature = "jit")]
-pub(crate) use props::{SHAPE_NEAR, SHAPE_ODD, SHAPE_PLACE, expect_writes, plain_array_shape, slot_in_box};
+pub(crate) use props::{SHAPE_NEAR, SHAPE_ODD, PLAIN_ARRAY_SHAPE, SHAPE_PLACE, expect_writes, slot_in_box};
 pub(crate) use props::{intern_key, key_value, view_answers, VIEW_SHAPE};
 
 /// A canonical array-index property key (`"0"`, `"42"` — decimal, no leading zeros, fits u32).

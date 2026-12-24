@@ -6,10 +6,12 @@
 //! expected to: its branches on them are gone. Its rare blocks are those of the loop itself, which
 //! then runs what is left. A test with two usual ways gives a copy for each. The tests that numbers
 //! pass in every iteration when they do at both ends (see [`crate::sweep`]) are made in front of an
-//! inner loop, too.
+//! inner loop, too. The copy of a loop that already has a place for such tests on the way into it goes
+//! without what they decide itself.
 
 use crate::cfg::{rare_in_loop, Cfg, Loop};
 use crate::ir::*;
+use crate::opt::integers::{doors, test_door};
 use crate::settle::way_past;
 use crate::sweep::{self, Front, Sweep};
 use crate::unroll::copy_blocks;
@@ -21,8 +23,10 @@ const MAX_LOOPS: usize = 6;
 const MAX_INSTS: usize = 900;
 /// Instructions of all copies in a function, at most.
 const MAX_COPIED: usize = 2500;
-/// A loop has a test to drop for every so many instructions.
+/// A loop has a test to drop for every so many instructions, and for every so many when it runs many
+/// iterations each time.
 const INSTS_PER_TEST: usize = 24;
+const INSTS_PER_TEST_MANY: usize = 72;
 /// And this many.
 const MIN_TESTS: usize = 2;
 
@@ -46,7 +50,7 @@ struct Plan {
 pub(crate) fn unswitch(func: &mut Function, cfg_slot: &mut Option<Cfg>, fast: &[Fast]) -> bool {
     let mut settled: Vec<Block> = fast.iter().map(|c| c.slow).collect();
     let mut copied = 0;
-    let mut changed = false;
+    let mut changed = test_ahead(func, cfg_slot, fast);
     for _ in 0..MAX_LOOPS {
         func.resolve_aliases();
         let cfg = cfg_slot.get_or_insert_with(|| Cfg::new(func));
@@ -79,6 +83,38 @@ pub(crate) fn unswitch(func: &mut Function, cfg_slot: &mut Option<Cfg>, fast: &[
         crate::opt::simplify_params(func);
     }
     changed
+}
+
+/// Drop the tests from the innermost loops of `fast` that can be made on the way into them.
+fn test_ahead(func: &mut Function, cfg_slot: &mut Option<Cfg>, fast: &[Fast]) -> bool {
+    func.resolve_aliases();
+    let cfg = cfg_slot.get_or_insert_with(|| Cfg::new(func));
+    let loops = cfg.natural_loops();
+    let inner = |l: &&Loop| !loops.iter().any(|o| o.header != l.header && l.blocks.contains(&o.header));
+    let found = doors(func, cfg, fast).into_iter().filter_map(|door| {
+        let lp = loops.iter().find(|l| l.header == door.header).filter(inner)?;
+        let (tests, _) = tests_of(func, cfg, lp)?;
+        tests.sweep.is_some().then_some((door, tests))
+    });
+    let found = found.collect::<Vec<_>>();
+    for (door, plan) in &found {
+        let sweep = plan.sweep.as_ref().expect("a loop with tests to make ahead");
+        let enter = func.blocks[door.from.index()].insts.pop().expect("a block ends in a branch");
+        let args = func.inst(enter).successors()[0].args.to_vec();
+        let conditions = sweep.conditions(&mut Front::new(func, door.from, door.header, &args, &plan.made));
+        func.blocks[door.from.index()].insts.push(enter);
+        test_door(func, door, &conditions, &door.past);
+        for &b in &plan.usual {
+            if let (Some(slot), Some(t)) = (sweep.way(b), func.terminator(b)) {
+                func.insts[t.index()] = InstData::Jump { dest: func.inst(t).successors()[slot].clone() };
+            }
+        }
+    }
+    if !found.is_empty() {
+        *cfg_slot = None;
+        crate::opt::simplify_params(func);
+    }
+    !found.is_empty()
 }
 
 /// Give the innermost loops that count in an F64 what every iteration finds to be an integer a copy of
@@ -142,6 +178,18 @@ fn made_in(func: &Function, lp: &Loop) -> Vec<bool> {
 
 /// What to copy of a loop, and how many instructions that makes.
 fn plan(func: &Function, cfg: &Cfg, lp: &Loop) -> Option<(Plan, usize)> {
+    let (plan, dropped) = tests_of(func, cfg, lp)?;
+    let size: usize = plan.usual.iter().map(|b| func.blocks[b.index()].insts.len()).sum();
+    let per_test = if func.blocks[lp.header.index()].many_trips { INSTS_PER_TEST_MANY } else { INSTS_PER_TEST };
+    if dropped < MIN_TESTS || dropped * per_test < size {
+        return None;
+    }
+    let size = if plan.either.is_some() { 2 * size } else { size };
+    Some((plan, size))
+}
+
+/// The tests of a loop that can be made in front of it, and how many branches they decide.
+fn tests_of(func: &Function, cfg: &Cfg, lp: &Loop) -> Option<(Plan, usize)> {
     let h = lp.header;
     if func.blocks[h.index()].cold || func.blocks[h.index()].few_trips {
         return None;
@@ -151,7 +199,7 @@ fn plan(func: &Function, cfg: &Cfg, lp: &Loop) -> Option<(Plan, usize)> {
     for b in &lp.blocks {
         inside[b.index()] = true;
     }
-    let (usual, size) = usual_blocks(func, lp, &rare)?;
+    let (usual, _) = usual_blocks(func, lp, &rare)?;
     let made = made_in(func, lp);
     let mut changes = made.clone();
     for &i in lp.blocks.iter().flat_map(|b| &func.blocks[b.index()].insts) {
@@ -197,11 +245,7 @@ fn plan(func: &Function, cfg: &Cfg, lp: &Loop) -> Option<(Plan, usize)> {
     let expected: Way = tests.iter().filter_map(|t| Some((t.0, t.1?))).collect();
     let dropped = tests.iter().filter(|t| t.1.is_some()).map(|t| t.2).sum::<usize>() + either.map_or(0, |e| e.1)
         + sweep.as_ref().map_or(0, Sweep::len);
-    if dropped < MIN_TESTS || dropped * INSTS_PER_TEST < size {
-        return None;
-    }
-    let size = if either.is_some() { 2 * size } else { size };
-    Some((Plan { header: h, blocks: lp.blocks.clone(), usual, expected, either: either.map(|e| e.0), sweep, made }, size))
+    Some((Plan { header: h, blocks: lp.blocks.clone(), usual, expected, either: either.map(|e| e.0), sweep, made }, dropped))
 }
 
 /// Enter the loop of `plan` through a test of `way`, and a copy without the branches it decides when
@@ -215,7 +259,7 @@ fn copy_for(func: &mut Function, cfg_slot: &mut Option<Cfg>, plan: &Plan, way: &
     for &b in &plan.usual {
         let twin = twins[&b];
         let (data, old) = (func.blocks[b.index()].clone(), &mut func.blocks[twin.index()]);
-        (old.few_trips, old.trips) = (data.few_trips, data.trips);
+        (old.few_trips, old.many_trips, old.trips) = (data.few_trips, data.many_trips, data.trips);
         let t = func.terminator(twin).expect("a loop block ends in a branch");
         let cond = func.terminator(b).and_then(|t| match func.inst(t) {
             InstData::Brif { cond, .. } => Some(func.resolve(*cond)),

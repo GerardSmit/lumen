@@ -229,7 +229,7 @@ impl Props {
                     Ok(()) => return,
                     Err(w) => {
                         prop = Property::from_elem(w);
-                        self.has_far.set(true);
+                        self.go_far();
                     }
                 },
                 Err(p) => {
@@ -237,7 +237,7 @@ impl Props {
                     if (n as usize) < len || (!self.has_far.get() && n as usize <= len + 256) {
                         self.unpack_elements();
                     } else {
-                        self.has_far.set(true);
+                        self.go_far();
                     }
                 }
             }
@@ -486,7 +486,7 @@ impl Props {
         for slot in 0..self.named_len() {
             let key = self.shape_rc.as_ref().expect("named keys").key_at(slot);
             match canonical_index(key) {
-                Some(_) if self.elems.packed_is_some() => self.has_far.set(true),
+                Some(_) if self.elems.packed_is_some() => self.go_far(),
                 Some(n) => self.note_index_inserted(slot, n),
                 None => {}
             }

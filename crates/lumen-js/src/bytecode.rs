@@ -299,6 +299,17 @@ impl lumen_vm::exec::IcSlot for IcState {
         let between = |s: &IcState| (s.mid_shape, s.mid2_shape);
         found(self) == found(now) && (self.depth == 0 || between(self) == between(now))
     }
+
+    #[cfg(feature = "jit")]
+    fn is_early(&self, usual: &IcState) -> bool {
+        use crate::value::{is_early, SHAPE_PLACE};
+        let ok = |s: &IcState| if s.depth == 0 { s.mid_ok & !IC_OPEN } else { s.mid_ok };
+        let found = |s: &IcState| (s.holder_shape & !SHAPE_PLACE, s.slot, s.depth, ok(s));
+        let between = |s: &IcState| (s.mid_shape, s.mid2_shape);
+        is_early(self.recv_shape, usual.recv_shape)
+            && found(self) == found(usual)
+            && (self.depth == 0 || self.holder_shape == usual.holder_shape && between(self) == between(usual) || self.depth == IC_CREATE)
+    }
 }
 
 /// The property inline caches of a code unit.

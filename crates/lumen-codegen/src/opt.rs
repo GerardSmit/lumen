@@ -12,12 +12,13 @@ use crate::ir::*;
 use lumen_common::fasthash::FastMap;
 use std::rc::Rc;
 
+mod alike;
 mod apart;
 mod choices;
 mod flow;
 mod gather;
 pub(crate) mod induction;
-mod integers;
+pub(crate) mod integers;
 mod place;
 pub use induction::narrow_float_counters;
 pub(crate) mod memory;
@@ -299,7 +300,11 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
                 let graph = cfg.get_or_insert_with(|| Cfg::new(func));
                 dirty |= pass!("small", induction::follow_small_counters(func, graph));
                 dirty |= pass!("inner", integers::whole_starts(func, &mut cfg, &copies));
-                dirty |= pass!("integers", integers::keep_integers(func, &mut cfg, &copies));
+                if pass!("integers", integers::keep_integers(func, &mut cfg, &copies)) {
+                    dirty = true;
+                    // More of what a loop sums up are integers now.
+                    pass!("low", sums::low_bits(func, &mut cfg));
+                }
                 dirty |= pass!("starts", integers::bound_starts(func, &mut cfg, &copies));
                 let graph = cfg.get_or_insert_with(|| Cfg::new(func));
                 dirty |= pass!("limits", induction::whole_limits(func, graph));
@@ -357,6 +362,14 @@ fn pipeline(func: &mut Function, level: OptLevel, simd128: bool, mut cfg: Option
         }
         // What was decided left blocks behind that do nothing between the tests.
         if speed {
+            let graph = cfg.get_or_insert_with(|| Cfg::new(func));
+            if pass!("alike", alike::alike(func, graph)) {
+                pass!("gvn", gvn_cached(func, &mut cfg));
+                if cfg.is_none() {
+                    pass!("reachable", keep_reachable(func, &mut cfg));
+                }
+                pass!("params", simplify_params(func));
+            }
             let graph = cfg.get_or_insert_with(|| Cfg::new(func));
             pass!("warm", apart::warm(func, graph, &copied));
             pass!("straight", flow::straighten(func, &mut cfg));
@@ -1286,7 +1299,7 @@ fn store_forwards(func: &Function, kind: MemKind, value: Value) -> bool {
 fn forward_loads(func: &mut Function, cfg_slot: &mut Option<Cfg>, level: OptLevel) -> bool {
     if !func.insts.iter().enumerate().any(|(i, data)| match data {
         InstData::Load { .. } => true,
-        InstData::Store { .. } => func.mem_flags(Inst(i as u32)).writeback,
+        InstData::Store { .. } => func.mem_flags(Inst(i as u32)).is_writeback(),
         _ => false,
     }) {
         return false;
@@ -1409,7 +1422,7 @@ fn forward_loads(func: &mut Function, cfg_slot: &mut Option<Cfg>, level: OptLeve
                         // Compare SSA identities, never floating equality (signed
                         // zero and NaN payloads matter). Keep the original fact
                         // without extending it past any possible clobber.
-                        if flags.writeback
+                        if flags.is_writeback()
                             && e.addr == addr
                             && e.offset == offset
                             && e.class == class
@@ -1421,6 +1434,7 @@ fn forward_loads(func: &mut Function, cfg_slot: &mut Option<Cfg>, level: OptLeve
                             return true;
                         }
                         e.readonly
+                            || flags.is_fresh() && e.addr != addr
                             || (class.is_known()
                                 && e.class.is_known()
                                 && !class.may_alias(e.class))
@@ -2448,7 +2462,7 @@ pub fn dce(func: &mut Function) {
                 continue;
             }
             if let InstData::Store { kind, addr, offset, .. } = *d {
-                if func.mem_flags(inst).writeback
+                if func.mem_flags(inst).is_writeback()
                     && memory::overwritten(func, &insts[at + 1..], kind, addr, offset)
                 {
                     dead_writes.push(inst);
@@ -2569,13 +2583,15 @@ impl UseLists {
     }
 }
 
-/// Give the ways from other code into cold blocks that pass something only cold code needs a
-/// block of their own, for it to be made in.
-fn split_cold_ways(func: &mut Function, cfg: &Cfg) -> bool {
+/// Give the ways from other code into cold blocks, and those out of loops, that pass something only they
+/// need a block of their own, for it to be made in.
+fn split_ways_out(func: &mut Function, cfg: &Cfg) -> bool {
     let cold = crate::cfg::slow_paths(func, cfg);
-    if !cold.iter().any(|&c| c) {
+    let depth = crate::cfg::loop_depths(func, cfg);
+    if !cold.iter().any(|&c| c) && depth.iter().all(|&d| d == 0) {
         return false;
     }
+    let out = |b: Block, to: Block| cold[to.index()] || depth[to.index()] < depth[b.index()];
     let free = in_addresses(func, cfg, &cold);
     let mut wanted = vec![false; func.values.len()];
     let mut passed = vec![false; func.values.len()];
@@ -2587,7 +2603,7 @@ fn split_cold_ways(func: &mut Function, cfg: &Cfg) -> bool {
                         wanted[cond.index()] = true;
                     }
                     for c in d.successors() {
-                        let to = if cold[c.block.index()] { &mut passed } else { &mut wanted };
+                        let to = if out(b, c.block) { &mut passed } else { &mut wanted };
                         c.args.iter().for_each(|a| to[a.index()] = true);
                     }
                 }
@@ -2595,30 +2611,39 @@ fn split_cold_ways(func: &mut Function, cfg: &Cfg) -> bool {
             }
         }
     }
-    let moves = |func: &Function, v: Value| {
+    let moves = |func: &Function, v: Value, rare: bool| {
         passed[v.index()]
-            && (!wanted[v.index()] || free[v.index()])
+            && (!wanted[v.index()] || rare && free[v.index()])
             && const_of(func, v).is_none()
-            && matches!(func.values[v.index()].def, ValueDef::Result(i, 0) if func.inst(i).is_pure() && func.results(i).len() == 1)
+            && matches!(func.values[v.index()].def, ValueDef::Result(i, 0) if func.inst(i).is_pure() && func.results(i).len() == 1 && (rare || takes_one(func, i)))
     };
     let mut changed = false;
     for &b in cfg.rpo.iter().filter(|b| !cold[b.index()]) {
         let Some(t) = func.terminator(b).filter(|&t| matches!(func.inst(t), InstData::Brif { .. })) else { continue };
         for slot in 0..2 {
             let to = func.inst(t).successors()[slot].clone();
-            if !cold[to.block.index()] || !to.args.iter().any(|&a| moves(func, a)) {
+            let rare = cold[to.block.index()];
+            if !out(b, to.block) || !to.args.iter().any(|&a| moves(func, a, rare)) {
                 continue;
             }
             let way = func.create_block();
-            func.blocks[way.index()].cold = true;
+            func.blocks[way.index()].cold = rare;
+            let at = func.layout.iter().position(|&x| x == to.block).filter(|_| !rare).unwrap_or(func.layout.len());
             let jump = func.make_inst(InstData::Jump { dest: to });
             func.blocks[way.index()].insts.push(jump);
-            func.layout.push(way);
+            func.layout.insert(at, way);
             *func.insts[t.index()].successor_mut(slot) = BlockCall { block: way, args: ValueList::new() };
             changed = true;
         }
     }
     changed
+}
+
+/// Whether `i` keeps no more values than the one it makes, constants aside.
+fn takes_one(func: &Function, i: Inst) -> bool {
+    let mut kept = 0;
+    func.inst(i).for_each_arg(|a| kept += usize::from(const_of(func, a).is_none()));
+    kept <= 1
 }
 
 /// The shifts and sums that all code but the cold computes as part of an address, if at all.
@@ -2665,7 +2690,7 @@ fn in_addresses(func: &Function, cfg: &Cfg, cold: &[bool]) -> Vec<bool> {
 fn sink_into_exits(func: &mut Function, cfg_slot: &mut Option<Cfg>) {
     func.resolve_aliases();
     let mut cfg = cfg_slot.take().unwrap_or_else(|| Cfg::new(func));
-    if split_cold_ways(func, &cfg) {
+    if split_ways_out(func, &cfg) {
         cfg = Cfg::new(func);
     }
     sink_with(func, &cfg);
@@ -2674,7 +2699,8 @@ fn sink_into_exits(func: &mut Function, cfg_slot: &mut Option<Cfg>) {
 
 fn sink_with(func: &mut Function, cfg: &Cfg) {
     let cold = crate::cfg::slow_paths(func, cfg);
-    if !cold.iter().any(|&c| c) {
+    let depth = crate::cfg::loop_depths(func, cfg);
+    if !cold.iter().any(|&c| c) && depth.iter().all(|&d| d == 0) {
         return;
     }
     let mut uses = UseLists {
@@ -2701,7 +2727,6 @@ fn sink_with(func: &mut Function, cfg: &Cfg) {
         }
     }
     let free = in_addresses(func, cfg, &cold);
-    let depth = crate::cfg::loop_depths(func, cfg);
     let mut gone = vec![false; func.insts.len()];
     let mut targets: Vec<Block> = Vec::new();
     for &b in cfg.rpo.iter().rev() {
@@ -2719,9 +2744,8 @@ fn sink_with(func: &mut Function, cfg: &Cfg) {
             let at = uses.list(r);
             // What a loop computes for the code after it alone is computed there, unless more values would have
             // to be kept for that.
-            let mut kept = 0;
-            data.for_each_arg(|a| kept += usize::from(const_of(func, a).is_none()));
-            let away = |u: Block| cold[u.index()] || kept <= 1 && depth[u.index()] < depth[b.index()];
+            let one = takes_one(func, i);
+            let away = |u: Block| cold[u.index()] || one && depth[u.index()] < depth[b.index()];
             let stays = at.iter().any(|&u| u == b || !away(u));
             if at.is_empty() || (stays && !free[r.index()]) {
                 continue;

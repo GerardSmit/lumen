@@ -262,6 +262,7 @@ fn apply(func: &mut Function, cfg: &Cfg, split: &Split) {
         let c = func.create_block();
         func.blocks[c.index()].cold = func.blocks[b.index()].cold || !looped[b.index()];
         func.blocks[c.index()].few_trips = func.blocks[b.index()].few_trips;
+        func.blocks[c.index()].many_trips = func.blocks[b.index()].many_trips;
         func.blocks[c.index()].trips = func.blocks[b.index()].trips;
         func.blocks[c.index()].leaves = func.blocks[b.index()].leaves;
         twin.insert(b, c);

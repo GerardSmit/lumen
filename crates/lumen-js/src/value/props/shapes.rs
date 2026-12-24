@@ -11,7 +11,7 @@ pub(super) use lumen_vm::table::shapes::{NO_BASE, OWNED_THRESHOLD, SHAPE_EMPTY};
 /// writable data property of its own. Once set it stays.
 pub(crate) const SHAPE_ODD: u32 = 1 << 30;
 /// What a map's shape id says of where its entries are: [`SHAPE_NEAR`], one of [`split_mark`], or
-/// nothing, as always with [`SHAPE_ODD`].
+/// nothing, as with [`SHAPE_ODD`] unless that is of a [`PLAIN_ARRAY_SHAPE`].
 pub(crate) const SHAPE_PLACE: u32 = 0b111 << PLACE_SHIFT;
 const PLACE_SHIFT: u32 = 27;
 /// All are in the slots of the object's own box.
@@ -39,6 +39,17 @@ pub(crate) fn slot_in_box(shape: u32, slot: u32) -> bool {
         k => (slot as usize) < SPLIT[k as usize - 2],
     }
 }
+/// Whether objects of the shape `shape` are those of `usual` with fewer entries in their boxes, as the first
+/// ones have that are made at a place.
+#[cfg(feature = "jit")]
+pub(crate) fn is_early(shape: u32, usual: u32) -> bool {
+    let near = |shape: u32| match (shape & SHAPE_PLACE) >> PLACE_SHIFT {
+        1 => u32::MAX,
+        k => k,
+    };
+    (shape | usual) & SHAPE_ODD == 0 && (shape ^ usual) & !SHAPE_PLACE == 0 && near(shape) < near(usual)
+}
+
 /// The shape id of a typed array without a named property of its own. No shape in the table has it. It
 /// says nothing of the names a typed array answers itself (see [`answers`]).
 pub(crate) const SHAPE_VIEW: u32 = lumen_vm::table::shapes::SHAPE_NONE;
@@ -219,7 +230,7 @@ pub(crate) struct ShapeTable {
     tree: lumen_vm::table::ShapeTable<JsKeys>,
     /// Shape reached by adding the intrinsic `"length"` key to an empty map. Array literals
     /// create this same one-property named map constantly.
-    array_length: Option<Rc<Shape>>,
+    array_length: Rc<Shape>,
     /// `{length, index, input, groups}`: the `RegExp.prototype.exec` match array's named map.
     exec_result: Option<Rc<Shape>>,
     #[cfg(feature = "jit")]
@@ -274,9 +285,15 @@ pub(crate) fn expect_writes(shape: u32, slot: u32) {
 
 impl ShapeTable {
     pub(crate) fn new() -> ShapeTable {
+        let mut tree = lumen_vm::table::ShapeTable::new();
+        // Before all others, which gives it the same id in every table: code is not compiled on the
+        // thread whose table its arrays have their shapes in.
+        let empty = tree.root();
+        let array_length = tree.transition(&empty, "length", false).expect("uncapped");
+        debug_assert_eq!(array_length.id, ARRAY_LENGTH);
         ShapeTable {
-            tree: lumen_vm::table::ShapeTable::new(),
-            array_length: None,
+            tree,
+            array_length,
             exec_result: None,
             #[cfg(feature = "jit")]
             slots: Slots::default(),
@@ -408,22 +425,18 @@ pub(super) fn fresh_owned_id() -> u32 {
 
 /// The `{length}` shape every array's named map starts from.
 pub(in crate::value) fn array_length_shape() -> Rc<Shape> {
-    with_shapes(|t| {
-        if let Some(s) = &t.array_length {
-            return s.clone();
-        }
-        let empty = t.tree.root();
-        let s = t.tree.transition(&empty, "length", false).expect("uncapped");
-        t.array_length = Some(s.clone());
-        s
-    })
+    with_shapes(|t| t.array_length.clone())
 }
 
-/// The shape id of the arrays that have no named property but `length`.
-#[cfg(feature = "jit")]
-pub(crate) fn plain_array_shape() -> u32 {
-    array_length_shape().id | SHAPE_ODD
-}
+const ARRAY_LENGTH: u32 = SHAPE_EMPTY + 1;
+
+/// The shape id of the usual arrays: extensible ones of the prototype that this heap's arrays have
+/// ([`GcState::arrays_have`]), whose one named property is the writable `length`, in the first slot of
+/// their own box. They are no prototype, nothing relies on what they hold, and each element is among
+/// their `elems`. Whatever ends one of these ends the mark ([`Props::end_plain_array`]).
+///
+/// [`Props::end_plain_array`]: super::Props::end_plain_array
+pub(crate) const PLAIN_ARRAY_SHAPE: u32 = ARRAY_LENGTH | SHAPE_ODD | SHAPE_NEAR;
 
 /// The `{length, index, input, groups}` shape of a `RegExp.prototype.exec` match array (the
 /// array's own `length`, then the three data properties RegExpBuiltinExec creates in order).

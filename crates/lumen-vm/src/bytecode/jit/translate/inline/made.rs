@@ -433,7 +433,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             let name = k.map_or(std::ptr::null(), |k| std::ptr::from_ref(&q.consts[k]).cast());
             let addr = self.value_addr(obj, fs.tags, bail)?;
             let to = (slot.set?)(&mut self.fb, cells, name, addr, bail)?;
-            self.replace(s, (to, slot.class), v, words, after, bail)?;
+            let class = self.class_of(slot.class, key);
+            self.replace(s, (to, class), v, words, after, bail)?;
             true
         };
         let lent = |v: Iv| matches!(v, Iv::Word(..) | Iv::Mem(..));
@@ -455,7 +456,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     #[allow(clippy::too_many_arguments)]
     fn add_field(&mut self, body: &Body<'_, L>, s: &mut State, at: usize, field: FieldAt<L>, obj: Iv, v: Iv, after: After) -> Option<bool> {
         let (fs, slot, q) = (L::JIT_FIELD?, L::JIT_SLOT_FIELD?, body.q);
-        let (set, words, class) = (fs.set?, fs.words, MemFlags::new(slot.class));
+        let (set, words, class) = (fs.set?, fs.words, MemFlags::new(self.class_of(slot.class, field.key)));
         let (cells, name) = (field.cells, field.k.map_or(std::ptr::null(), |k| std::ptr::from_ref(&q.consts[k]).cast()));
         let new = self.stored(body, s, at, v, words, after)?;
         let bail = body.bail.get();
@@ -478,7 +479,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         }
         self.fb.switch_to_block(miss);
         let miss = self.fb.create_block();
-        if self.host.is_some_and(|host| (set.create)(&mut self.fb, std::ptr::from_ref(host).cast(), cells, addr, new.word, miss)) {
+        let host = self.host.map(|host| std::ptr::from_ref(host).cast());
+        if host.is_some_and(|host| self.fb.name_field(field.key.name, |fb| (set.create)(fb, host, cells, addr, new.word, miss))) {
             self.count_stored(&new);
             self.fb.jump(done, &[none]);
         } else {

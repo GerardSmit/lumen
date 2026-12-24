@@ -628,6 +628,7 @@ impl Writes {
         let mut w = Writes::default();
         for &i in &func.blocks[b.index()].insts {
             match *func.inst(i) {
+                InstData::Store { .. } if func.mem_flags(i).is_fresh() => {}
                 InstData::Store { kind, addr, offset, .. } if func.mem_flags(i).class.is_known() => {
                     let lo = offset as i64;
                     w.stores.push((func.mem_flags(i).class, func.resolve(addr), lo, lo + kind.bytes() as i64));
@@ -1790,6 +1791,21 @@ fn early_calls(func: &mut Function, b: Block, slot: usize, to: Block, from: impl
     Some(x)
 }
 
+/// The block nearest above the loop at `copy.header` that branches past it, when all that enters the loop
+/// goes through there.
+fn branch_past(func: &Function, cfg: &Cfg, copy: &Fast) -> Option<Block> {
+    let mut from = cfg.preds[copy.header.index()].iter().filter(|&&p| !cfg.dominates(copy.header, p));
+    let (Some(&from), None) = (from.next(), from.next()) else { return None };
+    let mut b = from;
+    loop {
+        if func.inst(func.terminator(b)?).successors().iter().any(|c| c.block == copy.fail) {
+            return Some(b);
+        }
+        let &[p] = &cfg.preds[b.index()] else { return None };
+        b = p;
+    }
+}
+
 /// Build the dispatcher and the fast copy of `lp` per `plan`, for `repair` to finish: `vmap` gets
 /// what stands for the loop's values in the copy. `counts`: the parameters the header of the original
 /// got for that. The blocks from `first_new` on are not in `cfg`. Gives the copy of each block.
@@ -1822,6 +1838,7 @@ fn apply(
             func.blocks[t.index()].cold = func.blocks[b.index()].cold;
             func.blocks[t.index()].leaves = func.blocks[b.index()].leaves;
             func.blocks[t.index()].few_trips = func.blocks[b.index()].few_trips;
+            func.blocks[t.index()].many_trips = func.blocks[b.index()].many_trips;
             func.blocks[t.index()].trips = func.blocks[b.index()].trips;
             (b, t)
         })
@@ -1837,10 +1854,16 @@ fn apply(
             (b, g)
         })
         .collect();
+    // The branches past the copies of loops inside stay, though it is known here which way they go:
+    // what is tested later on the way into those copies leads there.
+    let mut stay: Vec<Block> = Vec::new();
     for k in 0..copies.len() {
         let inner = copies[k];
         if let (Some(&header), None) = (twin.get(&inner.header), twin.get(&inner.fail)) {
             copies.push(Fast { header, ..inner });
+            if plan.way_out.is_none() {
+                stay.extend(branch_past(func, cfg, &inner).into_iter().filter(|b| twin.contains_key(b)));
+            }
         }
     }
     copies.push(Fast { header: fh, fail, slow: h });
@@ -2105,7 +2128,7 @@ fn apply(
                 continue;
             }
             let mut data = func.inst(i).clone();
-            if let (Some(slot), true) = (plan.fold[b.index()], data.is_terminator()) {
+            if let (Some(slot), true, false) = (plan.fold[b.index()], data.is_terminator(), stay.contains(&b)) {
                 let kept = data.successors()[slot].clone();
                 data = InstData::Jump { dest: kept };
             }

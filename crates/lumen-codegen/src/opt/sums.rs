@@ -3,7 +3,8 @@
 //! `i + x` is tested by converting it to an integer and back, which waits for the sum and is done
 //! for each one. When `x` is an integer of 32 bits the sum is one as well and can be computed as
 //! one, and an `x` that a loop does not change is tested once. When it is not, rarely run code
-//! tests the sum as before. The low bits of such a sum are found in the same way.
+//! tests the sum as before. The low bits of such a sum are found in the same way, also when there are
+//! more such numbers in it, or products of them.
 use super::integers::{leaf, whole_const, whole_test, Size, SMALL};
 use crate::cfg::Cfg;
 use crate::ir::*;
@@ -13,10 +14,20 @@ const DEPTH: u32 = 3;
 /// Tests replaced per function at most.
 const MAX_TESTS: usize = 64;
 
-/// The number in the sum `v` that is not known to be an integer, into `other`; how far from zero
-/// the sum is at most when that one is an integer of 32 bits. None when it may get too far or has
-/// more of them.
-fn terms(f: &Function, cfg: &Cfg, v: Value, depth: u32, other: &mut Option<Value>) -> Option<Size> {
+/// What a sum may have in it.
+struct Terms {
+    /// The numbers that are not known to be integers, and how many there may be.
+    others: Vec<Value>,
+    limit: usize,
+    /// How far from zero a part of it may be.
+    most: Size,
+    /// Whether it may be a negative zero where the integers give zero.
+    unsigned_zero: bool,
+}
+
+/// The numbers in the sum `v` that are not known to be integers, into `to`; how far from zero the sum is at
+/// most when those are integers of 32 bits. None when it may get too far or has too many of them.
+fn terms(f: &Function, cfg: &Cfg, v: Value, depth: u32, to: &mut Terms) -> Option<Size> {
     let v = f.resolve(v);
     if let Some(n) = whole_const(f, v) {
         return Some(n.unsigned_abs().max(1));
@@ -26,25 +37,29 @@ fn terms(f: &Function, cfg: &Cfg, v: Value, depth: u32, other: &mut Option<Value
             return Some(size);
         }
         if depth > 0 {
-            let before = *other;
+            let before = to.others.len();
+            let constant = |v: Value| whole_const(f, f.resolve(v)).is_some();
             let size = match *f.inst(i) {
-                InstData::Binary { op: BinaryOp::Fadd | BinaryOp::Fsub, args: [a, b] } => terms(f, cfg, a, depth - 1, other)
-                    .and_then(|x| Some(x + terms(f, cfg, b, depth - 1, other)?)),
-                InstData::Binary { op: BinaryOp::Fmul, args: [a, b] } if whole_const(f, f.resolve(a)).is_some() || whole_const(f, f.resolve(b)).is_some() => {
-                    terms(f, cfg, a, depth - 1, other).and_then(|x| x.checked_mul(terms(f, cfg, b, depth - 1, other)?))
+                InstData::Binary { op: BinaryOp::Fadd | BinaryOp::Fsub, args: [a, b] } => {
+                    terms(f, cfg, a, depth - 1, to).and_then(|x| Some(x + terms(f, cfg, b, depth - 1, to)?))
+                }
+                InstData::Binary { op: BinaryOp::Fmul, args: [a, b] } if to.unsigned_zero || constant(a) || constant(b) => {
+                    terms(f, cfg, a, depth - 1, to).and_then(|x| x.checked_mul(terms(f, cfg, b, depth - 1, to)?))
                 }
                 _ => None,
             };
-            if let Some(size) = size.filter(|&n| n <= SMALL) {
+            if let Some(size) = size.filter(|&n| n <= to.most) {
                 return Some(size);
             }
-            *other = before;
+            to.others.truncate(before);
         }
     }
-    if other.is_some_and(|o| o != v) {
-        return None;
+    if !to.others.contains(&v) {
+        if to.others.len() == to.limit {
+            return None;
+        }
+        to.others.push(v);
     }
-    *other = Some(v);
     Some(1 << 31)
 }
 
@@ -54,10 +69,10 @@ fn put(f: &mut Function, b: Block, data: InstData) -> Value {
     f.results(i)[0]
 }
 
-/// The sum `v` in I64, at the end of `b`, where `other` is the integer `whole`.
-fn compute(f: &mut Function, cfg: &Cfg, b: Block, v: Value, other: Value, whole: Value) -> Value {
+/// The sum `v` in I64, at the end of `b`, where each of `others` is the integer that comes with it.
+fn compute(f: &mut Function, cfg: &Cfg, b: Block, v: Value, others: &[(Value, Value)]) -> Value {
     let v = f.resolve(v);
-    if v == other {
+    if let Some(&(_, whole)) = others.iter().find(|o| o.0 == v) {
         return whole;
     }
     if let Some(n) = whole_const(f, v) {
@@ -72,7 +87,7 @@ fn compute(f: &mut Function, cfg: &Cfg, b: Block, v: Value, other: Value, whole:
         return put(f, b, InstData::Convert { op, to: Type::I64, arg: n });
     }
     let InstData::Binary { op, args: [x, y] } = *f.inst(i) else { unreachable!("a sum that was looked at") };
-    let args = [compute(f, cfg, b, x, other, whole), compute(f, cfg, b, y, other, whole)];
+    let args = [x, y].map(|v| compute(f, cfg, b, v, others));
     let op = match op {
         BinaryOp::Fadd => BinaryOp::Iadd,
         BinaryOp::Fsub => BinaryOp::Isub,
@@ -82,11 +97,11 @@ fn compute(f: &mut Function, cfg: &Cfg, b: Block, v: Value, other: Value, whole:
 }
 
 /// How many numbers in the sum `v` were converted from an integer.
-fn converted(f: &Function, v: Value, other: Value, depth: u32) -> u32 {
+fn converted(f: &Function, v: Value, others: &[Value], depth: u32) -> u32 {
     let v = f.resolve(v);
     match f.values[v.index()].def {
-        ValueDef::Result(i, 0) if v != other => match *f.inst(i) {
-            InstData::Binary { args: [a, b], .. } if depth > 0 => converted(f, a, other, depth - 1) + converted(f, b, other, depth - 1),
+        ValueDef::Result(i, 0) if !others.contains(&v) => match *f.inst(i) {
+            InstData::Binary { args: [a, b], .. } if depth > 0 => converted(f, a, others, depth - 1) + converted(f, b, others, depth - 1),
             InstData::Convert { .. } => 1,
             _ => 0,
         },
@@ -94,25 +109,41 @@ fn converted(f: &Function, v: Value, other: Value, depth: u32) -> u32 {
     }
 }
 
-/// Test the other number of sums in loops that are only taken for their low 32 bits, where that spares the
+/// Numbers that are tested for one sum taken for its low bits, at most.
+const MAX_OTHERS: usize = 3;
+
+/// `other` as an I32 at the end of `b`, and whether it is one.
+fn narrowed(f: &mut Function, b: Block, other: Value) -> (Value, Value) {
+    let small = put(f, b, InstData::Convert { op: ConvOp::ToSintAny, to: Type::I32, arg: other });
+    let back = put(f, b, InstData::Convert { op: ConvOp::FromSint, to: Type::F64, arg: small });
+    (small, put(f, b, InstData::FloatCmp { cc: FloatCC::Eq, args: [back, other] }))
+}
+
+/// Test the other numbers of sums in loops that are only taken for their low 32 bits, where that spares the
 /// conversions of the rest; whether there were any.
 pub(super) fn low_bits(f: &mut Function, cfg_slot: &mut Option<Cfg>) -> bool {
     f.resolve_aliases();
     let cfg = cfg_slot.take().unwrap_or_else(|| Cfg::new(f));
     let mut again = vec![false; f.blocks.len()];
-    cfg.natural_loops().iter().flat_map(|lp| &lp.blocks).for_each(|b| again[b.index()] = true);
-    let mut found: Vec<(Block, Inst, Value, Value)> = Vec::new();
+    let mut heads = vec![false; f.blocks.len()];
+    for lp in cfg.natural_loops() {
+        lp.blocks.iter().for_each(|b| again[b.index()] = true);
+        heads[lp.header.index()] = true;
+    }
+    let mut found: Vec<(Block, Inst, Value, Vec<Value>)> = Vec::new();
     for &b in cfg.rpo.iter().filter(|b| again[b.index()] && !f.blocks[b.index()].cold) {
         // The last of a block first, so that what is before it stays there.
         for &i in f.blocks[b.index()].insts.iter().rev() {
             let InstData::Convert { op: ConvOp::ToInt32Modulo, to: Type::I32, arg } = *f.inst(i) else { continue };
-            let (sum, mut other) = (f.resolve(arg), None);
-            if terms(f, &cfg, sum, DEPTH, &mut other).is_none() {
+            let sum = f.resolve(arg);
+            let mut all = Terms { others: Vec::new(), limit: MAX_OTHERS, most: 1 << 52, unsigned_zero: true };
+            if terms(f, &cfg, sum, DEPTH, &mut all).is_none() || all.others.is_empty() {
                 continue;
             }
-            let Some(other) = other.filter(|&o| o != sum && matches!(f.values[o.index()].def, ValueDef::Result(..))) else { continue };
-            if converted(f, sum, other, DEPTH) >= 2 {
-                found.push((b, i, sum, other));
+            // (Not one that a loop goes on with.)
+            let made = |&o: &Value| o != sum && !matches!(f.values[o.index()].def, ValueDef::Param(b, _) if heads[b.index()]);
+            if all.others.iter().all(made) && converted(f, sum, &all.others, DEPTH) >= 2 {
+                found.push((b, i, sum, all.others));
             }
         }
     }
@@ -121,21 +152,24 @@ pub(super) fn low_bits(f: &mut Function, cfg_slot: &mut Option<Cfg>) -> bool {
         *cfg_slot = Some(cfg);
         return false;
     }
-    for (block, low, sum, other) in found {
+    for (block, low, sum, others) in found {
         let insts = &mut f.blocks[block.index()].insts;
         let at = insts.iter().position(|&i| i == low).expect("where it was found");
         let mut after = insts.split_off(at + 1);
         insts.pop();
-        let small = put(f, block, InstData::Convert { op: ConvOp::ToSintAny, to: Type::I32, arg: other });
-        let back = put(f, block, InstData::Convert { op: ConvOp::FromSint, to: Type::F64, arg: small });
-        let is_small = put(f, block, InstData::FloatCmp { cc: FloatCC::Eq, args: [back, other] });
+        let tested: Vec<(Value, Value)> = others.iter().map(|&o| narrowed(f, block, o)).collect();
+        let mut is_small = tested[0].1;
+        for &(_, ok) in &tested[1..] {
+            is_small = put(f, block, InstData::Binary { op: BinaryOp::Band, args: [is_small, ok] });
+        }
         let [quick, rare, join] = [(); 3].map(|_| f.create_block());
         let n = f.append_block_param(join, Type::I32);
         let to = |block: Block, args: Vec<Value>| BlockCall { block, args: args.into() };
         put_end(f, block, InstData::Brif { cond: is_small, then: to(quick, vec![]), else_: to(rare, vec![]) });
 
-        let small = put(f, quick, InstData::Convert { op: ConvOp::Sext, to: Type::I64, arg: small });
-        let v = compute(f, &cfg, quick, sum, other, small);
+        let wide = tested.iter().map(|&(small, _)| put(f, quick, InstData::Convert { op: ConvOp::Sext, to: Type::I64, arg: small }));
+        let others: Vec<(Value, Value)> = others.iter().copied().zip(wide.collect::<Vec<_>>()).collect();
+        let v = compute(f, &cfg, quick, sum, &others);
         let v = put(f, quick, InstData::Convert { op: ConvOp::Wrap, to: Type::I32, arg: v });
         put_end(f, quick, InstData::Jump { dest: to(join, vec![v]) });
 
@@ -186,9 +220,9 @@ fn find(f: &Function, cfg: &Cfg, b: Block, counts: &[bool]) -> Option<Test> {
     if yes == no || cfg.preds[yes.index()].len() != 1 {
         return None;
     }
-    let mut other = None;
-    terms(f, cfg, sum, DEPTH, &mut other)?;
-    let other = other.filter(|&o| o != sum && !counts[o.index()])?;
+    let mut all = Terms { others: Vec::new(), limit: 1, most: SMALL, unsigned_zero: false };
+    terms(f, cfg, sum, DEPTH, &mut all)?;
+    let other = all.others.pop().filter(|&o| o != sum && !counts[o.index()])?;
     Some(Test { block: b, sum, whole, other, slot })
 }
 
@@ -216,16 +250,14 @@ pub(super) fn test_terms(f: &mut Function, cfg_slot: &mut Option<Cfg>, all: bool
     let mut made: Vec<(Block, Block)> = Vec::new();
     for Test { block, sum, whole, other, slot } in tests {
         let end = f.blocks[block.index()].insts.pop().expect("a block ends in a branch");
-        let small = put(f, block, InstData::Convert { op: ConvOp::ToSintAny, to: Type::I32, arg: other });
-        let back = put(f, block, InstData::Convert { op: ConvOp::FromSint, to: Type::F64, arg: small });
-        let is_small = put(f, block, InstData::FloatCmp { cc: FloatCC::Eq, args: [back, other] });
+        let (small, is_small) = narrowed(f, block, other);
         let [quick, rare, join] = [(); 3].map(|_| f.create_block());
         let n = f.append_block_param(join, Type::I64);
         let to = |block: Block, args: Vec<Value>| BlockCall { block, args: args.into() };
         put_end(f, block, InstData::Brif { cond: is_small, then: to(quick, vec![]), else_: to(rare, vec![]) });
 
         let small = put(f, quick, InstData::Convert { op: ConvOp::Sext, to: Type::I64, arg: small });
-        let v = compute(f, &cfg, quick, sum, other, small);
+        let v = compute(f, &cfg, quick, sum, &[(other, small)]);
         put_end(f, quick, InstData::Jump { dest: to(join, vec![v]) });
 
         f.blocks[rare.index()].cold = true;

@@ -2154,14 +2154,20 @@ impl<L: Lang> Tr<'_, '_, L> {
         Ok(())
     }
 
-    /// [`Samples::few_trips`] of the loop `self.an.headers[h]`.
-    fn few_trips(&self, h: usize) -> Option<u8> {
+    /// Mark the current block as the head of the loop `self.an.headers[h]` when it runs few iterations each
+    /// time, or many.
+    fn mark_trips(&mut self, h: usize) {
         if !L::BRANCH_FEEDBACK || self.aot {
-            return None;
+            return;
         }
         let (head, back) = (self.an.headers[h].pc, self.an.headers[h].back);
-        let first = self.an.at[head] as usize;
-        self.p.jit.few_trips(self.an.insns[first..].iter().copied(), head..=back).map(|x| x.1)
+        let body = &self.an.insns[self.an.at[head] as usize..];
+        if let Some((_, trips)) = self.p.jit.few_trips(body.iter().copied(), head..=back) {
+            crate::bytecode::jit::log_with(|| format!("{}: loop at {head} runs {trips} times each", self.p.name));
+            self.fb.mark_few_trips(trips);
+        } else if self.p.jit.many_trips(body.iter().copied(), head..=back) {
+            self.fb.mark_many_trips();
+        }
     }
 
     /// The pc of the next instruction when it is a branch on the truth of `r` in the same
@@ -3061,10 +3067,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             }
             if self.an.leader[k] {
                 if let Ok(h) = self.an.headers.binary_search_by_key(&pc, |h| h.pc) {
-                    if let Some(trips) = self.few_trips(h) {
-                        crate::bytecode::jit::log_with(|| format!("{}: loop at {pc} runs {trips} times each", self.p.name));
-                        self.fb.mark_few_trips(trips);
-                    }
+                    self.mark_trips(h);
                     self.poll_check(pc);
                 }
             }

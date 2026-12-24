@@ -709,7 +709,7 @@ fn js_prevent_extensions(i: &mut Interp, obj: &Value) -> Result<bool, Value> {
             }
         }
         i.materialize(o);
-        o.borrow_mut().extensible = false;
+        o.borrow_mut().prevent_extensions();
     }
     Ok(true)
 }

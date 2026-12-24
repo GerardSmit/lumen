@@ -8,7 +8,7 @@
 use super::*;
 use super::made::{Lent, On, ROOM_CLASS};
 use super::resume::Point;
-use crate::bytecode::jit::profile::{note_new_way, Home};
+use crate::bytecode::jit::profile::{note_new_way, Home, ALL_WAYS};
 use crate::bytecode::jit::{
     improve, leave_out, leave_out_on_words, leaving, lose, settled, unsteady, wider, RecordField, RecordFill, RecordKind, Sample,
     SequenceSpec, AGAIN_WORD,
@@ -102,7 +102,6 @@ struct Cause {
     spot: Spot,
     another_way: Rc<Cell<bool>>,
     way: Option<(*const Cell<Sample>, bool)>,
-    leaves: bool,
     polls: bool,
 }
 
@@ -119,8 +118,6 @@ pub(super) struct Miss {
     /// The guard is of a way a branch never went: the branch's sample, which the code keeps, and
     /// whether the way is its jump.
     way: Option<(*const Cell<Sample>, bool)>,
-    /// The way of the branch is one that the function in place does not have there.
-    leaves: bool,
     /// No guard: a loop polls.
     polls: bool,
     code: Rc<Misses>,
@@ -340,7 +337,7 @@ impl Stretching {
 
     /// What a guard of the instruction evaluated that fails is put down to.
     fn cause(&self, way: Option<(*const Cell<Sample>, bool)>, polls: bool) -> Cause {
-        Cause { spot: self.now.spot.clone(), another_way: self.now.another_way.clone(), way, leaves: false, polls }
+        Cause { spot: self.now.spot.clone(), another_way: self.now.another_way.clone(), way, polls }
     }
 
     /// How much there is of what evaluation adds to, for [`Stretching::back_to`].
@@ -446,7 +443,7 @@ impl Miss {
 
     /// How often code was compiled again for this. (A way that a branch went is known from then on.)
     fn times(&self) -> u32 {
-        if self.way.is_some() || self.leaves { 0 } else { self.spot.level.into() }
+        if self.way.is_some() { 0 } else { self.spot.level.into() }
     }
 }
 
@@ -463,7 +460,7 @@ impl Misses {
     /// Whether those are all of ways that branches never went.
     pub(in crate::bytecode::jit) fn new_ways(&self, words: usize) -> bool {
         let mut failing = self.failing(words, true).peekable();
-        failing.peek().is_some() && failing.all(|m| m.way.is_some())
+        failing.peek().is_some() && failing.all(|m| m.way.is_some() || m.spot.pc == ALL_WAYS)
     }
 
     /// Have the instructions of the guards that fail assume less, if they are to blame (`wears`); the first
@@ -479,12 +476,14 @@ impl Misses {
             match m.way {
                 // SAFETY: the prototype of the branch is there.
                 Some((sample, jumped)) if home.lives() => note_new_way(unsafe { &*sample }, jumped),
-                None if m.leaves && wears => home.leave(*pc),
+                Some(_) => {}
+                None if *pc == ALL_WAYS => home.wear(*pc, 1),
                 None if wears => home.wear(*pc, if m.another_way.get() { level + 1 } else { TRIES as u8 }),
-                _ => {}
+                None => {}
             }
             if !name.is_empty() {
-                all += &format!("{}{name}@{pc}", if all.is_empty() { "" } else { ", " });
+                let at = if *pc == ALL_WAYS { "unusual ways".into() } else { pc.to_string() };
+                all += &format!("{}{name}@{at}", if all.is_empty() { "" } else { ", " });
             }
         }
         all
@@ -643,8 +642,9 @@ impl<L: Lang> Tr<'_, '_, L> {
             let live = crate::exec::IcCopies::<L::Ic, { crate::bytecode::IC_WAYS }>::original(cells, 0);
             (live, Sites::<L>::states(&*cells).collect::<Vec<_>>())
         };
+        let expected = move |now: &L::Ic| known.iter().any(|then| then.covers(now) || now.is_early(then));
         // SAFETY: the code keeps the prototype, whose cells do not move.
-        let learned = move || unsafe { Sites::<L>::states(&*live) }.any(|now| !known.iter().any(|then| then.covers(&now)));
+        let learned = move || unsafe { Sites::<L>::states(&*live) }.any(|now| !expected(&now));
         self.other_site(q, at, None, (live.cast(), Some(Box::new(learned))), full)
     }
 
@@ -990,6 +990,19 @@ impl<L: Lang> Tr<'_, '_, L> {
         b
     }
 
+    /// The block to go to where `body` goes, in state `s`, another way than the usual ones that it was
+    /// evaluated for.
+    pub(super) fn unusual_way(&mut self, body: &Body<'_, L>, s: &State) -> Block {
+        if !self.stretch.on {
+            return body.bail.get();
+        }
+        let b = self.fb.create_block();
+        let mut cause = self.stretch.cause(None, false);
+        (cause.spot.pc, cause.spot.level) = (ALL_WAYS, 0);
+        self.stretch.blamed.push((b, s.point, cause));
+        b
+    }
+
     /// The block to go to in state `s` when the interpreter is to go on, which is no fault of the
     /// instruction evaluated.
     pub(super) fn idle_way(&mut self, s: &State) -> Block {
@@ -999,27 +1012,15 @@ impl<L: Lang> Tr<'_, '_, L> {
         b
     }
 
-    /// The block to go to in state `s` when the branch evaluated goes where the function in place does not
-    /// have it here.
-    pub(super) fn uncovered_way(&mut self, body: &Body<'_, L>, s: &State) -> Block {
-        if !self.stretch.on {
-            return body.bail.get();
-        }
-        let b = self.fb.create_block();
-        let cause = Cause { leaves: true, ..self.stretch.cause(None, false) };
-        self.stretch.blamed.push((b, s.point, cause));
-        b
-    }
-
     /// What counts the guards that fail for `cause`.
     fn miss(&mut self, cause: Cause) -> *const Miss {
-        let Cause { spot, another_way, way, leaves, polls } = cause;
+        let Cause { spot, another_way, way, polls } = cause;
         let code = if polls {
             Rc::new(Misses { of: Cell::new(self.p.at() as usize), told: Cell::new(true), ..Misses::default() })
         } else {
             self.stretch.misses.clone()
         };
-        let miss = Rc::new(Miss { count: Cell::new(0), most: self.stretch.most, spot, lost: Cell::new(0), another_way, way, leaves, polls, code });
+        let miss = Rc::new(Miss { count: Cell::new(0), most: self.stretch.most, spot, lost: Cell::new(0), another_way, way, polls, code });
         if !polls {
             self.stretch.misses.sites.borrow_mut().push(Rc::downgrade(&miss));
         }
@@ -1497,7 +1498,10 @@ impl<L: Lang> Tr<'_, '_, L> {
     pub(super) fn commit(&mut self, writes: &[Write]) -> Option<()> {
         for w in writes {
             match *w {
-                Write::Field { at, word, .. } => (L::JIT_FIELD?.set?.plain_put)(&mut self.fb, at, word),
+                Write::Field { at, word, key, .. } => {
+                    let put = L::JIT_FIELD?.set?.plain_put;
+                    self.fb.name_field(key.name, |fb| put(fb, at, word));
+                }
                 Write::Cell { ptr, word, .. } => {
                     let cell = self.spec.cell?;
                     let flags = MemFlags::new(cell.class).stable().writeback();

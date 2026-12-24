@@ -750,7 +750,8 @@ impl ViewKinds {
         1 << u32::from(kind).min(Self::TOLD)
     }
 
-    fn of(bits: u16) -> ViewKinds {
+    fn of(sample: Sample) -> ViewKinds {
+        let bits = (sample >> FB_KINDS) as u16;
         ViewKinds(if bits >> Self::TOLD == 0 { bits } else { 0 })
     }
 
@@ -916,9 +917,14 @@ pub struct IcFieldSpec<I: 'static> {
 
 impl<I: 'static> IcFieldSpec<I> {
     /// How to compute the field that constant `k` of the prototype at `proto` names, for a read whose
-    /// receivers were views, or something else.
-    fn number(&self, proto: *const u8, k: usize, seen: (bool, bool)) -> Option<FieldNumFn> {
-        self.num.filter(|n| (n.key)(proto, k)).map(|n| n.get_fn(seen))
+    /// receivers were `seen` (`None`: the code is for any process), and the tags of the receivers to do it for.
+    fn number(&self, proto: *const u8, k: usize, seen: Option<Receivers>) -> Option<(FieldNumFn, u64)> {
+        let num = self.num.filter(|n| (n.key)(proto, k))?;
+        let tags = match seen {
+            Some(s) if s.others != (s.views || s.lists) => if s.others { num.tags & !self.tags } else { num.tags & self.tags },
+            _ => num.tags,
+        };
+        Some((num.get_fn(seen), tags))
     }
 
     /// `get`, and `number` for receivers that the `cells` know nothing of.
@@ -1170,9 +1176,13 @@ pub struct FieldSet<I: 'static> {
 pub struct FieldNum {
     /// `key(proto, k)`: whether constant `k` of the prototype (`*const Proto<L>`) is such a key.
     pub key: fn(*const u8, usize) -> bool,
+    /// The tags of the receivers it is computed for.
+    pub tags: u64,
     /// `get(fb, obj, miss)`: the `F64` value for the receiver at address `obj` (any tag), every
     /// guard branching to `miss`.
     pub get: FieldNumFn,
+    /// `get` for code that runs in this process only.
+    pub get_here: FieldNumFn,
     /// `get` for code that runs in this process only, as [`ElemSpec::get_native`], where the
     /// receiver may be a view ([`super::Lang::jit_is_view`]).
     pub get_native: Option<FieldNumFn>,
@@ -1184,11 +1194,26 @@ pub struct FieldNum {
 pub type FieldNumFn = for<'f> fn(&mut lumen_codegen::FunctionBuilder<'f>, lumen_codegen::Value, lumen_codegen::Block) -> lumen_codegen::Value;
 
 impl FieldNum {
-    /// For a read whose receivers were views, or something else.
-    fn get_fn(&self, (views, others): (bool, bool)) -> FieldNumFn {
-        let only = self.get_view.filter(|_| views && !others);
-        only.or(self.get_native.filter(|_| views)).unwrap_or(self.get)
+    fn get_fn(&self, seen: Option<Receivers>) -> FieldNumFn {
+        let Some(seen) = seen else { return self.get };
+        let only = self.get_view.filter(|_| seen.views && !seen.lists && !seen.others);
+        only.or(self.get_native.filter(|_| seen.views)).unwrap_or(self.get_here)
     }
+}
+
+/// The kinds of receivers that a field read saw.
+#[derive(Clone, Copy)]
+struct Receivers {
+    /// Views ([`super::Lang::jit_is_view`]).
+    views: bool,
+    /// Others of the tags that fields are found of ([`IcFieldSpec::tags`]).
+    lists: bool,
+    /// Values of other tags.
+    others: bool,
+}
+
+impl Receivers {
+    const ANY: Self = Receivers { views: true, lists: true, others: true };
 }
 
 /// One way of the cache of a direct call site in native code (a site has [`CALL_WAYS`]): a
@@ -1389,6 +1414,8 @@ pub struct SortSpec {
     pub tag: u8,
     /// `(fb, handle)`: that of the value with this handle, an `I32`.
     pub of: for<'f> fn(&mut lumen_codegen::FunctionBuilder<'f>, lumen_codegen::Value) -> Option<lumen_codegen::Value>,
+    /// `(sort, usual)`: [`IcSlot::is_early`](crate::exec::IcSlot::is_early).
+    pub is_early: fn(u32, u32) -> bool,
 }
 
 /// What a callee's register holds at entry (`Lang::jit_entry_reg`).
@@ -2997,7 +3024,7 @@ fn words_of<V: crate::value::VmValue>(v: &V) -> (u8, u64) {
 }
 
 /// The feedback of an instruction.
-pub(super) type Sample = u16;
+pub(super) type Sample = u32;
 /// Feedback bits: the instruction produced a number / a value of another kind.
 pub(super) const FB_NUM: Sample = 1;
 pub(super) const FB_OTHER: Sample = 2;
@@ -3013,6 +3040,12 @@ const FB_ELEM_GREW: Sample = 1 << 4;
 const FB_ELEM_NAMED: Sample = 1 << 5;
 /// With no view seen: an element site's container was a text.
 const FB_ELEM_TEXT: Sample = 1 << 6;
+/// A field read's receiver had none of the tags that fields are found of ([`IcFieldSpec::tags`]).
+const FB_FIELD_OTHER: Sample = 1 << 6;
+/// A compare for equality had two numbers, none of them NaN, or anything else. (Above what a
+/// conditional jump counts.)
+const FB_EQ_NUMS: Sample = 1 << 24;
+const FB_EQ_OTHER: Sample = 1 << 25;
 /// A step of a loop went by index, over entries, or over entries that make pairs.
 const FB_STEP_INDEX: Sample = 1;
 const FB_STEP_ENTRY: Sample = 2;
@@ -3106,11 +3139,19 @@ impl ProtoJit {
         }
     }
 
-    /// Record whether the field read ending at `last` was one of a view.
+    /// Record that the instruction ending at `last` compared `x` and `y` for equality.
     #[inline(always)]
-    pub(super) fn note_receiver(&self, last: usize, view: bool) {
+    pub(super) fn note_compared<L: Lang>(&self, last: usize, x: &L::Value, y: &L::Value) {
         if let Some(c) = self.feedback_cell(last) {
-            profile::note_receiver(c, view);
+            profile::note_compared::<L>(c, x, y);
+        }
+    }
+
+    /// Record that the field read ending at `last` was one of `of`.
+    #[inline(always)]
+    pub(super) fn note_receiver<L: Lang>(&self, last: usize, lang: &L, of: &L::Value) {
+        if let Some(c) = self.feedback_cell(last) {
+            profile::note_receiver(c, lang, of);
         }
     }
 

@@ -371,6 +371,9 @@ impl Drop for PropMut<'_> {
     #[inline]
     fn drop(&mut self) {
         let noted = self.props.entries.is_noted();
+        if self.prop.accessor() || !self.prop.writable() {
+            self.props.end_plain_array();
+        }
         // SAFETY: lifted by `new`, and not used after this.
         unsafe { self.props.entries.settle(self.slot, ManuallyDrop::take(&mut self.prop)) };
         if noted != self.props.entries.is_noted() {

@@ -33,6 +33,13 @@ pub struct Loop {
     pub latches: Vec<Block>,
 }
 
+impl Loop {
+    /// Whether it usually goes round at all: some way back to its start is no rare one.
+    pub(crate) fn turns(&self, func: &Function) -> bool {
+        self.latches.iter().any(|l| !func.blocks[l.index()].cold)
+    }
+}
+
 fn find_loops(cfg: &Cfg) -> Vec<Loop> {
     let mut mark = vec![u32::MAX; cfg.idom.len()];
     let mut loops = Vec::new();

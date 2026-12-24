@@ -48,7 +48,7 @@ pub(super) fn hoist(func: &mut Function, cfg_slot: &mut Option<Cfg>) -> bool {
 }
 
 fn find(func: &Function, cfg: &Cfg, lp: &Loop, places: &[Block]) -> Option<Choice> {
-    if func.blocks[lp.header.index()].cold || lp.header == func.entry() {
+    if func.blocks[lp.header.index()].cold || lp.header == func.entry() || !lp.turns(func) {
         return None;
     }
     let mut inside = vec![false; func.blocks.len()];

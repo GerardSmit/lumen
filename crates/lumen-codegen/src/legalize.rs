@@ -28,6 +28,9 @@ pub struct Legal {
 }
 
 pub fn legalize(func: &mut Function, legal: Legal) {
+    if legal.least_out_of_range && !legal.js_to_i32 {
+        convert_for_tests(func);
+    }
     for k in 0..func.layout.len() {
         for n in 0..func.blocks[func.layout[k].index()].insts.len() {
             let i = func.blocks[func.layout[k].index()].insts[n];
@@ -759,7 +762,13 @@ fn expand_js_to_i32(func: &mut Function, block: Block, pos: usize, inst: Inst, x
         append(func, fast, InstData::Convert { op: ConvOp::ToSint, to: Type::I64, arg: x }).unwrap()
     };
     jump(func, fast, join, vec![wide]);
+    let (conv, r) = reduced(func, slow, x);
+    jump(func, slow, join, vec![r]);
+    conv
+}
 
+/// `x` modulo 2^32 at the end of `slow`, wherever it is, and the conversion there that may need legalizing.
+fn reduced(func: &mut Function, slow: Block, x: Value) -> (Inst, Value) {
     let t = append(func, slow, InstData::Unary { op: UnaryOp::Trunc, arg: x }).unwrap();
     let scale = append(func, slow, fconst(Type::F64, 4294967296.0)).unwrap();
     let q = append(func, slow, InstData::Binary { op: BinaryOp::Fdiv, args: [t, scale] }).unwrap();
@@ -769,8 +778,119 @@ fn expand_js_to_i32(func: &mut Function, block: Block, pos: usize, inst: Inst, x
     let conv = func.make_inst(InstData::Convert { op: ConvOp::ToUintSat, to: Type::I32, arg: reduced });
     func.blocks[slow.index()].insts.push(conv);
     let r = append(func, slow, InstData::Convert { op: ConvOp::Uext, to: Type::I64, arg: func.results(conv)[0] }).unwrap();
-    jump(func, slow, join, vec![r]);
-    conv
+    (conv, r)
+}
+
+/// How far behind the test of a number its conversion is looked for.
+const NEAR: usize = 6;
+
+/// A branch on whether numbers are any, in rare code when they are not, before their `ToInt32`: the
+/// conversion to 64 bits fails for those that are none as for the ones out of range, so that it is the test.
+fn convert_for_tests(func: &mut Function) {
+    func.resolve_aliases();
+    let mut into = vec![0u32; func.blocks.len()];
+    let mut uses = vec![0u32; func.values.len()];
+    let mut any = false;
+    for &b in &func.layout {
+        for &i in &func.blocks[b.index()].insts {
+            func.inst(i).for_each_arg(|a| uses[a.index()] += 1);
+            any |= matches!(func.inst(i), InstData::Convert { op: ConvOp::ToInt32Modulo, .. });
+        }
+        func.successors(b).for_each(|s| into[s.index()] += 1);
+    }
+    if !any {
+        return;
+    }
+    for b in func.layout.clone() {
+        let Some(t) = func.terminator(b) else { continue };
+        let InstData::Brif { cond, then, else_ } = func.inst(t).clone() else { continue };
+        if func.blocks[b.index()].cold || !func.blocks[else_.block.index()].cold || into[then.block.index()] != 1 {
+            continue;
+        }
+        let mut tests = Vec::new();
+        let Some(tested) = numbers_tested(func, cond, &uses, &mut tests) else { continue };
+        // The conversions on the usual way.
+        let mut found: Vec<(Value, Vec<Inst>)> = Vec::new();
+        let mut at = then.block;
+        for _ in 0..NEAR {
+            for &i in &func.blocks[at.index()].insts {
+                let InstData::Convert { op: ConvOp::ToInt32Modulo, arg, .. } = *func.inst(i) else { continue };
+                if tested.contains(&arg) {
+                    match found.iter_mut().find(|f| f.0 == arg) {
+                        Some(f) => f.1.push(i),
+                        None => found.push((arg, vec![i])),
+                    }
+                }
+            }
+            let mut usual = func.successors(at).filter(|s| !func.blocks[s.index()].cold);
+            let (Some(next), None) = (usual.next(), usual.next()) else { break };
+            if into[next.index()] != 1 {
+                break;
+            }
+            at = next;
+        }
+        // One compare tests two of them.
+        let left: Vec<Value> = tested.iter().copied().filter(|x| !found.iter().any(|f| f.0 == *x)).collect();
+        if left.len().div_ceil(2) >= tested.len().div_ceil(2) {
+            continue;
+        }
+        func.blocks[b.index()].insts.retain(|i| *i != t && !tests.contains(i));
+        let number = |func: &mut Function, b: Block, x: Value| append(func, b, InstData::FloatCmp { cc: FloatCC::Eq, args: [x, x] }).unwrap();
+        let mut from = b;
+        if !left.is_empty() {
+            let mut all = number(func, from, left[0]);
+            for &x in &left[1..] {
+                let one = number(func, from, x);
+                all = append(func, from, InstData::Binary { op: BinaryOp::Band, args: [all, one] }).unwrap();
+            }
+            let next = new_block_after(func, from);
+            let data = InstData::Brif { cond: all, then: BlockCall { block: next, args: ValueList::new() }, else_: else_.clone() };
+            append(func, from, data);
+            from = next;
+        }
+        for (x, all) in found {
+            let wide = append(func, from, InstData::Convert { op: ConvOp::ToSint, to: Type::I64, arg: x }).unwrap();
+            let least = append(func, from, InstData::Iconst { ty: Type::I64, imm: i64::MIN }).unwrap();
+            let small = append(func, from, InstData::IntCmp { cc: IntCC::Ne, args: [wide, least] }).unwrap();
+            let fast = new_block_after(func, from);
+            let join = new_block_after(func, fast);
+            let odd = new_block_after(func, join);
+            let slow = new_block_after(func, odd);
+            func.blocks[odd.index()].cold = true;
+            func.blocks[slow.index()].cold = true;
+            brif(func, from, small, fast, odd);
+            jump(func, fast, join, vec![wide]);
+            let is = number(func, odd, x);
+            append(func, odd, InstData::Brif { cond: is, then: BlockCall { block: slow, args: ValueList::new() }, else_: else_.clone() });
+            let r = reduced(func, slow, x).1;
+            jump(func, slow, join, vec![r]);
+            let one = func.append_block_param(join, Type::I64);
+            for i in all {
+                func.insts[i.index()] = InstData::Convert { op: ConvOp::Wrap, to: Type::I32, arg: one };
+            }
+            from = join;
+        }
+        append(func, from, InstData::Jump { dest: then });
+    }
+}
+
+/// The values that `cond`, only made for one branch, says of that they are numbers, when that is all it says,
+/// and the instructions it does that with.
+fn numbers_tested(func: &Function, cond: Value, uses: &[u32], by: &mut Vec<Inst>) -> Option<Vec<Value>> {
+    if uses[cond.index()] != 1 {
+        return None;
+    }
+    let ValueDef::Result(i, 0) = func.values[cond.index()].def else { return None };
+    by.push(i);
+    match *func.inst(i) {
+        InstData::FloatCmp { cc: FloatCC::Eq, args: [x, y] } if func.value_type(x) == Type::F64 => Some(if x == y { vec![x] } else { return None }),
+        InstData::Binary { op: BinaryOp::Band, args: [a, b] } => {
+            let mut all = numbers_tested(func, a, uses, by)?;
+            all.extend(numbers_tested(func, b, uses, by)?);
+            Some(all)
+        }
+        _ => None,
+    }
 }
 
 /// Saturating truncation: NaN → 0, below range → MIN, above → MAX, else the unchecked form.

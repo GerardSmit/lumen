@@ -1,5 +1,5 @@
-//! Branch history is a layout hint, never a proof. Two saturating nibbles
-//! share the per-word feedback byte with result kinds. Conditional jumps do
+//! Branch history is a layout hint, never a proof. Two saturating bytes
+//! share the per-word feedback with result kinds. Conditional jumps do
 //! not produce results. As for reads, the index is the *last* word, including
 //! any auxiliary word. A single observation against the trend cancels a
 //! cold hint even if the other counter has already saturated.
@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use super::frozen::{Frozen, Text};
 use super::{
-    analyze, ElemClass, ProtoJit, Sample, ViewKinds, FB_ELEM_GREW, FB_ELEM_NAMED, FB_ELEM_PLAIN, FB_ELEM_TEXT, FB_ELEM_VIEW, FB_KINDS, FB_NUM, FB_OTHER,
+    analyze, ElemClass, ProtoJit, Receivers, Sample, ViewKinds, FB_ELEM_GREW, FB_ELEM_NAMED, FB_ELEM_PLAIN, FB_ELEM_TEXT, FB_ELEM_VIEW, FB_EQ_NUMS, FB_EQ_OTHER, FB_FIELD_OTHER, FB_KINDS, FB_NUM, FB_OTHER,
     FB_STEP_ENTRY, FB_STEP_INDEX, FB_STEP_PAIR,
 };
 use crate::bytecode::op::ArithOp;
@@ -28,9 +28,10 @@ pub(super) struct Home {
     /// The instructions whose guards kept failing when evaluated on values, by pc, and how much less they
     /// are to assume for that.
     worn: Mutex<Vec<(u32, u8)>>,
-    /// The branches that often go where the function does not run in place.
-    leaves: Mutex<Vec<u32>>,
 }
+
+/// Stands in [`Home::wear`] for the ways that code leaves out which is made for the usual ones of a function.
+pub(super) const ALL_WAYS: u32 = u32::MAX;
 
 impl Home {
     /// Whether the function, on whose thread this is, is still there.
@@ -40,18 +41,6 @@ impl Home {
 
     pub(super) fn worn(&self) -> Box<[(u32, u8)]> {
         self.worn.lock().unwrap_or_else(PoisonError::into_inner)[..].into()
-    }
-
-    pub(super) fn leaves(&self) -> Box<[u32]> {
-        self.leaves.lock().unwrap_or_else(PoisonError::into_inner)[..].into()
-    }
-
-    /// The function in place is left too often by the branch at `pc`.
-    pub(super) fn leave(&self, pc: u32) {
-        let mut leaves = self.leaves.lock().unwrap_or_else(PoisonError::into_inner);
-        if !leaves.contains(&pc) {
-            leaves.push(pc);
-        }
     }
 
     /// The guards of the instruction at `pc` fail in code for which it assumed less by one than `level`.
@@ -78,7 +67,7 @@ impl Drop for HomeOf {
 #[inline(always)]
 pub(in crate::bytecode) fn note_branch(cell: &Cell<Sample>, taken: bool) {
     if taken {
-        note_way::<4>(cell);
+        note_way::<8>(cell);
     } else {
         note_way::<0>(cell);
     }
@@ -86,26 +75,30 @@ pub(in crate::bytecode) fn note_branch(cell: &Cell<Sample>, taken: bool) {
 
 /// A conditional jump with this sample went a way that may not have been counted yet.
 pub(super) fn note_new_way(cell: &Cell<Sample>, taken: bool) {
-    if cell.get() >> (u32::from(taken) << 2) & 15 == 0 {
+    if cell.get() >> (u32::from(taken) << 3) & MOST == 0 {
         note_branch(cell, taken);
     }
 }
 
+/// The most that a way of a branch is counted to.
+const MOST: Sample = 0xff;
 /// The most that is told of how often a branch goes the same way in a row.
 const RUN: Sample = 7;
+/// Times that a branch went one way, and never the other one, after which that is no longer expected.
+const SURE: Sample = 15;
 
 /// `old` with the times in a row counted on.
 #[inline(always)]
 fn run_of_branches(old: Sample, taken: bool) -> Sample {
-    let run = old >> 8 & RUN;
-    if old >> 11 & 1 == taken as Sample {
-        return if run == RUN { old } else { old + (1 << 8) };
+    let run = old >> 16 & RUN;
+    if old >> 19 & 1 == taken as Sample {
+        return if run == RUN { old } else { old + (1 << 16) };
     }
-    let mut new = old & 0xf0ff | 1 << 8 | (taken as Sample) << 11;
+    let mut new = old & !(0xf << 16) | 1 << 16 | (taken as Sample) << 19;
     // Once is what the way out of a loop is taken.
     if run > 1 {
-        let same = old >> 12 & RUN == run;
-        new = new & 0x0fff | run << 12 | (!same as Sample) << 15;
+        let same = old >> 20 & RUN == run;
+        new = new & !(0xf << 20) | run << 20 | (!same as Sample) << 23;
     }
     new
 }
@@ -115,13 +108,13 @@ fn run_of_branches(old: Sample, taken: bool) -> Sample {
 pub(in crate::bytecode) fn note_way<const AT: u32>(cell: &Cell<Sample>) {
     let old = run_of_branches(cell.get(), AT != 0);
     cell.set(old);
-    if old & 15 << AT != 15 << AT {
+    if old & MOST << AT != MOST << AT {
         cell.set(old + (1 << AT));
-    } else if old & 14 << (4 - AT) != 0 {
+    } else if old & (MOST - 1) << (8 - AT) != 0 {
         // Both ways taken and this one saturated: halve both, so the counts keep the
         // ratio of the two ways (how many iterations a loop runs per exit). Neither
         // reaches zero, so no edge turns rare.
-        cell.set((old & 0xff00 | old >> 1 & 0x77) + (1 << AT));
+        cell.set((old & !0xffff | old >> 1 & 0x7f7f) + (1 << AT));
     }
 }
 
@@ -134,6 +127,16 @@ pub(in crate::bytecode) fn note_kind<L: Lang>(cell: &Cell<Sample>, v: &L::Value)
     cell.set(cell.get() | if tag == spec.num_tag { FB_NUM } else { FB_OTHER });
 }
 
+/// An instruction with this sample compared `x` and `y` for equality.
+#[inline(always)]
+pub(in crate::bytecode) fn note_compared<L: Lang>(cell: &Cell<Sample>, x: &L::Value, y: &L::Value) {
+    let number = |v| L::num(v).is_some_and(|n| !n.is_nan());
+    let seen = if number(x) && number(y) { FB_EQ_NUMS } else { FB_EQ_OTHER };
+    if cell.get() & seen == 0 {
+        cell.set(cell.get() | seen);
+    }
+}
+
 /// An element access with this sample had a container of `class`.
 #[inline(always)]
 pub(in crate::bytecode) fn note_elem(cell: &Cell<Sample>, class: ElemClass) {
@@ -141,7 +144,7 @@ pub(in crate::bytecode) fn note_elem(cell: &Cell<Sample>, class: ElemClass) {
     let new = match class {
         ElemClass::View(k) => {
             let seen = if old & FB_ELEM_VIEW != 0 { old } else { old & ((1 << FB_KINDS) - 1) };
-            seen | FB_ELEM_VIEW | ViewKinds::bit(k) << FB_KINDS
+            seen | FB_ELEM_VIEW | Sample::from(ViewKinds::bit(k)) << FB_KINDS
         }
         ElemClass::Text if old & FB_ELEM_VIEW == 0 => old | FB_ELEM_TEXT,
         _ => old | FB_ELEM_PLAIN,
@@ -180,10 +183,18 @@ pub(in crate::bytecode) fn note_named(cell: &Cell<Sample>) {
     }
 }
 
-/// A field read with this sample was one of a view, or of something else.
+/// A field read with this sample was one of `of`.
 #[inline(always)]
-pub(in crate::bytecode) fn note_receiver(cell: &Cell<Sample>, view: bool) {
-    cell.set(cell.get() | if view { FB_ELEM_VIEW } else { FB_ELEM_PLAIN });
+pub(in crate::bytecode) fn note_receiver<L: Lang>(cell: &Cell<Sample>, lang: &L, of: &L::Value) {
+    let Some(fields) = L::JIT_FIELD else { return };
+    // SAFETY: every value starts with its tag byte (the layout contract).
+    let tag = unsafe { *(of as *const L::Value as *const u8) };
+    let seen = match () {
+        () if fields.tags.checked_shr(tag.into()).is_none_or(|t| t & 1 == 0) => FB_FIELD_OTHER,
+        () if lang.jit_is_view(of) => FB_ELEM_VIEW,
+        () => FB_ELEM_PLAIN,
+    };
+    cell.set(cell.get() | seen);
 }
 
 /// An element read with this sample found `v` under a number in a container that is no view.
@@ -277,54 +288,69 @@ pub(super) trait Samples {
         self.feedback(last) & FB_OTHER != 0
     }
 
-    /// Whether the field read ending at `last` saw views, and whether something else.
-    fn receivers(&self, last: usize) -> (bool, bool) {
+    /// Whether the compare for equality ending at `last` had two numbers each time.
+    fn compared_numbers(&self, last: usize) -> bool {
+        self.feedback(last) & (FB_EQ_NUMS | FB_EQ_OTHER) == FB_EQ_NUMS
+    }
+
+    /// What the field read ending at `last` saw.
+    fn receivers(&self, last: usize) -> Receivers {
         let f = self.feedback(last);
-        (f & FB_ELEM_VIEW != 0, f & FB_ELEM_PLAIN != 0)
+        Receivers { views: f & FB_ELEM_VIEW != 0, lists: f & FB_ELEM_PLAIN != 0, others: f & FB_FIELD_OTHER != 0 }
     }
 
     /// The containers an element access ending at `last` saw: whether ordinary (or other) ones,
     /// and views with their kinds.
     fn elem_seen(&self, last: usize) -> (bool, Option<ViewKinds>) {
         let f = self.feedback(last);
-        (f & FB_ELEM_PLAIN != 0, (f & FB_ELEM_VIEW != 0).then(|| ViewKinds::of(f >> FB_KINDS)))
+        (f & FB_ELEM_PLAIN != 0, (f & FB_ELEM_VIEW != 0).then(|| ViewKinds::of(f)))
     }
 
     /// How often the conditional jump `insn` at `pc` fell through and how often it jumped,
-    /// relative to each other (counts saturate at 15).
-    fn branch_counts(&self, pc: usize, insn: Insn) -> (u8, u8) {
+    /// relative to each other (counts saturate at [`MOST`]).
+    fn branch_counts(&self, pc: usize, insn: Insn) -> (u32, u32) {
         let counts = self.feedback(pc + insn.len as usize - 1);
-        (counts as u8 & 15, counts as u8 >> 4)
+        (counts & MOST, counts >> 8 & MOST)
     }
 
     /// How often in a row the conditional jump `insn` at `pc` went the same way before it went the
     /// other way once, when that was as often the last two times, and not many.
     fn steady_run(&self, pc: usize, insn: Insn) -> Option<u8> {
         let sample = self.feedback(pc + insn.len as usize - 1);
-        let run = sample >> 12 & RUN;
-        (sample >> 15 == 0 && run != 0 && run != RUN).then_some(run as u8)
+        let run = sample >> 20 & RUN;
+        (sample >> 23 & 1 == 0 && run != 0 && run != RUN).then_some(run as u8)
     }
 
     /// Whether the loop `body`, with the instructions `insns` from its first one on, is left after a few
     /// iterations per entry: one of its exits is taken at least once for every eight times it stays. And how
-    /// many iterations the last entries had, if all had as many, else 0; `None` when neither is so. The counts
-    /// are four bits, halved together when staying saturates: a loop running long between exits shows two
-    /// exits over a saturated count until it next stays.
+    /// many iterations the last entries had, if all had as many, else 0; `None` when neither is so.
     fn few_trips(&self, insns: impl Iterator<Item = (usize, Insn)>, body: std::ops::RangeInclusive<usize>) -> Option<(bool, u8)> {
         insns.take_while(|(pc, _)| pc <= body.end()).find_map(|(pc, i)| {
             let (fell, jumped) = self.branch_counts(pc, i);
             let (stay, leave) = if leaves(pc, i, body.clone())? { (fell, jumped) } else { (jumped, fell) };
             let steady = self.steady_run(pc, i);
-            let few = leave > 0 && u32::from(stay) < 8 * u32::from(leave) && (stay, leave) != (15, 2);
+            let few = leave > 0 && stay < 8 * leave;
             (few || steady.is_some()).then(|| (few, steady.unwrap_or(0)))
         })
+    }
+
+    /// Whether such a loop runs many iterations per entry: the first of its exits that was taken more than
+    /// once, or that it went past often, is taken seldom.
+    fn many_trips(&self, insns: impl Iterator<Item = (usize, Insn)>, body: std::ops::RangeInclusive<usize>) -> bool {
+        const MANY: u32 = 12;
+        let first = insns.take_while(|(pc, _)| pc <= body.end()).find_map(|(pc, i)| {
+            let (fell, jumped) = self.branch_counts(pc, i);
+            let (stay, leave) = if leaves(pc, i, body.clone())? { (fell, jumped) } else { (jumped, fell) };
+            (leave > 1 || stay >= 2 * MANY).then_some(stay >= MANY * leave)
+        });
+        first == Some(true)
     }
 
     /// The share of the runs of the conditional jump `insn` at `pc` that jumped; `None` for
     /// another instruction and one that never ran.
     fn jumped(&self, pc: usize, insn: Insn) -> Option<f32> {
         let (fell, jumped) = self.branch_counts(pc, insn);
-        (counted(insn) && fell + jumped != 0).then(|| f32::from(jumped) / f32::from(fell + jumped))
+        (counted(insn) && fell + jumped != 0).then(|| jumped as f32 / (fell + jumped) as f32)
     }
 
     /// Whether the conditional jumps among `insns` say that none of them ran.
@@ -337,12 +363,13 @@ pub(super) trait Samples {
     /// No other opcodes interpret their feedback as a branch count.
     fn rare_edge(&self, pc: usize, insn: Insn) -> Option<usize> {
         let next = pc + insn.len as usize;
-        let counts = self.feedback(next - 1) & 0xff;
-        if !matches!(counts, 0x0f | 0xf0) || !counted(insn) {
-            return None;
-        }
-        let target = insn.target(pc)?;
-        (next != target).then_some(if counts == 0xf0 { next } else { target })
+        let jumps = match self.branch_counts(pc, insn) {
+            (SURE.., 0) => false,
+            (0, SURE..) => true,
+            _ => return None,
+        };
+        let target = insn.target(pc).filter(|_| counted(insn))?;
+        (next != target).then_some(if jumps { next } else { target })
     }
 }
 
@@ -398,8 +425,8 @@ impl<L: Lang> crate::bytecode::Proto<L> {
                 continue;
             }
             // One of several times that the loop was left is taken back.
-            let shift = u32::from(l.jumping) * 4;
-            if let Some(cell) = self.jit.feedback_cell(l.last as usize).filter(|c| c.get() >> shift & 15 > 1) {
+            let shift = u32::from(l.jumping) * 8;
+            if let Some(cell) = self.jit.feedback_cell(l.last as usize).filter(|c| c.get() >> shift & MOST > 1) {
                 cell.set(cell.get() - (1 << shift));
             }
         }
@@ -554,7 +581,7 @@ mod tests {
         assert_eq!(cells.len(), 1024);
         assert_eq!(jit.branch_counts(0, cmp), (0, 1));
         jit.note_branch(2, false);
-        assert_eq!(cells[2].get() & 0xff, 1);
+        assert_eq!(cells[2].get() & 0xffff, 1);
     }
 
     #[test]
@@ -574,11 +601,11 @@ mod tests {
             assert_eq!(jit.rare_edge(0, branch(Op::JumpIfGe, 2, 0)), None);
             jit.note_branch(1, !taken);
             assert_eq!(jit.rare_edge(0, cmp), None);
-            for _ in 0..300 {
+            for _ in 0..3000 {
                 jit.note_branch(1, !taken);
             }
             // The saturated way halves the other one, which stays above zero.
-            assert_eq!(jit.branch_counts(0, cmp), if taken { (15, 1) } else { (1, 15) });
+            assert_eq!(jit.branch_counts(0, cmp), if taken { (MOST, 1) } else { (1, MOST) });
             assert_eq!(jit.rare_edge(0, cmp), None);
         }
     }

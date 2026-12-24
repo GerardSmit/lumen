@@ -20,6 +20,13 @@ pub trait IcSlot: Copy + PartialEq {
     fn covers(&self, now: &Self) -> bool {
         self == now
     }
+
+    /// Whether this state is of objects that are only laid out like the first ones of their kind, where the
+    /// state `usual` is of the later ones.
+    fn is_early(&self, usual: &Self) -> bool {
+        let _ = usual;
+        false
+    }
 }
 
 #[repr(C, align(32))]
@@ -140,6 +147,8 @@ impl<S: IcSlot, const WAYS: usize> IcSites<S, WAYS> {
 struct Copied<S, const WAYS: usize> {
     site: Site<S, WAYS>,
     of: *const Site<S, WAYS>,
+    /// The site without the states that are [`IcSlot::is_early`], if it has any.
+    usual: Option<Box<Copied<S, WAYS>>>,
 }
 
 /// The states the caches of a unit had, in cells of their own ([`IcSites::ways`] is for them too).
@@ -157,6 +166,14 @@ impl<S: IcSlot, const WAYS: usize> IcCopies<S, WAYS> {
                 more: s.more.get().map(more).map_or_else(OnceCell::new, OnceCell::from),
             },
             of: s,
+            usual: s.more.get().and_then(|w| {
+                let all = || std::iter::once(s.first.get()).chain(w[1..].iter().map(Cell::get)).filter(|s| !s.is_empty());
+                let usual: Vec<S> = all().filter(|s| !all().any(|usual| s.is_early(&usual))).collect();
+                let fewer = all().count() != usual.len() && all().count() != WAYS;
+                let state = |k: usize| Cell::new(usual.get(k).copied().unwrap_or(S::EMPTY));
+                let site = Site { first: state(0), more: OnceCell::from(Box::new(std::array::from_fn(state))) };
+                fewer.then(|| Box::new(Copied { site, of: s, usual: None }))
+            }),
         };
         IcCopies { sites: all.iter().map(copy).collect() }
     }
@@ -164,6 +181,11 @@ impl<S: IcSlot, const WAYS: usize> IcCopies<S, WAYS> {
     /// The first way of `site`. Panics when out of range.
     pub fn at(&self, site: usize) -> &Cell<S> {
         &self.sites[site].site.first
+    }
+
+    /// [`IcCopies::at`] without the states that are [`IcSlot::is_early`], for a site that has any.
+    pub fn usual(&self, site: usize) -> Option<&Cell<S>> {
+        self.sites[site].usual.as_ref().map(|usual| &usual.site.first)
     }
 
     /// Whether code made for these states does for the ones the sites of `of`, which they were copied from,
@@ -180,7 +202,7 @@ impl<S: IcSlot, const WAYS: usize> IcCopies<S, WAYS> {
     /// The cell that way `k` of the site whose first way is `first` was copied from.
     ///
     /// # Safety
-    /// `first` comes from [`IcCopies::at`], the unit it is of still has its caches, and the site has
+    /// `first` comes from [`IcCopies::at`] or [`IcCopies::usual`], the unit it is of still has its caches, and the site has
     /// way `k`.
     pub unsafe fn original(first: *const Cell<S>, k: usize) -> *const Cell<S> {
         let of = (*first.cast::<Copied<S, WAYS>>()).of;

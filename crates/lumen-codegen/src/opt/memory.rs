@@ -243,7 +243,7 @@ pub(super) fn overwritten(
                 addr: p,
                 offset: o,
                 ..
-            } if f.mem_flags(i).writeback => {
+            } if f.mem_flags(i).is_writeback() => {
                 if (kind, addr, offset) == (k, p, o) {
                     return true;
                 }

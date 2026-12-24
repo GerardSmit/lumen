@@ -63,6 +63,7 @@ pub(super) fn assume(facts: &mut Facts, f: &Function, cc: FloatCC, [a, b]: [Valu
     };
     let (a, b) = (f.resolve(a), f.resolve(b));
     if cc != FloatCC::Ne {
+        facts.ordered.extend([a, b]);
         for x in [a, b] {
             if let Some(&InstData::Convert { op: ConvOp::Bitcast, arg, .. }) = made(f, x) {
                 facts.ordered.push(f.resolve(arg));
@@ -98,6 +99,46 @@ pub(super) fn assume(facts: &mut Facts, f: &Function, cc: FloatCC, [a, b]: [Valu
                 facts.small.push((f.resolve(arg), most.hi));
             }
         }
+    }
+}
+
+/// Whether the F64 `v` is neither infinite nor a NaN.
+fn finite(facts: &Facts, f: &Function, v: Value, depth: u32) -> bool {
+    match made(f, v) {
+        Some(InstData::F64const { bits }) => f64::from_bits(*bits).is_finite(),
+        Some(InstData::Convert { op: ConvOp::FromSint | ConvOp::FromUint, .. }) => true,
+        Some(&InstData::Unary { op: UnaryOp::Fneg | UnaryOp::Fabs | UnaryOp::Trunc | UnaryOp::Floor | UnaryOp::Ceil | UnaryOp::Nearest, arg }) if depth > 0 => {
+            finite(facts, f, arg, depth - 1)
+        }
+        _ => facts.int_of(f.resolve(v)).is_some(),
+    }
+}
+
+/// Whether the F64 `v` is no NaN: one that a test found to be none, or what arithmetic makes of such.
+pub(super) fn no_nan(facts: &Facts, f: &Function, v: Value, depth: u32) -> bool {
+    let v = f.resolve(v);
+    if f.value_type(v) != Type::F64 {
+        return false;
+    }
+    if facts.ordered.iter().rev().take(64).any(|&o| o == v) || finite(facts, f, v, depth) {
+        return true;
+    }
+    if depth == 0 {
+        return false;
+    }
+    let of = |v: Value| no_nan(facts, f, v, depth - 1);
+    let ends = |v: Value| finite(facts, f, v, depth - 1);
+    match made(f, v) {
+        Some(&InstData::Convert { op: ConvOp::Bitcast, arg, .. }) => {
+            let bits = f.resolve(arg);
+            facts.ordered.iter().rev().take(64).any(|&o| o == bits)
+        }
+        Some(&InstData::Unary { op: UnaryOp::Fneg | UnaryOp::Fabs | UnaryOp::Trunc | UnaryOp::Floor | UnaryOp::Ceil | UnaryOp::Nearest, arg }) => of(arg),
+        // Infinities of different signs have no sum, and zero and an infinity no product.
+        Some(&InstData::Binary { op: BinaryOp::Fadd | BinaryOp::Fsub, args: [a, b] }) => of(a) && of(b) && (ends(a) || ends(b)),
+        Some(&InstData::Binary { op: BinaryOp::Fmul, args: [a, b] }) => ends(a) && ends(b),
+        Some(&InstData::Select { if_true, if_false, .. }) => of(if_true) && of(if_false),
+        _ => false,
     }
 }
 
@@ -322,7 +363,7 @@ pub(super) fn rewrite(f: &mut Function, facts: &mut Facts, constants: &mut Const
         }
         InstData::FloatCmp { cc, args: [a, b] } => {
             let ([a, b], known) = ([f.resolve(a), f.resolve(b)], |v: Value| whole(facts, f, v, DEPTH).is_some());
-            if a == b && known(a) {
+            if a == b && (known(a) || no_nan(facts, f, a, DEPTH)) {
                 let holds = matches!(cc, FloatCC::Eq | FloatCC::Le | FloatCC::Ge);
                 f.insts[inst.index()] = InstData::Iconst { ty: Type::I32, imm: holds.into() };
                 return Some((Change::Edited, Vec::new()));

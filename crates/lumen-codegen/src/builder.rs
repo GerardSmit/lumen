@@ -147,6 +147,8 @@ struct Work {
     learnt: Vec<Learnt>,
     /// The last of them about a value.
     learnt_last: lumen_common::fasthash::FastMap<u32, u32>,
+    /// The parts of [`AliasClass::FIELDS`] by name.
+    fields: lumen_common::fasthash::FastMap<u64, u8>,
 }
 
 /// The most blocks whose memory is kept.
@@ -169,6 +171,7 @@ impl Work {
         self.cells.clear();
         self.learnt.clear();
         self.learnt_last.clear();
+        self.fields.clear();
     }
 }
 
@@ -186,6 +189,8 @@ pub struct FunctionBuilder<'a> {
     /// How many of the entry block's first instructions are pooled constants.
     n_consts: usize,
     source: SourcePosition,
+    /// See [`FunctionBuilder::name_field`].
+    field: AliasClass,
 }
 
 impl Drop for FunctionBuilder<'_> {
@@ -213,7 +218,32 @@ impl<'a> FunctionBuilder<'a> {
             nested: 0,
             n_consts: 0,
             source: SourcePosition::default(),
+            field: AliasClass::FIELDS,
         }
+    }
+
+    // ----- fields ----------------------------------------------------------------------------
+
+    /// The class of the values of fields named `name`, which other names may share: there are few.
+    pub fn field_part(&mut self, name: u64) -> AliasClass {
+        let parts = AliasClass::FIELD_PARTS;
+        let next = self.work.fields.len() % parts.len();
+        AliasClass(*self.work.fields.entry(name).or_insert(parts.start() + next as u8))
+    }
+
+    /// Emit with `f` what reads or writes the value of a field named `name`, if that is known: see
+    /// [`FunctionBuilder::field_class`].
+    pub fn name_field<R>(&mut self, name: Option<u64>, f: impl FnOnce(&mut Self) -> R) -> R {
+        let class = name.map_or(AliasClass::FIELDS, |name| self.field_part(name));
+        let around = std::mem::replace(&mut self.field, class);
+        let r = f(self);
+        self.field = around;
+        r
+    }
+
+    /// The class of the value of the field that is read or written here.
+    pub fn field_class(&self) -> AliasClass {
+        self.field
     }
 
     // ----- blocks ----------------------------------------------------------------------------
@@ -440,6 +470,13 @@ impl<'a> FunctionBuilder<'a> {
         if let Some(b) = self.cur {
             self.func.blocks[b.index()].few_trips = true;
             self.func.blocks[b.index()].trips = trips;
+        }
+    }
+
+    /// The current block heads a loop that runs many iterations per entry.
+    pub fn mark_many_trips(&mut self) {
+        if let Some(b) = self.cur {
+            self.func.blocks[b.index()].many_trips = true;
         }
     }
 

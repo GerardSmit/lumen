@@ -24,6 +24,7 @@
 //! every part.
 
 use lumen_codegen::ir::{AliasClass, MemFlags};
+use lumen_codegen::FunctionBuilder;
 
 /// Strong and weak counts of reference-counted boxes.
 pub(super) const RC: AliasClass = AliasClass(6);
@@ -31,7 +32,7 @@ pub(super) const RC: AliasClass = AliasClass(6);
 /// Object structure (see the module docs).
 pub(super) const OBJ: AliasClass = AliasClass(16);
 /// Property value words.
-pub(super) const VAL: AliasClass = AliasClass(17);
+pub(super) const VAL: AliasClass = AliasClass::FIELDS;
 /// Element value words.
 pub(super) const ELEM: AliasClass = AliasClass(26);
 /// The value words of arrays' lengths. What may be either of these or a [`VAL`] is `HEAP`.
@@ -97,6 +98,11 @@ pub(super) fn obj() -> MemFlags {
 
 pub(super) fn val() -> MemFlags {
     MemFlags::new(VAL).stable()
+}
+
+/// The value of the property that `fb` is at ([`FunctionBuilder::name_field`]).
+pub(super) fn named(fb: &FunctionBuilder<'_>) -> MemFlags {
+    MemFlags::new(fb.field_class()).stable()
 }
 
 pub(super) fn len() -> MemFlags {

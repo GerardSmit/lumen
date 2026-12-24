@@ -483,7 +483,7 @@ pub(crate) fn run_main(i: &mut Interp, c: &Closure<JsLang>, env: &Env, this: Val
 }
 
 pub(crate) use lang::strict_equals;
-pub(crate) use translate::{ext as extension, receiver_fields, Data, IrFunction, Literal, Mark, Mould, OwnKey, Pattern, Spelled, Template, FN_ARROW, FN_DERIVED, FN_PLAIN, FN_PRIMED, FN_STRICT, FN_SUSPENDS};
+pub(crate) use translate::{ext as extension, instance_site, receiver_fields, Data, IrFunction, Literal, Mark, Mould, OwnKey, Pattern, Spelled, Template, FN_ARROW, FN_DERIVED, FN_PLAIN, FN_PRIMED, FN_STRICT, FN_SUSPENDS};
 
 impl State {
     /// The environment of the innermost frame.
@@ -918,6 +918,5 @@ fn instance(i: &mut Interp, ctor: &crate::value::Gc, proto: Value) -> crate::val
         Value::Obj(p) => p,
         _ => i.object_proto.clone(),
     };
-    let capacity = i.learned_construct_capacity(ctor);
-    crate::value::Object::new_with_capacity(Some(proto), capacity)
+    i.empty_instance(ctor, Some(proto))
 }

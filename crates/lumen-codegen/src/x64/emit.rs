@@ -498,7 +498,9 @@ impl<'a> Emitter<'a> {
         }
         for k in 0..self.post.len() {
             let (r, l) = self.post[k];
-            self.move_loc(Loc::Reg(r), l, r.class);
+            if !self.rewritten(l) {
+                self.move_loc(Loc::Reg(r), l, r.class);
+            }
             let k = (0..4).find(|&k| self.scratch(if k < 2 { RegClass::Int } else { RegClass::Float }, k % 2) == r);
             if let (Some(k), Loc::Stack(s)) = (k, l) {
                 self.held[k] = Some(s);
@@ -507,6 +509,23 @@ impl<'a> Emitter<'a> {
         if !keeps_scratch(inst) {
             self.held = [None; 4];
         }
+    }
+
+    /// Whether `l` is a spill slot that the next instruction changes in place, with nothing else that
+    /// it reads there: it takes the value from the scratch register that has it, and stores its own.
+    fn rewritten(&self, l: Loc) -> bool {
+        let next = self.at + 1;
+        if is_reg(l) || next >= self.code.blocks[self.block].end || !keeps_scratch(&self.code.insts[next]) {
+            return false;
+        }
+        let edits = &self.alloc.edits;
+        if !edits.after(self.at).is_empty() || !edits.before(next).is_empty() {
+            return false;
+        }
+        let mut ops = Vec::new();
+        self.code.insts[next].operands(&mut ops);
+        let mut there = ops.iter().filter(|o| self.loc(o.vreg) == l);
+        there.next().is_some_and(|o| o.kind == OperandKind::Mod && o.constraint == Constraint::Reg) && there.next().is_none()
     }
 
     /// Where `v` is for the current instruction.
@@ -1008,6 +1027,12 @@ impl<'a> Emitter<'a> {
                 let (s, d) = (self.place(*src), self.loc(*dst));
                 match (size, d) {
                     (_, Loc::None) => {}
+                    (_, d) if self.rewritten(d) => {
+                        if (*size, s) != (Size::S64, Loc::Reg(super::regs::R10)) {
+                            self.a.mov_load(*size == Size::S64, asm::R10, self.loc_rm(s));
+                        }
+                        self.post.push((super::regs::R10, d));
+                    }
                     (Size::S64, d) if is_reg(s) || is_reg(d) => self.move_loc(s, d, RegClass::Int),
                     (Size::S32, Loc::Reg(d)) => self.a.mov_load(false, d.hw, self.loc_rm(s)),
                     (_, d) => {
@@ -1347,7 +1372,7 @@ impl<'a> Emitter<'a> {
             }
             MInst::XmmMov { dst, src, .. } => {
                 let (s, d) = (self.place(*src), self.loc(*dst));
-                if is_reg(s) || is_reg(d) || d == Loc::None {
+                if d == Loc::None || (is_reg(s) || is_reg(d)) && !self.rewritten(d) {
                     self.move_loc(s, d, RegClass::Float);
                 } else {
                     let r = self.scratch(RegClass::Float, 0);

@@ -124,6 +124,8 @@ impl<T: Copy + Default> Groups<T> {
 const NONE: u32 = u32::MAX;
 /// How often a value that lost its register may look for another one.
 const MAX_LOST: u8 = 4;
+/// Rounds of values changing to the registers of those they are moved from and to.
+const REJOIN: usize = 3;
 
 pub fn allocate<I: MachInst>(code: &VCode<I>, info: &RegInfo) -> Allocation {
     let nv = code.vreg_class.len();
@@ -253,7 +255,7 @@ pub fn allocate<I: MachInst>(code: &VCode<I>, info: &RegInfo) -> Allocation {
     let mut length = vec![0f64; nv];
     let mut hint: Vec<Option<PReg>> = vec![None; nv];
     // Values that want to share a register: copy source/destination, jump argument/parameter.
-    let mut related_pairs: Vec<(u32, VReg)> = Vec::new();
+    let mut related_pairs: Vec<(u32, (VReg, f32))> = Vec::new();
     // Clobber positions per physical register (sorted, since instructions are visited in order).
     let mut clobbers: Vec<Vec<u32>> = vec![Vec::new(); 64];
     // Cold calls whose clobbers are saved around them instead: (instruction, clobbers).
@@ -309,13 +311,13 @@ pub fn allocate<I: MachInst>(code: &VCode<I>, info: &RegInfo) -> Allocation {
                 }
             }
             if let Some((dst, src)) = inst.as_move() {
-                related_pairs.push((dst.0, src));
-                related_pairs.push((src.0, dst));
+                related_pairs.push((dst.0, (src, w as f32)));
+                related_pairs.push((src.0, (dst, w as f32)));
             }
             if let Some((t, args)) = inst.jump_args() {
                 for (&a, &p) in args.iter().zip(&code.blocks[t].params) {
-                    related_pairs.push((a.0, p));
-                    related_pairs.push((p.0, a));
+                    related_pairs.push((a.0, (p, w as f32)));
+                    related_pairs.push((p.0, (a, w as f32)));
                 }
             }
             for r in clob.iter() {
@@ -473,7 +475,7 @@ pub fn allocate<I: MachInst>(code: &VCode<I>, info: &RegInfo) -> Allocation {
         let free = |assigned: &[Vec<(u32, u32, u32)>], r: PReg| {
             usable(r) && !overlaps(assigned, r, v)
         };
-        let related_reg = related.of(v).iter().find_map(|s| match locs[s.index()] {
+        let related_reg = related.of(v).iter().find_map(|(s, _)| match locs[s.index()] {
             Loc::Reg(r) if free(&assigned, r) => Some(r),
             _ => None,
         });
@@ -526,12 +528,47 @@ pub fn allocate<I: MachInst>(code: &VCode<I>, info: &RegInfo) -> Allocation {
     for v in spilled {
         locs[v as usize] = Loc::Stack(u32::MAX);
     }
+    // Values got their registers before many of those they are related to had one: with all known, one may
+    // join the ones it is moved from and to most.
+    for _ in 0..REJOIN {
+        let mut changed = false;
+        for &v in &order {
+            let Loc::Reg(now) = locs[v] else { continue };
+            if hint[v] == Some(now) {
+                continue;
+            }
+            let same = |r: PReg| related.of(v).iter().filter(|(s, _)| locs[s.index()] == Loc::Reg(r)).map(|x| x.1).sum::<f32>();
+            let mut best = (now, same(now));
+            for (s, _) in related.of(v) {
+                let Loc::Reg(r) = locs[s.index()] else { continue };
+                if r == best.0 || same(r) <= best.1 || r.class != now.class || clobbered(r, v) || overlaps(&assigned, r, v) {
+                    continue;
+                }
+                best = (r, same(r));
+            }
+            if best.0 == now {
+                continue;
+            }
+            assigned[now.bit() as usize].retain(|x| x.2 != v as u32);
+            let list = &mut assigned[best.0.bit() as usize];
+            for &(s, e) in segs(v) {
+                let i = list.partition_point(|x| x.0 < s);
+                list.insert(i, (s, e, v as u32));
+            }
+            locs[v] = Loc::Reg(best.0);
+            changed = true;
+        }
+        if !changed {
+            break;
+        }
+    }
 
     // Spill slots: a value takes the slot of a related value (a block parameter and its
     // arguments, a copy's ends) when their segments are disjoint, which turns the edge move
     // between two spilled values into nothing; otherwise a slot whose values all ended before
-    // it starts.
-    let spilled: Vec<usize> = order
+    // it starts. Of the parameters of a block, those with a related slot come first, before another
+    // one takes it.
+    let mut spilled: Vec<usize> = order
         .iter()
         .copied()
         .filter(|&v| matches!(locs[v], Loc::Stack(_)))
@@ -542,8 +579,35 @@ pub fn allocate<I: MachInst>(code: &VCode<I>, info: &RegInfo) -> Allocation {
     let mut busy: std::collections::BinaryHeap<std::cmp::Reverse<(u32, u32)>> =
         std::collections::BinaryHeap::new();
     let mut free_slots: Vec<u32> = Vec::new();
-    for v in spilled {
-        let (start, end) = (segs(v)[0].0, segs(v).last().unwrap().1);
+    let start_of = |v: usize| segs(v)[0].0;
+    let mut sorted = 0;
+    for k in 0..spilled.len() {
+        let start = start_of(spilled[k]);
+        let slot_of = |v: usize, slot_segs: &[Vec<(u32, u32)>]| {
+            let fits = |list: &Vec<(u32, u32)>| {
+                segs(v).iter().all(|&(s, e)| {
+                    let i = list.partition_point(|x| x.1 < s);
+                    i >= list.len() || list[i].0 > e
+                })
+            };
+            let mut best: Option<(f32, u32)> = None;
+            for &(r, w) in related.of(v) {
+                if let Loc::Stack(s) = locs[r.index()] {
+                    if s != u32::MAX && best.is_none_or(|b| b.0 < w) && fits(&slot_segs[s as usize]) {
+                        best = Some((w, s));
+                    }
+                }
+            }
+            best.map(|b| b.1)
+        };
+        if k >= sorted {
+            sorted = k + spilled[k..].iter().take_while(|&&v| start_of(v) == start).count();
+            if sorted > k + 1 {
+                spilled[k..sorted].sort_by_key(|&v| slot_of(v, &slot_segs).is_none());
+            }
+        }
+        let v = spilled[k];
+        let end = segs(v).last().unwrap().1;
         while let Some(&std::cmp::Reverse((e, slot))) = busy.peek() {
             if e >= start {
                 break;
@@ -554,16 +618,7 @@ pub fn allocate<I: MachInst>(code: &VCode<I>, info: &RegInfo) -> Allocation {
                 free_slots.push(slot);
             }
         }
-        let fits = |list: &Vec<(u32, u32)>| {
-            segs(v).iter().all(|&(s, e)| {
-                let i = list.partition_point(|x| x.1 < s);
-                i >= list.len() || list[i].0 > e
-            })
-        };
-        let mut slot = related.of(v).iter().find_map(|r| match locs[r.index()] {
-            Loc::Stack(s) if s != u32::MAX && fits(&slot_segs[s as usize]) => Some(s),
-            _ => None,
-        });
+        let mut slot = slot_of(v, &slot_segs);
         if slot.is_none() {
             while let Some(s) = free_slots.pop() {
                 if slot_free[s as usize] {

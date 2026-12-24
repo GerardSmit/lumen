@@ -25,6 +25,8 @@ pub struct Look {
     pub(super) given: Option<Arc<Given<JsLang>>>,
     /// The prototype of arrays.
     pub(super) array_word: u64,
+    /// The arrays of the realm have the shape [`PLAIN_ARRAY_SHAPE`](crate::value::PLAIN_ARRAY_SHAPE).
+    plain_arrays: bool,
     /// By pc.
     pub(super) names: FastMap<usize, Name>,
     /// The caches that those are from.
@@ -92,7 +94,8 @@ pub(super) enum Named {
 impl Look {
     pub(crate) fn new(i: &Interp, given: Arc<Given<JsLang>>) -> Look {
         let array_word = PackedValue::bits_of(&Value::Obj(i.array_proto.clone()));
-        Look { given: Some(given), array_word, ..Look::default() }
+        let plain_arrays = crate::value::arrays_start_from(&i.array_proto);
+        Look { given: Some(given), array_word, plain_arrays, ..Look::default() }
     }
 
     pub(in crate::bytecode::shared::emit) fn at<'a>(look: *const u8) -> &'a Look {
@@ -316,6 +319,9 @@ impl Look {
                 IC_ABSENT => true,
                 depth => depth < 0x80 && depth & !IC_GETTER != 0,
             };
+            if inherits && self.plain_arrays && way.recv_shape == crate::value::PLAIN_ARRAY_SHAPE {
+                return Some((way.recv_shape, of_arrays(self.array_word, name, given)?));
+            }
             if !inherits || !telling(way.recv_shape) {
                 return None;
             }

@@ -1447,6 +1447,14 @@ pub trait Lang: Sized + 'static {
     /// unboxed, behind a guard that exits to the interpreter (needs [`Lang::JIT`]).
     #[cfg(feature = "jit")]
     const KIND_FEEDBACK: bool = false;
+    /// The registers whose values the extension instruction `insn` compares for equality: with
+    /// [`Lang::KIND_FEEDBACK`] the interpreter records of these, too, whether they are numbers.
+    #[cfg(feature = "jit")]
+    #[inline(always)]
+    fn compares(insn: &Insn) -> Option<(usize, usize)> {
+        let _ = insn;
+        None
+    }
     /// Record the direction of core conditional jumps to improve native
     /// layout on warm code. Shared by all JIT languages by default, even
     /// without result-kind speculation. The table costs one byte per word

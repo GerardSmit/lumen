@@ -39,17 +39,19 @@ pub(super) fn whole_const(f: &Function, v: Value) -> Option<i64> {
 
 /// How far from zero the I64 or I32 `v` is at most, looking through `depth` places where ways meet.
 fn reach(f: &Function, cfg: &Cfg, v: Value, depth: u32) -> Size {
-    reach_within(f, cfg, v, depth, &mut 48)
+    reach_within(f, cfg, v, depth, &mut Vec::new(), &mut 96)
 }
 
-/// [`reach`], after looking at `left` values at most.
-fn reach_within(f: &Function, cfg: &Cfg, v: Value, depth: u32, left: &mut u32) -> Size {
+/// [`reach`], after looking at `left` values at most. `open`: the parameters whose arguments are looked at, which
+/// are counters if those are.
+fn reach_within(f: &Function, cfg: &Cfg, v: Value, depth: u32, open: &mut Vec<Value>, left: &mut u32) -> Size {
     let v = f.resolve(v);
     let short = f.value_type(v) == Type::I32;
     // What wraps around may be anything.
     let fits = |n: Option<Size>| match n {
         Some(n) if n <= if short { 1 << 31 } else { SMALL } => n.max(1),
         _ if short => 1 << 31,
+        Some(COUNTER) => COUNTER,
         _ => NONE,
     };
     if let Some(n) = const_of(f, v) {
@@ -60,28 +62,35 @@ fn reach_within(f: &Function, cfg: &Cfg, v: Value, depth: u32, left: &mut u32) -
     }
     *left -= 1;
     match f.values[v.index()].def {
+        ValueDef::Param(..) if open.contains(&v) => fits(Some(COUNTER)),
         ValueDef::Param(b, k) if depth > 0 && b != f.entry() => {
             let mut most = 1;
             // (A block made since then.)
             if b.index() >= cfg.idom.len() {
                 return fits(None);
             }
+            open.push(v);
             for &p in &cfg.preds[b.index()] {
-                let Some(t) = f.terminator(p) else { return fits(None) };
+                let Some(t) = f.terminator(p) else {
+                    most = NONE;
+                    break;
+                };
                 for c in f.inst(t).successors() {
-                    if c.block == b && f.resolve(c.args[k as usize]) != v {
-                        most = most.max(reach_within(f, cfg, c.args[k as usize], depth - 1, left));
+                    if c.block == b && f.resolve(c.args[k as usize]) != v && most != NONE {
+                        most = most.max(reach_within(f, cfg, c.args[k as usize], depth - 1, open, left));
                     }
                 }
             }
+            open.pop();
             most
         }
         ValueDef::Result(i, 0) => {
-            let mut of = |v: Value| Some(reach_within(f, cfg, v, depth, left)).filter(|&n| n != NONE);
+            let mut of = |v: Value| Some(reach_within(f, cfg, v, depth, open, left)).filter(|&n| n != NONE);
             let by = |n: Value| const_of(f, n).filter(|&n| n < f.value_type(v).bits().into());
+            let step = |v: Value| const_of(f, v).is_some_and(|n| (n as i64).unsigned_abs() <= STEP);
             match *f.inst(i) {
                 InstData::Load { kind, .. } if kind.bytes() < 4 => 1 << (8 * kind.bytes()),
-                InstData::Load { kind, .. } if kind.bytes() == 4 && !short => 1 << 32,
+                InstData::Load { kind, .. } if kind.bytes() == 4 && !short => 1 << if f.mem_flags(i).length { 31 } else { 32 },
                 InstData::Load { .. } if f.mem_flags(i).length => SMALL,
                 InstData::IntCmp { .. } | InstData::FloatCmp { .. } => 1,
                 InstData::Convert { op: ConvOp::Uext, .. } => 1 << 32,
@@ -91,7 +100,7 @@ fn reach_within(f: &Function, cfg: &Cfg, v: Value, depth: u32, left: &mut u32) -
                     BinaryOp::Band => const_of(f, b).filter(|&m| m <= if short { i32::MAX as u64 } else { SMALL }),
                     BinaryOp::Ushr => by(b).filter(|&n| n > 0).map(|n| 1 << (f.value_type(v).bits() as u64 - n)),
                     BinaryOp::Sshr => by(b).and_then(|n| Some((of(a)? + (1 << n) - 1) >> n)),
-                    BinaryOp::Iadd | BinaryOp::Isub => of(a).and_then(|x| Some(x + of(b)?)),
+                    BinaryOp::Iadd | BinaryOp::Isub => of(a).and_then(|x| if x == COUNTER && step(b) { Some(x) } else { Some(x + of(b)?) }),
                     BinaryOp::Imul => of(a).and_then(|x| x.checked_mul(of(b)?)),
                     _ => None,
                 }),
@@ -104,8 +113,13 @@ fn reach_within(f: &Function, cfg: &Cfg, v: Value, depth: u32, left: &mut u32) -
 
 /// The I64 or I32 that `i` converts, and whether as an unsigned number, when all it can be is exact.
 pub(super) fn leaf(f: &Function, cfg: &Cfg, i: Inst) -> Option<(Value, bool, Size)> {
+    any_leaf(f, cfg, i).filter(|l| l.2 <= SMALL)
+}
+
+/// [`leaf`], which may be a counter too.
+fn any_leaf(f: &Function, cfg: &Cfg, i: Inst) -> Option<(Value, bool, Size)> {
     match *f.inst(i) {
-        InstData::Convert { op: ConvOp::FromSint, to: Type::F64, arg } => Some((arg, false, reach(f, cfg, arg, 3))).filter(|l| l.2 <= SMALL),
+        InstData::Convert { op: ConvOp::FromSint, to: Type::F64, arg } => Some((arg, false, reach(f, cfg, arg, 3))).filter(|l| l.2 <= COUNTER),
         InstData::Convert { op: ConvOp::FromUint, to: Type::F64, arg } if f.value_type(arg) == Type::I32 => Some((arg, true, 1 << 32)),
         _ => None,
     }
@@ -169,7 +183,75 @@ fn result_size(f: &Function, cfg: &Cfg, i: Inst, of: &dyn Fn(Value) -> Size) -> 
             (x, 0) if x != NONE => 0,
             (x, y) => x.max(y),
         },
-        _ => leaf(f, cfg, i).map_or(NONE, |l| l.2),
+        _ => any_leaf(f, cfg, i).map_or(NONE, |l| l.2),
+    }
+}
+
+/// What tests on the way to a block say of how far from zero numbers are there.
+struct Limits(FastMap<Value, Vec<(Block, Size)>>);
+
+impl Limits {
+    /// For the numbers that are converted between I64 and F64.
+    fn new(f: &Function, cfg: &Cfg) -> Limits {
+        // By I64: the F64 it was made of, or the number itself where one is made of it.
+        let mut of: FastMap<Value, Value> = FastMap::default();
+        for &i in cfg.rpo.iter().flat_map(|b| &f.blocks[b.index()].insts) {
+            match *f.inst(i) {
+                InstData::Convert { op: ConvOp::FromSint, to: Type::F64, arg } if f.value_type(arg) == Type::I64 => {
+                    let n = f.resolve(arg);
+                    of.entry(n).or_insert(n);
+                }
+                InstData::Convert { op: ConvOp::ToSintAny | ConvOp::ToSint, to: Type::I64, arg } if f.value_type(arg) == Type::F64 => {
+                    of.insert(f.results(i)[0], f.resolve(arg));
+                }
+                _ => {}
+            }
+        }
+        let mut limits = Limits(FastMap::default());
+        let mut all = Vec::new();
+        for &b in cfg.rpo.iter().filter(|_| !of.is_empty()) {
+            let Some(&InstData::Brif { cond, ref then, ref else_ }) = f.terminator(b).map(|t| f.inst(t)) else { continue };
+            for (to, holds) in [(then.block, true), (else_.block, false)] {
+                if then.block == else_.block || cfg.preds[to.index()].len() != 1 {
+                    continue;
+                }
+                all.push(f.resolve(cond));
+                while let Some(cond) = all.pop() {
+                    let ValueDef::Result(i, 0) = f.values[cond.index()].def else { continue };
+                    let (x, y) = match *f.inst(i) {
+                        InstData::Binary { op, args } if op == if holds { BinaryOp::Band } else { BinaryOp::Bor } && all.len() < 8 => {
+                            all.extend(args.map(|a| f.resolve(a)));
+                            continue;
+                        }
+                        InstData::IntCmp { cc, args: [x, y] } => match if holds { cc } else { cc.inverse() } {
+                            IntCC::Ult | IntCC::Ule => (x, y),
+                            IntCC::Ugt | IntCC::Uge => (y, x),
+                            _ => continue,
+                        },
+                        _ => continue,
+                    };
+                    let Some(&number) = of.get(&f.resolve(x)) else { continue };
+                    let most = reach(f, cfg, y, 2);
+                    if most <= SMALL {
+                        limits.0.entry(number).or_default().push((to, most));
+                    }
+                }
+            }
+        }
+        limits
+    }
+
+    /// How far from zero the integer `v`, which is `size` at most, is in `b`.
+    fn at(&self, f: &Function, cfg: &Cfg, v: Value, b: Block, size: Size) -> Size {
+        let made_of = |v: Value| match f.values[v.index()].def {
+            ValueDef::Result(i, 0) => match *f.inst(i) {
+                InstData::Convert { op: ConvOp::FromSint, arg, .. } => Some(f.resolve(arg)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let known = [Some(v), made_of(v)].into_iter().flatten().filter_map(|v| self.0.get(&v)).flatten();
+        known.filter(|&&(from, _)| cfg.dominates(from, b)).fold(size, |size, &(_, most)| size.min(most))
     }
 }
 
@@ -277,15 +359,15 @@ impl Webs {
 }
 
 /// The way into the fast copy of a loop, where a number is tested once.
-struct Door {
-    header: Block,
-    from: Block,
+pub(crate) struct Door {
+    pub(crate) header: Block,
+    pub(crate) from: Block,
     /// Where it leads when the number is no integer, and what that takes.
     fail: Block,
-    past: Vec<Value>,
+    pub(crate) past: Vec<Value>,
 }
 
-fn doors(f: &Function, cfg: &Cfg, copies: &[Fast]) -> Vec<Door> {
+pub(crate) fn doors(f: &Function, cfg: &Cfg, copies: &[Fast]) -> Vec<Door> {
     let mut doors: Vec<Door> = Vec::new();
     for c in copies {
         if !cfg.is_reachable(c.header) || !cfg.is_reachable(c.fail) || doors.iter().any(|d| d.header == c.header) {
@@ -321,6 +403,7 @@ pub(crate) fn keep_integers(f: &mut Function, cfg_slot: &mut Option<Cfg>, copies
     let n = f.values.len();
     let mut sizes: Vec<Size> = vec![0; n];
     let lost = lost_zeros(f, cfg);
+    let limits = Limits::new(f, cfg);
     let mut changed = true;
     while changed {
         changed = false;
@@ -348,7 +431,11 @@ pub(crate) fn keep_integers(f: &mut Function, cfg_slot: &mut Option<Cfg>, copies
                 }
                 let of = |a: Value| {
                     let a = f.resolve(a);
-                    whole_const(f, a).map_or(sizes[a.index()], |n| n.unsigned_abs().max(1))
+                    match whole_const(f, a) {
+                        Some(n) => n.unsigned_abs().max(1),
+                        None if matches!(sizes[a.index()], COUNTER | FAR) => limits.at(f, cfg, a, b, sizes[a.index()]),
+                        None => sizes[a.index()],
+                    }
                 };
                 let size = if lost[v.index()] { NONE } else { result_size(f, cfg, i, &of) };
                 changed |= std::mem::replace(&mut sizes[v.index()], size) != size;
@@ -580,7 +667,7 @@ pub(crate) fn keep_integers(f: &mut Function, cfg_slot: &mut Option<Cfg>, copies
                             None => InstData::Iconst { ty: Type::I32, imm: i64::from(holds) },
                         };
                     } else if whole(a) || whole(c) {
-                        let known = |f: &Function, v: Value| is(v) || whole_const(f, v).is_some() || whole(v) && matches!(f.values[v.index()].def, ValueDef::Result(i, 0) if leaf(f, cfg, i).is_some());
+                        let known = |f: &Function, v: Value| is(v) || whole_const(f, v).is_some() || whole(v) && matches!(f.values[v.index()].def, ValueDef::Result(i, 0) if any_leaf(f, cfg, i).is_some());
                         let side = [(a, c, cc), (c, a, swapped(cc))].into_iter().find(|&(x, y, _)| whole(x) && known(f, x) && fixed(f, y, b));
                         if (is(a) || is(c)) && known(f, a) && known(f, c) {
                             let args = [a, c].map(|v| int(f, &mut constants, &mut put, v).expect("an integer"));
@@ -778,7 +865,7 @@ fn inner_starts(f: &Function, cfg: &Cfg, header: Block, home: &[Block]) -> (Vec<
                 }
             }
             let Some(a) = start.filter(|&a| counts && !inside[home[a.index()].index()] && const_of(f, a).is_none()) else { continue };
-            let known = matches!(f.values[a.index()].def, ValueDef::Result(i, 0) if leaf(f, cfg, i).is_some());
+            let known = matches!(f.values[a.index()].def, ValueDef::Result(i, 0) if any_leaf(f, cfg, i).is_some());
             if !known && !found.contains(&a) && found.len() < STARTS {
                 found.push(a);
             }
@@ -813,7 +900,7 @@ pub(crate) fn whole_starts(f: &mut Function, cfg_slot: &mut Option<Cfg>, copies:
     for (door, starts, inside) in tests {
         let mut all = Vec::new();
         for a in starts {
-            let mut put = |f: &mut Function, data: InstData| {
+            let put = |f: &mut Function, data: InstData| {
                 let i = f.make_inst(data);
                 let insts = &mut f.blocks[door.from.index()].insts;
                 insts.insert(insts.len() - 1, i);
@@ -838,7 +925,7 @@ pub(crate) fn whole_starts(f: &mut Function, cfg_slot: &mut Option<Cfg>, copies:
 }
 
 /// Take the way of `door` only when `all` hold; `past` is what the other one takes.
-fn test_door(f: &mut Function, door: &Door, all: &[Value], past: &[Value]) {
+pub(crate) fn test_door(f: &mut Function, door: &Door, all: &[Value], past: &[Value]) {
     let Door { from, fail, .. } = door;
     let enter = f.blocks[from.index()].insts.pop().expect("a block ends in a branch");
     let mut every = all[0];

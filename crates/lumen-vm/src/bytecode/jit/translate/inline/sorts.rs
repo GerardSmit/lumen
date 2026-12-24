@@ -35,7 +35,13 @@ impl<L: Lang> Tr<'_, '_, L> {
         if !self.stretch.on || self.aot || self.stretch.wider() || obj.unmade() {
             return Vec::new();
         }
-        by_known(q.sorts(at))
+        let (all, spec) = (q.sorts(at), L::JIT_SORT);
+        let early = |s: &(u32, Known)| spec.is_some_and(|spec| all.iter().any(|usual| (spec.is_early)(s.0, usual.0)));
+        if all.iter().any(early) && !self.stretch.wide() {
+            let usual: Vec<_> = all.iter().filter(|s| !early(s)).copied().collect();
+            return by_known(&usual);
+        }
+        by_known(all)
     }
 
     /// Whether `sort` is one of `sorts`.

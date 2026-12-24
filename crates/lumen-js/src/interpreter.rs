@@ -1638,6 +1638,7 @@ impl Interp {
         let object_proto = Object::new(None);
         let function_proto = Object::new(Some(object_proto.clone()));
         let array_proto = Object::new(Some(object_proto.clone()));
+        crate::value::start_arrays(&array_proto);
         let string_proto = Object::new(Some(object_proto.clone()));
         let number_proto = Object::new(Some(object_proto.clone()));
         let boolean_proto = Object::new(Some(object_proto.clone()));
@@ -1981,6 +1982,7 @@ impl Interp {
         let object_proto = Object::new(None);
         let function_proto = Object::new(Some(object_proto.clone()));
         let array_proto = Object::new(Some(object_proto.clone()));
+        crate::value::start_arrays(&array_proto);
         let string_proto = Object::new(Some(object_proto.clone()));
         let number_proto = Object::new(Some(object_proto.clone()));
         let boolean_proto = Object::new(Some(object_proto.clone()));
@@ -8250,6 +8252,25 @@ impl Interp {
         }
     }
 
+    /// An instance of `constructor`, of which `proto` is the prototype, with room for what others got.
+    #[inline]
+    pub(crate) fn empty_instance(&self, constructor: &Gc, proto: Option<Gc>) -> Gc {
+        Object::new_at(proto, Self::construct_site(constructor), self.learned_construct_capacity(constructor))
+    }
+
+    /// The number of the place that the instances of `constructor` are made at, zero for none.
+    #[inline]
+    pub(crate) fn construct_site(constructor: &Gc) -> u8 {
+        #[cfg(feature = "compiler")]
+        if let Ok(c) = constructor.try_borrow() {
+            if let Callable::User(u) = &c.call {
+                return u.body.as_ref().map_or(0, |b| crate::bytecode::shared::instance_site(&b.proto));
+            }
+        }
+        let _ = constructor;
+        0
+    }
+
     #[cold]
     fn written_construct_capacity(constructor: &Object) -> usize {
         #[cfg(feature = "compiler")]
@@ -9404,12 +9425,7 @@ impl Interp {
                 }
             }
         };
-        let learned_capacity = if derived {
-            0
-        } else {
-            self.learned_construct_capacity(obj)
-        };
-        let this = Object::new_with_capacity(proto, learned_capacity);
+        let this = if derived { Object::new(proto) } else { self.empty_instance(obj, proto) };
         let this_val = Value::Obj(this.clone());
         self.pending_new_target = new_target.clone();
         // Class constructors run field initializers (and, when derived, defer `this` setup

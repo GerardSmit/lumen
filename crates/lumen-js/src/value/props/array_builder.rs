@@ -46,6 +46,7 @@ impl Props {
         (len, cap): (usize, usize),
         elems: DenseStorage,
     ) -> Props {
+        debug_assert!(shape.len() == len);
         Props {
             entries: EntryVec::inline_raw(named, len, cap, true),
             shape: Cell::new(shape.id | super::shapes::SHAPE_ODD),

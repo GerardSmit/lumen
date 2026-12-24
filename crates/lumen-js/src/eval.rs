@@ -3244,7 +3244,7 @@ impl Interp {
     /// Freeze an object in place (non-extensible, all own props non-writable/non-configurable).
     pub(crate) fn freeze_object(&self, v: &Value) {
         if let Value::Obj(o) = v {
-            o.borrow_mut().extensible = false;
+            o.borrow_mut().prevent_extensions();
             let keys = o.borrow().props.keys();
             for k in keys {
                 if let Some(mut p) = o.borrow_mut().props.get_mut(&k) {

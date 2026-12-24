@@ -74,6 +74,9 @@ pub struct Data {
     pub(super) this: bool,
     /// One more than [`receiver_fields`], 0 until something asks.
     fields: Flags,
+    /// The number of the place that the instances of the function are made at, 0 until there is one (see
+    /// [`instance_site`]).
+    instances: Flags,
     /// The parameters and slots of the chunk, and whether it reads `this`.
     pub(super) params: u32,
     pub(super) slots: u32,
@@ -213,6 +216,16 @@ pub(crate) struct Template {
     pub(crate) props: std::cell::OnceCell<crate::value::Props>,
 }
 
+/// The number of the place that the instances of `p` are made at, for how many properties they get in the
+/// end.
+pub(crate) fn instance_site(p: &lumen_vm::bytecode::Proto<super::JsLang>) -> u8 {
+    let site = &p.data.instances;
+    if site.get() == 0 {
+        site.set(crate::value::Object::new_site());
+    }
+    site.get()
+}
+
 /// How many different properties the code of `p` sets on its receiver: what an object is likely to get when
 /// `p` is its constructor.
 pub(crate) fn receiver_fields(p: &lumen_vm::bytecode::Proto<super::JsLang>) -> usize {
@@ -245,6 +258,7 @@ impl Data {
             slots: ir.chunk.n_slots as u32,
             this: ir.chunk.uses_this(),
             fields: Flags(std::sync::atomic::AtomicU8::new(0)),
+            instances: Flags(std::sync::atomic::AtomicU8::new(0)),
             ir: Some(ir),
         }
     }

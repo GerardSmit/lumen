@@ -302,6 +302,14 @@ impl RecordKind for Instances {
     }
 }
 
+/// The numbers of properties that boxes are made for which compiled code fills itself.
+const ROOMS: [usize; 7] = [2, 4, 6, 8, 12, 16, 24];
+
+/// [`Family::empty`] of the objects of the prototype `of` that are made at `site`, for each of the `rooms`.
+fn empties(of: &Gc, site: u8, rooms: impl Iterator<Item = usize>) -> Vec<(usize, Arc<Placed>)> {
+    rooms.filter_map(|room| Some((crate::value::cells_for(room), Placed::new(Specimen::of_empty(of, site, room)?, in_object)?))).collect()
+}
+
 impl Look {
     /// Look at what the `new` at `pc`, `insn`, makes when it calls the value of the word `class`, or where
     /// that is not known the one function it called before, `by`. The word of what it calls is with it.
@@ -417,8 +425,7 @@ impl Look {
             return family.clone();
         }
         let (site, room) = self.room(i, class, template);
-        let empty = Specimen::of_empty(of, site, room).and_then(|like| Placed::new(like, in_object));
-        let empty = empty.map(|empty| (crate::value::cells_for(room), empty)).into_iter().collect();
+        let empty = empties(of, site, std::iter::once(room).chain(ROOMS.into_iter().filter(|&n| n > crate::value::cells_for(room))));
         let family = Arc::new(Family { proto, bare: crate::value::jit_bare_shape(of), empty });
         self.families.push(family.clone());
         family
@@ -426,8 +433,14 @@ impl Look {
 
     /// `Instances::room` of the objects of `class`.
     fn room(&self, i: &Interp, class: &Gc, template: Option<&Props>) -> (u8, usize) {
-        let (site, first) = template.map_or((0, 0), Props::room);
-        (site, first.max(i.learned_construct_capacity(class)))
+        let learned = i.learned_construct_capacity(class);
+        match template.map(Props::room) {
+            Some((site, first)) => (site, first.max(learned)),
+            None => {
+                let site = Interp::construct_site(class);
+                (site, Object::room_at(site, learned))
+            }
+        }
     }
 
     /// Look at the objects that have the prototype of literals.
@@ -435,11 +448,10 @@ impl Look {
         if let Some(family) = &self.ordinary {
             return family.clone();
         }
-        let placed = |&room: &usize| Some((crate::value::cells_for(room), Placed::new(Specimen::of_empty(&i.object_proto, 0, room)?, in_object)?));
         let family = Arc::new(Family {
             proto: PackedValue::bits_of(&Value::Obj(i.object_proto.clone())),
             bare: crate::value::jit_bare_shape(&i.object_proto),
-            empty: [2, 4, 6, 8, 12, 16, 24].iter().filter_map(placed).collect(),
+            empty: empties(&i.object_proto, 0, ROOMS.into_iter()),
         });
         self.families.push(family.clone());
         self.ordinary = Some(family.clone());

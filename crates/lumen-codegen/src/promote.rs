@@ -161,13 +161,15 @@ fn plan(func: &Function, cfg: &Cfg, lp: &Loop) -> Vec<Word> {
             if !class.is_known() {
                 return Vec::new();
             }
-            // Object memory as a whole and its parts overlap.
+            // Memory as a whole and its parts overlap.
             if class == AliasClass::HEAP {
                 taken = taken.union(AliasSet::of(class));
-            } else if AliasClass::HEAP_PARTS.contains(&class.0) {
-                taken = taken.union(AliasSet(1 << AliasClass::HEAP.0));
             }
+            taken = taken.union(AliasSet::parts(class)).union(AliasSet::around(class));
             let (base, at) = address(func, addr, offset, func.cell(class));
+            if store && flags.is_fresh() && defined[base.index()] {
+                continue;
+            }
             if defined[base.index()] || func.value_type(base) != Type::I64 {
                 taken = taken.union(AliasSet::of(class));
                 continue;
@@ -206,7 +208,7 @@ fn plan(func: &Function, cfg: &Cfg, lp: &Loop) -> Vec<Word> {
                     _ => word.parts = true,
                 }
                 word.stored |= store;
-                word.whole &= first == last && (!store || flags.writeback);
+                word.whole &= first == last && (!store || flags.is_writeback());
                 word.flags.notrap |= flags.notrap;
                 word.flags.stable |= flags.stable;
                 found.push((k, b, flags));
@@ -402,7 +404,7 @@ fn apply(func: &mut Function, cfg: &Cfg, lp: &Loop, words: &[Word]) {
     let mut initial = Vec::new();
     for w in words {
         let i = func.make_inst(InstData::Load { kind: w.kind(), addr: w.base, offset: w.at as i32 });
-        func.set_mem_flags(i, MemFlags { writeback: false, ..w.flags });
+        func.set_mem_flags(i, MemFlags { store: StoreTo::Any, ..w.flags });
         loads.push(i);
         initial.push(func.results(i)[0]);
     }

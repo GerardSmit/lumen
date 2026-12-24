@@ -14,7 +14,7 @@ use crate::bytecode::insn::Insn;
 use crate::bytecode::jit::analyze::{self, Kind};
 use crate::bytecode::jit::ViewKinds;
 use crate::bytecode::jit::{
-    emit, off, ArraySpec, FieldSpec, GlobalAt, PackFns, SlotAccess, SlotLayout, SlotSpec, TableSpec,
+    emit, off, ArraySpec, FieldNumFn, FieldSpec, GlobalAt, PackFns, SlotAccess, SlotLayout, SlotSpec, TableSpec,
     Width, Zero,
 };
 use crate::bytecode::op::Op;
@@ -166,7 +166,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// `slow`).
     fn element(&mut self, a: &ArraySpec, h: V, idx: V, slow: Block) -> V {
         let vec = (a.vec)();
-        let len = self.fb.load(MemKind::I64U32, h, vec + PACKED_LEN as i32);
+        let len = self.fb.load_with(MemKind::I64U32, h, vec + PACKED_LEN as i32, MemFlags::default().length());
         emit::element_address(&mut self.fb, idx, len, 8, slow, |fb| fb.load(PTR_MEM, h, vec + PACKED_PTR as i32))
     }
 
@@ -903,15 +903,15 @@ impl<L: Lang> Tr<'_, '_, L> {
         insn.op() == Some(Op::GetField) && self.kind(insn.b()) == Kind::Boxed && L::JIT_FIELD.is_some_and(of_it)
     }
 
-    /// The kinds of receivers ([`Lang::jit_is_view`]) that the field read `insn` at `pc` saw.
-    fn receivers(&self, pc: usize, insn: &Insn) -> (bool, bool) {
-        if self.aot { (false, true) } else { self.p.jit.receivers(pc + insn.len as usize - 1) }
+    /// How the field that `insn` at `pc` reads is computed as a number, if it is.
+    fn field_number(&self, pc: usize, insn: &Insn) -> Option<FieldNumFn> {
+        let seen = (!self.aot).then(|| self.p.jit.receivers(pc + insn.len as usize - 1));
+        L::JIT_FIELD?.number(self.p.at().cast(), insn.k(), seen).map(|(get, _)| get)
     }
 
     /// `GetField` of a key the language computes as a number (`FieldNum`).
     pub(super) fn num_field_get(&mut self, pc: usize, insn: &Insn, next: usize) -> Result<(), String> {
-        let number = L::JIT_FIELD.and_then(|f| f.number(self.p.at().cast(), insn.k(), self.receivers(pc, insn)));
-        let number = number.ok_or("no field number")?;
+        let number = self.field_number(pc, insn).ok_or("no field number")?;
         let a = insn.a();
         let typed = self.def_kind(a) == Kind::Num;
         if !typed {
@@ -1127,7 +1127,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             return self.finish_word(pc, insn, a, w, fs.words, slow, join);
         }
         let obj = self.slot_addr(b);
-        let number = fs.number(self.p.at().cast(), insn.k(), self.receivers(pc, insn));
+        let number = self.field_number(pc, insn);
         let Some(w) = fs.read(&mut self.fb, cells, number, obj, slow) else {
             self.fb.jump(slow, &[]);
             self.fb.switch_to_block(slow);

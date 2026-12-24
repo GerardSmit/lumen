@@ -91,6 +91,71 @@ pub(super) fn loops_of<L: Lang>(q: &Frozen<L>) -> Option<Vec<(usize, usize)>> {
     Some(loops)
 }
 
+/// Code words that a call runs at least when what is known around it no longer matters to it.
+const LONG: f32 = 2048.0;
+/// Turns that a loop is taken to have which was not seen to have few.
+const MANY: f32 = 16.0;
+
+/// Whether a call of `q` most likely takes so long, in its loops and those of what it calls, that it gains
+/// nothing from being part of the code around it, which would only take longer to compile, once for each
+/// such call. A function that calls what it is given does gain.
+pub(super) fn runs_long<L: Lang>(q: &Frozen<L>) -> bool {
+    work(q, 3).is_some_and(|words| words >= LONG)
+}
+
+/// About how many code words a call of `q` runs, with those of what it calls, `deep` calls deep; `None` when
+/// it is not known what that is.
+fn work<L: Lang>(q: &Frozen<L>, deep: usize) -> Option<f32> {
+    let loops = loops_of(q)?;
+    let insns: Vec<_> = q.insns().collect();
+    let turns = |&(h, end): &(usize, usize)| {
+        let body = &insns[insns.partition_point(|i| i.0 < h)..insns.partition_point(|i| i.0 < end)];
+        match q.jit.few_trips(body.iter().copied(), h..=end - 1) {
+            _ if q.jit.idle(body) => 1.0,
+            Some((_, n)) if n != 0 => f32::from(n),
+            Some(_) => MANY / 4.0,
+            None => MANY,
+        }
+    };
+    let loops: Vec<_> = loops.iter().map(|l| (l.0..l.1, turns(l))).collect();
+    let mut runs = vec![0f32; q.code.len() + 1];
+    runs[0] = 1.0;
+    let mut all = 0.0;
+    for &(at, i) in &insns {
+        runs[at] *= loops.iter().find(|(l, _)| l.start == at).map_or(1.0, |l| l.1);
+        let n = runs[at];
+        if n == 0.0 {
+            continue;
+        }
+        all += n * f32::from(i.len);
+        if i.op() == Some(Op::Call) && q.jit.math_at(at).is_none() {
+            match q.jit.native_at(at) {
+                Some(site) if matches!(site.what, NativeUse::Each(_)) => return None,
+                Some(_) => {}
+                None => {
+                    let r = q.jit.callee_at(at)?;
+                    if deep > 0 && !std::ptr::eq(r, q) {
+                        all += n * work(r, deep - 1)?;
+                    }
+                }
+            }
+        }
+        let jumped = q.jit.jumped(at, i);
+        for t in analyze::flow(q, at, &i).0.into_iter().filter(|&t| t > at) {
+            let mut left = loops.iter().filter(|(l, _)| l.contains(&at) && !l.contains(&t)).map(|l| l.1).peekable();
+            let share = match jumped {
+                _ if left.peek().is_some() => 1.0 / left.product::<f32>(),
+                Some(j) => if i.target(at) == Some(t) { j } else { 1.0 - j },
+                None => 1.0,
+            };
+            if let Some(to) = runs.get_mut(t) {
+                *to += n * share;
+            }
+        }
+    }
+    Some(all)
+}
+
 impl<L: Lang> Tr<'_, '_, L> {
     /// Evaluate the loop `h..end` of `body` from `s`, the state before it, turn after turn, where what is
     /// known decides whether there is another: over the elements of a list that was not made, for one.
@@ -286,8 +351,13 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.jump(head, &args);
         self.fb.switch_to_block(head);
         // How many they are for one caller says nothing about another.
-        if L::BRANCH_FEEDBACK && body.q.jit.few_trips(body.q.insns().skip_while(|i| i.0 < h), h..=end - 1).is_some_and(|x| x.0) {
-            self.fb.mark_few_trips(0);
+        if L::BRANCH_FEEDBACK {
+            let insns = || body.q.insns().skip_while(|i| i.0 < h);
+            if body.q.jit.few_trips(insns(), h..=end - 1).is_some_and(|x| x.0) {
+                self.fb.mark_few_trips(0);
+            } else if body.q.jit.many_trips(insns(), h..=end - 1) {
+                self.fb.mark_many_trips();
+            }
         }
         if body.resumes() {
             self.point(body, &mut at, h)?;

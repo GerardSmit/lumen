@@ -312,7 +312,7 @@ fn dense(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, miss: Block) -> IrVa
 /// it is no hole (`Empty`). Misses when it is not there: out of range, or an array whose elements
 /// need descriptors or are far apart, which keeps none packed.
 fn packed_element(fb: &mut FunctionBuilder, l: &Layout, d: IrValue, i: IrValue, miss: Block) -> IrValue {
-    let len = fb.load_with(PTR_U32, d, l.packed_len, super::mem::dense());
+    let len = fb.load_with(PTR_U32, d, l.packed_len, super::mem::dense().length());
     fb.guard_in_bounds(i, len, miss);
     let base = fb.load_with(PTR_MEM, d, l.packed_ptr, super::mem::dense());
     fb.scaled_addr(base, i, ELEM_SIZE)
@@ -1059,15 +1059,12 @@ fn array_len(fb: &mut FunctionBuilder, v: IrValue, here: Option<Otherwise>, miss
     fb.switch_to_block(other);
     let gc = object(fb, l, v, miss, false);
     if let Some(otherwise) = here {
-        // Nearly every array has no other named property, so that it is the first one.
+        // Nearly every array is one of these.
         let further = fb.create_block();
-        let only = crate::value::plain_array_shape();
         let shape = fb.load_with(MemKind::I32, gc, l.shape, super::mem::obj());
-        let is_only = cmp_imm(fb, IntCC::Eq, Type::I32, shape, i64::from(only as i32));
-        guard(fb, is_only, further);
-        exotic_is(fb, l, gc, Kinds::ARRAY, further);
-        let base = fb.load_with(PTR_MEM, gc, l.entries_ptr, super::mem::obj());
-        let f = length_num(fb, base, miss);
+        let is_plain = cmp_imm(fb, IntCC::Eq, Type::I32, shape, i64::from(crate::value::PLAIN_ARRAY_SHAPE as i32));
+        guard(fb, is_plain, further);
+        let f = fb.load_with(MemKind::F64, gc, l.slots, super::mem::len());
         fb.jump(done, &[f]);
         fb.seal_block(further);
         fb.switch_to_block(further);
@@ -1249,7 +1246,8 @@ fn prop_word_gc(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, ic: &PropIc, 
             let shapes: Vec<u32> = own.iter().map(|w| w.0).collect();
             let next = of_shape(fb, &shapes);
             let at = own_word(fb, l, gc, shape, &own);
-            let b = fb.load_with(MemKind::I64, at, 0, super::mem::val());
+            let flags = super::mem::named(fb);
+            let b = fb.load_with(MemKind::I64, at, 0, flags);
             fb.jump(got, &[b]);
             fb.switch_to_block(next);
         }
@@ -1269,7 +1267,8 @@ fn prop_word_gc(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, ic: &PropIc, 
             let b = match chain.last() {
                 Some(&s) if telling(s) => {
                     let at = own_word(fb, l, cur, shape, &[(s, *slot)]);
-                    fb.load_with(MemKind::I64, at, 0, super::mem::val())
+                    let flags = super::mem::named(fb);
+                    fb.load_with(MemKind::I64, at, 0, flags)
                 }
                 _ => odd_word(fb, l, cur, *slot, miss),
             };
@@ -1470,7 +1469,8 @@ fn odd_word(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, slot: u32, miss: 
     let at = fb.iconst(PTR, slot as i64);
     attributes(fb, l, gc, at, (PROP_ACCESSOR, 0), miss);
     let base = l.record_tail().base(fb, gc, at);
-    fb.load_with(MemKind::I64, base, off, super::mem::val())
+    let flags = super::mem::named(fb);
+    fb.load_with(MemKind::I64, base, off, flags)
 }
 
 /// The prototype of the object at `gc`: present, one of `kinds`, ic-plain and of shape `shape`;
@@ -1650,7 +1650,8 @@ pub(crate) fn prop_create(
         } else {
             (fb.load_with(PTR_MEM, gc, l.entries_ptr, super::mem::obj()), off)
         };
-        fb.store_with(MemKind::I64, base, word, off, super::mem::val());
+        let flags = super::mem::named(fb);
+        fb.store_with(MemKind::I64, base, word, off, flags);
         let n = fb.iconst(Type::I32, w.slot as i64 + 1);
         fb.store_with(MemKind::I32, gc, n, l.entries_len, super::mem::obj());
         let id = fb.iconst(Type::I32, w.child as i32 as i64);
@@ -1791,7 +1792,7 @@ fn place(
     });
     let put = |fb: &mut FunctionBuilder, k: usize, w: IrValue| {
         let flags = if k == 0 { super::mem::rc() } else { (placed.memory)(8 * k) };
-        fb.store_with(MemKind::I64, at, w, 8 * k as i32, flags);
+        fb.store_with(MemKind::I64, at, w, 8 * k as i32, flags.fresh());
     };
     for (k, &word) in made.head.iter().enumerate() {
         let w = match (word, &shaped) {
@@ -1857,7 +1858,8 @@ pub(crate) fn prop_plain_ref(fb: &mut FunctionBuilder, v: IrValue, ic: &PropIc, 
         return fb.iconst(PTR, 0);
     };
     let word = prop_ref_l(fb, l, v, ic, miss);
-    let old = fb.load_with(MemKind::I64, word, 0, super::mem::val());
+    let flags = super::mem::named(fb);
+    let old = fb.load_with(MemKind::I64, word, 0, flags);
     droppable(fb, old, miss);
     word
 }
@@ -2137,7 +2139,8 @@ fn prop_ref_l(
 
 /// Store at the address returned by `prop_plain_ref`. Neither value needs a drop.
 pub(crate) fn prop_put_plain(fb: &mut FunctionBuilder, addr: IrValue, word: IrValue) {
-    fb.store_with(MemKind::I64, addr, word, 0, super::mem::val());
+    let flags = super::mem::named(fb);
+    fb.store_with(MemKind::I64, addr, word, 0, flags);
 }
 
 /// AOT lookup through the first live way. Try a single prototype hop
@@ -2248,6 +2251,8 @@ pub struct View {
     key_ways: usize,
     array_proto: usize,
     array_word: u64,
+    /// The arrays of the realm have the shape [`PLAIN_ARRAY_SHAPE`](crate::value::PLAIN_ARRAY_SHAPE).
+    plain_arrays: bool,
     /// What shows that arrays inherit no elements.
     no_elements: Option<Watched>,
     /// The shape of arrays that loops step by index, and what shows it.
@@ -2315,6 +2320,7 @@ impl View {
             key_ways: i.str_key_ic.ways as usize,
             array_proto: crate::value::Gc::as_ptr(&i.array_proto) as usize,
             array_word: crate::value::PackedValue::bits_of(&crate::value::Value::Obj(i.array_proto.clone())),
+            plain_arrays: crate::value::arrays_start_from(&i.array_proto),
             no_elements: plain.then(|| Watched::new([i.array_proto.clone(), i.object_proto.clone()])).flatten(),
             stepped: iter_fast::array_proof(i).and_then(|(shape, protos)| Some((shape, Watched::new(protos)?))),
             no_return: iter_fast::no_return_proof(i).and_then(Watched::new),
@@ -2578,17 +2584,18 @@ pub(crate) fn plain_sequence(
     let l = layout()?;
     let (shape, watched) = view.stepped.as_ref()?;
     let gc = object(fb, l, v, miss, false);
-    let ex = fb.load_with(MemKind::I32U8, gc, l.exotic, super::mem::obj());
-    let is_arr = cmp_imm(fb, IntCC::Eq, Type::I32, ex, Exotic::Array as u8 as i64);
-    let plain = fb.load_with(MemKind::I32U8, gc, l.ic_plain, super::mem::obj());
-    let ok = fb.binary(BinaryOp::Band, is_arr, plain);
-    guard(fb, ok, miss);
+    let known = view.plain_arrays && *shape == crate::value::PLAIN_ARRAY_SHAPE;
+    if !known {
+        exotic_is(fb, l, gc, Kinds::ARRAY, miss);
+    }
     let sh = fb.load_with(MemKind::I32, gc, l.shape, super::mem::obj());
     let ok = cmp_imm(fb, IntCC::Eq, Type::I32, sh, i64::from(*shape as i32));
     guard(fb, ok, miss);
-    let proto = fb.load_with(PTR_MEM, gc, l.proto, super::mem::obj());
-    let ok = cmp_imm(fb, IntCC::Eq, PTR, proto, view.array_proto as i64);
-    guard(fb, ok, miss);
+    if !known {
+        let proto = fb.load_with(PTR_MEM, gc, l.proto, super::mem::obj());
+        let ok = cmp_imm(fb, IntCC::Eq, PTR, proto, view.array_proto as i64);
+        guard(fb, ok, miss);
+    }
     watched.guard(fb, pins, miss);
     Some(())
 }
@@ -2730,10 +2737,17 @@ struct Counted {
     known: IrValue,
 }
 
-/// The elements of the object at `gc`, an array that is free, and may be `longer` than those.
+/// The address of the value of the writable `length` of the object at `gc`, an array with each element in
+/// its elements that nothing relies on. `plain`: only of the usual arrays
+/// ([`PLAIN_ARRAY_SHAPE`](crate::value::PLAIN_ARRAY_SHAPE)).
 #[cfg(feature = "jit")]
-fn counted(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, longer: bool, miss: Block) -> Counted {
-    unborrowed(fb, l, gc, miss);
+fn own_length(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, plain: bool, miss: Block) -> IrValue {
+    if plain {
+        let shape = fb.load_with(MemKind::I32, gc, l.shape, super::mem::obj());
+        let ok = cmp_imm(fb, IntCC::Eq, Type::I32, shape, i64::from(crate::value::PLAIN_ARRAY_SHAPE as i32));
+        guard(fb, ok, miss);
+        return bin_imm(fb, BinaryOp::Iadd, PTR, gc, i64::from(l.slots));
+    }
     exotic_is(fb, l, gc, Kinds::ARRAY, miss);
     for (at, want) in [(l.elem_mode, 1), (l.proto_flag, 0), (l.has_far, 0)] {
         let b = fb.load_with(MemKind::I32U8, gc, at, super::mem::obj());
@@ -2750,12 +2764,20 @@ fn counted(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, longer: bool, miss
     owned(fb, l, gc, miss);
     attributes(fb, l, gc, slot, (PROP_ACCESSOR | PROP_WRITABLE, PROP_WRITABLE), miss);
     let base = fb.load_with(PTR_MEM, gc, l.entries_ptr, super::mem::obj());
-    let length = fb.scaled_addr(base, slot, WORD);
+    fb.scaled_addr(base, slot, WORD)
+}
+
+/// The elements of the object at `gc`, an array that is free, and may be `longer` than those. `plain`: see
+/// [`own_length`].
+#[cfg(feature = "jit")]
+fn counted(fb: &mut FunctionBuilder, l: &Layout, gc: IrValue, (plain, longer): (bool, bool), miss: Block) -> Counted {
+    unborrowed(fb, l, gc, miss);
+    let length = own_length(fb, l, gc, plain, miss);
     let store = dense(fb, l, gc, miss);
     let first = fb.load_with(PTR_MEM, store, l.packed_ptr, super::mem::dense());
     let ok = cmp_imm(fb, IntCC::Ne, PTR, first, 0);
     guard(fb, ok, miss);
-    let len = fb.load_with(PTR_U32, store, l.packed_len, super::mem::dense());
+    let len = fb.load_with(PTR_U32, store, l.packed_len, super::mem::dense().length());
     let count = fb.convert(ConvOp::FromSint, Type::F64, len);
     let bits = fb.convert(ConvOp::Bitcast, Type::I64, count);
     let known = fb.load_with(MemKind::I64, length, 0, super::mem::len());
@@ -2814,14 +2836,14 @@ pub(crate) fn internal_word<const OF: u8>(
 #[cfg(feature = "jit")]
 pub(crate) fn pop_word(
     fb: &mut FunctionBuilder,
-    _: *const u8,
+    view: *const u8,
     _: &mut Vec<std::rc::Rc<dyn std::any::Any>>,
     [this, ..]: [IrValue; 3],
     miss: Block,
 ) -> Option<IrValue> {
     let l = layout()?;
     let gc = word_object(fb, this, miss);
-    let all = counted(fb, l, gc, false, miss);
+    let all = counted(fb, l, gc, (View::at(view).plain_arrays, false), miss);
     let (some, got) = (fb.create_block(), fb.create_block());
     let out = fb.append_block_param(got, Type::I64);
     let any = cmp_imm(fb, IntCC::Ne, PTR, all.len, 0);
@@ -2866,14 +2888,16 @@ fn append(
     let view = View::at(view);
     let watched = view.no_elements.as_ref()?;
     let gc = word_object(fb, this, miss);
-    let extensible = fb.load_with(MemKind::I32U8, gc, l.extensible, super::mem::obj());
-    let ok = cmp_imm(fb, IntCC::Eq, Type::I32, extensible, 1);
-    guard(fb, ok, miss);
-    let proto = fb.load_with(PTR_MEM, gc, l.proto, super::mem::obj());
-    let ok = cmp_imm(fb, IntCC::Eq, PTR, proto, view.array_proto as i64);
-    guard(fb, ok, miss);
+    if !view.plain_arrays {
+        let extensible = fb.load_with(MemKind::I32U8, gc, l.extensible, super::mem::obj());
+        let ok = cmp_imm(fb, IntCC::Eq, Type::I32, extensible, 1);
+        guard(fb, ok, miss);
+        let proto = fb.load_with(PTR_MEM, gc, l.proto, super::mem::obj());
+        let ok = cmp_imm(fb, IntCC::Eq, PTR, proto, view.array_proto as i64);
+        guard(fb, ok, miss);
+    }
     watched.guard(fb, pins, miss);
-    let mut all = counted(fb, l, gc, index.is_some(), miss);
+    let mut all = counted(fb, l, gc, (view.plain_arrays, index.is_some()), miss);
     if let Some(index) = index {
         let bits = fb.convert(ConvOp::Bitcast, Type::I64, all.count);
         let ok = fb.icmp(IntCC::Eq, bits, index);

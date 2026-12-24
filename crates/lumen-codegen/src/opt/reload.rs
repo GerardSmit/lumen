@@ -18,14 +18,14 @@ const ROUNDS: usize = 12;
 type Versions = [u32; CLASSES];
 
 /// The classes `inst` writes; bit 0 (memory of no known class) with any.
-fn written(func: &Function, inst: Inst) -> u32 {
+fn written(func: &Function, inst: Inst) -> u64 {
     let set = match func.inst(inst) {
         InstData::Load { .. } | InstData::Prefetch { .. } | InstData::TrapIf { .. } => return 0,
         InstData::Store { .. } | InstData::Call { .. } | InstData::CallIndirect { .. } => func.writes(inst).0,
         d if d.is_pure() || d.is_terminator() => return 0,
-        _ => u32::MAX,
+        _ => u64::MAX,
     };
-    set | (set != 0) as u32
+    set | (set != 0) as u64
 }
 
 /// The version of class `c` a join at `b` makes, and the one the last write in `b` leaves.
@@ -38,7 +38,7 @@ fn left(b: usize, c: usize) -> u32 {
 }
 
 /// The versions at the start of every block.
-fn versions(func: &Function, cfg: &Cfg, writes: &[u32]) -> Option<Vec<Versions>> {
+fn versions(func: &Function, cfg: &Cfg, writes: &[u64]) -> Option<Vec<Versions>> {
     let mut at = vec![[0; CLASSES]; func.blocks.len()];
     let mut seen = vec![false; func.blocks.len()];
     // Those that a way in may tell something new.
