@@ -1,2 +1,5 @@
 # Expected-output fixtures are compared byte for byte; keep LF on Windows checkouts.
 *.expected text eol=lf
+# Test programs with text over several lines, and the Python library that is embedded as it is.
+crates/*/tests/** text=auto eol=lf
+crates/lumen-py/lib/** text=auto eol=lf
