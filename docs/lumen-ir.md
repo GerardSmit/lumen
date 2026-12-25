@@ -96,7 +96,7 @@ Branch targets are positions in `code`. While a function is written, they are la
 | Arithmetic | `Binary` `Negate` `Invert` `Truth` `Compare` `IsKind` `RunsNative` `Convert` `Increment` `Length` `Concat` `Format` |
 | Access | `GetIndex` `SetIndex` `GetField` `SetField` `GetPath` `GetHostField` `GetPrivate` `SetPrivate` `Method` `Delete` `Contains` `GetSlice` `SetSlice` `GetParent` `Define` `Accessor` |
 | Containers and objects | `New` `NewObject` `NewClass` `NewSized` `NewFilled` `NewRepeated` `UseLayout` `Append` `Extend` `SetRun` `CopyValue` `GetPrototype` `SetPrototype` `InstanceOf` |
-| Calls | `Call` `Attempt` `TailCall` `CallList` `Construct` `Initialize` `Instance` `FindAccessor` `FindInitializer` `Return` `Varargs` `RestList` `ArgCount` `RestCount` `NewTarget` `Running` |
+| Calls | `Call` `Attempt` `TailCall` `CallList` `Construct` `Initialize` `Instance` `FindAccessor` `HasAccessor` `FindInitializer` `Return` `Varargs` `RestList` `ArgCount` `RestCount` `NewTarget` `Running` |
 | Loops | `ForPrep` `ForLoop` `ForInPrep` `ForInNext` `ForInLoop` `Iterate` `Next` `Unpack` `CloseIterator` `IterateAsync` `NextAsync` `CloseAsync` |
 | Errors | `Throw` `Fail` `CheckSet` `Enter` `Leave` |
 | Lifetime | `Release` |
@@ -121,7 +121,7 @@ that a class itself holds on an object there is already, with the arguments in r
 false then, nothing happened, and the frontend's general code follows. Bytecode always declines. `Instance` makes what a
 construction makes first and gives its initializer beside it, and `FindAccessor` gives the function that a read or a
 store of a field calls, and `FindInitializer` the one that `Initialize` runs. All are for an ordinary call, and nil
-wherever nothing is known. `Define` stores an own property without setters or prototypes; with
+wherever nothing is known. `HasAccessor` only asks whether that accessor is a closure of one function. `Define` stores an own property without setters or prototypes; with
 `enumerable: false`, iteration and key listing skip it. `IterateAsync`, `NextAsync` and `CloseAsync`
 need an asynchronous function and suspend through the same `Await` as every other wait: an
 asynchronous generator is its own iterator, `Hook::IterateAsync` names the iterator of other objects
@@ -619,6 +619,12 @@ read or store of a name that only accessors of the program have becomes `FindAcc
 a loop, which captured the class. What was written stays
 as the other way, so nothing has to be proven about a class: the output answers from the lookup before, while
 nothing that it went through changed.
+
+`ir/classes.rs` then shortens what is left of an accessor whose body stands in place of its call: when nothing there uses
+the closure, `HasAccessor` leads to the body with one test, and the lookup stays for any other accessor.
+
+`ir/natives.rs` does what `ir/resolve.rs` cannot prove. A call that is written like one of a library function tests what it
+found with `RunsNative` and does the operation in place. The call stays for anything else.
 
 `ir/attempts.rs` runs last, for native output. In front of a call of a method whose declared name suggests one of
 `attempted`, an `Attempt` does the same in place when the receiver is an ordinary container or text. When it is

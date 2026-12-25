@@ -162,6 +162,29 @@ impl Lower<'_, '_, '_> {
         self.take_found(dst, found)
     }
 
+    /// Whether [`Self::find_accessor`] finds a closure of `function`, which takes the receiver of a call.
+    pub(super) fn has_accessor(&mut self, dst: u32, on: u32, name: &super::Const, setter: bool, function: u32) -> Result<(), String> {
+        if self.cold() {
+            let no = self.int(0);
+            return self.store_flag(dst, no);
+        }
+        self.record_rules()?;
+        let name = self.build.pool.add(name);
+        let name = self.int(name);
+        let (miss, ready) = (self.b.create_block(), self.b.create_block());
+        let answer = self.b.append_block_param(ready, Type::I32);
+        let object = borrowed::word(&mut self.b, self.base, on);
+        let (_, _, closure) = accessor(&mut self.b, self.ctx, object, name, setter, miss);
+        self.check_callee(closure, function, miss)?;
+        let yes = self.int(1);
+        self.b.jump(ready, &[yes]);
+        self.b.switch_to_block(miss);
+        let no = self.int(0);
+        self.b.jump(ready, &[no]);
+        self.b.switch_to_block(ready);
+        self.store_flag(dst, answer)
+    }
+
     fn known_field(
         &mut self, id: u32, title: &str, (value, on, name): (u32, u32, u32), done: Block,
         emit: impl FnOnce(&mut Build<'_>, &mut FunctionBuilder<'_>) -> Result<(), String>,
@@ -260,12 +283,30 @@ pub(super) fn holds(b: &mut FunctionBuilder<'_>, stack: Value, record: Value, vi
 /// `(context, registers, destination, object, name)`. Puts the accessor in the destination, which holds no reference,
 /// and answers 1, or 0 with nothing changed.
 fn emit_accessor(b: &mut FunctionBuilder<'_>, setter: bool) {
-    let field = |offset: usize| offset as i32;
     let entry = b.create_entry_block();
     let p = b.block_params(entry).to_vec();
     let (ctx, regs, dst, on, name) = (p[0], p[1], p[2], p[3], p[4]);
     let miss = b.create_block();
     let object = word_at(b, regs, on);
+    let (stack, word, closure) = accessor(b, ctx, object, name, setter, miss);
+    takes_receiver(b, stack, closure, miss);
+    let to = word_at(b, regs, dst);
+    let old = borrowed::tag(b, to);
+    let reference = b.iconst(Type::I32, i64::from(abi::REF));
+    let free = b.icmp(IntCC::Ult, old, reference);
+    b.guard(free, miss);
+    words::copy_into(b, word, reference, to);
+    let found = b.iconst(Type::I32, 1);
+    b.ret(&[found]);
+    b.switch_to_block(miss);
+    let missed = b.iconst(Type::I32, 0);
+    b.ret(&[missed]);
+}
+
+/// The stack header, the word of the record and the object in it, for the accessor `name` of the object in the word at
+/// `object`. Control goes to `miss` where none is known.
+fn accessor(b: &mut FunctionBuilder<'_>, ctx: Value, object: Value, name: Value, setter: bool, miss: Block) -> (Value, Value, Value) {
+    let field = |offset: usize| offset as i32;
     let table = borrowed::object(b, object, miss);
     let fields = borrowed::fields(b, table, miss);
     let (stack, record) = record(b, ctx, fields, name, setter, miss);
@@ -286,18 +327,7 @@ fn emit_accessor(b: &mut FunctionBuilder<'_>, setter: bool) {
     let offset = b.iconst(Type::I64, offset_of!(abi::Lookup, value) as i64);
     let word = b.binary(Bin::Iadd, record, offset);
     let closure = borrowed::object(b, word, miss);
-    takes_receiver(b, stack, closure, miss);
-    let to = word_at(b, regs, dst);
-    let old = borrowed::tag(b, to);
-    let reference = b.iconst(Type::I32, i64::from(abi::REF));
-    let free = b.icmp(IntCC::Ult, old, reference);
-    b.guard(free, miss);
-    words::copy_into(b, word, reference, to);
-    let found = b.iconst(Type::I32, 1);
-    b.ret(&[found]);
-    b.switch_to_block(miss);
-    let missed = b.iconst(Type::I32, 0);
-    b.ret(&[missed]);
+    (stack, word, closure)
 }
 
 /// Go on where `closure` is a plain one of a function that takes the receiver of a call.

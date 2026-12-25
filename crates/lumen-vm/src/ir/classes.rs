@@ -5,6 +5,7 @@
 //! that leads there, so each place asks first ([`Op::Instance`], [`Op::FindAccessor`]) what is there now, and what was
 //! written stays as the other way. The answers come from what the output keeps of the lookup before, for as long as
 //! nothing changed that it went through. This pass only decides where asking is worth it.
+use super::live::Ends;
 use super::splice::{replace_with, Sequence, Straight};
 use super::{expect, infer, inline::captured_as, opt, specialize::looped};
 use super::{Args, Capture, Captured, Const, FuncId, Function, Kinds, Module, Op, Reg, Results, Rules};
@@ -153,6 +154,41 @@ pub(crate) fn module(m: &mut Module) {
         // A failure leaves a function that does the same.
         let _ = opt::function(m, id);
     }
+}
+
+/// Where the body of an accessor stands in place of its call and does not use the closure, ask for that accessor with one
+/// test instead of getting it, looking at it and letting go of it.
+pub(crate) fn shorten(m: &mut Module) {
+    for id in 0..m.functions.len() {
+        let f = &m.functions[id];
+        if f.traits.elsewhere || !f.code.iter().any(|i| matches!(i.op, Op::FindAccessor { .. })) { continue; }
+        let ends = Ends::of(f);
+        let mut found: BTreeMap<usize, [Op; 2]> = (0..f.code.len()).filter_map(|pc| Some((pc, body_of(m, f, &ends, pc)?))).collect();
+        replace_with(&mut m.functions[id], |pc, op, out| {
+            out.extend(found.remove(&pc).into_iter().flatten());
+            out.push(op);
+            vec![]
+        });
+    }
+}
+
+/// The test for the accessor whose body the code behind the lookup at `pc` leads to, and the branch there.
+fn body_of(m: &Module, f: &Function, ends: &Ends, pc: usize) -> Option<[Op; 2]> {
+    let Op::FindAccessor { dst, on, name, setter } = &f.code[pc].op else { return None };
+    let mut next = (pc + 1..f.code.len()).filter(|&at| !matches!(f.code[at].op, Op::Nop));
+    let Op::BranchNil { test, when: true, to: none, .. } = &f.code[next.next()?].op else { return None };
+    let Op::IsClosure { dst: same, src, function } = f.code[next.next()?].op else { return None };
+    let at = next.next()?;
+    let Op::Branch { test: asked, when, to } = f.code[at].op else { return None };
+    let body = if when { to } else { at + 1 };
+    let free = |r: Reg| ends.free_at(body, r);
+    // The register for the answer is written before the lookup, which still happens when it is no.
+    if test != dst || src != *dst || asked != same || same == *dst || same == *on || !free(*dst) || !free(same) || !ends.free_at(*none, same)
+        || !m.functions[function].traits.method { return None; }
+    Some([
+        Op::HasAccessor { dst: same, on: *on, name: name.clone(), setter: *setter, function },
+        Op::Branch { test: same, when: true, to: body },
+    ])
 }
 
 /// Whether a copy of `g` can be told the class: it gets `given` arguments, one for each parameter behind the object, and
@@ -367,6 +403,54 @@ mod tests {
             // What the initializer returns can take the place of the instance.
             assert_eq!(count(&m, |op| matches!(op, Op::IsKind { .. })), usize::from(!asks));
         }
+    }
+
+    #[test]
+    fn an_accessor_whose_body_is_there_is_asked_for_with_one_test() {
+        // `uses` reads the closure behind the test, or not.
+        let shortened = |uses: bool, when: bool| {
+            let mut b = Builder::new("f", 1);
+            let (t, same, out) = (b.reg(), b.reg(), b.reg());
+            let (usual, body, end) = (b.label(), b.label(), b.label());
+            b.emit(Op::FindAccessor { dst: t, on: 0, name: Const::text("sum"), setter: false });
+            b.branch_nil(t, true, usual);
+            b.emit(Op::IsClosure { dst: same, src: t, function: 1 });
+            let other = b.label();
+            if when { b.branch(same, true, body); } else { b.branch(same, false, other); }
+            if !when {
+                b.bind(body);
+                b.get_field(out, 0, "x");
+                if uses { b.set_global("kept", t); }
+                b.jump(end);
+            }
+            b.bind(other);
+            b.emit(Op::Call { callee: t, receiver: Some(0), args: Args::none(), results: Results::one(out) });
+            b.jump(end);
+            if when {
+                b.bind(body);
+                b.get_field(out, 0, "x");
+                if uses { b.set_global("kept", t); }
+                b.jump(end);
+            }
+            b.bind(usual);
+            b.get_field(out, 0, "sum");
+            b.bind(end);
+            b.emit(Op::Clear { first: t, count: 1 });
+            b.ret([out]);
+            let mut m = Module { rules: RULES, functions: vec![b.finish().unwrap(), getter("sum")], init: vec![0], ..Module::default() };
+            shorten(&mut m);
+            crate::ir::verify::module(&m).unwrap_or_else(|why| panic!("{why}\n{m}"));
+            let code = &m.functions[0].code;
+            let at = code.iter().position(|i| matches!(i.op, Op::HasAccessor { function: 1, setter: false, .. }));
+            if let Some(at) = at {
+                let Op::Branch { when: true, to, .. } = code[at + 1].op else { panic!("{m}") };
+                assert!(matches!(&code[to].op, Op::GetField { name: Const::Text(name), .. } if name == b"x"), "{m}");
+                // What was there follows for every other function.
+                assert!(matches!(code[at + 2].op, Op::FindAccessor { .. }));
+            }
+            at.is_some()
+        };
+        for when in [false, true] { assert!(shortened(false, when) && !shortened(true, when)); }
     }
 
     #[test]

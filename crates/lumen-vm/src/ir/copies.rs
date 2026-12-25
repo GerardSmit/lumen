@@ -250,7 +250,7 @@ fn reads(op: &mut Op, f: &mut dyn FnMut(&mut Reg)) {
         Op::CaptureOf { closure, .. } => f(closure),
         Op::Branch { test, .. } | Op::BranchNil { test, .. } => f(test),
         Op::Throw { value, .. } => f(value),
-        Op::GetField { on, .. } | Op::FindAccessor { on, .. } => f(on),
+        Op::GetField { on, .. } | Op::FindAccessor { on, .. } | Op::HasAccessor { on, .. } => f(on),
         Op::Instance { class, .. } | Op::FindInitializer { class, .. } => f(class),
         Op::Binary { lhs, rhs, in_place, .. } => {
             if !*in_place { f(lhs); }
@@ -385,7 +385,7 @@ fn result(op: &mut Op) -> Option<&mut Reg> {
         | Op::Closure { dst, .. } | Op::GetGlobal { dst, .. } | Op::Binary { dst, .. } | Op::Negate { dst, .. } | Op::Invert { dst, .. } | Op::Truth { dst, .. }
         | Op::Compare { dst, .. } | Op::IsKind { dst, .. } | Op::RunsNative { dst, .. } | Op::Convert { dst, .. } | Op::Increment { dst, .. } | Op::Length { dst, .. }
         | Op::Concat { dst, .. } | Op::GetIndex { dst, .. } | Op::GetField { dst, .. } | Op::New { dst, .. } | Op::NewSized { dst, .. } | Op::Library { dst, .. }
-        | Op::IsClosure { dst, .. } | Op::CaptureOf { dst, .. } | Op::FindAccessor { dst, .. } | Op::FindInitializer { dst, .. } | Op::Construct { dst, .. }
+        | Op::IsClosure { dst, .. } | Op::CaptureOf { dst, .. } | Op::FindAccessor { dst, .. } | Op::HasAccessor { dst, .. } | Op::FindInitializer { dst, .. } | Op::Construct { dst, .. }
         | Op::Call { results: Results::To { first: dst, count: 1 }, .. } => Some(dst),
         _ => None,
     }
