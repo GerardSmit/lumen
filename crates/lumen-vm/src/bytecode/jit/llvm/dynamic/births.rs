@@ -26,12 +26,12 @@ const BITS: i32 = abi::BITS_OFFSET as i32;
 
 fn field(offset: usize) -> i32 { offset as i32 }
 
-fn word_at(b: &mut FunctionBuilder<'_>, regs: Value, r: Value) -> Value {
+pub(super) fn word_at(b: &mut FunctionBuilder<'_>, regs: Value, r: Value) -> Value {
     let wide = b.convert(ConvOp::Uext, Type::I64, r);
     b.scaled_addr(regs, wide, i64::from(abi::WORD_BYTES))
 }
 
-fn put_object(b: &mut FunctionBuilder<'_>, at: Value, object: Value) {
+pub(super) fn put_object(b: &mut FunctionBuilder<'_>, at: Value, object: Value) {
     let (tag, none) = (b.iconst(Type::I32, i64::from(abi::REF)), b.iconst(Type::I32, 0));
     b.store(MemKind::I32, at, tag, TAG);
     b.store(MemKind::I32, at, none, AUX);
@@ -99,7 +99,7 @@ fn push(b: &mut FunctionBuilder<'_>, at: &At, next: Value, which: Value, (head, 
 }
 
 /// Take a free slot of the kind that `birth` names from the heap, as `ObjHeap::try_alloc` does.
-fn take(b: &mut FunctionBuilder<'_>, birth: Value, miss: Block) -> Value {
+pub(super) fn take(b: &mut FunctionBuilder<'_>, birth: Value, miss: Block) -> Value {
     let (zero, one) = (b.iconst(Type::I64, 0), b.iconst(Type::I64, 1));
     let left_at = b.load(MemKind::I64, birth, field(offset_of!(abi::Birth, left)));
     let due_at = b.load(MemKind::I64, birth, field(offset_of!(abi::Birth, due)));
@@ -156,7 +156,7 @@ fn copy_part(b: &mut FunctionBuilder<'_>, slot: Value, part: Value, from: i32, t
 }
 
 /// Fill a slot from the image.
-fn fill(b: &mut FunctionBuilder<'_>, birth: Value, slot: Value) {
+pub(super) fn fill(b: &mut FunctionBuilder<'_>, birth: Value, slot: Value) {
     let image = b.load(MemKind::I64, birth, field(offset_of!(abi::Birth, image)));
     for i in 0..abi::Birth::HEAD as i32 { copy_part(b, slot, image, i * 16, slot, i * 8); }
     let skip = b.iconst(Type::I64, i64::from(abi::Birth::HEAD) * 16);

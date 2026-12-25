@@ -8,7 +8,7 @@ use core::mem::{size_of, ManuallyDrop, MaybeUninit};
 /// A word of an image, which can be padding, and the mask of the address of the slot that is added to it.
 #[derive(Clone, Copy)]
 #[repr(C)]
-struct Part { word: MaybeUninit<u64>, base: u64 }
+pub(super) struct Part { pub(super) word: MaybeUninit<u64>, pub(super) base: u64 }
 
 const _: () = {
     assert!(size_of::<Part>() == 16);
@@ -42,7 +42,7 @@ impl Births {
 pub(in crate::managed::dynamic) struct Gone(#[allow(dead_code)] Option<Holds>);
 
 /// Where the marks for new objects and the bits of their numbers are, and how far an address is shifted.
-fn marks(source: &SlotSource) -> (usize, usize, u32) {
+pub(super) fn marks(source: &SlotSource) -> (usize, usize, u32) {
     #[cfg(feature = "hosted")]
     return (source.marks.0, source.marks.1, source.line);
     #[cfg(not(feature = "hosted"))]

@@ -16,7 +16,7 @@ use core::mem::size_of;
 const ROOMS: [usize; 4] = [2, 4, 8, 16];
 /// The slots of a class start at multiples of this, so the start of an object shares no cache line.
 const ALIGN: usize = match PROFILE { Profile::Standard => 64, _ => 16 };
-const FIELDS_AT: usize = abi::RECORD_FIELDS as usize;
+pub(super) const FIELDS_AT: usize = abi::RECORD_FIELDS as usize;
 /// The classes of slots for payloads of other kinds come first.
 const PLAIN: usize = inline::slots::<Payload>().len();
 
@@ -46,6 +46,13 @@ pub(in crate::managed) const TABLE_SLOTS: [usize; PLAIN + ROOMS.len()] = {
     all
 };
 
+/// The class of the smallest of the slots made for tables that has `bytes`, or of the largest one.
+pub(super) const fn class_for(bytes: usize) -> usize {
+    let mut class = 0;
+    while class + 1 < ROOMS.len() && slot_bytes(class) < bytes { class += 1; }
+    PLAIN + class
+}
+
 /// The bytes of slots for a host that gave `budget` for as many objects as it allows. It counts an object at
 /// the size of a plain slot and leaves tables out, which now lie in the slots. Each class may take a chunk of its own.
 pub(in crate::managed) fn slab_budget(budget: usize) -> usize {
@@ -53,11 +60,17 @@ pub(in crate::managed) fn slab_budget(budget: usize) -> usize {
     budget.saturating_mul(TIMES).saturating_add(ROOMS.len() * CHUNK_BYTES)
 }
 
-/// The table in the slot of the object that has this.
-pub(in crate::managed) struct TableBox(NonNull<Table>);
+/// What lies in the slot of the object that has this, behind its payload.
+pub(in crate::managed) struct InSlot<T>(NonNull<T>);
 
-impl TableBox {
-    /// Drop the table.
+pub(in crate::managed) type TableBox = InSlot<Table>;
+
+impl<T> InSlot<T> {
+    /// # Safety
+    /// The slot of the object that gets this has a `T` there, which nothing else drops.
+    pub(super) unsafe fn new(place: NonNull<T>) -> Self { Self(place) }
+
+    /// Drop it.
     ///
     /// # Safety
     /// Nothing uses it or drops this after that.
@@ -65,24 +78,24 @@ impl TableBox {
     pub(in crate::managed) unsafe fn finish(&mut self) { self.0.as_ptr().drop_in_place() }
 }
 
-impl core::ops::Deref for TableBox {
-    type Target = Table;
+impl<T> core::ops::Deref for InSlot<T> {
+    type Target = T;
     #[inline]
-    fn deref(&self) -> &Table {
-        // SAFETY: the object owns the table in its slot.
+    fn deref(&self) -> &T {
+        // SAFETY: the object owns it in its slot.
         unsafe { self.0.as_ref() }
     }
 }
 
-impl core::ops::DerefMut for TableBox {
+impl<T> core::ops::DerefMut for InSlot<T> {
     #[inline]
-    fn deref_mut(&mut self) -> &mut Table {
+    fn deref_mut(&mut self) -> &mut T {
         // SAFETY: as above, borrowed uniquely.
         unsafe { self.0.as_mut() }
     }
 }
 
-impl Drop for TableBox {
+impl<T> Drop for InSlot<T> {
     fn drop(&mut self) {
         // SAFETY: dropped once, here. The slot goes later than what is in it.
         unsafe { self.finish() }
@@ -131,7 +144,7 @@ impl Context {
             let place = NonNull::new_unchecked(fields_of(slot).as_ptr().add(room_of(class)).cast::<Table>());
             place.as_ptr().write(table);
             slot.write(GcBox::new(Payload {
-                view: no_view(), shape: 0, scratch: GcScratch::new(), length: 0, kind: Kind::Dynamic(Object::Table(TableBox(place))),
+                view: no_view(), shape: 0, scratch: GcScratch::new(), length: 0, kind: Kind::Dynamic(Object::Table(InSlot(place))),
             }));
             Ok(NewTable { root: Gc::from_raw(slot), table: place, room: room_of(class) })
         }

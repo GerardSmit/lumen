@@ -40,6 +40,7 @@ mod attempts;
 mod bitwise;
 pub(super) mod borrowed;
 mod cells;
+mod closures;
 pub(super) mod found;
 pub(super) mod limb;
 mod literals;
@@ -3502,7 +3503,7 @@ impl Lower<'_, '_, '_> {
                 // A capture may name the destination, so build it aside.
                 let aside = captures.contains(&Capture::Reg(*dst));
                 let at = if aside { s + 1 } else { r(dst) };
-                self.call(Service::Closure, at, 0, 0, r(function))?;
+                self.new_closure(at, r(function))?;
                 self.fill_captures(at, captures)?;
                 if aside { self.hand(r(dst), at)?; }
             }

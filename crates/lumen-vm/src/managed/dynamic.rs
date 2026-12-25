@@ -469,7 +469,7 @@ const _: () = assert!(GcBox::<Payload>::VALUE_OFFSET + core::mem::offset_of!(Pay
 /// Payloads of this tier. Text reuses the existing text kind.
 pub(super) enum Object {
     Table(table::TableBox),
-    Function(Box<Function>),
+    Function(table::InSlot<Function>),
     Cell(Value),
     Iterator(Box<table::Cursor>),
     #[cfg(feature = "aot-fiber")]
@@ -526,72 +526,6 @@ pub(super) fn trace<'a, V: Visitor<Payload>>(
     crate::collect::trace_slice(edges, from, limit, |value| {
         if let Some(target) = value.payload() { visitor.strong(target); }
     })
-}
-
-pub struct Function {
-    /// Index in the module image.
-    pub index: u32,
-    pub upvalues: Vec<Value>,
-    /// The bound receiver, or HOLE for an unbound function.
-    pub receiver: Value,
-    /// Bound leading arguments and the target, when this wraps a function.
-    pub target: Value,
-    pub arguments: Vec<Value>,
-    /// Bound arguments that follow the call's own.
-    pub trailing: Vec<Value>,
-    /// Default values for the trailing parameters.
-    pub defaults: Vec<Value>,
-    /// Own properties (a prototype object, attributes). NIL until used.
-    pub fields: Value,
-    /// What compiled code reads of the function: `data` is the address of the captures, which
-    /// keep their place for the life of the function, or 0 without any.
-    pub captures: abi::Direct,
-    /// Where this goes when its object dies.
-    pub(in crate::managed) home: Option<core::ptr::NonNull<Spares>>,
-}
-
-impl Function {
-    /// The most captures whose storage is kept for another closure.
-    const MOST_KEPT: usize = 8;
-
-    /// Whether this, of an object that dies, is a closure that holds nothing but its captures, so that
-    /// [`Function::retire`] can empty it.
-    #[inline]
-    pub(in crate::managed) fn recyclable(&self) -> bool {
-        self.home.is_some() && self.unbound() && self.fields.is_nil() && self.upvalues.capacity() <= Self::MOST_KEPT
-            && self.arguments.capacity() == 0 && self.trailing.capacity() == 0 && self.defaults.capacity() == 0
-    }
-
-    /// Release what a [recyclable](Function::recyclable) closure captured, and keep its storage for another one.
-    pub(in crate::managed) fn retire(mut function: Box<Self>) {
-        // No reference finds the closure any more, so nothing sees a capture that went.
-        function.upvalues.clear();
-        // SAFETY: the context that holds the spare closures outlives the objects of its heap.
-        if let Some(home) = function.home { unsafe { home.as_ref() }.keep_function(function); }
-    }
-
-    /// A closure as written: bound to no receiver, target or arguments.
-    pub fn unbound(&self) -> bool {
-        self.target.is_nil() && self.receiver.tag() == abi::HOLE && self.arguments.is_empty() && self.trailing.is_empty()
-    }
-    fn direct_index(&self) -> Option<u32> {
-        (self.unbound() && self.defaults.is_empty()).then_some(self.index)
-    }
-
-    /// Leave all table access counts at zero. The low bits distinguish
-    /// a closure from a typed view and from pointers into list storage.
-    fn expose(&mut self) -> u64 {
-        let length = self.direct_index().zip(u16::try_from(self.upvalues.len()).ok())
-            .map_or(0, |(unit, n)| abi::closure_marker(unit, n));
-        let data = if self.upvalues.is_empty() { 0 } else { self.upvalues.as_ptr() as usize as u64 };
-        self.captures = abi::Direct { data, length, ..abi::Direct::default() };
-        core::ptr::from_ref(&self.captures) as usize as u64
-    }
-
-    fn edges(&self) -> impl Iterator<Item = &Value> {
-        self.upvalues.iter().chain([&self.receiver, &self.target, &self.fields])
-            .chain(&self.arguments).chain(&self.trailing).chain(&self.defaults)
-    }
 }
 
 /// One decoded function record of the image.
@@ -671,7 +605,7 @@ impl Activations {
         let stack = abi::CallStack {
             cells: 0, top: 0, end: 0, frames: 0, depth: 0, room: 0, budget: 0, sites: 0, site_count: 0, marked: 0, constants: 0,
             methods: 0, method_count: 0, changes: table::changes_address(),
-            globals: 0, global_count: 0, writes: table::writes_address(), rules: 0, callees: 0, result: 0, lookups: 0, lookup_mask: 0, births: 0,
+            globals: 0, global_count: 0, writes: table::writes_address(), rules: 0, callees: 0, result: 0, lookups: 0, lookup_mask: 0, births: 0, closures: 0,
         };
         Self {
             stack: core::cell::UnsafeCell::new(stack), records: core::cell::UnsafeCell::new(Vec::new()),
@@ -801,6 +735,11 @@ impl Activations {
     pub(in crate::managed::dynamic) fn set_births(&self, records: &[abi::Birth]) {
         // SAFETY: as for `set_methods`.
         unsafe { (*self.stack.get()).births = records.as_ptr() as usize as u64 };
+    }
+    /// Tell compiled code where the records of closures are, one more than [`abi::CLOSURE_CAPTURES`].
+    pub(in crate::managed::dynamic) fn set_closures(&self, records: &[abi::Birth]) {
+        // SAFETY: as for `set_methods`.
+        unsafe { (*self.stack.get()).closures = records.as_ptr() as usize as u64 };
     }
     /// Tell compiled code where the global records are now.
     pub(in crate::managed::dynamic) fn set_globals(&self, sites: &[GlobalSite]) {
@@ -962,6 +901,8 @@ struct ExtensionName {
     units: u32,
     name: Value,
     at: usize,
+    /// The count of changes to the globals when they did not have that name, else `u32::MAX`.
+    none: u32,
 }
 
 /// Mutable state of this tier. Present after `lumen_v1_module_open`.
@@ -1039,6 +980,8 @@ pub struct State {
     pub(in crate::managed::dynamic) made: RefCell<Vec<Made>>,
     /// Those that compiled code begins itself.
     pub(in crate::managed::dynamic) births: RefCell<table::Births>,
+    /// The closures that compiled code makes itself.
+    pub(in crate::managed::dynamic) closures: RefCell<table::Closures>,
     /// The place in `made` that gives way next.
     pub(in crate::managed::dynamic) made_next: Cell<usize>,
     /// What each call site of compiled code called last, by site.
@@ -1183,7 +1126,6 @@ impl Context {
                 #[cfg(all(feature = "aot-buffer", target_pointer_width = "64"))]
                 Kind::Dynamic(Object::Typed(t)) => t.expose(),
                 Kind::Dynamic(Object::Cell(v)) => core::ptr::from_mut(v) as usize as u64 | 1,
-                Kind::Dynamic(Object::Function(f)) => f.expose(),
                 _ => no_view(),
             };
         }

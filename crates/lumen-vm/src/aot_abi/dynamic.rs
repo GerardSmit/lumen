@@ -85,6 +85,11 @@ pub struct CallStack {
     pub lookup_mask: u64,
     /// The address of the first of [`Birth::COUNT`] records, zero before there is any.
     pub births: u64,
+    /// The address of the first of the [`Birth`]s of closures, by how many captures they have: from none to
+    /// [`CLOSURE_CAPTURES`]. Zero before there is any, and one without an `image` holds nothing. The image is of
+    /// a closure whose captures are NIL, and the code that makes one stores its function at [`CLOSURE_INDEX`]
+    /// and its [`closure_marker`] in the view, which is at [`RECORD_FIELDS`].
+    pub closures: u64,
 }
 
 /// How compiled code enters a plain closure of a function itself: one without bound values or
@@ -378,6 +383,10 @@ pub const VIEW_OFFSET: u32 = 8;
 pub const RECORD_SHAPE: u32 = 16;
 /// From the address in a [`REF`] to the room for the fields of a table, as words.
 pub const RECORD_FIELDS: u32 = 80;
+/// The most captures of a closure that lie in its object.
+pub const CLOSURE_CAPTURES: u32 = 8;
+/// From the address of a closure to the index of its function, a u32 behind its view.
+pub const CLOSURE_INDEX: u32 = RECORD_FIELDS + core::mem::size_of::<Direct>() as u32;
 
 /// Only a closure with this image index and this exact number of
 /// capture words can publish the value. No aligned address can match.

@@ -1408,22 +1408,14 @@ fn bind(ctx: &Context, args: &[Value]) -> Res<Value> {
     let mut arguments = Vec::new();
     reserve(ctx, &mut arguments, args.len().saturating_sub(2))?;
     arguments.extend(args.iter().skip(2).cloned());
-    let bound = Function {
-        index: 0, upvalues: Vec::new(), receiver: arg(args, 1), target, arguments, trailing: Vec::new(),
-        defaults: Vec::new(), fields: Value::NIL, captures: abi::Direct::default(), home: None,
-    };
-    ctx.object(Object::Function(ctx.boxed(bound)?))
+    ctx.new_bound(Extras { receiver: arg(args, 1), target, arguments, ..Extras::NONE })
 }
 
 fn bind_trailing(ctx: &Context, args: &[Value]) -> Res<Value> {
     let target = arg(args, 0);
     if !ctx.is_callable(&target) { return ctx.raise(abi::NOT_CALLABLE); }
     let trailing = cloned(ctx, args.get(1..).unwrap_or(&[]))?;
-    let bound = Function {
-        index: 0, upvalues: Vec::new(), receiver: Value::HOLE, target, arguments: Vec::new(), trailing,
-        defaults: Vec::new(), fields: Value::NIL, captures: abi::Direct::default(), home: None,
-    };
-    ctx.object(Object::Function(ctx.boxed(bound)?))
+    ctx.new_bound(Extras { target, trailing, ..Extras::NONE })
 }
 
 #[cfg(test)]
