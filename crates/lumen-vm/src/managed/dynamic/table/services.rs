@@ -448,6 +448,12 @@ service! {
     fn lumen_d1_new(ctx, r, a, b, c, imm) {
         let room = if c == 0 { b as usize } else { c as usize };
         let value = match imm {
+            _ if imm & abi::TAKES_ITEMS != 0 => {
+                let mut items = Vec::new();
+                if items.try_reserve_exact(c as usize).is_err() { return ctx.exhausted(); }
+                items.extend((b..b + c).map(|i| r.take(i)));
+                ctx.new_list(imm & !abi::TAKES_ITEMS, items)?
+            }
             abi::LIST | abi::TUPLE | abi::VALUE if c == 0 => {
                 let mut items = Vec::new();
                 if items.try_reserve(room).is_err() { return ctx.exhausted(); }
@@ -1086,6 +1092,26 @@ mod field_site_tests {
             assert_eq!(known(&on), None);
             ctx.t_keep_setter(0, &on, 1);
             assert_eq!(known(&on), None);
+        });
+    }
+
+    #[test]
+    fn a_list_takes_the_items_that_nothing_reads_any_more() {
+        with_names(Rules::default(), &[], |ctx| {
+            let item = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let owners = || item.payload().unwrap().strong();
+            let before = owners();
+            for (flag, more) in [(0, 2), (abi::TAKES_ITEMS, 1)] {
+                let mut words = [Value::NIL, item.clone(), Value::int(4)];
+                let raw = core::ptr::from_ref(ctx).cast_mut();
+                // SAFETY: the context and the three registers live across the call.
+                assert_eq!(unsafe { lumen_d1_new(raw, words.as_mut_ptr().cast(), 0, 1, 2, abi::LIST | flag) }, crate::aot_abi::OK);
+                assert_eq!(owners(), before + more);
+                assert_eq!(words[1].is_nil() && words[2].is_nil(), flag != 0);
+                assert!(words[0].read_table(|t| t.items.len() == 2 && t.items[0].same(&item)).unwrap());
+                drop(words);
+                assert_eq!(owners(), before);
+            }
         });
     }
 

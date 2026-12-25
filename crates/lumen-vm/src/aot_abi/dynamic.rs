@@ -1184,6 +1184,8 @@ pub const CHECK_TEXT: u32 = 1;
 pub const CHECK_OBJECT: u32 = 2;
 /// [`Service::SetSlot`] flag beside the slot: convert the value to what the field declares.
 pub const SLOT_CONVERTS: u32 = 1 << 31;
+/// [`Service::New`] flag beside the kind: nothing reads the registers of the items any more.
+pub const TAKES_ITEMS: u32 = 1 << 31;
 /// The most fields a layout can have: a [`Direct`] counts them in 16 bits.
 pub const MAX_FIELDS: usize = u16::MAX as usize;
 /// [`Service::Compare`] immediate, after the order of `bytecode::CmpOp`.
@@ -1319,7 +1321,7 @@ services! {
 
     /// `R(a) =` a table of kind `imm` holding `c` registers from `b`. A map
     /// takes `c` key and value pairs. With `c` 0, `b` is how many elements, or entries of a
-    /// map, to make room for.
+    /// map, to make room for. With [`TAKES_ITEMS`] in `imm`, for a list, the registers are NIL after.
     New = 32, "aot-dynamic", lumen_d1_new, ANY;
     /// `R(a) =` an object of kind `imm` whose prototype is `R(b)`.
     NewObject = 33, "aot-dynamic", lumen_d1_new_object, ANY;
