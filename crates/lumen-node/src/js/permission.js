@@ -153,13 +153,13 @@
     return { read: f.startsWith("r") || plus, write: !f.startsWith("r") || plus };
   };
 
-  // Which arguments are paths, and how they are used. `r` = read, `w` = write.
+  // Which arguments are paths, and how they are used. `r` = read, `w` = write. Streams ask `open`.
   const FS_RULES = {
     access: "r0", exists: "r0", readFile: "r0", readdir: "r0", readlink: "r0", stat: "r0", lstat: "r0",
     statfs: "r0", opendir: "r0", realpath: "r0", watch: "r0", watchFile: "r0", openAsBlob: "r0",
-    createReadStream: "r0", writeFile: "w0", appendFile: "w0", mkdir: "w0", mkdtemp: "w0", rm: "w0",
+    writeFile: "w0", appendFile: "w0", mkdir: "w0", mkdtemp: "w0", rm: "w0",
     rmdir: "w0", unlink: "w0", truncate: "w0", utimes: "w0", lutimes: "w0", chmod: "w0", lchmod: "w0",
-    chown: "w0", lchown: "w0", createWriteStream: "w0", copyFile: "r0w1", cp: "d1r0w1", rename: "r0w0w1",
+    chown: "w0", lchown: "w0", copyFile: "r0w1", cp: "d1r0w1", rename: "r0w0w1",
     link: "r0w0w1", symlink: "r0w0w1",
   };
 
@@ -182,19 +182,28 @@
     }
   };
 
+  // Callback functions whose refusal Node throws rather than hands to the callback.
+  const THROWS = new Set(["chmod", "lchmod", "lutimes", "mkdir", "openAsBlob", "readlink", "rmdir", "utimes", "watch", "watchFile"]);
+
+  const refuse = (name, args, promises, error) => {
+    if (promises) return Promise.reject(error);
+    const callback = args[args.length - 1];
+    if (name.endsWith("Sync") || THROWS.has(name) || typeof callback !== "function") throw error;
+    if (name === "cp") process.nextTick(callback, error);
+    else callback(error);
+    return undefined;
+  };
+
   const guardFsFunction = (name, fn, promises) => {
     const stripped = name.replace(/Sync$/, "");
     if (name === "open" || name === "openSync" || (promises && name === "open")) {
       return function (path, flags, ...rest) {
         const access = openAccess(promises || typeof flags !== "function" ? flags : undefined);
-        const run = () => {
+        try {
           if (access.read) check("FileSystemRead", path);
           if (access.write) check("FileSystemWrite", path);
-        };
-        if (promises) {
-          try { run(); } catch (e) { return Promise.reject(e); }
-        } else {
-          run();
+        } catch (e) {
+          return refuse(name, [flags, ...rest], promises, e);
         }
         return Reflect.apply(fn, this, [path, flags, ...rest]);
       };
@@ -207,7 +216,7 @@
         } catch {
           if (name === "existsSync") return false;
           const callback = args[args.length - 1];
-          if (typeof callback === "function") process.nextTick(callback, false);
+          if (typeof callback === "function") callback(false);
           return undefined;
         }
         return Reflect.apply(fn, this, args);
@@ -219,20 +228,10 @@
         if (target !== undefined && !lazyPath().isAbsolute(target)) {
           const error = denied("FileSystemWrite");
           error.message = `Access to this API has been restricted: relative symbolic link target ${target}`;
-          if (promises) return Promise.reject(error);
-          const callback = args[args.length - 1];
-          if (!name.endsWith("Sync") && typeof callback === "function") {
-            process.nextTick(callback, error);
-            return undefined;
-          }
-          throw error;
+          return refuse(name, args, promises, error);
         }
       }
-      if (promises) {
-        try { applyRule(stripped, args); } catch (e) { return Promise.reject(e); }
-      } else {
-        applyRule(stripped, args);
-      }
+      try { applyRule(stripped, args); } catch (e) { return refuse(name, args, promises, e); }
       return Reflect.apply(fn, this, args);
     };
     return wrapped;

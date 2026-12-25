@@ -563,6 +563,28 @@ mod permission {
         }
     }
 
+    /// Node hands a refusal to the callback at once, except where it throws.
+    #[test]
+    fn javascript_callbacks() {
+        let f = script(
+            "perm_callback.js",
+            "const fs = require('fs'), out = [];
+             for (const [name, ...args] of [['lstat', 'x'], ['open', 'x', 'w'], ['realpath', 'x'], ['symlink', 'x', 'y'],
+                 ['writeFile', 'x', ''], ['readlink', 'x'], ['mkdir', 'x']]) {
+               try { fs[name](...args, (e) => out.push(name + ' ' + e.code)); } catch (e) { out.push(name + ' threw ' + e.code); }
+             }
+             console.log(out.join());
+             fs.createReadStream('x').on('error', (e) => console.log(e.code));",
+        );
+        let denied = "ERR_ACCESS_DENIED";
+        assert_eq!(
+            ok(&run(&["--permission", path(&f)])),
+            format!(
+                "lstat {denied},open {denied},realpath {denied},symlink {denied},writeFile {denied},readlink threw {denied},mkdir threw {denied}\n{denied}\n"
+            )
+        );
+    }
+
     #[cfg(feature = "py")]
     #[test]
     fn python() {
