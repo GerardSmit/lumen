@@ -547,7 +547,9 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
     (
         "new String|new Number|new Boolean|Array.prototype|String.prototype|Number.prototype|Map.prototype|Set.prototype|Promise.prototype|Boolean.prototype|Function.prototype|Object.prototype|getPrototypeOf|.constructor|instanceof Object|instanceof Function|instanceof Array|instanceof Map|instanceof Set|instanceof Promise|extends Array",
         r#"(function () {
-  const g = __host.globals();
+  const g = __host.globals(), host = __host;
+  // Members of the library do not show when a program enumerates.
+  const hidden = (table, name, value) => { host.defineProperty(table, name, { value, writable: true, enumerable: false, configurable: true }); };
   // Named one by one: a computed name could be any global, and then no global is known any more.
   const made = (table) => (table === undefined ? {} : table);
   const tables = [
@@ -571,15 +573,15 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
     return out;
   };
   const internal = (key) => typeof key === 'string' && key.charCodeAt(0) === 0;
-  ext(1)['%get'] = function (key) { return internal(key) ? undefined : function (...args) { return listed(this)[key](...args); }; };
+  hidden(ext(1), '%get', function (key) { return internal(key) ? undefined : function (...args) { return listed(this)[key](...args); }; });
   const alone = ['trim', 'trimStart', 'trimEnd', 'toUpperCase', 'toLowerCase'];
-  ext(0)['%get'] = function (key) { return internal(key) ? undefined : function (...args) { return alone.includes(key) ? String(this)[key]() : String(this)[key](...args); }; };
+  hidden(ext(0), '%get', function (key) { return internal(key) ? undefined : function (...args) { return alone.includes(key) ? String(this)[key]() : String(this)[key](...args); }; });
   const functions = {
     call: function (self, ...args) { return this.apply(self, args); },
     apply: function (self, args) { return this.apply(self, args); },
     bind: function (self, ...args) { return this.bind(self, ...args); },
   };
-  ext(4)['%get'] = function (key) { return internal(key) || !Object.hasOwn(functions, key) ? undefined : functions[key]; };
+  hidden(ext(4), '%get', function (key) { return internal(key) || !Object.hasOwn(functions, key) ? undefined : functions[key]; });
   Object.prototype = ext(9);
   // The namespaces are only used by name here: whatever keeps one could change it.
   const boxed = (table, empty, convert, iterates) => {
@@ -604,7 +606,7 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
   String['%construct'] = boxed(ext(0), '', (v) => String(v), true);
   Number['%construct'] = boxed(ext(5), 0, (v) => Number(v), false);
   Boolean['%construct'] = boxed(ext(10), false, (v) => Boolean(v), false);
-  Object.assign(Object.prototype, {
+  const members = {
     toString() {
       const v = this;
       let tag = 'Object';
@@ -624,7 +626,8 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
     valueOf() { return this; },
     toLocaleString() { return String(this); },
     isPrototypeOf(o) { let p = Object.getPrototypeOf(o); while (p !== undefined && p !== null) { if (p === this) return true; p = Object.getPrototypeOf(p); } return false; },
-  });
+  };
+  for (const k of host.keys(members)) hidden(Object.prototype, k, members[k]);
 })();
 "#,
     ),
@@ -635,15 +638,16 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
   const g = __host.globals();
   // The part before this one makes the tables.
   if (g['\0builtin9'] === undefined) return;
-  g['\0builtin0'].constructor = String;
-  g['\0builtin1'].constructor = Array;
-  g['\0builtin2'].constructor = Map;
-  g['\0builtin3'].constructor = Set;
-  g['\0builtin4'].constructor = Function;
-  g['\0builtin5'].constructor = Number;
-  g['\0builtin7'].constructor = Promise;
-  g['\0builtin9'].constructor = Object;
-  g['\0builtin10'].constructor = Boolean;
+  const hidden = (table, value) => { __host.defineProperty(table, 'constructor', { value, writable: true, enumerable: false, configurable: true }); };
+  hidden(g['\0builtin0'], String);
+  hidden(g['\0builtin1'], Array);
+  hidden(g['\0builtin2'], Map);
+  hidden(g['\0builtin3'], Set);
+  hidden(g['\0builtin4'], Function);
+  hidden(g['\0builtin5'], Number);
+  hidden(g['\0builtin7'], Promise);
+  hidden(g['\0builtin9'], Object);
+  hidden(g['\0builtin10'], Boolean);
 })();
 "#,
     ),
@@ -653,11 +657,12 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
   const g = __host.globals();
   if (g['\0builtin1'] === undefined) g['\0builtin1'] = {};
   if (g['\0builtin3'] === undefined) g['\0builtin3'] = {};
-  const L = g['\0builtin1'];
-  L.keys = function* () { for (let i = 0; i < this.length; i++) yield i; };
-  L.values = function* () { for (let i = 0; i < this.length; i++) yield this[i]; };
-  L.entries = function* () { for (let i = 0; i < this.length; i++) yield [i, this[i]]; };
-  g['\0builtin3'].entries = function* () { for (const v of this) yield [v, v]; };
+  const L = g['\0builtin1'], host = __host;
+  const hidden = (table, name, value) => { host.defineProperty(table, name, { value, writable: true, enumerable: false, configurable: true }); };
+  hidden(L, 'keys', function* () { for (let i = 0; i < this.length; i++) yield i; });
+  hidden(L, 'values', function* () { for (let i = 0; i < this.length; i++) yield this[i]; });
+  hidden(L, 'entries', function* () { for (let i = 0; i < this.length; i++) yield [i, this[i]]; });
+  hidden(g['\0builtin3'], 'entries', function* () { for (const v of this) yield [v, v]; });
 })();
 "#,
     ),
@@ -676,7 +681,7 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
         r#"(function () {
   const g = __host.globals();
   if (g['\0builtin4'] === undefined) g['\0builtin4'] = {};
-  g['\0builtin4'].toString = function () { return 'function ' + this.name + '() { [native code] }'; };
+  __host.defineProperty(g['\0builtin4'], 'toString', { value: function () { return 'function ' + this.name + '() { [native code] }'; }, writable: true, enumerable: false, configurable: true });
 })();
 "#,
     ),

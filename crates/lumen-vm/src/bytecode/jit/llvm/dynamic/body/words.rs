@@ -208,7 +208,7 @@ impl Lower<'_, '_, '_> {
     pub(super) fn discard_words(&mut self, first: u32, end: u32) -> Result<(), String> {
         if first >= end { return Ok(()); }
         if !self.uniform_rules || end - first > GROUP { return self.clear_words(first, end); }
-        if end - first == 1 && !self.cold() { return self.release_word(first); }
+        if end - first == 1 && !self.frugal() { return self.release_word(first); }
         let counted = self.any_counted(first..end);
         let (drop, done) = (self.b.create_block(), self.b.create_block());
         self.b.brif(counted, drop, &[], done, &[]);
@@ -226,7 +226,7 @@ impl Lower<'_, '_, '_> {
             let (drop, done) = (self.b.create_block(), self.b.create_block());
             self.b.brif(plain, done, &[], drop, &[]);
             self.b.switch_to_block(drop);
-            if self.cold() { self.cleanup(dst, None)?; } else { self.let_go(dst, None)?; }
+            if self.frugal() { self.cleanup(dst, None)?; } else { self.let_go(dst, None)?; }
             self.b.jump(done, &[]);
             self.b.switch_to_block(done);
         }
@@ -302,7 +302,7 @@ impl Lower<'_, '_, '_> {
         self.b.brif(uncounted, quick, &[], counted, &[]);
         self.b.switch_to_block(quick);
         copy_word(&mut self.b, at, 0, self.base, offset);
-        if !self.cold() {
+        if !self.frugal() {
             // The source can be a field of the very object that the destination lets go of.
             let done = self.b.create_block();
             self.b.jump(done, &[]);

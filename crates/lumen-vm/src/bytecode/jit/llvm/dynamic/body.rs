@@ -57,6 +57,7 @@ const EXIT_USES: u32 = 64;
 /// alone: such code runs about once, as the body of a module does, and its inline cases would
 /// only make the object larger and its compilation slower.
 const LARGE: usize = 1500;
+const SMALL: usize = 200;
 /// The words of a frame that are made NIL without a loop, and how many of them at once.
 const WHOLE_FRAME: u32 = 48;
 const AT_ONCE: u32 = 15;
@@ -2537,6 +2538,9 @@ impl Lower<'_, '_, '_> {
     fn in_loop(&self) -> bool { self.loops.iter().any(|&(from, to)| (from..=to).contains(&self.pc)) }
     /// Whether the current instruction lowers to its service alone, see [`LARGE`].
     fn cold(&self) -> bool { (self.large || self.initializer) && !self.in_loop() }
+    /// Whether to count references by a call: the way to do it in place is worth its size only in small functions
+    /// and in loops.
+    fn frugal(&self) -> bool { self.large || self.cold() || self.f.code.len() > SMALL && !self.in_loop() }
 
     fn access(&mut self, service: Service, a: u32, b: u32, c: u32, imm: u32) -> Result<(), String> {
         if self.direct(service, a, b, c, imm)? { Ok(()) } else { self.call(service, a, b, c, imm) }
