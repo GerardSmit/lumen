@@ -1129,7 +1129,7 @@ impl Chunk {
         for hop in 0..depth {
             // SAFETY: `word` is the anchor (held by the caller's env chain) or a parent of a
             // scope just borrowed, which owns it; no JS runs during this walk.
-            let scope = unsafe { &*word }.try_borrow().ok()?;
+            let scope = unsafe { (*word).try_borrow_unguarded() }.ok()?;
             let want = if hop == 0 { ic.gen } else { chain.gens[hop - 1] };
             if scope.vars.generation() != want {
                 return None;
@@ -1139,18 +1139,22 @@ impl Chunk {
         if word != Rc::as_ptr(&i.global_env) {
             return None;
         }
-        if i.global_env.try_borrow().ok()?.vars.generation() != ic.act_gen {
+        // SAFETY: only reads a number.
+        if unsafe { i.global_env.try_borrow_unguarded() }.ok()?.vars.generation() != ic.act_gen {
             return None;
         }
-        let g = i.global.borrow();
+        Self::global_hit(i, ic)
+    }
+
+    /// The data property of the global object that a global cache names, while the object is as it was then.
+    #[inline(always)]
+    fn global_hit(i: &Interp, ic: NameIc) -> Option<Value> {
+        // SAFETY: only copies a data value.
+        let g = unsafe { i.global.try_borrow_unguarded() }.ok()?;
         if !matches!(g.exotic, crate::value::Exotic::None) || g.props.shape() != (ic.binding >> 32) as u32 {
             return None;
         }
-        let p = g.props.entry_at(ic.binding as u32 as usize)?;
-        if p.accessor() {
-            return None;
-        }
-        Some(p.value())
+        g.props.data_at(ic.binding as u32 as usize)
     }
 
     #[inline]
@@ -1161,7 +1165,8 @@ impl Chunk {
             return self.name_static_hit(i, env, c, ic);
         }
         if ic.env == raw {
-            let b = env.borrow();
+            // SAFETY: only copies a value.
+            let b = unsafe { env.try_borrow_unguarded() }.ok()?;
             if b.vars.generation() != ic.gen {
                 return None;
             }
@@ -1178,20 +1183,11 @@ impl Chunk {
         if ic.env == raw | 1 {
             // Global-object mode (see NameIc): scope still empty of this name (generation),
             // global layout unchanged (shape) → the cached slot is still the resolution.
-            if env.borrow().vars.generation() != ic.gen {
+            // SAFETY: only reads a number.
+            if unsafe { env.try_borrow_unguarded() }.ok()?.vars.generation() != ic.gen {
                 return None;
             }
-            let g = i.global.borrow();
-            if !matches!(g.exotic, crate::value::Exotic::None)
-                || g.props.shape() != (ic.binding >> 32) as u32
-            {
-                return None;
-            }
-            let p = g.props.entry_at(ic.binding as u32 as usize)?;
-            if p.accessor() {
-                return None;
-            }
-            return Some(p.value());
+            return Self::global_hit(i, ic);
         }
         if ic.env & 2 != 0 {
             // Depth-1 mode (see NameIc): `env` is this chunk's fresh activation. Its expected

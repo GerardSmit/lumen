@@ -259,9 +259,11 @@ pub(crate) fn strict_equals(a: &Value, b: &Value) -> bool {
     }
 }
 
-/// The tag of the last kind of value that holds no handle. Above it the even tags are those of the
-/// handles with a [`count`] and the odd ones those of the others.
+/// The tag of the last kind of value that holds no handle.
 const LAST_PLAIN: u8 = 4;
+/// The tag of the first kind of handle with a [`count`], a text. The one of an object is behind it, and
+/// those of the other handles are before it.
+const FIRST_COUNTED: u8 = 10;
 
 /// The tag of `v`, by which a test of a group of kinds is one comparison instead of a jump by kind.
 #[inline(always)]
@@ -571,8 +573,8 @@ impl Lang for JsLang {
     #[inline(always)]
     fn loose(v: &Value) -> bool {
         let t = tag(v);
-        t <= LAST_PLAIN || t & 1 == 0 && {
-            // SAFETY: an even tag above the plain ones is a counted handle's.
+        t <= LAST_PLAIN || t >= FIRST_COUNTED && {
+            // SAFETY: these are the tags of counted handles.
             let n = unsafe { count(v) }.get();
             // Any count but the last two and the sticky one is, whatever the handle is to.
             n.wrapping_sub(3) < lumen_vm::heap::STRONG_STICKY - 3
@@ -591,7 +593,7 @@ impl Lang for JsLang {
     fn share(v: &Value) -> bool {
         let t = tag(v);
         if t > LAST_PLAIN {
-            if t & 1 != 0 {
+            if t < FIRST_COUNTED {
                 return false;
             }
             // SAFETY: as in `loose`.
@@ -721,11 +723,8 @@ impl Lang for JsLang {
         if t < 3 {
             return Some(true);
         }
-        if t & 1 != 0 {
+        if t < FIRST_COUNTED {
             return if let (Value::Bool(x), Value::Bool(y)) = (a, b) { Some(x == y) } else { None };
-        }
-        if t == LAST_PLAIN {
-            return None;
         }
         // SAFETY: as in `loose`.
         let same = unsafe { std::ptr::eq(count(a), count(b)) };
@@ -1898,6 +1897,21 @@ impl Lang for JsLang {
                     let (lang, p) = (std::ptr::from_mut(self), std::ptr::from_ref(p));
                     leaf(lang.cast(), p.cast(), pc as u32, regs.cast()) == 0
                 }
+                ExtJit::Own { leaf, .. } => {
+                    let (lang, p) = (std::ptr::from_mut(self), std::ptr::from_ref(p));
+                    leaf(lang.cast(), p.cast(), pc as u32, regs.cast()) == 0
+                }
+                ExtJit::Move { dst, src, deny, .. } => {
+                    let from = &*regs.add(src as usize);
+                    if deny >> tag(from) & 1 != 0 {
+                        return false;
+                    }
+                    if dst != src {
+                        let v = from.clone();
+                        put_reg(regs.add(dst as usize), v);
+                    }
+                    true
+                }
                 _ => false,
             },
             _ => {
@@ -2473,4 +2487,41 @@ pub(super) fn cell_offset() -> i32 {
 fn cell_kind() -> (i32, u8) {
     let (_, at, kind) = cell_layout();
     (at, kind)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn texts_and_objects_are_copied_by_their_count() {
+        let object = || Value::Obj(crate::value::Object::new_cell(Value::Num(1.0)));
+        for v in [object(), Value::str("some text")] {
+            assert!(tag(&v) >= FIRST_COUNTED);
+            // The last handle takes more to give back.
+            assert!(!JsLang::loose(&v));
+            // SAFETY: a text or an object.
+            let owners = || unsafe { count(&v) }.get();
+            let before = owners();
+            assert!(JsLang::share(&v) && JsLang::share(&v) && owners() == before + 2);
+            assert!(JsLang::loose(&v));
+            JsLang::give_back(&v);
+            JsLang::give_back(&v);
+            assert_eq!(owners(), before);
+        }
+        let (x, y) = (object(), object());
+        assert_eq!((JsLang::same_quick(&x, &x), JsLang::same_quick(&x, &y)), (Some(true), Some(false)));
+    }
+
+    #[test]
+    fn other_values_are_left_to_the_general_way() {
+        for v in [Value::Undefined, Value::Null, Value::Bool(true), Value::Num(2.0)] {
+            assert!(tag(&v) <= LAST_PLAIN && JsLang::loose(&v) && JsLang::share(&v));
+        }
+        let (x, y) = (Value::str("same"), Value::str("same"));
+        assert_eq!(JsLang::same_quick(&x, &y), None);
+        assert_eq!(JsLang::same_quick(&Value::Num(f64::NAN), &Value::Num(f64::NAN)), None);
+        assert_eq!(JsLang::same_quick(&Value::Bool(true), &Value::Bool(false)), Some(false));
+        assert_eq!(JsLang::same_quick(&Value::Null, &Value::Undefined), Some(false));
+    }
 }

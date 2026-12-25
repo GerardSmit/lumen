@@ -2649,6 +2649,10 @@ pub(crate) fn win_quick(o: &Gc, n: f64) -> Option<(f64, u8)> {
                 K::I32 => f64::from(p.cast::<i32>().add(i).read_unaligned()),
                 K::F64 => p.cast::<f64>().add(i).read_unaligned(),
                 K::U16 => f64::from(p.cast::<u16>().add(i).read_unaligned()),
+                K::F32 => f64::from(p.cast::<f32>().add(i).read_unaligned()),
+                K::I8 => f64::from(*p.cast::<i8>().add(i)),
+                K::I16 => f64::from(p.cast::<i16>().add(i).read_unaligned()),
+                K::U32 => f64::from(p.cast::<u32>().add(i).read_unaligned()),
                 _ => return None,
             }
         };
@@ -2698,6 +2702,20 @@ pub(crate) fn win_at(o: &Gc, n: f64, code: u32) -> Option<*mut u8> {
 #[inline]
 pub(crate) fn win_len(o: &Gc) -> Option<usize> {
     win_span(o).map(|s| s.1)
+}
+
+/// Whether the view `b` has a record and reading its `length` gives the count in there, by what the record
+/// keeps for compiled code to tell.
+#[cfg(feature = "jit")]
+#[inline]
+pub(crate) fn win_length_proved(b: &crate::value::Object) -> bool {
+    let Callable::View(w) = &b.call else { return false };
+    // SAFETY: the interpreter of the view keeps its proofs, and they keep their flags.
+    unsafe { w.proof.as_ref() }.is_some_and(|proof| {
+        b.props.shape() == crate::value::VIEW_SHAPE
+            && b.proto.as_ref().is_some_and(|p| Gc::as_ptr(p) as usize == proof.proto)
+            && proof.same.iter().all(|&flag| unsafe { (*flag).load(std::sync::atomic::Ordering::Relaxed) } == 1)
+    })
 }
 
 /// [`win_len`] with the byte offset before it, and the bytes of an element.
