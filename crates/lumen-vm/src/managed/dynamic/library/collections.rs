@@ -186,7 +186,7 @@ fn binary_search(ctx: &Context, args: &[Value]) -> Res<Value> {
 fn keyed_like(ctx: &Context, like: &Value, items: Vec<Value>) -> Res<Value> {
     let set = ctx.new_list(abi::SET, Vec::new())?;
     let keys = like.read_table(|t| t.keys.clone()).unwrap_or(Value::NIL);
-    drop(set.with_table(|t| core::mem::replace(&mut t.keys, keys)));
+    if !keys.is_nil() { drop(set.with_table(|t| core::mem::replace(&mut t.keys, keys))); }
     for v in items {
         if !ctx.contains(&set, &v)? { ctx.raw_set(&set, v, Value::bool(true))?; }
     }

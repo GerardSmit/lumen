@@ -294,6 +294,9 @@ pub const FRAME_VIEWS: u32 = u32::from_le_bytes(*b"VIEW");
 /// register then holds the source with an aux of the runtime's own, which only [`Service::Next`],
 /// [`Service::NextPair`] and [`Service::CloseIterator`] understand.
 pub const FRAME_ENTRIES: u32 = u32::from_le_bytes(*b"ENTR");
+/// The aux of an iterator register whose cursor gives the positions of a list, from the one in the first
+/// scratch word on, each with its element.
+pub const FRAME_POSITIONS: u32 = u32::from_le_bytes(*b"STP\x04");
 /// Scratch words of a private iterator, and behind them the two a [`Service::NextPair`] uses.
 pub const ITERATOR_WORDS: u32 = 3;
 pub const PAIR_WORDS: u32 = 2;
@@ -314,6 +317,12 @@ pub const SCRATCH: u32 = 7;
 /// Its length word may also carry a checked closure identity. Other
 /// objects have an empty Direct.
 pub const VIEW_OFFSET: u32 = 8;
+/// From the address in a [`REF`] to the u64 shape of a table that has all its fields in the slot of the object,
+/// at [`RECORD_FIELDS`]. It is [`Direct::shape`] then, and zero for every other object. A shape there says
+/// what the view does for a read and nothing about stores.
+pub const RECORD_SHAPE: u32 = 16;
+/// From the address in a [`REF`] to the room for the fields of a table, as words.
+pub const RECORD_FIELDS: u32 = 80;
 
 /// Only a closure with this image index and this exact number of
 /// capture words can publish the value. No aligned address can match.
@@ -2807,6 +2816,8 @@ pub const FUNCTION_GLOBAL: u32 = 1 << 30;
 /// * `const Word *lumen_v1_lookup_name(const Context *, const Word *on, const Word *key)`
 ///   applies the same lifetime contract to a plain named read. A proven
 ///   absence yields a NIL word. Null requires ordinary lookup.
+/// * `u32 lumen_v1_entry_method(Context *, Word *callee, u32 c)`: run a method of a map or set called
+///   with its receiver, or return 0 when the general call has to
 /// * `u32 lumen_v1_module_status(Context *, char *out, u32 capacity)`: format the
 ///   pending exception for a host as `ClassName: message`. It returns the
 ///   bytes written (zero-terminated), or the length needed when `out` is null
@@ -2820,7 +2831,7 @@ pub const FUNCTION_GLOBAL: u32 = 1 << 30;
 /// * `u32 lumen_v1_run_jobs(Context *, u32 limit, u32 *ran)`
 pub const ENTRY_POINTS: &[&str] = &[
     "lumen_v1_module_open", "lumen_v1_module_code", "lumen_v1_module_run", "lumen_v1_module_call",
-    "lumen_v1_lookup_identity", "lumen_v1_lookup_name", "lumen_v1_module_status", "lumen_v1_set_output", "lumen_v1_set_clock", "lumen_v1_set_stack", "lumen_v1_run_jobs",
+    "lumen_v1_lookup_identity", "lumen_v1_lookup_name", "lumen_v1_entry_method", "lumen_v1_module_status", "lumen_v1_set_output", "lumen_v1_set_clock", "lumen_v1_set_stack", "lumen_v1_run_jobs",
 ];
 
 #[cfg(test)]

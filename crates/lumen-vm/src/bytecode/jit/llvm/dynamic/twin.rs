@@ -2002,8 +2002,9 @@ pub(super) fn define(build: &mut Build<'_>) -> Result<(Sites, Vec<Plan>), String
     build.packed = packed;
     let typed: Vec<_> = (0..units).map(|u| {
         let usual = a.facts[u].0 & (abi::GENERATOR_BODY | abi::ASYNC_BODY) == 0;
-        let policy = Policy { rules: m.function_rules(&m.functions[u]), guess: guess?, suspends: m.suspends, packed };
-        usual.then(|| Typed::of(&m.functions[u], &flows[u], &a.acts[u], policy, &cleans[u]))?
+        let policy = Policy { rules: m.function_rules(&m.functions[u]), guess: guess?, suspends: m.suspends, packed, expects: false };
+        usual.then(|| Typed::of(&m.functions[u], &flows[u], &a.acts[u], policy, &cleans[u], &|name| matches!(name, Const::Text(key) if m.library.properties.iter()
+            .any(|(_, spelling, id)| *id == Intrinsic::Length && spelling.as_bytes() == key.as_slice()))))?
     }).collect();
     let iterators: Vec<_> = (0..units as u32).map(|u| a.iterators(u)).collect();
     let mut bodies = Vec::new();
@@ -2523,11 +2524,12 @@ fn named_word(
 ) -> Result<Value, String> {
     let (probe, ready) = (l.b.create_block(), l.b.create_block());
     let result = l.b.append_block_param(ready, Type::I64);
-    let view = borrowed::view(l.b, on, l.bail);
     let at = if let Some(site) = site {
-        let slot = borrowed::field_cache(l.b, ctx, view, site, probe);
-        borrowed::slot(l.b, view, slot, false, probe)
+        let object = borrowed::object(l.b, on, l.bail);
+        let fields = borrowed::fields(l.b, object, l.bail);
+        borrowed::cached_field(l.b, ctx, fields, site, probe)
     } else {
+        let view = borrowed::view(l.b, on, l.bail);
         // The same callback can see numeric keys in a dense word list.
         // Match the index policy, current tag, bounds and presence first.
         if l.rules.index() == crate::aot_abi::ZERO_BASED && l.rules.has(Rules::DOUBLE_NUMBERS) {
@@ -2913,9 +2915,9 @@ fn lower(
                         Some((id, word)) if id == site && site != 0 => word,
                         _ => {
                             let record = l.get(*on, Type::I64);
-                            let view = borrowed::view(l.b, record, l.bail);
-                            let index = borrowed::field_cache(l.b, ctx, view, site, l.bail);
-                            let word = borrowed::slot(l.b, view, index, false, l.bail);
+                            let object = borrowed::object(l.b, record, l.bail);
+                            let fields = borrowed::fields(l.b, object, l.bail);
+                            let word = borrowed::cached_field(l.b, ctx, fields, site, l.bail);
                             previous = Some((site, word));
                             word
                         }

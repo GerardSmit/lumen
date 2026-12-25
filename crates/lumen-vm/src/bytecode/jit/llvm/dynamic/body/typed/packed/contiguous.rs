@@ -699,7 +699,7 @@ mod tests {
             states: BTreeMap::from([(node, BTreeMap::from([(0, Kind::Num)]))]),
             live: BTreeMap::from([(0, BTreeSet::from([0, 1, 2, 3])), (7, BTreeSet::from([0]))]),
             falls_back: BTreeSet::new(), special: BTreeMap::new(), held: BTreeMap::new(),
-            policy: Policy { rules: abi::Rules::default(), guess: Kind::Num, suspends: false, packed: true },
+            policy: Policy { rules: abi::Rules::default(), guess: Kind::Num, suspends: false, packed: true, expects: false },
             clean: Default::default(),
         }
     }

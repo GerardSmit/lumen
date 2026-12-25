@@ -668,7 +668,7 @@ impl Context {
 
     /// `on[key]` with the language's rules for absent keys.
     /// Whether nothing can intercept indexing with `hook` on this list or keyed array.
-    fn t_unhooked(&self, t: &Table, hook: Hook) -> bool {
+    pub(super) fn t_unhooked(&self, t: &Table, hook: Hook) -> bool {
         let absent = self.state().module.hooks.get(hook as usize).is_none_or(|h| *h == abi::NONE);
         absent || !self.rules().has(Rules::PROTOTYPE_FIELD) && t.proto.is_nil() && t.linear.is_empty()
     }
@@ -1119,7 +1119,7 @@ impl Context {
     fn t_grow(&self, on: &Value, key: &Value, hash: u64, value: Value) -> Res<Result<(), Value>> {
         let Some(kind) = on.read_table(|t| (t.fixed.is_none() && t.map.is_empty()).then_some(t.kind)) else { return Ok(Err(value)) };
         let spare = match kind.and_then(|k| self.t_root(k)) {
-            Some(root) => match Fixed::grown(root, FIRST_ROOM) {
+            Some(root) => match on.first_fields(root) {
                 Some(f) => Some(f),
                 None => return Ok(Err(value)),
             },
@@ -1197,7 +1197,9 @@ impl Context {
         &self, kind: u32, count: usize, r: &Regs, base: u32,
     ) -> Res<Option<Value>> {
         let Some(shape) = self.t_literal_shape(kind, count, r, base) else { return Ok(None) };
-        let mut table = self.fielded_table(kind, &shape, count)?;
+        // An object without fields yet mostly gets some.
+        let room = if count == 0 && kind == abi::OBJECT { FIRST_ROOM } else { count };
+        let mut table = self.fielded_table(kind, &shape, room)?;
         table.fill((0..count).map(|i| r.get(base + 2 * i as u32 + 1)));
         self.new_fielded(table).map(Some)
     }
@@ -1279,6 +1281,17 @@ impl Context {
         for name in names {
             let hash = self.hash(name).ok()?;
             shape = shape.with(name, hash)?;
+        }
+        Some(shape)
+    }
+
+    /// The shape an object gets by storing fields under `names`, each a name of the program, in this
+    /// order. None when one is anything else, a position, or there twice.
+    pub(in crate::managed::dynamic) fn t_shape_named(&self, names: &[Value]) -> Option<Rc<Shape>> {
+        let mut shape = self.t_root(abi::OBJECT)?.clone();
+        for name in names {
+            let (_, hint) = self.name_hint(name).filter(|_| super::keys::ordinary_name(name))?;
+            shape = self.t_next_shape(&shape, name, hint)?;
         }
         Some(shape)
     }
@@ -1703,7 +1716,7 @@ impl Context {
             && self.t_guard(on, abi::OBJECT) & (GUARD_WRITE | GUARD_MEMBERS) == 0;
         // The first field of a table that grows its fields from a root shape takes one more slot of it.
         let root = on.read_table(|t| (t.fixed.is_none() && t.map.is_empty()).then(|| self.t_root(t.kind)).flatten()).flatten();
-        let mut spare = root.filter(|_| adds).and_then(|root| Fixed::grown(root, FIRST_ROOM));
+        let mut spare = root.filter(|_| adds).and_then(|root| on.first_fields(root));
         let mut value = Some(value);
         let mut site = None;
         let done = on.with_table(|t| {
@@ -1761,6 +1774,8 @@ impl Context {
         if steps.is_empty() || adds.is_empty() { return Err(value); }
         let (steps, adds) = (&steps[..], &adds[..]);
         let root = self.t_root(abi::OBJECT);
+        // The table may start growing its fields with this one.
+        let mut first = root.filter(|root| steps.iter().any(|s| s.0 == Rc::as_ptr(root) as usize as u64)).and_then(|root| on.first_fields(root));
         let mut value = Some(value);
         let mut enlarged = None;
         let slot = on.add_to_table(|t| {
@@ -1775,7 +1790,7 @@ impl Context {
             let known = adds.iter().position(|(proto, closed, at)| {
                 !closed && *at == changes && !proto.is_nil() && proto.tag() == t.proto.tag() && proto.handle() == t.proto.handle()
             })?;
-            if t.fixed.is_none() { t.fixed = Some(Fixed::grown(root?, FIRST_ROOM)?); }
+            if t.fixed.is_none() { t.fixed = Some(first.take()?); }
             let f = t.fixed.as_mut()?;
             let room = f.slots.capacity();
             match f.append(&steps[step].1, value.take()?) {
@@ -2845,9 +2860,6 @@ fn site_key(t: &Table, on: &Value) -> Option<(u64, Option<Handle>)> {
 }
 
 /// Mark `t` so that its changes count in [`table::changes`]. Marking is no change.
-/// The slots a table that starts growing its fields gets room for, so the next few need no new room.
-const FIRST_ROOM: usize = 4;
-
 pub(super) fn watch_table(t: &Value) {
     if t.read_table(|t| t.flags & table::WATCHED == 0) == Some(true) {
         t.adjust_table(|t| t.flags |= table::WATCHED);

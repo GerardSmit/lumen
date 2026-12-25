@@ -42,6 +42,16 @@ pub(super) fn liveness(f: &Function, pads: &[Vec<usize>], words: usize) -> Vec<u
     }
 }
 
+/// The instructions control can get to other than from the one before: targets of jumps and handlers.
+pub(crate) fn entered(f: &Function) -> BTreeSet<usize> {
+    let mut all: BTreeSet<usize> = f.frame_handler.iter().map(|h| h.at).collect();
+    for i in &f.code {
+        all.extend(i.op.target());
+        if let Op::Enter { handler, .. } = i.op { all.insert(handler); }
+    }
+    all
+}
+
 /// The handlers that guard each operation.
 pub(crate) fn pads(f: &Function, flow: &Flow) -> Vec<Vec<usize>> {
     let mut pads: Vec<Vec<usize>> = vec![Vec::new(); f.code.len()];

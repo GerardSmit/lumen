@@ -835,7 +835,8 @@ impl Context {
         }
         let old = on.with_table(|t| {
             let old = core::mem::replace(&mut t.proto, proto);
-            (old, core::mem::take(&mut t.linear))
+            let linear = if t.linear.is_empty() { Vec::new() } else { core::mem::take(&mut t.linear) };
+            (old, linear)
         });
         drop(old);
         self.t_changed();

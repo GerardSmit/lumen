@@ -15,7 +15,7 @@ const IMAGE: u32 = (1 << 24) + 0xff_ffff;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
-pub(super) enum Host { Open, Code, Run, Call, ContinueAt, LookupIdentity, LookupName }
+pub(super) enum Host { Open, Code, Run, Call, ContinueAt, LookupIdentity, LookupName, EntryMethod }
 
 /// Prints how long the steps of a compilation take when `LUMEN_OPT_STATS` is set.
 struct Phases(Option<std::time::Instant>);
@@ -40,6 +40,7 @@ impl Host {
             Self::Run => ("lumen_v1_module_run", vec![I64, I32], &[(0, 1)]),
             Self::Call => ("lumen_v1_module_call", vec![I64, I32, I64, I32, I64], &[(0, 1), (2, 1), (4, 1)]),
             Self::ContinueAt => ("lumen_v1_continue_at", vec![I64, I32], &[(0, 1)]),
+            Self::EntryMethod => ("lumen_v1_entry_method", vec![I64, I64, I32], &[(0, 1), (1, 8)]),
             Self::LookupIdentity | Self::LookupName => {
                 let name = if matches!(self, Self::LookupName) { "lumen_v1_lookup_name" } else { "lumen_v1_lookup_identity" };
                 (name, vec![I64, I64, I64], &[(0, 1), (1, 8), (2, 8)])
@@ -280,10 +281,12 @@ impl Compiler {
         program.fit();
         phases.end("prepare");
         if std::env::var_os("LUMEN_VM_JIT_LOG").is_some() { eprintln!("[llvm] program\n{program}"); }
+        let mut types = ir::infer::module(&program);
+        ir::expect::module(&program, &mut types);
         let mut build = Build {
             ir: &program, uses: super::native::Uses::of(&program),
             module: &mut self.module, pool: image::Pool::default(), declared: BTreeSet::new(),
-            callees: Vec::new(), callee_sites: BTreeMap::new(), sets: program.rule_sets(), types: ir::infer::module(&program), settled: ir::settled::module(&program),
+            callees: Vec::new(), callee_sites: BTreeMap::new(), sets: program.rule_sets(), types, settled: ir::settled::module(&program),
             fields: Sites::default(), repeated: repeated_fields(&program), calls: Sites::default(), packed: false,
             one_result: one_result(&program), compact: self.opt != Optimization::None,
             setters: program.functions.iter().flat_map(|f| &f.code).any(|i| matches!(i.op, ir::Op::Accessor { setter: true, .. })),

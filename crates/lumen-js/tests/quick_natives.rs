@@ -243,6 +243,22 @@ fn wrapped_values_give_what_they_hold() {
     );
 }
 
+/// Lists searched for objects: each place of one, none there, holes, and elements that change between two searches.
+#[test]
+fn objects_are_found_in_lists() {
+    check(
+        "const out = [];
+         const all = Array.from({ length: 41 }, (_, k) => ({ k }));
+         (function () { let r = 0; for (let i = 0; i < 1500; i++) { const k = i % 41; if (all.indexOf(all[k]) !== k || !all.includes(all[k])) r++; } out.push(r); })();
+         (function () { let r = 0; for (let i = 0; i < 1500; i++) { r += all.indexOf({ k: 3 }) + all.includes({}) + all.indexOf(undefined) + all.includes(null); } out.push(r); })();
+         (function () { const l = all.slice(), o = {}; let r = ''; for (let i = 0; i < 1500; i++) { l[33] = o; const a = l.indexOf(o); delete l[20]; const b = l.indexOf(o), c = l.includes(undefined), d = l.indexOf(undefined); l[20] = o; r = [a, b, c, d, l.indexOf(o)].join(); } out.push(r); })();
+         (function () { const l = [1, , 3]; let r; for (let i = 0; i < 1500; i++) r = [l.concat([4]).length, 1 in l.concat([4]), l.includes(undefined), l.join('-')].join(); out.push(r); })();
+         (function () { const o = {}, l = [, , o]; let r = 0; Array.prototype[1] = o; for (let i = 0; i < 1500; i++) r += l.indexOf(o); delete Array.prototype[1]; out.push(r); })();
+         out.join('  ')",
+        "0  -3000  20,33,true,-1,20  4,false,true,1--3  1500",
+    );
+}
+
 /// Lists put together from others, and lists that get elements in the place of others.
 #[test]
 fn natives_on_runs_of_elements() {

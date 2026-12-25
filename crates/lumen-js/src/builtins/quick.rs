@@ -735,8 +735,7 @@ fn joined_proof(i: &Interp) -> Option<()> {
 #[inline]
 fn elements(b: &Object) -> Option<&[PackedValue]> {
     let Value::Num(len) = b.props.length_property()?.value() else { return None };
-    let all = b.props.packed_elements()?;
-    (all.len() as f64 == len && !all.iter().any(PackedValue::is_hole)).then_some(all)
+    b.props.elements_without_holes().filter(|all| all.len() as f64 == len)
 }
 
 /// The position the argument `v` names in `len` elements, `none` when it is not given.
@@ -806,6 +805,14 @@ fn join_to(i: &mut Interp, out: &mut String, all: &[PackedValue], between: &str,
     Some(())
 }
 
+/// The first of `all` that `is` holds for, found without a branch for each of them.
+#[inline(always)]
+fn first_that(all: &[PackedValue], is: impl Fn(&PackedValue) -> bool) -> Option<usize> {
+    const MANY: usize = 16;
+    let before = all.chunks_exact(MANY).take_while(|some| !some.iter().fold(false, |found, e| found | is(e))).count() * MANY;
+    all[before..].iter().position(is).map(|k| before + k)
+}
+
 /// The first element that is `v`, by `same` where the words of equal values differ.
 fn search(i: &Interp, this: &Value, v: &Value, same: impl Fn(&Value, &Value) -> bool) -> Option<Option<usize>> {
     let b = usual_array(i, this)?;
@@ -819,11 +826,11 @@ fn search(i: &Interp, this: &Value, v: &Value, same: impl Fn(&Value, &Value) -> 
         Value::Str(s) => all.iter().position(|e| e.bits() == want || e.is_hole() || matches!(&*value(e), Value::Str(e) if e == s)),
         Value::BigInt(_) => all.iter().position(|e| e.is_hole() || same(&value(e), v)),
         _ => {
-            const MANY: usize = 8;
-            let ends = |e: &PackedValue| e.bits() == want || e.is_hole();
-            // Without a branch for each of them.
-            let before = all.chunks_exact(MANY).take_while(|some| !some.iter().fold(false, |found, e| found | ends(e))).count() * MANY;
-            all[before..].iter().position(ends).map(|k| before + k)
+            if b.props.elements_without_holes().is_some() {
+                first_that(all, |e| e.bits() == want)
+            } else {
+                first_that(all, |e| e.bits() == want || e.is_hole())
+            }
         }
     };
     // What a hole reads as is for the ordinary call to find out.

@@ -25,6 +25,16 @@ fn counted(first: u32, args: &Args) -> (u32, u32) {
     if args.open { (0, first + count) } else { (count + 1, 0) }
 }
 
+/// Where a typed body wants a result: `dst` as a number of `kind` for the parameter of `join`, or the integer
+/// it is when it `counts`.
+#[derive(Clone, Copy)]
+struct Wanted {
+    dst: u32,
+    kind: twin::Kind,
+    join: Block,
+    counts: bool,
+}
+
 mod added;
 mod bitwise;
 pub(super) mod borrowed;
@@ -84,6 +94,8 @@ struct Lower<'a, 'f, 'p> {
     ranges: BTreeMap<u32, u32>,
     /// The steps whose value is only taken apart.
     splits: BTreeSet<usize>,
+    /// Where the inline steps of the private iterators go on.
+    fused: BTreeMap<Node, steps::Fused>,
     /// The parts of the pair that an `Unpack` can find instead of its operand.
     pairs: BTreeMap<usize, u32>,
     /// The captures of the running function, and the words in the cells of those it reads often: zero where
@@ -109,6 +121,8 @@ struct Lower<'a, 'f, 'p> {
     ended: Option<Block>,
     /// Present while the typed body is lowered.
     overlay: Option<typed::Overlay>,
+    /// The register, kind and block a typed body wants the result of the instruction in, see `deliver`.
+    wanted: Option<Wanted>,
     flow: Flow,
     /// The state of the current instruction, and the one after it.
     state: usize,
@@ -220,6 +234,8 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
         if !op.ends() && (apart || Some(flow.node(out, pc + 1)) != following) { leaders.insert(flow.node(out, pc + 1)); }
         if let Op::Enter { handler, .. } = op { leaders.insert(flow.node(state, *handler)); }
     }
+    let fused = steps::fused(p, &flow, &ends, &ranges);
+    leaders.extend(fused.values().flat_map(steps::Fused::nodes));
     let frame = flow.none();
     leaders.extend(p.frame_handler.map(|h| (frame, h.at)));
     // Where the typed body can fall back to this one.
@@ -234,10 +250,10 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
         limbs: p.code.iter().any(|i| matches!(i.op, Op::Const { value: Const::Big { .. }, .. }
             | Op::Binary { rhs: Operand::Const(Const::Big { .. }), .. })),
         uniform_rules, streams, scans, numeric,
-        build, sites, f: p, pc: 0, b, refs: Refs::new(), unit, ctx, base, rules, scratch: registers as u32, record_base, iterators, ranges, splits, pairs, loops,
+        build, sites, f: p, pc: 0, b, refs: Refs::new(), unit, ctx, base, rules, scratch: registers as u32, record_base, iterators, ranges, splits, fused, pairs, loops,
         environment: None, cells: BTreeMap::new(),
         typed: typed.iter().flat_map(|t| t.entries()).collect(), returns: vec![], known: BTreeMap::new(), spellings: BTreeMap::new(),
-        blocks, pads: BTreeMap::new(), raised: BTreeMap::new(), exits: vec![], ended: None, overlay: None, flow, state: 0, out: 0, resumes: vec![],
+        blocks, pads: BTreeMap::new(), raised: BTreeMap::new(), exits: vec![], ended: None, overlay: None, wanted: None, flow, state: 0, out: 0, resumes: vec![],
         ends, returned: None, clean, preheaders: BTreeMap::new(), large: p.code.len() > LARGE, literals: vec![], frameless: false,
     };
     let entered = l.find_captures(entry);
@@ -343,9 +359,9 @@ pub(super) fn quick(build: &mut Build<'_>, sites: &Sites, unit: u32) -> Result<O
         initializer: false, owners: owners::Owners::of(build.ir, p, &build.types[unit as usize], &ends, std::iter::empty()), limbs: false,
         uniform_rules: true, streams: BTreeMap::new(), scans: BTreeMap::new(), numeric: BTreeMap::new(),
         build, sites, f: p, pc: first.1, b, refs: Refs::new(), unit, ctx, base, rules, scratch: p.regs as u32, record_base: None,
-        iterators: BTreeMap::new(), ranges: BTreeMap::new(), splits: BTreeSet::new(), pairs: BTreeMap::new(), loops: vec![], environment: None, cells: BTreeMap::new(), typed: BTreeSet::new(), returns: vec![], known: BTreeMap::new(),
+        iterators: BTreeMap::new(), ranges: BTreeMap::new(), splits: BTreeSet::new(), fused: BTreeMap::new(), pairs: BTreeMap::new(), loops: vec![], environment: None, cells: BTreeMap::new(), typed: BTreeSet::new(), returns: vec![], known: BTreeMap::new(),
         spellings: BTreeMap::new(), blocks: BTreeMap::new(), pads: BTreeMap::new(), raised: BTreeMap::new(), exits: vec![], ended: None,
-        overlay: None, flow, state: first.0, out: first.0, resumes: vec![], ends, returned: None, clean: Default::default(),
+        overlay: None, wanted: None, flow, state: first.0, out: first.0, resumes: vec![], ends, returned: None, clean: Default::default(),
         preheaders: BTreeMap::new(), large: false, literals: vec![], frameless: true,
     };
     let (slow, done) = (l.b.create_block(), l.b.create_block());
@@ -1895,6 +1911,11 @@ impl Lower<'_, '_, '_> {
     /// The same lasting shape has the same slot bounds. Reload its current
     /// storage, since replacing a field need not change the shape.
     pub(super) fn cached_slot(&mut self, on: u32, site: u32, writes: bool, slow: Block) -> Value {
+        if !writes {
+            let object = self.object(on, slow);
+            let fields = borrowed::fields(&mut self.b, object, slow);
+            return borrowed::cached_field(&mut self.b, self.ctx, fields, site, slow);
+        }
         let (view, slot) = self.field_cache(on, site, slow);
         borrowed::slot(&mut self.b, view, slot, writes, slow)
     }
@@ -1925,9 +1946,10 @@ impl Lower<'_, '_, '_> {
         }
         let site = self.build.field_site(self.unit, pc);
         let miss = self.b.create_block();
-        let view = borrowed::view(&mut self.b, at, miss);
-        let pos = borrowed::field_cache(&mut self.b, self.ctx, view, site, miss);
-        let word = borrowed::slot(&mut self.b, view, pos, false, miss);
+        let object = borrowed::object(&mut self.b, at, miss);
+        let fields = borrowed::fields(&mut self.b, object, miss);
+        let word = borrowed::cached_field(&mut self.b, self.ctx, fields, site, miss);
+        self.typed_read(dst, temp, word, pc + 1)?;
         self.read_slot(dst, word, None, Some(miss))?;
         if dst != temp && !self.known_plain(temp) { self.release_entering(&[temp])?; }
         let next = match &mut self.overlay {
@@ -1945,10 +1967,6 @@ impl Lower<'_, '_, '_> {
     fn get_cached(&mut self, dst: u32, on: u32, field: &Const, name: u32) -> Result<(), String> {
         if self.cold() { return self.call(Service::GetField, dst, on, 0, name); }
         let site = self.build.field_site(self.unit, self.pc);
-        let slow = self.b.create_block();
-        let at = self.cached_slot(on, site, false, slow);
-        self.nested_read(dst, at)?;
-        self.read_slot(dst, at, None, Some(slow))?;
         let ask = move |l: &mut Self| {
             let done = l.b.create_block();
             l.find_field(dst, on, name, done)?;
@@ -1965,7 +1983,29 @@ impl Lower<'_, '_, '_> {
         let length = matches!(field, Const::Text(key) if
             self.build.ir.library.properties.iter().any(|(_, spelling, id)|
                 *id == Intrinsic::Length && spelling.as_bytes() == key.as_slice()));
-        if length { self.or(slow, |l| l.cached_length(dst, on, site, ask)) } else { self.or(slow, ask) }
+        let slotted = |l: &mut Self| {
+            let slow = l.b.create_block();
+            let at = l.cached_slot(on, site, false, slow);
+            l.nested_read(dst, at)?;
+            l.deliver_word(dst, at)?;
+            l.read_slot(dst, at, None, Some(slow))?;
+            l.or(slow, ask)
+        };
+        if !length { return slotted(self); }
+        // The library alone says what the length of a plain list is.
+        if self.build.ir.library.properties.iter().any(|(kind, name, id)| *kind == abi::ON_LIST && *id == Intrinsic::Length
+            && matches!(field, Const::Text(key) if name.as_bytes() == key.as_slice())) {
+            let other = self.b.create_block();
+            let view = self.view(on, other);
+            self.even(view, true, other);
+            let shape = self.b.load(MemKind::I64, view, std::mem::offset_of!(abi::Direct, shape) as i32);
+            let list = self.b.iconst(Type::I64, abi::library_shape(abi::LIST, true, false) as i64);
+            let hit = self.b.icmp(IntCC::Eq, shape, list);
+            self.check(hit, other);
+            self.count_into(dst, view, None, other)?;
+            return self.or(other, |l| l.cached_length(dst, on, site, slotted));
+        }
+        self.cached_length(dst, on, site, slotted)
     }
 
     /// A property guard also verifies the prototype lookup and current
@@ -2557,11 +2597,16 @@ impl Lower<'_, '_, '_> {
         self.b.switch_to_block(next);
     }
 
-    /// The view of the object in a register, see [`abi::Direct`].
-    fn view(&mut self, r: u32, slow: Block) -> Value {
+    /// The address of the object in a register.
+    fn object(&mut self, r: u32, slow: Block) -> Value {
         let is_object = self.has_tag(r, abi::REF);
         self.check(is_object, slow);
-        let object = self.bits(MemKind::I64, r);
+        self.bits(MemKind::I64, r)
+    }
+
+    /// The view of the object in a register, see [`abi::Direct`].
+    fn view(&mut self, r: u32, slow: Block) -> Value {
+        let object = self.object(r, slow);
         self.b.load(MemKind::I64, object, abi::VIEW_OFFSET as i32)
     }
 
@@ -2730,9 +2775,12 @@ impl Lower<'_, '_, '_> {
         // The count is independent of the view now. Even if the
         // destination owns the receiver, release only after the load.
         if self.rules.has(Rules::DOUBLE_NUMBERS) {
+            let count = n;
             let n = self.b.convert(ConvOp::FromSint, Type::F64, n);
+            if self.deliver(a, twin::Kind::Num, n, Some(count))? { return Ok(()); }
             self.store(a, abi::NUM, MemKind::F64, n)
         } else {
+            if self.deliver(a, twin::Kind::Int, n, Some(n))? { return Ok(()); }
             self.store(a, abi::INT, MemKind::I64, n)
         }
     }
@@ -2775,39 +2823,6 @@ impl Lower<'_, '_, '_> {
         self.mark_items(it);
         self.store(dst, abi::NIL, MemKind::I64, zero)?;
         self.store(has, abi::BOOL, MemKind::I64, zero)
-    }
-
-    /// The iterator owns a list or tuple directly when Iterate resolved an
-    /// ordinary value cursor. Reload the view, bounds and data each time.
-    /// A hole, changed view or exhaustion continues at the same position.
-    fn next_of_items(&mut self, dst: u32, it: u32, has: u32, at: u32) -> Result<(), String> {
-        let service = if self.splits.contains(&self.pc) { Service::NextPair } else { Service::Next };
-        let ask = |l: &mut Self| l.call(service, dst, it, has, at + 1);
-        if self.cold() || dst == has || dst == it || has == it { return ask(self); }
-        let slow = self.b.create_block();
-        let view = item_view(&mut self.b, self.base, it, slow);
-        // A cursor counts physical positions even in a one-based language.
-        let index = self.bits(MemKind::I64, at);
-        let past = self.b.create_block();
-        let words = |l: &mut Self| {
-            let slot = l.word_element(view, index, false, past);
-            l.read_slot(dst, slot, None, Some(slow))
-        };
-        if self.build.packed { self.packed_or(dst, view, index, false, slow, words)?; }
-        else { words(self)?; }
-        let yes = self.int(1);
-        self.store_flag(has, yes)?;
-        let one = self.b.iconst(Type::I64, 1);
-        let next = self.b.binary(Bin::Iadd, index, one);
-        self.b.store(MemKind::I64, self.base, next, (at * abi::WORD_BYTES + abi::BITS_OFFSET) as i32);
-        self.or(past, |l| {
-            // A disabled, empty or saturated view is ambiguous. Only a
-            // confirmed end can close the cursor without visiting Next.
-            let ended = exhausted_items(&mut l.b, view, index);
-            l.check(ended, slow);
-            l.finish_items(dst, it, has)
-        })?;
-        self.or(slow, ask)
     }
 
     /// Record the source position, as the service does.
