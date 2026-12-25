@@ -174,6 +174,11 @@ impl Lower<'_, '_, '_> {
 /// The stack header and the record for the name `key` of the tables with the shape of `fields`, or control goes to
 /// `miss`.
 fn record(b: &mut FunctionBuilder<'_>, ctx: Value, fields: borrowed::Fields, name: Value, stores: bool, miss: Block) -> (Value, Value) {
+    probe(b, ctx, fields.shape, name, if stores { abi::Lookup::STORES } else { 0 }, miss)
+}
+
+/// [`record`] of a shape, or of what has an address in its place, with `bit` in the key.
+pub(in super::super) fn probe(b: &mut FunctionBuilder<'_>, ctx: Value, shape: Value, name: Value, bit: u64, miss: Block) -> (Value, Value) {
     let field = |offset: usize| offset as i32;
     let stack = b.load(MemKind::I64, ctx, 0);
     let first = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, lookups)));
@@ -182,14 +187,13 @@ fn record(b: &mut FunctionBuilder<'_>, ctx: Value, fields: borrowed::Fields, nam
     b.guard(any, miss);
 
     // As `Lookup::key` and `Lookup::index` have it.
-    let shape = fields.shape;
     let rules = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, rules)));
     let half = b.iconst(Type::I64, 32);
     let rules = b.binary(Bin::Ishl, rules, half);
     let name = b.convert(ConvOp::Uext, Type::I64, name);
     let mut key = b.binary(Bin::Bor, rules, name);
-    if stores {
-        let bit = b.iconst(Type::I64, abi::Lookup::STORES as i64);
+    if bit != 0 {
+        let bit = b.iconst(Type::I64, bit as i64);
         key = b.binary(Bin::Bor, key, bit);
     }
     let sum = b.binary(Bin::Iadd, shape, key);

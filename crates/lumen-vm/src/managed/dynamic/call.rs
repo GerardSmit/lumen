@@ -1601,11 +1601,13 @@ impl Context {
                     Ok(object) => object,
                     Err(status) => return Some(Err(status)),
                 };
-                Some(self.push_construction(r, a, count, class, &object, &made.init, &plan).map(|_| (object, plan.body)))
+                let gone = self.t_keep_birth(class, made, &plan, &object);
+                Some(self.push_construction(r, a, count, class, &object, &made.init, &plan).map(|_| (object, plan.body, gone)))
             }).flatten()
         });
         let Some(entered) = entered else { return Err(crate::aot_abi::UNSUPPORTED) };
-        let (object, entry) = entered?;
+        let (object, entry, gone) = entered?;
+        drop(gone);
         r.set(body, Value::plain(Word { tag: abi::NIL, aux: 0, bits: entry as usize as u64 }));
         r.set(a, object);
         Ok(())
@@ -1626,6 +1628,7 @@ impl Context {
         };
         let Some(init) = r.peek(class, own) else { return DECLINED };
         let Some(plan) = self.plan(&init).filter(|plan| plan.receives && self.enters(r, a, count, plan)) else { return DECLINED };
+        self.t_keep_own(&r.get(class), name, &init, &plan);
         self.push_construction(r, a, count, &r.get(target), &r.get(a), &init, &plan)?;
         // SAFETY: only compiled code uses the header, and none runs now.
         unsafe { (*state.activations.header()).result = plan.body as usize as u64 };

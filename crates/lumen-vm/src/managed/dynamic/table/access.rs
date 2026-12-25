@@ -1814,6 +1814,7 @@ impl Context {
         let made = self.state().made.borrow();
         if let Some(m) = made.iter().find(|m| m.proto.same(proto)) {
             m.room.set(m.room.get().max(room.min(MAX_GROWN) as u32));
+            self.state().births.borrow_mut().forget(proto);
         }
     }
 

@@ -1394,8 +1394,8 @@ impl Default for RealmCounters {
 }
 
 impl RealmCounters {
-    #[cfg(feature = "hosted")]
     pub(crate) const LEFT: usize = core::mem::offset_of!(RealmCounters, left);
+    pub(crate) const DUE: usize = core::mem::offset_of!(RealmCounters, due);
     #[cfg(feature = "hosted")]
     pub(crate) const MARKS: usize = core::mem::offset_of!(RealmCounters, marks);
     #[cfg(feature = "hosted")]

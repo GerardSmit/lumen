@@ -196,7 +196,7 @@ pub(super) fn function_of(b: &mut FunctionBuilder<'_>, bits: Value, other: Block
 
 /// Whether `given` arguments (an I32) fill the parameters of the function `record` describes: at
 /// least as many as it asks for and no more than it has, in one comparison.
-fn accepts(b: &mut FunctionBuilder<'_>, record: Value, given: Value) -> Value {
+pub(super) fn accepts(b: &mut FunctionBuilder<'_>, record: Value, given: Value) -> Value {
     let least = b.load(MemKind::I32, record, field(offset_of!(abi::Callee, least)));
     let span = b.load(MemKind::I32, record, field(offset_of!(abi::Callee, span)));
     let over = b.binary(Bin::Isub, given, least);
@@ -614,7 +614,8 @@ fn define(build: &mut Build<'_>, count: u32, hands: bool, receiver: Receiver, ta
     build.module.define_local(id, &f, &[0, 1], &[], 0, true)
 }
 
-/// [`Service::ConstructEnter`] makes the instance and pushes the activation of the initializer;
+/// [`Service::ConstructEnter`] makes the instance and pushes the activation of the initializer, where `births.rs`
+/// cannot do it from what that kept;
 /// the helper runs its body, and pops the activation when the body returned a value that is no
 /// reference, or the instance itself, and that activation holds nothing compiled code cannot let go of. With
 /// `given` the object is there already, and [`Service::InitializeEnter`] pushes the activation.
@@ -639,6 +640,14 @@ fn define_construction(build: &mut Build<'_>, count: u32, given: bool, id: u32) 
     check(&mut b, budgeted, missed);
     let top = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, top)));
     let depth = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, depth)));
+    let body = b.append_block_param(run, Type::I64);
+    if !build.ir.suspends {
+        let slow = b.create_block();
+        let at = super::births::At { stack, regs, a, top, depth, count };
+        let body = if given { super::births::initialize(&mut b, ctx, &at, scratch, imm, slow) } else { super::births::construct(&mut b, &at, slow) };
+        b.jump(run, &[body]);
+        b.switch_to_block(slow);
+    }
     let begun = b.call_fn(enter, &[ctx, regs, a, operands, scratch, if given { imm } else { none }])[0];
     let unsupported = b.iconst(Type::I32, i64::from(aot_abi::UNSUPPORTED));
     let declined = b.icmp(IntCC::Eq, begun, unsupported);
@@ -646,10 +655,11 @@ fn define_construction(build: &mut Build<'_>, count: u32, given: bool, id: u32) 
     b.switch_to_block(entered);
     let ok = b.iconst(Type::I32, i64::from(aot_abi::OK));
     let began = b.icmp(IntCC::Eq, begun, ok);
-    b.brif(began, run, &[], failed, &[]);
+    let pushed = b.create_block();
+    b.brif(began, pushed, &[], failed, &[]);
 
-    b.switch_to_block(run);
-    let body = if given {
+    b.switch_to_block(pushed);
+    let entry = if given {
         b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, result)))
     } else {
         let index = b.convert(ConvOp::Uext, Type::I64, scratch);
@@ -657,6 +667,9 @@ fn define_construction(build: &mut Build<'_>, count: u32, given: bool, id: u32) 
         let cell = b.binary(Bin::Iadd, regs, skip);
         b.load(MemKind::I64, cell, abi::BITS_OFFSET as i32)
     };
+    b.jump(run, &[entry]);
+
+    b.switch_to_block(run);
     let cells = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, cells)));
     let skip = b.binary(Bin::Imul, top, word);
     let own = b.binary(Bin::Iadd, cells, skip);

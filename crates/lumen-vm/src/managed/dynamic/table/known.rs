@@ -95,6 +95,19 @@ impl Context {
         });
     }
 
+    /// Keep that `class` itself has the initializer `init`, which `plan` enters, under the constant `name`.
+    pub(in crate::managed::dynamic) fn t_keep_own(&self, class: &Value, name: u32, init: &Value, plan: &Plan) {
+        let Some(at) = class.handle() else { return };
+        if !self.t_watch_call(class) { return; }
+        let changes = table::changes();
+        if changes == u32::MAX { return; }
+        self.t_keep_lookup(LookupSite {
+            shape: at as usize as u64, key: self.t_lookup_key(name) | abi::Lookup::OWN,
+            proto: u64::from(plan.index) | if plan.reads_target { abi::Lookup::ASKS } else { 0 },
+            changes, kind: abi::LOOKUP_OWN, value: init.clone(), owner: class.clone(),
+        });
+    }
+
     fn t_keep_lookup(&self, entry: LookupSite) {
         let mut kept = self.state().lookups.borrow_mut();
         if kept.is_empty() {

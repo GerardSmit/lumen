@@ -671,7 +671,7 @@ impl Activations {
         let stack = abi::CallStack {
             cells: 0, top: 0, end: 0, frames: 0, depth: 0, room: 0, budget: 0, sites: 0, site_count: 0, marked: 0, constants: 0,
             methods: 0, method_count: 0, changes: table::changes_address(),
-            globals: 0, global_count: 0, writes: table::writes_address(), rules: 0, callees: 0, result: 0, lookups: 0, lookup_mask: 0,
+            globals: 0, global_count: 0, writes: table::writes_address(), rules: 0, callees: 0, result: 0, lookups: 0, lookup_mask: 0, births: 0,
         };
         Self {
             stack: core::cell::UnsafeCell::new(stack), records: core::cell::UnsafeCell::new(Vec::new()),
@@ -796,6 +796,11 @@ impl Activations {
         // SAFETY: as for `set_methods`.
         let stack = unsafe { &mut *self.stack.get() };
         (stack.lookups, stack.lookup_mask) = (records.as_ptr() as usize as u64, records.len() as u64 - 1);
+    }
+    /// Tell compiled code where the [`abi::Birth::COUNT`] records of classes are.
+    pub(in crate::managed::dynamic) fn set_births(&self, records: &[abi::Birth]) {
+        // SAFETY: as for `set_methods`.
+        unsafe { (*self.stack.get()).births = records.as_ptr() as usize as u64 };
     }
     /// Tell compiled code where the global records are now.
     pub(in crate::managed::dynamic) fn set_globals(&self, sites: &[GlobalSite]) {
@@ -1032,6 +1037,8 @@ pub struct State {
     pub(in crate::managed::dynamic) prototype: RefCell<Value>,
     /// The constructions kept, each at the place its class names in [`Table::made`].
     pub(in crate::managed::dynamic) made: RefCell<Vec<Made>>,
+    /// Those that compiled code begins itself.
+    pub(in crate::managed::dynamic) births: RefCell<table::Births>,
     /// The place in `made` that gives way next.
     pub(in crate::managed::dynamic) made_next: Cell<usize>,
     /// What each call site of compiled code called last, by site.

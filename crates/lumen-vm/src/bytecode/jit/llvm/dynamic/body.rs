@@ -39,7 +39,7 @@ mod added;
 mod bitwise;
 pub(super) mod borrowed;
 mod cells;
-mod found;
+pub(super) mod found;
 pub(super) mod limb;
 mod literals;
 mod owners;
@@ -2298,7 +2298,12 @@ impl Lower<'_, '_, '_> {
         if self.cold() { return self.call(service, dst, index, 0, 0); }
         let slow = self.b.create_block();
         let at = if cell { self.captured_cell(index, slow) } else { self.capture(index, slow) };
-        self.read_slot(dst, at, None, cell.then_some(slow))?;
+        if let Some(tag) = self.cell_tag(index).filter(|_| cell) {
+            let bits = self.b.load(MemKind::I64, at, abi::BITS_OFFSET as i32);
+            self.store(dst, tag, MemKind::I64, bits)?;
+        } else {
+            self.read_slot(dst, at, None, cell.then_some(slow))?;
+        }
         self.or(slow, |l| l.call(service, dst, index, 0, 0))
     }
 
@@ -2334,8 +2339,29 @@ impl Lower<'_, '_, '_> {
         if self.cold() { return self.call(Service::SetUpvalueCell, src, index, 0, 0); }
         let slow = self.b.create_block();
         let at = self.captured_cell(index, slow);
-        self.store_scalar(at, src, slow);
+        match self.cell_tag(index) {
+            Some(tag) if self.tag_of(src) == Some(tag) => copy_word(&mut self.b, self.base, (src * abi::WORD_BYTES) as i32, at, 0),
+            _ => self.replace_word(src, at, slow),
+        }
         self.or(slow, |l| l.call(Service::SetUpvalueCell, src, index, 0, 0))
+    }
+
+    /// The tag of all that is in the cell that the capture `index` is, when that is known and no reference.
+    fn cell_tag(&self, index: u32) -> Option<u32> {
+        self.build.types.get(self.unit as usize).and_then(|t| Self::type_tag(t.cell(index as usize))).filter(|&tag| tag < abi::REF)
+    }
+
+    /// Replace the word at `at`, which is no register, with a copy of register `src`. Control goes to `slow` with
+    /// nothing changed when either is a hole or the word is the last owner of an object.
+    fn replace_word(&mut self, src: u32, at: Value, slow: Block) {
+        borrowed::present(&mut self.b, at, slow);
+        let from = borrowed::word(&mut self.b, self.base, src);
+        borrowed::present(&mut self.b, from, slow);
+        let tag = self.tag(src);
+        let ready = self.b.create_block();
+        direct::vacate(&mut self.b, at, ready, slow);
+        self.b.switch_to_block(ready);
+        words::copy_into(&mut self.b, from, tag, at);
     }
 
     /// `name = src` for the global the constant `name` names: a bool or number replaces one in the
