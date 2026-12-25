@@ -61,6 +61,11 @@ api! {
     LLVMCreateBuilderInContext(Context) -> Builder;
     LLVMAddModuleFlag(Mod, UInt, Str, usize, Metadata);
     LLVMValueAsMetadata(Val) -> Metadata;
+    LLVMMetadataAsValue(Context, Metadata) -> Val;
+    LLVMMDStringInContext2(Context, Str, usize) -> Metadata;
+    LLVMMDNodeInContext2(Context, *mut Metadata, usize) -> Metadata;
+    LLVMGetMDKindIDInContext(Context, Str, UInt) -> UInt;
+    LLVMSetMetadata(Val, UInt, Val);
     LLVMDebugMetadataVersion() -> UInt;
     LLVMCreateDIBuilder(Mod) -> DebugBuilder;
     LLVMDisposeDIBuilder(DebugBuilder);
@@ -167,6 +172,7 @@ api! {
     LLVMParseBitcodeInContext(Context, Buffer, *mut Mod, *mut Message) -> Int;
     LLVMCreatePassBuilderOptions() -> Options;
     LLVMDisposePassBuilderOptions(Options);
+    LLVMParseCommandLineOptions(Int, *const Str, Str);
     LLVMRunPasses(Mod, Str, Machine, Options) -> Error;
     LLVMGetErrorMessage(Error) -> Message;
     LLVMDisposeErrorMessage(Message);
@@ -190,7 +196,16 @@ api! {
 
 pub(super) fn api() -> Result<&'static Api, String> {
     static API: OnceLock<Result<Api, String>> = OnceLock::new();
-    API.get_or_init(load).as_ref().map_err(Clone::clone)
+    API.get_or_init(|| load().inspect(set_options)).as_ref().map_err(Clone::clone)
+}
+
+/// The vectorizer of straight code and the code generator would join the two halves of a value into one load and
+/// store. Most values were just written in two stores, which no processor forwards to one load, so every such
+/// copy would wait until both are in the cache.
+fn set_options(api: &Api) {
+    let options = [c"lumen", c"-combiner-store-merging=false", c"-vectorize-slp=false", c"-disable-vector-combine"].map(CStr::as_ptr);
+    // SAFETY: called once, before anything else uses the library.
+    unsafe { (api.LLVMParseCommandLineOptions)(options.len() as Int, options.as_ptr(), std::ptr::null()) };
 }
 
 fn load() -> Result<Api, String> {

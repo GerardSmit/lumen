@@ -363,7 +363,10 @@ fn empty_state(module: Module) -> State {
         raised: RefCell::new(Value::NIL), frames: RefCell::new(Vec::new()), shown: RefCell::new(alloc::string::String::new()), named: RefCell::new(Value::NIL), target: RefCell::new(Value::NIL), constructing: Cell::new(false), failed: Cell::new(false), failure: RefCell::new(None), random: Cell::new(0), unique: Cell::new(0), spread: Cell::new(false),
         #[cfg(target_pointer_width = "64")]
         own_native: Cell::new(0),
-        overflowing: Cell::new(false), site: RefCell::new(None), detail: RefCell::new((0, Vec::new())), direct: Cell::new(usize::MAX), native: Cell::new(0), epoch: Cell::new(1), roots: [table::Shape::root(abi::MAP), table::Shape::root(abi::OBJECT)], methods: RefCell::new(Vec::new()), global_sites: RefCell::new(Vec::new()), prototype: RefCell::new(Value::NIL), made: RefCell::new(Vec::new()), calls: RefCell::new(Vec::new()), layouts: RefCell::new(Vec::new()), returned: RefCell::new(Value::NIL), culprit: RefCell::new(Value::NIL),
+        #[cfg(target_pointer_width = "64")]
+        library_tokens: [const { Cell::new(0) }; 2],
+        library_names: core::cell::OnceCell::new(),
+        overflowing: Cell::new(false), site: RefCell::new(None), detail: RefCell::new((0, Vec::new())), direct: Cell::new(usize::MAX), native: Cell::new(0), epoch: Cell::new(1), roots: [table::Shape::root(abi::MAP), table::Shape::root(abi::OBJECT)], methods: RefCell::new(Vec::new()), global_sites: RefCell::new(Vec::new()), prototype: RefCell::new(Value::NIL), made: RefCell::new(Vec::new()), made_next: Cell::new(0), calls: RefCell::new(Vec::new()), layouts: RefCell::new(Vec::new()), returned: RefCell::new(Value::NIL), culprit: RefCell::new(Value::NIL),
         #[cfg(feature = "aot-fiber")]
         fibers: Default::default(),
         #[cfg(feature = "aot-bind")]
@@ -509,6 +512,8 @@ fn build(ctx: &Context, image: &mut Image<'_>) -> Res<(Box<State>, Vec<u32>)> {
         kind_names: mem::take(&mut image.kind_names), errors: mem::take(&mut image.errors),
         exports: mem::take(&mut image.exports), callees: mem::take(&mut image.callees),
     });
+    // The constants made so far may have fields along the shapes of the provisional state.
+    state.roots = ctx.state().roots.clone();
     state.globals = ctx.new_list(abi::MAP, Vec::new())?;
     state.globals.adjust_table(|t| t.scope = true);
     state.stack = cells.into_boxed_slice();
@@ -534,8 +539,19 @@ pub unsafe extern "C" fn lumen_v1_module_open(raw: *mut Context, image: *const u
 pub unsafe extern "C" fn lumen_v1_module_code(raw: *mut Context, function: u32, body: Body) -> u32 {
     let Some(ctx) = raw.as_ref() else { return INVALID };
     let Some(state) = ctx.dynamic.get() else { return INVALID };
+    if function & abi::QUICK_CODE != 0 {
+        state.activations.set_quick((function & !abi::QUICK_CODE) as usize, body as usize as u64);
+        return OK;
+    }
     match state.module.functions.get(function as usize) {
-        Some(info) => { info.body.set(Some(body)); OK }
+        Some(info) => {
+            let record = state.module.callee(info, body);
+            if !state.activations.set_callee(state.module.functions.len(), function as usize, record) {
+                return ctx.fail(RESOURCE, ALLOCATION);
+            }
+            info.body.set(Some(body));
+            OK
+        }
         None => INVALID,
     }
 }

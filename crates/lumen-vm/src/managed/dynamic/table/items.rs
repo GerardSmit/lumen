@@ -15,6 +15,8 @@ pub struct Items<E = Value> {
 
 #[cfg(target_pointer_width = "64")]
 const _: () = {
+    assert!((core::mem::offset_of!(Fixed, slots) + core::mem::offset_of!(Items<Value>, len)) as i32 == abi::GROWN_COUNT_OFFSET);
+    assert!(core::mem::offset_of!(Fixed, shape) as i32 == abi::GROWN_SHAPE_OFFSET);
     assert!(core::mem::offset_of!(Items<Value>, cap) as i32 == abi::LIST_CAPACITY_OFFSET);
     assert!(core::mem::offset_of!(Items<Value>, len) as i32 == abi::LIST_LENGTH_OFFSET);
 };
@@ -117,6 +119,13 @@ impl<E> Items<E> {
     }
 
     pub fn capacity(&self) -> usize { self.cap }
+
+    /// Drop every element and keep the storage.
+    pub(super) fn empty(&mut self) {
+        let count = core::mem::replace(&mut self.len, 0) as usize;
+        // SAFETY: these elements were initialized and owned, and count no more.
+        unsafe { core::ptr::drop_in_place(core::ptr::slice_from_raw_parts_mut(self.ptr.as_ptr(), count)) }
+    }
 }
 
 #[cfg(all(test, feature = "aot-buffer", target_pointer_width = "64"))]

@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, BTreeSet};
 const SERVICE: u32 = (1 << 25) + 0x1000;
 const HOST: u32 = (1 << 25) + 0x2000;
 const BODY: u32 = (1 << 27) + 0x10_0000;
+const QUICK: u32 = (1 << 27) + 0x70_0000;
 const IMAGE: u32 = (1 << 24) + 0xff_ffff;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -270,15 +271,25 @@ impl Compiler {
         };
         phases.end("types");
         build.module.indirect(&body_signature(), &[0, 1])?;
+        build.module.indirect(&body::quick_signature(), &[0, 1])?;
+        let mut quick = Vec::new();
         let mut functions = Vec::new();
         let (sites, plans) = twin::define(&mut build)?;
         phases.end("twins");
         for (n, plan) in plans.into_iter().enumerate() {
             let info = &program.functions[n];
-            let (f, registers) = body::lower(&mut build, &sites, plan, n as u32).map_err(|why| format!("cannot compile {}: {why}", info.name))?;
+            let (mut f, registers) = body::lower(&mut build, &sites, plan, n as u32).map_err(|why| format!("cannot compile {}: {why}", info.name))?;
+            super::regions::classify(&mut f);
             let id = BODY + n as u32;
             build.module.define_local(id, &f, &[0, 1], &[], 0, true)?;
             build.module.callback(id, id, &body_signature(), &[0, 1])?;
+            if let Some(mut f) = body::quick(&mut build, &sites, n as u32)? {
+                super::regions::classify(&mut f);
+                let id = QUICK + n as u32;
+                build.module.define_local(id, &f, &[0, 1], &[], 0, true)?;
+                build.module.callback(id, id, &body::quick_signature(), &[0, 1])?;
+                quick.push(n as u32);
+            }
             let small = |n: usize, what: &str| u16::try_from(n).map_err(|_| format!("cannot compile {}: too many {what}", info.name));
             functions.push(image::FunctionRecord {
                 name: build.pool.text(&info.name),
@@ -370,6 +381,11 @@ impl Compiler {
             let code = build.host(b, refs, Host::Code)?;
             for n in 0..count {
                 let (index, f) = (b.iconst(Type::I32, i64::from(n)), b.symbol_addr(BODY + n));
+                let status = b.call_fn(code, &[ctx, index, f])[0];
+                check(b, status);
+            }
+            for &n in &quick {
+                let (index, f) = (b.iconst(Type::I32, i64::from((n | abi::QUICK_CODE) as i32)), b.symbol_addr(QUICK + n));
                 let status = b.call_fn(code, &[ctx, index, f])[0];
                 check(b, status);
             }

@@ -582,24 +582,54 @@ fn higher(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
     let live = !matches!(items, CallbackItems::Snapshot(_));
     if live && !ctx.is_callable(&f) { return ctx.raise(TYPE); }
     let receiver = args.get(2).filter(|_| live && !matches!(id, I::ListReduce | I::ListReduceRight) && ctx.wants_receiver(&f));
-    let visit = |i: usize, v: Value| {
-        let index = index_out(ctx, i);
-        match receiver {
-            Some(this) => ctx.call_value(&f, vec![this.clone(), v, index, list.clone()]),
-            None => call_with(ctx, &f, &[v, index, list.clone()]),
-        }
-    };
+    let walk = Walk { ctx, id, args, list: &list, items: &items, n };
+    if receiver.is_none() && n > 1 {
+        // One activation serves all calls.
+        let given = super::accepted(ctx, &f, if matches!(id, I::ListReduce | I::ListReduceRight) { 4 } else { 3 });
+        let all = ctx.repeated(&f, given, |calls| walk.run(
+            &|i, v| calls.call(&[&v, &index_out(ctx, i), &list][..given.min(3)]),
+            &|previous, v, i| calls.call(&[&previous, &v, &index_out(ctx, i), &list][..given]),
+        ));
+        if let Some(result) = all { return result; }
+    }
+    walk.run(
+        &|i, v| {
+            let index = index_out(ctx, i);
+            match receiver {
+                Some(this) => ctx.call_value(&f, vec![this.clone(), v, index, list.clone()]),
+                None => call_with(ctx, &f, &[v, index, list.clone()]),
+            }
+        },
+        &|previous, v, i| call_with(ctx, &f, &[previous, v, index_out(ctx, i), list.clone()]),
+    )
+}
+
+/// A list method that calls a function for each of `n` elements.
+struct Walk<'a> {
+    ctx: &'a Context,
+    id: Intrinsic,
+    args: &'a [Value],
+    list: &'a Value,
+    items: &'a CallbackItems,
+    n: usize,
+}
+
+impl Walk<'_> {
+    /// `visit` calls the function with an element and its position, `fold` also with what the last call gave.
+    fn run(&self, visit: &dyn Fn(usize, Value) -> Res<Value>, fold: &dyn Fn(Value, Value, usize) -> Res<Value>) -> Res<Value> {
+    use Intrinsic as I;
+    let &Walk { ctx, id, args, list, items, n } = self;
     let hole = |v: &Value| v.tag() == abi::HOLE;
     match id {
         I::ListMap | I::ListFlatMap => {
             let mut out = Vec::new();
             #[cfg(feature = "aot-buffer")]
-            let mapped = match &items {
+            let mapped = match items {
                 CallbackItems::View(_, info) if id == I::ListMap => Some(typed_ops::blank(ctx, info, n)?),
                 _ => None,
             };
             for i in 0..n {
-                let v = items.item(ctx, &list, i, false)?;
+                let v = items.item(ctx, list, i, false)?;
                 if hole(&v) {
                     if id == I::ListMap { ctx.push(&mut out, v)?; }
                     continue;
@@ -627,16 +657,16 @@ fn higher(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         I::ListFilter => {
             let mut out = Vec::new();
             for i in 0..n {
-                let v = items.item(ctx, &list, i, false)?;
+                let v = items.item(ctx, list, i, false)?;
                 if !hole(&v) && ctx.truthy(&visit(i, v.clone())?)? { ctx.push(&mut out, v)?; }
             }
             #[cfg(feature = "aot-buffer")]
-            if let CallbackItems::View(_, info) = &items { return typed_ops::build(ctx, info, out); }
+            if let CallbackItems::View(_, info) = items { return typed_ops::build(ctx, info, out); }
             sequence(ctx, out)
         }
         I::ListForEach => {
             for i in 0..n {
-                let v = items.item(ctx, &list, i, false)?;
+                let v = items.item(ctx, list, i, false)?;
                 if !hole(&v) { visit(i, v)?; }
             }
             Ok(Value::NIL)
@@ -646,7 +676,7 @@ fn higher(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             let value = matches!(id, I::ListFind | I::ListFindLast);
             for k in 0..n {
                 let i = if forward { k } else { n - 1 - k };
-                let v = items.item(ctx, &list, i, true)?;
+                let v = items.item(ctx, list, i, true)?;
                 if ctx.truthy(&visit(i, v.clone())?)? {
                     return if value { Ok(v) } else { Ok(index_out(ctx, i)) };
                 }
@@ -656,7 +686,7 @@ fn higher(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         I::ListSome | I::ListEvery => {
             let want = id == I::ListSome;
             for i in 0..n {
-                let v = items.item(ctx, &list, i, false)?;
+                let v = items.item(ctx, list, i, false)?;
                 if !hole(&v) && ctx.truthy(&visit(i, v)?)? == want { return Ok(Value::bool(want)); }
             }
             Ok(Value::bool(!want))
@@ -665,16 +695,17 @@ fn higher(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             let mut acc = args.get(2).cloned();
             for k in 0..n {
                 let i = if id == I::ListReduce { k } else { n - 1 - k };
-                let v = items.item(ctx, &list, i, false)?;
+                let v = items.item(ctx, list, i, false)?;
                 if hole(&v) { continue; }
                 acc = Some(match acc {
                     None => v,
-                    Some(previous) => call_with(ctx, &f, &[previous, v, index_out(ctx, i), list.clone()])?,
+                    Some(previous) => fold(previous, v, i)?,
                 });
             }
             match acc { Some(value) => Ok(value), None => ctx.raise(TYPE) }
         }
         _ => ctx.raise(UNSUPPORTED),
+    }
     }
 }
 

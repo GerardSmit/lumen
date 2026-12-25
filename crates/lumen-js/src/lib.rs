@@ -577,6 +577,8 @@ impl Engine {
         interpreter::sym_for_reset();
         let _mem = memstats::enter(memstats::Cat::Builtins);
         let _ = LIVE_ENGINES.try_with(|n| n.set(n.get() + 1));
+        #[cfg(feature = "jit")]
+        lumen_vm::bytecode::jit::defer_outdated();
         let mut interp = Box::new(Interp::new());
         interp.cpuprof_auto_start();
         Engine { interp }

@@ -68,9 +68,15 @@ pub(super) fn failed(b: &mut FunctionBuilder<'_>, counter: Value, count: Value) 
 // discovered inside the candidate bodies even in a bundled module.
 fn twin_budget(units: usize) -> usize { units.saturating_mul(2).clamp(512, 8192) }
 const MAX_PER_UNIT: u8 = 6;
+/// How far from an element read its first use can be.
+const MOST_BETWEEN: usize = 24;
+/// The operations of a straight body, elements and calls twice, from which on its entry tries the twin.
+const REPAYS: u32 = 5;
 const MAX_ARGS: usize = 12;
 /// Registers at and above this number stand for what a cell made at `number - CELL` holds.
 const CELL: u32 = 1 << 20;
+/// Where [`Sites`] keeps the twin a function's own general body tries first. No instruction is there.
+pub(super) const ENTRY: usize = usize::MAX;
 /// A private SSA variable, outside the activation's register namespace.
 const STAGED: u32 = u32::MAX;
 
@@ -250,6 +256,8 @@ pub(super) struct Site {
     pub args: Vec<(u32, Kind)>,
     pub result: Kind,
     pub want: u32,
+    /// The function that runs calls its own twin with its parameters, see [`ENTRY`].
+    pub entry: bool,
     /// The function the callee must be, when that is only expected.
     pub verify: Option<u32>,
     /// The actual receiver is an argument only for an unbound method body.
@@ -377,6 +385,38 @@ fn guards(
         LibraryGuard { name, fields, hooks }
     }).collect();
     Some((children, library))
+}
+
+/// What a caller of twin `n` reads and checks besides the arguments themselves.
+struct Needs {
+    inputs: Vec<Input>,
+    children: Vec<ChildGuard>,
+    library: Vec<LibraryGuard>,
+    staged: Option<(Location<u32>, Kind)>,
+    /// Never dereference a closure environment based on a name or an
+    /// argument tag. The actual closure must certify the correct unit.
+    closure: bool,
+}
+
+impl Needs {
+    fn of(
+        build: &mut Build<'_>, n: usize, key: &Key, from: &[u32], checks: &[Dependencies], values: &[BTreeSet<u32>],
+    ) -> Option<Self> {
+        let inputs: Vec<_> = checks[n].inputs.iter().map(|read| {
+            read.bind(from, |pc| build.field_site(key.unit, pc))
+        }).collect();
+        let (children, library) = guards(build, n, checks, values)?;
+        let staged = checks[n].staged.as_ref().map(|(target, k)| {
+            let at = match target {
+                Location::Global(name) => Location::Global(build.pool.add(&Const::Text(name.clone()))),
+                Location::Capture(i) => Location::Capture(*i),
+            };
+            (at, *k)
+        });
+        let closure = checks[n].logs_stores || staged.is_some() || !children.is_empty()
+            || inputs.iter().any(|i| matches!(i, Input::Capture { .. })) || key.args.iter().flatten().any(|k| k.borrowed());
+        Some(Self { inputs, children, library, staged, closure })
+    }
 }
 
 /// The operations of every instruction.
@@ -772,6 +812,33 @@ impl<'a> Analysis<'a> {
     }
 
     fn unit(&self, n: u32) -> &'a Unit { &self.ir.functions[n as usize] }
+
+    /// The twin of `u` for whoever enters its general body, with the parameters it reads. Code that
+    /// neither repeats nor allocates has to compute enough to repay the checks: a caller that knows the
+    /// function has made them already, and a short body is as fast as its twin.
+    fn entry(&self, u: u32, one_result: bool, guess: Option<Kind>) -> Option<(Key, Vec<u32>)> {
+        let f = self.unit(u);
+        let worth = f.code.iter().enumerate().any(|(pc, i)| {
+            i.op.target().is_some_and(|to| to <= pc) || matches!(i.op, Op::New { kind: abi::OBJECT, .. })
+        }) || f.code.iter().map(|i| match i.op {
+            Op::GetIndex { .. } | Op::Call { .. } => 2,
+            Op::Binary { .. } | Op::Compare { .. } | Op::BranchCompare { .. } | Op::Increment { .. } | Op::Negate { .. } => 1,
+            _ => 0,
+        }).sum::<u32>() >= REPAYS;
+        // The twin gives one value where the function may give none, which some callers can tell.
+        let one = |i: &ir::Inst| match &i.op {
+            Op::Return { values } => !values.open && (values.regs.len() == 1 || one_result && values.regs.is_empty()),
+            _ => true,
+        };
+        if !worth || f.traits.variadic || f.traits.elsewhere || self.ir.init.contains(&(u as usize))
+            || !f.code.iter().all(one) { return None; }
+        let params: Vec<u32> = (0..f.params as u32).collect();
+        let (receiver, args) = match params.split_first() {
+            Some((&first, rest)) if f.traits.method => (Some(first), rest),
+            _ => (None, params.as_slice()),
+        };
+        self.key(self.ir.function_rules(f), u, &Regs::new(), args, receiver, guess)
+    }
     /// The name a lookup finds a function by.
     fn method_name(&self, u: u32) -> &[u8] {
         let name: &str = &self.unit(u).name;
@@ -1116,11 +1183,12 @@ impl<'a> Analysis<'a> {
     /// Reuse the consumer's numeric requirements to nominate a read
     /// of an indexed element. A value used first as a receiver or as
     /// text still needs its whole word. The runtime guards both layouts.
+    /// Straight code that leaves the element alone can come before its use.
     fn numeric_item(&self, u: u32, pc: usize, dst: u32, regs: &Regs) -> bool {
         if !self.packed { return false; }
         let mut probe = regs.clone();
         probe.insert(dst, Kind::Borrowed);
-        for at in pc + 1..self.unit(u).code.len() {
+        for at in (pc + 1..self.unit(u).code.len()).take(MOST_BETWEEN) {
             for act in &self.acts[u as usize][&at] {
                 match act {
                     Act::Nop | Act::Line => {}
@@ -1130,7 +1198,13 @@ impl<'a> Analysis<'a> {
                     _ => {
                         let mut read = false;
                         numeric_reads(act, &mut probe, |r| read |= r == dst);
-                        return read;
+                        if read || !matches!(act, Act::Arith(..) | Act::Neg(..) | Act::Copy(..) | Act::Step(..) | Act::Upvalue(..) | Act::Index { store: false, .. }) {
+                            return read;
+                        }
+                        let Some((reads, writes)) = super::body::typed::touched(act, &probe) else { return false };
+                        if reads.contains(&dst) || writes.contains(&dst) { return false; }
+                        let number = matches!(act, Act::Arith(op, ..) if *op != ir::Arith::Add) || matches!(act, Act::Neg(..) | Act::Step(..));
+                        for r in writes { put(&mut probe, r, number.then_some(Kind::Num)); }
                     }
                 }
             }
@@ -1797,6 +1871,13 @@ pub(super) fn define(build: &mut Build<'_>) -> Result<(Sites, Vec<Plan>), String
             }
         }
     }
+    // After the calls, whose twins come first where a limit is reached.
+    let mut entries = Vec::new();
+    for u in 0..units as u32 {
+        let Some((key, from)) = a.entry(u, build.one_result, guess) else { continue };
+        a.demand(&key);
+        entries.push((u, key, from));
+    }
     a.solve();
     let packed = a.packed;
     build.packed = packed;
@@ -1836,7 +1917,7 @@ pub(super) fn define(build: &mut Build<'_>) -> Result<(Sites, Vec<Plan>), String
             bodies.len(), twins.len(), twin_budget(units), a.limited);
         for (n, f) in &bodies { eprintln!("[llvm] numeric twin {n} of {}: {:?}", f.name, twins[*n as usize]); }
     }
-    let sites = wanted.into_iter().filter_map(|(at, key, from, want, verify, pack)| {
+    let mut sites: Sites = wanted.into_iter().filter_map(|(at, key, from, want, verify, pack)| {
         let n = *index.get(&key)?;
         let Outcome::Returns(result) = twins[n].1 else { return None };
         if result == Kind::PackedHit { return None; }
@@ -1891,25 +1972,38 @@ pub(super) fn define(build: &mut Build<'_>) -> Result<(Sites, Vec<Plan>), String
                 args.push((r, k));
             }
         }
-        let inputs: Vec<_> = checks[n].inputs.iter().map(|read| {
-            read.bind(&from, |pc| build.field_site(key.unit, pc))
-        }).collect();
-        let (children, library) = guards(build, n, &checks, &a.values)?;
-        // Never dereference a closure environment based on a name or an
-        // argument tag. The actual closure must certify the correct unit.
-        let staged = checks[n].staged.as_ref().map(|(target, k)| {
-            let at = match target {
-                Location::Global(name) => Location::Global(build.pool.add(&Const::Text(name.clone()))),
-                Location::Capture(i) => Location::Capture(*i),
-            };
-            (at, *k)
-        });
-        let environment = checks[n].logs_stores || staged.is_some() || !children.is_empty() || inputs.iter().any(|i| matches!(i, Input::Capture { .. }));
-        let borrowed = key.args.iter().flatten().any(|k| k.borrowed());
-        let verify = if environment || borrowed || unpack.is_some() || !materialize.is_empty() || pack.is_some() { Some(key.unit) } else { verify };
+        let needs = Needs::of(build, n, &key, &from, &checks, &a.values)?;
+        let verify = if needs.closure || unpack.is_some() || !materialize.is_empty() || pack.is_some() { Some(key.unit) } else { verify };
+        // The lookup's register is released on a hit, so no field of the result may go there.
+        let looked_up = pack.as_ref().filter(|p| unpack.as_ref().is_none_or(|u| {
+            !u.writes.contains_key(&p.function) && u.called.is_none_or(|c| c.dst != p.function)
+        })).and_then(|p| p.looked_up(m, &m.functions[caller], &from, &ends[caller], &cleans[caller]));
         let at = pack.as_ref().map_or(at, |p| (at.0, p.start));
-        Some((at, Site { pack, materialize, id: TWIN + n as u32, failures: FAILURES + n as u32, args, result, want, verify, passes, library, inputs, children, unpack, staged }))
-    }).collect();
+        let Needs { inputs, children, library, staged, .. } = needs;
+        let site = Site {
+            pack, materialize, id: TWIN + n as u32, failures: FAILURES + n as u32, args, result, want, entry: false,
+            verify, passes, library, inputs, children, unpack, staged,
+        };
+        // A receiver whose lookup no record keeps still gets the twin at the copies after it.
+        let earlier = looked_up.map(|p| ((at.0, p.start), Site { pack: Some(p), ..site.clone() }));
+        Some([Some((at, site)), earlier])
+    }).flatten().flatten().collect();
+    for (k, (u, key, from)) in entries.into_iter().enumerate() {
+        let Some(&n) = index.get(&key) else { continue };
+        let Outcome::Returns(result) = twins[n].1 else { continue };
+        if result.tag().is_none() { continue; }
+        let args: Vec<_> = from.iter().zip(&key.args).filter_map(|(&r, &k)| Some((r, k?)))
+            .filter(|&(_, k)| k.tag().is_some() || k.borrowed() || matches!(k, Kind::Record(_) | Kind::Packed)).collect();
+        let Some(Needs { inputs, children, library, staged, closure }) = Needs::of(build, n, &key, &from, &checks, &a.values) else { continue };
+        // An entry counts its own failures, past the counters of the twins. A caller that just gave
+        // up on the twin has counted its own.
+        let slot = (twins.len() + k) as u32;
+        build.module.numeric_binding(COUNTERS, slot, FAILURES + slot, 0.0)?;
+        sites.insert((u, ENTRY), Site {
+            pack: None, materialize: Vec::new(), id: TWIN + n as u32, failures: FAILURES + slot, args, result,
+            want: 2, entry: true, verify: closure.then_some(u), passes: false, library, inputs, children, unpack: None, staged,
+        });
+    }
     let values = a.values;
     let plans = flows.into_iter().zip(typed).zip(iterators).zip(ends).zip(cleans).zip(scans).zip(numeric)
         .map(|((((((flow, typed), iterators), ends), clean), scans), numeric)| {
@@ -2787,6 +2881,39 @@ fn lower(
 mod tests {
     use super::*;
     use lumen_codegen::interp::{run, BufferEnv};
+
+    #[test]
+    fn only_a_body_that_repeats_or_allocates_and_gives_one_value_tries_its_own_twin() {
+        let build = |repeats: bool, gives: bool, method: bool| {
+            let mut b = ir::Builder::new("entered", 2);
+            let done = b.label();
+            let head = b.here();
+            b.branch(1, false, done);
+            if repeats { b.jump(head); }
+            b.bind(done);
+            if gives { b.ret([0]); } else { b.ret(ir::Args::none()); }
+            b.function().traits.method = method;
+            b.finish().unwrap()
+        };
+        let entry = |f: ir::Function, init: Vec<usize>, one: bool| {
+            let m = ir::Module { init, functions: vec![f], ..Default::default() };
+            let flows = [Flow::of(&m.functions[0]).unwrap()];
+            let a = Analysis::new(&m, &flows, &infer::module(&m));
+            a.entry(0, one, Some(Kind::Num))
+        };
+        let (key, from) = entry(build(true, true, false), vec![], false).unwrap();
+        assert_eq!((key.args, from), (vec![Some(Kind::Num); 2], vec![0, 1]));
+        // Nothing is guessed about a receiver, and it keeps its place.
+        let (key, from) = entry(build(true, true, true), vec![], false).unwrap();
+        assert_eq!((key.args, from), (vec![None, Some(Kind::Num)], vec![0, 1]));
+        assert!(entry(build(false, true, false), vec![], false).is_none());
+        assert!(entry(build(true, true, false), vec![0], false).is_none());
+        assert!(entry(build(true, false, false), vec![], false).is_none());
+        assert!(entry(build(true, false, false), vec![], true).is_some());
+        let mut variadic = build(true, true, false);
+        variadic.traits.variadic = true;
+        assert!(entry(variadic, vec![], false).is_none());
+    }
 
     #[test]
     fn forwarded_text_units_require_an_unambiguous_method_and_receiver() {

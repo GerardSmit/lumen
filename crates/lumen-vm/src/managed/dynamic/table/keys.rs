@@ -20,6 +20,36 @@ impl Table {
         });
         room
     }
+
+    /// Replace the plain value of the entry at `pos`, which [`Table::find`] just gave. None, with
+    /// nothing changed, when that holds an accessor or declares what it holds.
+    fn replace_found(&mut self, pos: usize, value: &Value) -> Option<Value> {
+        let fixed = self.count();
+        if pos < fixed {
+            if self.declared_at(pos).is_some() { return None; }
+            return self.fixed.as_mut().map(|f| core::mem::replace(&mut f.slots[pos], value.clone()));
+        }
+        match self.map.val_mut(pos - fixed)? {
+            Prop::Plain(v) => Some(core::mem::replace(v, value.clone())),
+            Prop::Getset(_) => None,
+        }
+    }
+
+    /// Run `edit`, which adds or removes hashed entries alone, and keep what compiled code sees of the
+    /// table right. The token of the receiver stays, so `edit` leaves the names it stands for alone.
+    fn edit_entries<T>(&mut self, edit: impl FnOnce(&mut Self) -> T) -> T {
+        let was_empty = self.map.is_empty();
+        let out = edit(self);
+        // Of the hashed entries, compiled code only sees whether there are any.
+        if self.map.is_empty() != was_empty {
+            #[cfg(target_pointer_width = "64")]
+            let token = self.direct.own_native;
+            self.expose();
+            #[cfg(target_pointer_width = "64")]
+            { self.direct.own_native = token; }
+        }
+        out
+    }
 }
 
 impl Context {
@@ -98,6 +128,134 @@ impl Context {
         })?
     }
 
+    /// Run `f` on `key` as a map or set stores it and its hash, when finding it runs no code of the
+    /// program: numbers, texts and objects that are known by their identity.
+    fn t_plain_key<T>(&self, key: &Value, f: impl FnOnce(&Value, u64) -> Option<T>) -> Option<T> {
+        match key.tag() {
+            abi::NUM | abi::INT => {
+                let key = access::number_key(self.rules(), key);
+                let hash = self.hash(&key).ok()?;
+                f(&key, hash)
+            }
+            abi::SHORT | abi::TEXT => f(key, self.hash(key).ok()?),
+            abi::REF if !self.keying_enabled() && matches!(key.table_kind(), Some(abi::OBJECT | abi::CLASS)) => {
+                f(key, super::super::arith::mix(key.word().bits))
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the hashed part of the map or set `t` holds every entry `key` can name, compared by the
+    /// default rules.
+    fn t_hashes_plainly(&self, t: &Table, key: &Value) -> bool {
+        matches!(t.kind, abi::MAP | abi::SET) && t.keys.is_nil()
+            && (!matches!(key.tag(), abi::NUM | abi::INT) || layout(t.kind, self.rules()) == Layout::Hashed)
+    }
+
+    /// What `read` makes of the own entry `key` of the map or set `on`, or of its absence, as
+    /// [`Context::raw_get`] finds it. None when that has to decide.
+    pub(in crate::managed::dynamic) fn t_quick_entry<T>(
+        &self, on: &Value, key: &Value, read: impl FnOnce(Option<&Value>) -> T,
+    ) -> Option<T> {
+        let me = on.handle()?;
+        self.t_plain_key(key, |key, hash| on.read_table(|t| {
+            if !self.t_hashes_plainly(t, key) { return None; }
+            match t.find(hash, |k| self.t_same(me, k, key)) {
+                Some(at) => t.plain_value(at, None).map(|v| read(Some(v))),
+                None => Some(read(None)),
+            }
+        })?)
+    }
+
+    /// Whether nothing the map or set `on` holds or inherits answers `hook`.
+    fn t_no_hook(&self, on: &Value, hook: Hook) -> bool {
+        if self.state().module.hooks[hook as usize] == abi::NONE { return true; }
+        let bit = 1u64 << (hook as u32);
+        let known = on.read_table(|t| t.proto.is_nil() && t.linear.is_empty()
+            && (!self.rules().has(Rules::PROTOTYPE_FIELD) || t.absent.get() & bit != 0));
+        known == Some(true) || self.hook(on, hook).is_none()
+    }
+
+    /// [`Context::contains`] for a map or set. None when that has to decide.
+    pub(in crate::managed::dynamic) fn t_quick_has(&self, on: &Value, key: &Value) -> Option<bool> {
+        let found = self.t_quick_entry(on, key, |v| v.is_some())?;
+        self.t_no_hook(on, Hook::Contains).then_some(found)
+    }
+
+    /// [`Context::set`] for a map or set, which gives the value it replaced for the caller to drop.
+    /// None, with nothing changed, when that has to decide.
+    pub(in crate::managed::dynamic) fn t_quick_set(&self, on: &Value, key: &Value, value: &Value) -> Option<Value> {
+        if !matches!(on.table_kind(), Some(abi::MAP | abi::SET))
+            || !self.t_no_hook(on, Hook::SetIndex) || !self.t_no_hook(on, Hook::SetMissing) { return None; }
+        self.t_quick_store(on, key, value)
+    }
+
+    /// [`Context::raw_set`] for a map or set, as [`Context::t_quick_set`].
+    ///
+    /// A new entry that is not named like a method of the library or a hook changes no lookup of
+    /// one, so the token that call sites know the receiver by stays (see `Context::library_version`),
+    /// as does what was found about its hooks. A watched table is left to the general store.
+    pub(in crate::managed::dynamic) fn t_quick_store(&self, on: &Value, key: &Value, value: &Value) -> Option<Value> {
+        let removes = self.rules().has(Rules::NIL_REMOVES);
+        if value.tag() == abi::HOLE || removes && (value.is_nil() || key.as_num().is_some_and(f64::is_nan)) { return None; }
+        let me = on.handle()?;
+        self.t_plain_key(key, |key, hash| on.edit_table(|t| {
+            if !self.t_hashes_plainly(t, key) || !t.replaceable() || t.scope { return None; }
+            if let Some(at) = t.find(hash, |k| self.t_same(me, k, key)) { return t.replace_found(at, value); }
+            // A map of few names of the program grows its fields along a shape.
+            let grows = t.map.is_empty() && t.kind == abi::MAP && self.name_hint(key).is_some();
+            if t.fixed.is_some() || grows || !t.map.try_reserve(1) { return None; }
+            let named = matches!(key.tag(), abi::TEXT | abi::SHORT) && self.t_names_library(hash);
+            t.edit_entries(|t| t.map.insert_new(hash, key.clone(), Prop::Plain(value.clone())));
+            if named {
+                t.unnamed = false;
+                t.absent.set(0);
+                #[cfg(target_pointer_width = "64")]
+                { t.direct.own_native = 0; }
+            }
+            Some(Value::NIL)
+        })?)
+    }
+
+    /// Remove the entry `key` of a map or set as [`Context::remove`] does: whether there was one.
+    /// None, with nothing changed, when that has to decide.
+    pub(in crate::managed::dynamic) fn t_quick_remove(&self, on: &Value, key: &Value) -> Option<bool> {
+        let me = on.handle()?;
+        // The entry drops after the table was let go of.
+        let entry = self.t_plain_key(key, |key, hash| on.edit_table(|t| {
+            if !self.t_hashes_plainly(t, key) || !t.replaceable() || t.flags & SEALED != 0 || t.scope || t.fixed.is_some() { return None; }
+            Some(t.edit_entries(|t| t.take(hash, |k| self.t_same(me, k, key))))
+        })?)?;
+        Some(entry.is_some())
+    }
+
+    /// Whether a name of this hash may be one the library gives containers or objects, or a hook.
+    pub(super) fn t_names_library(&self, hash: u64) -> bool {
+        let state = self.state();
+        state.library_names.get_or_init(|| {
+            let module = &state.module;
+            let methods = module.methods.iter()
+                .filter(|m| matches!(m.0, abi::ON_MAP | abi::ON_SET | abi::ON_FROZEN_SET | abi::ON_OBJECT)).map(|m| m.1);
+            let hooks = module.hooks.iter().copied().filter(|h| *h != abi::NONE);
+            let mut hashes: Vec<u64> = methods.chain(hooks).filter_map(|c| module.hints.get(c as usize)).map(|h| h.hash).collect();
+            hashes.sort_unstable();
+            hashes.dedup();
+            hashes.into_boxed_slice()
+        }).binary_search(&hash).is_ok()
+    }
+
+    /// Whether no entry of `on` is named like a method of the library. A look at the keys tells for a
+    /// small table. A large one is only known while [`Context::t_quick_store`] filled it.
+    #[cfg(target_pointer_width = "64")]
+    pub(super) fn t_unnamed(&self, on: &Value) -> bool {
+        const LOOKS: usize = 32;
+        let clear = |k: &Value| !k.is_text() || self.hash(k).is_ok_and(|h| !self.t_names_library(h));
+        let found = on.read_table(|t| t.unnamed || t.map.slots() + t.count() <= LOOKS && t.every_key().all(clear));
+        if found != Some(true) { return false; }
+        on.edit_table(|t| t.unnamed = true);
+        true
+    }
+
     /// The hash of a value as a key: an object answers by the `Hash` role of its class.
     pub(in crate::managed::dynamic) fn key_hash(&self, v: &Value) -> Res<u64> {
         match self.class_keying(v) {
@@ -112,5 +270,99 @@ impl Context {
             Some(k) => self.keyed_equal(&k, a, b),
             None => Ok(self.identical(a, b)),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::managed::dynamic::image::tests::{with_methods, with_names};
+
+    #[test]
+    fn quick_entries_agree_with_the_general_operations() {
+        let zero = Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest);
+        for rules in [zero, zero.with(Rules::NUMERIC_KEYS_UNIFY),
+            zero.with(Rules::NUMERIC_KEYS_UNIFY).with(Rules::PROTOTYPE_FIELD).with(Rules::FIELDS_ARE_KEYS).with(Rules::TEXT_KEYS)] {
+            with_names(rules, &[], |ctx| {
+                let map = ctx.new_table(Table::new(abi::MAP)).unwrap();
+                let object = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+                let owners = object.payload().unwrap().strong();
+                let mut keys = vec![Value::num(1.0), Value::num(-0.0), Value::num(f64::NAN), Value::num(0.5), Value::num(1e300),
+                    ctx.new_text("ab").unwrap(), ctx.new_text("a longer text").unwrap(), object.clone()];
+                keys.extend((100..200).map(|i| Value::num(f64::from(i) + 0.25)));
+                keys.extend((100..200).map(|i| Value::num(f64::from(i))));
+                let shape = |on: &Value| on.read_table(|t| t.direct.shape).unwrap();
+                let empty = shape(&map);
+                for (i, key) in keys.iter().enumerate() {
+                    assert_eq!(ctx.t_quick_entry(&map, key, |v| v.is_some()), Some(false));
+                    assert!(ctx.t_quick_set(&map, key, &Value::int(-1)).is_some());
+                    let old = ctx.t_quick_set(&map, key, &Value::int(i as i64)).unwrap();
+                    assert_eq!(old.as_index(), Some(-1));
+                    assert_eq!(ctx.raw_get(&map, key).unwrap().unwrap().as_index(), Some(i as i64));
+                    assert_eq!(ctx.t_quick_has(&map, key), Some(true));
+                }
+                assert_ne!(shape(&map), empty);
+                assert_eq!(ctx.length(&map).unwrap(), keys.len());
+                assert_eq!(ctx.t_quick_entry(&map, &Value::num(0.0), |v| v.and_then(Value::as_index)), Some(Some(1)));
+                ctx.set(&map, Value::num(0.5), Value::int(77)).unwrap();
+                assert_eq!(ctx.t_quick_entry(&map, &Value::num(0.5), |v| v.and_then(Value::as_index)), Some(Some(77)));
+                // Conversions and other kinds of receivers belong to the general operations.
+                let list = ctx.new_list(abi::LIST, Vec::new()).unwrap();
+                assert!(ctx.t_quick_entry(&map, &list, |_| ()).is_none());
+                assert!(ctx.t_quick_entry(&list, &Value::num(0.0), |_| ()).is_none());
+                assert!(ctx.t_quick_set(&object, &Value::num(0.0), &Value::NIL).is_none());
+                for key in &keys {
+                    assert_eq!(ctx.t_quick_remove(&map, key), Some(true));
+                    assert_eq!(ctx.t_quick_remove(&map, key), Some(false));
+                }
+                assert_eq!(shape(&map), empty);
+                drop(keys);
+                assert_eq!(object.payload().unwrap().strong(), owners);
+                map.with_table(|t| t.freeze());
+                assert!(ctx.t_quick_set(&map, &Value::num(3.0), &Value::NIL).is_none());
+                assert!(ctx.t_quick_remove(&map, &Value::num(3.0)).is_none());
+            });
+        }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn maps_share_a_method_until_an_entry_takes_its_name() {
+        let rules = Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
+            .with(Rules::PROTOTYPE_FIELD).with(Rules::FIELDS_ARE_KEYS).with(Rules::TEXT_KEYS);
+        let methods = [(abi::ON_MAP, 0, Intrinsic::MapGet as u32), (abi::ON_SET, 0, Intrinsic::MapHas as u32)];
+        with_methods(rules, &["fetch"], &methods, |ctx| {
+            let name = ctx.constant(0);
+            let make = |kind| ctx.new_table(Table::new(kind)).unwrap();
+            let token = |on: &Value| on.read_table(|t| t.direct.own_native).unwrap();
+            let (a, b, set) = (make(abi::MAP), make(abi::MAP), make(abi::SET));
+            for on in [&a, &b, &set] {
+                assert!(ctx.t_library_for_site(0, on, name).is_some());
+                assert_ne!(token(on), 0);
+            }
+            assert_eq!(token(&a), token(&b));
+            assert_ne!(token(&a), token(&set));
+            // Entries of other names come and go without a new lookup, and the map is not watched.
+            let (shared, other) = (token(&a), ctx.new_text("another text").unwrap());
+            for key in [Value::num(4.0), other] {
+                ctx.t_quick_set(&a, &key, &Value::int(1)).unwrap();
+                assert_eq!(token(&a), shared);
+                assert_eq!(ctx.t_quick_remove(&a, &key), Some(true));
+                assert_eq!(token(&a), shared);
+            }
+            assert_eq!(a.read_table(|t| t.flags & WATCHED), Some(0));
+            let key = ctx.new_text("fetch").unwrap();
+            ctx.t_quick_set(&a, &Value::num(4.0), &Value::int(1)).unwrap();
+            ctx.t_quick_set(&a, &key, &Value::int(1)).unwrap();
+            assert_eq!(token(&a), 0);
+            assert!(ctx.t_library_for_site(0, &a, name).is_none());
+            assert_eq!(token(&b), shared);
+            assert_eq!(ctx.t_quick_remove(&a, &key), Some(true));
+            assert!(ctx.t_library_for_site(0, &a, name).is_some());
+            // A general store of any text takes it away too.
+            ctx.raw_set(&a, key, Value::int(1)).unwrap();
+            assert_eq!(token(&a), 0);
+            assert!(ctx.t_library_for_site(0, &a, name).is_none());
+        });
     }
 }

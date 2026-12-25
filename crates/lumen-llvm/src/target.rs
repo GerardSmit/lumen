@@ -128,6 +128,14 @@ impl Module {
         }
     }
 
+    /// Whether the target is known to keep the low half of an integer first in memory.
+    pub fn little_endian(&self) -> bool {
+        let Some(triple) = self.target() else { return false };
+        let arch = triple.split('-').next().unwrap_or_default();
+        ["x86_64", "i386", "i586", "i686", "aarch64", "arm64", "wasm32", "wasm64", "riscv32", "riscv64"].contains(&arch)
+            || (arch.starts_with("armv") || arch.starts_with("thumbv")) && !arch.ends_with("eb")
+    }
+
     /// The architecture, OS and ABI LLVM was built to run on.
     pub fn host_triple(&self) -> String {
         // SAFETY: LLVM returns an owned message.

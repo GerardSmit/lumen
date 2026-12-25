@@ -87,6 +87,14 @@ pub(super) fn method_entry(b: &mut FunctionBuilder<'_>, ctx: Value, site: u32, s
     cache_entry::<abi::Method>(b, ctx, site.wrapping_sub(1), offset_of!(abi::CallStack, method_count), offset_of!(abi::CallStack, methods), slow)
 }
 
+/// The stack header and the record of the site whose one-based number is the I32 `site`.
+pub(super) fn record_of(b: &mut FunctionBuilder<'_>, ctx: Value, site: Value, slow: Block) -> (Value, Value) {
+    let one = b.iconst(Type::I32, 1);
+    let index = b.binary(Bin::Isub, site, one);
+    let index = b.convert(lumen_codegen::ConvOp::Uext, Type::I64, index);
+    cache_at::<abi::Method>(b, ctx, index, offset_of!(abi::CallStack, method_count), offset_of!(abi::CallStack, methods), slow)
+}
+
 /// The [`abi::Method`] record of site `site` when it holds for the table whose view is `view`:
 /// the view has the shape and prototype the record names, no table the lookup read changed
 /// since, and the I32 at `kind` in the record is not zero. Otherwise control goes to `slow`.

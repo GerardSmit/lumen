@@ -403,7 +403,9 @@ serve all of them:
   the record's shape and prototype (`Direct::proto`, set only when the shape names all its own fields)
   while the count of changes is the record's gets the function without the service. A value without
   fields of its own (a text, a list, a map) finds the methods of its kind first. Where fields are keys
-  that holds for a table without keyed entries, unless the language has prototypes.
+  that holds for a table without keyed entries, unless the language has prototypes. There a map or set is
+  known by a token in its view (`Direct::own_native`), which all of them without a prototype and without an
+  entry named like a library method share. A store of such a name takes the token away; other stores keep it.
 - **Global reads.** The service keeps what a global held, by the constant that names it, in an
   `abi::Global` record that `abi::CallStack::globals` points to. Every change to the globals table counts in
   `table::writes()`; native code takes the value from the record while the count is the one it was kept
@@ -430,26 +432,49 @@ serve all of them:
 - **Added fields.** Adding a field that a name hint already found to be a plain add for objects of that
   prototype grows the object's shape directly. The hint also keeps the shape that add started from and
   the shape it led to. An object of that prototype with the same shape takes the next one in a single
-  step, without looking anything up. A table that starts growing its fields gets room for four. Its
-  entries outside a shape are allocated with the first of them.
+  step, without looking anything up. The store's site learns the step too: its `abi::Method` record has
+  a zero slot, the shape before, the prototype, the count of changes, and the shape after with the slot
+  in its function word. Native code (`dynamic/body/added.rs`) then adds the field itself where the view
+  offers room (`Direct::field_room`), and changes what the table keeps through `Direct::grown`. The view
+  offers none for a watched, closed, frozen, sealed or weak table, so no change escapes a count. What a
+  table notes about names it lacks holds for the shape it was noted at only.
+  A table that starts growing its fields gets room for four. Its entries outside a shape are allocated
+  with the first of them.
+- **Spare tables.** The table of a dying object that held nothing but a prototype and fields is emptied
+  and kept, with the storage of its fields, in the context (`table::Spares`). Constructions and literals
+  take one before they ask for memory. A table counts no owner of a shape that grows (`table::Held`),
+  since the program keeps those until it ends. The construction kept for a class remembers how much room
+  its instances came to need.
 - **Own fields under roles.** Where fields go through roles, an object's own field still answers first when
   its holder takes over no reads or writes and has no members. A member flagged `OWN_MEMBER` stands for the
   receiver's own entry, so it does not count as one. No site caches this answer, since the holder can
   change.
 - **Call sites.** A `Call` with fixed arguments that wants one result or none has a number
-  (`Service::CallSite`). The site keeps the closure it called last when that closure takes plain parameters
+  (`Service::CallSite`). For calls that reach the runtime the site keeps the closure it called last when that closure takes plain parameters
   (no defaults, varargs or generator). While the site calls it again, the runtime pushes the activation and
   calls its body directly, without the checks of a general call. A site that changed callee four times
   stays with the general call.
 - **Direct calls in native code.** The activations live in C-layout records (`abi::CallStack`,
-  `abi::Frame`) that the context's first word points to, and every learned site has an `abi::Site`
-  record. A call site calls one helper per argument count (`dynamic/direct.rs`), defined once per
-  module. Where the site's record names the closure in the callee register and the arguments fill the
-  callee's parameters, the helper checks the stack room and a budget of nested direct calls, pushes the
-  frame, moves the arguments, and calls the body itself. A body that returned one value is popped there
-  too: the value is moved, the body cleared the other registers. A site that did not learn the closure goes to
+  `abi::Frame`) that the context's first word points to, and every function has an `abi::Callee`
+  record: its body, its registers and how many arguments it takes as they are. A call site calls one
+  helper per argument count (`dynamic/direct.rs`), defined once per module. A plain closure, with nothing
+  bound to it and no defaults of its own, names its function in its view (`abi::closure_marker`), so a
+  site that sees many functions enters each of them as fast as a site that sees one. When the function
+  accepts the arguments, the helper checks the stack room and a budget of nested direct calls, pushes the
+  frame, moves the arguments, and calls the body itself. A receiver that nothing reads after the call
+  moves too. A body that returned one value is popped there
+  too: the value is moved, the body cleared the other registers. Any other callee goes to
   `Service::CallSite`; the last reference to an object, a frame marked for a trace and every other status
   go to `Service::Leave`. The runtime refills the budget whenever it measures the native stack.
+- **Twins at the entry.** A call site that knows its function calls the numeric twin itself. Everyone
+  else (a site with many callees, a built-in that calls back, the runtime) enters the general body. A body
+  that loops or allocates an object therefore tries its own twin first (`twin::ENTRY`) when its parameters
+  and captures fit, and returns the result as a body does. The entry counts its failures apart from the
+  call sites.
+- **Calls begun at the lookup.** When the function of a call to a twin is looked up on the receiver right
+  before the argument copies, the call begins at that `GetField` (`Pack::method`): the receiver, the
+  method record and the function are checked once, and a hit neither counts an owner of the function nor
+  writes the registers the skipped instructions set. A miss runs the lookup and tries again at the copies.
 - **Last reads.** `ir::live::Ends` tells, per instruction, which registers no path reads again (never
   a parameter or a named local). A `Copy` from such a register moves the value and leaves the source
   NIL, and a direct call whose argument registers end there moves the arguments into the callee, so

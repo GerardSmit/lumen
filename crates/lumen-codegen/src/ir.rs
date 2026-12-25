@@ -1373,6 +1373,18 @@ impl Function {
         }
     }
 
+    /// The same function in no more memory than it needs, for one that waits. What this one had is given back.
+    pub fn at_rest(self) -> Function {
+        let exact = self.clone();
+        self.give_back();
+        exact
+    }
+
+    /// Free what [`Function::give_back`] kept.
+    pub fn release_spares() {
+        drop(std::mem::take(&mut *SPARE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)));
+    }
+
     fn clear(&mut self) {
         let mut blocks = std::mem::take(&mut self.blocks);
         for b in &mut blocks {

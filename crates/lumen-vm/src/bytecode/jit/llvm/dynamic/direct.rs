@@ -1,7 +1,8 @@
-//! Calls compiled code makes itself. One helper per argument count enters the closure a call site
-//! learned (see [`abi::Site`]): it pushes the activation on the call stack the context's first word
+//! Calls compiled code makes itself. One helper per argument count enters any plain closure
+//! whose function takes that many arguments as they are (see [`abi::Callee`]), however many
+//! functions the call site sees. It pushes the activation on the call stack the context's first word
 //! points to, moves the arguments, calls the body, and pops the activation again when the body
-//! returned one value. Everything else goes to the runtime: a call the site did not learn to
+//! returned one value. Everything else goes to the runtime: a call it cannot enter to
 //! [`Service::CallSite`], a body that ended otherwise to [`Service::Leave`]. Constructions run
 //! the body of the initializer [`Service::ConstructEnter`] pushes in the same way.
 use super::program::{body_signature, Build, Refs};
@@ -16,27 +17,36 @@ pub(super) const ARGS: u32 = 8;
 
 /// `(context, registers, a, c, imm)`: the operands of [`Service::CallSite`] but `b`, which the
 /// helper's argument count gives.
-fn signature() -> Signature {
+pub(super) fn signature() -> Signature {
     Signature::new(vec![Type::I64, Type::I64, Type::I32, Type::I32, Type::I32], vec![Type::I32])
 }
 
 /// Helpers that move the arguments come after those that copy them, those of constructions after
-/// both, and those of calls with a receiver last.
+/// both, then those of calls with a receiver, and those that move that receiver last.
 const HANDS: u32 = 16;
 const MAKES: u32 = 32;
 const RECEIVES: u32 = 48;
+const TAKES: u32 = 80;
+
+/// What is in the register before the closure: nothing of the call, or its receiver, which a callee
+/// that takes it gets first. It gets a copy, or the value itself when nothing reads that register
+/// after the call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Receiver { None, Copied, Moved }
+
+fn variant(count: u32, hands: bool, receiver: Receiver) -> u32 {
+    let base = match receiver { Receiver::None => 0, Receiver::Copied => RECEIVES, Receiver::Moved => TAKES };
+    base + count + if hands { HANDS } else { 0 }
+}
 
 /// The helper for calls with `count` arguments, defined on first use. It makes the call as
 /// [`Service::CallSite`] does and returns its status. With `hands` it moves the closure and the
-/// arguments out of the caller's registers, which nothing reads after the call. With `receives`
-/// the call has a receiver, in the register before the closure, which a callee that takes it gets
-/// first.
+/// arguments out of the caller's registers, which nothing reads after the call.
 pub(super) fn helper(
-    build: &mut Build<'_>, b: &mut FunctionBuilder<'_>, refs: &mut Refs, count: u32, hands: bool, receives: bool,
+    build: &mut Build<'_>, b: &mut FunctionBuilder<'_>, refs: &mut Refs, count: u32, hands: bool, receiver: Receiver,
 ) -> Result<FuncRef, String> {
-    let variant = count + if hands { HANDS } else { 0 } + if receives { RECEIVES } else { 0 };
-    let id = DIRECT + variant;
-    build.reference(b, refs, id, signature(), |build, _| define(build, count, hands, receives, id))
+    let id = DIRECT + variant(count, hands, receiver);
+    build.reference(b, refs, id, signature(), |build, _| define(build, count, hands, receiver, id))
 }
 
 /// The helper for constructions with `count` arguments, defined on first use. It makes the
@@ -128,40 +138,147 @@ pub(super) fn release(b: &mut FunctionBuilder<'_>, clear: FuncRef, ctx: Value, r
     b.switch_to_block(done);
 }
 
-/// Whether the object `bits` is `identical` to the closure `function` that a site learned, or another
-/// one of the same function: all that `record` says is the same for each of those.
-fn same_function(b: &mut FunctionBuilder<'_>, identical: Value, function: Value, record: Value, bits: Value) -> Value {
-    let [ask, look, done] = std::array::from_fn(|_| b.create_block());
-    let same = b.append_block_param(done, Type::I32);
-    let (yes, no) = (b.iconst(Type::I32, 1), b.iconst(Type::I32, 0));
-    b.brif(identical, done, &[yes], ask, &[]);
-    b.switch_to_block(ask);
+/// The function index of the closure `bits`. Control goes to `other` when it is another object, or
+/// a closure with something bound to it or defaults of its own.
+fn function_of(b: &mut FunctionBuilder<'_>, bits: Value, other: Block) -> Value {
     let view = b.load(MemKind::I64, bits, abi::VIEW_OFFSET as i32);
+    // A cell has an odd view, which is no address.
     let (one, zero) = (b.iconst(Type::I64, 1), b.iconst(Type::I64, 0));
-    // A cell has an odd view, and an identity alone is odd too.
-    let either = b.binary(Bin::Bor, function, view);
-    let aligned = b.binary(Bin::Band, either, one);
-    let tests = [b.icmp(IntCC::Ne, view, zero), b.icmp(IntCC::Ne, function, zero), b.icmp(IntCC::Eq, aligned, zero)];
-    let known = emit::all(b, &tests);
-    b.brif(known, look, &[], done, &[no]);
-    b.switch_to_block(look);
+    let odd = b.binary(Bin::Band, view, one);
+    let aligned = b.icmp(IntCC::Eq, odd, zero);
+    check(b, aligned, other);
     let marker = b.load(MemKind::I64, view, field(offset_of!(abi::Direct, length)));
-    let info = b.load(MemKind::I64U32, record, field(offset_of!(abi::Site, info)));
-    let unit = b.iconst(Type::I64, 32);
-    let unit = b.binary(Bin::Ushr, marker, unit);
     let low = b.convert(ConvOp::Wrap, Type::I32, marker);
     let mask = b.iconst(Type::I32, i64::from(0xffff_u32));
     let low = b.binary(Bin::Band, low, mask);
-    let is_closure = b.iconst(Type::I32, i64::from(abi::closure_marker(0, 0) as u32));
-    let tests = [b.icmp(IntCC::Eq, unit, info), b.icmp(IntCC::Eq, low, is_closure)];
-    let is = emit::all(b, &tests);
-    b.jump(done, &[is]);
-    b.switch_to_block(done);
-    same
+    let expected = b.iconst(Type::I32, i64::from(abi::closure_marker(0, 0) as u32));
+    let closure = b.icmp(IntCC::Eq, low, expected);
+    check(b, closure, other);
+    let half = b.iconst(Type::I64, 32);
+    b.binary(Bin::Ushr, marker, half)
 }
 
-fn define(build: &mut Build<'_>, count: u32, hands: bool, receives: bool, id: u32) -> Result<(), String> {
-    let name = format!("direct_call_{count}{}{}", if hands { "_moved" } else { "" }, if receives { "_received" } else { "" });
+/// Whether `given` arguments (an I32) fill the parameters of the function `record` describes: at
+/// least as many as it asks for and no more than it has, in one comparison.
+fn accepts(b: &mut FunctionBuilder<'_>, record: Value, given: Value) -> Value {
+    let least = b.load(MemKind::I32, record, field(offset_of!(abi::Callee, least)));
+    let span = b.load(MemKind::I32, record, field(offset_of!(abi::Callee, span)));
+    let over = b.binary(Bin::Isub, given, least);
+    b.icmp(IntCC::Ule, over, span)
+}
+
+/// The [`abi::Site`] record of call site `site`. Control goes to `missed` when it has none.
+fn site_record(b: &mut FunctionBuilder<'_>, stack: Value, site: Value, missed: Block) -> Value {
+    let known = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, site_count)));
+    let index = b.convert(ConvOp::Uext, Type::I64, site);
+    let one = b.iconst(Type::I64, 1);
+    let index = b.binary(Bin::Isub, index, one);
+    let kept = b.icmp(IntCC::Ult, index, known);
+    check(b, kept, missed);
+    let sites = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, sites)));
+    let bytes = b.iconst(Type::I64, size_of::<abi::Site>() as i64);
+    let skip = b.binary(Bin::Imul, index, bytes);
+    b.binary(Bin::Iadd, sites, skip)
+}
+
+/// A call whose closure is plain and whose function `record` describes.
+struct Quick {
+    ctx: Value, regs: Value, stack: Value, record: Value, a: Value, c: Value,
+    callee: Value, clear: FuncRef, count: u32, hands: bool, receiver: Receiver,
+}
+
+/// Try the [`abi::Callee::quick`] entry, and finish the call when it gives a result. Otherwise everything is as
+/// before, and control goes on.
+fn quick_call(b: &mut FunctionBuilder<'_>, q: &Quick) {
+    let [usual, finish] = std::array::from_fn(|_| b.create_block());
+    let word = b.iconst(Type::I64, i64::from(abi::WORD_BYTES));
+    let (zero, none) = (b.iconst(Type::I64, 0), b.iconst(Type::I32, 0));
+    let entry = b.load(MemKind::I64, q.record, field(offset_of!(abi::Callee, quick)));
+    let exists = b.icmp(IntCC::Ne, entry, zero);
+    check(b, exists, usual);
+    let passes = b.load(MemKind::I32, q.record, field(offset_of!(abi::Callee, passes)));
+    let takes = b.icmp(IntCC::Ne, passes, none);
+    let given = b.iconst(Type::I32, i64::from(q.count));
+    let given = b.binary(Bin::Iadd, given, takes);
+    let wanted = b.load(MemKind::I32, q.record, field(offset_of!(abi::Callee, quick_given)));
+    let fills = b.icmp(IntCC::Eq, given, wanted);
+    check(b, fills, usual);
+    let before = b.binary(Bin::Isub, q.callee, word);
+    let after = b.binary(Bin::Iadd, q.callee, word);
+    let first = if q.receiver == Receiver::None {
+        let alone = b.icmp(IntCC::Eq, passes, none);
+        check(b, alone, usual);
+        after
+    } else {
+        // The closure goes before the receiver, which is then next to the arguments.
+        exchange(b, takes, before, q.callee);
+        b.select(takes, q.callee, after)
+    };
+    let sig = b.func.import_signature(super::body::quick_signature());
+    let tag = b.call_indirect(sig, entry, &[q.ctx, first])[0];
+    if q.receiver != Receiver::None { exchange(b, takes, before, q.callee); }
+    let no = b.iconst(Type::I32, i64::from(abi::NO_RESULT as i32));
+    let hit = b.icmp(IntCC::Ne, tag, no);
+    b.brif(hit, finish, &[], usual, &[]);
+
+    b.switch_to_block(finish);
+    let bits = b.load(MemKind::I64, q.stack, field(offset_of!(abi::CallStack, result)));
+    let let_go = |b: &mut FunctionBuilder<'_>, at: i64| {
+        let (index, offset) = (b.iconst(Type::I32, at), b.iconst(Type::I64, at * i64::from(abi::WORD_BYTES)));
+        let (index, cell) = (b.binary(Bin::Iadd, q.a, index), b.binary(Bin::Iadd, q.callee, offset));
+        release(b, q.clear, q.ctx, q.regs, index, cell);
+        b.store(MemKind::I64, cell, zero, 0);
+        b.store(MemKind::I64, cell, zero, abi::BITS_OFFSET as i32);
+    };
+    if q.hands { for i in 1..=q.count { let_go(b, i64::from(i)); } }
+    if q.receiver == Receiver::Moved {
+        // Only a callee that takes the receiver takes it out of its register.
+        let (yes, done) = (b.create_block(), b.create_block());
+        b.brif(takes, yes, &[], done, &[]);
+        b.switch_to_block(yes);
+        let_go(b, -1);
+        b.jump(done, &[]);
+        b.switch_to_block(done);
+    }
+    let mask = b.iconst(Type::I32, i64::from(abi::RECEIVER - 1));
+    let want = b.binary(Bin::Band, q.c, mask);
+    let two = b.iconst(Type::I32, 2);
+    let wants = b.icmp(IntCC::Eq, want, two);
+    let (put, drop, done) = (b.create_block(), b.create_block(), b.create_block());
+    b.brif(wants, put, &[], drop, &[]);
+    b.switch_to_block(drop);
+    if q.hands { let_go(b, 0); }
+    b.jump(done, &[]);
+    b.switch_to_block(put);
+    release(b, q.clear, q.ctx, q.regs, q.a, q.callee);
+    b.store(MemKind::I32, q.callee, tag, abi::TAG_OFFSET as i32);
+    b.store(MemKind::I32, q.callee, none, abi::AUX_OFFSET as i32);
+    b.store(MemKind::I64, q.callee, bits, abi::BITS_OFFSET as i32);
+    b.jump(done, &[]);
+    b.switch_to_block(done);
+    let ok = b.iconst(Type::I32, i64::from(aot_abi::OK));
+    b.ret(&[ok]);
+    b.switch_to_block(usual);
+}
+
+/// Exchange the words at `x` and `y` when `when` holds.
+fn exchange(b: &mut FunctionBuilder<'_>, when: Value, x: Value, y: Value) {
+    let (yes, done) = (b.create_block(), b.create_block());
+    b.brif(when, yes, &[], done, &[]);
+    b.switch_to_block(yes);
+    for offset in [0, abi::BITS_OFFSET as i32] {
+        let (p, q) = (b.load(MemKind::I64, x, offset), b.load(MemKind::I64, y, offset));
+        b.store(MemKind::I64, x, q, offset);
+        b.store(MemKind::I64, y, p, offset);
+    }
+    b.jump(done, &[]);
+    b.switch_to_block(done);
+}
+
+fn define(build: &mut Build<'_>, count: u32, hands: bool, receiver: Receiver, id: u32) -> Result<(), String> {
+    let receives = receiver != Receiver::None;
+    let suffix = match receiver { Receiver::None => "", Receiver::Copied => "_received", Receiver::Moved => "_given" };
+    let name = format!("direct_call_{count}{}{suffix}", if hands { "_moved" } else { "" });
     let mut f = Function::new(&name, signature());
     let mut b = FunctionBuilder::new(&mut f);
     let entry = b.create_entry_block();
@@ -177,7 +294,7 @@ fn define(build: &mut Build<'_>, count: u32, hands: bool, receives: bool, id: u3
     let operands = b.iconst(Type::I32, i64::from(count + 1));
     let word = b.iconst(Type::I64, i64::from(abi::WORD_BYTES));
 
-    // The closure, its arguments and the site's record.
+    // The closure, its arguments and the record of its function.
     let wide = b.convert(ConvOp::Uext, Type::I64, a);
     let skip = b.binary(Bin::Imul, wide, word);
     let callee = b.binary(Bin::Iadd, regs, skip);
@@ -192,40 +309,38 @@ fn define(build: &mut Build<'_>, count: u32, hands: bool, receives: bool, id: u3
         tags.push(tag);
     }
     let stack = b.load(MemKind::I64, ctx, 0);
-    let known = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, site_count)));
-    let index = b.convert(ConvOp::Uext, Type::I64, site);
-    let index = b.binary(Bin::Isub, index, one);
-    tests.push(b.icmp(IntCC::Ult, index, known));
     let guard = emit::all(&mut b, &tests);
     check(&mut b, guard, missed);
 
-    let sites = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, sites)));
-    let record_bytes = b.iconst(Type::I64, size_of::<abi::Site>() as i64);
-    let skip = b.binary(Bin::Imul, index, record_bytes);
-    let record = b.binary(Bin::Iadd, sites, skip);
-    let function = b.load(MemKind::I64, record, field(offset_of!(abi::Site, function)));
     let bits = b.load(MemKind::I64, callee, abi::BITS_OFFSET as i32);
-    let identical = b.icmp(IntCC::Eq, function, bits);
-    let same = same_function(&mut b, identical, function, record, bits);
-    if count == 1 {
-        let used = [abi::Intrinsic::NumberOf, abi::Intrinsic::ToNumber].into_iter().any(|id| build.uses.has(id));
-        let numbers = used && build.sets.iter().all(|rules| rules.has(abi::Rules::COERCES_TO_NUMBER));
-        let extension: Option<super::native::Conversion> = if build.sets.iter().all(|rules| rules.has(abi::Rules::DISTINCT_BIGINTS))
-            && (used || build.uses.has(abi::Intrinsic::ToBig)) {
-            Some(super::big::convert_argument)
-        } else { None };
-        if numbers || extension.is_some() {
-            let (ordinary, conversion) = (b.create_block(), b.create_block());
-            b.brif(same, ordinary, &[], conversion, &[]);
-            b.switch_to_block(conversion);
-            super::native::convert_call(&mut b, stack, record, callee, bits, c, tags[0], numbers, extension, missed);
-            b.switch_to_block(ordinary);
-        }
-    }
+    let used = [abi::Intrinsic::NumberOf, abi::Intrinsic::ToNumber].into_iter().any(|id| build.uses.has(id));
+    let numbers = used && build.sets.iter().all(|rules| rules.has(abi::Rules::COERCES_TO_NUMBER));
+    let extension: Option<super::native::Conversion> = if build.sets.iter().all(|rules| rules.has(abi::Rules::DISTINCT_BIGINTS))
+        && (used || build.uses.has(abi::Intrinsic::ToBig)) {
+        Some(super::big::convert_argument)
+    } else { None };
+    let which = if count == 1 && (numbers || extension.is_some()) {
+        // An object that is no plain closure can stand for a conversion, which the site knows.
+        let (closure, other) = (b.create_block(), b.create_block());
+        let which = function_of(&mut b, bits, other);
+        b.jump(closure, &[]);
+        b.switch_to_block(other);
+        let record = site_record(&mut b, stack, site, missed);
+        super::native::convert_call(&mut b, stack, record, callee, bits, c, tags[0], numbers, extension, missed);
+        b.switch_to_block(closure);
+        which
+    } else {
+        function_of(&mut b, bits, missed)
+    };
+    let callees = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, callees)));
+    let record_bytes = b.iconst(Type::I64, size_of::<abi::Callee>() as i64);
+    let skip = b.binary(Bin::Imul, which, record_bytes);
+    let record = b.binary(Bin::Iadd, callees, skip);
+    quick_call(&mut b, &Quick { ctx, regs, stack, record, a, c, callee, clear, count, hands, receiver });
     let budget = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, budget)));
     let budgeted = b.icmp(IntCC::Ne, budget, zero);
     let top = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, top)));
-    let size = b.load(MemKind::I32, record, field(offset_of!(abi::Site, size)));
+    let size = b.load(MemKind::I32, record, field(offset_of!(abi::Callee, size)));
     let size = b.convert(ConvOp::Uext, Type::I64, size);
     let next = b.binary(Bin::Iadd, top, size);
     let end = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, end)));
@@ -233,30 +348,37 @@ fn define(build: &mut Build<'_>, count: u32, hands: bool, receives: bool, id: u3
     let depth = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, depth)));
     let room = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, room)));
     let spare = b.icmp(IntCC::Ult, depth, room);
-    // A callee that takes the receiver only from a call that has one, which is no hole.
-    let passes = b.load(MemKind::I32, record, field(offset_of!(abi::Site, passes)));
     let none32 = b.iconst(Type::I32, 0);
-    let receiver = b.binary(Bin::Isub, callee, word);
-    let taken = if receives {
-        let tag = b.load(MemKind::I32, receiver, abi::TAG_OFFSET as i32);
+    let before = b.binary(Bin::Isub, callee, word);
+    let given = b.iconst(Type::I32, i64::from(count));
+    let mut tests = vec![budgeted, fits, spare];
+    // A callee takes the receiver only from a call that has one, which is no hole.
+    let (passes, given) = if receives {
+        let passes = b.load(MemKind::I32, record, field(offset_of!(abi::Callee, passes)));
+        let tag = b.load(MemKind::I32, before, abi::TAG_OFFSET as i32);
         let (absent, present) = (b.icmp(IntCC::Eq, passes, none32), b.icmp(IntCC::Ne, tag, hole));
-        b.binary(Bin::Bor, absent, present)
+        tests.push(b.binary(Bin::Bor, absent, present));
+        (Some(passes), b.binary(Bin::Iadd, given, passes))
     } else {
-        b.icmp(IntCC::Eq, passes, none32)
+        (None, given)
     };
-    let guard = emit::all(&mut b, &[same, budgeted, fits, spare, taken]);
+    tests.push(accepts(&mut b, record, given));
+    let guard = emit::all(&mut b, &tests);
     check(&mut b, guard, missed);
 
-    // Push the activation. The caller's record says where the results go, for a callee that suspends.
+    // Push the activation. The caller's record says where the results go, for a callee that
+    // suspends. No callee does in a program without suspensions inside a call.
     let frames = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, frames)));
     let frame_bytes = b.iconst(Type::I64, size_of::<abi::Frame>() as i64);
     let skip = b.binary(Bin::Imul, depth, frame_bytes);
     let frame = b.binary(Bin::Iadd, frames, skip);
-    let caller = b.binary(Bin::Isub, frame, frame_bytes);
     let mask = b.iconst(Type::I32, i64::from(abi::RECEIVER - 1));
     let want = b.binary(Bin::Band, c, mask);
-    b.store(MemKind::I32, caller, a, field(offset_of!(abi::Frame, dest)));
-    b.store(MemKind::I32, caller, want, field(offset_of!(abi::Frame, want)));
+    if build.ir.suspends {
+        let caller = b.binary(Bin::Isub, frame, frame_bytes);
+        b.store(MemKind::I32, caller, a, field(offset_of!(abi::Frame, dest)));
+        b.store(MemKind::I32, caller, want, field(offset_of!(abi::Frame, want)));
+    }
     let head = b.load(MemKind::I64, callee, 0);
     if hands {
         b.store(MemKind::I64, callee, zero, 0);
@@ -272,9 +394,7 @@ fn define(build: &mut Build<'_>, count: u32, hands: bool, receives: bool, id: u3
     b.store(MemKind::I64, frame, zero, target + abi::BITS_OFFSET as i32);
     let base = b.convert(ConvOp::Wrap, Type::I32, top);
     let none = b.iconst(Type::I32, 0);
-    let given = b.iconst(Type::I32, i64::from(count));
-    let given = if receives { b.binary(Bin::Iadd, given, passes) } else { given };
-    let info = b.load(MemKind::I32, record, field(offset_of!(abi::Site, info)));
+    let info = b.convert(ConvOp::Wrap, Type::I32, which);
     for (offset, value) in [
         (offset_of!(abi::Frame, base), base), (offset_of!(abi::Frame, varargs), none), (offset_of!(abi::Frame, given), given),
         (offset_of!(abi::Frame, info), info), (offset_of!(abi::Frame, dest), none), (offset_of!(abi::Frame, want), none),
@@ -290,14 +410,19 @@ fn define(build: &mut Build<'_>, count: u32, hands: bool, receives: bool, id: u3
     let skip = b.binary(Bin::Imul, top, word);
     let own = b.binary(Bin::Iadd, cells, skip);
     // The receiver goes first, and the arguments after it.
-    let into = if receives {
+    let into = if let Some(passes) = passes {
         let (copy, copied) = (b.create_block(), b.create_block());
         let takes = b.icmp(IntCC::Ne, passes, none32);
         b.brif(takes, copy, &[], copied, &[]);
         b.switch_to_block(copy);
-        let (head, bits) = (b.load(MemKind::I64, receiver, 0), b.load(MemKind::I64, receiver, abi::BITS_OFFSET as i32));
-        let tag = b.load(MemKind::I32, receiver, abi::TAG_OFFSET as i32);
-        retain(&mut b, tag, bits);
+        let (head, bits) = (b.load(MemKind::I64, before, 0), b.load(MemKind::I64, before, abi::BITS_OFFSET as i32));
+        if receiver == Receiver::Moved {
+            b.store(MemKind::I64, before, zero, 0);
+            b.store(MemKind::I64, before, zero, abi::BITS_OFFSET as i32);
+        } else {
+            let tag = b.load(MemKind::I32, before, abi::TAG_OFFSET as i32);
+            retain(&mut b, tag, bits);
+        }
         b.store(MemKind::I64, own, head, 0);
         b.store(MemKind::I64, own, bits, abi::BITS_OFFSET as i32);
         b.jump(copied, &[]);
@@ -322,7 +447,7 @@ fn define(build: &mut Build<'_>, count: u32, hands: bool, receives: bool, id: u3
         b.store(MemKind::I64, into, bits, to + abi::BITS_OFFSET as i32);
     }
 
-    let body = b.load(MemKind::I64, record, field(offset_of!(abi::Site, body)));
+    let body = b.load(MemKind::I64, record, field(offset_of!(abi::Callee, body)));
     let body_sig = b.func.import_signature(body_signature());
     let start = b.iconst(Type::I32, 0);
     // The callee records its own rule set; the caller's is back for what follows here and after.
@@ -504,4 +629,75 @@ fn define_construction(build: &mut Build<'_>, count: u32, id: u32) -> Result<(),
     b.ret(&[status]);
     b.finish();
     build.module.define_local(id, &f, &[0, 1], &[], 0, true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lumen_codegen::interp::{run, BufferEnv, Env};
+
+    #[test]
+    fn helpers_of_every_kind_of_call_have_their_own_number() {
+        let mut seen = std::collections::BTreeSet::new();
+        for count in 0..=ARGS {
+            assert!(seen.insert(MAKES + count));
+            for hands in [false, true] {
+                for receiver in [Receiver::None, Receiver::Copied, Receiver::Moved] {
+                    assert!(seen.insert(variant(count, hands, receiver)), "{count} {hands} {receiver:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn any_plain_closure_names_its_function_and_nothing_else_does() {
+        let mut f = Function::new("function", Signature::new(vec![Type::I64], vec![Type::I64]));
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let bits = b.block_params(entry)[0];
+        let other = b.create_block();
+        let index = function_of(&mut b, bits, other);
+        b.ret(&[index]);
+        b.switch_to_block(other);
+        let none = b.iconst(Type::I64, -1);
+        b.ret(&[none]);
+        b.finish();
+        lumen_codegen::verify::verify(&f).unwrap();
+        let mut env = BufferEnv { mem: vec![0; 256] };
+        env.store(32 + u64::from(abi::VIEW_OFFSET), 8, 96);
+        let marker = 96 + offset_of!(abi::Direct, length) as u64;
+        for (index, captures) in [(0, 0), (7, 2), (70_000, u16::MAX)] {
+            env.store(marker, 8, abi::closure_marker(index, captures));
+            assert_eq!(run(&f, &mut env, &[32]).unwrap(), [u64::from(index)]);
+        }
+        for invalid in [0, abi::PACKED_VIEW, 192] {
+            env.store(marker, 8, invalid);
+            assert_eq!(run(&f, &mut env, &[32]).unwrap(), [u64::MAX]);
+        }
+        // The view of a cell is odd and never read.
+        env.store(32 + u64::from(abi::VIEW_OFFSET), 8, 4097);
+        assert_eq!(run(&f, &mut env, &[32]).unwrap(), [u64::MAX]);
+    }
+
+    #[test]
+    fn a_record_accepts_its_range_of_arguments() {
+        let mut f = Function::new("accepts", Signature::new(vec![Type::I64, Type::I32], vec![Type::I32]));
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let (record, given) = (b.block_params(entry)[0], b.block_params(entry)[1]);
+        let fits = accepts(&mut b, record, given);
+        b.ret(&[fits]);
+        b.finish();
+        lumen_codegen::verify::verify(&f).unwrap();
+        let mut env = BufferEnv { mem: vec![0; 64] };
+        let none = abi::Callee::NONE;
+        for (least, span) in [(0, 0), (0, 2), (1, 2), (3, 0), (none.least, none.span)] {
+            env.store(8 + offset_of!(abi::Callee, least) as u64, 4, u64::from(least));
+            env.store(8 + offset_of!(abi::Callee, span) as u64, 4, u64::from(span));
+            for given in 0..=ARGS + 1 {
+                let expected = least <= given && given - least <= span;
+                assert_eq!(run(&f, &mut env, &[8, u64::from(given)]).unwrap(), [u64::from(expected)], "{given} of {least}+{span}");
+            }
+        }
+    }
 }

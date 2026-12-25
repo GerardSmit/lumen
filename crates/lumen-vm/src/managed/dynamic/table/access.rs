@@ -101,7 +101,7 @@ fn same_key(stored: &Value, key: &Value) -> bool {
     stored.with_text(|x| key.with_text(|y| x.bytes() == y.bytes())).flatten() == Some(true)
 }
 
-fn number_key(rules: Rules, key: &Value) -> Value {
+pub(super) fn number_key(rules: Rules, key: &Value) -> Value {
     let Some(n) = key.as_num() else { return key.clone() };
     if rules.has(Rules::NUMERIC_KEYS_UNIFY) {
         if let Some(i) = Value::num(n).as_index() { return Value::int(i); }
@@ -1192,9 +1192,9 @@ impl Context {
         &self, kind: u32, count: usize, r: &Regs, base: u32,
     ) -> Res<Option<Value>> {
         let Some(shape) = self.t_literal_shape(kind, count, r, base) else { return Ok(None) };
-        let values = (0..count).map(|i| r.get(base + 2 * i as u32 + 1));
-        let Some(fixed) = Fixed::filled(shape, values) else { return self.exhausted() };
-        self.new_table_with(kind, |t| t.use_fixed(fixed)).map(Some)
+        let mut table = self.fielded_table(kind, &shape, count)?;
+        table.fill((0..count).map(|i| r.get(base + 2 * i as u32 + 1)));
+        self.new_boxed_table(table).map(Some)
     }
 
     /// Resolve the complete layout before reserving slots or cloning register values.
@@ -1256,8 +1256,8 @@ impl Context {
                 || t.flags & (READONLY | SEALED | CLOSED) != 0 || !t.keys.is_nil() || t.weak != 0 { return None; }
             let f = t.fixed.as_mut()?;
             if !f.shape.grown.as_ref().is_some_and(|g| g.1 == abi::OBJECT) { return None; }
-            let next = self.t_next_shape(&f.shape, name, hint)?;
-            match f.append(next, value.take()?) {
+            let next = self.t_next_shape(&f.shape.share(), name, hint)?;
+            match f.append(&next, value.take()?) {
                 Ok(at) => Some(at),
                 Err(v) => { value = Some(v); None }
             }
@@ -1344,19 +1344,50 @@ impl Context {
         let Kind::Dynamic(Object::Table(t)) = &mut payload.kind else { return None };
         // A weak sweep can remove a property, never add one. Only the
         // absence proof can use this token on a weak table.
-        if !matches!(t.kind, abi::MAP | abi::OBJECT) || t.scope || (!absent && t.weak != 0) || !t.keys.is_nil()
+        if !matches!(t.kind, abi::MAP | abi::SET | abi::OBJECT) || t.scope || (!absent && t.weak != 0) || !t.keys.is_nil()
             || t.opaque || !t.linear.is_empty() || !t.hidden.is_empty() || !t.items.is_empty() {
             return None;
         }
-        if t.direct.own_native == 0 {
-            let last = &self.state().own_native;
-            let next = last.get().checked_add(1)?;
-            last.set(next);
-            t.flags |= WATCHED;
+        let held = t.direct.own_native;
+        let shared = self.state().library_tokens.iter().any(|token| token.get() == held);
+        // A token given for what the table lacks says nothing about the fields it has, whose
+        // values compiled code may have replaced since: those need a watched table.
+        if held == 0 || shared || !absent && t.flags & WATCHED == 0 {
+            let next = self.next_version()?;
+            if !absent { t.flags |= WATCHED; }
             t.expose();
             t.direct.own_native = next;
         }
         Some(t.direct.own_native)
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    fn next_version(&self) -> Option<u32> {
+        let last = &self.state().own_native;
+        let next = last.get().checked_add(1)?;
+        last.set(next);
+        Some(next)
+    }
+
+    /// The token under which a site keeps the library method of the map or set `on` whose name has the
+    /// hash `hash`, which neither `on` nor its prototypes hold. Every map without a prototype and
+    /// without an entry named like any library method has one token, and every such set another, so
+    /// a site that meets many of them finds the method for all. Others get a token of their own.
+    ///
+    /// Adding such a name takes the token away. The table is not watched: writes to it are frequent,
+    /// and a count of [`table::changes`] would drop every cached method of the program.
+    #[cfg(target_pointer_width = "64")]
+    fn library_version(&self, on: &Value, hash: u64) -> Option<u32> {
+        let kind = on.read_table(|t| {
+            let common = matches!(t.kind, abi::MAP | abi::SET) && !t.frozen() && t.flags & WATCHED == 0 && t.proto.is_nil()
+                && t.linear.is_empty() && t.keys.is_nil() && t.hidden.is_empty() && t.items.is_empty() && !t.scope && !t.opaque;
+            common.then_some(t.kind)
+        }).flatten();
+        let Some(kind) = kind.filter(|_| self.t_names_library(hash) && self.t_unnamed(on)) else { return self.native_version(on, true) };
+        let token = &self.state().library_tokens[usize::from(kind == abi::SET)];
+        if token.get() == 0 { token.set(self.next_version()?); }
+        on.edit_table(|t| t.direct.own_native = token.get());
+        Some(token.get())
     }
 
     /// Look `on.name` up for method call site `site`, and cache what it finds when that came
@@ -1394,7 +1425,7 @@ impl Context {
         Some(value)
     }
 
-    /// A map can contain keys of its own and inherit from arbitrary
+    /// A map or set can contain keys of its own and inherit from arbitrary
     /// prototypes. Certify the absence of this particular key along the
     /// complete lookup path before using a library method. A getter or a
     /// present entry always sends the original operation to the service.
@@ -1402,8 +1433,9 @@ impl Context {
     fn map_library_site(&self, site: usize, on: &Value, name: &Value) -> Option<Value> {
         let rules = self.rules();
         if !rules.has(Rules::FIELDS_ARE_KEYS) || rules.has(Rules::FIELD_ROLES)
-            || on.table_kind() != Some(abi::MAP) || self.name_hint(name).is_none() { return None; }
-        if !matches!(self.t_raw(on, abi::MAP, name).ok()?, Raw::Absent) { return None; }
+            || self.name_hint(name).is_none() { return None; }
+        let kind = on.table_kind().filter(|kind| matches!(*kind, abi::MAP | abi::SET))?;
+        if !matches!(self.t_raw(on, kind, name).ok()?, Raw::Absent) { return None; }
         let hash = self.hash(name).ok()?;
         if rules.has(Rules::PROTOTYPE_FIELD) {
             let shadow = self.t_walk_from(on, |holder| {
@@ -1415,7 +1447,7 @@ impl Context {
         }
         let id = self.t_method_word(on, name).ok()?.filter(|word| word & abi::PROPERTY == 0)?;
         Intrinsic::from_id(id)?;
-        let version = self.native_version(on, true)?;
+        let version = self.library_version(on, hash)?;
         let changes = table::changes();
         if changes == u32::MAX { return None; }
         let method = Value::native_method(id);
@@ -1431,12 +1463,16 @@ impl Context {
     pub(super) fn t_library_for_site(&self, site: usize, on: &Value, name: &Value) -> Option<Value> {
         let keys = self.rules().has(Rules::FIELDS_ARE_KEYS);
         if !name.is_text() { return None; }
-        if !table::library_shape(on.read_table(|t| t.direct.shape)?, keys) {
-            #[cfg(target_pointer_width = "64")]
-            return self.map_library_site(site, on, name);
-            #[cfg(not(target_pointer_width = "64"))]
+        let Some(shape) = on.read_table(|t| t.direct.shape) else {
+            #[cfg(all(feature = "aot-buffer", target_pointer_width = "64"))]
+            return self.t_view_method_site(site, on, name);
+            #[cfg(not(all(feature = "aot-buffer", target_pointer_width = "64")))]
             return None;
-        }
+        };
+        // An empty map has the library shape, but only until its first entry comes in.
+        #[cfg(target_pointer_width = "64")]
+        if let Some(method) = self.map_library_site(site, on, name) { return Some(method); }
+        if !table::library_shape(shape, keys) { return None; }
         let id = self.t_method_word(on, name).ok()?.filter(|word| word & abi::PROPERTY == 0)?;
         let method = Value::native_method(id);
         self.keep_method(site, on, &method, true, |_| true);
@@ -1450,23 +1486,40 @@ impl Context {
         (self.t_method_word(on, name).ok()?? == Intrinsic::Length as u32 | abi::PROPERTY).then_some(shape)
     }
 
-    /// Cache only the resolution of the property. Its value is recomputed
-    /// from the live backing store. The prototype lookup uses the same
+    /// What the library gives a live view under `name`, when `takes` accepts the method word, and the
+    /// record of a site for every view of the same prototype. The prototype lookup uses the same
     /// named-key rules as t_view_read and never invokes an accessor.
     #[cfg(all(feature = "aot-buffer", target_pointer_width = "64"))]
-    pub(super) fn t_view_length_site(&self, on: &Value, name: &Value) -> Option<MethodSite> {
+    fn t_view_site(&self, on: &Value, name: &Value, takes: impl FnOnce(u32) -> bool) -> Option<(u32, MethodSite)> {
         let mut info = self.typed_info(on)?;
         if !info.text_indices(self.rules()) || !name.is_text() || self.typed_fields(on).is_some() { return None; }
         let ViewKey::Name(key) = self.t_view_key(on, &mut info, name).ok()? else { return None };
-        if self.t_method_word(on, &key).ok()?? != (Intrinsic::Length as u32 | abi::PROPERTY)
-            || self.t_view_inherited(&info, &key).ok()?.is_some() { return None; }
+        let word = self.t_method_word(on, &key).ok()??;
+        if !takes(word) || self.t_view_inherited(&info, &key).ok()?.is_some() { return None; }
         self.t_walk(&info.proto, |holder| { watch_table(holder); Ok(None::<()>) }).ok()?;
         let changes = table::changes();
         if changes == u32::MAX { return None; }
-        Some(MethodSite {
+        Some((word, MethodSite {
             shape: abi::PACKED_SHAPE, key: table::proto_key(&info.proto), changes,
-            slot: abi::LENGTH_SLOT, proto: info.proto, ..MethodSite::default()
-        })
+            proto: info.proto, ..MethodSite::default()
+        }))
+    }
+
+    /// Cache only the resolution of the property. Its value is recomputed
+    /// from the live backing store.
+    #[cfg(all(feature = "aot-buffer", target_pointer_width = "64"))]
+    pub(super) fn t_view_length_site(&self, on: &Value, name: &Value) -> Option<MethodSite> {
+        let (_, record) = self.t_view_site(on, name, |word| word == Intrinsic::Length as u32 | abi::PROPERTY)?;
+        Some(MethodSite { slot: abi::LENGTH_SLOT, ..record })
+    }
+
+    /// The library method `name` of a live view without fields of its own, kept for call site `site`.
+    #[cfg(all(feature = "aot-buffer", target_pointer_width = "64"))]
+    fn t_view_method_site(&self, site: usize, on: &Value, name: &Value) -> Option<Value> {
+        let (id, record) = self.t_view_site(on, name, |word| Intrinsic::from_id(word).is_some())?;
+        let method = Value::native_method(id);
+        self.install_method(site, MethodSite { function: method.clone(), passes: 1, ..record });
+        Some(method)
     }
 
     /// Keep what a method call on the class `on` itself read, `found`, when that is the plain
@@ -1665,8 +1718,8 @@ impl Context {
     /// Add the field `name` to the object `on` in one step, where the last add of that name that
     /// [`Context::t_add_known`] found plain went from the shape `on` has, to an object of the same
     /// prototype, and nothing that add read changed since. The shape it led to holds the name, so
-    /// the one `on` has does not. Gives the value back otherwise.
-    pub(super) fn t_add_step(&self, on: &Value, name: &Value, value: Value) -> Result<(), Value> {
+    /// the one `on` has does not. Gives the value back otherwise. The store `site` learns the step.
+    pub(super) fn t_add_step(&self, on: &Value, name: &Value, value: Value, site: Option<usize>) -> Result<(), Value> {
         let Some((_, hint)) = self.name_hint(name) else { return Err(value) };
         let step = hint.step.borrow();
         let Some((before, after)) = step.as_ref() else { return Err(value) };
@@ -1677,12 +1730,13 @@ impl Context {
         }
         if value.is_nil() && self.rules().has(Rules::NIL_REMOVES) { return Err(value); }
         let mut value = Some(value);
+        let mut enlarged = None;
         let slot = on.add_to_table(|t| {
             let plain = t.kind == abi::OBJECT && t.flags & (CLOSED | READONLY | SEALED) == 0 && !t.frozen() && t.map.is_empty()
                 && t.hidden.is_empty() && t.weak == 0 && t.keys.is_nil() && t.proto.handle() == adds.0.handle();
             if !plain { return None; }
             match &t.fixed {
-                Some(f) if Rc::as_ptr(&f.shape) as usize as u64 == *before => {}
+                Some(f) if f.shape.address() == *before => {}
                 None => {
                     let root = self.t_root(abi::OBJECT).filter(|root| Rc::as_ptr(root) as usize as u64 == *before)?;
                     t.fixed = Some(Fixed::grown(root, FIRST_ROOM)?);
@@ -1690,21 +1744,47 @@ impl Context {
                 _ => return None,
             }
             let f = t.fixed.as_mut()?;
-            match f.append(after.clone(), value.take()?) {
-                Ok(at) => Some(at),
+            let room = f.slots.capacity();
+            match f.append(after, value.take()?) {
+                Ok(at) => {
+                    if f.slots.capacity() != room { enlarged = Some(f.slots.capacity()); }
+                    Some(at)
+                }
                 Err(v) => { value = Some(v); None }
             }
         });
-        match slot {
-            Some(slot) => { hint.field.set(slot as u32); Ok(()) }
-            None => Err(value.unwrap_or(Value::NIL)),
+        let Some(slot) = slot else { return Err(value.unwrap_or(Value::NIL)) };
+        hint.field.set(slot as u32);
+        if let Some(room) = enlarged { self.note_room(&adds.0, room); }
+        if let Some(site) = site { self.keep_add(site, *before, after, &adds.0, changes); }
+        Ok(())
+    }
+
+    /// Have the next instances that inherit from `proto` be born with room for `room` fields.
+    fn note_room(&self, proto: &Value, room: usize) {
+        let made = self.state().made.borrow();
+        if let Some(m) = made.iter().find(|m| m.proto.same(proto)) {
+            m.room.set(m.room.get().max(room.min(MAX_GROWN) as u32));
         }
+    }
+
+    /// Let compiled code at the store `site` repeat an add that led objects with the prototype
+    /// `proto` from the shape `before` to `after`, while the count of changes is `changes`. A site
+    /// that replaces the field in objects that have it keeps that.
+    fn keep_add(&self, site: usize, before: u64, after: &Rc<Shape>, proto: &Value, changes: u32) {
+        let slots = after.names.len() as u32;
+        if cfg!(not(target_pointer_width = "64")) || proto.is_nil() || before == 0 || slots == 0 || changes == u32::MAX { return; }
+        let key = table::proto_key(proto);
+        let known = |s: &MethodSite| s.slot != 0 || s.shape == before && s.key == key && s.changes == changes;
+        if self.state().methods.borrow().get(site).is_some_and(known) { return; }
+        let function = Value::plain(Word { tag: abi::NIL, aux: slots, bits: Rc::as_ptr(after) as usize as u64 });
+        self.install_method(site, MethodSite { shape: before, key, function, changes, proto: proto.clone(), ..MethodSite::default() });
     }
 
     /// Add the field `name` to the object `on` with a plain store, where adding that name to an
     /// object of this prototype was found to be one, with nothing that lookup read changed since.
-    /// Gives the value back otherwise.
-    pub(super) fn t_add_known(&self, on: &Value, name: &Value, value: Value) -> Result<Res<()>, Value> {
+    /// Gives the value back otherwise. The store `site` learns the step along the shapes.
+    pub(super) fn t_add_known(&self, on: &Value, name: &Value, value: Value, site: Option<usize>) -> Result<Res<()>, Value> {
         let Some((_, hint)) = self.name_hint(name) else { return Err(value) };
         let Some(me) = on.handle() else { return Err(value) };
         let own = on.read_table(|t| {
@@ -1715,7 +1795,7 @@ impl Context {
         // Only roles let a closed object take a field: the one its class declares.
         if closed && !self.rules().has(Rules::FIELD_ROLES) { return Err(value); }
         let before = on.read_table(|t| match &t.fixed {
-            Some(f) => Some(Rc::as_ptr(&f.shape) as usize as u64),
+            Some(f) => Some(f.shape.address()),
             None => self.t_root(t.kind).map(|root| Rc::as_ptr(root) as usize as u64),
         }).flatten();
         let changes = table::changes();
@@ -1734,8 +1814,14 @@ impl Context {
             value = match self.t_grow(on, name, hint.hash, value) {
                 Ok(Ok(())) => {
                     if !closed {
-                        let after = on.read_table(|t| t.fixed.as_ref().map(|f| f.shape.clone())).flatten();
-                        if let (Some(before), Some(after)) = (before, after) { drop(hint.step.replace(Some((before, after)))); }
+                        let after = on.read_table(|t| t.fixed.as_ref().map(|f| f.shape.share())).flatten();
+                        if let (Some(before), Some(after)) = (before, after) {
+                            if let Some(site) = site {
+                                let adds = hint.adds.borrow();
+                                self.keep_add(site, before, &after, &adds.0, adds.2);
+                            }
+                            drop(hint.step.replace(Some((before, after))));
+                        }
                     }
                     return Ok(Ok(()));
                 }

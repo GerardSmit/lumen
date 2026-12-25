@@ -324,6 +324,9 @@ pub mod worker {
         use std::sync::{Mutex, OnceLock, PoisonError};
         use std::thread::Thread;
 
+        /// How long there is no job before memory kept for the next ones is freed.
+        const QUIET: std::time::Duration = std::time::Duration::from_secs(2);
+
         /// How many threads take jobs from the queue, on `cores`: a long compile does not hold up
         /// the rest, which run interpreted until theirs is done.
         fn threads(cores: usize) -> usize {
@@ -353,6 +356,7 @@ pub mod worker {
 
             /// Do the next job.
             fn work(&self) {
+                let mut released = false;
                 let mut jobs = self.lock();
                 loop {
                     if let Some(job) = jobs.first.pop_front() {
@@ -372,9 +376,18 @@ pub mod worker {
                     let me = std::thread::current();
                     jobs.idle.push(me.clone());
                     drop(jobs);
-                    std::thread::park();
+                    if released { std::thread::park() } else { std::thread::park_timeout(QUIET) }
                     jobs = self.lock();
+                    let waiting = jobs.idle.len();
                     jobs.idle.retain(|t| t.id() != me.id());
+                    // Whoever has a job for this thread takes it off the list.
+                    if !released && jobs.idle.len() != waiting && jobs.first.is_empty() {
+                        drop(jobs);
+                        lumen_codegen::Function::release_spares();
+                        lumen_common::fastalloc::hand_over();
+                        released = true;
+                        jobs = self.lock();
+                    }
                 }
             }
         }

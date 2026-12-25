@@ -1,0 +1,142 @@
+//! Tells the backend which of three regions a body reads or writes: its own registers, the records of the
+//! context ([`abi::CallStack`] and what it leads to), or everything else. No access through the pointer to one
+//! region reaches another one, so a store to an object leaves registers and records as they were read.
+use crate::aot_abi::dynamic as abi;
+use lumen_codegen::{AliasClass, BinaryOp as Bin, Function, InstData, MemKind, Type, Value};
+use std::mem::offset_of;
+
+/// What a value can be the address of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Root {
+    /// Not reached yet.
+    Unseen,
+    /// A number.
+    Number,
+    Registers,
+    Context,
+    Stack,
+    Record,
+    /// Loaded from anywhere but the context: an address outside the other two, or a number.
+    Loaded,
+    Unknown,
+}
+
+impl Root {
+    fn join(self, other: Root) -> Root {
+        match (self, other) {
+            (a, b) if a == b => a,
+            (Root::Unseen, x) | (x, Root::Unseen) => x,
+            (Root::Number, Root::Loaded) | (Root::Loaded, Root::Number) => Root::Loaded,
+            _ => Root::Unknown,
+        }
+    }
+
+    fn plus(self, other: Root) -> Root {
+        match (self, other) {
+            (Root::Unseen, _) | (_, Root::Unseen) => Root::Unseen,
+            (x, Root::Number) | (Root::Number, x) => x,
+            (Root::Loaded, Root::Loaded) => Root::Loaded,
+            _ => Root::Unknown,
+        }
+    }
+
+    /// The result of arithmetic that makes no address of one. `bits` keep a part of the operands.
+    fn mixed(self, other: Root, bits: bool) -> Root {
+        match (self, other) {
+            (Root::Unseen, _) | (_, Root::Unseen) => Root::Unseen,
+            (Root::Number, Root::Number) => Root::Number,
+            (Root::Number | Root::Loaded, Root::Number | Root::Loaded) => if bits { Root::Loaded } else { Root::Number },
+            _ => Root::Unknown,
+        }
+    }
+
+    fn at(self, kind: MemKind, offset: i32) -> Root {
+        if kind.bytes() < 8 || kind.ty() != Type::I64 { return Root::Number; }
+        match self {
+            Root::Unseen => Root::Unseen,
+            Root::Context if offset == 0 => Root::Stack,
+            Root::Stack => {
+                let field = |f: usize| offset == f as i32;
+                if [offset_of!(abi::CallStack, cells), offset_of!(abi::CallStack, top), offset_of!(abi::CallStack, end)].into_iter().any(field) {
+                    // Addresses of registers.
+                    Root::Unknown
+                } else if [
+                    offset_of!(abi::CallStack, depth), offset_of!(abi::CallStack, room), offset_of!(abi::CallStack, budget),
+                    offset_of!(abi::CallStack, site_count), offset_of!(abi::CallStack, method_count),
+                    offset_of!(abi::CallStack, global_count), offset_of!(abi::CallStack, marked), offset_of!(abi::CallStack, rules),
+                ].into_iter().any(field) {
+                    Root::Number
+                } else {
+                    Root::Record
+                }
+            }
+            Root::Registers | Root::Record | Root::Loaded => Root::Loaded,
+            Root::Context | Root::Number | Root::Unknown => Root::Unknown,
+        }
+    }
+
+    fn class(self) -> Option<AliasClass> {
+        match self {
+            Root::Registers => Some(AliasClass::FRAME),
+            Root::Context | Root::Stack | Root::Record => Some(AliasClass::OTHER),
+            Root::Loaded => Some(AliasClass::HEAP),
+            Root::Unseen | Root::Number | Root::Unknown => None,
+        }
+    }
+}
+
+/// Classify the loads and stores of a body whose first parameters are the context and its registers.
+pub(super) fn classify(f: &mut Function) {
+    let mut roots = vec![Root::Unseen; f.values.len()];
+    let Some(&entry) = f.layout.first() else { return };
+    for (n, &v) in f.blocks[entry.index()].params.iter().enumerate() {
+        roots[v.index()] = match n { 0 => Root::Context, 1 => Root::Registers, _ => Root::Number };
+    }
+    loop {
+        let mut changed = false;
+        let mut set = |roots: &mut Vec<Root>, v: Value, root: Root| {
+            let old = roots[v.index()];
+            let new = old.join(root);
+            if new != old { roots[v.index()] = new; changed = true; }
+        };
+        for b in &f.layout {
+            for &i in &f.blocks[b.index()].insts {
+                let inst = f.inst(i);
+                let of = |v: Value| roots[f.resolve(v).index()];
+                let root = match inst {
+                    InstData::Load { kind, addr, offset } => Some(of(*addr).at(*kind, *offset)),
+                    InstData::Binary { op, args: [x, y] } => Some(match op {
+                        Bin::Iadd | Bin::Isub => of(*x).plus(of(*y)),
+                        Bin::Band | Bin::Bor | Bin::Bxor => of(*x).mixed(of(*y), true),
+                        _ => of(*x).mixed(of(*y), false),
+                    }),
+                    InstData::Select { if_true, if_false, .. } => Some(of(*if_true).join(of(*if_false))),
+                    InstData::Convert { arg, .. } => Some(of(*arg)),
+                    InstData::Call { .. } | InstData::CallIndirect { .. } | InstData::SymbolAddr { .. } => Some(Root::Unknown),
+                    _ => Some(Root::Number),
+                };
+                let calls = root == Some(Root::Unknown);
+                let results: Vec<Value> = f.results(i).to_vec();
+                for v in results {
+                    let whole = f.value_type(v) == Type::I64;
+                    set(&mut roots, v, if whole || !calls { root.unwrap_or(Root::Unknown) } else { Root::Number });
+                }
+                for call in inst.successors().iter() {
+                    let args: Vec<Root> = call.args.iter().map(|&v| roots[f.resolve(v).index()]).collect();
+                    for (&p, root) in f.blocks[call.block.index()].params.iter().zip(args) { set(&mut roots, p, root); }
+                }
+            }
+        }
+        if !changed { break; }
+    }
+    let accesses: Vec<_> = f.layout.iter().flat_map(|b| f.blocks[b.index()].insts.iter().copied()).filter_map(|i| {
+        let (InstData::Load { addr, .. } | InstData::Store { addr, .. }) = f.inst(i) else { return None };
+        roots[f.resolve(*addr).index()].class().map(|class| (i, class))
+    }).collect();
+    for (i, class) in accesses {
+        let mut flags = f.mem_flags(i);
+        if flags.class.is_known() { continue; }
+        flags.class = class;
+        f.set_mem_flags(i, flags);
+    }
+}
