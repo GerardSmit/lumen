@@ -361,7 +361,7 @@ pub(super) fn pure(op: &Op, rules: Rules, types: &Types, pc: usize) -> bool {
     match op {
         Op::Const { .. } | Op::Copy { .. } | Op::Clear { .. } | Op::NewCell { .. } | Op::Closure { .. } | Op::GetCapture { .. }
         | Op::ArgCount { .. } | Op::RestCount { .. } | Op::NewTarget { .. } | Op::Running { .. } | Op::RestList { .. } | Op::Literal { .. } | Op::IsKind { .. } | Op::RunsNative { .. } | Op::IsClosure { .. } | Op::CaptureOf { .. }
-        | Op::Instance { .. } | Op::FindAccessor { .. } | Op::FindInitializer { .. } => true,
+        | Op::Instance { .. } | Op::FindAccessor { .. } | Op::HasAccessor { .. } | Op::FindInitializer { .. } => true,
         Op::Varargs { results: Results::To { .. } } => true,
         Op::GetGlobal { optional, .. } => *optional,
         Op::New { kind, .. } | Op::NewSized { kind, .. } => matches!(*kind, abi::LIST | abi::TUPLE),

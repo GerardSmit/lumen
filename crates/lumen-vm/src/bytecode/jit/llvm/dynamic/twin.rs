@@ -995,6 +995,10 @@ impl<'a> Analysis<'a> {
         let object = || { let (reads, writes) = used(); Act::Effect { reads, writes, result: Some(Kind::Object), pure: false } };
         vec![match op {
             Op::Nop | Op::Reached | Op::Enter { .. } | Op::Leave => Act::Nop,
+            Op::RunsNative { .. } | Op::IsClosure { .. } | Op::HasAccessor { .. } => {
+                let (reads, writes) = used();
+                Act::Effect { reads, writes, result: Some(Kind::Bool), pure: false }
+            }
             // In a promoting language the loader canonicalizes a small
             // arbitrary integer to INT. Let the usual lowering keep its tag.
             Op::Const { value: Const::Big { .. }, .. } if !rules.has(Rules::DISTINCT_BIGINTS) => effect(),

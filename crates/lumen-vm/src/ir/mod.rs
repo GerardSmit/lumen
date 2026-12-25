@@ -27,6 +27,8 @@ pub(crate) mod expect;
 pub(crate) mod fit;
 mod generators;
 #[cfg(feature = "aot-dynamic-lowering")]
+pub(crate) mod natives;
+#[cfg(feature = "aot-dynamic-lowering")]
 pub(crate) mod inline;
 mod flow;
 pub mod infer;

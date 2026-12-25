@@ -304,6 +304,8 @@ impl Compiler {
         super::captures::promote(&mut program);
         ir::resolve::module(&mut program);
         ir::scalars::module(&mut program);
+        ir::classes::shorten(&mut program);
+        ir::natives::module(&mut program);
         ir::attempts::module(&mut program);
         ir::copies::module(&mut program);
         program.fit();

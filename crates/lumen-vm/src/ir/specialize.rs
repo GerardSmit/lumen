@@ -198,7 +198,7 @@ fn numeric(m: &Module, f: &Function, types: &Types) -> bool {
         | Op::NewFilled { .. } | Op::NewRepeated { .. } | Op::RestList { .. } | Op::NewTarget { .. } | Op::Append { .. } | Op::Extend { .. }
         | Op::SetRun { .. } | Op::CopyValue { .. } | Op::Delete { .. } | Op::Contains { .. } | Op::GetSlice { .. } | Op::SetSlice { .. }
         | Op::Define { .. } | Op::Accessor { .. } | Op::GetParent { .. } | Op::GetPrivate { .. } | Op::SetPrivate { .. }
-        | Op::GetPrototype { .. } | Op::SetPrototype { .. } | Op::InstanceOf { .. } | Op::Construct { .. } | Op::Initialize { .. } | Op::Instance { .. } | Op::FindAccessor { .. } | Op::FindInitializer { .. } | Op::CallList { .. }
+        | Op::GetPrototype { .. } | Op::SetPrototype { .. } | Op::InstanceOf { .. } | Op::Construct { .. } | Op::Initialize { .. } | Op::Instance { .. } | Op::FindAccessor { .. } | Op::HasAccessor { .. } | Op::FindInitializer { .. } | Op::CallList { .. }
         | Op::TailCall { .. } | Op::Iterate { .. } | Op::Next { .. } | Op::CloseIterator { .. } | Op::Unpack { .. }
         | Op::ForInPrep { .. } | Op::ForInNext { .. } | Op::ForInLoop { .. } => true,
         Op::Binary { lhs, rhs, .. } => text(at, *lhs) || match rhs {
