@@ -731,6 +731,8 @@ mod tests {
         assert_eq!(env.load(DATA + 9, 1), 255);
         assert!(!hit(&write, &mut env, 3));
         env.store(SLOT, 4, u64::from(abi::REF));
+        env.store(SLOT + 8, 8, 320);
+        env.store(320, 4, 1);
         assert!(!hit(&read, &mut env, 1));
         assert!(!hit(&write, &mut env, 1));
         env.store(SLOT, 4, u64::from(abi::INT));
