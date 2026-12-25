@@ -15,6 +15,8 @@ use crate::ir::{self, successors, Const, Flow, Node};
 use lumen_codegen::{BinaryOp as Bin, Block, ConvOp, FunctionBuilder, IntCC, MemKind, Type, UnaryOp, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod calls;
+pub(super) use calls::Passing;
 mod expected;
 mod loans;
 pub(super) use loans::Around;
@@ -1115,7 +1117,10 @@ impl<'f> Lower<'_, 'f, '_> {
                         loans::Plan::End if !self.overlay()?.lent.is_empty() => {
                             // From here on the general body finds them in the activation.
                             bails.push((bail, self.overlay()?.lent.clone()));
-                            self.give_owners(|r| t.live[&pc].contains(&r))?;
+                            let passed = if matches!(act, Act::Call { .. }) && t.acts[&pc].len() == 1 {
+                                self.pass_loans(|r| handlers.iter().any(|pad| t.live[pad].contains(&r)))?
+                            } else { BTreeSet::new() };
+                            self.give_owners(|r| t.live[&pc].contains(&r) && !passed.contains(&r))?;
                             bail = self.b.create_block();
                         }
                         loans::Plan::Late | loans::Plan::LendLate(_) => self.overlay()?.late = true,
@@ -1171,9 +1176,12 @@ impl<'f> Lower<'_, 'f, '_> {
                             continue;
                         }
                     }
+                    let passed = if matches!(act, Act::Call { .. }) && t.acts[&pc].len() == 1 && used.is_some() {
+                        self.pass_numbers(&before)?
+                    } else { BTreeSet::new() };
                     let values = self.held(&before, |r| {
                         // A handler continues in the general body.
-                        used.as_ref().is_none_or(|u| u.reads.contains(&r)) || handlers.iter().any(|pad| t.live[pad].contains(&r))
+                        used.as_ref().is_none_or(|u| u.reads.contains(&r) && !passed.contains(&r)) || handlers.iter().any(|pad| t.live[pad].contains(&r))
                     })?;
                     self.write_back(&values)?;
                     // NIL has no SSA bits to spill, yet its tag is known
@@ -1195,6 +1203,7 @@ impl<'f> Lower<'_, 'f, '_> {
                         .and_then(|u| Some((u.writes[0], policy.guess, policy.guess.ty()?)));
                     let Some((dst, kind, ty)) = wanted else {
                         live = self.op()?;
+                        if !self.passing.is_empty() { return Err("a call left the values it was given".into()); }
                         if !live { break; }
                         if let Some(Uses { writes, result: Some(kind), .. }) = used {
                             if let Some(ty) = kind.ty() {
@@ -1216,6 +1225,7 @@ impl<'f> Lower<'_, 'f, '_> {
                     if let Some(n) = spanned { self.spanned_length(n, dst)?; }
                     live = self.op()?;
                     self.wanted = None;
+                    if !self.passing.is_empty() { return Err("a call left the values it was given".into()); }
                     if !live { break; }
                     if spanned.is_some() { self.find_again(&t, (state, pc))?; }
                     let other = self.b.create_block();

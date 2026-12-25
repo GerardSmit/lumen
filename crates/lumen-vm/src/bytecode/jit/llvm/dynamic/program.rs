@@ -87,6 +87,8 @@ pub(super) struct Build<'p> {
     pub compact: bool,
     /// The program defines setters.
     pub setters: bool,
+    /// The helpers of calls that hand values over, see `direct`.
+    pub valued: BTreeMap<super::direct::Valued, u32>,
 }
 
 /// The flags of a function in the image.
@@ -304,6 +306,7 @@ impl Compiler {
             fields: Sites::default(), repeated: repeated_fields(&program), calls: Sites::default(), packed: false,
             one_result: one_result(&program), compact: self.opt != Optimization::None,
             setters: program.functions.iter().flat_map(|f| &f.code).any(|i| matches!(i.op, ir::Op::Accessor { setter: true, .. })),
+            valued: BTreeMap::new(),
         };
         phases.end("types");
         if std::env::var_os("LUMEN_VM_JIT_LOG").is_some() {
