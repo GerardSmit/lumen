@@ -35,8 +35,8 @@ impl<'a> TargetSpec<'a> {
 
 #[derive(PartialEq)]
 pub(super) struct Tuning {
-    cpu: CString,
-    features: CString,
+    pub(super) cpu: CString,
+    pub(super) features: CString,
 }
 
 impl Tuning {
