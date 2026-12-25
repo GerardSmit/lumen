@@ -17,6 +17,7 @@ Lumen IR. Everything after it is written once and cannot tell which language a p
 | Passes for every output (types, unset variables, constants, dead code) | `crates/lumen-vm/src/ir/infer.rs`, `assigned.rs`, `opt.rs` |
 | Bodies of functions and generators in place of their calls | `crates/lumen-vm/src/ir/inline.rs`, `generators.rs`, `splice.rs` |
 | Parts of tables, closures and cells in registers | `crates/lumen-vm/src/ir/scalars.rs` |
+| Copies of registers, constants and captured variables | `crates/lumen-vm/src/ir/copies.rs` |
 | What registers are expected to hold, without a promise | `crates/lumen-vm/src/ir/expect.rs` |
 | Uses of the library that are known before the program runs | `crates/lumen-vm/src/ir/spaces.rs`, `resolve.rs` |
 | IR to bytecode, for the interpreter and the JIT | `crates/lumen-vm/src/ir/encode.rs`, `encode/` |
@@ -658,6 +659,12 @@ its call site is added to `stands_alone` there, and its result to `library_type`
 `Op::Library` on numbers is computed in place, by one implementation (`native::computed` says for which kinds,
 `Numbers::primitive_value` how) in the general body, the typed body and the numeric twins. The general body tests
 the tags it does not know and asks the service otherwise.
+
+`ir/copies.rs` runs before and after `Module::fit` for native output. A read of a copy, or of a constant or captured
+variable that another register holds too, reads the first one, over blocks. A value that is made only to be copied is made
+in its place. `fit` gives all calls of a function the same registers, so its copies can only go after it. Three things
+stay copies, because the lowering looks for them in front of a call: numbers that are arguments, what follows directly
+on a lookup, a new table or a closure for the call, and the last two of a call.
 
 `ir/generators.rs` follows. Where a loop, a list being built or an assignment to several registers is all that
 steps through the result of a call known to run one generator, the body of the generator runs in the function
