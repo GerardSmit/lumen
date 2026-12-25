@@ -242,3 +242,18 @@ fn wrapped_values_give_what_they_hold() {
         "5,5,false,true,a,b,c,true,false  6a2  numberstringstring",
     );
 }
+
+/// Lists put together from others, and lists that get elements in the place of others.
+#[test]
+fn natives_on_runs_of_elements() {
+    check(
+        "const out = [];
+         (function () { let r; for (let i = 0; i < 1500; i++) { const l = [1, 2, 3, 4, 5]; const a = l.splice(1, 2, 'x'), b = l.splice(0, 0, 'y'); l.splice(4, 1, {}); r = a.join() + '|' + b.length + '|' + l.join(); } out.push(r); })();
+         (function () { const o = {}, l = []; for (let k = 0; k < 30; k++) l.push(k % 3 ? k : o); let r; for (let i = 0; i < 1500; i++) r = [l.concat(l).length, [...l, ...l].length, l.concat([]).length, l.concat(l)[33] === o, [].concat([]).length].join(); out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) { const l = [1, , 3].concat([4]); r = [l.length, 1 in l].join(); } out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) { const l = Object.preventExtensions([1, 2]); l.splice(0, 1, 3); try { l.splice(0, 0, 4); r = 'none'; } catch (e) { r = e.name + l[1]; } } out.push(r); })();
+         (function () { let n = 0; Object.defineProperty(Array.prototype, 2, { set(v) { n += v; }, configurable: true }); for (let i = 0; i < 1500; i++) [1, 2].splice(1, 0, 9); delete Array.prototype[2]; out.push(n); })();
+         out.join('  ')",
+        "2,3|0|y,1,x,4,[object Object]  60,60,30,true,0  4,false  TypeError2  3000",
+    );
+}

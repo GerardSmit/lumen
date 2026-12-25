@@ -783,7 +783,9 @@ unsafe extern "C" fn extend_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs:
         if let (Some(all), Some(Value::Num(len))) = (b.props.packed_elements(), len) {
             if all.len() as f64 == len && !all.iter().any(crate::value::PackedValue::is_hole) {
                 note(all.len());
-                ext_ops::append_to(list, all.iter().map(crate::value::PackedValue::unpack), false);
+                if !ext_ops::append_run(list, all) {
+                    ext_ops::append_to(list, all.iter().map(crate::value::PackedValue::unpack), false);
+                }
                 return 0;
             }
         }
@@ -972,7 +974,7 @@ fn loop_of(i: &Interp, o: &Gc, held: impl Fn() -> usize) -> Option<(Value, Value
     if let Some(kind) = crate::bytecode::iter_fast::coll_ok(i, o) {
         return Some((Value::Obj(o.clone()), Value::Num(LoopAt::start(kind).number())));
     }
-    if i.plain_list_iteration(o) {
+    if crate::split_view::is_view(o) && i.pristine_view_iteration(o) || i.plain_list_iteration(o) {
         return Some((Value::Obj(o.clone()), Value::Num(0.0)));
     }
     #[cfg(feature = "jit")]
@@ -1049,6 +1051,10 @@ fn element(array: &Value, index: f64) -> Option<Option<Value>> {
     let len = match a.exotic {
         Exotic::Array if a.ic_plain.get() => a.props.length_property()?.value(),
         Exotic::Arguments if a.ic_plain.get() => a.props.get("length").filter(|p| !p.accessor())?.value(),
+        Exotic::SplitView => {
+            let Callable::SplitView(view) = &a.call else { return None };
+            return Some(view.get(index as usize));
+        }
         Exotic::None => {
             let len = crate::builtins::typedarray::win_len(array)?;
             return Some(if index < len as f64 { Some(crate::builtins::typedarray::win_get(array, index as usize)?) } else { None });

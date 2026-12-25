@@ -2288,7 +2288,8 @@ impl WordFn {
     /// The same native where only what its result counts as in a condition is of use.
     pub(super) fn counting(self) -> Option<WordFn> {
         let call = self.counts?;
-        Some(WordFn { call, inline: None, gives: WordGives::Truth, makes: None, wide: None, many: None, counts: None, ..self })
+        let args = self.args.min(2);
+        Some(WordFn { call, args, inline: None, gives: WordGives::Truth, makes: None, wide: None, many: None, counts: None, ..self })
     }
 
     /// What a call of `call` does to memory.

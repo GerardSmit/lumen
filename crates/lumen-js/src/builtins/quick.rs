@@ -140,7 +140,7 @@ static QUICK: [Quick; COUNT] = {
         quick(nf_number, number, 1, 1, Number, &[]),
         releasing(quick(map_delete, delete::<false>, 1, 1, Truth, ENTRY_WRITES)),
         releasing(quick(set_delete, delete::<true>, 1, 1, Truth, ENTRY_WRITES)),
-        counting(releasing(quick(array_splice, splice, 1, 2, Own, ELEMENT_WRITES)), |i, this, a| removed(i, this, a).map(|_| Value::Bool(true))),
+        counting(releasing(quick(array_splice, splice, 1, 3, Own, ELEMENT_WRITES)), |i, this, a| removed(i, this, a).map(|_| Value::Bool(true))),
         quick(array_at, at, 1, 1, Kept, &[]),
         quick(ta_buffer_get, view_buffer, 0, 0, Kept, &[]),
         quick(ta_byteoffset_get, view_offset, 0, 0, Number, &[]),
@@ -764,10 +764,7 @@ fn concat(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
     let [other] = args else { return None };
     let (a, b) = (usual_array(i, this)?, usual_array(i, other)?);
     let (a, b) = (elements(&a)?, elements(&b)?);
-    let mut all = Vec::with_capacity(a.len() + b.len());
-    all.extend(a.iter().map(PackedValue::unpack));
-    all.extend(b.iter().map(PackedValue::unpack));
-    Some(i.make_array(all))
+    Some(Value::Obj(Object::new_array_of_runs(i.array_proto.clone(), [a, b])))
 }
 
 fn join(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
@@ -854,8 +851,12 @@ fn splice(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
     removed(i, this, args).map(|removed| i.make_array(removed))
 }
 
-/// What `splice` takes out of the array `this`.
+/// Longer arrays do not grow here, so that every length stays an index.
+const MOST_GROWN: usize = 1 << 30;
+
+/// What `splice` takes out of the array `this`, which has the arguments behind the second in its place then.
 fn removed(i: &Interp, this: &Value, args: &[Value]) -> Option<Vec<Value>> {
+    let added = args.get(2..).unwrap_or_default();
     let (len, from, count) = {
         let b = usual_array(i, this)?;
         let len = b.props.packed_elements()?.len();
@@ -868,11 +869,15 @@ fn removed(i: &Interp, this: &Value, args: &[Value]) -> Option<Vec<Value>> {
             Some(Value::Num(n)) => (n.max(0.0) as usize).min(len - from),
             _ => return None,
         };
+        // New indices must not reach a setter of a prototype.
+        if added.len() > count && !(b.extensible && len < MOST_GROWN && i.array_prototypes_unshadowed()) {
+            return None;
+        }
         (len, from, count)
     };
     let mut b = this.as_obj()?.try_borrow_mut().ok()?;
-    let removed = b.props.splice_packed(len as u32, from, count, &[])?;
-    store_len(&mut b, (len - count) as u32);
+    let removed = b.props.splice_packed(len as u32, from, count, added)?;
+    store_len(&mut b, (len - count + added.len()) as u32);
     Some(removed)
 }
 
