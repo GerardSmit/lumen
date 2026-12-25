@@ -1259,3 +1259,27 @@ impl Target<JsLang> for Bytecode<'_> {
         Ok(true)
     }
 }
+
+#[cfg(all(test, feature = "compiler"))]
+mod tests {
+    /// A script that is declined still runs, but finds the variables of its functions by name: many times
+    /// as slow, with the same output.
+    #[test]
+    fn functions_that_use_themselves_from_a_closure_are_written() {
+        let programs = [
+            "(() => { function f(v) { return v.map((x) => f(x)); } f([]); })()",
+            "(() => { function f(v) { return v.map(f).map((x) => [x].map(() => f(x))); } return (o) => f(o); })()",
+            "function outer() { const f = (v) => v.map((x) => f(x)); return f([]); }",
+            "function outer() { const f = function named(v) { return v.map((x) => named(f(x))); }; return f([]); }",
+            "function outer() { class A { go(v) { return f(v); } } function f(v) { return v.map((x) => f(x)); } return A; }",
+            "function outer() { { function f(v) { return () => () => f(v); } f(1); } }",
+            "function outer() { function* f(v) { yield* v.map((x) => f(x)); } async function g() { return () => g(); } }",
+            "function outer() { let f = (v) => () => f(v); f = 1; return f; }",
+        ];
+        for program in programs {
+            let engine = crate::Engine::new();
+            let body = crate::parser::parse_script(program, false).unwrap_or_else(|_| panic!("{program} parses"));
+            assert_eq!(super::compile(&engine.interp, &body, false, false, None).err(), None, "{program}");
+        }
+    }
+}

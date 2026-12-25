@@ -871,7 +871,8 @@ impl<'a> Compiler<'a> {
         for (depth, frame) in self.frames.iter().enumerate().rev() {
             for (n, scope) in frame.scopes.iter().enumerate().rev() {
                 let Some(var) = scope.names.get(name) else { continue };
-                let held = || self.facts.shared(scope.id, name) && !self.facts.celled(scope.id, name);
+                // What holds a function while it runs keeps its value for as long.
+                let held = || scope.id.0 == Opens::Name || self.facts.shared(scope.id, name) && !self.facts.celled(scope.id, name);
                 if depth + 1 < self.frames.len() && matches!(var.place, Place::Reg(_)) && !held() {
                     return Err(format!("a closure uses `{name}`, which is not shared"));
                 }
