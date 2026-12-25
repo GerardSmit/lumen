@@ -12,6 +12,8 @@ mod assigned;
 mod build;
 pub mod encode;
 mod exits;
+#[cfg(feature = "aot-dynamic-lowering")]
+pub(crate) mod expect;
 pub(crate) mod fit;
 mod generators;
 mod flow;

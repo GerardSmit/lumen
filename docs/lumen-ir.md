@@ -15,6 +15,7 @@ Lumen IR. Everything after it is written once and cannot tell which language a p
 |---|---|
 | Format, builder, checks, printing | `crates/lumen-vm/src/ir/` |
 | Passes for every output (types, unset variables, constants, dead code) | `crates/lumen-vm/src/ir/infer.rs`, `assigned.rs`, `opt.rs` |
+| What registers are expected to hold, without a promise | `crates/lumen-vm/src/ir/expect.rs` |
 | Uses of the library that are known before the program runs | `crates/lumen-vm/src/ir/spaces.rs`, `resolve.rs` |
 | IR to bytecode, for the interpreter and the JIT | `crates/lumen-vm/src/ir/encode.rs`, `encode/` |
 | Frontends | `crates/lumen-{js,py,luau,gdscript,pascal}/src/ir/` |
@@ -618,6 +619,13 @@ steps through the result of a call known to run one generator, the body of the g
 itself: its registers get places there, one more register says where it goes on, and a yield is a jump to what
 follows the step. The body must read nothing about its call or its closure, show in no trace, and have no
 handler where it yields, so that closing it runs none of its code.
+
+`ir/expect.rs` runs for native output, on the final code. It adds to `Types` what `infer` cannot prove:
+`Types::expected(instruction, register)` before an instruction that reads the register, and
+`Types::expected_after(instruction, register)` for one that writes it. These are guesses that can be wrong, so
+the lowering tests the value and does the usual thing otherwise. A field is known by its name alone, elements by
+the place that makes the container, and calls by the functions that reach the callee through fields, variables
+and library functions. What none of that tells is a number when it is next used as one.
 
 `ir/specialize.rs` uses what functions expect. `Module::declare` runs it for native output. The code of a
 function becomes two copies on the same registers: the first one compares `TagOf` of the register with the tag

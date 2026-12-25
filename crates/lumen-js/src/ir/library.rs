@@ -581,8 +581,8 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
   };
   ext(4)['%get'] = function (key) { return internal(key) || !Object.hasOwn(functions, key) ? undefined : functions[key]; };
   Object.prototype = ext(9);
-  for (const [kind, type] of [[0, String], [1, Array], [2, Map], [3, Set], [4, Function], [5, Number], [7, Promise], [9, Object], [10, Boolean]]) ext(kind).constructor = type;
-  for (const [kind, type, empty] of [[0, String, ''], [5, Number, 0], [10, Boolean, false]]) {
+  // The namespaces are only used by name here: whatever keeps one could change it.
+  const boxed = (table, empty, convert, iterates) => {
     class Boxed {
       valueOf() { return this['\0value']; }
       toString(...args) { return this['\0value'].toString(...args); }
@@ -593,14 +593,17 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
         return typeof found === 'function' ? function (...args) { return value[key](...args); } : found;
       }
     }
-    if (kind === 0) Boxed.prototype[Symbol.iterator] = function () { return this['\0value'][Symbol.iterator](); };
-    Object.setPrototypeOf(Boxed.prototype, ext(kind));
-    type['%construct'] = function (...args) {
+    if (iterates) Boxed.prototype[Symbol.iterator] = function () { return this['\0value'][Symbol.iterator](); };
+    Object.setPrototypeOf(Boxed.prototype, table);
+    return function (...args) {
       const made = Object.create(Boxed.prototype);
-      made['\0value'] = args.length === 0 ? empty : type(args[0]);
+      made['\0value'] = args.length === 0 ? empty : convert(args[0]);
       return made;
     };
-  }
+  };
+  String['%construct'] = boxed(ext(0), '', (v) => String(v), true);
+  Number['%construct'] = boxed(ext(5), 0, (v) => Number(v), false);
+  Boolean['%construct'] = boxed(ext(10), false, (v) => Boolean(v), false);
   Object.assign(Object.prototype, {
     toString() {
       const v = this;
@@ -622,6 +625,25 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
     toLocaleString() { return String(this); },
     isPrototypeOf(o) { let p = Object.getPrototypeOf(o); while (p !== undefined && p !== null) { if (p === this) return true; p = Object.getPrototypeOf(p); } return false; },
   });
+})();
+"#,
+    ),
+    (
+        // Who reads a constructor from a value gets the namespace itself, so only programs that may do so have them.
+        ".constructor|constructor'|constructor\"|constructor`|constructor}|constructor }|constructor,|constructor:|getOwnPropertyNames|ownKeys",
+        r#"(function () {
+  const g = __host.globals();
+  // The part before this one makes the tables.
+  if (g['\0builtin9'] === undefined) return;
+  g['\0builtin0'].constructor = String;
+  g['\0builtin1'].constructor = Array;
+  g['\0builtin2'].constructor = Map;
+  g['\0builtin3'].constructor = Set;
+  g['\0builtin4'].constructor = Function;
+  g['\0builtin5'].constructor = Number;
+  g['\0builtin7'].constructor = Promise;
+  g['\0builtin9'].constructor = Object;
+  g['\0builtin10'].constructor = Boolean;
 })();
 "#,
     ),

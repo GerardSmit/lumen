@@ -59,6 +59,9 @@ pub struct Types {
     callees: Vec<(u32, FuncId)>,
     /// The operations that read or run a known part of the library, in order.
     library: Vec<(u32, Found)>,
+    /// What registers are expected to hold: `(instruction, twice the register and one for after the instruction,
+    /// type)`, in order.
+    expected: Vec<(u32, u32, Type)>,
 }
 
 /// What an operation does with a part of the library that the program cannot have changed.
@@ -79,6 +82,24 @@ impl Types {
         let part = &self.known[from as usize..to as usize];
         part.binary_search_by_key(&(reg as u32), |e| e.0).map_or(Type::Any, |i| part[i].1)
     }
+
+    /// The type `reg` is expected to have before instruction `at`, which reads it. It is a promise only where
+    /// [`Types::get`] says the same: whoever uses it has to test the value, which can also be nil or anything else.
+    /// `Any` when nothing is expected.
+    pub fn expected(&self, at: usize, reg: Reg) -> Type {
+        match self.get(at, reg) { Type::Any => self.hint(at, 2 * reg), t => t }
+    }
+
+    /// [`Types::expected`] for what instruction `at` leaves in `reg`, which it writes.
+    pub fn expected_after(&self, at: usize, reg: Reg) -> Type { self.hint(at, 2 * reg + 1) }
+
+    fn hint(&self, at: usize, place: usize) -> Type {
+        self.expected.binary_search_by_key(&(at as u32, place as u32), |e| (e.0, e.1)).map_or(Type::Any, |i| self.expected[i].2)
+    }
+
+    /// Set what `ir/expect.rs` found.
+    #[cfg(feature = "aot-dynamic-lowering")]
+    pub(super) fn expect(&mut self, expected: Vec<(u32, u32, Type)>) { self.expected = expected; }
 
     /// The function that the call at instruction `at` runs, unless its callee is none.
     pub fn callee(&self, at: usize) -> Option<FuncId> {
@@ -412,7 +433,7 @@ impl Slot {
     /// [`super::settled::constants`], and functions that of [`super::settled::Settled::capture`].
     fn carried(self) -> Option<Self> {
         match self {
-            Self::Space(_) | Self::Native(_) => Some(self),
+            Self::Space(_) | Self::Native(_) | Self::Maybe => Some(self),
             Self::Is(_) | Self::Value(_) => Some(self.ty()).filter(|t| *t != Type::Any).map(Self::Is),
             _ => None,
         }
@@ -1222,7 +1243,7 @@ fn analyze(cx: &Cx<'_>, id: FuncId) -> Option<(Types, Effects)> {
         }
     }
     starts[n] = known.len() as u32;
-    Some((Types { starts, known, result: f.result, plain, leaves, analyzed: true, callees, library }, fx))
+    Some((Types { starts, known, result: f.result, plain, leaves, analyzed: true, callees, library, expected: Vec::new() }, fx))
 }
 
 /// The analysis of one function.
@@ -1689,7 +1710,11 @@ impl Fun<'_> {
     fn answers(&self, id: Intrinsic, args: &[Reg], rules: Rules, st: &State) -> Option<Slot> {
         match id {
             Intrinsic::Globals => Some(Slot::Space(GLOBALS)),
-            Intrinsic::NilToGlobals => Some(Slot::Maybe),
+            Intrinsic::NilToGlobals => Some(match args.first().map(|&r| st.ty(r)) {
+                // What is never nil stays what it is.
+                Some(t) if scalar(t) => Slot::Is(t),
+                _ => Slot::Maybe,
+            }),
             _ => {
                 let types: Vec<Type> = args.iter().map(|&r| st.ty(r)).collect();
                 Some(library_type(rules, id, &types)).filter(|t| *t != Type::Any).map(Slot::Is)

@@ -356,6 +356,27 @@ mod tests {
     }
 
     #[test]
+    fn a_receiver_that_may_be_the_globals_is_followed_into_closures() {
+        for by_name in [true, false] {
+            let mut b = Builder::new("main", 1);
+            let (this, f, x) = (b.reg(), b.reg(), b.reg());
+            b.library(this, Intrinsic::NilToGlobals, [0]);
+            b.emit(Op::Closure { dst: f, function: 1, captures: vec![Capture::Reg(this)] });
+            b.get_global(x, "unknown");
+            let out = call(&mut b, "floor", &[x]);
+            b.ret([f, out]);
+            let mut g = Builder::new("inner", 1);
+            g.function().captures = 1;
+            let on = g.reg();
+            g.emit(Op::GetCapture { dst: on, index: 0 });
+            g.emit(if by_name { Op::SetField { on, name: Const::text("mine"), src: 0 } } else { Op::SetIndex { on, key: 0, src: 0 } });
+            g.ret([]);
+            let ops = resolved(vec![b.finish().unwrap(), g.finish().unwrap()]);
+            assert_eq!(runs(&ops[0], Intrinsic::Floor), by_name);
+        }
+    }
+
+    #[test]
     fn a_closure_that_a_known_function_returns_uses_a_known_library() {
         let mut b = Builder::new("main", 0);
         let (make, f, x) = (b.reg(), b.reg(), b.reg());
