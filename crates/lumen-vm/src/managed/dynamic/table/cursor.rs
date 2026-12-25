@@ -182,8 +182,8 @@ fn item_from(source: &Value, from: usize, mode: Mode) -> Option<(usize, Value)> 
         let mut i = from;
         loop {
             let v = t.items.get(i)?;
-            if v.tag() != abi::HOLE { return Some((i, v.clone())); }
-            if !skip { return Some((i, Value::NIL)); }
+            // A hole in a list is a value too: see `t_present`.
+            if v.tag() != abi::HOLE || !skip { return Some((i, v.clone())); }
             i += 1;
         }
     })?
@@ -773,6 +773,7 @@ impl Context {
             }
             Cursor::Items { source, next, mode: Mode::Values } => {
                 let (i, v) = item_from(source, *next, Mode::Values)?;
+                if v.tag() == abi::HOLE { return None; }
                 *next = i + 1;
                 Some(v)
             }
@@ -804,10 +805,12 @@ impl Context {
         Ok(out)
     }
 
-    /// What the list has under `key`, where `value` was read. In place of a hole that can be something it inherits.
-    fn t_present(&self, list: &Value, key: &Value, value: Value) -> Res<Value> {
+    /// What reading the element at a position of a list gives, where `value` lies. In place of a hole that can be
+    /// something the list inherits, in a language whose writes leave holes.
+    fn t_present(&self, list: &Value, position: usize, value: Value) -> Res<Value> {
         if value.tag() != abi::HOLE { return Ok(value); }
-        if self.rules().has(Rules::SPARSE_LISTS) { self.get(list, key) } else { Ok(Value::NIL) }
+        if !self.rules().has(Rules::SPARSE_LISTS) { return Ok(Value::NIL); }
+        self.get(list, &super::super::library::index_out(self, position))
     }
 
     fn t_step_cursor(&self, cur: &mut Cursor) -> Res<Option<Yield>> {
@@ -823,7 +826,7 @@ impl Context {
                 };
                 *next = i + 1;
                 Ok(Some(match mode {
-                    Mode::Values => Yield::One(value),
+                    Mode::Values => Yield::One(self.t_present(source, i, value)?),
                     Mode::Keys => Yield::One(self.t_key(i, base)?),
                     Mode::Pairs => Yield::Pair(self.t_key(i, base)?, value),
                 }))
@@ -859,9 +862,10 @@ impl Context {
                     *cur = Cursor::Done;
                     return Ok(None);
                 };
-                let key = super::super::library::index_out(self, *next);
+                let at = *next;
                 *next += 1;
-                let value = if *pairs { self.t_present(source, &key, value)? } else { value };
+                let value = if *pairs { self.t_present(source, at, value)? } else { value };
+                let key = super::super::library::index_out(self, at);
                 Ok(Some(if *pairs { Yield::Pair(key, value) } else { Yield::One(key) }))
             }
             Cursor::Units { source, next, total, mode } => {
@@ -1019,7 +1023,8 @@ impl Context {
                 // step all continue at the saved position. Do not iterate again.
                 let Some((i, value)) = r.peek(b, |v| item_from(v, from, Mode::Values)) else { return done() };
                 r.set(at, Value::int((i + 1) as i64));
-                Ok(Some(Yield::One(value)))
+                if value.tag() != abi::HOLE { return Ok(Some(Yield::One(value))); }
+                Ok(Some(Yield::One(self.t_present(&r.get(b), i, value)?)))
             }
             Held::Entries(mode) => {
                 let base = i64::from(self.rules().index() == ONE_BASED);
@@ -1039,7 +1044,7 @@ impl Context {
                 let Some(value) = r.peek(b, |v| indexed_from(v, from)) else { return done() };
                 let key = super::super::library::index_out(self, from);
                 r.set(at, Value::int((from + 1) as i64));
-                let value = if pairs { self.t_present(&r.get(b), &key, value)? } else { value };
+                let value = if pairs && value.tag() == abi::HOLE { self.t_present(&r.get(b), from, value)? } else { value };
                 Ok(Some(if pairs { Yield::Pair(key, value) } else { Yield::One(key) }))
             }
         }
@@ -1105,8 +1110,11 @@ impl Context {
     /// tuple that is read without one gives all it has.
     pub(super) fn take(&self, v: &Value, most: usize) -> Res<(Vec<Value>, Option<Value>)> {
         if !self.rules().has(Rules::ITERATES_PAIRS) && self.hook(v, Hook::Iterate).is_none() {
+            let sparse = self.rules().has(Rules::SPARSE_LISTS);
             let direct = v.read_table(|t| {
                 if !matches!(t.kind, abi::LIST | abi::TUPLE) { return None; }
+                // Reading a hole can run a function that changes the list.
+                if sparse && t.items.iter().any(|x| x.tag() == abi::HOLE) { return None; }
                 let mut out = Vec::new();
                 if out.try_reserve_exact(t.items.len()).is_err() { return Some(Err(())); }
                 out.extend(t.items.iter().map(|x| if x.tag() == abi::HOLE { Value::NIL } else { x.clone() }));
@@ -1340,6 +1348,34 @@ mod tests {
                 assert!(ctx.t_step_reg(r, 1, 3).unwrap().is_none());
             }
         }));
+    }
+
+    #[test]
+    fn a_hole_is_read_as_the_language_reads_a_missing_element() {
+        for sparse in [false, true] {
+            let base = Rules::ITERATOR_RECORDS.with(Rules::DOUBLE_NUMBERS).with(Rules::PROTOTYPE_FIELD).with(Rules::FIELDS_ARE_KEYS)
+                .with(Rules::TEXT_KEYS).with(Rules::NUMERIC_KEYS_UNIFY);
+            with_names(if sparse { base.with(Rules::SPARSE_LISTS) } else { base }, &[], |ctx| frame(|r| {
+                let list = ctx.new_list(abi::LIST, vec![Value::num(4.0), Value::HOLE, Value::num(6.0)]).unwrap();
+                let base = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+                ctx.set(&base, Value::num(1.0), Value::num(17.0)).unwrap();
+                ctx.t_set_prototype(&list, base).unwrap();
+                let wanted = [Some(4), sparse.then_some(17), Some(6)];
+                let same = |found: &[Value]| assert_eq!(found.iter().map(Value::as_index).collect::<Vec<_>>(), wanted);
+                let by_hand = ctx.iterate(&list, 0).unwrap();
+                same(&core::array::from_fn::<_, 3, _>(|_| ctx.advance(&by_hand).unwrap().unwrap()));
+                assert!(ctx.advance(&by_hand).unwrap().is_none());
+                r.set(0, list.clone());
+                request_items(r);
+                ctx.t_iterate_reg(r, 1, 0, 3, 0).unwrap();
+                same(&core::array::from_fn::<_, 3, _>(|_| ctx.t_next_reg(r, 1, 3).unwrap().unwrap()));
+                assert!(ctx.t_next_reg(r, 1, 3).unwrap().is_none());
+                same(&ctx.collect(&list).unwrap());
+                // Too few to reach the hole, and enough: the general way reads that.
+                assert!(ctx.t_unpack_items(r, 1, 0, 1, false));
+                assert_eq!(ctx.t_unpack_items(r, 1, 0, 2, false), !sparse);
+            }));
+        }
     }
 
     #[test]

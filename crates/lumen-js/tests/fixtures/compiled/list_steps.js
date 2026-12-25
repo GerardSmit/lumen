@@ -21,3 +21,9 @@ const own = new Own(); own.push(3, 4); put([...own].join(), pairs(own));
 Array.prototype[1] = 'proto'; put(pairs([4, , 5])); delete Array.prototype[1];
 const entries = Array.prototype.entries; Array.prototype.entries = function () { return [['new', this.length]]; }; put(pairs([1, 2])); Array.prototype.entries = entries;
 put(pairs([1, 2]));
+// a hole reads as any missing element does: from what the list inherits
+const through = list => { let s = ''; for (const v of list) s += v + ','; const [a, b, ...c] = list, [d, e] = list, it = list[Symbol.iterator](); it.next(); return [values(list), pairs(list), s, [...list].join(), a, b, c.join(), d, e, it.next().value, ((...x) => x.join())(...list)].join('|'); };
+const holey = [4, , 6];
+Array.prototype[1] = 'proto'; const inherited = through(holey); delete Array.prototype[1]; put(inherited); put(through(holey));
+const grown = [4, , 6]; Object.defineProperty(Array.prototype, 1, { get() { grown.push(9); return 'got'; }, configurable: true });
+const read = [...grown].join(); delete Array.prototype[1]; put(read, grown.length);
