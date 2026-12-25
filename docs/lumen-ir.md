@@ -95,7 +95,7 @@ Branch targets are positions in `code`. While a function is written, they are la
 | Arithmetic | `Binary` `Negate` `Invert` `Truth` `Compare` `IsKind` `RunsNative` `Convert` `Increment` `Length` `Concat` `Format` |
 | Access | `GetIndex` `SetIndex` `GetField` `SetField` `GetPath` `GetHostField` `GetPrivate` `SetPrivate` `Method` `Delete` `Contains` `GetSlice` `SetSlice` `GetParent` `Define` `Accessor` |
 | Containers and objects | `New` `NewObject` `NewClass` `NewSized` `NewFilled` `NewRepeated` `UseLayout` `Append` `Extend` `SetRun` `CopyValue` `GetPrototype` `SetPrototype` `InstanceOf` |
-| Calls | `Call` `TailCall` `CallList` `Construct` `Initialize` `Return` `Varargs` `RestList` `ArgCount` `RestCount` `NewTarget` `Running` |
+| Calls | `Call` `Attempt` `TailCall` `CallList` `Construct` `Initialize` `Instance` `FindAccessor` `FindInitializer` `Return` `Varargs` `RestList` `ArgCount` `RestCount` `NewTarget` `Running` |
 | Loops | `ForPrep` `ForLoop` `ForInPrep` `ForInNext` `ForInLoop` `Iterate` `Next` `Unpack` `CloseIterator` `IterateAsync` `NextAsync` `CloseAsync` |
 | Errors | `Throw` `Fail` `CheckSet` `Enter` `Leave` |
 | Lifetime | `Release` |
@@ -117,7 +117,10 @@ construction entered the function; only functions that contain it keep it in the
 ordinary calls see NIL. `Running` reads the function that runs: one that calls itself through a name that
 nothing assigns needs no capture for that, and so no cell and no cycle. `Initialize` runs the initializer
 that a class itself holds on an object there is already, with the arguments in registers. It may decline: `ran` is
-false then, nothing happened, and the frontend's general code follows. Bytecode always declines. `Define` stores an own property without setters or prototypes; with
+false then, nothing happened, and the frontend's general code follows. Bytecode always declines. `Instance` makes what a
+construction makes first and gives its initializer beside it, and `FindAccessor` gives the function that a read or a
+store of a field calls, and `FindInitializer` the one that `Initialize` runs. All are for an ordinary call, and nil
+wherever nothing is known. `Define` stores an own property without setters or prototypes; with
 `enumerable: false`, iteration and key listing skip it. `IterateAsync`, `NextAsync` and `CloseAsync`
 need an asynchronous function and suspend through the same `Await` as every other wait: an
 asynchronous generator is its own iterator, `Hook::IterateAsync` names the iterator of other objects
@@ -609,6 +612,22 @@ function is known. `RunsNative` tests before the loop that the receiver is an or
 that of the library; otherwise the call happens as it was written. This is for operations that follow
 `LIVE_CALLBACK_ITEMS`. `ir/splice.rs` has what this and the next passes share to put code in the place of an operation.
 
+`ir/classes.rs` follows. A construction whose initializer is expected becomes `Instance` and an ordinary call, and a
+read or store of a name that only accessors of the program have becomes `FindAccessor` and one. `Initialize` becomes
+`FindInitializer` and one. An initializer that asks for the class with `NewTarget` gets a copy for each construction in
+a loop, which captured the class. What was written stays
+as the other way, so nothing has to be proven about a class: the output answers from the lookup before, while
+nothing that it went through changed.
+
+`ir/attempts.rs` runs last, for native output. In front of a call of a method whose declared name suggests one of
+`attempted`, an `Attempt` does the same in place when the receiver is an ordinary container or text. When it is
+not, it has done nothing and control goes to the call as it was written.
+
+`ir/cursors.rs` does the same for a call that makes an iterator over a list, map or set (`ListKeys`, `ListValues`,
+`ListEntries`, `MapKeys`, `MapValues`, `MapEntries`) when only a loop, a list being built or an assignment to several registers
+uses it. A list is stepped through by a position in a register, and a pair that is taken apart at once is not made. A map or
+set is iterated itself. This is for operations that follow `ITERATOR_RECORDS`, and runs after functions went in place.
+
 `ir/arguments.rs` settles missing and extra arguments next. A call known to run one
 function passes the constant defaults of the arguments it lacks. A function that only reads the length and
 elements at known positions of its `RestList` reads them with `RestCount` and `Varargs` instead.
@@ -710,7 +729,7 @@ Operations with no core instruction, which every language has to write through `
 `Accessor`, `GetPath`, `GetHostField`, `GetPrivate`, `SetPrivate`, `New`, `NewSized`, `NewObject`, `NewClass`, `UseLayout`, `NewFilled`, `NewRepeated`, `Append`, `Extend`, `SetRun`,
 `CopyValue`, `GetPrototype`, `SetPrototype`, `InstanceOf`, `CallList`, `Construct`, `RestList`, `ArgCount`, `RestCount`,
 `NewTarget`, `Iterate`, `Next`, `Unpack`, `CloseIterator`, `IterateAsync`, `NextAsync`, `CloseAsync`, `Throw`,
-`Fail`, `CheckSet`, `Await`, `Delegate`, `Library`, `BranchNil`, `BranchGiven`, `RunsNative`, an unproven `Typed`, and these forms of
+`Fail`, `CheckSet`, `Await`, `Delegate`, `Library`, `BranchNil`, `BranchGiven`, `RunsNative`, `Attempt`, an unproven `Typed`, and these forms of
 core operations: `Call` and `TailCall` with a receiver, `GetCell` with `unset`, `GetGlobal` with `optional`, `Binary` of a
 bitwise operator, `Compare` and `BranchCompare` of `Same` and `Strict`. `Binary { in_place }` is written as the
 ordinary instruction; a language that needs the difference finds it through `Placed::main`.

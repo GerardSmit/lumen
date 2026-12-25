@@ -356,11 +356,12 @@ fn pure_binary(rules: Rules, op: Arith, x: Type, y: Type) -> bool {
 }
 
 /// Whether the operation does nothing but write its results, and always succeeds.
-fn pure(op: &Op, rules: Rules, types: &Types, pc: usize) -> bool {
+pub(super) fn pure(op: &Op, rules: Rules, types: &Types, pc: usize) -> bool {
     let ty = |r: &Reg| types.get(pc, *r);
     match op {
         Op::Const { .. } | Op::Copy { .. } | Op::Clear { .. } | Op::NewCell { .. } | Op::Closure { .. } | Op::GetCapture { .. }
-        | Op::ArgCount { .. } | Op::RestCount { .. } | Op::NewTarget { .. } | Op::Running { .. } | Op::RestList { .. } | Op::Literal { .. } | Op::IsKind { .. } | Op::RunsNative { .. } | Op::IsClosure { .. } | Op::CaptureOf { .. } => true,
+        | Op::ArgCount { .. } | Op::RestCount { .. } | Op::NewTarget { .. } | Op::Running { .. } | Op::RestList { .. } | Op::Literal { .. } | Op::IsKind { .. } | Op::RunsNative { .. } | Op::IsClosure { .. } | Op::CaptureOf { .. }
+        | Op::Instance { .. } | Op::FindAccessor { .. } | Op::FindInitializer { .. } => true,
         Op::Varargs { results: Results::To { .. } } => true,
         Op::GetGlobal { optional, .. } => *optional,
         Op::New { kind, .. } | Op::NewSized { kind, .. } => matches!(*kind, abi::LIST | abi::TUPLE),

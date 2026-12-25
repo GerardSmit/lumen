@@ -30,6 +30,12 @@ pub(in crate::ir) fn regs_mut(op: &mut Op, f: &mut dyn FnMut(&mut Reg)) {
         }
         Op::Compare { dst, lhs, rhs, .. } => { f(dst); f(lhs); f(rhs); }
         Op::RunsNative { dst, callee, on, .. } => { f(dst); f(callee); if let Some(on) = on { f(on); } }
+        Op::Attempt { dst, on, callee, args, .. } => {
+            f(dst);
+            f(on);
+            if let Some(callee) = callee { f(callee); }
+            args.iter_mut().for_each(f);
+        }
         Op::Concat { dst, parts } => { f(dst); parts.iter_mut().for_each(f); }
         Op::Format { dst, src, spec, .. } => { f(dst); f(src); if let Some(s) = spec { f(s); } }
         Op::GetIndex { dst, on, key } => { f(dst); f(on); f(key); }
@@ -66,6 +72,9 @@ pub(in crate::ir) fn regs_mut(op: &mut Op, f: &mut dyn FnMut(&mut Reg)) {
         }
         Op::CallList { dst, callee, list, names } => { f(dst); f(callee); f(list); if let Some(n) = names { f(n); } }
         Op::Construct { dst, class, args } => { f(dst); f(class); args.iter_mut().for_each(f); }
+        Op::FindInitializer { dst, class, .. } => { f(dst); f(class); }
+        Op::Instance { dst, init, class, .. } => { f(dst); f(init); f(class); }
+        Op::FindAccessor { dst, on, .. } => { f(dst); f(on); }
         Op::Initialize { ran, class, object, target, args, .. } => {
             for r in [ran, class, object, target] { f(r); }
             args.iter_mut().for_each(f);

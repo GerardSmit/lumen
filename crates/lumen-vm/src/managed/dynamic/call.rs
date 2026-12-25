@@ -157,21 +157,9 @@ impl Context {
     pub(super) fn new_closure(&self, index: u32) -> Res<Value> {
         let Some(info) = self.state().module.functions.get(index as usize) else { return self.raise(abi::MALFORMED) };
         let count = usize::from(info.upvalues);
-        if let Some(mut function) = self.spares.take_function() {
-            if function.upvalues.try_reserve(count).is_err() { return self.exhausted(); }
-            function.upvalues.resize(count, Value::NIL);
-            function.index = index;
-            return self.object(Object::Function(function));
-        }
-        let mut upvalues = Vec::new();
-        if upvalues.try_reserve(count).is_err() { return self.exhausted(); }
-        upvalues.resize(count, Value::NIL);
-        let function = Function {
-            index, upvalues, receiver: Value::HOLE, target: Value::NIL,
-            arguments: Vec::new(), trailing: Vec::new(), defaults: Vec::new(), fields: Value::NIL, captures: abi::Direct::default(),
-            home: Some(core::ptr::NonNull::from(&self.spares)),
-        };
-        self.object(Object::Function(self.boxed(function)?))
+        let made = self.new_function(index, count, ExtrasBox::default())?;
+        self.t_keep_closure(&made, count);
+        Ok(made)
     }
 
     fn upvalue(&self, index: u32) -> Res<Value> {
@@ -185,12 +173,7 @@ impl Context {
 
     /// The function `id` of the library with its first arguments given.
     pub(super) fn bound_native(&self, id: Intrinsic, bound: Vec<Value>) -> Res<Value> {
-        let function = Function {
-            index: 0, upvalues: Vec::new(), receiver: Value::HOLE,
-            target: Value::plain(Word::native(id as u32)), arguments: bound, trailing: Vec::new(),
-            defaults: Vec::new(), fields: Value::NIL, captures: abi::Direct::default(), home: None,
-        };
-        self.object(Object::Function(self.boxed(function)?))
+        self.new_bound(Extras { target: Value::plain(Word::native(id as u32)), arguments: bound, ..Extras::NONE })
     }
 
     pub(super) fn read_cell(&self, cell: &Value) -> Res<Value> {
@@ -1714,6 +1697,7 @@ impl Context {
 
     fn replaces_instance(&self, result: &Value) -> bool {
         result.table_kind().is_some()
+            || result.tag() == abi::NATIVE
             || (result.tag() == abi::REF
                 && super::table::receiver_kind(result).is_some_and(|k| k != abi::ON_TEXT && k != abi::ON_SYMBOL && k != abi::ON_BIGINT))
     }
@@ -2359,27 +2343,6 @@ mod callback_tests {
                 assert_eq!(owners(), before);
             });
         }
-    }
-
-    #[test]
-    fn a_closure_that_died_serves_another_one_and_keeps_nothing() {
-        with_callback(Rules::default(), 0, echo, |ctx, f| {
-            let item = ctx.new_text("something that is captured").unwrap();
-            let owners = item.payload().unwrap().strong();
-            // Written as one that captures nothing. More captures are what other functions have.
-            let one = ctx.new_closure(0).unwrap();
-            one.change_function(|g| g.upvalues.push(item.clone())).unwrap();
-            drop(one);
-            assert_eq!(item.payload().unwrap().strong(), owners);
-            let next = ctx.new_closure(0).unwrap();
-            assert!(next.with_function(|g| g.unbound() && g.upvalues.is_empty() && g.fields.is_nil()).unwrap());
-            assert_eq!(next.with_function(|g| g.captures.length), f.with_function(|g| g.captures.length));
-            // One that has something else is not kept.
-            next.change_function(|g| g.arguments.push(item.clone())).unwrap();
-            assert!(!next.with_function(Function::recyclable).unwrap());
-            drop(next);
-            assert_eq!(item.payload().unwrap().strong(), owners);
-        });
     }
 
     #[test]

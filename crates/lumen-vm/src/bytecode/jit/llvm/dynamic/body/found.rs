@@ -10,6 +10,8 @@ use std::mem::offset_of;
 
 const FIND: u32 = (1 << 27) + 0x50_0012;
 const PUT: u32 = (1 << 27) + 0x50_0013;
+/// Two of them.
+const ACCESSOR: u32 = (1 << 27) + 0x50_0018;
 /// What the helpers answer: that they did nothing, that they are done, or the status of a function that failed
 /// with this added.
 const MISSED: i64 = 0;
@@ -138,6 +140,28 @@ impl Lower<'_, '_, '_> {
         })
     }
 
+    /// `dst =` the function that a read of `on.name` or a store there calls, as the runtime found it for the shape
+    /// before, or NIL.
+    pub(super) fn find_accessor(&mut self, dst: u32, on: u32, name: &super::Const, setter: bool) -> Result<(), String> {
+        let zero = self.b.iconst(Type::I64, 0);
+        if self.cold() { return self.store(dst, abi::NIL, MemKind::I64, zero); }
+        self.record_rules()?;
+        let name = self.build.pool.add(name);
+        let id = ACCESSOR + u32::from(setter);
+        let sig = Signature::new(vec![Type::I64, Type::I64, Type::I32, Type::I32, Type::I32], vec![Type::I32]);
+        let helper = self.build.reference(&mut self.b, &mut self.refs, id, sig, |build, sig| {
+            let mut f = Function::new(if setter { "find_setter" } else { "find_getter" }, sig.clone());
+            let mut body = FunctionBuilder::new(&mut f);
+            emit_accessor(&mut body, setter);
+            body.finish();
+            build.module.define_local(id, &f, &[0, 1], &[], 0, true)
+        })?;
+        let scratch = self.scratch;
+        let args = [self.ctx, self.base, self.int(scratch), self.int(on), self.int(name)];
+        let found = self.b.call_fn(helper, &args)[0];
+        self.take_found(dst, found)
+    }
+
     fn known_field(
         &mut self, id: u32, title: &str, (value, on, name): (u32, u32, u32), done: Block,
         emit: impl FnOnce(&mut Build<'_>, &mut FunctionBuilder<'_>) -> Result<(), String>,
@@ -231,6 +255,60 @@ fn holds(b: &mut FunctionBuilder<'_>, stack: Value, record: Value, view: Value, 
     let tests = [b.icmp(IntCC::Eq, proto, kept_proto), b.icmp(IntCC::Eq, now, then)];
     let holds = emit::all(b, &tests);
     b.guard(holds, miss);
+}
+
+/// `(context, registers, destination, object, name)`. Puts the accessor in the destination, which holds no reference,
+/// and answers 1, or 0 with nothing changed.
+fn emit_accessor(b: &mut FunctionBuilder<'_>, setter: bool) {
+    let field = |offset: usize| offset as i32;
+    let entry = b.create_entry_block();
+    let p = b.block_params(entry).to_vec();
+    let (ctx, regs, dst, on, name) = (p[0], p[1], p[2], p[3], p[4]);
+    let miss = b.create_block();
+    let object = word_at(b, regs, on);
+    let table = borrowed::object(b, object, miss);
+    let fields = borrowed::fields(b, table, miss);
+    let (stack, record) = record(b, ctx, fields, name, setter, miss);
+    let kind = b.load(MemKind::I32, record, field(offset_of!(abi::Lookup, kind)));
+    let wanted = b.iconst(Type::I32, i64::from(if setter { abi::LOOKUP_SETTER } else { abi::LOOKUP_GETTER }));
+    let calls = b.icmp(IntCC::Eq, kind, wanted);
+    b.guard(calls, miss);
+    // Only a table has the shape of a record, so the view is that of one.
+    let view = b.load(MemKind::I64, table, abi::VIEW_OFFSET as i32);
+    let zero = b.iconst(Type::I64, 0);
+    if setter {
+        // Only a table that takes new fields has this. One that is closed may ignore the store.
+        let grown = b.load(MemKind::I64, view, field(offset_of!(abi::Direct, grown)));
+        let open = b.icmp(IntCC::Ne, grown, zero);
+        b.guard(open, miss);
+    }
+    holds(b, stack, record, view, miss);
+    let offset = b.iconst(Type::I64, offset_of!(abi::Lookup, value) as i64);
+    let word = b.binary(Bin::Iadd, record, offset);
+    let closure = borrowed::object(b, word, miss);
+    takes_receiver(b, stack, closure, miss);
+    let to = word_at(b, regs, dst);
+    let old = borrowed::tag(b, to);
+    let reference = b.iconst(Type::I32, i64::from(abi::REF));
+    let free = b.icmp(IntCC::Ult, old, reference);
+    b.guard(free, miss);
+    words::copy_into(b, word, reference, to);
+    let found = b.iconst(Type::I32, 1);
+    b.ret(&[found]);
+    b.switch_to_block(miss);
+    let missed = b.iconst(Type::I32, 0);
+    b.ret(&[missed]);
+}
+
+/// Go on where `closure` is a plain one of a function that takes the receiver of a call.
+pub(in super::super) fn takes_receiver(b: &mut FunctionBuilder<'_>, stack: Value, closure: Value, miss: Block) {
+    let which = direct::function_of(b, closure, miss);
+    let callees = b.load(MemKind::I64, stack, offset_of!(abi::CallStack, callees) as i32);
+    let callee = b.scaled_addr(callees, which, std::mem::size_of::<abi::Callee>() as i64);
+    let passes = b.load(MemKind::I32, callee, offset_of!(abi::Callee, passes) as i32);
+    let none = b.iconst(Type::I32, 0);
+    let takes = b.icmp(IntCC::Ne, passes, none);
+    b.guard(takes, miss);
 }
 
 fn emit_put(b: &mut FunctionBuilder<'_>, calls: Option<&Calls>) {
@@ -402,6 +480,47 @@ mod tests {
         let mut env = BufferEnv { mem };
         let result = run(&f, &mut env, &[0, REGS as u64, dst, 1, u64::from(NAME), 2]).unwrap()[0];
         (result, env.mem)
+    }
+
+    #[test]
+    fn an_accessor_is_given_while_it_is_what_is_called() {
+        const CALLEES: usize = 1216;
+        const SEEN: usize = 1344;
+        let accessor = |mem: Vec<u8>, setter: bool| {
+            let mut f = Function::new("accessor", Signature::new(vec![Type::I64, Type::I64, Type::I32, Type::I32, Type::I32], vec![Type::I32]));
+            let mut b = FunctionBuilder::new(&mut f);
+            emit_accessor(&mut b, setter);
+            b.finish();
+            lumen_codegen::verify::verify(&f).unwrap();
+            let mut env = BufferEnv { mem };
+            let result = run(&f, &mut env, &[0, REGS as u64, 0, 1, u64::from(NAME)]).unwrap()[0];
+            (result, env.mem)
+        };
+        let make = |kind: u32| {
+            let mut m = memory(kind, reference());
+            m.resize(SEEN + std::mem::size_of::<abi::Direct>(), 0);
+            put(&mut m, STACK + offset_of!(abi::CallStack, callees), CALLEES as u64);
+            put32(&mut m, CALLEES + std::mem::size_of::<abi::Callee>() + offset_of!(abi::Callee, passes), 1);
+            put(&mut m, OTHER + abi::VIEW_OFFSET as usize, SEEN as u64);
+            put(&mut m, SEEN + offset_of!(abi::Direct, length), abi::closure_marker(1, 0));
+            m
+        };
+        let (found, m) = accessor(make(abi::LOOKUP_GETTER), false);
+        assert_eq!((found, get(&m, REGS) as u32, get(&m, REGS + 8)), (1, abi::REF, OTHER as u64));
+        assert_eq!(get(&m, OTHER + abi::STRONG_OFFSET as usize) as u32, 4);
+        let plain = make(abi::LOOKUP_VALUE);
+        assert_eq!(accessor(plain.clone(), false), (0, plain));
+        for (at, value) in [
+            (COUNTER, 6), (VIEW + offset_of!(abi::Direct, proto), 1), (REGS, abi::REF), (REGS + 16, abi::INT),
+            (CALLEES + std::mem::size_of::<abi::Callee>() + offset_of!(abi::Callee, passes), 0), (SEEN + offset_of!(abi::Direct, length), 0),
+        ] {
+            let mut m = make(abi::LOOKUP_GETTER);
+            put32(&mut m, at, value);
+            assert_eq!(accessor(m.clone(), false), (0, m), "{at}");
+        }
+        // What reads call is not what stores call.
+        let getter = make(abi::LOOKUP_GETTER);
+        assert_eq!(accessor(getter.clone(), true), (0, getter));
     }
 
     #[test]

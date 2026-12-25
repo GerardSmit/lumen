@@ -16,6 +16,27 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
 }
 
 impl Context {
+    /// Do what the method `id` of the map or set `on` does, when `on` is of `kinds`, finds the methods of the
+    /// library and that calls nothing of the program: 2 when it answers yes, else 1. 0, with nothing changed,
+    /// when the call has to do it.
+    pub(in crate::managed::dynamic) fn entry_edit(&self, id: u32, kinds: crate::kind::Kinds, on: &Value, key: &Value, value: &Value) -> u32 {
+        use Intrinsic as I;
+        const HAS: u32 = I::MapHas as u32;
+        const DELETE: u32 = I::MapDelete as u32;
+        const SET: u32 = I::MapSet as u32;
+        const ADD: u32 = I::SetAdd as u32;
+        if !self.t_finds_library(on, kinds) { return 0; }
+        let old = match id {
+            HAS => return self.t_quick_has(on, key).map_or(0, |found| 1 + u32::from(found)),
+            DELETE => return self.t_quick_remove(on, key).map_or(0, |found| 1 + u32::from(found)),
+            SET => self.t_quick_set(on, key, value),
+            ADD => self.t_quick_store(on, key, &Value::bool(true)),
+            _ => None,
+        };
+        // What was there goes when nothing looks at the arguments any more.
+        u32::from(old.is_some())
+    }
+
     /// Run the method of a map or set in register 1 on the receiver in register 0 and the arguments
     /// from register 2, when that calls nothing of the program. The caller matched the number of
     /// arguments. False, with nothing changed, when the general call has to do it.
@@ -183,8 +204,11 @@ fn as_set(ctx: &Context, v: &Value) -> Res<Value> {
 /// The keys, values or pairs of a map: a live iterator in a language whose iterators answer with
 /// records, which also tells a program that steps one by hand when it ends, or else a list.
 fn entries_of(ctx: &Context, map: &Value, mode: u32) -> Res<Value> {
+    if ctx.rules().has(Rules::ITERATOR_RECORDS) {
+        // What iterates the map can be a function that calls this one.
+        return match ctx.iterate_entries(map, mode)? { Some(entries) => Ok(entries), None => ctx.iterate(map, mode) };
+    }
     let entries = ctx.iterate(map, mode)?;
-    if ctx.rules().has(Rules::ITERATOR_RECORDS) { return Ok(entries); }
     sequence(ctx, drain(ctx, &entries)?)
 }
 
@@ -251,7 +275,7 @@ fn write(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             let f = arg(args, 1);
             // Entries that the function adds or removes meanwhile count.
             if ctx.rules().has(Rules::LIVE_CALLBACK_ITEMS) {
-                if let Some(it) = ctx.iterate_entries(&m)? {
+                if let Some(it) = ctx.iterate_entries(&m, 2)? {
                     let walk = |visit: &dyn Fn(&Value, &Value) -> Res<Value>| -> Res<Value> {
                         while let Some(item) = ctx.advance(&it)? {
                             let (k, v) = entry(ctx, &item)?;

@@ -330,7 +330,7 @@ impl Context {
     /// otherwise a function bound to the receiver.
     pub(super) fn t_builtin(&self, on: &Value, name: &Value, want: Want) -> Res<Option<Value>> {
         let call = want.call || want.presence;
-        let Some(word) = self.t_method_word(on, name)? else { return self.t_extension(on, name, call) };
+        let Some(word) = self.t_method_word(on, name)? else { return self.t_extension(on, name, want) };
         if want.presence { return Ok(Some(Value::NIL)); }
         let id = word & !abi::PROPERTY;
         let Some(intrinsic) = Intrinsic::from_id(id) else { return self.raise(abi::MALFORMED) };
@@ -351,15 +351,19 @@ impl Context {
         Ok(self.t_method_word(on, name)?.filter(|word| word & abi::PROPERTY == 0).map(Value::native_method))
     }
 
-    /// A method the program added to a built-in kind: a function under the name in the table that
+    /// What the program added to a built-in kind: a value or an accessor under the name in the table that
     /// the module global `\0builtin<kind>` holds.
-    fn t_extension(&self, on: &Value, name: &Value, call: bool) -> Res<Option<Value>> {
+    fn t_extension(&self, on: &Value, name: &Value, want: Want) -> Res<Option<Value>> {
         if !self.rules().has(Rules::PROTOTYPE_FIELD) { return Ok(None); }
         let Some(kind) = receiver_kind(on) else { return Ok(None) };
         if on.same(&self.state().globals) { return Ok(None); }
         for table in self.t_builtin_prototypes(on, kind)?.into_iter().flatten() {
-            let Some(found) = self.raw_get(&table, name)? else { continue };
-            let native = found.tag() == abi::NATIVE && !call;
+            let Some(found) = self.raw_get(&table, name)? else {
+                let Some(Prop::Getset(g)) = self.t_own_prop(&table, name, self.hash(name)?) else { continue };
+                if want.presence || g.get.is_nil() { return Ok(Some(Value::NIL)); }
+                return self.t_call_getter(on, &g.get).map(Some);
+            };
+            let native = found.tag() == abi::NATIVE && !(want.call || want.presence);
             return if native { self.t_bind(&found, on).map(Some) } else { Ok(Some(found)) };
         }
         Ok(None)
@@ -417,7 +421,10 @@ impl Context {
         let Some((slot, key)) = self.t_method_slot(abi::ON_OBJECT, name) else { return false };
         if slot.get() != (key, abi::NONE) { return false; }
         if t.proto.tag() == abi::NULL { return true; }
-        let Some((_, Some(table))) = self.t_cached_extension(&self.state().globals, abi::ON_OBJECT) else { return false };
+        let globals = &self.state().globals;
+        let Some((_, Some(table))) = self.t_cached_extension(globals, abi::ON_OBJECT) else {
+            return self.t_nothing_added(globals, abi::ON_OBJECT);
+        };
         let Some(me) = table.handle() else { return false };
         table.read_table(|ext| {
             matches!(ext.kind, abi::MAP | abi::OBJECT) && layout(ext.kind, rules) == Layout::Hashed
@@ -429,6 +436,7 @@ impl Context {
     /// field. Always recheck the active globals table, key and descriptor.
     /// No guest value is held by the hint other than the immutable text.
     pub(super) fn t_extension_table(&self, globals: &Value, kind: u8) -> Res<Option<Value>> {
+        if self.t_nothing_added(globals, kind) { return Ok(None); }
         let units = self.rules().units();
         let key = match self.t_cached_extension(globals, kind) {
             Some((_, Some(v))) => return Ok(v.table_kind().map(|_| v)),
@@ -442,7 +450,11 @@ impl Context {
         if let Some(at) = slot {
             globals.adjust_table(|t| t.adopt_key(at, &key));
         }
-        let entry = ExtensionName { kind, units, name: key, at: slot.unwrap_or(usize::MAX) };
+        // Only the table of the globals counts its changes.
+        let none = matches!(raw, Raw::Absent) && globals.read_table(|t| t.scope) == Some(true);
+        let entry = ExtensionName {
+            kind, units, name: key, at: slot.unwrap_or(usize::MAX), none: if none { table::writes() } else { u32::MAX },
+        };
         let mut entries = self.state().extensions.borrow_mut();
         if let Some(old) = entries.iter_mut().find(|e| e.kind == kind) {
             *old = entry;
@@ -958,6 +970,27 @@ mod text_method_tests {
             }
             ctx.raw_set(&parent, key.clone(), Value::int(17)).unwrap();
             assert_eq!(ctx.field(&on, key).unwrap().as_index(), Some(17));
+        });
+    }
+
+    #[test]
+    fn an_accessor_that_every_object_inherits_is_found() {
+        let rules = Rules::FIELDS_ARE_KEYS.with(Rules::PROTOTYPE_FIELD).with(Rules::TEXT_KEYS);
+        with_names(rules, &["given", "other"], |ctx| {
+            let on = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let ext = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            ctx.raw_set(&ctx.state().globals, ctx.new_text("\0builtin9").unwrap(), ext.clone()).unwrap();
+            let there = |name: u32| ctx.t_builtin(&on, ctx.constant(name), Want { presence: true, ..Want::FIELD }).unwrap().is_some();
+            assert!(!there(0) && !there(1));
+            let key = ctx.constant(0).clone();
+            let hash = ctx.hash(&key).unwrap();
+            let _ = ext.with_table(|t| {
+                let pair = Getset { get: Value::NIL, set: Value::NIL };
+                t.put(hash, &key, Prop::Getset(alloc::boxed::Box::new(pair)), |k| k.same(&key))
+            });
+            assert!(there(0) && !there(1));
+            // One without a getter reads as nothing.
+            assert!(ctx.t_builtin(&on, &key, Want::FIELD).unwrap().unwrap().is_nil());
         });
     }
 

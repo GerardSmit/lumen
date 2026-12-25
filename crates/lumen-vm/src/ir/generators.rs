@@ -77,7 +77,7 @@ fn fits(m: &Module, g: &Function) -> bool {
 
 /// The instruction behind the call at `pc` that takes its result, and the register it takes it from, when
 /// nothing else reads that.
-fn taker(f: &Function, ends: &Ends, entered: &BTreeSet<usize>, pc: usize) -> Option<(usize, Reg)> {
+pub(super) fn taker(f: &Function, ends: &Ends, entered: &BTreeSet<usize>, pc: usize) -> Option<(usize, Reg)> {
     let Op::Call { results: Results::To { first, count: 1 }, .. } = f.code.get(pc)?.op else { return None };
     let (mut at, mut name) = (pc + 1, first);
     loop {
@@ -101,7 +101,7 @@ fn taker(f: &Function, ends: &Ends, entered: &BTreeSet<usize>, pc: usize) -> Opt
 
 /// Whether the list in `to` is still empty or partly filled by the code just before `at`, which nothing but
 /// that code has seen, and nothing sees it when the code at `at` fails.
-fn private(f: &Function, ends: &Ends, pads: &[Vec<usize>], entered: &BTreeSet<usize>, at: usize, to: Reg) -> bool {
+pub(super) fn private(f: &Function, ends: &Ends, pads: &[Vec<usize>], entered: &BTreeSet<usize>, at: usize, to: Reg) -> bool {
     if pads[at].iter().any(|&h| !ends.free_at(h, to)) { return false; }
     for pc in (0..at).rev().take(MOST_BEFORE) {
         if entered.contains(&(pc + 1)) { return false; }
@@ -173,26 +173,26 @@ fn spell(f: &mut Function, pc: usize) -> Option<()> {
 }
 
 /// A place that takes the next value.
-struct Step {
-    pc: usize,
-    dst: Reg,
-    has: Reg,
+pub(super) struct Step {
+    pub pc: usize,
+    pub dst: Reg,
+    pub has: Reg,
     /// Where a branch right behind the step goes without a value.
-    out: Option<usize>,
+    pub out: Option<usize>,
     /// Something else reads the flag, and the nil of the end.
-    flagged: bool,
-    emptied: bool,
+    pub flagged: bool,
+    pub emptied: bool,
 }
 
 /// What steps through the generator that the call at `call` makes.
-struct Stepped {
-    call: usize,
-    iterate: usize,
-    steps: Vec<Step>,
-    closes: BTreeSet<usize>,
+pub(super) struct Stepped {
+    pub call: usize,
+    pub iterate: usize,
+    pub steps: Vec<Step>,
+    pub closes: BTreeSet<usize>,
 }
 
-fn stepped(f: &Function, call: usize) -> Option<Stepped> {
+pub(super) fn stepped(f: &Function, call: usize) -> Option<Stepped> {
     let (ends, inside) = (Ends::of(f), entered(f));
     let flow = Flow::of(f).ok()?;
     let pads = pads(f, &flow);

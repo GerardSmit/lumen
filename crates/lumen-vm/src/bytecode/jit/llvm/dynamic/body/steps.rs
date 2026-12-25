@@ -2,41 +2,8 @@
 //! behind it, and the first elements of an ordinary list are read in place.
 use super::*;
 
-/// Instructions looked at between a step and what takes its value apart.
-const MOST_BETWEEN: usize = 24;
 /// Elements read in place. More are left to the service.
 const MOST_ITEMS: usize = 4;
-
-/// The instruction that takes the value of the step at `pc` apart, when nothing else can see that value
-/// and control only gets there from the step.
-fn taken_apart(f: &ir::Function, m: &ir::Module, ends: &ir::live::Ends, entered: &BTreeSet<usize>, pc: usize) -> Option<usize> {
-    let Op::Next { dst, iterator, has } = f.code.get(pc)?.op else { return None };
-    if dst == has || dst == iterator || has == iterator { return None; }
-    let Op::Branch { test, when: false, to } = f.code.get(pc + 1)?.op else { return None };
-    if test != has || entered.contains(&(pc + 1)) || !ends.free_at(to, dst) { return None; }
-    let rules = m.rules_at(f, pc);
-    // The pair would be a list whose own iteration gives keys too.
-    if rules.has(Rules::ITERATES_PAIRS) { return None; }
-    for (at, inst) in f.code.iter().enumerate().skip(pc + 2).take(MOST_BETWEEN) {
-        if entered.contains(&at) { return None; }
-        match &inst.op {
-            Op::Unpack { count, src, how, .. } if *src == dst => {
-                let fits = match how {
-                    Spread::Pad => *count > 0,
-                    Spread::Exact => *count == 2,
-                    Spread::Rest(_) => false,
-                };
-                return (fits && ends.ends(at, dst) && m.rules_at(f, at) == rules).then_some(at);
-            }
-            Op::Nop | Op::Reached | Op::Line { .. } | Op::Enter { .. } | Op::Const { .. } | Op::Copy { .. } | Op::NewCell { .. } => {}
-            _ => return None,
-        }
-        let mut seen = false;
-        inst.op.visit(&mut |r, _| seen |= r == dst);
-        if seen { return None; }
-    }
-    None
-}
 
 /// The steps of the private `iterators` whose value is only taken apart: by the step, the register of
 /// the iterator and the instruction that does.
@@ -49,7 +16,7 @@ pub(super) fn splits(
     for (pc, i) in f.code.iter().enumerate() {
         let Op::Next { iterator, .. } = i.op else { continue };
         if !iterators.contains(&(iterator as u32)) { continue; }
-        if let Some(at) = taken_apart(f, m, ends, &entered, pc) { found.insert(pc, (iterator as u32, at)); }
+        if let Some(at) = ir::splice::taken_apart(f, m, ends, &entered, pc) { found.insert(pc, (iterator as u32, at)); }
     }
     found
 }
@@ -310,7 +277,9 @@ impl Lower<'_, '_, '_> {
         let wanted = self.b.iconst(Type::I64, (method | id as u64) as i64);
         let same = self.b.icmp(IntCC::Eq, bits, wanted);
         self.check(same, no);
-        if let Some(on) = on {
+        // The pairs of a list may be taken apart in place, unless the program changed how lists are.
+        let asks = on.is_some() && id == Intrinsic::ListEntries;
+        if let Some(on) = on.filter(|_| !asks) {
             let view = self.view(on, no);
             self.even(view, true, other);
             let shape = self.b.load(MemKind::I64, view, std::mem::offset_of!(abi::Direct, shape) as i32);
@@ -321,9 +290,13 @@ impl Lower<'_, '_, '_> {
             let plain = self.b.binary(Bin::Bor, open, frozen);
             self.check(plain, other);
         }
-        let yes = self.int(1);
-        self.store_flag(dst, yes)?;
-        self.b.jump(done, &[]);
+        if asks {
+            self.b.jump(other, &[]);
+        } else {
+            let yes = self.int(1);
+            self.store_flag(dst, yes)?;
+            self.b.jump(done, &[]);
+        }
         self.b.switch_to_block(no);
         self.known.clear();
         let zero = self.int(0);

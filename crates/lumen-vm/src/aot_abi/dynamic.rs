@@ -85,6 +85,11 @@ pub struct CallStack {
     pub lookup_mask: u64,
     /// The address of the first of [`Birth::COUNT`] records, zero before there is any.
     pub births: u64,
+    /// The address of the first of the [`Birth`]s of closures, by how many captures they have: from none to
+    /// [`CLOSURE_CAPTURES`]. Zero before there is any, and one without an `image` holds nothing. The image is of
+    /// a closure whose captures are NIL, and the code that makes one stores its function at [`CLOSURE_INDEX`]
+    /// and its [`closure_marker`] in the view, which is at [`RECORD_FIELDS`].
+    pub closures: u64,
 }
 
 /// How compiled code enters a plain closure of a function itself: one without bound values or
@@ -378,6 +383,10 @@ pub const VIEW_OFFSET: u32 = 8;
 pub const RECORD_SHAPE: u32 = 16;
 /// From the address in a [`REF`] to the room for the fields of a table, as words.
 pub const RECORD_FIELDS: u32 = 80;
+/// The most captures of a closure that lie in its object.
+pub const CLOSURE_CAPTURES: u32 = 8;
+/// From the address of a closure to the index of its function, a u32 behind its view.
+pub const CLOSURE_INDEX: u32 = RECORD_FIELDS + core::mem::size_of::<Direct>() as u32;
 
 /// Only a closure with this image index and this exact number of
 /// capture words can publish the value. No aligned address can match.
@@ -1767,6 +1776,8 @@ intrinsics! {
     /// `(list)`: the positions, and the position and element pairs, of the list as lists.
     ListKeys = 213;
     ListEntries = 214;
+    /// `(list)`: the elements of the list, however the program iterates it.
+    ListValues = 217;
     /// `(list, target, start, end)`: copy the elements from `start` up to `end` onto `target`, in place.
     ListCopyWithin = 215;
     /// `(list, index, value)`: a copy with one element replaced; a negative index counts from the end.
@@ -2878,6 +2889,10 @@ pub const FUNCTION_GLOBAL: u32 = 1 << 30;
 ///   absence yields a NIL word. Null requires ordinary lookup.
 /// * `u32 lumen_v1_entry_method(Context *, Word *callee, u32 c)`: run a method of a map or set called
 ///   with its receiver, or return 0 when the general call has to
+/// * `const Word *lumen_v1_entry_get(const Context *, const Word *map, const Word *key)`: what the method of
+///   the library that reads a map gives, under the rules of `lumen_v1_lookup_identity`
+/// * `u32 lumen_v1_entry_edit(Context *, u32 id, u32 kinds, const Word *on, const Word *key, const Word *value)`:
+///   the other methods of maps and sets, 0 when the call has to run
 /// * `u32 lumen_v1_module_status(Context *, char *out, u32 capacity)`: format the
 ///   pending exception for a host as `ClassName: message`. It returns the
 ///   bytes written (zero-terminated), or the length needed when `out` is null
@@ -2891,7 +2906,7 @@ pub const FUNCTION_GLOBAL: u32 = 1 << 30;
 /// * `u32 lumen_v1_run_jobs(Context *, u32 limit, u32 *ran)`
 pub const ENTRY_POINTS: &[&str] = &[
     "lumen_v1_module_open", "lumen_v1_module_code", "lumen_v1_module_run", "lumen_v1_module_call",
-    "lumen_v1_lookup_identity", "lumen_v1_lookup_name", "lumen_v1_entry_method", "lumen_v1_module_status", "lumen_v1_set_output", "lumen_v1_set_clock", "lumen_v1_set_stack", "lumen_v1_run_jobs",
+    "lumen_v1_lookup_identity", "lumen_v1_lookup_name", "lumen_v1_entry_method", "lumen_v1_entry_get", "lumen_v1_entry_edit", "lumen_v1_module_status", "lumen_v1_set_output", "lumen_v1_set_clock", "lumen_v1_set_stack", "lumen_v1_run_jobs",
 ];
 
 #[cfg(test)]

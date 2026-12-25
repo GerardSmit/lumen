@@ -9,7 +9,13 @@
 
 pub(crate) mod arguments;
 mod assigned;
+#[cfg(feature = "aot-dynamic-lowering")]
+pub(crate) mod attempts;
 mod build;
+#[cfg(feature = "aot-dynamic-lowering")]
+pub(crate) mod classes;
+#[cfg(feature = "aot-dynamic-lowering")]
+pub(crate) mod cursors;
 pub mod encode;
 mod exits;
 #[cfg(feature = "aot-dynamic-lowering")]
@@ -36,7 +42,7 @@ pub mod sharing;
 mod spaces;
 mod specialize;
 mod bodies;
-mod splice;
+pub(crate) mod splice;
 #[cfg(all(test, feature = "aot-dynamic-lowering"))]
 mod tests;
 mod verify;
@@ -47,7 +53,7 @@ pub use exits::{Cleanup, Ending};
 pub use flow::{successors, Flow, Handler, Node};
 pub use opt::fold_binary;
 pub use crate::kind::Kinds;
-pub use op::{Args, Arith, Capture, Compare, Members, Narrow, Op, Operand, Over, Private, Results, Spread};
+pub use op::{attempted, Args, Arith, Capture, Compare, Members, Narrow, Op, Operand, Over, Private, Results, Spread};
 
 use crate::aot_abi::dynamic as abi;
 pub use crate::aot_abi::dynamic::{float_step, Hook, Intrinsic, NumberFormat, Rules};

@@ -233,6 +233,9 @@ pub(super) enum Act {
     Call { at: u32, args: Vec<u32>, receiver: Option<u32>, want: u32 },
     /// A library function that registers compute for the right kinds of arguments, see [`native::computes`].
     Library { dst: u32, id: Intrinsic, args: Vec<u32> },
+    /// Does what a call would, or nothing and continues at `to`, see [`Op::Attempt`]. A twin always takes that
+    /// way, where it knows the call.
+    Attempt { dst: u32, reads: Vec<u32>, result: Option<Kind>, to: usize },
     Goto(usize),
     If { test: u32, when: bool, to: usize },
     IfNil { test: u32, when: bool, to: usize },
@@ -1088,6 +1091,10 @@ impl<'a> Analysis<'a> {
                 },
                 pure: matches!(id, Intrinsic::Length | Intrinsic::IsList | Intrinsic::TagOf | Intrinsic::MapSize),
             },
+            Op::Attempt { dst, id, other, .. } => Act::Attempt {
+                dst: *dst as u32, reads: used().0, to: *other,
+                result: matches!(id, Intrinsic::MapHas | Intrinsic::MapDelete).then_some(Kind::Bool),
+            },
             Op::CallList { .. } | Op::Construct { .. } if self.ir.suspends => Act::Unknown,
             Op::Call { .. } | Op::TailCall { .. } | Op::Return { .. } | Op::Varargs { .. } | Op::Yield { .. } | Op::Await { .. } | Op::Delegate { .. }
             | Op::IterateAsync { .. } | Op::NextAsync { .. } | Op::CloseAsync { .. } | Op::NewTarget { .. } => Act::Unknown,
@@ -1499,6 +1506,7 @@ impl<'a> Analysis<'a> {
                 if let Some(r) = receiver { regs.remove(r); }
             }
             Act::Goto(_) | Act::Return(_) | Act::Leave(_) | Act::Nop | Act::Line => {}
+            Act::Attempt { dst, .. } => if !twin { regs.remove(dst); },
             Act::Effect { .. } if matches!(self.unit(u).code[pc].op, Op::CheckSet { src, .. }
                 if !matches!(regs.get(&(src as u32)), None | Some(Kind::Outer(_)))) => {}
             Act::Effect { .. } if twin && matches!(self.unit(u).code[pc].op, Op::SetField { .. }) => {
@@ -1628,6 +1636,10 @@ impl<'a> Analysis<'a> {
                 if !live { pending = true; break; }
                 match act {
                     Act::Goto(to) => { edges.push((to, regs.clone())); live = false; }
+                    Act::Attempt { to, .. } => {
+                        edges.push((to, regs.clone()));
+                        live = key.is_none();
+                    }
                     // A missing entry or any other result has already bailed.
                     // Neither path below runs the cold initializer speculatively.
                     Act::If { test, when, to } if regs.get(&test) == Some(&Kind::PackedHit) => {
@@ -1915,6 +1927,13 @@ impl<'a> Analysis<'a> {
         }
         (order, counted)
     }
+}
+
+#[cfg(test)]
+pub(super) fn acts_of(m: &ir::Module, unit: usize) -> Acts {
+    let flows: Vec<Flow> = m.functions.iter().map(|f| Flow::of(f).unwrap()).collect();
+    let a = Analysis::new(m, &flows, &infer::module(m));
+    a.acts[unit].clone()
 }
 
 /// Find and define the twins of a program. Returns the call sites that can use them, and what the
@@ -3014,7 +3033,7 @@ fn lower(
                     let within = l.counted(*r, counter_kind(&regs, *r).ok_or("an invalid loop")?, prepares);
                     l.branch(within, !prepares, at(*to)?);
                 }
-                Act::Goto(to) => { l.b.jump(at(*to)?, &[]); live = false; }
+                Act::Goto(to) | Act::Attempt { to, .. } => { l.b.jump(at(*to)?, &[]); live = false; }
                 Act::Leave(_) => { l.b.jump(bail, &[]); live = false; }
                 Act::Return(src) => {
                     if let Some((_, address, mem)) = staged {

@@ -561,7 +561,7 @@ mod tests {
         };
         let flow = ir::Flow::of(&f).unwrap();
         let node = (flow.start(), 1);
-        let t = Typed { counts: Default::default(), elements: Default::default(), expected: Default::default(), whole: Default::default(),
+        let t = Typed { counts: Default::default(), elements: Default::default(), expected: Default::default(), whole: Default::default(), loans: Default::default(), straight: Default::default(), busy: Default::default(), lends: false, spans: Default::default(),
             acts: BTreeMap::new(), first: flow.start(), end: None,
             nodes: flow.nodes.iter().map(|&((state, pc), out)| {
                 ((state, pc), (out, flow.handlers(state).iter().map(|h| h.at).collect()))

@@ -38,6 +38,34 @@ macro_rules! programs {
 
 /// The program is also one of those that are compiled ahead of time.
 #[test]
+fn inner_loop_counter() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/inner_loop_counter.js");
+    check("inner_loop_counter", program, include_str!("fixtures/compiled/inner_loop_counter.txt"));
+}
+
+/// The program is also one of those that are compiled ahead of time.
+#[test]
+fn refused_writes() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/refused_writes.js");
+    check("refused_writes", program, include_str!("fixtures/compiled/refused_writes.txt"));
+}
+
+/// The program is also one of those that are compiled ahead of time.
+#[test]
+fn accessor_on_object_prototype() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/accessor_on_object_prototype.js");
+    check("accessor_on_object_prototype", program, include_str!("fixtures/compiled/accessor_on_object_prototype.txt"));
+}
+
+/// The program is also one of those that are compiled ahead of time.
+#[test]
+fn changed_classes() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/changed_classes.js");
+    check("changed_classes", program, include_str!("fixtures/compiled/changed_classes.txt"));
+}
+
+/// The program is also one of those that are compiled ahead of time.
+#[test]
 fn converted_arguments() {
     let program = include_str!("../../../examples/console-gc/programs/javascript/converted_arguments.js");
     check("converted_arguments", program, include_str!("fixtures/compiled/converted_arguments.txt"));
@@ -46,7 +74,7 @@ fn converted_arguments() {
 programs! {
     absent_fields added_elements argument_lists bound_functions chosen_elements converted_objects
     counted_as_numbers counted_results deep_objects element_searches inherited_names instances
-    iterators joined_texts lengths_and_signs list_callbacks lists_with_holes loops_over_lists math_arguments
+    iterators joined_texts lengths_and_signs list_callbacks list_steps lists_with_holes loops_over_lists math_arguments
     names_visited numbered_literals objects_or_numbers primitive_fields return_on_a_rare_way
     scopes_apart setters super_lookups text_numbers text_parts truths values_before_throws
     values_past_throws

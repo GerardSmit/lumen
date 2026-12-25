@@ -14,7 +14,8 @@ pub(super) fn services(f: &mut Function, calls: &dyn Fn(Intrinsic) -> bool, rece
     for i in &mut f.code {
         match i.op {
             Op::Initialize { ran: dst, .. } | Op::IsClosure { dst, .. } => i.op = Op::Const { dst, value: Const::Bool(false) },
-            Op::CaptureOf { dst, .. } => i.op = Op::Const { dst, value: Const::Nil },
+            Op::Instance { dst, init, .. } if dst + 1 == init => i.op = Op::Clear { first: dst, count: 2 },
+            Op::CaptureOf { dst, .. } | Op::FindAccessor { dst, .. } | Op::FindInitializer { dst, .. } => i.op = Op::Const { dst, value: Const::Nil },
             _ => {}
         }
     }

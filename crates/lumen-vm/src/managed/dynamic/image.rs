@@ -366,7 +366,7 @@ fn empty_state(module: Module) -> State {
         #[cfg(target_pointer_width = "64")]
         library_tokens: [const { Cell::new(0) }; 2],
         library_names: core::cell::OnceCell::new(),
-        overflowing: Cell::new(false), site: RefCell::new(None), detail: RefCell::new((0, Vec::new())), direct: Cell::new(usize::MAX), native: Cell::new(0), epoch: Cell::new(1), roots: [table::Shape::root(abi::MAP), table::Shape::root(abi::OBJECT)], names: Default::default(), methods: RefCell::new(Vec::new()), reads: RefCell::new(Vec::new()), lookups: RefCell::new(Vec::new()), other_adds: Cell::new(0), global_sites: RefCell::new(Vec::new()), prototype: RefCell::new(Value::NIL), made: RefCell::new(Vec::new()), births: Default::default(), made_next: Cell::new(0), calls: RefCell::new(Vec::new()), layouts: RefCell::new(Vec::new()), returned: RefCell::new(Value::NIL), culprit: RefCell::new(Value::NIL),
+        overflowing: Cell::new(false), site: RefCell::new(None), detail: RefCell::new((0, Vec::new())), direct: Cell::new(usize::MAX), native: Cell::new(0), epoch: Cell::new(1), roots: [table::Shape::root(abi::MAP), table::Shape::root(abi::OBJECT)], names: Default::default(), methods: RefCell::new(Vec::new()), reads: RefCell::new(Vec::new()), lookups: RefCell::new(Vec::new()), other_adds: Cell::new(0), global_sites: RefCell::new(Vec::new()), prototype: RefCell::new(Value::NIL), made: RefCell::new(Vec::new()), births: Default::default(), closures: Default::default(), made_next: Cell::new(0), calls: RefCell::new(Vec::new()), layouts: RefCell::new(Vec::new()), returned: RefCell::new(Value::NIL), culprit: RefCell::new(Value::NIL),
         #[cfg(feature = "aot-fiber")]
         fibers: Default::default(),
         #[cfg(feature = "aot-bind")]
@@ -613,6 +613,38 @@ pub unsafe extern "C" fn lumen_v1_entry_method(raw: *mut Context, callee: *mut W
     let Some(ctx) = raw.as_ref() else { return 0 };
     if ctx.dynamic.get().is_none() { return 0; }
     u32::from(ctx.entry_method(&Regs::new(callee.sub(1)), c))
+}
+
+/// The value under `key` in the map `on`, or NIL when there is none, where a call of the library method that
+/// reads it gives that and runs nothing of the program. Null when the call has to tell.
+///
+/// # Safety
+/// The live input and result lifetime rules of lumen_v1_lookup_identity apply.
+#[no_mangle]
+pub unsafe extern "C" fn lumen_v1_entry_get(raw: *const Context, on: *const Word, key: *const Word) -> *const Word {
+    static ABSENT: Word = Word::NIL;
+    probe_words(raw, on, key, |ctx, on, key| {
+        if !ctx.t_finds_library(on, crate::kind::Kinds::of(&[abi::ON_MAP])) { return None; }
+        ctx.t_quick_entry(on, key, |v| {
+            let word = v.map_or(&ABSENT, |v| &v.0);
+            (word.tag != abi::HOLE).then(|| core::ptr::from_ref(word))
+        })?
+    })
+}
+
+/// Do what the method `id` of a map or set does, see [`Context::entry_edit`].
+///
+/// # Safety
+/// Called by compiled code of a module that is open. The addresses are of words that a live value owns.
+#[no_mangle]
+pub unsafe extern "C" fn lumen_v1_entry_edit(
+    raw: *mut Context, id: u32, kinds: u32, on: *const Word, key: *const Word, value: *const Word,
+) -> u32 {
+    // Value is transparent over Word.
+    let (Some(ctx), Some(on), Some(key), Some(value)) =
+        (raw.as_ref(), on.cast::<Value>().as_ref(), key.cast::<Value>().as_ref(), value.cast::<Value>().as_ref()) else { return 0 };
+    if ctx.dynamic.get().is_none() { return 0; }
+    ctx.entry_edit(id, crate::kind::Kinds(kinds), on, key, value)
 }
 
 /// Read a constant-name property without invoking an accessor, hook or

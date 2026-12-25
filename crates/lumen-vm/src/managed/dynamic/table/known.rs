@@ -4,7 +4,7 @@
 //!
 //! What holds for all tables of a shape is kept once for the program, by shape and name (see [`abi::Lookup`]),
 //! so a place may meet any number of shapes. The rest is kept by place.
-use super::access::{watch_table, Want};
+use super::access::Want;
 use super::*;
 
 /// How many kinds of receivers a place keeps an answer for.
@@ -285,7 +285,7 @@ impl Context {
             None if proto.tag() == abi::NULL => Found::Nothing,
             None => {
                 if self.t_builtin(on, name, Want { presence: true, ..Want::FIELD }).ok()?.is_some() { return None; }
-                watch_table(&self.t_extension_table(&self.state().globals, abi::ON_OBJECT).ok()??);
+                if !self.t_watch_added() { return None; }
                 Found::Nothing
             }
         };

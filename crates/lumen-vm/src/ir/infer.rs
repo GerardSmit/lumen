@@ -1504,8 +1504,8 @@ impl Fun<'_> {
                     },
                 }
             },
-            // Whoever asks which function it is only calls it.
-            Op::IsClosure { .. } => {}
+            // Whoever asks which function it is only calls it, and what is found on a value gives nothing of it away.
+            Op::IsClosure { .. } | Op::FindAccessor { .. } => {}
             Op::CaptureOf { function, cell, .. } => if !cell { self.fx.outside.insert(*function); },
             // Tests and comparisons by identity give nothing away. A function counts as let out anyway.
             Op::Truth { src: r, .. } | Op::IsKind { src: r, .. } | Op::Branch { test: r, .. } | Op::BranchNil { test: r, .. }
@@ -1513,6 +1513,10 @@ impl Fun<'_> {
             Op::RunsNative { callee, on, .. } => {
                 self.escape(func(*callee));
                 if let Some(on) = on { self.escape(func(*on)); }
+            }
+            Op::Attempt { on, callee, args, .. } => {
+                if let Some(callee) = callee { self.escape(func(*callee)); }
+                for r in std::iter::once(on).chain(args) { self.leak(leaks(*r)); }
             }
             Op::Compare { op: Compare::Strict | Compare::Same, lhs, rhs, .. } | Op::BranchCompare { op: Compare::Strict | Compare::Same, lhs, rhs, .. } => {
                 self.escape(func(*lhs));
@@ -1880,6 +1884,8 @@ impl Fun<'_> {
                 }
                 id => out.extend(self.answers(*id, args, rules, st).map(|s| (*dst, s))),
             },
+            Op::Attempt { dst, id: Intrinsic::ListPush | Intrinsic::TextUnitAt, .. } => out.push((*dst, Slot::Is(count))),
+            Op::Attempt { dst, id: Intrinsic::MapHas | Intrinsic::MapDelete, .. } => out.push((*dst, Slot::Is(Type::Bool))),
             Op::ForPrep { at, .. } | Op::ForLoop { at, .. } => {
                 let types = [*at, at + 1, at + 2].map(|r| st.regs.get(&r).map(Slot::ty));
                 if let Some(t) = counter_type(types) { out.extend((*at..at + 3).map(|r| (r, Slot::Is(t)))); }

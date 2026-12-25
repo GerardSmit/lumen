@@ -16,7 +16,10 @@ use lumen_codegen::{BinaryOp as Bin, Block, ConvOp, FunctionBuilder, IntCC, MemK
 use std::collections::{BTreeMap, BTreeSet};
 
 mod expected;
+mod loans;
+pub(super) use loans::Around;
 mod packed;
+mod spans;
 mod straight;
 mod whole;
 pub(super) use packed::read_element;
@@ -100,6 +103,14 @@ pub(in super::super) struct Typed {
     counts: BTreeSet<usize>,
     /// The numbers before each instruction that are integers, see `whole.rs`.
     whole: BTreeMap<Node, whole::Whole>,
+    /// The loans before each instruction, the reads with one way only, and the instructions where a window can
+    /// take over, once these are solved. See `loans.rs`.
+    loans: BTreeMap<Node, loans::Loans>,
+    straight: BTreeSet<usize>,
+    busy: BTreeSet<usize>,
+    lends: bool,
+    /// The containers that loops look at once, see `spans.rs`.
+    spans: spans::Spans,
     /// The registers whose slot in the activation holds no reference.
     clean: ir::live::Clean,
 }
@@ -138,6 +149,7 @@ fn uses(act: &Act, regs: &Regs, suspends: bool) -> Option<Uses> {
         Act::Call { at, args, receiver, want } =>
             of(args.iter().chain(receiver).copied().chain([*at]).collect(), (*at..at + want.max(&2) - 1).collect()),
         Act::Library { dst, id, args } => holds(args.clone(), *dst, native::asks(*id).then_some(Kind::Bool)),
+        Act::Attempt { dst, reads, result, .. } => holds(reads.clone(), *dst, *result),
         Act::Goto(_) | Act::Nop | Act::Line => of(vec![], vec![]),
         Act::If { test, .. } | Act::IfNil { test, .. } => of(vec![*test], vec![]),
         Act::IfCmp { x, y, .. } => of(vec![*x, *y], vec![]),
@@ -329,7 +341,7 @@ fn risky(act: &Act) -> bool {
 fn target(act: &Act) -> Option<usize> {
     match *act {
         Act::Goto(to) | Act::If { to, .. } | Act::IfNil { to, .. } | Act::IfCmp { to, .. }
-        | Act::ForPrep(_, to) | Act::ForLoop(_, to) => Some(to),
+        | Act::ForPrep(_, to) | Act::ForLoop(_, to) | Act::Attempt { to, .. } => Some(to),
         _ => None,
     }
 }
@@ -407,9 +419,13 @@ impl Typed {
         });
         let doubles = policy.guess == Kind::Num && policy.rules.has(Rules::DOUBLE_NUMBERS);
         let counts = expected.iter().copied()
-            .filter(|&pc| doubles && matches!(&f.code[pc].op, ir::Op::GetField { name, .. } if length(name))).collect();
+            .filter(|&pc| doubles && match &f.code[pc].op {
+                ir::Op::GetField { name, .. } => length(name),
+                ir::Op::Attempt { id, .. } => *id == ir::Intrinsic::TextUnitAt,
+                _ => false,
+            }).collect();
         let mut t = Self {
-            elements, expected, counts, whole: BTreeMap::new(), acts, nodes, first, end, states: BTreeMap::new(), live: BTreeMap::new(), falls_back: BTreeSet::new(), policy, special,
+            elements, expected, counts, whole: BTreeMap::new(), loans: BTreeMap::new(), straight: BTreeSet::new(), busy: BTreeSet::new(), lends: false, spans: Default::default(), acts, nodes, first, end, states: BTreeMap::new(), live: BTreeMap::new(), falls_back: BTreeSet::new(), policy, special,
             clean: clean.clone(), held: BTreeMap::new(),
         };
         t.liveness(f);
@@ -532,7 +548,8 @@ impl Typed {
                     if let Some(u) = uses(act, &regs, policy.suspends) {
                         for r in u.writes {
                             if let Some(slot) = held.get_mut(r as usize) {
-                                *slot = needs.is_none() && !matches!(regs.get(&r), Some(Kind::Nil))
+                                // One that missed left what was there.
+                                *slot = matches!(act, Act::Attempt { .. }) && *slot || needs.is_none() && !matches!(regs.get(&r), Some(Kind::Nil))
                                     && regs.get(&r).is_none_or(|k| k.ty().is_none());
                             }
                         }
@@ -912,9 +929,18 @@ pub(super) struct Overlay {
     /// What is known at the current point.
     regs: Regs,
     /// Edges whose values have not moved to where their target expects them.
-    edges: Vec<(Block, Node, Regs, whole::Whole)>,
+    edges: Vec<(Block, Node, Regs, whole::Whole, loans::Loans, bool)>,
+    /// The registers that are loans at the current point, and whether they need owners before anything is released.
+    pub lent: loans::Loans,
+    late: bool,
+    /// The instructions whose result becomes a loan.
+    pub lending: BTreeSet<usize>,
     /// The registers whose integer variable is right at the current point.
     whole: whole::Whole,
+    /// The span that the current instruction uses.
+    span: Option<usize>,
+    /// What is lowered runs in place of the instructions there.
+    window: bool,
 }
 
 impl Overlay {
@@ -928,7 +954,7 @@ impl Overlay {
         let block = b.create_block();
         let (mut regs, mut whole) = (self.regs.clone(), self.whole.clone());
         if let Some(r) = written { regs.remove(&r); whole.remove(&r); }
-        self.edges.push((block, to, regs, whole));
+        self.edges.push((block, to, regs, whole, self.lent.clone(), self.window));
         block
     }
 }
@@ -1007,13 +1033,13 @@ impl<'f> Lower<'_, 'f, '_> {
     pub(super) fn typed_body(&mut self, t: Typed, labels: &BTreeSet<Node>) -> Result<Block, String> {
         let mut skipped = BTreeSet::new();
         let blocks: BTreeMap<Node, Block> = t.states.keys().map(|&node| (node, self.b.create_block())).collect();
-        self.overlay = Some(Overlay { vars: Vars::new(), regs: Regs::new(), edges: vec![], whole: Default::default() });
+        self.overlay = Some(Overlay { vars: Vars::new(), regs: Regs::new(), edges: vec![], whole: Default::default(), lent: Default::default(), late: false, lending: t.lending(), span: None, window: false });
         for (&(state, pc), entering) in &t.states {
             let (out, handlers) = &t.nodes[&(state, pc)];
             (self.state, self.out) = (state, *out);
             self.b.switch_to_block(blocks[&(state, pc)]);
             self.known.clear();
-            if labels.contains(&(state, pc)) { self.spellings.clear(); }
+            if labels.contains(&(state, pc)) { self.spellings = self.missed.get(&pc).cloned().unwrap_or_default(); }
             self.pc = pc;
             self.rules = self.build.ir.rules_at(self.f, pc);
             let policy = t.policy_at(pc);
@@ -1029,6 +1055,12 @@ impl<'f> Lower<'_, 'f, '_> {
             }
             self.overlay()?.whole = known_whole;
             let start = self.held(entering, |_| true)?;
+            self.overlay()?.lent = t.loans.get(&(state, pc)).cloned().unwrap_or_default();
+            self.overlay()?.span = t.spans.used(pc);
+            if t.busy.contains(&pc) { self.give_owners(|r| t.live[&pc].contains(&r))?; }
+            let growing = self.growing(&t, pc);
+            let (mut bail, mut bails) = (bail, vec![]);
+            let mut row = t.held.get(&(state, pc)).cloned().unwrap_or_default();
             // A literal or a run of argument copies may be cheaper as
             // one scalar call. Promoted operands are stale in memory at
             // this point. Forward matching machine values. Handlers and
@@ -1059,11 +1091,13 @@ impl<'f> Lower<'_, 'f, '_> {
                         &[]
                     };
                     self.overlay()?.regs = survivors(self.f, entering, pc, to);
+                    self.overlay()?.window = true;
                     match window {
                         Window::Scan(plan) => self.projected_scan(&plan)?,
                         Window::Primitive(plan) => self.numeric_call(&plan, promoted)?,
                         Window::Scalar(site) => self.projected_call(site, promoted)?,
                     }
+                    self.overlay()?.window = false;
                     self.overlay()?.regs = entering.clone();
                 }
             }
@@ -1071,7 +1105,39 @@ impl<'f> Lower<'_, 'f, '_> {
             let mut unexpected = None;
             for act in &t.acts[&pc] {
                 let before = regs.clone();
-                let Some(needs) = policy.apply(act, &mut regs, &t.live[&pc], &mut committed, &|r| t.clean.at(pc, r as usize)) else {
+                let needs = policy.apply(act, &mut regs, &t.live[&pc], &mut committed, &|r| t.clean.at(pc, r as usize));
+                self.overlay()?.late = false;
+                let mut straight = false;
+                if t.lends {
+                    let mut lent = self.overlay()?.lent.clone();
+                    let plan = t.plan((state, pc), act, &before, needs.is_some(), &row, &lent);
+                    t.follow(plan, act, &before, &regs, needs.is_some(), &mut row, &mut lent);
+                    match plan {
+                        loans::Plan::End if !self.overlay()?.lent.is_empty() => {
+                            // From here on the general body finds them in the activation.
+                            bails.push((bail, self.overlay()?.lent.clone()));
+                            self.give_owners(|r| t.live[&pc].contains(&r))?;
+                            bail = self.b.create_block();
+                        }
+                        loans::Plan::Late | loans::Plan::LendLate(_) => self.overlay()?.late = true,
+                        loans::Plan::Share(to, from) => {
+                            let word = self.loan(from).ok_or("no loan")?;
+                            self.lend(to, word)?;
+                            skipped.insert(to);
+                            self.overlay()?.regs = regs.clone();
+                            self.overlay()?.whole.remove(&to);
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    straight = needs.is_none() && t.reads_straight(pc, &before);
+                }
+                if straight {
+                    self.overlay()?.regs = regs.clone();
+                    self.straight(&t, act, &before, bail, &mut skipped)?;
+                    continue;
+                }
+                let Some(needs) = needs else {
                     let used = uses(act, &before, t.policy.suspends);
                     let leaves = t.leaves((state, pc), &before) && t.acts[&pc].len() == 1;
                     if let (true, Some(&(on, key))) = (leaves, t.elements.get(&pc).filter(|(_, key)| before.get(key).copied().is_some_and(numeric))) {
@@ -1147,9 +1213,12 @@ impl<'f> Lower<'_, 'f, '_> {
                     self.wanted = Some(super::Wanted { dst, kind, join, counts });
                     // Ways past the next instruction find the result in the activation.
                     self.overlay()?.regs.remove(&dst);
+                    let spanned = self.overlay()?.span.filter(|_| counts && matches!(act, Act::Lookup { .. }));
+                    if let Some(n) = spanned { self.spanned_length(n, dst)?; }
                     live = self.op()?;
                     self.wanted = None;
                     if !live { break; }
+                    if spanned.is_some() { self.find_again(&t, (state, pc))?; }
                     let other = self.b.create_block();
                     unexpected = Some((other, regs.clone(), dst));
                     // What is known about the register is from before the instruction.
@@ -1177,6 +1246,7 @@ impl<'f> Lower<'_, 'f, '_> {
                 if !live { break; }
             }
             if live {
+                if let Some(on) = growing { self.grown(&t, on, (state, pc))?; }
                 let to = self.reach(*out, pc + 1)?;
                 self.b.jump(to, &[]);
             }
@@ -1196,18 +1266,35 @@ impl<'f> Lower<'_, 'f, '_> {
                 let to = self.general((*out, pc + 1))?;
                 self.b.jump(to, &[]);
             }
-            self.b.switch_to_block(bail);
-            if t.falls_back.contains(&(state, pc)) {
-                self.b.mark_cold();
-                self.write_back(&start)?;
-                let to = self.general((state, pc))?;
-                self.b.jump(to, &[]);
-            } else {
-                self.b.jump(bail, &[]);
+            let entered = if t.busy.contains(&pc) { Default::default() } else { t.loans.get(&(state, pc)).cloned().unwrap_or_default() };
+            bails.push((bail, if bails.is_empty() { entered } else { Default::default() }));
+            for (bail, lent) in bails {
+                self.b.switch_to_block(bail);
+                if t.falls_back.contains(&(state, pc)) {
+                    self.b.mark_cold();
+                    self.known.clear();
+                    self.write_back(&start)?;
+                    self.overlay()?.lent = lent;
+                    self.give_owners(|r| t.live[&pc].contains(&r))?;
+                    let to = self.general((state, pc))?;
+                    self.b.jump(to, &[]);
+                } else {
+                    self.b.jump(bail, &[]);
+                }
             }
-            while let Some((block, to, regs, held_whole)) = self.overlay()?.edges.pop() {
+            while let Some((block, to, regs, held_whole, lent, hit)) = self.overlay()?.edges.pop() {
                 self.b.switch_to_block(block);
                 self.known.clear();
+                let kept = t.loans.get(&to).cloned().unwrap_or_default();
+                if !kept.is_subset(&lent) { return Err(format!("no loans {kept:?} of {lent:?} on the way from {pc} to {}", to.1)); }
+                self.overlay()?.lent = lent;
+                {
+                    let live = t.live.get(&to.1).ok_or("a branch leaves the function")?;
+                    let all = self.overlay()?.lent.clone();
+                    self.overlay()?.lent = all.difference(&kept).copied().collect();
+                    self.give_owners(|r| live.contains(&r))?;
+                    self.overlay()?.lent = kept;
+                }
                 if Some(to) == t.end {
                     let values = self.held(&regs, |r| t.live[&to.1].contains(&r))?;
                     self.write_back(&values)?;
@@ -1250,6 +1337,8 @@ impl<'f> Lower<'_, 'f, '_> {
                     self.known.clear();
                     let from = self.pc;
                     self.pc = to.1;
+                    // It counts with doubles, and can leave past the loop: the integers are found again there.
+                    self.overlay()?.whole.clear();
                     self.contiguous(&t, to)?;
                     self.pc = from;
                     // The loop above it may have counted on.
@@ -1259,6 +1348,9 @@ impl<'f> Lower<'_, 'f, '_> {
                         self.numbers(block)?.set(r, i, Type::I64);
                     }
                 }
+                let from = std::mem::replace(&mut self.pc, to.1);
+                self.find_spans(&t, t.spans.entering(Some(from), hit, to.1), to)?;
+                self.pc = from;
                 self.b.jump(blocks[&to], &[]);
                 if let Some(refused) = refused {
                     self.b.switch_to_block(refused);
@@ -1266,6 +1358,7 @@ impl<'f> Lower<'_, 'f, '_> {
                     self.known.clear();
                     let all = self.held(&regs, |r| live.contains(&r))?;
                     self.write_back(&all)?;
+                    self.give_owners(|r| live.contains(&r))?;
                     let to = self.general(to)?;
                     self.b.jump(to, &[]);
                 }
@@ -1278,9 +1371,13 @@ impl<'f> Lower<'_, 'f, '_> {
             let general = self.general(node)?;
             // The general body can put references in dead slots, even on a
             // backedge with exactly the expected live scalar types.
-            let mut unchecked = skipped.iter().copied().filter(|r| t.vacant(node, *r)
+            let all = skipped.iter().copied().filter(|r| t.vacant(node, *r)
                 && t.states[&node].get(r).and_then(|k| k.tag()).is_none()
-                && !t.clean.at(node.1, *r as usize)).peekable();
+                && !t.clean.at(node.1, *r as usize));
+            let (read, unread): (Vec<u32>, Vec<u32>) = all.partition(|r| t.live[&node.1].contains(r));
+            // What nobody reads any more can go now.
+            if t.lends { for r in unread.iter().copied() { self.vacate(r)?; } }
+            let mut unchecked = read.into_iter().chain(unread.into_iter().filter(|_| !t.lends)).peekable();
             if unchecked.peek().is_some() {
                 let counted = self.any_counted(unchecked);
                 let plain = self.b.unary(UnaryOp::Eqz, counted);
@@ -1302,7 +1399,11 @@ impl<'f> Lower<'_, 'f, '_> {
                     self.numbers(general)?.set(reg, i, Type::I64);
                 }
             }
+            self.find_spans(&t, t.spans.entering(None, false, node.1), node)?;
             self.b.jump(blocks[&node], &[]);
+        }
+        if t.loans.iter().any(|(node, lent)| !lent.is_empty() && self.typed.contains(node) && t.heads_have(node)) {
+            return Err("a loan enters a loop".into());
         }
         self.overlay = None;
         self.known.clear();
@@ -1337,12 +1438,12 @@ impl<'f> Lower<'_, 'f, '_> {
         self.numbers(other)?.set(dst, v, Type::F64);
         let state = self.out;
         let o = self.overlay.as_mut().ok_or("no typed body")?;
-        let (mut regs, mut whole) = (o.regs.clone(), o.whole.clone());
+        let (mut regs, mut whole, lent) = (o.regs.clone(), o.whole.clone(), o.lent.clone());
         regs.insert(dst, Kind::Num);
         whole.remove(&dst);
         whole.remove(&temp);
         let edge = self.b.create_block();
-        o.edges.push((edge, (state, next), regs, whole));
+        o.edges.push((edge, (state, next), regs, whole, lent, false));
         self.b.jump(edge, &[]);
         self.b.switch_to_block(other);
         self.known.clear();
@@ -1468,7 +1569,7 @@ impl<'f> Lower<'_, 'f, '_> {
                 let src = store.then(|| operand(*value)).transpose()?;
                 let index = if has(key) { Some((n.get(*key, Type::I64), Kind::Int)) } else { index };
                 let index = index.unwrap_or_else(|| (self.index_of(*key, bail), Kind::Int));
-                let Some((v, tag)) = self.indexed_number(*on, index, src, t.policy_at(self.pc), bail) else { return Ok(true) };
+                let Some((v, tag)) = self.spanned_number(*on, index, src, t.policy_at(self.pc), bail)? else { return Ok(true) };
                 word_tag = tag;
                 (*value, v)
             }
@@ -1538,6 +1639,7 @@ impl<'f> Lower<'_, 'f, '_> {
         if needs_release && t.vacant((self.state, self.pc), to) {
             skipped.insert(to);
         } else if needs_release && !needs.iter().any(|need| need.reg == to) {
+            if self.overlay()?.late { let live = &t.live[&self.pc]; self.give_owners(|r| live.contains(&r))?; }
             self.vacate(to)?;
         }
         if let Some(tag) = word_tag {

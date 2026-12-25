@@ -15,7 +15,12 @@ const IMAGE: u32 = (1 << 24) + 0xff_ffff;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
-pub(super) enum Host { Open, Code, Run, Call, ContinueAt, LookupIdentity, LookupName, EntryMethod }
+pub(super) enum Host { Open, Code, Run, Call, ContinueAt, LookupIdentity, LookupName, EntryMethod, EntryGet, EntryEdit }
+
+impl Host {
+    /// Whether it returns the address of a word or null.
+    fn finds(self) -> bool { matches!(self, Self::LookupIdentity | Self::LookupName | Self::EntryGet) }
+}
 
 /// Prints how long the steps of a compilation take when `LUMEN_OPT_STATS` is set.
 struct Phases(Option<std::time::Instant>);
@@ -41,6 +46,8 @@ impl Host {
             Self::Call => ("lumen_v1_module_call", vec![I64, I32, I64, I32, I64], &[(0, 1), (2, 1), (4, 1)]),
             Self::ContinueAt => ("lumen_v1_continue_at", vec![I64, I32], &[(0, 1)]),
             Self::EntryMethod => ("lumen_v1_entry_method", vec![I64, I64, I32], &[(0, 1), (1, 8)]),
+            Self::EntryGet => ("lumen_v1_entry_get", vec![I64, I64, I64], &[(0, 1), (1, 8), (2, 8)]),
+            Self::EntryEdit => ("lumen_v1_entry_edit", vec![I64, I32, I32, I64, I64, I64], &[(0, 1), (3, 8), (4, 8), (5, 8)]),
             Self::LookupIdentity | Self::LookupName => {
                 let name = if matches!(self, Self::LookupName) { "lumen_v1_lookup_name" } else { "lumen_v1_lookup_identity" };
                 (name, vec![I64, I64, I64], &[(0, 1), (1, 8), (2, 8)])
@@ -203,7 +210,7 @@ impl Build<'_> {
 
     pub(super) fn host(&mut self, b: &mut FunctionBuilder<'_>, refs: &mut Refs, host: Host) -> Result<FuncRef, String> {
         let (name, params, pointers) = host.contract();
-        let (ty, pointer) = if matches!(host, Host::LookupIdentity | Host::LookupName) { (Type::I64, Some(8)) } else { (Type::I32, None) };
+        let (ty, pointer) = if host.finds() { (Type::I64, Some(8)) } else { (Type::I32, None) };
         self.import(b, refs, HOST + host as u32, name, Signature::new(params, vec![ty]), pointers, pointer)
     }
 
@@ -276,12 +283,15 @@ impl Compiler {
         if one_result(&program) { program.return_calls(); }
         program.prepare()?;
         ir::walks::module(&mut program);
+        ir::classes::module(&mut program);
         ir::arguments::module(&mut program);
         ir::inline::program(&mut program)?;
+        ir::cursors::module(&mut program);
         program.declare();
         super::captures::promote(&mut program);
         ir::resolve::module(&mut program);
         ir::scalars::module(&mut program);
+        ir::attempts::module(&mut program);
         program.fit();
         phases.end("prepare");
         if std::env::var_os("LUMEN_VM_JIT_LOG").is_some() { eprintln!("[llvm] program\n{program}"); }

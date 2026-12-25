@@ -30,6 +30,13 @@
       "control"
     ]
   },
+  "javascript/accessor_on_object_prototype.js": {
+    "row": "Read a field through an accessor of a class, then through one that every object inherits, in the same loop. Variants: the accessor removed, a plain value in its place.",
+    "groups": [
+      "objects",
+      "calls"
+    ]
+  },
   "javascript/async_order.js": {
     "row": "Interleave async workers and promise chains, then settle, race and catch rejections, logging the order of continuations. Variants: other round counts.",
     "groups": [
@@ -60,6 +67,14 @@
       "objects",
       "calls",
       "collections"
+    ]
+  },
+  "javascript/changed_classes.js": {
+    "row": "Read and store through accessors and construct in loops, then replace, shadow, remove and inherit the accessors, change prototypes, and return other objects from constructors. Variants: changes in the middle of a loop, accessors and constructors that throw.",
+    "groups": [
+      "objects",
+      "calls",
+      "exceptions"
     ]
   },
   "javascript/closures.js": {
@@ -219,6 +234,13 @@
       "collections"
     ]
   },
+  "javascript/inner_loop_counter.js": {
+    "row": "Count in an inner loop over a list that writes to an integer array, and test the counter in the loop around it.",
+    "groups": [
+      "numeric",
+      "iteration"
+    ]
+  },
   "javascript/loop_reads.js": {
     "row": "Read numbers and references from list elements and fields in loops, also where a value is missing or has another type.",
     "groups": [
@@ -265,6 +287,13 @@
       "objects",
       "calls",
       "control"
+    ]
+  },
+  "javascript/refused_writes.js": {
+    "row": "Write to frozen objects and to accessors without a setter from strict and from other code. Setters run on frozen objects.",
+    "groups": [
+      "objects",
+      "exceptions"
     ]
   },
   "javascript/regex_text.js": {

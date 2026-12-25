@@ -147,6 +147,7 @@ fn every_operation_lowers() {
         Op::Call { callee: 1, receiver: Some(0), args: Args::one(2), results: Results::Open }, Op::Append { to: 0, items: Args::open(1, 1) },
         Op::CallList { dst: 0, callee: 1, list: 2, names: Some(3) }, Op::Construct { dst: 0, class: 3, args: vec![1, 5] },
         Op::Initialize { ran: 0, class: 3, member: name(), object: 1, target: 4, args: vec![5, 2] },
+        Op::Instance { dst: 0, init: 2, class: 0, asks: false }, Op::Instance { dst: 1, init: 2, class: 0, asks: true }, Op::FindInitializer { dst: 1, class: 1, member: name() }, Op::FindAccessor { dst: 1, on: 1, name: name(), setter: false }, Op::FindAccessor { dst: 0, on: 1, name: name(), setter: true },
         Op::Varargs { results: Results::To { first: 1, count: 2 } }, Op::RestList { dst: 0, tuple: true }, Op::ArgCount { dst: 0 }, Op::RestCount { dst: 0 },
         Op::IsClosure { dst: 0, src: 1, function: 0 }, Op::CaptureOf { dst: 0, closure: 1, function: 0, index: 1, cell: true },
         Op::Iterate { dst: 0, src: 1, over: Over::Pairs }, Op::Next { dst: 1, iterator: 0, has: 2 }, Op::Unpack { first: 1, count: 3, src: 0, how: Spread::Rest(1) },
@@ -154,7 +155,7 @@ fn every_operation_lowers() {
         Op::Increment { dst: 0, src: 1, by: -1 }, Op::Increment { dst: 2, src: 2, by: 1 }, Op::Define { on: 0, key: 1, src: 2, enumerable: false },
         Op::NewCopy { dst: 0, kind: abi::OBJECT, from: 1, room: 2 }, Op::NewCopy { dst: 1, kind: abi::MAP, from: 1, room: 0 }, Op::DefineField { on: 0, name: name(), src: 2 },
         Op::IterateAsync { dst: 0, src: 1 }, Op::NextAsync { dst: 1, iterator: 0, has: 2 }, Op::NextAsync { dst: 0, iterator: 0, has: 2 }, Op::CloseAsync { iterator: 0 },
-        Op::IsKind { dst: 4, src: 1, kinds: Kinds::of(&[abi::ON_TEXT, abi::ON_NIL]), negate: true },
+        Op::IsKind { dst: 4, src: 1, kinds: Kinds::of(&[abi::ON_TEXT, abi::ON_NIL]), negate: true }, Op::SetGlobal { name: name(), src: 4 },
         Op::RunsNative { dst: 0, callee: 1, id: Intrinsic::ListMap, on: Some(2) }, Op::SetGlobal { name: name(), src: 0 },
         Op::RunsNative { dst: 1, callee: 1, id: Intrinsic::Floor, on: None }, Op::SetGlobal { name: name(), src: 1 },
         Op::library(0, Intrinsic::Length, [1]), Op::Line { line: 3, chunk: name() },
@@ -167,6 +168,20 @@ fn every_operation_lowers() {
     b.enter(pad, 3);
     b.emit(Op::ForPrep { at: 0, exit: done });
     b.bind(again);
+    use Intrinsic as I;
+    for (id, kind) in [(I::ListPush, abi::ON_LIST), (I::ListPop, abi::ON_LIST), (I::TextUnitAt, abi::ON_TEXT), (I::MapGet, abi::ON_MAP),
+        (I::MapHas, abi::ON_SET), (I::MapSet, abi::ON_MAP), (I::MapDelete, abi::ON_MAP), (I::SetAdd, abi::ON_SET)] {
+        for callee in [None, Some(3)] {
+            let (other, end) = (b.label(), b.label());
+            let args = (5..5 + attempted(id).unwrap()).collect();
+            b.emit(Op::Attempt { dst: 4, id, on: 1, kinds: Kinds::of(&[kind]), callee, args, other });
+            b.emit(Op::SetGlobal { name: name(), src: 4 });
+            b.emit(Op::Jump { to: end });
+            b.bind(other);
+            b.emit(Op::Nop);
+            b.bind(end);
+        }
+    }
     b.emit(Op::BranchNil { test: 4, when: true, empty: true, to: done });
     b.emit(Op::BranchCompare { op: Compare::Strict, lhs: 0, rhs: 1, when: false, to: done });
     b.emit(Op::BranchCompare { op: Compare::Same, lhs: 0, rhs: 1, when: false, to: done });

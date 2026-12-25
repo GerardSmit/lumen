@@ -283,7 +283,7 @@ impl Context {
     }
 
     pub(super) fn t_call_setter(&self, on: &Value, setter: &Value, value: Value) -> Res<()> {
-        if setter.is_nil() { return self.raise(abi::TYPE); }
+        if setter.is_nil() { return if self.rules().has(Rules::IGNORED_WRITES) { Ok(()) } else { self.raise(abi::TYPE) }; }
         self.call_value(setter, vec![on.clone(), value]).map(drop)
     }
 
@@ -1927,10 +1927,22 @@ impl Context {
         self.t_assign_with(on, key, value, space, depth, false)
     }
 
+    /// The setter that an assignment to an object that takes no new values still runs.
+    #[cold]
+    fn t_setter_of_closed(&self, on: &Value, kind: u32, name: &Value) -> Res<Option<Value>> {
+        if !fielded(kind) || self.rules().has(Rules::FIELD_ROLES) { return Ok(None); }
+        match self.t_raw_at(on, kind, name)?.0 {
+            Raw::Getset(_, set) => Ok(Some(set)),
+            Raw::Plain(_) => Ok(None),
+            Raw::Hole | Raw::Absent => self.t_inherited_setter(on, name),
+        }
+    }
+
     pub(super) fn t_assign_with(&self, on: &Value, key: Value, value: Value, space: Space, depth: u32, bare: bool) -> Res<()> {
         if depth > MAX_HOPS { return self.raise(abi::STACK_LIMIT); }
         let Some((kind, locked)) = self.t_shape(on) else { return self.t_assign_plain(on, key, value) };
         if locked {
+            if let Some(set) = self.t_setter_of_closed(on, kind, &key)? { return self.t_call_setter(on, &set, value); }
             if self.rules().has(Rules::IGNORED_WRITES) { return Ok(()); }
             if self.rules().has(Rules::FIELD_ROLES) {
                 return self.raise_with(abi::TYPE, abi::MSG_STORE, vec![self.kind_name(on), alloc::string::String::new()]);
@@ -1962,6 +1974,7 @@ impl Context {
         }
         if !owns(rules, kind, space, &norm) { return self.raise(abi::TYPE); }
         if self.t_closed_to(on, kind, &norm)? {
+            if let Some(set) = self.t_setter_of_closed(on, kind, &norm)? { return self.t_call_setter(on, &set, value); }
             return if rules.has(Rules::IGNORED_WRITES) { Ok(()) } else { self.raise(abi::TYPE) };
         }
         match self.t_raw_at(on, kind, &norm)? {

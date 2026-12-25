@@ -280,6 +280,8 @@ impl<'a> Compiler<'a> {
     /// The body of a module, as a function without captures.
     pub fn module(&mut self, name: &str, body: &std::borrow::Cow<'_, [Stmt]>, strict: bool, waits: bool) -> Res<FuncId> {
         let at = self.serial();
+        // A script can ask for strict code itself.
+        let strict = strict || matches!(body.first(), Some(Stmt::Expr(Expr::Str(s))) if &**s == "use strict");
         let mut frame = self.frame(name, 0, strict);
         frame.root = true;
         frame.asynchronous = waits;
@@ -300,7 +302,9 @@ impl<'a> Compiler<'a> {
         if let Some(value) = completion.filter(|_| self.b().reaches_end()) { self.b().ret(vec![value]); }
         self.scopes().pop();
         let frame = self.frames.pop().ok_or("no module to end")?;
-        self.functions.insert(at, frame.b.finish()?);
+        let mut code = frame.b.finish()?;
+        if strict != self.program.modules[self.module].strict { code.rules = Some(rules(strict)); }
+        self.functions.insert(at, code);
         Ok(at)
     }
 

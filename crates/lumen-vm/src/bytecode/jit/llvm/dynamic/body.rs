@@ -36,9 +36,11 @@ struct Wanted {
 }
 
 mod added;
+mod attempts;
 mod bitwise;
 pub(super) mod borrowed;
 mod cells;
+mod closures;
 pub(super) mod found;
 pub(super) mod limb;
 mod literals;
@@ -114,6 +116,8 @@ struct Lower<'a, 'f, 'p> {
     known: BTreeMap<u32, u32>,
     /// How the function in a register was named by the instruction that loaded it, in the current block.
     spellings: BTreeMap<u32, String>,
+    /// The same where an [`Op::Attempt`] that missed continues.
+    missed: BTreeMap<usize, BTreeMap<u32, String>>,
     blocks: BTreeMap<Node, Block>,
     /// The landing pad of each state whose instructions can fail.
     pads: BTreeMap<usize, Block>,
@@ -183,7 +187,7 @@ fn record_area(before: usize, words: usize, after: usize) -> (usize, Option<u32>
 /// Returns the function and how many registers its activation needs.
 pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32) -> Result<(Function, usize), String> {
     let p = &build.ir.functions[unit as usize];
-    let Plan { flow, typed, iterators, ends, clean, streams, numeric } = plan;
+    let Plan { flow, mut typed, iterators, ends, clean, streams, numeric } = plan;
     let distinct: BTreeSet<u32> = iterators.values().copied().collect();
     let mut splits = steps::splits(p, build.ir, &ends, &distinct);
     let words = |pairs: usize| p.regs + abi::ITERATOR_WORDS as usize * distinct.len() + abi::PAIR_WORDS as usize * pairs;
@@ -246,7 +250,27 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
     leaders.extend(p.frame_handler.map(|h| (frame, h.at)));
     // Where the typed body can fall back to this one.
     let labels = leaders.clone();
-    if let Some(t) = &typed { leaders.extend(t.fallbacks()); }
+    if let Some(t) = &mut typed {
+        let types = &build.types[unit as usize];
+        let (large, once) = (p.code.len() > LARGE, p.params == 0 && p.captures == 0 && build.ir.init.contains(&(unit as usize)));
+        let around = typed::Around {
+            windows: &|pc| {
+                let next = [scans.get(&pc).map(|p| p.call + 1), numeric.get(&pc).map(|p| p.pack.next), sites.get(&(unit, pc)).and_then(twin::Site::continuation)];
+                let some = scans.contains_key(&pc) || numeric.contains_key(&pc) || sites.contains_key(&(unit, pc));
+                let next: Vec<usize> = next.into_iter().flatten().collect();
+                if some && next.is_empty() { vec![pc] } else { next }
+            },
+            fields: &|pc| match &p.code[pc].op {
+                Op::GetField { on, name: name @ Const::Text(_), called: false, .. } => !build.ir.rules_at(p, pc).has(Rules::FIELD_ROLES)
+                    && !matches!((types.get(pc, *on), name), (ir::Type::Object(layout), Const::Text(name)) if build.ir.field_slot(layout, name).is_some()),
+                _ => false,
+            },
+            warm: &|pc| !(large || once) || loops.iter().any(|&(from, to)| (from..=to).contains(&pc)),
+        };
+        t.find_loans(p, &around);
+        t.find_spans(p, build.ir, &around);
+        leaders.extend(t.fallbacks());
+    }
     let blocks = leaders.into_iter().map(|node| (node, b.create_block())).collect();
     let rules = build.ir.function_rules(p);
     let uniform_rules = p.code.iter().all(|i| i.rules.is_none_or(|r| r == rules));
@@ -258,7 +282,7 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
         uniform_rules, streams, scans, numeric,
         build, sites, f: p, pc: 0, b, refs: Refs::new(), unit, ctx, base, rules, scratch: registers as u32, record_base, iterators, ranges, splits, fused, pairs, loops,
         environment: None, cells: BTreeMap::new(),
-        typed: typed.iter().flat_map(|t| t.entries()).collect(), returns: vec![], known: BTreeMap::new(), spellings: BTreeMap::new(),
+        typed: typed.iter().flat_map(|t| t.entries()).collect(), returns: vec![], known: BTreeMap::new(), spellings: BTreeMap::new(), missed: BTreeMap::new(),
         blocks, pads: BTreeMap::new(), raised: BTreeMap::new(), exits: vec![], ended: None, overlay: None, wanted: None, flow, state: 0, out: 0, resumes: vec![],
         ends, returned: None, returning: BTreeSet::new(), clean, preheaders: BTreeMap::new(), large: p.code.len() > LARGE, literals: vec![], frameless: false,
     };
@@ -275,7 +299,7 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
             }
             l.b.switch_to_block(block);
             l.known.clear();
-            if labels.contains(&(state, pc)) { l.spellings.clear(); }
+            if labels.contains(&(state, pc)) { l.spellings = l.missed.get(&pc).cloned().unwrap_or_default(); }
         } else if falls.take().map(|(from, to)| l.flow.node(from, to)) != Some((state, pc)) {
             return Err(format!("the instruction at {pc} has no incoming edge"));
         }
@@ -366,7 +390,7 @@ pub(super) fn quick(build: &mut Build<'_>, sites: &Sites, unit: u32) -> Result<O
         uniform_rules: true, streams: BTreeMap::new(), scans: BTreeMap::new(), numeric: BTreeMap::new(),
         build, sites, f: p, pc: first.1, b, refs: Refs::new(), unit, ctx, base, rules, scratch: p.regs as u32, record_base: None,
         iterators: BTreeMap::new(), ranges: BTreeMap::new(), splits: BTreeSet::new(), fused: BTreeMap::new(), pairs: BTreeMap::new(), loops: vec![], environment: None, cells: BTreeMap::new(), typed: BTreeSet::new(), returns: vec![], known: BTreeMap::new(),
-        spellings: BTreeMap::new(), blocks: BTreeMap::new(), pads: BTreeMap::new(), raised: BTreeMap::new(), exits: vec![], ended: None,
+        spellings: BTreeMap::new(), missed: BTreeMap::new(), blocks: BTreeMap::new(), pads: BTreeMap::new(), raised: BTreeMap::new(), exits: vec![], ended: None,
         overlay: None, wanted: None, flow, state: first.0, out: first.0, resumes: vec![], ends, returned: None, returning: BTreeSet::new(), clean: Default::default(),
         preheaders: BTreeMap::new(), large: false, literals: vec![], frameless: true,
     };
@@ -462,7 +486,10 @@ impl Lower<'_, '_, '_> {
     fn tag(&mut self, r: u32) -> Value {
         match self.tag_of(r) {
             Some(t) => self.int(t),
-            None => self.b.load(MemKind::I32, self.base, (r * abi::WORD_BYTES + abi::TAG_OFFSET) as i32),
+            None => match self.loan(r) {
+                Some((head, _)) => self.b.convert(ConvOp::Wrap, Type::I32, head),
+                None => self.b.load(MemKind::I32, self.base, (r * abi::WORD_BYTES + abi::TAG_OFFSET) as i32),
+            },
         }
     }
     fn known_plain(&self, r: u32) -> bool {
@@ -501,6 +528,9 @@ impl Lower<'_, '_, '_> {
         self.b.icmp(IntCC::Eq, a, b)
     }
     fn bits(&mut self, kind: MemKind, r: u32) -> Value {
+        if let Some((_, bits)) = self.loan(r) {
+            return if kind == MemKind::F64 { self.b.convert(ConvOp::Bitcast, Type::F64, bits) } else { bits };
+        }
         self.b.load(kind, self.base, (r * abi::WORD_BYTES + abi::BITS_OFFSET) as i32)
     }
     /// The register holds no reference, so it can be overwritten directly.
@@ -1072,6 +1102,59 @@ impl Lower<'_, '_, '_> {
         let status = self.b.call_fn(f, &args)[0];
         self.known.clear();
         self.after(Service::Construct, status)
+    }
+
+    /// [`Op::Instance`].
+    fn instance(&mut self, dst: u32, init: u32, class: u32, asks: bool) -> Result<(), String> {
+        if self.cold() { return self.give(dst, init, None); }
+        let f = super::births::instance(self.build, &mut self.b, &mut self.refs, asks)?;
+        let args = [self.ctx, self.base, self.int(self.scratch), self.int(class)];
+        let made = self.b.call_fn(f, &args)[0];
+        for r in [self.scratch, self.scratch + 1] { self.known.remove(&r); }
+        self.give(dst, init, Some(made))
+    }
+
+    /// [`Op::FindInitializer`].
+    fn find_initializer(&mut self, dst: u32, class: u32, member: &Const) -> Result<(), String> {
+        let nil = self.b.iconst(Type::I64, 0);
+        if self.cold() { return self.store(dst, abi::NIL, MemKind::I64, nil); }
+        self.record_rules()?;
+        let name = self.build.pool.add(member);
+        let f = super::births::initializer(self.build, &mut self.b, &mut self.refs)?;
+        let args = [self.ctx, self.base, self.int(self.scratch), self.int(class), self.int(name)];
+        let found = self.b.call_fn(f, &args)[0];
+        self.take_found(dst, found)
+    }
+
+    /// Move the function that a helper left in the scratch word to `dst` where `found` holds, and make that NIL otherwise.
+    fn take_found(&mut self, dst: u32, found: Value) -> Result<(), String> {
+        let scratch = self.scratch;
+        self.known.remove(&scratch);
+        let other = self.b.create_block();
+        self.check(found, other);
+        self.hand(dst, scratch)?;
+        self.or(other, |l| {
+            let nil = l.b.iconst(Type::I64, 0);
+            l.store(dst, abi::NIL, MemKind::I64, nil)
+        })
+    }
+
+    /// Move the first two scratch words to `dst` and `init` where `found` holds, and make those NIL otherwise.
+    fn give(&mut self, dst: u32, init: u32, found: Option<Value>) -> Result<(), String> {
+        let nil = self.b.iconst(Type::I64, 0);
+        let Some(found) = found else {
+            self.store(dst, abi::NIL, MemKind::I64, nil)?;
+            return self.store(init, abi::NIL, MemKind::I64, nil);
+        };
+        let other = self.b.create_block();
+        self.check(found, other);
+        self.hand(dst, self.scratch)?;
+        self.hand(init, self.scratch + 1)?;
+        self.or(other, |l| {
+            let nil = l.b.iconst(Type::I64, 0);
+            l.store(dst, abi::NIL, MemKind::I64, nil)?;
+            l.store(init, abi::NIL, MemKind::I64, nil)
+        })
     }
 
     /// Run the initializer that `class` itself has under `member` on `object`, with the `count` arguments behind it.
@@ -1950,6 +2033,8 @@ impl Lower<'_, '_, '_> {
                 return Ok(());
             }
         }
+        // The typed body has a better way for what is no number, see `loans.rs`.
+        if self.overlay.as_ref().is_some_and(|o| o.lending.contains(&pc)) { return Ok(()); }
         let site = self.build.field_site(self.unit, pc);
         let miss = self.b.create_block();
         let object = borrowed::object(&mut self.b, at, miss);
@@ -3418,7 +3503,7 @@ impl Lower<'_, '_, '_> {
                 // A capture may name the destination, so build it aside.
                 let aside = captures.contains(&Capture::Reg(*dst));
                 let at = if aside { s + 1 } else { r(dst) };
-                self.call(Service::Closure, at, 0, 0, r(function))?;
+                self.new_closure(at, r(function))?;
                 self.fill_captures(at, captures)?;
                 if aside { self.hand(r(dst), at)?; }
             }
@@ -3550,6 +3635,7 @@ impl Lower<'_, '_, '_> {
             }
             Op::NewFilled { dst, count, fill } => { let fill = self.build.pool.add(fill); self.call(Service::NewFilled, r(dst), r(count), 0, fill)?; }
             Op::NewRepeated { dst, kind, count, fill } => self.call(Service::NewRepeated, r(dst), r(count), r(fill), *kind)?,
+            Op::Append { to, items } if items.regs.len() == 1 && !items.open && !self.cold() => self.append(r(to), first(&items.regs))?,
             Op::Append { to, items } => self.call(Service::Append, r(to), first(&items.regs), items.regs.len() as u32, u32::from(items.open))?,
             Op::Extend { to, from } => self.call(Service::Extend, r(to), r(from), 0, 0)?,
             Op::SetRun { on, at, items } => {
@@ -3582,6 +3668,9 @@ impl Lower<'_, '_, '_> {
             }
             Op::CallList { dst, callee, list, names } => self.call(Service::CallList, r(dst), r(callee), r(list), names.map_or(0, |r| r as u32 + 1))?,
             Op::Construct { dst, args, .. } => self.construct(r(dst), args.len() as u32 + 1)?,
+            Op::Instance { dst, init, class, asks } => self.instance(r(dst), r(init), r(class), *asks)?,
+            Op::FindInitializer { dst, class, member } => self.find_initializer(r(dst), r(class), member)?,
+            Op::FindAccessor { dst, on, name, setter } => self.find_accessor(r(dst), r(on), name, *setter)?,
             Op::Initialize { ran, class, member, object, target, args } =>
                 self.initialize(r(ran), (r(class), r(target)), member, r(object), args.len() as u32)?,
             Op::Return { values } => {
@@ -3709,6 +3798,9 @@ impl Lower<'_, '_, '_> {
                     _ => self.call(Service::Intrinsic, dst, at, count, *id as u32)?,
                 }
             }
+            Op::Attempt { dst, id, on, kinds, callee, args, other } => self.attempt(attempts::Attempt {
+                dst: r(dst), id: *id, on: r(on), kinds: *kinds, callee: callee.as_ref().map(r), args, other: *other,
+            })?,
             Op::Line { .. } if self.unseen_line() => {}
             Op::Line { line, chunk } => { let chunk = self.build.pool.add(chunk); self.position(*line, chunk); }
 

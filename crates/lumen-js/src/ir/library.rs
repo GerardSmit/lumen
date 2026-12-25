@@ -172,6 +172,7 @@ pub(super) fn methods() -> Vec<(u8, &'static str, I)> {
         (ON_LIST, "toString", I::TextJoin), (ON_LIST, "toReversed", I::ListReversed),
         (ON_LIST, "toSorted", I::ListSorted), (ON_LIST, "copyWithin", I::ListCopyWithin),
         (ON_LIST, "with", I::ListWith), (ON_LIST, "toSpliced", I::ListToSpliced),
+        (ON_LIST, "keys", I::ListKeys), (ON_LIST, "values", I::ListValues), (ON_LIST, "entries", I::ListEntries),
         (ON_TYPED, "slice", I::TypedSlice), (ON_TYPED, "subarray", I::TypedSubarray), (ON_TYPED, "fill", I::TypedFill),
         (ON_TYPED, "set", I::TypedSet), (ON_TYPED, "copyWithin", I::TypedCopyWithin), (ON_TYPED, "forEach", I::ListForEach), (ON_TYPED, "map", I::ListMap),
         (ON_TYPED, "filter", I::ListFilter), (ON_TYPED, "reduce", I::ListReduce), (ON_TYPED, "reduceRight", I::ListReduceRight),
@@ -196,7 +197,7 @@ pub(super) fn methods() -> Vec<(u8, &'static str, I)> {
         (ON_MAP, "values", I::MapValues), (ON_MAP, "entries", I::MapEntries), (ON_MAP, "forEach", I::MapForEach),
         (ON_SET, "add", I::SetAdd), (ON_SET, "has", I::MapHas), (ON_SET, "delete", I::MapDelete),
         (ON_SET, "clear", I::MapClear), (ON_SET, "values", I::MapKeys), (ON_SET, "keys", I::MapKeys),
-        (ON_SET, "forEach", I::MapForEach),
+        (ON_SET, "entries", I::MapEntries), (ON_SET, "forEach", I::MapForEach),
         (ON_BIGINT, "toString", I::NumberToRadix), (ON_BIGINT, "toLocaleString", I::ToText), (ON_BIGINT, "valueOf", I::ToBig),
         (ON_NUMBER, "toFixed", I::NumberToFixed), (ON_NUMBER, "toString", I::NumberToRadix),
         (ON_BOOL, "toString", I::ToText),
@@ -648,21 +649,6 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
   hidden(g['\0builtin7'], Promise);
   hidden(g['\0builtin9'], Object);
   hidden(g['\0builtin10'], Boolean);
-})();
-"#,
-    ),
-    (
-        "entries|keys|values",
-        r#"(function () {
-  const g = __host.globals();
-  if (g['\0builtin1'] === undefined) g['\0builtin1'] = {};
-  if (g['\0builtin3'] === undefined) g['\0builtin3'] = {};
-  const L = g['\0builtin1'], host = __host;
-  const hidden = (table, name, value) => { host.defineProperty(table, name, { value, writable: true, enumerable: false, configurable: true }); };
-  hidden(L, 'keys', function* () { for (let i = 0; i < this.length; i++) yield i; });
-  hidden(L, 'values', function* () { for (let i = 0; i < this.length; i++) yield this[i]; });
-  hidden(L, 'entries', function* () { for (let i = 0; i < this.length; i++) yield [i, this[i]]; });
-  hidden(g['\0builtin3'], 'entries', function* () { for (const v of this) yield [v, v]; });
 })();
 "#,
     ),

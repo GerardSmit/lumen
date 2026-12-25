@@ -6,7 +6,9 @@
 //! - A field is known by its name alone: it is expected to hold the join of all that is stored under that name
 //!   anywhere. Nothing and nil do not count, so an expected number can be absent.
 //! - A container, a cell, a class or a closure is a [`Node`] for the place that makes it. Nodes that meet in one
-//!   variable become one. A node has one hint for all its elements.
+//!   variable become one. A node has one hint for all its elements. A function, a class and an object that others
+//!   inherit from stay themselves: several that meet are a node of their own, which says which they are.
+//! - An instance is known by what it inherits from, where a field is looked for before its name decides.
 //! - A call reaches the functions of the node in its callee, also when that comes out of a field, and calls of
 //!   library functions reach the functions they are given.
 //! - Where all of that says nothing, a value that is next used as a number is expected to be one.
@@ -19,6 +21,12 @@ use std::collections::{BTreeMap, BTreeSet};
 const ROUNDS: usize = 8;
 /// How often what parameters are used for goes on to the callers.
 const USE_ROUNDS: usize = 3;
+/// In the first rounds, what nothing is known of may only not be seen yet.
+const EARLY: usize = 2;
+/// Steps along what an object inherits from.
+const MOST_PARENTS: usize = 16;
+/// Nodes of several that hold nodes of several.
+const MOST_NESTED: u8 = 4;
 /// Registers times places where control meets: functions with more are not followed.
 const MAX_STATE: usize = 1 << 20;
 /// Work for the whole program, in registers visited. Without enough of it there are no hints.
@@ -38,6 +46,8 @@ enum Hint {
     Native(Intrinsic),
     /// What a place of the program makes.
     Node(u32),
+    /// An object that inherits from this node.
+    Made(u32),
     /// Some object.
     Object,
     Any,
@@ -66,11 +76,25 @@ struct Node {
     /// What constructing it calls.
     init: Hint,
     functions: Vec<FuncId>,
+    /// It never becomes one with another node.
+    single: bool,
+    /// The nodes that it stands for, when it is any of several.
+    of: Vec<u32>,
+    /// What the instances of a class inherit from, and what the thing itself does.
+    proto: Hint,
+    inherits: Hint,
+    /// Its own fields, and the functions of its accessors, by name.
+    fields: BTreeMap<(u32, Role), Hint>,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Role { Value, Getter, Setter }
+
+impl Role { fn accessor(setter: bool) -> Self { if setter { Self::Setter } else { Self::Getter } } }
 
 /// Where a hint is kept.
 #[derive(Clone, Copy)]
-enum Place { Field(u32), Global(u32), Param(FuncId, usize), Rest(FuncId), Result(FuncId), Capture(FuncId, usize), Holds(u32), Keys(u32), Init(u32) }
+enum Place { Field(u32), Accessor(u32, bool), Global(u32), Param(FuncId, usize), Rest(FuncId), Result(FuncId), Capture(FuncId, usize), Holds(u32), Keys(u32), Init(u32), Proto(u32), Inherits(u32), Own(u32, u32, Role) }
 
 /// An instruction.
 #[derive(Clone, Copy)]
@@ -88,6 +112,8 @@ struct World<'m> {
     /// By name.
     fields: Vec<Hint>,
     globals: Vec<Hint>,
+    /// The functions of getters and of setters.
+    accessors: [Vec<Hint>; 2],
     /// By function.
     params: Vec<Vec<Hint>>,
     rest: Vec<Hint>,
@@ -100,20 +126,20 @@ struct World<'m> {
     /// The accesses by position, and the functions that calls reach.
     positions: BTreeSet<(FuncId, usize)>,
     calls: BTreeMap<(FuncId, usize), Vec<FuncId>>,
+    /// The nodes that stand for several others, by those.
+    several: BTreeMap<Vec<u32>, u32>,
+    nested: u8,
+    early: bool,
     changed: bool,
     budget: u64,
 }
 
-/// The join of two hints. Nodes that have to become one go to `work`.
-fn meet(a: Hint, b: Hint, work: &mut Vec<(u32, u32)>) -> Hint {
+/// The join of two hints that are not both nodes.
+fn meet(a: Hint, b: Hint) -> Hint {
     match (a, b) {
         _ if a == b => a,
         (Hint::Unseen, x) | (x, Hint::Unseen) => x,
-        (Hint::Node(x), Hint::Node(y)) => {
-            work.push((x, y));
-            a
-        }
-        (Hint::Node(_) | Hint::Object, Hint::Node(_) | Hint::Object) => Hint::Object,
+        (Hint::Node(_) | Hint::Made(_) | Hint::Object, Hint::Node(_) | Hint::Made(_) | Hint::Object) => Hint::Object,
         _ if a.is_text() && b.is_text() => Hint::Is(Type::Text),
         _ => Hint::Any,
     }
@@ -145,6 +171,7 @@ impl<'m> World<'m> {
             parent: k as u32,
             kinds: if k >= n && !m.functions[k - n].traits.generator { LATER } else { 0 },
             functions: if k < n { vec![k] } else { vec![] },
+            single: k < n,
             ..Node::default()
         }).collect();
         let table = |entries: &[(u8, String, Intrinsic)]| {
@@ -153,12 +180,12 @@ impl<'m> World<'m> {
             out
         };
         let mut w = Self {
-            m, nodes, sites: BTreeMap::new(), names: BTreeMap::new(), fields: vec![], globals: vec![],
+            m, nodes, sites: BTreeMap::new(), names: BTreeMap::new(), fields: vec![], globals: vec![], accessors: Default::default(),
             params: m.functions.iter().map(|f| vec![Hint::Unseen; f.params]).collect(),
             rest: vec![Hint::Unseen; n], results: vec![Hint::Unseen; n],
             captures: m.functions.iter().map(|f| vec![Hint::Unseen; f.captures]).collect(),
             methods: table(&m.library.methods), properties: table(&m.library.properties), initialize: None,
-            positions: BTreeSet::new(), calls: BTreeMap::new(), changed: false, budget: BUDGET,
+            positions: BTreeSet::new(), calls: BTreeMap::new(), several: BTreeMap::new(), nested: 0, early: true, changed: false, budget: BUDGET,
         };
         w.initialize = m.library.hooks.iter().find(|(h, _)| *h == Hook::Initialize).map(|(_, name)| w.name(name.as_bytes()));
         for (name, id) in &m.exports {
@@ -174,6 +201,7 @@ impl<'m> World<'m> {
         self.names.insert(text.to_vec(), k);
         self.fields.push(Hint::Unseen);
         self.globals.push(Hint::Unseen);
+        for all in &mut self.accessors { all.push(Hint::Unseen); }
         k
     }
 
@@ -194,38 +222,84 @@ impl<'m> World<'m> {
         self.root(n)
     }
 
+    /// The node of a class or of an object that others inherit from.
+    fn thing(&mut self, at: At, kinds: u8) -> u32 {
+        let n = self.site(at, 0, kinds);
+        self.nodes[n as usize].single = true;
+        n
+    }
+
     fn kinds(&self, h: Hint) -> u8 { if let Hint::Node(n) = h { self.nodes[self.root(n) as usize].kinds } else { 0 } }
 
     fn join(&mut self, a: Hint, b: Hint) -> Hint {
-        let mut work = vec![];
-        let joined = meet(self.now(a), self.now(b), &mut work);
-        while let Some((x, y)) = work.pop() {
-            let (x, y) = (self.root(x), self.root(y));
-            if x == y { continue; }
-            self.changed = true;
-            let gone = std::mem::replace(&mut self.nodes[y as usize], Node { parent: x, ..Node::default() });
-            let node = &mut self.nodes[x as usize];
-            node.kinds |= gone.kinds;
-            node.holds = meet(node.holds, gone.holds, &mut work);
-            node.keys = meet(node.keys, gone.keys, &mut work);
-            node.init = meet(node.init, gone.init, &mut work);
-            for f in gone.functions { if !node.functions.contains(&f) && node.functions.len() <= MOST_FUNCTIONS { node.functions.push(f); } }
+        let (a, b) = (self.now(a), self.now(b));
+        let (Hint::Node(x), Hint::Node(y)) = (a, b) else { return meet(a, b) };
+        if x == y { return a; }
+        match (self.nodes[x as usize].single, self.nodes[y as usize].single) {
+            (true, true) => return self.any_of(x, y),
+            (false, false) => {}
+            _ => return Hint::Object,
         }
-        self.now(joined)
+        self.changed = true;
+        let gone = std::mem::replace(&mut self.nodes[y as usize], Node { parent: x, ..Node::default() });
+        self.nodes[x as usize].kinds |= gone.kinds;
+        for (place, h) in [(Place::Holds(x), gone.holds), (Place::Keys(x), gone.keys), (Place::Init(x), gone.init)] { self.add(place, h); }
+        self.now(a)
+    }
+
+    /// The node for whatever the two stand for.
+    fn any_of(&mut self, x: u32, y: u32) -> Hint {
+        let mut of = vec![];
+        for n in [x, y] {
+            let node = &self.nodes[n as usize];
+            if node.of.is_empty() { of.push(n); } else { of.extend(&node.of); }
+        }
+        of.sort_unstable();
+        of.dedup();
+        if of.len() > MOST_FUNCTIONS { return Hint::Object; }
+        let next = self.nodes.len() as u32;
+        let n = *self.several.entry(of.clone()).or_insert(next);
+        if n == next { self.nodes.push(Node { parent: n, single: true, of: of.clone(), ..Node::default() }); }
+        // What constructs one can lead back here.
+        if self.nested >= MOST_NESTED { return Hint::Node(n); }
+        self.nested += 1;
+        for part in of {
+            let (kinds, functions) = (self.nodes[part as usize].kinds, self.nodes[part as usize].functions.clone());
+            let node = &mut self.nodes[n as usize];
+            node.kinds |= kinds;
+            for f in functions {
+                if !node.functions.contains(&f) {
+                    node.functions.push(f);
+                    self.changed = true;
+                }
+            }
+            let init = self.read(Place::Init(part));
+            self.add(Place::Init(n), init);
+        }
+        self.nested -= 1;
+        Hint::Node(n)
     }
 
     fn slot(&mut self, p: Place) -> &mut Hint {
         match p {
             Place::Field(k) => &mut self.fields[k as usize],
+            Place::Accessor(k, setter) => &mut self.accessors[usize::from(setter)][k as usize],
             Place::Global(k) => &mut self.globals[k as usize],
             Place::Param(f, i) => &mut self.params[f][i],
             Place::Rest(f) => &mut self.rest[f],
             Place::Result(f) => &mut self.results[f],
             Place::Capture(f, i) => &mut self.captures[f][i],
-            Place::Holds(n) | Place::Keys(n) | Place::Init(n) => {
+            Place::Holds(n) | Place::Keys(n) | Place::Init(n) | Place::Proto(n) | Place::Inherits(n) | Place::Own(n, ..) => {
                 let n = self.root(n);
                 let node = &mut self.nodes[n as usize];
-                match p { Place::Keys(_) => &mut node.keys, Place::Init(_) => &mut node.init, _ => &mut node.holds }
+                match p {
+                    Place::Keys(_) => &mut node.keys,
+                    Place::Init(_) => &mut node.init,
+                    Place::Proto(_) => &mut node.proto,
+                    Place::Inherits(_) => &mut node.inherits,
+                    Place::Own(_, name, role) => node.fields.entry((name, role)).or_default(),
+                    _ => &mut node.holds,
+                }
             }
         }
     }
@@ -308,11 +382,45 @@ impl<'m> World<'m> {
         };
         self.add(Place::Field(k), value);
         let Hint::Node(n) = on else { return };
+        self.own(on, k, Role::Value, value);
         if self.initialize == Some(k) { self.add(Place::Init(n), value); }
         // The object that instances of a class get their methods from has its constructor.
-        if let (true, Hint::Node(other)) = (self.kinds(on) & CLASS != 0, value) {
+        if let (CLASS, Hint::Node(other), 0) = (self.kinds(on) & CLASS, value, self.kinds(value) & CLASS) {
             let init = self.read(Place::Init(other));
             self.add(Place::Init(n), init);
+            let node = &self.nodes[other as usize];
+            if node.single && node.functions.is_empty() { self.add(Place::Proto(n), value); }
+        }
+    }
+
+    /// `on` itself has this under a name.
+    fn own(&mut self, on: Hint, k: u32, role: Role, value: Hint) {
+        if let Hint::Node(n) = on { if self.nodes[n as usize].single { self.add(Place::Own(n, k, role), value); } }
+    }
+
+    /// What `on` has under a name, or else the nearest that it inherits from.
+    fn inherited(&self, on: Hint, k: u32, role: Role) -> Option<Hint> {
+        let (Hint::Node(mut n) | Hint::Made(mut n)) = on else { return None };
+        for _ in 0..MOST_PARENTS {
+            let node = &self.nodes[self.root(n) as usize];
+            if let Some(&found) = node.fields.get(&(k, role)).filter(|h| **h != Hint::Unseen) { return Some(self.now(found)); }
+            let Hint::Node(next) = node.inherits else { return None };
+            n = next;
+        }
+        None
+    }
+
+    /// An instance of `class`.
+    fn instance(&mut self, class: Hint) -> Hint {
+        let proto = match class {
+            Hint::Node(n) => self.read(Place::Proto(n)),
+            Hint::Unseen => Hint::Unseen,
+            _ => return Hint::Object,
+        };
+        match proto {
+            Hint::Node(p) => Hint::Made(p),
+            Hint::Unseen if self.early => Hint::Unseen,
+            _ => Hint::Object,
         }
     }
 
@@ -345,6 +453,7 @@ impl<'m> World<'m> {
         let known = !matches!(on, Hint::Any);
         if let (true, Some(found)) = (known, self.builtin(on, text, rules)) { return found; }
         let k = self.name(text);
+        if let Some(found) = self.inherited(on, k, Role::Value) { return found; }
         match self.read(Place::Field(k)) {
             Hint::Unseen if known => Hint::Unseen,
             Hint::Unseen => self.builtin(on, text, rules).unwrap_or(Hint::Any),
@@ -505,6 +614,11 @@ impl<'m> World<'m> {
                 let h = self.holds(on);
                 self.made(at, LIST, h)
             }
+            I::ListKeys => self.made(at, LIST, count),
+            I::ListValues => {
+                let h = self.holds(on);
+                self.made(at, LIST, h)
+            }
             I::MapForEach => {
                 let h = self.holds(on);
                 let key = match on { Hint::Node(n) if self.kinds(on) & MAP != 0 => self.read(Place::Keys(n)), _ => h };
@@ -650,7 +764,42 @@ impl<'m> World<'m> {
                 }
             }
             Op::Define { on, key, src, .. } => self.define(see(*on), see(*key), see(*src)),
-            Op::Accessor { key, function, setter, .. } => if let Hint::Name(k) = see(*key) {
+            Op::FindAccessor { dst, on, name: Const::Text(name), setter } => {
+                let k = self.name(name);
+                let h = match self.inherited(see(*on), k, Role::accessor(*setter)) {
+                    Some(h) => h,
+                    None => self.read(Place::Accessor(k, *setter)),
+                };
+                out.push((*dst, h));
+            }
+            Op::Instance { init: into, class, .. } | Op::FindInitializer { dst: into, class, .. } => {
+                let class = self.now(see(*class));
+                let h = match class {
+                    Hint::Node(n) => self.read(Place::Init(n)),
+                    _ => Hint::Any,
+                };
+                out.push((*into, h));
+                if let Op::Instance { dst, .. } = op { out.push((*dst, self.instance(class))); }
+            }
+            Op::GetPrototype { dst, src } => {
+                let h = match self.now(see(*src)) {
+                    Hint::Node(n) => self.read(Place::Inherits(n)),
+                    Hint::Made(p) => Hint::Node(p),
+                    _ => Hint::Any,
+                };
+                out.push((*dst, h));
+            }
+            Op::Initialize { class, object, args, .. } => {
+                let (on, given) = (see(*object), all(args));
+                if let Hint::Node(n) = self.now(see(*class)) {
+                    let target = self.read(Place::Init(n));
+                    self.call(at, target, on, &given);
+                }
+                out.push((*object, on));
+            }
+            Op::Accessor { on, key, function, setter, .. } => if let Hint::Name(k) = see(*key) {
+                self.own(self.now(see(*on)), k, Role::accessor(*setter), see(*function));
+                self.add(Place::Accessor(k, *setter), see(*function));
                 if *setter {
                     let value = self.read(Place::Field(k));
                     self.invoke(see(*function), Hint::Unseen, &[value]);
@@ -678,8 +827,16 @@ impl<'m> World<'m> {
                 let kinds = match *kind { abi::LIST | abi::TUPLE => LIST, abi::SET => SET, abi::MAP => MAP, _ => 0 };
                 out.push((*dst, Hint::Node(self.site(at, 0, kinds))));
             }
-            Op::NewObject { dst, .. } => out.push((*dst, Hint::Node(self.site(at, 0, 0)))),
-            Op::NewClass { dst, .. } => out.push((*dst, Hint::Node(self.site(at, 0, CLASS)))),
+            Op::NewObject { dst, proto, .. } => {
+                let n = self.thing(at, 0);
+                self.add(Place::Inherits(n), see(*proto));
+                out.push((*dst, Hint::Node(n)));
+            }
+            Op::NewClass { dst, bases, .. } => {
+                let n = self.thing(at, CLASS);
+                if let Some(&base) = bases.first() { self.add(Place::Inherits(n), see(base)); }
+                out.push((*dst, Hint::Node(n)));
+            }
             Op::NewCopy { dst, from, .. } => {
                 let n = Hint::Node(self.site(at, 0, 0));
                 let from = see(*from);
@@ -719,16 +876,23 @@ impl<'m> World<'m> {
             }
             Op::Construct { dst, class, args } => {
                 let class = self.now(see(*class));
+                let made = self.instance(class);
                 if let Hint::Node(n) = class {
                     let target = match self.read(Place::Init(n)) { Hint::Unseen => class, init => init };
                     let given = all(args);
-                    self.call(at, target, Hint::Object, &given);
+                    self.call(at, target, made, &given);
                 }
-                out.push((*dst, Hint::Object));
+                out.push((*dst, made));
             }
             Op::Library { dst, id, args } => {
                 let args = all(args);
                 let h = self.native(at, *id, &args);
+                out.push((*dst, h));
+            }
+            Op::Attempt { dst, id, on, args, .. } => {
+                let given: Vec<Reg> = std::iter::once(*on).chain(args.iter().copied()).collect();
+                let given = all(&given);
+                let h = self.native(at, *id, &given);
                 out.push((*dst, h));
             }
             Op::Return { values } => if let Some(&r) = values.regs.first() { self.returns(id, see(r)); },
@@ -1033,14 +1197,15 @@ fn followed<'m>(m: &'m Module, types: &[Types], shapes: &[Option<Shape>]) -> Opt
         }
     }
     let known = known(shapes);
-    for _ in 0..ROUNDS {
+    for round in 0..ROUNDS {
         w.changed = false;
+        w.early = round < EARLY;
         for &(id, shape) in &known { w.follow(id, &types[id], shape, None); }
         if w.budget == 0 {
             if super::logging() { eprintln!("[ir] expected types: gave up, the program is too large to follow"); }
             return None;
         }
-        if !w.changed { break; }
+        if !w.changed && round >= EARLY { break; }
     }
     Some(w)
 }

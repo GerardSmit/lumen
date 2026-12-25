@@ -171,7 +171,8 @@ impl Context {
     }
 
     /// Take a short list or tuple apart without a copy of all its elements. False, with nothing done, when
-    /// it is iterated another way or, with `exact`, has another length.
+    /// it is iterated another way, has a hole that can stand for something it inherits or, with `exact`, has
+    /// another length.
     pub(super) fn t_unpack_items(&self, r: &Regs, first: u32, src: u32, count: usize, exact: bool) -> bool {
         const MOST: usize = 8;
         if count > MOST || self.rules().has(Rules::ITERATES_PAIRS) { return false; }
@@ -179,10 +180,11 @@ impl Context {
         if !matches!(on.table_kind(), Some(abi::LIST | abi::TUPLE)) || self.hook(&on, Hook::Iterate).is_some() { return false; }
         // A register can hold the last reference to the source or to an element.
         let mut values: [Value; MOST] = core::array::from_fn(|_| Value::NIL);
+        let sparse = self.rules().has(Rules::SPARSE_LISTS);
         let read = on.read_table(|t| {
             if exact && t.items.len() != count { return false; }
             for (to, from) in values[..count].iter_mut().zip(t.items.iter()) {
-                if from.tag() != abi::HOLE { *to = from.clone(); }
+                if from.tag() != abi::HOLE { *to = from.clone(); } else if sparse { return false; }
             }
             true
         });
