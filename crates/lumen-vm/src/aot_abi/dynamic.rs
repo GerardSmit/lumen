@@ -79,6 +79,10 @@ pub struct CallStack {
     pub callees: u64,
     /// The bits of the result of a [`Callee::quick`] entry.
     pub result: u64,
+    /// The address of the first [`Lookup`], zero before there is any, and one less than how many
+    /// there are, a power of two.
+    pub lookups: u64,
+    pub lookup_mask: u64,
 }
 
 /// How compiled code enters a plain closure of a function itself: one without bound values or
@@ -115,6 +119,19 @@ pub const QUICK_CODE: u32 = 1 << 31;
 impl Callee {
     /// A function that only the runtime enters: no call gives this many arguments.
     pub const NONE: Self = Self { body: 0, size: 0, passes: 0, least: u32::MAX, span: 0, quick: 0, quick_given: 0, reserved: 0 };
+
+    /// Flags of bodies a direct call cannot enter: they make a fiber or take named arguments.
+    pub const GENERAL: u32 = GENERATOR_BODY | ASYNC_BODY | COLLECT_NAMED;
+
+    /// `least` and `span` of a function with these flags, or None for one that only the runtime
+    /// enters. `defaults` tells that it has constant ones, and `checked` that some
+    /// operation of the program checks how many arguments a call gives.
+    pub const fn arity(flags: u32, params: u32, required: u32, only_named: u32, defaults: bool, checked: bool) -> Option<(u32, u32)> {
+        if flags & Self::GENERAL != 0 || only_named != 0 { return None; }
+        let whole = flags & MARKS_MISSING != 0 || defaults;
+        let least = if whole { params } else if !checked { 0 } else if required < params { required } else { params };
+        Some((least, params - least))
+    }
 }
 
 /// What a call site of [`Service::CallSite`] learned, for the runtime's own next call there and for
@@ -184,6 +201,40 @@ pub struct Method {
     pub spare: u32,
 }
 
+/// What reading a field of the tables of one shape gives, whatever place in the program reads it. The
+/// record for the shape `shape` and the name `key` ([`Lookup::key`]) can only be the one at
+/// [`Lookup::index`]. A zero shape is no record.
+///
+/// With the kind [`LOOKUP_SLOT`] the bits of `value` are the slot that every table of the shape has the
+/// field in. The other kinds hold for tables with the prototype `proto`, as [`Direct::proto`] names it,
+/// while the count of changes is `changes`: [`LOOKUP_VALUE`] when the read gives `value`, NIL for a
+/// field found nowhere, and [`LOOKUP_GETTER`] when it calls `value`.
+#[repr(C)]
+pub struct Lookup {
+    pub shape: u64,
+    pub key: u64,
+    pub proto: u64,
+    pub changes: u32,
+    pub kind: u32,
+    pub value: Word,
+    /// Keeps the prototype alive.
+    pub owner: Word,
+}
+pub const LOOKUP_SLOT: u32 = 1;
+pub const LOOKUP_VALUE: u32 = 2;
+pub const LOOKUP_GETTER: u32 = 3;
+
+impl Lookup {
+    /// Spreads the sum of shape and key over the bits above [`Self::SHIFT`].
+    pub const SPREAD: u64 = 0x9E37_79B9_7F4A_7C15;
+    pub const SHIFT: u32 = 40;
+    /// The name with the constant index `name` as the operations under the rule set `rules` read it.
+    pub const fn key(name: u32, rules: u64) -> u64 { rules << 32 | name as u64 }
+    pub const fn index(shape: u64, key: u64, mask: u64) -> u64 {
+        (shape.wrapping_add(key).wrapping_mul(Self::SPREAD) >> Self::SHIFT) & mask
+    }
+}
+
 /// Where the global named by the constant of the same index keeps its value: compiled code that
 /// reads that global while the count of changes to the globals is still `writes` reads the word at
 /// `cell`, and replaces a bool or number there by another when `replaces` is not zero. Replacing
@@ -233,6 +284,14 @@ pub const FRAME_ITEMS: u32 = u32::from_le_bytes(*b"ITEM");
 /// an ordinary cursor when they do not recognize this request.
 #[cfg(any(feature = "aot-buffer", feature = "aot-dynamic-lowering"))]
 pub const FRAME_VIEWS: u32 = u32::from_le_bytes(*b"VIEW");
+/// Beside one of the two requests above, in the aux of the second scratch word: the runtime may keep any
+/// other cursor there too, over the entries of a map or set or the positions of a list. The iterator
+/// register then holds the source with an aux of the runtime's own, which only [`Service::Next`],
+/// [`Service::NextPair`] and [`Service::CloseIterator`] understand.
+pub const FRAME_ENTRIES: u32 = u32::from_le_bytes(*b"ENTR");
+/// Scratch words of a private iterator, and behind them the two a [`Service::NextPair`] uses.
+pub const ITERATOR_WORDS: u32 = 3;
+pub const PAIR_WORDS: u32 = 2;
 /// The slot a field site keeps for a read that found the length of containers of the shape it
 /// keeps, which their [`Direct::count`] gives.
 pub const LENGTH_SLOT: u32 = u32::MAX;
@@ -1336,6 +1395,10 @@ services! {
     /// Close an unfinished iterator `R(a)`. With `imm` 1, `R(b)` receives what closing returned
     /// (a promise for an asynchronous generator) and `R(c)` whether anything was called.
     CloseIterator = 87, "aot-dynamic", lumen_d1_close_iterator, ANY;
+    /// [`Service::Next`] for a value that is only taken apart. A step that makes a pair does not build it:
+    /// its parts go to the [`PAIR_WORDS`] behind the scratch words of the iterator and `R(a)` is a HOLE,
+    /// which no other value of an iterator is.
+    NextPair = 88, "aot-dynamic", lumen_d1_next_pair, ANY;
 
     /// Raise `R(a)`. Always returns EXCEPTION or an uncatchable status. `imm`: [`THROW_KEEPS_FRAMES`].
     Throw = 96, "aot-dynamic", lumen_d1_throw, ANY;

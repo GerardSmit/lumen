@@ -45,6 +45,9 @@ impl Props {
     /// The `"length"` property, resolved through the shape's `length` slot memo (one compare, no
     /// hashing). `None` when there is no own `length`.
     pub(crate) fn length_property(&self) -> Option<PropRef<'_>> {
+        if self.is_plain_array() {
+            return Some(self.entry(0));
+        }
         self.find("length").map(|slot| self.entry(slot))
     }
 

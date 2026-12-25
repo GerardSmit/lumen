@@ -480,6 +480,15 @@ impl Context {
         Some(Value::native_method(id))
     }
 
+    /// The length of the text `on`, when the library is known to give it under `name`: a text has no
+    /// fields, and its library comes before what a program added to its kind.
+    pub(super) fn t_text_length(&self, on: &Value, name: &Value) -> Option<Value> {
+        if !matches!(on.tag(), abi::TEXT | abi::SHORT) || on.word().aux & abi::TEXT_SYMBOL != 0 { return None; }
+        let (slot, key) = self.t_method_slot(abi::ON_TEXT, name)?;
+        if slot.get() != (key, Intrinsic::Length as u32 | abi::PROPERTY) { return None; }
+        Some(crate::managed::dynamic::library::int_out(self, self.text_units(on) as i64))
+    }
+
     pub(super) fn t_method_word(&self, on: &Value, name: &Value) -> Res<Option<u32>> {
         let Some(kind) = receiver_kind(on) else { return Ok(None) };
         // The declaration is shared by kind. Whether an ordinary object

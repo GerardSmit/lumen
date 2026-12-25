@@ -29,9 +29,12 @@ mod added;
 mod bitwise;
 pub(super) mod borrowed;
 mod cells;
+mod found;
 pub(super) mod limb;
 mod literals;
 mod owners;
+mod steps;
+mod requests;
 mod streams;
 pub(super) mod words;
 pub(super) use words::index as word_index;
@@ -75,9 +78,14 @@ struct Lower<'a, 'f, 'p> {
     numeric: BTreeMap<usize, twin::NumericCall>,
     /// There is evidence that this function computes with BigInts.
     limbs: bool,
-    /// Three private words per confined iterator. A range uses all three.
-    /// A list or tuple holds only the next zero-based position here.
+    /// The private words of each confined iterator, [`abi::ITERATOR_WORDS`]. A range uses all three.
+    /// A list or tuple holds only the next zero-based position here. The parts of
+    /// a pair follow where a step in `splits` can leave them.
     ranges: BTreeMap<u32, u32>,
+    /// The steps whose value is only taken apart.
+    splits: BTreeSet<usize>,
+    /// The parts of the pair that an `Unpack` can find instead of its operand.
+    pairs: BTreeMap<usize, u32>,
     /// The captures of the running function, and the words in the cells of those it reads often: zero where
     /// only the service can read them. A closure keeps its captures and a cell its place.
     environment: Option<Value>,
@@ -157,11 +165,23 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
     let p = &build.ir.functions[unit as usize];
     let Plan { flow, typed, iterators, ends, clean, streams, numeric } = plan;
     let distinct: BTreeSet<u32> = iterators.values().copied().collect();
-    let ranges: BTreeMap<u32, u32> = distinct.into_iter().zip((p.regs as u32..).step_by(3)).collect();
+    let mut splits = steps::splits(p, build.ir, &ends, &distinct);
+    let words = |pairs: usize| p.regs + abi::ITERATOR_WORDS as usize * distinct.len() + abi::PAIR_WORDS as usize * pairs;
+    // A function close to the register limit of the image builds its pairs.
+    if words(distinct.len()) > usize::from(u16::MAX) / 2 { splits.clear(); }
+    let paired: BTreeSet<u32> = splits.values().map(|&(it, _)| it).collect();
+    let private = words(paired.len());
+    let mut next = p.regs as u32;
+    let ranges: BTreeMap<u32, u32> = distinct.iter().map(|&it| {
+        let at = next;
+        next += abi::ITERATOR_WORDS + if paired.contains(&it) { abi::PAIR_WORDS } else { 0 };
+        (it, at)
+    }).collect();
+    let pairs = splits.values().map(|&(it, at)| (at, ranges[&it] + abi::ITERATOR_WORDS)).collect();
+    let splits = splits.into_keys().collect();
     // At most one producer/consumer pair can be active. A compiler-private
     // numeric slot carries the result across the ordinary generator creation.
     let pending = streams.values().any(|s| matches!(s.op, twin::Operation::Produce { .. }));
-    let private = p.regs + 3 * ranges.len();
     let words = sites.range((unit, 0)..=(unit, usize::MAX))
         .map(|(_, site)| 2 * site.materialize.len()).max().unwrap_or(0);
     let (registers, record_base) = record_area(private, words, usize::from(pending));
@@ -214,7 +234,7 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
         limbs: p.code.iter().any(|i| matches!(i.op, Op::Const { value: Const::Big { .. }, .. }
             | Op::Binary { rhs: Operand::Const(Const::Big { .. }), .. })),
         uniform_rules, streams, scans, numeric,
-        build, sites, f: p, pc: 0, b, refs: Refs::new(), unit, ctx, base, rules, scratch: registers as u32, record_base, iterators, ranges, loops,
+        build, sites, f: p, pc: 0, b, refs: Refs::new(), unit, ctx, base, rules, scratch: registers as u32, record_base, iterators, ranges, splits, pairs, loops,
         environment: None, cells: BTreeMap::new(),
         typed: typed.iter().flat_map(|t| t.entries()).collect(), returns: vec![], known: BTreeMap::new(), spellings: BTreeMap::new(),
         blocks, pads: BTreeMap::new(), raised: BTreeMap::new(), exits: vec![], ended: None, overlay: None, flow, state: 0, out: 0, resumes: vec![],
@@ -323,7 +343,7 @@ pub(super) fn quick(build: &mut Build<'_>, sites: &Sites, unit: u32) -> Result<O
         initializer: false, owners: owners::Owners::of(build.ir, p, &build.types[unit as usize], &ends, std::iter::empty()), limbs: false,
         uniform_rules: true, streams: BTreeMap::new(), scans: BTreeMap::new(), numeric: BTreeMap::new(),
         build, sites, f: p, pc: first.1, b, refs: Refs::new(), unit, ctx, base, rules, scratch: p.regs as u32, record_base: None,
-        iterators: BTreeMap::new(), ranges: BTreeMap::new(), loops: vec![], environment: None, cells: BTreeMap::new(), typed: BTreeSet::new(), returns: vec![], known: BTreeMap::new(),
+        iterators: BTreeMap::new(), ranges: BTreeMap::new(), splits: BTreeSet::new(), pairs: BTreeMap::new(), loops: vec![], environment: None, cells: BTreeMap::new(), typed: BTreeSet::new(), returns: vec![], known: BTreeMap::new(),
         spellings: BTreeMap::new(), blocks: BTreeMap::new(), pads: BTreeMap::new(), raised: BTreeMap::new(), exits: vec![], ended: None,
         overlay: None, flow, state: first.0, out: first.0, resumes: vec![], ends, returned: None, clean: Default::default(),
         preheaders: BTreeMap::new(), large: false, literals: vec![], frameless: true,
@@ -606,6 +626,7 @@ impl Lower<'_, '_, '_> {
 
     fn raw(&mut self, service: Service, a: u32, b: u32, c: u32, imm: u32) -> Result<Value, String> {
         self.record_rules()?;
+        if let Some(status) = self.request(service, [a, b, c, imm])? { return Ok(status); }
         let f = self.build.service(&mut self.b, &mut self.refs, service)?;
         let args = [self.ctx, self.base, self.int(a), self.int(b), self.int(c), self.int(imm)];
         Ok(self.b.call_fn(f, &args)[0])
@@ -761,10 +782,14 @@ impl Lower<'_, '_, '_> {
         &mut self, site: &twin::Site, a: u32, b: u32, (slow, done): (Block, Block),
         promoted: &[(u32, Kind, Value)],
     ) -> Result<(), String> {
-        let [quick, deliver, failed] = std::array::from_fn(|_| self.b.create_block());
-        let counter = self.b.symbol_addr(site.failures);
-        let count = self.b.load(MemKind::I32, counter, 0);
-        twin::attempt(&mut self.b, counter, count, slow);
+        let [quick, deliver] = std::array::from_fn(|_| self.b.create_block());
+        // Reading fields between the call and its results can fail where the call cannot.
+        let trial = (!site.sure || site.unpack.is_some()).then(|| {
+            let counter = self.b.symbol_addr(site.failures);
+            let count = self.b.load(MemKind::I32, counter, 0);
+            twin::attempt(&mut self.b, counter, count, slow);
+            (self.b.create_block(), counter, count)
+        });
         // The typed predecessor has already established the exact
         // representation of these arguments. Its word may be stale.
         let machine = |r: u32, k: Kind| promoted.iter().find_map(|&(reg, kind, v)|
@@ -890,9 +915,13 @@ impl Lower<'_, '_, '_> {
         let saved = self.save_rules();
         let out = self.b.call_fn(f, &args);
         self.restore_rules(saved);
-        self.b.brif(out[0], failed, &[], deliver, &[]);
+        match trial {
+            Some((failed, ..)) if !site.sure => self.b.brif(out[0], failed, &[], deliver, &[]),
+            _ => self.b.jump(deliver, &[]),
+        }
         self.b.switch_to_block(deliver);
         if let Some(unpack) = &site.unpack {
+            let failed = trial.ok_or("a projection without a way back")?.0;
             // The caller can compute between field reads. Guard every
             // captured operand before publishing a single result, so a
             // getter, an unset variable or a coercion takes the old path.
@@ -937,10 +966,12 @@ impl Lower<'_, '_, '_> {
         if let Some(p) = &site.pack { self.retire_inputs(&p.dead)?; }
         let resume = if let Some(next) = site.continuation() { self.at(next)? } else { done };
         self.b.jump(resume, &[]);
-        self.b.switch_to_block(failed);
-        self.b.mark_cold();
-        twin::failed(&mut self.b, counter, count);
-        self.b.jump(slow, &[]);
+        if let Some((failed, counter, count)) = trial {
+            self.b.switch_to_block(failed);
+            self.b.mark_cold();
+            twin::failed(&mut self.b, counter, count);
+            self.b.jump(slow, &[]);
+        }
         Ok(())
     }
 
@@ -968,12 +999,26 @@ impl Lower<'_, '_, '_> {
             } else {
                 direct::Receiver::Copied
             };
-            direct::helper(self.build, &mut self.b, &mut self.refs, b - 1, hands, receiver)?
+            let target = self.expected_callee().map(|unit| direct::Target { unit, quick: self.sites.contains_key(&(unit, twin::ENTRY)) });
+            let known = match target {
+                Some(target) => direct::expected(self.build, &mut self.b, &mut self.refs, b - 1, hands, receiver, target)?,
+                None => None,
+            };
+            match known {
+                Some(f) => f,
+                None => direct::helper(self.build, &mut self.b, &mut self.refs, b - 1, hands, receiver)?,
+            }
         };
         let args = [self.ctx, self.base, self.int(a), self.int(c), self.int(site)];
         let status = self.b.call_fn(f, &args)[0];
         self.known.clear();
         self.after(Service::CallSite, status)
+    }
+
+    /// The function the call at the current instruction runs, as the types prove it or the plan of its twin expects it.
+    fn expected_callee(&self) -> Option<u32> {
+        self.build.types[self.unit as usize].callee(self.pc).map(|f| f as u32)
+            .or_else(|| self.sites.get(&(self.unit, self.pc)).and_then(|site| site.verify))
     }
 
     /// Whether the callee in `a` was just read under a name that suggests a built-in which compiled
@@ -1023,6 +1068,7 @@ impl Lower<'_, '_, '_> {
         fast(self);
         self.b.jump(done, &[]);
         self.b.switch_to_block(no);
+        self.b.mark_cold();
         slow(self)?;
         self.b.jump(done, &[]);
         self.b.switch_to_block(done);
@@ -1876,8 +1922,15 @@ impl Lower<'_, '_, '_> {
         self.nested_read(dst, at)?;
         self.read_slot(dst, at, None, Some(slow))?;
         let ask = move |l: &mut Self| {
+            let found = l.find_field(dst, on, name)?;
+            let (ask, done) = (l.b.create_block(), l.b.create_block());
+            l.b.brif(found, done, &[], ask, &[]);
+            l.b.switch_to_block(ask);
             let scratch = l.request_field(site);
-            l.call(Service::GetField, dst, on, scratch << 1, name)
+            l.call(Service::GetField, dst, on, scratch << 1, name)?;
+            l.b.jump(done, &[]);
+            l.b.switch_to_block(done);
+            Ok(())
         };
         // Only a property registered as Length can fill LENGTH_SLOT. Ordinary
         // fields such as point coordinates need no second cache lookup.
@@ -2183,6 +2236,32 @@ impl Lower<'_, '_, '_> {
         self.or(slow, |l| l.call(service, dst, index, 0, 0))
     }
 
+    /// Give the closure just made in `at` what it captures. Its captures have their place already and hold NIL,
+    /// and nothing else has the closure.
+    fn fill_captures(&mut self, at: u32, captures: &[Capture]) -> Result<(), String> {
+        let ask = |l: &mut Self, n: usize, capture: &Capture| {
+            let (from, outer) = match *capture { Capture::Reg(from) => (from, 0), Capture::Outer(from) => (from, 1) };
+            l.call(Service::Capture, at, n as u32, from as u32, outer)
+        };
+        if self.cold() || captures.is_empty() {
+            return captures.iter().enumerate().try_for_each(|(n, capture)| ask(self, n, capture));
+        }
+        let closure = self.bits(MemKind::I64, at);
+        let data = borrowed::known_closure(&mut self.b, closure);
+        for (n, capture) in captures.iter().enumerate() {
+            let slow = matches!(capture, Capture::Outer(_)).then(|| self.b.create_block());
+            let src = match (*capture, slow) {
+                (Capture::Outer(index), Some(slow)) => self.capture(index as u32, slow),
+                (Capture::Reg(from) | Capture::Outer(from), _) => borrowed::word(&mut self.b, self.base, from as u32),
+            };
+            let tag = borrowed::tag(&mut self.b, src);
+            let dst = borrowed::word(&mut self.b, data, n as u32);
+            words::copy_into(&mut self.b, src, tag, dst);
+            if let Some(slow) = slow { self.or(slow, |l| ask(l, n, capture))?; }
+        }
+        Ok(())
+    }
+
     /// The cell capture `index` of the running function holds `= src`: a bool or number replaces
     /// one in place, and the service does anything else.
     fn set_captured_cell(&mut self, src: u32, index: u32) -> Result<(), String> {
@@ -2341,6 +2420,8 @@ impl Lower<'_, '_, '_> {
                 // raises. An older runtime ignores the request.
                 let marker = l.int(if l.build.packed { abi::FRAME_VIEWS } else { abi::FRAME_ITEMS });
                 l.b.store(MemKind::I32, l.base, marker, (at * abi::WORD_BYTES + abi::AUX_OFFSET) as i32);
+                let entries = l.int(abi::FRAME_ENTRIES);
+                l.b.store(MemKind::I32, l.base, entries, ((at + 1) * abi::WORD_BYTES + abi::AUX_OFFSET) as i32);
                 l.call(service, a, b, at + 1, imm)
             };
             if !values || self.cold() { ask(self)?; }
@@ -2433,6 +2514,7 @@ impl Lower<'_, '_, '_> {
         let done = self.b.create_block();
         self.b.jump(done, &[]);
         self.b.switch_to_block(slow);
+        self.b.mark_cold();
         self.known.clear();
         f(self)?;
         self.b.jump(done, &[]);
@@ -2672,7 +2754,8 @@ impl Lower<'_, '_, '_> {
     /// ordinary value cursor. Reload the view, bounds and data each time.
     /// A hole, changed view or exhaustion continues at the same position.
     fn next_of_items(&mut self, dst: u32, it: u32, has: u32, at: u32) -> Result<(), String> {
-        let ask = |l: &mut Self| l.call(Service::Next, dst, it, has, at + 1);
+        let service = if self.splits.contains(&self.pc) { Service::NextPair } else { Service::Next };
+        let ask = |l: &mut Self| l.call(service, dst, it, has, at + 1);
         if self.cold() || dst == has || dst == it || has == it { return ask(self); }
         let slow = self.b.create_block();
         let view = item_view(&mut self.b, self.base, it, slow);
@@ -3165,10 +3248,7 @@ impl Lower<'_, '_, '_> {
                 let aside = captures.contains(&Capture::Reg(*dst));
                 let at = if aside { s + 1 } else { r(dst) };
                 self.call(Service::Closure, at, 0, 0, r(function))?;
-                for (n, capture) in captures.iter().enumerate() {
-                    let (from, outer) = match capture { Capture::Reg(from) => (from, 0), Capture::Outer(from) => (from, 1) };
-                    self.call(Service::Capture, at, n as u32, r(from), outer)?;
-                }
+                self.fill_captures(at, captures)?;
                 if aside { self.hand(r(dst), at)?; }
             }
 
@@ -3335,6 +3415,7 @@ impl Lower<'_, '_, '_> {
             }
             Op::Varargs { results } => { let (at, count) = wanted(results); self.call(Service::Varargs, at, count, 0, 0)?; }
             Op::RestList { dst, tuple } => self.call(Service::RestList, r(dst), 0, 0, u32::from(*tuple))?,
+            Op::RestCount { dst } => self.rest_count(r(dst))?,
             Op::ArgCount { dst } => self.call(Service::ArgCount, r(dst), 0, 0, 0)?,
             Op::NewTarget { dst } => self.call(Service::NewTarget, r(dst), 0, 0, 0)?,
             Op::Running { dst } if self.cold() => self.call(Service::Running, r(dst), 0, 0, 0)?,
@@ -3367,10 +3448,7 @@ impl Lower<'_, '_, '_> {
             }
             Op::Iterate { dst, src, over } => self.access(Service::Iterate, r(dst), r(src), 0, *over as u32)?,
             Op::Next { dst, iterator, has } => self.access(Service::Next, r(dst), r(iterator), r(has), 0)?,
-            Op::Unpack { first, count, src, how } => {
-                let how = match how { Spread::Pad => 0, Spread::Exact => 1, Spread::Rest(n) => 2 + *n as u32 };
-                self.call(Service::Unpack, r(first), r(src), r(count), how)?;
-            }
+            Op::Unpack { first, count, src, how } => self.unpack(r(first), *count, r(src), how)?,
             Op::CloseIterator { iterator, result } => {
                 let (value, called) = result.unwrap_or_default();
                 self.call(Service::CloseIterator, r(iterator), r(&value), r(&called), u32::from(result.is_some()))?;

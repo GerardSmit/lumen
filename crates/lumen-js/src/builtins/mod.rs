@@ -2380,7 +2380,7 @@ fn is_constructor_value(v: &Value) -> bool {
     matches!(v, Value::Obj(o) if {
         let b = o.borrow();
         match &b.call {
-            Callable::None | Callable::SplitView(_) | Callable::View(_) | Callable::Entries(_) | Callable::Cursor(_) | Callable::Slot(_) | Callable::Pattern(_) | Callable::Generator(_) => false,
+            Callable::None | Callable::SplitView(_) | Callable::View(_) | Callable::Entries(_) | Callable::Cursor(_) | Callable::Slot(_) | Callable::Pattern(_) | Callable::Generator(_) | Callable::Iterator(_) => false,
             // A user function's constructability is determined by its shape: arrows, methods,
             // generators and async functions are never constructors (a generator still has a
             // `prototype` property, so the fallback below would misclassify it).
@@ -4995,19 +4995,10 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
                         Some(v) => v,
                         None => break,
                     },
-                    None => {
-                        let res = ab(i.call(next.clone(), iter.clone(), &[]))?;
-                        if !matches!(res, Value::Obj(_)) {
-                            return Err(
-                                i.make_error("TypeError", "iterator result is not an object")
-                            );
-                        }
-                        let done = ab(i.get_member(&res, "done"))?;
-                        if i.to_boolean(&done) {
-                            break;
-                        }
-                        ab(i.get_member(&res, "value"))?
-                    }
+                    None => match ab(i.iterator_step(&iter, &next))? {
+                        Some(v) => v,
+                        None => break,
+                    },
                 };
                 ab(i.poll_native(k as usize))?;
                 ab(i.check_grow(&out))?;
@@ -5800,8 +5791,9 @@ fn dispose_settle_reject(i: &mut Interp, _t: Value, args: &[Value]) -> Result<Va
     Ok(Value::Undefined)
 }
 
-/// CreateRegExpStringIterator: a lazy iterator over a regex's matches in a string. Its state lives in
-/// internal properties; `next` drives it via RegExpExec.
+/// CreateRegExpStringIterator: a lazy iterator over a regex's matches in a string. It holds
+/// ([`Callable::Iterator`]) the RegExp, the string, and [`EVERY_MATCH`] and [`WHOLE_CHARACTERS`], or `true` once
+/// it is done; `next` drives it via RegExpExec.
 fn create_regexp_string_iterator(
     i: &Interp,
     matcher: Value,
@@ -5809,64 +5801,73 @@ fn create_regexp_string_iterator(
     global: bool,
     unicode: bool,
 ) -> Value {
-    let obj = Object::new(
-        i.extra_protos
-            .get("%RegExpStringIteratorPrototype%")
-            .cloned(),
-    );
-    set_internal(&obj, "__rsi_regexp", matcher);
-    set_internal(&obj, "__rsi_string", Value::Str(s));
-    set_internal(&obj, "__rsi_global", Value::Bool(global));
-    set_internal(&obj, "__rsi_unicode", Value::Bool(unicode));
-    set_internal(&obj, "__rsi_done", Value::Bool(false));
+    let obj = Object::new_bare(i.extra_protos.get("%RegExpStringIteratorPrototype%").cloned());
+    let flags = u8::from(global) * EVERY_MATCH + u8::from(unicode) * WHOLE_CHARACTERS;
+    obj.borrow_mut().call = Callable::Iterator(Box::new([matcher, Value::Str(s), Value::Num(f64::from(flags))]));
     Value::Obj(obj)
 }
 
+/// It goes on behind the first match.
+const EVERY_MATCH: u8 = 1;
+/// Behind an empty match it goes on with the next character, not the next unit.
+const WHOLE_CHARACTERS: u8 = 2;
+
 fn regexp_string_iterator_next(i: &mut Interp, this: Value, _a: &[Value]) -> Result<Value, Value> {
-    let o = match &this {
-        Value::Obj(o) if o.borrow().props.contains("__rsi_regexp") => o.clone(),
-        _ => return Err(i.make_error("TypeError", "next called on a non-RegExp-String-Iterator")),
-    };
-    let done = o
-        .borrow()
-        .props
-        .get("__rsi_done")
-        .map(|p| matches!(p.value(), Value::Bool(true)))
-        .unwrap_or(true);
-    if done {
-        return Ok(i.iter_result_obj(Value::Undefined, true));
+    match regexp_string_step(i, &this) {
+        None => Err(i.make_error("TypeError", "next called on a non-RegExp-String-Iterator")),
+        Some(step) => Ok(match step? {
+            Some(found) => iter_result(i, found, false),
+            None => iter_result(i, Value::Undefined, true),
+        }),
     }
-    let r = o.borrow().props.get("__rsi_regexp").unwrap().value();
-    let s = match o.borrow().props.get("__rsi_string").map(|p| p.value()) {
-        Some(Value::Str(s)) => s,
-        _ => crate::lstr::LStr::from(""),
+}
+
+/// The next match of an iterator that [`create_regexp_string_iterator`] made, `Some(Ok(None))` behind the last one;
+/// `None` for anything else.
+fn regexp_string_step(i: &mut Interp, iterator: &Value) -> Option<Result<Option<Value>, Value>> {
+    let o = iterator.as_obj()?;
+    let [matcher, text, state] = match &o.try_borrow().ok()?.call {
+        Callable::Iterator(parts) => (**parts).clone(),
+        _ => return None,
     };
-    let global = matches!(
-        o.borrow().props.get("__rsi_global").map(|p| p.value()),
-        Some(Value::Bool(true))
-    );
-    let unicode = matches!(
-        o.borrow().props.get("__rsi_unicode").map(|p| p.value()),
-        Some(Value::Bool(true))
-    );
-    let m = regexp::exec_on(i, &r, &s)?;
-    if matches!(m, Value::Null) {
-        set_internal(&o, "__rsi_done", Value::Bool(true));
-        return Ok(i.iter_result_obj(Value::Undefined, true));
-    }
-    if global {
-        let m0_v = ab(i.get_member(&m, "0"))?;
-        let m0 = ab(i.to_string(&m0_v))?;
-        if m0.is_empty() {
-            let li_v = ab(i.get_member(&r, "lastIndex"))?;
-            let li = to_length_val(i, &li_v)?;
-            let next = advance_string_index(li, &s, unicode);
-            ab(i.set_member(&r, "lastIndex", Value::Num(next as f64)))?;
+    let (Value::Str(s), Value::Num(flags)) = (text, state) else { return Some(Ok(None)) };
+    let flags = flags as u8;
+    let found = match regexp::exec_on(i, &matcher, &s) {
+        Ok(found) => found,
+        Err(e) => return Some(Err(e)),
+    };
+    let end = matches!(found, Value::Null);
+    if end || flags & EVERY_MATCH == 0 {
+        if let Callable::Iterator(parts) = &mut o.borrow_mut().call {
+            parts[2] = Value::Bool(true);
         }
-    } else {
-        set_internal(&o, "__rsi_done", Value::Bool(true));
+        return Some(Ok((!end).then_some(found)));
     }
-    Ok(i.iter_result_obj(m, false))
+    Some(past_empty(i, &matcher, &s, &found, flags & WHOLE_CHARACTERS != 0).map(|()| Some(found)))
+}
+
+/// Have `matcher` go on with the next element of `s` where `found`, which it gave, is an empty match.
+fn past_empty(i: &mut Interp, matcher: &Value, s: &crate::lstr::LStr, found: &Value, whole: bool) -> Result<(), Value> {
+    let text = match found.as_obj().and_then(|m| array_fast::own_elem(m, 0)) {
+        Some(Value::Str(text)) => text,
+        _ => {
+            let text = ab(i.get_member(found, "0"))?;
+            ab(i.to_string(&text))?
+        }
+    };
+    if !text.is_empty() {
+        return Ok(());
+    }
+    let last = ab(i.get_member(matcher, "lastIndex"))?;
+    let last = to_length_val(i, &last)?;
+    let next = advance_string_index(last, s, whole);
+    ab(i.set_member(matcher, "lastIndex", Value::Num(next as f64)))
+}
+
+/// The step of `iterator` by its function `next`, when that goes over the matches of a RegExp.
+pub(crate) fn match_step(i: &mut Interp, iterator: &Value, next: &Value) -> Option<Result<Option<Value>, Value>> {
+    native_of(next.as_obj()?).filter(|&f| is_native(f, regexp_string_iterator_next))?;
+    regexp_string_step(i, iterator)
 }
 
 /// CreateDataPropertyOrThrow (trap-aware for proxy targets).
@@ -7102,7 +7103,12 @@ pub(crate) fn steps_texts(make: &Gc, next: &Gc) -> bool {
 
 /// Whether `next` is a function of the language whose steps need no call and no result object.
 pub(crate) fn steps_itself(next: &Gc) -> bool {
-    native_of(next).is_some_and(|f| array_iterator::is_next(f) || is_native(f, collections::map_set_iter_next) || is_native(f, generator_next))
+    native_of(next).is_some_and(|f| {
+        array_iterator::is_next(f)
+            || is_native(f, collections::map_set_iter_next)
+            || is_native(f, generator_next)
+            || is_native(f, regexp_string_iterator_next)
+    })
 }
 
 /// The step of `iterator` by its function `next`, when that runs no code and needs no result object.

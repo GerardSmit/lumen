@@ -3,7 +3,7 @@ use super::{body, image, twin};
 use crate::aot_abi::dynamic::{self as abi, Rules, Service};
 use crate::bytecode::jit::llvm::Compiler;
 use crate::ir::{self, Global};
-use lumen_llvm::{Import, Module, Unwind};
+use lumen_llvm::{Import, Module, Optimization, Unwind};
 use lumen_codegen::{FuncRef, Function, FunctionBuilder, IntCC, MemKind, Signature, Type, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -75,6 +75,8 @@ pub(super) struct Build<'p> {
     pub packed: bool,
     /// No call can tell that a function returns other than one value, see [`one_result`].
     pub one_result: bool,
+    /// Code that seldom runs calls services in a shorter and slower way.
+    pub compact: bool,
 }
 
 /// The flags of a function in the image.
@@ -202,6 +204,16 @@ impl Build<'_> {
         self.import(b, refs, HOST + host as u32, name, Signature::new(params, vec![ty]), pointers, pointer)
     }
 
+    /// The general body of a function, for a direct call.
+    pub(super) fn body(&mut self, b: &mut FunctionBuilder<'_>, refs: &mut Refs, unit: u32) -> Result<FuncRef, String> {
+        self.reference(b, refs, BODY + unit, body_signature(), |build, sig| build.module.expect_local(BODY + unit, sig, &[0, 1]))
+    }
+
+    /// The entry without an activation of a function that has one, see [`body::quick`].
+    pub(super) fn quick(&mut self, b: &mut FunctionBuilder<'_>, refs: &mut Refs, unit: u32) -> Result<FuncRef, String> {
+        self.reference(b, refs, QUICK + unit, body::quick_signature(), |build, sig| build.module.expect_local(QUICK + unit, sig, &[0, 1]))
+    }
+
     fn import(
         &mut self, b: &mut FunctionBuilder<'_>, refs: &mut Refs, id: u32, name: &str,
         sig: Signature, pointers: &[(usize, u32)], pointer_result: Option<u32>,
@@ -271,7 +283,7 @@ impl Compiler {
             module: &mut self.module, pool: image::Pool::default(), declared: BTreeSet::new(),
             callees: Vec::new(), callee_sites: BTreeMap::new(), sets: program.rule_sets(), types: ir::infer::module(&program), settled: ir::settled::module(&program),
             fields: Sites::default(), repeated: repeated_fields(&program), calls: Sites::default(), packed: false,
-            one_result: one_result(&program),
+            one_result: one_result(&program), compact: self.opt != Optimization::None,
         };
         phases.end("types");
         if std::env::var_os("LUMEN_VM_JIT_LOG").is_some() {

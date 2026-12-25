@@ -29,22 +29,22 @@ pub(super) fn with_quick_args<T>(count: usize, get: impl Fn(usize) -> Value, cal
     }
 }
 
-/// Bodies a direct call cannot enter: they make a fiber or take named arguments.
-const GENERAL_BODY: u32 = abi::GENERATOR_BODY | abi::ASYNC_BODY | abi::COLLECT_NAMED;
+const GENERAL_BODY: u32 = abi::Callee::GENERAL;
 
 impl Module {
     /// How compiled code enters a plain closure of the function `info` itself: what
     /// [`Context::direct_entry`] tells for every call that needs no varargs and drops no argument.
     pub(super) fn callee(&self, info: &FunctionInfo, body: Body) -> abi::Callee {
         let params = u32::from(info.params);
-        if info.flags & GENERAL_BODY != 0 || info.only_named != 0 { return abi::Callee::NONE; }
-        let whole = info.flags & abi::MARKS_MISSING != 0 || !info.defaults.is_empty();
         // The operation that calls picks the rules, so one checked set counts for all calls.
         let checked = core::iter::once(&self.rules).chain(&self.sets).any(|rules| rules.has(Rules::CHECKED_ARITY));
-        let least = if whole { params } else if checked { u32::from(info.required).min(params) } else { 0 };
+        let arity = abi::Callee::arity(
+            info.flags, params, u32::from(info.required), u32::from(info.only_named), !info.defaults.is_empty(), checked,
+        );
+        let Some((least, span)) = arity else { return abi::Callee::NONE };
         abi::Callee {
             body: body as usize as u64, size: u32::from(info.registers) + abi::SCRATCH,
-            passes: u32::from(info.flags & abi::METHOD_BODY != 0), least, span: params - least,
+            passes: u32::from(info.flags & abi::METHOD_BODY != 0), least, span,
             quick: 0, quick_given: params, reserved: 0,
         }
     }
@@ -563,6 +563,9 @@ impl Context {
     pub(super) fn direct_getter(&self, f: &Value, on: &Value) -> Option<Res<Value>> {
         let entry = self.direct_entry(f, None, 0, true)?;
         if self.state().constructing.get() { return None; }
+        if entry.passes {
+            if let Some(value) = self.quick_getter(f, &entry, on) { return Some(Ok(value)); }
+        }
         let result = {
             #[cfg(feature = "aot-fiber")]
             let _boundary = self.native_boundary();
@@ -571,12 +574,68 @@ impl Context {
         Some(result.map(|first| first.unwrap_or_else(|| self.first_result())))
     }
 
+    /// The value of the getter `f` of `on` from the entry of its function without an activation (see
+    /// [`abi::Callee::quick`]). `None`, with nothing done, when it has none or that declines.
+    fn quick_getter(&self, f: &Value, entry: &Entry, on: &Value) -> Option<Value> {
+        let state = self.state();
+        let activations = &state.activations;
+        let quick = activations.quick_received(entry.info as usize)?;
+        // The word before the registers holds the closure, where a quick entry looks for it.
+        let closure = state.top();
+        let base = closure + 1;
+        let budget = activations.budget();
+        if budget == 0 || !state.named.borrow().is_nil() || !self.stack_reaches(base + entry.size) { return None; }
+        // SAFETY: above the top, where every word is NIL.
+        let put = |at: usize, word: Value| drop(unsafe { mem::replace(&mut *self.slot(at), word) });
+        put(closure, f.clone());
+        put(base, on.clone());
+        state.set_top(base + entry.size);
+        activations.set_budget(budget - 1);
+        let rules = activations.rule_set();
+        // SAFETY: the receiver is the first register, and the closure is in the word before it.
+        let tag = unsafe { quick(self as *const Context as *mut core::ffi::c_void, self.base_pointer(base)) };
+        activations.set_rule_set(rules);
+        activations.set_budget(budget);
+        state.set_top(closure);
+        put(base, Value::NIL);
+        put(closure, Value::NIL);
+        if tag == abi::NO_RESULT { return None; }
+        // SAFETY: only compiled code writes the header, and none runs now.
+        let bits = unsafe { (*activations.header()).result };
+        Some(Value::plain(Word { tag, aux: 0, bits }))
+    }
+
+    /// What the initializer `f` returns when it runs on `object` with the elements of `list`, as a part
+    /// of constructing `target`. `None`, with nothing done, when that needs the general path.
+    pub(super) fn direct_initializer(&self, f: &Value, object: &Value, list: &Value, target: &Value) -> Option<Res<Value>> {
+        let state = self.state();
+        if state.constructing.get() { return None; }
+        let count = list.read_table(|t| {
+            let plain = t.kind == abi::LIST && t.items.iter().all(|v| v.tag() != abi::HOLE);
+            plain.then(|| t.items.len())
+        }).flatten()?;
+        let entry = self.direct_entry(f, None, u32::try_from(count).ok()?, true)?;
+        if !entry.passes { return None; }
+        let reads = state.module.functions.get(entry.info as usize)?.flags & abi::READS_NEW_TARGET != 0;
+        let target = if reads { target.clone() } else { Value::NIL };
+        let result = {
+            #[cfg(feature = "aot-fiber")]
+            let _boundary = self.native_boundary();
+            self.direct_frame_of(f.clone(), target, entry, None, |i| match i {
+                0 => object.clone(),
+                i => list.read_table(|t| t.items.get(i - 1).cloned()).flatten().unwrap_or_default(),
+            }, |status| self.finish_direct(status, true))?
+        };
+        Some(result.map(|first| first.unwrap_or_else(|| self.first_result())))
+    }
+
     /// Let `run` call `f` with `count` arguments any number of times in one activation, which every
     /// call leaves empty for the next. `None`, with nothing done, when `f` needs the general path.
-    pub(super) fn repeated<T>(&self, f: &Value, count: usize, run: impl FnOnce(&Repeated) -> Res<T>) -> Option<Res<T>> {
+    /// A function that takes a receiver gets `receiver`.
+    pub(super) fn repeated<T>(&self, f: &Value, receiver: &Value, count: usize, run: impl FnOnce(&Repeated) -> Res<T>) -> Option<Res<T>> {
         let state = self.state();
         let entry = self.direct_entry(f, None, u32::try_from(count).ok()?, true)?;
-        if entry.passes || entry.extra != 0 || state.constructing.get() || !state.named.borrow().is_nil() { return None; }
+        if entry.extra != 0 || state.constructing.get() || !state.named.borrow().is_nil() { return None; }
         // The word before the registers holds the closure, where a quick entry looks for it.
         let closure = state.top();
         let base = closure + 1;
@@ -593,7 +652,9 @@ impl Context {
             if !state.activations.borrow_mut().push(activation) { return self.exhausted(); }
             state.set_top(base + entry.size);
             hold(f.clone());
-            let calls = Repeated { ctx: self, f, base, size: entry.size, bound: entry.bound, body: entry.body, quick };
+            let calls = Repeated {
+                ctx: self, f, receiver: entry.passes.then_some(receiver), base, size: entry.size, bound: entry.bound, body: entry.body, quick,
+            };
             let result = run(&calls);
             if !matches!(result, Err(SUSPENDED)) {
                 // A quick entry leaves its arguments.
@@ -616,6 +677,14 @@ impl Context {
         &self, function: Value, entry: Entry, site: Option<[u32; 2]>,
         argument: impl Fn(usize) -> Value, finish: impl FnOnce(u32) -> Res<T>,
     ) -> Option<Res<T>> {
+        self.direct_frame_of(function, Value::NIL, entry, site, argument, finish)
+    }
+
+    /// [`Context::direct_frame`] as a part of constructing the class `target`, or NIL.
+    fn direct_frame_of<T>(
+        &self, function: Value, target: Value, entry: Entry, site: Option<[u32; 2]>,
+        argument: impl Fn(usize) -> Value, finish: impl FnOnce(u32) -> Res<T>,
+    ) -> Option<Res<T>> {
         let state = self.state();
         if !state.named.borrow().is_nil() { return None; }
         let start = state.top();
@@ -627,7 +696,7 @@ impl Context {
                 let mut activations = state.activations.borrow_mut();
                 if let (Some(site), Some(caller)) = (site, activations.last_mut()) { caller.site = site; }
                 let activation = Activation {
-                    function, target: Value::NIL, base: base as u32, varargs: entry.extra as u32, given: entry.given as u32, info: entry.info, site: [0, 0],
+                    function, target, base: base as u32, varargs: entry.extra as u32, given: entry.given as u32, info: entry.info, site: [0, 0],
                 };
                 if !activations.push(activation) { drop(activations); return self.exhausted(); }
             }
@@ -2191,6 +2260,31 @@ mod callback_tests {
     }
 
     #[test]
+    fn repeated_calls_give_a_method_its_receiver_and_leave_nothing() {
+        unsafe extern "C" fn first(_: *mut Context, base: *mut Word, _: u32) -> u32 {
+            // SAFETY: with_callback supplies four registers in the active context.
+            let r = unsafe { Regs::new(base) };
+            r.set(1, Value::NIL);
+            crate::aot_abi::RETURNED
+        }
+        with_callback(Rules::default(), abi::METHOD_BODY, first, |ctx, f| {
+            let this = ctx.new_text("a longer receiver").unwrap();
+            for receiver in [this.clone(), Value::NIL] {
+                let done = ctx.repeated(&f, &receiver, 1, |calls| {
+                    for i in 0..3 { assert!(calls.call(&[&Value::int(i)])?.same(&receiver)); }
+                    Ok(())
+                });
+                assert_eq!(done, Some(Ok(())));
+                cleared(ctx, 0, 1);
+            }
+        });
+        with_callback(Rules::default(), 0, echo, |ctx, f| {
+            f.change_function(|g| g.receiver = Value::NIL).unwrap();
+            assert!(ctx.repeated(&f, &Value::NIL, 1, |_| Ok(())).is_none());
+        });
+    }
+
+    #[test]
     fn callback_direct_shares_register_call_teardown() {
         with_callback(Rules::default(), abi::METHOD_BODY, echo, |ctx, f| {
             let mut cells = [Value::NIL, f, Value::int(23), Value::int(42), Value::int(7)];
@@ -2552,6 +2646,8 @@ mod numeric_tests {
 pub(super) struct Repeated<'a> {
     ctx: &'a Context,
     f: &'a Value,
+    /// What the function gets before the arguments, when it takes a receiver.
+    receiver: Option<&'a Value>,
     base: usize,
     size: usize,
     bound: usize,
@@ -2563,10 +2659,14 @@ impl Repeated<'_> {
     /// Call it with `args`, as many as [`Context::repeated`] was told.
     pub(super) fn call(&self, args: &[&Value]) -> Res<Value> {
         let ctx = self.ctx;
+        let given = || self.receiver.into_iter().chain(args.iter().copied());
         if args.iter().any(|v| v.tag() == abi::HOLE) {
-            return ctx.call_free(self.f, args.iter().map(|&v| v.clone()).collect());
+            let mut all = Vec::new();
+            if all.try_reserve(args.len() + 1).is_err() { return ctx.exhausted(); }
+            all.extend(given().cloned());
+            return ctx.call_value(self.f, all);
         }
-        for (i, &v) in args[..self.bound].iter().enumerate() {
+        for (i, v) in given().take(self.bound).enumerate() {
             // SAFETY: a register of the activation, which holds NIL.
             drop(unsafe { mem::replace(&mut *ctx.slot(self.base + i), v.clone()) });
         }

@@ -12,4 +12,6 @@ mod native;
 mod program;
 mod regions;
 mod twin;
+#[cfg(test)]
+pub(crate) use twin::is_twin;
 

@@ -208,6 +208,58 @@ fn push_rules(sets: &[Rules]) -> Option<Rules> {
         && r.has(Rules::DOUBLE_NUMBERS) == rules.has(Rules::DOUBLE_NUMBERS)).then_some(rules)
 }
 
+/// The receiver flag and the number of results of the call operand `c`, without the name of the
+/// callee it can carry above them.
+fn convention(b: &mut FunctionBuilder<'_>, c: Value) -> Value {
+    let mask = b.iconst(Type::I32, (1 << abi::SITE_SHIFT) - 1);
+    b.binary(Bin::Band, c, mask)
+}
+
+/// The caller proved the native tag and that there is no argument. The last element moves out of a
+/// list whose elements compiled code may change. A hole stays for the runtime.
+fn list_pop(b: &mut FunctionBuilder<'_>, callee: Value, c: Value) {
+    use super::body::{borrowed, words};
+    use std::mem::offset_of;
+    let slow = b.create_block();
+    let single = b.iconst(Type::I32, i64::from(abi::RECEIVER | 2));
+    let given = convention(b, c);
+    let take_result = b.icmp(IntCC::Eq, given, single);
+    let bits = b.load(MemKind::I64, callee, abi::BITS_OFFSET as i32);
+    let id = b.iconst(Type::I64, (abi::NATIVE_METHOD | Intrinsic::ListPop as u64) as i64);
+    let pop = b.icmp(IntCC::Eq, bits, id);
+    let allowed = b.binary(Bin::Band, take_result, pop);
+    b.guard(allowed, slow);
+    let stride = b.iconst(Type::I64, i64::from(abi::WORD_BYTES));
+    let on = b.binary(Bin::Isub, callee, stride);
+    let view = borrowed::view(b, on, slow);
+    let storage = borrowed::list_storage(b, view, slow);
+    let zero = b.iconst(Type::I64, 0);
+    let n = b.load(MemKind::I64, storage, abi::LIST_LENGTH_OFFSET);
+    let readable = b.load(MemKind::I64U32, view, offset_of!(abi::Direct, readable) as i32);
+    let current = b.icmp(IntCC::Eq, n, readable);
+    let some = b.icmp(IntCC::Ne, n, zero);
+    let ok = b.binary(Bin::Band, current, some);
+    b.guard(ok, slow);
+    let one = b.iconst(Type::I64, 1);
+    let last = b.binary(Bin::Isub, n, one);
+    let src = words::element_at(b, view, last);
+    borrowed::present(b, src, slow);
+    // The element gives its owner to the register, which holds the native function until then.
+    let head = b.load(MemKind::I64, src, abi::TAG_OFFSET as i32);
+    let bits = b.load(MemKind::I64, src, abi::BITS_OFFSET as i32);
+    b.store(MemKind::I64, storage, last, abi::LIST_LENGTH_OFFSET);
+    let bound = b.convert(ConvOp::Wrap, Type::I32, last);
+    b.store(MemKind::I32, view, bound, offset_of!(abi::Direct, readable) as i32);
+    b.store(MemKind::I32, view, bound, offset_of!(abi::Direct, writable) as i32);
+    let count = b.convert(ConvOp::Wrap, Type::I32, n);
+    b.store(MemKind::I32, view, count, offset_of!(abi::Direct, count) as i32);
+    b.store(MemKind::I64, callee, head, abi::TAG_OFFSET as i32);
+    b.store(MemKind::I64, callee, bits, abi::BITS_OFFSET as i32);
+    let ok = b.iconst(Type::I32, i64::from(aot_abi::OK));
+    b.ret(&[ok]);
+    b.switch_to_block(slow);
+}
+
 /// The caller proved the native tag. Match the method bits, actual
 /// receiver, result policy and permission to append. Capacity and size
 /// come from the current allocation, including after a reallocation.
@@ -216,6 +268,7 @@ fn list_push(b: &mut FunctionBuilder<'_>, callee: Value, c: Value, tag: Value, r
     use crate::bytecode::jit::emit;
     use std::mem::offset_of;
     let slow = b.create_block();
+    let c = convention(b, c);
     let ignore = b.iconst(Type::I32, i64::from(abi::RECEIVER | 1));
     let single = b.iconst(Type::I32, i64::from(abi::RECEIVER | 2));
     let drop_result = b.icmp(IntCC::Eq, c, ignore);
@@ -276,6 +329,7 @@ fn text_unit_rules(sets: &[Rules]) -> Option<Rules> {
 /// view or lazy concatenation as if it owned inline bytes.
 fn text_unit(b: &mut FunctionBuilder<'_>, callee: Value, c: Value, index_tag: Value, rules: Rules) {
     let slow = b.create_block();
+    let c = convention(b, c);
     let want = b.iconst(Type::I32, i64::from(abi::RECEIVER | 2));
     let single = b.icmp(IntCC::Eq, c, want);
     let id = b.load(MemKind::I64, callee, abi::BITS_OFFSET as i32);
@@ -370,7 +424,7 @@ pub(super) fn checked_unit(
 /// Whether [`lower`] runs a method of this name itself for some receiver, so that a call of it goes
 /// to [`helper`] first.
 pub(super) fn leads(m: &ir::Module, name: &[u8]) -> bool {
-    m.library.methods.iter().any(|(_, n, id)| matches!(id, Intrinsic::ListPush | Intrinsic::TextUnitAt) && n.as_bytes() == name)
+    m.library.methods.iter().any(|(_, n, id)| matches!(id, Intrinsic::ListPush | Intrinsic::ListPop | Intrinsic::TextUnitAt) && n.as_bytes() == name)
 }
 
 /// The helper for calls with a receiver and `count` arguments whose callee is likely a built-in. It
@@ -419,6 +473,10 @@ fn define(build: &mut Build<'_>, count: u32, hands: bool, id: u32) -> Result<(),
 pub(super) fn lower(
     build: &mut Build<'_>, b: &mut FunctionBuilder<'_>, refs: &mut Refs, callee: Value, c: Value, tags: &[Value], receives: bool,
 ) -> Result<(), String> {
+    if receives && tags.is_empty()
+        && build.ir.library.methods.iter().any(|&(kind, _, id)| kind == abi::ON_LIST && id == Intrinsic::ListPop) {
+        list_pop(b, callee, c);
+    }
     if let (true, [tag], Some(rules)) = (receives, tags, push_rules(&build.sets)) {
         if build.ir.library.methods.iter().any(|&(kind, _, id)| kind == abi::ON_LIST && id == Intrinsic::ListPush) {
             list_push(b, callee, c, *tag, rules);
@@ -1124,7 +1182,7 @@ mod tests {
                 assert_eq!((env.load(read, 4), env.load(write, 4), env.load(count, 4)), (2, 2, 3));
                 assert_eq!(&env.mem[336..352], &before[32..48]);
                 assert_eq!(env.load(448, 4), if arg == abi::REF { 4 } else { 3 });
-                if c == ignored { assert_eq!(&env.mem[..48], &before[..48]); }
+                if c & 511 == 1 { assert_eq!(&env.mem[..48], &before[..48]); }
                 else {
                     let result = if rules.has(Rules::NIL_MUTATORS) { (abi::NIL, 0) }
                         else if rules.has(Rules::DOUBLE_NUMBERS) { (abi::NUM, 2.0_f64.to_bits()) }
@@ -1133,7 +1191,8 @@ mod tests {
                 }
                 true
             };
-            for c in [one, ignored] {
+            // The name of the callee above the convention changes nothing.
+            for c in [one, ignored, one | 5 << abi::SITE_SHIFT, ignored | 5 << abi::SITE_SHIFT] {
                 assert!(check(method, abi::REF, c, 256, 2, shape, 1));
                 assert!(check(method, abi::NIL, c, 256, 2, shape, 1));
             }
@@ -1145,6 +1204,69 @@ mod tests {
             assert!(!check(method ^ abi::NATIVE_METHOD, abi::REF, one, 256, 2, shape, 1));
             for addr in [0, 1, 257] { assert!(!check(method, abi::REF, one, addr, 2, shape, 1)); }
         }
+    }
+
+    #[test]
+    fn list_pop_moves_the_last_element_or_changes_nothing() {
+        use std::mem::offset_of;
+        let method = abi::NATIVE_METHOD | I::ListPop as u64;
+        let shape = abi::library_shape(abi::LIST, true, false);
+        let one = abi::RECEIVER | 2;
+        let mut f = Function::new("pop", Signature::new(vec![Type::I32], vec![Type::I32]));
+        let mut b = FunctionBuilder::new(&mut f);
+        let block = b.create_entry_block();
+        let c = b.block_params(block)[0];
+        let callee = b.iconst(Type::I64, 16);
+        list_pop(&mut b, callee, c);
+        let miss = b.iconst(Type::I32, 99);
+        b.ret(&[miss]);
+        b.finish();
+        lumen_codegen::verify::verify(&f).unwrap();
+        let check = |id: u64, element: u32, c: u32, header: u64, layout: u64, length: u64, bound: u64| {
+            let mut env = BufferEnv { mem: vec![0; 512] };
+            let (view, storage, data) = (128, 256, 320);
+            let at = |field: usize| view + field as u64;
+            env.store(0, 4, u64::from(abi::REF));
+            env.store(8, 8, 64);
+            env.store(16, 4, u64::from(abi::NATIVE));
+            env.store(24, 8, id);
+            env.store(64 + u64::from(abi::VIEW_OFFSET), 8, view);
+            env.store(at(offset_of!(abi::Direct, shape)), 8, layout);
+            env.store(at(offset_of!(abi::Direct, length)), 8, header);
+            env.store(at(offset_of!(abi::Direct, data)), 8, data);
+            env.store(at(offset_of!(abi::Direct, readable)), 4, bound);
+            env.store(at(offset_of!(abi::Direct, writable)), 4, bound);
+            env.store(at(offset_of!(abi::Direct, count)), 4, bound + 1);
+            env.store(storage + abi::LIST_LENGTH_OFFSET as u64, 8, length);
+            env.store(data + 16, 4, u64::from(element));
+            env.store(data + 20, 4, 17);
+            env.store(data + 24, 8, 448);
+            env.store(448, 4, 3);
+            let before = env.mem.clone();
+            let status = run(&f, &mut env, &[u64::from(c)]).unwrap();
+            if status == [99] {
+                assert_eq!(before, env.mem);
+                return false;
+            }
+            assert_eq!(status, [u64::from(aot_abi::OK)]);
+            assert_eq!(env.load(storage + abi::LIST_LENGTH_OFFSET as u64, 8), 1);
+            let seen = [offset_of!(abi::Direct, readable), offset_of!(abi::Direct, writable), offset_of!(abi::Direct, count)];
+            assert_eq!(seen.map(|field| env.load(at(field), 4)), [1, 1, 2]);
+            assert_eq!(&env.mem[16..32], &before[336..352]);
+            assert_eq!(env.load(448, 4), 3);
+            true
+        };
+        for element in [abi::REF, abi::NUM, abi::NIL] {
+            for c in [one, one | 7 << abi::SITE_SHIFT] { assert!(check(method, element, c, 256, shape, 2, 2)); }
+        }
+        assert!(!check(method, abi::HOLE, one, 256, shape, 2, 2));
+        assert!(!check(method, abi::REF, abi::RECEIVER | 1, 256, shape, 2, 2));
+        assert!(!check(method, abi::REF, 2, 256, shape, 2, 2));
+        assert!(!check(method, abi::REF, one, 256, shape, 0, 0));
+        assert!(!check(method, abi::REF, one, 256, shape, 2, 1));
+        assert!(!check(method, abi::REF, one, 0, shape, 2, 2));
+        assert!(!check(method, abi::REF, one, 256, abi::library_shape(abi::TUPLE, true, false), 2, 2));
+        assert!(!check(method ^ abi::NATIVE_METHOD, abi::REF, one, 256, shape, 2, 2));
     }
 
     #[test]
@@ -1197,6 +1319,7 @@ mod tests {
             let last = Word::num(11.0);
             let cap = 12 | ASCII_HINT;
             assert!(check(method, want, abi::TEXT, mode | 256, cap, last));
+            assert!(check(method, want | 9 << abi::SITE_SHIFT, abi::TEXT, mode, cap, last));
             assert!(check(method, want, abi::TEXT, mode, cap | ROOT, Word::int(11)));
             assert_eq!(check(method, want, abi::TEXT, mode, 12, last), mode == aot_abi::BYTES);
             for flag in [VIEW, CONS] { assert!(!check(method, want, abi::TEXT, mode, cap | flag, last)); }

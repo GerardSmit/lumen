@@ -16,14 +16,14 @@ macro_rules! handles {
 }
 handles!(
     Context, Mod, Builder, Ty, Val, Bb, Buffer, Engine, Options, Error, Machine, Target, Layout, Attr,
-    Metadata, DebugBuilder
+    Metadata, DebugBuilder, Use
 );
 macro_rules! nullable {
     ($($name:ident),*) => {$(impl $name {
         pub const NULL: Self = Self(std::ptr::null_mut());
     })*};
 }
-nullable!(Mod, Val, Bb, Engine, Error, Machine, Buffer, Target, Metadata);
+nullable!(Mod, Val, Bb, Engine, Error, Machine, Buffer, Target, Metadata, Attr, Use);
 type Str = *const c_char;
 type Message = *mut c_char;
 type Int = c_int;
@@ -116,10 +116,34 @@ api! {
     LLVMSetFunctionCallConv(Val, UInt);
     LLVMSetInstructionCallConv(Val, UInt);
     LLVMGetLinkage(Val) -> UInt;
+    LLVMSetVisibility(Val, UInt);
+    LLVMGetFunctionCallConv(Val) -> UInt;
+    LLVMCountParams(Val) -> UInt;
+    LLVMIsGlobalConstant(Val) -> Int;
+    LLVMGetFirstGlobalAlias(Mod) -> Val;
+    LLVMGetFirstGlobalIFunc(Mod) -> Val;
+    LLVMReplaceAllUsesWith(Val, Val);
+    LLVMGetFirstUse(Val) -> Use;
+    LLVMGetNextUse(Use) -> Use;
+    LLVMGetUser(Use) -> Val;
+    LLVMGetOperandUse(Val, UInt) -> Use;
+    LLVMGetNumOperands(Val) -> Int;
+    LLVMIsAInstruction(Val) -> Val;
+    LLVMIsACallInst(Val) -> Val;
+    LLVMIsAGlobalValue(Val) -> Val;
+    LLVMGetInstructionParent(Val) -> Bb;
+    LLVMGetBasicBlockParent(Bb) -> Val;
+    LLVMGetFirstBasicBlock(Val) -> Bb;
+    LLVMGetNextBasicBlock(Bb) -> Bb;
+    LLVMGetFirstInstruction(Bb) -> Val;
+    LLVMGetNextInstruction(Val) -> Val;
     LLVMGetEnumAttributeKindForName(Str, usize) -> UInt;
     LLVMCreateEnumAttribute(Context, UInt, u64) -> Attr;
     LLVMAddAttributeAtIndex(Val, UInt, Attr);
     LLVMRemoveEnumAttributeAtIndex(Val, UInt, UInt);
+    LLVMGetEnumAttributeAtIndex(Val, UInt, UInt) -> Attr;
+    LLVMGetAttributeCountAtIndex(Val, UInt) -> UInt;
+    LLVMGetAttributesAtIndex(Val, UInt, *mut Attr);
     LLVMCountBasicBlocks(Val) -> UInt;
     LLVMBuildArrayAlloca(Builder, Ty, Val, Str) -> Val;
     LLVMBuildGEP2(Builder, Ty, Val, *mut Val, UInt, Str) -> Val;
@@ -169,6 +193,9 @@ api! {
     LLVMGetBufferSize(Buffer) -> usize;
     LLVMDisposeMemoryBuffer(Buffer);
     LLVMCreateMemoryBufferWithMemoryRangeCopy(Str, usize, Str) -> Buffer;
+    LLVMCreateMemoryBufferWithMemoryRange(Str, usize, Str, Int) -> Buffer;
+    LLVMGetBitcodeModuleInContext2(Context, Buffer, *mut Mod) -> Int;
+    LLVMIsMultithreaded() -> Int;
     LLVMParseBitcodeInContext(Context, Buffer, *mut Mod, *mut Message) -> Int;
     LLVMCreatePassBuilderOptions() -> Options;
     LLVMDisposePassBuilderOptions(Options);

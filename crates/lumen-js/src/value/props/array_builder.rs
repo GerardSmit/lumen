@@ -106,6 +106,28 @@ impl Props {
         Ok(packed.len() - before)
     }
 
+    /// [`Props::try_extend_elements`] with copies of `run`, which has no holes: whether they are there now.
+    #[cfg(feature = "jit")]
+    pub(crate) fn extend_packed(&mut self, n: u32, run: &[crate::value::PackedValue]) -> bool {
+        if self.has_far.get() || !self.elem_mode.get() {
+            return false;
+        }
+        let frontier = match self.elems.packed_ref() {
+            Some(p) => p.len(),
+            None if self.elementless() => 0,
+            None => return false,
+        };
+        if n as usize != frontier {
+            return false;
+        }
+        self.note_structural();
+        if !self.elems.packed_is_some() {
+            self.install_empty_packed();
+        }
+        self.elems.packed_mut().expect("packed storage installed above").extend_plain(run);
+        true
+    }
+
     /// No element storage at all: no sidecar, empty packed storage, or an empty classic one,
     /// and no element-region entries.
     pub(super) fn elementless(&self) -> bool {

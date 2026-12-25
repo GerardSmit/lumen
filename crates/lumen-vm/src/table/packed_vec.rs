@@ -477,6 +477,23 @@ impl<E: DenseSlot> PackedVec<E> {
         }
     }
 
+    /// Append copies of `run`, which has no holes.
+    pub fn extend_plain(&mut self, run: &[E]) {
+        debug_assert!(run.iter().all(is_plain));
+        self.reserve(run.len());
+        let mut flat = self.flat.get();
+        // SAFETY: there is room for all of them behind the last one, and they count once they are written.
+        unsafe {
+            let to = self.ptr.add(self.len as usize);
+            for (k, p) in run.iter().enumerate() {
+                flat &= !p.needs_drop();
+                to.add(k).write(p.clone());
+            }
+        }
+        self.flat.set(flat);
+        self.len += run.len() as u32;
+    }
+
     pub fn extend(&mut self, items: impl Iterator<Item = E>) {
         self.reserve(items.size_hint().0);
         for p in items {
@@ -678,6 +695,29 @@ pub(crate) mod tests {
         q.prepend([prop(-3.0), prop(-2.0)].into_iter());
         assert!(!q.inline);
         assert_eq!(nums(&q), [-3.0, -2.0, 1.0]);
+    }
+
+    #[test]
+    fn runs_are_appended_as_copies() {
+        let o = Rc::new(());
+        let mut p = PackedVec::default();
+        p.extend_plain(&[]);
+        assert!(p.is_empty() && p.all_flat());
+        p.extend_plain(&[prop(1.0), prop(2.0)]);
+        assert!(p.flat.get() && p.known_plain());
+        let run: Vec<Slot> = (0..40).map(|k| if k % 2 == 0 { Slot::Obj(o.clone()) } else { prop(k as f64) }).collect();
+        p.extend_plain(&run);
+        assert!(p.known_plain() && !p.all_flat());
+        assert_eq!((p.len(), Rc::strong_count(&o)), (42, 41));
+        assert_eq!(p[3].as_num(), Some(1.0));
+        drop(run);
+        assert_eq!(Rc::strong_count(&o), 21);
+        // A hole stays known.
+        p.push(Slot::Hole);
+        p.extend_plain(&[prop(3.0)]);
+        assert!(!p.known_plain());
+        drop(p);
+        assert_eq!(Rc::strong_count(&o), 1);
     }
 
     #[test]

@@ -7,6 +7,7 @@
 //!
 //! The format is described in `docs/lumen-ir.md`.
 
+mod arguments;
 mod assigned;
 mod build;
 pub mod encode;
@@ -470,6 +471,7 @@ impl Module {
     /// Drop what cannot run, check the module and simplify it.
     pub fn prepare(&mut self) -> Result<(), String> {
         self.check()?;
+        settled::constants(self);
         opt::module(self);
         each(self.functions.iter_mut(), |f| prune::reachable(f).map(|reached| prune::function(f, &reached))).into_iter().collect()
     }
@@ -583,10 +585,12 @@ impl Module {
         });
     }
 
-    /// Settle what the source declares, for the native runtime. Functions get bodies for the types they
+    /// Settle what the source declares, for the native runtime. Calls and functions settle how arguments that
+    /// are missing or left over arrive. Functions get bodies for the types they
     /// expect. What classes declare is spelled out: the names of the fields, and the initializer that takes
     /// them from a table.
     pub fn declare(&mut self) {
+        arguments::module(self);
         specialize::module(self);
         let initialize = self.library.hooks.iter().find(|(hook, _)| *hook == crate::aot_abi::dynamic::Hook::Initialize).map(|(_, name)| name.clone());
         for f in &mut self.functions {

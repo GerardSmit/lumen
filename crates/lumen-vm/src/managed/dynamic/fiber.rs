@@ -261,6 +261,8 @@ pub struct Scheduler {
     queue: Jobs<Work>,
     unhandled: RefCell<Vec<Value>>,
     transfer: RefCell<Vec<Value>>,
+    /// Storage of values that a step delivered, for those of the next one.
+    spare: RefCell<Vec<Value>>,
     pcs: RefCell<Vec<u32>>,
     input: RefCell<Input>,
     delegating: RefCell<Value>,
@@ -277,7 +279,7 @@ impl Default for Scheduler {
         queue.set_limit(u32::MAX);
         Self {
             current: RefCell::new(Vec::new()), queue, unhandled: RefCell::new(Vec::new()),
-            transfer: RefCell::new(Vec::new()), pcs: RefCell::new(Vec::new()),
+            transfer: RefCell::new(Vec::new()), spare: RefCell::new(Vec::new()), pcs: RefCell::new(Vec::new()),
             input: RefCell::new(Input::Delivered), delegating: RefCell::new(Value::NIL),
             awaiting: Cell::new(false), service: Cell::new(false), blocked: Cell::new(0),
             timers: RefCell::new(Vec::new()), clock: Cell::new(0),
@@ -363,6 +365,14 @@ impl Context {
         }
     }
 
+    /// Keep the storage of `values` for the next step that hands over values.
+    fn keep_values(&self, mut values: Vec<Value>) {
+        const MOST: usize = 8;
+        values.clear();
+        if values.capacity() > MOST { return; }
+        drop(self.state().fibers.spare.replace(values));
+    }
+
     /// Record the park and return SUSPENDED.
     fn suspend<T>(&self, values: Vec<Value>, waiting: bool, delegate: Value, pc: Option<u32>) -> Res<T> {
         let sched = &self.state().fibers;
@@ -417,20 +427,19 @@ impl Context {
         if reserved { Ok(()) } else { self.exhausted() }
     }
 
-    /// Copy a parked fiber's words and activations back at the current top.
+    /// Move a parked fiber's words and activations back to the current top. Their storage stays for
+    /// the next park.
     fn restore(&self, parked: &mut Parked) {
         let st = self.state();
         let start = st.top();
-        let words = mem::take(&mut parked.words);
-        let mut acts = mem::take(&mut parked.acts);
-        let count = words.len();
-        for (i, v) in words.into_iter().enumerate() {
+        let count = parked.words.len();
+        for (i, v) in parked.words.drain(..).enumerate() {
             // SAFETY: slots above the top are unused; the owner thread holds no reference.
             drop(unsafe { mem::replace(&mut *st.stack[start + i].get(), v) });
         }
         st.set_top(start + count);
-        for a in &mut acts { a.base += start as u32; }
-        st.activations.borrow_mut().extend(acts);
+        for a in &mut parked.acts { a.base += start as u32; }
+        st.activations.borrow_mut().extend(parked.acts.drain(..));
     }
 
     /// Move the activations above `depth` and the words above `start` into `parked`.
@@ -438,16 +447,15 @@ impl Context {
         let st = self.state();
         let top = st.top();
         let count = st.activations.borrow().len().saturating_sub(depth);
-        let mut words = Vec::new();
+        let Parked { mut acts, mut words, .. } = mem::take(parked);
         reserve(self, &mut words, top.saturating_sub(start))?;
-        let mut acts = Vec::new();
         reserve(self, &mut acts, count)?;
         for i in start..top {
             // SAFETY: as in `clear_to`.
             words.push(unsafe { mem::replace(&mut *st.stack[i].get(), Value::NIL) });
         }
         st.set_top(start.min(top));
-        acts.extend(st.activations.borrow_mut().drain_from(depth));
+        st.activations.borrow_mut().drain_into(depth, &mut acts);
         for a in &mut acts { a.base = a.base.saturating_sub(start as u32); }
         *parked = Parked { acts, words, pcs, call_site };
         Ok(())
@@ -527,13 +535,14 @@ impl Context {
                 Run::Finished(mem::take(&mut *st.pack.borrow_mut()))
             }
             Err(SUSPENDED) => {
-                let mut fresh = mem::take(&mut *sched.pcs.borrow_mut());
-                fresh.reverse();
+                let mut fresh = sched.pcs.borrow_mut();
                 if pcs.try_reserve(fresh.len()).is_err() {
+                    drop(fresh);
                     self.reset_stack(depth, base);
                     return Run::Failed(self.fail(RESOURCE, ALLOCATION));
                 }
-                pcs.extend(fresh);
+                pcs.extend(fresh.drain(..).rev());
+                drop(fresh);
                 let parked_at_call = !sched.service.get();
                 let count = st.activations.borrow().len().saturating_sub(depth);
                 if pcs.len() != count {
@@ -1398,9 +1407,14 @@ impl Context {
             return Ok(Some(self.agen_request(fiber, NEXT, Value::NIL)?));
         }
         match self.resume_fiber(fiber, NEXT, Vec::new())? {
-            Resumption::Yielded(v) => {
-                let head = v.first().cloned();
-                if v.len() > 1 { give(self, v)?; }
+            Resumption::Yielded(mut v) => {
+                if v.len() > 1 {
+                    let head = v.first().cloned();
+                    give(self, v)?;
+                    return Ok(head);
+                }
+                let head = v.pop();
+                self.keep_values(v);
                 Ok(head)
             }
             Resumption::Waiting(x) => Ok(Some(x)),
@@ -1803,7 +1817,10 @@ service! {
             values.extend(pack);
             values
         } else {
-            r.list(ctx, a, b - 1)?
+            let mut values = mem::take(&mut *ctx.state().fibers.spare.borrow_mut());
+            reserve(ctx, &mut values, b as usize - 1)?;
+            values.extend((a..a + b - 1).map(|i| r.get(i)));
+            values
         };
         ctx.yield_values(values, Some(imm)).map(drop)
     }
@@ -1932,6 +1949,22 @@ mod tests {
         assert_eq!(kind_of(abi::ASYNC_BODY), Some(TASK));
         assert_eq!(kind_of(abi::ASYNC_BODY | abi::PROMISE_BODY), Some(PROMISE));
         assert_eq!(kind_of(abi::ASYNC_BODY | abi::GENERATOR_BODY), Some(ASYNC_GEN));
+    }
+
+    #[test]
+    fn a_step_reuses_the_storage_of_a_few_values_only() {
+        crate::managed::dynamic::image::tests::with_module(|ctx| {
+            let held = ctx.new_list(abi::LIST, Vec::new()).unwrap();
+            let owners = held.payload().unwrap().strong();
+            let mut few = Vec::with_capacity(4);
+            few.push(held.clone());
+            ctx.keep_values(few);
+            assert_eq!(held.payload().unwrap().strong(), owners);
+            let spare = &ctx.state().fibers.spare;
+            assert!(spare.borrow().is_empty() && spare.borrow().capacity() >= 4);
+            ctx.keep_values(Vec::with_capacity(64));
+            assert!(spare.borrow().capacity() < 64);
+        });
     }
 
     #[test]

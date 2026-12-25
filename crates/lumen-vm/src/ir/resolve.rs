@@ -303,6 +303,85 @@ mod tests {
     }
 
     #[test]
+    fn a_namespace_in_a_cell_is_known_while_every_read_of_it_is_followed() {
+        // A read that takes a hole for a value is not followed.
+        for (unset, moved) in [(false, false), (true, false), (false, true)] {
+            let mut b = Builder::new("main", 0);
+            let (cell, value, f, x) = (b.reg(), b.reg(), b.reg(), b.reg());
+            b.constant(value, Const::Hole);
+            b.emit(Op::NewCell { dst: cell, src: value });
+            b.get_global(x, "unknown");
+            b.get_global(value, "math");
+            b.emit(Op::SetCell { cell, src: value });
+            b.emit(Op::Closure { dst: f, function: 1, captures: vec![Capture::Reg(cell)] });
+            b.emit(Op::GetCell { dst: value, cell, unset });
+            let out = call(&mut b, "floor", &[x]);
+            b.ret([f, out]);
+            let mut g = Builder::new("inner", 1);
+            g.function().captures = 1;
+            let (on, f, out) = (g.reg(), g.reg(), g.reg());
+            g.emit(Op::GetCapturedCell { dst: on, index: 0 });
+            g.emit(Op::GetField { dst: f, on, name: Const::text("max"), called: true });
+            g.emit(Op::Call { callee: f, receiver: Some(on), args: Args::from(vec![0, 0]), results: Results::one(out) });
+            if moved { g.set_field(0, "kept", on); }
+            g.ret([out]);
+            let ops = resolved(vec![b.finish().unwrap(), g.finish().unwrap()]);
+            let known = !unset && !moved;
+            assert_eq!((runs(&ops[0], Intrinsic::Floor), runs(&ops[1], Intrinsic::Max)), (known, known), "{unset} {moved}");
+        }
+    }
+
+    #[test]
+    fn cells_hold_joined_types_and_forget_a_namespace_that_shares_one() {
+        for (name, ty, known) in [(Some("ROOT"), Type::Num, true), (Some("floor"), Type::Any, true), (None, Type::Any, false)] {
+            let mut b = Builder::new("main", 0);
+            let (cell, value, f, x) = (b.reg(), b.reg(), b.reg(), b.reg());
+            b.constant(value, Const::Num(2.0));
+            b.emit(Op::NewCell { dst: cell, src: value });
+            b.emit(Op::Closure { dst: f, function: 1, captures: vec![Capture::Reg(cell)] });
+            b.get_global(x, "math");
+            match name { Some(name) => b.get_field(value, x, name), None => b.copy(value, x) }
+            b.emit(Op::SetCell { cell, src: value });
+            let out = call(&mut b, "floor", &[f]);
+            b.ret([f, out]);
+            let mut g = Builder::new("inner", 0);
+            g.function().captures = 1;
+            let v = g.reg();
+            g.emit(Op::GetCapturedCell { dst: v, index: 0 });
+            g.ret([v]);
+            let functions = vec![b.finish().unwrap(), g.finish().unwrap()];
+            assert_eq!(infer::module(&program(functions.clone()))[1].result, ty);
+            assert_eq!(runs(&resolved(functions)[0], Intrinsic::Floor), known);
+        }
+    }
+
+    #[test]
+    fn a_closure_that_a_known_function_returns_uses_a_known_library() {
+        let mut b = Builder::new("main", 0);
+        let (make, f, x) = (b.reg(), b.reg(), b.reg());
+        b.emit(Op::Closure { dst: make, function: 1, captures: vec![] });
+        b.call(f, make, []);
+        b.constant(x, Const::Num(2.5));
+        b.call(x, f, [x]);
+        b.ret([x]);
+        let mut g = Builder::new("make", 0);
+        let (on, f) = (g.reg(), g.reg());
+        g.get_global(on, "math");
+        g.emit(Op::Closure { dst: f, function: 2, captures: vec![Capture::Reg(on)] });
+        g.ret([f]);
+        let mut h = Builder::new("inner", 1);
+        h.function().captures = 1;
+        let (on, f, out) = (h.reg(), h.reg(), h.reg());
+        h.emit(Op::GetCapture { dst: on, index: 0 });
+        h.emit(Op::GetField { dst: f, on, name: Const::text("floor"), called: true });
+        h.emit(Op::Call { callee: f, receiver: Some(on), args: Args::one(0), results: Results::one(out) });
+        h.ret([out]);
+        let functions: Vec<_> = [b, g, h].into_iter().map(|b| b.finish().unwrap()).collect();
+        assert_eq!(infer::module(&program(functions.clone()))[0].result, Type::Num);
+        assert!(runs(&resolved(functions)[2], Intrinsic::Floor));
+    }
+
+    #[test]
     fn conversions_and_constructions_become_operations() {
         let mut b = Builder::new("main", 0);
         let (x, f, n, l, whole) = (b.reg(), b.reg(), b.reg(), b.reg(), b.reg());

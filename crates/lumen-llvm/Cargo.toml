@@ -11,6 +11,7 @@ publish = false
 [dependencies]
 lumen-codegen = { path = "../lumen-codegen", default-features = false }
 lumen-os = { path = "../lumen-os", default-features = false, features = ["jitmem"] }
+object = { version = "=0.36.7", default-features = false, features = ["read_core", "unaligned", "write_std", "elf", "coff"] }
 
 [dev-dependencies]
 lumen-codegen = { path = "../lumen-codegen", default-features = false, features = ["random"] }
