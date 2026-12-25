@@ -16,6 +16,7 @@ Lumen IR. Everything after it is written once and cannot tell which language a p
 | Format, builder, checks, printing | `crates/lumen-vm/src/ir/` |
 | Passes for every output (types, unset variables, constants, dead code) | `crates/lumen-vm/src/ir/infer.rs`, `assigned.rs`, `opt.rs` |
 | Bodies of functions and generators in place of their calls | `crates/lumen-vm/src/ir/inline.rs`, `generators.rs`, `splice.rs` |
+| Parts of tables, closures and cells in registers | `crates/lumen-vm/src/ir/scalars.rs` |
 | What registers are expected to hold, without a promise | `crates/lumen-vm/src/ir/expect.rs` |
 | Uses of the library that are known before the program runs | `crates/lumen-vm/src/ir/spaces.rs`, `resolve.rs` |
 | IR to bytecode, for the interpreter and the JIT | `crates/lumen-vm/src/ir/encode.rs`, `encode/` |
@@ -620,6 +621,13 @@ its frame would have let go of is cleared at the end. A captured variable is tha
 same one. A variable that exists once in the whole program is captured by the caller too. Others are read out of
 the closure with `Op::CaptureOf`. Functions that look at their call, suspend, call themselves, or whose frames an
 exception shows stay calls. `ir/splice.rs` writes copied bodies, for `ir/generators.rs` too.
+
+`ir/scalars.rs` runs after each of these rounds and once more before `Module::fit`. A table with fixed names, a list of a
+fixed length, a closure or a cell that a function makes and that only operations on known parts of it use is
+not made: each register that holds one gets a register for each part. Stores need to know exactly which registers
+hold the same one, and a read needs a part that is there on every path, so that nothing inherited can answer. A table
+whose last use on some path is anything else is made there. Tests for nil, a kind or a known closure on what the function
+made are settled, also when it stays.
 
 `ir/resolve.rs` runs for native output, on the whole program after captured variables are copied into closures. A
 read of an unchanged constant becomes `Const`, and a call of a known library function with fixed arguments and at

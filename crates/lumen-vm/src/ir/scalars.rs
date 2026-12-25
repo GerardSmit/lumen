@@ -1,0 +1,924 @@
+//! Keeps what a function makes for itself alone in registers.
+//!
+//! A table with fixed names, a list of a fixed length, a closure and the cell of a variable need not be there
+//! when every use tells which part of it is meant. Each register that holds one gets a register for every part
+//! instead: a copy copies the parts, a read reads one, and a store goes to all registers that hold the
+//! same one, which has to be known exactly. Paths that bring different ones to one register join, as they do for
+//! any other register. A part is let go when the last register with it is, as the whole was.
+//!
+//! What anything else can see stays as it is. Where only the last use of a table shows it, such as an error
+//! path that hands it on, it is made there, with its names in the same order.
+//!
+//! The kind of what a register holds is also known for what does stay. Tests of it that are always the same are settled
+//! first, which can take away the use that kept something.
+use super::inline::{captured_as, holes, read_cell};
+use super::live::{inputs, pads, Ends, MAX_WORDS};
+use super::splice::{replace_with, Straight};
+use super::{encode::regs_mut, opt, successors, Capture, Const, Flow, FuncId, Function, Hook, Module, Op, Reg, Rules, Spread};
+use crate::aot_abi::{dynamic as abi, ONE_BASED};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Functions of more instructions, and those that make more things, stay as they are.
+const MOST_CODE: usize = 20_000;
+const MOST_SITES: usize = 200;
+/// Instructions times things made in a function.
+const MOST_WORK: usize = 400_000;
+/// Parts of one thing, and registers that a function gets for parts.
+const MOST_PARTS: usize = 16;
+const MOST_FIELDS: usize = 400;
+/// What is inside another thing goes in the round after it.
+const ROUNDS: usize = 8;
+/// Rounds of finding what has to stay.
+const MOST_KEPT: usize = 24;
+
+/// Returns whether anything changed.
+pub(crate) fn module(m: &mut Module) -> bool {
+    let mut changed = false;
+    for id in 0..m.functions.len() {
+        for _ in 0..ROUNDS {
+            if !function(m, id) { break; }
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn function(m: &mut Module, id: FuncId) -> bool {
+    let f = &m.functions[id];
+    let made = f.code.iter().filter(|i| makes(&i.op)).count();
+    if made == 0 || made > MOST_SITES || f.traits.elsewhere || f.code.len() > MOST_CODE || f.code.len() * made > MOST_WORK
+        || f.code.len().saturating_mul(f.regs.div_ceil(64).max(1)) > MAX_WORDS { return false; }
+    let Some(mut all) = Analysis::of(m, id) else { return false };
+    let Some(states) = all.states() else { return false };
+    let settled: Vec<(usize, Op)> = (0..f.code.len()).filter_map(|pc| match all.step(&mut states[pc].clone()?, pc).act {
+        Act::Settled(op) => Some((pc, op)),
+        _ => None,
+    }).collect();
+    if !settled.is_empty() {
+        let f = &mut m.functions[id];
+        for (pc, op) in settled { f.code[pc].op = op; }
+        return opt::function(m, id).is_ok();
+    }
+    let Some(steps) = all.settle(states) else { return false };
+    let Some((mut written, regs)) = write(f, steps) else { return false };
+    let f = &mut m.functions[id];
+    let before = std::mem::replace(&mut f.regs, regs);
+    replace_with(f, |pc, op, out| match written.remove(&pc) {
+        Some((ops, branches)) => {
+            out.extend(ops);
+            branches
+        }
+        None => {
+            out.push(op);
+            vec![]
+        }
+    });
+    // A failure leaves a function that does the same.
+    let _ = opt::function(m, id);
+    pack(&mut m.functions[id], before);
+    true
+}
+
+/// Drop the registers from `first` on that nothing uses. None of them is one of several in a row.
+fn pack(f: &mut Function, first: Reg) {
+    let mut used = BTreeSet::new();
+    for i in &f.code { i.op.visit(&mut |r, _| if r >= first { used.insert(r); }); }
+    let places: BTreeMap<Reg, Reg> = used.into_iter().zip(first..).collect();
+    f.regs = first + places.len();
+    for i in &mut f.code { regs_mut(&mut i.op, &mut |r| if let Some(&to) = places.get(&*r) { *r = to; }); }
+}
+
+fn makes(op: &Op) -> bool { matches!(op, Op::New { .. } | Op::NewSized { .. } | Op::Closure { .. } | Op::NewCell { .. }) }
+
+/// A part of something that is made.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Part {
+    Name(Vec<u8>),
+    At(usize),
+    Capture(usize),
+    /// What a cell holds.
+    Content,
+}
+
+/// What a register holds that the function made.
+#[derive(Clone, Debug, PartialEq)]
+struct Held {
+    /// The instructions that can have made it.
+    sites: BTreeSet<usize>,
+    /// On some path it holds something else.
+    other: bool,
+    /// Whether another register holds the same one depends on the path.
+    torn: bool,
+    /// The parts it surely has. When `exact`, all it has, in their order.
+    parts: Vec<Part>,
+    exact: bool,
+    /// The first of the registers that hold the same one.
+    same: Reg,
+}
+
+/// The registers that hold something made here and are still read.
+type State = BTreeMap<Reg, Held>;
+
+/// `r` holds something else from here on.
+fn forget(st: &mut State, r: Reg) {
+    if st.remove(&r).is_none() { return; }
+    let Some(first) = st.iter().find(|(_, h)| h.same == r).map(|(&q, _)| q) else { return };
+    for h in st.values_mut() { if h.same == r { h.same = first; } }
+}
+
+/// The registers that hold what `r` holds, with `r`.
+fn sharing(st: &State, r: Reg) -> Vec<Reg> {
+    let same = st[&r].same;
+    st.iter().filter(|(_, h)| h.same == same).map(|(&q, _)| q).collect()
+}
+
+/// What holds on both ways into an instruction.
+fn join(a: &State, b: &State) -> State {
+    let mut out = State::new();
+    let regs: BTreeSet<Reg> = a.keys().chain(b.keys()).copied().collect();
+    let same = |st: &State, r: Reg, q: Reg| matches!((st.get(&r), st.get(&q)), (Some(x), Some(y)) if x.same == y.same);
+    for &r in &regs {
+        let mut held = match (a.get(&r), b.get(&r)) {
+            (Some(x), Some(y)) => {
+                let alike = x.parts == y.parts && x.exact && y.exact;
+                Held {
+                    sites: x.sites.union(&y.sites).copied().collect(),
+                    other: x.other || y.other,
+                    torn: x.torn || y.torn,
+                    parts: x.parts.iter().filter(|p| y.parts.contains(p)).cloned().collect(),
+                    exact: alike,
+                    same: r,
+                }
+            }
+            (Some(x), None) | (None, Some(x)) => Held { other: true, parts: vec![], exact: false, same: r, ..x.clone() },
+            (None, None) => continue,
+        };
+        for &q in &regs {
+            if q == r { continue; }
+            let (x, y) = (same(a, r, q), same(b, r, q));
+            held.torn |= x != y;
+            if x && y { held.same = held.same.min(q); }
+        }
+        out.insert(r, held);
+    }
+    out
+}
+
+/// What becomes of an instruction.
+#[derive(Clone, Debug, Default)]
+enum Act {
+    #[default]
+    Leave,
+    /// `dst` gets the parts from these registers, or captures of the function.
+    Make { dst: Reg, parts: Vec<(Part, Capture)> },
+    /// With `whole`, the register can also hold something else, that nothing uses.
+    Copy { dst: Reg, src: Reg, parts: Vec<Part>, whole: bool },
+    Read { dst: Reg, on: Reg, part: Part },
+    /// Reading a hole fails when `checked`.
+    ReadCell { dst: Reg, on: Reg, checked: bool },
+    /// `on` are all registers that hold it.
+    Write { on: Vec<Reg>, part: Part, src: Reg, shown: bool },
+    Take { first: Reg, on: Reg, count: usize, held: usize },
+    LetGo { on: Reg, parts: Vec<Part> },
+    /// This does the same whether or not anything is replaced.
+    Settled(Op),
+}
+
+/// A table that is made after all, where it is last used.
+#[derive(Clone, Debug)]
+struct Build { reg: Reg, kind: u32, parts: Vec<Part> }
+
+#[derive(Default)]
+struct Step {
+    act: Act,
+    build: Vec<Build>,
+    /// What has to stay because of the instruction, and what need not be there for it.
+    kept: BTreeSet<usize>,
+    gains: BTreeSet<usize>,
+}
+
+struct Analysis<'m> {
+    m: &'m Module,
+    f: &'m Function,
+    ends: Ends,
+    pads: Vec<Vec<usize>>,
+    /// The registers that receive an exception, by handler.
+    caught: BTreeMap<usize, BTreeSet<Reg>>,
+    straight: Straight,
+    holes: Vec<bool>,
+    /// Some cell can hold a hole.
+    unset: bool,
+    /// Registers that others read too.
+    fixed: BTreeSet<Reg>,
+    /// Captures of the function that are values, not cells.
+    values: Vec<bool>,
+    /// What stays.
+    kept: BTreeSet<usize>,
+}
+
+impl<'m> Analysis<'m> {
+    fn of(m: &'m Module, id: FuncId) -> Option<Self> {
+        let f = &m.functions[id];
+        let flow = Flow::of(f).ok()?;
+        let mut caught: BTreeMap<usize, BTreeSet<Reg>> = BTreeMap::new();
+        for i in &f.code { if let Op::Enter { handler, value, .. } = i.op { caught.entry(handler).or_default().insert(value); } }
+        if let Some(h) = f.frame_handler { caught.entry(h.at).or_default().insert(h.value); }
+        let holes = holes(f);
+        let unset = f.code.iter().any(|i| matches!(i.op, Op::NewCell { src, .. } | Op::SetCell { src, .. } if holes[src]));
+        let outer = f.code.iter().any(|i| matches!(&i.op, Op::Closure { captures, .. } if captures.iter().any(|c| matches!(c, Capture::Outer(_)))));
+        let values = (0..f.captures).map(|i| outer && captured_as(m, id, i, &mut BTreeSet::new()) == (false, true)).collect();
+        Some(Self {
+            m, f, ends: Ends::of(f), pads: pads(f, &flow), caught, straight: Straight::of(f), holes, unset,
+            fixed: f.locals.iter().map(|l| l.reg).chain(0..inputs(f)).collect(), values, kept: BTreeSet::new(),
+        })
+    }
+
+    /// What registers hold before each instruction that control reaches.
+    fn states(&self) -> Option<Vec<Option<State>>> {
+        let n = self.f.code.len();
+        let mut states: Vec<Option<State>> = vec![None; n];
+        states[0] = Some(State::new());
+        let (mut work, mut fuel) = (BTreeSet::from([0]), 40 * n + 1000);
+        while let Some(pc) = work.pop_first() {
+            fuel = fuel.checked_sub(1)?;
+            let mut st = states[pc].clone()?;
+            let mut enter = |to: usize, mut st: State| {
+                if to >= n { return; }
+                let dead: Vec<Reg> = st.keys().copied().filter(|&r| self.ends.free_at(to, r)).collect();
+                for r in dead { forget(&mut st, r); }
+                let next = match &states[to] { Some(old) => join(old, &st), None => st };
+                if states[to].as_ref() != Some(&next) {
+                    states[to] = Some(next);
+                    work.insert(to);
+                }
+            };
+            for &h in &self.pads[pc] {
+                let mut st = st.clone();
+                for &r in self.caught.get(&h).into_iter().flatten() { forget(&mut st, r); }
+                enter(h, st);
+            }
+            self.step(&mut st, pc);
+            for to in successors(pc, &self.f.code[pc].op) { enter(to, st.clone()); }
+        }
+        Some(states)
+    }
+
+    /// Find what has to stay, and say what becomes of each instruction. None when all stays.
+    fn settle(&mut self, mut states: Vec<Option<State>>) -> Option<Vec<Step>> {
+        for _ in 0..MOST_KEPT {
+            let steps: Vec<Step> = states.iter().enumerate()
+                .map(|(pc, st)| st.clone().map_or_else(Step::default, |mut st| self.step(&mut st, pc))).collect();
+            let mut kept: BTreeSet<usize> = steps.iter().flat_map(|s| s.kept.iter().copied()).collect();
+            if kept.is_empty() {
+                // Making a table later has to be worth something.
+                let gains: BTreeSet<usize> = steps.iter().flat_map(|s| s.gains.iter().copied()).collect();
+                for (pc, step) in steps.iter().enumerate().filter(|(_, s)| !s.build.is_empty()) {
+                    let Some(st) = &states[pc] else { continue };
+                    for b in &step.build { if st[&b.reg].sites.is_disjoint(&gains) { kept.extend(&st[&b.reg].sites); } }
+                }
+            }
+            if kept.is_empty() { return steps.iter().any(|s| matches!(s.act, Act::Make { .. })).then_some(steps); }
+            self.kept.extend(kept);
+            states = self.states()?;
+        }
+        None
+    }
+
+    fn rules(&self, pc: usize) -> Rules { self.m.rules_at(self.f, pc) }
+    fn named(&self, hook: Hook) -> bool { self.m.library.hooks.iter().any(|(h, _)| *h == hook) }
+
+    /// The constant in `r` before `pc`.
+    fn constant(&self, pc: usize, r: Reg) -> Option<&Const> {
+        let (at, _) = self.straight.origin(self.f, pc, r)?;
+        if let Op::Const { value, .. } = &self.f.code[at].op { Some(value) } else { None }
+    }
+
+    /// What the instruction makes, when each part of it is known.
+    fn made(&self, pc: usize) -> Option<(Reg, Vec<(Part, Capture)>)> {
+        if self.kept.contains(&pc) { return None; }
+        let rules = self.rules(pc);
+        let tables = |kind: u32| match kind {
+            abi::OBJECT => !rules.has(Rules::FIELD_ROLES) && !rules.has(Rules::NIL_REMOVES),
+            abi::MAP => !rules.has(Rules::PROTOTYPE_FIELD) && !(rules.has(Rules::NIL_REMOVES) && rules.has(Rules::MISSING_THROWS)),
+            abi::LIST | abi::TUPLE => !rules.has(Rules::NIL_REMOVES),
+            _ => false,
+        };
+        let (dst, parts): (Reg, Vec<(Part, Capture)>) = match &self.f.code[pc].op {
+            Op::New { dst, kind, items } if tables(*kind) => {
+                let parts = if matches!(*kind, abi::OBJECT | abi::MAP) {
+                    if items.len() % 2 != 0 { return None; }
+                    items.chunks(2).map(|kv| Some((name(self.constant(pc, kv[0])?)?, kv[1]))).collect::<Option<Vec<_>>>()?
+                } else {
+                    items.iter().enumerate().map(|(i, &r)| (Part::At(i), r)).collect()
+                };
+                if parts.iter().any(|&(_, r)| self.holes[r]) { return None; }
+                (*dst, parts.into_iter().map(|(p, r)| (p, Capture::Reg(r))).collect())
+            }
+            Op::NewSized { dst, kind: kind @ (abi::OBJECT | abi::MAP), .. } if tables(*kind) => (*dst, vec![]),
+            Op::Closure { dst, captures, .. } => {
+                if captures.iter().any(|c| matches!(c, Capture::Outer(i) if !self.values[*i])) { return None; }
+                (*dst, captures.iter().enumerate().map(|(i, &c)| (Part::Capture(i), c)).collect())
+            }
+            Op::NewCell { dst, src } => (*dst, vec![(Part::Content, Capture::Reg(*src))]),
+            _ => return None,
+        };
+        (parts.len() <= MOST_PARTS && !self.fixed.contains(&dst)).then_some((dst, parts))
+    }
+
+    /// The kind of table that `h` is for certain.
+    fn table(&self, h: &Held) -> Option<u32> {
+        if h.other { return None; }
+        let mut kinds = h.sites.iter().map(|&at| match self.f.code[at].op { Op::New { kind, .. } | Op::NewSized { kind, .. } => Some(kind), _ => None });
+        let first = kinds.next()??;
+        kinds.all(|k| k == Some(first)).then_some(first)
+    }
+
+    /// Whether `h` is a closure of `g`, when that is the same on every path.
+    fn closure_of(&self, h: &Held, g: FuncId) -> Option<bool> {
+        if h.other { return None; }
+        let mut each = h.sites.iter().map(|&at| matches!(self.f.code[at].op, Op::Closure { function, .. } if function == g));
+        let first = each.next()?;
+        each.all(|x| x == first).then_some(first)
+    }
+
+    fn cell(&self, h: &Held) -> bool { !h.other && h.sites.iter().all(|&at| matches!(self.f.code[at].op, Op::NewCell { .. })) }
+
+    /// The part of the table `h` that `key` means for the operation at `pc`, which looks up an index or a field.
+    /// Such an operation on an index can have a hook.
+    fn part(&self, pc: usize, h: &Held, key: &Const, hook: Option<Hook>) -> Option<Part> {
+        let (kind, rules) = (self.table(h)?, self.rules(pc));
+        if hook.is_some_and(|hook| (kind == abi::OBJECT || rules.has(Rules::PROTOTYPE_FIELD)) && self.named(hook)) { return None; }
+        match kind {
+            abi::OBJECT | abi::MAP => {
+                if !rules.has(Rules::FIELDS_ARE_KEYS) && hook.is_some() == (kind == abi::OBJECT) { return None; }
+                name(key)
+            }
+            _ => {
+                hook?;
+                let at = match *key {
+                    Const::Int(n) => n,
+                    Const::Int32(n) => i64::from(n),
+                    Const::Num(n) if rules.has(Rules::DOUBLE_NUMBERS) && n.fract() == 0.0 && (0.0..1e6).contains(&n) => n as i64,
+                    _ => return None,
+                };
+                usize::try_from(at.checked_sub(i64::from(rules.index() == ONE_BASED))?).ok().map(Part::At)
+            }
+        }
+    }
+
+    /// What an instruction does with something that is made here, the register it is in, and whether that need not
+    /// be there for it.
+    fn act(&self, st: &State, pc: usize) -> Option<(Act, Option<Reg>, bool)> {
+        let has = |h: &Held, part: Part| h.parts.contains(&part).then_some(part);
+        let read = |dst: Reg, on: Reg, key: &Const, hook: Option<Hook>| {
+            let h = st.get(&on)?;
+            Some((Act::Read { dst, on, part: has(h, self.part(pc, h, key, hook)?)? }, Some(on), true))
+        };
+        let write = |on: Reg, key: &Const, hook: Option<Hook>, src: Reg| {
+            let h = st.get(&on)?;
+            let part = self.part(pc, h, key, hook)?;
+            let kind = self.table(h)?;
+            // Something the table inherits from can take a store of a name it lacks.
+            let room = h.parts.contains(&part) || kind == abi::MAP && h.parts.len() < MOST_PARTS;
+            if h.torn || !room || kind == abi::TUPLE || self.holes[src] { return None; }
+            Some((Act::Write { on: sharing(st, on), part, src, shown: true }, Some(on), true))
+        };
+        let define = |on: Reg, key: &Const, src: Reg, shown: bool| {
+            let h = st.get(&on)?;
+            let part = name(key)?;
+            let room = h.parts.contains(&part) || h.parts.len() < MOST_PARTS;
+            if h.torn || !room || self.table(h)? != abi::OBJECT || self.holes[src] { return None; }
+            Some((Act::Write { on: sharing(st, on), part, src, shown }, Some(on), false))
+        };
+        let settled = |op: Op, on: Reg| Some((Act::Settled(op), Some(on), true));
+        match &self.f.code[pc].op {
+            Op::Copy { dst, src } if !self.fixed.contains(dst) => {
+                let h = st.get(src)?;
+                Some((Act::Copy { dst: *dst, src: *src, parts: h.parts.clone(), whole: h.other }, Some(*src), false))
+            }
+            Op::GetField { dst, on, name, .. } => read(*dst, *on, name, None),
+            Op::GetIndex { dst, on, key } if st.contains_key(on) => read(*dst, *on, self.constant(pc, *key)?, Some(Hook::GetIndex)),
+            Op::SetField { on, name, src } => write(*on, name, None, *src),
+            Op::SetIndex { on, key, src } if st.contains_key(on) => write(*on, self.constant(pc, *key)?, Some(Hook::SetIndex), *src),
+            Op::Define { on, key, src, enumerable } if st.contains_key(on) => define(*on, self.constant(pc, *key)?, *src, *enumerable),
+            Op::DefineField { on, name, src } => define(*on, name, *src, true),
+            Op::Unpack { first, count, src, how } => {
+                let (h, rules) = (st.get(src)?, self.rules(pc));
+                let fits = match how { Spread::Pad => true, Spread::Exact => h.parts.len() == *count, Spread::Rest(_) => false };
+                if !fits || !h.exact || !matches!(self.table(h)?, abi::LIST | abi::TUPLE) || rules.has(Rules::ITERATES_PAIRS)
+                    || rules.has(Rules::PROTOTYPE_FIELD) && self.named(Hook::Iterate) { return None; }
+                Some((Act::Take { first: *first, on: *src, count: *count, held: h.parts.len() }, Some(*src), true))
+            }
+            Op::Release { src } => {
+                let h = st.get(src)?;
+                if !h.exact || self.table(h).is_none() { return None; }
+                Some((Act::LetGo { on: *src, parts: h.parts.clone() }, Some(*src), false))
+            }
+            Op::BranchNil { test, when, to, .. } => {
+                if st.get(test)?.other { return None; }
+                settled(if *when { Op::Nop } else { Op::Jump { to: *to } }, *test)
+            }
+            Op::CheckSet { src, .. } => {
+                if st.get(src)?.other { return None; }
+                settled(Op::Nop, *src)
+            }
+            Op::Branch { test, when, to } => {
+                if self.table(st.get(test)?)? != abi::OBJECT || self.named(Hook::Truth) || self.named(Hook::Len) { return None; }
+                settled(if *when { Op::Jump { to: *to } } else { Op::Nop }, *test)
+            }
+            Op::IsKind { dst, src, kinds, negate } => {
+                let h = st.get(src)?;
+                let kind = match self.table(h) {
+                    Some(abi::OBJECT) => abi::ON_OBJECT,
+                    Some(abi::LIST) => abi::ON_LIST,
+                    Some(_) => return None,
+                    None if !h.other && h.sites.iter().all(|&at| matches!(self.f.code[at].op, Op::Closure { .. })) => abi::ON_FUNCTION,
+                    None => return None,
+                };
+                settled(Op::Const { dst: *dst, value: Const::Bool(kinds.has(kind) != *negate) }, *src)
+            }
+            Op::IsClosure { dst, src, function } => {
+                let is = self.closure_of(st.get(src)?, *function)?;
+                settled(Op::Const { dst: *dst, value: Const::Bool(is) }, *src)
+            }
+            Op::CaptureOf { dst, closure, function, index, .. } => {
+                let h = st.get(closure)?;
+                if self.closure_of(h, *function) != Some(true) { return None; }
+                Some((Act::Read { dst: *dst, on: *closure, part: has(h, Part::Capture(*index))? }, Some(*closure), true))
+            }
+            Op::GetCell { dst, cell, unset } => {
+                if !self.cell(st.get(cell)?) { return None; }
+                Some((Act::ReadCell { dst: *dst, on: *cell, checked: !*unset && self.unset }, Some(*cell), true))
+            }
+            Op::SetCell { cell, src } => {
+                let h = st.get(cell)?;
+                if h.torn || !self.cell(h) { return None; }
+                Some((Act::Write { on: sharing(st, *cell), part: Part::Content, src: *src, shown: true }, Some(*cell), true))
+            }
+            op if makes(op) => {
+                let (dst, parts) = self.made(pc)?;
+                Some((Act::Make { dst, parts }, None, false))
+            }
+            _ => None,
+        }
+    }
+
+    /// The table in `r`, when the instruction at `pc` is the last to use it, so that it can be made there: from
+    /// then on nobody can tell when it was.
+    fn last(&self, st: &State, pc: usize, r: Reg) -> Option<Build> {
+        let (h, op) = (&st[&r], &self.f.code[pc].op);
+        if h.torn || !h.exact || op.open().0 || self.rules(pc).has(Rules::NIL_REMOVES) || sharing(st, r).len() != 1 || !self.ends.ends(pc, r) { return None; }
+        Some(Build { reg: r, kind: self.table(h)?, parts: h.parts.clone() })
+    }
+
+    /// Run the instruction at `pc` on what registers hold before it.
+    fn step(&self, st: &mut State, pc: usize) -> Step {
+        let op = &self.f.code[pc].op;
+        let mut out = Step::default();
+        // The register of the exception is written where the handler starts.
+        if st.is_empty() && !makes(op) || matches!(op, Op::Enter { .. }) || matches!(op, Op::Copy { dst, src } if dst == src) { return out; }
+        let mut on = None;
+        if let Some((act, r, gains)) = self.act(st, pc) {
+            if let (Some(r), true) = (r, gains) { out.gains.extend(&st[&r].sites); }
+            (out.act, on) = (act, r);
+        }
+        let (mut uses, mut writes) = (vec![], vec![]);
+        op.visit(&mut |r, written| if written { writes.push(r) } else { uses.push(r) });
+        if let Some(at) = on.and_then(|on| uses.iter().position(|&r| r == on)) { uses.remove(at); }
+        uses.sort_unstable();
+        uses.dedup();
+        for r in uses {
+            let Some(h) = st.get(&r) else { continue };
+            match self.last(st, pc, r).filter(|_| on != Some(r)) {
+                Some(build) => out.build.push(build),
+                None => out.kept.extend(&h.sites),
+            }
+        }
+        let new = match &out.act {
+            Act::Copy { dst, src, .. } => Some((*dst, st[src].clone())),
+            Act::Make { dst, parts } => {
+                let mut names: Vec<Part> = vec![];
+                for (part, _) in parts { if !names.contains(part) { names.push(part.clone()); } }
+                Some((*dst, Held { sites: BTreeSet::from([pc]), other: false, torn: false, parts: names, exact: true, same: *dst }))
+            }
+            Act::Write { on, part, shown, .. } => {
+                for r in on {
+                    let Some(h) = st.get_mut(r) else { continue };
+                    h.exact &= *shown;
+                    if !h.parts.contains(part) { h.parts.push(part.clone()); }
+                }
+                None
+            }
+            _ => None,
+        };
+        for w in writes { forget(st, w); }
+        if let Some((dst, mut held)) = new {
+            // The first register of those that share it can have been `dst`.
+            if let Act::Copy { src, .. } = &out.act { held.same = st.get(src).map_or(dst, |h| h.same); }
+            st.insert(dst, held);
+            let same = st[&dst].same;
+            if same > dst { for h in st.values_mut() { if h.same == same { h.same = dst; } } }
+        }
+        out
+    }
+}
+
+/// A name that a table simply has. The runtime answers some that start in a special way itself, and numbers can
+/// stand for positions.
+fn name(key: &Const) -> Option<Part> {
+    let Const::Text(text) = key else { return None };
+    let special = text.starts_with(b"__") || text.first().is_none_or(|c| matches!(c, 0 | b'-' | b'0'..=b'9'));
+    (!special).then(|| Part::Name(text.clone()))
+}
+
+/// Code for an instruction, with its branches and where each goes in it.
+type Code = (Vec<Op>, Vec<(usize, usize)>);
+
+/// The code for the instructions that change, and how many registers the function has with it.
+fn write(f: &Function, steps: Vec<Step>) -> Option<(BTreeMap<usize, Code>, usize)> {
+    // Stands for the registers that only one instruction uses: for a hole, and for the names of a table that is made.
+    const SCRATCH: Reg = Reg::MAX;
+    let mut fields: BTreeMap<(Reg, Part), Reg> = BTreeMap::new();
+    let mut field = |r: Reg, part: Part| {
+        let next = f.regs + fields.len();
+        *fields.entry((r, part)).or_insert(next)
+    };
+    let (mut out, mut size) = (BTreeMap::new(), 0);
+    for (pc, step) in steps.into_iter().enumerate() {
+        if step.build.is_empty() && matches!(step.act, Act::Leave) { continue; }
+        let (mut ops, mut branches) = (vec![], vec![]);
+        for Build { reg, kind, parts } in step.build {
+            let mut items = vec![];
+            for (n, part) in parts.into_iter().enumerate() {
+                if let Part::Name(text) = &part {
+                    let key = field(SCRATCH, Part::At(n));
+                    ops.push(Op::Const { dst: key, value: Const::Text(text.clone()) });
+                    items.push(key);
+                }
+                items.push(field(reg, part));
+            }
+            ops.push(Op::New { dst: reg, kind, items });
+        }
+        match step.act {
+            Act::Leave => ops.push(f.code[pc].op.clone()),
+            Act::Make { dst, parts } => {
+                for (part, from) in parts {
+                    let to = field(dst, part);
+                    ops.push(match from { Capture::Reg(src) => Op::Copy { dst: to, src }, Capture::Outer(index) => Op::GetCapture { dst: to, index } });
+                }
+                // What it held goes, as before.
+                ops.push(Op::Const { dst, value: Const::Nil });
+            }
+            Act::Copy { dst, src, parts, whole } => {
+                if whole { ops.push(Op::Copy { dst, src }); }
+                for part in parts {
+                    let from = field(src, part.clone());
+                    ops.push(Op::Copy { dst: field(dst, part), src: from });
+                }
+            }
+            Act::Read { dst, on, part } => ops.push(Op::Copy { dst, src: field(on, part) }),
+            Act::ReadCell { dst, on, checked: false } => ops.push(Op::Copy { dst, src: field(on, Part::Content) }),
+            Act::ReadCell { dst, on, checked: true } => {
+                let (cell, hole) = (field(on, Part::Content), field(SCRATCH, Part::Content));
+                branches = read_cell(dst, cell, hole, &mut ops);
+            }
+            Act::Write { on, part, src, .. } => for r in on { ops.push(Op::Copy { dst: field(r, part.clone()), src }); },
+            Act::Take { first, on, count, held } => for i in 0..count {
+                ops.push(if i < held { Op::Copy { dst: first + i, src: field(on, Part::At(i)) } } else { Op::Const { dst: first + i, value: Const::Nil } });
+            },
+            Act::LetGo { on, parts } => for part in parts { ops.push(Op::Release { src: field(on, part) }); },
+            Act::Settled(op) => ops.push(op),
+        }
+        if ops.is_empty() { ops.push(Op::Nop); }
+        size += ops.len();
+        out.insert(pc, (ops, branches));
+    }
+    (fields.len() <= MOST_FIELDS && size <= 2 * f.code.len() + MOST_FIELDS).then(|| (out, f.regs + fields.len()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::inline::tests::{checked, looped_main, outcome};
+    use crate::ir::{Args, Arith, Builder, Compare};
+
+    /// The program after the pass, which has to do the same, and how much its first function still makes.
+    fn replaced(functions: Vec<Function>) -> (Module, usize) {
+        let mut m = checked(functions);
+        let before = outcome(&m);
+        module(&mut m);
+        super::super::verify::module(&m).unwrap();
+        assert_eq!(outcome(&m), before, "{m}");
+        let left = m.functions[0].code.iter().filter(|i| makes(&i.op)).count();
+        (m, left)
+    }
+
+    fn main(body: impl FnOnce(&mut Builder)) -> Function {
+        let mut b = Builder::new("main", 0);
+        body(&mut b);
+        b.finish().unwrap()
+    }
+
+    fn left(body: impl FnOnce(&mut Builder)) -> usize { replaced(vec![main(body)]).1 }
+
+    fn number(b: &mut Builder, n: f64) -> Reg {
+        let r = b.reg();
+        b.constant(r, Const::Num(n));
+        r
+    }
+
+    /// A table of these names and registers in `dst`.
+    fn table(b: &mut Builder, dst: Reg, fields: &[(&str, Reg)]) {
+        let items = fields.iter().flat_map(|&(name, value)| {
+            let key = b.reg();
+            b.constant(key, Const::text(name));
+            [key, value]
+        }).collect();
+        b.emit(Op::New { dst, kind: abi::OBJECT, items });
+    }
+
+    fn log(b: &mut Builder, on: Reg, name: &str) {
+        let out = b.reg();
+        b.get_field(out, on, name);
+        b.set_global("log", out);
+    }
+
+    /// Does `then` when the global counter is not zero, which it is before anything is logged.
+    fn sometimes(b: &mut Builder, taken: bool, then: impl FnOnce(&mut Builder), other: impl FnOnce(&mut Builder)) {
+        let (test, zero, no, end) = (b.reg(), b.reg(), b.label(), b.label());
+        b.get_global(test, "count");
+        b.constant(zero, Const::Num(if taken { 1000.0 } else { 0.0 }));
+        b.emit(Op::BranchCompare { op: Compare::Lt, lhs: test, rhs: zero, when: false, to: no });
+        then(b);
+        b.jump(end);
+        b.bind(no);
+        other(b);
+        b.bind(end);
+    }
+
+    #[test]
+    fn a_table_that_each_turn_makes_again_becomes_registers() {
+        let f = looped_main(|b| {
+            let (p, x, y) = (b.reg(), number(b, 0.0), number(b, 0.0));
+            table(b, p, &[("x", x), ("y", y)]);
+        }, |b, n| {
+            let (x, y, next) = (b.reg(), b.reg(), b.reg());
+            b.get_field(x, 0, "x");
+            b.binary(x, Arith::Add, x, Const::Num(1.0));
+            b.get_field(y, 0, "y");
+            b.binary(y, Arith::Sub, y, n);
+            table(b, next, &[("x", x), ("y", y)]);
+            b.copy(0, next);
+        }, |b| {
+            log(b, 0, "x");
+            log(b, 0, "y");
+            b.ret(Args::none());
+        });
+        assert_eq!(replaced(vec![f]).1, 0);
+    }
+
+    #[test]
+    fn two_that_meet_share_the_names_that_both_have() {
+        for taken in [false, true] {
+            for name in ["x", "z"] {
+                let stays = left(|b| {
+                    let (p, one, two, there) = (b.reg(), number(b, 1.0), number(b, 2.0), b.label());
+                    sometimes(b, taken, |b| table(b, p, &[("x", one), ("y", two)]), |b| table(b, p, &[("z", one), ("x", two)]));
+                    b.emit(Op::BranchNil { test: p, when: false, empty: true, to: there });
+                    b.fail(abi::TYPE);
+                    b.bind(there);
+                    log(b, p, name);
+                    b.ret(Args::none());
+                });
+                assert_eq!(stays == 0, name == "x");
+            }
+        }
+    }
+
+    #[test]
+    fn a_store_shows_in_every_register_with_the_same_table() {
+        let store = |torn: bool, taken: bool| left(|b| {
+            let (p, q, one, five) = (b.reg(), b.reg(), number(b, 1.0), number(b, 5.0));
+            table(b, p, &[("x", one)]);
+            if torn {
+                sometimes(b, taken, |b| b.copy(q, p), |b| table(b, q, &[("x", one)]));
+            } else {
+                b.copy(q, p);
+            }
+            b.set_field(q, "x", five);
+            log(b, p, "x");
+            log(b, q, "x");
+            b.ret(Args::none());
+        });
+        assert_eq!(store(false, true), 0);
+        // Whether they are the same one depends on the path.
+        for taken in [false, true] { assert_eq!(store(true, taken), 2); }
+    }
+
+    #[test]
+    fn a_register_can_be_nil_only_where_it_is_not_used() {
+        for taken in [false, true] {
+            let stays = left(|b| {
+                let (p, one, none) = (b.reg(), number(b, 1.0), b.label());
+                sometimes(b, taken, |b| table(b, p, &[("x", one)]), |b| b.constant(p, Const::Nil));
+                b.branch_nil(p, true, none);
+                log(b, p, "x");
+                b.bind(none);
+                b.ret(Args::none());
+            });
+            assert_eq!(stays, 1);
+        }
+    }
+
+    #[test]
+    fn a_handler_sees_the_stores_before_the_error() {
+        let stays = left(|b| {
+            let (p, one, two, error, handler) = (b.reg(), number(b, 1.0), number(b, 2.0), b.reg(), b.label());
+            table(b, p, &[("x", one)]);
+            b.enter(handler, error);
+            b.set_field(p, "x", two);
+            b.emit(Op::Throw { value: one, keeps_frames: false });
+            b.bind(handler);
+            log(b, p, "x");
+            b.set_global("log", error);
+            b.ret(Args::none());
+        });
+        assert_eq!(stays, 0);
+    }
+
+    #[test]
+    fn lists_are_read_at_fixed_places_and_unpacked() {
+        let list = |at: f64, tuple: bool| left(|b| {
+            let (l, one, two, key, out) = (b.reg(), number(b, 1.0), number(b, 2.0), b.reg(), b.reg());
+            b.emit(Op::New { dst: l, kind: if tuple { abi::TUPLE } else { abi::LIST }, items: vec![one, two] });
+            let first = b.regs(3);
+            b.emit(Op::Unpack { first, count: 3, src: l, how: Spread::Pad });
+            for r in first..first + 3 { b.set_global("log", r); }
+            b.constant(key, Const::Num(at));
+            b.emit(Op::GetIndex { dst: out, on: l, key });
+            b.set_global("log", out);
+            b.ret(Args::none());
+        });
+        assert_eq!([list(1.0, false), list(0.0, true), list(2.0, false), list(0.5, false), list(-1.0, false)], [0, 0, 1, 1, 1]);
+    }
+
+    #[test]
+    fn what_others_can_see_or_what_is_not_known_stays() {
+        let after = |use_it: &dyn Fn(&mut Builder, Reg, Reg)| left(|b| {
+            let (p, one) = (b.reg(), number(b, 1.0));
+            table(b, p, &[("x", one)]);
+            use_it(b, p, one);
+            log(b, p, "x");
+            b.ret(Args::none());
+        });
+        assert_eq!(after(&|_, _, _| {}), 0);
+        assert_eq!(after(&|b, p, _| b.set_global("log", p)), 1);
+        // It might inherit the name, or a setter of it.
+        assert_eq!(after(&|b, p, _| log(b, p, "toString")), 1);
+        assert_eq!(after(&|b, p, one| b.set_field(p, "y", one)), 1);
+        assert_eq!(after(&|b, p, one| {
+            b.set_field(p, "x", p);
+            b.set_field(p, "x", one);
+        }), 1);
+        // A name it gets for itself.
+        assert_eq!(after(&|b, p, one| {
+            let key = b.reg();
+            b.constant(key, Const::text("y"));
+            b.emit(Op::Define { on: p, key, src: one, enumerable: true });
+            log(b, p, "y");
+        }), 0);
+        // One that another table has goes with that table.
+        assert_eq!(after(&|b, p, _| {
+            let (outer, inner) = (b.reg(), b.reg());
+            table(b, outer, &[("p", p)]);
+            b.get_field(inner, outer, "p");
+            log(b, inner, "x");
+        }), 0);
+    }
+
+    #[test]
+    fn names_that_the_runtime_answers_are_not_parts() {
+        assert_eq!(name(&Const::text("x")), Some(Part::Name(b"x".to_vec())));
+        for key in ["", "0", "-1", "12", "__index", "\0init"] { assert_eq!(name(&Const::text(key)), None); }
+        assert_eq!(name(&Const::Num(1.0)), None);
+    }
+
+    #[test]
+    fn a_table_that_a_rare_path_hands_on_is_made_there() {
+        let handed = |taken: bool, again: bool, read: bool| replaced(vec![main(|b| {
+            let (p, one, two) = (b.reg(), number(b, 1.0), number(b, 2.0));
+            table(b, p, &[("x", one), ("a", two)]);
+            if read { log(b, p, "a"); }
+            sometimes(b, taken, |b| b.set_global("log", p), |_| {});
+            if again { log(b, p, "x"); }
+            b.ret(Args::none());
+        })]);
+        let place = |m: &Module| m.functions[0].code.iter().position(|i| matches!(i.op, Op::New { .. })).unwrap();
+        let test = |m: &Module| m.functions[0].code.iter().position(|i| matches!(i.op, Op::BranchCompare { .. })).unwrap();
+        for taken in [false, true] {
+            let (m, count) = handed(taken, false, true);
+            assert!(count == 1 && place(&m) > test(&m), "{m}");
+            // It is used after that, or nothing is won.
+            for (again, read) in [(true, true), (false, false)] {
+                let (m, count) = handed(taken, again, read);
+                assert!(count == 1 && place(&m) < test(&m), "{m}");
+            }
+        }
+    }
+
+    /// `g` reads the variable that it captures as a cell. The calls are in place already, behind tests.
+    fn closures(kept: bool) -> Vec<Function> {
+        let f = looped_main(|b| {
+            let (cell, f, n) = (b.reg(), b.reg(), number(b, 1.0));
+            b.emit(Op::NewCell { dst: cell, src: n });
+            b.emit(Op::Closure { dst: f, function: 1, captures: vec![Capture::Reg(cell)] });
+            if kept { b.set_global("log", f); }
+        }, |b, _| {
+            let (test, held, out, other, end) = (b.reg(), b.reg(), b.reg(), b.label(), b.label());
+            b.emit(Op::IsClosure { dst: test, src: 1, function: 1 });
+            b.branch(test, false, other);
+            b.emit(Op::CaptureOf { dst: held, closure: 1, function: 1, index: 0, cell: true });
+            b.emit(Op::GetCell { dst: out, cell: held, unset: false });
+            b.binary(out, Arith::Add, out, Const::Num(1.0));
+            b.emit(Op::SetCell { cell: held, src: out });
+            b.jump(end);
+            b.bind(other);
+            b.call(out, 1, []);
+            b.bind(end);
+            b.set_global("log", out);
+        }, |b| {
+            let out = b.reg();
+            b.emit(Op::GetCell { dst: out, cell: 0, unset: false });
+            b.ret([out]);
+        });
+        let mut g = Builder::new("g", 0);
+        g.function().captures = 1;
+        let t = g.reg();
+        g.emit(Op::GetCapturedCell { dst: t, index: 0 });
+        g.binary(t, Arith::Add, t, Const::Num(1.0));
+        g.emit(Op::SetCapturedCell { index: 0, src: t });
+        g.ret([t]);
+        vec![f, g.finish().unwrap()]
+    }
+
+    #[test]
+    fn a_closure_that_is_only_called_goes_with_its_variables() {
+        assert_eq!(replaced(closures(false)).1, 0);
+        let (m, count) = replaced(closures(true));
+        assert_eq!(count, 2);
+        // What it is stays known.
+        assert!(!m.functions[0].code.iter().any(|i| matches!(i.op, Op::IsClosure { .. } | Op::Call { .. })), "{m}");
+    }
+
+    #[test]
+    fn a_variable_that_is_not_set_yet_fails_as_before() {
+        for set in [false, true] {
+            let stays = left(|b| {
+                let (hole, cell, alias, out) = (b.reg(), b.reg(), b.reg(), b.reg());
+                b.constant(hole, Const::Hole);
+                b.emit(Op::NewCell { dst: cell, src: hole });
+                b.copy(alias, cell);
+                let one = number(b, 1.0);
+                if set { b.emit(Op::SetCell { cell: alias, src: one }); }
+                b.emit(Op::GetCell { dst: out, cell, unset: false });
+                b.ret([out]);
+            });
+            assert_eq!(stays, 0);
+        }
+    }
+
+    #[test]
+    fn rules_that_give_tables_more_to_do_keep_them() {
+        let with = |rules: Rules, kind: u32| {
+            let mut m = checked(vec![main(|b| {
+                let (p, key, one, out) = (b.reg(), b.reg(), number(b, 1.0), b.reg());
+                b.constant(key, Const::text("x"));
+                b.emit(Op::New { dst: p, kind, items: vec![key, one] });
+                b.get_field(out, p, "x");
+                b.ret([out]);
+            })]);
+            m.rules = Rules::DOUBLE_NUMBERS.with(rules);
+            module(&mut m);
+            m.functions[0].code.iter().filter(|i| makes(&i.op)).count()
+        };
+        assert_eq!(with(Rules::FIELDS_ARE_KEYS, abi::OBJECT), 0);
+        assert_eq!(with(Rules::FIELDS_ARE_KEYS, abi::MAP), 0);
+        assert_eq!(with(Rules::FIELD_ROLES, abi::OBJECT), 1);
+        // A field of a map is not its key, and a map may inherit.
+        assert_eq!(with(Rules::DOUBLE_NUMBERS, abi::MAP), 1);
+        assert_eq!(with(Rules::FIELDS_ARE_KEYS.with(Rules::PROTOTYPE_FIELD), abi::MAP), 1);
+    }
+
+    #[test]
+    fn a_function_gets_no_registers_that_nothing_uses() {
+        let mut m = checked(vec![main(|b| {
+            let (p, one) = (b.reg(), number(b, 1.0));
+            table(b, p, &[("x", one), ("y", one), ("z", one)]);
+            log(b, p, "x");
+            b.ret(Args::none());
+        })]);
+        let before = m.functions[0].regs;
+        module(&mut m);
+        assert!(m.functions[0].regs <= before + 1, "{m}");
+    }
+}
