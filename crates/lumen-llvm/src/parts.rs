@@ -343,6 +343,7 @@ impl Module {
                 v = (api.LLVMGetNextGlobal)(v);
             }
             let divisible = |&v: &Val| matches!((api.LLVMGetLinkage)(v), EXTERNAL | INTERNAL | PRIVATE);
+            if std::env::var_os("LUMEN_OPT_STATS").is_some() { eprintln!("[native] {} instructions, largest {:?}, linkages {:?}", weights.iter().sum::<usize>(), { let mut w = weights.clone(); w.sort_unstable_by(|a, b| b.cmp(a)); w.truncate(8); w }, functions.iter().chain(&variables).filter(|v| !divisible(v)).map(|&v| (api.LLVMGetLinkage)(v)).collect::<std::collections::BTreeSet<_>>()); }
             if weights.iter().sum::<usize>() <= part || !functions.iter().chain(&variables).all(divisible) { return Ok(None); }
 
             let index: HashMap<*mut c_void, usize> = functions.iter().enumerate().map(|(n, f)| (f.0, n)).collect();

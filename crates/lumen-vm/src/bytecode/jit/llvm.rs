@@ -127,7 +127,10 @@ impl Compiler {
     /// One relocatable object with the whole program.
     pub fn finish_object(self) -> Result<Vec<u8>, String> {
         let (opt, threads) = (self.opt, self.threads);
-        self.lowered()?.compile(opt, threads)
+        let mut module = self.lowered()?;
+        // An object that is done shares its state with no other one, so it can be divided.
+        module.seal_state();
+        module.compile(opt, threads)
     }
 
     fn lowered(self) -> Result<Module, String> {
