@@ -539,6 +539,7 @@ pub(crate) fn jit_words(insn: &lumen_vm::bytecode::Insn) -> Option<lumen_vm::byt
         writes: &[],
         caches: KEY_MEMO,
         releases: false,
+        spares_numbers: false,
         makes: None,
         wide: None, many: None, counts: None,
     };

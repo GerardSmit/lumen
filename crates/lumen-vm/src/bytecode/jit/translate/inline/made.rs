@@ -1251,6 +1251,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         &mut self, body: &Body<'_, L>, s: &mut State, (at, next, dst): (usize, usize, Option<usize>), f: WordFn, recv: Option<Iv>, args: &[Iv],
         listed: bool,
     ) -> Option<Iv> {
+        let number = args.first().is_some_and(|&v| matches!(s.now(v), Some(Iv::Num(_))));
+        let f = WordFn { releases: f.releases && !(f.spares_numbers && number && !listed), ..f };
         let (changes, own) = (!f.writes.is_empty(), f.gives == WordGives::Own);
         let many = f.many.filter(|_| (listed || args.len() > f.args as usize) && !f.releases && f.makes.is_none() && !self.aot);
         let fits = many.is_some() || (f.least as usize..=f.args as usize).contains(&args.len());

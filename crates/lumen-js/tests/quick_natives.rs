@@ -259,6 +259,21 @@ fn objects_are_found_in_lists() {
     );
 }
 
+/// What a loop has of a Set stays good when the loop deletes from it, whatever the keys are.
+#[test]
+fn keys_deleted_in_a_loop() {
+    check(
+        "const out = [];
+         (function () { let r; for (let i = 0; i < 1500; i++) { const s = new Set(); for (let k = 0; k < 40; k++) s.add(k % 13); let n = 0; for (const v of s) { if (v % 3 === 0) n += s.delete(v + 1) ? 1 : 0; n += v; } r = [n, s.size, s.delete(1), s.delete(1), s.delete(99)].join(); } out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) { const s = new Set([-0, NaN, 1.5]); r = [s.delete(0), s.delete(NaN), s.delete(1.5), s.delete(1.5), s.size].join(); } out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) { const s = new Set(); for (let k = 0; k < 12; k++) s.add({ k }); r = 0; for (const o of s) { s.delete(o); r += o.k; } r += ',' + s.size; } out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) { const m = new Map(); for (let k = 0; k < 12; k++) m.set(k, { k }); r = 0; for (const [k, o] of m) { m.delete(k); r += o.k; } r += ',' + m.size; } out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) { const s = new Set(); for (let k = 0; k < 12; k++) s.add('t' + k); r = ''; for (const t of s) { s.delete(t); r += t.length; } r += ',' + s.size; } out.push(r); })();
+         out.join('  ')",
+        "60,9,false,false,false  true,true,true,false,0  66,0  66,0  222222222233,0",
+    );
+}
+
 /// Lists put together from any number of lists and other values, and what is no usual list among them.
 #[test]
 fn lists_joined_with_values() {

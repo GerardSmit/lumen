@@ -68,6 +68,7 @@ struct Quick {
     gives: WordGives,
     writes: &'static [AliasClass],
     releases: bool,
+    spares_numbers: bool,
     makes: Option<WordMakes>,
     inline: Option<WordInlineFn>,
     counts: Option<Own>,
@@ -75,6 +76,11 @@ struct Quick {
 
 const fn releasing(q: Quick) -> Quick {
     Quick { releases: true, ..q }
+}
+
+/// `q`, which releases nothing where it is called with a number.
+const fn sparing(q: Quick) -> Quick {
+    Quick { spares_numbers: true, ..q }
 }
 
 /// `q`, which does what `counts` does but for the result, of which that gives only what it counts as in a condition.
@@ -87,13 +93,13 @@ const fn in_place(q: Quick, inline: WordInlineFn) -> Quick {
 }
 
 const fn quick(native: NativeFn, run: Own, least: u8, args: u8, gives: WordGives, writes: &'static [AliasClass]) -> Quick {
-    Quick { native, run: Run::Own(run), least, args, gives, writes, releases: false, makes: None, inline: None, counts: None }
+    Quick { native, run: Run::Own(run), least, args, gives, writes, releases: false, spares_numbers: false, makes: None, inline: None, counts: None }
 }
 
 /// A native that runs as `run` says and changes nothing.
 const fn pure(native: NativeFn, run: Run, least: u8, args: u8, gives: WordGives) -> Quick {
     let writes: &[AliasClass] = if matches!(gives, WordGives::Own) { LIST_WRITES } else { &[] };
-    Quick { native, run, least, args, gives, writes, releases: false, makes: None, inline: None, counts: None }
+    Quick { native, run, least, args, gives, writes, releases: false, spares_numbers: false, makes: None, inline: None, counts: None }
 }
 
 const fn method(native: NativeFn, least: u8, args: u8, gives: WordGives) -> Quick {
@@ -139,7 +145,7 @@ static QUICK: [Quick; COUNT] = {
         iterates::<LIST, 2>(array_iterates::<2>),
         quick(nf_number, number, 1, 1, Number, &[]),
         releasing(quick(map_delete, delete::<false>, 1, 1, Truth, ENTRY_WRITES)),
-        releasing(quick(set_delete, delete::<true>, 1, 1, Truth, ENTRY_WRITES)),
+        sparing(releasing(quick(set_delete, delete::<true>, 1, 1, Truth, ENTRY_WRITES))),
         counting(releasing(quick(array_splice, splice, 1, 3, Own, ELEMENT_WRITES)), |i, this, a| removed(i, this, a).map(|_| Value::Bool(true))),
         quick(array_at, at, 1, 1, Kept, &[]),
         quick(ta_buffer_get, view_buffer, 0, 0, Kept, &[]),
@@ -279,6 +285,7 @@ pub(crate) fn make_fn(f: NativeFn) -> Option<WordFn> {
         writes: RECORD_WRITES,
         caches: &[],
         releases: false,
+        spares_numbers: false,
         makes: None,
         wide: Some(made_wide),
         many: None,
@@ -336,7 +343,7 @@ pub(crate) fn word_fn(f: NativeFn) -> Option<WordFn> {
     // One that runs as the native itself takes any number, too.
     let many = (!matches!(q.run, Run::Own(_))).then_some(WordMany { call: entry.many, adds: None });
     let wide = (args > 2).then_some(entry.wide);
-    Some(WordFn { call: entry.call, inline, args, least, gives, writes, caches: &[], releases, makes, wide, many, counts: q.counts.map(|_| entry.counts) })
+    Some(WordFn { call: entry.call, inline, args, least, gives, writes, caches: &[], releases, spares_numbers: q.spares_numbers, makes, wide, many, counts: q.counts.map(|_| entry.counts) })
 }
 
 // Which native it is is known here, so that it runs as a part of these where it is small.
