@@ -387,6 +387,54 @@ impl Lower<'_, '_, '_> {
         Ok(address)
     }
 
+    /// The element at `index` of the container in `on`, as [`Self::present_word`] gives it. Containers that keep
+    /// numbers without a tag have them read, too.
+    pub(super) fn element_word(&mut self, on: u32, index: Value, number: bool, bail: Block) -> Result<(Value, Value), String> {
+        if !self.rules.has(Rules::DOUBLE_NUMBERS) || self.rules.has(Rules::FIELD_ROLES) {
+            let at = self.element_address(on, index, bail)?;
+            return Ok(self.present_word(at, number, bail));
+        }
+        let done = self.b.create_block();
+        let ty = if number { Type::F64 } else { Type::I64 };
+        let (first, second) = (self.b.append_block_param(done, ty), self.b.append_block_param(done, ty));
+        let give = |l: &mut Self, v: Value| {
+            if number { return l.b.jump(done, &[v, v]); }
+            let (head, bits) = (l.b.iconst(Type::I64, i64::from(abi::NUM)), l.b.convert(ConvOp::Bitcast, Type::I64, v));
+            l.b.jump(done, &[head, bits]);
+        };
+        if let Some(n) = self.overlay()?.span {
+            let [words, others, slow] = std::array::from_fn(|_| self.b.create_block());
+            let (count, kind, data) = (self.span(n, COUNT)?, self.span(n, KIND)?, self.span(n, DATA)?);
+            self.b.guard_in_bounds(index, count, slow);
+            let tagged = self.int(WORDS);
+            let is_word = self.b.icmp(IntCC::Eq, kind, tagged);
+            self.b.brif(is_word, words, &[], others, &[]);
+            self.b.switch_to_block(words);
+            let at = self.b.scaled_addr(data, index, i64::from(abi::WORD_BYTES));
+            let (head, bits) = self.present_word(at, number, bail);
+            self.b.jump(done, &[head, bits]);
+            self.b.switch_to_block(others);
+            let v = read_element(&mut self.b, data, kind, index, slow);
+            give(self, v);
+            self.b.switch_to_block(slow);
+            self.b.mark_cold();
+        }
+        let packed = self.b.create_block();
+        let view = self.view(on, bail);
+        self.even(view, true, bail);
+        let at = self.word_element(view, index, false, packed);
+        let (head, bits) = self.present_word(at, number, bail);
+        self.b.jump(done, &[head, bits]);
+        self.b.switch_to_block(packed);
+        self.check_packed(view, bail);
+        let (start, count, kind) = self.scan_span(view, bail);
+        self.b.guard_in_bounds(index, count, bail);
+        let v = self.scan_number(start, kind, index, bail);
+        give(self, v);
+        self.b.switch_to_block(done);
+        Ok((first, second))
+    }
+
     /// The address of a word in the span `n`, or `slow` when it has none at `index`.
     fn span_word(&mut self, n: usize, index: Value, limit: usize, slow: Block) -> Result<Value, String> {
         let count = self.span(n, limit)?;

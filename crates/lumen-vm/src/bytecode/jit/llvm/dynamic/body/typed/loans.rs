@@ -223,31 +223,19 @@ impl Lower<'_, '_, '_> {
             return self.branch(v, *when, *to);
         }
         let dst = uses(act, before, false).and_then(|u| u.writes.first().copied()).ok_or("a read without a result")?;
-        let at = if let Some(&(on, key)) = t.elements.get(&self.pc) {
+        let number = t.expected.contains(&self.pc);
+        let word = if let Some(&(on, key)) = t.elements.get(&self.pc) {
             let kind = if self.overlay()?.whole.contains(&key) { Kind::Int } else { before[&key] };
             let key = self.numbers(bail)?.get(key, kind.ty().ok_or("an index without a type")?);
             let index = index_word(&mut self.b, (key, kind), bail);
             let index = self.element_position(index, self.rules.index(), bail);
-            self.element_address(on, index, bail)?
+            self.element_word(on, index, number, bail)?
         } else {
             let &(on, _) = t.fields.get(&self.pc).ok_or("no field read")?;
-            self.straight_slot(on, had, false, bail)?
+            let at = self.straight_slot(on, had, false, bail)?;
+            self.present_word(at, number, bail)
         };
         self.overlay()?.whole.remove(&dst);
-        let number = t.expected.contains(&self.pc);
-        let word = if number {
-            let (tag, expected) = (self.b.load(MemKind::I32, at, abi::TAG_OFFSET as i32), self.int(abi::NUM));
-            let fits = self.b.icmp(IntCC::Eq, tag, expected);
-            self.b.guard(fits, bail);
-            let v = self.b.load(MemKind::F64, at, abi::BITS_OFFSET as i32);
-            (v, v)
-        } else {
-            let head = self.b.load(MemKind::I64, at, abi::TAG_OFFSET as i32);
-            let (tag, hole) = (self.b.convert(ConvOp::Wrap, Type::I32, head), self.int(abi::HOLE));
-            let present = self.b.icmp(IntCC::Ne, tag, hole);
-            self.b.guard(present, bail);
-            (head, self.b.load(MemKind::I64, at, abi::BITS_OFFSET as i32))
-        };
         if self.overlay()?.late { let live = &t.live[&self.pc]; self.give_owners(|r| live.contains(&r))?; }
         if t.vacant((self.state, self.pc), dst) {
             skipped.insert(dst);
@@ -257,6 +245,23 @@ impl Lower<'_, '_, '_> {
         }
         if number { self.numbers(bail)?.set(dst, word.0, Type::F64); return Ok(()); }
         self.lend(dst, word)
+    }
+
+    /// The two halves of the word at an address, or the number in it twice. Control goes to `bail` for a hole, and for
+    /// anything else than the number.
+    pub(super) fn present_word(&mut self, at: Value, number: bool, bail: Block) -> (Value, Value) {
+        if number {
+            let (tag, expected) = (self.b.load(MemKind::I32, at, abi::TAG_OFFSET as i32), self.int(abi::NUM));
+            let fits = self.b.icmp(IntCC::Eq, tag, expected);
+            self.b.guard(fits, bail);
+            let v = self.b.load(MemKind::F64, at, abi::BITS_OFFSET as i32);
+            return (v, v);
+        }
+        let head = self.b.load(MemKind::I64, at, abi::TAG_OFFSET as i32);
+        let (tag, hole) = (self.b.convert(ConvOp::Wrap, Type::I32, head), self.int(abi::HOLE));
+        let present = self.b.icmp(IntCC::Ne, tag, hole);
+        self.b.guard(present, bail);
+        (head, self.b.load(MemKind::I64, at, abi::BITS_OFFSET as i32))
     }
 
     /// The word of a loan, when the register is one here.
