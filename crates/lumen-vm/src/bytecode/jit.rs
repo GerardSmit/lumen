@@ -2899,6 +2899,11 @@ struct Outdated(Arc<Underway>);
 impl Drop for Outdated {
     fn drop(&mut self) {
         while !self.0.built.is_done() {
+            if lumen_os::thread::is_last_of_process() {
+                // Nobody builds it any more. What it refers to goes with the process.
+                std::mem::forget(self.0.clone());
+                return;
+            }
             std::thread::yield_now();
         }
         drop(self.0.built.take());

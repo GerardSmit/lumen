@@ -108,6 +108,23 @@ where
     worker.join()
 }
 
+/// Whether the process is ending and this is its last thread. Windows stops the others wherever they are before it
+/// destroys what is local to the last one, so that waiting there for something of another thread never ends.
+/// Elsewhere the others go on until the end.
+pub fn is_last_of_process() -> bool {
+    #[cfg(windows)]
+    {
+        #[link(name = "ntdll")]
+        extern "system" {
+            fn RtlDllShutdownInProgress() -> u8;
+        }
+        // SAFETY: it takes nothing and reads one flag of the process.
+        unsafe { RtlDllShutdownInProgress() != 0 }
+    }
+    #[cfg(not(windows))]
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
