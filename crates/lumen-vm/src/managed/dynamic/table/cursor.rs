@@ -1050,6 +1050,31 @@ impl Context {
         }
     }
 
+    /// The next entry for the cursor in `it` with the scratch words `at`: the first two of these after the step, and
+    /// what it gives, a pair in two halves. None, with nothing changed, at the end and when the general step has to
+    /// tell, as for a pair where one value is wanted.
+    pub(in crate::managed::dynamic) fn entry_step(&self, it: &Value, at: [u64; 3], pair: bool) -> Option<([i64; 2], Value, Option<Value>)> {
+        let Some(Held::Entries(mode)) = Held::of(it.word()) else { return None };
+        if at[2] as i64 != -1 || pair != (mode == Mode::Pairs) { return None; }
+        let base = i64::from(self.rules().index() == ONE_BASED);
+        let mut cursor = at[1];
+        let (set, next, key, prop) = it.read_table(|t| {
+            entry_from(t, at[0] as usize, &mut cursor, base).map(|(next, key, prop)| (t.kind == abi::SET, next, key, prop))
+        })??;
+        let Prop::Plain(value) = prop else { return None };
+        let key = if set || mode != Mode::Values { self.collection_key(key) } else { key };
+        let (one, two) = match mode {
+            Mode::Pairs => {
+                let value = if set { key.clone() } else { value };
+                (key, Some(value))
+            }
+            Mode::Values if !set => (value, None),
+            _ => (key, None),
+        };
+        if one.tag() == abi::HOLE || two.as_ref().is_some_and(|v| v.tag() == abi::HOLE) { return None; }
+        Some(([next as i64, cursor as i64], one, two))
+    }
+
     fn t_step_reg(&self, r: &Regs, b: u32, scratch: u32) -> Res<Option<Yield>> {
         if let (Some(at), Some(held)) = (scratch.checked_sub(1), Held::of(r.word(b))) {
             return self.t_step_held(r, b, at, held);
@@ -1264,6 +1289,50 @@ mod tests {
                 assert_eq!(map.payload().unwrap().strong(), owners);
                 ctx.raw_set(&map, Value::int(9001), Value::int(1)).unwrap();
                 assert!(ctx.t_next_reg(r, 0, 3).unwrap().is_none());
+            }));
+        }
+    }
+
+    #[test]
+    fn a_step_over_entries_gives_what_the_service_does_and_leaves_the_end_to_it() {
+        for (kind, mode) in [(abi::MAP, 0), (abi::MAP, 1), (abi::MAP, 2), (abi::SET, 0), (abi::SET, 2)] {
+            with_names(Rules::ITERATOR_RECORDS, &[], |ctx| frame(|r| {
+                let (map, twin) = (map_of(ctx, kind, 0..4), map_of(ctx, kind, 0..4));
+                let boxed = ctx.iterate(&twin, mode).unwrap();
+                r.set(0, map.clone());
+                request_entries(r);
+                ctx.t_iterate_reg(r, 0, 0, 3, mode).unwrap();
+                let places = || [2, 3, 4].map(|i| r.word(i).bits);
+                assert!(ctx.entry_step(&r.get(0), places(), mode != 2).is_none());
+                let mut steps = 0;
+                loop {
+                    for m in [&map, &twin] {
+                        if steps == 1 { ctx.remove(m, &Value::int(1007)).unwrap(); }
+                        if steps == 2 { ctx.raw_set(m, Value::int(9000), Value::int(9)).unwrap(); }
+                    }
+                    let found = ctx.entry_step(&r.get(0), places(), mode == 2);
+                    match (found, ctx.t_step_any(&boxed).unwrap()) {
+                        (None, None) => break,
+                        (Some((next, a, None)), Some(Yield::One(b))) => {
+                            assert_eq!(a.as_index(), b.as_index());
+                            for (i, n) in next.into_iter().enumerate() { r.set(2 + i as u32, Value::int(n)); }
+                        }
+                        (Some((next, a, Some(c))), Some(Yield::Pair(b, d))) => {
+                            assert_eq!((a.as_index(), c.as_index()), (b.as_index(), d.as_index()));
+                            for (i, n) in next.into_iter().enumerate() { r.set(2 + i as u32, Value::int(n)); }
+                        }
+                        _ => panic!("another kind of step"),
+                    }
+                    steps += 1;
+                }
+                assert_eq!(steps, 4);
+                assert!(ctx.t_step_reg(r, 0, 3).unwrap().is_none());
+                // An ended cursor, one that watches the size, and what is no cursor.
+                assert!(ctx.entry_step(&r.get(0), places(), mode == 2).is_none());
+                let held = Held::Entries(Mode::Keys).owner(&map);
+                assert!(ctx.entry_step(&held, [0, 0, u64::MAX], false).is_some());
+                assert!(ctx.entry_step(&held, [0, 0, 3], false).is_none());
+                assert!(ctx.entry_step(&map, [0, 0, u64::MAX], false).is_none());
             }));
         }
     }

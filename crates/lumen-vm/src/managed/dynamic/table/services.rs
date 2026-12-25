@@ -194,7 +194,7 @@ impl Context {
 
 service! {
     fn lumen_d1_get_index(ctx, r, a, b, c, imm) {
-        if let Some(v) = r.peek(b, |on| r.peek(c, |key| ctx.t_item(on, key).or_else(|| ctx.t_entry(on, key)).or_else(|| ctx.t_named_entry(on, key, imm)).or_else(|| ctx.t_text_field(on, key)))) {
+        if let Some(v) = r.peek(b, |on| r.peek(c, |key| ctx.t_item(on, key).or_else(|| ctx.t_entry(on, key)).or_else(|| ctx.t_named_entry(on, key, imm)).or_else(|| ctx.t_text_field(on, key)).or_else(|| ctx.t_index_field(on, key)))) {
             r.set(a, v);
             return Ok(());
         }

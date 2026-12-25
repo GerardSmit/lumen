@@ -66,7 +66,8 @@ impl Lower<'_, '_, '_> {
                 }
                 _ => {
                     self.record_rules()?;
-                    let (on, key) = (self.word_of(a.on), self.word_of(arg(0)));
+                    let on = self.word_of(a.on);
+                    let key = if a.args.is_empty() { on } else { self.word_of(arg(0)) };
                     let value = if a.args.len() > 1 { self.word_of(arg(1)) } else { key };
                     let (id, kinds) = (self.int(a.id as u32), self.int(a.kinds.0));
                     let f = self.build.host(&mut self.b, &mut self.refs, Host::EntryEdit)?;
@@ -78,7 +79,11 @@ impl Lower<'_, '_, '_> {
                         let two = self.int(2);
                         let found = self.b.icmp(IntCC::Eq, done, two);
                         self.store_flag(a.dst, found)?;
-                    } else if !self.ends.ends(self.pc, a.dst as usize) {
+                    } else if self.ends.ends(self.pc, a.dst as usize) {
+                    } else if a.id == I::MapClear {
+                        let zero = self.b.iconst(Type::I64, 0);
+                        self.store(a.dst, abi::NIL, MemKind::I64, zero)?;
+                    } else {
                         // The map or set itself.
                         self.copy(a.dst, a.on)?;
                     }

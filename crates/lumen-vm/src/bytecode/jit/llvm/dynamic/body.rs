@@ -1553,7 +1553,10 @@ impl Lower<'_, '_, '_> {
             None => (y, op as u32),
         };
         let imm = if in_place { imm | abi::IN_PLACE } else { imm };
-        let slow = move |l: &mut Self| l.call(Service::Arith, a, x, c, imm);
+        let ask = move |l: &mut Self| l.call(Service::Arith, a, x, c, imm);
+        let joins = op == Arith::Add && k.is_none() && self.rules.has(Rules::ADD_TEXT) && !self.cold()
+            && (self.proven(x) == ir::Type::Text || self.proven(y) == ir::Type::Text);
+        let slow = move |l: &mut Self| if joins { l.join_short(a, x, y, ask) } else { ask(l) };
         if self.arith_known(op, a, x, rhs, slow)? { return Ok(()); }
         if self.cold() { return slow(self); }
         let Some(number) = op.number() else { return self.bitwise(op, a, x, rhs, slow) };
