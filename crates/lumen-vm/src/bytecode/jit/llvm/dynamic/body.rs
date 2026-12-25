@@ -1102,13 +1102,38 @@ impl Lower<'_, '_, '_> {
     }
 
     /// [`Op::Instance`].
-    fn instance(&mut self, dst: u32, init: u32, class: u32) -> Result<(), String> {
+    fn instance(&mut self, dst: u32, init: u32, class: u32, asks: bool) -> Result<(), String> {
         if self.cold() { return self.give(dst, init, None); }
-        let f = super::births::instance(self.build, &mut self.b, &mut self.refs)?;
+        let f = super::births::instance(self.build, &mut self.b, &mut self.refs, asks)?;
         let args = [self.ctx, self.base, self.int(self.scratch), self.int(class)];
         let made = self.b.call_fn(f, &args)[0];
         for r in [self.scratch, self.scratch + 1] { self.known.remove(&r); }
         self.give(dst, init, Some(made))
+    }
+
+    /// [`Op::FindInitializer`].
+    fn find_initializer(&mut self, dst: u32, class: u32, member: &Const) -> Result<(), String> {
+        let nil = self.b.iconst(Type::I64, 0);
+        if self.cold() { return self.store(dst, abi::NIL, MemKind::I64, nil); }
+        self.record_rules()?;
+        let name = self.build.pool.add(member);
+        let f = super::births::initializer(self.build, &mut self.b, &mut self.refs)?;
+        let args = [self.ctx, self.base, self.int(self.scratch), self.int(class), self.int(name)];
+        let found = self.b.call_fn(f, &args)[0];
+        self.take_found(dst, found)
+    }
+
+    /// Move the function that a helper left in the scratch word to `dst` where `found` holds, and make that NIL otherwise.
+    fn take_found(&mut self, dst: u32, found: Value) -> Result<(), String> {
+        let scratch = self.scratch;
+        self.known.remove(&scratch);
+        let other = self.b.create_block();
+        self.check(found, other);
+        self.hand(dst, scratch)?;
+        self.or(other, |l| {
+            let nil = l.b.iconst(Type::I64, 0);
+            l.store(dst, abi::NIL, MemKind::I64, nil)
+        })
     }
 
     /// Move the first two scratch words to `dst` and `init` where `found` holds, and make those NIL otherwise.
@@ -3640,7 +3665,8 @@ impl Lower<'_, '_, '_> {
             }
             Op::CallList { dst, callee, list, names } => self.call(Service::CallList, r(dst), r(callee), r(list), names.map_or(0, |r| r as u32 + 1))?,
             Op::Construct { dst, args, .. } => self.construct(r(dst), args.len() as u32 + 1)?,
-            Op::Instance { dst, init, class } => self.instance(r(dst), r(init), r(class))?,
+            Op::Instance { dst, init, class, asks } => self.instance(r(dst), r(init), r(class), *asks)?,
+            Op::FindInitializer { dst, class, member } => self.find_initializer(r(dst), r(class), member)?,
             Op::FindAccessor { dst, on, name, setter } => self.find_accessor(r(dst), r(on), name, *setter)?,
             Op::Initialize { ran, class, member, object, target, args } =>
                 self.initialize(r(ran), (r(class), r(target)), member, r(object), args.len() as u32)?,

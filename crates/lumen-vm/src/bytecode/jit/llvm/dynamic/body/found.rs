@@ -159,14 +159,7 @@ impl Lower<'_, '_, '_> {
         let scratch = self.scratch;
         let args = [self.ctx, self.base, self.int(scratch), self.int(on), self.int(name)];
         let found = self.b.call_fn(helper, &args)[0];
-        self.known.remove(&scratch);
-        let other = self.b.create_block();
-        self.check(found, other);
-        self.hand(dst, scratch)?;
-        self.or(other, |l| {
-            let zero = l.b.iconst(Type::I64, 0);
-            l.store(dst, abi::NIL, MemKind::I64, zero)
-        })
+        self.take_found(dst, found)
     }
 
     fn known_field(

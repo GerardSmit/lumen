@@ -95,7 +95,7 @@ Branch targets are positions in `code`. While a function is written, they are la
 | Arithmetic | `Binary` `Negate` `Invert` `Truth` `Compare` `IsKind` `RunsNative` `Convert` `Increment` `Length` `Concat` `Format` |
 | Access | `GetIndex` `SetIndex` `GetField` `SetField` `GetPath` `GetHostField` `GetPrivate` `SetPrivate` `Method` `Delete` `Contains` `GetSlice` `SetSlice` `GetParent` `Define` `Accessor` |
 | Containers and objects | `New` `NewObject` `NewClass` `NewSized` `NewFilled` `NewRepeated` `UseLayout` `Append` `Extend` `SetRun` `CopyValue` `GetPrototype` `SetPrototype` `InstanceOf` |
-| Calls | `Call` `Attempt` `TailCall` `CallList` `Construct` `Initialize` `Instance` `FindAccessor` `Return` `Varargs` `RestList` `ArgCount` `RestCount` `NewTarget` `Running` |
+| Calls | `Call` `Attempt` `TailCall` `CallList` `Construct` `Initialize` `Instance` `FindAccessor` `FindInitializer` `Return` `Varargs` `RestList` `ArgCount` `RestCount` `NewTarget` `Running` |
 | Loops | `ForPrep` `ForLoop` `ForInPrep` `ForInNext` `ForInLoop` `Iterate` `Next` `Unpack` `CloseIterator` `IterateAsync` `NextAsync` `CloseAsync` |
 | Errors | `Throw` `Fail` `CheckSet` `Enter` `Leave` |
 | Lifetime | `Release` |
@@ -119,7 +119,8 @@ nothing assigns needs no capture for that, and so no cell and no cycle. `Initial
 that a class itself holds on an object there is already, with the arguments in registers. It may decline: `ran` is
 false then, nothing happened, and the frontend's general code follows. Bytecode always declines. `Instance` makes what a
 construction makes first and gives its initializer beside it, and `FindAccessor` gives the function that a read or a
-store of a field calls, both for an ordinary call and both nil wherever nothing is known. `Define` stores an own property without setters or prototypes; with
+store of a field calls, and `FindInitializer` the one that `Initialize` runs. All are for an ordinary call, and nil
+wherever nothing is known. `Define` stores an own property without setters or prototypes; with
 `enumerable: false`, iteration and key listing skip it. `IterateAsync`, `NextAsync` and `CloseAsync`
 need an asynchronous function and suspend through the same `Await` as every other wait: an
 asynchronous generator is its own iterator, `Hook::IterateAsync` names the iterator of other objects
@@ -612,7 +613,9 @@ that of the library; otherwise the call happens as it was written. This is for o
 `LIVE_CALLBACK_ITEMS`. `ir/splice.rs` has what this and the next passes share to put code in the place of an operation.
 
 `ir/classes.rs` follows. A construction whose initializer is expected becomes `Instance` and an ordinary call, and a
-read or store of a name that only accessors of the program have becomes `FindAccessor` and one. What was written stays
+read or store of a name that only accessors of the program have becomes `FindAccessor` and one. `Initialize` becomes
+`FindInitializer` and one. An initializer that asks for the class with `NewTarget` gets a copy for each construction in
+a loop, which captured the class. What was written stays
 as the other way, so nothing has to be proven about a class: the output answers from the lookup before, while
 nothing that it went through changed.
 

@@ -6,8 +6,8 @@
 //! written stays as the other way. The answers come from what the output keeps of the lookup before, for as long as
 //! nothing changed that it went through. This pass only decides where asking is worth it.
 use super::splice::{replace_with, Sequence, Straight};
-use super::{expect, infer, opt, specialize::looped};
-use super::{Args, Const, Function, Kinds, Module, Op, Reg, Results, Rules};
+use super::{expect, infer, inline::captured_as, opt, specialize::looped};
+use super::{Args, Capture, Captured, Const, FuncId, Function, Kinds, Module, Op, Reg, Results, Rules};
 use crate::aot_abi::dynamic as abi;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -16,6 +16,10 @@ const MOST_CODE: usize = 4_000;
 const MOST_REGS: usize = 8_000;
 /// Instructions of a function that is worth a call of its own here.
 const MOST_CALLED: usize = 60;
+/// Of an initializer that asks for the class. Each place in a loop that constructs with it gets a copy, which is told
+/// the class as something it captured, up to this many in a program.
+const MOST_ASKING: usize = 100;
+const MOST_COPIES: usize = 16;
 /// Instructions of a function that can come to stand in a loop of another one.
 const MOST_OUTSIDE: usize = 80;
 
@@ -57,21 +61,30 @@ impl Accessors {
     fn has(&self, name: &Const, setter: bool) -> bool { matches!(name, Const::Text(t) if self.0[usize::from(setter)].contains(t)) }
 }
 
-#[derive(Clone, Copy)]
-enum Change { Read, Store, Make }
+#[derive(Clone)]
+enum Change {
+    Read,
+    Store,
+    Make,
+    /// Construct with a copy of this function, which holds these captures: as a cell, as a value or not at all.
+    MakeWith { function: FuncId, copy: FuncId, captures: Vec<Option<bool>> },
+    /// Initialize an object that is there.
+    Start,
+}
 
 pub(crate) fn module(m: &mut Module) {
     // A call can suspend where an accessor or a construction cannot.
     if m.suspends { return; }
     let accessors = Accessors::of(m);
-    let makes = |f: &Function| f.code.iter().any(|i| matches!(i.op, Op::Construct { .. }));
+    let makes = |f: &Function| f.code.iter().any(|i| matches!(i.op, Op::Construct { .. } | Op::Initialize { .. }));
     let expected = if m.functions.iter().any(makes) { expect::callees(m, &infer::module(m)) } else { BTreeMap::new() };
-    // An initializer that asks for the class needs the construction to tell it.
-    let called: Vec<bool> = m.functions.iter().map(|g| {
+    // An initializer that asks for the class needs whoever calls it to tell it.
+    let asks = |g: &Function| g.code.iter().any(|i| matches!(i.op, Op::NewTarget { .. }));
+    let called = |g: &Function, most: usize| {
         let t = &g.traits;
-        t.method && !(t.generator || t.asynchronous || t.promise || t.variadic || t.elsewhere) && g.code.len() <= MOST_CALLED
-            && !g.code.iter().any(|i| matches!(i.op, Op::NewTarget { .. }))
-    }).collect();
+        t.method && !(t.generator || t.asynchronous || t.promise || t.variadic || t.elsewhere) && g.code.len() <= most
+    };
+    let mut changes: Vec<BTreeMap<usize, Change>> = vec![BTreeMap::new(); m.functions.len()];
     for id in 0..m.functions.len() {
         let f = &m.functions[id];
         if f.traits.elsewhere || f.code.len() > MOST_CODE || f.regs > MOST_REGS { continue; }
@@ -86,16 +99,50 @@ pub(crate) fn module(m: &mut Module) {
             let change = match &i.op {
                 Op::GetField { name, called: false, .. } if accessors.has(name, false) => Change::Read,
                 Op::SetField { name, .. } if accessors.has(name, true) => Change::Store,
-                Op::Construct { .. } if expected.get(&(id, pc)).is_some_and(|&g| called[g]) => Change::Make,
+                Op::Construct { args, .. } => {
+                    let Some(&function) = expected.get(&(id, pc)) else { continue };
+                    let g = &m.functions[function];
+                    if !asks(g) {
+                        if !called(g, MOST_CALLED) { continue; }
+                        Change::Make
+                    } else {
+                        if !inside[pc] || function == id || !called(g, MOST_ASKING) || !copies(g, args.len()) { continue; }
+                        let Some(captures) = captures(m, function) else { continue };
+                        Change::MakeWith { function, copy: 0, captures }
+                    }
+                }
+                Op::Initialize { .. } if expected.get(&(id, pc)).is_some_and(|&g| called(&m.functions[g], MOST_CALLED) && !asks(&m.functions[g])) => Change::Start,
                 _ => continue,
             };
             found.insert(pc, change);
         }
+        changes[id] = found;
+    }
+    // Each place has a copy of its own, which can then run there.
+    let mut made = 0;
+    for id in 0..changes.len() {
+        let mut found = std::mem::take(&mut changes[id]);
+        found.retain(|_, change| {
+            let Change::MakeWith { function, copy, .. } = change else { return true };
+            made += 1;
+            if made > MOST_COPIES { return false; }
+            *copy = m.functions.len();
+            let told = told(&m.functions[*function]);
+            m.functions.push(told);
+            // What changes there changes here, but for copies in copies.
+            let same = changes[*function].iter().filter(|(_, c)| !matches!(c, Change::MakeWith { .. })).map(|(&pc, c)| (pc, c.clone())).collect();
+            changes.push(same);
+            true
+        });
+        changes[id] = found;
+    }
+    for (id, found) in changes.into_iter().enumerate() {
         if found.is_empty() { continue; }
+        let f = &m.functions[id];
         let replaces: BTreeSet<usize> = found.keys().copied().filter(|&pc| m.rules_at(f, pc).has(Rules::CONSTRUCTOR_RESULT)).collect();
         let f = &mut m.functions[id];
         let free = f.regs;
-        f.regs += 4;
+        f.regs += FREE + found.values().map(|c| if let Change::MakeWith { captures, .. } = c { captures.len() } else { 0 }).max().unwrap_or(0);
         replace_with(f, |pc, op, out| match found.get(&pc) {
             Some(change) => change.write(free, replaces.contains(&pc), op).finish(out),
             None => {
@@ -108,9 +155,39 @@ pub(crate) fn module(m: &mut Module) {
     }
 }
 
+/// Whether a copy of `g` can be told the class: it gets `given` arguments, one for each parameter behind the object, and
+/// does not look at itself.
+fn copies(g: &Function, given: usize) -> bool {
+    let t = &g.traits;
+    given + 1 == g.params && g.only_named == 0 && !t.defaults_captured && !t.named_defaults_captured
+        && !g.code.iter().any(|i| matches!(i.op, Op::Running { .. } | Op::ArgCount { .. }))
+}
+
+/// How `g` uses what it captured. None where that differs from place to place.
+fn captures(m: &Module, g: FuncId) -> Option<Vec<Option<bool>>> {
+    (0..m.functions[g].captures).map(|index| match captured_as(m, g, index, &mut BTreeSet::new()) {
+        (true, true) => None,
+        (false, false) => Some(None),
+        (cell, _) => Some(Some(cell)),
+    }).collect()
+}
+
+/// The function `g`, which captured the class that it asks for behind all else.
+fn told(g: &Function) -> Function {
+    let mut f = g.clone();
+    let index = f.captures;
+    if f.captured.len() == index { f.captured.push(Captured { name: "".into(), cell: false }); }
+    f.captures += 1;
+    for i in &mut f.code { if let Op::NewTarget { dst } = i.op { i.op = Op::GetCapture { dst, index }; } }
+    f
+}
+
+/// Registers that a change needs, besides one for each capture.
+const FREE: usize = 5;
+
 impl Change {
-    /// `op` with the other way before it. Four registers from `t` are free.
-    fn write(self, t: Reg, replaces: bool, op: Op) -> Sequence {
+    /// `op` with the other way before it. The registers from `t` are free.
+    fn write(&self, t: Reg, replaces: bool, op: Op) -> Sequence {
         let mut s = Sequence::default();
         let (usual, over) = (s.label(), s.label());
         match (self, &op) {
@@ -128,22 +205,48 @@ impl Change {
             }
             (Self::Make, Op::Construct { dst, class, args }) => {
                 let (object, init, given, kept) = (t, t + 1, t + 2, t + 3);
-                s.op(Op::Instance { dst: object, init, class: *class });
+                s.op(Op::Instance { dst: object, init, class: *class, asks: false });
                 s.branch(Op::BranchNil { test: init, when: true, empty: false, to: 0 }, usual);
                 s.op(Op::Call { callee: init, receiver: Some(object), args: args.clone().into(), results: Results::one(given) });
-                if replaces {
-                    let (own, done) = (s.label(), s.label());
-                    s.op(Op::IsKind { dst: kept, src: given, kinds: PLAIN, negate: false });
-                    s.branch(Op::Branch { test: kept, when: true, to: 0 }, own);
-                    s.op(Op::Copy { dst: *dst, src: given });
-                    s.jump(done);
-                    s.bind(own);
-                    s.op(Op::Copy { dst: *dst, src: object });
-                    s.bind(done);
-                } else {
-                    s.op(Op::Copy { dst: *dst, src: object });
-                }
+                if replaces { replace(&mut s, object, given, kept); }
+                s.op(Op::Copy { dst: *dst, src: object });
                 s.op(Op::Clear { first: t, count: 3 });
+            }
+            (Self::MakeWith { function, copy, captures }, Op::Construct { dst, class, args }) => {
+                let (object, init, given, kept, told) = (t, t + 1, t + 2, t + 3, t + 4);
+                s.op(Op::Instance { dst: object, init, class: *class, asks: true });
+                s.op(Op::IsClosure { dst: kept, src: init, function: *function });
+                s.branch(Op::Branch { test: kept, when: false, to: 0 }, usual);
+                let mut held = vec![];
+                for (index, cell) in captures.iter().enumerate() {
+                    // Nobody looks at one that is not used.
+                    let Some(cell) = *cell else { held.push(Capture::Reg(init)); continue };
+                    let dst = t + FREE + index;
+                    s.op(Op::CaptureOf { dst, closure: init, function: *function, index, cell });
+                    held.push(Capture::Reg(dst));
+                }
+                held.push(Capture::Reg(*class));
+                s.op(Op::Closure { dst: told, function: *copy, captures: held });
+                s.op(Op::Call { callee: told, receiver: Some(object), args: args.clone().into(), results: Results::one(given) });
+                if replaces { replace(&mut s, object, given, kept); }
+                s.op(Op::Copy { dst: *dst, src: object });
+                s.op(Op::Clear { first: t, count: FREE + captures.len() });
+                s.jump(over);
+                s.bind(usual);
+                // It is made here too when another function initializes it.
+                s.op(Op::Clear { first: t, count: 2 });
+                s.op(op.clone());
+                s.bind(over);
+                return s;
+            }
+            (Self::Start, Op::Initialize { ran, class, member, object, args, .. }) => {
+                let (init, given, kept) = (t, t + 1, t + 2);
+                s.op(Op::FindInitializer { dst: init, class: *class, member: member.clone() });
+                s.branch(Op::BranchNil { test: init, when: true, empty: false, to: 0 }, usual);
+                s.op(Op::Call { callee: init, receiver: Some(*object), args: args.clone().into(), results: Results::one(given) });
+                if replaces { replace(&mut s, *object, given, kept); }
+                s.op(Op::Const { dst: *ran, value: Const::Bool(true) });
+                s.op(Op::Clear { first: t, count: 2 });
             }
             _ => unreachable!("another operation than was found"),
         }
@@ -153,6 +256,15 @@ impl Change {
         s.bind(over);
         s
     }
+}
+
+/// Put what an initializer returned in the place of the object where that is an object itself.
+fn replace(s: &mut Sequence, object: Reg, given: Reg, kept: Reg) {
+    let own = s.label();
+    s.op(Op::IsKind { dst: kept, src: given, kinds: PLAIN, negate: false });
+    s.branch(Op::Branch { test: kept, when: true, to: 0 }, own);
+    s.op(Op::Copy { dst: object, src: given });
+    s.bind(own);
 }
 
 #[cfg(test)]
@@ -254,6 +366,80 @@ mod tests {
             assert_eq!(count(&m, |op| matches!(op, Op::Construct { .. })), 1);
             // What the initializer returns can take the place of the instance.
             assert_eq!(count(&m, |op| matches!(op, Op::IsKind { .. })), usize::from(!asks));
+        }
+    }
+
+    #[test]
+    fn a_copy_of_an_initializer_is_told_the_class_in_a_loop() {
+        for given in [1, 2] {
+            let m = changed(program(true, false, |b| {
+                let (n, r) = (b.reg(), b.reg());
+                b.constant(n, Const::Num(1.0));
+                let again = b.here();
+                b.emit(Op::Construct { dst: r, class: 0, args: vec![n; given] });
+                b.jump(again);
+            }));
+            // Its class is not known when it gets other arguments than it has parameters.
+            let copies = usize::from(given == 1);
+            assert_eq!(m.functions.len(), 4 + copies, "{m}");
+            assert_eq!(count(&m, |op| matches!(op, Op::Instance { asks: true, .. })), copies);
+            assert_eq!(count(&m, |op| matches!(op, Op::Closure { function: 4, .. })), copies);
+            assert_eq!(count(&m, |op| matches!(op, Op::Construct { .. })), 1);
+            for f in m.functions.iter().skip(4) {
+                assert!(!f.code.iter().any(|i| matches!(i.op, Op::NewTarget { .. })));
+                assert_eq!(f.captures, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn the_initializer_of_a_class_runs_by_a_call_on_an_object_there_is() {
+        for asks in [false, true] {
+            let m = changed(program(asks, false, |b| {
+                let (object, ran, n) = (b.reg(), b.reg(), b.reg());
+                b.constant(object, Const::Nil);
+                b.constant(n, Const::Num(1.0));
+                b.emit(Op::Initialize { ran, class: 0, member: Const::text("start"), object, target: 0, args: vec![n] });
+                b.ret([ran, object]);
+            }));
+            assert_eq!(count(&m, |op| matches!(op, Op::FindInitializer { .. })), usize::from(!asks), "{m}");
+            assert_eq!(count(&m, |op| matches!(op, Op::Initialize { .. })), 1);
+        }
+    }
+
+    #[test]
+    fn two_classes_with_the_same_names_keep_their_own_functions() {
+        let mut b = Builder::new("main", 0);
+        let (nil, one) = (b.reg(), b.reg());
+        b.constant(nil, Const::Nil);
+        b.constant(one, Const::Num(1.0));
+        let mut calls = vec![];
+        for k in 0..2 {
+            let (proto, class, key, f, o) = (b.reg(), b.reg(), b.reg(), b.reg(), b.reg());
+            b.emit(Op::NewClass { dst: class, name: Const::text("C"), bases: vec![], members: None });
+            b.emit(Op::NewObject { dst: proto, kind: abi::OBJECT, proto: nil });
+            for (on, name, value) in [(class, "prototype", proto), (proto, "constructor", class)] {
+                b.constant(key, Const::text(name));
+                b.emit(Op::Define { on, key, src: value, enumerable: false });
+            }
+            for (name, function) in [("start", 1 + 2 * k), ("plus", 2 + 2 * k)] {
+                b.emit(Op::Closure { dst: f, function, captures: vec![] });
+                b.constant(key, Const::text(name));
+                b.emit(Op::Define { on: proto, key, src: f, enumerable: false });
+            }
+            b.emit(Op::Construct { dst: o, class, args: vec![one] });
+            let at = b.function().code.len();
+            b.emit(Op::GetField { dst: f, on: o, name: Const::text("plus"), called: true });
+            b.emit(Op::Call { callee: f, receiver: Some(o), args: Args::none(), results: Results::one(o) });
+            calls.push((at - 1, at + 1));
+        }
+        b.ret(Args::none());
+        let functions = vec![b.finish().unwrap(), initializer(false), getter("plus"), initializer(false), getter("plus")];
+        let mut m = Module { rules: RULES, functions, init: vec![0], ..Module::default() };
+        m.library.hooks = vec![(Hook::Initialize, "start".into())];
+        let found = expect::callees(&m, &infer::module(&m));
+        for (k, (made, called)) in calls.into_iter().enumerate() {
+            assert_eq!([made, called].map(|pc| found.get(&(0, pc)).copied()), [Some(1 + 2 * k), Some(2 + 2 * k)], "{m}");
         }
     }
 }

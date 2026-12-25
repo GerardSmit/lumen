@@ -337,8 +337,12 @@ pub enum Op {
     Construct { dst: Reg, class: Reg, args: Vec<Reg> },
     /// Make the instance that [`Op::Construct`] of `class` makes first, and put the function that then initializes it in
     /// `init`, for a call with the instance as its receiver. Both are nil, and nothing happened, where that is not all
-    /// that a construction does, or where that function asks for the class. An output may always answer nil.
-    Instance { dst: Reg, init: Reg, class: Reg },
+    /// that a construction does, or, without `asks`, where that function asks for the class: whoever calls it has to
+    /// tell it then. An output may always answer nil.
+    Instance { dst: Reg, init: Reg, class: Reg, asks: bool },
+    /// The function that [`Op::Initialize`] of `class` and `member` runs, for a call with the object as its receiver.
+    /// Nil where it asks for the class, or where nothing is known. An output may always answer nil.
+    FindInitializer { dst: Reg, class: Reg, member: Const },
     /// The function that reading the field `name` of `on` calls, or with `setter` storing in it, for a call with `on` as
     /// its receiver. Nil where that calls none, or where nothing is known. An output may always answer nil.
     FindAccessor { dst: Reg, on: Reg, name: Const, setter: bool },
@@ -565,7 +569,8 @@ impl Op {
                 f(*dst, true);
             }
             Self::Construct { dst, class, args } => { f(*class, false); all(f, args); f(*dst, true); }
-            Self::Instance { dst, init, class } => { f(*class, false); f(*dst, true); f(*init, true); }
+            Self::FindInitializer { dst, class, .. } => { f(*class, false); f(*dst, true); }
+            Self::Instance { dst, init, class, .. } => { f(*class, false); f(*dst, true); f(*init, true); }
             Self::FindAccessor { dst, on, .. } => { f(*on, false); f(*dst, true); }
             Self::Initialize { ran, class, object, target, args, .. } => {
                 all(f, &[*class, *object, *target]);
