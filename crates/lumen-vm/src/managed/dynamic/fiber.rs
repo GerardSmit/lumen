@@ -1619,6 +1619,12 @@ impl Context {
                 Ok(Value::bool(matches!(kind, Some(GENERATOR | COROUTINE))))
             }
             Intrinsic::IteratorNext => {
+                let it = arg(&args, 0);
+                if table::receiver_kind(&it) == Some(abi::ON_ITERATOR) {
+                    let item = self.advance(&it)?;
+                    let done = item.is_none();
+                    return self.step_object(item.unwrap_or(Value::NIL), done);
+                }
                 let g = self.fiber_arg(&args, 0)?;
                 self.iterator_step(&g, NEXT, self.rest(&args, 1)?)
             }

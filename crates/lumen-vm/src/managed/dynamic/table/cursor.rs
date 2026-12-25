@@ -137,6 +137,16 @@ impl Context {
         self.new_list(abi::TUPLE, items)
     }
 
+    /// A pair that reaches the program whole. A language whose iterators answer with records has no
+    /// tuples: its pairs are ordinary lists.
+    fn t_whole_pair(&self, key: Value, value: Value) -> Res<Value> {
+        if !self.rules().has(Rules::ITERATOR_RECORDS) { return self.t_tuple(&[key, value]); }
+        let mut items = Vec::new();
+        if items.try_reserve_exact(2).is_err() { return self.exhausted(); }
+        items.extend([key, value]);
+        self.new_list(abi::LIST, items)
+    }
+
     fn t_mode(&self, kind: u32, mode: u32) -> Mode {
         match mode {
             0 => Mode::Values,
@@ -858,7 +868,7 @@ impl Context {
         match step {
             None => Ok(None),
             Some(Yield::One(v)) => Ok(Some(v)),
-            Some(Yield::Pair(k, v)) => self.t_tuple(&[k, v]).map(Some),
+            Some(Yield::Pair(k, v)) => self.t_whole_pair(k, v).map(Some),
             Some(Yield::Many(values)) => self.t_tuple(&values).map(Some),
         }
     }
@@ -1206,6 +1216,19 @@ mod tests {
                 ctx.edit_bytes(&buffer, |b| { b.resize(5, 6); Some(()) }).unwrap();
                 assert!(ctx.advance(&it).unwrap().is_none());
             });
+        }
+
+        #[test]
+        fn pairs_are_lists_where_iterators_answer_with_records() {
+            for (rules, kind) in [(Rules::ITERATOR_RECORDS, abi::LIST), (Rules(0), abi::TUPLE)] {
+                with_names(rules, &[], |ctx| {
+                    let map = ctx.new_list(abi::MAP, Vec::new()).unwrap();
+                    ctx.raw_set(&map, Value::int(1), Value::int(2)).unwrap();
+                    let it = ctx.iterate(&map, 2).unwrap();
+                    assert_eq!(ctx.advance(&it).unwrap().unwrap().table_kind(), Some(kind));
+                    assert!(ctx.advance(&it).unwrap().is_none());
+                });
+            }
         }
 
         #[test]
