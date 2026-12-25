@@ -16,7 +16,8 @@ pub(super) fn result(op: &Op) -> Option<Reg> {
     match op {
         Op::GetField { dst, called: false, .. } | Op::GetIndex { dst, .. } | Op::GetCell { dst, .. } | Op::GetCapturedCell { dst, .. }
         | Op::GetCapture { dst, .. } | Op::GetGlobal { dst, .. } | Op::Library { dst, .. }
-        | Op::Call { results: Results::To { first: dst, count: 1 }, .. } => Some(*dst),
+        | Op::Call { results: Results::To { first: dst, count: 1 }, .. }
+        | Op::Attempt { dst, id: Intrinsic::ListPush | Intrinsic::ListPop | Intrinsic::TextUnitAt | Intrinsic::MapGet, .. } => Some(*dst),
         _ => None,
     }
 }
@@ -59,7 +60,17 @@ fn holds(f: &ir::Function, pc: usize, r: Reg, numeric: &[bool]) -> bool {
 fn wanted(f: &ir::Function, from: usize, dst: Reg, numeric: &[bool], rules: crate::aot_abi::dynamic::Rules) -> bool {
     // Every register that holds the value, or a sum with it: what is a number then makes it one too.
     let mut same = BTreeSet::from([dst]);
-    for (pc, i) in f.code.iter().enumerate().skip(from + 1).take(NEAR) {
+    let mut next = from + 1;
+    for _ in 0..NEAR {
+        let pc = next;
+        let Some(i) = f.code.get(pc) else { return false };
+        next += 1;
+        // Behind an attempt lies the call it makes unnecessary.
+        if let Op::Jump { to } = i.op {
+            if to <= pc { return false; }
+            next = to;
+            continue;
+        }
         let has = |r: &Reg| same.contains(r);
         match &i.op {
             Op::Copy { dst, src } => {
@@ -110,6 +121,26 @@ mod tests {
     use crate::ir::Builder;
 
     fn read(b: &mut Builder, dst: Reg, name: &str) { b.emit(Op::GetField { dst, on: 0, name: Const::text(name), called: false }); }
+
+    #[test]
+    fn the_result_of_an_attempt_is_followed_past_the_call() {
+        let mut b = Builder::new("f", 2);
+        let (made, v, callee, sum) = (b.reg(), b.reg(), b.reg(), b.reg());
+        let (other, end) = (b.label(), b.label());
+        b.constant(sum, Const::Num(0.0));
+        let kinds = ir::Kinds::of(&[crate::aot_abi::dynamic::ON_LIST]);
+        b.emit(Op::Attempt { dst: made, id: Intrinsic::ListPop, on: 0, kinds, callee: None, args: vec![], other });
+        b.copy(v, made);
+        b.jump(end);
+        b.bind(other);
+        b.emit(Op::GetField { dst: callee, on: 0, name: Const::text("pop"), called: true });
+        b.emit(Op::Call { callee, receiver: Some(0), args: ir::Args::none(), results: Results::one(v) });
+        b.bind(end);
+        b.emit(Op::Binary { dst: sum, op: Arith::Sub, lhs: sum, rhs: v.into(), in_place: false });
+        b.ret([sum]);
+        let f = b.finish().unwrap();
+        assert_eq!(numbers(&f, Rules::DOUBLE_NUMBERS), BTreeSet::from([1, 5]));
+    }
 
     #[test]
     fn only_what_is_used_as_a_number_is_expected_to_be_one() {

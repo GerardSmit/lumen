@@ -615,6 +615,38 @@ pub unsafe extern "C" fn lumen_v1_entry_method(raw: *mut Context, callee: *mut W
     u32::from(ctx.entry_method(&Regs::new(callee.sub(1)), c))
 }
 
+/// The value under `key` in the map `on`, or NIL when there is none, where a call of the library method that
+/// reads it gives that and runs nothing of the program. Null when the call has to tell.
+///
+/// # Safety
+/// The live input and result lifetime rules of lumen_v1_lookup_identity apply.
+#[no_mangle]
+pub unsafe extern "C" fn lumen_v1_entry_get(raw: *const Context, on: *const Word, key: *const Word) -> *const Word {
+    static ABSENT: Word = Word::NIL;
+    probe_words(raw, on, key, |ctx, on, key| {
+        if !ctx.t_finds_library(on, crate::kind::Kinds::of(&[abi::ON_MAP])) { return None; }
+        ctx.t_quick_entry(on, key, |v| {
+            let word = v.map_or(&ABSENT, |v| &v.0);
+            (word.tag != abi::HOLE).then(|| core::ptr::from_ref(word))
+        })?
+    })
+}
+
+/// Do what the method `id` of a map or set does, see [`Context::entry_edit`].
+///
+/// # Safety
+/// Called by compiled code of a module that is open. The addresses are of words that a live value owns.
+#[no_mangle]
+pub unsafe extern "C" fn lumen_v1_entry_edit(
+    raw: *mut Context, id: u32, kinds: u32, on: *const Word, key: *const Word, value: *const Word,
+) -> u32 {
+    // Value is transparent over Word.
+    let (Some(ctx), Some(on), Some(key), Some(value)) =
+        (raw.as_ref(), on.cast::<Value>().as_ref(), key.cast::<Value>().as_ref(), value.cast::<Value>().as_ref()) else { return 0 };
+    if ctx.dynamic.get().is_none() { return 0; }
+    ctx.entry_edit(id, crate::kind::Kinds(kinds), on, key, value)
+}
+
 /// Read a constant-name property without invoking an accessor, hook or
 /// conversion. A proved absence returns a real NIL word. An unknown
 /// result returns null and restarts the original operation.

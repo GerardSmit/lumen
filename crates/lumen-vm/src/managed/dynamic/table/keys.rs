@@ -180,6 +180,22 @@ impl Context {
         })?)
     }
 
+    /// Whether `on` is a map or set of `kinds` that finds the methods of the library under all of their names,
+    /// as `Context::library_version` proved and the table kept since.
+    pub(in crate::managed::dynamic) fn t_finds_library(&self, on: &Value, kinds: crate::kind::Kinds) -> bool {
+        #[cfg(target_pointer_width = "64")]
+        return on.read_table(|t| {
+            let kind = match t.kind { abi::MAP => abi::ON_MAP, abi::SET => abi::ON_SET, _ => return false };
+            let token = self.state().library_tokens[usize::from(t.kind == abi::SET)].get();
+            kinds.has(kind) && token != 0 && t.direct.own_native == token
+        }) == Some(true);
+        #[cfg(not(target_pointer_width = "64"))]
+        {
+            let _ = (on, kinds);
+            false
+        }
+    }
+
     /// Whether nothing the map or set `on` holds or inherits answers `hook`.
     fn t_no_hook(&self, on: &Value, hook: Hook) -> bool {
         if self.state().module.hooks[hook as usize] == abi::NONE { return true; }
@@ -424,6 +440,35 @@ mod tests {
                 assert!(ctx.t_quick_remove(&map, &Value::num(3.0)).is_none());
             });
         }
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn an_edit_needs_a_receiver_that_finds_the_library() {
+        use abi::Intrinsic as I;
+        let rules = Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
+            .with(Rules::DOUBLE_NUMBERS).with(Rules::NUMERIC_KEYS_UNIFY);
+        with_names(rules, &[], |ctx| {
+            let (map, set) = (ctx.new_table(Table::new(abi::MAP)).unwrap(), ctx.new_table(Table::new(abi::SET)).unwrap());
+            let all = crate::kind::Kinds::of(&[abi::ON_MAP, abi::ON_SET]);
+            let run = |on: &Value, id: I, kinds, key: f64| ctx.entry_edit(id as u32, kinds, on, &Value::num(key), &Value::num(key + 0.5));
+            assert_eq!(run(&map, I::MapSet, all, 1.0), 0);
+            for (on, at) in [(&map, 0), (&set, 1)] {
+                ctx.state().library_tokens[at].set(7 + at as u32);
+                on.edit_table(|t| t.direct.own_native = 7 + at as u32);
+            }
+            assert_eq!(run(&map, I::MapSet, all, 1.0), 1);
+            assert_eq!(ctx.raw_get(&map, &Value::num(1.0)).unwrap().unwrap().as_num(), Some(1.5));
+            assert_eq!([1.0, 2.0].map(|k| run(&map, I::MapHas, all, k)), [2, 1]);
+            assert_eq!([1.0, 1.0].map(|k| run(&map, I::MapDelete, all, k)), [2, 1]);
+            assert_eq!(run(&set, I::SetAdd, all, 3.0), 1);
+            assert_eq!(run(&set, I::MapHas, all, 3.0), 2);
+            // A kind the name is not declared for, and a table with names of its own.
+            assert_eq!(run(&set, I::MapHas, crate::kind::Kinds::of(&[abi::ON_MAP]), 3.0), 0);
+            set.edit_table(|t| t.direct.own_native = 0);
+            assert_eq!(run(&set, I::MapHas, all, 3.0), 0);
+            assert_eq!(run(&Value::num(1.0), I::MapHas, all, 3.0), 0);
+        });
     }
 
     #[test]

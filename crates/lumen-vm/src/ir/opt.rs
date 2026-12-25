@@ -356,7 +356,7 @@ fn pure_binary(rules: Rules, op: Arith, x: Type, y: Type) -> bool {
 }
 
 /// Whether the operation does nothing but write its results, and always succeeds.
-fn pure(op: &Op, rules: Rules, types: &Types, pc: usize) -> bool {
+pub(super) fn pure(op: &Op, rules: Rules, types: &Types, pc: usize) -> bool {
     let ty = |r: &Reg| types.get(pc, *r);
     match op {
         Op::Const { .. } | Op::Copy { .. } | Op::Clear { .. } | Op::NewCell { .. } | Op::Closure { .. } | Op::GetCapture { .. }

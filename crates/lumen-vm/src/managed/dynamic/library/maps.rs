@@ -16,6 +16,27 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
 }
 
 impl Context {
+    /// Do what the method `id` of the map or set `on` does, when `on` is of `kinds`, finds the methods of the
+    /// library and that calls nothing of the program: 2 when it answers yes, else 1. 0, with nothing changed,
+    /// when the call has to do it.
+    pub(in crate::managed::dynamic) fn entry_edit(&self, id: u32, kinds: crate::kind::Kinds, on: &Value, key: &Value, value: &Value) -> u32 {
+        use Intrinsic as I;
+        const HAS: u32 = I::MapHas as u32;
+        const DELETE: u32 = I::MapDelete as u32;
+        const SET: u32 = I::MapSet as u32;
+        const ADD: u32 = I::SetAdd as u32;
+        if !self.t_finds_library(on, kinds) { return 0; }
+        let old = match id {
+            HAS => return self.t_quick_has(on, key).map_or(0, |found| 1 + u32::from(found)),
+            DELETE => return self.t_quick_remove(on, key).map_or(0, |found| 1 + u32::from(found)),
+            SET => self.t_quick_set(on, key, value),
+            ADD => self.t_quick_store(on, key, &Value::bool(true)),
+            _ => None,
+        };
+        // What was there goes when nothing looks at the arguments any more.
+        u32::from(old.is_some())
+    }
+
     /// Run the method of a map or set in register 1 on the receiver in register 0 and the arguments
     /// from register 2, when that calls nothing of the program. The caller matched the number of
     /// arguments. False, with nothing changed, when the general call has to do it.
