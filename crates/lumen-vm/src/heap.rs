@@ -68,6 +68,8 @@ pub const MIN_GC_DEBT: usize = match PROFILE {
 
 #[cfg(feature = "hosted")]
 pub(crate) use slab::note_young;
+#[cfg(not(feature = "hosted"))]
+pub use slab::SlotReturn;
 pub use slab::{granule as release_granule, SlotSource, CHUNK_BYTES, MAX_CLASSES, SLOTS_OFF};
 
 /// A strong count at this value never changes again: an object with 2^32 references is

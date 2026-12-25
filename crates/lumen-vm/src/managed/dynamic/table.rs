@@ -17,6 +17,7 @@ mod images;
 mod items;
 mod keys;
 mod known;
+mod lookups;
 mod placed;
 mod proto;
 mod sequence;
@@ -26,8 +27,9 @@ pub use cursor::Cursor;
 pub use functions::{Extras, ExtrasBox, Function};
 pub use services::*;
 pub(in crate::managed::dynamic) use births::Births;
-pub(in crate::managed::dynamic) use images::Images;
+pub(in crate::managed::dynamic) use images::{burial, Images};
 pub(in crate::managed::dynamic) use known::Known;
+pub(in crate::managed::dynamic) use lookups::Lookups;
 pub(in crate::managed) use placed::{slab_budget, InSlot, NewTable, TableBox, TABLE_SLOTS};
 pub(in crate::managed::dynamic) use proto::GUARD_CALL;
 
@@ -343,6 +345,7 @@ pub(super) struct Fixed {
 }
 
 impl Fixed {
+    #[cfg(test)]
     fn with_room(shape: Held, room: usize) -> Option<Self> {
         let mut slots = Items::new();
         if room != 0 { slots.try_reserve_exact(room).ok()?; }

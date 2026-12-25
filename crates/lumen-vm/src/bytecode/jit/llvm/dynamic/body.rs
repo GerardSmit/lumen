@@ -41,12 +41,14 @@ mod bitwise;
 pub(super) mod borrowed;
 mod cells;
 mod closures;
+mod defined;
 pub(super) mod found;
 pub(super) mod limb;
 mod literals;
 mod located;
 mod owners;
 mod records;
+pub(super) mod released;
 mod steps;
 mod requests;
 mod streams;
@@ -265,6 +267,8 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
                 if some && next.is_empty() { vec![pc] } else { next }
             },
             fields: &|pc| match &p.code[pc].op {
+                // A getter takes a call, for which the one way of the typed body would leave every time.
+                Op::GetField { name: Const::Text(name), .. } if build.getters.contains(name) => false,
                 Op::GetField { on, name: name @ Const::Text(_), called: false, .. } | Op::SetField { on, name: name @ Const::Text(_), .. } => !build.ir.rules_at(p, pc).has(Rules::FIELD_ROLES)
                     && !matches!((types.get(pc, *on), name), (ir::Type::Object(layout), Const::Text(name)) if build.ir.field_slot(layout, name).is_some()),
                 _ => false,
@@ -3657,7 +3661,7 @@ impl Lower<'_, '_, '_> {
                 let key = self.build.pool.add(&member.key()) | if member.shared { abi::SHARED_MEMBER } else { 0 };
                 self.call(Service::SetPrivate, r(src), r(on), r(class), key)?;
             }
-            Op::Define { on, key, src, enumerable } => self.call(Service::Define, r(on), r(key), r(src), u32::from(*enumerable))?,
+            Op::Define { on, key, src, enumerable } => self.define(r(on), r(key), r(src), *enumerable)?,
 
             Op::New { dst, kind: abi::OBJECT, items } => {
                 self.new_record(r(dst), items)?;
@@ -3671,7 +3675,7 @@ impl Lower<'_, '_, '_> {
                 self.known.insert(r(dst), abi::REF);
             }
             Op::NewSized { dst, kind, items, keys } => {
-                let room = if matches!(*kind, abi::MAP | abi::OBJECT | abi::CLASS) { *keys } else { *items };
+                let room = if matches!(*kind, abi::MAP | abi::OBJECT | abi::CLASS) { *keys + self.copied_room(*dst) } else { *items };
                 self.call(Service::New, r(dst), room, 0, *kind)?;
             }
             Op::NewObject { dst, kind, proto } => self.call(Service::NewObject, r(dst), r(proto), 0, *kind)?,

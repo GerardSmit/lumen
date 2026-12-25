@@ -95,6 +95,8 @@ pub struct CallStack {
     /// is of a record with other values, and the code that makes one stores its own at [`RECORD_FIELDS`].
     pub literals: u64,
     pub literal_count: u64,
+    /// The address of the [`Burial`] of this runtime, or zero when objects go through it alone.
+    pub burial: u64,
 }
 
 /// How compiled code enters a plain closure of a function itself: one without bound values or
@@ -253,11 +255,15 @@ impl Lookup {
     /// Set in the keys of what a class itself has.
     pub const OWN: u64 = 1 << 62;
     pub const ASKS: u64 = 1 << 32;
+    /// Set in what stands for the shape of an object without one, beside its [`Direct::own_native`].
+    pub const TOKEN: u64 = 1 << 62;
     /// The name with the constant index `name` as the operations under the rule set `rules` read it.
     pub const fn key(name: u32, rules: u64) -> u64 { rules << 32 | name as u64 }
     pub const fn index(shape: u64, key: u64, mask: u64) -> u64 {
         (shape.wrapping_add(key).wrapping_mul(Self::SPREAD) >> Self::SHIFT) & mask
     }
+    /// The other place where the record with this [index](Self::index) can be.
+    pub const fn beside(index: u64, mask: u64) -> u64 { (index ^ 1) & mask }
 }
 
 /// How compiled code begins a construction of the class at the address `class` itself, while the count of changes is
@@ -296,6 +302,33 @@ pub struct Birth {
     /// count. Zero when they do not.
     pub chunk: u64,
     pub used_at: u64,
+}
+
+/// Where compiled code finds what an object holds that dies, and has its slot be free, as the heap would.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Burial {
+    /// The bits of an address that name its chunk.
+    pub chunk: u64,
+    /// Offsets in a chunk: of the address of the list of free slots, that begins with the first one, of the address
+    /// of a count that goes up with each object that dies, and of the count of slots in use, a u32.
+    pub free: u32,
+    pub left: u32,
+    pub used: u32,
+    /// The offset in that list of a count of what came to it, which the heap wants to see before it is `most`.
+    pub pushed: u32,
+    pub most: u32,
+    /// Offsets from the view of an object with fields: of words that are zero when it has no elements, no entries
+    /// and nothing rare, and of its prototype.
+    pub elements: u32,
+    pub entries: u32,
+    pub rest: u32,
+    pub proto: u32,
+    /// Offsets from the view of a function: of a word that is zero for a closure as written, of the object with its
+    /// properties, and of its captures.
+    pub extras: u32,
+    pub properties: u32,
+    pub captures: u32,
 }
 
 impl Birth {
@@ -1362,6 +1395,8 @@ services! {
     Accessor = 39, "aot-dynamic", lumen_d1_accessor, ANY;
     /// Store `R(c)` as the own property `R(b)` of `R(a)`, without setters and prototypes. With `imm` 0
     /// the property is skipped by enumeration.
+    /// The bits of `imm` from the second on are a scratch register with the site of a named field, as [`Service::SetField`]
+    /// has it, or 0.
     Define = 28, "aot-dynamic", lumen_d1_define, ANY;
     /// `R(a) = BOOL(R(b) is an instance of R(c))`, or of any class in a tuple.
     InstanceOf = 40, "aot-dynamic", lumen_d1_instance_of, ANY;
