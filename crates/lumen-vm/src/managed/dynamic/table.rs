@@ -49,6 +49,64 @@ impl Prop {
 pub const WEAK_KEYS: u8 = 1;
 pub const WEAK_VALUES: u8 = 2;
 
+/// What few tables have: a table has it in a box of its own from the first change on, and reads as
+/// [`Rest::NONE`] before.
+#[derive(Clone)]
+pub struct Rest {
+    /// The name of a class.
+    pub name: Value,
+    /// The ancestors of a class in resolution order, without the class itself.
+    pub linear: Vec<Value>,
+    /// For a class: the table whose roles apply to the class itself, or NIL.
+    pub meta: Value,
+    /// A list of the callables that hash and compare the keys, or NIL for the default rules.
+    pub keys: Value,
+    /// The type codes a program labelled the keys and the values with. A labelled list or map keeps the class of its elements in `name`.
+    pub labels: (u32, u32),
+    /// The stored keys of properties that enumeration skips.
+    hidden: Vec<Value>,
+    pub weak: u8,
+    /// An object that is only an identity and a prototype, named apart in the kind names.
+    pub opaque: bool,
+    /// The guard bits of the roles this table holds as a prototype, and the epoch they were read at.
+    pub guard: (u32, u8),
+}
+
+impl Rest {
+    const NONE: Self = Self {
+        name: Value::NIL, linear: Vec::new(), meta: Value::NIL, keys: Value::NIL, labels: (0, 0), hidden: Vec::new(),
+        weak: 0, opaque: false, guard: (0, 0),
+    };
+}
+
+static NONE: Rest = Rest::NONE;
+
+/// The [`Rest`] of a table, of which a table without any owns nothing.
+#[derive(Clone, Default)]
+pub struct RestBox(Option<Box<Rest>>);
+
+impl core::ops::Deref for RestBox {
+    type Target = Rest;
+    #[inline]
+    fn deref(&self) -> &Rest { match &self.0 { Some(rest) => rest, None => &NONE } }
+}
+
+impl core::ops::DerefMut for RestBox {
+    fn deref_mut(&mut self) -> &mut Rest { self.0.get_or_insert_with(|| Box::new(Rest::NONE)) }
+}
+
+/// The attributes in [`Rest`] read and write as fields of the table. Writing one makes the box, so a
+/// write that would change nothing is better left out.
+impl core::ops::Deref for Table {
+    type Target = Rest;
+    #[inline]
+    fn deref(&self) -> &Rest { &self.rest }
+}
+
+impl core::ops::DerefMut for Table {
+    fn deref_mut(&mut self) -> &mut Rest { &mut self.rest }
+}
+
 pub struct Table {
     pub kind: u32,
     /// Elements of lists, tuples and value types, and the dense array part of
@@ -58,13 +116,7 @@ pub struct Table {
     /// The prototype of an object, the first base of a class, or the
     /// metatable of a map.
     pub proto: Value,
-    /// The name of a class.
-    pub name: Value,
-    /// The ancestors of a class in resolution order, without the class itself.
-    pub linear: Vec<Value>,
-    pub weak: u8,
-    /// An object that is only an identity and a prototype, named apart in the kind names.
-    pub opaque: bool,
+    rest: RestBox,
     /// A map whose length is the number of elements of its array part, as the program's rules say.
     pub(super) counted: bool,
     /// A map whose array part grows by one more element at its end with no hook in the way, as the
@@ -76,12 +128,8 @@ pub struct Table {
     /// How [`Table::expose`] described the elements last, as `VIEW_` bits, for
     /// [`Table::expose_items`].
     view: u8,
-    /// For a class: the table whose roles apply to the class itself, or NIL.
-    pub meta: Value,
     /// Bits the program sets on a table: [`CLOSED`] and [`HAS_MEMBERS`].
     pub flags: u8,
-    /// The guard bits of the roles this table holds as a prototype, and the epoch they were read at.
-    pub guard: (u32, u8),
     /// No entry is named like a method of the library or a hook: found by a look at the keys, and kept
     /// while entries of other names come and go. See [`Context::t_quick_store`].
     #[cfg_attr(not(target_pointer_width = "64"), allow(dead_code))]
@@ -95,12 +143,6 @@ pub struct Table {
     pub(super) made: core::cell::Cell<u32>,
     /// Where this table goes to be used again when its object dies.
     home: Option<NonNull<Spares>>,
-    /// A list of the callables that hash and compare the keys, or NIL for the default rules.
-    pub keys: Value,
-    /// The type codes a program labelled the keys and the values with. A labelled list or map keeps the class of its elements in `name`.
-    pub labels: (u32, u32),
-    /// The stored keys of properties that enumeration skips.
-    hidden: Vec<Value>,
     /// The fixed fields of an instance of a class with a layout. On such a class it only holds the shape its instances get.
     fixed: Option<Fixed>,
     direct: abi::Direct,
@@ -499,8 +541,8 @@ const MAX_GAP: usize = 1 << 24;
 impl Table {
     pub fn new(kind: u32) -> Self {
         Self {
-            kind, items: Items::new(), map: Entries::default(), proto: Value::NIL, name: Value::NIL,
-            linear: Vec::new(), weak: 0, opaque: false, counted: false, appends: false, scope: false, view: 0, meta: Value::NIL, flags: 0, guard: (0, 0), unnamed: false, absent: core::cell::Cell::new(0), absent_at: core::cell::Cell::new(0), made: core::cell::Cell::new(u32::MAX), home: None, keys: Value::NIL, labels: (0, 0), hidden: Vec::new(), fixed: None, direct: abi::Direct::default(),
+            kind, items: Items::new(), map: Entries::default(), proto: Value::NIL, rest: RestBox::default(),
+            counted: false, appends: false, scope: false, view: 0, flags: 0, unnamed: false, absent: core::cell::Cell::new(0), absent_at: core::cell::Cell::new(0), made: core::cell::Cell::new(u32::MAX), home: None, fixed: None, direct: abi::Direct::default(),
         }
     }
 
@@ -531,8 +573,7 @@ impl Table {
     pub(in crate::managed) fn recyclable(&self) -> bool {
         self.home.is_some() && matches!(self.kind, abi::OBJECT | abi::MAP)
             && self.fixed.as_ref().is_some_and(|f| f.slots.capacity() <= MAX_GROWN)
-            && self.map.0.is_none() && self.items.capacity() == 0 && self.linear.capacity() == 0 && self.hidden.capacity() == 0
-            && self.weak == 0 && !self.scope && self.name.is_nil() && self.meta.is_nil() && self.keys.is_nil()
+            && self.map.0.is_none() && self.items.capacity() == 0 && self.rest.0.is_none() && !self.scope
     }
 
     /// Release what a [recyclable](Table::recyclable) table owns but its storage, and keep that for
@@ -552,8 +593,7 @@ impl Table {
     /// The caller gives it a shape.
     pub(super) fn renew(&mut self, kind: u32) {
         self.kind = kind;
-        (self.opaque, self.counted, self.appends, self.unnamed, self.view) = (false, false, false, false, 0);
-        (self.flags, self.guard, self.labels) = (0, (0, 0), (0, 0));
+        (self.counted, self.appends, self.unnamed, self.view, self.flags) = (false, false, false, 0, 0);
         self.absent.set(0);
         self.made.set(u32::MAX);
         // The view is that of the dead object until the table is described again, which it is before
@@ -768,7 +808,7 @@ impl Table {
     /// Make the keys or values of this table weak, or neither. False when memory ran out.
     pub(super) fn set_weak(&mut self, bits: u8) -> bool {
         if bits != 0 && !self.dictionary() { return false; }
-        self.weak = bits;
+        if self.weak != bits { self.weak = bits; }
         true
     }
 
@@ -839,10 +879,12 @@ impl Table {
 
     /// An unfrozen copy sharing every value.
     pub(super) fn copy(&self) -> Self {
+        let mut rest = self.rest.clone();
+        if let Some(rest) = &mut rest.0 { (rest.opaque, rest.guard) = (false, (0, 0)); }
         Self {
             kind: self.kind, items: self.items.clone(), map: self.map.clone(), proto: self.proto.clone(),
-            name: self.name.clone(), linear: self.linear.clone(), weak: self.weak, opaque: false, counted: self.counted, appends: self.appends, scope: false, view: 0,
-            meta: self.meta.clone(), flags: if self.frozen() { self.flags & !(READONLY | SEALED | CLOSED) } else { self.flags }, guard: (0, 0), unnamed: false, absent: core::cell::Cell::new(0), absent_at: core::cell::Cell::new(0), made: core::cell::Cell::new(u32::MAX), home: None, keys: self.keys.clone(), labels: self.labels, hidden: self.hidden.clone(), fixed: self.fixed.clone(), direct: abi::Direct::default(),
+            rest, counted: self.counted, appends: self.appends, scope: false, view: 0,
+            flags: if self.frozen() { self.flags & !(READONLY | SEALED | CLOSED) } else { self.flags }, unnamed: false, absent: core::cell::Cell::new(0), absent_at: core::cell::Cell::new(0), made: core::cell::Cell::new(u32::MAX), home: None, fixed: self.fixed.clone(), direct: abi::Direct::default(),
         }
     }
 
@@ -876,9 +918,9 @@ impl Table {
         let (weak_keys, weak_values) = (self.weak & WEAK_KEYS != 0, self.weak & WEAK_VALUES != 0);
         let fixed = self.fixed.as_ref().map_or(&[][..], |f| &f.slots[..]);
         let values = self.items.iter().chain(fixed);
-        let attributes = [&self.proto, &self.name, &self.meta, &self.keys].into_iter()
-            .chain(&self.linear)
-            .chain(&self.hidden);
+        let rest = self.rest.0.iter()
+            .flat_map(|r| [&r.name, &r.meta, &r.keys].into_iter().chain(&r.linear).chain(&r.hidden));
+        let attributes = core::iter::once(&self.proto).chain(rest);
         // Keep ordinary records and dense arrays on the same strong-edge
         // traversal as functions. In particular a resumed slice still
         // counts scalar positions, even though only references are marked.
@@ -961,7 +1003,7 @@ impl Table {
         if let Some(k) = self.map.key_mut(at) {
             // Hidden names are matched by identity, including in an active
             // enumeration. Keep that identity when a constant hits the slot.
-            if k.is_text() && !k.same(text) && !self.hidden.iter().any(|name| name.same(k)) {
+            if k.is_text() && !k.same(text) && !self.rest.hidden.iter().any(|name| name.same(k)) {
                 *k = text.clone();
             }
         }
@@ -1415,6 +1457,29 @@ mod tests {
                 assert_eq!(t.trace(99, usize::MAX, &mut empty), None);
                 assert!(empty.0.is_empty());
             }
+        });
+    }
+
+    #[test]
+    fn a_table_has_its_rare_attributes_from_the_first_change_on() {
+        use crate::managed::dynamic::image::tests::with_module;
+        with_module(|ctx| {
+            let mut t = Table::new(abi::OBJECT);
+            assert!(t.name.is_nil() && t.linear.is_empty() && t.hidden.is_empty() && t.weak == 0 && t.labels == (0, 0));
+            assert!(t.set_weak(0) && t.set_hidden(1, |_| true, false));
+            assert!(t.rest.0.is_none());
+            let name = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let owners = name.payload().unwrap().strong();
+            t.name = name.clone();
+            (t.opaque, t.guard, t.labels) = (true, (3, 4), (5, 6));
+            let copy = t.copy();
+            assert!(copy.name.same(&name));
+            assert_eq!((copy.opaque, copy.guard, copy.labels), (false, (0, 0), (5, 6)));
+            assert_eq!(name.payload().unwrap().strong(), owners + 2);
+            drop((t, copy));
+            assert_eq!(name.payload().unwrap().strong(), owners);
+            // What every table without any reads never changed.
+            assert!(Table::new(abi::CLASS).name.is_nil());
         });
     }
 
