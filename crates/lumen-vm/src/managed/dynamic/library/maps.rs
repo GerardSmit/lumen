@@ -95,6 +95,14 @@ fn as_set(ctx: &Context, v: &Value) -> Res<Value> {
     if v.table_kind() == Some(abi::SET) { Ok(v.clone()) } else { new_set(ctx, snapshot(ctx, v)?) }
 }
 
+/// The keys, values or pairs of a map: a live iterator in a language whose iterators answer with
+/// records, which also tells a program that steps one by hand when it ends, or else a list.
+fn entries_of(ctx: &Context, map: &Value, mode: u32) -> Res<Value> {
+    let entries = ctx.iterate(map, mode)?;
+    if ctx.rules().has(Rules::ITERATOR_RECORDS) { return Ok(entries); }
+    sequence(ctx, drain(ctx, &entries)?)
+}
+
 #[inline(never)]
 fn read(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
     use Intrinsic as I;
@@ -110,9 +118,9 @@ fn read(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         }
         I::MapHas => Ok(Value::bool(ctx.contains(&m, &arg(args, 1))?)),
         I::MapSize => Ok(int_out(ctx, ctx.length(&m)? as i64)),
-        I::MapKeys => sequence(ctx, drain(ctx, &ctx.iterate(&m, 1)?)?),
-        I::MapValues => sequence(ctx, drain(ctx, &ctx.iterate(&m, 0)?)?),
-        I::MapEntries => sequence(ctx, drain(ctx, &ctx.iterate(&m, 2)?)?),
+        I::MapKeys => entries_of(ctx, &m, 1),
+        I::MapValues => entries_of(ctx, &m, 0),
+        I::MapEntries => entries_of(ctx, &m, 2),
         I::MapCopy => {
             if m.table_kind() == Some(abi::SET) { return new_set(ctx, snapshot(ctx, &m)?); }
             let copy = new_empty(ctx, abi::MAP)?;

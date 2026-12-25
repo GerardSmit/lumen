@@ -135,6 +135,24 @@ impl Context {
         }
     }
 
+    /// Where the live bytes of a writable buffer or of a view of one start, and how many they are.
+    #[cfg(feature = "aot-bind")]
+    pub(super) fn byte_window(&self, v: &Value) -> Option<(*mut u8, usize)> {
+        let view = self.typed_info(v);
+        let (buffer, range) = match &view {
+            Some(info) => {
+                let bytes = self.typed_count(info) * info.size();
+                (&info.buffer, Some((if bytes == 0 { 0 } else { info.offset }, bytes)))
+            }
+            None => (v, None),
+        };
+        let mut payload = buffer.payload()?.try_borrow_mut().ok()?;
+        let Kind::Dynamic(Object::Bytes(b)) = &mut payload.kind else { return None };
+        let (offset, len) = range.unwrap_or((0, b.len()));
+        let window = b.get_mut(offset..offset.checked_add(len)?)?;
+        Some((window.as_mut_ptr(), len))
+    }
+
     pub(super) fn typed_make(&self, info: Info) -> Res<Value> {
         let state = Typed {
             #[cfg(target_pointer_width = "64")]

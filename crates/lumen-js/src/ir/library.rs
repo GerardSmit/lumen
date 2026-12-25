@@ -3,7 +3,7 @@
 
 #[cfg(feature = "aot-dynamic")]
 use lumen_vm::aot_abi::dynamic::{
-    self as abi, Hook, Intrinsic as I, ON_BOOL, ON_FIBER, ON_FUNCTION, ON_LIST, ON_MAP, ON_NIL, ON_NULL, ON_NUMBER, ON_OBJECT,
+    self as abi, Hook, Intrinsic as I, ON_BOOL, ON_FIBER, ON_FUNCTION, ON_ITERATOR, ON_LIST, ON_MAP, ON_NIL, ON_NULL, ON_NUMBER, ON_OBJECT,
     ON_BIGINT, ON_BUFFER, ON_PROMISE, ON_REGEX, ON_SET, ON_SYMBOL, ON_TEXT, ON_TYPED,
 };
 #[cfg(feature = "aot-dynamic")]
@@ -187,7 +187,7 @@ pub(super) fn methods() -> Vec<(u8, &'static str, I)> {
         (ON_SET, "difference", I::SetDifference), (ON_SET, "symmetricDifference", I::SetSymmetricDifference),
         (ON_SET, "isSubsetOf", I::SetIsSubset),
         (ON_FIBER, "next", I::IteratorNext), (ON_FIBER, "return", I::IteratorReturn),
-        (ON_FIBER, "throw", I::IteratorThrow),
+        (ON_FIBER, "throw", I::IteratorThrow), (ON_ITERATOR, "next", I::IteratorNext),
         (ON_NUMBER, "toLocaleString", I::ToText), (ON_BOOL, "valueOf", I::ToBool),
         (ON_NUMBER, "toPrecision", I::NumberToPrecision), (ON_NUMBER, "toExponential", I::NumberToExponential),
         (ON_NUMBER, "valueOf", I::NumberOf),
@@ -235,7 +235,7 @@ pub(super) fn hooks() -> Vec<(Hook, &'static str)> {
 pub(super) fn kind_names() -> Vec<(u8, &'static str)> {
     vec![(ON_TEXT, "string"), (ON_NUMBER, "number"), (ON_BOOL, "boolean"), (ON_FUNCTION, "function"),
         (ON_LIST, "object"), (ON_MAP, "object"), (ON_SET, "object"), (ON_OBJECT, "object"),
-        (ON_PROMISE, "object"), (ON_REGEX, "object"), (ON_BUFFER, "object"), (ON_TYPED, "object"), (ON_NIL, "undefined"), (ON_NULL, "null"),
+        (ON_PROMISE, "object"), (ON_ITERATOR, "object"), (ON_REGEX, "object"), (ON_BUFFER, "object"), (ON_TYPED, "object"), (ON_NIL, "undefined"), (ON_NULL, "null"),
         (ON_SYMBOL, "symbol"), (ON_BIGINT, "bigint")]
 }
 
@@ -811,6 +811,7 @@ Object.defineProperties = function (o, props) { for (const k of Object.keys(prop
       return acc;
     },
   };
+  g['\0builtin6'] = g['\0builtin11'];
   g.Iterator = { from(x) { return (function* () { yield* x; })(); } };
 })();
 "#,

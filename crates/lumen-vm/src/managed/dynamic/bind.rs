@@ -138,6 +138,9 @@ pub struct Cx<'s> {
     named: &'s [(Value, Value)],
     desc: &'static FnDesc,
     keep: RefCell<Vec<Box<dyn Any>>>,
+    /// The address, length and writability of the buffer bytes lent to the native.
+    #[cfg(feature = "aot-buffer")]
+    lent: RefCell<Vec<(usize, usize, bool)>>,
 }
 
 static ABSENT: Value = Value::NIL;
@@ -150,6 +153,19 @@ impl Cx<'_> {
         self.keep.borrow_mut().push(b);
         // SAFETY: the box stays in `keep` until the context drops, after the call.
         unsafe { &*p }
+    }
+
+    /// Lend buffer bytes until the call returns: any number of readers, or one writer.
+    #[cfg(feature = "aot-buffer")]
+    fn lend(&self, (start, len): (*mut u8, usize), write: bool, at: Slot) -> Result<(*mut u8, usize), u32> {
+        let mut lent = self.lent.borrow_mut();
+        let from = start as usize;
+        if lent.iter().any(|&(other, n, written)| (write || written) && from < other + n && other < from + len) {
+            let why = "another argument of the call uses the same bytes";
+            return status_of(self.context.argument_error::<()>(abi::DOMAIN, self.position(at), why));
+        }
+        lent.push((from, len, write));
+        Ok((start, len))
     }
 
     fn callee(&self) -> Value { native_word(self.bits) }
@@ -265,7 +281,10 @@ impl Context {
             _ if item.desc.role.has_receiver() => (&ABSENT, args),
             _ => (&NOTHING, args),
         };
-        let cx = Cx { context: self, view, bits, args, this, named, desc: item.desc, keep: RefCell::new(Vec::new()) };
+        let cx = Cx { context: self, view, bits, args, this, named, desc: item.desc, keep: RefCell::new(Vec::new()),
+            #[cfg(feature = "aot-buffer")]
+            lent: RefCell::new(Vec::new()),
+        };
         (item.entry)(&cx)
     }
 
@@ -473,10 +492,25 @@ impl Host for Compiled {
         }
     }
     fn to_bytes<'c>(cx: &'c Cx<'_>, v: &'c Value, at: Slot) -> Result<&'c [u8], u32> {
+        #[cfg(feature = "aot-buffer")]
+        if let Some(window) = cx.context.byte_window(v) {
+            let (start, len) = cx.lend(window, false, at)?;
+            // SAFETY: the window lies in the live bytes of a buffer the argument keeps alive. Nothing
+            // resizes or writes it before the call returns: the conversions that can run the program
+            // come before those of buffers, a native cannot call the program, and `lend` refuses
+            // another argument that may write these bytes.
+            return Ok(unsafe { core::slice::from_raw_parts(start, len) });
+        }
         let Some(text) = cx.context.text_of(v) else { return Err(cx.type_error(v, at, "bytes")) };
         Ok(cx.keep(text).bytes())
     }
     fn to_bytes_mut<'c>(cx: &'c Cx<'_>, v: &'c Value, at: Slot) -> Result<&'c mut [u8], u32> {
+        #[cfg(feature = "aot-buffer")]
+        if let Some(window) = cx.context.byte_window(v) {
+            let (start, len) = cx.lend(window, true, at)?;
+            // SAFETY: as in `to_bytes`, and `lend` refuses any other argument over these bytes.
+            return Ok(unsafe { core::slice::from_raw_parts_mut(start, len) });
+        }
         Err(cx.type_error(v, at, "a writable buffer"))
     }
     fn to_byte_vec(cx: &Cx<'_>, v: &Value, at: Slot) -> Result<Vec<u8>, u32> {
@@ -582,6 +616,8 @@ impl RecordHost for Compiled {
                 Some(kind) if cx.view.reads(kind) => Sort::Record,
                 #[cfg(feature = "aot-bigint")]
                 _ if cx.context.is_big(v) => Sort::BigInt,
+                #[cfg(feature = "aot-buffer")]
+                _ if cx.context.byte_window(v).is_some() => Sort::Bytes,
                 _ => Sort::Other,
             },
         }
@@ -720,6 +756,44 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "aot-buffer")]
+    #[test]
+    fn typed_views_lend_their_live_bytes_to_one_writer_or_many_readers() {
+        use lumen_common::buffer::ElemKind;
+        static DESC: FnDesc = FnDesc {
+            name: "fill", explicit: None, renames: &[], only: &[], skip: &[], hints: &[], owner: lumen_bind::Owner::None,
+            role: Role::Function, doc: None, params: &[], max_pos: 0, min_pos: 0,
+            flags: 0, needs: lumen_bind::Caps::NONE, rust_signature: "", scalar: None, raw: None, ret: || lumen_bind::Ty::Any,
+        };
+        with_names(Rules(0), &[], |ctx| {
+            let call = || Cx {
+                context: ctx, view: View::new(b"some", abi::OBJECT, true, true).unwrap(), bits: abi::BOUND_NATIVE,
+                args: &[], this: &NOTHING, named: &[], desc: &DESC, keep: RefCell::new(Vec::new()), lent: RefCell::new(Vec::new()),
+            };
+            let buffer = ctx.object(Object::Bytes((0..12).collect::<Vec<u8>>().into())).unwrap();
+            let view = |offset, len| ctx.typed_make(super::super::typed::Info {
+                buffer: buffer.clone(), offset, len, kind: ElemKind::U16, flags: 0, proto: Value::NIL,
+            }).unwrap();
+            let (middle, end, all) = (view(4, 2), view(8, 2), view(0, 6));
+            let at = Slot::arg(0);
+
+            let cx = call();
+            assert_eq!(Compiled::to_bytes(&cx, &middle, at).unwrap(), [4, 5, 6, 7]);
+            assert_eq!(Compiled::to_bytes(&cx, &buffer, at).unwrap().len(), 12);
+            assert!(Compiled::kind(&cx, &middle) == Sort::Bytes && Compiled::kind(&cx, &buffer) == Sort::Bytes);
+            assert!(Compiled::to_bytes_mut(&cx, &end, at).is_err(), "readers hold these bytes");
+
+            let cx = call();
+            Compiled::to_bytes_mut(&cx, &middle, at).unwrap().fill(9);
+            assert_eq!(Compiled::to_bytes(&cx, &end, at).unwrap(), [8, 9, 10, 11]);
+            assert!(Compiled::to_bytes(&cx, &all, at).is_err(), "a writer holds some of these bytes");
+
+            let cx = call();
+            assert_eq!(Compiled::to_bytes(&cx, &all, at).unwrap()[3..9], [3, 9, 9, 9, 9, 8]);
+            assert!(Compiled::to_bytes(&cx, &view(12, 1), at).is_err() || Compiled::to_bytes(&cx, &view(12, 1), at).unwrap().is_empty());
+        });
+    }
+
     #[test]
     fn record_results_binding_preserves_required_nil_defaulted_and_named_arguments() {
         use lumen_bind::{Mode, Owner, Param, ParamKind, Ty};
@@ -739,6 +813,8 @@ mod tests {
             let mut cx = Cx {
                 context: ctx, view: View::new(b"some", abi::OBJECT, true, true).unwrap(), bits: abi::BOUND_NATIVE,
                 args: &args, this: &NOTHING, named: &[], desc: &REQUIRED, keep: RefCell::new(Vec::new()),
+                #[cfg(feature = "aot-buffer")]
+                lent: RefCell::new(Vec::new()),
             };
             let full = Compiled::bind::<2>(&cx).unwrap();
             assert!(core::ptr::eq(full[0].unwrap(), &args[0]) && core::ptr::eq(full[1].unwrap(), &args[1]));
