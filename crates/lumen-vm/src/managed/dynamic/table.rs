@@ -27,7 +27,7 @@ pub use cursor::Cursor;
 pub use functions::{Extras, ExtrasBox, Function};
 pub use services::*;
 pub(in crate::managed::dynamic) use births::Births;
-pub(in crate::managed::dynamic) use images::Images;
+pub(in crate::managed::dynamic) use images::{burial, Images};
 pub(in crate::managed::dynamic) use known::Known;
 pub(in crate::managed::dynamic) use lookups::Lookups;
 pub(in crate::managed) use placed::{slab_budget, InSlot, NewTable, TableBox, TABLE_SLOTS};

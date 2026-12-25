@@ -605,7 +605,7 @@ impl Activations {
         let stack = abi::CallStack {
             cells: 0, top: 0, end: 0, frames: 0, depth: 0, room: 0, budget: 0, sites: 0, site_count: 0, marked: 0, constants: 0,
             methods: 0, method_count: 0, changes: table::changes_address(),
-            globals: 0, global_count: 0, writes: table::writes_address(), rules: 0, callees: 0, result: 0, lookups: 0, lookup_mask: 0, births: 0, closures: 0, literals: 0, literal_count: 0,
+            globals: 0, global_count: 0, writes: table::writes_address(), rules: 0, callees: 0, result: 0, lookups: 0, lookup_mask: 0, births: 0, closures: 0, literals: 0, literal_count: 0, burial: table::burial(),
         };
         Self {
             stack: core::cell::UnsafeCell::new(stack), records: core::cell::UnsafeCell::new(Vec::new()),

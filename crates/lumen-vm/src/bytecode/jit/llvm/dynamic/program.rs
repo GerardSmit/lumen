@@ -231,7 +231,19 @@ impl Build<'_> {
         site
     }
 
+    /// A function that does what `service` does.
     pub(super) fn service(&mut self, b: &mut FunctionBuilder<'_>, refs: &mut Refs, service: Service) -> Result<FuncRef, String> {
+        // One of the module does what most of the calls are for.
+        if matches!(service, Service::Clear) { return body::released::release(self, b, refs); }
+        self.runtime(b, refs, service)
+    }
+
+    /// [`Service::Clear`] of the runtime.
+    pub(super) fn clear(&mut self, b: &mut FunctionBuilder<'_>, refs: &mut Refs) -> Result<FuncRef, String> {
+        self.runtime(b, refs, Service::Clear)
+    }
+
+    fn runtime(&mut self, b: &mut FunctionBuilder<'_>, refs: &mut Refs, service: Service) -> Result<FuncRef, String> {
         use Type::{I32, I64};
         let sig = Signature::new(vec![I64, I64, I32, I32, I32, I32], vec![I32]);
         self.import(b, refs, SERVICE + service as u32, service.symbol(), sig, &[(0, 1), (1, 8)], None)

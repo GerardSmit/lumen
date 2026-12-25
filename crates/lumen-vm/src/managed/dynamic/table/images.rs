@@ -39,6 +39,36 @@ impl Images {
     }
 }
 
+/// Where things lie in tables and functions, from their views.
+const LAYOUT: abi::Burial = {
+    use core::mem::{offset_of, size_of};
+    assert!(offset_of!(Table, direct) == 0 && offset_of!(Function, captures) == 0);
+    abi::Burial {
+        chunk: 0, free: 0, left: 0, used: 0, pushed: 0, most: 0,
+        elements: (offset_of!(Table, items) + size_of::<usize>()) as u32, entries: offset_of!(Table, map) as u32,
+        rest: offset_of!(Table, rest) as u32, proto: offset_of!(Table, proto) as u32,
+        extras: offset_of!(Function, extras) as u32, properties: offset_of!(Function, fields) as u32,
+        captures: size_of::<Function>() as u32,
+    }
+};
+
+#[cfg(all(target_pointer_width = "64", not(feature = "hosted"), not(feature = "aot-observe")))]
+static BURIAL: abi::Burial = {
+    let slot = crate::heap::SlotReturn::of::<Payload>();
+    abi::Burial {
+        chunk: slot.chunk as u64, free: slot.free as u32, left: slot.left as u32, used: slot.used as u32,
+        pushed: slot.pushed as u32, most: slot.most as u32, ..LAYOUT
+    }
+};
+
+/// The address of the [`abi::Burial`] for compiled code, zero where the heap keeps more about its objects than that.
+pub(in crate::managed::dynamic) fn burial() -> u64 {
+    #[cfg(all(target_pointer_width = "64", not(feature = "hosted"), not(feature = "aot-observe")))]
+    return core::ptr::from_ref(&BURIAL) as usize as u64;
+    #[cfg(not(all(target_pointer_width = "64", not(feature = "hosted"), not(feature = "aot-observe"))))]
+    { let _ = LAYOUT; 0 }
+}
+
 impl Context {
     /// Let compiled code make the next records with the names that have the number `n`, like `made`, which got them
     /// with `count` values just now and which nothing else knows of.
@@ -64,6 +94,38 @@ mod tests {
         // SAFETY: the words outlive the use of the registers.
         let r = unsafe { Regs::new(cells.as_mut_ptr().cast()) };
         ctx.t_new_shaped(abi::OBJECT, keys.len(), &r, 0).unwrap().unwrap()
+    }
+
+    /// The word at `offset` from the view of the object `v`.
+    fn behind(v: &Value, offset: u32) -> u64 {
+        let view = v.payload().unwrap().borrow().view;
+        // SAFETY: a word of the table or the function of a live object.
+        unsafe { ((view as usize + offset as usize) as *const u64).read() }
+    }
+
+    #[test]
+    fn what_makes_an_object_more_than_a_record_shows_where_compiled_code_looks() {
+        with_names(rules(), &["x", "y"], |ctx| {
+            let proto = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let on = make(ctx, &[0, 1], &Value::int(1));
+            let more = |v: &Value| [LAYOUT.elements, LAYOUT.entries, LAYOUT.rest].map(|at| behind(v, at) != 0);
+            assert_eq!(more(&on), [false; 3]);
+            ctx.t_set_prototype(&on, proto.clone()).unwrap();
+            assert_eq!((behind(&on, LAYOUT.proto) as u32, behind(&on, LAYOUT.proto + abi::BITS_OFFSET)), (abi::REF, proto.word().bits));
+            on.with_table(|t| t.weak = WEAK_KEYS).unwrap();
+            assert_eq!(more(&on), [false, false, true]);
+            assert!(more(&ctx.new_list(abi::LIST, vec![Value::int(1)]).unwrap())[0]);
+            let other = make(ctx, &[0], &Value::int(1));
+            ctx.t_hide(&other, ctx.constant(0), true).unwrap();
+            assert!(more(&other)[1] || more(&other)[2]);
+
+            let f = ctx.new_function(0, 1, ExtrasBox::default()).unwrap();
+            assert_eq!(behind(&f, LAYOUT.extras), 0);
+            assert_eq!(f.with_function(|g| g.captures.data), Some(f.payload().unwrap().borrow().view + u64::from(LAYOUT.captures)));
+            f.change_function(|g| { g.fields = proto.clone(); g.defaults.push(Value::int(1)); }).unwrap();
+            assert_ne!(behind(&f, LAYOUT.extras), 0);
+            assert_eq!(behind(&f, LAYOUT.properties + abi::BITS_OFFSET), proto.word().bits);
+        });
     }
 
     #[test]
