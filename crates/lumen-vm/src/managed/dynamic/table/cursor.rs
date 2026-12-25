@@ -828,7 +828,7 @@ impl Context {
             }
             Cursor::Entries { source, array, cursor, mode, size } => {
                 if *size != usize::MAX && source.read_table(|t| t.items.len() + t.entries()) != Some(*size) {
-                    return self.t_changed(source.table_kind() == Some(abi::SET));
+                    return self.t_step_changed(source.table_kind() == Some(abi::SET));
                 }
                 let (from, mode) = (*array, *mode);
                 let found = source.read_table(|t| (t.kind, entry_from(t, from, cursor, base)));
@@ -838,7 +838,7 @@ impl Context {
                 };
                 *array = next;
                 let source = source.clone();
-                self.t_entry(kind, mode, key, prop, || source).map(Some)
+                self.t_step_entry(kind, mode, key, prop, || source).map(Some)
             }
             Cursor::Indexed { source, next, pairs } => {
                 let Some(value) = indexed_from(source, *next) else {
@@ -967,12 +967,12 @@ impl Context {
     }
 
     #[cold]
-    fn t_changed<T>(&self, set: bool) -> Res<T> {
+    fn t_step_changed<T>(&self, set: bool) -> Res<T> {
         self.raise_with(abi::CHANGED, if set { abi::MSG_CHANGED_UNIQUE } else { abi::MSG_CHANGED_KEYED }, Vec::new())
     }
 
     /// What a cursor in `mode` yields for an entry of a table of `kind`.
-    fn t_entry(&self, kind: u32, mode: Mode, key: Value, prop: Prop, source: impl FnOnce() -> Value) -> Res<Yield> {
+    fn t_step_entry(&self, kind: u32, mode: Mode, key: Value, prop: Prop, source: impl FnOnce() -> Value) -> Res<Yield> {
         let set = kind == abi::SET;
         let key = if set || kind == abi::MAP && mode != Mode::Values { self.collection_key(key) } else { key };
         if mode == Mode::Keys || set {
@@ -1014,11 +1014,11 @@ impl Context {
                     (t.kind, same.then(|| entry_from(t, from, &mut cursor, base)))
                 }));
                 let Some((kind, step)) = found else { return done() };
-                let Some(step) = step else { return self.t_changed(kind == abi::SET) };
+                let Some(step) = step else { return self.t_step_changed(kind == abi::SET) };
                 let Some((next, key, prop)) = step else { return done() };
                 r.set(at, Value::int(next as i64));
                 r.set(at + 1, Value::int(cursor as i64));
-                self.t_entry(kind, mode, key, prop, || r.get(b)).map(Some)
+                self.t_step_entry(kind, mode, key, prop, || r.get(b)).map(Some)
             }
             Held::Indexed(pairs) => {
                 let Some(value) = r.peek(b, |v| indexed_from(v, from)) else { return done() };
