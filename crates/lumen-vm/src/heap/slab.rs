@@ -363,6 +363,15 @@ pub(super) unsafe fn owned_by<T>(p: *const GcBox<T>, counters: &RealmCounters) -
     core::ptr::eq((*chunk_of(p)).left, &counters.left)
 }
 
+/// The queue that [`drops`] gives, without a count of its own.
+///
+/// # Safety
+/// The slot is still held by its implicit weak reference, and stays so for `'a`.
+#[cfg(not(feature = "hosted"))]
+pub(super) unsafe fn queue<'a, T>(p: *const GcBox<T>) -> &'a Drops<T> {
+    &(*chunk_of(p)).drops
+}
+
 /// # Safety
 /// The slot is still held by its implicit weak reference.
 #[cfg(not(feature = "hosted"))]

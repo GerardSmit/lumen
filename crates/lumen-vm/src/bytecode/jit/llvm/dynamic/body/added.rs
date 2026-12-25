@@ -99,6 +99,12 @@ fn emit_add(b: &mut FunctionBuilder<'_>, removes: bool) {
     b.store(MemKind::I64, grown, held, abi::GROWN_SHAPE_OFFSET);
     b.store(MemKind::I64, grown, count, abi::GROWN_COUNT_OFFSET);
     b.store(MemKind::I64, view, to, field(offset_of!(abi::Direct, shape)));
+    // An object that has its fields in its slot tells their shape there, too.
+    let object = b.load(MemKind::I64, object, abi::BITS_OFFSET as i32);
+    let own = b.load(MemKind::I64, object, abi::RECORD_SHAPE as i32);
+    let here = b.icmp(IntCC::Ne, own, zero);
+    let own = b.select(here, to, zero);
+    b.store(MemKind::I64, object, own, abi::RECORD_SHAPE as i32);
     // The object's own functions may be others now.
     #[cfg(target_pointer_width = "64")]
     b.store(MemKind::I32, view, none, field(offset_of!(abi::Direct, own_native)));
@@ -178,6 +184,17 @@ mod tests {
         assert_eq!((get(&m, GROWN), get(&m, GROWN + abi::GROWN_COUNT_OFFSET as usize)), (AFTER | abi::GROWN_LASTING, 2));
         assert_eq!(get(&m, VIEW + offset_of!(abi::Direct, shape)), AFTER);
         assert_eq!(get(&m, VIEW + offset_of!(abi::Direct, own_native)) as u32, 0);
+    }
+
+    #[test]
+    fn an_object_tells_the_next_shape_only_where_it_told_one() {
+        let own = BOX + abi::RECORD_SHAPE as usize;
+        for (before, after) in [(BEFORE, AFTER), (0, 0)] {
+            let mut m = memory();
+            put(&mut m, own, before);
+            let (stored, m) = add(false, m);
+            assert_eq!((stored, get(&m, own)), (1, after));
+        }
     }
 
     #[test]

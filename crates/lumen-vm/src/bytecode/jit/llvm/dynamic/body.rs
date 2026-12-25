@@ -1879,6 +1879,11 @@ impl Lower<'_, '_, '_> {
     /// The same lasting shape has the same slot bounds. Reload its current
     /// storage, since replacing a field need not change the shape.
     pub(super) fn cached_slot(&mut self, on: u32, site: u32, writes: bool, slow: Block) -> Value {
+        if !writes {
+            let object = self.object(on, slow);
+            let fields = borrowed::fields(&mut self.b, object, slow);
+            return borrowed::cached_field(&mut self.b, self.ctx, fields, site, slow);
+        }
         let (view, slot) = self.field_cache(on, site, slow);
         borrowed::slot(&mut self.b, view, slot, writes, slow)
     }
@@ -1909,9 +1914,9 @@ impl Lower<'_, '_, '_> {
         }
         let site = self.build.field_site(self.unit, pc);
         let miss = self.b.create_block();
-        let view = borrowed::view(&mut self.b, at, miss);
-        let pos = borrowed::field_cache(&mut self.b, self.ctx, view, site, miss);
-        let word = borrowed::slot(&mut self.b, view, pos, false, miss);
+        let object = borrowed::object(&mut self.b, at, miss);
+        let fields = borrowed::fields(&mut self.b, object, miss);
+        let word = borrowed::cached_field(&mut self.b, self.ctx, fields, site, miss);
         self.typed_read(dst, temp, word, pc + 1)?;
         self.read_slot(dst, word, None, Some(miss))?;
         if dst != temp && !self.known_plain(temp) { self.release_entering(&[temp])?; }
@@ -2561,11 +2566,16 @@ impl Lower<'_, '_, '_> {
         self.b.switch_to_block(next);
     }
 
-    /// The view of the object in a register, see [`abi::Direct`].
-    fn view(&mut self, r: u32, slow: Block) -> Value {
+    /// The address of the object in a register.
+    fn object(&mut self, r: u32, slow: Block) -> Value {
         let is_object = self.has_tag(r, abi::REF);
         self.check(is_object, slow);
-        let object = self.bits(MemKind::I64, r);
+        self.bits(MemKind::I64, r)
+    }
+
+    /// The view of the object in a register, see [`abi::Direct`].
+    fn view(&mut self, r: u32, slow: Block) -> Value {
+        let object = self.object(r, slow);
         self.b.load(MemKind::I64, object, abi::VIEW_OFFSET as i32)
     }
 

@@ -13,6 +13,7 @@ mod cursor;
 mod items;
 mod keys;
 mod known;
+mod placed;
 mod proto;
 mod sequence;
 mod services;
@@ -20,6 +21,7 @@ mod services;
 pub use cursor::Cursor;
 pub use services::*;
 pub(in crate::managed::dynamic) use known::Known;
+pub(in crate::managed) use placed::{slab_budget, NewTable, TableBox, TABLE_SLOTS};
 pub(in crate::managed::dynamic) use proto::GUARD_CALL;
 
 /// A stored property: a plain value, or a getter and setter pair.
@@ -49,22 +51,91 @@ impl Prop {
 pub const WEAK_KEYS: u8 = 1;
 pub const WEAK_VALUES: u8 = 2;
 
-pub struct Table {
-    pub kind: u32,
-    /// Elements of lists, tuples and value types, and the dense array part of
-    /// a map whose keys count from one.
-    pub items: Items,
-    map: Entries,
-    /// The prototype of an object, the first base of a class, or the
-    /// metatable of a map.
-    pub proto: Value,
+/// What few tables have: a table has it in a box of its own from the first change on, and reads as
+/// [`Rest::NONE`] before.
+#[derive(Clone)]
+pub struct Rest {
     /// The name of a class.
     pub name: Value,
     /// The ancestors of a class in resolution order, without the class itself.
     pub linear: Vec<Value>,
+    /// For a class: the table whose roles apply to the class itself, or NIL.
+    pub meta: Value,
+    /// A list of the callables that hash and compare the keys, or NIL for the default rules.
+    pub keys: Value,
+    /// The type codes a program labelled the keys and the values with. A labelled list or map keeps the class of its elements in `name`.
+    pub labels: (u32, u32),
+    /// The stored keys of properties that enumeration skips.
+    hidden: Vec<Value>,
     pub weak: u8,
     /// An object that is only an identity and a prototype, named apart in the kind names.
     pub opaque: bool,
+    /// The guard bits of the roles this table holds as a prototype, and the epoch they were read at.
+    pub guard: (u32, u8),
+}
+
+impl Rest {
+    const NONE: Self = Self {
+        name: Value::NIL, linear: Vec::new(), meta: Value::NIL, keys: Value::NIL, labels: (0, 0), hidden: Vec::new(),
+        weak: 0, opaque: false, guard: (0, 0),
+    };
+}
+
+static NONE: Rest = Rest::NONE;
+
+/// The [`Rest`] of a table, of which a table without any owns nothing.
+#[derive(Clone, Default)]
+pub struct RestBox(Option<Box<Rest>>);
+
+impl core::ops::Deref for RestBox {
+    type Target = Rest;
+    #[inline]
+    fn deref(&self) -> &Rest { match &self.0 { Some(rest) => rest, None => &NONE } }
+}
+
+impl core::ops::DerefMut for RestBox {
+    fn deref_mut(&mut self) -> &mut Rest { self.0.get_or_insert_with(|| Box::new(Rest::NONE)) }
+}
+
+/// The attributes in [`Rest`] read and write as fields of the table. Writing one makes the box, so a
+/// write that would change nothing is better left out.
+impl core::ops::Deref for Table {
+    type Target = Rest;
+    #[inline]
+    fn deref(&self) -> &Rest { &self.rest }
+}
+
+impl core::ops::DerefMut for Table {
+    fn deref_mut(&mut self) -> &mut Rest { &mut self.rest }
+}
+
+/// What compiled code follows comes first, next to the fields in the slot of the object.
+#[repr(C)]
+pub struct Table {
+    direct: abi::Direct,
+    /// The fixed fields of an instance of a class with a layout. On such a class it only holds the shape its instances get.
+    fixed: Option<Fixed>,
+    /// The prototype of an object, the first base of a class, or the
+    /// metatable of a map.
+    pub proto: Value,
+    /// Elements of lists, tuples and value types, and the dense array part of
+    /// a map whose keys count from one.
+    pub items: Items,
+    map: Entries,
+    rest: RestBox,
+    /// The hooks, one bit each, this table was found not to hold as own fields since it last changed.
+    pub absent: core::cell::Cell<u64>,
+    /// The shape compiled code saw when `absent` was noted. A field added in place leads to
+    /// another one, which ends what was noted.
+    absent_at: core::cell::Cell<u64>,
+    /// For a class: where the construction of its instances was kept last, or `u32::MAX`.
+    pub(super) made: core::cell::Cell<u32>,
+    pub kind: u32,
+    /// Bits the program sets on a table: [`CLOSED`] and [`HAS_MEMBERS`].
+    pub flags: u8,
+    /// How [`Table::expose`] described the elements last, as `VIEW_` bits, for
+    /// [`Table::expose_items`].
+    view: u8,
     /// A map whose length is the number of elements of its array part, as the program's rules say.
     pub(super) counted: bool,
     /// A map whose array part grows by one more element at its end with no hook in the way, as the
@@ -73,37 +144,10 @@ pub struct Table {
     /// The table of the globals: every change to it counts in [`writes`], and compiled code
     /// stores in none of its fields.
     pub(super) scope: bool,
-    /// How [`Table::expose`] described the elements last, as `VIEW_` bits, for
-    /// [`Table::expose_items`].
-    view: u8,
-    /// For a class: the table whose roles apply to the class itself, or NIL.
-    pub meta: Value,
-    /// Bits the program sets on a table: [`CLOSED`] and [`HAS_MEMBERS`].
-    pub flags: u8,
-    /// The guard bits of the roles this table holds as a prototype, and the epoch they were read at.
-    pub guard: (u32, u8),
     /// No entry is named like a method of the library or a hook: found by a look at the keys, and kept
     /// while entries of other names come and go. See [`Context::t_quick_store`].
     #[cfg_attr(not(target_pointer_width = "64"), allow(dead_code))]
     pub(super) unnamed: bool,
-    /// The hooks, one bit each, this table was found not to hold as own fields since it last changed.
-    pub absent: core::cell::Cell<u64>,
-    /// The shape compiled code saw when `absent` was noted. A field added in place leads to
-    /// another one, which ends what was noted.
-    absent_at: core::cell::Cell<u64>,
-    /// For a class: where the construction of its instances was kept last, or `u32::MAX`.
-    pub(super) made: core::cell::Cell<u32>,
-    /// Where this table goes to be used again when its object dies.
-    home: Option<NonNull<Spares>>,
-    /// A list of the callables that hash and compare the keys, or NIL for the default rules.
-    pub keys: Value,
-    /// The type codes a program labelled the keys and the values with. A labelled list or map keeps the class of its elements in `name`.
-    pub labels: (u32, u32),
-    /// The stored keys of properties that enumeration skips.
-    hidden: Vec<Value>,
-    /// The fixed fields of an instance of a class with a layout. On such a class it only holds the shape its instances get.
-    fixed: Option<Fixed>,
-    direct: abi::Direct,
 }
 
 /// The entries of a table past its fields of a shape, apart until the first is added: most
@@ -170,6 +214,9 @@ pub(super) enum Declared {
     Object(Rc<[Value]>),
 }
 
+/// The fields an object that starts without any has room for in its slot.
+const FIRST_ROOM: usize = 4;
+
 /// The most names a shape grows to. A table with more keeps its fields in the hashed part.
 const MAX_GROWN: usize = 64;
 /// The most names all shapes grown from one root hold together. Every shape has its own copy of its names,
@@ -233,9 +280,6 @@ impl Shape {
 pub(super) struct Held(u64);
 
 impl Held {
-    /// No shape. Only a spare table has it, which gets another before anything looks at it.
-    const NONE: Self = Self(abi::GROWN_LASTING);
-
     pub(super) fn of(shape: &Rc<Shape>) -> Self {
         if shape.grows() { return Self(Rc::as_ptr(shape) as usize as u64 | abi::GROWN_LASTING); }
         Self(Rc::into_raw(shape.clone()) as usize as u64)
@@ -298,11 +342,6 @@ impl Fixed {
     /// The part a class with a layout has: the shape alone.
     pub(super) fn bare(shape: &Rc<Shape>) -> Self { Self { shape: Held::of(shape), slots: Items::new() } }
 
-    /// The slots of a table that grows its fields from `root`, with room for `room` of them.
-    pub(super) fn grown(root: &Rc<Shape>, room: usize) -> Option<Self> {
-        Self::with_room(Held::of(root), room)
-    }
-
     /// Advance only when the new value and its slot can both be committed.
     fn append(&mut self, next: &Rc<Shape>, value: Value) -> Result<usize, Value> {
         let at = self.slots.len();
@@ -313,101 +352,12 @@ impl Fixed {
     }
 
     /// Reserve all slots before taking ownership of any field values.
+    #[cfg(test)]
     pub(super) fn filled(shape: Rc<Shape>, values: impl ExactSizeIterator<Item = Value>) -> Option<Self> {
         if values.len() != shape.names.len() { return None; }
         let mut fixed = Self::with_room(Held::of(&shape), values.len())?;
         fixed.slots.extend(values);
         Some(fixed)
-    }
-}
-
-/// A table in one block of memory with room behind it for its first fields.
-pub(in crate::managed) struct TableBox {
-    table: NonNull<Table>,
-    /// How many fields fit behind the table.
-    room: u32,
-}
-
-impl TableBox {
-    const FIELDS: usize = core::mem::size_of::<Table>().next_multiple_of(core::mem::align_of::<Value>());
-    const _ALIGNED: () = assert!(core::mem::align_of::<Table>() >= core::mem::align_of::<Value>());
-
-    fn layout(room: usize) -> Option<core::alloc::Layout> {
-        let () = Self::_ALIGNED;
-        let bytes = room.checked_mul(core::mem::size_of::<Value>())?.checked_add(Self::FIELDS)?;
-        core::alloc::Layout::from_size_align(bytes, core::mem::align_of::<Table>()).ok()
-    }
-
-    /// `table` in a block of its own. None when memory ran out.
-    pub(in crate::managed::dynamic) fn new(table: Table) -> Option<Self> { Self::with_room(table, 0) }
-
-    fn with_room(table: Table, room: usize) -> Option<Self> {
-        // SAFETY: a table has a size.
-        let at = NonNull::new(unsafe { alloc::alloc::alloc(Self::layout(room)?) })?.cast::<Table>();
-        // SAFETY: a new block, large and aligned enough for a table.
-        unsafe { at.as_ptr().write(table) };
-        Some(Self { table: at, room: room as u32 })
-    }
-
-    /// A new table of `kind` without a shape yet, with room for `room` fields.
-    fn fielded(kind: u32, room: usize) -> Option<Self> {
-        let room = room.min(MAX_GROWN);
-        let mut new = Self::with_room(Table::new(kind), room)?;
-        if room != 0 {
-            // SAFETY: the memory behind the table, which is there as long as the table and used for this alone.
-            let slots = unsafe {
-                Items::in_place(NonNull::new_unchecked(new.table.as_ptr().cast::<u8>().add(Self::FIELDS).cast::<Value>()), room)
-            };
-            new.fixed = Some(Fixed { shape: Held::NONE, slots });
-        }
-        Some(new)
-    }
-}
-
-impl core::ops::Deref for TableBox {
-    type Target = Table;
-    fn deref(&self) -> &Table {
-        // SAFETY: this owns the table.
-        unsafe { self.table.as_ref() }
-    }
-}
-
-impl core::ops::DerefMut for TableBox {
-    fn deref_mut(&mut self) -> &mut Table {
-        // SAFETY: as above, borrowed uniquely.
-        unsafe { self.table.as_mut() }
-    }
-}
-
-impl Drop for TableBox {
-    fn drop(&mut self) {
-        // SAFETY: the table is dropped once, here, and the block has the layout it was asked for with. Fields
-        // that lie in it go with the table.
-        unsafe {
-            self.table.as_ptr().drop_in_place();
-            if let Some(layout) = Self::layout(self.room as usize) { alloc::alloc::dealloc(self.table.as_ptr().cast(), layout); }
-        }
-    }
-}
-
-/// Emptied tables of dead objects, each with the storage its fields had, for the next objects.
-/// They live in the context, which outlives every object of its heap.
-#[derive(Default)]
-pub(in crate::managed) struct Spares(core::cell::RefCell<Vec<TableBox>>);
-
-impl Spares {
-    /// How many are kept.
-    const KEPT: usize = match crate::heap::PROFILE {
-        crate::heap::Profile::Standard => 256,
-        crate::heap::Profile::Embedded => 128,
-        crate::heap::Profile::Minimal => 8,
-    };
-
-    pub(super) fn take(&self) -> Option<TableBox> { self.0.borrow_mut().pop() }
-
-    fn keep(&self, table: TableBox) {
-        let mut kept = self.0.borrow_mut();
-        if kept.len() < Self::KEPT && kept.try_reserve(1).is_ok() { kept.push(table); }
     }
 }
 
@@ -499,8 +449,8 @@ const MAX_GAP: usize = 1 << 24;
 impl Table {
     pub fn new(kind: u32) -> Self {
         Self {
-            kind, items: Items::new(), map: Entries::default(), proto: Value::NIL, name: Value::NIL,
-            linear: Vec::new(), weak: 0, opaque: false, counted: false, appends: false, scope: false, view: 0, meta: Value::NIL, flags: 0, guard: (0, 0), unnamed: false, absent: core::cell::Cell::new(0), absent_at: core::cell::Cell::new(0), made: core::cell::Cell::new(u32::MAX), home: None, keys: Value::NIL, labels: (0, 0), hidden: Vec::new(), fixed: None, direct: abi::Direct::default(),
+            kind, items: Items::new(), map: Entries::default(), proto: Value::NIL, rest: RestBox::default(),
+            counted: false, appends: false, scope: false, view: 0, flags: 0, unnamed: false, absent: core::cell::Cell::new(0), absent_at: core::cell::Cell::new(0), made: core::cell::Cell::new(u32::MAX), fixed: None, direct: abi::Direct::default(),
         }
     }
 
@@ -522,55 +472,7 @@ impl Table {
         self.absent_at.set(self.direct.shape);
     }
 
-    /// Name the place this table goes to when its object dies.
-    pub(super) fn belongs(&mut self, home: &Spares) { self.home = Some(NonNull::from(home)); }
-
-    /// Whether this table, of an object that dies, holds nothing but a prototype and fields in
-    /// slots, so that [`Table::retire`] can empty it.
-    #[inline]
-    pub(in crate::managed) fn recyclable(&self) -> bool {
-        self.home.is_some() && matches!(self.kind, abi::OBJECT | abi::MAP)
-            && self.fixed.as_ref().is_some_and(|f| f.slots.capacity() <= MAX_GROWN)
-            && self.map.0.is_none() && self.items.capacity() == 0 && self.linear.capacity() == 0 && self.hidden.capacity() == 0
-            && self.weak == 0 && !self.scope && self.name.is_nil() && self.meta.is_nil() && self.keys.is_nil()
-    }
-
-    /// Release what a [recyclable](Table::recyclable) table owns but its storage, and keep that for
-    /// another object.
-    pub(in crate::managed) fn retire(mut table: TableBox) {
-        drop(core::mem::take(&mut table.proto));
-        if let Some(f) = &mut table.fixed {
-            // No reference finds the table any more, so nothing sees a slot of a dropped value.
-            f.shape = Held::NONE;
-            f.slots.empty();
-        }
-        // SAFETY: the context that holds the spare tables outlives the objects of its heap.
-        if let Some(home) = table.home { unsafe { home.as_ref() }.keep(table); }
-    }
-
-    /// Make a spare table one of `kind` as [`Table::new`] makes it, but for the room of its fields.
-    /// The caller gives it a shape.
-    pub(super) fn renew(&mut self, kind: u32) {
-        self.kind = kind;
-        (self.opaque, self.counted, self.appends, self.unnamed, self.view) = (false, false, false, false, 0);
-        (self.flags, self.guard, self.labels) = (0, (0, 0), (0, 0));
-        self.absent.set(0);
-        self.made.set(u32::MAX);
-        // The view is that of the dead object until the table is described again, which it is before
-        // anything looks at it.
-    }
-
-    /// A table without fields yet, not placed in an object, that has the shape `shape` and room for `room`
-    /// fields. It comes from `spares` when there is one. None when memory ran out.
-    pub(super) fn fielded(spares: &Spares, kind: u32, shape: &Rc<Shape>, room: usize) -> Option<TableBox> {
-        let mut table = match spares.take() {
-            Some(mut table) => { table.renew(kind); table }
-            None => TableBox::fielded(kind, room)?,
-        };
-        table.begin(Held::of(shape), room).then_some(table)
-    }
-
-    /// [`Table::expose`] for what [`Table::fielded`] made and only got its fields and prototype since: the
+    /// [`Table::expose`] for what [`Context::fielded_table`] made and only got its fields and prototype since: the
     /// same description, without a look at what such a table cannot have.
     pub(super) fn expose_new(&mut self) -> u64 {
         let plain = self.kind == abi::OBJECT && self.flags == 0;
@@ -592,15 +494,7 @@ impl Table {
         core::ptr::from_ref(&self.direct) as usize as u64
     }
 
-    /// Give a new table without fields the shape `shape`, with room for `room` of them. False when
-    /// memory ran out.
-    pub(super) fn begin(&mut self, shape: Held, room: usize) -> bool {
-        let fixed = self.fixed.get_or_insert_with(|| Fixed { shape: Held::NONE, slots: Items::new() });
-        fixed.shape = shape;
-        fixed.slots.capacity() >= room || fixed.slots.try_reserve_exact(room).is_ok()
-    }
-
-    /// Fill the slots of a table that [began](Table::begin) with room for all of `values`.
+    /// Fill the slots of a new table that has room for all of `values`.
     pub(super) fn fill(&mut self, values: impl Iterator<Item = Value>) {
         if let Some(f) = &mut self.fixed { values.for_each(|v| f.slots.push(v)); }
     }
@@ -614,6 +508,12 @@ impl Table {
             Some(f) => (core::ptr::from_mut(f) as usize as u64, f.slots.capacity() as u64),
             None => (0, 0),
         }
+    }
+
+    /// What [`abi::RECORD_SHAPE`] says for the table as it was described last.
+    #[inline]
+    pub(super) fn record_shape(&self) -> u64 {
+        match &self.fixed { Some(f) if f.slots.lie_in_place() => self.direct.shape, _ => 0 }
     }
 
     /// Describe the elements to compiled code, after any change. Returns the address.
@@ -768,14 +668,22 @@ impl Table {
     /// Make the keys or values of this table weak, or neither. False when memory ran out.
     pub(super) fn set_weak(&mut self, bits: u8) -> bool {
         if bits != 0 && !self.dictionary() { return false; }
-        self.weak = bits;
+        if self.weak != bits { self.weak = bits; }
         true
     }
 
     /// Replace the fixed part: a class with a shape and no slots, or an instance with its slots.
     pub(super) fn use_fixed(&mut self, fixed: Fixed) {
         self.unnamed = false;
-        self.fixed = Some(fixed);
+        match &mut self.fixed {
+            // Fields that the slot of the object has room for go there.
+            Some(own) if own.slots.lie_in_place() && fixed.slots.len() <= own.slots.capacity() => {
+                own.slots.empty();
+                own.shape = fixed.shape;
+                for value in fixed.slots.into_vec() { own.slots.push(value); }
+            }
+            own => *own = Some(fixed),
+        }
     }
 
     /// The address of a lasting shape, its names and the slots holding them, when every name of the
@@ -839,10 +747,12 @@ impl Table {
 
     /// An unfrozen copy sharing every value.
     pub(super) fn copy(&self) -> Self {
+        let mut rest = self.rest.clone();
+        if let Some(rest) = &mut rest.0 { (rest.opaque, rest.guard) = (false, (0, 0)); }
         Self {
             kind: self.kind, items: self.items.clone(), map: self.map.clone(), proto: self.proto.clone(),
-            name: self.name.clone(), linear: self.linear.clone(), weak: self.weak, opaque: false, counted: self.counted, appends: self.appends, scope: false, view: 0,
-            meta: self.meta.clone(), flags: if self.frozen() { self.flags & !(READONLY | SEALED | CLOSED) } else { self.flags }, guard: (0, 0), unnamed: false, absent: core::cell::Cell::new(0), absent_at: core::cell::Cell::new(0), made: core::cell::Cell::new(u32::MAX), home: None, keys: self.keys.clone(), labels: self.labels, hidden: self.hidden.clone(), fixed: self.fixed.clone(), direct: abi::Direct::default(),
+            rest, counted: self.counted, appends: self.appends, scope: false, view: 0,
+            flags: if self.frozen() { self.flags & !(READONLY | SEALED | CLOSED) } else { self.flags }, unnamed: false, absent: core::cell::Cell::new(0), absent_at: core::cell::Cell::new(0), made: core::cell::Cell::new(u32::MAX), fixed: self.fixed.clone(), direct: abi::Direct::default(),
         }
     }
 
@@ -876,9 +786,9 @@ impl Table {
         let (weak_keys, weak_values) = (self.weak & WEAK_KEYS != 0, self.weak & WEAK_VALUES != 0);
         let fixed = self.fixed.as_ref().map_or(&[][..], |f| &f.slots[..]);
         let values = self.items.iter().chain(fixed);
-        let attributes = [&self.proto, &self.name, &self.meta, &self.keys].into_iter()
-            .chain(&self.linear)
-            .chain(&self.hidden);
+        let rest = self.rest.0.iter()
+            .flat_map(|r| [&r.name, &r.meta, &r.keys].into_iter().chain(&r.linear).chain(&r.hidden));
+        let attributes = core::iter::once(&self.proto).chain(rest);
         // Keep ordinary records and dense arrays on the same strong-edge
         // traversal as functions. In particular a resumed slice still
         // counts scalar positions, even though only references are marked.
@@ -961,7 +871,7 @@ impl Table {
         if let Some(k) = self.map.key_mut(at) {
             // Hidden names are matched by identity, including in an active
             // enumeration. Keep that identity when a constant hits the slot.
-            if k.is_text() && !k.same(text) && !self.hidden.iter().any(|name| name.same(k)) {
+            if k.is_text() && !k.same(text) && !self.rest.hidden.iter().any(|name| name.same(k)) {
                 *k = text.clone();
             }
         }
@@ -1419,6 +1329,29 @@ mod tests {
     }
 
     #[test]
+    fn a_table_has_its_rare_attributes_from_the_first_change_on() {
+        use crate::managed::dynamic::image::tests::with_module;
+        with_module(|ctx| {
+            let mut t = Table::new(abi::OBJECT);
+            assert!(t.name.is_nil() && t.linear.is_empty() && t.hidden.is_empty() && t.weak == 0 && t.labels == (0, 0));
+            assert!(t.set_weak(0) && t.set_hidden(1, |_| true, false));
+            assert!(t.rest.0.is_none());
+            let name = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let owners = name.payload().unwrap().strong();
+            t.name = name.clone();
+            (t.opaque, t.guard, t.labels) = (true, (3, 4), (5, 6));
+            let copy = t.copy();
+            assert!(copy.name.same(&name));
+            assert_eq!((copy.opaque, copy.guard, copy.labels), (false, (0, 0), (5, 6)));
+            assert_eq!(name.payload().unwrap().strong(), owners + 2);
+            drop((t, copy));
+            assert_eq!(name.payload().unwrap().strong(), owners);
+            // What every table without any reads never changed.
+            assert!(Table::new(abi::CLASS).name.is_nil());
+        });
+    }
+
+    #[test]
     fn many_distinct_names_share_shapes_until_their_memory_is_used() {
         use crate::managed::dynamic::image::tests::with_module;
         with_module(|ctx| {
@@ -1466,7 +1399,7 @@ mod tests {
             for kind in [abi::OBJECT, abi::MAP] {
                 let grown = ctx.t_shape_of(kind, &names).unwrap();
                 for (shape, room, flags) in [(&grown, 2, 0), (&grown, 5, 0), (&grown, 2, CLOSED), (&grown, 2, BOXED), (&layout, 2, 0)] {
-                    let mut table = Table::fielded(&Spares::default(), kind, shape, room).unwrap();
+                    let mut table = ctx.fielded_table(kind, shape, room).unwrap();
                     table.fill([Value::int(1), Value::num(2.5)].into_iter());
                     table.flags = flags;
                     if kind == abi::OBJECT { table.proto = proto.clone(); }
@@ -1481,39 +1414,27 @@ mod tests {
     }
 
     #[test]
-    fn fields_behind_the_table_move_out_when_they_outgrow_it() {
+    fn fields_given_as_a_whole_go_in_the_slot_when_they_fit() {
         use crate::managed::dynamic::image::tests::with_names;
-        with_names(Rules::FIELDS_ARE_KEYS, &[], |ctx| {
+        with_names(Rules::FIELDS_ARE_KEYS, &["x", "y"], |ctx| {
             let child = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
-            let owners = || child.payload().unwrap().strong();
-            let before = owners();
-            let root = Shape::root(abi::OBJECT);
-            let mut table = Table::fielded(&Spares::default(), abi::OBJECT, &root, 2).unwrap();
-            let behind = core::ptr::from_ref(&*table) as usize + TableBox::FIELDS;
-            let slots = |t: &Table| t.fixed.as_ref().map(|f| (f.slots.as_ptr() as usize, f.slots.capacity())).unwrap();
-            assert_eq!(slots(&table), (behind, 2));
-            table.fill([child.clone(), Value::int(1)].into_iter());
-            assert_eq!(slots(&table), (behind, 2));
+            let owners = child.payload().unwrap().strong();
+            let names = [ctx.constant(0).clone(), ctx.constant(1).clone()];
+            let shape = ctx.t_shape_of(abi::OBJECT, &names).unwrap();
+            let give = |value: &Value| Fixed::filled(shape.clone(), [value.clone(), Value::int(1)].into_iter()).unwrap();
+            let slots = |t: &Table| t.fixed.as_ref().map(|f| (f.slots.lie_in_place(), f.slots.len())).unwrap();
+            let mut table = ctx.fielded_table(abi::OBJECT, ctx.t_root(abi::OBJECT).unwrap(), 2).unwrap();
+            for _ in 0..2 {
+                table.use_fixed(give(&child));
+                assert_eq!(slots(&table), (true, 2));
+                assert_eq!(child.payload().unwrap().strong(), owners + 1);
+            }
             // A copy has slots of its own.
             let copy = table.copy();
-            assert_ne!(slots(&copy).0, behind);
-            assert_eq!(owners(), before + 2);
-            drop(copy);
-            let f = table.fixed.as_mut().unwrap();
-            assert_eq!(f.slots.pop().unwrap().as_index(), Some(1));
-            f.slots.push(Value::int(2));
-            assert!(f.slots.try_reserve(1).is_ok());
-            assert_ne!(f.slots.as_ptr() as usize, behind);
-            assert!(f.slots.capacity() >= 4);
-            assert!(f.slots[0].same(&child) && f.slots[1].as_index() == Some(2));
-            assert_eq!(owners(), before + 1);
-            drop(table);
-            assert_eq!(owners(), before);
-            // Dropped in place, without having moved.
-            let mut table = Table::fielded(&Spares::default(), abi::OBJECT, &root, 1).unwrap();
-            table.fill(core::iter::once(child.clone()));
-            drop(table);
-            assert_eq!(owners(), before);
+            assert_eq!(slots(&copy), (false, 2));
+            assert_eq!(child.payload().unwrap().strong(), owners + 2);
+            drop((table, copy));
+            assert_eq!(child.payload().unwrap().strong(), owners);
         });
     }
 
