@@ -825,6 +825,39 @@ fn linked_lazy_exports_share_one_guard_per_identity() {
 }
 
 #[test]
+fn a_local_with_pointers_is_called_before_its_body_exists() {
+    let Some(mut m) = module() else { return };
+    let sig = Signature::new(vec![Type::I64], vec![Type::I32]);
+    m.expect_local(9, &sig, &[0]).unwrap();
+    m.expect_local(9, &sig, &[0]).unwrap();
+    assert!(m.expect_local(9, &sig, &[]).is_err());
+    let mut f = Function::new("through", sig.clone());
+    let callee = f.import_function(sig.clone(), 9);
+    let mut b = FunctionBuilder::new(&mut f);
+    let entry = b.create_entry_block();
+    let at = b.block_params(entry)[0];
+    let r = b.call_fn(callee, &[at])[0];
+    b.ret(&[r]);
+    b.finish();
+    m.define("through", &f).unwrap();
+    let mut f = Function::new("local", sig.clone());
+    let mut b = FunctionBuilder::new(&mut f);
+    let entry = b.create_entry_block();
+    let at = b.block_params(entry)[0];
+    let r = b.load(MemKind::I32, at, 0);
+    b.ret(&[r]);
+    b.finish();
+    m.define_local(9, &f, &[0], &[], 0, true).unwrap();
+    m.expect_local(9, &sig, &[0]).unwrap();
+    m.verify().unwrap();
+    let jit = roundtrip(m);
+    // SAFETY: matching C signatures.
+    let through: extern "C" fn(u64) -> u32 = unsafe { std::mem::transmute(jit.address("through").unwrap()) };
+    let value = 21u32;
+    assert_eq!(through(&raw const value as u64), 21);
+}
+
+#[test]
 fn callback_addresses_preserve_the_locals_c_signature() {
     let Some(mut m) = module() else { return };
     let sig = Signature::new(vec![Type::I64], vec![Type::I32]);

@@ -52,7 +52,7 @@ pub(in super::super) fn view(b: &mut FunctionBuilder<'_>, word: Value, slow: Blo
 /// The actual REF is live until this pure projection finishes. Cells
 /// have an odd view. Other objects have a Direct prefix but cannot
 /// publish this closure marker. Old runtimes return zero and miss.
-pub(super) fn closure(b: &mut FunctionBuilder<'_>, bits: Value, unit: u32, n: u16, slow: Block) -> Value {
+pub(in super::super) fn closure(b: &mut FunctionBuilder<'_>, bits: Value, unit: u32, n: u16, slow: Block) -> Value {
     let view = b.load(MemKind::I64, bits, abi::VIEW_OFFSET as i32);
     even(b, view, true, slow);
     let actual = b.load(MemKind::I64, view, offset_of!(abi::Direct, length) as i32);

@@ -24,7 +24,7 @@ const MAX_CODE: usize = 100_000;
 /// Work, in registers visited, one function may cost before it gets no types.
 const BUDGET: u64 = 400_000_000;
 /// How often a function is analyzed again because what it depends on changed.
-const MAX_ROUNDS: u32 = 48;
+const MAX_ROUNDS: u32 = 64;
 /// Facts about tests that are kept at once.
 const MAX_TESTS: usize = 16;
 
@@ -525,8 +525,17 @@ struct Summary {
     params: Vec<Type>,
     /// None until a return is found.
     result: Option<Type>,
+    /// The function whose closures it returns, once a return is found.
+    gives: Option<Gives>,
     callers: BTreeSet<FuncId>,
 }
+
+/// What all returns of a function give: closures of one function, or anything.
+#[derive(Clone, Copy, PartialEq)]
+enum Gives { One(FuncId), Other }
+
+/// How often a function is analyzed with the types in captured variables, each of which can change a few times.
+const MAX_VARIABLE_ROUNDS: u32 = 16;
 
 struct Cx<'a> {
     m: &'a Module,
@@ -537,6 +546,13 @@ struct Cx<'a> {
     globals: BTreeMap<Vec<u8>, Bound>,
     hostile: BTreeSet<Vec<u8>>,
     settled: super::settled::Settled,
+    /// The join of all that is stored in each captured cell, by [`super::settled::Cell::variable`]. None until a
+    /// store is found.
+    cells: Vec<Option<Type>>,
+    /// The types of what the closures of a function capture by value, once one is made.
+    captured: Vec<Option<Vec<Type>>>,
+    /// Functions analyzed too often to follow captured variables any longer.
+    tired: Vec<bool>,
 }
 
 /// The guest can replace a global with a computed key when the globals
@@ -567,7 +583,30 @@ impl<'a> Cx<'a> {
             }
         }
         let settled = if isolated { Default::default() } else { super::settled::module(m) };
-        Self { m, isolated, reflects: !isolated && exposes_globals(m), summaries, globals, hostile, settled }
+        let (cells, captured, tired) = (vec![None; settled.variables], vec![None; n], vec![false; n]);
+        Self { m, isolated, reflects: !isolated && exposes_globals(m), summaries, globals, hostile, settled, cells, captured, tired }
+    }
+
+    /// The type of the capture `index` of `id` where it is a value.
+    fn captured(&self, id: FuncId, index: usize) -> Type {
+        if self.tired[id] || !self.settled.sealed(id) { return Type::Any; }
+        self.captured[id].as_ref().and_then(|types| types.get(index)).copied().unwrap_or(Type::Any)
+    }
+
+    /// Join what the closures of `id` that an operation makes capture. True when that changed.
+    fn capture(&mut self, id: FuncId, types: &[Type]) -> bool {
+        let m = self.m;
+        let first = self.captured[id].is_none();
+        let old = self.captured[id].get_or_insert_with(|| types.to_vec());
+        if first { return true; }
+        let mut changed = old.len() > types.len();
+        old.truncate(types.len());
+        for (old, new) in old.iter_mut().zip(types) {
+            let joined = join_type(m, *old, *new);
+            changed |= joined != *old;
+            *old = joined;
+        }
+        changed
     }
 
     fn global(&self, name: &Const) -> Option<FuncId> {
@@ -635,14 +674,23 @@ struct Effects {
     escapes: BTreeSet<FuncId>,
     stores: Vec<(Vec<u8>, Option<FuncId>)>,
     reads: BTreeSet<Vec<u8>>,
+    gives: Option<Gives>,
+    /// What it stores in captured cells, by the number of the variable, and those that it reads.
+    stored: BTreeMap<usize, Type>,
+    variables: BTreeSet<usize>,
+    /// The closures it makes, with the types of what they capture.
+    made: Vec<(FuncId, Vec<Type>)>,
 }
 
 fn joined_result(m: &Module, old: Option<Type>, new: Type) -> Option<Type> {
     Some(old.map_or(new, |old| join_type(m, old, new)))
 }
 
+/// Whether a call of the function runs its body and gives what that returns.
+fn returns_directly(f: &Function) -> bool { !(f.traits.generator || f.traits.asynchronous || f.traits.promise) }
+
 fn summary_result(f: &Function, inferred: Option<Type>) -> Option<Type> {
-    if f.traits.generator || f.traits.asynchronous || f.traits.promise { return Some(Type::Any); }
+    if !returns_directly(f) { return Some(Type::Any); }
     if f.result != Type::Any { return Some(f.result); }
     inferred
 }
@@ -669,6 +717,7 @@ fn run(m: &Module, isolated: bool) -> Option<Vec<Types>> {
     let mut queued = vec![false; n];
     let mut rounds = vec![0u32; n];
     let mut readers: BTreeMap<Vec<u8>, BTreeSet<FuncId>> = BTreeMap::new();
+    let mut variable_readers: BTreeMap<usize, BTreeSet<FuncId>> = BTreeMap::new();
     fn enqueue(work: &mut VecDeque<FuncId>, queued: &mut [bool], id: FuncId) {
         if !std::mem::replace(&mut queued[id], true) { work.push_back(id); }
     }
@@ -681,6 +730,7 @@ fn run(m: &Module, isolated: bool) -> Option<Vec<Types>> {
             let s = &cx.summaries[id];
             if !(s.open || s.called) { continue; }
             rounds[id] += 1;
+            if rounds[id] > MAX_VARIABLE_ROUNDS { cx.tired[id] = true; }
             if rounds[id] > MAX_ROUNDS {
                 if super::logging() { eprintln!("[ir] types across functions: gave up, {} changed too often", m.functions[id].name); }
                 return None;
@@ -699,18 +749,38 @@ fn run(m: &Module, isolated: bool) -> Option<Vec<Types>> {
             if isolated { continue; }
             // What a function saw may change by another one of the same round.
             for name in &fx.reads { readers.entry(name.clone()).or_default().insert(id); }
+            for &variable in &fx.variables { variable_readers.entry(variable).or_default().insert(id); }
             for (callee, _) in &fx.calls { cx.summaries[*callee].callers.insert(id); }
             effects.push((id, fx));
         }
         for (id, fx) in effects {
             let result = summary_result(&m.functions[id], fx.result);
-            if cx.summaries[id].result != result {
-                cx.summaries[id].result = result;
+            let gives = match (cx.summaries[id].gives, fx.gives) {
+                (Some(Gives::One(a)), Some(Gives::One(b))) if a != b => {
+                    for g in [a, b] { if cx.open(g) { enqueue(&mut work, &mut queued, g); } }
+                    Some(Gives::Other)
+                }
+                // Who saw the closure before may have let it out of sight since.
+                (Some(Gives::One(g)), Some(Gives::Other)) | (Some(Gives::Other), Some(Gives::One(g))) => {
+                    if cx.open(g) { enqueue(&mut work, &mut queued, g); }
+                    Some(Gives::Other)
+                }
+                (old, new) => new.or(old),
+            };
+            if cx.summaries[id].result != result || cx.summaries[id].gives != gives {
+                (cx.summaries[id].result, cx.summaries[id].gives) = (result, gives);
                 for caller in cx.summaries[id].callers.clone() { enqueue(&mut work, &mut queued, caller); }
             }
             out[id].result = result.unwrap_or(Type::Any);
             for (callee, args) in fx.calls { if cx.bind(callee, &args) { enqueue(&mut work, &mut queued, callee); } }
             for g in fx.escapes { if cx.open(g) { enqueue(&mut work, &mut queued, g); } }
+            for (g, types) in fx.made { if cx.capture(g, &types) { enqueue(&mut work, &mut queued, g); } }
+            for (variable, ty) in fx.stored {
+                let joined = cx.cells[variable].map_or(ty, |old| join_type(m, old, ty));
+                if cx.cells[variable] == Some(joined) { continue; }
+                cx.cells[variable] = Some(joined);
+                for r in variable_readers.get(&variable).cloned().unwrap_or_default() { enqueue(&mut work, &mut queued, r); }
+            }
             for (name, value) in fx.stores {
                 let (changed, opened) = cx.store(&name, value);
                 for g in opened { if cx.open(g) { enqueue(&mut work, &mut queued, g); } }
@@ -854,6 +924,7 @@ impl Fun<'_> {
             } else {
                 self.to_pads(pc, &mut st, gave);
             }
+            self.stores(pc, &i.op, &st);
             let rules = i.rules.or(f.rules).unwrap_or(self.cx.m.rules);
             if !self.step(&i.op, rules, &mut st) { return Some(()); }
             if self.replay { self.wrote(pc, &i.op, &st); }
@@ -974,12 +1045,24 @@ impl Fun<'_> {
             Op::SetCapturedCell { index, src } => {
                 if self.cx.settled.capture(self.id, *index).is_none() { self.escape(func(*src)); }
             }
-            Op::Closure { function, captures, .. } => for (index, c) in captures.iter().enumerate() {
-                let super::Capture::Reg(r) = c else { continue };
-                if self.cx.settled.capture(*function, index).is_none() { self.escape(func(*r)); }
-            },
-            Op::Call { callee, receiver, args, .. } => {
+            Op::Closure { function, captures, .. } => {
+                let mut types = Vec::with_capacity(captures.len());
+                for (index, c) in captures.iter().enumerate() {
+                    match c {
+                        super::Capture::Reg(r) => {
+                            if self.cx.settled.capture(*function, index).is_none() { self.escape(func(*r)); }
+                            types.push(st.ty(*r));
+                        }
+                        super::Capture::Outer(i) => types.push(self.cx.captured(self.id, *i)),
+                    }
+                }
+                if !self.cx.isolated { self.fx.made.push((*function, types)); }
+            }
+            Op::Call { callee, receiver, args, results } => {
                 for r in receiver.iter().chain(&args.regs) { self.escape(func(*r)); }
+                if *results == Results::Open {
+                    if let Some(Gives::One(g)) = func(*callee).and_then(|f| self.gives(f)) { self.escape(Some(g)); }
+                }
                 let types: Vec<Type> = args.regs.iter().map(|&r| st.ty(r)).collect();
                 self.call(func(*callee), receiver.map(|r| st.ty(r)), &types);
             }
@@ -993,9 +1076,23 @@ impl Fun<'_> {
                     None => Some(Type::Any),
                 };
                 if let Some(t) = result { self.fx.result = joined_result(self.cx.m, self.fx.result, t); }
+                match known.filter(|_| !self.cx.isolated) {
+                    // What does not return yet gives nothing yet.
+                    Some(g) if self.returns(g).is_none() => {}
+                    Some(g) => {
+                        let given = match self.gives(g) { Some(Gives::One(given)) => Some(given), _ => None };
+                        self.give(given);
+                    }
+                    None => self.give(None),
+                }
             }
             Op::Return { values } => {
-                for r in &values.regs { self.escape(func(*r)); }
+                if values.regs.len() == 1 && !values.open {
+                    self.give(func(values.regs[0]));
+                } else {
+                    for r in &values.regs { self.escape(func(*r)); }
+                    self.give(None);
+                }
                 let t = match values.regs.first() { Some(&r) if !values.open => st.ty(r), _ => Type::Any };
                 self.fx.result = joined_result(self.cx.m, self.fx.result, t);
             }
@@ -1007,11 +1104,63 @@ impl Fun<'_> {
                     self.fx.stores.push((name.clone(), value));
                 }
             }
+            Op::GetCapturedCell { index, .. } => {
+                let cell = self.cx.settled.cell(self.id, *index);
+                if !self.cx.tired[self.id] { self.fx.variables.extend(cell.map(|c| c.variable)); }
+            }
+            Op::GetCell { cell, .. } => {
+                self.escape(func(*cell));
+                let cell = self.cx.settled.cell_register(self.id, *cell);
+                if !self.cx.tired[self.id] { self.fx.variables.extend(cell.map(|c| c.variable)); }
+            }
             Op::GetGlobal { name: Const::Text(name), .. } => { if !self.fx.reads.contains(name) { self.fx.reads.insert(name.clone()); } }
             _ => {
                 let escapes = &mut self.fx.escapes;
                 op.visit(&mut |r, written| if !written { if let Some(g) = func(r) { escapes.insert(g); } });
             }
+        }
+    }
+
+    /// The function returns a closure of `g`, or something else. Callers that are not known can do anything with it.
+    fn give(&mut self, g: Option<FuncId>) {
+        let hidden = self.cx.isolated || self.cx.summaries[self.id].open || !returns_directly(self.f);
+        let new = match g { Some(g) if !hidden => Gives::One(g), _ => Gives::Other };
+        if new == Gives::Other { self.escape(g); }
+        self.fx.gives = Some(match self.fx.gives {
+            None => new,
+            Some(old) if old == new => new,
+            Some(old) => {
+                for x in [old, new] { if let Gives::One(g) = x { self.escape(Some(g)); } }
+                Gives::Other
+            }
+        });
+    }
+
+    /// What a call of the function `g` gives.
+    fn gives(&self, g: FuncId) -> Option<Gives> {
+        if self.cx.isolated || !returns_directly(&self.cx.m.functions[g]) { return None; }
+        self.cx.summaries[g].gives
+    }
+
+    /// Record what the operation at `pc` stores in a captured cell.
+    fn stores(&mut self, pc: usize, op: &Op, st: &State) {
+        let settled = &self.cx.settled;
+        let (cell, src) = match op {
+            Op::NewCell { dst: cell, src } | Op::SetCell { cell, src } => (settled.cell_register(self.id, *cell), *src),
+            Op::SetCapturedCell { index, src } => (settled.cell(self.id, *index), *src),
+            _ => return,
+        };
+        let Some(cell) = cell.filter(|_| !settled.empties(self.id, pc)) else { return };
+        let (m, ty) = (self.cx.m, st.ty(src));
+        self.fx.stored.entry(cell.variable).and_modify(|old| *old = join_type(m, *old, ty)).or_insert(ty);
+    }
+
+    /// The type of what a cell holds. None when nothing was stored in it yet.
+    fn variable(&self, cell: super::settled::Cell) -> Option<Type> {
+        if self.cx.tired[self.id] { return Some(Type::Any); }
+        match (self.cx.cells[cell.variable], self.fx.stored.get(&cell.variable).copied()) {
+            (Some(a), Some(b)) => Some(join_type(self.cx.m, a, b)),
+            (a, b) => a.or(b),
         }
     }
 
@@ -1108,10 +1257,27 @@ impl Fun<'_> {
             Op::Const { dst, value } => out.extend(const_slot(value).map(|s| (*dst, s))),
             Op::Copy { dst, src } | Op::CopyValue { dst, src } => out.extend(st.regs.get(src).map(|s| (*dst, s.clone()))),
             Op::Closure { dst, function, .. } => out.push((*dst, Slot::Func(*function))),
-            Op::GetCapture { dst, index } | Op::GetCapturedCell { dst, index } => {
-                out.extend(self.cx.settled.capture(self.id, *index).map(|g| (*dst, Slot::Func(g))));
+            Op::GetCapture { dst, index } => {
+                let slot = self.cx.settled.capture(self.id, *index).map_or_else(|| Slot::Is(self.cx.captured(self.id, *index)), Slot::Func);
+                out.push((*dst, slot));
             }
-            Op::GetCell { dst, cell, .. } => out.extend(self.cx.settled.register(self.id, *cell).map(|g| (*dst, Slot::Func(g)))),
+            Op::GetCapturedCell { dst, index } => {
+                if let Some(g) = self.cx.settled.capture(self.id, *index) {
+                    out.push((*dst, Slot::Func(g)));
+                } else if let Some(cell) = self.cx.settled.cell(self.id, *index) {
+                    // Reading a hole is an error, so control only continues with something that was stored.
+                    let Some(t) = self.variable(cell) else { return false };
+                    out.push((*dst, Slot::Is(t)));
+                }
+            }
+            Op::GetCell { dst, cell, unset } => {
+                if let Some(g) = self.cx.settled.register(self.id, *cell) {
+                    out.push((*dst, Slot::Func(g)));
+                } else if let Some(cell) = self.cx.settled.cell_register(self.id, *cell).filter(|c| !(*unset && c.hole)) {
+                    let Some(t) = self.variable(cell) else { return false };
+                    out.push((*dst, Slot::Is(t)));
+                }
+            }
             Op::Running { dst } => out.push((*dst, Slot::Func(self.id))),
             Op::GetGlobal { dst, name, .. } => out.extend(self.cx.global(name).map(|g| (*dst, Slot::Func(g)))),
             Op::Binary { dst, op: arith, lhs, rhs, .. } => {
@@ -1190,6 +1356,9 @@ impl Fun<'_> {
                     let Some(t) = self.returns(g) else { return false };
                     if let (Results::To { first, count }, true) = (results, t != Type::Any) {
                         if *count >= 1 { out.push((*first, Slot::Is(t))); }
+                    }
+                    if let (Results::To { first, count: 1.. }, Some(Gives::One(given))) = (results, self.gives(g)) {
+                        out.push((*first, Slot::Func(given)));
                     }
                 }
             }

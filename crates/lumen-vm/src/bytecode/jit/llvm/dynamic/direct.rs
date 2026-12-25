@@ -46,7 +46,33 @@ pub(super) fn helper(
     build: &mut Build<'_>, b: &mut FunctionBuilder<'_>, refs: &mut Refs, count: u32, hands: bool, receiver: Receiver,
 ) -> Result<FuncRef, String> {
     let id = DIRECT + variant(count, hands, receiver);
-    build.reference(b, refs, id, signature(), |build, _| define(build, count, hands, receiver, id))
+    build.reference(b, refs, id, signature(), |build, _| define(build, count, hands, receiver, None, id))
+}
+
+/// The function a call is expected to reach, and whether it has an entry without an activation.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Target { pub unit: u32, pub quick: bool }
+
+/// Helpers for calls of an expected function, [`VARIANTS`] numbers for each.
+const EXPECTED: u32 = 1 << 28;
+const VARIANTS: u32 = 128;
+const MOST_UNITS: u32 = 1 << 20;
+
+/// [`helper`] for a call that `target` is expected to take. When another function or none is there, or the
+/// activation needs the runtime, the helper of any call makes it. None when `target` never takes such a call.
+pub(super) fn expected(
+    build: &mut Build<'_>, b: &mut FunctionBuilder<'_>, refs: &mut Refs, count: u32, hands: bool, receiver: Receiver, target: Target,
+) -> Result<Option<FuncRef>, String> {
+    let f = &build.ir.functions[target.unit as usize];
+    if target.unit >= MOST_UNITS || f.traits.elsewhere || u16::try_from(f.captures).is_err() { return Ok(None); }
+    let given = count + u32::from(receiver != Receiver::None && f.traits.method);
+    let checked = build.sets.iter().any(|rules| rules.has(abi::Rules::CHECKED_ARITY));
+    let arity = abi::Callee::arity(
+        super::program::function_flags(f), f.params as u32, f.required as u32, f.only_named as u32, f.defaults.iter().any(Option::is_some), checked,
+    );
+    if !arity.is_some_and(|(least, span)| (least..=least + span).contains(&given)) { return Ok(None); }
+    let id = EXPECTED + target.unit * VARIANTS + variant(count, hands, receiver);
+    build.reference(b, refs, id, signature(), |build, _| define(build, count, hands, receiver, Some(target), id)).map(Some)
 }
 
 /// The helper for constructions with `count` arguments, defined on first use. It makes the
@@ -185,6 +211,8 @@ fn site_record(b: &mut FunctionBuilder<'_>, stack: Value, site: Value, missed: B
 struct Quick {
     ctx: Value, regs: Value, stack: Value, record: Value, a: Value, c: Value,
     callee: Value, clear: FuncRef, count: u32, hands: bool, receiver: Receiver, surplus: bool,
+    /// For an expected function: its entry, whether it takes the receiver, and how many arguments it wants.
+    entry: Option<(FuncRef, u32, u32)>,
 }
 
 /// Try the [`abi::Callee::quick`] entry, and finish the call when it gives a result. Otherwise everything is as
@@ -193,14 +221,21 @@ fn quick_call(b: &mut FunctionBuilder<'_>, q: &Quick) {
     let [usual, finish] = std::array::from_fn(|_| b.create_block());
     let word = b.iconst(Type::I64, i64::from(abi::WORD_BYTES));
     let (zero, none) = (b.iconst(Type::I64, 0), b.iconst(Type::I32, 0));
-    let entry = b.load(MemKind::I64, q.record, field(offset_of!(abi::Callee, quick)));
-    let exists = b.icmp(IntCC::Ne, entry, zero);
-    check(b, exists, usual);
-    let passes = b.load(MemKind::I32, q.record, field(offset_of!(abi::Callee, passes)));
+    let (entry, passes) = if let Some((_, passes, _)) = q.entry {
+        (None, b.iconst(Type::I32, i64::from(passes)))
+    } else {
+        let entry = b.load(MemKind::I64, q.record, field(offset_of!(abi::Callee, quick)));
+        let exists = b.icmp(IntCC::Ne, entry, zero);
+        check(b, exists, usual);
+        (Some(entry), b.load(MemKind::I32, q.record, field(offset_of!(abi::Callee, passes))))
+    };
     let takes = b.icmp(IntCC::Ne, passes, none);
     let given = b.iconst(Type::I32, i64::from(q.count));
     let given = b.binary(Bin::Iadd, given, takes);
-    let wanted = b.load(MemKind::I32, q.record, field(offset_of!(abi::Callee, quick_given)));
+    let wanted = match q.entry {
+        Some((_, _, wanted)) => b.iconst(Type::I32, i64::from(wanted)),
+        None => b.load(MemKind::I32, q.record, field(offset_of!(abi::Callee, quick_given))),
+    };
     // An argument past the parameters goes unread where nothing counts them.
     let fills = b.icmp(if q.surplus { IntCC::Uge } else { IntCC::Eq }, given, wanted);
     check(b, fills, usual);
@@ -215,8 +250,14 @@ fn quick_call(b: &mut FunctionBuilder<'_>, q: &Quick) {
         exchange(b, takes, before, q.callee);
         b.select(takes, q.callee, after)
     };
-    let sig = b.func.import_signature(super::body::quick_signature());
-    let tag = b.call_indirect(sig, entry, &[q.ctx, first])[0];
+    let tag = match (q.entry, entry) {
+        (Some((f, ..)), _) => b.call_fn(f, &[q.ctx, first])[0],
+        (None, Some(entry)) => {
+            let sig = b.func.import_signature(super::body::quick_signature());
+            b.call_indirect(sig, entry, &[q.ctx, first])[0]
+        }
+        (None, None) => unreachable!(),
+    };
     if q.receiver != Receiver::None { exchange(b, takes, before, q.callee); }
     let no = b.iconst(Type::I32, i64::from(abi::NO_RESULT as i32));
     let hit = b.icmp(IntCC::Ne, tag, no);
@@ -276,11 +317,12 @@ fn exchange(b: &mut FunctionBuilder<'_>, when: Value, x: Value, y: Value) {
     b.switch_to_block(done);
 }
 
-fn define(build: &mut Build<'_>, count: u32, hands: bool, receiver: Receiver, id: u32) -> Result<(), String> {
+fn define(build: &mut Build<'_>, count: u32, hands: bool, receiver: Receiver, target: Option<Target>, id: u32) -> Result<(), String> {
     let receives = receiver != Receiver::None;
     let surplus = build.sets.iter().all(|rules| !rules.has(abi::Rules::CHECKED_ARITY));
     let suffix = match receiver { Receiver::None => "", Receiver::Copied => "_received", Receiver::Moved => "_given" };
-    let name = format!("direct_call_{count}{}{suffix}", if hands { "_moved" } else { "" });
+    let to = target.map_or(String::new(), |t| format!("_to_{}", t.unit));
+    let name = format!("direct_call_{count}{}{suffix}{to}", if hands { "_moved" } else { "" });
     let mut f = Function::new(&name, signature());
     let mut b = FunctionBuilder::new(&mut f);
     let entry = b.create_entry_block();
@@ -289,8 +331,6 @@ fn define(build: &mut Build<'_>, count: u32, hands: bool, receiver: Receiver, id
     let mut refs = Refs::new();
     let clear = build.service(&mut b, &mut refs, Service::Clear)?;
     let leave = build.service(&mut b, &mut refs, Service::Leave)?;
-    let general = build.service(&mut b, &mut refs, Service::CallSite)?;
-    let native = build.service(&mut b, &mut refs, Service::CallNative)?;
     let missed = b.create_block();
     let (zero, one) = (b.iconst(Type::I64, 0), b.iconst(Type::I64, 1));
     let operands = b.iconst(Type::I32, i64::from(count + 1));
@@ -321,7 +361,11 @@ fn define(build: &mut Build<'_>, count: u32, hands: bool, receiver: Receiver, id
         && (used || build.uses.has(abi::Intrinsic::ToBig)) {
         Some(super::big::convert_argument)
     } else { None };
-    let which = if count == 1 && (numbers || extension.is_some()) {
+    let which = if let Some(Target { unit, .. }) = target {
+        let captures = u16::try_from(build.ir.functions[unit as usize].captures).map_err(|_| "too many closure captures")?;
+        super::body::borrowed::closure(&mut b, bits, unit, captures, missed);
+        b.iconst(Type::I64, i64::from(unit))
+    } else if count == 1 && (numbers || extension.is_some()) {
         // An object that is no plain closure can stand for a conversion, which the site knows.
         let (closure, other) = (b.create_block(), b.create_block());
         let which = function_of(&mut b, bits, other);
@@ -338,7 +382,17 @@ fn define(build: &mut Build<'_>, count: u32, hands: bool, receiver: Receiver, id
     let record_bytes = b.iconst(Type::I64, size_of::<abi::Callee>() as i64);
     let skip = b.binary(Bin::Imul, which, record_bytes);
     let record = b.binary(Bin::Iadd, callees, skip);
-    quick_call(&mut b, &Quick { ctx, regs, stack, record, a, c, callee, clear, count, hands, receiver, surplus });
+    let expected = target.map(|t| {
+        let f = &build.ir.functions[t.unit as usize];
+        (t, u32::from(f.traits.method), f.params as u32)
+    });
+    let entry = match expected {
+        Some((t, passes, params)) if t.quick => Some((build.quick(&mut b, &mut refs, t.unit)?, passes, params)),
+        _ => None,
+    };
+    if entry.is_some() || expected.is_none() {
+        quick_call(&mut b, &Quick { ctx, regs, stack, record, a, c, callee, clear, count, hands, receiver, surplus, entry });
+    }
     let budget = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, budget)));
     let budgeted = b.icmp(IntCC::Ne, budget, zero);
     let top = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, top)));
@@ -356,7 +410,10 @@ fn define(build: &mut Build<'_>, count: u32, hands: bool, receiver: Receiver, id
     let mut tests = vec![budgeted, fits, spare];
     // A callee takes the receiver only from a call that has one, which is no hole.
     let (passes, given) = if receives {
-        let passes = b.load(MemKind::I32, record, field(offset_of!(abi::Callee, passes)));
+        let passes = match expected {
+            Some((_, passes, _)) => b.iconst(Type::I32, i64::from(passes)),
+            None => b.load(MemKind::I32, record, field(offset_of!(abi::Callee, passes))),
+        };
         let tag = b.load(MemKind::I32, before, abi::TAG_OFFSET as i32);
         let (absent, present) = (b.icmp(IntCC::Eq, passes, none32), b.icmp(IntCC::Ne, tag, hole));
         tests.push(b.binary(Bin::Bor, absent, present));
@@ -364,7 +421,8 @@ fn define(build: &mut Build<'_>, count: u32, hands: bool, receiver: Receiver, id
     } else {
         (None, given)
     };
-    tests.push(accepts(&mut b, record, given));
+    // `expected` checked the number of arguments.
+    if target.is_none() { tests.push(accepts(&mut b, record, given)); }
     let guard = emit::all(&mut b, &tests);
     check(&mut b, guard, missed);
 
@@ -449,13 +507,18 @@ fn define(build: &mut Build<'_>, count: u32, hands: bool, receiver: Receiver, id
         b.store(MemKind::I64, into, bits, to + abi::BITS_OFFSET as i32);
     }
 
-    let body = b.load(MemKind::I64, record, field(offset_of!(abi::Callee, body)));
-    let body_sig = b.func.import_signature(body_signature());
     let start = b.iconst(Type::I32, 0);
     // The callee records its own rule set; the caller's is back for what follows here and after.
     let rules = field(offset_of!(abi::CallStack, rules));
     let saved = (build.sets.len() > 1).then(|| b.load(MemKind::I64, stack, rules));
-    let status = b.call_indirect(body_sig, body, &[ctx, own, start])[0];
+    let status = if let Some(t) = target {
+        let body = build.body(&mut b, &mut refs, t.unit)?;
+        b.call_fn(body, &[ctx, own, start])[0]
+    } else {
+        let body = b.load(MemKind::I64, record, field(offset_of!(abi::Callee, body)));
+        let body_sig = b.func.import_signature(body_signature());
+        b.call_indirect(body_sig, body, &[ctx, own, start])[0]
+    };
     if let Some(saved) = saved { b.store(MemKind::I64, stack, saved, rules); }
     let budget = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, budget)));
     let more = b.binary(Bin::Iadd, budget, one);
@@ -512,8 +575,19 @@ fn define(build: &mut Build<'_>, count: u32, hands: bool, receiver: Receiver, id
     let status = b.call_fn(leave, &[ctx, regs, a, operands, c, status])[0];
     b.ret(&[status]);
 
-    // A built-in runs without the site.
     b.switch_to_block(missed);
+    if target.is_some() {
+        // Nothing moved yet.
+        b.mark_cold();
+        let any = helper(build, &mut b, &mut refs, count, hands, receiver)?;
+        let status = b.call_fn(any, &[ctx, regs, a, c, site])[0];
+        b.ret(&[status]);
+        b.finish();
+        return build.module.define_local(id, &f, &[0, 1], &[], 0, true);
+    }
+    // A built-in runs without the site.
+    let general = build.service(&mut b, &mut refs, Service::CallSite)?;
+    let native = build.service(&mut b, &mut refs, Service::CallNative)?;
     let [builtin, closure] = std::array::from_fn(|_| b.create_block());
     let tag = b.load(MemKind::I32, callee, abi::TAG_OFFSET as i32);
     let builtin_tag = b.iconst(Type::I32, i64::from(abi::NATIVE));
@@ -644,10 +718,22 @@ mod tests {
             assert!(seen.insert(MAKES + count));
             for hands in [false, true] {
                 for receiver in [Receiver::None, Receiver::Copied, Receiver::Moved] {
+                    assert!(variant(count, hands, receiver) < VARIANTS);
                     assert!(seen.insert(variant(count, hands, receiver)), "{count} {hands} {receiver:?}");
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_direct_call_gives_what_the_runtime_would_accept() {
+        let arity = abi::Callee::arity;
+        assert_eq!(arity(0, 3, 1, 0, false, false), Some((0, 3)));
+        assert_eq!(arity(0, 3, 1, 0, false, true), Some((1, 2)));
+        assert_eq!(arity(0, 3, 1, 0, true, false), Some((3, 0)));
+        assert_eq!(arity(abi::MARKS_MISSING | abi::METHOD_BODY, 2, 0, 0, false, false), Some((2, 0)));
+        for flags in [abi::GENERATOR_BODY, abi::ASYNC_BODY, abi::COLLECT_NAMED] { assert_eq!(arity(flags, 1, 1, 0, false, false), None); }
+        assert_eq!(arity(0, 1, 1, 1, false, false), None);
     }
 
     #[test]

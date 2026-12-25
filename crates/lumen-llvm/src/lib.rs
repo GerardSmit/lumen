@@ -217,6 +217,22 @@ impl Module {
         Ok(())
     }
 
+    /// Let functions call the local `id`, with native pointers at `pointers`, whether its body came already or
+    /// follows. [`Self::define_local`] must get the same pointers.
+    pub fn expect_local(&mut self, id: u32, sig: &lumen_codegen::ir::Signature, pointers: &[usize]) -> Result<(), String> {
+        if let Some((known, abi)) = self.locals.get(&id) {
+            return if known == sig && abi.pointers == pointers { Ok(()) } else { Err(format!("LLVM local {id} has another signature")) };
+        }
+        if id >= lumen_codegen::atomics::ADD32 || self.contract.functions.contains_key(&id) {
+            return Err(format!("reserved LLVM local id {id}"));
+        }
+        let abi = abi::Abi::private(self, sig, pointers, &[])?;
+        lower::declare(self, &CString::new(format!("lumen_local_{id}")).unwrap(), sig, &abi);
+        self.locals.insert(id, (sig.clone(), abi));
+        self.declared.insert(id);
+        Ok(())
+    }
+
     /// Exported definitions, excluding imports, private helpers and intrinsics.
     pub fn functions(&self) -> Vec<String> {
         let mut names = Vec::new();

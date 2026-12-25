@@ -467,6 +467,7 @@ impl Module {
     /// Drop what cannot run, check the module and simplify it.
     pub fn prepare(&mut self) -> Result<(), String> {
         self.check()?;
+        settled::constants(self);
         opt::module(self);
         each(self.functions.iter_mut(), |f| prune::reachable(f).map(|reached| prune::function(f, &reached))).into_iter().collect()
     }

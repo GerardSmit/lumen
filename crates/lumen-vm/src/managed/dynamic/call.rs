@@ -29,22 +29,22 @@ pub(super) fn with_quick_args<T>(count: usize, get: impl Fn(usize) -> Value, cal
     }
 }
 
-/// Bodies a direct call cannot enter: they make a fiber or take named arguments.
-const GENERAL_BODY: u32 = abi::GENERATOR_BODY | abi::ASYNC_BODY | abi::COLLECT_NAMED;
+const GENERAL_BODY: u32 = abi::Callee::GENERAL;
 
 impl Module {
     /// How compiled code enters a plain closure of the function `info` itself: what
     /// [`Context::direct_entry`] tells for every call that needs no varargs and drops no argument.
     pub(super) fn callee(&self, info: &FunctionInfo, body: Body) -> abi::Callee {
         let params = u32::from(info.params);
-        if info.flags & GENERAL_BODY != 0 || info.only_named != 0 { return abi::Callee::NONE; }
-        let whole = info.flags & abi::MARKS_MISSING != 0 || !info.defaults.is_empty();
         // The operation that calls picks the rules, so one checked set counts for all calls.
         let checked = core::iter::once(&self.rules).chain(&self.sets).any(|rules| rules.has(Rules::CHECKED_ARITY));
-        let least = if whole { params } else if checked { u32::from(info.required).min(params) } else { 0 };
+        let arity = abi::Callee::arity(
+            info.flags, params, u32::from(info.required), u32::from(info.only_named), !info.defaults.is_empty(), checked,
+        );
+        let Some((least, span)) = arity else { return abi::Callee::NONE };
         abi::Callee {
             body: body as usize as u64, size: u32::from(info.registers) + abi::SCRATCH,
-            passes: u32::from(info.flags & abi::METHOD_BODY != 0), least, span: params - least,
+            passes: u32::from(info.flags & abi::METHOD_BODY != 0), least, span,
             quick: 0, quick_given: params, reserved: 0,
         }
     }
