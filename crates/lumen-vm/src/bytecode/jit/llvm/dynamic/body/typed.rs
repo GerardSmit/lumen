@@ -146,6 +146,7 @@ fn uses(act: &Act, regs: &Regs, suspends: bool) -> Option<Uses> {
         Act::Call { at, args, receiver, want } =>
             of(args.iter().chain(receiver).copied().chain([*at]).collect(), (*at..at + want.max(&2) - 1).collect()),
         Act::Library { dst, id, args } => holds(args.clone(), *dst, native::asks(*id).then_some(Kind::Bool)),
+        Act::Attempt { dst, reads, result, .. } => holds(reads.clone(), *dst, *result),
         Act::Goto(_) | Act::Nop | Act::Line => of(vec![], vec![]),
         Act::If { test, .. } | Act::IfNil { test, .. } => of(vec![*test], vec![]),
         Act::IfCmp { x, y, .. } => of(vec![*x, *y], vec![]),
@@ -337,7 +338,7 @@ fn risky(act: &Act) -> bool {
 fn target(act: &Act) -> Option<usize> {
     match *act {
         Act::Goto(to) | Act::If { to, .. } | Act::IfNil { to, .. } | Act::IfCmp { to, .. }
-        | Act::ForPrep(_, to) | Act::ForLoop(_, to) => Some(to),
+        | Act::ForPrep(_, to) | Act::ForLoop(_, to) | Act::Attempt { to, .. } => Some(to),
         _ => None,
     }
 }
@@ -415,7 +416,11 @@ impl Typed {
         });
         let doubles = policy.guess == Kind::Num && policy.rules.has(Rules::DOUBLE_NUMBERS);
         let counts = expected.iter().copied()
-            .filter(|&pc| doubles && matches!(&f.code[pc].op, ir::Op::GetField { name, .. } if length(name))).collect();
+            .filter(|&pc| doubles && match &f.code[pc].op {
+                ir::Op::GetField { name, .. } => length(name),
+                ir::Op::Attempt { id, .. } => *id == ir::Intrinsic::TextUnitAt,
+                _ => false,
+            }).collect();
         let mut t = Self {
             elements, expected, counts, whole: BTreeMap::new(), loans: BTreeMap::new(), straight: BTreeSet::new(), busy: BTreeSet::new(), lends: false, acts, nodes, first, end, states: BTreeMap::new(), live: BTreeMap::new(), falls_back: BTreeSet::new(), policy, special,
             clean: clean.clone(), held: BTreeMap::new(),
@@ -540,7 +545,8 @@ impl Typed {
                     if let Some(u) = uses(act, &regs, policy.suspends) {
                         for r in u.writes {
                             if let Some(slot) = held.get_mut(r as usize) {
-                                *slot = needs.is_none() && !matches!(regs.get(&r), Some(Kind::Nil))
+                                // One that missed left what was there.
+                                *slot = matches!(act, Act::Attempt { .. }) && *slot || needs.is_none() && !matches!(regs.get(&r), Some(Kind::Nil))
                                     && regs.get(&r).is_none_or(|k| k.ty().is_none());
                             }
                         }
@@ -1025,7 +1031,7 @@ impl<'f> Lower<'_, 'f, '_> {
             (self.state, self.out) = (state, *out);
             self.b.switch_to_block(blocks[&(state, pc)]);
             self.known.clear();
-            if labels.contains(&(state, pc)) { self.spellings.clear(); }
+            if labels.contains(&(state, pc)) { self.spellings = self.missed.get(&pc).cloned().unwrap_or_default(); }
             self.pc = pc;
             self.rules = self.build.ir.rules_at(self.f, pc);
             let policy = t.policy_at(pc);

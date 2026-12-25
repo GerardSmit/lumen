@@ -167,6 +167,20 @@ fn every_operation_lowers() {
     b.enter(pad, 3);
     b.emit(Op::ForPrep { at: 0, exit: done });
     b.bind(again);
+    use Intrinsic as I;
+    for (id, kind) in [(I::ListPush, abi::ON_LIST), (I::ListPop, abi::ON_LIST), (I::TextUnitAt, abi::ON_TEXT), (I::MapGet, abi::ON_MAP),
+        (I::MapHas, abi::ON_SET), (I::MapSet, abi::ON_MAP), (I::MapDelete, abi::ON_MAP), (I::SetAdd, abi::ON_SET)] {
+        for callee in [None, Some(3)] {
+            let (other, end) = (b.label(), b.label());
+            let args = (5..5 + attempted(id).unwrap()).collect();
+            b.emit(Op::Attempt { dst: 4, id, on: 1, kinds: Kinds::of(&[kind]), callee, args, other });
+            b.emit(Op::SetGlobal { name: name(), src: 4 });
+            b.emit(Op::Jump { to: end });
+            b.bind(other);
+            b.emit(Op::Nop);
+            b.bind(end);
+        }
+    }
     b.emit(Op::BranchNil { test: 4, when: true, empty: true, to: done });
     b.emit(Op::BranchCompare { op: Compare::Strict, lhs: 0, rhs: 1, when: false, to: done });
     b.emit(Op::BranchCompare { op: Compare::Same, lhs: 0, rhs: 1, when: false, to: done });

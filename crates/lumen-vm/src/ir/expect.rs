@@ -748,6 +748,12 @@ impl<'m> World<'m> {
                 let h = self.native(at, *id, &args);
                 out.push((*dst, h));
             }
+            Op::Attempt { dst, id, on, args, .. } => {
+                let given: Vec<Reg> = std::iter::once(*on).chain(args.iter().copied()).collect();
+                let given = all(&given);
+                let h = self.native(at, *id, &given);
+                out.push((*dst, h));
+            }
             Op::Return { values } => if let Some(&r) = values.regs.first() { self.returns(id, see(r)); },
             Op::Yield { values, .. } => if let Some(&r) = values.regs.first() { self.put(Hint::Node((self.m.functions.len() + id) as u32), see(r)); },
             Op::Delegate { src, .. } => {

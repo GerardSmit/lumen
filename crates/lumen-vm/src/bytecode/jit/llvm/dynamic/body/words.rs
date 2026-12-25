@@ -138,19 +138,29 @@ pub(super) fn copy_into(b: &mut FunctionBuilder<'_>, src: Value, tag: Value, dst
 pub(in super::super) fn append_word(
     b: &mut FunctionBuilder<'_>, view: Value, at: Value, length: Value, src: Value, tag: Value,
 ) -> Value {
-    use std::mem::offset_of;
     let dst = element_at(b, view, at);
     copy_into(b, src, tag, dst);
     let one = b.iconst(Type::I64, 1);
     let next = b.binary(Bin::Iadd, at, one);
     b.store(MemKind::I64, length, next, 0);
+    set_bounds(b, view, next);
+    next
+}
+
+/// The list whose view is `view`, and whose length is kept in `storage`, has `next` elements now.
+pub(super) fn set_length(b: &mut FunctionBuilder<'_>, view: Value, storage: Value, next: Value) {
+    b.store(MemKind::I64, storage, next, abi::LIST_LENGTH_OFFSET);
+    set_bounds(b, view, next);
+}
+
+fn set_bounds(b: &mut FunctionBuilder<'_>, view: Value, next: Value) {
+    use std::mem::offset_of;
     let bound = b.convert(ConvOp::Wrap, Type::I32, next);
     b.store(MemKind::I32, view, bound, offset_of!(abi::Direct, readable) as i32);
     b.store(MemKind::I32, view, bound, offset_of!(abi::Direct, writable) as i32);
     let one = b.iconst(Type::I32, 1);
     let count = b.binary(Bin::Iadd, bound, one);
     b.store(MemKind::I32, view, count, offset_of!(abi::Direct, count) as i32);
-    next
 }
 
 /// Take an owner of the source before releasing the destination. The source

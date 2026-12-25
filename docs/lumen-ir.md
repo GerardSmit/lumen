@@ -95,7 +95,7 @@ Branch targets are positions in `code`. While a function is written, they are la
 | Arithmetic | `Binary` `Negate` `Invert` `Truth` `Compare` `IsKind` `RunsNative` `Convert` `Increment` `Length` `Concat` `Format` |
 | Access | `GetIndex` `SetIndex` `GetField` `SetField` `GetPath` `GetHostField` `GetPrivate` `SetPrivate` `Method` `Delete` `Contains` `GetSlice` `SetSlice` `GetParent` `Define` `Accessor` |
 | Containers and objects | `New` `NewObject` `NewClass` `NewSized` `NewFilled` `NewRepeated` `UseLayout` `Append` `Extend` `SetRun` `CopyValue` `GetPrototype` `SetPrototype` `InstanceOf` |
-| Calls | `Call` `TailCall` `CallList` `Construct` `Initialize` `Instance` `FindAccessor` `Return` `Varargs` `RestList` `ArgCount` `RestCount` `NewTarget` `Running` |
+| Calls | `Call` `Attempt` `TailCall` `CallList` `Construct` `Initialize` `Instance` `FindAccessor` `Return` `Varargs` `RestList` `ArgCount` `RestCount` `NewTarget` `Running` |
 | Loops | `ForPrep` `ForLoop` `ForInPrep` `ForInNext` `ForInLoop` `Iterate` `Next` `Unpack` `CloseIterator` `IterateAsync` `NextAsync` `CloseAsync` |
 | Errors | `Throw` `Fail` `CheckSet` `Enter` `Leave` |
 | Lifetime | `Release` |
@@ -616,6 +616,10 @@ read or store of a name that only accessors of the program have becomes `FindAcc
 as the other way, so nothing has to be proven about a class: the output answers from the lookup before, while
 nothing that it went through changed.
 
+`ir/attempts.rs` runs last, for native output. In front of a call of a method whose declared name suggests one of
+`attempted`, an `Attempt` does the same in place when the receiver is an ordinary container or text. When it is
+not, it has done nothing and control goes to the call as it was written.
+
 `ir/arguments.rs` settles missing and extra arguments next. A call known to run one
 function passes the constant defaults of the arguments it lacks. A function that only reads the length and
 elements at known positions of its `RestList` reads them with `RestCount` and `Varargs` instead.
@@ -717,7 +721,7 @@ Operations with no core instruction, which every language has to write through `
 `Accessor`, `GetPath`, `GetHostField`, `GetPrivate`, `SetPrivate`, `New`, `NewSized`, `NewObject`, `NewClass`, `UseLayout`, `NewFilled`, `NewRepeated`, `Append`, `Extend`, `SetRun`,
 `CopyValue`, `GetPrototype`, `SetPrototype`, `InstanceOf`, `CallList`, `Construct`, `RestList`, `ArgCount`, `RestCount`,
 `NewTarget`, `Iterate`, `Next`, `Unpack`, `CloseIterator`, `IterateAsync`, `NextAsync`, `CloseAsync`, `Throw`,
-`Fail`, `CheckSet`, `Await`, `Delegate`, `Library`, `BranchNil`, `BranchGiven`, `RunsNative`, an unproven `Typed`, and these forms of
+`Fail`, `CheckSet`, `Await`, `Delegate`, `Library`, `BranchNil`, `BranchGiven`, `RunsNative`, `Attempt`, an unproven `Typed`, and these forms of
 core operations: `Call` and `TailCall` with a receiver, `GetCell` with `unset`, `GetGlobal` with `optional`, `Binary` of a
 bitwise operator, `Compare` and `BranchCompare` of `Same` and `Strict`. `Binary { in_place }` is written as the
 ordinary instruction; a language that needs the difference finds it through `Placed::main`.

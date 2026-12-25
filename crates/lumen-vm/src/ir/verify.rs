@@ -76,6 +76,8 @@ fn function(m: &Module, f: &Function) -> Result<(), String> {
                 if captures.len() > target.captures { return wrong(format!("{} captures for the {} of {}", captures.len(), target.captures, target.name)); }
                 if captures.iter().any(|c| matches!(c, Capture::Outer(n) if *n >= f.captures)) { return wrong("captures a missing capture".into()); }
             }
+            Op::Attempt { id, args, .. } if super::op::attempted(*id) != Some(args.len()) =>
+                return wrong(format!("an attempt of {id:?} with {} arguments", args.len())),
             Op::IsClosure { function, .. } if *function >= m.functions.len() => return wrong(format!("missing function {function}")),
             Op::CaptureOf { function, index, .. } if m.functions.get(*function).is_none_or(|g| *index >= g.captures) =>
                 return wrong(format!("capture {index} of function {function}")),

@@ -415,6 +415,12 @@ pub enum Op {
 
     /// Call a library function.
     Library { dst: Reg, id: Intrinsic, args: Vec<Reg> },
+    /// Do what a call of the library function `id` as a method of `on` with `args` does, and go on with its
+    /// result in `dst`. Or do nothing at all and continue at `other`, which only this leads to: when `on` is
+    /// not of `kinds`, has names or a prototype of its own, or needs more than this operation does. With
+    /// `callee`, what an earlier lookup found, also when that is not the function as a method. See
+    /// [`attempted`] for what `id` can be. `dst` is not read after a miss.
+    Attempt { dst: Reg, id: Intrinsic, on: Reg, kinds: Kinds, callee: Option<Reg>, args: Vec<Reg>, other: usize },
     /// The code here ran, for hosts that count which parts of a program do.
     Reached,
     /// Record the source position for error messages.
@@ -429,6 +435,17 @@ pub enum Op {
     /// Continue at `to` when the caller supplied this parameter. Needs
     /// [`super::Traits::marks_missing`].
     BranchGiven { param: Reg, to: usize },
+}
+
+/// How many arguments [`Op::Attempt`] takes for a library function. None for one that it cannot do.
+pub fn attempted(id: Intrinsic) -> Option<usize> {
+    use Intrinsic as I;
+    match id {
+        I::ListPop => Some(0),
+        I::ListPush | I::TextUnitAt | I::MapGet | I::MapHas | I::MapDelete | I::SetAdd => Some(1),
+        I::MapSet => Some(2),
+        _ => None,
+    }
 }
 
 impl Op {
@@ -448,6 +465,7 @@ impl Op {
             Self::Jump { to } | Self::Branch { to, .. } | Self::BranchNil { to, .. } | Self::BranchCompare { to, .. }
             | Self::ForInPrep { to, .. } | Self::BranchGiven { to, .. } => *to,
             Self::ForPrep { exit, .. } => *exit,
+            Self::Attempt { other, .. } => *other,
             Self::ForLoop { body, .. } | Self::ForInLoop { body, .. } => *body,
             _ => return None,
         })
@@ -459,6 +477,7 @@ impl Op {
             Self::Jump { to } | Self::Branch { to, .. } | Self::BranchNil { to, .. } | Self::BranchCompare { to, .. }
             | Self::ForInPrep { to, .. } | Self::BranchGiven { to, .. } => to,
             Self::ForPrep { exit, .. } => exit,
+            Self::Attempt { other, .. } => other,
             Self::ForLoop { body, .. } | Self::ForInLoop { body, .. } => body,
             Self::Enter { handler, .. } => handler,
             _ => return None,
@@ -489,6 +508,12 @@ impl Op {
             Self::RunsNative { dst, callee, on, .. } => {
                 f(*callee, false);
                 on.iter().for_each(|&r| f(r, false));
+                f(*dst, true);
+            }
+            Self::Attempt { dst, on, callee, args, .. } => {
+                f(*on, false);
+                callee.iter().for_each(|&r| f(r, false));
+                all(f, args);
                 f(*dst, true);
             }
             Self::Closure { dst, captures, .. } => {

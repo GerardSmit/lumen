@@ -36,6 +36,7 @@ struct Wanted {
 }
 
 mod added;
+mod attempts;
 mod bitwise;
 pub(super) mod borrowed;
 mod cells;
@@ -114,6 +115,8 @@ struct Lower<'a, 'f, 'p> {
     known: BTreeMap<u32, u32>,
     /// How the function in a register was named by the instruction that loaded it, in the current block.
     spellings: BTreeMap<u32, String>,
+    /// The same where an [`Op::Attempt`] that missed continues.
+    missed: BTreeMap<usize, BTreeMap<u32, String>>,
     blocks: BTreeMap<Node, Block>,
     /// The landing pad of each state whose instructions can fail.
     pads: BTreeMap<usize, Block>,
@@ -276,7 +279,7 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
         uniform_rules, streams, scans, numeric,
         build, sites, f: p, pc: 0, b, refs: Refs::new(), unit, ctx, base, rules, scratch: registers as u32, record_base, iterators, ranges, splits, fused, pairs, loops,
         environment: None, cells: BTreeMap::new(),
-        typed: typed.iter().flat_map(|t| t.entries()).collect(), returns: vec![], known: BTreeMap::new(), spellings: BTreeMap::new(),
+        typed: typed.iter().flat_map(|t| t.entries()).collect(), returns: vec![], known: BTreeMap::new(), spellings: BTreeMap::new(), missed: BTreeMap::new(),
         blocks, pads: BTreeMap::new(), raised: BTreeMap::new(), exits: vec![], ended: None, overlay: None, wanted: None, flow, state: 0, out: 0, resumes: vec![],
         ends, returned: None, returning: BTreeSet::new(), clean, preheaders: BTreeMap::new(), large: p.code.len() > LARGE, literals: vec![], frameless: false,
     };
@@ -293,7 +296,7 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
             }
             l.b.switch_to_block(block);
             l.known.clear();
-            if labels.contains(&(state, pc)) { l.spellings.clear(); }
+            if labels.contains(&(state, pc)) { l.spellings = l.missed.get(&pc).cloned().unwrap_or_default(); }
         } else if falls.take().map(|(from, to)| l.flow.node(from, to)) != Some((state, pc)) {
             return Err(format!("the instruction at {pc} has no incoming edge"));
         }
@@ -384,7 +387,7 @@ pub(super) fn quick(build: &mut Build<'_>, sites: &Sites, unit: u32) -> Result<O
         uniform_rules: true, streams: BTreeMap::new(), scans: BTreeMap::new(), numeric: BTreeMap::new(),
         build, sites, f: p, pc: first.1, b, refs: Refs::new(), unit, ctx, base, rules, scratch: p.regs as u32, record_base: None,
         iterators: BTreeMap::new(), ranges: BTreeMap::new(), splits: BTreeSet::new(), fused: BTreeMap::new(), pairs: BTreeMap::new(), loops: vec![], environment: None, cells: BTreeMap::new(), typed: BTreeSet::new(), returns: vec![], known: BTreeMap::new(),
-        spellings: BTreeMap::new(), blocks: BTreeMap::new(), pads: BTreeMap::new(), raised: BTreeMap::new(), exits: vec![], ended: None,
+        spellings: BTreeMap::new(), missed: BTreeMap::new(), blocks: BTreeMap::new(), pads: BTreeMap::new(), raised: BTreeMap::new(), exits: vec![], ended: None,
         overlay: None, wanted: None, flow, state: first.0, out: first.0, resumes: vec![], ends, returned: None, returning: BTreeSet::new(), clean: Default::default(),
         preheaders: BTreeMap::new(), large: false, literals: vec![], frameless: true,
     };
@@ -3604,6 +3607,7 @@ impl Lower<'_, '_, '_> {
             }
             Op::NewFilled { dst, count, fill } => { let fill = self.build.pool.add(fill); self.call(Service::NewFilled, r(dst), r(count), 0, fill)?; }
             Op::NewRepeated { dst, kind, count, fill } => self.call(Service::NewRepeated, r(dst), r(count), r(fill), *kind)?,
+            Op::Append { to, items } if items.regs.len() == 1 && !items.open && !self.cold() => self.append(r(to), first(&items.regs))?,
             Op::Append { to, items } => self.call(Service::Append, r(to), first(&items.regs), items.regs.len() as u32, u32::from(items.open))?,
             Op::Extend { to, from } => self.call(Service::Extend, r(to), r(from), 0, 0)?,
             Op::SetRun { on, at, items } => {
@@ -3765,6 +3769,9 @@ impl Lower<'_, '_, '_> {
                     _ => self.call(Service::Intrinsic, dst, at, count, *id as u32)?,
                 }
             }
+            Op::Attempt { dst, id, on, kinds, callee, args, other } => self.attempt(attempts::Attempt {
+                dst: r(dst), id: *id, on: r(on), kinds: *kinds, callee: callee.as_ref().map(r), args, other: *other,
+            })?,
             Op::Line { .. } if self.unseen_line() => {}
             Op::Line { line, chunk } => { let chunk = self.build.pool.add(chunk); self.position(*line, chunk); }
 
