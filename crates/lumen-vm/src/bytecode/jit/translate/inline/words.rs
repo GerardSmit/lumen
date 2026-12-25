@@ -94,6 +94,9 @@ fn fits<L: Lang>(q: &Frozen<L>) -> bool {
     refusal.is_none()
 }
 
+/// Parameters that a callee which is not known may have beyond those it is given.
+const SPARE: usize = 2;
+
 impl<'a, L: Lang> Tr<'a, '_, L> {
     /// The code of the function for the words `given`: its own, its receiver's and its parameters'.
     pub(in crate::bytecode::jit::translate) fn body_on_words(&mut self, given: &[V]) -> Result<(), String> {
@@ -339,9 +342,14 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     let held = self.fb.load_with(PTR_MEM, closure, self.lay.cl_proto, super::super::CLOSURE_PROTO);
                     let past = self.ptrc(self.lay.rc_value as i64);
                     let proto = self.fb.binary(BinaryOp::Iadd, held, past);
-                    // It may have fewer parameters: what it does not take it does not look at.
+                    // It may have fewer parameters: what it does not take it does not look at. Those of a call with
+                    // more callees than are told apart may have some more than it is given.
                     let seen = body.q.jit.several_at(at).into_iter().flatten().chain(body.q.jit.callee_at(at));
-                    let count = seen.map(|r| r.nparams as usize).fold(given.len() - 2, usize::max);
+                    let given_most = given.len() - 2;
+                    let count = match seen.map(|r| r.nparams as usize).max() {
+                        Some(most) => most.max(given_most),
+                        None => (given_most + SPARE).min(MOST_ARGS.max(given_most)),
+                    };
                     let takes = self.fb.load(MemKind::I32U8, proto, self.lay.p_nparams);
                     let most = self.i32c(count as i64);
                     let few = self.fb.icmp(IntCC::Ule, takes, most);
