@@ -152,17 +152,8 @@ impl Context {
         Ok(names)
     }
 
-    /// Give a new instance the slots of the class `from`, when that has a shape.
-    pub(in crate::managed::dynamic) fn t_give_slots(&self, object: &Value, from: &Value) -> Res<()> {
-        let Some(shape) = from.read_table(Table::shape).flatten() else { return Ok(()) };
-        if object.read_table(|t| t.shape().is_some()) != Some(false) { return Ok(()); }
-        let fixed = self.t_born_slots(shape)?;
-        object.with_table(|t| t.use_fixed(fixed));
-        Ok(())
-    }
-
-    /// The slots of an instance of a layout of `shape`. The fields a layout declares exist from
-    /// birth, so the first store into one only replaces it.
+    /// The slots of an instance of a layout of `shape`, apart from an object.
+    #[cfg(test)]
     pub(in crate::managed::dynamic) fn t_born_slots(&self, shape: alloc::rc::Rc<Shape>) -> Res<Fixed> {
         let count = shape.names.len();
         match Fixed::filled(shape, (0..count).map(|_| Value::NIL)) {
@@ -175,6 +166,12 @@ impl Context {
     /// class gives. Without a layout it can take `room` fields before it needs more memory.
     pub(in crate::managed::dynamic) fn t_born(&self, class: &Value, proto: &Value, room: usize) -> Res<Value> {
         let (layout, inherited) = class.read_table(|t| (t.shape(), t.flags & (CLOSED | BOXED))).unwrap_or((None, 0));
+        self.t_object_of(layout, proto, inherited, room)
+    }
+
+    /// A new object that inherits from `proto`, with the flags `inherited`. The fields a layout declares
+    /// exist from birth, so the first store into one only replaces it.
+    fn t_object_of(&self, layout: Option<alloc::rc::Rc<Shape>>, proto: &Value, inherited: u8, room: usize) -> Res<Value> {
         let mut table = match (&layout, self.t_root(abi::OBJECT)) {
             (Some(shape), _) => {
                 let count = shape.names.len();
@@ -482,10 +479,14 @@ service! {
     }
 
     fn lumen_d1_new_object(ctx, r, a, b, c, imm) {
-        let mut object = Table::new(imm);
-        object.proto = r.get(b);
-        let value = ctx.new_table(object)?;
-        if imm == abi::OBJECT { ctx.t_give_slots(&value, &r.get(b))?; }
+        let proto = r.get(b);
+        let value = if imm == abi::OBJECT {
+            ctx.t_object_of(proto.read_table(Table::shape).flatten(), &proto, 0, FIRST_ROOM)?
+        } else {
+            let mut object = Table::new(imm);
+            object.proto = proto;
+            ctx.new_table(object)?
+        };
         r.set(a, value);
         Ok(())
     }
@@ -885,7 +886,7 @@ mod field_site_tests {
     }
 
     #[test]
-    fn a_table_of_a_dead_object_brings_the_next_one_only_its_room() {
+    fn an_object_in_the_slot_of_a_dead_one_has_nothing_of_it() {
         with_names(Rules::FIELDS_ARE_KEYS.with(Rules::TEXT_KEYS), &["first", "second"], |ctx| {
             let child = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
             let owners = child.payload().unwrap().strong();

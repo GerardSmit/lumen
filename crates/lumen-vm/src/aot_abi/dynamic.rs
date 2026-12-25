@@ -309,6 +309,8 @@ pub const SCRATCH: u32 = 7;
 /// Its length word may also carry a checked closure identity. Other
 /// objects have an empty Direct.
 pub const VIEW_OFFSET: u32 = 8;
+/// From the address in a [`REF`] to the room for the fields of a table, as words.
+pub const RECORD_FIELDS: u32 = 80;
 
 /// Only a closure with this image index and this exact number of
 /// capture words can publish the value. No aligned address can match.

@@ -1162,31 +1162,6 @@ impl Context {
         }
         Ok(Value::object(root))
     }
-    pub(super) fn new_table(&self, table: Table) -> Res<Value> {
-        let Some(table) = table::TableBox::new(table) else { return self.exhausted() };
-        self.place_table(table, Table::expose)
-    }
-    /// The object of a table that [`Context::fielded_table`] made and only got fields, a prototype and flags since.
-    pub(super) fn new_fielded(&self, table: table::TableBox) -> Res<Value> { self.place_table(table, Table::expose_new) }
-    #[inline]
-    fn place_table(&self, mut table: table::TableBox, expose: impl FnOnce(&mut Table) -> u64) -> Res<Value> {
-        if table.kind == abi::MAP {
-            let rules = self.rules();
-            table.counted = table::counts_array(table.kind, rules);
-            table.appends = table.counted && !rules.has(Rules::PROTOTYPE_FIELD);
-        }
-        table.belongs(&self.spares);
-        if self.heap.live_objects() >= i64::from(self.limits.0) { let _ = self.poll(); }
-        // The view lies in the box, which stays where it is.
-        let view = expose(&mut table);
-        let payload = Payload { view, scratch: GcScratch::new(), kind: Kind::Dynamic(Object::Table(table)), length: 0 };
-        self.place(payload, 0).map(Value::object)
-    }
-    /// A table of `kind` without fields yet, not placed in an object, that has the shape `shape` and
-    /// room for `room` fields. It comes from an object that died when there is one.
-    pub(super) fn fielded_table(&self, kind: u32, shape: &alloc::rc::Rc<table::Shape>, room: usize) -> Res<table::TableBox> {
-        Table::fielded(&self.spares, kind, shape, room).map_or_else(|| self.exhausted(), Ok)
-    }
     pub(super) fn new_list(&self, kind: u32, items: Vec<Value>) -> Res<Value> {
         self.new_table(Table::from_items(kind, items))
     }
