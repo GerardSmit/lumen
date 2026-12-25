@@ -157,9 +157,11 @@ impl Module {
         }
         // LLVMCodeGenLevelNone = 0, LLVMCodeGenLevelAggressive = 3.
         let level = if self.level == Optimization::None { 0 } else { 3 };
-        // PIC on the host permits linking the result into shared libraries.
+        // Desktop linkers make position-independent executables, and shared libraries need it too.
         // Bare-metal targets retain their default relocation model.
-        let reloc = if triple.to_bytes() == self.host_triple().as_bytes() { 2 } else { 0 };
+        let name = triple.to_string_lossy();
+        let desktop = ["windows", "linux", "darwin", "macos"].iter().any(|os| name.contains(os));
+        let reloc = if desktop || triple.to_bytes() == self.host_triple().as_bytes() { 2 } else { 0 };
         let (cpu, features) = (tuning.cpu.as_ptr(), tuning.features.as_ptr());
         let machine = (api.LLVMCreateTargetMachine)(target, triple.as_ptr(), cpu, features, level, reloc, 0);
         if machine == Machine::NULL { return Err("cannot create LLVM target machine".into()); }
