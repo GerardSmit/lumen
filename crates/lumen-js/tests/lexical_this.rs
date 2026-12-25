@@ -93,3 +93,74 @@ fn receiver_read_precedes_assignment_rhs() {
     "#,
     );
 }
+
+#[test]
+fn parent_constructors_run_on_the_object_with_the_arguments_in_order() {
+    check(
+        r#"
+        const log=[], note=(x)=>{ log.push(x); return x; };
+        class Base {
+            constructor(a,b=5) { this.a=a; this.b=b; this.n=arguments.length; this.t=new.target; }
+        }
+        class Plain extends Base { constructor(a) { super(note(a),note(2)); this.c=3; } }
+        class Few extends Base { constructor() { super(1); } }
+        class Many extends Base { constructor() { super(1,2,3,4,5,6,7,8,9,10); } }
+        class Field extends Plain { d=this.a+1; }
+        class Brand extends Plain { #m() { return this.a; } get m() { return this.#m(); } }
+        class Swap extends Base { constructor(o) { super(1); return o; } }
+        class Over extends Swap { constructor(o) { super(o); this.e=6; } }
+        for(let i=0;i<50;i++) {
+            log.length=0;
+            const p=new Plain(i);
+            assert(p.a===i && p.b===2 && p.c===3 && p.n===2 && p.t===Plain && log.join()===i+',2');
+            const f=new Few(); assert(f.a===1 && f.b===5 && f.n===1 && f.t===Few);
+            const m=new Many(); assert(m.b===2 && m.n===10);
+            assert(new Field(i).d===i+1 && new Brand(i).m===i);
+            const o={}, v=new Over(o); assert(v===o && o.e===6 && o.a===undefined);
+        }
+        class Twice extends Base { constructor() { super(1); super(2); } }
+        let failed=0;
+        try { new Twice(); } catch(e) { failed+=e instanceof ReferenceError; }
+        class Thrower { constructor() { throw new RangeError('x'); } }
+        class Child extends Thrower { constructor() { try { super(); } catch(e) { failed+=e instanceof RangeError; } super(); } }
+        try { new Child(); } catch(e) { failed+=e instanceof RangeError; }
+        assert(failed===3);
+        class List extends Array { constructor(n) { super(n); this.push(1); } }
+        assert(new List(2).length===3);
+        // The parent is the prototype the class has now.
+        class Other { constructor(a) { this.other=a; } }
+        Object.setPrototypeOf(Few,Other);
+        const g=new Few(); assert(g.other===1 && g.a===undefined);
+    "#,
+    );
+}
+
+#[test]
+fn accessors_of_prototypes_see_changes_and_throw() {
+    check(
+        r#"
+        class A { constructor(v) { this.v=v; } get x() { return this.v; } set x(v) { this.v=v*2; } }
+        class B extends A { get y() { return this; } }
+        const a=new A(1), b=new B(2);
+        for(let i=0;i<50;i++) {
+            a.x=i; b.x=i+1;
+            assert(a.x===i*2 && b.x===i*2+2 && b.y===b);
+        }
+        const read=(o)=>o.x, write=(o,v)=>{ o.x=v; };
+        for(let i=0;i<50;i++) { write(b,i); assert(read(b)===i*2); }
+        Object.defineProperty(B.prototype,'x',{ get() { return 'new'; }, set(v) { this.w=v; }, configurable:true });
+        write(b,7); assert(read(b)==='new' && b.w===7 && read(a)===98);
+        const frozen=Object.freeze(new A(4)); assert(read(frozen)===4);
+        Object.defineProperty(b,'x',{ value:'own', writable:true }); write(b,1); assert(read(b)===1 && b.w===7);
+        class T { get x() { throw new RangeError('g'); } set x(v) { throw new TypeError('s'); } }
+        const t=new T(); let seen='';
+        for(let i=0;i<20;i++) {
+            try { read(t); } catch(e) { seen+=e.message; }
+            try { write(t,i); } catch(e) { seen+=e.message; }
+        }
+        assert(seen==='gs'.repeat(20));
+        const proxied=Object.create(new Proxy({},{ get:(o,k)=>k, set:(o,k,v,r)=>{ seen=k+v; return true; } }));
+        write(proxied,3); assert(read(proxied)==='x' && seen==='x3');
+    "#,
+    );
+}

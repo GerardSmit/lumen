@@ -167,7 +167,9 @@ impl Compiler<'_> {
             Ok(())
         })?;
 
-        if derived {
+        // Without any the name stays undefined.
+        let initialized = is_decorated(class) || class.members.iter().any(|m| is_instance_field(m) || needs_brand(m) && !m.is_static);
+        if derived && initialized {
             let fields = self.reg();
             self.synthetic("%fields", 0, fields, |c| c.define_fields(class, 0))?;
             self.set_internal(FIELDS, fields)?;
@@ -587,17 +589,11 @@ impl Compiler<'_> {
         let class = self.reg();
         self.load(&var, class)?;
         self.emit(Op::GetPrototype { dst: parent_reg, src: class });
-        self.temporary(|c| {
-            let (key, has, end) = (c.reg(), c.reg(), c.b().label());
-            c.constant(init, Const::Nil);
-            c.constant(key, OWN_CONSTRUCTOR);
-            c.emit(Op::library(has, I::HasOwn, [parent_reg, key]));
-            c.b().branch(has, false, end);
-            c.emit(Op::library(init, I::GetOwn, [parent_reg, key]));
-            c.b().bind(end);
-            Ok(())
-        })?;
+        // A list only where the initializer of the parent does not take the arguments as they are.
+        let direct = args.len() <= super::expr::RUN && args.iter().all(|a| matches!(a, ArrayElem::Item(_)));
+        let given = if direct { Some(self.items(args)?) } else { None };
         match args {
+            _ if given.is_some() => {}
             [ArrayElem::Spread(Expr::Ident(n))] if n == PASSED => {
                 let var = self.internal(PASSED)?;
                 self.load(&var, list)?;
@@ -614,6 +610,24 @@ impl Compiler<'_> {
         self.constant(hole, Const::Hole);
         self.emit(Op::Compare { dst: unset, op: Compare::Same, lhs: current, rhs: hole });
         let (native, bound) = (self.b().label(), self.b().label());
+        if let Some(args) = given {
+            let (ran, other) = (self.reg(), self.b().label());
+            self.b().branch(unset, false, other);
+            self.emit(Op::Initialize { ran, class: parent_reg, member: Const::text(OWN_CONSTRUCTOR), object: obj, target, args: args.clone() });
+            self.b().branch(ran, true, bound);
+            self.b().bind(other);
+            self.emit(Op::New { dst: list, kind: LIST, items: args });
+        }
+        self.temporary(|c| {
+            let (key, has, end) = (c.reg(), c.reg(), c.b().label());
+            c.constant(init, Const::Nil);
+            c.constant(key, OWN_CONSTRUCTOR);
+            c.emit(Op::library(has, I::HasOwn, [parent_reg, key]));
+            c.b().branch(has, false, end);
+            c.emit(Op::library(init, I::GetOwn, [parent_reg, key]));
+            c.b().bind(end);
+            Ok(())
+        })?;
         // The parent makes an object of its own when there is one already, for nothing.
         self.b().branch(unset, false, native);
         self.b().branch_nil(init, true, native);
@@ -640,7 +654,10 @@ impl Compiler<'_> {
         let fields = self.internal(FIELDS)?;
         let (callee, unused) = (self.reg(), self.reg());
         self.load(&fields, callee)?;
+        let none = self.b().label();
+        self.b().branch_nil(callee, true, none);
         self.emit(Op::Call { callee, receiver: Some(obj), args: Args::none(), results: Results::one(unused) });
+        self.b().bind(none);
         if let Some(dst) = dst { self.b().copy(dst, obj); }
         Ok(())
     }

@@ -258,7 +258,7 @@ fn usage() {
     println!("  --signing-key env:NAME|file:PATH   sign shared-VM native images");
     #[cfg(feature = "llvm")]
     {
-            println!("LLVM: compile ENTRY --backend llvm [--emit llvm-bc|llvm-ir|obj] [--llvm-opt none|speed|size] [-o OUTPUT]");
+            println!("LLVM: compile ENTRY --backend llvm [--emit llvm-bc|llvm-ir|obj] [--llvm-opt none|speed|size] [--llvm-threads N] [-o OUTPUT]");
             println!("C wrappers and targets: [--llvm-dynamic-export NAME/ARITY] [--llvm-native MODULE[=SIGNATURES.json]] [--llvm-console portable|TARGET] [--target LLVM_TRIPLE [--llvm-cpu CPU] [--llvm-features +FEATURE,-FEATURE]]");
     }
     #[cfg(feature = "js")]
@@ -530,6 +530,7 @@ struct LlvmFlags<'a> {
     has_options: bool,
     emit: Option<&'a str>,
     llvm_opt: Option<&'a str>,
+    threads: Option<usize>,
     llvm_cpu: Option<&'a str>,
     llvm_features: Option<&'a str>,
     console: Option<&'a str>,
@@ -585,6 +586,10 @@ impl<'a> LlvmFlags<'a> {
             }
             "--emit" => self.emit = Some(iter.next().ok_or("--emit requires llvm-bc, llvm-ir or obj")?.as_str()),
             "--llvm-opt" => self.llvm_opt = Some(iter.next().ok_or("--llvm-opt requires none, speed or size")?.as_str()),
+            "--llvm-threads" => {
+                let err = "--llvm-threads requires a number above 0";
+                self.threads = Some(iter.next().and_then(|s| s.parse().ok()).filter(|&n| n > 0).ok_or(err)?);
+            }
             "--llvm-dynamic" => {}
             "--llvm-dynamic-export" => {
                 let err = "--llvm-dynamic-export requires name/arity";
@@ -601,7 +606,7 @@ impl<'a> LlvmFlags<'a> {
     }
 
     fn compile(self, project: Project, args: &[String], is_named: bool) -> Result<(), String> {
-        let Self { emit, llvm_opt, mut llvm_cpu, mut llvm_features, console, dynamic, natives, .. } = self;
+        let Self { emit, llvm_opt, threads, mut llvm_cpu, mut llvm_features, console, dynamic, natives, .. } = self;
         let Project { config, image, mut target, spec, .. } = project;
         let crate::aot_config::Config { entry, output, file, signing_key, .. } = config;
         let host_inputs = file.into_iter().collect();
@@ -636,6 +641,7 @@ impl<'a> LlvmFlags<'a> {
             output, crate::llvm::Options {
                 emit: emit.unwrap_or("llvm-bc"),
                 optimization: llvm_opt.unwrap_or("speed"),
+                threads,
                 dynamic: &dynamic,
                 natives: &natives,
                 console: console.is_some(),

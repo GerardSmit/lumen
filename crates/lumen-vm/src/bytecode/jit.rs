@@ -2288,7 +2288,8 @@ impl WordFn {
     /// The same native where only what its result counts as in a condition is of use.
     pub(super) fn counting(self) -> Option<WordFn> {
         let call = self.counts?;
-        Some(WordFn { call, inline: None, gives: WordGives::Truth, makes: None, wide: None, many: None, counts: None, ..self })
+        let args = self.args.min(2);
+        Some(WordFn { call, args, inline: None, gives: WordGives::Truth, makes: None, wide: None, many: None, counts: None, ..self })
     }
 
     /// What a call of `call` does to memory.
@@ -2898,6 +2899,11 @@ struct Outdated(Arc<Underway>);
 impl Drop for Outdated {
     fn drop(&mut self) {
         while !self.0.built.is_done() {
+            if lumen_os::thread::is_last_of_process() {
+                // Nobody builds it any more. What it refers to goes with the process.
+                std::mem::forget(self.0.clone());
+                return;
+            }
             std::thread::yield_now();
         }
         drop(self.0.built.take());

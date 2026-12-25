@@ -161,6 +161,19 @@ fn float_min_max_and_saturation() {
         b.ret(&[y]);
         b.finish();
         m.define(name, &f).unwrap();
+        // The same with a constant on either side.
+        for (side, limit) in [("right", 1.5), ("left", -1.5), ("zero", -0.0)] {
+            let name = format!("{name}_{side}");
+            let mut f = Function::new(&name, Signature::new(vec![Type::F64], vec![Type::F64]));
+            let mut b = FunctionBuilder::new(&mut f);
+            let entry = b.create_entry_block();
+            let x = b.block_params(entry)[0];
+            let k = b.f64const(limit);
+            let y = if side == "left" { b.binary(op, k, x) } else { b.binary(op, x, k) };
+            b.ret(&[y]);
+            b.finish();
+            m.define(&name, &f).unwrap();
+        }
     }
     let mut f = Function::new("sat", Signature::new(vec![Type::F64], vec![Type::I32]));
     let mut b = FunctionBuilder::new(&mut f);
@@ -183,6 +196,14 @@ fn float_min_max_and_saturation() {
         assert_eq!(fun(-0., 0.).to_bits(), zero.to_bits());
         assert_eq!(fun(0., -0.).to_bits(), zero.to_bits());
         assert!(fun(f64::NAN, 1.).is_nan() && fun(1., f64::NAN).is_nan());
+        for (side, limit) in [("right", 1.5), ("left", -1.5), ("zero", -0.0)] {
+            let one: extern "C" fn(f64) -> f64 =
+                unsafe { std::mem::transmute(jit.address(&format!("{name}_{side}")).unwrap()) };
+            assert!(one(f64::NAN).is_nan());
+            for x in [f64::NEG_INFINITY, -2.0, -1.5, -0.0, 0.0, 1.0, 1.5, 7.0, f64::INFINITY] {
+                assert_eq!(one(x).to_bits(), fun(x, limit).to_bits(), "{name} of {x} and {limit}");
+            }
+        }
     }
 }
 
@@ -822,6 +843,172 @@ fn linked_lazy_exports_share_one_guard_per_identity() {
     assert_eq!(ir.matches("call i32 @lumen_v1_initialize(").count(), 3);
     assert_eq!(m.imports(), ["lumen_v1_initialize"]);
     assert_eq!(m.functions().len(), 3);
+}
+
+/// Exports `f0(x)` to `f5(x)`, which add the number `x` is as an int32 to a variable they share, through a local
+/// that is not inlined, and return their number more than it then holds.
+fn sharing(triple: Option<&str>) -> Option<Module> {
+    let mut m = module()?;
+    if let Some(triple) = triple {
+        if let Err(why) = m.set_target(triple) {
+            eprintln!("LLVM without {triple}: {why}");
+            return None;
+        }
+    }
+    let sig = Signature::new(vec![Type::F64], vec![Type::F64]);
+    m.numeric_binding(1, 0, 900, 1.0).unwrap();
+    let mut f = Function::new("bump", sig.clone());
+    let mut b = FunctionBuilder::new(&mut f);
+    let entry = b.create_entry_block();
+    let x = b.block_params(entry)[0];
+    let at = b.symbol_addr(900);
+    let old = b.load(MemKind::F64, at, 0);
+    let new = b.binary(BinaryOp::Fadd, old, x);
+    b.store(MemKind::F64, at, new, 0);
+    // Enough that no part gets a copy.
+    for _ in 0..20 {
+        let same = b.load(MemKind::F64, at, 0);
+        b.store(MemKind::F64, at, same, 0);
+    }
+    b.ret(&[new]);
+    b.finish();
+    m.define_local(1, &f, &[], &[], 0, true).unwrap();
+    let mut f = Function::new("whole", sig.clone());
+    let mut b = FunctionBuilder::new(&mut f);
+    let entry = b.create_entry_block();
+    let x = b.block_params(entry)[0];
+    let n = b.convert(ConvOp::ToInt32Modulo, Type::I32, x);
+    let y = b.convert(ConvOp::FromSint, Type::F64, n);
+    b.ret(&[y]);
+    b.finish();
+    m.define_local(2, &f, &[], &[], 0, false).unwrap();
+    for k in 0..6 {
+        let name = format!("f{k}");
+        let mut f = Function::new(&*name, sig.clone());
+        let (bump, whole) = (f.import_function(sig.clone(), 1), f.import_function(sig.clone(), 2));
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let x = b.block_params(entry)[0];
+        let y = b.call_fn(whole, &[x])[0];
+        b.call_fn(bump, &[y]);
+        let at = b.symbol_addr(900);
+        let sum = b.load(MemKind::F64, at, 0);
+        let more = b.f64const(f64::from(k));
+        let out = b.binary(BinaryOp::Fadd, sum, more);
+        b.ret(&[out]);
+        b.finish();
+        m.define(&name, &f).unwrap();
+    }
+    m.seal_state();
+    Some(m)
+}
+
+const EXPORTS: [&str; 6] = ["f0", "f1", "f2", "f3", "f4", "f5"];
+
+#[test]
+fn parts_linked_into_one_module_share_state_and_keep_locals_private() {
+    let Some(m) = sharing(None) else { return };
+    let m = m.optimize_by(8, Optimization::Speed, Some(3)).unwrap();
+    let mut names = m.functions();
+    names.sort();
+    assert_eq!(names, EXPORTS);
+    assert!(m.imports().is_empty(), "{:?}", m.imports());
+    let ir = m.ir().unwrap();
+    assert_eq!(ir.matches("@lumen_state_1_0 = internal").count(), 1, "{ir}");
+    let bump: Vec<&str> = ir.lines().filter(|l| l.starts_with("define ") && l.contains("@lumen_local_1(")).collect();
+    assert!(bump.len() == 1 && bump[0].starts_with("define internal "), "{bump:?}");
+    assert!(!ir.contains("hidden") && !ir.contains("available_externally") && !ir.contains("@lumen_to_int32"), "{ir}");
+    let jit = m.jit().unwrap();
+    // SAFETY: every export takes and returns one double.
+    let call = |name: &str, x: f64| unsafe {
+        std::mem::transmute::<usize, extern "C" fn(f64) -> f64>(jit.address(name).unwrap())(x)
+    };
+    assert_eq!(call("f0", 2.5), 3.0);
+    assert_eq!(call("f1", 4294967300.0), 8.0);
+    assert_eq!(call("f5", -7.0), 5.0);
+}
+
+#[test]
+fn a_joined_object_defines_only_the_exports_and_does_not_depend_on_threads() {
+    use object::{Object, ObjectSection, ObjectSymbol, RelocationTarget};
+    for triple in ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu", "aarch64-apple-macosx"] {
+        let compile = |threads| Some(sharing(Some(triple))?.compile_by(8, Optimization::Speed, Some(threads)).unwrap());
+        let Some(bytes) = compile(1) else { continue };
+        assert!(Some(&bytes) == compile(4).as_ref(), "{triple}");
+        if triple.contains("apple") {
+            assert_eq!(bytes[..4], [0xcf, 0xfa, 0xed, 0xfe]);
+            continue;
+        }
+        let file = object::File::parse(&bytes[..]).unwrap();
+        let of = |defined: bool| {
+            let mut names: Vec<&str> = file.symbols().filter(|s| s.is_global() && s.is_undefined() != defined)
+                .map(|s| s.name().unwrap())
+                // Constants, which the linker folds, and what asks for the support of floats.
+                .filter(|n| !n.is_empty() && !n.starts_with("__real@") && !n.starts_with("__xmm@") && *n != "_fltused").collect();
+            names.sort();
+            names
+        };
+        assert_eq!(of(true), EXPORTS, "{triple}");
+        assert!(of(false).is_empty(), "{triple}: {:?}", of(false));
+        assert!(file.sections().filter(|s| s.name() == Ok(".text")).count() > 1, "{triple}");
+        let mut state = file.symbols().filter(|s| s.name() == Ok("lumen_state_1_0"));
+        let state = (state.next().unwrap(), state.next());
+        assert!(state.0.is_local() && state.1.is_none(), "{triple}");
+        let mut uses = 0;
+        for section in file.sections() {
+            for (offset, relocation) in section.relocations() {
+                assert!(offset < section.size());
+                let RelocationTarget::Symbol(symbol) = relocation.target() else { panic!("{triple}: {relocation:?}") };
+                uses += usize::from(file.symbol_by_index(symbol).unwrap().name() == Ok("lumen_local_1"));
+            }
+        }
+        assert!(uses >= EXPORTS.len() - 1, "{triple}: {uses}");
+    }
+}
+
+#[test]
+fn a_small_module_is_not_divided() {
+    let Some(host) = module().map(|m| m.host_triple()) else { return };
+    let m = sharing(Some(&host)).unwrap();
+    let whole = {
+        let mut m = sharing(Some(&host)).unwrap();
+        m.optimize(Optimization::Speed).unwrap();
+        m.object().unwrap()
+    };
+    assert!(m.compile(Optimization::Speed, None).unwrap() == whole);
+}
+
+#[test]
+fn a_local_with_pointers_is_called_before_its_body_exists() {
+    let Some(mut m) = module() else { return };
+    let sig = Signature::new(vec![Type::I64], vec![Type::I32]);
+    m.expect_local(9, &sig, &[0]).unwrap();
+    m.expect_local(9, &sig, &[0]).unwrap();
+    assert!(m.expect_local(9, &sig, &[]).is_err());
+    let mut f = Function::new("through", sig.clone());
+    let callee = f.import_function(sig.clone(), 9);
+    let mut b = FunctionBuilder::new(&mut f);
+    let entry = b.create_entry_block();
+    let at = b.block_params(entry)[0];
+    let r = b.call_fn(callee, &[at])[0];
+    b.ret(&[r]);
+    b.finish();
+    m.define("through", &f).unwrap();
+    let mut f = Function::new("local", sig.clone());
+    let mut b = FunctionBuilder::new(&mut f);
+    let entry = b.create_entry_block();
+    let at = b.block_params(entry)[0];
+    let r = b.load(MemKind::I32, at, 0);
+    b.ret(&[r]);
+    b.finish();
+    m.define_local(9, &f, &[0], &[], 0, true).unwrap();
+    m.expect_local(9, &sig, &[0]).unwrap();
+    m.verify().unwrap();
+    let jit = roundtrip(m);
+    // SAFETY: matching C signatures.
+    let through: extern "C" fn(u64) -> u32 = unsafe { std::mem::transmute(jit.address("through").unwrap()) };
+    let value = 21u32;
+    assert_eq!(through(&raw const value as u64), 21);
 }
 
 #[test]

@@ -7,6 +7,7 @@ use lumen_codegen::{ConvOp, Function, Signature};
 use std::mem::offset_of;
 
 const ADD: u32 = (1 << 27) + 0x50_0010;
+const MOVE: u32 = (1 << 27) + 0x50_0014;
 
 /// `(context, registers, source, object, site)`, the last three as I32. Answers whether it stored.
 fn signature() -> Signature {
@@ -19,11 +20,14 @@ impl Lower<'_, '_, '_> {
     /// site's record says how. The I32 result is 1 then. Otherwise nothing changed.
     pub(super) fn add_field(&mut self, src: u32, on: u32, site: u32) -> Result<Value, String> {
         let removes = self.rules.has(Rules::NIL_REMOVES);
-        let id = ADD + u32::from(removes);
+        // A value that nothing reads any more goes to the field.
+        let moves = src != on && self.ends.ends(self.pc, src as usize);
+        let id = if moves { MOVE } else { ADD } + u32::from(removes);
         let helper = self.build.reference(&mut self.b, &mut self.refs, id, signature(), |build, sig| {
-            let mut f = Function::new(if removes { "add_present_field" } else { "add_field" }, sig.clone());
+            let name = format!("{}_{}field", if moves { "move" } else { "add" }, if removes { "present_" } else { "" });
+            let mut f = Function::new(&name, sig.clone());
             let mut body = FunctionBuilder::new(&mut f);
-            emit_add(&mut body, removes);
+            emit_add(&mut body, removes, moves);
             body.finish();
             build.module.define_local(id, &f, &[0, 1], &[], 0, true)
         })?;
@@ -32,8 +36,8 @@ impl Lower<'_, '_, '_> {
     }
 }
 
-/// With `removes`, storing NIL adds no field.
-fn emit_add(b: &mut FunctionBuilder<'_>, removes: bool) {
+/// With `removes`, storing NIL adds no field. With `moves` the register is NIL after.
+fn emit_add(b: &mut FunctionBuilder<'_>, removes: bool, moves: bool) {
     let field = |offset: usize| offset as i32;
     let entry = b.create_entry_block();
     let p = b.block_params(entry).to_vec();
@@ -91,7 +95,16 @@ fn emit_add(b: &mut FunctionBuilder<'_>, removes: bool) {
     let one = b.iconst(Type::I64, 1);
     let last = b.binary(Bin::Isub, count, one);
     let slot = b.scaled_addr(slots, last, i64::from(abi::WORD_BYTES));
-    words::copy_into(b, value, tag, slot);
+    if moves {
+        for offset in [0, abi::BITS_OFFSET as i32] {
+            let half = b.load(MemKind::I64, value, offset);
+            b.store(MemKind::I64, slot, half, offset);
+        }
+        b.store(MemKind::I64, value, zero, 0);
+        b.store(MemKind::I64, value, zero, abi::BITS_OFFSET as i32);
+    } else {
+        words::copy_into(b, value, tag, slot);
+    }
     let to = b.load(MemKind::I64, record, field(step + abi::BITS_OFFSET as usize));
     let grown = b.load(MemKind::I64, view, field(offset_of!(abi::Direct, grown)));
     let lasting = b.iconst(Type::I64, abi::GROWN_LASTING as i64);
@@ -99,6 +112,12 @@ fn emit_add(b: &mut FunctionBuilder<'_>, removes: bool) {
     b.store(MemKind::I64, grown, held, abi::GROWN_SHAPE_OFFSET);
     b.store(MemKind::I64, grown, count, abi::GROWN_COUNT_OFFSET);
     b.store(MemKind::I64, view, to, field(offset_of!(abi::Direct, shape)));
+    // An object that has its fields in its slot tells their shape there, too.
+    let object = b.load(MemKind::I64, object, abi::BITS_OFFSET as i32);
+    let own = b.load(MemKind::I64, object, abi::RECORD_SHAPE as i32);
+    let here = b.icmp(IntCC::Ne, own, zero);
+    let own = b.select(here, to, zero);
+    b.store(MemKind::I64, object, own, abi::RECORD_SHAPE as i32);
     // The object's own functions may be others now.
     #[cfg(target_pointer_width = "64")]
     b.store(MemKind::I32, view, none, field(offset_of!(abi::Direct, own_native)));
@@ -159,10 +178,12 @@ mod tests {
         m
     }
 
-    fn add(removes: bool, mem: Vec<u8>) -> (u64, Vec<u8>) {
+    fn add(removes: bool, mem: Vec<u8>) -> (u64, Vec<u8>) { run_add(removes, false, mem) }
+
+    fn run_add(removes: bool, moves: bool, mem: Vec<u8>) -> (u64, Vec<u8>) {
         let mut f = Function::new("add", signature());
         let mut b = FunctionBuilder::new(&mut f);
-        emit_add(&mut b, removes);
+        emit_add(&mut b, removes, moves);
         b.finish();
         lumen_codegen::verify::verify(&f).unwrap();
         let mut env = BufferEnv { mem };
@@ -178,6 +199,34 @@ mod tests {
         assert_eq!((get(&m, GROWN), get(&m, GROWN + abi::GROWN_COUNT_OFFSET as usize)), (AFTER | abi::GROWN_LASTING, 2));
         assert_eq!(get(&m, VIEW + offset_of!(abi::Direct, shape)), AFTER);
         assert_eq!(get(&m, VIEW + offset_of!(abi::Direct, own_native)) as u32, 0);
+    }
+
+    #[test]
+    fn a_reference_is_counted_once_more_or_moves() {
+        const CHILD: usize = 1160;
+        for moves in [false, true] {
+            let mut m = memory();
+            put32(&mut m, REGS, abi::REF);
+            put(&mut m, REGS + 8, CHILD as u64);
+            put32(&mut m, CHILD, 5);
+            let missed = { let mut m = m.clone(); put32(&mut m, COUNTER, 6); m };
+            assert_eq!(run_add(false, moves, missed.clone()), (0, missed));
+            let (stored, m) = run_add(false, moves, m);
+            assert_eq!((stored, get(&m, SLOTS + 16) as u32, get(&m, SLOTS + 24)), (1, abi::REF, CHILD as u64));
+            assert_eq!(get(&m, CHILD) as u32, if moves { 5 } else { 6 });
+            assert_eq!((get(&m, REGS), get(&m, REGS + 8)), if moves { (0, 0) } else { (u64::from(abi::REF), CHILD as u64) });
+        }
+    }
+
+    #[test]
+    fn an_object_tells_the_next_shape_only_where_it_told_one() {
+        let own = BOX + abi::RECORD_SHAPE as usize;
+        for (before, after) in [(BEFORE, AFTER), (0, 0)] {
+            let mut m = memory();
+            put(&mut m, own, before);
+            let (stored, m) = add(false, m);
+            assert_eq!((stored, get(&m, own)), (1, after));
+        }
     }
 
     #[test]

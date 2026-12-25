@@ -1,0 +1,18 @@
+0:4;1:undefined;2:5; 0;1;2; 4;undefined;5;
+  
+a:1;b:2; a;b; 1;2;
+x:x;y:y; x;y; x;y;
+0:7;1:8; 0;1; 7;8;
+0=1 1=2 2=3 
+3|0,6|1,7|0|2|6|7 1|0,6||0||6|none
+1 -1
+1at 2
+0,3/1,4
+1 true true
+3,4 own:0;
+0:4;1:proto;2:5;
+new:2;
+0:1;1:2;
+4;proto;6;|0:4;1:proto;2:6;|4,proto,6,|4,proto,6|4|proto|6|4|proto|proto|4,proto,6
+4;undefined;6;|0:4;1:undefined;2:6;|4,undefined,6,|4,,6|4||6|4|||4,,6
+4,got,6,9 4

@@ -23,6 +23,7 @@
 
 use crate::lstr::LStr;
 use crate::value::{Callable, Exotic, Gc, Object, Property, Value};
+use lumen_common::search;
 use std::rc::Rc;
 use std::sync::OnceLock;
 
@@ -131,7 +132,8 @@ impl SplitView {
 }
 
 /// The minimum piece count for a split to come back as a view (`LUMEN_SPLIT_VIEW_MIN`, default
-/// 64; `0` makes every eligible split a view, for testing). Smaller results stay eager.
+/// 4096; `0` makes every eligible split a view, for testing). Smaller results stay eager: they take
+/// little memory, and native code reads the elements of an ordinary array in place.
 pub(crate) fn min_pieces() -> usize {
     #[cfg(test)]
     if let Some(n) = TEST_MIN.with(|m| m.get()) {
@@ -142,7 +144,7 @@ pub(crate) fn min_pieces() -> usize {
         std::env::var("LUMEN_SPLIT_VIEW_MIN")
             .ok()
             .and_then(|v| v.trim().parse().ok())
-            .unwrap_or(64)
+            .unwrap_or(4096)
     })
 }
 
@@ -152,61 +154,50 @@ thread_local! {
     pub(crate) static TEST_MIN: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
 }
 
-/// Split `src` on the non-empty `sep` into at most `limit` pieces, byte-wise (the same pieces
-/// as the eager `str::split` path). `None` when the result should stay eager: too few pieces,
-/// or offsets that would not fit in `u32`.
-pub(crate) fn split_offsets(src: &LStr, sep: &str, limit: usize) -> Option<SplitView> {
-    debug_assert!(!sep.is_empty());
+/// The array of the at most `limit` pieces of `src` between the non-empty `sep`, byte-wise.
+pub(crate) fn split(i: &crate::interpreter::Interp, src: &LStr, sep: &str, limit: usize) -> Value {
     let s = src.as_str();
+    let Some(starts) = starts_of(s, sep, limit) else {
+        return i.make_array(s.split(sep).take(limit).map(|piece| Value::Str(src.sub(piece))).collect());
+    };
+    let pieces = starts.len() - 1;
+    // One of many pieces makes them only when they are read.
+    if pieces >= min_pieces() {
+        let offs = Offsets::Contig { starts: starts.into_boxed_slice(), sep: sep.len() as u32 };
+        return make_view(&i.array_proto, SplitView { src: src.clone(), offs, reads: Default::default() });
+    }
+    // Copying a line takes less than keeping account of a string view of it.
+    const COPIED: usize = 128;
+    let piece = |k: usize| {
+        let piece = &s[starts[k] as usize..starts[k + 1] as usize - sep.len()];
+        Value::Str(if pieces > 1 && piece.len() <= COPIED { LStr::from(piece) } else { src.sub(piece) })
+    };
+    i.make_array_iter((0..pieces).map(piece))
+}
+
+/// [`Offsets::Contig`] of the at most `limit` pieces of `s` between `sep`; none when they do not fit in `u32`.
+fn starts_of(s: &str, sep: &str, limit: usize) -> Option<Vec<u32>> {
+    debug_assert!(!sep.is_empty());
     if s.len() as u64 + sep.len() as u64 >= u32::MAX as u64 || limit == 0 {
         return None;
     }
-    let min = min_pieces();
-    // Cheap rejection before allocating: small results stay ordinary arrays.
-    if min > 1 && limit < min {
-        return None;
-    }
-    let mut starts: Vec<u32> = Vec::new();
-    starts.push(0);
-    // A one-byte ASCII separator searches as a `char`, which scans with `memchr`.
-    match sep.as_bytes() {
-        &[b] if b.is_ascii() => {
-            for (at, _) in s.match_indices(b as char) {
-                if starts.len() >= limit {
-                    break;
-                }
-                starts.push((at + 1) as u32);
-            }
+    let mut starts = vec![0];
+    // The last piece ends at the next separator (a `limit` cut) or at the end of the source.
+    let mut end = s.len();
+    let mut separator = |at: usize| {
+        if starts.len() == limit {
+            end = at;
+            return false;
         }
-        _ => {
-            for (at, _) in s.match_indices(sep) {
-                if starts.len() >= limit {
-                    break;
-                }
-                starts.push((at + sep.len()) as u32);
-            }
-        }
-    }
-    let pieces = starts.len();
-    if pieces < min {
-        return None;
-    }
-    // The end sentinel: the last kept piece ends at the next separator (a `limit` cut) or at
-    // the end of the source.
-    let from = *starts.last().unwrap() as usize;
-    let last_end = match s[from..].find(sep) {
-        Some(at) => from + at,
-        None => s.len(),
+        starts.push((at + sep.len()) as u32);
+        true
     };
-    starts.push((last_end + sep.len()) as u32);
-    Some(SplitView {
-        src: src.clone(),
-        offs: Offsets::Contig {
-            starts: starts.into_boxed_slice(),
-            sep: sep.len() as u32,
-        },
-        reads: Default::default(),
-    })
+    match sep.as_bytes() {
+        &[b] => _ = search::places(b, s.as_bytes()).all(&mut separator),
+        many => _ = search::matches(s.as_bytes(), many).all(&mut separator),
+    }
+    starts.push((end + sep.len()) as u32);
+    Some(starts)
 }
 
 /// A new split view object over `view` on `array_proto`.
@@ -620,6 +611,27 @@ mod tests {
             let b = 0; for (let k = 0; k < 20; k++) lines.forEach(l => { b += l.length; });
             let c = 0; for (let k = 0; k < 20; k++) { const x = lines; for (let i = x.length - 1; i >= 0; i--) c += x[i].charCodeAt(0); }
             JSON.stringify([out, a, b, c, lines.map(l => l.length).reduce((x, y) => x + y)])
+            "#,
+        );
+    }
+
+    /// Loops over a view, which stays one, by the code of every tier.
+    #[test]
+    fn loops_over_views_step_through_the_pieces() {
+        same(
+            r#"
+            const text = Array.from({ length: 500 }, (_, i) => 'n' + i).join(',');
+            function sum(t) { let n = 0; for (const w of t.split(',')) n += w.length; return n; }
+            function until(t, x) { let n = 0; for (const w of t.split(',')) { if (w === x) break; n++; } return n; }
+            function grow(t) { const p = t.split(','); let n = 0; for (const w of p) { if (n === 3) p.push('z'); n++; } return n; }
+            const out = [];
+            for (let k = 0; k < 40; k++) out.push(sum(text), until(text, 'n7'), grow(text));
+            const next = Object.getPrototypeOf([][Symbol.iterator]()).next;
+            Object.getPrototypeOf([][Symbol.iterator]()).next = function () { const r = next.call(this); if (!r.done) r.value += '!'; return r; };
+            out.push(sum(text));
+            Object.getPrototypeOf([][Symbol.iterator]()).next = next;
+            out.push(sum(''), sum(','), 'a--b--c'.split('--', 2).join(), 'a--b--c'.split('--', 9).join());
+            JSON.stringify(out)
             "#,
         );
     }

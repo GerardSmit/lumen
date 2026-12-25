@@ -140,7 +140,7 @@ static QUICK: [Quick; COUNT] = {
         quick(nf_number, number, 1, 1, Number, &[]),
         releasing(quick(map_delete, delete::<false>, 1, 1, Truth, ENTRY_WRITES)),
         releasing(quick(set_delete, delete::<true>, 1, 1, Truth, ENTRY_WRITES)),
-        counting(releasing(quick(array_splice, splice, 1, 2, Own, ELEMENT_WRITES)), |i, this, a| removed(i, this, a).map(|_| Value::Bool(true))),
+        counting(releasing(quick(array_splice, splice, 1, 3, Own, ELEMENT_WRITES)), |i, this, a| removed(i, this, a).map(|_| Value::Bool(true))),
         quick(array_at, at, 1, 1, Kept, &[]),
         quick(ta_buffer_get, view_buffer, 0, 0, Kept, &[]),
         quick(ta_byteoffset_get, view_offset, 0, 0, Number, &[]),
@@ -735,8 +735,7 @@ fn joined_proof(i: &Interp) -> Option<()> {
 #[inline]
 fn elements(b: &Object) -> Option<&[PackedValue]> {
     let Value::Num(len) = b.props.length_property()?.value() else { return None };
-    let all = b.props.packed_elements()?;
-    (all.len() as f64 == len && !all.iter().any(PackedValue::is_hole)).then_some(all)
+    b.props.elements_without_holes().filter(|all| all.len() as f64 == len)
 }
 
 /// The position the argument `v` names in `len` elements, `none` when it is not given.
@@ -764,10 +763,7 @@ fn concat(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
     let [other] = args else { return None };
     let (a, b) = (usual_array(i, this)?, usual_array(i, other)?);
     let (a, b) = (elements(&a)?, elements(&b)?);
-    let mut all = Vec::with_capacity(a.len() + b.len());
-    all.extend(a.iter().map(PackedValue::unpack));
-    all.extend(b.iter().map(PackedValue::unpack));
-    Some(i.make_array(all))
+    Some(Value::Obj(Object::new_array_of_runs(i.array_proto.clone(), [a, b])))
 }
 
 fn join(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
@@ -809,6 +805,14 @@ fn join_to(i: &mut Interp, out: &mut String, all: &[PackedValue], between: &str,
     Some(())
 }
 
+/// The first of `all` that `is` holds for, found without a branch for each of them.
+#[inline(always)]
+fn first_that(all: &[PackedValue], is: impl Fn(&PackedValue) -> bool) -> Option<usize> {
+    const MANY: usize = 16;
+    let before = all.chunks_exact(MANY).take_while(|some| !some.iter().fold(false, |found, e| found | is(e))).count() * MANY;
+    all[before..].iter().position(is).map(|k| before + k)
+}
+
 /// The first element that is `v`, by `same` where the words of equal values differ.
 fn search(i: &Interp, this: &Value, v: &Value, same: impl Fn(&Value, &Value) -> bool) -> Option<Option<usize>> {
     let b = usual_array(i, this)?;
@@ -822,11 +826,11 @@ fn search(i: &Interp, this: &Value, v: &Value, same: impl Fn(&Value, &Value) -> 
         Value::Str(s) => all.iter().position(|e| e.bits() == want || e.is_hole() || matches!(&*value(e), Value::Str(e) if e == s)),
         Value::BigInt(_) => all.iter().position(|e| e.is_hole() || same(&value(e), v)),
         _ => {
-            const MANY: usize = 8;
-            let ends = |e: &PackedValue| e.bits() == want || e.is_hole();
-            // Without a branch for each of them.
-            let before = all.chunks_exact(MANY).take_while(|some| !some.iter().fold(false, |found, e| found | ends(e))).count() * MANY;
-            all[before..].iter().position(ends).map(|k| before + k)
+            if b.props.elements_without_holes().is_some() {
+                first_that(all, |e| e.bits() == want)
+            } else {
+                first_that(all, |e| e.bits() == want || e.is_hole())
+            }
         }
     };
     // What a hole reads as is for the ordinary call to find out.
@@ -854,8 +858,12 @@ fn splice(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
     removed(i, this, args).map(|removed| i.make_array(removed))
 }
 
-/// What `splice` takes out of the array `this`.
+/// Longer arrays do not grow here, so that every length stays an index.
+const MOST_GROWN: usize = 1 << 30;
+
+/// What `splice` takes out of the array `this`, which has the arguments behind the second in its place then.
 fn removed(i: &Interp, this: &Value, args: &[Value]) -> Option<Vec<Value>> {
+    let added = args.get(2..).unwrap_or_default();
     let (len, from, count) = {
         let b = usual_array(i, this)?;
         let len = b.props.packed_elements()?.len();
@@ -868,11 +876,15 @@ fn removed(i: &Interp, this: &Value, args: &[Value]) -> Option<Vec<Value>> {
             Some(Value::Num(n)) => (n.max(0.0) as usize).min(len - from),
             _ => return None,
         };
+        // New indices must not reach a setter of a prototype.
+        if added.len() > count && !(b.extensible && len < MOST_GROWN && i.array_prototypes_unshadowed()) {
+            return None;
+        }
         (len, from, count)
     };
     let mut b = this.as_obj()?.try_borrow_mut().ok()?;
-    let removed = b.props.splice_packed(len as u32, from, count, &[])?;
-    store_len(&mut b, (len - count) as u32);
+    let removed = b.props.splice_packed(len as u32, from, count, added)?;
+    store_len(&mut b, (len - count + added.len()) as u32);
     Some(removed)
 }
 

@@ -90,7 +90,8 @@ mod tests {
                     .find(|f| f.contains("call i32 @lumen_d1_get_upvalue(")).unwrap();
                 let fallback = body.lines().find(|line| line.contains("call i32 @lumen_d1_get_cell(")).unwrap();
                 assert!(fallback.contains(&format!("i32 {}, i32 0)", u32::from(unset))), "{fallback}");
-                let helper = format!("void @lumen_local_{}(", super::super::words::COPY);
+                // Every copy over a word that may be a reference has one way to let go of its last owner.
+                let helper = format!("void @lumen_local_{}(", super::super::words::REPLACE);
                 body.lines().filter(|l| l.contains("call ") && l.contains(&helper)).count()
             };
             let fused = copies(false);

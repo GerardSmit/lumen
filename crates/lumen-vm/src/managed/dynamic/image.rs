@@ -366,7 +366,7 @@ fn empty_state(module: Module) -> State {
         #[cfg(target_pointer_width = "64")]
         library_tokens: [const { Cell::new(0) }; 2],
         library_names: core::cell::OnceCell::new(),
-        overflowing: Cell::new(false), site: RefCell::new(None), detail: RefCell::new((0, Vec::new())), direct: Cell::new(usize::MAX), native: Cell::new(0), epoch: Cell::new(1), roots: [table::Shape::root(abi::MAP), table::Shape::root(abi::OBJECT)], names: Default::default(), methods: RefCell::new(Vec::new()), reads: RefCell::new(Vec::new()), global_sites: RefCell::new(Vec::new()), prototype: RefCell::new(Value::NIL), made: RefCell::new(Vec::new()), made_next: Cell::new(0), calls: RefCell::new(Vec::new()), layouts: RefCell::new(Vec::new()), returned: RefCell::new(Value::NIL), culprit: RefCell::new(Value::NIL),
+        overflowing: Cell::new(false), site: RefCell::new(None), detail: RefCell::new((0, Vec::new())), direct: Cell::new(usize::MAX), native: Cell::new(0), epoch: Cell::new(1), roots: [table::Shape::root(abi::MAP), table::Shape::root(abi::OBJECT)], names: Default::default(), methods: RefCell::new(Vec::new()), reads: RefCell::new(Vec::new()), lookups: RefCell::new(Vec::new()), other_adds: Cell::new(0), global_sites: RefCell::new(Vec::new()), prototype: RefCell::new(Value::NIL), made: RefCell::new(Vec::new()), births: Default::default(), closures: Default::default(), made_next: Cell::new(0), calls: RefCell::new(Vec::new()), layouts: RefCell::new(Vec::new()), returned: RefCell::new(Value::NIL), culprit: RefCell::new(Value::NIL),
         #[cfg(feature = "aot-fiber")]
         fibers: Default::default(),
         #[cfg(feature = "aot-bind")]
@@ -504,7 +504,7 @@ fn build(ctx: &Context, image: &mut Image<'_>) -> Res<(Box<State>, Vec<u32>)> {
     if hints.try_reserve_exact(constants.len()).is_err() { return ctx.exhausted(); }
     for (i, c) in constants.iter_mut().enumerate() {
         let hash = if c.is_text() { c.name_constant(i); ctx.text_hash(c) } else { 0 };
-        hints.push(NameHint { hash, global: Cell::new(u32::MAX), field: Cell::new(u32::MAX), adds: RefCell::new((Value::NIL, false, 0)), step: RefCell::new(None), literal: RefCell::new(None) });
+        hints.push(NameHint { hash, global: Cell::new(u32::MAX), field: Cell::new(u32::MAX), adds: RefCell::new(Vec::new()), steps: RefCell::new(Vec::new()), literals: RefCell::new(Vec::new()) });
     }
     let mut state = empty_state(Module {
         rules: image.rules, sets: mem::take(&mut image.sets), hints, found: [const { Cell::new((u32::MAX, 0)) }; super::FOUND], constants, functions: mem::take(&mut image.functions),
@@ -599,6 +599,52 @@ pub unsafe extern "C" fn lumen_v1_lookup_identity(
     raw: *const Context, on: *const Word, key: *const Word,
 ) -> *const Word {
     probe_words(raw, on, key, |ctx, map, key| ctx.t_read_identity(map, key, |v| core::ptr::from_ref(&v.0)))
+}
+
+/// Run the map or set method at `callee`, with its receiver in the word before and its arguments in the
+/// words after, when it calls nothing of the program. It returns 0, with nothing changed, when it does
+/// not. Otherwise the result, if `c` wants one, takes the place of the method. It never raises.
+///
+/// # Safety
+/// Called by compiled code for a call with receiver of a module that is open, for a method that takes
+/// as many arguments as there are.
+#[no_mangle]
+pub unsafe extern "C" fn lumen_v1_entry_method(raw: *mut Context, callee: *mut Word, c: u32) -> u32 {
+    let Some(ctx) = raw.as_ref() else { return 0 };
+    if ctx.dynamic.get().is_none() { return 0; }
+    u32::from(ctx.entry_method(&Regs::new(callee.sub(1)), c))
+}
+
+/// The value under `key` in the map `on`, or NIL when there is none, where a call of the library method that
+/// reads it gives that and runs nothing of the program. Null when the call has to tell.
+///
+/// # Safety
+/// The live input and result lifetime rules of lumen_v1_lookup_identity apply.
+#[no_mangle]
+pub unsafe extern "C" fn lumen_v1_entry_get(raw: *const Context, on: *const Word, key: *const Word) -> *const Word {
+    static ABSENT: Word = Word::NIL;
+    probe_words(raw, on, key, |ctx, on, key| {
+        if !ctx.t_finds_library(on, crate::kind::Kinds::of(&[abi::ON_MAP])) { return None; }
+        ctx.t_quick_entry(on, key, |v| {
+            let word = v.map_or(&ABSENT, |v| &v.0);
+            (word.tag != abi::HOLE).then(|| core::ptr::from_ref(word))
+        })?
+    })
+}
+
+/// Do what the method `id` of a map or set does, see [`Context::entry_edit`].
+///
+/// # Safety
+/// Called by compiled code of a module that is open. The addresses are of words that a live value owns.
+#[no_mangle]
+pub unsafe extern "C" fn lumen_v1_entry_edit(
+    raw: *mut Context, id: u32, kinds: u32, on: *const Word, key: *const Word, value: *const Word,
+) -> u32 {
+    // Value is transparent over Word.
+    let (Some(ctx), Some(on), Some(key), Some(value)) =
+        (raw.as_ref(), on.cast::<Value>().as_ref(), key.cast::<Value>().as_ref(), value.cast::<Value>().as_ref()) else { return 0 };
+    if ctx.dynamic.get().is_none() { return 0; }
+    ctx.entry_edit(id, crate::kind::Kinds(kinds), on, key, value)
 }
 
 /// Read a constant-name property without invoking an accessor, hook or
@@ -780,8 +826,20 @@ pub(super) mod tests {
     pub(in crate::managed::dynamic) fn with_callback(
         rules: Rules, flags: u32, body: Body, test: impl FnOnce(&Context, Value),
     ) {
+        with_named_callback(rules, flags, &[], body, test)
+    }
+
+    /// [`with_callback`] in a program with `names` for constants.
+    pub(in crate::managed::dynamic) fn with_named_callback(
+        rules: Rules, flags: u32, names: &[&str], body: Body, test: impl FnOnce(&Context, Value),
+    ) {
         let mut image = header(rules.0);
-        empty_sections(&mut image, 1);
+        image.extend((names.len() as u32).to_le_bytes());
+        for name in names {
+            image.push(abi::REF as u8);
+            image.extend((name.len() as u32).to_le_bytes());
+            image.extend_from_slice(name.as_bytes());
+        }
         image.extend(1u32.to_le_bytes());
         image.extend(abi::NONE.to_le_bytes());
         image.extend(flags.to_le_bytes());

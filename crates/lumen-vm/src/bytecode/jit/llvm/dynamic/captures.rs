@@ -38,6 +38,9 @@ pub(super) fn promote(m: &mut Module) {
                 Op::GetCapture { index, .. } | Op::SetCapturedCell { index, .. } => {
                     slots[u].exposed.insert(*index);
                 }
+                Op::CaptureOf { function, index, .. } => {
+                    slots[*function].exposed.insert(*index);
+                }
                 _ => {}
             }
         }

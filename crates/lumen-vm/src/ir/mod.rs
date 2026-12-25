@@ -7,11 +7,23 @@
 //!
 //! The format is described in `docs/lumen-ir.md`.
 
+pub(crate) mod arguments;
 mod assigned;
+#[cfg(feature = "aot-dynamic-lowering")]
+pub(crate) mod attempts;
 mod build;
+#[cfg(feature = "aot-dynamic-lowering")]
+pub(crate) mod classes;
+#[cfg(feature = "aot-dynamic-lowering")]
+pub(crate) mod cursors;
 pub mod encode;
 mod exits;
+#[cfg(feature = "aot-dynamic-lowering")]
+pub(crate) mod expect;
 pub(crate) mod fit;
+mod generators;
+#[cfg(feature = "aot-dynamic-lowering")]
+pub(crate) mod inline;
 mod flow;
 pub mod infer;
 mod layout;
@@ -21,19 +33,27 @@ mod op;
 mod opt;
 mod print;
 mod prune;
+#[cfg(feature = "aot-dynamic-lowering")]
+pub(crate) mod resolve;
+#[cfg(feature = "aot-dynamic-lowering")]
+pub(crate) mod scalars;
 pub mod settled;
 pub mod sharing;
+mod spaces;
 mod specialize;
+mod bodies;
+pub(crate) mod splice;
 #[cfg(all(test, feature = "aot-dynamic-lowering"))]
 mod tests;
 mod verify;
+pub(crate) mod walks;
 
 pub use build::{Binding, Builder, Label};
 pub use exits::{Cleanup, Ending};
 pub use flow::{successors, Flow, Handler, Node};
 pub use opt::fold_binary;
 pub use crate::kind::Kinds;
-pub use op::{Args, Arith, Capture, Compare, Members, Narrow, Op, Operand, Over, Private, Results, Spread};
+pub use op::{attempted, Args, Arith, Capture, Compare, Members, Narrow, Op, Operand, Over, Private, Results, Spread};
 
 use crate::aot_abi::dynamic as abi;
 pub use crate::aot_abi::dynamic::{float_step, Hook, Intrinsic, NumberFormat, Rules};
@@ -467,6 +487,7 @@ impl Module {
     /// Drop what cannot run, check the module and simplify it.
     pub fn prepare(&mut self) -> Result<(), String> {
         self.check()?;
+        settled::constants(self);
         opt::module(self);
         each(self.functions.iter_mut(), |f| prune::reachable(f).map(|reached| prune::function(f, &reached))).into_iter().collect()
     }
@@ -580,10 +601,14 @@ impl Module {
         });
     }
 
-    /// Settle what the source declares, for the native runtime. Functions get bodies for the types they
+    /// Settle what the source declares, for the native runtime. Library methods that call a known function for each
+    /// element become loops. Calls and functions settle how arguments that
+    /// are missing or left over arrive, and loops run the generators that only they step through. Functions get bodies for the types they
     /// expect. What classes declare is spelled out: the names of the fields, and the initializer that takes
     /// them from a table.
     pub fn declare(&mut self) {
+        arguments::module(self);
+        generators::module(self);
         specialize::module(self);
         let initialize = self.library.hooks.iter().find(|(hook, _)| *hook == crate::aot_abi::dynamic::Hook::Initialize).map(|(_, name)| name.clone());
         for f in &mut self.functions {

@@ -572,14 +572,14 @@ fn build(sources: &[(String, String)], strict_module: bool, native: &dyn Fn(&str
     } else {
         ids
     };
-    let suspends = c.suspends || waits.iter().any(|w| *w);
     let mut module = Module {
         rules: rules(strict_module),
         usual: Default::default(),
         functions: Vec::new(),
         init,
         exports: Vec::new(),
-        suspends,
+        // Only a generator or asynchronous function suspends, in its own body. A call of one gives an object.
+        suspends: false,
         library: module_library(),
         layouts: Vec::new(),
     };

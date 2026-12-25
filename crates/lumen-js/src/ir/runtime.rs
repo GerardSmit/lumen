@@ -783,7 +783,9 @@ unsafe extern "C" fn extend_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs:
         if let (Some(all), Some(Value::Num(len))) = (b.props.packed_elements(), len) {
             if all.len() as f64 == len && !all.iter().any(crate::value::PackedValue::is_hole) {
                 note(all.len());
-                ext_ops::append_to(list, all.iter().map(crate::value::PackedValue::unpack), false);
+                if !ext_ops::append_run(list, all) {
+                    ext_ops::append_to(list, all.iter().map(crate::value::PackedValue::unpack), false);
+                }
                 return 0;
             }
         }
@@ -972,7 +974,7 @@ fn loop_of(i: &Interp, o: &Gc, held: impl Fn() -> usize) -> Option<(Value, Value
     if let Some(kind) = crate::bytecode::iter_fast::coll_ok(i, o) {
         return Some((Value::Obj(o.clone()), Value::Num(LoopAt::start(kind).number())));
     }
-    if i.plain_list_iteration(o) {
+    if crate::split_view::is_view(o) && i.pristine_view_iteration(o) || i.plain_list_iteration(o) {
         return Some((Value::Obj(o.clone()), Value::Num(0.0)));
     }
     #[cfg(feature = "jit")]
@@ -1049,6 +1051,10 @@ fn element(array: &Value, index: f64) -> Option<Option<Value>> {
     let len = match a.exotic {
         Exotic::Array if a.ic_plain.get() => a.props.length_property()?.value(),
         Exotic::Arguments if a.ic_plain.get() => a.props.get("length").filter(|p| !p.accessor())?.value(),
+        Exotic::SplitView => {
+            let Callable::SplitView(view) = &a.call else { return None };
+            return Some(view.get(index as usize));
+        }
         Exotic::None => {
             let len = crate::builtins::typedarray::win_len(array)?;
             return Some(if index < len as f64 { Some(crate::builtins::typedarray::win_get(array, index as usize)?) } else { None });
@@ -1136,7 +1142,9 @@ pub(crate) fn next_fast(i: &Interp, iterator: &Value, position: &mut Value) -> O
 /// it is done. An error from it finishes it.
 pub(crate) fn step(l: &mut JsLang, th: &mut Thread<JsLang>, at: usize) -> Result<Option<Value>, Value> {
     if let (Value::Obj(_), Value::Obj(_)) = (th.slot(at + 1), th.slot(at)) {
-        let (iterator, next, mut v) = (th.slot(at).clone(), th.slot(at + 1).clone(), Value::Undefined);
+        // SAFETY: the frame that goes over the iterator keeps both where they are until the step is made.
+        let held = |k: usize| std::mem::ManuallyDrop::new(unsafe { std::ptr::read(th.slot(k)) });
+        let (iterator, next, mut v) = (held(at), held(at + 1), Value::Undefined);
         if let Some(went) = crate::builtins::go_on(&mut l.0, &iterator, &next, &mut v) {
             if went == Went::Yielded && !l.0.yield_raw_result {
                 return Ok(Some(v));

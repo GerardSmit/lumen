@@ -11,13 +11,20 @@ const MOST: usize = 8;
 pub fn each<T: Send, R: Send>(
     items: impl IntoIterator<Item = T>, worth: usize, weight: impl Fn(&T) -> usize, f: impl Fn(T) -> R + Sync,
 ) -> Vec<R> {
+    let items: Vec<T> = items.into_iter().collect();
+    let all: usize = items.iter().map(&weight).sum();
+    on(if all >= worth { threads() } else { 1 }, items, weight, f)
+}
+
+/// The threads that share a piece of work when nobody says how many.
+pub fn threads() -> usize { crate::sched::current().available_parallelism().get().min(MOST) }
+
+/// As [`each`], on `threads` threads, of which the caller's is one.
+pub fn on<T: Send, R: Send>(
+    threads: usize, items: impl IntoIterator<Item = T>, weight: impl Fn(&T) -> usize, f: impl Fn(T) -> R + Sync,
+) -> Vec<R> {
     let mut items: Vec<(usize, usize, T)> = items.into_iter().enumerate().map(|(at, item)| (weight(&item), at, item)).collect();
-    let all: usize = items.iter().map(|i| i.0).sum();
-    let threads = match items.len() {
-        0 | 1 => 1,
-        n if all >= worth => crate::sched::current().available_parallelism().get().min(MOST).min(n),
-        _ => 1,
-    };
+    let threads = threads.min(items.len()).max(1);
     if threads == 1 { return items.into_iter().map(|(_, _, item)| f(item)).collect(); }
     items.sort_by_key(|i| std::cmp::Reverse(i.0));
     let mut out: Vec<Option<R>> = items.iter().map(|_| None).collect();
@@ -177,7 +184,7 @@ impl<T, R> Drop for Ahead<T, R> {
     }
 }
 
-fn helpers() -> usize { crate::sched::current().available_parallelism().get().min(MOST) - 1 }
+fn helpers() -> usize { threads() - 1 }
 
 #[cfg(test)]
 mod tests {
@@ -208,5 +215,9 @@ mod tests {
             let out = super::each(0..1000usize, worth, |&n| n % 7, |n| n * 2);
             assert!(out.iter().enumerate().all(|(k, &r)| r == 2 * k) && out.len() == 1000);
         }
+        for threads in [0, 1, 3, 16] {
+            assert_eq!(super::on(threads, 0..100usize, |&n| n % 7, |n| n + 1), (1..=100).collect::<Vec<_>>());
+        }
+        assert!(super::on(4, 0..0usize, |&n| n, |n| n).is_empty());
     }
 }

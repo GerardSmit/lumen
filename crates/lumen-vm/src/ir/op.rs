@@ -247,6 +247,10 @@ pub enum Op {
     /// Whether the value is of one of `kinds` as a bool, inverted with `negate`. A value has one kind,
     /// the one that the library names it by.
     IsKind { dst: Reg, src: Reg, kinds: Kinds, negate: bool },
+    /// `dst =` whether a call of `callee` runs the library function `id`. With `on`, `callee` is what
+    /// a lookup for a call found on `on`: the function as a method, on a list, map or set without a
+    /// prototype or names of its own.
+    RunsNative { dst: Reg, callee: Reg, id: Intrinsic, on: Option<Reg> },
     /// `to` is a tag of `aot_abi::dynamic`: NUM, INT, BOOL, INT32, FLOAT32, or REF for text.
     Convert { dst: Reg, src: Reg, to: u32, narrow: Narrow },
     /// Add `by` to a number of any kind, which keeps its kind. Other values are converted to one first.
@@ -331,15 +335,39 @@ pub enum Op {
     /// Call with the arguments in a list, and named ones in a map.
     CallList { dst: Reg, callee: Reg, list: Reg, names: Option<Reg> },
     Construct { dst: Reg, class: Reg, args: Vec<Reg> },
+    /// Make the instance that [`Op::Construct`] of `class` makes first, and put the function that then initializes it in
+    /// `init`, for a call with the instance as its receiver. Both are nil, and nothing happened, where that is not all
+    /// that a construction does, or, without `asks`, where that function asks for the class: whoever calls it has to
+    /// tell it then. An output may always answer nil.
+    Instance { dst: Reg, init: Reg, class: Reg, asks: bool },
+    /// The function that [`Op::Initialize`] of `class` and `member` runs, for a call with the object as its receiver.
+    /// Nil where it asks for the class, or where nothing is known. An output may always answer nil.
+    FindInitializer { dst: Reg, class: Reg, member: Const },
+    /// The function that reading the field `name` of `on` calls, or with `setter` storing in it, for a call with `on` as
+    /// its receiver. Nil where that calls none, or where nothing is known. An output may always answer nil.
+    FindAccessor { dst: Reg, on: Reg, name: Const, setter: bool },
+    /// Run the function that `class` itself holds under `member` with `object` as its receiver, as a part of
+    /// constructing `target`. `ran` receives whether that happened, and `object` what the function returned when that
+    /// is an object. Where it did not happen nothing did: an output may always answer false, and one without calls of
+    /// this kind does.
+    Initialize { ran: Reg, class: Reg, member: Const, object: Reg, target: Reg, args: Vec<Reg> },
     Return { values: Args },
     /// The arguments after the parameters.
     Varargs { results: Results },
     RestList { dst: Reg, tuple: bool },
     ArgCount { dst: Reg },
+    /// The number of arguments after the parameters, as [`Op::Length`] gives it for [`Op::RestList`].
+    RestCount { dst: Reg },
     /// The class whose construction called the running function, or NIL for an ordinary call.
     NewTarget { dst: Reg },
     /// The function that runs: the value that was called.
     Running { dst: Reg },
+    /// Whether `src` holds a closure of the function `function` as [`Op::Closure`] makes it, as a bool. An output may
+    /// always answer false.
+    IsClosure { dst: Reg, src: Reg, function: FuncId },
+    /// What the closure in `closure`, which [`Op::IsClosure`] said is one of `function`, captured in place of `index`:
+    /// the value, or with `cell` the cell itself.
+    CaptureOf { dst: Reg, closure: Reg, function: FuncId, index: usize, cell: bool },
 
     // Types.
     /// From here on, the value in `reg` has this type. Without `proven` that is checked.
@@ -391,6 +419,12 @@ pub enum Op {
 
     /// Call a library function.
     Library { dst: Reg, id: Intrinsic, args: Vec<Reg> },
+    /// Do what a call of the library function `id` as a method of `on` with `args` does, and go on with its
+    /// result in `dst`. Or do nothing at all and continue at `other`, which only this leads to: when `on` is
+    /// not of `kinds`, has names or a prototype of its own, or needs more than this operation does. With
+    /// `callee`, what an earlier lookup found, also when that is not the function as a method. See
+    /// [`attempted`] for what `id` can be. `dst` is not read after a miss.
+    Attempt { dst: Reg, id: Intrinsic, on: Reg, kinds: Kinds, callee: Option<Reg>, args: Vec<Reg>, other: usize },
     /// The code here ran, for hosts that count which parts of a program do.
     Reached,
     /// Record the source position for error messages.
@@ -405,6 +439,17 @@ pub enum Op {
     /// Continue at `to` when the caller supplied this parameter. Needs
     /// [`super::Traits::marks_missing`].
     BranchGiven { param: Reg, to: usize },
+}
+
+/// How many arguments [`Op::Attempt`] takes for a library function. None for one that it cannot do.
+pub fn attempted(id: Intrinsic) -> Option<usize> {
+    use Intrinsic as I;
+    match id {
+        I::ListPop => Some(0),
+        I::ListPush | I::TextUnitAt | I::MapGet | I::MapHas | I::MapDelete | I::SetAdd => Some(1),
+        I::MapSet => Some(2),
+        _ => None,
+    }
 }
 
 impl Op {
@@ -424,6 +469,7 @@ impl Op {
             Self::Jump { to } | Self::Branch { to, .. } | Self::BranchNil { to, .. } | Self::BranchCompare { to, .. }
             | Self::ForInPrep { to, .. } | Self::BranchGiven { to, .. } => *to,
             Self::ForPrep { exit, .. } => *exit,
+            Self::Attempt { other, .. } => *other,
             Self::ForLoop { body, .. } | Self::ForInLoop { body, .. } => *body,
             _ => return None,
         })
@@ -435,6 +481,7 @@ impl Op {
             Self::Jump { to } | Self::Branch { to, .. } | Self::BranchNil { to, .. } | Self::BranchCompare { to, .. }
             | Self::ForInPrep { to, .. } | Self::BranchGiven { to, .. } => to,
             Self::ForPrep { exit, .. } => exit,
+            Self::Attempt { other, .. } => other,
             Self::ForLoop { body, .. } | Self::ForInLoop { body, .. } => body,
             Self::Enter { handler, .. } => handler,
             _ => return None,
@@ -450,18 +497,29 @@ impl Op {
         match self {
             Self::Nop | Self::Reached | Self::Leave | Self::Fail { .. } | Self::Line { .. } | Self::Jump { .. } => {}
             Self::Const { dst, .. } | Self::Literal { dst, .. } | Self::GetCapture { dst, .. } | Self::GetCapturedCell { dst, .. }
-            | Self::NewSized { dst, .. } | Self::GetPath { dst, .. } | Self::GetGlobal { dst, .. } | Self::RestList { dst, .. } | Self::ArgCount { dst } | Self::NewTarget { dst }
+            | Self::NewSized { dst, .. } | Self::GetPath { dst, .. } | Self::GetGlobal { dst, .. } | Self::RestList { dst, .. } | Self::ArgCount { dst } | Self::RestCount { dst } | Self::NewTarget { dst }
             | Self::Running { dst } => f(*dst, true),
             Self::Copy { dst, src } | Self::NewCell { dst, src } | Self::Negate { dst, src } | Self::Invert { dst, src }
             | Self::Truth { dst, src, .. } | Self::IsKind { dst, src, .. } | Self::Convert { dst, src, .. } | Self::Length { dst, src }
             | Self::CopyValue { dst, src } | Self::GetPrototype { dst, src } | Self::Iterate { dst, src, .. }
             | Self::Await { dst, src } | Self::Delegate { dst, src } | Self::Increment { dst, src, .. } | Self::IterateAsync { dst, src }
-            | Self::GetCell { dst, cell: src, .. }
+            | Self::GetCell { dst, cell: src, .. } | Self::IsClosure { dst, src, .. } | Self::CaptureOf { dst, closure: src, .. }
             | Self::GetField { dst, on: src, .. } | Self::GetHostField { dst, on: src, .. } | Self::NewFilled { dst, count: src, .. }
             | Self::NewObject { dst, proto: src, .. } | Self::NewCopy { dst, from: src, .. } => { f(*src, false); f(*dst, true); }
             Self::Clear { first, count } => (*first..first + count).for_each(|r| f(r, true)),
             Self::SetCell { cell, src } => all(f, &[*cell, *src]),
             Self::SetCapturedCell { src, .. } | Self::SetGlobal { src, .. } => f(*src, false),
+            Self::RunsNative { dst, callee, on, .. } => {
+                f(*callee, false);
+                on.iter().for_each(|&r| f(r, false));
+                f(*dst, true);
+            }
+            Self::Attempt { dst, on, callee, args, .. } => {
+                f(*on, false);
+                callee.iter().for_each(|&r| f(r, false));
+                all(f, args);
+                f(*dst, true);
+            }
             Self::Closure { dst, captures, .. } => {
                 for c in captures { if let Capture::Reg(r) = c { f(*r, false); } }
                 f(*dst, true);
@@ -511,6 +569,15 @@ impl Op {
                 f(*dst, true);
             }
             Self::Construct { dst, class, args } => { f(*class, false); all(f, args); f(*dst, true); }
+            Self::FindInitializer { dst, class, .. } => { f(*class, false); f(*dst, true); }
+            Self::Instance { dst, init, class, .. } => { f(*class, false); f(*dst, true); f(*init, true); }
+            Self::FindAccessor { dst, on, .. } => { f(*on, false); f(*dst, true); }
+            Self::Initialize { ran, class, object, target, args, .. } => {
+                all(f, &[*class, *object, *target]);
+                all(f, args);
+                f(*object, true);
+                f(*ran, true);
+            }
             Self::Return { values } => all(f, &values.regs),
             Self::Varargs { results: r } => results(f, r),
             Self::ForPrep { at, .. } | Self::ForLoop { at, .. } | Self::ForInPrep { at, .. } => {

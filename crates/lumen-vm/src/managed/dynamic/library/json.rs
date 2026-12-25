@@ -1,5 +1,5 @@
 //! JSON text, over the shared reader and quoting of `lumen_common::json` (ids 448..=463).
-use super::super::number;
+use super::super::{number, table::Shape, Short};
 use super::*;
 use alloc::{rc::Rc, string::ToString};
 use core::cmp::Ordering;
@@ -8,6 +8,9 @@ use lumen_common::smuggle::{self, Spelling};
 
 /// Nesting both directions accept before raising STACK_LIMIT.
 const MAX_DEPTH: u32 = 512;
+/// The most names, and shapes of objects, kept while one text is read or written.
+const KEPT_NAMES: usize = 32;
+const KEPT_SHAPES: usize = 8;
 
 #[inline(never)]
 pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
@@ -57,6 +60,13 @@ fn member(ctx: &Context, on: &Value, key: &Value) -> Res<Value> {
 
 struct Build<'c> {
     ctx: &'c Context,
+    /// The members so far of the objects being read, those of an inner object after its outer ones.
+    keys: Vec<Value>,
+    values: Vec<Value>,
+    /// Names that were read before, and where the next one is when an object is like the one before.
+    names: Vec<Value>,
+    next: usize,
+    shapes: Vec<Rc<Shape>>,
     depth: u32,
     units: u32,
     distinct_null: bool,
@@ -71,12 +81,45 @@ impl Build<'_> {
         }
         self.ctx.new_spelled(&s.text)
     }
+
+    /// Where the text `name` is among the names read before.
+    fn known(&self, name: &str) -> Option<usize> {
+        let spells = |key: &Value| match Short::of(key.word()) {
+            Some(s) => s.bytes() == name.as_bytes(),
+            None => key.with_text(|t| t.bytes() == name.as_bytes()) == Some(true),
+        };
+        if self.names.get(self.next).is_some_and(spells) { return Some(self.next); }
+        self.names.iter().position(spells)
+    }
+
+    /// The object of the members from `start` on when all of its names are names of the program, which
+    /// objects have a shape for. None, with the members left, for any other.
+    fn shaped(&mut self, start: usize) -> Res<Option<Value>> {
+        let (rules, count) = (self.ctx.rules(), self.keys.len() - start);
+        if count == 0 || !rules.has(Rules::TEXT_KEYS) || !rules.has(Rules::FIELDS_ARE_KEYS)
+            || rules.has(Rules::NIL_REMOVES) && self.values[start..].iter().any(Value::is_nil) { return Ok(None); }
+        let keys = &self.keys[start..];
+        let known = self.shapes.iter().find(|s| s.names.len() == count && s.names.iter().zip(keys).all(|(a, b)| a.same(b))).cloned();
+        let shape = match known {
+            Some(shape) => shape,
+            None => {
+                let Some(shape) = self.ctx.t_shape_named(keys) else { return Ok(None) };
+                if self.shapes.len() < KEPT_SHAPES { self.ctx.push(&mut self.shapes, shape.clone())?; }
+                shape
+            }
+        };
+        let mut table = self.ctx.fielded_table(abi::OBJECT, &shape, count)?;
+        table.fill(self.values.drain(start..));
+        self.keys.truncate(start);
+        self.ctx.new_fielded(table).map(Some)
+    }
 }
 
 impl<'a> Sink<'a> for Build<'_> {
     type Value = Value;
     type Key = Value;
-    type Object = Value;
+    /// Where its members start.
+    type Object = usize;
     type Array = Vec<Value>;
     type Error = u32;
 
@@ -110,10 +153,34 @@ impl<'a> Sink<'a> for Build<'_> {
         }))
     }
 
-    fn object(&mut self) -> Res<Value> { record(self.ctx) }
-    fn key(&mut self, s: Str<'a>) -> Res<Value> { self.text(s) }
-    fn member(&mut self, obj: &mut Value, key: Value, v: Value) -> Res<()> { self.ctx.raw_set(obj, key, v) }
-    fn end_object(&mut self, obj: Value) -> Res<Value> { Ok(obj) }
+    fn object(&mut self) -> Res<usize> { Ok(self.keys.len()) }
+    fn key(&mut self, s: Str<'a>) -> Res<Value> {
+        if s.lone_surrogate { return self.text(s); }
+        if let Some(at) = self.known(&s.text) {
+            self.next = at + 1;
+            return Ok(self.names[at].clone());
+        }
+        let mut key = self.text(s)?;
+        if self.ctx.name_hint(&key).is_none() {
+            let hash = self.ctx.hash(&key)?;
+            if let Some(name) = self.ctx.program_name(&key, hash).filter(|n| !super::super::text::is_symbol(n)) { key = name; }
+        }
+        if self.names.len() < KEPT_NAMES {
+            self.ctx.push(&mut self.names, key.clone())?;
+            self.next = self.names.len();
+        }
+        Ok(key)
+    }
+    fn member(&mut self, _: &mut usize, key: Value, v: Value) -> Res<()> {
+        self.ctx.push(&mut self.keys, key)?;
+        self.ctx.push(&mut self.values, v)
+    }
+    fn end_object(&mut self, start: usize) -> Res<Value> {
+        if let Some(object) = self.shaped(start)? { return Ok(object); }
+        let object = record(self.ctx)?;
+        for (key, v) in self.keys.drain(start..).zip(self.values.drain(start..)) { self.ctx.raw_set(&object, key, v)?; }
+        Ok(object)
+    }
 
     fn array(&mut self) -> Res<Vec<Value>> { Ok(Vec::new()) }
     fn element(&mut self, arr: &mut Vec<Value>, v: Value) -> Res<()> { self.ctx.push(arr, v) }
@@ -135,7 +202,7 @@ fn parse(ctx: &Context, args: &[Value]) -> Res<Value> {
         ..json::Options::JSON
     };
     let mut sink = Build {
-        ctx, depth: 0, units,
+        ctx, keys: Vec::new(), values: Vec::new(), names: Vec::new(), next: 0, shapes: Vec::new(), depth: 0, units,
         distinct_null: rules.has(Rules::DISTINCT_NULL),
         double: rules.has(Rules::DOUBLE_NUMBERS),
         checked: rules.has(Rules::CHECKED_INTEGERS),
@@ -199,6 +266,8 @@ struct Writer<'c> {
     method: Option<Value>,
     fallback: Option<Value>,
     stack: Vec<Value>,
+    /// What objects without a field named `method` are known by, with their prototype.
+    lacks: Vec<((u64, u64, u32), Value)>,
 }
 
 fn compare_keys(units: u32, a: &str, b: &str) -> Ordering {
@@ -233,6 +302,29 @@ impl Writer<'_> {
         self.check()
     }
 
+    /// Append the text `v`, quoted.
+    fn quoted_text(&mut self, v: &Value) -> Res<()> {
+        if let Some(short) = Short::of(v.word()) {
+            return match core::str::from_utf8(short.bytes()) {
+                Ok(s) => self.quoted(s),
+                Err(_) => self.ctx.raise(ENCODING),
+            };
+        }
+        let Some(text) = self.ctx.text_of(v) else { return self.ctx.raise(TYPE) };
+        let Some(s) = text_str(&text) else { return self.ctx.raise(ENCODING) };
+        self.quoted(s)
+    }
+
+    /// The method that gives what to write for the table `value`, when it has one.
+    fn converts(&mut self, value: &Value, name: &Value) -> Res<Option<Value>> {
+        if self.ctx.t_likeness(value).is_some_and(|like| self.lacks.iter().any(|(known, _)| *known == like)) { return Ok(None); }
+        let found = self.ctx.lookup(value, name)?;
+        if found.is_none() && self.lacks.len() < KEPT_SHAPES && value.table_kind() == Some(abi::OBJECT) {
+            if let Some(like) = self.ctx.t_lacks(value, name) { self.ctx.push(&mut self.lacks, like)?; }
+        }
+        Ok(found.filter(|f| self.ctx.is_callable(f)))
+    }
+
     fn newline(&mut self, level: usize) -> Res<()> {
         if self.indent.is_empty() { return Ok(()); }
         self.put("\n")?;
@@ -256,7 +348,7 @@ impl Writer<'_> {
         let mut value = value;
         if let Some(name) = self.method.clone() {
             if value.table_kind().is_some() {
-                if let Some(f) = self.ctx.lookup(&value, &name)?.filter(|f| self.ctx.is_callable(f)) {
+                if let Some(f) = self.converts(&value, &name)? {
                     value = call_on(self.ctx, &f, &value, &[shown.clone()])?;
                 }
             }
@@ -272,7 +364,11 @@ impl Writer<'_> {
             abi::NIL | abi::HOLE if self.skips_nil => return Ok(false),
             abi::NIL | abi::HOLE | abi::NULL => self.put("null")?,
             abi::BOOL => self.put(if value.as_bool() == Some(true) { "true" } else { "false" })?,
-            abi::INT | abi::INT32 => self.put(&number::format_integer(value.word().bits as i64))?,
+            abi::INT | abi::INT32 => {
+                self.room()?;
+                number::push_integer(&mut self.out, value.word().bits as i64);
+                self.check()?;
+            }
             abi::NUM | abi::FLOAT32 => self.number(value.as_num().unwrap_or(f64::NAN))?,
             abi::NATIVE => return self.unsupported(value, level),
             _ => return self.reference(value, level),
@@ -280,17 +376,26 @@ impl Writer<'_> {
         Ok(true)
     }
 
+    /// Room for a number.
+    fn room(&mut self) -> Res<()> {
+        if self.out.try_reserve(32).is_err() { return self.ctx.exhausted(); }
+        Ok(())
+    }
+
     fn number(&mut self, n: f64) -> Res<()> {
-        if n.is_finite() { return self.put(&number::format_number(n, self.ctx.rules().format())); }
+        if n.is_finite() {
+            self.room()?;
+            number::push_number(&mut self.out, n, self.ctx.rules().format());
+            return self.check();
+        }
         if self.has(abi::JSON_NAN_ERRORS) { return self.ctx.raise(abi::DOMAIN); }
         if !self.has(abi::JSON_NAN_CONSTANTS) { return self.put("null"); }
         self.put(if n.is_nan() { "NaN" } else if n > 0.0 { "Infinity" } else { "-Infinity" })
     }
 
     fn reference(&mut self, value: Value, level: usize) -> Res<bool> {
-        if let Some(text) = self.ctx.text_of(&value) {
-            let Some(s) = text_str(&text) else { return self.ctx.raise(ENCODING) };
-            self.quoted(s)?;
+        if value.is_text() {
+            self.quoted_text(&value)?;
             return Ok(true);
         }
         if self.ctx.is_callable(&value) { return self.unsupported(value, level); }
@@ -367,8 +472,40 @@ impl Writer<'_> {
         Ok(out)
     }
 
+    /// The members of an object whose names are those of `shape` in order, each read when it is its turn.
+    fn listed(&mut self, value: &Value, shape: &Rc<Shape>, level: usize) -> Res<()> {
+        self.put("{")?;
+        let mut any = false;
+        for (i, key) in shape.names.iter().enumerate() {
+            let mark = self.out.len();
+            if any {
+                let sep = self.item.clone();
+                self.put(&sep)?;
+            }
+            self.newline(level + 1)?;
+            self.quoted_text(key)?;
+            let colon = self.colon.clone();
+            self.put(&colon)?;
+            let inner = match self.ctx.t_listed_at(value, shape, i) {
+                Some(v) => v,
+                None => member(self.ctx, value, key)?,
+            };
+            let shown = if self.needs_keys() { key.clone() } else { Value::NIL };
+            if self.write(value, &shown, inner, level + 1)? { any = true; } else { self.out.truncate(mark); }
+        }
+        if any { self.newline(level)?; }
+        self.put("}")
+    }
+
     fn object(&mut self, value: &Value, level: usize) -> Res<()> {
         self.enter(value)?;
+        if self.keep.is_none() && !self.has(abi::JSON_SORT_KEYS) {
+            if let Some(shape) = self.ctx.t_listed(value) {
+                self.listed(value, &shape, level)?;
+                self.leave();
+                return Ok(());
+            }
+        }
         let mut members = self.members(value)?;
         if self.has(abi::JSON_SORT_KEYS) {
             let units = self.units;
@@ -459,7 +596,7 @@ fn stringify(ctx: &Context, args: &[Value]) -> Res<Value> {
         replacer, keep,
         method: opt(args, 5).filter(|m| m.is_text()).cloned(),
         fallback: opt(args, 6).filter(|f| ctx.is_callable(f)).cloned(),
-        stack: Vec::new(),
+        stack: Vec::new(), lacks: Vec::new(),
     };
     let value = arg(args, 0);
     let root = if writer.needs_keys() { ctx.new_text("")? } else { Value::NIL };
@@ -483,6 +620,41 @@ mod tests {
         assert_eq!(compare_keys(UTF16, "\u{ffff}", "\u{10000}"), Ordering::Greater);
         assert_eq!(compare_keys(CODE_POINTS, "\u{ffff}", "\u{10000}"), Ordering::Less);
         assert_eq!(compare_keys(BYTES, "a", "b"), Ordering::Less);
+    }
+
+    fn rules() -> Rules {
+        Rules::new(crate::aot_abi::ZERO_BASED, UTF16, abi::NumberFormat::Shortest)
+            .with(Rules::TEXT_KEYS).with(Rules::FIELDS_ARE_KEYS).with(Rules::PROTOTYPE_FIELD).with(Rules::DOUBLE_NUMBERS)
+            .with(Rules::SPARSE_LISTS).with(Rules::DISTINCT_NULL)
+    }
+
+    #[test]
+    fn objects_read_alike_share_a_shape_and_others_keep_their_members() {
+        crate::managed::dynamic::image::tests::with_names(rules(), &["id", "name", "longer name"], |ctx| {
+            let read = |s: &str| parse(ctx, &[ctx.new_text(s).unwrap()]).unwrap();
+            let write = |v: &Value| ctx.display(&stringify(ctx, core::slice::from_ref(v)).unwrap(), false).unwrap();
+            let text = r#"[{"id":1,"name":"a","longer name":{"id":2.5}},{"id":3,"name":null,"longer name":{"id":-1}}]"#;
+            let list = read(text);
+            assert_eq!(write(&list), text);
+            let items = snapshot(ctx, &list).unwrap();
+            let shape = ctx.t_listed(&items[0]).unwrap();
+            assert!(Rc::ptr_eq(&shape, &ctx.t_listed(&items[1]).unwrap()));
+            assert_eq!(ctx.t_listed_at(&items[1], &shape, 0).unwrap().as_num(), Some(3.0));
+            // Another order, a name the program does not have, and one that comes twice.
+            for (from, to) in [
+                (r#"{"name":1,"id":2}"#, r#"{"name":1,"id":2}"#), (r#"{"id":1,"other":2}"#, r#"{"id":1,"other":2}"#),
+                (r#"{"id":1,"name":2,"id":3}"#, r#"{"id":3,"name":2}"#), ("{}", "{}"),
+                (r#"{"id":1,"5":2,"1":3}"#, r#"{"1":3,"5":2,"id":1}"#),
+            ] { assert_eq!(write(&read(from)), to); }
+        });
+    }
+
+    #[test]
+    fn a_text_that_ends_early_leaves_no_members_behind() {
+        crate::managed::dynamic::image::tests::with_names(rules(), &["id"], |ctx| {
+            assert!(parse(ctx, &[ctx.new_text(r#"[{"id":1},{"id":{"id":2}"#).unwrap()]).is_err());
+            assert_eq!(ctx.pending.take(), abi::MALFORMED);
+        });
     }
 
     #[test]
