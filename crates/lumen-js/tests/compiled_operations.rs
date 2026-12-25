@@ -38,6 +38,13 @@ macro_rules! programs {
 
 /// The program is also one of those that are compiled ahead of time.
 #[test]
+fn inner_loop_counter() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/inner_loop_counter.js");
+    check("inner_loop_counter", program, include_str!("fixtures/compiled/inner_loop_counter.txt"));
+}
+
+/// The program is also one of those that are compiled ahead of time.
+#[test]
 fn refused_writes() {
     let program = include_str!("../../../examples/console-gc/programs/javascript/refused_writes.js");
     check("refused_writes", program, include_str!("fixtures/compiled/refused_writes.txt"));

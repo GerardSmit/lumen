@@ -155,7 +155,7 @@ fn every_operation_lowers() {
         Op::Increment { dst: 0, src: 1, by: -1 }, Op::Increment { dst: 2, src: 2, by: 1 }, Op::Define { on: 0, key: 1, src: 2, enumerable: false },
         Op::NewCopy { dst: 0, kind: abi::OBJECT, from: 1, room: 2 }, Op::NewCopy { dst: 1, kind: abi::MAP, from: 1, room: 0 }, Op::DefineField { on: 0, name: name(), src: 2 },
         Op::IterateAsync { dst: 0, src: 1 }, Op::NextAsync { dst: 1, iterator: 0, has: 2 }, Op::NextAsync { dst: 0, iterator: 0, has: 2 }, Op::CloseAsync { iterator: 0 },
-        Op::IsKind { dst: 4, src: 1, kinds: Kinds::of(&[abi::ON_TEXT, abi::ON_NIL]), negate: true },
+        Op::IsKind { dst: 4, src: 1, kinds: Kinds::of(&[abi::ON_TEXT, abi::ON_NIL]), negate: true }, Op::SetGlobal { name: name(), src: 4 },
         Op::RunsNative { dst: 0, callee: 1, id: Intrinsic::ListMap, on: Some(2) }, Op::SetGlobal { name: name(), src: 0 },
         Op::RunsNative { dst: 1, callee: 1, id: Intrinsic::Floor, on: None }, Op::SetGlobal { name: name(), src: 1 },
         Op::library(0, Intrinsic::Length, [1]), Op::Line { line: 3, chunk: name() },
