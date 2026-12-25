@@ -120,3 +120,19 @@ cargo test --workspace --profile ci --exclude test262-runner --exclude node-comp
 
 Tests of compiled code compare the result without the JIT against the result with it, see
 `same_with_and_without_jit` in `crates/lumen-js/src/tests.rs`.
+
+## Speed against Node, per kind of work
+
+`categories.py` runs 32 small programs, one per kind of work (calls, closures, classes, absent fields, maps, text,
+JSON, ...), with Node, the JIT and the ahead-of-time compiler. It prints how many times Node each one takes and
+fails when a result differs from Node's.
+
+```sh
+lumen-cli compile scripts/bench-engines/categories.js --backend llvm --emit obj -o categories.obj   # then link it
+python scripts/bench-engines/categories.py --jit target/release/lumen --aot ./categories \
+    --limits scripts/bench-engines/categories-limits.json
+```
+
+With `--limits` it also fails when a kind of work takes more than 1.3 times (`--slack`) the ratio in that file. Run it
+on a quiet machine before merging something that can change speed. After an improvement, write the file again with
+`--save`, so that the gain is kept.

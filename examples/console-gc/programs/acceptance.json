@@ -234,6 +234,13 @@
       "collections"
     ]
   },
+  "javascript/inner_loop_counter.js": {
+    "row": "Count in an inner loop over a list that writes to an integer array, and test the counter in the loop around it.",
+    "groups": [
+      "numeric",
+      "iteration"
+    ]
+  },
   "javascript/loop_reads.js": {
     "row": "Read numbers and references from list elements and fields in loops, also where a value is missing or has another type.",
     "groups": [
