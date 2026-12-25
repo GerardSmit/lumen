@@ -204,7 +204,7 @@ fn an_initializer_runs_on_an_object_that_is_there() {
     let f = main.reg();
     main.emit(Op::Closure { dst: f, function: 1, captures: vec![] });
     main.set_global("f", f);
-    main.ret(vec![]);
+    main.ret(Args::none());
     let mut b = Builder::new("f", 4);
     let ran = b.reg();
     b.emit(Op::Initialize { ran, class: 0, member: Const::text("start"), object: 1, target: 2, args: vec![3] });
