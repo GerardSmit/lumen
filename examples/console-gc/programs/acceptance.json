@@ -62,6 +62,14 @@
       "collections"
     ]
   },
+  "javascript/changed_classes.js": {
+    "row": "Read and store through accessors and construct in loops, then replace, shadow, remove and inherit the accessors, change prototypes, and return other objects from constructors. Variants: changes in the middle of a loop, accessors and constructors that throw.",
+    "groups": [
+      "objects",
+      "calls",
+      "exceptions"
+    ]
+  },
   "javascript/closures.js": {
     "row": "Create counters and memoized functions over captured lets, fresh per-iteration bindings versus shared var, curried calls. Variants: other step, deeper nesting.",
     "groups": [

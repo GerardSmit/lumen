@@ -686,13 +686,15 @@ fn define_construction(build: &mut Build<'_>, count: u32, given: bool, id: u32) 
     let more = b.binary(Bin::Iadd, budget, one);
     b.store(MemKind::I64, stack, more, field(offset_of!(abi::CallStack, budget)));
 
-    // What the body returned stays out of the instance unless it is a reference.
+    // What the body returned stays out of the instance unless it is a reference or a function of the library.
     let returned = b.iconst(Type::I32, i64::from(aot_abi::RETURNED));
     let returned = b.icmp(IntCC::Eq, status, returned);
     let marked = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, marked)));
     let unmarked = b.icmp(IntCC::Ule, marked, depth);
     let result = b.load(MemKind::I32, own, abi::TAG_OFFSET as i32);
-    let plain = b.icmp(IntCC::Ult, result, reference);
+    let native = b.iconst(Type::I32, i64::from(abi::NATIVE));
+    let (small, other_kind) = (b.icmp(IntCC::Ult, result, reference), b.icmp(IntCC::Ne, result, native));
+    let plain = b.binary(Bin::Band, small, other_kind);
     // The instance itself, which `R(a)` holds too.
     let index = b.convert(ConvOp::Uext, Type::I64, a);
     let instance = b.scaled_addr(regs, index, i64::from(abi::WORD_BYTES));

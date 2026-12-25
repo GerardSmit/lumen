@@ -10,6 +10,8 @@
 pub(crate) mod arguments;
 mod assigned;
 mod build;
+#[cfg(feature = "aot-dynamic-lowering")]
+pub(crate) mod classes;
 pub mod encode;
 mod exits;
 #[cfg(feature = "aot-dynamic-lowering")]

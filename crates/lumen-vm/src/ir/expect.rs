@@ -70,7 +70,7 @@ struct Node {
 
 /// Where a hint is kept.
 #[derive(Clone, Copy)]
-enum Place { Field(u32), Global(u32), Param(FuncId, usize), Rest(FuncId), Result(FuncId), Capture(FuncId, usize), Holds(u32), Keys(u32), Init(u32) }
+enum Place { Field(u32), Accessor(u32, bool), Global(u32), Param(FuncId, usize), Rest(FuncId), Result(FuncId), Capture(FuncId, usize), Holds(u32), Keys(u32), Init(u32) }
 
 /// An instruction.
 #[derive(Clone, Copy)]
@@ -88,6 +88,8 @@ struct World<'m> {
     /// By name.
     fields: Vec<Hint>,
     globals: Vec<Hint>,
+    /// The functions of getters and of setters.
+    accessors: [Vec<Hint>; 2],
     /// By function.
     params: Vec<Vec<Hint>>,
     rest: Vec<Hint>,
@@ -153,7 +155,7 @@ impl<'m> World<'m> {
             out
         };
         let mut w = Self {
-            m, nodes, sites: BTreeMap::new(), names: BTreeMap::new(), fields: vec![], globals: vec![],
+            m, nodes, sites: BTreeMap::new(), names: BTreeMap::new(), fields: vec![], globals: vec![], accessors: Default::default(),
             params: m.functions.iter().map(|f| vec![Hint::Unseen; f.params]).collect(),
             rest: vec![Hint::Unseen; n], results: vec![Hint::Unseen; n],
             captures: m.functions.iter().map(|f| vec![Hint::Unseen; f.captures]).collect(),
@@ -174,6 +176,7 @@ impl<'m> World<'m> {
         self.names.insert(text.to_vec(), k);
         self.fields.push(Hint::Unseen);
         self.globals.push(Hint::Unseen);
+        for all in &mut self.accessors { all.push(Hint::Unseen); }
         k
     }
 
@@ -217,6 +220,7 @@ impl<'m> World<'m> {
     fn slot(&mut self, p: Place) -> &mut Hint {
         match p {
             Place::Field(k) => &mut self.fields[k as usize],
+            Place::Accessor(k, setter) => &mut self.accessors[usize::from(setter)][k as usize],
             Place::Global(k) => &mut self.globals[k as usize],
             Place::Param(f, i) => &mut self.params[f][i],
             Place::Rest(f) => &mut self.rest[f],
@@ -650,7 +654,20 @@ impl<'m> World<'m> {
                 }
             }
             Op::Define { on, key, src, .. } => self.define(see(*on), see(*key), see(*src)),
+            Op::FindAccessor { dst, name: Const::Text(name), setter, .. } => {
+                let k = self.name(name);
+                let h = self.read(Place::Accessor(k, *setter));
+                out.push((*dst, h));
+            }
+            Op::Instance { dst, init, class } => {
+                let h = match self.now(see(*class)) {
+                    Hint::Node(n) => self.read(Place::Init(n)),
+                    _ => Hint::Any,
+                };
+                out.extend([(*dst, Hint::Object), (*init, h)]);
+            }
             Op::Accessor { key, function, setter, .. } => if let Hint::Name(k) = see(*key) {
+                self.add(Place::Accessor(k, *setter), see(*function));
                 if *setter {
                     let value = self.read(Place::Field(k));
                     self.invoke(see(*function), Hint::Unseen, &[value]);
