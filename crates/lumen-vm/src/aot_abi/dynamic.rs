@@ -225,6 +225,8 @@ pub struct Method {
 /// field found nowhere, and [`LOOKUP_GETTER`] when it calls `value`.
 /// A store has a key of its own ([`Lookup::STORES`]) and the kind [`LOOKUP_SETTER`]: it calls `value`, also only
 /// for tables with [`Direct::grown`], which take new fields.
+/// Or it has the kind [`LOOKUP_ADD`]: it adds the field to tables with that prototype and room for it
+/// ([`Direct::field_room`]). The aux of `value` is the count of fields with it, and the bits are the shape after that.
 /// A record with [`LOOKUP_OWN`] is of one class, whose address is in place of the shape, with [`Lookup::OWN`] in the
 /// key: the class itself has the function `value` under that name while the count of changes is `changes`, and
 /// [`Service::InitializeEnter`] may enter it. `proto` is the number of that function then, with [`Lookup::ASKS`]
@@ -245,6 +247,7 @@ pub const LOOKUP_VALUE: u32 = 2;
 pub const LOOKUP_GETTER: u32 = 3;
 pub const LOOKUP_SETTER: u32 = 4;
 pub const LOOKUP_OWN: u32 = 5;
+pub const LOOKUP_ADD: u32 = 6;
 
 impl Lookup {
     /// Spreads the sum of shape and key over the bits above [`Self::SHIFT`].

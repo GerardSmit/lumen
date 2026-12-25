@@ -35,7 +35,7 @@ impl Lower<'_, '_, '_> {
             self.replace_field(src, on, at, slow);
         }
         self.or(slow, |l| {
-            let added = l.add_field(src, on, site)?;
+            let added = l.add_field(src, on, site, index)?;
             let (ask, done) = (l.b.create_block(), l.b.create_block());
             l.b.brif(added, done, &[], ask, &[]);
             l.b.switch_to_block(ask);

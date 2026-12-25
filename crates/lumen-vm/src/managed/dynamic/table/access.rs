@@ -1773,7 +1773,7 @@ impl Context {
     /// and nothing that add read changed since. The shape it led to holds the name, so
     /// the one `on` has does not. Gives the value back otherwise. The store `site` learns the step.
     pub(super) fn t_add_step(&self, on: &Value, name: &Value, value: Value, site: Option<usize>) -> Result<(), Value> {
-        let Some((_, hint)) = self.name_hint(name) else { return Err(value) };
+        let Some((index, hint)) = self.name_hint(name) else { return Err(value) };
         let changes = table::changes();
         if changes == u32::MAX || value.tag() == abi::HOLE { return Err(value); }
         if value.is_nil() && self.rules().has(Rules::NIL_REMOVES) { return Err(value); }
@@ -1812,7 +1812,7 @@ impl Context {
         let ((before, after), proto) = (&steps[step], &adds[known].0);
         hint.field.set(slot as u32);
         if let Some(room) = enlarged { self.note_room(proto, room); }
-        if let Some(site) = site { self.keep_add(site, *before, after, proto, changes); }
+        if let Some(site) = site { self.keep_add(site, index, *before, after, proto, changes); }
         Ok(())
     }
 
@@ -1827,8 +1827,9 @@ impl Context {
 
     /// Let compiled code at the store `site` repeat an add that led objects with the prototype
     /// `proto` from the shape `before` to `after`, while the count of changes is `changes`. A site
-    /// that replaces the field in objects that have it keeps that.
-    fn keep_add(&self, site: usize, before: u64, after: &Rc<Shape>, proto: &Value, changes: u32) {
+    /// that replaces the field in objects that have it keeps that. Steps that the site has no place for are kept by
+    /// shape and `name`, a constant.
+    fn keep_add(&self, site: usize, name: u32, before: u64, after: &Rc<Shape>, proto: &Value, changes: u32) {
         let slots = after.names.len() as u32;
         if cfg!(not(target_pointer_width = "64")) || proto.is_nil() || before == 0 || slots == 0 || changes == u32::MAX { return; }
         let key = table::proto_key(proto);
@@ -1841,7 +1842,8 @@ impl Context {
             self.state().other_adds.set(turn);
             s.shape == before && s.key == key || turn % 8 != 0
         };
-        if self.state().methods.borrow().get(site).is_some_and(known) { return; }
+        let kept = self.state().methods.borrow().get(site).is_some_and(known);
+        if kept { return self.t_keep_step(name, before, after, proto, changes); }
         let function = Value::plain(Word { tag: abi::NIL, aux: slots, bits: Rc::as_ptr(after) as usize as u64 });
         self.install_method(site, MethodSite { shape: before, key, function, changes, proto: proto.clone(), ..MethodSite::default() });
     }
@@ -1850,7 +1852,7 @@ impl Context {
     /// object of this prototype was found to be one, with nothing that lookup read changed since.
     /// Gives the value back otherwise. The store `site` learns the step along the shapes.
     pub(super) fn t_add_known(&self, on: &Value, name: &Value, value: Value, site: Option<usize>) -> Result<Res<()>, Value> {
-        let Some((_, hint)) = self.name_hint(name) else { return Err(value) };
+        let Some((index, hint)) = self.name_hint(name) else { return Err(value) };
         let Some(me) = on.handle() else { return Err(value) };
         let own = on.read_table(|t| {
             (t.kind == abi::OBJECT && !t.frozen() && t.find(hint.hash, |k| self.t_same(me, k, name)).is_none())
@@ -1884,7 +1886,7 @@ impl Context {
                     if !closed {
                         let after = on.read_table(|t| t.fixed.as_ref().map(|f| f.shape.share())).flatten();
                         if let (Some(before), Some(after)) = (before, after) {
-                            if let Some(site) = site { self.keep_add(site, before, &after, &proto, checked); }
+                            if let Some(site) = site { self.keep_add(site, index, before, &after, &proto, checked); }
                             drop(keep_hint(&hint.steps, (before, after), |step| step.0 == before));
                         }
                     }
