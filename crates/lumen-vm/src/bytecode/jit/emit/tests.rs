@@ -314,6 +314,35 @@ fn whole_remainder_of_a_fraction_is_exact() {
 }
 
 #[test]
+fn whole_remainder_by_a_constant_is_that_of_fmod() {
+    let by = |x: f64, k: f64| {
+        let got = exec(&[F64], &[F64], &[bits(x)], |fb, p| {
+            let miss = fb.create_block();
+            let y = fb.f64const(k);
+            let z = float_rem_whole(fb, p[0], y, miss);
+            fb.ret(&[z]);
+            fb.switch_to_block(miss);
+            let bad = fb.f64const(f64::NAN);
+            fb.ret(&[bad]);
+        });
+        f64::from_bits(got[0])
+    };
+    for k in [1.0, 2.0, 3.0, 7.0, -7.0, 10.0, 1000.0, 1024.0, 65537.0, 999_999_937.0, REM_EXACT - 1.0, REM_EXACT] {
+        let size = f64::abs(k);
+        let mut all = vec![0.0, 0.1, 0.5, 1.0, 6.999999999999999, REM_EXACT, REM_EXACT - 0.25, REM_EXACT / 3.0];
+        for n in [0.5, 1.0, 1.5, 2.0, 3.0, 5.0, 1e6 + 0.5] {
+            all.extend([n * size, (n * size).next_down(), (n * size).next_up()]);
+        }
+        for x in all.into_iter().filter(|x| *x <= REM_EXACT) {
+            for x in [x, -x] {
+                assert_eq!(by(x, k).to_bits(), (x % k).to_bits(), "{x} % {k}");
+            }
+        }
+        assert!(by(f64::NAN, k).is_nan() && by(f64::INFINITY, k).is_nan());
+    }
+}
+
+#[test]
 fn whole_remainder_gives_up_on_anything_else() {
     let beyond = REM_EXACT + 1.0;
     let cases = [

@@ -365,6 +365,11 @@ impl Props {
         self.elems.packed_ref()
     }
 
+    /// [`Props::packed_elements`] when none of them is a hole.
+    pub(crate) fn elements_without_holes(&self) -> Option<&[PackedValue]> {
+        self.elems.packed_vec().filter(|all| all.all_plain()).map(|all| &**all)
+    }
+
     /// [`Props::packed_elements`] when no element is kept elsewhere.
     pub(crate) fn only_packed(&self) -> Option<&[PackedValue]> {
         self.elems.packed_ref().filter(|_| self.element_region().next().is_none())

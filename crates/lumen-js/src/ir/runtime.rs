@@ -1142,7 +1142,9 @@ pub(crate) fn next_fast(i: &Interp, iterator: &Value, position: &mut Value) -> O
 /// it is done. An error from it finishes it.
 pub(crate) fn step(l: &mut JsLang, th: &mut Thread<JsLang>, at: usize) -> Result<Option<Value>, Value> {
     if let (Value::Obj(_), Value::Obj(_)) = (th.slot(at + 1), th.slot(at)) {
-        let (iterator, next, mut v) = (th.slot(at).clone(), th.slot(at + 1).clone(), Value::Undefined);
+        // SAFETY: the frame that goes over the iterator keeps both where they are until the step is made.
+        let held = |k: usize| std::mem::ManuallyDrop::new(unsafe { std::ptr::read(th.slot(k)) });
+        let (iterator, next, mut v) = (held(at), held(at + 1), Value::Undefined);
         if let Some(went) = crate::builtins::go_on(&mut l.0, &iterator, &next, &mut v) {
             if went == Went::Yielded && !l.0.yield_raw_result {
                 return Ok(Some(v));
