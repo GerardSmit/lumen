@@ -1283,6 +1283,17 @@ impl Context {
         Some(shape)
     }
 
+    /// The shape an object gets by storing fields under `names`, each a name of the program, in this
+    /// order. None when one is anything else, a position, or there twice.
+    pub(in crate::managed::dynamic) fn t_shape_named(&self, names: &[Value]) -> Option<Rc<Shape>> {
+        let mut shape = self.t_root(abi::OBJECT)?.clone();
+        for name in names {
+            let (_, hint) = self.name_hint(name).filter(|_| super::keys::ordinary_name(name))?;
+            shape = self.t_next_shape(&shape, name, hint)?;
+        }
+        Some(shape)
+    }
+
     /// `on.name`, for the constant `name`, when its hint points at a plain field of `on`, or of the
     /// tables that answer for the fields `on` lacks, and nothing answers a read before those do.
     pub(super) fn t_read_hinted(&self, on: &Value, name: &Value) -> Option<Value> {

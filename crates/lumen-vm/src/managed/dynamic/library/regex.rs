@@ -4,7 +4,7 @@
 //! UTF-16 text as units, or as code points when the expression has the `u` or `v` flag.
 use super::*;
 use alloc::vec;
-use lumen_common::regex::{js, sre, BacktrackLimit, Captures, Dialect, ExecOptions, Mode, Regex as Program};
+use lumen_common::regex::{js, sre, BacktrackLimit, Captures, Dialect, ExecOptions, Mode, Regex as Program, Runner};
 use lumen_common::smuggle;
 
 /// The native payload of a regular expression value.
@@ -266,11 +266,20 @@ impl Run {
     fn slice(&self, ctx: &Context, span: Option<(usize, usize)>) -> Res<Value> {
         match span {
             Some(s) => {
+                // Every byte of such a subject is a unit and a character.
+                if let Subject::Bytes(t) = &self.subject {
+                    if s != (0, t.bytes().len()) { return super::super::text::cut(ctx, t.mode, &t.bytes()[s.0..s.1]); }
+                }
                 let (from, to) = self.units(s);
                 ctx.text_slice(&self.text, from, to)
             }
             None => Ok(Value::NIL),
         }
+    }
+
+    /// Where the search after a match goes on, and whether it may not find an empty match there.
+    fn after(&self, (start, end): (usize, usize)) -> (usize, bool) {
+        if end != start { (end, false) } else if self.retries_empty { (end, true) } else { (end + 1, false) }
     }
 
     /// Every match from element `from`, at most `limit`.
@@ -282,13 +291,7 @@ impl Run {
             let opts = ExecOptions { start: from, end: None, mode: self.default_mode(), must_advance };
             let Some(found) = self.search(ctx, opts)? else { break };
             let Some((start, end)) = found[0] else { break };
-            if end != start {
-                (from, must_advance) = (end, false);
-            } else if self.retries_empty {
-                (from, must_advance) = (end, true);
-            } else {
-                (from, must_advance) = (end + 1, false);
-            }
+            (from, must_advance) = self.after((start, end));
             ctx.push(&mut out, found)?;
         }
         Ok(out)
@@ -412,6 +415,96 @@ fn match_all(ctx: &Context, args: &[Value]) -> Res<Value> {
 
 // ---- replace and split ------------------------------------------------------------------------
 
+/// A piece of what takes the place of a match.
+#[derive(Debug, PartialEq, Eq)]
+enum Piece<'t> { Text(&'t [u8]), Before, After, Group(usize) }
+
+/// The pieces of a template for a pattern with `groups` groups and no names, as [`expand`] reads them.
+fn pieces(template: &str, groups: usize) -> Vec<Piece<'_>> {
+    let bytes = template.as_bytes();
+    let digit = |at: usize| bytes.get(at).filter(|b| b.is_ascii_digit()).map(|b| usize::from(b - b'0'));
+    let mut out = Vec::new();
+    let (mut start, mut i) = (0, 0);
+    while i + 1 < bytes.len() {
+        let found = if bytes[i] != b'$' { None } else {
+            match bytes[i + 1] {
+                b'$' => Some((Piece::Text(b"$"), 2)),
+                b'&' => Some((Piece::Group(0), 2)),
+                b'`' => Some((Piece::Before, 2)),
+                b'\'' => Some((Piece::After, 2)),
+                _ => digit(i + 1).and_then(|first| match digit(i + 2).map(|second| first * 10 + second) {
+                    Some(n) if (1..=groups).contains(&n) => Some((Piece::Group(n), 3)),
+                    _ => (1..=groups).contains(&first).then_some((Piece::Group(first), 2)),
+                }),
+            }
+        };
+        let Some((piece, used)) = found else { i += 1; continue };
+        if start < i { out.push(Piece::Text(&bytes[start..i])); }
+        out.push(piece);
+        i += used;
+        start = i;
+    }
+    if start < bytes.len() { out.push(Piece::Text(&bytes[start..])); }
+    out
+}
+
+/// At most `limit` matches replaced by a template or a text, written straight into one buffer: the
+/// result and the number of matches. None for a subject or template whose bytes cannot just follow each
+/// other, and for named groups.
+fn replace_bytes(ctx: &Context, run: &Run, template: &Value, expands: bool, limit: usize) -> Option<Res<[Value; 2]>> {
+    let Subject::Bytes(subject) = &run.subject else { return None };
+    let with = ctx.text_of(template)?;
+    if !run.names.is_empty() || with.mode != subject.mode || with.symbol { return None; }
+    // Halves of a surrogate pair may meet, and those start with this byte.
+    if with.mode == UTF16 && with.bytes().contains(&0xF4) { return None; }
+    let spelled = if expands { Some(with.str().or_else(|| core::str::from_utf8(with.bytes()).ok())?) } else { None };
+    let written = self::with(&run.regex, |c| -> Res<Option<(Vec<u8>, usize)>> {
+        let pieces = match spelled {
+            Some(s) => pieces(s, c.program.ngroups),
+            None => vec![Piece::Text(with.bytes())],
+        };
+        let bytes = subject.bytes();
+        let put = |out: &mut Vec<u8>, more: &[u8]| -> Res<()> {
+            reserve(ctx, out, more.len())?;
+            out.extend_from_slice(more);
+            Ok(())
+        };
+        let mut runner = Runner::default();
+        let (mut out, mut count, mut last) = (Vec::new(), 0usize, 0usize);
+        let (mut from, mut must_advance) = (0, false);
+        while count < limit && from <= bytes.len() {
+            let opts = ExecOptions { start: from, end: None, mode: run.default_mode(), must_advance };
+            let found = match runner.exec(&c.program, bytes, &opts) {
+                Ok(Some(found)) => found,
+                Ok(None) => break,
+                Err(BacktrackLimit) => return ctx.raise(abi::STACK_LIMIT),
+            };
+            let (start, end) = found.whole();
+            put(&mut out, &bytes[last..start])?;
+            for piece in &pieces {
+                match piece {
+                    Piece::Text(t) => put(&mut out, t)?,
+                    Piece::Before => put(&mut out, &bytes[..start])?,
+                    Piece::After => put(&mut out, &bytes[end..])?,
+                    Piece::Group(n) => if let Some((a, b)) = found.get(*n) { put(&mut out, &bytes[a..b])?; },
+                }
+            }
+            if out.len() > ctx.text_budget() { return ctx.oversized("string length"); }
+            (last, count) = (end, count + 1);
+            (from, must_advance) = run.after((start, end));
+        }
+        if count == 0 { return Ok(None); }
+        put(&mut out, &bytes[last..])?;
+        Ok(Some((out, count)))
+    })?;
+    Some(match written {
+        Err(status) => Err(status),
+        Ok(None) => Ok([run.text.clone(), int_out(ctx, 0)]),
+        Ok(Some((out, _))) if out.len() > ctx.text_budget() => ctx.oversized("string length"),
+        Ok(Some((out, count))) => super::super::text::cut(ctx, subject.mode, &out).map(|text| [text, int_out(ctx, count as i64)]),
+    })
+}
+
 fn replace(ctx: &Context, args: &[Value]) -> Res<Value> {
     let run = prepare(ctx, &arg(args, 0), &arg(args, 1))?;
     let flags = opt_int(ctx, args, 3)?.unwrap_or(0) as u32;
@@ -423,6 +516,9 @@ fn replace(ctx: &Context, args: &[Value]) -> Res<Value> {
     let replacement = arg(args, 2);
     let callback = ctx.is_callable(&replacement).then(|| replacement.clone());
     let template = if callback.is_none() { Some(text_value(ctx, &replacement)?) } else { None };
+    if let Some(t) = &template {
+        if let Some(done) = replace_bytes(ctx, &run, t, flags & abi::REGEX_TEMPLATE != 0, limit) { return give_all(ctx, done?); }
+    }
     let literal = match &template {
         Some(t) if flags & abi::REGEX_TEMPLATE != 0 => {
             let Some(text) = ctx.text_of(t) else { return ctx.raise(TYPE) };
@@ -570,4 +666,45 @@ fn split(ctx: &Context, args: &[Value]) -> Res<Value> {
     }
     ctx.push(&mut out, ctx.text_slice(&run.text, run.subject.unit(piece_start), total)?)?;
     sequence(ctx, out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_template_falls_into_the_pieces_its_groups_allow() {
+        use Piece::*;
+        assert_eq!(pieces("$2-$1", 2), [Group(2), Text(b"-"), Group(1)]);
+        assert_eq!(pieces("a$$b$&$`$'", 0), [Text(b"a"), Text(b"$"), Text(b"b"), Group(0), Before, After]);
+        assert_eq!(pieces("$12$01$10", 1), [Group(1), Text(b"2"), Group(1), Group(1), Text(b"0")]);
+        assert_eq!(pieces("$0$3$<x>$", 2), [Text(b"$0$3$<x>$")]);
+        assert_eq!(pieces("$12", 12), [Group(12)]);
+        assert!(pieces("", 1).is_empty());
+    }
+
+    #[test]
+    fn replacing_in_bytes_gives_what_the_general_way_gives() {
+        let rules = Rules::new(crate::aot_abi::ZERO_BASED, UTF16, abi::NumberFormat::Shortest)
+            .with(Rules::TEXT_KEYS).with(Rules::FIELDS_ARE_KEYS).with(Rules::DOUBLE_NUMBERS);
+        crate::managed::dynamic::image::tests::with_names(rules, &[], |ctx| {
+            let text = |s: &str| ctx.new_text(s).unwrap();
+            let run = |pattern: &str, on: &str, with: &str, flags: u32| {
+                let regex = compile(ctx, &[text(pattern), text("g")]).unwrap();
+                let done = replace(ctx, &[regex, text(on), text(with), Value::int(i64::from(flags))]).unwrap();
+                ctx.display(&done, false).unwrap()
+            };
+            let all = abi::REGEX_ALL | abi::REGEX_TEMPLATE;
+            assert_eq!(run(r"n(\d+) (\d+)", "n1 2, n30 4!", "$2-$1", all), "2-1, 4-30!");
+            assert_eq!(run(r"n(\d+) (\d+)", "n1 2, n30 4!", "$2-$1", abi::REGEX_TEMPLATE), "2-1, n30 4!");
+            assert_eq!(run(r"(a)|b", "ab", "[$1]", all), "[a][]");
+            assert_eq!(run("", "ab", "\u{e9}", all), "\u{e9}a\u{e9}b\u{e9}");
+            assert_eq!(run("x", "abc", "$&", all), "abc");
+            assert_eq!(run("b", "abc", "$`$'", all), "aacc");
+            assert_eq!(run("b", "abc", "$&", abi::REGEX_ALL), "a$&c");
+            // Wide subjects and named groups take the general way.
+            assert_eq!(run("(b)", "\u{e9}b", "$1$1", all), "\u{e9}bb");
+            assert_eq!(run("(?<x>b)", "ab", "$<x>$<x>", all), "abb");
+        });
+    }
 }

@@ -193,6 +193,23 @@ impl Context {
         drop(old);
     }
 
+    /// What tells the tables like `on` for [`Context::t_lacks`].
+    pub(in crate::managed::dynamic) fn t_likeness(&self, on: &Value) -> Option<(u64, u64, u32)> {
+        on.read_table(|t| (t.direct.shape != 0).then(|| (t.direct.shape, t.direct.proto, table::changes())))?
+    }
+
+    /// The likeness of `on`, and its prototype, which has to stay alive with it, when reading the constant
+    /// `name` of any table with that finds nothing and runs nothing.
+    pub(in crate::managed::dynamic) fn t_lacks(&self, on: &Value, name: &Value) -> Option<((u64, u64, u32), Value)> {
+        if !self.t_plain_reads() || self.rules().has(Rules::MISSING_THROWS)
+            || self.state().module.hooks[Hook::Absent as usize] != abi::NONE { return None; }
+        match self.t_lasting(on, name)? {
+            (For::Shape { shape, proto, changes }, Found::Nothing) if shape.grows() && proto.tag() != abi::NULL =>
+                Some(((Rc::as_ptr(&shape) as usize as u64, table::proto_key(&proto), changes), proto)),
+            _ => None,
+        }
+    }
+
     fn t_lasting(&self, on: &Value, name: &Value) -> Option<(For, Found)> {
         let hash = self.name_hint(name)?.1.hash;
         let own = self.t_own_prop(on, name, hash);

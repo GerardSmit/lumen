@@ -594,7 +594,7 @@ fn define(build: &mut Build<'_>, count: u32, hands: bool, receiver: Receiver, ta
     let is_native = b.icmp(IntCC::Eq, tag, builtin_tag);
     b.brif(is_native, builtin, &[], closure, &[]);
     b.switch_to_block(builtin);
-    super::native::lower(build, &mut b, &mut refs, callee, c, &tags, receives)?;
+    super::native::lower(build, &mut b, &mut refs, ctx, callee, c, &tags, receives)?;
     let status = b.call_fn(native, &[ctx, regs, a, operands, c, site])[0];
     b.ret(&[status]);
     b.switch_to_block(closure);

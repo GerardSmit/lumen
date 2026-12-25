@@ -10,6 +10,15 @@ pub(super) struct Keying {
     free: bool,
 }
 
+/// Whether a key is a text that is no symbol, hidden name or name of a position.
+pub(super) fn ordinary_name(key: &Value) -> bool {
+    let plain = |name: &[u8]| name.first() != Some(&0) && cursor::index_of(name).is_none();
+    match Short::of(key.word()) {
+        Some(short) => plain(short.bytes()),
+        None => key.with_text(|t| !t.symbol && t.buffer.try_flatten() && plain(t.bytes())) == Some(true),
+    }
+}
+
 impl Table {
     /// Every key stored under `hash`. False when memory ran out.
     pub(super) fn keys_with_hash(&self, hash: u64, out: &mut Vec<Value>) -> bool {
@@ -133,7 +142,11 @@ impl Context {
     fn t_plain_key<T>(&self, key: &Value, f: impl FnOnce(&Value, u64) -> Option<T>) -> Option<T> {
         match key.tag() {
             abi::NUM | abi::INT => {
-                let key = access::number_key(self.rules(), key);
+                let rules = self.rules();
+                if let Some(i) = key.as_index().filter(|_| rules.has(Rules::NUMERIC_KEYS_UNIFY)) {
+                    return f(&Value::int(i), super::super::arith::mix(i as u64));
+                }
+                let key = access::number_key(rules, key);
                 let hash = self.hash(&key).ok()?;
                 f(&key, hash)
             }
@@ -261,11 +274,6 @@ impl Context {
     pub(in crate::managed::dynamic) fn t_plain_fields(&self, on: &Value) -> Option<Res<Vec<(Value, Value)>>> {
         let rules = self.rules();
         if !rules.has(Rules::TEXT_KEYS) || !rules.has(Rules::FIELDS_ARE_KEYS) { return None; }
-        let plain = |name: &[u8]| name.first() != Some(&0) && cursor::index_of(name).is_none();
-        let ordinary = |key: &Value| match Short::of(key.word()) {
-            Some(short) => plain(short.bytes()),
-            None => key.with_text(|t| !t.symbol && t.buffer.try_flatten() && plain(t.bytes())) == Some(true),
-        };
         on.read_table(|t| {
             if t.kind != abi::OBJECT || t.flags & BOXED != 0 || !t.hidden.is_empty() || t.weak != 0
                 || !t.keys.is_nil() || !t.items.is_empty() { return None; }
@@ -276,16 +284,40 @@ impl Context {
                 let known = f.shape.spreads.get();
                 if known == Some(false) { return None; }
                 for (name, v) in f.shape.names.iter().zip(f.slots.iter()) {
-                    if v.tag() == abi::HOLE || known.is_none() && !ordinary(name) { return None; }
+                    if v.tag() == abi::HOLE || known.is_none() && !ordinary_name(name) { return None; }
                     out.push((name.clone(), v.clone()));
                 }
             }
             for e in t.map.iter() {
                 let Prop::Plain(v) = &e.val else { return None };
-                if v.tag() == abi::HOLE || !ordinary(&e.key) { return None; }
+                if v.tag() == abi::HOLE || !ordinary_name(&e.key) { return None; }
                 out.push((e.key.clone(), v.clone()));
             }
             Some(Ok(out))
+        })?
+    }
+
+    /// The shape of the object `on`, when its names in order are all own fields enumeration shows of it, as
+    /// [`Context::t_plain_fields`] gives them.
+    pub(in crate::managed::dynamic) fn t_listed(&self, on: &Value) -> Option<Rc<Shape>> {
+        let rules = self.rules();
+        if !rules.has(Rules::TEXT_KEYS) || !rules.has(Rules::FIELDS_ARE_KEYS) { return None; }
+        on.read_table(|t| {
+            if t.kind != abi::OBJECT || t.flags & BOXED != 0 || !t.hidden.is_empty() || t.weak != 0
+                || !t.keys.is_nil() || !t.items.is_empty() || !t.map.is_empty() { return None; }
+            let f = t.fixed.as_ref()?;
+            if !f.shape.grows() || f.slots.len() != f.shape.names.len() || f.slots.iter().any(|v| v.tag() == abi::HOLE) { return None; }
+            let ordinary = f.shape.spreads.get().unwrap_or_else(|| f.shape.names.iter().all(ordinary_name));
+            ordinary.then(|| f.shape.share())
+        })?
+    }
+
+    /// The value `on` has now for the name `at` of `shape`, a shape [`Context::t_listed`] gave. None when
+    /// a lookup has to tell.
+    pub(in crate::managed::dynamic) fn t_listed_at(&self, on: &Value, shape: &Rc<Shape>, at: usize) -> Option<Value> {
+        on.read_table(|t| {
+            let f = t.fixed.as_ref().filter(|f| f.shape.address() == Rc::as_ptr(shape) as usize as u64)?;
+            f.slots.get(at).filter(|v| v.tag() != abi::HOLE).cloned()
         })?
     }
 

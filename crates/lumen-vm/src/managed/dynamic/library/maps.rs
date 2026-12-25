@@ -15,6 +15,43 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
     }
 }
 
+impl Context {
+    /// Run the method of a map or set in register 1 on the receiver in register 0 and the arguments
+    /// from register 2, when that calls nothing of the program. The caller matched the number of
+    /// arguments. False, with nothing changed, when the general call has to do it.
+    pub(in crate::managed::dynamic) fn entry_method(&self, r: &Regs, c: u32) -> bool {
+        use Intrinsic as I;
+        let want = c & (abi::RECEIVER - 1);
+        let native = r.word(1);
+        if native.tag != abi::NATIVE || c & abi::RECEIVER == 0 || !matches!(want, 1 | 2) { return false; }
+        let is = |id: I| native.bits == abi::NATIVE_METHOD | id as u64;
+        let changes = |old: Option<Value>| {
+            // Letting go of what was there may run guest code, so no register is borrowed here.
+            let on = old.is_some().then(|| r.get(0));
+            drop(old);
+            on
+        };
+        let value = if is(I::MapGet) {
+            r.peek(0, |on| r.peek(2, |k| self.t_quick_entry(on, k, |v| v.cloned()))).map(|v| v.map_or(Value::NIL, unhole))
+        } else if is(I::MapHas) {
+            r.peek(0, |on| r.peek(2, |k| self.t_quick_has(on, k))).map(Value::bool)
+        } else if is(I::MapSet) {
+            changes(r.peek(0, |on| r.peek(2, |k| r.peek(3, |v| self.t_quick_set(on, k, v)))))
+        } else if is(I::SetAdd) {
+            changes(r.peek(0, |on| r.peek(2, |v| self.t_quick_store(on, v, &Value::bool(true)))))
+                .map(|on| if self.rules().has(Rules::NIL_MUTATORS) { Value::NIL } else { on })
+        } else if is(I::MapDelete) {
+            r.peek(0, |on| r.peek(2, |k| self.t_quick_remove(on, k)))
+                .map(|found| if self.rules().has(Rules::NIL_MUTATORS) { Value::NIL } else { Value::bool(found) })
+        } else {
+            None
+        };
+        let Some(value) = value else { return false };
+        r.set(1, if want == 2 { value } else { Value::NIL });
+        true
+    }
+}
+
 fn visit(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
     use Intrinsic as I;
     let m = arg(args, 0);
@@ -331,6 +368,45 @@ mod tests {
             assert_eq!(keys(&map).len(), 4);
             call(ctx, Intrinsic::MapClear, core::slice::from_ref(&map)).unwrap();
             assert_eq!(ctx.length(&map).unwrap(), 0);
+        });
+    }
+
+    #[test]
+    fn methods_of_entries_run_in_registers_or_change_nothing() {
+        use Intrinsic as I;
+        let rules = Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
+            .with(Rules::DOUBLE_NUMBERS).with(Rules::NUMERIC_KEYS_UNIFY);
+        with_names(rules, &[], |ctx| {
+            let run = |on: &Value, id: I, c: u32, args: [Value; 2]| {
+                let [k, v] = args;
+                let mut cells = [on.clone(), Value::native_method(id as u32), k, v];
+                // SAFETY: the cells outlive the call.
+                let r = unsafe { Regs::new(cells.as_mut_ptr().cast()) };
+                let ran = ctx.entry_method(&r, c);
+                let left = r.get(1);
+                if ran { Some(left) } else { assert_eq!(left.word(), Value::native_method(id as u32).word()); None }
+            };
+            let c = abi::RECEIVER | 2;
+            let (map, set) = (new_empty(ctx, abi::MAP).unwrap(), new_empty(ctx, abi::SET).unwrap());
+            for i in 0..20 {
+                let n = f64::from(i);
+                assert!(run(&map, I::MapSet, c, [Value::num(n), Value::num(n + 0.5)]).unwrap().same(&map));
+                assert!(run(&set, I::SetAdd, c, [Value::num(n), Value::NIL]).unwrap().same(&set));
+            }
+            assert_eq!(run(&map, I::MapGet, c, [Value::num(7.0), Value::NIL]).unwrap().word(), Word::num(7.5));
+            assert!(run(&map, I::MapGet, c, [Value::num(7.5), Value::NIL]).unwrap().is_nil());
+            assert_eq!(run(&map, I::MapHas, c, [Value::num(-0.0), Value::NIL]).unwrap().as_bool(), Some(true));
+            for found in [true, false] {
+                assert_eq!(run(&set, I::MapDelete, c, [Value::num(3.0), Value::NIL]).unwrap().as_bool(), Some(found));
+            }
+            assert!(run(&set, I::MapHas, abi::RECEIVER | 1, [Value::num(4.0), Value::NIL]).unwrap().is_nil());
+            // Another convention, receiver, key or function is for the general call.
+            assert!(run(&map, I::MapGet, 2, [Value::num(7.0), Value::NIL]).is_none());
+            assert!(run(&map, I::MapGet, abi::RECEIVER, [Value::num(7.0), Value::NIL]).is_none());
+            assert!(run(&Value::num(1.0), I::MapGet, c, [Value::num(7.0), Value::NIL]).is_none());
+            assert!(run(&map, I::MapGet, c, [Value::HOLE, Value::NIL]).is_none());
+            assert!(run(&map, I::MapSet, c, [Value::num(1.0), Value::HOLE]).is_none());
+            assert!(run(&map, I::MapSize, c, [Value::NIL, Value::NIL]).is_none());
         });
     }
 

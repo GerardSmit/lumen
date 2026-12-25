@@ -601,6 +601,20 @@ pub unsafe extern "C" fn lumen_v1_lookup_identity(
     probe_words(raw, on, key, |ctx, map, key| ctx.t_read_identity(map, key, |v| core::ptr::from_ref(&v.0)))
 }
 
+/// Run the map or set method at `callee`, with its receiver in the word before and its arguments in the
+/// words after, when it calls nothing of the program. It returns 0, with nothing changed, when it does
+/// not. Otherwise the result, if `c` wants one, takes the place of the method. It never raises.
+///
+/// # Safety
+/// Called by compiled code for a call with receiver of a module that is open, for a method that takes
+/// as many arguments as there are.
+#[no_mangle]
+pub unsafe extern "C" fn lumen_v1_entry_method(raw: *mut Context, callee: *mut Word, c: u32) -> u32 {
+    let Some(ctx) = raw.as_ref() else { return 0 };
+    if ctx.dynamic.get().is_none() { return 0; }
+    u32::from(ctx.entry_method(&Regs::new(callee.sub(1)), c))
+}
+
 /// Read a constant-name property without invoking an accessor, hook or
 /// conversion. A proved absence returns a real NIL word. An unknown
 /// result returns null and restarts the original operation.

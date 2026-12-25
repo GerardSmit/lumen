@@ -77,6 +77,7 @@ fn num_cmp(x: Nv, y: Nv) -> Option<Ordering> {
     }
 }
 
+#[inline]
 pub(super) fn mix(x: u64) -> u64 {
     let x = x.wrapping_mul(0x9e37_79b9_7f4a_7c15);
     x ^ (x >> 32)
@@ -1219,6 +1220,19 @@ service! {
         Ok(())
     }
     fn lumen_d1_arith(ctx, r, a, b, c, imm) {
+        if imm & 0xff == ADD && ctx.rules().has(Rules::ADD_TEXT) {
+            let constant = (imm & abi::CONSTANT != 0).then(|| ctx.constant(c));
+            if a == b && (constant.is_some() || c != a)
+                && ctx.append_quick(&r, a, constant.map_or_else(|| r.word(c), Value::word)) { return Ok(()); }
+            let joined = r.peek(b, |x| match constant {
+                Some(y) => ctx.join_plain(x, y),
+                None => r.peek(c, |y| ctx.join_plain(x, y)),
+            });
+            if let Some(v) = joined {
+                r.set(a, v?);
+                return Ok(());
+            }
+        }
         let x = r.get(b);
         let y = if imm & abi::CONSTANT != 0 { ctx.constant(c).clone() } else { r.get(c) };
         let op = imm & 0xff;

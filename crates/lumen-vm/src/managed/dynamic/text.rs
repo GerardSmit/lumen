@@ -56,7 +56,7 @@ fn make(ctx: &Context, bytes: &[u8]) -> Res<Value> {
 
 /// A text of `bytes`, which are valid in the spelling `mode`: a part of a text cut between characters,
 /// or texts joined where no surrogate pair meets.
-fn cut(ctx: &Context, mode: u32, bytes: &[u8]) -> Res<Value> {
+pub(super) fn cut(ctx: &Context, mode: u32, bytes: &[u8]) -> Res<Value> {
     if let Some(v) = Value::short(mode, bytes) { return Ok(v); }
     match StrCore::try_from_bytes(bytes) {
         Some(buffer) => alloc_text(ctx, Text { mode, buffer, symbol: false }),
@@ -225,6 +225,34 @@ impl Context {
             if out.len() > self.text_budget() { return self.oversized("string length"); }
         }
         if valid { cut(self, mode, &out) } else { make(self, &out) }
+    }
+
+    /// Append the text or number in `word` to the text in register `on`, in its own buffer: nothing
+    /// else refers to that, so nobody sees it change. False, with nothing changed, when
+    /// [`Context::join_plain`] has to join them. Register `on` does not own `word`.
+    pub(super) fn append_quick(&self, r: &Regs, on: u32, word: Word) -> bool {
+        let (held, mode) = (r.word(on), self.rules().units());
+        if held.tag != abi::TEXT || held.aux & (abi::TEXT_MODE | abi::TEXT_SYMBOL) != mode { return false; }
+        let add = |bytes: &[u8]| -> bool {
+            // SAFETY: the register owns the buffer, and counts its owner on.
+            let mut buffer = core::mem::ManuallyDrop::new(unsafe { StrCore::from_raw(held.bits as usize as *const u8) });
+            if buffer.strong_count() != 1 || buffer.is_cons() || opens_low(mode, bytes)
+                || buffer.len().saturating_add(bytes.len()) > self.text_budget() { return false; }
+            if buffer.append_in_place(bytes) { return true; }
+            let Some(buffer) = buffer.try_grown(bytes) else { return false };
+            self.pace(buffer.len().saturating_mul(2));
+            r.set(on, Value::text(Text { mode, buffer, symbol: false }));
+            true
+        };
+        if let Some(s) = super::Short::of(word) { return s.mode() == mode && add(s.bytes()); }
+        if number_tag(word.tag) {
+            return self.rules().has(Rules::ADD_FORMATS)
+                && self.with_shown(|shown| push_shown(self, word, shown) && add(shown.as_bytes()));
+        }
+        if word.tag != abi::TEXT || word.aux & (abi::TEXT_MODE | abi::TEXT_SYMBOL) != mode { return false; }
+        // SAFETY: the caller owns the word's text until this returns.
+        let more = unsafe { super::text_view(word) };
+        more.buffer.try_flatten() && add(more.buffer.as_bytes())
     }
 
     /// Two texts of the module's spelling joined, or a text and a number where addition formats one
@@ -2340,6 +2368,48 @@ mod plain_tests {
         });
         with_names(Rules::default().with(Rules::ADD_TEXT), &[], |ctx| {
             assert!(ctx.join_plain(&ctx.new_text("a").unwrap(), &Value::int(1)).is_none());
+        });
+    }
+
+    #[test]
+    fn a_text_grows_in_its_own_buffer_only_when_nobody_else_sees_it() {
+        with_names(rules(), &[], |ctx| {
+            let mut cells = [ctx.new_text("a text of its own").unwrap(), Value::num(1.5), ctx.new_text("caf\u{e9} noir").unwrap()];
+            // SAFETY: the cells outlive every use of the registers.
+            let r = unsafe { Regs::new(cells.as_mut_ptr().cast()) };
+            assert!(ctx.append_quick(&r, 0, r.word(1)));
+            let buffer = r.word(0).bits;
+            assert!(ctx.append_quick(&r, 0, Value::short(UTF16, b"x").unwrap().word()));
+            assert_eq!(r.word(0).bits, buffer);
+            assert_eq!(shown(ctx, &r.get(0)), "a text of its own1.5x");
+            // Another owner keeps what it has.
+            let other = r.get(0);
+            assert!(!ctx.append_quick(&r, 0, r.word(2)));
+            assert_eq!(shown(ctx, &other), "a text of its own1.5x");
+            drop(other);
+            for _ in 0..50 { assert!(ctx.append_quick(&r, 0, r.word(2))); }
+            assert_eq!(shown(ctx, &r.get(0)), String::from("a text of its own1.5x") + &"caf\u{e9} noir".repeat(50));
+            assert_eq!(ctx.text_units(&r.get(0)), 21 + 50 * 9);
+            for word in [Word::NIL, Word::bool(true)] { assert!(!ctx.append_quick(&r, 0, word)); }
+            assert!(!ctx.append_quick(&r, 1, r.word(2)));
+        });
+        with_names(Rules::new(crate::aot_abi::ZERO_BASED, UTF16, abi::NumberFormat::Shortest).with(Rules::ADD_TEXT), &[], |ctx| {
+            let mut cells = [ctx.new_text("a text of its own").unwrap()];
+            // SAFETY: as above.
+            let r = unsafe { Regs::new(cells.as_mut_ptr().cast()) };
+            assert!(!ctx.append_quick(&r, 0, Word::int(1)));
+        });
+    }
+
+    #[test]
+    fn appended_halves_of_a_pair_are_left_to_the_general_join() {
+        with_names(rules(), &[], |ctx| {
+            let pair = ctx.new_text("\u{1f642}").unwrap();
+            let text = ctx.concat(&[ctx.new_text("0123456789").unwrap(), ctx.text_slice(&pair, 0, 1).unwrap()]).unwrap();
+            let mut cells = [text, ctx.text_slice(&pair, 1, 2).unwrap()];
+            // SAFETY: the cells outlive every use of the registers.
+            let r = unsafe { Regs::new(cells.as_mut_ptr().cast()) };
+            assert!(!ctx.append_quick(&r, 0, r.word(1)));
         });
     }
 

@@ -2796,6 +2796,8 @@ pub const FUNCTION_GLOBAL: u32 = 1 << 30;
 /// * `const Word *lumen_v1_lookup_name(const Context *, const Word *on, const Word *key)`
 ///   applies the same lifetime contract to a plain named read. A proven
 ///   absence yields a NIL word. Null requires ordinary lookup.
+/// * `u32 lumen_v1_entry_method(Context *, Word *callee, u32 c)`: run a method of a map or set called
+///   with its receiver, or return 0 when the general call has to
 /// * `u32 lumen_v1_module_status(Context *, char *out, u32 capacity)`: format the
 ///   pending exception for a host as `ClassName: message`. It returns the
 ///   bytes written (zero-terminated), or the length needed when `out` is null
@@ -2809,7 +2811,7 @@ pub const FUNCTION_GLOBAL: u32 = 1 << 30;
 /// * `u32 lumen_v1_run_jobs(Context *, u32 limit, u32 *ran)`
 pub const ENTRY_POINTS: &[&str] = &[
     "lumen_v1_module_open", "lumen_v1_module_code", "lumen_v1_module_run", "lumen_v1_module_call",
-    "lumen_v1_lookup_identity", "lumen_v1_lookup_name", "lumen_v1_module_status", "lumen_v1_set_output", "lumen_v1_set_clock", "lumen_v1_set_stack", "lumen_v1_run_jobs",
+    "lumen_v1_lookup_identity", "lumen_v1_lookup_name", "lumen_v1_entry_method", "lumen_v1_module_status", "lumen_v1_set_output", "lumen_v1_set_clock", "lumen_v1_set_stack", "lumen_v1_run_jobs",
 ];
 
 #[cfg(test)]
