@@ -1929,7 +1929,7 @@ impl Context {
 
     /// The setter that an assignment to an object that takes no new values still runs.
     #[cold]
-    fn t_setter_of_closed(&self, on: &Value, kind: u8, name: &Value) -> Res<Option<Value>> {
+    fn t_setter_of_closed(&self, on: &Value, kind: u32, name: &Value) -> Res<Option<Value>> {
         if !fielded(kind) || self.rules().has(Rules::FIELD_ROLES) { return Ok(None); }
         match self.t_raw_at(on, kind, name)?.0 {
             Raw::Getset(_, set) => Ok(Some(set)),
