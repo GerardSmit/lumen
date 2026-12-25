@@ -1929,6 +1929,13 @@ impl<'a> Analysis<'a> {
     }
 }
 
+#[cfg(test)]
+pub(super) fn acts_of(m: &ir::Module, unit: usize) -> Acts {
+    let flows: Vec<Flow> = m.functions.iter().map(|f| Flow::of(f).unwrap()).collect();
+    let a = Analysis::new(m, &flows, &infer::module(m));
+    a.acts[unit].clone()
+}
+
 /// Find and define the twins of a program. Returns the call sites that can use them, and what the
 /// analysis found about each function.
 pub(super) fn define(build: &mut Build<'_>) -> Result<(Sites, Vec<Plan>), String> {

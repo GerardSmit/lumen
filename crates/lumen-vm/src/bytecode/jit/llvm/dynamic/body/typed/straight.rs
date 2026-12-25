@@ -32,9 +32,7 @@ impl<'f> Lower<'_, 'f, '_> {
         if self.cold() || self.pc + 1 >= self.f.code.len() { return Ok(false); }
         let index = index_word(&mut self.b, key, bail);
         let index = self.element_position(index, self.rules.index(), bail);
-        let view = self.view(on, bail);
-        self.even(view, true, bail);
-        let at = self.word_element(view, index, false, bail);
+        let at = self.element_address(on, index, bail)?;
         if following_field(self.f, self.pc, &self.ends).is_some() { self.nested_read(dst, at)?; }
         let tag = self.b.load(MemKind::I32, at, abi::TAG_OFFSET as i32);
         let hole = self.int(abi::HOLE);

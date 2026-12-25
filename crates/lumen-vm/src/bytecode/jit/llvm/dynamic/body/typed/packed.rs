@@ -60,6 +60,27 @@ pub(in super::super) fn read_element(
     b.block_params(done)[0]
 }
 
+/// Store a number as an element of `kind` where the elements begin at `start`, which has room at `index` and
+/// takes any number.
+pub(super) fn write_element(b: &mut FunctionBuilder<'_>, start: Value, kind: Value, index: Value, value: Value, miss: Block) {
+    let done = b.create_block();
+    for (code, mem) in ELEMENTS {
+        let next = b.create_block();
+        let want = b.iconst(Type::I32, i64::from(code));
+        let fits = b.icmp(IntCC::Eq, kind, want);
+        b.guard(fits, next);
+        let shift = b.iconst(Type::I64, i64::from(mem.bytes().trailing_zeros()));
+        let offset = b.binary(BinaryOp::Ishl, index, shift);
+        let at = b.binary(BinaryOp::Iadd, start, offset);
+        let bits = store_bits(b, mem, value);
+        b.store(mem, at, bits, 0);
+        b.jump(done, &[]);
+        b.switch_to_block(next);
+    }
+    b.jump(miss, &[]);
+    b.switch_to_block(done);
+}
+
 /// Load a number, or directly answer a consuming branch when it is the
 /// only observer. A list can hold an arbitrary value. A packed view
 /// supplies a double. No pointer into temporary storage escapes.
@@ -204,6 +225,11 @@ impl Lower<'_, '_, '_> {
     fn dense_number(&mut self, view: Value, at: Value, src: Option<(Value, Kind)>,
                     expected: Option<Kind>, bail: Block) -> Option<(Value, Option<Value>)> {
         let address = self.word_element(view, at, src.is_some(), bail);
+        self.dense_at(address, src, expected, bail)
+    }
+
+    /// The number in the word of an element, or a number stored over it.
+    pub(super) fn dense_at(&mut self, address: Value, src: Option<(Value, Kind)>, expected: Option<Kind>, bail: Block) -> Option<(Value, Option<Value>)> {
         if let Some((v, k)) = src {
             self.check_element_write(address, bail);
             let tag = self.int(k.tag().unwrap());
