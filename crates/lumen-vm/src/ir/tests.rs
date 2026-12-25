@@ -146,7 +146,7 @@ fn every_operation_lowers() {
         Op::GetPrototype { dst: 0, src: 1 }, Op::SetPrototype { on: 0, proto: 1 }, Op::InstanceOf { dst: 0, src: 1, class: 2 },
         Op::Call { callee: 1, receiver: Some(0), args: Args::one(2), results: Results::Open }, Op::Append { to: 0, items: Args::open(1, 1) },
         Op::CallList { dst: 0, callee: 1, list: 2, names: Some(3) }, Op::Construct { dst: 0, class: 3, args: vec![1, 5] },
-        Op::Varargs { results: Results::To { first: 1, count: 2 } }, Op::RestList { dst: 0, tuple: true }, Op::ArgCount { dst: 0 },
+        Op::Varargs { results: Results::To { first: 1, count: 2 } }, Op::RestList { dst: 0, tuple: true }, Op::ArgCount { dst: 0 }, Op::RestCount { dst: 0 },
         Op::Iterate { dst: 0, src: 1, over: Over::Pairs }, Op::Next { dst: 1, iterator: 0, has: 2 }, Op::Unpack { first: 1, count: 3, src: 0, how: Spread::Rest(1) },
         Op::CloseIterator { iterator: 0, result: Some((1, 2)) }, Op::Yield { values: Args::one(0), results: Results::one(1) }, Op::Await { dst: 0, src: 1 }, Op::Delegate { dst: 0, src: 1 },
         Op::Increment { dst: 0, src: 1, by: -1 }, Op::Increment { dst: 2, src: 2, by: 1 }, Op::Define { on: 0, key: 1, src: 2, enumerable: false },
@@ -1634,6 +1634,95 @@ fn a_native_module_is_named_by_a_register_and_lowers() {
     assert_eq!(calls.len(), 2);
     assert!(calls.iter().all(|args| args.len() == 5));
     compile(module(vec![f])).unwrap();
+}
+
+/// `use(list)` in a function with one parameter and the list of the arguments after it.
+fn collects(rules: Rules, uses: impl FnOnce(&mut Builder, Reg)) -> Module {
+    let mut b = Builder::new("f", 1);
+    b.function().traits.variadic = true;
+    let (made, list) = (b.reg(), b.reg());
+    b.emit(Op::RestList { dst: made, tuple: false });
+    b.copy(list, made);
+    uses(&mut b, list);
+    let mut m = Module { rules, ..module(vec![b.finish().unwrap()]) };
+    m.library.properties.push((abi::ON_LIST, "size".into(), Intrinsic::Length));
+    m.prepare().unwrap();
+    m.declare();
+    m.check().unwrap();
+    m
+}
+
+#[test]
+fn a_list_of_extra_arguments_is_only_made_where_it_is_needed() {
+    let lists = |m: &Module| count(m, |op| matches!(op, Op::RestList { .. }));
+    let counts = |m: &Module| count(m, |op| matches!(op, Op::RestCount { .. }));
+    let rules = Rules::default();
+    let m = collects(rules, |b, list| {
+        let (n, k) = (b.reg(), b.reg());
+        b.emit(Op::Length { dst: n, src: list });
+        b.get_field(k, list, "size");
+        b.binary(n, Arith::Add, n, k);
+        b.ret([n]);
+    });
+    assert_eq!((lists(&m), counts(&m)), (0, 2));
+    compile(m).unwrap();
+    // An element that is missing is looked up as before.
+    let m = collects(rules, |b, list| {
+        let (key, v) = (b.reg(), b.reg());
+        b.constant(key, Const::Int(1));
+        b.emit(Op::GetIndex { dst: v, on: list, key });
+        b.ret([v]);
+    });
+    let code: Vec<_> = m.functions[0].code.iter().map(|i| &i.op).collect();
+    let test = code.iter().position(|op| matches!(op, Op::BranchCompare { .. })).unwrap();
+    let Op::BranchCompare { to, .. } = code[test] else { unreachable!() };
+    assert!(matches!(code[*to], Op::RestList { .. }) && matches!(code[test + 1], Op::Varargs { results: Results::To { count: 2, .. } }));
+    let Op::Jump { to } = code[test + 3] else { panic!("no way around the list") };
+    assert!(matches!(code[*to], Op::Return { .. }));
+    compile(m).unwrap();
+    let kept: [fn(&mut Builder, Reg); 5] = [
+        |b, list| b.ret([list]),
+        |b, list| { let n = b.reg(); b.get_field(n, list, "other"); b.ret([n]); },
+        |b, list| { let n = b.reg(); b.emit(Op::GetIndex { dst: n, on: list, key: 0 }); b.ret([n]); },
+        |b, list| { let k = b.reg(); b.constant(k, Const::Int(0)); b.emit(Op::SetIndex { on: list, key: k, src: 0 }); b.emit(Op::Length { dst: k, src: list }); b.ret([k]); },
+        |b, list| { let (n, end) = (b.reg(), b.label()); b.branch(0, false, end); b.copy(list, 0); b.bind(end); b.emit(Op::Length { dst: n, src: list }); b.ret([n]); },
+    ];
+    for uses in kept {
+        let m = collects(rules, uses);
+        assert_eq!((lists(&m), counts(&m)), (1, 0), "{m}");
+    }
+}
+
+#[test]
+fn a_known_call_passes_the_defaults_of_missing_arguments() {
+    let program = |rules: Rules, looks: bool| {
+        let mut f = Builder::new("f", 3);
+        f.function().defaults = vec![None, Some(Const::Num(2.0)), None];
+        let n = f.reg();
+        if looks { f.emit(Op::ArgCount { dst: n }); } else { f.copy(n, 1); }
+        f.ret([n]);
+        let mut main = Builder::new("main", 0);
+        let (callee, x, out, rest) = (main.reg(), main.reg(), main.reg(), main.reg());
+        main.emit(Op::Closure { dst: callee, function: 1, captures: vec![] });
+        main.constant(x, Const::Num(1.0));
+        main.call(out, callee, [x]);
+        main.call(rest, callee, [x, x, x]);
+        main.ret([out]);
+        let mut m = Module { rules, ..module(vec![main.finish().unwrap(), f.finish().unwrap()]) };
+        m.prepare().unwrap();
+        m.declare();
+        m.check().unwrap();
+        let given: Vec<usize> = m.functions[0].code.iter().filter_map(|i| match &i.op { Op::Call { args, .. } => Some(args.regs.len()), _ => None }).collect();
+        (m, given)
+    };
+    let (m, given) = program(Rules::default(), false);
+    assert_eq!(given, [3, 3]);
+    let code = &m.functions[0].code;
+    let at = code.iter().position(|i| matches!(i.op, Op::Call { .. })).unwrap();
+    assert!(matches!(code[at - 2].op, Op::Const { value: Const::Num(2.0), .. }) && matches!(code[at - 1].op, Op::Const { value: Const::Nil, .. }));
+    compile(m).unwrap();
+    assert_eq!(program(Rules::CHECKED_ARITY, false).1, [1, 3]);
+    assert_eq!(program(Rules::default(), true).1, [1, 3]);
 }
 
 /// `f` in a program that calls it with unknown arguments: before and after it got bodies for the types it

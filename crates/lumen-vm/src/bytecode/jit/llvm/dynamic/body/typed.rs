@@ -118,6 +118,7 @@ fn uses(act: &Act, regs: &Regs, suspends: bool) -> Option<Uses> {
         Act::Neg(a, b) | Act::Step(a, b, _) | Act::Invert(a, b)
         | Act::GetCell(a, b) | Act::Convert(a, b, ..) => of(vec![*b], vec![*a]),
         Act::Args { first, count } => of(vec![], (*first..first + count).collect()),
+        Act::Extras(a, k) => holds(vec![], *a, Some(*k)),
         Act::Global(a, _) | Act::Upvalue(a, _) => of(vec![], vec![*a]),
         Act::Call { .. } if suspends => None,
         Act::Call { at, args, receiver, want } =>

@@ -336,6 +336,8 @@ pub enum Op {
     Varargs { results: Results },
     RestList { dst: Reg, tuple: bool },
     ArgCount { dst: Reg },
+    /// The number of arguments after the parameters, as [`Op::Length`] gives it for [`Op::RestList`].
+    RestCount { dst: Reg },
     /// The class whose construction called the running function, or NIL for an ordinary call.
     NewTarget { dst: Reg },
     /// The function that runs: the value that was called.
@@ -450,7 +452,7 @@ impl Op {
         match self {
             Self::Nop | Self::Reached | Self::Leave | Self::Fail { .. } | Self::Line { .. } | Self::Jump { .. } => {}
             Self::Const { dst, .. } | Self::Literal { dst, .. } | Self::GetCapture { dst, .. } | Self::GetCapturedCell { dst, .. }
-            | Self::NewSized { dst, .. } | Self::GetPath { dst, .. } | Self::GetGlobal { dst, .. } | Self::RestList { dst, .. } | Self::ArgCount { dst } | Self::NewTarget { dst }
+            | Self::NewSized { dst, .. } | Self::GetPath { dst, .. } | Self::GetGlobal { dst, .. } | Self::RestList { dst, .. } | Self::ArgCount { dst } | Self::RestCount { dst } | Self::NewTarget { dst }
             | Self::Running { dst } => f(*dst, true),
             Self::Copy { dst, src } | Self::NewCell { dst, src } | Self::Negate { dst, src } | Self::Invert { dst, src }
             | Self::Truth { dst, src, .. } | Self::IsKind { dst, src, .. } | Self::Convert { dst, src, .. } | Self::Length { dst, src }

@@ -226,6 +226,8 @@ pub(super) enum Act {
     /// The field `name` of `on`, and a copy of `on` in `receiver`.
     Lookup { dst: u32, on: u32, receiver: Option<u32>, name: Vec<u8> },
     Args { first: u32, count: u32 },
+    /// The number of arguments after the parameters.
+    Extras(u32, Kind),
     Global(u32, Vec<u8>),
     Upvalue(u32, u32),
     Call { at: u32, args: Vec<u32>, receiver: Option<u32>, want: u32 },
@@ -928,6 +930,8 @@ impl<'a> Analysis<'a> {
     }
 
     /// Only private iterators can store their position outside the object.
+    /// A suspension moves the whole activation, scratch words included, so the
+    /// operations around it only count by their operands.
     /// Inspect all original operands together. A closure may capture the
     /// previous value of its own destination before overwriting it.
     fn iterators(&self, u: u32) -> BTreeMap<usize, u32> {
@@ -945,7 +949,6 @@ impl<'a> Analysis<'a> {
             while let Some(at) = work.pop() {
                 if !seen.insert(at) { continue; }
                 let Some(inst) = f.code.get(at) else { return false };
-                if self.acts[u as usize][&at].iter().any(|a| matches!(a, Act::Unknown)) { return false; }
                 let (mut read, mut written) = (false, false);
                 inst.op.visit(&mut |reg, write| if reg == r {
                     if write { written = true; } else { read = true; }
@@ -1050,6 +1053,7 @@ impl<'a> Analysis<'a> {
             },
             Op::Return { values } if !values.open && values.regs.len() < 2 => Act::Return(values.regs.first().map(|&r| r as u32)),
             Op::Varargs { results: Results::To { first, count } } => Act::Args { first: *first as u32, count: *count as u32 },
+            Op::RestCount { dst } => Act::Extras(*dst as u32, if rules.has(Rules::DOUBLE_NUMBERS) { Kind::Num } else { Kind::Int }),
             Op::Throw { value, .. } => Act::Leave(vec![*value as u32]),
             Op::Fail { .. } => Act::Leave(vec![]),
             Op::Line { .. } => Act::Line,
@@ -1346,6 +1350,7 @@ impl<'a> Analysis<'a> {
                 let at = self.facts[u as usize].1 + i as usize;
                 put(regs, first + i, key.and_then(|key| key.args.get(at).copied().unwrap_or(Some(Kind::Nil))));
             },
+            Act::Extras(a, k) => put(regs, *a, Some(*k)),
             Act::Global(a, name) => {
                 let target = self.globals.get(name).copied();
                 let kind = if !twin {
@@ -2778,6 +2783,12 @@ fn lower(
                     if let Some(&Some((v, ty))) = args.get(at) { l.set(first + i, v, ty); }
                     if let Some(parts) = fields.get(&at) { l.set_components(first + i, parts); }
                 },
+                Act::Extras(d, k) => {
+                    // The key has every argument of the call.
+                    let n = key.args.len().saturating_sub(params);
+                    let v = if *k == Kind::Num { l.b.f64const(n as f64) } else { l.b.iconst(Type::I64, n as i64) };
+                    l.set(*d, v, k.ty().ok_or("invalid count")?);
+                }
                 Act::Index { on, key: at, value, store: true } => {
                     let log = undo.ok_or("unlogged packed store")?;
                     let view = l.get(*on, Type::I64);
@@ -4380,6 +4391,49 @@ mod tests {
             let flows = m.functions.iter().map(Flow::of).collect::<Result<Vec<_>, _>>().unwrap();
             let a = Analysis::new(&m, &flows, &infer::module(&m));
             assert_eq!(a.iterators(0).contains_key(&0), !capture);
+        }
+    }
+
+    #[test]
+    fn a_suspension_keeps_an_iterator_private_unless_it_takes_the_iterator() {
+        for delegates in [false, true] {
+            let mut b = ir::Builder::new("steps", 1);
+            b.function().traits.generator = true;
+            let (it, v, has, got) = (b.reg(), b.reg(), b.reg(), b.reg());
+            let end = b.label();
+            b.emit(Op::Iterate { dst: it, src: 0, over: ir::Over::Values });
+            let head = b.here();
+            b.emit(Op::Next { dst: v, iterator: it, has });
+            b.branch(has, false, end);
+            b.emit(if delegates { Op::Delegate { dst: got, src: it } } else { Op::Yield { values: ir::Args::one(v), results: Results::one(got) } });
+            b.jump(head);
+            b.bind(end);
+            b.ret([v]);
+            let m = ir::Module { init: vec![0], functions: vec![b.finish().unwrap()], suspends: true, ..Default::default() };
+            let flows = [Flow::of(&m.functions[0]).unwrap()];
+            let a = Analysis::new(&m, &flows, &infer::module(&m));
+            assert_eq!(a.iterators(0).contains_key(&0), !delegates);
+        }
+    }
+
+    #[test]
+    fn a_numeric_call_knows_how_many_arguments_it_has_after_the_parameters() {
+        let mut b = ir::Builder::new("extras", 1);
+        b.function().traits.variadic = true;
+        let n = b.reg();
+        b.emit(Op::RestCount { dst: n });
+        b.ret([n]);
+        let m = ir::Module { init: vec![0], functions: vec![b.finish().unwrap()], rules: Rules::DOUBLE_NUMBERS, ..Default::default() };
+        let flows = [Flow::of(&m.functions[0]).unwrap()];
+        let mut a = Analysis::new(&m, &flows, &infer::module(&m));
+        for given in 1..4usize {
+            let key = Key { unit: 0, args: vec![Some(Kind::Num); given], project: false };
+            let flow = a.flow(0, Some(&key)).unwrap();
+            let (f, _) = lower(&mut a, &key, Kind::Num, &flow, None).unwrap();
+            lumen_codegen::verify::verify(&f).unwrap();
+            let mut env = BufferEnv { mem: vec![] };
+            let args = vec![3; 1 + given];
+            assert_eq!(run(&f, &mut env, &args).unwrap(), [0, ((given - 1) as f64).to_bits()]);
         }
     }
 

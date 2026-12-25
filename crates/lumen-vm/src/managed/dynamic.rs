@@ -841,16 +841,15 @@ impl RecordsMut<'_> {
     pub fn extend(&mut self, items: impl IntoIterator<Item = Activation>) {
         for item in items { let _ = self.push(item); }
     }
-    /// The activations from `depth` up, removed.
-    pub fn drain_from(&mut self, depth: usize) -> Vec<Activation> {
+    /// Move the activations from `depth` up behind those in `out`.
+    pub fn drain_into(&mut self, depth: usize, out: &mut Vec<Activation>) {
         let live = self.stack().depth as usize;
-        let mut out = Vec::with_capacity(live.saturating_sub(depth));
+        out.reserve(live.saturating_sub(depth));
         for i in depth..live {
             // SAFETY: each live record is read once; the depth drops below them next.
             out.push(unsafe { self.records()[i].assume_init_read() });
         }
         self.stack().depth = depth.min(live) as u64;
-        out
     }
 }
 

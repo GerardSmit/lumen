@@ -33,6 +33,7 @@ mod found;
 pub(super) mod limb;
 mod literals;
 mod owners;
+mod steps;
 mod streams;
 pub(super) mod words;
 pub(super) use words::index as word_index;
@@ -76,9 +77,14 @@ struct Lower<'a, 'f, 'p> {
     numeric: BTreeMap<usize, twin::NumericCall>,
     /// There is evidence that this function computes with BigInts.
     limbs: bool,
-    /// Three private words per confined iterator. A range uses all three.
-    /// A list or tuple holds only the next zero-based position here.
+    /// The private words of each confined iterator, [`abi::ITERATOR_WORDS`]. A range uses all three.
+    /// A list or tuple holds only the next zero-based position here. The parts of
+    /// a pair follow where a step in `splits` can leave them.
     ranges: BTreeMap<u32, u32>,
+    /// The steps whose value is only taken apart.
+    splits: BTreeSet<usize>,
+    /// The parts of the pair that an `Unpack` can find instead of its operand.
+    pairs: BTreeMap<usize, u32>,
     /// The captures of the running function, and the words in the cells of those it reads often: zero where
     /// only the service can read them. A closure keeps its captures and a cell its place.
     environment: Option<Value>,
@@ -158,11 +164,23 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
     let p = &build.ir.functions[unit as usize];
     let Plan { flow, typed, iterators, ends, clean, streams, numeric } = plan;
     let distinct: BTreeSet<u32> = iterators.values().copied().collect();
-    let ranges: BTreeMap<u32, u32> = distinct.into_iter().zip((p.regs as u32..).step_by(3)).collect();
+    let mut splits = steps::splits(p, build.ir, &ends, &distinct);
+    let words = |pairs: usize| p.regs + abi::ITERATOR_WORDS as usize * distinct.len() + abi::PAIR_WORDS as usize * pairs;
+    // A function close to the register limit of the image builds its pairs.
+    if words(distinct.len()) > usize::from(u16::MAX) / 2 { splits.clear(); }
+    let paired: BTreeSet<u32> = splits.values().map(|&(it, _)| it).collect();
+    let private = words(paired.len());
+    let mut next = p.regs as u32;
+    let ranges: BTreeMap<u32, u32> = distinct.iter().map(|&it| {
+        let at = next;
+        next += abi::ITERATOR_WORDS + if paired.contains(&it) { abi::PAIR_WORDS } else { 0 };
+        (it, at)
+    }).collect();
+    let pairs = splits.values().map(|&(it, at)| (at, ranges[&it] + abi::ITERATOR_WORDS)).collect();
+    let splits = splits.into_keys().collect();
     // At most one producer/consumer pair can be active. A compiler-private
     // numeric slot carries the result across the ordinary generator creation.
     let pending = streams.values().any(|s| matches!(s.op, twin::Operation::Produce { .. }));
-    let private = p.regs + 3 * ranges.len();
     let words = sites.range((unit, 0)..=(unit, usize::MAX))
         .map(|(_, site)| 2 * site.materialize.len()).max().unwrap_or(0);
     let (registers, record_base) = record_area(private, words, usize::from(pending));
@@ -215,7 +233,7 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
         limbs: p.code.iter().any(|i| matches!(i.op, Op::Const { value: Const::Big { .. }, .. }
             | Op::Binary { rhs: Operand::Const(Const::Big { .. }), .. })),
         uniform_rules, streams, scans, numeric,
-        build, sites, f: p, pc: 0, b, refs: Refs::new(), unit, ctx, base, rules, scratch: registers as u32, record_base, iterators, ranges, loops,
+        build, sites, f: p, pc: 0, b, refs: Refs::new(), unit, ctx, base, rules, scratch: registers as u32, record_base, iterators, ranges, splits, pairs, loops,
         environment: None, cells: BTreeMap::new(),
         typed: typed.iter().flat_map(|t| t.entries()).collect(), returns: vec![], known: BTreeMap::new(), spellings: BTreeMap::new(),
         blocks, pads: BTreeMap::new(), raised: BTreeMap::new(), exits: vec![], ended: None, overlay: None, flow, state: 0, out: 0, resumes: vec![],
@@ -324,7 +342,7 @@ pub(super) fn quick(build: &mut Build<'_>, sites: &Sites, unit: u32) -> Result<O
         initializer: false, owners: owners::Owners::of(build.ir, p, &build.types[unit as usize], &ends, std::iter::empty()), limbs: false,
         uniform_rules: true, streams: BTreeMap::new(), scans: BTreeMap::new(), numeric: BTreeMap::new(),
         build, sites, f: p, pc: first.1, b, refs: Refs::new(), unit, ctx, base, rules, scratch: p.regs as u32, record_base: None,
-        iterators: BTreeMap::new(), ranges: BTreeMap::new(), loops: vec![], environment: None, cells: BTreeMap::new(), typed: BTreeSet::new(), returns: vec![], known: BTreeMap::new(),
+        iterators: BTreeMap::new(), ranges: BTreeMap::new(), splits: BTreeSet::new(), pairs: BTreeMap::new(), loops: vec![], environment: None, cells: BTreeMap::new(), typed: BTreeSet::new(), returns: vec![], known: BTreeMap::new(),
         spellings: BTreeMap::new(), blocks: BTreeMap::new(), pads: BTreeMap::new(), raised: BTreeMap::new(), exits: vec![], ended: None,
         overlay: None, flow, state: first.0, out: first.0, resumes: vec![], ends, returned: None, clean: Default::default(),
         preheaders: BTreeMap::new(), large: false, literals: vec![], frameless: true,
@@ -2301,6 +2319,8 @@ impl Lower<'_, '_, '_> {
                 // raises. An older runtime ignores the request.
                 let marker = l.int(if l.build.packed { abi::FRAME_VIEWS } else { abi::FRAME_ITEMS });
                 l.b.store(MemKind::I32, l.base, marker, (at * abi::WORD_BYTES + abi::AUX_OFFSET) as i32);
+                let entries = l.int(abi::FRAME_ENTRIES);
+                l.b.store(MemKind::I32, l.base, entries, ((at + 1) * abi::WORD_BYTES + abi::AUX_OFFSET) as i32);
                 l.call(service, a, b, at + 1, imm)
             };
             if !values || self.cold() { ask(self)?; }
@@ -2632,7 +2652,8 @@ impl Lower<'_, '_, '_> {
     /// ordinary value cursor. Reload the view, bounds and data each time.
     /// A hole, changed view or exhaustion continues at the same position.
     fn next_of_items(&mut self, dst: u32, it: u32, has: u32, at: u32) -> Result<(), String> {
-        let ask = |l: &mut Self| l.call(Service::Next, dst, it, has, at + 1);
+        let service = if self.splits.contains(&self.pc) { Service::NextPair } else { Service::Next };
+        let ask = |l: &mut Self| l.call(service, dst, it, has, at + 1);
         if self.cold() || dst == has || dst == it || has == it { return ask(self); }
         let slow = self.b.create_block();
         let view = item_view(&mut self.b, self.base, it, slow);
@@ -3292,6 +3313,7 @@ impl Lower<'_, '_, '_> {
             }
             Op::Varargs { results } => { let (at, count) = wanted(results); self.call(Service::Varargs, at, count, 0, 0)?; }
             Op::RestList { dst, tuple } => self.call(Service::RestList, r(dst), 0, 0, u32::from(*tuple))?,
+            Op::RestCount { dst } => self.rest_count(r(dst))?,
             Op::ArgCount { dst } => self.call(Service::ArgCount, r(dst), 0, 0, 0)?,
             Op::NewTarget { dst } => self.call(Service::NewTarget, r(dst), 0, 0, 0)?,
             Op::Running { dst } if self.cold() => self.call(Service::Running, r(dst), 0, 0, 0)?,
@@ -3324,10 +3346,7 @@ impl Lower<'_, '_, '_> {
             }
             Op::Iterate { dst, src, over } => self.access(Service::Iterate, r(dst), r(src), 0, *over as u32)?,
             Op::Next { dst, iterator, has } => self.access(Service::Next, r(dst), r(iterator), r(has), 0)?,
-            Op::Unpack { first, count, src, how } => {
-                let how = match how { Spread::Pad => 0, Spread::Exact => 1, Spread::Rest(n) => 2 + *n as u32 };
-                self.call(Service::Unpack, r(first), r(src), r(count), how)?;
-            }
+            Op::Unpack { first, count, src, how } => self.unpack(r(first), *count, r(src), how)?,
             Op::CloseIterator { iterator, result } => {
                 let (value, called) = result.unwrap_or_default();
                 self.call(Service::CloseIterator, r(iterator), r(&value), r(&called), u32::from(result.is_some()))?;
