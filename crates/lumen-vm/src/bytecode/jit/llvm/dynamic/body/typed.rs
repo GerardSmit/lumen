@@ -782,7 +782,8 @@ mod tests {
             let regs = &t.states[&(flow.start(), 2)];
             assert_eq!(regs.get(&1), Some(&Kind::Num));
             assert_eq!(regs.get(&value), (!truth).then_some(&Kind::Num));
-            assert_eq!(t.falls_back.contains(&(flow.start(), 1)), !truth);
+            // A miss leaves for the general body, also where the element is no number.
+            assert!(t.falls_back.contains(&(flow.start(), 1)));
         }
     }
 

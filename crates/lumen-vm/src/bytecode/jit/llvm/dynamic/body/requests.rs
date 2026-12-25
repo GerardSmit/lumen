@@ -82,7 +82,12 @@ mod tests {
                 b.emit(Op::SetGlobal { name: Const::text(name), src: dst });
             }
             b.ret([0]);
-            let program = Module { functions: vec![b.finish().unwrap()], init: vec![], ..Module::default() };
+            let mut main = Builder::new("main", 0);
+            let read = main.reg();
+            main.emit(Op::Closure { dst: read, function: 1, captures: vec![] });
+            main.emit(Op::SetGlobal { name: Const::text("read"), src: read });
+            main.ret([read]);
+            let program = Module { functions: vec![main.finish().unwrap(), b.finish().unwrap()], init: vec![0], ..Module::default() };
             let mut c = Compiler::for_function(opt, "program", None).unwrap();
             c.add_program(program).unwrap();
             c.finish().unwrap().ir().unwrap()

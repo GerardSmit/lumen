@@ -1100,6 +1100,7 @@ pub(super) mod tests {
         g.constant(one, Const::Num(1.0));
         g.emit(Op::BranchCompare { op: Compare::Lt, lhs: 0, rhs: one, when: true, to: other });
         g.binary(out, Arith::Mul, 0usize, 0usize);
+        g.set_global("log", out);
         g.ret([out]);
         g.bind(other);
         g.ret(Args::none());
@@ -1110,7 +1111,7 @@ pub(super) mod tests {
     fn arguments_that_are_missing_or_left_over_arrive_as_in_a_call() {
         // A constant default, a parameter that is nil, and one that code gives a value.
         let mut g = Builder::new("g", 3);
-        g.function().defaults = vec![None, Some(Const::Num(7.0)), None];
+        g.function().defaults = vec![None, Some(Const::Num(7.0)), None]; g.function().required = 1;
         g.set_global("log", 1);
         g.set_global("log", 2);
         g.ret([0]);
@@ -1315,6 +1316,8 @@ pub(super) mod tests {
         inner.emit(Op::GetCapturedCell { dst: t, index: 0 });
         inner.binary(t, Arith::Add, t, 0usize);
         if writes { inner.emit(Op::SetCapturedCell { index: 0, src: t }); }
+        // What only computes with numbers stays a call.
+        inner.set_global("log", t);
         inner.ret([t]);
         vec![main, make.finish().unwrap(), inner.finish().unwrap()]
     }
@@ -1331,8 +1334,20 @@ pub(super) mod tests {
         let main = &m.functions[0];
         assert!(main.code.iter().any(|i| matches!(i.op, Op::CaptureOf { cell: true, .. })), "{m}");
         assert!(main.code.iter().any(|i| matches!(i.op, Op::IsClosure { .. })), "{m}");
-        // Where they are made in the function itself, neither is needed.
-        let m = inlined(made(false));
+        // Where they are made in the function itself, neither is needed. Code that runs once keeps its calls, so
+        // something else calls it here.
+        let mut start = Builder::new("start", 0);
+        let main = start.reg();
+        start.emit(Op::Closure { dst: main, function: 0, captures: vec![] });
+        start.emit(Op::Call { callee: main, receiver: None, args: Args::none(), results: Results::To { first: main, count: 0 } });
+        start.ret(Args::none());
+        let mut functions = made(false);
+        functions.push(start.finish().unwrap());
+        let mut m = Module { rules: Rules::DOUBLE_NUMBERS, functions, init: vec![3], ..Module::default() };
+        m.check().unwrap();
+        let before = outcome(&m);
+        program(&mut m).unwrap();
+        assert_eq!(outcome(&m), before, "{m}");
         assert!(!m.functions[0].code.iter().any(|i| matches!(i.op, Op::CaptureOf { .. } | Op::IsClosure { .. })), "{m}");
         // Stores in them stay with the function.
         let m = inlined(made(true));

@@ -593,7 +593,7 @@ mod tests {
     fn what_could_tell_the_difference_keeps_its_generator() {
         let kept = |g: Function, uses: fn(&mut Builder, Reg)| assert!(steps(&program(g, uses)) > 0);
         // The generator looks at its call, or closing it runs code.
-        kept(below(|g| { let n = g.reg(); g.emit(Op::ArgCount { dst: n }); }), sum);
+        kept(below(|g| { let n = g.reg(); g.emit(Op::ArgCount { dst: n }); g.set_global("count", n); }), sum);
         kept(below(|g| g.function().traits.primed = true), sum);
         kept(below(|g| g.function().traits.asynchronous = true), sum);
         let mut guarded = Builder::new("guarded", 1);
