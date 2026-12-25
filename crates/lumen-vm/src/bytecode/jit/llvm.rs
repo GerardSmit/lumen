@@ -4,6 +4,8 @@ use lumen_llvm::{Module, Optimization, TargetSpec};
 
 #[cfg(feature = "aot-dynamic-lowering")]
 mod dynamic;
+#[cfg(all(test, feature = "aot-dynamic-lowering"))]
+pub(crate) use dynamic::is_twin;
 
 /// Compiles one Lumen IR program into a native module.
 pub struct Compiler {

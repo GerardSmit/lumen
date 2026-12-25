@@ -26,6 +26,9 @@ use lumen_codegen::{
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 const TWIN: u32 = (1 << 27) + 0x40_0000;
+/// Whether the local function `id` is a twin.
+#[cfg(test)]
+pub(crate) fn is_twin(id: u32) -> bool { (TWIN..TWIN + 0x10_0000).contains(&id) }
 const FAILURES: u32 = (1 << 26) + 0x20_0000;
 /// The state module of the failure counters.
 const COUNTERS: u32 = 0xd1;

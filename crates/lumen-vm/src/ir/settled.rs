@@ -190,3 +190,89 @@ pub fn module(m: &Module) -> Settled {
     }
     out
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::Builder;
+
+    /// `main` makes the cell 1, stores a closure of `helper` in it and one of `user` that captures it; `more`
+    /// adds to `main`, and `user` has the code `code`.
+    fn program(more: impl FnOnce(&mut Builder), code: impl FnOnce(&mut Builder)) -> Module {
+        let mut main = Builder::new("main", 0);
+        let (nil, cell, helper, user) = (main.reg(), main.reg(), main.reg(), main.reg());
+        main.constant(nil, Const::Nil);
+        main.emit(Op::NewCell { dst: cell, src: nil });
+        main.emit(Op::Closure { dst: helper, function: 1, captures: vec![] });
+        main.emit(Op::SetCell { cell, src: helper });
+        main.emit(Op::Closure { dst: user, function: 2, captures: vec![Capture::Reg(cell)] });
+        more(&mut main);
+        main.ret([user]);
+        let mut helper = Builder::new("helper", 1);
+        helper.ret([0]);
+        let mut user = Builder::new("user", 1);
+        user.function().captures = 1;
+        code(&mut user);
+        user.ret([0]);
+        Module { init: vec![0], functions: [main, helper, user].into_iter().map(|b| b.finish().unwrap()).collect(), ..Module::default() }
+    }
+
+    fn held(m: &Module) -> Option<FuncId> { module(m).capture(2, 0) }
+
+    #[test]
+    fn a_cell_that_gets_one_function_is_settled_for_whoever_captures_it() {
+        let m = program(|_| {}, |b| { let f = b.reg(); b.emit(Op::GetCapturedCell { dst: f, index: 0 }); });
+        assert_eq!(held(&m), Some(1));
+        assert_eq!(module(&m).register(0, 1), Some(1));
+    }
+
+    #[test]
+    fn another_function_or_value_in_it_unsettles_a_variable() {
+        // In the function that made it.
+        assert_eq!(held(&program(|b| b.emit(Op::SetCell { cell: 1, src: 3 }), |_| {})), None);
+        assert_eq!(held(&program(|b| { let x = b.reg(); b.constant(x, Const::Num(1.0)); b.emit(Op::SetCell { cell: 1, src: x }); }, |_| {})), None);
+        // In one that captured it.
+        assert_eq!(held(&program(|_| {}, |b| b.emit(Op::SetCapturedCell { index: 0, src: 0 }))), None);
+        // Where the cell itself goes elsewhere.
+        assert_eq!(held(&program(|b| { let x = b.reg(); b.copy(x, 1); }, |_| {})), None);
+        // Another closure of the same function is no other function, nor is taking it away.
+        let again = |b: &mut Builder| { let f = b.reg(); b.emit(Op::Closure { dst: f, function: 1, captures: vec![] }); b.emit(Op::SetCell { cell: 1, src: f }); };
+        assert_eq!(held(&program(again, |_| {})), Some(1));
+        let unset = |b: &mut Builder| { let x = b.reg(); b.constant(x, Const::Nil); b.emit(Op::SetCell { cell: 1, src: x }); };
+        assert_eq!(held(&program(unset, |_| {})), Some(1));
+    }
+
+    #[test]
+    fn what_a_jump_can_go_around_is_not_known() {
+        let m = program(|b| {
+            let (f, done) = (b.reg(), b.label());
+            b.constant(f, Const::Num(1.0));
+            b.branch(0, true, done);
+            b.emit(Op::Closure { dst: f, function: 1, captures: vec![] });
+            b.bind(done);
+            b.emit(Op::SetCell { cell: 1, src: f });
+        }, |_| {});
+        assert_eq!(held(&m), None);
+    }
+
+    #[test]
+    fn a_function_others_make_closures_of_has_no_settled_captures() {
+        let mut m = program(|_| {}, |_| {});
+        m.exports.push(("user".into(), 2));
+        assert_eq!(held(&m), None);
+    }
+
+    #[test]
+    fn a_call_through_a_settled_variable_has_a_known_callee_and_result() {
+        let m = program(|_| {}, |b| {
+            let (f, x) = (b.reg(), b.reg());
+            b.constant(x, Const::Num(1.0));
+            b.emit(Op::GetCapturedCell { dst: f, index: 0 });
+            b.call(f, f, [x]);
+        });
+        let types = crate::ir::infer::module(&m);
+        let at = m.functions[2].code.iter().position(|i| matches!(i.op, Op::Call { .. })).unwrap();
+        assert_eq!(types[2].callee(at), Some(1));
+        assert_eq!(types[1].result, crate::ir::Type::Num);
+    }
+}

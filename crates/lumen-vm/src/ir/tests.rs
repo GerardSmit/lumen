@@ -1469,12 +1469,13 @@ fn self_calling_fib() -> Function {
     f
 }
 
-/// The functions the native module of a program defines: one per function, and one more for each
-/// numeric twin.
-fn native_functions(functions: Vec<Function>) -> usize {
+/// The numeric twins the native module of a program defines.
+fn numeric_twins(functions: Vec<Function>) -> usize {
     let mut c = Compiler::for_function(Optimization::None, "program", None).unwrap();
     c.add_program(module(functions)).unwrap();
-    c.finish().unwrap().ir().unwrap().matches("\ndefine ").count()
+    let ir = c.finish().unwrap().ir().unwrap();
+    ir.lines().filter(|l| l.starts_with("define ")).filter_map(|l| l.split("@lumen_local_").nth(1)?.split('(').next()?.parse::<u32>().ok())
+        .filter(|id| crate::bytecode::jit::llvm::is_twin(*id)).count()
 }
 
 #[test]
@@ -1498,10 +1499,10 @@ fn a_closure_holding_a_value_leaves_the_numeric_twin_of_its_neighbour() {
         let mut holder = holder.finish().unwrap();
         holder.captures = 1;
         holder.captured = vec![Captured { name: "table".into(), cell: false }];
-        native_functions(vec![b.finish().unwrap(), self_calling_fib(), holder])
+        numeric_twins(vec![b.finish().unwrap(), self_calling_fib(), holder])
     };
-    assert_eq!(program(true, false), program(false, false) + 1);
-    assert_eq!(program(true, true), program(false, true) + 1);
+    assert_eq!((program(true, false), program(false, false)), (1, 0));
+    assert_eq!((program(true, true), program(false, true)), (1, 0));
 }
 
 #[test]
