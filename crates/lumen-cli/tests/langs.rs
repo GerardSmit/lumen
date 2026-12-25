@@ -564,6 +564,7 @@ mod permission {
     }
 
     /// Node hands a refusal to the callback at once, except where it throws.
+    #[cfg(feature = "node")]
     #[test]
     fn javascript_callbacks() {
         let f = script(
