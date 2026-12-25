@@ -1933,6 +1933,11 @@ impl<'a> Analysis<'a> {
     }
 }
 
+/// The register an element read writes.
+fn result(op: &Op) -> Option<usize> {
+    match op { Op::GetIndex { dst, .. } => Some(*dst), _ => None }
+}
+
 #[cfg(test)]
 pub(super) fn acts_of(m: &ir::Module, unit: usize) -> Acts {
     let flows: Vec<Flow> = m.functions.iter().map(|f| Flow::of(f).unwrap()).collect();
@@ -2030,7 +2035,10 @@ pub(super) fn define(build: &mut Build<'_>) -> Result<(Sites, Vec<Plan>), String
         let usual = a.facts[u].0 & (abi::GENERATOR_BODY | abi::ASYNC_BODY) == 0 && (!m.init.contains(&u) || repeats());
         let policy = Policy { rules: m.function_rules(&m.functions[u]), guess: guess?, suspends: m.suspends, packed, expects: false };
         usual.then(|| Typed::of(&m.functions[u], &flows[u], &a.acts[u], policy, &cleans[u], &|name| matches!(name, Const::Text(key) if m.library.properties.iter()
-            .any(|(_, spelling, id)| *id == Intrinsic::Length && spelling.as_bytes() == key.as_slice()))))?
+            .any(|(_, spelling, id)| *id == Intrinsic::Length && spelling.as_bytes() == key.as_slice())), &|pc, r| match r {
+                Some(r) => build.types[u].expected(pc, r as usize),
+                None => result(&m.functions[u].code[pc].op).map_or(ir::Type::Any, |r| build.types[u].expected_after(pc, r)),
+            }))?
     }).collect();
     let iterators: Vec<_> = (0..units as u32).map(|u| a.iterators(u)).collect();
     let mut bodies = Vec::new();

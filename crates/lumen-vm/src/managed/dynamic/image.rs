@@ -624,11 +624,14 @@ pub unsafe extern "C" fn lumen_v1_entry_method(raw: *mut Context, callee: *mut W
 pub unsafe extern "C" fn lumen_v1_entry_get(raw: *const Context, on: *const Word, key: *const Word) -> *const Word {
     static ABSENT: Word = Word::NIL;
     probe_words(raw, on, key, |ctx, on, key| {
-        if !ctx.t_finds_library(on, crate::kind::Kinds::of(&[abi::ON_MAP])) { return None; }
-        ctx.t_quick_entry(on, key, |v| {
+        let give = |v: Option<&Value>| {
             let word = v.map_or(&ABSENT, |v| &v.0);
             (word.tag != abi::HOLE).then(|| core::ptr::from_ref(word))
-        })?
+        };
+        #[cfg(target_pointer_width = "64")]
+        if let Some(found) = ctx.t_library_entry(on, key, give) { return found; }
+        if !ctx.t_finds_library(on, crate::kind::Kinds::of(&[abi::ON_MAP])) { return None; }
+        ctx.t_quick_entry(on, key, give)?
     })
 }
 
@@ -645,6 +648,25 @@ pub unsafe extern "C" fn lumen_v1_entry_edit(
         (raw.as_ref(), on.cast::<Value>().as_ref(), key.cast::<Value>().as_ref(), value.cast::<Value>().as_ref()) else { return 0 };
     if ctx.dynamic.get().is_none() { return 0; }
     ctx.entry_edit(id, crate::kind::Kinds(kinds), on, key, value)
+}
+
+/// What the object at `object` gives for `index` where it has no element, see [`Context::t_item_absent`] and
+/// [`Context::t_read_index`]. Null when the general read has to tell.
+///
+/// # Safety
+/// The live input and result lifetime rules of lumen_v1_lookup_identity apply. `object` is what a REF that a live
+/// value owns refers to.
+#[no_mangle]
+pub unsafe extern "C" fn lumen_v1_item_get(raw: *const Context, object: *const u8, index: i64) -> *const Word {
+    static ABSENT: Word = Word::NIL;
+    let Some(ctx) = raw.as_ref() else { return core::ptr::null() };
+    if ctx.dynamic.get().is_none() { return core::ptr::null(); }
+    // Only a look: somebody else owns it.
+    let word = core::mem::ManuallyDrop::new(Word { tag: abi::REF, aux: 0, bits: object as usize as u64 });
+    // Value is transparent over Word.
+    let on = &*core::ptr::from_ref(&*word).cast::<Value>();
+    if ctx.t_item_absent(on, index) { return &ABSENT; }
+    ctx.t_read_index(on, index, |v| core::ptr::from_ref(v.map_or(&ABSENT, |v| &v.0))).unwrap_or(core::ptr::null())
 }
 
 /// A step of the cursor over a map or set that compiled code keeps in the register `it` and the scratch words at

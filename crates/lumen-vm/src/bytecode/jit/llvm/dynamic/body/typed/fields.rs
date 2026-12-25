@@ -177,7 +177,7 @@ mod tests {
         let flow = Flow::of(f).unwrap();
         let acts = super::super::super::super::twin::acts_of(&m, 0);
         let policy = Policy { rules: RULES, guess: Kind::Num, suspends: false, packed: false, expects: false };
-        let mut t = Typed::of(f, &flow, &acts, policy, &Default::default(), &|_| false).unwrap();
+        let mut t = Typed::of(f, &flow, &acts, policy, &Default::default(), &|_| false, &|_, _| ir::Type::Num).unwrap();
         t.find_loans(f, &Around { windows: &|_| vec![], fields: &|_| true, warm: &|_| true });
         (t, flow.start())
     }

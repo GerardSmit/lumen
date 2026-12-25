@@ -2,7 +2,7 @@
 //! activation at the current instruction, before any memory has changed.
 use super::{abi, widen_number, Kind, Lower, Policy};
 use crate::bytecode::jit::emit;
-use lumen_codegen::{BinaryOp, Block, ConvOp, Function, FunctionBuilder, IntCC, MemKind, Signature, Type, Value};
+use lumen_codegen::{BinaryOp, Block, ConvOp, Function, FunctionBuilder, IntCC, MemKind, Signature, Type, UnaryOp, Value};
 use std::mem::offset_of;
 
 mod contiguous;
@@ -10,13 +10,18 @@ mod undo;
 pub(in super::super::super) use undo::Undo;
 
 // A single description of the in-memory scalar encodings supported by
-// indexed loads, stores and scans. Clamped and wide stores need the VM.
+// indexed loads, stores and scans. Wide elements need the VM.
 const ELEMENTS: [(u32, MemKind); 8] = [
     (abi::ELEM_F64, MemKind::F64), (abi::ELEM_F32, MemKind::F32),
     (abi::ELEM_I32, MemKind::I32), (abi::ELEM_U32, MemKind::I32),
     (abi::ELEM_U8, MemKind::I32U8), (abi::ELEM_I8, MemKind::I32S8),
     (abi::ELEM_U16, MemKind::I32U16), (abi::ELEM_I16, MemKind::I32S16),
 ];
+
+/// A byte that takes the nearest value it can hold. Only its stores differ from those of an ordinary one.
+const CLAMPED: (u32, MemKind) = (abi::ELEM_U8_CLAMPED, MemKind::I32U8);
+
+fn encodings() -> impl Iterator<Item = (u32, MemKind)> { ELEMENTS.into_iter().chain([CLAMPED]) }
 
 fn as_double(b: &mut FunctionBuilder<'_>, code: u32, mem: MemKind, bits: Value) -> Value {
     match mem {
@@ -35,14 +40,14 @@ pub(in super::super::super) fn index_word(b: &mut FunctionBuilder<'_>, (v, k): (
     }
 }
 
-/// The caller proved index < count and the kind belongs to ELEMENTS.
+/// The caller proved index < count and the kind belongs to [`encodings`].
 /// Shared by the register body and the independent numeric scan loops.
 pub(in super::super) fn read_element(
     b: &mut FunctionBuilder<'_>, start: Value, kind: Value, index: Value, miss: Block,
 ) -> Value {
     let done = b.create_block();
     b.append_block_param(done, Type::F64);
-    for (code, mem) in ELEMENTS {
+    for (code, mem) in encodings() {
         let next = b.create_block();
         let want = b.iconst(Type::I32, i64::from(code));
         let fits = b.icmp(IntCC::Eq, kind, want);
@@ -64,7 +69,7 @@ pub(in super::super) fn read_element(
 /// takes any number.
 pub(super) fn write_element(b: &mut FunctionBuilder<'_>, start: Value, kind: Value, index: Value, value: Value, miss: Block) {
     let done = b.create_block();
-    for (code, mem) in ELEMENTS {
+    for (code, mem) in encodings() {
         let next = b.create_block();
         let want = b.iconst(Type::I32, i64::from(code));
         let fits = b.icmp(IntCC::Eq, kind, want);
@@ -72,7 +77,7 @@ pub(super) fn write_element(b: &mut FunctionBuilder<'_>, start: Value, kind: Val
         let shift = b.iconst(Type::I64, i64::from(mem.bytes().trailing_zeros()));
         let offset = b.binary(BinaryOp::Ishl, index, shift);
         let at = b.binary(BinaryOp::Iadd, start, offset);
-        let bits = store_bits(b, mem, value);
+        let bits = element_bits(b, code, mem, value);
         b.store(mem, at, bits, 0);
         b.jump(done, &[]);
         b.switch_to_block(next);
@@ -136,7 +141,7 @@ impl Span {
         let (start, room, kind) = packed_span(b, view, zero, miss);
         let ready = b.create_block();
         b.append_block_param(ready, Type::I64);
-        for (code, mem) in ELEMENTS {
+        for (code, mem) in encodings() {
             let next = b.create_block();
             let want = b.iconst(Type::I32, i64::from(code));
             let fits = b.icmp(IntCC::Eq, kind, want);
@@ -399,7 +404,15 @@ fn checked_count(b: &mut FunctionBuilder<'_>, view: Value, available: Value, mis
     count
 }
 
+/// The view takes any number, in an encoding of [`ELEMENTS`]: what copies bits in a loop cannot clamp them.
 fn check_store(b: &mut FunctionBuilder<'_>, view: Value, kind: Value, bail: Block) {
+    let clamped = b.iconst(Type::I32, i64::from(abi::ELEM_U8_CLAMPED));
+    let plain = b.icmp(IntCC::Ne, kind, clamped);
+    b.guard(plain, bail);
+    check_lenient(b, view, kind, bail);
+}
+
+fn check_lenient(b: &mut FunctionBuilder<'_>, view: Value, kind: Value, bail: Block) {
     // Narrow stores that can raise on overflow need the runtime.
     let flags = b.load(MemKind::I32, view, offset_of!(abi::PackedView, flags) as i32);
     let mask = b.iconst(Type::I32, i64::from(abi::TYPED_LENIENT));
@@ -408,6 +421,19 @@ fn check_store(b: &mut FunctionBuilder<'_>, view: Value, kind: Value, bail: Bloc
     let double = b.icmp(IntCC::Eq, kind, code);
     let valid = b.binary(BinaryOp::Bor, double, lenient);
     b.guard(valid, bail);
+}
+
+/// [`store_bits`] for an element of the kind `code`.
+fn element_bits(b: &mut FunctionBuilder<'_>, code: u32, mem: MemKind, value: Value) -> Value {
+    if code != abi::ELEM_U8_CLAMPED { return store_bits(b, mem, value); }
+    // The nearest integer, the even one of two, and zero for NaN.
+    let near = b.unary(UnaryOp::Nearest, value);
+    let n = b.convert(ConvOp::ToSintSat, Type::I32, near);
+    let (least, most) = (b.iconst(Type::I32, 0), b.iconst(Type::I32, 255));
+    let below = b.icmp(IntCC::Slt, n, least);
+    let n = b.select(below, least, n);
+    let above = b.icmp(IntCC::Sgt, n, most);
+    b.select(above, most, n)
 }
 
 fn store_bits(b: &mut FunctionBuilder<'_>, mem: MemKind, value: Value) -> Value {
@@ -424,15 +450,15 @@ fn packed_access(
     b: &mut FunctionBuilder<'_>, view: Value, index: Value, src: Option<Value>, tagged: bool, undo: Option<Undo>, bail: Block,
 ) -> Block {
     let (start, room, kind) = packed_span(b, view, index, bail);
-    if src.is_some() { check_store(b, view, kind, bail); }
+    if src.is_some() { check_lenient(b, view, kind, bail); }
     let done = b.create_block();
     if src.is_none() {
         b.append_block_param(done, if tagged { Type::I64 } else { Type::F64 });
         if tagged { b.append_block_param(done, Type::I32); }
     }
-    // Clamped bytes, half floats and 64-bit integers have distinct
-    // conversion rules. Leave those to the existing runtime.
-    for (code, mem) in ELEMENTS {
+    // Half floats and 64-bit integers have distinct conversion rules.
+    // Leave those to the existing runtime.
+    for (code, mem) in encodings() {
         let next = b.create_block();
         let id = b.iconst(Type::I32, i64::from(code));
         let matches = b.icmp(IntCC::Eq, kind, id);
@@ -442,7 +468,7 @@ fn packed_access(
         let count = checked_count(b, view, available, bail);
         let at = emit::element_address(b, index, count, i64::from(mem.bytes()), bail, |_| start);
         if let Some(value) = src {
-            let bits = store_bits(b, mem, value);
+            let bits = element_bits(b, code, mem, value);
             if let Some(log) = undo { log.record(b, at, mem, bail); }
             b.store(mem, at, bits, 0);
             b.jump(done, &[]);
@@ -505,6 +531,33 @@ mod tests {
         let status = run(f, env, &[0, i, SLOT]).unwrap()[0];
         if status == 0 { assert_eq!(before, env.mem, "a miss changed a word"); }
         status == 1
+    }
+
+    #[test]
+    fn a_clamped_byte_takes_the_nearest_value() {
+        let mut f = Function::new("clamped", Signature::new(vec![Type::I64, Type::F64], vec![Type::I32, Type::F64]));
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let p = b.block_params(entry).to_vec();
+        let bail = b.create_block();
+        let zero = b.iconst(Type::I64, 0);
+        let kind = b.iconst(Type::I32, i64::from(abi::ELEM_U8_CLAMPED));
+        write_element(&mut b, p[0], kind, zero, p[1], bail);
+        let v = read_element(&mut b, p[0], kind, zero, bail);
+        let ok = b.iconst(Type::I32, 1);
+        b.ret(&[ok, v]);
+        b.switch_to_block(bail);
+        let (no, none) = (b.iconst(Type::I32, 0), b.f64const(0.0));
+        b.ret(&[no, none]);
+        b.finish();
+        lumen_codegen::verify::verify(&f).unwrap();
+        for (given, held) in [(0.0, 0.0), (-3.0, 0.0), (-0.5, 0.0), (0.5, 0.0), (1.5, 2.0), (2.5, 2.0), (254.5, 254.0), (255.5, 255.0), (300.0, 255.0),
+            (f64::NAN, 0.0), (f64::INFINITY, 255.0), (f64::NEG_INFINITY, 0.0), (1e300, 255.0)] {
+            let mut env = BufferEnv { mem: vec![0xa5; 8] };
+            let out = run(&f, &mut env, &[0, f64::to_bits(given)]).unwrap();
+            assert_eq!((out[0], f64::from_bits(out[1])), (1, held), "{given}");
+            assert_eq!(env.mem[1..], [0xa5; 7]);
+        }
     }
 
     #[test]

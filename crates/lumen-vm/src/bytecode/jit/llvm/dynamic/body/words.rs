@@ -374,6 +374,49 @@ impl Lower<'_, '_, '_> {
         })
     }
 
+    /// The length of the text in `on` into `dst`, where each of its bytes is a unit. `ask` does the rest.
+    pub(super) fn text_length(&mut self, dst: u32, on: u32, ask: impl FnOnce(&mut Self) -> Result<(), String>) -> Result<(), String> {
+        use crate::string::{ASCII_HINT, CAP_OFFSET, CONS, LEN_OFFSET};
+        let units = self.rules.units();
+        let bytes = units == aot_abi::BYTES;
+        let [no, short, other, long, done] = std::array::from_fn(|_| self.b.create_block());
+        let count = self.b.append_block_param(done, Type::I64);
+        let (inline, bits) = (self.has_tag(on, abi::SHORT), self.bits(MemKind::I64, on));
+        self.b.brif(inline, short, &[], other, &[]);
+        self.b.switch_to_block(short);
+        let empty = self.b.iconst(Type::I64, (u64::from(units) << 60) as i64);
+        let (_, fits) = join_words(&mut self.b, bits, empty, units);
+        self.check(fits, no);
+        let (top, length) = (self.b.iconst(Type::I64, 56), self.b.iconst(Type::I64, 15));
+        let header = self.b.binary(Bin::Ushr, bits, top);
+        let n = self.b.binary(Bin::Band, header, length);
+        self.b.jump(done, &[n]);
+        self.b.switch_to_block(other);
+        let text = self.has_tag(on, abi::TEXT);
+        self.b.brif(text, long, &[], no, &[]);
+        self.b.switch_to_block(long);
+        let head = match self.loan(on) { Some((head, _)) => head, None => self.head(on) };
+        let half = self.b.iconst(Type::I64, 32);
+        let aux = self.b.binary(Bin::Ushr, head, half);
+        let aux = self.b.convert(ConvOp::Wrap, Type::I32, aux);
+        let (mask, expected) = (self.int(abi::TEXT_MODE | abi::TEXT_SYMBOL), self.int(units));
+        let mode = self.b.binary(Bin::Band, aux, mask);
+        let plain = self.b.icmp(IntCC::Eq, mode, expected);
+        self.check(plain, no);
+        if !bytes {
+            let cap = self.b.load(MemKind::I32, bits, CAP_OFFSET as i32);
+            let (flags, hint) = (self.int(CONS | ASCII_HINT), self.int(ASCII_HINT));
+            let form = self.b.binary(Bin::Band, cap, flags);
+            let ascii = self.b.icmp(IntCC::Eq, form, hint);
+            self.check(ascii, no);
+        }
+        let n = self.b.load(MemKind::I64U32, bits, LEN_OFFSET as i32);
+        self.b.jump(done, &[n]);
+        self.b.switch_to_block(done);
+        self.count_result(dst, count)?;
+        self.or(no, ask)
+    }
+
     fn put_word_header(&mut self, r: u32, tag: Value, aux: Value, bits: Value) {
         let at = r * abi::WORD_BYTES;
         self.put_header(self.base, at as i32, tag, aux);

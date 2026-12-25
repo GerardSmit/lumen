@@ -2140,7 +2140,12 @@ impl Lower<'_, '_, '_> {
             let hit = self.b.icmp(IntCC::Eq, shape, list);
             self.check(hit, other);
             self.count_into(dst, view, None, other)?;
-            return self.or(other, |l| l.cached_length(dst, on, site, slotted));
+            let texts = self.build.ir.library.properties.iter().any(|(kind, name, id)| *kind == abi::ON_TEXT && *id == Intrinsic::Length
+                && matches!(field, Const::Text(key) if name.as_bytes() == key.as_slice()));
+            return self.or(other, |l| {
+                let cached = |l: &mut Self| l.cached_length(dst, on, site, slotted);
+                if texts { l.text_length(dst, on, cached) } else { cached(l) }
+            });
         }
         self.cached_length(dst, on, site, slotted)
     }
