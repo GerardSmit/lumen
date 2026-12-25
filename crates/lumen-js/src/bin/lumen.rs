@@ -123,6 +123,7 @@ fn main() {
     }
     engine.write_cpu_profile();
     // The system takes the memory back faster than the heap can be taken apart.
+    #[cfg(not(target_arch = "wasm32"))]
     lumen_common::fastalloc::abandon();
     std::process::exit(0);
 }

@@ -11450,6 +11450,23 @@ fn inline_argc_adjustment_and_returns() {
 }
 
 #[test]
+fn a_field_that_was_just_written_is_read_as_written() {
+    assert_eq!(
+        run_bytecode(
+            "class P { constructor() { this.at = 0; this.sum = 0; }
+               go(n) { let at = this.at; this.sum += at; this.at = at + n; }
+               on(n) { this.go(n); } }
+             var g = new P(), seen = 0;
+             for (var i = 0; i < 3000; i++) { g.at = 2; g.on(8); seen += g.at; }
+             for (var i = 0; i < 3000; i++) { g.at = i; g.on(1); seen += g.at; }
+             g.at = 2.5; g.on(1);
+             [seen, g.sum, g.at].join(':')"
+        ),
+        "4531500:4504502.5:3.5"
+    );
+}
+
+#[test]
 fn inline_sloppy_this_primitive_receiver_deopts() {
     assert_eq!(
         run_bytecode(

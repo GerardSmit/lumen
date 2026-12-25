@@ -930,6 +930,8 @@ pub struct State {
     pub epoch: Cell<u32>,
     /// The empty shapes that maps and objects grow their fields from.
     pub(in crate::managed::dynamic) roots: [alloc::rc::Rc<table::Shape>; 2],
+    /// The names of the program by hash, once a text that is none of them was to become a field.
+    names: core::cell::OnceCell<Vec<(u64, u32)>>,
     /// The shape of each layout constant, by its index, which the program keeps until it ends.
     pub(in crate::managed::dynamic) layouts: RefCell<Vec<Option<alloc::rc::Rc<table::Shape>>>>,
     /// Last token issued for a receiver's own native fields. Never wraps.
@@ -1066,6 +1068,18 @@ impl Context {
         let (index, module) = (n - 1, &self.state().module);
         let same = module.constants.get(index as usize).is_some_and(|c| c.same(name));
         Some((index, module.hints.get(index as usize).filter(|_| same)?))
+    }
+    /// The constant of the program that spells `key`, of hash `hash`, for a text that was made as it ran.
+    pub(super) fn program_name(&self, key: &Value, hash: u64) -> Option<Value> {
+        let state = self.state();
+        let names = state.names.get_or_init(|| {
+            let mut all: Vec<_> = state.module.constants.iter().enumerate()
+                .filter_map(|(i, c)| Some((self.name_hint(c)?.1.hash, i as u32))).collect();
+            all.sort_unstable();
+            all
+        });
+        names[names.partition_point(|n| n.0 < hash)..].iter().take_while(|n| n.0 == hash)
+            .map(|n| &state.module.constants[n.1 as usize]).find(|name| self.identical(name, key)).cloned()
     }
     pub(super) fn object(&self, object: Object) -> Res<Value> {
         #[cfg(feature = "aot-buffer")]

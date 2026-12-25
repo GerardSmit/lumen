@@ -2358,13 +2358,13 @@ pub struct Tail {
     pub base: usize,
     /// The first of the words the running function is bound to ([`Lang::jit_bind`]).
     pub scope: u64,
-    /// The running closure.
-    pub closure: *const u8,
     /// Where the caller goes on, for a frame that is `late`.
     pub at: u32,
     /// Neither the thread nor the language know of this call yet ([`Lang::JIT_LATE`]): one more than
     /// the results its caller wants. 0: they do.
     pub late: u32,
+    /// The running closure.
+    pub closure: *const u8,
     /// How many handlers the thread had when the running function was entered, if that has some of
     /// its own ([`ProtoJit::catches`]).
     pub hands: usize,

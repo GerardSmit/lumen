@@ -920,6 +920,10 @@ impl Specimen {
     /// The objects of `make`, whose values start `head` bytes into their boxes; `None` when two of them
     /// differ in anything else.
     fn of(make: impl Fn() -> Gc, head: usize) -> Option<Specimen> {
+        // Every address is a word of its own.
+        if size_of::<usize>() != 8 {
+            return None;
+        }
         let (a, b) = (make(), make());
         const _: () = assert!(Specimen::CALL % 8 == 0 && std::mem::size_of::<Callable>() == 16);
         let words = |o: &Gc| {
@@ -975,8 +979,9 @@ impl Specimen {
         const BODY: usize = heap::FUNCTION_OFF + offset_of!(UserCallable, body);
         const CAPTURED: usize = BODY + offset_of!(Body, upvals);
         const _: () = assert!(size_of::<Option<Body>>() == size_of::<Body>() && size_of::<Value>() == 16);
-        const _: () = assert!(CAPTURED % 8 == 0 && Captured::AT % 8 == 0 && Captured::LEN % 8 == 0);
-        if n > heap::CAPTURED_MAX {
+        const WORDS: bool = size_of::<usize>() == 8;
+        const _: () = assert!(!WORDS || CAPTURED % 8 == 0 && Captured::AT % 8 == 0 && Captured::LEN % 8 == 0);
+        if !WORDS || n > heap::CAPTURED_MAX {
             return None;
         }
         let class = heap::SlotClass::function_for(n);

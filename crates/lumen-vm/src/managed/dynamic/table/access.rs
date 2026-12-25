@@ -1084,8 +1084,13 @@ impl Context {
         }
         let (hash, stored) = self.t_hashing(on, key)?;
         let absent = || on.read_table(|t| t.find(hash, |k| self.t_same(me, k, key)).is_none()) == Some(true);
-        if !removes && stored.is_none() && self.name_hint(key).is_some() && absent() {
-            value = match self.t_grow(on, key, hash, value)? {
+        let named = self.name_hint(key).is_some();
+        // A text made at run time names the same field as the constant that spells it.
+        let spelled = || on.read_table(|t| t.kind == abi::OBJECT && t.map.is_empty()) == Some(true) && key.is_text() && !super::super::text::is_symbol(key);
+        let name = if removes || stored.is_some() || !(named || spelled()) || !absent() { None }
+            else if named { Some(key.clone()) } else { self.program_name(key, hash) };
+        if let Some(name) = name {
+            value = match self.t_grow(on, &name, hash, value)? {
                 Ok(()) => return Ok(()),
                 Err(v) => v,
             };

@@ -2815,6 +2815,12 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     fn steady_field(&mut self, s: &State, q: &Frozen<L>, k: usize, obj: Iv, bail: Block) -> Option<Iv> {
         let Iv::Word(w, _) = obj else { return None };
         let steady = L::JIT_STEADY_FIELD?(self.host?, self.fb.func.const_bits(w)?, q.whole(), k)?;
+        // What this code writes does not stay, whatever it was when it was looked at.
+        let key = self.key_of(q, k);
+        let waits = s.writes.iter().any(|w| matches!(w, Write::Field { key: at, .. } if at.may_alias(key)));
+        if waits || q.insns().any(|(_, i)| i.op() == Some(Op::SetField) && i.k() == k) {
+            return None;
+        }
         self.steady_value(s, steady, bail)
     }
 

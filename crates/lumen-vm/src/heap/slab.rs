@@ -1600,6 +1600,7 @@ impl<T> Drop for ObjHeap<T> {
 #[cfg(feature = "hosted")]
 impl<T> Drop for ObjHeap<T> {
     fn drop(&mut self) {
+        #[cfg(not(target_arch = "wasm32"))]
         if lumen_common::fastalloc::is_ending() {
             return;
         }

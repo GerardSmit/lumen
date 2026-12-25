@@ -409,6 +409,28 @@ impl Context {
     /// Equality with the language's rules, running hooks.
     pub(super) fn equal(&self, a: &Value, b: &Value) -> Res<bool> { self.equality(a, b, false, 0) }
 
+    /// Whether two values are equal, when their kinds alone tell how to answer that: no hook, conversion or
+    /// other representation of either has a say.
+    fn plainly_equal(&self, a: &Value, b: &Value, strict: bool) -> Option<bool> {
+        let (ta, tb) = (a.tag(), b.tag());
+        if ta == tb {
+            match ta {
+                abi::NUM => return Some(f64::from_bits(a.word().bits) == f64::from_bits(b.word().bits)),
+                abi::BOOL | abi::SHORT => return Some(a.word().bits == b.word().bits),
+                abi::TEXT if (a.word().aux | b.word().aux) & abi::TEXT_SYMBOL == 0 => return Some(a.same(b) || self.text_bytes_equal(a, b)),
+                abi::REF if strict => {
+                    if a.same(b) { return Some(true); }
+                    let (ka, kb) = (a.table_kind()?, b.table_kind()?);
+                    let whole = !self.rules().has(Rules::STRUCTURAL_EQUALITY) && ka != abi::VALUE && kb != abi::VALUE;
+                    return whole.then_some(false);
+                }
+                _ => return None,
+            }
+        }
+        let simple = |t| matches!(t, abi::NIL | abi::HOLE | abi::BOOL | abi::NUM | abi::SHORT | abi::TEXT);
+        (strict && simple(ta) && simple(tb)).then_some(false)
+    }
+
     fn equality(&self, a: &Value, b: &Value, strict: bool, depth: u32) -> Res<bool> {
         if depth > MAX_NESTING { return Err(self.fail(RESOURCE, CALL_DEPTH)); }
         let rules = self.rules();
@@ -1242,7 +1264,11 @@ service! {
         Ok(())
     }
     fn lumen_d1_compare(ctx, r, a, b, c, imm) {
-        let t = ctx.compare(imm, &r.get(b), &r.get(c))?;
+        let plain = match imm {
+            0 | 1 | abi::CMP_STRICT => r.peek(b, |x| r.peek(c, |y| ctx.plainly_equal(x, y, imm == abi::CMP_STRICT))).map(|same| same != (imm == 1)),
+            _ => None,
+        };
+        let t = match plain { Some(t) => t, None => ctx.compare(imm, &r.get(b), &r.get(c))? };
         r.set(a, Value::bool(t));
         Ok(())
     }
