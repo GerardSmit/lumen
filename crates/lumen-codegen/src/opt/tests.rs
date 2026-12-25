@@ -835,6 +835,38 @@ fn memory_kept_over_a_loop_is_not_accessed_at_a_word() {
     }
 }
 
+/// Nor is what a rare way reads itself because the usual one to the same place has it already.
+#[test]
+fn memory_read_on_a_rare_way_is_not_accessed_at_a_word() {
+    let top = 0xfffcu64;
+    for sum in [false, true] {
+        let mut f = build(&[I64, I32, I64], &[I64], |b, a| {
+            let flags = MemFlags::new(AliasClass::STACK);
+            let addr = if sum {
+                let less = b.iconst(I64, ((top << 48) as i64).wrapping_neg());
+                b.binary(Iadd, a[0], less)
+            } else {
+                let mask = b.iconst(I64, (1 << 48) - 1);
+                b.binary(Band, a[0], mask)
+            };
+            let (usual, rare, join) = (b.create_block(), b.create_block(), b.create_block());
+            b.brif(a[1], usual, &[], rare, &[]);
+            b.switch_to_block(usual);
+            b.store_with(MemKind::I64, addr, a[2], 8, flags);
+            b.jump(join, &[]);
+            b.switch_to_block(rare);
+            b.mark_cold();
+            b.store_with(MemKind::I64, addr, a[2], 24, flags);
+            b.jump(join, &[]);
+            b.switch_to_block(join);
+            let out = b.load_with(MemKind::I64, addr, 8, flags);
+            b.ret(&[out]);
+        });
+        f.top = Some((48, top));
+        all(&f, &[vec![top << 48 | 16, 1, 7], vec![top << 48 | 16, 0, 7]]);
+    }
+}
+
 #[test]
 fn private_fields_become_ssa_across_merges_and_loops() {
     let f = build(&[I64, I32, I32], &[I32], |b, a| {
