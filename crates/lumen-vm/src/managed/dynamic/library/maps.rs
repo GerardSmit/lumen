@@ -204,8 +204,11 @@ fn as_set(ctx: &Context, v: &Value) -> Res<Value> {
 /// The keys, values or pairs of a map: a live iterator in a language whose iterators answer with
 /// records, which also tells a program that steps one by hand when it ends, or else a list.
 fn entries_of(ctx: &Context, map: &Value, mode: u32) -> Res<Value> {
+    if ctx.rules().has(Rules::ITERATOR_RECORDS) {
+        // What iterates the map can be a function that calls this one.
+        return match ctx.iterate_entries(map, mode)? { Some(entries) => Ok(entries), None => ctx.iterate(map, mode) };
+    }
     let entries = ctx.iterate(map, mode)?;
-    if ctx.rules().has(Rules::ITERATOR_RECORDS) { return Ok(entries); }
     sequence(ctx, drain(ctx, &entries)?)
 }
 
@@ -272,7 +275,7 @@ fn write(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             let f = arg(args, 1);
             // Entries that the function adds or removes meanwhile count.
             if ctx.rules().has(Rules::LIVE_CALLBACK_ITEMS) {
-                if let Some(it) = ctx.iterate_entries(&m)? {
+                if let Some(it) = ctx.iterate_entries(&m, 2)? {
                     let walk = |visit: &dyn Fn(&Value, &Value) -> Res<Value>| -> Res<Value> {
                         while let Some(item) = ctx.advance(&it)? {
                             let (k, v) = entry(ctx, &item)?;

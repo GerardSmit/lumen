@@ -551,7 +551,8 @@ service! {
             let on = r.get(c - 1);
             let plain = on.read_table(|t| (t.kind, t.proto.is_nil() && t.linear.is_empty() && (t.kind != abi::LIST || t.bare())));
             match plain {
-                Some((abi::LIST, plain)) => plain,
+                // Its pairs are lists as well, and may be taken apart without their iterators.
+                Some((abi::LIST, plain)) => plain && (imm != Intrinsic::ListEntries as u32 || ctx.hook(&on, abi::Hook::Iterate).is_none()),
                 // The loop iterates it, which the program can have changed for all of them.
                 Some((abi::MAP | abi::SET, true)) => [abi::Hook::Iterate, abi::Hook::Next].into_iter().all(|h| ctx.hook(&on, h).is_none()),
                 _ => false,

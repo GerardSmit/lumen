@@ -200,9 +200,8 @@ fn entry_from(t: &Table, from: usize, cursor: &mut u64, base: i64) -> Option<(us
     t.entry_at(cursor).map(|(k, p)| (i, k, p))
 }
 
-fn indexed_from(source: &Value, at: usize) -> Option<Value> {
-    source.read_table(|t| t.items.get(at).map(|v| if v.tag() == abi::HOLE { Value::NIL } else { v.clone() }))?
-}
+/// The element at a position, which can be a hole.
+fn indexed_from(source: &Value, at: usize) -> Option<Value> { source.read_table(|t| t.items.get(at).cloned())? }
 
 fn on_cursor<T>(v: &Value, f: impl FnOnce(&mut Cursor) -> T) -> Option<T> {
     match &mut v.payload()?.try_borrow_mut().ok()?.kind {
@@ -394,10 +393,10 @@ impl Context {
         }
     }
 
-    /// An iterator over the entries of a map or set, a member being its own key, however the program iterates it.
-    pub(in crate::managed::dynamic) fn iterate_entries(&self, v: &Value) -> Res<Option<Value>> {
+    /// An iterator over a list, map or set, however the program iterates it. A member of a set is its own key.
+    pub(in crate::managed::dynamic) fn iterate_entries(&self, v: &Value, mode: u32) -> Res<Option<Value>> {
         match v.table_kind() {
-            Some(kind @ (abi::MAP | abi::SET)) => self.t_iterate_table(v, kind, 2).map(Some),
+            Some(kind @ (abi::LIST | abi::MAP | abi::SET)) => self.t_iterate_table(v, kind, mode).map(Some),
             _ => Ok(None),
         }
     }
@@ -805,6 +804,12 @@ impl Context {
         Ok(out)
     }
 
+    /// What the list has under `key`, where `value` was read. In place of a hole that can be something it inherits.
+    fn t_present(&self, list: &Value, key: &Value, value: Value) -> Res<Value> {
+        if value.tag() != abi::HOLE { return Ok(value); }
+        if self.rules().has(Rules::SPARSE_LISTS) { self.get(list, key) } else { Ok(Value::NIL) }
+    }
+
     fn t_step_cursor(&self, cur: &mut Cursor) -> Res<Option<Yield>> {
         let rules = self.rules();
         let base = i64::from(rules.index() == ONE_BASED);
@@ -856,6 +861,7 @@ impl Context {
                 };
                 let key = super::super::library::index_out(self, *next);
                 *next += 1;
+                let value = if *pairs { self.t_present(source, &key, value)? } else { value };
                 Ok(Some(if *pairs { Yield::Pair(key, value) } else { Yield::One(key) }))
             }
             Cursor::Units { source, next, total, mode } => {
@@ -1033,6 +1039,7 @@ impl Context {
                 let Some(value) = r.peek(b, |v| indexed_from(v, from)) else { return done() };
                 let key = super::super::library::index_out(self, from);
                 r.set(at, Value::int((from + 1) as i64));
+                let value = if pairs { self.t_present(&r.get(b), &key, value)? } else { value };
                 Ok(Some(if pairs { Yield::Pair(key, value) } else { Yield::One(key) }))
             }
         }
