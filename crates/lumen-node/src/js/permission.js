@@ -12,14 +12,14 @@
   let pathFns;
   const lazyPath = () => {
     if (pathFns === undefined) {
-      const { resolve, toNamespacedPath, dirname, isAbsolute } = __builtins.get("path");
-      pathFns = { resolve, toNamespacedPath, dirname, isAbsolute };
+      const { resolve, toNamespacedPath, dirname, isAbsolute, normalize, sep } = __builtins.get("path");
+      pathFns = { resolve, toNamespacedPath, dirname, isAbsolute, normalize, sep };
     }
     return pathFns;
   };
 
   const newPathSet = (flag, options) => {
-    const set = { all: false, exact: [], wildcard: [] };
+    const set = { all: false, rules: [] };
     const values = options[flag] || [];
     for (const value of values) {
       if (value === "*") {
@@ -33,8 +33,7 @@
         );
       }
       if (!lazyPath().isAbsolute(value.endsWith("*") ? value.slice(0, -1) || "/" : value)) continue;
-      if (value.endsWith("*")) set.wildcard.push(value.slice(0, -1));
-      else set.exact.push(lazyPath().resolve(value));
+      set.rules.push(value.endsWith("*") ? lazyPath().normalize(value) : lazyPath().resolve(value));
     }
     return set;
   };
@@ -59,14 +58,12 @@
     return model;
   };
 
+  const pathCovered = __node.pathCovered;
   const pathAllowed = (set, resolved) => {
     if (set.all) return true;
-    for (const p of set.exact) {
-      if (resolved === p || resolved.startsWith(p.endsWith("/") ? p : p + "/")) return true;
-    }
-    for (const prefix of set.wildcard) {
-      if (resolved.startsWith(prefix)) return true;
-      if (prefix.endsWith("/") && resolved === prefix.slice(0, -1)) return true;
+    for (const rule of set.rules) {
+      // `dir/*` covers the directory itself too.
+      if (pathCovered(rule, resolved) || pathCovered(rule, resolved + lazyPath().sep)) return true;
     }
     return false;
   };

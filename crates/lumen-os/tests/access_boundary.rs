@@ -19,6 +19,7 @@ const LANGUAGE_CRATES: &[&str] = &[
 /// Ways around an `Access`.
 const DIRECT: &[&str] = &[
     "std::fs",
+    "lumen_os::fs::follow_links",
     "File::open",
     "File::create",
     "OpenOptions::",

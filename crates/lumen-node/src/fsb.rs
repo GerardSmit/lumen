@@ -424,6 +424,16 @@ pub(crate) mod bindings {
         Ok(files.realpath(&path).uv()?)
     }
 
+    /// [`op_realpath`] with the names spelled as they were given, as `fs.realpath` gives them.
+    #[op(name = "followLinks")]
+    fn op_follow_links(files: Files, path: &str) -> Result<String, OpError> {
+        Ok(files.follow_links(path).uv()?)
+    }
+    #[op(async, name = "followLinksAsync")]
+    fn op_follow_links_async(files: Files, path: String) -> Result<String, SendError> {
+        Ok(files.follow_links(&path).uv()?)
+    }
+
     #[op(name = "copyFile")]
     fn op_copy_file(files: Files, src: &str, dst: &str, mode: u32) -> Result<(), OpError> {
         Ok(files.copy_file(src, dst, mode).uv()?)

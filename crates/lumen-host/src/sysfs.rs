@@ -98,10 +98,10 @@ pub fn process_id() -> u32 {
     1
 }
 
-/// The real path of `path` in the files of [`with_files`]; `None` when those are the process's.
+/// `path` with links followed in the files of [`with_files`]; `None` when those are the process's.
 pub(crate) fn scoped_realpath(path: &Path) -> Option<io::Result<PathBuf>> {
     let files = scoped()?;
-    Some(files.realpath(&path.to_string_lossy()).map(PathBuf::from).map_err(io::Error::from))
+    Some(files.follow_links(&path.to_string_lossy()).map(PathBuf::from).map_err(io::Error::from))
 }
 
 /// `Path::is_file` / `is_dir`, answered from the in-memory file system on wasm.

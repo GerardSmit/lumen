@@ -256,6 +256,12 @@ mod node_bindings {
         }
     }
 
+    /// Whether a rule of `--allow-fs-read` or `--allow-fs-write` covers `path`, both absolute.
+    #[op(name = "pathCovered")]
+    pub fn path_covered(rule: &str, path: &str) -> bool {
+        lumen_os::vfs::covers(rule, path)
+    }
+
     #[op(name = "isProxy")]
     pub fn is_proxy(ctx: &mut Ctx, value: Value) -> bool {
         ctx.is_proxy_value(&value) && !lumen_host::structured_clone::is_hidden_proxy(ctx, &value)

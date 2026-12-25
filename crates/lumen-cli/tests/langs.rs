@@ -555,6 +555,12 @@ mod permission {
             ok(&run(&["--permission", &read, "--allow-child-process", path(&f)])),
             format!("data hi {denied}\n")
         );
+        // What is below a folder, however the platform writes that; not a folder that only starts like it.
+        let folder = std::path::absolute(data.parent().unwrap()).unwrap();
+        for (allowed, data) in [(folder.clone(), "data"), (folder.join("*"), "data"), (folder.join("perm"), denied)] {
+            let read = format!("--allow-fs-read={}", path(&allowed));
+            assert_eq!(ok(&run(&["--permission", &read, path(&f)])), format!("{data} {denied} {denied}\n"));
+        }
     }
 
     #[cfg(feature = "py")]
