@@ -430,11 +430,16 @@ impl Context {
     /// Whether the program added nothing to all objects under a name of the hash `hash` that `same` accepts, or `t`
     /// does not inherit that. `same` also gets the table that holds the name.
     pub(super) fn t_none_added(&self, t: &Table, hash: u64, same: impl Fn(Handle, &Value) -> bool) -> bool {
+        t.proto.tag() == abi::NULL || self.t_kind_lacks(abi::ON_OBJECT, hash, same)
+    }
+
+    /// Whether the program added nothing to the built-in kind `kind` alone under a name of the hash `hash` that `same`
+    /// accepts, as far as that is known without a lookup.
+    pub(super) fn t_kind_lacks(&self, kind: u8, hash: u64, same: impl Fn(Handle, &Value) -> bool) -> bool {
         let rules = self.rules();
-        if t.proto.tag() == abi::NULL { return true; }
         let globals = &self.state().globals;
-        let Some((_, Some(table))) = self.t_cached_extension(globals, abi::ON_OBJECT) else {
-            return self.t_nothing_added(globals, abi::ON_OBJECT);
+        let Some((_, Some(table))) = self.t_cached_extension(globals, kind) else {
+            return self.t_nothing_added(globals, kind);
         };
         let Some(me) = table.handle() else { return false };
         table.read_table(|ext| {

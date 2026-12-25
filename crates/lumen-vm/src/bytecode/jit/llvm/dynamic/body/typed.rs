@@ -352,6 +352,20 @@ fn target(act: &Act) -> Option<usize> {
     }
 }
 
+/// Whether the element read at `pc` is only stored elsewhere, where it can be a number as well as anything else.
+fn moved(f: &ir::Function, pc: usize, dst: u32) -> bool {
+    for i in f.code.iter().skip(pc + 1).take(8) {
+        if let ir::Op::SetIndex { src, .. } = i.op { if src as u32 == dst { return true; } }
+        let mut touches = false;
+        i.op.visit(&mut |r, _| touches |= r as u32 == dst);
+        if touches || i.op.ends() || i.op.target().is_some() { break; }
+    }
+    false
+}
+
+/// Whether nothing of this type is a number.
+fn no_number(ty: ir::Type) -> bool { matches!(ty, ir::Type::Text | ir::Type::Bool | ir::Type::Object(_)) }
+
 /// Prefer a tagged load when the consumer needs an arbitrary value or
 /// a loop supplies its keys by iteration. This is a cost choice only.
 /// The ordinary load still guards the container, key, presence and bounds.
@@ -384,8 +398,12 @@ fn tagged_read(f: &ir::Function, pc: usize, key: u32, dst: u32) -> bool {
 }
 
 impl Typed {
-    /// `length` tells whether a field of this name is the length of lists.
-    pub fn of(f: &ir::Function, flow: &Flow, acts: &Acts, policy: Policy, clean: &ir::live::Clean, length: &dyn Fn(&Const) -> bool) -> Option<Self> {
+    /// `length` tells whether a field of this name is the length of lists, and `hint` what an instruction is expected
+    /// to find in a register that it reads, or to leave where it writes without one.
+    pub fn of(
+        f: &ir::Function, flow: &Flow, acts: &Acts, policy: Policy, clean: &ir::live::Clean, length: &dyn Fn(&Const) -> bool,
+        hint: &dyn Fn(usize, Option<u32>) -> ir::Type,
+    ) -> Option<Self> {
         if acts.len() > MAX_INSTRUCTIONS { return None; }
         let nodes = flow.nodes.iter().map(|&((state, pc), out)| {
             ((state, pc), (out, flow.handlers(state).iter().map(|h| h.at).collect()))
@@ -394,10 +412,29 @@ impl Typed {
         let end = f.frame_handler.map(|h| (first, h.at));
         let mut acts = acts.clone();
         let mut elements = BTreeMap::new();
+        let doubles = policy.guess == Kind::Num && policy.rules.has(Rules::DOUBLE_NUMBERS);
+        let mut expected = expected::numbers(f, policy.rules);
+        // Whatever has a length by that name has a number there.
+        if doubles {
+            expected.extend(f.code.iter().enumerate().filter(|(_, i)| matches!(&i.op, ir::Op::GetField { name, called: false, .. } if length(name))).map(|(pc, _)| pc));
+        }
+        let is_number = |ty: ir::Type| matches!(ty, ir::Type::Num | ir::Type::Int | ir::Type::Int32 | ir::Type::Float32);
         for (&pc, acts) in &mut acts {
+            if let [Act::Index { on, key, value, store: true }] = acts.as_slice() {
+                // A name is no position.
+                if doubles && no_number(hint(pc, Some(*key))) {
+                    acts[0] = Act::Effect { reads: vec![*on, *key, *value], writes: vec![], result: None, pure: false };
+                }
+            }
             if let [Act::Index { on, key, value, store: false }] = acts.as_slice() {
-                if tagged_read(f, pc, *key, *value) {
-                    elements.insert(pc, (*on, *key));
+                // Only what is known to be used as a number, at what is known to be a position, is read as one. Else
+                // each read of anything else would leave for the general body.
+                let ty = hint(pc, None);
+                let number = !doubles || is_number(hint(pc, Some(*key)))
+                    && (is_number(ty) || ty == ir::Type::Any && (expected.contains(&pc) || moved(f, pc, *value)));
+                if !number || tagged_read(f, pc, *key, *value) {
+                    // A unit of a text is no word that lies somewhere.
+                    if !doubles || hint(pc, Some(*on)) != ir::Type::Text { elements.insert(pc, (*on, *key)); }
                     acts[0] = Act::Effect {
                         reads: vec![*on, *key], writes: vec![*value], result: None, pure: false,
                     };
@@ -417,12 +454,10 @@ impl Typed {
             if successors(pc, &f.code[pc].op).any(|n| !to.contains(&n)) { return None; }
         }
         let special = f.code.iter().enumerate().filter_map(|(pc, i)| i.rules.map(|rules| (pc, rules))).collect();
-        let mut expected = expected::numbers(f, policy.rules);
         expected.retain(|pc| match acts.get(pc).map(Vec::as_slice) {
             Some([act]) => uses(act, &Regs::new(), false).is_some_and(|u| matches!(u.writes[..], [r] if Some(r as usize) == expected::result(&f.code[*pc].op))),
             _ => false,
         });
-        let doubles = policy.guess == Kind::Num && policy.rules.has(Rules::DOUBLE_NUMBERS);
         let counts = expected.iter().copied()
             .filter(|&pc| doubles && match &f.code[pc].op {
                 ir::Op::GetField { name, .. } => length(name),
@@ -447,10 +482,11 @@ impl Typed {
         }
     }
 
-    /// The instructions at which control can enter when the numbers known there are present.
+    /// The instructions at which control can enter when the numbers known there are present. What nobody reads any
+    /// more can be anything.
     pub fn entries(&self) -> impl Iterator<Item = Node> + '_ {
         let checked = |k: &Kind| matches!(k, Kind::Nil | Kind::Object) || k.ty().is_some();
-        self.states.iter().filter(move |(_, regs)| regs.values().all(checked)).map(|(&node, _)| node)
+        self.states.iter().filter(move |(node, regs)| regs.iter().all(|(r, k)| checked(k) || !self.live[&node.1].contains(r))).map(|(&node, _)| node)
     }
 
     pub fn fallbacks(&self) -> impl Iterator<Item = Node> + '_ { self.falls_back.iter().copied() }
@@ -610,6 +646,30 @@ mod tests {
     use crate::ir::Builder;
 
     #[test]
+    fn only_elements_that_are_numbers_at_positions_are_read_as_numbers() {
+        // `return on[key]`, and `on[key]` in a product.
+        let read = |product: bool, hint: &dyn Fn(usize, Option<u32>) -> ir::Type| {
+            let mut b = Builder::new("f", 2);
+            let v = b.reg();
+            b.emit(ir::Op::GetIndex { dst: v, on: 0, key: 1 });
+            if product { b.emit(ir::Op::Binary { dst: v, op: ir::Arith::Mul, lhs: v, rhs: ir::Operand::Const(Const::Num(2.0)), in_place: false }); }
+            b.ret([v]);
+            let rules = Rules::DOUBLE_NUMBERS;
+            let m = ir::Module { functions: vec![b.finish().unwrap()], rules, ..Default::default() };
+            let flow = Flow::of(&m.functions[0]).unwrap();
+            let acts = super::super::super::twin::acts_of(&m, 0);
+            let policy = Policy { rules, guess: Kind::Num, suspends: false, packed: true, expects: false };
+            let t = Typed::of(&m.functions[0], &flow, &acts, policy, &Default::default(), &|_| false, hint).unwrap();
+            matches!(t.acts[&0][..], [Act::Index { .. }])
+        };
+        let types = |key: ir::Type, value: ir::Type| move |_: usize, r: Option<u32>| if r.is_some() { key } else { value };
+        use ir::Type::{Any, Num, Text};
+        assert!(read(false, &types(Num, Num)) && read(true, &types(Num, Any)));
+        assert!(!read(false, &types(Num, Any)) && !read(true, &types(Num, Text)));
+        assert!(!read(true, &types(Text, Num)) && !read(true, &types(Any, Any)));
+    }
+
+    #[test]
     fn projected_arguments_use_only_exact_promoted_scalars() {
         let direct = [(1, Kind::Num), (1, Kind::Num), (2, Kind::Bool), (3, Kind::Int)];
         for (reg, kind) in direct { assert!(!needs_word(reg, kind, &direct, &[])); }
@@ -727,7 +787,7 @@ mod tests {
                 (4, vec![Act::Return(Some(0))]),
             ]);
             let policy = Policy { rules: Rules::default(), guess: Kind::Num, suspends: false, packed: false, expects: false };
-            let t = Typed::of(&f, &flow, &acts, policy, &ir::live::Clean::default(), &|_| false).unwrap();
+            let t = Typed::of(&f, &flow, &acts, policy, &ir::live::Clean::default(), &|_| false, &|_, _| ir::Type::Num).unwrap();
             let node = |pc| (flow.start(), pc);
             assert!(!t.vacant(node(0), 0));
             assert!(!t.states[&node(1)].contains_key(&r));
@@ -757,7 +817,7 @@ mod tests {
             (4, vec![Act::Return(Some(1))]),
         ]);
         let policy = Policy { rules: Rules::default(), guess: Kind::Num, suspends: false, packed: false, expects: false };
-        let t = Typed::of(&f, &flow, &acts, policy, &ir::live::Clean::default(), &|_| false).unwrap();
+        let t = Typed::of(&f, &flow, &acts, policy, &ir::live::Clean::default(), &|_| false, &|_, _| ir::Type::Num).unwrap();
         let node = |pc| (flow.start(), pc);
         assert!(!t.vacant(node(1), 1));
         assert!(t.vacant(node(1), temporary as u32));
@@ -800,7 +860,7 @@ mod tests {
                 (3, vec![Act::Leave(vec![1, value])]),
             ]);
             let p = Policy { rules: Rules::DOUBLE_NUMBERS, guess: Kind::Num, suspends: false, packed: true, expects: false };
-            let t = Typed::of(&f, &flow, &acts, p, &ir::live::Clean::default(), &|_| false).unwrap();
+            let t = Typed::of(&f, &flow, &acts, p, &ir::live::Clean::default(), &|_| false, &|_, _| ir::Type::Num).unwrap();
             let regs = &t.states[&(flow.start(), 2)];
             assert_eq!(regs.get(&1), Some(&Kind::Num));
             assert_eq!(regs.get(&value), (!truth).then_some(&Kind::Num));
@@ -1151,6 +1211,7 @@ impl<'f> Lower<'_, 'f, '_> {
                 let Some(needs) = needs else {
                     let used = uses(act, &before, t.policy.suspends);
                     let leaves = t.leaves((state, pc), &before) && t.acts[&pc].len() == 1;
+                    let numbers = policy.expects && policy.guess == Kind::Num && self.rules.has(Rules::DOUBLE_NUMBERS) && !self.cold();
                     if let (true, Some(&(on, key))) = (leaves, t.elements.get(&pc).filter(|(_, key)| before.get(key).copied().is_some_and(numeric))) {
                         let dst = used.as_ref().and_then(|u| u.writes.first().copied()).ok_or("an element read without a result")?;
                         let whole = self.overlay()?.whole.contains(&key);
@@ -1158,7 +1219,16 @@ impl<'f> Lower<'_, 'f, '_> {
                         let index = self.numbers(bail)?.get(key, kind.ty().ok_or("an index without a type")?);
                         self.overlay()?.regs = regs.clone();
                         self.overlay()?.whole.remove(&dst);
-                        if self.straight_element(dst, on, (index, kind), bail)? { continue; }
+                        if numbers {
+                            let index = packed::index_word(&mut self.b, (index, kind), bail);
+                            let index = self.element_position(index, self.rules.index(), bail);
+                            let (v, _) = self.element_word(on, index, true, bail)?;
+                            if t.vacant((state, pc), dst) { if !self.known_plain(dst) { skipped.insert(dst); } }
+                            else if !self.known_plain(dst) { self.vacate(dst)?; }
+                            self.numbers(bail)?.set(dst, v, Type::F64);
+                            continue;
+                        }
+                        if !policy.expects && self.straight_element(dst, on, (index, kind), bail)? { continue; }
                     }
                     if let (true, Some(u)) = (leaves && policy.expects, used.as_ref()) {
                         let dst = u.writes[0];
@@ -1399,7 +1469,9 @@ impl<'f> Lower<'_, 'f, '_> {
                 let plain = self.b.unary(UnaryOp::Eqz, counted);
                 self.check(plain, general);
             }
-            let expected: Vec<(u32, Kind)> = t.states[&node].iter().map(|(&r, &k)| (r, k)).collect();
+            // The general body leaves something else in registers that nobody reads any more. They only have to own nothing.
+            let live = &t.live[&node.1];
+            let (expected, dead): (Vec<(u32, Kind)>, Vec<(u32, Kind)>) = t.states[&node].iter().map(|(&r, &k)| (r, k)).partition(|(r, _)| live.contains(r));
             for &(r, kind) in &expected {
                 let Some(tag) = kind.tag() else { continue };
                 let (fits, next) = (self.has_tag(r, tag), self.b.create_block());
@@ -1415,6 +1487,7 @@ impl<'f> Lower<'_, 'f, '_> {
                     self.numbers(general)?.set(reg, i, Type::I64);
                 }
             }
+            self.forget_dead(&t, node, &dead)?;
             self.find_spans(&t, t.spans.entering(None, false, node.1), node)?;
             self.b.jump(blocks[&node], &[]);
         }
@@ -1424,6 +1497,35 @@ impl<'f> Lower<'_, 'f, '_> {
         self.overlay = None;
         self.known.clear();
         Ok(blocks[&(t.first, 0)])
+    }
+
+    /// Registers that nobody reads after `node`, but of which the typed body knows something: they get to own nothing,
+    /// as it expects of what it keeps in registers, and any number.
+    fn forget_dead(&mut self, t: &Typed, node: Node, dead: &[(u32, Kind)]) -> Result<(), String> {
+        let owners: Vec<u32> = dead.iter().filter(|(r, k)| k.tag().is_some() && !t.clean.at(node.1, *r as usize)).map(|&(r, _)| r).collect();
+        if !owners.is_empty() {
+            let [some, none] = std::array::from_fn(|_| self.b.create_block());
+            let counted = self.any_counted(owners.iter().copied());
+            self.b.brif(counted, some, &[], none, &[]);
+            self.b.switch_to_block(some);
+            for r in owners { self.vacate(r)?; }
+            self.b.jump(none, &[]);
+            self.b.switch_to_block(none);
+            self.known.clear();
+        }
+        let bail = self.b.current_block().ok_or("no current block")?;
+        for &(r, kind) in dead {
+            let Some(ty) = kind.ty() else { continue };
+            let whole = t.whole.get(&node).is_some_and(|w| w.contains(&r));
+            let mut n = self.numbers(bail)?;
+            let zero = n.zero(ty);
+            n.set(r, zero, ty);
+            if whole {
+                let zero = n.zero(Type::I64);
+                n.set(r, zero, Type::I64);
+            }
+        }
+        Ok(())
     }
 
     /// Hand the result of the current instruction to the typed body, when that expects a number of this kind.

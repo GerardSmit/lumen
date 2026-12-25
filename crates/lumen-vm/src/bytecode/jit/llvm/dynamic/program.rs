@@ -15,11 +15,11 @@ const IMAGE: u32 = (1 << 24) + 0xff_ffff;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
-pub(super) enum Host { Open, Code, Run, Call, ContinueAt, LookupIdentity, LookupName, EntryMethod, EntryGet, EntryEdit, EntryNext }
+pub(super) enum Host { Open, Code, Run, Call, ContinueAt, LookupIdentity, LookupName, EntryMethod, EntryGet, EntryEdit, EntryNext, ItemGet }
 
 impl Host {
     /// Whether it returns the address of a word or null.
-    fn finds(self) -> bool { matches!(self, Self::LookupIdentity | Self::LookupName | Self::EntryGet) }
+    fn finds(self) -> bool { matches!(self, Self::LookupIdentity | Self::LookupName | Self::EntryGet | Self::ItemGet) }
 }
 
 /// Prints how long the steps of a compilation take when `LUMEN_OPT_STATS` is set.
@@ -49,6 +49,7 @@ impl Host {
             Self::EntryGet => ("lumen_v1_entry_get", vec![I64, I64, I64], &[(0, 1), (1, 8), (2, 8)]),
             Self::EntryEdit => ("lumen_v1_entry_edit", vec![I64, I32, I32, I64, I64, I64], &[(0, 1), (3, 8), (4, 8), (5, 8)]),
             Self::EntryNext => ("lumen_v1_entry_next", vec![I64; 5], &[(0, 1), (1, 8), (2, 8), (3, 8)]),
+            Self::ItemGet => ("lumen_v1_item_get", vec![I64; 3], &[(0, 1), (1, 8)]),
             Self::LookupIdentity | Self::LookupName => {
                 let name = if matches!(self, Self::LookupName) { "lumen_v1_lookup_name" } else { "lumen_v1_lookup_identity" };
                 (name, vec![I64, I64, I64], &[(0, 1), (1, 8), (2, 8)])

@@ -1,6 +1,7 @@
 //! Keys with a hash and an equality of their own. A table can hold two callables for all its keys, and an
 //! object key answers the `Hash` and `KeyEq` roles of its class. Tables without either keep the default rules.
 use super::*;
+use super::access::text_positions;
 
 /// The callables that hash and compare keys.
 pub(super) struct Keying {
@@ -16,6 +17,30 @@ pub(super) fn ordinary_name(key: &Value) -> bool {
     match Short::of(key.word()) {
         Some(short) => plain(short.bytes()),
         None => key.with_text(|t| !t.symbol && t.buffer.try_flatten() && plain(t.bytes())) == Some(true),
+    }
+}
+
+/// The decimal digits of an integer of less than 20 of them.
+fn spelled(index: i64, digits: &mut [u8; 20]) -> &[u8] {
+    let (mut left, mut from) = (index.unsigned_abs(), digits.len());
+    loop {
+        from -= 1;
+        digits[from] = b'0' + (left % 10) as u8;
+        left /= 10;
+        if left == 0 || from == 0 { break; }
+    }
+    if index < 0 && from > 0 {
+        from -= 1;
+        digits[from] = b'-';
+    }
+    &digits[from..]
+}
+
+/// Whether a key is the text `name`.
+fn is_spelled(key: &Value, name: &[u8]) -> bool {
+    match Short::of(key.word()) {
+        Some(short) => short.bytes() == name,
+        None => key.tag() == abi::TEXT && key.with_text(|t| !t.symbol && t.buffer.try_flatten() && t.bytes() == name) == Some(true),
     }
 }
 
@@ -173,6 +198,20 @@ impl Context {
         let me = on.handle()?;
         self.t_plain_key(key, |key, hash| on.read_table(|t| {
             if !self.t_hashes_plainly(t, key) { return None; }
+            match t.find(hash, |k| self.t_same(me, k, key)) {
+                Some(at) => t.plain_value(at, None).map(|v| read(Some(v))),
+                None => Some(read(None)),
+            }
+        })?)
+    }
+
+    /// [`Context::t_quick_entry`] for a map that is known to find the methods of the library, with one look at it.
+    #[cfg(target_pointer_width = "64")]
+    pub(in crate::managed::dynamic) fn t_library_entry<T>(&self, on: &Value, key: &Value, read: impl FnOnce(Option<&Value>) -> T) -> Option<T> {
+        let me = on.handle()?;
+        let token = self.state().library_tokens[0].get();
+        self.t_plain_key(key, |key, hash| on.read_table(|t| {
+            if t.kind != abi::MAP || token == 0 || t.direct.own_native != token || !self.t_hashes_plainly(t, key) { return None; }
             match t.find(hash, |k| self.t_same(me, k, key)) {
                 Some(at) => t.plain_value(at, None).map(|v| read(Some(v))),
                 None => Some(read(None)),
@@ -358,32 +397,50 @@ impl Context {
     /// The value that the object `on` has under the name that the index `key` spells, or NIL when neither it nor
     /// anything it inherits from has one. None when the general lookup must decide.
     pub(super) fn t_index_field(&self, on: &Value, key: &Value) -> Option<Value> {
+        if !matches!(key.tag(), abi::NUM | abi::INT | abi::INT32) { return None; }
+        self.t_read_index(on, key.as_index()?, |v| v.cloned().unwrap_or_default())
+    }
+
+    /// What `read` makes of that value, or of its absence.
+    pub(in crate::managed::dynamic) fn t_read_index<T>(&self, on: &Value, index: i64, read: impl FnOnce(Option<&Value>) -> T) -> Option<T> {
         let rules = self.rules();
-        if !matches!(key.tag(), abi::NUM | abi::INT | abi::INT32) || !rules.has(Rules::TEXT_KEYS)
+        if !(0..1 << 53).contains(&index) || !rules.has(Rules::TEXT_KEYS)
             || !rules.has(Rules::FIELDS_ARE_KEYS) || rules.has(Rules::FIELD_ROLES) { return None; }
-        let mut left = u64::try_from(key.as_index()?).ok()?;
-        let (mut digits, mut from) = ([0u8; 20], 20);
-        loop {
-            from -= 1;
-            digits[from] = b'0' + (left % 10) as u8;
-            left /= 10;
-            if left == 0 { break; }
-        }
-        let name = &digits[from..];
+        let mut digits = [0u8; 20];
+        let name = spelled(index, &mut digits);
         let hash = super::super::arith::mix(u64::from(crate::string::StrCore::hash_of(name)));
-        let named = |k: &Value| match Short::of(k.word()) {
-            Some(short) => short.bytes() == name,
-            None => k.tag() == abi::TEXT && k.with_text(|t| !t.symbol && t.buffer.try_flatten() && t.bytes() == name) == Some(true),
-        };
+        let named = |k: &Value| is_spelled(k, name);
         on.read_table(|t| {
             if t.kind != abi::OBJECT || t.flags & BOXED != 0 || !t.keys.is_nil() || t.weak != 0 || !t.items.is_empty()
                 || !self.t_unhooked(t, Hook::GetIndex) { return None; }
             match t.find(hash, named) {
-                Some(at) => t.plain_value(at, None).filter(|v| v.tag() != abi::HOLE).cloned(),
+                Some(at) => t.plain_value(at, None).filter(|v| v.tag() != abi::HOLE).map(|v| read(Some(v))),
                 None => (!self.t_names_library(hash) && self.t_answers_nothing(t) && self.t_none_added(t, hash, |_, k| named(k)))
-                    .then_some(Value::NIL),
+                    .then(|| read(None)),
             }
         })?
+    }
+
+    /// Whether the list `on`, which holds nothing at `index` counted from zero, gives NIL there: it has no names of its
+    /// own, and nothing it inherits from answers. False when the general lookup must decide.
+    pub(in crate::managed::dynamic) fn t_item_absent(&self, on: &Value, index: i64) -> bool {
+        let rules = self.rules();
+        let state = self.state();
+        if rules.has(Rules::MISSING_THROWS) || !text_positions(abi::LIST, rules) || state.module.hooks[Hook::GetIndex as usize] != abi::NONE
+            || state.module.hooks[Hook::Absent as usize] != abi::NONE { return false; }
+        let plain = on.read_table(|t| {
+            let shape = t.direct.shape;
+            t.kind == abi::LIST && [false, true].iter().any(|&frozen| shape == abi::library_shape(abi::LIST, true, frozen))
+                && usize::try_from(index).ok().and_then(|i| t.items.get(i)).is_none_or(|v| v.tag() == abi::HOLE)
+        });
+        if plain != Some(true) || !self.t_no_hook(on, Hook::GetMissing) { return false; }
+        // Any other whole number is the name that it spells.
+        if (0..i64::from(u32::MAX)).contains(&index) { return true; }
+        if index.unsigned_abs() >= 1 << 53 { return false; }
+        let mut digits = [0u8; 20];
+        let name = spelled(index, &mut digits);
+        let hash = super::super::arith::mix(u64::from(crate::string::StrCore::hash_of(name)));
+        [abi::ON_LIST, abi::ON_OBJECT].into_iter().all(|kind| self.t_kind_lacks(kind, hash, |_, k| is_spelled(k, name)))
     }
 
     /// Replace that value. False, with nothing changed, when the general store must decide.
@@ -558,6 +615,39 @@ mod tests {
     }
 
     #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn a_plain_list_has_nil_where_it_holds_nothing() {
+        let rules = Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
+            .with(Rules::PROTOTYPE_FIELD).with(Rules::FIELDS_ARE_KEYS).with(Rules::TEXT_KEYS);
+        with_names(rules, &["name"], |ctx| {
+            let list = ctx.new_list(abi::LIST, vec![Value::int(1), Value::HOLE]).unwrap();
+            // The first general lookup learns that the program added nothing to lists.
+            for i in [-1, 2, 5] { assert!(ctx.get(&list, &Value::num(i as f64)).unwrap().is_nil()); }
+            assert!(!ctx.t_item_absent(&list, 0));
+            assert!([1, 2, 5, i64::from(u32::MAX) - 1].iter().all(|&i| ctx.t_item_absent(&list, i)));
+            assert!(!ctx.t_item_absent(&list, i64::MIN) && !ctx.t_item_absent(&list, 1 << 53));
+            let all = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            ctx.raw_set(&all, ctx.new_text("-1").unwrap(), Value::int(7)).unwrap();
+            ctx.raw_set(&ctx.state().globals, ctx.new_text("\0builtin9").unwrap(), all).unwrap();
+            assert_eq!(ctx.get(&list, &Value::num(-1.0)).unwrap().as_index(), Some(7));
+            assert!(!ctx.t_item_absent(&list, -1));
+            ctx.raw_set(&list, ctx.constant(0).clone(), Value::int(2)).unwrap();
+            assert!(!ctx.t_item_absent(&list, 5));
+            assert!(!ctx.t_item_absent(&Value::int(1), 5));
+        });
+        with_names(rules.with(Rules::MISSING_THROWS), &[], |ctx| {
+            assert!(!ctx.t_item_absent(&ctx.new_list(abi::LIST, vec![]).unwrap(), 0));
+        });
+    }
+
+    #[test]
+    fn integers_are_spelled_as_they_display() {
+        for i in [0, 7, -1, 10, -120, 9_007_199_254_740_991, -9_007_199_254_740_991] {
+            assert_eq!(spelled(i, &mut [0; 20]), alloc::format!("{i}").as_bytes());
+        }
+    }
+
+    #[test]
     fn an_index_finds_the_field_that_it_spells() {
         let rules = Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
             .with(Rules::PROTOTYPE_FIELD).with(Rules::FIELDS_ARE_KEYS).with(Rules::TEXT_KEYS);
@@ -575,6 +665,8 @@ mod tests {
             for other in [Value::num(-1.0), Value::num(0.5), Value::num(f64::NAN), Value::NIL] {
                 assert!(ctx.t_index_field(&object, &other).is_none());
             }
+            assert!(ctx.t_read_index(&object, 7, |v| v.and_then(Value::as_index)) == Some(Some(3)));
+            assert!(ctx.t_read_index(&object, -7, |_| ()).is_none() && ctx.t_read_index(&object, 1 << 53, |_| ()).is_none());
             // What it inherits from may have the name.
             let child = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
             ctx.t_set_prototype(&child, object.clone()).unwrap();
