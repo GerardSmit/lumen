@@ -141,7 +141,9 @@ pub(super) struct Shape {
     pub(super) names: Box<[Value]>,
     /// For a shape that grows: the hash of every name, and the kind of the tables that have it.
     grown: Option<(Box<[u64]>, u32)>,
-    /// The shapes one more name leads to.
+    /// How many names the shapes of the same root can still get.
+    room: Rc<core::cell::Cell<usize>>,
+    /// The shapes one more name leads to, by the hash of that name.
     next: core::cell::RefCell<Vec<Rc<Shape>>>,
     /// Removing the most recently added own property can restore the
     /// preceding shape. A child must never keep its parent alive.
@@ -167,24 +169,25 @@ pub(super) enum Declared {
 }
 
 /// The most names a shape grows to. A table with more keeps its fields in the hashed part.
-const MAX_GROWN: usize = 32;
-/// The roots are shared by every layout of a kind. Allow more distinct
-/// first names there without raising the retained fanout at every depth.
-/// No space is reserved before a transition is actually added.
-const MAX_FIRST: usize = 128;
-const MAX_NEXT: usize = 32;
+const MAX_GROWN: usize = 64;
+/// The most names all shapes grown from one root hold together. Every shape has its own copy of its names,
+/// so this bounds their memory, whatever a program adds in whatever order.
+const MAX_NAMES: usize = match crate::heap::PROFILE {
+    crate::heap::Profile::Minimal => 1 << 11,
+    _ => 1 << 18,
+};
 
 impl Shape {
     /// The fields of a class with a layout.
     pub(super) fn layout(names: Box<[Value]>, kept: bool) -> Self {
-        Self { names, grown: None, next: core::cell::RefCell::new(Vec::new()), previous: Default::default(), kept, declared: Box::default(), spreads: Default::default() }
+        Self { names, grown: None, room: Rc::default(), next: core::cell::RefCell::new(Vec::new()), previous: Default::default(), kept, declared: Box::default(), spreads: Default::default() }
     }
 
     pub(super) fn declaring(self, declared: Box<[Declared]>) -> Self { Self { declared, ..self } }
 
     /// The shape without names that the tables of `kind` grow from.
     pub(super) fn root(kind: u32) -> Rc<Self> {
-        Rc::new(Self { names: Box::default(), grown: Some((Box::default(), kind)), next: core::cell::RefCell::new(Vec::new()), previous: Default::default(), kept: true, declared: Box::default(), spreads: Default::default() })
+        Rc::new(Self { names: Box::default(), grown: Some((Box::default(), kind)), room: Rc::new(core::cell::Cell::new(MAX_NAMES)), next: core::cell::RefCell::new(Vec::new()), previous: Default::default(), kept: true, declared: Box::default(), spreads: Default::default() })
     }
 
     fn grows(&self) -> bool { self.grown.is_some() }
@@ -196,12 +199,14 @@ impl Shape {
     /// The shape with `key`, of hash `hash`, after these names. None when it may not grow.
     fn with(self: &Rc<Self>, key: &Value, hash: u64) -> Option<Rc<Self>> {
         let (hashes, kind) = self.grown.as_ref()?;
-        if let Some(found) = self.next.borrow().iter().find(|s| s.names.last().is_some_and(|n| n.same(key))) {
+        let last = |s: &Shape| s.grown.as_ref().and_then(|g| g.0.last().copied()).unwrap_or(0);
+        let at = self.next.borrow().partition_point(|s| last(s) < hash);
+        if let Some(found) = self.next.borrow()[at..].iter().take_while(|s| last(s) == hash).find(|s| s.names.last().is_some_and(|n| n.same(key))) {
             return Some(found.clone());
         }
         let count = self.names.len();
-        let limit = if count == 0 { MAX_FIRST } else { MAX_NEXT };
-        if count >= MAX_GROWN || self.next.borrow().len() >= limit { return None; }
+        if count >= MAX_GROWN { return None; }
+        let room = self.room.get().checked_sub(count + 1)?;
         let (mut names, mut more) = (Vec::new(), Vec::new());
         if names.try_reserve_exact(count + 1).is_err() || more.try_reserve_exact(count + 1).is_err() { return None; }
         names.extend(self.names.iter().cloned());
@@ -209,11 +214,12 @@ impl Shape {
         more.extend_from_slice(hashes);
         more.push(hash);
         let shape = Rc::new(Self {
-            names: names.into_boxed_slice(), grown: Some((more.into_boxed_slice(), *kind)), next: core::cell::RefCell::new(Vec::new()),
+            names: names.into_boxed_slice(), grown: Some((more.into_boxed_slice(), *kind)), room: self.room.clone(), next: core::cell::RefCell::new(Vec::new()),
             previous: Rc::downgrade(self), kept: true, declared: Box::default(), spreads: Default::default(),
         });
         if self.next.borrow_mut().try_reserve(1).is_err() { return None; }
-        self.next.borrow_mut().push(shape.clone());
+        self.next.borrow_mut().insert(at, shape.clone());
+        self.room.set(room);
         Some(shape)
     }
 }
@@ -1310,36 +1316,39 @@ mod tests {
     }
 
     #[test]
-    fn many_distinct_first_names_share_shapes_and_keep_fallback_bounded() {
+    fn many_distinct_names_share_shapes_until_their_memory_is_used() {
         use crate::managed::dynamic::image::tests::with_module;
         with_module(|ctx| {
+            const FIRST: usize = 300;
             let name = |i| ctx.new_text(&alloc::format!("f{i}")).unwrap();
             for kind in [abi::OBJECT, abi::MAP] {
                 let root = Shape::root(kind);
                 let mut first = Vec::new();
-                // All hashes collide. Selection still requires the complete name.
-                for i in 0..MAX_FIRST { first.push(root.with(&name(i), 7).unwrap()); }
-                assert!(root.with(&name(MAX_FIRST), 7).is_none());
+                // Hashes collide in groups. Selection still requires the complete name.
+                let hash = |i: usize| (i * 7 % 31) as u64;
+                for i in 0..FIRST { first.push(root.with(&name(i), hash(i)).unwrap()); }
                 for (i, kept) in first.iter().enumerate() {
-                    let again = root.with(&name(i), 7).unwrap();
+                    let again = root.with(&name(i), hash(i)).unwrap();
                     assert!(Rc::ptr_eq(kept, &again));
                     assert_eq!(again.names.len(), 1);
                     assert!(again.names[0].same(&name(i)));
                 }
-                let parent = &first[MAX_NEXT];
-                for i in 0..MAX_NEXT { assert!(parent.with(&name(MAX_FIRST + i), 7).is_some()); }
-                assert!(parent.with(&name(MAX_FIRST + MAX_NEXT), 7).is_none());
                 let mut shape = first[0].clone();
-                for i in 1..MAX_GROWN { shape = shape.with(&name(i), 7).unwrap(); }
+                for i in 1..MAX_GROWN { shape = shape.with(&name(i), hash(i)).unwrap(); }
                 assert!(shape.with(&name(MAX_GROWN), 7).is_none());
+                assert_eq!(root.room.get(), MAX_NAMES - FIRST - (2..=MAX_GROWN).sum::<usize>());
+                root.room.set(1);
+                assert!(first[0].with(&name(FIRST), 7).is_none());
+                assert!(root.with(&name(FIRST), 7).is_some() && root.with(&name(FIRST + 1), 7).is_none());
+                assert!(Rc::ptr_eq(&first[0], &root.with(&name(0), hash(0)).unwrap()), "what is there stays");
                 let mut table = Table::new(kind);
-                table.use_fixed(Fixed::filled(first[MAX_FIRST - 1].clone(), core::iter::once(Value::int(42))).unwrap());
+                table.use_fixed(Fixed::filled(first[FIRST - 1].clone(), core::iter::once(Value::int(42))).unwrap());
                 table.expose();
                 assert!(table.shape_at(0).is_some());
                 assert!(table.dictionary());
                 table.expose();
                 assert!(table.shape_at(0).is_none());
-                assert_eq!(table.plain_at(0, &name(MAX_FIRST - 1)).unwrap().as_index(), Some(42));
+                assert_eq!(table.plain_at(0, &name(FIRST - 1)).unwrap().as_index(), Some(42));
             }
         });
     }
