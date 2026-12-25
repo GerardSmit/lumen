@@ -628,7 +628,6 @@ impl Writes {
         let mut w = Writes::default();
         for &i in &func.blocks[b.index()].insts {
             match *func.inst(i) {
-                InstData::Store { .. } if func.mem_flags(i).is_fresh() => {}
                 InstData::Store { kind, addr, offset, .. } if func.mem_flags(i).class.is_known() => {
                     let lo = offset as i64;
                     w.stores.push((func.mem_flags(i).class, func.resolve(addr), lo, lo + kind.bytes() as i64));

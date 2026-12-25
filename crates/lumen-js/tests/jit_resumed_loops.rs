@@ -3,7 +3,7 @@
 
 #[path = "support/tiers.rs"]
 mod tiers;
-use tiers::check;
+use tiers::{check, engines, run};
 
 #[test]
 fn a_counter_goes_on_behind_a_yield() {
@@ -56,5 +56,21 @@ fn a_cleared_variable_is_no_object() {
         );
         let expected = (0..3000).filter(|i| i % 4 != 0 && i % 3 == 0).count() * usize::from(given != "i");
         check(&source, &expected.to_string());
+    }
+}
+
+/// Objects that a loop makes, keeps and compares, also where one takes the memory of the last.
+#[test]
+fn objects_of_a_loop_keep_their_identity() {
+    for source in [
+        include_str!("fixtures/object_identity/ways.js"),
+        include_str!("fixtures/object_identity/carried.js"),
+        include_str!("fixtures/object_identity/reused.js"),
+    ] {
+        let mut results = engines().map(|(name, mut engine)| (name, run(&mut engine, source)));
+        let (_, expected) = results.next().unwrap();
+        for (name, result) in results {
+            assert_eq!(result, expected, "{name}");
+        }
     }
 }

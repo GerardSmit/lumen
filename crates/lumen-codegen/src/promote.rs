@@ -167,9 +167,6 @@ fn plan(func: &Function, cfg: &Cfg, lp: &Loop) -> Vec<Word> {
             }
             taken = taken.union(AliasSet::parts(class)).union(AliasSet::around(class));
             let (base, at) = place(func, addr, offset, func.cell(class));
-            if store && flags.is_fresh() && defined[base.index()] {
-                continue;
-            }
             if defined[base.index()] || func.value_type(base) != Type::I64 {
                 taken = taken.union(AliasSet::of(class));
                 continue;

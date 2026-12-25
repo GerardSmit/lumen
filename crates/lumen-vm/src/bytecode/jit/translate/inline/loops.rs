@@ -527,6 +527,8 @@ impl<L: Lang> Tr<'_, '_, L> {
         let mut places: Vec<usize> = (0..n).filter(|&k| live.contains(k)).collect();
         let mut fields: Vec<(usize, usize, Vec<usize>)> = Vec::new();
         let mut seen: Vec<Iv> = Vec::new();
+        // The unmade things that the header has, each with what it is before the loop.
+        let mut stay: Vec<(Iv, Iv)> = Vec::new();
         for v in self.places(body, at, &live, On::Here, &[]) {
             let Some(v) = at.now(v).filter(|v| v.unmade()) else { continue };
             if seen.iter().any(|x| x.same(v)) {
@@ -535,6 +537,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             seen.push(v);
             // As it is before the loop.
             let before = if let Iv::Rec(x) = v { Iv::Rec(inside.iter().find(|i| i.1 == x).map_or(x, |i| i.0)) } else { v };
+            stay.push((v, before));
             // One that some ways through a turn make, and others do not, is nothing they all know.
             let Some(now) = backs.iter().map(|(_, b)| b.now(v)).collect::<Option<Vec<_>>>() else {
                 make.push(before);
@@ -574,6 +577,19 @@ impl<L: Lang> Tr<'_, '_, L> {
                     continue;
                 }
                 differs |= self.carry(carried, Place::Field(r, k), before, stays, &given, wide)?;
+            }
+        }
+        // What a turn makes for one place is not to be another object in a place that still has it unmade.
+        for c in carried.iter().filter(|c| c.form == Form::Word) {
+            for (_, b) in backs {
+                let Some(v) = self.carried_value(b, c.place).filter(|v| v.unmade()) else { continue };
+                let made = self.unmade_in(b, v)?;
+                for &(x, before) in &stay {
+                    let same = b.now(x).is_some_and(|now| made.iter().any(|y| y.same(now)));
+                    if same && !make.iter().any(|y| y.same(before)) {
+                        make.push(before);
+                    }
+                }
             }
         }
         Some(differs || !make.is_empty())
