@@ -668,7 +668,7 @@ impl Context {
 
     /// `on[key]` with the language's rules for absent keys.
     /// Whether nothing can intercept indexing with `hook` on this list or keyed array.
-    fn t_unhooked(&self, t: &Table, hook: Hook) -> bool {
+    pub(super) fn t_unhooked(&self, t: &Table, hook: Hook) -> bool {
         let absent = self.state().module.hooks.get(hook as usize).is_none_or(|h| *h == abi::NONE);
         absent || !self.rules().has(Rules::PROTOTYPE_FIELD) && t.proto.is_nil() && t.linear.is_empty()
     }
@@ -1281,6 +1281,17 @@ impl Context {
         for name in names {
             let hash = self.hash(name).ok()?;
             shape = shape.with(name, hash)?;
+        }
+        Some(shape)
+    }
+
+    /// The shape an object gets by storing fields under `names`, each a name of the program, in this
+    /// order. None when one is anything else, a position, or there twice.
+    pub(in crate::managed::dynamic) fn t_shape_named(&self, names: &[Value]) -> Option<Rc<Shape>> {
+        let mut shape = self.t_root(abi::OBJECT)?.clone();
+        for name in names {
+            let (_, hint) = self.name_hint(name).filter(|_| super::keys::ordinary_name(name))?;
+            shape = self.t_next_shape(&shape, name, hint)?;
         }
         Some(shape)
     }

@@ -315,6 +315,43 @@ fn list_push(b: &mut FunctionBuilder<'_>, callee: Value, c: Value, tag: Value, r
     b.switch_to_block(slow);
 }
 
+/// The methods of the maps and sets of the program that [`super::program::Host::EntryMethod`] runs
+/// with `count` arguments.
+fn entry_methods(methods: &[(u8, String, Intrinsic)], count: usize) -> Vec<Intrinsic> {
+    use Intrinsic as I;
+    let known: &[I] = match count {
+        1 => &[I::MapGet, I::MapHas, I::SetAdd, I::MapDelete],
+        2 => &[I::MapSet],
+        _ => &[],
+    };
+    known.iter().copied()
+        .filter(|id| methods.iter().any(|(kind, _, m)| matches!(*kind, abi::ON_MAP | abi::ON_SET) && m == id)).collect()
+}
+
+/// The caller proved the native tag. One of the methods `ids` runs through `f`, without the general
+/// call, unless that gives it back undone.
+fn entry_method(b: &mut FunctionBuilder<'_>, f: FuncRef, ids: &[Intrinsic], ctx: Value, callee: Value, c: Value) {
+    let [run, slow] = std::array::from_fn(|_| b.create_block());
+    let bits = b.load(MemKind::I64, callee, abi::BITS_OFFSET as i32);
+    for &id in ids {
+        let expected = b.iconst(Type::I64, (abi::NATIVE_METHOD | id as u64) as i64);
+        let same = b.icmp(IntCC::Eq, bits, expected);
+        let next = b.create_block();
+        b.brif(same, run, &[], next, &[]);
+        b.switch_to_block(next);
+    }
+    b.jump(slow, &[]);
+    b.switch_to_block(run);
+    let c = convention(b, c);
+    let ran = b.call_fn(f, &[ctx, callee, c])[0];
+    let zero = b.iconst(Type::I32, 0);
+    let ran = b.icmp(IntCC::Ne, ran, zero);
+    b.guard(ran, slow);
+    let ok = b.iconst(Type::I32, i64::from(aot_abi::OK));
+    b.ret(&[ok]);
+    b.switch_to_block(slow);
+}
+
 /// The shared call stub can serve several rule sets. Once the receiver
 /// and exact nonnegative index have passed the guards, only the unit
 /// representation and output tag matter. Write strictness is unrelated.
@@ -462,7 +499,7 @@ fn define(build: &mut Build<'_>, count: u32, hands: bool, id: u32) -> Result<(),
     b.switch_to_block(builtin);
     let tags: Vec<Value> = (1..=count)
         .map(|i| b.load(MemKind::I32, callee, (i * abi::WORD_BYTES + abi::TAG_OFFSET) as i32)).collect();
-    lower(build, &mut b, &mut refs, callee, c, &tags, true)?;
+    lower(build, &mut b, &mut refs, ctx, callee, c, &tags, true)?;
     let operands = b.iconst(Type::I32, i64::from(count + 1));
     let status = b.call_fn(native, &[ctx, regs, a, operands, c, site])[0];
     b.ret(&[status]);
@@ -471,7 +508,8 @@ fn define(build: &mut Build<'_>, count: u32, hands: bool, id: u32) -> Result<(),
 }
 
 pub(super) fn lower(
-    build: &mut Build<'_>, b: &mut FunctionBuilder<'_>, refs: &mut Refs, callee: Value, c: Value, tags: &[Value], receives: bool,
+    build: &mut Build<'_>, b: &mut FunctionBuilder<'_>, refs: &mut Refs, ctx: Value, callee: Value, c: Value, tags: &[Value],
+    receives: bool,
 ) -> Result<(), String> {
     if receives && tags.is_empty()
         && build.ir.library.methods.iter().any(|&(kind, _, id)| kind == abi::ON_LIST && id == Intrinsic::ListPop) {
@@ -485,6 +523,13 @@ pub(super) fn lower(
     if let (true, [tag], Some(rules)) = (receives, tags, text_unit_rules(&build.sets)) {
         if build.ir.library.methods.iter().any(|&(kind, _, id)| kind == abi::ON_TEXT && id == Intrinsic::TextUnitAt) {
             text_unit(b, callee, c, *tag, rules);
+        }
+    }
+    if receives {
+        let ids = entry_methods(&build.ir.library.methods, tags.len());
+        if !ids.is_empty() {
+            let f = build.host(b, refs, super::program::Host::EntryMethod)?;
+            entry_method(b, f, &ids, ctx, callee, c);
         }
     }
     let mut imports = Vec::new();
@@ -1267,6 +1312,15 @@ mod tests {
         assert!(!check(method, abi::REF, one, 0, shape, 2, 2));
         assert!(!check(method, abi::REF, one, 256, abi::library_shape(abi::TUPLE, true, false), 2, 2));
         assert!(!check(method ^ abi::NATIVE_METHOD, abi::REF, one, 256, shape, 2, 2));
+    }
+
+    #[test]
+    fn methods_of_entries_go_by_kind_and_number_of_arguments() {
+        let methods = [(abi::ON_MAP, "get".to_string(), I::MapGet), (abi::ON_MAP, "set".to_string(), I::MapSet),
+            (abi::ON_SET, "has".to_string(), I::MapHas), (abi::ON_LIST, "delete".to_string(), I::MapDelete)];
+        assert_eq!(entry_methods(&methods, 1), [I::MapGet, I::MapHas]);
+        assert_eq!(entry_methods(&methods, 2), [I::MapSet]);
+        for count in [0, 3] { assert!(entry_methods(&methods, count).is_empty()); }
     }
 
     #[test]
