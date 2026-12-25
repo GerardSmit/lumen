@@ -962,6 +962,8 @@ struct ExtensionName {
     units: u32,
     name: Value,
     at: usize,
+    /// The count of changes to the globals when they did not have that name, else `u32::MAX`.
+    none: u32,
 }
 
 /// Mutable state of this tier. Present after `lumen_v1_module_open`.

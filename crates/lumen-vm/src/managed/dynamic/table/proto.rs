@@ -417,7 +417,10 @@ impl Context {
         let Some((slot, key)) = self.t_method_slot(abi::ON_OBJECT, name) else { return false };
         if slot.get() != (key, abi::NONE) { return false; }
         if t.proto.tag() == abi::NULL { return true; }
-        let Some((_, Some(table))) = self.t_cached_extension(&self.state().globals, abi::ON_OBJECT) else { return false };
+        let globals = &self.state().globals;
+        let Some((_, Some(table))) = self.t_cached_extension(globals, abi::ON_OBJECT) else {
+            return self.t_nothing_added(globals, abi::ON_OBJECT);
+        };
         let Some(me) = table.handle() else { return false };
         table.read_table(|ext| {
             matches!(ext.kind, abi::MAP | abi::OBJECT) && layout(ext.kind, rules) == Layout::Hashed
@@ -429,6 +432,7 @@ impl Context {
     /// field. Always recheck the active globals table, key and descriptor.
     /// No guest value is held by the hint other than the immutable text.
     pub(super) fn t_extension_table(&self, globals: &Value, kind: u8) -> Res<Option<Value>> {
+        if self.t_nothing_added(globals, kind) { return Ok(None); }
         let units = self.rules().units();
         let key = match self.t_cached_extension(globals, kind) {
             Some((_, Some(v))) => return Ok(v.table_kind().map(|_| v)),
@@ -442,7 +446,11 @@ impl Context {
         if let Some(at) = slot {
             globals.adjust_table(|t| t.adopt_key(at, &key));
         }
-        let entry = ExtensionName { kind, units, name: key, at: slot.unwrap_or(usize::MAX) };
+        // Only the table of the globals counts its changes.
+        let none = matches!(raw, Raw::Absent) && globals.read_table(|t| t.scope) == Some(true);
+        let entry = ExtensionName {
+            kind, units, name: key, at: slot.unwrap_or(usize::MAX), none: if none { table::writes() } else { u32::MAX },
+        };
         let mut entries = self.state().extensions.borrow_mut();
         if let Some(old) = entries.iter_mut().find(|e| e.kind == kind) {
             *old = entry;

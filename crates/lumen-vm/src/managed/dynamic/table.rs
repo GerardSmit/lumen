@@ -8,6 +8,7 @@ use alloc::rc::Rc;
 use core::ptr::NonNull;
 pub use items::Items;
 
+mod absent;
 mod access;
 mod births;
 mod cursor;
@@ -146,6 +147,8 @@ pub struct Table {
     /// The table of the globals: every change to it counts in [`writes`], and compiled code
     /// stores in none of its fields.
     pub(super) scope: bool,
+    /// The table of the globals, where what it lacks is behind cached reads: its changes count in [`changes`] too.
+    pub(super) awaited: bool,
     /// No entry is named like a method of the library or a hook: found by a look at the keys, and kept
     /// while entries of other names come and go. See [`Context::t_quick_store`].
     #[cfg_attr(not(target_pointer_width = "64"), allow(dead_code))]
@@ -473,7 +476,7 @@ impl Table {
     pub fn new(kind: u32) -> Self {
         Self {
             kind, items: Items::new(), map: Entries::default(), proto: Value::NIL, rest: RestBox::default(),
-            counted: false, appends: false, scope: false, view: 0, flags: 0, unnamed: false, absent: core::cell::Cell::new(0), absent_at: core::cell::Cell::new(0), made: core::cell::Cell::new(u32::MAX), fixed: None, direct: abi::Direct::default(),
+            counted: false, appends: false, scope: false, awaited: false, view: 0, flags: 0, unnamed: false, absent: core::cell::Cell::new(0), absent_at: core::cell::Cell::new(0), made: core::cell::Cell::new(u32::MAX), fixed: None, direct: abi::Direct::default(),
         }
     }
 
@@ -481,7 +484,7 @@ impl Table {
     /// Even a change confined to the indexed items can shadow a key.
     pub(super) fn note_write(&self) {
         self.absent.set(0);
-        if self.flags & WATCHED != 0 { changed(); }
+        if self.flags & WATCHED != 0 || self.awaited { changed(); }
         if self.scope { wrote(); }
     }
 
@@ -775,7 +778,7 @@ impl Table {
         Self {
             kind: self.kind, items: self.items.clone(), map: self.map.clone(), proto: self.proto.clone(),
             rest, counted: self.counted, appends: self.appends, scope: false, view: 0,
-            flags: if self.frozen() { self.flags & !(READONLY | SEALED | CLOSED) } else { self.flags }, unnamed: false, absent: core::cell::Cell::new(0), absent_at: core::cell::Cell::new(0), made: core::cell::Cell::new(u32::MAX), fixed: self.fixed.clone(), direct: abi::Direct::default(),
+            flags: if self.frozen() { self.flags & !(READONLY | SEALED | CLOSED) } else { self.flags }, awaited: false, unnamed: false, absent: core::cell::Cell::new(0), absent_at: core::cell::Cell::new(0), made: core::cell::Cell::new(u32::MAX), fixed: self.fixed.clone(), direct: abi::Direct::default(),
         }
     }
 
