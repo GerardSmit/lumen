@@ -366,7 +366,7 @@ fn empty_state(module: Module) -> State {
         #[cfg(target_pointer_width = "64")]
         library_tokens: [const { Cell::new(0) }; 2],
         library_names: core::cell::OnceCell::new(),
-        overflowing: Cell::new(false), site: RefCell::new(None), detail: RefCell::new((0, Vec::new())), direct: Cell::new(usize::MAX), native: Cell::new(0), epoch: Cell::new(1), roots: [table::Shape::root(abi::MAP), table::Shape::root(abi::OBJECT)], names: Default::default(), methods: RefCell::new(Vec::new()), reads: RefCell::new(Vec::new()), lookups: RefCell::new(Vec::new()), other_adds: Cell::new(0), global_sites: RefCell::new(Vec::new()), prototype: RefCell::new(Value::NIL), made: RefCell::new(Vec::new()), births: Default::default(), closures: Default::default(), literals: Default::default(), made_next: Cell::new(0), calls: RefCell::new(Vec::new()), layouts: RefCell::new(Vec::new()), returned: RefCell::new(Value::NIL), culprit: RefCell::new(Value::NIL),
+        overflowing: Cell::new(false), site: RefCell::new(None), detail: RefCell::new((0, Vec::new())), direct: Cell::new(usize::MAX), native: Cell::new(0), epoch: Cell::new(1), roots: [table::Shape::root(abi::MAP), table::Shape::root(abi::OBJECT)], names: Default::default(), methods: RefCell::new(Vec::new()), reads: RefCell::new(Vec::new()), lookups: Default::default(), other_adds: Cell::new(0), global_sites: RefCell::new(Vec::new()), prototype: RefCell::new(Value::NIL), made: RefCell::new(Vec::new()), births: Default::default(), closures: Default::default(), literals: Default::default(), made_next: Cell::new(0), calls: RefCell::new(Vec::new()), layouts: RefCell::new(Vec::new()), returned: RefCell::new(Value::NIL), culprit: RefCell::new(Value::NIL),
         #[cfg(feature = "aot-fiber")]
         fibers: Default::default(),
         #[cfg(feature = "aot-bind")]
@@ -504,7 +504,7 @@ fn build(ctx: &Context, image: &mut Image<'_>) -> Res<(Box<State>, Vec<u32>)> {
     if hints.try_reserve_exact(constants.len()).is_err() { return ctx.exhausted(); }
     for (i, c) in constants.iter_mut().enumerate() {
         let hash = if c.is_text() { c.name_constant(i); ctx.text_hash(c) } else { 0 };
-        hints.push(NameHint { hash, global: Cell::new(u32::MAX), field: Cell::new(u32::MAX), adds: RefCell::new(Vec::new()), steps: RefCell::new(Vec::new()), literals: RefCell::new(Vec::new()) });
+        hints.push(NameHint { hash, global: Cell::new(u32::MAX), field: Cell::new(u32::MAX), asked: Cell::new(0), adds: RefCell::new(Vec::new()), steps: RefCell::new(Vec::new()), literals: RefCell::new(Vec::new()) });
     }
     let mut state = empty_state(Module {
         rules: image.rules, sets: mem::take(&mut image.sets), hints, found: [const { Cell::new((u32::MAX, 0)) }; super::FOUND], constants, functions: mem::take(&mut image.functions),

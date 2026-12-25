@@ -874,6 +874,8 @@ pub struct NameHint {
     pub global: Cell<u32>,
     /// Where a field of that name was last found in its table, or `u32::MAX`.
     pub field: Cell<u32>,
+    /// How often a read of a field of that name from a place that keeps nothing asked to keep what it found.
+    pub asked: Cell<u32>,
     /// The prototypes, each with the closed bit and the count of changes, at which adding a field of
     /// that name to an object was found to be a plain store. See [`Context::t_add_known`].
     pub adds: RefCell<Vec<(Value, bool, u32)>>,
@@ -975,7 +977,7 @@ pub struct State {
     /// By the same places as `methods`: what reads of fields found that no shape holds.
     pub(in crate::managed::dynamic) reads: RefCell<Vec<table::Known>>,
     /// What reads of the fields of a shape gave, at the places [`abi::Lookup::index`] gives them.
-    pub(in crate::managed::dynamic) lookups: RefCell<Vec<LookupSite>>,
+    pub(in crate::managed::dynamic) lookups: RefCell<table::Lookups>,
     /// Counts the adds that a store of compiled code still knew another one than.
     pub(in crate::managed::dynamic) other_adds: Cell<u32>,
     /// What each global compiled code read was, by the constant naming it.

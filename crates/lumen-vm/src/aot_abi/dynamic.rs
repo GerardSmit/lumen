@@ -253,11 +253,15 @@ impl Lookup {
     /// Set in the keys of what a class itself has.
     pub const OWN: u64 = 1 << 62;
     pub const ASKS: u64 = 1 << 32;
+    /// Set in what stands for the shape of an object without one, beside its [`Direct::own_native`].
+    pub const TOKEN: u64 = 1 << 62;
     /// The name with the constant index `name` as the operations under the rule set `rules` read it.
     pub const fn key(name: u32, rules: u64) -> u64 { rules << 32 | name as u64 }
     pub const fn index(shape: u64, key: u64, mask: u64) -> u64 {
         (shape.wrapping_add(key).wrapping_mul(Self::SPREAD) >> Self::SHIFT) & mask
     }
+    /// The other place where the record with this [index](Self::index) can be.
+    pub const fn beside(index: u64, mask: u64) -> u64 { (index ^ 1) & mask }
 }
 
 /// How compiled code begins a construction of the class at the address `class` itself, while the count of changes is

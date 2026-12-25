@@ -38,6 +38,7 @@ fn emit_locate(b: &mut FunctionBuilder<'_>, own: bool) {
     let p = b.block_params(entry).to_vec();
     let (ctx, object, shape, slots, name) = (p[0], p[1], p[2], p[3], p[4]);
     let miss = b.create_block();
+    let shape = found::identity(b, object, shape);
     let (stack, record) = found::probe(b, ctx, shape, name, 0, miss);
     let (slot, other) = (b.create_block(), b.create_block());
     let kind = b.load(MemKind::I32, record, field(offset_of!(abi::Lookup, kind)));

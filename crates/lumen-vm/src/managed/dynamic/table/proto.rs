@@ -512,6 +512,20 @@ impl Context {
         Some(crate::managed::dynamic::library::int_out(self, self.text_units(on) as i64))
     }
 
+    /// How many entries the map or set `on` has, when the library gives that under `name`: one without a name of the
+    /// library among its entries and without a prototype finds what its kind has.
+    #[cfg(target_pointer_width = "64")]
+    pub(super) fn t_size(&self, on: &Value, name: &Value) -> Option<Value> {
+        let kind = match on.table_kind()? { abi::MAP => abi::ON_MAP, abi::SET => abi::ON_SET, _ => return None };
+        let (slot, key) = self.t_method_slot(kind, name)?;
+        if slot.get() != (key, Intrinsic::MapSize as u32 | abi::PROPERTY) || self.rules().has(Rules::FIELD_ROLES) { return None; }
+        let token = self.state().library_tokens[usize::from(kind == abi::ON_SET)].get();
+        if token == 0 || on.read_table(|t| t.direct.own_native) != Some(token) { self.t_library_token(on)?; }
+        Some(crate::managed::dynamic::library::int_out(self, self.length(on).ok()? as i64))
+    }
+    #[cfg(not(target_pointer_width = "64"))]
+    pub(super) fn t_size(&self, _on: &Value, _name: &Value) -> Option<Value> { None }
+
     pub(super) fn t_method_word(&self, on: &Value, name: &Value) -> Res<Option<u32>> {
         let Some(kind) = receiver_kind(on) else { return Ok(None) };
         // The declaration is shared by kind. Whether an ordinary object

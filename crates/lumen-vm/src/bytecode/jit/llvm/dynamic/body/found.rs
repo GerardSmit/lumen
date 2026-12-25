@@ -195,6 +195,31 @@ impl Lower<'_, '_, '_> {
     }
 }
 
+/// What stands for `shape`, that of the fields of the table in `object`, in the key of a record: another number for an
+/// object without one, or zero. See [`abi::Lookup::TOKEN`].
+pub(super) fn identity(b: &mut FunctionBuilder<'_>, object: Value, shape: Value) -> Value {
+    #[cfg(target_pointer_width = "64")]
+    {
+        let (none, done) = (b.create_block(), b.create_block());
+        let out = b.append_block_param(done, Type::I64);
+        let zero = b.iconst(Type::I64, 0);
+        let has = b.icmp(IntCC::Ne, shape, zero);
+        b.brif(has, done, &[shape], none, &[]);
+        b.switch_to_block(none);
+        let view = b.load(MemKind::I64, object, abi::VIEW_OFFSET as i32);
+        let token = b.load(MemKind::I64U32, view, offset_of!(abi::Direct, own_native) as i32);
+        let bit = b.iconst(Type::I64, abi::Lookup::TOKEN as i64);
+        let marked = b.binary(Bin::Bor, token, bit);
+        let given = b.icmp(IntCC::Ne, token, zero);
+        let marked = b.select(given, marked, zero);
+        b.jump(done, &[marked]);
+        b.switch_to_block(done);
+        out
+    }
+    #[cfg(not(target_pointer_width = "64"))]
+    { let _ = (b, object); shape }
+}
+
 /// The stack header and the record for the name `key` of the tables with the shape of `fields`, or control goes to
 /// `miss`.
 fn record(b: &mut FunctionBuilder<'_>, ctx: Value, fields: borrowed::Fields, name: Value, stores: bool, miss: Block) -> (Value, Value) {
@@ -227,18 +252,30 @@ pub(in super::super) fn probe(b: &mut FunctionBuilder<'_>, ctx: Value, shape: Va
     let high = b.binary(Bin::Ushr, mixed, shift);
     let mask = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, lookup_mask)));
     let index = b.binary(Bin::Band, high, mask);
-    let record = b.scaled_addr(first, index, std::mem::size_of::<abi::Lookup>() as i64);
-    let (kept_shape, kept_key) = (
-        b.load(MemKind::I64, record, field(offset_of!(abi::Lookup, shape))),
-        b.load(MemKind::I64, record, field(offset_of!(abi::Lookup, key))),
-    );
-    let tests = [
-        b.icmp(IntCC::Ne, shape, zero),
-        b.icmp(IntCC::Eq, shape, kept_shape),
-        b.icmp(IntCC::Eq, key, kept_key),
-    ];
-    let hit = emit::all(b, &tests);
+    let some = b.icmp(IntCC::Ne, shape, zero);
+    b.guard(some, miss);
+    let size = std::mem::size_of::<abi::Lookup>() as i64;
+    let is_it = |b: &mut FunctionBuilder<'_>, record: Value| {
+        let kept_shape = b.load(MemKind::I64, record, field(offset_of!(abi::Lookup, shape)));
+        let kept_key = b.load(MemKind::I64, record, field(offset_of!(abi::Lookup, key)));
+        let tests = [b.icmp(IntCC::Eq, shape, kept_shape), b.icmp(IntCC::Eq, key, kept_key)];
+        emit::all(b, &tests)
+    };
+    let (other, found) = (b.create_block(), b.create_block());
+    let record = b.append_block_param(found, Type::I64);
+    let at = b.scaled_addr(first, index, size);
+    let hit = is_it(b, at);
+    b.brif(hit, found, &[at], other, &[]);
+    b.switch_to_block(other);
+    // As `Lookup::beside` has it.
+    let one = b.iconst(Type::I64, 1);
+    let beside = b.binary(Bin::Bxor, index, one);
+    let beside = b.binary(Bin::Band, beside, mask);
+    let at = b.scaled_addr(first, beside, size);
+    let hit = is_it(b, at);
     b.guard(hit, miss);
+    b.jump(found, &[at]);
+    b.switch_to_block(found);
     (stack, record)
 }
 
@@ -353,6 +390,7 @@ fn emit_find(b: &mut FunctionBuilder<'_>, calls: Option<&Calls>) {
     let object = word_at(b, regs, on);
     let table = borrowed::object(b, object, miss);
     let fields = borrowed::fields(b, table, miss);
+    let fields = borrowed::Fields { shape: identity(b, table, fields.shape), ..fields };
     let (stack, record) = record(b, ctx, fields, name, false, miss);
 
     let (own, inherited, found) = (b.create_block(), b.create_block(), b.create_block());
