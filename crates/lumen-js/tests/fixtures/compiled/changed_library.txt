@@ -1,0 +1,5 @@
+5 2 2
+false false true
+7
+3
+TypeError

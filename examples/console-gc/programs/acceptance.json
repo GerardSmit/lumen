@@ -77,6 +77,14 @@
       "exceptions"
     ]
   },
+  "javascript/changed_library.js": {
+    "row": "Call functions of the library in loops while objects hold their namespaces, then replace and remove them, also in the middle of a loop.",
+    "groups": [
+      "calls",
+      "objects",
+      "exceptions"
+    ]
+  },
   "javascript/closures.js": {
     "row": "Create counters and memoized functions over captured lets, fresh per-iteration bindings versus shared var, curried calls. Variants: other step, deeper nesting.",
     "groups": [
