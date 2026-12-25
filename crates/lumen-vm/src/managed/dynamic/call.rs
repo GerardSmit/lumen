@@ -573,10 +573,11 @@ impl Context {
 
     /// Let `run` call `f` with `count` arguments any number of times in one activation, which every
     /// call leaves empty for the next. `None`, with nothing done, when `f` needs the general path.
-    pub(super) fn repeated<T>(&self, f: &Value, count: usize, run: impl FnOnce(&Repeated) -> Res<T>) -> Option<Res<T>> {
+    /// A function that takes a receiver gets `receiver`.
+    pub(super) fn repeated<T>(&self, f: &Value, receiver: &Value, count: usize, run: impl FnOnce(&Repeated) -> Res<T>) -> Option<Res<T>> {
         let state = self.state();
         let entry = self.direct_entry(f, None, u32::try_from(count).ok()?, true)?;
-        if entry.passes || entry.extra != 0 || state.constructing.get() || !state.named.borrow().is_nil() { return None; }
+        if entry.extra != 0 || state.constructing.get() || !state.named.borrow().is_nil() { return None; }
         // The word before the registers holds the closure, where a quick entry looks for it.
         let closure = state.top();
         let base = closure + 1;
@@ -593,7 +594,9 @@ impl Context {
             if !state.activations.borrow_mut().push(activation) { return self.exhausted(); }
             state.set_top(base + entry.size);
             hold(f.clone());
-            let calls = Repeated { ctx: self, f, base, size: entry.size, bound: entry.bound, body: entry.body, quick };
+            let calls = Repeated {
+                ctx: self, f, receiver: entry.passes.then_some(receiver), base, size: entry.size, bound: entry.bound, body: entry.body, quick,
+            };
             let result = run(&calls);
             if !matches!(result, Err(SUSPENDED)) {
                 // A quick entry leaves its arguments.
@@ -2191,6 +2194,31 @@ mod callback_tests {
     }
 
     #[test]
+    fn repeated_calls_give_a_method_its_receiver_and_leave_nothing() {
+        unsafe extern "C" fn first(_: *mut Context, base: *mut Word, _: u32) -> u32 {
+            // SAFETY: with_callback supplies four registers in the active context.
+            let r = unsafe { Regs::new(base) };
+            r.set(1, Value::NIL);
+            crate::aot_abi::RETURNED
+        }
+        with_callback(Rules::default(), abi::METHOD_BODY, first, |ctx, f| {
+            let this = ctx.new_text("a longer receiver").unwrap();
+            for receiver in [this.clone(), Value::NIL] {
+                let done = ctx.repeated(&f, &receiver, 1, |calls| {
+                    for i in 0..3 { assert!(calls.call(&[&Value::int(i)])?.same(&receiver)); }
+                    Ok(())
+                });
+                assert_eq!(done, Some(Ok(())));
+                cleared(ctx, 0, 1);
+            }
+        });
+        with_callback(Rules::default(), 0, echo, |ctx, f| {
+            f.change_function(|g| g.receiver = Value::NIL).unwrap();
+            assert!(ctx.repeated(&f, &Value::NIL, 1, |_| Ok(())).is_none());
+        });
+    }
+
+    #[test]
     fn callback_direct_shares_register_call_teardown() {
         with_callback(Rules::default(), abi::METHOD_BODY, echo, |ctx, f| {
             let mut cells = [Value::NIL, f, Value::int(23), Value::int(42), Value::int(7)];
@@ -2552,6 +2580,8 @@ mod numeric_tests {
 pub(super) struct Repeated<'a> {
     ctx: &'a Context,
     f: &'a Value,
+    /// What the function gets before the arguments, when it takes a receiver.
+    receiver: Option<&'a Value>,
     base: usize,
     size: usize,
     bound: usize,
@@ -2563,10 +2593,14 @@ impl Repeated<'_> {
     /// Call it with `args`, as many as [`Context::repeated`] was told.
     pub(super) fn call(&self, args: &[&Value]) -> Res<Value> {
         let ctx = self.ctx;
+        let given = || self.receiver.into_iter().chain(args.iter().copied());
         if args.iter().any(|v| v.tag() == abi::HOLE) {
-            return ctx.call_free(self.f, args.iter().map(|&v| v.clone()).collect());
+            let mut all = Vec::new();
+            if all.try_reserve(args.len() + 1).is_err() { return ctx.exhausted(); }
+            all.extend(given().cloned());
+            return ctx.call_value(self.f, all);
         }
-        for (i, &v) in args[..self.bound].iter().enumerate() {
+        for (i, v) in given().take(self.bound).enumerate() {
             // SAFETY: a register of the activation, which holds NIL.
             drop(unsafe { mem::replace(&mut *ctx.slot(self.base + i), v.clone()) });
         }

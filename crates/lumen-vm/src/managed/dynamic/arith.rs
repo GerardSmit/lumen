@@ -411,7 +411,7 @@ impl Context {
 
     /// Whether two values are equal, when their kinds alone tell how to answer that: no hook, conversion or
     /// other representation of either has a say.
-    fn plainly_equal(&self, a: &Value, b: &Value, strict: bool) -> Option<bool> {
+    pub(super) fn plainly_equal(&self, a: &Value, b: &Value, strict: bool) -> Option<bool> {
         let (ta, tb) = (a.tag(), b.tag());
         if ta == tb {
             match ta {

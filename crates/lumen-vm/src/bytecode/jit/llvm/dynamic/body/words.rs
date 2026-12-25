@@ -106,7 +106,7 @@ fn retained(b: &mut FunctionBuilder<'_>, src: Value, tag: Value) -> (Value, Valu
 
 /// The caller has proved that the vector contains this position or
 /// has reserved it for a new element.
-pub(super) fn element_at(b: &mut FunctionBuilder<'_>, view: Value, at: Value) -> Value {
+pub(in super::super) fn element_at(b: &mut FunctionBuilder<'_>, view: Value, at: Value) -> Value {
     let data = b.load(MemKind::I64, view, std::mem::offset_of!(abi::Direct, data) as i32);
     b.scaled_addr(data, at, i64::from(abi::WORD_BYTES))
 }
