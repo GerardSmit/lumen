@@ -767,7 +767,7 @@ impl<'m> World<'m> {
                 };
                 out.push((*dst, h));
             }
-            Op::Instance { dst, init: into, class, .. } | Op::FindInitializer { dst: into, class, .. } => {
+            Op::Instance { init: into, class, .. } | Op::FindInitializer { dst: into, class, .. } => {
                 let class = self.now(see(*class));
                 let h = match class {
                     Hint::Node(n) => self.read(Place::Init(n)),
