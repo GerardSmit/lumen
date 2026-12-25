@@ -2883,12 +2883,41 @@ impl Drop for Pending {
         // The functions the other thread looks into are dropped here, and not while it does.
         let start = lock(&self.at.start).take();
         if start.is_none() {
-            while !self.at.built.is_done() {
-                std::thread::yield_now();
+            let outdated = Outdated(self.at.clone());
+            if DEFERS.try_with(Cell::get).unwrap_or(false) && !self.at.built.is_done() {
+                // It counts in `FINISHED` once it is done, which has this thread look here.
+                let _ = OUTDATED.try_with(|o| o.borrow_mut().push(outdated));
             }
-            drop(self.at.built.take());
         }
     }
+}
+
+/// A compile that nobody waits for, and whose building thread may still look into functions of this one.
+struct Outdated(Arc<Underway>);
+
+impl Drop for Outdated {
+    fn drop(&mut self) {
+        while !self.0.built.is_done() {
+            std::thread::yield_now();
+        }
+        drop(self.0.built.take());
+    }
+}
+
+/// Drop the outdated compiles that are done, or `all` of them.
+fn drop_outdated(all: bool) {
+    let gone: Vec<Outdated> = OUTDATED.with_borrow_mut(|o| {
+        let (gone, stay) = std::mem::take(o).into_iter().partition(|p: &Outdated| all || p.0.built.is_done());
+        *o = stay;
+        gone
+    });
+    drop(gone);
+}
+
+/// Let this thread go on while a compile it gave up is still at work. Whoever says so calls
+/// [`forget_waiting`] before what its functions refer to goes.
+pub fn defer_outdated() {
+    DEFERS.set(true);
 }
 
 fn lock<T>(of: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -2905,6 +2934,9 @@ thread_local! {
     /// [`FINISHED`] when this thread last installed what was there.
     static LOOKED: Cell<u32> = const { Cell::new(0) };
     static WAITING: RefCell<Vec<Waiting>> = const { RefCell::new(Vec::new()) };
+    static OUTDATED: RefCell<Vec<Outdated>> = const { RefCell::new(Vec::new()) };
+    /// See [`defer_outdated`].
+    static DEFERS: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Whether there is code that this thread may wait for and did not look at.
@@ -2924,6 +2956,7 @@ pub(super) fn install_finished() {
 
 #[cold]
 fn poll_waiting() {
+    drop_outdated(false);
     let waiting = WAITING.with_borrow(Vec::clone);
     for (at, p, [poll, _]) in waiting {
         if !at.dropped.load(Ordering::Relaxed) {
@@ -2944,6 +2977,7 @@ pub fn forget_waiting() {
             unsafe { forget(p) };
         }
     }
+    drop_outdated(true);
 }
 
 /// Go on without the compile of `p` in flight.
@@ -5097,7 +5131,8 @@ fn compile_there(at: Arc<Underway>, cfg: native::Config, name: String, asked: Op
     if let Some(cut) = cut {
         cut.apply(&mut func);
     }
-    let func = Loan(Some(func));
+    let waits = hold.as_ref().is_some_and(|&(_, kept)| kept);
+    let func = Loan(Some(if waits { func.at_rest() } else { func }));
     let publish = Arc::new(publish);
     let (there, publish_best) = (at.clone(), publish.clone());
     let optimize: native::worker::Job = Box::new(move || {
