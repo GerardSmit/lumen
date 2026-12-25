@@ -77,7 +77,7 @@
 use crate::cfg::{rare_in_loop, Cfg, Loop};
 use crate::ir::*;
 use crate::licm::may_not_continue;
-use crate::opt::memory::{base_offset, cell_address, disjoint};
+use crate::opt::memory::{address, base_offset, cell_address, disjoint};
 use crate::told::{Found, Told, Ways, When, MAX_WAYS};
 pub(crate) use crate::told::Way;
 use lumen_common::fasthash::FastMap;
@@ -888,8 +888,11 @@ fn peel(
 
 /// The addresses off which `cond` reads memory that changes in the loop, into `out`. `inv`: whether
 /// a value stays the same in the loop. `seen`: the values looked at already, by value.
+/// What enters the loop at `h` for a value that changes in it was read ahead of the loop: the cells it
+/// is from go into `cells`.
 fn changing_reads(
-    func: &Function, cfg: &Cfg, inv: impl Fn(Value) -> bool, cond: Value, seen: &mut [bool], out: &mut Vec<Value>,
+    func: &Function, cfg: &Cfg, h: Block, inv: impl Fn(Value) -> bool, cond: Value, seen: &mut [bool], out: &mut Vec<Value>,
+    cells: &mut Vec<Cell>,
 ) {
     let mut work = vec![cond];
     while let Some(v) = work.pop() {
@@ -909,7 +912,12 @@ fn changing_reads(
                 for &p in &cfg.preds[b.index()] {
                     let t = func.terminator(p).expect("a predecessor ends in a branch");
                     let succ = func.inst(t).successors();
-                    work.extend(succ.iter().filter(|c| c.block == b).map(|c| c.args[k as usize]));
+                    let given = succ.iter().filter(|c| c.block == b).map(|c| c.args[k as usize]);
+                    if b == h && !cfg.dominates(h, p) {
+                        given.for_each(|a| cells_of(func, cfg, a, cells));
+                    } else {
+                        work.extend(given);
+                    }
                 }
             }
             ValueDef::Alias(_) => {}
@@ -917,14 +925,62 @@ fn changing_reads(
     }
 }
 
-/// Whether the address of the load `i`, or one it was read from, is in `reads`.
+/// A cell (see [`Function::set_cell`]): its class, and where it is from what base.
+type Cell = (AliasClass, Value, i64);
+
+/// Values looked at for the cells one is from, at most.
+const MAX_FROM: usize = 24;
+
+fn cell_of(func: &Function, i: Inst) -> Option<Cell> {
+    let InstData::Load { addr, offset, .. } = *func.inst(i) else { return None };
+    let class = func.mem_flags(i).class;
+    let size = func.cell(class);
+    let (base, at) = address(func, addr, offset, size);
+    (size > 1).then(|| (class, func.resolve(base), at.div_euclid(size)))
+}
+
+/// The cells that `v` was read from, by way of joins and pure instructions, into `cells`.
+fn cells_of(func: &Function, cfg: &Cfg, v: Value, cells: &mut Vec<Cell>) {
+    let mut all = vec![func.resolve(v)];
+    let mut next = 0;
+    while let Some(&v) = all.get(next) {
+        next += 1;
+        let mut add = |a: Value| {
+            let a = func.resolve(a);
+            if all.len() < MAX_FROM && !all.contains(&a) {
+                all.push(a);
+            }
+        };
+        match func.values[v.index()].def {
+            ValueDef::Result(i, _) => {
+                let data = func.inst(i);
+                if matches!(data, InstData::Load { .. }) {
+                    cells.extend(cell_of(func, i).filter(|c| !cells.contains(c)));
+                } else if data.is_pure() {
+                    data.for_each_arg(add);
+                }
+            }
+            ValueDef::Param(b, k) => {
+                for &p in &cfg.preds[b.index()] {
+                    let Some(t) = func.terminator(p) else { continue };
+                    func.inst(t).successors().iter().filter(|c| c.block == b).for_each(|c| add(c.args[k as usize]));
+                }
+            }
+            ValueDef::Alias(_) => {}
+        }
+    }
+}
+
+/// Whether the address of the load `i`, or one it was read from, is in `reads`, or it was read from one of
+/// `cells`: a test of what else is there (the tag over a payload) is what makes it an address.
 fn reads_off(
-    func: &Function, rep: &FastMap<Value, Value>, pick: &FastMap<Value, Vec<(Way, Value)>>, in_loop_val: &dyn Fn(Value) -> bool,
-    i: Inst, reads: &[Value],
+    func: &Function, cfg: &Cfg, rep: &FastMap<Value, Value>, pick: &FastMap<Value, Vec<(Way, Value)>>,
+    in_loop_val: &dyn Fn(Value) -> bool, i: Inst, reads: &[Value], cells: &[Cell],
 ) -> bool {
-    if reads.is_empty() {
+    if reads.is_empty() && cells.is_empty() {
         return false;
     }
+    let mut from = Vec::new();
     let mut seen: Vec<Value> = Vec::new();
     let mut work = Vec::new();
     func.inst(i).for_each_arg(|a| work.push(a));
@@ -935,16 +991,27 @@ fn reads_off(
         if reads.contains(&v) || reads.contains(&base) {
             return true;
         }
-        if seen.contains(&v) || !in_loop_val(v) {
+        if seen.contains(&v) {
             continue;
         }
         seen.push(v);
+        if !in_loop_val(v) {
+            if !cells.is_empty() {
+                cells_of(func, cfg, v, &mut from);
+            }
+            continue;
+        }
         match func.values[v.index()].def {
-            ValueDef::Result(d, _) => func.inst(d).for_each_arg(|a| work.push(a)),
+            ValueDef::Result(d, _) => {
+                if let Some((class, base, at)) = cell_of(func, d) {
+                    from.push((class, rep.get(&base).copied().unwrap_or(base), at));
+                }
+                func.inst(d).for_each_arg(|a| work.push(a));
+            }
             _ => work.extend(pick.get(&v).into_iter().flatten().map(|&(_, a)| a)),
         }
     }
-    false
+    from.iter().any(|c| cells.contains(c))
 }
 
 pub(crate) fn def_block(func: &Function, inst_block: &[Block], v: Value) -> Option<Block> {
@@ -1395,6 +1462,8 @@ fn plan_with(
         let mut merges: Vec<usize> = Vec::new();
         // Off which addresses the branches so far that vary tested memory that changes.
         let mut tested: Vec<Value> = Vec::new();
+        // The cells that what they test was read from ahead of the loop.
+        let mut cells: Vec<Cell> = Vec::new();
         let mut looked = vec![false; nv];
         for (k, &b) in order.iter().enumerate() {
             let mut clear = true;
@@ -1418,7 +1487,7 @@ fn plan_with(
                 let mut ok = clear
                     && (spine[k]
                         || func.mem_flags(i).stable
-                            && !reads_off(func, &rep, &pick, &in_loop_val, i, &tested)
+                            && !reads_off(func, cfg, &rep, &pick, &in_loop_val, i, &tested, &cells)
                             && !seen.needs_more(k, addr, &mut merges));
                 if clear && !ok {
                     if peeled[k].is_none() {
@@ -1435,7 +1504,7 @@ fn plan_with(
             let t = func.terminator(b).expect("a loop block ends in a branch");
             if let (InstData::Brif { cond, .. }, None) = (func.inst(t), fold[b.index()]) {
                 let before = tested.len();
-                changing_reads(func, cfg, |v| is_inv(&inv, v), *cond, &mut looked, &mut tested);
+                changing_reads(func, cfg, h, |v| is_inv(&inv, v), *cond, &mut looked, &mut tested, &mut cells);
                 for v in &mut tested[before..] {
                     *v = rep.get(v).copied().unwrap_or(*v);
                 }

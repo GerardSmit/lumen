@@ -3044,6 +3044,57 @@ fn version_runs_a_stable_load_only_under_conditions_that_are_out_of_sight() {
     assert!(loads_in_nine_iterations(&load_behind_a_condition_out_of_sight(true), env(4, 40), 48) <= 2);
 }
 
+/// `for i in 0..n { if [p] == 3 { a = [p+8]; [p] = 0; x = [a]; guard x == 7; acc += 9x + i } else { acc += 5 } }`:
+/// the tag of a cell says whether its payload is an address, and is cleared alone.
+fn load_behind_a_cleared_tag() -> Function {
+    let mut f = Function::new("version_tag", licm_sig());
+    let class = AliasClass(10);
+    f.set_cell(class, 16);
+    let cell = MemFlags::new(class).notrap();
+    licm_loop(
+        &mut f,
+        |_, _| vec![],
+        |b, p, i, _| {
+            let (inner, join) = (b.create_block(), b.create_block());
+            let v = b.append_block_param(join, Type::I64);
+            let tag = b.load_with(MemKind::I64, p, 0, cell);
+            let three = b.iconst(Type::I64, 3);
+            let is = b.icmp(IntCC::Eq, tag, three);
+            let five = b.iconst(Type::I64, 5);
+            b.brif(is, inner, &[], join, &[five]);
+            b.seal_block(inner);
+            b.switch_to_block(inner);
+            let a = b.load_with(MemKind::I64, p, 8, cell);
+            let zero = b.iconst(Type::I64, 0);
+            b.store_with(MemKind::I64, p, zero, 0, cell);
+            let x = b.load_with(MemKind::I64, a, 0, MemFlags::new(AliasClass::HEAP).stable());
+            guard_word(b, x, 7, join);
+            let nine = b.iconst(Type::I64, 9);
+            let y = b.binary(BinaryOp::Imul, x, nine);
+            let s = b.binary(BinaryOp::Iadd, y, i);
+            b.jump(join, &[s]);
+            b.seal_block(join);
+            b.switch_to_block(join);
+            v
+        },
+    );
+    f
+}
+
+#[test]
+fn version_keeps_a_load_behind_the_tag_of_its_address() {
+    let env = |tag: u8| {
+        move || {
+            let mut e = env();
+            (e.mem[0], e.mem[8], e.mem[48]) = (tag, 48, 7);
+            e
+        }
+    };
+    let f = load_behind_a_cleared_tag();
+    assert!(loads_in_nine_iterations(&f, env(3), 48) <= 1);
+    assert_eq!(loads_in_nine_iterations(&f, env(5), 48), 0);
+}
+
 /// `for i in 0..n { x = [p+24]; [p+16]:u8 = i; guard x == 0; acc += 9x + i }` over a class of
 /// its own.
 fn store_beside_a_load(cell: Option<u8>, shift: i64) -> Function {
