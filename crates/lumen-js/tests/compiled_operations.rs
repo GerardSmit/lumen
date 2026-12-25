@@ -36,6 +36,13 @@ macro_rules! programs {
     )*};
 }
 
+/// The program is also one of those that are compiled ahead of time.
+#[test]
+fn converted_arguments() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/converted_arguments.js");
+    check("converted_arguments", program, include_str!("fixtures/compiled/converted_arguments.txt"));
+}
+
 programs! {
     absent_fields added_elements argument_lists bound_functions chosen_elements converted_objects
     counted_as_numbers counted_results deep_objects element_searches inherited_names instances
