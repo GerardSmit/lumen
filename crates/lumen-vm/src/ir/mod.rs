@@ -31,9 +31,11 @@ pub mod settled;
 pub mod sharing;
 mod spaces;
 mod specialize;
+mod splice;
 #[cfg(all(test, feature = "aot-dynamic-lowering"))]
 mod tests;
 mod verify;
+mod walks;
 
 pub use build::{Binding, Builder, Label};
 pub use exits::{Cleanup, Ending};
@@ -588,11 +590,13 @@ impl Module {
         });
     }
 
-    /// Settle what the source declares, for the native runtime. Calls and functions settle how arguments that
+    /// Settle what the source declares, for the native runtime. Library methods that call a known function for each
+    /// element become loops. Calls and functions settle how arguments that
     /// are missing or left over arrive, and loops run the generators that only they step through. Functions get bodies for the types they
     /// expect. What classes declare is spelled out: the names of the fields, and the initializer that takes
     /// them from a table.
     pub fn declare(&mut self) {
+        walks::module(self);
         arguments::module(self);
         if !x("g") { generators::module(self); }
         specialize::module(self);

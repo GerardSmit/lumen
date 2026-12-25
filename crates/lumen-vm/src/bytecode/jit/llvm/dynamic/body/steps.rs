@@ -298,6 +298,47 @@ impl Lower<'_, '_, '_> {
         self.or(slow, ask)
     }
 
+    /// The test before a loop over what a library method goes over: see [`Op::RunsNative`].
+    pub(super) fn runs_native(&mut self, dst: u32, callee: u32, id: Intrinsic, on: Option<u32>) -> Result<(), String> {
+        let ask = |l: &mut Self| l.call(Service::RunsNative, dst, callee, on.map_or(0, |r| r + 1), id as u32);
+        if self.cold() { return ask(self); }
+        let [other, no, done] = std::array::from_fn(|_| self.b.create_block());
+        let native = self.has_tag(callee, abi::NATIVE);
+        self.check(native, no);
+        let bits = self.bits(MemKind::I64, callee);
+        let method = if on.is_some() { abi::NATIVE_METHOD } else { 0 };
+        let wanted = self.b.iconst(Type::I64, (method | id as u64) as i64);
+        let same = self.b.icmp(IntCC::Eq, bits, wanted);
+        self.check(same, no);
+        if let Some(on) = on {
+            let view = self.view(on, no);
+            self.even(view, true, other);
+            let shape = self.b.load(MemKind::I64, view, std::mem::offset_of!(abi::Direct, shape) as i32);
+            let [open, frozen] = [false, true].map(|frozen| {
+                let plain = self.b.iconst(Type::I64, abi::library_shape(abi::LIST, true, frozen) as i64);
+                self.b.icmp(IntCC::Eq, shape, plain)
+            });
+            let plain = self.b.binary(Bin::Bor, open, frozen);
+            self.check(plain, other);
+        }
+        let yes = self.int(1);
+        self.store_flag(dst, yes)?;
+        self.b.jump(done, &[]);
+        self.b.switch_to_block(no);
+        self.known.clear();
+        let zero = self.int(0);
+        self.store_flag(dst, zero)?;
+        self.b.jump(done, &[]);
+        // A map or set, or a list with names of its own.
+        self.b.switch_to_block(other);
+        self.known.clear();
+        ask(self)?;
+        self.b.jump(done, &[]);
+        self.b.switch_to_block(done);
+        self.known.clear();
+        Ok(())
+    }
+
     /// How many arguments the running call gave after the parameters.
     pub(super) fn rest_count(&mut self, dst: u32) -> Result<(), String> {
         use std::mem::offset_of;

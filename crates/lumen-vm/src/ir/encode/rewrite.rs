@@ -29,6 +29,7 @@ pub(in crate::ir) fn regs_mut(op: &mut Op, f: &mut dyn FnMut(&mut Reg)) {
             if let Operand::Reg(r) = rhs { f(r); }
         }
         Op::Compare { dst, lhs, rhs, .. } => { f(dst); f(lhs); f(rhs); }
+        Op::RunsNative { dst, callee, on, .. } => { f(dst); f(callee); if let Some(on) = on { f(on); } }
         Op::Concat { dst, parts } => { f(dst); parts.iter_mut().for_each(f); }
         Op::Format { dst, src, spec, .. } => { f(dst); f(src); if let Some(s) = spec { f(s); } }
         Op::GetIndex { dst, on, key } => { f(dst); f(on); f(key); }

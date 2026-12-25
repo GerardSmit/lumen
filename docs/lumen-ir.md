@@ -90,7 +90,7 @@ Branch targets are positions in `code`. While a function is written, they are la
 | Values | `Const` `Copy` `Clear` |
 | Shared variables | `NewCell` `GetCell` `SetCell` `GetCapture` `GetCapturedCell` `SetCapturedCell` `Closure` |
 | Globals | `GetGlobal` `SetGlobal` |
-| Arithmetic | `Binary` `Negate` `Invert` `Truth` `Compare` `IsKind` `Convert` `Increment` `Length` `Concat` `Format` |
+| Arithmetic | `Binary` `Negate` `Invert` `Truth` `Compare` `IsKind` `RunsNative` `Convert` `Increment` `Length` `Concat` `Format` |
 | Access | `GetIndex` `SetIndex` `GetField` `SetField` `GetPath` `GetHostField` `GetPrivate` `SetPrivate` `Method` `Delete` `Contains` `GetSlice` `SetSlice` `GetParent` `Define` `Accessor` |
 | Containers and objects | `New` `NewObject` `NewClass` `NewSized` `NewFilled` `NewRepeated` `UseLayout` `Append` `Extend` `SetRun` `CopyValue` `GetPrototype` `SetPrototype` `InstanceOf` |
 | Calls | `Call` `TailCall` `CallList` `Construct` `Initialize` `Return` `Varargs` `RestList` `ArgCount` `RestCount` `NewTarget` `Running` |
@@ -601,7 +601,13 @@ elsewhere (a branch target or a handler), and writes of registers that a debugge
 | Typed forms | `Binary` of `Add` or `Sub` with a small whole constant on an `Int`, `Int32` or `Num` of the same kind is `Op::Increment`. `Truth` of a `Bool` and `Convert` to its own type are `Copy` |
 | Dead operations | An operation without effects whose results are never read goes. Only constants, copies, closures and cells, and arithmetic, comparison and conversion on operands whose types make them unable to fail |
 
-`ir/arguments.rs` settles missing and extra arguments when `Module::declare` runs. A call known to run one
+`ir/walks.rs` comes first when `Module::declare` runs. A call of a declared method that calls a function for each
+element (`ListFind`, `ListMap`, `ListReduce`, `MapForEach`, ...) becomes a loop with an ordinary call in it when the
+function is known. `RunsNative` tests before the loop that the receiver is an ordinary container and the method
+that of the library; otherwise the call happens as it was written. This is for operations that follow
+`LIVE_CALLBACK_ITEMS`. `ir/splice.rs` has what this and the next passes share to put code in the place of an operation.
+
+`ir/arguments.rs` settles missing and extra arguments next. A call known to run one
 function passes the constant defaults of the arguments it lacks. A function that only reads the length and
 elements at known positions of its `RestList` reads them with `RestCount` and `Varargs` instead.
 
@@ -686,7 +692,7 @@ Operations with no core instruction, which every language has to write through `
 `Accessor`, `GetPath`, `GetHostField`, `GetPrivate`, `SetPrivate`, `New`, `NewSized`, `NewObject`, `NewClass`, `UseLayout`, `NewFilled`, `NewRepeated`, `Append`, `Extend`, `SetRun`,
 `CopyValue`, `GetPrototype`, `SetPrototype`, `InstanceOf`, `CallList`, `Construct`, `RestList`, `ArgCount`, `RestCount`,
 `NewTarget`, `Iterate`, `Next`, `Unpack`, `CloseIterator`, `IterateAsync`, `NextAsync`, `CloseAsync`, `Throw`,
-`Fail`, `CheckSet`, `Await`, `Delegate`, `Library`, `BranchNil`, `BranchGiven`, an unproven `Typed`, and these forms of
+`Fail`, `CheckSet`, `Await`, `Delegate`, `Library`, `BranchNil`, `BranchGiven`, `RunsNative`, an unproven `Typed`, and these forms of
 core operations: `Call` and `TailCall` with a receiver, `GetCell` with `unset`, `GetGlobal` with `optional`, `Binary` of a
 bitwise operator, `Compare` and `BranchCompare` of `Same` and `Strict`. `Binary { in_place }` is written as the
 ordinary instruction; a language that needs the difference finds it through `Placed::main`.

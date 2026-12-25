@@ -604,7 +604,7 @@ impl<'m> World<'m> {
                 let h = match see(*src) { h @ Hint::Is(Type::Num | Type::Int | Type::Int32) => h, _ => usual };
                 out.push((*dst, h));
             }
-            Op::Truth { dst, .. } | Op::Compare { dst, .. } | Op::IsKind { dst, .. } | Op::Contains { dst, .. } | Op::InstanceOf { dst, .. }
+            Op::Truth { dst, .. } | Op::Compare { dst, .. } | Op::IsKind { dst, .. } | Op::RunsNative { dst, .. } | Op::Contains { dst, .. } | Op::InstanceOf { dst, .. }
             | Op::Delete { existed: dst, .. } => out.push((*dst, Hint::Is(Type::Bool))),
             Op::Convert { dst, to, .. } => out.push((*dst, Some(infer::convert_type(*to)).filter(|t| *t != Type::Any).map_or(Hint::Any, Hint::Is))),
             Op::Length { dst, .. } | Op::ArgCount { dst } | Op::RestCount { dst } => out.push((*dst, count)),

@@ -7,9 +7,9 @@
 //!
 //! The generator must not be able to tell: its body reads nothing about its call or its closure, no trace shows
 //! its frame, and no handler is active where it yields, so closing it runs none of its code.
-use super::arguments::replace_with;
 use super::encode::regs_mut;
 use super::live::{entered, pads, Ends};
+use super::splice::replace_with;
 use super::{fit, infer, opt, successors, Args, Compare, Const, Flow, FuncId, Function, Inst, Intrinsic, Kinds, Module, Op, Over, Reg, Results, Rules, Spread, Type};
 use crate::aot_abi::dynamic as abi;
 use std::collections::BTreeSet;

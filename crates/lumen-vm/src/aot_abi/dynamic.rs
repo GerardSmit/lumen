@@ -1261,6 +1261,9 @@ services! {
     Compare = 8, "aot-dynamic", lumen_d1_compare, ANY;
     /// `R(a) = BOOL(kind(R(b)) in imm != (c != 0))`, see `ir::Op::IsKind`.
     IsKind = 14, "aot-dynamic", lumen_d1_is_kind, PURE;
+    /// `R(a) = BOOL(a call of R(b) runs the library function imm)`. With `c` set, `R(b)` was found on
+    /// `R(c - 1)`: see `ir::Op::RunsNative`.
+    RunsNative = 15, "aot-dynamic", lumen_d1_runs_native, PURE;
     /// `R(a) = length of R(b)`.
     Len = 9, "aot-dynamic", lumen_d1_len, ANY;
     /// `R(a) = R(b) .. R(b+1) .. ... .. R(c)`, formatted and joined once.

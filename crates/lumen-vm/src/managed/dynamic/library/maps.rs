@@ -249,6 +249,22 @@ fn write(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         }
         I::MapForEach => {
             let f = arg(args, 1);
+            // Entries that the function adds or removes meanwhile count.
+            if ctx.rules().has(Rules::LIVE_CALLBACK_ITEMS) {
+                if let Some(it) = ctx.iterate_entries(&m)? {
+                    let walk = |visit: &dyn Fn(&Value, &Value) -> Res<Value>| -> Res<Value> {
+                        while let Some(item) = ctx.advance(&it)? {
+                            let (k, v) = entry(ctx, &item)?;
+                            visit(&k, &v)?;
+                        }
+                        Ok(Value::NIL)
+                    };
+                    let given = super::accepted(ctx, &f, 3);
+                    let all = ctx.repeated(&f, &Value::NIL, given, |calls| walk(&|k, v| calls.call(&[v, k, &m][..given])));
+                    if let Some(done) = all { return done; }
+                    return walk(&|k, v| call_with(ctx, &f, &[v.clone(), k.clone(), m.clone()]));
+                }
+            }
             // The key of a member of a set is the member.
             let entries: Vec<(Value, Value)> = if m.table_kind() == Some(abi::SET) {
                 snapshot(ctx, &m)?.into_iter().map(|v| (v.clone(), v)).collect()

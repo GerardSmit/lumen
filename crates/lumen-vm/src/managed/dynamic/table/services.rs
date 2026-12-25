@@ -538,7 +538,38 @@ service! {
         ctx.set_field(&r.get(b), name, value)
     }
 
+    fn lumen_d1_runs_native(ctx, r, a, b, c, imm) {
+        let word = r.word(b);
+        let method = if c == 0 { 0 } else { abi::NATIVE_METHOD };
+        let runs = word.tag == abi::NATIVE && word.bits == method | u64::from(imm) && (c == 0 || {
+            let on = r.get(c - 1);
+            let plain = on.read_table(|t| (t.kind, t.proto.is_nil() && t.linear.is_empty() && (t.kind != abi::LIST || t.bare())));
+            match plain {
+                Some((abi::LIST, plain)) => plain,
+                // The loop iterates it, which the program can have changed for all of them.
+                Some((abi::MAP | abi::SET, true)) => [abi::Hook::Iterate, abi::Hook::Next].into_iter().all(|h| ctx.hook(&on, h).is_none()),
+                _ => false,
+            }
+        });
+        r.set(a, Value::bool(runs));
+        Ok(())
+    }
+
     fn lumen_d1_append(ctx, r, a, b, c, imm) {
+        if c == 1 && imm == 0 {
+            let value = r.get(b);
+            let takes = |t: &Table| t.kind == abi::LIST && !t.frozen();
+            let added = r.get(a).with_elements(takes, |items| {
+                let fits = items.try_reserve(1).is_ok();
+                if fits { items.push(value); }
+                fits
+            });
+            match added {
+                Some(true) => return Ok(()),
+                Some(false) => return ctx.exhausted(),
+                None => {}
+            }
+        }
         let mut values = r.list(ctx, b, c)?;
         if imm != 0 { take_pack(ctx, &mut values)?; }
         ctx.t_append(&r.get(a), values)

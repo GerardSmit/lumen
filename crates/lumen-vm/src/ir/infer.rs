@@ -1497,6 +1497,10 @@ impl Fun<'_> {
             // Tests and comparisons by identity give nothing away. A function counts as let out anyway.
             Op::Truth { src: r, .. } | Op::IsKind { src: r, .. } | Op::Branch { test: r, .. } | Op::BranchNil { test: r, .. }
             | Op::CheckSet { src: r, .. } | Op::Release { src: r } | Op::Typed { reg: r, .. } => self.escape(func(*r)),
+            Op::RunsNative { callee, on, .. } => {
+                self.escape(func(*callee));
+                if let Some(on) = on { self.escape(func(*on)); }
+            }
             Op::Compare { op: Compare::Strict | Compare::Same, lhs, rhs, .. } | Op::BranchCompare { op: Compare::Strict | Compare::Same, lhs, rhs, .. } => {
                 self.escape(func(*lhs));
                 self.escape(func(*rhs));
@@ -1795,7 +1799,7 @@ impl Fun<'_> {
             Op::Invert { dst, src } => {
                 if let Some(t) = invert_type(rules, st.ty(*src)) { out.push((*dst, Slot::Is(t))); }
             }
-            Op::Truth { dst, .. } | Op::Contains { dst, .. } => out.push((*dst, Slot::Is(Type::Bool))),
+            Op::Truth { dst, .. } | Op::Contains { dst, .. } | Op::RunsNative { dst, .. } => out.push((*dst, Slot::Is(Type::Bool))),
             Op::IsKind { dst, src, kinds, negate } => {
                 out.push((*dst, Slot::Is(Type::Bool)));
                 let ty = [Type::Bool, Type::Text].into_iter().find(|t| type_kind(*t).is_some_and(|k| *kinds == Kinds::of(&[k])));
