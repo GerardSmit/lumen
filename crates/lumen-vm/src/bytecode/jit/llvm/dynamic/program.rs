@@ -335,9 +335,11 @@ impl Compiler {
         ir::classes::shorten(&mut program);
         ir::natives::module(&mut program);
         ir::attempts::module(&mut program);
+        ir::branches::module(&mut program);
         ir::copies::module(&mut program);
         program.fit();
         ir::copies::module(&mut program);
+        ir::branches::module(&mut program);
         phases.end("prepare");
         if std::env::var_os("LUMEN_VM_JIT_LOG").is_some() { eprintln!("[llvm] program\n{program}"); }
         let mut types = ir::infer::module(&program);

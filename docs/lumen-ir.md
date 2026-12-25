@@ -18,6 +18,7 @@ Lumen IR. Everything after it is written once and cannot tell which language a p
 | Bodies of functions and generators in place of their calls | `crates/lumen-vm/src/ir/inline.rs`, `generators.rs`, `splice.rs` |
 | Parts of tables, closures and cells in registers | `crates/lumen-vm/src/ir/scalars.rs` |
 | Copies of registers, constants and captured variables | `crates/lumen-vm/src/ir/copies.rs` |
+| Tests whose outcome is known, and jumps | `crates/lumen-vm/src/ir/branches.rs` |
 | What registers are expected to hold, without a promise | `crates/lumen-vm/src/ir/expect.rs` |
 | Uses of the library that are known before the program runs | `crates/lumen-vm/src/ir/spaces.rs`, `resolve.rs` |
 | IR to bytecode, for the interpreter and the JIT | `crates/lumen-vm/src/ir/encode.rs`, `encode/` |
@@ -669,9 +670,15 @@ the tags it does not know and asks the service otherwise.
 
 `ir/copies.rs` runs before and after `Module::fit` for native output. A read of a copy, or of a constant or captured
 variable that another register holds too, reads the first one, over blocks. A value that is made only to be copied is made
-in its place. `fit` gives all calls of a function the same registers, so its copies can only go after it. Three things
+in its place, on every way to the copy, and read there until then. `fit` gives all calls of a function the same registers, so its copies can only go after it. Three things
 stay copies, because the lowering looks for them in front of a call: numbers that are arguments, what follows directly
 on a lookup, a new table or a closure for the call, and the last two of a call.
+
+`ir/branches.rs` runs before and after those two, for native output. A branch tells what a register holds on both ways: nil, null,
+a hole, something that counts as true. Later tests of that go one way. The tests for missing arguments in bodies
+that were put in place of calls go where the value cannot be a hole. A test that only the next branch reads becomes part of it,
+and jumps go where they lead in the end. What counts as true is only kept where no hook and no table without
+elements can change it.
 
 `ir/generators.rs` follows. Where a loop, a list being built or an assignment to several registers is all that
 steps through the result of a call known to run one generator, the body of the generator runs in the function

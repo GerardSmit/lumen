@@ -13,6 +13,8 @@ mod assigned;
 pub(crate) mod attempts;
 #[cfg(feature = "aot-dynamic-lowering")]
 mod joins;
+#[cfg(feature = "aot-dynamic-lowering")]
+pub(crate) mod branches;
 mod build;
 #[cfg(feature = "aot-dynamic-lowering")]
 pub(crate) mod classes;
