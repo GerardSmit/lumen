@@ -100,8 +100,7 @@ pub(super) fn spares(
     f: &Function, flags: &MemFlags, (addr, offset, kind): (Value, i64, MemKind), other: (Value, i64, MemKind, AliasClass),
 ) -> bool {
     let class = flags.class;
-    flags.is_fresh() && other.0 != addr
-        || class.is_known() && other.3.is_known() && !class.may_alias(other.3)
+    class.is_known() && other.3.is_known() && !class.may_alias(other.3)
         || other.0 == addr && disjoint(f.value_type(addr), offset, kind.bytes(), f.cell(class), other.1, other.2.bytes())
 }
 

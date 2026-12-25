@@ -1834,7 +1834,7 @@ fn place(
     });
     let put = |fb: &mut FunctionBuilder, k: usize, w: IrValue| {
         let flags = if k == 0 { super::mem::rc() } else { (placed.memory)(8 * k) };
-        fb.store_with(MemKind::I64, at, w, 8 * k as i32, flags.fresh());
+        fb.store_with(MemKind::I64, at, w, 8 * k as i32, flags);
     };
     for (k, &word) in made.head.iter().enumerate() {
         let w = match (word, &shaped) {

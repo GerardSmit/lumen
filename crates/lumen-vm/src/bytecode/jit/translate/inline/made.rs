@@ -752,7 +752,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     }
 
     /// The unmade things that `v` is made of, and `v` if it is one.
-    fn unmade_in(&self, s: &State, v: Iv) -> Option<Vec<Iv>> {
+    pub(super) fn unmade_in(&self, s: &State, v: Iv) -> Option<Vec<Iv>> {
         let (mut found, mut more): (Vec<Iv>, Vec<Iv>) = (Vec::new(), vec![v]);
         while let Some(v) = more.pop() {
             let v = s.now(v)?;

@@ -1,0 +1,2 @@
+function f16(n){let p={x:0,k:null};let q=null;let r={x:1,k:null};let e=0;for(let i=0;i<n;i++){if(q!==null&&q.k===p)e+=2;q={x:q===null?0:1,k:null};if(r!==null)e=(e+(r.x|0))%100003;for(let z=0;z<3;z++){if(i>60)p={x:p===null?0:1,k:null};else r={x:r===null?0:1,k:null};}if(p!==null&&p.k===p)e+=2;if(r!==null)e=(e+(r.x|0))%100003;}return e+' '+p.x+q.x+r.x;}
+let v;for(let t=0;t<2500;t++)v=f16(6+t%19);v+' '+f16(900);

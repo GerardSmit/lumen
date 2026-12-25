@@ -450,9 +450,6 @@ pub enum StoreTo {
     /// removing an unchanged or completely overwritten write, never moving
     /// the store across a guard or omitting a barrier.
     Writeback,
-    /// Memory that was given out after everything read so far was: no other address that is known by then
-    /// leads there.
-    Fresh,
 }
 
 /// What the optimizer may assume about a load or store; the default assumes nothing.
@@ -537,17 +534,8 @@ impl MemFlags {
         self
     }
 
-    pub fn fresh(mut self) -> MemFlags {
-        self.store = StoreTo::Fresh;
-        self
-    }
-
     pub fn is_writeback(self) -> bool {
         self.store == StoreTo::Writeback
-    }
-
-    pub fn is_fresh(self) -> bool {
-        self.store == StoreTo::Fresh
     }
 
     pub fn length(mut self) -> MemFlags {
@@ -583,9 +571,6 @@ impl fmt::Display for MemFlags {
         }
         if self.stable {
             write!(f, " stable")?;
-        }
-        if self.is_fresh() {
-            write!(f, " fresh")?;
         }
         if self.length {
             write!(f, " length")?;
@@ -1721,7 +1706,6 @@ impl Function {
     /// The memory `inst` may write that something was read from before.
     pub fn writes(&self, inst: Inst) -> AliasSet {
         match self.inst(inst) {
-            InstData::Store { .. } if self.mem_flags(inst).is_fresh() => AliasSet::NONE,
             InstData::Store { .. } => AliasSet::of(self.mem_flags(inst).class),
             InstData::Call { .. } | InstData::CallIndirect { .. } => self.call_effects(inst).writes,
             _ => AliasSet::NONE,
