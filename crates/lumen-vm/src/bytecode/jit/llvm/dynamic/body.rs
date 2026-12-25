@@ -3029,6 +3029,10 @@ impl Lower<'_, '_, '_> {
                 let (count, open) = counted(r(callee) + 1, args);
                 let passes = if receiver.is_some() { abi::RECEIVER } else { 0 };
                 let hands = self.args_end(*callee, args) && self.ends.ends(self.pc, *callee);
+                if self.build.one_result {
+                    self.call_function(r(callee), count, passes | 2, open, hands)?;
+                    return self.return_values(r(callee), 2, 0);
+                }
                 self.call_function(r(callee), count, passes, open, hands)?;
                 return self.return_values(r(callee), 0, r(callee));
             }

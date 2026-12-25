@@ -297,33 +297,39 @@ fn signature() -> Signature {
 }
 
 /// The caller proved PACKED_VIEW. Read a complete tagged source, or
-/// require a scalar destination. Everything that can miss precedes any
-/// write, so the original service always sees the unmodified registers.
+/// require a destination that is not the last owner of what it holds, which
+/// may be the view. Everything that can miss precedes any write, so the
+/// original service always sees the unmodified registers.
 fn emit_helper(b: &mut FunctionBuilder<'_>, mode: Access) {
     let entry = b.create_entry_block();
     let args = b.block_params(entry);
     let (view, index, slot) = (args[0], args[1], args[2]);
     let bail = b.create_block();
     let tag = b.load(MemKind::I32, slot, abi::TAG_OFFSET as i32);
+    let bits = b.load(MemKind::I64, slot, abi::BITS_OFFSET as i32);
+    let reference = b.iconst(Type::I32, i64::from(abi::REF));
     let src = if mode == Access::Write {
-        let bits = b.load(MemKind::I64, slot, abi::BITS_OFFSET as i32);
         Some(widen_number(b, tag, bits, true, bail))
     } else {
-        let reference = b.iconst(Type::I32, i64::from(abi::REF));
-        let plain = b.icmp(IntCC::Ult, tag, reference);
-        b.guard(plain, bail);
         None
     };
     let done = packed_access(b, view, index, src, mode == Access::ReadTagged, None, bail);
     b.switch_to_block(done);
     if mode != Access::Write {
-        let result = b.block_params(done);
-        let value = result[0];
+        let result = b.block_params(done).to_vec();
+        let (held, value) = (tag, result[0]);
         let (tag, mem) = if mode == Access::ReadTagged {
             (result[1], MemKind::I64)
         } else {
             (b.iconst(Type::I32, i64::from(abi::NUM)), MemKind::F64)
         };
+        let (counted, ready) = (b.create_block(), b.create_block());
+        let plain = b.icmp(IntCC::Ult, held, reference);
+        b.brif(plain, ready, &[], counted, &[]);
+        b.switch_to_block(counted);
+        super::super::super::direct::drop_shared(b, bits, bail);
+        b.jump(ready, &[]);
+        b.switch_to_block(ready);
         let zero = b.iconst(Type::I32, 0);
         b.store(MemKind::I32, slot, tag, abi::TAG_OFFSET as i32);
         b.store(MemKind::I32, slot, zero, abi::AUX_OFFSET as i32);
@@ -531,6 +537,29 @@ mod tests {
     }
 
     #[test]
+    fn a_packed_read_lets_go_of_a_shared_object_and_leaves_a_last_owner() {
+        const OBJECT: u64 = 320;
+        for mode in [Access::ReadTagged, Access::ReadDouble] {
+            let f = helper(mode);
+            for (owners, taken) in [(3u64, true), (1, false)] {
+                let mut env = view(abi::ELEM_F64);
+                env.store(OBJECT, 4, owners);
+                env.store(SLOT, 4, u64::from(abi::REF));
+                env.store(SLOT + u64::from(abi::BITS_OFFSET), 8, OBJECT);
+                let before = env.mem.clone();
+                assert_eq!(hit(&f, &mut env, 0), taken);
+                if taken {
+                    assert_eq!(env.load(OBJECT, 4), owners - 1);
+                    assert_eq!(env.load(SLOT, 4), u64::from(abi::NUM));
+                } else {
+                    assert_eq!(env.mem, before);
+                }
+                assert!(!hit(&f, &mut env, 3), "past the end");
+            }
+        }
+    }
+
+    #[test]
     fn dynamic_packed_reads_use_the_current_backing_and_result_policy() {
         let read = helper(Access::ReadTagged);
         let double = helper(Access::ReadDouble);
@@ -702,6 +731,8 @@ mod tests {
         assert_eq!(env.load(DATA + 9, 1), 255);
         assert!(!hit(&write, &mut env, 3));
         env.store(SLOT, 4, u64::from(abi::REF));
+        env.store(SLOT + 8, 8, 320);
+        env.store(320, 4, 1);
         assert!(!hit(&read, &mut env, 1));
         assert!(!hit(&write, &mut env, 1));
         env.store(SLOT, 4, u64::from(abi::INT));

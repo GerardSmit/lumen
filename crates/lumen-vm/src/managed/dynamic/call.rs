@@ -553,6 +553,29 @@ impl Context {
         Some(result.map(|first| first.unwrap_or_else(|| self.first_result())))
     }
 
+    /// Let `run` call `f` with `count` arguments any number of times in one activation, which every
+    /// call leaves empty for the next. `None`, with nothing done, when `f` needs the general path.
+    pub(super) fn repeated<T>(&self, f: &Value, count: usize, run: impl FnOnce(&Repeated) -> Res<T>) -> Option<Res<T>> {
+        let state = self.state();
+        let entry = self.direct_entry(f, None, u32::try_from(count).ok()?, true)?;
+        if entry.passes || entry.extra != 0 || state.constructing.get() || !state.named.borrow().is_nil() { return None; }
+        let base = state.top();
+        if !self.stack_reaches(base + entry.size) { return None; }
+        #[cfg(feature = "aot-fiber")]
+        let _boundary = self.native_boundary();
+        Some(self.with_native_depth(|| {
+            let activation = Activation {
+                function: f.clone(), target: Value::NIL, base: base as u32, varargs: 0, given: entry.given as u32, info: entry.info, site: [0, 0],
+            };
+            if !state.activations.borrow_mut().push(activation) { return self.exhausted(); }
+            state.set_top(base + entry.size);
+            let calls = Repeated { ctx: self, f, base, size: entry.size, bound: entry.bound, body: entry.body };
+            let result = run(&calls);
+            if !matches!(result, Err(SUSPENDED)) { self.pop_frame(result.is_ok()); }
+            result
+        }))
+    }
+
     /// Enter an already checked, unbound closure. No input slice or caller
     /// register is used as the frame. Only arguments bound by the body are copied.
     fn direct_frame<T>(
@@ -732,7 +755,11 @@ impl Context {
         let word = r.word(a);
         let state = self.state();
         let same = state.calls.borrow().get(site)
-            .filter(|s| word.tag == abi::REF && s.function.tag() == abi::REF && s.function.word().bits == word.bits)
+            .filter(|s| word.tag == abi::REF && s.function.tag() == abi::REF
+                && (s.function.word().bits == word.bits || s.entry.is_some_and(|e| {
+                    // Another closure of the same function is entered as this one is.
+                    r.peek(a, |f| f.with_function(Function::direct_index)).flatten() == Some(e.info)
+                })))
             .map(|s| (s.entry, s.conversion_epoch));
         match same {
             Some((Some(entry), _)) => return self.enter_direct(r, a, want, entry),
@@ -2410,5 +2437,46 @@ mod numeric_tests {
             assert_eq!(ctx.state().pack.borrow()[0].word(), Word::int(9));
             assert_eq!(r.word(1), Word::native(I::Sqrt as u32));
         });
+    }
+}
+
+/// Calls of one closure in one activation, see [`Context::repeated`].
+pub(super) struct Repeated<'a> {
+    ctx: &'a Context,
+    f: &'a Value,
+    base: usize,
+    size: usize,
+    bound: usize,
+    body: Body,
+}
+
+impl Repeated<'_> {
+    /// Call it with `args`, as many as [`Context::repeated`] was told.
+    pub(super) fn call(&self, args: &[&Value]) -> Res<Value> {
+        let ctx = self.ctx;
+        if args.iter().any(|v| v.tag() == abi::HOLE) {
+            return ctx.call_free(self.f, args.iter().map(|&v| v.clone()).collect());
+        }
+        for (i, &v) in args[..self.bound].iter().enumerate() {
+            // SAFETY: a register of the activation, which holds NIL.
+            drop(unsafe { mem::replace(&mut *ctx.slot(self.base + i), v.clone()) });
+        }
+        ctx.clear_pack();
+        match ctx.enter_body(self.body, self.base, 0) {
+            crate::aot_abi::RETURNED => {
+                // SAFETY: register 0 of the activation; the body cleared the others.
+                let value = unsafe { mem::replace(&mut *ctx.slot(self.base), Value::NIL) };
+                ctx.clear_pack();
+                Ok(value)
+            }
+            OK => {
+                for i in self.base..self.base + self.size {
+                    // SAFETY: inside the activation, and no reference points into it now.
+                    drop(unsafe { mem::replace(&mut *ctx.slot(i), Value::NIL) });
+                }
+                Ok(ctx.first_result())
+            }
+            status => Err(status),
+        }
     }
 }

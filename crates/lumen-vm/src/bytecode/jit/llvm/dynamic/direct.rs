@@ -128,6 +128,38 @@ pub(super) fn release(b: &mut FunctionBuilder<'_>, clear: FuncRef, ctx: Value, r
     b.switch_to_block(done);
 }
 
+/// Whether the object `bits` is `identical` to the closure `function` that a site learned, or another
+/// one of the same function: all that `record` says is the same for each of those.
+fn same_function(b: &mut FunctionBuilder<'_>, identical: Value, function: Value, record: Value, bits: Value) -> Value {
+    let [ask, look, done] = std::array::from_fn(|_| b.create_block());
+    let same = b.append_block_param(done, Type::I32);
+    let (yes, no) = (b.iconst(Type::I32, 1), b.iconst(Type::I32, 0));
+    b.brif(identical, done, &[yes], ask, &[]);
+    b.switch_to_block(ask);
+    let view = b.load(MemKind::I64, bits, abi::VIEW_OFFSET as i32);
+    let (one, zero) = (b.iconst(Type::I64, 1), b.iconst(Type::I64, 0));
+    // A cell has an odd view, and an identity alone is odd too.
+    let either = b.binary(Bin::Bor, function, view);
+    let aligned = b.binary(Bin::Band, either, one);
+    let tests = [b.icmp(IntCC::Ne, view, zero), b.icmp(IntCC::Ne, function, zero), b.icmp(IntCC::Eq, aligned, zero)];
+    let known = emit::all(b, &tests);
+    b.brif(known, look, &[], done, &[no]);
+    b.switch_to_block(look);
+    let marker = b.load(MemKind::I64, view, field(offset_of!(abi::Direct, length)));
+    let info = b.load(MemKind::I64U32, record, field(offset_of!(abi::Site, info)));
+    let unit = b.iconst(Type::I64, 32);
+    let unit = b.binary(Bin::Ushr, marker, unit);
+    let low = b.convert(ConvOp::Wrap, Type::I32, marker);
+    let mask = b.iconst(Type::I32, i64::from(0xffff_u32));
+    let low = b.binary(Bin::Band, low, mask);
+    let is_closure = b.iconst(Type::I32, i64::from(abi::closure_marker(0, 0) as u32));
+    let tests = [b.icmp(IntCC::Eq, unit, info), b.icmp(IntCC::Eq, low, is_closure)];
+    let is = emit::all(b, &tests);
+    b.jump(done, &[is]);
+    b.switch_to_block(done);
+    same
+}
+
 fn define(build: &mut Build<'_>, count: u32, hands: bool, receives: bool, id: u32) -> Result<(), String> {
     let name = format!("direct_call_{count}{}{}", if hands { "_moved" } else { "" }, if receives { "_received" } else { "" });
     let mut f = Function::new(&name, signature());
@@ -173,7 +205,8 @@ fn define(build: &mut Build<'_>, count: u32, hands: bool, receives: bool, id: u3
     let record = b.binary(Bin::Iadd, sites, skip);
     let function = b.load(MemKind::I64, record, field(offset_of!(abi::Site, function)));
     let bits = b.load(MemKind::I64, callee, abi::BITS_OFFSET as i32);
-    let same = b.icmp(IntCC::Eq, function, bits);
+    let identical = b.icmp(IntCC::Eq, function, bits);
+    let same = same_function(&mut b, identical, function, record, bits);
     if count == 1 {
         let used = [abi::Intrinsic::NumberOf, abi::Intrinsic::ToNumber].into_iter().any(|id| build.uses.has(id));
         let numbers = used && build.sets.iter().all(|rules| rules.has(abi::Rules::COERCES_TO_NUMBER));
