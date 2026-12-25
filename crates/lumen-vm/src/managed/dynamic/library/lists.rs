@@ -745,22 +745,31 @@ pub(super) fn sorted_values(
         };
         keyed.push((k, item));
     }
+    let less = |r: Value| match (r.as_bool(), r.as_num()) {
+        (Some(less), _) => Ok(less),
+        (None, Some(x)) => Ok(x < 0.0),
+        _ => ctx.truthy(&r),
+    };
+    let done = comparator.filter(|f| accepted(ctx, f, 2) == 2).and_then(|f| {
+        ctx.repeated(f, 2, |calls| {
+            try_sort_by(&mut keyed, |a, b| {
+                let (a, b) = if reverse { (b, a) } else { (a, b) };
+                less(calls.call(&[&b.1, &a.1])?)
+            })
+        })
+    });
     let mut greater = |a: &(Value, Value), b: &(Value, Value)| -> Res<bool> {
         let (a, b) = if reverse { (b, a) } else { (a, b) };
         match comparator {
-            Some(f) => {
-                let r = call_with(ctx, f, &[b.1.clone(), a.1.clone()])?;
-                match (r.as_bool(), r.as_num()) {
-                    (Some(less), _) => Ok(less),
-                    (None, Some(x)) => Ok(x < 0.0),
-                    _ => ctx.truthy(&r),
-                }
-            }
+            Some(f) => less(call_with(ctx, f, &[b.1.clone(), a.1.clone()])?),
             None if strict_calls(ctx) => ctx.compare(CMP_LT, &b.0, &a.0),
             None => ctx.compare(CMP_GT, &a.0, &b.0),
         }
     };
-    try_sort_by(&mut keyed, &mut greater)?;
+    match done {
+        Some(done) => done?,
+        None => try_sort_by(&mut keyed, &mut greater)?,
+    }
     let mut out = Vec::new();
     reserve(ctx, &mut out, keyed.len() + absent)?;
     out.extend(keyed.into_iter().map(|(_, v)| v));
