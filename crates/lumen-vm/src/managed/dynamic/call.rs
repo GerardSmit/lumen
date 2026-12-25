@@ -755,7 +755,11 @@ impl Context {
         let word = r.word(a);
         let state = self.state();
         let same = state.calls.borrow().get(site)
-            .filter(|s| word.tag == abi::REF && s.function.tag() == abi::REF && s.function.word().bits == word.bits)
+            .filter(|s| word.tag == abi::REF && s.function.tag() == abi::REF
+                && (s.function.word().bits == word.bits || s.entry.is_some_and(|e| {
+                    // Another closure of the same function is entered as this one is.
+                    r.peek(a, |f| f.with_function(Function::direct_index)).flatten() == Some(e.info)
+                })))
             .map(|s| (s.entry, s.conversion_epoch));
         match same {
             Some((Some(entry), _)) => return self.enter_direct(r, a, want, entry),
