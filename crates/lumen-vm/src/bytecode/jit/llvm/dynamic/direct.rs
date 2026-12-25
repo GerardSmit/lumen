@@ -754,7 +754,8 @@ fn define(
     let is_native = b.icmp(IntCC::Eq, tag, builtin_tag);
     b.brif(is_native, builtin, &[], closure, &[]);
     b.switch_to_block(builtin);
-    super::native::lower(build, &mut b, &mut refs, ctx, callee, c, &tags, receives)?;
+    // Its ways give a status alone.
+    if !shape.number { super::native::lower(build, &mut b, &mut refs, ctx, callee, c, &tags, receives)?; }
     let status = b.call_fn(native, &[ctx, regs, a, operands, c, site])[0];
     answer(&mut b, shape.number, status);
     b.switch_to_block(closure);

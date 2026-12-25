@@ -1353,6 +1353,8 @@ impl<'f> Lower<'_, 'f, '_> {
                     self.known.clear();
                     let from = self.pc;
                     self.pc = to.1;
+                    // It counts with doubles, and can leave past the loop: the integers are found again there.
+                    self.overlay()?.whole.clear();
                     self.contiguous(&t, to)?;
                     self.pc = from;
                     // The loop above it may have counted on.
