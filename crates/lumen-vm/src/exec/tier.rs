@@ -119,18 +119,22 @@ const FN_CALLS_PER_OP: u32 = 64;
 /// The words of the calls a function makes before its first compile elsewhere: what interpreting them
 /// takes is about what a compile costs the program, most of which is done on other threads.
 const FN_WORK: u32 = 100_000;
+/// The same while a thread that compiles has nothing to do.
+const FN_WORK_SPARE: u32 = FN_WORK / 2;
 /// The least calls before that, so that most of what it does has been seen.
 pub const FN_CALLS: u32 = 64;
 /// What entering the interpreter for a call takes, in words it runs.
 const FN_ENTRY: u32 = 48;
 
-/// Whether `calls` calls of a function of `ops` words are worth its first compile.
+/// Whether `calls` calls of a function of `ops` words are worth its first compile. `spare`: a thread that
+/// compiles has nothing else to do.
 #[inline]
-pub fn calls_enough(calls: u32, ops: usize) -> bool {
+pub fn calls_enough(calls: u32, ops: usize, spare: bool) -> bool {
     if cfg!(target_family = "wasm") {
         return calls >= FN_CALLS_PER_OP.saturating_mul(ops as u32);
     }
-    calls >= FN_CALLS && calls.saturating_mul(ops as u32 + FN_ENTRY) >= FN_WORK
+    let work = if spare { FN_WORK_SPARE } else { FN_WORK };
+    calls >= FN_CALLS && calls.saturating_mul(ops as u32 + FN_ENTRY) >= work
 }
 
 /// Resume exits at one pc before its speculation there is widened.
@@ -142,7 +146,7 @@ pub const EVICT_ROUNDS: usize = 3;
 pub const STARVED_BACKOFF: u32 = 1 << 10;
 pub const STARVED_MAX_SHIFT: u32 = 6;
 /// Calls between looks at whether a background compile finished (a power of two, minus one).
-pub const POLL_MASK: u32 = (1 << 6) - 1;
+pub const POLL_MASK: u32 = (1 << 4) - 1;
 
 /// Function-tier states ([`TierCounters::fstate`]): not compiled.
 pub const FS_COLD: u8 = 0;
@@ -170,6 +174,8 @@ pub struct TierCounters {
     /// Bumped whenever native code of the unit is discarded or its tiers are reset: a
     /// background compile built before that is dropped instead of installed.
     pub generation: Cell<u32>,
+    /// See [`TierCounters::pass`].
+    passing: Cell<(u32, u32)>,
 }
 
 impl TierCounters {
@@ -211,24 +217,43 @@ impl TierCounters {
     }
 
     /// The inline check at a backward jump: count the tick and report whether the backedge
-    /// hook has anything to do (a tick boundary, loop code exists, or `eager`).
+    /// hook has anything to do (a tick boundary, loop code exists that `header`, the pc of the loop, was
+    /// not found to have no part in, or `eager`).
     #[inline(always)]
-    pub fn backedge_due(&self, eager: impl FnOnce() -> bool) -> bool {
+    pub fn backedge_due(&self, eager: impl FnOnce() -> bool, header: impl FnOnce() -> usize) -> bool {
         let t = self.ticks.get().wrapping_add(1);
         self.ticks.set(t);
-        t & TICK_MASK == 0 || self.has_code.get() || eager()
+        t & TICK_MASK == 0 || self.has_code.get() && !self.passes(header()) || eager()
     }
 
     /// Count the tick of a backward jump at which the backedge hook has nothing to do; at another,
     /// which is not counted, false.
     #[inline(always)]
-    pub fn backedge_quiet(&self, eager: bool) -> bool {
+    pub fn backedge_quiet(&self, eager: bool, header: impl FnOnce() -> usize) -> bool {
         let t = self.ticks.get().wrapping_add(1);
-        let quiet = t & TICK_MASK != 0 && !self.has_code.get() && !eager;
+        let quiet = t & TICK_MASK != 0 && !eager && (!self.has_code.get() || self.passes(header()));
         if quiet {
             self.ticks.set(t);
         }
         quiet
+    }
+
+    /// The loop code there is has no entry at the loop `header`: its next `turns` turns in a row do not
+    /// ask for one, but at a tick boundary. Zero turns: every loop asks again.
+    #[inline]
+    pub fn pass(&self, header: usize, turns: u32) {
+        self.passing.set((header as u32, turns));
+    }
+
+    /// Count a turn of the loop `header` that [`TierCounters::pass`] is for; false when this is none.
+    #[inline(always)]
+    fn passes(&self, header: usize) -> bool {
+        let (at, left) = self.passing.get();
+        let is = left != 0 && at == header as u32;
+        if is {
+            self.passing.set((at, left - 1));
+        }
+        is
     }
 
     /// A native that the unit, of `ops` ops, called made `turns` turns of a loop over a callback:
@@ -237,7 +262,7 @@ impl TierCounters {
     pub fn looped(&self, turns: u32, ops: usize) {
         let calls = self.calls.get().saturating_add(turns);
         self.calls.set(calls);
-        if self.fstate.get() == FS_COLD && calls_enough(calls, ops) {
+        if self.fstate.get() == FS_COLD && calls_enough(calls, ops, false) {
             self.fstate.set(FS_PENDING);
         }
     }
@@ -272,6 +297,7 @@ impl TierCounters {
     /// Back to cold, counters cleared (all native code of the unit was released).
     pub fn reset(&self) {
         self.has_code.set(false);
+        self.passing.set((0, 0));
         self.fstate.set(FS_COLD);
         self.ticks.set(0);
         self.calls.set(0);
@@ -487,13 +513,40 @@ mod tests {
     #[test]
     fn backedge_counter_and_code() {
         let t = TierCounters::default();
-        let due = (0..=TICK_MASK).filter(|_| t.backedge_due(|| false)).count();
+        let due = (0..=TICK_MASK).filter(|_| t.backedge_due(|| false, || 0)).count();
         assert_eq!(due, 1);
         assert!(TierCounters::tick_boundary(t.ticks.get()));
         t.has_code.set(true);
-        assert!(t.backedge_due(|| false));
+        assert!(t.backedge_due(|| false, || 0));
         t.reset();
         assert!(!t.has_code.get() && t.ticks.get() == 0 && t.fstate.get() == FS_COLD);
+    }
+
+    #[test]
+    fn a_loop_without_an_entry_asks_now_and_then() {
+        let t = TierCounters::default();
+        t.has_code.set(true);
+        assert!(!t.backedge_quiet(false, || 7) && t.ticks.get() == 0);
+        t.pass(7, 3);
+        // Only that loop, so many times, and never against `eager`.
+        assert!(!t.backedge_quiet(false, || 9) && !t.backedge_quiet(true, || 7));
+        assert!(t.backedge_quiet(false, || 7) && !t.backedge_due(|| false, || 7));
+        assert!(t.backedge_quiet(false, || 7) && !t.backedge_quiet(false, || 7));
+        assert_eq!(t.ticks.get(), 3);
+        // A tick boundary is one all the same.
+        t.pass(7, 3);
+        t.ticks.set(TICK_MASK);
+        assert!(!t.backedge_quiet(false, || 7) && t.backedge_due(|| false, || 7));
+        t.pass(0, 0);
+        assert!(t.backedge_due(|| false, || 0) && t.backedge_due(|| false, || 7));
+    }
+
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn spare_threads_compile_sooner() {
+        let calls = FN_WORK_SPARE / (100 + FN_ENTRY) + 1;
+        assert!(calls >= FN_CALLS && calls_enough(calls, 100, true) && !calls_enough(calls, 100, false));
+        assert!(!calls_enough(FN_CALLS - 1, 1 << 20, true));
     }
 
     #[test]
