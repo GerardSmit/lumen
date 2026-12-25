@@ -1714,6 +1714,7 @@ impl Context {
 
     fn replaces_instance(&self, result: &Value) -> bool {
         result.table_kind().is_some()
+            || result.tag() == abi::NATIVE
             || (result.tag() == abi::REF
                 && super::table::receiver_kind(result).is_some_and(|k| k != abi::ON_TEXT && k != abi::ON_SYMBOL && k != abi::ON_BIGINT))
     }

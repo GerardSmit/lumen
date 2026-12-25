@@ -335,6 +335,13 @@ pub enum Op {
     /// Call with the arguments in a list, and named ones in a map.
     CallList { dst: Reg, callee: Reg, list: Reg, names: Option<Reg> },
     Construct { dst: Reg, class: Reg, args: Vec<Reg> },
+    /// Make the instance that [`Op::Construct`] of `class` makes first, and put the function that then initializes it in
+    /// `init`, for a call with the instance as its receiver. Both are nil, and nothing happened, where that is not all
+    /// that a construction does, or where that function asks for the class. An output may always answer nil.
+    Instance { dst: Reg, init: Reg, class: Reg },
+    /// The function that reading the field `name` of `on` calls, or with `setter` storing in it, for a call with `on` as
+    /// its receiver. Nil where that calls none, or where nothing is known. An output may always answer nil.
+    FindAccessor { dst: Reg, on: Reg, name: Const, setter: bool },
     /// Run the function that `class` itself holds under `member` with `object` as its receiver, as a part of
     /// constructing `target`. `ran` receives whether that happened, and `object` what the function returned when that
     /// is an object. Where it did not happen nothing did: an output may always answer false, and one without calls of
@@ -533,6 +540,8 @@ impl Op {
                 f(*dst, true);
             }
             Self::Construct { dst, class, args } => { f(*class, false); all(f, args); f(*dst, true); }
+            Self::Instance { dst, init, class } => { f(*class, false); f(*dst, true); f(*init, true); }
+            Self::FindAccessor { dst, on, .. } => { f(*on, false); f(*dst, true); }
             Self::Initialize { ran, class, object, target, args, .. } => {
                 all(f, &[*class, *object, *target]);
                 all(f, args);

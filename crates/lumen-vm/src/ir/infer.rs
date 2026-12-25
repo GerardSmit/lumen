@@ -1504,8 +1504,8 @@ impl Fun<'_> {
                     },
                 }
             },
-            // Whoever asks which function it is only calls it.
-            Op::IsClosure { .. } => {}
+            // Whoever asks which function it is only calls it, and what is found on a value gives nothing of it away.
+            Op::IsClosure { .. } | Op::FindAccessor { .. } => {}
             Op::CaptureOf { function, cell, .. } => if !cell { self.fx.outside.insert(*function); },
             // Tests and comparisons by identity give nothing away. A function counts as let out anyway.
             Op::Truth { src: r, .. } | Op::IsKind { src: r, .. } | Op::Branch { test: r, .. } | Op::BranchNil { test: r, .. }

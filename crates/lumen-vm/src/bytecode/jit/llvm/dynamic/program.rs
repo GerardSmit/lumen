@@ -277,6 +277,7 @@ impl Compiler {
         program.prepare()?;
         let off = |k: &str| std::env::var("LUMEN_X").is_ok_and(|v| v.contains(k));
         if !off("w") { ir::walks::module(&mut program); }
+        if !off("k") { ir::classes::module(&mut program); }
         ir::arguments::module(&mut program);
         if !off("i") { ir::inline::program(&mut program)?; }
         program.declare();

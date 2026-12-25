@@ -1074,6 +1074,34 @@ impl Lower<'_, '_, '_> {
         self.after(Service::Construct, status)
     }
 
+    /// [`Op::Instance`].
+    fn instance(&mut self, dst: u32, init: u32, class: u32) -> Result<(), String> {
+        if self.cold() { return self.give(dst, init, None); }
+        let f = super::births::instance(self.build, &mut self.b, &mut self.refs)?;
+        let args = [self.ctx, self.base, self.int(self.scratch), self.int(class)];
+        let made = self.b.call_fn(f, &args)[0];
+        for r in [self.scratch, self.scratch + 1] { self.known.remove(&r); }
+        self.give(dst, init, Some(made))
+    }
+
+    /// Move the first two scratch words to `dst` and `init` where `found` holds, and make those NIL otherwise.
+    fn give(&mut self, dst: u32, init: u32, found: Option<Value>) -> Result<(), String> {
+        let nil = self.b.iconst(Type::I64, 0);
+        let Some(found) = found else {
+            self.store(dst, abi::NIL, MemKind::I64, nil)?;
+            return self.store(init, abi::NIL, MemKind::I64, nil);
+        };
+        let other = self.b.create_block();
+        self.check(found, other);
+        self.hand(dst, self.scratch)?;
+        self.hand(init, self.scratch + 1)?;
+        self.or(other, |l| {
+            let nil = l.b.iconst(Type::I64, 0);
+            l.store(dst, abi::NIL, MemKind::I64, nil)?;
+            l.store(init, abi::NIL, MemKind::I64, nil)
+        })
+    }
+
     /// Run the initializer that `class` itself has under `member` on `object`, with the `count` arguments behind it.
     fn initialize(&mut self, ran: u32, (class, target): (u32, u32), member: &Const, object: u32, count: u32) -> Result<(), String> {
         let no = self.int(0);
@@ -3582,6 +3610,8 @@ impl Lower<'_, '_, '_> {
             }
             Op::CallList { dst, callee, list, names } => self.call(Service::CallList, r(dst), r(callee), r(list), names.map_or(0, |r| r as u32 + 1))?,
             Op::Construct { dst, args, .. } => self.construct(r(dst), args.len() as u32 + 1)?,
+            Op::Instance { dst, init, class } => self.instance(r(dst), r(init), r(class))?,
+            Op::FindAccessor { dst, on, name, setter } => self.find_accessor(r(dst), r(on), name, *setter)?,
             Op::Initialize { ran, class, member, object, target, args } =>
                 self.initialize(r(ran), (r(class), r(target)), member, r(object), args.len() as u32)?,
             Op::Return { values } => {
