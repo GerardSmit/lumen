@@ -42,7 +42,8 @@ pub(crate) fn program(m: &mut Module) -> Result<(), String> {
     let mut budget = Budget::of(m);
     for _ in 0..ROUNDS {
         super::resolve::module(m);
-        if !module(m, &mut budget) { break; }
+        let more = module(m, &mut budget);
+        if !super::scalars::module(m) && !more { break; }
         prune::module(m);
         super::verify::module(m).map_err(|why| format!("after running functions in place: {why}"))?;
     }
@@ -241,7 +242,7 @@ impl Known {
 fn repeats(f: &Function, pc: usize) -> bool { looped(f)[pc] || f.code.iter().any(|i| matches!(i.op, Op::Enter { handler, .. } if handler <= pc)) }
 
 /// What a function does with a variable that it captured, also in the functions it makes: `(as a cell, as a value)`.
-fn captured_as(m: &Module, g: FuncId, index: usize, seen: &mut BTreeSet<(FuncId, usize)>) -> (bool, bool) {
+pub(super) fn captured_as(m: &Module, g: FuncId, index: usize, seen: &mut BTreeSet<(FuncId, usize)>) -> (bool, bool) {
     if !seen.insert((g, index)) { return (false, false); }
     let mut out = (false, false);
     for i in &m.functions[g].code {
@@ -261,7 +262,7 @@ fn captured_as(m: &Module, g: FuncId, index: usize, seen: &mut BTreeSet<(FuncId,
 }
 
 /// The registers that may hold a hole somewhere.
-fn holes(f: &Function) -> Vec<bool> {
+pub(super) fn holes(f: &Function) -> Vec<bool> {
     let mut out = vec![false; f.regs];
     if f.traits.marks_missing { out[f.required..f.params].fill(true); }
     for i in &f.code {
@@ -793,6 +794,19 @@ impl Writer<'_> {
     }
 }
 
+/// Read a variable that is in the register `cell` and not in a cell: a hole fails as it does there. Returns the
+/// branches and where each goes, by their place in `out`.
+pub(super) fn read_cell(dst: Reg, cell: Reg, hole: Reg, out: &mut Vec<Op>) -> Vec<(usize, usize)> {
+    let at = out.len();
+    out.extend([
+        Op::Const { dst: hole, value: Const::Hole },
+        Op::BranchCompare { op: Compare::Strict, lhs: cell, rhs: hole, when: false, to: 0 },
+        Op::Fail { code: abi::MISSING_NAME },
+        Op::Copy { dst, src: cell },
+    ]);
+    vec![(at + 1, at + 3)]
+}
+
 /// Keep the variables in registers whose cells no closure has any more.
 fn open_cells(f: &mut Function) {
     let mut cells: BTreeSet<Reg> = f.code.iter().filter_map(|i| match i.op { Op::NewCell { dst, .. } if dst >= super::live::inputs(f) => Some(dst), _ => None }).collect();
@@ -819,14 +833,7 @@ fn open_cells(f: &mut Function) {
             Op::NewCell { dst, src } if cells.contains(&dst) => out.push(Op::Copy { dst, src }),
             Op::SetCell { cell, src } if cells.contains(&cell) => out.push(Op::Copy { dst: cell, src }),
             Op::GetCell { dst, cell, unset: false } if cells.contains(&cell) && unset.contains(&cell) => {
-                // Reading a hole fails as before.
-                out.extend([
-                    Op::Const { dst: hole, value: Const::Hole },
-                    Op::BranchCompare { op: Compare::Strict, lhs: cell, rhs: hole, when: false, to: 0 },
-                    Op::Fail { code: abi::MISSING_NAME },
-                    Op::Copy { dst, src: cell },
-                ]);
-                return vec![(1, 3)];
+                return read_cell(dst, cell, hole, out);
             }
             Op::GetCell { dst, cell, .. } if cells.contains(&cell) => out.push(Op::Copy { dst, src: cell }),
             op => out.push(op),
@@ -836,14 +843,20 @@ fn open_cells(f: &mut Function) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::ir::{Arith, Builder, Operand};
     use std::cell::RefCell;
     use std::rc::Rc;
 
     #[derive(Clone, Debug)]
-    enum Value { Is(Const), Closure(FuncId, Rc<Vec<Value>>), Cell(Rc<RefCell<Value>>), List(Vec<Value>) }
+    enum Value {
+        Is(Const),
+        Closure(FuncId, Rc<Vec<Value>>),
+        Cell(Rc<RefCell<Value>>),
+        List(Rc<RefCell<Vec<Value>>>),
+        Table(Rc<RefCell<Vec<(Const, Value)>>>),
+    }
 
     const NIL: Value = Value::Is(Const::Nil);
 
@@ -854,9 +867,35 @@ mod tests {
                 Self::Is(c) => format!("{c:?}"),
                 Self::Closure(..) => "function".into(),
                 Self::Cell(_) => "cell".into(),
-                Self::List(items) => items.iter().map(|v| v.show() + ",").collect(),
+                Self::List(items) => items.borrow().iter().map(|v| v.show() + ",").collect(),
+                Self::Table(fields) => fields.borrow().iter().map(|(k, v)| format!("{k:?}: {}, ", v.show())).collect(),
             }
         }
+        fn list(items: Vec<Value>) -> Self { Self::List(Rc::new(RefCell::new(items))) }
+        /// What a list or table has under a key, nil for nothing.
+        fn get(&self, key: &Const) -> Result<Value, Value> {
+            Ok(match (self, key) {
+                (Self::Table(fields), _) => fields.borrow().iter().find(|(k, _)| k == key).map_or(NIL, |(_, v)| v.clone()),
+                (Self::List(items), Const::Num(n)) if n.fract() == 0.0 && *n >= 0.0 => items.borrow().get(*n as usize).cloned().unwrap_or(NIL),
+                (Self::List(_), _) => NIL,
+                _ => return Err(Value::Is(Const::text("no table"))),
+            })
+        }
+        fn set(&self, key: &Const, value: Value) -> Result<(), Value> {
+            match (self, key) {
+                (Self::Table(fields), _) => {
+                    let mut fields = fields.borrow_mut();
+                    match fields.iter_mut().find(|(k, _)| k == key) {
+                        Some(field) => field.1 = value,
+                        None => fields.push((key.clone(), value)),
+                    }
+                }
+                (Self::List(items), Const::Num(n)) => items.borrow_mut()[*n as usize] = value,
+                _ => return Err(Value::Is(Const::text("no table"))),
+            }
+            Ok(())
+        }
+        fn key(&self) -> &Const { match self { Self::Is(c) => c, other => panic!("no key: {other:?}") } }
     }
 
     /// Runs programs of numbers, closures and calls. The global "log" writes down what is stored in it, and an
@@ -947,8 +986,23 @@ mod tests {
                 }
                 Op::Increment { dst, src, by } => regs[*dst] = Value::Is(Const::Num(regs[*src].number() + f64::from(*by))),
                 Op::RestCount { dst } => regs[*dst] = Value::Is(Const::Num(extras.len() as f64)),
-                Op::RestList { dst, .. } => regs[*dst] = Value::List(extras.to_vec()),
-                Op::New { dst, items, .. } => regs[*dst] = Value::List(items.iter().map(|&r| regs[r].clone()).collect()),
+                Op::RestList { dst, .. } => regs[*dst] = Value::list(extras.to_vec()),
+                Op::New { dst, kind: abi::OBJECT | abi::MAP, items } => {
+                    let made = Value::Table(Rc::default());
+                    for kv in items.chunks(2) { made.set(regs[kv[0]].key(), regs[kv[1]].clone())?; }
+                    regs[*dst] = made;
+                }
+                Op::New { dst, items, .. } => regs[*dst] = Value::list(items.iter().map(|&r| regs[r].clone()).collect()),
+                Op::NewSized { dst, .. } => regs[*dst] = Value::Table(Rc::default()),
+                Op::GetField { dst, on, name, .. } => regs[*dst] = regs[*on].get(name)?,
+                Op::SetField { on, name, src } => regs[*on].set(name, regs[*src].clone())?,
+                Op::GetIndex { dst, on, key } => regs[*dst] = regs[*on].get(regs[*key].key())?,
+                Op::SetIndex { on, key, src } | Op::Define { on, key, src, .. } => regs[*on].set(regs[*key].key(), regs[*src].clone())?,
+                Op::Unpack { first, count, src, .. } => {
+                    let from = regs[*src].clone();
+                    for k in 0..*count { regs[first + k] = from.get(&Const::Num(k as f64))?; }
+                }
+                Op::Release { src } => regs[*src] = NIL,
                 Op::Jump { to } => *pc = *to,
                 Op::Branch { test, when, to } => if truth(&regs[*test]) == *when { *pc = *to; },
                 Op::BranchNil { test, when, to, .. } => if matches!(regs[*test], Value::Is(Const::Nil)) == *when { *pc = *to; },
@@ -984,7 +1038,7 @@ mod tests {
     }
 
     /// What the program returns or throws, and its log.
-    fn outcome(m: &Module) -> (String, Vec<String>) {
+    pub(in crate::ir) fn outcome(m: &Module) -> (String, Vec<String>) {
         let mut machine = Machine::default();
         let end = match machine.call(m, &Value::Closure(0, Rc::new(vec![])), None, vec![]) {
             Ok(values) => values.iter().map(|v| v.show() + ";").collect(),
@@ -993,7 +1047,7 @@ mod tests {
         (end, machine.log)
     }
 
-    fn checked(functions: Vec<Function>) -> Module {
+    pub(in crate::ir) fn checked(functions: Vec<Function>) -> Module {
         let mut m = Module { rules: Rules::DOUBLE_NUMBERS, functions, init: vec![0], ..Module::default() };
         m.check().unwrap();
         m
@@ -1011,7 +1065,7 @@ mod tests {
     fn calls(m: &Module) -> usize { m.functions.iter().flat_map(|f| &f.code).filter(|i| matches!(i.op, Op::Call { .. } | Op::TailCall { .. })).count() }
 
     /// Repeats `inside` three times.
-    fn looped_main(before: impl FnOnce(&mut Builder), inside: impl FnOnce(&mut Builder, Reg), after: impl FnOnce(&mut Builder)) -> Function {
+    pub(in crate::ir) fn looped_main(before: impl FnOnce(&mut Builder), inside: impl FnOnce(&mut Builder, Reg), after: impl FnOnce(&mut Builder)) -> Function {
         let mut b = Builder::new("main", 0);
         before(&mut b);
         let (n, most, end) = (b.reg(), b.reg(), b.label());
@@ -1267,10 +1321,19 @@ mod tests {
 
     #[test]
     fn variables_that_differ_by_closure_are_read_out_of_it() {
-        let m = inlined(made(false));
+        let mut m = checked(made(false));
+        let (before, mut budget) = (outcome(&m), Budget::of(&m));
+        for _ in 0..ROUNDS {
+            crate::ir::resolve::module(&mut m);
+            module(&mut m, &mut budget);
+        }
+        assert_eq!(outcome(&m), before, "{m}");
         let main = &m.functions[0];
         assert!(main.code.iter().any(|i| matches!(i.op, Op::CaptureOf { cell: true, .. })), "{m}");
         assert!(main.code.iter().any(|i| matches!(i.op, Op::IsClosure { .. })), "{m}");
+        // Where they are made in the function itself, neither is needed.
+        let m = inlined(made(false));
+        assert!(!m.functions[0].code.iter().any(|i| matches!(i.op, Op::CaptureOf { .. } | Op::IsClosure { .. })), "{m}");
         // Stores in them stay with the function.
         let m = inlined(made(true));
         assert!(!m.functions[0].code.iter().any(|i| matches!(i.op, Op::CaptureOf { .. })), "{m}");

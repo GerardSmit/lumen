@@ -282,6 +282,7 @@ impl Compiler {
         program.declare();
         super::captures::promote(&mut program);
         ir::resolve::module(&mut program);
+        ir::scalars::module(&mut program);
         program.fit();
         phases.end("prepare");
         if std::env::var_os("LUMEN_VM_JIT_LOG").is_some() { eprintln!("[llvm] program\n{program}"); }
