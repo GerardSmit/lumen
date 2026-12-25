@@ -2002,8 +2002,9 @@ pub(super) fn define(build: &mut Build<'_>) -> Result<(Sites, Vec<Plan>), String
     build.packed = packed;
     let typed: Vec<_> = (0..units).map(|u| {
         let usual = a.facts[u].0 & (abi::GENERATOR_BODY | abi::ASYNC_BODY) == 0;
-        let policy = Policy { rules: m.function_rules(&m.functions[u]), guess: guess?, suspends: m.suspends, packed };
-        usual.then(|| Typed::of(&m.functions[u], &flows[u], &a.acts[u], policy, &cleans[u]))?
+        let policy = Policy { rules: m.function_rules(&m.functions[u]), guess: guess?, suspends: m.suspends, packed, expects: false };
+        usual.then(|| Typed::of(&m.functions[u], &flows[u], &a.acts[u], policy, &cleans[u], &|name| matches!(name, Const::Text(key) if m.library.properties.iter()
+            .any(|(_, spelling, id)| *id == Intrinsic::Length && spelling.as_bytes() == key.as_slice()))))?
     }).collect();
     let iterators: Vec<_> = (0..units as u32).map(|u| a.iterators(u)).collect();
     let mut bodies = Vec::new();

@@ -25,6 +25,16 @@ fn counted(first: u32, args: &Args) -> (u32, u32) {
     if args.open { (0, first + count) } else { (count + 1, 0) }
 }
 
+/// Where a typed body wants a result: `dst` as a number of `kind` for the parameter of `join`, or the integer
+/// it is when it `counts`.
+#[derive(Clone, Copy)]
+struct Wanted {
+    dst: u32,
+    kind: twin::Kind,
+    join: Block,
+    counts: bool,
+}
+
 mod added;
 mod bitwise;
 pub(super) mod borrowed;
@@ -109,6 +119,8 @@ struct Lower<'a, 'f, 'p> {
     ended: Option<Block>,
     /// Present while the typed body is lowered.
     overlay: Option<typed::Overlay>,
+    /// The register, kind and block a typed body wants the result of the instruction in, see `deliver`.
+    wanted: Option<Wanted>,
     flow: Flow,
     /// The state of the current instruction, and the one after it.
     state: usize,
@@ -237,7 +249,7 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
         build, sites, f: p, pc: 0, b, refs: Refs::new(), unit, ctx, base, rules, scratch: registers as u32, record_base, iterators, ranges, splits, pairs, loops,
         environment: None, cells: BTreeMap::new(),
         typed: typed.iter().flat_map(|t| t.entries()).collect(), returns: vec![], known: BTreeMap::new(), spellings: BTreeMap::new(),
-        blocks, pads: BTreeMap::new(), raised: BTreeMap::new(), exits: vec![], ended: None, overlay: None, flow, state: 0, out: 0, resumes: vec![],
+        blocks, pads: BTreeMap::new(), raised: BTreeMap::new(), exits: vec![], ended: None, overlay: None, wanted: None, flow, state: 0, out: 0, resumes: vec![],
         ends, returned: None, clean, preheaders: BTreeMap::new(), large: p.code.len() > LARGE, literals: vec![], frameless: false,
     };
     let entered = l.find_captures(entry);
@@ -345,7 +357,7 @@ pub(super) fn quick(build: &mut Build<'_>, sites: &Sites, unit: u32) -> Result<O
         build, sites, f: p, pc: first.1, b, refs: Refs::new(), unit, ctx, base, rules, scratch: p.regs as u32, record_base: None,
         iterators: BTreeMap::new(), ranges: BTreeMap::new(), splits: BTreeSet::new(), pairs: BTreeMap::new(), loops: vec![], environment: None, cells: BTreeMap::new(), typed: BTreeSet::new(), returns: vec![], known: BTreeMap::new(),
         spellings: BTreeMap::new(), blocks: BTreeMap::new(), pads: BTreeMap::new(), raised: BTreeMap::new(), exits: vec![], ended: None,
-        overlay: None, flow, state: first.0, out: first.0, resumes: vec![], ends, returned: None, clean: Default::default(),
+        overlay: None, wanted: None, flow, state: first.0, out: first.0, resumes: vec![], ends, returned: None, clean: Default::default(),
         preheaders: BTreeMap::new(), large: false, literals: vec![], frameless: true,
     };
     let (slow, done) = (l.b.create_block(), l.b.create_block());
@@ -1900,6 +1912,7 @@ impl Lower<'_, '_, '_> {
         let view = borrowed::view(&mut self.b, at, miss);
         let pos = borrowed::field_cache(&mut self.b, self.ctx, view, site, miss);
         let word = borrowed::slot(&mut self.b, view, pos, false, miss);
+        self.typed_read(dst, temp, word, pc + 1)?;
         self.read_slot(dst, word, None, Some(miss))?;
         if dst != temp && !self.known_plain(temp) { self.release_entering(&[temp])?; }
         let next = match &mut self.overlay {
@@ -1917,10 +1930,6 @@ impl Lower<'_, '_, '_> {
     fn get_cached(&mut self, dst: u32, on: u32, field: &Const, name: u32) -> Result<(), String> {
         if self.cold() { return self.call(Service::GetField, dst, on, 0, name); }
         let site = self.build.field_site(self.unit, self.pc);
-        let slow = self.b.create_block();
-        let at = self.cached_slot(on, site, false, slow);
-        self.nested_read(dst, at)?;
-        self.read_slot(dst, at, None, Some(slow))?;
         let ask = move |l: &mut Self| {
             let found = l.find_field(dst, on, name)?;
             let (ask, done) = (l.b.create_block(), l.b.create_block());
@@ -1939,7 +1948,29 @@ impl Lower<'_, '_, '_> {
         let length = matches!(field, Const::Text(key) if
             self.build.ir.library.properties.iter().any(|(_, spelling, id)|
                 *id == Intrinsic::Length && spelling.as_bytes() == key.as_slice()));
-        if length { self.or(slow, |l| l.cached_length(dst, on, site, ask)) } else { self.or(slow, ask) }
+        let slotted = |l: &mut Self| {
+            let slow = l.b.create_block();
+            let at = l.cached_slot(on, site, false, slow);
+            l.nested_read(dst, at)?;
+            l.deliver_word(dst, at)?;
+            l.read_slot(dst, at, None, Some(slow))?;
+            l.or(slow, ask)
+        };
+        if !length { return slotted(self); }
+        // The library alone says what the length of a plain list is.
+        if self.build.ir.library.properties.iter().any(|(kind, name, id)| *kind == abi::ON_LIST && *id == Intrinsic::Length
+            && matches!(field, Const::Text(key) if name.as_bytes() == key.as_slice())) {
+            let other = self.b.create_block();
+            let view = self.view(on, other);
+            self.even(view, true, other);
+            let shape = self.b.load(MemKind::I64, view, std::mem::offset_of!(abi::Direct, shape) as i32);
+            let list = self.b.iconst(Type::I64, abi::library_shape(abi::LIST, true, false) as i64);
+            let hit = self.b.icmp(IntCC::Eq, shape, list);
+            self.check(hit, other);
+            self.count_into(dst, view, None, other)?;
+            return self.or(other, |l| l.cached_length(dst, on, site, slotted));
+        }
+        self.cached_length(dst, on, site, slotted)
     }
 
     /// A property guard also verifies the prototype lookup and current
@@ -2703,9 +2734,12 @@ impl Lower<'_, '_, '_> {
         // The count is independent of the view now. Even if the
         // destination owns the receiver, release only after the load.
         if self.rules.has(Rules::DOUBLE_NUMBERS) {
+            let count = n;
             let n = self.b.convert(ConvOp::FromSint, Type::F64, n);
+            if self.deliver(a, twin::Kind::Num, n, Some(count))? { return Ok(()); }
             self.store(a, abi::NUM, MemKind::F64, n)
         } else {
+            if self.deliver(a, twin::Kind::Int, n, Some(n))? { return Ok(()); }
             self.store(a, abi::INT, MemKind::I64, n)
         }
     }
