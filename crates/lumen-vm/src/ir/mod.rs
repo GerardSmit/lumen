@@ -564,6 +564,21 @@ impl Module {
         });
     }
 
+    /// Write `return f()` as a call for one value and its return, for a runtime that keeps the frame of the
+    /// caller and a program in which no call gives more.
+    pub fn return_calls(&mut self) {
+        self.rewrite(|op| matches!(op, Op::TailCall { .. }), |op, free, out| {
+            match op {
+                Op::TailCall { callee, receiver, args } => out.extend([
+                    Op::Call { callee, receiver, args, results: Results::To { first: callee, count: 1 } },
+                    Op::Return { values: Args::one(callee) },
+                ]),
+                op => out.push(op),
+            }
+            free
+        });
+    }
+
     /// Settle what the source declares, for the native runtime. Functions get bodies for the types they
     /// expect. What classes declare is spelled out: the names of the fields, and the initializer that takes
     /// them from a table.

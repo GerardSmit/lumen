@@ -197,6 +197,26 @@ fn every_operation_lowers() {
     }
 }
 
+#[test]
+fn a_returned_call_is_a_call_for_one_value_and_its_return() {
+    let mut b = Builder::new("tail", 2);
+    let again = b.here();
+    let done = b.label();
+    b.branch(0, false, done);
+    b.emit(Op::TailCall { callee: 1, receiver: None, args: Args::one(0) });
+    b.bind(done);
+    b.jump(again);
+    let mut m = module(vec![b.finish().unwrap()]);
+    m.return_calls();
+    let code: Vec<_> = m.functions[0].code.iter().map(|i| &i.op).filter(|op| !matches!(op, Op::Line { .. })).collect();
+    assert!(matches!(code[..], [
+        Op::Branch { to: 3, .. },
+        Op::Call { callee: 1, receiver: None, results: Results::To { first: 1, count: 1 }, .. },
+        Op::Return { .. }, Op::Jump { to: 0 },
+    ]), "{code:?}");
+    compile(m).unwrap();
+}
+
 fn lowers(f: Function) -> Module {
     let m = module(vec![f]);
     let shown = m.to_string();

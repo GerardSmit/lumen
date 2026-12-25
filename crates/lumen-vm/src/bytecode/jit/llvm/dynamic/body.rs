@@ -253,7 +253,7 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
     }
     let quick = typed.map(|t| l.typed_body(t, &labels)).transpose()?;
     let general = quick.unwrap_or(l.blocks[&first]);
-    let begin = match sites.get(&(unit, twin::ENTRY)) {
+    let begin = match sites.get(&(unit, twin::ENTRY)).filter(|_| twin::computes(p)) {
         Some(site) => l.enter_twin(site, first, general)?,
         None => general,
     };

@@ -184,7 +184,7 @@ fn site_record(b: &mut FunctionBuilder<'_>, stack: Value, site: Value, missed: B
 /// A call whose closure is plain and whose function `record` describes.
 struct Quick {
     ctx: Value, regs: Value, stack: Value, record: Value, a: Value, c: Value,
-    callee: Value, clear: FuncRef, count: u32, hands: bool, receiver: Receiver,
+    callee: Value, clear: FuncRef, count: u32, hands: bool, receiver: Receiver, surplus: bool,
 }
 
 /// Try the [`abi::Callee::quick`] entry, and finish the call when it gives a result. Otherwise everything is as
@@ -201,7 +201,8 @@ fn quick_call(b: &mut FunctionBuilder<'_>, q: &Quick) {
     let given = b.iconst(Type::I32, i64::from(q.count));
     let given = b.binary(Bin::Iadd, given, takes);
     let wanted = b.load(MemKind::I32, q.record, field(offset_of!(abi::Callee, quick_given)));
-    let fills = b.icmp(IntCC::Eq, given, wanted);
+    // An argument past the parameters goes unread where nothing counts them.
+    let fills = b.icmp(if q.surplus { IntCC::Uge } else { IntCC::Eq }, given, wanted);
     check(b, fills, usual);
     let before = b.binary(Bin::Isub, q.callee, word);
     let after = b.binary(Bin::Iadd, q.callee, word);
@@ -277,6 +278,7 @@ fn exchange(b: &mut FunctionBuilder<'_>, when: Value, x: Value, y: Value) {
 
 fn define(build: &mut Build<'_>, count: u32, hands: bool, receiver: Receiver, id: u32) -> Result<(), String> {
     let receives = receiver != Receiver::None;
+    let surplus = build.sets.iter().all(|rules| !rules.has(abi::Rules::CHECKED_ARITY));
     let suffix = match receiver { Receiver::None => "", Receiver::Copied => "_received", Receiver::Moved => "_given" };
     let name = format!("direct_call_{count}{}{suffix}", if hands { "_moved" } else { "" });
     let mut f = Function::new(&name, signature());
@@ -336,7 +338,7 @@ fn define(build: &mut Build<'_>, count: u32, hands: bool, receiver: Receiver, id
     let record_bytes = b.iconst(Type::I64, size_of::<abi::Callee>() as i64);
     let skip = b.binary(Bin::Imul, which, record_bytes);
     let record = b.binary(Bin::Iadd, callees, skip);
-    quick_call(&mut b, &Quick { ctx, regs, stack, record, a, c, callee, clear, count, hands, receiver });
+    quick_call(&mut b, &Quick { ctx, regs, stack, record, a, c, callee, clear, count, hands, receiver, surplus });
     let budget = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, budget)));
     let budgeted = b.icmp(IntCC::Ne, budget, zero);
     let top = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, top)));

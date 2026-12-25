@@ -70,9 +70,28 @@ fn twin_budget(units: usize) -> usize { units.saturating_mul(2).clamp(512, 8192)
 const MAX_PER_UNIT: u8 = 6;
 /// How far from an element read its first use can be.
 const MOST_BETWEEN: usize = 24;
+/// Through how many calls the first use of a value is looked for.
+const MOST_CALLS: usize = 3;
 /// The operations of a straight body, elements and calls twice, from which on its entry tries the twin.
 const REPAYS: u32 = 5;
 const MAX_ARGS: usize = 12;
+
+/// What a call of `f` computes, roughly: anything that repeats or allocates counts as enough.
+fn work(f: &Unit) -> u32 {
+    f.code.iter().enumerate().map(|(pc, i)| match i.op {
+        _ if i.op.target().is_some_and(|to| to <= pc) => REPAYS,
+        Op::New { kind: abi::OBJECT, .. } => REPAYS,
+        Op::GetIndex { .. } | Op::Call { .. } => 2,
+        Op::Binary { .. } | Op::Compare { .. } | Op::BranchCompare { .. } | Op::Increment { .. } | Op::Negate { .. } => 1,
+        _ => 0,
+    }).sum()
+}
+
+/// Whether the general body of `f` tries its twin before it runs. It has to repay the checks: a caller that
+/// knows the function has made them already, one that does not went through the entry without an activation,
+/// and a short body is as fast as its twin.
+pub(super) fn computes(f: &Unit) -> bool { work(f) >= REPAYS }
+
 /// Registers at and above this number stand for what a cell made at `number - CELL` holds.
 const CELL: u32 = 1 << 20;
 /// Where [`Sites`] keeps the twin a function's own general body tries first. No instruction is there.
@@ -813,24 +832,16 @@ impl<'a> Analysis<'a> {
 
     fn unit(&self, n: u32) -> &'a Unit { &self.ir.functions[n as usize] }
 
-    /// The twin of `u` for whoever enters its general body, with the parameters it reads. Code that
-    /// neither repeats nor allocates has to compute enough to repay the checks: a caller that knows the
-    /// function has made them already, and a short body is as fast as its twin.
+    /// The twin of `u` for whoever enters its general body, with the parameters it reads. Whether that
+    /// body tries it itself is up to [`computes`].
     fn entry(&self, u: u32, one_result: bool, guess: Option<Kind>) -> Option<(Key, Vec<u32>)> {
         let f = self.unit(u);
-        let worth = f.code.iter().enumerate().any(|(pc, i)| {
-            i.op.target().is_some_and(|to| to <= pc) || matches!(i.op, Op::New { kind: abi::OBJECT, .. })
-        }) || f.code.iter().map(|i| match i.op {
-            Op::GetIndex { .. } | Op::Call { .. } => 2,
-            Op::Binary { .. } | Op::Compare { .. } | Op::BranchCompare { .. } | Op::Increment { .. } | Op::Negate { .. } => 1,
-            _ => 0,
-        }).sum::<u32>() >= REPAYS;
         // The twin gives one value where the function may give none, which some callers can tell.
         let one = |i: &ir::Inst| match &i.op {
             Op::Return { values } => !values.open && (values.regs.len() == 1 || one_result && values.regs.is_empty()),
             _ => true,
         };
-        if !worth || f.traits.variadic || f.traits.elsewhere || self.ir.init.contains(&(u as usize))
+        if work(f) == 0 || f.traits.variadic || f.traits.elsewhere || self.ir.init.contains(&(u as usize))
             || !f.code.iter().all(one) { return None; }
         let params: Vec<u32> = (0..f.params as u32).collect();
         let (receiver, args) = match params.split_first() {
@@ -1183,30 +1194,64 @@ impl<'a> Analysis<'a> {
     /// Reuse the consumer's numeric requirements to nominate a read
     /// of an indexed element. A value used first as a receiver or as
     /// text still needs its whole word. The runtime guards both layouts.
-    /// Straight code that leaves the element alone can come before its use.
     fn numeric_item(&self, u: u32, pc: usize, dst: u32, regs: &Regs) -> bool {
-        if !self.packed { return false; }
+        self.packed && self.wants_number(u, pc + 1, dst, regs, MOST_CALLS)
+    }
+
+    /// Whether the first use of the value in register `r`, from `start` on, needs a number. Straight code that
+    /// leaves the value alone or copies it can come before that. A call passes the question on to the
+    /// function it is expected to reach, `calls` times at most.
+    fn wants_number(&self, u: u32, start: usize, r: u32, regs: &Regs, calls: usize) -> bool {
         let mut probe = regs.clone();
-        probe.insert(dst, Kind::Borrowed);
-        for at in (pc + 1..self.unit(u).code.len()).take(MOST_BETWEEN) {
+        let mut held = BTreeSet::from([r]);
+        probe.insert(r, Kind::Borrowed);
+        for at in (start..self.unit(u).code.len()).take(MOST_BETWEEN) {
+            if let Op::GetCapture { dst: to, index } | Op::GetCapturedCell { dst: to, index } = self.unit(u).code[at].op {
+                let kind = self.captured_input(u, index as u32);
+                held.remove(&(to as u32));
+                put(&mut probe, to as u32, matches!(kind, Kind::Child { .. }).then_some(kind));
+                if held.is_empty() { return false; }
+                continue;
+            }
             for act in &self.acts[u as usize][&at] {
                 match act {
                     Act::Nop | Act::Line => {}
-                    Act::Set(r, c) if *r != dst => {
-                        put(&mut probe, *r, if matches!(c, Const::Text(_)) { Some(Kind::Name(at)) } else { const_kind(c) });
+                    Act::Set(to, c) => {
+                        held.remove(to);
+                        put(&mut probe, *to, if matches!(c, Const::Text(_)) { Some(Kind::Name(at)) } else { const_kind(c) });
+                    }
+                    Act::Copy(to, from) => {
+                        if held.contains(from) { held.insert(*to); } else { held.remove(to); }
+                        let kind = probe.get(from).copied();
+                        put(&mut probe, *to, kind);
+                    }
+                    Act::Call { at: callee, args, receiver, .. } if !matches!(probe.get(callee), Some(Kind::Native(_))) => {
+                        let target = match probe.get(callee) {
+                            Some(&(Kind::Func(n) | Kind::Method(n) | Kind::Global { unit: n, .. } | Kind::Child { unit: n, .. })) => n,
+                            _ => return false,
+                        };
+                        if receiver.is_some_and(|on| held.contains(&on)) { return false; }
+                        let first = u32::from(self.facts[target as usize].0 & abi::METHOD_BODY != 0 && receiver.is_some());
+                        let passed: Vec<u32> = args.iter().zip(first..).filter(|(a, _)| held.contains(a)).map(|(_, n)| n).collect();
+                        return calls > 0 && !passed.is_empty() && passed.iter().all(|&n|
+                            (n as usize) < self.unit(target).params && self.wants_number(target, 0, n, &Regs::new(), calls - 1));
                     }
                     _ => {
                         let mut read = false;
-                        numeric_reads(act, &mut probe, |r| read |= r == dst);
-                        if read || !matches!(act, Act::Arith(..) | Act::Neg(..) | Act::Copy(..) | Act::Step(..) | Act::Upvalue(..) | Act::Index { store: false, .. }) {
+                        numeric_reads(act, &mut probe, |r| read |= held.contains(&r));
+                        if read || !matches!(act, Act::Arith(..) | Act::Neg(..) | Act::Step(..) | Act::Index { store: false, .. }) {
                             return read;
                         }
                         let Some((reads, writes)) = super::body::typed::touched(act, &probe) else { return false };
-                        if reads.contains(&dst) || writes.contains(&dst) { return false; }
+                        if reads.iter().any(|r| held.contains(r)) { return false; }
                         let number = matches!(act, Act::Arith(op, ..) if *op != ir::Arith::Add) || matches!(act, Act::Neg(..) | Act::Step(..));
-                        for r in writes { put(&mut probe, r, number.then_some(Kind::Num)); }
+                        for to in writes {
+                            held.remove(&to);
+                            put(&mut probe, to, number.then_some(Kind::Num));
+                        }
                     }
                 }
+                if held.is_empty() { return false; }
             }
         }
         false
@@ -3464,6 +3509,36 @@ mod tests {
             a.find_truth_items(0, &ir::live::Ends::of(&m.functions[0]));
             let expected = if live && !in_place { Kind::Borrowed } else { Kind::Bool };
             assert_eq!(a.item_kind(0, 0, dst as u32, &Regs::new()), expected);
+        }
+    }
+
+    #[test]
+    fn an_element_that_is_passed_on_is_what_the_callee_first_needs() {
+        for counts in [true, false] {
+            // `f(0, 1, 2) = g(0[1], 0[2])`, where `g` computes with both or reads a field of the second.
+            let mut f = ir::Builder::new("passes", 4);
+            let (x, y) = (f.reg(), f.reg());
+            let at = f.regs(3);
+            f.emit(Op::GetIndex { dst: x, on: 0, key: 1 });
+            f.emit(Op::GetIndex { dst: y, on: 0, key: 2 });
+            f.copy(at, 3);
+            f.copy(at + 1, x);
+            f.copy(at + 2, y);
+            f.call(at, at, [at + 1, at + 2]);
+            f.ret([at]);
+            let mut g = ir::Builder::new("takes", 2);
+            let out = g.reg();
+            if counts { g.binary(out, ir::Arith::Mul, 0, 1); } else { g.get_field(out, 1, "x"); }
+            g.ret([out]);
+            let m = ir::Module { init: vec![0], functions: vec![f.finish().unwrap(), g.finish().unwrap()], ..Default::default() };
+            let flows = [Flow::of(&m.functions[0]).unwrap(), Flow::of(&m.functions[1]).unwrap()];
+            let mut a = Analysis::new(&m, &flows, &infer::module(&m));
+            let known = Regs::from([(3, Kind::Func(1))]);
+            assert!(!a.numeric_item(0, 0, x as u32, &known), "no program without such arrays needs the guess");
+            a.packed = true;
+            assert_eq!(a.numeric_item(0, 0, x as u32, &known), counts);
+            assert_eq!(a.numeric_item(0, 1, y as u32, &known), counts);
+            assert!(!a.numeric_item(0, 0, x as u32, &Regs::new()), "an unknown callee");
         }
     }
 
