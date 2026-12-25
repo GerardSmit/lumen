@@ -16,6 +16,7 @@ use lumen_codegen::{BinaryOp as Bin, Block, ConvOp, FunctionBuilder, IntCC, MemK
 use std::collections::{BTreeMap, BTreeSet};
 
 mod expected;
+mod fields;
 mod loans;
 pub(super) use loans::Around;
 mod packed;
@@ -109,6 +110,9 @@ pub(in super::super) struct Typed {
     straight: BTreeSet<usize>,
     busy: BTreeSet<usize>,
     lends: bool,
+    /// The fields among them, and the registers whose object is known before each instruction. See `fields.rs`.
+    fields: BTreeMap<usize, (u32, Option<u32>)>,
+    shapes: BTreeMap<Node, loans::Loans>,
     /// The containers that loops look at once, see `spans.rs`.
     spans: spans::Spans,
     /// The registers whose slot in the activation holds no reference.
@@ -424,7 +428,7 @@ impl Typed {
                 _ => false,
             }).collect();
         let mut t = Self {
-            elements, expected, counts, whole: BTreeMap::new(), loans: BTreeMap::new(), straight: BTreeSet::new(), busy: BTreeSet::new(), lends: false, spans: Default::default(), acts, nodes, first, end, states: BTreeMap::new(), live: BTreeMap::new(), falls_back: BTreeSet::new(), policy, special,
+            elements, expected, counts, whole: BTreeMap::new(), loans: BTreeMap::new(), straight: BTreeSet::new(), busy: BTreeSet::new(), lends: false, fields: BTreeMap::new(), shapes: BTreeMap::new(), spans: Default::default(), acts, nodes, first, end, states: BTreeMap::new(), live: BTreeMap::new(), falls_back: BTreeSet::new(), policy, special,
             clean: clean.clone(), held: BTreeMap::new(),
         };
         t.liveness(f);
@@ -1102,15 +1106,18 @@ impl<'f> Lower<'_, 'f, '_> {
             }
             let (mut regs, mut committed, mut live) = (entering.clone(), false, true);
             let mut unexpected = None;
+            let mut shaped = if t.busy.contains(&pc) { Default::default() } else { t.shapes.get(&(state, pc)).cloned().unwrap_or_default() };
             for act in &t.acts[&pc] {
                 let before = regs.clone();
                 let needs = policy.apply(act, &mut regs, &t.live[&pc], &mut committed, &|r| t.clean.at(pc, r as usize));
                 self.overlay()?.late = false;
-                let mut straight = false;
+                let (mut straight, mut had) = (false, false);
                 if t.lends {
                     let mut lent = self.overlay()?.lent.clone();
                     let plan = t.plan((state, pc), act, &before, needs.is_some(), &row, &lent);
                     t.follow(plan, act, &before, &regs, needs.is_some(), &mut row, &mut lent);
+                    had = t.fields.get(&pc).is_some_and(|(on, _)| shaped.contains(on));
+                    t.follow_shapes(plan, act, pc, &before, needs.is_some(), &mut shaped);
                     match plan {
                         loans::Plan::End if !self.overlay()?.lent.is_empty() => {
                             // From here on the general body finds them in the activation.
@@ -1133,7 +1140,7 @@ impl<'f> Lower<'_, 'f, '_> {
                 }
                 if straight {
                     self.overlay()?.regs = regs.clone();
-                    self.straight(&t, act, &before, bail, &mut skipped)?;
+                    self.straight(&t, act, &before, had, bail, &mut skipped)?;
                     continue;
                 }
                 let Some(needs) = needs else {

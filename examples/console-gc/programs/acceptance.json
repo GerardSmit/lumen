@@ -149,6 +149,13 @@
       "suspension"
     ]
   },
+  "javascript/field_work.js": {
+    "row": "Read present, absent, inherited and computed fields of records of eight shapes, replace fields whose old values are still in use, and return small records from functions. Variants: a field that appears on every object, frozen records, a key given twice.",
+    "groups": [
+      "objects",
+      "calls"
+    ]
+  },
   "javascript/function_values.js": {
     "row": "Borrow, bind and apply the methods of functions as values, and run private members, computed keys and super reads in hot code. Variants: other borrowed methods.",
     "groups": [

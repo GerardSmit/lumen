@@ -44,6 +44,7 @@ mod closures;
 pub(super) mod found;
 pub(super) mod limb;
 mod literals;
+mod located;
 mod owners;
 mod steps;
 mod requests;
@@ -261,7 +262,7 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
                 if some && next.is_empty() { vec![pc] } else { next }
             },
             fields: &|pc| match &p.code[pc].op {
-                Op::GetField { on, name: name @ Const::Text(_), called: false, .. } => !build.ir.rules_at(p, pc).has(Rules::FIELD_ROLES)
+                Op::GetField { on, name: name @ Const::Text(_), called: false, .. } | Op::SetField { on, name: name @ Const::Text(_), .. } => !build.ir.rules_at(p, pc).has(Rules::FIELD_ROLES)
                     && !matches!((types.get(pc, *on), name), (ir::Type::Object(layout), Const::Text(name)) if build.ir.field_slot(layout, name).is_some()),
                 _ => false,
             },
