@@ -5,7 +5,7 @@
 //!   constant defaults, or nil, itself.
 //! - A list of the arguments after the parameters is not made where the function only reads its length and
 //!   elements at known positions.
-use super::live::Ends;
+use super::live::{entered, Ends};
 use super::{fit, infer, opt, Compare, Const, Function, Inst, Intrinsic, Module, Op, Reg, Results, Rules};
 use crate::aot_abi::{dynamic as abi, ZERO_BASED};
 use std::collections::BTreeSet;
@@ -71,7 +71,7 @@ fn complete(m: &mut Module) {
 
 /// Write every operation as those that `each` gives. The target of a branch among them is where it goes, from
 /// the first of these: `each` returns the branches with such targets, by their place among these.
-fn replace_with(f: &mut Function, mut each: impl FnMut(usize, Op, &mut Vec<Op>) -> Vec<(usize, usize)>) {
+pub(super) fn replace_with(f: &mut Function, mut each: impl FnMut(usize, Op, &mut Vec<Op>) -> Vec<(usize, usize)>) {
     let mut places = Vec::with_capacity(f.code.len() + 1);
     let mut code: Vec<Inst> = Vec::with_capacity(f.code.len());
     let (mut ops, mut inner) = (vec![], vec![]);
@@ -127,11 +127,7 @@ fn rest(f: &mut Function, lengths: &[Vec<u8>], base: Rules) {
     };
     // Every read comes after the only write, and no debugger shows the list.
     if list.iter().any(|&r| !ends.free_at(0, r)) || f.locals.iter().any(|l| list.contains(&l.reg)) { return; }
-    let mut entered: BTreeSet<usize> = f.frame_handler.iter().map(|h| h.at).collect();
-    for i in &f.code {
-        entered.extend(i.op.target());
-        if let Op::Enter { handler, .. } = i.op { entered.insert(handler); }
-    }
+    let entered = entered(f);
     if last != at && entered.contains(&last) { return; }
     let own = f.rules.unwrap_or(base);
     let mut reads = std::collections::BTreeMap::new();

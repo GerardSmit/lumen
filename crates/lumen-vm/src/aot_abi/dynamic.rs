@@ -289,6 +289,9 @@ pub const FRAME_VIEWS: u32 = u32::from_le_bytes(*b"VIEW");
 /// register then holds the source with an aux of the runtime's own, which only [`Service::Next`],
 /// [`Service::NextPair`] and [`Service::CloseIterator`] understand.
 pub const FRAME_ENTRIES: u32 = u32::from_le_bytes(*b"ENTR");
+/// The aux of an iterator register whose cursor gives the positions of a list, from the one in the first
+/// scratch word on, each with its element.
+pub const FRAME_POSITIONS: u32 = u32::from_le_bytes(*b"STP\x04");
 /// Scratch words of a private iterator, and behind them the two a [`Service::NextPair`] uses.
 pub const ITERATOR_WORDS: u32 = 3;
 pub const PAIR_WORDS: u32 = 2;

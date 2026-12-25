@@ -90,6 +90,7 @@ const ITEMS_DONE: Value = Value::plain(Word { tag: abi::NIL, aux: abi::FRAME_ITE
 
 /// The low bytes of the aux of a private cursor that is no [`Held::Items`]. The high one tells which.
 const STEPS: u32 = u32::from_le_bytes(*b"STP\0");
+const _: () = assert!(STEPS | 4 << 24 == abi::FRAME_POSITIONS);
 
 /// What a private cursor goes over, in the aux of the iterator register. The first scratch word is the
 /// position in the elements. Entries have the cursor of [`Table::entry_at`] in the second one and in

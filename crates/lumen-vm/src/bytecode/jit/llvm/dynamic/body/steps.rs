@@ -45,11 +45,7 @@ pub(super) fn splits(
 ) -> BTreeMap<usize, (u32, usize)> {
     let mut found = BTreeMap::new();
     if iterators.is_empty() { return found; }
-    let mut entered: BTreeSet<usize> = f.frame_handler.iter().map(|h| h.at).collect();
-    for i in &f.code {
-        entered.extend(i.op.target());
-        if let Op::Enter { handler, .. } = i.op { entered.insert(handler); }
-    }
+    let entered = ir::live::entered(f);
     for (pc, i) in f.code.iter().enumerate() {
         let Op::Next { iterator, .. } = i.op else { continue };
         if !iterators.contains(&(iterator as u32)) { continue; }
@@ -58,7 +54,190 @@ pub(super) fn splits(
     found
 }
 
+/// Where control goes on behind a step whose flag only the branch behind it reads.
+#[derive(Clone)]
+pub(super) struct Fused {
+    /// With a value, and without one.
+    then: Node,
+    end: Node,
+    /// Something reads the flag later, and the nil of the end.
+    flagged: bool,
+    emptied: bool,
+    /// The register the value goes to next, which can get it at once, and where control is then.
+    own: Option<(u32, Node)>,
+}
+
+impl Fused {
+    pub(super) fn nodes(&self) -> impl Iterator<Item = Node> {
+        [Some(self.then), Some(self.end), self.own.map(|o| o.1)].into_iter().flatten()
+    }
+}
+
+/// What follows the steps of the private iterators, which `ranges` has.
+pub(super) fn fused(f: &ir::Function, flow: &Flow, ends: &ir::live::Ends, ranges: &BTreeMap<u32, u32>) -> BTreeMap<Node, Fused> {
+    let mut found = BTreeMap::new();
+    if ranges.is_empty() { return found; }
+    let outs: BTreeMap<Node, usize> = flow.nodes.iter().copied().collect();
+    for &(node @ (_, pc), out) in &flow.nodes {
+        let Op::Next { dst, iterator, has } = f.code[pc].op else { continue };
+        if !ranges.contains_key(&(iterator as u32)) || dst == has || dst == iterator || has == iterator { continue; }
+        let Some(&Op::Branch { test, when: false, to }) = f.code.get(pc + 1).map(|i| &i.op) else { continue };
+        if test != has || pc + 2 >= f.code.len() { continue; }
+        let then = flow.node(out, pc + 2);
+        let mut own = None;
+        let mut at = then;
+        while let Some(&next) = outs.get(&at) {
+            match f.code[at.1].op {
+                Op::Nop | Op::Enter { .. } => {}
+                Op::Copy { dst: to, src } if src == dst && ![dst, has, iterator].contains(&to) && ends.ends(at.1, dst) => {
+                    own = Some((to as u32, flow.node(next, at.1 + 1))).filter(|_| at.1 + 1 < f.code.len());
+                    break;
+                }
+                _ => break,
+            }
+            if at.1 + 1 >= f.code.len() { break; }
+            at = flow.node(next, at.1 + 1);
+        }
+        found.insert(node, Fused {
+            then, end: flow.node(out, to), own,
+            flagged: !(ends.free_at(pc + 2, has) && ends.free_at(to, has)), emptied: !ends.free_at(to, dst),
+        });
+    }
+    found
+}
+
 impl Lower<'_, '_, '_> {
+    /// Leave the step for `to`. A typed body no longer knows what it kept of the register `written`.
+    fn step_to(&mut self, to: Node, written: Option<u32>) -> Result<(), String> {
+        let block = if let Some(o) = self.overlay.as_mut().filter(|_| written.is_some()) {
+            o.edge_after(&mut self.b, to, written)
+        } else {
+            self.reach(to.0, to.1)?
+        };
+        self.b.jump(block, &[]);
+        self.known.clear();
+        Ok(())
+    }
+
+    /// The iterator owns a list or tuple directly when Iterate resolved an
+    /// ordinary value cursor. Reload the view, bounds and data each time.
+    /// A hole, changed view or exhaustion continues at the same position.
+    pub(super) fn next_of_items(&mut self, dst: u32, it: u32, has: u32, at: u32) -> Result<(), String> {
+        let split = self.splits.contains(&self.pc);
+        let service = if split { Service::NextPair } else { Service::Next };
+        let ask = |l: &mut Self| l.call(service, dst, it, has, at + 1);
+        if self.cold() || dst == has || dst == it || has == it { return ask(self); }
+        let fused = self.fused.get(&(self.state, self.pc)).cloned();
+        let [slow, past, done] = std::array::from_fn(|_| self.b.create_block());
+        let other = if split { self.b.create_block() } else { slow };
+        let view = item_view(&mut self.b, self.base, it, other);
+        // A cursor counts physical positions even in a one-based language.
+        let index = self.bits(MemKind::I64, at);
+        let own = fused.as_ref().and_then(|f| f.own);
+        let into = own.map_or(dst, |o| o.0);
+        let words = |l: &mut Self| {
+            let slot = l.word_element(view, index, false, past);
+            l.read_slot(into, slot, None, Some(slow))
+        };
+        if self.build.packed { self.packed_or(into, view, index, false, slow, words)?; }
+        else { words(self)?; }
+        if own.is_some() && !self.known_plain(dst) {
+            // The copy that is passed by would have left nothing there.
+            self.replace(dst)?;
+            let nil = self.b.iconst(Type::I64, 0);
+            self.put_word(dst, nil, nil);
+        }
+        self.advance(at, index);
+        self.stepped(fused.as_ref(), has, own.map(|o| o.0), done)?;
+
+        self.b.switch_to_block(past);
+        // A disabled, empty or saturated view is ambiguous. Only a
+        // confirmed end can close the cursor without visiting Next.
+        let ended = exhausted_items(&mut self.b, view, index);
+        self.check(ended, slow);
+        match &fused {
+            Some(f) => {
+                let zero = self.b.iconst(Type::I64, 0);
+                self.store(it, abi::NIL, MemKind::I64, zero)?;
+                self.mark_items(it);
+                if f.emptied { self.store(dst, abi::NIL, MemKind::I64, zero)?; }
+                if f.flagged { self.store(has, abi::BOOL, MemKind::I64, zero)?; }
+                self.step_to(f.end, None)?;
+            }
+            None => {
+                self.finish_items(dst, it, has)?;
+                self.b.jump(done, &[]);
+            }
+        }
+        if split {
+            self.b.switch_to_block(other);
+            self.known.clear();
+            self.next_position(dst, it, at, slow)?;
+            // The value is taken apart where it is.
+            let whole = fused.map(|f| Fused { own: None, ..f });
+            self.stepped(whole.as_ref(), has, None, done)?;
+        }
+        self.b.switch_to_block(slow);
+        self.known.clear();
+        ask(self)?;
+        self.b.jump(done, &[]);
+        self.b.switch_to_block(done);
+        self.known.clear();
+        Ok(())
+    }
+
+    /// The step gave a value: go on behind the branch, or at `done` where the flag is read.
+    fn stepped(&mut self, fused: Option<&Fused>, has: u32, written: Option<u32>, done: Block) -> Result<(), String> {
+        let yes = self.int(1);
+        match fused {
+            Some(f) => {
+                if f.flagged { self.store_flag(has, yes)?; }
+                self.step_to(f.own.map_or(f.then, |o| o.1), written)
+            }
+            None => {
+                self.store_flag(has, yes)?;
+                self.b.jump(done, &[]);
+                self.known.clear();
+                Ok(())
+            }
+        }
+    }
+
+    fn advance(&mut self, at: u32, index: Value) {
+        let one = self.b.iconst(Type::I64, 1);
+        let next = self.b.binary(Bin::Iadd, index, one);
+        self.b.store(MemKind::I64, self.base, next, (at * abi::WORD_BYTES + abi::BITS_OFFSET) as i32);
+    }
+
+    /// A step over the positions of a list that is taken apart: see [`abi::Service::NextPair`].
+    fn next_position(&mut self, dst: u32, it: u32, at: u32, slow: Block) -> Result<(), String> {
+        let word = borrowed::word(&mut self.b, self.base, it);
+        borrowed::require(&mut self.b, word, abi::REF, slow);
+        let aux = self.b.load(MemKind::I32, word, abi::AUX_OFFSET as i32);
+        let marker = self.int(abi::FRAME_POSITIONS);
+        let marked = self.b.icmp(IntCC::Eq, aux, marker);
+        self.check(marked, slow);
+        let object = self.b.load(MemKind::I64, word, abi::BITS_OFFSET as i32);
+        let view = self.b.load(MemKind::I64, object, abi::VIEW_OFFSET as i32);
+        self.even(view, true, slow);
+        let index = self.bits(MemKind::I64, at);
+        let slot = self.word_element(view, index, false, slow);
+        let parts = at + abi::ITERATOR_WORDS;
+        self.read_slot(parts + 1, slot, None, Some(slow))?;
+        let base = self.b.iconst(Type::I64, i64::from(self.rules.index() == aot_abi::ONE_BASED));
+        let position = self.b.binary(Bin::Iadd, index, base);
+        if self.rules.has(Rules::DOUBLE_NUMBERS) {
+            let n = self.b.convert(ConvOp::FromSint, Type::F64, position);
+            self.store(parts, abi::NUM, MemKind::F64, n)?;
+        } else {
+            self.store(parts, abi::INT, MemKind::I64, position)?;
+        }
+        let zero = self.b.iconst(Type::I64, 0);
+        self.store(dst, abi::HOLE, MemKind::I64, zero)?;
+        self.advance(at, index);
+        Ok(())
+    }
+
     pub(super) fn unpack(&mut self, first: u32, count: usize, src: u32, how: &Spread) -> Result<(), String> {
         let Some(&parts) = self.pairs.get(&self.pc) else { return self.unpack_items(first, count, src, how) };
         // The step left a hole for a pair that it did not build.
@@ -94,11 +273,27 @@ impl Lower<'_, '_, '_> {
         self.even(view, true, slow);
         let bare = bare_items(&mut self.b, view);
         self.check(bare, slow);
-        // The source keeps its register, so a miss can start again.
-        for (i, dst) in written.enumerate() {
-            let index = self.b.iconst(Type::I64, i as i64);
-            let slot = self.word_element(view, index, false, slow);
-            self.read_slot(dst, slot, None, Some(slow))?;
+        let readable = self.b.load(MemKind::I64U32, view, std::mem::offset_of!(abi::Direct, readable) as i32);
+        let wanted = self.b.iconst(Type::I64, count as i64);
+        let enough = self.b.icmp(IntCC::Uge, readable, wanted);
+        self.check(enough, slow);
+        let data = self.b.load(MemKind::I64, view, std::mem::offset_of!(abi::Direct, data) as i32);
+        let place = |i: usize| i as i32 * abi::WORD_BYTES as i32;
+        let tags: Vec<Value> = (0..count).map(|i| self.b.load(MemKind::I32, data, place(i) + abi::TAG_OFFSET as i32)).collect();
+        let hole = self.int(abi::HOLE);
+        let present: Vec<Value> = tags.iter().map(|&tag| self.b.icmp(IntCC::Ne, tag, hole)).collect();
+        let present = self.all(&present);
+        self.check(present, slow);
+        // Every element has another owner before a register lets go of what can hold the list.
+        let values: Vec<(Value, Value)> = tags.iter().enumerate().map(|(i, &tag)| {
+            let head = self.b.load(MemKind::I64, data, place(i) + abi::TAG_OFFSET as i32);
+            let bits = self.b.load(MemKind::I64, data, place(i) + abi::BITS_OFFSET as i32);
+            self.retain(tag, bits);
+            (head, bits)
+        }).collect();
+        for (dst, (head, bits)) in written.zip(values) {
+            self.replace(dst)?;
+            self.put_word(dst, head, bits);
         }
         self.or(slow, ask)
     }
@@ -121,6 +316,39 @@ impl Lower<'_, '_, '_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_step_goes_on_where_its_value_is_kept() {
+        for (reads_flag, reads_value) in [(false, false), (true, false), (false, true)] {
+            let mut b = ir::Builder::new("loop", 1);
+            let (it, value, has, own, error) = (b.reg(), b.reg(), b.reg(), b.reg(), b.reg());
+            let (end, pad) = (b.label(), b.label());
+            b.emit(Op::Iterate { dst: it, src: 0, over: ir::Over::Default });
+            let head = b.here();
+            b.emit(Op::Next { dst: value, iterator: it, has });
+            b.branch(has, false, end);
+            b.enter(pad, error);
+            b.copy(own, value);
+            b.set_global("seen", if reads_flag { has } else if reads_value { value } else { own });
+            b.leave();
+            b.jump(head);
+            b.bind(pad);
+            b.emit(Op::Throw { value: error, keeps_frames: true });
+            b.bind(end);
+            b.ret([0]);
+            let f = b.finish().unwrap();
+            let flow = Flow::of(&f).unwrap();
+            let ends = ir::live::Ends::of(&f);
+            assert!(fused(&f, &flow, &ends, &BTreeMap::new()).is_empty());
+            let all = fused(&f, &flow, &ends, &BTreeMap::from([(it as u32, 9)]));
+            let ((_, pc), s) = all.into_iter().next().unwrap();
+            assert_eq!((pc, s.then.1, s.flagged, s.emptied), (1, 3, reads_flag, false));
+            assert!(matches!(f.code[s.end.1].op, Op::Return { .. }));
+            assert_eq!(s.own.map(|(r, (_, at))| (r as usize, at)), (!reads_value).then_some((own, 5)));
+            if let Some((_, (state, _))) = s.own { assert_eq!(flow.handlers(state).len(), 1); }
+            assert!(flow.handlers(s.then.0).is_empty());
+        }
+    }
 
     /// A loop over register 0 with `between` before its value is taken apart, and `after` behind that.
     fn found(rules: Rules, how: Spread, between: impl FnOnce(&mut ir::Builder, Reg), after: impl FnOnce(&mut ir::Builder, Reg)) -> bool {
