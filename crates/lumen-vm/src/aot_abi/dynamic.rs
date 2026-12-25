@@ -1366,6 +1366,8 @@ services! {
     Accessor = 39, "aot-dynamic", lumen_d1_accessor, ANY;
     /// Store `R(c)` as the own property `R(b)` of `R(a)`, without setters and prototypes. With `imm` 0
     /// the property is skipped by enumeration.
+    /// The bits of `imm` from the second on are a scratch register with the site of a named field, as [`Service::SetField`]
+    /// has it, or 0.
     Define = 28, "aot-dynamic", lumen_d1_define, ANY;
     /// `R(a) = BOOL(R(b) is an instance of R(c))`, or of any class in a tuple.
     InstanceOf = 40, "aot-dynamic", lumen_d1_instance_of, ANY;

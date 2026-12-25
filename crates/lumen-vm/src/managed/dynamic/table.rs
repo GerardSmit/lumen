@@ -345,6 +345,7 @@ pub(super) struct Fixed {
 }
 
 impl Fixed {
+    #[cfg(test)]
     fn with_room(shape: Held, room: usize) -> Option<Self> {
         let mut slots = Items::new();
         if room != 0 { slots.try_reserve_exact(room).ok()?; }

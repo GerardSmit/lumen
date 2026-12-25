@@ -619,7 +619,24 @@ service! {
     }
 
     fn lumen_d1_define(ctx, r, a, b, c, imm) {
+        let (scratch, imm) = (imm >> 1, imm & 1);
         let mut value = r.get(c);
+        if let (Some(site), true) = (requested_site(&r, scratch), imm != 0) {
+            // A field that adds nothing but itself is one of a store, too, and what the place learns is the same.
+            value = match r.peek(a, |on| r.peek(b, |key| ctx.t_add_step(on, key, value, Some(site)))) {
+                Ok(()) => { r.set(scratch, Value::NIL); return Ok(()); }
+                Err(v) => v,
+            };
+            value = match r.peek(a, |on| r.peek(b, |key| ctx.t_store_slot(on, key, value))) {
+                Ok(found) => { fill_site(ctx, &r, scratch, Some(found)); return Ok(()); }
+                Err(v) => v,
+            };
+            r.set(scratch, Value::NIL);
+            value = match ctx.t_add_known(&r.get(a), &r.get(b), value, Some(site)) {
+                Ok(done) => return done,
+                Err(v) => v,
+            };
+        }
         if imm != 0 {
             value = match r.peek(a, |on| r.peek(b, |key| ctx.t_define_step(on, key, value))) {
                 Ok(()) => return Ok(()),
@@ -1084,6 +1101,40 @@ mod field_site_tests {
             ctx.raw_set(&on, inherited.clone(), Value::int(9)).unwrap();
             assert!(ctx.t_looked_up(&on, 1).is_none());
             assert_eq!(read(ctx, &on, Word::field_site(1)).0, Word::int(9));
+        });
+    }
+
+    #[test]
+    fn a_copy_of_a_record_has_its_fields_in_the_object_and_what_is_defined_after_it() {
+        let rules = Rules::FIELDS_ARE_KEYS.with(Rules::TEXT_KEYS).with(Rules::PROTOTYPE_FIELD);
+        with_names(rules, &["x", "y", "hand"], |ctx| {
+            let item = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let owners = || item.payload().unwrap().strong();
+            let before = owners();
+            let from = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            for n in 0..2 { ctx.raw_set(&from, ctx.constant(n).clone(), item.clone()).unwrap(); }
+            let to = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            assert!(ctx.t_spread_slots(&to, &from));
+            assert_eq!(owners(), before + 4);
+            let shape = |v: &Value| (v.payload().unwrap().borrow().shape, v.read_table(|t| t.direct.shape).unwrap());
+            assert_eq!(shape(&to), shape(&from));
+            assert_ne!(shape(&to).0, 0);
+            // It is empty no more, and nothing is copied into itself.
+            assert!(!ctx.t_spread_slots(&to, &from) && !ctx.t_spread_slots(&to, &to));
+            // A definition that has a site adds the field, and then replaces it.
+            for n in [16, 17] {
+                let mut words = [to.clone(), ctx.constant(2).clone(), Value::int(n), Value::plain(Word::field_site(1))];
+                // SAFETY: the words outlive the call, and register 3 is the scratch register with the site.
+                let status = unsafe {
+                    lumen_d1_define(ctx as *const Context as *mut Context, words.as_mut_ptr().cast(), 0, 1, 2, 1 | 3 << 1)
+                };
+                assert_eq!((status, words[3].word()), (crate::aot_abi::OK, Word::NIL));
+                assert_eq!(ctx.field(&to, ctx.constant(2)).unwrap().as_index(), Some(n));
+                assert_eq!(to.read_table(Table::count), Some(3));
+            }
+            assert!(ctx.lookup(&from, ctx.constant(2)).unwrap().is_none());
+            drop((from, to));
+            assert_eq!(owners(), before);
         });
     }
 

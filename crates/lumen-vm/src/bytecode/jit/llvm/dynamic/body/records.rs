@@ -1,6 +1,6 @@
 //! Making a record that the program writes with its names, without the runtime: a free slot of the heap gets the image
 //! that the runtime keeps of a record with these names (see [`abi::CallStack::literals`]), and then its own values.
-use super::{abi, borrowed, direct, words, Bin, Const, ConvOp, Function, FunctionBuilder, IntCC, Lower, MemKind, Op, Refs, Rules, Service, Type, Value};
+use super::{abi, borrowed, direct, words, Bin, Block, Const, ConvOp, Function, FunctionBuilder, IntCC, Lower, MemKind, Op, Refs, Rules, Service, Type, Value};
 use super::super::{births, image};
 use lumen_codegen::{FuncRef, Signature};
 use std::mem::{offset_of, size_of};
@@ -21,7 +21,7 @@ fn signature() -> Signature {
 impl Lower<'_, '_, '_> {
     /// The constant that the register `r` was set to last before the current instruction, in the order of the code.
     /// Control can come from elsewhere, so this has to be checked where it matters.
-    fn text_before(&self, r: usize) -> Option<&Const> {
+    pub(super) fn text_before(&self, r: usize) -> Option<&Const> {
         for i in self.f.code[..self.pc].iter().rev().take(NEAR) {
             if let Op::Const { dst, value } = &i.op { if *dst == r { return Some(value).filter(|v| matches!(v, Const::Text(_))); } }
             let mut written = false;
@@ -42,20 +42,25 @@ impl Lower<'_, '_, '_> {
         let other = self.b.create_block();
         for (i, (name, &key)) in names.iter().zip(&keys).enumerate() {
             let r = first + 2 * i as u32;
-            let (head, bits) = match image::inline_text(&self.build.sets, name, key) {
-                Some(word) => (self.b.iconst(Type::I64, (u64::from(word.aux) << 32 | u64::from(word.tag)) as i64), self.b.iconst(Type::I64, word.bits as i64)),
-                None => {
-                    let at = borrowed::constant_at(&mut self.b, self.ctx, key);
-                    (self.b.load(MemKind::I64, at, abi::TAG_OFFSET as i32), self.b.load(MemKind::I64, at, abi::BITS_OFFSET as i32))
-                }
-            };
-            let (held, held_bits) = (self.head(r), self.bits(MemKind::I64, r));
-            let tests = [self.b.icmp(IntCC::Eq, held, head), self.b.icmp(IntCC::Eq, held_bits, bits)];
-            let same = self.all(&tests);
-            self.check(same, other);
+            self.holds_text(r, name, key, other);
         }
         self.record_of(dst, first, &keys)?;
         self.or(other, |l| l.call(Service::New, dst, first, count as u32, abi::OBJECT))
+    }
+
+    /// Go on where the register `r` holds the text `name`, which is the constant `key`.
+    pub(super) fn holds_text(&mut self, r: u32, name: &Const, key: u32, other: Block) {
+        let (head, bits) = match image::inline_text(&self.build.sets, name, key) {
+            Some(word) => (self.b.iconst(Type::I64, (u64::from(word.aux) << 32 | u64::from(word.tag)) as i64), self.b.iconst(Type::I64, word.bits as i64)),
+            None => {
+                let at = borrowed::constant_at(&mut self.b, self.ctx, key);
+                (self.b.load(MemKind::I64, at, abi::TAG_OFFSET as i32), self.b.load(MemKind::I64, at, abi::BITS_OFFSET as i32))
+            }
+        };
+        let (held, held_bits) = (self.head(r), self.bits(MemKind::I64, r));
+        let tests = [self.b.icmp(IntCC::Eq, held, head), self.b.icmp(IntCC::Eq, held_bits, bits)];
+        let same = self.all(&tests);
+        self.check(same, other);
     }
 
     /// `dst =` the record of as many pairs from the register `first` on as there are `keys`, the constants that the

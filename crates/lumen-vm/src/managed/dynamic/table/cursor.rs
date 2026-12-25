@@ -507,7 +507,7 @@ impl Context {
     /// into new storage. Only the immutable shape is shared.
     pub(in crate::managed::dynamic) fn t_spread_slots(&self, target: &Value, source: &Value) -> bool {
         if source.same(target) || self.rules().has(Rules::NIL_REMOVES) { return false; }
-        let fixed = source.read_table(|t| {
+        let copied = source.read_table(|t| {
             if t.kind != abi::OBJECT || !t.map.is_empty() || !t.hidden.is_empty() || t.weak != 0
                 || !t.keys.is_nil() || !t.items.is_empty() { return None; }
             let f = t.fixed.as_ref()?;
@@ -526,18 +526,22 @@ impl Context {
                 }
             };
             if !ordinary { return None; }
-            // A copy mostly gets another field right after.
-            let mut fixed = Fixed::with_room(f.shape.clone(), (f.slots.len() + 2) & !1)?;
-            fixed.slots.extend(f.slots.iter().cloned());
-            Some(fixed)
+            Some((f.shape.clone(), f.slots.len()))
         }).flatten();
-        let Some(fixed) = fixed else { return false };
+        let Some((shape, count)) = copied else { return false };
+        let mut first = self.t_root(abi::OBJECT).and_then(|root| target.first_fields(root));
         target.add_to_table(|t| {
             if t.kind != abi::OBJECT || !t.bare() || t.frozen() || !t.items.is_empty()
                 || t.flags & (READONLY | CLOSED | SEALED) != 0 || !t.hidden.is_empty()
                 || !t.keys.is_nil() || t.weak != 0
                 || t.fixed.as_ref().is_some_and(|f| !f.shape.grows() || !f.shape.names.is_empty()) { return None; }
-            t.use_fixed(fixed);
+            t.unnamed = false;
+            if t.fixed.is_none() { t.fixed = first.take(); }
+            let own = t.fixed.get_or_insert_with(|| Fixed { shape: shape.clone(), slots: Items::new() });
+            // The room in the object is mostly enough. A copy mostly gets another field right after.
+            if own.slots.capacity() < count { own.slots.try_reserve_exact((count + 2) & !1).ok()?; }
+            source.read_table(|from| if let Some(f) = &from.fixed { for v in f.slots.iter() { own.slots.push(v.clone()); } });
+            own.shape = shape;
             Some(())
         }).is_some()
     }
