@@ -180,6 +180,7 @@ impl Entries {
     fn next_from_cursor(&self, cursor: &mut u64) -> Option<(usize, &Entry<Value, Prop>)> { self.0.as_ref()?.next_from_cursor(cursor) }
     fn insert_new(&mut self, hash: u64, key: Value, val: Prop) -> usize { self.map().insert_new(hash, key, val) }
     fn set_reuse(&mut self, on: bool) { self.map().set_reuse(on) }
+    fn take_all(&mut self) -> Option<OrderedMap<Value, Prop>> { self.0.as_mut().map(|m| m.take_all()) }
     fn try_reserve(&mut self, additional: usize) -> bool {
         if additional == 0 && self.0.is_none() { return true; }
         self.map().try_reserve(additional)

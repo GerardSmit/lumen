@@ -11,6 +11,8 @@ pub(crate) mod arguments;
 mod assigned;
 #[cfg(feature = "aot-dynamic-lowering")]
 pub(crate) mod attempts;
+#[cfg(feature = "aot-dynamic-lowering")]
+mod joins;
 mod build;
 #[cfg(feature = "aot-dynamic-lowering")]
 pub(crate) mod classes;

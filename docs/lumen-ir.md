@@ -621,7 +621,8 @@ nothing that it went through changed.
 
 `ir/attempts.rs` runs last, for native output. In front of a call of a method whose declared name suggests one of
 `attempted`, an `Attempt` does the same in place when the receiver is an ordinary container or text. When it is
-not, it has done nothing and control goes to the call as it was written.
+not, it has done nothing and control goes to the call as it was written. Before that, `ir/joins.rs` makes one `Concat` of
+additions in a row that are known to join texts and numbers.
 
 `ir/cursors.rs` does the same for a call that makes an iterator over a list, map or set (`ListKeys`, `ListValues`,
 `ListEntries`, `MapKeys`, `MapValues`, `MapEntries`) when only a loop, a list being built or an assignment to several registers

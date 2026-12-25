@@ -445,7 +445,7 @@ pub enum Op {
 pub fn attempted(id: Intrinsic) -> Option<usize> {
     use Intrinsic as I;
     match id {
-        I::ListPop => Some(0),
+        I::ListPop | I::MapClear => Some(0),
         I::ListPush | I::TextUnitAt | I::MapGet | I::MapHas | I::MapDelete | I::SetAdd => Some(1),
         I::MapSet => Some(2),
         _ => None,

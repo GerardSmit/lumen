@@ -647,6 +647,29 @@ pub unsafe extern "C" fn lumen_v1_entry_edit(
     ctx.entry_edit(id, crate::kind::Kinds(kinds), on, key, value)
 }
 
+/// A step of the cursor over a map or set that compiled code keeps in the register `it` and the scratch words at
+/// `at`, see [`Context::entry_step`]. It never raises.
+///
+/// # Safety
+/// Called by compiled code of a module that is open. The addresses are of registers of its activation, `at` has
+/// three words that own nothing, and `second` can be null.
+#[no_mangle]
+pub unsafe extern "C" fn lumen_v1_entry_next(
+    raw: *mut Context, it: *const Word, at: *mut Word, first: *mut Word, second: *mut Word,
+) -> u32 {
+    // Value is transparent over Word.
+    let (Some(ctx), Some(source)) = (raw.as_ref(), it.cast::<Value>().as_ref()) else { return 0 };
+    if ctx.dynamic.get().is_none() { return 0; }
+    let places = [0, 1, 2].map(|i| (*at.add(i)).bits);
+    let Some((places, one, two)) = ctx.entry_step(source, places, !second.is_null()) else { return 0 };
+    for (i, n) in places.into_iter().enumerate() { at.add(i).write(Word::int(n)); }
+    let old = core::ptr::replace(first.cast::<Value>(), one);
+    let other = two.map(|v| core::ptr::replace(second.cast::<Value>(), v));
+    // What was there goes when nothing looks at the registers any more.
+    drop((old, other));
+    1
+}
+
 /// Read a constant-name property without invoking an accessor, hook or
 /// conversion. A proved absence returns a real NIL word. An unknown
 /// result returns null and restarts the original operation.
