@@ -529,7 +529,17 @@ pub(crate) fn coll_values(i: &Interp, v: &Value) -> Option<Vec<Value>> {
     Some(out)
 }
 
-/// [`array_values`], else [`coll_values`].
+/// The elements iterating a typed array yields, when that runs no code.
+pub(crate) fn view_values(i: &Interp, v: &Value) -> Option<Vec<Value>> {
+    let Value::Obj(o) = v else { return None };
+    let info = i.typed_arrays.get(&(Gc::as_ptr(o) as usize))?;
+    if disabled() || !i.plain_list_iteration(o) {
+        return None;
+    }
+    i.ta_values(info)
+}
+
+/// [`array_values`], [`coll_values`] or [`view_values`].
 pub(crate) fn values(i: &Interp, v: &Value) -> Option<Vec<Value>> {
-    array_values(i, v).or_else(|| coll_values(i, v))
+    array_values(i, v).or_else(|| coll_values(i, v)).or_else(|| view_values(i, v))
 }

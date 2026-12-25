@@ -87,7 +87,7 @@ mod store;
 pub mod view;
 
 pub use format::{
-    load, load_bits, load_f64, load_int, store, store_bits, store_f64, store_float_checked,
+    convert_all, load_all, store_all, load, load_bits, load_f64, load_int, store, store_bits, store_f64, store_float_checked,
     store_int_checked, store_int_wrapping, struct_code, ByteOrder, ElemKind, PackError, Scalar,
     StructCode, StructMode,
 };

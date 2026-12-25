@@ -2,6 +2,7 @@
 //! The buffer is a separate object, so views over the same bytes see each other's writes.
 use super::*;
 use lumen_common::buffer::{
+    convert_all, load_all, store_all,
     load_f64, load_int, store_f64, store_float_checked, store_int_checked, ByteOrder, ElemKind,
 };
 #[cfg(feature = "aot-bigint")]
@@ -372,6 +373,24 @@ impl Context {
         self.typed_store(&current, pos, &word)
     }
 
+    /// Store the first `count` elements of `from` in `to` from element `at` on, all at once. Both have them.
+    /// False, with nothing done, where the elements need more than a conversion of numbers.
+    pub(super) fn typed_convert(&self, from: &Info, to: &Info, at: usize, count: usize) -> Res<bool> {
+        if !to.lenient() || from.kind.is_64bit_int() || to.kind.is_64bit_int() { return Ok(false); }
+        let mut bytes = Vec::new();
+        library::reserve(self, &mut bytes, count * from.size())?;
+        // The two can share their memory.
+        let read = self.with_frozen(&from.buffer, |b| b.get(from.offset..from.offset + count * from.size()).map(|b| bytes.extend_from_slice(b)));
+        if read.flatten().is_none() { return self.raise(abi::BOUNDS); }
+        self.buffer_patch(&to.buffer, to.offset + at * to.size(), count * to.size(), |out| convert_all(from.kind, &bytes, to.kind, out, ORDER))
+    }
+
+    /// Store `nums` in `to` from element `at` on. As [`Self::typed_convert`] otherwise.
+    pub(super) fn typed_numbers(&self, nums: &[f64], to: &Info, at: usize) -> Res<bool> {
+        if !to.lenient() || to.kind.is_64bit_int() { return Ok(false); }
+        self.buffer_patch(&to.buffer, to.offset + at * to.size(), nums.len() * to.size(), |out| store_all(to.kind, nums, out, ORDER))
+    }
+
     pub(super) fn typed_values(&self, info: &Info) -> Res<Vec<Value>> {
         let (size, count) = (info.size(), self.typed_count(info));
         if count == 0 { return Ok(Vec::new()); }
@@ -386,6 +405,15 @@ impl Context {
             library::reserve(self, &mut bytes, range.len())?;
             self.with_frozen(&info.buffer, |b| bytes.extend_from_slice(&b[range]));
             for c in bytes.chunks_exact(size) { out.push(self.element_out(info.kind, c, ORDER)?); }
+            return Ok(out);
+        }
+        if self.rules().has(Rules::DOUBLE_NUMBERS) && !info.kind.is_64bit_int() {
+            let mut nums = [0.0; 256];
+            self.with_frozen(&info.buffer, |b| for run in b[range].chunks(nums.len() * size) {
+                let n = run.len() / size;
+                load_all(info.kind, run, &mut nums[..n], ORDER);
+                out.extend(nums[..n].iter().map(|&x| Value::num(x)));
+            });
             return Ok(out);
         }
         if let Some(result) = self.with_frozen(&info.buffer, |b| {

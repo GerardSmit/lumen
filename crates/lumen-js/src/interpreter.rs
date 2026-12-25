@@ -2387,6 +2387,34 @@ impl Interp {
         });
     }
 
+    /// Store the first `len` elements of the view `src` in `dst` from element `at` on, as [`ta_store`](Self::ta_store)
+    /// stores the value of each. Both have them, and either both or neither hold BigInts. Elements of the
+    /// same memory are read before any is written.
+    pub(crate) fn ta_convert(&mut self, src: &TaInfo, dst: &TaInfo, at: usize, len: usize) {
+        if src.kind == dst.kind {
+            return self.ta_copy_bytes(src, 0, dst, at, len);
+        }
+        let Some(from) = self.ta_read_bytes(src, 0, len) else { return };
+        let start = dst.offset + at * dst.kind.elsize();
+        self.with_buffer_bytes_mut(dst.buffer, |buf| {
+            if let Some(to) = buf.get_mut(start..start + len * dst.kind.elsize()) {
+                lumen_common::buffer::convert_all(src.kind.elem(), &from, dst.kind.elem(), to, lumen_common::buffer::ByteOrder::Little);
+            }
+        });
+    }
+
+    /// The values of all elements of a view, `None` when it is out of the bounds of its memory.
+    pub(crate) fn ta_values(&self, info: &TaInfo) -> Option<Vec<Value>> {
+        let len = self.ta_len(info)?;
+        if info.kind.is_bigint() {
+            return Some((0..len).map(|k| self.ta_read(info, k)).collect());
+        }
+        let bytes = self.ta_read_bytes(info, 0, len)?;
+        let mut nums = vec![0.0; len];
+        lumen_common::buffer::load_all(info.kind.elem(), &bytes, &mut nums, lumen_common::buffer::ByteOrder::Little);
+        Some(nums.into_iter().map(Value::Num).collect())
+    }
+
     /// Copy `nelems` raw elements from `src` (at `src_start`) into `dst` (at `dst_start`), both of
     /// the same element size, without an intermediate buffer. Overlapping ranges of one buffer
     /// copy as if the source were read first. Silently drops what doesn't fit, like
