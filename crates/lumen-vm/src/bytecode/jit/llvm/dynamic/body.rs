@@ -39,7 +39,7 @@ mod added;
 mod bitwise;
 pub(super) mod borrowed;
 mod cells;
-mod found;
+pub(super) mod found;
 pub(super) mod limb;
 mod literals;
 mod owners;
@@ -1068,6 +1068,34 @@ impl Lower<'_, '_, '_> {
         self.after(Service::Construct, status)
     }
 
+    /// Run the initializer that `class` itself has under `member` on `object`, with the `count` arguments behind it.
+    fn initialize(&mut self, ran: u32, (class, target): (u32, u32), member: &Const, object: u32, count: u32) -> Result<(), String> {
+        let no = self.int(0);
+        if self.cold() || self.build.ir.suspends || count > direct::ARGS || class > 0xffff || target > 0xffff { return self.store_flag(ran, no); }
+        self.record_rules()?;
+        let name = self.build.pool.add(member);
+        let f = direct::initialization(self.build, &mut self.b, &mut self.refs, count)?;
+        let args = [self.ctx, self.base, self.int(object), self.int(class | target << 16), self.int(name)];
+        let status = self.b.call_fn(f, &args)[0];
+        self.known.clear();
+        let declined = self.is_status(status, abi::NO_RESULT);
+        let (entered, other, done) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+        self.b.brif(declined, other, &[], entered, &[]);
+        self.b.switch_to_block(entered);
+        self.after(Service::InitializeEnter, status)?;
+        let yes = self.int(1);
+        self.store_flag(ran, yes)?;
+        self.b.jump(done, &[]);
+        self.b.switch_to_block(other);
+        self.known.clear();
+        let no = self.int(0);
+        self.store_flag(ran, no)?;
+        self.b.jump(done, &[]);
+        self.b.switch_to_block(done);
+        self.known.clear();
+        Ok(())
+    }
+
     /// Emit `fast` when `guard` holds and the service otherwise.
     fn fast(
         &mut self, guard: impl FnOnce(&mut Self) -> Value, fast: impl FnOnce(&mut Self), slow: impl FnOnce(&mut Self) -> Result<(), String>,
@@ -1940,10 +1968,8 @@ impl Lower<'_, '_, '_> {
         if self.cold() { return self.call(Service::GetField, dst, on, 0, name); }
         let site = self.build.field_site(self.unit, self.pc);
         let ask = move |l: &mut Self| {
-            let found = l.find_field(dst, on, name)?;
-            let (ask, done) = (l.b.create_block(), l.b.create_block());
-            l.b.brif(found, done, &[], ask, &[]);
-            l.b.switch_to_block(ask);
+            let done = l.b.create_block();
+            l.find_field(dst, on, name, done)?;
             let scratch = l.request_field(site);
             l.call(Service::GetField, dst, on, scratch << 1, name)?;
             l.b.jump(done, &[]);
@@ -2272,7 +2298,12 @@ impl Lower<'_, '_, '_> {
         if self.cold() { return self.call(service, dst, index, 0, 0); }
         let slow = self.b.create_block();
         let at = if cell { self.captured_cell(index, slow) } else { self.capture(index, slow) };
-        self.read_slot(dst, at, None, cell.then_some(slow))?;
+        if let Some(tag) = self.cell_tag(index).filter(|_| cell) {
+            let bits = self.b.load(MemKind::I64, at, abi::BITS_OFFSET as i32);
+            self.store(dst, tag, MemKind::I64, bits)?;
+        } else {
+            self.read_slot(dst, at, None, cell.then_some(slow))?;
+        }
         self.or(slow, |l| l.call(service, dst, index, 0, 0))
     }
 
@@ -2308,8 +2339,29 @@ impl Lower<'_, '_, '_> {
         if self.cold() { return self.call(Service::SetUpvalueCell, src, index, 0, 0); }
         let slow = self.b.create_block();
         let at = self.captured_cell(index, slow);
-        self.store_scalar(at, src, slow);
+        match self.cell_tag(index) {
+            Some(tag) if self.tag_of(src) == Some(tag) => copy_word(&mut self.b, self.base, (src * abi::WORD_BYTES) as i32, at, 0),
+            _ => self.replace_word(src, at, slow),
+        }
         self.or(slow, |l| l.call(Service::SetUpvalueCell, src, index, 0, 0))
+    }
+
+    /// The tag of all that is in the cell that the capture `index` is, when that is known and no reference.
+    fn cell_tag(&self, index: u32) -> Option<u32> {
+        self.build.types.get(self.unit as usize).and_then(|t| Self::type_tag(t.cell(index as usize))).filter(|&tag| tag < abi::REF)
+    }
+
+    /// Replace the word at `at`, which is no register, with a copy of register `src`. Control goes to `slow` with
+    /// nothing changed when either is a hole or the word is the last owner of an object.
+    fn replace_word(&mut self, src: u32, at: Value, slow: Block) {
+        borrowed::present(&mut self.b, at, slow);
+        let from = borrowed::word(&mut self.b, self.base, src);
+        borrowed::present(&mut self.b, from, slow);
+        let tag = self.tag(src);
+        let ready = self.b.create_block();
+        direct::vacate(&mut self.b, at, ready, slow);
+        self.b.switch_to_block(ready);
+        words::copy_into(&mut self.b, from, tag, at);
     }
 
     /// `name = src` for the global the constant `name` names: a bool or number replaces one in the
@@ -2347,6 +2399,7 @@ impl Lower<'_, '_, '_> {
             let (ask, done) = (l.b.create_block(), l.b.create_block());
             l.b.brif(added, done, &[], ask, &[]);
             l.b.switch_to_block(ask);
+            l.put_field(src, on, name, done)?;
             let scratch = l.request_field(site);
             l.call(Service::SetField, src, on, scratch, name)?;
             l.b.jump(done, &[]);
@@ -3423,6 +3476,8 @@ impl Lower<'_, '_, '_> {
             }
             Op::CallList { dst, callee, list, names } => self.call(Service::CallList, r(dst), r(callee), r(list), names.map_or(0, |r| r as u32 + 1))?,
             Op::Construct { dst, args, .. } => self.construct(r(dst), args.len() as u32 + 1)?,
+            Op::Initialize { ran, class, member, object, target, args } =>
+                self.initialize(r(ran), (r(class), r(target)), member, r(object), args.len() as u32)?,
             Op::Return { values } => {
                 let at = first(&values.regs);
                 let (count, open) = counted(at, values);

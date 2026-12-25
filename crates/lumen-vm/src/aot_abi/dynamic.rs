@@ -28,7 +28,7 @@ pub use crate::kind::*;
 /// One tagged value. Integers are sign extended and handles zero extended to
 /// 64 bits, so compiled code never depends on byte order or pointer width.
 #[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Word {
     pub tag: u32,
     pub aux: u32,
@@ -83,6 +83,8 @@ pub struct CallStack {
     /// there are, a power of two.
     pub lookups: u64,
     pub lookup_mask: u64,
+    /// The address of the first of [`Birth::COUNT`] records, zero before there is any.
+    pub births: u64,
 }
 
 /// How compiled code enters a plain closure of a function itself: one without bound values or
@@ -209,6 +211,12 @@ pub struct Method {
 /// field in. The other kinds hold for tables with the prototype `proto`, as [`Direct::proto`] names it,
 /// while the count of changes is `changes`: [`LOOKUP_VALUE`] when the read gives `value`, NIL for a
 /// field found nowhere, and [`LOOKUP_GETTER`] when it calls `value`.
+/// A store has a key of its own ([`Lookup::STORES`]) and the kind [`LOOKUP_SETTER`]: it calls `value`, also only
+/// for tables with [`Direct::grown`], which take new fields.
+/// A record with [`LOOKUP_OWN`] is of one class, whose address is in place of the shape, with [`Lookup::OWN`] in the
+/// key: the class itself has the function `value` under that name while the count of changes is `changes`, and
+/// [`Service::InitializeEnter`] may enter it. `proto` is the number of that function then, with [`Lookup::ASKS`]
+/// when it reads the class that is constructed.
 #[repr(C)]
 pub struct Lookup {
     pub shape: u64,
@@ -223,16 +231,68 @@ pub struct Lookup {
 pub const LOOKUP_SLOT: u32 = 1;
 pub const LOOKUP_VALUE: u32 = 2;
 pub const LOOKUP_GETTER: u32 = 3;
+pub const LOOKUP_SETTER: u32 = 4;
+pub const LOOKUP_OWN: u32 = 5;
 
 impl Lookup {
     /// Spreads the sum of shape and key over the bits above [`Self::SHIFT`].
     pub const SPREAD: u64 = 0x9E37_79B9_7F4A_7C15;
     pub const SHIFT: u32 = 40;
+    /// Set in the keys of stores.
+    pub const STORES: u64 = 1 << 63;
+    /// Set in the keys of what a class itself has.
+    pub const OWN: u64 = 1 << 62;
+    pub const ASKS: u64 = 1 << 32;
     /// The name with the constant index `name` as the operations under the rule set `rules` read it.
     pub const fn key(name: u32, rules: u64) -> u64 { rules << 32 | name as u64 }
     pub const fn index(shape: u64, key: u64, mask: u64) -> u64 {
         (shape.wrapping_add(key).wrapping_mul(Self::SPREAD) >> Self::SHIFT) & mask
     }
+}
+
+/// How compiled code begins a construction of the class at the address `class` itself, while the count of changes is
+/// `changes`. It takes a slot from the heap as the heap would, fills it from the image, and enters `init`, which is
+/// the function with the number `unit`, with the object and the arguments.
+///
+/// The image is pairs of words: a value, and a mask of the address of the slot that is added to it. The first
+/// [`Birth::HEAD`] pairs are the start of the slot, and `rest` pairs go to the offset `at`. The object has one owner
+/// then, and `proto` is an object that gets another owner.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct Birth {
+    pub class: u64,
+    pub init: Word,
+    pub proto: u64,
+    pub image: u64,
+    pub changes: u32,
+    pub unit: u32,
+    /// Whether the function reads the class that is constructed: 1 or 0.
+    pub asks: u32,
+    pub at: u32,
+    pub rest: u32,
+    /// Slots of this kind are listed at the address `free`, each with the next one at [`VIEW_OFFSET`].
+    pub line: u32,
+    pub free: u64,
+    /// The addresses of the count of objects that can be made before the heap wants to be asked, and of the
+    /// count of live objects that `left` counts down from. There may not be more than `most` of them.
+    pub left: u64,
+    pub due: u64,
+    pub most: u64,
+    /// Where the heap keeps the address of its marks for new objects, and the bits that the number of a mark has.
+    /// That number is an address without its last `line` bits. Zero when it has none.
+    pub marks: u64,
+    pub mark_bits: u64,
+    /// Where chunks count their slots in use: the bits of an address that name the chunk, and the offset of the
+    /// count. Zero when they do not.
+    pub chunk: u64,
+    pub used_at: u64,
+}
+
+impl Birth {
+    pub const COUNT: u64 = 64;
+    /// The pairs before the fields.
+    pub const HEAD: u32 = RECORD_FIELDS / 8;
+    pub const fn index(class: u64) -> u64 { Lookup::index(class, 0, Self::COUNT - 1) }
 }
 
 /// Where the global named by the constant of the same index keeps its value: compiled code that
@@ -1356,6 +1416,12 @@ services! {
     /// status `imm`: pops its activation, and stores in `R(a)` what the body returned where that
     /// replaces the instance.
     ConstructLeave = 78, "aot-dynamic", lumen_d1_construct_leave, ANY;
+    /// Begin to run the initializer that a class itself has under the name `K(imm)` on the object `R(a)`, with
+    /// `b - 1` arguments from `a+1`, for compiled code to finish with [`Service::ConstructLeave`]. The low half of
+    /// `c` is the register of that class, the high half that of the class being constructed. The activation is
+    /// pushed as by [`Service::ConstructEnter`], and the address of the body is in [`CallStack::result`]. Returns
+    /// [`crate::aot_abi::UNSUPPORTED`], with nothing changed, when it does not begin so.
+    InitializeEnter = 89, "aot-dynamic", lumen_d1_initialize_enter, ANY;
     /// Return `b - 1` registers from `a`. `b == 0`: registers up to `imm`,
     /// then the pack. A body that returns one value may instead move it to its register 0 and
     /// return [`crate::aot_abi::RETURNED`]. The service does that itself, with that status, when

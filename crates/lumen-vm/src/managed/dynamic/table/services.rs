@@ -322,10 +322,12 @@ service! {
         };
         fill_site(ctx, &r, c, None);
         let (on, name) = (r.get(b), ctx.constant(imm).clone());
+        if let Some(setter) = ctx.t_known_setter(&on, imm) { return ctx.t_call_setter(&on, &setter, value); }
         let value = match ctx.t_add_known(&on, &name, value, site) {
             Ok(done) => return done,
             Err(value) => value,
         };
+        if let Some(site) = site { ctx.t_keep_setter(site, &on, imm); }
         ctx.set_field(&on, &name, value)
     }
 
@@ -1051,6 +1053,39 @@ mod field_site_tests {
                 assert_eq!(ctx.t_own_getter(&on, second).map(|v| v.word()), (!get.is_nil()).then(|| get.word()));
                 assert!(ctx.t_own_getter(&on, first).is_none());
             }
+        });
+    }
+
+    #[test]
+    fn an_inherited_setter_is_kept_while_nothing_it_came_through_changes() {
+        let rules = Rules::FIELDS_ARE_KEYS.with(Rules::TEXT_KEYS).with(Rules::PROTOTYPE_FIELD);
+        with_names(rules, &["own", "stored"], |ctx| {
+            let (own, stored) = (ctx.constant(0), ctx.constant(1));
+            let make = |proto: &Value| {
+                let on = ctx.new_object_with(abi::OBJECT, proto).unwrap();
+                ctx.raw_set(&on, own.clone(), Value::int(1)).unwrap();
+                on
+            };
+            let proto = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let pair = Getset { get: Value::NIL, set: Value::int(3) };
+            let hash = ctx.hash(stored).unwrap();
+            proto.with_table(|t| t.put(hash, stored, Prop::Getset(alloc::boxed::Box::new(pair)), |k| k.same(stored)));
+            let on = make(&proto);
+            let known = |on: &Value| ctx.t_known_setter(on, 1).map(|v| v.word());
+            assert_eq!(known(&on), None);
+            // The count of changes is one for the process: another test can move it in between.
+            let hit = (0..50).any(|_| { ctx.t_keep_setter(0, &on, 1); known(&on) == Some(Word::int(3)) });
+            assert!(hit);
+            // A read of the field is another question.
+            assert!(ctx.t_looked_up(&on, 1).is_none());
+            assert_eq!(known(&make(&Value::NIL)), None);
+            on.with_table(|t| t.flags |= READONLY).unwrap();
+            assert_eq!(known(&on), None);
+            let on = make(&proto);
+            ctx.raw_set(&proto, stored.clone(), Value::int(8)).unwrap();
+            assert_eq!(known(&on), None);
+            ctx.t_keep_setter(0, &on, 1);
+            assert_eq!(known(&on), None);
         });
     }
 

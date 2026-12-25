@@ -9,6 +9,7 @@ use core::ptr::NonNull;
 pub use items::Items;
 
 mod access;
+mod births;
 mod cursor;
 mod items;
 mod keys;
@@ -20,6 +21,7 @@ mod services;
 
 pub use cursor::Cursor;
 pub use services::*;
+pub(in crate::managed::dynamic) use births::Births;
 pub(in crate::managed::dynamic) use known::Known;
 pub(in crate::managed) use placed::{slab_budget, NewTable, TableBox, TABLE_SLOTS};
 pub(in crate::managed::dynamic) use proto::GUARD_CALL;
@@ -358,6 +360,27 @@ impl Fixed {
         let mut fixed = Self::with_room(Held::of(&shape), values.len())?;
         fixed.slots.extend(values);
         Some(fixed)
+    }
+}
+
+/// The functions of dead closures, emptied, for the next ones. They live in the context, which outlives every
+/// object of its heap.
+#[derive(Default)]
+pub(in crate::managed) struct Spares(core::cell::RefCell<Vec<Box<Function>>>);
+
+impl Spares {
+    /// How many are kept.
+    const KEPT: usize = match crate::heap::PROFILE {
+        crate::heap::Profile::Standard => 256,
+        crate::heap::Profile::Embedded => 128,
+        crate::heap::Profile::Minimal => 8,
+    };
+
+    pub(super) fn take_function(&self) -> Option<Box<Function>> { self.0.borrow_mut().pop() }
+
+    pub(super) fn keep_function(&self, function: Box<Function>) {
+        let mut kept = self.0.borrow_mut();
+        if kept.len() < Self::KEPT && kept.try_reserve(1).is_ok() { kept.push(function); }
     }
 }
 

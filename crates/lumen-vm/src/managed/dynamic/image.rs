@@ -366,7 +366,7 @@ fn empty_state(module: Module) -> State {
         #[cfg(target_pointer_width = "64")]
         library_tokens: [const { Cell::new(0) }; 2],
         library_names: core::cell::OnceCell::new(),
-        overflowing: Cell::new(false), site: RefCell::new(None), detail: RefCell::new((0, Vec::new())), direct: Cell::new(usize::MAX), native: Cell::new(0), epoch: Cell::new(1), roots: [table::Shape::root(abi::MAP), table::Shape::root(abi::OBJECT)], names: Default::default(), methods: RefCell::new(Vec::new()), reads: RefCell::new(Vec::new()), lookups: RefCell::new(Vec::new()), other_adds: Cell::new(0), global_sites: RefCell::new(Vec::new()), prototype: RefCell::new(Value::NIL), made: RefCell::new(Vec::new()), made_next: Cell::new(0), calls: RefCell::new(Vec::new()), layouts: RefCell::new(Vec::new()), returned: RefCell::new(Value::NIL), culprit: RefCell::new(Value::NIL),
+        overflowing: Cell::new(false), site: RefCell::new(None), detail: RefCell::new((0, Vec::new())), direct: Cell::new(usize::MAX), native: Cell::new(0), epoch: Cell::new(1), roots: [table::Shape::root(abi::MAP), table::Shape::root(abi::OBJECT)], names: Default::default(), methods: RefCell::new(Vec::new()), reads: RefCell::new(Vec::new()), lookups: RefCell::new(Vec::new()), other_adds: Cell::new(0), global_sites: RefCell::new(Vec::new()), prototype: RefCell::new(Value::NIL), made: RefCell::new(Vec::new()), births: Default::default(), made_next: Cell::new(0), calls: RefCell::new(Vec::new()), layouts: RefCell::new(Vec::new()), returned: RefCell::new(Value::NIL), culprit: RefCell::new(Value::NIL),
         #[cfg(feature = "aot-fiber")]
         fibers: Default::default(),
         #[cfg(feature = "aot-bind")]
@@ -794,8 +794,20 @@ pub(super) mod tests {
     pub(in crate::managed::dynamic) fn with_callback(
         rules: Rules, flags: u32, body: Body, test: impl FnOnce(&Context, Value),
     ) {
+        with_named_callback(rules, flags, &[], body, test)
+    }
+
+    /// [`with_callback`] in a program with `names` for constants.
+    pub(in crate::managed::dynamic) fn with_named_callback(
+        rules: Rules, flags: u32, names: &[&str], body: Body, test: impl FnOnce(&Context, Value),
+    ) {
         let mut image = header(rules.0);
-        empty_sections(&mut image, 1);
+        image.extend((names.len() as u32).to_le_bytes());
+        for name in names {
+            image.push(abi::REF as u8);
+            image.extend((name.len() as u32).to_le_bytes());
+            image.extend_from_slice(name.as_bytes());
+        }
         image.extend(1u32.to_le_bytes());
         image.extend(abi::NONE.to_le_bytes());
         image.extend(flags.to_le_bytes());

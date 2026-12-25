@@ -157,12 +157,19 @@ impl Context {
     pub(super) fn new_closure(&self, index: u32) -> Res<Value> {
         let Some(info) = self.state().module.functions.get(index as usize) else { return self.raise(abi::MALFORMED) };
         let count = usize::from(info.upvalues);
+        if let Some(mut function) = self.spares.take_function() {
+            if function.upvalues.try_reserve(count).is_err() { return self.exhausted(); }
+            function.upvalues.resize(count, Value::NIL);
+            function.index = index;
+            return self.object(Object::Function(function));
+        }
         let mut upvalues = Vec::new();
         if upvalues.try_reserve(count).is_err() { return self.exhausted(); }
         upvalues.resize(count, Value::NIL);
         let function = Function {
             index, upvalues, receiver: Value::HOLE, target: Value::NIL,
             arguments: Vec::new(), trailing: Vec::new(), defaults: Vec::new(), fields: Value::NIL, captures: abi::Direct::default(),
+            home: Some(core::ptr::NonNull::from(&self.spares)),
         };
         self.object(Object::Function(self.boxed(function)?))
     }
@@ -181,7 +188,7 @@ impl Context {
         let function = Function {
             index: 0, upvalues: Vec::new(), receiver: Value::HOLE,
             target: Value::plain(Word::native(id as u32)), arguments: bound, trailing: Vec::new(),
-            defaults: Vec::new(), fields: Value::NIL, captures: abi::Direct::default(),
+            defaults: Vec::new(), fields: Value::NIL, captures: abi::Direct::default(), home: None,
         };
         self.object(Object::Function(self.boxed(function)?))
     }
@@ -1416,7 +1423,13 @@ impl Context {
         let body = info.body.get()?;
         if info.flags & (GENERAL_BODY | abi::VARARG) != 0 || info.only_named != 0 { return None; }
         let size = usize::from(info.registers) + SCRATCH;
-        Some(Plan { body, index, size, params: usize::from(info.params), reads_target: info.flags & abi::READS_NEW_TARGET != 0 })
+        let module = &self.state().module;
+        let checked = core::iter::once(&module.rules).chain(&module.sets).any(|rules| rules.has(Rules::CHECKED_ARITY));
+        let (least, _) = abi::Callee::arity(
+            info.flags, u32::from(info.params), u32::from(info.required), u32::from(info.only_named), !info.defaults.is_empty(), checked,
+        )?;
+        let (least, receives) = (least as usize, info.flags & abi::METHOD_BODY != 0);
+        Some(Plan { body, index, size, params: usize::from(info.params), least, receives, reads_target: info.flags & abi::READS_NEW_TARGET != 0 })
     }
 
     fn keep_construction(&self, class: &Value, object: &Value, proto: Value, init: Option<Value>) {
@@ -1518,7 +1531,7 @@ impl Context {
     /// is of as they are, and the stack has room for its activation.
     fn enters(&self, r: &Regs, a: u32, count: u32, plan: &Plan) -> bool {
         let state = self.state();
-        plan.params == count as usize + 1 && state.named.borrow().is_nil()
+        (plan.least..=plan.params).contains(&(count as usize + 1)) && state.named.borrow().is_nil()
             && (0..count).all(|i| r.word(a + 1 + i).tag != abi::HOLE) && self.stack_reaches(state.top() + plan.size)
     }
 
@@ -1588,13 +1601,37 @@ impl Context {
                     Ok(object) => object,
                     Err(status) => return Some(Err(status)),
                 };
-                Some(self.push_construction(r, a, count, class, &object, &made.init, &plan).map(|_| (object, plan.body)))
+                let gone = self.t_keep_birth(class, made, &plan, &object);
+                Some(self.push_construction(r, a, count, class, &object, &made.init, &plan).map(|_| (object, plan.body, gone)))
             }).flatten()
         });
         let Some(entered) = entered else { return Err(crate::aot_abi::UNSUPPORTED) };
-        let (object, entry) = entered?;
+        let (object, entry, gone) = entered?;
+        drop(gone);
         r.set(body, Value::plain(Word { tag: abi::NIL, aux: 0, bits: entry as usize as u64 }));
         r.set(a, object);
+        Ok(())
+    }
+
+    /// Enter the initializer that the class `R(class)` itself has under the constant `name` on the object `R(a)`,
+    /// with the `count` arguments from `a + 1`, as a part of constructing `R(target)`. As
+    /// [`Context::construct_enter`], but the address of the body goes to the header of the stack.
+    fn initialize_enter(&self, r: &Regs, a: u32, count: u32, (class, target): (u32, u32), name: u32) -> Res<()> {
+        const DECLINED: Res<()> = Err(crate::aot_abi::UNSUPPORTED);
+        let state = self.state();
+        #[cfg(feature = "aot-fiber")]
+        if self.in_fiber() { return DECLINED; }
+        if state.constructing.get() { return DECLINED; }
+        let own = |class: &Value| {
+            if class.table_kind() != Some(abi::CLASS) { return None; }
+            self.raw_get(class, self.constant(name)).ok().flatten()
+        };
+        let Some(init) = r.peek(class, own) else { return DECLINED };
+        let Some(plan) = self.plan(&init).filter(|plan| plan.receives && self.enters(r, a, count, plan)) else { return DECLINED };
+        self.t_keep_own(&r.get(class), name, &init, &plan);
+        self.push_construction(r, a, count, &r.get(target), &r.get(a), &init, &plan)?;
+        // SAFETY: only compiled code uses the header, and none runs now.
+        unsafe { (*state.activations.header()).result = plan.body as usize as u64 };
         Ok(())
     }
 
@@ -1989,6 +2026,9 @@ service! {
     fn lumen_d1_construct_enter(ctx, r, a, b, c, imm) {
         ctx.construct_enter(&r, a, b.saturating_sub(1), c)
     }
+    fn lumen_d1_initialize_enter(ctx, r, a, b, c, imm) {
+        ctx.initialize_enter(&r, a, b.saturating_sub(1), (c & 0xffff, c >> 16), imm)
+    }
     fn lumen_d1_construct_leave(ctx, r, a, b, c, imm) {
         ctx.construct_leave(&r, a, imm)
     }
@@ -2281,6 +2321,64 @@ mod callback_tests {
         with_callback(Rules::default(), 0, echo, |ctx, f| {
             f.change_function(|g| g.receiver = Value::NIL).unwrap();
             assert!(ctx.repeated(&f, &Value::NIL, 1, |_| Ok(())).is_none());
+        });
+    }
+
+    #[test]
+    fn an_initializer_of_the_class_itself_is_entered_on_an_object() {
+        use crate::managed::dynamic::image::tests::with_named_callback;
+        for flags in [abi::METHOD_BODY, 0] {
+            with_named_callback(Rules::default(), flags, &["start"], echo, |ctx, f| {
+                let class = ctx.new_table(Table::new(abi::CLASS)).unwrap();
+                let object = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+                let owners = || object.payload().unwrap().strong();
+                let before = owners();
+                let mut cells = [object.clone(), Value::int(23), Value::int(24), class.clone(), Value::NIL];
+                // SAFETY: all five registers live across the calls.
+                let r = unsafe { Regs::new(cells.as_mut_ptr().cast()) };
+                let enter = |count| ctx.initialize_enter(&r, 0, count, (3, 4), 0);
+                assert_eq!(enter(1), Err(crate::aot_abi::UNSUPPORTED), "a class without one");
+                ctx.raw_set(&class, ctx.constant(0).clone(), f).unwrap();
+                assert_eq!(enter(2), Err(crate::aot_abi::UNSUPPORTED), "more than it takes");
+                if flags == 0 {
+                    assert_eq!(enter(1), Err(crate::aot_abi::UNSUPPORTED), "it takes no object");
+                } else {
+                    enter(1).unwrap();
+                    assert_eq!(ctx.state().activations.borrow().len(), 1);
+                    // SAFETY: the registers of the activation that was pushed.
+                    let own = unsafe { Regs::new(ctx.base_pointer(0)) };
+                    assert!(own.get(0).same(&object));
+                    assert_eq!(own.word(1), Word::int(23));
+                    own.set(1, Value::NIL);
+                    ctx.construct_leave(&r, 0, crate::aot_abi::RETURNED).unwrap();
+                }
+                assert!(r.get(0).same(&object));
+                assert_eq!(ctx.state().activations.borrow().len(), 0);
+                cleared(ctx, 0, 0);
+                r.set(0, Value::NIL);
+                assert_eq!(owners(), before);
+            });
+        }
+    }
+
+    #[test]
+    fn a_closure_that_died_serves_another_one_and_keeps_nothing() {
+        with_callback(Rules::default(), 0, echo, |ctx, f| {
+            let item = ctx.new_text("something that is captured").unwrap();
+            let owners = item.payload().unwrap().strong();
+            // Written as one that captures nothing. More captures are what other functions have.
+            let one = ctx.new_closure(0).unwrap();
+            one.change_function(|g| g.upvalues.push(item.clone())).unwrap();
+            drop(one);
+            assert_eq!(item.payload().unwrap().strong(), owners);
+            let next = ctx.new_closure(0).unwrap();
+            assert!(next.with_function(|g| g.unbound() && g.upvalues.is_empty() && g.fields.is_nil()).unwrap());
+            assert_eq!(next.with_function(|g| g.captures.length), f.with_function(|g| g.captures.length));
+            // One that has something else is not kept.
+            next.change_function(|g| g.arguments.push(item.clone())).unwrap();
+            assert!(!next.with_function(Function::recyclable).unwrap());
+            drop(next);
+            assert_eq!(item.payload().unwrap().strong(), owners);
         });
     }
 

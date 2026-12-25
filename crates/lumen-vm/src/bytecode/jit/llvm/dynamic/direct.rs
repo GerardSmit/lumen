@@ -27,6 +27,8 @@ const HANDS: u32 = 16;
 const MAKES: u32 = 32;
 const RECEIVES: u32 = 48;
 const TAKES: u32 = 80;
+/// Those that run an initializer on an object there is, after all others.
+const INITIALIZES: u32 = 112;
 
 /// What is in the register before the closure: nothing of the call, or its receiver, which a callee
 /// that takes it gets first. It gets a copy, or the value itself when nothing reads that register
@@ -81,7 +83,15 @@ pub(super) fn expected(
 pub(super) fn construction(build: &mut Build<'_>, b: &mut FunctionBuilder<'_>, refs: &mut Refs, count: u32) -> Result<FuncRef, String> {
     let variant = MAKES + count;
     let id = DIRECT + variant;
-    build.reference(b, refs, id, signature(), |build, _| define_construction(build, count, id))
+    build.reference(b, refs, id, signature(), |build, _| define_construction(build, count, false, id))
+}
+
+/// The helper that runs the initializer of a class on an object with `count` arguments, defined on first use. Its
+/// operands but the count are those of [`Service::InitializeEnter`]. Its status is [`abi::NO_RESULT`], with nothing
+/// done, when it does not run one.
+pub(super) fn initialization(build: &mut Build<'_>, b: &mut FunctionBuilder<'_>, refs: &mut Refs, count: u32) -> Result<FuncRef, String> {
+    let id = DIRECT + INITIALIZES + count;
+    build.reference(b, refs, id, signature(), |build, _| define_construction(build, count, true, id))
 }
 
 /// Add 1 to the count of what `bits` points to when `tag` is counted.
@@ -166,7 +176,7 @@ pub(super) fn release(b: &mut FunctionBuilder<'_>, clear: FuncRef, ctx: Value, r
 
 /// The function index of the closure `bits`. Control goes to `other` when it is another object, or
 /// a closure with something bound to it or defaults of its own.
-fn function_of(b: &mut FunctionBuilder<'_>, bits: Value, other: Block) -> Value {
+pub(super) fn function_of(b: &mut FunctionBuilder<'_>, bits: Value, other: Block) -> Value {
     let view = b.load(MemKind::I64, bits, abi::VIEW_OFFSET as i32);
     // A cell has an odd view, which is no address.
     let (one, zero) = (b.iconst(Type::I64, 1), b.iconst(Type::I64, 0));
@@ -186,7 +196,7 @@ fn function_of(b: &mut FunctionBuilder<'_>, bits: Value, other: Block) -> Value 
 
 /// Whether `given` arguments (an I32) fill the parameters of the function `record` describes: at
 /// least as many as it asks for and no more than it has, in one comparison.
-fn accepts(b: &mut FunctionBuilder<'_>, record: Value, given: Value) -> Value {
+pub(super) fn accepts(b: &mut FunctionBuilder<'_>, record: Value, given: Value) -> Value {
     let least = b.load(MemKind::I32, record, field(offset_of!(abi::Callee, least)));
     let span = b.load(MemKind::I32, record, field(offset_of!(abi::Callee, span)));
     let over = b.binary(Bin::Isub, given, least);
@@ -604,19 +614,20 @@ fn define(build: &mut Build<'_>, count: u32, hands: bool, receiver: Receiver, ta
     build.module.define_local(id, &f, &[0, 1], &[], 0, true)
 }
 
-/// [`Service::ConstructEnter`] makes the instance and pushes the activation of the initializer;
+/// [`Service::ConstructEnter`] makes the instance and pushes the activation of the initializer, where `births.rs`
+/// cannot do it from what that kept;
 /// the helper runs its body, and pops the activation when the body returned a value that is no
-/// reference and that activation holds nothing compiled code cannot let go of.
-fn define_construction(build: &mut Build<'_>, count: u32, id: u32) -> Result<(), String> {
-    let mut f = Function::new(&format!("construct_{count}"), signature());
+/// reference, or the instance itself, and that activation holds nothing compiled code cannot let go of. With
+/// `given` the object is there already, and [`Service::InitializeEnter`] pushes the activation.
+fn define_construction(build: &mut Build<'_>, count: u32, given: bool, id: u32) -> Result<(), String> {
+    let mut f = Function::new(&format!("{}_{count}", if given { "initialize" } else { "construct" }), signature());
     let mut b = FunctionBuilder::new(&mut f);
     let entry = b.create_entry_block();
     let p = b.block_params(entry).to_vec();
-    let (ctx, regs, a, scratch) = (p[0], p[1], p[2], p[3]);
+    let (ctx, regs, a, scratch, imm) = (p[0], p[1], p[2], p[3], p[4]);
     let mut refs = Refs::new();
-    let enter = build.service(&mut b, &mut refs, Service::ConstructEnter)?;
+    let enter = build.service(&mut b, &mut refs, if given { Service::InitializeEnter } else { Service::ConstructEnter })?;
     let leave = build.service(&mut b, &mut refs, Service::ConstructLeave)?;
-    let general = build.service(&mut b, &mut refs, Service::Construct)?;
     let [entered, run, quick, other, failed, missed] = std::array::from_fn(|_| b.create_block());
     let (zero, one) = (b.iconst(Type::I64, 0), b.iconst(Type::I64, 1));
     let (operands, none) = (b.iconst(Type::I32, i64::from(count + 1)), b.iconst(Type::I32, 0));
@@ -629,20 +640,36 @@ fn define_construction(build: &mut Build<'_>, count: u32, id: u32) -> Result<(),
     check(&mut b, budgeted, missed);
     let top = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, top)));
     let depth = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, depth)));
-    let begun = b.call_fn(enter, &[ctx, regs, a, operands, scratch, none])[0];
+    let body = b.append_block_param(run, Type::I64);
+    if !build.ir.suspends {
+        let slow = b.create_block();
+        let at = super::births::At { stack, regs, a, top, depth, count };
+        let body = if given { super::births::initialize(&mut b, ctx, &at, scratch, imm, slow) } else { super::births::construct(&mut b, &at, slow) };
+        b.jump(run, &[body]);
+        b.switch_to_block(slow);
+    }
+    let begun = b.call_fn(enter, &[ctx, regs, a, operands, scratch, if given { imm } else { none }])[0];
     let unsupported = b.iconst(Type::I32, i64::from(aot_abi::UNSUPPORTED));
     let declined = b.icmp(IntCC::Eq, begun, unsupported);
     b.brif(declined, missed, &[], entered, &[]);
     b.switch_to_block(entered);
     let ok = b.iconst(Type::I32, i64::from(aot_abi::OK));
     let began = b.icmp(IntCC::Eq, begun, ok);
-    b.brif(began, run, &[], failed, &[]);
+    let pushed = b.create_block();
+    b.brif(began, pushed, &[], failed, &[]);
+
+    b.switch_to_block(pushed);
+    let entry = if given {
+        b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, result)))
+    } else {
+        let index = b.convert(ConvOp::Uext, Type::I64, scratch);
+        let skip = b.binary(Bin::Imul, index, word);
+        let cell = b.binary(Bin::Iadd, regs, skip);
+        b.load(MemKind::I64, cell, abi::BITS_OFFSET as i32)
+    };
+    b.jump(run, &[entry]);
 
     b.switch_to_block(run);
-    let index = b.convert(ConvOp::Uext, Type::I64, scratch);
-    let skip = b.binary(Bin::Imul, index, word);
-    let cell = b.binary(Bin::Iadd, regs, skip);
-    let body = b.load(MemKind::I64, cell, abi::BITS_OFFSET as i32);
     let cells = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, cells)));
     let skip = b.binary(Bin::Imul, top, word);
     let own = b.binary(Bin::Iadd, cells, skip);
@@ -666,12 +693,31 @@ fn define_construction(build: &mut Build<'_>, count: u32, id: u32) -> Result<(),
     let unmarked = b.icmp(IntCC::Ule, marked, depth);
     let result = b.load(MemKind::I32, own, abi::TAG_OFFSET as i32);
     let plain = b.icmp(IntCC::Ult, result, reference);
+    // The instance itself, which `R(a)` holds too.
+    let index = b.convert(ConvOp::Uext, Type::I64, a);
+    let instance = b.scaled_addr(regs, index, i64::from(abi::WORD_BYTES));
+    let instance = b.load(MemKind::I64, instance, abi::BITS_OFFSET as i32);
+    let bits = b.load(MemKind::I64, own, abi::BITS_OFFSET as i32);
+    let (object, same) = (b.icmp(IntCC::Eq, result, reference), b.icmp(IntCC::Eq, bits, instance));
+    let itself = b.binary(Bin::Band, object, same);
+    let plain = b.binary(Bin::Bor, plain, itself);
     let frames = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, frames)));
     let frame_bytes = b.iconst(Type::I64, size_of::<abi::Frame>() as i64);
     let skip = b.binary(Bin::Imul, depth, frame_bytes);
     let frame = b.binary(Bin::Iadd, frames, skip);
     let target = b.load(MemKind::I32, frame, field(offset_of!(abi::Frame, target)) + abi::TAG_OFFSET as i32);
+    // The class that the initializer asked for has other owners, or the runtime lets go of it.
     let untargeted = b.icmp(IntCC::Ult, target, reference);
+    let (look, looked) = (b.create_block(), b.create_block());
+    let released = b.append_block_param(looked, Type::I32);
+    let yes = b.iconst(Type::I32, 1);
+    b.brif(untargeted, looked, &[yes], look, &[]);
+    b.switch_to_block(look);
+    let class = b.load(MemKind::I64, frame, field(offset_of!(abi::Frame, target)) + abi::BITS_OFFSET as i32);
+    let class_owners = b.load(MemKind::I32, class, abi::STRONG_OFFSET);
+    let kept = shared(&mut b, class_owners);
+    b.jump(looked, &[kept]);
+    b.switch_to_block(looked);
     let held = field(offset_of!(abi::Frame, function)) + abi::BITS_OFFSET as i32;
     let function = b.load(MemKind::I64, frame, held);
     let owners = b.load(MemKind::I32, function, abi::STRONG_OFFSET);
@@ -679,11 +725,31 @@ fn define_construction(build: &mut Build<'_>, count: u32, id: u32) -> Result<(),
     let sticky = b.iconst(Type::I32, i64::from(abi::STRONG_STICKY as i32));
     let sticky = b.icmp(IntCC::Eq, owners, sticky);
     let kept = b.binary(Bin::Bor, others, sticky);
-    let guard = emit::all(&mut b, &[returned, unmarked, plain, untargeted, kept]);
+    let guard = emit::all(&mut b, &[returned, unmarked, plain, released, kept]);
     b.brif(guard, quick, &[], other, &[]);
 
-    // The body left its other registers NIL (see `aot_abi::RETURNED`), and register 0 owns nothing.
+    // The body left its other registers NIL (see `aot_abi::RETURNED`), and register 0 owns nothing but maybe the
+    // instance.
     b.switch_to_block(quick);
+    let (owned, rest) = (b.create_block(), b.create_block());
+    b.brif(itself, owned, &[], rest, &[]);
+    b.switch_to_block(owned);
+    let count = b.load(MemKind::I32, instance, abi::STRONG_OFFSET);
+    let most = b.iconst(Type::I32, i64::from(abi::STRONG_STICKY as i32));
+    let counts = b.icmp(IntCC::Ne, count, most);
+    let one_less = b.binary(Bin::Isub, count, counts);
+    b.store(MemKind::I32, instance, one_less, abi::STRONG_OFFSET);
+    b.jump(rest, &[]);
+    b.switch_to_block(rest);
+    let (drop, dropped) = (b.create_block(), b.create_block());
+    b.brif(untargeted, dropped, &[], drop, &[]);
+    b.switch_to_block(drop);
+    let class = b.load(MemKind::I64, frame, field(offset_of!(abi::Frame, target)) + abi::BITS_OFFSET as i32);
+    let class_owners = b.load(MemKind::I32, class, abi::STRONG_OFFSET);
+    let one_less = b.binary(Bin::Isub, class_owners, yes);
+    b.store(MemKind::I32, class, one_less, abi::STRONG_OFFSET);
+    b.jump(dropped, &[]);
+    b.switch_to_block(dropped);
     b.store(MemKind::I64, own, zero, 0);
     b.store(MemKind::I64, own, zero, abi::BITS_OFFSET as i32);
     let fewer = b.binary(Bin::Isub, owners, others);
@@ -700,7 +766,12 @@ fn define_construction(build: &mut Build<'_>, count: u32, id: u32) -> Result<(),
     b.ret(&[begun]);
 
     b.switch_to_block(missed);
-    let status = b.call_fn(general, &[ctx, regs, a, operands, none, none])[0];
+    let status = if given {
+        b.iconst(Type::I32, i64::from(abi::NO_RESULT as i32))
+    } else {
+        let general = build.service(&mut b, &mut refs, Service::Construct)?;
+        b.call_fn(general, &[ctx, regs, a, operands, none, none])[0]
+    };
     b.ret(&[status]);
     b.finish();
     build.module.define_local(id, &f, &[0, 1], &[], 0, true)
@@ -715,7 +786,7 @@ mod tests {
     fn helpers_of_every_kind_of_call_have_their_own_number() {
         let mut seen = std::collections::BTreeSet::new();
         for count in 0..=ARGS {
-            assert!(seen.insert(MAKES + count));
+            assert!(seen.insert(MAKES + count) && seen.insert(INITIALIZES + count));
             for hands in [false, true] {
                 for receiver in [Receiver::None, Receiver::Copied, Receiver::Moved] {
                     assert!(variant(count, hands, receiver) < VARIANTS);

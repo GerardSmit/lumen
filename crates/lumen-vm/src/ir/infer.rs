@@ -62,6 +62,8 @@ pub struct Types {
     /// What registers are expected to hold: `(instruction, twice the register and one for after the instruction,
     /// type)`, in order.
     expected: Vec<(u32, u32, Type)>,
+    /// What the cells that the function captures hold, by capture.
+    cells: Vec<Type>,
 }
 
 /// What an operation does with a part of the library that the program cannot have changed.
@@ -100,6 +102,10 @@ impl Types {
     /// Set what `ir/expect.rs` found.
     #[cfg(feature = "aot-dynamic-lowering")]
     pub(super) fn expect(&mut self, expected: Vec<(u32, u32, Type)>) { self.expected = expected; }
+
+    /// The type of everything that is ever in the cell that the capture `index` is, but for nil before anything can
+    /// read it. `Any` when something else can be there, or a hole, which a store has to report.
+    pub fn cell(&self, index: usize) -> Type { self.cells.get(index).copied().unwrap_or_default() }
 
     /// The function that the call at instruction `at` runs, unless its callee is none.
     pub fn callee(&self, at: usize) -> Option<FuncId> {
@@ -1151,6 +1157,12 @@ fn run(m: &Module, isolated: bool) -> Option<Vec<Types>> {
             }
         }
     }
+    for (id, types) in out.iter_mut().enumerate() {
+        types.cells = (0..m.functions[id].captures).map(|index| {
+            let cell = cx.settled.cell(id, index).filter(|cell| !cell.hole);
+            match cell.and_then(|cell| cx.cells[cell.variable].slot()) { Some(Slot::Is(t)) => t, _ => Type::Any }
+        }).collect();
+    }
     Some(out)
 }
 
@@ -1243,7 +1255,7 @@ fn analyze(cx: &Cx<'_>, id: FuncId) -> Option<(Types, Effects)> {
         }
     }
     starts[n] = known.len() as u32;
-    Some((Types { starts, known, result: f.result, plain, leaves, analyzed: true, callees, library, expected: Vec::new() }, fx))
+    Some((Types { starts, known, result: f.result, plain, leaves, analyzed: true, callees, library, expected: Vec::new(), cells: Vec::new() }, fx))
 }
 
 /// The analysis of one function.
@@ -1818,7 +1830,7 @@ impl Fun<'_> {
                 }
             }
             Op::Format { dst, .. } => out.push((*dst, Slot::Is(Type::Text))),
-            Op::Delete { existed, .. } => out.push((*existed, Slot::Is(Type::Bool))),
+            Op::Delete { existed, .. } | Op::Initialize { ran: existed, .. } => out.push((*existed, Slot::Is(Type::Bool))),
             Op::Next { has, .. } | Op::NextAsync { has, .. } => out.push((*has, Slot::Is(Type::Bool))),
             Op::CloseIterator { result: Some((_, called)), .. } => out.push((*called, Slot::Is(Type::Bool))),
             Op::GetField { dst, on, name, called } => {

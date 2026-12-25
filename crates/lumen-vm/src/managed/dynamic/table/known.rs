@@ -59,6 +59,55 @@ impl Context {
         })?
     }
 
+    /// The setter that a store in the field named by the constant `name` of a table like `on` called before, while
+    /// that holds.
+    pub(super) fn t_known_setter(&self, on: &Value, name: u32) -> Option<Value> {
+        let kept = self.state().lookups.borrow();
+        let mask = kept.len().checked_sub(1)?;
+        on.read_table(|t| {
+            let shape = t.direct.shape;
+            if shape == 0 || t.flags != 0 { return None; }
+            let key = self.t_lookup_key(name) | abi::Lookup::STORES;
+            let entry = &kept[abi::Lookup::index(shape, key, mask as u64) as usize];
+            let same = entry.shape == shape && entry.key == key && entry.proto == t.direct.proto && entry.changes == table::changes();
+            same.then(|| entry.value.clone())
+        })?
+    }
+
+    /// Keep the setter that a prototype has for the field `name`, a constant, of `on`.
+    pub(super) fn t_keep_setter(&self, site: usize, on: &Value, name: u32) {
+        if !self.t_plain_reads() || !self.t_asks(site) { return; }
+        let field = self.constant(name);
+        let Some((_, hint)) = self.name_hint(field) else { return };
+        if on.table_kind() != Some(abi::OBJECT) || self.t_own_prop(on, field, hint.hash).is_some() || self.unboxed(on).is_some() { return; }
+        let Some((shape, proto)) = on.read_table(|t| {
+            let plain = t.flags == 0 && t.shaped_alone() && t.linear.is_empty() && t.keys.is_nil();
+            plain.then(|| Some((t.fixed.as_ref()?.shape.share(), t.proto.clone()))).flatten()
+        }).flatten() else { return };
+        if !shape.grows() || proto.tag() == abi::NULL { return; }
+        let Ok(Some(Prop::Getset(g))) = self.t_walk_from(on, |c| Ok(self.t_own_prop(c, field, hint.hash))) else { return };
+        if g.set.is_nil() || !self.t_watch_classes(on) { return; }
+        let changes = table::changes();
+        if changes == u32::MAX { return; }
+        self.t_keep_lookup(LookupSite {
+            shape: Rc::as_ptr(&shape) as usize as u64, key: self.t_lookup_key(name) | abi::Lookup::STORES, proto: table::proto_key(&proto),
+            changes, kind: abi::LOOKUP_SETTER, value: g.set, owner: proto,
+        });
+    }
+
+    /// Keep that `class` itself has the initializer `init`, which `plan` enters, under the constant `name`.
+    pub(in crate::managed::dynamic) fn t_keep_own(&self, class: &Value, name: u32, init: &Value, plan: &Plan) {
+        let Some(at) = class.handle() else { return };
+        if !self.t_watch_call(class) { return; }
+        let changes = table::changes();
+        if changes == u32::MAX { return; }
+        self.t_keep_lookup(LookupSite {
+            shape: at as usize as u64, key: self.t_lookup_key(name) | abi::Lookup::OWN,
+            proto: u64::from(plan.index) | if plan.reads_target { abi::Lookup::ASKS } else { 0 },
+            changes, kind: abi::LOOKUP_OWN, value: init.clone(), owner: class.clone(),
+        });
+    }
+
     fn t_keep_lookup(&self, entry: LookupSite) {
         let mut kept = self.state().lookups.borrow_mut();
         if kept.is_empty() {

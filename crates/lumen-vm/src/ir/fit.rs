@@ -46,6 +46,12 @@ impl Fit {
                 self.gather(1, args);
                 self.after.push(Op::Copy { dst: std::mem::replace(dst, *class), src: *class });
             }
+            Op::Initialize { object, args, .. } if !behind(*object, args) => {
+                let at = *object;
+                self.gather(0, std::slice::from_mut(object));
+                self.gather(1, args);
+                self.after.push(Op::Copy { dst: at, src: *object });
+            }
             Op::Call { callee, receiver, args, results } => {
                 let placed = match results { Results::To { first, count } => first == callee || *count == 0, Results::Open => true };
                 if placed && behind(*callee, &args.regs) && receiver.is_none_or(|r| r + 1 == *callee) { return; }

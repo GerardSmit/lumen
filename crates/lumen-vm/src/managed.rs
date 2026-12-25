@@ -121,13 +121,16 @@ unsafe impl GcPayload for Payload {
         self.kind = Kind::Empty;
     }
 
-    /// Of an object with a table, only that needs a drop.
+    /// Of an object with a table, only that needs a drop. The function of a closure is kept for the next one.
     #[cfg(feature = "aot-dynamic")]
     #[inline(always)]
     unsafe fn drop_in_box(this: *mut Self, _later: impl FnMut(Gc<Self>)) -> bool {
         // SAFETY: the caller gives a dying payload up, and drops nothing of it after this.
-        let Kind::Dynamic(dynamic::Object::Table(table)) = &mut (*this).kind else { return false };
-        table.finish();
+        match &mut (*this).kind {
+            Kind::Dynamic(dynamic::Object::Table(table)) => table.finish(),
+            Kind::Dynamic(dynamic::Object::Function(function)) if function.recyclable() => dynamic::Function::retire(ptr::read(function)),
+            _ => return false,
+        }
         true
     }
 
@@ -186,6 +189,9 @@ pub struct Context {
     dynamic: core::cell::OnceCell<Box<dynamic::State>>,
     #[cfg(feature = "aot-dynamic")]
     pace: Cell<(usize, usize)>,
+    /// What dead closures leave for new ones. Every object of the heap is gone before this is.
+    #[cfg(feature = "aot-dynamic")]
+    spares: dynamic::Spares,
     /// The host sink. Outlives the open module, which a host may set it before.
     #[cfg(feature = "aot-dynamic")]
     output: Cell<Option<dynamic::Output>>,
@@ -349,6 +355,8 @@ pub extern "C" fn lumen_v1_context_new(max_live: u32, max_chunks: u32) -> *mut C
         dynamic: core::cell::OnceCell::new(),
         #[cfg(feature = "aot-dynamic")]
         pace: Cell::new((0, 0)),
+        #[cfg(feature = "aot-dynamic")]
+        spares: Default::default(),
         #[cfg(feature = "aot-dynamic")]
         output: Cell::new(None),
         #[cfg(feature = "aot-dynamic")]

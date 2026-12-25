@@ -539,6 +539,19 @@ mod tests {
     }
 
     #[test]
+    fn the_type_of_a_captured_cell_is_that_of_all_that_is_stored() {
+        use super::super::{infer, Type};
+        let of = |m: Module| infer::module(&m)[1].cell(0);
+        assert_eq!(of(sample(Const::Num(0.0), |b, c, v| set(b, c, v, Const::Num(2.0)))), Type::Num);
+        assert_eq!(of(sample(Const::Nil, |b, c, v| set(b, c, v, Const::Num(2.0)))), Type::Num);
+        // Something else, a value it is seen without, or a cell that others have.
+        assert_eq!(of(sample(Const::Num(0.0), |b, c, v| set(b, c, v, Const::Bool(true)))), Type::Any);
+        assert_eq!(of(sample(Const::Num(0.0), |b, c, v| set(b, c, v, Const::Nil))), Type::Any);
+        assert_eq!(of(sample(Const::Num(0.0), |b, c, v| set(b, c, v, Const::Hole))), Type::Any);
+        assert_eq!(of(sample(Const::Num(0.0), |b, c, _| b.set_global("cell", c))), Type::Any);
+    }
+
+    #[test]
     fn a_cell_that_can_be_seen_empty_or_changes_is_read() {
         // Something runs before the cell is filled.
         let called = |b: &mut Builder, cell: Reg, value: Reg| {
