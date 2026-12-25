@@ -323,13 +323,16 @@ const CODECS: &str = "TextEncoder|TextDecoder";
 pub(super) fn prelude(sources: &[&str]) -> String {
     let mentions = |trigger: &str| trigger.split('|').any(|t| sources.iter().any(|text| text.contains(t)));
     let all_views = mentions(VIEWS) && mentions("globalThis|__host|this|eval|Function");
-    PRELUDE.iter().filter(|(trigger, _)| {
+    // Strict, as built-in functions are: `this` is what they were called on, never the globals.
+    let parts = PRELUDE.iter().filter(|(trigger, _)| {
         if all_views && matches!(*trigger, "DataView" | CODECS | "Buffer") { return true; }
         if *trigger == "Buffer" {
             return sources.iter().any(|text| text.match_indices("Buffer").any(|(at, _)| !text[..at].ends_with("Array")));
         }
         mentions(trigger)
-    }).map(|(_, code)| *code).collect()
+    }).map(|(_, code)| *code);
+    let code: String = parts.collect();
+    if code.is_empty() { code } else { format!("'use strict'; {code}") }
 }
 
 #[cfg(all(test, feature = "aot-dynamic"))]

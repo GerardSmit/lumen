@@ -1122,7 +1122,12 @@ fn run(m: &Module, isolated: bool) -> Option<Vec<Types>> {
                 cx.loose[variable] = true;
                 lost.extend(cx.cells[variable].slot().and_then(|s| s.leak()));
             }
-            for leak in lost { let_out(&mut cx, leak, &readers, &mut queue); }
+            for leak in lost {
+                if let (Leak::Space(s), true) = (leak, super::logging()) {
+                    if cx.settled(s) { eprintln!("[ir] namespace {s}: let out by function {id} {}", m.functions[id].name); }
+                }
+                let_out(&mut cx, leak, &readers, &mut queue);
+            }
         }
     }
     Some(out)
