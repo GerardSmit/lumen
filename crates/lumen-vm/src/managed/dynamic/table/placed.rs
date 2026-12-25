@@ -130,7 +130,7 @@ impl Context {
             let place = NonNull::new_unchecked(fields_of(slot).as_ptr().add(room_of(class)).cast::<Table>());
             place.as_ptr().write(table);
             slot.write(GcBox::new(Payload {
-                view: no_view(), scratch: GcScratch::new(), length: 0, kind: Kind::Dynamic(Object::Table(TableBox(place))),
+                view: no_view(), shape: 0, scratch: GcScratch::new(), length: 0, kind: Kind::Dynamic(Object::Table(TableBox(place))),
             }));
             Ok(NewTable { root: Gc::from_raw(slot), table: place, room: room_of(class) })
         }
@@ -144,7 +144,11 @@ impl Context {
             new.appends = new.counted && !rules.has(Rules::PROTOTYPE_FIELD);
         }
         let view = expose(&mut new);
-        new.root.borrow_mut().view = view;
+        let shape = new.record_shape();
+        {
+            let mut payload = new.root.borrow_mut();
+            (payload.view, payload.shape) = (view, shape);
+        }
         Value::object(new.root)
     }
 
@@ -234,6 +238,41 @@ mod tests {
             assert_eq!(owners(), before + 6);
             drop(on);
             assert_eq!(owners(), before);
+        });
+    }
+
+    #[test]
+    fn the_shape_in_the_object_is_that_of_the_view_while_the_fields_are_there() {
+        with_names(Rules::FIELDS_ARE_KEYS.with(Rules::TEXT_KEYS), &["a", "b", "c", "d", "e", "f", "g"], |ctx| {
+            let on = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let shapes = || (on.payload().unwrap().borrow().shape, on.read_table(|t| t.direct.shape).unwrap());
+            assert_eq!(shapes(), (0, 0));
+            for n in 0..7 {
+                ctx.raw_set(&on, ctx.constant(n).clone(), Value::int(1)).unwrap();
+                let (own, view) = shapes();
+                assert_ne!(view, 0);
+                assert_eq!(own, if slots(&on).0 == FIELDS_AT { view } else { 0 });
+            }
+            let on = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let shapes = || (on.payload().unwrap().borrow().shape, on.read_table(|t| t.direct.shape).unwrap());
+            for n in 0..2 { ctx.raw_set(&on, ctx.constant(n).clone(), Value::int(1)).unwrap(); }
+            let both = shapes();
+            assert!(both.0 != 0 && both.0 == both.1);
+            // Frozen fields read the same.
+            on.with_table(Table::freeze).unwrap();
+            assert_eq!(shapes(), both);
+            on.with_table(|t| t.flags = BOXED).unwrap();
+            assert_eq!(shapes(), (0, 0));
+            on.with_table(|t| t.flags = 0).unwrap();
+            assert_eq!(shapes(), both);
+            ctx.remove(&on, ctx.constant(1)).unwrap();
+            assert!(shapes().0 == shapes().1 && shapes() != both);
+            // A hidden field needs the dictionary.
+            ctx.t_hide(&on, ctx.constant(0), true).unwrap();
+            assert_eq!(shapes(), (0, 0));
+            for kind in [abi::LIST, abi::MAP, abi::CLASS] {
+                assert_eq!(ctx.new_table(Table::new(kind)).unwrap().payload().unwrap().borrow().shape, 0);
+            }
         });
     }
 

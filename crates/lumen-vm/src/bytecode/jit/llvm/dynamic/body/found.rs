@@ -42,7 +42,8 @@ fn emit_find(b: &mut FunctionBuilder<'_>) {
         b.scaled_addr(regs, wide, i64::from(abi::WORD_BYTES))
     };
     let object = word_at(b, on);
-    let view = borrowed::view(b, object, miss);
+    let object = borrowed::object(b, object, miss);
+    let fields = borrowed::fields(b, object, miss);
     let stack = b.load(MemKind::I64, ctx, 0);
     let first = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, lookups)));
     let zero = b.iconst(Type::I64, 0);
@@ -50,7 +51,7 @@ fn emit_find(b: &mut FunctionBuilder<'_>) {
     b.guard(any, miss);
 
     // As `Lookup::key` and `Lookup::index` have it.
-    let shape = b.load(MemKind::I64, view, field(offset_of!(abi::Direct, shape)));
+    let shape = fields.shape;
     let rules = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, rules)));
     let half = b.iconst(Type::I64, 32);
     let rules = b.binary(Bin::Ishl, rules, half);
@@ -84,13 +85,14 @@ fn emit_find(b: &mut FunctionBuilder<'_>) {
     b.brif(in_slot, own, &[], inherited, &[]);
 
     b.switch_to_block(own);
-    let slots = b.load(MemKind::I64, view, field(offset_of!(abi::Direct, slots)));
     let place = b.load(MemKind::I64, record, field(offset_of!(abi::Lookup, value)) + abi::BITS_OFFSET as i32);
-    let word = b.scaled_addr(slots, place, i64::from(abi::WORD_BYTES));
+    let word = b.scaled_addr(fields.slots, place, i64::from(abi::WORD_BYTES));
     b.jump(found, &[word]);
 
     b.switch_to_block(inherited);
     let value = b.iconst(Type::I32, i64::from(abi::LOOKUP_VALUE));
+    // Only a table has the shape of a record, so the view is that of one.
+    let view = b.load(MemKind::I64, object, abi::VIEW_OFFSET as i32);
     let (proto, kept_proto) = (
         b.load(MemKind::I64, view, field(offset_of!(abi::Direct, proto))),
         b.load(MemKind::I64, record, field(offset_of!(abi::Lookup, proto))),
@@ -204,6 +206,23 @@ mod tests {
         // Over the object itself, which has another owner.
         let (read, m) = find(memory(abi::LOOKUP_SLOT, slot(1)), 1);
         assert_eq!((read, get(&m, REGS + 24), get(&m, BOX + abi::STRONG_OFFSET as usize) as u32), (1, 42, 1));
+    }
+
+    #[test]
+    fn a_record_is_read_at_its_own_address() {
+        let mut m = memory(abi::LOOKUP_SLOT, slot(1));
+        m.resize(2048, 0);
+        // The object moves to where its fields fit behind it. Its view names another shape.
+        const RECORD: usize = 1536;
+        put(&mut m, REGS + 24, RECORD as u64);
+        put32(&mut m, RECORD + abi::STRONG_OFFSET as usize, 2);
+        put(&mut m, RECORD + abi::VIEW_OFFSET as usize, VIEW as u64);
+        put(&mut m, VIEW + offset_of!(abi::Direct, shape), 0x7770);
+        put(&mut m, RECORD + abi::RECORD_SHAPE as usize, SHAPE);
+        put32(&mut m, RECORD + abi::RECORD_FIELDS as usize + 16, abi::INT);
+        put(&mut m, RECORD + abi::RECORD_FIELDS as usize + 24, 43);
+        let (read, m) = find(m, 0);
+        assert_eq!((read, get(&m, REGS) as u32, get(&m, REGS + 8)), (1, abi::INT, 43));
     }
 
     #[test]

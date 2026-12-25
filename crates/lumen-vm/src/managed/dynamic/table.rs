@@ -508,6 +508,12 @@ impl Table {
         }
     }
 
+    /// What [`abi::RECORD_SHAPE`] says for the table as it was described last.
+    #[inline]
+    pub(super) fn record_shape(&self) -> u64 {
+        match &self.fixed { Some(f) if f.slots.lie_in_place() => self.direct.shape, _ => 0 }
+    }
+
     /// Describe the elements to compiled code, after any change. Returns the address.
     #[inline]
     pub(super) fn expose(&mut self) -> u64 {

@@ -309,6 +309,10 @@ pub const SCRATCH: u32 = 7;
 /// Its length word may also carry a checked closure identity. Other
 /// objects have an empty Direct.
 pub const VIEW_OFFSET: u32 = 8;
+/// From the address in a [`REF`] to the u64 shape of a table that has all its fields in the slot of the object,
+/// at [`RECORD_FIELDS`]. It is [`Direct::shape`] then, and zero for every other object. A shape there says
+/// what the view does for a read and nothing about stores.
+pub const RECORD_SHAPE: u32 = 16;
 /// From the address in a [`REF`] to the room for the fields of a table, as words.
 pub const RECORD_FIELDS: u32 = 80;
 

@@ -80,10 +80,13 @@ pub struct Payload {
     /// What compiled code can read directly, see `VIEW_OFFSET`.
     #[cfg(feature = "aot-dynamic")]
     view: u64,
+    /// The shape of the fields that lie in the slot of this, see `RECORD_SHAPE`.
+    #[cfg(feature = "aot-dynamic")]
+    shape: u64,
     scratch: GcScratch,
-    kind: Kind,
     #[cfg(any(feature = "aot-array", feature = "aot-table", feature = "aot-call"))]
     length: u32,
+    kind: Kind,
 }
 
 // SAFETY: the aligned slot holds a complete Payload and its scratch field.
@@ -113,6 +116,8 @@ unsafe impl GcPayload for Payload {
     }
 
     fn clear(&mut self) {
+        #[cfg(feature = "aot-dynamic")]
+        { self.shape = 0; }
         self.kind = Kind::Empty;
     }
 
@@ -222,6 +227,8 @@ impl Context {
         self.place(Payload {
             #[cfg(feature = "aot-dynamic")]
             view: dynamic::no_view(),
+            #[cfg(feature = "aot-dynamic")]
+            shape: 0,
             scratch: GcScratch::new(), kind: Kind::Empty,
             #[cfg(any(feature = "aot-array", feature = "aot-table", feature = "aot-call"))]
             length: _length,

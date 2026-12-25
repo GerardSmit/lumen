@@ -166,15 +166,22 @@ impl Value {
     }
     /// Run `f` on this value's table.
     pub fn with_table<T>(&self, f: impl FnOnce(&mut Table) -> T) -> Option<T> {
-        match &mut self.payload()?.borrow_mut().kind {
-            Kind::Dynamic(Object::Table(t)) => {
-                let out = f(t);
-                t.expose();
-                t.note_write();
-                Some(out)
-            }
-            _ => None,
-        }
+        self.change_table(|t| {
+            let out = f(t);
+            t.expose();
+            t.note_write();
+            Some(out)
+        })
+    }
+    /// Run `f`, which refreshes the view where it has to, on this value's table. Every change to a table goes
+    /// through here, so that the shape compiled code finds without the view stays that of the view.
+    #[inline]
+    fn change_table<T>(&self, f: impl FnOnce(&mut Table) -> Option<T>) -> Option<T> {
+        let mut payload = self.payload()?.borrow_mut();
+        let Payload { shape, kind: Kind::Dynamic(Object::Table(t)), .. } = &mut *payload else { return None };
+        let out = f(t);
+        *shape = t.record_shape();
+        out
     }
     /// Replace one plain value of this table's hashed part as [`Table::replace_plain_at`] does.
     /// Compiled code sees the same of the table after, and every key finds the entry it found, so
@@ -188,37 +195,27 @@ impl Value {
     }
     /// Run `f` on this value's table. Unlike [`Value::with_table`], `f` itself refreshes what compiled
     /// code sees where it changes that, and counts a change that a lookup can see.
-    pub(super) fn edit_table<T>(&self, f: impl FnOnce(&mut Table) -> T) -> Option<T> {
-        match &mut self.payload()?.borrow_mut().kind {
-            Kind::Dynamic(Object::Table(t)) => Some(f(t)),
-            _ => None,
-        }
-    }
+    pub(super) fn edit_table<T>(&self, f: impl FnOnce(&mut Table) -> T) -> Option<T> { self.change_table(|t| Some(f(t))) }
     /// Run `f` on this value's table, which added a field to the shape the table grows when it
     /// answers. Only then is what compiled code sees of its fields refreshed.
     pub(super) fn add_to_table<T>(&self, f: impl FnOnce(&mut Table) -> Option<T>) -> Option<T> {
-        match &mut self.payload()?.borrow_mut().kind {
-            Kind::Dynamic(Object::Table(t)) => {
-                let out = f(t)?;
-                t.expose_fields();
-                t.note_write();
-                Some(out)
-            }
-            _ => None,
-        }
+        self.change_table(|t| {
+            let out = f(t)?;
+            t.expose_fields();
+            t.note_write();
+            Some(out)
+        })
     }
     /// Run `f` on the elements of this value's table when `takes` accepts the table. Unlike
     /// [`Value::with_table`], only what compiled code sees of the elements is refreshed after.
     pub(super) fn with_elements<T>(&self, takes: impl FnOnce(&Table) -> bool, f: impl FnOnce(&mut Vec<Value>) -> T) -> Option<T> {
-        match &mut self.payload()?.borrow_mut().kind {
-            Kind::Dynamic(Object::Table(t)) if takes(t) => {
-                let out = t.items.vec(f);
-                t.expose_items();
-                t.note_write();
-                Some(out)
-            }
-            _ => None,
-        }
+        self.change_table(|t| {
+            if !takes(t) { return None; }
+            let out = t.items.vec(f);
+            t.expose_items();
+            t.note_write();
+            Some(out)
+        })
     }
     /// Read this value's table. Unlike [`Value::with_table`] it leaves the table's view as it is,
     /// which only a change needs to refresh.
@@ -231,16 +228,13 @@ impl Value {
     /// Change this value's table in a way no lookup sees, such as what it caches about itself:
     /// unlike [`Value::with_table`], what was cached about its answers stays.
     pub(super) fn adjust_table<T>(&self, f: impl FnOnce(&mut Table) -> T) -> Option<T> {
-        match &mut self.payload()?.borrow_mut().kind {
-            Kind::Dynamic(Object::Table(t)) => {
-                let out = f(t);
-                t.expose();
-                // What the global records allow compiled code depends on the flags of the scope.
-                if t.scope { table::wrote(); }
-                Some(out)
-            }
-            _ => None,
-        }
+        self.change_table(|t| {
+            let out = f(t);
+            t.expose();
+            // What the global records allow compiled code depends on the flags of the scope.
+            if t.scope { table::wrote(); }
+            Some(out)
+        })
     }
     pub fn with_function<T>(&self, f: impl FnOnce(&Function) -> T) -> Option<T> {
         match &self.payload()?.borrow().kind {
@@ -466,6 +460,7 @@ pub(in crate::managed::dynamic) struct CallSite {
 pub(super) fn no_view() -> u64 { core::ptr::from_ref(&EMPTY) as usize as u64 }
 
 const _: () = assert!(GcBox::<Payload>::VALUE_OFFSET + core::mem::offset_of!(Payload, view) == abi::VIEW_OFFSET as usize);
+const _: () = assert!(GcBox::<Payload>::VALUE_OFFSET + core::mem::offset_of!(Payload, shape) == abi::RECORD_SHAPE as usize);
 
 /// Payloads of this tier. Text reuses the existing text kind.
 pub(super) enum Object {

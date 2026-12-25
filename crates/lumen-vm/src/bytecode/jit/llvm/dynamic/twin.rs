@@ -2523,11 +2523,12 @@ fn named_word(
 ) -> Result<Value, String> {
     let (probe, ready) = (l.b.create_block(), l.b.create_block());
     let result = l.b.append_block_param(ready, Type::I64);
-    let view = borrowed::view(l.b, on, l.bail);
     let at = if let Some(site) = site {
-        let slot = borrowed::field_cache(l.b, ctx, view, site, probe);
-        borrowed::slot(l.b, view, slot, false, probe)
+        let object = borrowed::object(l.b, on, l.bail);
+        let fields = borrowed::fields(l.b, object, l.bail);
+        borrowed::cached_field(l.b, ctx, fields, site, probe)
     } else {
+        let view = borrowed::view(l.b, on, l.bail);
         // The same callback can see numeric keys in a dense word list.
         // Match the index policy, current tag, bounds and presence first.
         if l.rules.index() == crate::aot_abi::ZERO_BASED && l.rules.has(Rules::DOUBLE_NUMBERS) {
@@ -2913,9 +2914,9 @@ fn lower(
                         Some((id, word)) if id == site && site != 0 => word,
                         _ => {
                             let record = l.get(*on, Type::I64);
-                            let view = borrowed::view(l.b, record, l.bail);
-                            let index = borrowed::field_cache(l.b, ctx, view, site, l.bail);
-                            let word = borrowed::slot(l.b, view, index, false, l.bail);
+                            let object = borrowed::object(l.b, record, l.bail);
+                            let fields = borrowed::fields(l.b, object, l.bail);
+                            let word = borrowed::cached_field(l.b, ctx, fields, site, l.bail);
                             previous = Some((site, word));
                             word
                         }
