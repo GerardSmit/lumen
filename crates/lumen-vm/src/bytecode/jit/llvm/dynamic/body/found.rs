@@ -243,7 +243,7 @@ pub(in super::super) fn probe(b: &mut FunctionBuilder<'_>, ctx: Value, shape: Va
 }
 
 /// Go on where the record holds for tables with the prototype of `view` as the tables that were read are now.
-fn holds(b: &mut FunctionBuilder<'_>, stack: Value, record: Value, view: Value, miss: Block) {
+pub(super) fn holds(b: &mut FunctionBuilder<'_>, stack: Value, record: Value, view: Value, miss: Block) {
     let field = |offset: usize| offset as i32;
     let (proto, kept_proto) = (
         b.load(MemKind::I64, view, field(offset_of!(abi::Direct, proto))),

@@ -90,6 +90,11 @@ pub struct CallStack {
     /// a closure whose captures are NIL, and the code that makes one stores its function at [`CLOSURE_INDEX`]
     /// and its [`closure_marker`] in the view, which is at [`RECORD_FIELDS`].
     pub closures: u64,
+    /// The address of the first of the [`Birth`]s of records that the program writes with their names, by the
+    /// number the compiler gave the names, and how many there are. One without an `image` holds nothing. The image
+    /// is of a record with other values, and the code that makes one stores its own at [`RECORD_FIELDS`].
+    pub literals: u64,
+    pub literal_count: u64,
 }
 
 /// How compiled code enters a plain closure of a function itself: one without bound values or
@@ -1195,6 +1200,11 @@ pub const CHECK_OBJECT: u32 = 2;
 pub const SLOT_CONVERTS: u32 = 1 << 31;
 /// [`Service::New`] flag beside the kind: nothing reads the registers of the items any more.
 pub const TAKES_ITEMS: u32 = 1 << 31;
+/// [`Service::New`] can have the number of the names of an [`OBJECT`] in the bits of the kind from here on, with 1
+/// added: the pairs have exactly those names, in this order, and [`CallStack::literals`] may keep what it makes.
+pub const LITERAL_SHIFT: u32 = 8;
+/// How many lists of names get such a number.
+pub const LITERALS: u32 = 2048;
 /// The most fields a layout can have: a [`Direct`] counts them in 16 bits.
 pub const MAX_FIELDS: usize = u16::MAX as usize;
 /// [`Service::Compare`] immediate, after the order of `bytecode::CmpOp`.
@@ -1334,6 +1344,7 @@ services! {
     /// `R(a) =` a table of kind `imm` holding `c` registers from `b`. A map
     /// takes `c` key and value pairs. With `c` 0, `b` is how many elements, or entries of a
     /// map, to make room for. With [`TAKES_ITEMS`] in `imm`, for a list, the registers are NIL after.
+    /// See [`LITERAL_SHIFT`], too.
     New = 32, "aot-dynamic", lumen_d1_new, ANY;
     /// `R(a) =` an object of kind `imm` whose prototype is `R(b)`.
     NewObject = 33, "aot-dynamic", lumen_d1_new_object, ANY;

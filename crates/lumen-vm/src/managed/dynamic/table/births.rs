@@ -76,7 +76,7 @@ impl Context {
                 if held.wanted % 16 != 0 { return Gone(None); }
             }
         }
-        let Some((parts, table)) = t_image(object) else { return Gone(None) };
+        let Some((parts, table)) = t_image(object, 0) else { return Gone(None) };
         // SAFETY: the value counts an owner of the object, and this handle counts none.
         let source = match object.handle() { Some(h) => Gc::slot_source(&ManuallyDrop::new(unsafe { Gc::from_raw(h) })), None => return Gone(None) };
         if source.link != abi::VIEW_OFFSET as i32 { return Gone(None); }
@@ -94,9 +94,9 @@ impl Context {
     }
 }
 
-/// The image of the slot of `object`, and where in the slot its table is. None unless it is an object without fields
-/// that only refers to its prototype and to itself.
-fn t_image(object: &Value) -> Option<(Vec<Part>, usize)> {
+/// The image of the slot of `object`, and where in the slot its table is. None unless it is an object with `count`
+/// fields, which are no part of the image, that otherwise only refers to its prototype and to itself.
+pub(super) fn t_image(object: &Value, count: usize) -> Option<(Vec<Part>, usize)> {
     let slot = object.handle()?.cast::<u8>();
     let start = slot as usize;
     let mut moved = [abi::VIEW_OFFSET as usize; 6];
@@ -108,7 +108,7 @@ fn t_image(object: &Value) -> Option<(Vec<Part>, usize)> {
         let t: &Table = place;
         let f = t.fixed.as_ref()?;
         let plain = t.kind == abi::OBJECT && t.flags == 0 && t.map.0.is_none() && t.rest.0.is_none() && t.items.capacity() == 0;
-        let own = f.shape.grows() && f.slots.lie_in_place() && f.slots.is_empty();
+        let own = f.shape.grows() && f.slots.lie_in_place() && f.slots.len() == count && f.shape.names.len() == count;
         if !plain || !own || t.direct.grown == 0 { return None; }
         let offset = |address: usize| address - start;
         moved[1] = offset(core::ptr::from_ref(place) as usize);
@@ -153,7 +153,7 @@ mod tests {
             };
             for room in [2, 8] {
                 let (one, other) = (make(room), make(room));
-                let (parts, table) = t_image(&one).unwrap();
+                let (parts, table) = t_image(&one, 0).unwrap();
                 assert_eq!(parts.iter().filter(|p| p.base != 0).count(), 6);
                 assert_eq!(table, other.read_table(|t| core::ptr::from_ref(t) as usize).unwrap() - other.handle().unwrap() as usize);
                 let start = other.handle().unwrap() as usize;
@@ -167,14 +167,14 @@ mod tests {
             }
             let shared = make(2);
             let _second = shared.clone();
-            assert!(t_image(&shared).is_none());
+            assert!(t_image(&shared, 0).is_none());
             let filled = make(2);
             ctx.raw_set(&filled, ctx.constant(0).clone(), Value::int(1)).unwrap();
-            assert!(t_image(&filled).is_none());
+            assert!(t_image(&filled, 0).is_none());
             let closed = make(2);
             closed.with_table(|t| t.flags |= CLOSED).unwrap();
-            assert!(t_image(&closed).is_none());
-            assert!(t_image(&ctx.new_list(abi::LIST, vec![]).unwrap()).is_none());
+            assert!(t_image(&closed, 0).is_none());
+            assert!(t_image(&ctx.new_list(abi::LIST, vec![]).unwrap(), 0).is_none());
         });
     }
 }

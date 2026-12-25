@@ -44,7 +44,9 @@ mod closures;
 pub(super) mod found;
 pub(super) mod limb;
 mod literals;
+mod located;
 mod owners;
+mod records;
 mod steps;
 mod requests;
 mod streams;
@@ -263,7 +265,7 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
                 if some && next.is_empty() { vec![pc] } else { next }
             },
             fields: &|pc| match &p.code[pc].op {
-                Op::GetField { on, name: name @ Const::Text(_), called: false, .. } => !build.ir.rules_at(p, pc).has(Rules::FIELD_ROLES)
+                Op::GetField { on, name: name @ Const::Text(_), called: false, .. } | Op::SetField { on, name: name @ Const::Text(_), .. } => !build.ir.rules_at(p, pc).has(Rules::FIELD_ROLES)
                     && !matches!((types.get(pc, *on), name), (ir::Type::Object(layout), Const::Text(name)) if build.ir.field_slot(layout, name).is_some()),
                 _ => false,
             },
@@ -1012,7 +1014,7 @@ impl Lower<'_, '_, '_> {
                 let tag = self.int(abi::NUM);
                 self.put(r + 1, tag, MemKind::F64, out[1 + i]);
             }
-            self.call(Service::New, a, first, site.materialize.len() as u32, abi::OBJECT)?;
+            self.record_of(a, first, &site.materialize)?;
         } else if site.want == 2 {
             let dst = site.pack.as_ref().map_or(a, |p| p.result);
             self.scalar_result(dst, site.result, &out[1..])?;
@@ -3657,6 +3659,10 @@ impl Lower<'_, '_, '_> {
             }
             Op::Define { on, key, src, enumerable } => self.call(Service::Define, r(on), r(key), r(src), u32::from(*enumerable))?,
 
+            Op::New { dst, kind: abi::OBJECT, items } => {
+                self.new_record(r(dst), items)?;
+                self.known.insert(r(dst), abi::REF);
+            }
             Op::New { dst, kind, items } => {
                 let pairs = matches!(*kind, abi::MAP | abi::OBJECT | abi::CLASS);
                 let takes = matches!(*kind, abi::LIST | abi::TUPLE) && !items.is_empty() && items.iter().all(|&i| self.ends.ends(self.pc, i));
