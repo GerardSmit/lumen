@@ -322,6 +322,15 @@
       "iteration"
     ]
   },
+  "javascript/unusual_values.js": {
+    "row": "Ask for keys, iterators, entries, views and argument lists of values that have none or an unusual size, and catch what is refused. Variants: texts, numbers, functions and records in place of lists.",
+    "groups": [
+      "objects",
+      "collections",
+      "iteration",
+      "exceptions"
+    ]
+  },
   "lua/closure_pcall.lua": {
     "row": "Mutable upvalue, call through a table, protected call with success flag and error payload. Variants: replaced table method, other argument counts, multiple returns.",
     "groups": [

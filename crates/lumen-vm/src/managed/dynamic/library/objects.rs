@@ -41,7 +41,7 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             Ok(subject)
         }
         I::IsFrozen => Ok(Value::bool(is_frozen(&subject))),
-        I::ObjectKeys => sequence(ctx, drain(ctx, &ctx.iterate_own(&subject, 1)?)?),
+        I::ObjectKeys => sequence(ctx, own_items(ctx, &subject, 1)?),
         I::UniqueKey => {
             let n = ctx.state().unique.get() + 1;
             ctx.state().unique.set(n);
@@ -66,6 +66,7 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             keys.retain(super::super::text::is_symbol);
             sequence(ctx, keys)
         }
+        I::OwnKeys if tableless(ctx, &subject) => sequence(ctx, own_items(ctx, &subject, 1)?),
         I::OwnKeys => sequence(ctx, ctx.every_key(&subject)?.into_iter().filter(|k| !super::super::text::is_symbol(k)).collect()),
         I::AllKeys => all_keys(ctx, &subject, &arg(args, 1)),
         I::ConstructList => {
@@ -80,8 +81,8 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         }
         I::Globals => Ok(ctx.state().globals.clone()),
         I::Unavailable => ctx.raise(UNSUPPORTED),
-        I::ObjectValues => sequence(ctx, drain(ctx, &ctx.iterate_own(&subject, 0)?)?),
-        I::ObjectEntries => sequence(ctx, drain(ctx, &ctx.iterate_own(&subject, 2)?)?),
+        I::ObjectValues => sequence(ctx, own_items(ctx, &subject, 0)?),
+        I::ObjectEntries => sequence(ctx, own_items(ctx, &subject, 2)?),
         I::DefineProperty => {
             ctx.t_define_property(&subject, &arg(args, 1), &arg(args, 2))?;
             Ok(subject)
@@ -112,7 +113,16 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             ctx.t_define(&subject, &key, arg(args, 2), false)?;
             Ok(Value::NIL)
         }
-        I::ToObject => if subject.is_empty() { ctx.detail(abi::TYPE, "no object stands for a missing value") } else { Ok(subject) },
+        I::ToObject => {
+            if subject.is_empty() { return ctx.raise_with(abi::TYPE, abi::MSG_NO_OBJECT, Vec::new()); }
+            if !tableless(ctx, &subject) || !is_primitive(ctx, &subject) { return Ok(subject); }
+            // Its keys can be looked for, which a bare value refuses.
+            let object = ctx.new_table(Table::new(abi::OBJECT))?;
+            if is_plain_text(&subject) {
+                ctx.t_define(&object, &ctx.new_text("length")?, int_out(ctx, ctx.text_units(&subject) as i64), false)?;
+            }
+            Ok(object)
+        }
         I::IsClosing => Ok(Value::bool(subject.tag() == abi::HOLE)),
         I::OwnEntry => match ctx.t_own_entry(&subject, &arg(args, 1))? {
             Some(items) => sequence(ctx, items),
@@ -167,7 +177,11 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             }
             Ok(object)
         }
-        I::HasOwn => Ok(Value::bool(ctx.has_own(&subject, &arg(args, 1))?)),
+        I::HasOwn => {
+            let key = arg(args, 1);
+            let found = ctx.has_own(&subject, &key)?;
+            Ok(Value::bool(found || ctx.rules().has(Rules::PRIMITIVE_KEYS) && implied_key(ctx, &subject, &key)?))
+        }
         I::IsList => Ok(Value::bool(subject.table_kind() == Some(abi::LIST))),
         I::ClassIsInstance => {
             if args.is_empty() { return ctx.missing_argument(1, "value"); }
@@ -219,6 +233,10 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             ctx.set_field(&subject, &arg(args, 1), arg(args, 2))?;
             Ok(Value::bool(true))
         }
+        I::HasAttribute if tableless(ctx, &subject) && is_primitive(ctx, &subject) => {
+            let shown = |v: &Value| ctx.display_plain(v, false).unwrap_or_default();
+            ctx.raise_with(abi::TYPE, abi::MSG_PRESENCE, alloc::vec![shown(&arg(args, 1)), shown(&subject)])
+        }
         I::HasAttribute => Ok(Value::bool(ctx.has_attribute(&subject, &arg(args, 1))?)),
         I::DeleteAttribute => {
             if ctx.remove(&subject, &arg(args, 1))?.is_none() && ctx.rules().has(Rules::MISSING_THROWS) {
@@ -256,6 +274,57 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
     }
 }
 
+/// Whether the language gives a value that has no table own keys all the same.
+fn tableless(ctx: &Context, v: &Value) -> bool {
+    if v.table_kind().is_some() || !ctx.rules().has(Rules::PRIMITIVE_KEYS) { return false; }
+    #[cfg(feature = "aot-buffer")]
+    if ctx.typed_info(v).is_some() { return false; }
+    true
+}
+
+/// The own keys that enumeration sees of a value (`mode` 1), the values under them (0) or both (2).
+fn own_items(ctx: &Context, v: &Value, mode: u32) -> Res<Vec<Value>> {
+    if !tableless(ctx, v) { return drain(ctx, &ctx.iterate_own(v, mode)?); }
+    if v.is_empty() { return ctx.raise_with(abi::TYPE, abi::MSG_NO_OBJECT, Vec::new()); }
+    let item = |key: Value, value: Value| -> Res<Value> {
+        match mode {
+            0 => Ok(value),
+            1 => Ok(key),
+            _ => sequence(ctx, alloc::vec![key, value]),
+        }
+    };
+    let mut out = Vec::new();
+    if is_plain_text(v) {
+        let units = ctx.text_units(v);
+        reserve(ctx, &mut out, units)?;
+        for i in 0..units { out.push(item(ctx.new_text(&alloc::format!("{i}"))?, ctx.text_at(v, i)?)?); }
+        return Ok(out);
+    }
+    let fields = v.with_function(|f| f.fields.clone()).filter(|f| f.table_kind().is_some());
+    let Some(fields) = fields else { return Ok(out) };
+    for key in drain(ctx, &ctx.iterate_own(&fields, 1)?)? {
+        if ctx.text_of(&key).is_some_and(|t| t.bytes() == b"prototype") { continue; }
+        let value = if mode == 1 { Value::NIL } else { ctx.field(v, &key)? };
+        ctx.push(&mut out, item(key, value)?)?;
+    }
+    Ok(out)
+}
+
+/// Whether a value has an own key that no table of it holds: a position or the length of a text,
+/// the length of a list, the length or name of a function.
+fn implied_key(ctx: &Context, v: &Value, key: &Value) -> Res<bool> {
+    if v.is_empty() { return ctx.raise_with(abi::TYPE, abi::MSG_NO_OBJECT, Vec::new()); }
+    let text = is_plain_text(v);
+    let function = v.tag() == abi::NATIVE || v.with_function(|_| ()).is_some();
+    if !(text || function || v.table_kind() == Some(abi::LIST)) || super::super::text::is_symbol(key) { return Ok(false); }
+    let shown = ctx.display(key, false)?;
+    Ok(match shown.as_str() {
+        "length" => true,
+        "name" => function,
+        _ => text && shown.parse::<usize>().is_ok_and(|i| i < ctx.text_units(v) && alloc::format!("{i}") == shown),
+    })
+}
+
 pub(super) fn get_own(ctx: &Context, on: &Value, key: &Value) -> Res<Value> {
     match ctx.raw_get(on, key)? {
         Some(v) => Ok(unhole(v)),
@@ -274,7 +343,7 @@ fn all_keys(ctx: &Context, subject: &Value, marker: &Value) -> Res<Value> {
     for depth in 0..4096 {
         let hidden = depth > 0 && !marker.is_nil() && ctx.raw_get(&current, marker)?.is_some();
         if !hidden {
-            for key in drain(ctx, &ctx.iterate_own(&current, 1)?)? {
+            for key in own_items(ctx, &current, 1)? {
                 if out.iter().any(|seen| ctx.identical(seen, &key)) { continue; }
                 reserve(ctx, &mut out, 1)?;
                 out.push(key);
@@ -344,5 +413,60 @@ impl Context {
     /// Bytes of the slots in use, in kilobytes.
     fn live_kilobytes(&self) -> f64 {
         self.heap.live_bytes() as f64 / 1024.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::managed::dynamic::image::tests::with_names;
+
+    fn rules() -> Rules {
+        Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
+            .with(Rules::TEXT_KEYS).with(Rules::FIELDS_ARE_KEYS).with(Rules::PROTOTYPE_FIELD).with(Rules::DOUBLE_NUMBERS)
+            .with(Rules::SPARSE_LISTS).with(Rules::PRIMITIVE_KEYS)
+    }
+
+    #[test]
+    fn values_without_a_table_have_the_keys_of_their_kind() {
+        with_names(rules(), &[], |ctx| {
+            let run = |id: Intrinsic, v: &Value| call(ctx, id, core::slice::from_ref(v));
+            let shown = |v: &Value| ctx.display(v, false).unwrap();
+            let text = ctx.new_text("ab").unwrap();
+            let keys = snapshot(ctx, &run(Intrinsic::ObjectKeys, &text).unwrap()).unwrap();
+            assert!(keys.iter().all(Value::is_text));
+            assert_eq!(keys.iter().map(shown).collect::<Vec<_>>(), ["0", "1"]);
+            let entries = snapshot(ctx, &run(Intrinsic::ObjectEntries, &text).unwrap()).unwrap();
+            assert_eq!(snapshot(ctx, &entries[1]).unwrap().iter().map(shown).collect::<Vec<_>>(), ["1", "b"]);
+            for v in [Value::num(1.5), Value::bool(true)] {
+                for id in [Intrinsic::ObjectKeys, Intrinsic::ObjectValues, Intrinsic::ObjectEntries, Intrinsic::AllKeys] {
+                    assert!(snapshot(ctx, &run(id, &v).unwrap()).unwrap().is_empty());
+                }
+                let key = ctx.new_text("a").unwrap();
+                assert_eq!(call(ctx, Intrinsic::HasOwn, &[v.clone(), key.clone()]).unwrap().as_bool(), Some(false));
+                assert!(call(ctx, Intrinsic::HasAttribute, &[v, key]).is_err());
+                assert_eq!(ctx.pending.take(), TYPE);
+            }
+            for v in [Value::NIL, Value::NULL] {
+                for id in [Intrinsic::ObjectKeys, Intrinsic::ObjectValues, Intrinsic::HasOwn] {
+                    assert!(run(id, &v).is_err());
+                    assert_eq!(ctx.pending.take(), TYPE);
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn lengths_and_positions_are_own_keys() {
+        with_names(rules(), &[], |ctx| {
+            let has = |v: &Value, key: &str| {
+                call(ctx, Intrinsic::HasOwn, &[v.clone(), ctx.new_text(key).unwrap()]).unwrap().as_bool().unwrap()
+            };
+            let text = ctx.new_text("ab").unwrap();
+            assert!(has(&text, "length") && has(&text, "1") && !has(&text, "2") && !has(&text, "01") && !has(&text, "name"));
+            let list = ctx.new_list(abi::LIST, alloc::vec![Value::int(4)]).unwrap();
+            assert!(has(&list, "length") && has(&list, "0") && !has(&list, "1"));
+            assert!(has(&Value::plain(Word::native(Intrinsic::Floor as u32)), "name"));
+        });
     }
 }

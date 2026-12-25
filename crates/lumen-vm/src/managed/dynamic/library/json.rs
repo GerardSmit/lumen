@@ -219,7 +219,7 @@ impl Writer<'_> {
     fn needs_keys(&self) -> bool { self.replacer.is_some() || self.method.is_some() }
 
     fn check(&self) -> Res<()> {
-        if self.out.len() > self.budget { self.ctx.exhausted() } else { Ok(()) }
+        if self.out.len() > self.budget { self.ctx.oversized("string length") } else { Ok(()) }
     }
 
     fn put(&mut self, s: &str) -> Res<()> {

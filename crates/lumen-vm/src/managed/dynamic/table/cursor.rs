@@ -216,6 +216,7 @@ impl Context {
             if frame != Frame::Shared && matches!(kind, abi::LIST | abi::TUPLE) && self.t_mode(kind, mode) == Mode::Values {
                 return Ok(owner(v));
             }
+            if mode == 3 && matches!(kind, abi::OBJECT | abi::CLASS) && rules.has(Rules::ITERABLES_ONLY) { return self.t_not_iterable(v); }
             return self.t_iterate_table(v, kind, mode);
         }
         #[cfg(feature = "aot-buffer")]
@@ -233,7 +234,7 @@ impl Context {
             let mode = self.t_mode(abi::SET, mode);
             return self.t_new_cursor(Cursor::Units { source: v.clone(), next: 0, total: self.text_units(v), mode });
         }
-        if self.t_is_function(v) {
+        if !rules.has(Rules::ITERABLES_ONLY) && self.t_is_function(v) {
             return self.t_new_cursor(Cursor::Driven { function: v.clone(), state: Value::NIL, control: Value::NIL });
         }
         if rules.has(Rules::ITERATES_INTEGERS) {
@@ -246,7 +247,17 @@ impl Context {
         if v.tag() <= abi::HOLE && rules.has(Rules::NIL_IS_EMPTY) {
             return self.t_new_cursor(Cursor::Done);
         }
-        self.raise(abi::NOT_ITERABLE)
+        self.t_not_iterable(v)
+    }
+
+    #[cold]
+    fn t_not_iterable<T>(&self, v: &Value) -> Res<T> {
+        let mut shown = self.kind_name(v);
+        if v.tag() == abi::BOOL || v.as_num().is_some() {
+            shown.push(' ');
+            shown.push_str(&self.display_plain(v, false).unwrap_or_default());
+        }
+        self.raise_with(abi::NOT_ITERABLE, abi::MSG_ITERATE, vec![shown])
     }
 
     /// An iterator over the own elements of a value. An object's own way to iterate plays no part.
@@ -880,7 +891,7 @@ impl Context {
             let hooked = self.t_new_hooked(it, false)?;
             return self.advance(&hooked);
         }
-        self.raise(abi::NOT_ITERABLE)
+        self.t_not_iterable(it)
     }
 
     /// Every value of an iterable.
@@ -1269,6 +1280,28 @@ mod tests {
                     }
                 });
             }
+        }
+    }
+
+    #[test]
+    fn objects_and_functions_are_iterated_only_where_the_language_says_so() {
+        for only in [false, true] {
+            let rules = if only { Rules::ITERABLES_ONLY.with(Rules::ITERATOR_RECORDS) } else { Rules::ITERATOR_RECORDS };
+            with_names(rules, &["a"], |ctx| {
+                let object = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+                ctx.set_field(&object, &ctx.constant(0).clone(), Value::int(1)).unwrap();
+                let function = Value::plain(Word::native(Intrinsic::Floor as u32));
+                for v in [&object, &function] {
+                    assert_eq!(ctx.iterate(v, 3).is_err(), only);
+                    if only { assert_eq!(ctx.pending.take(), abi::NOT_ITERABLE); }
+                }
+                // Asking for the entries of an object is no iteration of the program.
+                let entries = ctx.iterate_own(&object, 2).unwrap();
+                assert!(ctx.advance(&entries).unwrap().is_some());
+                assert!(ctx.advance(&entries).unwrap().is_none());
+                let map = ctx.new_list(abi::MAP, Vec::new()).unwrap();
+                assert!(ctx.iterate(&map, 3).is_ok());
+            });
         }
     }
 

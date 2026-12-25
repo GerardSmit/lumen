@@ -76,15 +76,18 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
                 let index = index_out(ctx, i);
                 out.push(if id == I::ListKeys { index } else { sequence(ctx, vec![index, v])? });
             }
+            if ctx.rules().has(Rules::ITERATOR_RECORDS) { return new_cursor(ctx, super::super::table::Cursor::reversed(out)); }
             sequence(ctx, out)
         }
         I::ListMove => move_range(ctx, args),
         I::ListCreate => create(ctx, args),
         I::ListConstruct => match args {
             [n] if n.as_num().is_some() => {
-                let Some(count) = n.as_index().filter(|&c| c >= 0) else { return ctx.raise(BOUNDS) };
+                let count = n.as_index().filter(|&c| c >= 0);
+                if ctx.rules().has(Rules::IMPOSSIBLE_SIZES_THROW) && count.is_none_or(|c| c > i64::from(u32::MAX)) { return ctx.oversized("array length"); }
+                let Some(count) = count else { return ctx.raise(BOUNDS) };
                 let mut items = Vec::new();
-                reserve(ctx, &mut items, count as usize)?;
+                if items.try_reserve(count as usize).is_err() { return ctx.oversized("array length"); }
                 items.extend((0..count).map(|_| Value::HOLE));
                 sequence(ctx, items)
             }
@@ -443,7 +446,7 @@ pub(super) fn indexed_length(ctx: &Context, source: &Value, iterate: bool) -> Re
         || (iterate && ctx.hook(source, abi::Hook::Iterate).is_some()) { return Ok(None); }
     let size = ctx.get(source, &ctx.new_text("length")?)?;
     let n = ctx.to_num(&size)?;
-    if n > 9_007_199_254_740_991.0 || n > usize::MAX as f64 { return ctx.exhausted(); }
+    if n > 9_007_199_254_740_991.0 || n > usize::MAX as f64 { return ctx.oversized("array length"); }
     // A cast truncates positive fractions and saturates negative or NaN to zero.
     Ok(Some(n as usize))
 }
@@ -471,15 +474,17 @@ impl<'a> Mapper<'a> {
 }
 
 fn from_source(ctx: &Context, source: &Value, args: &[Value]) -> Res<Value> {
-    if source.is_empty() { return ctx.raise(TYPE); }
+    if source.is_empty() { return ctx.raise_with(TYPE, abi::MSG_NO_OBJECT, Vec::new()); }
     let mapper = Mapper::new(ctx, opt(args, 1), args.get(2))?;
     let mut out = Vec::new();
     if let Some(n) = indexed_length(ctx, source, true)? {
-        reserve(ctx, &mut out, n)?;
+        if out.try_reserve(n).is_err() { return ctx.oversized("array length"); }
         for i in 0..n {
             let item = ctx.get(source, &index_out(ctx, i))?;
             out.push(mapper.apply(ctx, item, i)?);
         }
+    } else if is_atom(ctx, source) {
+        return sequence(ctx, out);
     } else if mapper.function.is_none() {
         out = ctx.collect(source)?;
     } else {
@@ -922,6 +927,26 @@ mod callback_item_tests {
             ctx.raw_set(&obj, ctx.constant(0).clone(), Value::int(4)).unwrap();
             assert_eq!(indexed_length(ctx, &obj, true).unwrap(), None);
         });
+    }
+
+    #[test]
+    fn impossible_sizes_raise_only_where_the_language_catches_them() {
+        for throws in [false, true] {
+            let base = Rules::DOUBLE_NUMBERS.with(Rules::COERCES_TO_NUMBER).with(Rules::ARRAY_LIKE_INPUTS);
+            with_names(if throws { base.with(Rules::IMPOSSIBLE_SIZES_THROW) } else { base }, &[], |ctx| {
+                let failed = |made: Res<Value>| (made.err(), ctx.pending.take());
+                let expected = if throws { (Some(EXCEPTION), abi::DOMAIN) } else { (Some(RESOURCE), ALLOCATION) };
+                let huge = Value::num(f64::INFINITY);
+                let text = ctx.new_text("a").unwrap();
+                assert_eq!(failed(ctx.intrinsic(Intrinsic::TextPadStart, vec![text.clone(), huge.clone()])), expected);
+                #[cfg(feature = "aot-buffer")]
+                assert_eq!(failed(typed_ops::call(ctx, Intrinsic::TypedNew, &[Value::int(i64::from(abi::ELEM_U8)), huge.clone()])), expected);
+                let repeated = ctx.intrinsic(Intrinsic::TextRepeat, vec![text, huge]);
+                assert_eq!(failed(repeated), (Some(EXCEPTION), if throws { abi::DOMAIN } else { abi::OVERFLOW }));
+                let negative = call(ctx, Intrinsic::ListConstruct, &[Value::num(-1.0)]);
+                assert_eq!(failed(negative), (Some(EXCEPTION), if throws { abi::DOMAIN } else { BOUNDS }));
+            });
+        }
     }
 
     #[test]

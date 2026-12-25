@@ -682,6 +682,9 @@ rules! {
     RESIZABLE_BUFFERS = 92;
     /// A non-iterable object passed to a sequence constructor supplies
     /// length once and ordinary indexed properties as each item is read.
+    /// Other values that are not iterable have no items, and one given as
+    /// the size of a view converts to a number. The arguments of
+    /// `ApplyWithReceiver` are read the same way and must be an object.
     ARRAY_LIKE_INPUTS = 93;
     /// Normalize all coordinates by their largest magnitude, then
     /// take one square root, instead of folding a binary norm.
@@ -690,6 +693,19 @@ rules! {
     /// that await it continue at once, inside its last step. Otherwise they
     /// continue from the job queue.
     COMPLETION_RESUMES = 95;
+    /// In the default mode only what an Iterate or Next hook, a sequence, a map, a set or a text
+    /// gives values for can be iterated, and a map is made from entries that are any objects, read
+    /// at their first two positions. Otherwise an object also gives its entries, and a function is
+    /// called for its values.
+    ITERABLES_ONLY = 96;
+    /// The functions that list or test own keys (`ObjectKeys`, `ObjectValues`, `ObjectEntries`,
+    /// `OwnKeys`, `AllKeys`, `HasOwn`) take every value but NIL and NULL: a text has its positions,
+    /// spelled as texts, and a length, a function the fields it was given, and other values without
+    /// a table have no keys. `HasAttribute` of a value that is no object raises TYPE.
+    PRIMITIVE_KEYS = 97;
+    /// Asking for a list, a text or a buffer larger than the program can ever have raises DOMAIN,
+    /// which it can catch. Otherwise the program ends as when its memory runs out.
+    IMPOSSIBLE_SIZES_THROW = 98;
 }
 
 impl Rules {
@@ -956,6 +972,20 @@ pub const MSG_UNSET: u32 = 54;
 pub const MSG_INEXACT_INTEGER: u32 = 55;
 /// An awaited value without the `Await` role. Operands: its kind.
 pub const MSG_NOT_AWAITABLE: u32 = 56;
+/// A value that cannot be iterated. Operand: its kind, with the value behind that of a number or bool.
+pub const MSG_ITERATE: u32 = 57;
+/// Constructing something that makes no instances. Operand: its kind.
+pub const MSG_CONSTRUCT: u32 = 58;
+/// A key looked for in a value that is no object. Operands: the key, the value.
+pub const MSG_PRESENCE: u32 = 59;
+/// NIL or NULL where an object is needed.
+pub const MSG_NO_OBJECT: u32 = 60;
+/// An impossible size (IMPOSSIBLE_SIZES_THROW). Operand: what has it.
+pub const MSG_OVERSIZE: u32 = 61;
+/// An item that is no entry of a map. Operand: the item.
+pub const MSG_ENTRY: u32 = 62;
+/// The arguments of a call given as something that is no object. Operand: its kind.
+pub const MSG_ARGUMENT_LIST: u32 = 63;
 /// [`Service::GetPrivate`] and [`Service::SetPrivate`] immediate flag: the class holds the member.
 pub const SHARED_MEMBER: u32 = 1 << 31;
 /// [`Service::SetRun`] immediate flag: the open pack continues the run.
