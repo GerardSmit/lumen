@@ -94,6 +94,8 @@ struct Lower<'a, 'f, 'p> {
     ranges: BTreeMap<u32, u32>,
     /// The steps whose value is only taken apart.
     splits: BTreeSet<usize>,
+    /// Where the inline steps of the private iterators go on.
+    fused: BTreeMap<Node, steps::Fused>,
     /// The parts of the pair that an `Unpack` can find instead of its operand.
     pairs: BTreeMap<usize, u32>,
     /// The captures of the running function, and the words in the cells of those it reads often: zero where
@@ -232,6 +234,8 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
         if !op.ends() && (apart || Some(flow.node(out, pc + 1)) != following) { leaders.insert(flow.node(out, pc + 1)); }
         if let Op::Enter { handler, .. } = op { leaders.insert(flow.node(state, *handler)); }
     }
+    let fused = steps::fused(p, &flow, &ends, &ranges);
+    leaders.extend(fused.values().flat_map(steps::Fused::nodes));
     let frame = flow.none();
     leaders.extend(p.frame_handler.map(|h| (frame, h.at)));
     // Where the typed body can fall back to this one.
@@ -246,7 +250,7 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
         limbs: p.code.iter().any(|i| matches!(i.op, Op::Const { value: Const::Big { .. }, .. }
             | Op::Binary { rhs: Operand::Const(Const::Big { .. }), .. })),
         uniform_rules, streams, scans, numeric,
-        build, sites, f: p, pc: 0, b, refs: Refs::new(), unit, ctx, base, rules, scratch: registers as u32, record_base, iterators, ranges, splits, pairs, loops,
+        build, sites, f: p, pc: 0, b, refs: Refs::new(), unit, ctx, base, rules, scratch: registers as u32, record_base, iterators, ranges, splits, fused, pairs, loops,
         environment: None, cells: BTreeMap::new(),
         typed: typed.iter().flat_map(|t| t.entries()).collect(), returns: vec![], known: BTreeMap::new(), spellings: BTreeMap::new(),
         blocks, pads: BTreeMap::new(), raised: BTreeMap::new(), exits: vec![], ended: None, overlay: None, wanted: None, flow, state: 0, out: 0, resumes: vec![],
@@ -355,7 +359,7 @@ pub(super) fn quick(build: &mut Build<'_>, sites: &Sites, unit: u32) -> Result<O
         initializer: false, owners: owners::Owners::of(build.ir, p, &build.types[unit as usize], &ends, std::iter::empty()), limbs: false,
         uniform_rules: true, streams: BTreeMap::new(), scans: BTreeMap::new(), numeric: BTreeMap::new(),
         build, sites, f: p, pc: first.1, b, refs: Refs::new(), unit, ctx, base, rules, scratch: p.regs as u32, record_base: None,
-        iterators: BTreeMap::new(), ranges: BTreeMap::new(), splits: BTreeSet::new(), pairs: BTreeMap::new(), loops: vec![], environment: None, cells: BTreeMap::new(), typed: BTreeSet::new(), returns: vec![], known: BTreeMap::new(),
+        iterators: BTreeMap::new(), ranges: BTreeMap::new(), splits: BTreeSet::new(), fused: BTreeMap::new(), pairs: BTreeMap::new(), loops: vec![], environment: None, cells: BTreeMap::new(), typed: BTreeSet::new(), returns: vec![], known: BTreeMap::new(),
         spellings: BTreeMap::new(), blocks: BTreeMap::new(), pads: BTreeMap::new(), raised: BTreeMap::new(), exits: vec![], ended: None,
         overlay: None, wanted: None, flow, state: first.0, out: first.0, resumes: vec![], ends, returned: None, clean: Default::default(),
         preheaders: BTreeMap::new(), large: false, literals: vec![], frameless: true,
@@ -2792,39 +2796,6 @@ impl Lower<'_, '_, '_> {
         self.mark_items(it);
         self.store(dst, abi::NIL, MemKind::I64, zero)?;
         self.store(has, abi::BOOL, MemKind::I64, zero)
-    }
-
-    /// The iterator owns a list or tuple directly when Iterate resolved an
-    /// ordinary value cursor. Reload the view, bounds and data each time.
-    /// A hole, changed view or exhaustion continues at the same position.
-    fn next_of_items(&mut self, dst: u32, it: u32, has: u32, at: u32) -> Result<(), String> {
-        let service = if self.splits.contains(&self.pc) { Service::NextPair } else { Service::Next };
-        let ask = |l: &mut Self| l.call(service, dst, it, has, at + 1);
-        if self.cold() || dst == has || dst == it || has == it { return ask(self); }
-        let slow = self.b.create_block();
-        let view = item_view(&mut self.b, self.base, it, slow);
-        // A cursor counts physical positions even in a one-based language.
-        let index = self.bits(MemKind::I64, at);
-        let past = self.b.create_block();
-        let words = |l: &mut Self| {
-            let slot = l.word_element(view, index, false, past);
-            l.read_slot(dst, slot, None, Some(slow))
-        };
-        if self.build.packed { self.packed_or(dst, view, index, false, slow, words)?; }
-        else { words(self)?; }
-        let yes = self.int(1);
-        self.store_flag(has, yes)?;
-        let one = self.b.iconst(Type::I64, 1);
-        let next = self.b.binary(Bin::Iadd, index, one);
-        self.b.store(MemKind::I64, self.base, next, (at * abi::WORD_BYTES + abi::BITS_OFFSET) as i32);
-        self.or(past, |l| {
-            // A disabled, empty or saturated view is ambiguous. Only a
-            // confirmed end can close the cursor without visiting Next.
-            let ended = exhausted_items(&mut l.b, view, index);
-            l.check(ended, slow);
-            l.finish_items(dst, it, has)
-        })?;
-        self.or(slow, ask)
     }
 
     /// Record the source position, as the service does.

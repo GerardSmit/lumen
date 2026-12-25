@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Call `f` with every register field of `op`. Of a run of consecutive registers that is written as
 /// its first register and a count, only the first.
-pub(super) fn regs_mut(op: &mut Op, f: &mut dyn FnMut(&mut Reg)) {
+pub(in crate::ir) fn regs_mut(op: &mut Op, f: &mut dyn FnMut(&mut Reg)) {
     fn results(f: &mut dyn FnMut(&mut Reg), r: &mut Results) { if let Results::To { first, count: 1.. } = r { f(first); } }
     match op {
         Op::Nop | Op::Reached | Op::Leave | Op::Fail { .. } | Op::Line { .. } | Op::Jump { .. } => {}

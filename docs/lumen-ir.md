@@ -613,6 +613,12 @@ its call site is added to `stands_alone` there, and its result to `library_type`
 `Numbers::primitive_value` how) in the general body, the typed body and the numeric twins. The general body tests
 the tags it does not know and asks the service otherwise.
 
+`ir/generators.rs` follows. Where a loop, a list being built or an assignment to several registers is all that
+steps through the result of a call known to run one generator, the body of the generator runs in the function
+itself: its registers get places there, one more register says where it goes on, and a yield is a jump to what
+follows the step. The body must read nothing about its call or its closure, show in no trace, and have no
+handler where it yields, so that closing it runs none of its code.
+
 `ir/specialize.rs` uses what functions expect. `Module::declare` runs it for native output. The code of a
 function becomes two copies on the same registers: the first one compares `TagOf` of the register with the tag
 of the expected type, which is all `infer` needs to know the type from there on, and the second one is the code
