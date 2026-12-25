@@ -1889,7 +1889,7 @@ impl Context {
             t.items.resize(n, Value::HOLE);
             true
         });
-        if grown == Some(true) { Ok(()) } else { self.exhausted() }
+        if grown == Some(true) { Ok(()) } else { self.oversized("array length") }
     }
 
     /// Whether `key` is the field whose assignment replaces the prototype.

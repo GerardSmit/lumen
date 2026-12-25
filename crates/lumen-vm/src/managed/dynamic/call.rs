@@ -1512,7 +1512,7 @@ impl Context {
         } else if class.tag() == abi::NATIVE {
             self.call_value(class, args)?
         } else {
-            return self.raise(abi::NOT_CALLABLE);
+            return self.raise_with(abi::NOT_CALLABLE, abi::MSG_CONSTRUCT, vec![self.kind_name(class)]);
         };
         self.set_pack(vec![object]);
         Ok(())

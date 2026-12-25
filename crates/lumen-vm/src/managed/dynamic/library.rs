@@ -629,6 +629,18 @@ pub(super) fn new_cursor(ctx: &Context, cursor: super::table::Cursor) -> Res<Val
     ctx.object(Object::Iterator(ctx.boxed(cursor)?))
 }
 
+/// Whether the value is a text rather than a symbol, which is held as one.
+pub(super) fn is_plain_text(v: &Value) -> bool { v.is_text() && !super::text::is_symbol(v) }
+
+/// Whether the value is no object: it is empty, a bool, a number, a text or a symbol.
+pub(super) fn is_primitive(ctx: &Context, v: &Value) -> bool {
+    v.table_kind().is_none() && matches!(kind_of(ctx, v), abi::ON_NIL | abi::ON_NULL | abi::ON_BOOL | abi::ON_INTEGER
+        | abi::ON_NUMBER | abi::ON_TEXT | abi::ON_SYMBOL | abi::ON_BIGINT)
+}
+
+/// Whether the value is no object and has no items either.
+pub(super) fn is_atom(ctx: &Context, v: &Value) -> bool { !is_plain_text(v) && is_primitive(ctx, v) }
+
 /// Every value an iterator produces.
 pub(super) fn drain(ctx: &Context, iterator: &Value) -> Res<Vec<Value>> {
     let mut out = Vec::new();
@@ -965,6 +977,7 @@ fn to_number(ctx: &Context, args: &[Value]) -> Res<Value> {
         let integer = matches!(n.tag(), abi::INT | abi::INT32);
         return Ok(if integer && ctx.rules().has(Rules::FIELD_ROLES) { Value::num(n.word().bits as i64 as f64) } else { n });
     }
+    if let Some(p) = ctx.primitive(&v, "number")? { return to_number(ctx, &[p]); }
     if let Some(done) = by_conversion_role(ctx, &v, &[Hook::ToFloat, Hook::ToIndex, Hook::ToInteger], true)? { return Ok(done); }
     if v.is_text() {
         let s = ctx.display(&v, false)?;
@@ -1273,9 +1286,26 @@ fn apply_with_receiver(ctx: &Context, args: &[Value]) -> Res<Value> {
     let mut call = Vec::new();
     if ctx.wants_receiver(&f) { ctx.push(&mut call, arg(args, 1))?; }
     if let Some(list) = opt(args, 2) {
-        for v in snapshot(ctx, list)? { ctx.push(&mut call, v)?; }
+        if list.table_kind() == Some(abi::LIST) || !ctx.rules().has(Rules::ARRAY_LIKE_INPUTS) {
+            for v in snapshot(ctx, list)? { ctx.push(&mut call, v)?; }
+        } else if !list.is_empty() {
+            append_arguments(ctx, list, &mut call)?;
+        }
     }
     ctx.call_value(&f, call)
+}
+
+/// Append the arguments that a value which is no list holds for a call.
+#[inline(never)]
+fn append_arguments(ctx: &Context, list: &Value, call: &mut Vec<Value>) -> Res<()> {
+    if is_primitive(ctx, list) { return ctx.raise_with(TYPE, abi::MSG_ARGUMENT_LIST, alloc::vec![ctx.kind_name(list)]); }
+    let Some(n) = lists::indexed_length(ctx, list, false)? else {
+        for v in snapshot(ctx, list)? { ctx.push(call, v)?; }
+        return Ok(());
+    };
+    if call.try_reserve(n).is_err() { return ctx.oversized("array length"); }
+    for i in 0..n { call.push(ctx.get(list, &index_out(ctx, i))?); }
+    Ok(())
 }
 
 fn bind(ctx: &Context, args: &[Value]) -> Res<Value> {

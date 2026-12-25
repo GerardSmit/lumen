@@ -6,7 +6,7 @@
 //! and positions count the module's text units, and indices follow its index policy (see
 //! `library::span`). A failed search yields `base - 1`: -1, or 0 for one based languages.
 //! A split limit is the maximum number of pieces, or of splits with a truthy next argument. A text argument that is a number is
-//! formatted first. Templates take `{name.attr[index]:spec}` fields with nested `{}` in the
+//! formatted first, as is any other under `Rules::CONVERTS_ARGUMENTS`. Templates take `{name.attr[index]:spec}` fields with nested `{}` in the
 //! specification, and `%(name)s` and `*` in printf conversions.
 use super::library::{arg, drain, gap, give, index_out, opt, opt_int, position, reserve, snapshot, span, with_sequence};
 use super::number::{self, Num};
@@ -14,6 +14,7 @@ use super::*;
 use crate::managed::text::{edges, units_in};
 use alloc::{format, string::{String, ToString}, vec, vec::Vec};
 use crate::aot_abi::dynamic::DisplayStyle;
+use lumen_common::arithmetic::trunc_i32_wrapping;
 use lumen_common::delphi_format::{self, Arg, Locale};
 use lumen_common::fmtspec;
 use lumen_common::luapat::{self, Capture, Matcher, ReplPiece};
@@ -43,7 +44,7 @@ fn alloc_text(ctx: &Context, text: Text) -> Res<Value> {
 /// A text value from valid bytes in the module's unit mode.
 fn make(ctx: &Context, bytes: &[u8]) -> Res<Value> {
     let mode = ctx.rules().units();
-    if bytes.len() > ctx.text_budget() { return ctx.exhausted(); }
+    if bytes.len() > ctx.text_budget() { return ctx.oversized("string length"); }
     if mode != BYTES && lumen_common::utf::from_utf8(bytes).is_err() { return ctx.raise(ENCODING); }
     if let Some(v) = Value::short(mode, bytes) { return Ok(v); }
     match Text::new(mode, bytes) {
@@ -199,7 +200,7 @@ impl Context {
             };
             reserve(self, &mut out, piece.len())?;
             out.extend_from_slice(&piece);
-            if out.len() > self.text_budget() { return self.exhausted(); }
+            if out.len() > self.text_budget() { return self.oversized("string length"); }
         }
         make(self, &out)
     }
@@ -228,7 +229,7 @@ impl Context {
     }
 
     fn join_bytes(&self, mode: u32, x: &[u8], y: &[u8]) -> Res<Value> {
-        if x.len() + y.len() > self.text_budget() { return self.exhausted(); }
+        if x.len() + y.len() > self.text_budget() { return self.oversized("string length"); }
         if x.len() + y.len() <= abi::SHORT_BYTES {
             let mut both = [0u8; abi::SHORT_BYTES];
             both[..x.len()].copy_from_slice(x);
@@ -241,7 +242,7 @@ impl Context {
 
     fn join_pair(&self, x: &Text, y: &Text) -> Res<Option<Value>> {
         if x.mode != y.mode { return Ok(None); }
-        if x.buffer.len() + y.buffer.len() > self.text_budget() { return self.exhausted(); }
+        if x.buffer.len() + y.buffer.len() > self.text_budget() { return self.oversized("string length"); }
         let bits = if x.mode == UTF16 {
             let ((x_low, x_high), (y_low, y_high)) = (edges(&x.buffer), edges(&y.buffer));
             if x_high && y_low { return Ok(None); }
@@ -301,6 +302,15 @@ impl Context {
         self.new_text(&s)
     }
 
+    /// The text a library function takes an argument that is no text as, or None in a language
+    /// whose functions refuse one ([`Rules::CONVERTS_ARGUMENTS`]).
+    pub(super) fn argument_text(&self, v: &Value) -> Res<Option<Value>> {
+        if !self.rules().has(Rules::CONVERTS_ARGUMENTS) { return Ok(None); }
+        let made = self.primitive(v, "string")?;
+        let v = made.as_ref().unwrap_or(v);
+        if v.is_text() { Ok(Some(v.clone())) } else { self.display_text(v, false).map(Some) }
+    }
+
     /// Run `f` with the empty buffer numbers are spelled in.
     fn with_shown<T>(&self, f: impl FnOnce(&mut String) -> T) -> T {
         let mut shown = core::mem::take(&mut *self.state().shown.borrow_mut());
@@ -355,7 +365,7 @@ impl Context {
                 start = ends[i];
                 total = total.saturating_add(slices[i].len());
             }
-            if total > self.text_budget() { return self.exhausted(); }
+            if total > self.text_budget() { return self.oversized("string length"); }
             if total <= abi::SHORT_BYTES {
                 let mut all = [0u8; abi::SHORT_BYTES];
                 let mut at = 0;
@@ -417,7 +427,7 @@ struct Show<'a> {
 impl Show<'_> {
     fn put(&mut self, bytes: &[u8]) -> Res<()> {
         if self.out.len() + bytes.len() > self.limit || self.out.try_reserve(bytes.len()).is_err() {
-            return self.ctx.exhausted();
+            return self.ctx.oversized("string length");
         }
         self.out.extend_from_slice(bytes);
         Ok(())
@@ -738,12 +748,22 @@ pub(super) fn is_symbol(v: &Value) -> bool {
 fn text_arg(ctx: &Context, args: &[Value], i: usize) -> Res<Text> {
     let v = arg(args, i);
     if let Some(t) = ctx.text_of(&v) { return Ok(t); }
-    if !is_number(&v) { return ctx.bad_argument(i + 1, "string", args.get(i)); }
+    if !is_number(&v) {
+        let Some(shown) = ctx.argument_text(&v)? else { return ctx.bad_argument(i + 1, "string", args.get(i)) };
+        return ctx.text_of(&shown).map_or_else(|| ctx.exhausted(), Ok);
+    }
     let bytes = ctx.display_bytes(&v, false)?;
     match Text::new(ctx.rules().units(), &bytes) {
         Some(t) => Ok(t),
         None => ctx.exhausted(),
     }
+}
+
+/// The text searched for. A regular expression is none, also where other arguments convert.
+fn needle_arg(ctx: &Context, args: &[Value]) -> Res<Text> {
+    let v = arg(args, 1);
+    if receiver_kind(&v) == Some(abi::ON_REGEX) { return ctx.bad_argument(2, "string", Some(&v)); }
+    text_arg(ctx, args, 1)
 }
 
 fn opt_text(ctx: &Context, args: &[Value], i: usize) -> Res<Option<Text>> {
@@ -765,7 +785,7 @@ fn list(ctx: &Context, items: Vec<Value>) -> Res<Value> {
 /// A new text from several pieces. Their join is checked against the budget first.
 fn joined(ctx: &Context, pieces: &[&[u8]]) -> Res<Value> {
     let total: usize = pieces.iter().map(|p| p.len()).sum();
-    if total > ctx.text_budget() { return ctx.exhausted(); }
+    if total > ctx.text_budget() { return ctx.oversized("string length"); }
     let mut out = Vec::new();
     reserve(ctx, &mut out, total)?;
     for p in pieces { out.extend_from_slice(p); }
@@ -910,10 +930,15 @@ fn from_units(ctx: &Context, args: &[Value]) -> Res<Value> {
     let limit: i64 = match mode { BYTES => 0xff, UTF16 => 0xffff, _ => 0x10ffff };
     let mut units = Vec::new();
     reserve(ctx, &mut units, args.len())?;
+    // Where every number coerces to an integer, a unit is its low 16 bits.
+    let wraps = mode == UTF16 && ctx.rules().has(Rules::COERCES_TO_NUMBER);
     for a in args {
+        let made = ctx.primitive(a, "number")?;
+        let a = made.as_ref().unwrap_or(a);
         let n = ctx.to_int(a)?;
-        if !(0..=limit).contains(&n) { return ctx.raise(BOUNDS); }
-        units.push(n as u32);
+        if (0..=limit).contains(&n) { units.push(n as u32); }
+        else if wraps { units.push(trunc_i32_wrapping(ctx.to_num(a)?) as u32 & 0xffff); }
+        else { return ctx.raise(BOUNDS); }
     }
     make(ctx, &encode_units(mode, &units))
 }
@@ -960,7 +985,7 @@ fn substring(ctx: &Context, args: &[Value]) -> Res<Value> {
 }
 
 fn with_needle(ctx: &Context, args: &[Value], f: impl Fn(&[u8], &[u8]) -> bool) -> Res<Value> {
-    let (h, n) = (text_arg(ctx, args, 0)?, text_arg(ctx, args, 1)?);
+    let (h, n) = (text_arg(ctx, args, 0)?, needle_arg(ctx, args)?);
     Ok(Value::bool(f(h.bytes(), n.bytes())))
 }
 
@@ -1001,7 +1026,7 @@ fn edge(ctx: &Context, args: &[Value], front: bool) -> Res<Value> {
         }
         return Ok(Value::bool(false));
     }
-    let n = text_arg(ctx, args, 1)?;
+    let n = needle_arg(ctx, args)?;
     Ok(Value::bool(matches(n.bytes())))
 }
 
@@ -1159,7 +1184,7 @@ fn join(ctx: &Context, args: &[Value]) -> Res<Value> {
             }
         };
         total = total.saturating_add(piece.bytes().len() + if i > 0 { sep_bytes.len() } else { 0 });
-        if total > ctx.text_budget() { return ctx.exhausted(); }
+        if total > ctx.text_budget() { return ctx.oversized("string length"); }
         pieces.push(piece);
     }
     let mut parts = Vec::new();
@@ -1251,7 +1276,7 @@ fn replace(ctx: &Context, args: &[Value], first_only: bool) -> Res<Value> {
         out.extend_from_slice(to.bytes());
         at = found + from.bytes().len();
         remaining -= 1;
-        if out.len() > ctx.text_budget() { return ctx.exhausted(); }
+        if out.len() > ctx.text_budget() { return ctx.oversized("string length"); }
     }
     reserve(ctx, &mut out, hay.len() - at)?;
     out.extend_from_slice(&hay[at..]);
@@ -1320,9 +1345,15 @@ fn trim_edge(ctx: &Context, args: &[Value], front: bool) -> Res<Value> {
 fn repeat(ctx: &Context, args: &[Value]) -> Res<Value> {
     let t = text_arg(ctx, args, 0)?;
     let n = ctx.to_int(&arg(args, 1))?;
+    let throws = ctx.rules().has(Rules::IMPOSSIBLE_SIZES_THROW);
+    if throws && (n < 0 || n == i64::MAX) {
+        return ctx.oversized(&alloc::format!("count value: {}", ctx.display_plain(&arg(args, 1), false)?));
+    }
     if n < 0 && ctx.rules().has(Rules::MISSING_THROWS) { return ctx.raise(abi::DOMAIN); }
+    if t.bytes().is_empty() { return make(ctx, &[]); }
     let n = usize::try_from(n).unwrap_or(0);
     let total = t.bytes().len().checked_mul(n);
+    if throws && total.is_none_or(|x| x > ctx.text_budget()) { return ctx.oversized("string length"); }
     if total.is_none_or(|x| x > ctx.text_budget()) { return ctx.detail(abi::OVERFLOW, "resulting string too large"); }
     let mut out = Vec::new();
     reserve(ctx, &mut out, t.bytes().len() * n)?;
@@ -1338,7 +1369,7 @@ fn pad(ctx: &Context, args: &[Value], front: bool, center: bool) -> Res<Value> {
     let need = width.saturating_sub(len);
     let fill_units = match &fill { Some(f) => units_of(ctx, f)?, None => vec![0x20] };
     if need == 0 || fill_units.is_empty() { return make(ctx, t.bytes()); }
-    if need > ctx.text_budget() { return ctx.exhausted(); }
+    if need > ctx.text_budget() { return ctx.oversized("string length"); }
     let make_pad = |n: usize| -> Vec<u8> {
         let units: Vec<u32> = fill_units.iter().copied().cycle().take(n).collect();
         encode_units(t.mode, &units)
@@ -1588,7 +1619,7 @@ fn format_braces(ctx: &Context, args: &[Value]) -> Res<Value> {
                 let piece = format_one(ctx, &v, false, spec)?;
                 reserve(ctx, &mut out, piece.len())?;
                 out.extend_from_slice(&piece);
-                if out.len() > ctx.text_budget() { return ctx.exhausted(); }
+                if out.len() > ctx.text_budget() { return ctx.oversized("string length"); }
             }
             c => { out.push(c); i += 1; }
         }
@@ -1696,7 +1727,7 @@ fn format_percent(ctx: &Context, args: &[Value]) -> Res<Value> {
         };
         reserve(ctx, &mut out, piece.len())?;
         out.extend_from_slice(&piece);
-        if out.len() > ctx.text_budget() { return ctx.exhausted(); }
+        if out.len() > ctx.text_budget() { return ctx.oversized("string length"); }
     }
     make(ctx, &out)
 }
@@ -1885,7 +1916,7 @@ fn pattern_replace(ctx: &Context, args: &[Value]) -> Res<Value> {
             }
             _ => break,
         }
-        if out.len() > ctx.text_budget() { return ctx.exhausted(); }
+        if out.len() > ctx.text_budget() { return ctx.oversized("string length"); }
         if anchored { break; }
     }
     if s < src.len() {

@@ -77,15 +77,24 @@ fn argument(ctx: &Context, args: &[Value], i: usize) -> Res<String> {
     }
 }
 
+/// The text to code: also an absent one where arguments convert.
+fn subject(ctx: &Context, args: &[Value]) -> Res<String> {
+    let v = arg(args, 0);
+    if !v.is_text() {
+        if let Some(shown) = ctx.argument_text(&v)? { return ctx.display(&shown, false); }
+    }
+    argument(ctx, args, 0)
+}
+
 fn encode(ctx: &Context, args: &[Value]) -> Res<Value> {
-    let text = argument(ctx, args, 0)?;
+    let text = subject(ctx, args)?;
     let keep = argument(ctx, args, 1)?;
     let kept = |b: u8| b.is_ascii_alphanumeric() || b"-_.!~*'()".contains(&b) || keep.as_bytes().contains(&b);
     ctx.new_text(&percent_encode(text.as_bytes(), |b| !kept(b)))
 }
 
 fn decode(ctx: &Context, args: &[Value]) -> Res<Value> {
-    let text = argument(ctx, args, 0)?;
+    let text = subject(ctx, args)?;
     let reserved = argument(ctx, args, 1)?;
     match percent_decode_text(&text, |b| b < 0x80 && reserved.as_bytes().contains(&b), Spelling::Plain) {
         Some(s) => ctx.new_text(&s),

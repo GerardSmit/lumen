@@ -78,6 +78,15 @@
       "iteration"
     ]
   },
+  "javascript/converted_arguments.js": {
+    "row": "Pass objects, lists and absent values where library functions and operators take text or numbers, and record the order and the hints of the conversions. Variants: conversions that throw or answer an object.",
+    "groups": [
+      "calls",
+      "text",
+      "numeric",
+      "objects"
+    ]
+  },
   "javascript/date_utc.js": {
     "row": "Build dates from UTC parts, read and set UTC fields across month and year boundaries, parse, serialize and subtract.",
     "groups": [
@@ -320,6 +329,15 @@
     "groups": [
       "text",
       "iteration"
+    ]
+  },
+  "javascript/unusual_values.js": {
+    "row": "Ask for keys, iterators, entries, views and argument lists of values that have none or an unusual size, and catch what is refused. Variants: texts, numbers, functions and records in place of lists.",
+    "groups": [
+      "objects",
+      "collections",
+      "iteration",
+      "exceptions"
     ]
   },
   "lua/closure_pcall.lua": {

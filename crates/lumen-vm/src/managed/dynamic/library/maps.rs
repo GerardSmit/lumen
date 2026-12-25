@@ -49,6 +49,10 @@ pub(super) fn entry(ctx: &Context, v: &Value) -> Res<(Value, Value)> {
     let two = with_items(v, |items| (items.len() >= 2).then(|| (items[0].clone(), items[1].clone()))).flatten();
     match two {
         Some(pair) => Ok(pair),
+        None if ctx.rules().has(Rules::ITERABLES_ONLY) => {
+            if is_primitive(ctx, v) { return ctx.raise_with(TYPE, abi::MSG_ENTRY, alloc::vec![ctx.display_plain(v, false).unwrap_or_default()]); }
+            Ok((ctx.get(v, &index_out(ctx, 0))?, ctx.get(v, &index_out(ctx, 1))?))
+        }
         None => {
             let mut values = ctx.collect(v)?.into_iter();
             match (values.next(), values.next()) {
@@ -130,7 +134,8 @@ fn read(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         I::MapFrom => {
             let map = new_empty(ctx, abi::MAP)?;
             if args.is_empty() { return Ok(map); }
-            if m.table_kind() != Some(abi::MAP) && ctx.hook(&m, Hook::Iterate).is_some() {
+            let iterates = ctx.rules().has(Rules::ITERABLES_ONLY) && !m.is_empty() || ctx.hook(&m, Hook::Iterate).is_some();
+            if m.table_kind() != Some(abi::MAP) && iterates {
                 for item in snapshot(ctx, &m)? {
                     let (k, v) = entry(ctx, &item)?;
                     ctx.raw_set(&map, k, v)?;
@@ -161,7 +166,13 @@ fn write(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         }
         I::MapForEach => {
             let f = arg(args, 1);
-            for (k, v) in pairs(ctx, &m)? { call_with(ctx, &f, &[v, k, m.clone()])?; }
+            // The key of a member of a set is the member.
+            let entries: Vec<(Value, Value)> = if m.table_kind() == Some(abi::SET) {
+                snapshot(ctx, &m)?.into_iter().map(|v| (v.clone(), v)).collect()
+            } else {
+                pairs(ctx, &m)?
+            };
+            for (k, v) in entries { call_with(ctx, &f, &[v, k, m.clone()])?; }
             Ok(Value::NIL)
         }
         I::MapPop => match ctx.remove(&m, &arg(args, 1))? {
@@ -242,5 +253,39 @@ fn sets(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             Ok(Value::bool(true))
         }
         _ => ctx.raise(UNSUPPORTED),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::managed::dynamic::image::tests::with_names;
+
+    #[test]
+    fn maps_are_made_from_iterables_of_objects() {
+        let rules = Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
+            .with(Rules::TEXT_KEYS).with(Rules::FIELDS_ARE_KEYS).with(Rules::PROTOTYPE_FIELD).with(Rules::DOUBLE_NUMBERS)
+            .with(Rules::SPARSE_LISTS).with(Rules::ITERABLES_ONLY);
+        with_names(rules, &[], |ctx| {
+            let make = |id: Intrinsic, v: &Value| call(ctx, id, core::slice::from_ref(v));
+            let object = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            for v in [object.clone(), Value::num(1.0), Value::bool(true)] {
+                for id in [Intrinsic::MapFrom, Intrinsic::SetFrom] {
+                    assert!(make(id, &v).is_err());
+                    assert_eq!(ctx.pending.take(), abi::NOT_ITERABLE);
+                }
+            }
+            for v in [Value::NIL, Value::NULL] { assert_eq!(ctx.length(&make(Intrinsic::MapFrom, &v).unwrap()).unwrap(), 0); }
+            let short = ctx.new_list(abi::LIST, alloc::vec![Value::num(7.0)]).unwrap();
+            ctx.set_field(&object, &ctx.new_text("0").unwrap(), Value::num(8.0)).unwrap();
+            ctx.set_field(&object, &ctx.new_text("1").unwrap(), Value::num(9.0)).unwrap();
+            let entries = ctx.new_list(abi::LIST, alloc::vec![short, object]).unwrap();
+            let map = make(Intrinsic::MapFrom, &entries).unwrap();
+            assert!(ctx.raw_get(&map, &Value::num(7.0)).unwrap().unwrap().is_nil());
+            assert_eq!(ctx.raw_get(&map, &Value::num(8.0)).unwrap().unwrap().as_num(), Some(9.0));
+            let numbers = ctx.new_list(abi::LIST, alloc::vec![Value::num(1.0)]).unwrap();
+            assert!(make(Intrinsic::MapFrom, &numbers).is_err());
+            assert_eq!(ctx.pending.take(), TYPE);
+        });
     }
 }

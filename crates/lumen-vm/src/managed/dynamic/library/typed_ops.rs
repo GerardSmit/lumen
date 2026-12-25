@@ -163,9 +163,9 @@ fn allocation_bytes(limit: usize, count: usize, width: usize) -> Option<usize> {
 }
 
 pub(super) fn zeroed(ctx: &Context, count: usize, width: usize) -> Res<Vec<u8>> {
-    let Some(bytes) = allocation_bytes(ctx.limits.1, count, width) else { return ctx.exhausted() };
+    let Some(bytes) = allocation_bytes(ctx.limits.1, count, width) else { return ctx.oversized("array buffer length") };
     let mut out = Vec::new();
-    if out.try_reserve_exact(bytes).is_err() { return ctx.exhausted(); }
+    if out.try_reserve_exact(bytes).is_err() { return ctx.oversized("array buffer length"); }
     out.resize(bytes, 0);
     Ok(out)
 }
@@ -210,6 +210,32 @@ fn elements_of(ctx: &Context, v: &Value) -> Res<Vec<Value>> {
     }
 }
 
+/// The position argument `i`, any value where each of them stands for a number.
+fn place(ctx: &Context, args: &[Value], i: usize) -> Res<Option<i64>> {
+    match opt(args, i) {
+        Some(v) if v.table_kind().is_some() && ctx.rules().has(Rules::COERCES_TO_NUMBER) => Ok(Some(ctx.to_num(v)? as i64)),
+        _ => opt_int(ctx, args, i),
+    }
+}
+
+#[cold]
+fn oversized_view<T>(ctx: &Context, length: &Value) -> Res<T> {
+    ctx.oversized(&alloc::format!("typed array length: {}", ctx.display_plain(length, false)?))
+}
+
+/// How many elements a new view gets for something that is no object.
+fn view_length(ctx: &Context, v: &Value) -> Res<usize> {
+    if matches!(kind_of(ctx, v), abi::ON_SYMBOL | abi::ON_BIGINT) {
+        return ctx.raise_with(TYPE, abi::MSG_NUMBER_REQUIRED, vec![ctx.kind_name(v)]);
+    }
+    // The cast truncates, saturates and turns NaN into zero.
+    match usize::try_from(ctx.to_num(v)? as i64) {
+        Ok(n) => Ok(n),
+        Err(_) if ctx.rules().has(Rules::IMPOSSIBLE_SIZES_THROW) => oversized_view(ctx, v),
+        Err(_) => ctx.raise(abi::BOUNDS),
+    }
+}
+
 fn construct(ctx: &Context, args: &[Value]) -> Res<Value> {
     let kind = kind_arg(ctx, &arg(args, 0))?;
     let flags = opt_int(ctx, args, 5)?.unwrap_or(0) as u32;
@@ -217,8 +243,10 @@ fn construct(ctx: &Context, args: &[Value]) -> Res<Value> {
     let source = arg(args, 1);
     let size = kind.size();
     let shell = Info { buffer: Value::NIL, offset: 0, len: 0, kind, flags, proto };
-    if source.as_num().is_some() {
-        let n = count(ctx, ctx.to_int(&source)?)?;
+    let converts = ctx.rules().has(Rules::ARRAY_LIKE_INPUTS) && !source.is_nil();
+    if source.as_num().is_some() || converts && is_primitive(ctx, &source) {
+        let n = if converts { view_length(ctx, &source)? } else { count(ctx, ctx.to_int(&source)?)? };
+        if allocation_bytes(ctx.limits.1, n, size).is_none() { return oversized_view(ctx, &source); }
         return ctx.typed_make(Info { buffer: storage(ctx, n, kind)?, len: n, ..shell });
     }
     if let Some((total, maximum)) = ctx.buffer_size(&source) {
@@ -269,8 +297,9 @@ fn from(ctx: &Context, args: &[Value]) -> Res<Value> {
     let shell = Info { buffer: Value::NIL, offset: 0, len: 0, kind, flags, proto: arg(args, 3) };
     let source = arg(args, 1);
     if ctx.rules().has(Rules::ARRAY_LIKE_INPUTS) {
-        if source.is_empty() { return ctx.raise(TYPE); }
+        if source.is_empty() { return ctx.raise_with(TYPE, abi::MSG_NO_OBJECT, Vec::new()); }
         let mapper = lists::Mapper::new(ctx, opt(args, 2), args.get(5))?;
+        if is_atom(ctx, &source) { return ctx.typed_make(blank(ctx, &shell, 0)?); }
         if let Some(len) = lists::indexed_length(ctx, &source, true)? {
             let result = blank(ctx, &shell, len)?;
             write_indexed(ctx, &result, 0, &source, len, &mapper)?;
@@ -301,7 +330,7 @@ fn from(ctx: &Context, args: &[Value]) -> Res<Value> {
 fn slice(ctx: &Context, args: &[Value], copy: bool) -> Res<Value> {
     let info = view(ctx, &arg(args, 0))?;
     let size = info.size();
-    let (from, to) = span(ctx, ctx.typed_count(&info), opt_int(ctx, args, 1)?, opt_int(ctx, args, 2)?);
+    let (from, to) = span(ctx, ctx.typed_count(&info), place(ctx, args, 1)?, place(ctx, args, 2)?);
     let flags = info.flags & !abi::TYPED_TRACKING;
     if copy {
         let bytes = bytes_of(ctx, &info.buffer, info.offset + from * size, info.offset + to * size)?;
@@ -345,7 +374,7 @@ fn copy_range(ctx: &Context, src: &Info, from: usize, dst: &Info, at: usize, cou
 
 fn set(ctx: &Context, args: &[Value]) -> Res<Value> {
     let info = view(ctx, &arg(args, 0))?;
-    let at = count(ctx, opt_int(ctx, args, 2)?.unwrap_or(0))?;
+    let at = count(ctx, place(ctx, args, 2)?.unwrap_or(0))?;
     let source = arg(args, 1);
     if info.text_indices(ctx.rules()) {
         if let Some(src) = ctx.typed_info(&source).filter(|s| s.kind == info.kind && s.text_indices(ctx.rules())) {
@@ -360,6 +389,9 @@ fn set(ctx: &Context, args: &[Value]) -> Res<Value> {
         if at.checked_add(len).is_none_or(|end| end > ctx.typed_count(&info)) { return ctx.raise(abi::BOUNDS); }
         write_indexed(ctx, &info, at, &source, len, &lists::Mapper::new(ctx, None, None)?)?;
         return Ok(Value::NIL);
+    }
+    if ctx.rules().has(Rules::ARRAY_LIKE_INPUTS) && is_atom(ctx, &source) {
+        return if source.is_empty() { ctx.raise_with(TYPE, abi::MSG_NO_OBJECT, Vec::new()) } else { Ok(Value::NIL) };
     }
     let values = elements_of(ctx, &source)?;
     if at.checked_add(values.len()).is_none_or(|end| end > ctx.typed_count(&info)) { return ctx.raise(abi::BOUNDS); }
@@ -377,7 +409,7 @@ fn fill(ctx: &Context, args: &[Value]) -> Res<Value> {
     // conversions can resize the buffer before the store.
     let encode = || ctx.element_in(info.kind, info.flags, &arg(args, 1), ORDER);
     let word = if indexed { Some(encode()?) } else { None };
-    let (from, to) = span(ctx, initial, opt_int(ctx, args, 2)?, opt_int(ctx, args, 3)?);
+    let (from, to) = span(ctx, initial, place(ctx, args, 2)?, place(ctx, args, 3)?);
     let word = match word { Some(w) => w, None => encode()? };
     let current = if indexed { ctx.typed_iterator_len(&info)? } else { initial };
     let count = to.min(current).saturating_sub(from);
@@ -519,7 +551,7 @@ fn resize(ctx: &Context, args: &[Value]) -> Res<Value> {
     } else { None };
     let len = count(ctx, ctx.to_int(&arg(args, 1))?)?;
     if limit.is_some_and(|max| len > max) { return ctx.raise(abi::BOUNDS); }
-    if len > ctx.limits.1.max(ctx.frozen_len(&buffer).unwrap_or(0)) { return ctx.exhausted(); }
+    if len > ctx.limits.1.max(ctx.frozen_len(&buffer).unwrap_or(0)) { return ctx.oversized("array buffer length"); }
     ctx.edit_bytes(&buffer, |b| {
         if len > b.len() { b.try_reserve_exact(len - b.len()).ok()?; }
         b.resize(len, 0);
@@ -531,7 +563,7 @@ fn resize(ctx: &Context, args: &[Value]) -> Res<Value> {
 fn transfer(ctx: &Context, args: &[Value]) -> Res<Value> {
     let (buffer, _) = target(ctx, &arg(args, 0))?;
     let len = match opt_int(ctx, args, 1)? { Some(n) => Some(count(ctx, n)?), None => None };
-    if len.is_some_and(|n| n > ctx.limits.1.max(ctx.frozen_len(&buffer).unwrap_or(0))) { return ctx.exhausted(); }
+    if len.is_some_and(|n| n > ctx.limits.1.max(ctx.frozen_len(&buffer).unwrap_or(0))) { return ctx.oversized("array buffer length"); }
     // Reserve before detaching, so a failed growth leaves the source intact.
     let moved = ctx.edit_bytes(&buffer, |b| {
         if let Some(n) = len {
@@ -643,6 +675,32 @@ mod tests {
             assert_eq!(ctx.typed_read(&info, 2).unwrap().as_num().unwrap().to_bits(), (-0.0f64).to_bits());
             assert_eq!(ctx.with_frozen(&other, |bytes| bytes[..4] == [0; 4] && bytes[16..] == [0; 4]), Some(true));
             assert!(!ctx.buffer_patch(&other, usize::MAX, 1, |_| panic!()).unwrap());
+        });
+    }
+
+    #[test]
+    fn values_that_are_no_objects_size_a_view_and_give_it_no_elements() {
+        use crate::managed::dynamic::image::tests::with_names;
+        let rules = Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
+            .with(Rules::DOUBLE_NUMBERS).with(Rules::TEXT_KEYS).with(Rules::TEXT_TO_NUMBER).with(Rules::COERCES_TO_NUMBER)
+            .with(Rules::ARRAY_LIKE_INPUTS).with(Rules::ITERABLES_ONLY).with(Rules::IMPOSSIBLE_SIZES_THROW);
+        with_names(rules, &[], |ctx| {
+            let made = |id: Intrinsic, v: Value| {
+                let mut args = [Value::int(i64::from(abi::ELEM_U8)), v, Value::NIL, Value::NIL, Value::NIL, Value::NIL];
+                args[if id == Intrinsic::TypedNew { 5 } else { 4 }] = Value::int(i64::from(abi::TYPED_LENIENT));
+                call(ctx, id, &args).map(|view| ctx.typed_len(&view).unwrap())
+            };
+            let text = |s: &str| ctx.new_text(s).unwrap();
+            for (v, n) in [(Value::NIL, 0), (Value::NULL, 0), (Value::bool(true), 1), (text("12px"), 0), (text(" 7 "), 7), (Value::num(1.5), 1)] {
+                assert_eq!(made(Intrinsic::TypedNew, v), Ok(n));
+            }
+            for n in [-1.0, f64::INFINITY] {
+                assert_eq!(made(Intrinsic::TypedNew, Value::num(n)), Err(EXCEPTION));
+                assert_eq!(ctx.pending.take(), abi::DOMAIN);
+            }
+            for (v, n) in [(Value::bool(true), 0), (Value::num(3.0), 0), (text("12"), 2)] {
+                assert_eq!(made(Intrinsic::TypedFrom, v), Ok(n));
+            }
         });
     }
 

@@ -975,6 +975,12 @@ impl Context {
     }
     /// An exhausted budget. Handlers of the program never see it.
     pub(super) fn exhausted<T>(&self) -> Res<T> { Err(self.fail(RESOURCE, ALLOCATION)) }
+    /// A single request, for `what`, that no budget covers. Nothing was allocated for it yet.
+    #[cold]
+    pub(super) fn oversized<T>(&self, what: &str) -> Res<T> {
+        if !self.rules().has(Rules::IMPOSSIBLE_SIZES_THROW) { return self.exhausted(); }
+        self.raise_with(abi::DOMAIN, abi::MSG_OVERSIZE, alloc::vec![alloc::string::String::from(what)])
+    }
     /// Raise a program value.
     pub(super) fn raise_value<T>(&self, value: Value) -> Res<T> {
         // `caught` stands HOLE in for a cancellation the program has no class for.

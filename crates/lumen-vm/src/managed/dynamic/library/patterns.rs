@@ -2,6 +2,7 @@
 //! intrinsics (ids 473..=479).
 use super::*;
 use alloc::string::String;
+use lumen_common::arithmetic::trunc_i32_wrapping;
 
 fn is_regex(v: &Value) -> bool {
     receiver_kind(v) == Some(abi::ON_REGEX)
@@ -9,7 +10,7 @@ fn is_regex(v: &Value) -> bool {
 
 fn subject(ctx: &Context, v: &Value) -> Res<Value> {
     if v.is_text() { return Ok(v.clone()); }
-    ctx.display_text(v, false)
+    match ctx.argument_text(v)? { Some(text) => Ok(text), None => ctx.display_text(v, false) }
 }
 
 /// The expression for a pattern: a regular expression stays, a text matches itself.
@@ -115,9 +116,16 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             ctx.intrinsic(I::RegexReplace, call)
         }
         I::PatternSplit => {
-            if pattern.is_nil() { return sequence(ctx, vec![text]); }
+            // The limit counts modulo 2^32 and converts before the separator.
+            let limit = match opt(args, 2) {
+                Some(n) => int_out(ctx, i64::from(trunc_i32_wrapping(ctx.to_num(n)?) as u32)),
+                None => Value::NIL,
+            };
+            if pattern.is_nil() {
+                return sequence(ctx, if limit.as_num() == Some(0.0) { Vec::new() } else { vec![text] });
+            }
             let regex = regex_of(ctx, &pattern, true)?;
-            ctx.intrinsic(I::RegexSplit, vec![regex, text, arg(args, 2), Value::int(0)])
+            ctx.intrinsic(I::RegexSplit, vec![regex, text, limit, Value::int(0)])
         }
         I::PatternMatch => {
             let regex = regex_of(ctx, &pattern, false)?;

@@ -56,11 +56,12 @@ pub(super) fn rules(strict: bool) -> Rules {
         // results. Subsequent arithmetic must retain signed zero and NaN.
         .with(Rules::DOUBLE_NUMBERS)
         .with(Rules::SINGLE_TEXT_UNIT).with(Rules::LIVE_CALLBACK_ITEMS)
-        .with(Rules::RESIZABLE_BUFFERS).with(Rules::ARRAY_LIKE_INPUTS)
+        .with(Rules::RESIZABLE_BUFFERS).with(Rules::ARRAY_LIKE_INPUTS).with(Rules::CONVERTS_ARGUMENTS)
         .with(Rules::DISTINCT_NULL).with(Rules::ORDERS_BY_TEXT).with(Rules::INSPECTS_VALUES).with(Rules::PARSES_PREFIXES)
         .with(Rules::INDEFINITE_POWER).with(Rules::SCALED_HYPOT).with(Rules::EMPTY_NAMES)
         .with(Rules::PROTOTYPE_FIELD).with(Rules::UNBOUND_NAMES_THROW).with(Rules::RANGES_FROM_END).with(Rules::CONSTRUCTOR_RESULT)
         .with(Rules::CLASS_NEEDS_NEW).with(Rules::DISTINCT_BIGINTS).with(Rules::NAMES_CALLEES).with(Rules::ITERATOR_RECORDS)
+        .with(Rules::ITERABLES_ONLY).with(Rules::PRIMITIVE_KEYS).with(Rules::IMPOSSIBLE_SIZES_THROW)
 }
 
 /// The text of a number, as JavaScript writes it.
@@ -378,7 +379,7 @@ fn module_library() -> Library {
         errors: owned_names(vec![
             (MISSING, "ReferenceError"), (TYPE, "TypeError"), (BOUNDS, "RangeError"), (abi::MALFORMED, "SyntaxError"),
             (abi::NOT_CALLABLE, "TypeError"), (abi::NOT_ITERABLE, "TypeError"), (abi::STACK_LIMIT, "RangeError"),
-            (abi::DOMAIN, "RangeError"),
+            (abi::DOMAIN, "RangeError"), (abi::OVERFLOW, "RangeError"),
         ]),
         messages: owned_names(library::messages()),
         ..Library::default()

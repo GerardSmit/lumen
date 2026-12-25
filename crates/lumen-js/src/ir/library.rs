@@ -179,7 +179,7 @@ pub(super) fn methods() -> Vec<(u8, &'static str, I)> {
         (ON_TYPED, "findLastIndex", I::ListFindLastIndex), (ON_TYPED, "some", I::ListSome), (ON_TYPED, "every", I::ListEvery),
         (ON_TYPED, "indexOf", I::ListIndexOf), (ON_TYPED, "lastIndexOf", I::ListLastIndexOf), (ON_TYPED, "includes", I::ListContains),
         (ON_TYPED, "join", I::TextJoin), (ON_TYPED, "toString", I::TextJoin), (ON_TYPED, "at", I::ListAt),
-        (ON_TYPED, "keys", I::ListKeys), (ON_TYPED, "entries", I::ListEntries), (ON_TYPED, "values", I::ListCopy),
+        (ON_TYPED, "keys", I::ListKeys), (ON_TYPED, "entries", I::ListEntries), (ON_TYPED, "values", I::Iterator),
         (ON_TYPED, "reverse", I::ListReverse), (ON_TYPED, "sort", I::ListSort), (ON_TYPED, "toReversed", I::ListReversed),
         (ON_TYPED, "toSorted", I::ListSorted), (ON_BUFFER, "slice", I::TypedBufferSlice), (ON_BUFFER, "resize", I::BufferResize),
         (ON_BUFFER, "transfer", I::BufferTransfer), (ON_BUFFER, "transferToFixedLength", I::BufferTransfer),
@@ -205,6 +205,10 @@ pub(super) fn methods() -> Vec<(u8, &'static str, I)> {
         (ON_PROMISE, "then", I::PromiseThen), (ON_PROMISE, "catch", I::PromiseCatch),
         (ON_PROMISE, "finally", I::PromiseFinally),
         (ON_OBJECT, "hasOwnProperty", I::HasOwn),
+        (ON_TEXT, "Symbol.iterator", I::Iterator), (ON_LIST, "Symbol.iterator", I::Iterator),
+        (ON_MAP, "Symbol.iterator", I::Iterator), (ON_SET, "Symbol.iterator", I::Iterator),
+        (ON_TYPED, "Symbol.iterator", I::Iterator), (ON_FIBER, "Symbol.iterator", I::Iterator),
+        (ON_ITERATOR, "Symbol.iterator", I::Iterator),
     ]
 }
 
@@ -268,6 +272,18 @@ pub(super) fn messages() -> Vec<(u32, &'static str)> {
         (abi::MSG_NAME, "{0} is not defined"),
         (abi::MSG_INDEX, "Cannot read properties of {0} (reading '{1}')"),
         (abi::MSG_STORE, "Cannot set properties of {0} (setting '{1}')"),
+        (abi::MSG_DETAIL, "{0}"),
+        (abi::MSG_ARGUMENT, "Expected {1} instead of {2}"),
+        (abi::MSG_MISSING, "Expected {1} instead of undefined"),
+        (abi::MSG_NUMBER_REQUIRED, "Cannot convert {0} to a number"),
+        (abi::MSG_LENGTH, "Cannot read properties of {0} (reading 'length')"),
+        (abi::MSG_ITERATE, "{0} is not iterable"),
+        (abi::MSG_CONSTRUCT, "{0} is not a constructor"),
+        (abi::MSG_PRESENCE, "Cannot use 'in' operator to search for '{0}' in {1}"),
+        (abi::MSG_NO_OBJECT, "Cannot convert undefined or null to object"),
+        (abi::MSG_OVERSIZE, "Invalid {0}"),
+        (abi::MSG_ENTRY, "Iterator value {0} is not an entry object"),
+        (abi::MSG_ARGUMENT_LIST, "CreateListFromArrayLike called on non-object"),
         (abi::MSG_INEXACT_INTEGER, "result {0} exceeds Number.MAX_SAFE_INTEGER (return a BigInt)"),
     ]
 }
@@ -553,6 +569,7 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
         return typeof found === 'function' ? function (...args) { return value[key](...args); } : found;
       }
     }
+    if (kind === 0) Boxed.prototype[Symbol.iterator] = function () { return this['\0value'][Symbol.iterator](); };
     Object.setPrototypeOf(Boxed.prototype, ext(kind));
     type['%construct'] = function (...args) {
       const made = Object.create(Boxed.prototype);
@@ -1097,7 +1114,7 @@ Object.getOwnPropertyDescriptors = function (o) {
     ),
     (
         "fromEntries",
-        "Object.fromEntries = function (entries) { const o = {}; for (const e of entries) o[e[0]] = e[1]; return o; };\n",
+        "Object.fromEntries = function (entries) { const o = {}; for (const e of entries) { if (e === null || (typeof e !== 'object' && typeof e !== 'function')) throw new TypeError('Iterator value ' + String(e) + ' is not an entry object'); o[e[0]] = e[1]; } return o; };\n",
     ),
     (
         "Object.is",
