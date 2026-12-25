@@ -21,6 +21,32 @@ enum Rule {
     Prefix(String),
 }
 
+impl Rule {
+    fn covers(&self, path: &Path) -> bool {
+        match self {
+            Rule::All => true,
+            Rule::Tree(root) => below(path, root),
+            Rule::Prefix(prefix) => {
+                let text = path.to_string_lossy();
+                text.get(..prefix.len())
+                    .is_some_and(|head| same(head, prefix))
+            }
+        }
+    }
+}
+
+/// Whether `rule`, written like those of [`Restricted::allow_read`], covers `path`. Both are absolute and
+/// taken as they are written: no link is followed, so this is for a language that reports what is denied
+/// in its own words, and [`Restricted`] is what denies it.
+pub fn covers(rule: &str, path: &str) -> bool {
+    let rule = match rule.strip_suffix('*') {
+        Some("") => Rule::All,
+        Some(prefix) => Rule::Prefix(prefix.into()),
+        None => Rule::Tree(rule.into()),
+    };
+    rule.covers(Path::new(path))
+}
+
 #[derive(Default)]
 struct Rules(Vec<Rule>);
 
@@ -30,15 +56,7 @@ impl Rules {
     }
 
     fn allow(&self, path: &Path) -> bool {
-        self.0.iter().any(|rule| match rule {
-            Rule::All => true,
-            Rule::Tree(root) => below(path, root),
-            Rule::Prefix(prefix) => {
-                let text = path.to_string_lossy();
-                text.get(..prefix.len())
-                    .is_some_and(|head| same(head, prefix))
-            }
-        })
+        self.0.iter().any(|rule| rule.covers(path))
     }
 }
 
@@ -461,6 +479,10 @@ impl FileSystem for Restricted {
     fn realpath(&self, path: &str) -> R<String> {
         self.inner.realpath(&self.to_read(path)?)
     }
+    fn follow_links(&self, path: &str) -> R<String> {
+        self.to_read(path)?;
+        self.inner.follow_links(&self.absolute(path)?.to_string_lossy())
+    }
     fn copy_file(&self, src: &str, dst: &str, mode: u32) -> R<()> {
         self.inner
             .copy_file(&self.to_read(src)?, &self.to_write(dst)?, mode)
@@ -519,6 +541,27 @@ mod tests {
         fn folder(&self) -> Restricted {
             Restricted::folder(Arc::new(OsFs), &self.at("in")).unwrap()
         }
+    }
+
+    #[test]
+    fn links_are_followed_where_reading_is_allowed() {
+        let dirs = Dirs::new();
+        OsFs.symlink(&dirs.at("in/sub").replace('/', std::path::MAIN_SEPARATOR_STR), &dirs.at("in/link"), 2).unwrap();
+        let fs = dirs.folder();
+        assert_eq!(Path::new(&fs.follow_links(&dirs.at("in/link")).unwrap()), Path::new(&dirs.at("in/sub")));
+        assert_eq!(fs.follow_links(&dirs.at("out/s")).unwrap_err().code(), "EACCES");
+        // Another spelling of a name stays: the program knows the file by it.
+        #[cfg(windows)]
+        assert_eq!(Path::new(&fs.follow_links(&dirs.at("in/A")).unwrap()), Path::new(&dirs.at("in/A")));
+    }
+
+    #[test]
+    fn a_rule_covers_what_is_below_it() {
+        let at = |p: &str| std::path::absolute(p).unwrap().to_string_lossy().into_owned();
+        let below = at("data/logs/app.txt");
+        assert!(covers("*", &below) && covers(&at("data"), &below) && covers(&below, &below));
+        assert!(covers(&format!("{}*", at("data/lo")), &below));
+        assert!(!covers(&at("dat"), &below) && !covers(&at("data/lo"), &below) && !covers(&below, &at("data")));
     }
 
     impl Drop for Dirs {

@@ -17,7 +17,7 @@ mod mem;
 mod restricted;
 
 pub use mem::{mem, Backend, MemFs, RemoteEntry, RemoteStat};
-pub use restricted::Restricted;
+pub use restricted::{covers, Restricted};
 
 use std::collections::HashSet;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -138,6 +138,11 @@ pub trait FileSystem: Send + Sync {
     }
     fn realpath(&self, _path: &str) -> R<String> {
         Err(ENOSYS)
+    }
+    /// [`realpath`](FileSystem::realpath) with the names spelled as they were given, where a file has
+    /// more than one spelling.
+    fn follow_links(&self, path: &str) -> R<String> {
+        self.realpath(path)
     }
     /// `mode` is libuv's copyfile flags (`COPYFILE_EXCL` = 1, `FICLONE` = 2, `FICLONE_FORCE` = 4).
     fn copy_file(&self, _src: &str, _dst: &str, _mode: u32) -> R<()> {
@@ -289,6 +294,9 @@ impl FileSystem for OsFs {
     }
     fn realpath(&self, path: &str) -> R<String> {
         os::realpath(path)
+    }
+    fn follow_links(&self, path: &str) -> R<String> {
+        os::follow_links(path)
     }
     fn copy_file(&self, src: &str, dst: &str, mode: u32) -> R<()> {
         os::copy_file(src, dst, mode)
@@ -638,6 +646,9 @@ impl FileSystem for Overlay {
     }
     fn realpath(&self, path: &str) -> R<String> {
         self.by_path(path).realpath(path)
+    }
+    fn follow_links(&self, path: &str) -> R<String> {
+        self.by_path(path).follow_links(path)
     }
     fn copy_file(&self, src: &str, dst: &str, mode: u32) -> R<()> {
         let to = self.for_write(dst)?;

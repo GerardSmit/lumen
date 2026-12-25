@@ -234,11 +234,25 @@ pub(super) fn join_value(
     }
     if args.contains(&None) {
         let offset = i32::try_from(load.offset).ok().filter(|_| usual)?;
+        let InstData::Load { addr: own, offset: by, .. } = *f.inst(inst) else { return None };
+        // What the address is compared by may be the word that it was taken out of.
+        let word = f.top.filter(|_| place(f, own, by, f.cell(load.class)) != (load.addr, load.offset));
         for (&p, arg) in preds.iter().zip(args.iter_mut()).filter(|(_, arg)| arg.is_none()) {
-            let i = f.make_inst(InstData::Load { kind: load.kind, addr: load.addr, offset });
+            let mut put = |f: &mut Function, data: InstData| {
+                let i = f.make_inst(data);
+                let at = f.blocks[p.index()].insts.len() - 1;
+                f.blocks[p.index()].insts.insert(at, i);
+                i
+            };
+            let mut addr = load.addr;
+            if let Some((bits, _)) = word {
+                let mask = put(f, InstData::Iconst { ty: Type::I64, imm: (1 << bits) - 1 });
+                let mask = f.results(mask)[0];
+                let taken = put(f, InstData::Binary { op: BinaryOp::Band, args: [addr, mask] });
+                addr = f.results(taken)[0];
+            }
+            let i = put(f, InstData::Load { kind: load.kind, addr, offset });
             f.copy_inst_meta(inst, i);
-            let at = f.blocks[p.index()].insts.len() - 1;
-            f.blocks[p.index()].insts.insert(at, i);
             *arg = Some(f.results(i)[0]);
         }
     }

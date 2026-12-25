@@ -955,6 +955,11 @@ const fsBinding = {
     return dispatch(req, ctx, "realpath", path, undefined, () => fsb.realpath(p), () => fsb.realpathAsync(p),
       (s) => encodeName(displayPath(s), encoding));
   },
+  followLinks(path, encoding, req, ctx) {
+    const p = P(path);
+    return dispatch(req, ctx, "realpath", path, undefined, () => fsb.followLinks(p), () => fsb.followLinksAsync(p),
+      (s) => encodeName(displayPath(s), encoding));
+  },
   copyFile(src, dest, mode, req, ctx) {
     const a = P(src);
     const b = P(dest);
@@ -3784,7 +3789,7 @@ function realpathSync(p, options) {
   if (isWindows) {
     const ctx = { path: base };
     binding.lstat(pathModule.toNamespacedPath(base), false, undefined, ctx);
-    if (ctx.code === 'EACCES') return realpathSync.native(original, options);
+    if (ctx.code === 'EACCES') return binding.followLinks(pathModule.toNamespacedPath(original), options.encoding);
     handleErrorFromBinding(ctx);
     knownHard.add(base);
   }
@@ -3828,7 +3833,7 @@ function realpathSync(p, options) {
       const ctx = { path: base };
       const stats = binding.lstat(baseLong, true, undefined, ctx);
       // The directories above a path a restricted program may read are not its own to look at.
-      if (ctx.code === 'EACCES') return realpathSync.native(original, options);
+      if (ctx.code === 'EACCES') return binding.followLinks(pathModule.toNamespacedPath(original), options.encoding);
       handleErrorFromBinding(ctx);
 
       if (!isFileType(stats, S_IFLNK)) {
@@ -3870,7 +3875,7 @@ function realpathSync(p, options) {
     if (isWindows && !knownHard.has(base)) {
       const ctx = { path: base };
       binding.lstat(pathModule.toNamespacedPath(base), false, undefined, ctx);
-      if (ctx.code === 'EACCES') return realpathSync.native(original, options);
+      if (ctx.code === 'EACCES') return binding.followLinks(pathModule.toNamespacedPath(original), options.encoding);
       handleErrorFromBinding(ctx);
       knownHard.add(base);
     }
@@ -3979,7 +3984,11 @@ function realpath(p, options, callback) {
   }
 
   function failed(err) {
-    if (err.code === 'EACCES') return realpath.native(original, options, callback);
+    if (err.code === 'EACCES') {
+      const req = new FSReqCallback();
+      req.oncomplete = callback;
+      return binding.followLinks(pathModule.toNamespacedPath(original), options.encoding, req);
+    }
     callback(err);
   }
 

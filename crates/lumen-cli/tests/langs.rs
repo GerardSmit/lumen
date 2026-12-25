@@ -555,6 +555,35 @@ mod permission {
             ok(&run(&["--permission", &read, "--allow-child-process", path(&f)])),
             format!("data hi {denied}\n")
         );
+        // What is below a folder, however the platform writes that; not a folder that only starts like it.
+        let folder = std::path::absolute(data.parent().unwrap()).unwrap();
+        for (allowed, data) in [(folder.clone(), "data"), (folder.join("*"), "data"), (folder.join("perm"), denied)] {
+            let read = format!("--allow-fs-read={}", path(&allowed));
+            assert_eq!(ok(&run(&["--permission", &read, path(&f)])), format!("{data} {denied} {denied}\n"));
+        }
+    }
+
+    /// Node hands a refusal to the callback at once, except where it throws.
+    #[cfg(feature = "node")]
+    #[test]
+    fn javascript_callbacks() {
+        let f = script(
+            "perm_callback.js",
+            "const fs = require('fs'), out = [];
+             for (const [name, ...args] of [['lstat', 'x'], ['open', 'x', 'w'], ['realpath', 'x'], ['symlink', 'x', 'y'],
+                 ['writeFile', 'x', ''], ['readlink', 'x'], ['mkdir', 'x']]) {
+               try { fs[name](...args, (e) => out.push(name + ' ' + e.code)); } catch (e) { out.push(name + ' threw ' + e.code); }
+             }
+             console.log(out.join());
+             fs.createReadStream('x').on('error', (e) => console.log(e.code));",
+        );
+        let denied = "ERR_ACCESS_DENIED";
+        assert_eq!(
+            ok(&run(&["--permission", path(&f)])),
+            format!(
+                "lstat {denied},open {denied},realpath {denied},symlink {denied},writeFile {denied},readlink threw {denied},mkdir threw {denied}\n{denied}\n"
+            )
+        );
     }
 
     #[cfg(feature = "py")]

@@ -1928,6 +1928,20 @@ pub(crate) fn analyze<L: Lang>(p: &Frozen<L>, spec: &JitSpec, assume: Assume<'_>
                     rv[r as usize] = None;
                 }
             }
+            if changed {
+                continue;
+            }
+            // What an entry brings that nothing before gives bounds is any integer, also where it
+            // goes from there (a counter after a yield).
+            for (e, &ek) in entry_ks.iter().enumerate().filter(|&(_, &ek)| ek < count) {
+                for r in live_in[ek].iter().filter(|&r| r < n) {
+                    let id = webs.find(entry_id(e, r)) as usize;
+                    if kw[id] == Kind::Int && rw[id].is_none() {
+                        rw[id] = Some(INT_FULL);
+                        changed = true;
+                    }
+                }
+            }
             if !changed {
                 break;
             }
