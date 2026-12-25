@@ -34,6 +34,7 @@ pub(super) mod limb;
 mod literals;
 mod owners;
 mod steps;
+mod requests;
 mod streams;
 pub(super) mod words;
 pub(super) use words::index as word_index;
@@ -625,6 +626,7 @@ impl Lower<'_, '_, '_> {
 
     fn raw(&mut self, service: Service, a: u32, b: u32, c: u32, imm: u32) -> Result<Value, String> {
         self.record_rules()?;
+        if let Some(status) = self.request(service, [a, b, c, imm])? { return Ok(status); }
         let f = self.build.service(&mut self.b, &mut self.refs, service)?;
         let args = [self.ctx, self.base, self.int(a), self.int(b), self.int(c), self.int(imm)];
         Ok(self.b.call_fn(f, &args)[0])
@@ -1066,6 +1068,7 @@ impl Lower<'_, '_, '_> {
         fast(self);
         self.b.jump(done, &[]);
         self.b.switch_to_block(no);
+        self.b.mark_cold();
         slow(self)?;
         self.b.jump(done, &[]);
         self.b.switch_to_block(done);
@@ -2413,6 +2416,7 @@ impl Lower<'_, '_, '_> {
         let done = self.b.create_block();
         self.b.jump(done, &[]);
         self.b.switch_to_block(slow);
+        self.b.mark_cold();
         self.known.clear();
         f(self)?;
         self.b.jump(done, &[]);

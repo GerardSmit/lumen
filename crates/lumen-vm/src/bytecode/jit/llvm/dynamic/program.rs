@@ -3,7 +3,7 @@ use super::{body, image, twin};
 use crate::aot_abi::dynamic::{self as abi, Rules, Service};
 use crate::bytecode::jit::llvm::Compiler;
 use crate::ir::{self, Global};
-use lumen_llvm::{Import, Module, Unwind};
+use lumen_llvm::{Import, Module, Optimization, Unwind};
 use lumen_codegen::{FuncRef, Function, FunctionBuilder, IntCC, MemKind, Signature, Type, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -75,6 +75,8 @@ pub(super) struct Build<'p> {
     pub packed: bool,
     /// No call can tell that a function returns other than one value, see [`one_result`].
     pub one_result: bool,
+    /// Code that seldom runs calls services in a shorter and slower way.
+    pub compact: bool,
 }
 
 /// The flags of a function in the image.
@@ -280,7 +282,7 @@ impl Compiler {
             module: &mut self.module, pool: image::Pool::default(), declared: BTreeSet::new(),
             callees: Vec::new(), callee_sites: BTreeMap::new(), sets: program.rule_sets(), types: ir::infer::module(&program), settled: ir::settled::module(&program),
             fields: Sites::default(), repeated: repeated_fields(&program), calls: Sites::default(), packed: false,
-            one_result: one_result(&program),
+            one_result: one_result(&program), compact: self.opt != Optimization::None,
         };
         phases.end("types");
         if std::env::var_os("LUMEN_VM_JIT_LOG").is_some() {
