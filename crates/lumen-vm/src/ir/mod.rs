@@ -21,6 +21,7 @@ mod op;
 mod opt;
 mod print;
 mod prune;
+#[cfg(feature = "aot-dynamic-lowering")]
 pub(crate) mod resolve;
 pub mod settled;
 pub mod sharing;

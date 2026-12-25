@@ -1101,7 +1101,7 @@ fn computed_global_writes_keep_argument_and_result_types_open() {
     b.get_global(arg, "environment");
     b.emit(Op::GetField { dst: target, on: arg, name: Const::text("read"), called: true });
     b.call(target, target, [out]);
-    b.set_field(target, "other", arg);
+    b.set_field(target, "other", out);
     b.emit(Op::Closure { dst: f, function: 1, captures: vec![] });
     b.set_global("twice", f);
     b.constant(arg, Const::Int(3));
