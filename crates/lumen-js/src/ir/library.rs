@@ -300,6 +300,20 @@ pub(super) fn part(trigger: &str) -> Option<&'static str> {
     PRELUDE.iter().find(|(t, _)| *t == trigger).map(|(_, code)| *code)
 }
 
+#[cfg(all(test, feature = "aot-dynamic"))]
+#[test]
+fn no_part_of_the_prelude_stores_under_a_computed_global_name() {
+    // Such a store could change any global, so the compiler would know none of them.
+    for (trigger, code) in PRELUDE {
+        for table in ["__host.globals()[", " g["] {
+            for (at, _) in code.match_indices(table) {
+                let key = &code[at + table.len()..];
+                assert!(key.starts_with(['\'', '"']), "{trigger}: {}", key.lines().next().unwrap_or_default());
+            }
+        }
+    }
+}
+
 const VIEWS: &str = "Uint8Array|Int8Array|Uint8ClampedArray|Int16Array|Uint16Array|Int32Array|Uint32Array|Float32Array|Float64Array|BigInt64Array|BigUint64Array|ArrayBuffer|DataView|TextEncoder|TextDecoder|Buffer";
 const CODECS: &str = "TextEncoder|TextDecoder";
 
@@ -531,7 +545,14 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
         "new String|new Number|new Boolean|Array.prototype|String.prototype|Number.prototype|Map.prototype|Set.prototype|Promise.prototype|Boolean.prototype|Function.prototype|Object.prototype|getPrototypeOf|.constructor|instanceof Object|instanceof Function|instanceof Array|instanceof Map|instanceof Set|instanceof Promise|extends Array",
         r#"(function () {
   const g = __host.globals();
-  const ext = (kind) => { const k = '\0builtin' + kind; if (g[k] === undefined) g[k] = {}; return g[k]; };
+  // Named one by one: a computed name could be any global, and then no global is known any more.
+  const made = (table) => (table === undefined ? {} : table);
+  const tables = [
+    g['\0builtin0'] = made(g['\0builtin0']), g['\0builtin1'] = made(g['\0builtin1']), g['\0builtin2'] = made(g['\0builtin2']),
+    g['\0builtin3'] = made(g['\0builtin3']), g['\0builtin4'] = made(g['\0builtin4']), g['\0builtin5'] = made(g['\0builtin5']),
+    undefined, g['\0builtin7'] = made(g['\0builtin7']), undefined, g['\0builtin9'] = made(g['\0builtin9']), g['\0builtin10'] = made(g['\0builtin10']),
+  ];
+  const ext = (kind) => tables[kind];
   Array.prototype = ext(1);
   String.prototype = ext(0);
   Number.prototype = ext(5);
@@ -605,12 +626,13 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
         "entries|keys|values",
         r#"(function () {
   const g = __host.globals();
-  const ext = (kind) => { const k = '\0builtin' + kind; if (g[k] === undefined) g[k] = {}; return g[k]; };
-  const L = ext(1);
+  if (g['\0builtin1'] === undefined) g['\0builtin1'] = {};
+  if (g['\0builtin3'] === undefined) g['\0builtin3'] = {};
+  const L = g['\0builtin1'];
   L.keys = function* () { for (let i = 0; i < this.length; i++) yield i; };
   L.values = function* () { for (let i = 0; i < this.length; i++) yield this[i]; };
   L.entries = function* () { for (let i = 0; i < this.length; i++) yield [i, this[i]]; };
-  ext(3).entries = function* () { for (const v of this) yield [v, v]; };
+  g['\0builtin3'].entries = function* () { for (const v of this) yield [v, v]; };
 })();
 "#,
     ),
@@ -969,9 +991,8 @@ Object.getOwnPropertyDescriptors = function (o) {
         r#"(function () {
   const host = __host;
   const g = host.globals();
-  const specs = [['Int8Array', 0, 1], ['Uint8Array', 1, 1], ['Uint8ClampedArray', 2, 1], ['Int16Array', 3, 2], ['Uint16Array', 4, 2], ['Int32Array', 5, 4], ['Uint32Array', 6, 4], ['Float32Array', 8, 4], ['Float64Array', 9, 8], ['BigInt64Array', 10, 8], ['BigUint64Array', 11, 8]];
   const all = [];
-  const make = (name, kind, bytes) => {
+  const make = (kind, bytes) => {
     const proto = {};
     const C = function (a, offset, length) { return host.typedNew(kind, a, offset, length, proto, 1); };
     C.prototype = proto;
@@ -980,11 +1001,20 @@ Object.getOwnPropertyDescriptors = function (o) {
     proto.BYTES_PER_ELEMENT = bytes;
     C.from = function (src, f, receiver) { return host.typedFrom(kind, src, f, proto, 1, receiver); };
     C.of = function (...items) { return host.typedFrom(kind, items, undefined, proto, 1); };
-    g[name] = C;
     all.push(C);
     return C;
   };
-  for (const [name, kind, bytes] of specs) make(name, kind, bytes);
+  g.Int8Array = make(0, 1);
+  g.Uint8Array = make(1, 1);
+  g.Uint8ClampedArray = make(2, 1);
+  g.Int16Array = make(3, 2);
+  g.Uint16Array = make(4, 2);
+  g.Int32Array = make(5, 4);
+  g.Uint32Array = make(6, 4);
+  g.Float32Array = make(8, 4);
+  g.Float64Array = make(9, 8);
+  g.BigInt64Array = make(10, 8);
+  g.BigUint64Array = make(11, 8);
   g.ArrayBuffer = function (n, opts) {
     const size = n === undefined ? 0 : +n;
     return host.bufNew(size, opts == null ? undefined : opts.maxByteLength);

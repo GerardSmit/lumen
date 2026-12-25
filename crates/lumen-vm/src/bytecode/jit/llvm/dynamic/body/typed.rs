@@ -6,8 +6,9 @@
 //! A register that holds a number here is out of date in the activation, but its slot there
 //! never holds a reference, so writing it back is a plain store.
 use super::{Lower, twin::Input};
+use super::super::native;
 use super::super::twin::{arith_kind, comparable, const_kind, converts, counter_kind, invert_kind, join, put, rhs_kind, Act, Acts, Kind, Numbers, Regs, Rhs, Vars};
-use crate::aot_abi::dynamic::{self as abi, Rules};
+use crate::aot_abi::dynamic::{self as abi, Intrinsic, Rules};
 use crate::bytecode::jit::emit;
 use crate::bytecode::{ArithOp, CmpOp};
 use crate::ir::{self, successors, Const, Flow, Node};
@@ -122,6 +123,7 @@ fn uses(act: &Act, regs: &Regs, suspends: bool) -> Option<Uses> {
         Act::Call { .. } if suspends => None,
         Act::Call { at, args, receiver, want } =>
             of(args.iter().chain(receiver).copied().chain([*at]).collect(), (*at..at + want.max(&2) - 1).collect()),
+        Act::Library { dst, id, args } => holds(args.clone(), *dst, native::asks(*id).then_some(Kind::Bool)),
         Act::Goto(_) | Act::Nop | Act::Line => of(vec![], vec![]),
         Act::If { test, .. } | Act::IfNil { test, .. } => of(vec![*test], vec![]),
         Act::IfCmp { x, y, .. } => of(vec![*x, *y], vec![]),
@@ -232,6 +234,18 @@ impl Policy {
                 Some(k) => converts(k, *to).then(Vec::new),
                 None => converts(self.guess, *to).then(|| vec![Need { reg: *b, kind: self.guess, widen: false }]),
             },
+            Act::Library { id, args, .. } => {
+                // A question can be about anything, and its answer needs no number.
+                let guess = (!native::asks(*id) && !matches!(id, Intrinsic::NumberOf | Intrinsic::ToNumber)).then_some(self.guess);
+                let mut needs: Vec<Need> = Vec::new();
+                let mut kinds = Vec::with_capacity(args.len());
+                for r in args {
+                    let k = known(r).or(guess)?;
+                    if known(r).is_none() && !needs.iter().any(|n| n.reg == *r) { needs.push(Need { reg: *r, kind: k, widen: false }); }
+                    kinds.push(k);
+                }
+                native::computed(*id, self.rules, &kinds).map(|_| needs)
+            }
             Act::Goto(_) | Act::Nop => Some(vec![]),
             _ => None,
         }
@@ -268,6 +282,10 @@ impl Policy {
                 Some((*a, read(x).zip(y).and_then(|(x, y)| arith_kind(self.rules, *op, x, y))))
             }
             Act::Convert(a, _, to, _) => Some((*a, Some(*to))),
+            Act::Library { dst, id, args } => {
+                let kinds: Option<Vec<Kind>> = args.iter().map(read).collect();
+                Some((*dst, kinds.and_then(|kinds| native::computed(*id, self.rules, &kinds))))
+            }
             // A dense word load guards the expected kind. A polymorphic
             // packed load can produce either an INT word or a double.
             Act::Index { value, store: false, .. } => Some((*value, self.element_kind())),
@@ -812,6 +830,26 @@ mod tests {
     }
 
     #[test]
+    fn library_functions_of_numbers_stay_in_registers() {
+        use Intrinsic as I;
+        let policy = Policy { rules: Rules::DOUBLE_NUMBERS, guess: Kind::Num, suspends: false, packed: false };
+        let apply = |act: &Act, regs: &mut Regs, committed: &mut bool| policy.apply(act, regs, &BTreeSet::new(), committed, &|_| false);
+        // Nested, with one operand that is only expected to be a number.
+        let mut regs = Regs::from([(1, Kind::Num)]);
+        let needs = apply(&Act::Library { dst: 3, id: I::Min, args: vec![1, 2, 1, 2] }, &mut regs, &mut false).unwrap();
+        assert_eq!((needs.len(), needs[0].reg, needs[0].kind), (1, 2, Kind::Num));
+        assert_eq!(regs, Regs::from([(1, Kind::Num), (2, Kind::Num), (3, Kind::Num)]));
+        let max = Act::Library { dst: 3, id: I::Max, args: vec![3, 1] };
+        assert!(apply(&max, &mut regs, &mut true).unwrap().is_empty());
+        // Whether something is a number is no reason to expect one, and a text needs the service.
+        assert!(policy.native(&Act::Library { dst: 3, id: I::IsFinite, args: vec![9] }, &regs).is_none());
+        regs.insert(1, Kind::Object);
+        assert!(policy.native(&max, &regs).is_none());
+        assert!(apply(&max, &mut regs, &mut false).is_none());
+        assert!(!regs.contains_key(&3));
+    }
+
+    #[test]
     fn unknown_increment_guards_width_and_reuses_the_unboxed_result() {
         for kind in [Kind::Num, Kind::Int, Kind::Int32] {
             let policy = Policy { rules: Rules::default(), guess: kind, suspends: false, packed: false };
@@ -1153,8 +1191,20 @@ impl<'f> Lower<'_, 'f, '_> {
                 Some(super::super::native::Pair::power(self.rules).import(self.build, &mut self.b, &mut self.refs)?)
             } else { None }
         } else { None };
+        let library = if let Act::Library { dst, id, args } = act {
+            let mut values = Vec::with_capacity(args.len());
+            for &r in args {
+                let k = kind(r).ok_or("an unknown operand")?;
+                values.push((self.numbers(bail)?.get(r, k.ty().ok_or("invalid operand")?), k));
+            }
+            let k = result(*dst)?;
+            let vars = &mut self.overlay.as_mut().ok_or("no typed body")?.vars;
+            let mut n = Numbers { b: &mut self.b, vars, bail, rules: self.rules };
+            Some(n.primitive_value(*id as u32, k, &values, Some(&mut *self.build), &mut self.refs)?)
+        } else { None };
         let mut n = self.numbers(bail)?;
         let (to, v) = match act {
+            Act::Library { dst, .. } => (*dst, library.ok_or("a library function without a result")?),
             Act::Set(r, k) => (*r, n.constant(k).ok_or("invalid constant")?.0),
             Act::Copy(a, b) => (*a, n.get(*b, kind(*b).and_then(Kind::ty).ok_or("invalid copy")?)),
             Act::Index { on, key, value, store } => {

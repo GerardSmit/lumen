@@ -588,7 +588,10 @@ impl Lower<'_> {
                         }
                     }
                 }
-                self.binary(op, self.f.value_type(a), self.v(a), self.v(c))
+                match self.bounded(op, a, c) {
+                    Some(v) => v,
+                    None => self.binary(op, self.f.value_type(a), self.v(a), self.v(c)),
+                }
             }
             CheckedBinary { op, args: [a, c] } => {
                 let name = match op {

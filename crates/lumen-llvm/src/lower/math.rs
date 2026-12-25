@@ -126,6 +126,20 @@ impl Lower<'_> {
         self.bin(opcode, a, b)
     }
 
+    /// The minimum or maximum of a number and a constant that is neither a NaN nor a zero, as one comparison
+    /// that keeps the number unless the constant is beyond it: a NaN is unordered and stays, and zeros of
+    /// different signs cannot meet. A target with an instruction for the whole operation needs no such form.
+    pub(super) unsafe fn bounded(&self, op: BinaryOp, a: Value, b: Value) -> Option<Val> {
+        if !matches!(op, BinaryOp::Fmin | BinaryOp::Fmax) || self.f.value_type(a) != Type::F64 { return None; }
+        let limit = |v| self.f.const_bits(v).map(f64::from_bits).is_some_and(|n| !n.is_nan() && n != 0.0);
+        let (x, k) = if limit(b) { (a, b) } else if limit(a) { (b, a) } else { return None };
+        let target = (self.api.LLVMGetTarget)(self.raw);
+        if target.is_null() || !std::ffi::CStr::from_ptr(target).to_bytes().starts_with(b"x86_64") { return None; }
+        let (x, k) = (self.v(x), self.v(k));
+        let beyond = self.fcmp(if op == BinaryOp::Fmin { FloatCC::Lt } else { FloatCC::Gt }, k, x);
+        Some((self.api.LLVMBuildSelect)(self.b, beyond, k, x, ANON))
+    }
+
     pub(super) unsafe fn convert(&self, op: ConvOp, arg: Value, to: Type) -> Val {
         use ConvOp::*;
         let a = self.v(arg);

@@ -1103,6 +1103,104 @@ impl Lower<'_, '_, '_> {
         self.or(miss, slow)
     }
 
+    /// A library function of numbers, computed here when all arguments are of the expected kinds. False when
+    /// the service is as good.
+    fn numeric_library(&mut self, dst: u32, id: Intrinsic, args: &[Reg]) -> Result<bool, String> {
+        let usual = match self.build.ir.usual { Number::Double => Kind::Num, Number::Int => Kind::Int, Number::Int32 => Kind::Int32 };
+        let mut kinds = Vec::with_capacity(args.len());
+        let mut unknown = BTreeMap::new();
+        for r in args.iter().map(|&r| r as u32) {
+            kinds.push(match self.tag_of(r) {
+                Some(abi::NUM) => Kind::Num,
+                Some(abi::INT) => Kind::Int,
+                Some(abi::INT32) => Kind::Int32,
+                Some(_) => return Ok(false),
+                None => {
+                    unknown.insert(r, usual);
+                    usual
+                }
+            });
+        }
+        if !unknown.is_empty() && self.cold() { return Ok(false); }
+        let Some(result) = super::native::computed(id, self.rules, &kinds).filter(|k| *k != Kind::Big) else { return Ok(false) };
+        let mut tests = Vec::with_capacity(unknown.len());
+        for (&r, &kind) in &unknown { tests.push(self.has_tag(r, kind.tag().ok_or("a number without a tag")?)); }
+        let slow = if tests.is_empty() { None } else {
+            let slow = self.b.create_block();
+            let fits = self.all(&tests);
+            self.check(fits, slow);
+            Some(slow)
+        };
+        let mut values = Vec::with_capacity(args.len());
+        for (&r, &kind) in args.iter().zip(&kinds) {
+            let r = r as u32;
+            let v = match kind {
+                Kind::Num => self.bits(MemKind::F64, r),
+                Kind::Int => self.bits(MemKind::I64, r),
+                _ => {
+                    let v = self.bits(MemKind::I64, r);
+                    self.b.convert(ConvOp::Wrap, Type::I32, v)
+                }
+            };
+            values.push((v, kind));
+        }
+        // None of these gives up on arguments of the right kinds.
+        let bail = match slow { Some(slow) => slow, None => self.b.current_block().ok_or("no current block")? };
+        let mut vars = twin::Vars::new();
+        let mut n = twin::Numbers { b: &mut self.b, vars: &mut vars, bail, rules: self.rules };
+        let v = n.primitive_value(id as u32, result, &values, Some(&mut *self.build), &mut self.refs)?;
+        match result {
+            Kind::Num => self.store(dst, abi::NUM, MemKind::F64, v)?,
+            Kind::Int => self.store(dst, abi::INT, MemKind::I64, v)?,
+            Kind::Bool => self.store_flag(dst, v)?,
+            _ => {
+                let v = self.b.convert(ConvOp::Sext, Type::I64, v);
+                self.store(dst, abi::INT32, MemKind::I64, v)?;
+            }
+        }
+        if let Some(slow) = slow {
+            let (at, count) = (first(args), args.len() as u32);
+            self.or(slow, |l| l.call(Service::Intrinsic, dst, at, count, id as u32))?;
+        }
+        Ok(true)
+    }
+
+    /// [`Intrinsic::IsList`]. Only a reference can be a list, and a plain list shows that it is one.
+    fn is_list(&mut self, dst: u32, at: u32) -> Result<(), String> {
+        let ask = |l: &mut Self| l.call(Service::Intrinsic, dst, at, 1, Intrinsic::IsList as u32);
+        if self.tag_of(at).is_some_and(|t| t != abi::REF) {
+            let no = self.int(0);
+            return self.store_flag(dst, no);
+        }
+        if self.cold() { return ask(self); }
+        let [object, ready, slow] = std::array::from_fn(|_| self.b.create_block());
+        let answer = self.b.append_block_param(ready, Type::I32);
+        let (reference, no) = (self.has_tag(at, abi::REF), self.int(0));
+        self.b.brif(reference, object, &[], ready, &[no]);
+        self.b.switch_to_block(object);
+        let word = borrowed::word(&mut self.b, self.base, at);
+        let view = borrowed::view(&mut self.b, word, slow);
+        borrowed::list_storage(&mut self.b, view, slow);
+        let yes = self.int(1);
+        self.b.jump(ready, &[yes]);
+        self.b.switch_to_block(ready);
+        self.store_flag(dst, answer)?;
+        self.or(slow, ask)
+    }
+
+    /// [`Intrinsic::ToText`]. A text that is no symbol is its own.
+    fn to_text(&mut self, dst: u32, at: u32) -> Result<(), String> {
+        let ask = |l: &mut Self| l.call(Service::Intrinsic, dst, at, 1, Intrinsic::ToText as u32);
+        if self.cold() || self.tag_of(at).is_some() { return ask(self); }
+        let miss = self.b.create_block();
+        let tag = self.tag(at);
+        let aux = self.b.load(MemKind::I32, self.base, (at * abi::WORD_BYTES + abi::AUX_OFFSET) as i32);
+        let (text, _) = words::primitive_text(&mut self.b, tag, aux);
+        self.check(text, miss);
+        self.copy(dst, at)?;
+        self.or(miss, ask)
+    }
+
     /// A named primitive type is already a module constant. For an
     /// unknown numeric width one range check suffices if all four tags
     /// share a spelling. Symbols, classes and hooks need the service.
@@ -3345,7 +3443,10 @@ impl Lower<'_, '_, '_> {
             Op::Library { dst, id, args } => {
                 self.build.pool.natives.insert(*id as u32);
                 let (dst, at, count) = (r(dst), first(args), args.len() as u32);
+                if self.numeric_library(dst, *id, args)? { return Ok(true); }
                 match id {
+                    Intrinsic::IsList if count == 1 => self.is_list(dst, at)?,
+                    Intrinsic::ToText if count == 1 => self.to_text(dst, at)?,
                     Intrinsic::TypeName if count == 1 => self.type_name(dst, at)?,
                     Intrinsic::TagOf if count == 1 => self.tag_number(dst, at)?,
                     Intrinsic::ToKey if count == 1 => self.key(dst, at)?,

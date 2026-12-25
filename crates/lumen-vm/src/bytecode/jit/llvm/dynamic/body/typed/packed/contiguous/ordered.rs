@@ -126,6 +126,7 @@ impl Plan {
 #[derive(Default)]
 pub(super) struct Library {
     entries: BTreeMap<usize, (usize, Intrinsic)>,
+    direct: BTreeMap<usize, Intrinsic>,
 }
 
 impl Library {
@@ -141,7 +142,7 @@ impl Library {
         }
         for act in &p.actions {
             if let Action::Scalar(Scalar::Call { field, y, .. }) = act {
-                let id = entries.get(field)?.1;
+                let id = p.direct.get(field).copied().or_else(|| Some(entries.get(field)?.1))?;
                 if !native::allowed(id, m.rules_at(f, *field)) { return None; }
                 match id {
                     Intrinsic::Min | Intrinsic::Max => {}
@@ -150,8 +151,10 @@ impl Library {
                 }
             }
         }
-        Some(Self { entries })
+        Some(Self { entries, direct: p.direct.clone() })
     }
+
+    fn id(&self, field: usize) -> Intrinsic { self.direct.get(&field).copied().unwrap_or_else(|| self.entries[&field].1) }
 }
 
 impl Lower<'_, '_, '_> {
@@ -234,7 +237,7 @@ impl Lower<'_, '_, '_> {
                 Action::Scalar(Scalar::Call { field, x, y }) => {
                     let mut args = vec![arg(self, x)];
                     if let Some(y) = y { args.push(arg(self, y)); }
-                    native::floating(&mut self.b, library.entries[&field].1, &args, miss)
+                    native::floating(&mut self.b, library.id(field), &args, miss)
                 }
                 Action::Scalar(Scalar::Choose { test: (op, x, y), yes, no }) => {
                     let (x, y) = (arg(self, x), arg(self, y));

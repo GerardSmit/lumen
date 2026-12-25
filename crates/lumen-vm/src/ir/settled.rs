@@ -23,7 +23,7 @@ impl Held {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum Place { Capture(FuncId, usize), Register(FuncId, Reg) }
 
 #[derive(Default)]
@@ -31,15 +31,17 @@ struct Variables {
     places: BTreeMap<Place, usize>,
     parents: Vec<usize>,
     held: Vec<Held>,
-    /// What the places of one variable are read and made as: a cell, a value.
+    /// What the places of one variable are read and made as: a value, a cell.
     uses: Vec<[bool; 2]>,
+    /// Something besides reads and stores happens to the variable, or a read of it that can find it unset.
+    strange: Vec<bool>,
 }
 
 impl Variables {
     fn of(&mut self, p: Place) -> usize {
         let next = self.parents.len();
         let at = *self.places.entry(p).or_insert(next);
-        if at == next { self.parents.push(next); self.held.push(Held::Nothing); self.uses.push([false; 2]); }
+        if at == next { self.parents.push(next); self.held.push(Held::Nothing); self.uses.push([false; 2]); self.strange.push(false); }
         self.root(at)
     }
 
@@ -56,6 +58,7 @@ impl Variables {
         if a != b {
             self.held[a] = self.held[a].join(self.held[b]);
             for k in 0..2 { self.uses[a][k] |= self.uses[b][k]; }
+            self.strange[a] |= self.strange[b];
             self.parents[b] = a;
         }
     }
@@ -69,11 +72,29 @@ impl Variables {
         let at = self.of(p);
         self.held[at] = self.held[at].join(what);
     }
+
+    fn estrange(&mut self, p: Place) {
+        let at = self.of(p);
+        self.strange[at] = true;
+    }
+
+    /// The variable can hold anything, put there by who knows whom.
+    fn lose(&mut self, p: Place) {
+        self.hold(p, Held::Any);
+        self.estrange(p);
+    }
 }
 
 /// The functions that captured variables hold: `functions[f][i]` for the capture `i` of the function `f`.
 #[derive(Default, Clone, Debug)]
-pub struct Settled { functions: Vec<Vec<Option<FuncId>>>, registers: BTreeMap<(FuncId, Reg), FuncId> }
+pub struct Settled {
+    functions: Vec<Vec<Option<FuncId>>>,
+    registers: BTreeMap<(FuncId, Reg), FuncId>,
+    /// The cells that only the operations on cells touch, by a number for all places of one variable.
+    cells: BTreeMap<Place, usize>,
+    /// By function: whether [`Op::Closure`] makes all closures of it.
+    closed: Vec<bool>,
+}
 
 impl Settled {
     /// The function that the capture `index` of `f` holds once it is set.
@@ -82,6 +103,17 @@ impl Settled {
     /// The function that the cell in the register `r` of `f` holds once it is set, or the register itself where
     /// closures capture its value.
     pub fn register(&self, f: FuncId, r: Reg) -> Option<FuncId> { self.registers.get(&(f, r)).copied() }
+
+    /// The number of the variable whose cell the register `r` of `f` holds, when all that is ever stored in
+    /// it is stored by [`Op::NewCell`], [`Op::SetCell`] and [`Op::SetCapturedCell`] of cells with this number,
+    /// and every read of it fails while it is unset.
+    pub(super) fn cell(&self, f: FuncId, r: Reg) -> Option<usize> { self.cells.get(&Place::Register(f, r)).copied() }
+
+    /// [`Settled::cell`] for the cell that the capture `index` of `f` is.
+    pub(super) fn captured_cell(&self, f: FuncId, index: usize) -> Option<usize> { self.cells.get(&Place::Capture(f, index)).copied() }
+
+    /// Whether the captures of `f` are only what the operations that make its closures give them.
+    pub(super) fn closed(&self, f: FuncId) -> bool { self.closed.get(f) == Some(&true) }
 }
 
 /// What `src` holds before `pc`, from the instructions that led there without a jump.
@@ -127,15 +159,15 @@ pub fn module(m: &Module) -> Settled {
         for i in &f.code { if let Op::NewCell { dst, .. } = i.op { if let Some(cell) = captured.get_mut(&dst) { *cell = true; } } }
         for (&r, &cell) in &captured { all.uses(Place::Register(id, r), cell); }
         for h in f.frame_handler.iter().map(|h| h.value).chain(f.code.iter().filter_map(|i| match i.op { Op::Enter { value, .. } => Some(value), _ => None })) {
-            if captured.contains_key(&h) { all.hold(Place::Register(id, h), Held::Any); }
+            if captured.contains_key(&h) { all.lose(Place::Register(id, h)); }
         }
-        for (&r, _) in captured.iter().filter(|(&r, _)| r < super::live::inputs(f)) { all.hold(Place::Register(id, r), Held::Any); }
+        for (&r, _) in captured.iter().filter(|(&r, _)| r < super::live::inputs(f)) { all.lose(Place::Register(id, r)); }
         for (pc, i) in f.code.iter().enumerate() {
             let cell = |r: &Reg| captured.get(r) == Some(&true);
             match &i.op {
                 Op::Closure { dst, function, captures } => {
                     if captured.get(dst) == Some(&false) { all.hold(Place::Register(id, *dst), Held::One(*function)); }
-                    if cell(dst) { all.hold(Place::Register(id, *dst), Held::Any); }
+                    if cell(dst) { all.lose(Place::Register(id, *dst)); }
                     for (index, c) in captures.iter().enumerate() {
                         let from = match c { Capture::Reg(r) => Place::Register(id, *r), Capture::Outer(i) => Place::Capture(id, *i) };
                         all.same(Place::Capture(*function, index), from);
@@ -143,26 +175,28 @@ pub fn module(m: &Module) -> Settled {
                 }
                 Op::NewCell { dst, src } => {
                     if cell(dst) { all.hold(Place::Register(id, *dst), stored(f, &jumped, pc, *src)); }
-                    if captured.contains_key(src) && cell(src) { all.hold(Place::Register(id, *src), Held::Any); }
+                    if captured.contains_key(src) && cell(src) { all.lose(Place::Register(id, *src)); }
                 }
                 Op::SetCell { cell: to, src } => {
                     if captured.contains_key(to) {
                         let what = if cell(to) { stored(f, &jumped, pc, *src) } else { Held::Any };
                         all.hold(Place::Register(id, *to), what);
                     }
-                    if cell(src) { all.hold(Place::Register(id, *src), Held::Any); }
+                    if cell(src) { all.lose(Place::Register(id, *src)); }
                 }
-                Op::GetCell { dst, cell: from, .. } => {
-                    if captured.contains_key(from) && !cell(from) { all.hold(Place::Register(id, *from), Held::Any); }
-                    if captured.contains_key(dst) { all.hold(Place::Register(id, *dst), Held::Any); }
+                Op::GetCell { dst, cell: from, unset } => {
+                    if captured.contains_key(from) && !cell(from) { all.lose(Place::Register(id, *from)); }
+                    if captured.contains_key(dst) { all.lose(Place::Register(id, *dst)); }
+                    if *unset && cell(from) { all.estrange(Place::Register(id, *from)); }
                 }
                 Op::SetCapturedCell { index, src } => {
                     all.uses(Place::Capture(id, *index), true);
                     all.hold(Place::Capture(id, *index), stored(f, &jumped, pc, *src));
+                    if cell(src) { all.lose(Place::Register(id, *src)); }
                 }
                 Op::GetCapturedCell { dst, index } | Op::GetCapture { dst, index } => {
                     all.uses(Place::Capture(id, *index), matches!(i.op, Op::GetCapturedCell { .. }));
-                    if captured.contains_key(dst) { all.hold(Place::Register(id, *dst), Held::Any); }
+                    if captured.contains_key(dst) { all.lose(Place::Register(id, *dst)); }
                 }
                 Op::Copy { dst, src } if captured.get(dst) == Some(&false) && !cell(src) => {
                     all.hold(Place::Register(id, *dst), stored(f, &jumped, pc, *src));
@@ -171,15 +205,21 @@ pub fn module(m: &Module) -> Settled {
                 Op::Clear { .. } => {}
                 op => op.visit(&mut |r, written| if let Some(&cell) = captured.get(&r) {
                     // A cell is no value to read, and what else is written is not known.
-                    if written || cell { all.hold(Place::Register(id, r), Held::Any); }
+                    if written || cell { all.lose(Place::Register(id, r)); }
                 }),
             }
         }
     }
-    for id in open { for i in 0..m.functions[id].captures { all.hold(Place::Capture(id, i), Held::Any); } }
-    let mut out = Settled { functions: m.functions.iter().map(|f| vec![None; f.captures]).collect(), registers: BTreeMap::new() };
+    let mut out = Settled {
+        functions: m.functions.iter().map(|f| vec![None; f.captures]).collect(), closed: vec![true; m.functions.len()], ..Settled::default()
+    };
+    for id in open {
+        out.closed[id] = false;
+        for i in 0..m.functions[id].captures { all.lose(Place::Capture(id, i)); }
+    }
     for p in all.places.keys().copied().collect::<Vec<_>>() {
         let at = all.of(p);
+        if all.uses[at] == [false, true] && !all.strange[at] { out.cells.insert(p, at); }
         let Held::One(g) = all.held[at] else { continue };
         // Whoever has the cell itself can store in it.
         if all.uses[at] == [true; 2] { continue; }

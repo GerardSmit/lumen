@@ -631,7 +631,7 @@ fn compute(
             b.guard(other, slow);
             let y = b.load(MemKind::F64, callee, at(1));
             op.call(b, f, x, y)
-        } else { b.call_fn(f, &[x])[0] }
+        } else { call_unary(b, id, f, x) }
     } else {
         let mut values = vec![x];
         for (i, &tag) in tags.iter().enumerate().skip(1) {
@@ -653,23 +653,44 @@ pub(super) fn allowed(id: Intrinsic, rules: Rules) -> bool {
 /// A pure operation whose exact identity will be checked at the twin's
 /// entry. Only the single-result form with the exact primitive types qualifies.
 pub(super) fn result(id: u32, rules: Rules, regs: &Regs, args: &[u32], want: u32) -> Option<Kind> {
+    if want != 2 || args.len() > MAX_FLOATS { return None; }
+    let kinds: Vec<Kind> = args.iter().map(|r| regs.get(r).copied()).collect::<Option<_>>()?;
+    computed(Intrinsic::from_id(id)?, rules, &kinds)
+}
+
+/// What a library function gives for arguments of these kinds, when [`super::twin::Numbers`] computes it.
+pub(super) fn computed(id: Intrinsic, rules: Rules, args: &[Kind]) -> Option<Kind> {
     use Intrinsic as I;
-    let id = I::from_id(id)?;
-    if want != 2 || !allowed(id, rules) { return None; }
-    let numeric = || args.iter().all(|r| matches!(regs.get(r), Some(Kind::Num | Kind::Int | Kind::Int32)));
-    let floats = || args.iter().all(|r| regs.get(r) == Some(&Kind::Num));
-    Some(match (id, args.len()) {
-        (I::BigAsUintN, 2) if regs.get(&args[0]) == Some(&Kind::Num) && regs.get(&args[1]) == Some(&Kind::Big) => Kind::Big,
-        (I::ToBig, 1) if rules.has(Rules::DISTINCT_BIGINTS) && floats() => Kind::Big,
-        (I::NumberOf | I::ToNumber, 1) if regs.get(&args[0]) == Some(&Kind::Big) => Kind::Num,
-        (I::MultiplyInt32, 2) if numeric() => if rules.has(Rules::DOUBLE_NUMBERS) { Kind::Num } else { Kind::Int32 },
-        (I::IsInteger | I::IsFinite | I::IsNan, 1) if numeric() => Kind::Bool,
-        (I::Floor | I::Ceil | I::Truncate | I::Abs, 1) if floats() => Kind::Num,
-        (I::Min | I::Max, 1..=MAX_FLOATS) if floats() => Kind::Num,
-        (_, 1) if floats() && unary(id, rules) => Kind::Num,
-        (_, 2) if floats() && Pair::intrinsic(id, rules).is_some() => Kind::Num,
+    if !allowed(id, rules) { return None; }
+    let doubles = rules.has(Rules::DOUBLE_NUMBERS);
+    let numeric = args.iter().all(|k| matches!(k, Kind::Num | Kind::Int | Kind::Int32));
+    let floats = args.iter().all(|k| *k == Kind::Num);
+    Some(match (id, args) {
+        (I::BigAsUintN, [Kind::Num, Kind::Big]) => Kind::Big,
+        (I::ToBig, [Kind::Num]) if rules.has(Rules::DISTINCT_BIGINTS) => Kind::Big,
+        (I::NumberOf | I::ToNumber, [Kind::Big | Kind::Num]) => Kind::Num,
+        (I::MultiplyInt32, [_, _]) if numeric => if doubles { Kind::Num } else { Kind::Int32 },
+        (I::BitCountLeadingZeros32, [_]) if numeric && doubles => Kind::Num,
+        (I::IsInteger | I::IsFinite | I::IsNan, [_]) if numeric => Kind::Bool,
+        (I::IsSafeInteger, [Kind::Num]) => Kind::Bool,
+        (I::Floor | I::Ceil | I::Truncate | I::Abs, [Kind::Num]) => Kind::Num,
+        (I::ToFloat32, [Kind::Num]) if doubles => Kind::Num,
+        (I::Min | I::Max, [first @ (Kind::Num | Kind::Int | Kind::Int32), rest @ ..]) if rest.iter().all(|k| k == first) => *first,
+        (_, [Kind::Num]) if unary(id, rules) => Kind::Num,
+        (_, [Kind::Num, Kind::Num]) if Pair::intrinsic(id, rules).is_some() => Kind::Num,
+        (I::Hypot, [_, ..]) if floats && !rules.has(Rules::MATH_DOMAIN_ERRORS) => Kind::Num,
         _ => return None,
     })
+}
+
+/// Whether [`computed`] has an answer for `count` numbers, none of which are big integers.
+pub(super) fn computes(id: Intrinsic, rules: Rules, count: usize) -> bool {
+    [Kind::Num, Kind::Int].iter().any(|k| !matches!(computed(id, rules, &vec![*k; count]), None | Some(Kind::Big)))
+}
+
+/// Whether the function answers a question about any value.
+pub(super) fn asks(id: Intrinsic) -> bool {
+    matches!(id, Intrinsic::IsNan | Intrinsic::IsFinite | Intrinsic::IsInteger | Intrinsic::IsSafeInteger | Intrinsic::IsList | Intrinsic::HasOwn)
 }
 
 /// The multiplication wraps before conversion to the language's result type.
@@ -684,9 +705,87 @@ pub(super) fn predicate(b: &mut FunctionBuilder<'_>, id: Intrinsic, x: Value) ->
     let inf = b.f64const(f64::INFINITY);
     let finite = b.fcmp(FloatCC::Lt, size, inf);
     if id == Intrinsic::IsFinite { return finite; }
+    let finite = if id == Intrinsic::IsSafeInteger {
+        let limit = b.f64const(9_007_199_254_740_992.0);
+        b.fcmp(FloatCC::Lt, size, limit)
+    } else { finite };
     let whole = b.unary(UnaryOp::Trunc, x);
     let same = b.fcmp(FloatCC::Eq, whole, x);
     b.binary(Bin::Band, finite, same)
+}
+
+/// The smallest or largest of some numbers of one kind. A NaN among them is the result, and a negative zero is
+/// below the other one.
+pub(super) fn extremum(b: &mut FunctionBuilder<'_>, id: Intrinsic, values: &[Value]) -> Value {
+    let min = id == Intrinsic::Min;
+    let float = b.func.value_type(values[0]) == Type::F64;
+    values[1..].iter().fold(values[0], |best, &v| if float {
+        b.binary(if min { Bin::Fmin } else { Bin::Fmax }, best, v)
+    } else {
+        let keeps = b.icmp(if min { IntCC::Sle } else { IntCC::Sge }, best, v);
+        b.select(keeps, best, v)
+    })
+}
+
+/// The one-argument functions that take a few instructions, exactly as the wrapped ones compute them.
+pub(super) fn short(b: &mut FunctionBuilder<'_>, id: Intrinsic, x: Value) -> Option<Value> {
+    use Intrinsic as I;
+    Some(match id {
+        I::Sqrt => b.unary(UnaryOp::Sqrt, x),
+        I::RoundEven => b.unary(UnaryOp::Nearest, x),
+        I::Round => math_inline(b, &MathOp::<(), ()>::RoundHalfUp, x, x)?,
+        I::Sign => {
+            let (zero, up, down) = (b.f64const(0.0), b.f64const(1.0), b.f64const(-1.0));
+            let (above, below) = (b.fcmp(FloatCC::Gt, x, zero), b.fcmp(FloatCC::Lt, x, zero));
+            // A NaN and both zeros stay.
+            let rest = b.select(below, down, x);
+            b.select(above, up, rest)
+        }
+        _ => return None,
+    })
+}
+
+/// A wrapped one-argument function as the runtime uses it.
+pub(super) fn call_unary(b: &mut FunctionBuilder<'_>, id: Intrinsic, target: FuncRef, x: Value) -> Value {
+    let y = b.call_fn(target, &[x])[0];
+    if id != Intrinsic::Exp { return y; }
+    // The runtime corrects the last bit of this one power.
+    let (one, e) = (b.f64const(1.0), b.f64const(std::f64::consts::E));
+    let first = b.fcmp(FloatCC::Eq, x, one);
+    b.select(first, e, y)
+}
+
+/// The length of a vector of any number of coordinates, in the steps of the runtime: scaled by the largest
+/// magnitude, with a compensated sum.
+pub(super) fn length(b: &mut FunctionBuilder<'_>, values: &[Value]) -> Value {
+    let (zero, inf, nan) = (b.f64const(0.0), b.f64const(f64::INFINITY), b.f64const(f64::NAN));
+    let mut scale = zero;
+    let mut unordered = b.iconst(Type::I32, 0);
+    for &v in values {
+        let size = b.unary(UnaryOp::Fabs, v);
+        // False for a NaN, which leaves the scale alone.
+        let more = b.fcmp(FloatCC::Gt, size, scale);
+        scale = b.select(more, size, scale);
+        let odd = b.fcmp(FloatCC::Ne, v, v);
+        unordered = b.binary(Bin::Bor, unordered, odd);
+    }
+    let (mut sum, mut correction) = (zero, zero);
+    for &v in values {
+        let part = b.binary(Bin::Fdiv, v, scale);
+        let square = b.binary(Bin::Fmul, part, part);
+        let term = b.binary(Bin::Fsub, square, correction);
+        let next = b.binary(Bin::Fadd, sum, term);
+        let gained = b.binary(Bin::Fsub, next, sum);
+        correction = b.binary(Bin::Fsub, gained, term);
+        sum = next;
+    }
+    let root = b.unary(UnaryOp::Sqrt, sum);
+    let length = b.binary(Bin::Fmul, root, scale);
+    let empty = b.fcmp(FloatCC::Eq, scale, zero);
+    let length = b.select(empty, zero, length);
+    let length = b.select(unordered, nan, length);
+    let endless = b.fcmp(FloatCC::Eq, scale, inf);
+    b.select(endless, inf, length)
 }
 
 pub(super) fn floating(b: &mut FunctionBuilder<'_>, id: Intrinsic, values: &[Value], slow: Block) -> Value {
@@ -1242,6 +1341,67 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// `make` on the arguments, run.
+    fn evaluated(args: &[f64], make: impl FnOnce(&mut FunctionBuilder<'_>, &[Value]) -> Value) -> f64 {
+        let mut f = Function::new("numbers", Signature::new(vec![Type::F64; args.len()], vec![Type::F64]));
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let given = b.block_params(entry).to_vec();
+        let v = make(&mut b, &given);
+        b.ret(&[v]);
+        b.finish();
+        lumen_codegen::verify::verify(&f).unwrap();
+        let bits: Vec<u64> = args.iter().map(|x| x.to_bits()).collect();
+        f64::from_bits(run(&f, &mut BufferEnv { mem: vec![] }, &bits).unwrap()[0])
+    }
+
+    const ODD: [f64; 14] = [f64::NEG_INFINITY, -4503599627370497.0, -2.5, -1.0, -0.5, -0.49999999999999994, -0.0, 0.0, 5e-324, 0.49999999999999994,
+        0.5, 2.5, 4503599627370497.0, f64::INFINITY];
+
+    #[test]
+    fn short_functions_and_extrema_agree_with_the_runtime() {
+        use crate::numeric::Extremum;
+        use lumen_common::ecma_math;
+        for x in ODD {
+            for (id, y) in [(I::Sqrt, x.sqrt()), (I::RoundEven, x.round_ties_even()), (I::Round, ecma_math::round(x, f64::floor)), (I::Sign, ecma_math::sign(x))] {
+                let got = evaluated(&[x], |b, v| short(b, id, v[0]).unwrap());
+                assert!(got.to_bits() == y.to_bits() || got.is_nan() && y.is_nan(), "{id:?} of {x}: {got} and not {y}");
+            }
+            for y in ODD {
+                for (id, op) in [(I::Min, Extremum::Min), (I::Max, Extremum::Max)] {
+                    let expected = op.ieee_f64(op.ieee_f64(x, y), 1.0);
+                    let got = evaluated(&[x, y, 1.0], |b, v| extremum(b, id, v));
+                    assert_eq!(got.to_bits(), expected.to_bits(), "{id:?} of {x} and {y}");
+                }
+            }
+            for id in [I::Min, I::Max] { assert!(evaluated(&[x, f64::NAN, 1.0], |b, v| extremum(b, id, v)).is_nan()); }
+        }
+        for id in [I::Sqrt, I::RoundEven, I::Round, I::Sign] { assert!(evaluated(&[f64::NAN], |b, v| short(b, id, v[0]).unwrap()).is_nan()); }
+    }
+
+    #[test]
+    fn a_length_of_any_dimension_follows_the_steps_of_the_runtime() {
+        let (nan, inf) = (f64::NAN, f64::INFINITY);
+        for xs in [&[-0.0][..], &[-3.0], &[3.0, -4.0, 12.0], &[1.0, 2.0, 3.0, 4.0], &[0.1, 0.2, 0.3], &[1e200, 1e200, 1e-200], &[5e-324; 3],
+            &[0.0, -0.0, 0.0], &[nan, 1.0, 2.0], &[nan, -inf, 2.0], &[nan, 0.0, 0.0]] {
+            let (got, y) = (evaluated(xs, |b, v| length(b, v)), lumen_common::ecma_math::hypot(xs, f64::sqrt));
+            assert!(got.to_bits() == y.to_bits() || got.is_nan() && y.is_nan(), "{xs:?}: {got} and not {y}");
+        }
+    }
+
+    #[test]
+    fn only_arguments_that_registers_hold_are_computed() {
+        let doubles = Rules::DOUBLE_NUMBERS;
+        assert_eq!(computed(I::Min, doubles, &[Kind::Num; 12]), Some(Kind::Num));
+        assert_eq!(computed(I::Max, Rules(0), &[Kind::Int, Kind::Int]), Some(Kind::Int));
+        assert_eq!(computed(I::Max, Rules(0), &[Kind::Int, Kind::Num]), None);
+        assert_eq!(computed(I::Min, doubles, &[]), None);
+        assert_eq!(computed(I::Floor, doubles, &[Kind::Bool]), None);
+        assert_eq!(computed(I::Hypot, Rules::MATH_DOMAIN_ERRORS, &[Kind::Num; 3]), None);
+        assert_eq!(computed(I::ToFloat32, Rules(0), &[Kind::Num]), None);
+        assert!(computes(I::Hypot, doubles, 3) && !computes(I::ToText, doubles, 1) && !computes(I::ToBig, doubles.with(Rules::DISTINCT_BIGINTS), 1));
     }
 
     #[test]
