@@ -380,8 +380,7 @@ fn tagged_read(f: &ir::Function, pc: usize, key: u32, dst: u32) -> bool {
 impl Typed {
     /// `length` tells whether a field of this name is the length of lists.
     pub fn of(f: &ir::Function, flow: &Flow, acts: &Acts, policy: Policy, clean: &ir::live::Clean, length: &dyn Fn(&Const) -> bool) -> Option<Self> {
-        let loops = acts.iter().any(|(&pc, acts)| acts.iter().any(|a| target(a).is_some_and(|to| to <= pc)));
-        if !loops || acts.len() > MAX_INSTRUCTIONS { return None; }
+        if acts.len() > MAX_INSTRUCTIONS { return None; }
         let nodes = flow.nodes.iter().map(|&((state, pc), out)| {
             ((state, pc), (out, flow.handlers(state).iter().map(|h| h.at).collect()))
         }).collect();
