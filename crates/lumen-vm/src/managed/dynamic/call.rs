@@ -563,10 +563,68 @@ impl Context {
     pub(super) fn direct_getter(&self, f: &Value, on: &Value) -> Option<Res<Value>> {
         let entry = self.direct_entry(f, None, 0, true)?;
         if self.state().constructing.get() { return None; }
+        if entry.passes {
+            if let Some(value) = self.quick_getter(f, &entry, on) { return Some(Ok(value)); }
+        }
         let result = {
             #[cfg(feature = "aot-fiber")]
             let _boundary = self.native_boundary();
             self.direct_frame(f.clone(), entry, None, |_| on.clone(), |status| self.finish_direct(status, true))?
+        };
+        Some(result.map(|first| first.unwrap_or_else(|| self.first_result())))
+    }
+
+    /// The value of the getter `f` of `on` from the entry of its function without an activation (see
+    /// [`abi::Callee::quick`]). `None`, with nothing done, when it has none or that declines.
+    fn quick_getter(&self, f: &Value, entry: &Entry, on: &Value) -> Option<Value> {
+        let state = self.state();
+        let activations = &state.activations;
+        let quick = activations.quick_received(entry.info as usize)?;
+        // The word before the registers holds the closure, where a quick entry looks for it.
+        let closure = state.top();
+        let base = closure + 1;
+        let budget = activations.budget();
+        if budget == 0 || !state.named.borrow().is_nil() || !self.stack_reaches(base + entry.size) { return None; }
+        // SAFETY: above the top, where every word is NIL.
+        let put = |at: usize, word: Value| drop(unsafe { mem::replace(&mut *self.slot(at), word) });
+        put(closure, f.clone());
+        put(base, on.clone());
+        state.set_top(base + entry.size);
+        activations.set_budget(budget - 1);
+        let rules = activations.rule_set();
+        // SAFETY: the receiver is the first register, and the closure is in the word before it.
+        let tag = unsafe { quick(self as *const Context as *mut core::ffi::c_void, self.base_pointer(base)) };
+        activations.set_rule_set(rules);
+        activations.set_budget(budget);
+        state.set_top(closure);
+        put(base, Value::NIL);
+        put(closure, Value::NIL);
+        if tag == abi::NO_RESULT { return None; }
+        // SAFETY: only compiled code writes the header, and none runs now.
+        let bits = unsafe { (*activations.header()).result };
+        Some(Value::plain(Word { tag, aux: 0, bits }))
+    }
+
+    /// What the initializer `f` returns when it runs on `object` with the elements of `list`, as a part
+    /// of constructing `target`. `None`, with nothing done, when that needs the general path.
+    pub(super) fn direct_initializer(&self, f: &Value, object: &Value, list: &Value, target: &Value) -> Option<Res<Value>> {
+        let state = self.state();
+        if state.constructing.get() { return None; }
+        let count = list.read_table(|t| {
+            let plain = t.kind == abi::LIST && t.items.iter().all(|v| v.tag() != abi::HOLE);
+            plain.then(|| t.items.len())
+        }).flatten()?;
+        let entry = self.direct_entry(f, None, u32::try_from(count).ok()?, true)?;
+        if !entry.passes { return None; }
+        let reads = state.module.functions.get(entry.info as usize)?.flags & abi::READS_NEW_TARGET != 0;
+        let target = if reads { target.clone() } else { Value::NIL };
+        let result = {
+            #[cfg(feature = "aot-fiber")]
+            let _boundary = self.native_boundary();
+            self.direct_frame_of(f.clone(), target, entry, None, |i| match i {
+                0 => object.clone(),
+                i => list.read_table(|t| t.items.get(i - 1).cloned()).flatten().unwrap_or_default(),
+            }, |status| self.finish_direct(status, true))?
         };
         Some(result.map(|first| first.unwrap_or_else(|| self.first_result())))
     }
@@ -616,6 +674,14 @@ impl Context {
         &self, function: Value, entry: Entry, site: Option<[u32; 2]>,
         argument: impl Fn(usize) -> Value, finish: impl FnOnce(u32) -> Res<T>,
     ) -> Option<Res<T>> {
+        self.direct_frame_of(function, Value::NIL, entry, site, argument, finish)
+    }
+
+    /// [`Context::direct_frame`] as a part of constructing the class `target`, or NIL.
+    fn direct_frame_of<T>(
+        &self, function: Value, target: Value, entry: Entry, site: Option<[u32; 2]>,
+        argument: impl Fn(usize) -> Value, finish: impl FnOnce(u32) -> Res<T>,
+    ) -> Option<Res<T>> {
         let state = self.state();
         if !state.named.borrow().is_nil() { return None; }
         let start = state.top();
@@ -627,7 +693,7 @@ impl Context {
                 let mut activations = state.activations.borrow_mut();
                 if let (Some(site), Some(caller)) = (site, activations.last_mut()) { caller.site = site; }
                 let activation = Activation {
-                    function, target: Value::NIL, base: base as u32, varargs: entry.extra as u32, given: entry.given as u32, info: entry.info, site: [0, 0],
+                    function, target, base: base as u32, varargs: entry.extra as u32, given: entry.given as u32, info: entry.info, site: [0, 0],
                 };
                 if !activations.push(activation) { drop(activations); return self.exhausted(); }
             }

@@ -912,7 +912,12 @@ fn basic(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         I::ProtectedCallWith => protected(ctx, args, Some(arg(args, 1))),
         I::CallWithReceiver => call_with_receiver(ctx, args),
         I::ApplyWithReceiver => apply_with_receiver(ctx, args),
-        I::ConstructorCall => ctx.constructing(&arg(args, 3), &arg(args, 0), || apply_with_receiver(ctx, args)),
+        I::ConstructorCall => {
+            if let [f, object, list, target] = args {
+                if let Some(done) = ctx.direct_initializer(f, object, list, target) { return done; }
+            }
+            ctx.constructing(&arg(args, 3), &arg(args, 0), || apply_with_receiver(ctx, args))
+        }
         I::Bind => bind(ctx, args),
         I::ClassName => Ok(arg(args, 0).read_table(|t| t.name.clone()).unwrap_or(Value::NIL)),
         I::ClassChain => {

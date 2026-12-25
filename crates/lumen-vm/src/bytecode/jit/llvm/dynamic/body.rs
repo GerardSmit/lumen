@@ -29,6 +29,7 @@ mod added;
 mod bitwise;
 pub(super) mod borrowed;
 mod cells;
+mod found;
 pub(super) mod limb;
 mod literals;
 mod owners;
@@ -1802,8 +1803,15 @@ impl Lower<'_, '_, '_> {
         self.nested_read(dst, at)?;
         self.read_slot(dst, at, None, Some(slow))?;
         let ask = move |l: &mut Self| {
+            let found = l.find_field(dst, on, name)?;
+            let (ask, done) = (l.b.create_block(), l.b.create_block());
+            l.b.brif(found, done, &[], ask, &[]);
+            l.b.switch_to_block(ask);
             let scratch = l.request_field(site);
-            l.call(Service::GetField, dst, on, scratch << 1, name)
+            l.call(Service::GetField, dst, on, scratch << 1, name)?;
+            l.b.jump(done, &[]);
+            l.b.switch_to_block(done);
+            Ok(())
         };
         // Only a property registered as Length can fill LENGTH_SLOT. Ordinary
         // fields such as point coordinates need no second cache lookup.
