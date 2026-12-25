@@ -233,6 +233,9 @@ impl Lower<'_, '_, '_> {
         Ok(())
     }
 
+    /// The word at `at`, with a reference of its own.
+    pub(super) fn retained_word(&mut self, at: Value, tag: Value) -> (Value, Value) { retained(&mut self.b, at, tag) }
+
     /// The caller has proved a slot readable. Check a layout's declared
     /// scalar tag or, for a dynamic lookup, leave holes to the service.
     /// A raw capture copies even an uninitialized word.

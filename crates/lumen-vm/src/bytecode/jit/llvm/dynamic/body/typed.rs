@@ -17,6 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod expected;
 mod packed;
+mod straight;
 mod whole;
 pub(super) use packed::read_element;
 pub(in super::super) use packed::{borrowed_scalar, index_word, read_number, write_number, Span, Undo};
@@ -91,6 +92,8 @@ pub(in super::super) struct Typed {
     policy: Policy,
     /// The instructions that follow rules of their own.
     special: BTreeMap<usize, Rules>,
+    /// Elements of any type that are read at a number: the register of the list and that of the number.
+    elements: BTreeMap<usize, (u32, u32)>,
     /// The instructions whose result is expected to be a number.
     expected: BTreeSet<usize>,
     /// Those of them that give the length of something.
@@ -373,9 +376,11 @@ impl Typed {
         let first = flow.start();
         let end = f.frame_handler.map(|h| (first, h.at));
         let mut acts = acts.clone();
+        let mut elements = BTreeMap::new();
         for (&pc, acts) in &mut acts {
             if let [Act::Index { on, key, value, store: false }] = acts.as_slice() {
                 if tagged_read(f, pc, *key, *value) {
+                    elements.insert(pc, (*on, *key));
                     acts[0] = Act::Effect {
                         reads: vec![*on, *key], writes: vec![*value], result: None, pure: false,
                     };
@@ -415,7 +420,7 @@ impl Typed {
         let counts = expected.iter().copied()
             .filter(|&pc| doubles && !crate::ir::x("7") && matches!(&f.code[pc].op, ir::Op::GetField { name, .. } if length(name))).collect();
         let mut t = Self {
-            expected, counts, whole: BTreeMap::new(), acts, nodes, first, end, states: BTreeMap::new(), live: BTreeMap::new(), falls_back: BTreeSet::new(), policy, special,
+            elements, expected, counts, whole: BTreeMap::new(), acts, nodes, first, end, states: BTreeMap::new(), live: BTreeMap::new(), falls_back: BTreeSet::new(), policy, special,
             clean: clean.clone(), held: BTreeMap::new(),
         };
         t.liveness(f);
@@ -530,6 +535,7 @@ impl Typed {
             let (mut edges, mut live, mut committed) = (Vec::new(), true, false);
             let policy = self.policy_at(pc);
             for act in self.acts.get(&pc)? {
+                let before = regs.clone();
                 let needs = policy.apply(act, &mut regs, &self.live[&pc], &mut committed, &|r| self.clean.at(pc, r as usize));
                 // Only a successful path continues here. A native definition
                 // releases the previous owner, even if its SSA result dies.
@@ -545,6 +551,7 @@ impl Typed {
                         held.fill(true);
                     }
                 }
+                if self.leaves(node, &before) { self.falls_back.insert(node); }
                 if needs.is_none() && policy.expects { self.falls_back.insert((state, pc + 1)); }
                 if needs.is_some_and(|n| risky(act) || !n.is_empty()) { self.falls_back.insert(node); }
                 edges.extend(target(act).map(|to| ((state, to), regs.clone())));
@@ -573,6 +580,12 @@ impl Typed {
             out.insert(node, edges);
         }
         Some(out.into_iter().flat_map(|(from, edges)| edges.into_iter().map(move |(to, regs)| (from, to, regs))).collect())
+    }
+
+    /// Whether the instruction may leave for the general body before it does anything, see `straight.rs`.
+    fn leaves(&self, node: Node, before: &Regs) -> bool {
+        self.expected.contains(&node.1) && !self.counts.contains(&node.1)
+            || self.elements.get(&node.1).is_some_and(|(_, key)| before.get(key).copied().is_some_and(numeric))
     }
 
     fn vacant(&self, node: Node, r: u32) -> bool {
@@ -1070,6 +1083,26 @@ impl<'f> Lower<'_, 'f, '_> {
                 let before = regs.clone();
                 let Some(needs) = policy.apply(act, &mut regs, &t.live[&pc], &mut committed, &|r| t.clean.at(pc, r as usize)) else {
                     let used = uses(act, &before, t.policy.suspends);
+                    let leaves = t.leaves((state, pc), &before) && t.acts[&pc].len() == 1;
+                    if let (true, Some(&(on, key))) = (leaves, t.elements.get(&pc).filter(|(_, key)| before.get(key).copied().is_some_and(numeric))) {
+                        let dst = used.as_ref().and_then(|u| u.writes.first().copied()).ok_or("an element read without a result")?;
+                        let whole = self.overlay()?.whole.contains(&key);
+                        let kind = if whole { Kind::Int } else { before[&key] };
+                        let index = self.numbers(bail)?.get(key, kind.ty().ok_or("an index without a type")?);
+                        self.overlay()?.regs = regs.clone();
+                        self.overlay()?.whole.remove(&dst);
+                        if self.straight_element(dst, on, (index, kind), bail)? { continue; }
+                    }
+                    if let (true, Some(u)) = (leaves && policy.expects, used.as_ref()) {
+                        let dst = u.writes[0];
+                        if let Some(v) = self.straight_field(dst, policy.guess, t.vacant((state, pc), dst), bail)? {
+                            if t.vacant((state, pc), dst) && !self.known_plain(dst) { skipped.insert(dst); }
+                            self.numbers(bail)?.set(dst, v, Type::F64);
+                            self.overlay()?.whole.remove(&dst);
+                            self.overlay()?.regs = regs.clone();
+                            continue;
+                        }
+                    }
                     // Clearing non-owning slots cannot throw. The handler
                     // needs no spill, and a dead temporary needs no store.
                     if let Some(u) = used.as_ref().filter(|_| matches!(act, Act::Set(_, Const::Nil) | Act::Clear { .. })) {
@@ -1129,7 +1162,10 @@ impl<'f> Lower<'_, 'f, '_> {
                     if !live { break; }
                     let other = self.b.create_block();
                     unexpected = Some((other, regs.clone(), dst));
-                    let fits = self.has_tag(dst, kind.tag().ok_or("a value without a tag")?);
+                    // What is known about the register is from before the instruction.
+                    let found = self.b.load(MemKind::I32, self.base, (dst * abi::WORD_BYTES + abi::TAG_OFFSET) as i32);
+                    let tag = self.int(kind.tag().ok_or("a value without a tag")?);
+                    let fits = self.b.icmp(IntCC::Eq, found, tag);
                     self.b.guard(fits, other);
                     let mut v = self.number(dst, kind);
                     if counts { v = self.whole_of(v, other); }
