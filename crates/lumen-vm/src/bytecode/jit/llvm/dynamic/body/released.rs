@@ -319,7 +319,8 @@ mod tests {
             if f.id == AGAIN { let bury = self.bury; return run(bury, self, args); }
             assert_eq!((f.id, args), (CLEAR, &[0, REGS as u64, 1, 0, 0, 0][..]));
             let at = REGS as u64 + 16;
-            self.cleared.push((self.load(at, 4) as u32, self.load(at + 8, 8)));
+            let word = (self.load(at, 4) as u32, self.load(at + 8, 8));
+            self.cleared.push(word);
             self.store(at, 8, 0);
             self.store(at + 8, 8, 0);
             Ok(vec![0])
