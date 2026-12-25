@@ -204,7 +204,7 @@ mod tests {
         let handler = b.label();
         b.constant(x, Const::Num(1.0));
         b.constant(y, Const::Num(2.0));
-        b.enter(handler, x, false);
+        b.enter(handler, x);
         b.call(0, 0, [0]);
         b.emit(Op::Leave);
         b.ret([0]);
