@@ -31,6 +31,11 @@ pub(super) fn define(
     let mut f = function.clone();
     f.resolve_aliases();
     lumen_codegen::verify::verify(&f)?;
+    if let Some(level) = std::env::var("LUMEN_PRE").ok().and_then(|l| l.parse().ok()) {
+        lumen_codegen::opt::optimize_for_target(&mut f, level, false);
+        f.resolve_aliases();
+        lumen_codegen::verify::verify(&f)?;
+    }
     #[cfg(feature = "loop-simd")]
     let loop_simd = module.loop_vectors();
     #[cfg(not(feature = "loop-simd"))]
@@ -181,6 +186,8 @@ pub(super) fn declare(module: &Module, symbol: &CString, sig: &Signature, abi: &
 /// The alias classes that are apart from each other, as LLVM describes them (`!tbaa`).
 struct Regions {
     kind: u32,
+    /// `!invariant.load` and its empty node.
+    fixed: (u32, Val),
     tags: [(AliasClass, Val); 3],
 }
 
@@ -195,7 +202,8 @@ impl Regions {
             let ty = node(&mut [text(name), root, zero]);
             (class, (api.LLVMMetadataAsValue)(context, node(&mut [ty, ty, zero])))
         });
-        Self { kind: (api.LLVMGetMDKindIDInContext)(context, c"tbaa".as_ptr(), 4), tags }
+        let fixed = ((api.LLVMGetMDKindIDInContext)(context, c"invariant.load".as_ptr(), 14), (api.LLVMMetadataAsValue)(context, node(&mut [])));
+        Self { kind: (api.LLVMGetMDKindIDInContext)(context, c"tbaa".as_ptr(), 4), fixed, tags }
     }
 
     // SAFETY: `access` is a load or store of the context.
@@ -620,6 +628,7 @@ impl Lower<'_> {
                     (api.LLVMBuildLoad2)(b, self.mem_type(kind), self.address(addr, offset), ANON);
                 (api.LLVMSetAlignment)(load, self.alignment(addr, i64::from(offset)));
                 self.regions.mark(api, load, self.f.mem_flags(i).class);
+                if self.f.mem_flags(i).readonly { (api.LLVMSetMetadata)(load, self.regions.fixed.0, self.regions.fixed.1); }
                 self.cast(
                     if kind.is_signed() { op::SEXT } else { op::ZEXT },
                     load,

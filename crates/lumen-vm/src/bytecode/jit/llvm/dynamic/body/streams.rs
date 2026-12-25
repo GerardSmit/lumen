@@ -98,7 +98,7 @@ impl Lower<'_, '_, '_> {
         } else {
             Environment::Data(self.runs(cb.reg, cb.unit, miss)?)
         };
-        let children = self.checked_children(root, &cb.children, miss)?;
+        let children = self.checked_children((root, cb.unit), &cb.children, miss)?;
         #[cfg(target_pointer_width = "64")]
         for guard in &cb.library { self.check_library(guard, miss); }
         if needs_context(cb) { args.push(self.ctx); }

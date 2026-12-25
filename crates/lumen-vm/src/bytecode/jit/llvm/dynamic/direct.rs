@@ -526,7 +526,6 @@ fn define(build: &mut Build<'_>, count: u32, hands: bool, receiver: Receiver, id
     b.switch_to_block(closure);
     let status = b.call_fn(general, &[ctx, regs, a, operands, c, site])[0];
     b.ret(&[status]);
-    super::bits::share_reductions(build, &mut b, &mut refs)?;
     b.finish();
     build.module.define_local(id, &f, &[0, 1], &[], 0, true)
 }

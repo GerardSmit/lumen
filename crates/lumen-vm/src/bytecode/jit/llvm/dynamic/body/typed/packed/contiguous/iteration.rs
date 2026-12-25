@@ -381,8 +381,7 @@ impl Lower<'_, '_, '_> {
             let view = match owner {
                 Owner::Slot(r) => self.packed_parameter(r, scalar),
                 Owner::Capture(index) => {
-                    let capture = self.capture(index, scalar);
-                    let cell = self.cell_word(capture, scalar);
+                    let cell = self.captured_cell(index, scalar);
                     let tag = self.b.load(MemKind::I32, cell, abi::TAG_OFFSET as i32);
                     let reference = self.int(abi::REF);
                     let held = self.b.icmp(IntCC::Eq, tag, reference);

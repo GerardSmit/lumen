@@ -208,7 +208,15 @@ service! {
 
     fn lumen_d1_get_field(ctx, r, a, b, c, imm) {
         let site = c >> 1;
+        let place = requested_site(&r, site);
+        if let Some(found) = place.and_then(|place| r.peek(b, |on| ctx.t_known(place, on))) {
+            r.set(site, Value::NIL);
+            let value = ctx.t_answer(&r.get(b), found)?;
+            r.set(a, value);
+            return Ok(());
+        }
         if let Some((v, found)) = r.peek(b, |on| ctx.t_read_site(on, ctx.constant(imm))) {
+            if let (Some(place), None) = (place, found) { r.peek(b, |on| ctx.t_keep_read(place, on, ctx.constant(imm))); }
             r.set(a, v);
             fill_site(ctx, &r, site, found);
             return Ok(());
@@ -226,6 +234,7 @@ service! {
         let length = r.peek(b, |on| ctx.t_library_length(on, ctx.constant(imm)));
         fill_site(ctx, &r, site, length.map(|shape| (shape, abi::LENGTH_SLOT)));
         let name = ctx.constant(imm).clone();
+        if let (Some(place), 0) = (place, c & 1) { r.peek(b, |on| ctx.t_keep_read(place, on, &name)); }
         let value = ctx.t_read(&r.get(b), &name, c & 1 == 1)?;
         r.set(a, value);
         Ok(())

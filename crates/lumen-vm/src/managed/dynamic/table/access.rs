@@ -29,7 +29,7 @@ pub(super) struct Want {
 }
 
 impl Want {
-    const FIELD: Self = Self { space: Space::Field, call: false, bare: false, presence: false };
+    pub(super) const FIELD: Self = Self { space: Space::Field, call: false, bare: false, presence: false };
     const PRESENT: Self = Self { presence: true, ..Self::FIELD };
 }
 
@@ -1344,7 +1344,7 @@ impl Context {
     /// closes in-place field stores. Refreshing the view invalidates the token, even if the
     /// layout and the receiver's address stay unchanged. Exhaustion leaves lookups uncached.
     #[cfg(target_pointer_width = "64")]
-    fn native_version(&self, on: &Value, absent: bool) -> Option<u32> {
+    pub(super) fn native_version(&self, on: &Value, absent: bool) -> Option<u32> {
         let mut payload = on.payload()?.borrow_mut();
         let Kind::Dynamic(Object::Table(t)) = &mut payload.kind else { return None };
         // A weak sweep can remove a property, never add one. Only the
@@ -2811,7 +2811,7 @@ fn site_key(t: &Table, on: &Value) -> Option<(u64, Option<Handle>)> {
 /// The slots a table that starts growing its fields gets room for, so the next few need no new room.
 const FIRST_ROOM: usize = 4;
 
-fn watch_table(t: &Value) {
+pub(super) fn watch_table(t: &Value) {
     if t.read_table(|t| t.flags & table::WATCHED == 0) == Some(true) {
         t.adjust_table(|t| t.flags |= table::WATCHED);
     }

@@ -31,6 +31,9 @@ use std::ptr;
 /// is start-up code, such as the body of a source module.
 const LARGE_FUNCTION: u32 = 1500;
 
+/// The function that takes a double modulo 2^32.
+const TO_INT32: &CStr = c"lumen_to_int32";
+
 pub use contract::{Import, Unwind};
 pub use target::TargetSpec;
 
@@ -345,7 +348,18 @@ impl Module {
                 }
                 f = (api.LLVMGetNextFunction)(f);
             }
+            let convert = (api.LLVMGetNamedFunction)(self.raw, TO_INT32.as_ptr());
+            if convert != Val::NULL {
+                (api.LLVMAddAttributeAtIndex)(convert, u32::MAX, (api.LLVMCreateEnumAttribute)(self.context, keep, 0));
+            }
             self.run_passes(pipeline)?;
+            // The passes remove it when nothing calls it any more.
+            let convert = (api.LLVMGetNamedFunction)(self.raw, TO_INT32.as_ptr());
+            if convert != Val::NULL {
+                (api.LLVMRemoveEnumAttributeAtIndex)(convert, u32::MAX, keep);
+                (api.LLVMAddAttributeAtIndex)(convert, u32::MAX, (api.LLVMCreateEnumAttribute)(self.context, kind("alwaysinline"), 0));
+                self.run_passes(c"always-inline,function(instcombine<no-verify-fixpoint>,simplifycfg,early-cse),globaldce")?;
+            }
             if !large.is_empty() {
                 for f in large { (api.LLVMRemoveEnumAttributeAtIndex)(f, u32::MAX, skip); }
                 self.run_passes(c"function(sroa,early-cse<memssa>,instcombine<no-verify-fixpoint>)")?;

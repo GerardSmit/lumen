@@ -428,7 +428,7 @@ impl Context {
     /// Avoid spelling and allocating the same internal key on each missing
     /// field. Always recheck the active globals table, key and descriptor.
     /// No guest value is held by the hint other than the immutable text.
-    fn t_extension_table(&self, globals: &Value, kind: u8) -> Res<Option<Value>> {
+    pub(super) fn t_extension_table(&self, globals: &Value, kind: u8) -> Res<Option<Value>> {
         let units = self.rules().units();
         let key = match self.t_cached_extension(globals, kind) {
             Some((_, Some(v))) => return Ok(v.table_kind().map(|_| v)),

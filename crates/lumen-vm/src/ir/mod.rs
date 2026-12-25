@@ -21,6 +21,7 @@ mod op;
 mod opt;
 mod print;
 mod prune;
+pub mod settled;
 pub mod sharing;
 mod specialize;
 #[cfg(all(test, feature = "aot-dynamic-lowering"))]

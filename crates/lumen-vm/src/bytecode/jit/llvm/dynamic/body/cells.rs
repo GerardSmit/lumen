@@ -23,8 +23,7 @@ impl Lower<'_, '_, '_> {
         };
         self.spellings.remove(&dst);
         let slow = self.b.create_block();
-        let capture = self.capture(index, slow);
-        let word = self.cell_word(capture, slow);
+        let word = self.captured_cell(index, slow);
         // Keep the original destination's ownership facts until its single write.
         // Leave an allowed HOLE unchanged for a later source-level check.
         self.read_slot(dst, word, None, (!unset).then_some(slow))?;

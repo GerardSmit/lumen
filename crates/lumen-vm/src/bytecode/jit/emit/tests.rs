@@ -26,19 +26,6 @@ fn w(v: i32) -> u64 {
     v as u32 as u64
 }
 
-#[test]
-fn wrapping_i32_handles_the_conversion_boundary_and_large_exponents() {
-    for x in [0.0, -0.0, -1.75, 4_294_967_299.25, -4_294_967_299.25, i64::MIN as f64,
-              -(i64::MIN as f64), 1.0e21, -1.0e21, f64::MAX, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-        let out = exec(&[F64], &[I32, I32], &[bits(x)], |b, p| {
-            let fast = wrapping_i32(b, p[0]);
-            let expected = b.convert(ConvOp::ToInt32Modulo, I32, p[0]);
-            b.ret(&[fast, expected]);
-        });
-        assert_eq!(out[0], out[1], "{x}");
-    }
-}
-
 /// Runs `op` on two values of one type and returns the result.
 fn binary(ty: Type, a: u64, b: u64, op: impl FnOnce(&mut FunctionBuilder<'_>, Value, Value) -> Value) -> u64 {
     exec(&[ty, ty], &[ty], &[a, b], |fb, p| {

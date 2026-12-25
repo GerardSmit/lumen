@@ -12,12 +12,14 @@ mod access;
 mod cursor;
 mod items;
 mod keys;
+mod known;
 mod proto;
 mod sequence;
 mod services;
 
 pub use cursor::Cursor;
 pub use services::*;
+pub(in crate::managed::dynamic) use known::Known;
 pub(in crate::managed::dynamic) use proto::GUARD_CALL;
 
 /// A stored property: a plain value, or a getter and setter pair.

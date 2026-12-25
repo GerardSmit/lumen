@@ -62,6 +62,55 @@ pub(super) fn closure(b: &mut FunctionBuilder<'_>, bits: Value, unit: u32, n: u1
     b.load(MemKind::I64, view, offset_of!(abi::Direct, data) as i32)
 }
 
+/// The captures of the closure in the word at `at`, zero where it has none to read in place.
+pub(super) fn environment(b: &mut FunctionBuilder<'_>, at: Value) -> Value {
+    let (some, done) = (b.create_block(), b.create_block());
+    let data = b.append_block_param(done, Type::I64);
+    let tag = b.load(MemKind::I32, at, abi::TAG_OFFSET as i32);
+    let reference = b.iconst(Type::I32, i64::from(abi::REF));
+    let held = b.icmp(IntCC::Eq, tag, reference);
+    let zero = b.iconst(Type::I64, 0);
+    b.brif(held, some, &[], done, &[zero]);
+    b.switch_to_block(some);
+    let bits = b.load(MemKind::I64, at, abi::BITS_OFFSET as i32);
+    let found = known_closure(b, bits);
+    b.jump(done, &[found]);
+    b.switch_to_block(done);
+    data
+}
+
+/// The address of the word in the cell that the capture `index` in `data` is, zero where there is none.
+pub(super) fn captured_cell(b: &mut FunctionBuilder<'_>, data: Value, index: u32) -> Value {
+    let (some, cell, done) = (b.create_block(), b.create_block(), b.create_block());
+    let found = b.append_block_param(done, Type::I64);
+    let zero = b.iconst(Type::I64, 0);
+    let any = b.icmp(IntCC::Ne, data, zero);
+    b.brif(any, some, &[], done, &[zero]);
+    b.switch_to_block(some);
+    let at = word(b, data, index);
+    let tag = b.load(MemKind::I32, at, abi::TAG_OFFSET as i32);
+    let reference = b.iconst(Type::I32, i64::from(abi::REF));
+    let held = b.icmp(IntCC::Eq, tag, reference);
+    b.brif(held, cell, &[], done, &[zero]);
+    b.switch_to_block(cell);
+    let object = b.load(MemKind::I64, at, abi::BITS_OFFSET as i32);
+    let view = b.load(MemKind::I64, object, abi::VIEW_OFFSET as i32);
+    let one = b.iconst(Type::I64, 1);
+    let odd = b.binary(Bin::Band, view, one);
+    let address = b.binary(Bin::Isub, view, one);
+    let odd = b.convert(lumen_codegen::ConvOp::Wrap, Type::I32, odd);
+    let address = b.select(odd, address, zero);
+    b.jump(done, &[address]);
+    b.switch_to_block(done);
+    found
+}
+
+/// The captures of a closure whose function is known.
+pub(super) fn known_closure(b: &mut FunctionBuilder<'_>, bits: Value) -> Value {
+    let view = b.load(MemKind::I64, bits, abi::VIEW_OFFSET as i32);
+    b.load(MemKind::I64, view, offset_of!(abi::Direct, data) as i32)
+}
+
 pub(super) fn cache_entry<T>(
     b: &mut FunctionBuilder<'_>, ctx: Value, index: u32, count: usize, first: usize, slow: Block,
 ) -> (Value, Value) {

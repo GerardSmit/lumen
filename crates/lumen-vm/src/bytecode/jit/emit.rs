@@ -382,29 +382,6 @@ pub fn wrapping_mul(fb: &mut FunctionBuilder<'_>, x: Value, y: Value) -> Value {
     fb.convert(ConvOp::FromSint, Type::F64, z)
 }
 
-/// [`to_int32`] with the usual case apart. In range a single signed conversion
-/// followed by the low word suffices. Keep the full reduction for large
-/// magnitudes, infinities and NaNs off the hot path.
-pub fn wrapping_i32(fb: &mut FunctionBuilder<'_>, v: Value) -> Value {
-    if let Some(known) = plain_i32(fb, v) {
-        return known;
-    }
-    let fits = magnitude_below(fb, v, 9223372036854775808.0);
-    let (fast, slow, join) = (fb.create_block(), fb.create_block(), fb.create_block());
-    let result = fb.append_block_param(join, Type::I32);
-    fb.brif(fits, fast, &[], slow, &[]);
-    fb.switch_to_block(fast);
-    let i = fb.convert(ConvOp::ToSint, Type::I64, v);
-    let low = fb.convert(ConvOp::Wrap, Type::I32, i);
-    fb.jump(join, &[low]);
-    fb.switch_to_block(slow);
-    fb.mark_cold();
-    let wrapped = fb.convert(ConvOp::ToInt32Modulo, Type::I32, v);
-    fb.jump(join, &[wrapped]);
-    fb.switch_to_block(join);
-    result
-}
-
 /// The corresponding bit operation on unboxed words of either width.
 pub fn bits_op(op: super::Int32Op) -> BinaryOp {
     use super::Int32Op;

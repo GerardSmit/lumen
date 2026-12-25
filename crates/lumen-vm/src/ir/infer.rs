@@ -45,6 +45,8 @@ pub struct Types {
     leaves: Vec<(u32, u32)>,
     /// Whether the function was analyzed: without that every write may leave a reference.
     analyzed: bool,
+    /// The calls of a known function, in order: `(instruction, function)`.
+    callees: Vec<(u32, FuncId)>,
 }
 
 impl Types {
@@ -53,6 +55,11 @@ impl Types {
         let (Some(&from), Some(&to)) = (self.starts.get(at), self.starts.get(at + 1)) else { return Type::Any };
         let part = &self.known[from as usize..to as usize];
         part.binary_search_by_key(&(reg as u32), |e| e.0).map_or(Type::Any, |i| part[i].1)
+    }
+
+    /// The function that the call at instruction `at` runs, unless its callee is none.
+    pub fn callee(&self, at: usize) -> Option<FuncId> {
+        self.callees.binary_search_by_key(&(at as u32), |c| c.0).ok().map(|i| self.callees[i].1)
     }
 
     /// Whether `reg` never holds a reference: the function only ever stores nil, bools and numbers in
@@ -529,6 +536,7 @@ struct Cx<'a> {
     summaries: Vec<Summary>,
     globals: BTreeMap<Vec<u8>, Bound>,
     hostile: BTreeSet<Vec<u8>>,
+    settled: super::settled::Settled,
 }
 
 /// The guest can replace a global with a computed key when the globals
@@ -558,7 +566,8 @@ impl<'a> Cx<'a> {
                 globals.insert(key, bound);
             }
         }
-        Self { m, isolated, reflects: !isolated && exposes_globals(m), summaries, globals, hostile }
+        let settled = if isolated { Default::default() } else { super::settled::module(m) };
+        Self { m, isolated, reflects: !isolated && exposes_globals(m), summaries, globals, hostile, settled }
     }
 
     fn global(&self, name: &Const) -> Option<FuncId> {
@@ -745,7 +754,7 @@ fn analyze(cx: &Cx<'_>, id: FuncId) -> Option<(Types, Effects)> {
     let mut fun = Fun {
         cx, id, f, pads, leader, entry: vec![None; n], work: Vec::new(), lost: BTreeSet::new(), budget: BUDGET,
         replay: false, seen: Vec::new(), fx: Effects::default(), out: Vec::new(), tests: Vec::new(),
-        held, copies: Vec::new(), leaves: Vec::new(),
+        held, copies: Vec::new(), leaves: Vec::new(), callees: Vec::new(),
     };
     if n > 0 {
         let mut st = State::default();
@@ -765,7 +774,9 @@ fn analyze(cx: &Cx<'_>, id: FuncId) -> Option<(Types, Effects)> {
             fun.block(pc, st)?;
         }
     }
-    let Fun { lost, mut seen, mut fx, mut held, copies, mut leaves, .. } = fun;
+    let Fun { lost, mut seen, mut fx, mut held, copies, mut leaves, mut callees, .. } = fun;
+    callees.sort_unstable();
+    callees.dedup();
     leaves.sort_unstable();
     leaves.dedup();
     fx.escapes.extend(lost);
@@ -792,7 +803,7 @@ fn analyze(cx: &Cx<'_>, id: FuncId) -> Option<(Types, Effects)> {
         }
     }
     starts[n] = known.len() as u32;
-    Some((Types { starts, known, result: f.result, plain, leaves, analyzed: true }, fx))
+    Some((Types { starts, known, result: f.result, plain, leaves, analyzed: true, callees }, fx))
 }
 
 /// The analysis of one function.
@@ -821,6 +832,7 @@ struct Fun<'a> {
     copies: Vec<(Reg, Reg)>,
     /// The writes that may leave a reference: `(pc, reg)`.
     leaves: Vec<(u32, u32)>,
+    callees: Vec<(u32, FuncId)>,
 }
 
 impl Fun<'_> {
@@ -905,6 +917,9 @@ impl Fun<'_> {
     }
 
     fn note(&mut self, pc: usize, op: &Op, st: &State) {
+        if let Op::Call { callee, .. } | Op::TailCall { callee, .. } = op {
+            if let Some(Slot::Func(g)) = st.regs.get(callee) { self.callees.push((pc as u32, *g)); }
+        }
         let seen = &mut self.seen;
         op.visit(&mut |r, _| {
             let t = st.ty(r);
@@ -952,6 +967,17 @@ impl Fun<'_> {
         let func = |r: Reg| match st.regs.get(&r) { Some(Slot::Func(g)) => Some(*g), _ => None };
         match op {
             Op::Copy { .. } => {}
+            // What a settled variable holds is known to all that read it.
+            Op::NewCell { dst: cell, src } | Op::SetCell { cell, src } => {
+                if self.cx.settled.register(self.id, *cell).is_none() { self.escape(func(*src)); }
+            }
+            Op::SetCapturedCell { index, src } => {
+                if self.cx.settled.capture(self.id, *index).is_none() { self.escape(func(*src)); }
+            }
+            Op::Closure { function, captures, .. } => for (index, c) in captures.iter().enumerate() {
+                let super::Capture::Reg(r) = c else { continue };
+                if self.cx.settled.capture(*function, index).is_none() { self.escape(func(*r)); }
+            },
             Op::Call { callee, receiver, args, .. } => {
                 for r in receiver.iter().chain(&args.regs) { self.escape(func(*r)); }
                 let types: Vec<Type> = args.regs.iter().map(|&r| st.ty(r)).collect();
@@ -1082,6 +1108,10 @@ impl Fun<'_> {
             Op::Const { dst, value } => out.extend(const_slot(value).map(|s| (*dst, s))),
             Op::Copy { dst, src } | Op::CopyValue { dst, src } => out.extend(st.regs.get(src).map(|s| (*dst, s.clone()))),
             Op::Closure { dst, function, .. } => out.push((*dst, Slot::Func(*function))),
+            Op::GetCapture { dst, index } | Op::GetCapturedCell { dst, index } => {
+                out.extend(self.cx.settled.capture(self.id, *index).map(|g| (*dst, Slot::Func(g))));
+            }
+            Op::GetCell { dst, cell, .. } => out.extend(self.cx.settled.register(self.id, *cell).map(|g| (*dst, Slot::Func(g)))),
             Op::Running { dst } => out.push((*dst, Slot::Func(self.id))),
             Op::GetGlobal { dst, name, .. } => out.extend(self.cx.global(name).map(|g| (*dst, Slot::Func(g)))),
             Op::Binary { dst, op: arith, lhs, rhs, .. } => {

@@ -559,6 +559,18 @@ impl Context {
         Some(result.map(|first| first.unwrap_or_else(|| self.first_result())))
     }
 
+    /// The value of the getter `f` of `on`. `None` when it needs the general path.
+    pub(super) fn direct_getter(&self, f: &Value, on: &Value) -> Option<Res<Value>> {
+        let entry = self.direct_entry(f, None, 0, true)?;
+        if self.state().constructing.get() { return None; }
+        let result = {
+            #[cfg(feature = "aot-fiber")]
+            let _boundary = self.native_boundary();
+            self.direct_frame(f.clone(), entry, None, |_| on.clone(), |status| self.finish_direct(status, true))?
+        };
+        Some(result.map(|first| first.unwrap_or_else(|| self.first_result())))
+    }
+
     /// Let `run` call `f` with `count` arguments any number of times in one activation, which every
     /// call leaves empty for the next. `None`, with nothing done, when `f` needs the general path.
     pub(super) fn repeated<T>(&self, f: &Value, count: usize, run: impl FnOnce(&Repeated) -> Res<T>) -> Option<Res<T>> {

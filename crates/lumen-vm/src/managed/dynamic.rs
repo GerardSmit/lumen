@@ -945,6 +945,8 @@ pub struct State {
     library_names: core::cell::OnceCell<Box<[u64]>>,
     /// What each method call site of compiled code found last, by site.
     pub(in crate::managed::dynamic) methods: RefCell<Vec<MethodSite>>,
+    /// By the same places as `methods`: what reads of fields found that no shape holds.
+    pub(in crate::managed::dynamic) reads: RefCell<Vec<table::Known>>,
     /// What each global compiled code read was, by the constant naming it.
     pub(in crate::managed::dynamic) global_sites: RefCell<Vec<GlobalSite>>,
     /// The text `prototype`, made once for languages whose instances inherit from that field.

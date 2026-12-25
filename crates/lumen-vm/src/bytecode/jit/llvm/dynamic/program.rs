@@ -60,6 +60,8 @@ pub(super) struct Build<'p> {
     pub sets: Vec<Rules>,
     /// What is known about the registers of every function, see `ir::infer`.
     pub types: Vec<ir::infer::Types>,
+    /// The functions that captured variables are proven to hold.
+    pub settled: ir::settled::Settled,
     /// Plain fields, kept properties and methods share the per-context
     /// record vector. An optimized caller can refer to a callee's original
     /// site before its body has been lowered.
@@ -266,11 +268,23 @@ impl Compiler {
         let mut build = Build {
             ir: &program, uses: super::native::Uses::of(&program),
             module: &mut self.module, pool: image::Pool::default(), declared: BTreeSet::new(),
-            callees: Vec::new(), callee_sites: BTreeMap::new(), sets: program.rule_sets(), types: ir::infer::module(&program),
+            callees: Vec::new(), callee_sites: BTreeMap::new(), sets: program.rule_sets(), types: ir::infer::module(&program), settled: ir::settled::module(&program),
             fields: Sites::default(), repeated: repeated_fields(&program), calls: Sites::default(), packed: false,
             one_result: one_result(&program),
         };
         phases.end("types");
+        if std::env::var_os("LUMEN_VM_JIT_LOG").is_some() {
+            for (n, f) in program.functions.iter().enumerate() {
+                let held: Vec<_> = (0..f.captures).map(|i| match (f.captured.get(i), build.settled.capture(n, i)) {
+                    (Some(c), Some(g)) => format!("{}={g}", c.name),
+                    (Some(c), None) => c.name.to_string(),
+                    (None, g) => format!("{i}={g:?}"),
+                }).collect();
+                let known = f.code.iter().enumerate().filter(|(pc, i)| matches!(i.op, ir::Op::Call { .. }) && build.types[n].callee(*pc).is_some()).count();
+                let calls = f.code.iter().filter(|i| matches!(i.op, ir::Op::Call { .. })).count();
+                eprintln!("[llvm] settled {n} {}: {known}/{calls} calls known, captures {}", f.name, held.join(" "));
+            }
+        }
         build.module.indirect(&body_signature(), &[0, 1])?;
         build.module.indirect(&body::quick_signature(), &[0, 1])?;
         let mut quick = Vec::new();

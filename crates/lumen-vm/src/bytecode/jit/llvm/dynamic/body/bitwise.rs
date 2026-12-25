@@ -8,7 +8,7 @@ impl Lower<'_, '_, '_> {
         match self.tag_of(r) {
             Some(abi::NUM) => {
                 let x = self.bits(MemKind::F64, r);
-                emit::wrapping_i32(&mut self.b, x)
+                emit::to_int32(&mut self.b, x)
             }
             Some(abi::INT32) => {
                 let bits = self.bits(MemKind::I64, r);

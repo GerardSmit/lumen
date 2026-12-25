@@ -44,6 +44,9 @@ const EXIT_USES: u32 = 64;
 /// alone: such code runs about once, as the body of a module does, and its inline cases would
 /// only make the object larger and its compilation slower.
 const LARGE: usize = 1500;
+/// Reads of captures from which on they are found once. One in a loop is as many.
+const OFTEN: u32 = 2;
+const MOST_CELLS: usize = 16;
 
 /// The owner of a set of captures. A closure literal feeding one
 /// pure scan can read the original register or outer capture directly.
@@ -75,6 +78,10 @@ struct Lower<'a, 'f, 'p> {
     /// Three private words per confined iterator. A range uses all three.
     /// A list or tuple holds only the next zero-based position here.
     ranges: BTreeMap<u32, u32>,
+    /// The captures of the running function, and the words in the cells of those it reads often: zero where
+    /// only the service can read them. A closure keeps its captures and a cell its place.
+    environment: Option<Value>,
+    cells: BTreeMap<u32, Value>,
     /// First and last instruction of each loop.
     loops: Vec<(usize, usize)>,
     /// Instructions the typed body has, and the loops on which the general body goes back to it.
@@ -208,10 +215,12 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
             | Op::Binary { rhs: Operand::Const(Const::Big { .. }), .. })),
         uniform_rules, streams, scans, numeric,
         build, sites, f: p, pc: 0, b, refs: Refs::new(), unit, ctx, base, rules, scratch: registers as u32, record_base, iterators, ranges, loops,
+        environment: None, cells: BTreeMap::new(),
         typed: typed.iter().flat_map(|t| t.entries()).collect(), returns: vec![], known: BTreeMap::new(), spellings: BTreeMap::new(),
         blocks, pads: BTreeMap::new(), raised: BTreeMap::new(), exits: vec![], ended: None, overlay: None, flow, state: 0, out: 0, resumes: vec![],
         ends, returned: None, clean, preheaders: BTreeMap::new(), large: p.code.len() > LARGE, literals: vec![], frameless: false,
     };
+    let entered = l.find_captures(entry);
     // Where control falls from the previous instruction.
     let mut falls = None;
     let mut nodes = order.as_slice();
@@ -284,12 +293,11 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
         l.b.ret(&[status]);
     }
     // Dispatch last, once every continuation is known.
-    l.b.switch_to_block(entry);
+    l.b.switch_to_block(entered);
     // Both the runtime and direct call helpers restore the caller's rule set.
     if uniform_rules { l.write_rules(rules)?; }
     dispatch(&mut l.b, at, begin, &l.resumes);
     l.finish_literals()?;
-    super::bits::share_reductions(l.build, &mut l.b, &mut l.refs)?;
     l.finish();
     Ok((f, registers))
 }
@@ -315,7 +323,7 @@ pub(super) fn quick(build: &mut Build<'_>, sites: &Sites, unit: u32) -> Result<O
         initializer: false, owners: owners::Owners::of(build.ir, p, &build.types[unit as usize], &ends, std::iter::empty()), limbs: false,
         uniform_rules: true, streams: BTreeMap::new(), scans: BTreeMap::new(), numeric: BTreeMap::new(),
         build, sites, f: p, pc: first.1, b, refs: Refs::new(), unit, ctx, base, rules, scratch: p.regs as u32, record_base: None,
-        iterators: BTreeMap::new(), ranges: BTreeMap::new(), loops: vec![], typed: BTreeSet::new(), returns: vec![], known: BTreeMap::new(),
+        iterators: BTreeMap::new(), ranges: BTreeMap::new(), loops: vec![], environment: None, cells: BTreeMap::new(), typed: BTreeSet::new(), returns: vec![], known: BTreeMap::new(),
         spellings: BTreeMap::new(), blocks: BTreeMap::new(), pads: BTreeMap::new(), raised: BTreeMap::new(), exits: vec![], ended: None,
         overlay: None, flow, state: first.0, out: first.0, resumes: vec![], ends, returned: None, clean: Default::default(),
         preheaders: BTreeMap::new(), large: false, literals: vec![], frameless: true,
@@ -705,7 +713,7 @@ impl Lower<'_, '_, '_> {
     /// Follow checked parents first. A failed identity, representation
     /// or call-site check restarts before any result is published.
     fn checked_children(
-        &mut self, root: Environment<'_>, guards: &[twin::ChildGuard], slow: Block,
+        &mut self, (root, of): (Environment<'_>, u32), guards: &[twin::ChildGuard], slow: Block,
     ) -> Result<Vec<Value>, String> {
         let mut children = Vec::new();
         for child in guards {
@@ -720,7 +728,13 @@ impl Lower<'_, '_, '_> {
             let object = self.b.icmp(IntCC::Eq, tag, reference);
             self.check(object, slow);
             let bits = self.b.load(MemKind::I64, word, abi::BITS_OFFSET as i32);
-            let data = self.check_callee(bits, child.unit, slow)?;
+            let holder = |parent: Option<u32>| parent.map_or(Some(of), |p| guards.get(p as usize).map(|g| g.unit));
+            let known = match child.source {
+                twin::Source::Capture { parent, index, .. } =>
+                    holder(parent).and_then(|f| self.build.settled.capture(f as usize, index as usize)) == Some(child.unit as usize),
+                twin::Source::Global(_) => false,
+            };
+            let data = if known { borrowed::known_closure(&mut self.b, bits) } else { self.check_callee(bits, child.unit, slow)? };
             if matches!(child.source, twin::Source::Capture { .. }) { children.push(data); }
         }
         Ok(children)
@@ -765,9 +779,7 @@ impl Lower<'_, '_, '_> {
             self.even(view, true, slow);
             Some(borrowed::called_word(&mut self.b, self.ctx, view, site, slow))
         } else if let Some((index, by_value)) = site.pack.as_ref().and_then(|p| p.capture) {
-            let at = self.capture(index, slow);
-            let word = if by_value { at } else { self.cell_word(at, slow) };
-            Some(word)
+            Some(if by_value { self.capture(index, slow) } else { self.captured_cell(index, slow) })
         } else { None };
         let reference = if let Some(word) = function {
             let actual = borrowed::tag(&mut self.b, word);
@@ -807,9 +819,15 @@ impl Lower<'_, '_, '_> {
                 Some(word) => self.b.load(MemKind::I64, word, abi::BITS_OFFSET as i32),
                 None => self.bits(MemKind::I64, a),
             };
-            let data = self.check_callee(bits, unit, slow)?;
+            let known = site.entry || match site.pack.as_ref() {
+                Some(twin::Pack { method: Some(_), .. }) => None,
+                Some(twin::Pack { capture: Some((index, _)), .. }) => self.build.settled.capture(self.unit as usize, *index as usize),
+                Some(p) => self.build.types[self.unit as usize].callee(p.call),
+                None => self.build.types[self.unit as usize].callee(self.pc),
+            } == Some(unit as usize);
+            let data = if known { borrowed::known_closure(&mut self.b, bits) } else { self.check_callee(bits, unit, slow)? };
             let root = Environment::Data(data);
-            (root, self.checked_children(root, &site.children, slow)?)
+            (root, self.checked_children((root, unit), &site.children, slow)?)
         } else { (Environment::Unused, Vec::new()) };
         #[cfg(target_pointer_width = "64")]
         for guard in &site.library { self.check_library(guard, slow); }
@@ -1948,6 +1966,12 @@ impl Lower<'_, '_, '_> {
     /// The address of capture `index` of the running function, when it has captures. Otherwise
     /// control goes to `slow`.
     fn capture(&mut self, index: u32, slow: Block) -> Value {
+        if let Some(data) = self.environment {
+            let zero = self.b.iconst(Type::I64, 0);
+            let some = self.b.icmp(IntCC::Ne, data, zero);
+            self.check(some, slow);
+            return borrowed::word(&mut self.b, data, index);
+        }
         let at = self.running_at();
         let tag = self.b.load(MemKind::I32, at, abi::TAG_OFFSET as i32);
         let reference = self.int(abi::REF);
@@ -1955,6 +1979,48 @@ impl Lower<'_, '_, '_> {
         self.check(is_object, slow);
         let function = self.b.load(MemKind::I64, at, abi::BITS_OFFSET as i32);
         self.capture_at(function, index, slow)
+    }
+
+    /// The address of the word in the cell that is the capture `index` of the running function. Otherwise
+    /// control goes to `slow`.
+    fn captured_cell(&mut self, index: u32, slow: Block) -> Value {
+        if let Some(&at) = self.cells.get(&index) {
+            let zero = self.b.iconst(Type::I64, 0);
+            let some = self.b.icmp(IntCC::Ne, at, zero);
+            self.check(some, slow);
+            return at;
+        }
+        let at = self.capture(index, slow);
+        self.cell_word(at, slow)
+    }
+
+    /// Find the captures once, where the body is entered, for all that reads them. Gives the block that
+    /// goes on from there.
+    fn find_captures(&mut self, entry: Block) -> Block {
+        let (mut reads, mut cells) = (0, BTreeMap::<u32, u32>::new());
+        for (pc, i) in self.f.code.iter().enumerate() {
+            let often = if self.loops.iter().any(|&(from, to)| (from..=to).contains(&pc)) { OFTEN } else if self.large { 0 } else { 1 };
+            match i.op {
+                Op::GetCapture { .. } => reads += often,
+                Op::GetCapturedCell { index, .. } | Op::SetCapturedCell { index, .. } => {
+                    reads += often;
+                    *cells.entry(index as u32).or_default() += often;
+                }
+                _ => {}
+            }
+        }
+        if reads < OFTEN { return entry; }
+        let at = self.running_at();
+        let data = borrowed::environment(&mut self.b, at);
+        self.environment = Some(data);
+        for (index, _) in cells.into_iter().filter(|&(_, n)| n >= OFTEN).take(MOST_CELLS) {
+            let at = borrowed::captured_cell(&mut self.b, data, index);
+            self.cells.insert(index, at);
+        }
+        let next = self.b.create_block();
+        self.b.jump(next, &[]);
+        self.b.switch_to_block(next);
+        next
     }
 
     /// The address of the word of the running function in its activation.
@@ -2014,8 +2080,7 @@ impl Lower<'_, '_, '_> {
         let service = if cell { Service::GetUpvalueCell } else { Service::GetUpvalue };
         if self.cold() { return self.call(service, dst, index, 0, 0); }
         let slow = self.b.create_block();
-        let mut at = self.capture(index, slow);
-        if cell { at = self.cell_word(at, slow); }
+        let at = if cell { self.captured_cell(index, slow) } else { self.capture(index, slow) };
         self.read_slot(dst, at, None, cell.then_some(slow))?;
         self.or(slow, |l| l.call(service, dst, index, 0, 0))
     }
@@ -2025,8 +2090,7 @@ impl Lower<'_, '_, '_> {
     fn set_captured_cell(&mut self, src: u32, index: u32) -> Result<(), String> {
         if self.cold() { return self.call(Service::SetUpvalueCell, src, index, 0, 0); }
         let slow = self.b.create_block();
-        let at = self.capture(index, slow);
-        let at = self.cell_word(at, slow);
+        let at = self.captured_cell(index, slow);
         self.store_scalar(at, src, slow);
         self.or(slow, |l| l.call(Service::SetUpvalueCell, src, index, 0, 0))
     }
@@ -2798,8 +2862,7 @@ impl Lower<'_, '_, '_> {
                     }
                 },
                 twin::Derived::Capture { index, by_value } => {
-                    let at = self.capture(index, slow);
-                    let word = if by_value { at } else { self.cell_word(at, slow) };
+                    let word = if by_value { self.capture(index, slow) } else { self.captured_cell(index, slow) };
                     self.numeric_word(word, slow)
                 }
                 twin::Derived::Constant(x) => self.b.f64const(x),

@@ -412,7 +412,6 @@ fn define(build: &mut Build<'_>, count: u32, hands: bool, id: u32) -> Result<(),
     let operands = b.iconst(Type::I32, i64::from(count + 1));
     let status = b.call_fn(native, &[ctx, regs, a, operands, c, site])[0];
     b.ret(&[status]);
-    bits::share_reductions(build, &mut b, &mut refs)?;
     b.finish();
     build.module.define_local(id, &f, &[0, 1], &[], 0, true)
 }
@@ -704,7 +703,7 @@ pub(super) fn floating(b: &mut FunctionBuilder<'_>, id: Intrinsic, values: &[Val
     let x = values[0];
     let apply = |b: &mut FunctionBuilder<'_>, x, y| match op {
         MathOp::WrapMul => {
-            let (x, y) = (emit::wrapping_i32(b, x), emit::wrapping_i32(b, y));
+            let (x, y) = (emit::to_int32(b, x), emit::to_int32(b, y));
             emit::wrapping_mul(b, x, y)
         }
         _ => math_inline(b, &op, x, y).expect("inline math operation"),

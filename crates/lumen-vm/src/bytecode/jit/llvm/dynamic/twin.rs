@@ -7,7 +7,7 @@ mod inputs;
 mod records;
 use super::body::borrowed;
 mod streams;
-pub(super) use records::{Argument, Derived};
+pub(super) use records::{Argument, Derived, Pack};
 pub(super) use streams::{Callback, Operation, Stream};
 
 use super::body::typed::{Policy, Typed, Undo};
@@ -2159,7 +2159,7 @@ impl Numbers<'_, '_> {
     fn bit_operand(&mut self, (v, input): (Value, Kind), result: Kind) -> Value {
         if result != Kind::Num || input == Kind::Int32 { return v; }
         let x = if input == Kind::Int { self.b.convert(ConvOp::FromSint, Type::F64, v) } else { v };
-        emit::wrapping_i32(self.b, x)
+        emit::to_int32(self.b, x)
     }
 
     fn primitive(
@@ -2917,7 +2917,6 @@ fn lower(
     let mut defaults = vec![failed];
     for ty in l.b.func.sig.results[1..].to_vec() { defaults.push(l.zero(ty)); }
     l.b.ret(&defaults);
-    if let Some(build) = build { super::bits::share_reductions(build, l.b, &mut refs)?; }
     b.finish();
     Ok((f, checks))
 }
