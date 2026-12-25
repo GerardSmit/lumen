@@ -333,7 +333,8 @@ impl Compiler {
         ir::resolve::module(&mut program);
         ir::scalars::module(&mut program);
         ir::classes::shorten(&mut program);
-        ir::natives::module(&mut program);
+        // True once `Op::Intact` can answer true: until then its tests would only be in the way.
+        ir::natives::module(&mut program, false);
         ir::attempts::module(&mut program);
         ir::branches::module(&mut program);
         ir::copies::module(&mut program);

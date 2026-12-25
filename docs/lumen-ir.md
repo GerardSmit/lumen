@@ -674,6 +674,17 @@ in its place, on every way to the copy, and read there until then. `fit` gives a
 stay copies, because the lowering looks for them in front of a call: numbers that are arguments, what follows directly
 on a lookup, a new table or a closure for the call, and the last two of a call.
 
+`ir/settled.rs` also knows when a variable has its value. A cell that is made empty and gets its one value later in the same
+function is never found empty by a function that cannot have run by then: nothing but closures and variables that
+are followed had a closure of it, or of a function that can call it. Reads of a constant become that constant there
+(`Settled::ready`), and a call of the one function in it needs no `IsClosure`. `Module::prepare` repeats this, as
+the value of one variable is often computed from others.
+
+`ir/natives.rs` can ask `Op::Intact` once, in front of the lookups of a call of a library function, and share the answer up to the next
+operation that can run code. It is true when every function that `ir::Library` declares in a namespace is there under its
+name, and the namespace under its global. The set-up of the language before the program does not count as a change of names
+that it leaves as declared. An output says whether it keeps that answer; without it each call tests what it found.
+
 `ir/branches.rs` runs before and after those two, for native output. A branch tells what a register holds on both ways: nil, null,
 a hole, something that counts as true. Later tests of that go one way. The tests for missing arguments in bodies
 that were put in place of calls go where the value cannot be a hole. A test that only the next branch reads becomes part of it,

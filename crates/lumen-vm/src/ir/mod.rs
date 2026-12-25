@@ -495,7 +495,14 @@ impl Module {
     /// Drop what cannot run, check the module and simplify it.
     pub fn prepare(&mut self) -> Result<(), String> {
         self.check()?;
-        settled::constants(self);
+        // What is computed from constants can be the one value of another variable.
+        for _ in 0..3 {
+            let changed = settled::constants(self);
+            let stores = |f: &Function| f.code.iter().any(|i| matches!(i.op, Op::SetCell { .. }));
+            let again: Vec<FuncId> = changed.into_iter().filter(|&id| stores(&self.functions[id])).collect();
+            if again.is_empty() { break; }
+            for id in again { opt::function(self, id)?; }
+        }
         opt::module(self);
         each(self.functions.iter_mut(), |f| prune::reachable(f).map(|reached| prune::function(f, &reached))).into_iter().collect()
     }
