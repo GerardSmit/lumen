@@ -92,6 +92,8 @@ pub(super) fn define(
                 vec![Val::NULL; f.values.len()]
             },
             abi,
+            regions: Regions::of(api, module.context),
+            little: module.little_endian(),
             locals: &module.locals,
         };
         cx.fun = if declared != Val::NULL { declared } else {
@@ -176,6 +178,32 @@ pub(super) fn declare(module: &Module, symbol: &CString, sig: &Signature, abi: &
     }
 }
 
+/// The alias classes that are apart from each other, as LLVM describes them (`!tbaa`).
+struct Regions {
+    kind: u32,
+    tags: [(AliasClass, Val); 3],
+}
+
+impl Regions {
+    // SAFETY: `context` is alive.
+    unsafe fn of(api: &Api, context: Context) -> Self {
+        let text = |s: &str| (api.LLVMMDStringInContext2)(context, s.as_ptr().cast(), s.len());
+        let node = |parts: &mut [Metadata]| (api.LLVMMDNodeInContext2)(context, parts.as_mut_ptr(), parts.len());
+        let zero = (api.LLVMValueAsMetadata)((api.LLVMConstInt)((api.LLVMIntTypeInContext)(context, 64), 0, 0));
+        let root = node(&mut [text("lumen")]);
+        let tags = [(AliasClass::FRAME, "frame"), (AliasClass::HEAP, "heap"), (AliasClass::OTHER, "other")].map(|(class, name)| {
+            let ty = node(&mut [text(name), root, zero]);
+            (class, (api.LLVMMetadataAsValue)(context, node(&mut [ty, ty, zero])))
+        });
+        Self { kind: (api.LLVMGetMDKindIDInContext)(context, c"tbaa".as_ptr(), 4), tags }
+    }
+
+    // SAFETY: `access` is a load or store of the context.
+    unsafe fn mark(&self, api: &Api, access: Val, class: AliasClass) {
+        if let Some((_, tag)) = self.tags.iter().find(|(c, _)| *c == class) { (api.LLVMSetMetadata)(access, self.kind, *tag); }
+    }
+}
+
 struct Lower<'a> {
     api: &'static Api,
     f: &'a Function,
@@ -192,6 +220,9 @@ struct Lower<'a> {
     alignments: Vec<u32>,
     contract: &'a super::contract::Contract,
     abi: &'a Abi,
+    regions: Regions,
+    /// See [`Module::little_endian`].
+    little: bool,
     locals: &'a std::collections::BTreeMap<u32, (Signature, Abi)>,
 }
 
@@ -280,7 +311,8 @@ impl Lower<'_> {
             }
             #[cfg(feature = "loop-simd")]
             plan.begin(self, block);
-            for &inst in &data.insts {
+            let mut skipped = None;
+            for (at, &inst) in data.insts.iter().enumerate() {
                 if self.scope != Metadata::NULL {
                     let site = f.position(inst);
                     let location = if site.line == 0 {
@@ -295,7 +327,10 @@ impl Lower<'_> {
                 if plan.emit(self, block, inst) {
                     continue;
                 }
-                self.instruction(f.inst(inst), f.results(inst))?;
+                if skipped == Some(inst) { continue; }
+                skipped = self.pair(f, block, at)?;
+                if skipped.is_some() { continue; }
+                self.instruction(inst, f.inst(inst), f.results(inst))?;
             }
             // TrapIf can split a block, so use the actual terminator's block.
             ends[block.index()] = (api.LLVMGetInsertBlock)(self.b);
@@ -485,7 +520,28 @@ impl Lower<'_> {
         }
     }
 
-    unsafe fn instruction(&mut self, inst: &InstData, out: &[Value]) -> Result<(), String> {
+    /// Store the halves of 8 bytes that instruction `at` of `block` and the next one write as one. A later load
+    /// of all 8 gets them from that store at once, which it does not from two. Returns the second.
+    unsafe fn pair(&self, f: &Function, block: Block, at: usize) -> Result<Option<Inst>, String> {
+        let insts = &f.blocks[block.index()].insts;
+        let [Some(&first), Some(&second)] = [insts.get(at), insts.get(at + 1)] else { return Ok(None) };
+        let half = |i: Inst| match *f.inst(i) {
+            InstData::Store { kind: MemKind::I32, addr, value, offset } => Some((addr, value, offset)),
+            _ => None,
+        };
+        let (Some((addr, low, offset)), Some((same, high, next))) = (half(first), half(second)) else { return Ok(None) };
+        let flags = (f.mem_flags(first), f.mem_flags(second));
+        if !self.little || addr != same || offset.checked_add(4) != Some(next) || flags.0 != flags.1 { return Ok(None); }
+        let wide = |v| self.cast(op::ZEXT, self.v(v), self.int(64));
+        let high = self.bin(op::SHL, wide(high), self.iconst(64, 32));
+        let both = self.bin(op::OR, wide(low), high);
+        let store = (self.api.LLVMBuildStore)(self.b, both, self.address(addr, offset));
+        (self.api.LLVMSetAlignment)(store, self.alignment(addr, i64::from(offset)));
+        self.regions.mark(self.api, store, flags.0.class);
+        Ok(Some(second))
+    }
+
+    unsafe fn instruction(&mut self, i: Inst, inst: &InstData, out: &[Value]) -> Result<(), String> {
         use InstData::*;
         let api = self.api;
         let b = self.b;
@@ -563,6 +619,7 @@ impl Lower<'_> {
                 let load =
                     (api.LLVMBuildLoad2)(b, self.mem_type(kind), self.address(addr, offset), ANON);
                 (api.LLVMSetAlignment)(load, self.alignment(addr, i64::from(offset)));
+                self.regions.mark(api, load, self.f.mem_flags(i).class);
                 self.cast(
                     if kind.is_signed() { op::SEXT } else { op::ZEXT },
                     load,
@@ -578,6 +635,7 @@ impl Lower<'_> {
                 let v = self.cast(op::TRUNC, self.v(value), self.mem_type(kind));
                 let store = (api.LLVMBuildStore)(b, v, self.address(addr, offset));
                 (api.LLVMSetAlignment)(store, self.alignment(addr, i64::from(offset)));
+                self.regions.mark(api, store, self.f.mem_flags(i).class);
                 return Ok(());
             }
             SymbolAddr { id } if self.contract.callbacks.contains_key(&id) => {

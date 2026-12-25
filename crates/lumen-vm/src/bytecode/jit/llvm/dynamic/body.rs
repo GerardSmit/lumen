@@ -25,6 +25,7 @@ fn counted(first: u32, args: &Args) -> (u32, u32) {
     if args.open { (0, first + count) } else { (count + 1, 0) }
 }
 
+mod added;
 mod bitwise;
 pub(super) mod borrowed;
 mod cells;
@@ -116,6 +117,8 @@ struct Lower<'a, 'f, 'p> {
     initializer: bool,
     /// Ordered pool indices used by constant runs in this function.
     literals: Vec<u8>,
+    /// There is no activation: see [`quick`].
+    frameless: bool,
 }
 
 /// What the analysis of a function lets its lowering do.
@@ -207,7 +210,7 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
         build, sites, f: p, pc: 0, b, refs: Refs::new(), unit, ctx, base, rules, scratch: registers as u32, record_base, iterators, ranges, loops,
         typed: typed.iter().flat_map(|t| t.entries()).collect(), returns: vec![], known: BTreeMap::new(), spellings: BTreeMap::new(),
         blocks, pads: BTreeMap::new(), raised: BTreeMap::new(), exits: vec![], ended: None, overlay: None, flow, state: 0, out: 0, resumes: vec![],
-        ends, returned: None, clean, preheaders: BTreeMap::new(), large: p.code.len() > LARGE, literals: vec![],
+        ends, returned: None, clean, preheaders: BTreeMap::new(), large: p.code.len() > LARGE, literals: vec![], frameless: false,
     };
     // Where control falls from the previous instruction.
     let mut falls = None;
@@ -249,6 +252,11 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
         l.b.jump(to, &[]);
     }
     let quick = typed.map(|t| l.typed_body(t, &labels)).transpose()?;
+    let general = quick.unwrap_or(l.blocks[&first]);
+    let begin = match sites.get(&(unit, twin::ENTRY)) {
+        Some(site) => l.enter_twin(site, first, general)?,
+        None => general,
+    };
     l.rules = l.build.ir.function_rules(p);
     if let (Some(block), Some(h)) = (l.ended, p.frame_handler) {
         (l.state, l.out) = (frame, frame);
@@ -279,12 +287,49 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
     l.b.switch_to_block(entry);
     // Both the runtime and direct call helpers restore the caller's rule set.
     if uniform_rules { l.write_rules(rules)?; }
-    let first = quick.unwrap_or(l.blocks[&first]);
-    dispatch(&mut l.b, at, first, &l.resumes);
+    dispatch(&mut l.b, at, begin, &l.resumes);
     l.finish_literals()?;
     super::bits::share_reductions(l.build, &mut l.b, &mut l.refs)?;
     l.finish();
     Ok((f, registers))
+}
+
+/// The signature of an [`abi::Callee::quick`] entry.
+pub(super) fn quick_signature() -> lumen_codegen::Signature {
+    lumen_codegen::Signature::new(vec![Type::I64, Type::I64], vec![Type::I32])
+}
+
+/// The [`abi::Callee::quick`] entry of a function that has a twin for whoever enters it.
+pub(super) fn quick(build: &mut Build<'_>, sites: &Sites, unit: u32) -> Result<Option<Function>, String> {
+    let Some(site) = sites.get(&(unit, twin::ENTRY)) else { return Ok(None) };
+    let p = &build.ir.functions[unit as usize];
+    let flow = Flow::of(p)?;
+    let ends = ir::live::Ends::of(p);
+    let first = flow.entry();
+    let mut f = Function::new(&format!("{} quick", p.name), quick_signature());
+    let mut b = FunctionBuilder::new(&mut f);
+    let entry = b.create_entry_block();
+    let (ctx, base) = (b.block_params(entry)[0], b.block_params(entry)[1]);
+    let rules = build.ir.rules_at(p, first.1);
+    let mut l = Lower {
+        initializer: false, owners: owners::Owners::of(build.ir, p, &build.types[unit as usize], &ends, std::iter::empty()), limbs: false,
+        uniform_rules: true, streams: BTreeMap::new(), scans: BTreeMap::new(), numeric: BTreeMap::new(),
+        build, sites, f: p, pc: first.1, b, refs: Refs::new(), unit, ctx, base, rules, scratch: p.regs as u32, record_base: None,
+        iterators: BTreeMap::new(), ranges: BTreeMap::new(), loops: vec![], typed: BTreeSet::new(), returns: vec![], known: BTreeMap::new(),
+        spellings: BTreeMap::new(), blocks: BTreeMap::new(), pads: BTreeMap::new(), raised: BTreeMap::new(), exits: vec![], ended: None,
+        overlay: None, flow, state: first.0, out: first.0, resumes: vec![], ends, returned: None, clean: Default::default(),
+        preheaders: BTreeMap::new(), large: false, literals: vec![], frameless: true,
+    };
+    let (slow, done) = (l.b.create_block(), l.b.create_block());
+    l.scalar_call(site, 0, 0, (slow, done), &[])?;
+    l.b.switch_to_block(done);
+    let tag = l.int(site.result.tag().ok_or("an entry without a scalar result")?);
+    l.b.ret(&[tag]);
+    l.b.switch_to_block(slow);
+    let none = l.int(abi::NO_RESULT);
+    l.b.ret(&[none]);
+    l.finish();
+    Ok(Some(f))
 }
 
 /// Resume ids start at one. Rotate the raised bit into the low bit to
@@ -620,6 +665,23 @@ impl Lower<'_, '_, '_> {
         Ok(())
     }
 
+    /// Try the function's own twin where an ordinary call enters the body, before anything ran, and
+    /// return as a body does when it succeeds. A caller that knows the function calls the twin
+    /// itself; this serves every other one. `general` runs the function otherwise.
+    fn enter_twin(&mut self, site: &twin::Site, start: Node, general: Block) -> Result<Block, String> {
+        let (begin, done) = (self.b.create_block(), self.b.create_block());
+        (self.state, self.out, self.pc) = (start.0, start.0, start.1);
+        self.rules = self.build.ir.rules_at(self.f, self.pc);
+        self.b.switch_to_block(begin);
+        self.known.clear();
+        self.scalar_call(site, 0, 0, (general, done), &[])?;
+        self.b.switch_to_block(done);
+        self.known.clear();
+        let exit = self.returned_exit();
+        self.b.jump(exit, &[]);
+        Ok(begin)
+    }
+
     fn environment_word(
         &mut self, root: Environment<'_>, children: &[Value], parent: Option<u32>,
         index: u32, by_value: bool, slow: Block,
@@ -693,7 +755,16 @@ impl Lower<'_, '_, '_> {
         // representation of these arguments. Its word may be stale.
         let machine = |r: u32, k: Kind| promoted.iter().find_map(|&(reg, kind, v)|
             (r == reg && k == kind && k.tag().is_some()).then_some(v));
-        let function = if let Some((index, by_value)) = site.pack.as_ref().and_then(|p| p.capture) {
+        let function = if site.entry {
+            Some(self.running_at())
+        } else if let Some((on, at)) = site.pack.as_ref().and_then(|p| p.method) {
+            // The lookup and the call check the receiver once. The record or the receiver's own
+            // slot keeps the function while the pure call borrows it.
+            let site = self.build.field_site(self.unit, at);
+            let view = self.view(on, slow);
+            self.even(view, true, slow);
+            Some(borrowed::called_word(&mut self.b, self.ctx, view, site, slow))
+        } else if let Some((index, by_value)) = site.pack.as_ref().and_then(|p| p.capture) {
             let at = self.capture(index, slow);
             let word = if by_value { at } else { self.cell_word(at, slow) };
             Some(word)
@@ -855,17 +926,55 @@ impl Lower<'_, '_, '_> {
         Ok(())
     }
 
+    /// Whether nothing reads the receiver in the register before the callee `a` after this call, so
+    /// that the call may hand it over. An error that names the callee can show its receiver.
+    fn receiver_ends(&self, a: u32) -> bool {
+        let (Op::Call { receiver: Some(r), .. } | Op::TailCall { receiver: Some(r), .. }) = &self.f.code[self.pc].op else { return false };
+        *r + 1 == a as usize && self.ends.ends(self.pc, *r) && !self.rules.has(Rules::NAMES_CALLEES)
+    }
+
     /// A call through the service, by a call site that keeps its callee when the arguments are
     /// fixed and one result is wanted or none.
     fn plain_call(&mut self, a: u32, b: u32, c: u32, site: u32, hands: bool) -> Result<(), String> {
         if b - 1 > direct::ARGS || self.cold() { return self.call(Service::CallSite, a, b, c, site); }
-        // The helper enters the closure the site learned, see `direct`.
+        // The helper enters every plain closure that takes these arguments, see `direct`.
         self.record_rules()?;
-        let f = direct::helper(self.build, &mut self.b, &mut self.refs, b - 1, hands, c & abi::RECEIVER != 0)?;
+        let receives = c & abi::RECEIVER != 0;
+        let f = if receives && self.calls_builtin(a) {
+            super::native::helper(self.build, &mut self.b, &mut self.refs, b - 1, hands)?
+        } else {
+            let receiver = if !receives {
+                direct::Receiver::None
+            } else if self.receiver_ends(a) {
+                direct::Receiver::Moved
+            } else {
+                direct::Receiver::Copied
+            };
+            direct::helper(self.build, &mut self.b, &mut self.refs, b - 1, hands, receiver)?
+        };
         let args = [self.ctx, self.base, self.int(a), self.int(c), self.int(site)];
         let status = self.b.call_fn(f, &args)[0];
         self.known.clear();
         self.after(Service::CallSite, status)
+    }
+
+    /// Whether the callee in `a` was just read under a name that suggests a built-in which compiled
+    /// code runs itself. Only a hint: the helper it chooses takes every callee.
+    fn calls_builtin(&self, a: u32) -> bool {
+        let mut callee = a as Reg;
+        for inst in self.f.code[..self.pc].iter().rev().take(64) {
+            match &inst.op {
+                Op::GetField { dst, name: Const::Text(name), called: true, .. } | Op::Method { dst, name: Const::Text(name), .. }
+                    if *dst == callee => return super::native::leads(self.build.ir, name),
+                Op::Copy { dst, src } if *dst == callee => callee = *src,
+                op => {
+                    let mut replaced = false;
+                    op.visit(&mut |r, writes| replaced |= writes && r == callee);
+                    if replaced { return false; }
+                }
+            }
+        }
+        false
     }
 
     /// `R(a)` constructed with the `b - 1` arguments from `a + 1`, through the helper that enters
@@ -1706,7 +1815,8 @@ impl Lower<'_, '_, '_> {
         }
         let view = self.view(on, slow);
         self.even(view, true, slow);
-        let record = self.method_record(view, site, offset_of!(abi::Method, passes), false, slow);
+        // A map keeps the methods of its kind by its version.
+        let record = self.method_record(view, site, offset_of!(abi::Method, passes), true, slow);
         let field = |f: usize| f as i32;
         // Own the function before the receiver's store can release anything.
         let at = field(offset_of!(abi::Method, function));
@@ -1850,6 +1960,10 @@ impl Lower<'_, '_, '_> {
     /// The address of the word of the running function in its activation.
     fn running_at(&mut self) -> Value {
         use std::mem::{offset_of, size_of};
+        if self.frameless {
+            let word = self.b.iconst(Type::I64, i64::from(abi::WORD_BYTES));
+            return self.b.binary(Bin::Isub, self.base, word);
+        }
         let stack = self.b.load(MemKind::I64, self.ctx, 0);
         let depth = self.b.load(MemKind::I64, stack, offset_of!(abi::CallStack, depth) as i32);
         let frames = self.b.load(MemKind::I64, stack, offset_of!(abi::CallStack, frames) as i32);
@@ -1948,8 +2062,15 @@ impl Lower<'_, '_, '_> {
         let at = self.cached_slot(on, site, true, slow);
         self.store_scalar(at, src, slow);
         self.or(slow, |l| {
+            let added = l.add_field(src, on, site)?;
+            let (ask, done) = (l.b.create_block(), l.b.create_block());
+            l.b.brif(added, done, &[], ask, &[]);
+            l.b.switch_to_block(ask);
             let scratch = l.request_field(site);
-            l.call(Service::SetField, src, on, scratch, name)
+            l.call(Service::SetField, src, on, scratch, name)?;
+            l.b.jump(done, &[]);
+            l.b.switch_to_block(done);
+            Ok(())
         })
     }
 
@@ -2505,8 +2626,10 @@ impl Lower<'_, '_, '_> {
         self.b.switch_to_block(block);
         self.known.clear();
         let size = self.scratch + abi::SCRATCH;
-        if size <= 12 {
-            let counted = self.any_counted(1..size);
+        // A register that no write ever leaves a reference in needs its NIL but no test.
+        let held: Vec<u32> = (1..size).filter(|&r| !self.clean.plain(r as usize)).collect();
+        if size <= 16 && held.len() < 12 {
+            let counted = self.any_counted(held.into_iter());
             let (each, plain) = (self.b.create_block(), self.b.create_block());
             self.b.brif(counted, each, &[], plain, &[]);
             self.b.switch_to_block(plain);
@@ -2643,6 +2766,11 @@ impl Lower<'_, '_, '_> {
             Kind::Nil => (MemKind::I64, self.b.iconst(Type::I64, 0)),
             _ => return Err("unsupported numeric result".into()),
         };
+        if self.frameless {
+            let stack = self.b.load(MemKind::I64, self.ctx, 0);
+            self.b.store(kind, stack, bits, std::mem::offset_of!(abi::CallStack, result) as i32);
+            return Ok(());
+        }
         self.store(dst, tag, kind, bits)
     }
 
@@ -2802,6 +2930,7 @@ impl Lower<'_, '_, '_> {
             let receiver = match &site.pack { Some(p) => p.receiver, None => function.checked_sub(1) };
             let words: Vec<_> = promoted.iter().copied().filter(|&(r, k, _)| {
                 r == function || (site.passes && receiver == Some(r))
+                    || site.pack.as_ref().and_then(|p| p.method).is_some_and(|(on, _)| on == r)
                     || (self.rules.has(Rules::FIELD_ROLES) && count > 1 && r == function + 1)
                     || site.unpack.as_ref().and_then(|u| u.called).is_some_and(|read| read.on == r)
                     || typed::needs_word(r, k, &site.args, &site.inputs)

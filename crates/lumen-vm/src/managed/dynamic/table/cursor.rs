@@ -377,19 +377,31 @@ impl Context {
     /// The fields are data, their insertion order is already the language's
     /// order, and neither getters nor target setters run. Clone each value
     /// into new storage. Only the immutable shape is shared.
-    fn t_spread_slots(&self, target: &Value, source: &Value) -> bool {
+    pub(in crate::managed::dynamic) fn t_spread_slots(&self, target: &Value, source: &Value) -> bool {
         if source.same(target) || self.rules().has(Rules::NIL_REMOVES) { return false; }
         let fixed = source.read_table(|t| {
             if t.kind != abi::OBJECT || !t.map.is_empty() || !t.hidden.is_empty() || t.weak != 0
                 || !t.keys.is_nil() || !t.items.is_empty() { return None; }
             let f = t.fixed.as_ref()?;
             if !f.shape.grows() || f.slots.is_empty() || f.slots.iter().any(|v| v.tag() == abi::HOLE) { return None; }
-            for key in &f.shape.names {
-                let text = self.text_of(key)?;
-                if text.bytes().first() == Some(&0) || index_of(text.bytes()).is_some()
-                    || super::super::text::is_symbol(key) { return None; }
-            }
-            Fixed::filled(f.shape.clone(), f.slots.iter().cloned())
+            let ordinary = match f.shape.spreads.get() {
+                Some(known) => known,
+                None => {
+                    let mut all = true;
+                    for key in &f.shape.names {
+                        let text = self.text_of(key)?;
+                        all &= text.bytes().first() != Some(&0) && index_of(text.bytes()).is_none()
+                            && !super::super::text::is_symbol(key);
+                    }
+                    f.shape.spreads.set(Some(all));
+                    all
+                }
+            };
+            if !ordinary { return None; }
+            // A copy mostly gets another field right after.
+            let mut fixed = Fixed::with_room(f.shape.clone(), (f.slots.len() + 2) & !1)?;
+            fixed.slots.extend(f.slots.iter().cloned());
+            Some(fixed)
         }).flatten();
         let Some(fixed) = fixed else { return false };
         target.add_to_table(|t| {

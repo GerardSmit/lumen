@@ -133,7 +133,7 @@ impl Context {
 
     /// Whether `v` is NIL or an instance whose slots start with `names`.
     fn t_fits_layout(&self, v: &Value, names: &[Value]) -> bool {
-        v.is_nil() || v.read_table(|t| t.instance_shape().cloned()).flatten().is_some_and(|shape| {
+        v.is_nil() || v.read_table(Table::instance_shape).flatten().is_some_and(|shape| {
             shape.names.len() >= names.len() && names.iter().zip(shape.names.iter()).all(|(x, y)| x.same(y) || self.identical(x, y))
         })
     }
@@ -153,7 +153,7 @@ impl Context {
 
     /// Give a new instance the slots of the class `from`, when that has a shape.
     pub(in crate::managed::dynamic) fn t_give_slots(&self, object: &Value, from: &Value) -> Res<()> {
-        let Some(shape) = from.read_table(|t| t.shape().cloned()).flatten() else { return Ok(()) };
+        let Some(shape) = from.read_table(Table::shape).flatten() else { return Ok(()) };
         if object.read_table(|t| t.shape().is_some()) != Some(false) { return Ok(()); }
         let fixed = self.t_born_slots(shape)?;
         object.with_table(|t| t.use_fixed(fixed));
@@ -168,6 +168,25 @@ impl Context {
             Some(fixed) => Ok(fixed),
             None => self.exhausted(),
         }
+    }
+
+    /// A new object of the class `class` that inherits from `proto`, with the slots and flags the
+    /// class gives. Without a layout it can take `room` fields before it needs more memory.
+    pub(in crate::managed::dynamic) fn t_born(&self, class: &Value, proto: &Value, room: usize) -> Res<Value> {
+        let (layout, inherited) = class.read_table(|t| (t.shape(), t.flags & (CLOSED | BOXED))).unwrap_or((None, 0));
+        let mut table = match (&layout, self.t_root(abi::OBJECT)) {
+            (Some(shape), _) => {
+                let count = shape.names.len();
+                let mut table = self.fielded_table(abi::OBJECT, shape, count)?;
+                table.fill((0..count).map(|_| Value::NIL));
+                table
+            }
+            (None, Some(root)) => self.fielded_table(abi::OBJECT, root, room)?,
+            (None, None) => self.boxed(Table::new(abi::OBJECT))?,
+        };
+        table.proto = proto.clone();
+        table.flags = inherited;
+        self.new_boxed_table(table)
     }
 }
 
@@ -248,8 +267,10 @@ service! {
     }
 
     fn lumen_d1_set_field(ctx, r, a, b, c, imm) {
-        let value = match r.peek(b, |on| ctx.t_add_step(on, ctx.constant(imm), r.get(a))) {
-            Ok(()) => { fill_site(ctx, &r, c, None); return Ok(()); }
+        let site = requested_site(&r, c);
+        let value = match r.peek(b, |on| ctx.t_add_step(on, ctx.constant(imm), r.get(a), site)) {
+            // What the site learned about replacing the field still holds for the shapes it names.
+            Ok(()) => { if c != 0 { r.set(c, Value::NIL); } return Ok(()); }
             Err(value) => value,
         };
         let value = match r.peek(b, |on| ctx.t_write_site(on, ctx.constant(imm), value)) {
@@ -258,7 +279,7 @@ service! {
         };
         fill_site(ctx, &r, c, None);
         let (on, name) = (r.get(b), ctx.constant(imm).clone());
-        let value = match ctx.t_add_known(&on, &name, value) {
+        let value = match ctx.t_add_known(&on, &name, value, site) {
             Ok(done) => return done,
             Err(value) => value,
         };
@@ -394,11 +415,11 @@ service! {
                 set
             }
             abi::MAP | abi::OBJECT if c == 0 && room > 0 => {
-                let fixed = match ctx.t_root(imm) {
-                    Some(root) => match Fixed::grown(root, room) { Some(fixed) => Some(fixed), None => return ctx.exhausted() },
-                    None => None,
+                let table = match ctx.t_root(imm) {
+                    Some(root) => ctx.fielded_table(imm, root, room)?,
+                    None => ctx.boxed(Table::new(imm))?,
                 };
-                ctx.new_table_with(imm, |t| if let Some(fixed) = fixed { t.use_fixed(fixed) })?
+                ctx.new_boxed_table(table)?
             }
             abi::MAP | abi::OBJECT | abi::CLASS => 'made: {
                 if let Some(table) = ctx.t_new_shaped(imm, c as usize, &r, b)? {
@@ -426,7 +447,7 @@ service! {
 
     fn lumen_d1_use_layout(ctx, r, a, b, c, imm) {
         let shape = ctx.t_layout_shape(imm)?;
-        let fixed = Fixed { shape, slots: Vec::new() };
+        let fixed = Fixed::bare(&shape);
         match r.peek(a, |class| class.with_table(|t| t.use_fixed(fixed))) {
             Some(()) => Ok(()),
             None => ctx.raise(abi::TYPE),
@@ -502,7 +523,14 @@ service! {
     }
 
     fn lumen_d1_define(ctx, r, a, b, c, imm) {
-        ctx.t_define(&r.get(a), &r.get(b), r.get(c), imm != 0)
+        let mut value = r.get(c);
+        if imm != 0 {
+            value = match r.peek(a, |on| r.peek(b, |key| ctx.t_define_step(on, key, value))) {
+                Ok(()) => return Ok(()),
+                Err(v) => v,
+            };
+        }
+        ctx.t_define(&r.get(a), &r.get(b), value, imm != 0)
     }
 
     fn lumen_d1_instance_of(ctx, r, a, b, c, imm) {
@@ -773,6 +801,66 @@ mod field_site_tests {
                 if !layout { assert_eq!(ctx.state().methods.borrow()[0].slot, 0); }
             });
         }
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn a_store_that_adds_its_field_tells_the_site_the_step() {
+        with_names(Rules::FIELDS_ARE_KEYS.with(Rules::TEXT_KEYS), &["first", "second"], |ctx| {
+            let proto = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let on = ctx.new_object_with(abi::OBJECT, &proto).unwrap();
+            let mut regs = [Value::int(4), on.clone(), Value::NIL];
+            for name in [0, 1] {
+                regs[2] = Value::plain(Word::field_site(name + 1));
+                let raw = ctx as *const Context as *mut Context;
+                // SAFETY: registers 0 to 2 and both names are valid.
+                assert_eq!(unsafe { lumen_d1_set_field(raw, regs.as_mut_ptr().cast(), 0, 1, 2, name) }, crate::aot_abi::OK);
+                assert!(regs[2].is_nil());
+            }
+            let last = on.read_table(|t| t.shape_at(1)).flatten().unwrap();
+            let sites = ctx.state().methods.borrow();
+            assert_eq!((sites[1].slot, sites[1].function.tag(), sites[1].function.word().aux), (0, abi::NIL, 2));
+            assert_eq!((sites[1].function.word().bits, sites[1].key), (last, table::proto_key(&proto)));
+            assert_eq!(sites[1].shape, sites[0].function.word().bits);
+            // Room is offered only while nothing has to hear of a new field.
+            let room = |v: &Value| v.read_table(|t| (t.direct.grown != 0, t.direct.field_room >= 2)).unwrap();
+            assert_eq!(room(&on), (true, true));
+            for flag in [CLOSED, READONLY, SEALED, WATCHED] {
+                on.with_table(|t| t.flags |= flag).unwrap();
+                assert_eq!(room(&on), (false, false));
+                on.with_table(|t| t.flags &= !flag).unwrap();
+            }
+            assert_eq!(room(&on), (true, true));
+        });
+    }
+
+    #[test]
+    fn a_table_of_a_dead_object_brings_the_next_one_only_its_room() {
+        with_names(Rules::FIELDS_ARE_KEYS.with(Rules::TEXT_KEYS), &["first", "second"], |ctx| {
+            let child = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let owners = child.payload().unwrap().strong();
+            let mut pair = [ctx.constant(0).clone(), child.clone()];
+            // SAFETY: the registers are one complete pair.
+            let regs = unsafe { Regs::new(pair.as_mut_ptr().cast()) };
+            let make = |kind| ctx.t_new_shaped(kind, 1, &regs, 0).unwrap().unwrap();
+            let old = make(abi::OBJECT);
+            old.with_table(|t| { t.proto = child.clone(); t.flags = CLOSED; t.labels = (3, 4); }).unwrap();
+            old.read_table(|t| t.note_lack(5)).unwrap();
+            drop(old);
+            assert_eq!(child.payload().unwrap().strong(), owners + 1);
+            let new = make(abi::MAP);
+            new.read_table(|t| {
+                assert_eq!((t.kind, t.flags, t.labels, t.lacks()), (abi::MAP, 0, (0, 0), 0));
+                assert!(t.proto.is_nil());
+                assert_eq!(t.entries(), 1);
+            }).unwrap();
+            assert!(ctx.raw_get(&new, ctx.constant(0)).unwrap().unwrap().same(&child));
+            assert!(ctx.raw_get(&new, ctx.constant(1)).unwrap().is_none());
+            // A table that holds more than fields goes away as a whole.
+            new.with_table(|t| t.items.push(Value::int(1))).unwrap();
+            drop(new);
+            assert_eq!(child.payload().unwrap().strong(), owners + 1);
+        });
     }
 
     #[test]

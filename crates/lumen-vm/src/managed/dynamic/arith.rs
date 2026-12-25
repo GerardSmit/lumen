@@ -82,6 +82,18 @@ pub(super) fn mix(x: u64) -> u64 {
     x ^ (x >> 32)
 }
 
+/// The hash of a double as a key. Most doubles a program uses end in zero bits, which a product keeps
+/// zero, so the high half takes part in the low one first.
+fn float_hash(rules: Rules, f: f64) -> u64 {
+    if f == 0.0 { return mix(0); }
+    if f.is_nan() { return mix(0x7ff8_0000_0000_0000); }
+    if rules.has(Rules::NUMERIC_KEYS_UNIFY) {
+        if let Some(i) = exact_i64(f) { return mix(i as u64); }
+    }
+    let bits = f.to_bits();
+    mix(bits ^ bits >> 32 ^ 0x5555)
+}
+
 /// Power by squaring. The exact result is None when it leaves 64 bits.
 fn int_pow(base: i64, exp: u64) -> (Option<i64>, i64) {
     let (mut exact, mut wrapped) = (Some(1i64), 1i64);
@@ -581,6 +593,7 @@ impl Context {
     pub(super) fn hash(&self, v: &Value) -> Res<u64> {
         let rules = self.rules();
         if matches!(v.tag(), abi::INT | abi::INT32) { return Ok(mix(v.word().bits)); }
+        if v.tag() == abi::NUM { return Ok(float_hash(rules, f64::from_bits(v.word().bits))); }
         #[cfg(feature = "aot-bigint")]
         if let Some(h) = self.big_hash(v) { return Ok(h); }
         #[cfg(feature = "aot-buffer")]
@@ -615,13 +628,7 @@ impl Context {
         }
         Ok(match self.plain_number(v) {
             Some(n) if n.is_int() => mix(n.int() as u64),
-            Some(n) => {
-                let f = n.float();
-                if f == 0.0 { mix(0) }
-                else if f.is_nan() { mix(0x7ff8_0000_0000_0000) }
-                else if rules.has(Rules::NUMERIC_KEYS_UNIFY) && exact_i64(f).is_some() { mix(f as i64 as u64) }
-                else { mix(f.to_bits() ^ 0x5555) }
-            }
+            Some(n) => float_hash(rules, n.float()),
             None => mix(u64::from(v.tag()) << 56 ^ v.word().bits),
         })
     }

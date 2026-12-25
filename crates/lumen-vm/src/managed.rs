@@ -113,6 +113,17 @@ unsafe impl GcPayload for Payload {
         self.kind = Kind::Empty;
     }
 
+    /// The table of an object with nothing but fields is emptied for the next object.
+    #[cfg(feature = "aot-dynamic")]
+    #[inline(always)]
+    unsafe fn drop_in_box(this: *mut Self, _later: impl FnMut(Gc<Self>)) -> bool {
+        // SAFETY: the caller gives a dying payload up. No other part of it needs a drop.
+        let Kind::Dynamic(dynamic::Object::Table(table)) = &(*this).kind else { return false };
+        if !table.recyclable() { return false; }
+        dynamic::Table::retire(ptr::read(table));
+        true
+    }
+
     #[cfg(feature = "aot-dynamic")]
     fn sweep_weak(&mut self, is_garbage: impl FnMut(&GcBox<Self>) -> bool) {
         if let Kind::Dynamic(dynamic::Object::Table(table)) = &mut self.kind { table.sweep_weak(is_garbage); }
@@ -164,6 +175,9 @@ pub struct Context {
     dynamic: core::cell::OnceCell<Box<dynamic::State>>,
     #[cfg(feature = "aot-dynamic")]
     pace: Cell<(usize, usize)>,
+    /// Emptied tables for new objects. Every object of the heap is gone before this is.
+    #[cfg(feature = "aot-dynamic")]
+    spares: dynamic::Spares,
     /// The host sink. Outlives the open module, which a host may set it before.
     #[cfg(feature = "aot-dynamic")]
     output: Cell<Option<dynamic::Output>>,
@@ -202,18 +216,24 @@ impl Context {
 
     #[cfg(any(feature = "aot-array", feature = "aot-record", feature = "aot-string", feature = "aot-table"))]
     fn allocate(&self, _length: u32, size: usize) -> Result<Gc<Payload>, u32> {
-        if self.owners.get() == u32::MAX || self.heap.live_objects() >= i64::from(self.limits.0)
-            || size > inline::MAX_BYTES
-        {
-            return Err(self.fail(RESOURCE, ALLOCATION));
-        }
-        let payload = Payload {
+        self.place(Payload {
             #[cfg(feature = "aot-dynamic")]
             view: dynamic::no_view(),
             scratch: GcScratch::new(), kind: Kind::Empty,
             #[cfg(any(feature = "aot-array", feature = "aot-table", feature = "aot-call"))]
             length: _length,
-        };
+        }, size)
+    }
+
+    /// Move a payload into a slot with `size` bytes behind it.
+    #[cfg(any(feature = "aot-array", feature = "aot-record", feature = "aot-string", feature = "aot-table"))]
+    #[inline]
+    fn place(&self, payload: Payload, size: usize) -> Result<Gc<Payload>, u32> {
+        if self.owners.get() == u32::MAX || self.heap.live_objects() >= i64::from(self.limits.0)
+            || size > inline::MAX_BYTES
+        {
+            return Err(self.fail(RESOURCE, ALLOCATION));
+        }
         let object = self.heap.try_alloc_inline(payload, size, self.limits.1)
             .map_err(|_| self.fail(RESOURCE, ALLOCATION))?;
         #[cfg(feature = "aot-observe")]
@@ -294,6 +314,8 @@ pub extern "C" fn lumen_v1_context_new(max_live: u32, max_chunks: u32) -> *mut C
         dynamic: core::cell::OnceCell::new(),
         #[cfg(feature = "aot-dynamic")]
         pace: Cell::new((0, 0)),
+        #[cfg(feature = "aot-dynamic")]
+        spares: dynamic::Spares::default(),
         #[cfg(feature = "aot-dynamic")]
         output: Cell::new(None),
         #[cfg(feature = "aot-dynamic")]

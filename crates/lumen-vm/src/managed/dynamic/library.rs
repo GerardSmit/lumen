@@ -64,11 +64,20 @@ service! {
                 return Ok(());
             }
         }
-        let args = r.list(ctx, b, c)?;
-        let value = ctx.intrinsic(id, args)?;
+        let value = if c as usize <= super::call::QUICK_ARGS && !takes_list(id) {
+            super::call::with_quick_args(c as usize, |i| r.get(b + i as u32), |args| ctx.intrinsic_with(id, args))?
+        } else {
+            let args = r.list(ctx, b, c)?;
+            ctx.intrinsic(id, args)?
+        };
         r.set(a, value);
         Ok(())
     }
+}
+
+/// Whether an intrinsic keeps the list of its arguments: those of fibers do.
+pub(super) fn takes_list(id: Intrinsic) -> bool {
+    cfg!(feature = "aot-fiber") && matches!(id as u32, 352..=399 | 783..=784 | 795)
 }
 
 /// A named argument of an intrinsic: its position among the arguments, and
@@ -110,6 +119,15 @@ impl Context {
         Ok(value)
     }
 
+    /// [`Context::intrinsic`] on borrowed arguments, for one that does not take a list
+    /// (see [`takes_list`]).
+    pub(super) fn intrinsic_with(&self, id: Intrinsic, args: &[Value]) -> Res<Value> {
+        self.state().spread.set(false);
+        let value = self.dispatch_with(id, args)?;
+        if self.state().spread.take() { self.clear_pack(); }
+        Ok(value)
+    }
+
     /// A register call that can skip building an argument vector. A native
     /// call supplies its destination and result count, unlike an intrinsic op.
     pub(super) fn quick_intrinsic(&self, id: Intrinsic, r: &Regs, at: &[u32], site: Option<(u32, u32)>) -> Option<Res<Value>> {
@@ -124,6 +142,10 @@ impl Context {
             match (id, rest) {
                 (I::GetOwn, &[key]) => return Some(objects::get_own(self, &r.get(on), &r.get(key))),
                 (I::SetOwn, &[key, value]) => return Some(objects::set_own(self, &r.get(on), &r.get(key), r.get(value))),
+                (I::CopyProperties, &[source]) => {
+                    let done = r.peek(on, |target| r.peek(source, |source| self.t_spread_slots(target, source)));
+                    return done.then(|| Ok(r.get(on)));
+                }
                 _ => {}
             }
         }
@@ -157,15 +179,47 @@ impl Context {
             I::Length | I::IsList | I::SetMetatable => None,
             I::MapGet | I::MapGetOr => {
                 if let [key] | [key, _] = rest {
-                    // A plain identity hit cannot run a hash, conversion
-                    // or getter. Take the result's owner before releasing
-                    // the register borrows. Misses may run guest code.
-                    let hit = r.peek(on, |map| r.peek(*key, |k| self.t_object_entry(map, k)));
-                    if let Some(v) = hit { return Some(Ok(unhole(v))); }
+                    // A plain key cannot run a hash, conversion or getter.
+                    // Take the result's owner before releasing the register
+                    // borrows. Anything else may run guest code.
+                    match r.peek(on, |map| r.peek(*key, |k| self.t_quick_entry(map, k, |v| v.cloned()))) {
+                        Some(Some(v)) => return Some(Ok(unhole(v))),
+                        Some(None) => return Some(Ok(rest.get(1).map_or(Value::NIL, |other| r.get(*other)))),
+                        None => {}
+                    }
                 }
                 Some(abi::MAP)
             }
-            I::MapSet | I::MapHas | I::MapSize => Some(abi::MAP),
+            I::MapHas => {
+                if let [key] = rest {
+                    let found = r.peek(on, |map| r.peek(*key, |k| self.t_quick_has(map, k)));
+                    if let Some(found) = found { return Some(Ok(Value::bool(found))); }
+                }
+                Some(abi::MAP)
+            }
+            I::MapSet => {
+                if let [key, value] = rest {
+                    let old = r.peek(on, |map| r.peek(*key, |k| r.peek(*value, |v| self.t_quick_set(map, k, v))));
+                    // Letting go of what was there may run guest code, so no register is borrowed here.
+                    if let Some(old) = old {
+                        let map = r.get(on);
+                        drop(old);
+                        return Some(Ok(map));
+                    }
+                }
+                Some(abi::MAP)
+            }
+            I::SetAdd => {
+                let [item] = rest else { return None };
+                r.peek(on, |set| r.peek(*item, |v| self.t_quick_store(set, v, &Value::bool(true))))?;
+                return Some(Ok(if self.rules().has(Rules::NIL_MUTATORS) { Value::NIL } else { r.get(on) }));
+            }
+            I::MapDelete => {
+                let [key] = rest else { return None };
+                let found = r.peek(on, |map| r.peek(*key, |k| self.t_quick_remove(map, k)))?;
+                return Some(Ok(if self.rules().has(Rules::NIL_MUTATORS) { Value::NIL } else { Value::bool(found) }));
+            }
+            I::MapSize => Some(abi::MAP),
             _ => return self.quick_numeric(id, r, at, site),
         };
         let found = r.peek(on, Value::table_kind)?;
@@ -230,9 +284,19 @@ impl Context {
     /// Run an intrinsic. With `spread` set on return, the pack holds all its
     /// results. Otherwise the value is the only one.
     pub(super) fn dispatch(&self, id: Intrinsic, args: Vec<Value>) -> Res<Value> {
+        #[cfg(feature = "aot-fiber")]
+        if takes_list(id) {
+            self.state().native.set(id as u32);
+            return self.fiber_intrinsic(id, args);
+        }
+        self.dispatch_with(id, &args)
+    }
+
+    /// [`Context::dispatch`] on borrowed arguments, for an intrinsic that does not take a list.
+    fn dispatch_with(&self, id: Intrinsic, args: &[Value]) -> Res<Value> {
         use Intrinsic as I;
         #[cfg(feature = "aot-buffer")]
-        if let Some(done) = typed_ops::via_list(self, id, &args) { return done; }
+        if let Some(done) = typed_ops::via_list(self, id, args) { return done; }
         let silent = matches!(
             id,
             I::ListPush | I::ListInsert | I::ListExtend | I::ListReverse | I::ListClear | I::ListRemoveValue
@@ -245,61 +309,59 @@ impl Context {
         self.dispatch_plain(id, args)
     }
 
-    fn dispatch_plain(&self, id: Intrinsic, args: Vec<Value>) -> Res<Value> {
+    fn dispatch_plain(&self, id: Intrinsic, args: &[Value]) -> Res<Value> {
         self.state().native.set(id as u32);
         match id as u32 {
             #[cfg(feature = "aot-regex")]
-            560..=566 | 572 | 573 => patterns::call(self, id, &args),
-            567 | 569 | 570 => objects::call(self, id, &args),
-            571 => self.concat(&args),
-            703 => lists::call(self, id, &args),
-            700..=730 => extra::call(self, id, &args),
-            760..=779 => collections::call(self, id, &args),
-            780..=782 | 785..=788 => random::call(self, id, &args),
-            830..=903 => scalar::call(self, id, &args),
-            789..=790 => braces::call(self, id, &args),
-            568 => math::call(self, id, &args),
-            585..=587 | 593..=595 => math::call(self, id, &args),
-            640..=650 => math::call(self, id, &args),
+            560..=566 | 572 | 573 => patterns::call(self, id, args),
+            567 | 569 | 570 => objects::call(self, id, args),
+            571 => self.concat(args),
+            703 => lists::call(self, id, args),
+            700..=730 => extra::call(self, id, args),
+            760..=779 => collections::call(self, id, args),
+            780..=782 | 785..=788 => random::call(self, id, args),
+            830..=903 => scalar::call(self, id, args),
+            789..=790 => braces::call(self, id, args),
+            568 => math::call(self, id, args),
+            585..=587 | 593..=595 => math::call(self, id, args),
+            640..=650 => math::call(self, id, args),
             #[cfg(feature = "aot-buffer")]
-            590..=592 | 596..=598 => bytes_ops::call(self, id, &args),
+            590..=592 | 596..=598 => bytes_ops::call(self, id, args),
             #[cfg(feature = "aot-buffer")]
-            651..=659 => bytes_ops::call(self, id, &args),
+            651..=659 => bytes_ops::call(self, id, args),
             #[cfg(feature = "aot-digest")]
-            599 => bytes_ops::call(self, id, &args),
+            599 => bytes_ops::call(self, id, args),
             #[cfg(feature = "aot-decimal")]
-            600 => decimal_ops::call(self, id, &args),
+            600 => decimal_ops::call(self, id, args),
             #[cfg(feature = "aot-bigint")]
-            575..=584 => self.big_intrinsic(id, &args),
-            32..=95 => math::call(self, id, &args),
-            96..=159 => super::text::text_intrinsic(self, id, &args).unwrap_or_else(|| self.raise(UNSUPPORTED)),
-            160..=223 => lists::call(self, id, &args),
-            224..=255 => maps::call(self, id, &args),
-            256..=287 => iteration::call(self, id, &args),
-            288..=319 | 612..=625 => objects::call(self, id, &args),
-            320..=351 => bits::call(self, id, &args),
-            #[cfg(feature = "aot-fiber")]
-            352..=399 | 783..=784 | 795 => self.fiber_intrinsic(id, args),
-            400..=447 => codec::call(self, id, &args),
+            575..=584 => self.big_intrinsic(id, args),
+            32..=95 => math::call(self, id, args),
+            96..=159 => super::text::text_intrinsic(self, id, args).unwrap_or_else(|| self.raise(UNSUPPORTED)),
+            160..=223 => lists::call(self, id, args),
+            224..=255 => maps::call(self, id, args),
+            256..=287 => iteration::call(self, id, args),
+            288..=319 | 612..=625 => objects::call(self, id, args),
+            320..=351 => bits::call(self, id, args),
+            400..=447 => codec::call(self, id, args),
             #[cfg(feature = "aot-json")]
-            448..=463 => json::call(self, id, &args),
+            448..=463 => json::call(self, id, args),
             #[cfg(feature = "aot-regex")]
-            464..=472 => regex::call(self, id, &args),
+            464..=472 => regex::call(self, id, args),
             #[cfg(feature = "aot-buffer")]
-            820..=827 => memory_ops::call(self, id, &args),
+            820..=827 => memory_ops::call(self, id, args),
             #[cfg(feature = "aot-buffer")]
-            473..=479 | 731..=739 | 800..=816 => typed_ops::call(self, id, &args),
+            473..=479 | 731..=739 | 800..=816 => typed_ops::call(self, id, args),
             #[cfg(feature = "aot-buffer")]
-            480..=505 => buffer::call(self, id, &args),
-            506..=511 | 545..=552 => value::call(self, id, &args),
-            680..=682 | 698 => objects::call(self, id, &args),
-            660..=679 => classes::call(self, id, &args),
-            1..=31 | 512..=659 | 680..=699 => basic(self, id, &args),
-            740..=759 => numeric::call(self, id, &args),
+            480..=505 => buffer::call(self, id, args),
+            506..=511 | 545..=552 => value::call(self, id, args),
+            680..=682 | 698 => objects::call(self, id, args),
+            660..=679 => classes::call(self, id, args),
+            1..=31 | 512..=659 | 680..=699 => basic(self, id, args),
+            740..=759 => numeric::call(self, id, args),
             1100 => Ok(Value::NIL),
-            905 => objects::call(self, id, &args),
+            905 => objects::call(self, id, args),
             #[cfg(feature = "aot-bind")]
-            904 => super::bind::module(self, &args),
+            904 => super::bind::module(self, args),
             #[cfg(not(feature = "aot-bind"))]
             904 => Ok(Value::NIL),
             _ => self.raise(UNSUPPORTED),

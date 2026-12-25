@@ -140,6 +140,11 @@ fn uses(act: &Act, regs: &Regs, suspends: bool) -> Option<Uses> {
     }
 }
 
+/// The registers an operation reads and writes, or None when it can touch any.
+pub(in super::super) fn touched(act: &Act, regs: &Regs) -> Option<(Vec<u32>, Vec<u32>)> {
+    uses(act, regs, false).map(|u| (u.reads, u.writes))
+}
+
 fn numeric(k: Kind) -> bool { matches!(k, Kind::Num | Kind::Int | Kind::Int32) }
 
 impl Policy {

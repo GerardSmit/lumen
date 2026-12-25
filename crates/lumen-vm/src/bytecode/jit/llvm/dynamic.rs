@@ -10,5 +10,6 @@ mod direct;
 mod image;
 mod native;
 mod program;
+mod regions;
 mod twin;
 

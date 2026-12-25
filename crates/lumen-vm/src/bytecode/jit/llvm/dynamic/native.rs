@@ -13,6 +13,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 // Separate from the program's service and host import ranges.
 const MATH: u32 = (1 << 25) + 0x3000;
+const BUILTIN: u32 = (1 << 27) + 0x35_0000;
+/// The helpers that move the arguments come after those that copy them.
+const HANDS: u32 = 16;
 const MAX_FLOATS: usize = super::direct::ARGS as usize;
 
 /// The one-argument form must have exactly the semantics of the target
@@ -362,6 +365,56 @@ pub(super) fn checked_unit(
     b.jump(done, &[byte]);
     b.switch_to_block(done);
     unit
+}
+
+/// Whether [`lower`] runs a method of this name itself for some receiver, so that a call of it goes
+/// to [`helper`] first.
+pub(super) fn leads(m: &ir::Module, name: &[u8]) -> bool {
+    m.library.methods.iter().any(|(_, n, id)| matches!(id, Intrinsic::ListPush | Intrinsic::TextUnitAt) && n.as_bytes() == name)
+}
+
+/// The helper for calls with a receiver and `count` arguments whose callee is likely a built-in. It
+/// does what [`super::direct::helper`] does, which it leaves every other callee to, but
+/// keeps the operations of [`lower`] apart from the entry of a closure, which needs many registers.
+pub(super) fn helper(
+    build: &mut Build<'_>, b: &mut FunctionBuilder<'_>, refs: &mut Refs, count: u32, hands: bool,
+) -> Result<FuncRef, String> {
+    let id = BUILTIN + count + if hands { HANDS } else { 0 };
+    build.reference(b, refs, id, super::direct::signature(), |build, _| define(build, count, hands, id))
+}
+
+fn define(build: &mut Build<'_>, count: u32, hands: bool, id: u32) -> Result<(), String> {
+    let name = format!("builtin_call_{count}{}", if hands { "_moved" } else { "" });
+    let mut f = lumen_codegen::Function::new(&name, super::direct::signature());
+    let mut b = FunctionBuilder::new(&mut f);
+    let entry = b.create_entry_block();
+    let p = b.block_params(entry).to_vec();
+    let (ctx, regs, a, c, site) = (p[0], p[1], p[2], p[3], p[4]);
+    let mut refs = Refs::new();
+    let native = build.service(&mut b, &mut refs, abi::Service::CallNative)?;
+    let direct = super::direct::helper(build, &mut b, &mut refs, count, hands, super::direct::Receiver::Copied)?;
+    let word = b.iconst(Type::I64, i64::from(abi::WORD_BYTES));
+    let wide = b.convert(ConvOp::Uext, Type::I64, a);
+    let skip = b.binary(Bin::Imul, wide, word);
+    let callee = b.binary(Bin::Iadd, regs, skip);
+    let tag = b.load(MemKind::I32, callee, abi::TAG_OFFSET as i32);
+    let expected = b.iconst(Type::I32, i64::from(abi::NATIVE));
+    let is_native = b.icmp(IntCC::Eq, tag, expected);
+    let (builtin, other) = (b.create_block(), b.create_block());
+    b.brif(is_native, builtin, &[], other, &[]);
+    b.switch_to_block(other);
+    let status = b.call_fn(direct, &[ctx, regs, a, c, site])[0];
+    b.ret(&[status]);
+    b.switch_to_block(builtin);
+    let tags: Vec<Value> = (1..=count)
+        .map(|i| b.load(MemKind::I32, callee, (i * abi::WORD_BYTES + abi::TAG_OFFSET) as i32)).collect();
+    lower(build, &mut b, &mut refs, callee, c, &tags, true)?;
+    let operands = b.iconst(Type::I32, i64::from(count + 1));
+    let status = b.call_fn(native, &[ctx, regs, a, operands, c, site])[0];
+    b.ret(&[status]);
+    bits::share_reductions(build, &mut b, &mut refs)?;
+    b.finish();
+    build.module.define_local(id, &f, &[0, 1], &[], 0, true)
 }
 
 pub(super) fn lower(

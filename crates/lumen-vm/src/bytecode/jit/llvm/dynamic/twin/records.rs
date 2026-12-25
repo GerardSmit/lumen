@@ -174,6 +174,8 @@ pub(in super::super) struct Pack {
     pub next: usize,
     pub function: u32,
     pub capture: Option<(u32, bool)>,
+    /// The function is what the lookup at this instruction finds on this register, and `start` is there.
+    pub method: Option<(u32, usize)>,
     pub receiver: Option<u32>,
     pub nil_receiver: bool,
     pub result: u32,
@@ -207,6 +209,27 @@ impl Pack {
         self.dead.push(self.result);
         self.result = dst as u32;
         self.next = next + 1;
+    }
+
+    /// This call begun at the lookup of its function right before it, so that a hit neither keeps the
+    /// function nor writes the register it is looked up into. The lookup of a hit runs no code of the
+    /// program. `from` are the registers the arguments come from.
+    pub(super) fn looked_up(
+        &self, m: &ir::Module, f: &ir::Function, from: &[u32], ends: &ir::live::Ends, clean: &ir::live::Clean,
+    ) -> Option<Self> {
+        if self.capture.is_some() || self.method.is_some() || self.nil_receiver { return None; }
+        let at = self.start.checked_sub(1)?;
+        let Op::GetField { dst, on, name: Const::Text(_), called: true } = &f.code[at].op else { return None };
+        let (reg, on) = (*dst as u32, *on as u32);
+        let private = reg == self.result || *dst >= f.params && ends.ends(self.call, *dst)
+            && super::super::body::unnamed_range(f, reg, reg + 1);
+        if reg != self.function || reg == on || !private || self.receiver == Some(reg)
+            || from.contains(&reg) || self.values.contains(&reg)
+            || m.rules_at(f, at) != m.rules_at(f, self.call) || clean.entering(at, self.start).is_some() { return None; }
+        let mut plan = self.clone();
+        (plan.start, plan.method) = (at, Some((on, at)));
+        if reg != self.result && !plan.dead.contains(&reg) { plan.dead.push(reg); }
+        Some(plan)
     }
 
     /// Resolve a call against the incoming frame. A private argument
@@ -292,7 +315,7 @@ impl Pack {
         if args.regs.iter().any(|&r| !matches!(Argument::read(&writes, r as u32),
             Argument::Slot(_) | Argument::Fresh)) { return None; }
         let dead = writes.keys().copied().filter(|&r| r != result).collect();
-        Some((Self { start, call, next: call + 1, function, capture, receiver, nil_receiver, result, dead, values: vec![] }, writes))
+        Some((Self { start, call, next: call + 1, function, capture, receiver, nil_receiver, method: None, result, dead, values: vec![] }, writes))
     }
 
     pub(super) fn copies(
@@ -684,6 +707,40 @@ mod tests {
         assert_eq!(args, [1, 2]);
         assert_eq!(p.dead, [temp as u32, fun as u32 + 1, fun as u32 + 2]);
         assert!(p.values.is_empty());
+    }
+
+    #[test]
+    fn a_call_begins_at_the_lookup_of_its_function_only_when_nothing_else_uses_it() {
+        for (between, live, called) in [(false, false, true), (true, false, true), (false, true, true), (false, false, false)] {
+            let mut b = ir::Builder::new("method", 2);
+            let (t, w) = (b.reg(), b.regs(3));
+            b.emit(Op::GetField { dst: t, on: 0, name: Const::text("size"), called });
+            if between { b.emit(Op::Nop); }
+            b.copy(w, 0);
+            b.copy(w + 1, t);
+            b.copy(w + 2, 1);
+            b.emit(Op::Call {
+                callee: w + 1, receiver: Some(w), args: ir::Args::one(w + 2), results: Results::one(w + 1),
+            });
+            b.emit(Op::Nop);
+            b.ret([if live { t } else { w + 1 }]);
+            let m = ir::Module { init: vec![0], functions: vec![b.finish().unwrap()], ..Default::default() };
+            let f = &m.functions[0];
+            let ends = ir::live::Ends::of(f);
+            let clean = ir::live::Clean::of(f, &infer::module(&m)[0], &ends);
+            let call = f.code.iter().position(|i| matches!(i.op, Op::Call { .. })).unwrap();
+            let (p, from) = Pack::copies(&m, f, call, &[w as u32, w as u32 + 2], false, &ends, &clean).unwrap();
+            assert_eq!((p.function, p.receiver, p.method), (t as u32, Some(0), None));
+            assert_eq!(from, [0, 1]);
+            let plan = p.looked_up(&m, f, &from, &ends, &clean);
+            if between || live || !called { assert!(plan.is_none()); continue; }
+            let plan = plan.unwrap();
+            assert_eq!((plan.start, plan.call, plan.next, plan.method), (0, p.call, p.next, Some((0, 0))));
+            assert!(plan.dead.contains(&(t as u32)));
+            assert!(plan.looked_up(&m, f, &from, &ends, &clean).is_none());
+            // The lookup may not supply an argument too.
+            assert!(p.looked_up(&m, f, &[t as u32], &ends, &clean).is_none());
+        }
     }
 
     #[test]

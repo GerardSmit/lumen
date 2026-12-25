@@ -127,7 +127,7 @@ pub(super) fn replace_list_word(
     copy_into(b, src, tag, dst);
 }
 
-fn copy_into(b: &mut FunctionBuilder<'_>, src: Value, tag: Value, dst: Value) {
+pub(super) fn copy_into(b: &mut FunctionBuilder<'_>, src: Value, tag: Value, dst: Value) {
     let (head, bits) = retained(b, src, tag);
     b.store(MemKind::I64, dst, head, abi::TAG_OFFSET as i32);
     b.store(MemKind::I64, dst, bits, abi::BITS_OFFSET as i32);

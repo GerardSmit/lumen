@@ -413,7 +413,7 @@ impl Context {
             || rules.has(Rules::FIELD_ROLES) || !rules.has(Rules::PROTOTYPE_FIELD)
             || self.state().module.hooks[Hook::Absent as usize] != abi::NONE
             || (self.state().module.hooks[Hook::GetMissing as usize] != abi::NONE
-                && t.absent.get() & (1u64 << Hook::GetMissing as u32) == 0) { return false; }
+                && t.lacks() & (1u64 << Hook::GetMissing as u32) == 0) { return false; }
         let Some((slot, key)) = self.t_method_slot(abi::ON_OBJECT, name) else { return false };
         if slot.get() != (key, abi::NONE) { return false; }
         if t.proto.tag() == abi::NULL { return true; }
@@ -526,9 +526,9 @@ impl Context {
         let hash = self.hash(name).ok()?;
         let bit = 1u64 << (hook as u32);
         let own_hook = |class: &Value| {
-            if class.read_table(|t| t.absent.get() & bit != 0) == Some(true) { return None; }
+            if class.read_table(|t| t.lacks() & bit != 0) == Some(true) { return None; }
             let found = self.t_own_prop(class, name, hash);
-            if found.is_none() { class.read_table(|t| t.absent.set(t.absent.get() | bit)); }
+            if found.is_none() { class.read_table(|t| t.note_lack(bit)); }
             found
         };
         let found = match if own { own_hook(on) } else { None } {
@@ -838,7 +838,7 @@ impl Context {
         // A prototype without prototypes of its own that is known to lack the hook leaves the table strong.
         let bit = 1u64 << (Hook::Weak as u32);
         let plain = |t: &Table| t.weak == 0 && t.linear.is_empty()
-            && t.proto.read_table(|p| p.absent.get() & bit != 0 && p.proto.is_nil() && p.linear.is_empty()) == Some(true);
+            && t.proto.read_table(|p| p.lacks() & bit != 0 && p.proto.is_nil() && p.linear.is_empty()) == Some(true);
         if !self.rules().has(Rules::PROTOTYPE_FIELD) && on.read_table(plain) == Some(true) { return Ok(()); }
         let mode = match self.hook(on, Hook::Weak) {
             Some(m) if m.is_text() => Some(self.display(&m, false)?),

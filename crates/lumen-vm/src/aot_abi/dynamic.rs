@@ -75,10 +75,51 @@ pub struct CallStack {
     /// The rule set of the running operation: its index into the image's rule sets, 0 for those of
     /// the module. Only programs with several rule sets write it, before every service call.
     pub rules: u64,
+    /// The address of the [`Callee`] of function 0. Every function of the module has one.
+    pub callees: u64,
+    /// The bits of the result of a [`Callee::quick`] entry.
+    pub result: u64,
 }
 
-/// What a call site of [`Service::CallSite`] learned: compiled code that finds the closure
-/// `function` (the bits of its word) in the callee register pushes an activation of `size`
+/// How compiled code enters a plain closure of a function itself: one without bound values or
+/// defaults of its own ([`closure_marker`] gives the function's index). It pushes an activation of
+/// `size` registers, scratch included, moves the arguments to the first of them and calls `body`.
+/// The call gives at least `least` arguments, counting the receiver when it is passed, and at most
+/// `span` more. The parameters left stay NIL.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Callee {
+    pub body: u64,
+    pub size: u32,
+    /// 1 when the first parameter is the receiver of a call that has one ([`RECEIVER`]).
+    pub passes: u32,
+    pub least: u32,
+    pub span: u32,
+    /// An entry without an activation, or 0: `u32 quick(Context *, Word *first)` with exactly `quick_given`
+    /// arguments at `first`, the receiver included, and the closure in the word before them. It leaves all
+    /// of them alone and has no effect but its result, whose tag it returns with the bits in
+    /// [`CallStack::result`]. [`NO_RESULT`] asks for the call that `body` describes.
+    pub quick: u64,
+    pub quick_given: u32,
+    pub reserved: u32,
+}
+
+/// The entry [`Callee::quick`] holds.
+pub type QuickEntry = unsafe extern "C" fn(*mut core::ffi::c_void, *mut Word) -> u32;
+
+/// What a [`Callee::quick`] entry returns when it did nothing.
+pub const NO_RESULT: u32 = u32::MAX;
+/// Marks the index of a function whose [`Callee::quick`] entry `lumen_v1_module_code` is given, after its body.
+pub const QUICK_CODE: u32 = 1 << 31;
+
+impl Callee {
+    /// A function that only the runtime enters: no call gives this many arguments.
+    pub const NONE: Self = Self { body: 0, size: 0, passes: 0, least: u32::MAX, span: 0, quick: 0, quick_given: 0, reserved: 0 };
+}
+
+/// What a call site of [`Service::CallSite`] learned, for the runtime's own next call there and for
+/// conversions compiled code makes itself (see `spare`). Closures enter through [`Callee`]. The
+/// runtime enters the closure `function` (the bits of its word) with an activation of `size`
 /// registers for function `info`, moves its arguments to the first registers and calls `body`.
 /// An odd identity is only evidence for a guarded scalar call. It will
 /// never equal an aligned closure pointer for the ordinary frame copy.
@@ -126,6 +167,9 @@ pub const VERSIONED_PROTO: u64 = u64::MAX;
 /// is retained. The first two layouts keep their original ABI.
 /// A named index bucket retains its constant text in function and uses
 /// the first two layouts only. Its site range is disjoint from methods.
+/// A field store that added its field has a zero slot and a NIL function word whose aux is one
+/// more than the slot of the new field, and whose bits are the shape the store led to. It holds for
+/// objects of `shape` and `proto` with [`Direct::field_room`] while the count is `changes`.
 #[repr(C)]
 pub struct Method {
     pub shape: u64,
@@ -267,14 +311,25 @@ pub struct Direct {
     /// value exposes the current Items header for replacing present
     /// words and for native push. Only push may increase list length.
     pub length: u64,
+    /// Where an object whose fields grow along shared shapes keeps what adding one more in place
+    /// changes besides this view: its shape at [`GROWN_SHAPE_OFFSET`], as the address of a lasting
+    /// shape with [`GROWN_LASTING`] set, and its u64 count of fields at [`GROWN_COUNT_OFFSET`].
+    /// Zero, as `field_room`, for every other table and on a 32-bit target.
+    pub grown: u64,
+    /// How many fields fit at `slots` while a store may add one in place, else zero.
+    pub field_room: u64,
 }
+
+pub const GROWN_SHAPE_OFFSET: i32 = 0;
+pub const GROWN_COUNT_OFFSET: i32 = 24;
+pub const GROWN_LASTING: u64 = 1;
 
 #[cfg(target_pointer_width = "64")]
 const _: () = {
     use core::mem::{offset_of, size_of};
     assert!(offset_of!(Direct, own_native) == 28);
     assert!(offset_of!(Direct, shape) == 32);
-    assert!(size_of::<Direct>() == 72);
+    assert!(size_of::<Direct>() == 88);
 };
 
 /// Offsets from the optional LIST header. A 32-bit runtime always
@@ -2656,7 +2711,7 @@ pub const CONST_FROZEN_SET: u32 = 0x45;
 pub const CONST_MAP: u32 = 0x46;
 
 pub const MAGIC: u32 = 0x3144_4d4c;
-pub const IMAGE_VERSION: u32 = 2;
+pub const IMAGE_VERSION: u32 = 3;
 /// Index of no constant.
 pub const NONE: u32 = u32::MAX;
 /// Bit of an intrinsic word in the methods section: evaluate on field read.

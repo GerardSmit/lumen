@@ -394,10 +394,10 @@ impl Context {
             if shapes.try_reserve(1).is_ok() { shapes.push((names, view, shape.clone())); }
             shape
         };
-        let Some(fixed) = table::Fixed::filled(shape, values.iter().map(|&x| Value::num(x))) else {
-            return self.exhausted();
-        };
-        self.new_table_with(view.records, |t| t.use_fixed(fixed)).map(Some)
+        if values.len() != shape.names.len() { return self.exhausted(); }
+        let mut table = self.fielded_table(view.records, &shape, values.len())?;
+        table.fill(values.iter().map(|&x| Value::num(x)));
+        self.new_boxed_table(table).map(Some)
     }
 }
 
@@ -821,7 +821,7 @@ mod tests {
     fn byte_results_are_views_where_the_program_has_byte_arrays() {
         let font = [0u8, 1, 0, 0xff, 0xfe];
         with_names(Rules(u128::from(UTF16) << 4), &[], |ctx| {
-            let mut session = Session::new(ctx, View::new(b"js", abi::OBJECT, true, true).unwrap());
+            let mut session = Session::new(ctx, View::new(b"it", abi::OBJECT, true, true).unwrap());
             Compiled::from_bytes(&mut session, font.to_vec());
             assert_eq!(ctx.pending.replace(0), crate::aot_abi::ENCODING, "a program without the class gets text");
             let (class, proto) = (ctx.new_table(Table::new(abi::OBJECT)).unwrap(), ctx.new_table(Table::new(abi::OBJECT)).unwrap());
