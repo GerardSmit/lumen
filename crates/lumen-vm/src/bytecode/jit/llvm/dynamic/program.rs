@@ -70,6 +70,8 @@ pub(super) struct Build<'p> {
     /// The program uses a typed view constructor. Ordinary bodies and
     /// typed spans share this emission hint. Every access still guards it.
     pub packed: bool,
+    /// No call can tell that a function returns other than one value, see [`one_result`].
+    pub one_result: bool,
 }
 
 /// The flags of a function in the image.
@@ -124,6 +126,16 @@ fn repeated_fields(m: &ir::Module) -> BTreeMap<(u32, usize), usize> {
 struct Sites {
     ids: BTreeMap<(u32, usize), u32>,
     names: u32,
+}
+
+/// Whether no function returns several values and nothing takes all that a call gives, or more than one:
+/// `return f()` then is a call for one value.
+fn one_result(program: &ir::Module) -> bool {
+    program.functions.iter().flat_map(|f| &f.code).all(|i| match &i.op {
+        ir::Op::Return { values } => !values.open && values.regs.len() < 2,
+        ir::Op::Call { args, results, .. } => !args.open && matches!(results, ir::Results::To { count: 0 | 1, .. }),
+        op => op.open() == (false, false),
+    })
 }
 
 impl Sites {
@@ -254,6 +266,7 @@ impl Compiler {
             module: &mut self.module, pool: image::Pool::default(), declared: BTreeSet::new(),
             callees: Vec::new(), callee_sites: BTreeMap::new(), sets: program.rule_sets(), types: ir::infer::module(&program),
             fields: Sites::default(), repeated: repeated_fields(&program), calls: Sites::default(), packed: false,
+            one_result: one_result(&program),
         };
         phases.end("types");
         build.module.indirect(&body_signature(), &[0, 1])?;
