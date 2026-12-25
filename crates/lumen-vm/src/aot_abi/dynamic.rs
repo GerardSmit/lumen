@@ -79,6 +79,10 @@ pub struct CallStack {
     pub callees: u64,
     /// The bits of the result of a [`Callee::quick`] entry.
     pub result: u64,
+    /// The address of the first [`Lookup`], zero before there is any, and one less than how many
+    /// there are, a power of two.
+    pub lookups: u64,
+    pub lookup_mask: u64,
 }
 
 /// How compiled code enters a plain closure of a function itself: one without bound values or
@@ -182,6 +186,40 @@ pub struct Method {
     /// For GetCalled only, a nonzero token matches the current receiver's
     /// own native field. Older runtimes and all other record kinds store 0.
     pub spare: u32,
+}
+
+/// What reading a field of the tables of one shape gives, whatever place in the program reads it. The
+/// record for the shape `shape` and the name `key` ([`Lookup::key`]) can only be the one at
+/// [`Lookup::index`]. A zero shape is no record.
+///
+/// With the kind [`LOOKUP_SLOT`] the bits of `value` are the slot that every table of the shape has the
+/// field in. The other kinds hold for tables with the prototype `proto`, as [`Direct::proto`] names it,
+/// while the count of changes is `changes`: [`LOOKUP_VALUE`] when the read gives `value`, NIL for a
+/// field found nowhere, and [`LOOKUP_GETTER`] when it calls `value`.
+#[repr(C)]
+pub struct Lookup {
+    pub shape: u64,
+    pub key: u64,
+    pub proto: u64,
+    pub changes: u32,
+    pub kind: u32,
+    pub value: Word,
+    /// Keeps the prototype alive.
+    pub owner: Word,
+}
+pub const LOOKUP_SLOT: u32 = 1;
+pub const LOOKUP_VALUE: u32 = 2;
+pub const LOOKUP_GETTER: u32 = 3;
+
+impl Lookup {
+    /// Spreads the sum of shape and key over the bits above [`Self::SHIFT`].
+    pub const SPREAD: u64 = 0x9E37_79B9_7F4A_7C15;
+    pub const SHIFT: u32 = 40;
+    /// The name with the constant index `name` as the operations under the rule set `rules` read it.
+    pub const fn key(name: u32, rules: u64) -> u64 { rules << 32 | name as u64 }
+    pub const fn index(shape: u64, key: u64, mask: u64) -> u64 {
+        (shape.wrapping_add(key).wrapping_mul(Self::SPREAD) >> Self::SHIFT) & mask
+    }
 }
 
 /// Where the global named by the constant of the same index keeps its value: compiled code that
