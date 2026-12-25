@@ -13,22 +13,25 @@ use web_time::Instant;
 /// A value a point needs: one that exists, or one still to be made.
 #[derive(Clone, Copy)]
 enum Source {
-    Leaf(usize),
-    Rec(usize),
-    Cell(usize),
-    Fn(usize),
+    Leaf(u32),
+    Rec(u32),
+    Cell(u32),
+    Fn(u32),
 }
 
 /// A value that exists; numbers index `Resume::raw`.
+///
+/// Code keeps its points for as long as it lives, and there are many of them: only what remaking a frame needs.
 enum Leaf {
     Nil,
-    Num(usize),
-    Bool(usize),
-    Word(usize, PackFns),
+    Num(u32),
+    Bool(u32),
+    /// With [`PackFns::unpack`].
+    Word(u32, unsafe extern "C" fn(u64, *mut u8)),
     /// A register of the function.
-    Reg(usize),
+    Reg(u32),
     /// The value at an address and offset.
-    Mem(usize, i32),
+    Mem(u32, i32),
 }
 
 struct Rec {
@@ -47,7 +50,7 @@ struct Fun {
 
 /// A frame at a point.
 struct Level {
-    regs: Vec<(usize, Source)>,
+    regs: Vec<(u32, Source)>,
     /// Where it goes on: behind its call, when it made one.
     pc: usize,
     call: Option<CallAt>,
@@ -78,8 +81,28 @@ struct Resume {
     levels: Vec<Level>,
     /// The function's exception handlers that stay, and those entered since.
     handlers: Option<(usize, Vec<Handler>)>,
-    /// The words of `State::owed`.
-    owed: Vec<(usize, PackFns)>,
+    /// The words of `State::owed`, with [`PackFns::release`].
+    owed: Vec<(u32, unsafe extern "C" fn(u64))>,
+}
+
+impl Resume {
+    /// The same in no more memory than it needs.
+    fn at_rest(mut self) -> Resume {
+        self.leaves.shrink_to_fit();
+        self.recs.shrink_to_fit();
+        self.recs.iter_mut().for_each(|r| r.fields.shrink_to_fit());
+        self.cells.shrink_to_fit();
+        self.fns.shrink_to_fit();
+        self.fns.iter_mut().for_each(|f| f.upvals.shrink_to_fit());
+        self.levels.shrink_to_fit();
+        for level in &mut self.levels {
+            level.regs.shrink_to_fit();
+            level.call.iter_mut().for_each(|c| c.args.shrink_to_fit());
+        }
+        self.handlers.iter_mut().for_each(|(_, entered)| entered.shrink_to_fit());
+        self.owed.shrink_to_fit();
+        self
+    }
 }
 
 /// A place a stretch can be left at after effects.
@@ -103,11 +126,11 @@ struct Plan {
 }
 
 impl Plan {
-    fn raw(&mut self, v: V, kind: MemKind) -> usize {
+    fn raw(&mut self, v: V, kind: MemKind) -> u32 {
         self.raw.iter().position(|&(w, _)| w == v).unwrap_or_else(|| {
             self.raw.push((v, kind));
             self.raw.len() - 1
-        })
+        }) as u32
     }
 }
 
@@ -125,9 +148,10 @@ struct Making<'r, L: Lang> {
 impl<L: Lang> Making<'_, L> {
     fn value(&mut self, lang: &mut L, s: Source) -> L::Value {
         match s {
-            Source::Leaf(k) => step::copy_val::<L>(&self.leaves[k]),
-            Source::Cell(k) => self.cells[k].clone(),
+            Source::Leaf(k) => step::copy_val::<L>(&self.leaves[k as usize]),
+            Source::Cell(k) => self.cells[k as usize].clone(),
             Source::Rec(k) => {
+                let k = k as usize;
                 if self.recs[k].is_none() {
                     let r = &self.of.recs[k];
                     let fields: Vec<L::Value> = r.fields.iter().map(|&f| self.value(lang, f)).collect();
@@ -139,6 +163,7 @@ impl<L: Lang> Making<'_, L> {
                 self.recs[k].clone().unwrap_or_default()
             }
             Source::Fn(k) => {
+                let k = k as usize;
                 if self.fns[k].is_none() {
                     let f = &self.of.fns[k];
                     let captured = f.upvals.iter().map(|&u| self.value(lang, u)).collect::<Vec<_>>();
@@ -237,17 +262,17 @@ fn rebuilt<L: Lang>(th: &mut Thread<L>, depth: usize) {
 unsafe fn remade<L: Lang>(lang: &mut L, th: &mut Thread<L>, r: &Resume) -> Result<usize, (L::Value, usize)> {
     let own = *th.frames.last().unwrap_unchecked();
     let base = own.base as usize;
-    let raw = |k: usize| r.raw[k].get();
+    let raw = |k: u32| r.raw[k as usize].get();
     let leaves = r.leaves.iter().map(|leaf| match *leaf {
         Leaf::Nil => L::Value::default(),
         Leaf::Num(k) => L::from_num(f64::from_bits(raw(k))),
         Leaf::Bool(k) => L::from_bool(raw(k) as u32 != 0),
-        Leaf::Word(k, words) => {
+        Leaf::Word(k, unpack) => {
             let mut v = std::mem::MaybeUninit::<L::Value>::uninit();
-            (words.unpack)(raw(k), v.as_mut_ptr().cast());
+            unpack(raw(k), v.as_mut_ptr().cast());
             v.assume_init()
         }
-        Leaf::Reg(at) => step::copy_val::<L>(&th.stack[base + at]),
+        Leaf::Reg(at) => step::copy_val::<L>(&th.stack[base + at as usize]),
         Leaf::Mem(k, o) => step::copy_val::<L>(&*((raw(k) as usize).wrapping_add_signed(o as isize) as *const L::Value)),
     });
     let leaves = leaves.collect();
@@ -264,7 +289,7 @@ unsafe fn remade<L: Lang>(lang: &mut L, th: &mut Thread<L>, r: &Resume) -> Resul
         for h in r.handlers.iter().flat_map(|(_, entered)| entered).filter(|h| h.depth == k) {
             step::push_handler(th, h.catch, base + h.reg);
         }
-        let mut writes: Vec<(usize, Source)> = level.regs.clone();
+        let mut writes: Vec<(usize, Source)> = level.regs.iter().map(|&(r, v)| (r as usize, v)).collect();
         if let Some(call) = &level.call {
             // One that was passed on may have more arguments than the caller has registers.
             th.ensure(base + call.a + 1 + call.args.len());
@@ -298,8 +323,8 @@ unsafe fn remade<L: Lang>(lang: &mut L, th: &mut Thread<L>, r: &Resume) -> Resul
         let v = all.value(lang, v);
         L::cell_set(&all.cells[k], v);
     }
-    for &(k, words) in &r.owed {
-        (words.release)(raw(k));
+    for &(k, release) in &r.owed {
+        release(raw(k));
     }
     on
 }
@@ -341,7 +366,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 if b.own.is_some() && matches!(v, Iv::Reg(x) if x == r) {
                     continue;
                 }
-                regs.push((r, self.value_at(&mut plan, s, v)?));
+                regs.push((r as u32, self.value_at(&mut plan, s, v)?));
             }
             levels.push(Level { regs, pc, call: call.take() });
             let Some(site) = &b.site else { break };
@@ -362,7 +387,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         if s.owed.len() > MOST_OWED {
             return None;
         }
-        let owed = s.owed.iter().map(|&(w, words)| (plan.raw(w, MemKind::I64), words)).collect();
+        let owed = s.owed.iter().map(|&(w, words)| (plan.raw(w, MemKind::I64), words.release)).collect();
         let mut resume = plan.resume;
         resume.levels = levels;
         resume.owed = owed;
@@ -396,37 +421,37 @@ impl<L: Lang> Tr<'_, '_, L> {
         let v = s.now(v)?;
         let leaf = match v {
             Iv::Nil => Leaf::Nil,
-            Iv::Reg(r) => Leaf::Reg(r),
+            Iv::Reg(r) => Leaf::Reg(r as u32),
             Iv::Num(x) => Leaf::Num(plan.raw(x, MemKind::F64)),
             Iv::Bool(b) => Leaf::Bool(plan.raw(b, MemKind::I32)),
-            Iv::Word(w, words) => Leaf::Word(plan.raw(w, MemKind::I64), words),
+            Iv::Word(w, words) => Leaf::Word(plan.raw(w, MemKind::I64), words.unpack),
             Iv::Mem(p, o) => Leaf::Mem(plan.raw(p, PTR_MEM), o),
             Iv::List(_) => return None,
             Iv::Rec(r) => {
                 if let Some(k) = plan.recs.iter().position(|&x| x == r) {
-                    return Some(Source::Rec(k));
+                    return Some(Source::Rec(k as u32));
                 }
                 let k = plan.recs.len();
                 plan.recs.push(r);
                 let (of, fields) = (self.stretch.records[r].of.clone(), self.stretch.records[r].fields.clone());
                 plan.resume.recs.push(Rec { of, fields: Vec::new() });
                 plan.resume.recs[k].fields = fields.into_iter().map(|v| self.value_at(plan, s, v)).collect::<Option<_>>()?;
-                return Some(Source::Rec(k));
+                return Some(Source::Rec(k as u32));
             }
             Iv::Cell(c) => {
                 if let Some(k) = plan.cells.iter().position(|&x| x == c) {
-                    return Some(Source::Cell(k));
+                    return Some(Source::Cell(k as u32));
                 }
                 let k = plan.cells.len();
                 plan.cells.push(c);
-                plan.resume.cells.push(Source::Cell(k));
+                plan.resume.cells.push(Source::Cell(k as u32));
                 let Some(&Slot::Val(held)) = s.cells.get(c) else { return None };
                 plan.resume.cells[k] = self.value_at(plan, s, held)?;
-                return Some(Source::Cell(k));
+                return Some(Source::Cell(k as u32));
             }
             Iv::Fn(f) => {
                 if let Some(k) = plan.fns.iter().position(|&x| x == f) {
-                    return Some(Source::Fn(k));
+                    return Some(Source::Fn(k as u32));
                 }
                 let k = plan.fns.len();
                 plan.fns.push(f);
@@ -437,11 +462,11 @@ impl<L: Lang> Tr<'_, '_, L> {
                     plan.resume.fns[k].maker = Some(self.value_at(plan, s, maker)?);
                 }
                 plan.resume.fns[k].upvals = upvals.into_iter().map(|v| self.value_at(plan, s, v)).collect::<Option<_>>()?;
-                return Some(Source::Fn(k));
+                return Some(Source::Fn(k as u32));
             }
         };
         plan.resume.leaves.push(leaf);
-        Some(Source::Leaf(plan.resume.leaves.len() - 1))
+        Some(Source::Leaf(plan.resume.leaves.len() as u32 - 1))
     }
 
     /// The registers of `body` read later before the instruction at `pc`.
@@ -516,7 +541,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             [resume::<L> as *const (), resume_thrown::<L> as *const ()]
         };
         for p in std::mem::take(&mut self.stretch.points) {
-            let resume = Rc::new(p.resume);
+            let resume = Rc::new(p.resume.at_rest());
             for (b, f) in [(Some(p.block), missed), (p.thrown, threw)] {
                 let Some(b) = b.filter(|&b| self.fb.is_reached(b)) else { continue };
                 self.fb.switch_to_block(b);
