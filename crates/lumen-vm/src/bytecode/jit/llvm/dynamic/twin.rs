@@ -87,7 +87,7 @@ fn work(f: &Unit) -> u32 {
         _ if i.op.target().is_some_and(|to| to <= pc) => REPAYS,
         Op::New { kind: abi::OBJECT, .. } => REPAYS,
         Op::GetIndex { .. } | Op::Call { .. } => 2,
-        Op::Binary { .. } | Op::Compare { .. } | Op::BranchCompare { .. } | Op::Increment { .. } | Op::Negate { .. } => 1,
+        Op::Binary { .. } | Op::Compare { .. } | Op::BranchCompare { .. } | Op::Increment { .. } | Op::Negate { .. } | Op::Library { .. } => 1,
         _ => 0,
     }).sum()
 }
@@ -231,6 +231,8 @@ pub(super) enum Act {
     Global(u32, Vec<u8>),
     Upvalue(u32, u32),
     Call { at: u32, args: Vec<u32>, receiver: Option<u32>, want: u32 },
+    /// A library function that registers compute for the right kinds of arguments, see [`native::computes`].
+    Library { dst: u32, id: Intrinsic, args: Vec<u32> },
     Goto(usize),
     If { test: u32, when: bool, to: usize },
     IfNil { test: u32, when: bool, to: usize },
@@ -739,6 +741,7 @@ fn numeric_reads(act: &Act, regs: &mut Regs, mut load: impl FnMut(u32)) {
             require(*y);
         }
         Act::Call { args, .. } if numeric => for &r in args { require(r); },
+        Act::Library { args, .. } => for &r in args { require(r); },
         _ => {}
     }
 }
@@ -1073,11 +1076,14 @@ impl<'a> Analysis<'a> {
                 Act::Effect { reads: range(at + 3, 1), writes: range(at + 2, 1), result: None, pure: false },
                 Act::IfNil { test: *at as u32 + 3, when: false, to: *body },
             ],
+            Op::Library { dst, id, args } if native::computes(*id, rules, args.len()) =>
+                Act::Library { dst: *dst as u32, id: *id, args: args.iter().map(|&r| r as u32).collect() },
             Op::Library { dst, id, args } => Act::Effect {
                 reads: args.iter().map(|&r| r as u32).collect(), writes: vec![*dst as u32],
                 result: match id {
                     Intrinsic::Length if rules.has(Rules::DOUBLE_NUMBERS) => Some(Kind::Num),
                     Intrinsic::Length => Some(Kind::Int),
+                    id if native::asks(*id) => Some(Kind::Bool),
                     _ => None,
                 },
                 pure: matches!(id, Intrinsic::Length | Intrinsic::IsList | Intrinsic::TagOf | Intrinsic::MapSize),
@@ -1259,12 +1265,13 @@ impl<'a> Analysis<'a> {
                     _ => {
                         let mut read = false;
                         numeric_reads(act, &mut probe, |r| read |= held.contains(&r));
-                        if read || !matches!(act, Act::Arith(..) | Act::Neg(..) | Act::Step(..) | Act::Index { store: false, .. }) {
+                        if read || !matches!(act, Act::Arith(..) | Act::Neg(..) | Act::Step(..) | Act::Library { .. } | Act::Index { store: false, .. }) {
                             return read;
                         }
                         let Some((reads, writes)) = super::body::typed::touched(act, &probe) else { return false };
                         if reads.iter().any(|r| held.contains(r)) { return false; }
-                        let number = matches!(act, Act::Arith(op, ..) if *op != ir::Arith::Add) || matches!(act, Act::Neg(..) | Act::Step(..));
+                        let number = matches!(act, Act::Arith(op, ..) if *op != ir::Arith::Add) || matches!(act, Act::Neg(..) | Act::Step(..))
+                            || matches!(act, Act::Library { id, .. } if !native::asks(*id));
                         for to in writes {
                             held.remove(&to);
                             put(&mut probe, to, number.then_some(Kind::Num));
@@ -1427,6 +1434,12 @@ impl<'a> Analysis<'a> {
                     Outcome::Rejected => return Err(()),
                     Outcome::Returns(k) => put(regs, *at, (*want == 2).then_some(k)),
                 }
+            }
+            Act::Library { dst, id, args } => {
+                let kinds: Option<Vec<Kind>> = args.iter().map(|r| regs.get(r).copied()).collect();
+                let k = kinds.and_then(|kinds| native::computed(*id, self.ir.rules_at(self.unit(u), pc), &kinds));
+                if twin && k.is_none() { return Err(()); }
+                put(regs, *dst, k);
             }
             Act::ForPrep(a, _) | Act::ForLoop(a, _) =>
                 if twin && counter_kind(regs, *a).is_none() { return Err(()); },
@@ -2231,17 +2244,26 @@ impl Numbers<'_, '_> {
         build: Option<&mut Build<'_>>, refs: &mut Refs,
     ) -> Result<(), String> {
         let kind = native::result(id, self.rules, regs, args, want).ok_or("invalid primitive arguments")?;
+        self.library(callee, id, kind, regs, args, build, refs)
+    }
+
+    /// `dst` = the library function `id` of registers of kinds it computes `kind` from.
+    #[allow(clippy::too_many_arguments)]
+    fn library(
+        &mut self, dst: u32, id: u32, kind: Kind, regs: &Regs, args: &[u32], build: Option<&mut Build<'_>>, refs: &mut Refs,
+    ) -> Result<(), String> {
         let mut values = Vec::with_capacity(args.len());
-        for &r in args {
-            let k = regs[&r];
-            values.push((self.get(r, k.ty().ok_or("invalid primitive operand")?), k));
+        for r in args {
+            let k = *regs.get(r).ok_or("unknown primitive operand")?;
+            values.push((self.get(*r, k.ty().ok_or("invalid primitive operand")?), k));
         }
         let v = self.primitive_value(id, kind, &values, build, refs)?;
-        self.set(callee, v, kind.ty().ok_or("invalid primitive result")?);
+        self.set(dst, v, kind.ty().ok_or("invalid primitive result")?);
         Ok(())
     }
 
-    fn primitive_value(
+    /// What the library function gives for arguments of kinds that [`native::computed`] knows a result for.
+    pub fn primitive_value(
         &mut self, id: u32, kind: Kind, args: &[(Value, Kind)],
         build: Option<&mut Build<'_>>, refs: &mut Refs,
     ) -> Result<Value, String> {
@@ -2257,7 +2279,29 @@ impl Numbers<'_, '_> {
             }
             Kind::Big if id == Intrinsic::ToBig => big::from_number(self.b, x.0, self.bail),
             Kind::Num if matches!(id, Intrinsic::NumberOf | Intrinsic::ToNumber) =>
-                self.b.convert(ConvOp::FromUint, Type::F64, x.0),
+                if x.1 == Kind::Num { x.0 } else { self.b.convert(ConvOp::FromUint, Type::F64, x.0) },
+            _ if matches!(id, Intrinsic::Min | Intrinsic::Max) => {
+                let values: Vec<_> = args.iter().map(|x| x.0).collect();
+                native::extremum(self.b, id, &values)
+            }
+            Kind::Num if id == Intrinsic::ToFloat32 => {
+                let narrow = self.b.convert(ConvOp::Demote, Type::F32, x.0);
+                self.b.convert(ConvOp::Promote, Type::F64, narrow)
+            }
+            Kind::Num if id == Intrinsic::BitCountLeadingZeros32 => {
+                let bits = self.bit_operand(x, Kind::Num);
+                let zeros = self.b.unary(UnaryOp::Clz, bits);
+                self.b.convert(ConvOp::FromUint, Type::F64, zeros)
+            }
+            Kind::Num if id == Intrinsic::Hypot && args.len() != 2 => {
+                let values: Vec<_> = args.iter().map(|x| x.0).collect();
+                if self.rules.has(Rules::SCALED_HYPOT) { native::length(self.b, &values) } else {
+                    let build = build.ok_or("numeric wrapper needs a program module")?;
+                    let target = native::Pair::Hypot.import(build, self.b, refs)?;
+                    let zero = self.b.f64const(0.0);
+                    values.into_iter().fold(zero, |sum, v| self.b.call_fn(target, &[sum, v])[0])
+                }
+            }
             Kind::Int32 | Kind::Num if id == Intrinsic::MultiplyInt32 => {
                 let x = self.bit_operand(x, Kind::Num);
                 let y = self.bit_operand(y, Kind::Num);
@@ -2265,17 +2309,20 @@ impl Numbers<'_, '_> {
             }
             Kind::Bool if x.1 == Kind::Num => native::predicate(self.b, id, x.0),
             Kind::Bool => self.b.iconst(Type::I32, i64::from(id != Intrinsic::IsNan)),
-            Kind::Num if pair.is_some() => {
+            Kind::Num if pair.is_some() && args.len() == 2 => {
                 let build = build.ok_or("numeric wrapper needs a program module")?;
                 let pair = pair.ok_or("invalid binary wrapper")?;
                 let target = pair.import(build, self.b, refs)?;
                 pair.call(self.b, target, x.0, y.0)
             }
-            Kind::Num if unary => {
-                let build = build.ok_or("numeric wrapper needs a program module")?;
-                let target = native::import_unary(build, self.b, refs, id)?;
-                self.b.call_fn(target, &[x.0])[0]
-            }
+            Kind::Num if unary => match native::short(self.b, id, x.0) {
+                Some(v) => v,
+                None => {
+                    let build = build.ok_or("numeric wrapper needs a program module")?;
+                    let target = native::import_unary(build, self.b, refs, id)?;
+                    native::call_unary(self.b, id, target, x.0)
+                }
+            },
             Kind::Num => {
                 let values: Vec<_> = args.iter().map(|x| x.0).collect();
                 native::floating(self.b, id, &values, self.bail)
@@ -2911,6 +2958,11 @@ fn lower(
                 Act::Call { at, args, want, .. } if matches!(regs.get(at), Some(Kind::Native(_))) => {
                     let Kind::Native(id) = regs[at] else { unreachable!() };
                     l.primitive(*at, id, &regs, args, *want, build.as_deref_mut(), &mut refs)?;
+                }
+                Act::Library { dst, id, args } => {
+                    let kinds = args.iter().map(|r| kind(&regs, *r)).collect::<Result<Vec<_>, _>>()?;
+                    let k = native::computed(*id, l.rules, &kinds).ok_or("invalid library arguments")?;
+                    l.library(*dst, *id as u32, k, &regs, args, build.as_deref_mut(), &mut refs)?;
                 }
                 Act::Call { at: callee, args, receiver, want } => {
                     let callee_kind = kind(&regs, *callee)?;

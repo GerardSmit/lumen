@@ -1179,6 +1179,10 @@ fn a_host_call_takes_part_in_inference_and_keeps_to_declared_types() {
 fn computed_global_writes_keep_argument_and_result_types_open() {
     let mut b = Builder::new("main", 0);
     let (f, arg, target, out) = (b.reg(), b.reg(), b.reg(), b.reg());
+    b.get_global(arg, "environment");
+    b.emit(Op::GetField { dst: target, on: arg, name: Const::text("read"), called: true });
+    b.call(target, target, [out]);
+    b.set_field(target, "other", out);
     b.emit(Op::Closure { dst: f, function: 1, captures: vec![] });
     b.set_global("twice", f);
     b.constant(arg, Const::Int(3));
@@ -1187,11 +1191,18 @@ fn computed_global_writes_keep_argument_and_result_types_open() {
     b.ret([out]);
     let mut m = module(vec![b.finish().unwrap(), doubler()]);
     assert_eq!(infer::module(&m)[0].result, Type::Int);
+    m.rules = Rules::FIELDS_ARE_KEYS;
     for id in [Intrinsic::Globals, Intrinsic::NilToGlobals] {
         m.library.globals = vec![("environment".into(), Global::Library(vec![
             ("read".into(), Global::Value(Const::Native(id))),
         ]))];
-        let types = infer::module(&m);
+        // A store by name changes nothing but that name.
+        assert_eq!(infer::module(&m)[0].result, Type::Int);
+        let mut computed = m.clone();
+        let at = computed.functions[0].code.iter().position(|i| matches!(i.op, Op::SetField { .. })).unwrap();
+        let Op::SetField { on, src, .. } = computed.functions[0].code[at].op else { unreachable!() };
+        computed.functions[0].code[at].op = Op::SetIndex { on, key: src, src };
+        let types = infer::module(&computed);
         assert_eq!(types[0].result, Type::Any);
         assert_eq!(types[1].get(0, 0), Type::Any);
         assert!(!m.library.reflects);
@@ -1202,6 +1213,7 @@ fn computed_global_writes_keep_argument_and_result_types_open() {
     expose.library(at, Intrinsic::Globals, []);
     expose.ret([at]);
     m.functions.push(expose.finish().unwrap());
+    m.init.push(2);
     assert_eq!(infer::module(&m)[0].result, Type::Any);
 }
 
@@ -1600,6 +1612,39 @@ fn services_on_objects_and_names_lower() {
     b.ret([out + 3]);
     let m = lowers(b.finish().unwrap());
     assert_eq!(count(&m, |op| matches!(op, Op::Library { .. })), services.len() + 1);
+}
+
+#[test]
+fn library_functions_lower_for_numbers_and_anything_else() {
+    use Intrinsic as I;
+    let doubles = Rules::DOUBLE_NUMBERS.with(Rules::COERCES_TO_NUMBER);
+    for rules in [Rules::default(), doubles, doubles.with(Rules::SCALED_HYPOT), Rules::MATH_DOMAIN_ERRORS.with(Rules::INTEGRAL_ROUNDING)] {
+        for known in [Type::Any, Type::Num, Type::Int, Type::Text] {
+            let mut b = Builder::new("f", 3);
+            b.function().param_types = vec![known; 3];
+            let head = b.here();
+            let mut one = |id| { let dst = b.reg(); b.library(dst, id, [0]); dst };
+            let mut made: Vec<Reg> = [I::Floor, I::Round, I::RoundEven, I::RoundAway, I::Sqrt, I::Sign, I::Exp, I::Sin, I::Abs, I::IsNan, I::IsSafeInteger,
+                I::BitCountLeadingZeros32, I::ToFloat32, I::NumberOf, I::ToText, I::IsList, I::Hypot, I::Min].into_iter().map(&mut one).collect();
+            for (id, args) in [(I::MultiplyInt32, vec![0, 1]), (I::Pow, vec![0, 1]), (I::Atan2, vec![0, 1]), (I::Hypot, vec![0, 1, 2]), (I::Max, vec![0, 1, 2, 0, 1, 2, 0, 1, 2, 0])] {
+                let dst = b.reg();
+                b.library(dst, id, args);
+                made.push(dst);
+            }
+            // The limits of a number, one inside the other.
+            let (low, high) = (b.reg(), b.reg());
+            b.constant(high, Const::Num(5.0));
+            b.library(high, I::Min, [made[1], high]);
+            b.constant(low, Const::Num(0.0));
+            b.library(low, I::Max, [low, high]);
+            b.branch(made[9], true, head);
+            made.push(low);
+            b.ret(made);
+            let mut m = module(vec![b.finish().unwrap()]);
+            m.rules = rules;
+            compile(m).unwrap_or_else(|why| panic!("{known:?}: {why}"));
+        }
+    }
 }
 
 #[test]

@@ -161,6 +161,19 @@ fn float_min_max_and_saturation() {
         b.ret(&[y]);
         b.finish();
         m.define(name, &f).unwrap();
+        // The same with a constant on either side.
+        for (side, limit) in [("right", 1.5), ("left", -1.5), ("zero", -0.0)] {
+            let name = format!("{name}_{side}");
+            let mut f = Function::new(&name, Signature::new(vec![Type::F64], vec![Type::F64]));
+            let mut b = FunctionBuilder::new(&mut f);
+            let entry = b.create_entry_block();
+            let x = b.block_params(entry)[0];
+            let k = b.f64const(limit);
+            let y = if side == "left" { b.binary(op, k, x) } else { b.binary(op, x, k) };
+            b.ret(&[y]);
+            b.finish();
+            m.define(&name, &f).unwrap();
+        }
     }
     let mut f = Function::new("sat", Signature::new(vec![Type::F64], vec![Type::I32]));
     let mut b = FunctionBuilder::new(&mut f);
@@ -183,6 +196,14 @@ fn float_min_max_and_saturation() {
         assert_eq!(fun(-0., 0.).to_bits(), zero.to_bits());
         assert_eq!(fun(0., -0.).to_bits(), zero.to_bits());
         assert!(fun(f64::NAN, 1.).is_nan() && fun(1., f64::NAN).is_nan());
+        for (side, limit) in [("right", 1.5), ("left", -1.5), ("zero", -0.0)] {
+            let one: extern "C" fn(f64) -> f64 =
+                unsafe { std::mem::transmute(jit.address(&format!("{name}_{side}")).unwrap()) };
+            assert!(one(f64::NAN).is_nan());
+            for x in [f64::NEG_INFINITY, -2.0, -1.5, -0.0, 0.0, 1.0, 1.5, 7.0, f64::INFINITY] {
+                assert_eq!(one(x).to_bits(), fun(x, limit).to_bits(), "{name} of {x} and {limit}");
+            }
+        }
     }
 }
 

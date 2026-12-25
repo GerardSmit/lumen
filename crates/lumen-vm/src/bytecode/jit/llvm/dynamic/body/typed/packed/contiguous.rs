@@ -6,6 +6,7 @@ use super::super::{abi, Act, ArithOp, CmpOp, Const, Kind, Lower, Node, Rhs, Type
 use super::super::super::unnamed_range;
 use crate::bytecode::jit::llvm::dynamic::{native, twin};
 use crate::bytecode::jit::emit;
+use crate::aot_abi::dynamic::Intrinsic;
 use crate::ir::Op;
 use lumen_codegen::{BinaryOp, Block, ConvOp, IntCC, MemKind, Type, Value};
 #[cfg(feature = "llvm-loop-simd")]
@@ -64,6 +65,8 @@ struct Plan {
     stride: Option<Arg>,
     globals: BTreeSet<usize>,
     members: BTreeMap<usize, usize>,
+    /// The library functions that need no such load, by the instruction that runs them.
+    direct: BTreeMap<usize, Intrinsic>,
     /// An induction-only store (possibly strided).
     fill: Option<(u32, Arg, Arg)>,
     /// A loop-carried number and the last action that defines it.
@@ -204,6 +207,13 @@ impl Plan {
                     let x = p.scalar(p.get(*x))?;
                     let y = match tail { [] => None, [y] => Some(p.scalar(p.get(*y))?), _ => return None };
                     (at, p.record(Action::Scalar(Scalar::Call { field, x, y })))
+                }
+                Act::Library { dst, id, ref args } if p.counter.is_some() => {
+                    let (x, y) = match args[..] { [x] => (x, None), [x, y] => (x, Some(y)), _ => return None };
+                    let x = p.scalar(p.get(x))?;
+                    let y = match y { Some(y) => Some(p.scalar(p.get(y))?), None => None };
+                    p.direct.insert(pc, id);
+                    (dst, p.record(Action::Scalar(Scalar::Call { field: pc, x, y })))
                 }
                 Act::Step(r, x, by) => {
                     let amount = match *t.states[&node].get(&p.counter?)? {

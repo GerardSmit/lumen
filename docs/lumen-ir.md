@@ -15,6 +15,7 @@ Lumen IR. Everything after it is written once and cannot tell which language a p
 |---|---|
 | Format, builder, checks, printing | `crates/lumen-vm/src/ir/` |
 | Passes for every output (types, unset variables, constants, dead code) | `crates/lumen-vm/src/ir/infer.rs`, `assigned.rs`, `opt.rs` |
+| Uses of the library that are known before the program runs | `crates/lumen-vm/src/ir/spaces.rs`, `resolve.rs` |
 | IR to bytecode, for the interpreter and the JIT | `crates/lumen-vm/src/ir/encode.rs`, `encode/` |
 | Frontends | `crates/lumen-{js,py,luau,gdscript,pascal}/src/ir/` |
 | IR to LLVM IR | `crates/lumen-vm/src/bytecode/jit/llvm/dynamic/` |
@@ -560,6 +561,19 @@ compared with a constant tag.
   returned, joined with another one, or a name that reflection can reach) makes its parameters unknown. A call
   of a function that has not returned yet continues nowhere, so a recursive function finds the type of its own
   result.
+- It follows captured variables whose every store is known (`ir/settled.rs`). A cell or a capture by value holds
+  the join of all that is stored in it: a type, a namespace or a library function. A variable that only ever
+  holds closures of one function has that function, and one that holds one constant is replaced by it
+  (`settled::constants`) where nobody can see it unset. A function whose returns all give closures of one
+  function gives its callers that function.
+- It follows the declared library (`ir/spaces.rs`): namespaces, library functions and constants, through
+  registers, captured variables and globals that are stored once. A name counts as unchanged while nothing is
+  stored under it. A namespace is known while it is only read and stored to by constant names, called,
+  constructed, tested or compared by identity, or the receiver of a call that does nothing with it. Any other
+  use (passed, stored, returned, a computed name, joined with another value that is still read) makes all its
+  names unknown. The table of the globals is such a namespace: whoever gets it out of sight can change every
+  global. `Types::library` lists the operations that read or run something known, and `library_type` gives
+  the results of library functions.
 - Integer arithmetic is `Any` under the rules that promote on overflow. Whether other integers overflow is
   not a question of types: operations that can raise an error are never taken as pure.
 - A module that cannot be analyzed within its limits gets no types. A function with more than 100000
@@ -587,6 +601,17 @@ elsewhere (a branch target or a handler), and writes of registers that a debugge
 `ir/arguments.rs` settles missing and extra arguments when `Module::declare` runs. A call known to run one
 function passes the constant defaults of the arguments it lacks. A function that only reads the length and
 elements at known positions of its `RestList` reads them with `RestCount` and `Varargs` instead.
+
+`ir/resolve.rs` runs for native output, on the whole program after captured variables are copied into closures. A
+read of an unchanged constant becomes `Const`, and a call of a known library function with fixed arguments and at
+most one result becomes `Op::Library` with the same arguments (`Truth`, `Copy` or `New` where that is all it does),
+without the receiver, which such a function does not get. Constructions go the same way. Functions that enter code
+they are given stay calls. The lookups that then nobody reads go. A new library function that needs nothing from
+its call site is added to `stands_alone` there, and its result to `library_type`.
+
+`Op::Library` on numbers is computed in place, by one implementation (`native::computed` says for which kinds,
+`Numbers::primitive_value` how) in the general body, the typed body and the numeric twins. The general body tests
+the tags it does not know and asks the service otherwise.
 
 `ir/specialize.rs` uses what functions expect. `Module::declare` runs it for native output. The code of a
 function becomes two copies on the same registers: the first one compares `TagOf` of the register with the tag
