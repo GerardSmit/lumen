@@ -760,7 +760,7 @@ impl<L: Lang> Shelf for Shelved<L> {
 }
 
 /// How many prototypes have looks before those that no unit asks for are dropped.
-const MOST_SHELVES: usize = 2048;
+const MOST_SHELVES: usize = 256;
 
 thread_local! {
     /// The shelves with something on them, and how many it takes to tidy them.
