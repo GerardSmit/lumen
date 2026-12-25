@@ -1147,7 +1147,7 @@ impl Fun<'_> {
                     out.push((*dst, Slot::Is(count)));
                 }
             }
-            Op::ArgCount { dst } => out.push((*dst, Slot::Is(count))),
+            Op::ArgCount { dst } | Op::RestCount { dst } => out.push((*dst, Slot::Is(count))),
             Op::Concat { dst, parts } => {
                 // concat_all passes a single object through unchanged. For longer
                 // inputs, a hook on either operand can return an arbitrary value.

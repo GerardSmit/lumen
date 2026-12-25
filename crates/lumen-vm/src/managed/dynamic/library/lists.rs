@@ -69,7 +69,12 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             }))
         }
         I::ListKeys | I::ListEntries => {
-            let items = snapshot(ctx, &arg(args, 0))?;
+            let list = arg(args, 0);
+            // A program that steps through a list sees what happens to it meanwhile.
+            if ctx.rules().has(Rules::ITERATOR_RECORDS) && list.table_kind() == Some(abi::LIST) {
+                return new_cursor(ctx, super::super::table::Cursor::Indexed { source: list, next: 0, pairs: id == I::ListEntries });
+            }
+            let items = snapshot(ctx, &list)?;
             let mut out = Vec::new();
             reserve(ctx, &mut out, items.len())?;
             for (i, v) in items.into_iter().enumerate() {

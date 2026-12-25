@@ -233,6 +233,14 @@ pub const FRAME_ITEMS: u32 = u32::from_le_bytes(*b"ITEM");
 /// an ordinary cursor when they do not recognize this request.
 #[cfg(any(feature = "aot-buffer", feature = "aot-dynamic-lowering"))]
 pub const FRAME_VIEWS: u32 = u32::from_le_bytes(*b"VIEW");
+/// Beside one of the two requests above, in the aux of the second scratch word: the runtime may keep any
+/// other cursor there too, over the entries of a map or set or the positions of a list. The iterator
+/// register then holds the source with an aux of the runtime's own, which only [`Service::Next`],
+/// [`Service::NextPair`] and [`Service::CloseIterator`] understand.
+pub const FRAME_ENTRIES: u32 = u32::from_le_bytes(*b"ENTR");
+/// Scratch words of a private iterator, and behind them the two a [`Service::NextPair`] uses.
+pub const ITERATOR_WORDS: u32 = 3;
+pub const PAIR_WORDS: u32 = 2;
 /// The slot a field site keeps for a read that found the length of containers of the shape it
 /// keeps, which their [`Direct::count`] gives.
 pub const LENGTH_SLOT: u32 = u32::MAX;
@@ -1336,6 +1344,10 @@ services! {
     /// Close an unfinished iterator `R(a)`. With `imm` 1, `R(b)` receives what closing returned
     /// (a promise for an asynchronous generator) and `R(c)` whether anything was called.
     CloseIterator = 87, "aot-dynamic", lumen_d1_close_iterator, ANY;
+    /// [`Service::Next`] for a value that is only taken apart. A step that makes a pair does not build it:
+    /// its parts go to the [`PAIR_WORDS`] behind the scratch words of the iterator and `R(a)` is a HOLE,
+    /// which no other value of an iterator is.
+    NextPair = 88, "aot-dynamic", lumen_d1_next_pair, ANY;
 
     /// Raise `R(a)`. Always returns EXCEPTION or an uncatchable status. `imm`: [`THROW_KEEPS_FRAMES`].
     Throw = 96, "aot-dynamic", lumen_d1_throw, ANY;

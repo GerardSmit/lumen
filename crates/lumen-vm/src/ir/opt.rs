@@ -87,7 +87,7 @@ impl Known {
     }
 }
 
-fn known_const(c: &Const) -> bool {
+pub(super) fn known_const(c: &Const) -> bool {
     matches!(c, Const::Nil | Const::Null | Const::Bool(_) | Const::Int(_) | Const::Int32(_) | Const::Num(_) | Const::Float32(_) | Const::Text(_))
 }
 
@@ -360,7 +360,7 @@ fn pure(op: &Op, rules: Rules, types: &Types, pc: usize) -> bool {
     let ty = |r: &Reg| types.get(pc, *r);
     match op {
         Op::Const { .. } | Op::Copy { .. } | Op::Clear { .. } | Op::NewCell { .. } | Op::Closure { .. } | Op::GetCapture { .. }
-        | Op::ArgCount { .. } | Op::NewTarget { .. } | Op::Running { .. } | Op::RestList { .. } | Op::Literal { .. } | Op::IsKind { .. } => true,
+        | Op::ArgCount { .. } | Op::RestCount { .. } | Op::NewTarget { .. } | Op::Running { .. } | Op::RestList { .. } | Op::Literal { .. } | Op::IsKind { .. } => true,
         Op::Varargs { results: Results::To { .. } } => true,
         Op::GetGlobal { optional, .. } => *optional,
         Op::New { kind, .. } | Op::NewSized { kind, .. } => matches!(*kind, abi::LIST | abi::TUPLE),

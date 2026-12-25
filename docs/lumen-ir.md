@@ -91,7 +91,7 @@ Branch targets are positions in `code`. While a function is written, they are la
 | Arithmetic | `Binary` `Negate` `Invert` `Truth` `Compare` `IsKind` `Convert` `Increment` `Length` `Concat` `Format` |
 | Access | `GetIndex` `SetIndex` `GetField` `SetField` `GetPath` `GetHostField` `GetPrivate` `SetPrivate` `Method` `Delete` `Contains` `GetSlice` `SetSlice` `GetParent` `Define` `Accessor` |
 | Containers and objects | `New` `NewObject` `NewClass` `NewSized` `NewFilled` `NewRepeated` `UseLayout` `Append` `Extend` `SetRun` `CopyValue` `GetPrototype` `SetPrototype` `InstanceOf` |
-| Calls | `Call` `TailCall` `CallList` `Construct` `Return` `Varargs` `RestList` `ArgCount` `NewTarget` `Running` |
+| Calls | `Call` `TailCall` `CallList` `Construct` `Return` `Varargs` `RestList` `ArgCount` `RestCount` `NewTarget` `Running` |
 | Loops | `ForPrep` `ForLoop` `ForInPrep` `ForInNext` `ForInLoop` `Iterate` `Next` `Unpack` `CloseIterator` `IterateAsync` `NextAsync` `CloseAsync` |
 | Errors | `Throw` `Fail` `CheckSet` `Enter` `Leave` |
 | Lifetime | `Release` |
@@ -584,6 +584,10 @@ elsewhere (a branch target or a handler), and writes of registers that a debugge
 | Typed forms | `Binary` of `Add` or `Sub` with a small whole constant on an `Int`, `Int32` or `Num` of the same kind is `Op::Increment`. `Truth` of a `Bool` and `Convert` to its own type are `Copy` |
 | Dead operations | An operation without effects whose results are never read goes. Only constants, copies, closures and cells, and arithmetic, comparison and conversion on operands whose types make them unable to fail |
 
+`ir/arguments.rs` settles missing and extra arguments when `Module::declare` runs. A call known to run one
+function passes the constant defaults of the arguments it lacks. A function that only reads the length and
+elements at known positions of its `RestList` reads them with `RestCount` and `Varargs` instead.
+
 `ir/specialize.rs` uses what functions expect. `Module::declare` runs it for native output. The code of a
 function becomes two copies on the same registers: the first one compares `TagOf` of the register with the tag
 of the expected type, which is all `infer` needs to know the type from there on, and the second one is the code
@@ -639,7 +643,7 @@ instruction for such an operation. `releases` says that a value goes as soon as 
 Operations with no core instruction, which every language has to write through `Target::operation`:
 `Invert`, `Convert`, `Increment`, `Format`, `Delete`, `Contains`, `GetSlice`, `SetSlice`, `GetParent`, `Define`,
 `Accessor`, `GetPath`, `GetHostField`, `GetPrivate`, `SetPrivate`, `New`, `NewSized`, `NewObject`, `NewClass`, `UseLayout`, `NewFilled`, `NewRepeated`, `Append`, `Extend`, `SetRun`,
-`CopyValue`, `GetPrototype`, `SetPrototype`, `InstanceOf`, `CallList`, `Construct`, `RestList`, `ArgCount`,
+`CopyValue`, `GetPrototype`, `SetPrototype`, `InstanceOf`, `CallList`, `Construct`, `RestList`, `ArgCount`, `RestCount`,
 `NewTarget`, `Iterate`, `Next`, `Unpack`, `CloseIterator`, `IterateAsync`, `NextAsync`, `CloseAsync`, `Throw`,
 `Fail`, `CheckSet`, `Await`, `Delegate`, `Library`, `BranchNil`, `BranchGiven`, an unproven `Typed`, and these forms of
 core operations: `Call` and `TailCall` with a receiver, `GetCell` with `unset`, `GetGlobal` with `optional`, `Binary` of a

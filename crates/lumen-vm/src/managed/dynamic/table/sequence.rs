@@ -170,6 +170,27 @@ impl Context {
         }
     }
 
+    /// Take a short list or tuple apart without a copy of all its elements. False, with nothing done, when
+    /// it is iterated another way or, with `exact`, has another length.
+    pub(super) fn t_unpack_items(&self, r: &Regs, first: u32, src: u32, count: usize, exact: bool) -> bool {
+        const MOST: usize = 8;
+        if count > MOST || self.rules().has(Rules::ITERATES_PAIRS) { return false; }
+        let on = r.get(src);
+        if !matches!(on.table_kind(), Some(abi::LIST | abi::TUPLE)) || self.hook(&on, Hook::Iterate).is_some() { return false; }
+        // A register can hold the last reference to the source or to an element.
+        let mut values: [Value; MOST] = core::array::from_fn(|_| Value::NIL);
+        let read = on.read_table(|t| {
+            if exact && t.items.len() != count { return false; }
+            for (to, from) in values[..count].iter_mut().zip(t.items.iter()) {
+                if from.tag() != abi::HOLE { *to = from.clone(); }
+            }
+            true
+        });
+        if read != Some(true) { return false; }
+        for (i, v) in values.into_iter().take(count).enumerate() { r.set(first + i as u32, v); }
+        true
+    }
+
     fn t_pair(&self, pair: &Value) -> Res<(Value, Value)> {
         let found = pair.with_table(|t| match (t.items.first(), t.items.get(1), t.items.len()) {
             (Some(k), Some(v), 2) => Some((k.clone(), v.clone())),
@@ -246,6 +267,28 @@ impl Context {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_lists_are_taken_apart_in_place_of_their_own_register() {
+        crate::managed::dynamic::image::tests::with_module(|ctx| {
+            let list = ctx.new_list(abi::LIST, vec![Value::int(4), Value::HOLE, Value::int(6)]).unwrap();
+            let owners = list.payload().unwrap().strong();
+            let mut words: [Value; 4] = core::array::from_fn(|_| Value::NIL);
+            // SAFETY: four live registers that outlive the view.
+            let r = unsafe { Regs::new(words.as_mut_ptr().cast()) };
+            r.set(1, list.clone());
+            assert!(!ctx.t_unpack_items(&r, 0, 1, 2, true));
+            assert!(!ctx.t_unpack_items(&r, 0, 1, 9, false));
+            assert!(r.get(1).same(&list) && r.get(0).is_nil());
+            assert!(ctx.t_unpack_items(&r, 0, 1, 4, false));
+            assert_eq!(r.get(0).as_index(), Some(4));
+            assert!(r.get(1).is_nil() && r.get(3).is_nil());
+            assert_eq!(r.get(2).as_index(), Some(6));
+            assert_eq!(list.payload().unwrap().strong(), owners);
+            r.set(1, Value::int(3));
+            assert!(!ctx.t_unpack_items(&r, 0, 1, 1, false));
+        });
+    }
 
     #[test]
     fn slices_clamp_like_ranges() {

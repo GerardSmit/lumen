@@ -593,6 +593,10 @@ service! {
         Ok(())
     }
 
+    fn lumen_d1_next_pair(ctx, r, a, b, c, imm) {
+        ctx.t_next_pair_reg(&r, a, b, c, imm)
+    }
+
     fn lumen_d1_for_in_prep(ctx, r, a, b, c, imm) {
         let generator = r.get(a);
         if ctx.t_is_iterator(&generator) { return Ok(()); }
@@ -648,6 +652,7 @@ service! {
 
     fn lumen_d1_unpack(ctx, r, a, b, c, imm) {
         let count = c as usize;
+        if imm < 2 && ctx.t_unpack_items(&r, a, b, count, imm == 1) { return Ok(()); }
         let most = match imm { 0 => count, 1 => count + 1, _ => usize::MAX };
         let (values, unfinished) = ctx.take(&r.get(b), most)?;
         let given = values.len();
