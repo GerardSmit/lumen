@@ -543,7 +543,9 @@ mod tests {
     fn what_each_turn_can_change_has_no_span() {
         assert_eq!(spans(|_| 0, |b, _| b.set_field(1, "x", 1)).0, 0);
         assert_eq!(spans(|_| 0, |b, on| push(b, on)).0, 0);
-        assert_eq!(spans(|_| 0, |b, on| b.copy(on, 1)).0, 0);
+        // The one that is copied stays the same, unless the loop writes that, too.
+        assert_eq!(spans(|_| 0, |b, on| b.copy(on, 1)).0, 1);
+        assert_eq!(spans(|_| 0, |b, on| { b.copy(on, 1); b.copy(1, on); }).0, 0);
     }
 
     #[test]

@@ -282,6 +282,13 @@
       "control"
     ]
   },
+  "javascript/refused_writes.js": {
+    "row": "Write to frozen objects and to accessors without a setter from strict and from other code. Setters run on frozen objects.",
+    "groups": [
+      "objects",
+      "exceptions"
+    ]
+  },
   "javascript/regex_text.js": {
     "row": "Match, test, replace with templates and callbacks, split and scan text with regular expressions. Variants: other patterns, flags.",
     "groups": [
