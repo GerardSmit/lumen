@@ -355,8 +355,7 @@ impl Props {
         if !self.elems.packed_known_plain() && run.iter().any(PackedValue::is_hole) {
             return None;
         }
-        let copy: Vec<PackedValue> = run.to_vec();
-        Some(super::PackedVec::from_plain(copy))
+        Some(super::PackedVec::copies_of(&[run]))
     }
 
     /// The packed element slice, when this map uses packed storage.

@@ -780,8 +780,8 @@ unsafe extern "C" fn extend_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs:
     if !Gc::ptr_eq(list, from) {
         let b = from.borrow();
         let len = b.props.length_property().map(|p| p.value());
-        if let (Some(all), Some(Value::Num(len))) = (b.props.packed_elements(), len) {
-            if all.len() as f64 == len && !all.iter().any(crate::value::PackedValue::is_hole) {
+        if let (Some(all), Some(Value::Num(len))) = (b.props.elements_without_holes(), len) {
+            if all.len() as f64 == len {
                 note(all.len());
                 if !ext_ops::append_run(list, all) {
                     ext_ops::append_to(list, all.iter().map(crate::value::PackedValue::unpack), false);

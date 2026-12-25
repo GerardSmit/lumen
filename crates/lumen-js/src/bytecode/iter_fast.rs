@@ -539,6 +539,20 @@ pub(crate) fn view_values(i: &Interp, v: &Value) -> Option<Vec<Value>> {
     i.ta_values(info)
 }
 
+/// A new array of the elements iterating the array `v` yields, when that runs no code and none is a hole.
+pub(crate) fn copied(i: &Interp, v: &Value) -> Option<Value> {
+    let Value::Obj(o) = v else { return None };
+    if disabled() || !array_ok(i, o) {
+        return None;
+    }
+    let b = o.try_borrow().ok()?;
+    let n = b.props.elements_without_holes()?.len();
+    if !matches!(b.props.length_property()?.value(), Value::Num(len) if len == n as f64) {
+        return None;
+    }
+    crate::value::Object::slice_packed(&b, 0, n, i.array_proto.clone()).map(Value::Obj)
+}
+
 /// [`array_values`], [`coll_values`] or [`view_values`].
 pub(crate) fn values(i: &Interp, v: &Value) -> Option<Vec<Value>> {
     array_values(i, v).or_else(|| coll_values(i, v)).or_else(|| view_values(i, v))

@@ -119,7 +119,7 @@ static QUICK: [Quick; COUNT] = {
     use WordGives::{Kept, Number, Own, Truth};
     [
         quick(array_slice, slice, 0, 2, Own, LIST_WRITES),
-        quick(array_concat, concat, 1, 1, Own, LIST_WRITES),
+        quick(array_concat, concat, 0, 3, Own, LIST_WRITES),
         quick(array_join, join, 0, 1, Own, LIST_WRITES),
         quick(array_index_of, index_of, 1, 1, Number, &[]),
         quick(array_includes, includes, 1, 1, Truth, &[]),
@@ -760,10 +760,28 @@ fn slice(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
 }
 
 fn concat(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
-    let [other] = args else { return None };
-    let (a, b) = (usual_array(i, this)?, usual_array(i, other)?);
-    let (a, b) = (elements(&a)?, elements(&b)?);
-    Some(Value::Obj(Object::new_array_of_runs(i.array_proto.clone(), [a, b])))
+    const MOST: usize = 4;
+    if args.len() >= MOST || !matches!(this, Value::Obj(_)) {
+        return None;
+    }
+    // Of anything but an object it takes the value itself.
+    let mut lists: [Option<Ref<'_, Object>>; MOST] = std::array::from_fn(|_| None);
+    let mut single: [Option<PackedValue>; MOST] = std::array::from_fn(|_| None);
+    for (k, v) in std::iter::once(this).chain(args).enumerate() {
+        match v {
+            Value::Obj(_) => lists[k] = Some(usual_array(i, v)?),
+            v => single[k] = Some(PackedValue::pack(v.clone())),
+        }
+    }
+    let mut runs: [&[PackedValue]; MOST] = [&[]; MOST];
+    for (run, (list, one)) in runs.iter_mut().zip(lists.iter().zip(&single)) {
+        *run = match (list, one) {
+            (Some(b), _) => elements(b)?,
+            (None, Some(v)) => std::slice::from_ref(v),
+            (None, None) => break,
+        };
+    }
+    Some(Value::Obj(Object::new_array_of_runs(i.array_proto.clone(), &runs)))
 }
 
 fn join(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
