@@ -16,6 +16,8 @@ mod exits;
 pub(crate) mod expect;
 pub(crate) mod fit;
 mod generators;
+#[cfg(feature = "aot-dynamic-lowering")]
+pub(crate) mod inline;
 mod flow;
 pub mod infer;
 mod layout;
@@ -31,11 +33,12 @@ pub mod settled;
 pub mod sharing;
 mod spaces;
 mod specialize;
+mod bodies;
 mod splice;
 #[cfg(all(test, feature = "aot-dynamic-lowering"))]
 mod tests;
 mod verify;
-mod walks;
+pub(crate) mod walks;
 
 pub use build::{Binding, Builder, Label};
 pub use exits::{Cleanup, Ending};
@@ -596,7 +599,6 @@ impl Module {
     /// expect. What classes declare is spelled out: the names of the fields, and the initializer that takes
     /// them from a table.
     pub fn declare(&mut self) {
-        walks::module(self);
         arguments::module(self);
         generators::module(self);
         specialize::module(self);

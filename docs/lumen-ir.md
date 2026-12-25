@@ -15,6 +15,7 @@ Lumen IR. Everything after it is written once and cannot tell which language a p
 |---|---|
 | Format, builder, checks, printing | `crates/lumen-vm/src/ir/` |
 | Passes for every output (types, unset variables, constants, dead code) | `crates/lumen-vm/src/ir/infer.rs`, `assigned.rs`, `opt.rs` |
+| Bodies of functions and generators in place of their calls | `crates/lumen-vm/src/ir/inline.rs`, `generators.rs`, `splice.rs` |
 | What registers are expected to hold, without a promise | `crates/lumen-vm/src/ir/expect.rs` |
 | Uses of the library that are known before the program runs | `crates/lumen-vm/src/ir/spaces.rs`, `resolve.rs` |
 | IR to bytecode, for the interpreter and the JIT | `crates/lumen-vm/src/ir/encode.rs`, `encode/` |
@@ -610,6 +611,15 @@ that of the library; otherwise the call happens as it was written. This is for o
 `ir/arguments.rs` settles missing and extra arguments next. A call known to run one
 function passes the constant defaults of the arguments it lacks. A function that only reads the length and
 elements at known positions of its `RestList` reads them with `RestCount` and `Varargs` instead.
+
+`ir/inline.rs` runs the bodies of functions in place of their calls, for native output, a few rounds with
+`ir/resolve.rs` between them. It takes calls whose callee `infer` proves, or for which `ir/expect.rs` expects one
+function. `Op::IsClosure` asks whether that one is there, and the ordinary call is kept for any other. Where
+nothing else can be there, neither is needed. The body gets registers of its own, returns become jumps, and what
+its frame would have let go of is cleared at the end. A captured variable is that of the caller, when both have the
+same one. A variable that exists once in the whole program is captured by the caller too. Others are read out of
+the closure with `Op::CaptureOf`. Functions that look at their call, suspend, call themselves, or whose frames an
+exception shows stay calls. `ir/splice.rs` writes copied bodies, for `ir/generators.rs` too.
 
 `ir/resolve.rs` runs for native output, on the whole program after captured variables are copied into closures. A
 read of an unchanged constant becomes `Const`, and a call of a known library function with fixed arguments and at

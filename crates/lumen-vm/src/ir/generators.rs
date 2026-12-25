@@ -7,10 +7,10 @@
 //!
 //! The generator must not be able to tell: its body reads nothing about its call or its closure, no trace shows
 //! its frame, and no handler is active where it yields, so closing it runs none of its code.
-use super::encode::regs_mut;
 use super::live::{entered, pads, Ends};
+use super::bodies::Splice;
 use super::splice::replace_with;
-use super::{fit, infer, opt, successors, Args, Compare, Const, Flow, FuncId, Function, Inst, Intrinsic, Kinds, Module, Op, Over, Reg, Results, Rules, Spread, Type};
+use super::{infer, opt, successors, Args, Compare, Const, Flow, FuncId, Function, Inst, Intrinsic, Kinds, Module, Op, Over, Reg, Results, Rules, Spread, Type};
 use crate::aot_abi::dynamic as abi;
 use std::collections::BTreeSet;
 
@@ -258,18 +258,13 @@ fn stepped(f: &Function, call: usize) -> Option<Stepped> {
     Some(out)
 }
 
-/// Where a branch of the new code goes.
-enum Goal { Label(usize), Body(usize) }
-
 struct Writer<'a> {
     m: &'a Module,
     f: &'a Function,
     g: &'a Function,
-    code: Vec<Inst>,
-    goals: Vec<(usize, Goal)>,
-    labels: Vec<usize>,
-    /// Where each instruction of the body is.
-    body: Vec<usize>,
+    out: Splice,
+    /// The label of the first instruction of the body.
+    body: usize,
     /// The instruction whose position and rules the next operations have.
     site: usize,
     /// The first register of the body, and those that say where it goes on, which step runs it and the value
@@ -286,18 +281,19 @@ const FRESH: usize = 0;
 const DONE: usize = MOST_YIELDS + 1;
 
 impl Writer<'_> {
-    fn op(&mut self, op: Op) {
+    fn inst(&self, op: Op) -> Inst {
         let i = &self.f.code[self.site];
-        self.code.push(Inst { op, at: i.at, rules: i.rules });
+        Inst { op, at: i.at, rules: i.rules }
     }
-    fn label(&mut self) -> usize {
-        self.labels.push(usize::MAX);
-        self.labels.len() - 1
+    fn op(&mut self, op: Op) {
+        let i = self.inst(op);
+        self.out.code.push(i);
     }
-    fn bind(&mut self, label: usize) { self.labels[label] = self.code.len(); }
+    fn label(&mut self) -> usize { self.out.label() }
+    fn bind(&mut self, label: usize) { self.out.bind(label); }
     fn branch(&mut self, op: Op, label: usize) {
-        self.goals.push((self.code.len(), Goal::Label(label)));
-        self.op(op);
+        let i = self.inst(op);
+        self.out.branch(i, label);
     }
     fn number(&mut self, dst: Reg, n: usize) {
         let value = if self.m.rules_at(self.f, self.site).has(Rules::DOUBLE_NUMBERS) { Const::Num(n as f64) } else { Const::Int(n as i64) };
@@ -341,7 +337,7 @@ impl Writer<'_> {
         let own = self.m.function_rules(self.f);
         let mut count = 0;
         for (pc, i) in g.code.iter().enumerate() {
-            self.body.push(self.code.len());
+            self.bind(self.body + pc);
             match &i.op {
                 Op::Yield { values, results } => {
                     let value = self.base + values.regs[0];
@@ -358,14 +354,8 @@ impl Writer<'_> {
                 }
                 Op::Return { .. } => self.branch(Op::Jump { to: 0 }, finish),
                 op => {
-                    let mut op = op.clone();
-                    regs_mut(&mut op, &mut |r| *r += self.base);
-                    if let Some(to) = op.target_mut() {
-                        self.goals.push((self.code.len(), Goal::Body(*to)));
-                        *to = 0;
-                    }
-                    let rules = self.m.rules_at(g, pc);
-                    self.code.push(Inst { op, at: i.at, rules: (rules != own).then_some(rules) });
+                    let (rules, base) = (self.m.rules_at(g, pc), self.base);
+                    self.out.copy(op, i, (rules != own).then_some(rules), self.body, &|r| r + base);
                 }
             }
         }
@@ -402,14 +392,16 @@ fn inlined(m: &Module, id: FuncId, call: usize, g: FuncId, known: &dyn Fn(Reg) -
     let found = stepped(&f, call)?;
     let base = f.regs;
     let state = base + g.regs;
+    let mut out = Splice::default();
+    let body = out.labels(g.code.len());
     let mut w = Writer {
-        m, f: &f, g, code: Vec::with_capacity(f.code.len() + g.code.len() + 32), goals: vec![], labels: vec![], body: vec![], site: 0,
+        m, f: &f, g, out, body, site: 0,
         base, state, step: state + 1, value: state + 2, scratch: state + 3,
     };
     let start = w.label();
     let mut places = Vec::with_capacity(f.code.len() + 1);
     for (pc, i) in f.code.iter().enumerate() {
-        places.push(w.code.len());
+        places.push(w.out.code.len());
         w.site = pc;
         if pc == found.call {
             // What is no function yet fails as before.
@@ -444,23 +436,18 @@ fn inlined(m: &Module, id: FuncId, call: usize, g: FuncId, known: &dyn Fn(Reg) -
                 w.branch(Op::Jump { to: 0 }, start);
             }
         } else {
-            w.code.push(i.clone());
+            w.out.code.push(i.clone());
         }
     }
-    places.push(w.code.len());
+    places.push(w.out.code.len());
     if found.steps.len() > 1 {
         w.site = found.steps[0].pc;
         w.bind(start);
         w.run(&found.steps);
     }
-    let Writer { code, goals, labels, body, scratch, .. } = w;
-    f.code = code;
+    let Writer { out, scratch, .. } = w;
     f.regs = scratch + 1;
-    fit::moved(&mut f, &places);
-    for (at, goal) in goals {
-        let to = match goal { Goal::Label(l) => labels[l], Goal::Body(pc) => body[pc] };
-        *f.code[at].op.target_mut()? = to;
-    }
+    out.finish(&mut f, &places)?;
     Some(f)
 }
 

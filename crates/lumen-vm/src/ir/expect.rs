@@ -577,6 +577,10 @@ impl<'m> World<'m> {
                 out.push((*dst, Hint::Node(*function as u32)));
             }
             Op::Running { dst } => out.push((*dst, Hint::Node(id as u32))),
+            Op::CaptureOf { dst, function, index, .. } => {
+                let h = self.read(Place::Capture(*function, *index));
+                out.push((*dst, h));
+            }
 
             Op::GetGlobal { dst, name: Const::Text(name), .. } => {
                 let k = self.name(name);
@@ -605,7 +609,7 @@ impl<'m> World<'m> {
                 out.push((*dst, h));
             }
             Op::Truth { dst, .. } | Op::Compare { dst, .. } | Op::IsKind { dst, .. } | Op::RunsNative { dst, .. } | Op::Contains { dst, .. } | Op::InstanceOf { dst, .. }
-            | Op::Delete { existed: dst, .. } => out.push((*dst, Hint::Is(Type::Bool))),
+            | Op::Delete { existed: dst, .. } | Op::IsClosure { dst, .. } => out.push((*dst, Hint::Is(Type::Bool))),
             Op::Convert { dst, to, .. } => out.push((*dst, Some(infer::convert_type(*to)).filter(|t| *t != Type::Any).map_or(Hint::Any, Hint::Is))),
             Op::Length { dst, .. } | Op::ArgCount { dst } | Op::RestCount { dst } => out.push((*dst, count)),
             Op::Concat { dst, .. } | Op::Format { dst, .. } => out.push((*dst, Hint::Is(Type::Text))),
@@ -782,6 +786,8 @@ impl<'m> World<'m> {
                 if let Hint::Node(n) = callee {
                     let functions = self.nodes[n as usize].functions.clone();
                     self.calls.insert((at.id, at.pc), functions);
+                } else {
+                    self.calls.remove(&(at.id, at.pc));
                 }
                 self.invoke(callee, receiver, args)
             }
@@ -1003,13 +1009,22 @@ impl World<'_> {
     }
 }
 
-/// Add to the types of every function what its registers are expected to hold.
-pub(crate) fn module(m: &Module, types: &mut [Types]) {
-    if types.len() != m.functions.len() { return; }
+/// The calls that are expected to reach one function, by their function and instruction.
+pub(super) fn callees(m: &Module, types: &[Types]) -> BTreeMap<(FuncId, usize), FuncId> {
     let shapes: Vec<Option<Shape>> = m.functions.iter().map(Shape::of).collect();
+    let Some(w) = followed(m, types, &shapes) else { return BTreeMap::new() };
+    w.calls.iter().filter_map(|(&at, functions)| match functions[..] { [g] => Some((at, g)), _ => None }).collect()
+}
+
+/// The functions that are followed.
+fn known(shapes: &[Option<Shape>]) -> Vec<(FuncId, &Shape)> { shapes.iter().enumerate().filter_map(|(id, s)| Some((id, s.as_ref()?))).collect() }
+
+/// Follow the program until nothing changes. None when it is too much.
+fn followed<'m>(m: &'m Module, types: &[Types], shapes: &[Option<Shape>]) -> Option<World<'m>> {
+    if types.len() != m.functions.len() { return None; }
     let mut w = World::new(m);
     // What nobody follows can be anything.
-    for (f, _) in m.functions.iter().zip(&shapes).filter(|(_, s)| s.is_none()) {
+    for (f, _) in m.functions.iter().zip(shapes).filter(|(_, s)| s.is_none()) {
         for i in &f.code {
             if let Op::SetField { name: Const::Text(name), .. } | Op::DefineField { name: Const::Text(name), .. } = &i.op {
                 let k = w.name(name);
@@ -1017,16 +1032,24 @@ pub(crate) fn module(m: &Module, types: &mut [Types]) {
             }
         }
     }
-    let known: Vec<(FuncId, &Shape)> = shapes.iter().enumerate().filter_map(|(id, s)| Some((id, s.as_ref()?))).collect();
+    let known = known(shapes);
     for _ in 0..ROUNDS {
         w.changed = false;
         for &(id, shape) in &known { w.follow(id, &types[id], shape, None); }
         if w.budget == 0 {
             if super::logging() { eprintln!("[ir] expected types: gave up, the program is too large to follow"); }
-            return;
+            return None;
         }
         if !w.changed { break; }
     }
+    Some(w)
+}
+
+/// Add to the types of every function what its registers are expected to hold.
+pub(crate) fn module(m: &Module, types: &mut [Types]) {
+    let shapes: Vec<Option<Shape>> = m.functions.iter().map(Shape::of).collect();
+    let Some(mut w) = followed(m, types, &shapes) else { return };
+    let known = known(&shapes);
     let mut found: Vec<Vec<Found>> = m.functions.iter().map(|_| vec![]).collect();
     for &(id, shape) in &known { w.follow(id, &types[id], shape, Some(&mut found[id])); }
 

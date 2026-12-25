@@ -148,6 +148,7 @@ fn every_operation_lowers() {
         Op::CallList { dst: 0, callee: 1, list: 2, names: Some(3) }, Op::Construct { dst: 0, class: 3, args: vec![1, 5] },
         Op::Initialize { ran: 0, class: 3, member: name(), object: 1, target: 4, args: vec![5, 2] },
         Op::Varargs { results: Results::To { first: 1, count: 2 } }, Op::RestList { dst: 0, tuple: true }, Op::ArgCount { dst: 0 }, Op::RestCount { dst: 0 },
+        Op::IsClosure { dst: 0, src: 1, function: 0 }, Op::CaptureOf { dst: 0, closure: 1, function: 0, index: 1, cell: true },
         Op::Iterate { dst: 0, src: 1, over: Over::Pairs }, Op::Next { dst: 1, iterator: 0, has: 2 }, Op::Unpack { first: 1, count: 3, src: 0, how: Spread::Rest(1) },
         Op::CloseIterator { iterator: 0, result: Some((1, 2)) }, Op::Yield { values: Args::one(0), results: Results::one(1) }, Op::Await { dst: 0, src: 1 }, Op::Delegate { dst: 0, src: 1 },
         Op::Increment { dst: 0, src: 1, by: -1 }, Op::Increment { dst: 2, src: 2, by: 1 }, Op::Define { on: 0, key: 1, src: 2, enumerable: false },

@@ -275,6 +275,8 @@ impl Compiler {
         program.unfold();
         if one_result(&program) { program.return_calls(); }
         program.prepare()?;
+        ir::walks::module(&mut program);
+        ir::inline::program(&mut program)?;
         program.declare();
         super::captures::promote(&mut program);
         ir::resolve::module(&mut program);

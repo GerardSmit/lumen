@@ -2316,6 +2316,33 @@ impl Lower<'_, '_, '_> {
         self.or(slow, |l| l.call(service, dst, index, 0, 0))
     }
 
+    /// [`Op::IsClosure`]. A closure that something changed, such as one with a bound receiver, is none.
+    fn is_closure(&mut self, dst: u32, src: u32, function: u32) -> Result<(), String> {
+        let no = self.int(0);
+        if self.tag_of(src).is_some_and(|t| t != abi::REF) { return self.store_flag(dst, no); }
+        let [object, other, ready] = std::array::from_fn(|_| self.b.create_block());
+        let answer = self.b.append_block_param(ready, Type::I32);
+        let reference = self.has_tag(src, abi::REF);
+        self.b.brif(reference, object, &[], other, &[]);
+        self.b.switch_to_block(object);
+        let bits = self.bits(MemKind::I64, src);
+        self.check_callee(bits, function, other)?;
+        let yes = self.int(1);
+        self.b.jump(ready, &[yes]);
+        self.b.switch_to_block(other);
+        self.b.jump(ready, &[no]);
+        self.b.switch_to_block(ready);
+        self.store_flag(dst, answer)
+    }
+
+    /// [`Op::CaptureOf`].
+    fn capture_of(&mut self, dst: u32, closure: u32, index: u32) -> Result<(), String> {
+        let bits = self.bits(MemKind::I64, closure);
+        let data = borrowed::known_closure(&mut self.b, bits);
+        let at = borrowed::word(&mut self.b, data, index);
+        self.read_slot(dst, at, None, None)
+    }
+
     /// Give the closure just made in `at` what it captures. Its captures have their place already and hold NIL,
     /// and nothing else has the closure.
     fn fill_captures(&mut self, at: u32, captures: &[Capture]) -> Result<(), String> {
@@ -3381,6 +3408,8 @@ impl Lower<'_, '_, '_> {
             Op::SetCell { cell, src } => self.access(Service::SetCell, r(cell), r(src), 0, 0)?,
             Op::GetCapture { dst, index } => self.get_capture(r(dst), r(index), false)?,
             Op::GetCapturedCell { dst, index } => self.get_capture(r(dst), r(index), true)?,
+            Op::IsClosure { dst, src, function } => self.is_closure(r(dst), r(src), r(function))?,
+            Op::CaptureOf { dst, closure, index, .. } => self.capture_of(r(dst), r(closure), r(index))?,
             Op::SetCapturedCell { index, src } => self.set_captured_cell(r(src), r(index))?,
             Op::Closure { dst, function, captures } => {
                 if self.overlay.is_none() && !self.cold() {

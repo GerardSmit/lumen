@@ -1029,6 +1029,8 @@ struct Effects {
     /// The variables whose cells it reads, and those where it does not follow what it gets.
     variables: BTreeSet<usize>,
     loose: BTreeSet<usize>,
+    /// The other functions whose captures it reads out of their closures.
+    outside: BTreeSet<FuncId>,
 }
 
 fn joined_result(m: &Module, old: Option<Type>, new: Type) -> Option<Type> {
@@ -1066,6 +1068,7 @@ fn run(m: &Module, isolated: bool) -> Option<Vec<Types>> {
     let mut rounds = vec![0u32; n];
     let mut readers = Readers::new();
     let mut variable_readers: BTreeMap<usize, BTreeSet<FuncId>> = BTreeMap::new();
+    let mut capture_readers: BTreeMap<FuncId, BTreeSet<FuncId>> = BTreeMap::new();
     for id in 0..n { if cx.summaries[id].open { queue.add(id); } }
     while !queue.work.is_empty() {
         // The functions of a round see what the rounds before found.
@@ -1079,6 +1082,7 @@ fn run(m: &Module, isolated: bool) -> Option<Vec<Types>> {
                 let lost: Vec<Leak> = cx.captures.get_mut(id).into_iter().flatten()
                     .filter_map(|held| std::mem::replace(held, Held::Any).slot()?.leak()).collect();
                 for leak in lost { let_out(&mut cx, leak, &readers, &mut queue); }
+                for &r in capture_readers.get(&id).into_iter().flatten() { queue.add(r); }
             }
             if rounds[id] > MAX_ROUNDS {
                 if super::logging() { eprintln!("[ir] types across functions: gave up, {} changed too often", m.functions[id].name); }
@@ -1100,6 +1104,7 @@ fn run(m: &Module, isolated: bool) -> Option<Vec<Types>> {
             for name in &fx.reads { readers.entry(name.clone()).or_default().insert(id); }
             for &variable in &fx.variables { variable_readers.entry(variable).or_default().insert(id); }
             for (callee, _) in &fx.calls { cx.summaries[*callee].callers.insert(id); }
+            for &function in &fx.outside { capture_readers.entry(function).or_default().insert(id); }
             effects.push((id, fx));
         }
         for (id, fx) in effects {
@@ -1137,7 +1142,10 @@ fn run(m: &Module, isolated: bool) -> Option<Vec<Types>> {
                 let Some(held) = cx.captures.get_mut(function).and_then(|c| c.get_mut(index)) else { continue };
                 let (changed, gone) = held.join(m, value);
                 lost.extend(gone);
-                if changed { queue.add(function); }
+                if changed {
+                    queue.add(function);
+                    for &r in capture_readers.get(&function).into_iter().flatten() { queue.add(r); }
+                }
             }
             for (variable, held) in fx.stored {
                 let (changed, gone) = cx.cells[variable].join(m, held.slot());
@@ -1494,6 +1502,9 @@ impl Fun<'_> {
                     },
                 }
             },
+            // Whoever asks which function it is only calls it.
+            Op::IsClosure { .. } => {}
+            Op::CaptureOf { function, cell, .. } => if !cell { self.fx.outside.insert(*function); },
             // Tests and comparisons by identity give nothing away. A function counts as let out anyway.
             Op::Truth { src: r, .. } | Op::IsKind { src: r, .. } | Op::Branch { test: r, .. } | Op::BranchNil { test: r, .. }
             | Op::CheckSet { src: r, .. } | Op::Release { src: r } | Op::Typed { reg: r, .. } => self.escape(func(*r)),
@@ -1768,6 +1779,11 @@ impl Fun<'_> {
                     .or_else(|| self.cx.captured(self.id, *index).and_then(Held::slot));
                 out.extend(held.map(|s| (*dst, s)));
             }
+            Op::CaptureOf { dst, function, index, cell: false, .. } => {
+                let held = self.cx.settled.capture(*function, *index).map(Slot::Func)
+                    .or_else(|| self.cx.captured(*function, *index).and_then(Held::slot));
+                out.extend(held.map(|s| (*dst, s)));
+            }
             Op::GetCapturedCell { dst, index } => {
                 if let Some(g) = self.cx.settled.capture(self.id, *index) {
                     out.push((*dst, Slot::Func(g)));
@@ -1799,7 +1815,7 @@ impl Fun<'_> {
             Op::Invert { dst, src } => {
                 if let Some(t) = invert_type(rules, st.ty(*src)) { out.push((*dst, Slot::Is(t))); }
             }
-            Op::Truth { dst, .. } | Op::Contains { dst, .. } | Op::RunsNative { dst, .. } => out.push((*dst, Slot::Is(Type::Bool))),
+            Op::Truth { dst, .. } | Op::Contains { dst, .. } | Op::RunsNative { dst, .. } | Op::IsClosure { dst, .. } => out.push((*dst, Slot::Is(Type::Bool))),
             Op::IsKind { dst, src, kinds, negate } => {
                 out.push((*dst, Slot::Is(Type::Bool)));
                 let ty = [Type::Bool, Type::Text].into_iter().find(|t| type_kind(*t).is_some_and(|k| *kinds == Kinds::of(&[k])));
