@@ -77,6 +77,14 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
                 if v.tag() == abi::HOLE { Value::NIL } else { v }
             }))
         }
+        I::ListValues => {
+            let list = arg(args, 0);
+            if ctx.rules().has(Rules::ITERATOR_RECORDS) {
+                return match ctx.iterate_entries(&list, 0)? { Some(values) => Ok(values), None => ctx.iterate(&list, 0) };
+            }
+            let items = snapshot(ctx, &list)?;
+            sequence(ctx, items)
+        }
         I::ListKeys | I::ListEntries => {
             let list = arg(args, 0);
             // A program that steps through a list sees what happens to it meanwhile.

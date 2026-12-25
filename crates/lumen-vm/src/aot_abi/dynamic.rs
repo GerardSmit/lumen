@@ -1767,6 +1767,8 @@ intrinsics! {
     /// `(list)`: the positions, and the position and element pairs, of the list as lists.
     ListKeys = 213;
     ListEntries = 214;
+    /// `(list)`: the elements of the list, however the program iterates it.
+    ListValues = 217;
     /// `(list, target, start, end)`: copy the elements from `start` up to `end` onto `target`, in place.
     ListCopyWithin = 215;
     /// `(list, index, value)`: a copy with one element replaced; a negative index counts from the end.

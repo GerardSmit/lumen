@@ -286,6 +286,7 @@ impl Compiler {
         ir::classes::module(&mut program);
         ir::arguments::module(&mut program);
         ir::inline::program(&mut program)?;
+        ir::cursors::module(&mut program);
         program.declare();
         super::captures::promote(&mut program);
         ir::resolve::module(&mut program);

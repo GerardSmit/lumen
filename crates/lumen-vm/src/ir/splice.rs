@@ -1,5 +1,7 @@
 //! Puts code in the place of operations: what the passes that spell operations out share.
 use super::live::entered;
+#[cfg(feature = "aot-dynamic-lowering")]
+use super::{live::Ends, Module, Rules, Spread};
 use super::{fit, Function, Inst, Op, Reg};
 use std::collections::BTreeSet;
 
@@ -90,6 +92,42 @@ pub(super) fn keeps(f: &Function, after: usize, before: usize, r: Reg) -> bool {
     let mut written = false;
     for i in &f.code[after + 1..before] { i.op.visit(&mut |w, writes| written |= writes && w == r); }
     !written
+}
+
+/// Instructions looked at between a step and what takes its value apart.
+#[cfg(feature = "aot-dynamic-lowering")]
+const MOST_BETWEEN: usize = 24;
+
+/// The instruction that takes the value of the step at `pc` apart, when nothing else can see that value
+/// and control only gets there from the step.
+#[cfg(feature = "aot-dynamic-lowering")]
+pub(crate) fn taken_apart(f: &Function, m: &Module, ends: &Ends, entered: &BTreeSet<usize>, pc: usize) -> Option<usize> {
+    let Op::Next { dst, iterator, has } = f.code.get(pc)?.op else { return None };
+    if dst == has || dst == iterator || has == iterator { return None; }
+    let Op::Branch { test, when: false, to } = f.code.get(pc + 1)?.op else { return None };
+    if test != has || entered.contains(&(pc + 1)) || !ends.free_at(to, dst) { return None; }
+    let rules = m.rules_at(f, pc);
+    // The pair would be a list whose own iteration gives keys too.
+    if rules.has(Rules::ITERATES_PAIRS) { return None; }
+    for (at, inst) in f.code.iter().enumerate().skip(pc + 2).take(MOST_BETWEEN) {
+        if entered.contains(&at) { return None; }
+        match &inst.op {
+            Op::Unpack { count, src, how, .. } if *src == dst => {
+                let fits = match how {
+                    Spread::Pad => *count > 0,
+                    Spread::Exact => *count == 2,
+                    Spread::Rest(_) => false,
+                };
+                return (fits && ends.ends(at, dst) && m.rules_at(f, at) == rules).then_some(at);
+            }
+            Op::Nop | Op::Reached | Op::Line { .. } | Op::Enter { .. } | Op::Const { .. } | Op::Copy { .. } | Op::NewCell { .. } => {}
+            _ => return None,
+        }
+        let mut seen = false;
+        inst.op.visit(&mut |r, _| seen |= r == dst);
+        if seen { return None; }
+    }
+    None
 }
 
 #[cfg(test)]

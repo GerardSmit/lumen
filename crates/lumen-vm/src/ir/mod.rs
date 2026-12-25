@@ -14,6 +14,8 @@ pub(crate) mod attempts;
 mod build;
 #[cfg(feature = "aot-dynamic-lowering")]
 pub(crate) mod classes;
+#[cfg(feature = "aot-dynamic-lowering")]
+pub(crate) mod cursors;
 pub mod encode;
 mod exits;
 #[cfg(feature = "aot-dynamic-lowering")]
@@ -40,7 +42,7 @@ pub mod sharing;
 mod spaces;
 mod specialize;
 mod bodies;
-mod splice;
+pub(crate) mod splice;
 #[cfg(all(test, feature = "aot-dynamic-lowering"))]
 mod tests;
 mod verify;

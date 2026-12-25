@@ -614,6 +614,11 @@ impl<'m> World<'m> {
                 let h = self.holds(on);
                 self.made(at, LIST, h)
             }
+            I::ListKeys => self.made(at, LIST, count),
+            I::ListValues => {
+                let h = self.holds(on);
+                self.made(at, LIST, h)
+            }
             I::MapForEach => {
                 let h = self.holds(on);
                 let key = match on { Hint::Node(n) if self.kinds(on) & MAP != 0 => self.read(Place::Keys(n)), _ => h };

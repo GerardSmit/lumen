@@ -623,6 +623,11 @@ nothing that it went through changed.
 `attempted`, an `Attempt` does the same in place when the receiver is an ordinary container or text. When it is
 not, it has done nothing and control goes to the call as it was written.
 
+`ir/cursors.rs` does the same for a call that makes an iterator over a list, map or set (`ListKeys`, `ListValues`,
+`ListEntries`, `MapKeys`, `MapValues`, `MapEntries`) when only a loop, a list being built or an assignment to several registers
+uses it. A list is stepped through by a position in a register, and a pair that is taken apart at once is not made. A map or
+set is iterated itself. This is for operations that follow `ITERATOR_RECORDS`, and runs after functions went in place.
+
 `ir/arguments.rs` settles missing and extra arguments next. A call known to run one
 function passes the constant defaults of the arguments it lacks. A function that only reads the length and
 elements at known positions of its `RestList` reads them with `RestCount` and `Varargs` instead.
