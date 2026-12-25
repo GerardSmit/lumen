@@ -394,6 +394,14 @@ impl Context {
         }
     }
 
+    /// An iterator over the entries of a map or set, a member being its own key, however the program iterates it.
+    pub(in crate::managed::dynamic) fn iterate_entries(&self, v: &Value) -> Res<Option<Value>> {
+        match v.table_kind() {
+            Some(kind @ (abi::MAP | abi::SET)) => self.t_iterate_table(v, kind, 2).map(Some),
+            _ => Ok(None),
+        }
+    }
+
     /// Small integral doubles and both signs of zero share integer hash
     /// keys. Reconstruct the public Number only in hosts that requested
     /// that representation. A wide integer must still look itself up.

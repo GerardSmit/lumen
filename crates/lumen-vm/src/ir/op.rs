@@ -247,6 +247,10 @@ pub enum Op {
     /// Whether the value is of one of `kinds` as a bool, inverted with `negate`. A value has one kind,
     /// the one that the library names it by.
     IsKind { dst: Reg, src: Reg, kinds: Kinds, negate: bool },
+    /// `dst =` whether a call of `callee` runs the library function `id`. With `on`, `callee` is what
+    /// a lookup for a call found on `on`: the function as a method, on a list, map or set without a
+    /// prototype or names of its own.
+    RunsNative { dst: Reg, callee: Reg, id: Intrinsic, on: Option<Reg> },
     /// `to` is a tag of `aot_abi::dynamic`: NUM, INT, BOOL, INT32, FLOAT32, or REF for text.
     Convert { dst: Reg, src: Reg, to: u32, narrow: Narrow },
     /// Add `by` to a number of any kind, which keeps its kind. Other values are converted to one first.
@@ -469,6 +473,11 @@ impl Op {
             Self::Clear { first, count } => (*first..first + count).for_each(|r| f(r, true)),
             Self::SetCell { cell, src } => all(f, &[*cell, *src]),
             Self::SetCapturedCell { src, .. } | Self::SetGlobal { src, .. } => f(*src, false),
+            Self::RunsNative { dst, callee, on, .. } => {
+                f(*callee, false);
+                on.iter().for_each(|&r| f(r, false));
+                f(*dst, true);
+            }
             Self::Closure { dst, captures, .. } => {
                 for c in captures { if let Capture::Reg(r) = c { f(*r, false); } }
                 f(*dst, true);

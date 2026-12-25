@@ -6,7 +6,8 @@
 //! - A list of the arguments after the parameters is not made where the function only reads its length and
 //!   elements at known positions.
 use super::live::{entered, Ends};
-use super::{fit, infer, opt, Compare, Const, Function, Inst, Intrinsic, Module, Op, Reg, Results, Rules};
+use super::splice::{replace, replace_with};
+use super::{infer, opt, Compare, Const, Function, Intrinsic, Module, Op, Reg, Results, Rules};
 use crate::aot_abi::{dynamic as abi, ZERO_BASED};
 use std::collections::BTreeSet;
 
@@ -67,31 +68,6 @@ fn complete(m: &mut Module) {
             out.push(op);
         });
     }
-}
-
-/// Write every operation as those that `each` gives. The target of a branch among them is where it goes, from
-/// the first of these: `each` returns the branches with such targets, by their place among these.
-pub(super) fn replace_with(f: &mut Function, mut each: impl FnMut(usize, Op, &mut Vec<Op>) -> Vec<(usize, usize)>) {
-    let mut places = Vec::with_capacity(f.code.len() + 1);
-    let mut code: Vec<Inst> = Vec::with_capacity(f.code.len());
-    let (mut ops, mut inner) = (vec![], vec![]);
-    for (pc, Inst { op, at, rules }) in std::mem::take(&mut f.code).into_iter().enumerate() {
-        let first = code.len();
-        places.push(first);
-        inner.extend(each(pc, op, &mut ops).into_iter().map(|(branch, to)| (first + branch, first + to)));
-        code.extend(ops.drain(..).map(|op| Inst { op, at, rules }));
-    }
-    places.push(code.len());
-    f.code = code;
-    fit::moved(f, &places);
-    for (branch, to) in inner { if let Some(target) = f.code[branch].op.target_mut() { *target = to; } }
-}
-
-fn replace(f: &mut Function, mut each: impl FnMut(usize, Op, &mut Vec<Op>)) {
-    replace_with(f, |pc, op, out| {
-        each(pc, op, out);
-        vec![]
-    });
 }
 
 /// The constant that `r` holds before `pc`, from the instructions that led there without a jump.

@@ -154,6 +154,7 @@ fn every_operation_lowers() {
         Op::NewCopy { dst: 0, kind: abi::OBJECT, from: 1, room: 2 }, Op::NewCopy { dst: 1, kind: abi::MAP, from: 1, room: 0 }, Op::DefineField { on: 0, name: name(), src: 2 },
         Op::IterateAsync { dst: 0, src: 1 }, Op::NextAsync { dst: 1, iterator: 0, has: 2 }, Op::NextAsync { dst: 0, iterator: 0, has: 2 }, Op::CloseAsync { iterator: 0 },
         Op::IsKind { dst: 4, src: 1, kinds: Kinds::of(&[abi::ON_TEXT, abi::ON_NIL]), negate: true },
+        Op::RunsNative { dst: 0, callee: 1, id: Intrinsic::ListMap, on: Some(2) }, Op::RunsNative { dst: 1, callee: 1, id: Intrinsic::Floor, on: None },
         Op::library(0, Intrinsic::Length, [1]), Op::Line { line: 3, chunk: name() },
         Op::Literal { dst: 0, value: Const::Spelled(std::sync::Arc::new("{ a: [1, .5, 'x'], \"b\": !0, }".into())).into(), maps: abi::OBJECT },
         Op::Literal { dst: 0, value: Const::Map(vec![(name(), Const::List(vec![Const::Int(1)]))]).into(), maps: abi::OBJECT },
@@ -192,7 +193,7 @@ fn every_operation_lowers() {
     let text = compile(m).unwrap_or_else(|why| panic!("{why}\n{shown}"));
     for name in [
         "lumen_d1_unpack", "lumen_d1_await", "lumen_d1_set_slice", "lumen_d1_increment", "lumen_d1_define", "lumen_d1_get_private", "lumen_d1_set_private", "lumen_d1_new_target",
-        "lumen_d1_iterate_async", "lumen_d1_next_async", "lumen_d1_close_iterator", "lumen_d1_is_kind",
+        "lumen_d1_iterate_async", "lumen_d1_next_async", "lumen_d1_close_iterator", "lumen_d1_is_kind", "lumen_d1_runs_native",
     ] {
         assert!(text.windows(name.len()).any(|w| w == name.as_bytes()), "{name}");
     }
