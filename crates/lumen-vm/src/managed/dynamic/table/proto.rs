@@ -428,7 +428,7 @@ impl Context {
     /// Avoid spelling and allocating the same internal key on each missing
     /// field. Always recheck the active globals table, key and descriptor.
     /// No guest value is held by the hint other than the immutable text.
-    fn t_extension_table(&self, globals: &Value, kind: u8) -> Res<Option<Value>> {
+    pub(super) fn t_extension_table(&self, globals: &Value, kind: u8) -> Res<Option<Value>> {
         let units = self.rules().units();
         let key = match self.t_cached_extension(globals, kind) {
             Some((_, Some(v))) => return Ok(v.table_kind().map(|_| v)),
@@ -478,6 +478,15 @@ impl Context {
         if held != key || id & abi::PROPERTY != 0 { return None; }
         Intrinsic::from_id(id)?;
         Some(Value::native_method(id))
+    }
+
+    /// The length of the text `on`, when the library is known to give it under `name`: a text has no
+    /// fields, and its library comes before what a program added to its kind.
+    pub(super) fn t_text_length(&self, on: &Value, name: &Value) -> Option<Value> {
+        if !matches!(on.tag(), abi::TEXT | abi::SHORT) || on.word().aux & abi::TEXT_SYMBOL != 0 { return None; }
+        let (slot, key) = self.t_method_slot(abi::ON_TEXT, name)?;
+        if slot.get() != (key, Intrinsic::Length as u32 | abi::PROPERTY) { return None; }
+        Some(crate::managed::dynamic::library::int_out(self, self.text_units(on) as i64))
     }
 
     pub(super) fn t_method_word(&self, on: &Value, name: &Value) -> Res<Option<u32>> {
@@ -826,7 +835,8 @@ impl Context {
         }
         let old = on.with_table(|t| {
             let old = core::mem::replace(&mut t.proto, proto);
-            (old, core::mem::take(&mut t.linear))
+            let linear = if t.linear.is_empty() { Vec::new() } else { core::mem::take(&mut t.linear) };
+            (old, linear)
         });
         drop(old);
         self.t_changed();

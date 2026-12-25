@@ -131,10 +131,15 @@ pub(super) fn classify(f: &mut Function) {
     }
     let accesses: Vec<_> = f.layout.iter().flat_map(|b| f.blocks[b.index()].insts.iter().copied()).filter_map(|i| {
         let (InstData::Load { addr, .. } | InstData::Store { addr, .. }) = f.inst(i) else { return None };
-        roots[f.resolve(*addr).index()].class().map(|class| (i, class))
+        let root = roots[f.resolve(*addr).index()];
+        // The context has the same records as long as its program runs.
+        let fixed = matches!(f.inst(i), InstData::Load { offset: 0, .. }) && root == Root::Context;
+        root.class().map(|class| (i, class, fixed))
     }).collect();
-    for (i, class) in accesses {
+    for (i, class, fixed) in accesses {
         let mut flags = f.mem_flags(i);
+        flags.readonly |= fixed;
+        if fixed { f.set_mem_flags(i, flags); }
         if flags.class.is_known() { continue; }
         flags.class = class;
         f.set_mem_flags(i, flags);

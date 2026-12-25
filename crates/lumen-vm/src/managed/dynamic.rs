@@ -166,15 +166,22 @@ impl Value {
     }
     /// Run `f` on this value's table.
     pub fn with_table<T>(&self, f: impl FnOnce(&mut Table) -> T) -> Option<T> {
-        match &mut self.payload()?.borrow_mut().kind {
-            Kind::Dynamic(Object::Table(t)) => {
-                let out = f(t);
-                t.expose();
-                t.note_write();
-                Some(out)
-            }
-            _ => None,
-        }
+        self.change_table(|t| {
+            let out = f(t);
+            t.expose();
+            t.note_write();
+            Some(out)
+        })
+    }
+    /// Run `f`, which refreshes the view where it has to, on this value's table. Every change to a table goes
+    /// through here, so that the shape compiled code finds without the view stays that of the view.
+    #[inline]
+    fn change_table<T>(&self, f: impl FnOnce(&mut Table) -> Option<T>) -> Option<T> {
+        let mut payload = self.payload()?.borrow_mut();
+        let Payload { shape, kind: Kind::Dynamic(Object::Table(t)), .. } = &mut *payload else { return None };
+        let out = f(t);
+        *shape = t.record_shape();
+        out
     }
     /// Replace one plain value of this table's hashed part as [`Table::replace_plain_at`] does.
     /// Compiled code sees the same of the table after, and every key finds the entry it found, so
@@ -188,37 +195,27 @@ impl Value {
     }
     /// Run `f` on this value's table. Unlike [`Value::with_table`], `f` itself refreshes what compiled
     /// code sees where it changes that, and counts a change that a lookup can see.
-    pub(super) fn edit_table<T>(&self, f: impl FnOnce(&mut Table) -> T) -> Option<T> {
-        match &mut self.payload()?.borrow_mut().kind {
-            Kind::Dynamic(Object::Table(t)) => Some(f(t)),
-            _ => None,
-        }
-    }
+    pub(super) fn edit_table<T>(&self, f: impl FnOnce(&mut Table) -> T) -> Option<T> { self.change_table(|t| Some(f(t))) }
     /// Run `f` on this value's table, which added a field to the shape the table grows when it
     /// answers. Only then is what compiled code sees of its fields refreshed.
     pub(super) fn add_to_table<T>(&self, f: impl FnOnce(&mut Table) -> Option<T>) -> Option<T> {
-        match &mut self.payload()?.borrow_mut().kind {
-            Kind::Dynamic(Object::Table(t)) => {
-                let out = f(t)?;
-                t.expose_fields();
-                t.note_write();
-                Some(out)
-            }
-            _ => None,
-        }
+        self.change_table(|t| {
+            let out = f(t)?;
+            t.expose_fields();
+            t.note_write();
+            Some(out)
+        })
     }
     /// Run `f` on the elements of this value's table when `takes` accepts the table. Unlike
     /// [`Value::with_table`], only what compiled code sees of the elements is refreshed after.
     pub(super) fn with_elements<T>(&self, takes: impl FnOnce(&Table) -> bool, f: impl FnOnce(&mut Vec<Value>) -> T) -> Option<T> {
-        match &mut self.payload()?.borrow_mut().kind {
-            Kind::Dynamic(Object::Table(t)) if takes(t) => {
-                let out = t.items.vec(f);
-                t.expose_items();
-                t.note_write();
-                Some(out)
-            }
-            _ => None,
-        }
+        self.change_table(|t| {
+            if !takes(t) { return None; }
+            let out = t.items.vec(f);
+            t.expose_items();
+            t.note_write();
+            Some(out)
+        })
     }
     /// Read this value's table. Unlike [`Value::with_table`] it leaves the table's view as it is,
     /// which only a change needs to refresh.
@@ -231,16 +228,13 @@ impl Value {
     /// Change this value's table in a way no lookup sees, such as what it caches about itself:
     /// unlike [`Value::with_table`], what was cached about its answers stays.
     pub(super) fn adjust_table<T>(&self, f: impl FnOnce(&mut Table) -> T) -> Option<T> {
-        match &mut self.payload()?.borrow_mut().kind {
-            Kind::Dynamic(Object::Table(t)) => {
-                let out = f(t);
-                t.expose();
-                // What the global records allow compiled code depends on the flags of the scope.
-                if t.scope { table::wrote(); }
-                Some(out)
-            }
-            _ => None,
-        }
+        self.change_table(|t| {
+            let out = f(t);
+            t.expose();
+            // What the global records allow compiled code depends on the flags of the scope.
+            if t.scope { table::wrote(); }
+            Some(out)
+        })
     }
     pub fn with_function<T>(&self, f: impl FnOnce(&Function) -> T) -> Option<T> {
         match &self.payload()?.borrow().kind {
@@ -338,6 +332,31 @@ const _: () = {
     assert!(offset_of!(MethodSite, own_native) == offset_of!(abi::Method, spare));
 };
 
+/// What reading a field of a shape gives. Compiled code reads it as an [`abi::Lookup`].
+#[derive(Default)]
+#[repr(C)]
+pub(in crate::managed::dynamic) struct LookupSite {
+    pub shape: u64,
+    pub key: u64,
+    pub proto: u64,
+    pub changes: u32,
+    pub kind: u32,
+    pub value: Value,
+    pub owner: Value,
+}
+
+const _: () = {
+    use core::mem::{offset_of, size_of};
+    assert!(size_of::<LookupSite>() == size_of::<abi::Lookup>() && size_of::<LookupSite>() == 64);
+    assert!(offset_of!(LookupSite, shape) == offset_of!(abi::Lookup, shape));
+    assert!(offset_of!(LookupSite, key) == offset_of!(abi::Lookup, key));
+    assert!(offset_of!(LookupSite, proto) == offset_of!(abi::Lookup, proto));
+    assert!(offset_of!(LookupSite, changes) == offset_of!(abi::Lookup, changes));
+    assert!(offset_of!(LookupSite, kind) == offset_of!(abi::Lookup, kind));
+    assert!(offset_of!(LookupSite, value) == offset_of!(abi::Lookup, value));
+    assert!(offset_of!(LookupSite, owner) == offset_of!(abi::Lookup, owner));
+};
+
 /// What constructing an instance of `class` found: the prototype of its instances and the function
 /// that initializes them, or NIL, with what entering that function directly takes. Kept while no
 /// table it read changed.
@@ -360,6 +379,10 @@ pub(in crate::managed::dynamic) struct Plan {
     pub index: u32,
     pub size: usize,
     pub params: usize,
+    /// How many arguments it takes at least, the object included. The parameters left stay NIL.
+    pub least: usize,
+    /// It takes the object it initializes first.
+    pub receives: bool,
     pub reads_target: bool,
 }
 
@@ -441,10 +464,11 @@ pub(in crate::managed::dynamic) struct CallSite {
 pub(super) fn no_view() -> u64 { core::ptr::from_ref(&EMPTY) as usize as u64 }
 
 const _: () = assert!(GcBox::<Payload>::VALUE_OFFSET + core::mem::offset_of!(Payload, view) == abi::VIEW_OFFSET as usize);
+const _: () = assert!(GcBox::<Payload>::VALUE_OFFSET + core::mem::offset_of!(Payload, shape) == abi::RECORD_SHAPE as usize);
 
 /// Payloads of this tier. Text reuses the existing text kind.
 pub(super) enum Object {
-    Table(Box<Table>),
+    Table(table::TableBox),
     Function(Box<Function>),
     Cell(Value),
     Iterator(Box<table::Cursor>),
@@ -522,9 +546,30 @@ pub struct Function {
     /// What compiled code reads of the function: `data` is the address of the captures, which
     /// keep their place for the life of the function, or 0 without any.
     pub captures: abi::Direct,
+    /// Where this goes when its object dies.
+    pub(in crate::managed) home: Option<core::ptr::NonNull<Spares>>,
 }
 
 impl Function {
+    /// The most captures whose storage is kept for another closure.
+    const MOST_KEPT: usize = 8;
+
+    /// Whether this, of an object that dies, is a closure that holds nothing but its captures, so that
+    /// [`Function::retire`] can empty it.
+    #[inline]
+    pub(in crate::managed) fn recyclable(&self) -> bool {
+        self.home.is_some() && self.unbound() && self.fields.is_nil() && self.upvalues.capacity() <= Self::MOST_KEPT
+            && self.arguments.capacity() == 0 && self.trailing.capacity() == 0 && self.defaults.capacity() == 0
+    }
+
+    /// Release what a [recyclable](Function::recyclable) closure captured, and keep its storage for another one.
+    pub(in crate::managed) fn retire(mut function: Box<Self>) {
+        // No reference finds the closure any more, so nothing sees a capture that went.
+        function.upvalues.clear();
+        // SAFETY: the context that holds the spare closures outlives the objects of its heap.
+        if let Some(home) = function.home { unsafe { home.as_ref() }.keep_function(function); }
+    }
+
     /// A closure as written: bound to no receiver, target or arguments.
     pub fn unbound(&self) -> bool {
         self.target.is_nil() && self.receiver.tag() == abi::HOLE && self.arguments.is_empty() && self.trailing.is_empty()
@@ -626,7 +671,7 @@ impl Activations {
         let stack = abi::CallStack {
             cells: 0, top: 0, end: 0, frames: 0, depth: 0, room: 0, budget: 0, sites: 0, site_count: 0, marked: 0, constants: 0,
             methods: 0, method_count: 0, changes: table::changes_address(),
-            globals: 0, global_count: 0, writes: table::writes_address(), rules: 0, callees: 0, result: 0,
+            globals: 0, global_count: 0, writes: table::writes_address(), rules: 0, callees: 0, result: 0, lookups: 0, lookup_mask: 0, births: 0,
         };
         Self {
             stack: core::cell::UnsafeCell::new(stack), records: core::cell::UnsafeCell::new(Vec::new()),
@@ -726,6 +771,14 @@ impl Activations {
         // SAFETY: what `lumen_v1_module_code` was given, an entry of that signature.
         Some(unsafe { core::mem::transmute::<usize, abi::QuickEntry>(record.quick as usize) })
     }
+    /// The [`abi::Callee::quick`] entry of function `index` for a call that gives a receiver alone.
+    pub fn quick_received(&self, index: usize) -> Option<abi::QuickEntry> {
+        // SAFETY: as in `quick`.
+        let record = unsafe { &*self.callees.get() }.get(index)?;
+        if record.quick == 0 || record.passes != 1 || record.quick_given != 1 { return None; }
+        // SAFETY: as in `quick`.
+        Some(unsafe { core::mem::transmute::<usize, abi::QuickEntry>(record.quick as usize) })
+    }
     /// Tell compiled code the [`abi::Callee::quick`] entry of function `index`, whose record it has.
     pub fn set_quick(&self, index: usize, quick: u64) {
         // SAFETY: as in `set_callee`.
@@ -737,6 +790,17 @@ impl Activations {
         // SAFETY: compiled code reads the header only between services, and this runs in one.
         let stack = unsafe { &mut *self.stack.get() };
         (stack.methods, stack.method_count) = (sites.as_ptr() as usize as u64, sites.len() as u64);
+    }
+    /// Tell compiled code where the lookup records are. Their number is a power of two.
+    pub(in crate::managed::dynamic) fn set_lookups(&self, records: &[LookupSite]) {
+        // SAFETY: as for `set_methods`.
+        let stack = unsafe { &mut *self.stack.get() };
+        (stack.lookups, stack.lookup_mask) = (records.as_ptr() as usize as u64, records.len() as u64 - 1);
+    }
+    /// Tell compiled code where the [`abi::Birth::COUNT`] records of classes are.
+    pub(in crate::managed::dynamic) fn set_births(&self, records: &[abi::Birth]) {
+        // SAFETY: as for `set_methods`.
+        unsafe { (*self.stack.get()).births = records.as_ptr() as usize as u64 };
     }
     /// Tell compiled code where the global records are now.
     pub(in crate::managed::dynamic) fn set_globals(&self, sites: &[GlobalSite]) {
@@ -802,16 +866,15 @@ impl RecordsMut<'_> {
     pub fn extend(&mut self, items: impl IntoIterator<Item = Activation>) {
         for item in items { let _ = self.push(item); }
     }
-    /// The activations from `depth` up, removed.
-    pub fn drain_from(&mut self, depth: usize) -> Vec<Activation> {
+    /// Move the activations from `depth` up behind those in `out`.
+    pub fn drain_into(&mut self, depth: usize, out: &mut Vec<Activation>) {
         let live = self.stack().depth as usize;
-        let mut out = Vec::with_capacity(live.saturating_sub(depth));
+        out.reserve(live.saturating_sub(depth));
         for i in depth..live {
             // SAFETY: each live record is read once; the depth drops below them next.
             out.push(unsafe { self.records()[i].assume_init_read() });
         }
         self.stack().depth = depth.min(live) as u64;
-        out
     }
 }
 
@@ -866,13 +929,30 @@ pub struct NameHint {
     pub global: Cell<u32>,
     /// Where a field of that name was last found in its table, or `u32::MAX`.
     pub field: Cell<u32>,
-    /// The prototype, the closed bit and the count of changes at which adding a field of that name
-    /// to an object was found to be a plain store. See [`Context::t_add_known`].
-    pub adds: RefCell<(Value, bool, u32)>,
-    /// The shape the last such add grew from, by address, and the shape it led to.
-    pub(in crate::managed::dynamic) step: RefCell<Option<(u64, alloc::rc::Rc<table::Shape>)>>,
-    /// The kind and the shape of the last literal whose first key was this name.
-    pub(in crate::managed::dynamic) literal: RefCell<Option<(u32, alloc::rc::Rc<table::Shape>)>>,
+    /// The prototypes, each with the closed bit and the count of changes, at which adding a field of
+    /// that name to an object was found to be a plain store. See [`Context::t_add_known`].
+    pub adds: RefCell<Vec<(Value, bool, u32)>>,
+    /// The shapes such adds grew from, by address, and the shapes they led to.
+    pub(in crate::managed::dynamic) steps: RefCell<Vec<(u64, alloc::rc::Rc<table::Shape>)>>,
+    /// The kinds and the shapes of the literals whose first key was this name.
+    pub(in crate::managed::dynamic) literals: RefCell<Vec<(u32, alloc::rc::Rc<table::Shape>)>>,
+}
+
+/// The most entries of each list a [`NameHint`] keeps.
+const HINTED: usize = 4;
+
+/// Put `new` in a list of a [`NameHint`]: in the place of the entry that `same` accepts, else of the
+/// oldest when the list is full. Gives back what the list keeps no more, to drop outside its borrow.
+pub(in crate::managed::dynamic) fn keep_hint<T>(list: &RefCell<Vec<T>>, new: T, same: impl Fn(&T) -> bool) -> Option<T> {
+    let mut list = list.borrow_mut();
+    if let Some(at) = list.iter().position(same) { return Some(core::mem::replace(&mut list[at], new)); }
+    if list.len() < HINTED {
+        if list.try_reserve(1).is_err() { return Some(new); }
+        list.push(new);
+        return None;
+    }
+    list.rotate_left(1);
+    Some(core::mem::replace(&mut list[HINTED - 1], new))
 }
 
 /// Retain the spelling of a built-in global and its last position, never
@@ -945,12 +1025,20 @@ pub struct State {
     library_names: core::cell::OnceCell<Box<[u64]>>,
     /// What each method call site of compiled code found last, by site.
     pub(in crate::managed::dynamic) methods: RefCell<Vec<MethodSite>>,
+    /// By the same places as `methods`: what reads of fields found that no shape holds.
+    pub(in crate::managed::dynamic) reads: RefCell<Vec<table::Known>>,
+    /// What reads of the fields of a shape gave, at the places [`abi::Lookup::index`] gives them.
+    pub(in crate::managed::dynamic) lookups: RefCell<Vec<LookupSite>>,
+    /// Counts the adds that a store of compiled code still knew another one than.
+    pub(in crate::managed::dynamic) other_adds: Cell<u32>,
     /// What each global compiled code read was, by the constant naming it.
     pub(in crate::managed::dynamic) global_sites: RefCell<Vec<GlobalSite>>,
     /// The text `prototype`, made once for languages whose instances inherit from that field.
     pub(in crate::managed::dynamic) prototype: RefCell<Value>,
     /// The constructions kept, each at the place its class names in [`Table::made`].
     pub(in crate::managed::dynamic) made: RefCell<Vec<Made>>,
+    /// Those that compiled code begins itself.
+    pub(in crate::managed::dynamic) births: RefCell<table::Births>,
     /// The place in `made` that gives way next.
     pub(in crate::managed::dynamic) made_next: Cell<usize>,
     /// What each call site of compiled code called last, by site.
@@ -1100,30 +1188,6 @@ impl Context {
             };
         }
         Ok(Value::object(root))
-    }
-    pub(super) fn new_table(&self, table: Table) -> Res<Value> {
-        self.new_boxed_table(self.boxed(table)?)
-    }
-    pub(super) fn new_boxed_table(&self, mut table: Box<Table>) -> Res<Value> {
-        let rules = self.rules();
-        table.counted = table::counts_array(table.kind, rules);
-        table.appends = table.counted && !rules.has(Rules::PROTOTYPE_FIELD);
-        table.belongs(&self.spares);
-        if self.heap.live_objects() >= i64::from(self.limits.0) { let _ = self.poll(); }
-        // The view lies in the box, which stays where it is.
-        let view = table.expose();
-        let payload = Payload { view, scratch: GcScratch::new(), kind: Kind::Dynamic(Object::Table(table)), length: 0 };
-        self.place(payload, 0).map(Value::object)
-    }
-    /// A table of `kind` without fields yet, not placed in an object, that has the shape `shape` and
-    /// room for `room` fields. It comes from an object that died when there is one.
-    pub(super) fn fielded_table(&self, kind: u32, shape: &alloc::rc::Rc<table::Shape>, room: usize) -> Res<Box<Table>> {
-        let mut table = match self.spares.take() {
-            Some(mut table) => { table.renew(kind); table }
-            None => self.boxed(Table::new(kind))?,
-        };
-        if !table.begin(table::Held::of(shape), room) { return self.exhausted(); }
-        Ok(table)
     }
     pub(super) fn new_list(&self, kind: u32, items: Vec<Value>) -> Res<Value> {
         self.new_table(Table::from_items(kind, items))

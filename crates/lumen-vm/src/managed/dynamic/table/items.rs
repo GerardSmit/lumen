@@ -13,6 +13,10 @@ pub struct Items<E = Value> {
     len: u64,
 }
 
+/// Set in the capacity of elements that lie in memory of their table, see [`Items::in_place`]. Never of a
+/// list, whose capacity compiled code reads.
+const IN_PLACE: usize = 1 << (usize::BITS - 1);
+
 #[cfg(target_pointer_width = "64")]
 const _: () = {
     assert!((core::mem::offset_of!(Fixed, slots) + core::mem::offset_of!(Items<Value>, len)) as i32 == abi::GROWN_COUNT_OFFSET);
@@ -26,7 +30,7 @@ impl<E> Default for Items<E> {
 }
 
 impl<E> Drop for Items<E> {
-    fn drop(&mut self) { drop(self.take()); }
+    fn drop(&mut self) { if self.cap & IN_PLACE != 0 { self.empty() } else { drop(self.take()) } }
 }
 
 impl<E: Clone> Clone for Items<E> {
@@ -85,7 +89,39 @@ impl<E> Drop for Lent<'_, E> {
 impl<E> Items<E> {
     pub const fn new() -> Self { Self { ptr: NonNull::dangling(), cap: 0, len: 0 } }
 
+    /// No elements yet, with room for `room` of them at `at`. Elements that outgrow it move to a vector.
+    ///
+    /// # Safety
+    /// That memory is there, and nothing else uses it, for as long as this has elements in it.
+    pub(super) const unsafe fn in_place(at: NonNull<E>, room: usize) -> Self { Self { ptr: at, cap: room | IN_PLACE, len: 0 } }
+
+    pub(super) fn lie_in_place(&self) -> bool { self.cap & IN_PLACE != 0 }
+
+    /// Move elements that lie in place to a vector of their own with room for `room`, at least as many as
+    /// there are.
+    fn move_out(&mut self, room: usize) -> Result<(), alloc::collections::TryReserveError> {
+        let mut v = Vec::new();
+        v.try_reserve_exact(room.max(self.len as usize))?;
+        // SAFETY: there is room for all of them, and the vector owns them from here on.
+        unsafe {
+            core::ptr::copy_nonoverlapping(self.ptr.as_ptr(), v.as_mut_ptr(), self.len as usize);
+            v.set_len(self.len as usize);
+        }
+        self.put(v);
+        Ok(())
+    }
+
     fn take(&mut self) -> Vec<E> {
+        if self.cap & IN_PLACE != 0 {
+            let mut v = Vec::with_capacity(self.len as usize);
+            // SAFETY: as in `move_out`.
+            unsafe {
+                core::ptr::copy_nonoverlapping(self.ptr.as_ptr(), v.as_mut_ptr(), self.len as usize);
+                v.set_len(self.len as usize);
+            }
+            (self.ptr, self.cap, self.len) = (NonNull::dangling(), 0, 0);
+            return v;
+        }
         // SAFETY: the parts came from a vector of this type, see `put`.
         let v = unsafe { Vec::from_raw_parts(self.ptr.as_ptr(), self.len as usize, self.cap) };
         (self.ptr, self.cap, self.len) = (NonNull::dangling(), 0, 0);
@@ -118,7 +154,7 @@ impl<E> Items<E> {
         (core::ptr::from_ref(&self.ptr) as usize as u64, core::ptr::from_ref(&self.len) as usize as u64)
     }
 
-    pub fn capacity(&self) -> usize { self.cap }
+    pub fn capacity(&self) -> usize { self.cap & !IN_PLACE }
 
     /// Drop every element and keep the storage.
     pub(super) fn empty(&mut self) {
@@ -145,7 +181,7 @@ fn packed_view_header_tracks_replacement_and_transfer() {
 
 impl Items {
     pub fn push(&mut self, value: Value) {
-        if (self.len as usize) < self.cap {
+        if (self.len as usize) < self.capacity() {
             // SAFETY: within the capacity, past the initialized elements.
             unsafe { self.ptr.as_ptr().add(self.len as usize).write(value) };
             self.len += 1;
@@ -154,9 +190,21 @@ impl Items {
         }
     }
 
-    pub fn pop(&mut self) -> Option<Value> { self.vec(Vec::pop) }
-    pub fn try_reserve(&mut self, n: usize) -> Result<(), alloc::collections::TryReserveError> { self.vec(|v| v.try_reserve(n)) }
-    pub fn try_reserve_exact(&mut self, n: usize) -> Result<(), alloc::collections::TryReserveError> { self.vec(|v| v.try_reserve_exact(n)) }
+    pub fn pop(&mut self) -> Option<Value> {
+        self.len = self.len.checked_sub(1)?;
+        // SAFETY: this element was initialized, and counts no more.
+        Some(unsafe { self.ptr.as_ptr().add(self.len as usize).read() })
+    }
+    pub fn try_reserve(&mut self, n: usize) -> Result<(), alloc::collections::TryReserveError> {
+        let wanted = (self.len as usize).saturating_add(n);
+        if self.cap & IN_PLACE == 0 { return self.vec(|v| v.try_reserve(n)); }
+        if wanted <= self.capacity() { Ok(()) } else { self.move_out(wanted.max(2 * self.capacity())) }
+    }
+    pub fn try_reserve_exact(&mut self, n: usize) -> Result<(), alloc::collections::TryReserveError> {
+        let wanted = (self.len as usize).saturating_add(n);
+        if self.cap & IN_PLACE == 0 { return self.vec(|v| v.try_reserve_exact(n)); }
+        if wanted <= self.capacity() { Ok(()) } else { self.move_out(wanted) }
+    }
     pub fn insert(&mut self, at: usize, value: Value) { self.vec(|v| v.insert(at, value)) }
     pub fn remove(&mut self, at: usize) -> Value { self.vec(|v| v.remove(at)) }
     pub fn truncate(&mut self, n: usize) { self.vec(|v| v.truncate(n)) }

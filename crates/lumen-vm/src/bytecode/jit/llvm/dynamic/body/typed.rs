@@ -6,15 +6,19 @@
 //! A register that holds a number here is out of date in the activation, but its slot there
 //! never holds a reference, so writing it back is a plain store.
 use super::{Lower, twin::Input};
+use super::super::native;
 use super::super::twin::{arith_kind, comparable, const_kind, converts, counter_kind, invert_kind, join, put, rhs_kind, Act, Acts, Kind, Numbers, Regs, Rhs, Vars};
-use crate::aot_abi::dynamic::{self as abi, Rules};
+use crate::aot_abi::dynamic::{self as abi, Intrinsic, Rules};
 use crate::bytecode::jit::emit;
 use crate::bytecode::{ArithOp, CmpOp};
 use crate::ir::{self, successors, Const, Flow, Node};
 use lumen_codegen::{BinaryOp as Bin, Block, ConvOp, FunctionBuilder, IntCC, MemKind, Type, UnaryOp, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod expected;
 mod packed;
+mod straight;
+mod whole;
 pub(super) use packed::read_element;
 pub(in super::super) use packed::{borrowed_scalar, index_word, read_number, write_number, Span, Undo};
 
@@ -30,6 +34,8 @@ pub(in super::super) struct Policy {
     /// Calls may leave and resume the activation.
     pub suspends: bool,
     pub packed: bool,
+    /// The result of this instruction is expected to be what `guess` says, see `expected.rs`.
+    pub expects: bool,
 }
 
 /// An operand to read from the activation first.
@@ -86,6 +92,14 @@ pub(in super::super) struct Typed {
     policy: Policy,
     /// The instructions that follow rules of their own.
     special: BTreeMap<usize, Rules>,
+    /// Elements of any type that are read at a number: the register of the list and that of the number.
+    elements: BTreeMap<usize, (u32, u32)>,
+    /// The instructions whose result is expected to be a number.
+    expected: BTreeSet<usize>,
+    /// Those of them that give the length of something.
+    counts: BTreeSet<usize>,
+    /// The numbers before each instruction that are integers, see `whole.rs`.
+    whole: BTreeMap<Node, whole::Whole>,
     /// The registers whose slot in the activation holds no reference.
     clean: ir::live::Clean,
 }
@@ -118,10 +132,12 @@ fn uses(act: &Act, regs: &Regs, suspends: bool) -> Option<Uses> {
         Act::Neg(a, b) | Act::Step(a, b, _) | Act::Invert(a, b)
         | Act::GetCell(a, b) | Act::Convert(a, b, ..) => of(vec![*b], vec![*a]),
         Act::Args { first, count } => of(vec![], (*first..first + count).collect()),
+        Act::Extras(a, k) => holds(vec![], *a, Some(*k)),
         Act::Global(a, _) | Act::Upvalue(a, _) => of(vec![], vec![*a]),
         Act::Call { .. } if suspends => None,
         Act::Call { at, args, receiver, want } =>
             of(args.iter().chain(receiver).copied().chain([*at]).collect(), (*at..at + want.max(&2) - 1).collect()),
+        Act::Library { dst, id, args } => holds(args.clone(), *dst, native::asks(*id).then_some(Kind::Bool)),
         Act::Goto(_) | Act::Nop | Act::Line => of(vec![], vec![]),
         Act::If { test, .. } | Act::IfNil { test, .. } => of(vec![*test], vec![]),
         Act::IfCmp { x, y, .. } => of(vec![*x, *y], vec![]),
@@ -232,6 +248,18 @@ impl Policy {
                 Some(k) => converts(k, *to).then(Vec::new),
                 None => converts(self.guess, *to).then(|| vec![Need { reg: *b, kind: self.guess, widen: false }]),
             },
+            Act::Library { id, args, .. } => {
+                // A question can be about anything, and its answer needs no number.
+                let guess = (!native::asks(*id) && !matches!(id, Intrinsic::NumberOf | Intrinsic::ToNumber)).then_some(self.guess);
+                let mut needs: Vec<Need> = Vec::new();
+                let mut kinds = Vec::with_capacity(args.len());
+                for r in args {
+                    let k = known(r).or(guess)?;
+                    if known(r).is_none() && !needs.iter().any(|n| n.reg == *r) { needs.push(Need { reg: *r, kind: k, widen: false }); }
+                    kinds.push(k);
+                }
+                native::computed(*id, self.rules, &kinds).map(|_| needs)
+            }
             Act::Goto(_) | Act::Nop => Some(vec![]),
             _ => None,
         }
@@ -250,7 +278,8 @@ impl Policy {
                 None => regs.clear(),
                 Some(u) => {
                     *committed |= !matches!(act, Act::Line) && !(repeats && u.writes.iter().all(|r| !live.contains(r)));
-                    for r in u.writes { put(regs, r, u.result); }
+                    let expected = (self.expects && u.result.is_none() && u.writes.len() == 1).then_some(self.guess);
+                    for r in u.writes { put(regs, r, u.result.or(expected)); }
                     return None;
                 }
             }
@@ -268,6 +297,10 @@ impl Policy {
                 Some((*a, read(x).zip(y).and_then(|(x, y)| arith_kind(self.rules, *op, x, y))))
             }
             Act::Convert(a, _, to, _) => Some((*a, Some(*to))),
+            Act::Library { dst, id, args } => {
+                let kinds: Option<Vec<Kind>> = args.iter().map(read).collect();
+                Some((*dst, kinds.and_then(|kinds| native::computed(*id, self.rules, &kinds))))
+            }
             // A dense word load guards the expected kind. A polymorphic
             // packed load can produce either an INT word or a double.
             Act::Index { value, store: false, .. } => Some((*value, self.element_kind())),
@@ -333,7 +366,8 @@ fn tagged_read(f: &ir::Function, pc: usize, key: u32, dst: u32) -> bool {
 }
 
 impl Typed {
-    pub fn of(f: &ir::Function, flow: &Flow, acts: &Acts, policy: Policy, clean: &ir::live::Clean) -> Option<Self> {
+    /// `length` tells whether a field of this name is the length of lists.
+    pub fn of(f: &ir::Function, flow: &Flow, acts: &Acts, policy: Policy, clean: &ir::live::Clean, length: &dyn Fn(&Const) -> bool) -> Option<Self> {
         let loops = acts.iter().any(|(&pc, acts)| acts.iter().any(|a| target(a).is_some_and(|to| to <= pc)));
         if !loops || acts.len() > MAX_INSTRUCTIONS { return None; }
         let nodes = flow.nodes.iter().map(|&((state, pc), out)| {
@@ -342,9 +376,11 @@ impl Typed {
         let first = flow.start();
         let end = f.frame_handler.map(|h| (first, h.at));
         let mut acts = acts.clone();
+        let mut elements = BTreeMap::new();
         for (&pc, acts) in &mut acts {
             if let [Act::Index { on, key, value, store: false }] = acts.as_slice() {
                 if tagged_read(f, pc, *key, *value) {
+                    elements.insert(pc, (*on, *key));
                     acts[0] = Act::Effect {
                         reads: vec![*on, *key], writes: vec![*value], result: None, pure: false,
                     };
@@ -364,8 +400,16 @@ impl Typed {
             if successors(pc, &f.code[pc].op).any(|n| !to.contains(&n)) { return None; }
         }
         let special = f.code.iter().enumerate().filter_map(|(pc, i)| i.rules.map(|rules| (pc, rules))).collect();
+        let mut expected = expected::numbers(f, policy.rules);
+        expected.retain(|pc| match acts.get(pc).map(Vec::as_slice) {
+            Some([act]) => uses(act, &Regs::new(), false).is_some_and(|u| matches!(u.writes[..], [r] if Some(r as usize) == expected::result(&f.code[*pc].op))),
+            _ => false,
+        });
+        let doubles = policy.guess == Kind::Num && policy.rules.has(Rules::DOUBLE_NUMBERS);
+        let counts = expected.iter().copied()
+            .filter(|&pc| doubles && matches!(&f.code[pc].op, ir::Op::GetField { name, .. } if length(name))).collect();
         let mut t = Self {
-            acts, nodes, first, end, states: BTreeMap::new(), live: BTreeMap::new(), falls_back: BTreeSet::new(), policy, special,
+            elements, expected, counts, whole: BTreeMap::new(), acts, nodes, first, end, states: BTreeMap::new(), live: BTreeMap::new(), falls_back: BTreeSet::new(), policy, special,
             clean: clean.clone(), held: BTreeMap::new(),
         };
         t.liveness(f);
@@ -375,9 +419,10 @@ impl Typed {
 
     /// The policy of the instruction at `pc`.
     fn policy_at(&self, pc: usize) -> Policy {
-        match self.special.get(&pc) {
-            Some(&rules) => Policy { rules, ..self.policy },
-            None => self.policy,
+        Policy {
+            rules: self.special.get(&pc).copied().unwrap_or(self.policy.rules),
+            expects: self.expected.contains(&pc),
+            ..self.policy
         }
     }
 
@@ -450,6 +495,8 @@ impl Typed {
                 }
             }
             if !changed {
+                let edges: Vec<(Node, Node)> = edges.iter().map(|&(from, to, _)| (from, to)).collect();
+                if self.policy.guess == Kind::Num { self.find_whole(&edges); }
                 self.falls_back.extend(promoted.iter().filter(|(_, regs)| !regs.is_empty()).map(|(&node, _)| node));
                 return Some(());
             }
@@ -477,6 +524,7 @@ impl Typed {
             let (mut edges, mut live, mut committed) = (Vec::new(), true, false);
             let policy = self.policy_at(pc);
             for act in self.acts.get(&pc)? {
+                let before = regs.clone();
                 let needs = policy.apply(act, &mut regs, &self.live[&pc], &mut committed, &|r| self.clean.at(pc, r as usize));
                 // Only a successful path continues here. A native definition
                 // releases the previous owner, even if its SSA result dies.
@@ -492,6 +540,8 @@ impl Typed {
                         held.fill(true);
                     }
                 }
+                if self.leaves(node, &before) { self.falls_back.insert(node); }
+                if needs.is_none() && policy.expects { self.falls_back.insert((state, pc + 1)); }
                 if needs.is_some_and(|n| risky(act) || !n.is_empty()) { self.falls_back.insert(node); }
                 edges.extend(target(act).map(|to| ((state, to), regs.clone())));
                 if matches!(act, Act::Goto(_) | Act::Return(_) | Act::Leave(_)) { live = false; break; }
@@ -519,6 +569,12 @@ impl Typed {
             out.insert(node, edges);
         }
         Some(out.into_iter().flat_map(|(from, edges)| edges.into_iter().map(move |(to, regs)| (from, to, regs))).collect())
+    }
+
+    /// Whether the instruction may leave for the general body before it does anything, see `straight.rs`.
+    fn leaves(&self, node: Node, before: &Regs) -> bool {
+        self.expected.contains(&node.1) && !self.counts.contains(&node.1)
+            || self.elements.get(&node.1).is_some_and(|(_, key)| before.get(key).copied().is_some_and(numeric))
     }
 
     fn vacant(&self, node: Node, r: u32) -> bool {
@@ -564,7 +620,7 @@ mod tests {
 
     #[test]
     fn mixed_comparison_borrows_a_number_without_retagging_the_bound() {
-        let policy = Policy { rules: Rules::default(), guess: Kind::Num, suspends: false, packed: false };
+        let policy = Policy { rules: Rules::default(), guess: Kind::Num, suspends: false, packed: false, expects: false };
         for (x, y) in [(0, 1), (1, 0)] {
             let mut regs = Regs::from([(0, Kind::Num)]);
             let act = Act::Cmp(CmpOp::Lt, 2, x, y);
@@ -579,7 +635,7 @@ mod tests {
 
     #[test]
     fn mixed_arithmetic_borrows_a_replaced_integer_without_promoting_unknown_pairs() {
-        let policy = Policy { rules: Rules::COERCES_TO_NUMBER, guess: Kind::Num, suspends: false, packed: true };
+        let policy = Policy { rules: Rules::COERCES_TO_NUMBER, guess: Kind::Num, suspends: false, packed: true, expects: false };
         for (x, y) in [(0, 1), (1, 0)] {
             let mut regs = Regs::from([(0, Kind::Num)]);
             let act = Act::Arith(ir::Arith::Add, 1, x, Rhs::Reg(y));
@@ -648,8 +704,8 @@ mod tests {
                 (3, vec![Act::If { test: 0, when: true, to: 0 }]),
                 (4, vec![Act::Return(Some(0))]),
             ]);
-            let policy = Policy { rules: Rules::default(), guess: Kind::Num, suspends: false, packed: false };
-            let t = Typed::of(&f, &flow, &acts, policy, &ir::live::Clean::default()).unwrap();
+            let policy = Policy { rules: Rules::default(), guess: Kind::Num, suspends: false, packed: false, expects: false };
+            let t = Typed::of(&f, &flow, &acts, policy, &ir::live::Clean::default(), &|_| false).unwrap();
             let node = |pc| (flow.start(), pc);
             assert!(!t.vacant(node(0), 0));
             assert!(!t.states[&node(1)].contains_key(&r));
@@ -678,8 +734,8 @@ mod tests {
             (3, vec![Act::If { test: 0, when: true, to: 0 }]),
             (4, vec![Act::Return(Some(1))]),
         ]);
-        let policy = Policy { rules: Rules::default(), guess: Kind::Num, suspends: false, packed: false };
-        let t = Typed::of(&f, &flow, &acts, policy, &ir::live::Clean::default()).unwrap();
+        let policy = Policy { rules: Rules::default(), guess: Kind::Num, suspends: false, packed: false, expects: false };
+        let t = Typed::of(&f, &flow, &acts, policy, &ir::live::Clean::default(), &|_| false).unwrap();
         let node = |pc| (flow.start(), pc);
         assert!(!t.vacant(node(1), 1));
         assert!(t.vacant(node(1), temporary as u32));
@@ -721,12 +777,13 @@ mod tests {
                 (2, vec![Act::If { test: if truth { value } else { 2 }, when: true, to: 1 }]),
                 (3, vec![Act::Leave(vec![1, value])]),
             ]);
-            let p = Policy { rules: Rules::DOUBLE_NUMBERS, guess: Kind::Num, suspends: false, packed: true };
-            let t = Typed::of(&f, &flow, &acts, p, &ir::live::Clean::default()).unwrap();
+            let p = Policy { rules: Rules::DOUBLE_NUMBERS, guess: Kind::Num, suspends: false, packed: true, expects: false };
+            let t = Typed::of(&f, &flow, &acts, p, &ir::live::Clean::default(), &|_| false).unwrap();
             let regs = &t.states[&(flow.start(), 2)];
             assert_eq!(regs.get(&1), Some(&Kind::Num));
             assert_eq!(regs.get(&value), (!truth).then_some(&Kind::Num));
-            assert_eq!(t.falls_back.contains(&(flow.start(), 1)), !truth);
+            // A miss leaves for the general body, also where the element is no number.
+            assert!(t.falls_back.contains(&(flow.start(), 1)));
         }
     }
 
@@ -747,7 +804,7 @@ mod tests {
     fn packed_reads_preserve_integer_tags_unless_the_rules_require_doubles() {
         let act = Act::Index { on: 0, key: 1, value: 2, store: false };
         for (rules, result) in [(Rules::default(), None), (Rules::DOUBLE_NUMBERS, Some(Kind::Num))] {
-            let policy = Policy { rules, guess: Kind::Num, suspends: false, packed: true };
+            let policy = Policy { rules, guess: Kind::Num, suspends: false, packed: true, expects: false };
             let mut regs = Regs::from([(1, Kind::Num), (2, Kind::Num)]);
             assert!(policy.apply(&act, &mut regs, &BTreeSet::new(), &mut false, &|_| false).is_some());
             assert_eq!(regs.get(&2).copied(), result);
@@ -758,7 +815,7 @@ mod tests {
 
     #[test]
     fn packed_gathers_borrow_a_previous_word_without_retyping_it() {
-        let p = Policy { rules: Rules::default(), guess: Kind::Num, suspends: false, packed: true };
+        let p = Policy { rules: Rules::default(), guess: Kind::Num, suspends: false, packed: true, expects: false };
         let mut regs = Regs::from([(1, Kind::Num)]);
         let read = Act::Index { on: 0, key: 1, value: 2, store: false };
         let gather = Act::Index { on: 3, key: 2, value: 4, store: false };
@@ -780,7 +837,7 @@ mod tests {
         let act = Act::Index { on: 0, key: 1, value: 2, store: true };
         for base in [crate::aot_abi::FROM_END, crate::aot_abi::ONE_BASED, crate::aot_abi::ZERO_BASED] {
             let rules = Rules::new(base, crate::aot_abi::BYTES, abi::NumberFormat::Plain);
-            let policy = Policy { rules, guess: Kind::Int, suspends: false, packed: true };
+            let policy = Policy { rules, guess: Kind::Int, suspends: false, packed: true, expects: false };
             for kind in [Kind::Num, Kind::Int, Kind::Int32] {
                 let mut regs = Regs::from([(1, kind), (2, kind)]);
                 assert!(policy.native(&act, &regs).is_some());
@@ -795,7 +852,7 @@ mod tests {
 
     #[test]
     fn bitwise_policy_retains_input_tags_and_tracks_the_aliased_result() {
-        let policy = Policy { rules: Rules::COERCES_TO_NUMBER, guess: Kind::Int, suspends: false, packed: false };
+        let policy = Policy { rules: Rules::COERCES_TO_NUMBER, guess: Kind::Int, suspends: false, packed: false, expects: false };
         let apply = |act: &Act, regs: &mut Regs| policy.apply(act, regs, &BTreeSet::new(), &mut false, &|_| false).unwrap();
         let binary = Act::Arith(ir::Arith::UShr, 0, 0, Rhs::Reg(1));
         let mut regs = Regs::from([(0, Kind::Int32), (1, Kind::Int)]);
@@ -812,9 +869,29 @@ mod tests {
     }
 
     #[test]
+    fn library_functions_of_numbers_stay_in_registers() {
+        use Intrinsic as I;
+        let policy = Policy { rules: Rules::DOUBLE_NUMBERS, guess: Kind::Num, suspends: false, packed: false, expects: false };
+        let apply = |act: &Act, regs: &mut Regs, committed: &mut bool| policy.apply(act, regs, &BTreeSet::new(), committed, &|_| false);
+        // Nested, with one operand that is only expected to be a number.
+        let mut regs = Regs::from([(1, Kind::Num)]);
+        let needs = apply(&Act::Library { dst: 3, id: I::Min, args: vec![1, 2, 1, 2] }, &mut regs, &mut false).unwrap();
+        assert_eq!((needs.len(), needs[0].reg, needs[0].kind), (1, 2, Kind::Num));
+        assert_eq!(regs, Regs::from([(1, Kind::Num), (2, Kind::Num), (3, Kind::Num)]));
+        let max = Act::Library { dst: 3, id: I::Max, args: vec![3, 1] };
+        assert!(apply(&max, &mut regs, &mut true).unwrap().is_empty());
+        // Whether something is a number is no reason to expect one, and a text needs the service.
+        assert!(policy.native(&Act::Library { dst: 3, id: I::IsFinite, args: vec![9] }, &regs).is_none());
+        regs.insert(1, Kind::Object);
+        assert!(policy.native(&max, &regs).is_none());
+        assert!(apply(&max, &mut regs, &mut false).is_none());
+        assert!(!regs.contains_key(&3));
+    }
+
+    #[test]
     fn unknown_increment_guards_width_and_reuses_the_unboxed_result() {
         for kind in [Kind::Num, Kind::Int, Kind::Int32] {
-            let policy = Policy { rules: Rules::default(), guess: kind, suspends: false, packed: false };
+            let policy = Policy { rules: Rules::default(), guess: kind, suspends: false, packed: false, expects: false };
             let mut regs = Regs::new();
             let act = Act::Step(0, 0, -3);
             let needs = policy.apply(&act, &mut regs, &BTreeSet::new(), &mut false, &|_| false).unwrap();
@@ -835,7 +912,9 @@ pub(super) struct Overlay {
     /// What is known at the current point.
     regs: Regs,
     /// Edges whose values have not moved to where their target expects them.
-    edges: Vec<(Block, Node, Regs)>,
+    edges: Vec<(Block, Node, Regs, whole::Whole)>,
+    /// The registers whose integer variable is right at the current point.
+    whole: whole::Whole,
 }
 
 impl Overlay {
@@ -847,9 +926,9 @@ impl Overlay {
     /// might have been promoted before the first read.
     pub(super) fn edge_after(&mut self, b: &mut FunctionBuilder<'_>, to: Node, written: Option<u32>) -> Block {
         let block = b.create_block();
-        let mut regs = self.regs.clone();
-        if let Some(r) = written { regs.remove(&r); }
-        self.edges.push((block, to, regs));
+        let (mut regs, mut whole) = (self.regs.clone(), self.whole.clone());
+        if let Some(r) = written { regs.remove(&r); whole.remove(&r); }
+        self.edges.push((block, to, regs, whole));
         block
     }
 }
@@ -928,7 +1007,7 @@ impl<'f> Lower<'_, 'f, '_> {
     pub(super) fn typed_body(&mut self, t: Typed, labels: &BTreeSet<Node>) -> Result<Block, String> {
         let mut skipped = BTreeSet::new();
         let blocks: BTreeMap<Node, Block> = t.states.keys().map(|&node| (node, self.b.create_block())).collect();
-        self.overlay = Some(Overlay { vars: Vars::new(), regs: Regs::new(), edges: vec![] });
+        self.overlay = Some(Overlay { vars: Vars::new(), regs: Regs::new(), edges: vec![], whole: Default::default() });
         for (&(state, pc), entering) in &t.states {
             let (out, handlers) = &t.nodes[&(state, pc)];
             (self.state, self.out) = (state, *out);
@@ -941,6 +1020,14 @@ impl<'f> Lower<'_, 'f, '_> {
             let place = self.f.code[pc].at;
             self.b.set_source(place.line, place.column);
             let bail = self.b.create_block();
+            let known_whole = t.whole.get(&(state, pc)).cloned().unwrap_or_default();
+            for &r in &known_whole {
+                let mut n = self.numbers(bail)?;
+                let i = n.get(r, Type::I64);
+                let v = n.b.convert(ConvOp::FromSint, Type::F64, i);
+                n.set(r, v, Type::F64);
+            }
+            self.overlay()?.whole = known_whole;
             let start = self.held(entering, |_| true)?;
             // A literal or a run of argument copies may be cheaper as
             // one scalar call. Promoted operands are stale in memory at
@@ -981,10 +1068,31 @@ impl<'f> Lower<'_, 'f, '_> {
                 }
             }
             let (mut regs, mut committed, mut live) = (entering.clone(), false, true);
+            let mut unexpected = None;
             for act in &t.acts[&pc] {
                 let before = regs.clone();
                 let Some(needs) = policy.apply(act, &mut regs, &t.live[&pc], &mut committed, &|r| t.clean.at(pc, r as usize)) else {
                     let used = uses(act, &before, t.policy.suspends);
+                    let leaves = t.leaves((state, pc), &before) && t.acts[&pc].len() == 1;
+                    if let (true, Some(&(on, key))) = (leaves, t.elements.get(&pc).filter(|(_, key)| before.get(key).copied().is_some_and(numeric))) {
+                        let dst = used.as_ref().and_then(|u| u.writes.first().copied()).ok_or("an element read without a result")?;
+                        let whole = self.overlay()?.whole.contains(&key);
+                        let kind = if whole { Kind::Int } else { before[&key] };
+                        let index = self.numbers(bail)?.get(key, kind.ty().ok_or("an index without a type")?);
+                        self.overlay()?.regs = regs.clone();
+                        self.overlay()?.whole.remove(&dst);
+                        if self.straight_element(dst, on, (index, kind), bail)? { continue; }
+                    }
+                    if let (true, Some(u)) = (leaves && policy.expects, used.as_ref()) {
+                        let dst = u.writes[0];
+                        if let Some(v) = self.straight_field(dst, policy.guess, t.vacant((state, pc), dst), bail)? {
+                            if t.vacant((state, pc), dst) && !self.known_plain(dst) { skipped.insert(dst); }
+                            self.numbers(bail)?.set(dst, v, Type::F64);
+                            self.overlay()?.whole.remove(&dst);
+                            self.overlay()?.regs = regs.clone();
+                            continue;
+                        }
+                    }
                     // Clearing non-owning slots cannot throw. The handler
                     // needs no spill, and a dead temporary needs no store.
                     if let Some(u) = used.as_ref().filter(|_| matches!(act, Act::Set(_, Const::Nil) | Act::Clear { .. })) {
@@ -1014,16 +1122,54 @@ impl<'f> Lower<'_, 'f, '_> {
                         }
                     }
                     self.overlay()?.regs = regs.clone();
-                    live = self.op()?;
-                    if !live { break; }
-                    if let Some(Uses { writes, result: Some(kind), .. }) = used {
-                        if let Some(ty) = kind.ty() {
-                            for r in writes {
-                                let v = self.number(r, kind);
-                                self.numbers(bail)?.set(r, v, ty);
+                    match &used {
+                        None => self.overlay()?.whole.clear(),
+                        Some(u) => for r in &u.writes { self.overlay()?.whole.remove(r); },
+                    }
+                    let wanted = used.as_ref().filter(|u| policy.expects && u.result.is_none() && u.writes.len() == 1)
+                        .and_then(|u| Some((u.writes[0], policy.guess, policy.guess.ty()?)));
+                    let Some((dst, kind, ty)) = wanted else {
+                        live = self.op()?;
+                        if !live { break; }
+                        if let Some(Uses { writes, result: Some(kind), .. }) = used {
+                            if let Some(ty) = kind.ty() {
+                                for r in writes {
+                                    let v = self.number(r, kind);
+                                    self.numbers(bail)?.set(r, v, ty);
+                                }
                             }
                         }
+                        continue;
+                    };
+                    let join = self.b.create_block();
+                    let counts = t.counts.contains(&pc);
+                    self.b.append_block_param(join, if counts { Type::I64 } else { ty });
+                    self.wanted = Some(super::Wanted { dst, kind, join, counts });
+                    // Ways past the next instruction find the result in the activation.
+                    self.overlay()?.regs.remove(&dst);
+                    live = self.op()?;
+                    self.wanted = None;
+                    if !live { break; }
+                    let other = self.b.create_block();
+                    unexpected = Some((other, regs.clone(), dst));
+                    // What is known about the register is from before the instruction.
+                    let found = self.b.load(MemKind::I32, self.base, (dst * abi::WORD_BYTES + abi::TAG_OFFSET) as i32);
+                    let tag = self.int(kind.tag().ok_or("a value without a tag")?);
+                    let fits = self.b.icmp(IntCC::Eq, found, tag);
+                    self.b.guard(fits, other);
+                    let mut v = self.number(dst, kind);
+                    if counts { v = self.whole_of(v, other); }
+                    self.b.jump(join, &[v]);
+                    self.b.switch_to_block(join);
+                    self.known.clear();
+                    let mut v = self.b.block_params(join)[0];
+                    if counts {
+                        self.numbers(bail)?.set(dst, v, Type::I64);
+                        self.overlay()?.whole.insert(dst);
+                        v = self.b.convert(ConvOp::FromSint, Type::F64, v);
                     }
+                    self.numbers(bail)?.set(dst, v, ty);
+                    self.overlay()?.regs = regs.clone();
                     continue;
                 };
                 self.overlay()?.regs = regs.clone();
@@ -1032,6 +1178,22 @@ impl<'f> Lower<'_, 'f, '_> {
             }
             if live {
                 let to = self.reach(*out, pc + 1)?;
+                self.b.jump(to, &[]);
+            }
+            // Something else than the number expected: it is in the activation, and the general body goes on.
+            if let Some((other, mut regs, dst)) = unexpected {
+                self.b.switch_to_block(other);
+                self.b.mark_cold();
+                self.known.clear();
+                regs.remove(&dst);
+                let live = &t.live[&(pc + 1)];
+                let values = self.held(&regs, |r| live.contains(&r))?;
+                self.write_back(&values)?;
+                if let Some(released) = t.clean.entering(pc, pc + 1) {
+                    let released: Vec<u32> = released.iter().map(|&r| r as u32).collect();
+                    self.release_entering(&released)?;
+                }
+                let to = self.general((*out, pc + 1))?;
                 self.b.jump(to, &[]);
             }
             self.b.switch_to_block(bail);
@@ -1043,7 +1205,7 @@ impl<'f> Lower<'_, 'f, '_> {
             } else {
                 self.b.jump(bail, &[]);
             }
-            while let Some((block, to, regs)) = self.overlay()?.edges.pop() {
+            while let Some((block, to, regs, held_whole)) = self.overlay()?.edges.pop() {
                 self.b.switch_to_block(block);
                 self.known.clear();
                 if Some(to) == t.end {
@@ -1065,7 +1227,8 @@ impl<'f> Lower<'_, 'f, '_> {
                 let (expected, live) = (t.states.get(&to).ok_or("a branch leaves the typed body")?, &t.live[&to.1]);
                 let missing: Vec<Need> = expected.iter().filter(|(r, k)| k.ty().is_some() && !regs.contains_key(r))
                     .map(|(&reg, &kind)| Need { reg, kind, widen: false }).collect();
-                let refused = (!missing.is_empty()).then(|| self.b.create_block());
+                let unproven: Vec<u32> = t.whole.get(&to).into_iter().flatten().copied().filter(|r| !held_whole.contains(r)).collect();
+                let refused = (!missing.is_empty() || !unproven.is_empty()).then(|| self.b.create_block());
                 // The predecessor may have overwritten a promoted slot.
                 // Its incoming type describes the old value, before that write.
                 let predecessor = self.pc;
@@ -1075,6 +1238,12 @@ impl<'f> Lower<'_, 'f, '_> {
                     self.numbers(block)?.set(need.reg, v, need.kind.ty().unwrap());
                 }
                 self.pc = predecessor;
+                for r in unproven {
+                    let refused = refused.ok_or("no way out")?;
+                    let v = self.numbers(block)?.get(r, Type::F64);
+                    let i = self.whole_of(v, refused);
+                    self.numbers(block)?.set(r, i, Type::I64);
+                }
                 let leaving = self.held(&regs, |r| live.contains(&r) && expected.get(&r).is_none_or(|k| k.ty().is_none()))?;
                 self.write_back(&leaving)?;
                 if t.policy.packed && to.1 > self.pc && self.loops.iter().any(|&(head, _)| head == to.1) {
@@ -1083,6 +1252,12 @@ impl<'f> Lower<'_, 'f, '_> {
                     self.pc = to.1;
                     self.contiguous(&t, to)?;
                     self.pc = from;
+                    // The loop above it may have counted on.
+                    for &r in t.whole.get(&to).into_iter().flatten() {
+                        let v = self.numbers(block)?.get(r, Type::F64);
+                        let i = self.b.convert(ConvOp::ToSintAny, Type::I64, v);
+                        self.numbers(block)?.set(r, i, Type::I64);
+                    }
                 }
                 self.b.jump(blocks[&to], &[]);
                 if let Some(refused) = refused {
@@ -1122,12 +1297,86 @@ impl<'f> Lower<'_, 'f, '_> {
                 let Some(ty) = kind.ty() else { continue };
                 let v = self.number(reg, kind);
                 self.numbers(general)?.set(reg, v, ty);
+                if t.whole.get(&node).is_some_and(|w| w.contains(&reg)) {
+                    let i = self.whole_of(v, general);
+                    self.numbers(general)?.set(reg, i, Type::I64);
+                }
             }
             self.b.jump(blocks[&node], &[]);
         }
         self.overlay = None;
         self.known.clear();
         Ok(blocks[&(t.first, 0)])
+    }
+
+    /// Hand the result of the current instruction to the typed body, when that expects a number of this kind.
+    /// Whether it did: what follows is not reached then.
+    /// `count` is the number as an integer, where the caller has it.
+    pub(super) fn deliver(&mut self, dst: u32, kind: Kind, v: Value, count: Option<Value>) -> Result<bool, String> {
+        let Some(w) = self.wanted.filter(|w| (w.dst, w.kind) == (dst, kind) && (!w.counts || count.is_some())) else { return Ok(false) };
+        if !self.known_plain(dst) { self.vacate(dst)?; }
+        self.b.jump(w.join, &[count.filter(|_| w.counts).unwrap_or(v)]);
+        let after = self.b.create_block();
+        self.b.switch_to_block(after);
+        Ok(true)
+    }
+
+    /// The result of a pair of reads whose first one only leaves `temp`: a number at `at` continues at `next` in
+    /// its register. Anything else continues here.
+    pub(super) fn typed_read(&mut self, dst: u32, temp: u32, at: Value, next: usize) -> Result<(), String> {
+        if self.overlay.is_none() || !self.rules.has(Rules::DOUBLE_NUMBERS) { return Ok(()); }
+        let (found, expected) = (self.b.load(MemKind::I32, at, abi::TAG_OFFSET as i32), self.int(abi::NUM));
+        let fits = self.b.icmp(IntCC::Eq, found, expected);
+        let (number, other) = (self.b.create_block(), self.b.create_block());
+        self.b.brif(fits, number, &[], other, &[]);
+        self.b.switch_to_block(number);
+        let v = self.b.load(MemKind::F64, at, abi::BITS_OFFSET as i32);
+        for r in if dst == temp { vec![dst] } else { vec![dst, temp] } {
+            if !self.known_plain(r) { self.vacate(r)?; }
+        }
+        self.numbers(other)?.set(dst, v, Type::F64);
+        let state = self.out;
+        let o = self.overlay.as_mut().ok_or("no typed body")?;
+        let (mut regs, mut whole) = (o.regs.clone(), o.whole.clone());
+        regs.insert(dst, Kind::Num);
+        whole.remove(&dst);
+        whole.remove(&temp);
+        let edge = self.b.create_block();
+        o.edges.push((edge, (state, next), regs, whole));
+        self.b.jump(edge, &[]);
+        self.b.switch_to_block(other);
+        self.known.clear();
+        Ok(())
+    }
+
+    /// Whether the word at `at` is delivered when it is a number. Anything else continues here.
+    pub(super) fn deliver_word(&mut self, dst: u32, at: Value) -> Result<(), String> {
+        let Some(super::Wanted { kind, .. }) = self.wanted.filter(|w| w.dst == dst && !w.counts) else { return Ok(()) };
+        let (Some(tag), Some(ty)) = (kind.tag(), kind.ty()) else { return Ok(()) };
+        if ty == Type::I32 { return Ok(()); }
+        let (found, expected) = (self.b.load(MemKind::I32, at, abi::TAG_OFFSET as i32), self.int(tag));
+        let fits = self.b.icmp(IntCC::Eq, found, expected);
+        let (number, other) = (self.b.create_block(), self.b.create_block());
+        self.b.brif(fits, number, &[], other, &[]);
+        self.b.switch_to_block(number);
+        let v = self.b.load(if ty == Type::F64 { MemKind::F64 } else { MemKind::I64 }, at, abi::BITS_OFFSET as i32);
+        self.deliver(dst, kind, v, None)?;
+        self.b.jump(other, &[]);
+        self.b.switch_to_block(other);
+        self.known.clear();
+        Ok(())
+    }
+
+    /// The integer a double is, or `other` when it is none or -0.
+    fn whole_of(&mut self, v: Value, other: Block) -> Value {
+        let i = self.b.convert(ConvOp::ToSintAny, Type::I64, v);
+        let back = self.b.convert(ConvOp::FromSint, Type::F64, i);
+        let [a, b] = [v, back].map(|x| self.b.convert(ConvOp::Bitcast, Type::I64, x));
+        let same = self.b.icmp(IntCC::Eq, a, b);
+        let exact = emit::exact_range(&mut self.b, i);
+        let fits = self.b.binary(Bin::Band, same, exact);
+        self.b.guard(fits, other);
+        i
     }
 
     fn general(&self, node: Node) -> Result<Block, String> {
@@ -1153,8 +1402,61 @@ impl<'f> Lower<'_, 'f, '_> {
                 Some(super::super::native::Pair::power(self.rules).import(self.build, &mut self.b, &mut self.refs)?)
             } else { None }
         } else { None };
+        let library = if let Act::Library { dst, id, args } = act {
+            let mut values = Vec::with_capacity(args.len());
+            for &r in args {
+                let k = kind(r).ok_or("an unknown operand")?;
+                values.push((self.numbers(bail)?.get(r, k.ty().ok_or("invalid operand")?), k));
+            }
+            let k = result(*dst)?;
+            let vars = &mut self.overlay.as_mut().ok_or("no typed body")?.vars;
+            let mut n = Numbers { b: &mut self.b, vars, bail, rules: self.rules };
+            Some(n.primitive_value(*id as u32, k, &values, Some(&mut *self.build), &mut self.refs)?)
+        } else { None };
+        let whole = self.overlay()?.whole.clone();
+        let has = |r: &u32| whole.contains(r) && kind(*r) == Some(Kind::Num);
+        let mut counted = None;
         let mut n = self.numbers(bail)?;
+        if whole::made(act, &whole).is_some_and(|r| regs.get(&r) == Some(&Kind::Num)) {
+            let sum = |n: &mut Numbers<'_, '_>, op, x, y| {
+                let v = n.b.binary(op, x, y);
+                let fits = emit::exact_range(n.b, v);
+                n.b.guard(fits, bail);
+                v
+            };
+            counted = match act {
+                Act::Set(_, k) => whole::constant(k).map(|k| n.b.iconst(Type::I64, k)),
+                Act::Copy(_, b) => Some(n.get(*b, Type::I64)),
+                Act::Step(_, b, by) => {
+                    let (x, y) = (n.get(*b, Type::I64), n.b.iconst(Type::I64, i64::from(*by)));
+                    Some(sum(&mut n, Bin::Iadd, x, y))
+                }
+                Act::Arith(op, _, x, y) => {
+                    let x = n.get(*x, Type::I64);
+                    let y = match y {
+                        Rhs::Reg(r) => n.get(*r, Type::I64),
+                        Rhs::Const(k) => n.b.iconst(Type::I64, whole::constant(k).ok_or("an invalid integer")?),
+                    };
+                    Some(sum(&mut n, if *op == ir::Arith::Add { Bin::Iadd } else { Bin::Isub }, x, y))
+                }
+                _ => None,
+            };
+        }
+        let compared = |n: &mut Numbers<'_, '_>, op, x: &u32, y: &u32| (has(x) && has(y)).then(|| {
+            let (a, b) = (n.get(*x, Type::I64), n.get(*y, Type::I64));
+            emit::compare(n.b, op, a, b)
+        });
         let (to, v) = match act {
+            Act::Step(a, ..) | Act::Arith(_, a, ..) if counted.is_some() => {
+                (*a, n.b.convert(ConvOp::FromSint, Type::F64, counted.ok_or("no integer")?))
+            }
+            Act::Cmp(op, a, x, y) if has(x) && has(y) => (*a, compared(&mut n, *op, x, y).ok_or("no integers")?),
+            Act::IfCmp { op, x, y, when, to } if has(x) && has(y) => {
+                let v = compared(&mut n, *op, x, y).ok_or("no integers")?;
+                self.branch(v, *when, *to)?;
+                return Ok(true);
+            }
+            Act::Library { dst, .. } => (*dst, library.ok_or("a library function without a result")?),
             Act::Set(r, k) => (*r, n.constant(k).ok_or("invalid constant")?.0),
             Act::Copy(a, b) => (*a, n.get(*b, kind(*b).and_then(Kind::ty).ok_or("invalid copy")?)),
             Act::Index { on, key, value, store } => {
@@ -1164,6 +1466,7 @@ impl<'f> Lower<'_, 'f, '_> {
                 };
                 let index = kind(*key).map(|_| operand(*key)).transpose()?;
                 let src = store.then(|| operand(*value)).transpose()?;
+                let index = if has(key) { Some((n.get(*key, Type::I64), Kind::Int)) } else { index };
                 let index = index.unwrap_or_else(|| (self.index_of(*key, bail), Kind::Int));
                 let Some((v, tag)) = self.indexed_number(*on, index, src, t.policy_at(self.pc), bail) else { return Ok(true) };
                 word_tag = tag;
@@ -1217,7 +1520,9 @@ impl<'f> Lower<'_, 'f, '_> {
                 let prepares = matches!(act, Act::ForPrep(..));
                 let mut read = before.clone();
                 for need in needs { read.insert(need.reg, need.kind); }
+                let changed = *r;
                 let v = n.counted(*r, counter_kind(&read, *r).ok_or("an invalid loop")?, prepares);
+                for r in changed..changed + 3 { self.overlay()?.whole.remove(&r); }
                 self.branch(v, !prepares, *to)?;
                 return Ok(true);
             }
@@ -1240,6 +1545,11 @@ impl<'f> Lower<'_, 'f, '_> {
         } else {
             let ty = result(to)?.ty().ok_or("an operation without a number")?;
             self.numbers(bail)?.set(to, v, ty);
+        }
+        self.overlay()?.whole.remove(&to);
+        if let Some(i) = counted {
+            self.numbers(bail)?.set(to, i, Type::I64);
+            self.overlay()?.whole.insert(to);
         }
         Ok(true)
     }

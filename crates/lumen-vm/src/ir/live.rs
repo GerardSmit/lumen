@@ -19,6 +19,12 @@ pub(super) fn liveness(f: &Function, pads: &[Vec<usize>], words: usize) -> Vec<u
     let n = f.code.len();
     let mut live = vec![0u64; n * words];
     let mut row = vec![0u64; words];
+    // The register that the exception fills at each handler. What it held before is not read there.
+    let mut filled: BTreeMap<usize, Option<Reg>> = BTreeMap::new();
+    let enters = f.code.iter().filter_map(|i| match i.op { Op::Enter { handler, value, .. } => Some((handler, value)), _ => None });
+    for (at, value) in enters.chain(f.frame_handler.iter().map(|h| (h.at, h.value))) {
+        filled.entry(at).and_modify(|v| if *v != Some(value) { *v = None; }).or_insert(Some(value));
+    }
     let merge = |row: &mut [u64], live: &[u64], at: usize| {
         for (w, from) in row.iter_mut().zip(&live[at * words..(at + 1) * words]) { *w |= from; }
     };
@@ -31,7 +37,12 @@ pub(super) fn liveness(f: &Function, pads: &[Vec<usize>], words: usize) -> Vec<u
             // The exception arrives where the handler starts.
             if !matches!(op, Op::Enter { .. }) { op.visit(&mut |w, written| if written { row[w / 64] &= !(1 << (w % 64)) }); }
             op.visit(&mut |r, written| if !written { row[r / 64] |= 1 << (r % 64) });
-            for &h in &pads[pc] { merge(&mut row, &live, h); }
+            for &h in &pads[pc] {
+                let value = filled.get(&h).copied().flatten();
+                let read = value.is_some_and(|v| bit(&row, v));
+                merge(&mut row, &live, h);
+                if let Some(v) = value.filter(|_| !read) { row[v / 64] &= !(1 << (v % 64)); }
+            }
             let slot = &mut live[pc * words..(pc + 1) * words];
             if slot[..] != row[..] {
                 slot.copy_from_slice(&row);
@@ -40,6 +51,16 @@ pub(super) fn liveness(f: &Function, pads: &[Vec<usize>], words: usize) -> Vec<u
         }
         if !changed { return live; }
     }
+}
+
+/// The instructions control can get to other than from the one before: targets of jumps and handlers.
+pub(crate) fn entered(f: &Function) -> BTreeSet<usize> {
+    let mut all: BTreeSet<usize> = f.frame_handler.iter().map(|h| h.at).collect();
+    for i in &f.code {
+        all.extend(i.op.target());
+        if let Op::Enter { handler, .. } = i.op { all.insert(handler); }
+    }
+    all
 }
 
 /// The handlers that guard each operation.
@@ -168,5 +189,31 @@ impl Clean {
         let head = *self.entries.get(&pc)?;
         let (last, regs) = &self.loops[&head];
         (!(head..=*last).contains(&from)).then_some(regs.as_slice())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::{Builder, Const};
+
+    #[test]
+    fn a_handler_does_not_read_what_the_exception_replaces() {
+        let mut b = Builder::new("f", 1);
+        let (x, y) = (b.reg(), b.reg());
+        let handler = b.label();
+        b.constant(x, Const::Num(1.0));
+        b.constant(y, Const::Num(2.0));
+        b.enter(handler, x);
+        b.call(0, 0, [0]);
+        b.emit(Op::Leave);
+        b.ret([0]);
+        b.bind(handler);
+        b.ret([x, y]);
+        let f = b.finish().unwrap();
+        let live = liveness(&f, &pads(&f, &Flow::of(&f).unwrap()), 1);
+        // Before the call the handler still needs `y`, and `x` only after the exception.
+        assert_eq!((bit(&live[3..4], x), bit(&live[3..4], y)), (false, true));
+        assert!(bit(&live[f.code.len() - 1..], x));
     }
 }

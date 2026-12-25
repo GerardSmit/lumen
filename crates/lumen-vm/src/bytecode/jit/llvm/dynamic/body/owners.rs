@@ -75,7 +75,7 @@ impl Owners {
                     for r in *first..first + count { set(&mut row, r, false); }
                 }
                 Op::Binary { dst, .. } | Op::Increment { dst, .. } | Op::Compare { dst, .. } |
-                Op::Negate { dst, .. } | Op::Truth { dst, .. } | Op::Invert { dst, .. } => {
+                Op::Negate { dst, .. } | Op::Truth { dst, .. } | Op::Invert { dst, .. } | Op::Library { dst, .. } => {
                     set(&mut row, *dst, types.leaves_reference(pc, *dst));
                 }
                 _ if op.open().1 => row.fill(u64::MAX),

@@ -1,5 +1,5 @@
 //! Drops instructions and functions that nothing reaches.
-use super::{fit::moved, successors, FuncId, Function, Module, Op};
+use super::{fit::moved, successors, Const, FuncId, Function, Module, Op};
 
 /// Which instructions can run.
 pub(super) fn reachable(f: &Function) -> Result<Vec<bool>, String> {
@@ -44,7 +44,14 @@ pub(super) fn module(m: &mut Module) {
     let mut at = 0;
     m.functions.retain(|_| { at += 1; reached[at - 1] });
     for i in m.functions.iter_mut().flat_map(|f| &mut f.code) {
-        if let Op::Closure { function, .. } = &mut i.op { *function = ids[*function]; }
+        match &mut i.op {
+            Op::Closure { function, .. } => *function = ids[*function],
+            // Without closures of a function no value is one.
+            &mut Op::IsClosure { dst, function, .. } if !reached[function] => i.op = Op::Const { dst, value: Const::Bool(false) },
+            &mut Op::CaptureOf { dst, function, .. } if !reached[function] => i.op = Op::Const { dst, value: Const::Nil },
+            Op::IsClosure { function, .. } | Op::CaptureOf { function, .. } => *function = ids[*function],
+            _ => {}
+        }
     }
     for id in m.init.iter_mut().chain(m.exports.iter_mut().map(|e| &mut e.1)) { *id = ids[*id]; }
 }

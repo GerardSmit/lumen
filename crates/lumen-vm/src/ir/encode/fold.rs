@@ -10,6 +10,14 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Services that are ordinary functions are called like any other, with nil for a receiver where the
 /// interpreter's calls have one (`receives`).
 pub(super) fn services(f: &mut Function, calls: &dyn Fn(Intrinsic) -> bool, receives: bool) {
+    // Bytecode has no such call and does not tell functions apart.
+    for i in &mut f.code {
+        match i.op {
+            Op::Initialize { ran: dst, .. } | Op::IsClosure { dst, .. } => i.op = Op::Const { dst, value: Const::Bool(false) },
+            Op::CaptureOf { dst, .. } => i.op = Op::Const { dst, value: Const::Nil },
+            _ => {}
+        }
+    }
     let most = f.code.iter().filter_map(|i| if let Op::Library { id, args, .. } = &i.op { calls(*id).then_some(args.len()) } else { None }).max();
     let Some(most) = most else { return };
     let callee = f.regs + usize::from(receives);

@@ -26,19 +26,6 @@ fn w(v: i32) -> u64 {
     v as u32 as u64
 }
 
-#[test]
-fn wrapping_i32_handles_the_conversion_boundary_and_large_exponents() {
-    for x in [0.0, -0.0, -1.75, 4_294_967_299.25, -4_294_967_299.25, i64::MIN as f64,
-              -(i64::MIN as f64), 1.0e21, -1.0e21, f64::MAX, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-        let out = exec(&[F64], &[I32, I32], &[bits(x)], |b, p| {
-            let fast = wrapping_i32(b, p[0]);
-            let expected = b.convert(ConvOp::ToInt32Modulo, I32, p[0]);
-            b.ret(&[fast, expected]);
-        });
-        assert_eq!(out[0], out[1], "{x}");
-    }
-}
-
 /// Runs `op` on two values of one type and returns the result.
 fn binary(ty: Type, a: u64, b: u64, op: impl FnOnce(&mut FunctionBuilder<'_>, Value, Value) -> Value) -> u64 {
     exec(&[ty, ty], &[ty], &[a, b], |fb, p| {
@@ -323,6 +310,35 @@ fn whole_remainder_widens_signed_sources_before_dividing() {
 fn whole_remainder_of_a_fraction_is_exact() {
     for (x, y) in [(7.5, 2.0), (-7.5, 2.0), (0.3, 1.0), (1234.5678, 360.0), (REM_EXACT - 0.5, 7.0), (5.999999999999999, 3.0), (-0.25, -4.0)] {
         assert_eq!(whole_remainder(x, y), Some(x % y), "{x} % {y}");
+    }
+}
+
+#[test]
+fn whole_remainder_by_a_constant_is_that_of_fmod() {
+    let by = |x: f64, k: f64| {
+        let got = exec(&[F64], &[F64], &[bits(x)], |fb, p| {
+            let miss = fb.create_block();
+            let y = fb.f64const(k);
+            let z = float_rem_whole(fb, p[0], y, miss);
+            fb.ret(&[z]);
+            fb.switch_to_block(miss);
+            let bad = fb.f64const(f64::NAN);
+            fb.ret(&[bad]);
+        });
+        f64::from_bits(got[0])
+    };
+    for k in [1.0, 2.0, 3.0, 7.0, -7.0, 10.0, 1000.0, 1024.0, 65537.0, 999_999_937.0, REM_EXACT - 1.0, REM_EXACT] {
+        let size = f64::abs(k);
+        let mut all = vec![0.0, 0.1, 0.5, 1.0, 6.999999999999999, REM_EXACT, REM_EXACT - 0.25, REM_EXACT / 3.0];
+        for n in [0.5, 1.0, 1.5, 2.0, 3.0, 5.0, 1e6 + 0.5] {
+            all.extend([n * size, (n * size).next_down(), (n * size).next_up()]);
+        }
+        for x in all.into_iter().filter(|x| *x <= REM_EXACT) {
+            for x in [x, -x] {
+                assert_eq!(by(x, k).to_bits(), (x % k).to_bits(), "{x} % {k}");
+            }
+        }
+        assert!(by(f64::NAN, k).is_nan() && by(f64::INFINITY, k).is_nan());
     }
 }
 

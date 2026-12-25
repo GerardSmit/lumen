@@ -300,6 +300,20 @@ pub(super) fn part(trigger: &str) -> Option<&'static str> {
     PRELUDE.iter().find(|(t, _)| *t == trigger).map(|(_, code)| *code)
 }
 
+#[cfg(all(test, feature = "aot-dynamic"))]
+#[test]
+fn no_part_of_the_prelude_stores_under_a_computed_global_name() {
+    // Such a store could change any global, so the compiler would know none of them.
+    for (trigger, code) in PRELUDE {
+        for table in ["__host.globals()[", " g["] {
+            for (at, _) in code.match_indices(table) {
+                let key = &code[at + table.len()..];
+                assert!(key.starts_with(['\'', '"']), "{trigger}: {}", key.lines().next().unwrap_or_default());
+            }
+        }
+    }
+}
+
 const VIEWS: &str = "Uint8Array|Int8Array|Uint8ClampedArray|Int16Array|Uint16Array|Int32Array|Uint32Array|Float32Array|Float64Array|BigInt64Array|BigUint64Array|ArrayBuffer|DataView|TextEncoder|TextDecoder|Buffer";
 const CODECS: &str = "TextEncoder|TextDecoder";
 
@@ -309,13 +323,16 @@ const CODECS: &str = "TextEncoder|TextDecoder";
 pub(super) fn prelude(sources: &[&str]) -> String {
     let mentions = |trigger: &str| trigger.split('|').any(|t| sources.iter().any(|text| text.contains(t)));
     let all_views = mentions(VIEWS) && mentions("globalThis|__host|this|eval|Function");
-    PRELUDE.iter().filter(|(trigger, _)| {
+    // Strict, as built-in functions are: `this` is what they were called on, never the globals.
+    let parts = PRELUDE.iter().filter(|(trigger, _)| {
         if all_views && matches!(*trigger, "DataView" | CODECS | "Buffer") { return true; }
         if *trigger == "Buffer" {
             return sources.iter().any(|text| text.match_indices("Buffer").any(|(at, _)| !text[..at].ends_with("Array")));
         }
         mentions(trigger)
-    }).map(|(_, code)| *code).collect()
+    }).map(|(_, code)| *code);
+    let code: String = parts.collect();
+    if code.is_empty() { code } else { format!("'use strict'; {code}") }
 }
 
 #[cfg(all(test, feature = "aot-dynamic"))]
@@ -530,8 +547,17 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
     (
         "new String|new Number|new Boolean|Array.prototype|String.prototype|Number.prototype|Map.prototype|Set.prototype|Promise.prototype|Boolean.prototype|Function.prototype|Object.prototype|getPrototypeOf|.constructor|instanceof Object|instanceof Function|instanceof Array|instanceof Map|instanceof Set|instanceof Promise|extends Array",
         r#"(function () {
-  const g = __host.globals();
-  const ext = (kind) => { const k = '\0builtin' + kind; if (g[k] === undefined) g[k] = {}; return g[k]; };
+  const g = __host.globals(), host = __host;
+  // Members of the library do not show when a program enumerates.
+  const hidden = (table, name, value) => { host.defineProperty(table, name, { value, writable: true, enumerable: false, configurable: true }); };
+  // Named one by one: a computed name could be any global, and then no global is known any more.
+  const made = (table) => (table === undefined ? {} : table);
+  const tables = [
+    g['\0builtin0'] = made(g['\0builtin0']), g['\0builtin1'] = made(g['\0builtin1']), g['\0builtin2'] = made(g['\0builtin2']),
+    g['\0builtin3'] = made(g['\0builtin3']), g['\0builtin4'] = made(g['\0builtin4']), g['\0builtin5'] = made(g['\0builtin5']),
+    undefined, g['\0builtin7'] = made(g['\0builtin7']), undefined, g['\0builtin9'] = made(g['\0builtin9']), g['\0builtin10'] = made(g['\0builtin10']),
+  ];
+  const ext = (kind) => tables[kind];
   Array.prototype = ext(1);
   String.prototype = ext(0);
   Number.prototype = ext(5);
@@ -547,18 +573,18 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
     return out;
   };
   const internal = (key) => typeof key === 'string' && key.charCodeAt(0) === 0;
-  ext(1)['%get'] = function (key) { return internal(key) ? undefined : function (...args) { return listed(this)[key](...args); }; };
+  hidden(ext(1), '%get', function (key) { return internal(key) ? undefined : function (...args) { return listed(this)[key](...args); }; });
   const alone = ['trim', 'trimStart', 'trimEnd', 'toUpperCase', 'toLowerCase'];
-  ext(0)['%get'] = function (key) { return internal(key) ? undefined : function (...args) { return alone.includes(key) ? String(this)[key]() : String(this)[key](...args); }; };
+  hidden(ext(0), '%get', function (key) { return internal(key) ? undefined : function (...args) { return alone.includes(key) ? String(this)[key]() : String(this)[key](...args); }; });
   const functions = {
     call: function (self, ...args) { return this.apply(self, args); },
     apply: function (self, args) { return this.apply(self, args); },
     bind: function (self, ...args) { return this.bind(self, ...args); },
   };
-  ext(4)['%get'] = function (key) { return internal(key) || !Object.hasOwn(functions, key) ? undefined : functions[key]; };
+  hidden(ext(4), '%get', function (key) { return internal(key) || !Object.hasOwn(functions, key) ? undefined : functions[key]; });
   Object.prototype = ext(9);
-  for (const [kind, type] of [[0, String], [1, Array], [2, Map], [3, Set], [4, Function], [5, Number], [7, Promise], [9, Object], [10, Boolean]]) ext(kind).constructor = type;
-  for (const [kind, type, empty] of [[0, String, ''], [5, Number, 0], [10, Boolean, false]]) {
+  // The namespaces are only used by name here: whatever keeps one could change it.
+  const boxed = (table, empty, convert, iterates) => {
     class Boxed {
       valueOf() { return this['\0value']; }
       toString(...args) { return this['\0value'].toString(...args); }
@@ -569,15 +595,18 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
         return typeof found === 'function' ? function (...args) { return value[key](...args); } : found;
       }
     }
-    if (kind === 0) Boxed.prototype[Symbol.iterator] = function () { return this['\0value'][Symbol.iterator](); };
-    Object.setPrototypeOf(Boxed.prototype, ext(kind));
-    type['%construct'] = function (...args) {
+    if (iterates) Boxed.prototype[Symbol.iterator] = function () { return this['\0value'][Symbol.iterator](); };
+    Object.setPrototypeOf(Boxed.prototype, table);
+    return function (...args) {
       const made = Object.create(Boxed.prototype);
-      made['\0value'] = args.length === 0 ? empty : type(args[0]);
+      made['\0value'] = args.length === 0 ? empty : convert(args[0]);
       return made;
     };
-  }
-  Object.assign(Object.prototype, {
+  };
+  String['%construct'] = boxed(ext(0), '', (v) => String(v), true);
+  Number['%construct'] = boxed(ext(5), 0, (v) => Number(v), false);
+  Boolean['%construct'] = boxed(ext(10), false, (v) => Boolean(v), false);
+  const members = {
     toString() {
       const v = this;
       let tag = 'Object';
@@ -597,7 +626,28 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
     valueOf() { return this; },
     toLocaleString() { return String(this); },
     isPrototypeOf(o) { let p = Object.getPrototypeOf(o); while (p !== undefined && p !== null) { if (p === this) return true; p = Object.getPrototypeOf(p); } return false; },
-  });
+  };
+  for (const k of host.keys(members)) hidden(Object.prototype, k, members[k]);
+})();
+"#,
+    ),
+    (
+        // Who reads a constructor from a value gets the namespace itself, so only programs that may do so have them.
+        ".constructor|constructor'|constructor\"|constructor`|constructor}|constructor }|constructor,|constructor:|getOwnPropertyNames|ownKeys",
+        r#"(function () {
+  const g = __host.globals();
+  // The part before this one makes the tables.
+  if (g['\0builtin9'] === undefined) return;
+  const hidden = (table, value) => { __host.defineProperty(table, 'constructor', { value, writable: true, enumerable: false, configurable: true }); };
+  hidden(g['\0builtin0'], String);
+  hidden(g['\0builtin1'], Array);
+  hidden(g['\0builtin2'], Map);
+  hidden(g['\0builtin3'], Set);
+  hidden(g['\0builtin4'], Function);
+  hidden(g['\0builtin5'], Number);
+  hidden(g['\0builtin7'], Promise);
+  hidden(g['\0builtin9'], Object);
+  hidden(g['\0builtin10'], Boolean);
 })();
 "#,
     ),
@@ -605,12 +655,14 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
         "entries|keys|values",
         r#"(function () {
   const g = __host.globals();
-  const ext = (kind) => { const k = '\0builtin' + kind; if (g[k] === undefined) g[k] = {}; return g[k]; };
-  const L = ext(1);
-  L.keys = function* () { for (let i = 0; i < this.length; i++) yield i; };
-  L.values = function* () { for (let i = 0; i < this.length; i++) yield this[i]; };
-  L.entries = function* () { for (let i = 0; i < this.length; i++) yield [i, this[i]]; };
-  ext(3).entries = function* () { for (const v of this) yield [v, v]; };
+  if (g['\0builtin1'] === undefined) g['\0builtin1'] = {};
+  if (g['\0builtin3'] === undefined) g['\0builtin3'] = {};
+  const L = g['\0builtin1'], host = __host;
+  const hidden = (table, name, value) => { host.defineProperty(table, name, { value, writable: true, enumerable: false, configurable: true }); };
+  hidden(L, 'keys', function* () { for (let i = 0; i < this.length; i++) yield i; });
+  hidden(L, 'values', function* () { for (let i = 0; i < this.length; i++) yield this[i]; });
+  hidden(L, 'entries', function* () { for (let i = 0; i < this.length; i++) yield [i, this[i]]; });
+  hidden(g['\0builtin3'], 'entries', function* () { for (const v of this) yield [v, v]; });
 })();
 "#,
     ),
@@ -629,7 +681,7 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
         r#"(function () {
   const g = __host.globals();
   if (g['\0builtin4'] === undefined) g['\0builtin4'] = {};
-  g['\0builtin4'].toString = function () { return 'function ' + this.name + '() { [native code] }'; };
+  __host.defineProperty(g['\0builtin4'], 'toString', { value: function () { return 'function ' + this.name + '() { [native code] }'; }, writable: true, enumerable: false, configurable: true });
 })();
 "#,
     ),
@@ -969,9 +1021,8 @@ Object.getOwnPropertyDescriptors = function (o) {
         r#"(function () {
   const host = __host;
   const g = host.globals();
-  const specs = [['Int8Array', 0, 1], ['Uint8Array', 1, 1], ['Uint8ClampedArray', 2, 1], ['Int16Array', 3, 2], ['Uint16Array', 4, 2], ['Int32Array', 5, 4], ['Uint32Array', 6, 4], ['Float32Array', 8, 4], ['Float64Array', 9, 8], ['BigInt64Array', 10, 8], ['BigUint64Array', 11, 8]];
   const all = [];
-  const make = (name, kind, bytes) => {
+  const make = (kind, bytes) => {
     const proto = {};
     const C = function (a, offset, length) { return host.typedNew(kind, a, offset, length, proto, 1); };
     C.prototype = proto;
@@ -980,11 +1031,20 @@ Object.getOwnPropertyDescriptors = function (o) {
     proto.BYTES_PER_ELEMENT = bytes;
     C.from = function (src, f, receiver) { return host.typedFrom(kind, src, f, proto, 1, receiver); };
     C.of = function (...items) { return host.typedFrom(kind, items, undefined, proto, 1); };
-    g[name] = C;
     all.push(C);
     return C;
   };
-  for (const [name, kind, bytes] of specs) make(name, kind, bytes);
+  g.Int8Array = make(0, 1);
+  g.Uint8Array = make(1, 1);
+  g.Uint8ClampedArray = make(2, 1);
+  g.Int16Array = make(3, 2);
+  g.Uint16Array = make(4, 2);
+  g.Int32Array = make(5, 4);
+  g.Uint32Array = make(6, 4);
+  g.Float32Array = make(8, 4);
+  g.Float64Array = make(9, 8);
+  g.BigInt64Array = make(10, 8);
+  g.BigUint64Array = make(11, 8);
   g.ArrayBuffer = function (n, opts) {
     const size = n === undefined ? 0 : +n;
     return host.bufNew(size, opts == null ? undefined : opts.maxByteLength);

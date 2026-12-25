@@ -2947,7 +2947,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             match (site.what, &args[..]) {
                 (NativeUse::Word(f), _) => {
                     let next = at + i.len as usize;
-                    let f = f.counting().filter(|_| self.only_counts(body, next, a)).unwrap_or(f);
+                    let f = f.counting().filter(|f| args.len() <= f.args as usize && self.only_counts(body, next, a)).unwrap_or(f);
                     self.word_call(body, s, (at, next, Some(a)), f, recv, &args)?
                 }
                 (NativeUse::Each(op), _) if args.len() == op.args() => {

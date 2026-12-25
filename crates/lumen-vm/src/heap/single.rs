@@ -67,11 +67,14 @@ impl<T: GcPayload> Drops<T> {
 /// The strong count just reached zero. The implicit weak reference pins the
 /// slot until drop_box releases it. No collection traces a zero-strong box.
 pub(super) unsafe fn drop_slow<T: GcPayload>(p: NonNull<GcBox<T>>) {
-    let queue = slab::drops(p.as_ptr());
-    if queue.active.replace(true) {
-        queue.push(p);
+    // Most boxes die with another one, whose teardown is under way and has the queue.
+    let running = slab::queue(p.as_ptr());
+    if running.active.get() {
+        running.push(p);
         return;
     }
+    let queue = slab::drops(p.as_ptr());
+    queue.active.set(true);
     drop_box(p, drop);
     while let Some(next) = queue.pop() {
         drop_box(next, drop);

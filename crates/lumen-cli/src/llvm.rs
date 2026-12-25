@@ -16,6 +16,8 @@ pub struct Options<'a> {
     pub natives: &'a [&'a str],
     pub emit: &'a str,
     pub optimization: &'a str,
+    /// Threads that compile a large program, or as many as the machine has up to a limit.
+    pub threads: Option<usize>,
     pub console: bool,
     pub target: Option<TargetSpec<'a>>,
 }
@@ -45,16 +47,16 @@ pub fn compile(
         }
     };
     let out = output.unwrap_or_else(|| entry.with_extension(extension));
-    let Unit { module, summary } = compile_unit(entry, options, spec, &mut inputs)?;
+    let Unit { compiler, summary } = compile_unit(entry, options, spec, &mut inputs)?;
     check_output(&out, &inputs)?;
     if console {
-        let (major, minor, patch) = module.llvm_version();
+        let (major, minor, patch) = compiler.llvm_version();
         println!("LLVM producer {major}.{minor}.{patch}");
     }
     let bytes = match emit {
-        "obj" => module.object()?,
-        "llvm-ir" => module.ir()?.into_bytes(),
-        _ => module.bitcode()?,
+        "obj" => compiler.finish_object()?,
+        "llvm-ir" => compiler.finish()?.ir()?.into_bytes(),
+        _ => compiler.finish()?.bitcode()?,
     };
     write_output(&out, &bytes).map_err(|e| format!("{}: {e}", out.display()))?;
     println!("{} ({} bytes, LLVM {summary})", out.display(), bytes.len());
@@ -74,7 +76,7 @@ fn check_output(out: &Path, inputs: &[PathBuf]) -> Result<(), String> {
 }
 
 struct Unit {
-    module: lumen_llvm::Module,
+    compiler: lumen_vm::bytecode::jit::llvm::Compiler,
     summary: String,
 }
 
@@ -84,7 +86,7 @@ fn compile_unit(
     spec: lumen_aot::build::Spec,
     inputs: &mut Vec<PathBuf>,
 ) -> Result<Unit, String> {
-    let Options { optimization, console, target, dynamic, natives, emit } = options;
+    let Options { optimization, threads, console, target, dynamic, natives, emit } = options;
     let opt = match optimization {
         "none" => Optimization::None,
         "speed" => Optimization::Speed,
@@ -110,6 +112,7 @@ fn compile_unit(
     lang.require_enabled()?;
     inputs.push(entry.clone());
     let mut compiler = lumen_vm::bytecode::jit::llvm::Compiler::for_function(opt, "lumen_program_main", target)?;
+    if let Some(threads) = threads { compiler.set_threads(threads); }
     // An object without a target is one for this machine; bitcode without one stays portable.
     if emit == "obj" && target.is_none() && !console { compiler.target_host()?; }
     if console {
@@ -134,7 +137,7 @@ fn compile_unit(
     }
     let count = compiler.compiled;
     let summary = format!("{}, {count} native functions, C ABI lumen_program_open, lumen_program_main", lang.name());
-    Ok(Unit { module: compiler.finish()?, summary })
+    Ok(Unit { compiler, summary })
 }
 
 // Commit a complete file in one rename. This also keeps source data intact

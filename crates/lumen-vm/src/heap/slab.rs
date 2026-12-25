@@ -326,6 +326,8 @@ pub struct SlotSource {
     /// The address of a word that counts down with each new box. The heap wants to be asked for the
     /// one that would leave nothing.
     pub left: usize,
+    /// The address of the count that this one counts down from: the difference is how many boxes are alive.
+    pub due: usize,
     /// Where the marks of new boxes are: the address of the first one's address, and that of the bits
     /// that are left of the number of one. Such a number is an address without its last `line` bits.
     #[cfg(feature = "hosted")]
@@ -346,6 +348,7 @@ pub(super) unsafe fn source_of<T>(p: *const GcBox<T>) -> SlotSource {
         link: GcBox::<T>::VALUE_OFFSET as i32,
         size: chunk.slot_size,
         left: chunk.left as usize,
+        due: chunk.left as usize - RealmCounters::LEFT + RealmCounters::DUE,
         #[cfg(feature = "hosted")]
         marks: {
             let counters = chunk.left as usize - RealmCounters::LEFT;
@@ -361,6 +364,15 @@ pub(super) unsafe fn source_of<T>(p: *const GcBox<T>) -> SlotSource {
 /// The handle pins the slot and its chunk for the whole comparison.
 pub(super) unsafe fn owned_by<T>(p: *const GcBox<T>, counters: &RealmCounters) -> bool {
     core::ptr::eq((*chunk_of(p)).left, &counters.left)
+}
+
+/// The queue that [`drops`] gives, without a count of its own.
+///
+/// # Safety
+/// The slot is still held by its implicit weak reference, and stays so for `'a`.
+#[cfg(not(feature = "hosted"))]
+pub(super) unsafe fn queue<'a, T>(p: *const GcBox<T>) -> &'a Drops<T> {
+    &(*chunk_of(p)).drops
 }
 
 /// # Safety

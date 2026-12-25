@@ -29,7 +29,7 @@ pub(super) fn module(m: &mut Module) {
     let base = m.rules;
     lumen_os::parallel::each(m.functions.iter_mut().zip(&types), super::MUCH, |(f, _)| f.code.len(), |(f, types)| {
         forward(f, types, base);
-        remove_dead(f, types, base);
+        remove_dead(f, types, base, &BTreeSet::new());
     });
 }
 
@@ -39,7 +39,7 @@ pub(super) fn function(m: &mut Module, id: FuncId) -> Result<(), String> {
     let base = m.rules;
     let f = m.functions.get_mut(id).ok_or("no such function")?;
     forward(f, &types, base);
-    remove_dead(f, &types, base);
+    remove_dead(f, &types, base, &BTreeSet::new());
     let reached = super::prune::reachable(f)?;
     super::prune::function(f, &reached);
     Ok(())
@@ -87,7 +87,7 @@ impl Known {
     }
 }
 
-fn known_const(c: &Const) -> bool {
+pub(super) fn known_const(c: &Const) -> bool {
     matches!(c, Const::Nil | Const::Null | Const::Bool(_) | Const::Int(_) | Const::Int32(_) | Const::Num(_) | Const::Float32(_) | Const::Text(_))
 }
 
@@ -360,7 +360,7 @@ fn pure(op: &Op, rules: Rules, types: &Types, pc: usize) -> bool {
     let ty = |r: &Reg| types.get(pc, *r);
     match op {
         Op::Const { .. } | Op::Copy { .. } | Op::Clear { .. } | Op::NewCell { .. } | Op::Closure { .. } | Op::GetCapture { .. }
-        | Op::ArgCount { .. } | Op::NewTarget { .. } | Op::Running { .. } | Op::RestList { .. } | Op::Literal { .. } | Op::IsKind { .. } => true,
+        | Op::ArgCount { .. } | Op::RestCount { .. } | Op::NewTarget { .. } | Op::Running { .. } | Op::RestList { .. } | Op::Literal { .. } | Op::IsKind { .. } | Op::RunsNative { .. } | Op::IsClosure { .. } | Op::CaptureOf { .. } => true,
         Op::Varargs { results: Results::To { .. } } => true,
         Op::GetGlobal { optional, .. } => *optional,
         Op::New { kind, .. } | Op::NewSized { kind, .. } => matches!(*kind, abi::LIST | abi::TUPLE),
@@ -385,11 +385,14 @@ fn pure(op: &Op, rules: Rules, types: &Types, pc: usize) -> bool {
                 || from != Type::Any && from == infer::convert_type(*to)
         }
         Op::Length { src, .. } => ty(src) == Type::Text,
+        Op::Library { id, args, .. } => infer::library_computes(rules, *id, &args.iter().map(ty).collect::<Vec<_>>()),
         _ => false,
     }
 }
 
-fn remove_dead(f: &mut Function, types: &Types, base: Rules) {
+/// `known` are the instructions that are known to do nothing but write their results, besides those that
+/// their operands tell it of.
+pub(super) fn remove_dead(f: &mut Function, types: &Types, base: Rules, known: &BTreeSet<usize>) {
     let n = f.code.len();
     let words = f.regs.div_ceil(64).max(1);
     if n == 0 || n.saturating_mul(words) > MAX_WORDS { return; }
@@ -404,7 +407,7 @@ fn remove_dead(f: &mut Function, types: &Types, base: Rules) {
         for pc in 0..n {
             let inst = &f.code[pc];
             let rules = inst.rules.or(own).unwrap_or(base);
-            if !pure(&inst.op, rules, types, pc) { continue; }
+            if !known.contains(&pc) && !pure(&inst.op, rules, types, pc) { continue; }
             writes.clear();
             if !matches!(inst.op, Op::Enter { .. }) { inst.op.visit(&mut |r, written| if written { writes.push(r) }); }
             if writes.is_empty() { continue; }

@@ -69,6 +69,12 @@ must resolve at link time.
 - `--llvm-opt speed` (the default) runs Lumen's speed passes and LLVM's `default<O3>` pipeline.
   `size` selects Lumen's size passes and LLVM's `default<Oz>`. `none` skips both optional IR
   pipelines.
+- A program of more than about 40,000 LLVM instructions is divided in parts, which several threads
+  optimize and compile. `--llvm-threads N` sets how many (default: one per core, at most 8). The
+  output does not depend on it. Every thread holds the part it works on, so fewer threads take less
+  memory. For ELF and COFF on x86-64 and AArch64 the objects of the parts are joined into one. For
+  other targets, bitcode and IR, the optimized parts are linked into one module again, and one thread
+  generates its code. `LUMEN_OPT_STATS=1` prints the time each part takes.
 - `LUMEN_OPT_LEVEL=fast|balanced|speed|size` overrides the [shared SSA optimizer](ir-optimizer.md)
   when optimization is enabled.
 - `--llvm-dynamic-export NAME/ARITY` adds a C wrapper for a program global that takes `ARITY`

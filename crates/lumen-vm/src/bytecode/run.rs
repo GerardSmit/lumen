@@ -1168,7 +1168,7 @@ fn dispatch_loop<L: Lang>(
             }
             macro_rules! backedge {
                 () => {
-                    if (*proto!()).tier.backedge_due(|| eager(lang)) {
+                    if (*proto!()).tier.backedge_due(|| eager(lang), || pc!()) {
                         save!(pc!());
                         if poll(lang, th) {
                             load!();

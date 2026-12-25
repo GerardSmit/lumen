@@ -1,0 +1,142 @@
+//! Which results of unknown type a function only uses as numbers. The typed body expects a number there: it
+//! checks the result once, keeps it in a register, and leaves for the general body at the next instruction
+//! when it is something else. So this only decides what is worth it, never what is right.
+use super::super::super::twin::Kind;
+use super::native;
+use crate::ir::{self, Arith, Compare, Const, Intrinsic, Op, Operand, Reg, Results};
+use std::collections::BTreeSet;
+
+/// How many instructions after a result are searched for its uses.
+const NEAR: usize = 48;
+
+fn number(value: &Const) -> bool { matches!(value, Const::Num(_) | Const::Int(_)) }
+
+/// The register a read of unknown type or a call leaves its result in.
+pub(super) fn result(op: &Op) -> Option<Reg> {
+    match op {
+        Op::GetField { dst, called: false, .. } | Op::GetIndex { dst, .. } | Op::GetCell { dst, .. } | Op::GetCapturedCell { dst, .. }
+        | Op::GetCapture { dst, .. } | Op::GetGlobal { dst, .. } | Op::Library { dst, .. }
+        | Op::Call { results: Results::To { first: dst, count: 1 }, .. } => Some(*dst),
+        _ => None,
+    }
+}
+
+/// The instructions whose result is expected to be a number.
+pub(super) fn numbers(f: &ir::Function, rules: crate::aot_abi::dynamic::Rules) -> BTreeSet<usize> {
+    // Registers that are set to numbers, and to nothing known to be something else.
+    let (mut numeric, mut other) = (vec![false; f.regs], vec![false; f.regs]);
+    for i in &f.code {
+        match &i.op {
+            Op::Const { dst, value } if number(value) => numeric[*dst] = true,
+            Op::Const { dst, value } => other[*dst] |= !matches!(value, Const::Nil | Const::Hole),
+            Op::Binary { dst, op, .. } if *op != Arith::Add => numeric[*dst] = true,
+            Op::Increment { dst, .. } | Op::Negate { dst, .. } | Op::Convert { dst, .. } => numeric[*dst] = true,
+            Op::Concat { dst, .. } | Op::Format { dst, .. } | Op::New { dst, .. } => other[*dst] = true,
+            _ => {}
+        }
+    }
+    let numeric: Vec<bool> = numeric.into_iter().zip(other).map(|(n, o)| n && !o).collect();
+    f.code.iter().enumerate().filter(|(pc, i)| result(&i.op).is_some_and(|dst| wanted(f, *pc, dst, &numeric, rules))).map(|(pc, _)| pc).collect()
+}
+
+/// Whether the register holds a number before the instruction at `pc`, as far as one can see nearby.
+fn holds(f: &ir::Function, pc: usize, r: Reg, numeric: &[bool]) -> bool {
+    for i in f.code[..pc].iter().rev().take(NEAR) {
+        match &i.op {
+            Op::Const { dst, value } if *dst == r => return number(value),
+            Op::Binary { dst, op, .. } if *dst == r && *op != Arith::Add => return true,
+            Op::Increment { dst, .. } | Op::Negate { dst, .. } if *dst == r => return true,
+            op => {
+                let mut writes = false;
+                op.visit(&mut |x, written| writes |= written && x == r);
+                if writes || op.ends() { break; }
+            }
+        }
+    }
+    numeric[r]
+}
+
+fn wanted(f: &ir::Function, from: usize, dst: Reg, numeric: &[bool], rules: crate::aot_abi::dynamic::Rules) -> bool {
+    // Every register that holds the value, or a sum with it: what is a number then makes it one too.
+    let mut same = BTreeSet::from([dst]);
+    for (pc, i) in f.code.iter().enumerate().skip(from + 1).take(NEAR) {
+        let has = |r: &Reg| same.contains(r);
+        match &i.op {
+            Op::Copy { dst, src } => {
+                if has(src) { same.insert(*dst); } else { same.remove(dst); }
+                if same.is_empty() { return false; }
+                continue;
+            }
+            Op::Binary { dst, op, lhs, rhs, .. } => {
+                let right = match rhs { Operand::Reg(r) => has(r), Operand::Const(_) => false };
+                if has(lhs) || right {
+                    if *op != Arith::Add { return true; }
+                    let beside = match rhs {
+                        Operand::Const(value) => number(value),
+                        Operand::Reg(r) if has(lhs) => !has(r) && holds(f, pc, *r, numeric),
+                        Operand::Reg(_) => holds(f, pc, *lhs, numeric),
+                    };
+                    if beside { return true; }
+                    if matches!(rhs, Operand::Const(_)) { return false; }
+                    same.insert(*dst);
+                    continue;
+                }
+            }
+            Op::Increment { src, .. } | Op::Negate { src, .. } | Op::Invert { src, .. } if has(src) => return true,
+            Op::Compare { op, lhs, rhs, .. } | Op::BranchCompare { op, lhs, rhs, .. } if has(lhs) || has(rhs) => {
+                let beside = if has(lhs) { *rhs } else { *lhs };
+                if !matches!(op, Compare::Eq | Compare::Ne) || holds(f, pc, beside, numeric) { return true; }
+                return false;
+            }
+            Op::Library { id, args, .. } if args.iter().any(has) => {
+                return !native::asks(*id) && !matches!(id, Intrinsic::NumberOf | Intrinsic::ToNumber)
+                    && native::computed(*id, rules, &vec![Kind::Num; args.len()]).is_some();
+            }
+            _ => {}
+        }
+        let (mut used, mut written) = (false, Vec::new());
+        i.op.visit(&mut |r, write| if write { written.push(r); } else { used |= same.contains(&r); });
+        if used || i.op.ends() { return false; }
+        for r in written { same.remove(&r); }
+        if same.is_empty() { return false; }
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::aot_abi::dynamic::Rules;
+    use crate::ir::Builder;
+
+    fn read(b: &mut Builder, dst: Reg, name: &str) { b.emit(Op::GetField { dst, on: 0, name: Const::text(name), called: false }); }
+
+    #[test]
+    fn only_what_is_used_as_a_number_is_expected_to_be_one() {
+        let of = |code: &dyn Fn(&mut Builder)| {
+            let mut b = Builder::new("f", 3);
+            code(&mut b);
+            let f = b.finish().unwrap();
+            numbers(&f, Rules::DOUBLE_NUMBERS)
+        };
+        // A sum tells nothing by itself, a product of it does.
+        let sum = |b: &mut Builder| { let (x, y) = (b.reg(), b.reg()); read(b, x, "x"); read(b, y, "y"); b.binary(x, Arith::Add, x, y); x };
+        assert!(of(&|b| { let x = sum(b); b.ret([x]); }).is_empty());
+        assert_eq!(of(&|b| { let x = sum(b); b.binary(x, Arith::Mul, x, x); b.ret([x]); }), BTreeSet::from([0, 1]));
+        // Passed on, stored or tested it can be anything.
+        assert!(of(&|b| { let x = b.reg(); read(b, x, "x"); b.call(x, 1, [x]); b.ret([x]); }).is_empty());
+        assert!(of(&|b| { let x = b.reg(); read(b, x, "x"); b.emit(Op::SetField { on: 1, name: Const::text("y"), src: x }); b.ret([x]); }).is_empty());
+        // Added to an accumulator that starts as a number, or as a text.
+        let accumulated = |start: Const| of(&move |b: &mut Builder| {
+            let (s, x) = (b.reg(), b.reg());
+            b.constant(s, start.clone());
+            read(b, x, "x");
+            b.binary(s, Arith::Add, s, x);
+            b.ret([s]);
+        });
+        assert_eq!(accumulated(Const::Num(0.0)), BTreeSet::from([1]));
+        assert!(accumulated(Const::text("")).is_empty());
+        // The value is gone before the use.
+        assert!(of(&|b| { let x = b.reg(); read(b, x, "x"); b.constant(x, Const::Num(2.0)); b.binary(x, Arith::Mul, x, x); b.ret([x]); }).is_empty());
+    }
+}

@@ -4,6 +4,8 @@ use lumen_llvm::{Module, Optimization, TargetSpec};
 
 #[cfg(feature = "aot-dynamic-lowering")]
 mod dynamic;
+#[cfg(all(test, feature = "aot-dynamic-lowering"))]
+pub(crate) use dynamic::is_twin;
 
 /// Compiles one Lumen IR program into a native module.
 pub struct Compiler {
@@ -18,6 +20,8 @@ pub struct Compiler {
     /// import of one of these names that no source satisfies loads it at run time.
     natives: std::collections::BTreeMap<String, Option<String>>,
     opt: Optimization,
+    /// How many threads compile a large program, see [`Module::compile`].
+    threads: Option<usize>,
     function: Option<String>,
     pub compiled: usize,
 }
@@ -52,6 +56,12 @@ impl Compiler {
         }
         Ok(())
     }
+
+    /// Compile a large program on this many threads. The result does not depend on it.
+    pub fn set_threads(&mut self, threads: usize) { self.threads = Some(threads); }
+
+    /// Version of the LLVM library in use.
+    pub fn llvm_version(&self) -> (u32, u32, u32) { self.module.llvm_version() }
 
     /// Select a freestanding ELF module.
     pub fn set_console_abi(&mut self) -> Result<(), String> {
@@ -97,6 +107,7 @@ impl Compiler {
         Self {
             module,
             opt,
+            threads: None,
             function,
             #[cfg(feature = "aot-dynamic-lowering")]
             dynamic_exports: vec![],
@@ -107,11 +118,25 @@ impl Compiler {
         }
     }
 
-    pub fn finish(mut self) -> Result<Module, String> {
+    /// The optimized module.
+    pub fn finish(self) -> Result<Module, String> {
+        let (opt, threads) = (self.opt, self.threads);
+        self.lowered()?.optimize_parts(opt, threads)
+    }
+
+    /// One relocatable object with the whole program.
+    pub fn finish_object(self) -> Result<Vec<u8>, String> {
+        let (opt, threads) = (self.opt, self.threads);
+        let mut module = self.lowered()?;
+        // An object that is done shares its state with no other one, so it can be divided.
+        module.seal_state();
+        module.compile(opt, threads)
+    }
+
+    fn lowered(self) -> Result<Module, String> {
         if self.compiled == 0 {
             return Err("no functions compiled to LLVM".into());
         }
-        self.module.optimize(self.opt)?;
         Ok(self.module)
     }
 }

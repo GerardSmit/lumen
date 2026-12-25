@@ -65,7 +65,7 @@ fn function(m: &Module, f: &Function) -> Result<(), String> {
             Op::GetPath { names, .. } if names.is_empty() || !names.iter().all(|n| matches!(n, Const::Text(_))) =>
                 return wrong(format!("a path that is not made of names: {names:?}")),
             Op::GetField { name, .. } | Op::GetHostField { name, .. } | Op::SetField { name, .. } | Op::DefineField { name, .. } | Op::Method { name, .. } | Op::GetParent { name, .. }
-            | Op::CheckSet { name, .. } | Op::GetGlobal { name, .. } | Op::SetGlobal { name, .. } | Op::NewClass { name, .. } | Op::Line { chunk: name, .. }
+            | Op::CheckSet { name, .. } | Op::GetGlobal { name, .. } | Op::SetGlobal { name, .. } | Op::NewClass { name, .. } | Op::Line { chunk: name, .. } | Op::Initialize { member: name, .. }
                 if !matches!(name, Const::Text(_)) => return wrong(format!("a name that is not text: {name:?}")),
             Op::Const { value, .. } if holds_instance(value) => return wrong(format!("an instance inside another constant: {value:?}")),
             Op::Binary { rhs: Operand::Const(c @ Const::Value(_)), .. } => return wrong(format!("an instance as an operand: {c:?}")),
@@ -76,6 +76,9 @@ fn function(m: &Module, f: &Function) -> Result<(), String> {
                 if captures.len() > target.captures { return wrong(format!("{} captures for the {} of {}", captures.len(), target.captures, target.name)); }
                 if captures.iter().any(|c| matches!(c, Capture::Outer(n) if *n >= f.captures)) { return wrong("captures a missing capture".into()); }
             }
+            Op::IsClosure { function, .. } if *function >= m.functions.len() => return wrong(format!("missing function {function}")),
+            Op::CaptureOf { function, index, .. } if m.functions.get(*function).is_none_or(|g| *index >= g.captures) =>
+                return wrong(format!("capture {index} of function {function}")),
             Op::Unpack { count, how: Spread::Rest(n), .. } if n >= count => return wrong("collects the rest outside its registers".into()),
             Op::IterateAsync { .. } | Op::NextAsync { .. } | Op::CloseAsync { .. } if !f.traits.asynchronous =>
                 return wrong("iterates asynchronously in a function that is not asynchronous".into()),

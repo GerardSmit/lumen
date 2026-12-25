@@ -388,7 +388,7 @@ fn store_bits(b: &mut FunctionBuilder<'_>, mem: MemKind, value: Value) -> Value 
     match mem {
         MemKind::F64 => value,
         MemKind::F32 => b.convert(ConvOp::Demote, Type::F32, value),
-        _ => emit::wrapping_i32(b, value),
+        _ => emit::to_int32(b, value),
     }
 }
 

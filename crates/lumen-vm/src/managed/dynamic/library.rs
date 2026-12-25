@@ -176,6 +176,24 @@ impl Context {
                 ))??;
                 return Some(Ok(if self.rules().has(Rules::NIL_MUTATORS) { Value::NIL } else { int_out(self, length as i64) }));
             }
+            // Where a missing element throws, the general function does.
+            I::ListPop | I::ListShift if rest.is_empty() && !self.rules().has(Rules::MISSING_THROWS) => {
+                let removed = r.peek(on, |v| v.with_elements(
+                    |t| t.kind == abi::LIST && !t.frozen(),
+                    |items| if id == I::ListPop { items.pop() } else { (!items.is_empty()).then(|| items.remove(0)) },
+                ))?;
+                return Some(Ok(removed.map_or(Value::NIL, unhole)));
+            }
+            I::ListContains | I::ListIndexOf if rest.len() == 1 => {
+                // NaN is in a list that holds one, though it equals nothing.
+                if r.peek(rest[0], Value::as_num).is_some_and(f64::is_nan) { return None; }
+                let at = r.peek(on, |list| r.peek(rest[0], |v| lists::search(self, list, v, |n| (0, n), false)))?;
+                self.state().native.set(id as u32);
+                return Some(if id == I::ListContains { Ok(Value::bool(at.is_some())) } else { lists::found(self, at) });
+            }
+            I::TextContains | I::TextStartsWith | I::TextEndsWith | I::TextFind if rest.len() == 1 => {
+                return r.peek(on, |v| r.peek(rest[0], |needle| text::search_texts(self, id, v, needle))).map(Ok);
+            }
             I::Length | I::IsList | I::SetMetatable => None,
             I::MapGet | I::MapGetOr => {
                 if let [key] | [key, _] = rest {
@@ -554,8 +572,17 @@ pub(super) fn border(ctx: &Context, map: &Value) -> Res<usize> {
     Ok(low)
 }
 
+/// Copies of `items`, with array holes read as NIL.
+pub(super) fn filled(ctx: &Context, items: &[Value]) -> Res<Vec<Value>> {
+    let mut out = Vec::new();
+    reserve(ctx, &mut out, items.len())?;
+    out.extend(items.iter().map(|v| if v.tag() == abi::HOLE { Value::NIL } else { v.clone() }));
+    Ok(out)
+}
+
 /// The elements of an iterable, with array holes read as NIL.
 pub(super) fn snapshot(ctx: &Context, v: &Value) -> Res<Vec<Value>> {
+    if let Some(items) = read_items(v, |items| filled(ctx, items)) { return items; }
     let mut out = snapshot_holes(ctx, v)?;
     for x in &mut out {
         if x.tag() == abi::HOLE { *x = Value::NIL; }
@@ -585,13 +612,7 @@ pub(super) fn snapshot_holes(ctx: &Context, v: &Value) -> Res<Vec<Value>> {
         }
         return Ok(out);
     }
-    let direct: Option<Res<Vec<Value>>> = with_items(v, |items| {
-        let mut out = Vec::new();
-        reserve(ctx, &mut out, items.len())?;
-        out.extend(items.iter().cloned());
-        Ok(out)
-    });
-    match direct {
+    match read_items(v, |items| cloned(ctx, items)) {
         Some(r) => r,
         None => ctx.collect(v),
     }
@@ -639,6 +660,12 @@ pub(super) fn with_sequence<T>(ctx: &Context, v: &Value, f: impl FnOnce(&[Value]
         let run = t.items.get(first..first.checked_add(n)?)?;
         (position(ctx, n as i64, t.items.len())? == first + n - 1).then(|| f(run)).flatten()
     }).flatten())
+}
+
+/// Look at the elements of a list or tuple in place, holes included. None for anything else. Unlike
+/// [`with_items`] it leaves what is cached about the table alone. `f` must not reach the program.
+pub(super) fn read_items<T>(v: &Value, f: impl FnOnce(&[Value]) -> T) -> Option<T> {
+    v.read_table(|t| matches!(t.kind, abi::LIST | abi::TUPLE).then(|| f(&t.items))).flatten()
 }
 
 pub(super) fn with_items<T>(v: &Value, f: impl FnOnce(&mut Vec<Value>) -> T) -> Option<T> {
@@ -912,7 +939,12 @@ fn basic(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         I::ProtectedCallWith => protected(ctx, args, Some(arg(args, 1))),
         I::CallWithReceiver => call_with_receiver(ctx, args),
         I::ApplyWithReceiver => apply_with_receiver(ctx, args),
-        I::ConstructorCall => ctx.constructing(&arg(args, 3), &arg(args, 0), || apply_with_receiver(ctx, args)),
+        I::ConstructorCall => {
+            if let [f, object, list, target] = args {
+                if let Some(done) = ctx.direct_initializer(f, object, list, target) { return done; }
+            }
+            ctx.constructing(&arg(args, 3), &arg(args, 0), || apply_with_receiver(ctx, args))
+        }
         I::Bind => bind(ctx, args),
         I::ClassName => Ok(arg(args, 0).read_table(|t| t.name.clone()).unwrap_or(Value::NIL)),
         I::ClassChain => {
@@ -1378,7 +1410,7 @@ fn bind(ctx: &Context, args: &[Value]) -> Res<Value> {
     arguments.extend(args.iter().skip(2).cloned());
     let bound = Function {
         index: 0, upvalues: Vec::new(), receiver: arg(args, 1), target, arguments, trailing: Vec::new(),
-        defaults: Vec::new(), fields: Value::NIL, captures: abi::Direct::default(),
+        defaults: Vec::new(), fields: Value::NIL, captures: abi::Direct::default(), home: None,
     };
     ctx.object(Object::Function(ctx.boxed(bound)?))
 }
@@ -1389,7 +1421,7 @@ fn bind_trailing(ctx: &Context, args: &[Value]) -> Res<Value> {
     let trailing = cloned(ctx, args.get(1..).unwrap_or(&[]))?;
     let bound = Function {
         index: 0, upvalues: Vec::new(), receiver: Value::HOLE, target, arguments: Vec::new(), trailing,
-        defaults: Vec::new(), fields: Value::NIL, captures: abi::Direct::default(),
+        defaults: Vec::new(), fields: Value::NIL, captures: abi::Direct::default(), home: None,
     };
     ctx.object(Object::Function(ctx.boxed(bound)?))
 }

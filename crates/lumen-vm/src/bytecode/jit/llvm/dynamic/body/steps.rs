@@ -1,0 +1,437 @@
+//! Values that are only taken apart: the pair of a step goes straight to the registers of the `Unpack`
+//! behind it, and the first elements of an ordinary list are read in place.
+use super::*;
+
+/// Instructions looked at between a step and what takes its value apart.
+const MOST_BETWEEN: usize = 24;
+/// Elements read in place. More are left to the service.
+const MOST_ITEMS: usize = 4;
+
+/// The instruction that takes the value of the step at `pc` apart, when nothing else can see that value
+/// and control only gets there from the step.
+fn taken_apart(f: &ir::Function, m: &ir::Module, ends: &ir::live::Ends, entered: &BTreeSet<usize>, pc: usize) -> Option<usize> {
+    let Op::Next { dst, iterator, has } = f.code.get(pc)?.op else { return None };
+    if dst == has || dst == iterator || has == iterator { return None; }
+    let Op::Branch { test, when: false, to } = f.code.get(pc + 1)?.op else { return None };
+    if test != has || entered.contains(&(pc + 1)) || !ends.free_at(to, dst) { return None; }
+    let rules = m.rules_at(f, pc);
+    // The pair would be a list whose own iteration gives keys too.
+    if rules.has(Rules::ITERATES_PAIRS) { return None; }
+    for (at, inst) in f.code.iter().enumerate().skip(pc + 2).take(MOST_BETWEEN) {
+        if entered.contains(&at) { return None; }
+        match &inst.op {
+            Op::Unpack { count, src, how, .. } if *src == dst => {
+                let fits = match how {
+                    Spread::Pad => *count > 0,
+                    Spread::Exact => *count == 2,
+                    Spread::Rest(_) => false,
+                };
+                return (fits && ends.ends(at, dst) && m.rules_at(f, at) == rules).then_some(at);
+            }
+            Op::Nop | Op::Reached | Op::Line { .. } | Op::Enter { .. } | Op::Const { .. } | Op::Copy { .. } | Op::NewCell { .. } => {}
+            _ => return None,
+        }
+        let mut seen = false;
+        inst.op.visit(&mut |r, _| seen |= r == dst);
+        if seen { return None; }
+    }
+    None
+}
+
+/// The steps of the private `iterators` whose value is only taken apart: by the step, the register of
+/// the iterator and the instruction that does.
+pub(super) fn splits(
+    f: &ir::Function, m: &ir::Module, ends: &ir::live::Ends, iterators: &BTreeSet<u32>,
+) -> BTreeMap<usize, (u32, usize)> {
+    let mut found = BTreeMap::new();
+    if iterators.is_empty() { return found; }
+    let entered = ir::live::entered(f);
+    for (pc, i) in f.code.iter().enumerate() {
+        let Op::Next { iterator, .. } = i.op else { continue };
+        if !iterators.contains(&(iterator as u32)) { continue; }
+        if let Some(at) = taken_apart(f, m, ends, &entered, pc) { found.insert(pc, (iterator as u32, at)); }
+    }
+    found
+}
+
+/// Where control goes on behind a step whose flag only the branch behind it reads.
+#[derive(Clone)]
+pub(super) struct Fused {
+    /// With a value, and without one.
+    then: Node,
+    end: Node,
+    /// Something reads the flag later, and the nil of the end.
+    flagged: bool,
+    emptied: bool,
+    /// The register the value goes to next, which can get it at once, and where control is then.
+    own: Option<(u32, Node)>,
+}
+
+impl Fused {
+    pub(super) fn nodes(&self) -> impl Iterator<Item = Node> {
+        [Some(self.then), Some(self.end), self.own.map(|o| o.1)].into_iter().flatten()
+    }
+}
+
+/// What follows the steps of the private iterators, which `ranges` has.
+pub(super) fn fused(f: &ir::Function, flow: &Flow, ends: &ir::live::Ends, ranges: &BTreeMap<u32, u32>) -> BTreeMap<Node, Fused> {
+    let mut found = BTreeMap::new();
+    if ranges.is_empty() { return found; }
+    let outs: BTreeMap<Node, usize> = flow.nodes.iter().copied().collect();
+    for &(node @ (_, pc), out) in &flow.nodes {
+        let Op::Next { dst, iterator, has } = f.code[pc].op else { continue };
+        if !ranges.contains_key(&(iterator as u32)) || dst == has || dst == iterator || has == iterator { continue; }
+        let Some(&Op::Branch { test, when: false, to }) = f.code.get(pc + 1).map(|i| &i.op) else { continue };
+        if test != has || pc + 2 >= f.code.len() { continue; }
+        let then = flow.node(out, pc + 2);
+        let mut own = None;
+        let mut at = then;
+        while let Some(&next) = outs.get(&at) {
+            match f.code[at.1].op {
+                Op::Nop | Op::Enter { .. } => {}
+                Op::Copy { dst: to, src } if src == dst && ![dst, has, iterator].contains(&to) && ends.ends(at.1, dst) => {
+                    own = Some((to as u32, flow.node(next, at.1 + 1))).filter(|_| at.1 + 1 < f.code.len());
+                    break;
+                }
+                _ => break,
+            }
+            if at.1 + 1 >= f.code.len() { break; }
+            at = flow.node(next, at.1 + 1);
+        }
+        found.insert(node, Fused {
+            then, end: flow.node(out, to), own,
+            flagged: !(ends.free_at(pc + 2, has) && ends.free_at(to, has)), emptied: !ends.free_at(to, dst),
+        });
+    }
+    found
+}
+
+impl Lower<'_, '_, '_> {
+    /// Leave the step for `to`. A typed body no longer knows what it kept of the register `written`.
+    fn step_to(&mut self, to: Node, written: Option<u32>) -> Result<(), String> {
+        let block = if let Some(o) = self.overlay.as_mut().filter(|_| written.is_some()) {
+            o.edge_after(&mut self.b, to, written)
+        } else {
+            self.reach(to.0, to.1)?
+        };
+        self.b.jump(block, &[]);
+        self.known.clear();
+        Ok(())
+    }
+
+    /// The iterator owns a list or tuple directly when Iterate resolved an
+    /// ordinary value cursor. Reload the view, bounds and data each time.
+    /// A hole, changed view or exhaustion continues at the same position.
+    pub(super) fn next_of_items(&mut self, dst: u32, it: u32, has: u32, at: u32) -> Result<(), String> {
+        let split = self.splits.contains(&self.pc);
+        let service = if split { Service::NextPair } else { Service::Next };
+        let ask = |l: &mut Self| l.call(service, dst, it, has, at + 1);
+        if self.cold() || dst == has || dst == it || has == it { return ask(self); }
+        let fused = self.fused.get(&(self.state, self.pc)).cloned();
+        let [slow, past, done] = std::array::from_fn(|_| self.b.create_block());
+        let other = if split { self.b.create_block() } else { slow };
+        let view = item_view(&mut self.b, self.base, it, other);
+        // A cursor counts physical positions even in a one-based language.
+        let index = self.bits(MemKind::I64, at);
+        let own = fused.as_ref().and_then(|f| f.own);
+        let into = own.map_or(dst, |o| o.0);
+        let words = |l: &mut Self| {
+            let slot = l.word_element(view, index, false, past);
+            l.read_slot(into, slot, None, Some(slow))
+        };
+        if self.build.packed { self.packed_or(into, view, index, false, slow, words)?; }
+        else { words(self)?; }
+        if own.is_some() && !self.known_plain(dst) {
+            // The copy that is passed by would have left nothing there.
+            self.replace(dst)?;
+            let nil = self.b.iconst(Type::I64, 0);
+            self.put_word(dst, nil, nil);
+        }
+        self.advance(at, index);
+        self.stepped(fused.as_ref(), has, own.map(|o| o.0), done)?;
+
+        self.b.switch_to_block(past);
+        // A disabled, empty or saturated view is ambiguous. Only a
+        // confirmed end can close the cursor without visiting Next.
+        let ended = exhausted_items(&mut self.b, view, index);
+        self.check(ended, slow);
+        match &fused {
+            Some(f) => {
+                let zero = self.b.iconst(Type::I64, 0);
+                self.store(it, abi::NIL, MemKind::I64, zero)?;
+                self.mark_items(it);
+                if f.emptied { self.store(dst, abi::NIL, MemKind::I64, zero)?; }
+                if f.flagged { self.store(has, abi::BOOL, MemKind::I64, zero)?; }
+                self.step_to(f.end, None)?;
+            }
+            None => {
+                self.finish_items(dst, it, has)?;
+                self.b.jump(done, &[]);
+            }
+        }
+        if split {
+            self.b.switch_to_block(other);
+            self.known.clear();
+            self.next_position(dst, it, at, slow)?;
+            // The value is taken apart where it is.
+            let whole = fused.map(|f| Fused { own: None, ..f });
+            self.stepped(whole.as_ref(), has, None, done)?;
+        }
+        self.b.switch_to_block(slow);
+        self.known.clear();
+        ask(self)?;
+        self.b.jump(done, &[]);
+        self.b.switch_to_block(done);
+        self.known.clear();
+        Ok(())
+    }
+
+    /// The step gave a value: go on behind the branch, or at `done` where the flag is read.
+    fn stepped(&mut self, fused: Option<&Fused>, has: u32, written: Option<u32>, done: Block) -> Result<(), String> {
+        let yes = self.int(1);
+        match fused {
+            Some(f) => {
+                if f.flagged { self.store_flag(has, yes)?; }
+                self.step_to(f.own.map_or(f.then, |o| o.1), written)
+            }
+            None => {
+                self.store_flag(has, yes)?;
+                self.b.jump(done, &[]);
+                self.known.clear();
+                Ok(())
+            }
+        }
+    }
+
+    fn advance(&mut self, at: u32, index: Value) {
+        let one = self.b.iconst(Type::I64, 1);
+        let next = self.b.binary(Bin::Iadd, index, one);
+        self.b.store(MemKind::I64, self.base, next, (at * abi::WORD_BYTES + abi::BITS_OFFSET) as i32);
+    }
+
+    /// A step over the positions of a list that is taken apart: see [`abi::Service::NextPair`].
+    fn next_position(&mut self, dst: u32, it: u32, at: u32, slow: Block) -> Result<(), String> {
+        let word = borrowed::word(&mut self.b, self.base, it);
+        borrowed::require(&mut self.b, word, abi::REF, slow);
+        let aux = self.b.load(MemKind::I32, word, abi::AUX_OFFSET as i32);
+        let marker = self.int(abi::FRAME_POSITIONS);
+        let marked = self.b.icmp(IntCC::Eq, aux, marker);
+        self.check(marked, slow);
+        let object = self.b.load(MemKind::I64, word, abi::BITS_OFFSET as i32);
+        let view = self.b.load(MemKind::I64, object, abi::VIEW_OFFSET as i32);
+        self.even(view, true, slow);
+        let index = self.bits(MemKind::I64, at);
+        let slot = self.word_element(view, index, false, slow);
+        let parts = at + abi::ITERATOR_WORDS;
+        self.read_slot(parts + 1, slot, None, Some(slow))?;
+        let base = self.b.iconst(Type::I64, i64::from(self.rules.index() == aot_abi::ONE_BASED));
+        let position = self.b.binary(Bin::Iadd, index, base);
+        if self.rules.has(Rules::DOUBLE_NUMBERS) {
+            let n = self.b.convert(ConvOp::FromSint, Type::F64, position);
+            self.store(parts, abi::NUM, MemKind::F64, n)?;
+        } else {
+            self.store(parts, abi::INT, MemKind::I64, position)?;
+        }
+        let zero = self.b.iconst(Type::I64, 0);
+        self.store(dst, abi::HOLE, MemKind::I64, zero)?;
+        self.advance(at, index);
+        Ok(())
+    }
+
+    pub(super) fn unpack(&mut self, first: u32, count: usize, src: u32, how: &Spread) -> Result<(), String> {
+        let Some(&parts) = self.pairs.get(&self.pc) else { return self.unpack_items(first, count, src, how) };
+        // The step left a hole for a pair that it did not build.
+        let split = self.has_tag(src, abi::HOLE);
+        let (inline, whole) = (self.b.create_block(), self.b.create_block());
+        self.b.brif(split, inline, &[], whole, &[]);
+        self.b.switch_to_block(inline);
+        for i in 0..count as u32 {
+            if i < abi::PAIR_WORDS { self.take_part(first + i, parts + i)?; }
+            else { self.load(first + i, &Const::Nil)?; }
+        }
+        if (count as u32) < abi::PAIR_WORDS { self.clear_words(parts + count as u32, parts + abi::PAIR_WORDS)?; }
+        self.or(whole, |l| l.unpack_items(first, count, src, how))
+    }
+
+    /// Move a scratch word to a register.
+    fn take_part(&mut self, dst: u32, part: u32) -> Result<(), String> {
+        self.replace(dst)?;
+        copy_word(&mut self.b, self.base, (part * abi::WORD_BYTES) as i32, self.base, (dst * abi::WORD_BYTES) as i32);
+        let zero = self.b.iconst(Type::I64, 0);
+        self.put_word(part, zero, zero);
+        Ok(())
+    }
+
+    fn unpack_items(&mut self, first: u32, count: usize, src: u32, how: &Spread) -> Result<(), String> {
+        let code = match how { Spread::Pad => 0, Spread::Exact => 1, Spread::Rest(n) => 2 + *n as u32 };
+        let ask = |l: &mut Self| l.call(Service::Unpack, first, src, count as u32, code);
+        let written = first..first + count as u32;
+        if self.cold() || !matches!(how, Spread::Pad) || !(1..=MOST_ITEMS).contains(&count) || written.contains(&src)
+            || self.rules.has(Rules::ITERATES_PAIRS) { return ask(self); }
+        let slow = self.b.create_block();
+        let view = self.view(src, slow);
+        self.even(view, true, slow);
+        let bare = bare_items(&mut self.b, view);
+        self.check(bare, slow);
+        let readable = self.b.load(MemKind::I64U32, view, std::mem::offset_of!(abi::Direct, readable) as i32);
+        let wanted = self.b.iconst(Type::I64, count as i64);
+        let enough = self.b.icmp(IntCC::Uge, readable, wanted);
+        self.check(enough, slow);
+        let data = self.b.load(MemKind::I64, view, std::mem::offset_of!(abi::Direct, data) as i32);
+        let place = |i: usize| i as i32 * abi::WORD_BYTES as i32;
+        let tags: Vec<Value> = (0..count).map(|i| self.b.load(MemKind::I32, data, place(i) + abi::TAG_OFFSET as i32)).collect();
+        let hole = self.int(abi::HOLE);
+        let present: Vec<Value> = tags.iter().map(|&tag| self.b.icmp(IntCC::Ne, tag, hole)).collect();
+        let present = self.all(&present);
+        self.check(present, slow);
+        // Every element has another owner before a register lets go of what can hold the list.
+        let values: Vec<(Value, Value)> = tags.iter().enumerate().map(|(i, &tag)| {
+            let head = self.b.load(MemKind::I64, data, place(i) + abi::TAG_OFFSET as i32);
+            let bits = self.b.load(MemKind::I64, data, place(i) + abi::BITS_OFFSET as i32);
+            self.retain(tag, bits);
+            (head, bits)
+        }).collect();
+        for (dst, (head, bits)) in written.zip(values) {
+            self.replace(dst)?;
+            self.put_word(dst, head, bits);
+        }
+        self.or(slow, ask)
+    }
+
+    /// The test before a loop over what a library method goes over: see [`Op::RunsNative`].
+    pub(super) fn runs_native(&mut self, dst: u32, callee: u32, id: Intrinsic, on: Option<u32>) -> Result<(), String> {
+        let ask = |l: &mut Self| l.call(Service::RunsNative, dst, callee, on.map_or(0, |r| r + 1), id as u32);
+        if self.cold() { return ask(self); }
+        let [other, no, done] = std::array::from_fn(|_| self.b.create_block());
+        let native = self.has_tag(callee, abi::NATIVE);
+        self.check(native, no);
+        let bits = self.bits(MemKind::I64, callee);
+        let method = if on.is_some() { abi::NATIVE_METHOD } else { 0 };
+        let wanted = self.b.iconst(Type::I64, (method | id as u64) as i64);
+        let same = self.b.icmp(IntCC::Eq, bits, wanted);
+        self.check(same, no);
+        if let Some(on) = on {
+            let view = self.view(on, no);
+            self.even(view, true, other);
+            let shape = self.b.load(MemKind::I64, view, std::mem::offset_of!(abi::Direct, shape) as i32);
+            let [open, frozen] = [false, true].map(|frozen| {
+                let plain = self.b.iconst(Type::I64, abi::library_shape(abi::LIST, true, frozen) as i64);
+                self.b.icmp(IntCC::Eq, shape, plain)
+            });
+            let plain = self.b.binary(Bin::Bor, open, frozen);
+            self.check(plain, other);
+        }
+        let yes = self.int(1);
+        self.store_flag(dst, yes)?;
+        self.b.jump(done, &[]);
+        self.b.switch_to_block(no);
+        self.known.clear();
+        let zero = self.int(0);
+        self.store_flag(dst, zero)?;
+        self.b.jump(done, &[]);
+        // A map or set, or a list with names of its own.
+        self.b.switch_to_block(other);
+        self.known.clear();
+        ask(self)?;
+        self.b.jump(done, &[]);
+        self.b.switch_to_block(done);
+        self.known.clear();
+        Ok(())
+    }
+
+    /// How many arguments the running call gave after the parameters.
+    pub(super) fn rest_count(&mut self, dst: u32) -> Result<(), String> {
+        use std::mem::offset_of;
+        let function = self.running_at();
+        let offset = offset_of!(abi::Frame, varargs) as i32 - offset_of!(abi::Frame, function) as i32;
+        let n = self.b.load(MemKind::I64U32, function, offset);
+        if self.rules.has(Rules::DOUBLE_NUMBERS) {
+            let n = self.b.convert(ConvOp::FromSint, Type::F64, n);
+            self.store(dst, abi::NUM, MemKind::F64, n)
+        } else {
+            self.store(dst, abi::INT, MemKind::I64, n)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_step_goes_on_where_its_value_is_kept() {
+        for (reads_flag, reads_value) in [(false, false), (true, false), (false, true)] {
+            let mut b = ir::Builder::new("loop", 1);
+            let (it, value, has, own, error) = (b.reg(), b.reg(), b.reg(), b.reg(), b.reg());
+            let (end, pad) = (b.label(), b.label());
+            b.emit(Op::Iterate { dst: it, src: 0, over: ir::Over::Default });
+            let head = b.here();
+            b.emit(Op::Next { dst: value, iterator: it, has });
+            b.branch(has, false, end);
+            b.enter(pad, error);
+            b.copy(own, value);
+            b.set_global("seen", if reads_flag { has } else if reads_value { value } else { own });
+            b.leave();
+            b.jump(head);
+            b.bind(pad);
+            b.emit(Op::Throw { value: error, keeps_frames: true });
+            b.bind(end);
+            b.ret([0]);
+            let f = b.finish().unwrap();
+            let flow = Flow::of(&f).unwrap();
+            let ends = ir::live::Ends::of(&f);
+            assert!(fused(&f, &flow, &ends, &BTreeMap::new()).is_empty());
+            let all = fused(&f, &flow, &ends, &BTreeMap::from([(it as u32, 9)]));
+            let ((_, pc), s) = all.into_iter().next().unwrap();
+            assert_eq!((pc, s.then.1, s.flagged, s.emptied), (1, 3, reads_flag, false));
+            assert!(matches!(f.code[s.end.1].op, Op::Return { .. }));
+            assert_eq!(s.own.map(|(r, (_, at))| (r as usize, at)), (!reads_value).then_some((own, 5)));
+            if let Some((_, (state, _))) = s.own { assert_eq!(flow.handlers(state).len(), 1); }
+            assert!(flow.handlers(s.then.0).is_empty());
+        }
+    }
+
+    /// A loop over register 0 with `between` before its value is taken apart, and `after` behind that.
+    fn found(rules: Rules, how: Spread, between: impl FnOnce(&mut ir::Builder, Reg), after: impl FnOnce(&mut ir::Builder, Reg)) -> bool {
+        let mut b = ir::Builder::new("loop", 1);
+        let (it, value, has, parts) = (b.reg(), b.reg(), b.reg(), b.regs(2));
+        let end = b.label();
+        b.emit(Op::Iterate { dst: it, src: 0, over: ir::Over::Default });
+        let head = b.here();
+        b.emit(Op::Next { dst: value, iterator: it, has });
+        b.branch(has, false, end);
+        between(&mut b, value);
+        b.emit(Op::Unpack { first: parts, count: 2, src: value, how });
+        after(&mut b, value);
+        b.jump(head);
+        b.bind(end);
+        b.ret([0]);
+        let m = ir::Module { init: vec![0], functions: vec![b.finish().unwrap()], rules, ..Default::default() };
+        let f = &m.functions[0];
+        let all = splits(f, &m, &ir::live::Ends::of(f), &BTreeSet::from([it as u32]));
+        assert!(all.values().all(|&(r, at)| r == it as u32 && matches!(f.code[at].op, Op::Unpack { .. })));
+        assert!(splits(f, &m, &ir::live::Ends::of(f), &BTreeSet::new()).is_empty());
+        !all.is_empty()
+    }
+
+    #[test]
+    fn only_a_value_nothing_else_sees_is_taken_apart_early() {
+        let none = |_: &mut ir::Builder, _: Reg| {};
+        let rules = Rules::default();
+        assert!(found(rules, Spread::Pad, none, none));
+        assert!(found(rules, Spread::Exact, none, none));
+        assert!(!found(rules, Spread::Rest(1), none, none));
+        assert!(!found(Rules::ITERATES_PAIRS, Spread::Pad, none, none));
+        assert!(found(rules, Spread::Pad, |b, _| { let r = b.reg(); b.constant(r, Const::Hole); }, none));
+        // Read before, read after, code of the program between, and another way in.
+        assert!(!found(rules, Spread::Pad, |b, v| { let r = b.reg(); b.copy(r, v); }, none));
+        assert!(!found(rules, Spread::Pad, none, |b, v| { b.set_global("kept", v); }));
+        assert!(!found(rules, Spread::Pad, |b, _| { let r = b.reg(); b.get_global(r, "other"); }, none));
+        assert!(!found(rules, Spread::Pad, |b, _| {
+            let (r, on) = (b.reg(), b.label());
+            b.constant(r, Const::Nil);
+            b.branch(0, false, on);
+            b.bind(on);
+        }, none));
+    }
+}

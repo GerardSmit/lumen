@@ -12,6 +12,23 @@ pub(crate) fn append_one(ao: &crate::value::Gc, v: Value) {
     }
 }
 
+/// Append copies of `run`, which has no holes, to the array literal `ao`: whether that was all it took.
+#[cfg(feature = "jit")]
+pub(crate) fn append_run(ao: &crate::value::Gc, run: &[crate::value::PackedValue]) -> bool {
+    let mut o = ao.borrow_mut();
+    let n = match o.props.get("length").map(|p| p.value()) {
+        Some(Value::Num(n)) => n as u32,
+        _ => 0,
+    };
+    if !o.props.extend_packed(n, run) {
+        return false;
+    }
+    if let Some(mut pr) = o.props.get_mut("length") {
+        pr.set_value(Value::Num(f64::from(n) + run.len() as f64));
+    }
+    true
+}
+
 /// Append `items` to the array literal `ao`, then one hole if `hole`.
 pub(crate) fn append_to(ao: &crate::value::Gc, items: impl IntoIterator<Item = Value>, hole: bool) {
     let mut o = ao.borrow_mut();

@@ -219,6 +219,14 @@
       "collections"
     ]
   },
+  "javascript/loop_reads.js": {
+    "row": "Read numbers and references from list elements and fields in loops, also where a value is missing or has another type.",
+    "groups": [
+      "numeric",
+      "iteration",
+      "control"
+    ]
+  },
   "javascript/numeric_slot_reuse.js": {
     "row": "Reuse loop slots for text and numbers, test shifts and increments, update sparse lists and carry a numeric recurrence across backedges.",
     "groups": [

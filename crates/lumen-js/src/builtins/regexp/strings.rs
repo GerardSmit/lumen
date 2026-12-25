@@ -97,11 +97,7 @@ pub(crate) fn nf_string_split(i: &mut Interp, this: Value, args: &[Value]) -> Re
         let pieces = ends.scan(0, |from, (at, next)| Some(crate::jstr::from_units(&units[std::mem::replace(from, next)..at])));
         return Ok(i.make_array(pieces.take(limit).map(Value::from_string).collect()));
     }
-    // One of many pieces makes them only when they are read.
-    if let Some(view) = crate::split_view::split_offsets(&s, &separator, limit) {
-        return Ok(crate::split_view::make_view(&i.array_proto, view));
-    }
-    Ok(i.make_array(s.split(separator.as_str()).take(limit).map(|piece| Value::Str(s.sub(piece))).collect()))
+    Ok(crate::split_view::split(i, &s, &separator, limit))
 }
 
 /// `split` of a string where no code of the program runs for it.

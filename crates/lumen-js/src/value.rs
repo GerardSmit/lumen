@@ -560,8 +560,9 @@ pub enum Callable {
     /// Not callable, and no script can reach it: a variable that closures share.
     #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
     Cell(PackedValue),
-    /// Not callable, and no script can reach it: an iterator of running code, its `next` method and
-    /// the state of an asynchronous one (see `bytecode::iter_fast` and `bytecode::for_await`).
+    /// Not callable: an iterator of running code, its `next` method and the state of an asynchronous one
+    /// (see `bytecode::iter_fast` and `bytecode::for_await`), which no script can reach, or what an iterator
+    /// over the matches of a RegExp holds.
     #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
     Iterator(Box<[Value; 3]>),
     /// Not callable: where the elements of a TypedArray are, once one was read or written.
@@ -1617,6 +1618,21 @@ impl Object {
         }
         let run = src.props.clone_packed_run(start, end)?;
         Some(Self::new_array_from_packed(Some(proto), run))
+    }
+
+    /// A new plain Array of copies of the elements of `runs`, one run behind the other. None is a hole.
+    #[cfg(feature = "jit")]
+    pub(crate) fn new_array_of_runs(proto: Gc, runs: [&[PackedValue]; 2]) -> Gc {
+        let len = runs[0].len() + runs[1].len();
+        if len <= heap::ARRAY_BOX_MAX {
+            let mut all = runs[0].iter().chain(runs[1]);
+            let values = (0..len).map(|_| all.next().map_or(Value::Undefined, PackedValue::unpack));
+            return Self::new_array_from_iter(Some(proto), values);
+        }
+        let mut all = Vec::with_capacity(len);
+        all.extend_from_slice(runs[0]);
+        all.extend_from_slice(runs[1]);
+        Self::new_array_from_packed(Some(proto), props::PackedVec::from_plain(all))
     }
 
     /// A plain Array owning `packed` (plain data elements) as its storage, with no per-element

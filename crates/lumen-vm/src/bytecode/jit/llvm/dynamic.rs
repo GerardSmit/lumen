@@ -3,6 +3,7 @@
 //! The only input is an [`ir::Module`](crate::ir::Module). Every operation has one lowering, so
 //! nothing here knows which language a program came from or how it was compiled.
 mod big;
+mod births;
 mod bits;
 mod body;
 mod captures;
@@ -12,4 +13,6 @@ mod native;
 mod program;
 mod regions;
 mod twin;
+#[cfg(test)]
+pub(crate) use twin::is_twin;
 

@@ -45,6 +45,9 @@ impl Props {
     /// The `"length"` property, resolved through the shape's `length` slot memo (one compare, no
     /// hashing). `None` when there is no own `length`.
     pub(crate) fn length_property(&self) -> Option<PropRef<'_>> {
+        if self.is_plain_array() {
+            return Some(self.entry(0));
+        }
         self.find("length").map(|slot| self.entry(slot))
     }
 
@@ -360,6 +363,11 @@ impl Props {
     #[inline]
     pub(crate) fn packed_elements(&self) -> Option<&[PackedValue]> {
         self.elems.packed_ref()
+    }
+
+    /// [`Props::packed_elements`] when none of them is a hole.
+    pub(crate) fn elements_without_holes(&self) -> Option<&[PackedValue]> {
+        self.elems.packed_vec().filter(|all| all.all_plain()).map(|all| &**all)
     }
 
     /// [`Props::packed_elements`] when no element is kept elsewhere.

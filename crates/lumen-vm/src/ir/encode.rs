@@ -22,6 +22,7 @@ use assign::{Assignment, Failure, Loc};
 use emit::Emit;
 use live::Live;
 use rewrite::{runs, Work};
+pub(in crate::ir) use rewrite::regs_mut;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 

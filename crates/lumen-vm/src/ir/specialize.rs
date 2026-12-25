@@ -66,7 +66,7 @@ fn testable(f: &Function, mut expects: Vec<Expected>) -> Vec<Expected> {
 }
 
 /// The instructions between a branch backwards and its target.
-fn looped(f: &Function) -> Vec<bool> {
+pub(super) fn looped(f: &Function) -> Vec<bool> {
     let mut looped = vec![false; f.code.len()];
     for (at, i) in f.code.iter().enumerate() {
         if let Some(to) = i.op.target().filter(|&to| to <= at) { looped[to..=at].fill(true); }
@@ -198,7 +198,7 @@ fn numeric(m: &Module, f: &Function, types: &Types) -> bool {
         | Op::NewFilled { .. } | Op::NewRepeated { .. } | Op::RestList { .. } | Op::NewTarget { .. } | Op::Append { .. } | Op::Extend { .. }
         | Op::SetRun { .. } | Op::CopyValue { .. } | Op::Delete { .. } | Op::Contains { .. } | Op::GetSlice { .. } | Op::SetSlice { .. }
         | Op::Define { .. } | Op::Accessor { .. } | Op::GetParent { .. } | Op::GetPrivate { .. } | Op::SetPrivate { .. }
-        | Op::GetPrototype { .. } | Op::SetPrototype { .. } | Op::InstanceOf { .. } | Op::Construct { .. } | Op::CallList { .. }
+        | Op::GetPrototype { .. } | Op::SetPrototype { .. } | Op::InstanceOf { .. } | Op::Construct { .. } | Op::Initialize { .. } | Op::CallList { .. }
         | Op::TailCall { .. } | Op::Iterate { .. } | Op::Next { .. } | Op::CloseIterator { .. } | Op::Unpack { .. }
         | Op::ForInPrep { .. } | Op::ForInNext { .. } | Op::ForInLoop { .. } => true,
         Op::Binary { lhs, rhs, .. } => text(at, *lhs) || match rhs {

@@ -17,19 +17,25 @@ mod debug;
 mod link;
 mod start;
 mod lower;
+mod merge;
+mod parts;
 mod target;
 #[cfg(test)]
 mod tests;
 
 use lumen_codegen::Function;
 use api::*;
-use std::ffi::{CStr, CString};
+use std::collections::HashSet;
+use std::ffi::{c_void, CStr, CString};
 use std::ptr;
 
 /// Basic blocks from which a function is optimized by near-linear passes only. Several
 /// passes of the full pipelines are quadratic in the blocks, and generated code this long
 /// is start-up code, such as the body of a source module.
 const LARGE_FUNCTION: u32 = 1500;
+
+/// The function that takes a double modulo 2^32.
+const TO_INT32: &CStr = c"lumen_to_int32";
 
 pub use contract::{Import, Unwind};
 pub use target::TargetSpec;
@@ -214,6 +220,22 @@ impl Module {
         Ok(())
     }
 
+    /// Let functions call the local `id`, with native pointers at `pointers`, whether its body came already or
+    /// follows. [`Self::define_local`] must get the same pointers.
+    pub fn expect_local(&mut self, id: u32, sig: &lumen_codegen::ir::Signature, pointers: &[usize]) -> Result<(), String> {
+        if let Some((known, abi)) = self.locals.get(&id) {
+            return if known == sig && abi.pointers == pointers { Ok(()) } else { Err(format!("LLVM local {id} has another signature")) };
+        }
+        if id >= lumen_codegen::atomics::ADD32 || self.contract.functions.contains_key(&id) {
+            return Err(format!("reserved LLVM local id {id}"));
+        }
+        let abi = abi::Abi::private(self, sig, pointers, &[])?;
+        lower::declare(self, &CString::new(format!("lumen_local_{id}")).unwrap(), sig, &abi);
+        self.locals.insert(id, (sig.clone(), abi));
+        self.declared.insert(id);
+        Ok(())
+    }
+
     /// Exported definitions, excluding imports, private helpers and intrinsics.
     pub fn functions(&self) -> Vec<String> {
         let mut names = Vec::new();
@@ -329,29 +351,78 @@ impl Module {
             Optimization::Speed => c"default<O3>",
             Optimization::Size => c"default<Oz>",
         };
-        // SAFETY: the module is verified and its functions stay alive. The pipelines keep them.
+        // SAFETY: the module is verified. Passes over whole modules can remove functions, so no handle is kept
+        // across those.
         unsafe {
             let api = self.api;
-            let kind = |name: &str| (api.LLVMGetEnumAttributeKindForName)(name.as_ptr().cast(), name.len());
-            let (skip, keep) = (kind("optnone"), kind("noinline"));
-            let mut large = Vec::new();
-            let mut f = (api.LLVMGetFirstFunction)(self.raw);
-            while f != Val::NULL {
+            let (skip, keep) = (self.kind("optnone"), self.kind("noinline"));
+            for f in self.definitions() {
                 if (api.LLVMCountBasicBlocks)(f) > LARGE_FUNCTION {
-                    for attribute in [skip, keep] {
-                        (api.LLVMAddAttributeAtIndex)(f, u32::MAX, (api.LLVMCreateEnumAttribute)(self.context, attribute, 0));
-                    }
-                    large.push(f);
+                    self.mark(f, skip);
+                    self.mark(f, keep);
                 }
-                f = (api.LLVMGetNextFunction)(f);
             }
+            let convert = (api.LLVMGetNamedFunction)(self.raw, TO_INT32.as_ptr());
+            if convert != Val::NULL { self.mark(convert, keep); }
             self.run_passes(pipeline)?;
-            if !large.is_empty() {
-                for f in large { (api.LLVMRemoveEnumAttributeAtIndex)(f, u32::MAX, skip); }
-                self.run_passes(c"function(sroa,early-cse<memssa>,instcombine<no-verify-fixpoint>)")?;
+            let large: HashSet<*mut c_void> = self.definitions().into_iter().filter(|&f| self.marked(f, skip)).map(|f| f.0).collect();
+            // The passes remove it when nothing calls it any more.
+            let convert = (api.LLVMGetNamedFunction)(self.raw, TO_INT32.as_ptr());
+            if convert != Val::NULL {
+                let mut callers = HashSet::new();
+                parts::uses(api, convert, &mut |f, _| callers.extend(f.map(|f| f.0).filter(|f| !large.contains(f))));
+                (api.LLVMRemoveEnumAttributeAtIndex)(convert, u32::MAX, keep);
+                self.mark(convert, self.kind("alwaysinline"));
+                self.run_passes(c"always-inline")?;
+                self.run_on(&callers, c"function(instcombine<no-verify-fixpoint>,simplifycfg,early-cse)")?;
             }
+            self.run_on(&large, c"function(simplifycfg,sroa,early-cse<memssa>,instcombine<no-verify-fixpoint>,simplifycfg,adce)")?;
+            if convert != Val::NULL { self.run_passes(c"globaldce")?; }
         }
         self.verify()
+    }
+
+    unsafe fn kind(&self, name: &str) -> u32 { (self.api.LLVMGetEnumAttributeKindForName)(name.as_ptr().cast(), name.len()) }
+
+    unsafe fn mark(&self, f: Val, kind: u32) {
+        (self.api.LLVMAddAttributeAtIndex)(f, u32::MAX, (self.api.LLVMCreateEnumAttribute)(self.context, kind, 0));
+    }
+
+    unsafe fn marked(&self, f: Val, kind: u32) -> bool { (self.api.LLVMGetEnumAttributeAtIndex)(f, u32::MAX, kind) != Attr::NULL }
+
+    /// The functions with a body.
+    unsafe fn definitions(&self) -> Vec<Val> {
+        let mut out = Vec::new();
+        let mut f = (self.api.LLVMGetFirstFunction)(self.raw);
+        while f != Val::NULL {
+            if (self.api.LLVMIsDeclaration)(f) == 0 { out.push(f); }
+            f = (self.api.LLVMGetNextFunction)(f);
+        }
+        out
+    }
+
+    /// Run function passes on `chosen` and on nothing else: LLVM leaves out what is marked `optnone`. The
+    /// chosen ones lose that mark.
+    unsafe fn run_on(&mut self, chosen: &HashSet<*mut c_void>, pipeline: &CStr) -> Result<(), String> {
+        if chosen.is_empty() { return Ok(()); }
+        let (skip, keep, always) = (self.kind("optnone"), self.kind("noinline"), self.kind("alwaysinline"));
+        let mut held = Vec::new();
+        for f in self.definitions() {
+            if chosen.contains(&f.0) {
+                (self.api.LLVMRemoveEnumAttributeAtIndex)(f, u32::MAX, skip);
+            } else if !self.marked(f, skip) && !self.marked(f, always) {
+                let free = !self.marked(f, keep);
+                if free { self.mark(f, keep); }
+                self.mark(f, skip);
+                held.push((f, free));
+            }
+        }
+        let result = self.run_passes(pipeline);
+        for (f, free) in held {
+            (self.api.LLVMRemoveEnumAttributeAtIndex)(f, u32::MAX, skip);
+            if free { (self.api.LLVMRemoveEnumAttributeAtIndex)(f, u32::MAX, keep); }
+        }
+        result
     }
 
     /// Version of the dynamically loaded producer, independent of rustc.

@@ -991,7 +991,7 @@ impl Interp {
             let keys: Vec<Rc<str>> = b.props.iter().take(5).map(|(k, _)| k).collect();
             let name = b.props.get("name").map(|pr| pr.value());
             let kind = match &b.call {
-                Callable::None | Callable::View(_) | Callable::Entries(_) | Callable::Cursor(_) | Callable::Slot(_) | Callable::Pattern(_) | Callable::Generator(_) => "object",
+                Callable::None | Callable::View(_) | Callable::Entries(_) | Callable::Cursor(_) | Callable::Slot(_) | Callable::Pattern(_) | Callable::Generator(_) | Callable::Iterator(_) => "object",
                 Callable::User(_) => "function",
                 _ => "native",
             };

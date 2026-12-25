@@ -1,5 +1,8 @@
 use super::*;
 
+/// LLVMPreserveAllCallConv.
+const PRESERVE_ALL: u32 = 15;
+
 impl Lower<'_> {
     pub(super) unsafe fn bin(&self, opcode: u32, a: Val, b: Val) -> Val {
         (self.api.LLVMBuildBinOp)(self.b, opcode, a, b, ANON)
@@ -123,6 +126,20 @@ impl Lower<'_> {
         self.bin(opcode, a, b)
     }
 
+    /// The minimum or maximum of a number and a constant that is neither a NaN nor a zero, as one comparison
+    /// that keeps the number unless the constant is beyond it: a NaN is unordered and stays, and zeros of
+    /// different signs cannot meet. A target with an instruction for the whole operation needs no such form.
+    pub(super) unsafe fn bounded(&self, op: BinaryOp, a: Value, b: Value) -> Option<Val> {
+        if !matches!(op, BinaryOp::Fmin | BinaryOp::Fmax) || self.f.value_type(a) != Type::F64 { return None; }
+        let limit = |v| self.f.const_bits(v).map(f64::from_bits).is_some_and(|n| !n.is_nan() && n != 0.0);
+        let (x, k) = if limit(b) { (a, b) } else if limit(a) { (b, a) } else { return None };
+        let target = (self.api.LLVMGetTarget)(self.raw);
+        if target.is_null() || !std::ffi::CStr::from_ptr(target).to_bytes().starts_with(b"x86_64") { return None; }
+        let (x, k) = (self.v(x), self.v(k));
+        let beyond = self.fcmp(if op == BinaryOp::Fmin { FloatCC::Lt } else { FloatCC::Gt }, k, x);
+        Some((self.api.LLVMBuildSelect)(self.b, beyond, k, x, ANON))
+    }
+
     pub(super) unsafe fn convert(&self, op: ConvOp, arg: Value, to: Type) -> Val {
         use ConvOp::*;
         let a = self.v(arg);
@@ -160,30 +177,81 @@ impl Lower<'_> {
         self.cast(opcode, a, dest)
     }
 
-    // Truncate the significand modulo 2^32, without an out-of-range fptosi or
-    // a libm dependency. Only exponents 0..=83 can have nonzero low integer
-    // bits. The two selects discard any out-of-width (poison) shift results.
+    /// A double modulo 2^32, by a function that [`Module::optimize`] inlines last: until then the conversions
+    /// of one number are one. Each half of its test of the usual range is one LLVM knows the answer of where an
+    /// integer was converted, also after it inlined what did.
     unsafe fn js_int32(&self, a: Val) -> Val {
+        let name = super::super::TO_INT32;
+        let mut f = (self.api.LLVMGetNamedFunction)(self.raw, name.as_ptr());
+        if f == Val::NULL { f = self.define_js_int32(name); }
+        self.call((self.api.LLVMGlobalGetValueType)(f), f, &mut [a])
+    }
+
+    unsafe fn define_js_int32(&self, name: &std::ffi::CStr) -> Val {
+        let api = self.api;
+        let (double, int, wide) = (self.ty(Type::F64), self.int(32), self.int(64));
+        let make = |name: &std::ffi::CStr, attributes: &[&std::ffi::CStr]| {
+            let f = (api.LLVMAddFunction)(self.raw, name.as_ptr(), (api.LLVMFunctionType)(int, [double].as_mut_ptr(), 1, 0));
+            (api.LLVMSetLinkage)(f, 8); // LLVMInternalLinkage
+            // With the value 0, `memory` says that none is accessed.
+            for attribute in [c"memory", c"nounwind", c"willreturn"].iter().chain(attributes) { self.attribute(f, attribute); }
+            f
+        };
+        let slow = make(c"lumen_reduce_int32", &[c"noinline", c"cold"]);
+        // The rare way leaves the registers of the usual one alone.
+        let target = (api.LLVMGetTarget)(self.raw);
+        let keeps = !target.is_null() && std::ffi::CStr::from_ptr(target).to_bytes().starts_with(b"x86_64");
+        if keeps { (api.LLVMSetFunctionCallConv)(slow, PRESERVE_ALL); }
+        let f = make(name, &[]);
+        let b = (api.LLVMCreateBuilderInContext)(self.context);
+        let block = |f: Val| (api.LLVMAppendBasicBlockInContext)(self.context, f, ANON);
+
+        (api.LLVMPositionBuilderAtEnd)(b, block(slow));
+        let result = self.reduce_int32(b, (api.LLVMGetParam)(slow, 0));
+        (api.LLVMBuildRet)(b, result);
+
+        let [entry, usual, rare] = std::array::from_fn(|_| block(f));
+        let a = (api.LLVMGetParam)(f, 0);
+        (api.LLVMPositionBuilderAtEnd)(b, entry);
+        let end = |n: u64| (api.LLVMConstBitCast)(self.iconst(64, n), double);
+        let limit = 9_223_372_036_854_775_808.0f64;
+        // LLVMRealOLT and LLVMRealOGT.
+        let below = (api.LLVMBuildFCmp)(b, 4, a, end(limit.to_bits()), ANON);
+        let above = (api.LLVMBuildFCmp)(b, 2, a, end((-limit).to_bits()), ANON);
+        let fits = (api.LLVMBuildBinOp)(b, op::AND, below, above, ANON);
+        (api.LLVMBuildCondBr)(b, fits, usual, rare);
+        (api.LLVMPositionBuilderAtEnd)(b, usual);
+        let whole = (api.LLVMBuildCast)(b, op::FPTOSI, a, wide, ANON);
+        (api.LLVMBuildRet)(b, (api.LLVMBuildCast)(b, op::TRUNC, whole, int, ANON));
+        (api.LLVMPositionBuilderAtEnd)(b, rare);
+        let reduced = (api.LLVMBuildCall2)(b, (api.LLVMGlobalGetValueType)(slow), slow, [a].as_mut_ptr(), 1, ANON);
+        if keeps { (api.LLVMSetInstructionCallConv)(reduced, PRESERVE_ALL); }
+        (api.LLVMBuildRet)(b, reduced);
+        (api.LLVMDisposeBuilder)(b);
+        f
+    }
+
+    /// Truncate the significand modulo 2^32, without an out-of-range fptosi or
+    /// a libm dependency. Only exponents 0..=83 can have nonzero low integer
+    /// bits. The two selects discard any out-of-width (poison) shift results.
+    unsafe fn reduce_int32(&self, b: Builder, a: Val) -> Val {
+        let api = self.api;
         let c = |n| self.iconst(64, n);
-        let select = |cond, yes, no| (self.api.LLVMBuildSelect)(self.b, cond, yes, no, ANON);
-        let bits = self.cast(op::BITCAST, a, self.int(64));
-        let exp = self.bin(op::AND, self.bin(op::LSHR, bits, c(52)), c(2047));
-        let sig = self.bin(
-            op::OR,
-            self.bin(op::AND, bits, c((1 << 52) - 1)),
-            c(1 << 52),
-        );
+        let bin = |op, x, y| (api.LLVMBuildBinOp)(b, op, x, y, ANON);
+        // LLVMIntULT and LLVMIntSLT.
+        let less = |x, y| (api.LLVMBuildICmp)(b, 36, x, y, ANON);
+        let select = |cond, yes, no| (api.LLVMBuildSelect)(b, cond, yes, no, ANON);
+        let bits = (api.LLVMBuildCast)(b, op::BITCAST, a, self.int(64), ANON);
+        let exp = bin(op::AND, bin(op::LSHR, bits, c(52)), c(2047));
+        let sig = bin(op::OR, bin(op::AND, bits, c((1 << 52) - 1)), c(1 << 52));
         let split = c(1023 + 52);
-        let left = self.bin(op::SHL, sig, self.bin(op::SUB, exp, split));
-        let right = self.bin(op::LSHR, sig, self.bin(op::SUB, split, exp));
-        let abs = select(self.icmp(IntCC::Ult, exp, split), right, left);
-        let valid = self.icmp(IntCC::Ult, self.bin(op::SUB, exp, c(1023)), c(84));
+        let left = bin(op::SHL, sig, bin(op::SUB, exp, split));
+        let right = bin(op::LSHR, sig, bin(op::SUB, split, exp));
+        let abs = select(less(exp, split), right, left);
+        let valid = less(bin(op::SUB, exp, c(1023)), c(84));
         let number = select(valid, abs, c(0));
-        let signed = select(
-            self.icmp(IntCC::Slt, bits, c(0)),
-            self.bin(op::SUB, c(0), number),
-            number,
-        );
-        self.cast(op::TRUNC, signed, self.int(32))
+        let negative = (api.LLVMBuildICmp)(b, 40, bits, c(0), ANON);
+        let signed = select(negative, bin(op::SUB, c(0), number), number);
+        (api.LLVMBuildCast)(b, op::TRUNC, signed, self.int(32), ANON)
     }
 }

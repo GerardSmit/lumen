@@ -37,7 +37,7 @@ fn global(ctx: &Context, regex: &Value) -> Res<bool> {
 
 /// The captures of a match record.
 fn captures(record: &Value) -> Res<Value> {
-    Ok(with_items(record, |items| items.first().cloned()).flatten().unwrap_or(Value::NIL))
+    Ok(read_items(record, |items| items.first().cloned()).flatten().unwrap_or(Value::NIL))
 }
 
 /// The record of the next match of a stateful expression, and the new position it leaves.
@@ -46,7 +46,7 @@ fn exec_record(ctx: &Context, regex: &Value, text: &Value) -> Res<Value> {
     if !stateful { return first_match(ctx, regex, text); }
     let args = vec![regex.clone(), text.clone(), Value::int(last as i64), Value::int(0), Value::NIL];
     let record = ctx.intrinsic(Intrinsic::RegexExec, args)?;
-    let end = with_items(&record, |items| items.get(2).and_then(|e| e.as_index())).flatten();
+    let end = read_items(&record, |items| items.get(2).and_then(|e| e.as_index())).flatten();
     regex::store_position(regex, end.and_then(|e| usize::try_from(e).ok()).unwrap_or(0));
     Ok(record)
 }
@@ -55,7 +55,7 @@ fn exec_record(ctx: &Context, regex: &Value, text: &Value) -> Res<Value> {
 /// `indices` for an expression that records them.
 fn result(ctx: &Context, record: &Value, text: &Value) -> Res<Value> {
     let list = captures(record)?;
-    let fields = with_items(record, |items| (items.get(1).cloned(), items.get(3).cloned(), items.get(4).cloned()));
+    let fields = read_items(record, |items| (items.get(1).cloned(), items.get(3).cloned(), items.get(4).cloned()));
     let Some((index, groups, spans)) = fields else { return Ok(list) };
     for (name, value) in [("index", index), ("input", Some(text.clone())), ("groups", groups), ("indices", spans)] {
         if let Some(v) = value.filter(|v| !v.is_nil()) { ctx.raw_set(&list, ctx.new_text(name)?, v)?; }
@@ -109,6 +109,9 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
     match id {
         I::PatternReplace | I::PatternReplaceAll => {
             let all = id == I::PatternReplaceAll || ctx.truthy(&arg(args, 3))?;
+            if let Some(to) = args.get(2) {
+                if let Some(done) = super::super::text::replace_plain(ctx, &text, &pattern, to, all) { return done; }
+            }
             let regex = regex_of(ctx, &pattern, true)?;
             let every = all || (is_regex(&pattern) && global(ctx, &regex)?);
             let flags = abi::REGEX_TEMPLATE | if every { abi::REGEX_ALL } else { 0 };
@@ -124,6 +127,8 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             if pattern.is_nil() {
                 return sequence(ctx, if limit.as_num() == Some(0.0) { Vec::new() } else { vec![text] });
             }
+            let most = limit.as_num().map_or(usize::MAX, |n| n as usize);
+            if let Some(pieces) = super::super::text::split_plain(ctx, &text, &pattern, most) { return sequence(ctx, pieces?); }
             let regex = regex_of(ctx, &pattern, true)?;
             ctx.intrinsic(I::RegexSplit, vec![regex, text, limit, Value::int(0)])
         }
@@ -133,7 +138,7 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
                 let all = ctx.intrinsic(I::RegexMatchAll, vec![regex, text, Value::int(0)])?;
                 let mut found = Vec::new();
                 for record in snapshot(ctx, &all)? {
-                    let whole = with_items(&captures(&record)?, |items| items.first().cloned()).flatten();
+                    let whole = read_items(&captures(&record)?, |items| items.first().cloned()).flatten();
                     ctx.push(&mut found, whole.unwrap_or(Value::NIL))?;
                 }
                 return if found.is_empty() { Ok(Value::NULL) } else { sequence(ctx, found) };
@@ -151,7 +156,7 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         I::PatternSearch => {
             let regex = regex_of(ctx, &pattern, false)?;
             let record = first_match(ctx, &regex, &text)?;
-            let at = with_items(&record, |items| items.get(1).cloned()).flatten();
+            let at = read_items(&record, |items| items.get(1).cloned()).flatten();
             Ok(at.unwrap_or_else(|| int_out(ctx, -1)))
         }
         _ => ctx.raise(UNSUPPORTED),

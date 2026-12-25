@@ -51,7 +51,7 @@ const PAYLOAD: i32 = VALUE_LAYOUT.payload_offset as i32;
 /// finish inline when the caller wants exactly those values.
 const MAX_FAST_RETS: usize = 3;
 /// About how many IR instructions a code word becomes.
-const INSTS_PER_WORD: usize = 36;
+pub(super) const INSTS_PER_WORD: usize = 36;
 const MAX_FAST_CLEAR: usize = 64;
 
 /// What a compile starts from (see [`Assume`]).

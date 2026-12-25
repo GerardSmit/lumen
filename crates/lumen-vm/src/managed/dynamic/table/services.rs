@@ -1,6 +1,7 @@
 //! The table services of compiled code.
 use alloc::vec;
 use super::cursor::Yield;
+use super::known::Found;
 use super::*;
 
 fn slice_args(ctx: &Context, r: &Regs, first: u32) -> Res<(Option<i64>, Option<i64>, i64)> {
@@ -151,17 +152,8 @@ impl Context {
         Ok(names)
     }
 
-    /// Give a new instance the slots of the class `from`, when that has a shape.
-    pub(in crate::managed::dynamic) fn t_give_slots(&self, object: &Value, from: &Value) -> Res<()> {
-        let Some(shape) = from.read_table(Table::shape).flatten() else { return Ok(()) };
-        if object.read_table(|t| t.shape().is_some()) != Some(false) { return Ok(()); }
-        let fixed = self.t_born_slots(shape)?;
-        object.with_table(|t| t.use_fixed(fixed));
-        Ok(())
-    }
-
-    /// The slots of an instance of a layout of `shape`. The fields a layout declares exist from
-    /// birth, so the first store into one only replaces it.
+    /// The slots of an instance of a layout of `shape`, apart from an object.
+    #[cfg(test)]
     pub(in crate::managed::dynamic) fn t_born_slots(&self, shape: alloc::rc::Rc<Shape>) -> Res<Fixed> {
         let count = shape.names.len();
         match Fixed::filled(shape, (0..count).map(|_| Value::NIL)) {
@@ -174,6 +166,12 @@ impl Context {
     /// class gives. Without a layout it can take `room` fields before it needs more memory.
     pub(in crate::managed::dynamic) fn t_born(&self, class: &Value, proto: &Value, room: usize) -> Res<Value> {
         let (layout, inherited) = class.read_table(|t| (t.shape(), t.flags & (CLOSED | BOXED))).unwrap_or((None, 0));
+        self.t_object_of(layout, proto, inherited, room)
+    }
+
+    /// A new object that inherits from `proto`, with the flags `inherited`. The fields a layout declares
+    /// exist from birth, so the first store into one only replaces it.
+    fn t_object_of(&self, layout: Option<alloc::rc::Rc<Shape>>, proto: &Value, inherited: u8, room: usize) -> Res<Value> {
         let mut table = match (&layout, self.t_root(abi::OBJECT)) {
             (Some(shape), _) => {
                 let count = shape.names.len();
@@ -182,17 +180,21 @@ impl Context {
                 table
             }
             (None, Some(root)) => self.fielded_table(abi::OBJECT, root, room)?,
-            (None, None) => self.boxed(Table::new(abi::OBJECT))?,
+            (None, None) => {
+                let mut table = Table::new(abi::OBJECT);
+                (table.proto, table.flags) = (proto.clone(), inherited);
+                return self.new_table(table);
+            }
         };
         table.proto = proto.clone();
         table.flags = inherited;
-        self.new_boxed_table(table)
+        self.new_fielded(table)
     }
 }
 
 service! {
     fn lumen_d1_get_index(ctx, r, a, b, c, imm) {
-        if let Some(v) = r.peek(b, |on| r.peek(c, |key| ctx.t_item(on, key).or_else(|| ctx.t_entry(on, key)).or_else(|| ctx.t_named_entry(on, key, imm)))) {
+        if let Some(v) = r.peek(b, |on| r.peek(c, |key| ctx.t_item(on, key).or_else(|| ctx.t_entry(on, key)).or_else(|| ctx.t_named_entry(on, key, imm)).or_else(|| ctx.t_text_field(on, key)))) {
             r.set(a, v);
             return Ok(());
         }
@@ -202,16 +204,52 @@ service! {
     }
 
     fn lumen_d1_set_index(ctx, r, a, b, c, imm) {
-        if r.peek(b, |on| r.peek(c, |key| r.peek(a, |v| ctx.t_set_item(on, key, v) || ctx.t_set_entry(on, key, v) || ctx.t_set_named_entry(on, key, v)))) { return Ok(()); }
+        if r.peek(b, |on| r.peek(c, |key| r.peek(a, |v| ctx.t_set_item(on, key, v) || ctx.t_set_entry(on, key, v) || ctx.t_set_named_entry(on, key, v) || ctx.t_set_text_field(on, key, v)))) { return Ok(()); }
         ctx.set(&r.get(b), r.get(c), r.get(a))
     }
 
     fn lumen_d1_get_field(ctx, r, a, b, c, imm) {
         let site = c >> 1;
+        if let Some(length) = r.peek(b, |on| ctx.t_text_length(on, ctx.constant(imm))) {
+            if site != 0 { r.set(site, Value::NIL); }
+            r.set(a, length);
+            return Ok(());
+        }
+        let place = requested_site(&r, site);
+        if c & 1 == 0 {
+            if let Some(found) = r.peek(b, |on| ctx.t_looked_up(on, imm)) {
+                if site != 0 { r.set(site, Value::NIL); }
+                let value = match found {
+                    Found::Plain(v) => v,
+                    found => ctx.t_answer(&r.get(b), found)?,
+                };
+                r.set(a, value);
+                return Ok(());
+            }
+        }
+        if let Some(found) = place.and_then(|place| r.peek(b, |on| ctx.t_known(place, on))) {
+            r.set(site, Value::NIL);
+            let value = ctx.t_answer(&r.get(b), found)?;
+            r.set(a, value);
+            return Ok(());
+        }
         if let Some((v, found)) = r.peek(b, |on| ctx.t_read_site(on, ctx.constant(imm))) {
+            match (place, found) {
+                (Some(place), Some(found)) => ctx.t_keep_slot(place, imm, found),
+                (Some(place), None) => r.peek(b, |on| ctx.t_keep_read(place, on, ctx.constant(imm))),
+                (None, _) => {}
+            }
             r.set(a, v);
             fill_site(ctx, &r, site, found);
             return Ok(());
+        }
+        if c & 1 == 0 {
+            if let Some(get) = r.peek(b, |on| ctx.t_own_getter(on, ctx.constant(imm))) {
+                if site != 0 { r.set(site, Value::NIL); }
+                let value = ctx.t_answer(&r.get(b), Found::Getter(get))?;
+                r.set(a, value);
+                return Ok(());
+            }
         }
         #[cfg(all(feature = "aot-buffer", target_pointer_width = "64"))]
         if let Some(index) = requested_site(&r, site) {
@@ -226,6 +264,7 @@ service! {
         let length = r.peek(b, |on| ctx.t_library_length(on, ctx.constant(imm)));
         fill_site(ctx, &r, site, length.map(|shape| (shape, abi::LENGTH_SLOT)));
         let name = ctx.constant(imm).clone();
+        if let (Some(place), 0) = (place, c & 1) { r.peek(b, |on| ctx.t_keep_read(place, on, &name)); }
         let value = ctx.t_read(&r.get(b), &name, c & 1 == 1)?;
         r.set(a, value);
         Ok(())
@@ -273,16 +312,22 @@ service! {
             Ok(()) => { if c != 0 { r.set(c, Value::NIL); } return Ok(()); }
             Err(value) => value,
         };
+        let value = match r.peek(b, |on| ctx.t_store_slot(on, ctx.constant(imm), value)) {
+            Ok(found) => { fill_site(ctx, &r, c, Some(found)); return Ok(()); }
+            Err(value) => value,
+        };
         let value = match r.peek(b, |on| ctx.t_write_site(on, ctx.constant(imm), value)) {
             Ok(found) => { fill_site(ctx, &r, c, found); return Ok(()); }
             Err(value) => value,
         };
         fill_site(ctx, &r, c, None);
         let (on, name) = (r.get(b), ctx.constant(imm).clone());
+        if let Some(setter) = ctx.t_known_setter(&on, imm) { return ctx.t_call_setter(&on, &setter, value); }
         let value = match ctx.t_add_known(&on, &name, value, site) {
             Ok(done) => return done,
             Err(value) => value,
         };
+        if let Some(site) = site { ctx.t_keep_setter(site, &on, imm); }
         ctx.set_field(&on, &name, value)
     }
 
@@ -403,6 +448,12 @@ service! {
     fn lumen_d1_new(ctx, r, a, b, c, imm) {
         let room = if c == 0 { b as usize } else { c as usize };
         let value = match imm {
+            _ if imm & abi::TAKES_ITEMS != 0 => {
+                let mut items = Vec::new();
+                if items.try_reserve_exact(c as usize).is_err() { return ctx.exhausted(); }
+                items.extend((b..b + c).map(|i| r.take(i)));
+                ctx.new_list(imm & !abi::TAKES_ITEMS, items)?
+            }
             abi::LIST | abi::TUPLE | abi::VALUE if c == 0 => {
                 let mut items = Vec::new();
                 if items.try_reserve(room).is_err() { return ctx.exhausted(); }
@@ -415,11 +466,10 @@ service! {
                 set
             }
             abi::MAP | abi::OBJECT if c == 0 && room > 0 => {
-                let table = match ctx.t_root(imm) {
-                    Some(root) => ctx.fielded_table(imm, root, room)?,
-                    None => ctx.boxed(Table::new(imm))?,
-                };
-                ctx.new_boxed_table(table)?
+                match ctx.t_root(imm) {
+                    Some(root) => ctx.new_fielded(ctx.fielded_table(imm, root, room)?)?,
+                    None => ctx.new_table(Table::new(imm))?,
+                }
             }
             abi::MAP | abi::OBJECT | abi::CLASS => 'made: {
                 if let Some(table) = ctx.t_new_shaped(imm, c as usize, &r, b)? {
@@ -437,10 +487,14 @@ service! {
     }
 
     fn lumen_d1_new_object(ctx, r, a, b, c, imm) {
-        let mut object = Table::new(imm);
-        object.proto = r.get(b);
-        let value = ctx.new_table(object)?;
-        if imm == abi::OBJECT { ctx.t_give_slots(&value, &r.get(b))?; }
+        let proto = r.get(b);
+        let value = if imm == abi::OBJECT {
+            ctx.t_object_of(proto.read_table(Table::shape).flatten(), &proto, 0, FIRST_ROOM)?
+        } else {
+            let mut object = Table::new(imm);
+            object.proto = proto;
+            ctx.new_table(object)?
+        };
         r.set(a, value);
         Ok(())
     }
@@ -490,7 +544,38 @@ service! {
         ctx.set_field(&r.get(b), name, value)
     }
 
+    fn lumen_d1_runs_native(ctx, r, a, b, c, imm) {
+        let word = r.word(b);
+        let method = if c == 0 { 0 } else { abi::NATIVE_METHOD };
+        let runs = word.tag == abi::NATIVE && word.bits == method | u64::from(imm) && (c == 0 || {
+            let on = r.get(c - 1);
+            let plain = on.read_table(|t| (t.kind, t.proto.is_nil() && t.linear.is_empty() && (t.kind != abi::LIST || t.bare())));
+            match plain {
+                Some((abi::LIST, plain)) => plain,
+                // The loop iterates it, which the program can have changed for all of them.
+                Some((abi::MAP | abi::SET, true)) => [abi::Hook::Iterate, abi::Hook::Next].into_iter().all(|h| ctx.hook(&on, h).is_none()),
+                _ => false,
+            }
+        });
+        r.set(a, Value::bool(runs));
+        Ok(())
+    }
+
     fn lumen_d1_append(ctx, r, a, b, c, imm) {
+        if c == 1 && imm == 0 {
+            let value = r.get(b);
+            let takes = |t: &Table| t.kind == abi::LIST && !t.frozen();
+            let added = r.get(a).with_elements(takes, |items| {
+                let fits = items.try_reserve(1).is_ok();
+                if fits { items.push(value); }
+                fits
+            });
+            match added {
+                Some(true) => return Ok(()),
+                Some(false) => return ctx.exhausted(),
+                None => {}
+            }
+        }
         let mut values = r.list(ctx, b, c)?;
         if imm != 0 { take_pack(ctx, &mut values)?; }
         ctx.t_append(&r.get(a), values)
@@ -584,6 +669,10 @@ service! {
         Ok(())
     }
 
+    fn lumen_d1_next_pair(ctx, r, a, b, c, imm) {
+        ctx.t_next_pair_reg(&r, a, b, c, imm)
+    }
+
     fn lumen_d1_for_in_prep(ctx, r, a, b, c, imm) {
         let generator = r.get(a);
         if ctx.t_is_iterator(&generator) { return Ok(()); }
@@ -639,6 +728,7 @@ service! {
 
     fn lumen_d1_unpack(ctx, r, a, b, c, imm) {
         let count = c as usize;
+        if imm < 2 && ctx.t_unpack_items(&r, a, b, count, imm == 1) { return Ok(()); }
         let most = match imm { 0 => count, 1 => count + 1, _ => usize::MAX };
         let (values, unfinished) = ctx.take(&r.get(b), most)?;
         let given = values.len();
@@ -835,7 +925,7 @@ mod field_site_tests {
     }
 
     #[test]
-    fn a_table_of_a_dead_object_brings_the_next_one_only_its_room() {
+    fn an_object_in_the_slot_of_a_dead_one_has_nothing_of_it() {
         with_names(Rules::FIELDS_ARE_KEYS.with(Rules::TEXT_KEYS), &["first", "second"], |ctx| {
             let child = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
             let owners = child.payload().unwrap().strong();
@@ -926,6 +1016,158 @@ mod field_site_tests {
             let r = unsafe { Regs::new(words.as_mut_ptr().cast()) };
             fill_site(ctx, &r, 1, None);
             assert_eq!(which(), (0, 0, 0, 0));
+        });
+    }
+
+    #[test]
+    fn a_place_with_many_shapes_finds_the_slots_by_shape_and_name() {
+        with_names(Rules::FIELDS_ARE_KEYS.with(Rules::TEXT_KEYS), &["a", "wanted", "b", "c", "d", "e"], |ctx| {
+            for before in 0..5u32 {
+                let on = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+                for name in (0..=before).filter(|&n| n != 1) { ctx.raw_set(&on, ctx.constant(name).clone(), Value::int(0)).unwrap(); }
+                ctx.raw_set(&on, ctx.constant(1).clone(), Value::int(i64::from(before) + 10)).unwrap();
+                let wanted = Word::int(i64::from(before) + 10);
+                let kept = |name| ctx.t_looked_up(&on, name).map(|found| match found { Found::Plain(v) => v.word(), _ => panic!("a plain field") });
+                assert_eq!(kept(1), None);
+                assert_eq!(read(ctx, &on, Word::field_site(1)).0, wanted);
+                // The first shape needs nothing but the record of the place.
+                if before < 2 { continue; }
+                assert_eq!(kept(1), Some(wanted));
+                assert_eq!(kept(0), None);
+                // The slot is kept, not what is in it.
+                ctx.raw_set(&on, ctx.constant(1).clone(), Value::int(99)).unwrap();
+                assert_eq!(kept(1), Some(Word::int(99)));
+                assert_eq!(read(ctx, &on, Word::field_site(1)), (Word::int(99), Word::NIL));
+                ctx.remove(&on, ctx.constant(1)).unwrap();
+                assert_eq!(kept(1), None);
+            }
+        });
+    }
+
+    #[test]
+    fn an_inherited_value_is_kept_until_a_table_it_came_through_changes() {
+        let rules = Rules::FIELDS_ARE_KEYS.with(Rules::TEXT_KEYS).with(Rules::PROTOTYPE_FIELD);
+        with_names(rules, &["own", "inherited"], |ctx| {
+            let (own, inherited) = (ctx.constant(0), ctx.constant(1));
+            let make = |proto: &Value| {
+                let on = ctx.new_object_with(abi::OBJECT, proto).unwrap();
+                ctx.raw_set(&on, own.clone(), Value::int(1)).unwrap();
+                on
+            };
+            let proto = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            ctx.raw_set(&proto, inherited.clone(), Value::int(7)).unwrap();
+            let on = make(&proto);
+            // The count of changes is one for the process: another test can move it in between.
+            let hit = (0..200).any(|_| {
+                assert_eq!(read(ctx, &on, Word::field_site(1)).0, Word::int(7));
+                matches!(ctx.t_looked_up(&on, 1), Some(Found::Plain(v)) if v.word() == Word::int(7))
+            });
+            assert!(hit);
+            // The same shape with another prototype, and no prototype.
+            let empty = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            assert!(ctx.t_looked_up(&make(&empty), 1).is_none());
+            assert!(ctx.t_looked_up(&make(&Value::NIL), 1).is_none());
+            ctx.raw_set(&proto, inherited.clone(), Value::int(8)).unwrap();
+            assert!(ctx.t_looked_up(&on, 1).is_none());
+            assert_eq!(read(ctx, &on, Word::field_site(1)).0, Word::int(8));
+            ctx.raw_set(&on, inherited.clone(), Value::int(9)).unwrap();
+            assert!(ctx.t_looked_up(&on, 1).is_none());
+            assert_eq!(read(ctx, &on, Word::field_site(1)).0, Word::int(9));
+        });
+    }
+
+    #[test]
+    fn only_an_own_getter_is_taken_for_one() {
+        let rules = Rules::FIELDS_ARE_KEYS.with(Rules::TEXT_KEYS).with(Rules::PROTOTYPE_FIELD);
+        with_names(rules, &["first", "second"], |ctx| {
+            let on = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let (first, second) = (ctx.constant(0), ctx.constant(1));
+            ctx.raw_set(&on, first.clone(), Value::int(1)).unwrap();
+            let hash = ctx.hash(second).unwrap();
+            for get in [Value::int(3), Value::NIL] {
+                let pair = Getset { get: get.clone(), set: Value::NIL };
+                on.with_table(|t| t.put(hash, second, Prop::Getset(alloc::boxed::Box::new(pair)), |k| k.same(second)));
+                assert_eq!(ctx.t_own_getter(&on, second).map(|v| v.word()), (!get.is_nil()).then(|| get.word()));
+                assert!(ctx.t_own_getter(&on, first).is_none());
+            }
+        });
+    }
+
+    #[test]
+    fn an_inherited_setter_is_kept_while_nothing_it_came_through_changes() {
+        let rules = Rules::FIELDS_ARE_KEYS.with(Rules::TEXT_KEYS).with(Rules::PROTOTYPE_FIELD);
+        with_names(rules, &["own", "stored"], |ctx| {
+            let (own, stored) = (ctx.constant(0), ctx.constant(1));
+            let make = |proto: &Value| {
+                let on = ctx.new_object_with(abi::OBJECT, proto).unwrap();
+                ctx.raw_set(&on, own.clone(), Value::int(1)).unwrap();
+                on
+            };
+            let proto = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let pair = Getset { get: Value::NIL, set: Value::int(3) };
+            let hash = ctx.hash(stored).unwrap();
+            proto.with_table(|t| t.put(hash, stored, Prop::Getset(alloc::boxed::Box::new(pair)), |k| k.same(stored)));
+            let on = make(&proto);
+            let known = |on: &Value| ctx.t_known_setter(on, 1).map(|v| v.word());
+            assert_eq!(known(&on), None);
+            // The count of changes is one for the process: another test can move it in between.
+            let hit = (0..50).any(|_| { ctx.t_keep_setter(0, &on, 1); known(&on) == Some(Word::int(3)) });
+            assert!(hit);
+            // A read of the field is another question.
+            assert!(ctx.t_looked_up(&on, 1).is_none());
+            assert_eq!(known(&make(&Value::NIL)), None);
+            on.with_table(|t| t.flags |= READONLY).unwrap();
+            assert_eq!(known(&on), None);
+            let on = make(&proto);
+            ctx.raw_set(&proto, stored.clone(), Value::int(8)).unwrap();
+            assert_eq!(known(&on), None);
+            ctx.t_keep_setter(0, &on, 1);
+            assert_eq!(known(&on), None);
+        });
+    }
+
+    #[test]
+    fn a_list_takes_the_items_that_nothing_reads_any_more() {
+        with_names(Rules::default(), &[], |ctx| {
+            let item = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let owners = || item.payload().unwrap().strong();
+            let before = owners();
+            for (flag, more) in [(0, 2), (abi::TAKES_ITEMS, 1)] {
+                let mut words = [Value::NIL, item.clone(), Value::int(4)];
+                let raw = core::ptr::from_ref(ctx).cast_mut();
+                // SAFETY: the context and the three registers live across the call.
+                assert_eq!(unsafe { lumen_d1_new(raw, words.as_mut_ptr().cast(), 0, 1, 2, abi::LIST | flag) }, crate::aot_abi::OK);
+                assert_eq!(owners(), before + more);
+                assert_eq!(words[1].is_nil() && words[2].is_nil(), flag != 0);
+                assert!(words[0].read_table(|t| t.items.len() == 2 && t.items[0].same(&item)).unwrap());
+                drop(words);
+                assert_eq!(owners(), before);
+            }
+        });
+    }
+
+    #[test]
+    fn a_store_replaces_a_slot_only_where_compiled_code_may() {
+        with_names(Rules::FIELDS_ARE_KEYS.with(Rules::TEXT_KEYS), &["first", "second"], |ctx| {
+            let (first, second) = (ctx.constant(0), ctx.constant(1));
+            let on = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let child = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let owners = || child.payload().unwrap().strong();
+            let before = owners();
+            ctx.raw_set(&on, first.clone(), Value::int(1)).unwrap();
+            assert!(ctx.t_store_slot(&on, second, Value::int(2)).is_err());
+            let shape = on.read_table(|t| t.shape_at(0)).flatten().unwrap();
+            assert_eq!(ctx.t_store_slot(&on, first, child.clone()).ok(), Some((shape, 0)));
+            assert_eq!(owners(), before + 1);
+            assert!(ctx.get(&on, first).unwrap().same(&child));
+            for flag in [CLOSED, READONLY, WATCHED] {
+                on.with_table(|t| t.flags |= flag).unwrap();
+                assert!(ctx.t_store_slot(&on, first, Value::int(3)).is_err());
+                on.with_table(|t| t.flags &= !flag).unwrap();
+            }
+            assert!(ctx.t_store_slot(&on, first, Value::HOLE).is_err());
+            assert!(ctx.t_store_slot(&on, first, Value::int(4)).is_ok());
+            assert_eq!(owners(), before);
         });
     }
 

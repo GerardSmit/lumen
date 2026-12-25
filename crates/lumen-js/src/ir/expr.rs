@@ -10,7 +10,7 @@ use crate::eval::is_anonymous_fn;
 use crate::interpreter::collect_hoist_ops;
 
 /// How many registers an array literal or an argument list fills at a time.
-const RUN: usize = 64;
+pub(super) const RUN: usize = 64;
 
 /// How many constants a literal of nothing else holds to be made at once.
 const DATA: usize = 32;

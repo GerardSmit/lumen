@@ -2288,7 +2288,8 @@ impl WordFn {
     /// The same native where only what its result counts as in a condition is of use.
     pub(super) fn counting(self) -> Option<WordFn> {
         let call = self.counts?;
-        Some(WordFn { call, inline: None, gives: WordGives::Truth, makes: None, wide: None, many: None, counts: None, ..self })
+        let args = self.args.min(2);
+        Some(WordFn { call, args, inline: None, gives: WordGives::Truth, makes: None, wide: None, many: None, counts: None, ..self })
     }
 
     /// What a call of `call` does to memory.
@@ -3780,7 +3781,7 @@ pub(super) fn on_entry<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>) 
     }
     let mode = lang.jit_mode();
     let calls = p.tier.calls.get();
-    let hot = calls_enough(calls, p.code.len());
+    let hot = calls_enough(calls, p.code.len(), mode == JitMode::Background && native::worker::idle());
     let due = match mode {
         JitMode::Traces => calls >= METHOD_CALLS
             && (!p.tier.has_code.get() || p.inlined.is_some())
@@ -3977,7 +3978,7 @@ fn resumed<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>, pc: usize) -
         FS_COMPILING => _ = poll(p),
         FS_CODE => {}
         st => {
-            if st == FS_PENDING || mode == JitMode::Eager || calls_enough(p.tier.calls.get(), p.code.len()) {
+            if st == FS_PENDING || mode == JitMode::Eager || calls_enough(p.tier.calls.get(), p.code.len(), false) {
                 compile(lang, th, p, Some(pc).filter(|&pc| pc != 0));
             }
         }
@@ -4008,7 +4009,10 @@ pub(super) fn on_backedge<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L
         return 0;
     }
     match p.tier.fstate.get() {
-        FS_DEAD => return 0,
+        FS_DEAD => {
+            p.tier.pass(pc, CLOSED_TURNS);
+            return 0;
+        }
         FS_COMPILING | FS_CODE => _ = poll(p),
         // A trace has loop code but leaves the function tier cold.
         FS_COLD if p.tier.has_code.get() && lang.jit_mode() == JitMode::Traces => {
@@ -4029,9 +4033,14 @@ pub(super) fn on_backedge<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L
         Some(n) => (n.osr_entry(pc), n.idle.contains(&(pc as u32)), n.inner.contains(&(pc as u32))),
         None => return 0,
     };
-    if entry != 0 || !idle && !inner {
+    if entry != 0 {
         return entry;
     }
+    if !idle && !inner {
+        p.tier.pass(pc, CLOSED_TURNS);
+        return 0;
+    }
+    p.tier.pass(pc, COUNTED_TURNS);
     if idle {
         wake(lang, th, p, pc);
     } else {
@@ -4039,6 +4048,12 @@ pub(super) fn on_backedge<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L
     }
     p.jit.native.borrow().as_ref().map_or(0, |n| n.osr_entry(pc))
 }
+
+/// The turns in a row that the interpreter makes of a loop that native code has no entry for before it
+/// asks again ([`TierCounters::pass`](crate::exec::tier::TierCounters::pass)), and those of one that they
+/// are counted for ([`wake`], [`linger`]).
+const CLOSED_TURNS: u32 = 63;
+const COUNTED_TURNS: u32 = 7;
 
 /// How a run of native code ended.
 pub(super) enum Outcome<V> {
@@ -4722,7 +4737,7 @@ const WAKING_TURNS: u32 = 2 * LOOP_HEAT;
 
 /// The interpreter turned a loop of `p` that its native code has no entry for as it never ran.
 fn wake<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>, header: usize) {
-    let turns = p.jit.idle_turns.get() + 1;
+    let turns = p.jit.idle_turns.get() + 1 + COUNTED_TURNS;
     p.jit.idle_turns.set(turns);
     if turns < WAKING_TURNS {
         return;
@@ -4754,7 +4769,7 @@ fn linger<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>, header: usize
     }
     let (turns, since) = p.jit.inner_turns.get();
     if turns < LINGER_TURNS {
-        p.jit.inner_turns.set((turns + 1, since.or_else(|| Some(Instant::now()))));
+        p.jit.inner_turns.set((turns + 1 + COUNTED_TURNS, since.or_else(|| Some(Instant::now()))));
         return;
     }
     p.jit.inner_turns.set((0, None));
@@ -4832,9 +4847,10 @@ pub(super) fn retire_for_debugger<L: Lang>(p: &Proto<L>) {
 
 /// A loop of a longer prototype waits for more heat before its first compile: [`LARGE_HEAT`]
 /// calls and backedges per word above it. Compile time grows with the code, so a long function
-/// has to run more to pay for it, unless another thread does most of that ([`FN_CALLS_PER_OP`]).
+/// has to run more to pay for it, and less so when another thread does most of that.
 const LARGE_WORDS: usize = 256;
 const LARGE_HEAT: usize = if cfg!(target_family = "wasm") { 16 } else { 8 };
+const LARGE_HEAT_THERE: usize = 2;
 
 /// Translate `p` and compile it (here, or on the background thread). `header`: the loop header
 /// whose backedge asked (its live registers' current values pick their kinds).
@@ -4890,7 +4906,9 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, keep: Option<Rc<Proto<L>>>,
         return;
     }
     let now = p.tier.calls.get().wrapping_add(p.tier.ticks.get());
-    if header.is_some() && !p.native_requested() && j.compiles.get() == 0 && p.inlined.is_none() && (now as usize) < p.code.len().saturating_sub(LARGE_WORDS) * LARGE_HEAT {
+    let there = lang.jit_mode() == JitMode::Background && native::worker::available();
+    let heat = if there { LARGE_HEAT_THERE } else { LARGE_HEAT };
+    if header.is_some() && !p.native_requested() && j.compiles.get() == 0 && p.inlined.is_none() && (now as usize) < p.code.len().saturating_sub(LARGE_WORDS) * heat {
         return;
     }
     // The browser compiles the compiler too, the first time it runs: one loop has to be worth that.
@@ -5069,7 +5087,7 @@ fn send<L: Lang>(p: &Proto<L>, keep: Rc<Proto<L>>, unit: frozen::Unit<L>, hints:
     let patient = j.patient.get();
     let build = |unit: &frozen::Unit<L>, hints: &translate::Hints| translate::build_region(unit, hints, None);
     let (at, job) = under_way(keep, unit, hints, cfg, build, (patient, j.hot.get()));
-    let sent = if patient { native::worker::send_later(job, p.code.len()) } else { native::worker::send(job) };
+    let sent = if patient { native::worker::send_later(job, p.code.len()) } else { native::worker::send(job, p.code.len()) };
     if let Err(job) = sent {
         job();
     }
@@ -5325,6 +5343,10 @@ pub(super) fn polled<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>, pc
     warm(lang, th, p);
 }
 
+/// IR of at most so many instructions is optimized before other functions get their first code: more of it
+/// would keep all threads from them.
+const SHORT_INSTS: usize = 1000;
+
 /// Native code of `p` polls: when that is quick code and it ran for [`WARM_WORK`], have it optimized.
 pub(super) fn warm<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>) {
     let j = &p.jit;
@@ -5346,7 +5368,11 @@ pub(super) fn warm<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>) {
         log(format_args!("{}: runs a lot", p.label()));
     }
     let job = lock(&held.job).take();
-    match job.map(native::worker::send) {
+    let insts = held.insts;
+    let send = |job| {
+        if insts <= SHORT_INSTS { native::worker::send(job, insts / translate::INSTS_PER_WORD) } else { native::worker::send_soon(job, insts) }
+    };
+    match job.map(send) {
         Some(Ok(())) => {}
         Some(Err(job)) => job(),
         None if held.queued => {}
@@ -5652,6 +5678,8 @@ fn leave_out_on_words<L: Lang>(lang: &mut L, c: &super::Closure<L>, func: &L::Va
 }
 
 fn place<L: Lang>(p: &Proto<L>, mut code: Native) {
+    // It may have entries for other loops.
+    p.tier.pass(0, 0);
     let entry = code.entry;
     let trace = code.trace;
     caches::installed(p, &code._cells);

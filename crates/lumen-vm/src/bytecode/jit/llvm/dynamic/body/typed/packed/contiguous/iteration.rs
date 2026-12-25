@@ -381,8 +381,7 @@ impl Lower<'_, '_, '_> {
             let view = match owner {
                 Owner::Slot(r) => self.packed_parameter(r, scalar),
                 Owner::Capture(index) => {
-                    let capture = self.capture(index, scalar);
-                    let cell = self.cell_word(capture, scalar);
+                    let cell = self.captured_cell(index, scalar);
                     let tag = self.b.load(MemKind::I32, cell, abi::TAG_OFFSET as i32);
                     let reference = self.int(abi::REF);
                     let held = self.b.icmp(IntCC::Eq, tag, reference);
@@ -562,7 +561,7 @@ mod tests {
         };
         let flow = ir::Flow::of(&f).unwrap();
         let node = (flow.start(), 1);
-        let t = Typed {
+        let t = Typed { counts: Default::default(), elements: Default::default(), expected: Default::default(), whole: Default::default(),
             acts: BTreeMap::new(), first: flow.start(), end: None,
             nodes: flow.nodes.iter().map(|&((state, pc), out)| {
                 ((state, pc), (out, flow.handlers(state).iter().map(|h| h.at).collect()))
@@ -570,7 +569,7 @@ mod tests {
             states: BTreeMap::from([(node, BTreeMap::from([(5, Kind::Object)]))]),
             live: BTreeMap::from([(1, BTreeSet::from([1, 2, 3, 5, 8]))]),
             held: BTreeMap::new(), falls_back: BTreeSet::new(), special: BTreeMap::new(),
-            policy: Policy { rules: abi::Rules::DOUBLE_NUMBERS, guess: Kind::Num, suspends: false, packed: true },
+            policy: Policy { rules: abi::Rules::DOUBLE_NUMBERS, guess: Kind::Num, suspends: false, packed: true, expects: false },
             clean: Default::default(),
         };
         (f, t, node)

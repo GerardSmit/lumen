@@ -9,7 +9,7 @@ use lumen_codegen::{
 
 pub(super) const COPY: u32 = (1 << 27) + 0x50_0001;
 const CLEAR: u32 = (1 << 27) + 0x50_0005;
-const REPLACE: u32 = (1 << 27) + 0x50_0006;
+pub(super) const REPLACE: u32 = (1 << 27) + 0x50_0006;
 const GROUP: u32 = 4;
 
 fn clear_signature() -> Signature {
@@ -106,7 +106,7 @@ fn retained(b: &mut FunctionBuilder<'_>, src: Value, tag: Value) -> (Value, Valu
 
 /// The caller has proved that the vector contains this position or
 /// has reserved it for a new element.
-pub(super) fn element_at(b: &mut FunctionBuilder<'_>, view: Value, at: Value) -> Value {
+pub(in super::super) fn element_at(b: &mut FunctionBuilder<'_>, view: Value, at: Value) -> Value {
     let data = b.load(MemKind::I64, view, std::mem::offset_of!(abi::Direct, data) as i32);
     b.scaled_addr(data, at, i64::from(abi::WORD_BYTES))
 }
@@ -208,6 +208,7 @@ impl Lower<'_, '_, '_> {
     pub(super) fn discard_words(&mut self, first: u32, end: u32) -> Result<(), String> {
         if first >= end { return Ok(()); }
         if !self.uniform_rules || end - first > GROUP { return self.clear_words(first, end); }
+        if end - first == 1 && !self.frugal() { return self.release_word(first); }
         let counted = self.any_counted(first..end);
         let (drop, done) = (self.b.create_block(), self.b.create_block());
         self.b.brif(counted, drop, &[], done, &[]);
@@ -225,13 +226,47 @@ impl Lower<'_, '_, '_> {
             let (drop, done) = (self.b.create_block(), self.b.create_block());
             self.b.brif(plain, done, &[], drop, &[]);
             self.b.switch_to_block(drop);
-            self.cleanup(dst, None)?;
+            if self.frugal() { self.cleanup(dst, None)?; } else { self.let_go(dst, None)?; }
             self.b.jump(done, &[]);
             self.b.switch_to_block(done);
         }
         self.known.remove(&dst);
         Ok(())
     }
+
+    /// Take one owner from the reference in `r`, in the runtime when it is the last one. The word stays, for the
+    /// caller to overwrite, or is NIL where control goes to `cleared`.
+    fn let_go(&mut self, r: u32, cleared: Option<Block>) -> Result<(), String> {
+        let (last, done) = (self.b.create_block(), self.b.create_block());
+        let handle = self.bits(MemKind::I64, r);
+        direct::drop_shared(&mut self.b, handle, last);
+        self.b.jump(done, &[]);
+        self.b.switch_to_block(last);
+        self.b.mark_cold();
+        self.cleanup(r, cleared.map(|_| r + 1))?;
+        self.b.jump(cleared.unwrap_or(done), &[]);
+        self.b.switch_to_block(done);
+        Ok(())
+    }
+
+    /// Release what `r` holds and leave NIL in it. This looks at the word itself: where several instructions lead to,
+    /// what is known at one of them says nothing.
+    pub(super) fn release_word(&mut self, r: u32) -> Result<(), String> {
+        let (held, done) = (self.b.create_block(), self.b.create_block());
+        let counted = any_counted(&mut self.b, self.base, std::iter::once(r));
+        self.b.brif(counted, held, &[], done, &[]);
+        self.b.switch_to_block(held);
+        self.let_go(r, Some(done))?;
+        let zero = self.b.iconst(Type::I64, 0);
+        self.put_word(r, zero, zero);
+        self.b.jump(done, &[]);
+        self.b.switch_to_block(done);
+        self.known.remove(&r);
+        Ok(())
+    }
+
+    /// The word at `at`, with a reference of its own.
+    pub(super) fn retained_word(&mut self, at: Value, tag: Value) -> (Value, Value) { retained(&mut self.b, at, tag) }
 
     /// The caller has proved a slot readable. Check a layout's declared
     /// scalar tag or, for a dynamic lookup, leave holes to the service.
@@ -267,6 +302,19 @@ impl Lower<'_, '_, '_> {
         self.b.brif(uncounted, quick, &[], counted, &[]);
         self.b.switch_to_block(quick);
         copy_word(&mut self.b, at, 0, self.base, offset);
+        if !self.frugal() {
+            // The source can be a field of the very object that the destination lets go of.
+            let done = self.b.create_block();
+            self.b.jump(done, &[]);
+            self.b.switch_to_block(counted);
+            let (head, bits) = retained(&mut self.b, at, tag);
+            self.replace(dst)?;
+            self.put_word(dst, head, bits);
+            self.b.jump(done, &[]);
+            self.b.switch_to_block(done);
+            self.known.clear();
+            return Ok(());
+        }
         self.or(counted, |l| {
             l.record_rules()?;
             let helper = l.build.reference(&mut l.b, &mut l.refs, COPY, signature(), |build, sig| {

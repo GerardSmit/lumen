@@ -27,6 +27,9 @@ fn starts_low(b: &[u8]) -> bool {
     b.len() >= 4 && b[0] == 0xF4 && b[1] == 0x8F && (0xB0..0xC0).contains(&b[2])
 }
 
+/// Whether `b` starts with the second half of a surrogate pair, which a text before it may complete.
+pub(super) fn opens_low(mode: u32, b: &[u8]) -> bool { mode == UTF16 && starts_low(b) }
+
 /// Whether joining `a` and `b` puts the halves of a surrogate pair side by side.
 pub(super) fn seam(mode: u32, a: &[u8], b: &[u8]) -> bool {
     mode == UTF16 && ends_high(a) && starts_low(b)

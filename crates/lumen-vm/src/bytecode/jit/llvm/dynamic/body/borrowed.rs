@@ -49,16 +49,109 @@ pub(in super::super) fn view(b: &mut FunctionBuilder<'_>, word: Value, slow: Blo
     view
 }
 
+/// The address of the object that the word at `word` refers to.
+pub(in super::super) fn object(b: &mut FunctionBuilder<'_>, word: Value, slow: Block) -> Value {
+    require(b, word, abi::REF, slow);
+    b.load(MemKind::I64, word, abi::BITS_OFFSET as i32)
+}
+
+/// The shape of the fields of an object and the address of slot 0. Either can be zero.
+#[derive(Clone, Copy)]
+pub(in super::super) struct Fields {
+    pub shape: Value,
+    pub slots: Value,
+}
+
+/// The fields of `object`, for reads. A table that has them in the slot of the object says so at a fixed
+/// place there, and only for others the view is read, too.
+pub(in super::super) fn fields(b: &mut FunctionBuilder<'_>, object: Value, slow: Block) -> Fields {
+    let (apart, found) = (b.create_block(), b.create_block());
+    let shape = b.append_block_param(found, Type::I64);
+    let slots = b.append_block_param(found, Type::I64);
+    let own = b.load(MemKind::I64, object, abi::RECORD_SHAPE as i32);
+    let offset = b.iconst(Type::I64, i64::from(abi::RECORD_FIELDS));
+    let first = b.binary(Bin::Iadd, object, offset);
+    let zero = b.iconst(Type::I64, 0);
+    let here = b.icmp(IntCC::Ne, own, zero);
+    b.brif(here, found, &[own, first], apart, &[]);
+    b.switch_to_block(apart);
+    let view = b.load(MemKind::I64, object, abi::VIEW_OFFSET as i32);
+    even(b, view, true, slow);
+    let other = b.load(MemKind::I64, view, offset_of!(abi::Direct, shape) as i32);
+    let at = b.load(MemKind::I64, view, offset_of!(abi::Direct, slots) as i32);
+    b.jump(found, &[other, at]);
+    b.switch_to_block(found);
+    Fields { shape, slots }
+}
+
+/// The address of the field in the slot that the record of `site` names for the shape of `fields`.
+pub(in super::super) fn cached_field(
+    b: &mut FunctionBuilder<'_>, ctx: Value, fields: Fields, site: u32, slow: Block,
+) -> Value {
+    let (_, record) = method_entry(b, ctx, site, slow);
+    let column = layout_of(b, fields.shape, record, true, slow);
+    slot_at(b, fields.slots, column, slow)
+}
+
 /// The actual REF is live until this pure projection finishes. Cells
 /// have an odd view. Other objects have a Direct prefix but cannot
 /// publish this closure marker. Old runtimes return zero and miss.
-pub(super) fn closure(b: &mut FunctionBuilder<'_>, bits: Value, unit: u32, n: u16, slow: Block) -> Value {
+pub(in super::super) fn closure(b: &mut FunctionBuilder<'_>, bits: Value, unit: u32, n: u16, slow: Block) -> Value {
     let view = b.load(MemKind::I64, bits, abi::VIEW_OFFSET as i32);
     even(b, view, true, slow);
     let actual = b.load(MemKind::I64, view, offset_of!(abi::Direct, length) as i32);
     let want = b.iconst(Type::I64, abi::closure_marker(unit, n) as i64);
     let hit = b.icmp(IntCC::Eq, actual, want);
     b.guard(hit, slow);
+    b.load(MemKind::I64, view, offset_of!(abi::Direct, data) as i32)
+}
+
+/// The captures of the closure in the word at `at`, zero where it has none to read in place.
+pub(super) fn environment(b: &mut FunctionBuilder<'_>, at: Value) -> Value {
+    let (some, done) = (b.create_block(), b.create_block());
+    let data = b.append_block_param(done, Type::I64);
+    let tag = b.load(MemKind::I32, at, abi::TAG_OFFSET as i32);
+    let reference = b.iconst(Type::I32, i64::from(abi::REF));
+    let held = b.icmp(IntCC::Eq, tag, reference);
+    let zero = b.iconst(Type::I64, 0);
+    b.brif(held, some, &[], done, &[zero]);
+    b.switch_to_block(some);
+    let bits = b.load(MemKind::I64, at, abi::BITS_OFFSET as i32);
+    let found = known_closure(b, bits);
+    b.jump(done, &[found]);
+    b.switch_to_block(done);
+    data
+}
+
+/// The address of the word in the cell that the capture `index` in `data` is, zero where there is none.
+pub(super) fn captured_cell(b: &mut FunctionBuilder<'_>, data: Value, index: u32) -> Value {
+    let (some, cell, done) = (b.create_block(), b.create_block(), b.create_block());
+    let found = b.append_block_param(done, Type::I64);
+    let zero = b.iconst(Type::I64, 0);
+    let any = b.icmp(IntCC::Ne, data, zero);
+    b.brif(any, some, &[], done, &[zero]);
+    b.switch_to_block(some);
+    let at = word(b, data, index);
+    let tag = b.load(MemKind::I32, at, abi::TAG_OFFSET as i32);
+    let reference = b.iconst(Type::I32, i64::from(abi::REF));
+    let held = b.icmp(IntCC::Eq, tag, reference);
+    b.brif(held, cell, &[], done, &[zero]);
+    b.switch_to_block(cell);
+    let object = b.load(MemKind::I64, at, abi::BITS_OFFSET as i32);
+    let view = b.load(MemKind::I64, object, abi::VIEW_OFFSET as i32);
+    let one = b.iconst(Type::I64, 1);
+    let odd = b.binary(Bin::Band, view, one);
+    let address = b.binary(Bin::Isub, view, one);
+    let odd = b.convert(lumen_codegen::ConvOp::Wrap, Type::I32, odd);
+    let address = b.select(odd, address, zero);
+    b.jump(done, &[address]);
+    b.switch_to_block(done);
+    found
+}
+
+/// The captures of a closure whose function is known.
+pub(super) fn known_closure(b: &mut FunctionBuilder<'_>, bits: Value) -> Value {
+    let view = b.load(MemKind::I64, bits, abi::VIEW_OFFSET as i32);
     b.load(MemKind::I64, view, offset_of!(abi::Direct, data) as i32)
 }
 
@@ -215,12 +308,18 @@ pub(super) fn called_word(
 
 fn primary_layout(b: &mut FunctionBuilder<'_>, view: Value, record: Value) -> (Value, Value, Value) {
     let shape = b.load(MemKind::I64, view, offset_of!(abi::Direct, shape) as i32);
+    let (some, hit) = primary_of(b, shape, record);
+    (shape, some, hit)
+}
+
+/// Whether there is a shape, and whether it is the first of the record.
+fn primary_of(b: &mut FunctionBuilder<'_>, shape: Value, record: Value) -> (Value, Value) {
     let cached = b.load(MemKind::I64, record, offset_of!(abi::Method, shape) as i32);
     let zero = b.iconst(Type::I64, 0);
     let same = b.icmp(IntCC::Eq, shape, cached);
     let some = b.icmp(IntCC::Ne, shape, zero);
     let hit = b.binary(Bin::Band, same, some);
-    (shape, some, hit)
+    (some, hit)
 }
 
 pub(in super::super) fn field_cache(
@@ -231,7 +330,12 @@ pub(in super::super) fn field_cache(
 }
 
 fn field_layout(b: &mut FunctionBuilder<'_>, view: Value, record: Value, extended: bool, slow: Block) -> Value {
-    let (shape, some, hit) = primary_layout(b, view, record);
+    let shape = b.load(MemKind::I64, view, offset_of!(abi::Direct, shape) as i32);
+    layout_of(b, shape, record, extended, slow)
+}
+
+fn layout_of(b: &mut FunctionBuilder<'_>, shape: Value, record: Value, extended: bool, slow: Block) -> Value {
+    let (some, hit) = primary_of(b, shape, record);
     let primary = b.load(MemKind::I64U32, record, offset_of!(abi::Method, slot) as i32);
     let (other, selected) = (b.create_block(), b.create_block());
     let index = b.append_block_param(selected, Type::I64);
@@ -305,6 +409,11 @@ pub(in super::super) fn slot(
 ) -> Value {
     let field = if writes { offset_of!(abi::Direct, writes) } else { offset_of!(abi::Direct, slots) };
     let slots = b.load(MemKind::I64, view, field as i32);
+    slot_at(b, slots, slot, slow)
+}
+
+/// The address of the one-based `slot` where `slots` is that of the first.
+fn slot_at(b: &mut FunctionBuilder<'_>, slots: Value, slot: Value, slow: Block) -> Value {
     let (zero, one) = (b.iconst(Type::I64, 0), b.iconst(Type::I64, 1));
     let open = b.icmp(IntCC::Ne, slots, zero);
     // Reject both zero (no field) and LENGTH_SLOT before addressing a word.
@@ -539,6 +648,53 @@ mod tests {
             env.store(912 + u64::from(abi::TAG_OFFSET), 4, u64::from(tag));
             assert_eq!(run(&f, &mut env, &[0, 768]).unwrap(), [expected]);
         }
+    }
+
+    #[test]
+    fn fields_in_the_slot_of_an_object_are_read_without_its_view() {
+        let mut f = Function::new("field", Signature::new(vec![Type::I64, Type::I64], vec![Type::I64]));
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let (ctx, word) = (b.block_params(entry)[0], b.block_params(entry)[1]);
+        let miss = b.create_block();
+        let object = object(&mut b, word, miss);
+        let at = fields(&mut b, object, miss);
+        let address = cached_field(&mut b, ctx, at, 1, miss);
+        b.ret(&[address]);
+        b.switch_to_block(miss);
+        let zero = b.iconst(Type::I64, 0);
+        b.ret(&[zero]);
+        b.finish();
+        lumen_codegen::verify::verify(&f).unwrap();
+        let mut env = BufferEnv { mem: vec![0; 1536] };
+        const OBJECT: u64 = 1024;
+        env.store(0, 8, 32);
+        env.store(32 + offset_of!(abi::CallStack, methods) as u64, 8, 512);
+        env.store(32 + offset_of!(abi::CallStack, method_count) as u64, 8, 1);
+        env.store(512 + offset_of!(abi::Method, shape) as u64, 8, 4);
+        env.store(512 + offset_of!(abi::Method, slot) as u64, 4, 1);
+        env.store(512 + offset_of!(abi::Method, proto) as u64, 8, 12);
+        env.store(512 + offset_of!(abi::Method, passes) as u64, 4, 3);
+        env.store(960 + u64::from(abi::BITS_OFFSET), 8, OBJECT);
+        env.store(768 + offset_of!(abi::Direct, slots) as u64, 8, 896);
+        let own = OBJECT + u64::from(abi::RECORD_FIELDS);
+        for (tag, record, view, shape, expected) in [
+            // The view is not looked at when the object has a shape. An odd one is that of a cell.
+            (abi::REF, 4, 769, 4, own), (abi::REF, 12, 769, 4, own + 16), (abi::REF, 8, 768, 4, 0),
+            (abi::REF, 0, 768, 4, 896), (abi::REF, 0, 768, 12, 912), (abi::REF, 0, 768, 0, 0),
+            (abi::REF, 0, 769, 4, 0), (abi::NUM, 4, 768, 4, 0),
+        ] {
+            env.store(960 + u64::from(abi::TAG_OFFSET), 4, u64::from(tag));
+            env.store(OBJECT + u64::from(abi::RECORD_SHAPE), 8, record);
+            env.store(OBJECT + u64::from(abi::VIEW_OFFSET), 8, view);
+            env.store(768 + offset_of!(abi::Direct, shape) as u64, 8, shape);
+            assert_eq!(run(&f, &mut env, &[0, 960]).unwrap(), [expected], "{record} {view} {shape}");
+        }
+        // A record that adds a field names no slot.
+        env.store(512 + offset_of!(abi::Method, slot) as u64, 4, 0);
+        env.store(OBJECT + u64::from(abi::RECORD_SHAPE), 8, 4);
+        env.store(960 + u64::from(abi::TAG_OFFSET), 4, u64::from(abi::REF));
+        assert_eq!(run(&f, &mut env, &[0, 960]).unwrap(), [0]);
     }
 
     #[test]

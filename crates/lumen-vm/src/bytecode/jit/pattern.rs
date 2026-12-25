@@ -101,7 +101,7 @@ fn make_there(form: Form, width: Width) -> Option<Box<dyn Native>> {
     let job = move || {
         let _ = to.set(Mutex::new(Some(compile(form, width))));
     };
-    if let Err(job) = native::worker::send(Box::new(job)) {
+    if let Err(job) = native::worker::send(Box::new(job), 0) {
         job();
     }
     Some(Box::new(Pattern { width, made, code: OnceCell::new() }))

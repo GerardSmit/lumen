@@ -29,7 +29,7 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         I::RawEqual => Ok(Value::bool(ctx.identical(&subject, &arg(args, 1)))),
         I::RawLength => {
             if is_keyed(ctx, &subject) { return Ok(int_out(ctx, border(ctx, &subject)? as i64)); }
-            let own = with_items(&subject, |items| items.len());
+            let own = read_items(&subject, <[Value]>::len);
             match own {
                 Some(n) => Ok(int_out(ctx, n as i64)),
                 None if subject.is_text() => Ok(int_out(ctx, ctx.text_units(&subject) as i64)),
@@ -284,6 +284,21 @@ fn tableless(ctx: &Context, v: &Value) -> bool {
 
 /// The own keys that enumeration sees of a value (`mode` 1), the values under them (0) or both (2).
 fn own_items(ctx: &Context, v: &Value, mode: u32) -> Res<Vec<Value>> {
+    if let Some(fields) = ctx.t_plain_fields(v) {
+        let fields = fields?;
+        let mut out = Vec::new();
+        reserve(ctx, &mut out, fields.len())?;
+        // A pair is what an iterator of the fields gives.
+        let pair = if ctx.rules().has(Rules::ITERATOR_RECORDS) { abi::LIST } else { abi::TUPLE };
+        for (key, value) in fields {
+            out.push(match mode {
+                0 => value,
+                1 => key,
+                _ => ctx.new_list(pair, alloc::vec![key, value])?,
+            });
+        }
+        return Ok(out);
+    }
     if !tableless(ctx, v) { return drain(ctx, &ctx.iterate_own(v, mode)?); }
     if v.is_empty() { return ctx.raise_with(abi::TYPE, abi::MSG_NO_OBJECT, Vec::new()); }
     let item = |key: Value, value: Value| -> Res<Value> {
@@ -454,6 +469,34 @@ mod tests {
                 }
             }
         });
+    }
+
+    #[test]
+    fn plain_objects_list_the_same_as_their_iterator() {
+        for rules in [rules(), rules().with(Rules::ITERATOR_RECORDS)] {
+            with_names(rules, &["x", "y"], |ctx| {
+                let object = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+                let check = || for mode in 0..3 {
+                    let quick = own_items(ctx, &object, mode).unwrap();
+                    let slow = drain(ctx, &ctx.iterate_own(&object, mode).unwrap()).unwrap();
+                    assert_eq!(quick.len(), slow.len());
+                    for (a, b) in quick.iter().zip(&slow) {
+                        assert_eq!(a.table_kind(), b.table_kind());
+                        if mode == 2 {
+                            let (a, b) = (snapshot(ctx, a).unwrap(), snapshot(ctx, b).unwrap());
+                            assert!(a.len() == 2 && a.iter().zip(&b).all(|(a, b)| ctx.identical(a, b)));
+                        } else { assert!(ctx.identical(a, b)); }
+                    }
+                };
+                check();
+                for i in 0..2 { ctx.raw_set(&object, ctx.constant(i).clone(), Value::num(f64::from(i))).unwrap(); }
+                check();
+                // The name of a position comes first, which the iterator sees to.
+                ctx.raw_set(&object, ctx.new_text("3").unwrap(), Value::num(3.0)).unwrap();
+                assert!(ctx.t_plain_fields(&object).is_none());
+                check();
+            });
+        }
     }
 
     #[test]

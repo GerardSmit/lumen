@@ -224,3 +224,31 @@ fn literals() {
         "[0,100,200,300]\n4\n399yx\n[[true,1]]\n[true,\"/q/i\",[]]\n{\"value\":0,\"writable\":true,\"enumerable\":false,\"configurable\":false}",
     );
 }
+
+/// Loops over all matches find what the calls of `next` give, and a `next` or `exec` of the program.
+#[test]
+fn every_match_in_loops() {
+    check(
+        r#"(() => {
+           const out = [];
+           const loop = (t, re) => { let r = ''; for (const m of t.matchAll(re)) r += m[0] + m.index + ','; return r; };
+           const first = (t, re) => { for (const m of t.matchAll(re)) return m[0]; };
+           const often = f => { let r; for (let i = 0; i < 300; i++) r = f(); out.push(r); };
+           often(() => loop('a1b22c', /\d+/g));
+           often(() => loop('ab', /x*/g));
+           often(() => loop('\u{1F600}a', /(?:)/gu));
+           often(() => first('xyz', /y|z/g));
+           often(() => [...'a1b2'.matchAll(/\d/g)].join());
+           often(() => Array.from('a1b2'.matchAll(/\d/g), m => m.index).join());
+           often(() => { const it = 'a1b2'.matchAll(/\d/g); return [it.next().value[0], [...it].length, it.next().done, [...it].length].join(); });
+           often(() => { const re = /\d/g; re.lastIndex = 2; return [[...'a1b2'.matchAll(re)].join(), re.lastIndex].join(); });
+           const iterators = Object.getPrototypeOf('a'.matchAll(/a/g)), next = iterators.next;
+           out.push(tell(() => next.call({})), typeof 'a'.matchAll(/a/g));
+           out.push(changed(iterators, 'next', { value() { return { done: true }; }, configurable: true }, () => [...'aa'.matchAll(/a/g)].length));
+           out.push(changed(proto, 'exec', { value() { log.push('exec'); return null; }, configurable: true }, () => [...'aa'.matchAll(/a/g)].length + told()));
+           out.push([...'aa'.matchAll(/a/g)].length);
+           return out.join('|');
+         })()"#,
+        "11,223,|0,1,2,|0,2,3,|y|1,2|1,3|1,1,true,0|2,2|TypeError|object|0|0exec|2",
+    );
+}

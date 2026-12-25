@@ -164,10 +164,12 @@ fn duplicate(ctx: &Context, v: &Value, deep: bool, depth: u32) -> Res<Value> {
         _ => return Ok(v.clone()),
     };
     if let Some((labels, name)) = v.with_table(|t| (t.labels, t.name.clone())) {
-        copy.with_table(|t| {
-            t.labels = labels;
-            t.name = name;
-        });
+        if labels != (0, 0) || !name.is_nil() {
+            copy.with_table(|t| {
+                t.labels = labels;
+                t.name = name;
+            });
+        }
     }
     if deep && depth < 64 {
         if kind == Some(abi::LIST) {

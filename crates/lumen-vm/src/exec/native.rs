@@ -300,14 +300,33 @@ pub mod worker {
         imp::available()
     }
 
-    /// Queue `job`; handed back when there is no thread.
-    pub fn send(job: Job) -> Result<(), Job> {
-        imp::send(job, None)
+    /// Whether a thread waits for a job now.
+    pub fn idle() -> bool {
+        imp::idle()
     }
 
-    /// Queue `job` behind all that [`send`] queues and behind such jobs of less `work`.
+    /// Queue `job`, one that something waits for, of about `work` code words: shorter ones go first, but
+    /// none waits for all that come after it. Handed back when there is no thread.
+    pub fn send(job: Job, work: usize) -> Result<(), Job> {
+        imp::send(job, Turn::First, work)
+    }
+
+    /// Queue the long `job` behind all that [`send`] queues and behind such jobs of less `work`. Some
+    /// threads never take one.
+    pub fn send_soon(job: Job, work: usize) -> Result<(), Job> {
+        imp::send(job, Turn::Soon, work)
+    }
+
+    /// [`send_soon`] behind all that queues.
     pub fn send_later(job: Job, work: usize) -> Result<(), Job> {
-        imp::send(job, Some(work))
+        imp::send(job, Turn::Later, work)
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum Turn {
+        First,
+        Soon,
+        Later,
     }
 
     #[cfg(all(
@@ -319,8 +338,8 @@ pub mod worker {
         not(target_os = "none")
     ))]
     mod imp {
-        use super::Job;
-        use std::collections::VecDeque;
+        use super::{Job, Turn};
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::{Mutex, OnceLock, PoisonError};
         use std::thread::Thread;
 
@@ -333,16 +352,55 @@ pub mod worker {
             (cores / 3).clamp(3, 8).min(cores.saturating_sub(1)).max(1)
         }
 
+        /// The work by which a job goes before one that was sent right before it.
+        const HEAD_START: u64 = 64;
+
+        /// [`Jobs::idle`]'s length, to be read without the lock.
+        static IDLE: AtomicUsize = AtomicUsize::new(0);
+
         struct Jobs {
-            first: VecDeque<Job>,
-            /// Those to do when none of `first` is left, the one of the least work first. They are long:
-            /// some threads never take them, for the others.
-            later: Vec<(usize, Job)>,
+            /// The one with the least number is next.
+            first: Vec<(u64, Job)>,
+            /// How many were ever put there.
+            sent: u64,
+            /// Those to do when none of `first` is left, by their turn and work. They are long: some threads
+            /// never take them, for the others.
+            later: Vec<((Turn, usize), Job)>,
             doing_later: usize,
             most_later: usize,
             /// The threads without a job. The last one here gets the next: its caches still hold the
             /// compiler.
             idle: Vec<Thread>,
+        }
+
+        impl Jobs {
+            const fn new() -> Jobs {
+                Jobs { first: Vec::new(), sent: 0, later: Vec::new(), doing_later: 0, most_later: 1, idle: Vec::new() }
+            }
+
+            fn put(&mut self, job: Job, turn: Turn, work: usize) {
+                if turn == Turn::First {
+                    self.first.push((self.sent * HEAD_START + work as u64, job));
+                    self.sent += 1;
+                } else {
+                    self.later.push(((turn, work), job));
+                }
+            }
+
+            fn next_first(&mut self) -> Option<Job> {
+                let least = (0..self.first.len()).min_by_key(|&k| self.first[k].0)?;
+                Some(self.first.swap_remove(least).1)
+            }
+
+            /// The next of the long ones, which counts as being done from now on.
+            fn next_later(&mut self) -> Option<Job> {
+                if self.doing_later >= self.most_later {
+                    return None;
+                }
+                let least = (0..self.later.len()).min_by_key(|&k| self.later[k].0)?;
+                self.doing_later += 1;
+                Some(self.later.remove(least).1)
+            }
         }
 
         struct Queue {
@@ -359,27 +417,25 @@ pub mod worker {
                 let mut released = false;
                 let mut jobs = self.lock();
                 loop {
-                    if let Some(job) = jobs.first.pop_front() {
+                    if let Some(job) = jobs.next_first() {
                         drop(jobs);
                         return job();
                     }
-                    if jobs.doing_later < jobs.most_later {
-                        let least = (0..jobs.later.len()).min_by_key(|&k| jobs.later[k].0);
-                        if let Some((_, job)) = least.map(|k| jobs.later.remove(k)) {
-                            jobs.doing_later += 1;
-                            drop(jobs);
-                            job();
-                            self.lock().doing_later -= 1;
-                            return;
-                        }
+                    if let Some(job) = jobs.next_later() {
+                        drop(jobs);
+                        job();
+                        self.lock().doing_later -= 1;
+                        return;
                     }
                     let me = std::thread::current();
                     jobs.idle.push(me.clone());
+                    IDLE.store(jobs.idle.len(), Ordering::Relaxed);
                     drop(jobs);
                     if released { std::thread::park() } else { std::thread::park_timeout(QUIET) }
                     jobs = self.lock();
                     let waiting = jobs.idle.len();
                     jobs.idle.retain(|t| t.id() != me.id());
+                    IDLE.store(jobs.idle.len(), Ordering::Relaxed);
                     // Whoever has a job for this thread takes it off the list.
                     if !released && jobs.idle.len() != waiting && jobs.first.is_empty() {
                         drop(jobs);
@@ -393,8 +449,7 @@ pub mod worker {
         }
 
         fn queue() -> Option<&'static Queue> {
-            const NONE: Jobs = Jobs { first: VecDeque::new(), later: Vec::new(), doing_later: 0, most_later: 1, idle: Vec::new() };
-            static QUEUE: Queue = Queue { jobs: Mutex::new(NONE) };
+            static QUEUE: Queue = Queue { jobs: Mutex::new(Jobs::new()) };
             static STARTED: OnceLock<bool> = OnceLock::new();
             STARTED
                 .get_or_init(|| {
@@ -418,19 +473,65 @@ pub mod worker {
             queue().is_some()
         }
 
-        pub(super) fn send(job: Job, later: Option<usize>) -> Result<(), Job> {
+        pub(super) fn idle() -> bool {
+            IDLE.load(Ordering::Relaxed) != 0
+        }
+
+        pub(super) fn send(job: Job, turn: Turn, work: usize) -> Result<(), Job> {
             let Some(queue) = queue() else { return Err(job) };
             let mut jobs = queue.lock();
-            match later {
-                Some(work) => jobs.later.push((work, job)),
-                None => jobs.first.push_back(job),
-            }
+            jobs.put(job, turn, work);
             let idle = jobs.idle.pop();
+            IDLE.store(jobs.idle.len(), Ordering::Relaxed);
             drop(jobs);
             if let Some(thread) = idle {
                 thread.unpark();
             }
             Ok(())
+        }
+
+        #[cfg(test)]
+        mod tests {
+            use super::*;
+            use std::sync::Arc;
+
+            /// The order in which `jobs` gives up what `next` takes.
+            fn order(jobs: &mut Jobs, done: &Arc<Mutex<Vec<u32>>>, next: fn(&mut Jobs) -> Option<Job>) -> Vec<u32> {
+                while let Some(job) = next(jobs) {
+                    job();
+                }
+                std::mem::take(&mut *done.lock().unwrap())
+            }
+
+            fn job(done: &Arc<Mutex<Vec<u32>>>, k: u32) -> Job {
+                let done = done.clone();
+                Box::new(move || done.lock().unwrap().push(k))
+            }
+
+            #[test]
+            fn short_jobs_go_first_but_not_for_ever() {
+                let (mut jobs, done) = (Jobs::new(), Arc::default());
+                jobs.put(job(&done, 0), Turn::First, 3 * HEAD_START as usize);
+                for k in 1..6 {
+                    jobs.put(job(&done, k), Turn::First, 1);
+                }
+                assert_eq!(order(&mut jobs, &done, Jobs::next_first), [1, 2, 0, 3, 4, 5]);
+            }
+
+            #[test]
+            fn long_jobs_leave_threads_for_the_others() {
+                let (mut jobs, done) = (Jobs::new(), Arc::default());
+                jobs.most_later = 3;
+                jobs.put(job(&done, 0), Turn::Later, 1);
+                jobs.put(job(&done, 1), Turn::Soon, 900);
+                jobs.put(job(&done, 2), Turn::Soon, 20);
+                jobs.put(job(&done, 3), Turn::Later, 2);
+                assert!(jobs.next_first().is_none());
+                assert_eq!(order(&mut jobs, &done, Jobs::next_later), [2, 1, 0]);
+                assert_eq!((jobs.doing_later, jobs.later.len()), (3, 1));
+                jobs.doing_later -= 1;
+                assert_eq!(order(&mut jobs, &done, Jobs::next_later), [3]);
+            }
         }
     }
 
@@ -443,13 +544,17 @@ pub mod worker {
         not(target_os = "none")
     )))]
     mod imp {
-        use super::Job;
+        use super::{Job, Turn};
 
         pub(super) fn available() -> bool {
             false
         }
 
-        pub(super) fn send(job: Job, _: Option<usize>) -> Result<(), Job> {
+        pub(super) fn idle() -> bool {
+            false
+        }
+
+        pub(super) fn send(job: Job, _: Turn, _: usize) -> Result<(), Job> {
             Err(job)
         }
     }

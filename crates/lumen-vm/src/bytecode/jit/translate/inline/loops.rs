@@ -8,7 +8,8 @@
 //! of the header's parameters one that every way back gives anew, and a turn gives back all others.
 //!
 //! An object, cell or function that a turn makes, or that one puts another in the place of, is made
-//! before the loop.
+//! before the loop. Not so where only one register has the object, and gets another of the same fields: the loop
+//! has one object there then, whose fields change.
 use super::made::{Lent, On};
 use super::*;
 use crate::bytecode::jit::translate::{INNER_BUDGET, WORDS_BUDGET};
@@ -410,6 +411,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                 return None;
             }
         }
+        self.follow(body, &at, h, &mut backs);
         if self.differs(body, s, &at, h, &backs, &inside, carried, make)? {
             return Some(None);
         }
@@ -507,6 +509,49 @@ impl<L: Lang> Tr<'_, '_, L> {
         let kept = at.owed.len();
         at.owed.extend(params.iter().map(|p| (p.0, words)));
         Some(kept)
+    }
+
+    /// Where a register has an unmade object in the state `at` of the header at `h`, and on the ways `backs` to it
+    /// another one with the same fields, have the first one be what became the second, if nobody can tell: no other
+    /// place has either of them.
+    fn follow(&mut self, body: &Body<'_, L>, at: &State, h: usize, backs: &mut [(Block, State)]) {
+        let live = self.live_at(body, h);
+        for r in (0..at.env.len()).filter(|&r| live.contains(r)) {
+            let Slot::Val(v) = at.env[r] else { continue };
+            let Some(v @ Iv::Rec(x)) = at.now(v) else { continue };
+            let mut now = Vec::with_capacity(backs.len());
+            for (_, b) in backs.iter() {
+                let Some(Slot::Val(w)) = b.env.get(r).copied() else { break };
+                let Some(w @ Iv::Rec(y)) = b.now(w) else { break };
+                if b.now(v).is_some_and(|v| v.same(w)) {
+                    now.push(None);
+                    continue;
+                }
+                if !self.stretch.one_kind(x, y) {
+                    break;
+                }
+                let places = self.places(body, b, &live, On::Here, &[]);
+                let mut then = State { made: b.made.clone(), ..State::new(0) };
+                then.made.retain(|(of, _)| !of.same(v));
+                then.made.push((v, Some(w)));
+                let same = |x: Option<Iv>, y: Option<Iv>| match (x, y) {
+                    (Some(x), Some(y)) => x.same(y),
+                    (x, y) => x.is_none() && y.is_none(),
+                };
+                let other = places.iter().any(|&p| !same(b.now(p), then.now(p)));
+                if other || places.iter().filter(|&&p| b.now(p).is_some_and(|p| p.same(w))).count() != 1 {
+                    break;
+                }
+                now.push(Some(then.made));
+            }
+            if now.len() == backs.len() {
+                for ((_, b), made) in backs.iter_mut().zip(now) {
+                    if let Some(made) = made {
+                        b.made = made;
+                    }
+                }
+            }
+        }
     }
 
     /// Whether `backs`, the states before the jumps back to the header, which had the state `at`, need

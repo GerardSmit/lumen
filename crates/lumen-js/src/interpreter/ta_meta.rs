@@ -173,6 +173,10 @@ impl Interp {
             Exotic::Arguments => b.props.get("length").filter(|p| !p.accessor()).map(|p| p.value()),
             Exotic::None if !b.ic_plain.get() => {
                 let n = crate::builtins::typedarray::win_len(o)?;
+                #[cfg(feature = "jit")]
+                if crate::builtins::typedarray::win_length_proved(b) {
+                    return Some(Value::Num(n as f64));
+                }
                 self.ta_meta_intrinsic(b, 0).then_some(Value::Num(n as f64))
             }
             _ => None,

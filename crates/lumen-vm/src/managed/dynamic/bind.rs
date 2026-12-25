@@ -397,7 +397,7 @@ impl Context {
         if values.len() != shape.names.len() { return self.exhausted(); }
         let mut table = self.fielded_table(view.records, &shape, values.len())?;
         table.fill(values.iter().map(|&x| Value::num(x)));
-        self.new_boxed_table(table).map(Some)
+        self.new_fielded(table).map(Some)
     }
 }
 

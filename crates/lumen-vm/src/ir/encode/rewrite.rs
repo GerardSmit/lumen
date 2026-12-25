@@ -5,16 +5,16 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// Call `f` with every register field of `op`. Of a run of consecutive registers that is written as
 /// its first register and a count, only the first.
-pub(super) fn regs_mut(op: &mut Op, f: &mut dyn FnMut(&mut Reg)) {
+pub(in crate::ir) fn regs_mut(op: &mut Op, f: &mut dyn FnMut(&mut Reg)) {
     fn results(f: &mut dyn FnMut(&mut Reg), r: &mut Results) { if let Results::To { first, count: 1.. } = r { f(first); } }
     match op {
         Op::Nop | Op::Reached | Op::Leave | Op::Fail { .. } | Op::Line { .. } | Op::Jump { .. } => {}
         Op::Const { dst, .. } | Op::Literal { dst, .. } | Op::GetCapture { dst, .. } | Op::GetCapturedCell { dst, .. } | Op::GetGlobal { dst, .. }
-        | Op::NewSized { dst, .. } | Op::GetPath { dst, .. } | Op::RestList { dst, .. } | Op::ArgCount { dst } | Op::NewTarget { dst } | Op::Running { dst } => f(dst),
+        | Op::NewSized { dst, .. } | Op::GetPath { dst, .. } | Op::RestList { dst, .. } | Op::ArgCount { dst } | Op::RestCount { dst } | Op::NewTarget { dst } | Op::Running { dst } => f(dst),
         Op::Copy { dst, src } | Op::NewCell { dst, src } | Op::Negate { dst, src } | Op::Invert { dst, src }
         | Op::Truth { dst, src, .. } | Op::IsKind { dst, src, .. } | Op::Convert { dst, src, .. } | Op::Length { dst, src } | Op::CopyValue { dst, src }
         | Op::GetPrototype { dst, src } | Op::Iterate { dst, src, .. } | Op::Await { dst, src } | Op::Delegate { dst, src }
-        | Op::Increment { dst, src, .. } | Op::IterateAsync { dst, src } => { f(dst); f(src); }
+        | Op::Increment { dst, src, .. } | Op::IterateAsync { dst, src } | Op::IsClosure { dst, src, .. } | Op::CaptureOf { dst, closure: src, .. } => { f(dst); f(src); }
         Op::GetCell { dst, cell, .. } => { f(dst); f(cell); }
         Op::Clear { first, count } => if *count > 0 { f(first); },
         Op::SetCell { cell, src } => { f(cell); f(src); }
@@ -29,6 +29,7 @@ pub(super) fn regs_mut(op: &mut Op, f: &mut dyn FnMut(&mut Reg)) {
             if let Operand::Reg(r) = rhs { f(r); }
         }
         Op::Compare { dst, lhs, rhs, .. } => { f(dst); f(lhs); f(rhs); }
+        Op::RunsNative { dst, callee, on, .. } => { f(dst); f(callee); if let Some(on) = on { f(on); } }
         Op::Concat { dst, parts } => { f(dst); parts.iter_mut().for_each(f); }
         Op::Format { dst, src, spec, .. } => { f(dst); f(src); if let Some(s) = spec { f(s); } }
         Op::GetIndex { dst, on, key } => { f(dst); f(on); f(key); }
@@ -65,6 +66,10 @@ pub(super) fn regs_mut(op: &mut Op, f: &mut dyn FnMut(&mut Reg)) {
         }
         Op::CallList { dst, callee, list, names } => { f(dst); f(callee); f(list); if let Some(n) = names { f(n); } }
         Op::Construct { dst, class, args } => { f(dst); f(class); args.iter_mut().for_each(f); }
+        Op::Initialize { ran, class, object, target, args, .. } => {
+            for r in [ran, class, object, target] { f(r); }
+            args.iter_mut().for_each(f);
+        }
         Op::Return { values } => values.regs.iter_mut().for_each(f),
         Op::Varargs { results: r } => results(f, r),
         Op::ForPrep { at, .. } | Op::ForLoop { at, .. } | Op::ForInPrep { at, .. } | Op::ForInNext { at, .. } | Op::ForInLoop { at, .. } => f(at),

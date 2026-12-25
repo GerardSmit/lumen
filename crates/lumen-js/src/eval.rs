@@ -1510,7 +1510,10 @@ impl Interp {
                 Ok(step) => return Ok(step),
                 Err(res) => res,
             },
-            None => self.call(next.clone(), iter.clone(), &[])?,
+            None => match crate::builtins::match_step(self, iter, next) {
+                Some(step) => return step.map_err(Abrupt::Throw),
+                None => self.call(next.clone(), iter.clone(), &[])?,
+            },
         };
         self.iterator_result(&res)
     }
@@ -1676,6 +1679,18 @@ impl Interp {
             return Err(self.throw("TypeError", "iterator.next is not a function"));
         }
         let mut out = Vec::new();
+        // Without a call and a result object for each step.
+        if next.as_obj().is_some_and(crate::builtins::steps_itself) {
+            while let Some(v) = self.iterator_step(&iter, &next)? {
+                self.poll_native(out.len())?;
+                self.check_grow(&out)?;
+                out.push(v);
+                if out.len() > crate::interpreter::MAX_ARRAY_OP_LEN {
+                    return Err(self.throw("RangeError", "iterator produced too many values"));
+                }
+            }
+            return Ok(out);
+        }
         let mut next = crate::bytecode::PreparedCall::new(self, next, iter);
         loop {
             let res = next.call(self, &mut [])?;

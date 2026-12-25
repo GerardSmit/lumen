@@ -860,7 +860,7 @@ impl StrCore {
     /// is what makes the mutation invisible: no other handle can observe the content, and the
     /// caller must not hold a borrow of `self` across the call (enforced by `&mut self`).
     #[inline]
-    #[cfg(feature = "hosted")]
+    #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
     pub fn append_in_place(&mut self, x: &[u8]) -> bool {
         let h = self.hdr();
         if h.strong.get() != 1 {
@@ -879,6 +879,16 @@ impl StrCore {
         h.spare.set(0);
         self.and_ascii(if n == 1 { x[0] < 0x80 } else { x.is_ascii() });
         true
+    }
+
+    /// The content followed by `x`, with room for as much again, so that appending on and on copies
+    /// every byte a few times at most. None when that is too large or memory ran out.
+    #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
+    pub fn try_grown(&self, x: &[u8]) -> Option<StrCore> {
+        let bytes = self.as_bytes();
+        let room = bytes.len().checked_add(x.len())?.checked_mul(2)?.max(32);
+        let mut grown = StrCore::try_alloc(bytes, u32::try_from(room).ok()?)?;
+        grown.append_in_place(x).then_some(grown)
     }
 
     /// The header that holds this string's cached hash: its own, or a concatenation's flat

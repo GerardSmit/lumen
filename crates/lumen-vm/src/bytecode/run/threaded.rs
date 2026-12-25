@@ -549,11 +549,11 @@ ops! {
     }
 
     jump_back(ip, regs, consts, st, w) {
-        let s = &*st;
-        if (*s.th).attention != 0 || !(*s.proto).tier.backedge_quiet(s.eager) {
+        let (s, to) = (&*st, ip.offset(1 + d_of(w)));
+        let header = || to.offset_from((*s.proto).code.as_ptr()) as usize;
+        if (*s.th).attention != 0 || !(*s.proto).tier.backedge_quiet(s.eager, header) {
             return ip;
         }
-        let to = ip.offset(1 + d_of(w));
         if CHAINED && s.stack.wrapping_sub(stack_pointer()) > SLACK {
             return to.byte_add(1);
         }

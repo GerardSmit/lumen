@@ -10,6 +10,15 @@ pub(super) struct Keying {
     free: bool,
 }
 
+/// Whether a key is a text that is no symbol, hidden name or name of a position.
+pub(super) fn ordinary_name(key: &Value) -> bool {
+    let plain = |name: &[u8]| name.first() != Some(&0) && cursor::index_of(name).is_none();
+    match Short::of(key.word()) {
+        Some(short) => plain(short.bytes()),
+        None => key.with_text(|t| !t.symbol && t.buffer.try_flatten() && plain(t.bytes())) == Some(true),
+    }
+}
+
 impl Table {
     /// Every key stored under `hash`. False when memory ran out.
     pub(super) fn keys_with_hash(&self, hash: u64, out: &mut Vec<Value>) -> bool {
@@ -133,7 +142,11 @@ impl Context {
     fn t_plain_key<T>(&self, key: &Value, f: impl FnOnce(&Value, u64) -> Option<T>) -> Option<T> {
         match key.tag() {
             abi::NUM | abi::INT => {
-                let key = access::number_key(self.rules(), key);
+                let rules = self.rules();
+                if let Some(i) = key.as_index().filter(|_| rules.has(Rules::NUMERIC_KEYS_UNIFY)) {
+                    return f(&Value::int(i), super::super::arith::mix(i as u64));
+                }
+                let key = access::number_key(rules, key);
                 let hash = self.hash(&key).ok()?;
                 f(&key, hash)
             }
@@ -256,6 +269,94 @@ impl Context {
         true
     }
 
+    /// The own fields of the object `on` in the order enumeration shows them, when all of them are plain
+    /// values under ordinary names: no accessor, hidden field, symbol or name of a position.
+    pub(in crate::managed::dynamic) fn t_plain_fields(&self, on: &Value) -> Option<Res<Vec<(Value, Value)>>> {
+        let rules = self.rules();
+        if !rules.has(Rules::TEXT_KEYS) || !rules.has(Rules::FIELDS_ARE_KEYS) { return None; }
+        on.read_table(|t| {
+            if t.kind != abi::OBJECT || t.flags & BOXED != 0 || !t.hidden.is_empty() || t.weak != 0
+                || !t.keys.is_nil() || !t.items.is_empty() { return None; }
+            let mut out = Vec::new();
+            if out.try_reserve_exact(t.entries()).is_err() { return Some(self.exhausted()); }
+            if let Some(f) = &t.fixed {
+                if !f.shape.grows() || f.slots.len() != f.shape.names.len() { return None; }
+                let known = f.shape.spreads.get();
+                if known == Some(false) { return None; }
+                for (name, v) in f.shape.names.iter().zip(f.slots.iter()) {
+                    if v.tag() == abi::HOLE || known.is_none() && !ordinary_name(name) { return None; }
+                    out.push((name.clone(), v.clone()));
+                }
+            }
+            for e in t.map.iter() {
+                let Prop::Plain(v) = &e.val else { return None };
+                if v.tag() == abi::HOLE || !ordinary_name(&e.key) { return None; }
+                out.push((e.key.clone(), v.clone()));
+            }
+            Some(Ok(out))
+        })?
+    }
+
+    /// Whether `key` is a text that no hook, role or wrapped value sees before the own fields of the object `t`.
+    fn t_keys_fields(&self, t: &Table, key: &Value, hook: Hook) -> bool {
+        let rules = self.rules();
+        t.kind == abi::OBJECT && matches!(key.tag(), abi::TEXT | abi::SHORT) && key.word().aux & abi::TEXT_SYMBOL == 0
+            && rules.has(Rules::FIELDS_ARE_KEYS) && !rules.has(Rules::FIELD_ROLES)
+            && t.flags & BOXED == 0 && t.keys.is_nil() && t.weak == 0 && self.t_unhooked(t, hook)
+    }
+
+    /// The value of the own plain field that the text `key`, such as one made as the program runs, names.
+    /// None when the general lookup must decide.
+    pub(super) fn t_text_field(&self, on: &Value, key: &Value) -> Option<Value> {
+        let me = on.handle()?;
+        if on.read_table(|t| self.t_keys_fields(t, key, Hook::GetIndex)) != Some(true) { return None; }
+        let hash = self.hash(key).ok()?;
+        on.read_table(|t| {
+            let at = t.find(hash, |k| self.t_same(me, k, key))?;
+            t.plain_value(at, None).filter(|v| v.tag() != abi::HOLE).cloned()
+        })?
+    }
+
+    /// Replace that value. False, with nothing changed, when the general store must decide.
+    pub(super) fn t_set_text_field(&self, on: &Value, key: &Value, value: &Value) -> bool {
+        let Some(me) = on.handle() else { return false };
+        if value.tag() == abi::HOLE || value.is_nil() && self.rules().has(Rules::NIL_REMOVES) { return false; }
+        let open = on.read_table(|t| t.replaceable() && !t.scope && self.t_keys_fields(t, key, Hook::SetIndex)
+            && self.t_unhooked(t, Hook::SetMissing));
+        if open != Some(true) { return false; }
+        let Ok(hash) = self.hash(key) else { return false };
+        let old = on.edit_table(|t| {
+            let at = t.find(hash, |k| self.t_same(me, k, key))?;
+            t.plain_value(at, None).filter(|v| v.tag() != abi::HOLE)?;
+            t.replace_found(at, value)
+        }).flatten();
+        old.is_some()
+    }
+
+    /// The shape of the object `on`, when its names in order are all own fields enumeration shows of it, as
+    /// [`Context::t_plain_fields`] gives them.
+    pub(in crate::managed::dynamic) fn t_listed(&self, on: &Value) -> Option<Rc<Shape>> {
+        let rules = self.rules();
+        if !rules.has(Rules::TEXT_KEYS) || !rules.has(Rules::FIELDS_ARE_KEYS) { return None; }
+        on.read_table(|t| {
+            if t.kind != abi::OBJECT || t.flags & BOXED != 0 || !t.hidden.is_empty() || t.weak != 0
+                || !t.keys.is_nil() || !t.items.is_empty() || !t.map.is_empty() { return None; }
+            let f = t.fixed.as_ref()?;
+            if !f.shape.grows() || f.slots.len() != f.shape.names.len() || f.slots.iter().any(|v| v.tag() == abi::HOLE) { return None; }
+            let ordinary = f.shape.spreads.get().unwrap_or_else(|| f.shape.names.iter().all(ordinary_name));
+            ordinary.then(|| f.shape.share())
+        })?
+    }
+
+    /// The value `on` has now for the name `at` of `shape`, a shape [`Context::t_listed`] gave. None when
+    /// a lookup has to tell.
+    pub(in crate::managed::dynamic) fn t_listed_at(&self, on: &Value, shape: &Rc<Shape>, at: usize) -> Option<Value> {
+        on.read_table(|t| {
+            let f = t.fixed.as_ref().filter(|f| f.shape.address() == Rc::as_ptr(shape) as usize as u64)?;
+            f.slots.get(at).filter(|v| v.tag() != abi::HOLE).cloned()
+        })?
+    }
+
     /// The hash of a value as a key: an object answers by the `Hash` role of its class.
     pub(in crate::managed::dynamic) fn key_hash(&self, v: &Value) -> Res<u64> {
         match self.class_keying(v) {
@@ -323,6 +424,49 @@ mod tests {
                 assert!(ctx.t_quick_remove(&map, &Value::num(3.0)).is_none());
             });
         }
+    }
+
+    #[test]
+    fn a_text_made_at_run_time_reaches_own_plain_fields_alone() {
+        let rules = Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
+            .with(Rules::PROTOTYPE_FIELD).with(Rules::FIELDS_ARE_KEYS).with(Rules::TEXT_KEYS);
+        with_names(rules, &["longer name"], |ctx| {
+            let object = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let key = |s: &str| ctx.new_text(s).unwrap();
+            for name in ["longer name", "made up here", "x1"] {
+                assert!(ctx.t_text_field(&object, &key(name)).is_none());
+                assert!(!ctx.t_set_text_field(&object, &key(name), &Value::int(1)));
+                ctx.set(&object, key(name), Value::int(2)).unwrap();
+                assert!(ctx.t_set_text_field(&object, &key(name), &Value::int(3)));
+                assert_eq!(ctx.t_text_field(&object, &key(name)).unwrap().as_index(), Some(3));
+                assert_eq!(ctx.get(&object, &key(name)).unwrap().as_index(), Some(3));
+            }
+            for other in [Value::num(1.0), Value::NIL] { assert!(ctx.t_text_field(&object, &other).is_none()); }
+            object.with_table(|t| t.freeze());
+            assert!(!ctx.t_set_text_field(&object, &key("x1"), &Value::int(4)));
+            assert_eq!(ctx.t_text_field(&object, &key("x1")).unwrap().as_index(), Some(3));
+            let map = ctx.new_table(Table::new(abi::MAP)).unwrap();
+            ctx.raw_set(&map, key("x1"), Value::int(1)).unwrap();
+            assert!(ctx.t_text_field(&map, &key("x1")).is_none());
+        });
+    }
+
+    #[test]
+    fn plain_fields_are_those_enumeration_shows() {
+        let rules = Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
+            .with(Rules::PROTOTYPE_FIELD).with(Rules::FIELDS_ARE_KEYS).with(Rules::TEXT_KEYS);
+        with_names(rules, &["a", "longer name"], |ctx| {
+            let object = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let names = |on: &Value| ctx.t_plain_fields(on)
+                .map(|fields| fields.unwrap().iter().map(|(k, _)| ctx.display(k, false).unwrap()).collect::<Vec<_>>());
+            assert_eq!(names(&object), Some(Vec::new()));
+            for i in 0..2 { ctx.raw_set(&object, ctx.constant(i).clone(), Value::int(4)).unwrap(); }
+            ctx.raw_set(&object, ctx.new_text("made up").unwrap(), Value::int(5)).unwrap();
+            assert_eq!(names(&object).unwrap(), ["a", "longer name", "made up"]);
+            ctx.raw_set(&object, ctx.new_text("7").unwrap(), Value::int(6)).unwrap();
+            assert_eq!(names(&object), None);
+            assert_eq!(names(&ctx.new_table(Table::new(abi::MAP)).unwrap()), None);
+        });
     }
 
     #[cfg(target_pointer_width = "64")]

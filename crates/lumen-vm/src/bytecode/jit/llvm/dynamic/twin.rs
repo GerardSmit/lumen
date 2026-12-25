@@ -7,7 +7,7 @@ mod inputs;
 mod records;
 use super::body::borrowed;
 mod streams;
-pub(super) use records::{Argument, Derived};
+pub(super) use records::{Argument, Derived, Pack};
 pub(super) use streams::{Callback, Operation, Stream};
 
 use super::body::typed::{Policy, Typed, Undo};
@@ -26,11 +26,16 @@ use lumen_codegen::{
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 const TWIN: u32 = (1 << 27) + 0x40_0000;
+/// Whether the local function `id` is a twin.
+#[cfg(test)]
+pub(crate) fn is_twin(id: u32) -> bool { (TWIN..TWIN + 0x10_0000).contains(&id) }
 const FAILURES: u32 = (1 << 26) + 0x20_0000;
 /// The state module of the failure counters.
 const COUNTERS: u32 = 0xd1;
 /// Nested direct calls before a twin gives up, which bounds its native stack.
 pub(super) const DEPTH: u32 = 400;
+/// Through how many different twins calls can nest before one of them looks at the depth.
+const MOST_UNCOUNTED: usize = 64;
 /// After repeated bailouts, wait before trying this variant again.
 /// A single cold shape cannot permanently disable a shared function.
 pub(super) const ATTEMPTS: u32 = 16;
@@ -82,7 +87,7 @@ fn work(f: &Unit) -> u32 {
         _ if i.op.target().is_some_and(|to| to <= pc) => REPAYS,
         Op::New { kind: abi::OBJECT, .. } => REPAYS,
         Op::GetIndex { .. } | Op::Call { .. } => 2,
-        Op::Binary { .. } | Op::Compare { .. } | Op::BranchCompare { .. } | Op::Increment { .. } | Op::Negate { .. } => 1,
+        Op::Binary { .. } | Op::Compare { .. } | Op::BranchCompare { .. } | Op::Increment { .. } | Op::Negate { .. } | Op::Library { .. } => 1,
         _ => 0,
     }).sum()
 }
@@ -221,9 +226,13 @@ pub(super) enum Act {
     /// The field `name` of `on`, and a copy of `on` in `receiver`.
     Lookup { dst: u32, on: u32, receiver: Option<u32>, name: Vec<u8> },
     Args { first: u32, count: u32 },
+    /// The number of arguments after the parameters.
+    Extras(u32, Kind),
     Global(u32, Vec<u8>),
     Upvalue(u32, u32),
     Call { at: u32, args: Vec<u32>, receiver: Option<u32>, want: u32 },
+    /// A library function that registers compute for the right kinds of arguments, see [`native::computes`].
+    Library { dst: u32, id: Intrinsic, args: Vec<u32> },
     Goto(usize),
     If { test: u32, when: bool, to: usize },
     IfNil { test: u32, when: bool, to: usize },
@@ -271,6 +280,8 @@ pub(super) struct Site {
     pub id: u32,
     /// The counter of the twin's failed calls.
     pub failures: u32,
+    /// The twin always returns a result, so nothing counts its failures.
+    pub sure: bool,
     /// The argument registers the twin reads, with the kind each must have.
     pub args: Vec<(u32, Kind)>,
     pub result: Kind,
@@ -344,6 +355,8 @@ type Globals = BTreeMap<(u32, usize), Option<u32>>;
 /// library reads once, including reads by recursive or nested callees.
 #[derive(Default)]
 struct Dependencies {
+    /// The body can give up.
+    fails: bool,
     logs_stores: bool,
     staged: Option<(Location<Vec<u8>>, Kind)>,
     reads: Reads,
@@ -556,6 +569,12 @@ struct Analysis<'a> {
     /// Forward only the inputs of a settled child signature. Changes
     /// propagate to its callers alongside the result kind.
     environments: BTreeMap<Key, inputs::Inputs>,
+    /// Which twin may call which, by their places in `twins`.
+    calls: BTreeSet<(usize, usize)>,
+    /// Twins that do not look at the depth: every cycle of calls passes through another one.
+    uncounted: BTreeSet<usize>,
+    /// Twins with a body that never gives up.
+    sure: BTreeSet<usize>,
 }
 
 struct Known {
@@ -722,6 +741,7 @@ fn numeric_reads(act: &Act, regs: &mut Regs, mut load: impl FnMut(u32)) {
             require(*y);
         }
         Act::Call { args, .. } if numeric => for &r in args { require(r); },
+        Act::Library { args, .. } => for &r in args { require(r); },
         _ => {}
     }
 }
@@ -806,6 +826,7 @@ impl<'a> Analysis<'a> {
             globals: BTreeMap::new(), upvalues: BTreeMap::new(), methods: BTreeMap::new(), stable: BTreeSet::new(),
             attempts: vec![0; ir.functions.len()], limited: 0,
             layouts: vec![], twins: vec![], index: BTreeMap::new(), environments: BTreeMap::new(),
+            calls: BTreeSet::new(), uncounted: BTreeSet::new(), sure: BTreeSet::new(),
         };
         a.acts = ir.functions.iter().enumerate().map(|(u, f)| {
             (0..f.code.len()).map(|pc| (pc, a.decode(f, pc, &types[u]))).collect()
@@ -912,6 +933,8 @@ impl<'a> Analysis<'a> {
     }
 
     /// Only private iterators can store their position outside the object.
+    /// A suspension moves the whole activation, scratch words included, so the
+    /// operations around it only count by their operands.
     /// Inspect all original operands together. A closure may capture the
     /// previous value of its own destination before overwriting it.
     fn iterators(&self, u: u32) -> BTreeMap<usize, u32> {
@@ -929,7 +952,6 @@ impl<'a> Analysis<'a> {
             while let Some(at) = work.pop() {
                 if !seen.insert(at) { continue; }
                 let Some(inst) = f.code.get(at) else { return false };
-                if self.acts[u as usize][&at].iter().any(|a| matches!(a, Act::Unknown)) { return false; }
                 let (mut read, mut written) = (false, false);
                 inst.op.visit(&mut |reg, write| if reg == r {
                     if write { written = true; } else { read = true; }
@@ -1034,6 +1056,7 @@ impl<'a> Analysis<'a> {
             },
             Op::Return { values } if !values.open && values.regs.len() < 2 => Act::Return(values.regs.first().map(|&r| r as u32)),
             Op::Varargs { results: Results::To { first, count } } => Act::Args { first: *first as u32, count: *count as u32 },
+            Op::RestCount { dst } => Act::Extras(*dst as u32, if rules.has(Rules::DOUBLE_NUMBERS) { Kind::Num } else { Kind::Int }),
             Op::Throw { value, .. } => Act::Leave(vec![*value as u32]),
             Op::Fail { .. } => Act::Leave(vec![]),
             Op::Line { .. } => Act::Line,
@@ -1053,11 +1076,14 @@ impl<'a> Analysis<'a> {
                 Act::Effect { reads: range(at + 3, 1), writes: range(at + 2, 1), result: None, pure: false },
                 Act::IfNil { test: *at as u32 + 3, when: false, to: *body },
             ],
+            Op::Library { dst, id, args } if native::computes(*id, rules, args.len()) =>
+                Act::Library { dst: *dst as u32, id: *id, args: args.iter().map(|&r| r as u32).collect() },
             Op::Library { dst, id, args } => Act::Effect {
                 reads: args.iter().map(|&r| r as u32).collect(), writes: vec![*dst as u32],
                 result: match id {
                     Intrinsic::Length if rules.has(Rules::DOUBLE_NUMBERS) => Some(Kind::Num),
                     Intrinsic::Length => Some(Kind::Int),
+                    id if native::asks(*id) => Some(Kind::Bool),
                     _ => None,
                 },
                 pure: matches!(id, Intrinsic::Length | Intrinsic::IsList | Intrinsic::TagOf | Intrinsic::MapSize),
@@ -1239,12 +1265,13 @@ impl<'a> Analysis<'a> {
                     _ => {
                         let mut read = false;
                         numeric_reads(act, &mut probe, |r| read |= held.contains(&r));
-                        if read || !matches!(act, Act::Arith(..) | Act::Neg(..) | Act::Step(..) | Act::Index { store: false, .. }) {
+                        if read || !matches!(act, Act::Arith(..) | Act::Neg(..) | Act::Step(..) | Act::Library { .. } | Act::Index { store: false, .. }) {
                             return read;
                         }
                         let Some((reads, writes)) = super::body::typed::touched(act, &probe) else { return false };
                         if reads.iter().any(|r| held.contains(r)) { return false; }
-                        let number = matches!(act, Act::Arith(op, ..) if *op != ir::Arith::Add) || matches!(act, Act::Neg(..) | Act::Step(..));
+                        let number = matches!(act, Act::Arith(op, ..) if *op != ir::Arith::Add) || matches!(act, Act::Neg(..) | Act::Step(..))
+                            || matches!(act, Act::Library { id, .. } if !native::asks(*id));
                         for to in writes {
                             held.remove(&to);
                             put(&mut probe, to, number.then_some(Kind::Num));
@@ -1330,6 +1357,7 @@ impl<'a> Analysis<'a> {
                 let at = self.facts[u as usize].1 + i as usize;
                 put(regs, first + i, key.and_then(|key| key.args.get(at).copied().unwrap_or(Some(Kind::Nil))));
             },
+            Act::Extras(a, k) => put(regs, *a, Some(*k)),
             Act::Global(a, name) => {
                 let target = self.globals.get(name).copied();
                 let kind = if !twin {
@@ -1396,12 +1424,22 @@ impl<'a> Analysis<'a> {
                 if self.facts[callee as usize].0 & abi::METHOD_BODY != 0 && receiver.is_some_and(|r| {
                     regs.get(&r).is_none_or(|k| k.tag().is_none())
                 }) { return Err(()); }
-                let (key, _) = self.nested_key(rules, regs[at], regs, args, *receiver).ok_or(())?;
-                match self.demand(&key) {
+                let (next, _) = self.nested_key(rules, regs[at], regs, args, *receiver).ok_or(())?;
+                let outcome = self.demand(&next);
+                if let (Some(&from), Some(&to)) = (key.and_then(|k| self.index.get(k)), self.index.get(&next)) {
+                    self.calls.insert((from, to));
+                }
+                match outcome {
                     Outcome::Pending => return Ok(false),
                     Outcome::Rejected => return Err(()),
                     Outcome::Returns(k) => put(regs, *at, (*want == 2).then_some(k)),
                 }
+            }
+            Act::Library { dst, id, args } => {
+                let kinds: Option<Vec<Kind>> = args.iter().map(|r| regs.get(r).copied()).collect();
+                let k = kinds.and_then(|kinds| native::computed(*id, self.ir.rules_at(self.unit(u), pc), &kinds));
+                if twin && k.is_none() { return Err(()); }
+                put(regs, *dst, k);
             }
             Act::ForPrep(a, _) | Act::ForLoop(a, _) =>
                 if twin && counter_kind(regs, *a).is_none() { return Err(()); },
@@ -1845,6 +1883,38 @@ impl<'a> Analysis<'a> {
             if !changed { return; }
         }
     }
+
+    /// The twins that return, each after those it calls where no cycle prevents that, and the ones that have to
+    /// look at the depth of the calls: one in every cycle, and one in every long chain.
+    fn schedule(&self) -> (Vec<usize>, BTreeSet<usize>) {
+        let mut callees = BTreeMap::<usize, Vec<usize>>::new();
+        for &(from, to) in &self.calls { callees.entry(from).or_default().push(to); }
+        let mut heights: Vec<Option<usize>> = vec![None; self.twins.len()];
+        let mut active = vec![false; self.twins.len()];
+        let (mut order, mut counted) = (Vec::new(), BTreeSet::new());
+        for root in 0..self.twins.len() {
+            let mut stack = vec![(root, false)];
+            while let Some((n, leaving)) = stack.pop() {
+                let next = callees.get(&n).map_or(&[][..], Vec::as_slice);
+                if leaving {
+                    let height = next.iter().filter_map(|&c| heights[c]).max().map_or(0, |h| h + 1);
+                    if height % MOST_UNCOUNTED == MOST_UNCOUNTED - 1 { counted.insert(n); }
+                    heights[n] = Some(height);
+                    active[n] = false;
+                    order.push(n);
+                    continue;
+                }
+                if heights[n].is_some() || !matches!(self.twins[n].1, Outcome::Returns(_)) { continue; }
+                active[n] = true;
+                stack.push((n, true));
+                // Only the callers of `n` that led here are active.
+                for &c in next {
+                    if active[c] { counted.insert(c); } else { stack.push((c, false)); }
+                }
+            }
+        }
+        (order, counted)
+    }
 }
 
 /// Find and define the twins of a program. Returns the call sites that can use them, and what the
@@ -1900,6 +1970,10 @@ pub(super) fn define(build: &mut Build<'_>) -> Result<(Sites, Vec<Plan>), String
                     if let Some(&target) = local.get(&pc) {
                         regs.entry(*at).or_insert(Kind::Method(target));
                     }
+                    // The types also follow a closure out of the function that made it.
+                    if let Some(target) = build.types[u as usize].callee(pc) {
+                        regs.entry(*at).or_insert(Kind::Method(target as u32));
+                    }
                     if let Some(&(Kind::Func(callee) | Kind::Method(callee))) = regs.get(at) {
                         let verify = matches!(regs[at], Kind::Method(_)).then_some(callee);
                         if let Some((key, from)) = a.key(m.rules_at(a.unit(u), pc), callee, &regs, args, *receiver, guess) {
@@ -1928,17 +2002,21 @@ pub(super) fn define(build: &mut Build<'_>) -> Result<(Sites, Vec<Plan>), String
     build.packed = packed;
     let typed: Vec<_> = (0..units).map(|u| {
         let usual = a.facts[u].0 & (abi::GENERATOR_BODY | abi::ASYNC_BODY) == 0;
-        let policy = Policy { rules: m.function_rules(&m.functions[u]), guess: guess?, suspends: m.suspends, packed };
-        usual.then(|| Typed::of(&m.functions[u], &flows[u], &a.acts[u], policy, &cleans[u]))?
+        let policy = Policy { rules: m.function_rules(&m.functions[u]), guess: guess?, suspends: m.suspends, packed, expects: false };
+        usual.then(|| Typed::of(&m.functions[u], &flows[u], &a.acts[u], policy, &cleans[u], &|name| matches!(name, Const::Text(key) if m.library.properties.iter()
+            .any(|(_, spelling, id)| *id == Intrinsic::Length && spelling.as_bytes() == key.as_slice()))))?
     }).collect();
     let iterators: Vec<_> = (0..units as u32).map(|u| a.iterators(u)).collect();
     let mut bodies = Vec::new();
     let mut checks: Vec<_> = (0..a.twins.len()).map(|_| Dependencies::default()).collect();
-    for n in 0..a.twins.len() {
+    let (order, counted) = a.schedule();
+    a.uncounted = order.iter().copied().filter(|n| !counted.contains(n)).collect();
+    for n in order {
         let (key, outcome) = a.twins[n].clone();
         let Outcome::Returns(result) = outcome else { continue };
         let flow = a.flow(key.unit, Some(&key)).map_err(|()| "unstable numeric analysis")?;
         let (body, dependencies) = lower(&mut a, &key, result, &flow, Some(build))?;
+        if !dependencies.fails { a.sure.insert(n); }
         checks[n] = dependencies;
         bodies.push((n as u32, body));
     }
@@ -2026,7 +2104,7 @@ pub(super) fn define(build: &mut Build<'_>) -> Result<(Sites, Vec<Plan>), String
         let at = pack.as_ref().map_or(at, |p| (at.0, p.start));
         let Needs { inputs, children, library, staged, .. } = needs;
         let site = Site {
-            pack, materialize, id: TWIN + n as u32, failures: FAILURES + n as u32, args, result, want, entry: false,
+            pack, materialize, id: TWIN + n as u32, failures: FAILURES + n as u32, sure: !checks[n].fails, args, result, want, entry: false,
             verify, passes, library, inputs, children, unpack, staged,
         };
         // A receiver whose lookup no record keeps still gets the twin at the copies after it.
@@ -2045,7 +2123,7 @@ pub(super) fn define(build: &mut Build<'_>) -> Result<(Sites, Vec<Plan>), String
         let slot = (twins.len() + k) as u32;
         build.module.numeric_binding(COUNTERS, slot, FAILURES + slot, 0.0)?;
         sites.insert((u, ENTRY), Site {
-            pack: None, materialize: Vec::new(), id: TWIN + n as u32, failures: FAILURES + slot, args, result,
+            pack: None, materialize: Vec::new(), id: TWIN + n as u32, failures: FAILURES + slot, sure: !checks[n].fails, args, result,
             want: 2, entry: true, verify: closure.then_some(u), passes: false, library, inputs, children, unpack: None, staged,
         });
     }
@@ -2159,7 +2237,7 @@ impl Numbers<'_, '_> {
     fn bit_operand(&mut self, (v, input): (Value, Kind), result: Kind) -> Value {
         if result != Kind::Num || input == Kind::Int32 { return v; }
         let x = if input == Kind::Int { self.b.convert(ConvOp::FromSint, Type::F64, v) } else { v };
-        emit::wrapping_i32(self.b, x)
+        emit::to_int32(self.b, x)
     }
 
     fn primitive(
@@ -2167,17 +2245,26 @@ impl Numbers<'_, '_> {
         build: Option<&mut Build<'_>>, refs: &mut Refs,
     ) -> Result<(), String> {
         let kind = native::result(id, self.rules, regs, args, want).ok_or("invalid primitive arguments")?;
+        self.library(callee, id, kind, regs, args, build, refs)
+    }
+
+    /// `dst` = the library function `id` of registers of kinds it computes `kind` from.
+    #[allow(clippy::too_many_arguments)]
+    fn library(
+        &mut self, dst: u32, id: u32, kind: Kind, regs: &Regs, args: &[u32], build: Option<&mut Build<'_>>, refs: &mut Refs,
+    ) -> Result<(), String> {
         let mut values = Vec::with_capacity(args.len());
-        for &r in args {
-            let k = regs[&r];
-            values.push((self.get(r, k.ty().ok_or("invalid primitive operand")?), k));
+        for r in args {
+            let k = *regs.get(r).ok_or("unknown primitive operand")?;
+            values.push((self.get(*r, k.ty().ok_or("invalid primitive operand")?), k));
         }
         let v = self.primitive_value(id, kind, &values, build, refs)?;
-        self.set(callee, v, kind.ty().ok_or("invalid primitive result")?);
+        self.set(dst, v, kind.ty().ok_or("invalid primitive result")?);
         Ok(())
     }
 
-    fn primitive_value(
+    /// What the library function gives for arguments of kinds that [`native::computed`] knows a result for.
+    pub fn primitive_value(
         &mut self, id: u32, kind: Kind, args: &[(Value, Kind)],
         build: Option<&mut Build<'_>>, refs: &mut Refs,
     ) -> Result<Value, String> {
@@ -2193,7 +2280,29 @@ impl Numbers<'_, '_> {
             }
             Kind::Big if id == Intrinsic::ToBig => big::from_number(self.b, x.0, self.bail),
             Kind::Num if matches!(id, Intrinsic::NumberOf | Intrinsic::ToNumber) =>
-                self.b.convert(ConvOp::FromUint, Type::F64, x.0),
+                if x.1 == Kind::Num { x.0 } else { self.b.convert(ConvOp::FromUint, Type::F64, x.0) },
+            _ if matches!(id, Intrinsic::Min | Intrinsic::Max) => {
+                let values: Vec<_> = args.iter().map(|x| x.0).collect();
+                native::extremum(self.b, id, &values)
+            }
+            Kind::Num if id == Intrinsic::ToFloat32 => {
+                let narrow = self.b.convert(ConvOp::Demote, Type::F32, x.0);
+                self.b.convert(ConvOp::Promote, Type::F64, narrow)
+            }
+            Kind::Num if id == Intrinsic::BitCountLeadingZeros32 => {
+                let bits = self.bit_operand(x, Kind::Num);
+                let zeros = self.b.unary(UnaryOp::Clz, bits);
+                self.b.convert(ConvOp::FromUint, Type::F64, zeros)
+            }
+            Kind::Num if id == Intrinsic::Hypot && args.len() != 2 => {
+                let values: Vec<_> = args.iter().map(|x| x.0).collect();
+                if self.rules.has(Rules::SCALED_HYPOT) { native::length(self.b, &values) } else {
+                    let build = build.ok_or("numeric wrapper needs a program module")?;
+                    let target = native::Pair::Hypot.import(build, self.b, refs)?;
+                    let zero = self.b.f64const(0.0);
+                    values.into_iter().fold(zero, |sum, v| self.b.call_fn(target, &[sum, v])[0])
+                }
+            }
             Kind::Int32 | Kind::Num if id == Intrinsic::MultiplyInt32 => {
                 let x = self.bit_operand(x, Kind::Num);
                 let y = self.bit_operand(y, Kind::Num);
@@ -2201,17 +2310,20 @@ impl Numbers<'_, '_> {
             }
             Kind::Bool if x.1 == Kind::Num => native::predicate(self.b, id, x.0),
             Kind::Bool => self.b.iconst(Type::I32, i64::from(id != Intrinsic::IsNan)),
-            Kind::Num if pair.is_some() => {
+            Kind::Num if pair.is_some() && args.len() == 2 => {
                 let build = build.ok_or("numeric wrapper needs a program module")?;
                 let pair = pair.ok_or("invalid binary wrapper")?;
                 let target = pair.import(build, self.b, refs)?;
                 pair.call(self.b, target, x.0, y.0)
             }
-            Kind::Num if unary => {
-                let build = build.ok_or("numeric wrapper needs a program module")?;
-                let target = native::import_unary(build, self.b, refs, id)?;
-                self.b.call_fn(target, &[x.0])[0]
-            }
+            Kind::Num if unary => match native::short(self.b, id, x.0) {
+                Some(v) => v,
+                None => {
+                    let build = build.ok_or("numeric wrapper needs a program module")?;
+                    let target = native::import_unary(build, self.b, refs, id)?;
+                    native::call_unary(self.b, id, target, x.0)
+                }
+            },
             Kind::Num => {
                 let values: Vec<_> = args.iter().map(|x| x.0).collect();
                 native::floating(self.b, id, &values, self.bail)
@@ -2412,11 +2524,12 @@ fn named_word(
 ) -> Result<Value, String> {
     let (probe, ready) = (l.b.create_block(), l.b.create_block());
     let result = l.b.append_block_param(ready, Type::I64);
-    let view = borrowed::view(l.b, on, l.bail);
     let at = if let Some(site) = site {
-        let slot = borrowed::field_cache(l.b, ctx, view, site, probe);
-        borrowed::slot(l.b, view, slot, false, probe)
+        let object = borrowed::object(l.b, on, l.bail);
+        let fields = borrowed::fields(l.b, object, l.bail);
+        borrowed::cached_field(l.b, ctx, fields, site, probe)
     } else {
+        let view = borrowed::view(l.b, on, l.bail);
         // The same callback can see numeric keys in a dense word list.
         // Match the index policy, current tag, bounds and presence first.
         if l.rules.index() == crate::aot_abi::ZERO_BASED && l.rules.has(Rules::DOUBLE_NUMBERS) {
@@ -2517,13 +2630,20 @@ fn lower(
         }
         Some(word)
     };
-    let spent = l.b.unary(UnaryOp::Eqz, depth);
+    // Callers that do not look at the depth still count, so it can be past its end here.
+    let spent = if a.index.get(key).is_some_and(|n| a.uncounted.contains(n)) { None } else {
+        let zero = l.b.iconst(Type::I32, 0);
+        Some(l.b.icmp(IntCC::Sle, depth, zero))
+    };
     let mut spans = BTreeMap::new();
     let repeated = flow.repeated_views(p, key);
     if repeated.is_empty() {
-        l.b.brif(spent, bail, &[], blocks[&0], &[]);
+        match spent {
+            Some(spent) => l.b.brif(spent, bail, &[], blocks[&0], &[]),
+            None => l.b.jump(blocks[&0], &[]),
+        }
     } else {
-        l.bail_if(spent);
+        if let Some(spent) = spent { l.bail_if(spent); }
         for r in repeated {
             let view = l.get(r, Type::I64);
             spans.insert(r, super::body::typed::Span::parameter(l.b, view, bail));
@@ -2543,8 +2663,19 @@ fn lower(
         let mut regs = state.clone();
         let mut live = true;
         if let Some(&(dst, input)) = flow.inputs.at.get(&pc) {
-            let ty = flow.inputs.order[input].kind().ty().ok_or("invalid projected input")?;
-            l.set(dst, inputs[input], ty);
+            let read = flow.inputs.order[input];
+            let ty = read.kind().ty().ok_or("invalid projected input")?;
+            // The caller found a number there, and nothing ever stores another one.
+            let constant = match read {
+                inputs::Read::Capture { child: None, index, kind: Kind::Num, .. } =>
+                    match build.as_deref().and_then(|b| b.settled.constant(key.unit as usize, index as usize)) {
+                        Some(&Const::Num(n)) => Some(n),
+                        _ => None,
+                    },
+                _ => None,
+            };
+            let value = match constant { Some(n) => l.b.f64const(n), None => inputs[input] };
+            l.set(dst, value, ty);
         }
         for act in a.acts_at(key.unit, pc) {
             numeric_reads(&act, &mut regs, |r| {
@@ -2701,6 +2832,12 @@ fn lower(
                     if let Some(&Some((v, ty))) = args.get(at) { l.set(first + i, v, ty); }
                     if let Some(parts) = fields.get(&at) { l.set_components(first + i, parts); }
                 },
+                Act::Extras(d, k) => {
+                    // The key has every argument of the call.
+                    let n = key.args.len().saturating_sub(params);
+                    let v = if *k == Kind::Num { l.b.f64const(n as f64) } else { l.b.iconst(Type::I64, n as i64) };
+                    l.set(*d, v, k.ty().ok_or("invalid count")?);
+                }
                 Act::Index { on, key: at, value, store: true } => {
                     let log = undo.ok_or("unlogged packed store")?;
                     let view = l.get(*on, Type::I64);
@@ -2778,9 +2915,9 @@ fn lower(
                         Some((id, word)) if id == site && site != 0 => word,
                         _ => {
                             let record = l.get(*on, Type::I64);
-                            let view = borrowed::view(l.b, record, l.bail);
-                            let index = borrowed::field_cache(l.b, ctx, view, site, l.bail);
-                            let word = borrowed::slot(l.b, view, index, false, l.bail);
+                            let object = borrowed::object(l.b, record, l.bail);
+                            let fields = borrowed::fields(l.b, object, l.bail);
+                            let word = borrowed::cached_field(l.b, ctx, fields, site, l.bail);
                             previous = Some((site, word));
                             word
                         }
@@ -2824,6 +2961,11 @@ fn lower(
                     let Kind::Native(id) = regs[at] else { unreachable!() };
                     l.primitive(*at, id, &regs, args, *want, build.as_deref_mut(), &mut refs)?;
                 }
+                Act::Library { dst, id, args } => {
+                    let kinds = args.iter().map(|r| kind(&regs, *r)).collect::<Result<Vec<_>, _>>()?;
+                    let k = native::computed(*id, l.rules, &kinds).ok_or("invalid library arguments")?;
+                    l.library(*dst, *id as u32, k, &regs, args, build.as_deref_mut(), &mut refs)?;
+                }
                 Act::Call { at: callee, args, receiver, want } => {
                     let callee_kind = kind(&regs, *callee)?;
                     if let Kind::Global { unit, load } = callee_kind {
@@ -2861,7 +3003,7 @@ fn lower(
                     }
                     values.extend_from_slice(&inputs[extra]);
                     let out = l.b.call_fn(target, &values);
-                    l.bail_if(out[0]);
+                    if !a.sure.contains(&n) { l.bail_if(out[0]); }
                     if *want == 2 {
                         if matches!(result, Kind::Fields { .. }) { l.set_components(*callee, &out[1..]); }
                         else if let Some(ty) = result.ty() { l.set(*callee, out[1], ty); }
@@ -2917,8 +3059,8 @@ fn lower(
     let mut defaults = vec![failed];
     for ty in l.b.func.sig.results[1..].to_vec() { defaults.push(l.zero(ty)); }
     l.b.ret(&defaults);
-    if let Some(build) = build { super::bits::share_reductions(build, l.b, &mut refs)?; }
     b.finish();
+    checks.fails = f.layout.iter().any(|&from| f.successors(from).any(|to| to == bail));
     Ok((f, checks))
 }
 
@@ -2926,6 +3068,63 @@ fn lower(
 mod tests {
     use super::*;
     use lumen_codegen::interp::{run, BufferEnv};
+
+    #[test]
+    fn every_cycle_and_long_chain_of_twins_looks_at_the_depth() {
+        let mut b = ir::Builder::new("any", 0);
+        b.ret(ir::Args::none());
+        let m = ir::Module { init: vec![0], functions: vec![b.finish().unwrap()], ..Default::default() };
+        let flows = [Flow::of(&m.functions[0]).unwrap()];
+        let schedule = |count: usize, rejected: &[usize], calls: Vec<(usize, usize)>| {
+            let mut a = Analysis::new(&m, &flows, &infer::module(&m));
+            a.twins = (0..count).map(|n| {
+                let outcome = if rejected.contains(&n) { Outcome::Rejected } else { Outcome::Returns(Kind::Num) };
+                (Key { unit: 0, args: vec![None; n], project: false }, outcome)
+            }).collect();
+            a.calls = calls.into_iter().collect();
+            a.schedule()
+        };
+        let (order, counted) = schedule(5, &[4], vec![(0, 1), (0, 2), (1, 2), (3, 0), (3, 4)]);
+        assert_eq!(order, [2, 1, 0, 3]);
+        assert!(counted.is_empty());
+        assert_eq!(schedule(1, &[], vec![(0, 0)]).1, BTreeSet::from([0]));
+        // Without the counted ones no cycle is left.
+        let calls = vec![(0, 1), (1, 2), (2, 0), (2, 3), (3, 1)];
+        let (order, counted) = schedule(4, &[], calls.clone());
+        assert_eq!(order.len(), 4);
+        let mut left: Vec<_> = calls.into_iter().filter(|(a, b)| !counted.contains(a) && !counted.contains(b)).collect();
+        while let Some(at) = left.iter().position(|&(_, to)| !left.iter().any(|&(from, _)| from == to)) { left.remove(at); }
+        assert!(left.is_empty());
+        let count = 2 * MOST_UNCOUNTED + 1;
+        let (_, counted) = schedule(count, &[], (1..count).map(|n| (n - 1, n)).collect());
+        assert_eq!(counted.len(), 2);
+    }
+
+    #[test]
+    fn only_a_twin_that_cannot_give_up_is_sure() {
+        for (kind, checked, fails) in [(Kind::Num, false, false), (Kind::Int, true, true)] {
+            let mut b = ir::Builder::new("sum", 2);
+            let out = b.reg();
+            b.binary(out, ir::Arith::Add, 0usize, 1usize);
+            b.ret([out]);
+            let mut m = ir::Module { init: vec![0], functions: vec![b.finish().unwrap()], ..Default::default() };
+            if checked { m.rules = m.rules.with(Rules::CHECKED_INTEGERS); }
+            let flows = [Flow::of(&m.functions[0]).unwrap()];
+            let mut a = Analysis::new(&m, &flows, &infer::module(&m));
+            let key = Key { project: false, unit: 0, args: vec![Some(kind); 2] };
+            let flow = a.flow(0, Some(&key)).unwrap();
+            // A twin that looks at the depth can always give up.
+            assert!(lower(&mut a, &key, kind, &flow, None).unwrap().1.fails);
+            a.index.insert(key.clone(), 0);
+            a.uncounted.insert(0);
+            let (body, checks) = lower(&mut a, &key, kind, &flow, None).unwrap();
+            assert_eq!(checks.fails, fails);
+            lumen_codegen::verify::verify(&body).unwrap();
+            let args = if kind == Kind::Num { [1.5_f64.to_bits(), 2.0_f64.to_bits()] } else { [3, 4] };
+            let sum = if kind == Kind::Num { 3.5_f64.to_bits() } else { 7 };
+            assert_eq!(run(&body, &mut BufferEnv { mem: vec![] }, &[0, args[0], args[1]]).unwrap(), [0, sum]);
+        }
+    }
 
     #[test]
     fn only_a_body_that_repeats_or_allocates_and_gives_one_value_tries_its_own_twin() {
@@ -4246,6 +4445,49 @@ mod tests {
             let flows = m.functions.iter().map(Flow::of).collect::<Result<Vec<_>, _>>().unwrap();
             let a = Analysis::new(&m, &flows, &infer::module(&m));
             assert_eq!(a.iterators(0).contains_key(&0), !capture);
+        }
+    }
+
+    #[test]
+    fn a_suspension_keeps_an_iterator_private_unless_it_takes_the_iterator() {
+        for delegates in [false, true] {
+            let mut b = ir::Builder::new("steps", 1);
+            b.function().traits.generator = true;
+            let (it, v, has, got) = (b.reg(), b.reg(), b.reg(), b.reg());
+            let end = b.label();
+            b.emit(Op::Iterate { dst: it, src: 0, over: ir::Over::Values });
+            let head = b.here();
+            b.emit(Op::Next { dst: v, iterator: it, has });
+            b.branch(has, false, end);
+            b.emit(if delegates { Op::Delegate { dst: got, src: it } } else { Op::Yield { values: ir::Args::one(v), results: Results::one(got) } });
+            b.jump(head);
+            b.bind(end);
+            b.ret([v]);
+            let m = ir::Module { init: vec![0], functions: vec![b.finish().unwrap()], suspends: true, ..Default::default() };
+            let flows = [Flow::of(&m.functions[0]).unwrap()];
+            let a = Analysis::new(&m, &flows, &infer::module(&m));
+            assert_eq!(a.iterators(0).contains_key(&0), !delegates);
+        }
+    }
+
+    #[test]
+    fn a_numeric_call_knows_how_many_arguments_it_has_after_the_parameters() {
+        let mut b = ir::Builder::new("extras", 1);
+        b.function().traits.variadic = true;
+        let n = b.reg();
+        b.emit(Op::RestCount { dst: n });
+        b.ret([n]);
+        let m = ir::Module { init: vec![0], functions: vec![b.finish().unwrap()], rules: Rules::DOUBLE_NUMBERS, ..Default::default() };
+        let flows = [Flow::of(&m.functions[0]).unwrap()];
+        let mut a = Analysis::new(&m, &flows, &infer::module(&m));
+        for given in 1..4usize {
+            let key = Key { unit: 0, args: vec![Some(Kind::Num); given], project: false };
+            let flow = a.flow(0, Some(&key)).unwrap();
+            let (f, _) = lower(&mut a, &key, Kind::Num, &flow, None).unwrap();
+            lumen_codegen::verify::verify(&f).unwrap();
+            let mut env = BufferEnv { mem: vec![] };
+            let args = vec![3; 1 + given];
+            assert_eq!(run(&f, &mut env, &args).unwrap(), [0, ((given - 1) as f64).to_bits()]);
         }
     }
 

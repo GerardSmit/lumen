@@ -29,7 +29,7 @@ pub(super) struct Want {
 }
 
 impl Want {
-    const FIELD: Self = Self { space: Space::Field, call: false, bare: false, presence: false };
+    pub(super) const FIELD: Self = Self { space: Space::Field, call: false, bare: false, presence: false };
     const PRESENT: Self = Self { presence: true, ..Self::FIELD };
 }
 
@@ -668,7 +668,7 @@ impl Context {
 
     /// `on[key]` with the language's rules for absent keys.
     /// Whether nothing can intercept indexing with `hook` on this list or keyed array.
-    fn t_unhooked(&self, t: &Table, hook: Hook) -> bool {
+    pub(super) fn t_unhooked(&self, t: &Table, hook: Hook) -> bool {
         let absent = self.state().module.hooks.get(hook as usize).is_none_or(|h| *h == abi::NONE);
         absent || !self.rules().has(Rules::PROTOTYPE_FIELD) && t.proto.is_nil() && t.linear.is_empty()
     }
@@ -1119,7 +1119,7 @@ impl Context {
     fn t_grow(&self, on: &Value, key: &Value, hash: u64, value: Value) -> Res<Result<(), Value>> {
         let Some(kind) = on.read_table(|t| (t.fixed.is_none() && t.map.is_empty()).then_some(t.kind)) else { return Ok(Err(value)) };
         let spare = match kind.and_then(|k| self.t_root(k)) {
-            Some(root) => match Fixed::grown(root, FIRST_ROOM) {
+            Some(root) => match on.first_fields(root) {
                 Some(f) => Some(f),
                 None => return Ok(Err(value)),
             },
@@ -1197,9 +1197,11 @@ impl Context {
         &self, kind: u32, count: usize, r: &Regs, base: u32,
     ) -> Res<Option<Value>> {
         let Some(shape) = self.t_literal_shape(kind, count, r, base) else { return Ok(None) };
-        let mut table = self.fielded_table(kind, &shape, count)?;
+        // An object without fields yet mostly gets some.
+        let room = if count == 0 && kind == abi::OBJECT { FIRST_ROOM } else { count };
+        let mut table = self.fielded_table(kind, &shape, room)?;
         table.fill((0..count).map(|i| r.get(base + 2 * i as u32 + 1)));
-        self.new_boxed_table(table).map(Some)
+        self.new_fielded(table).map(Some)
     }
 
     /// Resolve the complete layout before reserving slots or cloning register values.
@@ -1215,7 +1217,7 @@ impl Context {
         }
         // name_hint checked the first key against its module constant. Only a layout
         // starting with that very key is installed here, so compare the remaining names.
-        if let Some((cached_kind, shape)) = first.literal.borrow().as_ref() {
+        for (cached_kind, shape) in first.literals.borrow().iter() {
             if *cached_kind == kind && shape.names.len() == count
                 && (1..count).all(|i| r.peek(key_at(i), |key| shape.names[i].same(key))) {
                 debug_assert!(r.peek(base, |key| shape.names[0].same(key)));
@@ -1227,7 +1229,7 @@ impl Context {
             let hint = if i == 0 { first } else { hint_at(i)? };
             shape = r.peek(key_at(i), |key| self.t_next_shape(&shape, key, hint))?;
         }
-        *first.literal.borrow_mut() = Some((kind, shape.clone()));
+        drop(keep_hint(&first.literals, (kind, shape.clone()), |_| false));
         Some(shape)
     }
 
@@ -1236,7 +1238,7 @@ impl Context {
     /// and a grown shape keeps the address used as the transition key.
     fn t_next_shape(&self, shape: &Rc<Shape>, name: &Value, hint: &NameHint) -> Option<Rc<Shape>> {
         let from = Rc::as_ptr(shape) as usize as u64;
-        if let Some((_, next)) = hint.step.borrow().as_ref().filter(|(at, _)| *at == from) {
+        if let Some((_, next)) = hint.steps.borrow().iter().find(|(at, _)| *at == from) {
             return Some(next.clone());
         }
         if shape.names.iter().enumerate().any(|(i, n)| {
@@ -1244,7 +1246,7 @@ impl Context {
                 && (n.same(name) || self.identical(n, name))
         }) { return None; }
         let next = shape.with(name, hint.hash)?;
-        *hint.step.borrow_mut() = Some((from, next.clone()));
+        drop(keep_hint(&hint.steps, (from, next.clone()), |(at, _)| *at == from));
         Some(next)
     }
 
@@ -1279,6 +1281,17 @@ impl Context {
         for name in names {
             let hash = self.hash(name).ok()?;
             shape = shape.with(name, hash)?;
+        }
+        Some(shape)
+    }
+
+    /// The shape an object gets by storing fields under `names`, each a name of the program, in this
+    /// order. None when one is anything else, a position, or there twice.
+    pub(in crate::managed::dynamic) fn t_shape_named(&self, names: &[Value]) -> Option<Rc<Shape>> {
+        let mut shape = self.t_root(abi::OBJECT)?.clone();
+        for name in names {
+            let (_, hint) = self.name_hint(name).filter(|_| super::keys::ordinary_name(name))?;
+            shape = self.t_next_shape(&shape, name, hint)?;
         }
         Some(shape)
     }
@@ -1344,7 +1357,7 @@ impl Context {
     /// closes in-place field stores. Refreshing the view invalidates the token, even if the
     /// layout and the receiver's address stay unchanged. Exhaustion leaves lookups uncached.
     #[cfg(target_pointer_width = "64")]
-    fn native_version(&self, on: &Value, absent: bool) -> Option<u32> {
+    pub(super) fn native_version(&self, on: &Value, absent: bool) -> Option<u32> {
         let mut payload = on.payload()?.borrow_mut();
         let Kind::Dynamic(Object::Table(t)) = &mut payload.kind else { return None };
         // A weak sweep can remove a property, never add one. Only the
@@ -1659,6 +1672,34 @@ impl Context {
         None
     }
 
+    /// Replace the value of the field `name` in its slot of the shape `on` has, where compiled code may
+    /// replace one itself: nothing else about the table changes then, so nothing is told. Gives the value back
+    /// otherwise. On a replaced value, gives the shape and the slot.
+    pub(super) fn t_store_slot(&self, on: &Value, name: &Value, value: Value) -> Result<(u64, u32), Value> {
+        let Some((_, hint)) = self.name_hint(name) else { return Err(value) };
+        let rules = self.rules();
+        if rules.has(Rules::FIELD_ROLES) || value.tag() == abi::HOLE || value.is_nil() && rules.has(Rules::NIL_REMOVES) { return Err(value); }
+        let mut value = Some(value);
+        let done = on.edit_table(|t| {
+            if t.direct.writes == 0 || !matches!(t.kind, abi::OBJECT | abi::MAP) || !owns(rules, t.kind, Space::Field, name) { return None; }
+            let names = &t.fixed.as_ref()?.shape.names;
+            let hinted = hint.field.get() as usize;
+            let at = if names.get(hinted).is_some_and(|n| n.same(name)) { hinted } else { names.iter().position(|n| n.same(name))? };
+            match t.replace_at(at, name, value.take()?) {
+                Ok(old) => {
+                    hint.field.set(at as u32);
+                    Some((old, (t.direct.shape, at as u32)))
+                }
+                Err(v) => { value = Some(v); None }
+            }
+        }).flatten();
+        match (done, value) {
+            // The old value goes outside the borrow.
+            (Some((old, site)), _) => { drop(old); Ok(site) }
+            (None, v) => Err(v.unwrap_or(Value::NIL)),
+        }
+    }
+
     /// Replace the plain own field `on.name`, for the constant `name`, where its hint points and
     /// the write goes straight to it. Gives the value back otherwise. On a replaced value, gives
     /// the shape and slot that every table of that shape holds the field in.
@@ -1675,7 +1716,7 @@ impl Context {
             && self.t_guard(on, abi::OBJECT) & (GUARD_WRITE | GUARD_MEMBERS) == 0;
         // The first field of a table that grows its fields from a root shape takes one more slot of it.
         let root = on.read_table(|t| (t.fixed.is_none() && t.map.is_empty()).then(|| self.t_root(t.kind)).flatten()).flatten();
-        let mut spare = root.filter(|_| adds).and_then(|root| Fixed::grown(root, FIRST_ROOM));
+        let mut spare = root.filter(|_| adds).and_then(|root| on.first_fields(root));
         let mut value = Some(value);
         let mut site = None;
         let done = on.with_table(|t| {
@@ -1720,48 +1761,51 @@ impl Context {
         }
     }
 
-    /// Add the field `name` to the object `on` in one step, where the last add of that name that
-    /// [`Context::t_add_known`] found plain went from the shape `on` has, to an object of the same
-    /// prototype, and nothing that add read changed since. The shape it led to holds the name, so
+    /// Add the field `name` to the object `on` in one step, where an add of that name went from the
+    /// shape `on` has, [`Context::t_add_known`] found one to an object of the same prototype plain,
+    /// and nothing that add read changed since. The shape it led to holds the name, so
     /// the one `on` has does not. Gives the value back otherwise. The store `site` learns the step.
     pub(super) fn t_add_step(&self, on: &Value, name: &Value, value: Value, site: Option<usize>) -> Result<(), Value> {
         let Some((_, hint)) = self.name_hint(name) else { return Err(value) };
-        let step = hint.step.borrow();
-        let Some((before, after)) = step.as_ref() else { return Err(value) };
-        let adds = hint.adds.borrow();
         let changes = table::changes();
-        if adds.1 || adds.0.is_nil() || adds.2 != changes || changes == u32::MAX || value.tag() == abi::HOLE {
-            return Err(value);
-        }
+        if changes == u32::MAX || value.tag() == abi::HOLE { return Err(value); }
         if value.is_nil() && self.rules().has(Rules::NIL_REMOVES) { return Err(value); }
+        let (steps, adds) = (hint.steps.borrow(), hint.adds.borrow());
+        if steps.is_empty() || adds.is_empty() { return Err(value); }
+        let (steps, adds) = (&steps[..], &adds[..]);
+        let root = self.t_root(abi::OBJECT);
+        // The table may start growing its fields with this one.
+        let mut first = root.filter(|root| steps.iter().any(|s| s.0 == Rc::as_ptr(root) as usize as u64)).and_then(|root| on.first_fields(root));
         let mut value = Some(value);
         let mut enlarged = None;
         let slot = on.add_to_table(|t| {
             let plain = t.kind == abi::OBJECT && t.flags & (CLOSED | READONLY | SEALED) == 0 && !t.frozen() && t.map.is_empty()
-                && t.hidden.is_empty() && t.weak == 0 && t.keys.is_nil() && t.proto.handle() == adds.0.handle();
+                && t.hidden.is_empty() && t.weak == 0 && t.keys.is_nil();
             if !plain { return None; }
-            match &t.fixed {
-                Some(f) if f.shape.address() == *before => {}
-                None => {
-                    let root = self.t_root(abi::OBJECT).filter(|root| Rc::as_ptr(root) as usize as u64 == *before)?;
-                    t.fixed = Some(Fixed::grown(root, FIRST_ROOM)?);
-                }
-                _ => return None,
-            }
+            let from = match &t.fixed {
+                Some(f) => f.shape.address(),
+                None => Rc::as_ptr(root?) as usize as u64,
+            };
+            let step = steps.iter().position(|s| s.0 == from)?;
+            let known = adds.iter().position(|(proto, closed, at)| {
+                !closed && *at == changes && !proto.is_nil() && proto.tag() == t.proto.tag() && proto.handle() == t.proto.handle()
+            })?;
+            if t.fixed.is_none() { t.fixed = Some(first.take()?); }
             let f = t.fixed.as_mut()?;
             let room = f.slots.capacity();
-            match f.append(after, value.take()?) {
+            match f.append(&steps[step].1, value.take()?) {
                 Ok(at) => {
                     if f.slots.capacity() != room { enlarged = Some(f.slots.capacity()); }
-                    Some(at)
+                    Some((at, step, known))
                 }
                 Err(v) => { value = Some(v); None }
             }
         });
-        let Some(slot) = slot else { return Err(value.unwrap_or(Value::NIL)) };
+        let Some((slot, step, known)) = slot else { return Err(value.unwrap_or(Value::NIL)) };
+        let ((before, after), proto) = (&steps[step], &adds[known].0);
         hint.field.set(slot as u32);
-        if let Some(room) = enlarged { self.note_room(&adds.0, room); }
-        if let Some(site) = site { self.keep_add(site, *before, after, &adds.0, changes); }
+        if let Some(room) = enlarged { self.note_room(proto, room); }
+        if let Some(site) = site { self.keep_add(site, *before, after, proto, changes); }
         Ok(())
     }
 
@@ -1770,6 +1814,7 @@ impl Context {
         let made = self.state().made.borrow();
         if let Some(m) = made.iter().find(|m| m.proto.same(proto)) {
             m.room.set(m.room.get().max(room.min(MAX_GROWN) as u32));
+            self.state().births.borrow_mut().forget(proto);
         }
     }
 
@@ -1780,7 +1825,15 @@ impl Context {
         let slots = after.names.len() as u32;
         if cfg!(not(target_pointer_width = "64")) || proto.is_nil() || before == 0 || slots == 0 || changes == u32::MAX { return; }
         let key = table::proto_key(proto);
-        let known = |s: &MethodSite| s.slot != 0 || s.shape == before && s.key == key && s.changes == changes;
+        let known = |s: &MethodSite| {
+            if s.slot != 0 { return true; }
+            if s.changes != changes || s.shape == 0 || s.function.word().aux == 0 { return false; }
+            // A site that adds to objects of several kinds keeps the step it has, but now and then
+            // takes another, so that one it never meets again does not stay.
+            let turn = self.state().other_adds.get().wrapping_add(1);
+            self.state().other_adds.set(turn);
+            s.shape == before && s.key == key || turn % 8 != 0
+        };
         if self.state().methods.borrow().get(site).is_some_and(known) { return; }
         let function = Value::plain(Word { tag: abi::NIL, aux: slots, bits: Rc::as_ptr(after) as usize as u64 });
         self.install_method(site, MethodSite { shape: before, key, function, changes, proto: proto.clone(), ..MethodSite::default() });
@@ -1805,14 +1858,17 @@ impl Context {
         }).flatten();
         let changes = table::changes();
         if changes == u32::MAX { return Err(value); }
-        let known = {
-            let seen = hint.adds.borrow();
-            !seen.0.is_nil() && seen.0.handle() == proto.handle() && seen.1 == closed && seen.2 == changes
-        };
+        // The count at which the add was found to be plain.
+        let mut checked = changes;
+        let known = hint.adds.borrow().iter().any(|seen| {
+            !seen.0.is_nil() && seen.0.tag() == proto.tag() && seen.0.handle() == proto.handle() && seen.1 == closed && seen.2 == changes
+        });
         if !known {
             if !matches!(self.t_plain_add(on, name), Ok(true)) || !self.t_watch_classes(on) { return Err(value); }
-            let old = hint.adds.replace((proto, closed, table::changes()));
-            drop(old);
+            checked = table::changes();
+            let new = (proto.clone(), closed, checked);
+            // An entry of another count holds no more.
+            drop(keep_hint(&hint.adds, new, |seen| seen.0.handle() == proto.handle() && seen.1 == closed || seen.2 != changes));
         }
         let mut value = value;
         if !(value.is_nil() && self.rules().has(Rules::NIL_REMOVES)) {
@@ -1821,11 +1877,8 @@ impl Context {
                     if !closed {
                         let after = on.read_table(|t| t.fixed.as_ref().map(|f| f.shape.share())).flatten();
                         if let (Some(before), Some(after)) = (before, after) {
-                            if let Some(site) = site {
-                                let adds = hint.adds.borrow();
-                                self.keep_add(site, before, &after, &adds.0, adds.2);
-                            }
-                            drop(hint.step.replace(Some((before, after))));
+                            if let Some(site) = site { self.keep_add(site, before, &after, &proto, checked); }
+                            drop(keep_hint(&hint.steps, (before, after), |step| step.0 == before));
                         }
                     }
                     return Ok(Ok(()));
@@ -2808,10 +2861,7 @@ fn site_key(t: &Table, on: &Value) -> Option<(u64, Option<Handle>)> {
 }
 
 /// Mark `t` so that its changes count in [`table::changes`]. Marking is no change.
-/// The slots a table that starts growing its fields gets room for, so the next few need no new room.
-const FIRST_ROOM: usize = 4;
-
-fn watch_table(t: &Value) {
+pub(super) fn watch_table(t: &Value) {
     if t.read_table(|t| t.flags & table::WATCHED == 0) == Some(true) {
         t.adjust_table(|t| t.flags |= table::WATCHED);
     }

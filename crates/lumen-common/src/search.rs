@@ -79,6 +79,11 @@ pub fn memrchr3(a: u8, b: u8, c: u8, hay: &[u8]) -> Option<usize> {
     memchr::memrchr3(a, b, c, hay)
 }
 
+/// Every index of `b` in `hay`.
+pub fn places(b: u8, hay: &[u8]) -> impl Iterator<Item = usize> + '_ {
+    memchr::memchr_iter(b, hay)
+}
+
 /// Where `needle` occurs in `hay`, each time behind the end of the one before. An empty one is everywhere.
 pub fn matches<'a>(hay: &'a [u8], needle: &'a [u8]) -> impl Iterator<Item = usize> + 'a {
     memchr::memmem::find_iter(hay, needle)

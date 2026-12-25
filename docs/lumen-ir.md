@@ -15,6 +15,10 @@ Lumen IR. Everything after it is written once and cannot tell which language a p
 |---|---|
 | Format, builder, checks, printing | `crates/lumen-vm/src/ir/` |
 | Passes for every output (types, unset variables, constants, dead code) | `crates/lumen-vm/src/ir/infer.rs`, `assigned.rs`, `opt.rs` |
+| Bodies of functions and generators in place of their calls | `crates/lumen-vm/src/ir/inline.rs`, `generators.rs`, `splice.rs` |
+| Parts of tables, closures and cells in registers | `crates/lumen-vm/src/ir/scalars.rs` |
+| What registers are expected to hold, without a promise | `crates/lumen-vm/src/ir/expect.rs` |
+| Uses of the library that are known before the program runs | `crates/lumen-vm/src/ir/spaces.rs`, `resolve.rs` |
 | IR to bytecode, for the interpreter and the JIT | `crates/lumen-vm/src/ir/encode.rs`, `encode/` |
 | Frontends | `crates/lumen-{js,py,luau,gdscript,pascal}/src/ir/` |
 | IR to LLVM IR | `crates/lumen-vm/src/bytecode/jit/llvm/dynamic/` |
@@ -88,10 +92,10 @@ Branch targets are positions in `code`. While a function is written, they are la
 | Values | `Const` `Copy` `Clear` |
 | Shared variables | `NewCell` `GetCell` `SetCell` `GetCapture` `GetCapturedCell` `SetCapturedCell` `Closure` |
 | Globals | `GetGlobal` `SetGlobal` |
-| Arithmetic | `Binary` `Negate` `Invert` `Truth` `Compare` `IsKind` `Convert` `Increment` `Length` `Concat` `Format` |
+| Arithmetic | `Binary` `Negate` `Invert` `Truth` `Compare` `IsKind` `RunsNative` `Convert` `Increment` `Length` `Concat` `Format` |
 | Access | `GetIndex` `SetIndex` `GetField` `SetField` `GetPath` `GetHostField` `GetPrivate` `SetPrivate` `Method` `Delete` `Contains` `GetSlice` `SetSlice` `GetParent` `Define` `Accessor` |
 | Containers and objects | `New` `NewObject` `NewClass` `NewSized` `NewFilled` `NewRepeated` `UseLayout` `Append` `Extend` `SetRun` `CopyValue` `GetPrototype` `SetPrototype` `InstanceOf` |
-| Calls | `Call` `TailCall` `CallList` `Construct` `Return` `Varargs` `RestList` `ArgCount` `NewTarget` `Running` |
+| Calls | `Call` `TailCall` `CallList` `Construct` `Initialize` `Return` `Varargs` `RestList` `ArgCount` `RestCount` `NewTarget` `Running` |
 | Loops | `ForPrep` `ForLoop` `ForInPrep` `ForInNext` `ForInLoop` `Iterate` `Next` `Unpack` `CloseIterator` `IterateAsync` `NextAsync` `CloseAsync` |
 | Errors | `Throw` `Fail` `CheckSet` `Enter` `Leave` |
 | Lifetime | `Release` |
@@ -111,7 +115,9 @@ and adds no copy when they already are.
 integers inline, the rest and every overflow in the runtime). `NewTarget` reads the class whose
 construction entered the function; only functions that contain it keep it in their frame, and nested
 ordinary calls see NIL. `Running` reads the function that runs: one that calls itself through a name that
-nothing assigns needs no capture for that, and so no cell and no cycle. `Define` stores an own property without setters or prototypes; with
+nothing assigns needs no capture for that, and so no cell and no cycle. `Initialize` runs the initializer
+that a class itself holds on an object there is already, with the arguments in registers. It may decline: `ran` is
+false then, nothing happened, and the frontend's general code follows. Bytecode always declines. `Define` stores an own property without setters or prototypes; with
 `enumerable: false`, iteration and key listing skip it. `IterateAsync`, `NextAsync` and `CloseAsync`
 need an asynchronous function and suspend through the same `Await` as every other wait: an
 asynchronous generator is its own iterator, `Hook::IterateAsync` names the iterator of other objects
@@ -560,6 +566,19 @@ compared with a constant tag.
   returned, joined with another one, or a name that reflection can reach) makes its parameters unknown. A call
   of a function that has not returned yet continues nowhere, so a recursive function finds the type of its own
   result.
+- It follows captured variables whose every store is known (`ir/settled.rs`). A cell or a capture by value holds
+  the join of all that is stored in it: a type, a namespace or a library function. A variable that only ever
+  holds closures of one function has that function, and one that holds one constant is replaced by it
+  (`settled::constants`) where nobody can see it unset. A function whose returns all give closures of one
+  function gives its callers that function.
+- It follows the declared library (`ir/spaces.rs`): namespaces, library functions and constants, through
+  registers, captured variables and globals that are stored once. A name counts as unchanged while nothing is
+  stored under it. A namespace is known while it is only read and stored to by constant names, called,
+  constructed, tested or compared by identity, or the receiver of a call that does nothing with it. Any other
+  use (passed, stored, returned, a computed name, joined with another value that is still read) makes all its
+  names unknown. The table of the globals is such a namespace: whoever gets it out of sight can change every
+  global. `Types::library` lists the operations that read or run something known, and `library_type` gives
+  the results of library functions.
 - Integer arithmetic is `Any` under the rules that promote on overflow. Whether other integers overflow is
   not a question of types: operations that can raise an error are never taken as pure.
 - A module that cannot be analyzed within its limits gets no types. A function with more than 100000
@@ -583,6 +602,56 @@ elsewhere (a branch target or a handler), and writes of registers that a debugge
 | Copy propagation | A scalar operand reads the original of a copy, when the copy has no type of its own that the original lacks |
 | Typed forms | `Binary` of `Add` or `Sub` with a small whole constant on an `Int`, `Int32` or `Num` of the same kind is `Op::Increment`. `Truth` of a `Bool` and `Convert` to its own type are `Copy` |
 | Dead operations | An operation without effects whose results are never read goes. Only constants, copies, closures and cells, and arithmetic, comparison and conversion on operands whose types make them unable to fail |
+
+`ir/walks.rs` comes first when `Module::declare` runs. A call of a declared method that calls a function for each
+element (`ListFind`, `ListMap`, `ListReduce`, `MapForEach`, ...) becomes a loop with an ordinary call in it when the
+function is known. `RunsNative` tests before the loop that the receiver is an ordinary container and the method
+that of the library; otherwise the call happens as it was written. This is for operations that follow
+`LIVE_CALLBACK_ITEMS`. `ir/splice.rs` has what this and the next passes share to put code in the place of an operation.
+
+`ir/arguments.rs` settles missing and extra arguments next. A call known to run one
+function passes the constant defaults of the arguments it lacks. A function that only reads the length and
+elements at known positions of its `RestList` reads them with `RestCount` and `Varargs` instead.
+
+`ir/inline.rs` runs the bodies of functions in place of their calls, for native output, a few rounds with
+`ir/resolve.rs` between them. It takes calls whose callee `infer` proves, or for which `ir/expect.rs` expects one
+function. `Op::IsClosure` asks whether that one is there, and the ordinary call is kept for any other. Where
+nothing else can be there, neither is needed. The body gets registers of its own, returns become jumps, and what
+its frame would have let go of is cleared at the end. A captured variable is that of the caller, when both have the
+same one. A variable that exists once in the whole program is captured by the caller too. Others are read out of
+the closure with `Op::CaptureOf`. Functions that look at their call, suspend, call themselves, or whose frames an
+exception shows stay calls. `ir/splice.rs` writes copied bodies, for `ir/generators.rs` too.
+
+`ir/scalars.rs` runs after each of these rounds and once more before `Module::fit`. A table with fixed names, a list of a
+fixed length, a closure or a cell that a function makes and that only operations on known parts of it use is
+not made: each register that holds one gets a register for each part. Stores need to know exactly which registers
+hold the same one, and a read needs a part that is there on every path, so that nothing inherited can answer. A table
+whose last use on some path is anything else is made there. Tests for nil, a kind or a known closure on what the function
+made are settled, also when it stays.
+
+`ir/resolve.rs` runs for native output, on the whole program after captured variables are copied into closures. A
+read of an unchanged constant becomes `Const`, and a call of a known library function with fixed arguments and at
+most one result becomes `Op::Library` with the same arguments (`Truth`, `Copy` or `New` where that is all it does),
+without the receiver, which such a function does not get. Constructions go the same way. Functions that enter code
+they are given stay calls. The lookups that then nobody reads go. A new library function that needs nothing from
+its call site is added to `stands_alone` there, and its result to `library_type`.
+
+`Op::Library` on numbers is computed in place, by one implementation (`native::computed` says for which kinds,
+`Numbers::primitive_value` how) in the general body, the typed body and the numeric twins. The general body tests
+the tags it does not know and asks the service otherwise.
+
+`ir/generators.rs` follows. Where a loop, a list being built or an assignment to several registers is all that
+steps through the result of a call known to run one generator, the body of the generator runs in the function
+itself: its registers get places there, one more register says where it goes on, and a yield is a jump to what
+follows the step. The body must read nothing about its call or its closure, show in no trace, and have no
+handler where it yields, so that closing it runs none of its code.
+
+`ir/expect.rs` runs for native output, on the final code. It adds to `Types` what `infer` cannot prove:
+`Types::expected(instruction, register)` before an instruction that reads the register, and
+`Types::expected_after(instruction, register)` for one that writes it. These are guesses that can be wrong, so
+the lowering tests the value and does the usual thing otherwise. A field is known by its name alone, elements by
+the place that makes the container, and calls by the functions that reach the callee through fields, variables
+and library functions. What none of that tells is a number when it is next used as one.
 
 `ir/specialize.rs` uses what functions expect. `Module::declare` runs it for native output. The code of a
 function becomes two copies on the same registers: the first one compares `TagOf` of the register with the tag
@@ -639,9 +708,9 @@ instruction for such an operation. `releases` says that a value goes as soon as 
 Operations with no core instruction, which every language has to write through `Target::operation`:
 `Invert`, `Convert`, `Increment`, `Format`, `Delete`, `Contains`, `GetSlice`, `SetSlice`, `GetParent`, `Define`,
 `Accessor`, `GetPath`, `GetHostField`, `GetPrivate`, `SetPrivate`, `New`, `NewSized`, `NewObject`, `NewClass`, `UseLayout`, `NewFilled`, `NewRepeated`, `Append`, `Extend`, `SetRun`,
-`CopyValue`, `GetPrototype`, `SetPrototype`, `InstanceOf`, `CallList`, `Construct`, `RestList`, `ArgCount`,
+`CopyValue`, `GetPrototype`, `SetPrototype`, `InstanceOf`, `CallList`, `Construct`, `RestList`, `ArgCount`, `RestCount`,
 `NewTarget`, `Iterate`, `Next`, `Unpack`, `CloseIterator`, `IterateAsync`, `NextAsync`, `CloseAsync`, `Throw`,
-`Fail`, `CheckSet`, `Await`, `Delegate`, `Library`, `BranchNil`, `BranchGiven`, an unproven `Typed`, and these forms of
+`Fail`, `CheckSet`, `Await`, `Delegate`, `Library`, `BranchNil`, `BranchGiven`, `RunsNative`, an unproven `Typed`, and these forms of
 core operations: `Call` and `TailCall` with a receiver, `GetCell` with `unset`, `GetGlobal` with `optional`, `Binary` of a
 bitwise operator, `Compare` and `BranchCompare` of `Same` and `Strict`. `Binary { in_place }` is written as the
 ordinary instruction; a language that needs the difference finds it through `Placed::main`.

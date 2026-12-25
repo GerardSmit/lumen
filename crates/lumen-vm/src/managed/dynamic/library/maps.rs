@@ -15,6 +15,43 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
     }
 }
 
+impl Context {
+    /// Run the method of a map or set in register 1 on the receiver in register 0 and the arguments
+    /// from register 2, when that calls nothing of the program. The caller matched the number of
+    /// arguments. False, with nothing changed, when the general call has to do it.
+    pub(in crate::managed::dynamic) fn entry_method(&self, r: &Regs, c: u32) -> bool {
+        use Intrinsic as I;
+        let want = c & (abi::RECEIVER - 1);
+        let native = r.word(1);
+        if native.tag != abi::NATIVE || c & abi::RECEIVER == 0 || !matches!(want, 1 | 2) { return false; }
+        let is = |id: I| native.bits == abi::NATIVE_METHOD | id as u64;
+        let changes = |old: Option<Value>| {
+            // Letting go of what was there may run guest code, so no register is borrowed here.
+            let on = old.is_some().then(|| r.get(0));
+            drop(old);
+            on
+        };
+        let value = if is(I::MapGet) {
+            r.peek(0, |on| r.peek(2, |k| self.t_quick_entry(on, k, |v| v.cloned()))).map(|v| v.map_or(Value::NIL, unhole))
+        } else if is(I::MapHas) {
+            r.peek(0, |on| r.peek(2, |k| self.t_quick_has(on, k))).map(Value::bool)
+        } else if is(I::MapSet) {
+            changes(r.peek(0, |on| r.peek(2, |k| r.peek(3, |v| self.t_quick_set(on, k, v)))))
+        } else if is(I::SetAdd) {
+            changes(r.peek(0, |on| r.peek(2, |v| self.t_quick_store(on, v, &Value::bool(true)))))
+                .map(|on| if self.rules().has(Rules::NIL_MUTATORS) { Value::NIL } else { on })
+        } else if is(I::MapDelete) {
+            r.peek(0, |on| r.peek(2, |k| self.t_quick_remove(on, k)))
+                .map(|found| if self.rules().has(Rules::NIL_MUTATORS) { Value::NIL } else { Value::bool(found) })
+        } else {
+            None
+        };
+        let Some(value) = value else { return false };
+        r.set(1, if want == 2 { value } else { Value::NIL });
+        true
+    }
+}
+
 fn visit(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
     use Intrinsic as I;
     let m = arg(args, 0);
@@ -37,6 +74,16 @@ fn visit(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         out
     };
     let function = arg(args, 1);
+    if entries.len() > 1 {
+        let all = ctx.repeated(&function, &Value::NIL, 2, |calls| {
+            for (key, value) in &entries {
+                let result = calls.call(&[key, value])?;
+                if !result.is_nil() { return Ok(result); }
+            }
+            Ok(Value::NIL)
+        });
+        if let Some(done) = all { return done; }
+    }
     for (key, value) in entries {
         let result = ctx.call_free(&function, alloc::vec![key, value])?;
         if !result.is_nil() { return Ok(result); }
@@ -46,7 +93,7 @@ fn visit(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
 
 /// The key and value of one entry as an iterator yields it.
 pub(super) fn entry(ctx: &Context, v: &Value) -> Res<(Value, Value)> {
-    let two = with_items(v, |items| (items.len() >= 2).then(|| (items[0].clone(), items[1].clone()))).flatten();
+    let two = read_items(v, |items| (items.len() >= 2).then(|| (items[0].clone(), items[1].clone()))).flatten();
     match two {
         Some(pair) => Ok(pair),
         None if ctx.rules().has(Rules::ITERABLES_ONLY) => {
@@ -65,6 +112,8 @@ pub(super) fn entry(ctx: &Context, v: &Value) -> Res<(Value, Value)> {
 
 /// The entries of a map, or the pairs of any other iterable.
 pub(super) fn pairs(ctx: &Context, v: &Value) -> Res<Vec<(Value, Value)>> {
+    if let Some(fields) = ctx.t_plain_fields(v) { return fields; }
+    if let Some(pairs) = hashed_pairs(ctx, v)? { return Ok(pairs); }
     let items = if matches!(v.table_kind(), Some(abi::MAP | abi::OBJECT)) {
         drain(ctx, &ctx.iterate_own(v, 2)?)?
     } else {
@@ -76,12 +125,44 @@ pub(super) fn pairs(ctx: &Context, v: &Value) -> Res<Vec<(Value, Value)>> {
     Ok(out)
 }
 
+/// The entries of a map without a sequence part, without making a pair of each. None when an iterator
+/// has to give them.
+fn hashed_pairs(ctx: &Context, map: &Value) -> Res<Option<Vec<(Value, Value)>>> {
+    if map.read_table(|t| t.kind == abi::MAP && t.items.is_empty()) != Some(true) { return Ok(None); }
+    let mut out: Vec<(Value, Value)> = Vec::new();
+    let mut last = Value::NIL;
+    loop {
+        match ctx.t_next_pair(map, &last)? {
+            // The search for the next entry starts over at NIL, so that as a key ends this.
+            Some(Some((key, _))) if key.is_nil() => return Ok(None),
+            Some(Some((key, value))) => {
+                last = key.clone();
+                ctx.push(&mut out, (key, value))?;
+            }
+            Some(None) => return Ok(Some(out)),
+            None => return Ok(None),
+        }
+    }
+}
+
+/// Store an entry of a map or set by the default rules.
+fn put(ctx: &Context, on: &Value, key: Value, value: Value) -> Res<()> {
+    match ctx.t_quick_store(on, &key, &value) {
+        Some(old) => { drop(old); Ok(()) }
+        None => ctx.raw_set(on, key, value),
+    }
+}
+
+fn holds(ctx: &Context, set: &Value, v: &Value) -> Res<bool> {
+    match ctx.t_quick_has(set, v) { Some(found) => Ok(found), None => ctx.contains(set, v) }
+}
+
 fn new_empty(ctx: &Context, kind: u32) -> Res<Value> {
     ctx.new_list(kind, Vec::new())
 }
 
 fn add(ctx: &Context, set: &Value, v: Value) -> Res<()> {
-    ctx.raw_set(set, v, Value::bool(true))
+    put(ctx, set, v, Value::bool(true))
 }
 
 fn new_set(ctx: &Context, items: Vec<Value>) -> Res<Value> {
@@ -128,7 +209,7 @@ fn read(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         I::MapCopy => {
             if m.table_kind() == Some(abi::SET) { return new_set(ctx, snapshot(ctx, &m)?); }
             let copy = new_empty(ctx, abi::MAP)?;
-            for (k, v) in pairs(ctx, &m)? { ctx.raw_set(&copy, k, v)?; }
+            for (k, v) in pairs(ctx, &m)? { put(ctx, &copy, k, v)?; }
             Ok(copy)
         }
         I::MapFrom => {
@@ -138,10 +219,10 @@ fn read(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             if m.table_kind() != Some(abi::MAP) && iterates {
                 for item in snapshot(ctx, &m)? {
                     let (k, v) = entry(ctx, &item)?;
-                    ctx.raw_set(&map, k, v)?;
+                    put(ctx, &map, k, v)?;
                 }
             } else {
-                for (k, v) in pairs(ctx, &m)? { ctx.raw_set(&map, k, v)?; }
+                for (k, v) in pairs(ctx, &m)? { put(ctx, &map, k, v)?; }
             }
             Ok(map)
         }
@@ -161,17 +242,43 @@ fn write(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         }
         I::MapDelete => Ok(Value::bool(ctx.remove(&m, &arg(args, 1))?.is_some())),
         I::MapClear => {
-            for k in drain(ctx, &ctx.iterate(&m, 1)?)? { ctx.remove(&m, &k)?; }
+            for k in drain(ctx, &ctx.iterate(&m, 1)?)? {
+                if ctx.t_quick_remove(&m, &k).is_none() { ctx.remove(&m, &k)?; }
+            }
             give(ctx, Vec::new())
         }
         I::MapForEach => {
             let f = arg(args, 1);
+            // Entries that the function adds or removes meanwhile count.
+            if ctx.rules().has(Rules::LIVE_CALLBACK_ITEMS) {
+                if let Some(it) = ctx.iterate_entries(&m)? {
+                    let walk = |visit: &dyn Fn(&Value, &Value) -> Res<Value>| -> Res<Value> {
+                        while let Some(item) = ctx.advance(&it)? {
+                            let (k, v) = entry(ctx, &item)?;
+                            visit(&k, &v)?;
+                        }
+                        Ok(Value::NIL)
+                    };
+                    let given = super::accepted(ctx, &f, 3);
+                    let all = ctx.repeated(&f, &Value::NIL, given, |calls| walk(&|k, v| calls.call(&[v, k, &m][..given])));
+                    if let Some(done) = all { return done; }
+                    return walk(&|k, v| call_with(ctx, &f, &[v.clone(), k.clone(), m.clone()]));
+                }
+            }
             // The key of a member of a set is the member.
             let entries: Vec<(Value, Value)> = if m.table_kind() == Some(abi::SET) {
                 snapshot(ctx, &m)?.into_iter().map(|v| (v.clone(), v)).collect()
             } else {
                 pairs(ctx, &m)?
             };
+            if entries.len() > 1 {
+                let given = super::accepted(ctx, &f, 3);
+                let all = ctx.repeated(&f, &Value::NIL, given, |calls| {
+                    for (k, v) in &entries { calls.call(&[v, k, &m][..given])?; }
+                    Ok(Value::NIL)
+                });
+                if let Some(done) = all { return done; }
+            }
             for (k, v) in entries { call_with(ctx, &f, &[v, k, m.clone()])?; }
             Ok(Value::NIL)
         }
@@ -227,7 +334,7 @@ fn sets(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
                 let other = as_set(ctx, other)?;
                 let mut kept = Vec::new();
                 for v in items {
-                    if ctx.contains(&other, &v)? == keep { ctx.push(&mut kept, v)?; }
+                    if holds(ctx, &other, &v)? == keep { ctx.push(&mut kept, v)?; }
                 }
                 items = kept;
             }
@@ -238,17 +345,17 @@ fn sets(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             let (left, right) = (as_set(ctx, &a)?, as_set(ctx, &b)?);
             let out = new_empty(ctx, abi::SET)?;
             for v in snapshot(ctx, &left)? {
-                if !ctx.contains(&right, &v)? { add(ctx, &out, v)?; }
+                if !holds(ctx, &right, &v)? { add(ctx, &out, v)?; }
             }
             for v in snapshot(ctx, &right)? {
-                if !ctx.contains(&left, &v)? { add(ctx, &out, v)?; }
+                if !holds(ctx, &left, &v)? { add(ctx, &out, v)?; }
             }
             Ok(out)
         }
         I::SetIsSubset => {
             let other = as_set(ctx, &arg(args, 1))?;
             for v in snapshot(ctx, &a)? {
-                if !ctx.contains(&other, &v)? { return Ok(Value::bool(false)); }
+                if !holds(ctx, &other, &v)? { return Ok(Value::bool(false)); }
             }
             Ok(Value::bool(true))
         }
@@ -260,6 +367,64 @@ fn sets(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
 mod tests {
     use super::*;
     use crate::managed::dynamic::image::tests::with_names;
+
+    #[test]
+    fn pairs_of_a_map_come_in_order_also_with_an_absent_key() {
+        let rules = Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
+            .with(Rules::DOUBLE_NUMBERS).with(Rules::NUMERIC_KEYS_UNIFY);
+        with_names(rules, &[], |ctx| {
+            let map = new_empty(ctx, abi::MAP).unwrap();
+            for i in [3, 1, 2] { put(ctx, &map, Value::num(f64::from(i)), Value::int(i64::from(i))).unwrap(); }
+            let keys = |map: &Value| pairs(ctx, map).unwrap().iter().map(|(k, _)| k.word()).collect::<Vec<_>>();
+            let expected = [3.0, 1.0, 2.0].map(Word::num);
+            assert!(hashed_pairs(ctx, &map).unwrap().is_some());
+            assert_eq!(keys(&map), expected);
+            put(ctx, &map, Value::NIL, Value::int(9)).unwrap();
+            assert!(hashed_pairs(ctx, &map).unwrap().is_none());
+            assert_eq!(keys(&map).len(), 4);
+            call(ctx, Intrinsic::MapClear, core::slice::from_ref(&map)).unwrap();
+            assert_eq!(ctx.length(&map).unwrap(), 0);
+        });
+    }
+
+    #[test]
+    fn methods_of_entries_run_in_registers_or_change_nothing() {
+        use Intrinsic as I;
+        let rules = Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
+            .with(Rules::DOUBLE_NUMBERS).with(Rules::NUMERIC_KEYS_UNIFY);
+        with_names(rules, &[], |ctx| {
+            let run = |on: &Value, id: I, c: u32, args: [Value; 2]| {
+                let [k, v] = args;
+                let mut cells = [on.clone(), Value::native_method(id as u32), k, v];
+                // SAFETY: the cells outlive the call.
+                let r = unsafe { Regs::new(cells.as_mut_ptr().cast()) };
+                let ran = ctx.entry_method(&r, c);
+                let left = r.get(1);
+                if ran { Some(left) } else { assert_eq!(left.word(), Value::native_method(id as u32).word()); None }
+            };
+            let c = abi::RECEIVER | 2;
+            let (map, set) = (new_empty(ctx, abi::MAP).unwrap(), new_empty(ctx, abi::SET).unwrap());
+            for i in 0..20 {
+                let n = f64::from(i);
+                assert!(run(&map, I::MapSet, c, [Value::num(n), Value::num(n + 0.5)]).unwrap().same(&map));
+                assert!(run(&set, I::SetAdd, c, [Value::num(n), Value::NIL]).unwrap().same(&set));
+            }
+            assert_eq!(run(&map, I::MapGet, c, [Value::num(7.0), Value::NIL]).unwrap().word(), Word::num(7.5));
+            assert!(run(&map, I::MapGet, c, [Value::num(7.5), Value::NIL]).unwrap().is_nil());
+            assert_eq!(run(&map, I::MapHas, c, [Value::num(-0.0), Value::NIL]).unwrap().as_bool(), Some(true));
+            for found in [true, false] {
+                assert_eq!(run(&set, I::MapDelete, c, [Value::num(3.0), Value::NIL]).unwrap().as_bool(), Some(found));
+            }
+            assert!(run(&set, I::MapHas, abi::RECEIVER | 1, [Value::num(4.0), Value::NIL]).unwrap().is_nil());
+            // Another convention, receiver, key or function is for the general call.
+            assert!(run(&map, I::MapGet, 2, [Value::num(7.0), Value::NIL]).is_none());
+            assert!(run(&map, I::MapGet, abi::RECEIVER, [Value::num(7.0), Value::NIL]).is_none());
+            assert!(run(&Value::num(1.0), I::MapGet, c, [Value::num(7.0), Value::NIL]).is_none());
+            assert!(run(&map, I::MapGet, c, [Value::HOLE, Value::NIL]).is_none());
+            assert!(run(&map, I::MapSet, c, [Value::num(1.0), Value::HOLE]).is_none());
+            assert!(run(&map, I::MapSize, c, [Value::NIL, Value::NIL]).is_none());
+        });
+    }
 
     #[test]
     fn maps_are_made_from_iterables_of_objects() {

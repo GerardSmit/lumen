@@ -1,0 +1,444 @@
+//! The begin of a construction without the runtime: the instance is made from the image that an [`abi::Birth`] has of
+//! it, and the activation of the initializer is pushed with the instance and the arguments. For an object that is
+//! there already only the second. Nothing changes before all that can fail was looked at.
+use super::body::{borrowed, found};
+use super::direct;
+use crate::aot_abi::dynamic as abi;
+use crate::bytecode::jit::emit;
+use lumen_codegen::{BinaryOp as Bin, Block, ConvOp, FunctionBuilder, IntCC, MemKind, Type, Value};
+use std::mem::{offset_of, size_of};
+
+/// Where a construction begins: the header of the call stack with its top and depth, and the registers of the caller
+/// with the number of the one before the `count` arguments.
+pub(super) struct At {
+    pub stack: Value,
+    pub regs: Value,
+    pub a: Value,
+    pub top: Value,
+    pub depth: Value,
+    pub count: u32,
+}
+
+const TAG: i32 = abi::TAG_OFFSET as i32;
+const AUX: i32 = abi::AUX_OFFSET as i32;
+const BITS: i32 = abi::BITS_OFFSET as i32;
+
+fn field(offset: usize) -> i32 { offset as i32 }
+
+fn word_at(b: &mut FunctionBuilder<'_>, regs: Value, r: Value) -> Value {
+    let wide = b.convert(ConvOp::Uext, Type::I64, r);
+    b.scaled_addr(regs, wide, i64::from(abi::WORD_BYTES))
+}
+
+fn put_object(b: &mut FunctionBuilder<'_>, at: Value, object: Value) {
+    let (tag, none) = (b.iconst(Type::I32, i64::from(abi::REF)), b.iconst(Type::I32, 0));
+    b.store(MemKind::I32, at, tag, TAG);
+    b.store(MemKind::I32, at, none, AUX);
+    b.store(MemKind::I64, at, object, BITS);
+}
+
+/// The record of the function with the number `which` and the top of the stack above its registers, where it takes
+/// an object with the arguments and there is room for its activation.
+fn fits(b: &mut FunctionBuilder<'_>, at: &At, which: Value, miss: Block) -> (Value, Value) {
+    let callees = b.load(MemKind::I64, at.stack, field(offset_of!(abi::CallStack, callees)));
+    let callee = b.scaled_addr(callees, which, size_of::<abi::Callee>() as i64);
+    let given = b.iconst(Type::I32, i64::from(at.count + 1));
+    let size = b.load(MemKind::I64U32, callee, field(offset_of!(abi::Callee, size)));
+    let next = b.binary(Bin::Iadd, at.top, size);
+    let end = b.load(MemKind::I64, at.stack, field(offset_of!(abi::CallStack, end)));
+    let room = b.load(MemKind::I64, at.stack, field(offset_of!(abi::CallStack, room)));
+    let mut tests = vec![direct::accepts(b, callee, given), b.icmp(IntCC::Ule, next, end), b.icmp(IntCC::Ult, at.depth, room)];
+    let first = word_at(b, at.regs, at.a);
+    let hole = b.iconst(Type::I32, i64::from(abi::HOLE));
+    for i in 1..=at.count {
+        let tag = b.load(MemKind::I32, first, (i * abi::WORD_BYTES) as i32 + TAG);
+        tests.push(b.icmp(IntCC::Ne, tag, hole));
+    }
+    let all = emit::all(b, &tests);
+    b.guard(all, miss);
+    (callee, next)
+}
+
+/// Push the activation of the function `which`, whose closure is the word `(head, bits)`, for the construction of the
+/// class in `target`, which owns that word. `object` has an owner for its register already.
+fn push(b: &mut FunctionBuilder<'_>, at: &At, next: Value, which: Value, (head, bits): (Value, Value), target: (Value, Value), object: Value) {
+    let frames = b.load(MemKind::I64, at.stack, field(offset_of!(abi::CallStack, frames)));
+    let frame = b.scaled_addr(frames, at.depth, size_of::<abi::Frame>() as i64);
+    let reference = b.iconst(Type::I32, i64::from(abi::REF));
+    direct::retain(b, reference, bits);
+    let (function, class) = (field(offset_of!(abi::Frame, function)), field(offset_of!(abi::Frame, target)));
+    b.store(MemKind::I64, frame, head, function);
+    b.store(MemKind::I64, frame, bits, function + BITS);
+    b.store(MemKind::I64, frame, target.0, class);
+    b.store(MemKind::I64, frame, target.1, class + BITS);
+    let (base, info) = (b.convert(ConvOp::Wrap, Type::I32, at.top), b.convert(ConvOp::Wrap, Type::I32, which));
+    let (given, none) = (b.iconst(Type::I32, i64::from(at.count + 1)), b.iconst(Type::I32, 0));
+    for (offset, value) in [
+        (offset_of!(abi::Frame, base), base), (offset_of!(abi::Frame, varargs), none), (offset_of!(abi::Frame, given), given),
+        (offset_of!(abi::Frame, info), info), (offset_of!(abi::Frame, dest), none), (offset_of!(abi::Frame, want), none),
+    ] {
+        b.store(MemKind::I32, frame, value, field(offset));
+    }
+    let one = b.iconst(Type::I64, 1);
+    let deeper = b.binary(Bin::Iadd, at.depth, one);
+    b.store(MemKind::I64, at.stack, deeper, field(offset_of!(abi::CallStack, depth)));
+    b.store(MemKind::I64, at.stack, next, field(offset_of!(abi::CallStack, top)));
+
+    let cells = b.load(MemKind::I64, at.stack, field(offset_of!(abi::CallStack, cells)));
+    let own = b.scaled_addr(cells, at.top, i64::from(abi::WORD_BYTES));
+    put_object(b, own, object);
+    let first = word_at(b, at.regs, at.a);
+    for i in 1..=at.count {
+        let offset = (i * abi::WORD_BYTES) as i32;
+        let (tag, head, bits) = (b.load(MemKind::I32, first, offset + TAG), b.load(MemKind::I64, first, offset), b.load(MemKind::I64, first, offset + BITS));
+        direct::retain(b, tag, bits);
+        b.store(MemKind::I64, own, head, offset);
+        b.store(MemKind::I64, own, bits, offset + BITS);
+    }
+}
+
+/// Take a free slot of the kind that `birth` names from the heap, as `ObjHeap::try_alloc` does.
+fn take(b: &mut FunctionBuilder<'_>, birth: Value, miss: Block) -> Value {
+    let (zero, one) = (b.iconst(Type::I64, 0), b.iconst(Type::I64, 1));
+    let left_at = b.load(MemKind::I64, birth, field(offset_of!(abi::Birth, left)));
+    let due_at = b.load(MemKind::I64, birth, field(offset_of!(abi::Birth, due)));
+    let head = b.load(MemKind::I64, birth, field(offset_of!(abi::Birth, free)));
+    let most = b.load(MemKind::I64, birth, field(offset_of!(abi::Birth, most)));
+    let (left, due) = (b.load(MemKind::I64, left_at, 0), b.load(MemKind::I64, due_at, 0));
+    let (less, live) = (b.binary(Bin::Isub, left, one), b.binary(Bin::Isub, due, left));
+    let slot = b.load(MemKind::I64, head, 0);
+    let tests = [b.icmp(IntCC::Sgt, less, zero), b.icmp(IntCC::Slt, live, most), b.icmp(IntCC::Ne, slot, zero)];
+    let may = emit::all(b, &tests);
+    b.guard(may, miss);
+    let next = b.load(MemKind::I64, slot, abi::VIEW_OFFSET as i32);
+    b.store(MemKind::I64, head, next, 0);
+    b.store(MemKind::I64, left_at, less, 0);
+
+    let [mark, marked, count, done] = std::array::from_fn(|_| b.create_block());
+    let marks = b.load(MemKind::I64, birth, field(offset_of!(abi::Birth, marks)));
+    let has = b.icmp(IntCC::Ne, marks, zero);
+    b.brif(has, mark, &[], marked, &[]);
+    b.switch_to_block(mark);
+    let bits_at = b.load(MemKind::I64, birth, field(offset_of!(abi::Birth, mark_bits)));
+    let (table, bits) = (b.load(MemKind::I64, marks, 0), b.load(MemKind::I64, bits_at, 0));
+    let line = b.load(MemKind::I64U32, birth, field(offset_of!(abi::Birth, line)));
+    let number = b.binary(Bin::Ushr, slot, line);
+    let number = b.binary(Bin::Band, number, bits);
+    let address = b.binary(Bin::Iadd, table, number);
+    let set = b.iconst(Type::I32, 1);
+    b.store(MemKind::I32U8, address, set, 0);
+    b.jump(marked, &[]);
+
+    b.switch_to_block(marked);
+    let chunk = b.load(MemKind::I64, birth, field(offset_of!(abi::Birth, chunk)));
+    let counts = b.icmp(IntCC::Ne, chunk, zero);
+    b.brif(counts, count, &[], done, &[]);
+    b.switch_to_block(count);
+    let at = b.load(MemKind::I64, birth, field(offset_of!(abi::Birth, used_at)));
+    let chunk = b.binary(Bin::Band, slot, chunk);
+    let at = b.binary(Bin::Iadd, chunk, at);
+    let used = b.load(MemKind::I32, at, 0);
+    let set = b.iconst(Type::I32, 1);
+    let used = b.binary(Bin::Iadd, used, set);
+    b.store(MemKind::I32, at, used, 0);
+    b.jump(done, &[]);
+    b.switch_to_block(done);
+    slot
+}
+
+/// Write the pair of the image at `part` to `to`.
+fn copy_part(b: &mut FunctionBuilder<'_>, slot: Value, part: Value, from: i32, to: Value, offset: i32) {
+    let (word, mask) = (b.load(MemKind::I64, part, from), b.load(MemKind::I64, part, from + 8));
+    let base = b.binary(Bin::Band, slot, mask);
+    let word = b.binary(Bin::Iadd, word, base);
+    b.store(MemKind::I64, to, word, offset);
+}
+
+/// Fill a slot from the image.
+fn fill(b: &mut FunctionBuilder<'_>, birth: Value, slot: Value) {
+    let image = b.load(MemKind::I64, birth, field(offset_of!(abi::Birth, image)));
+    for i in 0..abi::Birth::HEAD as i32 { copy_part(b, slot, image, i * 16, slot, i * 8); }
+    let skip = b.iconst(Type::I64, i64::from(abi::Birth::HEAD) * 16);
+    let parts = b.binary(Bin::Iadd, image, skip);
+    let at = b.load(MemKind::I64U32, birth, field(offset_of!(abi::Birth, at)));
+    let rest = b.load(MemKind::I64U32, birth, field(offset_of!(abi::Birth, rest)));
+    let to = b.binary(Bin::Iadd, slot, at);
+    let [head, copy, done] = std::array::from_fn(|_| b.create_block());
+    let n = b.append_block_param(head, Type::I64);
+    let (zero, one) = (b.iconst(Type::I64, 0), b.iconst(Type::I64, 1));
+    b.jump(head, &[zero]);
+    b.switch_to_block(head);
+    let more = b.icmp(IntCC::Ult, n, rest);
+    b.brif(more, copy, &[], done, &[]);
+    b.switch_to_block(copy);
+    let (part, place) = (b.scaled_addr(parts, n, 16), b.scaled_addr(to, n, 8));
+    copy_part(b, slot, part, 0, place, 0);
+    let next = b.binary(Bin::Iadd, n, one);
+    b.jump(head, &[next]);
+    b.switch_to_block(done);
+}
+
+/// Whether the count of changes is what `then` says.
+fn unchanged(b: &mut FunctionBuilder<'_>, stack: Value, then: Value) -> Value {
+    let counter = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, changes)));
+    let now = b.load(MemKind::I32, counter, 0);
+    b.icmp(IntCC::Eq, now, then)
+}
+
+/// Begin the construction of the class in register `a`, which the instance replaces. Gives the address of the body
+/// to run, whose activation is on top then. Control goes to `miss` with nothing changed otherwise.
+pub(super) fn construct(b: &mut FunctionBuilder<'_>, at: &At, miss: Block) -> Value {
+    let register = word_at(b, at.regs, at.a);
+    let class = borrowed::object(b, register, miss);
+    let births = b.load(MemKind::I64, at.stack, field(offset_of!(abi::CallStack, births)));
+    let zero = b.iconst(Type::I64, 0);
+    let any = b.icmp(IntCC::Ne, births, zero);
+    b.guard(any, miss);
+    // As `Birth::index` has it.
+    let (spread, shift) = (b.iconst(Type::I64, abi::Lookup::SPREAD as i64), b.iconst(Type::I64, i64::from(abi::Lookup::SHIFT)));
+    let mixed = b.binary(Bin::Imul, class, spread);
+    let high = b.binary(Bin::Ushr, mixed, shift);
+    let mask = b.iconst(Type::I64, abi::Birth::COUNT as i64 - 1);
+    let index = b.binary(Bin::Band, high, mask);
+    let birth = b.scaled_addr(births, index, size_of::<abi::Birth>() as i64);
+    let kept = b.load(MemKind::I64, birth, field(offset_of!(abi::Birth, class)));
+    let then = b.load(MemKind::I32, birth, field(offset_of!(abi::Birth, changes)));
+    let tests = [b.icmp(IntCC::Eq, class, kept), unchanged(b, at.stack, then)];
+    let holds = emit::all(b, &tests);
+    b.guard(holds, miss);
+    let which = b.load(MemKind::I64U32, birth, field(offset_of!(abi::Birth, unit)));
+    let (callee, next) = fits(b, at, which, miss);
+    let slot = take(b, birth, miss);
+
+    // From here on nothing fails. The object belongs to register `a` and to that of the activation.
+    fill(b, birth, slot);
+    let two = b.iconst(Type::I32, 2);
+    b.store(MemKind::I32, slot, two, abi::STRONG_OFFSET);
+    let proto = b.load(MemKind::I64, birth, field(offset_of!(abi::Birth, proto)));
+    let reference = b.iconst(Type::I32, i64::from(abi::REF));
+    direct::retain(b, reference, proto);
+    // The class goes from the register to the activation, or loses that owner: the record is another one.
+    let [free, pushed] = std::array::from_fn(|_| b.create_block());
+    let (target, bits) = (b.append_block_param(pushed, Type::I64), b.append_block_param(pushed, Type::I64));
+    let head = b.load(MemKind::I64, register, 0);
+    let asks = b.load(MemKind::I32, birth, field(offset_of!(abi::Birth, asks)));
+    b.brif(asks, pushed, &[head, class], free, &[]);
+    b.switch_to_block(free);
+    let owners = b.load(MemKind::I32, class, abi::STRONG_OFFSET);
+    let sticky = b.iconst(Type::I32, i64::from(abi::STRONG_STICKY as i32));
+    let counts = b.icmp(IntCC::Ne, owners, sticky);
+    let fewer = b.binary(Bin::Isub, owners, counts);
+    b.store(MemKind::I32, class, fewer, abi::STRONG_OFFSET);
+    b.jump(pushed, &[zero, zero]);
+    b.switch_to_block(pushed);
+    let init = field(offset_of!(abi::Birth, init));
+    let closure = (b.load(MemKind::I64, birth, init), b.load(MemKind::I64, birth, init + BITS));
+    push(b, at, next, which, closure, (target, bits), slot);
+    put_object(b, register, slot);
+    b.load(MemKind::I64, callee, field(offset_of!(abi::Callee, body)))
+}
+
+/// Begin to run the initializer that a class itself has under the constant `name` on the object in register `a`. The
+/// registers of that class and of the one that is constructed are the halves of `classes`. As [`construct`].
+pub(super) fn initialize(b: &mut FunctionBuilder<'_>, ctx: Value, at: &At, classes: Value, name: Value, miss: Block) -> Value {
+    let (low, half) = (b.iconst(Type::I32, 0xffff), b.iconst(Type::I32, 16));
+    let (own, constructed) = (b.binary(Bin::Band, classes, low), b.binary(Bin::Ushr, classes, half));
+    let own = word_at(b, at.regs, own);
+    let class = borrowed::object(b, own, miss);
+    let (stack, record) = found::probe(b, ctx, class, name, abi::Lookup::OWN, miss);
+    let then = b.load(MemKind::I32, record, field(offset_of!(abi::Lookup, changes)));
+    let holds = unchanged(b, stack, then);
+    b.guard(holds, miss);
+    let register = word_at(b, at.regs, at.a);
+    let object = borrowed::object(b, register, miss);
+    let proto = field(offset_of!(abi::Lookup, proto));
+    let which = b.load(MemKind::I64U32, record, proto);
+    let packed = b.load(MemKind::I64, record, proto);
+    let (callee, next) = fits(b, at, which, miss);
+
+    let reference = b.iconst(Type::I32, i64::from(abi::REF));
+    direct::retain(b, reference, object);
+    let [asks, pushed] = std::array::from_fn(|_| b.create_block());
+    let (target, bits) = (b.append_block_param(pushed, Type::I64), b.append_block_param(pushed, Type::I64));
+    let (zero, bit) = (b.iconst(Type::I64, 0), b.iconst(Type::I64, abi::Lookup::ASKS as i64));
+    let asked = b.binary(Bin::Band, packed, bit);
+    let asked = b.icmp(IntCC::Ne, asked, zero);
+    b.brif(asked, asks, &[], pushed, &[zero, zero]);
+    b.switch_to_block(asks);
+    let from = word_at(b, at.regs, constructed);
+    let (tag, head, owner) = (borrowed::tag(b, from), b.load(MemKind::I64, from, 0), b.load(MemKind::I64, from, BITS));
+    direct::retain(b, tag, owner);
+    b.jump(pushed, &[head, owner]);
+    b.switch_to_block(pushed);
+    let value = field(offset_of!(abi::Lookup, value));
+    let closure = (b.load(MemKind::I64, record, value), b.load(MemKind::I64, record, value + BITS));
+    push(b, at, next, which, closure, (target, bits), object);
+    b.load(MemKind::I64, callee, field(offset_of!(abi::Callee, body)))
+}
+
+#[cfg(all(test, target_pointer_width = "64", target_endian = "little"))]
+mod tests {
+    use super::*;
+    use lumen_codegen::interp::{run, BufferEnv};
+    use lumen_codegen::{Function, Signature};
+
+    const STACK: usize = 64;
+    const COUNTER: usize = 320;
+    const REGS: usize = 384;
+    const CLASS: usize = 512;
+    const INIT: usize = 576;
+    const PROTO: usize = 640;
+    const TEXT: usize = 704;
+    const HEAP: usize = 768;
+    const CALLEES: usize = 832;
+    const FRAMES: usize = 960;
+    const CELLS: usize = 1152;
+    const IMAGE: usize = 1408;
+    const SLOT: usize = 1792;
+    const BIRTHS: usize = 2048;
+    const LOOKUPS: usize = BIRTHS + abi::Birth::COUNT as usize * size_of::<abi::Birth>();
+    const END: usize = LOOKUPS + 64;
+    const BODY: u64 = 0xb0d1;
+    const NAME: u32 = 9;
+
+    fn put(m: &mut [u8], at: usize, value: u64) { m[at..at + 8].copy_from_slice(&value.to_le_bytes()); }
+    fn put32(m: &mut [u8], at: usize, value: u32) { m[at..at + 4].copy_from_slice(&value.to_le_bytes()); }
+    fn get(m: &[u8], at: usize) -> u64 { u64::from_le_bytes(m[at..at + 8].try_into().unwrap()) }
+    fn get32(m: &[u8], at: usize) -> u32 { u32::from_le_bytes(m[at..at + 4].try_into().unwrap()) }
+    fn birth() -> usize { BIRTHS + abi::Birth::index(CLASS as u64) as usize * size_of::<abi::Birth>() }
+
+    /// The class in register 0, a text in register 1 and an object in register 2, function 1 for the initializer, and
+    /// one free slot.
+    fn memory(asks: bool) -> Vec<u8> {
+        let mut m = vec![0; END];
+        put(&mut m, 0, STACK as u64);
+        for (offset, value) in [
+            (offset_of!(abi::CallStack, cells), CELLS as u64), (offset_of!(abi::CallStack, top), 2), (offset_of!(abi::CallStack, end), 10),
+            (offset_of!(abi::CallStack, frames), FRAMES as u64), (offset_of!(abi::CallStack, depth), 1), (offset_of!(abi::CallStack, room), 2),
+            (offset_of!(abi::CallStack, changes), COUNTER as u64), (offset_of!(abi::CallStack, callees), CALLEES as u64),
+            (offset_of!(abi::CallStack, births), BIRTHS as u64), (offset_of!(abi::CallStack, lookups), LOOKUPS as u64),
+        ] { put(&mut m, STACK + offset, value); }
+        put32(&mut m, COUNTER, 5);
+        for (r, tag, bits) in [(0, abi::REF, CLASS), (1, abi::TEXT, TEXT), (2, abi::REF, PROTO)] {
+            put32(&mut m, REGS + r * 16, tag);
+            put(&mut m, REGS + r * 16 + 8, bits as u64);
+        }
+        for at in [CLASS, INIT, PROTO, TEXT] { put32(&mut m, at, 3); }
+        let callee = CALLEES + size_of::<abi::Callee>();
+        put(&mut m, callee + offset_of!(abi::Callee, body), BODY);
+        put32(&mut m, callee + offset_of!(abi::Callee, size), 8);
+        put32(&mut m, callee + offset_of!(abi::Callee, least), 1);
+        put32(&mut m, callee + offset_of!(abi::Callee, span), 1);
+        // The heap: what is left, what is due, the first free slot, the marks and their bits.
+        for (n, value) in [7, 9, SLOT as u64, HEAP as u64 + 48, 7].into_iter().enumerate() { put(&mut m, HEAP + n * 8, value); }
+        put(&mut m, SLOT + 8, 0x77);
+        // The head of the image counts up, and its second word is an address. Two words follow at 96.
+        for n in 0..12 {
+            put(&mut m, IMAGE + n * 16, if n == 1 { 96 } else { n as u64 + 100 });
+            if n == 1 { put(&mut m, IMAGE + n * 16 + 8, u64::MAX); }
+        }
+        let b = birth();
+        for (offset, value) in [
+            (offset_of!(abi::Birth, class), CLASS), (offset_of!(abi::Birth, proto), PROTO), (offset_of!(abi::Birth, image), IMAGE),
+            (offset_of!(abi::Birth, left), HEAP), (offset_of!(abi::Birth, due), HEAP + 8), (offset_of!(abi::Birth, free), HEAP + 16),
+            (offset_of!(abi::Birth, marks), HEAP + 24), (offset_of!(abi::Birth, mark_bits), HEAP + 32), (offset_of!(abi::Birth, most), 3),
+        ] { put(&mut m, b + offset, value as u64); }
+        for (offset, value) in [
+            (offset_of!(abi::Birth, init), abi::REF), (offset_of!(abi::Birth, changes), 5), (offset_of!(abi::Birth, unit), 1),
+            (offset_of!(abi::Birth, asks), u32::from(asks)), (offset_of!(abi::Birth, at), 96), (offset_of!(abi::Birth, rest), 2),
+            (offset_of!(abi::Birth, line), 8),
+        ] { put32(&mut m, b + offset, value); }
+        put(&mut m, b + offset_of!(abi::Birth, init) + 8, INIT as u64);
+        put(&mut m, LOOKUPS + offset_of!(abi::Lookup, shape), CLASS as u64);
+        put(&mut m, LOOKUPS + offset_of!(abi::Lookup, key), abi::Lookup::key(NAME, 0) | abi::Lookup::OWN);
+        put(&mut m, LOOKUPS + offset_of!(abi::Lookup, proto), 1 | if asks { abi::Lookup::ASKS } else { 0 });
+        put32(&mut m, LOOKUPS + offset_of!(abi::Lookup, changes), 5);
+        put32(&mut m, LOOKUPS + offset_of!(abi::Lookup, value), abi::REF);
+        put(&mut m, LOOKUPS + offset_of!(abi::Lookup, value) + 8, INIT as u64);
+        m
+    }
+
+    /// What `construct` of register 0, or `initialize` of register `a`, gives with one argument, zero for a miss.
+    fn begin(mem: Vec<u8>, on: Option<u32>) -> (u64, Vec<u8>) {
+        let mut f = Function::new("begin", Signature::new(vec![Type::I64], vec![Type::I64]));
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let ctx = b.block_params(entry)[0];
+        let miss = b.create_block();
+        let stack = b.load(MemKind::I64, ctx, 0);
+        let (regs, a) = (b.iconst(Type::I64, REGS as i64), b.iconst(Type::I32, i64::from(on.unwrap_or(0))));
+        let top = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, top)));
+        let depth = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, depth)));
+        let at = At { stack, regs, a, top, depth, count: u32::from(on.is_none()) };
+        let body = if on.is_some() {
+            let (classes, name) = (b.iconst(Type::I32, 0), b.iconst(Type::I32, i64::from(NAME)));
+            initialize(&mut b, ctx, &at, classes, name, miss)
+        } else { construct(&mut b, &at, miss) };
+        b.ret(&[body]);
+        b.switch_to_block(miss);
+        let none = b.iconst(Type::I64, 0);
+        b.ret(&[none]);
+        b.finish();
+        lumen_codegen::verify::verify(&f).unwrap();
+        let mut env = BufferEnv { mem };
+        let result = run(&f, &mut env, &[0]).unwrap()[0];
+        (result, env.mem)
+    }
+
+    fn frame(m: &[u8]) -> [u32; 4] {
+        let at = FRAMES + size_of::<abi::Frame>();
+        [offset_of!(abi::Frame, base), offset_of!(abi::Frame, given), offset_of!(abi::Frame, info), offset_of!(abi::Frame, target)].map(|o| get32(m, at + o))
+    }
+
+    #[test]
+    fn an_instance_is_its_image_and_its_initializer_is_entered() {
+        for asks in [false, true] {
+            let (body, m) = begin(memory(asks), None);
+            assert_eq!(body, BODY);
+            // The slot is no longer free, and the heap knows of the object.
+            assert_eq!((get(&m, HEAP), get(&m, HEAP + 16), m[HEAP + 48 + (SLOT >> 8 & 7)]), (6, 0x77, 1));
+            assert_eq!((get32(&m, SLOT), get(&m, SLOT + 8), get(&m, SLOT + 72)), (2, SLOT as u64 + 96, 109));
+            assert_eq!((get(&m, SLOT + 96), get(&m, SLOT + 104)), (110, 111));
+            assert_eq!((get32(&m, REGS), get(&m, REGS + 8)), (abi::REF, SLOT as u64));
+            assert_eq!((get32(&m, CELLS + 32), get(&m, CELLS + 40)), (abi::REF, SLOT as u64));
+            assert_eq!((get32(&m, CELLS + 48), get(&m, CELLS + 56)), (abi::TEXT, TEXT as u64));
+            assert_eq!([CLASS, INIT, PROTO, TEXT].map(|at| get32(&m, at)), [if asks { 3 } else { 2 }, 4, 4, 4]);
+            assert_eq!(frame(&m), [2, 2, 1, if asks { abi::REF } else { 0 }]);
+            assert_eq!((get(&m, STACK + offset_of!(abi::CallStack, depth)), get(&m, STACK + offset_of!(abi::CallStack, top))), (2, 10));
+        }
+    }
+
+    #[test]
+    fn an_initializer_is_entered_on_an_object_there_is() {
+        for asks in [false, true] {
+            let (body, m) = begin(memory(asks), Some(2));
+            assert_eq!(body, BODY);
+            assert_eq!((get32(&m, CELLS + 32), get(&m, CELLS + 40)), (abi::REF, PROTO as u64));
+            assert_eq!([CLASS, INIT, PROTO, TEXT].map(|at| get32(&m, at)), [if asks { 4 } else { 3 }, 4, 4, 3]);
+            assert_eq!(frame(&m), [2, 1, 1, if asks { abi::REF } else { 0 }]);
+            assert_eq!(get(&m, HEAP), 7);
+        }
+    }
+
+    #[test]
+    fn what_does_not_hold_changes_nothing() {
+        let b = birth();
+        let callee = CALLEES + size_of::<abi::Callee>();
+        let both = [
+            (COUNTER, 6), (REGS, abi::INT), (STACK + offset_of!(abi::CallStack, end), 9), (STACK + offset_of!(abi::CallStack, room), 1),
+            (callee + offset_of!(abi::Callee, least), 3),
+        ];
+        let made = [
+            (STACK + offset_of!(abi::CallStack, births), 0), (b + offset_of!(abi::Birth, class), 0), (REGS + 16, abi::HOLE),
+            (HEAP, 1), (HEAP + 16, 0), (b + offset_of!(abi::Birth, most), 2),
+        ];
+        let there = [(STACK + offset_of!(abi::CallStack, lookups), 0), (LOOKUPS + offset_of!(abi::Lookup, key), 8), (REGS + 32, abi::NUM)];
+        for (on, changes) in [(None, both.iter().chain(&made).collect::<Vec<_>>()), (Some(2), both.iter().chain(&there).collect())] {
+            for &(at, value) in changes {
+                let mut m = memory(true);
+                put32(&mut m, at, value);
+                assert_eq!(begin(m.clone(), on), (0, m), "{on:?} {at}");
+            }
+        }
+    }
+}

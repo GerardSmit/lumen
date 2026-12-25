@@ -59,6 +59,15 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             out.extend(items[a + count..].iter().cloned());
             sequence(ctx, out)
         }
+        I::ListAt if args.first().is_some_and(|v| read_items(v, |_| ()).is_some()) => {
+            // Converting the position can change the list.
+            let i = ctx.to_int(&arg(args, 1))?;
+            let found = read_items(&args[0], |items| {
+                let i = if i < 0 { i + items.len() as i64 } else { i };
+                usize::try_from(i).ok().and_then(|i| items.get(i)).cloned()
+            });
+            Ok(found.flatten().map_or(Value::NIL, unhole))
+        }
         I::ListAt => {
             let items = snapshot(ctx, &arg(args, 0))?;
             let n = items.len() as i64;
@@ -69,7 +78,12 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             }))
         }
         I::ListKeys | I::ListEntries => {
-            let items = snapshot(ctx, &arg(args, 0))?;
+            let list = arg(args, 0);
+            // A program that steps through a list sees what happens to it meanwhile.
+            if ctx.rules().has(Rules::ITERATOR_RECORDS) && list.table_kind() == Some(abi::LIST) {
+                return new_cursor(ctx, super::super::table::Cursor::Indexed { source: list, next: 0, pairs: id == I::ListEntries });
+            }
+            let items = snapshot(ctx, &list)?;
             let mut out = Vec::new();
             reserve(ctx, &mut out, items.len())?;
             for (i, v) in items.into_iter().enumerate() {
@@ -184,7 +198,11 @@ fn mutate(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             missing(ctx, removed)
         }
         I::ListRemoveValue => {
-            let found = find(ctx, &snapshot(ctx, &list)?, &arg(args, 1), 0)?;
+            let needle = arg(args, 1);
+            let found = match search(ctx, &list, &needle, |n| (0, n), false) {
+                Some(found) => found,
+                None => find(ctx, &snapshot(ctx, &list)?, &needle, 0)?,
+            };
             let Some(at) = found else {
                 if ctx.rules().has(Rules::MISSING_THROWS) { return ctx.raise(abi::DOMAIN); }
                 return Ok(Value::bool(false));
@@ -202,6 +220,11 @@ fn mutate(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             let (from, to) = (opt_int(ctx, args, 2)?, opt_int(ctx, args, 3)?);
             let old = on_list(ctx, &list, |items| {
                 let (a, b) = span(ctx, items.len(), from, to);
+                // Only what counts owners has to be let go of after the list.
+                if items[a..b].iter().all(|v| !abi::counted(v.tag())) {
+                    items[a..b].fill(value.clone());
+                    return Ok(Vec::new());
+                }
                 let mut old = Vec::new();
                 reserve(ctx, &mut old, b - a)?;
                 for slot in &mut items[a..b] { old.push(core::mem::replace(slot, value.clone())); }
@@ -298,6 +321,56 @@ fn find(ctx: &Context, items: &[Value], needle: &Value, from: usize) -> Res<Opti
     Ok(None)
 }
 
+fn find_last(ctx: &Context, items: &[Value], needle: &Value) -> Res<Option<usize>> {
+    for (i, v) in items.iter().enumerate().rev() {
+        if same(ctx, v, needle)? { return Ok(Some(i)); }
+    }
+    Ok(None)
+}
+
+/// Whether a search takes the element `v` for `needle`, when the kinds of both tell. A hole counts as NIL.
+fn matches_plainly(ctx: &Context, v: &Value, needle: &Value, strict: bool) -> Option<bool> {
+    if v.is_empty() || needle.is_empty() {
+        let tag = if v.tag() == abi::HOLE { abi::NIL } else { v.tag() };
+        return Some(tag == needle.tag());
+    }
+    if v.tag() == abi::INT && needle.tag() == abi::INT { return Some(v.same(needle)); }
+    ctx.plainly_equal(v, needle, strict)
+}
+
+/// Where the elements of a list in the positions `range` gives for its length hold `needle`, first or
+/// `last`, found in place. None when `list` is no list or an element needs more than a look: the
+/// language's equality can run code of the program.
+pub(super) fn search(
+    ctx: &Context, list: &Value, needle: &Value, range: impl FnOnce(usize) -> (usize, usize), last: bool,
+) -> Option<Option<usize>> {
+    let rules = ctx.rules();
+    let strict = rules.has(Rules::LOOSE_EQUALITY);
+    // Strict equality knows an object that stands for no other value, and a function, by its identity.
+    let identity = strict && !rules.has(Rules::STRUCTURAL_EQUALITY)
+        && (needle.read_table(|t| t.kind != abi::VALUE && t.flags & BOXED == 0) == Some(true)
+            || needle.with_function(|_| ()).is_some());
+    read_items(list, |items| {
+        let (from, to) = range(items.len());
+        let part = items.get(from..to)?;
+        if identity {
+            let same = |v: &Value| v.same(needle);
+            let at = if last { part.iter().rposition(same) } else { part.iter().position(same) };
+            return Some(at.map(|at| from + at));
+        }
+        for k in 0..part.len() {
+            let at = if last { part.len() - 1 - k } else { k };
+            if matches_plainly(ctx, &part[at], needle, strict)? { return Some(Some(from + at)); }
+        }
+        Some(None)
+    }).flatten()
+}
+
+/// Whether converting `args` to positions runs no code of the program.
+fn settled(args: &[Value], from: usize) -> bool {
+    args.iter().skip(from).all(|v| v.is_nil() || v.as_num().is_some())
+}
+
 /// The result of a search that found nothing.
 fn not_found(ctx: &Context) -> Res<Value> {
     let rules = ctx.rules();
@@ -306,7 +379,7 @@ fn not_found(ctx: &Context) -> Res<Value> {
     else { Ok(int_out(ctx, -1)) }
 }
 
-fn found(ctx: &Context, at: Option<usize>) -> Res<Value> {
+pub(super) fn found(ctx: &Context, at: Option<usize>) -> Res<Value> {
     match at {
         Some(p) => Ok(index_out(ctx, p)),
         None => not_found(ctx),
@@ -333,27 +406,30 @@ fn query(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             let sorted = sorted_values(ctx, snapshot(ctx, &subject)?, args.get(1), args.get(2), args.get(3))?;
             sequence(ctx, sorted)
         }
-        I::ListIndexOf => {
-            let items = snapshot(ctx, &subject)?;
-            let from = opt_int(ctx, args, 2)?.map_or(0, |i| span(ctx, items.len(), Some(i), None).0);
-            found(ctx, find(ctx, &items, &arg(args, 1), from)?)
-        }
-        I::ListLastIndexOf => {
-            let items = snapshot(ctx, &subject)?;
+        I::ListIndexOf | I::ListLastIndexOf | I::ListContains => {
+            // Converting the position can change the list, which then counts as it was before.
+            let before = if settled(args, 2) { None } else { Some(snapshot(ctx, &subject)?) };
+            let given = opt_int(ctx, args, 2)?;
             let needle = arg(args, 1);
-            let end = opt_int(ctx, args, 2)?.map_or(items.len(), |i| span(ctx, items.len(), None, Some(i)).1);
-            for p in (0..end.min(items.len())).rev() {
-                if same(ctx, &items[p], &needle)? { return found(ctx, Some(p)); }
-            }
-            found(ctx, None)
-        }
-        I::ListContains => {
-            let items = snapshot(ctx, &subject)?;
-            let needle = arg(args, 1);
-            let from = opt_int(ctx, args, 2)?.map_or(0, |i| span(ctx, items.len(), Some(i), None).0);
+            let last = id == I::ListLastIndexOf;
+            let range = |n: usize| match given {
+                None => (0, n),
+                Some(i) if last => (0, span(ctx, n, None, Some(i)).1),
+                Some(i) => (span(ctx, n, Some(i), None).0, n),
+            };
             let nan = |v: &Value| matches!(v.tag(), abi::NUM | abi::FLOAT32) && v.as_num().is_some_and(f64::is_nan);
-            if nan(&needle) { return Ok(Value::bool(items.iter().skip(from).any(nan))); }
-            Ok(Value::bool(find(ctx, &items, &needle, from)?.is_some()))
+            let any_nan = id == I::ListContains && nan(&needle);
+            let quick = if before.is_some() || any_nan { None } else { search(ctx, &subject, &needle, range, last) };
+            let at = match quick {
+                Some(at) => at,
+                None => {
+                    let items = match before { Some(items) => items, None => snapshot(ctx, &subject)? };
+                    let (from, to) = range(items.len());
+                    if any_nan { return Ok(Value::bool(items[from..to].iter().any(nan))); }
+                    if last { find_last(ctx, &items[from..to], &needle)? } else { find(ctx, &items, &needle, from)? }
+                }
+            };
+            if id == I::ListContains { Ok(Value::bool(at.is_some())) } else { found(ctx, at) }
         }
         I::ListCount => {
             let items = snapshot(ctx, &subject)?;
@@ -363,30 +439,39 @@ fn query(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             Ok(int_out(ctx, n))
         }
         I::ListFirst | I::ListLast => {
-            let items = snapshot(ctx, &subject)?;
-            let v = if id == I::ListFirst { items.first() } else { items.last() };
+            let pick = |items: &[Value]| if id == I::ListFirst { items.first().cloned() } else { items.last().cloned() };
+            let v = match read_items(&subject, pick) { Some(v) => v, None => pick(&snapshot(ctx, &subject)?) };
             match v {
-                Some(v) => Ok(v.clone()),
+                Some(v) => Ok(unhole(v)),
                 None if ctx.rules().has(Rules::MISSING_THROWS) => ctx.raise(BOUNDS),
                 None => Ok(Value::NIL),
             }
         }
         I::ListSlice => {
-            let items = snapshot(ctx, &subject)?;
-            let (a, b) = span(ctx, items.len(), opt_int(ctx, args, 1)?, opt_int(ctx, args, 2)?);
-            let part = cloned(ctx, &items[a..b])?;
+            let direct = if settled(args, 1) {
+                let (from, to) = (opt_int(ctx, args, 1)?, opt_int(ctx, args, 2)?);
+                read_items(&subject, |items| {
+                    let (a, b) = span(ctx, items.len(), from, to);
+                    filled(ctx, &items[a..b])
+                })
+            } else { None };
+            let part = match direct {
+                Some(part) => part?,
+                None => {
+                    let items = snapshot(ctx, &subject)?;
+                    let (a, b) = span(ctx, items.len(), opt_int(ctx, args, 1)?, opt_int(ctx, args, 2)?);
+                    cloned(ctx, &items[a..b])?
+                }
+            };
             if subject.table_kind() == Some(abi::TUPLE) { ctx.new_list(abi::TUPLE, part) } else { sequence(ctx, part) }
         }
         I::ListConcat => {
-            let mut out = snapshot(ctx, &subject)?;
+            let mut out = Vec::new();
+            let length = |v: &Value| read_items(v, <[Value]>::len).unwrap_or(1);
+            reserve(ctx, &mut out, args.iter().map(length).fold(0, usize::saturating_add))?;
+            if !append_items(ctx, &mut out, &subject)? { out.extend(snapshot(ctx, &subject)?); }
             for other in args.iter().skip(1) {
-                if matches!(other.table_kind(), Some(abi::LIST | abi::TUPLE)) {
-                    let more = snapshot(ctx, other)?;
-                    reserve(ctx, &mut out, more.len())?;
-                    out.extend(more);
-                } else {
-                    ctx.push(&mut out, other.clone())?;
-                }
+                if !append_items(ctx, &mut out, other)? { ctx.push(&mut out, other.clone())?; }
             }
             sequence(ctx, out)
         }
@@ -422,19 +507,33 @@ fn query(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         I::ListFlat => {
             let depth = opt_int(ctx, args, 1)?.unwrap_or(1).clamp(0, 64);
             let mut out = Vec::new();
-            flatten(ctx, snapshot(ctx, &subject)?, depth, &mut out)?;
+            match read_items(&subject, |items| flatten(ctx, items, depth, &mut out)) {
+                Some(done) => done?,
+                None => flatten(ctx, &snapshot(ctx, &subject)?, depth, &mut out)?,
+            }
             sequence(ctx, out)
         }
         _ => ctx.raise(UNSUPPORTED),
     }
 }
 
-fn flatten(ctx: &Context, items: Vec<Value>, depth: i64, out: &mut Vec<Value>) -> Res<()> {
+/// Append the elements of a list or tuple, holes as NIL. False, with nothing done, for anything else.
+fn append_items(ctx: &Context, out: &mut Vec<Value>, list: &Value) -> Res<bool> {
+    let done = read_items(list, |items| -> Res<()> {
+        reserve(ctx, out, items.len())?;
+        out.extend(items.iter().map(|v| if v.tag() == abi::HOLE { Value::NIL } else { v.clone() }));
+        Ok(())
+    });
+    done.transpose().map(|done| done.is_some())
+}
+
+/// Only copies elements, so that the lists stay borrowed meanwhile.
+fn flatten(ctx: &Context, items: &[Value], depth: i64, out: &mut Vec<Value>) -> Res<()> {
     for v in items {
         if depth > 0 && v.table_kind() == Some(abi::LIST) {
-            flatten(ctx, snapshot(ctx, &v)?, depth - 1, out)?;
+            if let Some(done) = read_items(v, |inner| flatten(ctx, inner, depth - 1, out)) { done?; }
         } else {
-            ctx.push(out, v)?;
+            ctx.push(out, if v.tag() == abi::HOLE { Value::NIL } else { v.clone() })?;
         }
     }
     Ok(())
@@ -466,6 +565,20 @@ impl<'a> Mapper<'a> {
         Ok(Self { function, receiver })
     }
 
+    /// Let `run` map up to `n` elements, in one activation of the function when it allows that.
+    fn each(
+        &self, ctx: &Context, n: usize, mut run: impl FnMut(&dyn Fn(Value, usize) -> Res<Value>) -> Res<()>,
+    ) -> Res<()> {
+        if let Some(f) = self.function.filter(|_| n > 1) {
+            let given = if self.receiver.is_some() { 2 } else { super::accepted(ctx, f, 2) };
+            let all = ctx.repeated(f, self.receiver.unwrap_or(&Value::NIL), given, |calls| {
+                run(&|v, i| calls.call(&[&v, &index_out(ctx, i)][..given]))
+            });
+            if let Some(done) = all { return done; }
+        }
+        run(&|v, i| self.apply(ctx, v, i))
+    }
+
     pub(super) fn apply(&self, ctx: &Context, value: Value, i: usize) -> Res<Value> {
         let Some(f) = self.function else { return Ok(value) };
         let index = index_out(ctx, i);
@@ -482,10 +595,13 @@ fn from_source(ctx: &Context, source: &Value, args: &[Value]) -> Res<Value> {
     let mut out = Vec::new();
     if let Some(n) = indexed_length(ctx, source, true)? {
         if out.try_reserve(n).is_err() { return ctx.oversized("array length"); }
-        for i in 0..n {
-            let item = ctx.get(source, &index_out(ctx, i))?;
-            out.push(mapper.apply(ctx, item, i)?);
-        }
+        mapper.each(ctx, n, |apply| {
+            for i in 0..n {
+                let item = ctx.get(source, &index_out(ctx, i))?;
+                out.push(apply(item, i)?);
+            }
+            Ok(())
+        })?;
     } else if is_atom(ctx, source) {
         return sequence(ctx, out);
     } else if mapper.function.is_none() {
@@ -583,12 +699,13 @@ fn higher(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
     if live && !ctx.is_callable(&f) { return ctx.raise(TYPE); }
     let receiver = args.get(2).filter(|_| live && !matches!(id, I::ListReduce | I::ListReduceRight) && ctx.wants_receiver(&f));
     let walk = Walk { ctx, id, args, list: &list, items: &items, n };
-    if receiver.is_none() && n > 1 {
+    if n > 1 {
         // One activation serves all calls.
-        let given = super::accepted(ctx, &f, if matches!(id, I::ListReduce | I::ListReduceRight) { 4 } else { 3 });
-        let all = ctx.repeated(&f, given, |calls| walk.run(
-            &|i, v| calls.call(&[&v, &index_out(ctx, i), &list][..given.min(3)]),
-            &|previous, v, i| calls.call(&[&previous, &v, &index_out(ctx, i), &list][..given]),
+        let wanted = if matches!(id, I::ListReduce | I::ListReduceRight) { 4 } else { 3 };
+        let given = if receiver.is_some() { wanted } else { super::accepted(ctx, &f, wanted) };
+        let all = ctx.repeated(&f, receiver.unwrap_or(&Value::NIL), given, |calls| walk.run(
+            &|i, v| calls.call(&[v, &index_out(ctx, i), &list][..given.min(3)]),
+            &|previous, v, i| calls.call(&[&previous, v, &index_out(ctx, i), &list][..given]),
         ));
         if let Some(result) = all { return result; }
     }
@@ -596,11 +713,11 @@ fn higher(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         &|i, v| {
             let index = index_out(ctx, i);
             match receiver {
-                Some(this) => ctx.call_value(&f, vec![this.clone(), v, index, list.clone()]),
-                None => call_with(ctx, &f, &[v, index, list.clone()]),
+                Some(this) => ctx.call_value(&f, vec![this.clone(), v.clone(), index, list.clone()]),
+                None => call_with(ctx, &f, &[v.clone(), index, list.clone()]),
             }
         },
-        &|previous, v, i| call_with(ctx, &f, &[previous, v, index_out(ctx, i), list.clone()]),
+        &|previous, v, i| call_with(ctx, &f, &[previous, v.clone(), index_out(ctx, i), list.clone()]),
     )
 }
 
@@ -616,7 +733,7 @@ struct Walk<'a> {
 
 impl Walk<'_> {
     /// `visit` calls the function with an element and its position, `fold` also with what the last call gave.
-    fn run(&self, visit: &dyn Fn(usize, Value) -> Res<Value>, fold: &dyn Fn(Value, Value, usize) -> Res<Value>) -> Res<Value> {
+    fn run(&self, visit: &dyn Fn(usize, &Value) -> Res<Value>, fold: &dyn Fn(Value, &Value, usize) -> Res<Value>) -> Res<Value> {
     use Intrinsic as I;
     let &Walk { ctx, id, args, list, items, n } = self;
     let hole = |v: &Value| v.tag() == abi::HOLE;
@@ -628,13 +745,19 @@ impl Walk<'_> {
                 CallbackItems::View(_, info) if id == I::ListMap => Some(typed_ops::blank(ctx, info, n)?),
                 _ => None,
             };
+            // The list has as many elements now, and a mapped view fills its own buffer.
+            #[cfg(feature = "aot-buffer")]
+            let listed = mapped.is_none();
+            #[cfg(not(feature = "aot-buffer"))]
+            let listed = true;
+            if id == I::ListMap && listed { reserve(ctx, &mut out, n)?; }
             for i in 0..n {
                 let v = items.item(ctx, list, i, false)?;
                 if hole(&v) {
                     if id == I::ListMap { ctx.push(&mut out, v)?; }
                     continue;
                 }
-                let r = visit(i, v)?;
+                let r = visit(i, &v)?;
                 #[cfg(feature = "aot-buffer")]
                 if let Some(info) = &mapped {
                     // Converting an element can run guest code. Finish
@@ -642,13 +765,8 @@ impl Walk<'_> {
                     ctx.typed_write(info, i, &r)?;
                     continue;
                 }
-                if id == I::ListFlatMap && r.table_kind() == Some(abi::LIST) {
-                    let inner = snapshot(ctx, &r)?;
-                    reserve(ctx, &mut out, inner.len())?;
-                    out.extend(inner);
-                } else {
-                    ctx.push(&mut out, r)?;
-                }
+                let spreads = id == I::ListFlatMap && r.table_kind() == Some(abi::LIST);
+                if !spreads || !append_items(ctx, &mut out, &r)? { ctx.push(&mut out, r)?; }
             }
             #[cfg(feature = "aot-buffer")]
             if let Some(info) = mapped { return ctx.typed_make(info); }
@@ -658,7 +776,7 @@ impl Walk<'_> {
             let mut out = Vec::new();
             for i in 0..n {
                 let v = items.item(ctx, list, i, false)?;
-                if !hole(&v) && ctx.truthy(&visit(i, v.clone())?)? { ctx.push(&mut out, v)?; }
+                if !hole(&v) && ctx.truthy(&visit(i, &v)?)? { ctx.push(&mut out, v)?; }
             }
             #[cfg(feature = "aot-buffer")]
             if let CallbackItems::View(_, info) = items { return typed_ops::build(ctx, info, out); }
@@ -667,7 +785,7 @@ impl Walk<'_> {
         I::ListForEach => {
             for i in 0..n {
                 let v = items.item(ctx, list, i, false)?;
-                if !hole(&v) { visit(i, v)?; }
+                if !hole(&v) { visit(i, &v)?; }
             }
             Ok(Value::NIL)
         }
@@ -677,7 +795,7 @@ impl Walk<'_> {
             for k in 0..n {
                 let i = if forward { k } else { n - 1 - k };
                 let v = items.item(ctx, list, i, true)?;
-                if ctx.truthy(&visit(i, v.clone())?)? {
+                if ctx.truthy(&visit(i, &v)?)? {
                     return if value { Ok(v) } else { Ok(index_out(ctx, i)) };
                 }
             }
@@ -687,7 +805,7 @@ impl Walk<'_> {
             let want = id == I::ListSome;
             for i in 0..n {
                 let v = items.item(ctx, list, i, false)?;
-                if !hole(&v) && ctx.truthy(&visit(i, v)?)? == want { return Ok(Value::bool(want)); }
+                if !hole(&v) && ctx.truthy(&visit(i, &v)?)? == want { return Ok(Value::bool(want)); }
             }
             Ok(Value::bool(!want))
         }
@@ -699,7 +817,7 @@ impl Walk<'_> {
                 if hole(&v) { continue; }
                 acc = Some(match acc {
                     None => v,
-                    Some(previous) => fold(previous, v, i)?,
+                    Some(previous) => fold(previous, &v, i)?,
                 });
             }
             match acc { Some(value) => Ok(value), None => ctx.raise(TYPE) }
@@ -770,50 +888,67 @@ pub(super) fn sorted_values(
     let nil_last = ctx.rules().has(Rules::DISTINCT_NULL);
     let textual = ctx.rules().has(Rules::ORDERS_BY_TEXT) && comparator.is_none() && key.is_none();
     let mut absent = 0usize;
-    let mut keyed: Vec<(Value, Value)> = Vec::new();
-    reserve(ctx, &mut keyed, items.len())?;
-    for item in items {
-        if nil_last && item.is_nil() { absent += 1; continue; }
-        let k = match key {
-            Some(f) => call_with(ctx, f, core::slice::from_ref(&item))?,
-            None if textual => {
-                let s = ctx.display(&item, false)?;
-                ctx.new_text(&s)?
-            }
-            None => item.clone(),
-        };
-        keyed.push((k, item));
+    let mut out = items;
+    if nil_last {
+        let all = out.len();
+        out.retain(|v| !v.is_nil());
+        absent = all - out.len();
     }
+    if key.is_none() && !textual {
+        order(ctx, &mut out, |v| v, |v| v, comparator, reverse)?;
+    } else {
+        let mut keyed: Vec<(Value, Value)> = Vec::new();
+        reserve(ctx, &mut keyed, out.len())?;
+        for item in out {
+            let k = match key {
+                Some(f) => call_with(ctx, f, core::slice::from_ref(&item))?,
+                // A text shows as itself.
+                None if is_plain_text(&item) => item.clone(),
+                None => {
+                    let s = ctx.display(&item, false)?;
+                    ctx.new_text(&s)?
+                }
+            };
+            keyed.push((k, item));
+        }
+        order(ctx, &mut keyed, |p| &p.1, |p| &p.0, comparator, reverse)?;
+        out = Vec::new();
+        reserve(ctx, &mut out, keyed.len() + absent)?;
+        out.extend(keyed.into_iter().map(|(_, v)| v));
+    }
+    reserve(ctx, &mut out, absent)?;
+    out.extend((0..absent).map(|_| Value::NIL));
+    Ok(out)
+}
+
+/// Sort `items` by what the comparator says of the value `item` gives of each, else by the order of
+/// what `key` gives.
+fn order<T: Default>(
+    ctx: &Context, items: &mut [T], item: impl Fn(&T) -> &Value, key: impl Fn(&T) -> &Value,
+    comparator: Option<&Value>, reverse: bool,
+) -> Res<()> {
     let less = |r: Value| match (r.as_bool(), r.as_num()) {
         (Some(less), _) => Ok(less),
         (None, Some(x)) => Ok(x < 0.0),
         _ => ctx.truthy(&r),
     };
     let done = comparator.filter(|f| accepted(ctx, f, 2) == 2).and_then(|f| {
-        ctx.repeated(f, 2, |calls| {
-            try_sort_by(&mut keyed, |a, b| {
+        ctx.repeated(f, &Value::NIL, 2, |calls| {
+            try_sort_by(&mut *items, |a, b| {
                 let (a, b) = if reverse { (b, a) } else { (a, b) };
-                less(calls.call(&[&b.1, &a.1])?)
+                less(calls.call(&[item(b), item(a)])?)
             })
         })
     });
-    let mut greater = |a: &(Value, Value), b: &(Value, Value)| -> Res<bool> {
+    if let Some(done) = done { return done; }
+    try_sort_by(items, |a, b| {
         let (a, b) = if reverse { (b, a) } else { (a, b) };
         match comparator {
-            Some(f) => less(call_with(ctx, f, &[b.1.clone(), a.1.clone()])?),
-            None if strict_calls(ctx) => ctx.compare(CMP_LT, &b.0, &a.0),
-            None => ctx.compare(CMP_GT, &a.0, &b.0),
+            Some(f) => less(call_with(ctx, f, &[item(b).clone(), item(a).clone()])?),
+            None if strict_calls(ctx) => ctx.compare(CMP_LT, key(b), key(a)),
+            None => ctx.compare(CMP_GT, key(a), key(b)),
         }
-    };
-    match done {
-        Some(done) => done?,
-        None => try_sort_by(&mut keyed, &mut greater)?,
-    }
-    let mut out = Vec::new();
-    reserve(ctx, &mut out, keyed.len() + absent)?;
-    out.extend(keyed.into_iter().map(|(_, v)| v));
-    out.extend((0..absent).map(|_| Value::NIL));
-    Ok(out)
+    })
 }
 
 #[cfg(test)]
@@ -1009,6 +1144,76 @@ mod callback_item_tests {
                 assert_eq!(items.item(ctx, &list, 2, true).unwrap().tag(), if live { abi::NIL } else { abi::HOLE });
             });
         }
+    }
+
+    #[test]
+    fn searches_in_place_agree_with_the_language_and_leave_the_rest_to_it() {
+        let base = Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
+            .with(Rules::DOUBLE_NUMBERS).with(Rules::RANGES_FROM_END);
+        for rules in [base.with(Rules::LOOSE_EQUALITY), base] {
+            with_names(rules, &[], |ctx| {
+                let object = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+                let other = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+                let items = vec![Value::num(-0.0), object.clone(), Value::HOLE, ctx.new_text("some text").unwrap(),
+                    Value::NULL, Value::num(f64::NAN), Value::num(1.0), Value::bool(true), object.clone()];
+                let list = ctx.new_list(abi::LIST, items).unwrap();
+                let run = |id, needle: &Value, more: &[Value]| {
+                    let mut args = vec![list.clone(), needle.clone()];
+                    args.extend(more.iter().cloned());
+                    call(ctx, id, &args).unwrap()
+                };
+                let at = |id, needle: &Value| run(id, needle, &[]).as_index();
+                for (needle, first, last) in [(Value::num(0.0), 0, 0), (Value::NIL, 2, 2), (Value::NULL, 4, 4),
+                    (ctx.new_text("some text").unwrap(), 3, 3), (Value::num(f64::NAN), -1, -1), (object.clone(), 1, 8),
+                    (other.clone(), -1, -1)] {
+                    assert_eq!(at(Intrinsic::ListIndexOf, &needle), Some(first));
+                    assert_eq!(at(Intrinsic::ListLastIndexOf, &needle), Some(last));
+                }
+                assert_eq!(run(Intrinsic::ListIndexOf, &object, &[Value::int(2)]).as_index(), Some(8));
+                assert_eq!(run(Intrinsic::ListContains, &Value::num(0.0), &[Value::int(1)]).as_bool(), Some(false));
+                assert_eq!(run(Intrinsic::ListContains, &Value::num(f64::NAN), &[]).as_bool(), Some(true));
+                // The language compares a number with a text here, or an object that can define equality.
+                if !rules.has(Rules::LOOSE_EQUALITY) {
+                    assert!(search(ctx, &list, &object, |n| (0, n), false).is_none());
+                }
+                assert!(search(ctx, &object, &object, |n| (0, n), false).is_none());
+            });
+        }
+    }
+
+    #[test]
+    fn copies_read_holes_as_nil_and_do_not_mark_the_list_as_changed() {
+        let rules = Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
+            .with(Rules::RANGES_FROM_END);
+        with_names(rules, &[], |ctx| {
+            let inner = ctx.new_list(abi::LIST, vec![Value::int(8), Value::HOLE]).unwrap();
+            let list = ctx.new_list(abi::LIST, vec![Value::int(4), Value::HOLE, inner.clone()]).unwrap();
+            // Every change of a table takes away what was noted about its hooks.
+            list.read_table(|t| t.absent.set(1));
+            let run = |id, args: &[Value]| snapshot(ctx, &call(ctx, id, args).unwrap()).unwrap();
+            let slice = run(Intrinsic::ListSlice, &[list.clone(), Value::int(-2)]);
+            assert!(slice.len() == 2 && slice[0].is_nil() && slice[1].same(&inner));
+            let joined = run(Intrinsic::ListConcat, &[list.clone(), inner.clone(), Value::int(5)]);
+            assert_eq!(joined.iter().map(Value::tag).collect::<Vec<_>>(),
+                [abi::INT, abi::NIL, abi::REF, abi::INT, abi::NIL, abi::INT]);
+            let flat = run(Intrinsic::ListFlat, &[list.clone()]);
+            assert_eq!(flat.iter().map(Value::tag).collect::<Vec<_>>(), [abi::INT, abi::NIL, abi::INT, abi::NIL]);
+            assert!(call(ctx, Intrinsic::ListAt, &[list.clone(), Value::int(-1)]).unwrap().same(&inner));
+            assert!(call(ctx, Intrinsic::ListAt, &[list.clone(), Value::int(1)]).unwrap().is_nil());
+            assert_eq!(list.read_table(|t| t.absent.get()), Some(1));
+            call(ctx, Intrinsic::ListFill, &[inner.clone(), Value::int(1)]).unwrap();
+            assert_eq!(snapshot(ctx, &inner).unwrap().iter().filter_map(Value::as_index).collect::<Vec<_>>(), [1, 1]);
+        });
+    }
+
+    #[test]
+    fn sorting_without_keys_keeps_absent_values_last() {
+        let rules = Rules::default().with(Rules::DISTINCT_NULL);
+        with_names(rules, &[], |ctx| {
+            let items = vec![Value::int(3), Value::NIL, Value::int(1), Value::int(2)];
+            let sorted = sorted_values(ctx, items, None, None, None).unwrap();
+            assert_eq!(sorted.iter().map(Value::as_index).collect::<Vec<_>>(), [Some(1), Some(2), Some(3), None]);
+        });
     }
 
     #[test]
