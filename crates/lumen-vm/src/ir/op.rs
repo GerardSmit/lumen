@@ -251,6 +251,10 @@ pub enum Op {
     /// a lookup for a call found on `on`: the function as a method, on a list, map or set without a
     /// prototype or names of its own.
     RunsNative { dst: Reg, callee: Reg, id: Intrinsic, on: Option<Reg> },
+    /// `dst =` whether every function that the library declares in a namespace is still there under its name, and
+    /// every such namespace under its global: each lookup of one from here on, until other code runs, finds what was
+    /// declared. That runs no code of the program. An output may always answer false.
+    Intact { dst: Reg },
     /// `to` is a tag of `aot_abi::dynamic`: NUM, INT, BOOL, INT32, FLOAT32, or REF for text.
     Convert { dst: Reg, src: Reg, to: u32, narrow: Narrow },
     /// Add `by` to a number of any kind, which keeps its kind. Other values are converted to one first.
@@ -499,7 +503,7 @@ impl Op {
         match self {
             Self::Nop | Self::Reached | Self::Leave | Self::Fail { .. } | Self::Line { .. } | Self::Jump { .. } => {}
             Self::Const { dst, .. } | Self::Literal { dst, .. } | Self::GetCapture { dst, .. } | Self::GetCapturedCell { dst, .. }
-            | Self::NewSized { dst, .. } | Self::GetPath { dst, .. } | Self::GetGlobal { dst, .. } | Self::RestList { dst, .. } | Self::ArgCount { dst } | Self::RestCount { dst } | Self::NewTarget { dst }
+            | Self::NewSized { dst, .. } | Self::GetPath { dst, .. } | Self::GetGlobal { dst, .. } | Self::RestList { dst, .. } | Self::ArgCount { dst } | Self::RestCount { dst } | Self::NewTarget { dst } | Self::Intact { dst }
             | Self::Running { dst } => f(*dst, true),
             Self::Copy { dst, src } | Self::NewCell { dst, src } | Self::Negate { dst, src } | Self::Invert { dst, src }
             | Self::Truth { dst, src, .. } | Self::IsKind { dst, src, .. } | Self::Convert { dst, src, .. } | Self::Length { dst, src }

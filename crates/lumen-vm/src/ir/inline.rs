@@ -526,8 +526,11 @@ fn nearest(f: &Function, id: FuncId, settled: &Settled, pc: usize, callee: Reg, 
             Op::Closure { dst, function, .. } if dst == callee => return (function == g).then_some(Origin::Made { at, until: pc }),
             Op::GetCapture { dst, index } if dst == callee =>
                 return (settled.certain(id, index) && settled.capture(id, index) == Some(g)).then_some(Origin::Read(at, false)),
-            Op::GetCapturedCell { dst, index } if dst == callee =>
-                return settled.cell(id, index).filter(|_| settled.capture(id, index) == Some(g)).map(|c| Origin::Read(at, c.hole)),
+            Op::GetCapturedCell { dst, index } if dst == callee => {
+                if settled.capture(id, index) != Some(g) { return None; }
+                if settled.ready(id, index) { return Some(Origin::Read(at, false)); }
+                return settled.cell(id, index).map(|c| Origin::Read(at, c.hole));
+            }
             Op::GetCell { dst, cell, unset: false } if dst == callee =>
                 return settled.cell_register(id, cell).filter(|_| settled.register(id, cell) == Some(g)).map(|_| Origin::Read(at, true)),
             _ => {}
