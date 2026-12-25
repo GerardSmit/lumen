@@ -31,11 +31,6 @@ pub(super) fn define(
     let mut f = function.clone();
     f.resolve_aliases();
     lumen_codegen::verify::verify(&f)?;
-    if let Some(level) = std::env::var("LUMEN_PRE").ok().and_then(|l| l.parse().ok()) {
-        lumen_codegen::opt::optimize_for_target(&mut f, level, false);
-        f.resolve_aliases();
-        lumen_codegen::verify::verify(&f)?;
-    }
     #[cfg(feature = "loop-simd")]
     let loop_simd = module.loop_vectors();
     #[cfg(not(feature = "loop-simd"))]

@@ -594,7 +594,7 @@ impl Module {
     /// them from a table.
     pub fn declare(&mut self) {
         arguments::module(self);
-        if !x("g") { generators::module(self); }
+        generators::module(self);
         specialize::module(self);
         let initialize = self.library.hooks.iter().find(|(hook, _)| *hook == crate::aot_abi::dynamic::Hook::Initialize).map(|(_, name)| name.clone());
         for f in &mut self.functions {
@@ -632,5 +632,3 @@ impl Module {
     /// native runtime expect them.
     pub fn fit(&mut self) { each(self.functions.iter_mut().filter(|f| !f.traits.elsewhere), fit::function); }
 }
-
-pub(crate) fn x(k: &str) -> bool { std::env::var("LUMEN_X").is_ok_and(|v| v.contains(k)) }

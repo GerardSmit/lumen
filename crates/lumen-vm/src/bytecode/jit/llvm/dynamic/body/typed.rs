@@ -400,25 +400,14 @@ impl Typed {
             if successors(pc, &f.code[pc].op).any(|n| !to.contains(&n)) { return None; }
         }
         let special = f.code.iter().enumerate().filter_map(|(pc, i)| i.rules.map(|rules| (pc, rules))).collect();
-        let mut expected = expected::numbers(f, policy.rules); if crate::ir::x("e") { expected.clear(); } if let Ok(range) = std::env::var("LUMEN_XN") {
-            static AT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            let (lo, hi) = range.split_once('-').map(|(a, b)| (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap())).unwrap();
-            expected.retain(|&pc| {
-                if !matches!(f.code[pc].op, ir::Op::GetField { .. }) { return true; }
-                let n = AT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let on = (lo..hi).contains(&n);
-                if on && hi - lo < 40 { eprintln!("XN {n} {} {pc} line {} {:?}", f.name, f.code[pc].at.line, f.code[pc].op); }
-                on
-            });
-            if AT.load(std::sync::atomic::Ordering::Relaxed) > 0 && f.name.contains("last") { eprintln!("XN total {}", AT.load(std::sync::atomic::Ordering::Relaxed)); }
-        }
+        let mut expected = expected::numbers(f, policy.rules);
         expected.retain(|pc| match acts.get(pc).map(Vec::as_slice) {
             Some([act]) => uses(act, &Regs::new(), false).is_some_and(|u| matches!(u.writes[..], [r] if Some(r as usize) == expected::result(&f.code[*pc].op))),
             _ => false,
         });
         let doubles = policy.guess == Kind::Num && policy.rules.has(Rules::DOUBLE_NUMBERS);
         let counts = expected.iter().copied()
-            .filter(|&pc| doubles && !crate::ir::x("7") && matches!(&f.code[pc].op, ir::Op::GetField { name, .. } if length(name))).collect();
+            .filter(|&pc| doubles && matches!(&f.code[pc].op, ir::Op::GetField { name, .. } if length(name))).collect();
         let mut t = Self {
             elements, expected, counts, whole: BTreeMap::new(), acts, nodes, first, end, states: BTreeMap::new(), live: BTreeMap::new(), falls_back: BTreeSet::new(), policy, special,
             clean: clean.clone(), held: BTreeMap::new(),
@@ -507,7 +496,7 @@ impl Typed {
             }
             if !changed {
                 let edges: Vec<(Node, Node)> = edges.iter().map(|&(from, to, _)| (from, to)).collect();
-                if self.policy.guess == Kind::Num && !crate::ir::x("w") { self.find_whole(&edges); }
+                if self.policy.guess == Kind::Num { self.find_whole(&edges); }
                 self.falls_back.extend(promoted.iter().filter(|(_, regs)| !regs.is_empty()).map(|(&node, _)| node));
                 return Some(());
             }
