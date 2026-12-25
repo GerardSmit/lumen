@@ -213,6 +213,11 @@ service! {
 
     fn lumen_d1_get_field(ctx, r, a, b, c, imm) {
         let site = c >> 1;
+        if let Some(length) = r.peek(b, |on| ctx.t_text_length(on, ctx.constant(imm))) {
+            if site != 0 { r.set(site, Value::NIL); }
+            r.set(a, length);
+            return Ok(());
+        }
         let place = requested_site(&r, site);
         if c & 1 == 0 {
             if let Some(found) = r.peek(b, |on| ctx.t_looked_up(on, imm)) {

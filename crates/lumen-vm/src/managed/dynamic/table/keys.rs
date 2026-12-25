@@ -256,6 +256,39 @@ impl Context {
         true
     }
 
+    /// The own fields of the object `on` in the order enumeration shows them, when all of them are plain
+    /// values under ordinary names: no accessor, hidden field, symbol or name of a position.
+    pub(in crate::managed::dynamic) fn t_plain_fields(&self, on: &Value) -> Option<Res<Vec<(Value, Value)>>> {
+        let rules = self.rules();
+        if !rules.has(Rules::TEXT_KEYS) || !rules.has(Rules::FIELDS_ARE_KEYS) { return None; }
+        let plain = |name: &[u8]| name.first() != Some(&0) && cursor::index_of(name).is_none();
+        let ordinary = |key: &Value| match Short::of(key.word()) {
+            Some(short) => plain(short.bytes()),
+            None => key.with_text(|t| !t.symbol && t.buffer.try_flatten() && plain(t.bytes())) == Some(true),
+        };
+        on.read_table(|t| {
+            if t.kind != abi::OBJECT || t.flags & BOXED != 0 || !t.hidden.is_empty() || t.weak != 0
+                || !t.keys.is_nil() || !t.items.is_empty() { return None; }
+            let mut out = Vec::new();
+            if out.try_reserve_exact(t.entries()).is_err() { return Some(self.exhausted()); }
+            if let Some(f) = &t.fixed {
+                if !f.shape.grows() || f.slots.len() != f.shape.names.len() { return None; }
+                let known = f.shape.spreads.get();
+                if known == Some(false) { return None; }
+                for (name, v) in f.shape.names.iter().zip(f.slots.iter()) {
+                    if v.tag() == abi::HOLE || known.is_none() && !ordinary(name) { return None; }
+                    out.push((name.clone(), v.clone()));
+                }
+            }
+            for e in t.map.iter() {
+                let Prop::Plain(v) = &e.val else { return None };
+                if v.tag() == abi::HOLE || !ordinary(&e.key) { return None; }
+                out.push((e.key.clone(), v.clone()));
+            }
+            Some(Ok(out))
+        })?
+    }
+
     /// The hash of a value as a key: an object answers by the `Hash` role of its class.
     pub(in crate::managed::dynamic) fn key_hash(&self, v: &Value) -> Res<u64> {
         match self.class_keying(v) {
@@ -323,6 +356,24 @@ mod tests {
                 assert!(ctx.t_quick_remove(&map, &Value::num(3.0)).is_none());
             });
         }
+    }
+
+    #[test]
+    fn plain_fields_are_those_enumeration_shows() {
+        let rules = Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
+            .with(Rules::PROTOTYPE_FIELD).with(Rules::FIELDS_ARE_KEYS).with(Rules::TEXT_KEYS);
+        with_names(rules, &["a", "longer name"], |ctx| {
+            let object = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let names = |on: &Value| ctx.t_plain_fields(on)
+                .map(|fields| fields.unwrap().iter().map(|(k, _)| ctx.display(k, false).unwrap()).collect::<Vec<_>>());
+            assert_eq!(names(&object), Some(Vec::new()));
+            for i in 0..2 { ctx.raw_set(&object, ctx.constant(i).clone(), Value::int(4)).unwrap(); }
+            ctx.raw_set(&object, ctx.new_text("made up").unwrap(), Value::int(5)).unwrap();
+            assert_eq!(names(&object).unwrap(), ["a", "longer name", "made up"]);
+            ctx.raw_set(&object, ctx.new_text("7").unwrap(), Value::int(6)).unwrap();
+            assert_eq!(names(&object), None);
+            assert_eq!(names(&ctx.new_table(Table::new(abi::MAP)).unwrap()), None);
+        });
     }
 
     #[cfg(target_pointer_width = "64")]
