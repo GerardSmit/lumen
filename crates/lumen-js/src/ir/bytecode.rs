@@ -73,8 +73,6 @@ fn top_names(body: &[Stmt], strict: bool) -> Vec<String> {
 /// interpreter has linked, to the bytecode of its main function. The names the body declares at its
 /// top live in the environment it runs in. Anything the target cannot write is an error, and the
 /// caller keeps the old compiler for that body.
-///
-/// The chunk of `alone` starts without a closure, so its caller can give it one.
 pub(crate) fn compile(
     i: &Interp, body: &[Stmt], strict: bool, module: bool, alone: Option<&Rc<ast::Function>>,
 ) -> Result<Rc<Proto<JsLang>>, String> {
@@ -113,14 +111,13 @@ pub(crate) fn compile(
     if !facts.texts.is_empty() || !facts.evaluated.is_empty() {
         return Err("a script that runs text as code".into());
     }
-    let empty = Chunk::for_ir(&IrFrame::default(), false);
+    let empty = Chunk::for_ir(&IrFrame::default());
     let unit = Rc::new(Unit { program, facts, strict, id: next_id(), numbers: Cell::default(), empty, ahead: Ahead::new(make) });
     let debug = i.vm_shared.debug.attached();
     let mut c = unit.compiler(debug);
     c.completes = true;
     c.lazily = !debug && alone.is_none();
     let main = c.module("<script>", &lowered[0].body, strict, module && ast::waits(body))?;
-    let open = alone.and_then(|f| c.sources.iter().find(|(_, s)| Rc::ptr_eq(s, f)).map(|(&id, _)| id));
     let compiled = unit.compiled(c, main, true);
     let mut left: VecDeque<Rc<Later>> = compiled.later.values().cloned().collect();
     if Ahead::<Part, Result<Made, String>>::helps() {
@@ -130,7 +127,7 @@ pub(crate) fn compile(
             left.extend(later.code.borrow().iter().flat_map(|(code, _)| code.later.values().cloned()));
         }
     }
-    unit.write(i, compiled, open, None)
+    unit.write(i, compiled, None)
 }
 
 /// The most functions that are compiled before anything calls them. Programs with more use few of them.
@@ -204,7 +201,7 @@ impl Later {
     fn write(&self, i: &Interp, shown: Rc<ast::Function>) -> Result<Proto<JsLang>, String> {
         self.compile(i.vm_shared.debug.attached(), false)?;
         let (compiled, at) = self.code.take().ok_or("a function that is written already")?;
-        let maker = self.unit.write(i, compiled, None, Some((at, shown)))?;
+        let maker = self.unit.write(i, compiled, Some((at, shown)))?;
         let made = Rc::into_inner(maker).and_then(|maker| maker.protos.into_vec().into_iter().next()).and_then(Rc::into_inner);
         made.ok_or_else(|| "a function without its closure".into())
     }
@@ -249,9 +246,9 @@ impl Unit {
         Compiled { work, sources: c.sources, later }
     }
 
-    /// The bytecode of the main function of `compiled`. The chunk of `open` starts without a closure. `shown` is a function that function objects have already.
+    /// The bytecode of the main function of `compiled`. `shown` is a function that function objects have already.
     fn write(
-        &self, i: &Interp, compiled: Compiled, open: Option<FuncId>, shown: Option<(FuncId, Rc<ast::Function>)>,
+        &self, i: &Interp, compiled: Compiled, shown: Option<(FuncId, Rc<ast::Function>)>,
     ) -> Result<Rc<Proto<JsLang>>, String> {
         let Compiled { work, sources, later } = compiled;
         let made = match work {
@@ -265,7 +262,7 @@ impl Unit {
             Ok((name, symbol.ok_or("a symbol that is not well known")?))
         };
         let symbols = symbols.into_iter().map(symbol).collect::<Result<_, String>>()?;
-        let target = Bytecode { i, id: self.id, sources, layouts, refs: RefCell::default(), symbols, open, later, empty: self.empty.clone(), shown };
+        let target = Bytecode { i, id: self.id, sources, layouts, refs: RefCell::default(), symbols, later, empty: self.empty.clone(), shown };
         let protos: Vec<Rc<Proto<JsLang>>> = ready.write(&target)?;
         protos.get(ready.module.init[0]).cloned().ok_or_else(|| "a script without a main function".into())
     }
@@ -387,8 +384,7 @@ pub(crate) fn compile_function(i: &Interp, func: &Rc<ast::Function>) -> Option<R
         return None;
     }
     let chunk = proto.data.ir.as_ref()?.chunk.clone();
-    chunk.close(Closure::shared(proto));
-    Some(chunk)
+    Some(chunk.around(Closure::shared(proto)))
 }
 
 /// The closure of a main function, whose chunk the script frame running it takes.
@@ -620,7 +616,6 @@ struct Bytecode<'a> {
     /// The well-known symbols the module names, from the interpreter that runs it.
     symbols: BTreeMap<Vec<u8>, Value>,
     /// The function whose chunk starts without a closure.
-    open: Option<FuncId>,
     /// The functions that are compiled when something calls them, and what stands for their chunk.
     later: BTreeMap<FuncId, Rc<Later>>,
     empty: Rc<Chunk>,
@@ -923,7 +918,7 @@ impl Target<JsLang> for Bytecode<'_> {
             this: layout.this,
             derived: layout.derived,
         };
-        let chunk = Chunk::for_ir(&frame, self.open == Some(f.origin));
+        let chunk = Chunk::for_ir(&frame);
         let strict = !module.function_rules(f).has(Rules::IGNORED_WRITES);
         let func = self.shown(f, strict);
         let _ = func.code.set(Some(chunk.clone()));

@@ -461,7 +461,7 @@ impl Chunk {
     /// function refer to by number ([`IrFrame::refs`]), each read or write of a variable with a
     /// cache of its own.
     #[cfg(feature = "compiler")]
-    pub(crate) fn for_ir(frame: &IrFrame, open: bool) -> Rc<Chunk> {
+    pub(crate) fn for_ir(frame: &IrFrame) -> Rc<Chunk> {
         let ops: Vec<Op> = frame
             .refs
             .iter()
@@ -493,16 +493,27 @@ impl Chunk {
             name_pins: std::cell::RefCell::new(vec![None; caches]),
             derived: frame.derived,
             positions,
-            // Its instructions are in the function object, not here, unless it is `open` for a
-            // closure of them.
-            shared: if open { std::cell::OnceCell::new() } else { std::cell::OnceCell::from(None) },
+            // Its instructions are in the function object, not here.
+            shared: std::cell::OnceCell::from(None),
         })
     }
 
-    /// Give a chunk [`Chunk::for_ir`] left open the closure that runs it.
+    /// A chunk like this one that runs `closure`, whose code has this one: another chunk, since one that
+    /// its own closure leads back to would never go.
     #[cfg(feature = "compiler")]
-    pub(crate) fn close(&self, closure: lumen_vm::bytecode::Closure<shared::JsLang>) {
-        let _ = self.shared.set(Some(Box::new(closure)));
+    pub(crate) fn around(&self, closure: lumen_vm::bytecode::Closure<shared::JsLang>) -> Rc<Chunk> {
+        let caches = self.ops.len();
+        Rc::new(Chunk {
+            ops: self.ops.clone(),
+            names: self.names.clone(),
+            name_caches: vec![std::cell::Cell::new(NameIc::EMPTY); caches],
+            name_chains: vec![std::cell::Cell::new(NameChain::EMPTY); caches],
+            name_paths: (0..caches).map(|_| std::cell::RefCell::new(None)).collect(),
+            name_pins: std::cell::RefCell::new(vec![None; caches]),
+            positions: self.positions.clone(),
+            shared: std::cell::OnceCell::from(Some(Box::new(closure))),
+            ..*self
+        })
     }
 
     /// Whether the chunk is all it takes to run its function. The code of a function inside another

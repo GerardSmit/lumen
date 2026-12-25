@@ -514,7 +514,14 @@ impl Drop for Engine {
         }
         drop(std::mem::replace(&mut self.interp, Box::new(Interp::uninitialized())));
         release_thread_realm_roots();
-        self.interp.gc_collect();
+        // What the dead held by a count alone can be garbage that refers to itself.
+        loop {
+            let before = value::live_objects();
+            self.interp.gc_collect();
+            if value::live_objects() >= before {
+                break;
+            }
+        }
         release_thread_dead_weaks();
         value::gc_trim_quiescent_heap();
         // Native owning cores stay online after their final worker exits. Return
