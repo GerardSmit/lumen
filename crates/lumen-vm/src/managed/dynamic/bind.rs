@@ -233,6 +233,25 @@ pub(super) fn module(ctx: &Context, args: &[Value]) -> Res<Value> {
     Ok(object)
 }
 
+#[cfg(feature = "aot-buffer")]
+impl Context {
+    /// The class of byte arrays, in a program whose texts cannot hold any bytes.
+    fn byte_class(&self) -> Option<Value> {
+        if self.rules().units() != UTF16 { return None; }
+        let name = self.new_text("Uint8Array").ok()?;
+        self.raw_get(&self.state().globals, &name).ok()?
+    }
+
+    fn byte_array(&self, class: &Value, bytes: Vec<u8>) -> Res<Value> {
+        let proto = self.field(class, &self.new_text("prototype")?)?;
+        let len = bytes.len();
+        self.typed_make(super::typed::Info {
+            buffer: self.object(Object::Bytes(bytes.into()))?, offset: 0, len,
+            kind: lumen_common::buffer::ElemKind::U8, flags: abi::TYPED_LENIENT, proto,
+        })
+    }
+}
+
 impl Context {
     /// An object holding the functions and constants of a module, named as `view` names them.
     fn module_object(&self, view: View, items: ModuleItems<Compiled>) -> Res<Value> {
@@ -568,7 +587,10 @@ impl Host for Compiled {
     }
     fn from_string(s: &mut Session, text: String) -> Value { Self::from_str(s, &text) }
     fn from_bytes(s: &mut Session, b: Vec<u8>) -> Value {
-        s.context().new_bytes(&b).unwrap_or(Value::NIL)
+        let ctx = s.context();
+        #[cfg(feature = "aot-buffer")]
+        if let Some(class) = ctx.byte_class() { return ctx.byte_array(&class, b).unwrap_or(Value::NIL); }
+        ctx.new_bytes(&b).unwrap_or(Value::NIL)
     }
     fn from_list(s: &mut Session, items: Vec<Value>) -> Value {
         s.context().new_list(abi::LIST, items).unwrap_or(Value::NIL)
@@ -791,6 +813,25 @@ mod tests {
             let cx = call();
             assert_eq!(Compiled::to_bytes(&cx, &all, at).unwrap()[3..9], [3, 9, 9, 9, 9, 8]);
             assert!(Compiled::to_bytes(&cx, &view(12, 1), at).is_err() || Compiled::to_bytes(&cx, &view(12, 1), at).unwrap().is_empty());
+        });
+    }
+
+    #[cfg(feature = "aot-buffer")]
+    #[test]
+    fn byte_results_are_views_where_the_program_has_byte_arrays() {
+        let font = [0u8, 1, 0, 0xff, 0xfe];
+        with_names(Rules(u128::from(UTF16) << 4), &[], |ctx| {
+            let mut session = Session::new(ctx, View::new(b"js", abi::OBJECT, true, true).unwrap());
+            Compiled::from_bytes(&mut session, font.to_vec());
+            assert_eq!(ctx.pending.replace(0), crate::aot_abi::ENCODING, "a program without the class gets text");
+            let (class, proto) = (ctx.new_table(Table::new(abi::OBJECT)).unwrap(), ctx.new_table(Table::new(abi::OBJECT)).unwrap());
+            ctx.raw_set(&class, ctx.new_text("prototype").unwrap(), proto.clone()).unwrap();
+            ctx.raw_set(&ctx.state().globals, ctx.new_text("Uint8Array").unwrap(), class).unwrap();
+            let bytes = Compiled::from_bytes(&mut session, font.to_vec());
+            let info = ctx.typed_info(&bytes).unwrap();
+            assert_eq!((info.offset, info.len, info.kind.size(), info.flags), (0, 5, 1, abi::TYPED_LENIENT));
+            assert!(info.proto.word() == proto.word());
+            assert_eq!(ctx.buffer_size(&info.buffer), Some((5, None)));
         });
     }
 
