@@ -209,6 +209,8 @@ pub struct Method {
 /// field in. The other kinds hold for tables with the prototype `proto`, as [`Direct::proto`] names it,
 /// while the count of changes is `changes`: [`LOOKUP_VALUE`] when the read gives `value`, NIL for a
 /// field found nowhere, and [`LOOKUP_GETTER`] when it calls `value`.
+/// A store has a key of its own ([`Lookup::STORES`]) and the kind [`LOOKUP_SETTER`]: it calls `value`, also only
+/// for tables with [`Direct::grown`], which take new fields.
 #[repr(C)]
 pub struct Lookup {
     pub shape: u64,
@@ -223,11 +225,14 @@ pub struct Lookup {
 pub const LOOKUP_SLOT: u32 = 1;
 pub const LOOKUP_VALUE: u32 = 2;
 pub const LOOKUP_GETTER: u32 = 3;
+pub const LOOKUP_SETTER: u32 = 4;
 
 impl Lookup {
     /// Spreads the sum of shape and key over the bits above [`Self::SHIFT`].
     pub const SPREAD: u64 = 0x9E37_79B9_7F4A_7C15;
     pub const SHIFT: u32 = 40;
+    /// Set in the keys of stores.
+    pub const STORES: u64 = 1 << 63;
     /// The name with the constant index `name` as the operations under the rule set `rules` read it.
     pub const fn key(name: u32, rules: u64) -> u64 { rules << 32 | name as u64 }
     pub const fn index(shape: u64, key: u64, mask: u64) -> u64 {
@@ -1347,6 +1352,12 @@ services! {
     /// status `imm`: pops its activation, and stores in `R(a)` what the body returned where that
     /// replaces the instance.
     ConstructLeave = 78, "aot-dynamic", lumen_d1_construct_leave, ANY;
+    /// Begin to run the initializer that a class itself has under the name `K(imm)` on the object `R(a)`, with
+    /// `b - 1` arguments from `a+1`, for compiled code to finish with [`Service::ConstructLeave`]. The low half of
+    /// `c` is the register of that class, the high half that of the class being constructed. The activation is
+    /// pushed as by [`Service::ConstructEnter`], and the address of the body is in [`CallStack::result`]. Returns
+    /// [`crate::aot_abi::UNSUPPORTED`], with nothing changed, when it does not begin so.
+    InitializeEnter = 89, "aot-dynamic", lumen_d1_initialize_enter, ANY;
     /// Return `b - 1` registers from `a`. `b == 0`: registers up to `imm`,
     /// then the pack. A body that returns one value may instead move it to its register 0 and
     /// return [`crate::aot_abi::RETURNED`]. The service does that itself, with that status, when

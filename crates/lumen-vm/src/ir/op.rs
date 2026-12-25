@@ -331,6 +331,11 @@ pub enum Op {
     /// Call with the arguments in a list, and named ones in a map.
     CallList { dst: Reg, callee: Reg, list: Reg, names: Option<Reg> },
     Construct { dst: Reg, class: Reg, args: Vec<Reg> },
+    /// Run the function that `class` itself holds under `member` with `object` as its receiver, as a part of
+    /// constructing `target`. `ran` receives whether that happened, and `object` what the function returned when that
+    /// is an object. Where it did not happen nothing did: an output may always answer false, and one without calls of
+    /// this kind does.
+    Initialize { ran: Reg, class: Reg, member: Const, object: Reg, target: Reg, args: Vec<Reg> },
     Return { values: Args },
     /// The arguments after the parameters.
     Varargs { results: Results },
@@ -513,6 +518,12 @@ impl Op {
                 f(*dst, true);
             }
             Self::Construct { dst, class, args } => { f(*class, false); all(f, args); f(*dst, true); }
+            Self::Initialize { ran, class, object, target, args, .. } => {
+                all(f, &[*class, *object, *target]);
+                all(f, args);
+                f(*object, true);
+                f(*ran, true);
+            }
             Self::Return { values } => all(f, &values.regs),
             Self::Varargs { results: r } => results(f, r),
             Self::ForPrep { at, .. } | Self::ForLoop { at, .. } | Self::ForInPrep { at, .. } => {

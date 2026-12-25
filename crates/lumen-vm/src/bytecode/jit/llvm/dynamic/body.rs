@@ -1052,6 +1052,34 @@ impl Lower<'_, '_, '_> {
         self.after(Service::Construct, status)
     }
 
+    /// Run the initializer that `class` itself has under `member` on `object`, with the `count` arguments behind it.
+    fn initialize(&mut self, ran: u32, (class, target): (u32, u32), member: &Const, object: u32, count: u32) -> Result<(), String> {
+        let no = self.int(0);
+        if self.cold() || self.build.ir.suspends || count > direct::ARGS || class > 0xffff || target > 0xffff { return self.store_flag(ran, no); }
+        self.record_rules()?;
+        let name = self.build.pool.add(member);
+        let f = direct::initialization(self.build, &mut self.b, &mut self.refs, count)?;
+        let args = [self.ctx, self.base, self.int(object), self.int(class | target << 16), self.int(name)];
+        let status = self.b.call_fn(f, &args)[0];
+        self.known.clear();
+        let declined = self.is_status(status, abi::NO_RESULT);
+        let (entered, other, done) = (self.b.create_block(), self.b.create_block(), self.b.create_block());
+        self.b.brif(declined, other, &[], entered, &[]);
+        self.b.switch_to_block(entered);
+        self.after(Service::InitializeEnter, status)?;
+        let yes = self.int(1);
+        self.store_flag(ran, yes)?;
+        self.b.jump(done, &[]);
+        self.b.switch_to_block(other);
+        self.known.clear();
+        let no = self.int(0);
+        self.store_flag(ran, no)?;
+        self.b.jump(done, &[]);
+        self.b.switch_to_block(done);
+        self.known.clear();
+        Ok(())
+    }
+
     /// Emit `fast` when `guard` holds and the service otherwise.
     fn fast(
         &mut self, guard: impl FnOnce(&mut Self) -> Value, fast: impl FnOnce(&mut Self), slow: impl FnOnce(&mut Self) -> Result<(), String>,
@@ -1922,10 +1950,8 @@ impl Lower<'_, '_, '_> {
         self.nested_read(dst, at)?;
         self.read_slot(dst, at, None, Some(slow))?;
         let ask = move |l: &mut Self| {
-            let found = l.find_field(dst, on, name)?;
-            let (ask, done) = (l.b.create_block(), l.b.create_block());
-            l.b.brif(found, done, &[], ask, &[]);
-            l.b.switch_to_block(ask);
+            let done = l.b.create_block();
+            l.find_field(dst, on, name, done)?;
             let scratch = l.request_field(site);
             l.call(Service::GetField, dst, on, scratch << 1, name)?;
             l.b.jump(done, &[]);
@@ -2307,6 +2333,7 @@ impl Lower<'_, '_, '_> {
             let (ask, done) = (l.b.create_block(), l.b.create_block());
             l.b.brif(added, done, &[], ask, &[]);
             l.b.switch_to_block(ask);
+            l.put_field(src, on, name, done)?;
             let scratch = l.request_field(site);
             l.call(Service::SetField, src, on, scratch, name)?;
             l.b.jump(done, &[]);
@@ -3408,6 +3435,8 @@ impl Lower<'_, '_, '_> {
             }
             Op::CallList { dst, callee, list, names } => self.call(Service::CallList, r(dst), r(callee), r(list), names.map_or(0, |r| r as u32 + 1))?,
             Op::Construct { dst, args, .. } => self.construct(r(dst), args.len() as u32 + 1)?,
+            Op::Initialize { ran, class, member, object, target, args } =>
+                self.initialize(r(ran), (r(class), r(target)), member, r(object), args.len() as u32)?,
             Op::Return { values } => {
                 let at = first(&values.regs);
                 let (count, open) = counted(at, values);

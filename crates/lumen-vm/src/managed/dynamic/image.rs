@@ -780,8 +780,20 @@ pub(super) mod tests {
     pub(in crate::managed::dynamic) fn with_callback(
         rules: Rules, flags: u32, body: Body, test: impl FnOnce(&Context, Value),
     ) {
+        with_named_callback(rules, flags, &[], body, test)
+    }
+
+    /// [`with_callback`] in a program with `names` for constants.
+    pub(in crate::managed::dynamic) fn with_named_callback(
+        rules: Rules, flags: u32, names: &[&str], body: Body, test: impl FnOnce(&Context, Value),
+    ) {
         let mut image = header(rules.0);
-        empty_sections(&mut image, 1);
+        image.extend((names.len() as u32).to_le_bytes());
+        for name in names {
+            image.push(abi::REF as u8);
+            image.extend((name.len() as u32).to_le_bytes());
+            image.extend_from_slice(name.as_bytes());
+        }
         image.extend(1u32.to_le_bytes());
         image.extend(abi::NONE.to_le_bytes());
         image.extend(flags.to_le_bytes());

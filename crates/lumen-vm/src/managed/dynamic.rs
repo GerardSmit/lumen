@@ -385,6 +385,10 @@ pub(in crate::managed::dynamic) struct Plan {
     pub index: u32,
     pub size: usize,
     pub params: usize,
+    /// How many arguments it takes at least, the object included. The parameters left stay NIL.
+    pub least: usize,
+    /// It takes the object it initializes first.
+    pub receives: bool,
     pub reads_target: bool,
 }
 
@@ -547,9 +551,30 @@ pub struct Function {
     /// What compiled code reads of the function: `data` is the address of the captures, which
     /// keep their place for the life of the function, or 0 without any.
     pub captures: abi::Direct,
+    /// Where this goes when its object dies.
+    pub(in crate::managed) home: Option<core::ptr::NonNull<Spares>>,
 }
 
 impl Function {
+    /// The most captures whose storage is kept for another closure.
+    const MOST_KEPT: usize = 8;
+
+    /// Whether this, of an object that dies, is a closure that holds nothing but its captures, so that
+    /// [`Function::retire`] can empty it.
+    #[inline]
+    pub(in crate::managed) fn recyclable(&self) -> bool {
+        self.home.is_some() && self.unbound() && self.fields.is_nil() && self.upvalues.capacity() <= Self::MOST_KEPT
+            && self.arguments.capacity() == 0 && self.trailing.capacity() == 0 && self.defaults.capacity() == 0
+    }
+
+    /// Release what a [recyclable](Function::recyclable) closure captured, and keep its storage for another one.
+    pub(in crate::managed) fn retire(mut function: Box<Self>) {
+        // No reference finds the closure any more, so nothing sees a capture that went.
+        function.upvalues.clear();
+        // SAFETY: the context that holds the spare closures outlives the objects of its heap.
+        if let Some(home) = function.home { unsafe { home.as_ref() }.keep_function(function); }
+    }
+
     /// A closure as written: bound to no receiver, target or arguments.
     pub fn unbound(&self) -> bool {
         self.target.is_nil() && self.receiver.tag() == abi::HOLE && self.arguments.is_empty() && self.trailing.is_empty()

@@ -113,14 +113,16 @@ unsafe impl GcPayload for Payload {
         self.kind = Kind::Empty;
     }
 
-    /// The table of an object with nothing but fields is emptied for the next object.
+    /// The table of an object with nothing but fields is emptied for the next object, and so is a closure.
     #[cfg(feature = "aot-dynamic")]
     #[inline(always)]
     unsafe fn drop_in_box(this: *mut Self, _later: impl FnMut(Gc<Self>)) -> bool {
         // SAFETY: the caller gives a dying payload up. No other part of it needs a drop.
-        let Kind::Dynamic(dynamic::Object::Table(table)) = &(*this).kind else { return false };
-        if !table.recyclable() { return false; }
-        dynamic::Table::retire(ptr::read(table));
+        match &(*this).kind {
+            Kind::Dynamic(dynamic::Object::Table(table)) if table.recyclable() => dynamic::Table::retire(ptr::read(table)),
+            Kind::Dynamic(dynamic::Object::Function(function)) if function.recyclable() => dynamic::Function::retire(ptr::read(function)),
+            _ => return false,
+        }
         true
     }
 

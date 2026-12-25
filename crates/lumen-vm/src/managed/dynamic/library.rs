@@ -1410,7 +1410,7 @@ fn bind(ctx: &Context, args: &[Value]) -> Res<Value> {
     arguments.extend(args.iter().skip(2).cloned());
     let bound = Function {
         index: 0, upvalues: Vec::new(), receiver: arg(args, 1), target, arguments, trailing: Vec::new(),
-        defaults: Vec::new(), fields: Value::NIL, captures: abi::Direct::default(),
+        defaults: Vec::new(), fields: Value::NIL, captures: abi::Direct::default(), home: None,
     };
     ctx.object(Object::Function(ctx.boxed(bound)?))
 }
@@ -1421,7 +1421,7 @@ fn bind_trailing(ctx: &Context, args: &[Value]) -> Res<Value> {
     let trailing = cloned(ctx, args.get(1..).unwrap_or(&[]))?;
     let bound = Function {
         index: 0, upvalues: Vec::new(), receiver: Value::HOLE, target, arguments: Vec::new(), trailing,
-        defaults: Vec::new(), fields: Value::NIL, captures: abi::Direct::default(),
+        defaults: Vec::new(), fields: Value::NIL, captures: abi::Direct::default(), home: None,
     };
     ctx.object(Object::Function(ctx.boxed(bound)?))
 }

@@ -146,6 +146,7 @@ fn every_operation_lowers() {
         Op::GetPrototype { dst: 0, src: 1 }, Op::SetPrototype { on: 0, proto: 1 }, Op::InstanceOf { dst: 0, src: 1, class: 2 },
         Op::Call { callee: 1, receiver: Some(0), args: Args::one(2), results: Results::Open }, Op::Append { to: 0, items: Args::open(1, 1) },
         Op::CallList { dst: 0, callee: 1, list: 2, names: Some(3) }, Op::Construct { dst: 0, class: 3, args: vec![1, 5] },
+        Op::Initialize { ran: 0, class: 3, member: name(), object: 1, target: 4, args: vec![5, 2] },
         Op::Varargs { results: Results::To { first: 1, count: 2 } }, Op::RestList { dst: 0, tuple: true }, Op::ArgCount { dst: 0 }, Op::RestCount { dst: 0 },
         Op::Iterate { dst: 0, src: 1, over: Over::Pairs }, Op::Next { dst: 1, iterator: 0, has: 2 }, Op::Unpack { first: 1, count: 3, src: 0, how: Spread::Rest(1) },
         Op::CloseIterator { iterator: 0, result: Some((1, 2)) }, Op::Yield { values: Args::one(0), results: Results::one(1) }, Op::Await { dst: 0, src: 1 }, Op::Delegate { dst: 0, src: 1 },
@@ -193,6 +194,23 @@ fn every_operation_lowers() {
         "lumen_d1_unpack", "lumen_d1_await", "lumen_d1_set_slice", "lumen_d1_increment", "lumen_d1_define", "lumen_d1_get_private", "lumen_d1_set_private", "lumen_d1_new_target",
         "lumen_d1_iterate_async", "lumen_d1_next_async", "lumen_d1_close_iterator", "lumen_d1_is_kind",
     ] {
+        assert!(text.windows(name.len()).any(|w| w == name.as_bytes()), "{name}");
+    }
+}
+
+#[test]
+fn an_initializer_runs_on_an_object_that_is_there() {
+    let mut main = Builder::new("main", 0);
+    let f = main.reg();
+    main.emit(Op::Closure { dst: f, function: 1, captures: vec![] });
+    main.set_global("f", f);
+    main.ret(vec![]);
+    let mut b = Builder::new("f", 4);
+    let ran = b.reg();
+    b.emit(Op::Initialize { ran, class: 0, member: Const::text("start"), object: 1, target: 2, args: vec![3] });
+    b.ret(vec![ran, 1]);
+    let text = compile(module(vec![main.finish().unwrap(), b.finish().unwrap()])).unwrap();
+    for name in ["lumen_d1_initialize_enter", "lumen_d1_construct_leave"] {
         assert!(text.windows(name.len()).any(|w| w == name.as_bytes()), "{name}");
     }
 }

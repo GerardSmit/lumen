@@ -393,7 +393,7 @@ impl Drop for TableBox {
 /// Emptied tables of dead objects, each with the storage its fields had, for the next objects.
 /// They live in the context, which outlives every object of its heap.
 #[derive(Default)]
-pub(in crate::managed) struct Spares(core::cell::RefCell<Vec<TableBox>>);
+pub(in crate::managed) struct Spares(core::cell::RefCell<Vec<TableBox>>, core::cell::RefCell<Vec<Box<Function>>>);
 
 impl Spares {
     /// How many are kept.
@@ -404,6 +404,14 @@ impl Spares {
     };
 
     pub(super) fn take(&self) -> Option<TableBox> { self.0.borrow_mut().pop() }
+
+    /// A closure that died, emptied.
+    pub(super) fn take_function(&self) -> Option<Box<Function>> { self.1.borrow_mut().pop() }
+
+    pub(super) fn keep_function(&self, function: Box<Function>) {
+        let mut kept = self.1.borrow_mut();
+        if kept.len() < Self::KEPT && kept.try_reserve(1).is_ok() { kept.push(function); }
+    }
 
     fn keep(&self, table: TableBox) {
         let mut kept = self.0.borrow_mut();

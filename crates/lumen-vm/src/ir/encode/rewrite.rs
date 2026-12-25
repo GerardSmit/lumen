@@ -65,6 +65,10 @@ pub(super) fn regs_mut(op: &mut Op, f: &mut dyn FnMut(&mut Reg)) {
         }
         Op::CallList { dst, callee, list, names } => { f(dst); f(callee); f(list); if let Some(n) = names { f(n); } }
         Op::Construct { dst, class, args } => { f(dst); f(class); args.iter_mut().for_each(f); }
+        Op::Initialize { ran, class, object, target, args, .. } => {
+            for r in [ran, class, object, target] { f(r); }
+            args.iter_mut().for_each(f);
+        }
         Op::Return { values } => values.regs.iter_mut().for_each(f),
         Op::Varargs { results: r } => results(f, r),
         Op::ForPrep { at, .. } | Op::ForLoop { at, .. } | Op::ForInPrep { at, .. } | Op::ForInNext { at, .. } | Op::ForInLoop { at, .. } => f(at),
