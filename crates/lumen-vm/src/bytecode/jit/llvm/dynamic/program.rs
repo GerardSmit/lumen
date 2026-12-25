@@ -87,6 +87,8 @@ pub(super) struct Build<'p> {
     pub compact: bool,
     /// The program defines setters.
     pub setters: bool,
+    /// The numbers of the names of records, by the constants that they are. See [`abi::CallStack::literals`].
+    literals: BTreeMap<Vec<u32>, u32>,
 }
 
 /// The flags of a function in the image.
@@ -181,6 +183,14 @@ impl Build<'_> {
     pub(super) fn call_site(&mut self, unit: u32, pc: usize) -> u32 { self.calls.reserve(unit, pc) }
 
     pub(super) fn index_base(&mut self) -> u32 { self.fields.index_base() }
+
+    /// The number of the names of a record, which are the constants `keys`. None when there are too many of them.
+    pub(super) fn literal(&mut self, keys: &[u32]) -> Option<u32> {
+        if let Some(&n) = self.literals.get(keys) { return Some(n); }
+        let n = u32::try_from(self.literals.len()).ok().filter(|&n| n < abi::LITERALS)?;
+        self.literals.insert(keys.to_vec(), n);
+        Some(n)
+    }
 
     /// The index of a set of rules in the image, which services find in the frame of the caller.
     /// None when the program has one set: services then read the module's.
@@ -304,6 +314,7 @@ impl Compiler {
             fields: Sites::default(), repeated: repeated_fields(&program), calls: Sites::default(), packed: false,
             one_result: one_result(&program), compact: self.opt != Optimization::None,
             setters: program.functions.iter().flat_map(|f| &f.code).any(|i| matches!(i.op, ir::Op::Accessor { setter: true, .. })),
+            literals: BTreeMap::new(),
         };
         phases.end("types");
         if std::env::var_os("LUMEN_VM_JIT_LOG").is_some() {

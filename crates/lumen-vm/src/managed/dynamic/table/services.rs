@@ -446,6 +446,8 @@ service! {
     }
 
     fn lumen_d1_new(ctx, r, a, b, c, imm) {
+        let named = if imm & abi::TAKES_ITEMS != 0 { 0 } else { imm >> abi::LITERAL_SHIFT };
+        let imm = if named != 0 { imm & ((1 << abi::LITERAL_SHIFT) - 1) } else { imm };
         let room = if c == 0 { b as usize } else { c as usize };
         let value = match imm {
             _ if imm & abi::TAKES_ITEMS != 0 => {
@@ -482,6 +484,7 @@ service! {
             }
             _ => return ctx.raise(abi::TYPE),
         };
+        if named != 0 { ctx.t_keep_literal(named as usize - 1, &value, c as usize); }
         r.set(a, value);
         Ok(())
     }
