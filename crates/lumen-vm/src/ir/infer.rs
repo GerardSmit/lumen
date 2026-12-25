@@ -1357,6 +1357,8 @@ impl Fun<'_> {
             match self.entry[h.at].as_mut() {
                 Some(old) => {
                     let mut changed = if again { old.rejoin(st, &written, m, h.at, &mut self.lost) } else { old.join(st, m, h.at, &mut self.lost) };
+                    // The exception takes the place of what was in its register.
+                    if !self.lost.is_empty() { self.lost.retain(|l| (l.0, l.1) != (h.at, h.value) || matches!(l.2, Leak::Func(_))); }
                     if let Some(Slot::Func(f)) = old.regs.get(&h.value) { self.lost.insert((h.at, h.value, Leak::Func(*f))); }
                     let before = (old.regs.len(), old.tests.len());
                     old.forget(h.value);

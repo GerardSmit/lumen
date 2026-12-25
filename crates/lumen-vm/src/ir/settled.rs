@@ -140,6 +140,7 @@ pub struct Settled {
     constants: BTreeMap<(FuncId, usize), Const>,
     cells: BTreeMap<(FuncId, usize), Cell>,
     cell_registers: BTreeMap<(FuncId, Reg), Cell>,
+    certain: BTreeSet<(FuncId, usize)>,
     /// The operations that empty a cell.
     empties: BTreeSet<(FuncId, usize)>,
     /// The functions of which only [`Op::Closure`] makes closures.
@@ -155,6 +156,9 @@ impl Settled {
     /// The function that the cell in the register `r` of `f` holds once it is set, or the register itself where
     /// closures capture its value.
     pub fn register(&self, f: FuncId, r: Reg) -> Option<FuncId> { self.registers.get(&(f, r)).copied() }
+
+    /// Whether the capture `index` of `f` is a value that was there when the closure was made.
+    pub fn certain(&self, f: FuncId, index: usize) -> bool { self.certain.contains(&(f, index)) }
 
     /// The constant that the capture `index` of `f` holds once it is set.
     pub fn constant(&self, f: FuncId, index: usize) -> Option<&Const> { self.constants.get(&(f, index)) }
@@ -243,6 +247,19 @@ fn jumped(f: &Function) -> Vec<bool> {
     jumped
 }
 
+/// Whether `r` surely got a value before `pc`: just before it, or at the start of the function.
+fn filled(f: &Function, jumped: &[bool], pc: usize, r: Reg) -> bool {
+    let writes = |at: usize| { let mut found = false; f.code[at].op.visit(&mut |x, written| found |= written && x == r); found };
+    let empty = |at: usize| matches!(f.code[at].op, Op::Const { value: Const::Nil | Const::Hole, .. } | Op::Clear { .. });
+    for at in (0..pc).rev() {
+        if jumped[at + 1] || f.code[at].op.ends() { break; }
+        if writes(at) { return !empty(at); }
+    }
+    if (0..f.code.len()).any(|at| writes(at) && empty(at)) { return false; }
+    let Some(first) = (0..pc).find(|&at| writes(at)) else { return false };
+    !f.code[..first].iter().any(|i| i.op.ends() || i.op.target().is_some_and(|to| to > first) || matches!(i.op, Op::Enter { .. }))
+}
+
 /// What `src` holds before `pc`, from the instructions that led there without a jump.
 fn stored(f: &Function, jumped: &[bool], pc: usize, mut src: Reg) -> Stored {
     let any = Stored::Value(Held::Any);
@@ -301,6 +318,9 @@ pub fn module(m: &Module) -> Settled {
                     for (index, c) in captures.iter().enumerate() {
                         let from = match c { Capture::Reg(r) => Place::Register(id, *r), Capture::Outer(i) => Place::Capture(id, *i) };
                         all.same(Place::Capture(*function, index), from);
+                        if let Capture::Reg(r) = c {
+                            if captured.get(r) == Some(&false) && !filled(f, &jumped, pc, *r) { all.store(from, Stored::Nil); }
+                        }
                     }
                 }
                 Op::CaptureOf { dst, function, index, cell: true, .. } => all.same(Place::Capture(*function, *index), Place::Register(id, *dst)),
@@ -376,6 +396,9 @@ pub fn module(m: &Module) -> Settled {
                 Place::Register(f, r) => { out.cell_registers.insert((f, r), cell); }
             }
         }
+        if all.uses[at] == [true, false] && !all.open[at] && !all.gaps[at].nil && !all.gaps[at].hole {
+            if let Place::Capture(f, i) = p { out.certain.insert((f, i)); }
+        }
         match (&all.held[at], p) {
             (Held::One(g), Place::Capture(f, i)) => if let Some(slot) = out.functions[f].get_mut(i) { *slot = Some(*g); },
             (Held::One(g), Place::Register(f, r)) => { out.registers.insert((f, r), *g); }
@@ -435,6 +458,30 @@ mod function_tests {
         assert_eq!(held(&program(again, |_| {})), Some(1));
         let unset = |b: &mut Builder| { let x = b.reg(); b.constant(x, Const::Nil); b.emit(Op::SetCell { cell: 1, src: x }); };
         assert_eq!(held(&program(unset, |_| {})), Some(1));
+    }
+
+    #[test]
+    fn a_value_is_certain_when_every_closure_was_made_after_it() {
+        let of = |late: bool, around: bool| {
+            let mut main = Builder::new("main", 1);
+            let (f, user, done) = (main.reg(), main.reg(), main.label());
+            if around { main.branch(0, true, done); }
+            if !late { main.emit(Op::Closure { dst: f, function: 1, captures: vec![] }); }
+            main.bind(done);
+            main.emit(Op::Closure { dst: user, function: 2, captures: vec![Capture::Reg(f)] });
+            if late { main.emit(Op::Closure { dst: f, function: 1, captures: vec![] }); }
+            main.ret([user]);
+            let mut helper = Builder::new("helper", 1);
+            helper.ret([0]);
+            let mut user = Builder::new("user", 1);
+            user.function().captures = 1;
+            let g = user.reg();
+            user.emit(Op::GetCapture { dst: g, index: 0 });
+            user.ret([g]);
+            let m = Module { init: vec![0], functions: [main, helper, user].into_iter().map(|b| b.finish().unwrap()).collect(), ..Module::default() };
+            (module(&m).capture(2, 0), module(&m).certain(2, 0))
+        };
+        assert_eq!([of(false, false), of(true, false), of(false, true)], [(Some(1), true), (Some(1), false), (Some(1), false)]);
     }
 
     #[test]

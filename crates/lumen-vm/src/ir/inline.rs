@@ -11,14 +11,17 @@ use super::infer::{self, Types};
 use super::live::{entered, Ends};
 use super::settled::{self, Settled};
 use super::bodies::Splice;
-use super::{arguments::replace_with, expect, opt, prune, specialize::looped};
-use super::{Args, Capture, Compare, Const, Flow, FuncId, Function, Inst, Intrinsic, Module, Op, Reg, Results, Rules, Type};
+use super::{splice::replace_with, expect, opt, prune, specialize::looped};
+use super::{Args, Capture, Compare, Const, Flow, FuncId, Function, Inst, Intrinsic, Module, Op, Operand, Reg, Results, Rules, Type};
 use crate::aot_abi::dynamic as abi;
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Instructions of a body that is copied to several places, or to its only one.
 const MOST_CODE: usize = 60;
 const MOST_ONCE: usize = 300;
+/// Of a function that is only expected at a call outside loops, or behind a test in one.
+const MOST_TESTED: usize = 24;
+const MOST_COLD: usize = 16;
 /// A body that is hardly larger than its call.
 const SMALL: usize = 8;
 /// Instructions and registers of a function that gets bodies. Larger ones are compiled with less care.
@@ -27,7 +30,7 @@ const MOST_REGS: usize = 2000;
 /// Captures of a function that gets more of them.
 const MOST_CAPTURES: usize = 100;
 /// How much the program may grow, in percent, and how much more for calls in loops. Small ones may more.
-const GROWTH: usize = 60;
+const GROWTH: usize = 20;
 const LEAST_GROWTH: usize = 1500;
 /// Instructions between a callee and its call.
 const MOST_BEFORE: usize = 24;
@@ -306,6 +309,48 @@ fn order(calls: &[BTreeSet<FuncId>]) -> (Vec<FuncId>, Vec<usize>) {
     (out, cycle)
 }
 
+/// The functions that only compute with numbers and call each other, also those that give several in a new table.
+/// Native code has them in machine registers
+/// already, with their arguments and results, and a backend puts them in place where that helps.
+fn only_numbers(m: &Module, calls: &[Vec<(usize, FuncId, bool)>]) -> BTreeSet<FuncId> {
+    let plain = |f: &Function| {
+        // A table with names for the numbers that is only returned.
+        let made: BTreeSet<Reg> = f.code.iter().filter_map(|i| match &i.op { Op::New { dst, items, .. } if !items.is_empty() => Some(*dst), _ => None }).collect();
+        let mut given = made.clone();
+        let first = f.code.iter().position(|i| matches!(i.op, Op::New { .. })).unwrap_or(0);
+        for i in &f.code[first..] { if let Op::Copy { dst, src } = i.op { if given.contains(&src) { given.insert(dst); } } }
+        let returned = f.code[first..].iter().all(|i| {
+            let mut other = false;
+            if !matches!(i.op, Op::Return { .. } | Op::Copy { .. }) { i.op.visit(&mut |r, written| other |= !written && given.contains(&r)); }
+            !other
+        });
+        let number = |c: &Const| matches!(c, Const::Num(_) | Const::Int(_) | Const::Int32(_) | Const::Bool(_) | Const::Nil);
+        let fits = |op: &Op| match op {
+            Op::Const { value, .. } => number(value) || !made.is_empty() && matches!(value, Const::Text(_)),
+            Op::New { .. } => returned,
+            Op::GetField { called: false, .. } => !made.is_empty(),
+            Op::Binary { rhs: Operand::Const(value), .. } => number(value),
+            Op::Nop | Op::Reached | Op::Line { .. } | Op::Copy { .. } | Op::Clear { .. } | Op::Binary { .. } | Op::Negate { .. } | Op::Invert { .. }
+            | Op::Truth { .. } | Op::Compare { .. } | Op::Convert { .. } | Op::Increment { .. } | Op::Library { .. } | Op::GetCapture { .. }
+            | Op::GetCapturedCell { .. } | Op::Call { .. } | Op::TailCall { .. } | Op::Return { .. } | Op::Jump { .. } | Op::Branch { .. }
+            | Op::BranchCompare { .. } | Op::ForPrep { .. } | Op::ForLoop { .. } | Op::Typed { .. } => true,
+            _ => false,
+        };
+        let computes = |op: &Op| matches!(op, Op::Binary { .. } | Op::Negate { .. } | Op::Increment { .. } | Op::Compare { .. } | Op::BranchCompare { .. });
+        f.code.iter().all(|i| fits(&i.op)) && f.code.iter().any(|i| computes(&i.op)) && !f.traits.generator && !f.traits.asynchronous
+    };
+    let mut found: BTreeSet<FuncId> = (0..m.functions.len()).filter(|&id| plain(&m.functions[id])).collect();
+    loop {
+        let before = found.len();
+        let all = found.clone();
+        found.retain(|&id| {
+            let made = m.functions[id].code.iter().filter(|i| matches!(i.op, Op::Call { .. } | Op::TailCall { .. })).count();
+            calls[id].iter().filter(|c| c.2 && all.contains(&c.1)).count() == made
+        });
+        if found.len() == before { return found; }
+    }
+}
+
 /// One round. Returns whether anything changed.
 fn module(m: &mut Module, budget: &mut Budget) -> bool {
     if !m.functions.iter().any(|g| Body::of(m, g).is_some()) { return false; }
@@ -319,6 +364,7 @@ fn module(m: &mut Module, budget: &mut Budget) -> bool {
             None => expected.get(&(id, pc)).map(|&g| (pc, g, false)),
         }).collect()
     }).collect();
+    let numbers = only_numbers(m, &calls);
     let mut count = vec![0; m.functions.len()];
     for (_, g, _) in calls.iter().flatten() { count[*g] += 1; }
     let edges: Vec<BTreeSet<FuncId>> = calls.iter().map(|calls| calls.iter().map(|c| c.1).collect()).collect();
@@ -340,7 +386,13 @@ fn module(m: &mut Module, budget: &mut Budget) -> bool {
             if sizes[cycle[g]] > 1 || edges[g].contains(&g) || g == id || once && !inside[pc] || other_way(&m.functions[id], pc, g) { continue; }
             let target = &m.functions[g];
             let size = target.code.len();
-            let most = if proven && count[g] == 1 { MOST_ONCE } else { MOST_CODE };
+            if numbers.contains(&g) { continue; }
+            let most = match (proven, inside[pc]) {
+                (true, _) if count[g] == 1 => MOST_ONCE,
+                (true, true) => MOST_CODE,
+                (false, true) => MOST_TESTED,
+                (_, false) => MOST_COLD,
+            };
             if size > most || code + size > MOST_TOTAL || regs + target.regs > MOST_REGS { continue; }
             let Some(body) = Body::of(m, target) else { continue };
             let Some(site) = site(m, &mut known, id, pc, g, &body) else { continue };
@@ -471,6 +523,8 @@ fn nearest(f: &Function, id: FuncId, settled: &Settled, pc: usize, callee: Reg, 
         let op = &f.code[at].op;
         match *op {
             Op::Closure { dst, function, .. } if dst == callee => return (function == g).then_some(Origin::Made { at, until: pc }),
+            Op::GetCapture { dst, index } if dst == callee =>
+                return (settled.certain(id, index) && settled.capture(id, index) == Some(g)).then_some(Origin::Read(at, false)),
             Op::GetCapturedCell { dst, index } if dst == callee =>
                 return settled.cell(id, index).filter(|_| settled.capture(id, index) == Some(g)).map(|c| Origin::Read(at, c.hole)),
             Op::GetCell { dst, cell, unset: false } if dst == callee =>

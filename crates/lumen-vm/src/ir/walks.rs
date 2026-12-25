@@ -21,7 +21,7 @@ const MOST_REGS: usize = 8_000;
 /// A list of a given length that is made at once holds at most this many elements here.
 const MOST_BUILT: usize = 1 << 24;
 
-pub(super) fn module(m: &mut Module) {
+pub(crate) fn module(m: &mut Module) {
     if !m.rule_sets().iter().any(|r| r.has(Rules::LIVE_CALLBACK_ITEMS)) { return; }
     if !m.library.methods.iter().any(|&(_, _, id)| walks(id)) && !Global::any_intrinsic(&m.library.globals, |_, id| id == Intrinsic::ListFrom) { return; }
     let settled = settled::module(m);

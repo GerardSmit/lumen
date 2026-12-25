@@ -18,7 +18,7 @@ const LAST_ITEM: i64 = 7;
 /// Instructions looked at for the constant in a register.
 const MOST_BEFORE: usize = 8;
 
-pub(super) fn module(m: &mut Module) {
+pub(crate) fn module(m: &mut Module) {
     complete(m);
     let lengths: Vec<Vec<u8>> = m.library.properties.iter()
         .filter(|(kind, _, id)| *kind == abi::ON_LIST && *id == Intrinsic::Length)

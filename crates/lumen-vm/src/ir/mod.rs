@@ -7,7 +7,7 @@
 //!
 //! The format is described in `docs/lumen-ir.md`.
 
-mod arguments;
+pub(crate) mod arguments;
 mod assigned;
 mod build;
 pub mod encode;
