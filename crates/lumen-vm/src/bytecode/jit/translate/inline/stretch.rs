@@ -1605,8 +1605,18 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     /// `s` after the step `i` (`IterNext`) to the element `to`.
     pub(super) fn sequence_next(&mut self, mut s: State, i: &Insn, to: Element) -> Option<State> {
+        let (v, next) = self.element_value(to)?;
+        let yes = self.i32c(1);
+        Self::set(&mut s, i.b() + 1, Iv::Num(next))?;
+        Self::set(&mut s, i.a(), v)?;
+        Self::set(&mut s, i.c(), Iv::Bool(yes))?;
+        Some(s)
+    }
+
+    /// The value of the element `to`, and the position behind it.
+    fn element_value(&mut self, to: Element) -> Option<(Iv, V)> {
         let es = L::JIT_ELEM.filter(|e| e.words.layout.word_size == 8)?;
-        let (v, next) = match to {
+        Some(match to {
             Element::At { word, index } => {
                 let one = self.fb.f64const(1.0);
                 (Iv::Word(word, es.words), self.fb.binary(BinaryOp::Fadd, index, one))
@@ -1618,12 +1628,30 @@ impl<L: Lang> Tr<'_, '_, L> {
             Element::Placed { word, index, pair, position } => {
                 (self.element_of([Iv::Num(index), Iv::Word(word, es.words)], pair)?, position)
             }
-        };
-        let yes = self.i32c(1);
-        Self::set(&mut s, i.b() + 1, Iv::Num(next))?;
-        Self::set(&mut s, i.a(), v)?;
-        Self::set(&mut s, i.c(), Iv::Bool(yes))?;
-        Some(s)
+        })
+    }
+
+    /// The first `count` values of an iterator that was not made into the registers from `first` on: one that
+    /// goes over `over` from the position `from`. To `bail` where it has fewer.
+    pub(super) fn unpack_unmade(&mut self, s: &mut State, over: Iv, from: f64, first: usize, count: usize, bail: Block) -> Option<()> {
+        let mut position = self.fb.f64const(from);
+        for k in 0..count {
+            let (to, more) = if from < 0.0 {
+                let pair = (L::JIT_SEQUENCE?.pairs)(from);
+                self.next_entry(over, Iv::Num(position), pair, bail)?
+            } else if from == 0.0 {
+                let on = self.value_addr(over, L::JIT_ELEM?.tags, bail)?;
+                let (word, more) = self.next_element(on, position, bail)?;
+                (Element::At { word, index: position }, more)
+            } else {
+                self.next_placed(over, Iv::Num(position), from == PLACED, bail)?
+            };
+            self.guard_or(more, bail);
+            let (v, next) = self.element_value(to)?;
+            Self::set(s, first + k, v)?;
+            position = next;
+        }
+        Some(())
     }
 
     /// The first of `both`, or the pair of them.

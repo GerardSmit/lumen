@@ -68,6 +68,7 @@ struct Quick {
     gives: WordGives,
     writes: &'static [AliasClass],
     releases: bool,
+    spares_numbers: bool,
     makes: Option<WordMakes>,
     inline: Option<WordInlineFn>,
     counts: Option<Own>,
@@ -75,6 +76,11 @@ struct Quick {
 
 const fn releasing(q: Quick) -> Quick {
     Quick { releases: true, ..q }
+}
+
+/// `q`, which releases nothing where it is called with a number.
+const fn sparing(q: Quick) -> Quick {
+    Quick { spares_numbers: true, ..q }
 }
 
 /// `q`, which does what `counts` does but for the result, of which that gives only what it counts as in a condition.
@@ -87,13 +93,13 @@ const fn in_place(q: Quick, inline: WordInlineFn) -> Quick {
 }
 
 const fn quick(native: NativeFn, run: Own, least: u8, args: u8, gives: WordGives, writes: &'static [AliasClass]) -> Quick {
-    Quick { native, run: Run::Own(run), least, args, gives, writes, releases: false, makes: None, inline: None, counts: None }
+    Quick { native, run: Run::Own(run), least, args, gives, writes, releases: false, spares_numbers: false, makes: None, inline: None, counts: None }
 }
 
 /// A native that runs as `run` says and changes nothing.
 const fn pure(native: NativeFn, run: Run, least: u8, args: u8, gives: WordGives) -> Quick {
     let writes: &[AliasClass] = if matches!(gives, WordGives::Own) { LIST_WRITES } else { &[] };
-    Quick { native, run, least, args, gives, writes, releases: false, makes: None, inline: None, counts: None }
+    Quick { native, run, least, args, gives, writes, releases: false, spares_numbers: false, makes: None, inline: None, counts: None }
 }
 
 const fn method(native: NativeFn, least: u8, args: u8, gives: WordGives) -> Quick {
@@ -119,7 +125,7 @@ static QUICK: [Quick; COUNT] = {
     use WordGives::{Kept, Number, Own, Truth};
     [
         quick(array_slice, slice, 0, 2, Own, LIST_WRITES),
-        quick(array_concat, concat, 1, 1, Own, LIST_WRITES),
+        quick(array_concat, concat, 0, 3, Own, LIST_WRITES),
         quick(array_join, join, 0, 1, Own, LIST_WRITES),
         quick(array_index_of, index_of, 1, 1, Number, &[]),
         quick(array_includes, includes, 1, 1, Truth, &[]),
@@ -139,7 +145,7 @@ static QUICK: [Quick; COUNT] = {
         iterates::<LIST, 2>(array_iterates::<2>),
         quick(nf_number, number, 1, 1, Number, &[]),
         releasing(quick(map_delete, delete::<false>, 1, 1, Truth, ENTRY_WRITES)),
-        releasing(quick(set_delete, delete::<true>, 1, 1, Truth, ENTRY_WRITES)),
+        sparing(releasing(quick(set_delete, delete::<true>, 1, 1, Truth, ENTRY_WRITES))),
         counting(releasing(quick(array_splice, splice, 1, 3, Own, ELEMENT_WRITES)), |i, this, a| removed(i, this, a).map(|_| Value::Bool(true))),
         quick(array_at, at, 1, 1, Kept, &[]),
         quick(ta_buffer_get, view_buffer, 0, 0, Kept, &[]),
@@ -279,6 +285,7 @@ pub(crate) fn make_fn(f: NativeFn) -> Option<WordFn> {
         writes: RECORD_WRITES,
         caches: &[],
         releases: false,
+        spares_numbers: false,
         makes: None,
         wide: Some(made_wide),
         many: None,
@@ -336,7 +343,7 @@ pub(crate) fn word_fn(f: NativeFn) -> Option<WordFn> {
     // One that runs as the native itself takes any number, too.
     let many = (!matches!(q.run, Run::Own(_))).then_some(WordMany { call: entry.many, adds: None });
     let wide = (args > 2).then_some(entry.wide);
-    Some(WordFn { call: entry.call, inline, args, least, gives, writes, caches: &[], releases, makes, wide, many, counts: q.counts.map(|_| entry.counts) })
+    Some(WordFn { call: entry.call, inline, args, least, gives, writes, caches: &[], releases, spares_numbers: q.spares_numbers, makes, wide, many, counts: q.counts.map(|_| entry.counts) })
 }
 
 // Which native it is is known here, so that it runs as a part of these where it is small.
@@ -760,10 +767,28 @@ fn slice(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
 }
 
 fn concat(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
-    let [other] = args else { return None };
-    let (a, b) = (usual_array(i, this)?, usual_array(i, other)?);
-    let (a, b) = (elements(&a)?, elements(&b)?);
-    Some(Value::Obj(Object::new_array_of_runs(i.array_proto.clone(), [a, b])))
+    const MOST: usize = 4;
+    if args.len() >= MOST || !matches!(this, Value::Obj(_)) {
+        return None;
+    }
+    // Of anything but an object it takes the value itself.
+    let mut lists: [Option<Ref<'_, Object>>; MOST] = std::array::from_fn(|_| None);
+    let mut single: [Option<PackedValue>; MOST] = std::array::from_fn(|_| None);
+    for (k, v) in std::iter::once(this).chain(args).enumerate() {
+        match v {
+            Value::Obj(_) => lists[k] = Some(usual_array(i, v)?),
+            v => single[k] = Some(PackedValue::pack(v.clone())),
+        }
+    }
+    let mut runs: [&[PackedValue]; MOST] = [&[]; MOST];
+    for (run, (list, one)) in runs.iter_mut().zip(lists.iter().zip(&single)) {
+        *run = match (list, one) {
+            (Some(b), _) => elements(b)?,
+            (None, Some(v)) => std::slice::from_ref(v),
+            (None, None) => break,
+        };
+    }
+    Some(Value::Obj(Object::new_array_of_runs(i.array_proto.clone(), &runs)))
 }
 
 fn join(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {

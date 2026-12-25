@@ -2199,6 +2199,8 @@ pub struct WordFn {
     pub caches: &'static [lumen_codegen::ir::AliasClass],
     /// Whether it may release a value that something kept until then, and with it any object.
     pub releases: bool,
+    /// Whether it releases nothing all the same where its first argument is a number.
+    pub spares_numbers: bool,
     /// What it makes that code can leave out.
     pub makes: Option<WordMakes>,
     /// `call` with a third argument.

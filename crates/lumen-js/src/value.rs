@@ -1622,17 +1622,14 @@ impl Object {
 
     /// A new plain Array of copies of the elements of `runs`, one run behind the other. None is a hole.
     #[cfg(feature = "jit")]
-    pub(crate) fn new_array_of_runs(proto: Gc, runs: [&[PackedValue]; 2]) -> Gc {
-        let len = runs[0].len() + runs[1].len();
+    pub(crate) fn new_array_of_runs(proto: Gc, runs: &[&[PackedValue]]) -> Gc {
+        let len = runs.iter().map(|run| run.len()).sum::<usize>();
         if len <= heap::ARRAY_BOX_MAX {
-            let mut all = runs[0].iter().chain(runs[1]);
+            let mut all = runs.iter().copied().flatten();
             let values = (0..len).map(|_| all.next().map_or(Value::Undefined, PackedValue::unpack));
             return Self::new_array_from_iter(Some(proto), values);
         }
-        let mut all = Vec::with_capacity(len);
-        all.extend_from_slice(runs[0]);
-        all.extend_from_slice(runs[1]);
-        Self::new_array_from_packed(Some(proto), props::PackedVec::from_plain(all))
+        Self::new_array_from_packed(Some(proto), props::PackedVec::copies_of(runs))
     }
 
     /// A plain Array owning `packed` (plain data elements) as its storage, with no per-element
