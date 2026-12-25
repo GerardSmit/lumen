@@ -275,6 +275,10 @@ fn species_of(i: &mut Interp, this: &Value) -> Result<Value, Value> {
 pub(super) fn re_sym_matchall(i: &mut Interp, this: Value, a: &[Value]) -> Result<Value, Value> {
     require_regexp_this(i, &this, "[Symbol.matchAll]")?;
     let s = ab(i.to_string(&arg(a, 0)))?;
+    if let Some(re) = usual(i, &this) {
+        let (matcher, every, whole) = re.another(i);
+        return Ok(create_regexp_string_iterator(i, matcher, s, every, whole));
+    }
     let c = species_of(i, &this)?;
     let flags = flags_of(i, &this)?;
     let matcher = ab(i.construct(c, &[this.clone(), Value::Str(flags.clone())]))?;

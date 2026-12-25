@@ -68,6 +68,17 @@ impl Bare<'_> {
         self.re.global
     }
 
+    /// Another RegExp like it that goes on from the same place, and whether it finds every match and takes whole
+    /// characters.
+    pub fn another(&self, i: &Interp) -> (Value, bool, bool) {
+        let made = i.new_regexp(self.re.clone());
+        if let (Value::Obj(o), true) = (&made, self.last != 0.0) {
+            let last = crate::interpreter::length_of_number(self.last) as f64;
+            o.borrow_mut().props.write_data_slot(0, &Value::Num(last));
+        }
+        (made, self.re.global, self.re.flags.contains(['u', 'v']))
+    }
+
     fn set_last(&self, to: usize) {
         let to = to as f64;
         if self.last.to_bits() != to.to_bits() {
