@@ -13,7 +13,7 @@ pub(super) fn services(f: &mut Function, calls: &dyn Fn(Intrinsic) -> bool, rece
     // Bytecode has no such call and does not tell functions apart.
     for i in &mut f.code {
         match i.op {
-            Op::Initialize { ran: dst, .. } | Op::IsClosure { dst, .. } => i.op = Op::Const { dst, value: Const::Bool(false) },
+            Op::Initialize { ran: dst, .. } | Op::IsClosure { dst, .. } | Op::HasAccessor { dst, .. } => i.op = Op::Const { dst, value: Const::Bool(false) },
             Op::Instance { dst, init, .. } if dst + 1 == init => i.op = Op::Clear { first: dst, count: 2 },
             Op::CaptureOf { dst, .. } | Op::FindAccessor { dst, .. } | Op::FindInitializer { dst, .. } => i.op = Op::Const { dst, value: Const::Nil },
             _ => {}

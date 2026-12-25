@@ -96,7 +96,9 @@ fn wanted(f: &ir::Function, from: usize, dst: Reg, numeric: &[bool], rules: crat
             Op::Increment { src, .. } | Op::Negate { src, .. } | Op::Invert { src, .. } if has(src) => return true,
             Op::Compare { op, lhs, rhs, .. } | Op::BranchCompare { op, lhs, rhs, .. } if has(lhs) || has(rhs) => {
                 let beside = if has(lhs) { *rhs } else { *lhs };
-                if !matches!(op, Compare::Eq | Compare::Ne) || holds(f, pc, beside, numeric) { return true; }
+                // Anything can be the same as something or not: a text, nil.
+                let same = matches!(op, Compare::Eq | Compare::Ne | Compare::Strict | Compare::Same);
+                if !same || holds(f, pc, beside, numeric) { return true; }
                 return false;
             }
             Op::Library { id, args, .. } if args.iter().any(has) => {
@@ -157,6 +159,19 @@ mod tests {
         // Passed on, stored or tested it can be anything.
         assert!(of(&|b| { let x = b.reg(); read(b, x, "x"); b.call(x, 1, [x]); b.ret([x]); }).is_empty());
         assert!(of(&|b| { let x = b.reg(); read(b, x, "x"); b.emit(Op::SetField { on: 1, name: Const::text("y"), src: x }); b.ret([x]); }).is_empty());
+        // Compared with a text or nil it is no number, compared with a number it is.
+        let compared = |op: Compare, to: Const| of(&move |b: &mut Builder| {
+            let (x, y) = (b.reg(), b.reg());
+            read(b, x, "x");
+            b.constant(y, to.clone());
+            b.emit(Op::Compare { dst: x, op, lhs: x, rhs: y });
+            b.ret([x]);
+        });
+        for op in [Compare::Eq, Compare::Ne, Compare::Strict, Compare::Same] {
+            for to in [Const::text("a"), Const::Nil] { assert!(compared(op, to).is_empty(), "{op:?}"); }
+            assert_eq!(compared(op, Const::Num(1.0)), BTreeSet::from([0]), "{op:?}");
+        }
+        assert_eq!(compared(Compare::Lt, Const::Nil), BTreeSet::from([0]));
         // Added to an accumulator that starts as a number, or as a text.
         let accumulated = |start: Const| of(&move |b: &mut Builder| {
             let (s, x) = (b.reg(), b.reg());

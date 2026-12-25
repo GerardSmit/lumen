@@ -18,7 +18,7 @@ pub(crate) fn module(m: &mut Module) {
 
 /// Whether the operation does all that a call of the function does. A function that enters code it is given
 /// needs the call: suspending there and the message for something that cannot be called depend on it.
-fn stands_alone(id: Intrinsic, count: usize) -> bool {
+pub(super) fn stands_alone(id: Intrinsic, count: usize) -> bool {
     use Intrinsic as I;
     match id {
         I::Floor | I::Ceil | I::Round | I::RoundEven | I::RoundAway | I::Truncate | I::Sqrt | I::Abs | I::Min | I::Max | I::Sin | I::Cos
@@ -42,7 +42,7 @@ fn stands_alone(id: Intrinsic, count: usize) -> bool {
     }
 }
 
-fn operation(dst: usize, id: Intrinsic, args: Vec<usize>, rules: Rules, ty: &dyn Fn(usize) -> Type) -> Op {
+pub(super) fn operation(dst: usize, id: Intrinsic, args: Vec<usize>, rules: Rules, ty: &dyn Fn(usize) -> Type) -> Op {
     use Intrinsic as I;
     match (id, &args[..]) {
         (I::NumberOf | I::ToNumber, &[src]) if ty(src) == Type::Num => Op::Copy { dst, src },

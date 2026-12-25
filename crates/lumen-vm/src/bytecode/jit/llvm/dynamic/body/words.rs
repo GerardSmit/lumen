@@ -2,6 +2,7 @@
 //! scalar copy and retains into empty slots inline. Share the slower path
 //! when a previous owner may need to be released.
 use super::{abi, copy_word, direct, Lower, Refs, Service};
+use crate::aot_abi;
 use crate::bytecode::{jit::emit, CmpOp};
 use lumen_codegen::{
     BinaryOp as Bin, Block, ConvOp, FuncRef, Function, FunctionBuilder, IntCC, MemKind, Signature, Type, Value,
@@ -341,6 +342,44 @@ impl Lower<'_, '_, '_> {
         })
     }
 
+    /// The sum of `x` and `y`, one of which is a text: in the word when both are as short as that and so is what they
+    /// give, and `x` itself when `y` is empty. `ask` does the rest.
+    pub(super) fn join_short(&mut self, a: u32, x: u32, y: u32, ask: impl FnOnce(&mut Self) -> Result<(), String>) -> Result<(), String> {
+        let no = self.b.create_block();
+        let tests = [self.has_tag(x, abi::SHORT), self.has_tag(y, abi::SHORT)];
+        let both = self.all(&tests);
+        self.check(both, no);
+        let (left, right) = (self.bits(MemKind::I64, x), self.bits(MemKind::I64, y));
+        let units = self.rules.units();
+        let (bits, fits) = join_words(&mut self.b, left, right, units);
+        self.check(fits, no);
+        self.replace(a)?;
+        let (tag, aux) = (self.int(abi::SHORT), self.int(units & abi::TEXT_MODE));
+        self.put_word_header(a, tag, aux, bits);
+        self.known.insert(a, abi::SHORT);
+        self.or(no, |l| {
+            let more = l.b.create_block();
+            let (none, text) = (l.has_tag(y, abi::SHORT), l.has_tag(x, abi::TEXT));
+            let bits = l.bits(MemKind::I64, y);
+            let nothing = l.b.iconst(Type::I64, (u64::from(units) << 60) as i64);
+            let empty = l.b.icmp(IntCC::Eq, bits, nothing);
+            let aux = l.b.load(MemKind::I32, l.base, (x * abi::WORD_BYTES + abi::AUX_OFFSET) as i32);
+            let (mask, expected) = (l.int(abi::TEXT_MODE | abi::TEXT_SYMBOL), l.int(units));
+            let mode = l.b.binary(Bin::Band, aux, mask);
+            let plain = l.b.icmp(IntCC::Eq, mode, expected);
+            let same = l.all(&[none, text, empty, plain]);
+            l.check(same, more);
+            l.copy(a, x)?;
+            l.or(more, ask)
+        })
+    }
+
+    fn put_word_header(&mut self, r: u32, tag: Value, aux: Value, bits: Value) {
+        let at = r * abi::WORD_BYTES;
+        self.put_header(self.base, at as i32, tag, aux);
+        self.b.store(MemKind::I64, self.base, bits, (at + abi::BITS_OFFSET) as i32);
+    }
+
     /// The whole number in an index register. Integer words, including
     /// INT32, already hold a signed I64. Double words require an exact
     /// conversion. Neither representation implies the other.
@@ -357,6 +396,38 @@ impl Lower<'_, '_, '_> {
             }
         }
     }
+}
+
+/// The payload of the text that the two short texts `x` and `y` of the unit mode `units` give together, and whether
+/// it is that: it fits, both have that mode, and no halves of a character can meet.
+fn join_words(b: &mut FunctionBuilder<'_>, x: Value, y: Value, units: u32) -> (Value, Value) {
+    let (top, length) = (b.iconst(Type::I64, 56), b.iconst(Type::I64, 15));
+    let mode = b.iconst(Type::I64, i64::from(units << 4));
+    let mut tests = vec![];
+    let [m, n] = [x, y].map(|text| {
+        let header = b.binary(Bin::Ushr, text, top);
+        let n = b.binary(Bin::Band, header, length);
+        let held = b.binary(Bin::Isub, header, n);
+        tests.push(b.icmp(IntCC::Eq, held, mode));
+        n
+    });
+    let count = b.binary(Bin::Iadd, m, n);
+    let most = b.iconst(Type::I64, abi::SHORT_BYTES as i64);
+    tests.push(b.icmp(IntCC::Ule, count, most));
+    if units != aot_abi::BYTES {
+        let (all, high) = (b.binary(Bin::Bor, x, y), b.iconst(Type::I64, 0x0080_8080_8080_8080));
+        let (found, zero) = (b.binary(Bin::Band, all, high), b.iconst(Type::I64, 0));
+        tests.push(b.icmp(IntCC::Eq, found, zero));
+    }
+    let bytes = b.iconst(Type::I64, 0x00ff_ffff_ffff_ffff);
+    let [first, second] = [x, y].map(|text| b.binary(Bin::Band, text, bytes));
+    let width = b.iconst(Type::I64, 8);
+    let behind = b.binary(Bin::Imul, m, width);
+    let second = b.binary(Bin::Ishl, second, behind);
+    let text = b.binary(Bin::Bor, first, second);
+    let header = b.binary(Bin::Bor, count, mode);
+    let header = b.binary(Bin::Ishl, header, top);
+    (b.binary(Bin::Bor, text, header), emit::all(b, &tests))
 }
 
 fn integer_tag(b: &mut FunctionBuilder<'_>, tag: Value) -> Value {
@@ -569,6 +640,33 @@ mod tests {
     use super::*;
     use lumen_codegen::{interp::{run, BufferEnv, Env}, ExtFunc};
     use Type::{I32, I64};
+
+    #[test]
+    fn short_texts_join_in_their_words() {
+        use lumen_codegen::interp::{run, BufferEnv};
+        for units in [aot_abi::BYTES, aot_abi::UTF16] {
+            let mut f = Function::new("join", Signature::new(vec![Type::I64; 2], vec![Type::I64, Type::I32]));
+            let mut b = FunctionBuilder::new(&mut f);
+            let entry = b.create_entry_block();
+            let p = b.block_params(entry).to_vec();
+            let (text, fits) = join_words(&mut b, p[0], p[1], units);
+            b.ret(&[text, fits]);
+            b.finish();
+            let word = |mode: u32, s: &str| abi::Word::short(mode, s.as_bytes()).unwrap().bits;
+            let join = |x: u64, y: u64| {
+                let out = run(&f, &mut BufferEnv { mem: vec![] }, &[x, y]).unwrap();
+                (out[1] != 0).then_some(out[0])
+            };
+            for (x, y) in [("", ""), ("a", ""), ("", "abcdefg"), ("abc", "defg"), ("abcdefg", ""), ("12", ":")] {
+                assert_eq!(join(word(units, x), word(units, y)), Some(word(units, &format!("{x}{y}"))));
+            }
+            assert_eq!(join(word(units, "abcd"), word(units, "efgh")), None);
+            let other = if units == aot_abi::BYTES { aot_abi::UTF16 } else { aot_abi::BYTES };
+            assert_eq!(join(word(units, "a"), word(other, "b")), None);
+            // Bytes are what they are. Of characters the halves could meet.
+            assert_eq!(join(word(units, "\u{e9}"), word(units, "b")).is_some(), units == aot_abi::BYTES);
+        }
+    }
 
     #[test]
     fn empty_equality_honors_strictness_and_falls_back_on_nonempty_values() {

@@ -25,12 +25,14 @@ impl Context {
         const DELETE: u32 = I::MapDelete as u32;
         const SET: u32 = I::MapSet as u32;
         const ADD: u32 = I::SetAdd as u32;
+        const CLEAR: u32 = I::MapClear as u32;
         if !self.t_finds_library(on, kinds) { return 0; }
         let old = match id {
             HAS => return self.t_quick_has(on, key).map_or(0, |found| 1 + u32::from(found)),
             DELETE => return self.t_quick_remove(on, key).map_or(0, |found| 1 + u32::from(found)),
             SET => self.t_quick_set(on, key, value),
             ADD => self.t_quick_store(on, key, &Value::bool(true)),
+            CLEAR => return u32::from(self.t_quick_clear(on)),
             _ => None,
         };
         // What was there goes when nothing looks at the arguments any more.
@@ -266,6 +268,7 @@ fn write(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         }
         I::MapDelete => Ok(Value::bool(ctx.remove(&m, &arg(args, 1))?.is_some())),
         I::MapClear => {
+            if ctx.t_quick_clear(&m) { return give(ctx, Vec::new()); }
             for k in drain(ctx, &ctx.iterate(&m, 1)?)? {
                 if ctx.t_quick_remove(&m, &k).is_none() { ctx.remove(&m, &k)?; }
             }

@@ -410,16 +410,27 @@ impl Context {
     /// that no prototype, builtin or missing-field hook could supply this
     /// name. Never assume a previous negative result on another object.
     pub(super) fn t_plain_name_miss(&self, t: &Table, name: &Value, hint: &NameHint) -> bool {
+        if !self.t_answers_nothing(t) { return false; }
+        let Some((slot, key)) = self.t_method_slot(abi::ON_OBJECT, name) else { return false };
+        slot.get() == (key, abi::NONE) && self.t_none_added(t, hint.hash, |me, k| self.t_same(me, k, name))
+    }
+
+    /// Whether the object `t` has neither a prototype of its own nor anything else that answers for a name it lacks.
+    pub(super) fn t_answers_nothing(&self, t: &Table) -> bool {
         let rules = self.rules();
-        if t.kind != abi::OBJECT || !t.keys.is_nil() || t.flags & BOXED != 0
+        !(t.kind != abi::OBJECT || !t.keys.is_nil() || t.flags & BOXED != 0
             || !(t.proto.is_nil() || t.proto.tag() == abi::NULL) || !t.linear.is_empty()
             || !rules.has(Rules::FIELDS_ARE_KEYS) || rules.has(Rules::MISSING_THROWS)
             || rules.has(Rules::FIELD_ROLES) || !rules.has(Rules::PROTOTYPE_FIELD)
             || self.state().module.hooks[Hook::Absent as usize] != abi::NONE
             || (self.state().module.hooks[Hook::GetMissing as usize] != abi::NONE
-                && t.lacks() & (1u64 << Hook::GetMissing as u32) == 0) { return false; }
-        let Some((slot, key)) = self.t_method_slot(abi::ON_OBJECT, name) else { return false };
-        if slot.get() != (key, abi::NONE) { return false; }
+                && t.lacks() & (1u64 << Hook::GetMissing as u32) == 0))
+    }
+
+    /// Whether the program added nothing to all objects under a name of the hash `hash` that `same` accepts, or `t`
+    /// does not inherit that. `same` also gets the table that holds the name.
+    pub(super) fn t_none_added(&self, t: &Table, hash: u64, same: impl Fn(Handle, &Value) -> bool) -> bool {
+        let rules = self.rules();
         if t.proto.tag() == abi::NULL { return true; }
         let globals = &self.state().globals;
         let Some((_, Some(table))) = self.t_cached_extension(globals, abi::ON_OBJECT) else {
@@ -428,7 +439,7 @@ impl Context {
         let Some(me) = table.handle() else { return false };
         table.read_table(|ext| {
             matches!(ext.kind, abi::MAP | abi::OBJECT) && layout(ext.kind, rules) == Layout::Hashed
-                && ext.keys.is_nil() && ext.weak == 0 && ext.find(hint.hash, |k| self.t_same(me, k, name)).is_none()
+                && ext.keys.is_nil() && ext.weak == 0 && ext.find(hash, |k| same(me, k)).is_none()
         }) == Some(true)
     }
 
@@ -500,6 +511,20 @@ impl Context {
         if slot.get() != (key, Intrinsic::Length as u32 | abi::PROPERTY) { return None; }
         Some(crate::managed::dynamic::library::int_out(self, self.text_units(on) as i64))
     }
+
+    /// How many entries the map or set `on` has, when the library gives that under `name`: one without a name of the
+    /// library among its entries and without a prototype finds what its kind has.
+    #[cfg(target_pointer_width = "64")]
+    pub(super) fn t_size(&self, on: &Value, name: &Value) -> Option<Value> {
+        let kind = match on.table_kind()? { abi::MAP => abi::ON_MAP, abi::SET => abi::ON_SET, _ => return None };
+        let (slot, key) = self.t_method_slot(kind, name)?;
+        if slot.get() != (key, Intrinsic::MapSize as u32 | abi::PROPERTY) || self.rules().has(Rules::FIELD_ROLES) { return None; }
+        let token = self.state().library_tokens[usize::from(kind == abi::ON_SET)].get();
+        if token == 0 || on.read_table(|t| t.direct.own_native) != Some(token) { self.t_library_token(on)?; }
+        Some(crate::managed::dynamic::library::int_out(self, self.length(on).ok()? as i64))
+    }
+    #[cfg(not(target_pointer_width = "64"))]
+    pub(super) fn t_size(&self, _on: &Value, _name: &Value) -> Option<Value> { None }
 
     pub(super) fn t_method_word(&self, on: &Value, name: &Value) -> Res<Option<u32>> {
         let Some(kind) = receiver_kind(on) else { return Ok(None) };

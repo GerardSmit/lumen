@@ -985,6 +985,7 @@ pub(super) mod tests {
                     regs[*dst] = Value::Is(Const::Num(match op { Arith::Add => x + y, Arith::Sub => x - y, Arith::Mul => x * y, _ => panic!("{op:?}") }));
                 }
                 Op::Increment { dst, src, by } => regs[*dst] = Value::Is(Const::Num(regs[*src].number() + f64::from(*by))),
+                Op::Compare { dst, op: Compare::Lt, lhs, rhs } => regs[*dst] = Value::Is(Const::Bool(regs[*lhs].number() < regs[*rhs].number())),
                 Op::RestCount { dst } => regs[*dst] = Value::Is(Const::Num(extras.len() as f64)),
                 Op::RestList { dst, .. } => regs[*dst] = Value::list(extras.to_vec()),
                 Op::New { dst, kind: abi::OBJECT | abi::MAP, items } => {

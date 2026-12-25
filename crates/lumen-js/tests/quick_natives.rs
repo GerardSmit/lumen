@@ -259,6 +259,41 @@ fn objects_are_found_in_lists() {
     );
 }
 
+/// What a loop has of a Set stays good when the loop deletes from it, whatever the keys are.
+#[test]
+fn keys_deleted_in_a_loop() {
+    check(
+        "const out = [];
+         (function () { let r; for (let i = 0; i < 1500; i++) { const s = new Set(); for (let k = 0; k < 40; k++) s.add(k % 13); let n = 0; for (const v of s) { if (v % 3 === 0) n += s.delete(v + 1) ? 1 : 0; n += v; } r = [n, s.size, s.delete(1), s.delete(1), s.delete(99)].join(); } out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) { const s = new Set([-0, NaN, 1.5]); r = [s.delete(0), s.delete(NaN), s.delete(1.5), s.delete(1.5), s.size].join(); } out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) { const s = new Set(); for (let k = 0; k < 12; k++) s.add({ k }); r = 0; for (const o of s) { s.delete(o); r += o.k; } r += ',' + s.size; } out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) { const m = new Map(); for (let k = 0; k < 12; k++) m.set(k, { k }); r = 0; for (const [k, o] of m) { m.delete(k); r += o.k; } r += ',' + m.size; } out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) { const s = new Set(); for (let k = 0; k < 12; k++) s.add('t' + k); r = ''; for (const t of s) { s.delete(t); r += t.length; } r += ',' + s.size; } out.push(r); })();
+         out.join('  ')",
+        "60,9,false,false,false  true,true,true,false,0  66,0  66,0  222222222233,0",
+    );
+}
+
+/// Lists put together from any number of lists and other values, and what is no usual list among them.
+#[test]
+fn lists_joined_with_values() {
+    check(
+        "const out = [];
+         const o = {}, long = Array.from({ length: 20 }, (_, k) => k % 2 ? o : k);
+         (function () { let r; for (let i = 0; i < 1500; i++) { const c = long.concat(); r = [c !== long, c.length, c[1] === o, long.concat(1, 'a').slice(-2), long.concat(null, [undefined], true).length, long.concat(long, long)[41] === o].join(); } out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) r = [1].concat(2, [3, [4]], 'x').length + '|' + [1].concat({ length: 2 }).length + '|' + [].concat().length + '|' + [1].concat(1, 2, 3, 4).length; out.push(r); })();
+         (function () { const s = { length: 2, 0: 'p', 1: 'q', [Symbol.isConcatSpreadable]: true }; let r; for (let i = 0; i < 1500; i++) r = [1].concat(s, 5).join(''); out.push(r); })();
+         (function () { const s = [7, 8]; s[Symbol.isConcatSpreadable] = false; let r; for (let i = 0; i < 1500; i++) r = [1].concat(s, s).length; out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) { const c = [1].concat([2, , 4], 5); r = [c.length, 2 in c, c[4]].join(); } out.push(r); })();
+         (function () { class L extends Array {} const l = L.of(1, 2); let r; for (let i = 0; i < 1500; i++) r = [l.concat(3) instanceof L, [0].concat(l, 3).length, Array.from(l) instanceof L].join(); out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) { const c = Array.from(long); c[0] = 'n'; r = [c.length, c[1] === o, long[0], 1 in Array.from([1, , 3]), Array.from([1, , 3]).length].join(); } out.push(r); })();
+         (function () { const f = Array.prototype.concat; let r; for (let i = 0; i < 1500; i++) r = f.call('ab', 1, [2]).length; out.push(r); })();
+         (function () { let r = 0; const join = l => l.concat(9).length; for (let i = 0; i < 1500; i++) r = join([1, 2]); String.prototype[Symbol.isConcatSpreadable] = true; r += '|' + [1].concat('ab').length; Array.prototype[Symbol.isConcatSpreadable] = false; r += '|' + join([1, 2]); delete Array.prototype[Symbol.isConcatSpreadable]; delete String.prototype[Symbol.isConcatSpreadable]; out.push(r + '|' + join([1, 2])); })();
+         out.join('  ')",
+        "true,20,true,1,a,23,true  5|2|0|5  1pq5  3  5,false,5  true,4,false  20,true,0,true,3  3  3|2|2|3",
+    );
+}
+
 /// Lists put together from others, and lists that get elements in the place of others.
 #[test]
 fn natives_on_runs_of_elements() {

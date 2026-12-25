@@ -46,7 +46,7 @@ mod tests {
     /// one for the process: another test can move it in between, so ask more than once.
     fn kept(ctx: &Context, on: &Value) -> bool {
         (0..200).any(|_| {
-            ctx.t_keep_read(0, on, ctx.constant(1));
+            ctx.t_keep_read(Some(0), on, ctx.constant(1));
             ctx.t_looked_up(on, 1).is_some_and(|found| { assert!(matches!(found, Found::Plain(v) if v.is_nil())); true })
         })
     }
@@ -59,7 +59,7 @@ mod tests {
             assert!(kept(ctx, &on));
             // All of the shape, and only those.
             let like = object(ctx);
-            assert!((0..200).any(|_| { ctx.t_keep_read(0, &on, ctx.constant(1)); ctx.t_looked_up(&like, 1).is_some() }));
+            assert!((0..200).any(|_| { ctx.t_keep_read(None, &on, ctx.constant(1)); ctx.t_looked_up(&like, 1).is_some() }));
             ctx.raw_set(&like, ctx.constant(1).clone(), Value::int(4)).unwrap();
             assert!(ctx.t_looked_up(&like, 1).is_none());
             assert_eq!(ctx.field(&like, ctx.constant(1)).unwrap().as_index(), Some(4));
@@ -109,6 +109,32 @@ mod tests {
             assert_eq!(globals.read_table(|t| (t.awaited, t.flags & WATCHED)), Some((true, 0)));
             let at = globals.read_table(|t| (0..4).find(|&at| t.plain_at(at, ctx.constant(0)).is_some())).flatten().unwrap();
             assert!(globals.replace_plain_at(at, ctx.constant(0), Value::int(2)).is_ok());
+        });
+    }
+
+    #[test]
+    fn what_an_object_without_a_shape_has_is_kept_until_the_object_changes() {
+        with_names(rules(), &["own", "read", "missing"], |ctx| {
+            let on = object(ctx);
+            let read = ctx.constant(1);
+            let put = |get: Value| {
+                let hash = ctx.hash(read).unwrap();
+                on.with_table(|t| t.put(hash, read, Prop::Getset(alloc::boxed::Box::new(Getset { get, set: Value::NIL })), |k| k.same(read)));
+            };
+            put(Value::int(3));
+            assert_eq!(on.read_table(|t| t.direct.shape), Some(0));
+            // The count of changes is one for the process: another test can move it in between.
+            let found = |name: u32| (0..200).find_map(|_| { ctx.t_keep_read(None, &on, ctx.constant(name)); ctx.t_looked_up(&on, name) });
+            assert!(matches!(found(1), Some(Found::Getter(get)) if get.word() == Word::int(3)));
+            assert!(matches!(found(2), Some(Found::Plain(v)) if v.is_nil()));
+            // A plain value of the object itself can be replaced without a sign.
+            assert!(found(0).is_none());
+            // Another object with the same fields is another one.
+            let other = object(ctx);
+            assert!(ctx.t_looked_up(&other, 1).is_none());
+            put(Value::int(4));
+            assert!(ctx.t_looked_up(&on, 1).is_none() && ctx.t_looked_up(&on, 2).is_none());
+            assert!(matches!(found(1), Some(Found::Getter(get)) if get.word() == Word::int(4)));
         });
     }
 

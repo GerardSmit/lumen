@@ -90,6 +90,13 @@ pub struct CallStack {
     /// a closure whose captures are NIL, and the code that makes one stores its function at [`CLOSURE_INDEX`]
     /// and its [`closure_marker`] in the view, which is at [`RECORD_FIELDS`].
     pub closures: u64,
+    /// The address of the first of the [`Birth`]s of records that the program writes with their names, by the
+    /// number the compiler gave the names, and how many there are. One without an `image` holds nothing. The image
+    /// is of a record with other values, and the code that makes one stores its own at [`RECORD_FIELDS`].
+    pub literals: u64,
+    pub literal_count: u64,
+    /// The address of the [`Burial`] of this runtime, or zero when objects go through it alone.
+    pub burial: u64,
 }
 
 /// How compiled code enters a plain closure of a function itself: one without bound values or
@@ -248,11 +255,15 @@ impl Lookup {
     /// Set in the keys of what a class itself has.
     pub const OWN: u64 = 1 << 62;
     pub const ASKS: u64 = 1 << 32;
+    /// Set in what stands for the shape of an object without one, beside its [`Direct::own_native`].
+    pub const TOKEN: u64 = 1 << 62;
     /// The name with the constant index `name` as the operations under the rule set `rules` read it.
     pub const fn key(name: u32, rules: u64) -> u64 { rules << 32 | name as u64 }
     pub const fn index(shape: u64, key: u64, mask: u64) -> u64 {
         (shape.wrapping_add(key).wrapping_mul(Self::SPREAD) >> Self::SHIFT) & mask
     }
+    /// The other place where the record with this [index](Self::index) can be.
+    pub const fn beside(index: u64, mask: u64) -> u64 { (index ^ 1) & mask }
 }
 
 /// How compiled code begins a construction of the class at the address `class` itself, while the count of changes is
@@ -291,6 +302,33 @@ pub struct Birth {
     /// count. Zero when they do not.
     pub chunk: u64,
     pub used_at: u64,
+}
+
+/// Where compiled code finds what an object holds that dies, and has its slot be free, as the heap would.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Burial {
+    /// The bits of an address that name its chunk.
+    pub chunk: u64,
+    /// Offsets in a chunk: of the address of the list of free slots, that begins with the first one, of the address
+    /// of a count that goes up with each object that dies, and of the count of slots in use, a u32.
+    pub free: u32,
+    pub left: u32,
+    pub used: u32,
+    /// The offset in that list of a count of what came to it, which the heap wants to see before it is `most`.
+    pub pushed: u32,
+    pub most: u32,
+    /// Offsets from the view of an object with fields: of words that are zero when it has no elements, no entries
+    /// and nothing rare, and of its prototype.
+    pub elements: u32,
+    pub entries: u32,
+    pub rest: u32,
+    pub proto: u32,
+    /// Offsets from the view of a function: of a word that is zero for a closure as written, of the object with its
+    /// properties, and of its captures.
+    pub extras: u32,
+    pub properties: u32,
+    pub captures: u32,
 }
 
 impl Birth {
@@ -1195,6 +1233,11 @@ pub const CHECK_OBJECT: u32 = 2;
 pub const SLOT_CONVERTS: u32 = 1 << 31;
 /// [`Service::New`] flag beside the kind: nothing reads the registers of the items any more.
 pub const TAKES_ITEMS: u32 = 1 << 31;
+/// [`Service::New`] can have the number of the names of an [`OBJECT`] in the bits of the kind from here on, with 1
+/// added: the pairs have exactly those names, in this order, and [`CallStack::literals`] may keep what it makes.
+pub const LITERAL_SHIFT: u32 = 8;
+/// How many lists of names get such a number.
+pub const LITERALS: u32 = 2048;
 /// The most fields a layout can have: a [`Direct`] counts them in 16 bits.
 pub const MAX_FIELDS: usize = u16::MAX as usize;
 /// [`Service::Compare`] immediate, after the order of `bytecode::CmpOp`.
@@ -1334,6 +1377,7 @@ services! {
     /// `R(a) =` a table of kind `imm` holding `c` registers from `b`. A map
     /// takes `c` key and value pairs. With `c` 0, `b` is how many elements, or entries of a
     /// map, to make room for. With [`TAKES_ITEMS`] in `imm`, for a list, the registers are NIL after.
+    /// See [`LITERAL_SHIFT`], too.
     New = 32, "aot-dynamic", lumen_d1_new, ANY;
     /// `R(a) =` an object of kind `imm` whose prototype is `R(b)`.
     NewObject = 33, "aot-dynamic", lumen_d1_new_object, ANY;
@@ -1351,6 +1395,8 @@ services! {
     Accessor = 39, "aot-dynamic", lumen_d1_accessor, ANY;
     /// Store `R(c)` as the own property `R(b)` of `R(a)`, without setters and prototypes. With `imm` 0
     /// the property is skipped by enumeration.
+    /// The bits of `imm` from the second on are a scratch register with the site of a named field, as [`Service::SetField`]
+    /// has it, or 0.
     Define = 28, "aot-dynamic", lumen_d1_define, ANY;
     /// `R(a) = BOOL(R(b) is an instance of R(c))`, or of any class in a tuple.
     InstanceOf = 40, "aot-dynamic", lumen_d1_instance_of, ANY;
@@ -2893,6 +2939,9 @@ pub const FUNCTION_GLOBAL: u32 = 1 << 30;
 ///   the library that reads a map gives, under the rules of `lumen_v1_lookup_identity`
 /// * `u32 lumen_v1_entry_edit(Context *, u32 id, u32 kinds, const Word *on, const Word *key, const Word *value)`:
 ///   the other methods of maps and sets, 0 when the call has to run
+/// * `u32 lumen_v1_entry_next(Context *, const Word *iterator, Word *scratch, Word *first, Word *second)`: a step
+///   of a private cursor over a map or set. The parts of a pair go to `first` and `second`, and anything else to
+///   `first`, with `second` null. It returns 0, with nothing changed, when [`Service::Next`] has to tell
 /// * `u32 lumen_v1_module_status(Context *, char *out, u32 capacity)`: format the
 ///   pending exception for a host as `ClassName: message`. It returns the
 ///   bytes written (zero-terminated), or the length needed when `out` is null
@@ -2906,7 +2955,7 @@ pub const FUNCTION_GLOBAL: u32 = 1 << 30;
 /// * `u32 lumen_v1_run_jobs(Context *, u32 limit, u32 *ran)`
 pub const ENTRY_POINTS: &[&str] = &[
     "lumen_v1_module_open", "lumen_v1_module_code", "lumen_v1_module_run", "lumen_v1_module_call",
-    "lumen_v1_lookup_identity", "lumen_v1_lookup_name", "lumen_v1_entry_method", "lumen_v1_entry_get", "lumen_v1_entry_edit", "lumen_v1_module_status", "lumen_v1_set_output", "lumen_v1_set_clock", "lumen_v1_set_stack", "lumen_v1_run_jobs",
+    "lumen_v1_lookup_identity", "lumen_v1_lookup_name", "lumen_v1_entry_method", "lumen_v1_entry_get", "lumen_v1_entry_edit", "lumen_v1_entry_next", "lumen_v1_module_status", "lumen_v1_set_output", "lumen_v1_set_clock", "lumen_v1_set_stack", "lumen_v1_run_jobs",
 ];
 
 #[cfg(test)]

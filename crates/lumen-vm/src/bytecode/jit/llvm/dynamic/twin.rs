@@ -995,6 +995,10 @@ impl<'a> Analysis<'a> {
         let object = || { let (reads, writes) = used(); Act::Effect { reads, writes, result: Some(Kind::Object), pure: false } };
         vec![match op {
             Op::Nop | Op::Reached | Op::Enter { .. } | Op::Leave => Act::Nop,
+            Op::RunsNative { .. } | Op::IsClosure { .. } | Op::HasAccessor { .. } => {
+                let (reads, writes) = used();
+                Act::Effect { reads, writes, result: Some(Kind::Bool), pure: false }
+            }
             // In a promoting language the loader canonicalizes a small
             // arbitrary integer to INT. Let the usual lowering keep its tag.
             Op::Const { value: Const::Big { .. }, .. } if !rules.has(Rules::DISTINCT_BIGINTS) => effect(),
@@ -2020,7 +2024,10 @@ pub(super) fn define(build: &mut Build<'_>) -> Result<(Sites, Vec<Plan>), String
     let packed = a.packed;
     build.packed = packed;
     let typed: Vec<_> = (0..units).map(|u| {
-        let usual = a.facts[u].0 & (abi::GENERATOR_BODY | abi::ASYNC_BODY) == 0;
+        // Code that runs once gains only where it repeats something.
+        let f = &m.functions[u];
+        let repeats = || f.code.iter().enumerate().any(|(pc, i)| i.op.target().is_some_and(|to| to <= pc));
+        let usual = a.facts[u].0 & (abi::GENERATOR_BODY | abi::ASYNC_BODY) == 0 && (!m.init.contains(&u) || repeats());
         let policy = Policy { rules: m.function_rules(&m.functions[u]), guess: guess?, suspends: m.suspends, packed, expects: false };
         usual.then(|| Typed::of(&m.functions[u], &flows[u], &a.acts[u], policy, &cleans[u], &|name| matches!(name, Const::Text(key) if m.library.properties.iter()
             .any(|(_, spelling, id)| *id == Intrinsic::Length && spelling.as_bytes() == key.as_slice()))))?

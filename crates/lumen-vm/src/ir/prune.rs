@@ -47,9 +47,9 @@ pub(super) fn module(m: &mut Module) {
         match &mut i.op {
             Op::Closure { function, .. } => *function = ids[*function],
             // Without closures of a function no value is one.
-            &mut Op::IsClosure { dst, function, .. } if !reached[function] => i.op = Op::Const { dst, value: Const::Bool(false) },
+            &mut (Op::IsClosure { dst, function, .. } | Op::HasAccessor { dst, function, .. }) if !reached[function] => i.op = Op::Const { dst, value: Const::Bool(false) },
             &mut Op::CaptureOf { dst, function, .. } if !reached[function] => i.op = Op::Const { dst, value: Const::Nil },
-            Op::IsClosure { function, .. } | Op::CaptureOf { function, .. } => *function = ids[*function],
+            Op::IsClosure { function, .. } | Op::HasAccessor { function, .. } | Op::CaptureOf { function, .. } => *function = ids[*function],
             _ => {}
         }
     }

@@ -11,9 +11,8 @@ impl<'f> Lower<'_, 'f, '_> {
     pub(super) fn straight_field(&mut self, dst: u32, kind: Kind, vacant: bool, bail: Block) -> Result<Option<Value>, String> {
         let Op::GetField { on, name, called: false, .. } = &self.f.code[self.pc].op else { return Ok(None) };
         if self.cold() || kind != Kind::Num || self.rules.has(Rules::FIELD_ROLES) || self.slot_of(*on as u32, name).is_some()
-            || !matches!(name, Const::Text(_)) { return Ok(None); }
-        let site = self.build.field_site(self.unit, self.pc);
-        let at = self.cached_slot(*on as u32, site, false, bail);
+            || !matches!(name, Const::Text(name) if !self.build.getters.contains(name)) { return Ok(None); }
+        let at = self.straight_slot(*on as u32, false, false, bail)?;
         let v = self.number_word(at, bail);
         if !vacant && !self.known_plain(dst) { self.vacate(dst)?; }
         Ok(Some(v))

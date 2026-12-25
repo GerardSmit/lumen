@@ -5,6 +5,7 @@
 //! What holds for all tables of a shape is kept once for the program, by shape and name (see [`abi::Lookup`]),
 //! so a place may meet any number of shapes. The rest is kept by place.
 use super::access::Want;
+use super::lookups::identity;
 use super::*;
 
 /// How many kinds of receivers a place keeps an answer for.
@@ -12,20 +13,14 @@ const WAYS: usize = 4;
 /// A place that asked to keep this many answers keeps few of the ones that follow: it meets too many kinds
 /// of receivers, or what it reads changes too often.
 const MOST: u32 = 64;
-/// How many answers are kept by shape and name, a power of two.
-const LOOKUPS: usize = match crate::heap::PROFILE {
-    crate::heap::Profile::Standard => 1024,
-    crate::heap::Profile::Embedded => 128,
-    crate::heap::Profile::Minimal => 16,
-};
-const _: () = assert!(LOOKUPS.is_power_of_two());
-
 /// Which receivers an answer is for.
 enum For {
     /// All tables of the shape with the prototype, while no watched table changed since the count was this.
     Shape { shape: Rc<Shape>, proto: Value, changes: u32 },
     /// The table with this version.
     Version(u32),
+    /// An object without a shape, by the token of its version.
+    Token(u32),
 }
 
 #[derive(Clone)]
@@ -40,13 +35,8 @@ impl Context {
     /// What reading the field named by the constant `name` of a table like `on` gave before, while that holds.
     pub(super) fn t_looked_up(&self, on: &Value, name: u32) -> Option<Found> {
         let kept = self.state().lookups.borrow();
-        let mask = kept.len().checked_sub(1)?;
         on.read_table(|t| {
-            let shape = t.direct.shape;
-            if shape == 0 { return None; }
-            let key = self.t_lookup_key(name);
-            let entry = &kept[abi::Lookup::index(shape, key, mask as u64) as usize];
-            if entry.shape != shape || entry.key != key { return None; }
+            let entry = kept.find(identity(t), self.t_lookup_key(name))?;
             if entry.kind == abi::LOOKUP_SLOT {
                 let slot = t.fixed.as_ref()?.slots.get(entry.value.word().bits as usize)?;
                 return (slot.tag() != abi::HOLE).then(|| Found::Plain(slot.clone()));
@@ -63,14 +53,10 @@ impl Context {
     /// that holds.
     pub(super) fn t_known_setter(&self, on: &Value, name: u32) -> Option<Value> {
         let kept = self.state().lookups.borrow();
-        let mask = kept.len().checked_sub(1)?;
         on.read_table(|t| {
-            let shape = t.direct.shape;
-            if shape == 0 || t.flags != 0 { return None; }
-            let key = self.t_lookup_key(name) | abi::Lookup::STORES;
-            let entry = &kept[abi::Lookup::index(shape, key, mask as u64) as usize];
-            let same = entry.shape == shape && entry.key == key && entry.proto == t.direct.proto && entry.changes == table::changes();
-            same.then(|| entry.value.clone())
+            if t.direct.shape == 0 || t.flags != 0 { return None; }
+            let entry = kept.find(t.direct.shape, self.t_lookup_key(name) | abi::Lookup::STORES)?;
+            (entry.proto == t.direct.proto && entry.changes == table::changes()).then(|| entry.value.clone())
         })?
     }
 
@@ -106,20 +92,6 @@ impl Context {
             proto: u64::from(plan.index) | if plan.reads_target { abi::Lookup::ASKS } else { 0 },
             changes, kind: abi::LOOKUP_OWN, value: init.clone(), owner: class.clone(),
         });
-    }
-
-    fn t_keep_lookup(&self, entry: LookupSite) {
-        let mut kept = self.state().lookups.borrow_mut();
-        if kept.is_empty() {
-            if kept.try_reserve_exact(LOOKUPS).is_err() { return; }
-            kept.resize_with(LOOKUPS, LookupSite::default);
-            self.state().activations.set_lookups(&kept);
-        }
-        let at = abi::Lookup::index(entry.shape, entry.key, kept.len() as u64 - 1) as usize;
-        let old = core::mem::replace(&mut kept[at], entry);
-        // What goes can be the last to hold a value, whose release runs code.
-        drop(kept);
-        drop(old);
     }
 
     /// Keep that every table of `shape` has the field `name`, a constant, in `slot`, where the place `site`
@@ -168,6 +140,14 @@ impl Context {
         *asked <= MOST || *asked % 16 == 0
     }
 
+    /// [`Context::t_asks`] for a place that keeps nothing itself: all of them that read the name ask together.
+    fn t_name_asks(&self, name: &Value) -> bool {
+        let Some((_, hint)) = self.name_hint(name) else { return false };
+        let asked = hint.asked.get().wrapping_add(1);
+        hint.asked.set(asked);
+        asked <= MOST || asked % 16 == 0
+    }
+
     /// What the place `site` keeps for `on`.
     pub(super) fn t_known(&self, site: usize, on: &Value) -> Option<Found> {
         let sites = self.state().reads.borrow();
@@ -181,6 +161,7 @@ impl Context {
                 For::Version(version) => t.direct.own_native == *version,
                 #[cfg(not(target_pointer_width = "64"))]
                 For::Version(_) => false,
+                For::Token(_) => false,
             };
             known.ways.iter().find(|(to, _)| same(to)).map(|(_, found)| found.clone())
         })?
@@ -198,27 +179,36 @@ impl Context {
         }
     }
 
-    /// Keep what a read of `on.name` finds for the place `site`, unless that can change unseen.
-    pub(super) fn t_keep_read(&self, site: usize, on: &Value, name: &Value) {
+    /// Keep what a read of `on.name` finds for the place `site`, or for all when there is none, unless that can change
+    /// unseen.
+    pub(super) fn t_keep_read(&self, site: Option<usize>, on: &Value, name: &Value) {
         if !self.t_plain_reads() || self.rules().has(Rules::MISSING_THROWS)
-            || self.state().module.hooks[Hook::Absent as usize] != abi::NONE || !self.t_asks(site) { return; }
+            || self.state().module.hooks[Hook::Absent as usize] != abi::NONE
+            || !site.map_or_else(|| self.t_name_asks(name), |site| self.t_asks(site)) { return; }
         let (Some((to, found)), Some((index, _))) = (self.t_lasting(on, name), self.name_hint(name)) else { return };
         match to {
             // Only tables of one kind have a shape that grows. A table without a prototype that must not
             // find what every object has looks like one that does.
-            For::Shape { shape, proto, changes } if shape.grows() && proto.tag() != abi::NULL => {
-                let (kind, value) = match found {
-                    Found::Nothing => (abi::LOOKUP_VALUE, Value::NIL),
-                    Found::Plain(v) => (abi::LOOKUP_VALUE, v),
-                    Found::Getter(get) => (abi::LOOKUP_GETTER, get),
-                };
-                self.t_keep_lookup(LookupSite {
-                    shape: Rc::as_ptr(&shape) as usize as u64, key: self.t_lookup_key(index), proto: table::proto_key(&proto),
-                    changes, kind, value, owner: proto,
-                });
+            For::Shape { shape, proto, changes } if shape.grows() && proto.tag() != abi::NULL =>
+                self.t_keep_found((Rc::as_ptr(&shape) as usize as u64, table::proto_key(&proto), proto), index, changes, found),
+            For::Token(token) => {
+                let Some((key, proto)) = on.read_table(|t| (t.direct.proto, t.proto.clone())) else { return };
+                self.t_keep_found((abi::Lookup::TOKEN | u64::from(token), key, proto), index, table::changes(), found);
             }
-            to => self.t_keep(site, to, found),
+            to => if let Some(site) = site { self.t_keep(site, to, found) },
         }
+    }
+
+    /// Keep `found` for the field with the constant index `name` of what `shape` stands for, with the prototype
+    /// that `proto` stands for.
+    fn t_keep_found(&self, (shape, proto, owner): (u64, u64, Value), name: u32, changes: u32, found: Found) {
+        if changes == u32::MAX { return; }
+        let (kind, value) = match found {
+            Found::Nothing => (abi::LOOKUP_VALUE, Value::NIL),
+            Found::Plain(v) => (abi::LOOKUP_VALUE, v),
+            Found::Getter(get) => (abi::LOOKUP_GETTER, get),
+        };
+        self.t_keep_lookup(LookupSite { shape, key: self.t_lookup_key(name), proto, changes, kind, value, owner });
     }
 
     fn t_keep(&self, site: usize, to: For, found: Found) {
@@ -271,12 +261,18 @@ impl Context {
             }
             return None;
         }
-        if own.is_some() || self.unboxed(on).is_some() || self.hook(on, Hook::GetMissing).is_some() { return None; }
+        // A value of the object itself can be replaced without a sign.
+        if matches!(own, Some(Prop::Plain(_))) || self.unboxed(on).is_some() || self.hook(on, Hook::GetMissing).is_some() { return None; }
         let (shape, proto) = on.read_table(|t| {
             let plain = t.shaped_alone() && t.linear.is_empty() && t.keys.is_nil();
-            plain.then(|| Some((t.fixed.as_ref()?.shape.share(), t.proto.clone()))).flatten()
-        }).flatten()?;
-        let found = match self.t_walk_from(on, |c| Ok(self.t_own_prop(c, name, hash))).ok()? {
+            (plain.then(|| Some(t.fixed.as_ref()?.shape.share())).flatten(), t.proto.clone())
+        })?;
+        #[cfg(target_pointer_width = "64")]
+        let token = if shape.is_none() { Some(self.native_version(on, true)?) } else { None };
+        #[cfg(not(target_pointer_width = "64"))]
+        let token = None;
+        let found = if let Some(own) = own { Some(own) } else { self.t_walk_from(on, |c| Ok(self.t_own_prop(c, name, hash))).ok()? };
+        let found = match found {
             Some(Prop::Getset(g)) if g.get.is_nil() => Found::Nothing,
             Some(Prop::Getset(g)) => Found::Getter(g.get),
             Some(Prop::Plain(v)) if v.tag() != abi::HOLE => Found::Plain(v),
@@ -291,6 +287,11 @@ impl Context {
         };
         if !self.t_watch_classes(on) { return None; }
         let changes = table::changes();
-        (changes != u32::MAX).then_some((For::Shape { shape, proto, changes }, found))
+        if changes == u32::MAX { return None; }
+        let to = match (shape, token) {
+            (Some(shape), _) => For::Shape { shape, proto, changes },
+            (None, token) => For::Token(token?),
+        };
+        Some((to, found))
     }
 }

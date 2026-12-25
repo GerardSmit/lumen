@@ -64,20 +64,20 @@ pub(crate) fn word_fn(f: NativeFn) -> Option<lumen_vm::bytecode::jit::WordFn> {
     use crate::bytecode::shared::emit::layout::{inherits_no_elements, push_word, ELEMENT_WRITES, ENTRY_WRITES};
     use lumen_vm::bytecode::jit::{WordFn, WordGives::Kept, WordMany};
     if f as usize == super::nf_array_push as NativeFn as usize {
-        return Some(WordFn { call: word_push, inline: Some(push_word), args: 1, writes: ELEMENT_WRITES, caches: &[], least: 1, gives: Kept, releases: false, makes: None, wide: None, many: Some(WordMany { call: words_push, adds: Some(inherits_no_elements) }), counts: None });
+        return Some(WordFn { call: word_push, inline: Some(push_word), args: 1, writes: ELEMENT_WRITES, caches: &[], least: 1, gives: Kept, releases: false, spares_numbers: false, makes: None, wide: None, many: Some(WordMany { call: words_push, adds: Some(inherits_no_elements) }), counts: None });
     }
     if f as usize == super::flat_append as NativeFn as usize {
-        return Some(WordFn { call: word_flat_append, inline: None, args: 2, writes: ELEMENT_WRITES, caches: &[], least: 2, gives: Kept, releases: false, makes: None, wide: None, many: None, counts: None });
+        return Some(WordFn { call: word_flat_append, inline: None, args: 2, writes: ELEMENT_WRITES, caches: &[], least: 2, gives: Kept, releases: false, spares_numbers: false, makes: None, wide: None, many: None, counts: None });
     }
     if f as usize == insert::map_set as NativeFn as usize {
-        return Some(WordFn { call: word_map_set, inline: None, args: 2, writes: ENTRY_WRITES, caches: &[], least: 2, gives: Kept, releases: false, makes: None, wide: None, many: None, counts: None });
+        return Some(WordFn { call: word_map_set, inline: None, args: 2, writes: ENTRY_WRITES, caches: &[], least: 2, gives: Kept, releases: false, spares_numbers: false, makes: None, wide: None, many: None, counts: None });
     }
     if f as usize == insert::set_add as NativeFn as usize {
-        return Some(WordFn { call: word_set_add, inline: None, args: 1, writes: ENTRY_WRITES, caches: &[], least: 1, gives: Kept, releases: false, makes: None, wide: None, many: None, counts: None });
+        return Some(WordFn { call: word_set_add, inline: None, args: 1, writes: ENTRY_WRITES, caches: &[], least: 1, gives: Kept, releases: false, spares_numbers: false, makes: None, wide: None, many: None, counts: None });
     }
     for (getter, call) in [(strong::map_size as NativeFn, word_size::<true> as unsafe extern "C" fn(_, _, _, _) -> _), (strong::set_size, word_size::<false>)] {
         if f as usize == getter as usize {
-            return Some(WordFn { call, inline: None, args: 0, writes: &[], caches: &[], least: 0, gives: lumen_vm::bytecode::jit::WordGives::Number, releases: false, makes: None, wide: None, many: None, counts: None });
+            return Some(WordFn { call, inline: None, args: 0, writes: &[], caches: &[], least: 0, gives: lumen_vm::bytecode::jit::WordGives::Number, releases: false, spares_numbers: false, makes: None, wide: None, many: None, counts: None });
         }
     }
     let call = match lookup::number(f)? {
@@ -88,7 +88,7 @@ pub(crate) fn word_fn(f: NativeFn) -> Option<lumen_vm::bytecode::jit::WordFn> {
         lookup::WEAK_MAP_HAS => word_read::<{ lookup::WEAK_MAP_HAS }>,
         _ => word_read::<{ lookup::WEAK_SET_HAS }>,
     };
-    Some(WordFn { call, inline: None, args: 1, writes: &[], caches: &[], least: 1, gives: Kept, releases: false, makes: None, wide: None, many: None, counts: None })
+    Some(WordFn { call, inline: None, args: 1, writes: &[], caches: &[], least: 1, gives: Kept, releases: false, spares_numbers: false, makes: None, wide: None, many: None, counts: None })
 }
 
 /// `Lang::len_fast` of the language.
@@ -102,6 +102,7 @@ pub(crate) const LENGTH: lumen_vm::bytecode::jit::WordFn = lumen_vm::bytecode::j
     writes: &[],
     caches: &[],
     releases: false,
+    spares_numbers: false,
     makes: None,
     wide: None, many: None, counts: None,
 };
@@ -123,6 +124,7 @@ pub(crate) const APPEND: lumen_vm::bytecode::jit::WordFn = lumen_vm::bytecode::j
     writes: crate::bytecode::shared::emit::layout::ELEMENT_WRITES,
     caches: &[],
     releases: false,
+    spares_numbers: false,
     makes: None,
     wide: None, many: None, counts: None,
 };
@@ -138,6 +140,7 @@ pub(crate) const GET_KEY: lumen_vm::bytecode::jit::WordFn = lumen_vm::bytecode::
     writes: &[],
     caches: crate::bytecode::shared::emit::layout::KEY_MEMO,
     releases: false,
+    spares_numbers: false,
     makes: None,
     wide: None, many: None, counts: None,
 };
@@ -153,6 +156,7 @@ pub(crate) const SET_KEY: lumen_vm::bytecode::jit::WordFn = lumen_vm::bytecode::
     writes: crate::bytecode::shared::emit::layout::PROPERTY_WRITES,
     caches: crate::bytecode::shared::emit::layout::KEY_MEMO,
     releases: false,
+    spares_numbers: false,
     makes: None,
     wide: None, many: None, counts: None,
 };
@@ -168,6 +172,7 @@ pub(crate) const PUT: lumen_vm::bytecode::jit::WordFn = lumen_vm::bytecode::jit:
     writes: crate::bytecode::shared::emit::layout::PUT_WRITES,
     caches: &[],
     releases: false,
+    spares_numbers: false,
     makes: None,
     wide: None, many: None, counts: None,
 };

@@ -9,7 +9,7 @@ use crate::bytecode::jit::emit;
 use crate::bytecode::ArithOp;
 use crate::ir::{self, Args, Arith, Capture, Compare, Const, Flow, Node, Number, Op, Operand, Reg, Results, Spread};
 use lumen_codegen::{
-    BinaryOp as Bin, Block, CheckedOp, ConvOp, Function, FunctionBuilder, IntCC, MemKind, Type, UnaryOp, Value,
+    BinaryOp as Bin, Block, CheckedOp, ConvOp, FuncRef, Function, FunctionBuilder, IntCC, MemKind, Type, UnaryOp, Value,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -41,10 +41,14 @@ mod bitwise;
 pub(super) mod borrowed;
 mod cells;
 mod closures;
+mod defined;
 pub(super) mod found;
 pub(super) mod limb;
 mod literals;
+mod located;
 mod owners;
+mod records;
+pub(super) mod released;
 mod steps;
 mod requests;
 mod streams;
@@ -131,6 +135,8 @@ struct Lower<'a, 'f, 'p> {
     overlay: Option<typed::Overlay>,
     /// The register, kind and block a typed body wants the result of the instruction in, see `deliver`.
     wanted: Option<Wanted>,
+    /// The arguments that the typed body gives the call it lowers now, see `typed/calls.rs`.
+    passing: typed::Passing,
     flow: Flow,
     /// The state of the current instruction, and the one after it.
     state: usize,
@@ -261,7 +267,9 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
                 if some && next.is_empty() { vec![pc] } else { next }
             },
             fields: &|pc| match &p.code[pc].op {
-                Op::GetField { on, name: name @ Const::Text(_), called: false, .. } => !build.ir.rules_at(p, pc).has(Rules::FIELD_ROLES)
+                // A getter takes a call, for which the one way of the typed body would leave every time.
+                Op::GetField { name: Const::Text(name), .. } if build.getters.contains(name) => false,
+                Op::GetField { on, name: name @ Const::Text(_), called: false, .. } | Op::SetField { on, name: name @ Const::Text(_), .. } => !build.ir.rules_at(p, pc).has(Rules::FIELD_ROLES)
                     && !matches!((types.get(pc, *on), name), (ir::Type::Object(layout), Const::Text(name)) if build.ir.field_slot(layout, name).is_some()),
                 _ => false,
             },
@@ -283,7 +291,7 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
         build, sites, f: p, pc: 0, b, refs: Refs::new(), unit, ctx, base, rules, scratch: registers as u32, record_base, iterators, ranges, splits, fused, pairs, loops,
         environment: None, cells: BTreeMap::new(),
         typed: typed.iter().flat_map(|t| t.entries()).collect(), returns: vec![], known: BTreeMap::new(), spellings: BTreeMap::new(), missed: BTreeMap::new(),
-        blocks, pads: BTreeMap::new(), raised: BTreeMap::new(), exits: vec![], ended: None, overlay: None, wanted: None, flow, state: 0, out: 0, resumes: vec![],
+        blocks, pads: BTreeMap::new(), raised: BTreeMap::new(), exits: vec![], ended: None, overlay: None, wanted: None, passing: Default::default(), flow, state: 0, out: 0, resumes: vec![],
         ends, returned: None, returning: BTreeSet::new(), clean, preheaders: BTreeMap::new(), large: p.code.len() > LARGE, literals: vec![], frameless: false,
     };
     let entered = l.find_captures(entry);
@@ -391,7 +399,7 @@ pub(super) fn quick(build: &mut Build<'_>, sites: &Sites, unit: u32) -> Result<O
         build, sites, f: p, pc: first.1, b, refs: Refs::new(), unit, ctx, base, rules, scratch: p.regs as u32, record_base: None,
         iterators: BTreeMap::new(), ranges: BTreeMap::new(), splits: BTreeSet::new(), fused: BTreeMap::new(), pairs: BTreeMap::new(), loops: vec![], environment: None, cells: BTreeMap::new(), typed: BTreeSet::new(), returns: vec![], known: BTreeMap::new(),
         spellings: BTreeMap::new(), missed: BTreeMap::new(), blocks: BTreeMap::new(), pads: BTreeMap::new(), raised: BTreeMap::new(), exits: vec![], ended: None,
-        overlay: None, wanted: None, flow, state: first.0, out: first.0, resumes: vec![], ends, returned: None, returning: BTreeSet::new(), clean: Default::default(),
+        overlay: None, wanted: None, passing: Default::default(), flow, state: first.0, out: first.0, resumes: vec![], ends, returned: None, returning: BTreeSet::new(), clean: Default::default(),
         preheaders: BTreeMap::new(), large: false, literals: vec![], frameless: true,
     };
     let (slow, done) = (l.b.create_block(), l.b.create_block());
@@ -1010,7 +1018,7 @@ impl Lower<'_, '_, '_> {
                 let tag = self.int(abi::NUM);
                 self.put(r + 1, tag, MemKind::F64, out[1 + i]);
             }
-            self.call(Service::New, a, first, site.materialize.len() as u32, abi::OBJECT)?;
+            self.record_of(a, first, &site.materialize)?;
         } else if site.want == 2 {
             let dst = site.pack.as_ref().map_or(a, |p| p.result);
             self.scalar_result(dst, site.result, &out[1..])?;
@@ -1034,14 +1042,39 @@ impl Lower<'_, '_, '_> {
         *r + 1 == a as usize && self.ends.ends(self.pc, *r) && !self.rules.has(Rules::NAMES_CALLEES)
     }
 
+    /// A call that hands `values` over. A number that is wanted comes back in a register.
+    fn valued_call(&mut self, f: FuncRef, a: u32, (c, site): (u32, u32), number: bool, values: Vec<Value>) -> Result<(), String> {
+        let mut args = vec![self.ctx, self.base, self.int(a), self.int(c), self.int(site)];
+        args.extend(values);
+        let out = self.b.call_fn(f, &args).to_vec();
+        self.known.clear();
+        if number {
+            let (hit, other) = (self.b.create_block(), self.b.create_block());
+            let given = self.is_status(out[0], direct::NUMBER);
+            self.b.brif(given, hit, &[], other, &[]);
+            self.b.switch_to_block(hit);
+            self.known.insert(a, abi::NIL);
+            self.deliver(a, Kind::Num, out[1], None)?;
+            self.b.jump(other, &[]);
+            self.b.switch_to_block(other);
+            self.known.clear();
+        }
+        self.after(Service::CallSite, out[0])
+    }
+
     /// A call through the service, by a call site that keeps its callee when the arguments are
     /// fixed and one result is wanted or none.
     fn plain_call(&mut self, a: u32, b: u32, c: u32, site: u32, hands: bool) -> Result<(), String> {
-        if b - 1 > direct::ARGS || self.cold() { return self.call(Service::CallSite, a, b, c, site); }
+        let passing = std::mem::take(&mut self.passing);
+        if b - 1 > direct::ARGS || self.cold() {
+            self.settle(passing)?;
+            return self.call(Service::CallSite, a, b, c, site);
+        }
         // The helper enters every plain closure that takes these arguments, see `direct`.
         self.record_rules()?;
         let receives = c & abi::RECEIVER != 0;
         let f = if receives && self.calls_builtin(a) {
+            self.settle(passing)?;
             super::native::helper(self.build, &mut self.b, &mut self.refs, b - 1, hands)?
         } else {
             let receiver = if !receives {
@@ -1052,6 +1085,16 @@ impl Lower<'_, '_, '_> {
                 direct::Receiver::Copied
             };
             let target = self.expected_callee().map(|unit| direct::Target { unit, quick: self.sites.contains_key(&(unit, twin::ENTRY)) });
+            // One argument of an unknown callee can be converted, which gives its result as any call does.
+            let number = self.wanted.is_some_and(|w| w.dst == a && w.kind == Kind::Num && !w.counts)
+                && c & (abi::RECEIVER - 1) == 2 && (target.is_some() || b != 2);
+            let (shape, values) = passing.shape(a, number);
+            if shape != direct::Shape::default() {
+                if let Some(f) = direct::valued(self.build, &mut self.b, &mut self.refs, b - 1, hands, receiver, target, shape)? {
+                    return self.valued_call(f, a, (c, site), number, values);
+                }
+                self.settle(passing)?;
+            }
             let known = match target {
                 Some(target) => direct::expected(self.build, &mut self.b, &mut self.refs, b - 1, hands, receiver, target)?,
                 None => None,
@@ -1516,7 +1559,10 @@ impl Lower<'_, '_, '_> {
             None => (y, op as u32),
         };
         let imm = if in_place { imm | abi::IN_PLACE } else { imm };
-        let slow = move |l: &mut Self| l.call(Service::Arith, a, x, c, imm);
+        let ask = move |l: &mut Self| l.call(Service::Arith, a, x, c, imm);
+        let joins = op == Arith::Add && k.is_none() && self.rules.has(Rules::ADD_TEXT) && !self.cold()
+            && (self.proven(x) == ir::Type::Text || self.proven(y) == ir::Type::Text);
+        let slow = move |l: &mut Self| if joins { l.join_short(a, x, y, ask) } else { ask(l) };
         if self.arith_known(op, a, x, rhs, slow)? { return Ok(()); }
         if self.cold() { return slow(self); }
         let Some(number) = op.number() else { return self.bitwise(op, a, x, rhs, slow) };
@@ -3615,8 +3661,12 @@ impl Lower<'_, '_, '_> {
                 let key = self.build.pool.add(&member.key()) | if member.shared { abi::SHARED_MEMBER } else { 0 };
                 self.call(Service::SetPrivate, r(src), r(on), r(class), key)?;
             }
-            Op::Define { on, key, src, enumerable } => self.call(Service::Define, r(on), r(key), r(src), u32::from(*enumerable))?,
+            Op::Define { on, key, src, enumerable } => self.define(r(on), r(key), r(src), *enumerable)?,
 
+            Op::New { dst, kind: abi::OBJECT, items } => {
+                self.new_record(r(dst), items)?;
+                self.known.insert(r(dst), abi::REF);
+            }
             Op::New { dst, kind, items } => {
                 let pairs = matches!(*kind, abi::MAP | abi::OBJECT | abi::CLASS);
                 let takes = matches!(*kind, abi::LIST | abi::TUPLE) && !items.is_empty() && items.iter().all(|&i| self.ends.ends(self.pc, i));
@@ -3625,7 +3675,7 @@ impl Lower<'_, '_, '_> {
                 self.known.insert(r(dst), abi::REF);
             }
             Op::NewSized { dst, kind, items, keys } => {
-                let room = if matches!(*kind, abi::MAP | abi::OBJECT | abi::CLASS) { *keys } else { *items };
+                let room = if matches!(*kind, abi::MAP | abi::OBJECT | abi::CLASS) { *keys + self.copied_room(*dst) } else { *items };
                 self.call(Service::New, r(dst), room, 0, *kind)?;
             }
             Op::NewObject { dst, kind, proto } => self.call(Service::NewObject, r(dst), r(proto), 0, *kind)?,
@@ -3669,6 +3719,7 @@ impl Lower<'_, '_, '_> {
             Op::CallList { dst, callee, list, names } => self.call(Service::CallList, r(dst), r(callee), r(list), names.map_or(0, |r| r as u32 + 1))?,
             Op::Construct { dst, args, .. } => self.construct(r(dst), args.len() as u32 + 1)?,
             Op::Instance { dst, init, class, asks } => self.instance(r(dst), r(init), r(class), *asks)?,
+            Op::HasAccessor { dst, on, name, setter, function } => self.has_accessor(r(dst), r(on), name, *setter, r(function))?,
             Op::FindInitializer { dst, class, member } => self.find_initializer(r(dst), r(class), member)?,
             Op::FindAccessor { dst, on, name, setter } => self.find_accessor(r(dst), r(on), name, *setter)?,
             Op::Initialize { ran, class, member, object, target, args } =>

@@ -1396,12 +1396,19 @@ impl Context {
     /// and a count of [`table::changes`] would drop every cached method of the program.
     #[cfg(target_pointer_width = "64")]
     fn library_version(&self, on: &Value, hash: u64) -> Option<u32> {
+        let common = if self.t_names_library(hash) { self.t_library_token(on) } else { None };
+        common.or_else(|| self.native_version(on, true))
+    }
+
+    /// The token that the map or set `on` shares with all of its kind that hold no name of the library, which it
+    /// has from now on. None when it cannot have that.
+    #[cfg(target_pointer_width = "64")]
+    pub(super) fn t_library_token(&self, on: &Value) -> Option<u32> {
         let kind = on.read_table(|t| {
             let common = matches!(t.kind, abi::MAP | abi::SET) && !t.frozen() && t.flags & WATCHED == 0 && t.proto.is_nil()
                 && t.linear.is_empty() && t.keys.is_nil() && t.hidden.is_empty() && t.items.is_empty() && !t.scope && !t.opaque;
             common.then_some(t.kind)
-        }).flatten();
-        let Some(kind) = kind.filter(|_| self.t_names_library(hash) && self.t_unnamed(on)) else { return self.native_version(on, true) };
+        }).flatten().filter(|_| self.t_unnamed(on))?;
         let token = &self.state().library_tokens[usize::from(kind == abi::SET)];
         if token.get() == 0 { token.set(self.next_version()?); }
         on.edit_table(|t| t.direct.own_native = token.get());

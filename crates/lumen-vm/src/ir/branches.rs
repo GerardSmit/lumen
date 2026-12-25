@@ -1,0 +1,516 @@
+//! Takes out tests whose outcome is known, and jumps that lead nowhere.
+//!
+//! - What a branch tested is known behind it, on both ways: whether a register holds nil, null, a hole, or something
+//!   that counts as true. A later test that asks the same goes one way. So does a test for a hole of a value that is
+//!   none, which bodies that were put in place of calls have for each argument that can be missing.
+//! - A test that only the next branch reads becomes part of that branch.
+//! - A branch to a jump goes where that goes. A jump to what follows goes, and a branch around a jump takes its place.
+//!
+//! Whether something counts as true can change while a register holds it, when tables count as false without
+//! elements or a hook decides. Nothing is kept about that then.
+use super::live::{entered, inputs, pads, Ends};
+use super::{prune, Compare, Const, Flow, Function, Hook, Module, Op, Reg, Rules};
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Functions of more instructions, and those with more registers, stay as they are.
+const MOST_CODE: usize = 10_000;
+const MOST_REGS: usize = 2_000;
+const ROUNDS: usize = 4;
+
+pub(crate) fn module(m: &mut Module) {
+    let steady = !m.library.hooks.iter().any(|(h, _)| matches!(h, Hook::Truth | Hook::Len)) && !m.rule_sets().iter().any(|r| r.has(Rules::FALSY_EMPTY_TABLE));
+    let fits = |f: &&mut Function| !f.traits.elsewhere && !f.code.is_empty() && f.code.len() <= MOST_CODE && f.regs <= MOST_REGS;
+    lumen_os::parallel::each(m.functions.iter_mut().filter(fits), super::MUCH, |f| f.code.len(), |f| function(f, steady));
+}
+
+fn function(f: &mut Function, steady: bool) {
+    for _ in 0..ROUNDS {
+        let joined = join(f);
+        let settled = settle(f, steady).unwrap_or(false);
+        let jumped = jumps(f);
+        if !joined && !settled && !jumped { break; }
+        if let Ok(reached) = prune::reachable(f) { prune::function(f, &reached); }
+    }
+}
+
+/// What is known of the value in a register, as bits.
+type Facts = u8;
+const NIL: Facts = 1;
+const NOT_NIL: Facts = 2;
+/// Nil or null.
+const EMPTY: Facts = 4;
+const NOT_NULL: Facts = 8;
+const HOLE: Facts = 16;
+const NOT_HOLE: Facts = 32;
+const TRUE: Facts = 64;
+const FALSE: Facts = 128;
+
+type Known = BTreeMap<Reg, Facts>;
+
+fn facts(known: &Known, r: Reg) -> Facts { known.get(&r).copied().unwrap_or(0) }
+
+fn of_constant(c: &Const) -> Facts {
+    match c {
+        Const::Nil => NIL | EMPTY | NOT_HOLE | FALSE,
+        Const::Null => NOT_NIL | EMPTY | NOT_HOLE | FALSE,
+        Const::Hole => HOLE | FALSE,
+        _ => NOT_NIL | NOT_NULL | NOT_HOLE,
+    }
+}
+
+/// What the operation leaves in the registers it writes.
+fn made(op: &Op) -> Facts {
+    match op {
+        Op::Const { value, .. } => of_constant(value),
+        // The same ones as `inline::holes`.
+        Op::GetCapture { .. } | Op::CaptureOf { .. } | Op::GetCell { unset: true, .. } | Op::Method { .. } => 0,
+        Op::New { .. } | Op::NewSized { .. } | Op::Closure { .. } | Op::IsKind { .. } | Op::IsClosure { .. } | Op::RunsNative { .. } | Op::Compare { .. }
+        | Op::Truth { .. } => NOT_NIL | NOT_NULL | NOT_HOLE,
+        _ => NOT_HOLE,
+    }
+}
+
+fn apply(known: &mut Known, op: &Op, tested: &BTreeSet<Reg>) {
+    let new = match op {
+        // The register of the exception is written where the handler starts.
+        Op::Enter { .. } => return,
+        Op::Copy { src, .. } => facts(known, *src),
+        op => made(op),
+    };
+    op.visit(&mut |r, written| if written && tested.contains(&r) {
+        if new == 0 { known.remove(&r); } else { known.insert(r, new); }
+    });
+}
+
+/// The register that a branch tests, with what holds where the test says yes and where it says no.
+fn test(known: &Known, op: &Op, steady: bool) -> Option<(Reg, Facts, Facts)> {
+    Some(match *op {
+        Op::Branch { test, .. } => if steady { (test, TRUE | NOT_NIL | NOT_NULL | NOT_HOLE, FALSE) } else { (test, NOT_NIL | NOT_NULL | NOT_HOLE, 0) },
+        Op::BranchNil { test, empty: false, .. } => (test, NIL | EMPTY | FALSE, NOT_NIL),
+        Op::BranchNil { test, empty: true, .. } => (test, EMPTY, NOT_NIL | NOT_NULL),
+        Op::BranchCompare { op: Compare::Strict, lhs, rhs, .. } => match facts(known, rhs) {
+            f if f & HOLE != 0 => (lhs, HOLE, NOT_HOLE),
+            f if f & NIL != 0 => (lhs, NIL | EMPTY | FALSE, NOT_NIL),
+            _ => return None,
+        },
+        _ => return None,
+    })
+}
+
+/// Whether the test of a branch says yes, when that is known.
+fn answer(known: &Known, op: &Op) -> Option<bool> {
+    let either = |f: Facts, yes: Facts, no: Facts| if f & yes != 0 { Some(true) } else if f & no != 0 { Some(false) } else { None };
+    match *op {
+        Op::Branch { test, .. } => either(facts(known, test), TRUE, FALSE | EMPTY | HOLE),
+        Op::BranchNil { test, empty, .. } => {
+            let f = facts(known, test);
+            if !empty { return either(f, NIL, NOT_NIL); }
+            if f & EMPTY != 0 { Some(true) } else { (f & NOT_NIL != 0 && f & NOT_NULL != 0).then_some(false) }
+        }
+        Op::BranchCompare { op: Compare::Strict, lhs, rhs, .. } => {
+            let (x, y) = (facts(known, lhs), facts(known, rhs));
+            if y & HOLE != 0 { either(x, HOLE, NOT_HOLE) } else if y & NIL != 0 { either(x, NIL, NOT_NIL) } else { None }
+        }
+        _ => None,
+    }
+}
+
+/// When a branch goes to its target.
+fn when(op: &Op) -> Option<bool> {
+    match op { Op::Branch { when, .. } | Op::BranchNil { when, .. } | Op::BranchCompare { when, .. } => Some(*when), _ => None }
+}
+
+/// `known` on the way on which the test of `op` says `yes`.
+fn behind(known: &Known, op: &Op, yes: bool, steady: bool) -> Known {
+    let mut known = known.clone();
+    if let Some((r, holds, not)) = test(&known, op, steady) { *known.entry(r).or_insert(0) |= if yes { holds } else { not }; }
+    known
+}
+
+/// The registers that are tested, and those that values of them are copied from.
+fn tested(f: &Function) -> BTreeSet<Reg> {
+    let mut out = BTreeSet::new();
+    for i in &f.code {
+        match i.op {
+            Op::Branch { test, .. } | Op::BranchNil { test, .. } => { out.insert(test); }
+            Op::BranchCompare { op: Compare::Strict, lhs, rhs, .. } => out.extend([lhs, rhs]),
+            _ => {}
+        }
+    }
+    loop {
+        let before = out.len();
+        for i in &f.code { if let Op::Copy { dst, src } = i.op { if out.contains(&dst) { out.insert(src); } } }
+        if out.len() == before { return out; }
+    }
+}
+
+/// Write branches that go one way as jumps, or as nothing. None when that takes too long to find out.
+fn settle(f: &mut Function, steady: bool) -> Option<bool> {
+    let tested = tested(f);
+    if tested.is_empty() { return Some(false); }
+    let n = f.code.len();
+    let flow = Flow::of(f).ok()?;
+    let (pads, entered) = (pads(f, &flow), entered(f));
+    let mut caught: BTreeMap<usize, BTreeSet<Reg>> = BTreeMap::new();
+    for i in &f.code { if let Op::Enter { handler, value, .. } = i.op { caught.entry(handler).or_default().insert(value); } }
+    if let Some(h) = f.frame_handler { caught.entry(h.at).or_default().insert(h.value); }
+    // Registers start as nil. A parameter can be a hole when the function asks whether it was given.
+    let plain = |r: Reg| r >= inputs(f) || r < f.params && (!f.traits.marks_missing || r < f.required);
+    let start: Known = tested.iter().filter(|&&r| plain(r)).map(|&r| (r, NOT_HOLE)).collect();
+    let mut all = BTreeMap::from([(0, start)]);
+    let (mut work, mut fuel) = (BTreeSet::from([0]), 20 * entered.len() + 100);
+    while let Some(first) = work.pop_first() {
+        fuel = fuel.checked_sub(1)?;
+        let mut known = all[&first].clone();
+        let mut arrive = |at: usize, known: Known| {
+            let changed = match all.get_mut(&at) {
+                Some(there) => {
+                    let mut changed = false;
+                    there.retain(|r, f| {
+                        let both = *f & facts(&known, *r);
+                        changed |= both != *f;
+                        *f = both;
+                        both != 0
+                    });
+                    changed
+                }
+                None => { all.insert(at, known); true }
+            };
+            if changed { work.insert(at); }
+        };
+        let mut pc = first;
+        loop {
+            let op = &f.code[pc].op;
+            for &h in &pads[pc] {
+                let mut known = known.clone();
+                for r in caught.get(&h).into_iter().flatten() { known.remove(r); }
+                arrive(h, known);
+            }
+            apply(&mut known, op, &tested);
+            match (when(op), op.target()) {
+                (Some(when), Some(to)) => {
+                    let answer = answer(&known, op);
+                    if answer != Some(!when) { arrive(to, behind(&known, op, when, steady)); }
+                    if answer == Some(when) { break; }
+                    known = behind(&known, op, !when, steady);
+                }
+                (_, Some(to)) => arrive(to, known.clone()),
+                _ => {}
+            }
+            pc += 1;
+            if op.ends() || pc >= n { break; }
+            if entered.contains(&pc) {
+                arrive(pc, known);
+                break;
+            }
+        }
+    }
+    let mut changed = false;
+    for (first, mut known) in all {
+        let mut pc = first;
+        loop {
+            let op = &mut f.code[pc].op;
+            apply(&mut known, op, &tested);
+            if let (Some(when), Some(to)) = (when(op), op.target()) {
+                if let Some(yes) = answer(&known, op) {
+                    *op = if yes == when { Op::Jump { to } } else { Op::Nop };
+                    changed = true;
+                } else {
+                    known = behind(&known, op, !when, steady);
+                }
+            }
+            let ends = op.ends();
+            pc += 1;
+            if ends || pc >= n || entered.contains(&pc) { break; }
+        }
+    }
+    Some(changed)
+}
+
+/// Make tests that only the branch behind them reads a part of it.
+fn join(f: &mut Function) -> bool {
+    let pairs: Vec<usize> = (1..f.code.len()).filter(|&pc| {
+        let Op::Branch { test, .. } = f.code[pc].op else { return false };
+        matches!(f.code[pc - 1].op, Op::Truth { dst, .. } | Op::Compare { dst, .. } if dst == test)
+    }).collect();
+    if pairs.is_empty() { return false; }
+    let (ends, entered) = (Ends::of(f), entered(f));
+    let mut changed = false;
+    for pc in pairs {
+        let Op::Branch { test, when, to } = f.code[pc].op else { continue };
+        if entered.contains(&pc) || !ends.ends(pc, test) { continue; }
+        // The test keeps its place and its handlers, which are those of the branch.
+        f.code[pc - 1].op = match f.code[pc - 1].op {
+            Op::Truth { src, negate, .. } => Op::Branch { test: src, when: when != negate, to },
+            // Whether two are the same is an operation of its own in some outputs.
+            Op::Compare { op, lhs, rhs, .. } if op != Compare::Same => Op::BranchCompare { op, lhs, rhs, when, to },
+            _ => continue,
+        };
+        f.code[pc].op = Op::Nop;
+        changed = true;
+    }
+    changed
+}
+
+fn jumps(f: &mut Function) -> bool {
+    // Control that falls into the handler of the whole function is told apart by where it is.
+    if f.frame_handler.is_some() { return false; }
+    let mut changed = false;
+    for pc in 0..f.code.len() {
+        let Some(first) = f.code[pc].op.target() else { continue };
+        let (mut to, mut seen) = (first, BTreeSet::new());
+        while let Op::Jump { to: next } = f.code[to].op {
+            // It goes round and round.
+            if !seen.insert(to) { to = first; break; }
+            to = next;
+        }
+        if to == first { continue; }
+        if let Some(target) = f.code[pc].op.target_mut() { *target = to; }
+        changed = true;
+    }
+    let entered = entered(f);
+    for pc in 0..f.code.len() {
+        if matches!(f.code[pc].op, Op::Jump { to } if to == pc + 1) {
+            f.code[pc].op = Op::Nop;
+            changed = true;
+            continue;
+        }
+        if when(&f.code[pc].op).is_none() || f.code[pc].op.target() != Some(pc + 2) || entered.contains(&(pc + 1)) { continue; }
+        let Op::Jump { to: other } = f.code[pc + 1].op else { continue };
+        if let Op::Branch { when, to, .. } | Op::BranchNil { when, to, .. } | Op::BranchCompare { when, to, .. } = &mut f.code[pc].op {
+            (*when, *to) = (!*when, other);
+            f.code[pc + 1].op = Op::Nop;
+            changed = true;
+        }
+    }
+    changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ir::inline::tests::{checked, looped_main, outcome};
+    use crate::ir::{Args, Arith, Builder};
+
+    fn passed(f: Function) -> Module {
+        let mut m = checked(vec![f]);
+        let before = outcome(&m);
+        module(&mut m);
+        super::super::verify::module(&m).unwrap();
+        assert_eq!(outcome(&m), before, "{m}");
+        m
+    }
+
+    fn main(body: impl FnOnce(&mut Builder)) -> Module {
+        let mut b = Builder::new("main", 0);
+        body(&mut b);
+        passed(b.finish().unwrap())
+    }
+
+    fn branches(m: &Module) -> usize { m.functions[0].code.iter().filter(|i| when(&i.op).is_some()).count() }
+    fn jumps_left(m: &Module) -> usize { m.functions[0].code.iter().filter(|i| matches!(i.op, Op::Jump { .. })).count() }
+
+    /// Logs `value` when the hole in `hole` is not in `r`.
+    fn unless_hole(b: &mut Builder, r: Reg, hole: Reg) {
+        let given = b.label();
+        b.constant(hole, Const::Hole);
+        b.emit(Op::BranchCompare { op: Compare::Strict, lhs: r, rhs: hole, when: false, to: given });
+        b.constant(r, Const::Num(5.0));
+        b.bind(given);
+        b.set_global("log", r);
+    }
+
+    #[test]
+    fn a_value_that_is_no_hole_is_not_tested_for_one() {
+        let m = main(|b| {
+            let (x, hole) = (b.reg(), b.reg());
+            b.get_global(x, "count");
+            unless_hole(b, x, hole);
+            b.ret(Args::none());
+        });
+        assert_eq!(branches(&m), 0, "{m}");
+        // What a cell gives without asking can be one, and a hole is one.
+        for held in [Const::Hole, Const::Num(2.0)] {
+            let m = main(|b| {
+                let (x, cell, hole) = (b.reg(), b.reg(), b.reg());
+                b.constant(x, held);
+                b.emit(Op::NewCell { dst: cell, src: x });
+                b.emit(Op::GetCell { dst: x, cell, unset: true });
+                unless_hole(b, x, hole);
+                b.ret(Args::none());
+            });
+            assert_eq!(branches(&m), 1, "{m}");
+        }
+    }
+
+    #[test]
+    fn a_parameter_that_can_be_missing_is_tested_once() {
+        for marks in [false, true] {
+            let mut b = Builder::new("f", 1);
+            b.function().traits.marks_missing = marks;
+            b.function().required = 0;
+            let hole = b.reg();
+            unless_hole(&mut b, 0, hole);
+            unless_hole(&mut b, 0, hole);
+            b.ret([0]);
+            let mut f = b.finish().unwrap();
+            function(&mut f, true);
+            assert_eq!(f.code.iter().filter(|i| when(&i.op).is_some()).count(), usize::from(marks));
+        }
+    }
+
+    #[test]
+    fn a_test_that_was_made_is_not_made_again() {
+        let twice = |second: &dyn Fn(&mut Builder, Reg, usize), between: bool| {
+            let m = main(|b| {
+                let (x, y, out) = (b.reg(), b.reg(), b.label());
+                b.get_global(x, "count");
+                b.copy(y, x);
+                b.branch(x, false, out);
+                if between { b.get_global(x, "count"); }
+                second(b, x, out);
+                b.set_global("log", x);
+                b.bind(out);
+                b.ret([y]);
+            });
+            branches(&m)
+        };
+        let truth: &dyn Fn(&mut Builder, Reg, usize) = &|b, x, out| b.branch(x, false, out);
+        let nil: &dyn Fn(&mut Builder, Reg, usize) = &|b, x, out| b.emit(Op::BranchNil { test: x, when: true, empty: true, to: out });
+        assert_eq!([twice(truth, false), twice(nil, false)], [1, 1]);
+        // It holds something else by then.
+        assert_eq!([twice(truth, true), twice(nil, true)], [2, 2]);
+    }
+
+    #[test]
+    fn where_ways_meet_both_have_to_know() {
+        let both = |known: bool| branches(&main(|b| {
+            let (x, test, other, end) = (b.reg(), b.reg(), b.label(), b.label());
+            b.get_global(test, "count");
+            b.branch(test, false, other);
+            b.constant(x, Const::Num(1.0));
+            b.jump(end);
+            b.bind(other);
+            b.constant(x, if known { Const::Num(2.0) } else { Const::Nil });
+            b.bind(end);
+            let out = b.label();
+            b.branch_nil(x, true, out);
+            b.set_global("log", x);
+            b.bind(out);
+            b.ret(Args::none());
+        }));
+        assert_eq!([both(true), both(false)], [1, 2]);
+    }
+
+    #[test]
+    fn a_loop_can_take_away_what_held_before_it() {
+        let m = passed(looped_main(|b| {
+            let x = b.reg();
+            b.constant(x, Const::Num(1.0));
+        }, |b, _| {
+            let out = b.label();
+            b.branch_nil(0, true, out);
+            b.set_global("log", 0);
+            b.bind(out);
+            b.constant(0, Const::Nil);
+        }, |b| b.ret([0])));
+        assert_eq!(branches(&m), 2, "{m}");
+    }
+
+    #[test]
+    fn a_handler_knows_only_what_held_all_along() {
+        let m = main(|b| {
+            let (x, error, handler, out) = (b.reg(), b.reg(), b.label(), b.label());
+            b.constant(x, Const::Num(1.0));
+            b.enter(handler, error);
+            b.set_global("log", x);
+            b.constant(x, Const::Nil);
+            b.emit(Op::Throw { value: x, keeps_frames: false });
+            b.bind(handler);
+            b.branch_nil(x, true, out);
+            b.set_global("log", x);
+            b.bind(out);
+            b.ret(Args::none());
+        });
+        assert_eq!(branches(&m), 1, "{m}");
+    }
+
+    #[test]
+    fn truth_that_can_change_is_asked_again() {
+        let mut b = Builder::new("f", 1);
+        let out = b.label();
+        for _ in 0..2 { b.branch(0, false, out); }
+        b.emit(Op::BranchNil { test: 0, when: true, empty: true, to: out });
+        b.set_global("log", 0);
+        b.bind(out);
+        b.ret([0]);
+        let f = b.finish().unwrap();
+        for (steady, left) in [(true, 1), (false, 2)] {
+            let mut f = f.clone();
+            function(&mut f, steady);
+            assert_eq!(f.code.iter().filter(|i| when(&i.op).is_some()).count(), left);
+        }
+    }
+
+    #[test]
+    fn a_test_becomes_part_of_the_branch_that_alone_reads_it() {
+        for read in [false, true] {
+            let m = main(|b| {
+                let (x, t, two, out) = (b.reg(), b.reg(), b.reg(), b.label());
+                b.get_global(x, "count");
+                b.constant(two, Const::Num(2.0));
+                b.compare(t, Compare::Lt, x, two);
+                b.branch(t, false, out);
+                b.set_global("log", x);
+                b.bind(out);
+                b.ret([if read { t } else { x }]);
+            });
+            assert_eq!(m.functions[0].code.iter().any(|i| matches!(i.op, Op::Compare { .. })), read, "{m}");
+        }
+        // Turned around, and the same way.
+        for negate in [false, true] {
+            let mut b = Builder::new("f", 1);
+            let (t, out) = (b.reg(), b.label());
+            b.emit(Op::Truth { dst: t, src: 0, negate });
+            b.branch(t, true, out);
+            b.set_global("log", 0);
+            b.bind(out);
+            b.ret([0]);
+            let mut f = b.finish().unwrap();
+            assert!(join(&mut f));
+            assert!(matches!(f.code[0].op, Op::Branch { test: 0, when, .. } if when != negate));
+        }
+    }
+
+    #[test]
+    fn jumps_go_where_they_lead_and_no_further() {
+        let m = main(|b| {
+            let (x, a, c, end) = (b.reg(), b.label(), b.label(), b.label());
+            b.get_global(x, "count");
+            b.branch(x, true, a);
+            b.jump(c);
+            b.bind(a);
+            b.set_global("log", x);
+            b.jump(end);
+            b.bind(c);
+            b.jump(end);
+            b.bind(end);
+            b.binary(x, Arith::Add, x, x);
+            b.ret([x]);
+        });
+        assert_eq!((branches(&m), jumps_left(&m)), (1, 0), "{m}");
+        // One that never ends.
+        let mut b = Builder::new("f", 1);
+        let (a, c) = (b.label(), b.label());
+        b.branch(0, true, a);
+        b.ret([0]);
+        b.bind(a);
+        b.jump(c);
+        b.bind(c);
+        b.jump(a);
+        let mut f = b.finish().unwrap();
+        function(&mut f, true);
+        assert!(f.code.iter().any(|i| matches!(i.op, Op::Jump { .. })));
+        Flow::of(&f).unwrap();
+    }
+}

@@ -69,6 +69,14 @@ impl Fit {
     }
 }
 
+/// Whether the operands of the operation are where [`function`] would put them.
+#[cfg(feature = "aot-dynamic-lowering")]
+pub(super) fn placed(op: &Op) -> bool {
+    let mut fit = Fit { window: 0, size: 0, before: vec![], after: vec![] };
+    fit.op(&mut op.clone());
+    fit.before.is_empty() && fit.after.is_empty()
+}
+
 pub(super) fn function(f: &mut Function) {
     let mut fit = Fit { window: f.regs, size: 0, before: vec![], after: vec![] };
     let mut places = Vec::with_capacity(f.code.len() + 1);

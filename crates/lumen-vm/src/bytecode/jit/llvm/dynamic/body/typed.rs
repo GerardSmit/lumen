@@ -15,7 +15,10 @@ use crate::ir::{self, successors, Const, Flow, Node};
 use lumen_codegen::{BinaryOp as Bin, Block, ConvOp, FunctionBuilder, IntCC, MemKind, Type, UnaryOp, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod calls;
+pub(super) use calls::Passing;
 mod expected;
+mod fields;
 mod loans;
 pub(super) use loans::Around;
 mod packed;
@@ -109,6 +112,9 @@ pub(in super::super) struct Typed {
     straight: BTreeSet<usize>,
     busy: BTreeSet<usize>,
     lends: bool,
+    /// The fields among them, and the registers whose object is known before each instruction. See `fields.rs`.
+    fields: BTreeMap<usize, (u32, Option<u32>)>,
+    shapes: BTreeMap<Node, loans::Loans>,
     /// The containers that loops look at once, see `spans.rs`.
     spans: spans::Spans,
     /// The registers whose slot in the activation holds no reference.
@@ -380,8 +386,7 @@ fn tagged_read(f: &ir::Function, pc: usize, key: u32, dst: u32) -> bool {
 impl Typed {
     /// `length` tells whether a field of this name is the length of lists.
     pub fn of(f: &ir::Function, flow: &Flow, acts: &Acts, policy: Policy, clean: &ir::live::Clean, length: &dyn Fn(&Const) -> bool) -> Option<Self> {
-        let loops = acts.iter().any(|(&pc, acts)| acts.iter().any(|a| target(a).is_some_and(|to| to <= pc)));
-        if !loops || acts.len() > MAX_INSTRUCTIONS { return None; }
+        if acts.len() > MAX_INSTRUCTIONS { return None; }
         let nodes = flow.nodes.iter().map(|&((state, pc), out)| {
             ((state, pc), (out, flow.handlers(state).iter().map(|h| h.at).collect()))
         }).collect();
@@ -425,7 +430,7 @@ impl Typed {
                 _ => false,
             }).collect();
         let mut t = Self {
-            elements, expected, counts, whole: BTreeMap::new(), loans: BTreeMap::new(), straight: BTreeSet::new(), busy: BTreeSet::new(), lends: false, spans: Default::default(), acts, nodes, first, end, states: BTreeMap::new(), live: BTreeMap::new(), falls_back: BTreeSet::new(), policy, special,
+            elements, expected, counts, whole: BTreeMap::new(), loans: BTreeMap::new(), straight: BTreeSet::new(), busy: BTreeSet::new(), lends: false, fields: BTreeMap::new(), shapes: BTreeMap::new(), spans: Default::default(), acts, nodes, first, end, states: BTreeMap::new(), live: BTreeMap::new(), falls_back: BTreeSet::new(), policy, special,
             clean: clean.clone(), held: BTreeMap::new(),
         };
         t.liveness(f);
@@ -1103,20 +1108,26 @@ impl<'f> Lower<'_, 'f, '_> {
             }
             let (mut regs, mut committed, mut live) = (entering.clone(), false, true);
             let mut unexpected = None;
+            let mut shaped = if t.busy.contains(&pc) { Default::default() } else { t.shapes.get(&(state, pc)).cloned().unwrap_or_default() };
             for act in &t.acts[&pc] {
                 let before = regs.clone();
                 let needs = policy.apply(act, &mut regs, &t.live[&pc], &mut committed, &|r| t.clean.at(pc, r as usize));
                 self.overlay()?.late = false;
-                let mut straight = false;
+                let (mut straight, mut had) = (false, false);
                 if t.lends {
                     let mut lent = self.overlay()?.lent.clone();
                     let plan = t.plan((state, pc), act, &before, needs.is_some(), &row, &lent);
                     t.follow(plan, act, &before, &regs, needs.is_some(), &mut row, &mut lent);
+                    had = t.fields.get(&pc).is_some_and(|(on, _)| shaped.contains(on));
+                    t.follow_shapes(plan, act, pc, &before, needs.is_some(), &mut shaped);
                     match plan {
                         loans::Plan::End if !self.overlay()?.lent.is_empty() => {
                             // From here on the general body finds them in the activation.
                             bails.push((bail, self.overlay()?.lent.clone()));
-                            self.give_owners(|r| t.live[&pc].contains(&r))?;
+                            let passed = if matches!(act, Act::Call { .. }) && t.acts[&pc].len() == 1 {
+                                self.pass_loans(|r| handlers.iter().any(|pad| t.live[pad].contains(&r)))?
+                            } else { BTreeSet::new() };
+                            self.give_owners(|r| t.live[&pc].contains(&r) && !passed.contains(&r))?;
                             bail = self.b.create_block();
                         }
                         loans::Plan::Late | loans::Plan::LendLate(_) => self.overlay()?.late = true,
@@ -1134,7 +1145,7 @@ impl<'f> Lower<'_, 'f, '_> {
                 }
                 if straight {
                     self.overlay()?.regs = regs.clone();
-                    self.straight(&t, act, &before, bail, &mut skipped)?;
+                    self.straight(&t, act, &before, had, bail, &mut skipped)?;
                     continue;
                 }
                 let Some(needs) = needs else {
@@ -1172,9 +1183,12 @@ impl<'f> Lower<'_, 'f, '_> {
                             continue;
                         }
                     }
+                    let passed = if matches!(act, Act::Call { .. }) && t.acts[&pc].len() == 1 && used.is_some() {
+                        self.pass_numbers(&before)?
+                    } else { BTreeSet::new() };
                     let values = self.held(&before, |r| {
                         // A handler continues in the general body.
-                        used.as_ref().is_none_or(|u| u.reads.contains(&r)) || handlers.iter().any(|pad| t.live[pad].contains(&r))
+                        used.as_ref().is_none_or(|u| u.reads.contains(&r) && !passed.contains(&r)) || handlers.iter().any(|pad| t.live[pad].contains(&r))
                     })?;
                     self.write_back(&values)?;
                     // NIL has no SSA bits to spill, yet its tag is known
@@ -1196,6 +1210,7 @@ impl<'f> Lower<'_, 'f, '_> {
                         .and_then(|u| Some((u.writes[0], policy.guess, policy.guess.ty()?)));
                     let Some((dst, kind, ty)) = wanted else {
                         live = self.op()?;
+                        if !self.passing.is_empty() { return Err("a call left the values it was given".into()); }
                         if !live { break; }
                         if let Some(Uses { writes, result: Some(kind), .. }) = used {
                             if let Some(ty) = kind.ty() {
@@ -1217,6 +1232,7 @@ impl<'f> Lower<'_, 'f, '_> {
                     if let Some(n) = spanned { self.spanned_length(n, dst)?; }
                     live = self.op()?;
                     self.wanted = None;
+                    if !self.passing.is_empty() { return Err("a call left the values it was given".into()); }
                     if !live { break; }
                     if spanned.is_some() { self.find_again(&t, (state, pc))?; }
                     let other = self.b.create_block();

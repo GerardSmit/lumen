@@ -48,12 +48,44 @@ pub(super) fn helper(
     build: &mut Build<'_>, b: &mut FunctionBuilder<'_>, refs: &mut Refs, count: u32, hands: bool, receiver: Receiver,
 ) -> Result<FuncRef, String> {
     let id = DIRECT + variant(count, hands, receiver);
-    build.reference(b, refs, id, signature(), |build, _| define(build, count, hands, receiver, None, id))
+    build.reference(b, refs, id, signature(), |build, _| define(build, count, hands, receiver, None, Shape::default(), id))
 }
 
 /// The function a call is expected to reach, and whether it has an entry without an activation.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Target { pub unit: u32, pub quick: bool }
+
+/// What a call hands over as machine values: the arguments that are numbers, those that are words with an owner of
+/// their own, both by their position from the lowest bit, and with `number` a result that is a number. The registers of
+/// the caller for these arguments hold no reference and are not read, nor written while the call goes the usual way.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct Shape { pub numbers: u8, pub words: u8, pub number: bool }
+
+impl Shape {
+    fn signature(self, count: u32) -> Signature {
+        let mut sig = signature();
+        for i in 0..count {
+            if self.numbers >> i & 1 != 0 { sig.params.push(Type::F64); }
+            if self.words >> i & 1 != 0 { sig.params.extend([Type::I64; 2]); }
+        }
+        if self.number { sig.results.push(Type::F64); }
+        sig
+    }
+}
+
+/// The status of a call with [`Shape::number`] that gives a number: it is the second result, and the register of the
+/// closure is NIL. With any other status that result says nothing, and all is as after a call without a shape.
+pub(super) const NUMBER: u32 = abi::NO_RESULT - 1;
+
+/// Helpers for calls with a shape, in the order in which they are first used, and how many a program gets.
+const VALUED: u32 = 1 << 29;
+const MOST_VALUED: usize = 1000;
+/// The expected function, the variant and the shape.
+pub(super) type Valued = (Option<u32>, u32, Shape);
+
+/// An argument that is a machine value.
+#[derive(Clone, Copy)]
+enum Passed { Number(Value), Word(Value, Value) }
 
 /// Helpers for calls of an expected function, [`VARIANTS`] numbers for each.
 const EXPECTED: u32 = 1 << 28;
@@ -65,16 +97,86 @@ const MOST_UNITS: u32 = 1 << 20;
 pub(super) fn expected(
     build: &mut Build<'_>, b: &mut FunctionBuilder<'_>, refs: &mut Refs, count: u32, hands: bool, receiver: Receiver, target: Target,
 ) -> Result<Option<FuncRef>, String> {
+    if !takes(build, count, receiver, target) { return Ok(None); }
+    let id = EXPECTED + target.unit * VARIANTS + variant(count, hands, receiver);
+    build.reference(b, refs, id, signature(), |build, _| define(build, count, hands, receiver, Some(target), Shape::default(), id)).map(Some)
+}
+
+/// [`expected`], or [`helper`] where no function is, for a call that hands values over. After the operands of these come
+/// the values in the order of the arguments. None when the program has too many already.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn valued(
+    build: &mut Build<'_>, b: &mut FunctionBuilder<'_>, refs: &mut Refs, count: u32, hands: bool, receiver: Receiver, target: Option<Target>, shape: Shape,
+) -> Result<Option<FuncRef>, String> {
+    let target = target.filter(|&t| takes(build, count, receiver, t));
+    let key = (target.map(|t| t.unit), variant(count, hands, receiver), shape);
+    let next = build.valued.len();
+    let id = match build.valued.get(&key) {
+        Some(&id) => id,
+        None if next >= MOST_VALUED => return Ok(None),
+        None => {
+            build.valued.insert(key, VALUED + next as u32);
+            VALUED + next as u32
+        }
+    };
+    build.reference(b, refs, id, shape.signature(count), |build, _| define(build, count, hands, receiver, target, shape, id)).map(Some)
+}
+
+/// Whether the function can be entered directly by such a call.
+fn takes(build: &Build<'_>, count: u32, receiver: Receiver, target: Target) -> bool {
     let f = &build.ir.functions[target.unit as usize];
-    if target.unit >= MOST_UNITS || f.traits.elsewhere || u16::try_from(f.captures).is_err() { return Ok(None); }
+    if target.unit >= MOST_UNITS || f.traits.elsewhere || u16::try_from(f.captures).is_err() { return false; }
     let given = count + u32::from(receiver != Receiver::None && f.traits.method);
     let checked = build.sets.iter().any(|rules| rules.has(abi::Rules::CHECKED_ARITY));
     let arity = abi::Callee::arity(
         super::program::function_flags(f), f.params as u32, f.required as u32, f.only_named as u32, f.defaults.iter().any(Option::is_some), checked,
     );
-    if !arity.is_some_and(|(least, span)| (least..=least + span).contains(&given)) { return Ok(None); }
-    let id = EXPECTED + target.unit * VARIANTS + variant(count, hands, receiver);
-    build.reference(b, refs, id, signature(), |build, _| define(build, count, hands, receiver, Some(target), id)).map(Some)
+    arity.is_some_and(|(least, span)| (least..=least + span).contains(&given))
+}
+
+/// Put the arguments that are machine values in the registers behind the closure at `callee`, as a call without a shape
+/// has them.
+fn settle(b: &mut FunctionBuilder<'_>, callee: Value, passed: &[Option<Passed>]) {
+    for (i, value) in passed.iter().enumerate() {
+        let at = ((i as u32 + 1) * abi::WORD_BYTES) as i32;
+        match *value {
+            Some(Passed::Number(v)) => {
+                let (tag, none) = (b.iconst(Type::I32, i64::from(abi::NUM)), b.iconst(Type::I32, 0));
+                b.store(MemKind::I32, callee, tag, at + abi::TAG_OFFSET as i32);
+                b.store(MemKind::I32, callee, none, at + abi::AUX_OFFSET as i32);
+                b.store(MemKind::F64, callee, v, at + abi::BITS_OFFSET as i32);
+            }
+            Some(Passed::Word(head, bits)) => {
+                b.store(MemKind::I64, callee, head, at);
+                b.store(MemKind::I64, callee, bits, at + abi::BITS_OFFSET as i32);
+            }
+            None => {}
+        }
+    }
+}
+
+/// Return the status of a call that left its result where any call does.
+fn answer(b: &mut FunctionBuilder<'_>, number: bool, status: Value) {
+    if !number { return b.ret(&[status]); }
+    let nothing = b.f64const(0.0);
+    b.ret(&[status, nothing]);
+}
+
+/// Return a result that is a number as [`NUMBER`] says, where the register at `callee` holds no reference any more. Any
+/// other one goes on here.
+fn give_number(b: &mut FunctionBuilder<'_>, callee: Value, tag: Value, bits: Value) {
+    let expected = b.iconst(Type::I32, i64::from(abi::NUM));
+    let fits = b.icmp(IntCC::Eq, tag, expected);
+    let (number, other) = (b.create_block(), b.create_block());
+    b.brif(fits, number, &[], other, &[]);
+    b.switch_to_block(number);
+    let zero = b.iconst(Type::I64, 0);
+    b.store(MemKind::I64, callee, zero, 0);
+    b.store(MemKind::I64, callee, zero, abi::BITS_OFFSET as i32);
+    let status = b.iconst(Type::I32, i64::from(NUMBER as i32));
+    let v = b.convert(ConvOp::Bitcast, Type::F64, bits);
+    b.ret(&[status, v]);
+    b.switch_to_block(other);
 }
 
 /// The helper for constructions with `count` arguments, defined on first use. It makes the
@@ -218,16 +320,18 @@ fn site_record(b: &mut FunctionBuilder<'_>, stack: Value, site: Value, missed: B
 }
 
 /// A call whose closure is plain and whose function `record` describes.
-struct Quick {
+struct Quick<'a> {
     ctx: Value, regs: Value, stack: Value, record: Value, a: Value, c: Value,
     callee: Value, clear: FuncRef, count: u32, hands: bool, receiver: Receiver, surplus: bool,
     /// For an expected function: its entry, whether it takes the receiver, and how many arguments it wants.
     entry: Option<(FuncRef, u32, u32)>,
+    passed: &'a [Option<Passed>],
+    number: bool,
 }
 
 /// Try the [`abi::Callee::quick`] entry, and finish the call when it gives a result. Otherwise everything is as
 /// before, and control goes on.
-fn quick_call(b: &mut FunctionBuilder<'_>, q: &Quick) {
+fn quick_call(b: &mut FunctionBuilder<'_>, q: &Quick<'_>) {
     let [usual, finish] = std::array::from_fn(|_| b.create_block());
     let word = b.iconst(Type::I64, i64::from(abi::WORD_BYTES));
     let (zero, none) = (b.iconst(Type::I64, 0), b.iconst(Type::I32, 0));
@@ -239,6 +343,8 @@ fn quick_call(b: &mut FunctionBuilder<'_>, q: &Quick) {
         check(b, exists, usual);
         (Some(entry), b.load(MemKind::I32, q.record, field(offset_of!(abi::Callee, passes))))
     };
+    // The entry reads its arguments from words.
+    settle(b, q.callee, q.passed);
     let takes = b.icmp(IntCC::Ne, passes, none);
     let given = b.iconst(Type::I32, i64::from(q.count));
     let given = b.binary(Bin::Iadd, given, takes);
@@ -303,13 +409,14 @@ fn quick_call(b: &mut FunctionBuilder<'_>, q: &Quick) {
     b.jump(done, &[]);
     b.switch_to_block(put);
     release(b, q.clear, q.ctx, q.regs, q.a, q.callee);
+    if q.number { give_number(b, q.callee, tag, bits); }
     b.store(MemKind::I32, q.callee, tag, abi::TAG_OFFSET as i32);
     b.store(MemKind::I32, q.callee, none, abi::AUX_OFFSET as i32);
     b.store(MemKind::I64, q.callee, bits, abi::BITS_OFFSET as i32);
     b.jump(done, &[]);
     b.switch_to_block(done);
     let ok = b.iconst(Type::I32, i64::from(aot_abi::OK));
-    b.ret(&[ok]);
+    answer(b, q.number, ok);
     b.switch_to_block(usual);
 }
 
@@ -327,17 +434,27 @@ fn exchange(b: &mut FunctionBuilder<'_>, when: Value, x: Value, y: Value) {
     b.switch_to_block(done);
 }
 
-fn define(build: &mut Build<'_>, count: u32, hands: bool, receiver: Receiver, target: Option<Target>, id: u32) -> Result<(), String> {
+#[allow(clippy::too_many_arguments)]
+fn define(
+    build: &mut Build<'_>, count: u32, hands: bool, receiver: Receiver, target: Option<Target>, shape: Shape, id: u32,
+) -> Result<(), String> {
     let receives = receiver != Receiver::None;
     let surplus = build.sets.iter().all(|rules| !rules.has(abi::Rules::CHECKED_ARITY));
     let suffix = match receiver { Receiver::None => "", Receiver::Copied => "_received", Receiver::Moved => "_given" };
     let to = target.map_or(String::new(), |t| format!("_to_{}", t.unit));
-    let name = format!("direct_call_{count}{}{suffix}{to}", if hands { "_moved" } else { "" });
-    let mut f = Function::new(&name, signature());
+    let values = if shape == Shape::default() { String::new() } else { format!("_values_{}_{}_{}", shape.numbers, shape.words, u8::from(shape.number)) };
+    let name = format!("direct_call_{count}{}{suffix}{to}{values}", if hands { "_moved" } else { "" });
+    let mut f = Function::new(&name, shape.signature(count));
     let mut b = FunctionBuilder::new(&mut f);
     let entry = b.create_entry_block();
     let p = b.block_params(entry).to_vec();
     let (ctx, regs, a, c, site) = (p[0], p[1], p[2], p[3], p[4]);
+    let mut more = p[5..].iter().copied();
+    let passed: Vec<Option<Passed>> = (0..count).map(|i| {
+        if shape.numbers >> i & 1 != 0 { return more.next().map(Passed::Number); }
+        if shape.words >> i & 1 != 0 { return more.next().zip(more.next()).map(|(head, bits)| Passed::Word(head, bits)); }
+        None
+    }).collect();
     let mut refs = Refs::new();
     let clear = build.service(&mut b, &mut refs, Service::Clear)?;
     let leave = build.service(&mut b, &mut refs, Service::Leave)?;
@@ -356,6 +473,12 @@ fn define(build: &mut Build<'_>, count: u32, hands: bool, receiver: Receiver, ta
     let hole = b.iconst(Type::I32, i64::from(abi::HOLE));
     let mut tags = Vec::new();
     for i in 1..=count {
+        // What is handed over is no hole.
+        match passed[i as usize - 1] {
+            Some(Passed::Number(_)) => { tags.push(b.iconst(Type::I32, i64::from(abi::NUM))); continue; }
+            Some(Passed::Word(head, _)) => { tags.push(b.convert(ConvOp::Wrap, Type::I32, head)); continue; }
+            None => {}
+        }
         let tag = b.load(MemKind::I32, callee, (i * abi::WORD_BYTES + abi::TAG_OFFSET) as i32);
         tests.push(b.icmp(IntCC::Ne, tag, hole));
         tags.push(tag);
@@ -375,12 +498,13 @@ fn define(build: &mut Build<'_>, count: u32, hands: bool, receiver: Receiver, ta
         let captures = u16::try_from(build.ir.functions[unit as usize].captures).map_err(|_| "too many closure captures")?;
         super::body::borrowed::closure(&mut b, bits, unit, captures, missed);
         b.iconst(Type::I64, i64::from(unit))
-    } else if count == 1 && (numbers || extension.is_some()) {
+    } else if count == 1 && !shape.number && (numbers || extension.is_some()) {
         // An object that is no plain closure can stand for a conversion, which the site knows.
         let (closure, other) = (b.create_block(), b.create_block());
         let which = function_of(&mut b, bits, other);
         b.jump(closure, &[]);
         b.switch_to_block(other);
+        settle(&mut b, callee, &passed);
         let record = site_record(&mut b, stack, site, missed);
         super::native::convert_call(&mut b, stack, record, callee, bits, c, tags[0], numbers, extension, missed);
         b.switch_to_block(closure);
@@ -400,8 +524,11 @@ fn define(build: &mut Build<'_>, count: u32, hands: bool, receiver: Receiver, ta
         Some((t, passes, params)) if t.quick => Some((build.quick(&mut b, &mut refs, t.unit)?, passes, params)),
         _ => None,
     };
-    if entry.is_some() || expected.is_none() {
-        quick_call(&mut b, &Quick { ctx, regs, stack, record, a, c, callee, clear, count, hands, receiver, surplus, entry });
+    // It can leave what was handed over in the registers of the caller.
+    let tried = entry.is_some() || expected.is_none();
+    if tried {
+        let q = Quick { ctx, regs, stack, record, a, c, callee, clear, count, hands, receiver, surplus, entry, passed: &passed, number: shape.number };
+        quick_call(&mut b, &q);
     }
     let budget = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, budget)));
     let budgeted = b.icmp(IntCC::Ne, budget, zero);
@@ -505,6 +632,25 @@ fn define(build: &mut Build<'_>, count: u32, hands: bool, receiver: Receiver, ta
     };
     for (i, tag) in (1..=count).zip(tags.iter().copied()) {
         let from = (i * abi::WORD_BYTES) as i32;
+        let to = ((i - 1) * abi::WORD_BYTES) as i32;
+        match passed[i as usize - 1] {
+            Some(Passed::Number(v)) => {
+                // The registers of a new activation are NIL, which leaves the rest of the word as it has to be.
+                b.store(MemKind::I32, into, tag, to + abi::TAG_OFFSET as i32);
+                b.store(MemKind::F64, into, v, to + abi::BITS_OFFSET as i32);
+                continue;
+            }
+            Some(Passed::Word(head, bits)) => {
+                if tried {
+                    b.store(MemKind::I64, callee, zero, from);
+                    b.store(MemKind::I64, callee, zero, from + abi::BITS_OFFSET as i32);
+                }
+                b.store(MemKind::I64, into, head, to);
+                b.store(MemKind::I64, into, bits, to + abi::BITS_OFFSET as i32);
+                continue;
+            }
+            None => {}
+        }
         let (head, bits) = (b.load(MemKind::I64, callee, from), b.load(MemKind::I64, callee, from + abi::BITS_OFFSET as i32));
         if hands {
             b.store(MemKind::I64, callee, zero, from);
@@ -512,7 +658,6 @@ fn define(build: &mut Build<'_>, count: u32, hands: bool, receiver: Receiver, ta
         } else {
             retain(&mut b, tag, bits);
         }
-        let to = ((i - 1) * abi::WORD_BYTES) as i32;
         b.store(MemKind::I64, into, head, to);
         b.store(MemKind::I64, into, bits, to + abi::BITS_OFFSET as i32);
     }
@@ -574,24 +719,29 @@ fn define(build: &mut Build<'_>, count: u32, hands: bool, receiver: Receiver, ta
 
     b.switch_to_block(put);
     if !hands { release(&mut b, clear, ctx, regs, a, callee); }
+    if shape.number {
+        let tag = b.convert(ConvOp::Wrap, Type::I32, result.0);
+        give_number(&mut b, callee, tag, result.1);
+    }
     b.store(MemKind::I64, callee, result.0, 0);
     b.store(MemKind::I64, callee, result.1, abi::BITS_OFFSET as i32);
     b.jump(done, &[]);
     b.switch_to_block(done);
     let ok = b.iconst(Type::I32, i64::from(aot_abi::OK));
-    b.ret(&[ok]);
+    answer(&mut b, shape.number, ok);
 
     b.switch_to_block(other);
     let status = b.call_fn(leave, &[ctx, regs, a, operands, c, status])[0];
-    b.ret(&[status]);
+    answer(&mut b, shape.number, status);
 
     b.switch_to_block(missed);
+    settle(&mut b, callee, &passed);
     if target.is_some() {
         // Nothing moved yet.
         b.mark_cold();
         let any = helper(build, &mut b, &mut refs, count, hands, receiver)?;
         let status = b.call_fn(any, &[ctx, regs, a, c, site])[0];
-        b.ret(&[status]);
+        answer(&mut b, shape.number, status);
         b.finish();
         return build.module.define_local(id, &f, &[0, 1], &[], 0, true);
     }
@@ -604,12 +754,13 @@ fn define(build: &mut Build<'_>, count: u32, hands: bool, receiver: Receiver, ta
     let is_native = b.icmp(IntCC::Eq, tag, builtin_tag);
     b.brif(is_native, builtin, &[], closure, &[]);
     b.switch_to_block(builtin);
-    super::native::lower(build, &mut b, &mut refs, ctx, callee, c, &tags, receives)?;
+    // Its ways give a status alone.
+    if !shape.number { super::native::lower(build, &mut b, &mut refs, ctx, callee, c, &tags, receives)?; }
     let status = b.call_fn(native, &[ctx, regs, a, operands, c, site])[0];
-    b.ret(&[status]);
+    answer(&mut b, shape.number, status);
     b.switch_to_block(closure);
     let status = b.call_fn(general, &[ctx, regs, a, operands, c, site])[0];
-    b.ret(&[status]);
+    answer(&mut b, shape.number, status);
     b.finish();
     build.module.define_local(id, &f, &[0, 1], &[], 0, true)
 }
@@ -793,6 +944,60 @@ mod tests {
                 for receiver in [Receiver::None, Receiver::Copied, Receiver::Moved] {
                     assert!(variant(count, hands, receiver) < VARIANTS);
                     assert!(seen.insert(variant(count, hands, receiver)), "{count} {hands} {receiver:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_shape_adds_its_values_behind_the_operands() {
+        let sig = Shape { numbers: 0b101, words: 0b010, number: true }.signature(3);
+        assert_eq!(sig.params[5..], [Type::F64, Type::I64, Type::I64, Type::F64]);
+        assert_eq!(sig.results, [Type::I32, Type::F64]);
+        assert_eq!(Shape::default().signature(3), signature());
+        assert!(NUMBER != abi::NO_RESULT && NUMBER != aot_abi::OK && NUMBER != aot_abi::RETURNED);
+    }
+
+    #[test]
+    fn values_are_put_where_a_call_without_a_shape_has_them() {
+        let mut f = Function::new("settle", Signature::new(vec![Type::I64, Type::F64, Type::I64, Type::I64], vec![]));
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let p = b.block_params(entry).to_vec();
+        settle(&mut b, p[0], &[Some(Passed::Number(p[1])), None, Some(Passed::Word(p[2], p[3]))]);
+        b.ret(&[]);
+        b.finish();
+        lumen_codegen::verify::verify(&f).unwrap();
+        let mut env = BufferEnv { mem: vec![0xff; 128] };
+        run(&f, &mut env, &[16, 2.5f64.to_bits(), u64::from(abi::REF), 77]).unwrap();
+        let word = |env: &mut BufferEnv, r: u64| (env.load(16 + r * 16 + u64::from(abi::TAG_OFFSET), 4) as u32, env.load(16 + r * 16 + u64::from(abi::BITS_OFFSET), 8));
+        assert_eq!([word(&mut env, 1), word(&mut env, 3)], [(abi::NUM, 2.5f64.to_bits()), (abi::REF, 77)]);
+        assert_eq!(env.load(32 + u64::from(abi::AUX_OFFSET), 4), 0);
+        // The closure and an argument that is in its register stay.
+        assert!(env.mem[16..32].iter().chain(&env.mem[48..64]).all(|&x| x == 0xff));
+    }
+
+    #[test]
+    fn a_number_is_given_in_a_register_and_nothing_else_is() {
+        let mut f = Function::new("give", Signature::new(vec![Type::I64, Type::I32, Type::I64], vec![Type::I32, Type::F64]));
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let p = b.block_params(entry).to_vec();
+        give_number(&mut b, p[0], p[1], p[2]);
+        let ok = b.iconst(Type::I32, i64::from(aot_abi::OK));
+        answer(&mut b, true, ok);
+        b.finish();
+        lumen_codegen::verify::verify(&f).unwrap();
+        for tag in [abi::NUM, abi::NIL, abi::INT, abi::REF, abi::HOLE] {
+            for v in [1.5f64, -0.0, f64::NAN] {
+                let mut env = BufferEnv { mem: vec![0xff; 64] };
+                let out = run(&f, &mut env, &[16, u64::from(tag), v.to_bits()]).unwrap();
+                if tag == abi::NUM {
+                    assert_eq!(out, [u64::from(NUMBER), v.to_bits()]);
+                    assert!(env.mem[16..32].iter().all(|&x| x == 0));
+                } else {
+                    assert_eq!(out[0], u64::from(aot_abi::OK));
+                    assert!(env.mem.iter().all(|&x| x == 0xff));
                 }
             }
         }

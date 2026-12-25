@@ -339,6 +339,34 @@ pub struct SlotSource {
     pub used: Option<(i64, i32)>,
 }
 
+/// Where the slot of a dead box goes, for code that does what [`note_dead`] and [`free`] do. The heap has to be asked
+/// when a chunk has no slot in use after that, or `most` slots came to the list.
+#[cfg(not(feature = "hosted"))]
+pub struct SlotReturn {
+    /// The bits of an address that name the chunk.
+    pub chunk: i64,
+    /// Offsets in the chunk: of the address of its free list, which begins with the first slot, of the address of the
+    /// count [`SlotSource::left`], and of the count of slots in use, of 32 bits.
+    pub free: usize,
+    pub left: usize,
+    pub used: usize,
+    /// The offset in the free list of how many slots came to it.
+    pub pushed: usize,
+    pub most: usize,
+}
+
+#[cfg(not(feature = "hosted"))]
+impl SlotReturn {
+    pub const fn of<T>() -> Self {
+        use core::mem::offset_of;
+        assert!(COUNTS && PLACES == 1 && offset_of!(FreeList<T>, head) == 0);
+        Self {
+            chunk: !(CHUNK_BYTES as i64 - 1), free: offset_of!(ChunkHdr<T>, free), left: offset_of!(ChunkHdr<T>, left),
+            used: offset_of!(ChunkHdr<T>, used), pushed: offset_of!(FreeList<T>, pushed), most: THIN_AT,
+        }
+    }
+}
+
 /// # Safety
 /// The handle pins the slot and its chunk, which a heap owns.
 pub(super) unsafe fn source_of<T>(p: *const GcBox<T>) -> SlotSource {

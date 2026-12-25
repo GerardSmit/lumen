@@ -4867,6 +4867,9 @@ fn install_array_rest(it: &mut Interp, ap: &Gc) {
                         Some(Value::Obj(p)) if Gc::ptr_eq(&p, &i.array_proto))
             })
         {
+            if let Some(copy) = crate::bytecode::iter_fast::copied(i, &source) {
+                return Ok(copy);
+            }
             if let Some(out) = crate::bytecode::iter_fast::values(i, &source) {
                 return Ok(i.make_array(out));
             }

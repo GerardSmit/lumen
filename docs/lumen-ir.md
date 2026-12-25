@@ -17,6 +17,8 @@ Lumen IR. Everything after it is written once and cannot tell which language a p
 | Passes for every output (types, unset variables, constants, dead code) | `crates/lumen-vm/src/ir/infer.rs`, `assigned.rs`, `opt.rs` |
 | Bodies of functions and generators in place of their calls | `crates/lumen-vm/src/ir/inline.rs`, `generators.rs`, `splice.rs` |
 | Parts of tables, closures and cells in registers | `crates/lumen-vm/src/ir/scalars.rs` |
+| Copies of registers, constants and captured variables | `crates/lumen-vm/src/ir/copies.rs` |
+| Tests whose outcome is known, and jumps | `crates/lumen-vm/src/ir/branches.rs` |
 | What registers are expected to hold, without a promise | `crates/lumen-vm/src/ir/expect.rs` |
 | Uses of the library that are known before the program runs | `crates/lumen-vm/src/ir/spaces.rs`, `resolve.rs` |
 | IR to bytecode, for the interpreter and the JIT | `crates/lumen-vm/src/ir/encode.rs`, `encode/` |
@@ -95,7 +97,7 @@ Branch targets are positions in `code`. While a function is written, they are la
 | Arithmetic | `Binary` `Negate` `Invert` `Truth` `Compare` `IsKind` `RunsNative` `Convert` `Increment` `Length` `Concat` `Format` |
 | Access | `GetIndex` `SetIndex` `GetField` `SetField` `GetPath` `GetHostField` `GetPrivate` `SetPrivate` `Method` `Delete` `Contains` `GetSlice` `SetSlice` `GetParent` `Define` `Accessor` |
 | Containers and objects | `New` `NewObject` `NewClass` `NewSized` `NewFilled` `NewRepeated` `UseLayout` `Append` `Extend` `SetRun` `CopyValue` `GetPrototype` `SetPrototype` `InstanceOf` |
-| Calls | `Call` `Attempt` `TailCall` `CallList` `Construct` `Initialize` `Instance` `FindAccessor` `FindInitializer` `Return` `Varargs` `RestList` `ArgCount` `RestCount` `NewTarget` `Running` |
+| Calls | `Call` `Attempt` `TailCall` `CallList` `Construct` `Initialize` `Instance` `FindAccessor` `HasAccessor` `FindInitializer` `Return` `Varargs` `RestList` `ArgCount` `RestCount` `NewTarget` `Running` |
 | Loops | `ForPrep` `ForLoop` `ForInPrep` `ForInNext` `ForInLoop` `Iterate` `Next` `Unpack` `CloseIterator` `IterateAsync` `NextAsync` `CloseAsync` |
 | Errors | `Throw` `Fail` `CheckSet` `Enter` `Leave` |
 | Lifetime | `Release` |
@@ -120,7 +122,7 @@ that a class itself holds on an object there is already, with the arguments in r
 false then, nothing happened, and the frontend's general code follows. Bytecode always declines. `Instance` makes what a
 construction makes first and gives its initializer beside it, and `FindAccessor` gives the function that a read or a
 store of a field calls, and `FindInitializer` the one that `Initialize` runs. All are for an ordinary call, and nil
-wherever nothing is known. `Define` stores an own property without setters or prototypes; with
+wherever nothing is known. `HasAccessor` only asks whether that accessor is a closure of one function. `Define` stores an own property without setters or prototypes; with
 `enumerable: false`, iteration and key listing skip it. `IterateAsync`, `NextAsync` and `CloseAsync`
 need an asynchronous function and suspend through the same `Await` as every other wait: an
 asynchronous generator is its own iterator, `Hook::IterateAsync` names the iterator of other objects
@@ -619,9 +621,16 @@ a loop, which captured the class. What was written stays
 as the other way, so nothing has to be proven about a class: the output answers from the lookup before, while
 nothing that it went through changed.
 
+`ir/classes.rs` then shortens what is left of an accessor whose body stands in place of its call: when nothing there uses
+the closure, `HasAccessor` leads to the body with one test, and the lookup stays for any other accessor.
+
+`ir/natives.rs` does what `ir/resolve.rs` cannot prove. A call that is written like one of a library function tests what it
+found with `RunsNative` and does the operation in place. The call stays for anything else.
+
 `ir/attempts.rs` runs last, for native output. In front of a call of a method whose declared name suggests one of
 `attempted`, an `Attempt` does the same in place when the receiver is an ordinary container or text. When it is
-not, it has done nothing and control goes to the call as it was written.
+not, it has done nothing and control goes to the call as it was written. Before that, `ir/joins.rs` makes one `Concat` of
+additions in a row that are known to join texts and numbers.
 
 `ir/cursors.rs` does the same for a call that makes an iterator over a list, map or set (`ListKeys`, `ListValues`,
 `ListEntries`, `MapKeys`, `MapValues`, `MapEntries`) when only a loop, a list being built or an assignment to several registers
@@ -658,6 +667,18 @@ its call site is added to `stands_alone` there, and its result to `library_type`
 `Op::Library` on numbers is computed in place, by one implementation (`native::computed` says for which kinds,
 `Numbers::primitive_value` how) in the general body, the typed body and the numeric twins. The general body tests
 the tags it does not know and asks the service otherwise.
+
+`ir/copies.rs` runs before and after `Module::fit` for native output. A read of a copy, or of a constant or captured
+variable that another register holds too, reads the first one, over blocks. A value that is made only to be copied is made
+in its place, on every way to the copy, and read there until then. `fit` gives all calls of a function the same registers, so its copies can only go after it. Three things
+stay copies, because the lowering looks for them in front of a call: numbers that are arguments, what follows directly
+on a lookup, a new table or a closure for the call, and the last two of a call.
+
+`ir/branches.rs` runs before and after those two, for native output. A branch tells what a register holds on both ways: nil, null,
+a hole, something that counts as true. Later tests of that go one way. The tests for missing arguments in bodies
+that were put in place of calls go where the value cannot be a hole. A test that only the next branch reads becomes part of it,
+and jumps go where they lead in the end. What counts as true is only kept where no hook and no table without
+elements can change it.
 
 `ir/generators.rs` follows. Where a loop, a list being built or an assignment to several registers is all that
 steps through the result of a call known to run one generator, the body of the generator runs in the function

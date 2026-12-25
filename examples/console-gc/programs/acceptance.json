@@ -77,6 +77,14 @@
       "exceptions"
     ]
   },
+  "javascript/changed_library.js": {
+    "row": "Call functions of the library in loops while objects hold their namespaces, then replace and remove them, also in the middle of a loop.",
+    "groups": [
+      "calls",
+      "objects",
+      "exceptions"
+    ]
+  },
   "javascript/closures.js": {
     "row": "Create counters and memoized functions over captured lets, fresh per-iteration bindings versus shared var, curried calls. Variants: other step, deeper nesting.",
     "groups": [
@@ -149,6 +157,13 @@
       "suspension"
     ]
   },
+  "javascript/field_work.js": {
+    "row": "Read present, absent, inherited and computed fields of records of eight shapes, replace fields whose old values are still in use, and return small records from functions. Variants: a field that appears on every object, frozen records, a key given twice.",
+    "groups": [
+      "objects",
+      "calls"
+    ]
+  },
   "javascript/function_values.js": {
     "row": "Borrow, bind and apply the methods of functions as values, and run private members, computed keys and super reads in hot code. Variants: other borrowed methods.",
     "groups": [
@@ -163,6 +178,14 @@
       "iteration",
       "suspension",
       "control"
+    ]
+  },
+  "javascript/handed_values.js": {
+    "row": "Pass computed numbers and fields of objects to functions and compute with what they return. Variants: another function or none in its place, results that are no numbers, an error whose handler reads the arguments, an argument that loses its owner during the call.",
+    "groups": [
+      "calls",
+      "numeric",
+      "exceptions"
     ]
   },
   "javascript/instance_getter.js": {

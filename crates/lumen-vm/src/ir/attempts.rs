@@ -12,7 +12,7 @@ use super::infer::{self, Types};
 use super::live::{entered, Ends};
 use super::op::attempted;
 use super::splice::{replace_with, Sequence};
-use super::{opt, Const, Function, Intrinsic, Kinds, Module, Op, Reg, Results, Rules};
+use super::{joins, opt, Const, Function, Intrinsic, Kinds, Module, Op, Reg, Results, Rules};
 use crate::aot_abi::{dynamic as abi, ZERO_BASED};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -23,17 +23,22 @@ const MOST_REGS: usize = 8_000;
 const MOST_BEFORE: usize = 64;
 
 pub(crate) fn module(m: &mut Module) {
-    if !m.library.methods.iter().any(|(_, _, id)| attempted(*id).is_some()) { return; }
+    let methods = m.library.methods.iter().any(|(_, _, id)| attempted(*id).is_some());
     let fits = |f: &Function| !f.traits.elsewhere && f.code.len() <= MOST_CODE && f.regs <= MOST_REGS;
-    let hinted = |m: &Module, f: &Function| (0..f.code.len()).any(|pc| method(m, f, pc).is_some());
-    if !m.functions.iter().any(|f| fits(f) && hinted(m, f)) { return; }
+    let hinted = |m: &Module, f: &Function| methods && (0..f.code.len()).any(|pc| method(m, f, pc).is_some());
+    if !m.functions.iter().any(|f| fits(f) && (hinted(m, f) || joins::hinted(m, f))) { return; }
     let types = infer::module(m);
     for (id, types) in types.iter().enumerate() {
         let f = &m.functions[id];
-        if !fits(f) || !hinted(m, f) { continue; }
+        if !fits(f) { continue; }
+        // A chain keeps the places of its instructions, for which the types are.
+        let chains = if joins::hinted(m, f) { joins::find(m, f, types, &Ends::of(f)) } else { vec![] };
+        let joined: BTreeSet<usize> = chains.into_iter().map(|c| c.write(&mut m.functions[id])).collect();
+        let f = &m.functions[id];
+        if !hinted(m, f) { continue; }
         let (ends, enters) = (Ends::of(f), entered(f));
         let mut found: BTreeMap<usize, Found> = (0..f.code.len())
-            .filter_map(|pc| Some((pc, find(m, f, types, &ends, &enters, pc)?))).collect();
+            .filter_map(|pc| Some((pc, find(m, f, types, &ends, &enters, &joined, pc)?))).collect();
         let mut gone: BTreeSet<usize> = found.values().flat_map(|c| c.behind.iter().copied()).collect();
         let f = &mut m.functions[id];
         let moved: BTreeMap<usize, Vec<Op>> = found.iter()
@@ -95,7 +100,7 @@ fn declared(m: &Module, rules: Rules, name: &[u8], count: usize) -> Option<(Intr
             I::TextUnitAt => kind == abi::ON_TEXT && rules.index() == ZERO_BASED,
             I::MapGet | I::MapSet => kind == abi::ON_MAP,
             I::SetAdd => kind == abi::ON_SET,
-            I::MapHas | I::MapDelete => matches!(kind, abi::ON_MAP | abi::ON_SET),
+            I::MapHas | I::MapDelete | I::MapClear => matches!(kind, abi::ON_MAP | abi::ON_SET),
             _ => false,
         };
         if !fits || named(kind, &m.library.methods) != 1 || named(kind, &m.library.properties) != 0 { continue; }
@@ -120,7 +125,8 @@ fn quiet(op: &Op, rules: Rules, types: &Types, pc: usize) -> bool {
     }
 }
 
-fn find(m: &Module, f: &Function, types: &Types, ends: &Ends, enters: &BTreeSet<usize>, pc: usize) -> Option<Found> {
+/// `joined` are the instructions that join texts and numbers alone.
+fn find(m: &Module, f: &Function, types: &Types, ends: &Ends, enters: &BTreeSet<usize>, joined: &BTreeSet<usize>, pc: usize) -> Option<Found> {
     let (lookup, id, kinds) = method(m, f, pc)?;
     let Op::Call { callee, receiver: Some(on), args, results: Results::To { first, count } } = &f.code[pc].op else { return None };
     let dst = (*count == 1).then_some(*first);
@@ -147,7 +153,7 @@ fn find(m: &Module, f: &Function, types: &Types, ends: &Ends, enters: &BTreeSet<
                 written.insert(to);
                 behind.push(at);
             }
-            _ if quiet(op, m.rules_at(f, at), types, at) => op.visit(&mut |r, writes| { if writes { written.insert(r); } else { read.insert(r); } }),
+            _ if joined.contains(&at) || quiet(op, m.rules_at(f, at), types, at) => op.visit(&mut |r, writes| { if writes { written.insert(r); } else { read.insert(r); } }),
             _ => break,
         }
     }

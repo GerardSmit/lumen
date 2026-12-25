@@ -66,9 +66,30 @@ fn changed_classes() {
 
 /// The program is also one of those that are compiled ahead of time.
 #[test]
+fn handed_values() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/handed_values.js");
+    check("handed_values", program, include_str!("fixtures/compiled/handed_values.txt"));
+}
+
+/// The program is also one of those that are compiled ahead of time.
+#[test]
+fn changed_library() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/changed_library.js");
+    check("changed_library", program, include_str!("fixtures/compiled/changed_library.txt"));
+}
+
+/// The program is also one of those that are compiled ahead of time.
+#[test]
 fn converted_arguments() {
     let program = include_str!("../../../examples/console-gc/programs/javascript/converted_arguments.js");
     check("converted_arguments", program, include_str!("fixtures/compiled/converted_arguments.txt"));
+}
+
+/// The program is also one of those that are compiled ahead of time.
+#[test]
+fn field_work() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/field_work.js");
+    check("field_work", program, include_str!("fixtures/compiled/field_work.txt"));
 }
 
 programs! {

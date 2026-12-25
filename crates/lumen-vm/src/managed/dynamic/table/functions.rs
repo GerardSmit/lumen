@@ -2,10 +2,10 @@
 //! behind it. So a closure is one slot, which compiled code fills itself from an image of another closure with as
 //! many captures (see [`abi::CallStack::closures`]). Only more captures than [`abi::CLOSURE_CAPTURES`] have a
 //! vector of their own.
-use super::births::{marks, Part};
+use super::births::Part;
 use super::placed::{class_for, FIELDS_AT};
 use super::*;
-use core::mem::{align_of, offset_of, size_of, ManuallyDrop, MaybeUninit};
+use core::mem::{align_of, offset_of, size_of, MaybeUninit};
 
 /// What compiled code reads of a function comes first.
 #[repr(C)]
@@ -96,10 +96,6 @@ const _: () = {
     assert!(FIELDS_AT + offset_of!(Function, index) == abi::CLOSURE_INDEX as usize);
 };
 
-/// What compiled code has to make closures, by the number of their captures.
-#[derive(Default)]
-pub(in crate::managed::dynamic) struct Closures { records: Vec<abi::Birth>, images: Vec<Vec<Part>> }
-
 impl Context {
     /// The function `index` of the program with `count` captures, which are NIL.
     pub(in crate::managed::dynamic) fn new_function(&self, index: u32, count: usize, extras: ExtrasBox) -> Res<Value> {
@@ -136,27 +132,9 @@ impl Context {
     pub(in crate::managed::dynamic) fn t_keep_closure(&self, made: &Value, count: usize) {
         if cfg!(not(target_pointer_width = "64")) || cfg!(feature = "aot-observe") || count > MOST { return; }
         let mut closures = self.state().closures.borrow_mut();
-        let Closures { records, images } = &mut *closures;
-        if records.get(count).is_some_and(|r| r.image != 0) { return; }
-        if records.is_empty() {
-            if records.try_reserve_exact(MOST + 1).is_err() || images.try_reserve_exact(MOST + 1).is_err() { return; }
-            records.resize(MOST + 1, abi::Birth::default());
-            images.resize_with(MOST + 1, Vec::new);
-            self.state().activations.set_closures(records);
-        }
-        let (Some(at), Some(parts)) = (made.handle(), t_image(made, count)) else { return };
-        // SAFETY: the value counts an owner of the object, and this handle counts none.
-        let source = Gc::slot_source(&ManuallyDrop::new(unsafe { Gc::from_raw(at) }));
-        if source.free == 0 || source.link != abi::VIEW_OFFSET as i32 { return; }
-        let (marks, mark_bits, line) = marks(&source);
-        let (chunk, used_at) = source.used.unwrap_or((0, 0));
-        records[count] = abi::Birth {
-            image: parts.as_ptr() as usize as u64, at: FIELDS_AT as u32, rest: parts.len() as u32 - abi::Birth::HEAD, line,
-            free: source.free as u64, left: source.left as u64, due: source.due as u64, most: u64::from(self.limits.0),
-            marks: marks as u64, mark_bits: mark_bits as u64, chunk: chunk as u64, used_at: used_at as u64,
-            ..abi::Birth::default()
-        };
-        images[count] = parts;
+        if closures.has(count) { return; }
+        let Some(parts) = t_image(made, count) else { return };
+        if closures.keep(count, MOST + 1, self.limits.0, made, parts, FIELDS_AT) { self.state().activations.set_closures(closures.records()); }
     }
 }
 
@@ -299,7 +277,7 @@ mod tests {
     #[test]
     fn one_record_serves_all_closures_with_as_many_captures() {
         with_names(Rules::default(), &[], |ctx| {
-            let images = || ctx.state().closures.borrow().records.iter().map(|r| r.image).collect::<Vec<_>>();
+            let images = || ctx.state().closures.borrow().records().iter().map(|r| r.image).collect::<Vec<_>>();
             let keep = |count| ctx.t_keep_closure(&ctx.new_function(1, count, ExtrasBox::default()).unwrap(), count);
             keep(MOST + 1);
             assert!(images().is_empty());

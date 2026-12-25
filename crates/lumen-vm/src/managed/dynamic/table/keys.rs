@@ -184,11 +184,19 @@ impl Context {
     /// as `Context::library_version` proved and the table kept since.
     pub(in crate::managed::dynamic) fn t_finds_library(&self, on: &Value, kinds: crate::kind::Kinds) -> bool {
         #[cfg(target_pointer_width = "64")]
-        return on.read_table(|t| {
-            let kind = match t.kind { abi::MAP => abi::ON_MAP, abi::SET => abi::ON_SET, _ => return false };
-            let token = self.state().library_tokens[usize::from(t.kind == abi::SET)].get();
-            kinds.has(kind) && token != 0 && t.direct.own_native == token
-        }) == Some(true);
+        {
+            let token = |kind: u32| self.state().library_tokens[usize::from(kind == abi::SET)].get();
+            let held = on.read_table(|t| {
+                let kind = match t.kind { abi::MAP => abi::ON_MAP, abi::SET => abi::ON_SET, _ => return None };
+                (kinds.has(kind) && token(t.kind) != 0).then_some((token(t.kind), t.direct.own_native))
+            }).flatten();
+            match held {
+                // A new one that nobody looked a method up on, or one that changed as a whole.
+                Some((token, 0)) => self.t_library_token(on) == Some(token),
+                Some((token, own)) => token == own,
+                None => false,
+            }
+        }
         #[cfg(not(target_pointer_width = "64"))]
         {
             let _ = (on, kinds);
@@ -256,6 +264,20 @@ impl Context {
             Some(t.edit_entries(|t| t.take(hash, |k| self.t_same(me, k, key))))
         })?)?;
         Some(entry.is_some())
+    }
+
+    /// Remove all entries of a map or set, as removing one after the other does. False, with nothing changed, when
+    /// that has to be done.
+    pub(in crate::managed::dynamic) fn t_quick_clear(&self, on: &Value) -> bool {
+        if !matches!(on.table_kind(), Some(abi::MAP | abi::SET))
+            || !self.t_no_hook(on, Hook::Iterate) || !self.t_no_hook(on, Hook::DeleteIndex) { return false; }
+        // The entries drop after the table was let go of. A cursor goes on with what is added later.
+        let old = on.edit_table(|t| {
+            let open = t.keys.is_nil() && t.replaceable() && t.flags & SEALED == 0 && !t.scope && t.fixed.is_none()
+                && t.items.is_empty() && t.hidden.is_empty();
+            open.then(|| t.edit_entries(|t| t.map.take_all()))
+        }).flatten();
+        old.is_some()
     }
 
     /// Whether a name of this hash may be one the library gives containers or objects, or a hook.
@@ -330,6 +352,37 @@ impl Context {
         on.read_table(|t| {
             let at = t.find(hash, |k| self.t_same(me, k, key))?;
             t.plain_value(at, None).filter(|v| v.tag() != abi::HOLE).cloned()
+        })?
+    }
+
+    /// The value that the object `on` has under the name that the index `key` spells, or NIL when neither it nor
+    /// anything it inherits from has one. None when the general lookup must decide.
+    pub(super) fn t_index_field(&self, on: &Value, key: &Value) -> Option<Value> {
+        let rules = self.rules();
+        if !matches!(key.tag(), abi::NUM | abi::INT | abi::INT32) || !rules.has(Rules::TEXT_KEYS)
+            || !rules.has(Rules::FIELDS_ARE_KEYS) || rules.has(Rules::FIELD_ROLES) { return None; }
+        let mut left = u64::try_from(key.as_index()?).ok()?;
+        let (mut digits, mut from) = ([0u8; 20], 20);
+        loop {
+            from -= 1;
+            digits[from] = b'0' + (left % 10) as u8;
+            left /= 10;
+            if left == 0 { break; }
+        }
+        let name = &digits[from..];
+        let hash = super::super::arith::mix(u64::from(crate::string::StrCore::hash_of(name)));
+        let named = |k: &Value| match Short::of(k.word()) {
+            Some(short) => short.bytes() == name,
+            None => k.tag() == abi::TEXT && k.with_text(|t| !t.symbol && t.buffer.try_flatten() && t.bytes() == name) == Some(true),
+        };
+        on.read_table(|t| {
+            if t.kind != abi::OBJECT || t.flags & BOXED != 0 || !t.keys.is_nil() || t.weak != 0 || !t.items.is_empty()
+                || !self.t_unhooked(t, Hook::GetIndex) { return None; }
+            match t.find(hash, named) {
+                Some(at) => t.plain_value(at, None).filter(|v| v.tag() != abi::HOLE).cloned(),
+                None => (!self.t_names_library(hash) && self.t_answers_nothing(t) && self.t_none_added(t, hash, |_, k| named(k)))
+                    .then_some(Value::NIL),
+            }
         })?
     }
 
@@ -465,9 +518,70 @@ mod tests {
             assert_eq!(run(&set, I::MapHas, all, 3.0), 2);
             // A kind the name is not declared for, and a table with names of its own.
             assert_eq!(run(&set, I::MapHas, crate::kind::Kinds::of(&[abi::ON_MAP]), 3.0), 0);
-            set.edit_table(|t| t.direct.own_native = 0);
+            set.edit_table(|t| t.direct.own_native = 5);
             assert_eq!(run(&set, I::MapHas, all, 3.0), 0);
+            // One without a token gets that of its kind, unless it cannot have it.
+            set.edit_table(|t| t.direct.own_native = 0);
+            assert_eq!(run(&set, I::MapHas, all, 3.0), 2);
+            assert_eq!(set.read_table(|t| t.direct.own_native), Some(8));
+            let closed = ctx.new_table(Table::new(abi::SET)).unwrap();
+            closed.with_table(|t| t.freeze());
+            assert_eq!(run(&closed, I::MapHas, all, 3.0), 0);
+            assert_eq!(run(&set, I::MapClear, all, 0.0), 1);
+            assert_eq!(run(&set, I::MapHas, all, 3.0), 1);
+            assert_eq!(set.read_table(|t| t.direct.own_native), Some(8));
             assert_eq!(run(&Value::num(1.0), I::MapHas, all, 3.0), 0);
+        });
+    }
+
+    #[test]
+    fn clearing_removes_everything_and_a_cursor_goes_on_behind_it() {
+        let rules = Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest);
+        with_names(rules, &[], |ctx| {
+            let map = ctx.new_table(Table::new(abi::MAP)).unwrap();
+            let object = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let owners = object.payload().unwrap().strong();
+            assert!(ctx.t_quick_clear(&map) || map.read_table(|t| t.map.is_empty()) == Some(true));
+            for i in 0..40 { ctx.t_quick_set(&map, &Value::num(f64::from(i) + 0.5), &object).unwrap(); }
+            let mut cursor = 0;
+            for _ in 0..3 { assert!(map.read_table(|t| t.entry_at(&mut cursor)).unwrap().is_some()); }
+            assert!(ctx.t_quick_clear(&map));
+            assert_eq!(ctx.length(&map).unwrap(), 0);
+            assert_eq!(object.payload().unwrap().strong(), owners);
+            ctx.t_quick_set(&map, &Value::num(7.5), &Value::int(1)).unwrap();
+            assert_eq!(map.read_table(|t| t.entry_at(&mut cursor)).unwrap().unwrap().0.as_num(), Some(7.5));
+            assert!(map.read_table(|t| t.entry_at(&mut cursor)).unwrap().is_none());
+            map.with_table(|t| t.freeze());
+            assert!(!ctx.t_quick_clear(&map) && !ctx.t_quick_clear(&object));
+            assert_eq!(ctx.length(&map).unwrap(), 1);
+        });
+    }
+
+    #[test]
+    fn an_index_finds_the_field_that_it_spells() {
+        let rules = Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
+            .with(Rules::PROTOTYPE_FIELD).with(Rules::FIELDS_ARE_KEYS).with(Rules::TEXT_KEYS);
+        with_names(rules, &[], |ctx| {
+            let object = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            for i in [0.0, 7.0, 1234567.0, 12345678.0, 9_007_199_254_740_991.0] {
+                let key = Value::num(i);
+                assert!(ctx.get(&object, &key).unwrap().is_nil());
+                assert!(ctx.t_index_field(&object, &key).is_none_or(|v| v.is_nil()));
+                ctx.set(&object, key.clone(), Value::int(3)).unwrap();
+                assert_eq!(ctx.t_index_field(&object, &key).unwrap().as_index(), Some(3));
+                assert_eq!(ctx.t_index_field(&object, &Value::int(i as i64)).unwrap().as_index(), Some(3));
+            }
+            assert_eq!(ctx.t_index_field(&object, &Value::num(-0.0)).unwrap().as_index(), Some(3));
+            for other in [Value::num(-1.0), Value::num(0.5), Value::num(f64::NAN), Value::NIL] {
+                assert!(ctx.t_index_field(&object, &other).is_none());
+            }
+            // What it inherits from may have the name.
+            let child = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            ctx.t_set_prototype(&child, object.clone()).unwrap();
+            assert!(ctx.t_index_field(&child, &Value::num(7.0)).is_none());
+            assert_eq!(ctx.get(&child, &Value::num(7.0)).unwrap().as_index(), Some(3));
+            let list = ctx.new_list(abi::LIST, vec![Value::int(1)]).unwrap();
+            assert!(ctx.t_index_field(&list, &Value::num(7.0)).is_none());
         });
     }
 

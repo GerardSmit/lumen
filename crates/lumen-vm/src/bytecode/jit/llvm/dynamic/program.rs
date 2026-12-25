@@ -15,7 +15,7 @@ const IMAGE: u32 = (1 << 24) + 0xff_ffff;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
-pub(super) enum Host { Open, Code, Run, Call, ContinueAt, LookupIdentity, LookupName, EntryMethod, EntryGet, EntryEdit }
+pub(super) enum Host { Open, Code, Run, Call, ContinueAt, LookupIdentity, LookupName, EntryMethod, EntryGet, EntryEdit, EntryNext }
 
 impl Host {
     /// Whether it returns the address of a word or null.
@@ -48,6 +48,7 @@ impl Host {
             Self::EntryMethod => ("lumen_v1_entry_method", vec![I64, I64, I32], &[(0, 1), (1, 8)]),
             Self::EntryGet => ("lumen_v1_entry_get", vec![I64, I64, I64], &[(0, 1), (1, 8), (2, 8)]),
             Self::EntryEdit => ("lumen_v1_entry_edit", vec![I64, I32, I32, I64, I64, I64], &[(0, 1), (3, 8), (4, 8), (5, 8)]),
+            Self::EntryNext => ("lumen_v1_entry_next", vec![I64; 5], &[(0, 1), (1, 8), (2, 8), (3, 8)]),
             Self::LookupIdentity | Self::LookupName => {
                 let name = if matches!(self, Self::LookupName) { "lumen_v1_lookup_name" } else { "lumen_v1_lookup_identity" };
                 (name, vec![I64, I64, I64], &[(0, 1), (1, 8), (2, 8)])
@@ -87,6 +88,12 @@ pub(super) struct Build<'p> {
     pub compact: bool,
     /// The program defines setters.
     pub setters: bool,
+    /// The helpers of calls that hand values over, see `direct`.
+    pub valued: BTreeMap<super::direct::Valued, u32>,
+    /// The numbers of the names of records, by the constants that they are. See [`abi::CallStack::literals`].
+    literals: BTreeMap<Vec<u32>, u32>,
+    /// The names under which the program defines getters.
+    pub getters: BTreeSet<Vec<u8>>,
 }
 
 /// The flags of a function in the image.
@@ -133,6 +140,20 @@ fn repeated_fields(m: &ir::Module) -> BTreeMap<(u32, usize), usize> {
         }
     }
     repeated
+}
+
+/// The names of the getters that the program defines, as far as the constant before each definition tells. This only
+/// decides which way to read a field is worth it.
+fn getters(m: &ir::Module) -> BTreeSet<Vec<u8>> {
+    const NEAR: usize = 64;
+    let name = |f: &ir::Function, pc: usize, key: ir::Reg| f.code[..pc].iter().rev().take(NEAR).find_map(|i| match &i.op {
+        ir::Op::Const { dst, value: ir::Const::Text(name) } if *dst == key => Some(name.clone()),
+        _ => None,
+    });
+    m.functions.iter().flat_map(|f| f.code.iter().enumerate().filter_map(move |(pc, i)| match i.op {
+        ir::Op::Accessor { key, setter: false, .. } => name(f, pc, key),
+        _ => None,
+    })).collect()
 }
 
 /// One-based site numbers. A module only reserves the named-index
@@ -182,6 +203,14 @@ impl Build<'_> {
 
     pub(super) fn index_base(&mut self) -> u32 { self.fields.index_base() }
 
+    /// The number of the names of a record, which are the constants `keys`. None when there are too many of them.
+    pub(super) fn literal(&mut self, keys: &[u32]) -> Option<u32> {
+        if let Some(&n) = self.literals.get(keys) { return Some(n); }
+        let n = u32::try_from(self.literals.len()).ok().filter(|&n| n < abi::LITERALS)?;
+        self.literals.insert(keys.to_vec(), n);
+        Some(n)
+    }
+
     /// The index of a set of rules in the image, which services find in the frame of the caller.
     /// None when the program has one set: services then read the module's.
     pub(super) fn rule_index(&self, rules: Rules) -> Result<Option<u32>, String> {
@@ -202,7 +231,19 @@ impl Build<'_> {
         site
     }
 
+    /// A function that does what `service` does.
     pub(super) fn service(&mut self, b: &mut FunctionBuilder<'_>, refs: &mut Refs, service: Service) -> Result<FuncRef, String> {
+        // One of the module does what most of the calls are for.
+        if matches!(service, Service::Clear) { return body::released::release(self, b, refs); }
+        self.runtime(b, refs, service)
+    }
+
+    /// [`Service::Clear`] of the runtime.
+    pub(super) fn clear(&mut self, b: &mut FunctionBuilder<'_>, refs: &mut Refs) -> Result<FuncRef, String> {
+        self.runtime(b, refs, Service::Clear)
+    }
+
+    fn runtime(&mut self, b: &mut FunctionBuilder<'_>, refs: &mut Refs, service: Service) -> Result<FuncRef, String> {
         use Type::{I32, I64};
         let sig = Signature::new(vec![I64, I64, I32, I32, I32, I32], vec![I32]);
         self.import(b, refs, SERVICE + service as u32, service.symbol(), sig, &[(0, 1), (1, 8)], None)
@@ -291,8 +332,14 @@ impl Compiler {
         super::captures::promote(&mut program);
         ir::resolve::module(&mut program);
         ir::scalars::module(&mut program);
+        ir::classes::shorten(&mut program);
+        ir::natives::module(&mut program);
         ir::attempts::module(&mut program);
+        ir::branches::module(&mut program);
+        ir::copies::module(&mut program);
         program.fit();
+        ir::copies::module(&mut program);
+        ir::branches::module(&mut program);
         phases.end("prepare");
         if std::env::var_os("LUMEN_VM_JIT_LOG").is_some() { eprintln!("[llvm] program\n{program}"); }
         let mut types = ir::infer::module(&program);
@@ -304,6 +351,8 @@ impl Compiler {
             fields: Sites::default(), repeated: repeated_fields(&program), calls: Sites::default(), packed: false,
             one_result: one_result(&program), compact: self.opt != Optimization::None,
             setters: program.functions.iter().flat_map(|f| &f.code).any(|i| matches!(i.op, ir::Op::Accessor { setter: true, .. })),
+            valued: BTreeMap::new(),
+            literals: BTreeMap::new(), getters: getters(&program),
         };
         phases.end("types");
         if std::env::var_os("LUMEN_VM_JIT_LOG").is_some() {

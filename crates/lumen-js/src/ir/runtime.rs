@@ -285,11 +285,12 @@ pub(crate) fn jit(insn: &lumen_vm::bytecode::Insn) -> lumen_vm::bytecode::jit::E
         code::FORMAT => return ExtJit::Leaf { writes: Some((a, 1)), leaf: format_leaf },
         code::APPEND => return ExtJit::Leaf { writes: None, leaf: append_leaf },
         code::EXTEND if c == 0 => return ExtJit::Leaf { writes: None, leaf: extend_leaf },
+        code::EXTEND => return ExtJit::Leaf { writes: Some((insn.b() as u8 + 1, 1)), leaf: rest_leaf },
         code::CLOSE => return ExtJit::Leaf { writes: None, leaf: close_leaf },
         code::DELETE => Some((c, 1)),
         code::UNPACK if c > 0 => return ExtJit::Leaf { writes: Some((a, c)), leaf: unpack_leaf },
         code::UNPACK => None,
-        code::DEFINE | code::ACCESSOR | code::EXTEND | code::SET_PROTOTYPE | code::THROW | code::FAIL
+        code::DEFINE | code::ACCESSOR | code::SET_PROTOTYPE | code::THROW | code::FAIL
         | code::SET_HIDDEN | code::SET_STRICT => None,
         _ => Some((a, 1)),
     };
@@ -538,6 +539,7 @@ pub(crate) fn jit_words(insn: &lumen_vm::bytecode::Insn) -> Option<lumen_vm::byt
         writes: &[],
         caches: KEY_MEMO,
         releases: false,
+        spares_numbers: false,
         makes: None,
         wide: None, many: None, counts: None,
     };
@@ -780,8 +782,8 @@ unsafe extern "C" fn extend_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs:
     if !Gc::ptr_eq(list, from) {
         let b = from.borrow();
         let len = b.props.length_property().map(|p| p.value());
-        if let (Some(all), Some(Value::Num(len))) = (b.props.packed_elements(), len) {
-            if all.len() as f64 == len && !all.iter().any(crate::value::PackedValue::is_hole) {
+        if let (Some(all), Some(Value::Num(len))) = (b.props.elements_without_holes(), len) {
+            if all.len() as f64 == len {
                 note(all.len());
                 if !ext_ops::append_run(list, all) {
                     ext_ops::append_to(list, all.iter().map(crate::value::PackedValue::unpack), false);
@@ -794,6 +796,18 @@ unsafe extern "C" fn extend_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs:
     note(usize::MAX);
     append(list, items);
     0
+}
+
+/// [`code::EXTEND`] with what an iterator has left as an `ExtLeaf`.
+#[cfg(feature = "jit")]
+unsafe extern "C" fn rest_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
+    let (a, b, _) = operands(proto, pc);
+    let regs = regs as *mut Value;
+    let Value::Obj(list) = &*regs.add(a) else { return 1 };
+    if crate::bytecode::shared::emit::records::record_busy(lang) {
+        return 1;
+    }
+    u32::from(!rest(&(*(lang as *const JsLang)).0, list, &*regs.add(b), &mut *regs.add(b + 1)))
 }
 
 /// What spreading the pristine Map or Set, or an iterator of one, that is `from` gives.
@@ -857,22 +871,18 @@ unsafe extern "C" fn close_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: 
 #[cfg(feature = "jit")]
 const TAKEN: usize = 8;
 
-/// [`code::UNPACK`] of a pristine Array as an `ExtLeaf`.
+/// [`code::UNPACK`] of what [`take`] knows as an `ExtLeaf`.
 #[cfg(feature = "jit")]
 unsafe extern "C" fn unpack_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
     let i = &(*(lang as *const JsLang)).0;
     let (a, b, c) = operands(proto, pc);
     let regs = regs as *mut Value;
-    let list = &*regs.add(b);
-    // Taking values from it calls the `return` of its iterator behind the last one.
-    let plain = |o| crate::bytecode::iter_fast::array_ok(i, o) && i.array_iter_return_absent();
-    if c > TAKEN || !list.as_obj().is_some_and(plain) {
+    if c > TAKEN || crate::bytecode::shared::emit::records::record_busy(lang) {
         return 1;
     }
     let mut found: [Value; TAKEN] = Default::default();
-    for (k, to) in found.iter_mut().take(c).enumerate() {
-        let Some(v) = element(list, k as f64) else { return 1 };
-        *to = v.unwrap_or(Value::Undefined);
+    if !take(i, &*regs.add(b), &mut found[..c]) {
+        return 1;
     }
     for (k, v) in found.into_iter().take(c).enumerate() {
         *regs.add(a + k) = v;
@@ -1239,16 +1249,78 @@ fn list_values(l: &mut JsLang, list: &Value) -> Result<Vec<Value>, Value> {
     l.lift(r)
 }
 
-/// The first `n` values `src` yields, padded with undefined.
-fn unpack(l: &mut JsLang, src: &Value, n: usize) -> Result<Vec<Value>, Value> {
-    if let Value::Obj(o) = src {
-        // Its iterator is closed when it has more values.
-        if l.0.pristine_array_iteration(o) && l.0.array_iter_return_absent() {
-            if let Some(mut values) = l.0.dense_array_values(o) {
-                values.resize(n, Value::Undefined);
-                return Ok(values);
+/// Put the first values that `src` yields in `to`, undefined where there are none. False, `src` being as it was,
+/// when code of the program may have a say in it.
+fn take(i: &Interp, src: &Value, to: &mut [Value]) -> bool {
+    use crate::bytecode::iter_fast::{closes_free, iterator_closes_free};
+    // The iterator goes on from there for whoever else has it, so it stays what the values come from.
+    let Some((mut over, mut position)) = started(i, src, |_| 0) else { return false };
+    let mut moves = None;
+    if matches!(position, Value::Undefined) {
+        let Value::Obj(o) = src else { return false };
+        #[cfg(feature = "jit")]
+        let found = crate::builtins::array_iterator::loop_over(i, o).filter(|_| crate::builtins::array_iterator::may_move(o));
+        #[cfg(not(feature = "jit"))]
+        let found = None;
+        let Some(found) = found else { return false };
+        (over, position) = found;
+        moves = Some(o);
+    }
+    let free = match (&position, moves.or(over.as_obj())) {
+        (Value::Num(at), _) if moves.is_none() => closes_free(i, &over, *at),
+        (Value::Num(_) | Value::Null, Some(iterator)) => iterator_closes_free(i, iterator),
+        _ => false,
+    };
+    if !free {
+        return false;
+    }
+    for v in to {
+        let Some(step) = next_fast(i, &over, &mut position) else { return false };
+        *v = step.unwrap_or(Value::Undefined);
+    }
+    if let Some(iterator) = moves {
+        crate::builtins::array_iterator::left_at(iterator, &position);
+    }
+    true
+}
+
+/// Append all that `iterator`, which is at `position`, has left to the array literal `list`. False, nothing having
+/// changed, when code of the program may have a say in it.
+fn rest(i: &Interp, list: &Gc, iterator: &Value, position: &mut Value) -> bool {
+    match *position {
+        Value::Bool(true) => return true,
+        Value::Num(at) if at >= 0.0 && at.fract() == 0.0 => {
+            let from = iterator.as_obj().filter(|from| !Gc::ptr_eq(from, list));
+            if let Some(b) = from.and_then(|from| from.try_borrow().ok()).filter(|b| matches!(b.exotic, Exotic::Array) && b.ic_plain.get()) {
+                let len = b.props.length_property().and_then(|p| p.num_value());
+                let all = b.props.elements_without_holes().filter(|all| len == Some(all.len() as f64));
+                if all.is_some_and(|all| ext_ops::append_run(list, all.get(at as usize..).unwrap_or(&[]))) {
+                    *position = Value::Bool(true);
+                    return true;
+                }
             }
         }
+        Value::Num(_) | Value::Null => {}
+        _ => return false,
+    }
+    let (mut now, mut items) = (position.clone(), Vec::new());
+    loop {
+        match next_fast(i, iterator, &mut now) {
+            Some(Some(v)) => items.push(v),
+            Some(None) => break,
+            None => return false,
+        }
+    }
+    append(list, items);
+    *position = now;
+    true
+}
+
+/// The first `n` values `src` yields, padded with undefined.
+fn unpack(l: &mut JsLang, src: &Value, n: usize) -> Result<Vec<Value>, Value> {
+    let mut values = vec![Value::Undefined; n];
+    if take(&l.0, src, &mut values) {
+        return Ok(values);
     }
     let r = l.0.get_iterator(src);
     let (iterator, next) = l.lift(r)?;
@@ -1742,6 +1814,11 @@ pub(crate) fn run(l: &mut JsLang, th: &mut Thread<JsLang>, cx: &ExtCtx<'_, JsLan
             let (to, from) = (reg(th, a), reg(th, b));
             let Value::Obj(list) = to else { return Err(error(l, "TypeError", "cannot append to a value that is not an array")) };
             if c == 1 {
+                let mut position = th.slot(base + b + 1).clone();
+                if rest(&l.0, &list, &from, &mut position) {
+                    th.set_slot(base + b + 1, position);
+                    return Ok(ExtFlow::Next);
+                }
                 while let Some(v) = step(l, th, base + b)? {
                     ext_ops::append_one(&list, v);
                 }

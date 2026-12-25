@@ -252,6 +252,13 @@ impl<E: DenseSlot> PackedVec<E> {
         p
     }
 
+    /// Copies of the elements of `runs`, which have no holes, one run behind the other.
+    pub fn copies_of(runs: &[&[E]]) -> Self {
+        let mut all = Self::with_capacity(runs.iter().map(|run| run.len()).sum());
+        runs.iter().for_each(|run| all.extend_plain(run));
+        all
+    }
+
     /// `facts` are of all elements.
     #[inline(always)]
     pub(super) fn know(&self, facts: Facts) {
@@ -427,15 +434,38 @@ impl<E: DenseSlot> PackedVec<E> {
         del: usize,
         items: impl ExactSizeIterator<Item = E>,
     ) -> Vec<E> {
-        debug_assert!(start + del <= self.len as usize);
+        let len = self.len as usize;
+        assert!(start <= len && del <= len - start);
         if start == 0 {
             let removed = (0..del).filter_map(|_| self.pop_front()).collect();
             self.prepend(items);
             return removed;
         }
-        let items: Vec<E> = items.collect();
-        items.iter().for_each(|p| self.note(p));
-        self.with_vec(0, |v| v.splice(start..start + del, items).collect())
+        let n = items.len();
+        if n > del {
+            self.reserve(n - del);
+        }
+        let mut removed = Vec::with_capacity(del);
+        let mut there = 0;
+        // SAFETY: what is removed lies within the elements, and there is room for what comes in its place.
+        // Until all of that is there, only the elements in front of it count.
+        unsafe {
+            let at = self.ptr.add(start);
+            std::ptr::copy_nonoverlapping(at, removed.as_mut_ptr(), del);
+            removed.set_len(del);
+            self.len = start as u32;
+            if n != del {
+                std::ptr::copy(at.add(del), at.add(n), len - start - del);
+            }
+            for p in items.take(n) {
+                self.note(&p);
+                at.add(there).write(p);
+                there += 1;
+            }
+        }
+        assert_eq!(there, n, "an iterator of another length than it says");
+        self.len = (len - del + n) as u32;
+        removed
     }
 
     pub fn truncate(&mut self, n: usize) {
@@ -519,15 +549,6 @@ impl<E: DenseSlot> From<Vec<E>> for PackedVec<E> {
     }
 }
 
-impl<E: DenseSlot> PackedVec<E> {
-    /// `v`, whose elements the caller has checked are all present (no holes).
-    pub fn from_plain(v: Vec<E>) -> Self {
-        let p = Self::from(v);
-        p.plain.set(true);
-        p
-    }
-}
-
 impl<E: DenseSlot> Default for PackedVec<E> {
     fn default() -> Self {
         Self::from(Vec::new())
@@ -542,6 +563,9 @@ impl<E: DenseSlot> Clone for PackedVec<E> {
         }
         if self.flat.get() {
             return self.copy_flat(0, self.len as usize);
+        }
+        if self.plain.get() {
+            return Self::copies_of(&[&**self]);
         }
         Self::from(self.to_vec())
     }
@@ -718,6 +742,56 @@ pub(crate) mod tests {
         assert!(!p.known_plain());
         drop(p);
         assert_eq!(Rc::strong_count(&o), 1);
+    }
+
+    #[test]
+    fn copies_of_runs_know_what_they_hold() {
+        let o = Rc::new(());
+        let (numbers, mixed) = ([prop(1.0), prop(2.0)], [Slot::Obj(o.clone()), prop(3.0), Slot::Obj(o.clone())]);
+        let none = PackedVec::<Slot>::copies_of(&[]);
+        assert!(none.is_empty() && !none.is_none() && none.flat.get());
+        let flat = PackedVec::copies_of(&[&numbers, &[], &numbers]);
+        assert!(flat.flat.get() && flat.known_plain());
+        assert_eq!(nums(&flat), [1.0, 2.0, 1.0, 2.0]);
+        let all = PackedVec::copies_of(&[&mixed, &numbers]);
+        assert!(all.known_plain() && !all.flat.get());
+        assert_eq!((all.len(), all[1].as_num(), Rc::strong_count(&o)), (5, Some(3.0), 5));
+        let again = all.clone();
+        assert!(again.known_plain() && !again.flat.get() && Rc::strong_count(&o) == 7);
+        drop((all, again));
+        assert_eq!(Rc::strong_count(&o), 3);
+    }
+
+    #[test]
+    fn splicing_moves_only_the_tail() {
+        let o = Rc::new(());
+        let mut p = PackedVec::default();
+        p.extend((0..6).map(|k| prop(k as f64)));
+        // Fewer, as many and more than were there, in the middle and at the end.
+        assert_eq!(p.splice(1, 3, [prop(9.0)].into_iter()).len(), 3);
+        assert_eq!(nums(&p), [0.0, 9.0, 4.0, 5.0]);
+        assert_eq!(p.splice(2, 1, [Slot::Obj(o.clone())].into_iter()).len(), 1);
+        assert!(!p.flat.get() && Rc::strong_count(&o) == 2);
+        assert!(p.splice(4, 0, (0..40).map(|k| prop(k as f64))).is_empty());
+        assert_eq!((p.len(), p[3].as_num(), p[4].as_num(), p[43].as_num()), (44, Some(5.0), Some(0.0), Some(39.0)));
+        let removed = p.splice(2, 42, std::iter::empty());
+        assert_eq!((removed.len(), Rc::strong_count(&o)), (42, 2));
+        drop(removed);
+        assert_eq!((nums(&p), Rc::strong_count(&o)), (vec![0.0, 9.0], 1));
+        assert!(p.splice(2, 0, std::iter::once(Slot::Hole)).is_empty() && !p.known_plain());
+
+        let mut slots = [const { std::mem::MaybeUninit::<Slot>::uninit() }; 4];
+        let buf = slots.as_mut_ptr().cast::<Slot>();
+        let mut p = unsafe { PackedVec::inline_raw(buf, 0, 4) };
+        p.extend((0..3).map(|k| prop(k as f64)));
+        p.splice(1, 1, [prop(7.0), prop(8.0)].into_iter());
+        assert!(p.inline && nums(&p) == [0.0, 7.0, 8.0, 2.0]);
+        p.splice(3, 0, [prop(5.0)].into_iter());
+        assert!(!p.inline && nums(&p) == [0.0, 7.0, 8.0, 5.0, 2.0]);
+        // Behind elements that were taken from the front.
+        p.pop_front();
+        p.splice(1, 2, [prop(1.0), prop(1.5), prop(1.75)].into_iter());
+        assert_eq!(nums(&p), [7.0, 1.0, 1.5, 1.75, 2.0]);
     }
 
     #[test]

@@ -366,7 +366,7 @@ fn empty_state(module: Module) -> State {
         #[cfg(target_pointer_width = "64")]
         library_tokens: [const { Cell::new(0) }; 2],
         library_names: core::cell::OnceCell::new(),
-        overflowing: Cell::new(false), site: RefCell::new(None), detail: RefCell::new((0, Vec::new())), direct: Cell::new(usize::MAX), native: Cell::new(0), epoch: Cell::new(1), roots: [table::Shape::root(abi::MAP), table::Shape::root(abi::OBJECT)], names: Default::default(), methods: RefCell::new(Vec::new()), reads: RefCell::new(Vec::new()), lookups: RefCell::new(Vec::new()), other_adds: Cell::new(0), global_sites: RefCell::new(Vec::new()), prototype: RefCell::new(Value::NIL), made: RefCell::new(Vec::new()), births: Default::default(), closures: Default::default(), made_next: Cell::new(0), calls: RefCell::new(Vec::new()), layouts: RefCell::new(Vec::new()), returned: RefCell::new(Value::NIL), culprit: RefCell::new(Value::NIL),
+        overflowing: Cell::new(false), site: RefCell::new(None), detail: RefCell::new((0, Vec::new())), direct: Cell::new(usize::MAX), native: Cell::new(0), epoch: Cell::new(1), roots: [table::Shape::root(abi::MAP), table::Shape::root(abi::OBJECT)], names: Default::default(), methods: RefCell::new(Vec::new()), reads: RefCell::new(Vec::new()), lookups: Default::default(), other_adds: Cell::new(0), global_sites: RefCell::new(Vec::new()), prototype: RefCell::new(Value::NIL), made: RefCell::new(Vec::new()), births: Default::default(), closures: Default::default(), literals: Default::default(), made_next: Cell::new(0), calls: RefCell::new(Vec::new()), layouts: RefCell::new(Vec::new()), returned: RefCell::new(Value::NIL), culprit: RefCell::new(Value::NIL),
         #[cfg(feature = "aot-fiber")]
         fibers: Default::default(),
         #[cfg(feature = "aot-bind")]
@@ -504,7 +504,7 @@ fn build(ctx: &Context, image: &mut Image<'_>) -> Res<(Box<State>, Vec<u32>)> {
     if hints.try_reserve_exact(constants.len()).is_err() { return ctx.exhausted(); }
     for (i, c) in constants.iter_mut().enumerate() {
         let hash = if c.is_text() { c.name_constant(i); ctx.text_hash(c) } else { 0 };
-        hints.push(NameHint { hash, global: Cell::new(u32::MAX), field: Cell::new(u32::MAX), adds: RefCell::new(Vec::new()), steps: RefCell::new(Vec::new()), literals: RefCell::new(Vec::new()) });
+        hints.push(NameHint { hash, global: Cell::new(u32::MAX), field: Cell::new(u32::MAX), asked: Cell::new(0), adds: RefCell::new(Vec::new()), steps: RefCell::new(Vec::new()), literals: RefCell::new(Vec::new()) });
     }
     let mut state = empty_state(Module {
         rules: image.rules, sets: mem::take(&mut image.sets), hints, found: [const { Cell::new((u32::MAX, 0)) }; super::FOUND], constants, functions: mem::take(&mut image.functions),
@@ -645,6 +645,29 @@ pub unsafe extern "C" fn lumen_v1_entry_edit(
         (raw.as_ref(), on.cast::<Value>().as_ref(), key.cast::<Value>().as_ref(), value.cast::<Value>().as_ref()) else { return 0 };
     if ctx.dynamic.get().is_none() { return 0; }
     ctx.entry_edit(id, crate::kind::Kinds(kinds), on, key, value)
+}
+
+/// A step of the cursor over a map or set that compiled code keeps in the register `it` and the scratch words at
+/// `at`, see [`Context::entry_step`]. It never raises.
+///
+/// # Safety
+/// Called by compiled code of a module that is open. The addresses are of registers of its activation, `at` has
+/// three words that own nothing, and `second` can be null.
+#[no_mangle]
+pub unsafe extern "C" fn lumen_v1_entry_next(
+    raw: *mut Context, it: *const Word, at: *mut Word, first: *mut Word, second: *mut Word,
+) -> u32 {
+    // Value is transparent over Word.
+    let (Some(ctx), Some(source)) = (raw.as_ref(), it.cast::<Value>().as_ref()) else { return 0 };
+    if ctx.dynamic.get().is_none() { return 0; }
+    let places = [0, 1, 2].map(|i| (*at.add(i)).bits);
+    let Some((places, one, two)) = ctx.entry_step(source, places, !second.is_null()) else { return 0 };
+    for (i, n) in places.into_iter().enumerate() { at.add(i).write(Word::int(n)); }
+    let old = core::ptr::replace(first.cast::<Value>(), one);
+    let other = two.map(|v| core::ptr::replace(second.cast::<Value>(), v));
+    // What was there goes when nothing looks at the registers any more.
+    drop((old, other));
+    1
 }
 
 /// Read a constant-name property without invoking an accessor, hook or

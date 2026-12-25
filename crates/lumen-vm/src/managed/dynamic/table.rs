@@ -13,9 +13,11 @@ mod access;
 mod births;
 mod cursor;
 mod functions;
+mod images;
 mod items;
 mod keys;
 mod known;
+mod lookups;
 mod placed;
 mod proto;
 mod sequence;
@@ -25,8 +27,9 @@ pub use cursor::Cursor;
 pub use functions::{Extras, ExtrasBox, Function};
 pub use services::*;
 pub(in crate::managed::dynamic) use births::Births;
-pub(in crate::managed::dynamic) use functions::Closures;
+pub(in crate::managed::dynamic) use images::{burial, Images};
 pub(in crate::managed::dynamic) use known::Known;
+pub(in crate::managed::dynamic) use lookups::Lookups;
 pub(in crate::managed) use placed::{slab_budget, InSlot, NewTable, TableBox, TABLE_SLOTS};
 pub(in crate::managed::dynamic) use proto::GUARD_CALL;
 
@@ -180,6 +183,7 @@ impl Entries {
     fn next_from_cursor(&self, cursor: &mut u64) -> Option<(usize, &Entry<Value, Prop>)> { self.0.as_ref()?.next_from_cursor(cursor) }
     fn insert_new(&mut self, hash: u64, key: Value, val: Prop) -> usize { self.map().insert_new(hash, key, val) }
     fn set_reuse(&mut self, on: bool) { self.map().set_reuse(on) }
+    fn take_all(&mut self) -> Option<OrderedMap<Value, Prop>> { self.0.as_mut().map(|m| m.take_all()) }
     fn try_reserve(&mut self, additional: usize) -> bool {
         if additional == 0 && self.0.is_none() { return true; }
         self.map().try_reserve(additional)
@@ -341,6 +345,7 @@ pub(super) struct Fixed {
 }
 
 impl Fixed {
+    #[cfg(test)]
     fn with_room(shape: Held, room: usize) -> Option<Self> {
         let mut slots = Items::new();
         if room != 0 { slots.try_reserve_exact(room).ok()?; }

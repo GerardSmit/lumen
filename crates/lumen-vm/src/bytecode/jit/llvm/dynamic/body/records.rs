@@ -1,0 +1,219 @@
+//! Making a record that the program writes with its names, without the runtime: a free slot of the heap gets the image
+//! that the runtime keeps of a record with these names (see [`abi::CallStack::literals`]), and then its own values.
+use super::{abi, borrowed, direct, words, Bin, Block, Const, ConvOp, Function, FunctionBuilder, IntCC, Lower, MemKind, Op, Refs, Rules, Service, Type, Value};
+use super::super::{births, image};
+use lumen_codegen::{FuncRef, Signature};
+use std::mem::{offset_of, size_of};
+
+/// One for every number of values.
+const RECORD: u32 = (1 << 27) + 0x50_0030;
+/// The most values: those that have room in a slot of the heap.
+const MOST: usize = 16;
+/// How many instructions before the record are searched for its names.
+const NEAR: usize = 200;
+
+/// `(context, registers, destination, first pair, number of the names)`. Answers 1, or 0 with nothing changed.
+fn signature() -> Signature {
+    use Type::{I32, I64};
+    Signature::new(vec![I64, I64, I32, I32, I32], vec![I32])
+}
+
+impl Lower<'_, '_, '_> {
+    /// The constant that the register `r` was set to last before the current instruction, in the order of the code.
+    /// Control can come from elsewhere, so this has to be checked where it matters.
+    pub(super) fn text_before(&self, r: usize) -> Option<&Const> {
+        for i in self.f.code[..self.pc].iter().rev().take(NEAR) {
+            if let Op::Const { dst, value } = &i.op { if *dst == r { return Some(value).filter(|v| matches!(v, Const::Text(_))); } }
+            let mut written = false;
+            i.op.visit(&mut |x, writes| written |= writes && x == r);
+            if written { return None; }
+        }
+        None
+    }
+
+    /// `dst =` the record of the pairs of names and values in the registers `items`, which follow each other.
+    pub(super) fn new_record(&mut self, dst: u32, items: &[usize]) -> Result<(), String> {
+        let (first, count) = (super::first(items), items.len() / 2);
+        let names: Option<Vec<Const>> = if self.cold() || count > MOST { None } else { items.chunks_exact(2).map(|pair| self.text_before(pair[0]).cloned()).collect() };
+        let Some(names) = names else { return self.call(Service::New, dst, first, count as u32, abi::OBJECT) };
+        let keys: Vec<u32> = names.iter().map(|name| self.build.pool.add(name)).collect();
+        if keys.is_empty() { return self.record_of(dst, first, &keys); }
+        // The registers hold other names only where control came another way than it seems.
+        let other = self.b.create_block();
+        for (i, (name, &key)) in names.iter().zip(&keys).enumerate() {
+            let r = first + 2 * i as u32;
+            self.holds_text(r, name, key, other);
+        }
+        self.record_of(dst, first, &keys)?;
+        self.or(other, |l| l.call(Service::New, dst, first, count as u32, abi::OBJECT))
+    }
+
+    /// Go on where the register `r` holds the text `name`, which is the constant `key`.
+    pub(super) fn holds_text(&mut self, r: u32, name: &Const, key: u32, other: Block) {
+        let (head, bits) = match image::inline_text(&self.build.sets, name, key) {
+            Some(word) => (self.b.iconst(Type::I64, (u64::from(word.aux) << 32 | u64::from(word.tag)) as i64), self.b.iconst(Type::I64, word.bits as i64)),
+            None => {
+                let at = borrowed::constant_at(&mut self.b, self.ctx, key);
+                (self.b.load(MemKind::I64, at, abi::TAG_OFFSET as i32), self.b.load(MemKind::I64, at, abi::BITS_OFFSET as i32))
+            }
+        };
+        let (held, held_bits) = (self.head(r), self.bits(MemKind::I64, r));
+        let tests = [self.b.icmp(IntCC::Eq, held, head), self.b.icmp(IntCC::Eq, held_bits, bits)];
+        let same = self.all(&tests);
+        self.check(same, other);
+    }
+
+    /// `dst =` the record of as many pairs from the register `first` on as there are `keys`, the constants that the
+    /// names in the registers are.
+    pub(super) fn record_of(&mut self, dst: u32, first: u32, keys: &[u32]) -> Result<(), String> {
+        let count = keys.len();
+        let number = if self.cold() || count > MOST || self.rules.has(Rules::NIL_REMOVES) { None } else { self.build.literal(keys) };
+        let Some(number) = number else { return self.call(Service::New, dst, first, count as u32, abi::OBJECT) };
+        let id = RECORD + count as u32;
+        let helper = self.build.reference(&mut self.b, &mut self.refs, id, signature(), |build, sig| {
+            let mut f = Function::new("record", sig.clone());
+            let mut b = FunctionBuilder::new(&mut f);
+            let clear = build.service(&mut b, &mut Refs::new(), Service::Clear)?;
+            emit_record(&mut b, clear, count);
+            b.finish();
+            build.module.define_local(id, &f, &[0, 1], &[], 0, true)
+        })?;
+        let args = [self.ctx, self.base, self.int(dst), self.int(first), self.int(number)];
+        let made = self.b.call_fn(helper, &args)[0];
+        self.known.clear();
+        let other = self.b.create_block();
+        self.check(made, other);
+        self.or(other, |l| l.call(Service::New, dst, first, count as u32, abi::OBJECT | (number + 1) << abi::LITERAL_SHIFT))
+    }
+}
+
+fn emit_record(b: &mut FunctionBuilder<'_>, clear: FuncRef, count: usize) {
+    let field = |offset: usize| offset as i32;
+    let entry = b.create_entry_block();
+    let p = b.block_params(entry).to_vec();
+    let (ctx, regs, to, first, number) = (p[0], p[1], p[2], p[3], p[4]);
+    let miss = b.create_block();
+    let stack = b.load(MemKind::I64, ctx, 0);
+    let kept = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, literal_count)));
+    let number = b.convert(ConvOp::Uext, Type::I64, number);
+    let inside = b.icmp(IntCC::Ult, number, kept);
+    b.guard(inside, miss);
+    let records = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, literals)));
+    let record = b.scaled_addr(records, number, size_of::<abi::Birth>() as i64);
+    let image = b.load(MemKind::I64, record, field(offset_of!(abi::Birth, image)));
+    let zero = b.iconst(Type::I64, 0);
+    let any = b.icmp(IntCC::Ne, image, zero);
+    b.guard(any, miss);
+    let slot = births::take(b, record, miss);
+
+    // From here on nothing fails. The record is complete before what the register held goes, which can be a value.
+    births::fill(b, record, slot);
+    let pairs = births::word_at(b, regs, first);
+    for i in 0..count as i64 {
+        let from = b.iconst(Type::I64, (2 * i + 1) * i64::from(abi::WORD_BYTES));
+        let from = b.binary(Bin::Iadd, pairs, from);
+        let at = b.iconst(Type::I64, i64::from(abi::RECORD_FIELDS) + i * i64::from(abi::WORD_BYTES));
+        let at = b.binary(Bin::Iadd, slot, at);
+        let tag = borrowed::tag(b, from);
+        words::copy_into(b, from, tag, at);
+    }
+    let cell = births::word_at(b, regs, to);
+    direct::release(b, clear, ctx, regs, to, cell);
+    births::put_object(b, cell, slot);
+    let made = b.iconst(Type::I32, 1);
+    b.ret(&[made]);
+    b.switch_to_block(miss);
+    let none = b.iconst(Type::I32, 0);
+    b.ret(&[none]);
+}
+
+#[cfg(all(test, target_pointer_width = "64", target_endian = "little"))]
+mod tests {
+    use super::*;
+    use lumen_codegen::interp::{run, BufferEnv};
+
+    const STACK: usize = 64;
+    const REGS: usize = 384;
+    const HEAP: usize = 512;
+    const HELD: usize = 576;
+    const IMAGE: usize = 640;
+    const RECORDS: usize = 1024;
+    const SLOT: usize = 1536;
+    const END: usize = 2048;
+    /// Where the words past the head go, behind two values.
+    const REST: usize = abi::RECORD_FIELDS as usize + 32;
+    const NUMBER: u32 = 1;
+
+    fn put(m: &mut [u8], at: usize, value: u64) { m[at..at + 8].copy_from_slice(&value.to_le_bytes()); }
+    fn put32(m: &mut [u8], at: usize, value: u32) { m[at..at + 4].copy_from_slice(&value.to_le_bytes()); }
+    fn get(m: &[u8], at: usize) -> u64 { u64::from_le_bytes(m[at..at + 8].try_into().unwrap()) }
+    fn get32(m: &[u8], at: usize) -> u32 { u32::from_le_bytes(m[at..at + 4].try_into().unwrap()) }
+    fn record() -> usize { RECORDS + NUMBER as usize * size_of::<abi::Birth>() }
+
+    /// Two pairs from register 1 on, with a number and an object that has two owners, and one free slot.
+    fn memory() -> Vec<u8> {
+        let words = abi::Birth::HEAD as usize + 1;
+        assert!(IMAGE + words * 16 <= RECORDS && record() + size_of::<abi::Birth>() <= SLOT);
+        let mut m = vec![0; END];
+        put(&mut m, 0, STACK as u64);
+        put(&mut m, STACK + offset_of!(abi::CallStack, literals), RECORDS as u64);
+        put(&mut m, STACK + offset_of!(abi::CallStack, literal_count), 2);
+        for (r, tag, bits) in [(2, abi::NUM, 1.5f64.to_bits()), (4, abi::REF, HELD as u64)] {
+            put32(&mut m, REGS + r * 16, tag);
+            put(&mut m, REGS + r * 16 + 8, bits);
+        }
+        put32(&mut m, HELD, 2);
+        for (n, value) in [7, 9, SLOT as u64].into_iter().enumerate() { put(&mut m, HEAP + n * 8, value); }
+        put(&mut m, SLOT + abi::VIEW_OFFSET as usize, 0x77);
+        for n in 0..words { put(&mut m, IMAGE + n * 16, n as u64 + 100); }
+        put(&mut m, IMAGE, 1 | 1 << 32);
+        for (offset, value) in [
+            (offset_of!(abi::Birth, image), IMAGE), (offset_of!(abi::Birth, left), HEAP), (offset_of!(abi::Birth, due), HEAP + 8),
+            (offset_of!(abi::Birth, free), HEAP + 16), (offset_of!(abi::Birth, most), 3),
+        ] { put(&mut m, record() + offset, value as u64); }
+        put32(&mut m, record() + offset_of!(abi::Birth, at), REST as u32);
+        put32(&mut m, record() + offset_of!(abi::Birth, rest), 1);
+        m
+    }
+
+    fn make(mem: Vec<u8>, to: u64) -> (u64, Vec<u8>) {
+        let mut f = Function::new("record", signature());
+        let mut b = FunctionBuilder::new(&mut f);
+        let clear = b.func.import_function(Signature::new(vec![Type::I64, Type::I64, Type::I32, Type::I32, Type::I32, Type::I32], vec![Type::I32]), 1);
+        emit_record(&mut b, clear, 2);
+        b.finish();
+        lumen_codegen::verify::verify(&f).unwrap();
+        let mut env = BufferEnv { mem };
+        let made = run(&f, &mut env, &[0, REGS as u64, to, 1, u64::from(NUMBER)]).unwrap()[0];
+        (made, env.mem)
+    }
+
+    #[test]
+    fn a_record_is_the_image_with_its_own_values() {
+        // Also into the register of a value, which the record then holds.
+        for to in [0, 4] {
+            let (made, m) = make(memory(), to);
+            assert_eq!(made, 1);
+            assert_eq!((get(&m, HEAP), get(&m, HEAP + 16)), (6, 0x77));
+            assert_eq!((get(&m, SLOT), get(&m, SLOT + REST)), (1 | 1 << 32, 110));
+            let values = SLOT + abi::RECORD_FIELDS as usize;
+            assert_eq!((get32(&m, values), get(&m, values + 8)), (abi::NUM, 1.5f64.to_bits()));
+            assert_eq!((get32(&m, values + 16), get(&m, values + 24)), (abi::REF, HELD as u64));
+            assert_eq!(get32(&m, HELD), if to == 4 { 2 } else { 3 });
+            let at = REGS + to as usize * 16;
+            assert_eq!((get32(&m, at), get(&m, at + 8)), (abi::REF, SLOT as u64));
+        }
+    }
+
+    #[test]
+    fn without_an_image_or_a_slot_nothing_changes() {
+        for (at, value) in [
+            (STACK + offset_of!(abi::CallStack, literal_count), 1), (record() + offset_of!(abi::Birth, image), 0),
+            (HEAP + 16, 0), (HEAP, 1), (record() + offset_of!(abi::Birth, most), 2),
+        ] {
+            let mut m = memory();
+            put(&mut m, at, value);
+            assert_eq!(make(m.clone(), 0), (0, m), "{at}");
+        }
+    }
+}

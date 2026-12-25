@@ -1,0 +1,102 @@
+//! Array patterns take values from lists, texts, Maps, Sets and iterators as the protocol does, also where no
+//! iterator is made for it.
+
+#[path = "support/tiers.rs"]
+mod tiers;
+use tiers::check;
+
+#[test]
+fn first_values_of_what_the_language_goes_over() {
+    check(
+        "const out = [];
+         const l = [1, 2, 3], m = new Map([['a', 1], ['b', 2]]), s = new Set([7, 8, 9]);
+         (function () { let r; for (let i = 0; i < 1500; i++) { const [a, b] = m, [c] = s, [d, e] = m.keys(), [f] = m.values(), [g, h] = l.entries(), [j, k] = l.keys(), [n, , o] = l.values(), [p, q, t, u] = l; r = [a, b, c, d, e, f, g, h, j, k, n, o, p, q, t, u].join(); } out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) { const [a, b] = 'xyz', [c, d] = new Uint8Array([4]), [e] = new Map(), [f] = [].values(), [g] = new Set().entries(); r = [a, b, c, d, e, f, g].join(); } out.push(r); })();
+         out.join('  ')",
+        "a,1,b,2,7,a,b,1,0,1,1,2,0,1,1,3,1,2,3,  x,y,4,,,,",
+    );
+}
+
+/// An iterator that a pattern took values from goes on behind them, and stays done once it was.
+#[test]
+fn iterators_go_on_behind_the_values() {
+    check(
+        "const out = [];
+         const l = [1, 2, 3], m = new Map([['a', 1], ['b', 2]]);
+         (function () { let r; for (let i = 0; i < 1500; i++) { const it = m.entries(), [x] = it, y = it.next(), li = l.values(), [z] = li, w = li.next().value, [v, u] = li; r = [x[0], y.value[0], z, w, v, u, li.next().done].join(); } out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) { const g = [1], gi = g.values(), [a, b] = gi, s = new Set([1]), si = s.values(), [c, d] = si; g.push(5); s.add(2); r = [a, b, c, d, gi.next().done, si.next().done].join(); } out.push(r); })();
+         out.join('  ')",
+        "a,b,1,2,3,,true  1,,1,,true,true",
+    );
+}
+
+#[test]
+fn what_is_left_goes_to_a_list() {
+    check(
+        "const out = [];
+         const l = [1, 2, 3], m = new Map([['a', 1], ['b', 2]]), s = new Set([7, 8, 9]);
+         (function () { let r; for (let i = 0; i < 1500; i++) { const [a, ...r1] = l, [b, ...r2] = m, [c, ...r3] = s.values(), [d, ...r4] = l.entries(), [e, ...r5] = 'xyz', [...r6] = new Uint8Array([4, 5]), [f, g, h, k, ...r7] = l; r1.push(9); r = [r1, r2, r3, r4, r5, r6, r7.length, l.length, a, b, c, d, e].join('|'); } out.push(r); })();
+         out.join('  ')",
+        "2,3,9|b,2|8,9|1,2,2,3|y,z|4,5|0|3|1|a,1|7|0,1|x",
+    );
+}
+
+/// An iterator of the program is closed once when it was not done, and not when it was or failed.
+#[test]
+fn iterators_of_the_program_are_closed_as_ever() {
+    check(
+        "const out = [];
+         let closed = 0;
+         const user = (n, fails) => { let k = 0; return { [Symbol.iterator]() { return this; }, next() { if (k === fails) throw 'x'; return k < n ? { value: k++, done: false } : { value: undefined, done: true }; }, return() { closed++; return {}; } }; };
+         (function () { let r; for (let i = 0; i < 1500; i++) { closed = 0; const [a, b] = user(5), c1 = closed, [c, d] = user(1), c2 = closed, [e, ...f] = user(3), c3 = closed; r = [a, b, c1, c, d, c2, e, f.length, c3].join(); } out.push(r); })();
+         (function () { let r; for (let i = 0; i < 1500; i++) { closed = 0; try { const [a, ...b] = user(5, 2); r = b.length; } catch (e) { r = e + closed; } } out.push(r); })();
+         (function () { function* g() { try { yield 1; yield 2; yield 3; } finally { closed++; } } let r; for (let i = 0; i < 1500; i++) { closed = 0; const [a] = g(), c1 = closed, [b, ...c] = g(); r = [a, c1, b, c.join('-'), closed].join(); } out.push(r); })();
+         out.join('  ')",
+        "0,1,1,0,,1,0,2,1  x0  1,1,1,2-3,2",
+    );
+}
+
+/// What the program changes of the iterators of the language shows.
+#[test]
+fn changed_iterators_are_asked() {
+    check(
+        "const out = [];
+         const ap = Object.getPrototypeOf([][Symbol.iterator]()), mp = Object.getPrototypeOf(new Map().entries()), m = new Map([['a', 1]]);
+         (function () {
+             let n = 0, r;
+             const first = l => { const [a] = l, [b] = m, [c] = l.values(); return a + b[1] + c; };
+             for (let i = 0; i < 1500; i++) r = first([1, 2]);
+             ap.return = mp.return = function () { n++; return {}; };
+             r += first([1, 2]); r += '|' + n;
+             delete ap.return; delete mp.return;
+             r += '|' + first([1, 2]) + '|' + n;
+             out.push(r);
+         })();
+         (function () {
+             const h = [, 2], both = () => { const [a, b] = h, [c, ...d] = h; return [a, b, c, d].join(); };
+             let r;
+             for (let i = 0; i < 1500; i++) r = both();
+             Array.prototype[0] = 'p'; r += '|' + both(); delete Array.prototype[0];
+             out.push(r);
+         })();
+         (function () {
+             const both = l => { const [a] = l, [b, ...c] = l; return [a, b, c].join(); };
+             let r;
+             for (let i = 0; i < 1500; i++) r = both([1, 2, 3]);
+             const next = ap.next;
+             ap.next = function () { const s = next.call(this); if (!s.done) s.value *= 10; return s; };
+             r += '|' + both([1, 2, 3]);
+             ap.next = next;
+             out.push(r + '|' + both([1, 2, 3]));
+         })();
+         (function () {
+             const both = l => { const [a, b] = l, [c, ...d] = l; return [a, b, c, d.length].join(); };
+             let r;
+             for (let i = 0; i < 1500; i++) r = both([1, 2, 3]);
+             const own = [1, 2, 3]; own[Symbol.iterator] = function* () { yield 'o'; };
+             out.push(r + '|' + both(own));
+         })();
+         out.join('  ')",
+        "6|3|3|3  ,2,,2|p,2,p,2  1,1,2,3|10,10,20,30|1,1,2,3  1,2,1,2|o,,o,0",
+    );
+}

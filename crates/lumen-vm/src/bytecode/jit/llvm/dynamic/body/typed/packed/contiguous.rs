@@ -685,7 +685,7 @@ mod tests {
 
     fn example() -> Typed {
         let node = (0, 0);
-        Typed { counts: Default::default(), elements: Default::default(), expected: Default::default(), whole: Default::default(), loans: Default::default(), straight: Default::default(), busy: Default::default(), lends: false, spans: Default::default(),
+        Typed { counts: Default::default(), elements: Default::default(), expected: Default::default(), whole: Default::default(), loans: Default::default(), fields: Default::default(), shapes: Default::default(), straight: Default::default(), busy: Default::default(), lends: false, spans: Default::default(),
             acts: BTreeMap::from([
                 (0, vec![Act::IfCmp { op: CmpOp::Lt, x: 0, y: 1, when: false, to: 7 }]),
                 (1, vec![Act::Arith(Arith::Add, 4, 0, Rhs::Reg(2))]),

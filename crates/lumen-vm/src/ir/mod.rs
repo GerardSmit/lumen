@@ -11,9 +11,15 @@ pub(crate) mod arguments;
 mod assigned;
 #[cfg(feature = "aot-dynamic-lowering")]
 pub(crate) mod attempts;
+#[cfg(feature = "aot-dynamic-lowering")]
+mod joins;
+#[cfg(feature = "aot-dynamic-lowering")]
+pub(crate) mod branches;
 mod build;
 #[cfg(feature = "aot-dynamic-lowering")]
 pub(crate) mod classes;
+#[cfg(feature = "aot-dynamic-lowering")]
+pub(crate) mod copies;
 #[cfg(feature = "aot-dynamic-lowering")]
 pub(crate) mod cursors;
 pub mod encode;
@@ -22,6 +28,8 @@ mod exits;
 pub(crate) mod expect;
 pub(crate) mod fit;
 mod generators;
+#[cfg(feature = "aot-dynamic-lowering")]
+pub(crate) mod natives;
 #[cfg(feature = "aot-dynamic-lowering")]
 pub(crate) mod inline;
 mod flow;

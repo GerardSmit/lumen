@@ -340,6 +340,8 @@ pub enum Op {
     /// that a construction does, or, without `asks`, where that function asks for the class: whoever calls it has to
     /// tell it then. An output may always answer nil.
     Instance { dst: Reg, init: Reg, class: Reg, asks: bool },
+    /// Whether [`Op::FindAccessor`] gives a closure of `function`, as a bool. An output may always answer false.
+    HasAccessor { dst: Reg, on: Reg, name: Const, setter: bool, function: FuncId },
     /// The function that [`Op::Initialize`] of `class` and `member` runs, for a call with the object as its receiver.
     /// Nil where it asks for the class, or where nothing is known. An output may always answer nil.
     FindInitializer { dst: Reg, class: Reg, member: Const },
@@ -445,7 +447,7 @@ pub enum Op {
 pub fn attempted(id: Intrinsic) -> Option<usize> {
     use Intrinsic as I;
     match id {
-        I::ListPop => Some(0),
+        I::ListPop | I::MapClear => Some(0),
         I::ListPush | I::TextUnitAt | I::MapGet | I::MapHas | I::MapDelete | I::SetAdd => Some(1),
         I::MapSet => Some(2),
         _ => None,
@@ -571,7 +573,7 @@ impl Op {
             Self::Construct { dst, class, args } => { f(*class, false); all(f, args); f(*dst, true); }
             Self::FindInitializer { dst, class, .. } => { f(*class, false); f(*dst, true); }
             Self::Instance { dst, init, class, .. } => { f(*class, false); f(*dst, true); f(*init, true); }
-            Self::FindAccessor { dst, on, .. } => { f(*on, false); f(*dst, true); }
+            Self::FindAccessor { dst, on, .. } | Self::HasAccessor { dst, on, .. } => { f(*on, false); f(*dst, true); }
             Self::Initialize { ran, class, object, target, args, .. } => {
                 all(f, &[*class, *object, *target]);
                 all(f, args);

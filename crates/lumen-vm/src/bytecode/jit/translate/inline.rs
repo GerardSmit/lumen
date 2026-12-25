@@ -1927,6 +1927,19 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             if let Some((seq, (first, count, src))) = L::JIT_SEQUENCE.and_then(|seq| (seq.unpack)(&i).map(|to| (seq, to))) {
                 let host = self.host?;
                 let v = self.read(body, s, src as usize)?;
+                if let Some((over, from)) = self.stretch.unmade_loop(v) {
+                    // The values come from what it goes over: nothing may ask later how far it got.
+                    let mut gone = analyze::RegSet::default();
+                    gone.range(first as usize, first as usize + count as usize);
+                    let live = self.live_past(body, (at, at + i.len as usize), gone);
+                    if self.stretch.wide() || self.places(body, s, &live, On::Here, &[]).iter().any(|&x| s.now(x).is_none_or(|x| x.same(v))) {
+                        return None;
+                    }
+                    (seq.usual_entries)(&mut self.fb, host, &mut self.pins, bail)?;
+                    (seq.closes)(&mut self.fb, host, &mut self.pins, bail)?;
+                    self.unpack_unmade(s, over, from, first as usize, count as usize, bail)?;
+                    return Some(Flow::Next);
+                }
                 self.steps_by_index(&seq, host, v, bail)?;
                 (seq.closes)(&mut self.fb, host, &mut self.pins, bail)?;
                 let made = if let Iv::Rec(r) = v { Some(self.stretch.records[r].fields.clone()) } else { None };

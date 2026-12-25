@@ -95,8 +95,7 @@ impl Lower<'_, '_, '_> {
         let ask = |l: &mut Self| l.call(service, dst, it, has, at + 1);
         if self.cold() || dst == has || dst == it || has == it { return ask(self); }
         let fused = self.fused.get(&(self.state, self.pc)).cloned();
-        let [slow, past, done] = std::array::from_fn(|_| self.b.create_block());
-        let other = if split { self.b.create_block() } else { slow };
+        let [slow, past, done, other] = std::array::from_fn(|_| self.b.create_block());
         let view = item_view(&mut self.b, self.base, it, other);
         // A cursor counts physical positions even in a one-based language.
         let index = self.bits(MemKind::I64, at);
@@ -136,14 +135,19 @@ impl Lower<'_, '_, '_> {
                 self.b.jump(done, &[]);
             }
         }
+        self.b.switch_to_block(other);
+        self.known.clear();
+        // The value is taken apart where it is.
+        let whole = fused.map(|f| Fused { own: None, ..f });
         if split {
-            self.b.switch_to_block(other);
-            self.known.clear();
-            self.next_position(dst, it, at, slow)?;
-            // The value is taken apart where it is.
-            let whole = fused.map(|f| Fused { own: None, ..f });
+            let entries = self.b.create_block();
+            self.next_position(dst, it, at, entries)?;
             self.stepped(whole.as_ref(), has, None, done)?;
+            self.b.switch_to_block(entries);
+            self.known.clear();
         }
+        self.next_entry(split, dst, it, at, slow)?;
+        self.stepped(whole.as_ref(), has, None, done)?;
         self.b.switch_to_block(slow);
         self.known.clear();
         ask(self)?;
@@ -174,6 +178,33 @@ impl Lower<'_, '_, '_> {
         let one = self.b.iconst(Type::I64, 1);
         let next = self.b.binary(Bin::Iadd, index, one);
         self.b.store(MemKind::I64, self.base, next, (at * abi::WORD_BYTES + abi::BITS_OFFSET) as i32);
+    }
+
+    /// A step over the entries of a map or set. What it gives, or the parts of a pair when `split`, is stored at
+    /// once. The end, a change that is an error and an accessor are left to `slow`.
+    fn next_entry(&mut self, split: bool, dst: u32, it: u32, at: u32, slow: Block) -> Result<(), String> {
+        const KINDS: u32 = 0xff_ffff;
+        let word = borrowed::word(&mut self.b, self.base, it);
+        borrowed::require(&mut self.b, word, abi::REF, slow);
+        let aux = self.b.load(MemKind::I32, word, abi::AUX_OFFSET as i32);
+        let (mask, marker) = (self.int(KINDS), self.int(abi::FRAME_POSITIONS & KINDS));
+        let kind = self.b.binary(Bin::Band, aux, mask);
+        let marked = self.b.icmp(IntCC::Eq, kind, marker);
+        self.check(marked, slow);
+        self.record_rules()?;
+        let places = borrowed::word(&mut self.b, self.base, at);
+        let parts = at + abi::ITERATOR_WORDS;
+        let first = borrowed::word(&mut self.b, self.base, if split { parts } else { dst });
+        let zero = self.b.iconst(Type::I64, 0);
+        let second = if split { borrowed::word(&mut self.b, self.base, parts + 1) } else { zero };
+        let step = self.build.host(&mut self.b, &mut self.refs, Host::EntryNext)?;
+        let ran = self.b.call_fn(step, &[self.ctx, word, places, first, second])[0];
+        let none = self.int(0);
+        let ran = self.b.icmp(IntCC::Ne, ran, none);
+        self.check(ran, slow);
+        self.known.clear();
+        if split { self.store(dst, abi::HOLE, MemKind::I64, zero)?; }
+        Ok(())
     }
 
     /// A step over the positions of a list that is taken apart: see [`abi::Service::NextPair`].

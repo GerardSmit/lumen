@@ -107,7 +107,6 @@ impl Props {
     }
 
     /// [`Props::try_extend_elements`] with copies of `run`, which has no holes: whether they are there now.
-    #[cfg(feature = "jit")]
     pub(crate) fn extend_packed(&mut self, n: u32, run: &[crate::value::PackedValue]) -> bool {
         if self.has_far.get() || !self.elem_mode.get() {
             return false;

@@ -50,11 +50,13 @@ impl Typed {
             if !(around.warm)(pc) || !(around.windows)(pc).is_empty() || self.acts.get(&pc).is_none_or(|a| a.len() != 1) { return false; }
             match &f.code[pc].op {
                 ir::Op::GetField { .. } => (around.fields)(pc) && !self.counts.contains(&pc),
+                ir::Op::SetField { .. } => (around.fields)(pc) && super::fields::replaces(f, pc),
                 ir::Op::GetIndex { .. } => self.elements.contains_key(&pc) && pc + 1 < f.code.len(),
                 ir::Op::Branch { .. } => true,
                 _ => false,
             }
         }).collect();
+        self.find_fields(f);
         self.busy = (0..f.code.len()).filter(|&pc| !(around.windows)(pc).is_empty()).collect();
         // Control comes there from the general body, too, which has owners in registers.
         let heads: BTreeSet<usize> = self.acts.iter().flat_map(|(&pc, acts)| acts.iter().filter_map(target).filter(move |&to| to <= pc)).collect();
@@ -62,30 +64,35 @@ impl Typed {
         let first = (self.first, 0);
         let mut held = BTreeMap::from([(first, (0..f.regs).map(|r| r < inputs).collect::<Vec<bool>>())]);
         let mut loans = BTreeMap::from([(first, Loans::new())]);
+        let mut shapes = BTreeMap::from([(first, Loans::new())]);
         let mut work = BTreeSet::from([first]);
         while let Some(node) = work.pop_first() {
             let (state, pc) = (self.nodes[&node].0, node.1);
             let Some(entering) = self.states.get(&node) else { continue };
             let (mut regs, mut row, mut lent) = (entering.clone(), held[&node].clone(), loans[&node].clone());
+            let mut shaped = shapes[&node].clone();
             let (mut edges, mut live, mut committed) = (Vec::new(), true, false);
             // A window sees the registers of the activation alone.
-            for to in (around.windows)(pc) { edges.push(((state, to), vec![true; f.regs], Loans::new())); }
-            if !(around.windows)(pc).is_empty() { give(&mut lent, &mut row); }
+            for to in (around.windows)(pc) { edges.push(((state, to), vec![true; f.regs], Loans::new(), Loans::new())); }
+            if !(around.windows)(pc).is_empty() { give(&mut lent, &mut row); shaped.clear(); }
             let policy = self.policy_at(pc);
             for act in &self.acts[&pc] {
                 let before = regs.clone();
                 let native = policy.apply(act, &mut regs, &self.live[&pc], &mut committed, &|r| self.clean.at(pc, r as usize)).is_some();
                 let plan = self.plan(node, act, &before, native, &row, &lent);
                 self.follow(plan, act, &before, &regs, native, &mut row, &mut lent);
-                edges.extend(target(act).map(|to| ((state, to), row.clone(), lent.clone())));
+                self.follow_shapes(plan, act, pc, &before, native, &mut shaped);
+                edges.extend(target(act).map(|to| ((state, to), row.clone(), lent.clone(), shaped.clone())));
                 if matches!(act, Act::Goto(_) | Act::Return(_) | Act::Leave(_)) { live = false; break; }
             }
-            if live && self.acts.contains_key(&(pc + 1)) { edges.push(((state, pc + 1), row, lent)); }
-            for (to, row, mut lent) in edges {
+            if live && self.acts.contains_key(&(pc + 1)) { edges.push(((state, pc + 1), row, lent, shaped)); }
+            for (to, row, mut lent, mut shaped) in edges {
                 if Some(to) == self.end || !self.states.contains_key(&to) { continue; }
                 let Some(live) = self.live.get(&to.1) else { continue };
                 lent.retain(|r| live.contains(r));
+                shaped.retain(|r| live.contains(r));
                 let mut row = row;
+                if heads.contains(&to.1) { shaped.clear(); }
                 if heads.contains(&to.1) { for r in std::mem::take(&mut lent) { row[r as usize] = true; } }
                 let mut changed = false;
                 match (held.get_mut(&to), loans.get_mut(&to)) {
@@ -99,6 +106,10 @@ impl Typed {
                     }
                     _ => { held.insert(to, row); loans.insert(to, lent); changed = true; }
                 }
+                match shapes.get_mut(&to) {
+                    Some(all) => { let size = all.len(); all.retain(|r| shaped.contains(r)); changed |= all.len() != size; }
+                    None => { shapes.insert(to, shaped); }
+                }
                 if changed { work.insert(to); }
             }
         }
@@ -106,13 +117,16 @@ impl Typed {
         for (&node, regs) in &self.states {
             if self.straight.contains(&node.1) && self.reads_straight(node.1, regs) { self.falls_back.insert(node); }
         }
-        (self.held, self.loans) = (held, loans);
+        (self.held, self.loans, self.shapes) = (held, loans, shapes);
         self.lends = true;
     }
 
     /// Whether the instruction is lowered with one way only.
     pub(super) fn reads_straight(&self, pc: usize, before: &Regs) -> bool {
         if !self.straight.contains(&pc) { return false; }
+        if let Some(&(on, Some(src))) = self.fields.get(&pc) {
+            return before.get(&on).is_none_or(|k| k.ty().is_none()) && super::fields::storable(before.get(&src).copied());
+        }
         match &self.acts[&pc][0] {
             Act::Effect { .. } => self.elements.get(&pc).is_none_or(|(_, key)| before.get(key).copied().is_some_and(numeric)),
             Act::Lookup { receiver: None, .. } => true,
@@ -129,6 +143,10 @@ impl Typed {
         let unread = |reads: &[u32]| reads.iter().all(|r| !lent.contains(r));
         if single && self.reads_straight(pc, before) {
             if matches!(act, Act::If { .. }) { return Plan::Keep; }
+            if let Some((_, Some(src))) = self.fields.get(&pc) {
+                // A number takes the place of something without an owner, or the store leaves for the general body.
+                return if before.get(src) == Some(&Kind::Num) { Plan::Keep } else { Plan::Late };
+            }
             let Some(dst) = uses(act, before, false).and_then(|u| u.writes.first().copied()) else { return Plan::End };
             return match (self.expected.contains(&pc), free(dst)) {
                 (true, true) => Plan::Keep,
@@ -197,39 +215,27 @@ impl Typed {
 }
 
 impl Lower<'_, '_, '_> {
-    /// Carry out a read that has one way only, see [`Typed::reads_straight`].
-    pub(super) fn straight(&mut self, t: &Typed, act: &Act, before: &Regs, bail: Block, skipped: &mut BTreeSet<u32>) -> Result<(), String> {
+    /// Carry out what has one way only, see [`Typed::reads_straight`]. With `had` the object of the field is known.
+    pub(super) fn straight(&mut self, t: &Typed, act: &Act, before: &Regs, had: bool, bail: Block, skipped: &mut BTreeSet<u32>) -> Result<(), String> {
+        if let Some(&(on, Some(src))) = t.fields.get(&self.pc) { return self.straight_store(t, (on, src), before, had, bail); }
         if let Act::If { test, when, to } = act {
             let v = self.straight_truth(*test, bail)?;
             return self.branch(v, *when, *to);
         }
         let dst = uses(act, before, false).and_then(|u| u.writes.first().copied()).ok_or("a read without a result")?;
-        let at = if let Some(&(on, key)) = t.elements.get(&self.pc) {
+        let number = t.expected.contains(&self.pc);
+        let word = if let Some(&(on, key)) = t.elements.get(&self.pc) {
             let kind = if self.overlay()?.whole.contains(&key) { Kind::Int } else { before[&key] };
             let key = self.numbers(bail)?.get(key, kind.ty().ok_or("an index without a type")?);
             let index = index_word(&mut self.b, (key, kind), bail);
             let index = self.element_position(index, self.rules.index(), bail);
-            self.element_address(on, index, bail)?
+            self.element_word(on, index, number, bail)?
         } else {
-            let ir::Op::GetField { on, .. } = self.f.code[self.pc].op else { return Err("no field read".into()) };
-            let site = self.build.field_site(self.unit, self.pc);
-            self.cached_slot(on as u32, site, false, bail)
+            let &(on, _) = t.fields.get(&self.pc).ok_or("no field read")?;
+            let at = self.straight_slot(on, had, false, bail)?;
+            self.present_word(at, number, bail)
         };
         self.overlay()?.whole.remove(&dst);
-        let number = t.expected.contains(&self.pc);
-        let word = if number {
-            let (tag, expected) = (self.b.load(MemKind::I32, at, abi::TAG_OFFSET as i32), self.int(abi::NUM));
-            let fits = self.b.icmp(IntCC::Eq, tag, expected);
-            self.b.guard(fits, bail);
-            let v = self.b.load(MemKind::F64, at, abi::BITS_OFFSET as i32);
-            (v, v)
-        } else {
-            let head = self.b.load(MemKind::I64, at, abi::TAG_OFFSET as i32);
-            let (tag, hole) = (self.b.convert(ConvOp::Wrap, Type::I32, head), self.int(abi::HOLE));
-            let present = self.b.icmp(IntCC::Ne, tag, hole);
-            self.b.guard(present, bail);
-            (head, self.b.load(MemKind::I64, at, abi::BITS_OFFSET as i32))
-        };
         if self.overlay()?.late { let live = &t.live[&self.pc]; self.give_owners(|r| live.contains(&r))?; }
         if t.vacant((self.state, self.pc), dst) {
             skipped.insert(dst);
@@ -239,6 +245,23 @@ impl Lower<'_, '_, '_> {
         }
         if number { self.numbers(bail)?.set(dst, word.0, Type::F64); return Ok(()); }
         self.lend(dst, word)
+    }
+
+    /// The two halves of the word at an address, or the number in it twice. Control goes to `bail` for a hole, and for
+    /// anything else than the number.
+    pub(super) fn present_word(&mut self, at: Value, number: bool, bail: Block) -> (Value, Value) {
+        if number {
+            let (tag, expected) = (self.b.load(MemKind::I32, at, abi::TAG_OFFSET as i32), self.int(abi::NUM));
+            let fits = self.b.icmp(IntCC::Eq, tag, expected);
+            self.b.guard(fits, bail);
+            let v = self.b.load(MemKind::F64, at, abi::BITS_OFFSET as i32);
+            return (v, v);
+        }
+        let head = self.b.load(MemKind::I64, at, abi::TAG_OFFSET as i32);
+        let (tag, hole) = (self.b.convert(ConvOp::Wrap, Type::I32, head), self.int(abi::HOLE));
+        let present = self.b.icmp(IntCC::Ne, tag, hole);
+        self.b.guard(present, bail);
+        (head, self.b.load(MemKind::I64, at, abi::BITS_OFFSET as i32))
     }
 
     /// The word of a loan, when the register is one here.
