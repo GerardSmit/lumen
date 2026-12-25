@@ -252,7 +252,7 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
     if let Some(t) = &mut typed {
         let types = &build.types[unit as usize];
         let (large, once) = (p.code.len() > LARGE, p.params == 0 && p.captures == 0 && build.ir.init.contains(&(unit as usize)));
-        t.find_loans(p, &typed::Around {
+        let around = typed::Around {
             windows: &|pc| {
                 let next = [scans.get(&pc).map(|p| p.call + 1), numeric.get(&pc).map(|p| p.pack.next), sites.get(&(unit, pc)).and_then(twin::Site::continuation)];
                 let some = scans.contains_key(&pc) || numeric.contains_key(&pc) || sites.contains_key(&(unit, pc));
@@ -265,7 +265,9 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
                 _ => false,
             },
             warm: &|pc| !(large || once) || loops.iter().any(|&(from, to)| (from..=to).contains(&pc)),
-        });
+        };
+        t.find_loans(p, &around);
+        t.find_spans(p, build.ir, &around);
         leaders.extend(t.fallbacks());
     }
     let blocks = leaders.into_iter().map(|node| (node, b.create_block())).collect();

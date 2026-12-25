@@ -209,9 +209,7 @@ impl Lower<'_, '_, '_> {
             let key = self.numbers(bail)?.get(key, kind.ty().ok_or("an index without a type")?);
             let index = index_word(&mut self.b, (key, kind), bail);
             let index = self.element_position(index, self.rules.index(), bail);
-            let view = self.view(on, bail);
-            self.even(view, true, bail);
-            self.word_element(view, index, false, bail)
+            self.element_address(on, index, bail)?
         } else {
             let ir::Op::GetField { on, .. } = self.f.code[self.pc].op else { return Err("no field read".into()) };
             let site = self.build.field_site(self.unit, self.pc);

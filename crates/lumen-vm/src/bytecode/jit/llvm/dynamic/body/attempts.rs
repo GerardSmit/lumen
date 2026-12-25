@@ -40,7 +40,17 @@ impl Lower<'_, '_, '_> {
                 I::TextUnitAt => {
                     let at = self.index_of(arg(0), miss);
                     let on = self.word_of(a.on);
-                    let unit = super::super::native::checked_unit(&mut self.b, on, at, self.rules, miss);
+                    let known = self.spanned_unit(at)?;
+                    let done = self.b.create_block();
+                    let unit = self.b.append_block_param(done, Type::I64);
+                    if let Some((found, slow)) = known {
+                        self.b.jump(done, &[found]);
+                        self.b.switch_to_block(slow);
+                        self.b.mark_cold();
+                    }
+                    let found = super::super::native::checked_unit(&mut self.b, on, at, self.rules, miss);
+                    self.b.jump(done, &[found]);
+                    self.b.switch_to_block(done);
                     self.count_result(a.dst, unit)?;
                 }
                 I::MapGet => {
