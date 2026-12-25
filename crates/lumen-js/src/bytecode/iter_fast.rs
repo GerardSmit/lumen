@@ -182,6 +182,11 @@ fn coll_return_absent(i: &Interp, ip: &Gc) -> bool {
         && i.array_iter_return_absent()
 }
 
+/// Whether closing the iterator `o`, which has no property of its own that the program gave it, has nothing to call.
+pub(crate) fn iterator_closes_free(i: &Interp, o: &Gc) -> bool {
+    o.try_borrow().is_ok_and(|b| b.proto.as_ref().is_some_and(|ip| coll_return_absent(i, ip)))
+}
+
 /// Whether leaving a loop at the position `at` in `over` early has nothing to call.
 pub(crate) fn closes_free(i: &Interp, over: &Value, at: f64) -> bool {
     if at >= 0.0 {

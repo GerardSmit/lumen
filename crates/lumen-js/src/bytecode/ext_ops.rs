@@ -13,7 +13,6 @@ pub(crate) fn append_one(ao: &crate::value::Gc, v: Value) {
 }
 
 /// Append copies of `run`, which has no holes, to the array literal `ao`: whether that was all it took.
-#[cfg(feature = "jit")]
 pub(crate) fn append_run(ao: &crate::value::Gc, run: &[crate::value::PackedValue]) -> bool {
     let mut o = ao.borrow_mut();
     let n = match o.props.get("length").map(|p| p.value()) {

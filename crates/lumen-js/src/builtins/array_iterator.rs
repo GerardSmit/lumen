@@ -113,6 +113,25 @@ pub(crate) fn loop_over(i: &Interp, o: &crate::value::Gc) -> Option<(Value, Valu
     plain.then(|| (target, Value::Num(index as f64 + more)))
 }
 
+/// Whether [`left_at`] can change the iterator `o`.
+#[cfg(feature = "jit")]
+pub(crate) fn may_move(o: &crate::value::Gc) -> bool {
+    let b = o.borrow();
+    ["__ai_target", "__ai_index"].iter().all(|name| b.props.get(name).is_some_and(|p| !p.accessor() && p.writable()))
+}
+
+/// Have the iterator `o`, one that [`loop_over`] knows, go on at the `position` of a loop, or be done where that
+/// is none.
+pub(crate) fn left_at(o: &crate::value::Gc, position: &Value) {
+    let (name, now) = match position {
+        Value::Num(at) => ("__ai_index", Value::Num(place_of(*at).0)),
+        _ => ("__ai_target", Value::Undefined),
+    };
+    if let Some(mut p) = o.borrow_mut().props.get_mut(name) {
+        p.set_value(now);
+    }
+}
+
 /// What the position of a loop has more than the index, by the kind of iterator.
 pub(crate) const MORE: [f64; 3] = [0.0, lumen_vm::bytecode::PLACE, lumen_vm::bytecode::PLACED];
 
