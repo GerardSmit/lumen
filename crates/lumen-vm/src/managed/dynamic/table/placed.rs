@@ -21,6 +21,7 @@ const FIELDS_AT: usize = abi::RECORD_FIELDS as usize;
 const PLAIN: usize = inline::slots::<Payload>().len();
 
 const _: () = {
+    assert!(core::mem::offset_of!(Table, direct) == 0);
     assert!(size_of::<GcBox<Payload>>() <= FIELDS_AT);
     assert!(FIELDS_AT.is_multiple_of(core::mem::align_of::<Value>()) && FIELDS_AT.is_multiple_of(core::mem::align_of::<Table>()));
     assert!(size_of::<Value>().is_multiple_of(core::mem::align_of::<Table>()));

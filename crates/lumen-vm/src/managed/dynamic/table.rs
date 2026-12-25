@@ -109,16 +109,33 @@ impl core::ops::DerefMut for Table {
     fn deref_mut(&mut self) -> &mut Rest { &mut self.rest }
 }
 
+/// What compiled code follows comes first, next to the fields in the slot of the object.
+#[repr(C)]
 pub struct Table {
-    pub kind: u32,
+    direct: abi::Direct,
+    /// The fixed fields of an instance of a class with a layout. On such a class it only holds the shape its instances get.
+    fixed: Option<Fixed>,
+    /// The prototype of an object, the first base of a class, or the
+    /// metatable of a map.
+    pub proto: Value,
     /// Elements of lists, tuples and value types, and the dense array part of
     /// a map whose keys count from one.
     pub items: Items,
     map: Entries,
-    /// The prototype of an object, the first base of a class, or the
-    /// metatable of a map.
-    pub proto: Value,
     rest: RestBox,
+    /// The hooks, one bit each, this table was found not to hold as own fields since it last changed.
+    pub absent: core::cell::Cell<u64>,
+    /// The shape compiled code saw when `absent` was noted. A field added in place leads to
+    /// another one, which ends what was noted.
+    absent_at: core::cell::Cell<u64>,
+    /// For a class: where the construction of its instances was kept last, or `u32::MAX`.
+    pub(super) made: core::cell::Cell<u32>,
+    pub kind: u32,
+    /// Bits the program sets on a table: [`CLOSED`] and [`HAS_MEMBERS`].
+    pub flags: u8,
+    /// How [`Table::expose`] described the elements last, as `VIEW_` bits, for
+    /// [`Table::expose_items`].
+    view: u8,
     /// A map whose length is the number of elements of its array part, as the program's rules say.
     pub(super) counted: bool,
     /// A map whose array part grows by one more element at its end with no hook in the way, as the
@@ -127,25 +144,10 @@ pub struct Table {
     /// The table of the globals: every change to it counts in [`writes`], and compiled code
     /// stores in none of its fields.
     pub(super) scope: bool,
-    /// How [`Table::expose`] described the elements last, as `VIEW_` bits, for
-    /// [`Table::expose_items`].
-    view: u8,
-    /// Bits the program sets on a table: [`CLOSED`] and [`HAS_MEMBERS`].
-    pub flags: u8,
     /// No entry is named like a method of the library or a hook: found by a look at the keys, and kept
     /// while entries of other names come and go. See [`Context::t_quick_store`].
     #[cfg_attr(not(target_pointer_width = "64"), allow(dead_code))]
     pub(super) unnamed: bool,
-    /// The hooks, one bit each, this table was found not to hold as own fields since it last changed.
-    pub absent: core::cell::Cell<u64>,
-    /// The shape compiled code saw when `absent` was noted. A field added in place leads to
-    /// another one, which ends what was noted.
-    absent_at: core::cell::Cell<u64>,
-    /// For a class: where the construction of its instances was kept last, or `u32::MAX`.
-    pub(super) made: core::cell::Cell<u32>,
-    /// The fixed fields of an instance of a class with a layout. On such a class it only holds the shape its instances get.
-    fixed: Option<Fixed>,
-    direct: abi::Direct,
 }
 
 /// The entries of a table past its fields of a shape, apart until the first is added: most
