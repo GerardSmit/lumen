@@ -16,6 +16,8 @@ mod exits;
 pub(crate) mod expect;
 pub(crate) mod fit;
 mod generators;
+#[cfg(feature = "aot-dynamic-lowering")]
+pub(crate) mod inline;
 mod flow;
 pub mod infer;
 mod layout;
@@ -31,6 +33,7 @@ pub mod settled;
 pub mod sharing;
 mod spaces;
 mod specialize;
+mod splice;
 #[cfg(all(test, feature = "aot-dynamic-lowering"))]
 mod tests;
 mod verify;

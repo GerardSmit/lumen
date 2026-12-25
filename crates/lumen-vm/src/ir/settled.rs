@@ -284,6 +284,8 @@ pub fn module(m: &Module) -> Settled {
             }
         }
         for i in &f.code { if let Op::NewCell { dst, .. } = i.op { if let Some(cell) = captured.get_mut(&dst) { *cell = true; } } }
+        // A cell that comes out of a closure is that of its capture.
+        for i in &f.code { if let Op::CaptureOf { dst, cell: true, .. } = i.op { captured.insert(dst, true); } }
         for (&r, &cell) in &captured { all.uses(Place::Register(id, r), cell); }
         let start = if captured.values().any(|&cell| cell) { Start::of(f, &jumped) } else { Start::default() };
         for h in f.frame_handler.iter().map(|h| h.value).chain(f.code.iter().filter_map(|i| match i.op { Op::Enter { value, .. } => Some(value), _ => None })) {
@@ -300,6 +302,11 @@ pub fn module(m: &Module) -> Settled {
                         let from = match c { Capture::Reg(r) => Place::Register(id, *r), Capture::Outer(i) => Place::Capture(id, *i) };
                         all.same(Place::Capture(*function, index), from);
                     }
+                }
+                Op::CaptureOf { dst, function, index, cell: true, .. } => all.same(Place::Capture(*function, *index), Place::Register(id, *dst)),
+                Op::CaptureOf { dst, function, index, .. } => {
+                    all.uses(Place::Capture(*function, *index), false);
+                    if captured.contains_key(dst) { all.open(Place::Register(id, *dst)); }
                 }
                 Op::NewCell { dst, src } => {
                     if cell(dst) {

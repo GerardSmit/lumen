@@ -76,6 +76,9 @@ fn function(m: &Module, f: &Function) -> Result<(), String> {
                 if captures.len() > target.captures { return wrong(format!("{} captures for the {} of {}", captures.len(), target.captures, target.name)); }
                 if captures.iter().any(|c| matches!(c, Capture::Outer(n) if *n >= f.captures)) { return wrong("captures a missing capture".into()); }
             }
+            Op::IsClosure { function, .. } if *function >= m.functions.len() => return wrong(format!("missing function {function}")),
+            Op::CaptureOf { function, index, .. } if m.functions.get(*function).is_none_or(|g| *index >= g.captures) =>
+                return wrong(format!("capture {index} of function {function}")),
             Op::Unpack { count, how: Spread::Rest(n), .. } if n >= count => return wrong("collects the rest outside its registers".into()),
             Op::IterateAsync { .. } | Op::NextAsync { .. } | Op::CloseAsync { .. } if !f.traits.asynchronous =>
                 return wrong("iterates asynchronously in a function that is not asynchronous".into()),

@@ -66,7 +66,7 @@ fn testable(f: &Function, mut expects: Vec<Expected>) -> Vec<Expected> {
 }
 
 /// The instructions between a branch backwards and its target.
-fn looped(f: &Function) -> Vec<bool> {
+pub(super) fn looped(f: &Function) -> Vec<bool> {
     let mut looped = vec![false; f.code.len()];
     for (at, i) in f.code.iter().enumerate() {
         if let Some(to) = i.op.target().filter(|&to| to <= at) { looped[to..=at].fill(true); }
