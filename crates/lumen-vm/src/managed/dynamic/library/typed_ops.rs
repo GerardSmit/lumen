@@ -106,8 +106,20 @@ fn on_elements(ctx: &Context, id: Intrinsic, args: &[Value], info: Info) -> Res<
     }
 }
 
+/// Store `values` from element `at` on. Converting one can run code.
+fn write_values(ctx: &Context, info: &Info, at: usize, values: &[Value]) -> Res<()> {
+    if values.iter().all(|v| v.tag() == abi::NUM) && at + values.len() <= ctx.typed_count(info) {
+        let mut nums = Vec::new();
+        reserve(ctx, &mut nums, values.len())?;
+        nums.extend(values.iter().filter_map(Value::as_num));
+        if ctx.typed_numbers(&nums, info, at)? { return Ok(()); }
+    }
+    for (i, v) in values.iter().enumerate() { ctx.typed_write(info, at + i, v)?; }
+    Ok(())
+}
+
 fn store_all(ctx: &Context, info: &Info, values: &[Value], result: Value) -> Res<Value> {
-    for (i, v) in values.iter().enumerate() { ctx.typed_write(info, i, v)?; }
+    write_values(ctx, info, 0, values)?;
     Ok(result)
 }
 
@@ -198,7 +210,7 @@ pub(super) fn blank(ctx: &Context, like: &Info, len: usize) -> Res<Info> {
 
 pub(super) fn build(ctx: &Context, like: &Info, values: Vec<Value>) -> Res<Value> {
     let info = blank(ctx, like, values.len())?;
-    for (i, v) in values.iter().enumerate() { ctx.typed_write(&info, i, v)?; }
+    write_values(ctx, &info, 0, &values)?;
     ctx.typed_make(info)
 }
 
@@ -272,10 +284,28 @@ fn construct(ctx: &Context, args: &[Value]) -> Res<Value> {
     }
     if let Some(len) = lists::indexed_length(ctx, &source, true)? {
         let result = blank(ctx, &shell, len)?;
-        write_indexed(ctx, &result, 0, &source, len, &lists::Mapper::new(ctx, None, None)?)?;
+        if !write_numbers(ctx, &result, 0, &source, len)? {
+            write_indexed(ctx, &result, 0, &source, len, &lists::Mapper::new(ctx, None, None)?)?;
+        }
         return ctx.typed_make(result);
     }
     build(ctx, &shell, elements_of(ctx, &source)?)
+}
+
+/// Store the `len` elements of `source` in `out` at once, when they are numbers that no code can answer for:
+/// those of another view, or of a list that holds nothing else. False otherwise.
+fn write_numbers(ctx: &Context, out: &Info, start: usize, source: &Value, len: usize) -> Res<bool> {
+    if let Some(from) = ctx.typed_info(source) {
+        return if ctx.typed_count(&from) == len { ctx.typed_convert(&from, out, start, len) } else { Ok(false) };
+    }
+    let mut nums = Vec::new();
+    reserve(ctx, &mut nums, len)?;
+    let plain = source.read_table(|t| t.kind == abi::LIST && t.items.len() == len && t.items.iter().all(|v| {
+        nums.extend(v.as_num().filter(|_| v.tag() == abi::NUM));
+        v.tag() == abi::NUM
+    }));
+    if plain != Some(true) { return Ok(false); }
+    ctx.typed_numbers(&nums, out, start)
 }
 
 /// Fetch, optionally map and convert before the next property read.
@@ -377,16 +407,18 @@ fn set(ctx: &Context, args: &[Value]) -> Res<Value> {
     let at = count(ctx, place(ctx, args, 2)?.unwrap_or(0))?;
     let source = arg(args, 1);
     if info.text_indices(ctx.rules()) {
-        if let Some(src) = ctx.typed_info(&source).filter(|s| s.kind == info.kind && s.text_indices(ctx.rules())) {
+        let whole = |s: &Info| s.kind == info.kind || !s.kind.is_64bit_int() && !info.kind.is_64bit_int();
+        if let Some(src) = ctx.typed_info(&source).filter(|s| whole(s) && s.text_indices(ctx.rules())) {
             let n = ctx.typed_iterator_len(&src)?;
             let len = ctx.typed_iterator_len(&info)?;
             if at.checked_add(n).is_none_or(|end| end > len) { return ctx.raise(abi::BOUNDS); }
-            copy_range(ctx, &src, 0, &info, at, n)?;
+            if src.kind != info.kind { ctx.typed_convert(&src, &info, at, n)?; } else { copy_range(ctx, &src, 0, &info, at, n)?; }
             return Ok(Value::NIL);
         }
     }
     if let Some(len) = lists::indexed_length(ctx, &source, false)? {
         if at.checked_add(len).is_none_or(|end| end > ctx.typed_count(&info)) { return ctx.raise(abi::BOUNDS); }
+        if write_numbers(ctx, &info, at, &source, len)? { return Ok(Value::NIL); }
         write_indexed(ctx, &info, at, &source, len, &lists::Mapper::new(ctx, None, None)?)?;
         return Ok(Value::NIL);
     }
@@ -395,7 +427,7 @@ fn set(ctx: &Context, args: &[Value]) -> Res<Value> {
     }
     let values = elements_of(ctx, &source)?;
     if at.checked_add(values.len()).is_none_or(|end| end > ctx.typed_count(&info)) { return ctx.raise(abi::BOUNDS); }
-    for (i, v) in values.iter().enumerate() { ctx.typed_write(&info, at + i, v)?; }
+    write_values(ctx, &info, at, &values)?;
     Ok(Value::NIL)
 }
 

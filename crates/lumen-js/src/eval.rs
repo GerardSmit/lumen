@@ -1621,6 +1621,10 @@ impl Interp {
                 return self.pristine_array_values(v, o);
             }
             Value::Obj(o) if self.plain_list_iteration(o) => {
+                if let Some(all) = crate::bytecode::iter_fast::view_values(self, v) {
+                    self.check_heap(all.len() * std::mem::size_of::<Value>())?;
+                    return Ok(all);
+                }
                 let mut out = Vec::new();
                 while let Some(value) = crate::builtins::array_iterator::step_at(self, v, out.len() as f64).map_err(Abrupt::Throw)? {
                     self.poll_native(out.len())?;

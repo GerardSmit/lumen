@@ -95,7 +95,7 @@ pub struct Callee {
     pub passes: u32,
     pub least: u32,
     pub span: u32,
-    /// An entry without an activation, or 0: `u32 quick(Context *, Word *first)` with exactly `quick_given`
+    /// An entry without an activation, or 0: `u32 quick(Context *, Word *first)` with `quick_given`
     /// arguments at `first`, the receiver included, and the closure in the word before them. It leaves all
     /// of them alone and has no effect but its result, whose tag it returns with the bits in
     /// [`CallStack::result`]. [`NO_RESULT`] asks for the call that `body` describes.

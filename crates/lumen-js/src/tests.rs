@@ -11450,6 +11450,30 @@ fn inline_argc_adjustment_and_returns() {
 }
 
 #[test]
+fn typed_arrays_convert_and_spread_all_at_once_as_one_by_one() {
+    assert_eq!(
+        run_bytecode(
+            "var out = [], show = a => out.push(Array.from(a).join()), nums = [2.5, 255, 256, -1, 1e300, NaN];
+             show(new Uint8ClampedArray(new Float64Array(nums)));
+             show(new Int16Array(new Float32Array([70000, -1.5])));
+             var t = new Uint8Array(8); t.set(new Float64Array(nums), 1); show(t); t.set([7, , 9]); show(t);
+             var b = new ArrayBuffer(8), wide = new Uint16Array(b, 0, 4), low = new Uint8Array(b, 0, 4);
+             low.set([1, 2, 3, 4]); wide.set(low); show(wide);
+             var own = new Uint8Array([1, 2]); own[Symbol.iterator] = function* () { yield 9; };
+             show(own); show([...own]); show(new Uint8Array(own));
+             var proto = Object.getPrototypeOf(Uint8Array.prototype), was = proto[Symbol.iterator];
+             proto[Symbol.iterator] = function* () { yield 5; }; show(new Uint8Array(3)); proto[Symbol.iterator] = was;
+             show(new BigInt64Array([1n, -2n]));
+             for (var f of [() => t.set(new Float32Array(9)), () => t.set([1], 8), () => t.set(new BigInt64Array(1))]) {
+               try { f(); } catch (e) { out.push(e.name); }
+             }
+             out.join('|')"
+        ),
+        "2,255,255,0,255,0|4464,-1|0,2,255,0,255,0,0,0|7,0,9,0,255,0,0,0|1,2,3,4|9|9|1,2|5|1,-2|RangeError|RangeError|TypeError"
+    );
+}
+
+#[test]
 fn a_field_that_was_just_written_is_read_as_written() {
     assert_eq!(
         run_bytecode(

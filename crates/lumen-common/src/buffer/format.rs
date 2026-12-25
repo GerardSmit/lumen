@@ -419,6 +419,53 @@ pub fn store_f64(kind: ElemKind, n: f64, out: &mut [u8], order: ByteOrder) {
     }
 }
 
+/// Elements a bulk conversion holds at a time.
+const RUN: usize = 256;
+
+/// [`load_f64`] of as many elements as `out` has room for.
+pub fn load_all(kind: ElemKind, from: &[u8], out: &mut [f64], order: ByteOrder) {
+    // The kind is known in every loop.
+    macro_rules! run {
+        ($($k:ident)*) => { match kind { $(ElemKind::$k => for (n, b) in out.iter_mut().zip(from.chunks_exact(ElemKind::$k.size())) {
+            *n = load_f64(ElemKind::$k, b, order);
+        }),* } };
+    }
+    run!(I8 U8 U8Clamped I16 U16 I32 U32 F16 F32 F64 I64 U64 Bool Char)
+}
+
+/// [`store_f64`] of as many of `nums` as `to` has room for.
+pub fn store_all(kind: ElemKind, nums: &[f64], to: &mut [u8], order: ByteOrder) {
+    macro_rules! run {
+        ($($k:ident)*) => { match kind { $(ElemKind::$k => for (b, n) in to.chunks_exact_mut(ElemKind::$k.size()).zip(nums) {
+            store_f64(ElemKind::$k, *n, b, order);
+        }),* } };
+    }
+    run!(I8 U8 U8Clamped I16 U16 I32 U32 F16 F32 F64 I64 U64 Bool Char)
+}
+
+/// Whether every value of `from` has the same bytes in `to` once it is stored there.
+fn same_bytes(from: ElemKind, to: ElemKind) -> bool {
+    use ElemKind::*;
+    let group = |k| match k { I8 | U8 | Char => 1, I16 | U16 => 2, I32 | U32 => 3, I64 | U64 => 4, _ => 0 };
+    from == to || group(from) != 0 && group(from) == group(to) || (from, to) == (U8Clamped, U8) || (from, to) == (U8Clamped, I8) || (from, to) == (U8, U8Clamped)
+}
+
+/// Store the elements `from` of one kind as elements of another in `to`, each as [`store_f64`] stores the
+/// number that [`load_f64`] gives, as many as both have. Between 64-bit integers nothing is rounded.
+pub fn convert_all(kind: ElemKind, from: &[u8], to_kind: ElemKind, to: &mut [u8], order: ByteOrder) {
+    if same_bytes(kind, to_kind) {
+        let n = from.len().min(to.len()) / kind.size() * kind.size();
+        to[..n].copy_from_slice(&from[..n]);
+        return;
+    }
+    let mut nums = [0.0; RUN];
+    for (from, to) in from.chunks(RUN * kind.size()).zip(to.chunks_mut(RUN * to_kind.size())) {
+        let n = from.len() / kind.size();
+        load_all(kind, from, &mut nums[..n], order);
+        store_all(to_kind, &nums[..n], to, order);
+    }
+}
+
 /// Store an integer wrapping modulo 2^bits (two's complement truncation). Float kinds store
 /// the nearest float, `Bool` whether `n` is nonzero, `U8Clamped` clamps.
 #[inline]
@@ -697,6 +744,34 @@ mod tests {
             Ok(())
         );
         assert_eq!(o[0], 7);
+    }
+
+    #[test]
+    fn a_bulk_conversion_stores_what_single_ones_do() {
+        let nums = [0.0, -0.0, 1.0, 2.5, 3.5, 254.5, 255.0, 256.0, 300.0, -1.0, -129.0, 65536.0, 4294967296.5, 1e300, f64::NAN, f64::INFINITY, -7.75];
+        let kinds: Vec<ElemKind> = ElemKind::ALL.into_iter().filter(|k| !k.is_64bit_int()).collect();
+        for order in [Little, Big] {
+            for &from in &kinds {
+                let mut src = vec![0; 1000 * from.size()];
+                let many: Vec<f64> = (0..1000).map(|k| nums[k % nums.len()] + (k / nums.len()) as f64).collect();
+                store_all(from, &many, &mut src, order);
+                for &to in &kinds {
+                    let (mut all, mut one) = (vec![0; 1000 * to.size()], vec![0; 1000 * to.size()]);
+                    convert_all(from, &src, to, &mut all, order);
+                    for (b, o) in src.chunks_exact(from.size()).zip(one.chunks_exact_mut(to.size())) {
+                        store_f64(to, load_f64(from, b, order), o, order);
+                    }
+                    let nan = |b: &[u8]| to.is_float() && load_f64(to, b, order).is_nan();
+                    for (a, o) in all.chunks_exact(to.size()).zip(one.chunks_exact(to.size())) {
+                        assert!(a == o || nan(a) && nan(o), "{from:?} to {to:?}");
+                    }
+                }
+            }
+        }
+        let max = u64::MAX.to_le_bytes();
+        let mut out = [0; 8];
+        convert_all(ElemKind::U64, &max, ElemKind::I64, &mut out, Little);
+        assert_eq!(out, max);
     }
 
     #[test]

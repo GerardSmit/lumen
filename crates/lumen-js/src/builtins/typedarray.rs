@@ -1667,8 +1667,8 @@ fn ta_construct(i: &mut Interp, args: &[Value], kind: TaKind) -> Result<Value, V
                 kind,
                 track: false,
             };
-            if src.kind == kind {
-                i.ta_copy_bytes(&src, 0, &info, 0, len);
+            if src.kind.is_bigint() == kind.is_bigint() {
+                i.ta_convert(&src, &info, 0, len);
             } else {
                 for idx in 0..len {
                     let v = i.ta_read(&src, idx);
@@ -1878,18 +1878,17 @@ pub(super) fn ta_set(i: &mut Interp, this: Value, args: &[Value]) -> Result<Valu
             ));
         }
         let offset = offset_n as usize;
-        // Same element type: SetTypedArrayFromTypedArray transfers the raw bytes (step 24), so
-        // copy them in one go (as memmove, so an overlapping same-buffer copy reads pre-write
-        // values).
-        if src_info.kind == info.kind {
-            i.ta_copy_bytes(&src_info, 0, &info, offset, src_len);
-            return Ok(Value::Undefined);
+        // Same element type: SetTypedArrayFromTypedArray transfers the raw bytes (step 24). An
+        // overlapping same-buffer copy reads pre-write values.
+        i.ta_convert(&src_info, &info, offset, src_len);
+        return Ok(Value::Undefined);
+    }
+    // Numbers of a plain array: nothing runs between them.
+    if let Some(bytes) = list_bytes(i, &source, info.kind) {
+        if offset_n + (bytes.len() / info.kind.elsize()) as f64 > target_len as f64 {
+            return Err(i.make_error("RangeError", "source is too large for the target at offset"));
         }
-        // Snapshot the source first so an overlapping same-buffer copy reads pre-write values.
-        let vals: Vec<Value> = (0..src_len).map(|k| i.ta_read(&src_info, k)).collect();
-        for (k, v) in vals.iter().enumerate() {
-            ab(i.ta_store(&info, offset + k, v))?;
-        }
+        i.ta_write_bytes(&info, offset_n as usize, &bytes);
         return Ok(Value::Undefined);
     }
     // SetTypedArrayFromArrayLike: ToObject(source), read its length, bounds-check, then copy element
