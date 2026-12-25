@@ -2,8 +2,8 @@
 //!
 //! - A read of a copy reads what it was copied from, over blocks, while neither changes. So does a read of a constant or
 //!   a captured variable that another register holds already. Copies that nothing reads go.
-//! - A value that is computed in one register only to be copied to another is computed there, when nothing between
-//!   the two uses that place or can tell the difference.
+//! - A value that is made in one register only to be copied to another is made there, and read there until then. It can
+//!   be made at several places, on different ways to the copy. Nothing may use the other register meanwhile.
 //!
 //! It runs twice for native output. Before [`Module::fit`] operands can be any registers. That puts the operands of calls
 //! in registers of their own, all calls of a function in the same ones, and the second time computes them there.
@@ -12,16 +12,16 @@
 //! An operation that can fail or run code is neither moved nor removed. A register that a debugger shows by name
 //! gets its values when it did, and so does any register in a function that says when values go.
 use super::infer::Types;
-use super::live::{entered, pads, Ends};
-use super::{fit, opt, prune, Args, Const, Flow, FuncId, Function, Module, Op, Operand, Reg, Results, Rules};
+use super::live::{bit, entered, inputs, liveness, pads};
+use super::{fit, opt, prune, successors, Args, Const, Flow, FuncId, Function, Module, Op, Operand, Reg, Results, Rules};
 use std::collections::{BTreeMap, BTreeSet};
 
 /// Functions of more instructions, and those with more registers, stay as they are.
 const MOST_CODE: usize = 10_000;
 const MOST_REGS: usize = 2_000;
 const ROUNDS: usize = 3;
-/// Instructions looked at between a value and its copy.
-const MOST_BETWEEN: usize = 64;
+/// Instructions that a value is alive at up to its copy.
+const MOST_BETWEEN: usize = 400;
 
 pub(crate) fn module(m: &mut Module) {
     let base = m.rules;
@@ -290,84 +290,141 @@ fn reads(op: &mut Op, f: &mut dyn FnMut(&mut Reg)) {
     }
 }
 
-/// Compute values where they are copied to.
+/// Make values where they are copied to.
 fn place(f: &mut Function) -> bool {
     if !f.code.iter().any(|i| matches!(i.op, Op::Copy { .. })) { return false; }
     let Ok(flow) = Flow::of(f) else { return false };
-    let found = Places {
-        ends: Ends::of(f), entered: entered(f), pads: pads(f, &flow), args: arguments(f), shown: f.locals.iter().map(|l| l.reg).collect(),
-        timed: f.code.iter().any(|i| matches!(i.op, Op::Release { .. })),
-    };
+    let mut lives = Lives::of(f, pads(f, &flow));
     let mut changed = false;
-    // What was found about lives before a change stays true for the next one: the source is only alive for less,
-    // and an instruction that sees the target alive for longer is between the two and uses it, which ends the search.
     for pc in 1..f.code.len() {
-        let Some((at, op)) = found.better(f, pc) else { continue };
+        let Some(merge) = lives.merge(f, pc) else { continue };
         // The copies in front of a call are only of use to an output from two on.
         let last = matches!((&f.code[pc].op, f.code.get(pc + 1).map(|i| &i.op), f.code.get(pc + 2).map(|i| &i.op)),
             (Op::Copy { dst, .. }, Some(Op::Copy { dst: arg, .. }), Some(Op::Call { callee, args, .. })) if callee == dst && args.regs[..] == [*arg]);
-        if last && found.better(f, pc + 1).is_none() { continue; }
-        f.code[at].op = op;
+        if last && lives.merge(f, pc + 1).is_none() { continue; }
+        for (at, op) in merge.ops { f.code[at].op = op; }
         f.code[pc].op = Op::Nop;
+        for at in merge.at { lives.moves(at, merge.src, merge.dst); }
         changed = true;
     }
     changed
 }
 
-/// What is known of a function whose values get other places.
-struct Places {
-    ends: Ends,
-    entered: BTreeSet<usize>,
+/// A value that goes from one register to another for its whole life.
+struct Merge {
+    src: Reg,
+    dst: Reg,
+    /// The instructions that it is alive before, with the copy.
+    at: BTreeSet<usize>,
+    /// Those that make or read it, as they are then.
+    ops: Vec<(usize, Op)>,
+}
+
+/// Which registers are alive where, kept up to date while values go to other registers.
+struct Lives {
+    words: usize,
+    live: Vec<u64>,
+    before: Vec<Vec<usize>>,
     pads: Vec<Vec<usize>>,
+    handlers: BTreeSet<usize>,
     args: BTreeSet<Reg>,
-    /// Registers that a debugger shows.
-    shown: BTreeSet<Reg>,
+    /// Registers that others see too: parameters, and those that a debugger shows.
+    seen: BTreeSet<Reg>,
     /// The function says when some values go.
     timed: bool,
 }
 
-impl Places {
-    /// The instruction that makes what the copy at `pc` takes, as it is without that copy.
-    fn better(&self, f: &Function, pc: usize) -> Option<(usize, Op)> {
-        let Op::Copy { dst, src } = f.code[pc].op else { return None };
-        if dst == src || !self.ends.ends(pc, src) { return None; }
-        let at = self.made(f, pc, dst, src)?;
-        if at + 1 != pc && (self.timed || self.shown.contains(&dst)) || leads(f, at, pc) { return None; }
-        let mut op = f.code[at].op.clone();
-        // A number can stay out of the frame when the copy is not needed for the call.
-        let number = matches!(op, Op::Binary { .. } | Op::Increment { .. } | Op::Negate { .. } | Op::Invert { .. } | Op::Convert { .. } | Op::Library { .. });
-        if number && self.args.contains(&dst) { return None; }
-        *result(&mut op)? = dst;
-        (fit::placed(&op) || !fit::placed(&f.code[at].op)).then_some((at, op))
+fn writes(op: &Op, r: Reg) -> bool {
+    let mut found = false;
+    op.visit(&mut |x, written| found |= written && x == r);
+    found
+}
+
+fn uses(op: &Op, r: Reg) -> bool {
+    let mut found = false;
+    op.visit(&mut |x, written| found |= !written && x == r);
+    found
+}
+
+impl Lives {
+    fn of(f: &Function, pads: Vec<Vec<usize>>) -> Self {
+        let words = f.regs.div_ceil(64).max(1);
+        let mut before = vec![vec![]; f.code.len()];
+        for (pc, i) in f.code.iter().enumerate() {
+            for to in successors(pc, &i.op) { if let Some(all) = before.get_mut(to) { all.push(pc); } }
+        }
+        Self {
+            words, live: liveness(f, &pads, words), before, handlers: pads.iter().flatten().copied().collect(), args: arguments(f),
+            seen: f.locals.iter().map(|l| l.reg).chain(0..inputs(f)).collect(),
+            timed: f.code.iter().any(|i| matches!(i.op, Op::Release { .. })), pads,
+        }
     }
 
-    /// The instruction that makes what the copy at `pc` takes from `src`, when it can make it in `dst`.
-    fn made(&self, f: &Function, pc: usize, dst: Reg, src: Reg) -> Option<usize> {
-        // Nothing reads what either held, or holds then, on the way out of the instructions between.
-        let free = |at: usize| self.ends.free_at(at, dst) && self.ends.free_at(at, src);
-        for at in (0..pc).rev().take(MOST_BETWEEN) {
-            if self.entered.contains(&(at + 1)) { return None; }
-            let op = &f.code[at].op;
-            if op.ends() { return None; }
-            let (mut makes, mut uses) = (false, false);
-            op.visit(&mut |r, written| {
-                makes |= written && r == src;
-                uses |= r == dst || r == src && !written;
-            });
-            if makes {
-                let mut writes = 0;
-                op.visit(&mut |_, written| writes += usize::from(written));
-                let mut reads = false;
-                op.visit(&mut |r, written| reads |= !written && r == dst);
-                // These read their operands before they write the result.
-                let before = matches!(op, Op::Copy { .. } | Op::Binary { .. } | Op::Increment { .. } | Op::Negate { .. } | Op::Truth { .. } | Op::Convert { .. }
-                    | Op::GetField { .. } | Op::GetIndex { .. });
-                return (writes == 1 && op.target().is_none() && (!reads || before)).then_some(at);
-            }
-            if uses || op.target().is_some_and(|to| !free(to)) || self.pads[at].iter().any(|&h| !free(h)) { return None; }
-        }
-        None
+    /// Whether `r` is read from the instruction `at` on before it is written.
+    fn at(&self, at: usize, r: Reg) -> bool { self.live.get(at * self.words..(at + 1) * self.words).is_some_and(|row| bit(row, r)) }
+
+    fn moves(&mut self, at: usize, src: Reg, dst: Reg) {
+        let row = &mut self.live[at * self.words..(at + 1) * self.words];
+        row[src / 64] &= !(1 << (src % 64));
+        row[dst / 64] |= 1 << (dst % 64);
     }
+
+    /// Where the value that the copy at `pc` takes from `src` is alive, and the instructions that make it. None when
+    /// `dst` is in use somewhere there, or a handler reads one of the two.
+    fn life(&self, f: &Function, pc: usize, dst: Reg, src: Reg) -> Option<(BTreeSet<usize>, BTreeSet<usize>)> {
+        let (mut at, mut makers, mut work) = (BTreeSet::from([pc]), BTreeSet::new(), vec![pc]);
+        while let Some(here) = work.pop() {
+            // It would be what the register holds at the start, or an exception.
+            if here == 0 || self.handlers.contains(&here) || at.len() > MOST_BETWEEN { return None; }
+            let op = &f.code[here].op;
+            let remakes = writes(op, src);
+            if here != pc && (self.at(here, dst) || writes(op, dst) && !remakes || self.pads[here].iter().any(|&h| self.at(h, dst) || self.at(h, src))) { return None; }
+            let mut from = vec![];
+            for &maker in &self.before[here] {
+                if !writes(&f.code[maker].op, src) { from.push(maker); } else if makers.insert(maker) { from.extend(successors(maker, &f.code[maker].op).filter(|&to| self.at(to, src))); }
+            }
+            if here != pc && !remakes { from.extend(successors(here, op).filter(|&to| self.at(to, src))); }
+            for next in from { if at.insert(next) { work.push(next); } }
+        }
+        Some((at, makers))
+    }
+
+    /// What the copy at `pc` takes, without that copy.
+    fn merge(&self, f: &Function, pc: usize) -> Option<Merge> {
+        let Op::Copy { dst, src } = f.code.get(pc)?.op else { return None };
+        if dst == src || self.seen.contains(&src) || successors(pc, &f.code[pc].op).any(|to| self.at(to, src)) { return None; }
+        let (at, makers) = self.life(f, pc, dst, src)?;
+        let readers: Vec<usize> = at.iter().copied().filter(|&p| p != pc && uses(&f.code[p].op, src)).collect();
+        let next = at.len() == 1 && makers.len() == 1 && makers.contains(&(pc - 1));
+        if makers.is_empty() || !next && (self.timed || self.seen.contains(&dst)) { return None; }
+        let mut ops = vec![];
+        for &p in &makers {
+            let old = &f.code[p].op;
+            let mut written = 0;
+            old.visit(&mut |_, w| written += usize::from(w));
+            // These read their operands before they write the result.
+            let first = matches!(old, Op::Copy { .. } | Op::Binary { .. } | Op::Increment { .. } | Op::Negate { .. } | Op::Truth { .. } | Op::Convert { .. }
+                | Op::GetField { .. } | Op::GetIndex { .. });
+            if written != 1 || old.target().is_some() || uses(old, dst) && !first || successors(p, old).any(|to| self.at(to, dst)) { return None; }
+            if p < pc && leads(f, p, pc) { return None; }
+            // A number can stay out of the frame when the copy is not needed for the call, or while it is computed with.
+            let number = matches!(old, Op::Binary { .. } | Op::Increment { .. } | Op::Negate { .. } | Op::Invert { .. } | Op::Convert { .. } | Op::Library { .. });
+            let constant = matches!(old, Op::Const { value: Const::Num(_) | Const::Int(_) | Const::Int32(_) | Const::Float32(_), .. });
+            if number && self.args.contains(&dst) || (number || constant) && !readers.is_empty() { return None; }
+            let mut op = if at.contains(&p) { moved(old, src, dst)? } else { old.clone() };
+            *result(&mut op)? = dst;
+            ops.push((p, op));
+        }
+        for p in readers.into_iter().filter(|p| !makers.contains(p)) { ops.push((p, moved(&f.code[p].op, src, dst)?)); }
+        ops.iter().all(|(p, op)| fit::placed(op) || !fit::placed(&f.code[*p].op)).then_some(Merge { src, dst, at, ops })
+    }
+}
+
+/// The operation with its reads of `src` from `dst`. None when it needs that register.
+fn moved(op: &Op, src: Reg, dst: Reg) -> Option<Op> {
+    let mut op = op.clone();
+    reads(&mut op, &mut |r| if *r == src { *r = dst; });
+    (!uses(&op, src)).then_some(op)
 }
 
 /// Whether a call begins at the instruction `at`: only copies are between them, and the one at `pc` is one of those. An
@@ -511,9 +568,10 @@ mod tests {
             let other = b.reg();
             b.set_global("log", other);
         }), 0);
-        // What it held is read, or the value itself is read first.
+        // The value is read first, there or in its new place.
+        assert_eq!(moved(|b, made, _| b.set_global("log", made)), 0);
+        // What the place held is read.
         assert_eq!(moved(|b, _, z| b.set_global("log", z)), 1);
-        assert_eq!(moved(|b, made, _| b.set_global("log", made)), 1);
         // On a way out, or where an error goes.
         assert_eq!(moved(|b, made, z| {
             let on = b.label();
@@ -531,6 +589,54 @@ mod tests {
             b.ret([z]);
             b.bind(on);
         }), 1);
+    }
+
+    /// `x` gets a value that is made on two ways and copied where they meet. One of them can be a number.
+    fn met(number: bool, read: bool, used: bool) -> usize {
+        let m = passed(vec![main(|b| {
+            let (x, made, test) = (b.reg(), b.reg(), b.reg());
+            let (other, end) = (b.label(), b.label());
+            b.get_global(x, "count");
+            if used { b.set_global("log", x); }
+            b.get_global(test, "count");
+            b.branch(test, false, other);
+            b.get_global(made, "count");
+            b.jump(end);
+            b.bind(other);
+            if number { b.binary(made, Arith::Add, test, test); } else { b.get_global(made, "count"); }
+            b.bind(end);
+            if read { b.set_global("log", made); }
+            if used { b.set_global("log", x); }
+            b.copy(x, made);
+            b.constant(made, Const::Nil);
+            b.set_global("log", made);
+            b.ret([x]);
+        })]);
+        copies(&m)
+    }
+
+    #[test]
+    fn a_value_that_is_made_on_two_ways_is_made_in_its_place_on_both() {
+        assert_eq!([met(false, false, false), met(false, true, false), met(true, false, false)], [0, 0, 0]);
+        // The place is in use until then, or a number is read before it goes there.
+        assert_eq!([met(false, false, true), met(true, true, false)], [1, 1]);
+    }
+
+    #[test]
+    fn a_receiver_that_is_looked_at_first_is_put_in_place_at_once() {
+        let f = main(|b| {
+            let window = b.regs(2);
+            let (on, name) = (b.reg(), b.reg());
+            b.get_global(on, "count");
+            b.set_global("log", on);
+            b.get_global(name, "count");
+            b.copy(window, on);
+            b.copy(window + 1, name);
+            b.emit(Op::New { dst: on, kind: crate::aot_abi::dynamic::LIST, items: vec![window, window + 1] });
+            b.set_global("log", on);
+            b.ret([on]);
+        });
+        assert_eq!(copies(&passed(vec![f])), 0);
     }
 
     #[test]
