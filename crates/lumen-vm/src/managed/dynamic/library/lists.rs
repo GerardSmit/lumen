@@ -49,8 +49,8 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             let (a, _) = span(ctx, items.len(), Some(opt_int(ctx, args, 1)?.unwrap_or(0)), None);
             let count = match opt_int(ctx, args, 2)? {
                 Some(c) => usize::try_from(c).unwrap_or(0).min(items.len() - a),
-                None if args.len() > 1 => 0,
-                None => items.len() - a,
+                None if args.len() == 2 => items.len() - a,
+                None => 0,
             };
             let mut out = Vec::new();
             reserve(ctx, &mut out, items.len() + args.len())?;
@@ -230,7 +230,10 @@ fn mutate(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         }
         I::ListSplice => {
             let from = opt_int(ctx, args, 1)?;
-            let delete = opt_int(ctx, args, 2)?;
+            let delete = match opt_int(ctx, args, 2)? {
+                None if args.len() != 2 && ctx.rules().has(Rules::CONVERTS_ARGUMENTS) => Some(0),
+                given => given,
+            };
             let values = args.get(3..).unwrap_or(&[]);
             let removed = on_list(ctx, &list, |items| {
                 let (start, end) = span(ctx, items.len(), from, None);

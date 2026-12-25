@@ -977,6 +977,7 @@ fn to_number(ctx: &Context, args: &[Value]) -> Res<Value> {
         let integer = matches!(n.tag(), abi::INT | abi::INT32);
         return Ok(if integer && ctx.rules().has(Rules::FIELD_ROLES) { Value::num(n.word().bits as i64 as f64) } else { n });
     }
+    if let Some(p) = ctx.primitive(&v, "number")? { return to_number(ctx, &[p]); }
     if let Some(done) = by_conversion_role(ctx, &v, &[Hook::ToFloat, Hook::ToIndex, Hook::ToInteger], true)? { return Ok(done); }
     if v.is_text() {
         let s = ctx.display(&v, false)?;

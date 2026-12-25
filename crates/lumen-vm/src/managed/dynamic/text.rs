@@ -6,7 +6,7 @@
 //! and positions count the module's text units, and indices follow its index policy (see
 //! `library::span`). A failed search yields `base - 1`: -1, or 0 for one based languages.
 //! A split limit is the maximum number of pieces, or of splits with a truthy next argument. A text argument that is a number is
-//! formatted first. Templates take `{name.attr[index]:spec}` fields with nested `{}` in the
+//! formatted first, as is any other under `Rules::CONVERTS_ARGUMENTS`. Templates take `{name.attr[index]:spec}` fields with nested `{}` in the
 //! specification, and `%(name)s` and `*` in printf conversions.
 use super::library::{arg, drain, gap, give, index_out, opt, opt_int, position, reserve, snapshot, span, with_sequence};
 use super::number::{self, Num};
@@ -14,6 +14,7 @@ use super::*;
 use crate::managed::text::{edges, units_in};
 use alloc::{format, string::{String, ToString}, vec, vec::Vec};
 use crate::aot_abi::dynamic::DisplayStyle;
+use lumen_common::arithmetic::trunc_i32_wrapping;
 use lumen_common::delphi_format::{self, Arg, Locale};
 use lumen_common::fmtspec;
 use lumen_common::luapat::{self, Capture, Matcher, ReplPiece};
@@ -299,6 +300,15 @@ impl Context {
         }
         let s = self.display(v, quoted)?;
         self.new_text(&s)
+    }
+
+    /// The text a library function takes an argument that is no text as, or None in a language
+    /// whose functions refuse one ([`Rules::CONVERTS_ARGUMENTS`]).
+    pub(super) fn argument_text(&self, v: &Value) -> Res<Option<Value>> {
+        if !self.rules().has(Rules::CONVERTS_ARGUMENTS) { return Ok(None); }
+        let made = self.primitive(v, "string")?;
+        let v = made.as_ref().unwrap_or(v);
+        if v.is_text() { Ok(Some(v.clone())) } else { self.display_text(v, false).map(Some) }
     }
 
     /// Run `f` with the empty buffer numbers are spelled in.
@@ -738,12 +748,22 @@ pub(super) fn is_symbol(v: &Value) -> bool {
 fn text_arg(ctx: &Context, args: &[Value], i: usize) -> Res<Text> {
     let v = arg(args, i);
     if let Some(t) = ctx.text_of(&v) { return Ok(t); }
-    if !is_number(&v) { return ctx.bad_argument(i + 1, "string", args.get(i)); }
+    if !is_number(&v) {
+        let Some(shown) = ctx.argument_text(&v)? else { return ctx.bad_argument(i + 1, "string", args.get(i)) };
+        return ctx.text_of(&shown).map_or_else(|| ctx.exhausted(), Ok);
+    }
     let bytes = ctx.display_bytes(&v, false)?;
     match Text::new(ctx.rules().units(), &bytes) {
         Some(t) => Ok(t),
         None => ctx.exhausted(),
     }
+}
+
+/// The text searched for. A regular expression is none, also where other arguments convert.
+fn needle_arg(ctx: &Context, args: &[Value]) -> Res<Text> {
+    let v = arg(args, 1);
+    if receiver_kind(&v) == Some(abi::ON_REGEX) { return ctx.bad_argument(2, "string", Some(&v)); }
+    text_arg(ctx, args, 1)
 }
 
 fn opt_text(ctx: &Context, args: &[Value], i: usize) -> Res<Option<Text>> {
@@ -910,10 +930,15 @@ fn from_units(ctx: &Context, args: &[Value]) -> Res<Value> {
     let limit: i64 = match mode { BYTES => 0xff, UTF16 => 0xffff, _ => 0x10ffff };
     let mut units = Vec::new();
     reserve(ctx, &mut units, args.len())?;
+    // Where every number coerces to an integer, a unit is its low 16 bits.
+    let wraps = mode == UTF16 && ctx.rules().has(Rules::COERCES_TO_NUMBER);
     for a in args {
+        let made = ctx.primitive(a, "number")?;
+        let a = made.as_ref().unwrap_or(a);
         let n = ctx.to_int(a)?;
-        if !(0..=limit).contains(&n) { return ctx.raise(BOUNDS); }
-        units.push(n as u32);
+        if (0..=limit).contains(&n) { units.push(n as u32); }
+        else if wraps { units.push(trunc_i32_wrapping(ctx.to_num(a)?) as u32 & 0xffff); }
+        else { return ctx.raise(BOUNDS); }
     }
     make(ctx, &encode_units(mode, &units))
 }
@@ -960,7 +985,7 @@ fn substring(ctx: &Context, args: &[Value]) -> Res<Value> {
 }
 
 fn with_needle(ctx: &Context, args: &[Value], f: impl Fn(&[u8], &[u8]) -> bool) -> Res<Value> {
-    let (h, n) = (text_arg(ctx, args, 0)?, text_arg(ctx, args, 1)?);
+    let (h, n) = (text_arg(ctx, args, 0)?, needle_arg(ctx, args)?);
     Ok(Value::bool(f(h.bytes(), n.bytes())))
 }
 
@@ -1001,7 +1026,7 @@ fn edge(ctx: &Context, args: &[Value], front: bool) -> Res<Value> {
         }
         return Ok(Value::bool(false));
     }
-    let n = text_arg(ctx, args, 1)?;
+    let n = needle_arg(ctx, args)?;
     Ok(Value::bool(matches(n.bytes())))
 }
 

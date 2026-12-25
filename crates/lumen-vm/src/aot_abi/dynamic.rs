@@ -672,6 +672,8 @@ rules! {
     SINGLE_TEXT_UNIT = 89;
     /// Consult ArithOther for primitive conversion of ordinary object
     /// operands before choosing numeric operations or text formatting.
+    /// Any other operation on numbers or text takes an object as the primitive
+    /// that `Symbol.toPrimitive`, ToFloat or the text of the object gives.
     OBJECT_PRIMITIVES = 91;
     /// List callbacks see the initial length but read each position
     /// just before visiting it. A search also visits missing items as
@@ -706,6 +708,10 @@ rules! {
     /// Asking for a list, a text or a buffer larger than the program can ever have raises DOMAIN,
     /// which it can catch. Otherwise the program ends as when its memory runs out.
     IMPOSSIBLE_SIZES_THROW = 98;
+    /// A library function takes text from an argument of any type, also an
+    /// absent one, and a count given as NIL is zero. Otherwise only numbers
+    /// become text and a NIL argument is one that was not given.
+    CONVERTS_ARGUMENTS = 99;
 }
 
 impl Rules {

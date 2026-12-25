@@ -321,7 +321,8 @@ fn better(ctx: &Context, op: Extremum, best: &Value, candidate: &Value) -> Res<b
 }
 
 fn extremum(ctx: &Context, args: &[Value], op: Extremum) -> Res<Value> {
-    if ctx.rules().has(Rules::COERCES_TO_NUMBER) && !(args.len() == 1 && args[0].table_kind().is_some())
+    let only_elements = args.len() == 1 && args[0].table_kind().is_some() && !ctx.rules().has(Rules::OBJECT_PRIMITIVES);
+    if ctx.rules().has(Rules::COERCES_TO_NUMBER) && !only_elements
         && (args.is_empty() || args.iter().any(|v| v.as_num().is_none() && int_value(v).is_none()))
     {
         let mut best = if op == Extremum::Min { f64::INFINITY } else { f64::NEG_INFINITY };
