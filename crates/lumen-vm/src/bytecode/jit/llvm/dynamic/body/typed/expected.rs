@@ -12,7 +12,10 @@ const NEAR: usize = 48;
 fn number(value: &Const) -> bool { matches!(value, Const::Num(_) | Const::Int(_)) }
 
 /// The register a read of unknown type or a call leaves its result in.
-fn result(op: &Op) -> Option<Reg> {
+pub(super) fn result(op: &Op) -> Option<Reg> {
+    let off = match op { Op::GetField { .. } => "1", Op::GetIndex { .. } => "2", Op::GetCell { .. } | Op::GetCapturedCell { .. } | Op::GetCapture { .. } => "3",
+        Op::Call { .. } => "4", Op::Library { .. } => "5", Op::GetGlobal { .. } => "6", _ => "-" };
+    if ir::x(off) { return None; }
     match op {
         Op::GetField { dst, called: false, .. } | Op::GetIndex { dst, .. } | Op::GetCell { dst, .. } | Op::GetCapturedCell { dst, .. }
         | Op::GetCapture { dst, .. } | Op::GetGlobal { dst, .. } | Op::Library { dst, .. }

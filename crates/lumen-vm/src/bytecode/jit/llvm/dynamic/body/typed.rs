@@ -395,11 +395,25 @@ impl Typed {
             if successors(pc, &f.code[pc].op).any(|n| !to.contains(&n)) { return None; }
         }
         let special = f.code.iter().enumerate().filter_map(|(pc, i)| i.rules.map(|rules| (pc, rules))).collect();
-        let mut expected = expected::numbers(f, policy.rules);
-        expected.retain(|pc| acts.get(pc).is_some_and(|a| a.len() == 1));
+        let mut expected = expected::numbers(f, policy.rules); if crate::ir::x("e") { expected.clear(); } if let Ok(range) = std::env::var("LUMEN_XN") {
+            static AT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+            let (lo, hi) = range.split_once('-').map(|(a, b)| (a.parse::<usize>().unwrap(), b.parse::<usize>().unwrap())).unwrap();
+            expected.retain(|&pc| {
+                if !matches!(f.code[pc].op, ir::Op::GetField { .. }) { return true; }
+                let n = AT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let on = (lo..hi).contains(&n);
+                if on && hi - lo < 40 { eprintln!("XN {n} {} {pc} line {} {:?}", f.name, f.code[pc].at.line, f.code[pc].op); }
+                on
+            });
+            if AT.load(std::sync::atomic::Ordering::Relaxed) > 0 && f.name.contains("last") { eprintln!("XN total {}", AT.load(std::sync::atomic::Ordering::Relaxed)); }
+        }
+        expected.retain(|pc| match acts.get(pc).map(Vec::as_slice) {
+            Some([act]) => uses(act, &Regs::new(), false).is_some_and(|u| matches!(u.writes[..], [r] if Some(r as usize) == expected::result(&f.code[*pc].op))),
+            _ => false,
+        });
         let doubles = policy.guess == Kind::Num && policy.rules.has(Rules::DOUBLE_NUMBERS);
         let counts = expected.iter().copied()
-            .filter(|&pc| doubles && matches!(&f.code[pc].op, ir::Op::GetField { name, .. } if length(name))).collect();
+            .filter(|&pc| doubles && !crate::ir::x("7") && matches!(&f.code[pc].op, ir::Op::GetField { name, .. } if length(name))).collect();
         let mut t = Self {
             expected, counts, whole: BTreeMap::new(), acts, nodes, first, end, states: BTreeMap::new(), live: BTreeMap::new(), falls_back: BTreeSet::new(), policy, special,
             clean: clean.clone(), held: BTreeMap::new(),
@@ -488,7 +502,7 @@ impl Typed {
             }
             if !changed {
                 let edges: Vec<(Node, Node)> = edges.iter().map(|&(from, to, _)| (from, to)).collect();
-                if self.policy.guess == Kind::Num { self.find_whole(&edges); }
+                if self.policy.guess == Kind::Num && !crate::ir::x("w") { self.find_whole(&edges); }
                 self.falls_back.extend(promoted.iter().filter(|(_, regs)| !regs.is_empty()).map(|(&node, _)| node));
                 return Some(());
             }
@@ -531,7 +545,7 @@ impl Typed {
                         held.fill(true);
                     }
                 }
-                if needs.is_none() && policy.expects && self.acts.contains_key(&(pc + 1)) { self.falls_back.insert((state, pc + 1)); }
+                if needs.is_none() && policy.expects { self.falls_back.insert((state, pc + 1)); }
                 if needs.is_some_and(|n| risky(act) || !n.is_empty()) { self.falls_back.insert(node); }
                 edges.extend(target(act).map(|to| ((state, to), regs.clone())));
                 if matches!(act, Act::Goto(_) | Act::Return(_) | Act::Leave(_)) { live = false; break; }
@@ -1051,6 +1065,7 @@ impl<'f> Lower<'_, 'f, '_> {
                 }
             }
             let (mut regs, mut committed, mut live) = (entering.clone(), false, true);
+            let mut unexpected = None;
             for act in &t.acts[&pc] {
                 let before = regs.clone();
                 let Some(needs) = policy.apply(act, &mut regs, &t.live[&pc], &mut committed, &|r| t.clean.at(pc, r as usize)) else {
@@ -1107,10 +1122,13 @@ impl<'f> Lower<'_, 'f, '_> {
                     let counts = t.counts.contains(&pc);
                     self.b.append_block_param(join, if counts { Type::I64 } else { ty });
                     self.wanted = Some(super::Wanted { dst, kind, join, counts });
+                    // Ways past the next instruction find the result in the activation.
+                    self.overlay()?.regs.remove(&dst);
                     live = self.op()?;
                     self.wanted = None;
                     if !live { break; }
-                    let other = self.overlay.as_mut().ok_or("no typed body")?.edge_after(&mut self.b, (*out, pc + 1), Some(dst));
+                    let other = self.b.create_block();
+                    unexpected = Some((other, regs.clone(), dst));
                     let fits = self.has_tag(dst, kind.tag().ok_or("a value without a tag")?);
                     self.b.guard(fits, other);
                     let mut v = self.number(dst, kind);
@@ -1125,6 +1143,7 @@ impl<'f> Lower<'_, 'f, '_> {
                         v = self.b.convert(ConvOp::FromSint, Type::F64, v);
                     }
                     self.numbers(bail)?.set(dst, v, ty);
+                    self.overlay()?.regs = regs.clone();
                     continue;
                 };
                 self.overlay()?.regs = regs.clone();
@@ -1133,6 +1152,22 @@ impl<'f> Lower<'_, 'f, '_> {
             }
             if live {
                 let to = self.reach(*out, pc + 1)?;
+                self.b.jump(to, &[]);
+            }
+            // Something else than the number expected: it is in the activation, and the general body goes on.
+            if let Some((other, mut regs, dst)) = unexpected {
+                self.b.switch_to_block(other);
+                self.b.mark_cold();
+                self.known.clear();
+                regs.remove(&dst);
+                let live = &t.live[&(pc + 1)];
+                let values = self.held(&regs, |r| live.contains(&r))?;
+                self.write_back(&values)?;
+                if let Some(released) = t.clean.entering(pc, pc + 1) {
+                    let released: Vec<u32> = released.iter().map(|&r| r as u32).collect();
+                    self.release_entering(&released)?;
+                }
+                let to = self.general((*out, pc + 1))?;
                 self.b.jump(to, &[]);
             }
             self.b.switch_to_block(bail);
