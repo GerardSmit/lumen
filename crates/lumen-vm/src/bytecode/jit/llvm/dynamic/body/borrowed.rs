@@ -470,6 +470,15 @@ pub(in super::super) fn nil(b: &mut FunctionBuilder<'_>, tag: Value, empty: bool
 pub(in super::super) fn truth(
     b: &mut FunctionBuilder<'_>, word: Value, tag: Value, library: &ir::Library, rules: Rules, out: Block, slow: Block,
 ) {
+    let aux = b.load(MemKind::I32, word, abi::AUX_OFFSET as i32);
+    let bits = b.load(MemKind::I64, word, abi::BITS_OFFSET as i32);
+    truth_of(b, (tag, aux, bits), library, rules, out, slow);
+}
+
+/// [`truth`] of a word that is in registers.
+pub(super) fn truth_of(
+    b: &mut FunctionBuilder<'_>, (tag, aux, bits): (Value, Value, Value), library: &ir::Library, rules: Rules, out: Block, slow: Block,
+) {
     let quick = b.create_block();
     let last = b.iconst(Type::I32, i64::from(abi::INT32));
     let scalar = b.icmp(IntCC::Ule, tag, last);
@@ -478,20 +487,21 @@ pub(in super::super) fn truth(
     let strings = b.create_block();
     b.brif(scalar, quick, &[], strings, &[]);
     b.switch_to_block(strings);
-    let aux = b.load(MemKind::I32, word, abi::AUX_OFFSET as i32);
-    let bits = b.load(MemKind::I64, word, abi::BITS_OFFSET as i32);
     let (text, truth) = words::text_truth(b, tag, aux, bits, rules);
     b.brif(text, out, &[truth], other, &[]);
     if objects {
         b.switch_to_block(other);
         // Only a table or typed view can have a nonempty shape.
-        let view = view(b, word, slow);
+        let reference = b.iconst(Type::I32, i64::from(abi::REF));
+        let object = b.icmp(IntCC::Eq, tag, reference);
+        b.guard(object, slow);
+        let view = b.load(MemKind::I64, bits, abi::VIEW_OFFSET as i32);
+        even(b, view, true, slow);
         let shape = b.load(MemKind::I64, view, offset_of!(abi::Direct, shape) as i32);
         let present = emit::int_truth(b, shape);
         b.brif(present, out, &[present], slow, &[]);
     }
     b.switch_to_block(quick);
-    let bits = b.load(MemKind::I64, word, abi::BITS_OFFSET as i32);
     let v = words::scalar_truth(b, tag, bits, rules);
     b.jump(out, &[v]);
 }

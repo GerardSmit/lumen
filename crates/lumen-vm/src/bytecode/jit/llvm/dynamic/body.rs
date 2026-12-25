@@ -183,7 +183,7 @@ fn record_area(before: usize, words: usize, after: usize) -> (usize, Option<u32>
 /// Returns the function and how many registers its activation needs.
 pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32) -> Result<(Function, usize), String> {
     let p = &build.ir.functions[unit as usize];
-    let Plan { flow, typed, iterators, ends, clean, streams, numeric } = plan;
+    let Plan { flow, mut typed, iterators, ends, clean, streams, numeric } = plan;
     let distinct: BTreeSet<u32> = iterators.values().copied().collect();
     let mut splits = steps::splits(p, build.ir, &ends, &distinct);
     let words = |pairs: usize| p.regs + abi::ITERATOR_WORDS as usize * distinct.len() + abi::PAIR_WORDS as usize * pairs;
@@ -246,7 +246,25 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
     leaders.extend(p.frame_handler.map(|h| (frame, h.at)));
     // Where the typed body can fall back to this one.
     let labels = leaders.clone();
-    if let Some(t) = &typed { leaders.extend(t.fallbacks()); }
+    if let Some(t) = &mut typed {
+        let types = &build.types[unit as usize];
+        let (large, once) = (p.code.len() > LARGE, p.params == 0 && p.captures == 0 && build.ir.init.contains(&(unit as usize)));
+        t.find_loans(p, &typed::Around {
+            windows: &|pc| {
+                let next = [scans.get(&pc).map(|p| p.call + 1), numeric.get(&pc).map(|p| p.pack.next), sites.get(&(unit, pc)).and_then(twin::Site::continuation)];
+                let some = scans.contains_key(&pc) || numeric.contains_key(&pc) || sites.contains_key(&(unit, pc));
+                let next: Vec<usize> = next.into_iter().flatten().collect();
+                if some && next.is_empty() { vec![pc] } else { next }
+            },
+            fields: &|pc| match &p.code[pc].op {
+                Op::GetField { on, name: name @ Const::Text(_), called: false, .. } => !build.ir.rules_at(p, pc).has(Rules::FIELD_ROLES)
+                    && !matches!((types.get(pc, *on), name), (ir::Type::Object(layout), Const::Text(name)) if build.ir.field_slot(layout, name).is_some()),
+                _ => false,
+            },
+            warm: &|pc| !(large || once) || loops.iter().any(|&(from, to)| (from..=to).contains(&pc)),
+        });
+        leaders.extend(t.fallbacks());
+    }
     let blocks = leaders.into_iter().map(|node| (node, b.create_block())).collect();
     let rules = build.ir.function_rules(p);
     let uniform_rules = p.code.iter().all(|i| i.rules.is_none_or(|r| r == rules));
@@ -462,7 +480,10 @@ impl Lower<'_, '_, '_> {
     fn tag(&mut self, r: u32) -> Value {
         match self.tag_of(r) {
             Some(t) => self.int(t),
-            None => self.b.load(MemKind::I32, self.base, (r * abi::WORD_BYTES + abi::TAG_OFFSET) as i32),
+            None => match self.loan(r) {
+                Some((head, _)) => self.b.convert(ConvOp::Wrap, Type::I32, head),
+                None => self.b.load(MemKind::I32, self.base, (r * abi::WORD_BYTES + abi::TAG_OFFSET) as i32),
+            },
         }
     }
     fn known_plain(&self, r: u32) -> bool {
@@ -501,6 +522,9 @@ impl Lower<'_, '_, '_> {
         self.b.icmp(IntCC::Eq, a, b)
     }
     fn bits(&mut self, kind: MemKind, r: u32) -> Value {
+        if let Some((_, bits)) = self.loan(r) {
+            return if kind == MemKind::F64 { self.b.convert(ConvOp::Bitcast, Type::F64, bits) } else { bits };
+        }
         self.b.load(kind, self.base, (r * abi::WORD_BYTES + abi::BITS_OFFSET) as i32)
     }
     /// The register holds no reference, so it can be overwritten directly.
@@ -1950,6 +1974,8 @@ impl Lower<'_, '_, '_> {
                 return Ok(());
             }
         }
+        // The typed body has a better way for what is no number, see `loans.rs`.
+        if self.overlay.as_ref().is_some_and(|o| o.lending.contains(&pc)) { return Ok(()); }
         let site = self.build.field_site(self.unit, pc);
         let miss = self.b.create_block();
         let object = borrowed::object(&mut self.b, at, miss);

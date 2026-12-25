@@ -16,6 +16,8 @@ use lumen_codegen::{BinaryOp as Bin, Block, ConvOp, FunctionBuilder, IntCC, MemK
 use std::collections::{BTreeMap, BTreeSet};
 
 mod expected;
+mod loans;
+pub(super) use loans::Around;
 mod packed;
 mod straight;
 mod whole;
@@ -100,6 +102,12 @@ pub(in super::super) struct Typed {
     counts: BTreeSet<usize>,
     /// The numbers before each instruction that are integers, see `whole.rs`.
     whole: BTreeMap<Node, whole::Whole>,
+    /// The loans before each instruction, the reads with one way only, and the instructions where a window can
+    /// take over, once these are solved. See `loans.rs`.
+    loans: BTreeMap<Node, loans::Loans>,
+    straight: BTreeSet<usize>,
+    busy: BTreeSet<usize>,
+    lends: bool,
     /// The registers whose slot in the activation holds no reference.
     clean: ir::live::Clean,
 }
@@ -409,7 +417,7 @@ impl Typed {
         let counts = expected.iter().copied()
             .filter(|&pc| doubles && matches!(&f.code[pc].op, ir::Op::GetField { name, .. } if length(name))).collect();
         let mut t = Self {
-            elements, expected, counts, whole: BTreeMap::new(), acts, nodes, first, end, states: BTreeMap::new(), live: BTreeMap::new(), falls_back: BTreeSet::new(), policy, special,
+            elements, expected, counts, whole: BTreeMap::new(), loans: BTreeMap::new(), straight: BTreeSet::new(), busy: BTreeSet::new(), lends: false, acts, nodes, first, end, states: BTreeMap::new(), live: BTreeMap::new(), falls_back: BTreeSet::new(), policy, special,
             clean: clean.clone(), held: BTreeMap::new(),
         };
         t.liveness(f);
@@ -911,7 +919,12 @@ pub(super) struct Overlay {
     /// What is known at the current point.
     regs: Regs,
     /// Edges whose values have not moved to where their target expects them.
-    edges: Vec<(Block, Node, Regs, whole::Whole)>,
+    edges: Vec<(Block, Node, Regs, whole::Whole, loans::Loans)>,
+    /// The registers that are loans at the current point, and whether they need owners before anything is released.
+    pub lent: loans::Loans,
+    late: bool,
+    /// The instructions whose result becomes a loan.
+    pub lending: BTreeSet<usize>,
     /// The registers whose integer variable is right at the current point.
     whole: whole::Whole,
 }
@@ -927,7 +940,7 @@ impl Overlay {
         let block = b.create_block();
         let (mut regs, mut whole) = (self.regs.clone(), self.whole.clone());
         if let Some(r) = written { regs.remove(&r); whole.remove(&r); }
-        self.edges.push((block, to, regs, whole));
+        self.edges.push((block, to, regs, whole, self.lent.clone()));
         block
     }
 }
@@ -1006,7 +1019,7 @@ impl<'f> Lower<'_, 'f, '_> {
     pub(super) fn typed_body(&mut self, t: Typed, labels: &BTreeSet<Node>) -> Result<Block, String> {
         let mut skipped = BTreeSet::new();
         let blocks: BTreeMap<Node, Block> = t.states.keys().map(|&node| (node, self.b.create_block())).collect();
-        self.overlay = Some(Overlay { vars: Vars::new(), regs: Regs::new(), edges: vec![], whole: Default::default() });
+        self.overlay = Some(Overlay { vars: Vars::new(), regs: Regs::new(), edges: vec![], whole: Default::default(), lent: Default::default(), late: false, lending: t.lending() });
         for (&(state, pc), entering) in &t.states {
             let (out, handlers) = &t.nodes[&(state, pc)];
             (self.state, self.out) = (state, *out);
@@ -1028,6 +1041,10 @@ impl<'f> Lower<'_, 'f, '_> {
             }
             self.overlay()?.whole = known_whole;
             let start = self.held(entering, |_| true)?;
+            self.overlay()?.lent = t.loans.get(&(state, pc)).cloned().unwrap_or_default();
+            if t.busy.contains(&pc) { self.give_owners(|r| t.live[&pc].contains(&r))?; }
+            let (mut bail, mut bails) = (bail, vec![]);
+            let mut row = t.held.get(&(state, pc)).cloned().unwrap_or_default();
             // A literal or a run of argument copies may be cheaper as
             // one scalar call. Promoted operands are stale in memory at
             // this point. Forward matching machine values. Handlers and
@@ -1070,7 +1087,39 @@ impl<'f> Lower<'_, 'f, '_> {
             let mut unexpected = None;
             for act in &t.acts[&pc] {
                 let before = regs.clone();
-                let Some(needs) = policy.apply(act, &mut regs, &t.live[&pc], &mut committed, &|r| t.clean.at(pc, r as usize)) else {
+                let needs = policy.apply(act, &mut regs, &t.live[&pc], &mut committed, &|r| t.clean.at(pc, r as usize));
+                self.overlay()?.late = false;
+                let mut straight = false;
+                if t.lends {
+                    let mut lent = self.overlay()?.lent.clone();
+                    let plan = t.plan((state, pc), act, &before, needs.is_some(), &row, &lent);
+                    t.follow(plan, act, &before, &regs, needs.is_some(), &mut row, &mut lent);
+                    match plan {
+                        loans::Plan::End if !self.overlay()?.lent.is_empty() => {
+                            // From here on the general body finds them in the activation.
+                            bails.push((bail, self.overlay()?.lent.clone()));
+                            self.give_owners(|r| t.live[&pc].contains(&r))?;
+                            bail = self.b.create_block();
+                        }
+                        loans::Plan::Late | loans::Plan::LendLate(_) => self.overlay()?.late = true,
+                        loans::Plan::Share(to, from) => {
+                            let word = self.loan(from).ok_or("no loan")?;
+                            self.lend(to, word)?;
+                            skipped.insert(to);
+                            self.overlay()?.regs = regs.clone();
+                            self.overlay()?.whole.remove(&to);
+                            continue;
+                        }
+                        _ => {}
+                    }
+                    straight = needs.is_none() && t.reads_straight(pc, &before);
+                }
+                if straight {
+                    self.overlay()?.regs = regs.clone();
+                    self.straight(&t, act, &before, bail, &mut skipped)?;
+                    continue;
+                }
+                let Some(needs) = needs else {
                     let used = uses(act, &before, t.policy.suspends);
                     let leaves = t.leaves((state, pc), &before) && t.acts[&pc].len() == 1;
                     if let (true, Some(&(on, key))) = (leaves, t.elements.get(&pc).filter(|(_, key)| before.get(key).copied().is_some_and(numeric))) {
@@ -1195,18 +1244,35 @@ impl<'f> Lower<'_, 'f, '_> {
                 let to = self.general((*out, pc + 1))?;
                 self.b.jump(to, &[]);
             }
-            self.b.switch_to_block(bail);
-            if t.falls_back.contains(&(state, pc)) {
-                self.b.mark_cold();
-                self.write_back(&start)?;
-                let to = self.general((state, pc))?;
-                self.b.jump(to, &[]);
-            } else {
-                self.b.jump(bail, &[]);
+            let entered = if t.busy.contains(&pc) { Default::default() } else { t.loans.get(&(state, pc)).cloned().unwrap_or_default() };
+            bails.push((bail, if bails.is_empty() { entered } else { Default::default() }));
+            for (bail, lent) in bails {
+                self.b.switch_to_block(bail);
+                if t.falls_back.contains(&(state, pc)) {
+                    self.b.mark_cold();
+                    self.known.clear();
+                    self.write_back(&start)?;
+                    self.overlay()?.lent = lent;
+                    self.give_owners(|r| t.live[&pc].contains(&r))?;
+                    let to = self.general((state, pc))?;
+                    self.b.jump(to, &[]);
+                } else {
+                    self.b.jump(bail, &[]);
+                }
             }
-            while let Some((block, to, regs, held_whole)) = self.overlay()?.edges.pop() {
+            while let Some((block, to, regs, held_whole, lent)) = self.overlay()?.edges.pop() {
                 self.b.switch_to_block(block);
                 self.known.clear();
+                let kept = t.loans.get(&to).cloned().unwrap_or_default();
+                if !kept.is_subset(&lent) { return Err(format!("no loans {kept:?} of {lent:?} on the way from {pc} to {}", to.1)); }
+                self.overlay()?.lent = lent;
+                {
+                    let live = t.live.get(&to.1).ok_or("a branch leaves the function")?;
+                    let all = self.overlay()?.lent.clone();
+                    self.overlay()?.lent = all.difference(&kept).copied().collect();
+                    self.give_owners(|r| live.contains(&r))?;
+                    self.overlay()?.lent = kept;
+                }
                 if Some(to) == t.end {
                     let values = self.held(&regs, |r| t.live[&to.1].contains(&r))?;
                     self.write_back(&values)?;
@@ -1265,6 +1331,7 @@ impl<'f> Lower<'_, 'f, '_> {
                     self.known.clear();
                     let all = self.held(&regs, |r| live.contains(&r))?;
                     self.write_back(&all)?;
+                    self.give_owners(|r| live.contains(&r))?;
                     let to = self.general(to)?;
                     self.b.jump(to, &[]);
                 }
@@ -1277,9 +1344,13 @@ impl<'f> Lower<'_, 'f, '_> {
             let general = self.general(node)?;
             // The general body can put references in dead slots, even on a
             // backedge with exactly the expected live scalar types.
-            let mut unchecked = skipped.iter().copied().filter(|r| t.vacant(node, *r)
+            let all = skipped.iter().copied().filter(|r| t.vacant(node, *r)
                 && t.states[&node].get(r).and_then(|k| k.tag()).is_none()
-                && !t.clean.at(node.1, *r as usize)).peekable();
+                && !t.clean.at(node.1, *r as usize));
+            let (read, unread): (Vec<u32>, Vec<u32>) = all.partition(|r| t.live[&node.1].contains(r));
+            // What nobody reads any more can go now.
+            if t.lends { for r in unread.iter().copied() { self.vacate(r)?; } }
+            let mut unchecked = read.into_iter().chain(unread.into_iter().filter(|_| !t.lends)).peekable();
             if unchecked.peek().is_some() {
                 let counted = self.any_counted(unchecked);
                 let plain = self.b.unary(UnaryOp::Eqz, counted);
@@ -1302,6 +1373,9 @@ impl<'f> Lower<'_, 'f, '_> {
                 }
             }
             self.b.jump(blocks[&node], &[]);
+        }
+        if t.loans.iter().any(|(node, lent)| !lent.is_empty() && self.typed.contains(node) && t.heads_have(node)) {
+            return Err("a loan enters a loop".into());
         }
         self.overlay = None;
         self.known.clear();
@@ -1336,12 +1410,12 @@ impl<'f> Lower<'_, 'f, '_> {
         self.numbers(other)?.set(dst, v, Type::F64);
         let state = self.out;
         let o = self.overlay.as_mut().ok_or("no typed body")?;
-        let (mut regs, mut whole) = (o.regs.clone(), o.whole.clone());
+        let (mut regs, mut whole, lent) = (o.regs.clone(), o.whole.clone(), o.lent.clone());
         regs.insert(dst, Kind::Num);
         whole.remove(&dst);
         whole.remove(&temp);
         let edge = self.b.create_block();
-        o.edges.push((edge, (state, next), regs, whole));
+        o.edges.push((edge, (state, next), regs, whole, lent));
         self.b.jump(edge, &[]);
         self.b.switch_to_block(other);
         self.known.clear();
@@ -1537,6 +1611,7 @@ impl<'f> Lower<'_, 'f, '_> {
         if needs_release && t.vacant((self.state, self.pc), to) {
             skipped.insert(to);
         } else if needs_release && !needs.iter().any(|need| need.reg == to) {
+            if self.overlay()?.late { let live = &t.live[&self.pc]; self.give_owners(|r| live.contains(&r))?; }
             self.vacate(to)?;
         }
         if let Some(tag) = word_tag {
