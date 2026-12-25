@@ -761,10 +761,14 @@ impl Lower<'_, '_, '_> {
         &mut self, site: &twin::Site, a: u32, b: u32, (slow, done): (Block, Block),
         promoted: &[(u32, Kind, Value)],
     ) -> Result<(), String> {
-        let [quick, deliver, failed] = std::array::from_fn(|_| self.b.create_block());
-        let counter = self.b.symbol_addr(site.failures);
-        let count = self.b.load(MemKind::I32, counter, 0);
-        twin::attempt(&mut self.b, counter, count, slow);
+        let [quick, deliver] = std::array::from_fn(|_| self.b.create_block());
+        // Reading fields between the call and its results can fail where the call cannot.
+        let trial = (!site.sure || site.unpack.is_some()).then(|| {
+            let counter = self.b.symbol_addr(site.failures);
+            let count = self.b.load(MemKind::I32, counter, 0);
+            twin::attempt(&mut self.b, counter, count, slow);
+            (self.b.create_block(), counter, count)
+        });
         // The typed predecessor has already established the exact
         // representation of these arguments. Its word may be stale.
         let machine = |r: u32, k: Kind| promoted.iter().find_map(|&(reg, kind, v)|
@@ -890,9 +894,13 @@ impl Lower<'_, '_, '_> {
         let saved = self.save_rules();
         let out = self.b.call_fn(f, &args);
         self.restore_rules(saved);
-        self.b.brif(out[0], failed, &[], deliver, &[]);
+        match trial {
+            Some((failed, ..)) if !site.sure => self.b.brif(out[0], failed, &[], deliver, &[]),
+            _ => self.b.jump(deliver, &[]),
+        }
         self.b.switch_to_block(deliver);
         if let Some(unpack) = &site.unpack {
+            let failed = trial.ok_or("a projection without a way back")?.0;
             // The caller can compute between field reads. Guard every
             // captured operand before publishing a single result, so a
             // getter, an unset variable or a coercion takes the old path.
@@ -937,10 +945,12 @@ impl Lower<'_, '_, '_> {
         if let Some(p) = &site.pack { self.retire_inputs(&p.dead)?; }
         let resume = if let Some(next) = site.continuation() { self.at(next)? } else { done };
         self.b.jump(resume, &[]);
-        self.b.switch_to_block(failed);
-        self.b.mark_cold();
-        twin::failed(&mut self.b, counter, count);
-        self.b.jump(slow, &[]);
+        if let Some((failed, counter, count)) = trial {
+            self.b.switch_to_block(failed);
+            self.b.mark_cold();
+            twin::failed(&mut self.b, counter, count);
+            self.b.jump(slow, &[]);
+        }
         Ok(())
     }
 
@@ -968,12 +978,26 @@ impl Lower<'_, '_, '_> {
             } else {
                 direct::Receiver::Copied
             };
-            direct::helper(self.build, &mut self.b, &mut self.refs, b - 1, hands, receiver)?
+            let target = self.expected_callee().map(|unit| direct::Target { unit, quick: self.sites.contains_key(&(unit, twin::ENTRY)) });
+            let known = match target {
+                Some(target) => direct::expected(self.build, &mut self.b, &mut self.refs, b - 1, hands, receiver, target)?,
+                None => None,
+            };
+            match known {
+                Some(f) => f,
+                None => direct::helper(self.build, &mut self.b, &mut self.refs, b - 1, hands, receiver)?,
+            }
         };
         let args = [self.ctx, self.base, self.int(a), self.int(c), self.int(site)];
         let status = self.b.call_fn(f, &args)[0];
         self.known.clear();
         self.after(Service::CallSite, status)
+    }
+
+    /// The function the call at the current instruction runs, as the types prove it or the plan of its twin expects it.
+    fn expected_callee(&self) -> Option<u32> {
+        self.build.types[self.unit as usize].callee(self.pc).map(|f| f as u32)
+            .or_else(|| self.sites.get(&(self.unit, self.pc)).and_then(|site| site.verify))
     }
 
     /// Whether the callee in `a` was just read under a name that suggests a built-in which compiled
@@ -2085,6 +2109,32 @@ impl Lower<'_, '_, '_> {
         self.or(slow, |l| l.call(service, dst, index, 0, 0))
     }
 
+    /// Give the closure just made in `at` what it captures. Its captures have their place already and hold NIL,
+    /// and nothing else has the closure.
+    fn fill_captures(&mut self, at: u32, captures: &[Capture]) -> Result<(), String> {
+        let ask = |l: &mut Self, n: usize, capture: &Capture| {
+            let (from, outer) = match *capture { Capture::Reg(from) => (from, 0), Capture::Outer(from) => (from, 1) };
+            l.call(Service::Capture, at, n as u32, from as u32, outer)
+        };
+        if self.cold() || captures.is_empty() {
+            return captures.iter().enumerate().try_for_each(|(n, capture)| ask(self, n, capture));
+        }
+        let closure = self.bits(MemKind::I64, at);
+        let data = borrowed::known_closure(&mut self.b, closure);
+        for (n, capture) in captures.iter().enumerate() {
+            let slow = matches!(capture, Capture::Outer(_)).then(|| self.b.create_block());
+            let src = match (*capture, slow) {
+                (Capture::Outer(index), Some(slow)) => self.capture(index as u32, slow),
+                (Capture::Reg(from) | Capture::Outer(from), _) => borrowed::word(&mut self.b, self.base, from as u32),
+            };
+            let tag = borrowed::tag(&mut self.b, src);
+            let dst = borrowed::word(&mut self.b, data, n as u32);
+            words::copy_into(&mut self.b, src, tag, dst);
+            if let Some(slow) = slow { self.or(slow, |l| ask(l, n, capture))?; }
+        }
+        Ok(())
+    }
+
     /// The cell capture `index` of the running function holds `= src`: a bool or number replaces
     /// one in place, and the service does anything else.
     fn set_captured_cell(&mut self, src: u32, index: u32) -> Result<(), String> {
@@ -3067,10 +3117,7 @@ impl Lower<'_, '_, '_> {
                 let aside = captures.contains(&Capture::Reg(*dst));
                 let at = if aside { s + 1 } else { r(dst) };
                 self.call(Service::Closure, at, 0, 0, r(function))?;
-                for (n, capture) in captures.iter().enumerate() {
-                    let (from, outer) = match capture { Capture::Reg(from) => (from, 0), Capture::Outer(from) => (from, 1) };
-                    self.call(Service::Capture, at, n as u32, r(from), outer)?;
-                }
+                self.fill_captures(at, captures)?;
                 if aside { self.hand(r(dst), at)?; }
             }
 

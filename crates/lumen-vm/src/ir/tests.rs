@@ -881,6 +881,87 @@ fn fields_of_a_class_with_a_layout_are_found_by_place() {
 
 fn inferred(functions: Vec<Function>) -> Vec<infer::Types> { infer::module(&module(functions)) }
 
+/// A program that calls a closure which another function returns, or one of two with `both`.
+fn returned_closure(both: bool) -> Vec<Function> {
+    let mut main = Builder::new("main", 0);
+    let (make, arg, f, out) = (main.reg(), main.reg(), main.reg(), main.reg());
+    main.emit(Op::Closure { dst: make, function: 1, captures: vec![] });
+    main.constant(arg, Const::Num(1.0));
+    main.call(f, make, [arg]);
+    main.call(out, f, Args::none());
+    main.ret(Args::none());
+    let mut b = Builder::new("make", 1);
+    let c = b.reg();
+    b.emit(Op::Closure { dst: c, function: 2, captures: vec![Capture::Reg(0)] });
+    if both {
+        let one = b.label();
+        b.branch(0, true, one);
+        b.emit(Op::Closure { dst: c, function: 3, captures: vec![Capture::Reg(0)] });
+        b.bind(one);
+    }
+    b.ret([c]);
+    let inner = || {
+        let mut b = Builder::new("inner", 0);
+        b.function().captures = 1;
+        let dst = b.reg();
+        b.emit(Op::GetCapture { dst, index: 0 });
+        b.ret([dst]);
+        b.finish().unwrap()
+    };
+    vec![main.finish().unwrap(), b.finish().unwrap(), inner(), inner()]
+}
+
+#[test]
+fn a_returned_closure_is_known_to_who_calls_it() {
+    let calls = |f: &Function| -> Vec<usize> {
+        f.code.iter().enumerate().filter(|(_, i)| matches!(i.op, Op::Call { .. })).map(|(pc, _)| pc).collect()
+    };
+    let functions = returned_closure(false);
+    let at = calls(&functions[0]);
+    let types = inferred(functions);
+    assert_eq!([types[0].callee(at[0]), types[0].callee(at[1])], [Some(1), Some(2)]);
+    // What it captured by value has the type it had when the closure was made.
+    assert_eq!(types[2].result, Type::Num);
+    let functions = returned_closure(true);
+    let at = calls(&functions[0]);
+    let types = inferred(functions);
+    assert_eq!([types[0].callee(at[0]), types[0].callee(at[1])], [Some(1), None]);
+}
+
+/// A counter in a cell that `add` changes by its argument. With `early` something runs while the cell is empty.
+fn counter(by: Const, early: bool) -> Vec<Function> {
+    let mut main = Builder::new("main", 0);
+    let (n, cell, add, arg, out) = (main.reg(), main.reg(), main.reg(), main.reg(), main.reg());
+    main.constant(n, Const::Nil);
+    main.emit(Op::NewCell { dst: cell, src: n });
+    main.emit(Op::Closure { dst: add, function: 1, captures: vec![Capture::Reg(cell)] });
+    if early {
+        main.get_global(out, "other");
+        main.call(out, out, Args::none());
+    }
+    main.constant(n, Const::Num(0.0));
+    main.emit(Op::SetCell { cell, src: n });
+    main.constant(arg, by);
+    main.call(out, add, [arg]);
+    main.ret(Args::none());
+    let mut b = Builder::new("add", 1);
+    b.function().captures = 1;
+    let t = b.reg();
+    b.emit(Op::GetCapturedCell { dst: t, index: 0 });
+    b.binary(t, Arith::Add, t, 0usize);
+    b.emit(Op::SetCapturedCell { index: 0, src: t });
+    b.ret(Args::none());
+    vec![main.finish().unwrap(), b.finish().unwrap()]
+}
+
+#[test]
+fn a_captured_counter_has_the_type_of_all_that_is_stored_in_it() {
+    let read = |by, early| inferred(counter(by, early))[1].get(1, 1);
+    assert_eq!(read(Const::Num(2.0), false), Type::Num);
+    assert_eq!(read(Const::text("a"), false), Type::Any);
+    assert_eq!(read(Const::Num(2.0), true), Type::Any);
+}
+
 fn optimized(f: Function) -> Vec<Op> {
     let mut m = module(vec![f]);
     m.prepare().unwrap();

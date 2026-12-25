@@ -115,6 +115,19 @@ pub const QUICK_CODE: u32 = 1 << 31;
 impl Callee {
     /// A function that only the runtime enters: no call gives this many arguments.
     pub const NONE: Self = Self { body: 0, size: 0, passes: 0, least: u32::MAX, span: 0, quick: 0, quick_given: 0, reserved: 0 };
+
+    /// Flags of bodies a direct call cannot enter: they make a fiber or take named arguments.
+    pub const GENERAL: u32 = GENERATOR_BODY | ASYNC_BODY | COLLECT_NAMED;
+
+    /// `least` and `span` of a function with these flags, or None for one that only the runtime
+    /// enters. `defaults` tells that it has constant ones, and `checked` that some
+    /// operation of the program checks how many arguments a call gives.
+    pub const fn arity(flags: u32, params: u32, required: u32, only_named: u32, defaults: bool, checked: bool) -> Option<(u32, u32)> {
+        if flags & Self::GENERAL != 0 || only_named != 0 { return None; }
+        let whole = flags & MARKS_MISSING != 0 || defaults;
+        let least = if whole { params } else if !checked { 0 } else if required < params { required } else { params };
+        Some((least, params - least))
+    }
 }
 
 /// What a call site of [`Service::CallSite`] learned, for the runtime's own next call there and for
