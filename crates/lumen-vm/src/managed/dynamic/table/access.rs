@@ -668,7 +668,7 @@ impl Context {
 
     /// `on[key]` with the language's rules for absent keys.
     /// Whether nothing can intercept indexing with `hook` on this list or keyed array.
-    fn t_unhooked(&self, t: &Table, hook: Hook) -> bool {
+    pub(super) fn t_unhooked(&self, t: &Table, hook: Hook) -> bool {
         let absent = self.state().module.hooks.get(hook as usize).is_none_or(|h| *h == abi::NONE);
         absent || !self.rules().has(Rules::PROTOTYPE_FIELD) && t.proto.is_nil() && t.linear.is_empty()
     }

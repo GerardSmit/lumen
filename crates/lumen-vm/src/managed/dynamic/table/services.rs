@@ -197,7 +197,7 @@ impl Context {
 
 service! {
     fn lumen_d1_get_index(ctx, r, a, b, c, imm) {
-        if let Some(v) = r.peek(b, |on| r.peek(c, |key| ctx.t_item(on, key).or_else(|| ctx.t_entry(on, key)).or_else(|| ctx.t_named_entry(on, key, imm)))) {
+        if let Some(v) = r.peek(b, |on| r.peek(c, |key| ctx.t_item(on, key).or_else(|| ctx.t_entry(on, key)).or_else(|| ctx.t_named_entry(on, key, imm)).or_else(|| ctx.t_text_field(on, key)))) {
             r.set(a, v);
             return Ok(());
         }
@@ -207,7 +207,7 @@ service! {
     }
 
     fn lumen_d1_set_index(ctx, r, a, b, c, imm) {
-        if r.peek(b, |on| r.peek(c, |key| r.peek(a, |v| ctx.t_set_item(on, key, v) || ctx.t_set_entry(on, key, v) || ctx.t_set_named_entry(on, key, v)))) { return Ok(()); }
+        if r.peek(b, |on| r.peek(c, |key| r.peek(a, |v| ctx.t_set_item(on, key, v) || ctx.t_set_entry(on, key, v) || ctx.t_set_named_entry(on, key, v) || ctx.t_set_text_field(on, key, v)))) { return Ok(()); }
         ctx.set(&r.get(b), r.get(c), r.get(a))
     }
 

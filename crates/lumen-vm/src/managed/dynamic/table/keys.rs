@@ -297,6 +297,42 @@ impl Context {
         })?
     }
 
+    /// Whether `key` is a text that no hook, role or wrapped value sees before the own fields of the object `t`.
+    fn t_keys_fields(&self, t: &Table, key: &Value, hook: Hook) -> bool {
+        let rules = self.rules();
+        t.kind == abi::OBJECT && matches!(key.tag(), abi::TEXT | abi::SHORT) && key.word().aux & abi::TEXT_SYMBOL == 0
+            && rules.has(Rules::FIELDS_ARE_KEYS) && !rules.has(Rules::FIELD_ROLES)
+            && t.flags & BOXED == 0 && t.keys.is_nil() && t.weak == 0 && self.t_unhooked(t, hook)
+    }
+
+    /// The value of the own plain field that the text `key`, such as one made as the program runs, names.
+    /// None when the general lookup must decide.
+    pub(super) fn t_text_field(&self, on: &Value, key: &Value) -> Option<Value> {
+        let me = on.handle()?;
+        if on.read_table(|t| self.t_keys_fields(t, key, Hook::GetIndex)) != Some(true) { return None; }
+        let hash = self.hash(key).ok()?;
+        on.read_table(|t| {
+            let at = t.find(hash, |k| self.t_same(me, k, key))?;
+            t.plain_value(at, None).filter(|v| v.tag() != abi::HOLE).cloned()
+        })?
+    }
+
+    /// Replace that value. False, with nothing changed, when the general store must decide.
+    pub(super) fn t_set_text_field(&self, on: &Value, key: &Value, value: &Value) -> bool {
+        let Some(me) = on.handle() else { return false };
+        if value.tag() == abi::HOLE || value.is_nil() && self.rules().has(Rules::NIL_REMOVES) { return false; }
+        let open = on.read_table(|t| t.replaceable() && !t.scope && self.t_keys_fields(t, key, Hook::SetIndex)
+            && self.t_unhooked(t, Hook::SetMissing));
+        if open != Some(true) { return false; }
+        let Ok(hash) = self.hash(key) else { return false };
+        let old = on.edit_table(|t| {
+            let at = t.find(hash, |k| self.t_same(me, k, key))?;
+            t.plain_value(at, None).filter(|v| v.tag() != abi::HOLE)?;
+            t.replace_found(at, value)
+        }).flatten();
+        old.is_some()
+    }
+
     /// The shape of the object `on`, when its names in order are all own fields enumeration shows of it, as
     /// [`Context::t_plain_fields`] gives them.
     pub(in crate::managed::dynamic) fn t_listed(&self, on: &Value) -> Option<Rc<Shape>> {
@@ -388,6 +424,31 @@ mod tests {
                 assert!(ctx.t_quick_remove(&map, &Value::num(3.0)).is_none());
             });
         }
+    }
+
+    #[test]
+    fn a_text_made_at_run_time_reaches_own_plain_fields_alone() {
+        let rules = Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
+            .with(Rules::PROTOTYPE_FIELD).with(Rules::FIELDS_ARE_KEYS).with(Rules::TEXT_KEYS);
+        with_names(rules, &["longer name"], |ctx| {
+            let object = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let key = |s: &str| ctx.new_text(s).unwrap();
+            for name in ["longer name", "made up here", "x1"] {
+                assert!(ctx.t_text_field(&object, &key(name)).is_none());
+                assert!(!ctx.t_set_text_field(&object, &key(name), &Value::int(1)));
+                ctx.set(&object, key(name), Value::int(2)).unwrap();
+                assert!(ctx.t_set_text_field(&object, &key(name), &Value::int(3)));
+                assert_eq!(ctx.t_text_field(&object, &key(name)).unwrap().as_index(), Some(3));
+                assert_eq!(ctx.get(&object, &key(name)).unwrap().as_index(), Some(3));
+            }
+            for other in [Value::num(1.0), Value::NIL] { assert!(ctx.t_text_field(&object, &other).is_none()); }
+            object.with_table(|t| t.freeze());
+            assert!(!ctx.t_set_text_field(&object, &key("x1"), &Value::int(4)));
+            assert_eq!(ctx.t_text_field(&object, &key("x1")).unwrap().as_index(), Some(3));
+            let map = ctx.new_table(Table::new(abi::MAP)).unwrap();
+            ctx.raw_set(&map, key("x1"), Value::int(1)).unwrap();
+            assert!(ctx.t_text_field(&map, &key("x1")).is_none());
+        });
     }
 
     #[test]
