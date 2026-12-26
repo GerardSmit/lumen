@@ -122,6 +122,26 @@ fn forget_natives(b: &mut FunctionBuilder<'_>, view: Value) {
     let _ = (b, view);
 }
 
+/// Have the object that the word at `cell` refers to, and its view, say that it has the shape `to` with `count` fields,
+/// which are there.
+pub(super) fn publish(b: &mut FunctionBuilder<'_>, cell: Value, view: Value, to: Value, count: Value) {
+    let field = |offset: usize| offset as i32;
+    let zero = b.iconst(Type::I64, 0);
+    let grown = b.load(MemKind::I64, view, field(offset_of!(abi::Direct, grown)));
+    let lasting = b.iconst(Type::I64, abi::GROWN_LASTING as i64);
+    let held = b.binary(Bin::Bor, to, lasting);
+    b.store(MemKind::I64, grown, held, abi::GROWN_SHAPE_OFFSET);
+    b.store(MemKind::I64, grown, count, abi::GROWN_COUNT_OFFSET);
+    b.store(MemKind::I64, view, to, field(offset_of!(abi::Direct, shape)));
+    // An object that has its fields in its slot tells their shape there, too.
+    let object = b.load(MemKind::I64, cell, abi::BITS_OFFSET as i32);
+    let own = b.load(MemKind::I64, object, abi::RECORD_SHAPE as i32);
+    let here = b.icmp(IntCC::Ne, own, zero);
+    let own = b.select(here, to, zero);
+    b.store(MemKind::I64, object, own, abi::RECORD_SHAPE as i32);
+    forget_natives(b, view);
+}
+
 fn emit_add(b: &mut FunctionBuilder<'_>, Way { removes, moves, alone }: Way) {
     let field = |offset: usize| offset as i32;
     let entry = b.create_entry_block();
@@ -198,19 +218,7 @@ fn emit_add(b: &mut FunctionBuilder<'_>, Way { removes, moves, alone }: Way) {
     let last = b.binary(Bin::Isub, count, one);
     let slot = b.scaled_addr(slots, last, i64::from(abi::WORD_BYTES));
     give(b, value, tag, slot, moves);
-    let grown = b.load(MemKind::I64, view, field(offset_of!(abi::Direct, grown)));
-    let lasting = b.iconst(Type::I64, abi::GROWN_LASTING as i64);
-    let held = b.binary(Bin::Bor, to, lasting);
-    b.store(MemKind::I64, grown, held, abi::GROWN_SHAPE_OFFSET);
-    b.store(MemKind::I64, grown, count, abi::GROWN_COUNT_OFFSET);
-    b.store(MemKind::I64, view, to, field(offset_of!(abi::Direct, shape)));
-    // An object that has its fields in its slot tells their shape there, too.
-    let object = b.load(MemKind::I64, object, abi::BITS_OFFSET as i32);
-    let own = b.load(MemKind::I64, object, abi::RECORD_SHAPE as i32);
-    let here = b.icmp(IntCC::Ne, own, zero);
-    let own = b.select(here, to, zero);
-    b.store(MemKind::I64, object, own, abi::RECORD_SHAPE as i32);
-    forget_natives(b, view);
+    publish(b, object, view, to, count);
     let stored = b.iconst(Type::I32, 1);
     b.ret(&[stored]);
     b.switch_to_block(miss);

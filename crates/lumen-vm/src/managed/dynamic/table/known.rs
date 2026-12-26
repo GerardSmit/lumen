@@ -90,6 +90,15 @@ impl Context {
         });
     }
 
+    /// Keep that a copy of a table of `shape` gets its `count` fields as they are, and that `root` is the shape of new
+    /// records.
+    pub(super) fn t_keep_copies(&self, shape: u64, count: usize, root: &Rc<Shape>) {
+        self.t_keep_lookup(LookupSite {
+            shape, key: self.t_lookup_key(0) | abi::Lookup::COPIES, proto: Rc::as_ptr(root) as usize as u64, changes: table::changes(),
+            kind: abi::LOOKUP_COPY, value: Value::plain(Word { tag: abi::NIL, aux: count as u32, bits: 0 }), ..LookupSite::default()
+        });
+    }
+
     /// Keep that `class` itself has the initializer `init`, which `plan` enters, under the constant `name`.
     pub(in crate::managed::dynamic) fn t_keep_own(&self, class: &Value, name: u32, init: &Value, plan: &Plan) {
         let Some(at) = class.handle() else { return };

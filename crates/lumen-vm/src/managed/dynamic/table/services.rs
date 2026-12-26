@@ -1127,6 +1127,11 @@ mod field_site_tests {
             let shape = |v: &Value| (v.payload().unwrap().borrow().shape, v.read_table(|t| t.direct.shape).unwrap());
             assert_eq!(shape(&to), shape(&from));
             assert_ne!(shape(&to).0, 0);
+            {
+                let lookups = ctx.state().lookups.borrow();
+                let kept = lookups.find(shape(&from).1, ctx.t_lookup_key(0) | abi::Lookup::COPIES).unwrap();
+                assert_eq!((kept.kind, kept.value.word().aux), (abi::LOOKUP_COPY, 2));
+            }
             // It is empty no more, and nothing is copied into itself.
             assert!(!ctx.t_spread_slots(&to, &from) && !ctx.t_spread_slots(&to, &to));
             // A definition that has a site adds the field, and then replaces it.

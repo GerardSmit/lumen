@@ -41,6 +41,7 @@ mod bitwise;
 pub(super) mod borrowed;
 mod cells;
 mod closures;
+mod copied;
 mod defined;
 pub(super) mod found;
 pub(super) mod limb;
@@ -3676,7 +3677,7 @@ impl Lower<'_, '_, '_> {
             }
             Op::NewSized { dst, kind, items, keys } => {
                 let room = if matches!(*kind, abi::MAP | abi::OBJECT | abi::CLASS) { *keys + self.copied_room(*dst) } else { *items };
-                self.call(Service::New, r(dst), room, 0, *kind)?;
+                if *kind == abi::OBJECT { self.sized_record(r(dst), room)?; } else { self.call(Service::New, r(dst), room, 0, *kind)?; }
             }
             Op::NewObject { dst, kind, proto } => self.call(Service::NewObject, r(dst), r(proto), 0, *kind)?,
             Op::NewClass { dst, name, bases, .. } => {
@@ -3846,6 +3847,7 @@ impl Lower<'_, '_, '_> {
                     Intrinsic::ToKey if count == 1 => self.key(dst, at)?,
                     Intrinsic::Length if count == 1 && self.in_loop() =>
                         self.length(dst, at, |l| l.call(Service::Intrinsic, dst, at, 1, Intrinsic::Length as u32))?,
+                    Intrinsic::CopyProperties if count == 2 => self.copy_fields(dst, at)?,
                     _ => self.call(Service::Intrinsic, dst, at, count, *id as u32)?,
                 }
             }
