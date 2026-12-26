@@ -651,8 +651,9 @@ mod tests {
         };
         let types = |key: ir::Type, value: ir::Type| move |_: usize, r: Option<u32>| if r.is_some() { key } else { value };
         use ir::Type::{Any, Num, Text};
-        assert!(read(false, &types(Num, Num)) && read(true, &types(Num, Any)));
-        assert!(!read(false, &types(Num, Any)) && !read(true, &types(Num, Text)));
+        assert!(read(true, &types(Num, Num)) && read(true, &types(Num, Any)));
+        // What is only passed on is read as any value, which nothing can make wrong.
+        assert!(!read(false, &types(Num, Num)) && !read(false, &types(Num, Any)) && !read(true, &types(Num, Text)));
         assert!(!read(true, &types(Text, Num)) && !read(true, &types(Any, Any)));
     }
 
