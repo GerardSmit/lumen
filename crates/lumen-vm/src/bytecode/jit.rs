@@ -457,9 +457,6 @@ pub struct SequenceSpec<L: super::Lang> {
     /// The registers of an instruction that adds the elements of the value in the second one to the list
     /// in the first one.
     pub extend: fn(&super::Insn) -> Option<(u8, u8)>,
-    /// `extent(lang, source)`: how many elements `extend` would append from the value at `source`.
-    /// A NaN unless iteration has no effects and takes no calls.
-    pub extent: Option<unsafe extern "C" fn(*mut u8, *const u8) -> f64>,
     /// The register of the list that an instruction adds values to, that of the first of them, and how many.
     pub append: fn(&super::Insn) -> Option<(u8, u8, u8)>,
     /// What makes a list of so many elements, with room for more when it `grows`.
@@ -2205,17 +2202,9 @@ pub struct WordFn {
     pub wide: Option<unsafe extern "C" fn(*mut u8, u64, u64, u64, u64) -> u64>,
     /// `call` for any number of arguments.
     pub many: Option<WordMany>,
-    /// Does what `call` does, but gives only the part of its result named here, or the hole.
-    pub counts: Option<(WordCount, unsafe extern "C" fn(*mut u8, u64, u64, u64) -> u64)>,
-}
-
-/// What a native can give without making its result.
-#[derive(Clone, Copy)]
-pub enum WordCount {
-    /// Its truth value.
-    Truth,
-    /// The number of elements of a fresh list. Reading its length has no effects.
-    Length,
+    /// Does what `call` does, but gives no more of its result than what that counts as in a condition: a
+    /// boolean, or the hole.
+    pub counts: Option<unsafe extern "C" fn(*mut u8, u64, u64, u64) -> u64>,
 }
 
 /// A [`WordFn`] with any number of arguments.
@@ -2293,15 +2282,11 @@ pub enum WordGives {
 }
 
 impl WordFn {
-    /// The same native where only the count is of use.
+    /// The same native where only what its result counts as in a condition is of use.
     pub(super) fn counting(self) -> Option<WordFn> {
-        let (what, call) = self.counts?;
-        let gives = match what {
-            WordCount::Truth => WordGives::Truth,
-            WordCount::Length => WordGives::Number,
-        };
+        let call = self.counts?;
         let args = self.args.min(2);
-        Some(WordFn { call, args, inline: None, gives, makes: None, wide: None, many: None, counts: None, ..self })
+        Some(WordFn { call, args, inline: None, gives: WordGives::Truth, makes: None, wide: None, many: None, counts: None, ..self })
     }
 
     /// What a call of `call` does to memory.

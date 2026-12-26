@@ -1878,15 +1878,16 @@ impl<L: Lang> Tr<'_, '_, L> {
         Some(())
     }
 
-    /// Evaluate the instruction `i` at `at` of `body` when it adds values to a list that was not made.
-    pub(super) fn adds_unmade(&mut self, body: &Body<'_, L>, s: &mut State, at: usize, i: &Insn, bail: Block) -> Option<Option<Flow>> {
-        let (Some(seq), Some(host)) = (L::JIT_SEQUENCE, self.host.filter(|_| self.stretch.on)) else { return Some(None) };
+    /// Evaluate the instruction `i` at `at` of `body` when it adds so many values to a list that was not
+    /// made: whether it does.
+    pub(super) fn adds_unmade(&mut self, body: &Body<'_, L>, s: &mut State, at: usize, i: &Insn, bail: Block) -> Option<bool> {
+        let (Some(seq), Some(host)) = (L::JIT_SEQUENCE, self.host.filter(|_| self.stretch.on)) else { return Some(false) };
         let (append, extend) = ((seq.append)(i), (seq.extend)(i));
-        let Some(to) = append.map(|a| a.0).or(extend.map(|e| e.0)) else { return Some(None) };
-        let Iv::Rec(r) = self.read(body, s, to.into())? else { return Some(None) };
+        let Some(to) = append.map(|a| a.0).or(extend.map(|e| e.0)) else { return Some(false) };
+        let Iv::Rec(r) = self.read(body, s, to.into())? else { return Some(false) };
         let rec = &self.stretch.records[r];
         if !rec.of.steps() || rec.of.elements() != Some(rec.fields.len()) {
-            return Some(None);
+            return Some(false);
         }
         let mut fields = rec.fields.clone();
         if let Some((_, first, count)) = append {
@@ -1897,39 +1898,19 @@ impl<L: Lang> Tr<'_, '_, L> {
             let from = self.read(body, s, from.into())?;
             if let Iv::Rec(x) = from {
                 if !self.stretch.records[x].of.steps() {
-                    return Some(None);
+                    return Some(false);
                 }
                 self.steps_by_index(&seq, host, from, bail)?;
                 fields.extend(&self.stretch.records[x].fields);
             } else {
-                let next = at + i.len as usize;
-                let extent = seq.extent.filter(|_| !self.aot && !from.unmade() && s.writes.is_empty());
-                if let Some((extent, (dst, after))) = extent.and_then(|f| Some((f, self.only_length(body, next, to.into())?))) {
-                    // The destination may also be held by a cell, another register or an enclosing call.
-                    let mut live = self.live_at(body, next);
-                    live.remove(to.into());
-                    let others = self.places(body, s, &live, On::Here, &[]);
-                    if !others.iter().any(|&v| s.now(v).is_none_or(|v| v.same(Iv::Rec(r)))) {
-                        let source = self.value_addr(from, L::JIT_ELEM?.tags, bail)?;
-                        let f = self.helper(extent as usize, &[PTR, PTR], Some(Type::F64));
-                        let n = self.fb.call_fn(f, &[self.lang, source])[0];
-                        let prefix = self.fb.f64const(fields.len() as f64);
-                        let n = self.fb.binary(BinaryOp::Fadd, prefix, n);
-                        let limit = self.fb.f64const(i32::MAX as f64);
-                        let fits = self.fb.fcmp(FloatCC::Le, n, limit);
-                        self.guard_or(fits, bail);
-                        Self::set(s, dst, Iv::Num(n))?;
-                        return Some(Some(Flow::Goto(after)));
-                    }
-                }
                 let count = body.q.jit.count(at + i.len as usize - 1).filter(|n| fields.len() + n <= crate::bytecode::jit::MOST_VALUES);
-                let Some(count) = count.filter(|_| !from.unmade() && !self.stretch.wide()) else { return Some(None) };
+                let Some(count) = count.filter(|_| !from.unmade() && !self.stretch.wide()) else { return Some(false) };
                 self.steps_by_index(&seq, host, from, bail)?;
                 fields.extend(self.elements_of(from, count, bail)?);
             }
         }
         self.list_now(s, r, fields, false)?;
-        Some(Some(Flow::Next))
+        Some(true)
     }
 
     /// The `count` elements of the list `from`, which has as many.

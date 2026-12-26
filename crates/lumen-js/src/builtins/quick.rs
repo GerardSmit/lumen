@@ -16,7 +16,7 @@ use crate::bytecode::shared::emit::records::Entries;
 use crate::interpreter::{Interp, MAX_STR_LEN};
 use crate::value::{Callable, Exotic, Gc, Kinds, NativeFn, Object, PackedValue, Value};
 use lumen_codegen::ir::AliasClass;
-use lumen_vm::bytecode::jit::{ManyFn, WordCount, WordFn, WordGives, WordInlineFn, WordMakes, WordMany};
+use lumen_vm::bytecode::jit::{ManyFn, WordFn, WordGives, WordInlineFn, WordMakes, WordMany};
 use lumen_vm::bytecode::CodeTable;
 use lumen_vm::heap::Ref;
 use std::cell::RefCell;
@@ -71,7 +71,7 @@ struct Quick {
     spares_numbers: bool,
     makes: Option<WordMakes>,
     inline: Option<WordInlineFn>,
-    counts: Option<(WordCount, Own)>,
+    counts: Option<Own>,
 }
 
 const fn releasing(q: Quick) -> Quick {
@@ -85,12 +85,7 @@ const fn sparing(q: Quick) -> Quick {
 
 /// `q`, which does what `counts` does but for the result, of which that gives only what it counts as in a condition.
 const fn counting(q: Quick, counts: Own) -> Quick {
-    Quick { counts: Some((WordCount::Truth, counts)), ..q }
-}
-
-/// The same guards and effects, giving just the length of the fresh array.
-const fn measuring(q: Quick, length: Own) -> Quick {
-    Quick { counts: Some((WordCount::Length, length)), ..q }
+    Quick { counts: Some(counts), ..q }
 }
 
 const fn in_place(q: Quick, inline: WordInlineFn) -> Quick {
@@ -129,8 +124,8 @@ const COUNT: usize = 112;
 static QUICK: [Quick; COUNT] = {
     use WordGives::{Kept, Number, Own, Truth};
     [
-        measuring(quick(array_slice, slice::<false>, 0, 2, Own, LIST_WRITES), slice::<true>),
-        measuring(quick(array_concat, concat::<false>, 0, 3, Own, LIST_WRITES), concat::<true>),
+        quick(array_slice, slice, 0, 2, Own, LIST_WRITES),
+        quick(array_concat, concat, 0, 3, Own, LIST_WRITES),
         quick(array_join, join, 0, 1, Own, LIST_WRITES),
         quick(array_index_of, index_of, 1, 1, Number, &[]),
         quick(array_includes, includes, 1, 1, Truth, &[]),
@@ -348,8 +343,7 @@ pub(crate) fn word_fn(f: NativeFn) -> Option<WordFn> {
     // One that runs as the native itself takes any number, too.
     let many = (!matches!(q.run, Run::Own(_))).then_some(WordMany { call: entry.many, adds: None });
     let wide = (args > 2).then_some(entry.wide);
-    let counts = q.counts.map(|(what, _)| (what, entry.counts));
-    Some(WordFn { call: entry.call, inline, args, least, gives, writes, caches: &[], releases, spares_numbers: q.spares_numbers, makes, wide, many, counts })
+    Some(WordFn { call: entry.call, inline, args, least, gives, writes, caches: &[], releases, spares_numbers: q.spares_numbers, makes, wide, many, counts: q.counts.map(|_| entry.counts) })
 }
 
 // Which native it is is known here, so that it runs as a part of these where it is small.
@@ -366,7 +360,7 @@ unsafe extern "C" fn many_words<const K: usize>(lang: *mut u8, this: u64, args: 
 }
 
 unsafe extern "C" fn counted<const K: usize>(lang: *mut u8, this: u64, a: u64, b: u64) -> u64 {
-    kept_word(on_words(lang, this, [a, b], |i, this, args| (QUICK[K].counts?.1)(i, this, args)))
+    kept_word(on_words(lang, this, [a, b], |i, this, args| QUICK[K].counts?(i, this, args)))
 }
 
 #[inline(never)]
@@ -754,7 +748,7 @@ fn position(v: Option<&Value>, len: usize, none: usize) -> Option<usize> {
     }
 }
 
-fn slice<const LENGTH: bool>(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
+fn slice(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
     let b = usual_array(i, this)?;
     let len = b.props.packed_elements()?.len();
     if !matches!(b.props.length_property()?.value(), Value::Num(n) if n == len as f64) {
@@ -762,15 +756,10 @@ fn slice<const LENGTH: bool>(i: &mut Interp, this: &Value, args: &[Value]) -> Op
     }
     let from = position(args.first(), len, 0)?;
     let to = position(args.get(1), len, len)?.max(from);
-    if LENGTH {
-        // Even a discarded copy would read inherited properties at holes.
-        b.props.elements_without_holes()?;
-        return Some(Value::Num((to - from) as f64));
-    }
     Object::slice_packed(&b, from, to, i.array_proto.clone()).map(Value::Obj)
 }
 
-fn concat<const LENGTH: bool>(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
+fn concat(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
     const MOST: usize = 4;
     if args.len() >= MOST || !matches!(this, Value::Obj(_)) {
         return None;
@@ -791,10 +780,6 @@ fn concat<const LENGTH: bool>(i: &mut Interp, this: &Value, args: &[Value]) -> O
             (None, Some(v)) => std::slice::from_ref(v),
             (None, None) => break,
         };
-    }
-    if LENGTH {
-        let n = runs.iter().map(|run| run.len() as u64).sum::<u64>();
-        return (n <= i32::MAX as u64).then_some(Value::Num(n as f64));
     }
     Some(Value::Obj(Object::new_array_of_runs(i.array_proto.clone(), &runs)))
 }

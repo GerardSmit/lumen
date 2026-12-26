@@ -916,18 +916,6 @@ pub(crate) fn extends(insn: &lumen_vm::bytecode::Insn) -> Option<(u8, u8)> {
     (insn.opcode() == code::EXTEND && insn.c() == 0).then_some((insn.a() as u8, insn.b() as u8))
 }
 
-/// [`extend_leaf`] where only the length is read.
-#[cfg(feature = "jit")]
-pub(crate) unsafe extern "C" fn extent(lang: *mut u8, source: *const u8) -> f64 {
-    let i = &(*(lang as *const JsLang)).0;
-    let Value::Obj(o) = &*source.cast::<Value>() else { return f64::NAN };
-    if i.terminating || !crate::bytecode::iter_fast::array_ok(i, o) {
-        return f64::NAN;
-    }
-    let b = o.borrow();
-    b.props.full_packed().map_or(f64::NAN, |all| all.len() as f64)
-}
-
 /// The registers of the list that [`code::APPEND`] adds to and of the first value, and how many there are.
 #[cfg(feature = "jit")]
 pub(crate) fn appends(insn: &lumen_vm::bytecode::Insn) -> Option<(u8, u8, u8)> {

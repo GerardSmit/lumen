@@ -1961,8 +1961,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 }
                 return Some(Flow::Next);
             }
-            if let Some(flow) = self.adds_unmade(body, s, at, &i, bail)? {
-                return Some(flow);
+            if self.adds_unmade(body, s, at, &i, bail)? {
+                return Some(Flow::Next);
             }
             if let (Some(seq), Some(host)) = (L::JIT_SEQUENCE.filter(|_| body.itself()), self.host) {
                 if let Some((dst, src)) = (seq.start)(&i) {
@@ -2960,21 +2960,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             match (site.what, &args[..]) {
                 (NativeUse::Word(f), _) => {
                     let next = at + i.len as usize;
-                    let mut f = f;
-                    if let Some(count) = f.counting().filter(|f| args.len() <= f.args as usize) {
-                        if count.gives == WordGives::Truth {
-                            if self.only_counts(body, next, a) {
-                                f = count;
-                            }
-                        } else if c == 2 {
-                            if let Some((dst, after)) = self.only_length(body, next, a) {
-                                let n = self.word_call(body, s, (at, next, Some(a)), count, recv, &args)?;
-                                self.called(s, &i, Iv::Nil)?;
-                                Self::set(s, dst, n)?;
-                                return Some(Flow::Goto(after));
-                            }
-                        }
-                    }
+                    let f = f.counting().filter(|f| args.len() <= f.args as usize && self.only_counts(body, next, a)).unwrap_or(f);
                     self.word_call(body, s, (at, next, Some(a)), f, recv, &args)?
                 }
                 (NativeUse::Each(op), _) if args.len() == op.args() => {
