@@ -1,5 +1,5 @@
-//! Fields in the typed body. A place asks its own record first and then the one of the program for the shape (see
-//! `located.rs`), and only leaves for the general body when both miss.
+//! Fields in the typed body. A place asks the shape first. On a miss a shared helper checks the record of
+//! the place and that of the program (see `located.rs`) before leaving for the general body.
 //!
 //! What was looked up of an object stays true of it as long as its register does and nothing runs that could give it
 //! another shape. So the shape and the address of the fields stay in variables beside the register, and the next read
@@ -105,7 +105,7 @@ impl Lower<'_, '_, '_> {
         let f = self.f;
         let (ir::Op::GetField { name, .. } | ir::Op::SetField { name, .. }) = &f.code[self.pc].op else { return Err("no field".into()) };
         let name = self.build.pool.add(name);
-        let site = self.build.field_site(self.unit, self.pc);
+        let rules = self.build.rule_index(self.rules)?.unwrap_or(0);
         let (object, fields) = if had != Had::Nothing {
             let object = self.bits(MemKind::I64, on);
             let mut n = self.numbers(bail)?;
@@ -120,8 +120,12 @@ impl Lower<'_, '_, '_> {
         };
         let (other, done) = (self.b.create_block(), self.b.create_block());
         let word = self.b.append_block_param(done, Type::I64);
-        let at = borrowed::cached_field(&mut self.b, self.ctx, fields, site, other);
-        self.b.jump(done, &[at]);
+        if let Some(key) = abi::ShapeSlots::key(name, u64::from(rules)) {
+            let at = borrowed::indexed_field(&mut self.b, fields, key, other);
+            self.b.jump(done, &[at]);
+        } else {
+            self.b.jump(other, &[]);
+        }
         self.b.switch_to_block(other);
         let at = self.locate(object, fields, name, own)?;
         let none = self.b.iconst(Type::I64, 0);

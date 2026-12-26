@@ -88,9 +88,33 @@ pub(in super::super) fn fields(b: &mut FunctionBuilder<'_>, object: Value, slow:
 pub(in super::super) fn cached_field(
     b: &mut FunctionBuilder<'_>, ctx: Value, fields: Fields, site: u32, slow: Block,
 ) -> Value {
-    let (_, record) = method_entry(b, ctx, site, slow);
+    let site = b.iconst(Type::I32, i64::from(site));
+    field_at_site(b, ctx, fields, site, slow)
+}
+
+pub(super) fn field_at_site(b: &mut FunctionBuilder<'_>, ctx: Value, fields: Fields, site: Value, slow: Block) -> Value {
+    let (_, record) = record_of(b, ctx, site, slow);
     let column = layout_of(b, fields.shape, record, true, slow);
     slot_at(b, fields.slots, column, slow)
+}
+
+/// Match the complete key before using the slot. The shape certifies the extent
+/// of the current storage. The caller still checks presence and permission to write.
+pub(super) fn indexed_field(b: &mut FunctionBuilder<'_>, fields: Fields, (at, key): (usize, u32), slow: Block) -> Value {
+    let zero = b.iconst(Type::I64, 0);
+    let some = b.icmp(IntCC::Ne, fields.shape, zero);
+    b.guard(some, slow);
+    even(b, fields.shape, true, slow);
+    let entry = b.load(MemKind::I32, fields.shape, (at * std::mem::size_of::<u32>()) as i32);
+    let mask = b.iconst(Type::I32, i64::from(!abi::ShapeSlots::SLOT as i32));
+    let actual = b.binary(Bin::Band, entry, mask);
+    let want = b.iconst(Type::I32, i64::from(key as i32));
+    let hit = b.icmp(IntCC::Eq, actual, want);
+    b.guard(hit, slow);
+    let low = b.iconst(Type::I32, i64::from(abi::ShapeSlots::SLOT));
+    let slot = b.binary(Bin::Band, entry, low);
+    let index = b.convert(lumen_codegen::ConvOp::Uext, Type::I64, slot);
+    b.scaled_addr(fields.slots, index, i64::from(abi::WORD_BYTES))
 }
 
 /// The actual REF is live until this pure projection finishes. Cells
@@ -658,6 +682,35 @@ mod tests {
             env.store(912 + u64::from(abi::TAG_OFFSET), 4, u64::from(tag));
             assert_eq!(run(&f, &mut env, &[0, 768]).unwrap(), [expected]);
         }
+    }
+
+    #[test]
+    fn a_shape_slot_requires_a_real_shape_and_the_exact_name_and_rules() {
+        let mut f = Function::new("indexed", Signature::new(vec![Type::I64, Type::I64], vec![Type::I64]));
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let fields = Fields { shape: b.block_params(entry)[0], slots: b.block_params(entry)[1] };
+        let miss = b.create_block();
+        let key = abi::ShapeSlots::key(1, 200).unwrap();
+        let word = indexed_field(&mut b, fields, key, miss);
+        b.ret(&[word]);
+        b.switch_to_block(miss);
+        let zero = b.iconst(Type::I64, 0);
+        b.ret(&[zero]);
+        b.finish();
+        lumen_codegen::verify::verify(&f).unwrap();
+        let mut env = BufferEnv { mem: vec![0; 320] };
+        for shape in [0, abi::PACKED_SHAPE, abi::library_shape(abi::LIST, true, false), 64] {
+            assert_eq!(run(&f, &mut env, &[shape, 512]).unwrap(), [0]);
+        }
+        for (name, rules, slot, expected) in [(33, 200, 1, 0), (1, 201, 2, 0), (1, 200, 0, 512), (1, 200, 3, 560)] {
+            let (at, tag) = abi::ShapeSlots::key(name, rules).unwrap();
+            assert_eq!(at, key.0);
+            env.store(64 + at as u64 * 4, 4, u64::from(tag | slot));
+            assert_eq!(run(&f, &mut env, &[64, 512]).unwrap(), [expected]);
+        }
+        assert!(abi::ShapeSlots::key(65535, 0).is_none());
+        assert!(abi::ShapeSlots::key(0, 256).is_none());
     }
 
     #[test]

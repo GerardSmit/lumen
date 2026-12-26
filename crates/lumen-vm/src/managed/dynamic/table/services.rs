@@ -235,7 +235,7 @@ service! {
         }
         if let Some((v, found)) = r.peek(b, |on| ctx.t_read_site(on, ctx.constant(imm))) {
             match (place, found) {
-                (Some(place), Some(found)) => ctx.t_keep_slot(place, imm, found),
+                (Some(place), Some(found)) => r.peek(b, |on| ctx.t_keep_slot(on, place, imm, found)),
                 (place, None) => r.peek(b, |on| ctx.t_keep_read(place, on, ctx.constant(imm))),
                 (None, _) => {}
             }
@@ -321,7 +321,7 @@ service! {
         };
         let value = match r.peek(b, |on| ctx.t_store_slot(on, ctx.constant(imm), value)) {
             Ok(found) => {
-                if let Some(site) = site { ctx.t_keep_slot(site, imm, found); }
+                if let Some(site) = site { r.peek(b, |on| ctx.t_keep_slot(on, site, imm, found)); }
                 fill_site(ctx, &r, c, Some(found));
                 return Ok(());
             }
@@ -636,7 +636,7 @@ service! {
             };
             value = match r.peek(a, |on| r.peek(b, |key| ctx.t_store_slot(on, key, value))) {
                 Ok(found) => {
-                    if let Some((name, _)) = r.peek(b, |key| ctx.name_hint(key)) { ctx.t_keep_slot(site, name, found); }
+                    if let Some((name, _)) = r.peek(b, |key| ctx.name_hint(key)) { r.peek(a, |on| ctx.t_keep_slot(on, site, name, found)); }
                     fill_site(ctx, &r, scratch, Some(found));
                     return Ok(());
                 }
@@ -1055,6 +1055,28 @@ mod field_site_tests {
             let r = unsafe { Regs::new(words.as_mut_ptr().cast()) };
             fill_site(ctx, &r, 1, None);
             assert_eq!(which(), (0, 0, 0, 0));
+        });
+    }
+
+    #[test]
+    fn a_shape_shares_slot_numbers_across_objects_but_never_their_values() {
+        with_names(Rules::FIELDS_ARE_KEYS.with(Rules::TEXT_KEYS), &["first", "field"], |ctx| {
+            let make = |n| {
+                let on = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+                ctx.raw_set(&on, ctx.constant(0).clone(), Value::int(0)).unwrap();
+                ctx.raw_set(&on, ctx.constant(1).clone(), Value::int(n)).unwrap();
+                on
+            };
+            let (a, b) = (make(7), make(8));
+            let (at, key) = abi::ShapeSlots::key(1, ctx.state().activations.rule_set()).unwrap();
+            let slot = |on: &Value| on.read_table(|t| t.fixed.as_ref().unwrap().shape.slots.0[at].get()).unwrap();
+            assert_eq!(slot(&b), 0);
+            assert_eq!(read(ctx, &a, Word::field_site(1)).0, Word::int(7));
+            assert_eq!(slot(&b), key | 1);
+            assert_eq!(read(ctx, &b, Word::field_site(2)).0, Word::int(8));
+            ctx.remove(&b, ctx.constant(1)).unwrap();
+            assert_eq!(slot(&b), 0);
+            assert_eq!(slot(&a), key | 1);
         });
     }
 

@@ -208,7 +208,9 @@ impl Entries {
 /// instances. Maps and objects grow theirs a name at a time from the root of their kind, so tables
 /// that got the same names in the same order share a shape. The names are owned values, so they stay
 /// alive as long as the shape does.
+#[repr(C)]
 pub(super) struct Shape {
+    slots: abi::ShapeSlots,
     pub(super) names: Box<[Value]>,
     /// For a shape that grows: the hash of every name, and the kind of the tables that have it.
     grown: Option<(Box<[u64]>, u32)>,
@@ -254,14 +256,14 @@ const MAX_NAMES: usize = match crate::heap::PROFILE {
 impl Shape {
     /// The fields of a class with a layout.
     pub(super) fn layout(names: Box<[Value]>, kept: bool) -> Self {
-        Self { names, grown: None, room: Rc::default(), next: core::cell::RefCell::new(Vec::new()), previous: Default::default(), kept, declared: Box::default(), spreads: Default::default() }
+        Self { slots: Default::default(), names, grown: None, room: Rc::default(), next: core::cell::RefCell::new(Vec::new()), previous: Default::default(), kept, declared: Box::default(), spreads: Default::default() }
     }
 
     pub(super) fn declaring(self, declared: Box<[Declared]>) -> Self { Self { declared, ..self } }
 
     /// The shape without names that the tables of `kind` grow from.
     pub(super) fn root(kind: u32) -> Rc<Self> {
-        Rc::new(Self { names: Box::default(), grown: Some((Box::default(), kind)), room: Rc::new(core::cell::Cell::new(MAX_NAMES)), next: core::cell::RefCell::new(Vec::new()), previous: Default::default(), kept: true, declared: Box::default(), spreads: Default::default() })
+        Rc::new(Self { slots: Default::default(), names: Box::default(), grown: Some((Box::default(), kind)), room: Rc::new(core::cell::Cell::new(MAX_NAMES)), next: core::cell::RefCell::new(Vec::new()), previous: Default::default(), kept: true, declared: Box::default(), spreads: Default::default() })
     }
 
     fn grows(&self) -> bool { self.grown.is_some() }
@@ -288,7 +290,7 @@ impl Shape {
         more.extend_from_slice(hashes);
         more.push(hash);
         let shape = Rc::new(Self {
-            names: names.into_boxed_slice(), grown: Some((more.into_boxed_slice(), *kind)), room: self.room.clone(), next: core::cell::RefCell::new(Vec::new()),
+            slots: Default::default(), names: names.into_boxed_slice(), grown: Some((more.into_boxed_slice(), *kind)), room: self.room.clone(), next: core::cell::RefCell::new(Vec::new()),
             previous: Rc::downgrade(self), kept: true, declared: Box::default(), spreads: Default::default(),
         });
         if self.next.borrow_mut().try_reserve(1).is_err() { return None; }
