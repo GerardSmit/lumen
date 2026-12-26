@@ -1007,7 +1007,7 @@ impl<'a> Analysis<'a> {
         vec![match op {
             Op::Nop | Op::Reached | Op::Enter { .. } | Op::Leave => Act::Nop,
             Op::Intact { dst } => Act::Intact(*dst as u32),
-            Op::RunsNative { .. } | Op::IsClosure { .. } | Op::HasAccessor { .. } => {
+            Op::RunsNative { .. } | Op::IsClosure { .. } | Op::StepsPlainly { .. } | Op::HasAccessor { .. } => {
                 let (reads, writes) = used();
                 Act::Effect { reads, writes, result: Some(Kind::Bool), pure: false }
             }
