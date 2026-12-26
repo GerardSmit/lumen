@@ -85,6 +85,21 @@
       "exceptions"
     ]
   },
+  "javascript/replaced_members.js": {
+    "row": "Call functions of a namespace in loops and read its constants, while members are replaced and removed through another name of it in the middle of a loop and by an argument, and the global gets another object.",
+    "groups": [
+      "calls",
+      "objects",
+      "exceptions"
+    ]
+  },
+  "javascript/single_variables.js": {
+    "row": "Read and store the variables of a function that runs once from the functions it makes: before their value, from several of them, beside variables of each call and each turn of a loop, between steps of a generator and after the function ended.",
+    "groups": [
+      "calls",
+      "exceptions"
+    ]
+  },
   "javascript/closures.js": {
     "row": "Create counters and memoized functions over captured lets, fresh per-iteration bindings versus shared var, curried calls. Variants: other step, deeper nesting.",
     "groups": [

@@ -176,9 +176,15 @@ fn allocation_bytes(limit: usize, count: usize, width: usize) -> Option<usize> {
 
 pub(super) fn zeroed(ctx: &Context, count: usize, width: usize) -> Res<Vec<u8>> {
     let Some(bytes) = allocation_bytes(ctx.limits.1, count, width) else { return ctx.oversized("array buffer length") };
-    let mut out = Vec::new();
-    if out.try_reserve_exact(bytes).is_err() { return ctx.oversized("array buffer length"); }
-    out.resize(bytes, 0);
+    if bytes == 0 { return Ok(Vec::new()); }
+    let Ok(layout) = core::alloc::Layout::array::<u8>(bytes) else { return ctx.oversized("array buffer length") };
+    // Memory that is new to the process is zero already, so a large buffer costs nothing until it is used.
+    // SAFETY: the layout has a size, and is that of a vector of this capacity, all of it initialized.
+    let out = unsafe {
+        let data = alloc::alloc::alloc_zeroed(layout);
+        if data.is_null() { return ctx.oversized("array buffer length"); }
+        Vec::from_raw_parts(data, bytes, bytes)
+    };
     Ok(out)
 }
 

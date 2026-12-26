@@ -10,3 +10,7 @@ NaN x1
 0 1
 2255250 {"x":2,"y":2}
 8997000 first,second,third 2
+4512900 {"hand":3,"sheet":"c","flip":false,"frame":7,"load":{"hand":3,"sheet":"c"}} true 2
+{"sheet":"a","frame":1,"z":1} {"sheet":"s","z":1} {"sheet":"g","z":1} {"0":4,"1":5,"z":1} {"2":"n","a":1,"z":1} {"z":1} {"0":"h","1":"i","z":1} {"a":1,"z":1}
+{"sheet":"a","frame":1,"z":1}
+10 11 9 9 9

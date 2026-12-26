@@ -159,6 +159,11 @@ impl Iteration {
                     p.views.entry(owner).or_default();
                     Some((dst, Term::Borrow(owner)))
                 }
+                Op::GetStatic { dst, index, .. } => {
+                    let owner = Owner::Capture((index | crate::ir::STATIC) as u32);
+                    p.views.entry(owner).or_default();
+                    Some((dst, Term::Borrow(owner)))
+                }
                 Op::GetIndex { dst, on, key } if p.stores.is_empty() => {
                     let (owner, key) = (p.owner(on, false)?, p.number(key)?);
                     Some((dst, p.result(Step::Read(owner, key))))

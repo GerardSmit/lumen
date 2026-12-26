@@ -132,6 +132,7 @@ fn every_operation_lowers() {
     let ops = [
         Op::Nop, Op::Clear { first: r, count: 3 }, Op::NewCell { dst: 1, src: 0 }, Op::SetCell { cell: 1, src: 0 }, Op::GetCell { dst: 0, cell: 1, unset: true },
         Op::GetCapture { dst: 0, index: 0 }, Op::GetCapturedCell { dst: 0, index: 1 }, Op::SetCapturedCell { index: 1, src: 0 },
+        Op::GetStatic { dst: 0, index: 0, unset: false, once: false }, Op::SetGlobal { name: name(), src: 0 }, Op::GetStatic { dst: 1, index: 1, unset: true, once: true }, Op::SetGlobal { name: name(), src: 1 }, Op::SetStatic { index: 1, src: 0 },
         Op::Closure { dst: 2, function: 0, captures: vec![Capture::Reg(2), Capture::Outer(0)] }, Op::Closure { dst: 2, function: 1, captures: vec![] },
         Op::GetGlobal { dst: 0, name: name(), optional: true }, Op::SetGlobal { name: name(), src: 0 },
         Op::Binary { dst: 0, op: Arith::Shl, lhs: 1, rhs: Operand::Reg(2), in_place: false }, Op::Binary { dst: 0, op: Arith::Add, lhs: 1, rhs: Const::Num(1.0).into(), in_place: true },
@@ -150,7 +151,7 @@ fn every_operation_lowers() {
         Op::Instance { dst: 0, init: 2, class: 0, asks: false }, Op::Instance { dst: 1, init: 2, class: 0, asks: true }, Op::FindInitializer { dst: 1, class: 1, member: name() },
         Op::HasAccessor { dst: 0, on: 1, name: name(), setter: false, function: 1 }, Op::SetGlobal { name: name(), src: 0 }, Op::HasAccessor { dst: 1, on: 1, name: name(), setter: true, function: 0 }, Op::SetGlobal { name: name(), src: 1 }, Op::FindAccessor { dst: 1, on: 1, name: name(), setter: false }, Op::FindAccessor { dst: 0, on: 1, name: name(), setter: true },
         Op::Varargs { results: Results::To { first: 1, count: 2 } }, Op::RestList { dst: 0, tuple: true }, Op::ArgCount { dst: 0 }, Op::RestCount { dst: 0 },
-        Op::IsClosure { dst: 0, src: 1, function: 0 }, Op::CaptureOf { dst: 0, closure: 1, function: 0, index: 1, cell: true },
+        Op::Intact { dst: 0 }, Op::IsClosure { dst: 0, src: 1, function: 0 }, Op::CaptureOf { dst: 0, closure: 1, function: 0, index: 1, cell: true },
         Op::Iterate { dst: 0, src: 1, over: Over::Pairs }, Op::Next { dst: 1, iterator: 0, has: 2 }, Op::Unpack { first: 1, count: 3, src: 0, how: Spread::Rest(1) },
         Op::CloseIterator { iterator: 0, result: Some((1, 2)) }, Op::Yield { values: Args::one(0), results: Results::one(1) }, Op::Await { dst: 0, src: 1 }, Op::Delegate { dst: 0, src: 1 },
         Op::Increment { dst: 0, src: 1, by: -1 }, Op::Increment { dst: 2, src: 2, by: 1 }, Op::Define { on: 0, key: 1, src: 2, enumerable: false },
@@ -206,15 +207,29 @@ fn every_operation_lowers() {
     g.emit(Op::NewTarget { dst: 0 });
     g.emit(Op::Running { dst: 1 });
     g.ret([0, 1]);
-    let m = module(vec![f, g.finish().unwrap()]);
+    let m = Module { statics: 2, ..module(vec![f, g.finish().unwrap()]) };
     let shown = m.to_string();
     let text = compile(m).unwrap_or_else(|why| panic!("{why}\n{shown}"));
     for name in [
         "lumen_d1_unpack", "lumen_d1_await", "lumen_d1_set_slice", "lumen_d1_increment", "lumen_d1_define", "lumen_d1_get_private", "lumen_d1_set_private", "lumen_d1_new_target",
-        "lumen_d1_iterate_async", "lumen_d1_next_async", "lumen_d1_close_iterator", "lumen_d1_is_kind", "lumen_d1_runs_native",
+        "lumen_d1_iterate_async", "lumen_d1_next_async", "lumen_d1_close_iterator", "lumen_d1_is_kind", "lumen_d1_runs_native", "lumen_d1_get_static", "lumen_d1_set_static",
     ] {
         assert!(text.windows(name.len()).any(|w| w == name.as_bytes()), "{name}");
     }
+}
+
+#[test]
+fn a_static_has_to_be_one_of_the_module() {
+    let with = |op| {
+        let mut b = Builder::new("f", 0);
+        b.reg();
+        b.emit(op);
+        b.ret([0]);
+        Module { statics: 1, ..module(vec![b.finish().unwrap()]) }.check()
+    };
+    let read = |index| with(Op::GetStatic { dst: 0, index, unset: true, once: false });
+    assert!(read(0).is_ok() && with(Op::SetStatic { index: 0, src: 0 }).is_ok());
+    assert!(read(1).is_err() && with(Op::SetStatic { index: 1, src: 0 }).is_err());
 }
 
 #[test]

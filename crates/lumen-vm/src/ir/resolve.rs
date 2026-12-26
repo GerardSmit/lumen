@@ -304,17 +304,22 @@ mod tests {
 
     #[test]
     fn a_namespace_in_a_cell_is_known_while_every_read_of_it_is_followed() {
-        // A read that takes a hole for a value is not followed.
-        for (unset, moved) in [(false, false), (true, false), (false, true)] {
+        // A read that can find it empty and goes on is not followed.
+        for (early, moved) in [(false, false), (true, false), (false, true)] {
             let mut b = Builder::new("main", 0);
             let (cell, value, f, x) = (b.reg(), b.reg(), b.reg(), b.reg());
             b.constant(value, Const::Hole);
             b.emit(Op::NewCell { dst: cell, src: value });
             b.get_global(x, "unknown");
+            b.emit(Op::Closure { dst: f, function: 1, captures: vec![Capture::Reg(cell)] });
+            if early {
+                b.set_global("inner", f);
+                b.emit(Op::GetCell { dst: value, cell, unset: true });
+                b.set_global("found", value);
+            }
             b.get_global(value, "math");
             b.emit(Op::SetCell { cell, src: value });
-            b.emit(Op::Closure { dst: f, function: 1, captures: vec![Capture::Reg(cell)] });
-            b.emit(Op::GetCell { dst: value, cell, unset });
+            b.emit(Op::GetCell { dst: value, cell, unset: !early });
             let out = call(&mut b, "floor", &[x]);
             b.ret([f, out]);
             let mut g = Builder::new("inner", 1);
@@ -326,8 +331,8 @@ mod tests {
             if moved { g.set_field(0, "kept", on); }
             g.ret([out]);
             let ops = resolved(vec![b.finish().unwrap(), g.finish().unwrap()]);
-            let known = !unset && !moved;
-            assert_eq!((runs(&ops[0], Intrinsic::Floor), runs(&ops[1], Intrinsic::Max)), (known, known), "{unset} {moved}");
+            let known = !early && !moved;
+            assert_eq!((runs(&ops[0], Intrinsic::Floor), runs(&ops[1], Intrinsic::Max)), (known, known), "{early} {moved}");
         }
     }
 

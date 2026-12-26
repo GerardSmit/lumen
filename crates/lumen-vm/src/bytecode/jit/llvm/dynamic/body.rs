@@ -41,6 +41,7 @@ mod bitwise;
 pub(super) mod borrowed;
 mod cells;
 mod closures;
+mod copied;
 mod defined;
 pub(super) mod found;
 pub(super) mod limb;
@@ -775,6 +776,8 @@ impl Lower<'_, '_, '_> {
         &mut self, root: Environment<'_>, children: &[Value], parent: Option<u32>,
         index: u32, by_value: bool, slow: Block,
     ) -> Result<Value, String> {
+        // Whoever reads it finds it there.
+        if index >= ir::STATIC as u32 { return Ok(self.static_word(index)); }
         let data = match (parent, root) {
             (Some(p), _) => *children.get(p as usize).ok_or("missing enclosing closure guard")?,
             (None, Environment::Unused) => return Err("unverified closure projection".into()),
@@ -1084,7 +1087,10 @@ impl Lower<'_, '_, '_> {
             } else {
                 direct::Receiver::Copied
             };
-            let target = self.expected_callee().map(|unit| direct::Target { unit, quick: self.sites.contains_key(&(unit, twin::ENTRY)) });
+            let target = self.expected_callee().map(|unit| direct::Target {
+                unit, quick: self.sites.contains_key(&(unit, twin::ENTRY)),
+                sure: self.build.types[self.unit as usize].callee(self.pc) == Some(unit as usize),
+            });
             // One argument of an unknown callee can be converted, which gives its result as any call does.
             let number = self.wanted.is_some_and(|w| w.dst == a && w.kind == Kind::Num && !w.counts)
                 && c & (abi::RECEIVER - 1) == 2 && (target.is_some() || b != 2);
@@ -2140,7 +2146,12 @@ impl Lower<'_, '_, '_> {
             let hit = self.b.icmp(IntCC::Eq, shape, list);
             self.check(hit, other);
             self.count_into(dst, view, None, other)?;
-            return self.or(other, |l| l.cached_length(dst, on, site, slotted));
+            let texts = self.build.ir.library.properties.iter().any(|(kind, name, id)| *kind == abi::ON_TEXT && *id == Intrinsic::Length
+                && matches!(field, Const::Text(key) if name.as_bytes() == key.as_slice()));
+            return self.or(other, |l| {
+                let cached = |l: &mut Self| l.cached_length(dst, on, site, slotted);
+                if texts { l.text_length(dst, on, cached) } else { cached(l) }
+            });
         }
         self.cached_length(dst, on, site, slotted)
     }
@@ -2233,8 +2244,20 @@ impl Lower<'_, '_, '_> {
     /// global, the exact unchanged receiver and the full native word prove it.
     /// No guest operation or collection can intervene before or inside the twin.
     #[cfg(target_pointer_width = "64")]
+    /// 1 while the library is as declared, else 0. See [`abi::CallStack::library`].
+    fn library_word(&mut self) -> Value {
+        let stack = self.b.load(MemKind::I64, self.ctx, 0);
+        let at = self.b.load(MemKind::I64, stack, std::mem::offset_of!(abi::CallStack, library) as i32);
+        self.b.load(MemKind::I32, at, 0)
+    }
+
     fn check_library(&mut self, guard: &twin::LibraryGuard, slow: Block) {
         use std::mem::offset_of;
+        if guard.name == twin::INTACT {
+            let (kept, zero) = (self.library_word(), self.int(0));
+            let kept = self.b.icmp(IntCC::Ne, kept, zero);
+            return self.check(kept, slow);
+        }
         let cell = self.global_cell(guard.name, slow);
         let tag = self.b.load(MemKind::I32, cell, abi::TAG_OFFSET as i32);
         let reference = self.int(abi::REF);
@@ -2321,7 +2344,15 @@ impl Lower<'_, '_, '_> {
 
     /// The address of capture `index` of the running function, when it has captures. Otherwise
     /// control goes to `slow`.
+    /// The word of a static, whose number has [`ir::STATIC`].
+    fn static_word(&mut self, index: u32) -> Value {
+        let stack = self.b.load(MemKind::I64, self.ctx, 0);
+        let first = self.b.load(MemKind::I64, stack, std::mem::offset_of!(abi::CallStack, statics) as i32);
+        borrowed::word(&mut self.b, first, index - ir::STATIC as u32)
+    }
+
     fn capture(&mut self, index: u32, slow: Block) -> Value {
+        if index >= ir::STATIC as u32 { return self.static_word(index); }
         if let Some(data) = self.environment {
             let zero = self.b.iconst(Type::I64, 0);
             let some = self.b.icmp(IntCC::Ne, data, zero);
@@ -2339,7 +2370,9 @@ impl Lower<'_, '_, '_> {
 
     /// The address of the word in the cell that is the capture `index` of the running function. Otherwise
     /// control goes to `slow`.
+    /// The word of a captured variable, or of a static by its number with [`ir::STATIC`].
     fn captured_cell(&mut self, index: u32, slow: Block) -> Value {
+        if index >= ir::STATIC as u32 { return self.static_word(index); }
         if let Some(&at) = self.cells.get(&index) {
             let zero = self.b.iconst(Type::I64, 0);
             let some = self.b.icmp(IntCC::Ne, at, zero);
@@ -2502,15 +2535,32 @@ impl Lower<'_, '_, '_> {
 
     /// The cell capture `index` of the running function holds `= src`: a bool or number replaces
     /// one in place, and the service does anything else.
+    fn get_static(&mut self, dst: u32, index: u32, unset: bool) -> Result<(), String> {
+        let (service, given) = (Service::GetStatic, u32::from(unset));
+        if self.cold() { return self.call(service, dst, index, given, 0); }
+        let at = self.static_word(index | ir::STATIC as u32);
+        if let Some(tag) = self.cell_tag(index | ir::STATIC as u32) {
+            let bits = self.b.load(MemKind::I64, at, abi::BITS_OFFSET as i32);
+            return self.store(dst, tag, MemKind::I64, bits);
+        }
+        self.nested_read(dst, at)?;
+        if unset { return self.read_slot(dst, at, None, None); }
+        let slow = self.b.create_block();
+        self.read_slot(dst, at, None, Some(slow))?;
+        self.or(slow, |l| l.call(service, dst, index, given, 0))
+    }
+
+    /// Store in a captured cell, or in a static by its number with [`ir::STATIC`].
     fn set_captured_cell(&mut self, src: u32, index: u32) -> Result<(), String> {
-        if self.cold() { return self.call(Service::SetUpvalueCell, src, index, 0, 0); }
+        let (service, number) = if index >= ir::STATIC as u32 { (Service::SetStatic, index - ir::STATIC as u32) } else { (Service::SetUpvalueCell, index) };
+        if self.cold() { return self.call(service, src, number, 0, 0); }
         let slow = self.b.create_block();
         let at = self.captured_cell(index, slow);
         match self.cell_tag(index) {
             Some(tag) if self.tag_of(src) == Some(tag) => copy_word(&mut self.b, self.base, (src * abi::WORD_BYTES) as i32, at, 0),
             _ => self.replace_word(src, at, slow),
         }
-        self.or(slow, |l| l.call(Service::SetUpvalueCell, src, index, 0, 0))
+        self.or(slow, |l| l.call(service, src, number, 0, 0))
     }
 
     /// The tag of all that is in the cell that the capture `index` is, when that is known and no reference.
@@ -2594,7 +2644,7 @@ impl Lower<'_, '_, '_> {
             self.replace_field(src, on, at, slow);
         }
         self.or(slow, |l| {
-            let added = l.add_field(src, on, site)?;
+            let added = l.add_field(src, on, site, name)?;
             let (ask, done) = (l.b.create_block(), l.b.create_block());
             l.b.brif(added, done, &[], ask, &[]);
             l.b.switch_to_block(ask);
@@ -3542,6 +3592,8 @@ impl Lower<'_, '_, '_> {
             Op::IsClosure { dst, src, function } => self.is_closure(r(dst), r(src), r(function))?,
             Op::CaptureOf { dst, closure, index, .. } => self.capture_of(r(dst), r(closure), r(index))?,
             Op::SetCapturedCell { index, src } => self.set_captured_cell(r(src), r(index))?,
+            Op::GetStatic { dst, index, unset, .. } => self.get_static(r(dst), r(index), *unset)?,
+            Op::SetStatic { index, src } => self.set_captured_cell(r(src), r(index) | ir::STATIC as u32)?,
             Op::Closure { dst, function, captures } => {
                 if self.overlay.is_none() && !self.cold() {
                     if let Some(plan) = self.scans.get(&self.pc).cloned() { self.projected_scan(&plan)?; }
@@ -3584,6 +3636,10 @@ impl Lower<'_, '_, '_> {
             }
             Op::Compare { dst, op, lhs, rhs } => self.compare_into(r(dst), *op, r(lhs), r(rhs))?,
             Op::IsKind { dst, src, kinds, negate } => self.is_kind(r(dst), r(src), *kinds, *negate)?,
+            Op::Intact { dst } => {
+                let kept = self.library_word();
+                self.store_flag(r(dst), kept)?;
+            }
             Op::RunsNative { dst, callee, id, on } => self.runs_native(r(dst), r(callee), *id, on.as_ref().map(r))?,
             Op::Convert { dst, src, to, narrow } => if !self.convert_known(r(dst), r(src), *to)? {
                 self.call(Service::Convert, r(dst), r(src), *narrow as u32, *to)?;
@@ -3676,7 +3732,7 @@ impl Lower<'_, '_, '_> {
             }
             Op::NewSized { dst, kind, items, keys } => {
                 let room = if matches!(*kind, abi::MAP | abi::OBJECT | abi::CLASS) { *keys + self.copied_room(*dst) } else { *items };
-                self.call(Service::New, r(dst), room, 0, *kind)?;
+                if *kind == abi::OBJECT { self.sized_record(r(dst), room)?; } else { self.call(Service::New, r(dst), room, 0, *kind)?; }
             }
             Op::NewObject { dst, kind, proto } => self.call(Service::NewObject, r(dst), r(proto), 0, *kind)?,
             Op::NewClass { dst, name, bases, .. } => {
@@ -3846,6 +3902,7 @@ impl Lower<'_, '_, '_> {
                     Intrinsic::ToKey if count == 1 => self.key(dst, at)?,
                     Intrinsic::Length if count == 1 && self.in_loop() =>
                         self.length(dst, at, |l| l.call(Service::Intrinsic, dst, at, 1, Intrinsic::Length as u32))?,
+                    Intrinsic::CopyProperties if count == 2 => self.copy_fields(dst, at)?,
                     _ => self.call(Service::Intrinsic, dst, at, count, *id as u32)?,
                 }
             }
@@ -3945,7 +4002,7 @@ fn exhausted_items(b: &mut FunctionBuilder<'_>, view: Value, index: Value) -> Va
 fn following_field(f: &ir::Function, pc: usize, ends: &ir::live::Ends) -> Option<(usize, u32)> {
     let dst = match f.code[pc].op {
         Op::GetField { dst, called: false, .. } | Op::GetIndex { dst, .. } | Op::GetCapture { dst, .. } | Op::GetCapturedCell { dst, .. }
-        | Op::GetGlobal { dst, .. } => dst,
+        | Op::GetStatic { dst, .. } | Op::GetGlobal { dst, .. } => dst,
         _ => return None,
     };
     let optional = matches!(f.code.get(pc + 1)?.op, Op::BranchNil { test, when: true, .. } if test == dst);

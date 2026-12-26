@@ -64,6 +64,8 @@ pub struct Types {
     expected: Vec<(u32, u32, Type)>,
     /// What the cells that the function captures hold, by capture.
     cells: Vec<Type>,
+    /// What the statics of the module hold.
+    statics: std::sync::Arc<[Type]>,
 }
 
 /// What an operation does with a part of the library that the program cannot have changed.
@@ -104,8 +106,12 @@ impl Types {
     pub(super) fn expect(&mut self, expected: Vec<(u32, u32, Type)>) { self.expected = expected; }
 
     /// The type of everything that is ever in the cell that the capture `index` is, but for nil before anything can
-    /// read it. `Any` when something else can be there, or a hole, which a store has to report.
-    pub fn cell(&self, index: usize) -> Type { self.cells.get(index).copied().unwrap_or_default() }
+    /// read it, or in a static, by its number with [`super::STATIC`]. `Any` when something else can be there, or a hole,
+    /// which a store has to report.
+    pub fn cell(&self, index: usize) -> Type {
+        let all = if index & super::STATIC != 0 { &self.statics[..] } else { &self.cells[..] };
+        all.get(index & !super::STATIC).copied().unwrap_or_default()
+    }
 
     /// The function that the call at instruction `at` runs, unless its callee is none.
     pub fn callee(&self, at: usize) -> Option<FuncId> {
@@ -1165,11 +1171,14 @@ fn run(m: &Module, isolated: bool) -> Option<Vec<Types>> {
             }
         }
     }
+    let held = |id, index| {
+        let cell = cx.settled.cell(id, index).filter(|cell| !cell.hole);
+        match cell.and_then(|cell| cx.cells[cell.variable].slot()) { Some(Slot::Is(t)) => t, _ => Type::Any }
+    };
+    let statics: std::sync::Arc<[Type]> = (0..m.statics).map(|index| held(0, index | super::STATIC)).collect();
     for (id, types) in out.iter_mut().enumerate() {
-        types.cells = (0..m.functions[id].captures).map(|index| {
-            let cell = cx.settled.cell(id, index).filter(|cell| !cell.hole);
-            match cell.and_then(|cell| cx.cells[cell.variable].slot()) { Some(Slot::Is(t)) => t, _ => Type::Any }
-        }).collect();
+        types.cells = (0..m.functions[id].captures).map(|index| held(id, index)).collect();
+        types.statics = statics.clone();
     }
     Some(out)
 }
@@ -1263,7 +1272,7 @@ fn analyze(cx: &Cx<'_>, id: FuncId) -> Option<(Types, Effects)> {
         }
     }
     starts[n] = known.len() as u32;
-    Some((Types { starts, known, result: f.result, plain, leaves, analyzed: true, callees, library, expected: Vec::new(), cells: Vec::new() }, fx))
+    Some((Types { starts, known, result: f.result, plain, leaves, analyzed: true, callees, library, expected: Vec::new(), cells: Vec::new(), statics: Default::default() }, fx))
 }
 
 /// The analysis of one function.
@@ -1483,15 +1492,17 @@ impl Fun<'_> {
                 if cx.settled.register(self.id, *cell).is_none() { self.escape(func(*src)); }
                 if cx.settled.cell_register(self.id, *cell).is_none() { self.leak(other(*src).as_ref().and_then(Slot::leak)); }
             }
-            Op::SetCapturedCell { index, src } => {
-                if cx.settled.capture(self.id, *index).is_none() { self.escape(func(*src)); }
-                if cx.settled.cell(self.id, *index).is_none() { self.leak(other(*src).as_ref().and_then(Slot::leak)); }
-            }
+            Op::SetCapturedCell { .. } | Op::SetStatic { .. } => if let Some((index, src)) = op.stores_variable() {
+                if cx.settled.capture(self.id, index).is_none() { self.escape(func(src)); }
+                if cx.settled.cell(self.id, index).is_none() { self.leak(other(src).as_ref().and_then(Slot::leak)); }
+            },
             Op::GetCell { cell, unset, .. } => {
                 self.escape(func(*cell));
                 if let Some(cell) = cx.settled.cell_register(self.id, *cell) { self.reads_cell(cell, *unset); }
             }
-            Op::GetCapturedCell { index, .. } => if let Some(cell) = cx.settled.cell(self.id, *index) { self.reads_cell(cell, false); },
+            Op::GetCapturedCell { .. } | Op::GetStatic { .. } => if let Some((_, index, unset)) = op.reads_variable() {
+                if let Some(cell) = cx.settled.cell(self.id, index) { self.reads_cell(cell, unset); }
+            },
             Op::Closure { function, captures, .. } => for (index, c) in captures.iter().enumerate() {
                 match c {
                     Capture::Reg(r) => {
@@ -1654,8 +1665,7 @@ impl Fun<'_> {
         let settled = &self.cx.settled;
         let (cell, src) = match op {
             Op::NewCell { dst: cell, src } | Op::SetCell { cell, src } => (settled.cell_register(self.id, *cell), *src),
-            Op::SetCapturedCell { index, src } => (settled.cell(self.id, *index), *src),
-            _ => return,
+            op => match op.stores_variable() { Some((index, src)) => (settled.cell(self.id, index), src), None => return },
         };
         let Some(cell) = cell.filter(|_| !settled.empties(self.id, pc)) else { return };
         let (_, lost) = self.fx.stored.entry(cell.variable).or_default().join(self.cx.m, st.regs.get(&src).cloned());
@@ -1790,17 +1800,17 @@ impl Fun<'_> {
                     .or_else(|| self.cx.captured(*function, *index).and_then(Held::slot));
                 out.extend(held.map(|s| (*dst, s)));
             }
-            Op::GetCapturedCell { dst, index } => {
-                if let Some(g) = self.cx.settled.capture(self.id, *index) {
-                    out.push((*dst, Slot::Func(g)));
-                } else if let Some(cell) = self.cx.settled.cell(self.id, *index) {
+            Op::GetCapturedCell { .. } | Op::GetStatic { .. } => if let Some((dst, index, unset)) = op.reads_variable() {
+                if let Some(g) = self.cx.settled.capture(self.id, index) {
+                    out.push((dst, Slot::Func(g)));
+                } else if let Some(cell) = self.cx.settled.cell(self.id, index).filter(|c| !(unset && c.hole)) {
                     // Reading a hole is an error, so control only continues with something that was stored.
                     match self.variable(cell) {
                         Held::Unseen => return false,
-                        held => out.extend(held.slot().map(|s| (*dst, s))),
+                        held => out.extend(held.slot().map(|s| (dst, s))),
                     }
                 }
-            }
+            },
             Op::GetCell { dst, cell, unset } => {
                 if let Some(g) = self.cx.settled.register(self.id, *cell) {
                     out.push((*dst, Slot::Func(g)));
@@ -1821,7 +1831,7 @@ impl Fun<'_> {
             Op::Invert { dst, src } => {
                 if let Some(t) = invert_type(rules, st.ty(*src)) { out.push((*dst, Slot::Is(t))); }
             }
-            Op::Truth { dst, .. } | Op::Contains { dst, .. } | Op::RunsNative { dst, .. } | Op::IsClosure { dst, .. } | Op::HasAccessor { dst, .. } => out.push((*dst, Slot::Is(Type::Bool))),
+            Op::Truth { dst, .. } | Op::Contains { dst, .. } | Op::RunsNative { dst, .. } | Op::IsClosure { dst, .. } | Op::HasAccessor { dst, .. } | Op::Intact { dst } => out.push((*dst, Slot::Is(Type::Bool))),
             Op::IsKind { dst, src, kinds, negate } => {
                 out.push((*dst, Slot::Is(Type::Bool)));
                 let ty = [Type::Bool, Type::Text].into_iter().find(|t| type_kind(*t).is_some_and(|k| *kinds == Kinds::of(&[k])));

@@ -3,6 +3,7 @@
 //! must prove that every read is a present, plain scalar before the twin
 //! executes. All projections are local to the outermost numeric call.
 use super::{abi, Analysis, Const, Input, Key, Kind, Location, Op, Regs, Unit, MAX_ARGS};
+use crate::ir::STATIC;
 use std::collections::BTreeMap;
 
 /// Nominate a single numeric cell updated by a leaf. Its existing tag,
@@ -23,6 +24,11 @@ pub(super) fn staged(m: &crate::ir::Module, f: &Unit) -> Option<(Location<Vec<u8
                 target = Some(Location::Capture(0));
             }
             Op::SetCapturedCell { .. } => return None,
+            Op::SetStatic { index, .. } if f.captures == 0 => {
+                let next = Location::Capture((*index | STATIC) as u32);
+                if target.replace(next).is_some_and(|held| held != next) { return None; }
+            }
+            Op::SetStatic { .. } => return None,
             Op::Const { value: Const::Big { .. }, .. } |
             Op::Binary { rhs: crate::ir::Operand::Const(Const::Big { .. }), .. } => big = true,
             Op::Enter { .. } | Op::SetGlobal { .. } => return None,
@@ -31,11 +37,17 @@ pub(super) fn staged(m: &crate::ir::Module, f: &Unit) -> Option<(Location<Vec<u8
     }
     let name = match target? {
         Location::Global(n) => n.clone(),
-        Location::Capture(i) => return Some((Location::Capture(i), Kind::Num)),
+        // A static alone is what one capture is: every read is of the word that is written.
+        Location::Capture(i) => return (i < STATIC as u32 || statics(f).iter().all(|&n| n == i)).then_some((Location::Capture(i), Kind::Num)),
     };
     let rules = m.function_rules(f);
     let kind = if big && rules.has(abi::Rules::DISTINCT_BIGINTS) { Kind::Big } else { Kind::Num };
     Some((Location::Global(name), kind))
+}
+
+/// The statics that a function reads, as captures are numbered.
+pub(super) fn statics(f: &Unit) -> std::collections::BTreeSet<u32> {
+    f.code.iter().filter_map(|i| match i.op { Op::GetStatic { index, .. } => Some((index | STATIC) as u32), _ => None }).collect()
 }
 
 /// Direct loads read the capture word itself. A cell read must
@@ -79,7 +91,9 @@ fn origins(unit: &Unit, source: Origin, mut visit: impl FnMut(usize, &Op, &BTree
         visit(pc, &inst.op, &origins);
         let copy = match inst.op {
             Op::Copy { dst, src } => origins.get(&src).map(|&p| (dst, p)),
-            Op::GetCapturedCell { dst, index } | Op::GetCapture { dst, index } if source == Origin::Capture => Some((dst, index as u32)),
+            Op::GetCapture { dst, index } if source == Origin::Capture => Some((dst, index as u32)),
+            Op::GetCapturedCell { .. } | Op::GetStatic { .. } if source == Origin::Capture =>
+                inst.op.reads_variable().map(|(dst, index, _)| (dst, index as u32)),
             Op::GetCell { dst, cell, .. } if source == Origin::Capture => origins.get(&cell).map(|&p| (dst, p)),
             Op::Closure { dst, function, .. } if source == Origin::Closure => Some((dst, function as u32)),
             Op::GetGlobal { dst, .. } if source == Origin::Global => Some((dst, pc as u32)),
@@ -167,7 +181,7 @@ pub(super) fn indexed_by(unit: &Unit, parameter: u32) -> bool {
 /// contents of a captured cell. The closure keeps the latter alive.
 pub(super) fn records(unit: &Unit) -> BTreeMap<u32, Kind> {
     let mut cells = BTreeMap::new();
-    if unit.captures != 0 {
+    if unit.captures != 0 || !statics(unit).is_empty() {
         origins(unit, Origin::Capture, |_, op, from| {
             // A captured condition may be boolean, numeric, text or a
             // reference. Read its current tag before applying truth rules.
@@ -229,6 +243,7 @@ pub(super) fn choices(
                     Op::GetCell { cell, .. } => { work.push((pc, *cell)); None }
                     Op::GetCapturedCell { index, .. } | Op::GetCapture { index, .. } =>
                         a.candidates.get(&(u, *index as u32)).copied(),
+                    Op::GetStatic { index, .. } => a.candidates.get(&(u, (*index | STATIC) as u32)).copied(),
                     Op::GetGlobal { name: Const::Text(name), .. } => a.globals.get(name).copied(),
                     Op::Closure { function, .. } => Some(*function as u32),
                     _ => None,
@@ -555,13 +570,15 @@ impl Inputs {
                     (*dst, *index as u32),
                 Op::GetCapturedCell { dst, index } if a.upvalues.get(&(key.unit, *index as u32)) != Some(&key.unit) =>
                     (*dst, *index as u32),
+                Op::GetStatic { dst, index, .. } if a.upvalues.get(&(key.unit, (*index | STATIC) as u32)) != Some(&key.unit) =>
+                    (*dst, (*index | STATIC) as u32),
                 Op::GetCell { dst, cell, .. } => {
                     let Some(&Kind::Outer(index)) = regs.get(&(*cell as u32)) else { continue };
                     (*dst, index)
                 }
                 _ => continue,
             };
-            if read as usize >= unit.captures { return Err(()); }
+            if read < STATIC as u32 && read as usize >= unit.captures { return Err(()); }
             // Reads of the private accumulator use its current SSA value.
             if matches!(&a.staged[key.unit as usize], Some((Location::Capture(i), _)) if *i == read) {
                 continue;

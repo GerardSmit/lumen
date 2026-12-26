@@ -61,12 +61,13 @@ impl Root {
                     // Addresses of registers.
                     Root::Unknown
                 } else if [
-                    offset_of!(abi::CallStack, depth), offset_of!(abi::CallStack, room), offset_of!(abi::CallStack, budget),
+                    offset_of!(abi::CallStack, depth), offset_of!(abi::CallStack, room), offset_of!(abi::CallStack, limit),
                     offset_of!(abi::CallStack, site_count), offset_of!(abi::CallStack, method_count),
                     offset_of!(abi::CallStack, global_count), offset_of!(abi::CallStack, marked), offset_of!(abi::CallStack, rules),
                 ].into_iter().any(field) {
                     Root::Number
                 } else {
+                    // Statics are no registers of the body either.
                     Root::Record
                 }
             }
@@ -132,8 +133,13 @@ pub(super) fn classify(f: &mut Function) {
     let accesses: Vec<_> = f.layout.iter().flat_map(|b| f.blocks[b.index()].insts.iter().copied()).filter_map(|i| {
         let (InstData::Load { addr, .. } | InstData::Store { addr, .. }) = f.inst(i) else { return None };
         let root = roots[f.resolve(*addr).index()];
-        // The context has the same records as long as its program runs.
-        let fixed = matches!(f.inst(i), InstData::Load { offset: 0, .. }) && root == Root::Context;
+        // The context has the same records as long as its program runs, and the statics and the word about the library
+        // stay where they are.
+        let fixed = match f.inst(i) {
+            InstData::Load { offset, .. } => root == Root::Context && *offset == 0
+                || root == Root::Stack && [offset_of!(abi::CallStack, statics), offset_of!(abi::CallStack, library)].contains(&(*offset as usize)),
+            _ => false,
+        };
         root.class().map(|class| (i, class, fixed))
     }).collect();
     for (i, class, fixed) in accesses {

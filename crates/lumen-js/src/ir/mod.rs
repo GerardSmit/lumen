@@ -582,6 +582,7 @@ fn build(sources: &[(String, String)], strict_module: bool, native: &dyn Fn(&str
         suspends: false,
         library: module_library(),
         layouts: Vec::new(),
+        ..Module::default()
     };
     module.link(functions)?;
     Ok(module)

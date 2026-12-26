@@ -12,6 +12,7 @@ mod absent;
 mod access;
 mod births;
 mod cursor;
+mod declared;
 mod functions;
 mod images;
 mod items;
@@ -30,6 +31,7 @@ pub(in crate::managed::dynamic) use births::Births;
 pub(in crate::managed::dynamic) use images::{burial, Images};
 pub(in crate::managed::dynamic) use known::Known;
 pub(in crate::managed::dynamic) use lookups::Lookups;
+pub(in crate::managed::dynamic) use proto::Unhooked;
 pub(in crate::managed) use placed::{slab_budget, InSlot, NewTable, TableBox, TABLE_SLOTS};
 pub(in crate::managed::dynamic) use proto::GUARD_CALL;
 
@@ -81,12 +83,14 @@ pub struct Rest {
     pub opaque: bool,
     /// The guard bits of the roles this table holds as a prototype, and the epoch they were read at.
     pub guard: (u32, u8),
+    /// The entries of a table of the library that compiled code takes to be as declared.
+    declared: Option<Box<declared::Declared>>,
 }
 
 impl Rest {
     const NONE: Self = Self {
         name: Value::NIL, linear: Vec::new(), meta: Value::NIL, keys: Value::NIL, labels: (0, 0), hidden: Vec::new(),
-        weak: 0, opaque: false, guard: (0, 0),
+        weak: 0, opaque: false, guard: (0, 0), declared: None,
     };
 }
 
@@ -473,6 +477,7 @@ impl Table {
         self.absent.set(0);
         if self.flags & WATCHED != 0 || self.awaited { changed(); }
         if self.scope { wrote(); }
+        if self.flags & WATCHED != 0 || self.scope { self.check_declared(); }
     }
 
     /// The hooks this table is known not to hold as own fields, one bit each.
@@ -761,7 +766,7 @@ impl Table {
     /// An unfrozen copy sharing every value.
     pub(super) fn copy(&self) -> Self {
         let mut rest = self.rest.clone();
-        if let Some(rest) = &mut rest.0 { (rest.opaque, rest.guard) = (false, (0, 0)); }
+        if let Some(rest) = &mut rest.0 { (rest.opaque, rest.guard, rest.declared) = (false, (0, 0), None); }
         Self {
             kind: self.kind, items: self.items.clone(), map: self.map.clone(), proto: self.proto.clone(),
             rest, counted: self.counted, appends: self.appends, scope: false, view: 0,
@@ -911,7 +916,11 @@ impl Table {
         let Some(at) = pos.checked_sub(self.count()) else { return Err(value) };
         if self.map.get(at).is_none_or(|e| !e.key.same(key)) { return Err(value); }
         match self.map.val_mut(at) {
-            Some(Prop::Plain(v)) => Ok(core::mem::replace(v, value)),
+            Some(Prop::Plain(v)) => {
+                let old = core::mem::replace(v, value);
+                if self.scope && old.tag() == abi::REF { self.check_declared(); }
+                Ok(old)
+            }
             _ => Err(value),
         }
     }

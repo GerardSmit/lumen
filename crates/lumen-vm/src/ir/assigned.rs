@@ -26,7 +26,7 @@ fn apply(op: &Op, row: &mut [u64]) {
         _ => {
             op.visit(&mut |r, written| if written { set(row, r, false) });
             match op {
-                Op::Const { dst, value: Const::Hole } | Op::GetCell { dst, unset: true, .. } | Op::GetCapture { dst, .. } => set(row, *dst, true),
+                Op::Const { dst, value: Const::Hole } | Op::GetCell { dst, unset: true, .. } | Op::GetStatic { dst, unset: true, .. } | Op::GetCapture { dst, .. } => set(row, *dst, true),
                 Op::Method { dst, .. } => set(row, dst + 1, true),
                 _ => {}
             }

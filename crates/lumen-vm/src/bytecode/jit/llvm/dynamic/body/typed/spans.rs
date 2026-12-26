@@ -73,6 +73,8 @@ fn root(f: &ir::Function, enters: &BTreeSet<usize>, pc: usize, r: u32) -> Root {
         match *op {
             Op::Copy { dst, src } if dst == r => { r = src; continue; }
             Op::GetCapture { dst, index } if dst == r => return Root::Capture(index as u32),
+            // Looked at before it has a value, it is no container yet.
+            Op::GetStatic { dst, index, once: true, .. } if dst == r => return Root::Capture((index | ir::STATIC) as u32),
             _ => {}
         }
         let mut written = false;
@@ -388,12 +390,15 @@ impl Lower<'_, '_, '_> {
     }
 
     /// The element at `index` of the container in `on`, as [`Self::present_word`] gives it. Containers that keep
-    /// numbers without a tag have them read, too.
+    /// numbers without a tag have them read, too. Where any value will do, that is NIL past the end or for a hole,
+    /// when nothing else answers for that.
     pub(super) fn element_word(&mut self, on: u32, index: Value, number: bool, bail: Block) -> Result<(Value, Value), String> {
         if !self.rules.has(Rules::DOUBLE_NUMBERS) || self.rules.has(Rules::FIELD_ROLES) {
             let at = self.element_address(on, index, bail)?;
             return Ok(self.present_word(at, number, bail));
         }
+        let answers = !number && !self.rules.has(Rules::MISSING_THROWS) && self.rules.index() == aot_abi::ZERO_BASED;
+        let absent = if answers { self.b.create_block() } else { bail };
         let done = self.b.create_block();
         let ty = if number { Type::F64 } else { Type::I64 };
         let (first, second) = (self.b.append_block_param(done, ty), self.b.append_block_param(done, ty));
@@ -411,7 +416,7 @@ impl Lower<'_, '_, '_> {
             self.b.brif(is_word, words, &[], others, &[]);
             self.b.switch_to_block(words);
             let at = self.b.scaled_addr(data, index, i64::from(abi::WORD_BYTES));
-            let (head, bits) = self.present_word(at, number, bail);
+            let (head, bits) = self.present_word(at, number, absent);
             self.b.jump(done, &[head, bits]);
             self.b.switch_to_block(others);
             let v = read_element(&mut self.b, data, kind, index, slow);
@@ -423,14 +428,37 @@ impl Lower<'_, '_, '_> {
         let view = self.view(on, bail);
         self.even(view, true, bail);
         let at = self.word_element(view, index, false, packed);
-        let (head, bits) = self.present_word(at, number, bail);
+        let (head, bits) = self.present_word(at, number, absent);
         self.b.jump(done, &[head, bits]);
         self.b.switch_to_block(packed);
-        self.check_packed(view, bail);
+        self.check_packed(view, absent);
         let (start, count, kind) = self.scan_span(view, bail);
-        self.b.guard_in_bounds(index, count, bail);
+        let outside = if absent == bail { bail } else { self.b.create_block() };
+        self.b.guard_in_bounds(index, count, outside);
         let v = self.scan_number(start, kind, index, bail);
         give(self, v);
+        if absent != bail {
+            // A view of this kind has nothing else at any whole number.
+            self.b.switch_to_block(outside);
+            let flags = self.b.load(MemKind::I32, view, offset_of!(abi::PackedView, flags) as i32);
+            let (mask, zero) = (self.int(abi::TYPED_LENIENT), self.int(0));
+            let lenient = self.b.binary(Bin::Band, flags, mask);
+            let lenient = self.b.icmp(IntCC::Ne, lenient, zero);
+            self.check(lenient, bail);
+            let nothing = [self.b.iconst(Type::I64, i64::from(abi::NIL)), self.b.iconst(Type::I64, 0)];
+            self.b.jump(done, &nothing);
+            // The runtime tells for a list, and finds the field of an object that the number spells.
+            self.b.switch_to_block(absent);
+            self.record_rules()?;
+            let object = self.object(on, bail);
+            let ask = self.build.host(&mut self.b, &mut self.refs, super::super::Host::ItemGet)?;
+            let at = self.b.call_fn(ask, &[self.ctx, object, index])[0];
+            let zero = self.b.iconst(Type::I64, 0);
+            let found = self.b.icmp(IntCC::Ne, at, zero);
+            self.check(found, bail);
+            let (head, bits) = self.present_word(at, false, bail);
+            self.b.jump(done, &[head, bits]);
+        }
         self.b.switch_to_block(done);
         Ok((first, second))
     }
@@ -558,7 +586,7 @@ mod tests {
         let flow = Flow::of(f).unwrap();
         let acts = super::super::super::super::twin::acts_of(&m, 0);
         let policy = Policy { rules: RULES, guess: Kind::Num, suspends: false, packed: false, expects: false };
-        let mut t = Typed::of(f, &flow, &acts, policy, &Default::default(), &|name| *name == Const::text("length")).unwrap();
+        let mut t = Typed::of(f, &flow, &acts, policy, &Default::default(), &|name| *name == Const::text("length"), &|_, _| ir::Type::Num).unwrap();
         t.find_spans(f, &m, &Around { windows: &|_| vec![], fields: &|_| true, warm: &|_| true });
         let again = (0..f.code.len() - 1).filter(|&pc| !t.spans.entering(Some(pc), false, pc + 1).is_empty()).collect();
         (t.spans.all.len(), again)

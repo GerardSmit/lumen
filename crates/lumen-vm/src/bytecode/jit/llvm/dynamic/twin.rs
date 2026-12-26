@@ -147,6 +147,8 @@ pub(super) enum Kind {
     Namespace(u32),
     /// A primitive function with an exact identity guard on the enclosing call.
     Native(u32),
+    /// The answer that the library is as declared, which the enclosing call makes sure of. It is true.
+    Intact,
     /// A literal key named by this unit's defining instruction.
     Name(usize),
     /// A fresh object with a fixed, numeric, unobservable layout.
@@ -228,6 +230,8 @@ pub(super) enum Act {
     Args { first: u32, count: u32 },
     /// The number of arguments after the parameters.
     Extras(u32, Kind),
+    /// Whether the library is as declared, see [`Op::Intact`].
+    Intact(u32),
     Global(u32, Vec<u8>),
     Upvalue(u32, u32),
     Call { at: u32, args: Vec<u32>, receiver: Option<u32>, want: u32 },
@@ -344,6 +348,9 @@ pub(super) struct LibraryGuard {
     pub hooks: Vec<(u32, u32)>,
 }
 
+/// Stands for a namespace in [`LibraryGuard::name`] and in [`Reads`]: all of the library is as declared.
+pub(super) const INTACT: u32 = u32::MAX;
+
 /// None denotes calling the library object itself. Even the empty
 /// property name must remain distinct from that operation.
 type Reads = BTreeMap<u32, BTreeMap<(u128, Option<Vec<u8>>), (u32, usize, u32)>>;
@@ -411,6 +418,7 @@ fn guards(
         });
     }
     let library = reads.into_iter().map(|(global, entries)| {
+        if global == INTACT { return LibraryGuard { name: INTACT, fields: Vec::new(), hooks: Vec::new() }; }
         let name = build.pool.add(&Const::text(&m.library.globals[global as usize].0));
         let (mut fields, mut hooks) = (Vec::new(), Vec::new());
         for ((_, key), (unit, pc, id)) in entries {
@@ -549,6 +557,8 @@ struct Analysis<'a> {
     parameters: Vec<BTreeMap<u32, Kind>>,
     records: Vec<BTreeMap<u32, Kind>>,
     values: Vec<BTreeSet<u32>>,
+    /// The statics that each function reads. Those are like captured cells whose numbers have [`ir::STATIC`].
+    statics: Vec<BTreeSet<u32>>,
     staged: Vec<Option<(Location<Vec<u8>>, Kind)>>,
     packed: bool,
     globals: BTreeMap<Vec<u8>, u32>,
@@ -823,6 +833,7 @@ impl<'a> Analysis<'a> {
             store_args: ir.functions.iter().map(Self::store_args).collect(),
             records: ir.functions.iter().map(inputs::records).collect(),
             values: ir.functions.iter().map(inputs::values).collect(),
+            statics: ir.functions.iter().map(inputs::statics).collect(),
             ir, flows, facts, acts: vec![], returning: vec![], truth_items: BTreeSet::new(), parameters: ir.functions.iter().map(inputs::parameters).collect(), packed: false,
             staged: ir.functions.iter().map(|f| inputs::staged(ir, f)).collect(),
             candidates: BTreeMap::new(), locals: BTreeMap::new(), callbacks: BTreeMap::new(),
@@ -848,7 +859,7 @@ impl<'a> Analysis<'a> {
         if a.packed && ir.library.methods.iter().any(|&(on, _, id)| on == abi::ON_MAP && id == Intrinsic::MapGet) {
             for (u, f) in ir.functions.iter().enumerate() {
                 inputs::maps(ir, f, &mut a.parameters[u], false);
-                if f.captures != 0 { inputs::maps(ir, f, &mut a.records[u], true); }
+                if f.captures != 0 || !a.statics[u].is_empty() { inputs::maps(ir, f, &mut a.records[u], true); }
             }
         }
         a
@@ -891,7 +902,7 @@ impl<'a> Analysis<'a> {
         for i in &f.code {
             match i.op {
                 Op::SetIndex { on, .. } if on < f.params => { writes.insert(on); }
-                Op::SetIndex { .. } | Op::SetCell { .. } | Op::SetCapturedCell { .. }
+                Op::SetIndex { .. } | Op::SetCell { .. } | Op::SetCapturedCell { .. } | Op::SetStatic { .. }
                 | Op::SetGlobal { .. } | Op::Enter { .. } => return Vec::new(),
                 _ => {}
             }
@@ -995,6 +1006,7 @@ impl<'a> Analysis<'a> {
         let object = || { let (reads, writes) = used(); Act::Effect { reads, writes, result: Some(Kind::Object), pure: false } };
         vec![match op {
             Op::Nop | Op::Reached | Op::Enter { .. } | Op::Leave => Act::Nop,
+            Op::Intact { dst } => Act::Intact(*dst as u32),
             Op::RunsNative { .. } | Op::IsClosure { .. } | Op::HasAccessor { .. } => {
                 let (reads, writes) = used();
                 Act::Effect { reads, writes, result: Some(Kind::Bool), pure: false }
@@ -1011,6 +1023,8 @@ impl<'a> Analysis<'a> {
             Op::SetCell { cell, src } => Act::SetCell(*cell as u32, *src as u32),
             Op::GetCapturedCell { dst, index } => Act::Upvalue(*dst as u32, *index as u32),
             Op::SetCapturedCell { index, src } => Act::SetUpvalue(*index as u32, *src as u32),
+            Op::GetStatic { dst, index, .. } => Act::Upvalue(*dst as u32, (*index | ir::STATIC) as u32),
+            Op::SetStatic { index, src } => Act::SetUpvalue((*index | ir::STATIC) as u32, *src as u32),
             Op::Closure { dst, function, captures } => {
                 let closure = *dst as u32;
                 return std::iter::once(Act::Func(closure, *function as u32)).chain(captures.iter().enumerate().map(|(n, c)| {
@@ -1126,8 +1140,8 @@ impl<'a> Analysis<'a> {
         let hints = &self.parameters[callee as usize];
         // A proven reference to the same function has no runtime input.
         // Keep its outer key identical to the recursive call's key.
-        let environment = || (0..self.unit(callee).captures)
-            .any(|i| self.upvalues.get(&(callee, i as u32)) != Some(&callee));
+        let environment = || (0..self.unit(callee).captures as u32).chain(self.statics[callee as usize].iter().copied())
+            .any(|i| self.upvalues.get(&(callee, i)) != Some(&callee));
         let project = guess.is_some() && (!hints.is_empty() || environment() || self.staged[callee as usize].is_some());
         let known = |(i, r): (usize, &u32)| match regs.get(r) {
             // A name match predicts a callable, it cannot rule out a
@@ -1138,7 +1152,7 @@ impl<'a> Analysis<'a> {
             }
             Some(Kind::Cell(_) | Kind::Func(_) | Kind::Method(_) | Kind::Outer(_) | Kind::Record(_)
                 | Kind::Child { .. } | Kind::Global { .. } | Kind::Namespace(_) | Kind::Native(_)
-                | Kind::Name(_) | Kind::MapGet | Kind::Object) => None,
+                | Kind::Name(_) | Kind::MapGet | Kind::Intact | Kind::Object) => None,
             Some(Kind::PackedHit) => Some(Kind::Packed),
             Some(&k) => Some(k),
             None if receiver == Some(*r) => None,
@@ -1166,7 +1180,7 @@ impl<'a> Analysis<'a> {
         // may only borrow this word from its guarded outer caller.
         if self.staged[unit as usize].is_some() { return None; }
         let (mut key, from) = self.key(rules, unit, regs, args, receiver, None)?;
-        key.project = matches!(target, Kind::Child { .. }) && self.unit(unit).captures != 0;
+        key.project = matches!(target, Kind::Child { .. }) && (self.unit(unit).captures != 0 || !self.statics[unit as usize].is_empty());
         if self.logs_stores(&key) { return None; }
         Some((key, from))
     }
@@ -1243,7 +1257,9 @@ impl<'a> Analysis<'a> {
         let mut held = BTreeSet::from([r]);
         probe.insert(r, Kind::Borrowed);
         for at in (start..self.unit(u).code.len()).take(MOST_BETWEEN) {
-            if let Op::GetCapture { dst: to, index } | Op::GetCapturedCell { dst: to, index } = self.unit(u).code[at].op {
+            let op = &self.unit(u).code[at].op;
+            let captured = match *op { Op::GetCapture { dst, index } => Some((dst, index)), _ => op.reads_variable().map(|(dst, index, _)| (dst, index)) };
+            if let Some((to, index)) = captured {
                 let kind = self.captured_input(u, index as u32);
                 held.remove(&(to as u32));
                 put(&mut probe, to as u32, matches!(kind, Kind::Child { .. }).then_some(kind));
@@ -1341,8 +1357,9 @@ impl<'a> Analysis<'a> {
             Act::Truth { src: test, .. } | Act::If { test, .. }
                 if twin && matches!(regs.get(test), Some(Kind::PackedHit | Kind::MapGet))
                 && !super::body::words::plain_table_truth(&self.ir.library, self.ir.rules_at(self.unit(u), pc)) => return Err(()),
+            Act::Intact(a) => put(regs, *a, Some(if twin { Kind::Intact } else { Kind::Bool })),
             Act::Truth { dst, src, .. } => {
-                if twin && matches!(regs.get(src), None | Some(Kind::Namespace(_) | Kind::Outer(_) | Kind::Record(_) | Kind::Packed | Kind::Name(_) | Kind::Fields { .. })) { return Err(()); }
+                if twin && matches!(regs.get(src), None | Some(Kind::Intact | Kind::Namespace(_) | Kind::Outer(_) | Kind::Record(_) | Kind::Packed | Kind::Name(_) | Kind::Fields { .. })) { return Err(()); }
                 put(regs, *dst, Some(Kind::Bool));
             }
             Act::Invert(a, b) => {
@@ -1465,7 +1482,7 @@ impl<'a> Analysis<'a> {
                     let rules = self.ir.rules_at(f, pc);
                     // This projection belongs to the outermost call. The
                     // input pass checks that the parameter is never rebound.
-                    if !project || f.captures != 0 || !rules.has(Rules::DOUBLE_NUMBERS) || rules.has(Rules::FIELD_ROLES)
+                    if !project || f.captures != 0 || !self.statics[u as usize].is_empty() || !rules.has(Rules::DOUBLE_NUMBERS) || rules.has(Rules::FIELD_ROLES)
                     || !view_length(self.ir, f, pc) { return Err(()); }
                     put(regs, *dst, Some(Kind::Num));
                     return Ok(true);
@@ -1646,7 +1663,7 @@ impl<'a> Analysis<'a> {
                     }
                     // A missing entry or any other result has already bailed.
                     // Neither path below runs the cold initializer speculatively.
-                    Act::If { test, when, to } if regs.get(&test) == Some(&Kind::PackedHit) => {
+                    Act::If { test, when, to } if matches!(regs.get(&test), Some(Kind::PackedHit | Kind::Intact)) => {
                         if when { edges.push((to, regs.clone())); live = false; }
                     }
                     Act::IfNil { test, when: false, to } if key.is_some() && numeric_default(f, pc, test, to, &regs) => {
@@ -1711,6 +1728,7 @@ impl<'a> Analysis<'a> {
     fn bindings(&mut self) {
         let mut stores: BTreeMap<Vec<u8>, BTreeSet<Option<u32>>> = BTreeMap::new();
         let mut cells: BTreeMap<CellSite, BTreeSet<Option<u32>>> = BTreeMap::new();
+        let mut fixed: BTreeMap<u32, BTreeSet<Option<u32>>> = BTreeMap::new();
         // Which cell or outer upvalue each captured variable is.
         let mut captures: BTreeMap<(u32, u32), BTreeSet<Result<CellSite, (u32, u32)>>> = BTreeMap::new();
         let mut written: BTreeSet<(u32, u32)> = BTreeSet::new();
@@ -1764,6 +1782,7 @@ impl<'a> Analysis<'a> {
                                 }
                             }
                         },
+                        Act::SetUpvalue(n, v) if *n >= ir::STATIC as u32 => { fixed.entry(*n).or_default().insert(func(v)); }
                         Act::SetUpvalue(n, _) => { written.insert((u, *n)); }
                         Act::Capture { closure, index, from, outer } => {
                             // A value captured as it is cannot change a cell of this function.
@@ -1826,6 +1845,11 @@ impl<'a> Analysis<'a> {
             let values = sites.iter().filter_map(|site| cells.get(site)).flatten().copied().collect();
             Some((at, candidate(&values)?))
         }).collect();
+        for (u, reads) in self.statics.iter().enumerate() {
+            for n in reads {
+                if let Some(target) = fixed.get(n).and_then(candidate) { self.candidates.insert((u as u32, *n), target); }
+            }
+        }
         // A variable written through any closure has an unknown value.
         let poisoned: BTreeSet<CellSite> = written.iter().flat_map(|&at| sources(at).0).collect();
         self.stable = cells.iter().filter(|(site, values)| {
@@ -1933,6 +1957,11 @@ impl<'a> Analysis<'a> {
     }
 }
 
+/// The register an element read writes.
+fn result(op: &Op) -> Option<usize> {
+    match op { Op::GetIndex { dst, .. } => Some(*dst), _ => None }
+}
+
 #[cfg(test)]
 pub(super) fn acts_of(m: &ir::Module, unit: usize) -> Acts {
     let flows: Vec<Flow> = m.functions.iter().map(|f| Flow::of(f).unwrap()).collect();
@@ -1954,6 +1983,12 @@ pub(super) fn define(build: &mut Build<'_>) -> Result<(Sites, Vec<Plan>), String
     }
     a.methods.retain(|name, _| !shared.contains(name));
     a.bindings();
+    for u in 0..units {
+        for &n in &a.statics[u] {
+            let never_empty = build.settled.cell(u, n as usize).is_some_and(|c| !c.hole);
+            if let Some(target) = build.settled.capture(u, n as usize).filter(|_| never_empty) { a.upvalues.insert((u as u32, n), target as u32); }
+        }
+    }
     if std::env::var_os("LUMEN_VM_JIT_LOG").is_some() {
         for (&(unit, index), target) in &a.candidates {
             eprintln!("[llvm] capture hint {unit}.{index} = {target}");
@@ -2030,7 +2065,10 @@ pub(super) fn define(build: &mut Build<'_>) -> Result<(Sites, Vec<Plan>), String
         let usual = a.facts[u].0 & (abi::GENERATOR_BODY | abi::ASYNC_BODY) == 0 && (!m.init.contains(&u) || repeats());
         let policy = Policy { rules: m.function_rules(&m.functions[u]), guess: guess?, suspends: m.suspends, packed, expects: false };
         usual.then(|| Typed::of(&m.functions[u], &flows[u], &a.acts[u], policy, &cleans[u], &|name| matches!(name, Const::Text(key) if m.library.properties.iter()
-            .any(|(_, spelling, id)| *id == Intrinsic::Length && spelling.as_bytes() == key.as_slice()))))?
+            .any(|(_, spelling, id)| *id == Intrinsic::Length && spelling.as_bytes() == key.as_slice())), &|pc, r| match r {
+                Some(r) => build.types[u].expected(pc, r as usize),
+                None => result(&m.functions[u].code[pc].op).map_or(ir::Type::Any, |r| build.types[u].expected_after(pc, r)),
+            }))?
     }).collect();
     let iterators: Vec<_> = (0..units as u32).map(|u| a.iterators(u)).collect();
     let mut bodies = Vec::new();
@@ -2801,7 +2839,7 @@ fn lower(
                     if *negate { v = l.b.unary(UnaryOp::Eqz, v); }
                     l.set(*dst, v, Type::I32);
                 }
-                Act::If { test, when, to } if regs.get(test) == Some(&Kind::PackedHit) => {
+                Act::If { test, when, to } if matches!(regs.get(test), Some(Kind::PackedHit | Kind::Intact)) => {
                     if *when { l.b.jump(at(*to)?, &[]); live = false; }
                 }
                 Act::If { test, when, to } => {
@@ -3065,6 +3103,7 @@ fn lower(
                     if regs.get(&r) == Some(&Kind::Nil) { l.set(r, word, Type::I64); }
                 }
             }
+            if let Act::Intact(_) = act { checks.reads.entry(INTACT).or_default(); }
             if let Act::Global(dst, _) = act {
                 match regs.get(&dst) {
                     Some(&Kind::Namespace(global)) => { checks.reads.entry(global).or_default(); }
@@ -3343,6 +3382,44 @@ mod tests {
             assert_eq!(plan.pack.function, callable as u32);
             assert_eq!(plan.pack.next, if live { 6 } else { 7 });
         }
+    }
+
+    #[test]
+    fn a_library_that_is_as_declared_leaves_only_the_short_way() {
+        let program = |other: bool| {
+            let mut b = ir::Builder::new("half", 1);
+            let (kept, on, f, out) = (b.reg(), b.reg(), b.reg(), b.reg());
+            let (known, done) = (b.label(), b.label());
+            b.emit(Op::Intact { dst: kept });
+            b.branch(kept, !other, known);
+            // No such body can do this.
+            b.get_global(on, "bag");
+            b.emit(Op::GetField { dst: f, on, name: Const::text("fold"), called: true });
+            b.call(out, f, [0]);
+            b.jump(done);
+            b.bind(known);
+            b.library(out, Intrinsic::Floor, [0]);
+            b.bind(done);
+            b.ret([out]);
+            ir::Module { rules: Rules::DOUBLE_NUMBERS, init: vec![0], functions: vec![b.finish().unwrap()], ..Default::default() }
+        };
+        let key = Key { project: false, unit: 0, args: vec![Some(Kind::Num)] };
+        let m = program(false);
+        let flows = [Flow::of(&m.functions[0]).unwrap()];
+        let mut a = Analysis::new(&m, &flows, &infer::module(&m));
+        let flow = a.flow(0, Some(&key)).unwrap();
+        assert_eq!(flow.returns, Outcome::Returns(Kind::Num));
+        let (body, checks) = lower(&mut a, &key, Kind::Num, &flow, None).unwrap();
+        lumen_codegen::verify::verify(&body).unwrap();
+        // Whoever calls it makes sure of the answer, also for those it calls.
+        assert_eq!(checks.reads.keys().copied().collect::<Vec<_>>(), [INTACT]);
+        let above = Dependencies { callees: BTreeSet::from([1]), ..Default::default() };
+        assert!(requirements(&[above, checks], 0).0.contains_key(&INTACT));
+        // Where the answer yes leads to the lookups there is none.
+        let m = program(true);
+        let flows = [Flow::of(&m.functions[0]).unwrap()];
+        let mut a = Analysis::new(&m, &flows, &infer::module(&m));
+        assert!(a.flow(0, Some(&key)).is_err());
     }
 
     #[cfg(target_pointer_width = "64")]

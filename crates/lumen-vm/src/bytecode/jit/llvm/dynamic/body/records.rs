@@ -66,8 +66,20 @@ impl Lower<'_, '_, '_> {
     /// `dst =` the record of as many pairs from the register `first` on as there are `keys`, the constants that the
     /// names in the registers are.
     pub(super) fn record_of(&mut self, dst: u32, first: u32, keys: &[u32]) -> Result<(), String> {
-        let count = keys.len();
-        let number = if self.cold() || count > MOST || self.rules.has(Rules::NIL_REMOVES) { None } else { self.build.literal(keys) };
+        self.record_like(dst, first, keys.len(), keys)
+    }
+
+    /// `dst =` a new record with room for `room` fields.
+    pub(super) fn sized_record(&mut self, dst: u32, room: u32) -> Result<(), String> {
+        if room == 0 || room as usize > MOST { return self.call(Service::New, dst, room, 0, abi::OBJECT); }
+        // No constant has that index, so these are the names of nothing else.
+        self.record_like(dst, room, 0, &[u32::MAX, room])
+    }
+
+    /// `dst =` the record of `count` pairs from the register `first` on that looks like others with these `marks`.
+    /// Without pairs `first` is how many fields it has room for.
+    fn record_like(&mut self, dst: u32, first: u32, count: usize, marks: &[u32]) -> Result<(), String> {
+        let number = if self.cold() || count > MOST || self.rules.has(Rules::NIL_REMOVES) { None } else { self.build.literal(marks) };
         let Some(number) = number else { return self.call(Service::New, dst, first, count as u32, abi::OBJECT) };
         let id = RECORD + count as u32;
         let helper = self.build.reference(&mut self.b, &mut self.refs, id, signature(), |build, sig| {

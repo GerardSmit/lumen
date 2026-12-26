@@ -209,6 +209,6 @@ fn numeric(m: &Module, f: &Function, types: &Types) -> bool {
         _ => false,
     };
     // Such a body can stop before a write that others see, so what comes after one says nothing.
-    let writes = f.code.iter().any(|i| matches!(i.op, Op::SetIndex { .. } | Op::SetCell { .. } | Op::SetCapturedCell { .. } | Op::SetGlobal { .. }));
+    let writes = f.code.iter().any(|i| matches!(i.op, Op::SetIndex { .. } | Op::SetCell { .. } | Op::SetCapturedCell { .. } | Op::SetStatic { .. } | Op::SetGlobal { .. }));
     writes || !f.code.iter().enumerate().any(needs_values)
 }

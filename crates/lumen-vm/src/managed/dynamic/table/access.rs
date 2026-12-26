@@ -979,7 +979,7 @@ impl Context {
         let position = state.module.hints.get(constant as usize)?.global.get() as usize;
         let name = self.constant(constant);
         state.globals.read_table(|t| match t.plain_entry_at(position, name) {
-            Some(v) => Some((v.clone(), core::ptr::from_ref(v) as usize as u64, t.replaceable())),
+            Some(v) => Some((v.clone(), core::ptr::from_ref(v) as usize as u64, t.replaceable() && !t.declares(v))),
             None => t.plain_at(position, name).map(|v| (v, 0, false)),
         })?.filter(|(v, _, _)| v.tag() != abi::HOLE)
     }
@@ -1773,7 +1773,7 @@ impl Context {
     /// and nothing that add read changed since. The shape it led to holds the name, so
     /// the one `on` has does not. Gives the value back otherwise. The store `site` learns the step.
     pub(super) fn t_add_step(&self, on: &Value, name: &Value, value: Value, site: Option<usize>) -> Result<(), Value> {
-        let Some((_, hint)) = self.name_hint(name) else { return Err(value) };
+        let Some((index, hint)) = self.name_hint(name) else { return Err(value) };
         let changes = table::changes();
         if changes == u32::MAX || value.tag() == abi::HOLE { return Err(value); }
         if value.is_nil() && self.rules().has(Rules::NIL_REMOVES) { return Err(value); }
@@ -1787,7 +1787,7 @@ impl Context {
         let mut enlarged = None;
         let slot = on.add_to_table(|t| {
             let plain = t.kind == abi::OBJECT && t.flags & (CLOSED | READONLY | SEALED) == 0 && !t.frozen() && t.map.is_empty()
-                && t.hidden.is_empty() && t.weak == 0 && t.keys.is_nil();
+                && t.hidden.is_empty() && t.weak == 0 && t.keys.is_nil() && !(t.proto.is_nil() && !t.linear.is_empty());
             if !plain { return None; }
             let from = match &t.fixed {
                 Some(f) => f.shape.address(),
@@ -1795,7 +1795,7 @@ impl Context {
             };
             let step = steps.iter().position(|s| s.0 == from)?;
             let known = adds.iter().position(|(proto, closed, at)| {
-                !closed && *at == changes && !proto.is_nil() && proto.tag() == t.proto.tag() && proto.handle() == t.proto.handle()
+                !closed && *at == changes && proto.tag() == t.proto.tag() && proto.handle() == t.proto.handle()
             })?;
             if t.fixed.is_none() { t.fixed = Some(first.take()?); }
             let f = t.fixed.as_mut()?;
@@ -1812,7 +1812,7 @@ impl Context {
         let ((before, after), proto) = (&steps[step], &adds[known].0);
         hint.field.set(slot as u32);
         if let Some(room) = enlarged { self.note_room(proto, room); }
-        if let Some(site) = site { self.keep_add(site, *before, after, proto, changes); }
+        if let Some(site) = site { self.keep_add(site, index, *before, after, proto, changes); }
         Ok(())
     }
 
@@ -1827,10 +1827,11 @@ impl Context {
 
     /// Let compiled code at the store `site` repeat an add that led objects with the prototype
     /// `proto` from the shape `before` to `after`, while the count of changes is `changes`. A site
-    /// that replaces the field in objects that have it keeps that.
-    fn keep_add(&self, site: usize, before: u64, after: &Rc<Shape>, proto: &Value, changes: u32) {
+    /// that replaces the field in objects that have it keeps that. Steps that the site has no place for are kept by
+    /// shape and `name`, a constant.
+    fn keep_add(&self, site: usize, name: u32, before: u64, after: &Rc<Shape>, proto: &Value, changes: u32) {
         let slots = after.names.len() as u32;
-        if cfg!(not(target_pointer_width = "64")) || proto.is_nil() || before == 0 || slots == 0 || changes == u32::MAX { return; }
+        if cfg!(not(target_pointer_width = "64")) || before == 0 || slots == 0 || changes == u32::MAX { return; }
         let key = table::proto_key(proto);
         let known = |s: &MethodSite| {
             if s.slot != 0 { return true; }
@@ -1841,7 +1842,8 @@ impl Context {
             self.state().other_adds.set(turn);
             s.shape == before && s.key == key || turn % 8 != 0
         };
-        if self.state().methods.borrow().get(site).is_some_and(known) { return; }
+        let kept = self.state().methods.borrow().get(site).is_some_and(known);
+        if kept { return self.t_keep_step(name, before, after, proto, changes); }
         let function = Value::plain(Word { tag: abi::NIL, aux: slots, bits: Rc::as_ptr(after) as usize as u64 });
         self.install_method(site, MethodSite { shape: before, key, function, changes, proto: proto.clone(), ..MethodSite::default() });
     }
@@ -1850,13 +1852,13 @@ impl Context {
     /// object of this prototype was found to be one, with nothing that lookup read changed since.
     /// Gives the value back otherwise. The store `site` learns the step along the shapes.
     pub(super) fn t_add_known(&self, on: &Value, name: &Value, value: Value, site: Option<usize>) -> Result<Res<()>, Value> {
-        let Some((_, hint)) = self.name_hint(name) else { return Err(value) };
+        let Some((index, hint)) = self.name_hint(name) else { return Err(value) };
         let Some(me) = on.handle() else { return Err(value) };
         let own = on.read_table(|t| {
             (t.kind == abi::OBJECT && !t.frozen() && t.find(hint.hash, |k| self.t_same(me, k, name)).is_none())
-                .then(|| (t.proto.clone(), t.flags & CLOSED != 0))
+                .then(|| (t.proto.clone(), t.flags & CLOSED != 0, t.proto.is_nil() && !t.linear.is_empty()))
         });
-        let Some((proto, closed)) = own.flatten() else { return Err(value) };
+        let Some((proto, closed, listed)) = own.flatten() else { return Err(value) };
         // Only roles let a closed object take a field: the one its class declares.
         if closed && !self.rules().has(Rules::FIELD_ROLES) { return Err(value); }
         let before = on.read_table(|t| match &t.fixed {
@@ -1867,8 +1869,8 @@ impl Context {
         if changes == u32::MAX { return Err(value); }
         // The count at which the add was found to be plain.
         let mut checked = changes;
-        let known = hint.adds.borrow().iter().any(|seen| {
-            !seen.0.is_nil() && seen.0.tag() == proto.tag() && seen.0.handle() == proto.handle() && seen.1 == closed && seen.2 == changes
+        let known = !listed && hint.adds.borrow().iter().any(|seen| {
+            seen.0.tag() == proto.tag() && seen.0.handle() == proto.handle() && seen.1 == closed && seen.2 == changes
         });
         if !known {
             if !matches!(self.t_plain_add(on, name), Ok(true)) || !self.t_watch_classes(on) { return Err(value); }
@@ -1884,7 +1886,7 @@ impl Context {
                     if !closed {
                         let after = on.read_table(|t| t.fixed.as_ref().map(|f| f.shape.share())).flatten();
                         if let (Some(before), Some(after)) = (before, after) {
-                            if let Some(site) = site { self.keep_add(site, before, &after, &proto, checked); }
+                            if let Some(site) = site { self.keep_add(site, index, before, &after, &proto, checked); }
                             drop(keep_hint(&hint.steps, (before, after), |step| step.0 == before));
                         }
                     }

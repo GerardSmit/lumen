@@ -52,8 +52,9 @@ pub struct CallStack {
     /// The activations live, and room for how many.
     pub depth: u64,
     pub room: u64,
-    /// Direct calls compiled code may still nest before the runtime measures the native stack.
-    pub budget: u64,
+    /// Compiled code pushes an activation itself while fewer than this many are live. The runtime finds room for
+    /// more and measures the native stack for them. Never above `room`.
+    pub limit: u64,
     /// The address of the first [`Site`], and how many there are.
     pub sites: u64,
     pub site_count: u64,
@@ -97,6 +98,11 @@ pub struct CallStack {
     pub literal_count: u64,
     /// The address of the [`Burial`] of this runtime, or zero when objects go through it alone.
     pub burial: u64,
+    /// The address of the first static of the program, one word each. It stays as long as the program is open.
+    pub statics: u64,
+    /// The address of a `u32` that is 1, and not 0, while the members of the library that the program relies on, and the
+    /// globals they are found through, are as declared. It becomes zero for good. The address stays the same.
+    pub library: u64,
 }
 
 /// How compiled code enters a plain closure of a function itself: one without bound values or
@@ -225,6 +231,11 @@ pub struct Method {
 /// field found nowhere, and [`LOOKUP_GETTER`] when it calls `value`.
 /// A store has a key of its own ([`Lookup::STORES`]) and the kind [`LOOKUP_SETTER`]: it calls `value`, also only
 /// for tables with [`Direct::grown`], which take new fields.
+/// Or it has the kind [`LOOKUP_ADD`]: it adds the field to tables with that prototype and room for it
+/// ([`Direct::field_room`]). The aux of `value` is the count of fields with it, and the bits are the shape after that.
+/// A record with [`LOOKUP_COPY`] has [`Lookup::COPIES`] in the key for the name 0: the fields of a table of the shape
+/// that has nothing else are all that a copy of it gets, in this order. The aux of `value` is how many there are, and
+/// `proto` is the shape of new records without fields.
 /// A record with [`LOOKUP_OWN`] is of one class, whose address is in place of the shape, with [`Lookup::OWN`] in the
 /// key: the class itself has the function `value` under that name while the count of changes is `changes`, and
 /// [`Service::InitializeEnter`] may enter it. `proto` is the number of that function then, with [`Lookup::ASKS`]
@@ -245,6 +256,8 @@ pub const LOOKUP_VALUE: u32 = 2;
 pub const LOOKUP_GETTER: u32 = 3;
 pub const LOOKUP_SETTER: u32 = 4;
 pub const LOOKUP_OWN: u32 = 5;
+pub const LOOKUP_ADD: u32 = 6;
+pub const LOOKUP_COPY: u32 = 7;
 
 impl Lookup {
     /// Spreads the sum of shape and key over the bits above [`Self::SHIFT`].
@@ -255,6 +268,8 @@ impl Lookup {
     /// Set in the keys of what a class itself has.
     pub const OWN: u64 = 1 << 62;
     pub const ASKS: u64 = 1 << 32;
+    /// Set in the keys of what copies get.
+    pub const COPIES: u64 = Self::STORES | Self::OWN;
     /// Set in what stands for the shape of an object without one, beside its [`Direct::own_native`].
     pub const TOKEN: u64 = 1 << 62;
     /// The name with the constant index `name` as the operations under the rule set `rules` read it.
@@ -1427,6 +1442,10 @@ services! {
     GetUpvalueCell = 52, "aot-dynamic", lumen_d1_get_upvalue_cell, ANY;
     /// `*U(b) = R(a)`.
     SetUpvalueCell = 53, "aot-dynamic", lumen_d1_set_upvalue_cell, ANY;
+    /// `R(a) = S(b)`. A HOLE throws MISSING unless `c` is 1.
+    GetStatic = 56, "aot-dynamic", lumen_d1_get_static, ANY;
+    /// `S(b) = R(a)`.
+    SetStatic = 57, "aot-dynamic", lumen_d1_set_static, ANY;
     /// `R(a) = closure(F(imm))`.
     Closure = 54, "aot-dynamic", lumen_d1_closure, ANY;
     /// Upvalue `b` of the closure `R(a)` is `R(c)` (`imm` 0) or `U(c)` (1).
@@ -2896,6 +2915,10 @@ const _: () = assert!(HOOKS <= 64);
 /// * exports: `u32 n`, each `u32 name constant`, resolved as a global
 /// * rule sets: `u32 n`, each a `u128` that differs from the header's only in flags that do not
 ///   describe data ([`Rules::DATA`]). Set `k` of [`RULES`] is the header's for 0, else record `k - 1`.
+/// * statics: `u32`, how many words of its own the program has, at most [`STATICS`]
+/// * members relied on: `u32 n`, each `u32 name constant` of a global, `u32 name constant` of a member and the
+///   `u32 constant` that it holds, see [`CallStack::library`]
+///
 /// Constant tags beyond the word tags. BIG: `u8 sign (1 negative), u32 length,
 /// little endian magnitude`. BYTES: `u32 length, bytes`. LIST, TUPLE, SET and
 /// FROZEN_SET: `u32 count`, then a `u32` constant each. MAP: `u32 count`, then a
@@ -2911,7 +2934,9 @@ pub const CONST_FROZEN_SET: u32 = 0x45;
 pub const CONST_MAP: u32 = 0x46;
 
 pub const MAGIC: u32 = 0x3144_4d4c;
-pub const IMAGE_VERSION: u32 = 3;
+pub const IMAGE_VERSION: u32 = 5;
+/// The most statics of a program.
+pub const STATICS: u32 = 1 << 16;
 /// Index of no constant.
 pub const NONE: u32 = u32::MAX;
 /// Bit of an intrinsic word in the methods section: evaluate on field read.
@@ -2942,6 +2967,9 @@ pub const FUNCTION_GLOBAL: u32 = 1 << 30;
 /// * `u32 lumen_v1_entry_next(Context *, const Word *iterator, Word *scratch, Word *first, Word *second)`: a step
 ///   of a private cursor over a map or set. The parts of a pair go to `first` and `second`, and anything else to
 ///   `first`, with `second` null. It returns 0, with nothing changed, when [`Service::Next`] has to tell
+/// * `const Word *lumen_v1_item_get(const Context *, const void *object, i64 index)`: what a read of the object of a
+///   [`REF`] at an index counted from zero gives, under the rules of `lumen_v1_lookup_identity`: the field of an
+///   ordinary object that the index spells, or NIL where a list or such an object has nothing
 /// * `u32 lumen_v1_module_status(Context *, char *out, u32 capacity)`: format the
 ///   pending exception for a host as `ClassName: message`. It returns the
 ///   bytes written (zero-terminated), or the length needed when `out` is null
@@ -2955,7 +2983,7 @@ pub const FUNCTION_GLOBAL: u32 = 1 << 30;
 /// * `u32 lumen_v1_run_jobs(Context *, u32 limit, u32 *ran)`
 pub const ENTRY_POINTS: &[&str] = &[
     "lumen_v1_module_open", "lumen_v1_module_code", "lumen_v1_module_run", "lumen_v1_module_call",
-    "lumen_v1_lookup_identity", "lumen_v1_lookup_name", "lumen_v1_entry_method", "lumen_v1_entry_get", "lumen_v1_entry_edit", "lumen_v1_entry_next", "lumen_v1_module_status", "lumen_v1_set_output", "lumen_v1_set_clock", "lumen_v1_set_stack", "lumen_v1_run_jobs",
+    "lumen_v1_lookup_identity", "lumen_v1_lookup_name", "lumen_v1_entry_method", "lumen_v1_entry_get", "lumen_v1_entry_edit", "lumen_v1_entry_next", "lumen_v1_item_get", "lumen_v1_module_status", "lumen_v1_set_output", "lumen_v1_set_clock", "lumen_v1_set_stack", "lumen_v1_run_jobs",
 ];
 
 #[cfg(test)]

@@ -30,6 +30,8 @@ struct Image<'a> {
     exports: Vec<u32>,
     callees: Vec<u32>,
     sets: Vec<Rules>,
+    statics: usize,
+    relied: Vec<[u32; 3]>,
 }
 
 struct Reader<'a> {
@@ -129,7 +131,7 @@ impl<'a> Image<'a> {
         for _ in 0..count { constants.push(Self::constant(&mut r, rules, constants.len())?); }
         let mut image = Self {
             rules, constants, functions: Vec::new(), globals: Vec::new(), methods: Vec::new(),
-            hooks: [abi::NONE; abi::HOOKS], kind_names: Vec::new(), errors: Vec::new(), exports: Vec::new(), callees: Vec::new(), sets: Vec::new(),
+            hooks: [abi::NONE; abi::HOOKS], kind_names: Vec::new(), errors: Vec::new(), exports: Vec::new(), callees: Vec::new(), sets: Vec::new(), statics: 0, relied: Vec::new(),
         };
 
         let count = r.count(24)?;
@@ -237,6 +239,17 @@ impl<'a> Image<'a> {
             let set = Rules(u128::from(r.u64()?) | u128::from(r.u64()?) << 64);
             if rules.data_difference(set).is_some() { return None; }
             image.sets.push(set);
+        }
+        image.statics = usize::try_from(r.u32()?).ok().filter(|&n| n <= abi::STATICS as usize)?;
+
+        let count = r.count(12)?;
+        image.relied = reserved(count)?;
+        for _ in 0..count {
+            let member = [r.u32()?, r.u32()?, r.u32()?];
+            image.text(member[0])?;
+            image.text(member[1])?;
+            if !matches!(image.constants.get(member[2] as usize)?, Constant::Plain(_)) { return None; }
+            image.relied.push(member);
         }
         (r.pos == bytes.len()).then_some(image)
     }
@@ -366,7 +379,7 @@ fn empty_state(module: Module) -> State {
         #[cfg(target_pointer_width = "64")]
         library_tokens: [const { Cell::new(0) }; 2],
         library_names: core::cell::OnceCell::new(),
-        overflowing: Cell::new(false), site: RefCell::new(None), detail: RefCell::new((0, Vec::new())), direct: Cell::new(usize::MAX), native: Cell::new(0), epoch: Cell::new(1), roots: [table::Shape::root(abi::MAP), table::Shape::root(abi::OBJECT)], names: Default::default(), methods: RefCell::new(Vec::new()), reads: RefCell::new(Vec::new()), lookups: Default::default(), other_adds: Cell::new(0), global_sites: RefCell::new(Vec::new()), prototype: RefCell::new(Value::NIL), made: RefCell::new(Vec::new()), births: Default::default(), closures: Default::default(), literals: Default::default(), made_next: Cell::new(0), calls: RefCell::new(Vec::new()), layouts: RefCell::new(Vec::new()), returned: RefCell::new(Value::NIL), culprit: RefCell::new(Value::NIL),
+        overflowing: Cell::new(false), site: RefCell::new(None), detail: RefCell::new((0, Vec::new())), direct: Cell::new(usize::MAX), native: Cell::new(0), epoch: Cell::new(1), roots: [table::Shape::root(abi::MAP), table::Shape::root(abi::OBJECT)], names: Default::default(), methods: RefCell::new(Vec::new()), reads: RefCell::new(Vec::new()), lookups: Default::default(), unhooked: Default::default(), other_adds: Cell::new(0), global_sites: RefCell::new(Vec::new()), prototype: RefCell::new(Value::NIL), made: RefCell::new(Vec::new()), births: Default::default(), closures: Default::default(), literals: Default::default(), made_next: Cell::new(0), calls: RefCell::new(Vec::new()), layouts: RefCell::new(Vec::new()), returned: RefCell::new(Value::NIL), culprit: RefCell::new(Value::NIL),
         #[cfg(feature = "aot-fiber")]
         fibers: Default::default(),
         #[cfg(feature = "aot-bind")]
@@ -403,7 +416,8 @@ unsafe fn open(raw: *mut Context, bytes: &[u8]) -> Res<()> {
     match built {
         Ok((state, class_names)) => {
             replace_state(raw, Some(state));
-            let result = (&*raw).define_globals(&image, &class_names);
+            let ctx = &*raw;
+            let result = ctx.define_globals(&image, &class_names).and_then(|()| ctx.watch_library(&image.relied));
             if result.is_err() { replace_state(raw, None); }
             result
         }
@@ -498,8 +512,9 @@ fn build(ctx: &Context, image: &mut Image<'_>) -> Res<(Box<State>, Vec<u32>)> {
     // At most a quarter of the slab budget the host states, but deep enough for
     // ordinary recursion.
     let words = (ctx.limits.1 / (4 * size_of::<Word>())).clamp(MIN_STACK_WORDS, MAX_STACK_WORDS);
-    if cells.try_reserve_exact(words).is_err() { return ctx.exhausted(); }
-    cells.resize_with(words, || UnsafeCell::new(Value::NIL));
+    if cells.try_reserve_exact(image.statics + words).is_err() { return ctx.exhausted(); }
+    cells.resize_with(image.statics, || UnsafeCell::new(Value::plain(Word { tag: abi::HOLE, aux: 0, bits: 0 })));
+    cells.resize_with(image.statics + words, || UnsafeCell::new(Value::NIL));
     let mut hints = Vec::new();
     if hints.try_reserve_exact(constants.len()).is_err() { return ctx.exhausted(); }
     for (i, c) in constants.iter_mut().enumerate() {
@@ -518,7 +533,7 @@ fn build(ctx: &Context, image: &mut Image<'_>) -> Res<(Box<State>, Vec<u32>)> {
     state.globals.adjust_table(|t| t.scope = true);
     state.stack = cells.into_boxed_slice();
     let room = state.stack.len() / 8;
-    state.activations.bind(&state.stack, room, &state.module.constants);
+    state.activations.bind(&state.stack, room, &state.module.constants, image.statics);
     Ok((ctx.boxed(state)?, class_names))
 }
 
@@ -624,11 +639,14 @@ pub unsafe extern "C" fn lumen_v1_entry_method(raw: *mut Context, callee: *mut W
 pub unsafe extern "C" fn lumen_v1_entry_get(raw: *const Context, on: *const Word, key: *const Word) -> *const Word {
     static ABSENT: Word = Word::NIL;
     probe_words(raw, on, key, |ctx, on, key| {
-        if !ctx.t_finds_library(on, crate::kind::Kinds::of(&[abi::ON_MAP])) { return None; }
-        ctx.t_quick_entry(on, key, |v| {
+        let give = |v: Option<&Value>| {
             let word = v.map_or(&ABSENT, |v| &v.0);
             (word.tag != abi::HOLE).then(|| core::ptr::from_ref(word))
-        })?
+        };
+        #[cfg(target_pointer_width = "64")]
+        if let Some(found) = ctx.t_library_entry(on, key, give) { return found; }
+        if !ctx.t_finds_library(on, crate::kind::Kinds::of(&[abi::ON_MAP])) { return None; }
+        ctx.t_quick_entry(on, key, give)?
     })
 }
 
@@ -645,6 +663,25 @@ pub unsafe extern "C" fn lumen_v1_entry_edit(
         (raw.as_ref(), on.cast::<Value>().as_ref(), key.cast::<Value>().as_ref(), value.cast::<Value>().as_ref()) else { return 0 };
     if ctx.dynamic.get().is_none() { return 0; }
     ctx.entry_edit(id, crate::kind::Kinds(kinds), on, key, value)
+}
+
+/// What the object at `object` gives for `index` where it has no element, see [`Context::t_item_absent`] and
+/// [`Context::t_read_index`]. Null when the general read has to tell.
+///
+/// # Safety
+/// The live input and result lifetime rules of lumen_v1_lookup_identity apply. `object` is what a REF that a live
+/// value owns refers to.
+#[no_mangle]
+pub unsafe extern "C" fn lumen_v1_item_get(raw: *const Context, object: *const u8, index: i64) -> *const Word {
+    static ABSENT: Word = Word::NIL;
+    let Some(ctx) = raw.as_ref() else { return core::ptr::null() };
+    if ctx.dynamic.get().is_none() { return core::ptr::null(); }
+    // Only a look: somebody else owns it.
+    let word = core::mem::ManuallyDrop::new(Word { tag: abi::REF, aux: 0, bits: object as usize as u64 });
+    // Value is transparent over Word.
+    let on = &*core::ptr::from_ref(&*word).cast::<Value>();
+    if ctx.t_item_absent(on, index) { return &ABSENT; }
+    ctx.t_read_index(on, index, |v| core::ptr::from_ref(v.map_or(&ABSENT, |v| &v.0))).unwrap_or(core::ptr::null())
 }
 
 /// A step of the cursor over a map or set that compiled code keeps in the register `it` and the scratch words at
@@ -801,7 +838,7 @@ pub(super) mod tests {
 
     fn minimal_image() -> Vec<u8> {
         let mut v = header(0);
-        empty_sections(&mut v, 10);
+        empty_sections(&mut v, 12);
         v
     }
 
@@ -841,7 +878,7 @@ pub(super) mod tests {
             image.push(hook as u8);
             image.extend(name.to_le_bytes());
         }
-        empty_sections(&mut image, 5);
+        empty_sections(&mut image, 7);
         with_image(&image, test);
     }
 
@@ -867,7 +904,7 @@ pub(super) mod tests {
         image.extend(abi::NONE.to_le_bytes());
         image.extend(flags.to_le_bytes());
         for field in [4u16, 2, 2, 0, 0, 0, 0, 0] { image.extend(field.to_le_bytes()); }
-        empty_sections(&mut image, 8);
+        empty_sections(&mut image, 10);
         with_image(&image, |ctx| {
             ctx.state().module.functions[0].body.set(Some(body));
             test(ctx, ctx.new_closure(0).unwrap());
@@ -895,7 +932,7 @@ pub(super) mod tests {
                 image.push(abi::BIG_UINT as u8);
                 image.extend(n.to_le_bytes());
             }
-            empty_sections(&mut image, 9);
+            empty_sections(&mut image, 11);
             #[cfg(not(feature = "aot-bigint"))]
             assert!(Image::parse(&image).is_none());
             #[cfg(feature = "aot-bigint")]
@@ -917,12 +954,89 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn statics_are_words_of_the_program_below_its_registers() {
+        let image = |statics: u32| {
+            let mut v = header(0);
+            empty_sections(&mut v, 10);
+            v.extend(statics.to_le_bytes());
+            empty_sections(&mut v, 1);
+            v
+        };
+        assert!(Image::parse(&image(abi::STATICS + 1)).is_none());
+        with_image(&image(3), |ctx| {
+            let state = ctx.state();
+            assert_eq!(state.top(), 3);
+            // SAFETY: the thread owns the open, idle context.
+            assert_eq!(unsafe { (*state.activations.header()).statics }, state.stack.as_ptr() as usize as u64);
+            let mut regs = [ctx.new_list(abi::LIST, Vec::new()).unwrap(), Value::NIL];
+            let list = regs[0].clone();
+            let raw = ctx as *const Context as *mut Context;
+            let base = regs.as_mut_ptr().cast::<Word>();
+            // SAFETY: two valid registers, and the program has the statics that are named.
+            unsafe {
+                let read = |index, unset| super::super::call::lumen_d1_get_static(raw, base, 1, index, unset, 0);
+                assert_eq!(read(2, 0), EXCEPTION);
+                assert_eq!(read(2, 1), OK);
+                assert_eq!((*base.add(1)).tag, abi::HOLE);
+                let owners = list.payload().unwrap().strong();
+                assert_eq!(super::super::call::lumen_d1_set_static(raw, base, 0, 2, 0, 0), OK);
+                assert_eq!(list.payload().unwrap().strong(), owners + 1);
+                assert_eq!(read(2, 0), OK);
+                assert!((*base.add(1).cast::<Value>()).same(&list));
+                assert_eq!(read(1, 0), EXCEPTION);
+                *base.cast::<Value>() = Value::NIL;
+                *base.add(1).cast::<Value>() = Value::NIL;
+                assert_eq!(super::super::call::lumen_d1_set_static(raw, base, 0, 2, 0, 0), OK);
+                assert_eq!(list.payload().unwrap().strong(), owners - 1);
+            }
+            let _ = ctx.take_raised();
+            ctx.pending.set(0);
+        });
+    }
+
+    /// A program with the global `space` whose members `long name` and `one` hold the constants 3 and 4, and that
+    /// relies on `relied`.
+    pub(in crate::managed::dynamic) fn with_library(relied: &[[u32; 3]], test: impl FnOnce(&Context)) {
+        let mut v = header(Rules::FIELDS_ARE_KEYS.0);
+        v.extend(6u32.to_le_bytes());
+        for text in ["space", "long name", "one"] {
+            v.push(abi::REF as u8);
+            v.extend((text.len() as u32).to_le_bytes());
+            v.extend_from_slice(text.as_bytes());
+        }
+        for n in [7.0f64, 1.0] {
+            v.push(abi::NUM as u8);
+            v.extend(n.to_bits().to_le_bytes());
+        }
+        v.push(abi::REF as u8);
+        v.extend(15u32.to_le_bytes());
+        v.extend_from_slice(b"space\0long name");
+        empty_sections(&mut v, 1);
+        v.extend(2u32.to_le_bytes());
+        for word in [0, abi::NONE, 5, 3] { v.extend(word.to_le_bytes()); }
+        empty_sections(&mut v, 8);
+        v.extend((relied.len() as u32).to_le_bytes());
+        for word in relied.iter().flatten() { v.extend(word.to_le_bytes()); }
+        with_image(&v, test);
+    }
+
+    #[test]
+    fn a_program_relies_on_names_that_are_constants() {
+        let mut v = minimal_image();
+        let at = v.len() - 4;
+        v[at] = 1;
+        v.extend([0; 12]);
+        assert!(Image::parse(&v).is_none());
+    }
+
+    #[test]
     fn rule_sets_differ_only_in_what_is_not_data() {
         let image = |set: Rules| {
             let mut v = header(0);
             empty_sections(&mut v, 9);
             v.extend(1u32.to_le_bytes());
             v.extend(set.0.to_le_bytes());
+            empty_sections(&mut v, 2);
             v
         };
         assert_eq!(Image::parse(&image(Rules::IGNORED_WRITES)).map(|i| i.sets), Some(vec![Rules::IGNORED_WRITES]));
@@ -936,7 +1050,7 @@ pub(super) mod tests {
         v.push(abi::CONST_TUPLE as u8);
         v.extend((refs.len() as u32).to_le_bytes());
         for r in refs { v.extend(r.to_le_bytes()); }
-        empty_sections(&mut v, 9);
+        empty_sections(&mut v, 11);
         v
     }
 
@@ -965,7 +1079,7 @@ pub(super) mod tests {
         v.extend(1u32.to_le_bytes());
         v.extend(7u32.to_le_bytes());
         v.extend(abi::NONE.to_le_bytes());
-        empty_sections(&mut v, 7);
+        empty_sections(&mut v, 9);
         assert!(Image::parse(&v).is_none());
     }
 

@@ -108,7 +108,7 @@ impl Lower<'_, '_, '_> {
     }
 
     /// The integer `n`, which is not negative, as a number of the language.
-    fn count_result(&mut self, dst: u32, n: Value) -> Result<(), String> {
+    pub(super) fn count_result(&mut self, dst: u32, n: Value) -> Result<(), String> {
         if self.rules.has(Rules::DOUBLE_NUMBERS) {
             let v = self.b.convert(ConvOp::FromSint, Type::F64, n);
             if self.deliver(dst, Kind::Num, v, Some(n))? || self.wanted.is_none() && self.ends.ends(self.pc, dst as usize) { return Ok(()); }

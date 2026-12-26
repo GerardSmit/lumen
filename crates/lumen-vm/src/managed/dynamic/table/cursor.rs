@@ -529,8 +529,9 @@ impl Context {
             Some((f.shape.clone(), f.slots.len()))
         }).flatten();
         let Some((shape, count)) = copied else { return false };
+        let address = shape.address();
         let mut first = self.t_root(abi::OBJECT).and_then(|root| target.first_fields(root));
-        target.add_to_table(|t| {
+        let done = target.add_to_table(|t| {
             if t.kind != abi::OBJECT || !t.bare() || t.frozen() || !t.items.is_empty()
                 || t.flags & (READONLY | CLOSED | SEALED) != 0 || !t.hidden.is_empty()
                 || !t.keys.is_nil() || t.weak != 0
@@ -543,7 +544,9 @@ impl Context {
             source.read_table(|from| if let Some(f) = &from.fixed { for v in f.slots.iter() { own.slots.push(v.clone()); } });
             own.shape = shape;
             Some(())
-        }).is_some()
+        }).is_some();
+        if let Some(root) = self.t_root(abi::OBJECT).filter(|_| done) { self.t_keep_copies(address, count, root); }
+        done
     }
 
     /// Snapshot own keys first. Recheck each descriptor and read its value

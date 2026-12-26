@@ -118,7 +118,7 @@ fn declared(m: &Module, rules: Rules, name: &[u8], count: usize) -> Option<(Intr
 fn quiet(op: &Op, rules: Rules, types: &Types, pc: usize) -> bool {
     match op {
         Op::Nop => true,
-        Op::Const { .. } | Op::Copy { .. } | Op::GetCapture { .. } | Op::Binary { .. } | Op::Negate { .. } | Op::Increment { .. }
+        Op::Const { .. } | Op::Copy { .. } | Op::GetCapture { .. } | Op::GetStatic { once: true, .. } | Op::Binary { .. } | Op::Negate { .. } | Op::Increment { .. }
         | Op::Invert { .. } | Op::Compare { .. } | Op::Truth { .. } | Op::Convert { .. } | Op::IsKind { .. } | Op::Library { .. } =>
             opt::pure(op, rules, types, pc),
         _ => false,

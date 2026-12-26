@@ -47,6 +47,8 @@ enum Value {
     /// By its number among the constants of the function.
     Const(usize),
     Capture(usize),
+    /// One that every later read finds the same in.
+    Static(usize),
     CaptureOf { closure: Reg, function: FuncId, index: usize, cell: bool },
 }
 
@@ -111,13 +113,14 @@ impl Known {
             Op::Copy { src, .. } => self.values.get(src).copied(),
             Op::Const { value, .. } => consts.get(value).map(Value::Const),
             Op::GetCapture { index, .. } => Some(Value::Capture(*index)),
+            Op::GetStatic { index, once: true, .. } => Some(Value::Static(*index)),
             Op::CaptureOf { closure, function, index, cell, .. } =>
                 Some(Value::CaptureOf { closure: self.at(*closure), function: *function, index: *index, cell: *cell }),
             _ => None,
         };
         op.visit(&mut |r, written| if written { self.forget(r) });
         let dst = match op {
-            Op::Copy { dst, .. } | Op::Const { dst, .. } | Op::GetCapture { dst, .. } | Op::CaptureOf { dst, .. } => *dst,
+            Op::Copy { dst, .. } | Op::Const { dst, .. } | Op::GetCapture { dst, .. } | Op::GetStatic { dst, .. } | Op::CaptureOf { dst, .. } => *dst,
             _ => return,
         };
         let value = value.filter(|v| !matches!(v, Value::CaptureOf { closure, .. } if *closure == dst));
@@ -201,6 +204,12 @@ fn forward(f: &mut Function) -> Option<bool> {
                     Some(Value::Const(id)) => simple.get(id).map(|c| Op::Const { dst: *dst, value: c.clone() }),
                     _ => None,
                 },
+                // Unlike a capture, one that could be unset stays when nothing reads the result.
+                Op::GetStatic { dst, index, once: true, .. } => match known.values.iter().find(|(_, held)| **held == Value::Static(*index)) {
+                    Some((&src, _)) if src != *dst => Some(Op::Copy { dst: *dst, src }),
+                    Some(_) if !args.contains(dst) => Some(Op::Nop),
+                    _ => None,
+                },
                 _ => None,
             };
             if let Some(better) = better {
@@ -244,7 +253,7 @@ fn reading(op: &Op, known: &Known) -> Option<Op> {
 fn reads(op: &mut Op, f: &mut dyn FnMut(&mut Reg)) {
     match op {
         Op::Copy { src, .. } | Op::Negate { src, .. } | Op::Invert { src, .. } | Op::Truth { src, .. } | Op::IsKind { src, .. }
-        | Op::Convert { src, .. } | Op::Increment { src, .. } | Op::Length { src, .. } | Op::NewCell { src, .. } | Op::SetCapturedCell { src, .. }
+        | Op::Convert { src, .. } | Op::Increment { src, .. } | Op::Length { src, .. } | Op::NewCell { src, .. } | Op::SetCapturedCell { src, .. } | Op::SetStatic { src, .. }
         | Op::SetGlobal { src, .. } | Op::IsClosure { src, .. } | Op::GetPrototype { src, .. } => f(src),
         Op::GetCell { cell, .. } => f(cell),
         Op::CaptureOf { closure, .. } => f(closure),
@@ -430,7 +439,7 @@ fn moved(op: &Op, src: Reg, dst: Reg) -> Option<Op> {
 /// Whether a call begins at the instruction `at`: only copies are between them, and the one at `pc` is one of those. An
 /// output can do such a call without any of what comes before it.
 fn leads(f: &Function, at: usize, pc: usize) -> bool {
-    let moves = |op: &Op| matches!(op, Op::Nop | Op::Copy { .. } | Op::Const { value: Const::Nil, .. } | Op::GetCapture { .. } | Op::GetCapturedCell { .. });
+    let moves = |op: &Op| matches!(op, Op::Nop | Op::Copy { .. } | Op::Const { value: Const::Nil, .. } | Op::GetCapture { .. } | Op::GetCapturedCell { .. } | Op::GetStatic { .. });
     if !matches!(f.code[at].op, Op::GetField { called: true, .. } | Op::New { .. } | Op::Closure { .. }) || !f.code[at + 1..pc].iter().all(|i| moves(&i.op)) { return false; }
     f.code[pc..].iter().find(|i| !moves(&i.op)).is_some_and(|i| matches!(i.op, Op::Call { .. }))
 }
@@ -438,11 +447,11 @@ fn leads(f: &Function, at: usize, pc: usize) -> bool {
 /// The register of the one result of an operation that can put it anywhere.
 fn result(op: &mut Op) -> Option<&mut Reg> {
     match op {
-        Op::Const { dst, .. } | Op::Copy { dst, .. } | Op::NewCell { dst, .. } | Op::GetCell { dst, .. } | Op::GetCapture { dst, .. } | Op::GetCapturedCell { dst, .. }
+        Op::Const { dst, .. } | Op::Copy { dst, .. } | Op::NewCell { dst, .. } | Op::GetCell { dst, .. } | Op::GetCapture { dst, .. } | Op::GetCapturedCell { dst, .. } | Op::GetStatic { dst, .. }
         | Op::Closure { dst, .. } | Op::GetGlobal { dst, .. } | Op::Binary { dst, .. } | Op::Negate { dst, .. } | Op::Invert { dst, .. } | Op::Truth { dst, .. }
         | Op::Compare { dst, .. } | Op::IsKind { dst, .. } | Op::RunsNative { dst, .. } | Op::Convert { dst, .. } | Op::Increment { dst, .. } | Op::Length { dst, .. }
         | Op::Concat { dst, .. } | Op::GetIndex { dst, .. } | Op::GetField { dst, .. } | Op::New { dst, .. } | Op::NewSized { dst, .. } | Op::Library { dst, .. }
-        | Op::IsClosure { dst, .. } | Op::CaptureOf { dst, .. } | Op::FindAccessor { dst, .. } | Op::HasAccessor { dst, .. } | Op::FindInitializer { dst, .. } | Op::Construct { dst, .. }
+        | Op::IsClosure { dst, .. } | Op::Intact { dst } | Op::CaptureOf { dst, .. } | Op::FindAccessor { dst, .. } | Op::HasAccessor { dst, .. } | Op::FindInitializer { dst, .. } | Op::Construct { dst, .. }
         | Op::Call { results: Results::To { first: dst, count: 1 }, .. } => Some(dst),
         _ => None,
     }

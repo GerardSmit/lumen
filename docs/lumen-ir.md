@@ -92,7 +92,7 @@ Branch targets are positions in `code`. While a function is written, they are la
 | Family | Operations |
 |---|---|
 | Values | `Const` `Copy` `Clear` |
-| Shared variables | `NewCell` `GetCell` `SetCell` `GetCapture` `GetCapturedCell` `SetCapturedCell` `Closure` |
+| Shared variables | `NewCell` `GetCell` `SetCell` `GetCapture` `GetCapturedCell` `SetCapturedCell` `GetStatic` `SetStatic` `Closure` |
 | Globals | `GetGlobal` `SetGlobal` |
 | Arithmetic | `Binary` `Negate` `Invert` `Truth` `Compare` `IsKind` `RunsNative` `Convert` `Increment` `Length` `Concat` `Format` |
 | Access | `GetIndex` `SetIndex` `GetField` `SetField` `GetPath` `GetHostField` `GetPrivate` `SetPrivate` `Method` `Delete` `Contains` `GetSlice` `SetSlice` `GetParent` `Define` `Accessor` |
@@ -471,12 +471,15 @@ serve all of them:
   helper per argument count (`dynamic/direct.rs`), defined once per module. A plain closure, with nothing
   bound to it and no defaults of its own, names its function in its view (`abi::closure_marker`), so a
   site that sees many functions enters each of them as fast as a site that sees one. When the function
-  accepts the arguments, the helper checks the stack room and a budget of nested direct calls, pushes the
-  frame, moves the arguments, and calls the body itself. A receiver that nothing reads after the call
+  accepts the arguments, the helper checks the stack room and that fewer than `CallStack::limit` activations are live,
+  pushes the frame, moves the arguments, and calls the body itself. It does not look at the closure when `infer` proves
+  which function it is of. Where no call suspends (`Module::suspends`), the register of the caller keeps the closure alive,
+  and the frame only names it. A receiver that nothing reads after the call
   moves too. A body that returned one value is popped there
   too: the value is moved, the body cleared the other registers. Any other callee goes to
   `Service::CallSite`; the last reference to an object, a frame marked for a trace and every other status
-  go to `Service::Leave`. The runtime refills the budget whenever it measures the native stack.
+  go to `Service::Leave`, for which the frame owns its closure. The runtime sets the limit whenever it measures the
+  native stack, never above the frames there is room for.
 - **Twins at the entry.** A call site that knows its function calls the numeric twin itself. Everyone
   else (a site with many callees, a built-in that calls back, the runtime) enters the general body. A body
   that loops or allocates an object therefore tries its own twin first (`twin::ENTRY`) when its parameters
@@ -650,6 +653,15 @@ same one. A variable that exists once in the whole program is captured by the ca
 the closure with `Op::CaptureOf`. Functions that look at their call, suspend, call themselves, or whose frames an
 exception shows stay calls. `ir/splice.rs` writes copied bodies, for `ir/generators.rs` too.
 
+`ir/statics.rs` runs behind that, for native output. A variable whose cell is made once in a whole run gets a *static* in
+its place: one of the `Module::statics` words that the program has beside its registers, which `GetStatic` and `SetStatic`
+name by number. No function captures such a variable, so closures get smaller or capture nothing. The code that runs
+once is that of `init`, and of a function whose only closure such code makes and calls at once. A static holds HOLE
+until something is stored in it. A read reports that, unless it is `unset`, which the pass also writes where nobody can
+find the variable without a value. `once` on a read says that every later read finds the same, so that one can stand
+for all. Each open program has its own statics, which keep what they hold until it ends. Bytecode has none. The
+analyses number them with captured cells (`STATIC`), so what holds for one holds for the other.
+
 `ir/scalars.rs` runs after each of these rounds and once more before `Module::fit`. A table with fixed names, a list of a
 fixed length, a closure or a cell that a function makes and that only operations on known parts of it use is
 not made: each register that holds one gets a register for each part. Stores need to know exactly which registers
@@ -673,6 +685,22 @@ variable that another register holds too, reads the first one, over blocks. A va
 in its place, on every way to the copy, and read there until then. `fit` gives all calls of a function the same registers, so its copies can only go after it. Three things
 stay copies, because the lowering looks for them in front of a call: numbers that are arguments, what follows directly
 on a lookup, a new table or a closure for the call, and the last two of a call.
+
+`ir/settled.rs` also knows when a variable has its value. A cell that is made empty and gets its one value later in the same
+function is never found empty by a function that cannot have run by then: nothing but closures and variables that
+are followed had a closure of it, or of a function that can call it. Reads of a constant become that constant there
+(`Settled::ready`), and a call of the one function in it needs no `IsClosure`. `Module::prepare` repeats this, as
+the value of one variable is often computed from others.
+
+`ir/natives.rs` can ask `Op::Intact` once, in front of the lookups of a call of a library function, and share the answer up to the next
+operation that can run code. A number, integer or bool that `ir::Library` declares in a namespace is read the same way. It is
+true when all that the program asks it for is as declared: the pass lists those members with their values in
+`Module::relied`, and leaves out the globals and members that the program or the set-up of its language assigns by name, for which each call tests what it found.
+The native runtime keeps the answer in one word (`CallStack::library`, `managed/dynamic/table/declared.rs`). It looks at the members
+when the program is opened, and then again when a table that holds one, or the table of the globals, changes other than by a
+store of compiled code, which it refuses there. The word becomes 0 when a member or its global is another one, and stays 0. A numeric twin only
+has the way for yes, and whoever calls it reads the word first. An output says whether it keeps that answer; without it
+each call tests what it found.
 
 `ir/branches.rs` runs before and after those two, for native output. A branch tells what a register holds on both ways: nil, null,
 a hole, something that counts as true. Later tests of that go one way. The tests for missing arguments in bodies

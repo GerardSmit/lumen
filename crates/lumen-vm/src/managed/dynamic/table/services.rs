@@ -320,7 +320,11 @@ service! {
             Err(value) => value,
         };
         let value = match r.peek(b, |on| ctx.t_store_slot(on, ctx.constant(imm), value)) {
-            Ok(found) => { fill_site(ctx, &r, c, Some(found)); return Ok(()); }
+            Ok(found) => {
+                if let Some(site) = site { ctx.t_keep_slot(site, imm, found); }
+                fill_site(ctx, &r, c, Some(found));
+                return Ok(());
+            }
             Err(value) => value,
         };
         let value = match r.peek(b, |on| ctx.t_write_site(on, ctx.constant(imm), value)) {
@@ -628,7 +632,11 @@ service! {
                 Err(v) => v,
             };
             value = match r.peek(a, |on| r.peek(b, |key| ctx.t_store_slot(on, key, value))) {
-                Ok(found) => { fill_site(ctx, &r, scratch, Some(found)); return Ok(()); }
+                Ok(found) => {
+                    if let Some((name, _)) = r.peek(b, |key| ctx.name_hint(key)) { ctx.t_keep_slot(site, name, found); }
+                    fill_site(ctx, &r, scratch, Some(found));
+                    return Ok(());
+                }
                 Err(v) => v,
             };
             r.set(scratch, Value::NIL);
@@ -1119,6 +1127,11 @@ mod field_site_tests {
             let shape = |v: &Value| (v.payload().unwrap().borrow().shape, v.read_table(|t| t.direct.shape).unwrap());
             assert_eq!(shape(&to), shape(&from));
             assert_ne!(shape(&to).0, 0);
+            {
+                let lookups = ctx.state().lookups.borrow();
+                let kept = lookups.find(shape(&from).1, ctx.t_lookup_key(0) | abi::Lookup::COPIES).unwrap();
+                assert_eq!((kept.kind, kept.value.word().aux), (abi::LOOKUP_COPY, 2));
+            }
             // It is empty no more, and nothing is copied into itself.
             assert!(!ctx.t_spread_slots(&to, &from) && !ctx.t_spread_slots(&to, &to));
             // A definition that has a site adds the field, and then replaces it.
@@ -1185,6 +1198,32 @@ mod field_site_tests {
             assert_eq!(known(&on), None);
             ctx.t_keep_setter(0, &on, 1);
             assert_eq!(known(&on), None);
+        });
+    }
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn steps_that_a_site_has_no_place_for_are_kept_by_shape_and_name() {
+        let rules = Rules::FIELDS_ARE_KEYS.with(Rules::TEXT_KEYS).with(Rules::PROTOTYPE_FIELD);
+        with_names(rules, &["first", "second", "added"], |ctx| {
+            let proto = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            // Records without a prototype of their own take steps, too.
+            let step = |field: u32, proto: &Value| {
+                let on = ctx.new_object_with(abi::OBJECT, proto).unwrap();
+                ctx.raw_set(&on, ctx.constant(field).clone(), Value::int(1)).unwrap();
+                let shape = on.read_table(|t| t.direct.shape).unwrap();
+                assert!(matches!(ctx.t_add_known(&on, ctx.constant(2), Value::int(5), Some(0)), Ok(Ok(()))));
+                let after = on.read_table(|t| t.direct.shape).unwrap();
+                let lookups = ctx.state().lookups.borrow();
+                let kept = lookups.find(shape, ctx.t_lookup_key(2) | abi::Lookup::STORES);
+                kept.is_some_and(|e| (e.kind, e.value.word().aux, e.value.word().bits) == (abi::LOOKUP_ADD, 2, after))
+            };
+            // The count of changes is one for the process, and the site takes another step now and then.
+            for proto in [&proto, &Value::NIL] { assert!((0..50).any(|_| { step(0, proto); step(1, proto) })); }
+            // Which is no setter.
+            let on = ctx.new_object_with(abi::OBJECT, &proto).unwrap();
+            ctx.raw_set(&on, ctx.constant(1).clone(), Value::int(1)).unwrap();
+            assert!(ctx.t_known_setter(&on, 2).is_none());
         });
     }
 

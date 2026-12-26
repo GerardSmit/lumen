@@ -242,12 +242,11 @@ impl Context {
         let reserve = if self.state().overflowing.get() { bytes / 32 } else { bytes / 8 };
         if used > bytes - reserve { return self.raise(abi::STACK_LIMIT); }
         let calls = &self.state().activations;
-        let budget = calls.budget();
-        calls.set_budget(((bytes - reserve - used) / BODY_FRAME).min(DIRECT_RUN) as u64);
+        let most = calls.set_most((calls.depth() + ((bytes - reserve - used) / BODY_FRAME).min(DIRECT_RUN)) as u64);
         self.depth.set(depth + 1);
         let result = run();
         self.depth.set(depth);
-        calls.set_budget(budget);
+        calls.set_most(most);
         result
     }
 
@@ -573,19 +572,16 @@ impl Context {
         // The word before the registers holds the closure, where a quick entry looks for it.
         let closure = state.top();
         let base = closure + 1;
-        let budget = activations.budget();
-        if budget == 0 || !state.named.borrow().is_nil() || !self.stack_reaches(base + entry.size) { return None; }
+        if !activations.may_nest() || !state.named.borrow().is_nil() || !self.stack_reaches(base + entry.size) { return None; }
         // SAFETY: above the top, where every word is NIL.
         let put = |at: usize, word: Value| drop(unsafe { mem::replace(&mut *self.slot(at), word) });
         put(closure, f.clone());
         put(base, on.clone());
         state.set_top(base + entry.size);
-        activations.set_budget(budget - 1);
         let rules = activations.rule_set();
         // SAFETY: the receiver is the first register, and the closure is in the word before it.
         let tag = unsafe { quick(self as *const Context as *mut core::ffi::c_void, self.base_pointer(base)) };
         activations.set_rule_set(rules);
-        activations.set_budget(budget);
         state.set_top(closure);
         put(base, Value::NIL);
         put(closure, Value::NIL);
@@ -1969,6 +1965,18 @@ service! {
     }
     fn lumen_d1_set_upvalue_cell(ctx, r, a, b, c, imm) {
         ctx.write_cell(&ctx.upvalue(b)?, r.get(a))
+    }
+    fn lumen_d1_get_static(ctx, r, a, b, c, imm) {
+        // SAFETY: the compiler only names statics of the program, and no reference to one is kept.
+        let v = unsafe { (*ctx.slot(b as usize)).clone() };
+        if c == 0 && v.tag() == abi::HOLE { return ctx.raise(abi::MISSING_NAME); }
+        r.set(a, v);
+        Ok(())
+    }
+    fn lumen_d1_set_static(ctx, r, a, b, c, imm) {
+        // SAFETY: as above. What was there goes when the new value is in its place.
+        drop(unsafe { mem::replace(&mut *ctx.slot(b as usize), r.get(a)) });
+        Ok(())
     }
     fn lumen_d1_closure(ctx, r, a, b, c, imm) {
         let v = ctx.new_closure(imm)?;

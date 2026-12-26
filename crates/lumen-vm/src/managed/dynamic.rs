@@ -580,6 +580,10 @@ pub struct Activations {
     records: core::cell::UnsafeCell<Vec<core::mem::MaybeUninit<Activation>>>,
     sites: core::cell::UnsafeCell<Vec<abi::Site>>,
     callees: core::cell::UnsafeCell<Vec<abi::Callee>>,
+    /// What [`abi::CallStack::library`] points to. The tables that can change it have it too.
+    pub(in crate::managed::dynamic) library: alloc::sync::Arc<core::sync::atomic::AtomicU32>,
+    /// How many activations the native stack surely takes.
+    most: Cell<u64>,
     flag: RefCell<()>,
 }
 
@@ -603,18 +607,23 @@ pub struct RecordsMut<'a> {
 impl Activations {
     fn new() -> Self {
         let stack = abi::CallStack {
-            cells: 0, top: 0, end: 0, frames: 0, depth: 0, room: 0, budget: 0, sites: 0, site_count: 0, marked: 0, constants: 0,
+            cells: 0, top: 0, end: 0, frames: 0, depth: 0, room: 0, limit: 0, sites: 0, site_count: 0, marked: 0, constants: 0,
             methods: 0, method_count: 0, changes: table::changes_address(),
-            globals: 0, global_count: 0, writes: table::writes_address(), rules: 0, callees: 0, result: 0, lookups: 0, lookup_mask: 0, births: 0, closures: 0, literals: 0, literal_count: 0, burial: table::burial(),
+            globals: 0, global_count: 0, writes: table::writes_address(), rules: 0, callees: 0, result: 0, lookups: 0, lookup_mask: 0, births: 0, closures: 0, literals: 0, literal_count: 0, burial: table::burial(), statics: 0, library: 0,
         };
+        let library: alloc::sync::Arc<core::sync::atomic::AtomicU32> = Default::default();
+        let stack = abi::CallStack { library: library.as_ptr() as usize as u64, ..stack };
         Self {
-            stack: core::cell::UnsafeCell::new(stack), records: core::cell::UnsafeCell::new(Vec::new()),
-            sites: core::cell::UnsafeCell::new(Vec::new()), callees: core::cell::UnsafeCell::new(Vec::new()), flag: RefCell::new(()),
+            library, stack: core::cell::UnsafeCell::new(stack), records: core::cell::UnsafeCell::new(Vec::new()),
+            sites: core::cell::UnsafeCell::new(Vec::new()), callees: core::cell::UnsafeCell::new(Vec::new()), most: Cell::new(0), flag: RefCell::new(()),
         }
     }
-    /// Use `cells` as the register stack, keeping `room` words for errors from direct calls.
-    fn bind(&mut self, cells: &[core::cell::UnsafeCell<Value>], room: usize, constants: &[Value]) {
+    /// Use `cells` as the register stack, keeping `room` words for errors from direct calls. The first `statics` of
+    /// them are no registers.
+    fn bind(&mut self, cells: &[core::cell::UnsafeCell<Value>], room: usize, constants: &[Value], statics: usize) {
         let stack = self.stack.get_mut();
+        stack.statics = cells.as_ptr() as usize as u64;
+        stack.top = statics as u64;
         stack.cells = cells.as_ptr() as usize as u64;
         stack.end = cells.len().saturating_sub(room) as u64;
         stack.constants = constants.as_ptr() as usize as u64;
@@ -651,14 +660,18 @@ impl Activations {
         // SAFETY: as in `depth`.
         unsafe { (*self.stack.get()).marked = depth as u64 }
     }
-    /// Direct calls compiled code may nest, and set it.
-    pub fn budget(&self) -> u64 {
+    /// Let compiled code push activations until `most` are live, where there is room for them. Returns how many it
+    /// was before.
+    pub fn set_most(&self, most: u64) -> u64 {
         // SAFETY: as in `depth`.
-        unsafe { (*self.stack.get()).budget }
+        let stack = unsafe { &mut *self.stack.get() };
+        stack.limit = most.min(stack.room);
+        self.most.replace(most)
     }
-    pub fn set_budget(&self, budget: u64) {
+    /// Whether compiled code may enter one more function itself.
+    pub fn may_nest(&self) -> bool {
         // SAFETY: as in `depth`.
-        unsafe { (*self.stack.get()).budget = budget }
+        unsafe { (*self.stack.get()).depth < (*self.stack.get()).limit }
     }
     fn items(&self) -> &[Activation] {
         // SAFETY: the records below the depth are live and initialized.
@@ -789,8 +802,9 @@ impl RecordsMut<'_> {
         if records.try_reserve_exact(wanted - records.len()).is_err() { return false; }
         records.resize_with(wanted, core::mem::MaybeUninit::uninit);
         let (frames, room) = (records.as_ptr() as usize as u64, records.len() as u64);
+        let most = self.owner.most.get();
         let stack = self.stack();
-        (stack.frames, stack.room) = (frames, room);
+        (stack.frames, stack.room, stack.limit) = (frames, room, most.min(room));
         true
     }
     /// Push an activation. False when memory ran out.
@@ -919,7 +933,7 @@ pub struct State {
     /// Names to values. A MAP table.
     pub globals: Value,
     extensions: RefCell<Vec<ExtensionName>>,
-    /// Fixed capacity, so register addresses stay stable during a call.
+    /// The statics of the program and then the registers. Fixed capacity, so addresses stay stable during a call.
     pub stack: Box<[core::cell::UnsafeCell<Value>]>,
     pub activations: Activations,
     pub pack: RefCell<Vec<Value>>,
@@ -978,6 +992,8 @@ pub struct State {
     pub(in crate::managed::dynamic) reads: RefCell<Vec<table::Known>>,
     /// What reads of the fields of a shape gave, at the places [`abi::Lookup::index`] gives them.
     pub(in crate::managed::dynamic) lookups: RefCell<table::Lookups>,
+    /// For maps and for sets.
+    pub(in crate::managed::dynamic) unhooked: [RefCell<table::Unhooked>; 2],
     /// Counts the adds that a store of compiled code still knew another one than.
     pub(in crate::managed::dynamic) other_adds: Cell<u32>,
     /// What each global compiled code read was, by the constant naming it.
