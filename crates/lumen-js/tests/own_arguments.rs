@@ -4,6 +4,42 @@
 mod tiers;
 use tiers::check;
 
+/// The first surplus arguments can be in the slots that receive the rest array and `arguments`.
+#[test]
+fn rest_arrays_own_the_surplus_arguments() {
+    check(
+        r#"
+        function pack(a, b = 7, ...tail) { return [a, b, tail]; }
+        function both(x, ...tail) {
+            const first = tail[0];
+            tail[0] = 9;
+            arguments[2] = 10;
+            return [first === arguments[1], tail[1], arguments[2], arguments.length];
+        }
+        function Box(first, ...tail) { this.tail = tail; }
+        function* later(first, ...tail) { yield tail; }
+        const o = {n: 6}, f = (...tail) => () => tail;
+        const kept = f(o, "old"), more = later(0, o, 4);
+        let last, short, empty, many, copied, box;
+        for (let k = 0; k < 800; k++) {
+            last = pack(1, undefined, o, "s", 3);
+            short = pack(k);
+            empty = pack(1, 2);
+            many = pack(0, 0, o, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, o);
+            copied = both(0, o, 3);
+            box = new Box(0, o, k);
+        }
+        const t = last[2], r = many[2], suspended = more.next().value;
+        t[0].n++;
+        short[2].push(5);
+        [last[1], t.length, t[1], t[2], short[1], short[2], empty[2].length,
+         r.length, r[0] === r[15], r[14], copied, box.tail[0] === o, box.tail[1],
+         kept()[0].n, kept()[1], suspended[0] === o, suspended[1]].join("|")
+        "#,
+        "7|3|s|3|7|5|0|16|true|14|true,3,10,3|true|799|7|old|true|4",
+    );
+}
+
 /// `f.arguments` and `f.caller` tell of a call that is running, also in code that made no frame of it.
 #[test]
 fn a_function_that_others_ask_for_its_arguments() {

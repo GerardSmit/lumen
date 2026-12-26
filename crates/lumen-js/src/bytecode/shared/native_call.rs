@@ -2,7 +2,7 @@
 //! the binding of native call sites.
 
 use super::*;
-use translate::{FN_ARROW, FN_CLASS, FN_DERIVED, FN_PLAIN, FN_STRICT, FN_SUSPENDS};
+use translate::{FN_ARROW, FN_CLASS, FN_DERIVED, FN_KNOWN, FN_PLAIN, FN_STRICT, FN_SUSPENDS};
 
 /// Site-word flags of [`bind_site`] (the high half of word 2; the low half is the caller's
 /// site).
@@ -27,10 +27,19 @@ const SITE_PARAMS_SHIFT: u32 = 40;
 const SITE_SLOTS_SHIFT: u32 = 52;
 const SITE_COUNT_BITS: u32 = 12;
 
+/// The entry leaf uses the two counts it already has. Either there are no hidden slots or
+/// the sole one, immediately after the positional parameters, is the rest array.
+#[inline]
+fn quick_parameters(chunk: &Chunk) -> bool {
+    chunk.arguments_slot.is_none() && match chunk.rest_slot {
+        None => chunk.n_slots == chunk.n_params,
+        Some(s) => s as usize == chunk.n_params && chunk.n_slots == chunk.n_params + 1,
+    }
+}
+
 /// `Lang::jit_bind`: what [`enter_fast`] needs for calls of function `callee` from the `Call`
 /// at `pc` of `caller`: `[environment, function, site | flags, chunk]`. Without `SITE_FAST`
-/// (a chunk whose entry builds an activation, `arguments`, a rest array or resets slots) the leaf
-/// declines every call.
+/// (for example a chunk whose entry builds `arguments`) the leaf declines every call.
 pub(super) fn bind_site(i: &Interp, callee: &Value, caller: &lumen_vm::bytecode::Proto<JsLang>, pc: usize) -> [u64; 4] {
     use crate::interpreter::frames::{NO_SITE, SITE_PC};
     let Value::Obj(o) = callee else { return [0; 4] };
@@ -53,7 +62,7 @@ pub(super) fn bind_site(i: &Interp, callee: &Value, caller: &lumen_vm::bytecode:
     let site = caller.data.call_site(pc).map_or(NO_SITE, |p| SITE_PC | p as u32);
     let in_place = !crate::bytecode::reflect::records(&u.func);
     let simple = in_place
-        && plain_parameters(chunk)
+        && quick_parameters(chunk)
         && chunk.n_params < (1 << SITE_COUNT_BITS)
         && chunk.n_slots < (1 << SITE_COUNT_BITS);
     let mut w = site as u64;
@@ -167,15 +176,15 @@ struct Entry {
     construct: bool,
 }
 
-/// [`enter_direct`] of a function that builds no environment, `arguments` or rest parameter, when
+/// [`enter_direct`] of a function with [`quick_parameters`], when
 /// nothing unusual is due (the depth limit, a collector poll, a call trace); it declines otherwise,
-/// having changed nothing. The registers from the last argument on are not looked at.
+/// having changed nothing. `FILL`: the caller has not filled in missing parameters yet.
 ///
 /// # Safety
 /// `regs` is the callee frame's register 0 with the function value one register below and the
 /// receiver two.
 #[inline(always)]
-unsafe fn enter(i: &mut Interp, call: Entry, regs: *mut Value, nargs: usize) -> bool {
+unsafe fn enter<const FILL: bool>(i: &mut Interp, call: Entry, regs: *mut Value, nargs: usize) -> bool {
     let Entry { chunk, np, ns, strict, this, construct, .. } = call;
     #[cfg(feature = "profiler")]
     if i.call_trace.is_some() {
@@ -200,8 +209,18 @@ unsafe fn enter(i: &mut Interp, call: Entry, regs: *mut Value, nargs: usize) -> 
     } else {
         i.bind_compiled_this_flags(false, &*chunk, this_in, false)
     };
-    for k in np.min(nargs)..nargs {
-        put(regs.add(k), Value::Undefined);
+    if FILL {
+        for k in nargs..np {
+            put(regs.add(k), Value::Undefined);
+        }
+    }
+    if ns == np {
+        for k in np.min(nargs)..nargs {
+            put(regs.add(k), Value::Undefined);
+        }
+    } else {
+        // The frame holds the arguments and all parameter slots, including the rest slot.
+        move_rest(i, std::slice::from_raw_parts_mut(regs, ns.max(nargs)), nargs, np, np);
     }
     put(regs.add(ns), this_val);
     true
@@ -264,7 +283,10 @@ pub(super) unsafe fn enter_quick(
 ) -> bool {
     use crate::interpreter::frames::{NO_SITE, SITE_PC};
     let (flags, construct) = (data.fn_flags.get(), i.vm_shared.construct_next);
-    if flags & FN_PLAIN == 0 || (flags & FN_CLASS != 0 && !construct) {
+    if flags & FN_CLASS != 0 && !construct {
+        return false;
+    }
+    if flags & FN_PLAIN == 0 && (flags & (FN_KNOWN | FN_SUSPENDS) != FN_KNOWN || !quick_parameters(data.chunk())) {
         return false;
     }
     let Value::Obj(o) = callee else { return false };
@@ -293,7 +315,7 @@ pub(super) unsafe fn enter_quick(
         this: data.this,
         construct,
     };
-    enter(i, call, regs, nargs)
+    enter::<false>(i, call, regs, nargs)
 }
 
 /// `FrameLeaves::enter`: [`enter`] for a function bound by [`bind_site`].
@@ -321,14 +343,7 @@ pub(super) unsafe extern "C" fn enter_fast(lang: *mut u8, words: *const u64, reg
         this: w & SITE_THIS != 0,
         construct,
     };
-    let ns = call.ns;
-    if !enter(i, call, regs, nargs) {
-        return 1;
-    }
-    for k in nargs..ns {
-        put(regs.add(k), Value::Undefined);
-    }
-    0
+    u32::from(!enter::<true>(i, call, regs, nargs))
 }
 
 /// `FrameLeaves::leave`: [`leave_quick`].
