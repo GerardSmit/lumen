@@ -1563,6 +1563,20 @@ impl Context {
         })
     }
 
+    /// What constructing `class` with the first of `args` makes, when that is a typed view.
+    fn construct_views(&self, class: &Value, args: impl FnOnce() -> [Value; 3]) -> Option<Res<Value>> {
+        #[cfg(feature = "aot-buffer")]
+        {
+            let views = class.with_function(|f| f.views.clone())??;
+            Some(super::library::make_views(self, views, &args().map(|v| if v.tag() == abi::HOLE { Value::NIL } else { v })))
+        }
+        #[cfg(not(feature = "aot-buffer"))]
+        {
+            let _ = (class, args);
+            None
+        }
+    }
+
     /// Enter the construction of `R(a)` with the `count` arguments from `a + 1` for compiled code
     /// to finish: the instance replaces the class in `R(a)`, the activation of the initializer is
     /// pushed with it and the arguments, and `R(body)` gets the address of the initializer's body.
@@ -1653,6 +1667,8 @@ impl Context {
             };
             self.set_pack(vec![object]);
             return Ok(());
+        } else if let Some(made) = self.construct_views(class, || [0, 1, 2].map(|i| args.get(i).cloned().unwrap_or_default())) {
+            made?
         } else if let Some(index) = class.with_function(|f| f.index) {
             let method = self.state().module.functions.get(index as usize).is_some_and(|i| i.flags & abi::METHOD_BODY != 0);
             let object = self.instantiate(class)?;
@@ -2028,6 +2044,10 @@ service! {
         let class = r.get(a);
         ctx.mark_site(a, 2);
         if let Some(made) = ctx.construct_known(&r, a, b.saturating_sub(1), &class) {
+            r.set(a, made?);
+            return Ok(());
+        }
+        if let Some(made) = ctx.construct_views(&class, || [1, 2, 3].map(|i| if i < b { r.get(a + i) } else { Value::NIL })) {
             r.set(a, made?);
             return Ok(());
         }

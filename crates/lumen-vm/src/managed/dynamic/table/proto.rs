@@ -627,6 +627,37 @@ impl Context {
         drop(gone);
     }
 
+    /// Whether nothing the map or set `on` of the kind `kind` inherits from has a name of the library or of a hook,
+    /// but for the one that makes it weak. The answer is kept for the prototype while nothing it was read from changes.
+    #[cfg(target_pointer_width = "64")]
+    pub(super) fn t_inherits_library(&self, on: &Value, kind: u32) -> bool {
+        if self.rules().has(Rules::FIELD_ROLES) { return false; }
+        let seen = &self.state().inherited[usize::from(kind == abi::SET)];
+        let known = on.read_table(|t| {
+            let u = seen.try_borrow().ok()?;
+            (u.changes == table::changes() && !u.proto.is_nil() && u.proto.same(&t.proto)).then_some(u.lacks != 0)
+        }).flatten();
+        if let Some(known) = known { return known; }
+        let weak = self.state().module.hooks[Hook::Weak as usize];
+        let clear = |k: &Value| !k.is_text() || self.hash(k).is_ok_and(|h| !self.t_names_library(h))
+            || weak != abi::NONE && self.identical(self.constant(weak), k);
+        // Only tables are looked at.
+        let ends = |proto: &Value| matches!(proto.tag(), abi::NIL | abi::NULL) || proto.table_kind().is_some();
+        if on.read_table(|t| ends(&t.proto)) != Some(true) { return false; }
+        let named = self.t_walk_from(on, |class| {
+            let plain = class.read_table(|t| t.keys.is_nil() && t.flags & BOXED == 0 && ends(&t.proto) && t.every_key().all(clear)) == Some(true);
+            Ok((!plain).then_some(()))
+        });
+        let (Ok(named), Some(proto)) = (named, on.read_table(|t| t.proto.clone())) else { return false };
+        if !self.t_watch_classes(on) { return false; }
+        let changes = table::changes();
+        if changes == u32::MAX { return false; }
+        let new = Unhooked { proto, changes, lacks: u64::from(named.is_none()) };
+        // It can be the last owner of a prototype.
+        drop(seen.try_borrow_mut().ok().map(|mut u| core::mem::replace(&mut *u, new)));
+        named.is_none()
+    }
+
     /// Whether an object is an instance of a class, or of any class of a tuple.
     pub fn instance_of(&self, v: &Value, class: &Value) -> Res<bool> {
         #[cfg(feature = "aot-buffer")]

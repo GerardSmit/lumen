@@ -75,6 +75,8 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             // What was made for another class than the one that made it.
             if let Some(target) = args.get(2).filter(|t| !t.is_empty() && !t.same(&subject)) {
                 let proto = ctx.field(target, &ctx.new_text("prototype")?)?;
+                #[cfg(feature = "aot-buffer")]
+                if !proto.is_empty() && ctx.typed_inherit(&made, &proto) { return Ok(made); }
                 if !proto.is_empty() { ctx.t_set_prototype(&made, proto)?; }
             }
             Ok(made)

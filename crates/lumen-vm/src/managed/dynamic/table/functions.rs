@@ -32,11 +32,22 @@ pub struct Extras {
     pub trailing: Vec<Value>,
     /// Default values for the trailing parameters.
     pub defaults: Vec<Value>,
+    /// The typed views that constructing it makes.
+    pub views: Option<Views>,
+}
+
+/// See [`abi::Intrinsic::TypedConstructs`].
+#[derive(Clone)]
+pub struct Views {
+    /// An `ELEM_*` code.
+    pub kind: i64,
+    pub flags: u32,
+    pub proto: Value,
 }
 
 impl Extras {
     pub const NONE: Self = Self {
-        receiver: Value::HOLE, target: Value::NIL, arguments: Vec::new(), trailing: Vec::new(), defaults: Vec::new(),
+        receiver: Value::HOLE, target: Value::NIL, arguments: Vec::new(), trailing: Vec::new(), defaults: Vec::new(), views: None,
     };
 }
 
@@ -77,7 +88,7 @@ impl Function {
 
     pub(in crate::managed::dynamic) fn edges(&self) -> impl Iterator<Item = &Value> {
         self.upvalues.iter().chain([&self.receiver, &self.target, &self.fields])
-            .chain(&self.arguments).chain(&self.trailing).chain(&self.defaults)
+            .chain(&self.arguments).chain(&self.trailing).chain(&self.defaults).chain(self.views.iter().map(|v| &v.proto))
     }
 }
 

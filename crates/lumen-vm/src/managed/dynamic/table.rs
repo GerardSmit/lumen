@@ -25,10 +25,10 @@ mod sequence;
 mod services;
 
 pub use cursor::Cursor;
-pub use functions::{Extras, ExtrasBox, Function};
+pub use functions::{Extras, ExtrasBox, Function, Views};
 pub use services::*;
 pub(in crate::managed::dynamic) use births::Births;
-pub(in crate::managed::dynamic) use images::{burial, Images};
+pub(in crate::managed::dynamic) use images::{burial, walk, Images};
 pub(in crate::managed::dynamic) use known::Known;
 pub(in crate::managed::dynamic) use lookups::Lookups;
 pub(in crate::managed::dynamic) use proto::Unhooked;
@@ -37,6 +37,7 @@ pub(in crate::managed::dynamic) use proto::GUARD_CALL;
 
 /// A stored property: a plain value, or a getter and setter pair.
 #[derive(Clone, Debug)]
+#[repr(u32)]
 pub enum Prop {
     Plain(Value),
     Getset(Box<Getset>),
@@ -163,6 +164,10 @@ pub struct Table {
     /// while entries of other names come and go. See [`Context::t_quick_store`].
     #[cfg_attr(not(target_pointer_width = "64"), allow(dead_code))]
     pub(super) unnamed: bool,
+    /// How many digits the number of entries had, in base two, when all of many keys were looked at for that, or 0.
+    /// They are looked at again when there are twice as many.
+    #[cfg_attr(not(target_pointer_width = "64"), allow(dead_code))]
+    pub(super) looked: u8,
 }
 
 /// The entries of a table past its fields of a shape, apart until the first is added: most
@@ -467,7 +472,7 @@ impl Table {
     pub fn new(kind: u32) -> Self {
         Self {
             kind, items: Items::new(), map: Entries::default(), proto: Value::NIL, rest: RestBox::default(),
-            counted: false, appends: false, scope: false, awaited: false, view: 0, flags: 0, unnamed: false, absent: core::cell::Cell::new(0), absent_at: core::cell::Cell::new(0), made: core::cell::Cell::new(u32::MAX), fixed: None, direct: abi::Direct::default(),
+            counted: false, appends: false, scope: false, awaited: false, view: 0, flags: 0, unnamed: false, looked: 0, absent: core::cell::Cell::new(0), absent_at: core::cell::Cell::new(0), made: core::cell::Cell::new(u32::MAX), fixed: None, direct: abi::Direct::default(),
         }
     }
 
@@ -770,7 +775,7 @@ impl Table {
         Self {
             kind: self.kind, items: self.items.clone(), map: self.map.clone(), proto: self.proto.clone(),
             rest, counted: self.counted, appends: self.appends, scope: false, view: 0,
-            flags: if self.frozen() { self.flags & !(READONLY | SEALED | CLOSED) } else { self.flags }, awaited: false, unnamed: false, absent: core::cell::Cell::new(0), absent_at: core::cell::Cell::new(0), made: core::cell::Cell::new(u32::MAX), fixed: self.fixed.clone(), direct: abi::Direct::default(),
+            flags: if self.frozen() { self.flags & !(READONLY | SEALED | CLOSED) } else { self.flags }, awaited: false, unnamed: false, looked: 0, absent: core::cell::Cell::new(0), absent_at: core::cell::Cell::new(0), made: core::cell::Cell::new(u32::MAX), fixed: self.fixed.clone(), direct: abi::Direct::default(),
         }
     }
 
@@ -995,7 +1000,10 @@ impl Table {
             if let Some(slot) = self.map.val_mut(p) { return Old::Prop(core::mem::replace(slot, value)); }
         }
         if !self.map.try_reserve(1) { return Old::Full; }
-        if matches!(key.tag(), abi::TEXT | abi::SHORT | abi::REF) { self.unnamed = false; }
+        // The key can be the object of this table, which is borrowed.
+        let named = matches!(key.tag(), abi::TEXT | abi::SHORT)
+            || key.payload().is_some_and(|p| p.try_borrow().is_ok_and(|p| matches!(p.kind, Kind::Text(_))));
+        if named { self.unnamed = false; }
         self.map.insert_new(hash, key.clone(), value);
         match displaced { Some(old) => Old::Prop(Prop::Plain(old)), None => Old::Nothing }
     }

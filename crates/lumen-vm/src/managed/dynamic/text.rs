@@ -1022,6 +1022,11 @@ pub(super) fn text_intrinsic(ctx: &Context, id: Intrinsic, args: &[Value]) -> Op
     use Intrinsic as I;
     if let Some(done) = quick_text(ctx, id, args) { return Some(done); }
     Some(match id {
+        I::TextAddend => match args.first() {
+            Some(v) if is_number(v) || v.is_text() && !is_symbol(v) => Ok(v.clone()),
+            Some(v) => ctx.new_text("").and_then(|empty| ctx.arith(crate::bytecode::ArithOp::Add as u32, &empty, v)),
+            None => return None,
+        },
         I::TextUnitAt => unit_at(ctx, args),
         I::TextFromUnits => from_units(ctx, args),
         I::TextSlice | I::TextBetween | I::TextCharAt | I::TextAt => part(ctx, id, args),

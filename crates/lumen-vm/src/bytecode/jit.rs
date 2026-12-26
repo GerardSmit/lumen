@@ -583,13 +583,8 @@ pub struct FieldSpec {
 /// Where a `Vec` keeps its data pointer and its length (offsets of words, measured: Rust does
 /// not fix the layout), for [`FieldSpec`] offsets.
 pub fn vec_layout() -> (i32, i32) {
-    let mut v: Vec<u64> = Vec::with_capacity(7);
-    v.extend([1, 2, 3]);
-    let p = v.as_ptr() as usize;
-    // SAFETY: a `Vec` is three words.
-    let words: [usize; 3] = unsafe { std::mem::transmute_copy(&v) };
-    let at = |x: usize| (words.iter().position(|&w| w == x).expect("vec layout") * std::mem::size_of::<usize>()) as i32;
-    (at(p), at(3))
+    let (data, len) = crate::table::ordered_map::vec_layout();
+    (data as i32, len as i32)
 }
 
 /// A field a guard requires to be zero ([`TableSpec`]).

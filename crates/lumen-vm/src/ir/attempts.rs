@@ -11,7 +11,7 @@
 use super::infer::{self, Types};
 use super::live::{entered, Ends};
 use super::op::attempted;
-use super::splice::{replace_with, Sequence};
+use super::splice::{replace, replace_with, Sequence};
 use super::{joins, opt, Const, Function, Intrinsic, Kinds, Module, Op, Reg, Results, Rules};
 use crate::aot_abi::{dynamic as abi, ZERO_BASED};
 use std::collections::{BTreeMap, BTreeSet};
@@ -33,9 +33,24 @@ pub(crate) fn module(m: &mut Module) {
         if !fits(f) { continue; }
         // A chain keeps the places of its instructions, for which the types are.
         let chains = if joins::hinted(m, f) { joins::find(m, f, types, &Ends::of(f)) } else { vec![] };
-        let joined: BTreeSet<usize> = chains.into_iter().map(|c| c.write(&mut m.functions[id])).collect();
+        let (mut joined, mut late) = (BTreeSet::new(), BTreeMap::new());
+        for c in chains {
+            match c.write(&mut m.functions[id]) {
+                (at, None) => { joined.insert(at); }
+                // This one runs code first.
+                (at, Some(operand)) => { late.insert(at, operand); }
+            }
+        }
         let f = &m.functions[id];
-        if !hinted(m, f) { continue; }
+        if !hinted(m, f) {
+            if !late.is_empty() {
+                replace(&mut m.functions[id], |pc, op, out| {
+                    out.extend(late.get(&pc).map(joins::Late::op));
+                    out.push(op);
+                });
+            }
+            continue;
+        }
         let (ends, enters) = (Ends::of(f), entered(f));
         let mut found: BTreeMap<usize, Found> = (0..f.code.len())
             .filter_map(|pc| Some((pc, find(m, f, types, &ends, &enters, &joined, pc)?))).collect();
@@ -48,6 +63,7 @@ pub(crate) fn module(m: &mut Module) {
         f.regs += 3;
         replace_with(f, |pc, op, out| {
             if gone.remove(&pc) { return vec![]; }
+            out.extend(late.get(&pc).map(joins::Late::op));
             let Some(c) = found.remove(&pc) else {
                 out.push(op);
                 return vec![];
