@@ -136,3 +136,39 @@ python scripts/bench-engines/categories.py --jit target/release/lumen --aot ./ca
 With `--limits` it also fails when a kind of work takes more than 1.3 times (`--slack`) the ratio in that file. Run it
 on a quiet machine before merging something that can change speed. After an improvement, write the file again with
 `--save`, so that the gain is kept.
+
+### Apple Silicon
+
+Run from the repository root in an arm64 shell. The commands below use Node 24.18.1,
+Rust 1.99.0 and Homebrew LLVM 22.1.8. Put the native Node binary on `PATH` first.
+Build the CLI and the console runtime from the same commit. The latter is a separate
+Cargo workspace with its own release settings.
+
+```sh
+export PATH="$(brew --prefix llvm@22)/bin:$HOME/.cargo/bin:$PATH"
+export LUMEN_LLVM_LIB="$(brew --prefix llvm@22)/lib/libLLVM.dylib"
+export PYTHONDONTWRITEBYTECODE=1
+node -p "process.version + ' ' + process.arch"  # expect arm64
+clang --version
+rustc -Vv  # expect aarch64-apple-darwin
+
+cargo build --release -p lumen-cli --no-default-features --features js,llvm --target-dir target
+(cd examples/console-gc && CARGO_PROFILE_RELEASE_OPT_LEVEL=3 \
+  cargo build --release --features dynamic-codecs --target-dir ../../target/runtime)
+
+mkdir -p out
+target/release/lumen-cli compile scripts/bench-engines/categories.js \
+  --backend llvm --emit obj -o out/categories.o
+clang -O2 -DLUMEN_HOSTED -Wno-missing-prototypes -I examples/console-gc/programs \
+  -c examples/console-gc/programs/driver.c -o out/driver.o
+clang out/driver.o out/categories.o target/runtime/release/liblumen_console_gc.a \
+  -Wl,-stack_size,0x1000000 -o out/categories
+file target/release/lumen-cli out/categories
+
+caffeinate -i python3 scripts/bench-engines/categories.py \
+  --jit target/release/lumen-cli --aot out/categories --rounds 6 --save out/arm64.json
+```
+
+The linker reserves a 16 MiB main stack for the driver's 14 MiB program stack.
+The runner limits each process to 600 seconds. Compare the saved warm-time ratios with
+an earlier run on the same Mac. The checked-in limits were measured on x64.
