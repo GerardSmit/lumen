@@ -1203,16 +1203,9 @@ impl Context {
                 if !matches!(t.kind, abi::LIST | abi::TUPLE) { return None; }
                 // Reading a hole can run a function that changes the list.
                 if sparse && t.items.iter().any(|x| x.tag() == abi::HOLE) { return None; }
-                let mut out = Vec::new();
-                if out.try_reserve_exact(t.items.len()).is_err() { return Some(Err(())); }
-                out.extend(t.items.iter().map(|x| if x.tag() == abi::HOLE { Value::NIL } else { x.clone() }));
-                Some(Ok(out))
+                Some(super::super::library::filled(self, &t.items))
             }).flatten();
-            match direct {
-                Some(Ok(out)) => return Ok((out, None)),
-                Some(Err(())) => return self.exhausted(),
-                None => {}
-            }
+            if let Some(items) = direct { return Ok((items?, None)); }
         }
         let it = self.iterate(v, 3)?;
         let mut out = Vec::new();
