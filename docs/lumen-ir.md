@@ -94,7 +94,7 @@ Branch targets are positions in `code`. While a function is written, they are la
 | Values | `Const` `Copy` `Clear` |
 | Shared variables | `NewCell` `GetCell` `SetCell` `GetCapture` `GetCapturedCell` `SetCapturedCell` `GetStatic` `SetStatic` `Closure` |
 | Globals | `GetGlobal` `SetGlobal` |
-| Arithmetic | `Binary` `Negate` `Invert` `Truth` `Compare` `IsKind` `RunsNative` `Convert` `Increment` `Length` `Concat` `Format` |
+| Arithmetic | `Binary` `Negate` `Invert` `Truth` `Compare` `IsKind` `RunsNative` `StepsPlainly` `Convert` `Increment` `Length` `Concat` `Format` |
 | Access | `GetIndex` `SetIndex` `GetField` `SetField` `GetPath` `GetHostField` `GetPrivate` `SetPrivate` `Method` `Delete` `Contains` `GetSlice` `SetSlice` `GetParent` `Define` `Accessor` |
 | Containers and objects | `New` `NewObject` `NewClass` `NewSized` `NewFilled` `NewRepeated` `UseLayout` `Append` `Extend` `SetRun` `CopyValue` `GetPrototype` `SetPrototype` `InstanceOf` |
 | Calls | `Call` `Attempt` `TailCall` `CallList` `Construct` `Initialize` `Instance` `FindAccessor` `HasAccessor` `FindInitializer` `Return` `Varargs` `RestList` `ArgCount` `RestCount` `NewTarget` `Running` |
@@ -618,6 +618,10 @@ element (`ListFind`, `ListMap`, `ListReduce`, `MapForEach`, ...) becomes a loop 
 function is known. `RunsNative` tests before the loop that the receiver is an ordinary container and the method
 that of the library; otherwise the call happens as it was written. This is for operations that follow
 `LIVE_CALLBACK_ITEMS`. `ir/splice.rs` has what this and the next passes share to put code in the place of an operation.
+
+`ir/cursors.rs` steps through lists by position where an iterator would be made for one loop. `StepsPlainly` tests before a
+loop over a value that the `Iterate` that follows would go over a list in place. An output may always answer false, and the
+iterator stays for that.
 
 `ir/classes.rs` follows. A construction whose initializer is expected becomes `Instance` and an ordinary call, and a
 read or store of a name that only accessors of the program have becomes `FindAccessor` and one. `Initialize` becomes

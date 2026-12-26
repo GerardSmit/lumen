@@ -233,6 +233,11 @@ impl Lower<'_, '_, '_> {
     /// The new word is ready. Both paths join immediately before its full
     /// store. A shared old owner needs no intermediate NIL write.
     pub(super) fn replace(&mut self, dst: u32) -> Result<(), String> {
+        // The slot of a loan owns nothing.
+        if self.overlay.as_mut().is_some_and(|o| o.lent.remove(&dst)) {
+            self.known.remove(&dst);
+            return Ok(());
+        }
         if let Some(plain) = self.tested_plain(dst) {
             let (drop, done) = (self.b.create_block(), self.b.create_block());
             self.b.brif(plain, done, &[], drop, &[]);

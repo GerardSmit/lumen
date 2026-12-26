@@ -88,13 +88,42 @@ fn root(f: &ir::Function, enters: &BTreeSet<usize>, pc: usize, r: u32) -> Root {
 fn seldom(f: &ir::Function, windows: &dyn Fn(usize) -> Vec<usize>) -> Vec<bool> {
     let n = f.code.len();
     let mut out = vec![false; n];
+    // The way around the elements of a plain list, which only other containers take.
+    let mut plain: BTreeMap<usize, bool> = BTreeMap::new();
+    for i in &f.code {
+        let tests = matches!(i.op, Op::StepsPlainly { .. });
+        i.op.visit(&mut |r, writes| if writes { plain.entry(r).and_modify(|all| *all &= tests).or_insert(tests); });
+    }
+    let enters = ir::live::entered(f);
+    for i in &f.code {
+        let Op::Branch { test, when: false, to } = i.op else { continue };
+        if plain.get(&test) != Some(&true) { continue; }
+        let end = enters.range(to + 1..).next().copied().unwrap_or(n).min(n);
+        if to < end { out[to..end].fill(true); }
+    }
     for pc in 0..n {
         for next in windows(pc) { if next > pc { out[pc..next.min(n)].fill(true); } }
+        // Whether a list has an element there is only asked where a nil was read.
+        if matches!(f.code[pc].op, Op::Library { id: ir::Intrinsic::HasAttribute, .. }) { out[pc] = true; }
         let Op::Attempt { other, .. } = f.code[pc].op else { continue };
         let Some(Op::Jump { to }) = other.checked_sub(1).map(|at| &f.code[at].op) else { continue };
         if *to > other { out[other..(*to).min(n)].fill(true); }
     }
     out
+}
+
+/// The instructions of a loop after which another turn can follow. The others run once, on the way out.
+fn turning(f: &ir::Function, head: usize, end: usize) -> Vec<bool> {
+    let mut out = vec![false; end - head + 1];
+    loop {
+        let mut changed = false;
+        for pc in (head..=end).rev() {
+            if out[pc - head] { continue; }
+            let again = successors(pc, &f.code[pc].op).any(|to| to == head || (head..=end).contains(&to) && out[to - head]);
+            if again { out[pc - head] = true; changed = true; }
+        }
+        if !changed { return out; }
+    }
 }
 
 impl Typed {
@@ -109,7 +138,10 @@ impl Typed {
                 Op::Attempt { id: ir::Intrinsic::TextUnitAt, on, .. } => Some((on as u32, true, false)),
                 _ => None,
             },
-            [Act::Effect { .. }] => self.elements.get(&pc).map(|&(on, _)| (on, false, false)),
+            [Act::Effect { .. }] => match f.code[pc].op {
+                Op::Length { src, .. } if self.counts.contains(&pc) => Some((src as u32, false, true)),
+                _ => self.elements.get(&pc).map(|&(on, _)| (on, false, false)),
+            },
             _ => None,
         }
     }
@@ -119,6 +151,7 @@ impl Typed {
     fn harmless(&self, f: &ir::Function, pc: usize, act: &Act, before: &Regs, native: bool, (truth, equal): (bool, bool)) -> bool {
         if native || self.reads_straight(pc, before) { return true; }
         let op = &f.code[pc].op;
+        if matches!(op, Op::Length { .. }) { return self.spanned(f, pc).is_some(); }
         match act {
             Act::Set(..) | Act::Copy(..) | Act::Clear { .. } | Act::Goto(_) | Act::Nop | Act::Line | Act::IfNil { .. } | Act::Func(..)
             | Act::Itself(_) | Act::NewCell(..) | Act::GetCell(..) | Act::Upvalue(..) | Act::Capture { .. } | Act::Return(_)
@@ -130,7 +163,7 @@ impl Typed {
             Act::Cmp(..) | Act::IfCmp { .. } => matches!(op,
                 Op::Compare { op: ir::Compare::Strict | ir::Compare::Same, .. } | Op::BranchCompare { op: ir::Compare::Strict | ir::Compare::Same, .. }),
             Act::Effect { .. } => match op {
-                Op::GetCapture { .. } | Op::IsKind { .. } | Op::RunsNative { .. } | Op::IsClosure { .. } | Op::CaptureOf { .. }
+                Op::GetCapture { .. } | Op::IsKind { .. } | Op::RunsNative { .. } | Op::IsClosure { .. } | Op::StepsPlainly { .. } | Op::CaptureOf { .. }
                 | Op::Append { .. } | Op::DefineField { .. } => true,
                 Op::New { kind, .. } => matches!(*kind, abi::LIST | abi::TUPLE | abi::OBJECT),
                 _ => false,
@@ -168,10 +201,13 @@ impl Typed {
         }
         let (enters, seldom) = (ir::live::entered(f), seldom(f, around.windows));
         for (head, end) in loops {
-            let often: Vec<usize> = (head..=end).filter(|&pc| !seldom[pc]).collect();
+            let turning = turning(f, head, end);
+            let often: Vec<usize> = (head..=end).filter(|&pc| !seldom[pc] && turning[pc - head]).collect();
             if often.iter().any(|pc| spans.ends.contains(pc)) { continue; }
             let mut written = BTreeSet::new();
-            for i in &f.code[head..=end] { i.op.visit(&mut |r, writes| if writes { written.insert(r as u32); }); }
+            for pc in (head..=end).filter(|pc| turning[pc - head]) {
+                f.code[pc].op.visit(&mut |r, writes| if writes { written.insert(r as u32); });
+            }
             let grown: Vec<Root> = often.iter().filter_map(|&pc| Some(root(f, &enters, pc, *spans.grows.get(&pc)?))).collect();
             let mut here = BTreeSet::new();
             for pc in often {
@@ -179,12 +215,16 @@ impl Typed {
                 let from = root(f, &enters, pc, on);
                 if matches!(from, Root::Register(r) if written.contains(&r)) || grown.contains(&from) { continue; }
                 let n = spans.all.iter().position(|s| s.root == from).unwrap_or(spans.all.len());
+                // A span knows one length: the one by the name that its first read has.
+                let read = |pc: usize| match &f.code[pc].op { Op::GetField { name, .. } => Some(name), _ => None };
+                let kept = spans.all.get(n).and_then(|s| s.length);
+                if length && kept.is_some_and(|at| read(at).is_some() && read(pc).is_some() && read(at) != read(pc)) { continue; }
                 if !here.contains(&n) && here.len() == MOST_SPANS { continue; }
                 if n == spans.all.len() { spans.all.push(Span { root: from, length: None, text: false }); }
                 here.insert(n);
                 let span = &mut spans.all[n];
                 span.text |= text;
-                if length { span.length.get_or_insert(pc); }
+                if length && kept.is_none_or(|at| read(at).is_none()) { span.length = Some(pc); }
                 spans.uses.insert(pc, n);
             }
             if here.is_empty() { continue; }
@@ -255,6 +295,7 @@ impl Lower<'_, '_, '_> {
         let tag = self.b.load(MemKind::I32, at, abi::TAG_OFFSET as i32);
         let bits = self.b.load(MemKind::I64, at, abi::BITS_OFFSET as i32);
         let named = |l: &Self, kind: u8| span.length.is_some_and(|pc| match &l.f.code[pc].op {
+            Op::Length { .. } => kind == abi::ON_LIST,
             Op::GetField { name: Const::Text(key), .. } => l.build.ir.library.properties.iter()
                 .any(|(on, name, id)| *on == kind && *id == ir::Intrinsic::Length && name.as_bytes() == key.as_slice()),
             _ => false,
@@ -321,6 +362,7 @@ impl Lower<'_, '_, '_> {
         let zero = self.b.iconst(Type::I64, 0);
         let writes = self.b.select(open, count, zero);
         let length = match span.length {
+            Some(pc) if matches!(self.f.code[pc].op, Op::Length { .. }) => count,
             // Other views have a length of their own by the same name. The cache of the read tells.
             Some(pc) => {
                 let site = self.build.field_site(self.unit, pc);
@@ -586,7 +628,7 @@ mod tests {
         let flow = Flow::of(f).unwrap();
         let acts = super::super::super::super::twin::acts_of(&m, 0);
         let policy = Policy { rules: RULES, guess: Kind::Num, suspends: false, packed: false, expects: false };
-        let mut t = Typed::of(f, &flow, &acts, policy, &Default::default(), &|name| *name == Const::text("length"), &|_, _| ir::Type::Num).unwrap();
+        let mut t = Typed::of(f, &flow, &acts, policy, &Default::default(), &|name| *name == Const::text("length"), &super::super::fields::tests::hinted(f)).unwrap();
         t.find_spans(f, &m, &Around { windows: &|_| vec![], fields: &|_| true, warm: &|_| true });
         let again = (0..f.code.len() - 1).filter(|&pc| !t.spans.entering(Some(pc), false, pc + 1).is_empty()).collect();
         (t.spans.all.len(), again)
@@ -613,6 +655,26 @@ mod tests {
         assert_eq!(spans(|_| 0, |b, _| push(b, 1)), (1, vec![1, 7]));
         // One that the function captured stays the same, however often it is read.
         assert_eq!(spans(|b| b.reg(), |b, on| b.emit(Op::GetCapture { dst: on, index: 0 })).0, 1);
+    }
+
+    #[test]
+    fn what_only_a_way_out_of_the_loop_writes_leaves_the_span() {
+        // The list goes when the loop is over, inside of what is between its first and last instruction.
+        let leave = |b: &mut Builder, on: usize| {
+            let next = b.label();
+            b.branch(1, true, next);
+            b.constant(on, Const::Nil);
+            b.ret([on]);
+            b.bind(next);
+        };
+        assert_eq!(spans(|_| 0, leave).0, 1);
+        assert_eq!(spans(|_| 0, |b, on| { let next = b.label(); b.branch(1, true, next); b.constant(on, Const::Nil); b.bind(next); }).0, 0);
+    }
+
+    #[test]
+    fn the_length_of_a_list_by_itself_needs_no_name() {
+        let made = |b: &mut Builder, on: usize| { let n = b.reg(); b.emit(Op::Length { dst: n, src: on }); };
+        assert_eq!(spans(|_| 0, made), (1, vec![1]));
     }
 
     #[test]

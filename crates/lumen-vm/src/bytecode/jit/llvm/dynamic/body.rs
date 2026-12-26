@@ -142,6 +142,8 @@ struct Lower<'a, 'f, 'p> {
     overlay: Option<typed::Overlay>,
     /// The register, kind and block a typed body wants the result of the instruction in, see `deliver`.
     wanted: Option<Wanted>,
+    /// Where the current instruction goes instead of asking the runtime, with nothing changed.
+    one_way: Option<Block>,
     /// The arguments that the typed body gives the call it lowers now, see `typed/calls.rs`.
     passing: typed::Passing,
     flow: Flow,
@@ -301,7 +303,7 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
         build, sites, f: p, pc: 0, b, refs: Refs::new(), unit, ctx, base, rules, scratch: registers as u32, record_base, iterators, ranges, splits, fused, pairs, loops,
         environment: None, cells: BTreeMap::new(),
         typed: typed.iter().flat_map(|t| t.entries()).collect(), returns: vec![], known: BTreeMap::new(), spellings: BTreeMap::new(), missed: BTreeMap::new(),
-        blocks, pads: BTreeMap::new(), raised: BTreeMap::new(), exits: vec![], ended: None, overlay: None, wanted: None, passing: Default::default(), flow, state: 0, out: 0, resumes: vec![],
+        blocks, pads: BTreeMap::new(), raised: BTreeMap::new(), exits: vec![], ended: None, overlay: None, wanted: None, one_way: None, passing: Default::default(), flow, state: 0, out: 0, resumes: vec![],
         ends, returned: None, returning: BTreeSet::new(), early: None, touched: None, clean, preheaders: BTreeMap::new(), large: p.code.len() > LARGE, literals: vec![], frameless: false,
     };
     let entered = l.find_captures(entry);
@@ -410,7 +412,7 @@ pub(super) fn quick(build: &mut Build<'_>, sites: &Sites, unit: u32) -> Result<O
         build, sites, f: p, pc: first.1, b, refs: Refs::new(), unit, ctx, base, rules, scratch: p.regs as u32, record_base: None,
         iterators: BTreeMap::new(), ranges: BTreeMap::new(), splits: BTreeSet::new(), fused: BTreeMap::new(), pairs: BTreeMap::new(), loops: vec![], environment: None, cells: BTreeMap::new(), typed: BTreeSet::new(), returns: vec![], known: BTreeMap::new(),
         spellings: BTreeMap::new(), missed: BTreeMap::new(), blocks: BTreeMap::new(), pads: BTreeMap::new(), raised: BTreeMap::new(), exits: vec![], ended: None,
-        overlay: None, wanted: None, passing: Default::default(), flow, state: first.0, out: first.0, resumes: vec![], ends, returned: None, returning: BTreeSet::new(), early: None, touched: None, clean: Default::default(),
+        overlay: None, wanted: None, one_way: None, passing: Default::default(), flow, state: first.0, out: first.0, resumes: vec![], ends, returned: None, returning: BTreeSet::new(), early: None, touched: None, clean: Default::default(),
         preheaders: BTreeMap::new(), large: false, literals: vec![], frameless: true,
     };
     let (slow, done) = (l.b.create_block(), l.b.create_block());
@@ -1905,8 +1907,10 @@ impl Lower<'_, '_, '_> {
         let out = self.compare_scalars(op, x, y);
         // Compare converts hook results to bool before returning.
         let s = self.scratch;
+        let lent = self.lay_out([x, y]);
         self.call(Service::Compare, s, x, y, op as u32)?;
         let v = self.flag(s);
+        self.take_back(lent)?;
         let Some(out) = out else { return Ok(v) };
         self.b.jump(out, &[v]);
         self.b.switch_to_block(out);
@@ -1916,6 +1920,10 @@ impl Lower<'_, '_, '_> {
     /// Write the inline result once, or let the comparison service write it directly.
     fn compare_into(&mut self, dst: u32, op: Compare, x: u32, y: u32) -> Result<(), String> {
         if let Some(v) = self.compare_known(op, x, y) { return self.store_flag(dst, v); }
+        if self.loan(x).is_some() || self.loan(y).is_some() {
+            let v = self.compare(op, x, y)?;
+            return self.store_flag(dst, v);
+        }
         let fast = if self.cold() { None } else { self.compare_scalars(op, x, y) };
         let entry = core::mem::take(&mut self.known);
         self.call(Service::Compare, dst, x, y, op as u32)?;
@@ -2121,6 +2129,7 @@ impl Lower<'_, '_, '_> {
         if self.cold() { return self.call(Service::GetField, dst, on, 0, name); }
         let site = self.build.field_site(self.unit, self.pc);
         let ask = move |l: &mut Self| {
+            if l.gives_up() { return Ok(()); }
             let done = l.b.create_block();
             l.find_field(dst, on, name, done)?;
             let scratch = l.request_field(site);
@@ -2760,6 +2769,15 @@ impl Lower<'_, '_, '_> {
     /// and in loops.
     fn frugal(&self) -> bool { self.large || self.cold() || self.f.code.len() > SMALL && !self.in_loop() }
 
+    /// Go to where the instruction gives up, if there is such a place. What follows is not reached then.
+    fn gives_up(&mut self) -> bool {
+        let Some(bail) = self.one_way else { return false };
+        self.b.jump(bail, &[]);
+        let after = self.b.create_block();
+        self.b.switch_to_block(after);
+        true
+    }
+
     fn access(&mut self, service: Service, a: u32, b: u32, c: u32, imm: u32) -> Result<(), String> {
         if self.direct(service, a, b, c, imm)? { Ok(()) } else { self.call(service, a, b, c, imm) }
     }
@@ -2802,7 +2820,7 @@ impl Lower<'_, '_, '_> {
         }
         if self.cold() { return Ok(false); }
         match service {
-            Service::Len => self.length(a, b, |l| l.call(service, a, b, c, imm))?,
+            Service::Len => self.length(a, b, |l| if l.gives_up() { Ok(()) } else { l.call(service, a, b, c, imm) })?,
             // A readable, present element needs no prototype lookup.
             // An own index hook can still take priority over that element.
             Service::GetIndex | Service::SetIndex => {
@@ -3652,6 +3670,7 @@ impl Lower<'_, '_, '_> {
             Op::GetCapture { dst, index } => self.get_capture(r(dst), r(index), false)?,
             Op::GetCapturedCell { dst, index } => self.get_capture(r(dst), r(index), true)?,
             Op::IsClosure { dst, src, function } => self.is_closure(r(dst), r(src), r(function))?,
+            Op::StepsPlainly { dst, src } => self.steps_plainly(r(dst), r(src))?,
             Op::CaptureOf { dst, closure, index, .. } => self.capture_of(r(dst), r(closure), r(index))?,
             Op::SetCapturedCell { index, src } => self.set_captured_cell(r(src), r(index))?,
             Op::GetStatic { dst, index, unset, .. } => self.get_static(r(dst), r(index), *unset)?,

@@ -353,6 +353,38 @@ impl Lower<'_, '_, '_> {
         Ok(())
     }
 
+    /// [`Op::StepsPlainly`]: a list without names or prototypes of its own, where the [`Op::Iterate`] that stays for
+    /// everything else takes that as enough. Where that one asks the runtime, which looks for a way to iterate that the
+    /// program gave to all lists, the answer is no.
+    pub(super) fn steps_plainly(&mut self, dst: u32, src: u32) -> Result<(), String> {
+        let kept = self.f.code.iter().enumerate().skip(self.pc + 1).find_map(|(at, i)| match i.op {
+            Op::Iterate { dst, src, over } => Some((at, dst as u32, src as u32, over as u32)),
+            _ => None,
+        });
+        let in_place = !self.cold() && kept.is_some_and(|(at, it, from, over)| from == src && self.iterators.get(&at) == Some(&it)
+            && self.ranges.contains_key(&it) && self.rules.item_values(over));
+        if !in_place {
+            let none = self.int(0);
+            return self.store_flag(dst, none);
+        }
+        let [no, ready] = std::array::from_fn(|_| self.b.create_block());
+        let answer = self.b.append_block_param(ready, Type::I32);
+        let view = self.view(src, no);
+        self.even(view, true, no);
+        let shape = self.b.load(MemKind::I64, view, std::mem::offset_of!(abi::Direct, shape) as i32);
+        let [open, frozen] = [false, true].map(|frozen| {
+            let plain = self.b.iconst(Type::I64, abi::library_shape(abi::LIST, true, frozen) as i64);
+            self.b.icmp(IntCC::Eq, shape, plain)
+        });
+        let plain = self.b.binary(Bin::Bor, open, frozen);
+        self.b.jump(ready, &[plain]);
+        self.b.switch_to_block(no);
+        let none = self.int(0);
+        self.b.jump(ready, &[none]);
+        self.b.switch_to_block(ready);
+        self.store_flag(dst, answer)
+    }
+
     /// How many arguments the running call gave after the parameters.
     pub(super) fn rest_count(&mut self, dst: u32) -> Result<(), String> {
         use std::mem::offset_of;

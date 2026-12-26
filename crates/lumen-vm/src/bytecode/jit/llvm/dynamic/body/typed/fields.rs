@@ -75,11 +75,12 @@ impl Typed {
     }
 
     /// What the operation leaves of the registers whose objects are known, when `plan` is what it does to loans.
-    pub(super) fn follow_shapes(&self, plan: Plan, act: &Act, pc: usize, before: &Regs, native: bool, shaped: &mut Loans) {
+    pub(super) fn follow_shapes(&self, plan: Plan, act: &Act, pc: usize, before: &Regs, native: bool, reading: super::paths::Reading, shaped: &mut Loans) {
         let Some(u) = uses(act, before, false) else { shaped.clear(); return };
         if matches!(plan, Plan::Late | Plan::LendLate(_) | Plan::End) { shaped.clear(); return; }
         shaped.retain(|&known| !u.writes.contains(&self.object_of(known)));
-        if native || !self.reads_straight(pc, before) { return; }
+        // What was read before needed no look at the object.
+        if native || !self.reads_straight(pc, before) || reading.is_some_and(|(_, known)| known) { return; }
         if let Some(&(on, _)) = self.fields.get(&pc) {
             if !u.writes.contains(&on) { shaped.extend([on].into_iter().chain(self.places.get(&pc).copied())); }
         }
@@ -191,17 +192,22 @@ impl Lower<'_, '_, '_> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::ir::{Builder, Op};
 
     const RULES: Rules = Rules::DOUBLE_NUMBERS;
 
-    fn read(b: &mut Builder, dst: usize, on: usize, name: &str) { b.emit(Op::GetField { dst, on, name: Const::text(name), called: false }); }
-    fn store(b: &mut Builder, on: usize, name: &str, src: usize) { b.emit(Op::SetField { on, name: Const::text(name), src }); }
+    pub fn read(b: &mut Builder, dst: usize, on: usize, name: &str) { b.emit(Op::GetField { dst, on, name: Const::text(name), called: false }); }
+    pub fn store(b: &mut Builder, on: usize, name: &str, src: usize) { b.emit(Op::SetField { on, name: Const::text(name), src }); }
 
-    /// The typed body of a function of two parameters, and its first state.
-    fn typed(code: impl FnOnce(&mut Builder)) -> (Typed, usize) {
+    /// Numbers are expected everywhere but in what the function captured.
+    pub fn hinted(f: &ir::Function) -> impl Fn(usize, Option<u32>) -> ir::Type + '_ {
+        move |pc, r| if r.is_none() && matches!(f.code[pc].op, Op::GetCapture { .. }) { ir::Type::Any } else { ir::Type::Num }
+    }
+
+    /// The typed body of a function of two parameters, its first state, and the module with it.
+    pub fn typed(code: impl FnOnce(&mut Builder)) -> (Typed, usize, ir::Module) {
         let mut b = Builder::new("f", 2);
         code(&mut b);
         let m = ir::Module { init: vec![], functions: vec![b.finish().unwrap()], rules: RULES, ..Default::default() };
@@ -209,14 +215,15 @@ mod tests {
         let flow = Flow::of(f).unwrap();
         let acts = super::super::super::super::twin::acts_of(&m, 0);
         let policy = Policy { rules: RULES, guess: Kind::Num, suspends: false, packed: false, expects: false };
-        let mut t = Typed::of(f, &flow, &acts, policy, &Default::default(), &|_| false, &|_, _| ir::Type::Num).unwrap();
+        let mut t = Typed::of(f, &flow, &acts, policy, &Default::default(), &|_| false, &hinted(f)).unwrap();
         t.find_loans(f, &Around { windows: &|_| vec![], fields: &|_| true, warm: &|_| true });
-        (t, flow.start())
+        let start = flow.start();
+        (t, start, m)
     }
 
     #[test]
     fn an_object_is_looked_at_once_until_something_can_change_it() {
-        let (t, start) = typed(|b| {
+        let (t, start, _) = typed(|b| {
             let r = b.regs(4);
             read(b, r, 0, "a");
             read(b, r + 1, 0, "b");
@@ -261,7 +268,7 @@ mod tests {
 
     #[test]
     fn a_register_that_is_written_and_a_call_end_what_is_known() {
-        let (t, start) = typed(|b| {
+        let (t, start, _) = typed(|b| {
             let r = b.regs(4);
             read(b, r, 0, "a");
             b.copy(0, 1);
