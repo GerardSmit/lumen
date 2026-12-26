@@ -26,11 +26,12 @@ impl Context {
         const SET: u32 = I::MapSet as u32;
         const ADD: u32 = I::SetAdd as u32;
         const CLEAR: u32 = I::MapClear as u32;
-        if !self.t_finds_library(on, kinds) { return 0; }
         let old = match id {
-            HAS => return self.t_quick_has(on, key).map_or(0, |found| 1 + u32::from(found)),
+            HAS => return self.t_library_entry(on, key, kinds, Some(Hook::Contains), |v| v.is_some())
+                .map_or(0, |found| 1 + u32::from(found)),
+            SET => self.t_library_set(on, key, value, kinds),
+            _ if !self.t_finds_library(on, kinds) => return 0,
             DELETE => return self.t_quick_remove(on, key).map_or(0, |found| 1 + u32::from(found)),
-            SET => self.t_quick_set(on, key, value),
             ADD => self.t_quick_store(on, key, &Value::bool(true)),
             CLEAR => return u32::from(self.t_quick_clear(on)),
             _ => None,
