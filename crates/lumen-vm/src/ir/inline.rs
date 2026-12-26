@@ -398,6 +398,9 @@ fn module(m: &mut Module, budget: &mut Budget) -> bool {
             let most = match (proven, inside[pc]) {
                 (true, _) if count[g] == 1 => MOST_ONCE,
                 (true, true) => MOST_CODE,
+                // Inlining an initializer expands a small method with a guarded
+                // construction and its fallback. Charge that method as a loop body.
+                (false, true) if target.traits.method && target.code.iter().any(|i| matches!(i.op, Op::Instance { .. })) => MOST_CODE,
                 (false, true) => MOST_TESTED,
                 (true, false) if often[id] && calls[g].is_empty() => MOST_LEAF,
                 (_, false) => MOST_COLD,

@@ -2,7 +2,7 @@
 //! shapes the last such store took (see [`abi::Method`]). An object of the same shape and prototype
 //! with room for one more field takes that step here, without a service. A site that meets several shapes finds
 //! the step for each, or the slot where the object has the field already, by shape and name (see [`abi::Lookup`]).
-//! One helper does it for every site of a module.
+//! Initializing stores try their own record inline. All sites share the full lookup.
 use super::{abi, borrowed, direct, emit, found, words, Bin, Block, FunctionBuilder, IntCC, Lower, MemKind, Rules, Type, Value};
 use lumen_codegen::{ConvOp, Function, Signature};
 use std::mem::offset_of;
@@ -27,16 +27,27 @@ fn signature() -> Signature {
 }
 
 impl Lower<'_, '_, '_> {
+    fn way(&self, src: u32, on: u32) -> Way {
+        Way {
+            removes: self.rules.has(Rules::NIL_REMOVES),
+            moves: src != on && self.ends.ends(self.pc, src as usize),
+            alone: self.rules.has(Rules::FIELD_ROLES),
+        }
+    }
+
+    pub(super) fn initial_store(&mut self, src: u32, on: u32, site: u32, miss: Block) {
+        let way = Way { alone: true, ..self.way(src, on) };
+        let args = [self.ctx, self.base, self.int(src), self.int(on), self.int(site), self.int(0)];
+        let done = self.b.create_block();
+        store(&mut self.b, way, args, done, miss);
+        self.b.switch_to_block(done);
+    }
+
     /// Add the field `name`, a constant, of the store `site` to the object in `on`, with the value in `src`, when
     /// a record says how, or replace it where the object has it. The I32 result is 1 then. Otherwise nothing changed.
     pub(super) fn add_field(&mut self, src: u32, on: u32, site: u32, name: u32) -> Result<Value, String> {
         self.record_rules()?;
-        // A value that nothing reads any more goes to the field.
-        let way = Way {
-            removes: self.rules.has(Rules::NIL_REMOVES),
-            moves: src != on && self.ends.ends(self.pc, src as usize),
-            alone: self.rules.has(Rules::FIELD_ROLES),
-        };
+        let way = self.way(src, on);
         let id = ADD + u32::from(way.removes) + 2 * u32::from(way.moves) + 4 * u32::from(way.alone);
         let helper = self.build.reference(&mut self.b, &mut self.refs, id, signature(), |build, sig| {
             let mut f = Function::new(&format!("add_field_{}", id - ADD), sig.clone());
@@ -142,12 +153,21 @@ pub(super) fn publish(b: &mut FunctionBuilder<'_>, cell: Value, view: Value, to:
     forget_natives(b, view);
 }
 
-fn emit_add(b: &mut FunctionBuilder<'_>, Way { removes, moves, alone }: Way) {
-    let field = |offset: usize| offset as i32;
+fn emit_add(b: &mut FunctionBuilder<'_>, way: Way) {
     let entry = b.create_entry_block();
-    let p = b.block_params(entry).to_vec();
-    let (ctx, regs, src, on, site, name) = (p[0], p[1], p[2], p[3], p[4], p[5]);
-    let (miss, other, takes) = (b.create_block(), b.create_block(), b.create_block());
+    let args = b.block_params(entry).try_into().unwrap();
+    let (done, miss) = (b.create_block(), b.create_block());
+    store(b, way, args, done, miss);
+    for (block, answer) in [(done, 1), (miss, 0)] {
+        b.switch_to_block(block);
+        let result = b.iconst(Type::I32, answer);
+        b.ret(&[result]);
+    }
+}
+
+fn store(b: &mut FunctionBuilder<'_>, Way { removes, moves, alone }: Way, [ctx, regs, src, on, site, name]: [Value; 6], done: Block, miss: Block) {
+    let field = |offset: usize| offset as i32;
+    let (other, takes) = (b.create_block(), b.create_block());
     let (to, count) = (b.append_block_param(takes, Type::I64), b.append_block_param(takes, Type::I64));
     let word_at = |b: &mut FunctionBuilder<'_>, r: Value| {
         let wide = b.convert(ConvOp::Uext, Type::I64, r);
@@ -203,8 +223,7 @@ fn emit_add(b: &mut FunctionBuilder<'_>, Way { removes, moves, alone }: Way) {
         b.jump(takes, &[next, count]);
         b.switch_to_block(has);
         replace(b, ctx, (view, shape), name, (value, tag), moves, miss);
-        let stored = b.iconst(Type::I32, 1);
-        b.ret(&[stored]);
+        b.jump(done, &[]);
     }
 
     // Fill the slot, then have the table and its view say that it is there.
@@ -219,11 +238,7 @@ fn emit_add(b: &mut FunctionBuilder<'_>, Way { removes, moves, alone }: Way) {
     let slot = b.scaled_addr(slots, last, i64::from(abi::WORD_BYTES));
     give(b, value, tag, slot, moves);
     publish(b, object, view, to, count);
-    let stored = b.iconst(Type::I32, 1);
-    b.ret(&[stored]);
-    b.switch_to_block(miss);
-    let missed = b.iconst(Type::I32, 0);
-    b.ret(&[missed]);
+    b.jump(done, &[]);
 }
 
 #[cfg(all(test, target_pointer_width = "64"))]

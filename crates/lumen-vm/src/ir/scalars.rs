@@ -109,7 +109,7 @@ fn pack(f: &mut Function, first: Reg) {
     for i in &mut f.code { regs_mut(&mut i.op, &mut |r| if let Some(&to) = places.get(&*r) { *r = to; }); }
 }
 
-fn makes(op: &Op) -> bool { matches!(op, Op::New { .. } | Op::NewSized { .. } | Op::Closure { .. } | Op::NewCell { .. }) }
+fn makes(op: &Op) -> bool { matches!(op, Op::New { .. } | Op::NewSized { .. } | Op::NewObject { kind: abi::OBJECT, .. } | Op::Closure { .. } | Op::NewCell { .. }) }
 
 /// A part of something that is made.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -339,6 +339,7 @@ impl<'m> Analysis<'m> {
                 (*dst, parts.into_iter().map(|(p, r)| (p, Capture::Reg(r))).collect())
             }
             Op::NewSized { dst, kind: kind @ (abi::OBJECT | abi::MAP), .. } if tables(*kind) => (*dst, vec![]),
+            Op::NewObject { dst, kind: abi::OBJECT, .. } if tables(abi::OBJECT) => (*dst, vec![]),
             Op::Closure { dst, captures, .. } => {
                 if captures.iter().any(|c| matches!(c, Capture::Outer(i) if !self.values[*i])) { return None; }
                 (*dst, captures.iter().enumerate().map(|(i, &c)| (Part::Capture(i), c)).collect())
@@ -352,9 +353,13 @@ impl<'m> Analysis<'m> {
     /// The kind of table that `h` is for certain.
     fn table(&self, h: &Held) -> Option<u32> {
         if h.other { return None; }
-        let mut kinds = h.sites.iter().map(|&at| match self.f.code[at].op { Op::New { kind, .. } | Op::NewSized { kind, .. } => Some(kind), _ => None });
+        let mut kinds = h.sites.iter().map(|&at| match self.f.code[at].op { Op::New { kind, .. } | Op::NewSized { kind, .. } | Op::NewObject { kind, .. } => Some(kind), _ => None });
         let first = kinds.next()??;
         kinds.all(|k| k == Some(first)).then_some(first)
+    }
+
+    fn inherits(&self, h: &Held) -> bool {
+        h.sites.iter().any(|&at| matches!(self.f.code[at].op, Op::NewObject { .. }))
     }
 
     /// Whether `h` is a closure of `g`, when that is the same on every path.
@@ -453,7 +458,8 @@ impl<'m> Analysis<'m> {
             Op::IsKind { dst, src, kinds, negate } => {
                 let h = st.get(src)?;
                 let kind = match self.table(h) {
-                    Some(abi::OBJECT) => abi::ON_OBJECT,
+                    // The prototype can supply a call hook.
+                    Some(abi::OBJECT) if !self.inherits(h) => abi::ON_OBJECT,
                     Some(abi::LIST) => abi::ON_LIST,
                     Some(_) => return None,
                     None if !h.other && h.sites.iter().all(|&at| matches!(self.f.code[at].op, Op::Closure { .. })) => abi::ON_FUNCTION,
@@ -492,6 +498,8 @@ impl<'m> Analysis<'m> {
     fn last(&self, st: &State, pc: usize, r: Reg) -> Option<Build> {
         let (h, op) = (&st[&r], &self.f.code[pc].op);
         if h.torn || !h.exact || op.open().0 || self.rules(pc).has(Rules::NIL_REMOVES) || sharing(st, r).len() != 1 || !self.ends.ends(pc, r) { return None; }
+        // Rebuilding just the own fields would lose the prototype.
+        if self.inherits(h) { return None; }
         Some(Build { reg: r, kind: self.table(h)?, parts: h.parts.clone() })
     }
 
@@ -678,6 +686,29 @@ mod tests {
         b.bind(no);
         other(b);
         b.bind(end);
+    }
+
+    #[test]
+    fn an_instance_can_disappear_only_when_its_own_fields_suffice() {
+        for (define, escape, remove) in [(true, false, true), (true, true, false), (false, false, false)] {
+            let f = main(|b| {
+                let (p, obj, val, result) = (b.reg(), b.reg(), b.reg(), b.reg());
+                b.get_global(p, "prototype");
+                b.emit(Op::NewObject { dst: obj, kind: abi::OBJECT, proto: p });
+                b.constant(val, Const::Int(17));
+                let name = Const::text("value");
+                b.emit(if define { Op::DefineField { on: obj, name, src: val } } else { Op::SetField { on: obj, name, src: val } });
+                b.get_field(result, obj, "value");
+                b.set_global("log", result);
+                if escape { b.set_global("published", obj); }
+                b.ret(Args::none());
+            });
+            let mut m = checked(vec![f]);
+            module(&mut m);
+            super::super::verify::module(&m).unwrap();
+            let remains = m.functions[0].code.iter().any(|i| matches!(i.op, Op::NewObject { .. } | Op::GetField { .. }));
+            assert_eq!(remains, !remove, "{m}");
+        }
     }
 
     #[test]
