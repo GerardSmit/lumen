@@ -100,6 +100,9 @@ pub struct CallStack {
     pub burial: u64,
     /// The address of the first static of the program, one word each. It stays as long as the program is open.
     pub statics: u64,
+    /// The address of a `u32` that is 1, and not 0, while the members of the library that the program relies on, and the
+    /// globals they are found through, are as declared. It becomes zero for good. The address stays the same.
+    pub library: u64,
 }
 
 /// How compiled code enters a plain closure of a function itself: one without bound values or
@@ -2913,6 +2916,8 @@ const _: () = assert!(HOOKS <= 64);
 /// * rule sets: `u32 n`, each a `u128` that differs from the header's only in flags that do not
 ///   describe data ([`Rules::DATA`]). Set `k` of [`RULES`] is the header's for 0, else record `k - 1`.
 /// * statics: `u32`, how many words of its own the program has, at most [`STATICS`]
+/// * members relied on: `u32 n`, each `u32 name constant` of a global, `u32 name constant` of a member and the
+///   `u32 constant` that it holds, see [`CallStack::library`]
 ///
 /// Constant tags beyond the word tags. BIG: `u8 sign (1 negative), u32 length,
 /// little endian magnitude`. BYTES: `u32 length, bytes`. LIST, TUPLE, SET and
@@ -2929,7 +2934,7 @@ pub const CONST_FROZEN_SET: u32 = 0x45;
 pub const CONST_MAP: u32 = 0x46;
 
 pub const MAGIC: u32 = 0x3144_4d4c;
-pub const IMAGE_VERSION: u32 = 4;
+pub const IMAGE_VERSION: u32 = 5;
 /// The most statics of a program.
 pub const STATICS: u32 = 1 << 16;
 /// Index of no constant.

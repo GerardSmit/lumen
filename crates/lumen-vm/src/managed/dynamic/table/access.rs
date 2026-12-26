@@ -979,7 +979,7 @@ impl Context {
         let position = state.module.hints.get(constant as usize)?.global.get() as usize;
         let name = self.constant(constant);
         state.globals.read_table(|t| match t.plain_entry_at(position, name) {
-            Some(v) => Some((v.clone(), core::ptr::from_ref(v) as usize as u64, t.replaceable())),
+            Some(v) => Some((v.clone(), core::ptr::from_ref(v) as usize as u64, t.replaceable() && !t.declares(v))),
             None => t.plain_at(position, name).map(|v| (v, 0, false)),
         })?.filter(|(v, _, _)| v.tag() != abi::HOLE)
     }

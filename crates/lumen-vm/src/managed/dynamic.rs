@@ -580,6 +580,8 @@ pub struct Activations {
     records: core::cell::UnsafeCell<Vec<core::mem::MaybeUninit<Activation>>>,
     sites: core::cell::UnsafeCell<Vec<abi::Site>>,
     callees: core::cell::UnsafeCell<Vec<abi::Callee>>,
+    /// What [`abi::CallStack::library`] points to. The tables that can change it have it too.
+    pub(in crate::managed::dynamic) library: alloc::sync::Arc<core::sync::atomic::AtomicU32>,
     /// How many activations the native stack surely takes.
     most: Cell<u64>,
     flag: RefCell<()>,
@@ -607,10 +609,12 @@ impl Activations {
         let stack = abi::CallStack {
             cells: 0, top: 0, end: 0, frames: 0, depth: 0, room: 0, limit: 0, sites: 0, site_count: 0, marked: 0, constants: 0,
             methods: 0, method_count: 0, changes: table::changes_address(),
-            globals: 0, global_count: 0, writes: table::writes_address(), rules: 0, callees: 0, result: 0, lookups: 0, lookup_mask: 0, births: 0, closures: 0, literals: 0, literal_count: 0, burial: table::burial(), statics: 0,
+            globals: 0, global_count: 0, writes: table::writes_address(), rules: 0, callees: 0, result: 0, lookups: 0, lookup_mask: 0, births: 0, closures: 0, literals: 0, literal_count: 0, burial: table::burial(), statics: 0, library: 0,
         };
+        let library: alloc::sync::Arc<core::sync::atomic::AtomicU32> = Default::default();
+        let stack = abi::CallStack { library: library.as_ptr() as usize as u64, ..stack };
         Self {
-            stack: core::cell::UnsafeCell::new(stack), records: core::cell::UnsafeCell::new(Vec::new()),
+            library, stack: core::cell::UnsafeCell::new(stack), records: core::cell::UnsafeCell::new(Vec::new()),
             sites: core::cell::UnsafeCell::new(Vec::new()), callees: core::cell::UnsafeCell::new(Vec::new()), most: Cell::new(0), flag: RefCell::new(()),
         }
     }

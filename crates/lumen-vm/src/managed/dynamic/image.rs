@@ -31,6 +31,7 @@ struct Image<'a> {
     callees: Vec<u32>,
     sets: Vec<Rules>,
     statics: usize,
+    relied: Vec<[u32; 3]>,
 }
 
 struct Reader<'a> {
@@ -130,7 +131,7 @@ impl<'a> Image<'a> {
         for _ in 0..count { constants.push(Self::constant(&mut r, rules, constants.len())?); }
         let mut image = Self {
             rules, constants, functions: Vec::new(), globals: Vec::new(), methods: Vec::new(),
-            hooks: [abi::NONE; abi::HOOKS], kind_names: Vec::new(), errors: Vec::new(), exports: Vec::new(), callees: Vec::new(), sets: Vec::new(), statics: 0,
+            hooks: [abi::NONE; abi::HOOKS], kind_names: Vec::new(), errors: Vec::new(), exports: Vec::new(), callees: Vec::new(), sets: Vec::new(), statics: 0, relied: Vec::new(),
         };
 
         let count = r.count(24)?;
@@ -240,6 +241,16 @@ impl<'a> Image<'a> {
             image.sets.push(set);
         }
         image.statics = usize::try_from(r.u32()?).ok().filter(|&n| n <= abi::STATICS as usize)?;
+
+        let count = r.count(12)?;
+        image.relied = reserved(count)?;
+        for _ in 0..count {
+            let member = [r.u32()?, r.u32()?, r.u32()?];
+            image.text(member[0])?;
+            image.text(member[1])?;
+            if !matches!(image.constants.get(member[2] as usize)?, Constant::Plain(_)) { return None; }
+            image.relied.push(member);
+        }
         (r.pos == bytes.len()).then_some(image)
     }
 }
@@ -405,7 +416,8 @@ unsafe fn open(raw: *mut Context, bytes: &[u8]) -> Res<()> {
     match built {
         Ok((state, class_names)) => {
             replace_state(raw, Some(state));
-            let result = (&*raw).define_globals(&image, &class_names);
+            let ctx = &*raw;
+            let result = ctx.define_globals(&image, &class_names).and_then(|()| ctx.watch_library(&image.relied));
             if result.is_err() { replace_state(raw, None); }
             result
         }
@@ -826,7 +838,7 @@ pub(super) mod tests {
 
     fn minimal_image() -> Vec<u8> {
         let mut v = header(0);
-        empty_sections(&mut v, 11);
+        empty_sections(&mut v, 12);
         v
     }
 
@@ -866,7 +878,7 @@ pub(super) mod tests {
             image.push(hook as u8);
             image.extend(name.to_le_bytes());
         }
-        empty_sections(&mut image, 6);
+        empty_sections(&mut image, 7);
         with_image(&image, test);
     }
 
@@ -892,7 +904,7 @@ pub(super) mod tests {
         image.extend(abi::NONE.to_le_bytes());
         image.extend(flags.to_le_bytes());
         for field in [4u16, 2, 2, 0, 0, 0, 0, 0] { image.extend(field.to_le_bytes()); }
-        empty_sections(&mut image, 9);
+        empty_sections(&mut image, 10);
         with_image(&image, |ctx| {
             ctx.state().module.functions[0].body.set(Some(body));
             test(ctx, ctx.new_closure(0).unwrap());
@@ -920,7 +932,7 @@ pub(super) mod tests {
                 image.push(abi::BIG_UINT as u8);
                 image.extend(n.to_le_bytes());
             }
-            empty_sections(&mut image, 10);
+            empty_sections(&mut image, 11);
             #[cfg(not(feature = "aot-bigint"))]
             assert!(Image::parse(&image).is_none());
             #[cfg(feature = "aot-bigint")]
@@ -947,6 +959,7 @@ pub(super) mod tests {
             let mut v = header(0);
             empty_sections(&mut v, 10);
             v.extend(statics.to_le_bytes());
+            empty_sections(&mut v, 1);
             v
         };
         assert!(Image::parse(&image(abi::STATICS + 1)).is_none());
@@ -981,6 +994,41 @@ pub(super) mod tests {
         });
     }
 
+    /// A program with the global `space` whose members `long name` and `one` hold the constants 3 and 4, and that
+    /// relies on `relied`.
+    pub(in crate::managed::dynamic) fn with_library(relied: &[[u32; 3]], test: impl FnOnce(&Context)) {
+        let mut v = header(Rules::FIELDS_ARE_KEYS.0);
+        v.extend(6u32.to_le_bytes());
+        for text in ["space", "long name", "one"] {
+            v.push(abi::REF as u8);
+            v.extend((text.len() as u32).to_le_bytes());
+            v.extend_from_slice(text.as_bytes());
+        }
+        for n in [7.0f64, 1.0] {
+            v.push(abi::NUM as u8);
+            v.extend(n.to_bits().to_le_bytes());
+        }
+        v.push(abi::REF as u8);
+        v.extend(15u32.to_le_bytes());
+        v.extend_from_slice(b"space\0long name");
+        empty_sections(&mut v, 1);
+        v.extend(2u32.to_le_bytes());
+        for word in [0, abi::NONE, 5, 3] { v.extend(word.to_le_bytes()); }
+        empty_sections(&mut v, 8);
+        v.extend((relied.len() as u32).to_le_bytes());
+        for word in relied.iter().flatten() { v.extend(word.to_le_bytes()); }
+        with_image(&v, test);
+    }
+
+    #[test]
+    fn a_program_relies_on_names_that_are_constants() {
+        let mut v = minimal_image();
+        let at = v.len() - 4;
+        v[at] = 1;
+        v.extend([0; 12]);
+        assert!(Image::parse(&v).is_none());
+    }
+
     #[test]
     fn rule_sets_differ_only_in_what_is_not_data() {
         let image = |set: Rules| {
@@ -988,7 +1036,7 @@ pub(super) mod tests {
             empty_sections(&mut v, 9);
             v.extend(1u32.to_le_bytes());
             v.extend(set.0.to_le_bytes());
-            empty_sections(&mut v, 1);
+            empty_sections(&mut v, 2);
             v
         };
         assert_eq!(Image::parse(&image(Rules::IGNORED_WRITES)).map(|i| i.sets), Some(vec![Rules::IGNORED_WRITES]));
@@ -1002,7 +1050,7 @@ pub(super) mod tests {
         v.push(abi::CONST_TUPLE as u8);
         v.extend((refs.len() as u32).to_le_bytes());
         for r in refs { v.extend(r.to_le_bytes()); }
-        empty_sections(&mut v, 10);
+        empty_sections(&mut v, 11);
         v
     }
 
@@ -1031,7 +1079,7 @@ pub(super) mod tests {
         v.extend(1u32.to_le_bytes());
         v.extend(7u32.to_le_bytes());
         v.extend(abi::NONE.to_le_bytes());
-        empty_sections(&mut v, 8);
+        empty_sections(&mut v, 9);
         assert!(Image::parse(&v).is_none());
     }
 

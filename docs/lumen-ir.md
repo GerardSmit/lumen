@@ -693,9 +693,14 @@ are followed had a closure of it, or of a function that can call it. Reads of a 
 the value of one variable is often computed from others.
 
 `ir/natives.rs` can ask `Op::Intact` once, in front of the lookups of a call of a library function, and share the answer up to the next
-operation that can run code. It is true when every function that `ir::Library` declares in a namespace is there under its
-name, and the namespace under its global. The set-up of the language before the program does not count as a change of names
-that it leaves as declared. An output says whether it keeps that answer; without it each call tests what it found.
+operation that can run code. A number, integer or bool that `ir::Library` declares in a namespace is read the same way. It is
+true when all that the program asks it for is as declared: the pass lists those members with their values in
+`Module::relied`, and leaves out the globals and members that the program assigns itself, for which each call tests what it found.
+The native runtime keeps the answer in one word (`CallStack::library`, `managed/dynamic/table/declared.rs`). It looks at the members
+when the program is opened, and then again when a table that holds one, or the table of the globals, changes other than by a
+store of compiled code, which it refuses there. The word becomes 0 when a member or its global is another one, and stays 0. A numeric twin only
+has the way for yes, and whoever calls it reads the word first. An output says whether it keeps that answer; without it
+each call tests what it found.
 
 `ir/branches.rs` runs before and after those two, for native output. A branch tells what a register holds on both ways: nil, null,
 a hole, something that counts as true. Later tests of that go one way. The tests for missing arguments in bodies

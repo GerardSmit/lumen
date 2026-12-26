@@ -2244,8 +2244,20 @@ impl Lower<'_, '_, '_> {
     /// global, the exact unchanged receiver and the full native word prove it.
     /// No guest operation or collection can intervene before or inside the twin.
     #[cfg(target_pointer_width = "64")]
+    /// 1 while the library is as declared, else 0. See [`abi::CallStack::library`].
+    fn library_word(&mut self) -> Value {
+        let stack = self.b.load(MemKind::I64, self.ctx, 0);
+        let at = self.b.load(MemKind::I64, stack, std::mem::offset_of!(abi::CallStack, library) as i32);
+        self.b.load(MemKind::I32, at, 0)
+    }
+
     fn check_library(&mut self, guard: &twin::LibraryGuard, slow: Block) {
         use std::mem::offset_of;
+        if guard.name == twin::INTACT {
+            let (kept, zero) = (self.library_word(), self.int(0));
+            let kept = self.b.icmp(IntCC::Ne, kept, zero);
+            return self.check(kept, slow);
+        }
         let cell = self.global_cell(guard.name, slow);
         let tag = self.b.load(MemKind::I32, cell, abi::TAG_OFFSET as i32);
         let reference = self.int(abi::REF);
@@ -3624,10 +3636,9 @@ impl Lower<'_, '_, '_> {
             }
             Op::Compare { dst, op, lhs, rhs } => self.compare_into(r(dst), *op, r(lhs), r(rhs))?,
             Op::IsKind { dst, src, kinds, negate } => self.is_kind(r(dst), r(src), *kinds, *negate)?,
-            // The runtime does not tell yet. False is always right.
             Op::Intact { dst } => {
-                let no = self.int(0);
-                self.store_flag(r(dst), no)?;
+                let kept = self.library_word();
+                self.store_flag(r(dst), kept)?;
             }
             Op::RunsNative { dst, callee, id, on } => self.runs_native(r(dst), r(callee), *id, on.as_ref().map(r))?,
             Op::Convert { dst, src, to, narrow } => if !self.convert_known(r(dst), r(src), *to)? {
