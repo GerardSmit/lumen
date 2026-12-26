@@ -51,9 +51,17 @@ pub(super) fn helper(
     build.reference(b, refs, id, signature(), |build, _| define(build, count, hands, receiver, None, Shape::default(), id))
 }
 
-/// The function a call is expected to reach, and whether it has an entry without an activation.
+/// The function a call is expected to reach, whether it has an entry without an activation, and whether the callee is
+/// proven to be a closure of it or no object at all.
 #[derive(Clone, Copy, Debug)]
-pub(super) struct Target { pub unit: u32, pub quick: bool }
+pub(super) struct Target { pub unit: u32, pub quick: bool, pub sure: bool }
+
+impl Target {
+    /// [`variant`] for this target.
+    fn variant(self, count: u32, hands: bool, receiver: Receiver) -> u32 {
+        variant(count, hands, receiver) + if self.sure { SURE } else { 0 }
+    }
+}
 
 /// What a call hands over as machine values: the arguments that are numbers, those that are words with an owner of
 /// their own, both by their position from the lowest bit, and with `number` a result that is a number. The registers of
@@ -89,7 +97,8 @@ enum Passed { Number(Value), Word(Value, Value) }
 
 /// Helpers for calls of an expected function, [`VARIANTS`] numbers for each.
 const EXPECTED: u32 = 1 << 28;
-const VARIANTS: u32 = 128;
+const VARIANTS: u32 = 256;
+const SURE: u32 = 128;
 const MOST_UNITS: u32 = 1 << 20;
 
 /// [`helper`] for a call that `target` is expected to take. When another function or none is there, or the
@@ -98,7 +107,7 @@ pub(super) fn expected(
     build: &mut Build<'_>, b: &mut FunctionBuilder<'_>, refs: &mut Refs, count: u32, hands: bool, receiver: Receiver, target: Target,
 ) -> Result<Option<FuncRef>, String> {
     if !takes(build, count, receiver, target) { return Ok(None); }
-    let id = EXPECTED + target.unit * VARIANTS + variant(count, hands, receiver);
+    let id = EXPECTED + target.unit * VARIANTS + target.variant(count, hands, receiver);
     build.reference(b, refs, id, signature(), |build, _| define(build, count, hands, receiver, Some(target), Shape::default(), id)).map(Some)
 }
 
@@ -109,7 +118,7 @@ pub(super) fn valued(
     build: &mut Build<'_>, b: &mut FunctionBuilder<'_>, refs: &mut Refs, count: u32, hands: bool, receiver: Receiver, target: Option<Target>, shape: Shape,
 ) -> Result<Option<FuncRef>, String> {
     let target = target.filter(|&t| takes(build, count, receiver, t));
-    let key = (target.map(|t| t.unit), variant(count, hands, receiver), shape);
+    let key = (target.map(|t| t.unit), target.map_or(variant(count, hands, receiver), |t| t.variant(count, hands, receiver)), shape);
     let next = build.valued.len();
     let id = match build.valued.get(&key) {
         Some(&id) => id,
@@ -228,6 +237,13 @@ fn check(b: &mut FunctionBuilder<'_>, test: Value, otherwise: Block) {
 }
 
 fn field(offset: usize) -> i32 { offset as i32 }
+
+/// Whether no handler marked the activation at `depth` for the trace of an exception, in a program that has traces.
+fn unmarked(build: &Build<'_>, b: &mut FunctionBuilder<'_>, stack: Value, depth: Value) -> Option<Value> {
+    if !build.sets.iter().any(|rules| rules.has(abi::Rules::TRACE_FRAMES)) { return None; }
+    let marked = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, marked)));
+    Some(b.icmp(IntCC::Ule, marked, depth))
+}
 
 /// Consume one owner without invoking the runtime. Branch before changing
 /// the count when this word is the last owner or the count is sticky.
@@ -441,7 +457,7 @@ fn define(
     let receives = receiver != Receiver::None;
     let surplus = build.sets.iter().all(|rules| !rules.has(abi::Rules::CHECKED_ARITY));
     let suffix = match receiver { Receiver::None => "", Receiver::Copied => "_received", Receiver::Moved => "_given" };
-    let to = target.map_or(String::new(), |t| format!("_to_{}", t.unit));
+    let to = target.map_or(String::new(), |t| format!("_to_{}{}", t.unit, if t.sure { "_sure" } else { "" }));
     let values = if shape == Shape::default() { String::new() } else { format!("_values_{}_{}_{}", shape.numbers, shape.words, u8::from(shape.number)) };
     let name = format!("direct_call_{count}{}{suffix}{to}{values}", if hands { "_moved" } else { "" });
     let mut f = Function::new(&name, shape.signature(count));
@@ -494,9 +510,9 @@ fn define(
         && (used || build.uses.has(abi::Intrinsic::ToBig)) {
         Some(super::big::convert_argument)
     } else { None };
-    let which = if let Some(Target { unit, .. }) = target {
+    let which = if let Some(Target { unit, sure, .. }) = target {
         let captures = u16::try_from(build.ir.functions[unit as usize].captures).map_err(|_| "too many closure captures")?;
-        super::body::borrowed::closure(&mut b, bits, unit, captures, missed);
+        if !sure { super::body::borrowed::closure(&mut b, bits, unit, captures, missed); }
         b.iconst(Type::I64, i64::from(unit))
     } else if count == 1 && !shape.number && (numbers || extension.is_some()) {
         // An object that is no plain closure can stand for a conversion, which the site knows.
@@ -530,8 +546,6 @@ fn define(
         let q = Quick { ctx, regs, stack, record, a, c, callee, clear, count, hands, receiver, surplus, entry, passed: &passed, number: shape.number };
         quick_call(&mut b, &q);
     }
-    let budget = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, budget)));
-    let budgeted = b.icmp(IntCC::Ne, budget, zero);
     let top = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, top)));
     let size = b.load(MemKind::I32, record, field(offset_of!(abi::Callee, size)));
     let size = b.convert(ConvOp::Uext, Type::I64, size);
@@ -539,12 +553,12 @@ fn define(
     let end = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, end)));
     let fits = b.icmp(IntCC::Ule, next, end);
     let depth = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, depth)));
-    let room = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, room)));
-    let spare = b.icmp(IntCC::Ult, depth, room);
+    let limit = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, limit)));
+    let spare = b.icmp(IntCC::Ult, depth, limit);
     let none32 = b.iconst(Type::I32, 0);
     let before = b.binary(Bin::Isub, callee, word);
     let given = b.iconst(Type::I32, i64::from(count));
-    let mut tests = vec![budgeted, fits, spare];
+    let mut tests = vec![fits, spare];
     // A callee takes the receiver only from a call that has one, which is no hole.
     let (passes, given) = if receives {
         let passes = match expected {
@@ -577,12 +591,16 @@ fn define(
         b.store(MemKind::I32, caller, want, field(offset_of!(abi::Frame, want)));
     }
     let head = b.load(MemKind::I64, callee, 0);
-    if hands {
+    // The register of the caller keeps the closure alive until its result comes there. Only an activation that the
+    // runtime pops or keeps needs an owner of its own.
+    let lent = !build.ir.suspends;
+    let own_closure = |b: &mut FunctionBuilder<'_>| if hands {
         b.store(MemKind::I64, callee, zero, 0);
         b.store(MemKind::I64, callee, zero, abi::BITS_OFFSET as i32);
     } else {
-        retain(&mut b, reference, bits);
-    }
+        retain(b, reference, bits);
+    };
+    if !lent { own_closure(&mut b); }
     let held = field(offset_of!(abi::Frame, function));
     b.store(MemKind::I64, frame, head, held);
     b.store(MemKind::I64, frame, bits, held + abi::BITS_OFFSET as i32);
@@ -598,10 +616,9 @@ fn define(
     ] {
         b.store(MemKind::I32, frame, value, field(offset));
     }
-    let (deeper, less) = (b.binary(Bin::Iadd, depth, one), b.binary(Bin::Isub, budget, one));
+    let deeper = b.binary(Bin::Iadd, depth, one);
     b.store(MemKind::I64, stack, deeper, field(offset_of!(abi::CallStack, depth)));
     b.store(MemKind::I64, stack, next, field(offset_of!(abi::CallStack, top)));
-    b.store(MemKind::I64, stack, less, field(offset_of!(abi::CallStack, budget)));
 
     let cells = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, cells)));
     let skip = b.binary(Bin::Imul, top, word);
@@ -675,23 +692,23 @@ fn define(
         b.call_indirect(body_sig, body, &[ctx, own, start])[0]
     };
     if let Some(saved) = saved { b.store(MemKind::I64, stack, saved, rules); }
-    let budget = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, budget)));
-    let more = b.binary(Bin::Iadd, budget, one);
-    b.store(MemKind::I64, stack, more, field(offset_of!(abi::CallStack, budget)));
 
     // A body that returned one value is popped here, unless its activation is marked for a trace
-    // or its record holds the last reference to the closure.
-    let [quick, take, keep, popped, put, done, other] = std::array::from_fn(|_| b.create_block());
+    // or its record owns the closure as the last one.
+    let [quick, take, keep, popped, put, drop, done, other] = std::array::from_fn(|_| b.create_block());
     let returned = b.iconst(Type::I32, i64::from(aot_abi::RETURNED));
     let returned = b.icmp(IntCC::Eq, status, returned);
-    let marked = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, marked)));
-    let unmarked = b.icmp(IntCC::Ule, marked, depth);
-    let owners = b.load(MemKind::I32, bits, abi::STRONG_OFFSET);
-    let others = shared(&mut b, owners);
-    let sticky = b.iconst(Type::I32, i64::from(abi::STRONG_STICKY as i32));
-    let sticky = b.icmp(IntCC::Eq, owners, sticky);
-    let kept = b.binary(Bin::Bor, others, sticky);
-    let guard = emit::all(&mut b, &[returned, unmarked, kept]);
+    let mut tests = vec![returned];
+    tests.extend(unmarked(build, &mut b, stack, depth));
+    let owned = (!lent).then(|| {
+        let owners = b.load(MemKind::I32, bits, abi::STRONG_OFFSET);
+        let others = shared(&mut b, owners);
+        let sticky = b.iconst(Type::I32, i64::from(abi::STRONG_STICKY as i32));
+        let sticky = b.icmp(IntCC::Eq, owners, sticky);
+        tests.push(b.binary(Bin::Bor, others, sticky));
+        (owners, others)
+    });
+    let guard = emit::all(&mut b, &tests);
     b.brif(guard, quick, &[], other, &[]);
 
     // The body left its other registers NIL (see `aot_abi::RETURNED`): only register 0 is left.
@@ -711,14 +728,25 @@ fn define(
 
     // Then its record.
     b.switch_to_block(popped);
-    let fewer = b.binary(Bin::Isub, owners, others);
-    b.store(MemKind::I32, bits, fewer, abi::STRONG_OFFSET);
+    if let Some((owners, others)) = owned {
+        let fewer = b.binary(Bin::Isub, owners, others);
+        b.store(MemKind::I32, bits, fewer, abi::STRONG_OFFSET);
+    }
     b.store(MemKind::I64, stack, depth, field(offset_of!(abi::CallStack, depth)));
     b.store(MemKind::I64, stack, top, field(offset_of!(abi::CallStack, top)));
-    b.brif(wants, put, &[], done, &[]);
+    b.brif(wants, put, &[], drop, &[]);
+
+    // The register still has the closure, which nothing reads after a call that takes it.
+    b.switch_to_block(drop);
+    if hands && lent {
+        release(&mut b, clear, ctx, regs, a, callee);
+        b.store(MemKind::I64, callee, zero, 0);
+        b.store(MemKind::I64, callee, zero, abi::BITS_OFFSET as i32);
+    }
+    b.jump(done, &[]);
 
     b.switch_to_block(put);
-    if !hands { release(&mut b, clear, ctx, regs, a, callee); }
+    if !hands || lent { release(&mut b, clear, ctx, regs, a, callee); }
     if shape.number {
         let tag = b.convert(ConvOp::Wrap, Type::I32, result.0);
         give_number(&mut b, callee, tag, result.1);
@@ -731,6 +759,7 @@ fn define(
     answer(&mut b, shape.number, ok);
 
     b.switch_to_block(other);
+    if lent { own_closure(&mut b); }
     let status = b.call_fn(leave, &[ctx, regs, a, operands, c, status])[0];
     answer(&mut b, shape.number, status);
 
@@ -780,17 +809,17 @@ fn define_construction(build: &mut Build<'_>, count: u32, given: bool, id: u32) 
     let enter = build.service(&mut b, &mut refs, if given { Service::InitializeEnter } else { Service::ConstructEnter })?;
     let leave = build.service(&mut b, &mut refs, Service::ConstructLeave)?;
     let [entered, run, quick, other, failed, missed] = std::array::from_fn(|_| b.create_block());
-    let (zero, one) = (b.iconst(Type::I64, 0), b.iconst(Type::I64, 1));
+    let zero = b.iconst(Type::I64, 0);
     let (operands, none) = (b.iconst(Type::I32, i64::from(count + 1)), b.iconst(Type::I32, 0));
     let word = b.iconst(Type::I64, i64::from(abi::WORD_BYTES));
     let reference = b.iconst(Type::I32, i64::from(abi::REF));
 
     let stack = b.load(MemKind::I64, ctx, 0);
-    let budget = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, budget)));
-    let budgeted = b.icmp(IntCC::Ne, budget, zero);
-    check(&mut b, budgeted, missed);
     let top = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, top)));
     let depth = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, depth)));
+    let limit = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, limit)));
+    let spare = b.icmp(IntCC::Ult, depth, limit);
+    check(&mut b, spare, missed);
     let body = b.append_block_param(run, Type::I64);
     if !build.ir.suspends {
         let slow = b.create_block();
@@ -824,24 +853,16 @@ fn define_construction(build: &mut Build<'_>, count: u32, given: bool, id: u32) 
     let cells = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, cells)));
     let skip = b.binary(Bin::Imul, top, word);
     let own = b.binary(Bin::Iadd, cells, skip);
-    let budget = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, budget)));
-    let less = b.binary(Bin::Isub, budget, one);
-    b.store(MemKind::I64, stack, less, field(offset_of!(abi::CallStack, budget)));
     let body_sig = b.func.import_signature(body_signature());
     let start = b.iconst(Type::I32, 0);
     let rules = field(offset_of!(abi::CallStack, rules));
     let saved = (build.sets.len() > 1).then(|| b.load(MemKind::I64, stack, rules));
     let status = b.call_indirect(body_sig, body, &[ctx, own, start])[0];
     if let Some(saved) = saved { b.store(MemKind::I64, stack, saved, rules); }
-    let budget = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, budget)));
-    let more = b.binary(Bin::Iadd, budget, one);
-    b.store(MemKind::I64, stack, more, field(offset_of!(abi::CallStack, budget)));
 
     // What the body returned stays out of the instance unless it is a reference or a function of the library.
     let returned = b.iconst(Type::I32, i64::from(aot_abi::RETURNED));
     let returned = b.icmp(IntCC::Eq, status, returned);
-    let marked = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, marked)));
-    let unmarked = b.icmp(IntCC::Ule, marked, depth);
     let result = b.load(MemKind::I32, own, abi::TAG_OFFSET as i32);
     let native = b.iconst(Type::I32, i64::from(abi::NATIVE));
     let (small, other_kind) = (b.icmp(IntCC::Ult, result, reference), b.icmp(IntCC::Ne, result, native));
@@ -878,7 +899,9 @@ fn define_construction(build: &mut Build<'_>, count: u32, given: bool, id: u32) 
     let sticky = b.iconst(Type::I32, i64::from(abi::STRONG_STICKY as i32));
     let sticky = b.icmp(IntCC::Eq, owners, sticky);
     let kept = b.binary(Bin::Bor, others, sticky);
-    let guard = emit::all(&mut b, &[returned, unmarked, plain, released, kept]);
+    let mut tests = vec![returned, plain, released, kept];
+    tests.extend(unmarked(build, &mut b, stack, depth));
+    let guard = emit::all(&mut b, &tests);
     b.brif(guard, quick, &[], other, &[]);
 
     // The body left its other registers NIL (see `aot_abi::RETURNED`), and register 0 owns nothing but maybe the
@@ -942,11 +965,21 @@ mod tests {
             assert!(seen.insert(MAKES + count) && seen.insert(INITIALIZES + count));
             for hands in [false, true] {
                 for receiver in [Receiver::None, Receiver::Copied, Receiver::Moved] {
-                    assert!(variant(count, hands, receiver) < VARIANTS);
+                    assert!(variant(count, hands, receiver) < SURE);
                     assert!(seen.insert(variant(count, hands, receiver)), "{count} {hands} {receiver:?}");
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_proven_callee_has_helpers_of_its_own() {
+        let ids = |sure| {
+            let target = Target { unit: MOST_UNITS - 1, quick: false, sure };
+            EXPECTED + target.unit * VARIANTS + target.variant(ARGS, true, Receiver::Moved)
+        };
+        assert_eq!(ids(true) - ids(false), SURE);
+        assert!(ids(true) < VALUED);
     }
 
     #[test]

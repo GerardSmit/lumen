@@ -52,8 +52,9 @@ pub struct CallStack {
     /// The activations live, and room for how many.
     pub depth: u64,
     pub room: u64,
-    /// Direct calls compiled code may still nest before the runtime measures the native stack.
-    pub budget: u64,
+    /// Compiled code pushes an activation itself while fewer than this many are live. The runtime finds room for
+    /// more and measures the native stack for them. Never above `room`.
+    pub limit: u64,
     /// The address of the first [`Site`], and how many there are.
     pub sites: u64,
     pub site_count: u64,

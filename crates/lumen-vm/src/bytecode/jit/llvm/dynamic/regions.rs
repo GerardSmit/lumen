@@ -61,7 +61,7 @@ impl Root {
                     // Addresses of registers.
                     Root::Unknown
                 } else if [
-                    offset_of!(abi::CallStack, depth), offset_of!(abi::CallStack, room), offset_of!(abi::CallStack, budget),
+                    offset_of!(abi::CallStack, depth), offset_of!(abi::CallStack, room), offset_of!(abi::CallStack, limit),
                     offset_of!(abi::CallStack, site_count), offset_of!(abi::CallStack, method_count),
                     offset_of!(abi::CallStack, global_count), offset_of!(abi::CallStack, marked), offset_of!(abi::CallStack, rules),
                 ].into_iter().any(field) {

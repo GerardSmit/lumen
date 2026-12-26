@@ -1086,7 +1086,10 @@ impl Lower<'_, '_, '_> {
             } else {
                 direct::Receiver::Copied
             };
-            let target = self.expected_callee().map(|unit| direct::Target { unit, quick: self.sites.contains_key(&(unit, twin::ENTRY)) });
+            let target = self.expected_callee().map(|unit| direct::Target {
+                unit, quick: self.sites.contains_key(&(unit, twin::ENTRY)),
+                sure: self.build.types[self.unit as usize].callee(self.pc) == Some(unit as usize),
+            });
             // One argument of an unknown callee can be converted, which gives its result as any call does.
             let number = self.wanted.is_some_and(|w| w.dst == a && w.kind == Kind::Num && !w.counts)
                 && c & (abi::RECEIVER - 1) == 2 && (target.is_some() || b != 2);

@@ -471,12 +471,15 @@ serve all of them:
   helper per argument count (`dynamic/direct.rs`), defined once per module. A plain closure, with nothing
   bound to it and no defaults of its own, names its function in its view (`abi::closure_marker`), so a
   site that sees many functions enters each of them as fast as a site that sees one. When the function
-  accepts the arguments, the helper checks the stack room and a budget of nested direct calls, pushes the
-  frame, moves the arguments, and calls the body itself. A receiver that nothing reads after the call
+  accepts the arguments, the helper checks the stack room and that fewer than `CallStack::limit` activations are live,
+  pushes the frame, moves the arguments, and calls the body itself. It does not look at the closure when `infer` proves
+  which function it is of. Where no call suspends (`Module::suspends`), the register of the caller keeps the closure alive,
+  and the frame only names it. A receiver that nothing reads after the call
   moves too. A body that returned one value is popped there
   too: the value is moved, the body cleared the other registers. Any other callee goes to
   `Service::CallSite`; the last reference to an object, a frame marked for a trace and every other status
-  go to `Service::Leave`. The runtime refills the budget whenever it measures the native stack.
+  go to `Service::Leave`, for which the frame owns its closure. The runtime sets the limit whenever it measures the
+  native stack, never above the frames there is room for.
 - **Twins at the entry.** A call site that knows its function calls the numeric twin itself. Everyone
   else (a site with many callees, a built-in that calls back, the runtime) enters the general body. A body
   that loops or allocates an object therefore tries its own twin first (`twin::ENTRY`) when its parameters

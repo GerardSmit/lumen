@@ -46,7 +46,7 @@ enum Stored { Nil, Hole, Value(Held) }
 #[derive(Clone, Copy, Default)]
 struct Gaps { nil: bool, hole: bool }
 
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Place { Capture(FuncId, usize), Register(FuncId, Reg), Static(usize) }
 
 #[derive(Default)]
