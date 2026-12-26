@@ -9,8 +9,10 @@
 //! may call other managed functions while the caller owns its arguments.
 //! No address of a borrowed result or transient frame may escape.
 use crate::aot_abi::*;
-use crate::collect::compact::{Counted, Workspace};
+use crate::collect::compact::{Counted, Workspace, WorkspaceError};
+use crate::collect::Stats;
 use crate::heap::{inline, Gc, GcBox, GcPayload, GcScratch, Heap, Visitor};
+#[cfg(any(feature = "aot-array", feature = "aot-record", feature = "aot-string", feature = "aot-table"))]
 use crate::heap::CHUNK_BYTES;
 use alloc::boxed::Box;
 use core::{cell::{Cell, RefCell}, mem::{offset_of, ManuallyDrop}, ptr};
@@ -303,14 +305,23 @@ impl Context {
     /// Defer to the next safe reservation instead of tracing a partial graph.
     #[cfg(any(feature = "aot-array", feature = "aot-record", feature = "aot-string", feature = "aot-table"))]
     #[cold]
+    #[inline(never)]
     fn collect_for_allocation(&self) -> bool {
-        let mut borrowed = false;
-        self.heap.for_each_live_gc(|node| borrowed |= node.is_borrowed());
-        if borrowed || self.collect_cycles(true) != OK {
-            self.heap.set_due(0);
-            return false;
+        let result = self.workspace.try_borrow_mut().ok().and_then(|mut workspace| {
+            workspace.collect_untrimmed(&self.heap, |node| node.is_borrowed())
+        });
+        if let Some(result) = result {
+            #[cfg(feature = "aot-observe")]
+            self.record(|m| m.polls = m.polls.saturating_add(1));
+            // Refill warm slots between automatic collections. Keep at most
+            // one minimum interval of empty chunks across all classes. A
+            // different class at its budget can still reclaim every spare.
+            let largest = Payload::SLOT_SIZES.iter().copied().max().unwrap_or(0);
+            self.heap.trim_spares((Self::MIN_GROWTH as usize * largest).div_ceil(CHUNK_BYTES));
+            if self.collection_status(result) == OK { return true; }
         }
-        true
+        self.heap.set_due(0);
+        false
     }
 
     #[cfg(feature = "aot-observe")]
@@ -362,23 +373,14 @@ impl Context {
         out.write_unaligned(Gc::into_raw(object));
     }
 
-    fn poll(&self) -> u32 { self.collect_cycles(false) }
-
-    fn collect_cycles(&self, growing: bool) -> u32 {
+    fn poll(&self) -> u32 {
         #[cfg(feature = "aot-observe")]
         self.record(|m| m.polls = m.polls.saturating_add(1));
         let Ok(mut workspace) = self.workspace.try_borrow_mut() else { return INVALID };
-        let result = if growing {
-            // Refill warm slots between automatic collections. Keep at most
-            // one minimum interval of empty chunks across all classes. A
-            // different class at its budget can still reclaim every spare.
-            let result = workspace.collect_untrimmed(&self.heap);
-            let largest = Payload::SLOT_SIZES.iter().copied().max().unwrap_or(0);
-            self.heap.trim_spares((Self::MIN_GROWTH as usize * largest).div_ceil(CHUNK_BYTES));
-            result
-        } else {
-            workspace.collect(&self.heap)
-        };
+        self.collection_status(workspace.collect(&self.heap))
+    }
+
+    fn collection_status(&self, result: Result<Stats, WorkspaceError>) -> u32 {
         match result {
             Ok(_) => {
                 #[cfg(any(feature = "aot-array", feature = "aot-record", feature = "aot-string", feature = "aot-table"))]

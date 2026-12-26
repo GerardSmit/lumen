@@ -100,6 +100,28 @@ fn pressure_during_a_payload_edit_waits_for_the_next_reservation() {
 }
 
 #[test]
+fn a_shared_payload_borrow_defers_a_due_collection_without_losing_the_slot() {
+    with_budget(32, 2, |ctx| {
+        let held = ctx.object(Object::Cell(Value::NIL)).unwrap();
+        let base = ctx.heap.live_objects();
+        let cycle = ctx.object(Object::Cell(Value::NIL)).unwrap();
+        ctx.write_cell(&cycle, cycle.clone()).unwrap();
+        drop(cycle);
+
+        ctx.heap.set_due(0);
+        let read = held.payload().unwrap().borrow();
+        let more = ctx.object(Object::Cell(Value::NIL)).unwrap();
+        assert_eq!(ctx.heap.live_objects(), base + 2);
+        assert!(ctx.heap.counters().left() <= 0);
+        drop(read);
+        drop(more);
+        drop(ctx.object(Object::Cell(Value::NIL)).unwrap());
+        assert_eq!(ctx.heap.live_objects(), base);
+        assert_eq!(ctx.pending.get(), 0);
+    });
+}
+
+#[test]
 fn slab_growth_collects_cycles_before_either_limit_is_close() {
     // Both limits allow all iterations to stay live. The cells own no outside storage.
     with_budget(65_536, (16 << 20) / CHUNK_BYTES as u32, |ctx| {
