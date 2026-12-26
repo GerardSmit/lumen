@@ -5,6 +5,12 @@ use super::access::{Raw, Want};
 use super::*;
 
 const MAX_CHAIN: usize = 1000;
+
+/// The hooks that maps or sets with the prototype `proto` do not inherit, one bit each, while the count of changes
+/// is `changes`.
+#[derive(Default)]
+pub(in crate::managed::dynamic) struct Unhooked { proto: Value, changes: u32, lacks: u64 }
+
 /// Guard bits: what the roles held by a prototype change about its objects.
 pub(in crate::managed::dynamic) const GUARD_READ: u8 = 1;
 pub(in crate::managed::dynamic) const GUARD_WRITE: u8 = 2;
@@ -568,9 +574,18 @@ impl Context {
         if index == abi::NONE { return None; }
         let own = self.rules().has(Rules::PROTOTYPE_FIELD);
         if !own && !on.read_table(|t| !t.proto.is_nil() || !t.linear.is_empty())? { return None; }
+        let bit = 1u64 << (hook as u32);
+        // Every use of a map or set asks, and they mostly inherit from the same one.
+        let shared = on.read_table(|t| {
+            if !matches!(t.kind, abi::MAP | abi::SET) || t.proto.is_nil() || !t.linear.is_empty() { return None; }
+            let seen = &self.state().unhooked[usize::from(t.kind == abi::SET)];
+            let lacks = (!own || t.lacks() & bit != 0)
+                && seen.try_borrow().is_ok_and(|u| u.lacks & bit != 0 && u.changes == table::changes() && u.proto.same(&t.proto));
+            Some((seen, lacks))
+        }).flatten();
+        if shared.is_some_and(|(_, lacks)| lacks) { return None; }
         let name = self.constant(index);
         let hash = self.hash(name).ok()?;
-        let bit = 1u64 << (hook as u32);
         let own_hook = |class: &Value| {
             if class.read_table(|t| t.lacks() & bit != 0) == Some(true) { return None; }
             let found = self.t_own_prop(class, name, hash);
@@ -579,12 +594,32 @@ impl Context {
         };
         let found = match if own { own_hook(on) } else { None } {
             Some(p) => p,
-            None => self.t_walk_from(on, |class| Ok(own_hook(class))).ok().flatten()?,
+            None => match self.t_walk_from(on, |class| Ok(own_hook(class))).ok()? {
+                Some(p) => p,
+                None => {
+                    if let Some((seen, _)) = shared { self.t_note_unhooked(on, seen, bit); }
+                    return None;
+                }
+            },
         };
         match found {
             Prop::Plain(v) if !v.is_nil() => Some(v),
             _ => None,
         }
+    }
+
+    /// Remember that nothing `on` inherits from has the hook `bit`.
+    fn t_note_unhooked(&self, on: &Value, seen: &core::cell::RefCell<Unhooked>, bit: u64) {
+        let Some(proto) = on.read_table(|t| t.proto.clone()) else { return };
+        if !self.t_watch_classes(on) { return; }
+        let changes = table::changes();
+        if changes == u32::MAX { return; }
+        let gone = seen.try_borrow_mut().ok().and_then(|mut u| {
+            if u.changes == changes && u.proto.same(&proto) { u.lacks |= bit; return None; }
+            Some(core::mem::replace(&mut *u, Unhooked { proto, changes, lacks: bit }))
+        });
+        // It can be the last owner of a prototype.
+        drop(gone);
     }
 
     /// Whether an object is an instance of a class, or of any class of a tuple.
@@ -1045,6 +1080,31 @@ mod text_method_tests {
             ctx.raw_set(globals, name, b.clone()).unwrap();
             assert!(lookup().unwrap().same(&b));
             assert_eq!(ctx.state().extensions.borrow().len(), 1);
+        });
+    }
+
+    #[test]
+    fn a_hook_that_a_prototype_gets_later_is_found_by_maps_that_had_none() {
+        let rules = Rules::FIELDS_ARE_KEYS.with(Rules::TEXT_KEYS).with(Rules::PROTOTYPE_FIELD);
+        crate::managed::dynamic::image::tests::with_hooks(rules, &["contains"], &[], &[(Hook::Contains, 0)], |ctx| {
+            let made = |kind: u32, proto: &Value| {
+                let mut t = Table::new(kind);
+                t.proto = proto.clone();
+                ctx.new_table(t).unwrap()
+            };
+            let (first, second) = (ctx.new_table(Table::new(abi::OBJECT)).unwrap(), ctx.new_table(Table::new(abi::OBJECT)).unwrap());
+            for kind in [abi::MAP, abi::SET] {
+                for _ in 0..3 { assert!(ctx.hook(&made(kind, &first), Hook::Contains).is_none()); }
+            }
+            ctx.raw_set(&second, ctx.constant(0).clone(), Value::int(4)).unwrap();
+            for kind in [abi::MAP, abi::SET] {
+                let found = |proto: &Value| ctx.hook(&made(kind, proto), Hook::Contains).map(|v| v.word());
+                assert_eq!((found(&second), found(&first)), (Some(Word::int(4)), None));
+            }
+            ctx.raw_set(&first, ctx.constant(0).clone(), Value::int(3)).unwrap();
+            for kind in [abi::MAP, abi::SET] {
+                assert_eq!(ctx.hook(&made(kind, &first), Hook::Contains).map(|v| v.word()), Some(Word::int(3)));
+            }
         });
     }
 

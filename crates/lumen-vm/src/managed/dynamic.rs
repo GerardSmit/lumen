@@ -978,6 +978,8 @@ pub struct State {
     pub(in crate::managed::dynamic) reads: RefCell<Vec<table::Known>>,
     /// What reads of the fields of a shape gave, at the places [`abi::Lookup::index`] gives them.
     pub(in crate::managed::dynamic) lookups: RefCell<table::Lookups>,
+    /// For maps and for sets.
+    pub(in crate::managed::dynamic) unhooked: [RefCell<table::Unhooked>; 2],
     /// Counts the adds that a store of compiled code still knew another one than.
     pub(in crate::managed::dynamic) other_adds: Cell<u32>,
     /// What each global compiled code read was, by the constant naming it.
