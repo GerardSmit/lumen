@@ -442,8 +442,8 @@ pub struct SequenceSpec<L: super::Lang> {
     /// Guards that closing one that steps by index does nothing: `(fb, view, pins, miss)`.
     pub closes: CloseFn<L>,
     /// `next(lang, at, to)`: step the iterator at `at` without running code. 1 with the element at
-    /// `to`, 0 with the default value there once it is done, 2, changing nothing, when it takes the
-    /// op's helper, 3 with the default value there when the loop asks it itself
+    /// `to`, 0 with the default value there once it is done, 2, changing nothing, when it takes
+    /// [`Lang::next_value`](super::Lang::next_value), 3 with the default value there when the loop asks it itself
     /// ([`Lang::asks`](super::Lang::asks)).
     pub next: Option<unsafe extern "C" fn(*mut u8, *mut u8, *mut u8) -> u32>,
     /// Guards that a loop over a list the language just made ([`RecordMake::list`]) steps by index:

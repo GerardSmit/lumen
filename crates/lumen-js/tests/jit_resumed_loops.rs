@@ -6,6 +6,53 @@ mod tiers;
 use tiers::{check, engines, run};
 
 #[test]
+fn iterator_steps_choose_the_right_path_after_warmup() {
+    check(
+        r#"
+        let closed = 0;
+        function* values(n, fail) {
+            try {
+                for (let k = 1; k <= n; k++) {
+                    if (k === fail) throw "stop";
+                    yield k;
+                }
+            } finally { closed++; }
+        }
+        function sum(it, limit) {
+            let s = 0;
+            try {
+                for (const x of it) {
+                    s += x;
+                    if (s >= limit) break;
+                }
+            } catch (e) { return e + s; }
+            return s;
+        }
+        let warm = 0;
+        for (let k = 0; k < 500; k++) warm += sum(values(8), 100);
+        closed = 0;
+        const early = sum(values(9), 6), failed = sum(values(8, 4), 100);
+        const g = values(2), next = g.next;
+        let calls = 0;
+        g.next = function() {
+            calls++;
+            const r = next.call(this);
+            if (!r.done) r.value *= 10;
+            return r;
+        };
+        const wrapped = sum(g, 100);
+        const pairs = [1, 2, 3].values();
+        const a = [4, 5];
+        Object.defineProperty(a, 1, {get() { return 7; }});
+        function* delegate() { yield* a; yield* values(3); }
+        [warm, early, failed, wrapped, calls, sum(pairs, 100), sum(a, 100),
+         sum(delegate(), 100), closed].join("|")
+        "#,
+        "18000|6|stop6|30|3|6|11|17|4",
+    );
+}
+
+#[test]
 fn a_counter_goes_on_behind_a_yield() {
     check(
         r#"

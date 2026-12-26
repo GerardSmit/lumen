@@ -631,6 +631,16 @@ pub(super) unsafe extern "C" fn h_one<L: Lang, const OP: u8>(f: *mut Frame<L>, p
     run_op(f, pc as usize, op, i)
 }
 
+/// Only after `SequenceSpec::next` returned 2. It already tried the fast step and checked
+/// whether the loop asks the iterator itself.
+pub(super) unsafe extern "C" fn h_next_slow<L: Lang>(f: *mut Frame<L>, pc: u32) -> u32 {
+    let i = insn_of(proto(f), pc as usize, Op::IterNext);
+    let (lang, th) = parts(f);
+    let mut regs = step::regs_of(th);
+    let r = step::iter_next_slow(lang, th, &mut regs, i.a(), i.b(), i.c(), pc as usize + i.len as usize);
+    op_status(f, th, r)
+}
+
 #[inline(always)]
 unsafe fn insn_of<L: Lang>(p: &Proto<L>, pc: usize, op: Op) -> Insn {
     let len = match op.info().aux {
@@ -744,7 +754,13 @@ pub(super) unsafe fn fast<L: Lang>(lang: &mut L, p: &Proto<L>, op: Op, i: &Insn,
 #[inline(always)]
 unsafe fn run_op<L: Lang>(f: *mut Frame<L>, pc: usize, op: Op, i: Insn) -> u32 {
     let (lang, th) = parts(f);
-    match one_op(lang, th, proto(f), pc, op, i) {
+    let r = one_op(lang, th, proto(f), pc, op, i);
+    op_status(f, th, r)
+}
+
+#[inline(always)]
+unsafe fn op_status<L: Lang>(f: *mut Frame<L>, th: &mut Thread<L>, r: Result<(), L::Value>) -> u32 {
+    match r {
         Ok(()) => {
             refresh(f, th);
             STATUS_OK

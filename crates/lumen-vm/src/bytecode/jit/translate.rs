@@ -1941,7 +1941,8 @@ impl<L: Lang> Tr<'_, '_, L> {
             self.fb.switch_to_block(slow);
             self.fb.mark_cold();
         }
-        if let Some(next) = seq.next.filter(|_| !self.aot && default_nil) {
+        let next = seq.next.filter(|_| !self.aot && default_nil);
+        if let Some(next) = next {
             let f = self.helper(next as usize, &[PTR, PTR, PTR], Some(Type::I32));
             let (at, to) = (self.slot_addr(b), self.slot_addr(a));
             let r = self.fb.call_fn(f, &[self.lang, at, to])[0];
@@ -1963,10 +1964,14 @@ impl<L: Lang> Tr<'_, '_, L> {
             self.fb.switch_to_block(helped);
             self.fb.mark_cold();
         }
-        match (branch, tv) {
-            (Some(at), Some(tv)) => self.truth_join(pc, insn, c, at, done, tv),
-            _ => self.generic_join(pc, insn, done),
-        }
+        // Only the leaf's 2 edge reaches this helper when the leaf was emitted.
+        let helper = match next {
+            Some(_) => helpers::h_next_slow::<L> as helpers::H1<L> as usize,
+            None => op_helper::<L>(Op::IterNext),
+        };
+        self.generic_with(pc, insn, Op::IterNext, helper)?;
+        self.join_result(done, branch.zip(tv).map(|(at, tv)| (c, at, tv)));
+        Ok(())
     }
 
     /// The step `insn` by index, to `done`, with whether there was an element if `tells`; to `slow`
@@ -2171,10 +2176,7 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     fn generic_join(&mut self, pc: usize, insn: &Insn, join: Block) -> Result<(), String> {
         self.generic(pc, insn)?;
-        if !self.fb.is_filled() {
-            self.fb.jump(join, &[]);
-        }
-        self.fb.switch_to_block(join);
+        self.join_result(join, None);
         Ok(())
     }
 
@@ -2215,25 +2217,33 @@ impl<L: Lang> Tr<'_, '_, L> {
         (L::JIT_FACTS && !self.an.leader[k] && matches!(i.op(), Some(Op::JumpIf | Op::JumpIfNot)) && i.a() == r).then_some(pc)
     }
 
-    /// [`Self::generic_join`] for an op whose result `r` the branch at `at` tests: `join`
-    /// takes the truth of `r` (its fast paths pass it), which the branch then reads.
-    fn truth_join(&mut self, pc: usize, insn: &Insn, r: usize, at: usize, join: Block, tv: V) -> Result<(), String> {
-        self.generic(pc, insn)?;
+    /// Join the helper with the fast paths. Where a branch at `at` tests result `r`, all
+    /// paths pass its truth to the block parameter `tv` which the branch then reads.
+    fn join_result(&mut self, join: Block, branch: Option<(usize, usize, V)>) {
         if !self.fb.is_filled() {
-            self.facts.forget(r);
-            let t = self.truth(r, at);
-            self.fb.jump(join, &[t]);
+            if let Some((r, at, _)) = branch {
+                self.facts.forget(r);
+                let t = self.truth(r, at);
+                self.fb.jump(join, &[t]);
+            } else {
+                self.fb.jump(join, &[]);
+            }
         }
         self.fb.switch_to_block(join);
-        self.forget_writes(self.cur);
-        self.facts.truth = Some((r, tv));
-        self.keep_tags = true;
-        Ok(())
+        if let Some((r, _, tv)) = branch {
+            self.forget_writes(self.cur);
+            self.facts.truth = Some((r, tv));
+            self.keep_tags = true;
+        }
     }
 
     /// Run the op at `pc` through `h_op` (its operands synced first).
     fn generic(&mut self, pc: usize, insn: &Insn) -> Result<(), String> {
         let op = insn.op().ok_or("extension op")?;
+        self.generic_with(pc, insn, op, op_helper::<L>(op))
+    }
+
+    fn generic_with(&mut self, pc: usize, insn: &Insn, op: Op, helper: usize) -> Result<(), String> {
         if self.skip(pc) {
             return Ok(());
         }
@@ -2243,7 +2253,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         }
         let borrowed = std::mem::take(&mut self.borrowed);
         self.promote(borrowed);
-        let done = self.generic_helper(pc, insn, op);
+        let done = self.generic_helper(pc, insn, op, helper);
         if borrowed != 0 && self.cur >= self.borrow_end && !self.fb.is_filled() {
             let r = borrowed.trailing_zeros() as usize;
             if !self.an.defs[self.cur].contains(r) {
@@ -2254,7 +2264,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         done
     }
 
-    fn generic_helper(&mut self, pc: usize, insn: &Insn, op: Op) -> Result<(), String> {
+    fn generic_helper(&mut self, pc: usize, insn: &Insn, op: Op, helper: usize) -> Result<(), String> {
         if let Some(d) = dest_of(op, insn) {
             self.boxed(d)?;
             if op == Op::Method {
@@ -2282,7 +2292,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         };
         let used = uses_of::<L>(self.p, insn, n);
         self.sync_set(&used);
-        let st = self.call_pc(op_helper::<L>(op), pc, None);
+        let st = self.call_pc(helper, pc, None);
         self.status(st, pc);
         if let Some(join) = join {
             self.fb.jump(join, &[]);
@@ -3720,10 +3730,8 @@ impl<L: Lang> Tr<'_, '_, L> {
                         self.fb.mark_cold();
                     }
                 }
-                match (branch, tv) {
-                    (Some(at), Some(tv)) => self.truth_join(pc, insn, a, at, join, tv)?,
-                    _ => self.generic_join(pc, insn, join)?,
-                }
+                self.generic(pc, insn)?;
+                self.join_result(join, branch.zip(tv).map(|(at, tv)| (a, at, tv)));
             }
             Op::Jump | Op::JumpBack | Op::JumpX => self.goto(insn.target(pc).ok_or("jump target")?),
             Op::JumpIf | Op::JumpIfNot => {
