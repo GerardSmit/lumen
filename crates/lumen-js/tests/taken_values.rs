@@ -128,3 +128,31 @@ fn changed_iterators_are_asked() {
         "6|3|3|3  ,2,,2|p,2,p,2  1,1,2,3|10,10,20,30|1,1,2,3  1,2,1,2|o,,o,0",
     );
 }
+
+#[test]
+fn spread_keeps_the_prefix_and_rechecks_each_source() {
+    check(
+        r#"
+        function twice(xs) { return [0, ...xs, -1, ...xs]; }
+        const a = [1, 2];
+        let last;
+        for (let k = 0; k < 1500; ++k) last = twice(a);
+        const out = [last.join()];
+        a.pop();
+        out.push(twice(a).join(), twice([]).join());
+        a[Symbol.iterator] = function* () { yield 9; yield 8; yield 7; };
+        out.push(twice(a).join());
+        const sparse = twice([4,,6]);
+        out.push(sparse.join(), 2 in sparse, 6 in sparse);
+        let reads = 0;
+        const b = [0, 5];
+        Object.defineProperty(b, 0, {get() { b.length = 1; return 10 + ++reads; }});
+        out.push(twice(b).join(), reads);
+        const c = Array.from({length: 70}, (_, k) => ({k})), copy = twice(c);
+        copy[4] = null;
+        out.push(copy.length, copy[75] === c[3], c[3].k, copy[141].k);
+        out.join('|')
+        "#,
+        "0,1,2,-1,1,2|0,1,-1,1|0,-1|0,9,8,7,-1,9,8,7|0,4,,6,-1,4,,6|true|true|0,11,-1,12|2|142|true|3|69",
+    );
+}

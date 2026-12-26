@@ -779,6 +779,20 @@ unsafe extern "C" fn extend_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs:
         append(list, items);
         return 0;
     }
+    if extend_array_leaf(list, from, note) == 0 {
+        return 0;
+    }
+    let Some(items) = i.dense_array_values(from) else { return 1 };
+    note(usize::MAX);
+    append(list, items);
+    0
+}
+
+/// The array part of the spread leaf, after the iteration proof. Use the same copy and
+/// count during warmup: one unknown count would rule out a fixed-size spread for good.
+/// Returns the leaf status (zero on success, one with the destination untouched).
+#[inline]
+fn extend_array_leaf(list: &Gc, from: &Gc, note: impl FnOnce(usize)) -> u32 {
     if !Gc::ptr_eq(list, from) {
         let b = from.borrow();
         if let Some(all) = b.props.full_packed() {
@@ -789,10 +803,7 @@ unsafe extern "C" fn extend_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs:
             return 0;
         }
     }
-    let Some(items) = i.dense_array_values(from) else { return 1 };
-    note(usize::MAX);
-    append(list, items);
-    0
+    1
 }
 
 /// [`code::EXTEND`] with what an iterator has left as an `ExtLeaf`.
@@ -1807,10 +1818,18 @@ pub(crate) fn run(l: &mut JsLang, th: &mut Thread<JsLang>, cx: &ExtCtx<'_, JsLan
                     ext_ops::append_one(&list, v);
                 }
             } else {
+                let note = |_n: usize| {
+                    #[cfg(feature = "jit")]
+                    cx.proto.jit.note_count(cx.pc + cx.insn.len as usize - 1, _n);
+                };
+                if let Value::Obj(o) = &from {
+                    if crate::bytecode::iter_fast::array_ok(&l.0, o) && extend_array_leaf(&list, o, note) == 0 {
+                        return Ok(ExtFlow::Next);
+                    }
+                }
                 let all = l.0.iterate(&from);
                 let all = l.lift(all)?;
-                #[cfg(feature = "jit")]
-                cx.proto.jit.note_count(cx.pc + cx.insn.len as usize - 1, usize::MAX);
+                note(usize::MAX);
                 append(&list, all);
             }
         }
