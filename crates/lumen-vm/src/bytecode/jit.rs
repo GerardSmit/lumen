@@ -1933,6 +1933,11 @@ impl std::fmt::Debug for ExtRead {
 /// memory.
 pub type ExtLeaf = unsafe extern "C" fn(*mut u8, *const u8, u32, *mut u8) -> u32;
 
+/// An [`ExtLeaf`] making a record. In addition to its ordinary writes, on success it
+/// may take the input registers of the fields whose bits are set in the last argument,
+/// leaving nil in their place. A decline leaves every input untouched.
+pub type MovingLeaf = unsafe extern "C" fn(*mut u8, *const u8, u32, *mut u8, u32) -> u32;
+
 /// The most values of a [`RecordMake`] that is a list, and of any that native code makes itself.
 pub const MOST_VALUES: usize = 16;
 

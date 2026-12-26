@@ -485,6 +485,16 @@ impl Lang for JsLang {
     }
 
     #[cfg(feature = "jit")]
+    fn jit_moving_leaf(insn: &Insn) -> Option<lumen_vm::bytecode::jit::MovingLeaf> {
+        use crate::ir::runtime::{code, list_moving, new_record_moving};
+        match insn.opcode() {
+            code::NEW_RECORD => Some(new_record_moving),
+            code::NEW_LIST => Some(list_moving),
+            _ => None,
+        }
+    }
+
+    #[cfg(feature = "jit")]
     const JIT_LEN: Option<lumen_vm::bytecode::jit::WordFn> = Some(crate::builtins::collections::LENGTH);
 
     #[cfg(feature = "jit")]

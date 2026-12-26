@@ -89,6 +89,30 @@ fn fields_written_to_every_kind_of_object() {
     );
 }
 
+#[test]
+fn literals_keep_live_inputs_and_own_their_temporaries() {
+    check(
+        r#"
+        function make(shared, i) {
+            const node = {shared, label: "node" + i, child: {i}, again: shared};
+            const row = [shared, node, {node}, shared, [node.child, , shared]];
+            return {row, shared, node, id: shared.id};
+        }
+        const keep = [];
+        for (let i = 0; i < 500; ++i) keep.push(make({id: -i}, i));
+        const a = keep[11], b = keep.pop();
+        keep.length = 0;
+        const r = a.row;
+        r[4][0].i += 3;
+        r[0].id = 50;
+        [r[1] === a.node, r[2].node === a.node, r[0] === r[3],
+         a.shared === a.node.again, r[4][2].id, a.id, a.node.child.i, 1 in r[4],
+         a.node.label, b.node.label, b.node.shared.id, Object.keys(a.node).join()].join("|")
+        "#,
+        "true|true|true|true|50|-11|14|false|node11|node499|-499|shared,label,child,again",
+    );
+}
+
 /// Of objects whose shape a site knows: deleted, turned into accessors, made read-only.
 #[test]
 fn fields_that_come_and_go() {

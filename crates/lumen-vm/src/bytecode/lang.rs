@@ -1795,6 +1795,11 @@ pub trait Lang: Sized + 'static {
         let _ = (p, pc, insn, by);
         None
     }
+    /// The leaf of a [`Lang::jit_record`] that can take its dead inputs in field order.
+    #[cfg(feature = "jit")]
+    fn jit_moving_leaf(_insn: &Insn) -> Option<super::jit::MovingLeaf> {
+        None
+    }
     /// What gives the length of a value as [`Lang::len_fast`] does, on words.
     #[cfg(feature = "jit")]
     const JIT_LEN: Option<super::jit::WordFn> = None;
