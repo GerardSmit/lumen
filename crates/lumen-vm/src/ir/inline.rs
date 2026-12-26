@@ -22,6 +22,8 @@ const MOST_ONCE: usize = 300;
 /// Of a function that is only expected at a call outside loops, or behind a test in one.
 const MOST_TESTED: usize = 24;
 const MOST_COLD: usize = 16;
+/// Of one that calls no function that is known, for a call outside loops in a function that loops call.
+const MOST_LEAF: usize = 48;
 /// A body that is hardly larger than its call.
 const SMALL: usize = 8;
 /// Instructions and registers of a function that gets bodies. Larger ones are compiled with less care.
@@ -372,6 +374,7 @@ fn module(m: &mut Module, budget: &mut Budget) -> bool {
     let (order, cycle) = order(&edges);
     let mut sizes = vec![0; m.functions.len()];
     for &k in &cycle { sizes[k] += 1; }
+    let often = often(m, &calls);
     let mut changed = 0;
     for id in order {
         let f = &m.functions[id];
@@ -392,6 +395,7 @@ fn module(m: &mut Module, budget: &mut Budget) -> bool {
                 (true, _) if count[g] == 1 => MOST_ONCE,
                 (true, true) => MOST_CODE,
                 (false, true) => MOST_TESTED,
+                (true, false) if often[id] && calls[g].is_empty() => MOST_LEAF,
                 (_, false) => MOST_COLD,
             };
             if size > most || code + size > MOST_TOTAL || regs + target.regs > MOST_REGS { continue; }
@@ -415,6 +419,20 @@ fn module(m: &mut Module, budget: &mut Budget) -> bool {
     }
     if super::logging() && changed != 0 { eprintln!("[ir] ran functions in place in {changed} functions"); }
     changed != 0
+}
+
+/// The functions that a loop calls, also through others.
+fn often(m: &Module, calls: &[Vec<(usize, FuncId, bool)>]) -> Vec<bool> {
+    let mut out = vec![false; m.functions.len()];
+    let mut work: Vec<FuncId> = vec![];
+    for (f, calls) in m.functions.iter().zip(calls).filter(|(_, calls)| !calls.is_empty()) {
+        let inside = looped(f);
+        work.extend(calls.iter().filter(|c| inside[c.0]).map(|c| c.1));
+    }
+    while let Some(id) = work.pop() {
+        if !std::mem::replace(&mut out[id], true) { work.extend(calls[id].iter().map(|c| c.1)); }
+    }
+    out
 }
 
 /// Whether the call is the one that is left for other functions than `g`, whose body is there already.
@@ -1095,6 +1113,39 @@ pub(super) mod tests {
             b.emit(Op::Call { callee: 0, receiver: None, args: Args::from(vec![n; args]), results: Results::one(out) });
             b.set_global("log", out);
         }, |b| b.ret(Args::none()))
+    }
+
+    #[test]
+    fn a_small_leaf_runs_in_a_function_that_a_loop_calls() {
+        let of = |looped: bool| {
+            let mut f = Builder::new("f", 1);
+            // It stays a function of its own.
+            f.function().traits.traced = true;
+            let (g, out) = (f.reg(), f.reg());
+            f.emit(Op::Closure { dst: g, function: 2, captures: vec![] });
+            for _ in 0..2 {
+                f.call(out, g, [0]);
+                f.set_global("log", out);
+            }
+            f.ret(Args::none());
+            let mut g = Builder::new("g", 1);
+            let out = g.reg();
+            g.constant(out, Const::Num(1.0));
+            for _ in 0..MOST_COLD { g.binary(out, Arith::Add, out, 0usize); }
+            g.set_global("log", out);
+            g.ret([out]);
+            let main = if looped { calling(1) } else {
+                let mut b = Builder::new("main", 0);
+                let (f, n, out) = (b.reg(), b.reg(), b.reg());
+                b.emit(Op::Closure { dst: f, function: 1, captures: vec![] });
+                b.constant(n, Const::Num(2.0));
+                b.call(out, f, [n]);
+                b.ret(Args::none());
+                b.finish().unwrap()
+            };
+            calls(&inlined(vec![main, f.finish().unwrap(), g.finish().unwrap()]))
+        };
+        assert_eq!((of(true), of(false)), (1, 3));
     }
 
     #[test]

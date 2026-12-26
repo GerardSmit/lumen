@@ -1516,7 +1516,7 @@ impl Fun<'_> {
                 }
             },
             // Whoever asks which function it is only calls it, and what is found on a value gives nothing of it away.
-            Op::IsClosure { .. } | Op::FindAccessor { .. } | Op::HasAccessor { .. } => {}
+            Op::IsClosure { .. } | Op::StepsPlainly { .. } | Op::FindAccessor { .. } | Op::HasAccessor { .. } => {}
             Op::CaptureOf { function, cell, .. } => if !cell { self.fx.outside.insert(*function); },
             // Tests and comparisons by identity give nothing away. A function counts as let out anyway.
             Op::Truth { src: r, .. } | Op::IsKind { src: r, .. } | Op::Branch { test: r, .. } | Op::BranchNil { test: r, .. }
@@ -1831,7 +1831,7 @@ impl Fun<'_> {
             Op::Invert { dst, src } => {
                 if let Some(t) = invert_type(rules, st.ty(*src)) { out.push((*dst, Slot::Is(t))); }
             }
-            Op::Truth { dst, .. } | Op::Contains { dst, .. } | Op::RunsNative { dst, .. } | Op::IsClosure { dst, .. } | Op::HasAccessor { dst, .. } | Op::Intact { dst } => out.push((*dst, Slot::Is(Type::Bool))),
+            Op::Truth { dst, .. } | Op::Contains { dst, .. } | Op::RunsNative { dst, .. } | Op::IsClosure { dst, .. } | Op::StepsPlainly { dst, .. } | Op::HasAccessor { dst, .. } | Op::Intact { dst } => out.push((*dst, Slot::Is(Type::Bool))),
             Op::IsKind { dst, src, kinds, negate } => {
                 out.push((*dst, Slot::Is(Type::Bool)));
                 let ty = [Type::Bool, Type::Text].into_iter().find(|t| type_kind(*t).is_some_and(|k| *kinds == Kinds::of(&[k])));

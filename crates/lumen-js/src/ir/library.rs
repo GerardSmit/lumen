@@ -95,12 +95,13 @@ pub(super) fn globals() -> Vec<(String, Global)> {
         native("encodeURI", I::Unavailable), native("decodeURI", I::Unavailable),
         library("__host", vec![native("clock", I::ClockWall), native("epoch", I::ClockEpoch), native("monotonic", I::ClockMonotonic), native("parts", I::DateParts), native("globals", I::Globals),
             native("defineProperty", I::DefineProperty), native("flags", I::ObjectFlags), native("entry", I::OwnEntry), native("jsonParse", I::JsonParse), native("jsonStringify", I::JsonStringify), native("keys", I::ObjectKeys), native("values", I::ObjectValues), native("entries", I::ObjectEntries),
+            native("steps", I::ListValues), native("stepPairs", I::MapEntries), native("step", I::IteratorNext), native("watch", I::WatchMember),
             native("getProto", I::GetMetatable), native("setProto", I::SetMetatable), native("rget", I::GetAttribute), native("rset", I::TrySetAttribute),
             native("rhas", I::HasAttribute), native("rapply", I::ApplyWithReceiver), native("rconstruct", I::ConstructList), native("rdelete", I::DeleteAttribute), native("timer", I::PromiseTimer), native("uriEncode", I::UriEncode), native("uriDecode", I::UriDecode), native("bufNew", I::BufferNew),
             native("bufFromText", I::BufferFromText), native("bufToText", I::BufferToText), native("bufLength", I::BufferLength),
             native("readU8", I::BufferReadU8), native("writeU8", I::BufferWriteU8), native("readF32", I::BufferReadF32),
             native("readF64", I::BufferReadF64), native("writeF32", I::BufferWriteF32), native("writeF64", I::BufferWriteF64),
-            native("typedNew", I::TypedNew), native("typedFrom", I::TypedFrom), native("typedBuffer", I::TypedBuffer),
+            native("typedNew", I::TypedNew), native("typedConstructs", I::TypedConstructs), native("typedFrom", I::TypedFrom), native("typedBuffer", I::TypedBuffer),
             native("typedOffset", I::TypedByteOffset), native("typedByteLength", I::TypedByteLength), native("typedGet", I::TypedGet),
             native("typedPut", I::TypedPut), native("typedCompare", I::TypedCompare), native("bufResize", I::BufferResize),
             native("bufTransfer", I::BufferTransfer), native("bufEncode", I::BufferEncode), native("bufDecode", I::BufferDecode)]),
@@ -546,7 +547,7 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
 "#,
     ),
     (
-        "new String|new Number|new Boolean|Array.prototype|String.prototype|Number.prototype|Map.prototype|Set.prototype|Promise.prototype|Boolean.prototype|Function.prototype|Object.prototype|getPrototypeOf|.constructor|instanceof Object|instanceof Function|instanceof Array|instanceof Map|instanceof Set|instanceof Promise|extends Array",
+        "new String|new Number|new Boolean|Array.prototype|String.prototype|Number.prototype|Map.prototype|Set.prototype|Promise.prototype|Boolean.prototype|Function.prototype|Object.prototype|getPrototypeOf|.constructor|instanceof Object|instanceof Function|instanceof Array|instanceof Map|instanceof Set|instanceof Promise|extends Array|extends Map|extends Set|extends Promise|extends Object|extends String|extends Number|extends Boolean",
         r#"(function () {
   const g = __host.globals(), host = __host;
   // Members of the library do not show when a program enumerates.
@@ -584,6 +585,12 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
   };
   hidden(ext(4), '%get', function (key) { return internal(key) || !Object.hasOwn(functions, key) ? undefined : functions[key]; });
   Object.prototype = ext(9);
+  // How the library goes over its values. The runtime looks here from when a program puts something else there.
+  const steps = (table, make) => { hidden(table, Symbol.iterator, make); host.watch(table, Symbol.iterator); };
+  steps(ext(0), function () { return host.steps(String(this)); });
+  steps(ext(1), function () { return host.steps(listed(this)); });
+  steps(ext(2), function () { return host.stepPairs(this); });
+  steps(ext(3), function () { return host.steps(this); });
   // The namespaces are only used by name here: whatever keeps one could change it.
   const boxed = (table, empty, convert, iterates) => {
     class Boxed {
@@ -823,7 +830,7 @@ Object.defineProperties = function (o, props) { for (const k of Object.keys(prop
     set: (o, k, v) => { try { return host.rset(o, k, v); } catch (e) { return false; } },
     has: (o, k) => host.rhas(o, k),
     apply: (f, thisArg, args) => host.rapply(f, thisArg, args),
-    construct: (f, args) => host.rconstruct(f, args),
+    construct: (f, args, target = f) => host.rconstruct(f, args, target),
     deleteProperty: (o, k) => { try { return !!host.rdelete(o, k); } catch (e) { return false; } },
     defineProperty: (o, k, d) => attempt(() => Object.defineProperty(o, k, d)),
     getOwnPropertyDescriptor: (o, k) => Object.getOwnPropertyDescriptor(o, k),
@@ -1008,9 +1015,13 @@ Object.getOwnPropertyDescriptors = function (o) {
   const host = __host;
   const g = host.globals();
   const all = [];
-  const make = (kind, bytes) => {
+  const make = (name, kind, bytes) => {
     const proto = {};
-    const C = function (a, offset, length) { return host.typedNew(kind, a, offset, length, proto, 1); };
+    // Constructing one runs none of this, but where that cannot be known.
+    const C = host.typedConstructs({ [name]: function (a, offset, length) {
+      if (new.target === undefined) throw new TypeError("Constructor " + name + " requires 'new'");
+      return host.typedNew(kind, a, offset, length, proto, 1);
+    } }[name], kind, proto, 1);
     C.prototype = proto;
     proto.constructor = C;
     C.BYTES_PER_ELEMENT = bytes;
@@ -1020,17 +1031,17 @@ Object.getOwnPropertyDescriptors = function (o) {
     all.push(C);
     return C;
   };
-  g.Int8Array = make(0, 1);
-  g.Uint8Array = make(1, 1);
-  g.Uint8ClampedArray = make(2, 1);
-  g.Int16Array = make(3, 2);
-  g.Uint16Array = make(4, 2);
-  g.Int32Array = make(5, 4);
-  g.Uint32Array = make(6, 4);
-  g.Float32Array = make(8, 4);
-  g.Float64Array = make(9, 8);
-  g.BigInt64Array = make(10, 8);
-  g.BigUint64Array = make(11, 8);
+  g.Int8Array = make('Int8Array', 0, 1);
+  g.Uint8Array = make('Uint8Array', 1, 1);
+  g.Uint8ClampedArray = make('Uint8ClampedArray', 2, 1);
+  g.Int16Array = make('Int16Array', 3, 2);
+  g.Uint16Array = make('Uint16Array', 4, 2);
+  g.Int32Array = make('Int32Array', 5, 4);
+  g.Uint32Array = make('Uint32Array', 6, 4);
+  g.Float32Array = make('Float32Array', 8, 4);
+  g.Float64Array = make('Float64Array', 9, 8);
+  g.BigInt64Array = make('BigInt64Array', 10, 8);
+  g.BigUint64Array = make('BigUint64Array', 11, 8);
   g.ArrayBuffer = function (n, opts) {
     const size = n === undefined ? 0 : +n;
     return host.bufNew(size, opts == null ? undefined : opts.maxByteLength);
@@ -1096,7 +1107,7 @@ Object.getOwnPropertyDescriptors = function (o) {
   const g = host.globals();
   const U8 = g.Uint8Array;
   const proto = Object.create(U8.prototype);
-  const Buffer = function (a, b, c) { return host.typedNew(1, a, b, c, proto, 1); };
+  const Buffer = host.typedConstructs(function Buffer(a, b, c) { return host.typedNew(1, a, b, c, proto, 1); }, 1, proto, 1);
   Buffer.prototype = proto;
   proto.constructor = Buffer;
   const fromText = (s, enc) => host.typedNew(1, host.bufDecode(s, enc), 0, undefined, proto, 1);
@@ -1241,6 +1252,18 @@ Object.getOwnPropertyDescriptors = function (o) {
         "getPrototypeOf",
         r#"(function () {
   const explicit = Object.getPrototypeOf;
+  const g = __host.globals(), host = __host;
+  // What the iterators over texts, lists, maps and sets inherit, watched as the ways to make them are.
+  const steps = (table) => {
+    host.defineProperty(table, 'next', { value: function () { return host.step(this); }, writable: true, enumerable: false, configurable: true });
+    host.watch(table, 'next');
+    if (g['\0builtin6'] !== undefined) host.setProto(table, g['\0builtin6']);
+    return table;
+  };
+  g['\0builtin64'] = steps({});
+  g['\0builtin65'] = steps({});
+  g['\0builtin66'] = steps({});
+  g['\0builtin67'] = steps({});
   Object.getPrototypeOf = Reflect.getPrototypeOf = function (v) {
     const own = explicit(v);
     if (own !== undefined) return own;

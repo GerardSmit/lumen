@@ -379,7 +379,7 @@ fn empty_state(module: Module) -> State {
         #[cfg(target_pointer_width = "64")]
         library_tokens: [const { Cell::new(0) }; 2],
         library_names: core::cell::OnceCell::new(),
-        overflowing: Cell::new(false), site: RefCell::new(None), detail: RefCell::new((0, Vec::new())), direct: Cell::new(usize::MAX), native: Cell::new(0), epoch: Cell::new(1), roots: [table::Shape::root(abi::MAP), table::Shape::root(abi::OBJECT)], names: Default::default(), methods: RefCell::new(Vec::new()), reads: RefCell::new(Vec::new()), lookups: Default::default(), unhooked: Default::default(), other_adds: Cell::new(0), global_sites: RefCell::new(Vec::new()), prototype: RefCell::new(Value::NIL), made: RefCell::new(Vec::new()), births: Default::default(), closures: Default::default(), literals: Default::default(), made_next: Cell::new(0), calls: RefCell::new(Vec::new()), layouts: RefCell::new(Vec::new()), returned: RefCell::new(Value::NIL), culprit: RefCell::new(Value::NIL),
+        overflowing: Cell::new(false), site: RefCell::new(None), detail: RefCell::new((0, Vec::new())), direct: Cell::new(usize::MAX), native: Cell::new(0), epoch: Cell::new(1), roots: [table::Shape::root(abi::MAP), table::Shape::root(abi::OBJECT)], names: Default::default(), methods: RefCell::new(Vec::new()), reads: RefCell::new(Vec::new()), lookups: Default::default(), unhooked: Default::default(), inherited: Default::default(), other_adds: Cell::new(0), global_sites: RefCell::new(Vec::new()), prototype: RefCell::new(Value::NIL), made: RefCell::new(Vec::new()), births: Default::default(), closures: Default::default(), literals: Default::default(), made_next: Cell::new(0), calls: RefCell::new(Vec::new()), layouts: RefCell::new(Vec::new()), returned: RefCell::new(Value::NIL), culprit: RefCell::new(Value::NIL),
         #[cfg(feature = "aot-fiber")]
         fibers: Default::default(),
         #[cfg(feature = "aot-bind")]
@@ -644,7 +644,7 @@ pub unsafe extern "C" fn lumen_v1_entry_get(raw: *const Context, on: *const Word
             (word.tag != abi::HOLE).then(|| core::ptr::from_ref(word))
         };
         #[cfg(target_pointer_width = "64")]
-        if let Some(found) = ctx.t_library_entry(on, key, give) { return found; }
+        if let Some(found) = ctx.t_near_entry(on, key, true, give) { return found; }
         if !ctx.t_finds_library(on, crate::kind::Kinds::of(&[abi::ON_MAP])) { return None; }
         ctx.t_quick_entry(on, key, give)?
     })

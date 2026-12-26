@@ -1022,6 +1022,11 @@ pub(super) fn text_intrinsic(ctx: &Context, id: Intrinsic, args: &[Value]) -> Op
     use Intrinsic as I;
     if let Some(done) = quick_text(ctx, id, args) { return Some(done); }
     Some(match id {
+        I::TextAddend => match args.first() {
+            Some(v) if is_number(v) || v.is_text() && !is_symbol(v) => Ok(v.clone()),
+            Some(v) => ctx.new_text("").and_then(|empty| ctx.arith(crate::bytecode::ArithOp::Add as u32, &empty, v)),
+            None => return None,
+        },
         I::TextUnitAt => unit_at(ctx, args),
         I::TextFromUnits => from_units(ctx, args),
         I::TextSlice | I::TextBetween | I::TextCharAt | I::TextAt => part(ctx, id, args),
@@ -2346,6 +2351,20 @@ mod plain_tests {
     }
 
     fn shown(ctx: &Context, v: &Value) -> String { ctx.display(v, false).unwrap() }
+
+    #[test]
+    fn adding_a_symbol_raises_also_in_a_chain_of_additions() {
+        with_names(rules().with(Rules::SYMBOL_ADD_THROWS), &[], |ctx| {
+            let name = ctx.new_text("x").unwrap();
+            let symbol = to_symbol(ctx, &[name.clone()]).unwrap();
+            for result in [
+                ctx.arith(0, &name, &symbol), ctx.arith(0, &symbol, &Value::num(1.0)),
+                ctx.intrinsic(I::TextAddend, vec![symbol]),
+            ] {
+                assert_eq!(result.err(), Some(EXCEPTION));
+            }
+        });
+    }
 
     #[test]
     fn additions_join_texts_and_numbers_without_reading_a_long_text() {

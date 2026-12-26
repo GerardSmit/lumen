@@ -49,7 +49,7 @@ pub(super) fn rules(strict: bool) -> Rules {
     rules
         .with(Rules::FALSY_ZERO).with(Rules::FALSY_NAN).with(Rules::FALSY_EMPTY_TEXT)
         .with(Rules::SPARSE_LISTS).with(Rules::FIELDS_ARE_KEYS).with(Rules::TEXT_KEYS).with(Rules::NUMERIC_KEYS_UNIFY)
-        .with(Rules::ADD_TEXT).with(Rules::ADD_FORMATS).with(Rules::TRUE_DIVISION)
+        .with(Rules::ADD_TEXT).with(Rules::ADD_FORMATS).with(Rules::SYMBOL_ADD_THROWS).with(Rules::TRUE_DIVISION)
         .with(Rules::TEXT_TO_NUMBER).with(Rules::LOOSE_EQUALITY).with(Rules::COERCES_TO_NUMBER)
         .with(Rules::OBJECT_PRIMITIVES)
         // ECMAScript Number includes integer view reads, lengths and Math
@@ -61,7 +61,8 @@ pub(super) fn rules(strict: bool) -> Rules {
         .with(Rules::INDEFINITE_POWER).with(Rules::SCALED_HYPOT).with(Rules::EMPTY_NAMES)
         .with(Rules::PROTOTYPE_FIELD).with(Rules::UNBOUND_NAMES_THROW).with(Rules::RANGES_FROM_END).with(Rules::CONSTRUCTOR_RESULT)
         .with(Rules::CLASS_NEEDS_NEW).with(Rules::DISTINCT_BIGINTS).with(Rules::NAMES_CALLEES).with(Rules::ITERATOR_RECORDS)
-        .with(Rules::ITERABLES_ONLY).with(Rules::PRIMITIVE_KEYS).with(Rules::IMPOSSIBLE_SIZES_THROW)
+        .with(Rules::ITERABLES_ONLY).with(Rules::PRIMITIVE_KEYS).with(Rules::IMPOSSIBLE_SIZES_THROW).with(Rules::BASES_CONSTRUCT)
+        .with(Rules::COLLECTION_FIELDS)
 }
 
 /// The text of a number, as JavaScript writes it.

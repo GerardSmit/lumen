@@ -64,7 +64,7 @@ fn made(op: &Op) -> Facts {
         Op::Const { value, .. } => of_constant(value),
         // The same ones as `inline::holes`.
         Op::GetCapture { .. } | Op::CaptureOf { .. } | Op::GetCell { unset: true, .. } | Op::GetStatic { unset: true, .. } | Op::Method { .. } => 0,
-        Op::New { .. } | Op::NewSized { .. } | Op::Closure { .. } | Op::IsKind { .. } | Op::IsClosure { .. } | Op::Intact { .. } | Op::RunsNative { .. } | Op::Compare { .. }
+        Op::New { .. } | Op::NewSized { .. } | Op::Closure { .. } | Op::IsKind { .. } | Op::IsClosure { .. } | Op::StepsPlainly { .. } | Op::Intact { .. } | Op::RunsNative { .. } | Op::Compare { .. }
         | Op::Truth { .. } => NOT_NIL | NOT_NULL | NOT_HOLE,
         _ => NOT_HOLE,
     }

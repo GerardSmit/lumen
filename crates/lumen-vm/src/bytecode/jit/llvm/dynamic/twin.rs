@@ -247,7 +247,7 @@ pub(super) enum Act {
     ForPrep(u32, usize),
     ForLoop(u32, usize),
     Return(Option<u32>),
-    /// Raises an error from these registers. A twin returns to the general body for it.
+    /// Leaves the function with these registers. A twin returns to the general body for it.
     Leave(Vec<u32>),
     Nop,
     /// Records the source line for error reports.
@@ -1007,7 +1007,7 @@ impl<'a> Analysis<'a> {
         vec![match op {
             Op::Nop | Op::Reached | Op::Enter { .. } | Op::Leave => Act::Nop,
             Op::Intact { dst } => Act::Intact(*dst as u32),
-            Op::RunsNative { .. } | Op::IsClosure { .. } | Op::HasAccessor { .. } => {
+            Op::RunsNative { .. } | Op::IsClosure { .. } | Op::StepsPlainly { .. } | Op::HasAccessor { .. } => {
                 let (reads, writes) = used();
                 Act::Effect { reads, writes, result: Some(Kind::Bool), pure: false }
             }
@@ -1078,6 +1078,7 @@ impl<'a> Analysis<'a> {
             Op::Return { values } if !values.open && values.regs.len() < 2 => Act::Return(values.regs.first().map(|&r| r as u32)),
             Op::Varargs { results: Results::To { first, count } } => Act::Args { first: *first as u32, count: *count as u32 },
             Op::RestCount { dst } => Act::Extras(*dst as u32, if rules.has(Rules::DOUBLE_NUMBERS) { Kind::Num } else { Kind::Int }),
+            Op::Return { values } if !values.open => Act::Leave(used().0),
             Op::Throw { value, .. } => Act::Leave(vec![*value as u32]),
             Op::Fail { .. } => Act::Leave(vec![]),
             Op::Line { .. } => Act::Line,

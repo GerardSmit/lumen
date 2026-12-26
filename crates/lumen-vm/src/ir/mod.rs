@@ -259,6 +259,8 @@ pub struct Traits {
     /// Parameters the caller did not supply, and that have no constant default, arrive as HOLE instead of
     /// NIL. A HOLE argument counts as not supplied. [`Op::BranchGiven`] tells them apart.
     pub marks_missing: bool,
+    /// Nothing constructs it. Trying to is an error.
+    pub only_called: bool,
     /// Its code is not in the module, which only makes closures of it.
     pub elsewhere: bool,
 }

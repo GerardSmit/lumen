@@ -378,6 +378,9 @@ pub enum Op {
     /// Whether `src` holds a closure of the function `function` as [`Op::Closure`] makes it, as a bool. An output may
     /// always answer false.
     IsClosure { dst: Reg, src: Reg, function: FuncId },
+    /// Whether the [`Op::Iterate`] of `src` that follows would step through the elements of a list by position, up to its
+    /// length at each step, without a look for other ways to iterate it. An output may always answer false.
+    StepsPlainly { dst: Reg, src: Reg },
     /// What the closure in `closure`, which [`Op::IsClosure`] said is one of `function`, captured in place of `index`:
     /// the value, or with `cell` the cell itself.
     CaptureOf { dst: Reg, closure: Reg, function: FuncId, index: usize, cell: bool },
@@ -536,7 +539,7 @@ impl Op {
             | Self::Truth { dst, src, .. } | Self::IsKind { dst, src, .. } | Self::Convert { dst, src, .. } | Self::Length { dst, src }
             | Self::CopyValue { dst, src } | Self::GetPrototype { dst, src } | Self::Iterate { dst, src, .. }
             | Self::Await { dst, src } | Self::Delegate { dst, src } | Self::Increment { dst, src, .. } | Self::IterateAsync { dst, src }
-            | Self::GetCell { dst, cell: src, .. } | Self::IsClosure { dst, src, .. } | Self::CaptureOf { dst, closure: src, .. }
+            | Self::GetCell { dst, cell: src, .. } | Self::IsClosure { dst, src, .. } | Self::StepsPlainly { dst, src } | Self::CaptureOf { dst, closure: src, .. }
             | Self::GetField { dst, on: src, .. } | Self::GetHostField { dst, on: src, .. } | Self::NewFilled { dst, count: src, .. }
             | Self::NewObject { dst, proto: src, .. } | Self::NewCopy { dst, from: src, .. } => { f(*src, false); f(*dst, true); }
             Self::Clear { first, count } => (*first..first + count).for_each(|r| f(r, true)),

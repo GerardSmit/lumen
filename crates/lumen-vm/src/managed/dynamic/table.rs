@@ -25,10 +25,10 @@ mod sequence;
 mod services;
 
 pub use cursor::Cursor;
-pub use functions::{Extras, ExtrasBox, Function};
+pub use functions::{Extras, ExtrasBox, Function, Views};
 pub use services::*;
 pub(in crate::managed::dynamic) use births::Births;
-pub(in crate::managed::dynamic) use images::{burial, Images};
+pub(in crate::managed::dynamic) use images::{burial, walk, Images};
 pub(in crate::managed::dynamic) use known::Known;
 pub(in crate::managed::dynamic) use lookups::Lookups;
 pub(in crate::managed::dynamic) use proto::Unhooked;
@@ -37,6 +37,7 @@ pub(in crate::managed::dynamic) use proto::GUARD_CALL;
 
 /// A stored property: a plain value, or a getter and setter pair.
 #[derive(Clone, Debug)]
+#[repr(u32)]
 pub enum Prop {
     Plain(Value),
     Getset(Box<Getset>),
@@ -74,6 +75,8 @@ pub struct Rest {
     pub meta: Value,
     /// A list of the callables that hash and compare the keys, or NIL for the default rules.
     pub keys: Value,
+    /// The properties of a collection, allocated on the first write.
+    properties: Value,
     /// The type codes a program labelled the keys and the values with. A labelled list or map keeps the class of its elements in `name`.
     pub labels: (u32, u32),
     /// The stored keys of properties that enumeration skips.
@@ -89,7 +92,7 @@ pub struct Rest {
 
 impl Rest {
     const NONE: Self = Self {
-        name: Value::NIL, linear: Vec::new(), meta: Value::NIL, keys: Value::NIL, labels: (0, 0), hidden: Vec::new(),
+        name: Value::NIL, linear: Vec::new(), meta: Value::NIL, keys: Value::NIL, properties: Value::NIL, labels: (0, 0), hidden: Vec::new(),
         weak: 0, opaque: false, guard: (0, 0), declared: None,
     };
 }
@@ -157,12 +160,18 @@ pub struct Table {
     /// The table of the globals: every change to it counts in [`writes`], and compiled code
     /// stores in none of its fields.
     pub(super) scope: bool,
+    /// Field and index operations address properties, only collection operations address entries.
+    pub(super) separate: bool,
     /// The table of the globals, where what it lacks is behind cached reads: its changes count in [`changes`] too.
     pub(super) awaited: bool,
     /// No entry is named like a method of the library or a hook: found by a look at the keys, and kept
     /// while entries of other names come and go. See [`Context::t_quick_store`].
     #[cfg_attr(not(target_pointer_width = "64"), allow(dead_code))]
     pub(super) unnamed: bool,
+    /// How many digits the number of entries had, in base two, when all of many keys were looked at for that, or 0.
+    /// They are looked at again when there are twice as many.
+    #[cfg_attr(not(target_pointer_width = "64"), allow(dead_code))]
+    pub(super) looked: u8,
 }
 
 /// The entries of a table past its fields of a shape, apart until the first is added: most
@@ -467,7 +476,7 @@ impl Table {
     pub fn new(kind: u32) -> Self {
         Self {
             kind, items: Items::new(), map: Entries::default(), proto: Value::NIL, rest: RestBox::default(),
-            counted: false, appends: false, scope: false, awaited: false, view: 0, flags: 0, unnamed: false, absent: core::cell::Cell::new(0), absent_at: core::cell::Cell::new(0), made: core::cell::Cell::new(u32::MAX), fixed: None, direct: abi::Direct::default(),
+            counted: false, appends: false, separate: false, scope: false, awaited: false, view: 0, flags: 0, unnamed: false, looked: 0, absent: core::cell::Cell::new(0), absent_at: core::cell::Cell::new(0), made: core::cell::Cell::new(u32::MAX), fixed: None, direct: abi::Direct::default(),
         }
     }
 
@@ -549,7 +558,7 @@ impl Table {
         let (grown, field_room) = self.growth();
         let shaped = self.slot_view().unwrap_or((0, 0));
         let alone = shaped.0 != 0 && self.map.is_empty() && self.hidden.is_empty() && self.linear.is_empty();
-        let library = !fielded(self.kind) && self.fixed.is_none() && self.proto.is_nil() && self.hidden.is_empty() && self.linear.is_empty();
+        let library = !fielded(self.kind) && self.properties.is_nil() && self.fixed.is_none() && self.proto.is_nil() && self.hidden.is_empty() && self.linear.is_empty();
         // A direct store cannot notify watchers, invalidate scope
         // records, or maintain a weak or custom-key table.
         let editable = !self.scope && self.keys.is_nil() && self.weak == 0 && self.replaceable();
@@ -769,8 +778,8 @@ impl Table {
         if let Some(rest) = &mut rest.0 { (rest.opaque, rest.guard, rest.declared) = (false, (0, 0), None); }
         Self {
             kind: self.kind, items: self.items.clone(), map: self.map.clone(), proto: self.proto.clone(),
-            rest, counted: self.counted, appends: self.appends, scope: false, view: 0,
-            flags: if self.frozen() { self.flags & !(READONLY | SEALED | CLOSED) } else { self.flags }, awaited: false, unnamed: false, absent: core::cell::Cell::new(0), absent_at: core::cell::Cell::new(0), made: core::cell::Cell::new(u32::MAX), fixed: self.fixed.clone(), direct: abi::Direct::default(),
+            rest, counted: self.counted, appends: self.appends, separate: self.separate, scope: false, view: 0,
+            flags: if self.frozen() { self.flags & !(READONLY | SEALED | CLOSED) } else { self.flags }, awaited: false, unnamed: false, looked: 0, absent: core::cell::Cell::new(0), absent_at: core::cell::Cell::new(0), made: core::cell::Cell::new(u32::MAX), fixed: self.fixed.clone(), direct: abi::Direct::default(),
         }
     }
 
@@ -805,7 +814,8 @@ impl Table {
         let fixed = self.fixed.as_ref().map_or(&[][..], |f| &f.slots[..]);
         let values = self.items.iter().chain(fixed);
         let rest = self.rest.0.iter()
-            .flat_map(|r| [&r.name, &r.meta, &r.keys].into_iter().chain(&r.linear).chain(&r.hidden));
+            .flat_map(|r| [&r.name, &r.meta, &r.keys, &r.properties].into_iter().chain(&r.linear).chain(&r.hidden)
+                .chain(r.declared.iter().flat_map(|d| d.members.iter().flat_map(|m| [&m.name, &m.owner]))));
         let attributes = core::iter::once(&self.proto).chain(rest);
         // Keep ordinary records and dense arrays on the same strong-edge
         // traversal as functions. In particular a resumed slice still
@@ -895,7 +905,6 @@ impl Table {
         }
     }
 
-    /// The plain value of the entry at `pos` when its key is the very object `key`.
     /// The plain value of the live entry at `pos` of the hashed part, behind the fixed slots,
     /// whose key is `key`.
     pub(super) fn plain_entry_at(&self, pos: usize, key: &Value) -> Option<&Value> {
@@ -908,21 +917,14 @@ impl Table {
         self.flags & (READONLY | CLOSED | WATCHED) == 0 && !self.frozen()
     }
 
-    /// Replace the plain value of the entry [`Table::plain_entry_at`] finds by `value`, which
+    /// Replace the plain value of the field [`Table::plain_at`] finds by `value`, which
     /// changes that value alone, where the table is [`Table::replaceable`]. Gives back the value it
     /// replaced, else `value`.
     pub(super) fn replace_plain_at(&mut self, pos: usize, key: &Value, value: Value) -> Result<Value, Value> {
         if !self.replaceable() || value.tag() == abi::HOLE { return Err(value); }
-        let Some(at) = pos.checked_sub(self.count()) else { return Err(value) };
-        if self.map.get(at).is_none_or(|e| !e.key.same(key)) { return Err(value); }
-        match self.map.val_mut(at) {
-            Some(Prop::Plain(v)) => {
-                let old = core::mem::replace(v, value);
-                if self.scope && old.tag() == abi::REF { self.check_declared(); }
-                Ok(old)
-            }
-            _ => Err(value),
-        }
+        let old = self.replace_at(pos, key, value)?;
+        if self.scope && old.tag() == abi::REF { self.check_declared(); }
+        Ok(old)
     }
 
     pub(super) fn plain_at(&self, pos: usize, key: &Value) -> Option<Value> {
@@ -995,7 +997,10 @@ impl Table {
             if let Some(slot) = self.map.val_mut(p) { return Old::Prop(core::mem::replace(slot, value)); }
         }
         if !self.map.try_reserve(1) { return Old::Full; }
-        if matches!(key.tag(), abi::TEXT | abi::SHORT | abi::REF) { self.unnamed = false; }
+        // The key can be the object of this table, which is borrowed.
+        let named = matches!(key.tag(), abi::TEXT | abi::SHORT)
+            || key.payload().is_some_and(|p| p.try_borrow().is_ok_and(|p| matches!(p.kind, Kind::Text(_))));
+        if named { self.unnamed = false; }
         self.map.insert_new(hash, key.clone(), value);
         match displaced { Some(old) => Old::Prop(Prop::Plain(old)), None => Old::Nothing }
     }
@@ -1297,6 +1302,15 @@ mod tests {
             // Inline and reference-counted text buffers are not GC
             // payloads. Each expected edge must have a distinct GC box.
             let node = || ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            // The declaration still owns the original function after the program replaced it.
+            let (watched, original) = (node(), node());
+            ctx.raw_set(&watched, Value::int(1), original.clone()).unwrap();
+            ctx.watch_member(&watched, &Value::int(1)).unwrap();
+            ctx.raw_set(&watched, Value::int(1), Value::NIL).unwrap();
+            let mut seen = Seen(Vec::new());
+            watched.read_table(|t| t.trace(0, usize::MAX, &mut seen)).unwrap();
+            assert_eq!(seen.0, [(b'S', original.payload().unwrap() as *const _ as usize, 0)]);
+
             let mut dense = Table::from_items(abi::OBJECT, alloc::vec![node(), Value::int(42)]);
             let names = alloc::vec![Value::int(1), Value::int(2), Value::int(3)];
             let shape = Rc::new(Shape::layout(names.into_boxed_slice(), true));

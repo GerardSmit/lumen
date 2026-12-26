@@ -85,6 +85,13 @@
       "exceptions"
     ]
   },
+  "javascript/early_returns.js": {
+    "row": "Leave a function with many variables early, late and out of a loop, call small functions on objects, getters and prototypes in loops while a shared variable changes, and read a field again after a call.",
+    "groups": [
+      "calls",
+      "objects"
+    ]
+  },
   "javascript/replaced_members.js": {
     "row": "Call functions of a namespace in loops and read its constants, while members are replaced and removed through another name of it in the middle of a loop and by an argument, and the global gets another object.",
     "groups": [
@@ -332,6 +339,14 @@
     "groups": [
       "objects",
       "exceptions"
+    ]
+  },
+  "javascript/replaced_iteration.js": {
+    "row": "Go over lists, texts, maps and sets with loops, spreads, patterns and constructors, and replace what makes their iterators or how these step, for all of them or one, between loops and within one. Variants: a way that is taken away.",
+    "groups": [
+      "iteration",
+      "control",
+      "collections"
     ]
   },
   "javascript/regex_text.js": {

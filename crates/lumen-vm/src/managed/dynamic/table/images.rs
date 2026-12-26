@@ -69,6 +69,29 @@ pub(in crate::managed::dynamic) fn burial() -> u64 {
     { let _ = LAYOUT; 0 }
 }
 
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    use core::mem::{offset_of, size_of};
+    /// What a variant of [`Prop`] with a value is, as its `repr` says.
+    #[allow(dead_code)]
+    #[repr(C)]
+    struct Plain(u32, Value);
+    type Held = crate::table::Entry<Value, Prop>;
+    assert!(size_of::<Held>() == abi::ENTRY_BYTES as usize && offset_of!(Held, hash) == 0 && offset_of!(Held, key) == abi::ENTRY_KEY as usize);
+    assert!(offset_of!(Held, val) == abi::ENTRY_KIND as usize && offset_of!(Plain, 0) == 0);
+    assert!(offset_of!(Held, val) + offset_of!(Plain, 1) == abi::ENTRY_VALUE as usize);
+    assert!(OrderedMap::<Value, Prop>::STATE_BITS == !(abi::ENTRY_GONE - 1));
+};
+
+/// Where compiled code finds the entries of a map or set.
+pub(in crate::managed::dynamic) fn walk() -> abi::Walk {
+    if cfg!(not(target_pointer_width = "64")) { return abi::Walk::default(); }
+    let [gaps, first, count] = OrderedMap::<Value, Prop>::walk_offsets().map(|at| at as u32);
+    abi::Walk {
+        elements: LAYOUT.elements, table: LAYOUT.entries, first, count, gaps, base: OrderedMap::<Value, Prop>::CURSOR_OFFSETS.0 as u32,
+    }
+}
+
 impl Context {
     /// Let compiled code make the next records with the names that have the number `n`, like `made`, which got them
     /// with `count` values just now and which nothing else knows of.
@@ -129,12 +152,41 @@ mod tests {
     }
 
     #[test]
+    fn the_entries_of_a_map_lie_where_compiled_code_looks() {
+        with_names(Rules::default(), &[], |ctx| {
+            let map = ctx.new_table(Table::new(abi::MAP)).unwrap();
+            let walk = walk();
+            assert_eq!([walk.elements, walk.table].map(|at| behind(&map, at)), [0; 2]);
+            for n in 0..3 { ctx.raw_set(&map, Value::num(f64::from(n) + 0.5), Value::num(f64::from(n) + 7.0)).unwrap(); }
+            assert_eq!(behind(&map, walk.elements), 0);
+            assert_eq!(map.read_table(|t| t.direct.shape), Some(abi::library_shape(abi::MAP, false, false)));
+            let own = behind(&map, walk.table) as usize;
+            // SAFETY: words of the map, which is not changed before the next call.
+            let word = |at: usize| unsafe { (at as *const u64).read() };
+            let entry = |n: usize| word(own + walk.first as usize) as usize + n * abi::ENTRY_BYTES as usize;
+            assert_eq!([walk.count, walk.base, walk.gaps].map(|at| word(own + at as usize)), [3, 0, 0]);
+            for n in 0..3 {
+                assert!(word(entry(n)) < abi::ENTRY_GONE && word(entry(n) + abi::ENTRY_KIND as usize) as u32 == 0);
+                assert_eq!(word(entry(n) + abi::ENTRY_KEY as usize + abi::BITS_OFFSET as usize), (n as f64 + 0.5).to_bits());
+                assert_eq!(word(entry(n) + abi::ENTRY_VALUE as usize + abi::BITS_OFFSET as usize), (n as f64 + 7.0).to_bits());
+            }
+            ctx.remove(&map, &Value::num(1.5)).unwrap();
+            assert!(word(entry(1)) >= abi::ENTRY_GONE && word(entry(2)) < abi::ENTRY_GONE);
+            let get = Value::NIL;
+            ctx.t_accessors(&map, &Value::num(2.5), Some(get), None).unwrap();
+            let own = behind(&map, walk.table) as usize;
+            let last = word(own + walk.first as usize) as usize + 2 * abi::ENTRY_BYTES as usize;
+            assert_ne!(word(last + abi::ENTRY_KIND as usize) as u32, 0);
+        });
+    }
+
+    #[test]
     fn a_record_is_kept_by_the_number_of_its_names() {
         with_names(rules(), &["x", "y"], |ctx| {
             let item = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
             let owners = || item.payload().unwrap().strong();
             let before = owners();
-            let image = |n| ctx.state().literals.borrow().records().get(n).map(|r| r.image);
+            let image = |n: usize| ctx.state().literals.borrow().records().get(n).map(|r| r.image);
             ctx.t_keep_literal(3, &make(ctx, &[0, 1], &item), 2);
             // The image owns nothing of what the record held.
             assert_eq!(owners(), before);

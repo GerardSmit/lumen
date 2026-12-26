@@ -100,10 +100,40 @@ pub struct CallStack {
     pub burial: u64,
     /// The address of the first static of the program, one word each. It stays as long as the program is open.
     pub statics: u64,
-    /// The address of a `u32` that is 1, and not 0, while the members of the library that the program relies on, and the
-    /// globals they are found through, are as declared. It becomes zero for good. The address stays the same.
+    /// The address of two `u32`, each 1, and not 0, while something is as declared. It becomes zero for good. The address
+    /// stays the same. [`LIBRARY_MEMBERS`]: the members of the library that the program relies on, and the globals they
+    /// are found through. [`LIBRARY_STEPS`]: how the library goes over its lists, texts, maps and sets, see
+    /// [`Intrinsic::WatchMember`].
     pub library: u64,
+    /// Where the entries of a map or set lie.
+    pub walk: Walk,
 }
+
+/// Where compiled code finds the entries of a map or set, to step over them itself. They lie next to each other in
+/// their order, [`ENTRY_BYTES`] each. All of it is zero when only the runtime steps.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Walk {
+    /// Offsets from the view of a map or set: of a word that is zero when it has no elements, and of the address of
+    /// what has its entries, zero without any.
+    pub elements: u32,
+    pub table: u32,
+    /// Offsets from there: of the address of the first entry, of how many there are with those that were removed,
+    /// of the number of the first one, which cursors count from, and of a word that is zero while the numbers of the
+    /// others count up from that.
+    pub first: u32,
+    pub count: u32,
+    pub base: u32,
+    pub gaps: u32,
+}
+
+/// The size of an entry, whose first word is less than [`ENTRY_GONE`] unless it was removed. The offsets of its key,
+/// of an i32 that is zero when it has a value and no accessor, and of that value.
+pub const ENTRY_BYTES: u32 = 48;
+pub const ENTRY_GONE: u64 = 1 << 62;
+pub const ENTRY_KEY: u32 = 8;
+pub const ENTRY_KIND: u32 = 24;
+pub const ENTRY_VALUE: u32 = 32;
 
 /// How compiled code enters a plain closure of a function itself: one without bound values or
 /// defaults of its own ([`closure_marker`] gives the function's index). It pushes an activation of
@@ -957,6 +987,13 @@ rules! {
     /// absent one, and a count given as NIL is zero. Otherwise only numbers
     /// become text and a NIL argument is one that was not given.
     CONVERTS_ARGUMENTS = 99;
+    /// Everything that constructs can be the base of a class, also a function, whose fields the class
+    /// then has, and nothing else can. NULL is no base. Otherwise the bases are tables.
+    BASES_CONSTRUCT = 100;
+    /// Addition cannot implicitly convert a symbol to a number or text.
+    SYMBOL_ADD_THROWS = 101;
+    /// Maps and sets of the library keep their own properties apart from their entries.
+    COLLECTION_FIELDS = 102;
 }
 
 impl Rules {
@@ -1059,8 +1096,11 @@ pub const MARKS_MISSING: u32 = 512;
 pub const READS_NEW_TARGET: u32 = 1024;
 /// A generator body that runs at its call up to its first yield, whose values nobody sees.
 pub const PRIMED_BODY: u32 = 2048;
+/// The function is only called: constructing it is an error, and unless it is a generator it has no
+/// `prototype` of its own (with [`Rules::PROTOTYPE_FIELD`]).
+pub const ONLY_CALLED: u32 = 4096;
 /// Every flag a function record may carry.
-pub const FUNCTION_FLAGS: u32 = PRIMED_BODY * 2 - 1;
+pub const FUNCTION_FLAGS: u32 = ONLY_CALLED * 2 - 1;
 /// [`Service::Throw`] `imm`: the value was thrown before and keeps the frames it recorded.
 pub const THROW_KEEPS_FRAMES: u32 = 1;
 
@@ -1812,6 +1852,9 @@ intrinsics! {
     /// `(a, b)`: the difference of the first differing units, or the difference of the lengths
     /// in units when one text is a prefix of the other.
     TextDifference = 154;
+    /// `(value)`: what adding the value to a text adds to that: a text or a number itself, and of anything else a
+    /// text. Runs and raises what the addition does. Needs [`Rules::ADD_FORMATS`].
+    TextAddend = 155;
 
     ListPush = 160; ListPop = 161; ListShift = 162; ListUnshift = 163; ListInsert = 164; ListRemoveAt = 165;
     ListRemoveValue = 166; ListIndexOf = 167; ListLastIndexOf = 168;
@@ -2227,6 +2270,10 @@ intrinsics! {
     BufferResizable = 815;
     /// `(buffer)`: the limit of a resizable buffer or the fixed byte count.
     BufferMaxLength = 816;
+    /// `(function, kind, prototype, flags)`: the function, whose constructions make what
+    /// `TypedNew(kind, source, offset, length, prototype, flags)` makes of their first three arguments,
+    /// without running it. A call that constructs nothing still runs it.
+    TypedConstructs = 817;
 
     /// `(bytes, kind)`: a memory reference to a new zeroed buffer of that many bytes, read as
     /// elements of `kind` (an `ELEM_*` code or format character; bytes without it).
@@ -2594,6 +2641,9 @@ intrinsics! {
     /// `(object, name, value)`: store the field as `SetAttribute` does. False, storing nothing, when the
     /// object refuses the write because it is locked or closed to a name it does not hold; true otherwise.
     TrySetAttribute = 905;
+    /// `(table, key)`: what `table` holds under `key` now is how the library goes over values, for as long as it holds
+    /// that: see [`CallStack::library`]. The table is the one of what all values of a kind inherit, or their iterators.
+    WatchMember = 906;
     /// `(text, delimiter, keep_empty, limit)`: the pieces, splitting from the end when a limit is given.
     TextSplitReverse = 903;
     /// `()`: stop in the debugger attached to the running program, if there is one. Nothing happens without one.
@@ -2933,8 +2983,13 @@ pub const CONST_SET: u32 = 0x44;
 pub const CONST_FROZEN_SET: u32 = 0x45;
 pub const CONST_MAP: u32 = 0x46;
 
+/// Which word [`CallStack::library`] has for the members of the library.
+pub const LIBRARY_MEMBERS: usize = 0;
+/// Which one it has for how values are gone over.
+pub const LIBRARY_STEPS: usize = 1;
+
 pub const MAGIC: u32 = 0x3144_4d4c;
-pub const IMAGE_VERSION: u32 = 5;
+pub const IMAGE_VERSION: u32 = 6;
 /// The most statics of a program.
 pub const STATICS: u32 = 1 << 16;
 /// Index of no constant.
@@ -3021,7 +3076,7 @@ impl Intrinsic {
             600 => "aot-decimal",
             575..=584 => "aot-bigint",
             714 | 756 => "aot-normalize",
-            473..=505 | 590..=592 | 598 | 651..=659 | 731..=739 | 800..=816 | 820..=827 => "aot-buffer",
+            473..=505 | 590..=592 | 598 | 651..=659 | 731..=739 | 800..=817 | 820..=827 => "aot-buffer",
             _ => return None,
         })
     }

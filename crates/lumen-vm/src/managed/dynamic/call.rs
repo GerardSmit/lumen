@@ -1482,6 +1482,10 @@ impl Context {
 
     /// Construct an instance. The result is the only value left in the pack.
     fn construct_pack(&self, class: &Value, args: Vec<Value>, named: Option<&Value>) -> Res<()> {
+        if class.with_function(|f| !f.target.is_nil()) == Some(true) {
+            let (class, args) = self.bound_constructor(class.clone(), args)?;
+            return self.construct_raw(&class, args, named);
+        }
         if class.table_kind() == Some(abi::CLASS) && self.rules().has(Rules::FIELD_ROLES) {
             let meta = self.t_holder(class, abi::CLASS);
             let custom = self.t_guard(class, abi::CLASS) & GUARD_CALL != 0;
@@ -1561,6 +1565,81 @@ impl Context {
             Ok(_) => Ok(object),
             Err(status) => Err(status),
         })
+    }
+
+    /// What constructing the function `class` constructs, and with which arguments, when it is bound.
+    pub(super) fn bound_constructor(&self, mut class: Value, mut args: Vec<Value>) -> Res<(Value, Vec<Value>)> {
+        while let Some((target, first, last)) =
+            class.with_function(|f| (!f.target.is_nil()).then(|| (f.target.clone(), f.arguments.clone(), f.trailing.clone()))).flatten() {
+            if args.try_reserve(first.len() + last.len()).is_err() { return self.exhausted(); }
+            args.splice(0..0, first);
+            args.extend(last);
+            class = target;
+        }
+        Ok((class, args))
+    }
+
+    /// Whether `class` can be constructed.
+    pub(super) fn constructs(&self, class: &Value) -> bool {
+        let mut class = class.clone();
+        while let Some(target) = class.with_function(|f| f.target.clone()).filter(|t| !t.is_nil()) { class = target; }
+        match class.table_kind() {
+            Some(abi::CLASS) => true,
+            Some(_) => [Hook::Construct, Hook::Call].into_iter().any(|h| self.hook(&class, h).is_some()),
+            None => class.with_function(|f| f.index).is_some_and(|index| !self.only_called(index)),
+        }
+    }
+
+    /// Whether nothing constructs the function `index` of the program.
+    pub(super) fn only_called(&self, index: u32) -> bool {
+        self.state().module.functions.get(index as usize).is_some_and(|i| i.flags & abi::ONLY_CALLED != 0)
+    }
+
+    /// Run the function `function` as the construction of `target` on `object`, and give what that makes.
+    fn run_constructor(&self, function: &Value, target: &Value, object: Value, args: Vec<Value>, named: Option<&Value>) -> Res<Value> {
+        let mut all = Vec::new();
+        if all.try_reserve(args.len() + 1).is_err() { return self.exhausted(); }
+        let index = function.with_function(|f| f.index);
+        let method = index.and_then(|i| self.state().module.functions.get(i as usize)).is_some_and(|i| i.flags & abi::METHOD_BODY != 0);
+        if method { all.push(object.clone()); }
+        all.extend(args);
+        let result = self.constructing(target, function, || match named {
+            Some(named) => self.call_keywords(function, all, named),
+            None => self.call_value(function, all),
+        })?;
+        Ok(if self.rules().has(Rules::CONSTRUCTOR_RESULT) && self.replaces_instance(&result) { result } else { object })
+    }
+
+    /// Construct the function `function` for the class `target` that extends it: its body sees that class, and an
+    /// object that inherits from the prototype of that. None for anything else than a function with a body for that.
+    pub(super) fn construct_for(&self, function: &Value, args: &[Value], target: &Value) -> Res<Option<Value>> {
+        let plain = function.with_function(|f| f.target.is_nil() && f.views.is_none());
+        if plain != Some(true) || !self.constructs(function) { return Ok(None); }
+        #[cfg(feature = "aot-fiber")]
+        let _boundary = self.native_boundary();
+        let proto = self.lookup(target, &self.prototype_name()?)?.unwrap_or(Value::NIL);
+        let object = match proto.table_kind() {
+            Some(_) => self.instance_with(target, &proto)?,
+            None => self.instantiate(function)?,
+        };
+        let mut given = Vec::new();
+        if given.try_reserve_exact(args.len()).is_err() { return self.exhausted(); }
+        given.extend(args.iter().cloned());
+        self.run_constructor(function, target, object, given, None).map(Some)
+    }
+
+    /// What constructing `class` with the first of `args` makes, when that is a typed view.
+    fn construct_views(&self, class: &Value, args: impl FnOnce() -> [Value; 3]) -> Option<Res<Value>> {
+        #[cfg(feature = "aot-buffer")]
+        {
+            let views = class.with_function(|f| f.views.clone())??;
+            Some(super::library::make_views(self, views, &args().map(|v| if v.tag() == abi::HOLE { Value::NIL } else { v })))
+        }
+        #[cfg(not(feature = "aot-buffer"))]
+        {
+            let _ = (class, args);
+            None
+        }
     }
 
     /// Enter the construction of `R(a)` with the `count` arguments from `a + 1` for compiled code
@@ -1653,18 +1732,14 @@ impl Context {
             };
             self.set_pack(vec![object]);
             return Ok(());
+        } else if let Some(made) = self.construct_views(class, || [0, 1, 2].map(|i| args.get(i).cloned().unwrap_or_default())) {
+            made?
         } else if let Some(index) = class.with_function(|f| f.index) {
-            let method = self.state().module.functions.get(index as usize).is_some_and(|i| i.flags & abi::METHOD_BODY != 0);
+            if self.only_called(index) {
+                return self.raise_with(abi::NOT_CALLABLE, abi::MSG_CONSTRUCT, vec![self.kind_name(class)]);
+            }
             let object = self.instantiate(class)?;
-            let mut all = Vec::new();
-            if all.try_reserve(args.len() + 1).is_err() { return self.exhausted(); }
-            if method { all.push(object.clone()); }
-            all.extend(args);
-            let result = self.constructing(class, class, || match named {
-                Some(named) => self.call_keywords(class, all, named),
-                None => self.call_value(class, all),
-            })?;
-            if self.rules().has(Rules::CONSTRUCTOR_RESULT) && self.replaces_instance(&result) { result } else { object }
+            self.run_constructor(class, class, object, args, named)?
         } else if class.tag() == abi::NATIVE {
             self.call_value(class, args)?
         } else {
@@ -2028,6 +2103,10 @@ service! {
         let class = r.get(a);
         ctx.mark_site(a, 2);
         if let Some(made) = ctx.construct_known(&r, a, b.saturating_sub(1), &class) {
+            r.set(a, made?);
+            return Ok(());
+        }
+        if let Some(made) = ctx.construct_views(&class, || [1, 2, 3].map(|i| if i < b { r.get(a + i) } else { Value::NIL })) {
             r.set(a, made?);
             return Ok(());
         }

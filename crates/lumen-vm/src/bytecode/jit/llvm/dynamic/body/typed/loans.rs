@@ -5,6 +5,7 @@
 //!
 //! [`Typed::plan`] alone decides what an operation does to loans. The analysis and the lowering both follow it.
 use super::*;
+use super::paths::{Facts, Reading};
 use super::super::{borrowed, direct};
 
 pub(super) type Loans = BTreeSet<u32>;
@@ -52,10 +53,22 @@ impl Typed {
                 ir::Op::GetField { .. } => (around.fields)(pc) && !self.counts.contains(&pc),
                 ir::Op::SetField { .. } => (around.fields)(pc) && super::fields::replaces(f, pc),
                 ir::Op::GetIndex { .. } => self.elements.contains_key(&pc) && pc + 1 < f.code.len(),
-                ir::Op::Branch { .. } => true,
+                ir::Op::Branch { .. } | ir::Op::Truth { .. } | ir::Op::GetCapture { .. } | ir::Op::GetCapturedCell { .. } | ir::Op::CaptureOf { .. }
+                | ir::Op::GetStatic { unset: false, .. } | ir::Op::GetCell { unset: false, .. } | ir::Op::Const { value: Const::Text(_), .. } => true,
                 _ => false,
             }
         }).collect();
+        let alone = |pc: &usize| (around.windows)(*pc).is_empty() && self.acts.get(pc).is_some_and(|a| a.len() == 1);
+        self.quiet = (0..f.code.len()).filter(alone).filter(|&pc| {
+            let same = |op: &ir::Compare| matches!(op, ir::Compare::Strict | ir::Compare::Same);
+            match &f.code[pc].op {
+                ir::Op::IsClosure { .. } | ir::Op::StepsPlainly { .. } => true,
+                ir::Op::Compare { op, .. } | ir::Op::BranchCompare { op, .. } => same(op) && (around.warm)(pc),
+                _ => false,
+            }
+        }).collect();
+        self.lengths = self.counts.iter().copied().filter(alone)
+            .filter(|&pc| (around.warm)(pc) && matches!(f.code[pc].op, ir::Op::GetField { .. } | ir::Op::Length { .. })).collect();
         self.find_fields(f);
         self.busy = (0..f.code.len()).filter(|&pc| !(around.windows)(pc).is_empty()).collect();
         // Control comes there from the general body, too, which has owners in registers.
@@ -65,34 +78,39 @@ impl Typed {
         let mut held = BTreeMap::from([(first, (0..f.regs).map(|r| r < inputs).collect::<Vec<bool>>())]);
         let mut loans = BTreeMap::from([(first, Loans::new())]);
         let mut shapes = BTreeMap::from([(first, Loans::new())]);
+        let mut facts = BTreeMap::from([(first, Facts::new())]);
         let mut work = BTreeSet::from([first]);
         while let Some(node) = work.pop_first() {
             let (state, pc) = (self.nodes[&node].0, node.1);
             let Some(entering) = self.states.get(&node) else { continue };
             let (mut regs, mut row, mut lent) = (entering.clone(), held[&node].clone(), loans[&node].clone());
             let mut shaped = shapes[&node].clone();
+            let mut known = facts[&node].clone();
             let (mut edges, mut live, mut committed) = (Vec::new(), true, false);
             // A window sees the registers of the activation alone.
-            for to in (around.windows)(pc) { edges.push(((state, to), vec![true; f.regs], Loans::new(), Loans::new())); }
-            if !(around.windows)(pc).is_empty() { give(&mut lent, &mut row); shaped.clear(); }
+            for to in (around.windows)(pc) { edges.push(((state, to), vec![true; f.regs], Loans::new(), Loans::new(), Facts::new())); }
+            if !(around.windows)(pc).is_empty() { give(&mut lent, &mut row); shaped.clear(); known.clear(); }
             let policy = self.policy_at(pc);
             for act in &self.acts[&pc] {
                 let before = regs.clone();
                 let native = policy.apply(act, &mut regs, &self.live[&pc], &mut committed, &|r| self.clean.at(pc, r as usize)).is_some();
                 let plan = self.plan(node, act, &before, native, &row, &lent);
                 self.follow(plan, act, &before, &regs, native, &mut row, &mut lent);
-                self.follow_shapes(plan, act, pc, &before, native, &mut shaped);
-                edges.extend(target(act).map(|to| ((state, to), row.clone(), lent.clone(), shaped.clone())));
+                let reading = self.reading(f, pc, &before, &known);
+                self.follow_paths(f, plan, act, pc, &before, reading, &mut known);
+                self.follow_shapes(plan, act, pc, &before, native, reading, &mut shaped);
+                edges.extend(target(act).map(|to| ((state, to), row.clone(), lent.clone(), shaped.clone(), known.clone())));
                 if matches!(act, Act::Goto(_) | Act::Return(_) | Act::Leave(_)) { live = false; break; }
             }
-            if live && self.acts.contains_key(&(pc + 1)) { edges.push(((state, pc + 1), row, lent, shaped)); }
-            for (to, row, mut lent, mut shaped) in edges {
+            if live && self.acts.contains_key(&(pc + 1)) { edges.push(((state, pc + 1), row, lent, shaped, known)); }
+            for (to, row, mut lent, mut shaped, mut known) in edges {
                 if Some(to) == self.end || !self.states.contains_key(&to) { continue; }
                 let Some(live) = self.live.get(&to.1) else { continue };
                 lent.retain(|r| live.contains(r));
-                shaped.retain(|r| live.contains(r));
+                shaped.retain(|&known| live.contains(&self.object_of(known)));
                 let mut row = row;
-                if heads.contains(&to.1) { shaped.clear(); }
+                self.keep_paths(&mut known, live);
+                if heads.contains(&to.1) { shaped.clear(); known.clear(); }
                 if heads.contains(&to.1) { for r in std::mem::take(&mut lent) { row[r as usize] = true; } }
                 let mut changed = false;
                 match (held.get_mut(&to), loans.get_mut(&to)) {
@@ -110,14 +128,19 @@ impl Typed {
                     Some(all) => { let size = all.len(); all.retain(|r| shaped.contains(r)); changed |= all.len() != size; }
                     None => { shapes.insert(to, shaped); }
                 }
+                match facts.get_mut(&to) {
+                    Some(all) => { let size = all.len(); all.retain(|fact| known.contains(fact)); changed |= all.len() != size; }
+                    None => { facts.insert(to, known); }
+                }
                 if changed { work.insert(to); }
             }
         }
         // The nodes that may leave for the general body.
         for (&node, regs) in &self.states {
-            if self.straight.contains(&node.1) && self.reads_straight(node.1, regs) { self.falls_back.insert(node); }
+            let text = matches!(self.acts[&node.1][..], [Act::Set(..)]);
+            if !text && self.straight.contains(&node.1) && self.reads_straight(node.1, regs) || self.lengths.contains(&node.1) { self.falls_back.insert(node); }
         }
-        (self.held, self.loans, self.shapes) = (held, loans, shapes);
+        (self.held, self.loans, self.shapes, self.facts) = (held, loans, shapes, facts);
         self.lends = true;
     }
 
@@ -129,8 +152,8 @@ impl Typed {
         }
         match &self.acts[&pc][0] {
             Act::Effect { .. } => self.elements.get(&pc).is_none_or(|(_, key)| before.get(key).copied().is_some_and(numeric)),
-            Act::Lookup { receiver: None, .. } => true,
-            Act::If { test, .. } => before.get(test).is_none(),
+            Act::Lookup { receiver: None, .. } | Act::Upvalue(..) | Act::GetCell(..) | Act::Set(..) => true,
+            Act::If { test, .. } | Act::Truth { src: test, .. } => before.get(test).is_none(),
             _ => false,
         }
     }
@@ -148,7 +171,7 @@ impl Typed {
                 return if before.get(src) == Some(&Kind::Num) { Plan::Keep } else { Plan::Late };
             }
             let Some(dst) = uses(act, before, false).and_then(|u| u.writes.first().copied()) else { return Plan::End };
-            return match (self.expected.contains(&pc), free(dst)) {
+            return match (self.expected.contains(&pc) || matches!(act, Act::Truth { .. }), free(dst)) {
                 (true, true) => Plan::Keep,
                 (true, false) => Plan::Late,
                 (false, true) => Plan::Lend(dst),
@@ -163,7 +186,20 @@ impl Typed {
             Act::Copy(to, from) if single && lent.contains(from) && free(*to) && to != from => return Plan::Share(*to, *from),
             _ => {}
         }
-        let Some(u) = uses(act, before, false).filter(|u| single && unread(&u.reads)) else { return Plan::End };
+        let Some(u) = uses(act, before, false).filter(|_| single) else { return Plan::End };
+        if !native && (self.quiet.contains(&pc) || self.lengths.contains(&pc)) {
+            // A handler goes on in the general body, which finds no loans.
+            let unseen = self.nodes[&node].1.iter().all(|pad| lent.iter().all(|r| !self.live[pad].contains(r)));
+            let apart = u.writes.iter().all(|r| free(*r) && !(u.reads.contains(r) && lent.contains(r)));
+            return if unseen && apart { Plan::Keep } else { Plan::End };
+        }
+        // Numbers are read from loans as they are from registers, and so is what holds an element.
+        let reads = match act {
+            Act::Index { key, value, store, .. } if native => unread(&[*key]) && !(*store && lent.contains(value)),
+            Act::Arith(..) | Act::Cmp(..) | Act::IfCmp { .. } | Act::Step(..) | Act::Invert(..) | Act::Library { .. } if native => true,
+            _ => unread(&u.reads),
+        };
+        if !reads { return Plan::End; }
         if native {
             // A store of a number replaces a number.
             return if u.writes.iter().all(|&r| free(r)) { Plan::Keep } else { Plan::Late };
@@ -182,6 +218,10 @@ impl Typed {
         match uses(act, before, false) {
             None => row.fill(true),
             Some(u) => {
+                // What was read as a number is one in a machine register from here on.
+                for r in &u.reads {
+                    if native && after.get(r).is_some_and(|k| k.ty().is_some()) && lent.remove(r) { row[*r as usize] = false; }
+                }
                 let straight = matches!(plan, Plan::Lend(_) | Plan::LendLate(_) | Plan::Share(..));
                 for r in u.writes {
                     lent.remove(&r);
@@ -215,12 +255,18 @@ impl Typed {
 }
 
 impl Lower<'_, '_, '_> {
-    /// Carry out what has one way only, see [`Typed::reads_straight`]. With `had` the object of the field is known.
-    pub(super) fn straight(&mut self, t: &Typed, act: &Act, before: &Regs, had: bool, bail: Block, skipped: &mut BTreeSet<u32>) -> Result<(), String> {
+    /// Carry out what has one way only, see [`Typed::reads_straight`]. `had` is what is known of the object of the field.
+    pub(super) fn straight(&mut self, t: &Typed, act: &Act, before: &Regs, (had, reading): (super::fields::Had, Reading), bail: Block, skipped: &mut BTreeSet<u32>) -> Result<(), String> {
         if let Some(&(on, Some(src))) = t.fields.get(&self.pc) { return self.straight_store(t, (on, src), before, had, bail); }
         if let Act::If { test, when, to } = act {
             let v = self.straight_truth(*test, bail)?;
             return self.branch(v, *when, *to);
+        }
+        if let Act::Truth { dst, src, negate } = act {
+            let v = self.straight_truth(*src, bail)?;
+            if self.overlay()?.late { let live = &t.live[&self.pc]; self.give_owners(|r| live.contains(&r))?; }
+            let v = if *negate { self.b.unary(UnaryOp::Eqz, v) } else { v };
+            return self.store_flag(*dst, v);
         }
         let dst = uses(act, before, false).and_then(|u| u.writes.first().copied()).ok_or("a read without a result")?;
         let number = t.expected.contains(&self.pc);
@@ -230,10 +276,16 @@ impl Lower<'_, '_, '_> {
             let index = index_word(&mut self.b, (key, kind), bail);
             let index = self.element_position(index, self.rules.index(), bail);
             self.element_word(on, index, number, bail)?
+        } else if let Some(word) = self.held_word(number, bail)? {
+            word
+        } else if let Some((id, true)) = reading {
+            self.path_word(id, number, bail)?
         } else {
             let &(on, _) = t.fields.get(&self.pc).ok_or("no field read")?;
-            let at = self.straight_slot(on, had, false, bail)?;
-            self.present_word(at, number, bail)
+            let at = self.straight_slot(on, had, t.places.get(&self.pc).copied(), false, bail)?;
+            let word = self.present_word(at, number, bail);
+            if let Some((id, _)) = reading { self.keep_path(id, word, number, bail)?; }
+            word
         };
         self.overlay()?.whole.remove(&dst);
         if self.overlay()?.late { let live = &t.live[&self.pc]; self.give_owners(|r| live.contains(&r))?; }
@@ -243,9 +295,65 @@ impl Lower<'_, '_, '_> {
             self.vacate(dst)?;
             skipped.insert(dst);
         }
-        if number { self.numbers(bail)?.set(dst, word.0, Type::F64); return Ok(()); }
+        if number {
+            self.overlay()?.lent.remove(&dst);
+            self.numbers(bail)?.set(dst, word.0, Type::F64);
+            return Ok(());
+        }
         self.lend(dst, word)
     }
+
+    /// What the current instruction reads of a variable, a capture or a constant, as [`Self::present_word`] gives it.
+    /// Whoever holds that lives as long as this function runs, or is in a register. None for other instructions.
+    fn held_word(&mut self, number: bool, bail: Block) -> Result<Option<(Value, Value)>, String> {
+        let f = self.f;
+        let (at, index) = match &f.code[self.pc].op {
+            ir::Op::Const { value: value @ Const::Text(_), .. } => {
+                let k = self.build.pool.add(value);
+                return Ok(Some(match super::super::super::image::inline_text(&self.build.sets, value, k) {
+                    Some(word) => (self.b.iconst(Type::I64, (u64::from(word.aux) << 32 | u64::from(word.tag)) as i64), self.b.iconst(Type::I64, word.bits as i64)),
+                    None => {
+                        let at = borrowed::constant_at(&mut self.b, self.ctx, k);
+                        (self.b.load(MemKind::I64, at, abi::TAG_OFFSET as i32), self.b.load(MemKind::I64, at, abi::BITS_OFFSET as i32))
+                    }
+                }));
+            }
+            ir::Op::GetCapture { index, .. } => (self.capture(*index as u32, bail), None),
+            ir::Op::GetCapturedCell { index, .. } => (self.captured_cell(*index as u32, bail), Some(*index as u32)),
+            ir::Op::GetStatic { index, .. } => { let index = (*index | ir::STATIC) as u32; (self.captured_cell(index, bail), Some(index)) }
+            ir::Op::GetCell { cell, .. } => {
+                let view = self.view(*cell as u32, bail);
+                (self.cell_at(view, bail), None)
+            }
+            ir::Op::CaptureOf { closure, index, .. } => {
+                let bits = self.bits(MemKind::I64, *closure as u32);
+                let data = borrowed::known_closure(&mut self.b, bits);
+                (borrowed::word(&mut self.b, data, *index as u32), None)
+            }
+            _ => return Ok(None),
+        };
+        if number && index.and_then(|index| self.cell_tag(index)) == Some(abi::NUM) {
+            let v = self.b.load(MemKind::F64, at, abi::BITS_OFFSET as i32);
+            return Ok(Some((v, v)));
+        }
+        Ok(Some(self.present_word(at, number, bail)))
+    }
+
+    /// Give the loans among `regs` owners in their registers, whose slots are empty, for an operation that looks there.
+    /// [`Self::take_back`] ends that. Answers with which these are.
+    pub(in super::super) fn lay_out(&mut self, regs: [u32; 2]) -> Vec<u32> {
+        let mut out = Vec::new();
+        for r in regs {
+            let Some((head, bits)) = self.loan(r).filter(|_| !out.contains(&r)) else { continue };
+            let tag = self.b.convert(ConvOp::Wrap, Type::I32, head);
+            direct::retain(&mut self.b, tag, bits);
+            self.put_word(r, head, bits);
+            out.push(r);
+        }
+        out
+    }
+
+    pub(in super::super) fn take_back(&mut self, regs: Vec<u32>) -> Result<(), String> { regs.into_iter().try_for_each(|r| self.vacate(r)) }
 
     /// The two halves of the word at an address, or the number in it twice. Control goes to `bail` for a hole, and for
     /// anything else than the number.
@@ -310,5 +418,76 @@ impl Lower<'_, '_, '_> {
         borrowed::truth_of(&mut self.b, (tag, aux, bits), &self.build.ir.library, self.rules, out, bail);
         self.b.switch_to_block(out);
         Ok(self.b.block_params(out)[0])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use super::super::fields::tests::{read, typed};
+    use crate::ir::{Builder, Op};
+
+    /// The loans of register `r` before each instruction, for a function that has one capture.
+    fn lent(r: usize, code: impl FnOnce(&mut Builder)) -> Vec<usize> {
+        let (t, start, m) = typed(|b| { b.function().captures = 1; code(b); });
+        (0..m.functions[0].code.len()).filter(|&pc| t.loans.get(&(start, pc)).is_some_and(|lent| lent.contains(&(r as u32)))).collect()
+    }
+
+    #[test]
+    fn what_looks_at_loans_only_leaves_them() {
+        // Registers 0 and 1 are the parameters.
+        let same = |b: &mut Builder, op: ir::Compare| {
+            let r = b.regs(4);
+            read(b, r, 0, "a");
+            b.emit(Op::GetCapture { dst: r + 1, index: 0 });
+            b.constant(r + 2, Const::text("a longer name"));
+            b.compare(r + 3, op, r, r + 2);
+            b.ret([r, r + 1, r + 3]);
+        };
+        assert_eq!(lent(2, |b| same(b, ir::Compare::Strict)), [1, 2, 3, 4]);
+        assert_eq!(lent(3, |b| same(b, ir::Compare::Strict)), [2, 3, 4]);
+        assert_eq!(lent(4, |b| same(b, ir::Compare::Strict)), [3]);
+        // This one can run a function of an object.
+        assert_eq!(lent(2, |b| same(b, ir::Compare::Eq)), [1, 2, 3]);
+        assert_eq!(lent(2, |b| {
+            let r = b.regs(2);
+            read(b, r, 0, "a");
+            b.emit(Op::Truth { dst: r + 1, src: r, negate: true });
+            b.ret([r, r + 1]);
+        }), [1, 2]);
+    }
+
+    #[test]
+    fn a_container_that_is_a_loan_is_read_by_position() {
+        assert_eq!(lent(3, |b| {
+            let r = b.regs(4);
+            b.constant(r, Const::Num(0.0));
+            b.emit(Op::GetCapture { dst: r + 1, index: 0 });
+            b.emit(Op::GetIndex { dst: r + 2, on: r + 1, key: r });
+            b.binary(r + 3, ir::Arith::Sub, r + 2, r);
+            b.ret([r + 1, r + 3]);
+        }), [2, 3, 4]);
+    }
+
+    #[test]
+    fn what_can_let_go_of_the_value_ends_its_loan() {
+        assert_eq!(lent(2, |b| {
+            let r = b.regs(1);
+            b.emit(Op::GetCapturedCell { dst: r, index: 0 });
+            b.emit(Op::SetCapturedCell { index: 0, src: 1 });
+            b.ret([r]);
+        }), Vec::<usize>::new(), "a variable that holds numbers is read as one");
+        assert_eq!(lent(2, |b| {
+            let r = b.regs(1);
+            b.emit(Op::GetCapture { dst: r, index: 0 });
+            b.emit(Op::SetCapturedCell { index: 0, src: 1 });
+            b.ret([r]);
+        }), [1]);
+        assert_eq!(lent(2, |b| {
+            let r = b.regs(2);
+            b.emit(Op::GetCapture { dst: r, index: 0 });
+            b.call(r + 1, 1, [0]);
+            b.ret([r, r + 1]);
+        }), [1]);
     }
 }

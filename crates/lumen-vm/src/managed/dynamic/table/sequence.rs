@@ -177,7 +177,7 @@ impl Context {
         const MOST: usize = 8;
         if count > MOST || self.rules().has(Rules::ITERATES_PAIRS) { return false; }
         let on = r.get(src);
-        if !matches!(on.table_kind(), Some(abi::LIST | abi::TUPLE)) || self.hook(&on, Hook::Iterate).is_some() { return false; }
+        if !matches!(on.table_kind(), Some(abi::LIST | abi::TUPLE)) || !self.steps_plainly(&on) { return false; }
         // A register can hold the last reference to the source or to an element.
         let mut values: [Value; MOST] = core::array::from_fn(|_| Value::NIL);
         let sparse = self.rules().has(Rules::SPARSE_LISTS);

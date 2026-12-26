@@ -254,7 +254,7 @@ fn reads(op: &mut Op, f: &mut dyn FnMut(&mut Reg)) {
     match op {
         Op::Copy { src, .. } | Op::Negate { src, .. } | Op::Invert { src, .. } | Op::Truth { src, .. } | Op::IsKind { src, .. }
         | Op::Convert { src, .. } | Op::Increment { src, .. } | Op::Length { src, .. } | Op::NewCell { src, .. } | Op::SetCapturedCell { src, .. } | Op::SetStatic { src, .. }
-        | Op::SetGlobal { src, .. } | Op::IsClosure { src, .. } | Op::GetPrototype { src, .. } => f(src),
+        | Op::SetGlobal { src, .. } | Op::IsClosure { src, .. } | Op::StepsPlainly { src, .. } | Op::GetPrototype { src, .. } => f(src),
         Op::GetCell { cell, .. } => f(cell),
         Op::CaptureOf { closure, .. } => f(closure),
         Op::Branch { test, .. } | Op::BranchNil { test, .. } => f(test),
@@ -451,7 +451,7 @@ fn result(op: &mut Op) -> Option<&mut Reg> {
         | Op::Closure { dst, .. } | Op::GetGlobal { dst, .. } | Op::Binary { dst, .. } | Op::Negate { dst, .. } | Op::Invert { dst, .. } | Op::Truth { dst, .. }
         | Op::Compare { dst, .. } | Op::IsKind { dst, .. } | Op::RunsNative { dst, .. } | Op::Convert { dst, .. } | Op::Increment { dst, .. } | Op::Length { dst, .. }
         | Op::Concat { dst, .. } | Op::GetIndex { dst, .. } | Op::GetField { dst, .. } | Op::New { dst, .. } | Op::NewSized { dst, .. } | Op::Library { dst, .. }
-        | Op::IsClosure { dst, .. } | Op::Intact { dst } | Op::CaptureOf { dst, .. } | Op::FindAccessor { dst, .. } | Op::HasAccessor { dst, .. } | Op::FindInitializer { dst, .. } | Op::Construct { dst, .. }
+        | Op::IsClosure { dst, .. } | Op::StepsPlainly { dst, .. } | Op::Intact { dst } | Op::CaptureOf { dst, .. } | Op::FindAccessor { dst, .. } | Op::HasAccessor { dst, .. } | Op::FindInitializer { dst, .. } | Op::Construct { dst, .. }
         | Op::Call { results: Results::To { first: dst, count: 1 }, .. } => Some(dst),
         _ => None,
     }

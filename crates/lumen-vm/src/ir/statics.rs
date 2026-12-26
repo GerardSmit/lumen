@@ -95,6 +95,8 @@ fn variables(m: &Module, settled: &Settled) -> BTreeMap<usize, Variable> {
             &[(id, pc, _)] if runs_once(id, pc) && !emptied.contains(&variable) => Some((id, pc)),
             _ => None,
         };
+        // The store can go through another register with the cell.
+        let here = |pc: usize| matches!(f.code[pc].op, Op::NewCell { dst: cell, .. } | Op::SetCell { cell, .. } if cell == r);
         let empty = settled.empties(home, birth);
         let unseen = empty && (settled.filled(home, birth)
             || first(f, birth, r).is_some_and(|pc| runs_once(home, pc) && !settled.empties(home, pc) && follows(f, birth, pc)));
@@ -105,7 +107,7 @@ fn variables(m: &Module, settled: &Settled) -> BTreeMap<usize, Variable> {
             unseen,
             full: present && (!empty || unseen) && !emptied.contains(&variable),
             once: single.is_some() && !nil,
-            kept: single.filter(|&(id, pc)| present && id == home && follows(f, birth, pc) && !cleared(f, r)).map(|(_, pc)| (home, r, pc)),
+            kept: single.filter(|&(id, pc)| present && id == home && here(pc) && follows(f, birth, pc) && !cleared(f, r)).map(|(_, pc)| (home, r, pc)),
         });
     }
     out
@@ -134,8 +136,13 @@ fn again(f: &Function) -> Vec<bool> {
     out
 }
 
+/// Whether something but the operations on its variable writes the register. A copy of the cell back to it goes.
 fn cleared(f: &Function, r: Reg) -> bool {
-    f.code.iter().any(|i| matches!(i.op, Op::Clear { first, count } if (first..first + count).contains(&r)))
+    f.code.iter().any(|i| {
+        let mut written = false;
+        if !matches!(i.op, Op::NewCell { .. } | Op::Copy { .. }) { i.op.visit(&mut |x, writes| written |= writes && x == r); }
+        written
+    })
 }
 
 /// The functions that run at most once: those that start the program, and one whose only closure such a function makes,
@@ -212,6 +219,8 @@ fn function(f: &mut Function, id: FuncId, settled: &Settled, all: &BTreeMap<usiz
                 Some(v) => read(v, dst, unset),
                 None => op,
             },
+            // The cell is in several registers, and no longer in any.
+            Op::Copy { dst, .. } if register(dst).is_some() => return,
             Op::GetCapturedCell { dst, index } => match capture(id, index) {
                 Some(v) => read(v, dst, false),
                 None => Op::GetCapturedCell { dst, index: place(index) },
@@ -356,6 +365,71 @@ mod tests {
         assert_eq!(m.statics, 1, "{m}");
         assert!(m.functions[3].code.iter().any(|i| matches!(i.op, Op::GetStatic { dst, .. } if dst == y)), "{m}");
         assert!(!m.functions[3].code.iter().any(|i| matches!(i.op, Op::Copy { src, .. } if src == x)), "{m}");
+    }
+
+    #[test]
+    fn a_cell_in_several_registers_is_one_variable() {
+        // The store goes by the register of the cell, or by a copy of it.
+        for through in [false, true] {
+            let m = run(program(|b| {
+                let (_, x) = cell(b, Const::Nil);
+                let (same, y, z) = (b.reg(), b.reg(), b.reg());
+                b.copy(same, x);
+                library(b);
+                set(b, if through { same } else { x });
+                user(b, same);
+                b.emit(Op::GetCell { dst: y, cell: same, unset: false });
+                b.set_global("y", y);
+                b.emit(Op::Release { src: same });
+                b.emit(Op::GetCell { dst: z, cell: x, unset: false });
+                b.set_global("z", z);
+            }, reads));
+            assert_eq!((m.statics, m.functions[2].captures), (1, 0), "{m}");
+            assert_eq!(count(&m, |op| matches!(op, Op::NewCell { .. } | Op::SetCell { .. } | Op::GetCell { .. })), 0, "{m}");
+            // Only the register that the store went by keeps the value.
+            assert_eq!(count(&m, |op| matches!(op, Op::GetStatic { .. })), if through { 3 } else { 2 }, "{m}");
+        }
+        // Whoever gets the cell itself can do anything with it.
+        untouched(program(|b| {
+            let (_, x) = cell(b, Const::Nil);
+            let same = b.reg();
+            b.copy(same, x);
+            user(b, x);
+            b.set_global("same", same);
+        }, reads));
+    }
+
+    #[test]
+    fn a_capture_through_copies_reaches_the_original_cell_and_its_other_copies() {
+        for escapes in [false, true] {
+            let m = run(program(|b| {
+                let (_, x) = cell(b, Const::Hole);
+                let (first, last, other) = (b.reg(), b.reg(), b.reg());
+                b.copy(first, x);
+                b.copy(last, first);
+                b.copy(other, x);
+                set(b, other);
+                user(b, last);
+                if escapes { b.set_global("alias", other); }
+            }, reads));
+            assert_eq!(m.statics, usize::from(!escapes), "{m}");
+            assert_eq!(m.functions[2].captures, usize::from(escapes), "{m}");
+        }
+    }
+
+    #[test]
+    fn a_register_that_loses_the_value_does_not_keep_it() {
+        let m = run(program(|b| {
+            let (_, x) = cell(b, Const::Nil);
+            library(b);
+            set(b, x);
+            user(b, x);
+            let y = b.reg();
+            b.emit(Op::GetCell { dst: y, cell: x, unset: false });
+            b.set_global("y", y);
+            b.emit(Op::Release { src: x });
+        }, reads));
+        assert_eq!((m.statics, count(&m, |op| matches!(op, Op::GetStatic { .. }))), (1, 2), "{m}");
     }
 
     #[test]

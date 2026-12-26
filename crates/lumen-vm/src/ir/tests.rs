@@ -151,7 +151,7 @@ fn every_operation_lowers() {
         Op::Instance { dst: 0, init: 2, class: 0, asks: false }, Op::Instance { dst: 1, init: 2, class: 0, asks: true }, Op::FindInitializer { dst: 1, class: 1, member: name() },
         Op::HasAccessor { dst: 0, on: 1, name: name(), setter: false, function: 1 }, Op::SetGlobal { name: name(), src: 0 }, Op::HasAccessor { dst: 1, on: 1, name: name(), setter: true, function: 0 }, Op::SetGlobal { name: name(), src: 1 }, Op::FindAccessor { dst: 1, on: 1, name: name(), setter: false }, Op::FindAccessor { dst: 0, on: 1, name: name(), setter: true },
         Op::Varargs { results: Results::To { first: 1, count: 2 } }, Op::RestList { dst: 0, tuple: true }, Op::ArgCount { dst: 0 }, Op::RestCount { dst: 0 },
-        Op::Intact { dst: 0 }, Op::IsClosure { dst: 0, src: 1, function: 0 }, Op::CaptureOf { dst: 0, closure: 1, function: 0, index: 1, cell: true },
+        Op::Intact { dst: 0 }, Op::IsClosure { dst: 0, src: 1, function: 0 }, Op::StepsPlainly { dst: 0, src: 1 }, Op::CaptureOf { dst: 0, closure: 1, function: 0, index: 1, cell: true },
         Op::Iterate { dst: 0, src: 1, over: Over::Pairs }, Op::Next { dst: 1, iterator: 0, has: 2 }, Op::Unpack { first: 1, count: 3, src: 0, how: Spread::Rest(1) },
         Op::CloseIterator { iterator: 0, result: Some((1, 2)) }, Op::Yield { values: Args::one(0), results: Results::one(1) }, Op::Await { dst: 0, src: 1 }, Op::Delegate { dst: 0, src: 1 },
         Op::Increment { dst: 0, src: 1, by: -1 }, Op::Increment { dst: 2, src: 2, by: 1 }, Op::Define { on: 0, key: 1, src: 2, enumerable: false },
@@ -1653,9 +1653,10 @@ fn a_closure_holding_a_value_leaves_the_numeric_twin_of_its_neighbour() {
 #[test]
 fn services_on_objects_and_names_lower() {
     use Intrinsic as I;
-    let services: [(I, usize); 11] = [
+    let services: [(I, usize); 13] = [
         (I::ShareElement, 3), (I::ShareStore, 3), (I::HasGlobal, 1), (I::GetOwn, 2), (I::SetOwn, 3), (I::AddOwn, 3), (I::ToObject, 1),
         (I::GetFieldFor, 3), (I::NameFunction, 2), (I::DeclareFunction, 2), (I::OwnEntry, 2),
+        (I::TextAddend, 1), (I::TypedConstructs, 3),
     ];
     let mut b = Builder::new("f", 3);
     let out = b.regs(services.len());

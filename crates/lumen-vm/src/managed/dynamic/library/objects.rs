@@ -71,15 +71,28 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         I::AllKeys => all_keys(ctx, &subject, &arg(args, 1)),
         I::ConstructList => {
             let items = snapshot(ctx, &arg(args, 1))?;
-            let made = ctx.construct_value(&subject, items)?;
+            let target = args.get(2).filter(|t| !t.is_empty() && !t.same(&subject));
+            let (parent, items) = ctx.bound_constructor(subject, items)?;
+            if let Some(target) = target {
+                if let Some(made) = ctx.construct_for(&parent, &items, target)? { return Ok(made); }
+            }
+            let made = ctx.construct_value(&parent, items)?;
             // What was made for another class than the one that made it.
-            if let Some(target) = args.get(2).filter(|t| !t.is_empty() && !t.same(&subject)) {
+            if let Some(target) = target {
                 let proto = ctx.field(target, &ctx.new_text("prototype")?)?;
+                #[cfg(feature = "aot-buffer")]
+                if !proto.is_empty() && ctx.typed_inherit(&made, &proto) { return Ok(made); }
+                #[cfg(feature = "aot-fiber")]
+                if !proto.is_empty() && ctx.fiber_inherit(&made, &proto)? { return Ok(made); }
                 if !proto.is_empty() { ctx.t_set_prototype(&made, proto)?; }
             }
             Ok(made)
         }
         I::Globals => Ok(ctx.state().globals.clone()),
+        I::WatchMember => {
+            ctx.watch_member(&subject, &arg(args, 1))?;
+            Ok(Value::NIL)
+        }
         I::Unavailable => ctx.raise(UNSUPPORTED),
         I::ObjectValues => sequence(ctx, own_items(ctx, &subject, 0)?),
         I::ObjectEntries => sequence(ctx, own_items(ctx, &subject, 2)?),
@@ -239,7 +252,7 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         }
         I::HasAttribute => Ok(Value::bool(ctx.has_attribute(&subject, &arg(args, 1))?)),
         I::DeleteAttribute => {
-            if ctx.remove(&subject, &arg(args, 1))?.is_none() && ctx.rules().has(Rules::MISSING_THROWS) {
+            if !ctx.remove_property(&subject, &arg(args, 1))? && ctx.rules().has(Rules::MISSING_THROWS) {
                 return ctx.raise(MISSING);
             }
             Ok(Value::NIL)
@@ -341,14 +354,16 @@ fn implied_key(ctx: &Context, v: &Value, key: &Value) -> Res<bool> {
 }
 
 pub(super) fn get_own(ctx: &Context, on: &Value, key: &Value) -> Res<Value> {
-    match ctx.raw_get(on, key)? {
+    let fields = on.collection_fields();
+    match ctx.raw_get(fields.as_ref().unwrap_or(on), key)? {
         Some(v) => Ok(unhole(v)),
         None => ctx.detail(abi::TYPE, "the object does not have this member"),
     }
 }
 
 pub(super) fn set_own(ctx: &Context, on: &Value, key: &Value, value: Value) -> Res<Value> {
-    if !ctx.t_replace_own(on, key, value)? { return ctx.detail(abi::TYPE, "the object does not have this member"); }
+    let fields = on.collection_fields();
+    if !ctx.t_replace_own(fields.as_ref().unwrap_or(on), key, value)? { return ctx.detail(abi::TYPE, "the object does not have this member"); }
     Ok(Value::NIL)
 }
 
@@ -440,6 +455,21 @@ mod tests {
         Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
             .with(Rules::TEXT_KEYS).with(Rules::FIELDS_ARE_KEYS).with(Rules::PROTOTYPE_FIELD).with(Rules::DOUBLE_NUMBERS)
             .with(Rules::SPARSE_LISTS).with(Rules::PRIMITIVE_KEYS)
+    }
+
+    #[test]
+    fn ordered_keys_do_not_read_accessors_or_show_collection_entries() {
+        with_names(rules().with(Rules::COLLECTION_FIELDS), &["name", "3", "entry"], |ctx| {
+            let map = ctx.intrinsic(Intrinsic::MapFrom, Vec::new()).unwrap();
+            ctx.raw_set(&map, ctx.constant(2).clone(), Value::int(9)).unwrap();
+            for on in [map, ctx.new_table(Table::new(abi::OBJECT)).unwrap()] {
+                ctx.t_accessors(&on, ctx.constant(0), Some(Value::NIL), None).unwrap();
+                ctx.set_field(&on, ctx.constant(1), Value::int(7)).unwrap();
+                for keys in [own_items(ctx, &on, 1).unwrap(), ctx.every_key(&on).unwrap()] {
+                    assert_eq!(keys.iter().map(|k| ctx.display(k, false).unwrap()).collect::<Vec<_>>(), ["3", "name"]);
+                }
+            }
+        });
     }
 
     #[test]

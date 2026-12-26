@@ -93,6 +93,7 @@ pub(super) fn define(
             },
             abi,
             regions: Regions::of(api, module.context),
+            weights: Weights::of(api, module.context),
             little: module.little_endian(),
             locals: &module.locals,
         };
@@ -178,12 +179,33 @@ pub(super) fn declare(module: &Module, symbol: &CString, sig: &Signature, abi: &
     }
 }
 
+/// Branch hints for the two possible positions of a cold successor.
+struct Weights {
+    kind: u32,
+    cold: [Val; 2],
+}
+
+impl Weights {
+    // SAFETY: the module's context is alive.
+    unsafe fn of(api: &Api, context: Context) -> Self {
+        let kind = (api.LLVMGetMDKindIDInContext)(context, c"prof".as_ptr(), 4);
+        let tag = (api.LLVMMDStringInContext2)(context, c"branch_weights".as_ptr(), 14);
+        let weight = |n| (api.LLVMValueAsMetadata)((api.LLVMConstInt)((api.LLVMIntTypeInContext)(context, 32), n, 0));
+        let (rare, usual) = (weight(1), weight(100));
+        let cold = [[tag, rare, usual], [tag, usual, rare]].map(|mut operands| {
+            let node = (api.LLVMMDNodeInContext2)(context, operands.as_mut_ptr(), operands.len());
+            (api.LLVMMetadataAsValue)(context, node)
+        });
+        Self { kind, cold }
+    }
+}
+
 /// The alias classes that are apart from each other, as LLVM describes them (`!tbaa`).
 struct Regions {
     kind: u32,
     /// `!invariant.load` and its empty node.
     fixed: (u32, Val),
-    tags: [(AliasClass, Val); 3],
+    tags: [(AliasClass, Val); 5],
 }
 
 impl Regions {
@@ -193,10 +215,14 @@ impl Regions {
         let node = |parts: &mut [Metadata]| (api.LLVMMDNodeInContext2)(context, parts.as_mut_ptr(), parts.len());
         let zero = (api.LLVMValueAsMetadata)((api.LLVMConstInt)((api.LLVMIntTypeInContext)(context, 64), 0, 0));
         let root = node(&mut [text("lumen")]);
-        let tags = [(AliasClass::FRAME, "frame"), (AliasClass::HEAP, "heap"), (AliasClass::OTHER, "other")].map(|(class, name)| {
-            let ty = node(&mut [text(name), root, zero]);
-            (class, (api.LLVMMetadataAsValue)(context, node(&mut [ty, ty, zero])))
-        });
+        let tag = |class, name, above| {
+            let ty = node(&mut [text(name), above, zero]);
+            (ty, (class, (api.LLVMMetadataAsValue)(context, node(&mut [ty, ty, zero]))))
+        };
+        let (heap, all) = tag(AliasClass::HEAP, "heap", root);
+        // Each of these overlaps the heap as a whole, and not the other one.
+        let parts = [(AliasClass::OBJECTS, "objects"), (AliasClass::BYTES, "bytes")].map(|(class, name)| tag(class, name, heap).1);
+        let tags = [tag(AliasClass::FRAME, "frame", root).1, all, tag(AliasClass::OTHER, "other", root).1, parts[0], parts[1]];
         let fixed = ((api.LLVMGetMDKindIDInContext)(context, c"invariant.load".as_ptr(), 14), (api.LLVMMetadataAsValue)(context, node(&mut [])));
         Self { kind: (api.LLVMGetMDKindIDInContext)(context, c"tbaa".as_ptr(), 4), fixed, tags }
     }
@@ -224,6 +250,7 @@ struct Lower<'a> {
     contract: &'a super::contract::Contract,
     abi: &'a Abi,
     regions: Regions,
+    weights: Weights,
     /// See [`Module::little_endian`].
     little: bool,
     locals: &'a std::collections::BTreeMap<u32, (Signature, Abi)>,
@@ -756,12 +783,17 @@ impl Lower<'_> {
                 ref else_,
                 ..
             } => {
-                (api.LLVMBuildCondBr)(
+                let branch = (api.LLVMBuildCondBr)(
                     b,
                     self.condition(cond),
                     self.blocks[then.block.index()],
                     self.blocks[else_.block.index()],
                 );
+                let first = self.f.blocks[then.block.index()].cold;
+                let second = self.f.blocks[else_.block.index()].cold;
+                if first != second {
+                    (api.LLVMSetMetadata)(branch, self.weights.kind, self.weights.cold[usize::from(second)]);
+                }
                 return Ok(());
             }
             BrTable {

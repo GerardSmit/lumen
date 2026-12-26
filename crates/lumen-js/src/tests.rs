@@ -5873,6 +5873,27 @@ fn jit_inlines_captures_virtual_arguments_and_calls_activations_directly() {
 }
 
 #[test]
+fn spreading_text_observes_the_iterator_and_its_next() {
+    let src = r#"
+        const key = Symbol.iterator, make = String.prototype[key];
+        const p = Object.getPrototypeOf(''[key]()), next = p.next;
+        function read(s) { return [...s].join(''); }
+        const out = [read('ab')];
+        String.prototype[key] = function* () { yield 'c'; };
+        out.push(read('ab'));
+        String.prototype[key] = make;
+        let calls = 0;
+        p.next = function () { ++calls; return next.call(this); };
+        out.push(read('ab'), calls);
+        p.next = next;
+        out.push(read('de'));
+        out.join()
+    "#;
+    assert_eq!(run_with_mode(src, Mode::Interp), "ab,c,ab,3,de");
+    assert_eq!(same_with_and_without_jit(src), "ab,c,ab,3,de");
+}
+
+#[test]
 fn jit_destructure_guard_spread_calls_and_collection_iterators() {
     // Object destructuring reads a lent source, spread calls gather into the call helper, and a
     // fresh `m.keys()` / `m.values()` iterator only the loop holds runs as an encoded state.

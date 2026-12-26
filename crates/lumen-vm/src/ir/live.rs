@@ -121,6 +121,46 @@ impl Ends {
     }
 }
 
+/// The registers that something can have written before an instruction. All others still hold NIL there, as every
+/// register but the arguments does when a function starts.
+pub struct Touched { words: usize, rows: Vec<u64> }
+
+impl Touched {
+    pub fn of(f: &Function) -> Self {
+        let none = Self { words: 0, rows: Vec::new() };
+        let (n, words) = (f.code.len(), f.regs.div_ceil(64).max(1));
+        if n == 0 || n.saturating_mul(words) > MAX_WORDS || f.frame_handler.is_some() { return none; }
+        let Ok(flow) = Flow::of(f) else { return none };
+        let pads = pads(f, &flow);
+        let (mut rows, mut reached, mut row) = (vec![0u64; n * words], vec![false; n], vec![0u64; words]);
+        for r in 0..inputs(f) { rows[r / 64] |= 1 << (r % 64); }
+        reached[0] = true;
+        loop {
+            let mut changed = false;
+            for pc in 0..n {
+                if !reached[pc] { continue; }
+                row.copy_from_slice(&rows[pc * words..(pc + 1) * words]);
+                let op = &f.code[pc].op;
+                op.visit(&mut |r, written| if written { row[r / 64] |= 1 << (r % 64) });
+                for to in successors(pc, op).filter(|&to| to < n).chain(pads[pc].iter().copied()) {
+                    changed |= !std::mem::replace(&mut reached[to], true);
+                    for (w, from) in rows[to * words..(to + 1) * words].iter_mut().zip(&row) {
+                        changed |= from & !*w != 0;
+                        *w |= from;
+                    }
+                }
+            }
+            if !changed { return Self { words, rows }; }
+        }
+    }
+
+    /// None when that is not known.
+    pub fn before(&self, pc: usize) -> Option<Vec<Reg>> {
+        let row = self.rows.get(pc * self.words..(pc + 1) * self.words).filter(|row| !row.is_empty())?;
+        Some((0..row.len() * 64).filter(|&r| bit(row, r)).collect())
+    }
+}
+
 /// The registers that hold no reference at an instruction: those the analysis proved never hold one
 /// ([`Types::plain`]), and inside a loop the registers released where control enters it. Those are
 /// registers the loop only stores nil, bools and numbers in, whose value no path reads where control
@@ -196,6 +236,44 @@ impl Clean {
 mod tests {
     use super::*;
     use crate::ir::{Builder, Const};
+
+    #[test]
+    fn what_no_way_to_an_instruction_wrote_is_untouched() {
+        let mut b = Builder::new("f", 1);
+        let (x, y, error, z) = (b.reg(), b.reg(), b.reg(), b.reg());
+        let (more, handler) = (b.label(), b.label());
+        b.constant(x, Const::Num(1.0));
+        b.branch(0, true, more);
+        b.ret([x]);
+        b.bind(more);
+        b.enter(handler, error);
+        b.constant(y, Const::Num(2.0));
+        b.emit(Op::Leave);
+        b.constant(z, Const::Num(2.0));
+        b.ret([y]);
+        b.bind(handler);
+        b.ret([error]);
+        let f = b.finish().unwrap();
+        let touched = Touched::of(&f);
+        let returns: Vec<_> = (0..f.code.len()).filter(|&pc| matches!(f.code[pc].op, Op::Return { .. })).map(|pc| touched.before(pc).unwrap()).collect();
+        assert_eq!(returns[..2], [vec![0, x], vec![0, x, y, error, z]]);
+        // The exception can come before or behind the store.
+        assert!([0, x, y, error].iter().all(|r| returns[2].contains(r)));
+    }
+
+    #[test]
+    fn what_a_loop_writes_is_touched_from_its_start_on() {
+        let mut b = Builder::new("f", 1);
+        let x = b.reg();
+        let head = b.label();
+        b.bind(head);
+        b.emit(Op::Nop);
+        b.constant(x, Const::Num(1.0));
+        b.branch(0, true, head);
+        b.ret([0]);
+        let touched = Touched::of(&b.finish().unwrap());
+        assert_eq!((touched.before(0), touched.before(9)), (Some(vec![0, x]), None));
+    }
 
     #[test]
     fn a_handler_does_not_read_what_the_exception_replaces() {

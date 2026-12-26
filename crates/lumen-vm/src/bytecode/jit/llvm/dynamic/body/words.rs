@@ -1,7 +1,7 @@
 //! Moving a readable value from a guarded slot to a register. Keep the
 //! scalar copy and retains into empty slots inline. Share the slower path
 //! when a previous owner may need to be released.
-use super::{abi, copy_word, direct, Lower, Refs, Service};
+use super::{abi, copy_word, direct, Intrinsic, Lower, Refs, Service};
 use crate::aot_abi;
 use crate::bytecode::{jit::emit, CmpOp};
 use lumen_codegen::{
@@ -233,6 +233,11 @@ impl Lower<'_, '_, '_> {
     /// The new word is ready. Both paths join immediately before its full
     /// store. A shared old owner needs no intermediate NIL write.
     pub(super) fn replace(&mut self, dst: u32) -> Result<(), String> {
+        // The slot of a loan owns nothing.
+        if self.overlay.as_mut().is_some_and(|o| o.lent.remove(&dst)) {
+            self.known.remove(&dst);
+            return Ok(());
+        }
         if let Some(plain) = self.tested_plain(dst) {
             let (drop, done) = (self.b.create_block(), self.b.create_block());
             self.b.brif(plain, done, &[], drop, &[]);
@@ -340,6 +345,24 @@ impl Lower<'_, '_, '_> {
             l.b.call_fn(helper, &[l.ctx, l.base, at, index]);
             Ok(())
         })
+    }
+
+    /// See [`Intrinsic::TextAddend`]. Texts and numbers are themselves.
+    pub(super) fn text_addend(&mut self, dst: u32, src: u32) -> Result<(), String> {
+        let ask = |l: &mut Self| l.call(Service::Intrinsic, dst, src, 1, Intrinsic::TextAddend as u32);
+        if self.cold() { return ask(self); }
+        let slow = self.b.create_block();
+        let (short, number, integer, long) =
+            (self.has_tag(src, abi::SHORT), self.has_tag(src, abi::NUM), self.has_tag(src, abi::INT), self.has_tag(src, abi::TEXT));
+        let aux = self.b.load(MemKind::I32, self.base, (src * abi::WORD_BYTES + abi::AUX_OFFSET) as i32);
+        let (mask, none) = (self.int(abi::TEXT_SYMBOL), self.int(0));
+        let symbol = self.b.binary(Bin::Band, aux, mask);
+        let named = self.b.icmp(IntCC::Eq, symbol, none);
+        let long = self.b.binary(Bin::Band, long, named);
+        let itself = [short, number, integer].into_iter().fold(long, |any, test| self.b.binary(Bin::Bor, any, test));
+        self.check(itself, slow);
+        self.copy(dst, src)?;
+        self.or(slow, ask)
     }
 
     /// The sum of `x` and `y`, one of which is a text: in the word when both are as short as that and so is what they

@@ -452,6 +452,17 @@ impl Context {
         }
     }
 
+    /// Let `v` inherit from `proto`. False when it is no view.
+    pub(super) fn typed_inherit(&self, v: &Value, proto: &Value) -> bool {
+        let mut old = None;
+        self.typed_update(v, |t| {
+            old = Some(core::mem::replace(&mut t.proto, proto.clone()));
+            #[cfg(target_pointer_width = "64")]
+            if t.view.direct.shape == abi::PACKED_SHAPE { t.view.direct.proto = super::table::proto_key(proto); }
+        });
+        old.is_some()
+    }
+
     /// Change a changeable buffer's bytes. The closure answers None when it could not allocate.
     pub(super) fn edit_bytes<T>(&self, buffer: &Value, f: impl FnOnce(&mut Vec<u8>) -> Option<T>) -> Res<T> {
         let out = buffer.payload().and_then(|p| match &mut p.try_borrow_mut().ok()?.kind {

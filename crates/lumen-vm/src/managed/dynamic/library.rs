@@ -43,6 +43,8 @@ mod decimal_ops;
 #[cfg(feature = "aot-buffer")]
 mod typed_ops;
 #[cfg(feature = "aot-buffer")]
+pub(super) use typed_ops::make_views;
+#[cfg(feature = "aot-buffer")]
 mod memory_ops;
 #[cfg(feature = "aot-regex")]
 pub(super) mod regex;
@@ -250,7 +252,7 @@ impl Context {
             (I::MapHas, [key]) => self.contains(&r.get(on), &r.get(*key)).map(Value::bool),
             (I::MapSet, [key, value]) => {
                 let map = r.get(on);
-                self.set(&map, r.get(*key), r.get(*value)).map(|()| map)
+                maps::assign(self, &map, r.get(*key), r.get(*value)).map(|()| map)
             }
             (I::MapSize, []) => self.length(&r.get(on)).map(|n| int_out(self, n as i64)),
             (I::SetMetatable, [meta]) => {
@@ -368,7 +370,7 @@ impl Context {
             #[cfg(feature = "aot-buffer")]
             820..=827 => memory_ops::call(self, id, args),
             #[cfg(feature = "aot-buffer")]
-            473..=479 | 731..=739 | 800..=816 => typed_ops::call(self, id, args),
+            473..=479 | 731..=739 | 800..=817 => typed_ops::call(self, id, args),
             #[cfg(feature = "aot-buffer")]
             480..=505 => buffer::call(self, id, args),
             506..=511 | 545..=552 => value::call(self, id, args),
@@ -377,7 +379,7 @@ impl Context {
             1..=31 | 512..=659 | 680..=699 => basic(self, id, args),
             740..=759 => numeric::call(self, id, args),
             1100 => Ok(Value::NIL),
-            905 => objects::call(self, id, args),
+            905 | 906 => objects::call(self, id, args),
             #[cfg(feature = "aot-bind")]
             904 => super::bind::module(self, args),
             #[cfg(not(feature = "aot-bind"))]
@@ -614,8 +616,13 @@ pub(super) fn snapshot_holes(ctx: &Context, v: &Value) -> Res<Vec<Value>> {
     }
     match read_items(v, |items| cloned(ctx, items)) {
         Some(r) => r,
-        None => ctx.collect(v),
+        None => ctx.elements(v),
     }
+}
+
+/// What a program gets that iterates the value, with array holes read as NIL: a list can have a way of its own.
+pub(super) fn iterated(ctx: &Context, v: &Value) -> Res<Vec<Value>> {
+    if ctx.steps_plainly(v) { snapshot(ctx, v) } else { ctx.collect(v) }
 }
 
 /// A new sequence: a list, or a map keyed from one.

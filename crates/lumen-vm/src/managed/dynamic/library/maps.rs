@@ -137,10 +137,10 @@ pub(super) fn entry(ctx: &Context, v: &Value) -> Res<(Value, Value)> {
 pub(super) fn pairs(ctx: &Context, v: &Value) -> Res<Vec<(Value, Value)>> {
     if let Some(fields) = ctx.t_plain_fields(v) { return fields; }
     if let Some(pairs) = hashed_pairs(ctx, v)? { return Ok(pairs); }
-    let items = if matches!(v.table_kind(), Some(abi::MAP | abi::OBJECT)) {
-        drain(ctx, &ctx.iterate_own(v, 2)?)?
-    } else {
-        members(ctx, v)?
+    let items = match v.table_kind() {
+        Some(abi::MAP) => drain(ctx, &ctx.iterate(v, 2)?)?,
+        Some(abi::OBJECT) => drain(ctx, &ctx.iterate_own(v, 2)?)?,
+        _ => members(ctx, v)?,
     };
     let mut out = Vec::new();
     reserve(ctx, &mut out, items.len())?;
@@ -181,7 +181,13 @@ fn holds(ctx: &Context, set: &Value, v: &Value) -> Res<bool> {
 }
 
 fn new_empty(ctx: &Context, kind: u32) -> Res<Value> {
-    ctx.new_list(kind, Vec::new())
+    let mut table = Table::new(kind);
+    table.separate = ctx.rules().has(Rules::COLLECTION_FIELDS);
+    ctx.new_table(table)
+}
+
+pub(super) fn assign(ctx: &Context, on: &Value, key: Value, value: Value) -> Res<()> {
+    if on.collection_fields().is_some() { put(ctx, on, key, value) } else { ctx.set(on, key, value) }
 }
 
 fn add(ctx: &Context, set: &Value, v: Value) -> Res<()> {
@@ -196,7 +202,7 @@ fn new_set(ctx: &Context, items: Vec<Value>) -> Res<Value> {
 
 /// The values of an iterable. A missing or empty argument has none.
 fn members(ctx: &Context, v: &Value) -> Res<Vec<Value>> {
-    if v.tag() <= abi::HOLE { Ok(Vec::new()) } else { snapshot(ctx, v) }
+    if v.tag() <= abi::HOLE { Ok(Vec::new()) } else { iterated(ctx, v) }
 }
 
 fn as_set(ctx: &Context, v: &Value) -> Res<Value> {
@@ -242,8 +248,10 @@ fn read(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             let map = new_empty(ctx, abi::MAP)?;
             if args.is_empty() { return Ok(map); }
             let iterates = ctx.rules().has(Rules::ITERABLES_ONLY) && !m.is_empty() || ctx.hook(&m, Hook::Iterate).is_some();
-            if m.table_kind() != Some(abi::MAP) && iterates {
-                for item in snapshot(ctx, &m)? {
+            // Another map is iterated like anything else, where the entries that gives are pairs.
+            let another = m.table_kind() == Some(abi::MAP) && ctx.rules().has(Rules::ITERABLES_ONLY) && !ctx.steps_plainly(&m);
+            if another || m.table_kind() != Some(abi::MAP) && iterates {
+                for item in iterated(ctx, &m)? {
                     let (k, v) = entry(ctx, &item)?;
                     put(ctx, &map, k, v)?;
                 }
@@ -263,7 +271,7 @@ fn write(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
     if m.table_kind().is_none() { return ctx.bad_argument(1, "table", args.first()); }
     match id {
         I::MapSet => {
-            ctx.set(&m, arg(args, 1), arg(args, 2))?;
+            assign(ctx, &m, arg(args, 1), arg(args, 2))?;
             Ok(m)
         }
         I::MapDelete => Ok(Value::bool(ctx.remove(&m, &arg(args, 1))?.is_some())),
@@ -318,14 +326,14 @@ fn write(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             },
         },
         I::MapUpdate => {
-            for (k, v) in pairs(ctx, &arg(args, 1))? { ctx.set(&m, k, v)?; }
+            for (k, v) in pairs(ctx, &arg(args, 1))? { assign(ctx, &m, k, v)?; }
             Ok(m)
         }
         I::MapSetDefault => {
             let key = arg(args, 1);
             if let Some(v) = ctx.raw_get(&m, &key)? { return Ok(unhole(v)); }
             let default = arg(args, 2);
-            ctx.set(&m, key, default.clone())?;
+            assign(ctx, &m, key, default.clone())?;
             Ok(default)
         }
         _ => ctx.raise(UNSUPPORTED),
@@ -394,6 +402,58 @@ fn sets(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
 mod tests {
     use super::*;
     use crate::managed::dynamic::image::tests::with_names;
+
+    #[test]
+    fn properties_survive_entry_changes_under_the_same_key() {
+        let rules = Rules::FIELDS_ARE_KEYS.with(Rules::COLLECTION_FIELDS).with(Rules::PROTOTYPE_FIELD);
+        with_names(rules, &["get"], |ctx| {
+            let key = ctx.constant(0);
+            for kind in [abi::MAP, abi::SET] {
+                let on = new_empty(ctx, kind).unwrap();
+                put(ctx, &on, key.clone(), Value::int(1)).unwrap();
+                assert!(!ctx.has_own(&on, key).unwrap());
+                assert!(ctx.field(&on, key).unwrap().is_nil());
+                ctx.set_field(&on, key, Value::int(2)).unwrap();
+                assert!(ctx.has_own(&on, key).unwrap());
+                assert_eq!(ctx.t_field_keys(&on, false).unwrap().len(), 1);
+                assign(ctx, &on, key.clone(), Value::int(3)).unwrap();
+                assert_eq!(ctx.get(&on, key).unwrap().as_index(), Some(2));
+                assert_eq!(ctx.raw_get(&on, key).unwrap().unwrap().as_index(), Some(3));
+                assert_eq!(ctx.length(&on).unwrap(), 1);
+                call(ctx, Intrinsic::MapClear, core::slice::from_ref(&on)).unwrap();
+                assert_eq!(ctx.length(&on).unwrap(), 0);
+                assert_eq!(ctx.field(&on, key).unwrap().as_index(), Some(2));
+                put(ctx, &on, key.clone(), Value::int(4)).unwrap();
+                assert!(ctx.remove_property(&on, key).unwrap());
+                assert!(!ctx.has_own(&on, key).unwrap());
+                assert_eq!(ctx.raw_get(&on, key).unwrap().unwrap().as_index(), Some(4));
+            }
+        });
+    }
+
+    #[test]
+    fn register_map_stores_keep_uncommon_keys_out_of_properties() {
+        let rules = Rules::FIELDS_ARE_KEYS.with(Rules::COLLECTION_FIELDS).with(Rules::DISTINCT_BIGINTS);
+        with_names(rules, &[], |ctx| {
+            let map = new_empty(ctx, abi::MAP).unwrap();
+            let keys = [
+                Value::bool(false), Value::NIL,
+                #[cfg(feature = "aot-bigint")]
+                ctx.integer_value(u64::MAX.into()).unwrap(),
+            ];
+            for (i, key) in keys.iter().enumerate() {
+                let mut cells = [map.clone(), key.clone(), Value::int(i as i64)];
+                // SAFETY: the cells outlive both calls.
+                let r = unsafe { Regs::new(cells.as_mut_ptr().cast()) };
+                let stored = ctx.quick_intrinsic(Intrinsic::MapSet, &r, &[0, 1, 2], None).unwrap().unwrap();
+                assert!(stored.same(&map));
+                let got = ctx.quick_intrinsic(Intrinsic::MapGet, &r, &[0, 1], None).unwrap().unwrap();
+                assert_eq!(got.as_index(), Some(i as i64));
+                assert!(!ctx.has_own(&map, key).unwrap());
+            }
+            assert_eq!(ctx.length(&map).unwrap(), keys.len());
+        });
+    }
 
     #[test]
     fn pairs_of_a_map_come_in_order_also_with_an_absent_key() {

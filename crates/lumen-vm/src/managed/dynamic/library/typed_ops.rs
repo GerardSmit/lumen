@@ -1,3 +1,4 @@
+use super::super::table::Views;
 use super::super::typed::{elem_kind, Info, ORDER};
 use super::*;
 use lumen_common::buffer::{struct_code, ByteOrder, ElemKind, StructMode};
@@ -63,6 +64,13 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         }
         I::BufferResize => resize(ctx, args),
         I::BufferTransfer => transfer(ctx, args),
+        I::TypedConstructs => {
+            let made = Views { kind: ctx.to_int(&arg(args, 1))?, flags: opt_int(ctx, args, 3)?.unwrap_or(0) as u32, proto: arg(args, 2) };
+            if elem_kind(made.kind).is_none() { return ctx.raise(UNSUPPORTED); }
+            let old = arg(args, 0).change_function(|f| f.views.replace(made));
+            if old.is_none() { return ctx.raise(TYPE); }
+            Ok(arg(args, 0))
+        }
         I::BufferEncode => encode(ctx, args),
         I::BufferDecode => decode(ctx, args),
         _ => ctx.raise(UNSUPPORTED),
@@ -257,8 +265,18 @@ fn view_length(ctx: &Context, v: &Value) -> Res<usize> {
 fn construct(ctx: &Context, args: &[Value]) -> Res<Value> {
     let kind = kind_arg(ctx, &arg(args, 0))?;
     let flags = opt_int(ctx, args, 5)?.unwrap_or(0) as u32;
-    let proto = arg(args, 4);
-    let source = arg(args, 1);
+    make(ctx, kind, flags, arg(args, 4), args.get(1..args.len().min(4)).unwrap_or_default())
+}
+
+/// What a construction with `args` of a function that makes `views` gives.
+pub(in crate::managed::dynamic) fn make_views(ctx: &Context, views: Views, args: &[Value]) -> Res<Value> {
+    let Some(kind) = elem_kind(views.kind) else { return ctx.raise(UNSUPPORTED) };
+    make(ctx, kind, views.flags, views.proto, args)
+}
+
+/// The view that `args` ask for: a source, an offset and a length.
+fn make(ctx: &Context, kind: ElemKind, flags: u32, proto: Value, args: &[Value]) -> Res<Value> {
+    let source = arg(args, 0);
     let size = kind.size();
     let shell = Info { buffer: Value::NIL, offset: 0, len: 0, kind, flags, proto };
     let converts = ctx.rules().has(Rules::ARRAY_LIKE_INPUTS) && !source.is_nil();
@@ -268,10 +286,10 @@ fn construct(ctx: &Context, args: &[Value]) -> Res<Value> {
         return ctx.typed_make(Info { buffer: storage(ctx, n, kind)?, len: n, ..shell });
     }
     if let Some((total, maximum)) = ctx.buffer_size(&source) {
-        let offset = count(ctx, opt_int(ctx, args, 2)?.unwrap_or(0))?;
+        let offset = count(ctx, opt_int(ctx, args, 1)?.unwrap_or(0))?;
         if offset > total { return ctx.raise(abi::BOUNDS); }
         if offset % size != 0 { return ctx.detail(abi::DOMAIN, "start offset must be a multiple of the element size"); }
-        let length = opt_int(ctx, args, 3)?;
+        let length = opt_int(ctx, args, 2)?;
         let mut flags = flags;
         if maximum.is_some() && length.is_none() && ctx.rules().has(Rules::RESIZABLE_BUFFERS) {
             flags |= abi::TYPED_TRACKING;
@@ -295,7 +313,9 @@ fn construct(ctx: &Context, args: &[Value]) -> Res<Value> {
         }
         return ctx.typed_make(result);
     }
-    build(ctx, &shell, elements_of(ctx, &source)?)
+    // A view is copied directly. Other iterable sources supply the elements through their iterator.
+    let items = if converts && ctx.typed_info(&source).is_none() { iterated(ctx, &source)? } else { elements_of(ctx, &source)? };
+    build(ctx, &shell, items)
 }
 
 /// Store the `len` elements of `source` in `out` at once, when they are numbers that no code can answer for:
@@ -739,6 +759,47 @@ mod tests {
             for (v, n) in [(Value::bool(true), 0), (Value::num(3.0), 0), (text("12"), 2)] {
                 assert_eq!(made(Intrinsic::TypedFrom, v), Ok(n));
             }
+        });
+    }
+
+    #[test]
+    fn constructing_a_function_that_makes_views_does_not_run_it() {
+        use crate::managed::dynamic::image::tests::with_names;
+        use crate::managed::dynamic::table::ExtrasBox;
+        let rules = Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
+            .with(Rules::DOUBLE_NUMBERS).with(Rules::TEXT_KEYS).with(Rules::ARRAY_LIKE_INPUTS).with(Rules::IMPOSSIBLE_SIZES_THROW)
+            .with(Rules::PROTOTYPE_FIELD).with(Rules::FIELDS_ARE_KEYS);
+        with_names(rules, &[], |ctx| {
+            // There is no function of this number, so running it would fail.
+            let class = ctx.new_function(7, 0, ExtrasBox::default()).unwrap();
+            let proto = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let kind = |code: u32| Value::int(i64::from(code));
+            let lenient = Value::int(i64::from(abi::TYPED_LENIENT));
+            let declare = |on: &Value, code: Value| call(ctx, Intrinsic::TypedConstructs, &[on.clone(), code, proto.clone(), lenient.clone()]);
+            assert!(declare(&class, kind(abi::ELEM_F32)).unwrap().same(&class));
+            assert!(class.with_function(|f| f.unbound() && f.direct_index() == Some(7)).unwrap());
+            let info = |v: &Value| ctx.typed_info(v).unwrap();
+            let view = ctx.construct_value(&class, vec![Value::num(5.0)]).unwrap();
+            assert!(info(&view).kind == ElemKind::F32 && info(&view).len == 5 && info(&view).proto.same(&proto));
+            let part = ctx.construct_value(&class, vec![info(&view).buffer, Value::num(8.0), Value::num(2.0), Value::num(9.0)]).unwrap();
+            assert!((info(&part).offset, info(&part).len) == (8, 2) && info(&part).buffer.same(&info(&view).buffer));
+            assert_eq!(info(&ctx.construct_value(&class, vec![]).unwrap()).len, 0);
+            for (args, code) in [
+                (vec![Value::num(-1.0)], abi::DOMAIN), (vec![info(&view).buffer, Value::num(2.0)], abi::DOMAIN),
+                (vec![info(&view).buffer, Value::num(24.0)], abi::BOUNDS),
+            ] {
+                assert_eq!(ctx.construct_value(&class, args).err(), Some(EXCEPTION));
+                assert_eq!(ctx.pending.take(), code);
+            }
+            // Another prototype, as for a class that extends it.
+            let other = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            assert!(ctx.typed_inherit(&view, &other) && info(&view).proto.same(&other));
+            assert!(!ctx.typed_inherit(&other, &proto));
+            // What is no function, or no kind of elements, makes nothing.
+            assert_eq!(declare(&proto, kind(abi::ELEM_U8)).err(), Some(EXCEPTION));
+            assert_eq!(ctx.pending.take(), TYPE);
+            assert!(declare(&class, Value::int(99)).is_err());
+            ctx.pending.set(0);
         });
     }
 

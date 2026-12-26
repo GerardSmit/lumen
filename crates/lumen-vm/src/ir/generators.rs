@@ -193,10 +193,15 @@ pub(super) struct Stepped {
 }
 
 pub(super) fn stepped(f: &Function, call: usize) -> Option<Stepped> {
+    let (iterate, _) = taker(f, &Ends::of(f), &entered(f), call)?;
+    steps_of(f, call, iterate)
+}
+
+/// What steps through the iterator that the instruction at `iterate` makes, for the value that `call` gave.
+pub(super) fn steps_of(f: &Function, call: usize, iterate: usize) -> Option<Stepped> {
     let (ends, inside) = (Ends::of(f), entered(f));
     let flow = Flow::of(f).ok()?;
     let pads = pads(f, &flow);
-    let (iterate, _) = taker(f, &ends, &inside, call)?;
     let Op::Iterate { dst: it, .. } = f.code[iterate].op else { return None };
     if it < super::live::inputs(f) || f.locals.iter().any(|l| l.reg == it) { return None; }
     let mut out = Stepped { call, iterate, steps: vec![], closes: BTreeSet::new() };

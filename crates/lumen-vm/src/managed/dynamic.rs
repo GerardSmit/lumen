@@ -183,7 +183,7 @@ impl Value {
         *shape = t.record_shape();
         out
     }
-    /// Replace one plain value of this table's hashed part as [`Table::replace_plain_at`] does.
+    /// Replace one plain value of this table as [`Table::replace_plain_at`] does.
     /// Compiled code sees the same of the table after, and every key finds the entry it found, so
     /// unlike [`Value::with_table`] no count of changes moves.
     pub(super) fn replace_plain_at(&self, pos: usize, key: &Value, value: Value) -> Result<Value, Value> {
@@ -581,7 +581,7 @@ pub struct Activations {
     sites: core::cell::UnsafeCell<Vec<abi::Site>>,
     callees: core::cell::UnsafeCell<Vec<abi::Callee>>,
     /// What [`abi::CallStack::library`] points to. The tables that can change it have it too.
-    pub(in crate::managed::dynamic) library: alloc::sync::Arc<core::sync::atomic::AtomicU32>,
+    pub(in crate::managed::dynamic) library: alloc::sync::Arc<[core::sync::atomic::AtomicU32; 2]>,
     /// How many activations the native stack surely takes.
     most: Cell<u64>,
     flag: RefCell<()>,
@@ -609,9 +609,10 @@ impl Activations {
         let stack = abi::CallStack {
             cells: 0, top: 0, end: 0, frames: 0, depth: 0, room: 0, limit: 0, sites: 0, site_count: 0, marked: 0, constants: 0,
             methods: 0, method_count: 0, changes: table::changes_address(),
-            globals: 0, global_count: 0, writes: table::writes_address(), rules: 0, callees: 0, result: 0, lookups: 0, lookup_mask: 0, births: 0, closures: 0, literals: 0, literal_count: 0, burial: table::burial(), statics: 0, library: 0,
+            globals: 0, global_count: 0, writes: table::writes_address(), rules: 0, callees: 0, result: 0, lookups: 0, lookup_mask: 0, births: 0, closures: 0, literals: 0, literal_count: 0, burial: table::burial(), statics: 0, library: 0, walk: table::walk(),
         };
-        let library: alloc::sync::Arc<core::sync::atomic::AtomicU32> = Default::default();
+        // Nobody relies on a member yet, and nothing was put in the place of how values are gone over.
+        let library = alloc::sync::Arc::new([0, 1].map(core::sync::atomic::AtomicU32::new));
         let stack = abi::CallStack { library: library.as_ptr() as usize as u64, ..stack };
         Self {
             library, stack: core::cell::UnsafeCell::new(stack), records: core::cell::UnsafeCell::new(Vec::new()),
@@ -994,6 +995,8 @@ pub struct State {
     pub(in crate::managed::dynamic) lookups: RefCell<table::Lookups>,
     /// For maps and for sets.
     pub(in crate::managed::dynamic) unhooked: [RefCell<table::Unhooked>; 2],
+    /// Likewise, whether what they inherit from has no name of the library.
+    pub(in crate::managed::dynamic) inherited: [RefCell<table::Unhooked>; 2],
     /// Counts the adds that a store of compiled code still knew another one than.
     pub(in crate::managed::dynamic) other_adds: Cell<u32>,
     /// What each global compiled code read was, by the constant naming it.

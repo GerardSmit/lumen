@@ -685,7 +685,7 @@ mod tests {
 
     fn example() -> Typed {
         let node = (0, 0);
-        Typed { counts: Default::default(), elements: Default::default(), expected: Default::default(), whole: Default::default(), loans: Default::default(), fields: Default::default(), shapes: Default::default(), straight: Default::default(), busy: Default::default(), lends: false, spans: Default::default(),
+        Typed {
             acts: BTreeMap::from([
                 (0, vec![Act::IfCmp { op: CmpOp::Lt, x: 0, y: 1, when: false, to: 7 }]),
                 (1, vec![Act::Arith(Arith::Add, 4, 0, Rhs::Reg(2))]),
@@ -695,12 +695,9 @@ mod tests {
                 (5, vec![Act::Step(0, 0, 1)]),
                 (6, vec![Act::Goto(0)]),
             ]),
-            nodes: BTreeMap::new(), first: 0, end: None,
             states: BTreeMap::from([(node, BTreeMap::from([(0, Kind::Num)]))]),
             live: BTreeMap::from([(0, BTreeSet::from([0, 1, 2, 3])), (7, BTreeSet::from([0]))]),
-            falls_back: BTreeSet::new(), special: BTreeMap::new(), held: BTreeMap::new(),
-            policy: Policy { rules: abi::Rules::default(), guess: Kind::Num, suspends: false, packed: true, expects: false },
-            clean: Default::default(),
+            ..Typed::empty(Policy { rules: abi::Rules::default(), guess: Kind::Num, suspends: false, packed: true, expects: false })
         }
     }
 

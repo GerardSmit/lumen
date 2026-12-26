@@ -121,6 +121,10 @@ impl Lower<'_, '_, '_> {
         // confirmed end can close the cursor without visiting Next.
         let ended = exhausted_items(&mut self.b, view, index);
         self.check(ended, slow);
+        let closing = self.b.create_block();
+        self.b.jump(closing, &[]);
+        self.b.switch_to_block(closing);
+        self.known.clear();
         match &fused {
             Some(f) => {
                 let zero = self.b.iconst(Type::I64, 0);
@@ -140,13 +144,16 @@ impl Lower<'_, '_, '_> {
         // The value is taken apart where it is.
         let whole = fused.map(|f| Fused { own: None, ..f });
         if split {
+            // Without a pair nobody would see that the program changed how one is taken apart. That can happen in the
+            // loop, so this is asked at every step.
+            self.check_steps(slow);
             let entries = self.b.create_block();
             self.next_position(dst, it, at, entries)?;
             self.stepped(whole.as_ref(), has, None, done)?;
             self.b.switch_to_block(entries);
             self.known.clear();
         }
-        self.next_entry(split, dst, it, at, slow)?;
+        self.next_entry(split, dst, it, at, closing, slow)?;
         self.stepped(whole.as_ref(), has, None, done)?;
         self.b.switch_to_block(slow);
         self.known.clear();
@@ -181,10 +188,19 @@ impl Lower<'_, '_, '_> {
     }
 
     /// A step over the entries of a map or set. What it gives, or the parts of a pair when `split`, is stored at
-    /// once. The end, a change that is an error and an accessor are left to `slow`.
-    fn next_entry(&mut self, split: bool, dst: u32, it: u32, at: u32, slow: Block) -> Result<(), String> {
+    /// once. The end goes to `closing`, and a change that is an error and an accessor are left to `slow`.
+    fn next_entry(&mut self, split: bool, dst: u32, it: u32, at: u32, closing: Block, slow: Block) -> Result<(), String> {
         const KINDS: u32 = 0xff_ffff;
+        let [asked, given] = std::array::from_fn(|_| self.b.create_block());
         let word = borrowed::word(&mut self.b, self.base, it);
+        let places = borrowed::word(&mut self.b, self.base, at);
+        let parts = at + abi::ITERATOR_WORDS;
+        let first = borrowed::word(&mut self.b, self.base, if split { parts } else { dst });
+        let zero = self.b.iconst(Type::I64, 0);
+        let second = if split { borrowed::word(&mut self.b, self.base, parts + 1) } else { zero };
+        self.walk_entries([word, places, first, second], closing, asked)?;
+        self.b.jump(given, &[]);
+        self.b.switch_to_block(asked);
         borrowed::require(&mut self.b, word, abi::REF, slow);
         let aux = self.b.load(MemKind::I32, word, abi::AUX_OFFSET as i32);
         let (mask, marker) = (self.int(KINDS), self.int(abi::FRAME_POSITIONS & KINDS));
@@ -192,16 +208,13 @@ impl Lower<'_, '_, '_> {
         let marked = self.b.icmp(IntCC::Eq, kind, marker);
         self.check(marked, slow);
         self.record_rules()?;
-        let places = borrowed::word(&mut self.b, self.base, at);
-        let parts = at + abi::ITERATOR_WORDS;
-        let first = borrowed::word(&mut self.b, self.base, if split { parts } else { dst });
-        let zero = self.b.iconst(Type::I64, 0);
-        let second = if split { borrowed::word(&mut self.b, self.base, parts + 1) } else { zero };
         let step = self.build.host(&mut self.b, &mut self.refs, Host::EntryNext)?;
         let ran = self.b.call_fn(step, &[self.ctx, word, places, first, second])[0];
         let none = self.int(0);
         let ran = self.b.icmp(IntCC::Ne, ran, none);
         self.check(ran, slow);
+        self.b.jump(given, &[]);
+        self.b.switch_to_block(given);
         self.known.clear();
         if split { self.store(dst, abi::HOLE, MemKind::I64, zero)?; }
         Ok(())
@@ -267,6 +280,7 @@ impl Lower<'_, '_, '_> {
         if self.cold() || !matches!(how, Spread::Pad) || !(1..=MOST_ITEMS).contains(&count) || written.contains(&src)
             || self.rules.has(Rules::ITERATES_PAIRS) { return ask(self); }
         let slow = self.b.create_block();
+        self.check_steps(slow);
         let view = self.view(src, slow);
         self.even(view, true, slow);
         let bare = bare_items(&mut self.b, view);
@@ -308,9 +322,9 @@ impl Lower<'_, '_, '_> {
         let wanted = self.b.iconst(Type::I64, (method | id as u64) as i64);
         let same = self.b.icmp(IntCC::Eq, bits, wanted);
         self.check(same, no);
-        // The pairs of a list may be taken apart in place, unless the program changed how lists are.
-        let asks = on.is_some() && id == Intrinsic::ListEntries;
-        if let Some(on) = on.filter(|_| !asks) {
+        if let Some(on) = on {
+            // An iterator is stepped through in place, and pairs are taken apart, unless the program changed how.
+            if matches!(id, Intrinsic::ListKeys | Intrinsic::ListValues | Intrinsic::ListEntries) { self.check_steps(other); }
             let view = self.view(on, no);
             self.even(view, true, other);
             let shape = self.b.load(MemKind::I64, view, std::mem::offset_of!(abi::Direct, shape) as i32);
@@ -321,13 +335,9 @@ impl Lower<'_, '_, '_> {
             let plain = self.b.binary(Bin::Bor, open, frozen);
             self.check(plain, other);
         }
-        if asks {
-            self.b.jump(other, &[]);
-        } else {
-            let yes = self.int(1);
-            self.store_flag(dst, yes)?;
-            self.b.jump(done, &[]);
-        }
+        let yes = self.int(1);
+        self.store_flag(dst, yes)?;
+        self.b.jump(done, &[]);
         self.b.switch_to_block(no);
         self.known.clear();
         let zero = self.int(0);
@@ -341,6 +351,39 @@ impl Lower<'_, '_, '_> {
         self.b.switch_to_block(done);
         self.known.clear();
         Ok(())
+    }
+
+    /// [`Op::StepsPlainly`]: a list without names or prototypes of its own, where the [`Op::Iterate`] that stays for
+    /// everything else takes that as enough. Where that one asks the runtime, which looks for a way to iterate that the
+    /// program gave to all lists, the answer is no.
+    pub(super) fn steps_plainly(&mut self, dst: u32, src: u32) -> Result<(), String> {
+        let kept = self.f.code.iter().enumerate().skip(self.pc + 1).find_map(|(at, i)| match i.op {
+            Op::Iterate { dst, src, over } => Some((at, dst as u32, src as u32, over as u32)),
+            _ => None,
+        });
+        let in_place = !self.cold() && kept.is_some_and(|(at, it, from, over)| from == src && self.iterators.get(&at) == Some(&it)
+            && self.ranges.contains_key(&it) && self.rules.item_values(over));
+        if !in_place {
+            let none = self.int(0);
+            return self.store_flag(dst, none);
+        }
+        let [no, ready] = std::array::from_fn(|_| self.b.create_block());
+        let answer = self.b.append_block_param(ready, Type::I32);
+        self.check_steps(no);
+        let view = self.view(src, no);
+        self.even(view, true, no);
+        let shape = self.b.load(MemKind::I64, view, std::mem::offset_of!(abi::Direct, shape) as i32);
+        let [open, frozen] = [false, true].map(|frozen| {
+            let plain = self.b.iconst(Type::I64, abi::library_shape(abi::LIST, true, frozen) as i64);
+            self.b.icmp(IntCC::Eq, shape, plain)
+        });
+        let plain = self.b.binary(Bin::Bor, open, frozen);
+        self.b.jump(ready, &[plain]);
+        self.b.switch_to_block(no);
+        let none = self.int(0);
+        self.b.jump(ready, &[none]);
+        self.b.switch_to_block(ready);
+        self.store_flag(dst, answer)
     }
 
     /// How many arguments the running call gave after the parameters.

@@ -94,7 +94,7 @@ Branch targets are positions in `code`. While a function is written, they are la
 | Values | `Const` `Copy` `Clear` |
 | Shared variables | `NewCell` `GetCell` `SetCell` `GetCapture` `GetCapturedCell` `SetCapturedCell` `GetStatic` `SetStatic` `Closure` |
 | Globals | `GetGlobal` `SetGlobal` |
-| Arithmetic | `Binary` `Negate` `Invert` `Truth` `Compare` `IsKind` `RunsNative` `Convert` `Increment` `Length` `Concat` `Format` |
+| Arithmetic | `Binary` `Negate` `Invert` `Truth` `Compare` `IsKind` `RunsNative` `StepsPlainly` `Convert` `Increment` `Length` `Concat` `Format` |
 | Access | `GetIndex` `SetIndex` `GetField` `SetField` `GetPath` `GetHostField` `GetPrivate` `SetPrivate` `Method` `Delete` `Contains` `GetSlice` `SetSlice` `GetParent` `Define` `Accessor` |
 | Containers and objects | `New` `NewObject` `NewClass` `NewSized` `NewFilled` `NewRepeated` `UseLayout` `Append` `Extend` `SetRun` `CopyValue` `GetPrototype` `SetPrototype` `InstanceOf` |
 | Calls | `Call` `Attempt` `TailCall` `CallList` `Construct` `Initialize` `Instance` `FindAccessor` `HasAccessor` `FindInitializer` `Return` `Varargs` `RestList` `ArgCount` `RestCount` `NewTarget` `Running` |
@@ -504,7 +504,9 @@ serve all of them:
   instead of filling the result pack. The caller takes it from there; the runtime turns it into a pack for
   everything else. Every such return leaves through one exit of the body, which releases the other
   registers and leaves them NIL: a frame of up to 64 registers tests all their tags at once and, when none
-  holds a reference, clears them with plain stores.
+  holds a reference, clears them with plain stores. In a larger frame, returns before which few registers can
+  have been written (`ir::live::Touched`) have an exit of their own, which only looks at those: every other
+  register is NIL since the function started.
 - **Texts.** A text is a word of its own tag (`abi::TEXT`) whose bits point at the shared string
   buffer, one allocation per text. Its `aux` holds the unit mode, the symbol flag and, for a constant of
   the module, its index (`abi::TEXT_NAME_SHIFT`). The buffer keeps its count of owners where a heap
@@ -617,6 +619,10 @@ function is known. `RunsNative` tests before the loop that the receiver is an or
 that of the library; otherwise the call happens as it was written. This is for operations that follow
 `LIVE_CALLBACK_ITEMS`. `ir/splice.rs` has what this and the next passes share to put code in the place of an operation.
 
+`ir/cursors.rs` steps through lists by position where an iterator would be made for one loop. `StepsPlainly` tests before a
+loop over a value that the `Iterate` that follows would go over a list in place. An output may always answer false, and the
+iterator stays for that.
+
 `ir/classes.rs` follows. A construction whose initializer is expected becomes `Instance` and an ordinary call, and a
 read or store of a name that only accessors of the program have becomes `FindAccessor` and one. `Initialize` becomes
 `FindInitializer` and one. An initializer that asks for the class with `NewTarget` gets a copy for each construction in
@@ -650,11 +656,12 @@ function. `Op::IsClosure` asks whether that one is there, and the ordinary call 
 nothing else can be there, neither is needed. The body gets registers of its own, returns become jumps, and what
 its frame would have let go of is cleared at the end. A captured variable is that of the caller, when both have the
 same one. A variable that exists once in the whole program is captured by the caller too. Others are read out of
-the closure with `Op::CaptureOf`. Functions that look at their call, suspend, call themselves, or whose frames an
+the closure with `Op::CaptureOf`. A small function that calls no known one also runs in place outside loops, in functions that
+a loop calls. Functions that look at their call, suspend, call themselves, or whose frames an
 exception shows stay calls. `ir/splice.rs` writes copied bodies, for `ir/generators.rs` too.
 
 `ir/statics.rs` runs behind that, for native output. A variable whose cell is made once in a whole run gets a *static* in
-its place: one of the `Module::statics` words that the program has beside its registers, which `GetStatic` and `SetStatic`
+its place (also when several registers have the cell, as after `ir/scalars.rs`): one of the `Module::statics` words that the program has beside its registers, which `GetStatic` and `SetStatic`
 name by number. No function captures such a variable, so closures get smaller or capture nothing. The code that runs
 once is that of `init`, and of a function whose only closure such code makes and calls at once. A static holds HOLE
 until something is stored in it. A read reports that, unless it is `unset`, which the pass also writes where nobody can

@@ -169,6 +169,8 @@ pub struct Fiber {
     combine: u32,
     /// An async generator is serving its first request.
     busy: bool,
+    /// A table with its own properties, which inherits from its prototype. NIL while it has neither.
+    own: Value,
 }
 
 impl Fiber {
@@ -178,7 +180,7 @@ impl Fiber {
 
     fn new(kind: u32, lazy: bool, function: Value, args: Vec<Value>) -> Self {
         Self {
-            busy: false, kind, lazy, handled: false, function, args, named: Value::NIL, co: Coroutine::new(Parked::default()),
+            busy: false, own: Value::NIL, kind, lazy, handled: false, function, args, named: Value::NIL, co: Coroutine::new(Parked::default()),
             delegate: Value::NIL, round: Round::Idle, close_value: Value::NIL, settled: None, reactions: Vec::new(),
             items: Vec::new(), remaining: 0, combine: 0,
         }
@@ -192,7 +194,7 @@ impl Fiber {
     }
 
     fn edges(&self) -> impl Iterator<Item = &Value> {
-        [&self.function, &self.delegate, &self.close_value, &self.named].into_iter()
+        [&self.function, &self.delegate, &self.close_value, &self.named, &self.own].into_iter()
             .chain(self.settled.as_ref().map(Settled::value))
             .chain(&self.args)
             .chain(&self.items)
@@ -985,9 +987,47 @@ impl Context {
         Ok(p)
     }
 
+    /// The table with the own properties and the prototype of a promise or generator that has any.
+    pub(super) fn fiber_own(&self, v: &Value) -> Option<Value> {
+        match &v.payload()?.try_borrow().ok()?.kind {
+            Kind::Dynamic(Object::Fiber(f)) if !f.own.is_nil() => Some(f.own.clone()),
+            _ => None,
+        }
+    }
+
+    /// That table for one that gets a property, where such values can have some.
+    pub(super) fn fiber_fields(&self, v: &Value) -> Res<Option<Value>> {
+        if fiber_kind(v).is_none() || !self.rules().has(Rules::PROTOTYPE_FIELD) { return Ok(None); }
+        if let Some(own) = self.fiber_own(v) { return Ok(Some(own)); }
+        let own = self.new_table(Table::new(abi::OBJECT))?;
+        with_fiber(v, |f| f.own = own.clone());
+        Ok(Some(own))
+    }
+
+    /// Let the promise `v` inherit from `proto`. False when it is none.
+    pub(super) fn fiber_inherit(&self, v: &Value, proto: &Value) -> Res<bool> {
+        let Some(own) = self.fiber_fields(v)? else { return Ok(false) };
+        self.t_set_prototype(&own, proto.clone())?;
+        Ok(true)
+    }
+
+    /// The promise for what follows from `p`: of the class that constructed `p`, when that is one of the program.
+    fn derived_promise(&self, p: &Value) -> Res<Value> {
+        let inherits = self.fiber_own(p).is_some_and(|own| own.read_table(|t| !t.proto.is_nil()) == Some(true));
+        if !inherits { return self.new_promise(); }
+        let class = self.lookup(p, &self.new_text("constructor")?)?.unwrap_or(Value::NIL);
+        if class.table_kind() != Some(abi::CLASS) { return self.new_promise(); }
+        // It is settled here, so the class gets a function that does nothing.
+        let taken = self.object(Object::Cell(Value::bool(true)))?;
+        let executor = self.bound_native(Intrinsic::PromiseResolver, self.list_of([Value::NIL, taken])?)?;
+        let made = self.construct_value(&class, self.single(executor)?)?;
+        if fiber_kind(&made) != Some(PROMISE) { return self.raise(TYPE); }
+        Ok(made)
+    }
+
     fn then(&self, p: &Value, on_value: Value, on_reason: Value) -> Res<Value> {
         if !matches!(fiber_kind(p), Some(PROMISE | TASK)) { return self.raise(TYPE); }
-        let derived = self.new_promise()?;
+        let derived = self.derived_promise(p)?;
         let on_value = if self.is_callable(&on_value) { on_value } else { Value::NIL };
         let on_reason = if self.is_callable(&on_reason) { on_reason } else { Value::NIL };
         self.subscribe(p, Reaction::Then { on_value, on_reason, derived: derived.clone() })?;
@@ -996,7 +1036,7 @@ impl Context {
 
     fn finally(&self, p: &Value, callback: Value) -> Res<Value> {
         if !matches!(fiber_kind(p), Some(PROMISE | TASK)) { return self.raise(TYPE); }
-        let derived = self.new_promise()?;
+        let derived = self.derived_promise(p)?;
         self.subscribe(p, Reaction::Finally { callback, derived: derived.clone() })?;
         Ok(derived)
     }
@@ -1970,7 +2010,9 @@ mod tests {
     #[test]
     fn a_fresh_fiber_has_no_edges_and_parked_state_is_empty() {
         let fiber = Fiber::new(GENERATOR, false, Value::NIL, Vec::new());
-        assert_eq!(fiber.edges().count(), 4);
+        assert_eq!(fiber.edges().count(), 5);
+        assert!(fiber.edges().all(Value::is_nil));
+        assert!(fiber.edges().any(|v| core::ptr::eq(v, &fiber.own)));
         assert!(Fiber::passive(PROMISE).co.done());
     }
 }

@@ -345,6 +345,11 @@ impl AliasClass {
     pub const LAST: u8 = 63;
     /// The numbers of the parts of [`AliasClass::HEAP`].
     pub const HEAP_PARTS: std::ops::RangeInclusive<u8> = 16..=27;
+    /// The headers, descriptions and words of objects, a part of [`AliasClass::HEAP`] for front ends whose data lies
+    /// in these and in buffers.
+    pub const OBJECTS: AliasClass = AliasClass(16);
+    /// The contents of buffers of plain bytes, a part of [`AliasClass::HEAP`] in which no object lies.
+    pub const BYTES: AliasClass = AliasClass(24);
     /// The values of the fields of objects, a part of [`AliasClass::HEAP`].
     pub const FIELDS: AliasClass = AliasClass(17);
     /// The numbers of the parts of [`AliasClass::FIELDS`]: the fields with different names are never in

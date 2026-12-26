@@ -80,6 +80,13 @@ fn changed_library() {
 
 /// The program is also one of those that are compiled ahead of time.
 #[test]
+fn early_returns() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/early_returns.js");
+    check("early_returns", program, include_str!("fixtures/compiled/early_returns.txt"));
+}
+
+/// The program is also one of those that are compiled ahead of time.
+#[test]
 fn replaced_members() {
     let program = include_str!("../../../examples/console-gc/programs/javascript/replaced_members.js");
     check("replaced_members", program, include_str!("fixtures/compiled/replaced_members.txt"));
@@ -104,6 +111,27 @@ fn converted_arguments() {
 fn field_work() {
     let program = include_str!("../../../examples/console-gc/programs/javascript/field_work.js");
     check("field_work", program, include_str!("fixtures/compiled/field_work.txt"));
+}
+
+/// The program is also one of those that are compiled ahead of time.
+#[test]
+fn made_views() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/made_views.js");
+    check("made_views", program, include_str!("fixtures/compiled/made_views.txt"));
+}
+
+/// The program is also one of those that are compiled ahead of time.
+#[test]
+fn bases() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/bases.js");
+    check("bases", program, include_str!("fixtures/compiled/bases.txt"));
+}
+
+/// The program is also one of those that are compiled ahead of time.
+#[test]
+fn replaced_iteration() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/replaced_iteration.js");
+    check("replaced_iteration", program, include_str!("fixtures/compiled/replaced_iteration.txt"));
 }
 
 programs! {

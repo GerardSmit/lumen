@@ -1,13 +1,15 @@
 //! One text for a chain of additions.
 //!
-//! `a + "/" + b + "/" + c` makes a text for each `+`, of which only the last one stays. Where the types say that
-//! all operands are texts and numbers and that each addition joins them, the additions before the last one only
-//! keep their right operand, and the last one is an [`Op::Concat`] of all of them. Neither runs code of the
-//! program. What makes an operand can do anything meanwhile, also with branches, as long as control that passes the
-//! first addition comes to the last one or leaves the function.
+//! `a + "/" + b + "/" + c` makes a text for each `+`, of which only the last one stays. Where one operand of the
+//! first addition is a text, all of them join. Then the additions before the last one only keep their right
+//! operand, and the last one is an [`Op::Concat`] of all of them, which runs no code of the program. An operand
+//! that the types do not say to be a text or a number becomes one in the place of its addition (see
+//! [`Intrinsic::TextAddend`]), which does and raises there what the addition did. What makes an operand can do
+//! anything meanwhile, also with branches, as long as control that passes the first addition comes to the last one
+//! or leaves the function.
 use super::infer::Types;
 use super::live::Ends;
-use super::{Arith, Const, Function, Module, Op, Operand, Reg, Rules, Type};
+use super::{Arith, Const, Function, Intrinsic, Module, Op, Operand, Reg, Rules, Type};
 use crate::aot_abi::dynamic as abi;
 use std::collections::BTreeSet;
 
@@ -16,17 +18,32 @@ const MOST_PARTS: usize = 8;
 /// Instructions looked at between two additions.
 const MOST_BETWEEN: usize = 64;
 
-/// The additions of a chain, in order, and the left operand of the first one.
+/// The additions of a chain, in order, and the left operand of the first one. Those in `other`, and that operand
+/// with `converts`, add what may be no text and no number.
 pub(super) struct Chain {
     first: Reg,
+    converts: bool,
     adds: Vec<usize>,
+    other: BTreeSet<usize>,
+}
+
+/// An operand that becomes a text or a number in a new register right before the join at `at`.
+pub(super) struct Late {
+    pub at: usize,
+    pub kept: Reg,
+    src: Reg,
+}
+
+impl Late {
+    pub(super) fn op(&self) -> Op { Op::library(self.kept, Intrinsic::TextAddend, [self.src]) }
 }
 
 /// Whether the function may have chains.
 pub(super) fn hinted(m: &Module, f: &Function) -> bool {
     if m.library.hooks.iter().any(|(h, _)| matches!(h, abi::Hook::Add | abi::Hook::ReflectedAdd | abi::Hook::Concat)) { return false; }
     let adds = f.code.iter().enumerate().filter(|(pc, i)| matches!(i.op, Op::Binary { op: Arith::Add, .. }) && joining(m.rules_at(f, *pc)));
-    adds.take(2).count() == 2 && f.code.iter().any(|i| matches!(i.op, Op::Const { value: Const::Text(_), .. } | Op::Concat { .. } | Op::Format { .. }))
+    adds.take(2).count() == 2 && (f.param_types.contains(&Type::Text)
+        || f.code.iter().any(|i| matches!(i.op, Op::Const { value: Const::Text(_), .. } | Op::Concat { .. } | Op::Format { .. })))
 }
 
 fn joining(rules: Rules) -> bool { rules.has(Rules::ADD_TEXT) && rules.has(Rules::ADD_FORMATS) }
@@ -34,8 +51,8 @@ fn joining(rules: Rules) -> bool { rules.has(Rules::ADD_TEXT) && rules.has(Rules
 pub(super) fn find(m: &Module, f: &Function, types: &Types, ends: &Ends) -> Vec<Chain> {
     if !hinted(m, f) { return vec![]; }
     let shown = |t: Type| matches!(t, Type::Text | Type::Num | Type::Int | Type::Int32 | Type::Float32);
-    // The result and the operands of an addition that joins texts.
-    let join = |pc: usize| {
+    // The result and the operands of an addition, and their types.
+    let sum = |pc: usize| {
         let Op::Binary { dst, op: Arith::Add, lhs, ref rhs, .. } = f.code[pc].op else { return None };
         let left = types.get(pc, lhs);
         let right = match rhs {
@@ -44,9 +61,10 @@ pub(super) fn find(m: &Module, f: &Function, types: &Types, ends: &Ends) -> Vec<
             Operand::Const(Const::Int(_)) => Type::Int,
             Operand::Const(_) => return None,
         };
-        let fits = joining(m.rules_at(f, pc)) && shown(left) && shown(right) && (left == Type::Text || right == Type::Text);
-        fits.then_some((dst, lhs, rhs))
+        joining(m.rules_at(f, pc)).then_some((dst, lhs, rhs, left, right))
     };
+    // Those of one that joins texts, whatever was added before.
+    let join = |pc: usize| sum(pc).filter(|&(.., left, right)| left == Type::Text || right == Type::Text);
     let mut handlers: Vec<usize> = f.frame_handler.iter().map(|h| h.at).collect();
     let mut jumps: Vec<(usize, usize)> = vec![];
     for (pc, i) in f.code.iter().enumerate() {
@@ -62,7 +80,7 @@ pub(super) fn find(m: &Module, f: &Function, types: &Types, ends: &Ends) -> Vec<
     };
     let next = |a: usize, r: Reg| {
         for pc in (a + 1..f.code.len()).take(MOST_BETWEEN) {
-            if let Some((dst, lhs, rhs)) = join(pc) {
+            if let Some((dst, lhs, rhs, ..)) = sum(pc) {
                 if lhs == r { return (*rhs != Operand::Reg(r) && paired(a, pc, r, dst)).then_some(pc); }
             }
             let mut touched = false;
@@ -77,20 +95,25 @@ pub(super) fn find(m: &Module, f: &Function, types: &Types, ends: &Ends) -> Vec<
         let mut adds = vec![pc];
         while adds.len() + 1 < MOST_PARTS {
             let last = adds[adds.len() - 1];
-            let Some(at) = join(last).and_then(|(dst, ..)| next(last, dst)) else { break };
+            let Some(at) = sum(last).and_then(|(dst, ..)| next(last, dst)) else { break };
             adds.push(at);
         }
         // The operand of the last one has no instruction that could load it.
-        if matches!(join(adds[adds.len() - 1]), Some((_, _, Operand::Const(_)))) { adds.pop(); }
+        if matches!(sum(adds[adds.len() - 1]), Some((_, _, Operand::Const(_), ..))) { adds.pop(); }
         while adds.len() > 1 {
-            let Some((_, first, _)) = join(adds[0]) else { break };
+            let Some((_, first, rhs, left, _)) = sum(adds[0]) else { break };
+            // What is left of a chain begins with a text, whatever the types say.
+            let converts = adds[0] == pc && !shown(left);
+            // The first operand is read where it is, or the text behind one that is not.
+            let read = match rhs { Operand::Reg(r) if converts => *r, _ => first };
             let mut written = false;
             for at in adds[0] + 1..adds[adds.len() - 1] {
-                if !adds.contains(&at) { f.code[at].op.visit(&mut |r, writes| written |= writes && r == first); }
+                if !adds.contains(&at) { f.code[at].op.visit(&mut |r, writes| written |= writes && r == read); }
             }
             if !written {
                 taken.extend(adds.iter().copied());
-                found.push(Chain { first, adds });
+                let other = adds.iter().copied().filter(|&at| sum(at).is_some_and(|(.., right)| !shown(right))).collect();
+                found.push(Chain { first, converts, adds, other });
                 break;
             }
             adds.remove(0);
@@ -100,26 +123,42 @@ pub(super) fn find(m: &Module, f: &Function, types: &Types, ends: &Ends) -> Vec<
 }
 
 impl Chain {
-    /// Join once. Every instruction keeps its place. Gives that of the join.
-    pub(super) fn write(self, f: &mut Function) -> usize {
-        let mut parts = vec![self.first];
-        let last = self.adds[self.adds.len() - 1];
+    /// Join once. Every instruction keeps its place. Gives that of the join, and what has to come before it.
+    pub(super) fn write(self, f: &mut Function) -> (usize, Option<Late>) {
+        let mut parts = vec![];
+        let (first, last) = (self.adds[0], self.adds[self.adds.len() - 1]);
+        let mut late = None;
         for pc in self.adds {
             let Op::Binary { dst, rhs, .. } = std::mem::replace(&mut f.code[pc].op, Op::Nop) else { continue };
-            if pc == last {
+            let other = self.other.contains(&pc);
+            if pc == last && !other {
                 if let Operand::Reg(r) = rhs { parts.push(r); }
                 f.code[pc].op = Op::Concat { dst, parts: std::mem::take(&mut parts) };
                 continue;
             }
             let kept = f.regs;
             f.regs += 1;
+            if pc == first {
+                if let (true, &Operand::Reg(text)) = (self.converts, &rhs) {
+                    parts = vec![kept, text];
+                    f.code[pc].op = Op::library(kept, Intrinsic::TextAddend, [self.first]);
+                    continue;
+                }
+                parts.push(self.first);
+            }
             parts.push(kept);
+            if pc == last {
+                if let Operand::Reg(src) = rhs { late = Some(Late { at: pc, kept, src }); }
+                f.code[pc].op = Op::Concat { dst, parts: std::mem::take(&mut parts) };
+                continue;
+            }
             f.code[pc].op = match rhs {
+                Operand::Reg(src) if other => Op::library(kept, Intrinsic::TextAddend, [src]),
                 Operand::Reg(src) => Op::Copy { dst: kept, src },
                 Operand::Const(value) => Op::Const { dst: kept, value },
             };
         }
-        last
+        (last, late)
     }
 }
 
@@ -140,7 +179,11 @@ mod tests {
         m.check().unwrap();
         let types = infer::module(&m);
         let chains = find(&m, &m.functions[0], &types[0], &Ends::of(&m.functions[0]));
-        for c in chains { c.write(&mut m.functions[0]); }
+        let late: Vec<Late> = chains.into_iter().filter_map(|c| c.write(&mut m.functions[0]).1).collect();
+        super::super::splice::replace(&mut m.functions[0], |pc, op, out| {
+            out.extend(late.iter().filter(|l| l.at == pc).map(Late::op));
+            out.push(op);
+        });
         m.check().unwrap();
         m.functions[0].code.iter().map(|i| i.op.clone()).collect()
     }
@@ -188,7 +231,47 @@ mod tests {
     }
 
     #[test]
-    fn what_is_seen_or_can_run_code_is_not_joined_later() {
+    fn an_operand_of_any_type_is_converted_where_it_was_added() {
+        let sum = 3;
+        let addend = |dst, src| Op::library(dst, Intrinsic::TextAddend, [src]);
+        let ops = joined(|b| {
+            let sum = b.reg();
+            add(b, sum, 1, 2);
+            add(b, sum, sum, 0);
+            b.ret([sum]);
+        });
+        assert_eq!(ops[..2], [addend(4, 2), Op::Concat { dst: sum, parts: vec![1, 4, 0] }]);
+        // The first one, before the text it is added to, and the last one, before the join.
+        let ops = joined(|b| {
+            let sum = b.reg();
+            add(b, sum, 2, 1);
+            add(b, sum, sum, 2);
+            b.ret([sum]);
+        });
+        assert_eq!(ops[..3], [addend(4, 2), addend(5, 2), Op::Concat { dst: sum, parts: vec![4, 1, 5] }]);
+        // That text is another one by then, so the chain starts behind it, with the text that the first sum is.
+        let ops = joined(|b| {
+            let sum = b.reg();
+            add(b, sum, 2, 1);
+            b.constant(1, Const::text("x"));
+            add(b, sum, sum, 2);
+            add(b, sum, sum, 0);
+            b.ret([sum]);
+        });
+        assert!(matches!(ops[0], Op::Binary { dst: 3, lhs: 2, .. }));
+        assert_eq!(ops[2..4], [addend(4, 2), Op::Concat { dst: sum, parts: vec![sum, 4, 0] }]);
+        // Nothing says that these join.
+        assert!(parts(&joined(|b| {
+            let (sum, slash) = (b.reg(), b.reg());
+            b.constant(slash, Const::text("/"));
+            add(b, sum, 2, 0);
+            add(b, sum, sum, 2);
+            b.ret([sum, slash]);
+        })).is_empty());
+    }
+
+    #[test]
+    fn what_is_seen_is_not_joined_later() {
         // Another reader of the first text.
         assert!(parts(&joined(|b| {
             let (one, two) = (b.reg(), b.reg());
@@ -196,13 +279,7 @@ mod tests {
             add(b, two, one, 0);
             b.ret([one, two]);
         })).is_empty());
-        // An operand of any type, whose conversion can do anything.
-        assert!(parts(&joined(|b| {
-            let sum = b.reg();
-            add(b, sum, 1, 2);
-            add(b, sum, sum, 0);
-            b.ret([sum]);
-        })).is_empty());
+
         // Numbers add up before they are joined.
         assert!(parts(&joined(|b| {
             let sum = b.reg();

@@ -6,6 +6,10 @@
 //! goes by [`Table::note_write`], and compiled code stores in neither kind of table, so ordinary stores pay nothing.
 //!
 //! What the library adds to itself before the program starts, and other entries of the same tables, change no answer.
+//!
+//! A second word says the same of how the library goes over its own values. A language that lets a program replace that
+//! for all lists, or for all of their iterators, holds its way in the tables of what these inherit, and names the
+//! entries with [`Intrinsic::WatchMember`]. While the word is not zero nobody has to look there.
 use super::*;
 use alloc::sync::Arc;
 use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
@@ -13,14 +17,22 @@ use core::sync::atomic::{AtomicU32, Ordering::Relaxed};
 /// Entries that a program relies on, and the word to clear when one of them is another one.
 #[derive(Clone)]
 pub(super) struct Declared {
-    pub(super) word: Arc<AtomicU32>,
+    pub(super) words: Arc<[AtomicU32; 2]>,
+    /// Which of them.
+    pub(super) which: usize,
     pub(super) members: Vec<Member>,
 }
 
 /// One of them: its name with the hash, and the word it holds, which is no owner. An object cannot give its place to
 /// another one before its entry changed.
 #[derive(Clone)]
-pub(super) struct Member { pub(super) name: Value, pub(super) hash: u64, pub(super) held: Word }
+pub(super) struct Member {
+    pub(super) name: Value,
+    pub(super) hash: u64,
+    pub(super) held: Word,
+    /// The owner of `held` where that is still looked at after the entry changed, so that nothing else gets its place.
+    pub(super) owner: Value,
+}
 
 impl Member {
     fn holds(&self, v: &Value) -> bool { (v.0.tag, v.0.bits) == (self.held.tag, self.held.bits) }
@@ -36,9 +48,9 @@ impl Member {
 impl Table {
     /// Clear the word of [`Rest::declared`] when an entry there is not as declared any more.
     pub(super) fn check_declared(&self) {
-        let Some(d) = self.declared.as_ref().filter(|d| d.word.load(Relaxed) != 0) else { return };
+        let Some(d) = self.declared.as_ref().filter(|d| d.words[d.which].load(Relaxed) != 0) else { return };
         let kept = |m: &Member| self.find(m.hash, |key| m.is_named(key)).and_then(|at| self.plain_value(at, None)).is_some_and(|v| m.holds(v));
-        if !d.members.iter().all(kept) { d.word.store(0, Relaxed); }
+        if !d.members.iter().all(kept) { d.words[d.which].store(0, Relaxed); }
     }
 
     /// Whether `v` is an object that [`Rest::declared`] names, so that a store in its place has to be told.
@@ -47,12 +59,23 @@ impl Table {
     }
 }
 
+/// With the `ON_*` kind of a value, the kind that the table of what its iterators inherit has.
+const STEPS_OF: u8 = 64;
+
+/// The table of what the iterators over a value of the kind inherit. Those of typed arrays and of lists are the same.
+pub(super) fn steps_of(kind: u8) -> u8 { STEPS_OF | if kind == abi::ON_TYPED { abi::ON_LIST } else { kind } }
+
+/// The kind of a value that the library goes over by itself.
+pub(super) fn gone_over(v: &Value) -> Option<u8> {
+    receiver_kind(v).filter(|k| matches!(*k, abi::ON_TEXT | abi::ON_LIST | abi::ON_MAP | abi::ON_SET | abi::ON_TYPED))
+}
+
 impl Context {
     /// Tell compiled code from now on whether these members of globals hold these constants, see
     /// [`abi::CallStack::library`]. When one does not, it is told that they do not.
     pub(in crate::managed::dynamic) fn watch_library(&self, relied: &[[u32; 3]]) -> Res<()> {
         let state = self.state();
-        let member = |name: &Value, held: &Value| -> Res<Member> { Ok(Member { name: name.clone(), hash: self.hash(name)?, held: held.word() }) };
+        let member = |name: &Value, held: &Value| -> Res<Member> { Ok(Member { name: name.clone(), hash: self.hash(name)?, held: held.word(), owner: Value::NIL }) };
         let (mut spaces, mut globals): (Vec<(u32, Value, Vec<Member>)>, Vec<_>) = (Vec::new(), Vec::new());
         for &[space, name, value] in relied {
             let at = match spaces.iter().position(|s| s.0 == space) {
@@ -70,27 +93,98 @@ impl Context {
             self.push(&mut spaces[at].2, member(key, value)?)?;
         }
         if spaces.is_empty() { return Ok(()); }
-        let word = &state.activations.library;
-        let declared = |members: Vec<Member>| Some(Box::new(Declared { word: word.clone(), members }));
+        let words = &state.activations.library;
+        let declared = |members: Vec<Member>| Some(Box::new(Declared { words: words.clone(), which: abi::LIBRARY_MEMBERS, members }));
         for (_, on, members) in spaces {
             on.adjust_table(|t| { t.flags |= WATCHED; t.declared = declared(members); });
         }
         state.globals.adjust_table(|t| t.declared = declared(globals));
-        word.store(1, Relaxed);
+        words[abi::LIBRARY_MEMBERS].store(1, Relaxed);
         Ok(())
+    }
+
+    /// [`Intrinsic::WatchMember`].
+    pub(in crate::managed::dynamic) fn watch_member(&self, on: &Value, name: &Value) -> Res<()> {
+        let Some(held) = self.raw_get(on, name)? else { return self.raise(abi::TYPE) };
+        let member = Member { name: name.clone(), hash: self.hash(name)?, held: held.word(), owner: held };
+        let words = &self.state().activations.library;
+        let kept = on.adjust_table(|t| {
+            t.flags |= WATCHED;
+            if t.declared.is_none() { t.declared = Some(Box::new(Declared { words: words.clone(), which: abi::LIBRARY_STEPS, members: Vec::new() })); }
+            let Some(d) = t.declared.as_mut().filter(|d| d.which == abi::LIBRARY_STEPS) else { return false };
+            let fits = d.members.try_reserve(1).is_ok();
+            if fits { d.members.push(member); }
+            fits
+        });
+        if kept == Some(true) { Ok(()) } else { self.raise(abi::TYPE) }
+    }
+
+    /// Whether the program put nothing in the place of how the library goes over any of its values.
+    #[inline]
+    pub(in crate::managed::dynamic) fn steps_as_declared(&self) -> bool {
+        self.state().activations.library[abi::LIBRARY_STEPS].load(Relaxed) != 0
+    }
+
+    /// The function that `hook` spells for all values of `kind` when the program put it in the place of the library's:
+    /// NIL when it only took that away. An accessor there is asked for `on`.
+    pub(super) fn t_replaced(&self, on: &Value, kind: u8, hook: Hook) -> Res<Option<Value>> {
+        if self.steps_as_declared() { return Ok(None); }
+        let index = self.state().module.hooks[hook as usize];
+        if index == abi::NONE { return Ok(None); }
+        self.t_replaced_as(on, kind, self.constant(index))
+    }
+
+    /// [`Context::t_replaced`] by name, for a read of the member.
+    pub(super) fn t_replaced_as(&self, on: &Value, kind: u8, name: &Value) -> Res<Option<Value>> {
+        Ok(match self.t_changed_step(kind, name)? {
+            None => None,
+            Some(Prop::Plain(v)) => Some(if v.is_empty() { Value::NIL } else { v }),
+            Some(Prop::Getset(g)) if g.get.is_nil() => Some(Value::NIL),
+            Some(Prop::Getset(g)) => Some(self.t_call_getter(on, &g.get)?),
+        })
+    }
+
+    /// The hook's name in the image is text, even when the library registered a symbol.
+    /// Use the table's key comparison to find the declaration, then look up its original key.
+    fn t_changed_step(&self, kind: u8, name: &Value) -> Res<Option<Prop>> {
+        let Some(table) = self.t_extension_table(&self.state().globals.clone(), kind)? else { return Ok(None) };
+        Ok(table.read_table(|t| {
+            let d = t.declared.as_ref().filter(|d| d.which == abi::LIBRARY_STEPS)?;
+            let me = table.handle()?;
+            let m = d.members.iter().find(|m| self.t_same(me, &m.name, name))?;
+            match t.find_prop(m.hash, |key| self.t_same(me, key, &m.name)) {
+                Some(Prop::Plain(v)) if m.holds(&v) => None,
+                None => Some(Prop::Plain(Value::NIL)),
+                other => other,
+            }
+        }).flatten())
+    }
+
+    /// Whether `hook` of all values of `kind` is as the library has it. Nothing runs.
+    pub(super) fn t_kept(&self, kind: u8, hook: Hook) -> bool {
+        if self.steps_as_declared() { return true; }
+        let index = self.state().module.hooks[hook as usize];
+        index == abi::NONE || matches!(self.t_changed_step(kind, self.constant(index)), Ok(None))
+    }
+
+    /// Whether the elements of `on` are what a program gets that iterates it, for a value that the library goes over by
+    /// itself: neither the value nor what it inherits has another way, and nor have its iterators.
+    pub(in crate::managed::dynamic) fn steps_plainly(&self, on: &Value) -> bool {
+        self.hook(on, Hook::Iterate).is_none()
+            && (self.steps_as_declared() || gone_over(on).is_none_or(|kind| self.t_kept(kind, Hook::Iterate) && self.t_kept(steps_of(kind), Hook::Next)))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::managed::dynamic::image::tests::with_library;
+    use crate::managed::dynamic::image::tests::{with_hooks, with_library};
 
     fn library_kept(ctx: &Context) -> bool {
         let state = ctx.state();
         // SAFETY: the thread owns the open, idle context, whose header points to a word of the state.
         let told = unsafe { *((*state.activations.header()).library as usize as *const u32) };
-        assert_eq!(told, state.activations.library.load(Relaxed));
+        assert_eq!(told, state.activations.library[abi::LIBRARY_MEMBERS].load(Relaxed));
         told != 0
     }
 
@@ -125,6 +219,59 @@ mod tests {
                 assert_eq!(library_kept(ctx), kept, "{n}");
             });
         }
+    }
+
+    #[test]
+    fn how_all_lists_are_gone_over_counts_from_when_it_is_replaced() {
+        let rules = Rules::FIELDS_ARE_KEYS.with(Rules::PROTOTYPE_FIELD).with(Rules::ITERATOR_RECORDS);
+        with_hooks(rules, &["each", "step", "other"], &[], &[(Hook::Iterate, 0), (Hook::Next, 1)], |ctx| {
+            let object = || ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let (lists, steps, owns, another) = (object(), object(), [object(), object()], object());
+            for (kind, table, own) in [(abi::ON_LIST, &lists, 0), (steps_of(abi::ON_LIST), &steps, 1)] {
+                let name = ctx.new_text(&alloc::format!("\0builtin{kind}")).unwrap();
+                ctx.raw_set(&ctx.state().globals, name, table.clone()).unwrap();
+                ctx.raw_set(table, ctx.constant(own as u32).clone(), owns[own].clone()).unwrap();
+                ctx.watch_member(table, ctx.constant(own as u32)).unwrap();
+            }
+            let list = ctx.new_list(abi::LIST, alloc::vec![Value::int(4)]).unwrap();
+            let map = ctx.new_list(abi::MAP, Vec::new()).unwrap();
+            ctx.raw_set(&lists, ctx.constant(2).clone(), another.clone()).unwrap();
+            assert!(ctx.steps_as_declared() && ctx.steps_plainly(&list));
+            // The iterators do something else, and then what they did before.
+            ctx.raw_set(&steps, ctx.constant(1).clone(), another.clone()).unwrap();
+            assert!(!ctx.steps_as_declared() && !ctx.steps_plainly(&list) && ctx.steps_plainly(&map));
+            assert!(ctx.t_replaced(&list, steps_of(abi::ON_LIST), Hook::Next).unwrap().is_some_and(|v| v.same(&another)));
+            assert!(ctx.t_replaced(&list, abi::ON_LIST, Hook::Iterate).unwrap().is_none());
+            ctx.raw_set(&steps, ctx.constant(1).clone(), owns[1].clone()).unwrap();
+            assert!(!ctx.steps_as_declared() && ctx.steps_plainly(&list));
+            // Without a way to go over them, only the library still does.
+            ctx.t_remove_own(&lists, ctx.constant(0)).unwrap();
+            assert!(!ctx.steps_plainly(&list) && ctx.t_replaced(&list, abi::ON_LIST, Hook::Iterate).unwrap().is_some_and(|v| v.is_nil()));
+            assert!(ctx.iterate(&list, 3).is_err());
+            let _ = ctx.take_raised();
+            ctx.pending.set(0);
+            assert_eq!(ctx.elements(&list).unwrap().iter().map(Value::as_index).collect::<Vec<_>>(), [Some(4)]);
+        });
+    }
+
+    #[test]
+    fn a_watched_symbol_is_found_by_the_name_of_its_hook() {
+        let rules = Rules::FIELDS_ARE_KEYS.with(Rules::PROTOTYPE_FIELD).with(Rules::ITERATOR_RECORDS);
+        with_hooks(rules, &["iteration method"], &[], &[(Hook::Iterate, 0)], |ctx| {
+            let table = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let key = super::super::super::text::to_symbol(ctx, &[ctx.constant(0).clone()]).unwrap();
+            let name = ctx.new_text(&alloc::format!("\0builtin{}", abi::ON_LIST)).unwrap();
+            ctx.raw_set(&ctx.state().globals, name, table.clone()).unwrap();
+            let original = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            ctx.raw_set(&table, key.clone(), original.clone()).unwrap();
+            ctx.watch_member(&table, &key).unwrap();
+            let list = ctx.new_list(abi::LIST, Vec::new()).unwrap();
+            ctx.raw_set(&table, key.clone(), Value::int(42)).unwrap();
+            assert!(!ctx.steps_plainly(&list));
+            assert_eq!(ctx.t_replaced(&list, abi::ON_LIST, Hook::Iterate).unwrap().unwrap().as_index(), Some(42));
+            ctx.raw_set(&table, key, original).unwrap();
+            assert!(ctx.steps_plainly(&list));
+        });
     }
 
     #[test]

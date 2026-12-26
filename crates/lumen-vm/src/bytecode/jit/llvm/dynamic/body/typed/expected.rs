@@ -15,7 +15,7 @@ pub(super) fn number(value: &Const) -> bool { matches!(value, Const::Num(_) | Co
 pub(super) fn result(op: &Op) -> Option<Reg> {
     match op {
         Op::GetField { dst, called: false, .. } | Op::GetIndex { dst, .. } | Op::GetCell { dst, .. } | Op::GetCapturedCell { dst, .. } | Op::GetStatic { dst, .. }
-        | Op::GetCapture { dst, .. } | Op::GetGlobal { dst, .. } | Op::Library { dst, .. }
+        | Op::GetCapture { dst, .. } | Op::GetGlobal { dst, .. } | Op::Library { dst, .. } | Op::Length { dst, .. }
         | Op::Call { results: Results::To { first: dst, count: 1 }, .. }
         | Op::Attempt { dst, id: Intrinsic::ListPush | Intrinsic::ListPop | Intrinsic::TextUnitAt | Intrinsic::MapGet, .. } => Some(*dst),
         _ => None,
@@ -60,6 +60,8 @@ fn holds(f: &ir::Function, pc: usize, r: Reg, numeric: &[bool]) -> bool {
 fn wanted(f: &ir::Function, from: usize, dst: Reg, numeric: &[bool], rules: crate::aot_abi::dynamic::Rules) -> bool {
     // Every register that holds the value, or a sum with it: what is a number then makes it one too.
     let mut same = BTreeSet::from([dst]);
+    // Those of them that are a sum. What is added up before it names an element is a position.
+    let mut sums = BTreeSet::new();
     let mut next = from + 1;
     for _ in 0..NEAR {
         let pc = next;
@@ -74,7 +76,9 @@ fn wanted(f: &ir::Function, from: usize, dst: Reg, numeric: &[bool], rules: crat
         let has = |r: &Reg| same.contains(r);
         match &i.op {
             Op::Copy { dst, src } => {
+                let sum = sums.contains(src);
                 if has(src) { same.insert(*dst); } else { same.remove(dst); }
+                if sum { sums.insert(*dst); } else { sums.remove(dst); }
                 if same.is_empty() { return false; }
                 continue;
             }
@@ -89,7 +93,10 @@ fn wanted(f: &ir::Function, from: usize, dst: Reg, numeric: &[bool], rules: crat
                     };
                     if beside { return true; }
                     if matches!(rhs, Operand::Const(_)) { return false; }
+                    let other = match rhs { Operand::Reg(r) if has(lhs) => *r, _ => *lhs };
+                    if super::used::beside(f, pc, other).is_some_and(|c| !number(c)) { return false; }
                     same.insert(*dst);
+                    sums.insert(*dst);
                     continue;
                 }
             }
@@ -107,10 +114,17 @@ fn wanted(f: &ir::Function, from: usize, dst: Reg, numeric: &[bool], rules: crat
             }
             _ => {}
         }
+        let key = match &i.op {
+            Op::GetIndex { on, key, .. } if !has(on) => Some(key),
+            Op::SetIndex { on, key, src } if !has(on) && !has(src) => Some(key),
+            _ => None,
+        }.filter(|key| has(key));
+        if key.is_some_and(|key| sums.contains(key)) { return true; }
         let (mut used, mut written) = (false, Vec::new());
         i.op.visit(&mut |r, write| if write { written.push(r); } else { used |= same.contains(&r); });
-        if used || i.op.ends() { return false; }
-        for r in written { same.remove(&r); }
+        // The name of an element can be anything.
+        if used && key.is_none() || i.op.ends() { return false; }
+        for r in written { same.remove(&r); sums.remove(&r); }
         if same.is_empty() { return false; }
     }
     false
@@ -152,6 +166,17 @@ mod tests {
             let f = b.finish().unwrap();
             numbers(&f, Rules::DOUBLE_NUMBERS)
         };
+        // A sum names an element by its position, and a value by itself can be a name.
+        let at = |sum: bool, text: bool| of(&move |b: &mut Builder| {
+            let (x, y) = (b.reg(), b.reg());
+            read(b, x, "x");
+            if text { b.constant(y, Const::text("a")); } else { b.copy(y, 1); }
+            if sum { b.binary(x, Arith::Add, x, y); }
+            b.emit(Op::GetIndex { dst: x, on: 2, key: x });
+            b.ret([x]);
+        });
+        assert_eq!(at(true, false), BTreeSet::from([0]));
+        assert!(at(true, true).is_empty() && at(false, false).is_empty());
         // A sum tells nothing by itself, a product of it does.
         let sum = |b: &mut Builder| { let (x, y) = (b.reg(), b.reg()); read(b, x, "x"); read(b, y, "y"); b.binary(x, Arith::Add, x, y); x };
         assert!(of(&|b| { let x = sum(b); b.ret([x]); }).is_empty());

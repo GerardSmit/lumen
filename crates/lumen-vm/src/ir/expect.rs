@@ -730,7 +730,7 @@ impl<'m> World<'m> {
                 out.push((*dst, h));
             }
             Op::Truth { dst, .. } | Op::Compare { dst, .. } | Op::IsKind { dst, .. } | Op::RunsNative { dst, .. } | Op::Contains { dst, .. } | Op::InstanceOf { dst, .. }
-            | Op::Delete { existed: dst, .. } | Op::IsClosure { dst, .. } | Op::HasAccessor { dst, .. } => out.push((*dst, Hint::Is(Type::Bool))),
+            | Op::Delete { existed: dst, .. } | Op::IsClosure { dst, .. } | Op::StepsPlainly { dst, .. } | Op::HasAccessor { dst, .. } => out.push((*dst, Hint::Is(Type::Bool))),
             Op::Convert { dst, to, .. } => out.push((*dst, Some(infer::convert_type(*to)).filter(|t| *t != Type::Any).map_or(Hint::Any, Hint::Is))),
             Op::Length { dst, .. } | Op::ArgCount { dst } | Op::RestCount { dst } => out.push((*dst, count)),
             Op::Concat { dst, .. } | Op::Format { dst, .. } => out.push((*dst, Hint::Is(Type::Text))),

@@ -1605,7 +1605,7 @@ impl Interp {
     /// else goes through the `Symbol.iterator` protocol (call `@@iterator`, then drain `.next()`).
     pub(crate) fn iterate(&mut self, v: &Value) -> Result<Vec<Value>, Abrupt> {
         match v {
-            Value::Str(s) => {
+            Value::Str(s) if crate::bytecode::iter_fast::text_ok(self) => {
                 self.check_heap(s.len() * std::mem::size_of::<Value>())?;
                 return Ok(s
                     .chars()

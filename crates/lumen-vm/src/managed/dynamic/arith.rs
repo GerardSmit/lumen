@@ -803,6 +803,7 @@ impl Context {
         let (text_a, text_b) = (a.is_text(), b.is_text());
         match op {
             ADD => {
+                if rules.has(Rules::SYMBOL_ADD_THROWS) && (text::is_symbol(a) || text::is_symbol(b)) { return self.raise(TYPE); }
                 if rules.has(Rules::ADD_TEXT) {
                     if text_a && text_b {
                         return self.concat(&[a.clone(), b.clone()]).map(Some);
