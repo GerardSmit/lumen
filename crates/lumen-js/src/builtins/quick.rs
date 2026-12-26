@@ -146,7 +146,11 @@ static QUICK: [Quick; COUNT] = {
         quick(nf_number, number, 1, 1, Number, &[]),
         releasing(quick(map_delete, delete::<false>, 1, 1, Truth, ENTRY_WRITES)),
         sparing(releasing(quick(set_delete, delete::<true>, 1, 1, Truth, ENTRY_WRITES))),
-        counting(releasing(quick(array_splice, splice, 1, 3, Own, ELEMENT_WRITES)), |i, this, a| removed(i, this, a).map(|_| Value::Bool(true))),
+        counting(releasing(quick(array_splice, splice, 1, 3, Own, ELEMENT_WRITES)), |i, this, a| {
+            removed(i, this, a, |p, from, count, added| {
+                p.splice(from, count, added.iter().cloned().map(PackedValue::pack))
+            }).map(|_| Value::Bool(true))
+        }),
         quick(array_at, at, 1, 1, Kept, &[]),
         quick(ta_buffer_get, view_buffer, 0, 0, Kept, &[]),
         quick(ta_byteoffset_get, view_offset, 0, 0, Number, &[]),
@@ -873,14 +877,19 @@ fn tests(args: &[Value], what: impl Fn(f64) -> bool) -> Option<Value> {
 }
 
 fn splice(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
-    removed(i, this, args).map(|removed| i.make_array(removed))
+    removed(i, this, args, |p, from, count, added| i.make_splice(p, from, count, added))
 }
 
 /// Longer arrays do not grow here, so that every length stays an index.
 const MOST_GROWN: usize = 1 << 30;
 
 /// What `splice` takes out of the array `this`, which has the arguments behind the second in its place then.
-fn removed(i: &Interp, this: &Value, args: &[Value]) -> Option<Vec<Value>> {
+fn removed<R>(
+    i: &Interp,
+    this: &Value,
+    args: &[Value],
+    take: impl FnOnce(&mut lumen_vm::table::PackedVec<PackedValue>, usize, usize, &[Value]) -> R,
+) -> Option<R> {
     let added = args.get(2..).unwrap_or_default();
     let (len, from, count) = {
         let b = usual_array(i, this)?;
@@ -901,7 +910,7 @@ fn removed(i: &Interp, this: &Value, args: &[Value]) -> Option<Vec<Value>> {
         (len, from, count)
     };
     let mut b = this.as_obj()?.try_borrow_mut().ok()?;
-    let removed = b.props.splice_packed(len as u32, from, count, added)?;
+    let removed = take(b.props.for_splice(len as u32, from, count)?, from, count, added);
     store_len(&mut b, (len - count + added.len()) as u32);
     Some(removed)
 }

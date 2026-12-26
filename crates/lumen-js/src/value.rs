@@ -1669,6 +1669,31 @@ impl Object {
         )
     }
 
+    /// Move the removed elements straight into their new array. A large result can take
+    /// over the whole buffer, while a short run goes into the new box's own slots.
+    pub(crate) fn new_spliced_array(
+        proto: Gc,
+        source: &mut props::PackedVec,
+        start: usize,
+        del: usize,
+        items: impl ExactSizeIterator<Item = PackedValue>,
+    ) -> Gc {
+        Self::new_array_parts(
+            Some(proto),
+            Props::array_shell(),
+            del,
+            [array_length(del)],
+            |d, slot, room| unsafe {
+                if del <= room {
+                    d.adopt_in_box(slot, room, std::iter::empty());
+                } else {
+                    d.install_in_box(slot, props::PackedVec::default());
+                }
+                source.splice_into(start, del, items, d.packed_mut().unwrap());
+            },
+        )
+    }
+
     /// What `exec` of a RegExp gives: an array of the match and its groups, with `index`, `input` and `groups`.
     #[inline]
     pub(crate) fn new_exec_result(proto: Gc, values: impl ExactSizeIterator<Item = PackedValue>, more: [PackedValue; 3]) -> Gc {

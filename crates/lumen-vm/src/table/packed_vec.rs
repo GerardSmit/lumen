@@ -400,15 +400,21 @@ impl<E: DenseSlot> PackedVec<E> {
             return None;
         }
         let p = unsafe { self.ptr.read() };
-        self.ptr = unsafe { self.ptr.add(1) };
-        self.len -= 1;
-        self.cap -= 1;
-        self.head += 1;
+        self.skip_front(1);
+        Some(p)
+    }
+
+    /// The first `n` slots have been moved out. Leave their space for a later prepend.
+    fn skip_front(&mut self, n: u32) {
+        debug_assert!(n <= self.len);
+        self.ptr = unsafe { self.ptr.add(n as usize) };
+        self.len -= n;
+        self.cap -= n;
+        self.head += n;
         // Give most of a drained front back once it dwarfs what is live.
-        if !self.inline && self.head >= 64 && self.head > 4 * self.len {
+        if !self.inline && self.head >= 64 && self.head > self.len.saturating_mul(4) {
             self.with_vec(0, |v| v.shrink_to(v.len() * 2));
         }
-        Some(p)
     }
 
     /// Insert `items` before the first element, in order. Uses front slack when there is
@@ -463,25 +469,53 @@ impl<E: DenseSlot> PackedVec<E> {
         del: usize,
         items: impl ExactSizeIterator<Item = E>,
     ) -> Vec<E> {
+        let mut removed = Self::default();
+        self.splice_into(start, del, items, &mut removed);
+        removed.into_vec(0)
+    }
+
+    /// As [`Self::splice`], moving the removed slots straight into an empty packed result.
+    /// Only external buffers can change owners. In-box slots must stay with their box.
+    pub fn splice_into(
+        &mut self,
+        start: usize,
+        del: usize,
+        items: impl ExactSizeIterator<Item = E>,
+        removed: &mut Self,
+    ) {
         let len = self.len as usize;
         assert!(start <= len && del <= len - start);
-        if start == 0 {
-            let removed = (0..del).filter_map(|_| self.pop_front()).collect();
+        assert!(!removed.is_none() && removed.len == 0);
+        if del == len && del != 0 && !self.inline && !removed.inline {
+            std::mem::swap(self, removed);
+            self.extend(items);
+            return;
+        }
+        if del > removed.cap as usize {
+            *removed = Self::with_capacity(del);
+        }
+        if start == 0 && del == 0 {
             self.prepend(items);
-            return removed;
+            return;
         }
         let n = items.len();
-        if n > del {
+        if start != 0 && n > del {
             self.reserve(n - del);
         }
-        let mut removed = Vec::with_capacity(del);
         let mut there = 0;
-        // SAFETY: what is removed lies within the elements, and there is room for what comes in its place.
-        // Until all of that is there, only the elements in front of it count.
+        // SAFETY: the removed slots are live and fit in the distinct destination. Give them
+        // up before inserting anything. A prefix leaves slack, a middle gap moves the tail.
         unsafe {
             let at = self.ptr.add(start);
-            std::ptr::copy_nonoverlapping(at, removed.as_mut_ptr(), del);
-            removed.set_len(del);
+            std::ptr::copy_nonoverlapping(at, removed.ptr, del);
+            removed.len = del as u32;
+            removed.plain.set(self.plain.get());
+            removed.flat.set(self.flat.get());
+            if start == 0 {
+                self.skip_front(del as u32);
+                self.prepend(items);
+                return;
+            }
             self.len = start as u32;
             if n != del {
                 std::ptr::copy(at.add(del), at.add(n), len - start - del);
@@ -494,7 +528,6 @@ impl<E: DenseSlot> PackedVec<E> {
         }
         assert_eq!(there, n, "an iterator of another length than it says");
         self.len = (len - del + n) as u32;
-        removed
     }
 
     pub fn truncate(&mut self, n: usize) {
@@ -880,6 +913,35 @@ pub(crate) mod tests {
         assert!(again.known_plain() && !again.flat.get() && Rc::strong_count(&o) == 7);
         drop((all, again));
         assert_eq!(Rc::strong_count(&o), 3);
+    }
+
+    #[test]
+    fn splice_hands_over_external_storage_but_keeps_inline_slots_in_their_box() {
+        let o = Rc::new(());
+        let mut p = PackedVec::from(vec![Slot::Obj(o.clone()); 128]);
+        assert!(p.all_plain());
+        let mut slots = [const { std::mem::MaybeUninit::<Slot>::uninit() }; 4];
+        let buf = slots.as_mut_ptr().cast::<Slot>();
+        let mut small = unsafe { PackedVec::inline_raw(buf, 0, 4) };
+        p.splice_into(0, 4, std::iter::empty(), &mut small);
+        assert!(small.as_ptr() == buf && small.known_plain() && !small.flat.get());
+        assert_eq!((small.len(), p.len(), Rc::strong_count(&o)), (4, 124, 129));
+
+        let first = p.as_ptr();
+        let mut all = PackedVec::default();
+        p.splice_into(0, 124, [prop(1.0)].into_iter(), &mut all);
+        assert!(all.as_ptr() == first && all.known_plain() && !all.flat.get());
+        assert_eq!((all.len(), Rc::strong_count(&o)), (124, 129));
+        assert_eq!(nums(&p), [1.0]);
+        drop(all);
+        assert_eq!(Rc::strong_count(&o), 5);
+
+        let mut out = PackedVec::default();
+        small.splice_into(0, 4, [prop(2.0)].into_iter(), &mut out);
+        assert!(small.inline && !out.inline && out.as_ptr() != buf);
+        assert_eq!(nums(&small), [2.0]);
+        drop(out);
+        assert_eq!(Rc::strong_count(&o), 1);
     }
 
     #[test]

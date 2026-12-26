@@ -394,6 +394,33 @@ fn lengths_do_not_consume_live_copies() {
     );
 }
 
+#[test]
+fn splice_moves_shifted_references_into_independent_arrays() {
+    check(
+        r#"
+        function cut() {
+            const a = [], alias = a;
+            for (let k = 0; k < 96; k++) a.push({k});
+            const small = a.splice(0, 3);
+            const part = a.splice(20, 32, small[2]);
+            const all = a.splice(0, a.length, part[1]);
+            all[20].k = -2;
+            alias[0].k = -1;
+            small.push(all.shift());
+            all.push({k: 100});
+            alias.push(part.pop());
+            return [small[2].k, small[3].k, part[0].k, part[1].k,
+                    all[18].k, all[19] === small[2], all[20].k, all[61].k,
+                    a.length, a[1].k, a[0] === part[1], part.length].join();
+        }
+        let result;
+        for (let i = 0; i < 250; i++) result = cut();
+        result
+        "#,
+        "-2,3,23,-1,22,true,55,100,2,54,true,31",
+    );
+}
+
 /// Lists put together from others, and lists that get elements in the place of others.
 #[test]
 fn natives_on_runs_of_elements() {

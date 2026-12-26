@@ -1062,13 +1062,11 @@ pub(super) fn array_splice_impl(
         let mut b = o.borrow_mut();
         let new_len = len - delete_count + item_count;
         if plain_len(&b) == Some(len as u32) && new_len <= u32::MAX as i64 {
-            if let Some(removed) =
-                b.props
-                    .splice_packed(len as u32, start as usize, delete_count as usize, items)
-            {
+            let (start, del) = (start as usize, delete_count as usize);
+            if let Some(source) = b.props.for_splice(len as u32, start, del) {
+                let removed = i.make_splice(source, start, del, items);
                 store_len(&mut b, new_len as u32);
-                drop(b);
-                return Ok(i.make_array(removed));
+                return Ok(removed);
             }
         }
     }
