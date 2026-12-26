@@ -18,9 +18,7 @@ fn new_set(i: &mut Interp, values: Vec<Value>) -> Value {
         new_from_ctor(i, "Set").unwrap_or_else(|_| Object::new(i.extra_protos.get("Set").cloned()));
     let mut entries = CollectionData::new(CollectionKind::Set);
     for v in values {
-        // Set records canonicalize -0 to +0.
-        let v = canonicalize_map_key(v);
-        entries.insert(v.clone(), v);
+        entries.insert(v, Value::Undefined);
     }
     i.give_entries(&obj, entries.into());
     Value::Obj(obj)
