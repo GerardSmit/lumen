@@ -581,7 +581,7 @@ pub struct Activations {
     sites: core::cell::UnsafeCell<Vec<abi::Site>>,
     callees: core::cell::UnsafeCell<Vec<abi::Callee>>,
     /// What [`abi::CallStack::library`] points to. The tables that can change it have it too.
-    pub(in crate::managed::dynamic) library: alloc::sync::Arc<core::sync::atomic::AtomicU32>,
+    pub(in crate::managed::dynamic) library: alloc::sync::Arc<[core::sync::atomic::AtomicU32; 2]>,
     /// How many activations the native stack surely takes.
     most: Cell<u64>,
     flag: RefCell<()>,
@@ -611,7 +611,8 @@ impl Activations {
             methods: 0, method_count: 0, changes: table::changes_address(),
             globals: 0, global_count: 0, writes: table::writes_address(), rules: 0, callees: 0, result: 0, lookups: 0, lookup_mask: 0, births: 0, closures: 0, literals: 0, literal_count: 0, burial: table::burial(), statics: 0, library: 0, walk: table::walk(),
         };
-        let library: alloc::sync::Arc<core::sync::atomic::AtomicU32> = Default::default();
+        // Nobody relies on a member yet, and nothing was put in the place of how values are gone over.
+        let library = alloc::sync::Arc::new([0, 1].map(core::sync::atomic::AtomicU32::new));
         let stack = abi::CallStack { library: library.as_ptr() as usize as u64, ..stack };
         Self {
             library, stack: core::cell::UnsafeCell::new(stack), records: core::cell::UnsafeCell::new(Vec::new()),

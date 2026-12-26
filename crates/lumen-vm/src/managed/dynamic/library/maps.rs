@@ -202,7 +202,7 @@ fn new_set(ctx: &Context, items: Vec<Value>) -> Res<Value> {
 
 /// The values of an iterable. A missing or empty argument has none.
 fn members(ctx: &Context, v: &Value) -> Res<Vec<Value>> {
-    if v.tag() <= abi::HOLE { Ok(Vec::new()) } else { snapshot(ctx, v) }
+    if v.tag() <= abi::HOLE { Ok(Vec::new()) } else { iterated(ctx, v) }
 }
 
 fn as_set(ctx: &Context, v: &Value) -> Res<Value> {
@@ -248,8 +248,10 @@ fn read(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             let map = new_empty(ctx, abi::MAP)?;
             if args.is_empty() { return Ok(map); }
             let iterates = ctx.rules().has(Rules::ITERABLES_ONLY) && !m.is_empty() || ctx.hook(&m, Hook::Iterate).is_some();
-            if m.table_kind() != Some(abi::MAP) && iterates {
-                for item in snapshot(ctx, &m)? {
+            // Another map is iterated like anything else, where the entries that gives are pairs.
+            let another = m.table_kind() == Some(abi::MAP) && ctx.rules().has(Rules::ITERABLES_ONLY) && !ctx.steps_plainly(&m);
+            if another || m.table_kind() != Some(abi::MAP) && iterates {
+                for item in iterated(ctx, &m)? {
                     let (k, v) = entry(ctx, &item)?;
                     put(ctx, &map, k, v)?;
                 }

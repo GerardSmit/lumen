@@ -1,9 +1,14 @@
-//! Tells the backend which of three regions a body reads or writes: its own registers, the records of the
-//! context ([`abi::CallStack`] and what it leads to), or everything else. No access through the pointer to one
-//! region reaches another one, so a store to an object leaves registers and records as they were read.
+//! Tells the backend which region a body reads or writes: its own registers, the records of the context
+//! ([`abi::CallStack`] and what it leads to), the contents of the buffers of typed views, or everything else, which is
+//! objects and their descriptions. No access through the pointer to one region reaches another one, so a store to an
+//! object leaves registers and records as they were read, and a store in a buffer leaves its view and its length, too.
 use crate::aot_abi::dynamic as abi;
 use lumen_codegen::{AliasClass, BinaryOp as Bin, Function, InstData, MemKind, Type, Value};
 use std::mem::offset_of;
+
+/// The class of the load that gives the address of the contents of a buffer. All such addresses come from one of these:
+/// what is loaded from anywhere else is no address there.
+pub(super) const BUFFER_ADDRESS: AliasClass = AliasClass(25);
 
 /// What a value can be the address of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,8 +21,12 @@ enum Root {
     Context,
     Stack,
     Record,
-    /// Loaded from anywhere but the context: an address outside the other two, or a number.
+    /// Loaded from anywhere but the context: the address of an object or its parts, or a number.
     Loaded,
+    /// The contents of a buffer.
+    Bytes,
+    /// Either of the last two, as the elements of a container of any kind.
+    Heap,
     Unknown,
 }
 
@@ -26,7 +35,8 @@ impl Root {
         match (self, other) {
             (a, b) if a == b => a,
             (Root::Unseen, x) | (x, Root::Unseen) => x,
-            (Root::Number, Root::Loaded) | (Root::Loaded, Root::Number) => Root::Loaded,
+            (Root::Number, x @ (Root::Loaded | Root::Bytes | Root::Heap)) | (x @ (Root::Loaded | Root::Bytes | Root::Heap), Root::Number) => x,
+            (Root::Loaded | Root::Bytes | Root::Heap, Root::Loaded | Root::Bytes | Root::Heap) => Root::Heap,
             _ => Root::Unknown,
         }
     }
@@ -36,6 +46,8 @@ impl Root {
             (Root::Unseen, _) | (_, Root::Unseen) => Root::Unseen,
             (x, Root::Number) | (Root::Number, x) => x,
             (Root::Loaded, Root::Loaded) => Root::Loaded,
+            // One of them is an address, so what was loaded is the number.
+            (x @ (Root::Bytes | Root::Heap), Root::Loaded) | (Root::Loaded, x @ (Root::Bytes | Root::Heap)) => x,
             _ => Root::Unknown,
         }
     }
@@ -71,7 +83,9 @@ impl Root {
                     Root::Record
                 }
             }
-            Root::Registers | Root::Record | Root::Loaded => Root::Loaded,
+            Root::Registers | Root::Record | Root::Loaded | Root::Heap => Root::Loaded,
+            // Nothing there is an address.
+            Root::Bytes => Root::Number,
             Root::Context | Root::Number | Root::Unknown => Root::Unknown,
         }
     }
@@ -80,7 +94,9 @@ impl Root {
         match self {
             Root::Registers => Some(AliasClass::FRAME),
             Root::Context | Root::Stack | Root::Record => Some(AliasClass::OTHER),
-            Root::Loaded => Some(AliasClass::HEAP),
+            Root::Loaded => Some(AliasClass::OBJECTS),
+            Root::Bytes => Some(AliasClass::BYTES),
+            Root::Heap => Some(AliasClass::HEAP),
             Root::Unseen | Root::Number | Root::Unknown => None,
         }
     }
@@ -105,6 +121,7 @@ pub(super) fn classify(f: &mut Function) {
                 let inst = f.inst(i);
                 let of = |v: Value| roots[f.resolve(v).index()];
                 let root = match inst {
+                    InstData::Load { .. } if f.mem_flags(i).class == BUFFER_ADDRESS => Some(Root::Bytes),
                     InstData::Load { kind, addr, offset } => Some(of(*addr).at(*kind, *offset)),
                     InstData::Binary { op, args: [x, y] } => Some(match op {
                         Bin::Iadd | Bin::Isub => of(*x).plus(of(*y)),
@@ -146,8 +163,49 @@ pub(super) fn classify(f: &mut Function) {
         let mut flags = f.mem_flags(i);
         flags.readonly |= fixed;
         if fixed { f.set_mem_flags(i, flags); }
-        if flags.class.is_known() { continue; }
+        if flags.class.is_known() && flags.class != BUFFER_ADDRESS { continue; }
         flags.class = class;
         f.set_mem_flags(i, flags);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use lumen_codegen::{FunctionBuilder, MemFlags, Signature};
+
+    #[test]
+    fn a_store_in_a_buffer_is_apart_from_its_view_and_from_objects() {
+        let mut f = Function::new("body", Signature::new(vec![Type::I64; 2], vec![]));
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let base = b.block_params(entry)[1];
+        let view = b.load(MemKind::I64, base, 8);
+        let vector = b.load(MemKind::I64, view, 16);
+        let data = b.load_with(MemKind::I64, vector, 0, MemFlags::new(BUFFER_ADDRESS));
+        // The offset of a view was loaded, too.
+        let offset = b.load(MemKind::I64, view, 24);
+        let start = b.binary(Bin::Iadd, data, offset);
+        let (words, done) = (b.create_block(), b.create_block());
+        let any = b.append_block_param(done, Type::I64);
+        let some = b.icmp(lumen_codegen::IntCC::Ne, offset, view);
+        b.brif(some, words, &[], done, &[start]);
+        b.switch_to_block(words);
+        b.store(MemKind::I64, start, offset, 0);
+        b.jump(done, &[vector]);
+        b.switch_to_block(done);
+        b.load(MemKind::I64, any, 8);
+        b.ret(&[]);
+        b.finish();
+        classify(&mut f);
+        let mut found: Vec<AliasClass> = Vec::new();
+        for block in f.layout.iter() {
+            for &i in &f.blocks[block.index()].insts {
+                if matches!(f.inst(i), InstData::Load { .. } | InstData::Store { .. }) { found.push(f.mem_flags(i).class); }
+            }
+        }
+        use AliasClass as A;
+        assert_eq!(found, [A::FRAME, A::OBJECTS, A::OBJECTS, A::OBJECTS, A::BYTES, A::HEAP]);
+        assert!(!A::BYTES.may_alias(A::OBJECTS) && A::HEAP.may_alias(A::BYTES) && A::HEAP.may_alias(A::OBJECTS));
     }
 }

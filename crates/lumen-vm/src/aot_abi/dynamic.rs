@@ -100,8 +100,10 @@ pub struct CallStack {
     pub burial: u64,
     /// The address of the first static of the program, one word each. It stays as long as the program is open.
     pub statics: u64,
-    /// The address of a `u32` that is 1, and not 0, while the members of the library that the program relies on, and the
-    /// globals they are found through, are as declared. It becomes zero for good. The address stays the same.
+    /// The address of two `u32`, each 1, and not 0, while something is as declared. It becomes zero for good. The address
+    /// stays the same. [`LIBRARY_MEMBERS`]: the members of the library that the program relies on, and the globals they
+    /// are found through. [`LIBRARY_STEPS`]: how the library goes over its lists, texts, maps and sets, see
+    /// [`Intrinsic::WatchMember`].
     pub library: u64,
     /// Where the entries of a map or set lie.
     pub walk: Walk,
@@ -2639,6 +2641,9 @@ intrinsics! {
     /// `(object, name, value)`: store the field as `SetAttribute` does. False, storing nothing, when the
     /// object refuses the write because it is locked or closed to a name it does not hold; true otherwise.
     TrySetAttribute = 905;
+    /// `(table, key)`: what `table` holds under `key` now is how the library goes over values, for as long as it holds
+    /// that: see [`CallStack::library`]. The table is the one of what all values of a kind inherit, or their iterators.
+    WatchMember = 906;
     /// `(text, delimiter, keep_empty, limit)`: the pieces, splitting from the end when a limit is given.
     TextSplitReverse = 903;
     /// `()`: stop in the debugger attached to the running program, if there is one. Nothing happens without one.
@@ -2977,6 +2982,11 @@ pub const CONST_TUPLE: u32 = 0x43;
 pub const CONST_SET: u32 = 0x44;
 pub const CONST_FROZEN_SET: u32 = 0x45;
 pub const CONST_MAP: u32 = 0x46;
+
+/// Which word [`CallStack::library`] has for the members of the library.
+pub const LIBRARY_MEMBERS: usize = 0;
+/// Which one it has for how values are gone over.
+pub const LIBRARY_STEPS: usize = 1;
 
 pub const MAGIC: u32 = 0x3144_4d4c;
 pub const IMAGE_VERSION: u32 = 6;

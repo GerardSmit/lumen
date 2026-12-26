@@ -2,7 +2,7 @@
 //! activation at the current instruction, before any memory has changed.
 use super::{abi, widen_number, Kind, Lower, Policy};
 use crate::bytecode::jit::emit;
-use lumen_codegen::{BinaryOp, Block, ConvOp, Function, FunctionBuilder, IntCC, MemKind, Signature, Type, UnaryOp, Value};
+use lumen_codegen::{AliasClass, BinaryOp, Block, ConvOp, Function, FunctionBuilder, IntCC, MemFlags, MemKind, Signature, Type, UnaryOp, Value};
 use std::mem::offset_of;
 
 mod contiguous;
@@ -55,7 +55,7 @@ pub(in super::super) fn read_element(
         let shift = b.iconst(Type::I64, i64::from(mem.bytes().trailing_zeros()));
         let offset = b.binary(BinaryOp::Ishl, index, shift);
         let at = b.binary(BinaryOp::Iadd, start, offset);
-        let bits = b.load(mem, at, 0);
+        let bits = b.load_with(mem, at, 0, MemFlags::new(AliasClass::BYTES));
         let value = as_double(b, code, mem, bits);
         b.jump(done, &[value]);
         b.switch_to_block(next);
@@ -78,7 +78,7 @@ pub(super) fn write_element(b: &mut FunctionBuilder<'_>, start: Value, kind: Val
         let offset = b.binary(BinaryOp::Ishl, index, shift);
         let at = b.binary(BinaryOp::Iadd, start, offset);
         let bits = element_bits(b, code, mem, value);
-        b.store(mem, at, bits, 0);
+        b.store_with(mem, at, bits, 0, MemFlags::new(AliasClass::BYTES));
         b.jump(done, &[]);
         b.switch_to_block(next);
     }
@@ -384,7 +384,7 @@ fn packed_span(b: &mut FunctionBuilder<'_>, view: Value, index: Value, bail: Blo
     b.guard_in_bounds(offset, bytes, bail);
     let room = b.binary(BinaryOp::Isub, bytes, offset);
     let ptr = b.load(MemKind::I64, view, offset_of!(abi::PackedView, pointer) as i32);
-    let data = b.load(MemKind::I64, ptr, 0);
+    let data = b.load_with(MemKind::I64, ptr, 0, MemFlags::new(super::super::super::regions::BUFFER_ADDRESS));
     let start = b.binary(BinaryOp::Iadd, data, offset);
     let kind = b.load(MemKind::I32, view, offset_of!(abi::PackedView, kind) as i32);
     (start, room, kind)
@@ -470,10 +470,10 @@ fn packed_access(
         if let Some(value) = src {
             let bits = element_bits(b, code, mem, value);
             if let Some(log) = undo { log.record(b, at, mem, bail); }
-            b.store(mem, at, bits, 0);
+            b.store_with(mem, at, bits, 0, MemFlags::new(AliasClass::BYTES));
             b.jump(done, &[]);
         } else {
-            let bits = b.load(mem, at, 0);
+            let bits = b.load_with(mem, at, 0, MemFlags::new(AliasClass::BYTES));
             if tagged && mem.ty() == Type::I32 {
                 let extend = if code == abi::ELEM_U32 { ConvOp::Uext } else { ConvOp::Sext };
                 let integer = b.convert(extend, Type::I64, bits);

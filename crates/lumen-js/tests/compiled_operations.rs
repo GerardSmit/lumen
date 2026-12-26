@@ -127,6 +127,13 @@ fn bases() {
     check("bases", program, include_str!("fixtures/compiled/bases.txt"));
 }
 
+/// The program is also one of those that are compiled ahead of time.
+#[test]
+fn replaced_iteration() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/replaced_iteration.js");
+    check("replaced_iteration", program, include_str!("fixtures/compiled/replaced_iteration.txt"));
+}
+
 programs! {
     absent_fields added_elements argument_lists bound_functions chosen_elements converted_objects
     counted_as_numbers counted_results deep_objects element_searches inherited_names instances

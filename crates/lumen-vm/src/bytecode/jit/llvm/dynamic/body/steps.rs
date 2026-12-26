@@ -144,6 +144,9 @@ impl Lower<'_, '_, '_> {
         // The value is taken apart where it is.
         let whole = fused.map(|f| Fused { own: None, ..f });
         if split {
+            // Without a pair nobody would see that the program changed how one is taken apart. That can happen in the
+            // loop, so this is asked at every step.
+            self.check_steps(slow);
             let entries = self.b.create_block();
             self.next_position(dst, it, at, entries)?;
             self.stepped(whole.as_ref(), has, None, done)?;
@@ -277,6 +280,7 @@ impl Lower<'_, '_, '_> {
         if self.cold() || !matches!(how, Spread::Pad) || !(1..=MOST_ITEMS).contains(&count) || written.contains(&src)
             || self.rules.has(Rules::ITERATES_PAIRS) { return ask(self); }
         let slow = self.b.create_block();
+        self.check_steps(slow);
         let view = self.view(src, slow);
         self.even(view, true, slow);
         let bare = bare_items(&mut self.b, view);
@@ -318,9 +322,9 @@ impl Lower<'_, '_, '_> {
         let wanted = self.b.iconst(Type::I64, (method | id as u64) as i64);
         let same = self.b.icmp(IntCC::Eq, bits, wanted);
         self.check(same, no);
-        // The pairs of a list may be taken apart in place, unless the program changed how lists are.
-        let asks = on.is_some() && id == Intrinsic::ListEntries;
-        if let Some(on) = on.filter(|_| !asks) {
+        if let Some(on) = on {
+            // An iterator is stepped through in place, and pairs are taken apart, unless the program changed how.
+            if matches!(id, Intrinsic::ListKeys | Intrinsic::ListValues | Intrinsic::ListEntries) { self.check_steps(other); }
             let view = self.view(on, no);
             self.even(view, true, other);
             let shape = self.b.load(MemKind::I64, view, std::mem::offset_of!(abi::Direct, shape) as i32);
@@ -331,13 +335,9 @@ impl Lower<'_, '_, '_> {
             let plain = self.b.binary(Bin::Bor, open, frozen);
             self.check(plain, other);
         }
-        if asks {
-            self.b.jump(other, &[]);
-        } else {
-            let yes = self.int(1);
-            self.store_flag(dst, yes)?;
-            self.b.jump(done, &[]);
-        }
+        let yes = self.int(1);
+        self.store_flag(dst, yes)?;
+        self.b.jump(done, &[]);
         self.b.switch_to_block(no);
         self.known.clear();
         let zero = self.int(0);
@@ -369,6 +369,7 @@ impl Lower<'_, '_, '_> {
         }
         let [no, ready] = std::array::from_fn(|_| self.b.create_block());
         let answer = self.b.append_block_param(ready, Type::I32);
+        self.check_steps(no);
         let view = self.view(src, no);
         self.even(view, true, no);
         let shape = self.b.load(MemKind::I64, view, std::mem::offset_of!(abi::Direct, shape) as i32);

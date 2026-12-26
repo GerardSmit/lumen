@@ -2270,6 +2270,17 @@ impl Lower<'_, '_, '_> {
         self.b.load(MemKind::I32, at, 0)
     }
 
+    /// Go on only while the library goes over its values as declared: what a program put in the place of that is
+    /// found by the runtime alone.
+    fn check_steps(&mut self, slow: Block) {
+        let stack = self.b.load(MemKind::I64, self.ctx, 0);
+        let at = self.b.load(MemKind::I64, stack, std::mem::offset_of!(abi::CallStack, library) as i32);
+        let kept = self.b.load(MemKind::I32, at, (abi::LIBRARY_STEPS * 4) as i32);
+        let zero = self.int(0);
+        let kept = self.b.icmp(IntCC::Ne, kept, zero);
+        self.check(kept, slow);
+    }
+
     fn check_library(&mut self, guard: &twin::LibraryGuard, slow: Block) {
         use std::mem::offset_of;
         if guard.name == twin::INTACT {
@@ -2802,6 +2813,7 @@ impl Lower<'_, '_, '_> {
                 // With no own names or prototypes a list has no Iterate
                 // or Next hook. The iterator stays private to this frame.
                 let slow = self.b.create_block();
+                self.check_steps(slow);
                 let view = self.view(b, slow);
                 self.even(view, true, slow);
                 let bare = bare_items(&mut self.b, view);

@@ -89,6 +89,10 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             Ok(made)
         }
         I::Globals => Ok(ctx.state().globals.clone()),
+        I::WatchMember => {
+            ctx.watch_member(&subject, &arg(args, 1))?;
+            Ok(Value::NIL)
+        }
         I::Unavailable => ctx.raise(UNSUPPORTED),
         I::ObjectValues => sequence(ctx, own_items(ctx, &subject, 0)?),
         I::ObjectEntries => sequence(ctx, own_items(ctx, &subject, 2)?),
