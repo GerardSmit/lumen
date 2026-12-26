@@ -1,5 +1,5 @@
-//! Fields in the typed body. A place asks the shape first. On a miss a shared helper checks the record of
-//! the place and that of the program (see `located.rs`) before leaving for the general body.
+//! Fields in the typed body. For arguments and loans, try the site's first layout before the shape index.
+//! A shared helper checks other layouts and the program's record (see `located.rs`) before leaving for the general body.
 //!
 //! What was looked up of an object stays true of it as long as its register does and nothing runs that could give it
 //! another shape. So the shape and the address of the fields stay in variables beside the register, and the next read
@@ -121,6 +121,15 @@ impl Lower<'_, '_, '_> {
         let (other, done) = (self.b.create_block(), self.b.create_block());
         let word = self.b.append_block_param(done, Type::I64);
         if let Some(key) = abi::ShapeSlots::key(name, u64::from(rules)) {
+            // The object can be at the end of a chain of loads. Read the slot independently.
+            // A store already has to wait for the object's view and write permission.
+            if !own && ((on as usize) < f.params || self.overlay.as_ref().is_some_and(|o| o.lent.contains(&on))) {
+                let more = self.b.create_block();
+                let site = self.build.field_site(self.unit, self.pc);
+                let at = borrowed::first_field(&mut self.b, self.ctx, fields, site, other, more);
+                self.b.jump(done, &[at]);
+                self.b.switch_to_block(more);
+            }
             let at = borrowed::indexed_field(&mut self.b, fields, key, other);
             self.b.jump(done, &[at]);
         } else {

@@ -339,6 +339,9 @@ impl Compiler {
         ir::attempts::module(&mut program);
         ir::branches::module(&mut program);
         ir::copies::module(&mut program);
+        // An inlined argument can now be free of tests for a missing value.
+        // Leave making it to the paths that still call, before placing their arguments.
+        ir::scalars::module(&mut program);
         program.fit();
         ir::copies::module(&mut program);
         ir::branches::module(&mut program);

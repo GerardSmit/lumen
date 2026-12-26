@@ -804,6 +804,51 @@ mod tests {
     }
 
     #[test]
+    fn a_supplied_argument_can_be_made_only_on_the_paths_that_hand_it_on() {
+        for first in [false, true] {
+            for second in [false, true] {
+                let mut m = checked(vec![main(|b| {
+                    let (p, one, hole, given) = (b.reg(), number(b, 1.0), b.reg(), b.label());
+                    table(b, p, &[("x", one)]);
+                    b.constant(hole, Const::Hole);
+                    b.emit(Op::BranchCompare { op: Compare::Strict, lhs: p, rhs: hole, when: false, to: given });
+                    b.fail(abi::TYPE);
+                    b.bind(given);
+                    for taken in [first, second] {
+                        sometimes(b, taken, |b| {
+                            b.set_global("log", p);
+                            b.ret(Args::none());
+                        }, |b| log(b, p, "x"));
+                    }
+                    b.ret(Args::none());
+                })]);
+                let before = outcome(&m);
+                module(&mut m);
+                super::super::branches::module(&mut m);
+                super::super::copies::module(&mut m);
+                module(&mut m);
+                m.fit();
+                super::super::verify::module(&m).unwrap();
+                assert_eq!(outcome(&m), before, "{m}");
+                let mut tests = 0;
+                let mut made = 0;
+                for i in &m.functions[0].code {
+                    match i.op {
+                        Op::BranchCompare { .. } => tests += 1,
+                        Op::New { .. } => {
+                            made += 1;
+                            assert_eq!(tests, made, "{m}");
+                        }
+                        Op::GetField { .. } => panic!("{m}"),
+                        _ => {}
+                    }
+                }
+                assert_eq!(made, 2, "{m}");
+            }
+        }
+    }
+
+    #[test]
     fn a_table_that_a_rare_path_hands_on_is_made_there() {
         let handed = |taken: bool, again: bool, read: bool| replaced(vec![main(|b| {
             let (p, one, two) = (b.reg(), number(b, 1.0), number(b, 2.0));

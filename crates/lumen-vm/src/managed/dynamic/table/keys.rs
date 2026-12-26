@@ -371,15 +371,23 @@ impl Context {
         old.is_some()
     }
 
+    /// Construction and weakness do not take part in an inherited entry operation. Skip those
+    /// roles before matching names, since the same name can also be a method or another hook.
+    pub(super) fn library_hashes(&self, inherited: bool) -> impl Iterator<Item = u64> + '_ {
+        let module = &self.state().module;
+        let methods = module.methods.iter()
+            .filter(|m| matches!(m.0, abi::ON_MAP | abi::ON_SET | abi::ON_FROZEN_SET | abi::ON_OBJECT)).map(|m| m.1);
+        let hooks = module.hooks.iter().enumerate().filter_map(move |(i, &name)| {
+            let skip = inherited && (i == Hook::Initialize as usize || i == Hook::Weak as usize);
+            (!skip && name != abi::NONE).then_some(name)
+        });
+        methods.chain(hooks).filter_map(|c| module.hints.get(c as usize)).map(|h| h.hash)
+    }
+
     /// Whether a name of this hash may be one the library gives containers or objects, or a hook.
     pub(super) fn t_names_library(&self, hash: u64) -> bool {
-        let state = self.state();
-        state.library_names.get_or_init(|| {
-            let module = &state.module;
-            let methods = module.methods.iter()
-                .filter(|m| matches!(m.0, abi::ON_MAP | abi::ON_SET | abi::ON_FROZEN_SET | abi::ON_OBJECT)).map(|m| m.1);
-            let hooks = module.hooks.iter().copied().filter(|h| *h != abi::NONE);
-            let mut hashes: Vec<u64> = methods.chain(hooks).filter_map(|c| module.hints.get(c as usize)).map(|h| h.hash).collect();
+        self.state().library_names.get_or_init(|| {
+            let mut hashes: Vec<u64> = self.library_hashes(false).collect();
             hashes.sort_unstable();
             hashes.dedup();
             hashes.into_boxed_slice()
@@ -693,6 +701,35 @@ mod tests {
             ctx.raw_set(&map, ctx.constant(0).clone(), function).unwrap();
             assert!(!ctx.t_finds_library(&map, on_map));
         });
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn inherited_entry_methods_ignore_only_unrelated_prototype_roles() {
+        use crate::managed::dynamic::image::tests::with_hooks;
+        let rules = Rules::FIELDS_ARE_KEYS.with(Rules::PROTOTYPE_FIELD).with(Rules::TEXT_KEYS);
+        let names = ["fetch", "init", "weak", "contains"];
+        let methods = [(abi::ON_MAP, 0, Intrinsic::MapGet as u32), (abi::ON_SET, 3, Intrinsic::MapHas as u32)];
+        for (init, weak, contains, clear) in [(1, 2, 3, true), (0, 2, 3, false), (1, 3, 3, false), (1, 2, 1, false)] {
+            let hooks = [(Hook::Initialize, init), (Hook::Weak, weak), (Hook::Contains, contains)];
+            with_hooks(rules, &names, &methods, &hooks, |ctx| {
+                let table = |kind| ctx.new_table(Table::new(kind)).unwrap();
+                let (parent, proto) = (table(abi::OBJECT), table(abi::OBJECT));
+                ctx.t_set_prototype(&proto, parent.clone()).unwrap();
+                ctx.raw_set(&proto, ctx.constant(init).clone(), Value::int(1)).unwrap();
+                ctx.raw_set(&proto, ctx.constant(weak).clone(), ctx.new_text("k").unwrap()).unwrap();
+                for (kind, receiver) in [(abi::MAP, abi::ON_MAP), (abi::SET, abi::ON_SET)] {
+                    let on = table(kind);
+                    ctx.t_set_prototype(&on, proto.clone()).unwrap();
+                    let finds = || ctx.t_finds_library(&on, crate::kind::Kinds::of(&[receiver]));
+                    assert_eq!(finds(), clear);
+                    ctx.raw_set(&parent, ctx.constant(0).clone(), Value::int(2)).unwrap();
+                    assert!(!finds());
+                    ctx.remove(&parent, ctx.constant(0)).unwrap();
+                    assert_eq!(finds(), clear);
+                }
+            });
+        }
     }
 
     #[test]
