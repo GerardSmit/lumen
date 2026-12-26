@@ -57,11 +57,6 @@ impl Table {
     pub(super) fn declares(&self, v: &Value) -> bool {
         v.tag() == abi::REF && self.declared.as_ref().is_some_and(|d| d.members.iter().any(|m| m.holds(v)))
     }
-
-    /// Whether [`Rest::declared`] has an entry of this name.
-    fn relies_on(&self, name: &Value) -> bool {
-        self.declared.as_ref().is_some_and(|d| d.members.iter().any(|m| m.is_named(name)))
-    }
 }
 
 /// With the `ON_*` kind of a value, the kind that the table of what its iterators inherit has.
@@ -141,27 +136,35 @@ impl Context {
 
     /// [`Context::t_replaced`] by name, for a read of the member.
     pub(super) fn t_replaced_as(&self, on: &Value, kind: u8, name: &Value) -> Res<Option<Value>> {
-        let Some(table) = self.t_extension_table(&self.state().globals.clone(), kind)? else { return Ok(None) };
-        if table.read_table(|t| t.relies_on(name)) != Some(true) { return Ok(None); }
-        Ok(match self.t_own_prop(&table, name, self.hash(name)?) {
-            None => Some(Value::NIL),
-            Some(Prop::Plain(v)) if table.read_table(|t| t.declares(&v)) == Some(true) => None,
+        Ok(match self.t_changed_step(kind, name)? {
+            None => None,
             Some(Prop::Plain(v)) => Some(if v.is_empty() { Value::NIL } else { v }),
             Some(Prop::Getset(g)) if g.get.is_nil() => Some(Value::NIL),
             Some(Prop::Getset(g)) => Some(self.t_call_getter(on, &g.get)?),
         })
     }
 
+    /// The hook's name in the image is text, even when the library registered a symbol.
+    /// Use the table's key comparison to find the declaration, then look up its original key.
+    fn t_changed_step(&self, kind: u8, name: &Value) -> Res<Option<Prop>> {
+        let Some(table) = self.t_extension_table(&self.state().globals.clone(), kind)? else { return Ok(None) };
+        Ok(table.read_table(|t| {
+            let d = t.declared.as_ref().filter(|d| d.which == abi::LIBRARY_STEPS)?;
+            let me = table.handle()?;
+            let m = d.members.iter().find(|m| self.t_same(me, &m.name, name))?;
+            match t.find_prop(m.hash, |key| self.t_same(me, key, &m.name)) {
+                Some(Prop::Plain(v)) if m.holds(&v) => None,
+                None => Some(Prop::Plain(Value::NIL)),
+                other => other,
+            }
+        }).flatten())
+    }
+
     /// Whether `hook` of all values of `kind` is as the library has it. Nothing runs.
     pub(super) fn t_kept(&self, kind: u8, hook: Hook) -> bool {
         if self.steps_as_declared() { return true; }
         let index = self.state().module.hooks[hook as usize];
-        if index == abi::NONE { return true; }
-        let name = self.constant(index);
-        let Ok(found) = self.t_extension_table(&self.state().globals.clone(), kind) else { return false };
-        let Some(table) = found.filter(|t| t.read_table(|t| t.relies_on(name)) == Some(true)) else { return true };
-        let Ok(hash) = self.hash(name) else { return false };
-        matches!(self.t_own_prop(&table, name, hash), Some(Prop::Plain(v)) if table.read_table(|t| t.declares(&v)) == Some(true))
+        index == abi::NONE || matches!(self.t_changed_step(kind, self.constant(index)), Ok(None))
     }
 
     /// Whether the elements of `on` are what a program gets that iterates it, for a value that the library goes over by
@@ -248,6 +251,26 @@ mod tests {
             let _ = ctx.take_raised();
             ctx.pending.set(0);
             assert_eq!(ctx.elements(&list).unwrap().iter().map(Value::as_index).collect::<Vec<_>>(), [Some(4)]);
+        });
+    }
+
+    #[test]
+    fn a_watched_symbol_is_found_by_the_name_of_its_hook() {
+        let rules = Rules::FIELDS_ARE_KEYS.with(Rules::PROTOTYPE_FIELD).with(Rules::ITERATOR_RECORDS);
+        with_hooks(rules, &["iteration method"], &[], &[(Hook::Iterate, 0)], |ctx| {
+            let table = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let key = super::super::super::text::to_symbol(ctx, &[ctx.constant(0).clone()]).unwrap();
+            let name = ctx.new_text(&alloc::format!("\0builtin{}", abi::ON_LIST)).unwrap();
+            ctx.raw_set(&ctx.state().globals, name, table.clone()).unwrap();
+            let original = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            ctx.raw_set(&table, key.clone(), original.clone()).unwrap();
+            ctx.watch_member(&table, &key).unwrap();
+            let list = ctx.new_list(abi::LIST, Vec::new()).unwrap();
+            ctx.raw_set(&table, key.clone(), Value::int(42)).unwrap();
+            assert!(!ctx.steps_plainly(&list));
+            assert_eq!(ctx.t_replaced(&list, abi::ON_LIST, Hook::Iterate).unwrap().unwrap().as_index(), Some(42));
+            ctx.raw_set(&table, key, original).unwrap();
+            assert!(ctx.steps_plainly(&list));
         });
     }
 

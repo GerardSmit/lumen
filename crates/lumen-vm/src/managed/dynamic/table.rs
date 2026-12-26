@@ -814,7 +814,8 @@ impl Table {
         let fixed = self.fixed.as_ref().map_or(&[][..], |f| &f.slots[..]);
         let values = self.items.iter().chain(fixed);
         let rest = self.rest.0.iter()
-            .flat_map(|r| [&r.name, &r.meta, &r.keys, &r.properties].into_iter().chain(&r.linear).chain(&r.hidden));
+            .flat_map(|r| [&r.name, &r.meta, &r.keys, &r.properties].into_iter().chain(&r.linear).chain(&r.hidden)
+                .chain(r.declared.iter().flat_map(|d| d.members.iter().flat_map(|m| [&m.name, &m.owner]))));
         let attributes = core::iter::once(&self.proto).chain(rest);
         // Keep ordinary records and dense arrays on the same strong-edge
         // traversal as functions. In particular a resumed slice still
@@ -1301,6 +1302,15 @@ mod tests {
             // Inline and reference-counted text buffers are not GC
             // payloads. Each expected edge must have a distinct GC box.
             let node = || ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            // The declaration still owns the original function after the program replaced it.
+            let (watched, original) = (node(), node());
+            ctx.raw_set(&watched, Value::int(1), original.clone()).unwrap();
+            ctx.watch_member(&watched, &Value::int(1)).unwrap();
+            ctx.raw_set(&watched, Value::int(1), Value::NIL).unwrap();
+            let mut seen = Seen(Vec::new());
+            watched.read_table(|t| t.trace(0, usize::MAX, &mut seen)).unwrap();
+            assert_eq!(seen.0, [(b'S', original.payload().unwrap() as *const _ as usize, 0)]);
+
             let mut dense = Table::from_items(abi::OBJECT, alloc::vec![node(), Value::int(42)]);
             let names = alloc::vec![Value::int(1), Value::int(2), Value::int(3)];
             let shape = Rc::new(Shape::layout(names.into_boxed_slice(), true));

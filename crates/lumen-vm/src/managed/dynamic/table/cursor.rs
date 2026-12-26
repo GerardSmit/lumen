@@ -260,7 +260,7 @@ impl Context {
     pub(super) fn t_iterate_reg(&self, r: &Regs, dst: u32, src: u32, scratch: u32, mode: u32) -> Res<()> {
         let frame = Frame::asked(r, scratch);
         // The register that held the only reference to an iterator is where its cursor goes.
-        if frame.entries && dst == src {
+        if frame.entries && dst == src && (mode != 3 || self.steps_as_declared()) {
             if let Some((held, places)) = r.peek(src, Self::t_take_held) {
                 r.set(dst, held);
                 for (i, n) in places.into_iter().enumerate() { r.set(scratch - 1 + i as u32, Value::int(n)); }

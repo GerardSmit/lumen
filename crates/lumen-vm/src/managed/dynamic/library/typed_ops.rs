@@ -313,7 +313,9 @@ fn make(ctx: &Context, kind: ElemKind, flags: u32, proto: Value, args: &[Value])
         }
         return ctx.typed_make(result);
     }
-    build(ctx, &shell, elements_of(ctx, &source)?)
+    // A view is copied directly. Other iterable sources supply the elements through their iterator.
+    let items = if converts && ctx.typed_info(&source).is_none() { iterated(ctx, &source)? } else { elements_of(ctx, &source)? };
+    build(ctx, &shell, items)
 }
 
 /// Store the `len` elements of `source` in `out` at once, when they are numbers that no code can answer for:
