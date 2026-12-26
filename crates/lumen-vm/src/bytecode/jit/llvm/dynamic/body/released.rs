@@ -81,13 +81,13 @@ fn empty(b: &mut FunctionBuilder<'_>, cell: Value) {
 }
 
 /// The word at the address `base` plus what the descriptor says at `offset`.
-fn at(b: &mut FunctionBuilder<'_>, burial: Value, base: Value, offset: usize) -> Value {
+pub(super) fn at(b: &mut FunctionBuilder<'_>, burial: Value, base: Value, offset: usize) -> Value {
     let delta = b.load(MemKind::I64U32, burial, field(offset));
     b.binary(Bin::Iadd, base, delta)
 }
 
 /// Go on where the word at the address `at` is zero.
-fn nothing(b: &mut FunctionBuilder<'_>, at: Value, miss: Block) {
+pub(super) fn nothing(b: &mut FunctionBuilder<'_>, at: Value, miss: Block) {
     let (held, zero) = (b.load(MemKind::I64, at, 0), b.iconst(Type::I64, 0));
     let none = b.icmp(IntCC::Eq, held, zero);
     b.guard(none, miss);

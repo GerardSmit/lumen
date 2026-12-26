@@ -24,6 +24,7 @@ pub(super) use loans::Around;
 mod packed;
 mod spans;
 mod straight;
+mod used;
 mod whole;
 pub(super) use packed::read_element;
 pub(in super::super) use packed::{borrowed_scalar, index_word, read_number, write_number, Span, Undo};
@@ -370,26 +371,11 @@ fn no_number(ty: ir::Type) -> bool { matches!(ty, ir::Type::Text | ir::Type::Boo
 /// a loop supplies its keys by iteration. This is a cost choice only.
 /// The ordinary load still guards the container, key, presence and bounds.
 /// An independent numeric accumulator can remain promoted across the load.
-fn tagged_read(f: &ir::Function, pc: usize, key: u32, dst: u32) -> bool {
-    use ir::Op;
-    // Look only as far as the first use in a short straight-line prefix.
-    for i in f.code.iter().skip(pc + 1).take(8) {
-        let op = &i.op;
-        match op {
-            Op::Branch { test: r, .. } | Op::BranchNil { test: r, .. }
-            | Op::Truth { src: r, .. } | Op::Length { src: r, .. }
-            | Op::GetField { on: r, .. } | Op::SetField { on: r, .. }
-            | Op::GetIndex { on: r, .. } | Op::SetIndex { on: r, .. }
-                if *r as u32 == dst => return true,
-            _ => {}
-        }
-        let mut touches = false;
-        op.visit(&mut |r, _| touches |= r as u32 == dst);
-        if touches || op.ends() || op.target().is_some() { break; }
-    }
+fn tagged_read(f: &ir::Function, pc: usize, key: u32, dst: u32, rules: Rules) -> bool {
+    if used::tagged(f, pc, dst as usize, rules) { return true; }
     // A Next result can be a string key even in otherwise numeric code.
     for i in f.code[..pc].iter().rev().take(8) {
-        if matches!(i.op, Op::Next { dst, .. } if dst as u32 == key) { return true; }
+        if matches!(i.op, ir::Op::Next { dst, .. } if dst as u32 == key) { return true; }
         let mut writes = false;
         i.op.visit(&mut |r, write| writes |= write && r as u32 == key);
         if writes || i.op.ends() { break; }
@@ -432,7 +418,7 @@ impl Typed {
                 let ty = hint(pc, None);
                 let number = !doubles || is_number(hint(pc, Some(*key)))
                     && (is_number(ty) || ty == ir::Type::Any && (expected.contains(&pc) || moved(f, pc, *value)));
-                if !number || tagged_read(f, pc, *key, *value) {
+                if !number || tagged_read(f, pc, *key, *value, policy.rules) {
                     // A unit of a text is no word that lies somewhere.
                     if !doubles || hint(pc, Some(*on)) != ir::Type::Text { elements.insert(pc, (*on, *key)); }
                     acts[0] = Act::Effect {
@@ -848,7 +834,7 @@ mod tests {
             b.constant(1, Const::Num(1.0));
             let head = b.here();
             b.emit(ir::Op::GetIndex { dst, on: 0, key: 1 });
-            if truth { b.branch(dst, true, head); } else { b.branch(2, true, head); }
+            if truth { b.branch(dst, true, head); } else { b.emit(ir::Op::BranchCompare { op: ir::Compare::Lt, lhs: dst, rhs: 1, when: true, to: head }); }
             b.ret([1, dst]);
             let f = b.finish().unwrap();
             let flow = Flow::of(&f).unwrap();
@@ -856,7 +842,7 @@ mod tests {
             let acts = Acts::from([
                 (0, vec![Act::Set(1, Const::Num(1.0))]),
                 (1, vec![Act::Index { on: 0, key: 1, value, store: false }]),
-                (2, vec![Act::If { test: if truth { value } else { 2 }, when: true, to: 1 }]),
+                (2, vec![if truth { Act::If { test: value, when: true, to: 1 } } else { Act::IfCmp { op: CmpOp::Lt, x: value, y: 1, when: true, to: 1 } }]),
                 (3, vec![Act::Leave(vec![1, value])]),
             ]);
             let p = Policy { rules: Rules::DOUBLE_NUMBERS, guess: Kind::Num, suspends: false, packed: true, expects: false };
@@ -876,9 +862,10 @@ mod tests {
             b.emit(ir::Op::Next { dst: 1, iterator: 2, has: 3 });
             if replace { b.constant(1, Const::Num(0.0)); }
             b.emit(ir::Op::GetIndex { dst: 4, on: 0, key: 1 });
+            b.emit(ir::Op::Increment { dst: 4, src: 4, by: 1 });
             b.ret([4]);
             let f = b.finish().unwrap();
-            assert_eq!(tagged_read(&f, 1 + usize::from(replace), 1, 4), !replace);
+            assert_eq!(tagged_read(&f, 1 + usize::from(replace), 1, 4, Rules::DOUBLE_NUMBERS), !replace);
         }
     }
 

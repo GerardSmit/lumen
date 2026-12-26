@@ -30,7 +30,7 @@ pub(super) enum Found { Nothing, Plain(Value), Getter(Value) }
 pub(in crate::managed::dynamic) struct Known { ways: Vec<(For, Found)>, asked: u32 }
 
 impl Context {
-    fn t_lookup_key(&self, name: u32) -> u64 { abi::Lookup::key(name, self.state().activations.rule_set()) }
+    pub(super) fn t_lookup_key(&self, name: u32) -> u64 { abi::Lookup::key(name, self.state().activations.rule_set()) }
 
     /// What reading the field named by the constant `name` of a table like `on` gave before, while that holds.
     pub(super) fn t_looked_up(&self, on: &Value, name: u32) -> Option<Found> {
@@ -56,8 +56,17 @@ impl Context {
         on.read_table(|t| {
             if t.direct.shape == 0 || t.flags != 0 { return None; }
             let entry = kept.find(t.direct.shape, self.t_lookup_key(name) | abi::Lookup::STORES)?;
-            (entry.proto == t.direct.proto && entry.changes == table::changes()).then(|| entry.value.clone())
+            (entry.kind == abi::LOOKUP_SETTER && entry.proto == t.direct.proto && entry.changes == table::changes()).then(|| entry.value.clone())
         })?
+    }
+
+    /// Keep that a store of the field with the constant `name` leads tables of the shape `before` with the prototype
+    /// `proto` to the shape `after`, while the count of changes is `changes`.
+    pub(super) fn t_keep_step(&self, name: u32, before: u64, after: &Rc<Shape>, proto: &Value, changes: u32) {
+        self.t_keep_lookup(LookupSite {
+            shape: before, key: self.t_lookup_key(name) | abi::Lookup::STORES, proto: table::proto_key(proto), changes, kind: abi::LOOKUP_ADD,
+            value: Value::plain(Word { tag: abi::NIL, aux: after.names.len() as u32, bits: Rc::as_ptr(after) as usize as u64 }), owner: proto.clone(),
+        });
     }
 
     /// Keep the setter that a prototype has for the field `name`, a constant, of `on`.
@@ -78,6 +87,15 @@ impl Context {
         self.t_keep_lookup(LookupSite {
             shape: Rc::as_ptr(&shape) as usize as u64, key: self.t_lookup_key(name) | abi::Lookup::STORES, proto: table::proto_key(&proto),
             changes, kind: abi::LOOKUP_SETTER, value: g.set, owner: proto,
+        });
+    }
+
+    /// Keep that a copy of a table of `shape` gets its `count` fields as they are, and that `root` is the shape of new
+    /// records.
+    pub(super) fn t_keep_copies(&self, shape: u64, count: usize, root: &Rc<Shape>) {
+        self.t_keep_lookup(LookupSite {
+            shape, key: self.t_lookup_key(0) | abi::Lookup::COPIES, proto: Rc::as_ptr(root) as usize as u64, changes: table::changes(),
+            kind: abi::LOOKUP_COPY, value: Value::plain(Word { tag: abi::NIL, aux: count as u32, bits: 0 }), ..LookupSite::default()
         });
     }
 
