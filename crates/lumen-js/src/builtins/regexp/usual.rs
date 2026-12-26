@@ -60,9 +60,6 @@ pub(in crate::builtins) fn usual<'a>(i: &Interp, v: &'a Value) -> Option<Bare<'a
     bare(i, v).filter(|_| i.patterns.as_deref().is_some_and(|all| all.usual(i)))
 }
 
-/// The numbers of a match that are of use: where it starts and ends, and the same of its groups.
-type Found = [u32];
-
 impl Bare<'_> {
     pub fn global(&self) -> bool {
         self.re.global
@@ -89,13 +86,14 @@ impl Bare<'_> {
     /// Match once as `exec` does, and give what `with` makes of the match.
     #[inline(always)]
     fn once<T>(&self, i: &mut Interp, s: &LStr, with: impl FnOnce(&Interp, &Text, Places) -> T) -> Result<Option<T>, Stop> {
-        i.matching(|i, run| self.once_with(i, run, s, with))
+        let text = i.re_texts.text(s, self.re.unicode);
+        i.matching(|i, run| self.once_with(i, run, s, &text, with))
     }
 
     #[inline(always)]
-    fn once_with<T>(&self, i: &mut Interp, run: &mut Runner, s: &LStr, with: impl FnOnce(&Interp, &Text, Places) -> T) -> Result<Option<T>, Stop> {
+    fn once_with<T>(&self, i: &mut Interp, run: &mut Runner, s: &LStr, text: &Text, with: impl FnOnce(&Interp, &Text, Places) -> T) -> Result<Option<T>, Stop> {
         let re = &*self.re;
-        let (text, moves) = (i.re_texts.text(s, re.unicode), re.global || re.sticky);
+        let moves = re.global || re.sticky;
         let from = if moves { crate::interpreter::length_of_number(self.last) } else { 0 };
         let found = match from {
             0 => text.exec(run, re, &re.from(0))?,
@@ -113,7 +111,7 @@ impl Bare<'_> {
             self.set_last(text.unit_of(end));
         }
         i.note_match(&self.re, s, at);
-        Ok(Some(with(i, &text, m)))
+        Ok(Some(with(i, text, m)))
     }
 
     /// Match again and again, each time from the end of the match before it on, and give `each` what is found.
@@ -182,15 +180,13 @@ impl Bare<'_> {
         Ok(Value::Num(text.unit_of(at) as f64))
     }
 
-    /// The matches in `s` that `s.replace(re, …)` replaces, one after another in `all`, with `width` numbers of each.
-    fn to_replace(&self, i: &mut Interp, s: &LStr, width: usize, all: &mut Vec<u32>) -> Result<(), Stop> {
-        let mut add = |m: Places| all.extend_from_slice(&m.numbers()[..width]);
+    /// Visit each match before the runner reuses its capture slots.
+    fn to_replace(&self, i: &mut Interp, s: &LStr, text: &Text, mut add: impl FnMut(Places)) -> Result<(), Stop> {
         if !self.re.global {
-            self.once(i, s, |_, _, m| add(m))?;
+            i.matching(|i, run| self.once_with(i, run, s, text, |_, _, m| add(m)))?;
             return Ok(());
         }
-        let text = i.re_texts.text(s, self.re.unicode);
-        self.every(i, s, &text, add)?;
+        self.every(i, s, text, add)?;
         self.set_last(0);
         Ok(())
     }
@@ -198,33 +194,18 @@ impl Bare<'_> {
     /// `s.replace(re, with)`
     pub fn replace(&self, i: &mut Interp, s: &LStr, with: &LStr) -> Made {
         let re = &*self.re;
-        let special = with.as_bytes().contains(&b'$');
-        let parts = if special { parts(with, re.ngroups, !re.names.is_empty()) } else { Vec::new() };
-        let width = if special { 2 * (re.ngroups + 1) } else { 2 };
-        let mut all = std::mem::take(&mut i.re_found);
-        all.clear();
-        self.to_replace(i, s, width, &mut all)?;
-        let made = if all.is_empty() { Some(Value::Str(s.clone())) } else { self.put(i, s, with, special.then_some(&parts), all.chunks_exact(width)) };
-        i.re_found = all;
-        made.ok_or(Stop::Long)
-    }
-
-    /// `s` with `with`, or its `parts` if it has some for matches, instead of `all` that was found.
-    fn put<'f>(&self, i: &mut Interp, s: &LStr, with: &LStr, parts: Option<&Vec<Part>>, all: impl ExactSizeIterator<Item = &'f Found> + Clone) -> Option<Value> {
-        let text = i.re_texts.text(s, self.re.unicode);
-        // Exact but for parts of matches and what is not ASCII.
-        let gone = if s.len() == text.len() { all.clone().map(|m| (m[1] - m[0]) as usize).sum() } else { 0 };
-        let mut out = Joined::with_room((s.len() - gone).saturating_add(all.len().saturating_mul(with.len())));
-        let mut from = 0;
-        for m in all {
-            let (at, end) = (m[0] as usize, m[1] as usize);
-            out.push(&text.piece(from, at));
+        let parts = with.as_bytes().contains(&b'$').then(|| parts(with, re.ngroups, !re.names.is_empty()));
+        let text = i.re_texts.text(s, re.unicode);
+        let (mut output, mut from) = (None, 0);
+        self.to_replace(i, s, &text, |m| {
+            let (at, end) = m.whole();
+            let out = output.get_or_insert_with(|| Joined::with_room(s.len() - (end - at) + with.len()));
+            if from < at { out.push(&text.piece(from, at)); }
             from = end;
-            let Some(parts) = parts else {
+            let Some(parts) = &parts else {
                 out.push(with);
-                continue;
+                return;
             };
-            let m = Places::of(m);
             for part in parts {
                 let (from, to) = match part {
                     Part::Text(at) => {
@@ -237,37 +218,39 @@ impl Bare<'_> {
                     Part::Group(n) => m.get(*n).unwrap_or_default(),
                     Part::Named(name) => named(&self.re, &with[name.clone()], &m).unwrap_or_default(),
                 };
-                out.push(&text.piece(from, to));
+                if from < to { out.push(&text.piece(from, to)); }
             }
-        }
+        })?;
+        let Some(mut out) = output else { return Ok(Value::Str(s.clone())) };
         out.push(&text.piece(from, text.len()));
-        out.done()
+        out.done().ok_or(Stop::Long)
     }
 
     /// `s.replace(re, with)` where `with` is a function, which is called when all matches were found.
     pub fn replace_with(&self, i: &mut Interp, s: &LStr, with: &Value) -> Result<Value, Value> {
-        let (re, mut all) = (&*self.re, Vec::new());
-        let width = 2 * (re.ngroups + 1);
-        let found = self.to_replace(i, s, width, &mut all);
+        let re = &*self.re;
+        let text = i.re_texts.text(s, re.unicode);
+        // A callback can start a nested replacement. Keep the outer offsets private until it finishes.
+        let mut all = std::mem::take(&mut i.re_found);
+        all.clear();
+        let found = self.to_replace(i, s, &text, |m| all.extend_from_slice(m.numbers()));
         given(i, found)?;
         if all.is_empty() {
+            i.re_found = all;
             return Ok(Value::Str(s.clone()));
         }
         let mut call = PreparedCall::new(i, with.clone(), Value::Undefined);
         let (mut out, mut from, mut args) = (Joined::with_room(s.len()), 0, Vec::with_capacity(re.ngroups + 4));
-        for m in all.chunks_exact(width) {
-            let (at, end) = (m[0] as usize, m[1] as usize);
+        for m in all.chunks_exact(2 * (re.ngroups + 1)) {
             let m = Places::of(m);
-            {
-                let text = i.re_texts.text(s, re.unicode);
-                out.push(&text.piece(from, at));
-                args.clear();
-                args.extend((0..=re.ngroups).map(|g| group(&text, &m, g)));
-                args.push(Value::Num(text.unit_of(at) as f64));
-                args.push(Value::Str(s.clone()));
-                if !re.names.is_empty() {
-                    args.push(groups(i, re, |g| group(&text, &m, g), &m));
-                }
+            let (at, end) = m.whole();
+            if from < at { out.push(&text.piece(from, at)); }
+            args.clear();
+            args.extend((0..=re.ngroups).map(|g| group(&text, &m, g)));
+            args.push(Value::Num(text.unit_of(at) as f64));
+            args.push(Value::Str(s.clone()));
+            if !re.names.is_empty() {
+                args.push(groups(i, re, |g| group(&text, &m, g), &m));
             }
             from = end;
             match ab(call.call(i, &mut args))? {
@@ -275,7 +258,7 @@ impl Bare<'_> {
                 with => out.push(&ab(i.to_string(&with))?),
             }
         }
-        let text = i.re_texts.text(s, re.unicode);
+        i.re_found = all;
         out.push(&text.piece(from, text.len()));
         out.finish(i)
     }

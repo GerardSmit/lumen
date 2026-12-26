@@ -86,6 +86,39 @@ fn replace() {
 }
 
 #[test]
+fn replacement_templates_and_reentrant_callbacks() {
+    tiers::check(
+        r#"
+        function check(ok) { if (!ok) throw new Error('replacement'); }
+        function run() {
+            const s = 'x\u{1f642}ayb';
+            const re = /(?<face>\u{1f642})?(a)|(b)/gu;
+            re.lastIndex = 99;
+            check(s.replace(re, '<$3$2:$<face>>') === 'x<a:\u{1f642}>y<b:>');
+            check(re.lastIndex === 0 && RegExp.lastMatch === 'b');
+            check('ab'.replace(/(?:)/g, '.') === '.a.b.');
+            check('\u{1f642}'.replace(/(?:)/gu, '.') === '.\u{1f642}.');
+            check('\ud83dx\ude42'.replace(/x/g, '') === '\u{1f642}');
+            const sticky = /a/y;
+            sticky.lastIndex = 3;
+            check(s.replace(sticky, 'AA') === 'x\u{1f642}AAyb' && sticky.lastIndex === 4);
+            check(s.replace(sticky, 'AA') === s && sticky.lastIndex === 0);
+            let calls = 0;
+            const t = s.replace(re, (whole, face, a, b, pos, src, names) => {
+                if (!calls++) check(RegExp.lastMatch === 'b');
+                check(src === s && face === names.face && re.lastIndex === 0);
+                return pos + ':' + whole.replace(/./gu, c => c === 'b' ? 'B' : '*');
+            });
+            check(calls === 2 && t === 'x1:**y5:B');
+        }
+        for (let k = 0; k < 40; ++k) run();
+        'ok'
+        "#,
+        "ok",
+    );
+}
+
+#[test]
 fn split() {
     check(
         "each((re, t) => {
