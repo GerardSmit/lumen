@@ -2433,6 +2433,66 @@ mod callback_tests {
     }
 
     #[test]
+    fn collecting_inside_a_call_keeps_a_detached_owner_until_exception_transfer() {
+        unsafe extern "C" fn body(raw: *mut Context, base: *mut Word, _: u32) -> u32 {
+            // SAFETY: the callback owns this activation until it returns.
+            let (ctx, r) = unsafe { (&*raw, Regs::new(base)) };
+            let held = r.take(0);
+            let status = ctx.poll();
+            if status != OK { return status; }
+            r.set(3, held.clone());
+            ctx.raise_value::<()>(held).unwrap_err()
+        }
+
+        with_callback(Rules::default(), 0, body, |ctx, f| {
+            let item = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let key = Value::int(1);
+            ctx.raw_set(&item, key.clone(), item.clone()).unwrap();
+            let old = item.word();
+            let live = ctx.heap.live_objects();
+            let orphan = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            ctx.raw_set(&orphan, key.clone(), orphan.clone()).unwrap();
+            drop(orphan);
+            assert_eq!(ctx.run_function(f.clone(), vec![item]).err(), Some(EXCEPTION));
+            assert_eq!(ctx.pending.replace(0), abi::THROWN_VALUE);
+            cleared(ctx, 0, 0);
+            assert_eq!(ctx.heap.live_objects(), live);
+            let caught = ctx.take_raised();
+            assert_eq!(caught.word(), old);
+            assert_eq!(caught.payload().unwrap().strong(), 2);
+            assert!(ctx.raw_get(&caught, &key).unwrap().unwrap().same(&caught));
+            drop(caught);
+            assert_eq!(ctx.poll(), OK);
+            assert_eq!(ctx.heap.live_objects(), live - 1);
+        });
+    }
+
+    #[test]
+    fn recursion_to_the_stack_limit_unwinds_all_owned_arguments() {
+        unsafe extern "C" fn again(raw: *mut Context, base: *mut Word, _: u32) -> u32 {
+            // SAFETY: the callback is active and both arguments are present.
+            let (ctx, r) = unsafe { (&*raw, Regs::new(base)) };
+            let held = r.take(1);
+            r.set(2, held.clone());
+            ctx.run_function(r.get(0), vec![r.get(0), held]).err().unwrap_or(INVALID)
+        }
+
+        with_callback(Rules::default(), 0, again, |ctx, f| {
+            let item = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let owners = item.payload().unwrap().strong();
+            let stack = ctx.native_stack.replace(NativeStack::here(48 * 1024));
+            let result = ctx.run_function(f.clone(), vec![f.clone(), item.clone()]);
+            ctx.native_stack.set(stack);
+            assert_eq!(result, Err(EXCEPTION));
+            assert_eq!(ctx.pending.replace(0), abi::STACK_LIMIT);
+            assert_eq!(ctx.depth.get(), 0);
+            assert_eq!(ctx.state().activations.borrow().len(), 0);
+            assert_eq!(item.payload().unwrap().strong(), owners);
+            cleared(ctx, 0, 0);
+        });
+    }
+
+    #[test]
     fn callback_direct_shares_register_call_teardown() {
         with_callback(Rules::default(), abi::METHOD_BODY, echo, |ctx, f| {
             let mut cells = [Value::NIL, f, Value::int(23), Value::int(42), Value::int(7)];

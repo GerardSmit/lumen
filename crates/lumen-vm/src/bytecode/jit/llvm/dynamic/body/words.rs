@@ -51,6 +51,21 @@ fn emit_replace(b: &mut FunctionBuilder<'_>, clear: FuncRef) {
     b.ret(&[]);
 }
 
+/// A shared owner must be gone from the frame before the next
+/// last-owner service. Dirty scalar slots need a store but no read.
+pub(super) fn clear_exit(
+    b: &mut FunctionBuilder<'_>, clear: FuncRef, ctx: Value, regs: Value, words: &[(u32, bool)],
+) {
+    for &(r, held) in words {
+        if held {
+            let index = b.iconst(Type::I32, i64::from(r));
+            let at = cell(b, regs, index);
+            direct::release(b, clear, ctx, regs, index, at);
+        }
+        b.copy_words(regs, (r * abi::WORD_BYTES) as i32, None, abi::WORD_BYTES as u8);
+    }
+}
+
 /// Clear [first, end) in register order. Plain groups can become packed
 /// zero stores. In a mixed group re-read each slot at its turn, including
 /// after a last-owner call. No group load reaches beyond the frame.
@@ -1181,6 +1196,40 @@ mod tests {
         assert_eq!(env.load(416, 4), 2);
         assert_eq!(&env.data.mem[32..240], &[0; 208]);
         assert_eq!(&env.data.mem[240..256], &[0xa6; 16]);
+    }
+
+    #[test]
+    fn return_releases_each_owner_once_and_skips_clean_slots() {
+        let mut f = Function::new("return", Signature::new(vec![I64, I64], vec![]));
+        let clear = f.import_function(Signature::new(vec![I64, I64, I32, I32, I32, I32], vec![I32]), 7);
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let [ctx, regs] = b.block_params(entry) else { unreachable!() };
+        let (ctx, regs) = (*ctx, *regs);
+        clear_exit(&mut b, clear, ctx, regs, &[(1, true), (3, false), (4, true), (6, true)]);
+        b.ret(&[]);
+        b.finish();
+        lumen_codegen::verify::verify(&f).unwrap();
+        for alias in [false, true] {
+            let mut env = Releases { data: BufferEnv { mem: vec![0; 320] }, order: vec![] };
+            env.store(16, 8, 77);
+            env.store(64, 8, u64::from(abi::NUM));
+            env.store(72, 8, 42);
+            for r in [1, 4, 6] {
+                env.store(16 + r * 16, 4, u64::from(if r == 4 && !alias { abi::BOOL } else { abi::REF }));
+                env.store(24 + r * 16, 8, if r == 6 { 256 } else { 224 });
+            }
+            env.store(224, 4, if alias { 2 } else { 1 });
+            env.store(256, 4, 1);
+            env.data.mem[128..224].fill(0xa6);
+            run(&f, &mut env, &[13, 16]).unwrap();
+            assert_eq!(env.order, [if alias { 4 } else { 1 }, 6]);
+            assert_eq!(env.load(224, 4), 0);
+            assert_eq!(env.load(256, 4), 0);
+            assert_eq!(env.load(16, 8), 77);
+            assert!(env.data.mem[32..128].iter().all(|&b| b == 0));
+            assert!(env.data.mem[128..224].iter().all(|&b| b == 0xa6));
+        }
     }
 
     #[test]

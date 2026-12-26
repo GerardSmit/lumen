@@ -414,7 +414,12 @@ impl Lives {
             // These read their operands before they write the result.
             let first = matches!(old, Op::Copy { .. } | Op::Binary { .. } | Op::Increment { .. } | Op::Negate { .. } | Op::Truth { .. } | Op::Convert { .. }
                 | Op::GetField { .. } | Op::GetIndex { .. });
-            if written != 1 || old.target().is_some() || uses(old, dst) && !first || successors(p, old).any(|to| self.at(to, dst)) { return None; }
+            // An attempt writes only on success. Its miss must leave
+            // both registers unread, including by the original call.
+            if let Some(to) = old.target() {
+                if !next || !matches!(old, Op::Attempt { .. }) || self.at(to, src) { return None; }
+            }
+            if written != 1 || uses(old, dst) && !first || successors(p, old).any(|to| self.at(to, dst)) { return None; }
             if p < pc && leads(f, p, pc) { return None; }
             // A number can stay out of the frame when the copy is not needed for the call, or while it is computed with.
             let number = matches!(old, Op::Binary { .. } | Op::Increment { .. } | Op::Negate { .. } | Op::Invert { .. } | Op::Convert { .. } | Op::Library { .. });
@@ -452,7 +457,7 @@ fn result(op: &mut Op) -> Option<&mut Reg> {
         | Op::Compare { dst, .. } | Op::IsKind { dst, .. } | Op::RunsNative { dst, .. } | Op::Convert { dst, .. } | Op::Increment { dst, .. } | Op::Length { dst, .. }
         | Op::Concat { dst, .. } | Op::GetIndex { dst, .. } | Op::GetField { dst, .. } | Op::New { dst, .. } | Op::NewSized { dst, .. } | Op::Library { dst, .. }
         | Op::IsClosure { dst, .. } | Op::StepsPlainly { dst, .. } | Op::Intact { dst } | Op::CaptureOf { dst, .. } | Op::FindAccessor { dst, .. } | Op::HasAccessor { dst, .. } | Op::FindInitializer { dst, .. } | Op::Construct { dst, .. }
-        | Op::Call { results: Results::To { first: dst, count: 1 }, .. } => Some(dst),
+        | Op::Attempt { dst, .. } | Op::Call { results: Results::To { first: dst, count: 1 }, .. } => Some(dst),
         _ => None,
     }
 }
@@ -531,6 +536,29 @@ mod tests {
                 b.ret([x]);
             })]);
             assert_eq!(copies(&m) == 0, agree, "{m}");
+        }
+    }
+
+    #[test]
+    fn a_guarded_result_can_skip_its_temporary_only_when_the_miss_allows_it() {
+        use crate::ir::{Intrinsic, Kinds};
+        for reads_old in [false, true] {
+            let mut f = main(|b| {
+                let (on, key, result, dst) = (b.reg(), b.reg(), b.reg(), b.reg());
+                b.constant(dst, Const::Int(7));
+                let other = b.label();
+                b.emit(Op::Attempt {
+                    dst: result, id: Intrinsic::MapGet, on, kinds: Kinds::of(&[crate::aot_abi::dynamic::ON_MAP]), callee: None, args: vec![key], other,
+                });
+                b.copy(dst, result);
+                b.ret([dst]);
+                b.bind(other);
+                b.ret([if reads_old { dst } else { on }]);
+            });
+            assert_eq!(place(&mut f), !reads_old);
+            let Op::Attempt { dst, .. } = f.code[1].op else { unreachable!() };
+            assert_eq!(dst, if reads_old { 2 } else { 3 });
+            assert_eq!(matches!(f.code[2].op, Op::Nop), !reads_old);
         }
     }
 

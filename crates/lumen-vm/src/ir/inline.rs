@@ -381,6 +381,10 @@ fn module(m: &mut Module, budget: &mut Budget) -> bool {
         if calls[id].is_empty() || f.traits.elsewhere || f.code.last().is_none_or(|i| !i.op.ends()) { continue; }
         let inside = looped(f);
         let once = m.init.contains(&id);
+        // A numeric body can already run in registers, but leaving its call
+        // in the IR can keep a closure and its captured cells alive.
+        let consumed = super::scalars::consumed(m, id, calls[id].iter().filter_map(|&(pc, g, proven)|
+            (proven && numbers.contains(&g)).then_some((pc, g))).collect());
         let mut all = calls[id].clone();
         all.sort_by_key(|&(pc, ..)| (!inside[pc], pc));
         let mut sites: BTreeMap<usize, (Site, Body)> = BTreeMap::new();
@@ -390,7 +394,7 @@ fn module(m: &mut Module, budget: &mut Budget) -> bool {
             if sizes[cycle[g]] > 1 || edges[g].contains(&g) || g == id || once && !inside[pc] || other_way(&m.functions[id], pc, g) { continue; }
             let target = &m.functions[g];
             let size = target.code.len();
-            if numbers.contains(&g) { continue; }
+            if numbers.contains(&g) && !consumed.contains(&pc) { continue; }
             let most = match (proven, inside[pc]) {
                 (true, _) if count[g] == 1 => MOST_ONCE,
                 (true, true) => MOST_CODE,
@@ -1344,6 +1348,36 @@ pub(super) mod tests {
         assert_eq!(m.functions.len(), 1);
     }
 
+    #[test]
+    fn inlining_a_numeric_call_can_remove_the_closure_its_factory_returns() {
+        let main = looped_main(|b| {
+            let make = b.reg();
+            b.emit(Op::Closure { dst: make, function: 1, captures: vec![] });
+        }, |b, n| {
+            let (f, alias, out) = (b.reg(), b.reg(), b.reg());
+            b.call(f, 0, [n]);
+            b.copy(alias, f);
+            b.call(out, alias, []);
+            b.set_global("log", out);
+        }, |b| b.ret(Args::none()));
+        let mut make = Builder::new("make", 1);
+        let (cell, f) = (make.reg(), make.reg());
+        make.emit(Op::NewCell { dst: cell, src: 0 });
+        make.emit(Op::Closure { dst: f, function: 2, captures: vec![Capture::Reg(0), Capture::Reg(cell)] });
+        make.ret([f]);
+        let mut sum = Builder::new("sum", 0);
+        sum.function().captures = 2;
+        let (x, y) = (sum.reg(), sum.reg());
+        sum.emit(Op::GetCapture { dst: x, index: 0 });
+        sum.emit(Op::GetCapturedCell { dst: y, index: 1 });
+        sum.binary(x, Arith::Add, x, y);
+        sum.ret([x]);
+
+        let m = inlined(vec![main, make.finish().unwrap(), sum.finish().unwrap()]);
+        assert_eq!(calls(&m), 0, "{m}");
+        assert!(!m.functions[0].code.iter().any(|i| matches!(i.op, Op::Closure { .. } | Op::NewCell { .. })), "{m}");
+    }
+
     /// `make` gives closures of one function with a variable of their own each.
     fn made(writes: bool) -> Vec<Function> {
         let main = looped_main(|b| {
@@ -1371,7 +1405,7 @@ pub(super) mod tests {
         inner.emit(Op::GetCapturedCell { dst: t, index: 0 });
         inner.binary(t, Arith::Add, t, 0usize);
         if writes { inner.emit(Op::SetCapturedCell { index: 0, src: t }); }
-        // What only computes with numbers stays a call.
+        // This numeric closure is reused, so give it a visible effect to exercise inlining.
         inner.set_global("log", t);
         inner.ret([t]);
         vec![main, make.finish().unwrap(), inner.finish().unwrap()]

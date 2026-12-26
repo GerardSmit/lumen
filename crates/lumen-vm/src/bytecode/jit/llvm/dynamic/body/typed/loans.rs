@@ -22,7 +22,7 @@ pub(super) enum Plan {
     Late,
     /// As [`Self::Late`], and the result is a loan.
     LendLate(u32),
-    /// Copy a loan to another register.
+    /// Borrow another register, either a loan or a word in the activation.
     Share(u32, u32),
     /// The operation can run anything.
     End,
@@ -44,7 +44,7 @@ const BITS: u32 = 1 << 30;
 
 impl Typed {
     /// Solve which registers are loans before each instruction, and with that which slots own something.
-    pub(in super::super) fn find_loans(&mut self, f: &ir::Function, around: &Around<'_>) {
+    pub(in super::super) fn find_loans(&mut self, f: &ir::Function, ends: &ir::live::Ends, around: &Around<'_>) {
         // Without facts on the slots nothing is known to be free for a loan.
         if self.held.is_empty() { return; }
         self.straight = (0..f.code.len()).filter(|&pc| {
@@ -54,11 +54,16 @@ impl Typed {
                 ir::Op::SetField { .. } => (around.fields)(pc) && super::fields::replaces(f, pc),
                 ir::Op::GetIndex { .. } => self.elements.contains_key(&pc) && pc + 1 < f.code.len(),
                 ir::Op::Branch { .. } | ir::Op::Truth { .. } | ir::Op::GetCapture { .. } | ir::Op::GetCapturedCell { .. } | ir::Op::CaptureOf { .. }
-                | ir::Op::GetStatic { unset: false, .. } | ir::Op::GetCell { unset: false, .. } | ir::Op::Const { value: Const::Text(_), .. } => true,
+                | ir::Op::GetStatic { .. } | ir::Op::GetCell { .. } | ir::Op::Const { value: Const::Text(_) | Const::Nil, .. } => true,
                 _ => false,
             }
         }).collect();
         let alone = |pc: &usize| (around.windows)(*pc).is_empty() && self.acts.get(pc).is_some_and(|a| a.len() == 1);
+        // An ordinary last use transfers the source count. A copy
+        // which leaves it behind can borrow until the next barrier.
+        self.copies = (0..f.code.len()).filter(alone).filter(|&pc| {
+            matches!(f.code[pc].op, ir::Op::Copy { src, .. } if !ends.ends(pc, src))
+        }).collect();
         self.quiet = (0..f.code.len()).filter(alone).filter(|&pc| {
             let same = |op: &ir::Compare| matches!(op, ir::Compare::Strict | ir::Compare::Same);
             match &f.code[pc].op {
@@ -170,8 +175,12 @@ impl Typed {
                 // A number takes the place of something without an owner, or the store leaves for the general body.
                 return if before.get(src) == Some(&Kind::Num) { Plan::Keep } else { Plan::Late };
             }
-            let Some(dst) = uses(act, before, false).and_then(|u| u.writes.first().copied()) else { return Plan::End };
-            return match (self.expected.contains(&pc) || matches!(act, Act::Truth { .. }), free(dst)) {
+            let Some(u) = uses(act, before, false) else { return Plan::End };
+            let Some(&dst) = u.writes.first() else { return Plan::End };
+            let plain = self.expected.contains(&pc) || matches!(act, Act::Truth { .. });
+            // Releasing the container itself can invalidate its field.
+            if !plain && !free(dst) && u.reads.contains(&dst) { return Plan::End; }
+            return match (plain, free(dst)) {
                 (true, true) => Plan::Keep,
                 (true, false) => Plan::Late,
                 (false, true) => Plan::Lend(dst),
@@ -183,7 +192,8 @@ impl Typed {
             // Only the tag is looked at.
             Act::IfNil { .. } => return Plan::Keep,
             Act::IfCmp { op: CmpOp::Eq | CmpOp::Ne, x, y, .. } if [x, y].iter().any(|r| before.get(r) == Some(&Kind::Nil)) => return Plan::Keep,
-            Act::Copy(to, from) if single && lent.contains(from) && free(*to) && to != from => return Plan::Share(*to, *from),
+            Act::Copy(to, from) if single && !native && free(*to) && to != from
+                && (lent.contains(from) || self.copies.contains(&pc) && !self.expected.contains(&pc)) => return Plan::Share(*to, *from),
             _ => {}
         }
         let Some(u) = uses(act, before, false).filter(|_| single) else { return Plan::End };
@@ -225,7 +235,10 @@ impl Typed {
                 let straight = matches!(plan, Plan::Lend(_) | Plan::LendLate(_) | Plan::Share(..));
                 for r in u.writes {
                     lent.remove(&r);
-                    row[r as usize] = !(native || straight || matches!(after.get(&r), Some(Kind::Nil)) || after.get(&r).is_some_and(|k| k.ty().is_some()));
+                    // On the miss edge an attempt leaves the old word in place.
+                    let slot = &mut row[r as usize];
+                    *slot = matches!(act, Act::Attempt { .. }) && *slot
+                        || !(native || straight || matches!(after.get(&r), Some(Kind::Nil)) || after.get(&r).is_some_and(|k| k.ty().is_some()));
                 }
             }
         }
@@ -262,15 +275,15 @@ impl Lower<'_, '_, '_> {
             let v = self.straight_truth(*test, bail)?;
             return self.branch(v, *when, *to);
         }
-        if let Act::Truth { dst, src, negate } = act {
+        let truth = if let Act::Truth { src, negate, .. } = act {
             let v = self.straight_truth(*src, bail)?;
-            if self.overlay()?.late { let live = &t.live[&self.pc]; self.give_owners(|r| live.contains(&r))?; }
-            let v = if *negate { self.b.unary(UnaryOp::Eqz, v) } else { v };
-            return self.store_flag(*dst, v);
-        }
+            Some(if *negate { self.b.unary(UnaryOp::Eqz, v) } else { v })
+        } else { None };
         let dst = uses(act, before, false).and_then(|u| u.writes.first().copied()).ok_or("a read without a result")?;
         let number = t.expected.contains(&self.pc);
-        let word = if let Some(&(on, key)) = t.elements.get(&self.pc) {
+        let word = if let Some(v) = truth {
+            (v, v)
+        } else if let Some(&(on, key)) = t.elements.get(&self.pc) {
             let kind = if self.overlay()?.whole.contains(&key) { Kind::Int } else { before[&key] };
             let key = self.numbers(bail)?.get(key, kind.ty().ok_or("an index without a type")?);
             let index = index_word(&mut self.b, (key, kind), bail);
@@ -295,9 +308,9 @@ impl Lower<'_, '_, '_> {
             self.vacate(dst)?;
             skipped.insert(dst);
         }
-        if number {
+        if number || truth.is_some() {
             self.overlay()?.lent.remove(&dst);
-            self.numbers(bail)?.set(dst, word.0, Type::F64);
+            self.numbers(bail)?.set(dst, word.0, if number { Type::F64 } else { Type::I32 });
             return Ok(());
         }
         self.lend(dst, word)
@@ -308,6 +321,10 @@ impl Lower<'_, '_, '_> {
     fn held_word(&mut self, number: bool, bail: Block) -> Result<Option<(Value, Value)>, String> {
         let f = self.f;
         let (at, index) = match &f.code[self.pc].op {
+            ir::Op::Const { value: Const::Nil, .. } => {
+                let nil = self.b.iconst(Type::I64, 0);
+                return Ok(Some((nil, nil)));
+            }
             ir::Op::Const { value: value @ Const::Text(_), .. } => {
                 let k = self.build.pool.add(value);
                 return Ok(Some(match super::super::super::image::inline_text(&self.build.sets, value, k) {
@@ -320,7 +337,10 @@ impl Lower<'_, '_, '_> {
             }
             ir::Op::GetCapture { index, .. } => (self.capture(*index as u32, bail), None),
             ir::Op::GetCapturedCell { index, .. } => (self.captured_cell(*index as u32, bail), Some(*index as u32)),
-            ir::Op::GetStatic { index, .. } => { let index = (*index | ir::STATIC) as u32; (self.captured_cell(index, bail), Some(index)) }
+            ir::Op::GetStatic { index, unset, .. } => {
+                let index = (*index | ir::STATIC) as u32;
+                (self.captured_cell(index, bail), (!unset).then_some(index))
+            }
             ir::Op::GetCell { cell, .. } => {
                 let view = self.view(*cell as u32, bail);
                 (self.cell_at(view, bail), None)
@@ -467,6 +487,69 @@ mod tests {
             b.binary(r + 3, ir::Arith::Sub, r + 2, r);
             b.ret([r + 1, r + 3]);
         }), [2, 3, 4]);
+    }
+
+    #[test]
+    fn a_copy_can_borrow_until_its_backing_owner_changes() {
+        assert_eq!(lent(2, |b| {
+            let r = b.regs(2);
+            b.copy(r, 0);
+            b.emit(Op::Truth { dst: r + 1, src: r, negate: false });
+            b.ret([r, r + 1, 0]);
+        }), [1, 2]);
+        assert_eq!(lent(2, |b| {
+            let r = b.reg();
+            b.copy(r, 0);
+            b.ret([r]);
+        }), [1], "the parameter stays visible after the copy");
+        assert_eq!(lent(3, |b| {
+            let r = b.regs(2);
+            b.emit(Op::NewCell { dst: r, src: 0 });
+            b.copy(r + 1, r);
+            b.ret([r + 1]);
+        }), Vec::<usize>::new(), "a move takes the source owner");
+        assert_eq!(lent(2, |b| {
+            let r = b.reg();
+            b.copy(r, 0);
+            b.call(0, 1, [0]);
+            b.ret([r, 0]);
+        }), [1], "the call can overwrite the backing owner and throw");
+    }
+
+    #[test]
+    fn a_copy_can_share_a_plain_slot_or_another_loan() {
+        for value in [None, Some(Const::Nil), Some(Const::text("a longer name"))] {
+            let mut expected = if value.is_some() { Loans::from([3]) } else { Loans::new() };
+            let (t, start, _) = typed(|b| {
+                let r = b.regs(2);
+                b.constant(r, Const::Int(17));
+                match value {
+                    Some(k) => b.constant(r + 1, k),
+                    None => b.emit(Op::Clear { first: r + 1, count: 1 }),
+                }
+                b.copy(r, r + 1);
+                b.ret([r, r + 1]);
+            });
+            assert_eq!(t.loans[&(start, 2)], expected);
+            expected.insert(2);
+            assert_eq!(t.loans[&(start, 3)], expected);
+        }
+    }
+
+    #[test]
+    fn reading_a_possibly_unset_cell_guards_before_overwriting_the_input() {
+        let (t, start, _) = typed(|b| {
+            let r = b.regs(2);
+            b.emit(Op::GetCell { dst: r, cell: 0, unset: true });
+            b.emit(Op::Truth { dst: r + 1, src: 1, negate: true });
+            b.ret([r, r + 1]);
+        });
+        assert!(t.falls_back.contains(&(start, 0)));
+        assert_eq!(t.states[&(start, 2)].get(&3), Some(&Kind::Bool));
+        assert_eq!(lent(0, |b| {
+            b.emit(Op::GetCell { dst: 0, cell: 0, unset: true });
+            b.ret([0]);
+        }), Vec::<usize>::new());
     }
 
     #[test]

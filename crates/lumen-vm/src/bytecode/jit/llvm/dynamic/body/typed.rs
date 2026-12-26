@@ -112,6 +112,8 @@ pub(in super::super) struct Typed {
     /// take over, once these are solved. See `loans.rs`.
     loans: BTreeMap<Node, loans::Loans>,
     straight: BTreeSet<usize>,
+    /// Copies whose source keeps its physical owner.
+    copies: BTreeSet<usize>,
     /// The instructions that end no loan although the general lowering does them, and the lengths that leave for the
     /// general body when they are not found at once.
     quiet: BTreeSet<usize>,
@@ -157,7 +159,7 @@ fn uses(act: &Act, regs: &Regs, suspends: bool) -> Option<Uses> {
         Act::Cmp(_, a, x, y) => of(vec![*x, *y], vec![*a]),
         Act::Index { on, key, value, store: true } => of(vec![*on, *key, *value], vec![]),
         Act::Index { on, key, value, store: false } => of(vec![*on, *key], vec![*value]),
-        Act::Truth { dst, src, .. } => of(vec![*src], vec![*dst]),
+        Act::Truth { dst, src, .. } => holds(vec![*src], *dst, Some(Kind::Bool)),
         Act::Neg(a, b) | Act::Step(a, b, _) | Act::Invert(a, b)
         | Act::GetCell(a, b) | Act::Convert(a, b, ..) => of(vec![*b], vec![*a]),
         Act::Args { first, count } => of(vec![], (*first..first + count).collect()),
@@ -401,7 +403,7 @@ impl Typed {
             policy, acts: BTreeMap::new(), nodes: BTreeMap::new(), first: 0, end: None, special: BTreeMap::new(),
             states: BTreeMap::new(), held: BTreeMap::new(), live: BTreeMap::new(), falls_back: BTreeSet::new(),
             elements: BTreeMap::new(), expected: BTreeSet::new(), counts: BTreeSet::new(), whole: BTreeMap::new(),
-            loans: BTreeMap::new(), straight: BTreeSet::new(), quiet: BTreeSet::new(), lengths: BTreeSet::new(),
+            loans: BTreeMap::new(), straight: BTreeSet::new(), copies: BTreeSet::new(), quiet: BTreeSet::new(), lengths: BTreeSet::new(),
             busy: BTreeSet::new(), lends: false, fields: BTreeMap::new(), places: BTreeMap::new(), placed: vec![],
             shapes: BTreeMap::new(), paths: Default::default(), facts: BTreeMap::new(), spans: Default::default(),
             clean: Default::default(),
@@ -1079,6 +1081,25 @@ impl<'f> Lower<'_, 'f, '_> {
         Ok(Numbers { b: &mut self.b, vars: &mut o.vars, bail, rules: self.rules })
     }
 
+    /// The caller takes slot zero. A loan or scalar need never visit
+    /// its own slot. Hold the loan before dropping its possible backing.
+    fn return_in_registers(&mut self, src: u32, regs: &Regs, bail: Block) -> Result<bool, String> {
+        let ir::Op::Return { values } = &self.f.code[self.pc].op else { return Ok(false) };
+        if values.open || values.regs[..] != [src as usize] { return Ok(false); }
+        if let Some((head, bits)) = self.loan(src) {
+            let tag = self.b.convert(ConvOp::Wrap, Type::I32, head);
+            self.retain(tag, bits);
+            self.replace(0)?;
+            self.put_word(0, head, bits);
+        } else if let Some(&k) = regs.get(&src).filter(|k| k.ty().is_some() && k.tag().is_some()) {
+            let v = self.numbers(bail)?.get(src, k.ty().unwrap());
+            self.replace(0)?;
+            self.write_back(&[(0, k, v)])?;
+        } else { return Ok(false); }
+        self.finish_one();
+        Ok(true)
+    }
+
     /// Write numbers back to the activation.
     pub(super) fn write_back(&mut self, values: &[(u32, Kind, Value)]) -> Result<(), String> {
         for &(r, kind, v) in values {
@@ -1199,6 +1220,12 @@ impl<'f> Lower<'_, 'f, '_> {
             let mut shaped = if t.busy.contains(&pc) { Default::default() } else { t.shapes.get(&(state, pc)).cloned().unwrap_or_default() };
             let mut facts = if t.busy.contains(&pc) { Default::default() } else { t.facts.get(&(state, pc)).cloned().unwrap_or_default() };
             for act in &t.acts[&pc] {
+                if let Act::Return(Some(src)) = act {
+                    if t.acts[&pc].len() == 1 && self.return_in_registers(*src, &regs, bail)? {
+                        live = false;
+                        break;
+                    }
+                }
                 let before = regs.clone();
                 let needs = policy.apply(act, &mut regs, &t.live[&pc], &mut committed, &|r| t.clean.at(pc, r as usize));
                 self.overlay()?.late = false;
@@ -1224,7 +1251,7 @@ impl<'f> Lower<'_, 'f, '_> {
                         }
                         loans::Plan::Late | loans::Plan::LendLate(_) => self.overlay()?.late = true,
                         loans::Plan::Share(to, from) => {
-                            let word = self.loan(from).ok_or("no loan")?;
+                            let word = self.loan(from).unwrap_or_else(|| (self.head(from), self.bits(MemKind::I64, from)));
                             self.lend(to, word)?;
                             skipped.insert(to);
                             self.overlay()?.regs = regs.clone();
@@ -1234,7 +1261,7 @@ impl<'f> Lower<'_, 'f, '_> {
                         loans::Plan::Keep if needs.is_none() && t.lengths.contains(&pc) => self.one_way = Some(bail),
                         _ => {}
                     }
-                    straight = needs.is_none() && t.reads_straight(pc, &before);
+                    straight = plan != loans::Plan::End && needs.is_none() && t.reads_straight(pc, &before);
                     // What was in a register that gets another value is no loan any more.
                     if let Some(u) = uses(act, &before, false) {
                         let o = self.overlay()?;
@@ -1491,6 +1518,9 @@ impl<'f> Lower<'_, 'f, '_> {
                 }
             }
         }
+        // These backedges come from the general body. Even a register lent at the last
+        // instruction of the typed body has to be read from its slot here.
+        self.overlay()?.lent.clear();
         for (block, node) in std::mem::take(&mut self.returns) {
             self.b.switch_to_block(block);
             self.pc = node.1;
