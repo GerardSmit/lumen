@@ -175,6 +175,7 @@ pub(super) struct Image {
     pub callees: Section,
     pub exports: Section,
     pub statics: u32,
+    pub relied: Section,
 }
 
 impl Image {
@@ -201,6 +202,7 @@ impl Image {
         out.extend_from_slice(&(others.len() as u32).to_le_bytes());
         for set in others { out.extend_from_slice(&set.0.to_le_bytes()); }
         out.extend_from_slice(&self.statics.to_le_bytes());
+        self.relied.write(&mut out);
         out
     }
 }

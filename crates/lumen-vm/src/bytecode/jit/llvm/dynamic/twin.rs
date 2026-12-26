@@ -147,6 +147,8 @@ pub(super) enum Kind {
     Namespace(u32),
     /// A primitive function with an exact identity guard on the enclosing call.
     Native(u32),
+    /// The answer that the library is as declared, which the enclosing call makes sure of. It is true.
+    Intact,
     /// A literal key named by this unit's defining instruction.
     Name(usize),
     /// A fresh object with a fixed, numeric, unobservable layout.
@@ -228,6 +230,8 @@ pub(super) enum Act {
     Args { first: u32, count: u32 },
     /// The number of arguments after the parameters.
     Extras(u32, Kind),
+    /// Whether the library is as declared, see [`Op::Intact`].
+    Intact(u32),
     Global(u32, Vec<u8>),
     Upvalue(u32, u32),
     Call { at: u32, args: Vec<u32>, receiver: Option<u32>, want: u32 },
@@ -344,6 +348,9 @@ pub(super) struct LibraryGuard {
     pub hooks: Vec<(u32, u32)>,
 }
 
+/// Stands for a namespace in [`LibraryGuard::name`] and in [`Reads`]: all of the library is as declared.
+pub(super) const INTACT: u32 = u32::MAX;
+
 /// None denotes calling the library object itself. Even the empty
 /// property name must remain distinct from that operation.
 type Reads = BTreeMap<u32, BTreeMap<(u128, Option<Vec<u8>>), (u32, usize, u32)>>;
@@ -411,6 +418,7 @@ fn guards(
         });
     }
     let library = reads.into_iter().map(|(global, entries)| {
+        if global == INTACT { return LibraryGuard { name: INTACT, fields: Vec::new(), hooks: Vec::new() }; }
         let name = build.pool.add(&Const::text(&m.library.globals[global as usize].0));
         let (mut fields, mut hooks) = (Vec::new(), Vec::new());
         for ((_, key), (unit, pc, id)) in entries {
@@ -998,6 +1006,7 @@ impl<'a> Analysis<'a> {
         let object = || { let (reads, writes) = used(); Act::Effect { reads, writes, result: Some(Kind::Object), pure: false } };
         vec![match op {
             Op::Nop | Op::Reached | Op::Enter { .. } | Op::Leave => Act::Nop,
+            Op::Intact { dst } => Act::Intact(*dst as u32),
             Op::RunsNative { .. } | Op::IsClosure { .. } | Op::HasAccessor { .. } => {
                 let (reads, writes) = used();
                 Act::Effect { reads, writes, result: Some(Kind::Bool), pure: false }
@@ -1143,7 +1152,7 @@ impl<'a> Analysis<'a> {
             }
             Some(Kind::Cell(_) | Kind::Func(_) | Kind::Method(_) | Kind::Outer(_) | Kind::Record(_)
                 | Kind::Child { .. } | Kind::Global { .. } | Kind::Namespace(_) | Kind::Native(_)
-                | Kind::Name(_) | Kind::MapGet | Kind::Object) => None,
+                | Kind::Name(_) | Kind::MapGet | Kind::Intact | Kind::Object) => None,
             Some(Kind::PackedHit) => Some(Kind::Packed),
             Some(&k) => Some(k),
             None if receiver == Some(*r) => None,
@@ -1348,8 +1357,9 @@ impl<'a> Analysis<'a> {
             Act::Truth { src: test, .. } | Act::If { test, .. }
                 if twin && matches!(regs.get(test), Some(Kind::PackedHit | Kind::MapGet))
                 && !super::body::words::plain_table_truth(&self.ir.library, self.ir.rules_at(self.unit(u), pc)) => return Err(()),
+            Act::Intact(a) => put(regs, *a, Some(if twin { Kind::Intact } else { Kind::Bool })),
             Act::Truth { dst, src, .. } => {
-                if twin && matches!(regs.get(src), None | Some(Kind::Namespace(_) | Kind::Outer(_) | Kind::Record(_) | Kind::Packed | Kind::Name(_) | Kind::Fields { .. })) { return Err(()); }
+                if twin && matches!(regs.get(src), None | Some(Kind::Intact | Kind::Namespace(_) | Kind::Outer(_) | Kind::Record(_) | Kind::Packed | Kind::Name(_) | Kind::Fields { .. })) { return Err(()); }
                 put(regs, *dst, Some(Kind::Bool));
             }
             Act::Invert(a, b) => {
@@ -1653,7 +1663,7 @@ impl<'a> Analysis<'a> {
                     }
                     // A missing entry or any other result has already bailed.
                     // Neither path below runs the cold initializer speculatively.
-                    Act::If { test, when, to } if regs.get(&test) == Some(&Kind::PackedHit) => {
+                    Act::If { test, when, to } if matches!(regs.get(&test), Some(Kind::PackedHit | Kind::Intact)) => {
                         if when { edges.push((to, regs.clone())); live = false; }
                     }
                     Act::IfNil { test, when: false, to } if key.is_some() && numeric_default(f, pc, test, to, &regs) => {
@@ -2829,7 +2839,7 @@ fn lower(
                     if *negate { v = l.b.unary(UnaryOp::Eqz, v); }
                     l.set(*dst, v, Type::I32);
                 }
-                Act::If { test, when, to } if regs.get(test) == Some(&Kind::PackedHit) => {
+                Act::If { test, when, to } if matches!(regs.get(test), Some(Kind::PackedHit | Kind::Intact)) => {
                     if *when { l.b.jump(at(*to)?, &[]); live = false; }
                 }
                 Act::If { test, when, to } => {
@@ -3093,6 +3103,7 @@ fn lower(
                     if regs.get(&r) == Some(&Kind::Nil) { l.set(r, word, Type::I64); }
                 }
             }
+            if let Act::Intact(_) = act { checks.reads.entry(INTACT).or_default(); }
             if let Act::Global(dst, _) = act {
                 match regs.get(&dst) {
                     Some(&Kind::Namespace(global)) => { checks.reads.entry(global).or_default(); }
@@ -3371,6 +3382,44 @@ mod tests {
             assert_eq!(plan.pack.function, callable as u32);
             assert_eq!(plan.pack.next, if live { 6 } else { 7 });
         }
+    }
+
+    #[test]
+    fn a_library_that_is_as_declared_leaves_only_the_short_way() {
+        let program = |other: bool| {
+            let mut b = ir::Builder::new("half", 1);
+            let (kept, on, f, out) = (b.reg(), b.reg(), b.reg(), b.reg());
+            let (known, done) = (b.label(), b.label());
+            b.emit(Op::Intact { dst: kept });
+            b.branch(kept, !other, known);
+            // No such body can do this.
+            b.get_global(on, "bag");
+            b.emit(Op::GetField { dst: f, on, name: Const::text("fold"), called: true });
+            b.call(out, f, [0]);
+            b.jump(done);
+            b.bind(known);
+            b.library(out, Intrinsic::Floor, [0]);
+            b.bind(done);
+            b.ret([out]);
+            ir::Module { rules: Rules::DOUBLE_NUMBERS, init: vec![0], functions: vec![b.finish().unwrap()], ..Default::default() }
+        };
+        let key = Key { project: false, unit: 0, args: vec![Some(Kind::Num)] };
+        let m = program(false);
+        let flows = [Flow::of(&m.functions[0]).unwrap()];
+        let mut a = Analysis::new(&m, &flows, &infer::module(&m));
+        let flow = a.flow(0, Some(&key)).unwrap();
+        assert_eq!(flow.returns, Outcome::Returns(Kind::Num));
+        let (body, checks) = lower(&mut a, &key, Kind::Num, &flow, None).unwrap();
+        lumen_codegen::verify::verify(&body).unwrap();
+        // Whoever calls it makes sure of the answer, also for those it calls.
+        assert_eq!(checks.reads.keys().copied().collect::<Vec<_>>(), [INTACT]);
+        let above = Dependencies { callees: BTreeSet::from([1]), ..Default::default() };
+        assert!(requirements(&[above, checks], 0).0.contains_key(&INTACT));
+        // Where the answer yes leads to the lookups there is none.
+        let m = program(true);
+        let flows = [Flow::of(&m.functions[0]).unwrap()];
+        let mut a = Analysis::new(&m, &flows, &infer::module(&m));
+        assert!(a.flow(0, Some(&key)).is_err());
     }
 
     #[cfg(target_pointer_width = "64")]

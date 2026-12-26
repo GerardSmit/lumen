@@ -335,8 +335,7 @@ impl Compiler {
         ir::resolve::module(&mut program);
         ir::scalars::module(&mut program);
         ir::classes::shorten(&mut program);
-        // True once `Op::Intact` can answer true: until then its tests would only be in the way.
-        ir::natives::module(&mut program, false);
+        ir::natives::module(&mut program, true);
         ir::attempts::module(&mut program);
         ir::branches::module(&mut program);
         ir::copies::module(&mut program);
@@ -414,8 +413,12 @@ impl Compiler {
         let mut img = image::Image {
             pool: std::mem::take(&mut build.pool), functions, globals: Default::default(), methods: Default::default(),
             hooks: Default::default(), kinds: Default::default(), errors: Default::default(), callees: Default::default(), exports: Default::default(),
-            statics: program.statics as u32,
+            statics: program.statics as u32, relied: Default::default(),
         };
+        for (space, name, value) in &program.relied {
+            let member = [img.pool.text(space), img.pool.text(name), img.pool.add(value)];
+            img.relied.add(None, &member);
+        }
         for &text in &callees { img.callees.add(None, &[text]); }
         let library = &program.library;
         for (code, name) in &library.errors {

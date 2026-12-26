@@ -407,6 +407,8 @@ pub struct Module {
     /// How many variables have one place in the whole run, which every function reads and stores in without
     /// capturing it. They hold HOLE at first. See `ir/statics.rs`.
     pub statics: usize,
+    /// The members of globals that [`Op::Intact`] answers for, with what the library declares them to be.
+    pub relied: Vec<(String, String, Const)>,
 }
 
 /// Call `run` with every function, on more threads when there is much code.

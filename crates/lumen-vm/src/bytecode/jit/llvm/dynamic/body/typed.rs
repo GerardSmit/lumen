@@ -151,6 +151,7 @@ fn uses(act: &Act, regs: &Regs, suspends: bool) -> Option<Uses> {
         | Act::GetCell(a, b) | Act::Convert(a, b, ..) => of(vec![*b], vec![*a]),
         Act::Args { first, count } => of(vec![], (*first..first + count).collect()),
         Act::Extras(a, k) => holds(vec![], *a, Some(*k)),
+        Act::Intact(a) => holds(vec![], *a, Some(Kind::Bool)),
         Act::Global(a, _) | Act::Upvalue(a, _) => of(vec![], vec![*a]),
         Act::Call { .. } if suspends => None,
         Act::Call { at, args, receiver, want } =>
@@ -279,7 +280,7 @@ impl Policy {
                 }
                 native::computed(*id, self.rules, &kinds).map(|_| needs)
             }
-            Act::Goto(_) | Act::Nop => Some(vec![]),
+            Act::Goto(_) | Act::Nop | Act::Intact(_) => Some(vec![]),
             _ => None,
         }
     }
@@ -323,7 +324,7 @@ impl Policy {
             // A dense word load guards the expected kind. A polymorphic
             // packed load can produce either an INT word or a double.
             Act::Index { value, store: false, .. } => Some((*value, self.element_kind())),
-            Act::Cmp(_, a, ..) | Act::Truth { dst: a, .. } => Some((*a, Some(Kind::Bool))),
+            Act::Cmp(_, a, ..) | Act::Truth { dst: a, .. } | Act::Intact(a) => Some((*a, Some(Kind::Bool))),
             _ => None,
         };
         if let Some((r, kind)) = result {
@@ -684,6 +685,17 @@ mod tests {
         assert_eq!(survivors(&fun, &entering, 0, 4), Regs::from([(2, Kind::Int)]));
         assert_eq!(survivors(&fun, &entering, 2, 4),
             Regs::from([(2, Kind::Int), (f as u32 + 1, Kind::Bool)]));
+    }
+
+    #[test]
+    fn the_answer_about_the_library_is_a_bool_in_a_register_that_commits_nothing() {
+        let policy = Policy { rules: Rules::default(), guess: Kind::Num, suspends: false, packed: false, expects: false };
+        for before in [false, true] {
+            let (mut regs, mut committed) = (Regs::new(), before);
+            let needs = policy.apply(&Act::Intact(1), &mut regs, &BTreeSet::new(), &mut committed, &|_| true);
+            assert!(needs.is_some_and(|needs| needs.is_empty()));
+            assert_eq!((regs, committed), (Regs::from([(1, Kind::Bool)]), before));
+        }
     }
 
     #[test]
@@ -1619,6 +1631,7 @@ impl<'f> Lower<'_, 'f, '_> {
             let mut n = Numbers { b: &mut self.b, vars, bail, rules: self.rules };
             Some(n.primitive_value(*id as u32, k, &values, Some(&mut *self.build), &mut self.refs)?)
         } else { None };
+        let intact = matches!(act, Act::Intact(_)).then(|| self.library_word());
         let whole = self.overlay()?.whole.clone();
         let has = |r: &u32| whole.contains(r) && kind(*r) == Some(Kind::Num);
         let mut counted = None;
@@ -1663,6 +1676,7 @@ impl<'f> Lower<'_, 'f, '_> {
                 return Ok(true);
             }
             Act::Library { dst, .. } => (*dst, library.ok_or("a library function without a result")?),
+            Act::Intact(a) => (*a, intact.ok_or("no answer about the library")?),
             Act::Set(r, k) => (*r, n.constant(k).ok_or("invalid constant")?.0),
             Act::Copy(a, b) => (*a, n.get(*b, kind(*b).and_then(Kind::ty).ok_or("invalid copy")?)),
             Act::Index { on, key, value, store } => {
