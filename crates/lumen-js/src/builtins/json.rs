@@ -600,7 +600,7 @@ fn internalize_json_property(
     holder: &Value,
     name: &str,
     reviver: &mut crate::bytecode::PreparedCall,
-    record: Option<&JsonRecord>,
+    record: Option<&JsonRecord<'_>>,
 ) -> Result<Value, Value> {
     let val = ab(i.get_member(holder, name))?;
     if matches!(val, Value::Obj(_)) {
@@ -610,46 +610,45 @@ fn internalize_json_property(
                 Some(o) => ab(i.to_length(o))?,
                 None => 0,
             };
+            let mut index = lumen_common::float::IntegerBuffer::default();
             for idx in 0..len {
-                let k = idx.to_string();
+                let k = index.signed(idx as i64);
                 let child = match record {
                     Some(JsonRecord::Arr(elems)) => elems.get(idx as usize),
                     _ => None,
                 };
-                let new_el = internalize_json_property(i, &val, &k, reviver, child)?;
+                let new_el = internalize_json_property(i, &val, k, reviver, child)?;
                 if matches!(new_el, Value::Undefined) {
-                    json_delete_prop(i, &val, &k)?;
+                    json_delete_prop(i, &val, k)?;
                 } else {
-                    json_create_data_prop(i, &val, &k, new_el)?;
+                    json_create_data_prop(i, &val, k, new_el)?;
                 }
             }
         } else {
-            let keys: Vec<String> = if proxy_pair(i, &val).is_some() {
+            let keys: Vec<Rc<str>> = if proxy_pair(i, &val).is_some() {
                 proxy_enum_string_keys(i, &val)?
                     .iter()
                     .filter_map(|k| match k {
-                        Value::Str(s) => Some(s.to_string()),
+                        Value::Str(s) => Some(Rc::<str>::from(s)),
                         _ => None,
                     })
                     .collect()
             } else if let Some(info) = val.as_obj().and_then(|o| ta_info(i, o)) {
                 // A TypedArray holder (a reviver may graft one in) walks its integer indices.
                 (0..i.ta_len(&info).unwrap_or(0))
-                    .map(|k| k.to_string())
+                    .map(|k| Rc::<str>::from(k.to_string()))
                     .collect()
             } else {
                 val.as_obj()
                     .map(|o| {
                         i.materialize(o);
-                        ordered_enum_keys(o).iter().map(|k| k.to_string()).collect()
+                        ordered_enum_keys(o)
                     })
                     .unwrap_or_default()
             };
             for k in keys {
                 let child = match record {
-                    Some(JsonRecord::Obj(entries)) => {
-                        entries.iter().find(|(key, _)| key == &k).map(|(_, r)| r)
-                    }
+                    Some(JsonRecord::Obj(entries)) => entries.get(&*k),
                     _ => None,
                 };
                 let new_el = internalize_json_property(i, &val, &k, reviver, child)?;
@@ -666,26 +665,26 @@ fn internalize_json_property(
     let context = i.new_object();
     if let Some(JsonRecord::Prim(src, parsed)) = record {
         if !matches!(val, Value::Obj(_)) && same_value(&val, parsed) {
-            set_data(&context, "source", Value::from_string(src.clone()));
+            set_data(&context, "source", Value::str(*src));
         }
     }
     ab(reviver.call_with_this(
         i,
         holder.clone(),
         &mut [
-            Value::from_string(name.to_string()),
+            Value::str(name),
             val,
             Value::Obj(context),
         ],
     ))
 }
 
-/// A parallel parse tree recording the source text of every primitive leaf, so the JSON.parse
-/// reviver can receive a `context` argument with a `source` property (ES2025 source-text access).
-enum JsonRecord {
-    Prim(String, Value),
-    Arr(Vec<JsonRecord>),
-    Obj(Vec<(String, JsonRecord)>),
+/// Borrow the original spellings until a reviver needs them for `context.source`.
+/// The object supplies the traversal order. The index keeps the last record for each name.
+enum JsonRecord<'a> {
+    Prim(&'a str, Value),
+    Arr(Vec<JsonRecord<'a>>),
+    Obj(crate::fasthash::FastMap<Cow<'a, str>, JsonRecord<'a>>),
 }
 
 const PARSE: json::Options = json::Options {
@@ -741,27 +740,21 @@ fn js_constant(c: json::Constant) -> Value {
     })
 }
 
-/// JSON.parse without a reviver. Object keys that repeat within one parse share one key
-/// allocation.
+/// JSON.parse without a reviver. The property store only borrows a name during insertion.
 struct JsSink<'i, 'a> {
     i: &'i mut Interp,
     src: &'a str,
-    keys: crate::fasthash::FastMap<&'a str, Rc<str>>,
 }
 
 impl<'i, 'a> JsSink<'i, 'a> {
     fn new(i: &'i mut Interp, src: &'a str) -> Self {
-        JsSink {
-            i,
-            src,
-            keys: Default::default(),
-        }
+        JsSink { i, src }
     }
 }
 
 impl<'a> json::Sink<'a> for JsSink<'_, 'a> {
     type Value = Value;
-    type Key = Rc<str>;
+    type Key = Cow<'a, str>;
     type Object = Gc;
     type Array = Vec<Value>;
     type Error = Value;
@@ -791,21 +784,11 @@ impl<'a> json::Sink<'a> for JsSink<'_, 'a> {
         Ok(self.i.new_object())
     }
     #[inline]
-    fn key(&mut self, s: json::Str<'a>) -> Result<Rc<str>, Value> {
-        Ok(match js_text(s) {
-            Cow::Borrowed(raw) => {
-                if let Some(k) = self.keys.get(raw) {
-                    return Ok(k.clone());
-                }
-                let k: Rc<str> = Rc::from(raw);
-                self.keys.insert(raw, k.clone());
-                k
-            }
-            Cow::Owned(o) => Rc::from(o),
-        })
+    fn key(&mut self, s: json::Str<'a>) -> Result<Self::Key, Value> {
+        Ok(js_text(s))
     }
-    fn member(&mut self, obj: &mut Gc, key: Rc<str>, v: Value) -> Result<(), Value> {
-        obj.borrow_mut().props.insert(key, Property::plain(v));
+    fn member(&mut self, obj: &mut Gc, key: Self::Key, v: Value) -> Result<(), Value> {
+        set_data(obj, &key, v);
         Ok(())
     }
     fn end_object(&mut self, obj: Gc) -> Result<Value, Value> {
@@ -826,7 +809,10 @@ impl<'a> json::Sink<'a> for JsSink<'_, 'a> {
 /// What a large literal of constants in a program makes (see `Expr::Data`).
 pub(crate) fn literal(i: &mut Interp, text: &str) -> Result<Value, Value> {
     let js = JsSink::new(i, text);
-    let mut sink = LiteralSink { js, names: Vec::new(), values: Vec::new(), last: Rc::default(), templates: Default::default() };
+    let mut sink = LiteralSink {
+        js, keys: Default::default(), names: Vec::new(), values: Vec::new(),
+        last: Rc::default(), templates: Default::default(),
+    };
     json::Parser::new(text, json::Options::LITERAL).document(&mut sink)
 }
 
@@ -841,6 +827,8 @@ struct Alike {
 /// from a template with room for all their fields, and its short strings are shared.
 struct LiteralSink<'i, 'a> {
     js: JsSink<'i, 'a>,
+    /// Only literal templates compare names by identity.
+    keys: crate::fasthash::FastMap<&'a str, Rc<str>>,
     /// The keys and values of the objects and arrays being read, the innermost ones last.
     names: Vec<Rc<str>>,
     values: Vec<Value>,
@@ -903,7 +891,10 @@ impl<'a> json::Sink<'a> for LiteralSink<'_, 'a> {
         Ok((self.names.len(), self.values.len()))
     }
     fn key(&mut self, s: json::Str<'a>) -> Result<Rc<str>, Value> {
-        self.js.key(s)
+        Ok(match self.js.key(s)? {
+            Cow::Borrowed(raw) => self.keys.entry(raw).or_insert_with(|| Rc::from(raw)).clone(),
+            Cow::Owned(o) => Rc::from(o),
+        })
     }
     #[inline]
     fn member(&mut self, _: &mut Self::Object, key: Rc<str>, v: Value) -> Result<(), Value> {
@@ -916,9 +907,9 @@ impl<'a> json::Sink<'a> for LiteralSink<'_, 'a> {
             self.names.truncate(names);
             return Ok(self.js.i.make_plain_object_templated(&alike.props, &alike.keys, self.values.drain(values..)));
         }
-        let mut on = self.js.object()?;
+        let on = self.js.object()?;
         for (key, v) in self.names.drain(names..).zip(self.values.drain(values..)) {
-            self.js.member(&mut on, key, v)?;
+            set_data(&on, &key, v);
         }
         self.js.end_object(on)
     }
@@ -942,17 +933,17 @@ struct RecordSink<'i, 'a> {
     src: &'a str,
 }
 
-impl RecordSink<'_, '_> {
-    fn prim(v: Value, src: &str) -> Result<(Value, JsonRecord), Value> {
-        Ok((v.clone(), JsonRecord::Prim(src.to_string(), v)))
+impl<'a> RecordSink<'_, 'a> {
+    fn prim(v: Value, src: &'a str) -> Result<(Value, JsonRecord<'a>), Value> {
+        Ok((v.clone(), JsonRecord::Prim(src, v)))
     }
 }
 
 impl<'a> json::Sink<'a> for RecordSink<'_, 'a> {
-    type Value = (Value, JsonRecord);
-    type Key = String;
-    type Object = (Gc, Vec<(String, JsonRecord)>);
-    type Array = (Vec<Value>, Vec<JsonRecord>);
+    type Value = (Value, JsonRecord<'a>);
+    type Key = Cow<'a, str>;
+    type Object = (Gc, crate::fasthash::FastMap<Self::Key, JsonRecord<'a>>);
+    type Array = (Vec<Value>, Vec<JsonRecord<'a>>);
     type Error = Value;
 
     fn error(&mut self, e: json::Error) -> Value {
@@ -978,15 +969,14 @@ impl<'a> json::Sink<'a> for RecordSink<'_, 'a> {
         Self::prim(js_constant(c), c.text())
     }
     fn object(&mut self) -> Result<Self::Object, Value> {
-        Ok((self.i.new_object(), Vec::new()))
+        Ok((self.i.new_object(), Default::default()))
     }
-    fn key(&mut self, s: json::Str<'a>) -> Result<String, Value> {
-        Ok(js_text(s).into_owned())
+    fn key(&mut self, s: json::Str<'a>) -> Result<Self::Key, Value> {
+        Ok(js_text(s))
     }
-    fn member(&mut self, obj: &mut Self::Object, key: String, v: Self::Value) -> Result<(), Value> {
+    fn member(&mut self, obj: &mut Self::Object, key: Self::Key, v: Self::Value) -> Result<(), Value> {
         set_data(&obj.0, &key, v.0);
-        obj.1.retain(|(k, _)| k != &key);
-        obj.1.push((key, v.1));
+        obj.1.insert(key, v.1);
         Ok(())
     }
     fn end_object(&mut self, obj: Self::Object) -> Result<Self::Value, Value> {

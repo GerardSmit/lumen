@@ -5593,6 +5593,66 @@ fn json_parse_reviver() {
 }
 
 #[test]
+fn literal_names_still_share_templates_and_allow_duplicate_keys() {
+    let rows = r#"{"x":1,"y":"ok"},"#.repeat(40);
+    let src = format!(r#"
+        const rows = [{rows}{{"x":2,"x":3,"0":7}}];
+        rows[0].x = 0;
+        [rows.length, rows[1].x, rows[39].y, rows[40].x, rows[40][0]].join()
+    "#);
+    assert_eq!(same_with_and_without_jit(&src), "41,1,ok,3,7");
+}
+
+#[test]
+fn json_parse_decoded_names_keep_the_last_source_in_property_order() {
+    let src = r#"
+        function parse() {
+            const text = '{"z":0,"2":-0,"\\u007a":2.50,"s":"\\u0061","o":{"q":1,"q":4e1},"__proto__":true}';
+            const plain = JSON.parse(text);
+            const log = [];
+            let saved;
+            const revived = JSON.parse(text, function(k, v, ctx) {
+                log.push(k + '=' + (ctx.source ?? '-'));
+                if (k === 's') saved = ctx;
+                if (k === 'q' && JSON.parse(ctx.source) !== v) throw new Error('source');
+                return v;
+            });
+            return [Object.keys(plain).join(), plain.z, plain.s, plain.o.q, revived.__proto__,
+                    log.join(), saved.source].join('|');
+        }
+        parse()
+    "#;
+    assert_eq!(
+        same_with_and_without_jit(src),
+        r#"2,z,s,o,__proto__|2.5|a|40|true|2=-0,z=2.50,s="\u0061",q=4e1,o=-,__proto__=true,=-|"\u0061""#
+    );
+}
+
+#[test]
+fn json_reviver_records_survive_wide_objects_and_forward_edits() {
+    let src = r#"
+        function parse() {
+            let text = '{';
+            for (let k = 0; k < 128; k++) text += '"p' + k + '":' + k + '.0,';
+            text += '"p5":5.00}';
+            let seen = 0;
+            const obj = JSON.parse(text, function(k, v, ctx) {
+                if (!k) return v;
+                if (k === 'p0') { this.p9 = 99; delete this.p77; this.newKey = 1; }
+                const expected = k === 'p9' || k === 'p77' ? undefined :
+                                 k === 'p5' ? '5.00' : k.slice(1) + '.0';
+                if (ctx.source !== expected) throw new Error(k);
+                seen++;
+                return v;
+            });
+            return [seen, obj.p9, 'p77' in obj, obj.newKey].join();
+        }
+        parse()
+    "#;
+    assert_eq!(same_with_and_without_jit(src), "128,99,false,1");
+}
+
+#[test]
 fn json_parse_reviver_context_source() {
     // A primitive leaf exposes its exact source text via the context's `source` property.
     assert_eq!(run("JSON.parse('1.50', (k,v,ctx)=> ctx.source)"), "1.50");
