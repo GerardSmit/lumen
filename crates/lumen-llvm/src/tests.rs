@@ -20,6 +20,34 @@ fn roundtrip(mut m: Module) -> Jit {
 }
 
 #[test]
+fn branch_weights_follow_the_cold_successor() {
+    for cold in [[true, false], [false, true], [true, true], [false, false]] {
+        let Some(mut m) = module() else { return };
+        let mut f = Function::new("paths", Signature::new(vec![Type::I32], vec![Type::I32]));
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let cond = b.block_params(entry)[0];
+        let paths = [b.create_block(), b.create_block()];
+        b.brif(cond, paths[0], &[], paths[1], &[]);
+        for (i, path) in paths.into_iter().enumerate() {
+            b.switch_to_block(path);
+            if cold[i] { b.mark_cold(); }
+            let answer = b.iconst(Type::I32, i as i64);
+            b.ret(&[answer]);
+        }
+        b.finish();
+        m.define("paths", &f).unwrap();
+        m.verify().unwrap();
+        let ir = m.ir().unwrap();
+        assert_eq!(ir.contains("!prof"), cold[0] != cold[1]);
+        if cold[0] != cold[1] {
+            let weights = if cold[0] { "i32 1, i32 100" } else { "i32 100, i32 1" };
+            assert!(ir.contains(weights), "{ir}");
+        }
+    }
+}
+
+#[test]
 fn address_parameters_follow_the_target_c_pointer_abi() {
     let Some(mut m) = module() else { return };
     let mut f = Function::new(

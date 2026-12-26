@@ -93,6 +93,7 @@ pub(super) fn define(
             },
             abi,
             regions: Regions::of(api, module.context),
+            weights: Weights::of(api, module.context),
             little: module.little_endian(),
             locals: &module.locals,
         };
@@ -178,6 +179,27 @@ pub(super) fn declare(module: &Module, symbol: &CString, sig: &Signature, abi: &
     }
 }
 
+/// Branch hints for the two possible positions of a cold successor.
+struct Weights {
+    kind: u32,
+    cold: [Val; 2],
+}
+
+impl Weights {
+    // SAFETY: the module's context is alive.
+    unsafe fn of(api: &Api, context: Context) -> Self {
+        let kind = (api.LLVMGetMDKindIDInContext)(context, c"prof".as_ptr(), 4);
+        let tag = (api.LLVMMDStringInContext2)(context, c"branch_weights".as_ptr(), 14);
+        let weight = |n| (api.LLVMValueAsMetadata)((api.LLVMConstInt)((api.LLVMIntTypeInContext)(context, 32), n, 0));
+        let (rare, usual) = (weight(1), weight(100));
+        let cold = [[tag, rare, usual], [tag, usual, rare]].map(|mut operands| {
+            let node = (api.LLVMMDNodeInContext2)(context, operands.as_mut_ptr(), operands.len());
+            (api.LLVMMetadataAsValue)(context, node)
+        });
+        Self { kind, cold }
+    }
+}
+
 /// The alias classes that are apart from each other, as LLVM describes them (`!tbaa`).
 struct Regions {
     kind: u32,
@@ -224,6 +246,7 @@ struct Lower<'a> {
     contract: &'a super::contract::Contract,
     abi: &'a Abi,
     regions: Regions,
+    weights: Weights,
     /// See [`Module::little_endian`].
     little: bool,
     locals: &'a std::collections::BTreeMap<u32, (Signature, Abi)>,
@@ -756,12 +779,17 @@ impl Lower<'_> {
                 ref else_,
                 ..
             } => {
-                (api.LLVMBuildCondBr)(
+                let branch = (api.LLVMBuildCondBr)(
                     b,
                     self.condition(cond),
                     self.blocks[then.block.index()],
                     self.blocks[else_.block.index()],
                 );
+                let first = self.f.blocks[then.block.index()].cold;
+                let second = self.f.blocks[else_.block.index()].cold;
+                if first != second {
+                    (api.LLVMSetMetadata)(branch, self.weights.kind, self.weights.cold[usize::from(second)]);
+                }
                 return Ok(());
             }
             BrTable {
