@@ -185,8 +185,56 @@ impl Context {
     }
 
     pub(super) fn text_at(&self, v: &Value, unit: usize) -> Res<Value> {
+        let mode = self.rules().units();
+        if let Some(done) = with_unit_bytes(v, mode, |bytes| {
+            if unit >= bytes.len() { return self.raise(BOUNDS); }
+            if bytes.len() == 1 { return Ok(v.clone()); }
+            cut(self, mode, &bytes[unit..unit + 1])
+        }) { return done; }
         if unit >= self.text_units(v) { return self.raise(BOUNDS); }
         self.text_slice(v, unit, unit + 1)
+    }
+
+    /// Value iterators can walk ordinary text by byte offset. The spelling is
+    /// fixed for the image, and a lazy concatenation already knows its byte length.
+    fn walk_bytes(&self, v: &Value) -> Option<usize> {
+        let mode = self.rules().units();
+        if let Some(s) = Short::of(v.word()) { return (s.mode() == mode).then(|| s.bytes().len()); }
+        v.with_text(|t| (t.mode == mode && !t.symbol).then(|| t.buffer.len())).flatten()
+    }
+
+    pub(super) fn text_walk_end(&self, v: &Value) -> usize {
+        self.walk_bytes(v).unwrap_or_else(|| self.text_units(v))
+    }
+
+    /// One value and the position after it, without counting or locating units
+    /// from the start on each step. Only the position survives across calls.
+    pub(super) fn text_walk_next(&self, v: &Value, at: usize, total: usize) -> Res<(Value, usize)> {
+        use crate::string::index::{CodePoints, Units, Utf16};
+        let mode = self.rules().units();
+        if let Some(done) = with_plain_bytes(v, mode, |bytes| -> Res<(Value, usize)> {
+            let width = if mode == BYTES || bytes[at].is_ascii() { 1 }
+                else if mode == UTF16 { Utf16::width(bytes, at).0 }
+                else { CodePoints::width(bytes, at).0 };
+            let mut end = at + width;
+            // A real character in the reserved block is spelled as two smuggled halves.
+            let pair = width == 4 && seam(mode, &bytes[at..end], &bytes[end..]);
+            if pair { end += Utf16::width(bytes, end).0; }
+            let item = if at == 0 && end == total { v.clone() }
+                else if pair { make(self, &bytes[at..end])? }
+                else { cut(self, mode, &bytes[at..end])? };
+            Ok((item, end))
+        }) { return done; }
+        if self.walk_bytes(v).is_some() { return self.exhausted(); }
+        // Symbols, handles and other spellings keep their original unit offsets.
+        if mode == UTF16 && at + 1 < total {
+            if let Some(t) = self.text_of(v) {
+                if (0xD800..0xDC00).contains(&t.at(at)) && (0xDC00..0xE000).contains(&t.at(at + 1)) {
+                    return Ok((self.text_slice(v, at, at + 2)?, at + 2));
+                }
+            }
+        }
+        Ok((self.text_at(v, at)?, at + 1))
     }
 
     /// The operands formatted and joined once. Under STRICT_CONCAT only text and numbers join
