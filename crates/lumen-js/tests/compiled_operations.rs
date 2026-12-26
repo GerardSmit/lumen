@@ -80,6 +80,13 @@ fn changed_library() {
 
 /// The program is also one of those that are compiled ahead of time.
 #[test]
+fn early_returns() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/early_returns.js");
+    check("early_returns", program, include_str!("fixtures/compiled/early_returns.txt"));
+}
+
+/// The program is also one of those that are compiled ahead of time.
+#[test]
 fn replaced_members() {
     let program = include_str!("../../../examples/console-gc/programs/javascript/replaced_members.js");
     check("replaced_members", program, include_str!("fixtures/compiled/replaced_members.txt"));

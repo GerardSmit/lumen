@@ -346,6 +346,13 @@ pub fn module(m: &Module) -> Settled {
         for i in &f.code { if let Op::NewCell { dst, .. } = i.op { if let Some(cell) = captured.get_mut(&dst) { *cell = true; } } }
         // A cell that comes out of a closure is that of its capture.
         for i in &f.code { if let Op::CaptureOf { dst, cell: true, .. } = i.op { captured.insert(dst, true); } }
+        // So is a copy of one, which taking a closure apart leaves.
+        loop {
+            let copies = f.code.iter().filter_map(|i| match i.op { Op::Copy { dst, src } if captured.get(&src) == Some(&true) => Some(dst), _ => None });
+            let new: Vec<Reg> = copies.filter(|dst| captured.get(dst) != Some(&true)).collect();
+            if new.is_empty() { break; }
+            captured.extend(new.into_iter().map(|dst| (dst, true)));
+        }
         for (&r, &cell) in &captured { all.uses(Place::Register(id, r), cell); }
         let start = if captured.values().any(|&cell| cell) { Start::of(f, &jumped) } else { Start::default() };
         never.extend(start.filled.iter().map(|&pc| (id, pc)));
@@ -370,8 +377,16 @@ pub fn module(m: &Module) -> Settled {
                 Op::CaptureOf { dst, function, index, cell: true, .. } => all.same(Place::Capture(*function, *index), Place::Register(id, *dst)),
                 Op::CaptureOf { dst, function, index, .. } => {
                     all.uses(Place::Capture(*function, *index), false);
-                    if captured.contains_key(dst) { all.open(Place::Register(id, *dst)); }
+                    // The closures that capture the register have the same value.
+                    if captured.contains_key(dst) { all.same(Place::Capture(*function, *index), Place::Register(id, *dst)); }
                 }
+                Op::GetCapture { dst, index } => {
+                    all.uses(Place::Capture(id, *index), false);
+                    if captured.contains_key(dst) { all.same(Place::Capture(id, *index), Place::Register(id, *dst)); }
+                }
+                Op::Copy { dst, src } if cell(src) => all.same(Place::Register(id, *src), Place::Register(id, *dst)),
+                // The register lets go of the cell. The variable stays.
+                Op::Release { src } if cell(src) => {}
                 Op::NewCell { dst, src } => {
                     if cell(dst) {
                         let what = stored(f, &jumped, pc, *src);
@@ -418,14 +433,14 @@ pub fn module(m: &Module) -> Settled {
                     all.uses(Place::Static(*index), true);
                     if captured.contains_key(dst) { all.open(Place::Register(id, *dst)); }
                 }
-                Op::GetCapturedCell { dst, index } | Op::GetCapture { dst, index } => {
-                    all.uses(Place::Capture(id, *index), matches!(i.op, Op::GetCapturedCell { .. }));
+                Op::GetCapturedCell { dst, index } => {
+                    all.uses(Place::Capture(id, *index), true);
                     if captured.contains_key(dst) { all.open(Place::Register(id, *dst)); }
                 }
                 Op::Copy { dst, src } if captured.get(dst) == Some(&false) && !cell(src) => {
                     all.store(Place::Register(id, *dst), stored(f, &jumped, pc, *src));
                 }
-                Op::Const { dst, value: Const::Nil | Const::Hole } if captured.get(dst) == Some(&false) => {}
+                Op::Const { dst, value: Const::Nil | Const::Hole } if captured.contains_key(dst) => {}
                 Op::Const { dst, .. } if captured.get(dst) == Some(&false) => {
                     all.store(Place::Register(id, *dst), stored(f, &jumped, pc + 1, *dst));
                 }
@@ -677,12 +692,41 @@ mod function_tests {
         // In one that captured it.
         assert_eq!(held(&program(|_| {}, |b| b.emit(Op::SetCapturedCell { index: 0, src: 0 }))), None);
         // Where the cell itself goes elsewhere.
-        assert_eq!(held(&program(|b| { let x = b.reg(); b.copy(x, 1); }, |_| {})), None);
+        assert_eq!(held(&program(|b| { let x = b.reg(); b.copy(x, 1); b.set_global("x", x); }, |_| {})), None);
+        // Another register that has it is one more way to store in it.
+        let through = |src: Reg| move |b: &mut Builder| { let x = b.reg(); b.copy(x, 1); b.emit(Op::SetCell { cell: x, src }); };
+        assert_eq!((held(&program(through(3), |_| {})), held(&program(through(2), |_| {}))), (None, Some(1)));
+        let lets_go = |b: &mut Builder| { let x = b.reg(); b.copy(x, 1); b.emit(Op::Release { src: x }); b.constant(x, Const::Nil); };
+        assert_eq!(held(&program(lets_go, |_| {})), Some(1));
         // Another closure of the same function is no other function, nor is taking it away.
         let again = |b: &mut Builder| { let f = b.reg(); b.emit(Op::Closure { dst: f, function: 1, captures: vec![] }); b.emit(Op::SetCell { cell: 1, src: f }); };
         assert_eq!(held(&program(again, |_| {})), Some(1));
         let unset = |b: &mut Builder| { let x = b.reg(); b.constant(x, Const::Nil); b.emit(Op::SetCell { cell: 1, src: x }); };
         assert_eq!(held(&program(unset, |_| {})), Some(1));
+    }
+
+    #[test]
+    fn a_value_that_comes_out_of_a_closure_is_the_same_for_those_that_capture_it_again() {
+        // `main` has a helper and a closure that captures it, takes it out of there again, and captures that.
+        let of = |other: bool| {
+            let mut main = Builder::new("main", 0);
+            let (f, user, out, again) = (main.reg(), main.reg(), main.reg(), main.reg());
+            main.emit(Op::Closure { dst: f, function: 1, captures: vec![] });
+            main.emit(Op::Closure { dst: user, function: 2, captures: vec![Capture::Reg(f)] });
+            main.emit(Op::CaptureOf { dst: out, closure: user, function: 2, index: 0, cell: false });
+            if other { main.constant(out, Const::Num(1.0)); }
+            main.emit(Op::Closure { dst: again, function: 2, captures: vec![Capture::Reg(out)] });
+            main.ret([user, again]);
+            let mut helper = Builder::new("helper", 1);
+            helper.ret([0]);
+            let mut user = Builder::new("user", 1);
+            user.function().captures = 1;
+            let g = user.reg();
+            user.emit(Op::GetCapture { dst: g, index: 0 });
+            user.ret([g]);
+            held(&Module { init: vec![0], functions: [main, helper, user].into_iter().map(|b| b.finish().unwrap()).collect(), ..Module::default() })
+        };
+        assert_eq!((of(false), of(true)), (Some(1), None));
     }
 
     #[test]

@@ -67,6 +67,8 @@ const LARGE: usize = 1500;
 const SMALL: usize = 200;
 /// The words of a frame that are made NIL without a loop, and how many of them at once.
 const WHOLE_FRAME: u32 = 48;
+/// The words that the returns of a larger one which come early can have written.
+const MOST_EARLY: usize = 40;
 const AT_ONCE: u32 = 15;
 /// Reads of captures from which on they are found once. One in a loop is as many.
 const OFTEN: u32 = 2;
@@ -76,6 +78,9 @@ const MOST_CELLS: usize = 16;
 /// pure scan can read the original register or outer capture directly.
 #[derive(Clone, Copy)]
 enum Environment<'a> { Unused, Data(Value), Literal(&'a [Capture]) }
+
+/// The exit of returns before which only these words can have been written.
+struct Early { block: Block, from: BTreeSet<usize>, words: BTreeSet<u32> }
 
 struct Lower<'a, 'f, 'p> {
     build: &'a mut Build<'p>,
@@ -150,6 +155,9 @@ struct Lower<'a, 'f, 'p> {
     returned: Option<Block>,
     /// The instructions that go there.
     returning: BTreeSet<usize>,
+    /// The exit of those that come early in a large function, and what is written in it by then.
+    early: Option<Early>,
+    touched: Option<ir::live::Touched>,
     /// The registers that hold no reference, and those to release on the way into a loop.
     clean: ir::live::Clean,
     owners: owners::Owners,
@@ -293,7 +301,7 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
         environment: None, cells: BTreeMap::new(),
         typed: typed.iter().flat_map(|t| t.entries()).collect(), returns: vec![], known: BTreeMap::new(), spellings: BTreeMap::new(), missed: BTreeMap::new(),
         blocks, pads: BTreeMap::new(), raised: BTreeMap::new(), exits: vec![], ended: None, overlay: None, wanted: None, passing: Default::default(), flow, state: 0, out: 0, resumes: vec![],
-        ends, returned: None, returning: BTreeSet::new(), clean, preheaders: BTreeMap::new(), large: p.code.len() > LARGE, literals: vec![], frameless: false,
+        ends, returned: None, returning: BTreeSet::new(), early: None, touched: None, clean, preheaders: BTreeMap::new(), large: p.code.len() > LARGE, literals: vec![], frameless: false,
     };
     let entered = l.find_captures(entry);
     // Where control falls from the previous instruction.
@@ -362,6 +370,7 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
     }
     l.landing_pads()?;
     if let Some(block) = l.returned { l.clear_frame(block)?; }
+    if let Some(early) = l.early.take() { l.clear_early(early)?; }
     for (exit, _) in std::mem::take(&mut l.exits) {
         l.b.switch_to_block(exit);
         let status = l.b.block_params(exit)[0];
@@ -400,7 +409,7 @@ pub(super) fn quick(build: &mut Build<'_>, sites: &Sites, unit: u32) -> Result<O
         build, sites, f: p, pc: first.1, b, refs: Refs::new(), unit, ctx, base, rules, scratch: p.regs as u32, record_base: None,
         iterators: BTreeMap::new(), ranges: BTreeMap::new(), splits: BTreeSet::new(), fused: BTreeMap::new(), pairs: BTreeMap::new(), loops: vec![], environment: None, cells: BTreeMap::new(), typed: BTreeSet::new(), returns: vec![], known: BTreeMap::new(),
         spellings: BTreeMap::new(), missed: BTreeMap::new(), blocks: BTreeMap::new(), pads: BTreeMap::new(), raised: BTreeMap::new(), exits: vec![], ended: None,
-        overlay: None, wanted: None, passing: Default::default(), flow, state: first.0, out: first.0, resumes: vec![], ends, returned: None, returning: BTreeSet::new(), clean: Default::default(),
+        overlay: None, wanted: None, passing: Default::default(), flow, state: first.0, out: first.0, resumes: vec![], ends, returned: None, returning: BTreeSet::new(), early: None, touched: None, clean: Default::default(),
         preheaders: BTreeMap::new(), large: false, literals: vec![], frameless: true,
     };
     let (slow, done) = (l.b.create_block(), l.b.create_block());
@@ -3145,7 +3154,7 @@ impl Lower<'_, '_, '_> {
         if count == 2 && open == 0 {
             // One value moves to register 0, where the caller takes it.
             self.hand(0, a)?;
-            let exit = self.returned_exit();
+            let exit = match self.early_exit() { Some(exit) => exit, None => self.returned_exit() };
             self.b.jump(exit, &[]);
             return Ok(false);
         }
@@ -3185,6 +3194,58 @@ impl Lower<'_, '_, '_> {
         let block = self.b.create_block();
         self.returned = Some(block);
         block
+    }
+
+    /// The exit for the return at the current instruction, when that comes early in a function with many registers:
+    /// what was not written yet is NIL already.
+    fn early_exit(&mut self) -> Option<Block> {
+        let size = self.scratch + abi::SCRATCH;
+        if size <= WHOLE_FRAME || self.build.ir.suspends || !matches!(self.f.code[self.pc].op, Op::Return { .. }) { return None; }
+        let f = self.f;
+        let written = self.touched.get_or_insert_with(|| ir::live::Touched::of(f)).before(self.pc)?;
+        if written.len() > MOST_EARLY { return None; }
+        let mut words: BTreeSet<u32> = written.into_iter().map(|r| r as u32).collect();
+        // Behind the registers: what belongs to an iterator is only used with it, and everything else can be.
+        let mut unused = BTreeSet::new();
+        for (it, &at) in self.ranges.iter().filter(|(it, _)| !words.contains(it)) {
+            debug_assert!(*it < f.regs as u32);
+            unused.extend(at..at + abi::ITERATOR_WORDS);
+        }
+        words.extend((f.regs as u32..size).filter(|r| !unused.contains(r)));
+        if let Some(early) = &self.early { words.extend(&early.words); }
+        if words.len() > MOST_EARLY { return None; }
+        let block = match &self.early { Some(early) => early.block, None => self.b.create_block() };
+        let early = self.early.get_or_insert_with(|| Early { block, from: BTreeSet::new(), words: BTreeSet::new() });
+        early.from.insert(self.pc);
+        early.words = words;
+        Some(block)
+    }
+
+    /// [`Lower::clear_frame`] for the returns that found an [`Lower::early_exit`].
+    fn clear_early(&mut self, early: Early) -> Result<(), String> {
+        self.b.switch_to_block(early.block);
+        self.known.clear();
+        let held: Vec<u32> = early.words.iter().copied().filter(|&r| r != 0 && early.from.iter().any(|&pc| self.returns_with(pc, r))).collect();
+        let mut runs: Vec<(u32, u32)> = vec![];
+        for &r in early.words.iter().filter(|&&r| r != 0) {
+            match runs.last_mut() { Some((_, end)) if r <= *end + 1 => *end = r + 1, _ => runs.push((r, r + 1)) }
+        }
+        let counted = self.any_counted(held.into_iter());
+        let (each, plain) = (self.b.create_block(), self.b.create_block());
+        self.b.brif(counted, each, &[], plain, &[]);
+        self.b.switch_to_block(each);
+        for &(first, end) in &runs { self.clear_words(first, end)?; }
+        self.b.jump(plain, &[]);
+        self.b.switch_to_block(plain);
+        for (first, end) in runs {
+            for at in (first..end).step_by(AT_ONCE as usize) {
+                let bytes = (end - at).min(AT_ONCE) * abi::WORD_BYTES;
+                self.b.copy_words(self.base, (at * abi::WORD_BYTES) as i32, None, bytes as u8);
+            }
+        }
+        let returned = self.int(aot_abi::RETURNED);
+        self.b.ret(&[returned]);
+        Ok(())
     }
 
     fn any_counted(&mut self, regs: impl Iterator<Item = u32>) -> Value {
