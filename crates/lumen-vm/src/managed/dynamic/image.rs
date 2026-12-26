@@ -432,7 +432,7 @@ fn big_constant(ctx: &Context, negative: bool, magnitude: &[u8]) -> Res<Value> {
     #[cfg(feature = "aot-bigint")]
     {
         let mut words = Vec::new();
-        if words.try_reserve(magnitude.len() / 8 + 1).is_err() { return ctx.exhausted(); }
+        ctx.try_storage(|| words.try_reserve(magnitude.len() / 8 + 1).ok())?;
         for chunk in magnitude.chunks(8) {
             let mut word = [0u8; 8];
             word[..chunk.len()].copy_from_slice(chunk);
@@ -448,7 +448,7 @@ fn bytes_constant(ctx: &Context, bytes: &[u8]) -> Res<Value> {
     #[cfg(feature = "aot-buffer")]
     {
         let mut copy = Vec::new();
-        if copy.try_reserve_exact(bytes.len()).is_err() { return ctx.exhausted(); }
+        ctx.try_storage(|| copy.try_reserve_exact(bytes.len()).ok())?;
         copy.extend_from_slice(bytes);
         ctx.object(Object::Frozen(copy))
     }
@@ -461,7 +461,7 @@ fn composite_constant(ctx: &Context, tag: u32, items: &[u32], earlier: &[Value])
     let table = match tag {
         abi::CONST_LIST | abi::CONST_TUPLE => {
             let mut values = Vec::new();
-            if values.try_reserve_exact(items.len()).is_err() { return ctx.exhausted(); }
+            ctx.try_storage(|| values.try_reserve_exact(items.len()).ok())?;
             values.extend(items.iter().map(|&i| get(i)));
             ctx.new_list(if tag == abi::CONST_LIST { abi::LIST } else { abi::TUPLE }, values)?
         }
@@ -484,7 +484,7 @@ fn composite_constant(ctx: &Context, tag: u32, items: &[u32], earlier: &[Value])
 /// made while a provisional state names the unit mode.
 fn build(ctx: &Context, image: &mut Image<'_>) -> Res<(Box<State>, Vec<u32>)> {
     let mut constants = Vec::new();
-    if constants.try_reserve(image.constants.len() + image.globals.len()).is_err() { return ctx.exhausted(); }
+    ctx.try_storage(|| constants.try_reserve(image.constants.len() + image.globals.len()).ok())?;
     for constant in &image.constants {
         constants.push(match constant {
             Constant::Plain(word) => Value::plain(*word),
@@ -496,7 +496,7 @@ fn build(ctx: &Context, image: &mut Image<'_>) -> Res<(Box<State>, Vec<u32>)> {
         });
     }
     let mut class_names = Vec::new();
-    if class_names.try_reserve(image.globals.len()).is_err() { return ctx.exhausted(); }
+    ctx.try_storage(|| class_names.try_reserve(image.globals.len()).ok())?;
     for &(name, word) in &image.globals {
         let mut index = abi::NONE;
         if word == abi::NONE - 1 {
@@ -512,11 +512,11 @@ fn build(ctx: &Context, image: &mut Image<'_>) -> Res<(Box<State>, Vec<u32>)> {
     // At most a quarter of the slab budget the host states, but deep enough for
     // ordinary recursion.
     let words = (ctx.limits.1 / (4 * size_of::<Word>())).clamp(MIN_STACK_WORDS, MAX_STACK_WORDS);
-    if cells.try_reserve_exact(image.statics + words).is_err() { return ctx.exhausted(); }
+    ctx.try_storage(|| cells.try_reserve_exact(image.statics + words).ok())?;
     cells.resize_with(image.statics, || UnsafeCell::new(Value::plain(Word { tag: abi::HOLE, aux: 0, bits: 0 })));
     cells.resize_with(image.statics + words, || UnsafeCell::new(Value::NIL));
     let mut hints = Vec::new();
-    if hints.try_reserve_exact(constants.len()).is_err() { return ctx.exhausted(); }
+    ctx.try_storage(|| hints.try_reserve_exact(constants.len()).ok())?;
     for (i, c) in constants.iter_mut().enumerate() {
         let hash = if c.is_text() { c.name_constant(i); ctx.text_hash(c) } else { 0 };
         hints.push(NameHint { hash, global: Cell::new(u32::MAX), field: Cell::new(u32::MAX), asked: Cell::new(0), adds: RefCell::new(Vec::new()), steps: RefCell::new(Vec::new()), literals: RefCell::new(Vec::new()) });
@@ -560,10 +560,11 @@ pub unsafe extern "C" fn lumen_v1_module_code(raw: *mut Context, function: u32, 
     }
     match state.module.functions.get(function as usize) {
         Some(info) => {
-            let record = state.module.callee(info, body);
-            if !state.activations.set_callee(state.module.functions.len(), function as usize, record) {
-                return ctx.fail(RESOURCE, ALLOCATION);
-            }
+            let install = || {
+                let record = state.module.callee(info, body);
+                state.activations.set_callee(state.module.functions.len(), function as usize, record).then_some(())
+            };
+            if let Err(status) = ctx.try_storage(install) { return status; }
             info.body.set(Some(body));
             OK
         }
@@ -748,7 +749,7 @@ pub unsafe extern "C" fn lumen_v1_module_call(
     let result = (|| -> Res<f64> {
         let Some(function) = ctx.resolve_global(ctx.constant(name))? else { return ctx.raise(abi::NOT_CALLABLE) };
         let mut values = Vec::new();
-        if values.try_reserve(given.len()).is_err() { return ctx.exhausted(); }
+        ctx.try_storage(|| values.try_reserve(given.len()).ok())?;
         values.extend(given.iter().map(|&n| Value::num(n)));
         number_result(ctx, &ctx.call_free(&function, values)?)
     })();
@@ -909,7 +910,15 @@ pub(super) mod tests {
     }
 
     fn with_image(image: &[u8], test: impl FnOnce(&Context)) {
-        let raw = lumen_v1_context_new(16, 2);
+        with_limits(image, 16, 2, test);
+    }
+
+    pub(in crate::managed::dynamic) fn with_budget(live: u32, chunks: u32, test: impl FnOnce(&Context)) {
+        with_limits(&minimal_image(), live, chunks, test);
+    }
+
+    fn with_limits(image: &[u8], live: u32, chunks: u32, test: impl FnOnce(&Context)) {
+        let raw = lumen_v1_context_new(live, chunks);
         assert!(!raw.is_null());
         // SAFETY: this thread owns the fresh context, the image stays live through open
         // and the test drops its values and borrows before the context closes.

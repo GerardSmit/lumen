@@ -70,7 +70,7 @@ impl Context {
     pub(super) fn frozen_items(&self, v: &Value) -> Option<Res<Value>> {
         let items: Vec<u8> = self.with_frozen(v, <[u8]>::to_vec)?;
         let mut values = Vec::new();
-        if values.try_reserve_exact(items.len()).is_err() { return Some(self.exhausted()); }
+        if let Err(status) = self.try_storage(|| values.try_reserve_exact(items.len()).ok()) { return Some(Err(status)); }
         values.extend(items.iter().map(|&b| Value::int(i64::from(b))));
         Some(self.new_list(abi::TUPLE, values))
     }
@@ -93,7 +93,7 @@ impl Context {
                     return Ok(None);
                 };
                 let mut out = Vec::new();
-                if out.try_reserve_exact(x.len() + y.len()).is_err() { return self.exhausted(); }
+                self.try_storage(|| out.try_reserve_exact(x.len() + y.len()).ok())?;
                 out.extend_from_slice(&x);
                 out.extend_from_slice(&y);
                 self.new_like(a, out).map(Some)
@@ -108,7 +108,7 @@ impl Context {
                 let total = bytes.len().saturating_mul(times);
                 if total > self.text_budget() { return self.exhausted(); }
                 let mut out = Vec::new();
-                if out.try_reserve_exact(total).is_err() { return self.exhausted(); }
+                self.try_storage(|| out.try_reserve_exact(total).ok())?;
                 for _ in 0..times { out.extend_from_slice(&bytes); }
                 self.new_like(if self.bytes_mutable(a).is_some() { a } else { b }, out).map(Some)
             }

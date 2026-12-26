@@ -477,27 +477,30 @@ impl Context {
     ) -> Option<Res<Vec<T>>> {
         let rules = self.rules();
         if !rules.has(Rules::TEXT_KEYS) || !rules.has(Rules::FIELDS_ARE_KEYS) { return None; }
-        on.read_table(|t| {
+        // Only a failed reservation retries, after read_table has released the
+        // payload and before any calls to pick. Some(None) selects the general path.
+        let project = |t: &Table| {
             if t.kind != abi::OBJECT || t.flags & BOXED != 0 || !t.hidden.is_empty() || t.weak != 0
-                || !t.keys.is_nil() || !t.items.is_empty() { return None; }
+                || !t.keys.is_nil() || !t.items.is_empty() { return Some(None); }
             if let Some(f) = &t.fixed {
-                if !f.shape.grows() || f.slots.len() != f.shape.names.len() || !f.shape.ordinary_names() { return None; }
+                if !f.shape.grows() || f.slots.len() != f.shape.names.len() || !f.shape.ordinary_names() { return Some(None); }
             }
             let mut out = Vec::new();
-            if out.try_reserve_exact(t.count() + t.map.len()).is_err() { return Some(self.exhausted()); }
+            out.try_reserve_exact(t.count() + t.map.len()).ok()?;
             if let Some(f) = &t.fixed {
                 for (name, v) in f.shape.names.iter().zip(f.slots.iter()) {
-                    if v.tag() == abi::HOLE { return None; }
+                    if v.tag() == abi::HOLE { return Some(None); }
                     out.push(pick(name, v));
                 }
             }
             for e in t.map.iter() {
-                let Prop::Plain(v) = &e.val else { return None };
-                if v.tag() == abi::HOLE || !ordinary_name(&e.key) { return None; }
+                let Prop::Plain(v) = &e.val else { return Some(None) };
+                if v.tag() == abi::HOLE || !ordinary_name(&e.key) { return Some(None); }
                 out.push(pick(&e.key, v));
             }
-            Some(Ok(out))
-        })?
+            Some(Some(out))
+        };
+        self.try_storage(|| on.read_table(&project).unwrap_or(Some(None))).transpose()
     }
 
     /// Whether `key` is a text that no hook, role or wrapped value sees before the own fields of the object `t`.
@@ -984,6 +987,8 @@ mod tests {
             ctx.raw_set(&object, ctx.new_text("7").unwrap(), Value::int(6)).unwrap();
             assert_eq!(names(&object), None);
             assert_eq!(names(&ctx.new_table(Table::new(abi::MAP)).unwrap()), None);
+            assert_eq!(names(&Value::NIL), None);
+            assert_eq!(ctx.pending.get(), 0);
         });
     }
 

@@ -422,7 +422,7 @@ pub(super) fn give(ctx: &Context, values: Vec<Value>) -> Res<Value> {
 
 pub(super) fn give_all<const N: usize>(ctx: &Context, items: [Value; N]) -> Res<Value> {
     let mut out = Vec::new();
-    if out.try_reserve(N).is_err() { return ctx.exhausted(); }
+    reserve(ctx, &mut out, N)?;
     out.extend(items);
     give(ctx, out)
 }
@@ -433,10 +433,16 @@ pub(super) fn cloned(ctx: &Context, items: &[Value]) -> Res<Vec<Value>> {
     Ok(out)
 }
 
-/// Native stores can change a slot without visiting the library. Prove a run flat at
-/// the point of copying, with a tag reduction rather than a branch per element.
 fn append_copies(ctx: &Context, out: &mut Vec<Value>, items: &[Value], fill_holes: bool) -> Res<()> {
     reserve(ctx, out, items.len())?;
+    append_reserved(out, items, fill_holes);
+    Ok(())
+}
+
+/// Copy into already reserved space. Native stores can change a slot without
+/// visiting the library, so prove the run flat at the point of copying.
+pub(super) fn append_reserved(out: &mut Vec<Value>, items: &[Value], fill_holes: bool) {
+    debug_assert!(out.capacity() - out.len() >= items.len());
     let flat = |v: &Value| !abi::counted(v.tag()) & !(fill_holes && v.tag() == abi::HOLE);
     if items.len() >= 16 && flat(&items[0]) && items.iter().fold(true, |all, v| all & flat(v)) {
         // SAFETY: every word is uncounted. No hole in this run needs to become NIL.
@@ -446,7 +452,6 @@ fn append_copies(ctx: &Context, out: &mut Vec<Value>, items: &[Value], fill_hole
     } else {
         out.extend(items.iter().cloned());
     }
-    Ok(())
 }
 
 /// A spread into an empty list can transfer the collected buffer itself.
@@ -460,13 +465,14 @@ pub(super) fn append_owned(ctx: &Context, out: &mut Vec<Value>, values: Vec<Valu
     Ok(())
 }
 
+#[inline]
 pub(super) fn reserve<T>(ctx: &Context, to: &mut Vec<T>, more: usize) -> Res<()> {
-    if to.try_reserve(more).is_err() { return ctx.exhausted(); }
-    Ok(())
+    if to.try_reserve(more).is_ok() { return Ok(()); }
+    ctx.retry_storage(|| to.try_reserve(more).ok())
 }
 
 pub(super) fn append(ctx: &Context, to: &mut String, s: &str) -> Res<()> {
-    if to.try_reserve(s.len()).is_err() { return ctx.exhausted(); }
+    ctx.try_storage(|| to.try_reserve(s.len()).ok())?;
     to.push_str(s);
     Ok(())
 }

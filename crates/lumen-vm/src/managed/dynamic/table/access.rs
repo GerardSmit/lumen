@@ -191,7 +191,7 @@ impl Context {
         } else {
             let Some(text) = self.text_raw(key) else { return Ok(None) };
             if text.symbol || text.buffer.len() > 10 { return Ok(None); }
-            if !text.buffer.try_flatten() { return self.exhausted(); }
+            self.try_storage(|| text.buffer.try_flatten().then_some(()))?;
             cursor::index_of(text.bytes())
         };
         Ok(index)
@@ -422,7 +422,7 @@ impl Context {
         } else {
             let Some(text) = self.text_raw(&name) else { return self.exhausted() };
             if text.symbol { return Ok(ViewKey::Name(name)); }
-            if !text.buffer.try_flatten() { return self.exhausted(); }
+            self.try_storage(|| text.buffer.try_flatten().then_some(()))?;
             ViewKey::from_bytes(text.bytes(), self.rules())
         };
         Ok(index.unwrap_or(ViewKey::Name(name)))

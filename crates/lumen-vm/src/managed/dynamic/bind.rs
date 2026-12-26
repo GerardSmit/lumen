@@ -228,7 +228,7 @@ pub(super) fn module(ctx: &Context, args: &[Value]) -> Res<Value> {
     (module.items)(&mut items);
     let object = ctx.module_object(view, items)?;
     let mut modules = bound.modules.borrow_mut();
-    if modules.try_reserve(1).is_err() { return ctx.exhausted(); }
+    ctx.try_storage(|| modules.try_reserve(1).ok())?;
     modules.push((module, view, object.clone()));
     Ok(object)
 }
@@ -279,7 +279,7 @@ impl Context {
             Some(i) => i,
             None => {
                 if functions.len() >= (u32::MAX - abi::BOUND_NATIVE) as usize { return self.raise(abi::TYPE); }
-                if functions.try_reserve(1).is_err() { return self.exhausted(); }
+                self.try_storage(|| functions.try_reserve(1).ok())?;
                 functions.push((f, view));
                 functions.len() - 1
             }
@@ -535,7 +535,7 @@ impl Host for Compiled {
     fn to_byte_vec(cx: &Cx<'_>, v: &Value, at: Slot) -> Result<Vec<u8>, u32> {
         let bytes = Self::to_bytes(cx, v, at)?;
         let mut out = Vec::new();
-        if out.try_reserve_exact(bytes.len()).is_err() { return cx.context.exhausted(); }
+        cx.context.try_storage(|| out.try_reserve_exact(bytes.len()).ok())?;
         out.extend_from_slice(bytes);
         Ok(out)
     }
@@ -710,7 +710,7 @@ impl RecordHost for Compiled {
         if names.len() != N { return Ok(None); }
         if s.view.positional() {
             let mut items = Vec::new();
-            if items.try_reserve_exact(N).is_err() { return ctx.exhausted(); }
+            ctx.try_storage(|| items.try_reserve_exact(N).ok())?;
             items.extend(values.iter().map(|&x| Value::num(x)));
             return ctx.new_list(abi::VALUE, items).map(Some);
         }
@@ -875,11 +875,17 @@ mod tests {
     fn record_results_finish_prepared_fields_when_a_shape_cannot_grow() {
         static FIELDS: [Field; 2] = [Field::new("x", "x"), Field::new("last", "last")];
         with_module(|ctx| {
-            let first = ctx.field_name("x").unwrap();
+            // The tree now limits total field names, not the number of siblings.
+            // Grow long paths to exhaust that budget without a huge fan-out.
+            let mut path = (0..64).map(|i| ctx.new_text(&format!("f{i}")).unwrap()).collect::<Vec<_>>();
+            path[0] = ctx.field_name("x").unwrap();
             for i in 0..=u8::MAX {
-                let key = ctx.new_text(&format!("other{i}")).unwrap();
-                if ctx.t_shape_of(abi::OBJECT, &[first.clone(), key]).is_none() { break; }
+                path[1] = ctx.new_text(&format!("other{i}")).unwrap();
+                if ctx.t_shape_of(abi::OBJECT, &path[..2]).is_none() { break; }
+                let _ = ctx.t_shape_of(abi::OBJECT, &path);
             }
+            path[1] = ctx.field_name("last").unwrap();
+            assert!(ctx.t_shape_of(abi::OBJECT, &path[..2]).is_none());
             let mut session = Session::new(ctx, View::new(b"test", abi::OBJECT, false, false).unwrap());
             let record = Compiled::try_write_floats_checked(&mut session, &FIELDS, [1., 2.]).unwrap().unwrap();
             assert!(ctx.state().bound.shapes.borrow().is_empty());

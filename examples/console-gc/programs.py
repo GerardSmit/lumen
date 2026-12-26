@@ -600,6 +600,9 @@ class Toolchain:
             return ["wasm-ld", "--no-entry", "--export=lumen_run", "--gc-sections", "--stack-first", "-z",
                     f"stack-size={WASM_STACK}", obj, archive or self.archive, "-o", exe]
         cmd = [self.clang, self.driver, obj, archive or self.archive, "-o", exe]
+        if sys.platform == "darwin":
+            # Use the system linker for Mach-O. The hosted driver allows 14 MiB of program stack.
+            return [*cmd, "-Wl,-stack_size,0x1000000"]
         if shutil.which("lld-link") or shutil.which("ld.lld"):
             cmd.insert(1, "-fuse-ld=lld")
         if os.name == "nt":

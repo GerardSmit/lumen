@@ -8,7 +8,12 @@
 #define LUMEN_PROGRAM_LIVE 262144u
 #endif
 #ifndef LUMEN_PROGRAM_CHUNKS
+#ifdef LUMEN_HOSTED
+/* Allow 32 MiB of base slab space on desktop. Chunks are allocated on demand. */
+#define LUMEN_PROGRAM_CHUNKS 1024u
+#else
 #define LUMEN_PROGRAM_CHUNKS 256u
+#endif
 #endif
 #if defined(LUMEN_HOSTED) && !defined(LUMEN_PROGRAM_STACK)
 #define LUMEN_PROGRAM_STACK (14u << 20)
