@@ -1,0 +1,21 @@
+n3
+1876,undefined,object,object,4
+3,4
+2100,undefined,undefined,undefined,4
+3,,
+1988,undefined,undefined,undefined,4
+n3
+1876,undefined,object,object,4
+3,4
+2100,undefined,undefined,undefined,4
+3,,
+1988,undefined,undefined,undefined,4
+6 false true
+false 4
+3
+11
+NaN
+3
+11
+NaN
+3

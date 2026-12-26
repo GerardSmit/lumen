@@ -90,7 +90,7 @@ impl Typed {
                 if Some(to) == self.end || !self.states.contains_key(&to) { continue; }
                 let Some(live) = self.live.get(&to.1) else { continue };
                 lent.retain(|r| live.contains(r));
-                shaped.retain(|r| live.contains(r));
+                shaped.retain(|&known| live.contains(&self.object_of(known)));
                 let mut row = row;
                 if heads.contains(&to.1) { shaped.clear(); }
                 if heads.contains(&to.1) { for r in std::mem::take(&mut lent) { row[r as usize] = true; } }
@@ -215,8 +215,8 @@ impl Typed {
 }
 
 impl Lower<'_, '_, '_> {
-    /// Carry out what has one way only, see [`Typed::reads_straight`]. With `had` the object of the field is known.
-    pub(super) fn straight(&mut self, t: &Typed, act: &Act, before: &Regs, had: bool, bail: Block, skipped: &mut BTreeSet<u32>) -> Result<(), String> {
+    /// Carry out what has one way only, see [`Typed::reads_straight`]. `had` is what is known of the object of the field.
+    pub(super) fn straight(&mut self, t: &Typed, act: &Act, before: &Regs, had: super::fields::Had, bail: Block, skipped: &mut BTreeSet<u32>) -> Result<(), String> {
         if let Some(&(on, Some(src))) = t.fields.get(&self.pc) { return self.straight_store(t, (on, src), before, had, bail); }
         if let Act::If { test, when, to } = act {
             let v = self.straight_truth(*test, bail)?;
@@ -232,7 +232,7 @@ impl Lower<'_, '_, '_> {
             self.element_word(on, index, number, bail)?
         } else {
             let &(on, _) = t.fields.get(&self.pc).ok_or("no field read")?;
-            let at = self.straight_slot(on, had, false, bail)?;
+            let at = self.straight_slot(on, had, t.places.get(&self.pc).copied(), false, bail)?;
             self.present_word(at, number, bail)
         };
         self.overlay()?.whole.remove(&dst);
