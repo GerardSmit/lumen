@@ -875,11 +875,17 @@ mod tests {
     fn record_results_finish_prepared_fields_when_a_shape_cannot_grow() {
         static FIELDS: [Field; 2] = [Field::new("x", "x"), Field::new("last", "last")];
         with_module(|ctx| {
-            let first = ctx.field_name("x").unwrap();
+            // The tree now limits total field names, not the number of siblings.
+            // Grow long paths to exhaust that budget without a huge fan-out.
+            let mut path = (0..64).map(|i| ctx.new_text(&format!("f{i}")).unwrap()).collect::<Vec<_>>();
+            path[0] = ctx.field_name("x").unwrap();
             for i in 0..=u8::MAX {
-                let key = ctx.new_text(&format!("other{i}")).unwrap();
-                if ctx.t_shape_of(abi::OBJECT, &[first.clone(), key]).is_none() { break; }
+                path[1] = ctx.new_text(&format!("other{i}")).unwrap();
+                if ctx.t_shape_of(abi::OBJECT, &path[..2]).is_none() { break; }
+                let _ = ctx.t_shape_of(abi::OBJECT, &path);
             }
+            path[1] = ctx.field_name("last").unwrap();
+            assert!(ctx.t_shape_of(abi::OBJECT, &path[..2]).is_none());
             let mut session = Session::new(ctx, View::new(b"test", abi::OBJECT, false, false).unwrap());
             let record = Compiled::try_write_floats_checked(&mut session, &FIELDS, [1., 2.]).unwrap().unwrap();
             assert!(ctx.state().bound.shapes.borrow().is_empty());
