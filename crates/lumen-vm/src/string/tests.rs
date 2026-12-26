@@ -146,6 +146,33 @@ fn append_in_place_only_when_unique() {
 }
 
 #[test]
+fn a_whole_suffix_preserves_sharing_and_invalidates_the_hash() {
+    let mut s = Utf8Str::from("a").concat_grown("b");
+    let ptr = s.as_ptr();
+    let _ = s.cached_hash();
+    s.push_parts(&["c", "", "d", "12"]);
+    assert_eq!(s.as_ptr(), ptr);
+    assert_eq!(s.known_hash(), None);
+    assert_eq!(s.cached_hash(), StrCore::hash_of(b"abcd12"));
+    assert!(s.ascii_hint());
+    let old = s.clone();
+    s.push_parts(&["", ""]);
+    assert!(Utf8Str::ptr_eq(&s, &old));
+    s.push_parts(&["\u{e9}", "f"]);
+    assert_eq!(old.as_str(), "abcd12");
+    assert_eq!(s.as_str(), "abcd12\u{e9}f");
+    assert!(!s.ascii_hint());
+    let long = "x".repeat(300);
+    s.push_parts(&[&long, "g", &long]);
+    assert_eq!(s.as_str(), format!("abcd12\u{e9}f{long}g{long}"));
+    let mut view = s.sub(&s.as_str()[s.len() - long.len()..]);
+    assert!(view.is_view());
+    view.push_parts(&["1", "2"]);
+    assert_eq!(view.as_str(), format!("{long}12"));
+    assert_eq!(s.as_str(), format!("abcd12\u{e9}f{long}g{long}"));
+}
+
+#[test]
 fn views_share_and_compact() {
     let text: String = (0..200)
         .map(|i| format!("line number {i:04} of the long list é\n"))

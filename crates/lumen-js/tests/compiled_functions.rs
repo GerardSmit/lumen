@@ -83,6 +83,33 @@ fn only_a_canonical_number_is_a_position() {
 }
 
 #[test]
+fn joins_keep_borrowed_text_and_validate_the_whole_suffix_before_appending() {
+    check(
+        r#"
+        function append(s, a, mid, b) { return s + a + mid + b + '!'; }
+        function prefix(n, x) { return n + (x + '.'); }
+        function repeat(s) { return s + s + s; }
+        const hold = 'ab'.repeat(20);
+        let out = '', expected = '', snapshot = '';
+        for (let k = 0; k < 500; ++k) {
+            const a = k % 2 ? -k : k;
+            const b = k % 3 ? k + 1 : k + 0.25;
+            const mid = k % 5 ? ':' : '\u00e9';
+            out = append(out, a, mid, b);
+            expected += [a, mid, b, '!'].join('');
+            if (k === 5) snapshot = out;
+            if (prefix(a, mid) !== String(a) + mid + '.') throw new Error('prefix');
+            if (repeat(hold) !== hold.repeat(3)) throw new Error('alias');
+        }
+        const shared = append(hold, -0, '\ud83d', '\ude42');
+        [out === expected, snapshot === expected.slice(0, snapshot.length), snapshot.length > 0,
+         hold === 'ab'.repeat(20), shared === hold + '0\u{1f642}!'].join()
+        "#,
+        "true,true,true,true,true",
+    );
+}
+
+#[test]
 fn halves_of_a_pair_join_in_every_tier() {
     check(
         "const face = '\\u{1F600}', low = '\\uDE00';

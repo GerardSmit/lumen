@@ -422,19 +422,34 @@ impl StrCore {
 
     /// The parts concatenated in one allocation. None when it is too large or memory ran out.
     pub fn try_concat_n(parts: &[&[u8]]) -> Option<StrCore> {
-        let total = parts.iter().try_fold(0usize, |sum, p| sum.checked_add(p.len()))?;
-        let s = StrCore::try_alloc(b"", u32::try_from(total).ok()?)?;
-        let mut at = (s.p.as_ptr() as *mut u8).wrapping_add(HDR);
+        let total = Self::joined_len(0, parts)?;
+        let mut s = StrCore::try_alloc(b"", total)?;
+        // SAFETY: this new flat buffer is exactly large enough for the parts.
+        unsafe { s.write_tail(parts, total) };
+        Some(s)
+    }
+
+    #[inline]
+    fn joined_len(start: usize, parts: &[&[u8]]) -> Option<u32> {
+        let len = parts.iter().try_fold(start, |sum, p| sum.checked_add(p.len()))?;
+        (len <= CAP_MASK as usize).then_some(len as u32)
+    }
+
+    /// # Safety
+    /// This is a unique flat buffer with room for `total`, its length plus all the parts.
+    #[inline]
+    unsafe fn write_tail(&mut self, parts: &[&[u8]], total: u32) {
+        let mut at = (self.p.as_ptr() as *mut u8).wrapping_add(HDR + self.len());
         let mut ascii = true;
         for p in parts {
-            // SAFETY: the buffer has room for all of the parts and nothing else refers to it yet.
+            // SAFETY: these destinations are all in the unoccupied tail.
             unsafe { copy_short(p.as_ptr(), at, p.len()) };
             at = at.wrapping_add(p.len());
-            ascii &= p.is_ascii();
+            ascii &= if p.len() == 1 { p[0] < 0x80 } else { p.is_ascii() };
         }
-        s.hdr().len.set(total as u32);
-        s.and_ascii(ascii);
-        Some(s)
+        self.hdr().len.set(total);
+        self.hdr().spare.set(0);
+        self.and_ascii(ascii);
     }
 
     /// A string of `len` bytes that `fill` writes, in one allocation. None when it is too large
@@ -871,13 +886,8 @@ impl StrCore {
         if len + n > (h.cap.get() & CAP_MASK) as usize {
             return false;
         }
-        unsafe {
-            let data = (self.p.as_ptr() as *mut u8).add(HDR);
-            copy_short(x.as_ptr(), data.add(len), n);
-        }
-        h.len.set((len + n) as u32);
-        h.spare.set(0);
-        self.and_ascii(if n == 1 { x[0] < 0x80 } else { x.is_ascii() });
+        // SAFETY: the unique buffer has room for this suffix.
+        unsafe { self.write_tail(&[x], (len + n) as u32) };
         true
     }
 
@@ -944,18 +954,28 @@ impl StrCore {
     /// Doubles (at least) so a rebuilt accumulator amortizes the next appends.
     #[cfg(feature = "hosted")]
     pub fn concat_grown(&self, x: &[u8]) -> StrCore {
-        let need = self.as_bytes().len() + x.len();
-        let cap = u32::try_from((need * 2).max(32))
-            .unwrap_or(CAP_MASK)
-            .min(CAP_MASK); // the top bits are flags, never capacity
-        let s = StrCore::alloc(self.as_bytes(), cap.max(need as u32));
-        unsafe {
-            let data = (s.p.as_ptr() as *mut u8).add(HDR);
-            core::ptr::copy_nonoverlapping(x.as_ptr(), data.add(self.as_bytes().len()), x.len());
-        }
-        s.hdr().len.set(need as u32);
-        s.and_ascii(x.is_ascii());
+        let total = Self::joined_len(self.len(), &[x]).expect("string too large");
+        let mut s = self.grown_for(total);
+        // SAFETY: the new buffer has room for both parts.
+        unsafe { s.write_tail(&[x], total) };
         s
+    }
+
+    #[cfg(feature = "hosted")]
+    fn grown_for(&self, total: u32) -> StrCore {
+        StrCore::alloc(self.as_bytes(), (total * 2).clamp(32, CAP_MASK))
+    }
+
+    /// Append the whole suffix with one capacity and ownership check.
+    #[cfg(feature = "hosted")]
+    pub(super) fn push_parts(&mut self, parts: &[&[u8]]) {
+        let total = Self::joined_len(self.len(), parts).expect("string too large");
+        if total == self.hdr().len.get() { return; }
+        if self.strong_count() != 1 || total > (self.hdr().cap.get() & CAP_MASK) {
+            *self = self.grown_for(total);
+        }
+        // SAFETY: only flat buffers have spare room, and a shared one was copied.
+        unsafe { self.write_tail(parts, total) };
     }
 }
 

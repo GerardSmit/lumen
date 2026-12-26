@@ -71,6 +71,12 @@ fn as_cores<'a>(parts: &'a [&'a Utf8Str]) -> &'a [&'a StrCore] {
     unsafe { &*(parts as *const [&Utf8Str] as *const [&StrCore]) }
 }
 
+#[inline]
+fn as_bytes<'a>(parts: &'a [&'a str]) -> &'a [&'a [u8]] {
+    // SAFETY: `&str` and `&[u8]` have the same layout, and these slices are read-only.
+    unsafe { &*(parts as *const [&str] as *const [&[u8]]) }
+}
+
 impl Utf8Str {
     /// Whether dropping this handle does no more than [`Utf8Str::give_back`].
     #[inline(always)]
@@ -149,9 +155,7 @@ impl Utf8Str {
     /// The parts concatenated in one allocation (plain byte concatenation: the caller has
     /// ruled out surrogate halves meeting at a seam).
     pub fn concat_n(parts: &[&str]) -> Utf8Str {
-        // `&str` and `&[u8]` have the same layout.
-        let bytes = unsafe { &*(parts as *const [&str] as *const [&[u8]]) };
-        Utf8Str { core: StrCore::concat_n(bytes) }
+        Utf8Str { core: StrCore::concat_n(as_bytes(parts)) }
     }
 
     /// An empty string with room for `bytes` bytes, for [`Utf8Str::push`].
@@ -165,6 +169,13 @@ impl Utf8Str {
         if !self.append_in_place(x) {
             *self = self.concat_grown(x);
         }
+    }
+
+    /// Append the parts together. As for `concat_n`, the caller has ruled out
+    /// surrogate pairs forming where the pieces meet.
+    #[inline]
+    pub fn push_parts(&mut self, parts: &[&str]) {
+        self.core.push_parts(as_bytes(parts));
     }
 
     /// Itself, or a copy if it has room for far more than there is in it.
