@@ -1787,7 +1787,7 @@ impl Context {
         let mut enlarged = None;
         let slot = on.add_to_table(|t| {
             let plain = t.kind == abi::OBJECT && t.flags & (CLOSED | READONLY | SEALED) == 0 && !t.frozen() && t.map.is_empty()
-                && t.hidden.is_empty() && t.weak == 0 && t.keys.is_nil();
+                && t.hidden.is_empty() && t.weak == 0 && t.keys.is_nil() && !(t.proto.is_nil() && !t.linear.is_empty());
             if !plain { return None; }
             let from = match &t.fixed {
                 Some(f) => f.shape.address(),
@@ -1795,7 +1795,7 @@ impl Context {
             };
             let step = steps.iter().position(|s| s.0 == from)?;
             let known = adds.iter().position(|(proto, closed, at)| {
-                !closed && *at == changes && !proto.is_nil() && proto.tag() == t.proto.tag() && proto.handle() == t.proto.handle()
+                !closed && *at == changes && proto.tag() == t.proto.tag() && proto.handle() == t.proto.handle()
             })?;
             if t.fixed.is_none() { t.fixed = Some(first.take()?); }
             let f = t.fixed.as_mut()?;
@@ -1831,7 +1831,7 @@ impl Context {
     /// shape and `name`, a constant.
     fn keep_add(&self, site: usize, name: u32, before: u64, after: &Rc<Shape>, proto: &Value, changes: u32) {
         let slots = after.names.len() as u32;
-        if cfg!(not(target_pointer_width = "64")) || proto.is_nil() || before == 0 || slots == 0 || changes == u32::MAX { return; }
+        if cfg!(not(target_pointer_width = "64")) || before == 0 || slots == 0 || changes == u32::MAX { return; }
         let key = table::proto_key(proto);
         let known = |s: &MethodSite| {
             if s.slot != 0 { return true; }
@@ -1856,9 +1856,9 @@ impl Context {
         let Some(me) = on.handle() else { return Err(value) };
         let own = on.read_table(|t| {
             (t.kind == abi::OBJECT && !t.frozen() && t.find(hint.hash, |k| self.t_same(me, k, name)).is_none())
-                .then(|| (t.proto.clone(), t.flags & CLOSED != 0))
+                .then(|| (t.proto.clone(), t.flags & CLOSED != 0, t.proto.is_nil() && !t.linear.is_empty()))
         });
-        let Some((proto, closed)) = own.flatten() else { return Err(value) };
+        let Some((proto, closed, listed)) = own.flatten() else { return Err(value) };
         // Only roles let a closed object take a field: the one its class declares.
         if closed && !self.rules().has(Rules::FIELD_ROLES) { return Err(value); }
         let before = on.read_table(|t| match &t.fixed {
@@ -1869,8 +1869,8 @@ impl Context {
         if changes == u32::MAX { return Err(value); }
         // The count at which the add was found to be plain.
         let mut checked = changes;
-        let known = hint.adds.borrow().iter().any(|seen| {
-            !seen.0.is_nil() && seen.0.tag() == proto.tag() && seen.0.handle() == proto.handle() && seen.1 == closed && seen.2 == changes
+        let known = !listed && hint.adds.borrow().iter().any(|seen| {
+            seen.0.tag() == proto.tag() && seen.0.handle() == proto.handle() && seen.1 == closed && seen.2 == changes
         });
         if !known {
             if !matches!(self.t_plain_add(on, name), Ok(true)) || !self.t_watch_classes(on) { return Err(value); }

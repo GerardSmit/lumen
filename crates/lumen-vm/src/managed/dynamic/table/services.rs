@@ -1202,8 +1202,9 @@ mod field_site_tests {
         let rules = Rules::FIELDS_ARE_KEYS.with(Rules::TEXT_KEYS).with(Rules::PROTOTYPE_FIELD);
         with_names(rules, &["first", "second", "added"], |ctx| {
             let proto = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
-            let step = |field: u32| {
-                let on = ctx.new_object_with(abi::OBJECT, &proto).unwrap();
+            // Records without a prototype of their own take steps, too.
+            let step = |field: u32, proto: &Value| {
+                let on = ctx.new_object_with(abi::OBJECT, proto).unwrap();
                 ctx.raw_set(&on, ctx.constant(field).clone(), Value::int(1)).unwrap();
                 let shape = on.read_table(|t| t.direct.shape).unwrap();
                 assert!(matches!(ctx.t_add_known(&on, ctx.constant(2), Value::int(5), Some(0)), Ok(Ok(()))));
@@ -1213,7 +1214,7 @@ mod field_site_tests {
                 kept.is_some_and(|e| (e.kind, e.value.word().aux, e.value.word().bits) == (abi::LOOKUP_ADD, 2, after))
             };
             // The count of changes is one for the process, and the site takes another step now and then.
-            assert!((0..50).any(|_| { step(0); step(1) }));
+            for proto in [&proto, &Value::NIL] { assert!((0..50).any(|_| { step(0, proto); step(1, proto) })); }
             // Which is no setter.
             let on = ctx.new_object_with(abi::OBJECT, &proto).unwrap();
             ctx.raw_set(&on, ctx.constant(1).clone(), Value::int(1)).unwrap();
