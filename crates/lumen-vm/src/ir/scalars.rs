@@ -43,11 +43,32 @@ pub(crate) fn module(m: &mut Module) -> bool {
     changed
 }
 
+/// Calls worth inlining because they consume a local closure. Follow its parts through
+/// copies and joins just as for replacement. This only guides the inliner. Replacement
+/// checks the actual uses again after the calls have been inlined.
+pub(super) fn consumed(m: &Module, id: FuncId, candidates: BTreeMap<usize, FuncId>) -> BTreeSet<usize> {
+    let f = &m.functions[id];
+    if candidates.is_empty() || !f.code.iter().any(|i| matches!(i.op, Op::Closure { .. })) { return BTreeSet::new(); }
+    let Some(all) = Analysis::of(m, id) else { return BTreeSet::new() };
+    let Some(states) = all.states() else { return BTreeSet::new() };
+    let (mut calls, mut kept) = (Vec::new(), BTreeSet::new());
+    for (pc, state) in states.into_iter().enumerate() {
+        let Some(mut st) = state else { continue };
+        if let (Some(&g), Op::Call { callee, args, receiver, .. }) = (candidates.get(&pc), &f.code[pc].op) {
+            // Omit just the callee use. Passing the same value as an argument,
+            // even through a different register, still keeps the closure.
+            if !args.open && !args.regs.contains(callee) && receiver.as_ref() != Some(callee) && all.ends.ends(pc, *callee)
+                && st.get(callee).is_some_and(|h| all.closure_of(h, g) == Some(true)) {
+                calls.push((pc, st.remove(callee).unwrap().sites));
+            }
+        }
+        kept.extend(all.step(&mut st, pc).kept);
+    }
+    calls.into_iter().filter_map(|(pc, sites)| sites.is_disjoint(&kept).then_some(pc)).collect()
+}
+
 fn function(m: &mut Module, id: FuncId) -> bool {
     let f = &m.functions[id];
-    let made = f.code.iter().filter(|i| makes(&i.op)).count();
-    if made == 0 || made > MOST_SITES || f.traits.elsewhere || f.code.len() > MOST_CODE || f.code.len() * made > MOST_WORK
-        || f.code.len().saturating_mul(f.regs.div_ceil(64).max(1)) > MAX_WORDS { return false; }
     let Some(mut all) = Analysis::of(m, id) else { return false };
     let Some(states) = all.states() else { return false };
     let settled: Vec<(usize, Op)> = (0..f.code.len()).filter_map(|pc| match all.step(&mut states[pc].clone()?, pc).act {
@@ -219,6 +240,9 @@ struct Analysis<'m> {
 impl<'m> Analysis<'m> {
     fn of(m: &'m Module, id: FuncId) -> Option<Self> {
         let f = &m.functions[id];
+        let made = f.code.iter().filter(|i| makes(&i.op)).count();
+        if made == 0 || made > MOST_SITES || f.traits.elsewhere || f.code.len() > MOST_CODE || f.code.len() * made > MOST_WORK
+            || f.code.len().saturating_mul(f.regs.div_ceil(64).max(1)) > MAX_WORDS { return None; }
         let flow = Flow::of(f).ok()?;
         let mut caught: BTreeMap<usize, BTreeSet<Reg>> = BTreeMap::new();
         for i in &f.code { if let Op::Enter { handler, value, .. } = i.op { caught.entry(handler).or_default().insert(value); } }
@@ -904,6 +928,42 @@ mod tests {
         g.emit(Op::SetCapturedCell { index: 0, src: t });
         g.ret([t]);
         vec![f, g.finish().unwrap()]
+    }
+
+    #[test]
+    fn only_a_call_that_consumes_all_the_possible_closures_counts() {
+        let consumes = |publish: bool, argument: Reg, reuse: bool| {
+            let mut b = Builder::new("caller", 0);
+            let (x, f, alias, out) = (b.reg(), b.reg(), b.reg(), b.reg());
+            let (other, join) = (b.label(), b.label());
+            b.get_global(x, "input");
+            b.branch(x, true, other);
+            b.emit(Op::Closure { dst: f, function: 1, captures: vec![Capture::Reg(x)] });
+            if publish { b.set_global("log", f); }
+            b.jump(join);
+            b.bind(other);
+            b.constant(x, Const::Num(2.0));
+            b.emit(Op::Closure { dst: f, function: 1, captures: vec![Capture::Reg(x)] });
+            b.bind(join);
+            b.copy(alias, f);
+            b.call(out, alias, [argument]);
+            if reuse { b.set_global("log", alias); }
+            b.ret([out]);
+
+            let mut g = Builder::new("read", 1);
+            g.function().captures = 1;
+            let v = g.reg();
+            g.emit(Op::GetCapture { dst: v, index: 0 });
+            g.ret([v]);
+            let m = checked(vec![b.finish().unwrap(), g.finish().unwrap()]);
+            let pc = m.functions[0].code.iter().position(|i| matches!(i.op, Op::Call { .. })).unwrap();
+            consumed(&m, 0, BTreeMap::from([(pc, 1)])).contains(&pc)
+        };
+        assert!(consumes(false, 0, false));
+        assert!(!consumes(true, 0, false), "one path publishes the closure");
+        assert!(!consumes(false, 1, false), "the argument aliases the callee");
+        assert!(!consumes(false, 2, false), "the argument is the callee");
+        assert!(!consumes(false, 0, true), "the callee is read afterwards");
     }
 
     #[test]
