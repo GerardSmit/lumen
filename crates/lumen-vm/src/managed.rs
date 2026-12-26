@@ -173,10 +173,9 @@ pub struct Context {
     workspace: RefCell<Workspace<Payload>>,
     #[cfg(any(feature = "aot-array", feature = "aot-record", feature = "aot-string", feature = "aot-table"))]
     limits: (u32, usize),
-    /// The bytes of slots the heap may take. More than what the host gave in `limits` where objects hold in
-    /// their slots what that does not count.
-    #[cfg(any(feature = "aot-array", feature = "aot-record", feature = "aot-string", feature = "aot-table"))]
-    slab: usize,
+    /// Only dynamic objects get the allowance for tables and captures stored in the slot.
+    #[cfg(feature = "aot-dynamic")]
+    dynamic_slab: usize,
     pending: Cell<u32>,
     #[cfg(feature = "aot-exception")]
     raised: Cell<Option<exception::Raised>>,
@@ -226,7 +225,7 @@ impl Context {
     }
 
     #[cfg(any(feature = "aot-array", feature = "aot-record", feature = "aot-string", feature = "aot-table"))]
-    fn allocate(&self, _length: u32, size: usize) -> Result<Gc<Payload>, u32> {
+    fn allocate(&self, _length: u32, size: usize, budget: usize) -> Result<Gc<Payload>, u32> {
         self.place(Payload {
             #[cfg(feature = "aot-dynamic")]
             view: dynamic::no_view(),
@@ -235,19 +234,19 @@ impl Context {
             scratch: GcScratch::new(), kind: Kind::Empty,
             #[cfg(any(feature = "aot-array", feature = "aot-table", feature = "aot-call"))]
             length: _length,
-        }, size)
+        }, size, budget)
     }
 
     /// Move a payload into a slot with `size` bytes behind it.
     #[cfg(any(feature = "aot-array", feature = "aot-record", feature = "aot-string", feature = "aot-table"))]
     #[inline]
-    fn place(&self, payload: Payload, size: usize) -> Result<Gc<Payload>, u32> {
+    fn place(&self, payload: Payload, size: usize, budget: usize) -> Result<Gc<Payload>, u32> {
         if self.owners.get() == u32::MAX || self.heap.live_objects() >= i64::from(self.limits.0)
             || size > inline::MAX_BYTES
         {
             return Err(self.fail(RESOURCE, ALLOCATION));
         }
-        let object = self.heap.try_alloc_inline(payload, size, self.slab)
+        let object = self.heap.try_alloc_inline(payload, size, budget)
             .map_err(|_| self.fail(RESOURCE, ALLOCATION))?;
         #[cfg(feature = "aot-observe")]
         self.record_allocation();
@@ -271,7 +270,7 @@ impl Context {
         if self.owners.get() == u32::MAX || self.heap.live_objects() >= i64::from(self.limits.0) {
             return Err(self.fail(RESOURCE, ALLOCATION));
         }
-        let slot = self.heap.try_alloc(class, self.slab).map_err(|_| self.fail(RESOURCE, ALLOCATION))?;
+        let slot = self.heap.try_alloc(class, self.dynamic_slab).map_err(|_| self.fail(RESOURCE, ALLOCATION))?;
         #[cfg(feature = "aot-observe")]
         self.record_allocation();
         Ok(slot)
@@ -291,7 +290,7 @@ impl Context {
         init: impl FnOnce(Handle) -> Result<Kind, u32>,
     ) -> u32 {
         if out.is_null() { return INVALID; }
-        let object = match self.allocate(length, bytes) {
+        let object = match self.allocate(length, bytes, self.limits.1) {
             Ok(root) => root,
             Err(status) => return status,
         };
@@ -327,18 +326,14 @@ impl Context {
 pub extern "C" fn lumen_v1_context_new(max_live: u32, max_chunks: u32) -> *mut Context {
     let Some((workspace, _slab_budget)) = inline::fixed_limits::<Payload>(max_live as usize, max_chunks as usize)
         else { return ptr::null_mut() };
-    #[cfg(feature = "aot-dynamic")]
-    let _slab = dynamic::slab_budget(_slab_budget);
-    #[cfg(not(feature = "aot-dynamic"))]
-    let _slab = _slab_budget;
     // SAFETY: no allocations occur in this heap until its context is boxed.
     let Ok(heap) = (unsafe { Heap::for_embedding() }) else { return ptr::null_mut() };
     inline::try_box(Context {
         heap, workspace: RefCell::new(workspace),
         #[cfg(any(feature = "aot-array", feature = "aot-record", feature = "aot-string", feature = "aot-table"))]
         limits: (max_live, _slab_budget),
-        #[cfg(any(feature = "aot-array", feature = "aot-record", feature = "aot-string", feature = "aot-table"))]
-        slab: _slab,
+        #[cfg(feature = "aot-dynamic")]
+        dynamic_slab: dynamic::slab_budget(_slab_budget),
         pending: Cell::new(0), owners: Cell::new(0),
         #[cfg(feature = "aot-exception")]
         raised: Cell::new(None),

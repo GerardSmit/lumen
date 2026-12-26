@@ -1146,7 +1146,7 @@ impl Context {
         match &object { Object::Bytes(b) => self.pace(b.len()), Object::Frozen(b) => self.pace(b.len()), _ => {} }
         let full = self.heap.live_objects() >= i64::from(self.limits.0);
         if full { let _ = self.poll(); }
-        let root = self.allocate(0, 0)?;
+        let root = self.allocate(0, 0, self.dynamic_slab)?;
         {
             let mut payload = root.borrow_mut();
             payload.kind = Kind::Dynamic(object);
