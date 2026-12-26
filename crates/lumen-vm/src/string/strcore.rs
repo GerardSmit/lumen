@@ -48,7 +48,7 @@ use alloc::alloc::{alloc, dealloc, Layout};
 use alloc::vec::Vec;
 use core::cell::Cell;
 use core::ptr::NonNull;
-use lumen_common::short_bytes::copy_short;
+use lumen_common::short_bytes::{copy_and_is_ascii, copy_short};
 
 #[repr(C, align(8))]
 pub(super) struct Header {
@@ -293,15 +293,14 @@ impl StrCore {
             let p = NonNull::new(alloc(layout(cap)) as *mut Header)?;
             // The hint holds for `content`; constructors that append more bytes afterwards
             // re-AND it with the extra bytes' ASCII-ness (see concat2/concat_grown).
-            let hint = if content.is_ascii() { ASCII_HINT } else { 0 };
+            let data = (p.as_ptr() as *mut u8).add(HDR);
+            let hint = if copy_and_is_ascii(content, data) { ASCII_HINT } else { 0 };
             p.as_ptr().write(Header {
                 strong: Cell::new(1),
                 len: Cell::new(content.len() as u32),
                 cap: Cell::new(cap | hint),
                 spare: Cell::new(0),
             });
-            let data = (p.as_ptr() as *mut u8).add(HDR);
-            copy_short(content.as_ptr(), data, content.len());
             Some(StrCore { p })
         }
     }

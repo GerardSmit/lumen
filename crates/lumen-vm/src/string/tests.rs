@@ -91,6 +91,22 @@ fn byte_strings_hold_any_bytes() {
 }
 
 #[test]
+fn newly_copied_strings_report_ascii_at_word_boundaries() {
+    for len in 0..=34 {
+        let mut bytes = vec![0x7f; len];
+        let ascii = StrCore::try_from_bytes(&bytes).unwrap();
+        assert!(ascii.ascii_hint());
+        assert_eq!(ascii.as_bytes(), bytes.as_slice());
+        if len != 0 {
+            bytes[len / 2] = 0x80;
+            let binary = StrCore::try_from_bytes(&bytes).unwrap();
+            assert!(!binary.ascii_hint());
+            assert_eq!(binary.as_bytes(), bytes.as_slice());
+        }
+    }
+}
+
+#[test]
 fn byte_strings_concatenate_through_cons_and_views() {
     let long: Vec<u8> = (0..300u32).map(|i| (i * 7) as u8).collect();
     let a = ByteStr::from(long.clone());
