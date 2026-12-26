@@ -109,7 +109,7 @@ impl Interp {
     }
 }
 
-fn compact_arrays() -> bool {
+pub(crate) fn compact_arrays() -> bool {
     static COMPACT: OnceLock<bool> = OnceLock::new();
     *COMPACT.get_or_init(|| std::env::var_os("LUMEN_NO_COMPACT_BUILTIN_ARRAYS").is_none())
 }

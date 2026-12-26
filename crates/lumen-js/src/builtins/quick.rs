@@ -28,6 +28,8 @@ type Own = fn(&mut Interp, &Value, &[Value]) -> Option<Value>;
 #[derive(Clone, Copy)]
 enum Run {
     Own(Own),
+    /// Like `Own`, with the same guards for any number of arguments.
+    Variadic(Own),
     /// As the native itself, which runs no code of the program where its arguments are no objects, nor
     /// what it is called on if it is a `method`.
     Itself { method: bool },
@@ -40,7 +42,7 @@ impl Quick {
     #[inline(always)]
     fn run(&self, i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
         let method = match self.run {
-            Run::Own(run) => return run(i, this, args),
+            Run::Own(run) | Run::Variadic(run) => return run(i, this, args),
             Run::Text(kind) => {
                 if let Value::Str(s) = this {
                     if let Some(v) = str_fast(kind, s, args) {
@@ -125,7 +127,7 @@ static QUICK: [Quick; COUNT] = {
     use WordGives::{Kept, Number, Own, Truth};
     [
         quick(array_slice, slice, 0, 2, Own, LIST_WRITES),
-        quick(array_concat, concat, 0, 3, Own, LIST_WRITES),
+        pure(array_concat, Run::Variadic(concat), 0, 3, Own),
         quick(array_join, join, 0, 1, Own, LIST_WRITES),
         quick(array_index_of, index_of, 1, 1, Number, &[]),
         quick(array_includes, includes, 1, 1, Truth, &[]),
@@ -315,7 +317,8 @@ fn find(f: NativeFn) -> Option<usize> {
 /// The usual case of a call of `f`; `None`, nothing having changed, when the ordinary call is needed.
 pub(crate) fn try_call(i: &mut Interp, f: NativeFn, this: &Value, args: &[Value]) -> Option<Value> {
     let q = &QUICK[find(f)?];
-    (usize::from(q.least)..=usize::from(q.args)).contains(&args.len()).then(|| q.run(i, this, args))?
+    let fits = args.len() <= usize::from(q.args) || matches!(q.run, Run::Variadic(_));
+    (fits && args.len() >= usize::from(q.least)).then(|| q.run(i, this, args))?
 }
 
 /// A [`Quick`] for native code.
@@ -344,7 +347,7 @@ pub(crate) fn word_fn(f: NativeFn) -> Option<WordFn> {
     let at = find(f)?;
     let (q, entry) = (&QUICK[at], &ENTRIES[at]);
     let Quick { args, least, gives, writes, releases, makes, inline, .. } = *q;
-    // One that runs as the native itself takes any number, too.
+    // A fixed guarded entry can only see the arguments it declared.
     let many = (!matches!(q.run, Run::Own(_))).then_some(WordMany { call: entry.many, adds: None, move_one: None });
     let wide = (args > 2).then_some(entry.wide);
     Some(WordFn { call: entry.call, inline, args, least, gives, writes, caches: &[], releases, spares_numbers: q.spares_numbers, makes, wide, many, counts: q.counts.map(|_| entry.counts) })
@@ -795,29 +798,51 @@ unsafe extern "C" fn spread_word<const LAST: bool>(lang: *mut u8, this: u64, _: 
     own_word(Object::spread_packed(from, i.array_proto.clone(), LAST).map(Value::Obj))
 }
 
-fn concat(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
-    const MOST: usize = 4;
-    if args.len() >= MOST || !matches!(this, Value::Obj(_)) {
+pub(super) fn concat(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
+    if !matches!(this, Value::Obj(_)) {
         return None;
     }
-    // Of anything but an object it takes the value itself.
-    let mut lists: [Option<Ref<'_, Object>>; MOST] = std::array::from_fn(|_| None);
-    let mut single: [Option<PackedValue>; MOST] = std::array::from_fn(|_| None);
-    for (k, v) in std::iter::once(this).chain(args).enumerate() {
-        match v {
-            Value::Obj(_) => lists[k] = Some(usual_array(i, v)?),
-            v => single[k] = Some(PackedValue::pack(v.clone())),
+    // Keep every borrow until the copy. The fixed-arity entries need no scratch allocation.
+    enum Part<'a> {
+        List(Ref<'a, Object>),
+        One(PackedValue),
+    }
+    const LOCAL: usize = 4;
+    let n = 1 + args.len();
+    let mut local = [const { None }; LOCAL];
+    let mut more = Vec::new();
+    let parts: &mut [Option<Part<'_>>] = if n <= LOCAL {
+        &mut local[..n]
+    } else {
+        more.resize_with(n, || None);
+        &mut more
+    };
+    for (part, v) in parts.iter_mut().zip(std::iter::once(this).chain(args)) {
+        *part = Some(match v {
+            Value::Obj(_) => Part::List(usual_array(i, v)?),
+            v => Part::One(PackedValue::pack(v.clone())),
+        });
+    }
+    let mut short: [&[PackedValue]; LOCAL] = [&[]; LOCAL];
+    let mut extra = Vec::new();
+    let runs: &mut [&[PackedValue]] = if n <= LOCAL {
+        &mut short[..n]
+    } else {
+        extra.resize(n, &[][..]);
+        &mut extra
+    };
+    let mut len = 0usize;
+    for (run, part) in runs.iter_mut().zip(parts.iter()) {
+        *run = match part.as_ref()? {
+            Part::List(b) => b.props.full_packed()?,
+            Part::One(v) => std::slice::from_ref(v),
+        };
+        len = len.checked_add(run.len())?;
+        if len > crate::interpreter::MAX_ARRAY_OP_LEN {
+            return None;
         }
     }
-    let mut runs: [&[PackedValue]; MOST] = [&[]; MOST];
-    for (run, (list, one)) in runs.iter_mut().zip(lists.iter().zip(&single)) {
-        *run = match (list, one) {
-            (Some(b), _) => b.props.full_packed()?,
-            (None, Some(v)) => std::slice::from_ref(v),
-            (None, None) => break,
-        };
-    }
-    Some(Value::Obj(Object::new_array_of_runs(i.array_proto.clone(), &runs)))
+    Some(Value::Obj(Object::new_array_of_runs(i.array_proto.clone(), runs)))
 }
 
 fn join(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {

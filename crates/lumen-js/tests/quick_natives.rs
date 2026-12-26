@@ -411,6 +411,36 @@ fn lengths_of_copies_still_observe_reads_and_construction() {
 }
 
 #[test]
+fn wide_concat_and_short_slices_preserve_order_and_aliases() {
+    check(
+        r#"
+        function mix(a, b, c) { return a.concat(b, 7, a, c, "end"); }
+        function cut(a, k) { return a.slice(k, 3); }
+        const first = {k: 1}, last = {k: 2};
+        const a = [first, last], b = [last], c = [{k: 3}];
+        let joined, part;
+        for (let k = 0; k < 500; k++) {
+            joined = mix(a, b, c);
+            part = cut(joined, 1);
+        }
+        joined[1] = null;
+        const applied = Array.prototype.concat.apply(a, [b, 7, a, c, "end"]);
+        const log = [];
+        Object.defineProperty(b, Symbol.isConcatSpreadable, {
+            get() { log.push("spread"); c[0] = first; return false; }
+        });
+        a.constructor = { [Symbol.species]: function(n) { log.push(n); return []; } };
+        const changed = mix(a, b, c);
+        const sliced = cut(a, {valueOf() { log.push("start"); return 0; }});
+        [joined[0] === joined[4], joined[6].k, joined[7], part[0] === last,
+         part[0] === part[1], applied[2] === last, applied[3], applied[6].k,
+         changed[2] === b, changed[6] === first, sliced[1] === last, log.join()].join("|")
+        "#,
+        "true|3|end|true|true|true|7|3|true|true|true|0,spread,start,2",
+    );
+}
+
+#[test]
 fn lengths_do_not_consume_live_copies() {
     check(
         r#"
