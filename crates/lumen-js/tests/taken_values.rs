@@ -31,6 +31,34 @@ fn iterators_go_on_behind_the_values() {
 }
 
 #[test]
+fn kept_array_iterators_read_entries_once_and_skip_reads_for_keys() {
+    check(
+        r#"
+        function take(it) { const [v] = it; return v; }
+        const obj = {}, a = [obj, 5];
+        let out;
+        for (let k = 0; k < 1500; ++k) {
+            const it = a.entries(), p = take(it);
+            a[1] = k;
+            const q = take(it);
+            p[0] = 9;
+            out = [p !== q, p[1] === obj, q[0], q[1], it.next().done];
+        }
+        const x = [0, 7, 8], keys = x.keys(), entries = x.entries();
+        let reads = 0;
+        Object.defineProperty(x, 0, {get() { ++reads; return entries.next().value[1]; }});
+        out.push(take(keys), reads, take(entries).join(), reads, take(entries).join());
+        x.length = 1;
+        out.push(take(keys), take(entries));
+        x.push(6, 7, 8);
+        out.push(keys.next().done, entries.next().done);
+        out.join('|')
+        "#,
+        "true|true|1|1499|true|0|0|0,7|1|2,8|||true|true",
+    );
+}
+
+#[test]
 fn what_is_left_goes_to_a_list() {
     check(
         "const out = [];

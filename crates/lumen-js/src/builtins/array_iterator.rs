@@ -220,6 +220,44 @@ fn step<const FAST: bool>(i: &mut Interp, this: &Value) -> Result<Option<Value>,
     given(i, &target, idx, kind).map(Some)
 }
 
+/// The read shared by a loop position and an iterator kept by the program. A key
+/// needs only the length, even at a hole or an accessor.
+#[inline]
+pub(crate) fn plain_element(a: &crate::value::Object, index: f64, kind: u8) -> Option<Option<Value>> {
+    if !a.ic_plain.get() {
+        return None;
+    }
+    let len = match a.exotic {
+        Exotic::Array => a.props.length_property()?.num_value()?,
+        Exotic::Arguments => a.props.get("length")?.num_value()?,
+        _ => return None,
+    };
+    if len < 0.0 || len.fract() != 0.0 {
+        return None;
+    }
+    if index >= len {
+        return Some(None);
+    }
+    if kind == 1 {
+        return Some(Some(Value::Undefined));
+    }
+    let e = a.props.get_index(index as u32)?;
+    if e.accessor() {
+        return None;
+    }
+    Some(Some(e.value())).filter(|v| !matches!(v, Some(Value::Empty)))
+}
+
+/// What the step of an array iterator of this kind gives at `place`, where `v` is.
+#[inline]
+pub(crate) fn given_at(i: &Interp, place: f64, v: Value, kind: u8) -> Value {
+    match kind {
+        1 => Value::Num(place),
+        2 => i.make_array_iter([Value::Num(place), v].into_iter()),
+        _ => v,
+    }
+}
+
 /// What an iterator of this kind over `target` gives for the element at `idx`.
 fn given(i: &mut Interp, target: &Value, idx: usize, kind: u8) -> Result<Value, Value> {
     if kind == 1 {
@@ -229,10 +267,7 @@ fn given(i: &mut Interp, target: &Value, idx: usize, kind: u8) -> Result<Value, 
         Value::Obj(o) => super::array_fast::get_elem(i, o, target, idx as u64)?,
         _ => ab(i.get_member(target, &idx.to_string()))?,
     };
-    Ok(match kind {
-        2 => i.make_array(vec![Value::Num(idx as f64), elem]),
-        _ => elem,
-    })
+    Ok(given_at(i, idx as f64, elem, kind))
 }
 
 /// The step of an iterator over `target` that is at `position`, `None` once it is done.

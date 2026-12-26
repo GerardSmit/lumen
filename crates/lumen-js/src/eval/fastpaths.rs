@@ -404,11 +404,10 @@ impl Interp {
         }
     }
 
-    /// One step of the intrinsic `next` on an ordinary object whose own data `__ai_*` state says
-    /// `values` kind over an ordinary Array (the state `next` itself reads), with no user code: `Some(Some(v))` yielded `v`,
+    /// One step of the intrinsic `next` on an ordinary object whose own data `__ai_*` state
+    /// names an ordinary Array, with no user code: `Some(Some(v))` yielded `v`,
     /// `Some(None)` = done (the iterator is now exhausted), `None` = not applicable and nothing
-    /// was touched (the caller runs the protocol). A hole, an accessor element, or any other
-    /// irregularity is "not applicable".
+    /// was touched (the caller runs the protocol).
     pub(crate) fn array_iter_step_fast(&self, iter: &Value) -> Option<Option<Value>> {
         let Value::Obj(it) = iter else {
             return None;
@@ -421,12 +420,13 @@ impl Interp {
         let ts = tc.slot(&b.props, "__ai_target")?;
         let is = ic.slot(&b.props, "__ai_index")?;
         let ks = kc.slot(&b.props, "__ai_kind")?;
-        let kind = b.props.entry_at(ks)?;
-        if kind.accessor() || !matches!(kind.value(), Value::Num(k) if k == 0.0) {
+        let kind = b.props.entry_at(ks)?.num_value()?;
+        if !matches!(kind, 0.0 | 1.0 | 2.0) {
             return None;
         }
+        let kind = kind as u8;
         let tp = b.props.entry_at(ts)?;
-        if tp.accessor() {
+        if tp.accessor() || !tp.writable() {
             return None;
         }
         let target = match tp.value() {
@@ -444,39 +444,19 @@ impl Interp {
         if !(0.0..4294967295.0).contains(&index) || index.fract() != 0.0 {
             return None;
         }
-        let idx = index as u32;
+        let place = f64::from(index as u32);
         let step = {
             let tb = target.try_borrow().ok()?;
-            if !tb.ic_plain.get() || !matches!(tb.exotic, Exotic::Array) {
+            if !matches!(tb.exotic, Exotic::Array) {
                 return None;
             }
-            let len = tb.props.length_property()?;
-            if len.accessor() {
-                return None;
-            }
-            let Value::Num(len) = len.value() else {
-                return None;
-            };
-            if f64::from(idx) >= len {
-                None
-            } else {
-                let e = tb.props.get_index(idx)?;
-                if e.accessor() {
-                    return None;
-                }
-                let v = e.value();
-                if matches!(v, Value::Empty) {
-                    return None;
-                }
-                Some(v)
-            }
+            crate::builtins::array_iterator::plain_element(&tb, place, kind)?
         };
         match step {
             Some(v) => {
-                b.props
-                    .entry_at_mut(is)?
-                    .set_value(Value::Num(f64::from(idx) + 1.0));
-                Some(Some(v))
+                b.props.entry_at_mut(is)?.set_value(Value::Num(place + 1.0));
+                drop(b);
+                Some(Some(crate::builtins::array_iterator::given_at(self, place, v, kind)))
             }
             None => {
                 // Exhausted: clear the target so the iterator stays done (as `next` does).

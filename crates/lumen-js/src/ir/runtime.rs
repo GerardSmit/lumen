@@ -6,7 +6,7 @@
 //!
 //! An iterator lives in a register as a record that no script can reach: the iterator, its `next`
 //! method and a state (see [`record`]).
-use crate::builtins::array_iterator::{iterator_at, place_of};
+use crate::builtins::array_iterator::{given_at, iterator_at, place_of, plain_element};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -1064,43 +1064,19 @@ fn done(state: &Value) -> bool {
 
 /// The element of `array` at `index` as an Array Iterator finds it, `Some(None)` past the end, or
 /// `None` when user code may have a say in it.
-fn element(array: &Value, index: f64) -> Option<Option<Value>> {
+fn element(array: &Value, index: f64, kind: u8) -> Option<Option<Value>> {
     let Value::Obj(array) = array else { return None };
     let a = array.try_borrow().ok()?;
-    let len = match a.exotic {
-        Exotic::Array if a.ic_plain.get() => a.props.length_property()?.value(),
-        Exotic::Arguments if a.ic_plain.get() => a.props.get("length").filter(|p| !p.accessor())?.value(),
+    match a.exotic {
         Exotic::SplitView => {
             let Callable::SplitView(view) = &a.call else { return None };
-            return Some(view.get(index as usize));
+            Some(view.get(index as usize))
         }
         Exotic::None => {
             let len = crate::builtins::typedarray::win_len(array)?;
-            return Some(if index < len as f64 { Some(crate::builtins::typedarray::win_get(array, index as usize)?) } else { None });
+            Some(if index < len as f64 { Some(crate::builtins::typedarray::win_get(array, index as usize)?) } else { None })
         }
-        _ => return None,
-    };
-    let Value::Num(len) = len else { return None };
-    if len < 0.0 || len.fract() != 0.0 {
-        return None;
-    }
-    if index >= len {
-        return Some(None);
-    }
-    let e = a.props.get_index(index as u32)?;
-    if e.accessor() {
-        return None;
-    }
-    Some(Some(e.value())).filter(|v| !matches!(v, Some(Value::Empty)))
-}
-
-/// What the step of an array iterator of this kind gives at `place`, where `v` is.
-#[inline(always)]
-fn given_at(i: &Interp, place: f64, v: Value, kind: u8) -> Value {
-    match kind {
-        0 => v,
-        1 => Value::Num(place),
-        _ => i.make_array_iter([Value::Num(place), v].into_iter()),
+        _ => plain_element(&a, index, kind),
     }
 }
 
@@ -1149,7 +1125,7 @@ pub(crate) fn next_fast(i: &Interp, iterator: &Value, position: &mut Value) -> O
         return Some(step.map(|(character, _)| character));
     }
     let (place, kind) = place_of(index);
-    let value = element(iterator, place)?;
+    let value = element(iterator, place, kind)?;
     *position = match value {
         Some(_) => Value::Num(index + 1.0),
         None => Value::Bool(true),
