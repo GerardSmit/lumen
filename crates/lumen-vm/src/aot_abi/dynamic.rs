@@ -488,6 +488,22 @@ pub const fn library_shape(kind: u32, empty: bool, frozen: bool) -> u64 {
     1 | (empty as u64) << 1 | (frozen as u64) << 2 | (kind as u64) << 3 | (cursor as u64) << 63
 }
 
+/// The prefix of a lasting shape. Each entry names a constant and rule set in the open
+/// program, with the zero-based slot in the low byte. Zero is empty. Larger keys and
+/// collisions still have the ordinary site records. No object or slot address is kept.
+#[derive(Default)]
+#[repr(transparent)]
+pub struct ShapeSlots(pub [core::cell::Cell<u32>; 32]);
+
+impl ShapeSlots {
+    pub const SLOT: u32 = u8::MAX as u32;
+
+    pub fn key(name: u32, rules: u64) -> Option<(usize, u32)> {
+        if name >= u16::MAX as u32 || rules > u8::MAX as u64 { return None; }
+        Some(((name & 31) as usize, (rules as u32) << 24 | (name + 1) << 8))
+    }
+}
+
 /// The elements of a list, tuple or array part that no prototype or hook can affect.
 #[repr(C, align(8))]
 #[derive(Clone, Copy, Debug, Default)]
@@ -514,7 +530,8 @@ pub struct Direct {
     #[cfg(target_pointer_width = "64")]
     pub own_native: u32,
     /// The shape of the table's fields: tables with the same shape hold the same names in the same
-    /// slots. Zero when its fields have no shape.
+    /// slots. A nonzero even shape points at a ShapeSlots prefix. Odd values identify
+    /// library containers or packed views and must never be dereferenced.
     pub shape: u64,
     /// The address of slot 0 of a table with a shape.
     pub slots: u64,
@@ -2989,7 +3006,7 @@ pub const LIBRARY_MEMBERS: usize = 0;
 pub const LIBRARY_STEPS: usize = 1;
 
 pub const MAGIC: u32 = 0x3144_4d4c;
-pub const IMAGE_VERSION: u32 = 6;
+pub const IMAGE_VERSION: u32 = 7;
 /// The most statics of a program.
 pub const STATICS: u32 = 1 << 16;
 /// Index of no constant.

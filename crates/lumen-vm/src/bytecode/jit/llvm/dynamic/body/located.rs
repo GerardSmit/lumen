@@ -1,5 +1,5 @@
-//! Where a field is for a place that met other shapes last: the address of its word as the runtime found it for the
-//! shape before (see [`abi::Lookup`]). That is a slot of the object, or the word of the record, which holds what a
+//! On a miss in the shape index, try the site's layouts and then the shared answers by shape and name
+//! (see [`abi::Lookup`]). That is a slot of the object, or the word of the record, which holds what a
 //! prototype has, or NIL for a field found nowhere. Nothing is copied and nothing changes.
 use super::{abi, borrowed, found, Bin, Function, FunctionBuilder, IntCC, Lower, MemKind, Type, Value};
 use lumen_codegen::Signature;
@@ -8,10 +8,10 @@ use std::mem::offset_of;
 /// The second one takes the slots of the object alone.
 const LOCATE: u32 = (1 << 27) + 0x50_002a;
 
-/// `(context, object, shape, slots, name)`, the last as I32. Answers with the address, or zero.
+/// `(context, object, shape, slots, name, site)`, the last two as I32. Answers with the address, or zero.
 fn signature() -> Signature {
     use Type::{I32, I64};
-    Signature::new(vec![I64, I64, I64, I64, I32], vec![I64])
+    Signature::new(vec![I64, I64, I64, I64, I32, I32], vec![I64])
 }
 
 impl Lower<'_, '_, '_> {
@@ -27,7 +27,8 @@ impl Lower<'_, '_, '_> {
             b.finish();
             build.module.define_local(id, &f, &[0], &[], 0, true)
         })?;
-        let args = [self.ctx, object, fields.shape, fields.slots, self.int(name)];
+        let site = self.build.field_site(self.unit, self.pc);
+        let args = [self.ctx, object, fields.shape, fields.slots, self.int(name), self.int(site)];
         Ok(self.b.call_fn(helper, &args)[0])
     }
 }
@@ -37,6 +38,10 @@ fn emit_locate(b: &mut FunctionBuilder<'_>, own: bool) {
     let entry = b.create_entry_block();
     let p = b.block_params(entry).to_vec();
     let (ctx, object, shape, slots, name) = (p[0], p[1], p[2], p[3], p[4]);
+    let shared = b.create_block();
+    let at = borrowed::field_at_site(b, ctx, borrowed::Fields { shape, slots }, p[5], shared);
+    b.ret(&[at]);
+    b.switch_to_block(shared);
     let miss = b.create_block();
     let shape = found::identity(b, object, shape);
     let (stack, record) = found::probe(b, ctx, shape, name, 0, miss);
@@ -118,7 +123,7 @@ mod tests {
         b.finish();
         lumen_codegen::verify::verify(&f).unwrap();
         let mut env = BufferEnv { mem: mem.clone() };
-        let at = run(&f, &mut env, &[0, OBJECT as u64, SHAPE, SLOTS, u64::from(NAME)]).unwrap()[0];
+        let at = run(&f, &mut env, &[0, OBJECT as u64, SHAPE, SLOTS, u64::from(NAME), 1]).unwrap()[0];
         assert_eq!(env.mem, mem);
         at
     }

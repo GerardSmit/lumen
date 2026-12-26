@@ -112,10 +112,18 @@ impl Context {
         });
     }
 
-    /// Keep that every table of `shape` has the field `name`, a constant, in `slot`, where the place `site`
-    /// already knows the slot for another shape.
-    pub(super) fn t_keep_slot(&self, site: usize, name: u32, (shape, slot): (u64, u32)) {
+    /// Teach the shape once, across all sites. A site with another shape also publishes
+    /// this slot in the shared lookup table, even when the shape index has a collision.
+    pub(super) fn t_keep_slot(&self, on: &Value, site: usize, name: u32, (shape, slot): (u64, u32)) {
         if shape == 0 || shape & 1 != 0 || slot >= abi::MAX_FIELDS as u32 { return; }
+        if let Some((at, key)) = abi::ShapeSlots::key(name, self.state().activations.rule_set()).filter(|_| slot <= abi::ShapeSlots::SLOT) {
+            on.read_table(|t| {
+                if let Some(f) = t.fixed.as_ref().filter(|f| f.shape.address() == shape) {
+                    let entry = &f.shape.slots.0[at];
+                    if entry.get() == 0 { entry.set(key | slot); }
+                }
+            });
+        }
         if self.state().methods.borrow().get(site).is_none_or(|s| s.slot == 0 || s.shape == shape) { return; }
         self.t_keep_lookup(LookupSite {
             shape, key: self.t_lookup_key(name), kind: abi::LOOKUP_SLOT,
