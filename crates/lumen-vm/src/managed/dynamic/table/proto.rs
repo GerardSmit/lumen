@@ -336,6 +336,9 @@ impl Context {
     /// otherwise a function bound to the receiver.
     pub(super) fn t_builtin(&self, on: &Value, name: &Value, want: Want) -> Res<Option<Value>> {
         let call = want.call || want.presence;
+        if let Some(v) = self.t_replaced_member(on, name)? {
+            return Ok(if v.is_nil() { None } else if want.presence { Some(Value::NIL) } else { Some(v) });
+        }
         let Some(word) = self.t_method_word(on, name)? else { return self.t_extension(on, name, want) };
         if want.presence { return Ok(Some(Value::NIL)); }
         let id = word & !abi::PROPERTY;
@@ -344,6 +347,13 @@ impl Context {
             return self.intrinsic(intrinsic, vec![on.clone()]).map(Some);
         }
         if call { Ok(Some(Value::native_method(id))) } else { self.t_bind(&Value::plain(Word::native(id)), on).map(Some) }
+    }
+
+    /// What a program put in the place of how the library goes over all values like `on`, see [`Context::t_replaced`].
+    fn t_replaced_member(&self, on: &Value, name: &Value) -> Res<Option<Value>> {
+        if self.steps_as_declared() { return Ok(None); }
+        let kind = declared::gone_over(on).or_else(|| self.t_steps_over(on).map(declared::steps_of));
+        kind.map_or(Ok(None), |kind| self.t_replaced_as(on, kind, name))
     }
 
     /// The library method of a value without fields of its own, to call with a receiver. Where
@@ -389,12 +399,15 @@ impl Context {
 
     /// The tables of what the program added to the kind of `on`, and to objects, which all kinds
     /// inherit from. An object made without a prototype has none.
-    fn t_builtin_prototypes(&self, on: &Value, kind: u8) -> Res<[Option<Value>; 2]> {
-        if self.t_null_end(on)? { return Ok([None, None]); }
+    fn t_builtin_prototypes(&self, on: &Value, kind: u8) -> Res<[Option<Value>; 3]> {
+        if self.t_null_end(on)? { return Ok([None, None, None]); }
         let globals = self.state().globals.clone();
-        if globals.table_kind().is_none() || matches!(kind, abi::ON_NIL | abi::ON_NULL) { return Ok([None, None]); }
+        if globals.table_kind().is_none() || matches!(kind, abi::ON_NIL | abi::ON_NULL) { return Ok([None, None, None]); }
         let table = |kind| self.t_extension_table(&globals, kind);
-        Ok([if kind == abi::ON_OBJECT { None } else { table(kind)? }, table(abi::ON_OBJECT)?])
+        // The iterators over one kind of values have something in common, too.
+        let steps = if kind == abi::ON_ITERATOR { self.t_steps_over(on).map(declared::steps_of) } else { None };
+        let steps = steps.map_or(Ok(None), table)?;
+        Ok([steps, if kind == abi::ON_OBJECT { None } else { table(kind)? }, table(abi::ON_OBJECT)?])
     }
 
     fn extension_scope(t: &Table) -> bool {
@@ -507,6 +520,7 @@ impl Context {
     /// A primitive text field reaches t_builtin first. Only an exact positive
     /// library hit precedes extensions. No lookup or callback under Regs::peek.
     pub(super) fn t_cached_text_method(&self, name: &Value) -> Option<Value> {
+        if !self.steps_as_declared() { return None; }
         let (slot, key) = self.t_method_slot(abi::ON_TEXT, name)?;
         let (held, id) = slot.get();
         if held != key || id & abi::PROPERTY != 0 { return None; }
@@ -591,10 +605,16 @@ impl Context {
         if shared.is_some_and(|(_, lacks)| lacks) { return None; }
         let name = self.constant(index);
         let hash = self.hash(name).ok()?;
+        let listed = hook == Hook::Iterate && declared::gone_over(on).is_some();
         let own_hook = |class: &Value| {
             if class.read_table(|t| t.lacks() & bit != 0) == Some(true) { return None; }
             let found = self.t_own_prop(class, name, hash);
-            if found.is_none() { class.read_table(|t| t.note_lack(bit)); }
+            match &found {
+                None => { class.read_table(|t| t.note_lack(bit)); }
+                // That is what the library does by itself.
+                Some(Prop::Plain(v)) if listed && class.read_table(|t| t.declares(v)) == Some(true) => return None,
+                _ => {}
+            }
             found
         };
         let found = match if own { own_hook(on) } else { None } {
@@ -931,6 +951,10 @@ impl Context {
         if let Some(shown) = self.hook(on, Hook::Protect) { return shown; }
         #[cfg(feature = "aot-buffer")]
         if let Some(info) = self.typed_info(on) { return info.proto; }
+        if let Some(kind) = self.t_steps_over(on).filter(|_| self.rules().has(Rules::PROTOTYPE_FIELD)) {
+            let table = self.t_extension_table(&self.state().globals.clone(), declared::steps_of(kind));
+            return table.ok().flatten().unwrap_or(Value::NIL);
+        }
         on.read_table(|t| t.proto.clone()).unwrap_or(Value::NIL)
     }
 

@@ -33,8 +33,8 @@ pub enum Cursor {
     Driven { function: Value, state: Value, control: Value },
     /// Calls the Next hook of `object`. `done` and `value` name the fields of
     /// its records when the language has them. What the hook of a `deferred` one
-    /// answers is awaited before it is read.
-    Hooked { object: Value, done: Value, value: Value, deferred: bool },
+    /// answers is awaited before it is read. A `next` that is not NIL is called in place of the hook.
+    Hooked { object: Value, done: Value, value: Value, next: Value, deferred: bool },
     /// Calls `function` with one value of each source.
     Mapped { function: Value, sources: Vec<Value> },
     /// Keeps the values `function` accepts. NIL tests the value itself.
@@ -59,19 +59,19 @@ impl Cursor {
 
     /// Reports the values this cursor holds, in the order of the paging protocol.
     pub fn trace<V: Visitor<Payload>>(&self, from: usize, limit: usize, visitor: &mut V) -> Option<usize> {
-        let (fixed, rest): ([Option<&Value>; 3], &[Value]) = match self {
+        let (fixed, rest): ([Option<&Value>; 4], &[Value]) = match self {
             Self::Items { source, .. } | Self::Entries { source, .. } | Self::Units { source, .. }
-            | Self::Enumerated { source, .. } | Self::Indexed { source, .. } => ([Some(source), None, None], &[]),
+            | Self::Enumerated { source, .. } | Self::Indexed { source, .. } => ([Some(source), None, None, None], &[]),
             #[cfg(feature = "aot-buffer")]
-            Self::TypedValues { source, .. } => ([Some(source), None, None], &[]),
-            Self::Driven { function, state, control } => ([Some(function), Some(state), Some(control)], &[]),
-            Self::Hooked { object, done, value, .. } => ([Some(object), Some(done), Some(value)], &[]),
-            Self::Mapped { function, sources } => ([Some(function), None, None], sources.as_slice()),
-            Self::Filtered { function, source } => ([Some(function), Some(source), None], &[]),
-            Self::Zipped { sources } => ([None, None, None], sources.as_slice()),
-            Self::Buffer { items, .. } => ([None, None, None], items.as_slice()),
-            Self::Ordered { source, keys, .. } => ([Some(source), None, None], keys.as_slice()),
-            Self::Range { .. } | Self::Done => ([None, None, None], &[]),
+            Self::TypedValues { source, .. } => ([Some(source), None, None, None], &[]),
+            Self::Driven { function, state, control } => ([Some(function), Some(state), Some(control), None], &[]),
+            Self::Hooked { object, done, value, next, .. } => ([Some(object), Some(done), Some(value), Some(next)], &[]),
+            Self::Mapped { function, sources } => ([Some(function), None, None, None], sources.as_slice()),
+            Self::Filtered { function, source } => ([Some(function), Some(source), None, None], &[]),
+            Self::Zipped { sources } => ([None; 4], sources.as_slice()),
+            Self::Buffer { items, .. } => ([None; 4], items.as_slice()),
+            Self::Ordered { source, keys, .. } => ([Some(source), None, None, None], keys.as_slice()),
+            Self::Range { .. } | Self::Done => ([None; 4], &[]),
         };
         trace(fixed.into_iter().flatten().chain(rest), from, limit, visitor)
     }
@@ -313,6 +313,10 @@ impl Context {
 
     fn t_iterate(&self, v: &Value, mode: u32, depth: u32, frame: Frame) -> Res<Value> {
         if depth > 16 { return self.raise(abi::STACK_LIMIT); }
+        // Only what a program asks for with the way of its language. The library asks for something certain.
+        if mode == 3 && !self.steps_as_declared() {
+            if let Some(it) = self.t_iterate_replaced(v, depth)? { return Ok(it); }
+        }
         if on_cursor(v, |_| ()).is_some() { return Ok(v.clone()); }
         #[cfg(feature = "aot-fiber")]
         if fiber_receiver(v).is_some() { return Ok(v.clone()); }
@@ -368,6 +372,52 @@ impl Context {
             return self.t_new_cursor(Cursor::Done);
         }
         self.t_not_iterable(v)
+    }
+
+    /// An iterator over `v` where a program changed how the library goes over values. None when `v` is iterated as ever.
+    #[cold]
+    fn t_iterate_replaced(&self, v: &Value, depth: u32) -> Res<Option<Value>> {
+        if let Some(kind) = self.t_steps_over(v) { return self.t_stepped(v, kind); }
+        let Some(kind) = declared::gone_over(v) else { return Ok(None) };
+        if self.hook(v, Hook::Iterate).is_some() { return Ok(None); }
+        match self.t_replaced(v, kind, Hook::Iterate)? {
+            None => {}
+            Some(make) if make.is_nil() => return self.t_not_iterable(v),
+            Some(make) => {
+                let made = self.call_value(&make, vec![v.clone()])?;
+                if made.same(v) { return self.t_new_hooked(v, false).map(Some); }
+                return self.t_iterate(&made, 3, depth + 1, Frame::SHARED).map(Some);
+            }
+        }
+        if self.t_kept(declared::steps_of(kind), Hook::Next) { return Ok(None); }
+        let made = self.t_iterate(v, self.t_own_mode(v), depth + 1, Frame::SHARED)?;
+        self.t_stepped(&made, kind)
+    }
+
+    /// An iterator that steps `it`, one of the library's over a value of the kind, by the function that the program
+    /// put in the place of how these step. The loop keeps the function that it began with.
+    fn t_stepped(&self, it: &Value, kind: u8) -> Res<Option<Value>> {
+        match self.t_replaced(it, declared::steps_of(kind), Hook::Next)? {
+            None => Ok(None),
+            Some(next) if next.is_nil() => self.t_not_iterable(it),
+            Some(next) => self.t_new_stepped(it, next, false).map(Some),
+        }
+    }
+
+    /// The mode that the default one is for a value that the library goes over.
+    fn t_own_mode(&self, v: &Value) -> u32 {
+        match self.t_mode(v.table_kind().unwrap_or(abi::SET), 3) { Mode::Values => 0, Mode::Keys => 1, Mode::Pairs => 2 }
+    }
+
+    /// The kind of value that an iterator of the library goes over, while it is not at its end.
+    pub(super) fn t_steps_over(&self, it: &Value) -> Option<u8> {
+        on_cursor(it, |c| match c {
+            Cursor::Items { source, .. } | Cursor::Indexed { source, .. } | Cursor::Entries { source, .. } | Cursor::Units { source, .. } =>
+                declared::gone_over(source),
+            #[cfg(feature = "aot-buffer")]
+            Cursor::TypedValues { .. } => Some(abi::ON_TYPED),
+            _ => None,
+        }).flatten()
     }
 
     #[cold]
@@ -705,16 +755,20 @@ impl Context {
 
     /// The object whose hooks drive an iterator, and whether its answers are awaited.
     pub(in crate::managed::dynamic) fn t_hooked(&self, it: &Value) -> Option<(Value, bool)> {
-        on_cursor(it, |c| match c { Cursor::Hooked { object, deferred, .. } => Some((object.clone(), *deferred)), _ => None }).flatten()
+        on_cursor(it, |c| match c { Cursor::Hooked { object, next, deferred, .. } if next.is_nil() => Some((object.clone(), *deferred)), _ => None }).flatten()
     }
 
     pub(in crate::managed::dynamic) fn t_new_hooked(&self, object: &Value, deferred: bool) -> Res<Value> {
+        self.t_new_stepped(object, Value::NIL, deferred)
+    }
+
+    fn t_new_stepped(&self, object: &Value, next: Value, deferred: bool) -> Res<Value> {
         let (done, value) = if self.rules().has(Rules::ITERATOR_RECORDS) {
             (self.t_spelling(abi::NAME_DONE, "done")?, self.t_spelling(abi::NAME_VALUE, "value")?)
         } else {
             (Value::NIL, Value::NIL)
         };
-        self.t_new_cursor(Cursor::Hooked { object: object.clone(), done, value, deferred })
+        self.t_new_cursor(Cursor::Hooked { object: object.clone(), done, value, next, deferred })
     }
 
     fn t_spelling(&self, role: u8, default: &str) -> Res<Value> {
@@ -913,8 +967,9 @@ impl Context {
                 *control = first;
                 Ok(Some(Yield::Many(results)))
             }
-            Cursor::Hooked { object, done, value, .. } => {
-                let Some(next) = self.hook(object, Hook::Next) else { return self.raise(abi::NOT_ITERABLE) };
+            Cursor::Hooked { object, done, value, next, .. } => {
+                let next = if next.is_nil() { self.hook(object, Hook::Next) } else { Some(next.clone()) };
+                let Some(next) = next else { return self.raise(abi::NOT_ITERABLE) };
                 let result = match self.call_value(&next, vec![object.clone()]) {
                     Ok(v) => v,
                     Err(status) => {
@@ -1103,7 +1158,8 @@ impl Context {
         let step = self.t_step_reg(r, b, scratch)?;
         let more = step.is_some();
         let value = match step {
-            Some(Yield::Pair(k, v)) => {
+            // The program can have a say in how the pair is taken apart.
+            Some(Yield::Pair(k, v)) if self.t_kept(abi::ON_LIST, Hook::Iterate) && self.t_kept(declared::steps_of(abi::ON_LIST), Hook::Next) => {
                 let parts = scratch - 1 + abi::ITERATOR_WORDS;
                 r.set(parts, unhole(k));
                 r.set(parts + 1, unhole(v));
@@ -1138,10 +1194,17 @@ impl Context {
     /// Every value of an iterable.
     pub fn collect(&self, v: &Value) -> Res<Vec<Value>> { self.take(v, usize::MAX).map(|(values, _)| values) }
 
+    /// Every value of an iterable for the library itself: how the program made all of its kind to be iterated plays no
+    /// part.
+    pub(in crate::managed::dynamic) fn elements(&self, v: &Value) -> Res<Vec<Value>> {
+        if self.steps_as_declared() || declared::gone_over(v).is_none() || self.hook(v, Hook::Iterate).is_some() { return self.collect(v); }
+        super::super::library::drain(self, &self.iterate(v, self.t_own_mode(v))?)
+    }
+
     /// The first `most` values of an iterable, and its iterator when that has not ended. A list or
     /// tuple that is read without one gives all it has.
     pub(super) fn take(&self, v: &Value, most: usize) -> Res<(Vec<Value>, Option<Value>)> {
-        if !self.rules().has(Rules::ITERATES_PAIRS) && self.hook(v, Hook::Iterate).is_none() {
+        if !self.rules().has(Rules::ITERATES_PAIRS) && self.steps_plainly(v) {
             let sparse = self.rules().has(Rules::SPARSE_LISTS);
             let direct = v.read_table(|t| {
                 if !matches!(t.kind, abi::LIST | abi::TUPLE) { return None; }

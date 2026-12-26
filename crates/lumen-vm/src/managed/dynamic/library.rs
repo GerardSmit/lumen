@@ -379,7 +379,7 @@ impl Context {
             1..=31 | 512..=659 | 680..=699 => basic(self, id, args),
             740..=759 => numeric::call(self, id, args),
             1100 => Ok(Value::NIL),
-            905 => objects::call(self, id, args),
+            905 | 906 => objects::call(self, id, args),
             #[cfg(feature = "aot-bind")]
             904 => super::bind::module(self, args),
             #[cfg(not(feature = "aot-bind"))]
@@ -616,8 +616,13 @@ pub(super) fn snapshot_holes(ctx: &Context, v: &Value) -> Res<Vec<Value>> {
     }
     match read_items(v, |items| cloned(ctx, items)) {
         Some(r) => r,
-        None => ctx.collect(v),
+        None => ctx.elements(v),
     }
+}
+
+/// What a program gets that iterates the value, with array holes read as NIL: a list can have a way of its own.
+pub(super) fn iterated(ctx: &Context, v: &Value) -> Res<Vec<Value>> {
+    if ctx.steps_plainly(v) { snapshot(ctx, v) } else { ctx.collect(v) }
 }
 
 /// A new sequence: a list, or a map keyed from one.

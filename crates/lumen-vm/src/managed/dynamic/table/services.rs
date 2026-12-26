@@ -565,10 +565,13 @@ service! {
             let on = r.get(c - 1);
             let plain = on.read_table(|t| (t.kind, t.proto.is_nil() && t.linear.is_empty() && (t.kind != abi::LIST || t.bare())));
             match plain {
-                // Its pairs are lists as well, and may be taken apart without their iterators.
-                Some((abi::LIST, plain)) => plain && (imm != Intrinsic::ListEntries as u32 || ctx.hook(&on, abi::Hook::Iterate).is_none()),
+                // What it gives is stepped through without an iterator, and pairs may be taken apart without theirs.
+                Some((abi::LIST, plain)) => {
+                    let gives = [Intrinsic::ListKeys, Intrinsic::ListValues, Intrinsic::ListEntries].iter().any(|id| *id as u32 == imm);
+                    plain && (!gives || ctx.steps_plainly(&on))
+                }
                 // The loop iterates it, which the program can have changed for all of them.
-                Some((abi::MAP | abi::SET, true)) => [abi::Hook::Iterate, abi::Hook::Next].into_iter().all(|h| ctx.hook(&on, h).is_none()),
+                Some((abi::MAP | abi::SET, true)) => ctx.hook(&on, abi::Hook::Next).is_none() && ctx.steps_plainly(&on),
                 _ => false,
             }
         });

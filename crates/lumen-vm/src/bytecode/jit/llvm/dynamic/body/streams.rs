@@ -143,6 +143,7 @@ impl Lower<'_, '_, '_> {
                 let nil = self.int(abi::NIL);
                 self.put_tag(self.base, (private * abi::WORD_BYTES) as i32, nil);
                 self.runs(a, unit, miss)?;
+                self.check_steps(miss);
                 let seed = self.b.f64const(seed);
                 let (_, sum) = self.scan(SCAN + site, &stream, seed, None, miss)?;
                 let num = self.int(abi::NUM);

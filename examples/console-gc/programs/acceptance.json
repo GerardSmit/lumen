@@ -341,6 +341,14 @@
       "exceptions"
     ]
   },
+  "javascript/replaced_iteration.js": {
+    "row": "Go over lists, texts, maps and sets with loops, spreads, patterns and constructors, and replace what makes their iterators or how these step, for all of them or one, between loops and within one. Variants: a way that is taken away.",
+    "groups": [
+      "iteration",
+      "control",
+      "collections"
+    ]
+  },
   "javascript/regex_text.js": {
     "row": "Match, test, replace with templates and callbacks, split and scan text with regular expressions. Variants: other patterns, flags.",
     "groups": [
