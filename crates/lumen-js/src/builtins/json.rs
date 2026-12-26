@@ -26,17 +26,18 @@ pub(super) fn install_json(it: &mut Interp) {
                 Value::Obj(o) => ab(i.to_length(o))?,
                 _ => 0,
             };
-            let mut list: Vec<String> = Vec::new();
+            let mut list: Vec<Rc<str>> = Vec::new();
+            let mut index = lumen_common::float::IntegerBuffer::default();
             for k in 0..len {
-                let item = ab(i.get_member(&replacer, &k.to_string()))?;
+                let item = ab(i.get_member(&replacer, index.signed(k as i64)))?;
                 // String/Number primitives and their wrappers contribute a key via ToString.
                 let key = match &item {
-                    Value::Str(s) => Some(s.to_string()),
-                    Value::Num(n) => Some(i.num_to_str(*n)),
+                    Value::Str(s) => Some(Rc::<str>::from(s)),
+                    Value::Num(n) => Some(Rc::from(i.num_to_str(*n))),
                     Value::Obj(o)
                         if matches!(o.borrow().exotic, Exotic::StrWrap | Exotic::NumWrap) =>
                     {
-                        Some(ab(i.to_string(&item))?.to_string())
+                        Some(Rc::from(ab(i.to_string(&item))?))
                     }
                     _ => None,
                 };
@@ -156,7 +157,7 @@ const STRINGIFY: json::Quote = json::Quote {
 /// JSON.stringify options: an optional function replacer and/or an array PropertyList of keys.
 struct JsonOpts {
     func: Option<Value>,
-    keys: Option<Vec<String>>,
+    keys: Option<Vec<Rc<str>>>,
 }
 
 /// SerializeJSONProperty state: the options, the output being built, the current indentation
@@ -191,8 +192,9 @@ enum JsonKey<'k> {
 impl JsonKey<'_> {
     fn to_value(self) -> Value {
         match self {
-            JsonKey::Str(s) => Value::from_string(s.to_string()),
-            JsonKey::Index(n) => Value::from_string(n.to_string()),
+            JsonKey::Str(s) => Value::str(s),
+            // Array lengths (including ToLength on a proxy) are at most 2^53 - 1.
+            JsonKey::Index(n) => Value::str(lumen_common::float::IntegerBuffer::default().signed(n as i64)),
         }
     }
 }
@@ -308,26 +310,40 @@ impl JsonSer<'_> {
         self.indent.push_str(self.gap);
         self.out.push('{');
         let mut any = false;
-        for (slot, (name, key)) in fields.names.iter().zip(&fields.keys).enumerate() {
-            let own = {
-                let b = o.borrow();
-                // Something that ran for an earlier one can have changed it.
-                if b.props.shape() == shape { b.props.data_at(slot) } else { None }
-            };
-            let v = match own {
-                Some(v) => v,
-                None => json_get_prop(i, o, value, name)?,
-            };
-            let mark = self.out.len();
-            if any {
-                self.out.push(',');
-            }
-            self.newline();
-            self.out.push_str(key);
-            if self.property(i, value, JsonKey::Str(name), v)? {
-                any = true;
-            } else {
-                self.out.truncate(mark);
+        let mut slots = fields.names.iter().zip(&fields.keys).enumerate();
+        while slots.len() != 0 {
+            let b = o.borrow();
+            let same_shape = b.props.shape() == shape;
+            for (slot, (name, key)) in slots.by_ref() {
+                let mark = self.out.len();
+                if any {
+                    self.out.push(',');
+                }
+                self.newline();
+                self.out.push_str(key);
+                let data = if same_shape { b.props.data_packed(slot) } else { None };
+                if let Some(written) = data.and_then(|word| self.primitive(&word.get())) {
+                    if written {
+                        any = true;
+                    } else {
+                        self.out.truncate(mark);
+                    }
+                    continue;
+                }
+                // Getters, nested objects and BigInt.toJSON can change later fields.
+                // Keep only this value alive across the call, then check the shape again.
+                let own = data.map(|word| word.unpack());
+                drop(b);
+                let v = match own {
+                    Some(v) => v,
+                    None => json_get_prop(i, o, value, name)?,
+                };
+                if self.property(i, value, JsonKey::Str(name), v)? {
+                    any = true;
+                } else {
+                    self.out.truncate(mark);
+                }
+                break;
             }
         }
         self.indent.truncate(outer_len);
@@ -346,6 +362,26 @@ impl JsonSer<'_> {
         }
         self.stack.push(ptr);
         Ok(())
+    }
+
+    /// Write or omit a primitive without running user code. Objects and BigInts need hooks.
+    fn primitive(&mut self, value: &Value) -> Option<bool> {
+        match value {
+            Value::Undefined | Value::Empty | Value::Sym(_) => return Some(false),
+            Value::Null => self.out.push_str("null"),
+            Value::Bool(b) => self.out.push_str(if *b { "true" } else { "false" }),
+            Value::Num(n) => {
+                if !n.is_finite() {
+                    self.out.push_str("null");
+                } else if !lumen_common::float::push_short_fixed(*n, &mut self.out) {
+                    use lumen_common::float::text::{NumberStyle, push_number};
+                    push_number(&mut self.out, *n, NumberStyle::Ecma);
+                }
+            }
+            Value::Str(s) => json::quote_into(&mut self.out, s, &STRINGIFY),
+            Value::Obj(_) | Value::BigInt(_) => return None,
+        }
+        Some(true)
     }
 
     /// SerializeJSONProperty for `value` (already read from `holder[key]`). Writes the text and
@@ -403,29 +439,8 @@ impl JsonSer<'_> {
             }
         }
         match value {
-            Value::Undefined | Value::Empty | Value::Sym(_) => Ok(false),
-            Value::Null => {
-                self.out.push_str("null");
-                Ok(true)
-            }
-            Value::Bool(b) => {
-                self.out.push_str(if b { "true" } else { "false" });
-                Ok(true)
-            }
-            Value::Num(n) => {
-                if !n.is_finite() {
-                    self.out.push_str("null");
-                } else if !lumen_common::float::push_short_fixed(n, &mut self.out) {
-                    self.out.push_str(&i.num_to_str(n));
-                }
-                Ok(true)
-            }
             Value::BigInt(_) => {
                 Err(i.make_error("TypeError", "Do not know how to serialize a BigInt"))
-            }
-            Value::Str(s) => {
-                json::quote_into(&mut self.out, &s, &STRINGIFY);
-                Ok(true)
             }
             Value::Obj(ref o) => {
                 if o.borrow().call.is_fn() {
@@ -465,12 +480,9 @@ impl JsonSer<'_> {
                     // An array replacer restricts the keys (in its order); else all enumerable
                     // own string keys, snapshotted before any value is read.
                     let owned: Vec<Rc<str>>;
-                    let listed: Vec<Rc<str>>;
-                    let keys: &[Rc<str>] = match &self.opts.keys {
-                        Some(list) => {
-                            listed = list.iter().map(|k| Rc::from(k.as_str())).collect();
-                            &listed
-                        }
+                    let opts = self.opts;
+                    let keys: &[Rc<str>] = match &opts.keys {
+                        Some(list) => list,
                         None if is_proxy => {
                             owned = proxy_enum_string_keys(i, &value)?
                                 .iter()
@@ -529,6 +541,7 @@ impl JsonSer<'_> {
                 self.stack.pop();
                 Ok(true)
             }
+            _ => Ok(self.primitive(&value).expect("objects and BigInts handled above")),
         }
     }
 }

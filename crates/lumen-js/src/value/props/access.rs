@@ -146,18 +146,23 @@ impl Props {
         self.entries.peek(slot).map(PropRef::of)
     }
 
+    /// Borrow the word of a data property while its holder cannot change.
+    #[inline(always)]
+    pub(crate) fn data_packed(&self, slot: usize) -> Option<&PackedValue> {
+        let word = self.entries.word(slot)?;
+        (!self.computed(slot)).then_some(word)
+    }
+
     /// The value of the data property in `slot`.
     #[inline(always)]
     pub(crate) fn data_at(&self, slot: usize) -> Option<Value> {
-        let word = self.entries.word(slot)?;
-        (!self.computed(slot)).then(|| word.unpack())
+        self.data_packed(slot).map(PackedValue::unpack)
     }
 
     /// [`Props::data_at`] as the word it is kept as.
     #[inline(always)]
     pub(crate) fn data_word(&self, slot: usize) -> Option<u64> {
-        let word = self.entries.word(slot)?;
-        (!self.computed(slot)).then(|| word.bits())
+        self.data_packed(slot).map(PackedValue::bits)
     }
 
     /// Where the word of the writable data property at `slot` is for as long as the map only changes in
