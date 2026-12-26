@@ -5,6 +5,42 @@ mod tiers;
 use tiers::check;
 
 #[test]
+fn pushed_literals_survive_growth_aliases_and_guard_misses() {
+    check(
+        r#"
+        function put(a, k, prev) {
+            return a.push({k, prev, child: {value: k + 1}});
+        }
+        function build(n) {
+            const a = [];
+            for (let k = 0; k < n; k++) put(a, k, a[k - 1]);
+            return a;
+        }
+        let a;
+        for (let j = 0; j < 160; j++) a = build(80);
+        const tail = a.pop(), first = a[0], saved = a[37];
+        a.length = 0;
+        let link = tail;
+        while (link.prev) link = link.prev;
+        const tagged = [];
+        tagged.extra = true;
+        const count = put(tagged, 3, saved);
+        let calls = 0, captured, failed = false;
+        const intercepted = [];
+        Object.defineProperty(Array.prototype, "0", {
+            configurable: true, set(v) { captured = v; calls++; }
+        });
+        try { put(intercepted, 41, tail); } finally { delete Array.prototype[0]; }
+        try { put(Object.freeze([]), 99, first); } catch (e) { failed = e instanceof TypeError; }
+        [link === first, tail.prev.child.value, count, tagged[0].prev === saved,
+         saved.prev.k, calls, captured.prev === tail, captured.child.value,
+         intercepted.length, 0 in intercepted, failed].join("|")
+        "#,
+        "true|79|1|true|36|1|true|42|1|false|true",
+    );
+}
+
+#[test]
 fn dense_push_keeps_links_and_observes_array_guards() {
     check(
         r#"

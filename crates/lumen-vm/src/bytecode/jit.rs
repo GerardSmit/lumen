@@ -2215,6 +2215,9 @@ pub struct WordMany {
     /// What shows that it only adds them behind the last element of a list the language just made, and
     /// gives how many that then has: `(fb, view, pins, miss)`, as [`WordInlineFn`].
     pub adds: Option<AddsFn>,
+    /// Like [`WordFn::inline`] for a single newly made argument. The new element takes
+    /// the argument's owned reference on success. A miss leaves it with the caller.
+    pub move_one: Option<WordInlineFn>,
 }
 
 pub type ManyFn = unsafe extern "C" fn(*mut u8, u64, *const u64, usize) -> u64;

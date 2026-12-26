@@ -345,7 +345,7 @@ pub(crate) fn word_fn(f: NativeFn) -> Option<WordFn> {
     let (q, entry) = (&QUICK[at], &ENTRIES[at]);
     let Quick { args, least, gives, writes, releases, makes, inline, .. } = *q;
     // One that runs as the native itself takes any number, too.
-    let many = (!matches!(q.run, Run::Own(_))).then_some(WordMany { call: entry.many, adds: None });
+    let many = (!matches!(q.run, Run::Own(_))).then_some(WordMany { call: entry.many, adds: None, move_one: None });
     let wide = (args > 2).then_some(entry.wide);
     Some(WordFn { call: entry.call, inline, args, least, gives, writes, caches: &[], releases, spares_numbers: q.spares_numbers, makes, wide, many, counts: q.counts.map(|_| entry.counts) })
 }
