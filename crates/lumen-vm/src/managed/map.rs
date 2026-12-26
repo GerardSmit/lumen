@@ -43,7 +43,7 @@ unsafe fn allocate<K: Key>(raw: *mut Context, capacity: u32, out: *mut Handle) -
     let Some(ctx) = raw.as_ref() else { return INVALID };
     if capacity as usize > LINEAR_MAX { return ctx.fail(RESOURCE, ALLOCATION); }
     ctx.construct(capacity, size_of::<Entries<K>>(), out, |h| {
-        let map = Entries::<K>::try_linear(capacity as usize).ok_or_else(|| ctx.fail(RESOURCE, ALLOCATION))?;
+        let map = ctx.try_storage(|| Entries::<K>::try_linear(capacity as usize))?;
         let p = inline::storage(h).cast::<Entries<K>>();
         p.write(map);
         Ok(K::wrap(Map(NonNull::new_unchecked(p))))

@@ -858,6 +858,15 @@ class EndToEndTest(unittest.TestCase):
 
 
 class ProgramsTests(unittest.TestCase):
+    def test_macos_host_stack_is_independent_of_other_installed_linkers(self):
+        tools = programs.Toolchain(Path("lumen"), "clang", "runtime.a", "driver.o", Path("."), None, "", {})
+        with mock.patch.object(sys, "platform", "darwin"), mock.patch.object(programs.shutil, "which", return_value="ld.lld"):
+            command = tools.link_command("program.o", "program")
+            self.assertIn("-Wl,-stack_size,0x1000000", command)
+            self.assertNotIn("-fuse-ld=lld", command)
+            tools.wasm = True
+            self.assertNotIn("-Wl,-stack_size,0x1000000", tools.link_command("program.o", "program"))
+
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
         self.root = Path(self._tmp.name)
