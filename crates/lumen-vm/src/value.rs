@@ -361,6 +361,8 @@ pub unsafe trait PackSpec: Sized + 'static {
     const HOLE: u64;
     /// The encoding, for the JIT.
     const LAYOUT: PackLayoutInfo;
+    /// A handle tag common in dense runs. Only a hint: each word is still checked.
+    const RUN_TAG: Option<u64> = None;
 
     /// The word for `value`, taking ownership of its handle.
     fn pack(value: Self::Value) -> u64;
@@ -581,6 +583,8 @@ pub const fn tag_count(tags: &[u8]) -> usize {
 ///         handles: { Str(LStr) = 6 => PACK_STR, Obj(Gc) = 8 => PACK_OBJ },
 ///         // Optional: a faster test equivalent to "the tag is a handle tag".
 ///         is_handle: |bits| { ... },
+///         // Optional: keep one common type's count operation in the dense copy loop.
+///         run_tag: PACK_OBJ,
 ///     }
 /// }
 /// ```
@@ -595,6 +599,7 @@ macro_rules! pack_spec {
             number: $num:ident = $num_tag:literal,
             handles: { $( $h:ident($T:ty) = $h_tag:literal => $h_pack:path ),* $(,)? }
             $(, is_handle: |$b:ident| $is_handle:block )?
+            $(, run_tag: $run_tag:path )?
             $(,)?
         }
     ) => {
@@ -622,6 +627,7 @@ macro_rules! pack_spec {
         unsafe impl $crate::value::PackSpec for $name {
             type Value = $V;
             const HOLE: u64 = $hole;
+            $( const RUN_TAG: Option<u64> = Some($run_tag); )?
             const LAYOUT: $crate::value::PackLayoutInfo = $crate::value::PackLayoutInfo {
                 word_size: 8,
                 payload_mask: $crate::value::PAYLOAD_MASK,

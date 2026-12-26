@@ -26,6 +26,10 @@ pub unsafe trait DenseSlot: Clone {
     fn pack(v: Self::Value) -> Self;
     fn is_hole(&self) -> bool;
     fn needs_drop(&self) -> bool;
+    /// Specialize the start of a run for this kind of handle, if any.
+    fn common_handle(&self) -> bool {
+        false
+    }
 }
 
 // SAFETY: `needs_drop` is false exactly for words that hold no counted handle (see `PackSpec`),
@@ -43,6 +47,10 @@ unsafe impl<P: crate::value::PackSpec> DenseSlot for crate::value::Packed<P> {
     #[inline(always)]
     fn needs_drop(&self) -> bool {
         crate::value::Packed::needs_drop(self)
+    }
+    #[inline(always)]
+    fn common_handle(&self) -> bool {
+        P::RUN_TAG == Some(self.tag())
     }
 }
 
@@ -119,8 +127,13 @@ impl Facts {
 
 /// Drop `len` words at `ptr`, skipping those that hold no handle.
 unsafe fn drop_elems<E: DenseSlot>(ptr: *mut E, len: usize) {
-    for k in 0..len {
-        let p = ptr.add(k);
+    let mut k = 0;
+    while k < len && (*ptr.add(k)).common_handle() {
+        std::ptr::drop_in_place(ptr.add(k));
+        k += 1;
+    }
+    for at in k..len {
+        let p = ptr.add(at);
         if (*p).needs_drop() {
             std::ptr::drop_in_place(p);
         }
@@ -237,12 +250,35 @@ impl<E: DenseSlot> PackedVec<E> {
         self.plain.get()
     }
 
-    /// A copy of elements `start..end`, which the caller proved flat: one `memcpy`.
+    /// A copy of plain elements `start..end`. A known flat run takes one `memcpy`.
     pub fn copy_flat(&self, start: usize, end: usize) -> Self {
         let run = &self[start..end];
         let mut p = Self::with_capacity(run.len());
-        p.append_plain(run, self.flat.get());
+        p.append_run::<false>(run, self.flat.get());
         p
+    }
+
+    /// Clone a dense slice. Do not scan outside the slice to classify the source, or
+    /// classify the same handles again after finding the first one.
+    pub fn copy_plain(&self, start: usize, end: usize) -> Option<Self> {
+        if self.is_none() {
+            return None;
+        }
+        let run = self.get(start..end)?;
+        let copy = if self.plain.get() {
+            self.copy_flat(start, end)
+        } else {
+            let mut copy = Self::with_capacity(run.len());
+            if !copy.append_run::<true>(run, false) {
+                return None;
+            }
+            copy
+        };
+        if run.len() == self.len as usize {
+            self.plain.set(true);
+            self.flat.set(copy.flat.get());
+        }
+        Some(copy)
     }
 
     /// Copies of the elements of `runs`, which have no holes, one run behind the other.
@@ -502,16 +538,17 @@ impl<E: DenseSlot> PackedVec<E> {
 
     /// Append copies of `run`, which has no holes.
     pub fn extend_plain(&mut self, run: &[E]) {
-        self.append_plain(run, false);
+        self.append_run::<false>(run, false);
     }
 
     /// Once the first handle is found the result cannot be flat. Copy the prefix in bulk
-    /// (the entire run for numbers) and let `Clone` alone classify the remaining words.
+    /// (the entire run for numbers). With CHECK, stop before a hole and leave the
+    /// partially initialized copy to its caller to drop.
     #[inline]
-    fn append_plain(&mut self, run: &[E], known_flat: bool) {
-        debug_assert!(run.iter().all(is_plain));
+    fn append_run<const CHECK: bool>(&mut self, run: &[E], known_flat: bool) -> bool {
+        debug_assert!(CHECK || run.iter().all(is_plain));
         if run.is_empty() {
-            return;
+            return true;
         }
         if run.len() > (self.cap - self.len) as usize {
             self.reserve(run.len());
@@ -519,7 +556,7 @@ impl<E: DenseSlot> PackedVec<E> {
         let prefix = if known_flat {
             run.len()
         } else {
-            run.iter().position(E::needs_drop).unwrap_or(run.len())
+            run.iter().position(|p| p.needs_drop() || CHECK && p.is_hole()).unwrap_or(run.len())
         };
         if prefix != 0 {
             // SAFETY: the source borrows a different buffer, the destination has room, and
@@ -529,15 +566,41 @@ impl<E: DenseSlot> PackedVec<E> {
         }
         if prefix < run.len() {
             self.flat.set(false);
-            let start = self.len;
-            let to = self.ptr.wrapping_add(start as usize);
-            for (k, p) in run[prefix..].iter().enumerate() {
-                // SAFETY: the reservation covered the suffix too. Count each clone as it
-                // becomes live so a panic in a later clone still releases it.
-                unsafe { to.add(k).write(p.clone()) };
-                self.len = start + k as u32 + 1;
+            // Publish the new length once, including on an unwind from Clone.
+            struct Added<'a> {
+                len: &'a mut u32,
+                n: usize,
+            }
+            impl Drop for Added<'_> {
+                fn drop(&mut self) {
+                    *self.len += self.n as u32;
+                }
+            }
+            let to = self.ptr.wrapping_add(self.len as usize);
+            let mut added = Added { len: &mut self.len, n: 0 };
+            let mut write = |p: &E| {
+                // SAFETY: one write for each remaining slot in the reservation.
+                unsafe { to.add(added.n).write(p.clone()) };
+                added.n += 1;
+            };
+            // For a run of references of one kind the tag test selects a single
+            // inlined retain. At the first other word finish with the general loop.
+            let mut rest = &run[prefix..];
+            while let Some((p, tail)) = rest.split_first() {
+                if !p.common_handle() || CHECK && p.is_hole() {
+                    break;
+                }
+                write(p);
+                rest = tail;
+            }
+            for p in rest {
+                if CHECK && p.is_hole() {
+                    return false;
+                }
+                write(p);
             }
         }
+        true
     }
 
     pub fn extend(&mut self, items: impl Iterator<Item = E>) {
@@ -781,6 +844,24 @@ pub(crate) mod tests {
         assert_eq!(Rc::strong_count(&o), 3);
         drop(p);
         assert_eq!(Rc::strong_count(&o), 1);
+    }
+
+    #[test]
+    fn copying_a_slice_proves_only_the_requested_range() {
+        let o = Rc::new(());
+        let p = PackedVec::from(vec![Slot::Hole, Slot::Obj(o.clone()), prop(3.0), Slot::Hole]);
+        assert!(p.copy_plain(0, 3).is_none());
+        assert!(p.copy_plain(1, 4).is_none());
+        assert!(p.copy_plain(3, 5).is_none());
+        let copy = p.copy_plain(1, 3).unwrap();
+        assert!(!p.known_plain() && copy.known_plain() && !copy.flat.get());
+        assert_eq!(Rc::strong_count(&o), 3);
+        assert!(p.copy_plain(2, 3).unwrap().flat.get());
+        drop(copy);
+        assert_eq!(Rc::strong_count(&o), 2);
+        let full = PackedVec::from(vec![prop(1.0), prop(2.0)]);
+        assert!(full.copy_plain(0, 2).unwrap().flat.get());
+        assert!(full.known_plain() && full.flat.get());
     }
 
     #[test]

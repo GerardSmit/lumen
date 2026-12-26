@@ -264,6 +264,7 @@ lumen_vm::pack_spec! {
             Obj(Gc) = 11 => PACK_OBJ,
         },
         is_handle: |bits| { bits >= PACK_BIGINT },
+        run_tag: PACK_OBJ,
     }
 }
 
@@ -374,6 +375,25 @@ mod packed_value_tests {
             assert!(obj.try_borrow_mut().is_err());
         }
         assert!(obj.try_borrow_mut().is_ok());
+    }
+
+    #[test]
+    fn packed_runs_count_objects_and_mixed_tails_once() {
+        let obj = Object::new(None);
+        let before = Gc::strong_count(&obj);
+        let mut run: Vec<_> = (0..64).map(|_| PackedValue::pack(Value::Obj(obj.clone()))).collect();
+        run[40] = PackedValue::pack(Value::from_string("other".to_string()));
+        run[41] = PackedValue::pack(Value::Num(7.0));
+        let mut copy = props::PackedVec::copies_of(&[&run[..32], &run[32..]]);
+        assert_eq!(Gc::strong_count(&obj), before + 124);
+        drop(run);
+        assert_eq!(Gc::strong_count(&obj), before + 62);
+        assert!(matches!(copy[40].unpack(), Value::Str(s) if s.as_str() == "other"));
+        assert_eq!(copy[41].as_num(), Some(7.0));
+        copy.truncate(8);
+        assert_eq!(Gc::strong_count(&obj), before + 8);
+        drop(copy);
+        assert_eq!(Gc::strong_count(&obj), before);
     }
 
     #[test]

@@ -348,16 +348,7 @@ impl Props {
         start: usize,
         end: usize,
     ) -> Option<super::PackedVec> {
-        if let Some(pv) = self.elems.packed_vec() {
-            if start <= end && end <= pv.len() && pv.all_flat() {
-                return Some(pv.copy_flat(start, end));
-            }
-        }
-        let run = self.elems.packed_ref()?.get(start..end)?;
-        if !self.elems.packed_known_plain() && run.iter().any(PackedValue::is_hole) {
-            return None;
-        }
-        Some(super::PackedVec::copies_of(&[run]))
+        self.elems.packed_vec()?.copy_plain(start, end)
     }
 
     /// The packed element slice, when this map uses packed storage.
