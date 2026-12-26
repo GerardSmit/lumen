@@ -549,6 +549,8 @@ struct Analysis<'a> {
     parameters: Vec<BTreeMap<u32, Kind>>,
     records: Vec<BTreeMap<u32, Kind>>,
     values: Vec<BTreeSet<u32>>,
+    /// The statics that each function reads. Those are like captured cells whose numbers have [`ir::STATIC`].
+    statics: Vec<BTreeSet<u32>>,
     staged: Vec<Option<(Location<Vec<u8>>, Kind)>>,
     packed: bool,
     globals: BTreeMap<Vec<u8>, u32>,
@@ -823,6 +825,7 @@ impl<'a> Analysis<'a> {
             store_args: ir.functions.iter().map(Self::store_args).collect(),
             records: ir.functions.iter().map(inputs::records).collect(),
             values: ir.functions.iter().map(inputs::values).collect(),
+            statics: ir.functions.iter().map(inputs::statics).collect(),
             ir, flows, facts, acts: vec![], returning: vec![], truth_items: BTreeSet::new(), parameters: ir.functions.iter().map(inputs::parameters).collect(), packed: false,
             staged: ir.functions.iter().map(|f| inputs::staged(ir, f)).collect(),
             candidates: BTreeMap::new(), locals: BTreeMap::new(), callbacks: BTreeMap::new(),
@@ -848,7 +851,7 @@ impl<'a> Analysis<'a> {
         if a.packed && ir.library.methods.iter().any(|&(on, _, id)| on == abi::ON_MAP && id == Intrinsic::MapGet) {
             for (u, f) in ir.functions.iter().enumerate() {
                 inputs::maps(ir, f, &mut a.parameters[u], false);
-                if f.captures != 0 { inputs::maps(ir, f, &mut a.records[u], true); }
+                if f.captures != 0 || !a.statics[u].is_empty() { inputs::maps(ir, f, &mut a.records[u], true); }
             }
         }
         a
@@ -891,7 +894,7 @@ impl<'a> Analysis<'a> {
         for i in &f.code {
             match i.op {
                 Op::SetIndex { on, .. } if on < f.params => { writes.insert(on); }
-                Op::SetIndex { .. } | Op::SetCell { .. } | Op::SetCapturedCell { .. }
+                Op::SetIndex { .. } | Op::SetCell { .. } | Op::SetCapturedCell { .. } | Op::SetStatic { .. }
                 | Op::SetGlobal { .. } | Op::Enter { .. } => return Vec::new(),
                 _ => {}
             }
@@ -1011,6 +1014,8 @@ impl<'a> Analysis<'a> {
             Op::SetCell { cell, src } => Act::SetCell(*cell as u32, *src as u32),
             Op::GetCapturedCell { dst, index } => Act::Upvalue(*dst as u32, *index as u32),
             Op::SetCapturedCell { index, src } => Act::SetUpvalue(*index as u32, *src as u32),
+            Op::GetStatic { dst, index, .. } => Act::Upvalue(*dst as u32, (*index | ir::STATIC) as u32),
+            Op::SetStatic { index, src } => Act::SetUpvalue((*index | ir::STATIC) as u32, *src as u32),
             Op::Closure { dst, function, captures } => {
                 let closure = *dst as u32;
                 return std::iter::once(Act::Func(closure, *function as u32)).chain(captures.iter().enumerate().map(|(n, c)| {
@@ -1126,8 +1131,8 @@ impl<'a> Analysis<'a> {
         let hints = &self.parameters[callee as usize];
         // A proven reference to the same function has no runtime input.
         // Keep its outer key identical to the recursive call's key.
-        let environment = || (0..self.unit(callee).captures)
-            .any(|i| self.upvalues.get(&(callee, i as u32)) != Some(&callee));
+        let environment = || (0..self.unit(callee).captures as u32).chain(self.statics[callee as usize].iter().copied())
+            .any(|i| self.upvalues.get(&(callee, i)) != Some(&callee));
         let project = guess.is_some() && (!hints.is_empty() || environment() || self.staged[callee as usize].is_some());
         let known = |(i, r): (usize, &u32)| match regs.get(r) {
             // A name match predicts a callable, it cannot rule out a
@@ -1166,7 +1171,7 @@ impl<'a> Analysis<'a> {
         // may only borrow this word from its guarded outer caller.
         if self.staged[unit as usize].is_some() { return None; }
         let (mut key, from) = self.key(rules, unit, regs, args, receiver, None)?;
-        key.project = matches!(target, Kind::Child { .. }) && self.unit(unit).captures != 0;
+        key.project = matches!(target, Kind::Child { .. }) && (self.unit(unit).captures != 0 || !self.statics[unit as usize].is_empty());
         if self.logs_stores(&key) { return None; }
         Some((key, from))
     }
@@ -1243,7 +1248,9 @@ impl<'a> Analysis<'a> {
         let mut held = BTreeSet::from([r]);
         probe.insert(r, Kind::Borrowed);
         for at in (start..self.unit(u).code.len()).take(MOST_BETWEEN) {
-            if let Op::GetCapture { dst: to, index } | Op::GetCapturedCell { dst: to, index } = self.unit(u).code[at].op {
+            let op = &self.unit(u).code[at].op;
+            let captured = match *op { Op::GetCapture { dst, index } => Some((dst, index)), _ => op.reads_variable().map(|(dst, index, _)| (dst, index)) };
+            if let Some((to, index)) = captured {
                 let kind = self.captured_input(u, index as u32);
                 held.remove(&(to as u32));
                 put(&mut probe, to as u32, matches!(kind, Kind::Child { .. }).then_some(kind));
@@ -1465,7 +1472,7 @@ impl<'a> Analysis<'a> {
                     let rules = self.ir.rules_at(f, pc);
                     // This projection belongs to the outermost call. The
                     // input pass checks that the parameter is never rebound.
-                    if !project || f.captures != 0 || !rules.has(Rules::DOUBLE_NUMBERS) || rules.has(Rules::FIELD_ROLES)
+                    if !project || f.captures != 0 || !self.statics[u as usize].is_empty() || !rules.has(Rules::DOUBLE_NUMBERS) || rules.has(Rules::FIELD_ROLES)
                     || !view_length(self.ir, f, pc) { return Err(()); }
                     put(regs, *dst, Some(Kind::Num));
                     return Ok(true);
@@ -1711,6 +1718,7 @@ impl<'a> Analysis<'a> {
     fn bindings(&mut self) {
         let mut stores: BTreeMap<Vec<u8>, BTreeSet<Option<u32>>> = BTreeMap::new();
         let mut cells: BTreeMap<CellSite, BTreeSet<Option<u32>>> = BTreeMap::new();
+        let mut fixed: BTreeMap<u32, BTreeSet<Option<u32>>> = BTreeMap::new();
         // Which cell or outer upvalue each captured variable is.
         let mut captures: BTreeMap<(u32, u32), BTreeSet<Result<CellSite, (u32, u32)>>> = BTreeMap::new();
         let mut written: BTreeSet<(u32, u32)> = BTreeSet::new();
@@ -1764,6 +1772,7 @@ impl<'a> Analysis<'a> {
                                 }
                             }
                         },
+                        Act::SetUpvalue(n, v) if *n >= ir::STATIC as u32 => { fixed.entry(*n).or_default().insert(func(v)); }
                         Act::SetUpvalue(n, _) => { written.insert((u, *n)); }
                         Act::Capture { closure, index, from, outer } => {
                             // A value captured as it is cannot change a cell of this function.
@@ -1826,6 +1835,11 @@ impl<'a> Analysis<'a> {
             let values = sites.iter().filter_map(|site| cells.get(site)).flatten().copied().collect();
             Some((at, candidate(&values)?))
         }).collect();
+        for (u, reads) in self.statics.iter().enumerate() {
+            for n in reads {
+                if let Some(target) = fixed.get(n).and_then(candidate) { self.candidates.insert((u as u32, *n), target); }
+            }
+        }
         // A variable written through any closure has an unknown value.
         let poisoned: BTreeSet<CellSite> = written.iter().flat_map(|&at| sources(at).0).collect();
         self.stable = cells.iter().filter(|(site, values)| {
@@ -1954,6 +1968,12 @@ pub(super) fn define(build: &mut Build<'_>) -> Result<(Sites, Vec<Plan>), String
     }
     a.methods.retain(|name, _| !shared.contains(name));
     a.bindings();
+    for u in 0..units {
+        for &n in &a.statics[u] {
+            let never_empty = build.settled.cell(u, n as usize).is_some_and(|c| !c.hole);
+            if let Some(target) = build.settled.capture(u, n as usize).filter(|_| never_empty) { a.upvalues.insert((u as u32, n), target as u32); }
+        }
+    }
     if std::env::var_os("LUMEN_VM_JIT_LOG").is_some() {
         for (&(unit, index), target) in &a.candidates {
             eprintln!("[llvm] capture hint {unit}.{index} = {target}");

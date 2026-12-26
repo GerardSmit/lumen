@@ -80,7 +80,7 @@ fn callback(
     let named = method && arity == 1 && a.named_read(a.ir.function_rules(f))
         && inputs::indexed_by(f, 0);
     let item = if named { Kind::KeyWord } else { Kind::Num };
-    let key = Key { unit, project: f.captures != 0, args: vec![Some(item); arity] };
+    let key = Key { unit, project: f.captures != 0 || !a.statics[unit as usize].is_empty(), args: vec![Some(item); arity] };
     Some(Request { reg: reg as u32, key, result, keep })
 }
 

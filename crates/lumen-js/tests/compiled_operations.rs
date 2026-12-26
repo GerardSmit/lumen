@@ -80,6 +80,13 @@ fn changed_library() {
 
 /// The program is also one of those that are compiled ahead of time.
 #[test]
+fn single_variables() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/single_variables.js");
+    check("single_variables", program, include_str!("fixtures/compiled/single_variables.txt"));
+}
+
+/// The program is also one of those that are compiled ahead of time.
+#[test]
 fn converted_arguments() {
     let program = include_str!("../../../examples/console-gc/programs/javascript/converted_arguments.js");
     check("converted_arguments", program, include_str!("fixtures/compiled/converted_arguments.txt"));

@@ -11,7 +11,7 @@
 //! give that constant, and only of a cell nobody sees NIL in are the types of what is stored all there is to read.
 //!
 //! This holds for a module that is whole: nothing else makes closures of its functions or looks into them.
-use super::{Capture, Const, FuncId, Function, Intrinsic, Module, Op, Reg};
+use super::{Capture, Const, FuncId, Function, Intrinsic, Module, Op, Reg, STATIC};
 use crate::aot_abi::dynamic as abi;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -47,7 +47,7 @@ enum Stored { Nil, Hole, Value(Held) }
 struct Gaps { nil: bool, hole: bool }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum Place { Capture(FuncId, usize), Register(FuncId, Reg) }
+enum Place { Capture(FuncId, usize), Register(FuncId, Reg), Static(usize) }
 
 #[derive(Default)]
 struct Variables {
@@ -132,7 +132,12 @@ pub struct Cell {
     pub hole: bool,
 }
 
-/// What captured variables hold: `functions[f][i]` for the capture `i` of the function `f`.
+/// What is known of a static, as the methods of [`Settled`] tell it.
+#[derive(Default, Clone, Debug)]
+struct Fixed { function: Option<FuncId>, constant: Option<Const>, cell: Option<Cell> }
+
+/// What captured variables hold: `functions[f][i]` for the capture `i` of the function `f`. The methods that take the
+/// number of a capture also take that of a static, with [`STATIC`], for any function.
 #[derive(Default, Clone, Debug)]
 pub struct Settled {
     functions: Vec<Vec<Option<FuncId>>>,
@@ -143,6 +148,11 @@ pub struct Settled {
     certain: BTreeSet<(FuncId, usize)>,
     /// The operations that empty a cell.
     empties: BTreeSet<(FuncId, usize)>,
+    /// Those that make one which nobody ever sees empty.
+    filled: BTreeSet<(FuncId, usize)>,
+    /// The variables that only the operations on variables touch, by the places of their cells.
+    shared: BTreeMap<Place, usize>,
+    statics: Vec<Fixed>,
     /// The functions of which only [`Op::Closure`] makes closures.
     sealed: Vec<bool>,
     /// How many numbers [`Cell::variable`] has.
@@ -151,7 +161,20 @@ pub struct Settled {
 
 impl Settled {
     /// The function that the capture `index` of `f` holds once it is set.
-    pub fn capture(&self, f: FuncId, index: usize) -> Option<FuncId> { *self.functions.get(f)?.get(index)? }
+    pub fn capture(&self, f: FuncId, index: usize) -> Option<FuncId> {
+        if let Some(fixed) = self.fixed(index) { return fixed.function; }
+        *self.functions.get(f)?.get(index)?
+    }
+
+    fn fixed(&self, index: usize) -> Option<&Fixed> { self.statics.get(index.checked_sub(STATIC)?) }
+
+    /// The variable whose cell the capture `index` of `f` is, or that in the register `r` of `f`, when no operation
+    /// but those on variables touches it. It can still be found empty.
+    pub fn shared(&self, f: FuncId, index: usize) -> Option<usize> { self.shared.get(&Place::Capture(f, index)).copied() }
+    pub fn shared_register(&self, f: FuncId, r: Reg) -> Option<usize> { self.shared.get(&Place::Register(f, r)).copied() }
+
+    /// Whether nobody sees the cell that the operation at `pc` of `f` makes before something is stored in it.
+    pub fn filled(&self, f: FuncId, pc: usize) -> bool { self.filled.contains(&(f, pc)) }
 
     /// The function that the cell in the register `r` of `f` holds once it is set, or the register itself where
     /// closures capture its value.
@@ -161,10 +184,16 @@ impl Settled {
     pub fn certain(&self, f: FuncId, index: usize) -> bool { self.certain.contains(&(f, index)) }
 
     /// The constant that the capture `index` of `f` holds once it is set.
-    pub fn constant(&self, f: FuncId, index: usize) -> Option<&Const> { self.constants.get(&(f, index)) }
+    pub fn constant(&self, f: FuncId, index: usize) -> Option<&Const> {
+        if let Some(fixed) = self.fixed(index) { return fixed.constant.as_ref(); }
+        self.constants.get(&(f, index))
+    }
 
     /// The cell that the capture `index` of `f` is, when all that is stored in it is known.
-    pub fn cell(&self, f: FuncId, index: usize) -> Option<Cell> { self.cells.get(&(f, index)).copied() }
+    pub fn cell(&self, f: FuncId, index: usize) -> Option<Cell> {
+        if let Some(fixed) = self.fixed(index) { return fixed.cell; }
+        self.cells.get(&(f, index)).copied()
+    }
 
     /// The cell in the register `r` of `f`, when closures capture it and all that is stored in it is known.
     pub fn cell_register(&self, f: FuncId, r: Reg) -> Option<Cell> { self.cell_registers.get(&(f, r)).copied() }
@@ -287,7 +316,7 @@ fn stored(f: &Function, jumped: &[bool], pc: usize, mut src: Reg) -> Stored {
 pub fn module(m: &Module) -> Settled {
     if m.mentions_intrinsic(|id| id == Intrinsic::FunctionParts) { return Settled::default(); }
     let mut all = Variables::default();
-    let mut empties = BTreeSet::new();
+    let (mut empties, mut never) = (BTreeSet::new(), BTreeSet::new());
     // Those that something else makes closures of.
     let mut open: Vec<FuncId> = m.init.iter().copied().chain(m.exports.iter().map(|e| e.1)).collect();
     for (id, f) in m.functions.iter().enumerate() {
@@ -305,6 +334,7 @@ pub fn module(m: &Module) -> Settled {
         for i in &f.code { if let Op::CaptureOf { dst, cell: true, .. } = i.op { captured.insert(dst, true); } }
         for (&r, &cell) in &captured { all.uses(Place::Register(id, r), cell); }
         let start = if captured.values().any(|&cell| cell) { Start::of(f, &jumped) } else { Start::default() };
+        never.extend(start.filled.iter().map(|&pc| (id, pc)));
         for h in f.frame_handler.iter().map(|h| h.value).chain(f.code.iter().filter_map(|i| match i.op { Op::Enter { value, .. } => Some(value), _ => None })) {
             if captured.contains_key(&h) { all.open(Place::Register(id, h)); }
         }
@@ -358,6 +388,17 @@ pub fn module(m: &Module) -> Settled {
                     all.store(Place::Capture(id, *index), what);
                     if cell(src) { all.open(Place::Register(id, *src)); }
                 }
+                Op::SetStatic { index, src } => {
+                    all.uses(Place::Static(*index), true);
+                    let what = stored(f, &jumped, pc, *src);
+                    if !matches!(what, Stored::Value(_)) { empties.insert((id, pc)); }
+                    all.store(Place::Static(*index), what);
+                    if cell(src) { all.open(Place::Register(id, *src)); }
+                }
+                Op::GetStatic { dst, index, .. } => {
+                    all.uses(Place::Static(*index), true);
+                    if captured.contains_key(dst) { all.open(Place::Register(id, *dst)); }
+                }
                 Op::GetCapturedCell { dst, index } | Op::GetCapture { dst, index } => {
                     all.uses(Place::Capture(id, *index), matches!(i.op, Op::GetCapturedCell { .. }));
                     if captured.contains_key(dst) { all.open(Place::Register(id, *dst)); }
@@ -383,17 +424,19 @@ pub fn module(m: &Module) -> Settled {
         for i in 0..m.functions[id].captures { all.open(Place::Capture(id, i)); }
     }
     let mut out = Settled {
-        functions: m.functions.iter().map(|f| vec![None; f.captures]).collect(), empties, sealed, variables: all.parents.len(), ..Settled::default()
+        functions: m.functions.iter().map(|f| vec![None; f.captures]).collect(), empties, filled: never, sealed, statics: vec![Fixed::default(); m.statics], variables: all.parents.len(), ..Settled::default()
     };
     for p in all.places.keys().copied().collect::<Vec<_>>() {
         let at = all.of(p);
         // Whoever has the cell itself can store in it.
         if all.uses[at] == [true; 2] { continue; }
+        if all.uses[at] == [false, true] && !all.open[at] { out.shared.insert(p, at); }
         if all.uses[at] == [false, true] && !all.open[at] && !all.gaps[at].nil {
             let cell = Cell { variable: at, hole: all.gaps[at].hole };
             match p {
                 Place::Capture(f, i) => { out.cells.insert((f, i), cell); }
                 Place::Register(f, r) => { out.cell_registers.insert((f, r), cell); }
+                Place::Static(i) => if let Some(fixed) = out.statics.get_mut(i) { fixed.cell = Some(cell); },
             }
         }
         if all.uses[at] == [true, false] && !all.open[at] && !all.gaps[at].nil && !all.gaps[at].hole {
@@ -403,6 +446,8 @@ pub fn module(m: &Module) -> Settled {
             (Held::One(g), Place::Capture(f, i)) => if let Some(slot) = out.functions[f].get_mut(i) { *slot = Some(*g); },
             (Held::One(g), Place::Register(f, r)) => { out.registers.insert((f, r), *g); }
             (Held::Value(c), Place::Capture(f, i)) => { out.constants.insert((f, i), c.clone()); }
+            (Held::One(g), Place::Static(i)) => if let Some(fixed) = out.statics.get_mut(i) { fixed.function = Some(*g); },
+            (Held::Value(c), Place::Static(i)) => if let Some(fixed) = out.statics.get_mut(i) { fixed.constant = Some(c.clone()); },
             _ => {}
         }
     }

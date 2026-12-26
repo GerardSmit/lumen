@@ -73,6 +73,8 @@ fn root(f: &ir::Function, enters: &BTreeSet<usize>, pc: usize, r: u32) -> Root {
         match *op {
             Op::Copy { dst, src } if dst == r => { r = src; continue; }
             Op::GetCapture { dst, index } if dst == r => return Root::Capture(index as u32),
+            // Looked at before it has a value, it is no container yet.
+            Op::GetStatic { dst, index, once: true, .. } if dst == r => return Root::Capture((index | ir::STATIC) as u32),
             _ => {}
         }
         let mut written = false;

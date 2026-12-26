@@ -364,6 +364,7 @@ pub(super) fn pure(op: &Op, rules: Rules, types: &Types, pc: usize) -> bool {
         | Op::Instance { .. } | Op::FindAccessor { .. } | Op::HasAccessor { .. } | Op::FindInitializer { .. } => true,
         Op::Varargs { results: Results::To { .. } } => true,
         Op::GetGlobal { optional, .. } => *optional,
+        Op::GetStatic { unset, .. } => *unset,
         Op::New { kind, .. } | Op::NewSized { kind, .. } => matches!(*kind, abi::LIST | abi::TUPLE),
         Op::Binary { op: a, lhs, rhs, .. } => {
             let y = match rhs { Operand::Reg(r) => ty(r), Operand::Const(k) => infer::const_type(k).unwrap_or(Type::Any) };

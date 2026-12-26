@@ -71,6 +71,7 @@ fn function(m: &Module, f: &Function) -> Result<(), String> {
             Op::Binary { rhs: Operand::Const(c @ Const::Value(_)), .. } => return wrong(format!("an instance as an operand: {c:?}")),
             Op::GetCapture { index, .. } | Op::GetCapturedCell { index, .. } | Op::SetCapturedCell { index, .. } if *index >= f.captures =>
                 return wrong(format!("capture {index} of {}", f.captures)),
+            Op::GetStatic { index, .. } | Op::SetStatic { index, .. } if *index >= m.statics => return wrong(format!("static {index} of {}", m.statics)),
             Op::Closure { function, captures, .. } => {
                 let Some(target) = m.functions.get(*function) else { return wrong(format!("missing function {function}")) };
                 if captures.len() > target.captures { return wrong(format!("{} captures for the {} of {}", captures.len(), target.captures, target.name)); }

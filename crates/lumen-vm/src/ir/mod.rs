@@ -47,6 +47,8 @@ pub(crate) mod resolve;
 pub(crate) mod scalars;
 pub mod settled;
 pub mod sharing;
+#[cfg(feature = "aot-dynamic-lowering")]
+pub(crate) mod statics;
 mod spaces;
 mod specialize;
 mod bodies;
@@ -61,6 +63,7 @@ pub use exits::{Cleanup, Ending};
 pub use flow::{successors, Flow, Handler, Node};
 pub use opt::fold_binary;
 pub use crate::kind::Kinds;
+pub(crate) use op::STATIC;
 pub use op::{attempted, Args, Arith, Capture, Compare, Members, Narrow, Op, Operand, Over, Private, Results, Spread};
 
 use crate::aot_abi::dynamic as abi;
@@ -401,6 +404,9 @@ pub struct Module {
     pub library: Library,
     /// The classes whose fields are known.
     pub layouts: Vec<Layout>,
+    /// How many variables have one place in the whole run, which every function reads and stores in without
+    /// capturing it. They hold HOLE at first. See `ir/statics.rs`.
+    pub statics: usize,
 }
 
 /// Call `run` with every function, on more threads when there is much code.

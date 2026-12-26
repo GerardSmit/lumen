@@ -67,6 +67,7 @@ impl Root {
                 ].into_iter().any(field) {
                     Root::Number
                 } else {
+                    // Statics are no registers of the body either.
                     Root::Record
                 }
             }
@@ -132,8 +133,12 @@ pub(super) fn classify(f: &mut Function) {
     let accesses: Vec<_> = f.layout.iter().flat_map(|b| f.blocks[b.index()].insts.iter().copied()).filter_map(|i| {
         let (InstData::Load { addr, .. } | InstData::Store { addr, .. }) = f.inst(i) else { return None };
         let root = roots[f.resolve(*addr).index()];
-        // The context has the same records as long as its program runs.
-        let fixed = matches!(f.inst(i), InstData::Load { offset: 0, .. }) && root == Root::Context;
+        // The context has the same records as long as its program runs, and the statics stay where they are.
+        let fixed = match f.inst(i) {
+            InstData::Load { offset, .. } => root == Root::Context && *offset == 0
+                || root == Root::Stack && *offset == offset_of!(abi::CallStack, statics) as i32,
+            _ => false,
+        };
         root.class().map(|class| (i, class, fixed))
     }).collect();
     for (i, class, fixed) in accesses {

@@ -775,6 +775,8 @@ impl Lower<'_, '_, '_> {
         &mut self, root: Environment<'_>, children: &[Value], parent: Option<u32>,
         index: u32, by_value: bool, slow: Block,
     ) -> Result<Value, String> {
+        // Whoever reads it finds it there.
+        if index >= ir::STATIC as u32 { return Ok(self.static_word(index)); }
         let data = match (parent, root) {
             (Some(p), _) => *children.get(p as usize).ok_or("missing enclosing closure guard")?,
             (None, Environment::Unused) => return Err("unverified closure projection".into()),
@@ -2321,7 +2323,15 @@ impl Lower<'_, '_, '_> {
 
     /// The address of capture `index` of the running function, when it has captures. Otherwise
     /// control goes to `slow`.
+    /// The word of a static, whose number has [`ir::STATIC`].
+    fn static_word(&mut self, index: u32) -> Value {
+        let stack = self.b.load(MemKind::I64, self.ctx, 0);
+        let first = self.b.load(MemKind::I64, stack, std::mem::offset_of!(abi::CallStack, statics) as i32);
+        borrowed::word(&mut self.b, first, index - ir::STATIC as u32)
+    }
+
     fn capture(&mut self, index: u32, slow: Block) -> Value {
+        if index >= ir::STATIC as u32 { return self.static_word(index); }
         if let Some(data) = self.environment {
             let zero = self.b.iconst(Type::I64, 0);
             let some = self.b.icmp(IntCC::Ne, data, zero);
@@ -2339,7 +2349,9 @@ impl Lower<'_, '_, '_> {
 
     /// The address of the word in the cell that is the capture `index` of the running function. Otherwise
     /// control goes to `slow`.
+    /// The word of a captured variable, or of a static by its number with [`ir::STATIC`].
     fn captured_cell(&mut self, index: u32, slow: Block) -> Value {
+        if index >= ir::STATIC as u32 { return self.static_word(index); }
         if let Some(&at) = self.cells.get(&index) {
             let zero = self.b.iconst(Type::I64, 0);
             let some = self.b.icmp(IntCC::Ne, at, zero);
@@ -2502,15 +2514,32 @@ impl Lower<'_, '_, '_> {
 
     /// The cell capture `index` of the running function holds `= src`: a bool or number replaces
     /// one in place, and the service does anything else.
+    fn get_static(&mut self, dst: u32, index: u32, unset: bool) -> Result<(), String> {
+        let (service, given) = (Service::GetStatic, u32::from(unset));
+        if self.cold() { return self.call(service, dst, index, given, 0); }
+        let at = self.static_word(index | ir::STATIC as u32);
+        if let Some(tag) = self.cell_tag(index | ir::STATIC as u32) {
+            let bits = self.b.load(MemKind::I64, at, abi::BITS_OFFSET as i32);
+            return self.store(dst, tag, MemKind::I64, bits);
+        }
+        self.nested_read(dst, at)?;
+        if unset { return self.read_slot(dst, at, None, None); }
+        let slow = self.b.create_block();
+        self.read_slot(dst, at, None, Some(slow))?;
+        self.or(slow, |l| l.call(service, dst, index, given, 0))
+    }
+
+    /// Store in a captured cell, or in a static by its number with [`ir::STATIC`].
     fn set_captured_cell(&mut self, src: u32, index: u32) -> Result<(), String> {
-        if self.cold() { return self.call(Service::SetUpvalueCell, src, index, 0, 0); }
+        let (service, number) = if index >= ir::STATIC as u32 { (Service::SetStatic, index - ir::STATIC as u32) } else { (Service::SetUpvalueCell, index) };
+        if self.cold() { return self.call(service, src, number, 0, 0); }
         let slow = self.b.create_block();
         let at = self.captured_cell(index, slow);
         match self.cell_tag(index) {
             Some(tag) if self.tag_of(src) == Some(tag) => copy_word(&mut self.b, self.base, (src * abi::WORD_BYTES) as i32, at, 0),
             _ => self.replace_word(src, at, slow),
         }
-        self.or(slow, |l| l.call(Service::SetUpvalueCell, src, index, 0, 0))
+        self.or(slow, |l| l.call(service, src, number, 0, 0))
     }
 
     /// The tag of all that is in the cell that the capture `index` is, when that is known and no reference.
@@ -3542,6 +3571,8 @@ impl Lower<'_, '_, '_> {
             Op::IsClosure { dst, src, function } => self.is_closure(r(dst), r(src), r(function))?,
             Op::CaptureOf { dst, closure, index, .. } => self.capture_of(r(dst), r(closure), r(index))?,
             Op::SetCapturedCell { index, src } => self.set_captured_cell(r(src), r(index))?,
+            Op::GetStatic { dst, index, unset, .. } => self.get_static(r(dst), r(index), *unset)?,
+            Op::SetStatic { index, src } => self.set_captured_cell(r(src), r(index) | ir::STATIC as u32)?,
             Op::Closure { dst, function, captures } => {
                 if self.overlay.is_none() && !self.cold() {
                     if let Some(plan) = self.scans.get(&self.pc).cloned() { self.projected_scan(&plan)?; }
@@ -3945,7 +3976,7 @@ fn exhausted_items(b: &mut FunctionBuilder<'_>, view: Value, index: Value) -> Va
 fn following_field(f: &ir::Function, pc: usize, ends: &ir::live::Ends) -> Option<(usize, u32)> {
     let dst = match f.code[pc].op {
         Op::GetField { dst, called: false, .. } | Op::GetIndex { dst, .. } | Op::GetCapture { dst, .. } | Op::GetCapturedCell { dst, .. }
-        | Op::GetGlobal { dst, .. } => dst,
+        | Op::GetStatic { dst, .. } | Op::GetGlobal { dst, .. } => dst,
         _ => return None,
     };
     let optional = matches!(f.code.get(pc + 1)?.op, Op::BranchNil { test, when: true, .. } if test == dst);

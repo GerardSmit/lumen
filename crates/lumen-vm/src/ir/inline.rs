@@ -267,7 +267,7 @@ pub(super) fn holes(f: &Function) -> Vec<bool> {
     if f.traits.marks_missing { out[f.required..f.params].fill(true); }
     for i in &f.code {
         match i.op {
-            Op::Const { dst, value: Const::Hole } | Op::GetCell { dst, unset: true, .. } | Op::GetCapture { dst, .. }
+            Op::Const { dst, value: Const::Hole } | Op::GetCell { dst, unset: true, .. } | Op::GetStatic { dst, unset: true, .. } | Op::GetCapture { dst, .. }
             | Op::CaptureOf { dst, cell: false, .. } => out[dst] = true,
             Op::Method { dst, .. } => out[dst + 1] = true,
             _ => {}

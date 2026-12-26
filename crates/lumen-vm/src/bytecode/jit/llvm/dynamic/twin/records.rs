@@ -263,7 +263,7 @@ impl Pack {
             let at = start - 1;
             let dst = match f.code[at].op {
                 Op::Copy { dst, .. } => dst,
-                Op::GetCapture { dst, .. } | Op::GetCapturedCell { dst, .. }
+                Op::GetCapture { dst, .. } | Op::GetCapturedCell { dst, .. } | Op::GetStatic { dst, .. }
                 | Op::Const { dst, value: Const::Nil } if prefix != Prefix::Copies => dst,
                 _ => break,
             };
@@ -290,6 +290,10 @@ impl Pack {
                 Op::GetCapture { dst, index } | Op::GetCapturedCell { dst, index } if !loaded => {
                     let by_value = matches!(inst.op, Op::GetCapture { .. });
                     writes.insert(dst as u32, Argument::Capture { index: index as u32, by_value });
+                    loaded = true;
+                }
+                Op::GetStatic { dst, index, .. } if !loaded => {
+                    writes.insert(dst as u32, Argument::Capture { index: (index | ir::STATIC) as u32, by_value: false });
                     loaded = true;
                 }
                 Op::Const { dst, value: Const::Nil } => { writes.insert(dst as u32, Argument::Nil); }
@@ -391,6 +395,7 @@ fn calculation(
     let (dst, step) = match op {
         Op::GetCapture { dst, index } | Op::GetCapturedCell { dst, index } =>
             (*dst, Derived::Capture { index: *index as u32, by_value: matches!(op, Op::GetCapture { .. }) }),
+        Op::GetStatic { dst, index, .. } => (*dst, Derived::Capture { index: (*index | ir::STATIC) as u32, by_value: false }),
         Op::Const { dst, value: Const::Num(x) } => (*dst, Derived::Constant(*x)),
         Op::Binary { dst, op, lhs, rhs, in_place: false } => {
             let op = op.number()?;
@@ -511,7 +516,7 @@ impl Unpack {
                     let source = *writes.get(&(*src as u32))?;
                     writes.insert(*dst as u32, source);
                 }
-                Op::GetCapture { .. } | Op::GetCapturedCell { .. } | Op::Const { .. } | Op::Binary { .. } => {
+                Op::GetCapture { .. } | Op::GetCapturedCell { .. } | Op::GetStatic { .. } | Op::Const { .. } | Op::Binary { .. } => {
                     let (dst, column) = calculation(op, m.rules_at(f, next), width, &mut derived,
                         |r, _| *writes.get(&r)?)?;
                     writes.insert(dst, Some(column));

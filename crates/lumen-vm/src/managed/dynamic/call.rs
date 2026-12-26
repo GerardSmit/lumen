@@ -1970,6 +1970,18 @@ service! {
     fn lumen_d1_set_upvalue_cell(ctx, r, a, b, c, imm) {
         ctx.write_cell(&ctx.upvalue(b)?, r.get(a))
     }
+    fn lumen_d1_get_static(ctx, r, a, b, c, imm) {
+        // SAFETY: the compiler only names statics of the program, and no reference to one is kept.
+        let v = unsafe { (*ctx.slot(b as usize)).clone() };
+        if c == 0 && v.tag() == abi::HOLE { return ctx.raise(abi::MISSING_NAME); }
+        r.set(a, v);
+        Ok(())
+    }
+    fn lumen_d1_set_static(ctx, r, a, b, c, imm) {
+        // SAFETY: as above. What was there goes when the new value is in its place.
+        drop(unsafe { mem::replace(&mut *ctx.slot(b as usize), r.get(a)) });
+        Ok(())
+    }
     fn lumen_d1_closure(ctx, r, a, b, c, imm) {
         let v = ctx.new_closure(imm)?;
         r.set(a, v);

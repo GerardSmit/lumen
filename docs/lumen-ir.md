@@ -92,7 +92,7 @@ Branch targets are positions in `code`. While a function is written, they are la
 | Family | Operations |
 |---|---|
 | Values | `Const` `Copy` `Clear` |
-| Shared variables | `NewCell` `GetCell` `SetCell` `GetCapture` `GetCapturedCell` `SetCapturedCell` `Closure` |
+| Shared variables | `NewCell` `GetCell` `SetCell` `GetCapture` `GetCapturedCell` `SetCapturedCell` `GetStatic` `SetStatic` `Closure` |
 | Globals | `GetGlobal` `SetGlobal` |
 | Arithmetic | `Binary` `Negate` `Invert` `Truth` `Compare` `IsKind` `RunsNative` `Convert` `Increment` `Length` `Concat` `Format` |
 | Access | `GetIndex` `SetIndex` `GetField` `SetField` `GetPath` `GetHostField` `GetPrivate` `SetPrivate` `Method` `Delete` `Contains` `GetSlice` `SetSlice` `GetParent` `Define` `Accessor` |
@@ -649,6 +649,15 @@ its frame would have let go of is cleared at the end. A captured variable is tha
 same one. A variable that exists once in the whole program is captured by the caller too. Others are read out of
 the closure with `Op::CaptureOf`. Functions that look at their call, suspend, call themselves, or whose frames an
 exception shows stay calls. `ir/splice.rs` writes copied bodies, for `ir/generators.rs` too.
+
+`ir/statics.rs` runs behind that, for native output. A variable whose cell is made once in a whole run gets a *static* in
+its place: one of the `Module::statics` words that the program has beside its registers, which `GetStatic` and `SetStatic`
+name by number. No function captures such a variable, so closures get smaller or capture nothing. The code that runs
+once is that of `init`, and of a function whose only closure such code makes and calls at once. A static holds HOLE
+until something is stored in it. A read reports that, unless it is `unset`, which the pass also writes where nobody can
+find the variable without a value. `once` on a read says that every later read finds the same, so that one can stand
+for all. Each open program has its own statics, which keep what they hold until it ends. Bytecode has none. The
+analyses number them with captured cells (`STATIC`), so what holds for one holds for the other.
 
 `ir/scalars.rs` runs after each of these rounds and once more before `Module::fit`. A table with fixed names, a list of a
 fixed length, a closure or a cell that a function makes and that only operations on known parts of it use is
