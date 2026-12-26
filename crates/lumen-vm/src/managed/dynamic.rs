@@ -1090,7 +1090,7 @@ impl Context {
     /// An exhausted budget. Handlers of the program never see it.
     pub(super) fn exhausted<T>(&self) -> Res<T> {
         // A failed resize may hold a mutable table borrow. Do not collect in error handling.
-        self.collect_at.set(0);
+        self.heap.set_due(0);
         Err(self.fail(RESOURCE, ALLOCATION))
     }
     /// A single request, for `what`, that no budget covers. Nothing was allocated for it yet.
@@ -1125,7 +1125,6 @@ impl Context {
         });
         self.pace.set((bytes, live.max(floor)));
     }
-    /// Allocate under the context's budget. Collects once when it is reached.
     /// What is remembered about a text that is a constant of the module, with its index.
     #[inline]
     pub(super) fn name_hint(&self, name: &Value) -> Option<(u32, &NameHint)> {

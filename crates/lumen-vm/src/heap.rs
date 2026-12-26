@@ -1413,9 +1413,8 @@ impl RealmCounters {
     /// How many objects are alive.
     #[inline(always)]
     pub fn live(&self) -> i64 {
-        self.due.get() - self.left.get()
+        self.due.get() - self.left()
     }
-    #[cfg(feature = "hosted")]
     #[inline(always)]
     pub(crate) fn left(&self) -> i64 {
         self.left.get()
@@ -1424,7 +1423,7 @@ impl RealmCounters {
     fn add_live(&self, more: i64) {
         self.left.set(self.left.get() - more);
     }
-    #[cfg(feature = "hosted")]
+    #[cfg(any(feature = "hosted", feature = "aot-managed"))]
     fn set_due(&self, due: i64) {
         self.left.set(due - self.live());
         self.due.set(due);
@@ -1609,7 +1608,7 @@ impl<T: GcPayload> Heap<T> {
         self.counters.due.get()
     }
 
-    #[cfg(feature = "hosted")]
+    #[cfg(any(feature = "hosted", feature = "aot-managed"))]
     pub(crate) fn set_due(&self, live: i64) {
         self.counters.set_due(live);
     }

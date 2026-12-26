@@ -169,9 +169,6 @@ pub struct Context {
     heap: Heap<Payload>,
     // Boxes point back to heap. Never form &mut Context with live boxes.
     workspace: RefCell<Workspace<Payload>>,
-    /// Net live slots include those taken directly by compiled code. Zero means
-    /// a collection was deferred until the next safe reservation.
-    collect_at: Cell<i64>,
     #[cfg(any(feature = "aot-array", feature = "aot-record", feature = "aot-string", feature = "aot-table"))]
     limits: (u32, usize),
     /// Only dynamic objects get the allowance for tables and captures stored in the slot.
@@ -250,14 +247,13 @@ impl Context {
     #[inline]
     fn reserve_slot<T>(&self, mut take: impl FnMut() -> Result<T, crate::heap::SlabError>) -> Result<T, u32> {
         if self.owners.get() == u32::MAX { return Err(self.fail(RESOURCE, ALLOCATION)); }
-        let live = self.heap.live_objects();
-        let limit = i64::from(self.limits.0);
-        let attempt = (live < self.collect_at.get().min(limit)).then(&mut take);
+        // Compiled allocations consume the same countdown when taking a free slot directly.
+        let attempt = (self.heap.counters().left() > 0).then(&mut take);
         let slot = match attempt {
             Some(Ok(slot)) => slot,
             pressure => {
                 let collected = self.collect_for_allocation();
-                if (!collected && pressure.is_some()) || self.heap.live_objects() >= limit {
+                if (!collected && pressure.is_some()) || self.heap.live_objects() >= i64::from(self.limits.0) {
                     return Err(self.fail(RESOURCE, ALLOCATION));
                 }
                 if matches!(pressure, Some(Err(crate::heap::SlabError::OutOfMemory))) {
@@ -281,7 +277,7 @@ impl Context {
         let mut borrowed = false;
         self.heap.for_each_live_gc(|node| borrowed |= node.is_borrowed());
         if borrowed || self.collect_cycles(true) != OK {
-            self.collect_at.set(0);
+            self.heap.set_due(0);
             return false;
         }
         true
@@ -355,8 +351,11 @@ impl Context {
         };
         match result {
             Ok(_) => {
-                let live = self.heap.live_objects();
-                self.collect_at.set(live + live.max(Self::MIN_GROWTH));
+                #[cfg(any(feature = "aot-array", feature = "aot-record", feature = "aot-string", feature = "aot-table"))]
+                {
+                    let live = self.heap.live_objects();
+                    self.heap.set_due((live + live.max(Self::MIN_GROWTH)).min(i64::from(self.limits.0)));
+                }
                 OK
             }
             Err(_) => self.fail(RESOURCE, ALLOCATION),
@@ -373,9 +372,9 @@ pub extern "C" fn lumen_v1_context_new(max_live: u32, max_chunks: u32) -> *mut C
         else { return ptr::null_mut() };
     // SAFETY: no allocations occur in this heap until its context is boxed.
     let Ok(heap) = (unsafe { Heap::for_embedding() }) else { return ptr::null_mut() };
+    heap.set_due(Context::MIN_GROWTH.min(i64::from(max_live)));
     inline::try_box(Context {
         heap, workspace: RefCell::new(workspace),
-        collect_at: Cell::new(Context::MIN_GROWTH),
         #[cfg(any(feature = "aot-array", feature = "aot-record", feature = "aot-string", feature = "aot-table"))]
         limits: (max_live, _slab_budget),
         #[cfg(feature = "aot-dynamic")]
