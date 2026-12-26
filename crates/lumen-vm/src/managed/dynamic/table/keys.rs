@@ -141,6 +141,10 @@ impl Context {
         Ok((hash, None))
     }
 
+    fn t_identity_key(&self, key: &Value) -> bool {
+        !self.keying_enabled() && matches!(key.table_kind(), Some(abi::OBJECT | abi::CLASS))
+    }
+
     /// A positive raw map hit for a key hashed solely by identity. No
     /// conversion, array index, structural comparison or user hash can
     /// participate. A weak map also reads its current entry every time.
@@ -152,8 +156,7 @@ impl Context {
     pub(in crate::managed::dynamic) fn t_read_identity<T>(
         &self, on: &Value, key: &Value, read: impl FnOnce(&Value) -> T,
     ) -> Option<T> {
-        if key.tag() != abi::REF || self.keying_enabled()
-            || !matches!(key.table_kind(), Some(abi::OBJECT | abi::CLASS)) { return None; }
+        if key.tag() != abi::REF || !self.t_identity_key(key) { return None; }
         let hash = super::super::arith::mix(key.word().bits);
         on.read_table(|t| {
             if t.kind != abi::MAP || !t.keys.is_nil() { return None; }
@@ -191,7 +194,7 @@ impl Context {
                 f(&key, hash)
             }
             abi::SHORT | abi::TEXT => f(key, self.hash(key).ok()?),
-            abi::REF if !self.keying_enabled() && matches!(key.table_kind(), Some(abi::OBJECT | abi::CLASS)) => {
+            abi::REF if self.t_identity_key(key) => {
                 f(key, super::super::arith::mix(key.word().bits))
             }
             abi::REF if !self.keying_enabled() && self.t_known_by_identity(key) => f(key, self.hash(key).ok()?),
@@ -206,28 +209,54 @@ impl Context {
             && (!matches!(key.tag(), abi::NUM | abi::INT) || layout(t.kind, self.rules()) == Layout::Hashed)
     }
 
+    /// The first probe needs only the word for integer and identity keys. Other keys and
+    /// collisions go through the full comparison.
+    #[inline(always)]
+    pub(in crate::managed::dynamic) fn t_near_entry<T>(
+        &self, on: &Value, key: &Value, library: bool, read: impl FnOnce(Option<&Value>) -> T,
+    ) -> Option<T> {
+        let (tag, bits) = match key.tag() {
+            abi::INT => (abi::INT, key.word().bits),
+            abi::NUM if self.rules().has(Rules::NUMERIC_KEYS_UNIFY) => (abi::INT, key.as_index()? as u64),
+            abi::REF if self.t_identity_key(key) => (abi::REF, key.word().bits),
+            _ => return None,
+        };
+        on.read_table(|t| {
+            if library {
+                #[cfg(target_pointer_width = "64")]
+                {
+                    let token = self.state().library_tokens[0].get();
+                    if t.kind != abi::MAP || token == 0 || t.direct.own_native != token { return None; }
+                }
+                #[cfg(not(target_pointer_width = "64"))]
+                return None;
+            }
+            if t.fixed.is_some() || !self.t_hashes_plainly(t, key) { return None; }
+            let entry = match &t.map.0 {
+                Some(map) => map.find_near(|| Some(super::super::arith::mix(bits)), |k| k.tag() == tag && k.word().bits == bits)?,
+                None => None,
+            };
+            match entry.map(|e| &e.val) {
+                Some(Prop::Plain(v)) => Some(read(Some(v))),
+                Some(Prop::Getset(_)) => None,
+                None => Some(read(None)),
+            }
+        })?
+    }
+
     /// What `read` makes of the own entry `key` of the map or set `on`, or of its absence, as
     /// [`Context::raw_get`] finds it. None when that has to decide.
     pub(in crate::managed::dynamic) fn t_quick_entry<T>(
-        &self, on: &Value, key: &Value, read: impl FnOnce(Option<&Value>) -> T,
+        &self, on: &Value, key: &Value, read: impl FnOnce(Option<&Value>) -> T + Copy,
     ) -> Option<T> {
+        self.t_near_entry(on, key, false, read).or_else(|| self.t_full_entry(on, key, read))
+    }
+
+    #[inline(never)]
+    fn t_full_entry<T>(&self, on: &Value, key: &Value, read: impl FnOnce(Option<&Value>) -> T) -> Option<T> {
         let me = on.handle()?;
         self.t_plain_key(key, |key, hash| on.read_table(|t| {
             if !self.t_hashes_plainly(t, key) { return None; }
-            match t.find(hash, |k| self.t_same(me, k, key)) {
-                Some(at) => t.plain_value(at, None).map(|v| read(Some(v))),
-                None => Some(read(None)),
-            }
-        })?)
-    }
-
-    /// [`Context::t_quick_entry`] for a map that is known to find the methods of the library, with one look at it.
-    #[cfg(target_pointer_width = "64")]
-    pub(in crate::managed::dynamic) fn t_library_entry<T>(&self, on: &Value, key: &Value, read: impl FnOnce(Option<&Value>) -> T) -> Option<T> {
-        let me = on.handle()?;
-        let token = self.state().library_tokens[0].get();
-        self.t_plain_key(key, |key, hash| on.read_table(|t| {
-            if t.kind != abi::MAP || token == 0 || t.direct.own_native != token || !self.t_hashes_plainly(t, key) { return None; }
             match t.find(hash, |k| self.t_same(me, k, key)) {
                 Some(at) => t.plain_value(at, None).map(|v| read(Some(v))),
                 None => Some(read(None)),
@@ -559,6 +588,10 @@ mod tests {
                     assert_eq!(ctx.raw_get(&map, key).unwrap().unwrap().as_index(), Some(i as i64));
                     assert_eq!(ctx.t_quick_has(&map, key), Some(true));
                 }
+                for (i, key) in keys.iter().enumerate() {
+                    let found = ctx.t_quick_entry(&map, key, |v| v.and_then(Value::as_index));
+                    assert_eq!(found, Some(Some(i as i64)));
+                }
                 assert_ne!(shape(&map), empty);
                 assert_eq!(ctx.length(&map).unwrap(), keys.len());
                 assert_eq!(ctx.t_quick_entry(&map, &Value::num(0.0), |v| v.and_then(Value::as_index)), Some(Some(1)));
@@ -572,6 +605,7 @@ mod tests {
                 assert!(ctx.t_quick_set(&object, &Value::num(0.0), &Value::NIL).is_none());
                 for key in &keys {
                     assert_eq!(ctx.t_quick_remove(&map, key), Some(true));
+                    assert_eq!(ctx.t_quick_entry(&map, key, |v| v.is_some()), Some(false));
                     assert_eq!(ctx.t_quick_remove(&map, key), Some(false));
                 }
                 assert_eq!(shape(&map), empty);

@@ -644,7 +644,7 @@ pub unsafe extern "C" fn lumen_v1_entry_get(raw: *const Context, on: *const Word
             (word.tag != abi::HOLE).then(|| core::ptr::from_ref(word))
         };
         #[cfg(target_pointer_width = "64")]
-        if let Some(found) = ctx.t_library_entry(on, key, give) { return found; }
+        if let Some(found) = ctx.t_near_entry(on, key, true, give) { return found; }
         if !ctx.t_finds_library(on, crate::kind::Kinds::of(&[abi::ON_MAP])) { return None; }
         ctx.t_quick_entry(on, key, give)?
     })
