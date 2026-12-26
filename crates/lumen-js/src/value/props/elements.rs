@@ -369,6 +369,13 @@ impl Props {
         self.elems.packed_vec().filter(|all| all.all_plain()).map(|all| &**all)
     }
 
+    /// An array's entire run of own data elements, with no trailing holes either.
+    #[inline]
+    pub(crate) fn full_packed(&self) -> Option<&[PackedValue]> {
+        let len = self.length_property()?.num_value()?;
+        self.elements_without_holes().filter(|all| all.len() as f64 == len)
+    }
+
     /// [`Props::packed_elements`] when no element is kept elsewhere.
     pub(crate) fn only_packed(&self) -> Option<&[PackedValue]> {
         self.elems.packed_ref().filter(|_| self.element_region().next().is_none())

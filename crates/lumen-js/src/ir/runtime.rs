@@ -781,15 +781,12 @@ unsafe extern "C" fn extend_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs:
     }
     if !Gc::ptr_eq(list, from) {
         let b = from.borrow();
-        let len = b.props.length_property().map(|p| p.value());
-        if let (Some(all), Some(Value::Num(len))) = (b.props.elements_without_holes(), len) {
-            if all.len() as f64 == len {
-                note(all.len());
-                if !ext_ops::append_run(list, all) {
-                    ext_ops::append_to(list, all.iter().map(crate::value::PackedValue::unpack), false);
-                }
-                return 0;
+        if let Some(all) = b.props.full_packed() {
+            note(all.len());
+            if !ext_ops::append_run(list, all) {
+                ext_ops::append_to(list, all.iter().map(crate::value::PackedValue::unpack), false);
             }
+            return 0;
         }
     }
     let Some(items) = i.dense_array_values(from) else { return 1 };
@@ -906,6 +903,18 @@ pub(crate) fn unpacks(insn: &lumen_vm::bytecode::Insn) -> Option<(u8, u8, u8)> {
 #[cfg(feature = "jit")]
 pub(crate) fn extends(insn: &lumen_vm::bytecode::Insn) -> Option<(u8, u8)> {
     (insn.opcode() == code::EXTEND && insn.c() == 0).then_some((insn.a() as u8, insn.b() as u8))
+}
+
+/// [`extend_leaf`] where only the length is read.
+#[cfg(feature = "jit")]
+pub(crate) unsafe extern "C" fn extent(lang: *mut u8, source: *const u8) -> f64 {
+    let i = &(*(lang as *const JsLang)).0;
+    let Value::Obj(o) = &*source.cast::<Value>() else { return f64::NAN };
+    if i.terminating || !crate::bytecode::iter_fast::array_ok(i, o) {
+        return f64::NAN;
+    }
+    let b = o.borrow();
+    b.props.full_packed().map_or(f64::NAN, |all| all.len() as f64)
 }
 
 /// The registers of the list that [`code::APPEND`] adds to and of the first value, and how many there are.
@@ -1292,8 +1301,7 @@ fn rest(i: &Interp, list: &Gc, iterator: &Value, position: &mut Value) -> bool {
         Value::Num(at) if at >= 0.0 && at.fract() == 0.0 => {
             let from = iterator.as_obj().filter(|from| !Gc::ptr_eq(from, list));
             if let Some(b) = from.and_then(|from| from.try_borrow().ok()).filter(|b| matches!(b.exotic, Exotic::Array) && b.ic_plain.get()) {
-                let len = b.props.length_property().and_then(|p| p.num_value());
-                let all = b.props.elements_without_holes().filter(|all| len == Some(all.len() as f64));
+                let all = b.props.full_packed();
                 if all.is_some_and(|all| ext_ops::append_run(list, all.get(at as usize..).unwrap_or(&[]))) {
                     *position = Value::Bool(true);
                     return true;

@@ -497,26 +497,46 @@ impl<L: Lang> Tr<'_, '_, L> {
         &self.stretch.lives[k].1
     }
 
+    /// Follow moves of a result while each leaves just one live copy. Stop before any other work:
+    /// a guard there could need the original result to resume.
+    fn forwarded(&mut self, body: &Body<'_, L>, mut pc: usize, mut r: usize) -> (usize, usize) {
+        while self.live_at(body, pc).contains(r) {
+            let Some(i) = body.q.insn(pc).filter(|i| i.op() == Some(Op::Move) && i.b() == r) else { break };
+            let next = pc + i.len as usize;
+            if self.live_at(body, next).contains(r) {
+                break;
+            }
+            (pc, r) = (next, i.a());
+        }
+        (pc, r)
+    }
+
     /// Whether all that is of use of the value that the instruction before `pc` of `body` writes to the
     /// register `r` is what it counts as in a condition.
-    pub(super) fn only_counts(&mut self, body: &Body<'_, L>, mut pc: usize, mut r: usize) -> bool {
-        while self.live_at(body, pc).contains(r) {
-            let Some(i) = body.q.insn(pc) else { return false };
-            let next = pc + i.len as usize;
-            match i.op() {
-                Some(Op::Move) if i.b() == r => {
-                    if self.live_at(body, next).contains(r) {
-                        return false;
-                    }
-                    (pc, r) = (next, i.a());
-                }
-                Some(Op::JumpIf | Op::JumpIfNot) if i.a() == r => {
-                    return i.target(pc).is_some_and(|to| [next, to].into_iter().all(|to| !self.live_at(body, to).contains(r)));
-                }
-                _ => return false,
-            }
+    pub(super) fn only_counts(&mut self, body: &Body<'_, L>, pc: usize, r: usize) -> bool {
+        let (pc, r) = self.forwarded(body, pc, r);
+        if !self.live_at(body, pc).contains(r) {
+            return true;
         }
-        true
+        let Some(i) = body.q.insn(pc) else { return false };
+        matches!(i.op(), Some(Op::JumpIf | Op::JumpIfNot)) && i.a() == r
+            && i.target(pc).is_some_and(|to| [pc + i.len as usize, to].into_iter().all(|to| !self.live_at(body, to).contains(r)))
+    }
+
+    /// Where the length of a fresh list goes and where to continue, if nothing else sees the list.
+    pub(super) fn only_length(&mut self, body: &Body<'_, L>, pc: usize, r: usize) -> Option<(usize, usize)> {
+        let (pc, r) = self.forwarded(body, pc, r);
+        let i = body.q.insn(pc).filter(|i| i.b() == r)?;
+        match i.op()? {
+            Op::Len => {}
+            Op::GetField if (L::JIT_SEQUENCE?.list)(0, false).counts(body.q.names(i.k())) => {}
+            _ => return None,
+        }
+        let after = pc + i.len as usize;
+        if body.own.is_some_and(|(_, end)| after > end) || i.a() != r && self.live_at(body, after).contains(r) {
+            return None;
+        }
+        Some((i.a(), after))
     }
 
     /// Do the pending stores of `s` and go on with the instruction at `at` behind them: where its

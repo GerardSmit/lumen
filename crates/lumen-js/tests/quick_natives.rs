@@ -294,6 +294,67 @@ fn lists_joined_with_values() {
     );
 }
 
+#[test]
+fn lengths_of_copies_still_observe_reads_and_construction() {
+    check(
+        r#"
+        function sizes(a, b, from) {
+            const joined = a.concat(b, 5).length;
+            const part = a.slice(from, -1).length;
+            const spread = [false, ...a].length;
+            return [joined, part, spread].join('/');
+        }
+        const a = Array.from({length: 33}, (_, i) => ({i})), b = Array(9).fill(0);
+        let last;
+        for (let i = 0; i < 1500; ++i) last = sizes(a, b, -7);
+        const out = [last];
+        const proto = Object.getPrototypeOf(a.values()), next = proto.next;
+        proto.next = function() { return {done: true}; };
+        try { out.push(sizes(a, b, -7)); } finally { proto.next = next; }
+        b.pop();
+        a.push({});
+        out.push(sizes(a, b, 31));
+        a[Symbol.iterator] = function* () { yield 1; yield 2; };
+        b[Symbol.isConcatSpreadable] = false;
+        out.push(sizes(a, b, 40));
+        let reads = 0;
+        const x = [1, 2, 3];
+        Object.defineProperty(x, 0, {get() { ++reads; return 4; }});
+        out.push(sizes(x, [], 0), reads);
+        const log = [];
+        x.constructor = { [Symbol.species]: function(n) { log.push(n); return []; } };
+        out.push(sizes(x, [], 0), log.join(), reads);
+        const y = [1,,3];
+        Object.defineProperty(Array.prototype, 1, {get() { ++reads; return 2; }, configurable: true});
+        let seen;
+        try { seen = sizes(y, [], 0); } finally { delete Array.prototype[1]; }
+        out.push(seen, reads);
+        out.join('|')
+        "#,
+        "43/6/34|43/6/1|43/2/35|36/0/3|4/2/4|3|4/2/4|0,2|6|4/2/4|9",
+    );
+}
+
+#[test]
+fn lengths_do_not_consume_live_copies() {
+    check(
+        r#"
+        const a = Array.from({length: 37}, (_, k) => ({k}));
+        function copy(xs, keep) {
+            const x = xs.concat(xs), y = xs.slice(1), z = [...xs];
+            const alias = x;
+            const n = x.length + y.length + z.length;
+            if (keep) return [n, alias[38] === xs[1], y[0] === z[1], z !== xs].join();
+            return n;
+        }
+        let n;
+        for (let k = 0; k < 1500; k++) n = copy(a, false);
+        n + '|' + copy(a, true)
+        "#,
+        "147|147,true,true,true",
+    );
+}
+
 /// Lists put together from others, and lists that get elements in the place of others.
 #[test]
 fn natives_on_runs_of_elements() {

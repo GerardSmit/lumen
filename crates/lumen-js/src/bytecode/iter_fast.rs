@@ -551,10 +551,7 @@ pub(crate) fn copied(i: &Interp, v: &Value) -> Option<Value> {
         return None;
     }
     let b = o.try_borrow().ok()?;
-    let n = b.props.elements_without_holes()?.len();
-    if !matches!(b.props.length_property()?.value(), Value::Num(len) if len == n as f64) {
-        return None;
-    }
+    let n = b.props.full_packed()?.len();
     crate::value::Object::slice_packed(&b, 0, n, i.array_proto.clone()).map(Value::Obj)
 }
 
