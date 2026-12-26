@@ -5577,7 +5577,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         let obj = self.slot_addr(on);
         if store {
             let stored = self.fb.create_block();
-            self.cached_store(fs, cells, std::ptr::null(), obj, on + 2, stored)?;
+            self.cached_store(fs, cells, std::ptr::null(), obj, (on + 2, false), stored)?;
             self.fb.jump(slow, &[]);
             self.fb.switch_to_block(stored);
             self.drop_reg(dst);
