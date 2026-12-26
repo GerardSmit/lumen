@@ -988,6 +988,10 @@ rules! {
     /// Everything that constructs can be the base of a class, also a function, whose fields the class
     /// then has, and nothing else can. NULL is no base. Otherwise the bases are tables.
     BASES_CONSTRUCT = 100;
+    /// Addition cannot implicitly convert a symbol to a number or text.
+    SYMBOL_ADD_THROWS = 101;
+    /// Maps and sets of the library keep their own properties apart from their entries.
+    COLLECTION_FIELDS = 102;
 }
 
 impl Rules {

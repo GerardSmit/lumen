@@ -302,9 +302,9 @@ impl Context {
             if !self.t_hashes_plainly(t, key) || !t.replaceable() || t.scope { return None; }
             if let Some(at) = t.find(hash, |k| self.t_same(me, k, key)) { return t.replace_found(at, value); }
             // A map of few names of the program grows its fields along a shape.
-            let grows = t.map.is_empty() && t.kind == abi::MAP && self.name_hint(key).is_some();
+            let grows = !t.separate && t.map.is_empty() && t.kind == abi::MAP && self.name_hint(key).is_some();
             if t.fixed.is_some() || grows || !t.map.try_reserve(1) { return None; }
-            let named = matches!(key.tag(), abi::TEXT | abi::SHORT) && self.t_names_library(hash);
+            let named = !t.separate && matches!(key.tag(), abi::TEXT | abi::SHORT) && self.t_names_library(hash);
             t.edit_entries(|t| t.map.insert_new(hash, key.clone(), Prop::Plain(value.clone())));
             if named {
                 t.unnamed = false;
@@ -365,6 +365,7 @@ impl Context {
         const LOOKS: usize = 32;
         let clear = |k: &Value| !k.is_text() || self.hash(k).is_ok_and(|h| !self.t_names_library(h));
         let seen = on.read_table(|t| {
+            if t.separate { return (t.properties.is_nil(), None); }
             if t.unnamed { return (true, None); }
             let slots = t.map.slots() + t.count();
             let looked = if slots <= LOOKS { 0 } else { slots.ilog2() as u8 + 1 };

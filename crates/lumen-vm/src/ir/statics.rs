@@ -400,6 +400,24 @@ mod tests {
     }
 
     #[test]
+    fn a_capture_through_copies_reaches_the_original_cell_and_its_other_copies() {
+        for escapes in [false, true] {
+            let m = run(program(|b| {
+                let (_, x) = cell(b, Const::Hole);
+                let (first, last, other) = (b.reg(), b.reg(), b.reg());
+                b.copy(first, x);
+                b.copy(last, first);
+                b.copy(other, x);
+                set(b, other);
+                user(b, last);
+                if escapes { b.set_global("alias", other); }
+            }, reads));
+            assert_eq!(m.statics, usize::from(!escapes), "{m}");
+            assert_eq!(m.functions[2].captures, usize::from(escapes), "{m}");
+        }
+    }
+
+    #[test]
     fn a_register_that_loses_the_value_does_not_keep_it() {
         let m = run(program(|b| {
             let (_, x) = cell(b, Const::Nil);

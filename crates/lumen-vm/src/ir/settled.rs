@@ -326,6 +326,25 @@ fn stored(f: &Function, jumped: &[bool], pc: usize, mut src: Reg) -> Stored {
     any
 }
 
+/// Registers reached by following copies in one direction, including the starting registers.
+fn through_copies(f: &Function, mut work: Vec<Reg>, backwards: bool) -> BTreeSet<Reg> {
+    let mut seen = BTreeSet::new();
+    if work.is_empty() { return seen; }
+    let mut edges = BTreeMap::<Reg, Vec<Reg>>::new();
+    for i in &f.code {
+        if let Op::Copy { dst, src } = i.op {
+            let (from, to) = if backwards { (dst, src) } else { (src, dst) };
+            edges.entry(from).or_default().push(to);
+        }
+    }
+    while let Some(r) = work.pop() {
+        if seen.insert(r) {
+            if let Some(next) = edges.get(&r) { work.extend(next); }
+        }
+    }
+    seen
+}
+
 pub fn module(m: &Module) -> Settled {
     if m.mentions_intrinsic(|id| id == Intrinsic::FunctionParts) { return Settled::default(); }
     let mut all = Variables::default();
@@ -343,16 +362,20 @@ pub fn module(m: &Module) -> Settled {
                 for c in captures { if let Capture::Reg(r) = c { captured.insert(*r, false); } }
             }
         }
-        for i in &f.code { if let Op::NewCell { dst, .. } = i.op { if let Some(cell) = captured.get_mut(&dst) { *cell = true; } } }
-        // A cell that comes out of a closure is that of its capture.
-        for i in &f.code { if let Op::CaptureOf { dst, cell: true, .. } = i.op { captured.insert(dst, true); } }
-        // So is a copy of one, which taking a closure apart leaves.
-        loop {
-            let copies = f.code.iter().filter_map(|i| match i.op { Op::Copy { dst, src } if captured.get(&src) == Some(&true) => Some(dst), _ => None });
-            let new: Vec<Reg> = copies.filter(|dst| captured.get(dst) != Some(&true)).collect();
-            if new.is_empty() { break; }
-            captured.extend(new.into_iter().map(|dst| (dst, true)));
+        // A closure may capture only a copy. Follow copies back to the cell, then forward to all its aliases.
+        let mut cells = Vec::new();
+        let mut sources = None;
+        for i in &f.code {
+            match i.op {
+                Op::NewCell { dst, .. } if !captured.is_empty() => {
+                    let origins = sources.get_or_insert_with(|| through_copies(f, captured.keys().copied().collect(), true));
+                    if origins.contains(&dst) { cells.push(dst); }
+                }
+                Op::CaptureOf { dst, cell: true, .. } => cells.push(dst),
+                _ => {}
+            }
         }
+        for r in through_copies(f, cells, false) { captured.insert(r, true); }
         for (&r, &cell) in &captured { all.uses(Place::Register(id, r), cell); }
         let start = if captured.values().any(|&cell| cell) { Start::of(f, &jumped) } else { Start::default() };
         never.extend(start.filled.iter().map(|&pc| (id, pc)));

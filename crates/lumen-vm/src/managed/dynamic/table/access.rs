@@ -121,7 +121,22 @@ fn kept_kind(rules: Rules, kind: u32, old: &Value, value: Value) -> Value {
     }
 }
 
+impl Value {
+    /// None for an ordinary table, NIL for a collection with no properties yet.
+    pub(in crate::managed::dynamic) fn collection_fields(&self) -> Option<Value> {
+        self.read_table(|t| t.separate.then(|| t.properties.clone())).flatten()
+    }
+}
+
 impl Context {
+    pub(super) fn t_collection_fields(&self, on: &Value) -> Res<Option<Value>> {
+        let Some(fields) = on.collection_fields() else { return Ok(None) };
+        if !fields.is_nil() { return Ok(Some(fields)); }
+        let fields = self.new_table(Table::new(abi::OBJECT))?;
+        on.with_table(|t| t.properties = fields.clone());
+        Ok(Some(fields))
+    }
+
     /// Kind of a table and whether it rejects writes.
     pub(super) fn t_shape(&self, on: &Value) -> Option<(u32, bool)> {
         on.read_table(|t| (t.kind, t.frozen() || t.kind == abi::TUPLE))
@@ -293,7 +308,8 @@ impl Context {
         let rules = self.rules();
         let is_fielded = fielded(kind);
         let fields_are_keys = rules.has(Rules::FIELDS_ARE_KEYS);
-        let norm = self.t_normal(kind, key)?;
+        let fields = if matches!(kind, abi::MAP | abi::SET) { on.collection_fields() } else { None };
+        let norm = self.t_normal(if fields.is_some() { abi::OBJECT } else { kind }, key)?;
         if want.space == Space::Index {
             if let Some(h) = self.hook(on, Hook::GetIndex) {
                 return self.t_through(on, &h, &norm, depth).map(Some);
@@ -313,7 +329,12 @@ impl Context {
         }
         let own = owns(rules, kind, want.space, &norm);
         if own {
-            match self.t_raw(on, kind, &norm)? {
+            let raw = match fields {
+                Some(f) if f.is_nil() => Raw::Absent,
+                Some(f) => self.t_raw(&f, abi::OBJECT, &norm)?,
+                None => self.t_raw(on, kind, &norm)?,
+            };
+            match raw {
                 Raw::Plain(_) | Raw::Getset(..) if want.presence => return Ok(Some(Value::NIL)),
                 Raw::Plain(v) if class_like => return self.t_member(on, kind, v, want).map(Some),
                 Raw::Plain(v) => return Ok(Some(v)),
@@ -654,6 +675,7 @@ impl Context {
             };
         }
         let _ = configurable;
+        if let Some(fields) = self.t_collection_fields(on)? { return put(&fields, &key); }
         if let Some(fields) = self.t_function_fields(on)? { return put(&fields, &key); }
         put(on, &key)
     }
@@ -716,7 +738,7 @@ impl Context {
     fn t_hashes(&self, t: &Table, key: &Value) -> bool {
         let number = matches!(key.tag(), abi::INT | abi::INT32 | abi::NUM) && t.items.is_empty();
         let text = (key.tag() == abi::TEXT && key.word().aux & abi::TEXT_SYMBOL == 0 || key.tag() == abi::SHORT) && self.name_hint(key).is_none();
-        (number || text) && t.kind == abi::MAP && t.keys.is_nil()
+        (number || text) && t.kind == abi::MAP && !t.separate && t.keys.is_nil()
             && t.proto.is_nil() && t.linear.is_empty() && !self.rules().has(Rules::PROTOTYPE_FIELD)
     }
 
@@ -736,7 +758,7 @@ impl Context {
 
     /// Whether a text key of this map reaches its entries alone, unseen by prototypes and hooks.
     fn t_plain_map(&self, t: &Table) -> bool {
-        t.kind == abi::MAP && t.keys.is_nil() && t.proto.is_nil() && t.linear.is_empty() && !self.rules().has(Rules::PROTOTYPE_FIELD)
+        t.kind == abi::MAP && !t.separate && t.keys.is_nil() && t.proto.is_nil() && t.linear.is_empty() && !self.rules().has(Rules::PROTOTYPE_FIELD)
     }
 
     /// Revalidate a per-name slot on every receiver. On a collision the
@@ -952,11 +974,14 @@ impl Context {
     /// Accessors have an own descriptor even though a raw value read
     /// cannot return one. Neither operation may invoke the getter.
     pub(in crate::managed::dynamic) fn has_own(&self, on: &Value, key: &Value) -> Res<bool> {
-        Ok(self.raw_member(on, key, true)?.is_some())
+        let fields = on.collection_fields();
+        Ok(self.raw_member(fields.as_ref().unwrap_or(on), key, true)?.is_some())
     }
 
     /// What `on` itself has under `key`: whether enumeration sees it, then its value or its getter and setter.
     pub(in crate::managed::dynamic) fn t_own_entry(&self, on: &Value, key: &Value) -> Res<Option<Vec<Value>>> {
+        let fields = on.collection_fields();
+        let on = fields.as_ref().unwrap_or(on);
         let Some((kind, _)) = self.t_shape(on) else {
             let fields = on.with_function(|f| f.fields.clone()).filter(|f| f.table_kind().is_some());
             return match fields {
@@ -1145,7 +1170,7 @@ impl Context {
     /// Store the new plain field `key`, a name of the program of hash `hash` that `on` does not hold,
     /// in one more slot of the shape `on` grows, when it may. Gives the value back otherwise.
     fn t_grow(&self, on: &Value, key: &Value, hash: u64, value: Value) -> Res<Result<(), Value>> {
-        let Some(kind) = on.read_table(|t| (t.fixed.is_none() && t.map.is_empty()).then_some(t.kind)) else { return Ok(Err(value)) };
+        let Some(kind) = on.read_table(|t| (!t.separate && t.fixed.is_none() && t.map.is_empty()).then_some(t.kind)) else { return Ok(Err(value)) };
         let spare = match kind.and_then(|k| self.t_root(k)) {
             Some(root) => match on.first_fields(root) {
                 Some(f) => Some(f),
@@ -1390,7 +1415,7 @@ impl Context {
         let Kind::Dynamic(Object::Table(t)) = &mut payload.kind else { return None };
         // A weak sweep can remove a property, never add one. Only the
         // absence proof can use this token on a weak table.
-        if !matches!(t.kind, abi::MAP | abi::SET | abi::OBJECT) || t.scope || (!absent && t.weak != 0) || !t.keys.is_nil()
+        if !matches!(t.kind, abi::MAP | abi::SET | abi::OBJECT) || t.scope || (!absent && (t.weak != 0 || t.separate)) || !t.properties.is_nil() || !t.keys.is_nil()
             || t.opaque || !t.linear.is_empty() || !t.hidden.is_empty() || !t.items.is_empty() {
             return None;
         }
@@ -1488,7 +1513,11 @@ impl Context {
         if !rules.has(Rules::FIELDS_ARE_KEYS) || rules.has(Rules::FIELD_ROLES)
             || self.name_hint(name).is_none() { return None; }
         let kind = on.table_kind().filter(|kind| matches!(*kind, abi::MAP | abi::SET))?;
-        if !matches!(self.t_raw(on, kind, name).ok()?, Raw::Absent) { return None; }
+        match on.collection_fields() {
+            Some(fields) if !fields.is_nil() => return None,
+            None if !matches!(self.t_raw(on, kind, name).ok()?, Raw::Absent) => return None,
+            _ => {}
+        }
         let hash = self.hash(name).ok()?;
         if rules.has(Rules::PROTOTYPE_FIELD) {
             let shadow = self.t_walk_from(on, |holder| {
@@ -1685,6 +1714,7 @@ impl Context {
             let cur = inherited.as_ref().unwrap_or(on);
             let me = cur.handle()?;
             let own = cur.read_table(|t| {
+                if t.separate { return Err(()); }
                 let through = roles && fielded(t.kind);
                 if through && !(open && hop == 0) || !owns(rules, t.kind, Space::Field, name) { return Err(()); }
                 let found = self.t_hint_at(t, me, name, hint)?;
@@ -1756,7 +1786,7 @@ impl Context {
         let mut site = None;
         let done = on.with_table(|t| {
             let through = roles && fielded(t.kind);
-            let direct = !t.frozen() && !matches!(t.kind, abi::TUPLE | abi::CLASS | abi::VALUE | abi::LIST)
+            let direct = !t.separate && !t.frozen() && !matches!(t.kind, abi::TUPLE | abi::CLASS | abi::VALUE | abi::LIST)
                 && (!through || open) && owns(rules, t.kind, Space::Field, name);
             if !direct { return None; }
             // The hint names where the field of that name was found last, in whichever table: on a
@@ -1992,6 +2022,18 @@ impl Context {
         }
         let rules = self.rules();
         let is_fielded = fielded(kind);
+        if matches!(kind, abi::MAP | abi::SET) {
+            if let Some(fields) = self.t_collection_fields(on)? {
+                let name = self.t_normal(abi::OBJECT, &key)?;
+                let set = match self.t_raw(&fields, abi::OBJECT, &name)? {
+                    Raw::Getset(_, set) => Some(set),
+                    Raw::Plain(_) => None,
+                    _ => self.t_inherited_setter(on, &name)?,
+                };
+                if let Some(set) = set { return self.t_call_setter(on, &set, value); }
+                return self.t_store(&fields, abi::OBJECT, &name, value);
+            }
+        }
         let norm = self.t_normal(kind, &key)?;
         self.t_valid_key(&norm)?;
         if kind == abi::LIST && space == Space::Field && rules.has(Rules::SPARSE_LISTS) && rules.has(Rules::FIELDS_ARE_KEYS) {
@@ -2237,6 +2279,12 @@ impl Context {
         self.t_remove_own(on, key)
     }
 
+    pub(in crate::managed::dynamic) fn remove_property(&self, on: &Value, key: &Value) -> Res<bool> {
+        let fields = on.collection_fields();
+        if fields.as_ref().is_some_and(Value::is_nil) { return Ok(false); }
+        Ok(self.remove(fields.as_ref().unwrap_or(on), key)?.is_some())
+    }
+
     /// The Delete service: whether the key existed.
     pub(super) fn t_delete(&self, on: &Value, key: &Value) -> Res<bool> {
         #[cfg(feature = "aot-buffer")]
@@ -2257,7 +2305,7 @@ impl Context {
                 return self.truthy(&done);
             }
         }
-        let existed = self.remove(on, key)?.is_some();
+        let existed = self.remove_property(on, key)?;
         if !existed && self.rules().has(Rules::MISSING_THROWS) {
             let positional = self.t_shape(on).is_some_and(|(k, _)| layout(k, self.rules()) == Layout::Positional);
             return if positional { self.raise_with(abi::BOUNDS, abi::MSG_DELETE_POSITION, alloc::vec![self.kind_name(on)]) } else { self.missing_key(key) };
@@ -2919,9 +2967,13 @@ fn site_key(t: &Table, on: &Value) -> Option<(u64, Option<Handle>)> {
 
 /// Mark `t` so that its changes count in [`table::changes`]. Marking is no change.
 pub(super) fn watch_table(t: &Value) {
-    if t.read_table(|t| t.flags & table::WATCHED == 0) == Some(true) {
-        t.adjust_table(|t| t.flags |= table::WATCHED);
-    }
+    let watch = |v: &Value| {
+        if v.read_table(|t| t.flags & table::WATCHED == 0) == Some(true) {
+            v.adjust_table(|t| t.flags |= table::WATCHED);
+        }
+    };
+    watch(t);
+    if let Some(fields) = t.collection_fields() { watch(&fields); }
 }
 
 #[cfg(all(test, target_pointer_width = "64"))]

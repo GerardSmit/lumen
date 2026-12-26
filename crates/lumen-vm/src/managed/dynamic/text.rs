@@ -2353,6 +2353,20 @@ mod plain_tests {
     fn shown(ctx: &Context, v: &Value) -> String { ctx.display(v, false).unwrap() }
 
     #[test]
+    fn adding_a_symbol_raises_also_in_a_chain_of_additions() {
+        with_names(rules().with(Rules::SYMBOL_ADD_THROWS), &[], |ctx| {
+            let name = ctx.new_text("x").unwrap();
+            let symbol = to_symbol(ctx, &[name.clone()]).unwrap();
+            for result in [
+                ctx.arith(0, &name, &symbol), ctx.arith(0, &symbol, &Value::num(1.0)),
+                ctx.intrinsic(I::TextAddend, vec![symbol]),
+            ] {
+                assert_eq!(result.err(), Some(EXCEPTION));
+            }
+        });
+    }
+
+    #[test]
     fn additions_join_texts_and_numbers_without_reading_a_long_text() {
         with_names(rules(), &[], |ctx| {
             let text = |s: &str| ctx.new_text(s).unwrap();

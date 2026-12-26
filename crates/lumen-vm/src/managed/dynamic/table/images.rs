@@ -186,7 +186,7 @@ mod tests {
             let item = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
             let owners = || item.payload().unwrap().strong();
             let before = owners();
-            let image = |n| ctx.state().literals.borrow().records().get(n).map(|r| r.image);
+            let image = |n: usize| ctx.state().literals.borrow().records().get(n).map(|r| r.image);
             ctx.t_keep_literal(3, &make(ctx, &[0, 1], &item), 2);
             // The image owns nothing of what the record held.
             assert_eq!(owners(), before);

@@ -244,7 +244,7 @@ pub(super) mod tests {
 
     #[test]
     fn a_field_that_was_found_is_not_looked_up_again() {
-        let (t, start) = typed(|b| {
+        let (t, start, _) = typed(|b| {
             let r = b.regs(4);
             read(b, r, 0, "a");
             read(b, r + 1, 0, "b");

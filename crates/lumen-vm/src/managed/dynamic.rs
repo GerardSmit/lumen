@@ -183,7 +183,7 @@ impl Value {
         *shape = t.record_shape();
         out
     }
-    /// Replace one plain value of this table's hashed part as [`Table::replace_plain_at`] does.
+    /// Replace one plain value of this table as [`Table::replace_plain_at`] does.
     /// Compiled code sees the same of the table after, and every key finds the entry it found, so
     /// unlike [`Value::with_table`] no count of changes moves.
     pub(super) fn replace_plain_at(&self, pos: usize, key: &Value, value: Value) -> Result<Value, Value> {

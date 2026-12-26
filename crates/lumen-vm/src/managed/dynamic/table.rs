@@ -75,6 +75,8 @@ pub struct Rest {
     pub meta: Value,
     /// A list of the callables that hash and compare the keys, or NIL for the default rules.
     pub keys: Value,
+    /// The properties of a collection, allocated on the first write.
+    properties: Value,
     /// The type codes a program labelled the keys and the values with. A labelled list or map keeps the class of its elements in `name`.
     pub labels: (u32, u32),
     /// The stored keys of properties that enumeration skips.
@@ -90,7 +92,7 @@ pub struct Rest {
 
 impl Rest {
     const NONE: Self = Self {
-        name: Value::NIL, linear: Vec::new(), meta: Value::NIL, keys: Value::NIL, labels: (0, 0), hidden: Vec::new(),
+        name: Value::NIL, linear: Vec::new(), meta: Value::NIL, keys: Value::NIL, properties: Value::NIL, labels: (0, 0), hidden: Vec::new(),
         weak: 0, opaque: false, guard: (0, 0), declared: None,
     };
 }
@@ -158,6 +160,8 @@ pub struct Table {
     /// The table of the globals: every change to it counts in [`writes`], and compiled code
     /// stores in none of its fields.
     pub(super) scope: bool,
+    /// Field and index operations address properties, only collection operations address entries.
+    pub(super) separate: bool,
     /// The table of the globals, where what it lacks is behind cached reads: its changes count in [`changes`] too.
     pub(super) awaited: bool,
     /// No entry is named like a method of the library or a hook: found by a look at the keys, and kept
@@ -472,7 +476,7 @@ impl Table {
     pub fn new(kind: u32) -> Self {
         Self {
             kind, items: Items::new(), map: Entries::default(), proto: Value::NIL, rest: RestBox::default(),
-            counted: false, appends: false, scope: false, awaited: false, view: 0, flags: 0, unnamed: false, looked: 0, absent: core::cell::Cell::new(0), absent_at: core::cell::Cell::new(0), made: core::cell::Cell::new(u32::MAX), fixed: None, direct: abi::Direct::default(),
+            counted: false, appends: false, separate: false, scope: false, awaited: false, view: 0, flags: 0, unnamed: false, looked: 0, absent: core::cell::Cell::new(0), absent_at: core::cell::Cell::new(0), made: core::cell::Cell::new(u32::MAX), fixed: None, direct: abi::Direct::default(),
         }
     }
 
@@ -554,7 +558,7 @@ impl Table {
         let (grown, field_room) = self.growth();
         let shaped = self.slot_view().unwrap_or((0, 0));
         let alone = shaped.0 != 0 && self.map.is_empty() && self.hidden.is_empty() && self.linear.is_empty();
-        let library = !fielded(self.kind) && self.fixed.is_none() && self.proto.is_nil() && self.hidden.is_empty() && self.linear.is_empty();
+        let library = !fielded(self.kind) && self.properties.is_nil() && self.fixed.is_none() && self.proto.is_nil() && self.hidden.is_empty() && self.linear.is_empty();
         // A direct store cannot notify watchers, invalidate scope
         // records, or maintain a weak or custom-key table.
         let editable = !self.scope && self.keys.is_nil() && self.weak == 0 && self.replaceable();
@@ -774,7 +778,7 @@ impl Table {
         if let Some(rest) = &mut rest.0 { (rest.opaque, rest.guard, rest.declared) = (false, (0, 0), None); }
         Self {
             kind: self.kind, items: self.items.clone(), map: self.map.clone(), proto: self.proto.clone(),
-            rest, counted: self.counted, appends: self.appends, scope: false, view: 0,
+            rest, counted: self.counted, appends: self.appends, separate: self.separate, scope: false, view: 0,
             flags: if self.frozen() { self.flags & !(READONLY | SEALED | CLOSED) } else { self.flags }, awaited: false, unnamed: false, looked: 0, absent: core::cell::Cell::new(0), absent_at: core::cell::Cell::new(0), made: core::cell::Cell::new(u32::MAX), fixed: self.fixed.clone(), direct: abi::Direct::default(),
         }
     }
@@ -810,7 +814,7 @@ impl Table {
         let fixed = self.fixed.as_ref().map_or(&[][..], |f| &f.slots[..]);
         let values = self.items.iter().chain(fixed);
         let rest = self.rest.0.iter()
-            .flat_map(|r| [&r.name, &r.meta, &r.keys].into_iter().chain(&r.linear).chain(&r.hidden));
+            .flat_map(|r| [&r.name, &r.meta, &r.keys, &r.properties].into_iter().chain(&r.linear).chain(&r.hidden));
         let attributes = core::iter::once(&self.proto).chain(rest);
         // Keep ordinary records and dense arrays on the same strong-edge
         // traversal as functions. In particular a resumed slice still
@@ -900,7 +904,6 @@ impl Table {
         }
     }
 
-    /// The plain value of the entry at `pos` when its key is the very object `key`.
     /// The plain value of the live entry at `pos` of the hashed part, behind the fixed slots,
     /// whose key is `key`.
     pub(super) fn plain_entry_at(&self, pos: usize, key: &Value) -> Option<&Value> {
@@ -913,21 +916,14 @@ impl Table {
         self.flags & (READONLY | CLOSED | WATCHED) == 0 && !self.frozen()
     }
 
-    /// Replace the plain value of the entry [`Table::plain_entry_at`] finds by `value`, which
+    /// Replace the plain value of the field [`Table::plain_at`] finds by `value`, which
     /// changes that value alone, where the table is [`Table::replaceable`]. Gives back the value it
     /// replaced, else `value`.
     pub(super) fn replace_plain_at(&mut self, pos: usize, key: &Value, value: Value) -> Result<Value, Value> {
         if !self.replaceable() || value.tag() == abi::HOLE { return Err(value); }
-        let Some(at) = pos.checked_sub(self.count()) else { return Err(value) };
-        if self.map.get(at).is_none_or(|e| !e.key.same(key)) { return Err(value); }
-        match self.map.val_mut(at) {
-            Some(Prop::Plain(v)) => {
-                let old = core::mem::replace(v, value);
-                if self.scope && old.tag() == abi::REF { self.check_declared(); }
-                Ok(old)
-            }
-            _ => Err(value),
-        }
+        let old = self.replace_at(pos, key, value)?;
+        if self.scope && old.tag() == abi::REF { self.check_declared(); }
+        Ok(old)
     }
 
     pub(super) fn plain_at(&self, pos: usize, key: &Value) -> Option<Value> {

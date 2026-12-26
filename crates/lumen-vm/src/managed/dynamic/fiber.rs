@@ -2010,7 +2010,9 @@ mod tests {
     #[test]
     fn a_fresh_fiber_has_no_edges_and_parked_state_is_empty() {
         let fiber = Fiber::new(GENERATOR, false, Value::NIL, Vec::new());
-        assert_eq!(fiber.edges().count(), 4);
+        assert_eq!(fiber.edges().count(), 5);
+        assert!(fiber.edges().all(Value::is_nil));
+        assert!(fiber.edges().any(|v| core::ptr::eq(v, &fiber.own)));
         assert!(Fiber::passive(PROMISE).co.done());
     }
 }

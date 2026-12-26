@@ -67,6 +67,8 @@ impl Context {
     }
 
     pub(super) fn t_own_prop(&self, class: &Value, key: &Value, hash: u64) -> Option<Prop> {
+        let fields = class.collection_fields();
+        let class = fields.as_ref().unwrap_or(class);
         let me = class.handle()?;
         let hint = self.name_hint(key).map(|(_, hint)| &hint.field);
         let known = class.read_table(|t| match hint {
@@ -828,7 +830,7 @@ impl Context {
     pub(in crate::managed::dynamic) fn t_field_for(&self, on: &Value, name: &Value, receiver: &Value) -> Res<Value> {
         let table = on.table_kind().is_some();
         let chain = match self.t_function_fields(on)? {
-            Some(fields) => vec![fields],
+            Some(fields) => vec![on.clone(), fields],
             None if table => self.t_chain(on)?,
             None => return self.detail(abi::TYPE, "the parent of the object has no properties"),
         };
@@ -836,17 +838,19 @@ impl Context {
             true => self.t_holder(receiver, receiver.table_kind().unwrap_or(abi::OBJECT)),
             false => Value::NIL,
         };
-        if let Some(found) = self.t_search_in(&chain, receiver, name, false, owner)? { return Ok(found); }
-        // The library comes behind what the program gave to the prototypes.
-        if self.rules().has(Rules::PROTOTYPE_FIELD) && name.is_text() && !(table && self.t_null_end(on)?) {
-            if let Some(found) = self.t_builtin(if table { receiver } else { on }, name, Want::FIELD)? { return Ok(found); }
-        }
-        if self.rules().has(Rules::MISSING_THROWS) { self.missing_field(receiver, name) } else { Ok(Value::NIL) }
+        self.t_search(&chain, receiver, name, false, owner)
     }
 
     /// The first of `classes` with a member `name` gives its value for `receiver`.
     fn t_search(&self, classes: &[Value], receiver: &Value, name: &Value, type_form: bool, owner: Value) -> Res<Value> {
         if let Some(found) = self.t_search_in(classes, receiver, name, type_form, owner)? { return Ok(found); }
+        // Both literal and computed names reach the library behind the program's prototypes.
+        if let Some(on) = classes.first().filter(|_| self.rules().has(Rules::PROTOTYPE_FIELD) && name.is_text()) {
+            let table = on.table_kind().is_some();
+            if !table || !self.t_null_end(on)? {
+                if let Some(found) = self.t_builtin(if table { receiver } else { on }, name, Want::FIELD)? { return Ok(found); }
+            }
+        }
         if self.rules().has(Rules::MISSING_THROWS) { self.missing_field(receiver, name) } else { Ok(Value::NIL) }
     }
 
@@ -885,7 +889,8 @@ impl Context {
         if let Some(info) = self.typed_info(on).filter(|v| v.text_indices(self.rules())) {
             return self.t_view_accessor(on, info, key, get, set);
         }
-        self.t_store_accessors(on, key, get, set)
+        let fields = self.t_collection_fields(on)?;
+        self.t_store_accessors(fields.as_ref().unwrap_or(on), key, get, set)
     }
 
     pub(super) fn t_store_accessors(&self, on: &Value, key: &Value, get: Option<Value>, set: Option<Value>) -> Res<()> {
@@ -917,6 +922,9 @@ impl Context {
             };
         };
         if locked { return self.raise(abi::TYPE); }
+        if matches!(kind, abi::MAP | abi::SET) {
+            if let Some(fields) = self.t_collection_fields(on)? { return self.t_define(&fields, key, value, enumerable); }
+        }
         let norm = self.t_normal(kind, key)?;
         if !enumerable && super::access::text_positions(kind, self.rules())
             && (norm.tag() == abi::INT || self.t_position_spelling(&norm)?.is_some()) {
@@ -1050,6 +1058,24 @@ mod text_method_tests {
             assert_eq!(ctx.pending.take(), abi::TYPE);
             let any = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
             assert!(ctx.t_new_class(ctx.constant(0).clone(), &[any]).is_ok());
+        });
+    }
+
+    #[test]
+    fn parent_reads_reach_the_same_library_member_after_the_programs_own() {
+        use crate::managed::dynamic::image::tests::with_methods;
+        let rules = Rules::FIELDS_ARE_KEYS.with(Rules::PROTOTYPE_FIELD);
+        let methods = [(abi::ON_MAP, 0, abi::PROPERTY | Intrinsic::MapSize as u32)];
+        with_methods(rules, &["size"], &methods, |ctx| {
+            let name = ctx.constant(0);
+            let make = |kind| ctx.new_table(Table::new(kind)).unwrap();
+            let (on, home, parent) = (make(abi::MAP), make(abi::OBJECT), make(abi::OBJECT));
+            ctx.t_set_prototype(&on, home.clone()).unwrap();
+            ctx.t_set_prototype(&home, parent.clone()).unwrap();
+            let read = || [ctx.t_super(&on, &home, name), ctx.t_field_for(&parent, name, &on)].map(|v| v.unwrap().as_index());
+            assert_eq!(read(), [Some(0); 2]);
+            ctx.raw_set(&parent, name.clone(), Value::int(42)).unwrap();
+            assert_eq!(read(), [Some(42); 2]);
         });
     }
 

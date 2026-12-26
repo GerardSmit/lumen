@@ -396,6 +396,18 @@ fn tagged_read(f: &ir::Function, pc: usize, key: u32, dst: u32, rules: Rules) ->
 }
 
 impl Typed {
+    fn empty(policy: Policy) -> Self {
+        Self {
+            policy, acts: BTreeMap::new(), nodes: BTreeMap::new(), first: 0, end: None, special: BTreeMap::new(),
+            states: BTreeMap::new(), held: BTreeMap::new(), live: BTreeMap::new(), falls_back: BTreeSet::new(),
+            elements: BTreeMap::new(), expected: BTreeSet::new(), counts: BTreeSet::new(), whole: BTreeMap::new(),
+            loans: BTreeMap::new(), straight: BTreeSet::new(), quiet: BTreeSet::new(), lengths: BTreeSet::new(),
+            busy: BTreeSet::new(), lends: false, fields: BTreeMap::new(), places: BTreeMap::new(), placed: vec![],
+            shapes: BTreeMap::new(), paths: Default::default(), facts: BTreeMap::new(), spans: Default::default(),
+            clean: Default::default(),
+        }
+    }
+
     /// `length` tells whether a field of this name is the length of lists, and `hint` what an instruction is expected
     /// to find in a register that it reads, or to leave where it writes without one.
     pub fn of(
@@ -470,10 +482,7 @@ impl Typed {
                 ir::Op::Attempt { id, .. } => *id == ir::Intrinsic::TextUnitAt,
                 _ => false,
             }).collect();
-        let mut t = Self {
-            elements, expected, counts, whole: BTreeMap::new(), loans: BTreeMap::new(), straight: BTreeSet::new(), quiet: BTreeSet::new(), lengths: BTreeSet::new(), busy: BTreeSet::new(), lends: false, fields: BTreeMap::new(), places: BTreeMap::new(), placed: vec![], shapes: BTreeMap::new(), paths: Default::default(), facts: BTreeMap::new(), spans: Default::default(), acts, nodes, first, end, states: BTreeMap::new(), live: BTreeMap::new(), falls_back: BTreeSet::new(), policy, special,
-            clean: clean.clone(), held: BTreeMap::new(),
-        };
+        let mut t = Self { elements, expected, counts, acts, nodes, first, end, special, clean: clean.clone(), ..Self::empty(policy) };
         t.liveness(f);
         t.solve(f)?;
         Some(t)

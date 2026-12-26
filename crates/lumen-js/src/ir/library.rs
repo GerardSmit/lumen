@@ -823,7 +823,7 @@ Object.defineProperties = function (o, props) { for (const k of Object.keys(prop
     set: (o, k, v) => { try { return host.rset(o, k, v); } catch (e) { return false; } },
     has: (o, k) => host.rhas(o, k),
     apply: (f, thisArg, args) => host.rapply(f, thisArg, args),
-    construct: (f, args) => host.rconstruct(f, args),
+    construct: (f, args, target = f) => host.rconstruct(f, args, target),
     deleteProperty: (o, k) => { try { return !!host.rdelete(o, k); } catch (e) { return false; } },
     defineProperty: (o, k, d) => attempt(() => Object.defineProperty(o, k, d)),
     getOwnPropertyDescriptor: (o, k) => Object.getOwnPropertyDescriptor(o, k),

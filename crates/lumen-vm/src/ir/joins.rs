@@ -42,7 +42,8 @@ impl Late {
 pub(super) fn hinted(m: &Module, f: &Function) -> bool {
     if m.library.hooks.iter().any(|(h, _)| matches!(h, abi::Hook::Add | abi::Hook::ReflectedAdd | abi::Hook::Concat)) { return false; }
     let adds = f.code.iter().enumerate().filter(|(pc, i)| matches!(i.op, Op::Binary { op: Arith::Add, .. }) && joining(m.rules_at(f, *pc)));
-    adds.take(2).count() == 2 && f.code.iter().any(|i| matches!(i.op, Op::Const { value: Const::Text(_), .. } | Op::Concat { .. } | Op::Format { .. }))
+    adds.take(2).count() == 2 && (f.param_types.contains(&Type::Text)
+        || f.code.iter().any(|i| matches!(i.op, Op::Const { value: Const::Text(_), .. } | Op::Concat { .. } | Op::Format { .. })))
 }
 
 fn joining(rules: Rules) -> bool { rules.has(Rules::ADD_TEXT) && rules.has(Rules::ADD_FORMATS) }

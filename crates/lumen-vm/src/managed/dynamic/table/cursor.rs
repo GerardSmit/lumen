@@ -389,6 +389,11 @@ impl Context {
         }
         match self.t_shape(v) {
             Some((kind @ (abi::OBJECT | abi::CLASS), _)) if self.unboxed(v).is_none() => self.t_iterate_table(v, kind, mode),
+            Some((abi::MAP | abi::SET, _)) if v.collection_fields().is_some() => {
+                let shown = self.t_field_keys(v, false)?;
+                let keys = self.t_ordered_keys(&shown)?.unwrap_or(shown);
+                self.t_new_cursor(Cursor::Ordered { source: v.clone(), keys, next: 0, mode: self.t_mode(abi::OBJECT, mode) })
+            }
             _ => self.iterate(v, mode),
         }
     }
@@ -454,7 +459,8 @@ impl Context {
 
     /// Snapshot names only. Release the table borrow before sorting keys or invoking a getter.
     pub(in crate::managed::dynamic) fn t_field_keys(&self, v: &Value, all: bool) -> Res<Vec<Value>> {
-        let keys = v.read_table(|t| {
+        let fields = v.collection_fields();
+        let keys = fields.as_ref().unwrap_or(v).read_table(|t| {
             let mut keys = Vec::new();
             keys.try_reserve_exact(t.entries()).ok()?;
             if all { keys.extend(t.every_key().cloned()); } else { keys.extend(t.first_keys().cloned()); }
@@ -578,7 +584,7 @@ impl Context {
         let kind = source.table_kind();
         let fields = match kind {
             Some(abi::OBJECT | abi::CLASS | abi::LIST) => Some(source.clone()),
-            _ => None,
+            _ => source.collection_fields(),
         };
         #[cfg(feature = "aot-buffer")]
         let view = self.typed_info(source).filter(|i| i.text_indices(self.rules()));
@@ -652,7 +658,9 @@ impl Context {
         if let Some(info) = self.typed_info(v).filter(|i| i.text_indices(self.rules())) {
             return self.t_view_properties(v, &info, Mode::Keys, true);
         }
-        if !matches!(self.t_shape(v), Some((abi::OBJECT | abi::CLASS, _))) { return super::super::library::drain(self, &self.iterate(v, 1)?); }
+        if !matches!(self.t_shape(v), Some((abi::OBJECT | abi::CLASS, _))) && v.collection_fields().is_none() {
+            return super::super::library::drain(self, &self.iterate(v, 1)?);
+        }
         let all = self.t_field_keys(v, true)?;
         Ok(self.t_ordered_keys(&all)?.unwrap_or(all))
     }
@@ -969,13 +977,11 @@ impl Context {
                     return Ok(None);
                 };
                 *next += 1;
-                if let Some(value) = self.lookup(source, &key)? {
-                    return Ok(Some(match *mode {
-                        Mode::Keys => Yield::One(key),
-                        Mode::Values => Yield::One(value),
-                        Mode::Pairs => Yield::Pair(key, value),
-                    }));
-                }
+                // Listing a key must never invoke its getter.
+                if !self.has_own(source, &key)? { continue; }
+                if *mode == Mode::Keys { return Ok(Some(Yield::One(key))); }
+                let value = self.field(source, &key)?;
+                return Ok(Some(if *mode == Mode::Pairs { Yield::Pair(key, value) } else { Yield::One(value) }));
             },
             Cursor::Done => Ok(None),
         }
