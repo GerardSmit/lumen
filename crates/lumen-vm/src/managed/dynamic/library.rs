@@ -252,7 +252,7 @@ impl Context {
             (I::MapHas, [key]) => self.contains(&r.get(on), &r.get(*key)).map(Value::bool),
             (I::MapSet, [key, value]) => {
                 let map = r.get(on);
-                self.set(&map, r.get(*key), r.get(*value)).map(|()| map)
+                maps::assign(self, &map, r.get(*key), r.get(*value)).map(|()| map)
             }
             (I::MapSize, []) => self.length(&r.get(on)).map(|n| int_out(self, n as i64)),
             (I::SetMetatable, [meta]) => {

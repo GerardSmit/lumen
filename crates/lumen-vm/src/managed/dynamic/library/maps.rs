@@ -186,7 +186,7 @@ fn new_empty(ctx: &Context, kind: u32) -> Res<Value> {
     ctx.new_table(table)
 }
 
-fn assign(ctx: &Context, on: &Value, key: Value, value: Value) -> Res<()> {
+pub(super) fn assign(ctx: &Context, on: &Value, key: Value, value: Value) -> Res<()> {
     if on.collection_fields().is_some() { put(ctx, on, key, value) } else { ctx.set(on, key, value) }
 }
 
@@ -426,6 +426,30 @@ mod tests {
                 assert!(!ctx.has_own(&on, key).unwrap());
                 assert_eq!(ctx.raw_get(&on, key).unwrap().unwrap().as_index(), Some(4));
             }
+        });
+    }
+
+    #[test]
+    fn register_map_stores_keep_uncommon_keys_out_of_properties() {
+        let rules = Rules::FIELDS_ARE_KEYS.with(Rules::COLLECTION_FIELDS).with(Rules::DISTINCT_BIGINTS);
+        with_names(rules, &[], |ctx| {
+            let map = new_empty(ctx, abi::MAP).unwrap();
+            let keys = [
+                Value::bool(false), Value::NIL,
+                #[cfg(feature = "aot-bigint")]
+                ctx.integer_value(u64::MAX.into()).unwrap(),
+            ];
+            for (i, key) in keys.iter().enumerate() {
+                let mut cells = [map.clone(), key.clone(), Value::int(i as i64)];
+                // SAFETY: the cells outlive both calls.
+                let r = unsafe { Regs::new(cells.as_mut_ptr().cast()) };
+                let stored = ctx.quick_intrinsic(Intrinsic::MapSet, &r, &[0, 1, 2], None).unwrap().unwrap();
+                assert!(stored.same(&map));
+                let got = ctx.quick_intrinsic(Intrinsic::MapGet, &r, &[0, 1], None).unwrap().unwrap();
+                assert_eq!(got.as_index(), Some(i as i64));
+                assert!(!ctx.has_own(&map, key).unwrap());
+            }
+            assert_eq!(ctx.length(&map).unwrap(), keys.len());
         });
     }
 
