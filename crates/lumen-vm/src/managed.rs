@@ -248,33 +248,49 @@ impl Context {
     fn reserve_slot<T>(&self, mut take: impl FnMut() -> Result<T, crate::heap::SlabError>) -> Result<T, u32> {
         if self.owners.get() == u32::MAX { return Err(self.fail(RESOURCE, ALLOCATION)); }
         // Compiled allocations consume the same countdown when taking a free slot directly.
-        let attempt = (self.heap.counters().left() > 0).then(&mut take);
-        let slot = match attempt {
-            Some(Ok(slot)) => slot,
-            pressure => {
-                let collected = self.collect_for_allocation();
-                if (!collected && pressure.is_some()) || self.heap.live_objects() >= i64::from(self.limits.0) {
-                    return Err(self.fail(RESOURCE, ALLOCATION));
-                }
-                if matches!(pressure, Some(Err(crate::heap::SlabError::OutOfMemory))) {
-                    // The allocator itself is short of memory. Return even warm spares before retrying.
-                    self.heap.trim_spares(0);
-                }
-                take().map_err(|_| self.fail(RESOURCE, ALLOCATION))?
+        let slot = if self.heap.counters().left() > 0 {
+            match take() {
+                Ok(slot) => slot,
+                Err(error) => self.retry_slot(Some(error), take)?,
             }
+        } else {
+            self.retry_slot(None, take)?
         };
         #[cfg(feature = "aot-observe")]
         self.record_allocation();
         Ok(slot)
     }
 
+    #[cfg(any(feature = "aot-array", feature = "aot-record", feature = "aot-string", feature = "aot-table"))]
+    #[cold]
+    #[inline(never)]
+    fn retry_slot<T>(&self, pressure: Option<crate::heap::SlabError>, take: impl FnOnce() -> Result<T, crate::heap::SlabError>) -> Result<T, u32> {
+        let collected = self.collect_for_allocation();
+        // A due countdown alone can wait for an edit to finish. A failed slot needs a collection.
+        if (!collected && pressure.is_some()) || self.heap.live_objects() >= i64::from(self.limits.0) {
+            return Err(self.fail(RESOURCE, ALLOCATION));
+        }
+        if matches!(pressure, Some(crate::heap::SlabError::OutOfMemory)) {
+            // The allocator itself is short of memory. Return even warm spares before retrying.
+            self.heap.trim_spares(0);
+        }
+        take().map_err(|_| self.fail(RESOURCE, ALLOCATION))
+    }
+
     /// Retry an independent backing allocation only if failure left its input intact.
     /// Drop all payload borrows before the retry. A caller in the middle of an edit
     /// leaves collection due instead, just like a slab allocation under a borrow.
     #[cfg(any(feature = "aot-string", feature = "aot-table"))]
-    #[inline]
+    #[inline(always)]
     fn try_storage<T>(&self, mut take: impl FnMut() -> Option<T>) -> Result<T, u32> {
         if let Some(value) = take() { return Ok(value); }
+        self.retry_storage(take)
+    }
+
+    #[cfg(any(feature = "aot-string", feature = "aot-table"))]
+    #[cold]
+    #[inline(never)]
+    fn retry_storage<T>(&self, take: impl FnOnce() -> Option<T>) -> Result<T, u32> {
         if self.collect_for_allocation() {
             self.heap.trim_spares(0);
             if let Some(value) = take() { return Ok(value); }

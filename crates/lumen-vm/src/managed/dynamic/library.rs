@@ -422,7 +422,7 @@ pub(super) fn give(ctx: &Context, values: Vec<Value>) -> Res<Value> {
 
 pub(super) fn give_all<const N: usize>(ctx: &Context, items: [Value; N]) -> Res<Value> {
     let mut out = Vec::new();
-    ctx.try_storage(|| out.try_reserve(N).ok())?;
+    reserve(ctx, &mut out, N)?;
     out.extend(items);
     give(ctx, out)
 }
@@ -434,8 +434,10 @@ pub(super) fn cloned(ctx: &Context, items: &[Value]) -> Res<Vec<Value>> {
     Ok(out)
 }
 
+#[inline]
 pub(super) fn reserve<T>(ctx: &Context, to: &mut Vec<T>, more: usize) -> Res<()> {
-    ctx.try_storage(|| to.try_reserve(more).ok())
+    if to.try_reserve(more).is_ok() { return Ok(()); }
+    ctx.retry_storage(|| to.try_reserve(more).ok())
 }
 
 pub(super) fn append(ctx: &Context, to: &mut String, s: &str) -> Res<()> {

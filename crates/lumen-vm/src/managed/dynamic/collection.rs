@@ -145,6 +145,28 @@ fn backing_storage_retries_once_with_no_stale_allocation_error() {
 }
 
 #[test]
+fn vector_reservation_preserves_the_contents_across_a_failed_retry() {
+    with_budget(32, 2, |ctx| {
+        let held = ctx.object(Object::Cell(Value::NIL)).unwrap();
+        let base = ctx.heap.live_objects();
+        let cycle = ctx.object(Object::Cell(Value::NIL)).unwrap();
+        ctx.write_cell(&cycle, cycle.clone()).unwrap();
+        drop(cycle);
+
+        let mut items = Vec::with_capacity(2);
+        ctx.push(&mut items, held.clone()).unwrap();
+        assert_eq!(ctx.heap.live_objects(), base + 1);
+        assert_eq!(library::reserve(ctx, &mut items, usize::MAX), Err(RESOURCE));
+        assert_eq!(ctx.pending.take(), ALLOCATION);
+        assert_eq!(ctx.heap.live_objects(), base);
+        assert_eq!(items.len(), 1);
+        assert!(items[0].same(&held));
+        ctx.push(&mut items, Value::NIL).unwrap();
+        assert_eq!(items.len(), 2);
+    });
+}
+
+#[test]
 fn a_failed_reservation_under_a_borrow_cannot_replay_an_edit() {
     with_budget(32, 2, |ctx| {
         let holder = ctx.object(Object::Cell(Value::NIL)).unwrap();
