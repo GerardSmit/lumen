@@ -98,6 +98,21 @@ pub(super) fn field_at_site(b: &mut FunctionBuilder<'_>, ctx: Value, fields: Fie
     slot_at(b, fields.slots, column, slow)
 }
 
+/// Try only the first layout. Its slot can be read in parallel with the object.
+/// A new site goes to the ordinary lookup so it can learn its first layout.
+pub(super) fn first_field(
+    b: &mut FunctionBuilder<'_>, ctx: Value, fields: Fields, site: u32, cold: Block, other: Block,
+) -> Value {
+    let (_, record) = method_entry(b, ctx, site, cold);
+    let primary = b.load(MemKind::I64U32, record, offset_of!(abi::Method, slot) as i32);
+    let zero = b.iconst(Type::I64, 0);
+    let learned = b.icmp(IntCC::Ne, primary, zero);
+    b.guard(learned, cold);
+    let (_, hit) = primary_of(b, fields.shape, record);
+    b.guard(hit, other);
+    slot_at(b, fields.slots, primary, other)
+}
+
 /// Match the complete key before using the slot. The shape certifies the extent
 /// of the current storage. The caller still checks presence and permission to write.
 pub(super) fn indexed_field(b: &mut FunctionBuilder<'_>, fields: Fields, (at, key): (usize, u32), slow: Block) -> Value {
@@ -681,6 +696,37 @@ mod tests {
             env.store(512 + offset_of!(abi::Method, slot) as u64, 4, u64::from(index));
             env.store(912 + u64::from(abi::TAG_OFFSET), 4, u64::from(tag));
             assert_eq!(run(&f, &mut env, &[0, 768]).unwrap(), [expected]);
+        }
+    }
+
+    #[test]
+    fn the_first_layout_uses_current_storage_and_misses_on_another_shape_or_a_non_slot() {
+        let mut f = Function::new("primary", Signature::new(vec![Type::I64; 3], vec![Type::I64]));
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let (ctx, shape, slots) = (b.block_params(entry)[0], b.block_params(entry)[1], b.block_params(entry)[2]);
+        let (cold, other) = (b.create_block(), b.create_block());
+        let word = first_field(&mut b, ctx, Fields { shape, slots }, 1, cold, other);
+        b.ret(&[word]);
+        for (miss, value) in [(cold, 1), (other, 2)] {
+            b.switch_to_block(miss);
+            let result = b.iconst(Type::I64, value);
+            b.ret(&[result]);
+        }
+        b.finish();
+        lumen_codegen::verify::verify(&f).unwrap();
+        let mut env = BufferEnv { mem: vec![0; 1024] };
+        env.store(0, 8, 32);
+        env.store(32 + offset_of!(abi::CallStack, methods) as u64, 8, 512);
+        assert_eq!(run(&f, &mut env, &[0, 4, 800]).unwrap(), [1]);
+        env.store(32 + offset_of!(abi::CallStack, method_count) as u64, 8, 1);
+        env.store(512 + offset_of!(abi::Method, shape) as u64, 8, 4);
+        for (shape, slots, index, expected) in [
+            (4, 800, 0, 1), (4, 800, 2, 816), (4, 832, 2, 848), (8, 800, 2, 2),
+            (0, 800, 2, 2), (4, 0, 2, 2), (4, 800, abi::LENGTH_SLOT, 2),
+        ] {
+            env.store(512 + offset_of!(abi::Method, slot) as u64, 4, u64::from(index));
+            assert_eq!(run(&f, &mut env, &[0, shape, slots]).unwrap(), [expected]);
         }
     }
 
