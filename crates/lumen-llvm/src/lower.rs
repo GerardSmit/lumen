@@ -183,7 +183,7 @@ struct Regions {
     kind: u32,
     /// `!invariant.load` and its empty node.
     fixed: (u32, Val),
-    tags: [(AliasClass, Val); 3],
+    tags: [(AliasClass, Val); 5],
 }
 
 impl Regions {
@@ -193,10 +193,14 @@ impl Regions {
         let node = |parts: &mut [Metadata]| (api.LLVMMDNodeInContext2)(context, parts.as_mut_ptr(), parts.len());
         let zero = (api.LLVMValueAsMetadata)((api.LLVMConstInt)((api.LLVMIntTypeInContext)(context, 64), 0, 0));
         let root = node(&mut [text("lumen")]);
-        let tags = [(AliasClass::FRAME, "frame"), (AliasClass::HEAP, "heap"), (AliasClass::OTHER, "other")].map(|(class, name)| {
-            let ty = node(&mut [text(name), root, zero]);
-            (class, (api.LLVMMetadataAsValue)(context, node(&mut [ty, ty, zero])))
-        });
+        let tag = |class, name, above| {
+            let ty = node(&mut [text(name), above, zero]);
+            (ty, (class, (api.LLVMMetadataAsValue)(context, node(&mut [ty, ty, zero]))))
+        };
+        let (heap, all) = tag(AliasClass::HEAP, "heap", root);
+        // Each of these overlaps the heap as a whole, and not the other one.
+        let parts = [(AliasClass::OBJECTS, "objects"), (AliasClass::BYTES, "bytes")].map(|(class, name)| tag(class, name, heap).1);
+        let tags = [tag(AliasClass::FRAME, "frame", root).1, all, tag(AliasClass::OTHER, "other", root).1, parts[0], parts[1]];
         let fixed = ((api.LLVMGetMDKindIDInContext)(context, c"invariant.load".as_ptr(), 14), (api.LLVMMetadataAsValue)(context, node(&mut [])));
         Self { kind: (api.LLVMGetMDKindIDInContext)(context, c"tbaa".as_ptr(), 4), fixed, tags }
     }
