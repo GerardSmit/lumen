@@ -2484,6 +2484,17 @@ impl<L: Lang> Slab<L> {
         self.parts[self.at].as_ptr()
     }
 
+    /// Install the helper context alone. While the slab is empty, both direct-call limits
+    /// equal the null top, so even a speculative direct call has to take its slow path.
+    #[inline(always)]
+    fn bind(&mut self, ctx: Ctx<L>) -> Entered<L> {
+        Entered {
+            ctx: std::mem::replace(&mut *self.ctx, ctx),
+            at: self.at,
+            ends: [self.top, self.end, self.words_end],
+        }
+    }
+
     /// Have frames for the native code of the thread of `ctx` to go on, `words`: for functions entered
     /// on words too, as many as the native stack has room for. What it gives is for [`Slab::left`].
     #[inline(always)]
@@ -2491,11 +2502,7 @@ impl<L: Lang> Slab<L> {
         if self.top.is_null() {
             self.onward();
         }
-        let last = Entered {
-            ctx: std::mem::replace(&mut *self.ctx, ctx),
-            at: self.at,
-            ends: [self.top, self.end, self.words_end],
-        };
+        let last = self.bind(ctx);
         self.words_end = std::ptr::null_mut();
         if L::JIT_FUNCTION.is_some() {
             if words {
@@ -2514,6 +2521,11 @@ impl<L: Lang> Slab<L> {
     #[inline(always)]
     fn left(&mut self, last: Entered<L>) {
         *self.ctx = last.ctx;
+        // A helper may have reentered and provisioned the first part. Keep that empty
+        // part available, just as when we provision it ourselves in `enter`.
+        if last.ends[0].is_null() {
+            return;
+        }
         self.at = last.at;
         [self.top, self.end, self.words_end] = last.ends;
     }
@@ -2558,6 +2570,9 @@ impl<L: Lang> Slab<L> {
     /// Have what runs below the code of `f` use the frames past it. What it gives is the `top` to put
     /// back.
     fn past(&mut self, f: *mut Frame<L>) -> *mut Frame<L> {
+        if self.top.is_null() {
+            self.onward();
+        }
         let top = self.top;
         if self.parts[self.at].as_ptr_range().contains(&f.cast_const()) {
             // SAFETY: it is one of them.
@@ -3117,7 +3132,7 @@ pub struct ProtoJit {
     old: RefCell<Vec<Rc<Native>>>,
     /// Cached across backedges. A policy rejection is not a permanent tier failure:
     /// a host can still request native code or change its compilation policy.
-    leaf: std::cell::OnceCell<bool>,
+    leaf: std::cell::OnceCell<Leaf>,
     /// Static method eligibility, checked only after the call threshold.
     hot_method: std::cell::OnceCell<bool>,
     /// Last hot header with no path back to itself through supported operations.
@@ -3953,13 +3968,30 @@ fn method_candidate<L: Lang>(p: &Proto<L>) -> bool {
     work + memory >= budget + 3 * helpers
 }
 
+/// A yield can park the frame without needing a callee frame. The leaf-loop policy
+/// still excludes it, even when the coroutine can enter without a slab.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Leaf {
+    Plain,
+    Yielding,
+    No,
+}
+
 /// The compiler emits the whole prototype, including code outside the hot
 /// loop. Reject calls (including generic iterators), interpreter exits and
 /// extensions that always need a VM helper. Inlined operations with a guarded
 /// slow path are eligible. Use decoded instructions, not auxiliary words.
-fn leaf<L: Lang>(p: &Proto<L>) -> bool {
+fn leaf<L: Lang>(p: &Proto<L>) -> Leaf {
     *p.jit.leaf.get_or_init(|| {
-        p.insns().all(|(_, i)| leaf_op::<L>(&i))
+        let mut kind = Leaf::Plain;
+        for (_, i) in p.insns() {
+            if i.op() == Some(Op::Yield) {
+                kind = Leaf::Yielding;
+            } else if !leaf_op::<L>(&i) {
+                return Leaf::No;
+            }
+        }
+        kind
     })
 }
 
@@ -3987,7 +4019,7 @@ pub(super) fn on_resume<L: Lang>(lang: &mut L, th: &mut Thread<L>) -> Option<u32
 #[inline(never)]
 fn resumed<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>, pc: usize) -> Option<u32> {
     let mode = lang.jit_mode();
-    if !enabled(lang) || matches!(mode, JitMode::Traces | JitMode::LeafLoops) {
+    if !backend_available::<L>() || matches!(mode, JitMode::Off | JitMode::Traces | JitMode::LeafLoops) {
         return None;
     }
     match p.tier.fstate.get() {
@@ -4153,8 +4185,14 @@ fn run_from<L: Lang>(lang: &mut L, th: &mut Thread<L>, entry: u32, again: &mut u
         lang: lang as *mut L,
         th: th as *mut Thread<L>,
     };
-    let words = !(L::YIELD_ANYWHERE && th.yieldable);
-    let last = th.jit.enter(ctx, words);
+    // A coroutine often never calls another function. Defer the first SLAB_FRAMES
+    // allocation and skip the native call headroom computation even on a reused thread.
+    let alone = th.yieldable && leaf(p) != Leaf::No;
+    let last = if alone && th.jit.top.is_null() {
+        th.jit.bind(ctx)
+    } else {
+        th.jit.enter(ctx, !alone && !(L::YIELD_ANYWHERE && th.yieldable))
+    };
     let mut jf: Frame<L> = blank_frame::<L>();
     jf.interp = &mut *th.jit.ctx;
     // SAFETY: the innermost frame selected this body and its guards.
@@ -4944,7 +4982,7 @@ fn compile_from<L: Lang>(lang: &mut L, p: &Proto<L>, keep: Option<Rc<Proto<L>>>,
     let region = 'region: {
         match mode {
             _ if p.native_requested() => None,
-            JitMode::LeafLoops if header.is_none() || !leaf(p) => return,
+            JitMode::LeafLoops if header.is_none() || leaf(p) != Leaf::Plain => return,
             JitMode::Traces if header.is_none() => {
                 // Automatic function entries were filtered by on_entry.
                 if log_enabled() {
