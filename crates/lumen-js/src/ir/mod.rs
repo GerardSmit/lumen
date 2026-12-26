@@ -573,6 +573,7 @@ fn build(sources: &[(String, String)], strict_module: bool, native: &dyn Fn(&str
         ids
     };
     let mut module = Module {
+        statics: 0,
         rules: rules(strict_module),
         usual: Default::default(),
         functions: Vec::new(),

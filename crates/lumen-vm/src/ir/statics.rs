@@ -26,8 +26,14 @@ struct Variable {
     full: bool,
     /// It gets one value, and nobody finds anything else in it but a hole.
     once: bool,
-    /// From this instruction of its function on, the register of the cell holds the value.
-    kept: Option<usize>,
+    /// In this function, from this instruction on, the register that the cell was made in holds the value. Other
+    /// functions can have the cell in a register, too, but never the value.
+    kept: Option<(FuncId, Reg, usize)>,
+}
+
+impl Variable {
+    fn keeps(&self, id: FuncId, cell: Reg, pc: usize) -> bool { self.kept == Some((id, cell, pc)) }
+    fn has(&self, id: FuncId, cell: Reg, pc: usize) -> bool { self.kept.is_some_and(|(home, r, at)| (home, r) == (id, cell) && at < pc) }
 }
 
 pub(crate) fn module(m: &mut Module) -> Result<(), String> {
@@ -99,7 +105,7 @@ fn variables(m: &Module, settled: &Settled) -> BTreeMap<usize, Variable> {
             unseen,
             full: present && (!empty || unseen) && !emptied.contains(&variable),
             once: single.is_some() && !nil,
-            kept: single.filter(|&(id, pc)| present && id == home && follows(f, birth, pc) && !cleared(f, r)).map(|s| s.1),
+            kept: single.filter(|&(id, pc)| present && id == home && follows(f, birth, pc) && !cleared(f, r)).map(|(_, pc)| (home, r, pc)),
         });
     }
     out
@@ -197,12 +203,12 @@ fn function(f: &mut Function, id: FuncId, settled: &Settled, all: &BTreeMap<usiz
             Op::NewCell { dst: r, src } | Op::SetCell { cell: r, src } => {
                 let Some(v) = register(r) else { return out.push(op) };
                 if matches!(op, Op::NewCell { .. }) && v.unseen { return; }
-                let keeps = v.kept == Some(pc);
+                let keeps = v.keeps(id, r, pc);
                 if keeps { out.push(Op::Copy { dst: r, src }); }
                 Op::SetStatic { index: v.index, src: if keeps { r } else { src } }
             }
             Op::GetCell { dst, cell, unset } => match register(cell) {
-                Some(v) if v.kept.is_some_and(|at| at < pc) => Op::Copy { dst, src: cell },
+                Some(v) if v.has(id, cell, pc) => Op::Copy { dst, src: cell },
                 Some(v) => read(v, dst, unset),
                 None => op,
             },
@@ -319,6 +325,37 @@ mod tests {
         assert_eq!((count(&m, |op| matches!(op, Op::SetStatic { .. })), count(&m, |op| matches!(op, Op::GetStatic { .. }))), (1, 1), "{m}");
         let settled = settled::module(&m);
         assert!(settled.cell(2, super::super::STATIC).is_some_and(|c| !c.hole));
+    }
+
+    #[test]
+    fn a_function_that_gets_the_cell_out_of_a_closure_reads_the_place() {
+        // Function 3 has the body of the user in place: the cell is in a register there, but never its value.
+        let mut m = program(|b| {
+            let (_, x) = cell(b, Const::Nil);
+            library(b);
+            set(b, x);
+            user(b, x);
+            let other = b.reg();
+            b.emit(Op::Closure { dst: other, function: 3, captures: vec![] });
+            b.set_global("other", other);
+        }, reads);
+        let mut other = Builder::new("other", 0);
+        for _ in 0..20 { other.reg(); }
+        let (f, same, x, y, end) = (other.reg(), other.reg(), other.reg(), other.reg(), other.label());
+        for _ in 0..20 { other.emit(Op::Nop); }
+        other.get_global(f, "user");
+        other.emit(Op::IsClosure { dst: same, src: f, function: 2 });
+        other.branch(same, false, end);
+        other.emit(Op::CaptureOf { dst: x, closure: f, function: 2, index: 0, cell: true });
+        other.emit(Op::GetCell { dst: y, cell: x, unset: false });
+        other.set_global("y", y);
+        other.bind(end);
+        other.ret([]);
+        m.functions.push(other.finish().unwrap());
+        let m = run(m);
+        assert_eq!(m.statics, 1, "{m}");
+        assert!(m.functions[3].code.iter().any(|i| matches!(i.op, Op::GetStatic { dst, .. } if dst == y)), "{m}");
+        assert!(!m.functions[3].code.iter().any(|i| matches!(i.op, Op::Copy { src, .. } if src == x)), "{m}");
     }
 
     #[test]
