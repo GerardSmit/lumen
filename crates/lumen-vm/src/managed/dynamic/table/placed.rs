@@ -179,7 +179,7 @@ impl Context {
             unsafe { Items::in_place(fields_of(Gc::as_ptr(&new.root)), new.room) }
         } else {
             let mut slots = Items::new();
-            if slots.try_reserve_exact(room).is_err() { return self.exhausted(); }
+            self.try_storage(|| slots.try_reserve_exact(room).ok())?;
             slots
         };
         new.fixed = Some(Fixed { shape: Held::of(shape), slots });

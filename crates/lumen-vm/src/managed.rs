@@ -268,6 +268,20 @@ impl Context {
         Ok(slot)
     }
 
+    /// Retry an independent backing allocation only if failure left its input intact.
+    /// Drop all payload borrows before the retry. A caller in the middle of an edit
+    /// leaves collection due instead, just like a slab allocation under a borrow.
+    #[cfg(any(feature = "aot-string", feature = "aot-table"))]
+    #[inline]
+    fn try_storage<T>(&self, mut take: impl FnMut() -> Option<T>) -> Result<T, u32> {
+        if let Some(value) = take() { return Ok(value); }
+        if self.collect_for_allocation() {
+            self.heap.trim_spares(0);
+            if let Some(value) = take() { return Ok(value); }
+        }
+        Err(self.fail(RESOURCE, ALLOCATION))
+    }
+
     /// A service may still be editing a payload when its backing storage
     /// needs to grow. Even reading collector scratch would alias that borrow.
     /// Defer to the next safe reservation instead of tracing a partial graph.

@@ -111,7 +111,7 @@ impl Context {
     fn t_declared(&self, types: &Value) -> Res<alloc::boxed::Box<[Declared]>> {
         let listed = types.read_table(|t| t.items.to_vec()).unwrap_or_default();
         let mut declared = Vec::new();
-        if declared.try_reserve_exact(listed.len()).is_err() { return self.exhausted(); }
+        self.try_storage(|| declared.try_reserve_exact(listed.len()).ok())?;
         declared.extend(listed.iter().map(|ty| match ty.as_index() {
             Some(tag) if tag == i64::from(abi::TEXT) => Declared::Text,
             Some(tag) => Declared::Tag(tag as u32),
@@ -144,7 +144,7 @@ impl Context {
     fn t_layout_names(&self, index: u32) -> Res<Vec<Value>> {
         let listed = self.constant(index).read_table(|t| t.items.to_vec()).unwrap_or_default();
         let mut names = Vec::new();
-        if names.try_reserve_exact(listed.len()).is_err() { return self.exhausted(); }
+        self.try_storage(|| names.try_reserve_exact(listed.len()).ok())?;
         for name in listed {
             let own = self.state().module.constants.iter().find(|c| c.same(&name) || (c.is_text() && self.identical(c, &name))).cloned();
             names.push(own.unwrap_or(name));
@@ -463,13 +463,13 @@ service! {
         let value = match imm {
             _ if imm & abi::TAKES_ITEMS != 0 => {
                 let mut items = Vec::new();
-                if items.try_reserve_exact(c as usize).is_err() { return ctx.exhausted(); }
+                ctx.try_storage(|| items.try_reserve_exact(c as usize).ok())?;
                 items.extend((b..b + c).map(|i| r.take(i)));
                 ctx.new_list(imm & !abi::TAKES_ITEMS, items)?
             }
             abi::LIST | abi::TUPLE | abi::VALUE if c == 0 => {
                 let mut items = Vec::new();
-                if items.try_reserve(room).is_err() { return ctx.exhausted(); }
+                ctx.try_storage(|| items.try_reserve(room).ok())?;
                 ctx.new_list(imm, items)?
             }
             abi::LIST | abi::TUPLE | abi::VALUE => ctx.new_list(imm, r.list(ctx, b, c)?)?,
@@ -799,7 +799,7 @@ service! {
                 }
                 let tail = fixed - star;
                 let mut rest = Vec::new();
-                if rest.try_reserve_exact(given - fixed).is_err() { return ctx.exhausted(); }
+                ctx.try_storage(|| rest.try_reserve_exact(given - fixed).ok())?;
                 rest.extend(values[star..given - tail].iter().cloned());
                 for i in 0..star { r.set(a + i as u32, at(i)); }
                 r.set(a + star as u32, ctx.new_list(abi::LIST, rest)?);

@@ -112,7 +112,7 @@ impl Context {
     pub(in crate::managed::dynamic) fn new_function(&self, index: u32, count: usize, extras: ExtrasBox) -> Res<Value> {
         let mut upvalues = Items::new();
         let within = if count <= MOST { count } else { 0 };
-        if within != count && upvalues.try_reserve_exact(count).is_err() { return self.exhausted(); }
+        if within != count { self.try_storage(|| upvalues.try_reserve_exact(count).ok())?; }
         let slot = self.claim(class_for(bytes(within)))?;
         // SAFETY: a new slot of a class that is large enough for all of this. It is a complete object before
         // anything can see it, and only the function uses the room for captures.

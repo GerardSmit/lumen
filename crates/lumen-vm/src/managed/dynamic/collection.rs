@@ -119,3 +119,63 @@ fn slab_growth_collects_cycles_before_either_limit_is_close() {
         assert_eq!(ctx.pending.get(), 0);
     });
 }
+
+#[test]
+fn backing_storage_retries_once_with_no_stale_allocation_error() {
+    with_budget(32, 2, |ctx| {
+        let base = ctx.heap.live_objects();
+        let cycle = ctx.object(Object::Cell(Value::NIL)).unwrap();
+        ctx.write_cell(&cycle, cycle.clone()).unwrap();
+        drop(cycle);
+        let mut calls = 0;
+        let result = ctx.try_storage(|| {
+            calls += 1;
+            (ctx.heap.live_objects() == base).then_some(42)
+        });
+        assert_eq!(calls, 2);
+        assert_eq!(result, Ok(42));
+        assert_eq!(ctx.pending.get(), 0);
+
+        let mut calls = 0;
+        let result = ctx.try_storage(|| { calls += 1; None::<()> });
+        assert_eq!(calls, 2);
+        assert_eq!(result, Err(RESOURCE));
+        assert_eq!(ctx.pending.take(), ALLOCATION);
+    });
+}
+
+#[test]
+fn a_failed_reservation_under_a_borrow_cannot_replay_an_edit() {
+    with_budget(32, 2, |ctx| {
+        let holder = ctx.object(Object::Cell(Value::NIL)).unwrap();
+        let base = ctx.heap.live_objects();
+        let cycle = ctx.object(Object::Cell(Value::NIL)).unwrap();
+        ctx.write_cell(&cycle, cycle.clone()).unwrap();
+        drop(cycle);
+        let edit = holder.payload().unwrap().borrow_mut();
+        let mut calls = 0;
+        let result = ctx.try_storage(|| { calls += 1; None::<()> });
+        assert_eq!(calls, 1);
+        assert_eq!(result, Err(RESOURCE));
+        assert_eq!(ctx.pending.take(), ALLOCATION);
+        assert_eq!(ctx.heap.live_objects(), base + 1);
+        drop(edit);
+        drop(ctx.object(Object::Cell(Value::NIL)).unwrap());
+        assert_eq!(ctx.heap.live_objects(), base);
+        assert_eq!(ctx.pending.get(), 0);
+    });
+}
+
+#[test]
+fn the_next_growth_interval_tracks_survivors_and_respects_the_object_limit() {
+    with_budget(13_000, 256, |ctx| {
+        let base = ctx.heap.live_objects();
+        let roots = (0..5_000).map(|_| ctx.object(Object::Cell(Value::NIL)).unwrap()).collect::<Vec<_>>();
+        assert_eq!(ctx.poll(), OK);
+        let live = base + roots.len() as i64;
+        assert_eq!(ctx.heap.counters().left(), live);
+        let more = (0..2_000).map(|_| ctx.object(Object::Cell(Value::NIL)).unwrap()).collect::<Vec<_>>();
+        assert_eq!(ctx.poll(), OK);
+        assert_eq!(ctx.heap.counters().left(), 13_000 - live - more.len() as i64);
+    });
+}

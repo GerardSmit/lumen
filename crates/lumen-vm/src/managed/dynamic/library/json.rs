@@ -297,7 +297,7 @@ impl Writer<'_> {
     }
 
     fn quoted(&mut self, s: &str) -> Res<()> {
-        if self.out.try_reserve(s.len().saturating_add(2)).is_err() { return self.ctx.exhausted(); }
+        self.ctx.try_storage(|| self.out.try_reserve(s.len().saturating_add(2)).ok())?;
         json::quote_into(&mut self.out, s, &self.quote);
         self.check()
     }
@@ -378,7 +378,7 @@ impl Writer<'_> {
 
     /// Room for a number.
     fn room(&mut self) -> Res<()> {
-        if self.out.try_reserve(32).is_err() { return self.ctx.exhausted(); }
+        self.ctx.try_storage(|| self.out.try_reserve(32).ok())?;
         Ok(())
     }
 

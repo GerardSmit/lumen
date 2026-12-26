@@ -228,7 +228,7 @@ pub(super) fn module(ctx: &Context, args: &[Value]) -> Res<Value> {
     (module.items)(&mut items);
     let object = ctx.module_object(view, items)?;
     let mut modules = bound.modules.borrow_mut();
-    if modules.try_reserve(1).is_err() { return ctx.exhausted(); }
+    ctx.try_storage(|| modules.try_reserve(1).ok())?;
     modules.push((module, view, object.clone()));
     Ok(object)
 }
@@ -279,7 +279,7 @@ impl Context {
             Some(i) => i,
             None => {
                 if functions.len() >= (u32::MAX - abi::BOUND_NATIVE) as usize { return self.raise(abi::TYPE); }
-                if functions.try_reserve(1).is_err() { return self.exhausted(); }
+                self.try_storage(|| functions.try_reserve(1).ok())?;
                 functions.push((f, view));
                 functions.len() - 1
             }
@@ -535,7 +535,7 @@ impl Host for Compiled {
     fn to_byte_vec(cx: &Cx<'_>, v: &Value, at: Slot) -> Result<Vec<u8>, u32> {
         let bytes = Self::to_bytes(cx, v, at)?;
         let mut out = Vec::new();
-        if out.try_reserve_exact(bytes.len()).is_err() { return cx.context.exhausted(); }
+        cx.context.try_storage(|| out.try_reserve_exact(bytes.len()).ok())?;
         out.extend_from_slice(bytes);
         Ok(out)
     }
@@ -710,7 +710,7 @@ impl RecordHost for Compiled {
         if names.len() != N { return Ok(None); }
         if s.view.positional() {
             let mut items = Vec::new();
-            if items.try_reserve_exact(N).is_err() { return ctx.exhausted(); }
+            ctx.try_storage(|| items.try_reserve_exact(N).ok())?;
             items.extend(values.iter().map(|&x| Value::num(x)));
             return ctx.new_list(abi::VALUE, items).map(Some);
         }

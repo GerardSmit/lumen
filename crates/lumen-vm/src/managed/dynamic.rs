@@ -813,10 +813,19 @@ impl RecordsMut<'_> {
     /// Push an activation. False when memory ran out.
     pub fn push(&mut self, activation: Activation) -> bool {
         if !self.try_reserve(1) { return false; }
+        self.push_reserved(activation);
+        true
+    }
+    /// Keep ownership of the activation until there is room for it.
+    fn push_with_retry(&mut self, ctx: &Context, activation: Activation) -> Res<()> {
+        ctx.try_storage(|| self.try_reserve(1).then_some(()))?;
+        self.push_reserved(activation);
+        Ok(())
+    }
+    fn push_reserved(&mut self, activation: Activation) {
         let depth = self.stack().depth as usize;
         self.records()[depth].write(activation);
         self.stack().depth += 1;
-        true
     }
     pub fn pop(&mut self) -> Option<Activation> {
         let depth = (self.stack().depth as usize).checked_sub(1)?;
@@ -1089,7 +1098,9 @@ impl Context {
     }
     /// An exhausted budget. Handlers of the program never see it.
     pub(super) fn exhausted<T>(&self) -> Res<T> {
-        // A failed resize may hold a mutable table borrow. Do not collect in error handling.
+        // Some failures follow a partial mutation or a transfer of ownership.
+        // Replaying the operation could duplicate effects. A payload may also
+        // still be borrowed, so request collection at the next safe reservation.
         self.heap.set_due(0);
         Err(self.fail(RESOURCE, ALLOCATION))
     }
@@ -1167,11 +1178,16 @@ impl Context {
         self.new_table(Table::from_items(kind, items))
     }
     pub(super) fn boxed<T>(&self, value: T) -> Res<Box<T>> {
-        inline::try_box(value).map_or_else(|| self.exhausted(), Ok)
+        // The fallible box constructor consumes its input even on failure. Reserve
+        // uninitialized storage first so a retry still has the original value.
+        #[cfg(all(feature = "gc-fallible-init", not(feature = "hosted")))]
+        return self.try_storage(|| Box::<T>::try_new_uninit().ok()).map(|slot| Box::write(slot, value));
+        #[cfg(not(all(feature = "gc-fallible-init", not(feature = "hosted"))))]
+        Ok(Box::new(value))
     }
     /// Append with a fallible reservation.
     pub(super) fn push<T>(&self, to: &mut Vec<T>, value: T) -> Res<()> {
-        if to.try_reserve(1).is_err() { return self.exhausted(); }
+        self.try_storage(|| to.try_reserve(1).ok())?;
         to.push(value);
         Ok(())
     }

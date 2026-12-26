@@ -818,7 +818,7 @@ impl Context {
                         if ka == kb && matches!(ka, abi::LIST | abi::TUPLE) {
                             let mut items = self.collect(a)?;
                             let more = self.collect(b)?;
-                            if items.try_reserve(more.len()).is_err() { return self.exhausted(); }
+                            self.try_storage(|| items.try_reserve(more.len()).ok())?;
                             items.extend(more);
                             let joined = self.new_list(ka, items)?;
                             let (la, lb) = (a.with_table(|t| (t.labels, t.name.clone())), b.read_table(|t| t.labels));
@@ -879,7 +879,7 @@ impl Context {
         let times = usize::try_from(n.max(0)).unwrap_or(usize::MAX);
         if !items.len().checked_mul(times).is_some_and(|total| total <= MAX_REPEAT) { return self.exhausted(); }
         let mut out = Vec::new();
-        if out.try_reserve(items.len() * times).is_err() { return self.exhausted(); }
+        self.try_storage(|| out.try_reserve(items.len() * times).ok())?;
         for _ in 0..times { out.extend(items.iter().cloned()); }
         self.new_list(kind, out)
     }
@@ -1090,7 +1090,7 @@ impl Context {
     fn join(&self, parts: &[Value]) -> Res<Value> {
         let strict = self.rules().has(Rules::STRICT_CONCAT);
         let mut texts = Vec::new();
-        if texts.try_reserve(parts.len()).is_err() { return self.exhausted(); }
+        self.try_storage(|| texts.try_reserve(parts.len()).ok())?;
         for (i, part) in parts.iter().enumerate() {
             if strict && !part.is_text() && (self.plain_number(part).is_none() || part.tag() == abi::BOOL) {
                 let (lhs, rhs) = if i + 1 < parts.len() { (part, &parts[i + 1]) } else { (&parts[i.saturating_sub(1)], part) };

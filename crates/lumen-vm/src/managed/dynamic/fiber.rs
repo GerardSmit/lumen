@@ -425,8 +425,7 @@ impl Context {
         let need = with_fiber(fiber, |f| f.co.frame().map(|p| (p.words.len(), p.acts.len()))).flatten();
         let Some((words, acts)) = need else { return Ok(()) };
         if st.top().saturating_add(words) > st.stack.len() { return self.raise(abi::STACK_LIMIT); }
-        let reserved = st.activations.borrow_mut().try_reserve(acts);
-        if reserved { Ok(()) } else { self.exhausted() }
+        self.try_storage(|| st.activations.borrow_mut().try_reserve(acts).then_some(()))
     }
 
     /// Move a parked fiber's words and activations back to the current top. Their storage stays for
@@ -538,10 +537,10 @@ impl Context {
             }
             Err(SUSPENDED) => {
                 let mut fresh = sched.pcs.borrow_mut();
-                if pcs.try_reserve(fresh.len()).is_err() {
+                if let Err(status) = self.try_storage(|| pcs.try_reserve(fresh.len()).ok()) {
                     drop(fresh);
                     self.reset_stack(depth, base);
-                    return Run::Failed(self.fail(RESOURCE, ALLOCATION));
+                    return Run::Failed(status);
                 }
                 pcs.extend(fresh.drain(..).rev());
                 drop(fresh);
@@ -730,7 +729,7 @@ impl Context {
         self.reserve_resume(fiber)?;
         let sched = &self.state().fibers;
         let mut current = sched.current.borrow_mut();
-        if current.try_reserve(1).is_err() { drop(current); return self.exhausted(); }
+        self.try_storage(|| current.try_reserve(1).ok())?;
         current.push(fiber.clone());
         drop(current);
         let blocked = sched.blocked.replace(0);
