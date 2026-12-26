@@ -80,6 +80,36 @@ fn changed_library() {
 
 /// The program is also one of those that are compiled ahead of time.
 #[test]
+fn live_words_across_guards_and_exceptional_calls() {
+    check("live words", r#"
+        let effects = 0;
+        function left() { effects++; return 7; }
+        function combine(a, n, b, fail) {
+            if (a !== b) throw 0;
+            if (fail) throw a;
+            return n + b.value;
+        }
+        function visit(o, fail) {
+            const saved = o.box;
+            return combine(saved, left() + o.x * 2, saved, fail);
+        }
+        const original = { value: 11 };
+        const o = { box: original, x: 3 };
+        let sum = 0;
+        for (let i = 0; i < 80; i++) sum += visit(o, false);
+        Object.defineProperty(o, "x", { get() {
+            effects += 10;
+            o.box = { value: 100 };
+            return "4";
+        } });
+        console.log(sum + visit(o, false));
+        o.box = original;
+        try { visit(o, true); } catch (e) { console.log(e === original); }
+        console.log(effects);
+    "#, "1946\ntrue\n102");
+}
+
+#[test]
 fn early_returns() {
     let program = include_str!("../../../examples/console-gc/programs/javascript/early_returns.js");
     check("early_returns", program, include_str!("fixtures/compiled/early_returns.txt"));

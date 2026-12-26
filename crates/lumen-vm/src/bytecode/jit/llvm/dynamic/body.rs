@@ -283,7 +283,7 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
             },
             warm: &|pc| !(large || once) || loops.iter().any(|&(from, to)| (from..=to).contains(&pc)),
         };
-        t.find_loans(p, &around);
+        t.find_loans(p, &ends, &around);
         t.find_spans(p, build.ir, &around);
         leaders.extend(t.fallbacks());
     }
@@ -3183,8 +3183,7 @@ impl Lower<'_, '_, '_> {
         if count == 2 && open == 0 {
             // One value moves to register 0, where the caller takes it.
             self.hand(0, a)?;
-            let exit = self.precise_exit().unwrap_or_else(|| self.returned_exit());
-            self.b.jump(exit, &[]);
+            self.finish_one();
             return Ok(false);
         }
         let status = self.raw(Service::Return, a, count, 0, open)?;
@@ -3215,6 +3214,11 @@ impl Lower<'_, '_, '_> {
         }
         self.known.clear();
         Ok(())
+    }
+
+    fn finish_one(&mut self) {
+        let exit = self.precise_exit().unwrap_or_else(|| self.returned_exit());
+        self.b.jump(exit, &[]);
     }
 
     fn returned_exit(&mut self) -> Block {

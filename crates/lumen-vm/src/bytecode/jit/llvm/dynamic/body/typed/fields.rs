@@ -237,7 +237,7 @@ pub(super) mod tests {
         let acts = super::super::super::super::twin::acts_of(&m, 0);
         let policy = Policy { rules: RULES, guess: Kind::Num, suspends: false, packed: false, expects: false };
         let mut t = Typed::of(f, &flow, &acts, policy, &Default::default(), &|_| false, &hinted(f)).unwrap();
-        t.find_loans(f, &Around { windows: &|_| vec![], fields: &|_| true, warm: &|_| true });
+        t.find_loans(f, &ir::live::Ends::of(f), &Around { windows: &|_| vec![], fields: &|_| true, warm: &|_| true });
         let start = flow.start();
         (t, start, m)
     }
