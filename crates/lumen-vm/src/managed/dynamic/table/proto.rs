@@ -649,8 +649,8 @@ impl Context {
         drop(gone);
     }
 
-    /// Whether nothing the map or set `on` of the kind `kind` inherits from has a name of the library or of a hook,
-    /// but for the one that makes it weak. The answer is kept for the prototype while nothing it was read from changes.
+    /// Whether nothing the map or set inherits from can intercept an entry operation.
+    /// Keep the answer for the prototype while nothing it was read from changes.
     #[cfg(target_pointer_width = "64")]
     pub(super) fn t_inherits_library(&self, on: &Value, kind: u32) -> bool {
         if self.rules().has(Rules::FIELD_ROLES) { return false; }
@@ -660,9 +660,7 @@ impl Context {
             (u.changes == table::changes() && !u.proto.is_nil() && u.proto.same(&t.proto)).then_some(u.lacks != 0)
         }).flatten();
         if let Some(known) = known { return known; }
-        let weak = self.state().module.hooks[Hook::Weak as usize];
-        let clear = |k: &Value| !k.is_text() || self.hash(k).is_ok_and(|h| !self.t_names_library(h))
-            || weak != abi::NONE && self.identical(self.constant(weak), k);
+        let clear = |k: &Value| !k.is_text() || self.hash(k).is_ok_and(|h| !self.library_hashes(true).any(|name| name == h));
         // Only tables are looked at.
         let ends = |proto: &Value| matches!(proto.tag(), abi::NIL | abi::NULL) || proto.table_kind().is_some();
         if on.read_table(|t| ends(&t.proto)) != Some(true) { return false; }
