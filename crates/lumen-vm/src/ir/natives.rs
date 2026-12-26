@@ -77,8 +77,8 @@ impl<'m> Names<'m> {
 struct Declared<'m> {
     /// The constants in namespaces, by the names of both.
     constants: BTreeMap<(&'m [u8], &'m [u8]), &'m Const>,
-    /// The globals that the program assigns, and the members that it assigns through a global. Relying on one of
-    /// those would make the answer no for all the others.
+    /// The globals that the program assigns, also by a store to an object that may hold them, and the members that
+    /// it assigns through a global. Relying on one of those would make the answer no for all the others.
     spaces: BTreeSet<Vec<u8>>,
     members: BTreeSet<(Vec<u8>, Vec<u8>)>,
     /// The members that it is asked for.
@@ -105,7 +105,11 @@ impl<'m> Declared<'m> {
                     Op::SetGlobal { name: Const::Text(name), .. } => { spaces.insert(name.clone()); }
                     Op::SetField { on, name: Const::Text(name), .. } => {
                         let straight = straight.get_or_insert_with(|| Straight::of(f));
-                        if let Some(space) = straight.origin(f, pc, *on).and_then(|(at, _)| global(&f.code[at].op)) { members.insert((space.to_vec(), name.clone())); }
+                        match straight.origin(f, pc, *on).and_then(|(at, _)| global(&f.code[at].op)) {
+                            Some(space) => { members.insert((space.to_vec(), name.clone())); }
+                            None if globals.iter().any(|(global, _)| global.as_bytes() == name) => { spaces.insert(name.clone()); }
+                            None => {}
+                        }
                     }
                     _ => {}
                 }
@@ -353,7 +357,9 @@ mod tests {
     fn what_the_program_assigns_itself_is_not_relied_on() {
         let with = |change: &dyn Fn(&mut Builder)| relies(true, true, |b| { change(b); let out = floor(b, 0); b.ret([out]); });
         let store = |space: &'static str, name: &'static str| move |b: &mut Builder| { let t = b.reg(); b.get_global(t, space); b.set_field(t, name, 0); };
-        let cases: [(&dyn Fn(&mut Builder), usize); 5] = [
+        let cases: [(&dyn Fn(&mut Builder), usize); 7] = [
+            // The object can be that of the globals.
+            (&|b: &mut Builder| b.set_field(0, "math", 0), 0), (&|b: &mut Builder| b.set_field(0, "floor", 0), 1),
             (&store("math", "other"), 1), (&store("number", "floor"), 1), (&store("math", "floor"), 0),
             (&|b: &mut Builder| b.set_global("math", 0), 0), (&|b: &mut Builder| b.set_global("other", 0), 1),
         ];
