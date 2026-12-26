@@ -52,8 +52,9 @@ pub struct CallStack {
     /// The activations live, and room for how many.
     pub depth: u64,
     pub room: u64,
-    /// Direct calls compiled code may still nest before the runtime measures the native stack.
-    pub budget: u64,
+    /// Compiled code pushes an activation itself while fewer than this many are live. The runtime finds room for
+    /// more and measures the native stack for them. Never above `room`.
+    pub limit: u64,
     /// The address of the first [`Site`], and how many there are.
     pub sites: u64,
     pub site_count: u64,
@@ -97,6 +98,8 @@ pub struct CallStack {
     pub literal_count: u64,
     /// The address of the [`Burial`] of this runtime, or zero when objects go through it alone.
     pub burial: u64,
+    /// The address of the first static of the program, one word each. It stays as long as the program is open.
+    pub statics: u64,
 }
 
 /// How compiled code enters a plain closure of a function itself: one without bound values or
@@ -1436,6 +1439,10 @@ services! {
     GetUpvalueCell = 52, "aot-dynamic", lumen_d1_get_upvalue_cell, ANY;
     /// `*U(b) = R(a)`.
     SetUpvalueCell = 53, "aot-dynamic", lumen_d1_set_upvalue_cell, ANY;
+    /// `R(a) = S(b)`. A HOLE throws MISSING unless `c` is 1.
+    GetStatic = 56, "aot-dynamic", lumen_d1_get_static, ANY;
+    /// `S(b) = R(a)`.
+    SetStatic = 57, "aot-dynamic", lumen_d1_set_static, ANY;
     /// `R(a) = closure(F(imm))`.
     Closure = 54, "aot-dynamic", lumen_d1_closure, ANY;
     /// Upvalue `b` of the closure `R(a)` is `R(c)` (`imm` 0) or `U(c)` (1).
@@ -2905,6 +2912,8 @@ const _: () = assert!(HOOKS <= 64);
 /// * exports: `u32 n`, each `u32 name constant`, resolved as a global
 /// * rule sets: `u32 n`, each a `u128` that differs from the header's only in flags that do not
 ///   describe data ([`Rules::DATA`]). Set `k` of [`RULES`] is the header's for 0, else record `k - 1`.
+/// * statics: `u32`, how many words of its own the program has, at most [`STATICS`]
+///
 /// Constant tags beyond the word tags. BIG: `u8 sign (1 negative), u32 length,
 /// little endian magnitude`. BYTES: `u32 length, bytes`. LIST, TUPLE, SET and
 /// FROZEN_SET: `u32 count`, then a `u32` constant each. MAP: `u32 count`, then a
@@ -2920,7 +2929,9 @@ pub const CONST_FROZEN_SET: u32 = 0x45;
 pub const CONST_MAP: u32 = 0x46;
 
 pub const MAGIC: u32 = 0x3144_4d4c;
-pub const IMAGE_VERSION: u32 = 3;
+pub const IMAGE_VERSION: u32 = 4;
+/// The most statics of a program.
+pub const STATICS: u32 = 1 << 16;
 /// Index of no constant.
 pub const NONE: u32 = u32::MAX;
 /// Bit of an intrinsic word in the methods section: evaluate on field read.

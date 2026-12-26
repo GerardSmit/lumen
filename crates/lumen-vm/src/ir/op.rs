@@ -34,6 +34,9 @@ impl Private {
     pub fn key(self) -> Const { Const::Text(format!("\0{}{}:{}", if self.shared { 's' } else { 'p' }, self.class, self.index).into_bytes()) }
 }
 
+/// Tells a static from a capture where both have one number.
+pub(crate) const STATIC: usize = 1 << 24;
+
 /// A two operand operator.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[repr(u32)]
@@ -228,6 +231,10 @@ pub enum Op {
     GetCapture { dst: Reg, index: usize },
     GetCapturedCell { dst: Reg, index: usize },
     SetCapturedCell { index: usize, src: Reg },
+    /// Read the static `index`, see [`super::Module::statics`]. Reading one that holds HOLE is an error unless
+    /// `unset` is allowed. With `once`, every later read finds what this one does.
+    GetStatic { dst: Reg, index: usize, unset: bool, once: bool },
+    SetStatic { index: usize, src: Reg },
     Closure { dst: Reg, function: FuncId, captures: Vec<Capture> },
 
     // Globals.
@@ -494,6 +501,26 @@ impl Op {
         })
     }
 
+    /// The register that a read of a captured cell or a static fills, which of them it reads (a static with
+    /// [`STATIC`]), and whether that may be unset.
+    pub(crate) fn reads_variable(&self) -> Option<(Reg, usize, bool)> {
+        match *self {
+            Self::GetCapturedCell { dst, index } => Some((dst, index, false)),
+            Self::GetStatic { dst, index, unset, .. } => Some((dst, index | STATIC, unset)),
+            _ => None,
+        }
+    }
+
+    /// The captured cell or static that the operation stores in, as [`Op::reads_variable`] names it, and the register
+    /// with the value.
+    pub(crate) fn stores_variable(&self) -> Option<(usize, Reg)> {
+        match *self {
+            Self::SetCapturedCell { index, src } => Some((index, src)),
+            Self::SetStatic { index, src } => Some((index | STATIC, src)),
+            _ => None,
+        }
+    }
+
     /// Call `f` with every register operand, and whether it is written.
     pub fn visit(&self, f: &mut dyn FnMut(Reg, bool)) {
         fn all(f: &mut dyn FnMut(Reg, bool), rs: &[Reg]) { rs.iter().for_each(|&r| f(r, false)); }
@@ -502,7 +529,7 @@ impl Op {
         }
         match self {
             Self::Nop | Self::Reached | Self::Leave | Self::Fail { .. } | Self::Line { .. } | Self::Jump { .. } => {}
-            Self::Const { dst, .. } | Self::Literal { dst, .. } | Self::GetCapture { dst, .. } | Self::GetCapturedCell { dst, .. }
+            Self::Const { dst, .. } | Self::Literal { dst, .. } | Self::GetCapture { dst, .. } | Self::GetCapturedCell { dst, .. } | Self::GetStatic { dst, .. }
             | Self::NewSized { dst, .. } | Self::GetPath { dst, .. } | Self::GetGlobal { dst, .. } | Self::RestList { dst, .. } | Self::ArgCount { dst } | Self::RestCount { dst } | Self::NewTarget { dst } | Self::Intact { dst }
             | Self::Running { dst } => f(*dst, true),
             Self::Copy { dst, src } | Self::NewCell { dst, src } | Self::Negate { dst, src } | Self::Invert { dst, src }
@@ -514,7 +541,7 @@ impl Op {
             | Self::NewObject { dst, proto: src, .. } | Self::NewCopy { dst, from: src, .. } => { f(*src, false); f(*dst, true); }
             Self::Clear { first, count } => (*first..first + count).for_each(|r| f(r, true)),
             Self::SetCell { cell, src } => all(f, &[*cell, *src]),
-            Self::SetCapturedCell { src, .. } | Self::SetGlobal { src, .. } => f(*src, false),
+            Self::SetCapturedCell { src, .. } | Self::SetStatic { src, .. } | Self::SetGlobal { src, .. } => f(*src, false),
             Self::RunsNative { dst, callee, on, .. } => {
                 f(*callee, false);
                 on.iter().for_each(|&r| f(r, false));

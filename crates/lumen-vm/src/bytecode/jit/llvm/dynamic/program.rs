@@ -330,6 +330,7 @@ impl Compiler {
         ir::inline::program(&mut program)?;
         ir::cursors::module(&mut program);
         program.declare();
+        ir::statics::module(&mut program)?;
         super::captures::promote(&mut program);
         ir::resolve::module(&mut program);
         ir::scalars::module(&mut program);
@@ -413,6 +414,7 @@ impl Compiler {
         let mut img = image::Image {
             pool: std::mem::take(&mut build.pool), functions, globals: Default::default(), methods: Default::default(),
             hooks: Default::default(), kinds: Default::default(), errors: Default::default(), callees: Default::default(), exports: Default::default(),
+            statics: program.statics as u32,
         };
         for &text in &callees { img.callees.add(None, &[text]); }
         let library = &program.library;

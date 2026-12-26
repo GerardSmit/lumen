@@ -30,6 +30,7 @@ struct Image<'a> {
     exports: Vec<u32>,
     callees: Vec<u32>,
     sets: Vec<Rules>,
+    statics: usize,
 }
 
 struct Reader<'a> {
@@ -129,7 +130,7 @@ impl<'a> Image<'a> {
         for _ in 0..count { constants.push(Self::constant(&mut r, rules, constants.len())?); }
         let mut image = Self {
             rules, constants, functions: Vec::new(), globals: Vec::new(), methods: Vec::new(),
-            hooks: [abi::NONE; abi::HOOKS], kind_names: Vec::new(), errors: Vec::new(), exports: Vec::new(), callees: Vec::new(), sets: Vec::new(),
+            hooks: [abi::NONE; abi::HOOKS], kind_names: Vec::new(), errors: Vec::new(), exports: Vec::new(), callees: Vec::new(), sets: Vec::new(), statics: 0,
         };
 
         let count = r.count(24)?;
@@ -238,6 +239,7 @@ impl<'a> Image<'a> {
             if rules.data_difference(set).is_some() { return None; }
             image.sets.push(set);
         }
+        image.statics = usize::try_from(r.u32()?).ok().filter(|&n| n <= abi::STATICS as usize)?;
         (r.pos == bytes.len()).then_some(image)
     }
 }
@@ -498,8 +500,9 @@ fn build(ctx: &Context, image: &mut Image<'_>) -> Res<(Box<State>, Vec<u32>)> {
     // At most a quarter of the slab budget the host states, but deep enough for
     // ordinary recursion.
     let words = (ctx.limits.1 / (4 * size_of::<Word>())).clamp(MIN_STACK_WORDS, MAX_STACK_WORDS);
-    if cells.try_reserve_exact(words).is_err() { return ctx.exhausted(); }
-    cells.resize_with(words, || UnsafeCell::new(Value::NIL));
+    if cells.try_reserve_exact(image.statics + words).is_err() { return ctx.exhausted(); }
+    cells.resize_with(image.statics, || UnsafeCell::new(Value::plain(Word { tag: abi::HOLE, aux: 0, bits: 0 })));
+    cells.resize_with(image.statics + words, || UnsafeCell::new(Value::NIL));
     let mut hints = Vec::new();
     if hints.try_reserve_exact(constants.len()).is_err() { return ctx.exhausted(); }
     for (i, c) in constants.iter_mut().enumerate() {
@@ -518,7 +521,7 @@ fn build(ctx: &Context, image: &mut Image<'_>) -> Res<(Box<State>, Vec<u32>)> {
     state.globals.adjust_table(|t| t.scope = true);
     state.stack = cells.into_boxed_slice();
     let room = state.stack.len() / 8;
-    state.activations.bind(&state.stack, room, &state.module.constants);
+    state.activations.bind(&state.stack, room, &state.module.constants, image.statics);
     Ok((ctx.boxed(state)?, class_names))
 }
 
@@ -823,7 +826,7 @@ pub(super) mod tests {
 
     fn minimal_image() -> Vec<u8> {
         let mut v = header(0);
-        empty_sections(&mut v, 10);
+        empty_sections(&mut v, 11);
         v
     }
 
@@ -863,7 +866,7 @@ pub(super) mod tests {
             image.push(hook as u8);
             image.extend(name.to_le_bytes());
         }
-        empty_sections(&mut image, 5);
+        empty_sections(&mut image, 6);
         with_image(&image, test);
     }
 
@@ -889,7 +892,7 @@ pub(super) mod tests {
         image.extend(abi::NONE.to_le_bytes());
         image.extend(flags.to_le_bytes());
         for field in [4u16, 2, 2, 0, 0, 0, 0, 0] { image.extend(field.to_le_bytes()); }
-        empty_sections(&mut image, 8);
+        empty_sections(&mut image, 9);
         with_image(&image, |ctx| {
             ctx.state().module.functions[0].body.set(Some(body));
             test(ctx, ctx.new_closure(0).unwrap());
@@ -917,7 +920,7 @@ pub(super) mod tests {
                 image.push(abi::BIG_UINT as u8);
                 image.extend(n.to_le_bytes());
             }
-            empty_sections(&mut image, 9);
+            empty_sections(&mut image, 10);
             #[cfg(not(feature = "aot-bigint"))]
             assert!(Image::parse(&image).is_none());
             #[cfg(feature = "aot-bigint")]
@@ -939,12 +942,53 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn statics_are_words_of_the_program_below_its_registers() {
+        let image = |statics: u32| {
+            let mut v = header(0);
+            empty_sections(&mut v, 10);
+            v.extend(statics.to_le_bytes());
+            v
+        };
+        assert!(Image::parse(&image(abi::STATICS + 1)).is_none());
+        with_image(&image(3), |ctx| {
+            let state = ctx.state();
+            assert_eq!(state.top(), 3);
+            // SAFETY: the thread owns the open, idle context.
+            assert_eq!(unsafe { (*state.activations.header()).statics }, state.stack.as_ptr() as usize as u64);
+            let mut regs = [ctx.new_list(abi::LIST, Vec::new()).unwrap(), Value::NIL];
+            let list = regs[0].clone();
+            let raw = ctx as *const Context as *mut Context;
+            let base = regs.as_mut_ptr().cast::<Word>();
+            // SAFETY: two valid registers, and the program has the statics that are named.
+            unsafe {
+                let read = |index, unset| super::super::call::lumen_d1_get_static(raw, base, 1, index, unset, 0);
+                assert_eq!(read(2, 0), EXCEPTION);
+                assert_eq!(read(2, 1), OK);
+                assert_eq!((*base.add(1)).tag, abi::HOLE);
+                let owners = list.payload().unwrap().strong();
+                assert_eq!(super::super::call::lumen_d1_set_static(raw, base, 0, 2, 0, 0), OK);
+                assert_eq!(list.payload().unwrap().strong(), owners + 1);
+                assert_eq!(read(2, 0), OK);
+                assert!((*base.add(1).cast::<Value>()).same(&list));
+                assert_eq!(read(1, 0), EXCEPTION);
+                *base.cast::<Value>() = Value::NIL;
+                *base.add(1).cast::<Value>() = Value::NIL;
+                assert_eq!(super::super::call::lumen_d1_set_static(raw, base, 0, 2, 0, 0), OK);
+                assert_eq!(list.payload().unwrap().strong(), owners - 1);
+            }
+            let _ = ctx.take_raised();
+            ctx.pending.set(0);
+        });
+    }
+
+    #[test]
     fn rule_sets_differ_only_in_what_is_not_data() {
         let image = |set: Rules| {
             let mut v = header(0);
             empty_sections(&mut v, 9);
             v.extend(1u32.to_le_bytes());
             v.extend(set.0.to_le_bytes());
+            empty_sections(&mut v, 1);
             v
         };
         assert_eq!(Image::parse(&image(Rules::IGNORED_WRITES)).map(|i| i.sets), Some(vec![Rules::IGNORED_WRITES]));
@@ -958,7 +1002,7 @@ pub(super) mod tests {
         v.push(abi::CONST_TUPLE as u8);
         v.extend((refs.len() as u32).to_le_bytes());
         for r in refs { v.extend(r.to_le_bytes()); }
-        empty_sections(&mut v, 9);
+        empty_sections(&mut v, 10);
         v
     }
 
@@ -987,7 +1031,7 @@ pub(super) mod tests {
         v.extend(1u32.to_le_bytes());
         v.extend(7u32.to_le_bytes());
         v.extend(abi::NONE.to_le_bytes());
-        empty_sections(&mut v, 7);
+        empty_sections(&mut v, 8);
         assert!(Image::parse(&v).is_none());
     }
 

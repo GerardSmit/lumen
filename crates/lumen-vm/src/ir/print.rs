@@ -82,6 +82,7 @@ impl Display for Function {
 impl Display for Module {
     fn fmt(&self, f: &mut Formatter<'_>) -> Result {
         writeln!(f, "module rules {}", describe(self.rules))?;
+        if self.statics != 0 { writeln!(f, "statics {}", self.statics)?; }
         for (id, function) in self.functions.iter().enumerate() {
             let runs = if self.init.contains(&id) { " (runs at start)" } else { "" };
             let exports: String = self.exports.iter().filter(|e| e.1 == id).map(|e| format!(" exported as {:?}", e.0)).collect();

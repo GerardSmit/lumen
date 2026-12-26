@@ -94,7 +94,7 @@ impl Role { fn accessor(setter: bool) -> Self { if setter { Self::Setter } else 
 
 /// Where a hint is kept.
 #[derive(Clone, Copy)]
-enum Place { Field(u32), Accessor(u32, bool), Global(u32), Param(FuncId, usize), Rest(FuncId), Result(FuncId), Capture(FuncId, usize), Holds(u32), Keys(u32), Init(u32), Proto(u32), Inherits(u32), Own(u32, u32, Role) }
+enum Place { Field(u32), Accessor(u32, bool), Global(u32), Param(FuncId, usize), Rest(FuncId), Result(FuncId), Capture(FuncId, usize), Static(usize), Holds(u32), Keys(u32), Init(u32), Proto(u32), Inherits(u32), Own(u32, u32, Role) }
 
 /// An instruction.
 #[derive(Clone, Copy)]
@@ -119,6 +119,7 @@ struct World<'m> {
     rest: Vec<Hint>,
     results: Vec<Hint>,
     captures: Vec<Vec<Hint>>,
+    statics: Vec<Hint>,
     methods: Methods,
     properties: Methods,
     /// The name that constructors are found by.
@@ -183,7 +184,7 @@ impl<'m> World<'m> {
             m, nodes, sites: BTreeMap::new(), names: BTreeMap::new(), fields: vec![], globals: vec![], accessors: Default::default(),
             params: m.functions.iter().map(|f| vec![Hint::Unseen; f.params]).collect(),
             rest: vec![Hint::Unseen; n], results: vec![Hint::Unseen; n],
-            captures: m.functions.iter().map(|f| vec![Hint::Unseen; f.captures]).collect(),
+            captures: m.functions.iter().map(|f| vec![Hint::Unseen; f.captures]).collect(), statics: vec![Hint::Unseen; m.statics],
             methods: table(&m.library.methods), properties: table(&m.library.properties), initialize: None,
             positions: BTreeSet::new(), calls: BTreeMap::new(), several: BTreeMap::new(), nested: 0, early: true, changed: false, budget: BUDGET,
         };
@@ -289,6 +290,7 @@ impl<'m> World<'m> {
             Place::Rest(f) => &mut self.rest[f],
             Place::Result(f) => &mut self.results[f],
             Place::Capture(f, i) => &mut self.captures[f][i],
+            Place::Static(i) => &mut self.statics[i],
             Place::Holds(n) | Place::Keys(n) | Place::Init(n) | Place::Proto(n) | Place::Inherits(n) | Place::Own(n, ..) => {
                 let n = self.root(n);
                 let node = &mut self.nodes[n as usize];
@@ -683,6 +685,11 @@ impl<'m> World<'m> {
                 let cell = self.read(Place::Capture(id, *index));
                 self.put(cell, see(*src));
             }
+            Op::GetStatic { dst, index, .. } => {
+                let h = self.read(Place::Static(*index));
+                out.push((*dst, h));
+            }
+            Op::SetStatic { index, src } => self.add(Place::Static(*index), see(*src)),
             Op::Closure { dst, function, captures } => {
                 for (i, c) in captures.iter().enumerate() {
                     let h = match c { Capture::Reg(r) => st[*r], Capture::Outer(i) => self.read(Place::Capture(id, *i)) };
