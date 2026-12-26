@@ -130,6 +130,40 @@ fn changed_iterators_are_asked() {
 }
 
 #[test]
+fn variable_spreads_keep_live_sources_and_follow_the_iterator() {
+    check(
+        r#"
+        function spread(a) { return [...a]; }
+        function copy(a, k) { return [...a.slice(k)]; }
+        function keep(a, k) {
+            const src = a.slice(k), alias = src, copy = [...src];
+            copy[2] = null;
+            alias[1] = -1;
+            return [src[2].i, copy[1].i, src[1], copy[3] === src[3]].join();
+        }
+        const a = Array.from({length: 91}, (_, i) => ({i}));
+        let x, y, z;
+        for (let k = 0; k < 500; k++) {
+            x = spread(a);
+            y = copy(a, k % 5);
+            z = keep(a, k % 5);
+        }
+        x[7].i = 700;
+        x[8] = 0;
+        const out = [x !== a, x[7] === y[3], y[3].i, a[8].i, y.pop().i, z];
+        delete a[8];
+        const holes = spread(a);
+        out.push(8 in holes, holes[8] === undefined, holes[9].i);
+        a[Symbol.iterator] = function* () { yield this[3]; yield this[2]; };
+        const custom = spread(a);
+        out.push(custom[0].i, custom[1].i, custom.length);
+        out.join("|")
+        "#,
+        "true|true|700|8|90|6,5,-1,true|true|true|9|3|2|2",
+    );
+}
+
+#[test]
 fn spread_keeps_the_prefix_and_rechecks_each_source() {
     check(
         r#"

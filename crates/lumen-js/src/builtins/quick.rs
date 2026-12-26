@@ -763,6 +763,38 @@ fn slice(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
     Object::slice_packed(&b, from, to, i.array_proto.clone()).map(Value::Obj)
 }
 
+/// A spread into an empty literal, also when the number of elements varies.
+pub(crate) fn spread_list(last: bool) -> WordFn {
+    WordFn {
+        call: if last { spread_word::<true> } else { spread_word::<false> },
+        inline: None,
+        args: 0,
+        least: 0,
+        gives: WordGives::Own,
+        writes: if last { ELEMENT_WRITES } else { LIST_WRITES },
+        caches: &[],
+        releases: false,
+        spares_numbers: false,
+        makes: None,
+        wide: None,
+        many: None,
+        counts: None,
+    }
+}
+
+unsafe extern "C" fn spread_word<const LAST: bool>(lang: *mut u8, this: u64, _: u64, _: u64) -> u64 {
+    if crate::bytecode::shared::emit::records::record_busy(lang) {
+        return HOLE;
+    }
+    let i = &(*(lang as *mut crate::bytecode::shared::JsLang)).0;
+    let mut value = borrowed(this);
+    let Value::Obj(from) = &mut *value else { return HOLE };
+    if !crate::bytecode::iter_fast::array_ok(i, from) {
+        return HOLE;
+    }
+    own_word(Object::spread_packed(from, i.array_proto.clone(), LAST).map(Value::Obj))
+}
+
 fn concat(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
     const MOST: usize = 4;
     if args.len() >= MOST || !matches!(this, Value::Obj(_)) {

@@ -1722,6 +1722,7 @@ impl Lang for JsLang {
         text: Some(lumen_vm::bytecode::jit::TextSteps { tag: super::emit::TAG_STR, at: super::emit::layout::step_character }),
         unpack: crate::ir::runtime::unpacks,
         extend: crate::ir::runtime::extends,
+        copy: Some(crate::builtins::quick::spread_list),
         append: crate::ir::runtime::appends,
         list: |count, grows| std::sync::Arc::new(super::emit::records::List { count, grows }),
         given: crate::builtins::collections::given_elements,

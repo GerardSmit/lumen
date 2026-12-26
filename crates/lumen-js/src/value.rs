@@ -397,6 +397,37 @@ mod packed_value_tests {
     }
 
     #[test]
+    #[cfg(feature = "jit")]
+    fn spread_only_moves_an_unaliased_temporary_buffer() {
+        let proto = Object::new(None);
+        let item = Object::new(None);
+        let n = heap::ARRAY_BOX_MAX + 12;
+        let mut a = Object::new_array_from_iter(Some(proto.clone()), (0..n).map(|_| Value::Obj(item.clone())));
+        let first = |o: &Gc| o.borrow().props.packed_elements().unwrap().as_ptr();
+        let ptr = first(&a);
+        let alias = a.clone();
+        let copy = Object::spread_packed(&mut a, proto.clone(), true).unwrap();
+        assert_ne!(first(&copy), ptr);
+        assert_eq!(first(&alias), ptr);
+        drop((alias, copy));
+        let weak = Gc::downgrade(&a);
+        let copy = Object::spread_packed(&mut a, proto.clone(), true).unwrap();
+        assert_ne!(first(&copy), ptr);
+        assert_eq!(first(&weak.upgrade().unwrap()), ptr);
+        drop((weak, copy));
+        let copy = Object::spread_packed(&mut a, proto.clone(), false).unwrap();
+        assert_ne!(first(&copy), ptr);
+        drop(copy);
+        let moved = Object::spread_packed(&mut a, proto, true).unwrap();
+        assert_eq!(first(&moved), ptr);
+        assert!(!Gc::ptr_eq(&a, &moved));
+        drop(a);
+        assert_eq!(Gc::strong_count(&item), n + 1);
+        drop(moved);
+        assert_eq!(Gc::strong_count(&item), 1);
+    }
+
+    #[test]
     fn packed_value_moves_reference_ownership_without_a_bump() {
         let obj = Object::new(None);
         let before = Gc::strong_count(&obj);
@@ -1638,6 +1669,34 @@ impl Object {
         }
         let run = src.props.clone_packed_run(start, end)?;
         Some(Self::new_array_from_packed(Some(proto), run))
+    }
+
+    /// Spread an array after the iteration proof. Only the backing store can move:
+    /// the result gets its own header, prototype and property descriptors.
+    #[cfg(feature = "jit")]
+    pub(crate) fn spread_packed(from: &mut Gc, proto: Gc, last: bool) -> Option<Gc> {
+        if last {
+            // The caller has the last use of its reference. Exclude outstanding
+            // borrows and other strong or weak handles before taking the buffer.
+            drop(from.try_borrow_mut().ok()?);
+            if let Some(cell) = Gc::get_mut(from) {
+                let src = cell.get_mut();
+                let n = src.props.full_packed()?.len();
+                if n > heap::ARRAY_BOX_MAX {
+                    let packed = src.props.elems.packed_mut()?;
+                    if packed.elsewhere().is_some() {
+                        let run = std::mem::take(packed);
+                        return Some(Self::new_array_from_packed(Some(proto), run));
+                    }
+                }
+            }
+        }
+        let b = from.try_borrow().ok()?;
+        let n = b.props.packed_elements()?.len();
+        if b.props.length_property()?.num_value()? != n as f64 {
+            return None;
+        }
+        Self::slice_packed(&b, 0, n, proto)
     }
 
     /// A new plain Array of copies of the elements of `runs`, one run behind the other. None is a hole.

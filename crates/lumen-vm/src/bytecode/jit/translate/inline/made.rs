@@ -751,6 +751,14 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         After { borrows, last }
     }
 
+    /// Only hand over storage owned here, never a loop input or a value with a later
+    /// use or a surviving borrow. The language still has to check for other owners.
+    pub(super) fn last_temporary(&mut self, body: &Body<'_, L>, s: &State, next: usize, v: Iv) -> bool {
+        let Some(w) = v.word() else { return false };
+        s.owed.iter().skip(self.stretch.floor).any(|o| o.0 == w)
+            && matches!(self.after(body, s, next, v), After { last: true, borrows: false })
+    }
+
     /// The unmade things that `v` is made of, and `v` if it is one.
     pub(super) fn unmade_in(&self, s: &State, v: Iv) -> Option<Vec<Iv>> {
         let (mut found, mut more): (Vec<Iv>, Vec<Iv>) = (Vec::new(), vec![v]);

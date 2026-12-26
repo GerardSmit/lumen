@@ -457,6 +457,10 @@ pub struct SequenceSpec<L: super::Lang> {
     /// The registers of an instruction that adds the elements of the value in the second one to the list
     /// in the first one.
     pub extend: fn(&super::Insn) -> Option<(u8, u8)>,
+    /// Spread the receiver into a new list in one call, giving an owned word or the hole
+    /// with nothing changed. A last use of an owned temporary may hand over its storage
+    /// if the language also proves at run time that nobody else holds it.
+    pub copy: Option<fn(bool) -> WordFn>,
     /// The register of the list that an instruction adds values to, that of the first of them, and how many.
     pub append: fn(&super::Insn) -> Option<(u8, u8, u8)>,
     /// What makes a list of so many elements, with room for more when it `grows`.
