@@ -1,0 +1,21 @@
+Rex says woof, not nothing Dog function true true true true
+true true 3 false Bo!
+4 5 yes Animal
+Al says woof, not nothing Puppy true yes Di?
+true m false 1 m true
+TypeError bound true true
+bound says b true
+hi null null TypeError
+TypeError null true
+TypeError TypeError TypeError TypeError TypeError TypeError TypeError
+TypeError TypeError undefined undefined
+mixed Both q Both
+Dog woof, not nothing
+6 3 1 none table true true
+one,two 2 true true true
+Failure 2: deep Failure: deep true true true
+3 3 3 2 true true 1-2
+47 3 bytes true true 1
+first true true true new
+true false
+4 5 caught no

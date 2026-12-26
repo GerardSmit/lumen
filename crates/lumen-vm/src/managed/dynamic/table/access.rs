@@ -533,14 +533,16 @@ impl Context {
                 return Ok(at(rules.index(), i, len).and_then(|pos| self.frozen_byte(on, pos)));
             }
         }
+        #[cfg(feature = "aot-fiber")]
+        if let Some(own) = self.fiber_own(on) {
+            if let Some(v) = self.t_find_apart(on, &own, key, want)? { return Ok(Some(v)); }
+        }
         if let Some(fields) = on.with_function(|f| f.fields.clone()) {
             if fields.table_kind().is_some() {
                 if let Some(v) = self.t_find(&fields, key, want, 1)? { return Ok(Some(v)); }
             }
-            if rules.has(Rules::PROTOTYPE_FIELD) && self.text_of(key).is_some_and(|t| t.bytes() == b"prototype")
-                && on.with_function(|f| f.index).is_some()
-            {
-                return self.t_function_prototype(on, key).map(Some);
+            if rules.has(Rules::PROTOTYPE_FIELD) && self.text_of(key).is_some_and(|t| t.bytes() == b"prototype") {
+                return if self.t_has_prototype(on) { self.t_function_prototype(on, key).map(Some) } else { Ok(None) };
             }
         }
         if on.tag() == abi::NATIVE && want.space == Space::Index && !key.is_text() {
@@ -558,6 +560,30 @@ impl Context {
         }
         if key.is_text() { return self.t_builtin(on, key, want); }
         Ok(None)
+    }
+
+    /// Whether a function has a prototype for what it constructs, or a generator for what it gives.
+    fn t_has_prototype(&self, on: &Value) -> bool {
+        let Some(index) = on.with_function(|f| f.target.is_nil().then_some(f.index)).flatten() else { return false };
+        self.state().module.functions.get(index as usize).is_none_or(|i| i.flags & (abi::ONLY_CALLED | abi::GENERATOR_BODY) != abi::ONLY_CALLED)
+    }
+
+    /// The property under `key` of `on`, which has its own ones and its prototype in the table `own`.
+    #[cfg(feature = "aot-fiber")]
+    fn t_find_apart(&self, on: &Value, own: &Value, key: &Value, want: Want) -> Res<Option<Value>> {
+        match self.t_apart(own, key)? {
+            None => Ok(None),
+            Some(_) if want.presence => Ok(Some(Value::NIL)),
+            Some(Prop::Plain(v)) => self.t_member(on, abi::OBJECT, v, want).map(Some),
+            Some(Prop::Getset(g)) => self.t_call_getter(on, &g.get).map(Some),
+        }
+    }
+
+    #[cfg(feature = "aot-fiber")]
+    fn t_apart(&self, own: &Value, key: &Value) -> Res<Option<Prop>> {
+        let name = self.t_normal(abi::OBJECT, key)?;
+        let hash = self.hash(&name)?;
+        self.t_walk(own, |c| Ok(self.t_own_prop(c, &name, hash)))
     }
 
     /// The table with the properties of a function.
@@ -958,6 +984,8 @@ impl Context {
                 return self.t_view_read(on, info, key, None);
             }
             let fields = on.with_function(|f| f.fields.clone()).filter(|f| f.table_kind().is_some());
+            #[cfg(feature = "aot-fiber")]
+            let fields = fields.or_else(|| self.fiber_own(on));
             return fields.map_or(Ok(None), |fields| self.raw_member(&fields, key, presence));
         };
         if kind == abi::MAP && key.tag() == abi::REF {
@@ -2117,6 +2145,13 @@ impl Context {
         if let Some(done) = self.bytes_assign(on, &key, &value) { return done; }
         #[cfg(feature = "aot-regex")]
         if let Some(done) = self.regex_assign(on, &key, &value) { return done; }
+        #[cfg(feature = "aot-fiber")]
+        if let Some(own) = self.fiber_fields(on)? {
+            return match self.t_apart(&own, &key)? {
+                Some(Prop::Getset(g)) => self.t_call_setter(on, &g.set, value),
+                _ => self.set_field(&own, &key, value),
+            };
+        }
         let Some(fields) = self.t_function_fields(on)? else { return {
             if on.tag() > abi::HOLE && self.rules().has(Rules::IGNORED_WRITES) { return Ok(()); }
             let shown = self.display_plain(&key, false).unwrap_or_default();

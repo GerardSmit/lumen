@@ -985,6 +985,9 @@ rules! {
     /// absent one, and a count given as NIL is zero. Otherwise only numbers
     /// become text and a NIL argument is one that was not given.
     CONVERTS_ARGUMENTS = 99;
+    /// Everything that constructs can be the base of a class, also a function, whose fields the class
+    /// then has, and nothing else can. NULL is no base. Otherwise the bases are tables.
+    BASES_CONSTRUCT = 100;
 }
 
 impl Rules {
@@ -1087,8 +1090,11 @@ pub const MARKS_MISSING: u32 = 512;
 pub const READS_NEW_TARGET: u32 = 1024;
 /// A generator body that runs at its call up to its first yield, whose values nobody sees.
 pub const PRIMED_BODY: u32 = 2048;
+/// The function is only called: constructing it is an error, and unless it is a generator it has no
+/// `prototype` of its own (with [`Rules::PROTOTYPE_FIELD`]).
+pub const ONLY_CALLED: u32 = 4096;
 /// Every flag a function record may carry.
-pub const FUNCTION_FLAGS: u32 = PRIMED_BODY * 2 - 1;
+pub const FUNCTION_FLAGS: u32 = ONLY_CALLED * 2 - 1;
 /// [`Service::Throw`] `imm`: the value was thrown before and keeps the frames it recorded.
 pub const THROW_KEEPS_FRAMES: u32 = 1;
 

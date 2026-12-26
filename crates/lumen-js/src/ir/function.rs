@@ -145,6 +145,9 @@ pub(super) struct Frame {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Role { Plain, Constructor { derived: bool } }
 
+/// Whether `new` of the function is an error.
+fn only_called(f: &Function) -> bool { f.is_arrow || f.is_method || f.is_generator || f.is_async }
+
 /// How a function is created.
 #[derive(Clone, Copy)]
 pub(super) struct Member<'a> {
@@ -374,6 +377,7 @@ impl<'a> Compiler<'a> {
         }
         let mut code = Code { name: name.into(), captures: captures.len(), ..Code::default() };
         code.traits.elsewhere = true;
+        code.traits.only_called = only_called(f);
         self.functions.insert(at, code);
         self.later.insert(at, Later {
             function: f.clone(), text: text.clone(), name: name.into(), home: member.home, role: member.role, class: member.class.cloned(),
@@ -419,6 +423,7 @@ impl<'a> Compiler<'a> {
         let code = frame.b.function();
         code.required = receiver + optional;
         code.traits.method = !f.is_arrow;
+        code.traits.only_called = only_called(f);
         code.traits.variadic = rest || uses_arguments;
         code.traits.generator = f.is_generator;
         code.traits.asynchronous = f.is_async;

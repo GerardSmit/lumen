@@ -103,7 +103,7 @@ pub(super) fn flags(t: &ir::Traits) -> u32 {
         (t.variadic, abi::VARARG), (t.generator, abi::GENERATOR_BODY), (t.asynchronous, abi::ASYNC_BODY), (t.promise, abi::PROMISE_BODY),
         (t.method, abi::METHOD_BODY), (t.collects_named, abi::COLLECT_NAMED), (t.defaults_captured, abi::DEFAULTS_UPVALUE),
         (t.named_defaults_captured, abi::NAMED_DEFAULTS_UPVALUE), (t.traced, abi::TRACED), (t.marks_missing, abi::MARKS_MISSING),
-        (t.primed, abi::PRIMED_BODY),
+        (t.primed, abi::PRIMED_BODY), (t.only_called, abi::ONLY_CALLED),
     ].into_iter().fold(0, |flags, (on, bit)| flags | if on { bit } else { 0 })
 }
 

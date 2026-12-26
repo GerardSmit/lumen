@@ -667,6 +667,16 @@ impl Context {
             let marker = self.new_text("%buffer")?;
             return Ok(self.lookup(class, &marker)?.is_some_and(|m| !m.is_nil()));
         }
+        // A bound function stands for what it calls.
+        if let Some(target) = class.with_function(|f| f.target.clone()).filter(|t| !t.is_nil()) { return self.instance_of(v, &target); }
+        #[cfg(feature = "aot-fiber")]
+        if fiber_receiver(v).is_some() && self.rules().has(Rules::PROTOTYPE_FIELD) {
+            let key = self.prototype_name()?;
+            let Some(proto) = self.lookup(class, &key)?.filter(|p| p.table_kind().is_some()) else { return Ok(false) };
+            let same = |c: &Value| Ok(c.same(&proto).then_some(()));
+            let inherits = match self.fiber_own(v) { Some(own) => self.t_walk_from(&own, same)?.is_some(), None => false };
+            return Ok(inherits || self.t_is_builtin_prototype(v, &proto)?);
+        }
         match class.table_kind() {
             Some(abi::TUPLE) => {
                 let mut i = 0;
@@ -731,6 +741,14 @@ impl Context {
     pub(super) fn t_linearise(&self, bases: &[Value]) -> Res<Vec<Value>> {
         let mut chains = Vec::new();
         for base in bases {
+            if self.rules().has(Rules::BASES_CONSTRUCT) {
+                if !self.constructs(base) { return self.raise_with(abi::NOT_CALLABLE, abi::MSG_CONSTRUCT, vec![self.kind_name(base)]); }
+                // The table with the fields of a function stands for it.
+                if let Some(fields) = self.t_function_fields(base)? {
+                    self.push(&mut chains, vec![base.clone(), fields])?;
+                    continue;
+                }
+            }
             if base.table_kind().is_none() { return self.detail(abi::TYPE, "a base of a class must be a class"); }
             let chain = self.t_chain(base)?;
             self.push(&mut chains, chain)?;
@@ -751,6 +769,8 @@ impl Context {
     }
 
     pub(in crate::managed::dynamic) fn t_new_class(&self, name: Value, bases: &[Value]) -> Res<Value> {
+        let none = self.rules().has(Rules::BASES_CONSTRUCT) && matches!(bases, [base] if base.tag() == abi::NULL);
+        let bases: &[Value] = if none { &[] } else { bases };
         let mut class = Table::new(abi::CLASS);
         class.name = name;
         if let Some(first) = bases.first() {
@@ -806,16 +826,31 @@ impl Context {
     /// The field `name` of `on` as `super` reads it: what a getter or method found there works on is
     /// `receiver`.
     pub(in crate::managed::dynamic) fn t_field_for(&self, on: &Value, name: &Value, receiver: &Value) -> Res<Value> {
-        if on.table_kind().is_none() { return self.detail(abi::TYPE, "the parent of the object has no properties"); }
+        let table = on.table_kind().is_some();
+        let chain = match self.t_function_fields(on)? {
+            Some(fields) => vec![fields],
+            None if table => self.t_chain(on)?,
+            None => return self.detail(abi::TYPE, "the parent of the object has no properties"),
+        };
         let owner = match self.rules().has(Rules::FIELD_ROLES) {
             true => self.t_holder(receiver, receiver.table_kind().unwrap_or(abi::OBJECT)),
             false => Value::NIL,
         };
-        self.t_search(&self.t_chain(on)?, receiver, name, false, owner)
+        if let Some(found) = self.t_search_in(&chain, receiver, name, false, owner)? { return Ok(found); }
+        // The library comes behind what the program gave to the prototypes.
+        if self.rules().has(Rules::PROTOTYPE_FIELD) && name.is_text() && !(table && self.t_null_end(on)?) {
+            if let Some(found) = self.t_builtin(if table { receiver } else { on }, name, Want::FIELD)? { return Ok(found); }
+        }
+        if self.rules().has(Rules::MISSING_THROWS) { self.missing_field(receiver, name) } else { Ok(Value::NIL) }
     }
 
     /// The first of `classes` with a member `name` gives its value for `receiver`.
     fn t_search(&self, classes: &[Value], receiver: &Value, name: &Value, type_form: bool, owner: Value) -> Res<Value> {
+        if let Some(found) = self.t_search_in(classes, receiver, name, type_form, owner)? { return Ok(found); }
+        if self.rules().has(Rules::MISSING_THROWS) { self.missing_field(receiver, name) } else { Ok(Value::NIL) }
+    }
+
+    fn t_search_in(&self, classes: &[Value], receiver: &Value, name: &Value, type_form: bool, owner: Value) -> Res<Option<Value>> {
         let hash = self.hash(name)?;
         let roles = self.rules().has(Rules::FIELD_ROLES);
         for class in classes {
@@ -824,17 +859,17 @@ impl Context {
                     if roles && v.table_kind() == Some(abi::OBJECT) {
                         if let Some(read) = self.hook(&v, Hook::MemberRead) {
                             let given = if type_form { Value::NIL } else { receiver.clone() };
-                            return self.call_value(&read, vec![v, given, owner]);
+                            return self.call_value(&read, vec![v, given, owner]).map(Some);
                         }
                     }
                     let binds = !(roles && type_form);
-                    return if binds && self.t_is_function(&v) { self.t_bind(&v, receiver) } else { Ok(v) };
+                    return if binds && self.t_is_function(&v) { self.t_bind(&v, receiver).map(Some) } else { Ok(Some(v)) };
                 }
-                Some(Prop::Getset(g)) => return self.t_call_getter(receiver, &g.get),
+                Some(Prop::Getset(g)) => return self.t_call_getter(receiver, &g.get).map(Some),
                 None => {}
             }
         }
-        if self.rules().has(Rules::MISSING_THROWS) { self.missing_field(receiver, name) } else { Ok(Value::NIL) }
+        Ok(None)
     }
 
     /// Define the getter or setter of a property.
@@ -931,6 +966,8 @@ impl Context {
         if let Some(shown) = self.hook(on, Hook::Protect) { return shown; }
         #[cfg(feature = "aot-buffer")]
         if let Some(info) = self.typed_info(on) { return info.proto; }
+        #[cfg(feature = "aot-fiber")]
+        if let Some(own) = self.fiber_own(on) { return self.t_get_prototype(&own); }
         on.read_table(|t| t.proto.clone()).unwrap_or(Value::NIL)
     }
 
@@ -973,6 +1010,48 @@ impl Context {
 mod text_method_tests {
     use super::*;
     use crate::managed::dynamic::image::tests::with_names;
+
+    #[test]
+    fn a_function_is_a_base_with_its_fields_where_everything_that_constructs_is_one() {
+        use crate::managed::dynamic::table::ExtrasBox;
+        let plain = Rules::FIELDS_ARE_KEYS.with(Rules::PROTOTYPE_FIELD).with(Rules::TEXT_KEYS);
+        with_names(plain.with(Rules::BASES_CONSTRUCT), &["prototype", "count", "late"], |ctx| {
+            let name = |i| ctx.constant(i).clone();
+            let base = ctx.new_function(7, 0, ExtrasBox::default()).unwrap();
+            ctx.set_field(&base, &name(1), Value::int(3)).unwrap();
+            let class = ctx.t_new_class(name(1), &[base.clone()]).unwrap();
+            let deeper = ctx.t_new_class(name(1), &[class.clone()]).unwrap();
+            assert!(ctx.t_get_prototype(&class).same(&base) && ctx.t_get_prototype(&deeper).same(&class));
+            for on in [&class, &deeper] {
+                assert_eq!(ctx.field(on, &name(1)).unwrap().as_index(), Some(3));
+                assert!(!ctx.has_own(on, &name(1)).unwrap());
+            }
+            // What the function gets later is there, too, and what a class gets is its own.
+            ctx.set_field(&base, &name(2), Value::int(4)).unwrap();
+            ctx.set_field(&class, &name(1), Value::int(5)).unwrap();
+            assert_eq!(ctx.field(&deeper, &name(2)).unwrap().as_index(), Some(4));
+            assert_eq!([&base, &class, &deeper].map(|on| ctx.field(on, &name(1)).unwrap().as_index()), [Some(3), Some(5), Some(5)]);
+            assert_eq!(ctx.t_field_for(&base, &name(1), &class).unwrap().as_index(), Some(3));
+            // A bound one has no prototype until the program gives it one, and stands for what it calls.
+            let bound = ctx.intrinsic(Intrinsic::Bind, vec![base.clone(), Value::NIL, Value::int(1)]).unwrap();
+            assert!(ctx.lookup(&bound, &name(0)).unwrap().is_none());
+            assert!(ctx.t_new_class(name(1), &[bound.clone()]).is_ok());
+            let object = ctx.instantiate(&base).unwrap();
+            assert!(ctx.instance_of(&object, &base).unwrap() && ctx.instance_of(&object, &bound).unwrap());
+            assert!(ctx.t_get_prototype(&ctx.t_new_class(name(1), &[Value::NULL]).unwrap()).is_nil());
+            for other in [Value::NIL, Value::num(5.0), ctx.new_table(Table::new(abi::OBJECT)).unwrap(), Value::plain(Word::native(Intrinsic::Floor as u32))] {
+                assert_eq!(ctx.t_new_class(name(1), &[other]).err(), Some(EXCEPTION));
+                assert_eq!(ctx.pending.take(), abi::NOT_CALLABLE);
+            }
+        });
+        with_names(plain, &["name"], |ctx| {
+            let base = ctx.new_function(7, 0, ExtrasBox::default()).unwrap();
+            assert_eq!(ctx.t_new_class(ctx.constant(0).clone(), &[base]).err(), Some(EXCEPTION));
+            assert_eq!(ctx.pending.take(), abi::TYPE);
+            let any = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            assert!(ctx.t_new_class(ctx.constant(0).clone(), &[any]).is_ok());
+        });
+    }
 
     #[cfg(target_pointer_width = "64")]
     #[test]
