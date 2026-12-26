@@ -53,6 +53,7 @@ pub(super) mod released;
 mod steps;
 mod requests;
 mod streams;
+mod walked;
 pub(super) mod words;
 pub(super) use words::index as word_index;
 pub(super) mod typed;
@@ -3958,6 +3959,7 @@ impl Lower<'_, '_, '_> {
                 match id {
                     Intrinsic::IsList if count == 1 => self.is_list(dst, at)?,
                     Intrinsic::ToText if count == 1 => self.to_text(dst, at)?,
+                    Intrinsic::TextAddend if count == 1 => self.text_addend(dst, at)?,
                     Intrinsic::TypeName if count == 1 => self.type_name(dst, at)?,
                     Intrinsic::TagOf if count == 1 => self.tag_number(dst, at)?,
                     Intrinsic::ToKey if count == 1 => self.key(dst, at)?,

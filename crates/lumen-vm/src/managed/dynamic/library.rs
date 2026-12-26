@@ -43,6 +43,8 @@ mod decimal_ops;
 #[cfg(feature = "aot-buffer")]
 mod typed_ops;
 #[cfg(feature = "aot-buffer")]
+pub(super) use typed_ops::make_views;
+#[cfg(feature = "aot-buffer")]
 mod memory_ops;
 #[cfg(feature = "aot-regex")]
 pub(super) mod regex;
@@ -368,7 +370,7 @@ impl Context {
             #[cfg(feature = "aot-buffer")]
             820..=827 => memory_ops::call(self, id, args),
             #[cfg(feature = "aot-buffer")]
-            473..=479 | 731..=739 | 800..=816 => typed_ops::call(self, id, args),
+            473..=479 | 731..=739 | 800..=817 => typed_ops::call(self, id, args),
             #[cfg(feature = "aot-buffer")]
             480..=505 => buffer::call(self, id, args),
             506..=511 | 545..=552 => value::call(self, id, args),

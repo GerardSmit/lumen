@@ -1,0 +1,14 @@
+Int8Array 3 0 1,44,-2 false 1,44,-2 1 44 true true
+Uint8ClampedArray 3 0 1,255,0 false 1,255,0 1 255 true true
+Float64Array 3 0 1,300,-2.5 false 1,300,-2.5 1 300 true true
+0 4 2 8
+TypeError RangeError RangeError RangeError
+259 3 few true true
+true false
+1a,3.5c,fourd,0e z
+number1,number2,number9 1
+9801 66
+200 false true false undefined
+mine true
+p/1.5/q/nullundefinedtrue1,25 p,then,q
+7! 7-7 TypeError

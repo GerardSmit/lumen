@@ -21,6 +21,17 @@ use alloc::{boxed::Box, vec, vec::Vec};
 use core::cell::Cell;
 use core::mem::MaybeUninit;
 
+/// Byte offsets of the address and of the length in a `Vec`, which are the same for all of them.
+pub fn vec_layout() -> (usize, usize) {
+    let mut v: Vec<u64> = Vec::with_capacity(7);
+    v.extend([1, 2, 3]);
+    let p = v.as_ptr() as usize;
+    // SAFETY: a `Vec` is three words.
+    let words: [usize; 3] = unsafe { core::mem::transmute_copy(&v) };
+    let at = |x: usize| words.iter().position(|&w| w == x).expect("vec layout") * core::mem::size_of::<usize>();
+    (at(p), at(3))
+}
+
 /// Entry count up to which a map has no index and lookups scan the entries.
 pub const LINEAR_MAX: usize = 8;
 
@@ -521,6 +532,12 @@ impl<K, V> OrderedMap<K, V> {
         let hint = core::mem::offset_of!(OrderedMap<K, V>, hint);
         (hint + core::mem::offset_of!(Hint, cursor), hint + core::mem::offset_of!(Hint, position))
     };
+    /// Byte offset of the length of [`OrderedMap::CURSOR_OFFSETS`]' `Vec` and those of the address and the length of
+    /// the entries, for native code that has the layout of a `Vec` from [`vec_layout`].
+    pub fn walk_offsets() -> [usize; 3] {
+        let (data, len) = vec_layout();
+        [Self::CURSOR_OFFSETS.1 + len, Self::ENTRIES_OFFSET + data, Self::ENTRIES_OFFSET + len]
+    }
     /// The `hash` bits that are zero for a live entry.
     pub const STATE_BITS: u64 = !HASH_MASK;
 
