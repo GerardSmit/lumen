@@ -1090,7 +1090,7 @@ impl Context {
     /// An exhausted budget. Handlers of the program never see it.
     pub(super) fn exhausted<T>(&self) -> Res<T> {
         // A failed resize may hold a mutable table borrow. Do not collect in error handling.
-        self.collect_pending.set(true);
+        self.collect_at.set(0);
         Err(self.fail(RESOURCE, ALLOCATION))
     }
     /// A single request, for `what`, that no budget covers. Nothing was allocated for it yet.

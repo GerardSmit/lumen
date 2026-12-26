@@ -363,7 +363,7 @@ impl<T> GcBox<T> {
         Ok(RefMut(self))
     }
     /// Tracing needs shared access and sweeping a weak holder can need exclusive access.
-    #[cfg(feature = "aot-managed")]
+    #[cfg(any(feature = "aot-array", feature = "aot-record", feature = "aot-string", feature = "aot-table"))]
     pub(crate) fn is_borrowed(&self) -> bool {
         self.borrow.get() & !KEPT != 0
     }
@@ -1675,7 +1675,12 @@ impl<T: GcPayload> Heap<T> {
         if PROFILE == Profile::Standard {
             return self.trim_hosted();
         }
-        self.slab.trim_total(SPARE_CHUNKS);
+        self.trim_spares(SPARE_CHUNKS);
+    }
+
+    /// Bound empty chunks across all slot classes together.
+    pub(crate) fn trim_spares(&self, keep: usize) {
+        self.slab.trim_total(keep);
         self.counters.note_chunks(self.slab.chunk_count());
     }
 

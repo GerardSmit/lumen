@@ -98,3 +98,24 @@ fn pressure_during_a_payload_edit_waits_for_the_next_reservation() {
         drop(another);
     });
 }
+
+#[test]
+fn slab_growth_collects_cycles_before_either_limit_is_close() {
+    // Both limits allow all iterations to stay live. The cells own no outside storage.
+    with_budget(65_536, (16 << 20) / CHUNK_BYTES as u32, |ctx| {
+        let base = ctx.heap.live_objects();
+        let cycle = || {
+            let cell = ctx.object(Object::Cell(Value::NIL)).unwrap();
+            ctx.write_cell(&cell, cell.clone()).unwrap();
+        };
+        for _ in base..Context::MIN_GROWTH { cycle(); }
+        let warm = ctx.heap.chunk_count();
+        assert!(warm > 1);
+        cycle();
+        assert_eq!(ctx.heap.live_objects(), base + 1);
+        assert_eq!(ctx.heap.chunk_count(), warm);
+        for _ in 0..3 * Context::MIN_GROWTH { cycle(); }
+        assert_eq!(ctx.heap.live_objects(), base + 1);
+        assert_eq!(ctx.pending.get(), 0);
+    });
+}
