@@ -1518,6 +1518,9 @@ impl<'f> Lower<'_, 'f, '_> {
                 }
             }
         }
+        // These backedges come from the general body. Even a register lent at the last
+        // instruction of the typed body has to be read from its slot here.
+        self.overlay()?.lent.clear();
         for (block, node) in std::mem::take(&mut self.returns) {
             self.b.switch_to_block(block);
             self.pc = node.1;

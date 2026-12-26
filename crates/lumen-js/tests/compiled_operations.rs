@@ -78,7 +78,6 @@ fn changed_library() {
     check("changed_library", program, include_str!("fixtures/compiled/changed_library.txt"));
 }
 
-/// The program is also one of those that are compiled ahead of time.
 #[test]
 fn live_words_across_guards_and_exceptional_calls() {
     check("live words", r#"
@@ -109,6 +108,14 @@ fn live_words_across_guards_and_exceptional_calls() {
     "#, "1946\ntrue\n102");
 }
 
+/// The program is also one of those that are compiled ahead of time.
+#[test]
+fn loop_reads_after_guard() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/loop_reads_after_guard.js");
+    check("loop_reads_after_guard", program, include_str!("fixtures/compiled/loop_reads_after_guard.txt"));
+}
+
+/// The program is also one of those that are compiled ahead of time.
 #[test]
 fn early_returns() {
     let program = include_str!("../../../examples/console-gc/programs/javascript/early_returns.js");

@@ -54,7 +54,7 @@ impl Typed {
                 ir::Op::SetField { .. } => (around.fields)(pc) && super::fields::replaces(f, pc),
                 ir::Op::GetIndex { .. } => self.elements.contains_key(&pc) && pc + 1 < f.code.len(),
                 ir::Op::Branch { .. } | ir::Op::Truth { .. } | ir::Op::GetCapture { .. } | ir::Op::GetCapturedCell { .. } | ir::Op::CaptureOf { .. }
-                | ir::Op::GetStatic { .. } | ir::Op::GetCell { .. } | ir::Op::Const { value: Const::Text(_), .. } => true,
+                | ir::Op::GetStatic { .. } | ir::Op::GetCell { .. } | ir::Op::Const { value: Const::Text(_) | Const::Nil, .. } => true,
                 _ => false,
             }
         }).collect();
@@ -193,8 +193,7 @@ impl Typed {
             Act::IfNil { .. } => return Plan::Keep,
             Act::IfCmp { op: CmpOp::Eq | CmpOp::Ne, x, y, .. } if [x, y].iter().any(|r| before.get(r) == Some(&Kind::Nil)) => return Plan::Keep,
             Act::Copy(to, from) if single && !native && free(*to) && to != from
-                && (lent.contains(from) || self.copies.contains(&pc) && before.get(from) != Some(&Kind::Nil)
-                    && !self.expected.contains(&pc)) => return Plan::Share(*to, *from),
+                && (lent.contains(from) || self.copies.contains(&pc) && !self.expected.contains(&pc)) => return Plan::Share(*to, *from),
             _ => {}
         }
         let Some(u) = uses(act, before, false).filter(|_| single) else { return Plan::End };
@@ -322,6 +321,10 @@ impl Lower<'_, '_, '_> {
     fn held_word(&mut self, number: bool, bail: Block) -> Result<Option<(Value, Value)>, String> {
         let f = self.f;
         let (at, index) = match &f.code[self.pc].op {
+            ir::Op::Const { value: Const::Nil, .. } => {
+                let nil = self.b.iconst(Type::I64, 0);
+                return Ok(Some((nil, nil)));
+            }
             ir::Op::Const { value: value @ Const::Text(_), .. } => {
                 let k = self.build.pool.add(value);
                 return Ok(Some(match super::super::super::image::inline_text(&self.build.sets, value, k) {
@@ -514,15 +517,23 @@ mod tests {
     }
 
     #[test]
-    fn a_known_nil_stays_in_the_frame_when_reusing_a_plain_slot() {
-        let (t, _, _) = typed(|b| {
-            let r = b.regs(2);
-            b.constant(r, Const::Int(17));
-            b.constant(r + 1, Const::Nil);
-            b.copy(r, r + 1);
-            b.ret([r, r + 1]);
-        });
-        assert!(t.loans.values().all(Loans::is_empty));
+    fn a_copy_can_share_a_plain_slot_or_another_loan() {
+        for value in [None, Some(Const::Nil), Some(Const::text("a longer name"))] {
+            let mut expected = if value.is_some() { Loans::from([3]) } else { Loans::new() };
+            let (t, start, _) = typed(|b| {
+                let r = b.regs(2);
+                b.constant(r, Const::Int(17));
+                match value {
+                    Some(k) => b.constant(r + 1, k),
+                    None => b.emit(Op::Clear { first: r + 1, count: 1 }),
+                }
+                b.copy(r, r + 1);
+                b.ret([r, r + 1]);
+            });
+            assert_eq!(t.loans[&(start, 2)], expected);
+            expected.insert(2);
+            assert_eq!(t.loans[&(start, 3)], expected);
+        }
     }
 
     #[test]
