@@ -1,0 +1,100 @@
+//! Allocation pressure in a running module, without explicit polls in the loop.
+use super::*;
+use crate::heap::CHUNK_BYTES;
+use image::tests::with_budget;
+
+// Even if every slot were the smallest one, the slab would fill before the object limit.
+fn slab_capacity() -> u32 {
+    (slab_budget(CHUNK_BYTES) / TABLE_SLOTS[0]) as u32
+}
+
+fn exercise_cycles(make: impl Fn(&Context) -> Value) {
+    let slots = slab_capacity();
+    with_budget(slots + 1, 1, |ctx| {
+        let base = ctx.heap.live_objects();
+        drop(make(ctx));
+        assert!(ctx.heap.live_objects() > base, "the loop must leave cycles behind");
+        for _ in 0..slots { drop(make(ctx)); }
+        assert_eq!(ctx.pending.get(), 0);
+        assert_eq!(ctx.poll(), OK);
+        assert_eq!(ctx.heap.live_objects(), base);
+    });
+}
+
+#[test]
+fn slab_pressure_collects_cyclic_tables() {
+    exercise_cycles(|ctx| {
+        let table = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+        ctx.raw_set(&table, Value::int(0), table.clone()).unwrap();
+        table
+    });
+}
+
+#[test]
+fn slab_pressure_collects_cyclic_lists() {
+    exercise_cycles(|ctx| {
+        let list = ctx.new_list(abi::LIST, vec![Value::NIL]).unwrap();
+        ctx.raw_set(&list, Value::int(0), list.clone()).unwrap();
+        list
+    });
+}
+
+#[test]
+fn slab_pressure_collects_closures_that_capture_their_own_cell() {
+    exercise_cycles(|ctx| {
+        let f = ctx.new_function(0, 1, ExtrasBox::default()).unwrap();
+        let cell = ctx.object(Object::Cell(f.clone())).unwrap();
+        f.change_function(|g| g.upvalues[0] = cell).unwrap();
+        f
+    });
+}
+
+#[test]
+fn a_full_slab_refuses_live_cycles_then_retries_after_one_loses_its_root() {
+    let slots = slab_capacity();
+    with_budget(slots + 1, 1, |ctx| {
+        let new = || ctx.new_table(Table::new(abi::OBJECT));
+        let mut roots = Vec::new();
+        let key = Value::int(0);
+        let status = loop {
+            let table = match new() {
+                Ok(table) => table,
+                Err(status) => break status,
+            };
+            assert!(roots.len() < slots as usize);
+            ctx.raw_set(&table, key.clone(), table.clone()).unwrap();
+            roots.push(table);
+        };
+        assert_eq!(status, RESOURCE);
+        assert_eq!(ctx.pending.take(), ALLOCATION);
+        let live = ctx.heap.live_objects();
+        assert!(live <= i64::from(slots));
+        drop(roots.pop().unwrap());
+        assert_eq!(ctx.heap.live_objects(), live);
+        let replacement = new().unwrap();
+        assert_eq!(ctx.pending.get(), 0);
+        assert_eq!(ctx.heap.live_objects(), live);
+        assert!(ctx.raw_get(&replacement, &key).unwrap().is_none());
+        for root in &roots { assert!(ctx.raw_get(root, &key).unwrap().unwrap().same(root)); }
+    });
+}
+
+#[test]
+fn pressure_during_a_payload_edit_waits_for_the_next_reservation() {
+    with_budget(32, 2, |ctx| {
+        let holder = ctx.object(Object::Cell(Value::NIL)).unwrap();
+        let base = ctx.heap.live_objects();
+        let cycle = ctx.object(Object::Cell(Value::NIL)).unwrap();
+        ctx.write_cell(&cycle, cycle.clone()).unwrap();
+        drop(cycle);
+
+        let edit = holder.payload().unwrap().borrow_mut();
+        ctx.pace(ctx.limits.1);
+        assert_eq!(ctx.heap.live_objects(), base + 1);
+        drop(edit);
+        let another = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+        assert_eq!(ctx.heap.live_objects(), base + 1);
+        assert_eq!(ctx.pending.get(), 0);
+        drop(another);
+    });
+}

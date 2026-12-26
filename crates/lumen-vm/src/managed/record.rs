@@ -241,6 +241,11 @@ mod tests {
             assert!(b.is_null());
             assert_eq!(lumen_v1_take_error(ctx), ALLOCATION);
             lumen_v1_release(ctx, a);
+            assert_eq!((*ctx).heap.live_objects(), 1);
+            assert_eq!(lumen_v1_record_new(ctx, large, &mut b), OK);
+            assert_eq!((*ctx).heap.chunk_count(), 1);
+            assert_eq!(lumen_v1_take_error(ctx), OK);
+            lumen_v1_release(ctx, b);
             assert_eq!(lumen_v1_context_close(ctx), OK);
         }
     }

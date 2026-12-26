@@ -24,6 +24,8 @@ pub mod bind;
 #[cfg(feature = "aot-buffer")]
 mod bytes;
 mod call;
+#[cfg(test)]
+mod collection;
 #[cfg(feature = "aot-fiber")]
 mod fiber;
 mod image;
@@ -1086,7 +1088,11 @@ impl Context {
         self.write(1, alloc::format!("raise {kind:#x} at {at} in function {function} {operands:?}\n").as_bytes());
     }
     /// An exhausted budget. Handlers of the program never see it.
-    pub(super) fn exhausted<T>(&self) -> Res<T> { Err(self.fail(RESOURCE, ALLOCATION)) }
+    pub(super) fn exhausted<T>(&self) -> Res<T> {
+        // A failed resize may hold a mutable table borrow. Do not collect in error handling.
+        self.collect_pending.set(true);
+        Err(self.fail(RESOURCE, ALLOCATION))
+    }
     /// A single request, for `what`, that no budget covers. Nothing was allocated for it yet.
     #[cold]
     pub(super) fn oversized<T>(&self, what: &str) -> Res<T> {
@@ -1109,7 +1115,7 @@ impl Context {
         let (fresh, trigger) = self.pace.get();
         let trigger = if trigger == 0 { floor } else { trigger };
         let fresh = fresh.saturating_add(bytes);
-        if fresh < trigger || self.poll() != OK {
+        if fresh < trigger || !self.collect_for_allocation() {
             self.pace.set((fresh, trigger));
             return;
         }
@@ -1144,8 +1150,6 @@ impl Context {
     pub(super) fn object(&self, object: Object) -> Res<Value> {
         #[cfg(feature = "aot-buffer")]
         match &object { Object::Bytes(b) => self.pace(b.len()), Object::Frozen(b) => self.pace(b.len()), _ => {} }
-        let full = self.heap.live_objects() >= i64::from(self.limits.0);
-        if full { let _ = self.poll(); }
         let root = self.allocate(0, 0, self.dynamic_slab)?;
         {
             let mut payload = root.borrow_mut();

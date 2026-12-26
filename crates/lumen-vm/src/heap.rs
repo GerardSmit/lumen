@@ -362,6 +362,11 @@ impl<T> GcBox<T> {
         self.borrow.set(b | BORROW_MUT);
         Ok(RefMut(self))
     }
+    /// Tracing needs shared access and sweeping a weak holder can need exclusive access.
+    #[cfg(feature = "aot-managed")]
+    pub(crate) fn is_borrowed(&self) -> bool {
+        self.borrow.get() & !KEPT != 0
+    }
     #[inline]
     #[track_caller]
     pub fn borrow_mut(&self) -> RefMut<'_, T> {

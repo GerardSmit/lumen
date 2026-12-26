@@ -135,7 +135,6 @@ unsafe fn fields_of(object: *const GcBox<Payload>) -> NonNull<Value> {
 impl Context {
     /// An object for `table` with room for `room` fields, or for few if no slot has that much.
     fn place_table(&self, table: Table, room: usize) -> Res<NewTable> {
-        if self.heap.live_objects() >= i64::from(self.limits.0) { let _ = self.poll(); }
         let class = (0..ROOMS.len()).position(|class| room_of(class) >= room).unwrap_or(0);
         let slot = self.claim(PLAIN + class)?;
         // SAFETY: a new slot of that class, large enough for all of this. It is a complete object before

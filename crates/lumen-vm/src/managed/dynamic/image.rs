@@ -912,7 +912,15 @@ pub(super) mod tests {
     }
 
     fn with_image(image: &[u8], test: impl FnOnce(&Context)) {
-        let raw = lumen_v1_context_new(16, 2);
+        with_limits(image, 16, 2, test);
+    }
+
+    pub(in crate::managed::dynamic) fn with_budget(live: u32, chunks: u32, test: impl FnOnce(&Context)) {
+        with_limits(&minimal_image(), live, chunks, test);
+    }
+
+    fn with_limits(image: &[u8], live: u32, chunks: u32, test: impl FnOnce(&Context)) {
+        let raw = lumen_v1_context_new(live, chunks);
         assert!(!raw.is_null());
         // SAFETY: this thread owns the fresh context, the image stays live through open
         // and the test drops its values and borrows before the context closes.

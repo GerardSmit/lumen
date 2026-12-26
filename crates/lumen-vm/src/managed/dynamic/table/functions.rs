@@ -110,7 +110,6 @@ const _: () = {
 impl Context {
     /// The function `index` of the program with `count` captures, which are NIL.
     pub(in crate::managed::dynamic) fn new_function(&self, index: u32, count: usize, extras: ExtrasBox) -> Res<Value> {
-        if self.heap.live_objects() >= i64::from(self.limits.0) { let _ = self.poll(); }
         let mut upvalues = Items::new();
         let within = if count <= MOST { count } else { 0 };
         if within != count && upvalues.try_reserve_exact(count).is_err() { return self.exhausted(); }
