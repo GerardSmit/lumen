@@ -4,6 +4,45 @@
 mod tiers;
 use tiers::check;
 
+#[test]
+fn dense_push_keeps_links_and_observes_array_guards() {
+    check(
+        r#"
+        function put(a, x) { return a.push(x); }
+        function chain(n) {
+            const a = [];
+            a.note = "kept";
+            let total = 0;
+            for (let k = 0; k < n; k++) {
+                const node = {k, prev: a[k - 1]};
+                if (node.prev) node.prev.next = node;
+                total += put(a, node);
+            }
+            return [a, total];
+        }
+        let pair;
+        for (let k = 0; k < 150; k++) pair = chain(24);
+        const [a, total] = pair, last = a[23];
+        const self = put(a, a), many = a.push(last, a[0]);
+        const locked = [], sealed = [];
+        Object.defineProperty(locked, "length", {writable: false});
+        Object.preventExtensions(sealed);
+        let errors = 0, seen = 0;
+        try { put(locked, 1); } catch (e) { errors += e instanceof TypeError; }
+        try { put(sealed, 2); } catch (e) { errors += e instanceof TypeError; }
+        const b = [];
+        Object.defineProperty(Array.prototype, "0", {
+            configurable: true, set(v) { seen += v; }
+        });
+        try { put(b, 5); } finally { delete Array.prototype[0]; }
+        [total, a.note, a[10].prev.next === a[10], last.prev.k, self, a[24] === a,
+         many, a[25] === last, a[26] === a[0], errors, locked.length, sealed.length,
+         seen, b.length, 0 in b].join("|")
+        "#,
+        "300|kept|true|22|25|true|27|true|true|2|0|0|5|1|false",
+    );
+}
+
 /// The usual case of a native gives what the native does.
 #[test]
 fn natives_on_texts_and_numbers() {

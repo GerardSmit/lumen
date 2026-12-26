@@ -42,13 +42,17 @@ impl Props {
         self.elem_mode.set(true);
     }
 
-    /// The `"length"` property, resolved through the shape's `length` slot memo (one compare, no
-    /// hashing). `None` when there is no own `length`.
-    pub(crate) fn length_property(&self) -> Option<PropRef<'_>> {
+    /// The own `length` slot, resolved through the shape's memo on arrays with more named properties.
+    #[inline]
+    fn length_slot(&self) -> Option<usize> {
         if self.is_plain_array() {
-            return Some(self.entry(0));
+            return Some(0);
         }
-        self.find("length").map(|slot| self.entry(slot))
+        self.find("length")
+    }
+
+    pub(crate) fn length_property(&self) -> Option<PropRef<'_>> {
+        self.length_slot().map(|slot| self.entry(slot))
     }
 
     /// Have `length`, all that a new array has, be `len`.
@@ -94,9 +98,8 @@ impl Props {
     /// `push(v)` (the caller has proved extensibility and that no prototype has elements).
     /// Hands `v` back when this array isn't that simple.
     #[inline]
-    #[cfg(any(test, feature = "compiler"))]
     pub(crate) fn push_array_element(&mut self, v: Value) -> Result<f64, Value> {
-        let Some(slot) = self.find("length") else {
+        let Some(slot) = self.length_slot() else {
             return Err(v);
         };
         let lp = self.entry(slot);
@@ -119,7 +122,6 @@ impl Props {
 
     /// The number at `slot` is one more than `len` now.
     #[inline]
-    #[cfg(any(test, feature = "compiler"))]
     fn count_to(&mut self, slot: usize, len: u32) -> f64 {
         let n = len as f64 + 1.0;
         *self.entries.word_mut(slot).expect("the length") = PackedValue::pack(Value::Num(n));

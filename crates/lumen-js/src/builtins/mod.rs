@@ -4453,51 +4453,8 @@ fn install_array(it: &mut Interp) {
 
 pub(crate) fn nf_array_push(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
     let o = arr_to_object(i, &this)?;
-    i.materialize(&o);
-    // Dense fast path: a plain array whose `length` is a writable own data property and
-    // whose tail is exactly the dense frontier appends in place — no key strings, no
-    // existence scans, no observable coercions (a whole-number own `length` needs none).
-    if matches!(o.borrow().exotic, Exotic::Array)
-        && o.borrow().extensible
-        && i.ordinary_get_ptr(Gc::as_ptr(&o) as usize)
-        && i.array_append_unshadowed(&o)
-    {
-        let mut b = o.borrow_mut();
-        let len = match b.props.length_property() {
-            Some(p) if !p.accessor() && p.writable() => match p.value() {
-                Value::Num(n) if n.trunc() == n && (0.0..=u32::MAX as f64).contains(&n) => {
-                    Some(n as u32)
-                }
-                _ => None,
-            },
-            _ => None,
-        };
-        if let Some(mut len) = len {
-            if (len as u64 + args.len() as u64) <= u32::MAX as u64 {
-                let mut ok = true;
-                for a in args {
-                    if b.props.append_element(len, Property::plain(a.clone())) {
-                        len += 1;
-                    } else {
-                        ok = false;
-                        break;
-                    }
-                }
-                // Sync length up to what actually landed (partial success still moved it).
-                if !matches!(b.props.length_property().map(|p| p.value()),
-                             Some(Value::Num(n)) if n == len as f64)
-                {
-                    let s = b.props.slot_of("length").unwrap();
-                    b.props
-                        .entry_at_mut(s)
-                        .unwrap()
-                        .set_value(Value::Num(len as f64));
-                }
-                if ok {
-                    return Ok(Value::Num(len as f64));
-                }
-            }
-        }
+    if let Some(length) = push_all_dense(i, &o, args.iter().cloned()) {
+        return Ok(length);
     }
     let ov = Value::Obj(o.clone());
     // `push` only writes at the tail, so a huge array-like length is fine (use ToLength, not the
@@ -4519,22 +4476,25 @@ pub(crate) fn nf_array_push(i: &mut Interp, this: Value, args: &[Value]) -> Resu
 /// `push` of one value onto a plain array whose tail is its dense frontier (the dense path of
 /// [`nf_array_push`]): the new length, or `None`, nothing changed, when that path does not apply.
 pub(crate) fn push_dense(i: &mut Interp, this: &Value, v: &Value) -> Option<Value> {
-    push_all_dense(i, this, std::iter::once(v.clone()))
+    push_all_dense(i, this.as_obj()?, std::iter::once_with(|| v.clone()))
 }
 
 /// [`push_dense`] of all of `values`.
 #[inline]
-pub(crate) fn push_all_dense(i: &mut Interp, this: &Value, values: impl ExactSizeIterator<Item = Value>) -> Option<Value> {
-    let Value::Obj(o) = this else { return None };
+pub(crate) fn push_all_dense(i: &mut Interp, o: &Gc, mut values: impl ExactSizeIterator<Item = Value>) -> Option<Value> {
     i.materialize(o);
-    if !matches!(o.borrow().exotic, Exotic::Array)
-        || !o.borrow().extensible
+    let mut b = o.try_borrow_mut().ok()?;
+    if !matches!(b.exotic, Exotic::Array)
+        || !b.extensible
         || !i.ordinary_get_ptr(Gc::as_ptr(o) as usize)
-        || !i.array_append_unshadowed(o)
+        || !matches!(b.proto.as_ref(), Some(p) if Gc::ptr_eq(p, &i.array_proto))
+        || !i.array_prototypes_unshadowed()
     {
         return None;
     }
-    let mut b = o.try_borrow_mut().ok()?;
+    if values.len() == 1 {
+        return b.props.push_array_element(values.next()?).ok().map(Value::Num);
+    }
     let len = match b.props.length_property() {
         Some(p) if !p.accessor() && p.writable() => match p.value() {
             Value::Num(n) if n.trunc() == n && (0.0..=(u32::MAX as f64 - values.len() as f64)).contains(&n) => n as u32,
