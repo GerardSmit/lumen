@@ -224,12 +224,12 @@ impl Context {
 
     /// A pair that reaches the program whole. A language whose iterators answer with records has no
     /// tuples: its pairs are ordinary lists.
-    fn t_whole_pair(&self, key: Value, value: Value) -> Res<Value> {
-        if !self.rules().has(Rules::ITERATOR_RECORDS) { return self.t_tuple(&[key, value]); }
+    pub(in crate::managed::dynamic) fn t_whole_pair(&self, key: Value, value: Value) -> Res<Value> {
+        let pair = if self.rules().has(Rules::ITERATOR_RECORDS) { abi::LIST } else { abi::TUPLE };
         let mut items = Vec::new();
         if items.try_reserve_exact(2).is_err() { return self.exhausted(); }
         items.extend([key, value]);
-        self.new_list(abi::LIST, items)
+        self.new_list(pair, items)
     }
 
     fn t_mode(&self, kind: u32, mode: u32) -> Mode {
@@ -568,20 +568,7 @@ impl Context {
                 || !t.keys.is_nil() || !t.items.is_empty() { return None; }
             let f = t.fixed.as_ref()?;
             if !f.shape.grows() || f.slots.is_empty() || f.slots.iter().any(|v| v.tag() == abi::HOLE) { return None; }
-            let ordinary = match f.shape.spreads.get() {
-                Some(known) => known,
-                None => {
-                    let mut all = true;
-                    for key in &f.shape.names {
-                        let text = self.text_of(key)?;
-                        all &= text.bytes().first() != Some(&0) && index_of(text.bytes()).is_none()
-                            && !super::super::text::is_symbol(key);
-                    }
-                    f.shape.spreads.set(Some(all));
-                    all
-                }
-            };
-            if !ordinary { return None; }
+            if !f.shape.ordinary_names() { return None; }
             Some((f.shape.clone(), f.slots.len()))
         }).flatten();
         let Some((shape, count)) = copied else { return false };

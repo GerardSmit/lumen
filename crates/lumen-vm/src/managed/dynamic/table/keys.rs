@@ -20,6 +20,17 @@ pub(super) fn ordinary_name(key: &Value) -> bool {
     }
 }
 
+impl Shape {
+    /// Only the names are immutable. Each object still has to have all its slots set.
+    pub(super) fn ordinary_names(&self) -> bool {
+        self.spreads.get().unwrap_or_else(|| {
+            let ordinary = self.names.iter().all(ordinary_name);
+            self.spreads.set(Some(ordinary));
+            ordinary
+        })
+    }
+}
+
 /// The decimal digits of an integer of less than 20 of them.
 fn spelled(index: i64, digits: &mut [u8; 20]) -> &[u8] {
     let (mut left, mut from) = (index.unsigned_abs(), digits.len());
@@ -417,26 +428,34 @@ impl Context {
     /// The own fields of the object `on` in the order enumeration shows them, when all of them are plain
     /// values under ordinary names: no accessor, hidden field, symbol or name of a position.
     pub(in crate::managed::dynamic) fn t_plain_fields(&self, on: &Value) -> Option<Res<Vec<(Value, Value)>>> {
+        self.t_project_fields(on, |k, v| (k.clone(), v.clone()))
+    }
+
+    /// Copy only what the caller needs from each plain field. The projection runs under the
+    /// table borrow, so it must not allocate a managed value or call the program.
+    pub(in crate::managed::dynamic) fn t_project_fields<T>(
+        &self, on: &Value, pick: impl Fn(&Value, &Value) -> T,
+    ) -> Option<Res<Vec<T>>> {
         let rules = self.rules();
         if !rules.has(Rules::TEXT_KEYS) || !rules.has(Rules::FIELDS_ARE_KEYS) { return None; }
         on.read_table(|t| {
             if t.kind != abi::OBJECT || t.flags & BOXED != 0 || !t.hidden.is_empty() || t.weak != 0
                 || !t.keys.is_nil() || !t.items.is_empty() { return None; }
-            let mut out = Vec::new();
-            if out.try_reserve_exact(t.entries()).is_err() { return Some(self.exhausted()); }
             if let Some(f) = &t.fixed {
-                if !f.shape.grows() || f.slots.len() != f.shape.names.len() { return None; }
-                let known = f.shape.spreads.get();
-                if known == Some(false) { return None; }
+                if !f.shape.grows() || f.slots.len() != f.shape.names.len() || !f.shape.ordinary_names() { return None; }
+            }
+            let mut out = Vec::new();
+            if out.try_reserve_exact(t.count() + t.map.len()).is_err() { return Some(self.exhausted()); }
+            if let Some(f) = &t.fixed {
                 for (name, v) in f.shape.names.iter().zip(f.slots.iter()) {
-                    if v.tag() == abi::HOLE || known.is_none() && !ordinary_name(name) { return None; }
-                    out.push((name.clone(), v.clone()));
+                    if v.tag() == abi::HOLE { return None; }
+                    out.push(pick(name, v));
                 }
             }
             for e in t.map.iter() {
                 let Prop::Plain(v) = &e.val else { return None };
                 if v.tag() == abi::HOLE || !ordinary_name(&e.key) { return None; }
-                out.push((e.key.clone(), v.clone()));
+                out.push(pick(&e.key, v));
             }
             Some(Ok(out))
         })?
@@ -537,8 +556,7 @@ impl Context {
                 || !t.keys.is_nil() || !t.items.is_empty() || !t.map.is_empty() { return None; }
             let f = t.fixed.as_ref()?;
             if !f.shape.grows() || f.slots.len() != f.shape.names.len() || f.slots.iter().any(|v| v.tag() == abi::HOLE) { return None; }
-            let ordinary = f.shape.spreads.get().unwrap_or_else(|| f.shape.names.iter().all(ordinary_name));
-            ordinary.then(|| f.shape.share())
+            f.shape.ordinary_names().then(|| f.shape.share())
         })?
     }
 
