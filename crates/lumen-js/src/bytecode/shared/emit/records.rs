@@ -451,6 +451,12 @@ unsafe fn extended(words: &[u64], moved: u32) -> Option<LStr> {
         let (value, mut digits) = (only.get(), IntegerBuffer::default());
         let part = suffix(&first, &value, &mut digits)?;
         first.push(part);
+    } else if let [a, b] = rest {
+        // Keep a short suffix off the general path with room for every operand.
+        let (mut left, mut right) = (IntegerBuffer::default(), IntegerBuffer::default());
+        let (a, b) = (a.get(), b.get());
+        let parts = [suffix(&first, &a, &mut left)?, suffix(&first, &b, &mut right)?];
+        first.push_parts(&parts);
     } else {
         extend_many(&mut first, rest)?;
     }
