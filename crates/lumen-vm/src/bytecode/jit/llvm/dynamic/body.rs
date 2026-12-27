@@ -250,6 +250,10 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
     let scans = streams::projections(p, build.ir, &streams, &ends);
     let initializations = ir::classes::initialization::plans(build.ir, p, &ends, &clean);
     let mut alternate = Vec::new();
+    if let Some(exit) = sites.get(&(unit, twin::ENTRY)).and_then(twin::Site::exit) {
+        leaders.insert((flow.none(), exit.pc));
+        alternate.push(exit.pc);
+    }
     let mut loops = Vec::new();
     for (n, &((state, pc), out)) in order.iter().enumerate() {
         let op = &p.code[pc].op;
@@ -420,7 +424,7 @@ pub(super) fn quick_signature() -> lumen_codegen::Signature {
 
 /// The [`abi::Callee::quick`] entry of a function that has a twin for whoever enters it.
 pub(super) fn quick(build: &mut Build<'_>, sites: &Sites, unit: u32) -> Result<Option<Function>, String> {
-    let Some(site) = sites.get(&(unit, twin::ENTRY)) else { return Ok(None) };
+    let Some(site) = sites.get(&(unit, twin::ENTRY)).filter(|s| s.exit().is_none()) else { return Ok(None) };
     let p = &build.ir.functions[unit as usize];
     let flow = Flow::of(p)?;
     let ends = ir::live::Ends::of(p);
@@ -939,9 +943,9 @@ impl Lower<'_, '_, '_> {
         let guard = self.all(&tests);
         self.b.brif(guard, quick, &[], slow, &[]);
         self.b.switch_to_block(quick);
-        let columns = match &site.instances {
+        let initialization::Checked { columns, image } = match &site.instances {
             Some(guards) => self.check_instances(guards, slow)?,
-            None => vec![],
+            None => Default::default(),
         };
         let (root, children) = if let Some(unit) = site.verify {
             let bits = match function {
@@ -1012,7 +1016,7 @@ impl Lower<'_, '_, '_> {
             None => {
                 let params = columns.iter().map(|_| Kind::Num).chain(site.args.iter().map(|a| a.1)).chain(site.inputs.iter().map(twin::Input::kind));
                 let mut sig = twin::outer_signature(params, site.result, site.staged.is_some());
-                sig.results.extend(site.receiver_columns().iter().filter(|c| c.written).map(|_| Type::F64));
+                if let Some(guards) = &site.instances { sig.results.extend(guards.outputs().iter().map(|_| Type::F64)); }
                 let f = self.b.func.import_function(sig, site.id);
                 self.refs.insert(site.id, f);
                 f
@@ -1026,6 +1030,9 @@ impl Lower<'_, '_, '_> {
             _ => self.b.jump(deliver, &[]),
         }
         self.b.switch_to_block(deliver);
+        if let Some(exit) = site.exit() {
+            self.resume_with_instance(exit, image.ok_or("missing guarded instance image")?, &out[2..], slow)?;
+        }
         // All exits that retry the body precede this point. Only an entry
         // with no unpack, materialization or staged cell borrows a receiver.
         // The owner still lives in the caller, even at a frameless entry.
@@ -1143,7 +1150,7 @@ impl Lower<'_, '_, '_> {
                 direct::Receiver::Copied
             };
             let target = self.expected_callee().map(|unit| direct::Target {
-                unit, quick: self.sites.contains_key(&(unit, twin::ENTRY)),
+                unit, quick: self.sites.get(&(unit, twin::ENTRY)).is_some_and(|s| s.exit().is_none()),
                 sure: self.build.types[self.unit as usize].callee(self.pc) == Some(unit as usize),
             });
             // One argument of an unknown callee can be converted, which gives its result as any call does.

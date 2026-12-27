@@ -4,7 +4,7 @@
 use super::super::births;
 use super::{abi, added, borrowed, found, words, Bin, Block, IntCC, Kind, Lower, MemKind, Op, Rules, Type, Value};
 use crate::ir::classes::initialization::{Initialization, Start};
-use crate::ir::scalars::instances::{Guards, Source};
+use crate::ir::scalars::instances::{Exit, Guards, Source};
 use std::mem::offset_of;
 
 enum Target {
@@ -17,16 +17,24 @@ enum Input {
     Word { at: Value, tag: Value, moves: bool },
 }
 
+#[derive(Default)]
+pub(super) struct Checked {
+    pub(super) columns: Vec<(Value, Value)>,
+    /// The original birth record and the shape after all its additions.
+    pub(super) image: Option<(Value, Value)>,
+}
+
 impl Lower<'_, '_, '_> {
     /// Validate the complete computation before entering the numeric leaf.
     /// The first layout checks the live counter. There is no guest code,
     /// allocation, release or cache refill between any of these reads or in
     /// the leaf. No address from a cache is passed to the leaf.
-    pub(super) fn check_instances(&mut self, guards: &Guards, miss: Block) -> Result<Vec<(Value, Value)>, String> {
+    pub(super) fn check_instances(&mut self, guards: &Guards, miss: Block) -> Result<Checked, String> {
         let stack = self.b.load(MemKind::I64, self.ctx, 0);
         let mut layouts = Vec::with_capacity(guards.births.len());
         let mut classes = Vec::with_capacity(guards.births.len());
         let mut columns = vec![];
+        let mut image = None;
         let mut now = None;
         if let Some(receiver) = &guards.receiver {
             let word = borrowed::word(&mut self.b, self.base, receiver.on as u32);
@@ -62,7 +70,7 @@ impl Lower<'_, '_, '_> {
             }
             layouts.push((shape, proto, births::changes(&mut self.b, stack)));
         }
-        for birth in &guards.births {
+        for (index, birth) in guards.births.iter().enumerate() {
             let word = match birth.class {
                 Source::Argument(r) => borrowed::word(&mut self.b, self.base, r as u32),
                 Source::Capture { index, cell: false } => self.capture(index as u32, miss),
@@ -74,6 +82,7 @@ impl Lower<'_, '_, '_> {
             let e = births::empty(&mut self.b, stack, class, birth.asks, sites.len() as u32, now, miss);
             self.check_callee(e.closure, birth.function as u32, miss)?;
             let shape = added::chain(&mut self.b, stack, &sites, e.shape, e.proto, e.changes, miss);
+            if guards.exit.is_some_and(|e| e.layout == index) { image = Some((e.birth, shape)); }
             layouts.push((shape, e.proto, e.changes));
             now = Some(e.changes);
         }
@@ -118,7 +127,48 @@ impl Lower<'_, '_, '_> {
                 self.b.guard(same, miss);
             }
         }
-        Ok(columns)
+        Ok(Checked { columns, image })
+    }
+
+    fn take_instance(&mut self, birth: Value, shape: Value, miss: Block) -> (Value, Value) {
+        let slot = births::take(&mut self.b, birth, miss);
+        births::make(&mut self.b, birth, slot, 1, Some(shape));
+        let offset = self.b.iconst(Type::I64, i64::from(abi::RECORD_FIELDS));
+        (slot, self.b.binary(Bin::Iadd, slot, offset))
+    }
+
+    fn publish_instance(&mut self, slot: Value, shape: Value, count: Value, object: u32) -> Result<(), String> {
+        let view = self.b.load(MemKind::I64, slot, abi::VIEW_OFFSET as i32);
+        added::publish_view(&mut self.b, view, shape, count);
+        self.replace(object)?;
+        let cell = borrowed::word(&mut self.b, self.base, object);
+        births::put_object(&mut self.b, cell, slot);
+        Ok(())
+    }
+
+    /// The numeric leaf cannot invalidate the checked image. Taking a
+    /// slot can still fail, before anything is published. Only the object
+    /// is live alongside unchanged parameters at this handler-free entry.
+    pub(super) fn resume_with_instance(
+        &mut self, exit: Exit, (birth, shape): (Value, Value), extra: &[Value], miss: Block,
+    ) -> Result<(), String> {
+        let (&flag, fields) = extra.split_first().ok_or("missing instance exit")?;
+        let (resume, ordinary) = (self.b.create_block(), self.b.create_block());
+        let zero = self.b.f64const(0.0);
+        let needed = self.b.fcmp(lumen_codegen::FloatCC::Ne, flag, zero);
+        self.b.brif(needed, resume, &[], ordinary, &[]);
+        self.b.switch_to_block(resume);
+        let (slot, slots) = self.take_instance(birth, shape, miss);
+        for (i, &v) in fields.iter().enumerate() {
+            self.put_promoted(slots, (i as u32 * abi::WORD_BYTES) as i32, Kind::Num, v)?;
+        }
+        let count = self.b.iconst(Type::I64, fields.len() as i64);
+        self.publish_instance(slot, shape, count, exit.object as u32)?;
+        let to = self.entry((self.flow.none(), exit.pc))?;
+        self.b.jump(to, &[]);
+        self.b.switch_to_block(ordinary);
+        self.known.clear();
+        Ok(())
     }
 
     pub(super) fn initialize_fields(&mut self, p: &Initialization, promoted: &[(u32, Kind, Value)]) -> Result<(), String> {
@@ -190,10 +240,8 @@ impl Lower<'_, '_, '_> {
         // words, then publish the final shape once, before releasing any owner.
         let (slot, slots) = match target {
             Target::Image(birth) => {
-                let slot = births::take(&mut self.b, birth, miss);
-                births::make(&mut self.b, birth, slot, 1, Some(shape));
-                let offset = self.b.iconst(Type::I64, i64::from(abi::RECORD_FIELDS));
-                (Some(slot), self.b.binary(Bin::Iadd, slot, offset))
+                let (slot, slots) = self.take_instance(birth, shape, miss);
+                (Some(slot), slots)
             }
             Target::Existing(view) => (None, self.b.load(MemKind::I64, view, offset_of!(abi::Direct, slots) as i32)),
         };
@@ -209,10 +257,7 @@ impl Lower<'_, '_, '_> {
             }
         }
         if let Some(slot) = slot {
-            let view = self.b.load(MemKind::I64, slot, abi::VIEW_OFFSET as i32);
-            added::publish_view(&mut self.b, view, shape, count);
-            self.replace(object)?;
-            births::put_object(&mut self.b, cell, slot);
+            self.publish_instance(slot, shape, count, object)?;
         } else if let Target::Existing(view) = target {
             added::publish(&mut self.b, cell, view, shape, count);
         }

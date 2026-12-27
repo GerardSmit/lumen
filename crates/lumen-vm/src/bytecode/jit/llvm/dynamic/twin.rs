@@ -314,6 +314,9 @@ pub(super) struct Site {
 }
 
 impl Site {
+    /// Only a complete activation can resume in the middle of its body.
+    pub(super) fn exit(&self) -> Option<instances::Exit> { self.instances.as_ref()?.exit }
+
     pub(super) fn receiver_columns(&self) -> &[instances::Column] {
         self.instances.as_ref().and_then(|g| g.receiver.as_ref()).map_or(&[], |r| r.columns.as_slice())
     }
@@ -2233,7 +2236,7 @@ fn instance_entry(copy: instances::Projection, n: u32, build: Option<&mut Build<
     let mut a = Analysis::new(&code, &flows, &[infer::function(&code, 0)]);
     let guess = match code.usual { Number::Double => Kind::Num, Number::Int => Kind::Int, Number::Int32 => Kind::Int32 };
     let columns = guards.receiver.as_ref().map_or(&[][..], |r| r.columns.as_slice());
-    let writes: Vec<u32> = columns.iter().enumerate().filter_map(|(i, c)| c.written.then_some(i as u32)).collect();
+    let writes = guards.outputs();
     let args = inputs.into_iter().enumerate().map(|(i, used)| {
         if i < columns.len() { Some(Kind::Num) } else { used.then_some(guess) }
     }).collect();
@@ -2241,6 +2244,7 @@ fn instance_entry(copy: instances::Projection, n: u32, build: Option<&mut Build<
     let flow = a.flow(0, Some(&key)).ok()?;
     let Outcome::Returns(result) = flow.returns else { return None };
     if result.tag().is_none() || !flow.inputs.order.is_empty() { return None; }
+    if guards.exit.is_some() && result != Kind::Num { return None; }
     for (&pc, regs) in &flow.states {
         if matches!(code.functions[0].code[pc].op, Op::Return { .. })
             && writes.iter().any(|r| regs.get(r) != Some(&Kind::Num)) { return None; }
@@ -3201,6 +3205,68 @@ fn lower_returning(
 mod tests {
     use super::*;
     use lumen_codegen::interp::{run, BufferEnv};
+
+    #[test]
+    fn a_last_use_gets_the_current_fields_in_construction_order() {
+        for use_at in 0..4 {
+            let mut b = ir::Builder::new("sometimes", 3);
+            b.function().captures = 1;
+            let (class, p, init, test, x, y) = (b.reg(), b.reg(), b.reg(), b.reg(), b.reg(), b.reg());
+            let (slow, show) = (b.label(), b.label());
+            b.emit(Op::GetCapture { dst: class, index: 0 });
+            b.constant(x, Const::Num(0.0));
+            b.constant(y, Const::Num(10.0));
+            b.emit(Op::Instance { dst: p, init, class, asks: false });
+            b.branch_nil(init, true, slow);
+            b.emit(Op::IsClosure { dst: test, src: init, function: 1 });
+            b.branch(test, false, slow);
+            b.set_field(p, "y", y);
+            b.set_field(p, "x", x);
+            let head = b.here();
+            b.get_field(x, p, "x");
+            b.emit(Op::Increment { dst: x, src: x, by: 1 });
+            b.set_field(p, "x", x);
+            b.emit(Op::BranchCompare { op: ir::Compare::Lt, lhs: x, rhs: 0, when: true, to: head });
+            b.branch(2, true, show);
+            b.ret([x]);
+            b.bind(show);
+            match use_at {
+                0 => b.ret([p]),
+                1 => b.emit(Op::Throw { value: p, keeps_frames: false }),
+                _ => {
+                    // The second argument would also have to be restored.
+                    let args = if use_at == 2 { ir::Args::one(p) } else { ir::Args::from([p, x]) };
+                    b.emit(Op::Call { callee: 1, receiver: None, args, results: ir::Results::one(x) });
+                    b.ret([x]);
+                }
+            }
+            b.bind(slow);
+            b.fail(0);
+            let mut ctor = ir::Builder::new("init", 3);
+            ctor.function().traits.method = true;
+            ctor.ret(ir::Args::none());
+            let m = ir::Module {
+                functions: vec![b.finish().unwrap(), ctor.finish().unwrap()],
+                rules: Rules::DOUBLE_NUMBERS.with(Rules::FIELDS_ARE_KEYS).with(Rules::FALSY_ZERO), ..Default::default()
+            };
+            let copy = instances::project_entry(&m, 0, &ir::live::Ends::of(&m.functions[0]), &Default::default()).unwrap();
+            let (site, body) = instance_entry(copy, 0, None).unwrap();
+            lumen_codegen::verify::verify(&body).unwrap();
+            assert_eq!(site.args, [(0, Kind::Num), (2, Kind::Num)]);
+            let call = |keep: f64| run(&body, &mut BufferEnv { mem: vec![] }, &[1, 4.0_f64.to_bits(), keep.to_bits()]).unwrap();
+            if use_at == 3 {
+                assert!(site.exit().is_none());
+                assert_eq!(call(1.0)[0], 1);
+            } else {
+                let e = site.exit().unwrap();
+                assert_eq!((e.layout, e.object), (0, p));
+                assert!(matches!(m.functions[0].code[e.pc].op, Op::Return { .. } | Op::Throw { .. } | Op::Call { .. }));
+                assert_eq!(call(0.0), [0, 4.0_f64.to_bits(), 0, 0, 0]);
+                let one = 1.0_f64.to_bits();
+                assert_eq!(call(1.0), [0, one, one, 10.0_f64.to_bits(), 4.0_f64.to_bits()]);
+            }
+        }
+    }
 
     #[test]
     fn a_method_constructing_the_next_receiver_must_capture_the_guarded_class() {

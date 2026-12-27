@@ -5,9 +5,9 @@
 //! still decides which names, aliases and loop-carried values are known.
 //!
 //! The copy must finish as a pure numeric leaf. A path needing the object
-//! (including a throw) leaves the leaf *before* that operation. As for other
-//! numeric twins, the real body then runs from its entry with the original
-//! arguments, handlers and source locations. No guest code ran on the trial.
+//! leaves the leaf *before* that operation. When only the object needs to
+//! be restored, the frame can resume there. Otherwise the real body runs
+//! from its entry. No guest code ran on the trial.
 use super::{abi, opt, rewrite, successors, write, Act, Analysis, BTreeMap, BTreeSet, Const, Ends, FuncId, Function, Module, Op, Reg, Rules};
 use crate::ir::{classes::initialization::{self, Initialization, Start}, fit, live::{self, Clean}, prune, splice, Compare, Inst};
 
@@ -69,14 +69,33 @@ pub(crate) struct Receiver {
     pub columns: Vec<Column>,
 }
 
+/// One exit to the original frame. The first extra number tells whether
+/// to take it, followed by the fields in the guarded insertion order.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Exit {
+    pub pc: usize,
+    pub object: Reg,
+    pub layout: usize,
+    first: Reg,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Guards {
     pub births: Vec<Birth>,
     pub receiver: Option<Receiver>,
     pub members: Vec<Member>,
+    pub exit: Option<Exit>,
 }
 
 impl Guards {
+    pub(crate) fn outputs(&self) -> Vec<u32> {
+        if let Some(e) = self.exit {
+            return (e.first..=e.first + self.births[e.layout].fields.len()).map(|r| r as u32).collect();
+        }
+        self.receiver.iter().flat_map(|r| r.columns.iter().enumerate())
+            .filter_map(|(i, c)| c.written.then_some(i as u32)).collect()
+    }
+
     /// With the same incoming class and the same sequence of names a
     /// second construction needs no second copy of the transition chain.
     fn birth(&mut self, f: &Function, b: Birth) -> usize {
@@ -99,6 +118,56 @@ impl Guards {
             self.members.push(m);
         }
         Some(())
+    }
+}
+
+impl Exit {
+    /// The original activation still holds the incoming arguments and
+    /// NIL everywhere else. At the cut there must be just one other live
+    /// word. Keep it as a use for the ordinary scalar last-use proof.
+    fn candidates(original: &Function, ends: &Ends, f: &mut Function, origin: &[usize]) -> BTreeMap<usize, Reg> {
+        let mut cuts = BTreeMap::new();
+        if original.code.iter().any(|i| {
+            let mut changed = false;
+            i.op.visit(&mut |r, out| changed |= out && r < original.params);
+            changed || i.op.open() != (false, false)
+        }) { return cuts; }
+        for (pc, i) in f.code.iter_mut().enumerate() {
+            let at = origin[pc];
+            match (&i.op, &original.code[at].op) {
+                (Op::Return { .. }, Op::Return { .. }) |
+                (Op::Fail { .. }, Op::Throw { .. } | Op::Call { .. } | Op::TailCall { .. } | Op::GetGlobal { .. } | Op::SetGlobal { .. }) => {}
+                _ => continue,
+            }
+            let mut live = (original.params..original.regs).filter(|&r| !ends.free_at(at, r));
+            let Some(r) = live.next() else { continue };
+            if live.next().is_some() { continue; }
+            cuts.insert(pc, r);
+            i.op = Op::Return { values: crate::ir::Args::one(r) };
+        }
+        cuts
+    }
+
+    fn stage(self, f: &mut Function, pc: usize, original: &Function, birth: &Birth) {
+        let first = self.first;
+        f.regs += 1 + birth.fields.len();
+        splice::replace(f, |at, op, out| {
+            if at == pc {
+                out.push(Op::Const { dst: first, value: Const::Num(1.0) });
+                for (n, &site) in birth.fields.iter().enumerate() {
+                    let Op::SetField { name, .. } = &original.code[site].op else { unreachable!() };
+                    out.push(Op::GetField { dst: first + 1 + n, on: self.object, name: name.clone(), called: false });
+                }
+                // This return has no ordinary result. The caller branches
+                // on the extra word before delivering a result.
+                out.push(Op::Return { values: crate::ir::Args::one(first) });
+            } else {
+                if matches!(op, Op::Return { .. }) {
+                    for dst in first..=first + birth.fields.len() { out.push(Op::Const { dst, value: Const::Num(0.0) }); }
+                }
+                out.push(op);
+            }
+        });
     }
 }
 
@@ -344,6 +413,7 @@ pub(crate) fn project_entry(m: &Module, id: FuncId, ends: &Ends, clean: &Clean) 
     if creates && (plans.is_empty() || plans.len() > MOST) { return None; }
     let mut f = original.clone();
     let mut origin = project(&mut f, &plans);
+    let cuts = if creates { Exit::candidates(original, ends, &mut f, &origin) } else { BTreeMap::new() };
     let mut reached = prune::reachable(&f).ok()?;
     if !f.code.iter().enumerate().any(|(pc, i)| reached[pc] && matches!(i.op, Op::Return { .. })) { return None; }
     for (pc, i) in f.code.iter_mut().enumerate() { if !reached[pc] { i.op = Op::Nop; } }
@@ -398,7 +468,19 @@ pub(crate) fn project_entry(m: &Module, id: FuncId, ends: &Ends, clean: &Clean) 
 
     let mut code = Module { rules, usual: m.usual, functions: vec![f], ..Module::default() };
     code.library.hooks.clone_from(&m.library.hooks);
-    let states = Analysis::of(&code, 0)?.states()?;
+    let analysis = Analysis::of(&code, 0)?;
+    let states = analysis.states()?;
+    let exit = cuts.iter().find_map(|(&pc, &object)| {
+        let st = states[pc].as_ref()?;
+        let (h, _) = analysis.last_parts(st, pc, object)?;
+        let layout = *births.get(h.sites.first()?)?;
+        if h.sites.iter().any(|at| births.get(at) != Some(&layout)) { return None; }
+        let fields = &guards.births[layout].fields;
+        if fields.len() != h.parts.len() || !fields.iter().zip(&h.parts).all(|(&at, part)| {
+            matches!(&original.code[at].op, Op::SetField { name, .. } if super::name(name).as_ref() == Some(part))
+        }) { return None; }
+        Some((pc, Exit { pc: origin[pc], object, layout, first: analysis.f.regs }))
+    });
     let f = &mut code.functions[0];
     for pc in 0..f.code.len() {
         let Some(st) = &states[pc] else { continue };
@@ -419,7 +501,11 @@ pub(crate) fn project_entry(m: &Module, id: FuncId, ends: &Ends, clean: &Clean) 
                 f.code[pc].op = Op::Const { dst: *dst, value: Const::Bool(true) };
                 continue;
             }
-            Op::Return { values } if st.contains_key(&values.regs[0]) => { f.code[pc].op = restart(); continue; }
+            Op::Return { values } if st.contains_key(&values.regs[0]) ||
+                cuts.contains_key(&pc) && !matches!(original.code[origin[pc]].op, Op::Return { .. }) => {
+                if !exit.is_some_and(|(at, _)| at == pc) { f.code[pc].op = restart(); }
+                continue;
+            }
             _ => continue,
         };
         let h = states[at].as_ref()?.get(&on)?;
@@ -437,6 +523,12 @@ pub(crate) fn project_entry(m: &Module, id: FuncId, ends: &Ends, clean: &Clean) 
     }
     if !captures.is_empty() || !creates && guards.members.is_empty() { return None; }
     erase(f, producers)?;
+    if let Some((pc, exit)) = exit {
+        // The extra field reads at the cut alone are no saving.
+        if !f.code.iter().any(|i| matches!(i.op, Op::GetField { called: false, .. })) { return None; }
+        exit.stage(f, pc, original, &guards.births[exit.layout]);
+        guards.exit = Some(exit);
+    }
     f.param_types.clear();
     f.expects.clear();
     f.result = crate::ir::Type::Any;
@@ -456,7 +548,7 @@ pub(crate) fn project_entry(m: &Module, id: FuncId, ends: &Ends, clean: &Clean) 
     rewrite(&mut code.functions[0], written, regs);
     let f = &code.functions[0];
     if f.code.iter().any(|i| !ordinary(&i.op)) { return None; }
-    if guards.receiver.is_none() {
+    if guards.receiver.is_none() && guards.exit.is_none() {
         opt::function(&mut code, 0).ok()?;
     } else {
         // The extra results are not operands of the original Return.

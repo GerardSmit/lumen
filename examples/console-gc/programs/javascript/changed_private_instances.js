@@ -38,6 +38,18 @@ function show(p) {
   log(Object.keys(p).join(','), p.x, p.y, p instanceof Pair, p.total);
 }
 
+function deliver(n, keep) {
+  let p = new Pair(1, 2);
+  for (let i = 0; i < n; ++i) p = new Pair(p.x + 1, p.y + 2);
+  if (keep) return p;
+  return p.x;
+}
+function pass(n, use) {
+  const p = new Pair(1, 2);
+  for (let i = 0; i < n; ++i) p.x = p.x + p.y;
+  return use(p);
+}
+
 function acrossCall(change) {
   const p = new Pair(5, 2);
   let n = 0;
@@ -71,10 +83,18 @@ const existing = new Pair(12, 2);
 for (let i = 0; i < 80; ++i) {
   accumulate(6);
   maybeKeep(-1);
+  deliver(5, 0);
   untilThrow(-1);
   acrossCall(null);
   sweep(existing, 6, -1);
 }
+const handed = deliver(5, 1);
+log(deliver(4, 0));
+show(handed);
+let calls = 0;
+const received = pass(5, p => { ++calls; return p; });
+log(calls, received === handed);
+show(received);
 existing.x = 12;
 log(sweep(existing, 0, -1), existing.x, sweep(existing, 6, -1), existing.x);
 try { sweep(existing, 6, 2); } catch (p) { log(p === existing, p.x, p.total); }

@@ -514,14 +514,21 @@ impl<'m> Analysis<'m> {
         }
     }
 
+    /// The last use still has all the parts, in order, and nobody else
+    /// holds the object. The caller must also restore its prototype.
+    fn last_parts<'s>(&self, st: &'s State, pc: usize, r: Reg) -> Option<(&'s Held, u32)> {
+        let (h, op) = (st.get(&r)?, &self.f.code[pc].op);
+        if h.torn || !h.exact || op.open().0 || self.rules(pc).has(Rules::NIL_REMOVES) || sharing(st, r).len() != 1 || !self.ends.ends(pc, r) { return None; }
+        Some((h, self.table(h)?))
+    }
+
     /// The table in `r`, when the instruction at `pc` is the last to use it, so that it can be made there: from
     /// then on nobody can tell when it was.
     fn last(&self, st: &State, pc: usize, r: Reg) -> Option<Build> {
-        let (h, op) = (&st[&r], &self.f.code[pc].op);
-        if h.torn || !h.exact || op.open().0 || self.rules(pc).has(Rules::NIL_REMOVES) || sharing(st, r).len() != 1 || !self.ends.ends(pc, r) { return None; }
+        let (h, kind) = self.last_parts(st, pc, r)?;
         // Rebuilding just the own fields would lose the prototype.
         if self.inherits(h) { return None; }
-        Some(Build { reg: r, kind: self.table(h)?, parts: h.parts.clone() })
+        Some(Build { reg: r, kind, parts: h.parts.clone() })
     }
 
     /// Run the instruction at `pc` on what registers hold before it.
