@@ -882,17 +882,24 @@ impl Lower<'_, '_, '_> {
     /// The pure call succeeds before any frame write, or the ordinary
     /// code retries from the exact instruction whose operands were read.
     fn scalar_call(
-        &mut self, site: &twin::Site, a: u32, b: u32, (slow, done): (Block, Block),
+        &mut self, site: &twin::Site, a: u32, b: u32, (fallback, done): (Block, Block),
         promoted: &[(u32, Kind, Value)],
     ) -> Result<(), String> {
         let [quick, deliver] = std::array::from_fn(|_| self.b.create_block());
         // Reading fields between the call and its results can fail where the call cannot.
-        let trial = (!site.sure || site.unpack.is_some()).then(|| {
+        let trial = site.tracks_failures().then(|| {
             let counter = self.b.symbol_addr(site.failures);
             let count = self.b.load(MemKind::I32, counter, 0);
-            twin::attempt(&mut self.b, counter, count, slow);
+            twin::attempt(&mut self.b, counter, count, fallback);
             (self.b.create_block(), counter, count)
         });
+        // A private entry has its own counter. Count its argument and
+        // layout misses and a failed late allocation, even if the numeric
+        // body itself cannot fail. Never charge a skipped attempt again.
+        let slow = match trial {
+            Some((failed, ..)) if site.instances.is_some() => failed,
+            _ => fallback,
+        };
         // The typed predecessor has already established the exact
         // representation of these arguments. Its word may be stale.
         let machine = |r: u32, k: Kind| promoted.iter().find_map(|&(reg, kind, v)|
@@ -1094,7 +1101,7 @@ impl Lower<'_, '_, '_> {
             self.b.switch_to_block(failed);
             self.b.mark_cold();
             twin::failed(&mut self.b, counter, count);
-            self.b.jump(slow, &[]);
+            self.b.jump(fallback, &[]);
         }
         Ok(())
     }

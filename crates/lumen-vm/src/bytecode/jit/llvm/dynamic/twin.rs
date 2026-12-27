@@ -314,6 +314,10 @@ pub(super) struct Site {
 }
 
 impl Site {
+    pub(super) fn tracks_failures(&self) -> bool {
+        !self.sure || self.unpack.is_some() || self.instances.is_some()
+    }
+
     /// Only a complete activation can resume in the middle of its body.
     pub(super) fn exit(&self) -> Option<instances::Exit> { self.instances.as_ref()?.exit }
 
@@ -3301,9 +3305,12 @@ mod tests {
                 rules: Rules::DOUBLE_NUMBERS.with(Rules::FIELDS_ARE_KEYS).with(Rules::FALSY_ZERO), ..Default::default()
             };
             let copy = instances::project_entry(&m, 0, &ir::live::Ends::of(&m.functions[0]), &Default::default()).unwrap();
-            let (site, body) = instance_entry(copy, 0, None).unwrap();
+            let (mut site, body) = instance_entry(copy, 0, None).unwrap();
             lumen_codegen::verify::verify(&body).unwrap();
             assert_eq!(site.args, [(0, Kind::Num), (2, Kind::Num)]);
+            assert!(site.tracks_failures());
+            site.sure = true;
+            assert!(site.tracks_failures(), "the guard and late take can still miss");
             let call = |keep: f64| run(&body, &mut BufferEnv { mem: vec![] }, &[1, 4.0_f64.to_bits(), keep.to_bits()]).unwrap();
             if use_at == 3 {
                 assert!(site.exit().is_none());
