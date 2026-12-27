@@ -103,6 +103,12 @@ fn plain_search() {
 }
 
 #[test]
+fn unicode_positions() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/unicode_positions.js");
+    check("unicode_positions", program, include_str!("fixtures/compiled/unicode_positions.txt"));
+}
+
+#[test]
 fn boxed_indices() {
     let program = include_str!("../../../examples/console-gc/programs/javascript/boxed_indices.js");
     check("boxed_indices", program, include_str!("fixtures/compiled/boxed_indices.txt"));

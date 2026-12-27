@@ -130,68 +130,51 @@ fn parts(ctx: &Context, args: &[Value], pick: impl FnOnce(&Compiled) -> Value) -
 enum Subject {
     /// Text whose elements are its bytes.
     Bytes(Text),
-    Wide { elems: Vec<u32>, offsets: Option<Vec<usize>> },
+    Units(Vec<u16>),
+    Points(smuggle::Utf16Points),
+    Characters(Vec<u32>),
 }
 
 impl Subject {
     fn new(ctx: &Context, text: &Text, unicode: bool) -> Res<Self> {
         if text.mode == BYTES || text.ascii() { return Ok(Self::Bytes(text.clone())); }
         let Some(s) = text.str() else { return ctx.raise(ENCODING) };
-        let mut elems: Vec<u32> = Vec::new();
-        reserve(ctx, &mut elems, text.bytes().len())?;
-        if text.mode != UTF16 {
-            elems.extend(smuggle::code_points(s));
-            return Ok(Self::Wide { elems, offsets: None });
-        }
-        let units = smuggle::utf16_units(s);
-        if !unicode {
-            elems.extend(units.iter().map(|&u| u32::from(u)));
-            return Ok(Self::Wide { elems, offsets: None });
-        }
-        let mut offsets = Vec::new();
-        reserve(ctx, &mut offsets, units.len() + 1)?;
-        let (mut at, mut astral) = (0, false);
-        while at < units.len() {
-            offsets.push(at);
-            let high = u32::from(units[at]);
-            match units.get(at + 1).map(|&l| u32::from(l)) {
-                Some(low) if (0xD800..0xDC00).contains(&high) && (0xDC00..0xE000).contains(&low) => {
-                    elems.push(0x10000 + ((high - 0xD800) << 10) + (low - 0xDC00));
-                    astral = true;
-                    at += 2;
-                }
-                _ => {
-                    elems.push(high);
-                    at += 1;
+        if text.mode == UTF16 {
+            let units = ctx.try_storage(|| smuggle::try_utf16_units(s))?;
+            if unicode {
+                if let Some(points) = ctx.try_storage(|| smuggle::Utf16Points::try_new(&units))? {
+                    return Ok(Self::Points(points));
                 }
             }
+            return Ok(Self::Units(units));
         }
-        offsets.push(units.len());
-        Ok(Self::Wide { elems, offsets: astral.then_some(offsets) })
+        let mut elems = Vec::new();
+        reserve(ctx, &mut elems, text.bytes().len())?;
+        elems.extend(smuggle::code_points(s));
+        Ok(Self::Characters(elems))
     }
 
     fn len(&self) -> usize {
         match self {
             Self::Bytes(t) => t.bytes().len(),
-            Self::Wide { elems, .. } => elems.len(),
+            Self::Units(units) => units.len(),
+            Self::Points(points) => points.elements().len(),
+            Self::Characters(elems) => elems.len(),
         }
     }
 
     /// The text unit at which element `e` begins.
     fn unit(&self, e: usize) -> usize {
         match self {
-            Self::Wide { offsets: Some(o), .. } => o.get(e).copied().unwrap_or_else(|| o.last().copied().unwrap_or(0)),
+            Self::Points(points) => points.unit_of(e),
             _ => e,
         }
     }
 
-    /// The first element that begins at or after text unit `u`.
+    /// The element containing text unit `u`, or the end.
     fn element(&self, u: usize) -> usize {
         match self {
-            Self::Wide { offsets: Some(o), .. } => match o.binary_search(&u) {
-                Ok(k) => k,
-                Err(k) => k.min(self.len()),
-            },
+            Self::Points(points) => points.element_of(u),
             _ => u.min(self.len()),
         }
     }
@@ -200,7 +183,9 @@ impl Subject {
     fn characters(&self) -> Vec<char> {
         match self {
             Self::Bytes(t) => t.bytes().iter().map(|&b| char::from(b)).collect(),
-            Self::Wide { elems, .. } => elems.iter().map(|&c| js::elem_of_cp(c)).collect(),
+            Self::Units(units) => units.iter().map(|&c| js::elem_of_cp(u32::from(c))).collect(),
+            Self::Points(points) => points.elements().iter().copied().map(js::elem_of_cp).collect(),
+            Self::Characters(elems) => elems.iter().copied().map(js::elem_of_cp).collect(),
         }
     }
 }
@@ -318,7 +303,9 @@ impl Matcher<'_> {
         let program = &self.run.pattern.program;
         let result = match &self.run.subject {
             Subject::Bytes(t) => self.runner.exec(program, t.bytes(), &opts),
-            Subject::Wide { elems, .. } => self.runner.exec(program, &elems[..], &opts),
+            Subject::Units(units) => self.runner.exec(program, &units[..], &opts),
+            Subject::Points(points) => self.runner.exec(program, points.elements(), &opts),
+            Subject::Characters(elems) => self.runner.exec(program, &elems[..], &opts),
         };
         match result {
             Ok(found) => Ok(found),
@@ -873,6 +860,20 @@ mod tests {
             store_position(&sticky, 3);
             assert_eq!(next_match(ctx, &sticky, &input, true).unwrap().as_bool(), Some(true));
             assert_eq!(position(&sticky), Some((true, 4)));
+        });
+    }
+
+    #[test]
+    fn a_start_on_either_unit_names_the_same_point_only_in_whole_character_mode() {
+        with_names(rules(), &[], |ctx| {
+            let t = ctx.text_of(&ctx.new_text("x😀z").unwrap()).unwrap();
+            let units = Subject::new(ctx, &t, false).unwrap();
+            assert!(matches!(units, Subject::Units(_)));
+            assert_eq!((units.len(), units.element(2)), (4, 2));
+            let points = Subject::new(ctx, &t, true).unwrap();
+            assert_eq!((points.len(), points.element(2), points.unit(2)), (3, 1, 3));
+            let t = ctx.text_of(&ctx.new_text("éΩ").unwrap()).unwrap();
+            assert!(matches!(Subject::new(ctx, &t, true).unwrap(), Subject::Units(_)));
         });
     }
 
