@@ -125,6 +125,8 @@ pub(in super::super) struct Typed {
     /// By instruction, the number of its register and name together, and the registers by that number.
     places: BTreeMap<usize, u32>,
     placed: Vec<u32>,
+    /// Fields whose receiver is live at a surrounding loop header.
+    carried: BTreeSet<u32>,
     /// Places whose numeric value can survive a loop backedge.
     scalars: BTreeSet<u32>,
     shapes: BTreeMap<Node, loans::Loans>,
@@ -406,7 +408,8 @@ impl Typed {
             states: BTreeMap::new(), held: BTreeMap::new(), live: BTreeMap::new(), falls_back: BTreeSet::new(),
             elements: BTreeMap::new(), expected: BTreeSet::new(), counts: BTreeSet::new(), whole: BTreeMap::new(),
             loans: BTreeMap::new(), straight: BTreeSet::new(), copies: BTreeSet::new(), quiet: BTreeSet::new(), lengths: BTreeSet::new(),
-            busy: BTreeSet::new(), lends: false, fields: BTreeMap::new(), places: BTreeMap::new(), placed: vec![], scalars: BTreeSet::new(),
+            busy: BTreeSet::new(), lends: false, fields: BTreeMap::new(), places: BTreeMap::new(), placed: vec![],
+            carried: BTreeSet::new(), scalars: BTreeSet::new(),
             shapes: BTreeMap::new(), paths: Default::default(), facts: BTreeMap::new(), spans: Default::default(),
             clean: Default::default(),
         }
@@ -1161,6 +1164,7 @@ impl<'f> Lower<'_, 'f, '_> {
         self.overlay = Some(Overlay { vars: Vars::new(), regs: Regs::new(), edges: vec![], whole: Default::default(), lent: Default::default(), late: false, lending: t.lending(), span: None, window: false });
         for (&(state, pc), entering) in &t.states {
             let (out, handlers) = &t.nodes[&(state, pc)];
+            let resumes = self.resumes.len();
             (self.state, self.out) = (state, *out);
             self.b.switch_to_block(blocks[&(state, pc)]);
             if pc == 0 || t.busy.contains(&pc) { accessors.clear(&mut self.b); }
@@ -1251,7 +1255,7 @@ impl<'f> Lower<'_, 'f, '_> {
                 let before = regs.clone();
                 let needs = policy.apply(act, &mut regs, &t.live[&pc], &mut committed, &|r| t.clean.at(pc, r as usize));
                 self.overlay()?.late = false;
-                let (mut straight, mut had, mut reading, mut scalar) = (false, fields::Had::Nothing, None, None);
+                let (mut straight, mut had, mut reading, mut saved) = (false, fields::Had::Nothing, None, fields::Saved::default());
                 self.one_way = None;
                 if t.lends {
                     let mut lent = self.overlay()?.lent.clone();
@@ -1262,7 +1266,7 @@ impl<'f> Lower<'_, 'f, '_> {
                     t.follow_paths(self.f, plan, act, pc, &before, reading, &mut facts);
                     t.follow_shapes(plan, act, pc, &before, needs.is_some(), reading, &mut shaped);
                     let (checked, field) = accessors.follow(&mut self.b, &t, pc, plan, act, &before);
-                    scalar = field;
+                    saved = field;
                     if let Some(var) = checked {
                         let ir::Op::HasAccessor { dst, on, name, setter, function } = &self.f.code[pc].op else { unreachable!() };
                         let dst = *dst as u32;
@@ -1308,7 +1312,7 @@ impl<'f> Lower<'_, 'f, '_> {
                 }
                 if straight {
                     self.overlay()?.regs = regs.clone();
-                    self.straight(&t, act, &before, (had, reading, scalar), bail, &mut skipped)?;
+                    self.straight(&t, act, &before, (had, reading, saved), bail, &mut skipped)?;
                     continue;
                 }
                 let Some(needs) = needs else {
@@ -1476,6 +1480,9 @@ impl<'f> Lower<'_, 'f, '_> {
             }
             while let Some((block, to, regs, held_whole, lent, hit)) = self.overlay()?.edges.pop() {
                 self.b.switch_to_block(block);
+                // Resume dispatch can join a call after the definitions
+                // that invalidated its incoming proofs.
+                if self.resumes.len() != resumes { accessors.clear(&mut self.b); }
                 self.known.clear();
                 let kept = t.loans.get(&to).cloned().unwrap_or_default();
                 if !kept.is_subset(&lent) { return Err(format!("no loans {kept:?} of {lent:?} on the way from {pc} to {}", to.1)); }
@@ -1497,6 +1504,7 @@ impl<'f> Lower<'_, 'f, '_> {
                 // Entering a loop that releases registers on the way in. A handler continues in the
                 // general body with what it reads.
                 if let Some(released) = t.clean.entering(self.pc, to.1) {
+                    accessors.clear(&mut self.b);
                     let released: Vec<u32> = released.iter().map(|&r| r as u32).collect();
                     let handlers = &t.nodes[&to].1;
                     let values = self.held(&regs, |r| handlers.iter().any(|pad| t.live[pad].contains(&r)))?;
@@ -1531,7 +1539,7 @@ impl<'f> Lower<'_, 'f, '_> {
                     self.pc = to.1;
                     // It counts with doubles, and can leave past the loop: the integers are found again there.
                     self.overlay()?.whole.clear();
-                    self.contiguous(&t, to)?;
+                    self.contiguous(&t, to, &accessors)?;
                     self.pc = from;
                     // The loop above it may have counted on.
                     for &r in t.whole.get(&to).into_iter().flatten() {

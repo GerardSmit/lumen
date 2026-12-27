@@ -21,11 +21,66 @@ const PLACE: u32 = 1 << 31 | 1 << 30;
 /// for what follows a store.
 const OWN: u32 = 1 << 28;
 
-/// One bit per repeated test, in the typed body only. It remembers a successful check of
-/// the whole chain, including the closure, not the closure or any pointer into the table.
+/// Proofs that can reach a join on only some edges. Accessor tests remember
+/// one bit. Plain fields can also keep their address until the next barrier.
+#[derive(Default)]
 pub(super) struct Accessors {
     tests: Vec<(usize, u32, Variable)>,
     fields: BTreeMap<u32, Scalar>,
+    addresses: BTreeMap<u32, Address>,
+}
+
+/// Zero means this edge has no proof. A successful lookup always returns
+/// a nonzero address. Keep the corresponding layout too: a different name
+/// following this hit must see the same facts as after a fresh lookup.
+#[derive(Clone, Copy)]
+pub(super) struct Address {
+    on: u32,
+    word: Variable,
+    shape: Variable,
+    slots: Variable,
+    /// A place used by a store is filled only by a checked own store.
+    own: bool,
+}
+
+impl Address {
+    fn new(b: &mut FunctionBuilder<'_>, on: u32, own: bool) -> Self {
+        let [word, shape, slots] = std::array::from_fn(|_| b.declare_var(Type::I64));
+        Self { on, word, shape, slots, own }
+    }
+
+    fn clear(self, b: &mut FunctionBuilder<'_>) {
+        let zero = b.iconst(Type::I64, 0);
+        for var in [self.word, self.shape, self.slots] { b.def_var(var, zero); }
+    }
+
+    fn save(self, b: &mut FunctionBuilder<'_>, word: Value, fields: borrowed::Fields) {
+        b.def_var(self.word, word);
+        b.def_var(self.shape, fields.shape);
+        b.def_var(self.slots, fields.slots);
+    }
+
+    /// The current path proved this exact receiver and name. Restore
+    /// the unconditional layout on that arm, and do the lookup on a miss.
+    fn probe(self, n: &mut Numbers<'_, '_>, done: Block) {
+        let (hit, miss) = (n.b.create_block(), n.b.create_block());
+        let word = n.b.use_var(self.word);
+        let zero = n.b.iconst(Type::I64, 0);
+        let known = n.b.icmp(IntCC::Ne, word, zero);
+        n.b.brif(known, hit, &[], miss, &[]);
+        n.b.switch_to_block(hit);
+        let (shape, slots) = (n.b.use_var(self.shape), n.b.use_var(self.slots));
+        n.set(self.on | SHAPE, shape, Type::I64);
+        n.set(self.on | SLOTS, slots, Type::I64);
+        n.b.jump(done, &[word]);
+        n.b.switch_to_block(miss);
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(super) struct Saved {
+    pub scalar: Option<Scalar>,
+    pub address: Option<Address>,
 }
 
 /// Numeric fields of the receiver can travel beside the proof, one value per register and
@@ -73,10 +128,27 @@ impl Accessors {
         let fields = t.scalars.iter().map(|&place| (place, Scalar {
             on: t.object_of(place), valid: l.b.declare_var(Type::I32), value: l.b.declare_var(Type::F64),
         })).collect();
-        Self { tests: sites, fields }
+        let mut addresses = BTreeMap::new();
+        if t.lends && t.special.values().all(|&rules| rules == t.policy.rules) {
+            // A variable is useful when a previous trip or another arm
+            // could have visited this field. Bound the number of loop phis.
+            let mut seen = BTreeSet::new();
+            let mut repeated = BTreeSet::new();
+            let mut stores = BTreeSet::new();
+            for (&pc, &place) in &t.places {
+                if t.fields[&pc].1.is_some() { stores.insert(place); }
+                if !seen.insert(place) { repeated.insert(place); }
+            }
+            let places = t.carried.iter().chain(repeated.difference(&t.carried));
+            for &place in places.filter(|&p| !t.scalars.contains(p)).take(16) {
+                addresses.insert(place, Address::new(&mut l.b, t.object_of(place), stores.contains(&place)));
+            }
+        }
+        Self { tests: sites, fields, addresses }
     }
 
     pub(super) fn clear(&self, b: &mut FunctionBuilder<'_>) {
+        for address in self.addresses.values() { address.clear(b); }
         for field in self.fields.values() { field.clear(b); }
         for &(_, _, var) in &self.tests {
             let no = b.iconst(Type::I32, 0);
@@ -87,11 +159,11 @@ impl Accessors {
     /// As for field addresses, a call or a release ends the proof. A numeric store through
     /// a checked own slot changes neither the shape nor any accessor. Replacing the receiver
     /// itself invalidates only its tests. The SSA join keeps the answer of the edge taken.
-    pub(super) fn follow(&self, b: &mut FunctionBuilder<'_>, t: &Typed, pc: usize, plan: Plan, act: &Act, before: &Regs) -> (Option<Variable>, Option<Scalar>) {
-        if self.tests.is_empty() && self.fields.is_empty() { return (None, None); }
+    pub(super) fn follow(&self, b: &mut FunctionBuilder<'_>, t: &Typed, pc: usize, plan: Plan, act: &Act, before: &Regs) -> (Option<Variable>, Saved) {
+        if self.tests.is_empty() && self.fields.is_empty() && self.addresses.is_empty() { return (None, Saved::default()); }
         let Some(u) = uses(act, before, false).filter(|_| matches!(plan, Plan::Keep | Plan::Share(..) | Plan::Lend(_))) else {
             self.clear(b);
-            return (None, None);
+            return (None, Saved::default());
         };
         let mut site = None;
         for &(at, on, var) in &self.tests {
@@ -102,8 +174,18 @@ impl Accessors {
                 site = Some(var);
             }
         }
-        let mut field = None;
+        let mut saved = Saved::default();
         let store = t.fields.get(&pc).filter(|(_, src)| src.is_some());
+        for (&place, &a) in &self.addresses {
+            // A checked numeric overwrite cannot relocate an own slot.
+            // An answer from a prototype can depend on another receiver.
+            if u.writes.contains(&a.on) || !a.own && (store.is_some_and(|&(on, _)| on != a.on)
+                || matches!(act, Act::Index { store: true, .. })) {
+                a.clear(b);
+            } else if t.places.get(&pc) == Some(&place) {
+                saved.address = Some(a);
+            }
+        }
         for (&place, &s) in &self.fields {
             // Different registers can name the same object. Only another slot of this
             // very receiver is independent of a store.
@@ -111,15 +193,18 @@ impl Accessors {
             let overwritten = u.writes.contains(&s.on);
             if overwritten || store.is_some_and(|&(on, _)| on != s.on || here)
                 || matches!(act, Act::Index { store: true, .. }) { s.clear(b); }
-            if here && !overwritten && plan == Plan::Keep { field = Some(s); }
+            if here && !overwritten && plan == Plan::Keep { saved.scalar = Some(s); }
         }
-        (site, field)
+        (site, saved)
     }
 }
 
 /// What is known of the object of a field before the instruction.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Had { Nothing, Object, Place, Own }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Access { Read, StoreNumber, StoreWord }
 
 /// How many instructions before a store are searched for another use of the field.
 const NEAR: usize = 48;
@@ -170,6 +255,16 @@ impl Typed {
             if n == next { self.placed.push(on); }
             self.places.insert(pc, PLACE | n);
         }
+        // A profitability filter only. The receiver can still be replaced
+        // inside the loop, in which case follow() clears its proof.
+        for (&last, acts) in &self.acts {
+            for first in acts.iter().filter_map(target).filter(|&first| first <= last) {
+                let Some(live) = self.live.get(&first) else { continue };
+                for (_, &place) in self.places.range(first..=last) {
+                    if live.contains(&self.object_of(place)) { self.carried.insert(place); }
+                }
+            }
+        }
         if !self.special.is_empty() { return; }
         let checked: BTreeSet<_> = f.code.iter().filter_map(|i| match i.op {
             ir::Op::HasAccessor { on, .. } => Some(on as u32),
@@ -219,14 +314,49 @@ impl Typed {
 
 impl Lower<'_, '_, '_> {
     /// The address of the word that the field of the current instruction has for the object in `on`. With `had` the
-    /// object is known already, and it is known after this in any case. With `own` only a slot of the object
+    /// object is known already, and it is known after this in any case. For stores only a slot of the object
     /// itself counts. Control goes to `bail` with nothing changed when the field is not known. The address is kept as `place`.
-    pub(super) fn straight_slot(&mut self, on: u32, had: Had, place: Option<u32>, own: bool, bail: Block) -> Result<Value, String> {
+    pub(super) fn straight_slot(&mut self, on: u32, had: Had, place: Option<u32>, access: Access, saved: Option<Address>, bail: Block) -> Result<Value, String> {
+        let own = access != Access::Read;
         if let (Some(place), true) = (place, had == Had::Own || had == Had::Place && !own) { return Ok(self.numbers(bail)?.get(place, Type::I64)); }
+        let cached = if let Some(a) = saved {
+            debug_assert!(a.on == on && (!own || a.own && access == Access::StoreNumber));
+            let done = self.b.create_block();
+            let word = self.b.append_block_param(done, Type::I64);
+            a.probe(&mut self.numbers(bail)?, done);
+            Some((a, done, word))
+        } else { None };
+        let mut at = self.find_slot(on, had, own, bail)?;
+        // Only a successful numeric overwrite leaves an own proof. It
+        // establishes writability, presence and a plain old value. Until
+        // that proof ends even an alias can only overwrite with a number.
+        if access == Access::StoreNumber {
+            let (_, _, tag) = self.writable_word(on, at, bail);
+            let reference = self.int(abi::REF);
+            let plain = self.b.icmp(IntCC::Ult, tag, reference);
+            self.b.guard(plain, bail);
+        }
+        if let Some((a, done, word)) = cached {
+            if !a.own || own {
+                let mut n = self.numbers(bail)?;
+                let fields = borrowed::Fields { shape: n.get(on | SHAPE, Type::I64), slots: n.get(on | SLOTS, Type::I64) };
+                a.save(n.b, at, fields);
+            }
+            self.b.jump(done, &[at]);
+            self.b.switch_to_block(done);
+            at = word;
+        }
+        if let Some(place) = place { self.numbers(bail)?.set(place, at, Type::I64); }
+        Ok(at)
+    }
+
+    fn find_slot(&mut self, on: u32, had: Had, own: bool, bail: Block) -> Result<Value, String> {
         let f = self.f;
         let (ir::Op::GetField { name, .. } | ir::Op::SetField { name, .. }) = &f.code[self.pc].op else { return Err("no field".into()) };
         let name = self.build.pool.add(name);
         let rules = self.build.rule_index(self.rules)?.unwrap_or(0);
+        let (other, done) = (self.b.create_block(), self.b.create_block());
+        let word = self.b.append_block_param(done, Type::I64);
         let (object, fields) = if had != Had::Nothing {
             let object = self.bits(MemKind::I64, on);
             let mut n = self.numbers(bail)?;
@@ -239,8 +369,6 @@ impl Lower<'_, '_, '_> {
             n.set(on | SLOTS, fields.slots, Type::I64);
             (object, fields)
         };
-        let (other, done) = (self.b.create_block(), self.b.create_block());
-        let word = self.b.append_block_param(done, Type::I64);
         if let Some(key) = abi::ShapeSlots::key(name, u64::from(rules)) {
             // The object can be at the end of a chain of loads. Read the slot independently.
             // A store already has to wait for the object's view and write permission.
@@ -263,34 +391,39 @@ impl Lower<'_, '_, '_> {
         self.b.guard(found, bail);
         self.b.jump(done, &[at]);
         self.b.switch_to_block(done);
-        if let Some(place) = place { self.numbers(bail)?.set(place, word, Type::I64); }
         Ok(word)
     }
 
-    /// Replace a field that the object has by the value of `src`, see [`Typed::plan`]. A number replaces what has no
-    /// owner. Anything else replaces everything: loans get owners before that, and what was there goes last.
-    pub(super) fn straight_store(&mut self, t: &Typed, (on, src): (u32, u32), before: &Regs, had: Had, bail: Block) -> Result<(), String> {
-        let at = self.straight_slot(on, had, t.places.get(&self.pc).copied(), true, bail)?;
+    fn writable_word(&mut self, on: u32, at: Value, bail: Block) -> (Value, Value, Value) {
         let object = self.bits(MemKind::I64, on);
         let view = self.b.load(MemKind::I64, object, abi::VIEW_OFFSET as i32);
         let writes = self.b.load(MemKind::I64, view, std::mem::offset_of!(abi::Direct, writes) as i32);
         let none = self.b.iconst(Type::I64, 0);
         let open = self.b.icmp(IntCC::Ne, writes, none);
         self.b.guard(open, bail);
-        let (hole, reference) = (self.int(abi::HOLE), self.int(abi::REF));
+        let hole = self.int(abi::HOLE);
         let old = self.b.load(MemKind::I64, at, abi::TAG_OFFSET as i32);
         let old_tag = self.b.convert(ConvOp::Wrap, Type::I32, old);
         let present = self.b.icmp(IntCC::Ne, old_tag, hole);
         self.b.guard(present, bail);
-        if before.get(&src) == Some(&Kind::Num) {
-            let plain = self.b.icmp(IntCC::Ult, old_tag, reference);
-            self.b.guard(plain, bail);
+        (view, old, old_tag)
+    }
+
+    /// Replace a field that the object has by the value of `src`, see [`Typed::plan`]. A number replaces what has no
+    /// owner. Anything else replaces everything: loans get owners before that, and what was there goes last.
+    pub(super) fn straight_store(&mut self, t: &Typed, (on, src): (u32, u32), before: &Regs, had: Had, saved: Option<Address>, bail: Block) -> Result<(), String> {
+        let access = if before.get(&src) == Some(&Kind::Num) { Access::StoreNumber } else { Access::StoreWord };
+        let at = self.straight_slot(on, had, t.places.get(&self.pc).copied(), access, saved, bail)?;
+        if access == Access::StoreNumber {
             let v = self.numbers(bail)?.get(src, Type::F64);
             let tag = self.int(abi::NUM);
             self.put_tag(at, 0, tag);
             self.b.store(MemKind::F64, at, v, abi::BITS_OFFSET as i32);
             return Ok(());
         }
+        let (view, old, old_tag) = self.writable_word(on, at, bail);
+        let reference = self.int(abi::REF);
+        let (none, hole) = (self.b.iconst(Type::I64, 0), self.int(abi::HOLE));
         let (head, bits) = match self.loan(src) {
             Some(word) => word,
             None if before.get(&src) == Some(&Kind::Nil) => (none, none),
@@ -427,6 +560,140 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_reused_destination_can_guard_the_next_read_of_the_same_object() {
+        let (t, start, _) = typed(|b| {
+            let r = b.reg();
+            read(b, 1, 0, "x");
+            read(b, r, 0, "y");
+            b.ret([1, r]);
+        });
+        assert!(!t.vacant((start, 0), 1));
+        assert!(t.falls_back.contains(&(start, 0)));
+        assert_eq!(t.had(1, &t.shapes[&(start, 1)]), Had::Object);
+        assert!(t.vacant((start, 1), 1));
+    }
+
+    #[test]
+    fn a_last_owner_release_can_move_the_next_field() {
+        use lumen_codegen::{interp::{run, BufferEnv, Env}, ExtFunc, Function, Signature, Type::{I32, I64}};
+        struct Heap(BufferEnv);
+        impl Env for Heap {
+            fn load(&mut self, a: u64, n: u32) -> u64 { self.0.load(a, n) }
+            fn store(&mut self, a: u64, n: u32, v: u64) { self.0.store(a, n, v); }
+            fn call(&mut self, _: &ExtFunc, _: &Signature, args: &[u64]) -> Result<Vec<u64>, u32> {
+                assert_eq!(args[2], 1);
+                assert_eq!(self.load(32, 4), u64::from(abi::REF));
+                assert_eq!(self.load(96, 4), 1);
+                // A last-owner callback installs new field storage.
+                self.store(32, 8, 0);
+                self.store(40, 8, 0);
+                self.store(96, 4, 0);
+                self.store(64, 8, 160);
+                self.store(128, 8, 0);
+                Ok(vec![0])
+            }
+            fn call_indirect(&mut self, _: &Signature, _: u64, _: &[u64]) -> Result<Vec<u64>, u32> { unreachable!() }
+        }
+        let mut f = Function::new("release", Signature::new(vec![I64], vec![I64, I64]));
+        let clear = f.import_function(Signature::new(vec![I64, I64, I32, I32, I32, I32], vec![I32]), 7);
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let regs = b.block_params(entry)[0];
+        let [last, next, done] = std::array::from_fn(|_| b.create_block());
+        let field = b.append_block_param(done, I64);
+        let a = Address::new(&mut b, 0, false);
+        let proofs = Accessors { addresses: BTreeMap::from([(PLACE, a)]), ..Default::default() };
+        let first = b.load(MemKind::I64, regs, 48);
+        a.save(&mut b, first, borrowed::Fields { shape: first, slots: first });
+        let before = b.load(MemKind::I64, first, 0);
+        let dst = borrowed::word(&mut b, regs, 1);
+        direct::vacate(&mut b, dst, next, last);
+        b.switch_to_block(last);
+        proofs.clear(&mut b);
+        let (ctx, index) = (b.iconst(I64, 0), b.iconst(I32, 1));
+        direct::release(&mut b, clear, ctx, regs, index, dst);
+        b.jump(next, &[]);
+        b.switch_to_block(next);
+        let mut vars = Vars::new();
+        a.probe(&mut Numbers { b: &mut b, vars: &mut vars, bail: last, rules: RULES }, done);
+        let now = b.load(MemKind::I64, regs, 48);
+        b.jump(done, &[now]);
+        b.switch_to_block(done);
+        let after = b.load(MemKind::I64, field, 0);
+        b.ret(&[before, after]);
+        b.finish();
+        lumen_codegen::verify::verify(&f).unwrap();
+        for owners in [1, 2] {
+            let mut heap = Heap(BufferEnv { mem: vec![0; 192] });
+            heap.store(32, 4, u64::from(abi::REF));
+            heap.store(40, 8, 96);
+            heap.store(64, 8, 128);
+            heap.store(96, 4, owners);
+            heap.store(128, 8, 11);
+            heap.store(160, 8, 22);
+            assert_eq!(run(&f, &mut heap, &[16]).unwrap(), [11, if owners == 1 { 22 } else { 11 }]);
+            assert_eq!(heap.load(96, 4), owners - 1);
+        }
+    }
+
+    #[test]
+    fn a_loop_looks_up_a_slot_again_only_on_the_invalidated_arm() {
+        use lumen_codegen::{interp::{run, BufferEnv}, Function, Signature};
+        let (t, _, _) = typed(|b| b.ret([0]));
+        let check = |plan, act| {
+            let mut f = Function::new("loop", Signature::new(vec![Type::I32], vec![Type::I64; 3]));
+            let mut b = FunctionBuilder::new(&mut f);
+            let entry = b.create_entry_block();
+            let invalidate = b.block_params(entry)[0];
+            let mut vars = Vars::new();
+            let a = Address::new(&mut b, 0, false);
+            let proofs = Accessors { addresses: BTreeMap::from([(PLACE, a)]), ..Default::default() };
+            let [head, found, branch, change, next, exit] = std::array::from_fn(|_| b.create_block());
+            let turn = b.append_block_param(head, Type::I64);
+            let word = b.append_block_param(found, Type::I64);
+            let one = b.iconst(Type::I64, 1);
+            proofs.clear(&mut b);
+            b.jump(head, &[one]);
+            b.switch_to_block(head);
+            a.probe(&mut Numbers { b: &mut b, vars: &mut vars, bail: exit, rules: RULES }, found);
+            // A miss reports the trip on which the lookup actually ran.
+            let offset = b.iconst(Type::I64, 10);
+            let shape = b.binary(Bin::Iadd, turn, offset);
+            let slots = b.binary(Bin::Iadd, shape, offset);
+            a.save(&mut b, turn, borrowed::Fields { shape, slots });
+            let mut n = Numbers { b: &mut b, vars: &mut vars, bail: exit, rules: RULES };
+            n.set(SHAPE, shape, Type::I64);
+            n.set(SLOTS, slots, Type::I64);
+            b.jump(found, &[turn]);
+            b.switch_to_block(found);
+            let three = b.iconst(Type::I64, 3);
+            let more = b.icmp(IntCC::Ult, turn, three);
+            b.brif(more, branch, &[], exit, &[]);
+            b.switch_to_block(branch);
+            b.brif(invalidate, change, &[], next, &[]);
+            b.switch_to_block(change);
+            proofs.follow(&mut b, &t, 0, plan, &act, &Regs::new());
+            b.jump(next, &[]);
+            b.switch_to_block(next);
+            let after = b.binary(Bin::Iadd, turn, one);
+            b.jump(head, &[after]);
+            b.switch_to_block(exit);
+            let mut n = Numbers { b: &mut b, vars: &mut vars, bail: exit, rules: RULES };
+            let (shape, slots) = (n.get(SHAPE, Type::I64), n.get(SLOTS, Type::I64));
+            b.ret(&[word, shape, slots]);
+            b.finish();
+            lumen_codegen::verify::verify(&f).unwrap();
+            let mut env = BufferEnv { mem: vec![] };
+            assert_eq!(run(&f, &mut env, &[0]).unwrap(), [1, 11, 21]);
+            run(&f, &mut env, &[1]).unwrap()
+        };
+        assert_eq!(check(Plan::Keep, Act::Copy(1, 0)), [1, 11, 21]);
+        assert_eq!(check(Plan::Keep, Act::Copy(0, 1)), [3, 13, 23]);
+        assert_eq!(check(Plan::Late, Act::Copy(1, 0)), [3, 13, 23]);
+        assert_eq!(check(Plan::End, Act::Unknown), [3, 13, 23]);
+    }
+
+    #[test]
     fn a_checked_accessor_survives_only_unchanged_paths() {
         use lumen_codegen::{interp::{run, BufferEnv}, Function, Signature};
         let check = |plan, act| {
@@ -435,7 +702,7 @@ pub(super) mod tests {
             let entry = b.create_entry_block();
             let condition = b.block_params(entry)[0];
             let flag = b.declare_var(Type::I32);
-            let tests = Accessors { tests: vec![(2, 0, flag)], fields: BTreeMap::new() };
+            let tests = Accessors { tests: vec![(2, 0, flag)], ..Default::default() };
             let (t, _, _) = typed(|b| b.ret([0]));
             let yes = b.iconst(Type::I32, 1);
             b.def_var(flag, yes);
@@ -476,7 +743,7 @@ pub(super) mod tests {
         let mut b = FunctionBuilder::new(&mut f);
         b.create_entry_block();
         let s = Scalar { on: 0, valid: b.declare_var(Type::I32), value: b.declare_var(Type::F64) };
-        let tests = Accessors { tests: vec![], fields: BTreeMap::from([(t.places[&0], s)]) };
+        let tests = Accessors { fields: BTreeMap::from([(t.places[&0], s)]), ..Default::default() };
         let v = b.f64const(4.0);
         let mut kept = vec![];
         for pc in 3..6 {

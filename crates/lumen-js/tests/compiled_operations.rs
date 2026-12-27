@@ -96,6 +96,12 @@ fn changed_parents() {
 }
 
 #[test]
+fn changed_field_regions() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/changed_field_regions.js");
+    check("changed_field_regions", program, include_str!("fixtures/compiled/changed_field_regions.txt"));
+}
+
+#[test]
 fn changed_results() {
     let program = include_str!("../../../examples/console-gc/programs/javascript/changed_results.js");
     check("changed_results", program, include_str!("fixtures/compiled/changed_results.txt"));

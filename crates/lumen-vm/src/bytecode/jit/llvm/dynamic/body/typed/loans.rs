@@ -180,7 +180,18 @@ impl Typed {
             let plain = self.expected.contains(&pc) || matches!(act, Act::Truth { .. });
             // Releasing the container itself can invalidate its field.
             if !plain && !free(dst) && u.reads.contains(&dst) { return Plan::End; }
-            return match (plain, free(dst)) {
+            // A reused temporary need not end the proof for the next field.
+            // On this path straight() vacates it only if no last-owner
+            // service is needed. A miss repeats the untouched read.
+            let guarded = || !u.reads.contains(&dst) && self.fields.get(&pc).is_some_and(|&(on, _)| {
+                if self.places.get(&pc).is_some_and(|p| self.carried.contains(p)) { return true; }
+                for (&next, acts) in self.acts.range(pc + 1..) {
+                    if let Some(&(other, _)) = self.fields.get(&next) { return other == on; }
+                    if !matches!(acts.as_slice(), [Act::If { .. } | Act::IfNil { .. } | Act::Line | Act::Nop]) { break; }
+                }
+                false
+            });
+            return match (plain, free(dst) || guarded()) {
                 (true, true) => Plan::Keep,
                 (true, false) => Plan::Late,
                 (false, true) => Plan::Lend(dst),
@@ -269,10 +280,10 @@ impl Typed {
 
 impl Lower<'_, '_, '_> {
     /// Carry out what has one way only, see [`Typed::reads_straight`]. `had` is what is known of the object of the field.
-    pub(super) fn straight(&mut self, t: &Typed, act: &Act, before: &Regs, (had, reading, scalar): (super::fields::Had, Reading, Option<super::fields::Scalar>), bail: Block, skipped: &mut BTreeSet<u32>) -> Result<(), String> {
+    pub(super) fn straight(&mut self, t: &Typed, act: &Act, before: &Regs, (had, reading, saved): (super::fields::Had, Reading, super::fields::Saved), bail: Block, skipped: &mut BTreeSet<u32>) -> Result<(), String> {
         if let Some(&(on, Some(src))) = t.fields.get(&self.pc) {
-            self.straight_store(t, (on, src), before, had, bail)?;
-            if let Some(s) = scalar.filter(|_| before.get(&src) == Some(&Kind::Num)) {
+            self.straight_store(t, (on, src), before, had, saved.address, bail)?;
+            if let Some(s) = saved.scalar.filter(|_| before.get(&src) == Some(&Kind::Num)) {
                 let v = self.numbers(bail)?.get(src, Type::F64);
                 s.set(&mut self.b, v);
             }
@@ -302,8 +313,8 @@ impl Lower<'_, '_, '_> {
             self.path_word(id, number, bail)?
         } else {
             let &(on, _) = t.fields.get(&self.pc).ok_or("no field read")?;
-            let join = scalar.filter(|_| number).map(|s| (s, s.read(&mut self.b)));
-            let at = self.straight_slot(on, had, t.places.get(&self.pc).copied(), false, bail)?;
+            let join = saved.scalar.filter(|_| number).map(|s| (s, s.read(&mut self.b)));
+            let at = self.straight_slot(on, had, t.places.get(&self.pc).copied(), super::fields::Access::Read, saved.address, bail)?;
             let mut word = self.present_word(at, number, bail);
             if let Some((s, (join, value))) = join {
                 self.b.jump(join, &[word.0]);
@@ -315,11 +326,22 @@ impl Lower<'_, '_, '_> {
             word
         };
         self.overlay()?.whole.remove(&dst);
-        if self.overlay()?.late { let live = &t.live[&self.pc]; self.give_owners(|r| live.contains(&r))?; }
+        let late = self.overlay()?.late;
+        if late { let live = &t.live[&self.pc]; self.give_owners(|r| live.contains(&r))?; }
         if t.vacant((self.state, self.pc), dst) {
             skipped.insert(dst);
         } else if !self.never_held(dst) && before.get(&dst).is_none_or(|k| k.ty().is_none()) {
-            self.vacate(dst)?;
+            if late {
+                self.vacate(dst)?;
+            } else {
+                // All guards on the read have succeeded. A shared decrement
+                // keeps the object alive. For a last or sticky count leave
+                // before changing either the handle or the physical slot.
+                let at = borrowed::word(&mut self.b, self.base, dst);
+                let done = self.b.create_block();
+                direct::vacate(&mut self.b, at, done, bail);
+                self.b.switch_to_block(done);
+            }
             skipped.insert(dst);
         }
         if number || truth.is_some() {

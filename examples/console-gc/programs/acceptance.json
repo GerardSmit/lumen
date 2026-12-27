@@ -125,6 +125,14 @@
       "exceptions"
     ]
   },
+  "javascript/changed_field_regions.js": {
+    "row": "Read and overwrite fields across branches and loops, changing the receiver and its layout through an alias, a getter, a call and a thrown value.",
+    "groups": [
+      "objects",
+      "calls",
+      "exceptions"
+    ]
+  },
   "javascript/changed_results.js": {
     "row": "Project text and reference fields from returned records and instances, change the factory during a loop, and check errors and retained owners.",
     "groups": [
