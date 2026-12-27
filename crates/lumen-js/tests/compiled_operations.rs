@@ -61,6 +61,12 @@ fn delete_closed() {
 }
 
 #[test]
+fn match_cursor() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/match_cursor.js");
+    check("match_cursor", program, include_str!("fixtures/compiled/match_cursor.txt"));
+}
+
+#[test]
 fn boxed_indices() {
     let program = include_str!("../../../examples/console-gc/programs/javascript/boxed_indices.js");
     check("boxed_indices", program, include_str!("fixtures/compiled/boxed_indices.txt"));

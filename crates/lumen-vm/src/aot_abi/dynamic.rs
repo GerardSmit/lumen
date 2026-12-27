@@ -2190,7 +2190,7 @@ intrinsics! {
     /// `(text, pattern)`: the captures of the first match as a list, or for a global expression
     /// the text of every match, or the empty value when nothing matches.
     PatternMatch = 562;
-    /// `(text, pattern)`: the capture lists of every match.
+    /// `(text, pattern)`: an iterator yielding the capture list of each match.
     PatternMatchAll = 563;
     /// `(text, pattern)`: the position of the first match or -1.
     PatternSearch = 564;

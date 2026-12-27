@@ -42,6 +42,8 @@ pub enum Cursor {
     Zipped { sources: Vec<Value> },
     Enumerated { source: Value, next: i64 },
     Buffer { items: Vec<Value>, next: usize },
+    #[cfg(feature = "aot-regex")]
+    Matches(alloc::boxed::Box<super::super::library::regex::Matches>),
     /// The keys of an object in the order of its language: index keys ascending, then the others.
     Ordered { source: Value, keys: Vec<Value>, next: usize, mode: Mode },
     /// Fixed text positions, then a cursor over added fields. Stepping a position
@@ -73,6 +75,11 @@ impl Cursor {
             Self::Filtered { function, source } => ([Some(function), Some(source), None, None], &[]),
             Self::Zipped { sources } => ([None; 4], sources.as_slice()),
             Self::Buffer { items, .. } => ([None; 4], items.as_slice()),
+            #[cfg(feature = "aot-regex")]
+            Self::Matches(matches) => {
+                let [regex, text] = matches.owners();
+                ([Some(regex), Some(text), None, None], &[])
+            }
             Self::Ordered { source, keys, .. } => ([Some(source), None, None, None], keys.as_slice()),
             Self::TextFields { text, fields, .. } => ([Some(text), Some(fields), None, None], &[]),
             Self::Range { .. } | Self::Done => ([None; 4], &[]),
@@ -871,7 +878,13 @@ impl Context {
     /// The caller tried t_quick first. An owned iterator keeps its source
     /// alive across callbacks and while replacing an exhausted cursor.
     fn t_step_other(&self, it: &Value) -> Res<Option<Yield>> {
-        let Some(mut cur) = on_cursor(it, |c| c.clone()) else {
+        let Some(mut cur) = on_cursor(it, |c| {
+            // Matching cannot call the program. Move the prepared subject out
+            // across allocations instead of copying it at every step.
+            #[cfg(feature = "aot-regex")]
+            if matches!(c, Cursor::Matches(_)) { return core::mem::replace(c, Cursor::Done); }
+            c.clone()
+        }) else {
             return self.t_non_cursor(it).map(|v| v.map(Yield::One));
         };
         let step = self.t_step_cursor(&mut cur);
@@ -967,6 +980,12 @@ impl Context {
                 };
                 *next += 1;
                 Ok(Some(item))
+            }
+            #[cfg(feature = "aot-regex")]
+            Cursor::Matches(matches) => {
+                let item = matches.advance(self)?;
+                if item.is_none() { *cur = Cursor::Done; }
+                Ok(item.map(Yield::One))
             }
             // Both advance in place until the first exhausted step.
             Cursor::Range { .. } | Cursor::Buffer { .. } => {
@@ -1237,6 +1256,14 @@ impl Context {
             if let Some(items) = super::super::library::iterated_items(self, v, sparse)? { return Ok((items, None)); }
         }
         let it = self.iterate(v, 3)?;
+        #[cfg(feature = "aot-regex")]
+        if most == usize::MAX {
+            let matches = on_cursor(&it, |c| match c {
+                Cursor::Matches(_) => Some(core::mem::replace(c, Cursor::Done)),
+                _ => None,
+            });
+            if let Some(Some(Cursor::Matches(mut m))) = matches { return Ok((m.remaining(self)?, None)); }
+        }
         let mut out = Vec::new();
         while out.len() < most {
             let Some(x) = self.advance(&it)? else { return Ok((out, None)) };

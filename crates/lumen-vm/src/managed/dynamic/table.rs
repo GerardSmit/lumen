@@ -270,6 +270,23 @@ impl Shape {
 
     fn grows(&self) -> bool { self.grown.is_some() }
 
+    /// A family of short-lived records with the same own fields. Each holds its
+    /// shape by count. Deletion or extension goes through the usual dictionary.
+    #[cfg(feature = "aot-regex")]
+    pub(super) fn shared_fields(ctx: &Context, kind: u32, fields: &[&str]) -> Res<Rc<Self>> {
+        let (mut names, mut hashes) = (Vec::new(), Vec::new());
+        ctx.try_storage(|| names.try_reserve_exact(fields.len()).ok())?;
+        ctx.try_storage(|| hashes.try_reserve_exact(fields.len()).ok())?;
+        for field in fields {
+            let key = ctx.new_text(field)?;
+            hashes.push(ctx.hash(&key)?);
+            names.push(key);
+        }
+        let mut shape = Self::layout(names.into_boxed_slice(), false);
+        shape.grown = Some((hashes.into_boxed_slice(), kind));
+        Ok(Rc::new(shape))
+    }
+
     /// Whether no other shape can have this one's address while the program runs, so the address
     /// names it to compiled code.
     fn lasting(&self) -> bool { self.kept }
