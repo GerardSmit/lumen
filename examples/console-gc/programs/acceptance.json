@@ -119,12 +119,27 @@
       "collections"
     ]
   },
+  "javascript/changed_boxed_fields.js": {
+    "row": "Warm up missing properties on plain objects, then read the same fields on string boxes and through changing prototype chains.",
+    "groups": [
+      "objects",
+      "text"
+    ]
+  },
   "javascript/changed_classes.js": {
     "row": "Read and store through accessors and construct in loops, then replace, shadow, remove and inherit the accessors, change prototypes, and return other objects from constructors. Variants: changes in the middle of a loop, accessors and constructors that throw.",
     "groups": [
       "objects",
       "calls",
       "exceptions"
+    ]
+  },
+  "javascript/changed_lengths.js": {
+    "row": "Resize, shrink and transfer views during iteration, change list lengths and scan text with different representations.",
+    "groups": [
+      "collections",
+      "numeric",
+      "text"
     ]
   },
   "javascript/changed_library.js": {

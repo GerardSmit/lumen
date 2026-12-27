@@ -215,6 +215,12 @@ fn changed_lengths() {
 }
 
 #[test]
+fn changed_boxed_fields() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/changed_boxed_fields.js");
+    check("changed_boxed_fields", program, include_str!("fixtures/compiled/changed_boxed_fields.txt"));
+}
+
+#[test]
 fn function_spelling() {
     let program = include_str!("../../../examples/console-gc/programs/javascript/function_spelling.js");
     check("function_spelling", program, include_str!("fixtures/compiled/function_spelling.txt"));
