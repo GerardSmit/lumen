@@ -639,7 +639,17 @@ __host.globals()['%arith'] = function (op, a, b) {
     Object.setPrototypeOf(Boxed.prototype, table);
     return function (...args) {
       const made = create(Boxed.prototype);
-      made['\0value'] = args.length === 0 ? empty : convert(args[0]);
+      const value = args.length === 0 ? empty : convert(args[0]);
+      made['\0value'] = value;
+      if (iterates) {
+        // The text iterator joins surrogate pairs. Own indices count code units.
+        // Getter-only slots also reject writes without freezing ordinary fields.
+        const fixed = (key, enumerable) => host.defineProperty(made, key, {
+          get: () => value[key], enumerable, configurable: false,
+        });
+        fixed('length', false);
+        for (let i = 0; i < value.length; i++) fixed(text(i), true);
+      }
       return made;
     };
   };
@@ -1069,7 +1079,16 @@ __uri.decodeURI = function (s) { return __host.uriDecode(s, ";/?:@&=+$,#"); };
       return text && typeof k !== 'symbol' && o[k] !== undefined && string(o[k]).length === 1 ? { value: o[k], writable: false, enumerable: true, configurable: false } : undefined;
     }
     const plain = typeof o === 'function', configurable = plain || !sealed(o);
-    if (entry.length === 3) return { get: entry[1], set: entry[2], enumerable: entry[0], configurable };
+    if (entry.length === 3) {
+      const slot = __host.entry(o, '\0value');
+      if (slot !== undefined && typeof slot[1] === 'string' && typeof k !== 'symbol') {
+        const s = slot[1], index = +k;
+        if (k === 'length' || (index >>> 0) === index && index < s.length && string(index) === string(k)) {
+          return { value: s[k], writable: false, enumerable: entry[0], configurable: false };
+        }
+      }
+      return { get: entry[1], set: entry[2], enumerable: entry[0], configurable };
+    }
     return { value: entry[1], writable: plain || !frozen(o), enumerable: entry[0], configurable };
   };
   const descriptor = Object.getOwnPropertyDescriptor;

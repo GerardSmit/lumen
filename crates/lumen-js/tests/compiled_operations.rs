@@ -60,6 +60,12 @@ fn delete_closed() {
     check("delete_closed", program, include_str!("fixtures/compiled/delete_closed.txt"));
 }
 
+#[test]
+fn boxed_indices() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/boxed_indices.js");
+    check("boxed_indices", program, include_str!("fixtures/compiled/boxed_indices.txt"));
+}
+
 /// The program is also one of those that are compiled ahead of time.
 #[test]
 fn inner_loop_counter() {

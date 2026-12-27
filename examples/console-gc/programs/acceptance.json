@@ -66,6 +66,13 @@
       "control"
     ]
   },
+  "javascript/boxed_indices.js": {
+    "row": "Enumerate a boxed string with a supplementary character and an extra field. Read and attempt to write individual code units and the hidden length.",
+    "groups": [
+      "objects",
+      "iteration"
+    ]
+  },
   "javascript/async_order.js": {
     "row": "Interleave async workers and promise chains, then settle, race and catch rejections, logging the order of continuations. Variants: other round counts.",
     "groups": [
