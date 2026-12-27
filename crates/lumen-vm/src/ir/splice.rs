@@ -114,7 +114,7 @@ pub(crate) fn taken_apart(f: &Function, m: &Module, ends: &Ends, entered: &BTree
         match &inst.op {
             Op::Unpack { count, src, how, .. } if *src == dst => {
                 let fits = match how {
-                    Spread::Pad => *count > 0,
+                    Spread::Pad | Spread::Items => *count > 0,
                     Spread::Exact => *count == 2,
                     Spread::Rest(_) => false,
                 };

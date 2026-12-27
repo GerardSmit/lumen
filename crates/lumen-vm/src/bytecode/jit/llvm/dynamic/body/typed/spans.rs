@@ -91,7 +91,7 @@ fn seldom(f: &ir::Function, windows: &dyn Fn(usize) -> Vec<usize>) -> Vec<bool> 
     // The way around the elements of a plain list, which only other containers take.
     let mut plain: BTreeMap<usize, bool> = BTreeMap::new();
     for i in &f.code {
-        let tests = matches!(i.op, Op::StepsPlainly { .. });
+        let tests = matches!(i.op, Op::StepsPlainly { .. } | Op::Intact { steps: true, .. });
         i.op.visit(&mut |r, writes| if writes { plain.entry(r).and_modify(|all| *all &= tests).or_insert(tests); });
     }
     let enters = ir::live::entered(f);

@@ -349,14 +349,14 @@ impl Lower<'_, '_, '_> {
     }
 
     fn unpack_items(&mut self, first: u32, count: usize, src: u32, how: &Spread) -> Result<(), String> {
-        let code = match how { Spread::Pad => 0, Spread::Exact => 1, Spread::Rest(n) => 2 + *n as u32 };
+        let code = match how { Spread::Pad | Spread::Items => 0, Spread::Exact => 1, Spread::Rest(n) => 2 + *n as u32 };
         let ask = |l: &mut Self| l.call(Service::Unpack, first, src, count as u32, code);
         let written = first..first + count as u32;
         if self.cold() || matches!(how, Spread::Rest(_)) || !(1..=MOST_ITEMS).contains(&count)
             || count > MOST_OWNERS && !written.clone().all(|r| self.known_plain(r))
             || self.rules.has(Rules::ITERATES_PAIRS) { return ask(self); }
         let slow = self.b.create_block();
-        self.check_steps(slow);
+        if !matches!(how, Spread::Items) { self.check_steps(slow); }
         let view = self.view(src, slow);
         self.even(view, true, slow);
         // The source itself may be one of the outputs.
@@ -411,7 +411,7 @@ impl Lower<'_, '_, '_> {
         Ok(())
     }
 
-    /// [`Op::StepsPlainly`]: a list without names or prototypes of its own, while the program changed nothing about how
+    /// [`Op::StepsPlainly`]: a list or tuple without names or prototypes of its own, while the program changed nothing about how
     /// the library goes over lists.
     pub(super) fn steps_plainly(&mut self, dst: u32, src: u32) -> Result<(), String> {
         if self.cold() || self.rules.has(Rules::ITERATES_PAIRS) {
@@ -423,12 +423,7 @@ impl Lower<'_, '_, '_> {
         self.check_steps(no);
         let view = self.view(src, no);
         self.even(view, true, no);
-        let shape = self.b.load(MemKind::I64, view, std::mem::offset_of!(abi::Direct, shape) as i32);
-        let [open, frozen] = [false, true].map(|frozen| {
-            let plain = self.b.iconst(Type::I64, abi::library_shape(abi::LIST, true, frozen) as i64);
-            self.b.icmp(IntCC::Eq, shape, plain)
-        });
-        let plain = self.b.binary(Bin::Bor, open, frozen);
+        let plain = bare_items(&mut self.b, view);
         self.b.jump(ready, &[plain]);
         self.b.switch_to_block(no);
         let none = self.int(0);

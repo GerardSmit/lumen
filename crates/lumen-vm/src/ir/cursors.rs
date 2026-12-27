@@ -367,7 +367,7 @@ impl Writer<'_> {
                 self.branch(Op::Jump { to: 0 }, head);
                 self.out.bind(end);
             }
-            Op::Unpack { first, count, how: Spread::Pad, .. } => for dst in first..first + count {
+            Op::Unpack { first, count, how: Spread::Pad | Spread::Items, .. } => for dst in first..first + count {
                 let (end, next) = (self.out.label(), self.out.label());
                 self.read(end);
                 self.value(dst);

@@ -450,7 +450,7 @@ fn result(op: &mut Op) -> Option<&mut Reg> {
         | Op::Closure { dst, .. } | Op::GetGlobal { dst, .. } | Op::Binary { dst, .. } | Op::Negate { dst, .. } | Op::Invert { dst, .. } | Op::Truth { dst, .. }
         | Op::Compare { dst, .. } | Op::IsKind { dst, .. } | Op::RunsNative { dst, .. } | Op::Convert { dst, .. } | Op::Increment { dst, .. } | Op::Length { dst, .. }
         | Op::Concat { dst, .. } | Op::GetIndex { dst, .. } | Op::GetField { dst, .. } | Op::New { dst, .. } | Op::NewSized { dst, .. } | Op::Library { dst, .. }
-        | Op::IsClosure { dst, .. } | Op::StepsPlainly { dst, .. } | Op::Intact { dst } | Op::CaptureOf { dst, .. } | Op::FindAccessor { dst, .. } | Op::HasAccessor { dst, .. } | Op::FindInitializer { dst, .. } | Op::Construct { dst, .. }
+        | Op::IsClosure { dst, .. } | Op::StepsPlainly { dst, .. } | Op::Intact { dst, .. } | Op::CaptureOf { dst, .. } | Op::FindAccessor { dst, .. } | Op::HasAccessor { dst, .. } | Op::FindInitializer { dst, .. } | Op::Construct { dst, .. }
         | Op::Attempt { dst, .. } | Op::Call { results: Results::To { first: dst, count: 1 }, .. } => Some(dst),
         _ => None,
     }

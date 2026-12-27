@@ -1038,8 +1038,8 @@ impl<'a> Analysis<'a> {
         let object = || { let (reads, writes) = used(); Act::Effect { reads, writes, result: Some(Kind::Object), pure: false } };
         vec![match op {
             Op::Nop | Op::Reached | Op::Enter { .. } | Op::Leave => Act::Nop,
-            Op::Intact { dst } => Act::Intact(*dst as u32),
-            Op::RunsNative { .. } | Op::IsClosure { .. } | Op::StepsPlainly { .. } | Op::HasAccessor { .. } => {
+            Op::Intact { dst, steps: false } => Act::Intact(*dst as u32),
+            Op::Intact { .. } | Op::RunsNative { .. } | Op::IsClosure { .. } | Op::StepsPlainly { .. } | Op::HasAccessor { .. } => {
                 let (reads, writes) = used();
                 Act::Effect { reads, writes, result: Some(Kind::Bool), pure: false }
             }
@@ -3824,7 +3824,7 @@ mod tests {
             let mut b = ir::Builder::new("half", 1);
             let (kept, on, f, out) = (b.reg(), b.reg(), b.reg(), b.reg());
             let (known, done) = (b.label(), b.label());
-            b.emit(Op::Intact { dst: kept });
+            b.emit(Op::Intact { dst: kept, steps: false });
             b.branch(kept, !other, known);
             // No such body can do this.
             b.get_global(on, "bag");

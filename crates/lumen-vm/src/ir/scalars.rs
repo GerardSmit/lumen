@@ -223,6 +223,8 @@ enum Act {
     Write { on: Vec<Reg>, part: Part, src: Reg, shown: bool },
     Take { first: Reg, on: Reg, count: usize, held: usize },
     LetGo { on: Reg, parts: Vec<Part> },
+    /// What a question about something has for an answer when it is not there: then nobody else can have changed it.
+    Answer(Op),
     /// This does the same whether or not anything is replaced.
     Settled(Op),
 }
@@ -341,6 +343,9 @@ impl<'m> Analysis<'m> {
 
     fn rules(&self, pc: usize) -> Rules { self.m.rules_at(self.f, pc) }
     fn named(&self, hook: Hook) -> bool { self.m.library.hooks.iter().any(|(h, _)| *h == hook) }
+
+    /// Whether the program can change how lists are gone over.
+    fn steps_differ(&self, rules: Rules) -> bool { rules.has(Rules::PROTOTYPE_FIELD) && self.named(Hook::Iterate) }
 
     /// The constant in `r` before `pc`.
     fn constant(&self, pc: usize, r: Reg) -> Option<&Const> {
@@ -468,9 +473,9 @@ impl<'m> Analysis<'m> {
             Op::DefineField { on, name, src } => define(*on, name, *src, true),
             Op::Unpack { first, count, src, how } => {
                 let (h, rules) = (st.get(src)?, self.rules(pc));
-                let fits = match how { Spread::Pad => true, Spread::Exact => h.parts.len() == *count, Spread::Rest(_) => false };
+                let fits = match how { Spread::Pad | Spread::Items => true, Spread::Exact => h.parts.len() == *count, Spread::Rest(_) => false };
                 if !fits || !h.exact || !matches!(self.table(h)?, abi::LIST | abi::TUPLE) || rules.has(Rules::ITERATES_PAIRS)
-                    || rules.has(Rules::PROTOTYPE_FIELD) && self.named(Hook::Iterate) { return None; }
+                    || *how != Spread::Items && self.steps_differ(rules) { return None; }
                 Some((Act::Take { first: *first, on: *src, count: *count, held: h.parts.len() }, Some(*src), true))
             }
             Op::Release { src } => {
@@ -501,6 +506,14 @@ impl<'m> Analysis<'m> {
                     None => return None,
                 };
                 settled(Op::Const { dst: *dst, value: Const::Bool(kinds.has(kind) != *negate) }, *src)
+            }
+            Op::StepsPlainly { dst, src } => {
+                if !matches!(self.table(st.get(src)?)?, abi::LIST | abi::TUPLE) { return None; }
+                let rules = self.rules(pc);
+                Some((Act::Answer(match self.steps_differ(rules) {
+                    true => Op::Intact { dst: *dst, steps: true },
+                    false => Op::Const { dst: *dst, value: Const::Bool(!rules.has(Rules::ITERATES_PAIRS)) },
+                }), Some(*src), true))
             }
             Op::IsClosure { dst, src, function } => {
                 let is = self.closure_of(st.get(src)?, *function)?;
@@ -679,7 +692,7 @@ fn write_from(f: &Function, first: Reg, shared: &BTreeMap<(Reg, Part), Reg>, ste
                 ops.push(if i < held { Op::Copy { dst: first + i, src: field(on, Part::At(i)) } } else { Op::Const { dst: first + i, value: Const::Nil } });
             },
             Act::LetGo { on, parts } => for part in parts { ops.push(Op::Release { src: field(on, part) }); },
-            Act::Settled(op) => ops.push(op),
+            Act::Settled(op) | Act::Answer(op) => ops.push(op),
         }
         if ops.is_empty() { ops.push(Op::Nop); }
         size += ops.len();

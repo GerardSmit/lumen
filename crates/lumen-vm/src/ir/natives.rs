@@ -214,7 +214,7 @@ fn intact(m: &mut Module, names: &Names, declared: &mut Declared, id: FuncId) {
             let (test, over) = (answers[call], calls[call].global);
             let mut s = Sequence::default();
             let known = s.label();
-            if asks.contains_key(&pc) { s.op(Op::Intact { dst: test }); }
+            if asks.contains_key(&pc) { s.op(Op::Intact { dst: test, steps: false }); }
             s.branch(Op::Branch { test, when: true, to: 0 }, known);
             if let Some(moved) = globals.remove(&over) { s.op(moved); }
             s.op(op);
@@ -224,7 +224,7 @@ fn intact(m: &mut Module, names: &Names, declared: &mut Declared, id: FuncId) {
         if let Some(c) = constants.get(&pc) {
             let mut s = Sequence::default();
             let (known, over) = (s.label(), s.label());
-            if asks.contains_key(&pc) { s.op(Op::Intact { dst: answers[&pc] }); }
+            if asks.contains_key(&pc) { s.op(Op::Intact { dst: answers[&pc], steps: false }); }
             s.branch(Op::Branch { test: answers[&pc], when: true, to: 0 }, known);
             if let Some(moved) = globals.remove(&c.global) { s.op(moved); }
             s.op(op);
@@ -429,7 +429,7 @@ mod tests {
         let global = at(|op| matches!(op, Op::GetGlobal { .. }));
         assert!(ask < global && matches!(ops[global + 1], Op::GetField { .. }) && to == global + 2, "{ops:?}");
         // Then the same answer decides what is done. The call is still there.
-        assert!(matches!((&ops[ask], &ops[to]), (Op::Intact { dst }, Op::Branch { test, when: false, .. }) if dst == test), "{ops:?}");
+        assert!(matches!((&ops[ask], &ops[to]), (Op::Intact { dst, steps: false }, Op::Branch { test, when: false, .. }) if dst == test), "{ops:?}");
         assert_eq!((count(&ops, |op| matches!(op, Op::Library { .. })), count(&ops, |op| matches!(op, Op::Call { .. }))), (1, 1));
     }
 

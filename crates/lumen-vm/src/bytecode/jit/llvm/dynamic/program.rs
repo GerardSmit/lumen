@@ -331,6 +331,7 @@ impl Compiler {
         ir::arguments::module(&mut program);
         ir::inline::program(&mut program)?;
         ir::cursors::module(&mut program);
+        ir::expand::in_place::unpacked(&mut program);
         program.declare();
         ir::statics::module(&mut program)?;
         super::captures::promote(&mut program);

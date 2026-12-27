@@ -2350,20 +2350,17 @@ impl Lower<'_, '_, '_> {
     /// global, the exact unchanged receiver and the full native word prove it.
     /// No guest operation or collection can intervene before or inside the twin.
     #[cfg(target_pointer_width = "64")]
-    /// 1 while the library is as declared, else 0. See [`abi::CallStack::library`].
-    fn library_word(&mut self) -> Value {
+    /// 1 while the library is as declared, else 0. `which` is one of the words of [`abi::CallStack::library`].
+    fn library_word(&mut self, which: usize) -> Value {
         let stack = self.b.load(MemKind::I64, self.ctx, 0);
         let at = self.b.load(MemKind::I64, stack, std::mem::offset_of!(abi::CallStack, library) as i32);
-        self.b.load(MemKind::I32, at, 0)
+        self.b.load(MemKind::I32, at, (which * 4) as i32)
     }
 
     /// Go on only while the library goes over its values as declared: what a program put in the place of that is
     /// found by the runtime alone.
     fn check_steps(&mut self, slow: Block) {
-        let stack = self.b.load(MemKind::I64, self.ctx, 0);
-        let at = self.b.load(MemKind::I64, stack, std::mem::offset_of!(abi::CallStack, library) as i32);
-        let kept = self.b.load(MemKind::I32, at, (abi::LIBRARY_STEPS * 4) as i32);
-        let zero = self.int(0);
+        let (kept, zero) = (self.library_word(abi::LIBRARY_STEPS), self.int(0));
         let kept = self.b.icmp(IntCC::Ne, kept, zero);
         self.check(kept, slow);
     }
@@ -2371,7 +2368,7 @@ impl Lower<'_, '_, '_> {
     fn check_library(&mut self, guard: &twin::LibraryGuard, slow: Block) {
         use std::mem::offset_of;
         if guard.name == twin::INTACT {
-            let (kept, zero) = (self.library_word(), self.int(0));
+            let (kept, zero) = (self.library_word(abi::LIBRARY_MEMBERS), self.int(0));
             let kept = self.b.icmp(IntCC::Ne, kept, zero);
             return self.check(kept, slow);
         }
@@ -3778,8 +3775,8 @@ impl Lower<'_, '_, '_> {
             }
             Op::Compare { dst, op, lhs, rhs } => self.compare_into(r(dst), *op, r(lhs), r(rhs))?,
             Op::IsKind { dst, src, kinds, negate } => self.is_kind(r(dst), r(src), *kinds, *negate)?,
-            Op::Intact { dst } => {
-                let kept = self.library_word();
+            Op::Intact { dst, steps } => {
+                let kept = self.library_word(if *steps { abi::LIBRARY_STEPS } else { abi::LIBRARY_MEMBERS });
                 self.store_flag(r(dst), kept)?;
             }
             Op::RunsNative { dst, callee, id, on } => self.runs_native(r(dst), r(callee), *id, on.as_ref().map(r))?,
@@ -4136,14 +4133,12 @@ impl Lower<'_, '_, '_> {
 /// changes its shape and must send Iterate through the runtime.
 fn bare_items(b: &mut FunctionBuilder<'_>, view: Value) -> Value {
     let shape = b.load(MemKind::I64, view, std::mem::offset_of!(abi::Direct, shape) as i32);
-    let mut matched = Vec::new();
-    for kind in [abi::LIST, abi::TUPLE] {
-        for frozen in [false, true] {
-            let code = b.iconst(Type::I64, abi::library_shape(kind, true, frozen) as i64);
-            matched.push(b.icmp(IntCC::Eq, shape, code));
-        }
-    }
-    matched.into_iter().reduce(|a, c| b.binary(Bin::Bor, a, c)).unwrap()
+    // Only a list and a tuple have the highest bit, so the bits that tell them and the frozen ones apart can go.
+    let open = abi::library_shape(abi::LIST, true, false);
+    let either = open ^ (abi::library_shape(abi::LIST, true, true) | abi::library_shape(abi::TUPLE, true, false));
+    let (mask, open) = (b.iconst(Type::I64, !either as i64), b.iconst(Type::I64, open as i64));
+    let shape = b.binary(Bin::Band, shape, mask);
+    b.icmp(IntCC::Eq, shape, open)
 }
 
 /// Direct::count is unsigned and zero asks the service. After that

@@ -1764,7 +1764,7 @@ impl<'f> Lower<'_, 'f, '_> {
             let mut n = Numbers { b: &mut self.b, vars, bail, rules: self.rules };
             Some(n.primitive_value(*id as u32, k, &values, Some(&mut *self.build), &mut self.refs)?)
         } else { None };
-        let intact = matches!(act, Act::Intact(_)).then(|| self.library_word());
+        let intact = matches!(act, Act::Intact(_)).then(|| self.library_word(abi::LIBRARY_MEMBERS));
         let mut counted = None;
         let mut n = self.numbers(bail)?;
         let integral = whole::made(act, &whole).is_some_and(|r| regs.get(&r) == Some(&Kind::Num));

@@ -631,6 +631,11 @@ of parameters and cannot see how many arguments there are, `Unpack` takes them o
 `Construct`. For bytecode `ir/expand.rs` puts all the arguments into the list of the first `Expand` instead, when
 `encode::fold` runs.
 
+A list that the function itself makes and then takes apart need not exist, unless the program changed the steps that
+`Unpack` asks it for. So after `ir/cursors.rs` such an `Unpack` gets a `StepsPlainly` before it, and the way for yes takes it
+apart by position (`Spread::Items`). Where nothing else ever sees the list, `ir/scalars.rs` keeps its elements in registers and
+answers the test with `Intact { steps: true }`: whether the library goes over its own values as it declares.
+
 `ir/classes.rs` follows. A construction whose initializer is expected becomes `Instance` and an ordinary call, and a
 read or store of a name that only accessors of the program have becomes `FindAccessor` and one. `Initialize` becomes
 `FindInitializer` and one. An initializer that asks for the class with `NewTarget` gets a copy for each construction in
