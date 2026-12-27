@@ -133,12 +133,13 @@ pub(in super::super::super) struct Span {
     start: Value,
     count: Value,
     kind: Value,
+    limit: Value,
 }
 
 impl Span {
     fn checked(b: &mut FunctionBuilder<'_>, view: Value, miss: Block) -> Self {
         let zero = b.iconst(Type::I64, 0);
-        let (start, room, kind) = packed_span(b, view, zero, miss);
+        let (start, room, kind, limit) = packed_span(b, view, zero, miss);
         let ready = b.create_block();
         b.append_block_param(ready, Type::I64);
         for (code, mem) in encodings() {
@@ -153,16 +154,18 @@ impl Span {
         b.switch_to_block(ready);
         let shift = b.block_params(ready)[0];
         let available = b.binary(BinaryOp::Ushr, room, shift);
-        let count = checked_count(b, view, available, miss);
-        Self { start, count, kind }
+        let tracks = tracking(b, view);
+        let count = b.select(tracks, available, limit);
+        let fits = b.icmp(IntCC::Ule, count, available);
+        b.guard(fits, miss);
+        Self { start, count, kind, limit }
     }
 
     pub(in super::super::super) fn parameter(b: &mut FunctionBuilder<'_>, view: Value, miss: Block) -> Self {
         let span = Self::checked(b, view, miss);
         // Even a tracking view has an ABI index limit. Let the ordinary
         // access check that limit individually on very large buffers.
-        let limit = b.load(MemKind::I64U32, view, offset_of!(abi::PackedView, limit) as i32);
-        let fits = b.icmp(IntCC::Ule, span.count, limit);
+        let fits = b.icmp(IntCC::Ule, span.count, span.limit);
         b.guard(fits, miss);
         span
     }
@@ -207,16 +210,10 @@ impl Lower<'_, '_, '_> {
         super::super::borrowed::check_packed(&mut self.b, view, miss);
     }
 
-    /// Validate the largest index against both the marked view and its
-    /// current backing store. Return byte base, room and element kind.
-    fn packed_span(&mut self, view: Value, index: Value, bail: Block) -> (Value, Value, Value) {
-        packed_span(&mut self.b, view, index, bail)
-    }
-
     /// Validate a borrowed span once for a scan with no calls into the VM.
     /// A fixed view cut short by resizing may have to throw on iteration.
     pub(in super::super) fn scan_span(&mut self, view: Value, miss: Block) -> (Value, Value, Value) {
-        let Span { start, count, kind } = Span::checked(&mut self.b, view, miss);
+        let Span { start, count, kind, .. } = Span::checked(&mut self.b, view, miss);
         (start, count, kind)
     }
 
@@ -373,7 +370,9 @@ fn emit_helper(b: &mut FunctionBuilder<'_>, mode: Access) {
     b.ret(&[no]);
 }
 
-fn packed_span(b: &mut FunctionBuilder<'_>, view: Value, index: Value, bail: Block) -> (Value, Value, Value) {
+fn packed_span(b: &mut FunctionBuilder<'_>, view: Value, index: Value, bail: Block) -> (Value, Value, Value, Value) {
+    // Tracking views use u32::MAX. Keep the unsigned limit, including
+    // for fixed views with more than i32::MAX elements.
     let limit = b.load(MemKind::I64U32, view, offset_of!(abi::PackedView, limit) as i32);
     b.guard_in_bounds(index, limit, bail);
     // Never cache a Vec's allocation across a runtime call. Transfer,
@@ -387,21 +386,26 @@ fn packed_span(b: &mut FunctionBuilder<'_>, view: Value, index: Value, bail: Blo
     let data = b.load_with(MemKind::I64, ptr, 0, MemFlags::new(super::super::super::regions::BUFFER_ADDRESS));
     let start = b.binary(BinaryOp::Iadd, data, offset);
     let kind = b.load(MemKind::I32, view, offset_of!(abi::PackedView, kind) as i32);
-    (start, room, kind)
+    (start, room, kind, limit)
 }
 
-/// The requested element may fit even after the backing buffer has
-/// shrunk below the end of a fixed view. Let the language decide what
-/// a partial view means. Tracking views take their current size.
-fn checked_count(b: &mut FunctionBuilder<'_>, view: Value, available: Value, miss: Block) -> Value {
-    let limit = b.load(MemKind::I64U32, view, offset_of!(abi::PackedView, limit) as i32);
+fn tracking(b: &mut FunctionBuilder<'_>, view: Value) -> Value {
     let flags = b.load(MemKind::I32, view, offset_of!(abi::PackedView, flags) as i32);
     let bit = b.iconst(Type::I32, i64::from(abi::TYPED_TRACKING));
-    let tracks = b.binary(BinaryOp::Band, flags, bit);
-    let count = b.select(tracks, available, limit);
-    let fits = b.icmp(IntCC::Ule, count, available);
-    b.guard(fits, miss);
-    count
+    b.binary(BinaryOp::Band, flags, bit)
+}
+
+/// Return the last element that must fit in the current backing store.
+/// packed_span proved index < limit, so limit - 1 exists and covers
+/// index. Fixed views need that whole prefix even on a read of element
+/// zero. A tracking view needs only the requested index.
+fn indexed_span(b: &mut FunctionBuilder<'_>, view: Value, index: Value, miss: Block) -> (Value, Value, Value, Value) {
+    let (start, room, kind, limit) = packed_span(b, view, index, miss);
+    let tracks = tracking(b, view);
+    let one = b.iconst(Type::I64, 1);
+    let last = b.binary(BinaryOp::Isub, limit, one);
+    let required = b.select(tracks, index, last);
+    (start, room, kind, required)
 }
 
 /// The view takes any number, in an encoding of [`ELEMENTS`]: what copies bits in a loop cannot clamp them.
@@ -449,7 +453,7 @@ fn store_bits(b: &mut FunctionBuilder<'_>, mem: MemKind, value: Value) -> Value 
 fn packed_access(
     b: &mut FunctionBuilder<'_>, view: Value, index: Value, src: Option<Value>, tagged: bool, undo: Option<Undo>, bail: Block,
 ) -> Block {
-    let (start, room, kind) = packed_span(b, view, index, bail);
+    let (start, room, kind, required) = indexed_span(b, view, index, bail);
     if src.is_some() { check_lenient(b, view, kind, bail); }
     let done = b.create_block();
     if src.is_none() {
@@ -465,8 +469,8 @@ fn packed_access(
         b.guard(matches, next);
         let shift = b.iconst(Type::I64, i64::from(mem.bytes().trailing_zeros()));
         let available = b.binary(BinaryOp::Ushr, room, shift);
-        let count = checked_count(b, view, available, bail);
-        let at = emit::element_address(b, index, count, i64::from(mem.bytes()), bail, |_| start);
+        b.guard_in_bounds(required, available, bail);
+        let at = b.scaled_addr(start, index, i64::from(mem.bytes()));
         if let Some(value) = src {
             let bits = element_bits(b, code, mem, value);
             if let Some(log) = undo { log.record(b, at, mem, bail); }
@@ -668,6 +672,7 @@ mod tests {
 
     #[test]
     fn numeric_view_parameters_check_indices_and_reread_the_buffer() {
+        use lumen_codegen::InstData;
         let mut f = Function::new("gather", Signature::new(vec![Type::I64, Type::F64], vec![Type::I32, Type::F64]));
         let mut b = FunctionBuilder::new(&mut f);
         let entry = b.create_entry_block();
@@ -683,6 +688,12 @@ mod tests {
         b.ret(&[retry, zero]);
         b.finish();
         lumen_codegen::verify::verify(&f).unwrap();
+        assert!(super::super::super::super::regions::length_loads(&f).is_empty());
+        let limit = offset_of!(abi::PackedView, limit) as i32;
+        let limits = f.layout.iter().flat_map(|b| &f.blocks[b.index()].insts).filter(|&&i| {
+            matches!(*f.inst(i), InstData::Load { kind: MemKind::I64U32, addr, offset } if addr == address && offset == limit)
+        });
+        assert_eq!(limits.count(), 1);
         let mut env = view(abi::ELEM_U8);
         env.store(DATA + 9, 1, 197);
         env.store(DATA + 41, 1, 39);
@@ -693,6 +704,17 @@ mod tests {
         for bad in [-1.0, 1.5, 3.0, f64::NAN, f64::INFINITY] { assert_eq!(access(&mut env, bad)[0], 1); }
         env.store(168, 8, 8);
         assert_eq!(access(&mut env, 0.0)[0], 1);
+        // Only read the first bytes of a synthetic large view. The whole
+        // fixed view must still fit, even at the unsigned ABI limit.
+        let max = u64::from(u32::MAX);
+        env.store(limit as u64, 4, max);
+        env.store(168, 8, 8 + max - 1);
+        assert_eq!(access(&mut env, 1.0)[0], 1);
+        env.store(168, 8, 8 + max);
+        assert_eq!(access(&mut env, 1.0), [0, 39.0_f64.to_bits()]);
+        env.store(offset_of!(abi::PackedView, flags) as u64, 4, u64::from(abi::TYPED_TRACKING));
+        env.store(168, 8, MemFlags::MAX_LENGTH + 1);
+        assert_eq!(access(&mut env, max as f64)[0], 1);
     }
 
     #[test]

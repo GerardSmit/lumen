@@ -2,6 +2,7 @@
 //! scalar copy and retains into empty slots inline. Share the slower path
 //! when a previous owner may need to be released.
 use super::{abi, copy_word, direct, Intrinsic, Lower, Refs, Service};
+use super::super::regions::load_length;
 use crate::aot_abi;
 use crate::bytecode::{jit::emit, CmpOp};
 use lumen_codegen::{
@@ -448,7 +449,7 @@ impl Lower<'_, '_, '_> {
             let ascii = self.b.icmp(IntCC::Eq, form, hint);
             self.check(ascii, no);
         }
-        let n = self.b.load(MemKind::I64U32, bits, LEN_OFFSET as i32);
+        let n = load_length(&mut self.b, MemKind::I64U32, bits, LEN_OFFSET as i32);
         self.b.jump(done, &[n]);
         self.b.switch_to_block(done);
         self.count_result(dst, count)?;
@@ -628,8 +629,8 @@ pub(super) fn text_equal(
     let counted = b.binary(Bin::Band, long_a, long_b);
     b.guard(counted, slow);
     use crate::string::{CAP_OFFSET, CONS, DATA_OFFSET, LEN_OFFSET, VIEW};
-    let x = b.load(MemKind::I32, a, LEN_OFFSET as i32);
-    let y = b.load(MemKind::I32, c, LEN_OFFSET as i32);
+    let x = load_length(b, MemKind::I32, a, LEN_OFFSET as i32);
+    let y = load_length(b, MemKind::I32, c, LEN_OFFSET as i32);
     let equal_length = b.icmp(IntCC::Eq, x, y);
     b.brif(equal_length, prefix, &[], ready, &[]);
     b.switch_to_block(prefix);
@@ -1047,6 +1048,7 @@ mod tests {
         b.ret(&[miss]);
         b.finish();
         lumen_codegen::verify::verify(&f).unwrap();
+        assert_eq!(super::super::super::regions::length_loads(&f), [(MemKind::I32, crate::string::LEN_OFFSET as i32); 2]);
         let word = 0x0100_0000_0000_0078u64;
         for (lhs, rhs, want) in [
             ((abi::SHORT, word), (abi::SHORT, word), 1),

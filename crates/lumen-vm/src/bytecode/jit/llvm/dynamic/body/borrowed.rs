@@ -492,6 +492,31 @@ pub(in super::super) fn list_storage(b: &mut FunctionBuilder<'_>, view: Value, s
     storage
 }
 
+/// The vector length is a full u64 and the view may expose only a
+/// prefix. Guard the last result before using the zero-extended bound
+/// as the current length or as the index of a new element.
+pub(in super::super) fn list_bounds(b: &mut FunctionBuilder<'_>, view: Value, slow: Block) -> (Value, Value, Value) {
+    let storage = list_storage(b, view, slow);
+    let length = b.load(MemKind::I64, storage, abi::LIST_LENGTH_OFFSET);
+    let readable = b.load(MemKind::I64U32, view, offset_of!(abi::Direct, readable) as i32);
+    let current = b.icmp(IntCC::Eq, length, readable);
+    (storage, readable, current)
+}
+
+/// A scan needs the whole list. Table::expose and expose_items cap the
+/// readable prefix at u32::MAX - 1. Compiled appends check either this
+/// same limit or the capped room, so adding one cannot alias the zero
+/// service marker. Compare in the fields' width before widening.
+pub(super) fn complete_count(b: &mut FunctionBuilder<'_>, view: Value, slow: Block) -> Value {
+    let n = b.load(MemKind::I32, view, offset_of!(abi::Direct, readable) as i32);
+    let count = b.load(MemKind::I32, view, offset_of!(abi::Direct, count) as i32);
+    let one = b.iconst(Type::I32, 1);
+    let expected = b.binary(Bin::Iadd, n, one);
+    let complete = b.icmp(IntCC::Eq, count, expected);
+    b.guard(complete, slow);
+    b.convert(lumen_codegen::ConvOp::Uext, Type::I64, n)
+}
+
 pub(in super::super) fn element(
     b: &mut FunctionBuilder<'_>, view: Value, at: Value, writes: bool, slow: Block,
 ) -> Value {
@@ -569,6 +594,34 @@ pub(in super::super) fn text_is(
 mod tests {
     use super::*;
     use lumen_codegen::{interp::{run, BufferEnv, Env}, Function, Signature};
+
+    #[test]
+    fn a_list_scan_needs_the_entire_unsigned_prefix() {
+        let mut f = Function::new("scan_count", Signature::new(vec![Type::I64], vec![Type::I64]));
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let view = b.block_params(entry)[0];
+        let slow = b.create_block();
+        let n = complete_count(&mut b, view, slow);
+        b.ret(&[n]);
+        b.switch_to_block(slow);
+        let miss = b.iconst(Type::I64, -1);
+        b.ret(&[miss]);
+        b.finish();
+        lumen_codegen::verify::verify(&f).unwrap();
+        assert!(super::super::super::regions::length_loads(&f).is_empty());
+        let mut env = BufferEnv { mem: vec![0; std::mem::size_of::<abi::Direct>()] };
+        let mut check = |readable, count| {
+            env.store(offset_of!(abi::Direct, readable) as u64, 4, readable);
+            env.store(offset_of!(abi::Direct, count) as u64, 4, count);
+            run(&f, &mut env, &[0]).unwrap()[0]
+        };
+        for n in [0, 7, 1 << 31, u64::from(u32::MAX) - 1] {
+            assert_eq!(check(n, n + 1), n);
+            assert_eq!(check(n, 0), u64::MAX);
+            assert_eq!(check(n, n), u64::MAX);
+        }
+    }
 
     #[test]
     fn closure_identity_requires_the_exact_unbound_unit_and_capture_count() {

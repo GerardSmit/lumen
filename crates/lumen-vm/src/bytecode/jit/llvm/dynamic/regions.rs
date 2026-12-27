@@ -3,12 +3,33 @@
 //! objects and their descriptions. No access through the pointer to one region reaches another one, so a store to an
 //! object leaves registers and records as they were read, and a store in a buffer leaves its view and its length, too.
 use crate::aot_abi::dynamic as abi;
-use lumen_codegen::{AliasClass, BinaryOp as Bin, Function, InstData, MemKind, Type, Value};
+use lumen_codegen::{AliasClass, BinaryOp as Bin, Function, FunctionBuilder, InstData, MemFlags, MemKind, Type, Value};
 use std::mem::offset_of;
 
 /// The class of the load that gives the address of the contents of a buffer. All such addresses come from one of these:
 /// what is loaded from anywhere else is no address there.
 pub(super) const BUFFER_ADDRESS: AliasClass = AliasClass(25);
+
+/// Read a bounded field after establishing the layout of its owner. The
+/// bound alone never permits moving the load ahead of that guard.
+pub(super) fn load_length(b: &mut FunctionBuilder<'_>, kind: MemKind, base: Value, offset: i32) -> Value {
+    b.load_with(kind, base, offset, MemFlags::DEFAULT.length())
+}
+
+// Flat buffers and concatenations are limited by CAP_MASK and a substring
+// is no longer than its root. The capacity word itself also contains flags.
+const _: () = assert!(crate::string::CAP_MASK <= i32::MAX as u32);
+
+#[cfg(test)]
+pub(super) fn length_loads(f: &Function) -> Vec<(MemKind, i32)> {
+    f.layout.iter().flat_map(|b| &f.blocks[b.index()].insts).filter_map(|&i| {
+        let flags = f.mem_flags(i);
+        if !flags.length { return None; }
+        assert!(!flags.notrap && !flags.stable);
+        let InstData::Load { kind, offset, .. } = *f.inst(i) else { panic!("length on a non-load") };
+        Some((kind, offset))
+    }).collect()
+}
 
 /// What a value can be the address of.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -172,7 +193,7 @@ pub(super) fn classify(f: &mut Function) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use lumen_codegen::{FunctionBuilder, MemFlags, Signature};
+    use lumen_codegen::Signature;
 
     #[test]
     fn a_store_in_a_buffer_is_apart_from_its_view_and_from_objects() {

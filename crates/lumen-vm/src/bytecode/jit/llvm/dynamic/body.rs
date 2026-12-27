@@ -2987,7 +2987,8 @@ impl Lower<'_, '_, '_> {
         self.check(some, slow);
         let src = borrowed::word(&mut self.b, self.base, value);
         let length = self.b.load(MemKind::I64, view, field(std::mem::offset_of!(abi::Direct, length)));
-        words::append_word(&mut self.b, view, at, length, src, tag);
+        // The equality above makes this the same index, with a visible u32 bound.
+        words::append_word(&mut self.b, view, readable, length, src, tag);
         self.b.jump(done, &[]);
         self.b.switch_to_block(done);
     }
@@ -3077,12 +3078,7 @@ impl Lower<'_, '_, '_> {
             self.b.switch_to_block(ordinary);
             joined
         });
-        let count = self.b.load(MemKind::I64U32, view, std::mem::offset_of!(abi::Direct, count) as i32);
-        let zero = self.b.iconst(Type::I64, 0);
-        let known = self.b.icmp(IntCC::Ne, count, zero);
-        self.check(known, slow);
-        let one = self.b.iconst(Type::I64, 1);
-        let mut n = self.b.binary(Bin::Isub, count, one);
+        let mut n = direct_count(&mut self.b, view, slow);
         if let Some(joined) = joined {
             self.b.jump(joined, &[n]);
             self.b.switch_to_block(joined);
@@ -4023,6 +4019,19 @@ fn bare_items(b: &mut FunctionBuilder<'_>, view: Value) -> Value {
     matched.into_iter().reduce(|a, c| b.binary(Bin::Bor, a, c)).unwrap()
 }
 
+/// Direct::count is unsigned and zero asks the service. After that
+/// guard the subtraction fits in u32. Widen the decoded length to make
+/// its upper bits visibly zero on the ordinary list path.
+fn direct_count(b: &mut FunctionBuilder<'_>, view: Value, slow: Block) -> Value {
+    let count = b.load(MemKind::I32, view, std::mem::offset_of!(abi::Direct, count) as i32);
+    let zero = b.iconst(Type::I32, 0);
+    let known = b.icmp(IntCC::Ne, count, zero);
+    b.guard(known, slow);
+    let one = b.iconst(Type::I32, 1);
+    let n = b.binary(Bin::Isub, count, one);
+    b.convert(ConvOp::Uext, Type::I64, n)
+}
+
 fn exhausted_items(b: &mut FunctionBuilder<'_>, view: Value, index: Value) -> Value {
     let count = b.load(MemKind::I64U32, view, std::mem::offset_of!(abi::Direct, count) as i32);
     let two = b.iconst(Type::I64, 2);
@@ -4166,6 +4175,30 @@ mod tests {
         assert!(!unnamed_range(&f, left as u32, right as u32 + 1));
         assert!(unnamed_range(&f, left as u32, named as u32));
         assert!(unnamed_range(&f, right as u32, right as u32 + 1));
+    }
+
+    #[test]
+    fn list_length_decodes_the_unsigned_count_after_the_service_guard() {
+        use lumen_codegen::{interp::Env, InstData};
+        let mut f = Function::new("list_count", Signature::new(vec![Type::I64], vec![Type::I64]));
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let view = b.block_params(entry)[0];
+        let slow = b.create_block();
+        let n = direct_count(&mut b, view, slow);
+        b.ret(&[n]);
+        b.switch_to_block(slow);
+        let miss = b.iconst(Type::I64, -1);
+        b.ret(&[miss]);
+        b.finish();
+        lumen_codegen::verify::verify(&f).unwrap();
+        assert!(super::super::regions::length_loads(&f).is_empty());
+        assert!(matches!(f.def_of(n), Some(InstData::Convert { op: ConvOp::Uext, .. })));
+        let mut env = BufferEnv { mem: vec![0; std::mem::size_of::<abi::Direct>()] };
+        for count in [0, 1, 2, 1 << 31, u32::MAX] {
+            env.store(std::mem::offset_of!(abi::Direct, count) as u64, 4, u64::from(count));
+            assert_eq!(run(&f, &mut env, &[0]).unwrap(), [u64::from(count).wrapping_sub(1)]);
+        }
     }
 
     #[test]
