@@ -2,6 +2,28 @@
 //! coordinates are scaled by a power of two, squared and summed in double-length arithmetic, and
 //! the root gets one differential correction, so the result is almost always correctly rounded.
 
+/// Convert each coordinate exactly once in order, even after infinity. Short vectors
+/// fit on the stack. The caller chooses the norm and its rounding policy.
+#[inline]
+pub fn try_norm<T, E>(
+    coordinates: &[T],
+    mut convert: impl FnMut(&T) -> Result<f64, E>,
+    norm: impl FnOnce(&mut [f64]) -> f64,
+) -> Result<f64, E> {
+    let mut local = [0.0; 4];
+    let mut extra;
+    let values = if coordinates.len() <= local.len() {
+        &mut local[..coordinates.len()]
+    } else {
+        extra = vec![0.0; coordinates.len()];
+        extra.as_mut_slice()
+    };
+    for (out, x) in values.iter_mut().zip(coordinates) {
+        *out = convert(x)?;
+    }
+    Ok(norm(values))
+}
+
 /// `sqrt(sum(x*x))` of `|coordinates|`; infinity wins over NaN, as `hypot` requires.
 pub fn hypot(coordinates: &mut [f64]) -> f64 {
     let mut max = 0.0f64;
@@ -123,6 +145,20 @@ fn pow2(e: i32) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn coordinate_conversion_stops_at_the_first_error_on_both_paths() {
+        for n in [4, 5] {
+            let mut visits = 0;
+            let coords = [f64::INFINITY, 2.0, -1.0, 3.0, 4.0];
+            let result = try_norm(&coords[..n], |&x| {
+                visits += 1;
+                if x < 0.0 { Err(x) } else { Ok(x) }
+            }, hypot);
+            assert_eq!(result, Err(-1.0));
+            assert_eq!(visits, 3);
+        }
+    }
 
     #[test]
     fn norms() {

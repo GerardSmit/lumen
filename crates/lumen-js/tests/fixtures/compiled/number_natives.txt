@@ -1,0 +1,10 @@
+-Infinity|Infinity
+-Infinity|Infinity
+NaN|NaN
+-Infinity|Infinity|-Infinity|NaN|0
+NaN|NaN|abcabc
+-3|-8|abcabcdef
+stop|abcabcdef!
+0|5|5
+Infinity
+stop|abcabcdef!h!

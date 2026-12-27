@@ -293,11 +293,7 @@ pub mod math {
     ///     5.0
     #[op(hint(py(text_signature = "")))]
     fn hypot(it: &mut Interp, #[varargs] coordinates: &[Value]) -> R<f64> {
-        let mut vals = Vec::with_capacity(coordinates.len());
-        for v in coordinates {
-            vals.push(it.float_arg(v)?);
-        }
-        Ok(lf::hypot(&mut vals))
+        lf::try_norm(coordinates, |v| it.float_arg(v), lf::hypot)
     }
 
     /// Return a float with the magnitude (absolute value) of x but the sign of y.

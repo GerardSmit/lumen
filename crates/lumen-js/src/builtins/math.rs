@@ -10,10 +10,26 @@ use lumen_vm::numeric::Extremum;
 use super::*;
 use lumen_common::ecma_math;
 
+#[inline]
+fn math_number(i: &mut Interp, v: &Value) -> Result<f64, Value> {
+    match v {
+        Value::Num(x) => Ok(*x),
+        _ => ab(i.to_number(v)),
+    }
+}
+
+#[inline]
+fn math_arg(i: &mut Interp, a: &[Value], index: usize) -> Result<f64, Value> {
+    match a.get(index) {
+        Some(v) => math_number(i, v),
+        None => Ok(f64::NAN),
+    }
+}
+
 macro_rules! unary_fn {
     ($name:ident, $f:expr) => {
         fn $name(i: &mut Interp, _this: Value, a: &[Value]) -> Result<Value, Value> {
-            let x = ab(i.to_number(&arg(a, 0)))?;
+            let x = math_arg(i, a, 0)?;
             Ok(Value::Num($f(x)))
         }
     };
@@ -71,8 +87,8 @@ macro_rules! pure_fn2 {
             $f(x, y)
         }
         fn $native(i: &mut Interp, _this: Value, a: &[Value]) -> Result<Value, Value> {
-            let x = ab(i.to_number(&arg(a, 0)))?;
-            let y = ab(i.to_number(&arg(a, 1)))?;
+            let x = math_arg(i, a, 0)?;
+            let y = math_arg(i, a, 1)?;
             Ok(Value::Num($name(x, y)))
         }
     )*};
@@ -84,12 +100,8 @@ pure_fn2! {
 }
 
 fn nf_math_hypot(i: &mut Interp, _this: Value, a: &[Value]) -> Result<Value, Value> {
-    // Every argument is coerced (in order) before any is inspected.
-    let mut coords = Vec::with_capacity(a.len());
-    for v in a {
-        coords.push(ab(i.to_number(v))?);
-    }
-    Ok(Value::Num(ecma_math::hypot(&coords, f64::sqrt)))
+    lumen_common::float::try_norm(a, |v| math_number(i, v), |xs| ecma_math::hypot(xs, f64::sqrt))
+        .map(Value::Num)
 }
 
 /// The math operation of the native at address `f`, if it is one of the `Math` functions that
@@ -158,19 +170,18 @@ fn math_table() -> MathTable {
 
 #[inline]
 fn math_extremum(i: &mut Interp, args: &[Value], op: Extremum) -> Result<Value, Value> {
-    let result = if let [Value::Num(x), Value::Num(y)] = args {
-        op.ieee_f64(*x, *y)
-    } else {
-        // ToNumber every argument in order, even after a NaN.
-        let mut best = op.identity_f64();
-        for v in args {
-            let n = match v {
-                Value::Num(n) => *n,
-                _ => ab(i.to_number(v))?,
-            };
-            best = op.ieee_f64(best, n);
+    let result = match args {
+        [] => op.identity_f64(),
+        [Value::Num(x), Value::Num(y)] => op.ieee_f64(*x, *y),
+        [Value::Num(x), Value::Num(y), Value::Num(z)] => op.ieee_f64(op.ieee_f64(*x, *y), *z),
+        [first, rest @ ..] => {
+            // ToNumber every argument in order, even after a NaN.
+            let mut best = math_number(i, first)?;
+            for v in rest {
+                best = op.ieee_f64(best, math_number(i, v)?);
+            }
+            best
         }
-        best
     };
     Ok(Value::Num(if result.is_nan() { f64::NAN } else { result }))
 }
