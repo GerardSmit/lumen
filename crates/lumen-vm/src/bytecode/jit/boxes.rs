@@ -6,7 +6,7 @@ use crate::exec::native::{PTR, PTR_MEM};
 use crate::heap::SlotSource;
 
 /// A compiled image supplies the stride at run time and does its own marking.
-#[cfg(any(feature = "llvm", test))]
+#[cfg(any(feature = "aot-dynamic-lowering", test))]
 pub(super) fn take_free(
     fb: &mut FunctionBuilder<'_>, head: Value, word: MemKind, link: i32, own: MemFlags, miss: Block,
 ) -> Value {
@@ -91,7 +91,7 @@ pub fn take_slot(fb: &mut FunctionBuilder<'_>, from: &SlotSource, more: impl FnO
     if let Some((chunk, at)) = from.used {
         let chunk = imm(fb, BinaryOp::Band, slot, chunk);
         let used = fb.load_with(MemKind::I32, chunk, at, own);
-        let used = fb.binary(BinaryOp::Iadd, used, one);
+        let used = imm(fb, BinaryOp::Iadd, used, 1);
         fb.store_with(MemKind::I32, chunk, used, at, own);
     }
     fb.jump(got, &[slot]);
@@ -112,7 +112,7 @@ fn native_claims_only_mark_individually_returned_slots() {
     use lumen_codegen::{Function, Signature};
     let from = SlotSource {
         free: 0, link: 8, size: 48, left: 56, due: 48,
-        marks: (64, 72), line: 4, used: None,
+        marks: (64, 72), line: 4, used: Some((0, 96)),
     };
     let mut f = Function::new("claim_native", Signature::new(vec![], vec![PTR]));
     let mut b = FunctionBuilder::new(&mut f);
@@ -133,6 +133,8 @@ fn native_claims_only_mark_individually_returned_slots() {
     assert_eq!(env.mem[56], 1);
     assert_eq!(env.mem[86], 1);
     assert_eq!(&env.mem[87..96], &[0; 9]);
+    // Both the listed slot and the two run slots count, the miss does not.
+    assert_eq!(env.mem[96], 3);
 }
 
 #[cfg(all(test, target_endian = "little"))]
