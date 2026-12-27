@@ -1383,22 +1383,34 @@ pub(super) fn sort_values(
 pub(super) fn sort_by_callback(i: &mut Interp, items: &mut Vec<Value>, cmp: &Value) -> Result<(), Value> {
     let mut f = PreparedCall::new(i, cmp.clone(), Value::Undefined);
     #[cfg(feature = "compiler")]
-    if items.len() >= 6 && f.walks(i, Walk::Sort, None, items.len() as u64) {
+    if items.len() >= 6 {
         let n = items.len();
-        let order: Vec<Value> = (0..n).map(|k| Value::Num(k as f64)).collect();
-        let (from, to) = (i.make_array(order.clone()), i.make_array(order));
-        let list = i.make_array(items.clone());
-        let sorted = f.walk(i, &list, 0, n as u64, from, to)?;
-        let mut order = Vec::with_capacity(n);
-        if let Value::Obj(o) = &sorted {
-            o.borrow().props.copy_dense_run(0, n as u32, &mut order);
+        let numbers = items.iter().all(|v| matches!(v, Value::Num(_)));
+        let op = if numbers { Walk::SortNumbers } else { Walk::Sort };
+        if f.walks(i, op, None, n as u64) {
+            // Both buffers have own writable elements, even if a callback
+            // installs an indexed setter on the array prototype.
+            let to = i.make_array_iter(std::iter::repeat_n(Value::Num(0.0), n));
+            let (list, from) = if numbers {
+                (Value::Undefined, i.make_array_iter(items.drain(..)))
+            } else {
+                (i.make_array_iter(items.iter().cloned()), i.make_array_iter((0..n).map(|k| Value::Num(k as f64))))
+            };
+            let sorted = f.walk(i, &list, 0, n as u64, from, to)?;
+            let Value::Obj(o) = sorted else { unreachable!("the sort walk returns a run") };
+            if numbers {
+                o.borrow().props.copy_dense_run(0, n as u32, items);
+            } else {
+                let mut order = Vec::with_capacity(n);
+                o.borrow().props.copy_dense_run(0, n as u32, &mut order);
+                let mut old = std::mem::take(items);
+                items.extend(order.iter().filter_map(|k| match k {
+                    Value::Num(k) => old.get_mut(*k as usize).map(std::mem::take),
+                    _ => None,
+                }));
+            }
+            return Ok(());
         }
-        let mut old = std::mem::take(items);
-        items.extend(order.iter().filter_map(|k| match k {
-            Value::Num(k) => old.get_mut(*k as usize).map(std::mem::take),
-            _ => None,
-        }));
-        return Ok(());
     }
     lumen_common::sort::try_sort_by(items, |a, b| ab(f.greater(i, a, b)))?;
     f.finish(i);

@@ -43,18 +43,45 @@ pub(crate) enum Walk {
     Entries,
     /// `From` for what a loop over `a` finds, which may change on the way.
     Each,
+    /// Like `Sort`, with the numbers themselves in the two runs.
+    SortNumbers,
 }
 
-const COUNT: usize = 14;
+const COUNT: usize = Walk::SortNumbers as usize + 1;
 
-/// Runs of eight by insertion, then merges of runs that are not in order as they are.
-const SORT: &str = "function w(f,a,n,k,p,q){\"use strict\";\
-for(let s=0;s<n;s+=8){const e=s+8<n?s+8:n;for(let x=s+1;x<e;x++){const i=p[x],v=a[i];let y=x;\
-while(y>s&&+f(a[p[y-1]],v)>0){p[y]=p[y-1];y--}p[y]=i}}\
-for(let h=8;h<n;h*=2){for(let s=0;s<n;s+=2*h){const m=s+h<n?s+h:n,e=m+h<n?m+h:n;let x=s,y=m,z=s;\
-if(m<e&&+f(a[p[m-1]],a[p[m]])>0){while(x<m&&y<e)q[z++]=+f(a[p[x]],a[p[y]])>0?p[y++]:p[x++]}\
-while(x<m)q[z++]=p[x++];while(y<e)q[z++]=p[y++]}const t=p;p=q;q=t}\
-return p}";
+/// The same stable merge walk on either numbers or indices into the
+/// private snapshot. Only the latter need indirection on comparison.
+fn sort(numbers: bool) -> String {
+    let read = |slot: &str| if numbers { slot.to_owned() } else { format!("a[{slot}]") };
+    format!(r#"function w(f,a,n,k,p,q){{"use strict";
+        let first=1;
+        while(first<n && !(+f({before},{here})>0))first++;
+        if(first===n)return p;
+        for(let s=0;s<n;s+=8){{
+            const e=s+8<n?s+8:n;
+            for(let x=first>s+1?first:s+1;x<e;x++){{
+                const i=p[x],v={value};let y=x;
+                while(y>s && +f({prev},v)>0){{p[y]=p[y-1];y--}}
+                if(y!==x)p[y]=i;
+            }}
+        }}
+        for(let h=8;h<n;h*=2){{
+            for(let s=0;s<n;s+=2*h){{
+                const m=s+h<n?s+h:n,e=m+h<n?m+h:n;let x=s,y=m,z=s;
+                if(m<e && +f({last},{next})>0){{
+                    while(x<m && y<e){{
+                        const l=p[x],r=p[y];
+                        if(+f({left},{right})>0){{q[z++]=r;y++}}else{{q[z++]=l;x++}}
+                    }}
+                }}
+                while(x<m)q[z++]=p[x++];while(y<e)q[z++]=p[y++];
+            }}
+            const t=p;p=q;q=t
+        }}
+        return p
+    }}"#, before=read("p[first-1]"), here=read("p[first]"), value=read("i"), prev=read("p[y-1]"),
+        last=read("p[m-1]"), next=read("p[m]"), left=read("l"), right=read("r"))
+}
 
 /// How the names of walks start, as those of no function in source text do. What the loop is of follows.
 const NAME: &str = "%walk%";
@@ -77,7 +104,7 @@ impl Walk {
             Walk::Reduce => (has, "r=f(r,v,i,a)", "return r"),
             Walk::FlatMap => (has, "j(r,f(v,i,a))", "return r"),
             Walk::From => ("", "r[i]=f(v,i)", "return r"),
-            Walk::Sort => return SORT.into(),
+            Walk::Sort | Walk::SortNumbers => return sort(self == Walk::SortNumbers),
             Walk::Values => return through("f(v,v,a)", ""),
             Walk::Entries => return through("f(v[1],v[0],a)", ""),
             Walk::Each => return through("r[k]=f(v,k++)", "return r"),
@@ -95,7 +122,7 @@ impl Walk {
 
     /// Whether it is right for every array that the method may be called on.
     fn general(self) -> bool {
-        !matches!(self, Walk::Values | Walk::Entries | Walk::Each)
+        !matches!(self, Walk::Values | Walk::Entries | Walk::Each | Walk::Sort | Walk::SortNumbers)
     }
 
     /// What it takes, in its order.
@@ -116,7 +143,7 @@ impl Walk {
             Walk::Reduce => "Array.reduce",
             Walk::FlatMap => "Array.flatMap",
             Walk::From | Walk::Each => "Function.from",
-            Walk::Sort => "Array.sort",
+            Walk::Sort | Walk::SortNumbers => "Array.sort",
             Walk::Values => "Set.forEach",
             Walk::Entries => "Map.forEach",
         }
