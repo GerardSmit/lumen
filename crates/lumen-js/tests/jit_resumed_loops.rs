@@ -95,6 +95,15 @@ fn packed_deletes_keep_live_values_and_check_the_receiver() {
 }
 
 #[test]
+fn closing_a_loop_can_suspend_again_or_throw() {
+    check(
+        include_str!("fixtures/iteration/close.js"),
+        concat!("6000|600|600|3|1|true|1|return3|1|true|1|body|1|true|1",
+                "|close|1|true|0|close|1|true|0|body|1|true|0"),
+    );
+}
+
+#[test]
 fn a_counter_goes_on_behind_a_yield() {
     check(
         r#"

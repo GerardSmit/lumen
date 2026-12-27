@@ -907,14 +907,15 @@ impl Interp {
 
     /// Pop the frame pushed at `depth` for `fn_ptr` (left alone if something unbalanced the
     /// stack meanwhile) and put its caller's site back.
+    #[inline]
     pub(crate) fn pop_pushed_frame(&mut self, depth: usize, fn_ptr: usize) {
-        if self
-            .fn_frames
-            .get(depth)
-            .is_some_and(|f| f.fn_ptr == fn_ptr)
-        {
-            let f = self.fn_frames.remove(depth);
-            self.cur_site = f.caller_site;
+        let Some(f) = self.fn_frames.get(depth).filter(|f| f.fn_ptr == fn_ptr) else { return };
+        self.cur_site = f.caller_site;
+        if self.fn_frames.len() == depth + 1 {
+            // Every ordinary suspension removes the top frame alone.
+            self.fn_frames.truncate(depth);
+        } else {
+            self.fn_frames.remove(depth);
         }
     }
 

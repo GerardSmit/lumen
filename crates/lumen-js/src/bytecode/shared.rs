@@ -197,8 +197,10 @@ impl State {
     }
 
     #[inline]
-    fn pop_frame(&mut self) -> Option<Frame> {
-        self.frames.pop()
+    fn pop_frame(&mut self) {
+        // A root has no return bookkeeping. Drop the frame in place. Its
+        // environment stays with the suspended body when borrowed.
+        self.frames.truncate(self.frames.len().saturating_sub(1));
     }
 
     /// [`pop_frame`](Self::pop_frame) of the innermost frame, handing out what the exit needs
@@ -542,8 +544,9 @@ pub(crate) unsafe fn enter_root_in(i: &mut Interp, chunk: &Chunk, env: &Env) {
     i.vm_shared.push_frame(Frame { chunk, env: std::mem::ManuallyDrop::new(std::ptr::read(env)), bits: 0, saved_nt: None });
 }
 
+#[inline]
 pub(crate) fn leave_root(i: &mut Interp) {
-    drop(i.vm_shared.pop_frame());
+    i.vm_shared.pop_frame();
 }
 
 /// The completion that a run of the shared loop left behind when it answered with `Value::Empty`.
