@@ -67,8 +67,15 @@ pub(crate) struct Initialization {
 }
 
 impl Initialization {
+    /// Old frame words that the original instructions would overwrite.
+    /// An existing receiver is changed in place, not replaced.
+    pub(crate) fn overwritten(&self) -> impl Iterator<Item = Reg> + '_ {
+        let object = matches!(self.start, Start::New { .. }).then_some(self.object);
+        std::iter::once(self.init).chain(object).chain(self.scratch.iter().copied())
+    }
+
     pub(crate) fn writes(&self, r: Reg) -> bool {
-        r == self.init || (matches!(self.start, Start::New { .. }) && r == self.object) || self.scratch.contains(&r)
+        self.overwritten().any(|slot| slot == r)
     }
 }
 
@@ -526,9 +533,19 @@ mod tests {
         let p = first(&m).unwrap();
         assert_eq!((p.next, p.object), (11, 3));
         assert!(p.writes(4));
+        // The handoff destination and the original temporary can both
+        // have old owners. Neither of the input words belongs here.
+        assert_eq!(p.overwritten().collect::<Vec<_>>(), [5, 3, 4, 6, 7]);
         m.functions[0].code[11].op = Op::Return { values: Args::one(4) };
         let p = first(&m).unwrap();
         assert_eq!((p.next, p.object), (10, 4));
+    }
+
+    #[test]
+    fn guarding_old_owners_excludes_the_existing_receiver() {
+        let p = first(&example(true)).unwrap();
+        assert_eq!(p.overwritten().collect::<Vec<_>>(), [5, 6, 7]);
+        assert!(!p.writes(p.object));
     }
 
     #[test]

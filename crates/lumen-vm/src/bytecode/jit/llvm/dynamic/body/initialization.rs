@@ -214,6 +214,18 @@ impl Lower<'_, '_, '_> {
         Ok((e, shape))
     }
 
+    /// Dropping an old owner can run code. Leave those releases in the
+    /// original order, before any use of facts that they could invalidate.
+    fn guard_overwrites(&mut self, p: &Initialization, miss: Block) {
+        let held: Vec<_> = p.overwritten().map(|r| r as u32).filter(|&r| !self.known_plain(r)).collect();
+        if !held.is_empty() {
+            let any = words::any_counted(&mut self.b, self.base, held.into_iter());
+            let clear = self.b.create_block();
+            self.b.brif(any, miss, &[], clear, &[]);
+            self.b.switch_to_block(clear);
+        }
+    }
+
     pub(super) fn guard_instance(&mut self, dst: usize, class: usize, values: &[usize], span: usize, other: usize) -> Result<(), String> {
         // The slow arm is also the source of the caches. Requiring the
         // same end matters if a loop preheader shortened the plan.
@@ -232,6 +244,7 @@ impl Lower<'_, '_, '_> {
             self.check(never, miss);
             return Ok(());
         }
+        self.guard_overwrites(&p, miss);
         let class = self.object(class as u32, miss);
         let (e, _) = self.checked_birth(&p, class, asks, &sites, miss)?;
         for &r in values {
@@ -282,15 +295,7 @@ impl Lower<'_, '_, '_> {
                 (Target::Existing(view), shape)
             }
         };
-        // The tests and the primitive return leave no live result. Avoid
-        // overwriting a previous owner in one of their temporary registers.
-        let held: Vec<_> = p.scratch.iter().map(|&r| r as u32).filter(|&r| !self.known_plain(r)).collect();
-        if !held.is_empty() {
-            let any = words::any_counted(&mut self.b, self.base, held.into_iter());
-            let clear = self.b.create_block();
-            self.b.brif(any, miss, &[], clear, &[]);
-            self.b.switch_to_block(clear);
-        }
+        self.guard_overwrites(p, miss);
         let mut inputs = Vec::with_capacity(p.fields.len());
         for field in &p.fields {
             let src = match &field.value {
