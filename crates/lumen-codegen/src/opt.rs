@@ -38,6 +38,15 @@ mod tests;
 mod vector;
 pub use stats::OptStats;
 
+/// Lower word demands before handing the SSA graph to a native backend.
+/// Guarded terms can introduce a diamond, invalidating the old graph.
+pub fn lower_word_uses(f: &mut Function, cfg: Cfg) -> Cfg {
+    if !f.insts.iter().any(|i| matches!(i, InstData::Convert { op: ConvOp::ToInt32Modulo, .. })) { return cfg; }
+    let mut slot = Some(cfg);
+    sums::low_bits(f, &mut slot);
+    slot.unwrap_or_else(|| Cfg::new(f))
+}
+
 /// Cost policy for the shared SSA optimizer. This is independent of when a
 /// frontend decides to compile, and of any subsequent LLVM optimization.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

@@ -1085,6 +1085,57 @@ fn float_counters_keep_early_exits_zero_trips_and_boundary_values() {
 }
 
 #[test]
+fn a_low_word_use_does_not_change_a_wide_reader_or_round_a_product_early() {
+    for (scale, exact) in [(31., true), (2097152., true), (4194305., false), (0.25, false)] {
+        let f = build(&[I32, I32], &[F64, I32], |b, a| {
+            let x = b.convert(ConvOp::FromSint, F64, a[0]);
+            let y = b.convert(ConvOp::FromUint, F64, a[1]);
+            let k = b.f64const(scale);
+            let product = b.binary(Fmul, x, k);
+            let sum = b.binary(Fadd, product, y);
+            let low = b.convert(ConvOp::ToInt32Modulo, I32, sum);
+            b.ret(&[sum, low]);
+        });
+        let mut out = f.clone();
+        lower_word_uses(&mut out, Cfg::new(&f));
+        verify::verify(&out).unwrap();
+        assert_eq!(count(&out, |i| matches!(i, InstData::Binary { op: Imul, .. })), usize::from(exact), "{out}");
+        for x in [0, 7, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff] {
+            for y in [0, 1, 0xffff_ffff] { assert_eq!(run(&f, &[x, y]), run(&out, &[x, y]), "{out}"); }
+        }
+    }
+}
+
+#[test]
+fn a_fractional_term_falls_back_to_the_original_sum() {
+    let f = build(&[I32, F64], &[I32], |b, a| {
+        let [header, done] = std::array::from_fn(|_| b.create_block());
+        let word = b.append_block_param(header, I32);
+        let more = b.append_block_param(header, I32);
+        let one = b.iconst(I32, 1);
+        let zero = b.iconst(I32, 0);
+        b.jump(header, &[a[0], one]);
+        b.switch_to_block(header);
+        let x = b.convert(ConvOp::FromSint, F64, word);
+        let sum = b.binary(Fadd, x, a[1]);
+        let low = b.convert(ConvOp::ToInt32Modulo, I32, sum);
+        b.brif(more, header, &[low, zero], done, &[]);
+        b.switch_to_block(done);
+        b.ret(&[low]);
+    });
+    let mut out = f.clone();
+    lower_word_uses(&mut out, Cfg::new(&f));
+    verify::verify(&out).unwrap();
+    assert!(out.layout.len() > f.layout.len());
+    for term in [-0., -0.75, 0.125, -2147483648., 2147483648., 4294967295., 9007199254740992., f64::NAN, f64::INFINITY] {
+        for word in [0, 1, 0x8000_0000, 0xffff_ffff] {
+            let a = [word, term.to_bits()];
+            assert_eq!(run(&f, &a), run(&out, &a), "{out}");
+        }
+    }
+}
+
+#[test]
 fn joined_words_keep_the_sign_of_each_definition() {
     for (seed, unsigned, expected) in [
         (17., false, I32), (17., true, I32), (-1., true, I64),
