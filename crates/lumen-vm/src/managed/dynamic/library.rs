@@ -736,7 +736,7 @@ pub(super) fn on_list<T>(ctx: &Context, v: &Value, f: impl FnOnce(&mut Vec<Value
 }
 
 pub(super) fn is_frozen(v: &Value) -> bool {
-    v.with_table(|t| t.frozen() || t.kind == abi::TUPLE).unwrap_or(false)
+    v.read_table(|t| t.frozen() || t.kind == abi::TUPLE || t.fixed_text_only()).unwrap_or(false)
 }
 
 pub(super) fn freeze(v: &Value) {

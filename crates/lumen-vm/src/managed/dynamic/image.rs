@@ -869,11 +869,13 @@ pub(super) mod tests {
         for _ in 0..count { v.extend(0u32.to_le_bytes()); }
     }
 
-    fn minimal_image() -> Vec<u8> {
-        let mut v = header(0);
+    fn minimal_image_with(rules: u128) -> Vec<u8> {
+        let mut v = header(rules);
         empty_sections(&mut v, 12);
         v
     }
+
+    fn minimal_image() -> Vec<u8> { minimal_image_with(0) }
 
     pub(in crate::managed::dynamic) fn with_module(test: impl FnOnce(&Context)) {
         with_image(&minimal_image(), test);
@@ -950,6 +952,10 @@ pub(super) mod tests {
 
     pub(in crate::managed::dynamic) fn with_budget(live: u32, chunks: u32, test: impl FnOnce(&Context)) {
         with_limits(&minimal_image(), live, chunks, test);
+    }
+
+    pub(in crate::managed::dynamic) fn with_rules_budget(rules: Rules, live: u32, chunks: u32, test: impl FnOnce(&Context)) {
+        with_limits(&minimal_image_with(rules.0), live, chunks, test);
     }
 
     fn with_limits(image: &[u8], live: u32, chunks: u32, test: impl FnOnce(&Context)) {

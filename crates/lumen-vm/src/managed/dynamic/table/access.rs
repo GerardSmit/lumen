@@ -37,8 +37,27 @@ pub(super) enum Raw {
     Absent,
     Hole,
     Plain(Value),
+    /// The text and its implied key. Presence and refusal need no substring.
+    Text(Value, TextProperty),
     /// Getter, setter and whether the property can be reconfigured.
     Getset(Value, Value, bool),
+}
+
+#[derive(Clone, Copy)]
+pub(in crate::managed::dynamic) enum TextProperty {
+    Length,
+    Unit(usize),
+}
+
+impl TextProperty {
+    fn enumerable(self) -> bool { matches!(self, Self::Unit(_)) }
+
+    pub(super) fn read(self, ctx: &Context, text: &Value) -> Res<Value> {
+        match self {
+            Self::Length => Ok(super::super::library::int_out(ctx, ctx.text_units(text) as i64)),
+            Self::Unit(i) => ctx.text_at(text, i),
+        }
+    }
 }
 
 fn int_key(rules: Rules, key: &Value) -> Option<i64> {
@@ -144,7 +163,7 @@ impl Context {
     }
 
     /// The key as the table stores it: text for object fields, unified numbers.
-    pub(super) fn t_normal(&self, kind: u32, key: &Value) -> Res<Value> {
+    pub(in crate::managed::dynamic) fn t_normal(&self, kind: u32, key: &Value) -> Res<Value> {
         let rules = self.rules();
         if text_positions(kind, rules) {
             if let Some(n) = key.as_num() {
@@ -186,16 +205,27 @@ impl Context {
     }
 
     pub(super) fn t_position_spelling(&self, key: &Value) -> Res<Option<u32>> {
+        self.t_short_name(key, cursor::index_of)
+    }
+
+    /// An index spelling has at most ten bytes. Inspect short names in place.
+    fn t_short_name<T>(&self, key: &Value, read: impl FnOnce(&[u8]) -> Option<T>) -> Res<Option<T>> {
         if !key.is_text() { return Ok(None); }
-        let index = if let Some(short) = Short::of(key.word()) {
-            cursor::index_of(short.bytes())
-        } else {
-            let Some(text) = self.text_raw(key) else { return Ok(None) };
-            if text.symbol || text.buffer.len() > 10 { return Ok(None); }
-            self.try_storage(|| text.buffer.try_flatten().then_some(()))?;
-            cursor::index_of(text.bytes())
-        };
-        Ok(index)
+        if let Some(short) = Short::of(key.word()) { return Ok(read(short.bytes())); }
+        let Some(text) = self.text_raw(key) else { return Ok(None) };
+        if text.symbol || text.buffer.len() > 10 { return Ok(None); }
+        self.try_storage(|| text.buffer.try_flatten().then_some(()))?;
+        Ok(read(text.bytes()))
+    }
+
+    /// Only canonical position names denote units. A symbol with the same spelling
+    /// and a numeric-looking name such as "01" are ordinary keys.
+    pub(in crate::managed::dynamic) fn t_text_property(&self, text: &Value, name: &Value) -> Res<Option<TextProperty>> {
+        self.t_short_name(name, |bytes| {
+            if bytes == b"length" { return Some(TextProperty::Length); }
+            let i = cursor::index_of(bytes)? as usize;
+            (i < self.text_units(text)).then_some(TextProperty::Unit(i))
+        })
     }
 
     /// Integer keys stay unboxed for ordinary dense positions. A named
@@ -268,14 +298,20 @@ impl Context {
         }
         let Some(me) = on.handle() else { return Ok((Raw::Absent, None)) };
         let hint = self.name_hint(key).map(|(_, hint)| &hint.field);
-        match on.read_table(|t| match hint {
-            _ if t.bare() => Some(None),
-            Some(at) => t.plain_at(at.get() as usize, key).map(Some),
-            None => None,
+        enum Probe { Empty, Hit(Value), Text(Value), Search }
+        match on.read_table(|t| {
+            if let Some(text) = t.text_elements() { return Probe::Text(text.clone()); }
+            if t.bare() { return Probe::Empty; }
+            hint.and_then(|at| t.plain_at(at.get() as usize, key)).map_or(Probe::Search, Probe::Hit)
         }) {
-            None | Some(Some(None)) => return Ok((Raw::Absent, None)),
-            Some(Some(Some(v))) => return Ok((Raw::Plain(v), hint.map(|at| at.get() as usize))),
-            Some(None) => {}
+            None | Some(Probe::Empty) => return Ok((Raw::Absent, None)),
+            Some(Probe::Hit(v)) => return Ok((Raw::Plain(v), hint.map(|at| at.get() as usize))),
+            Some(Probe::Search) => {}
+            Some(Probe::Text(text)) => {
+                if let Some(property) = self.t_text_property(&text, key)? {
+                    return Ok((Raw::Text(text, property), None));
+                }
+            }
         }
         let (hash, stored) = self.t_hashing(on, key)?;
         let adopt = stored.is_none() && key.is_text();
@@ -336,7 +372,8 @@ impl Context {
                 None => self.t_raw(on, kind, &norm)?,
             };
             match raw {
-                Raw::Plain(_) | Raw::Getset(..) if want.presence => return Ok(Some(Value::NIL)),
+                Raw::Plain(_) | Raw::Getset(..) | Raw::Text(..) if want.presence => return Ok(Some(Value::NIL)),
+                Raw::Text(text, property) => return property.read(self, &text).map(Some),
                 Raw::Plain(v) if class_like => return self.t_member(on, kind, v, want).map(Some),
                 Raw::Plain(v) => return Ok(Some(v)),
                 Raw::Getset(get, _, _) => return self.t_call_getter(on, &get).map(Some),
@@ -643,10 +680,24 @@ impl Context {
         let data = writable.is_some() || value.is_some();
         if accessor && data { return self.raise(abi::TYPE); }
         let put = |table: &Value, name: &Value| {
-            let Some((kind, _)) = self.t_shape(table) else { return self.raise(abi::TYPE) };
+            let Some((kind, flags)) = table.read_table(|t| (t.kind, t.flags)) else { return self.raise(abi::TYPE) };
             let name = self.t_normal(kind, name)?;
             let previous = self.t_raw(table, kind, &name)?;
+            if let Raw::Text(text, property) = previous {
+                if accessor || configurable == Some(true) || writable == Some(true)
+                    || enumerable.is_some_and(|e| e != property.enumerable()) {
+                    return self.raise(abi::TYPE);
+                }
+                if let Some(v) = &value {
+                    let old = property.read(self, &text)?;
+                    if !self.identical(&old, v) || old.as_num() == Some(0.0) && v.as_num().is_some_and(f64::is_sign_negative) {
+                        return self.raise(abi::TYPE);
+                    }
+                }
+                return Ok(());
+            }
             let exists = !matches!(previous, Raw::Absent | Raw::Hole);
+            if !exists && flags & CLOSED != 0 { return self.raise(abi::TYPE); }
             let was_visible = || exists && table.read_table(|t| {
                 !t.hidden.iter().any(|k| self.identical(k, &name))
             }) == Some(true);
@@ -995,6 +1046,9 @@ impl Context {
         let norm = self.t_normal(kind, key)?;
         let raw = self.t_raw(on, kind, &norm)?;
         if matches!(raw, Raw::Absent | Raw::Hole) { return Ok(None); }
+        if let Raw::Text(text, property) = raw {
+            return Ok(Some(vec![Value::bool(property.enumerable()), property.read(self, &text)?, Value::bool(false), Value::bool(false)]));
+        }
         let norm = self.t_position_name(on, kind, &norm)?.unwrap_or(norm);
         let (hash, me) = (self.hash(&norm)?, on.handle());
         let hidden = me.is_some_and(|me| on.read_table(|t| t.hides(hash, |k| self.t_same(me, k, &norm))) == Some(true));
@@ -1023,7 +1077,8 @@ impl Context {
         let norm = self.t_normal(kind, key)?;
         Ok(match self.t_raw(on, kind, &norm)? {
             Raw::Plain(v) => Some(v),
-            Raw::Getset(..) if presence => Some(Value::NIL),
+            Raw::Getset(..) | Raw::Text(..) if presence => Some(Value::NIL),
+            Raw::Text(text, property) => Some(property.read(self, &text)?),
             _ => None,
         })
     }
@@ -1136,8 +1191,14 @@ impl Context {
                 Some(Err(v)) => value = v,
             }
         }
-        if let Some(to) = on.read_table(|t| t.declared_named(|k| self.t_same(me, k, key)).cloned()).flatten() {
-            value = self.t_to_declared(&to, value)?;
+        // Raw stores and definitions also have to respect implied data properties.
+        match on.read_table(|t| {
+            if let Some(text) = t.text_elements() { return Err(text.clone()); }
+            Ok(t.declared_named(|k| self.t_same(me, k, key)).cloned())
+        }) {
+            Some(Ok(Some(to))) => value = self.t_to_declared(&to, value)?,
+            Some(Err(text)) if self.t_text_property(&text, key)?.is_some() => return self.raise(abi::TYPE),
+            _ => {}
         }
         let (hash, stored) = self.t_hashing(on, key)?;
         let absent = || on.read_table(|t| t.find(hash, |k| self.t_same(me, k, key)).is_none()) == Some(true);
@@ -1317,7 +1378,7 @@ impl Context {
         let mut value = Some(value);
         let slot = on.add_to_table(|t| {
             if t.kind != abi::OBJECT || t.frozen() || !t.map.is_empty() || !t.hidden.is_empty()
-                || t.flags & (READONLY | SEALED | CLOSED) != 0 || !t.keys.is_nil() || t.weak != 0 { return None; }
+                || t.flags & (READONLY | SEALED | CLOSED | BOXED) != 0 || !t.keys.is_nil() || t.weak != 0 { return None; }
             let f = t.fixed.as_mut()?;
             if !f.shape.grown.as_ref().is_some_and(|g| g.1 == abi::OBJECT) { return None; }
             let next = self.t_next_shape(&f.shape.share(), name, hint)?;
@@ -1848,7 +1909,7 @@ impl Context {
         let mut value = Some(value);
         let mut enlarged = None;
         let slot = on.add_to_table(|t| {
-            let plain = t.kind == abi::OBJECT && t.flags & (CLOSED | READONLY | SEALED) == 0 && !t.frozen() && t.map.is_empty()
+            let plain = t.kind == abi::OBJECT && t.flags & (CLOSED | READONLY | SEALED | BOXED) == 0 && t.map.is_empty()
                 && t.hidden.is_empty() && t.weak == 0 && t.keys.is_nil() && !(t.proto.is_nil() && !t.linear.is_empty());
             if !plain { return None; }
             let from = match &t.fixed {
@@ -1917,7 +1978,7 @@ impl Context {
         let Some((index, hint)) = self.name_hint(name) else { return Err(value) };
         let Some(me) = on.handle() else { return Err(value) };
         let own = on.read_table(|t| {
-            (t.kind == abi::OBJECT && !t.frozen() && t.find(hint.hash, |k| self.t_same(me, k, name)).is_none())
+            (t.kind == abi::OBJECT && t.flags & (READONLY | BOXED) == 0 && t.find(hint.hash, |k| self.t_same(me, k, name)).is_none())
                 .then(|| (t.proto.clone(), t.flags & CLOSED != 0, t.proto.is_nil() && !t.linear.is_empty()))
         });
         let Some((proto, closed, listed)) = own.flatten() else { return Err(value) };
@@ -1975,12 +2036,19 @@ impl Context {
         Ok(owns(self.rules(), abi::OBJECT, Space::Field, name))
     }
 
-    /// Whether a plain store of `key` on `on` is refused: the table is locked, or closed and `key`
-    /// names nothing it holds.
+    /// A reflective write reports refusal even when ordinary assignments silently ignore it.
     pub(crate) fn write_refused(&self, on: &Value, key: &Value) -> Res<bool> {
-        let Some((kind, locked)) = self.t_shape(on) else { return Ok(false) };
-        if locked { return Ok(true); }
+        let Some((kind, flags, inherits)) = on.read_table(|t| (t.kind, t.flags, !t.proto.is_empty())) else { return Ok(false) };
+        if flags & READONLY != 0 || kind == abi::TUPLE { return Ok(true); }
         let norm = self.t_normal(kind, key)?;
+        if kind == abi::OBJECT && (flags & BOXED != 0 || inherits) {
+            return Ok(match self.t_raw(on, kind, &norm)? {
+                Raw::Text(..) => true,
+                Raw::Getset(_, set, _) => set.is_nil(),
+                Raw::Plain(_) => false,
+                Raw::Absent | Raw::Hole => self.t_inherited_setter(on, &norm)?.map_or(flags & CLOSED != 0, |set| set.is_nil()),
+            });
+        }
         self.t_closed_to(on, kind, &norm)
     }
 
@@ -2004,7 +2072,7 @@ impl Context {
         if !fielded(kind) || self.rules().has(Rules::FIELD_ROLES) { return Ok(None); }
         match self.t_raw_at(on, kind, name)?.0 {
             Raw::Getset(_, set, _) => Ok(Some(set)),
-            Raw::Plain(_) => Ok(None),
+            Raw::Plain(_) | Raw::Text(..) => Ok(None),
             Raw::Hole | Raw::Absent => self.t_inherited_setter(on, name),
         }
     }
@@ -2061,6 +2129,7 @@ impl Context {
             return if rules.has(Rules::IGNORED_WRITES) { Ok(()) } else { self.raise(abi::TYPE) };
         }
         match self.t_raw_at(on, kind, &norm)? {
+            (Raw::Text(..), _) => return if rules.has(Rules::IGNORED_WRITES) { Ok(()) } else { self.raise(abi::TYPE) },
             (Raw::Getset(_, set, _), _) => return self.t_call_setter(on, &set, value),
             (Raw::Plain(old), at) => {
                 let mut value = kept_kind(rules, kind, &old, value);
@@ -2330,7 +2399,7 @@ impl Context {
             let name = self.t_normal(kind, key)?;
             match self.t_raw(target, kind, &name)? {
                 Raw::Absent | Raw::Hole => return Ok(true),
-                Raw::Getset(_, _, false) => return refused(),
+                Raw::Getset(_, _, false) | Raw::Text(..) => return refused(),
                 _ if locked || target.read_table(|t| t.flags & SEALED != 0) == Some(true) => return refused(),
                 _ => {}
             }

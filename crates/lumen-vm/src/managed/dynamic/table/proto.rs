@@ -1,10 +1,17 @@
 //! Prototype chains, classes, hooks, accessors and built-in methods.
 use alloc::string::String;
 use alloc::vec;
-use super::access::{Raw, Want};
+use super::access::{Raw, TextProperty, Want};
 use super::*;
 
 const MAX_CHAIN: usize = 1000;
+
+/// A prototype can itself be a text wrapper. An implied property stops the
+/// search for an inherited setter even though there is no stored descriptor.
+enum Own {
+    Stored(Prop),
+    Text(Value, TextProperty),
+}
 
 /// The hooks that maps or sets with the prototype `proto` do not inherit, one bit each, while the count of changes
 /// is `changes`.
@@ -67,8 +74,28 @@ impl Context {
     }
 
     pub(super) fn t_own_prop(&self, class: &Value, key: &Value, hash: u64) -> Option<Prop> {
-        let fields = class.collection_fields();
-        let class = fields.as_ref().unwrap_or(class);
+        match self.t_own_named(class, key, hash).ok()?? {
+            Own::Stored(prop) => Some(prop),
+            Own::Text(text, property) => property.read(self, &text).ok().map(Prop::Plain),
+        }
+    }
+
+    fn t_own_named(&self, class: &Value, key: &Value, hash: u64) -> Res<Option<Own>> {
+        let fields = class.read_table(|t| {
+            if t.separate { Some(t.properties.clone()) } else { t.text_elements().cloned() }
+        }).flatten();
+        let table = match &fields {
+            Some(text) if text.is_text() => {
+                if let Some(property) = self.t_text_property(text, key)? { return Ok(Some(Own::Text(text.clone(), property))); }
+                class
+            }
+            Some(fields) => fields,
+            None => class,
+        };
+        Ok(self.t_stored_prop(table, key, hash).map(Own::Stored))
+    }
+
+    fn t_stored_prop(&self, class: &Value, key: &Value, hash: u64) -> Option<Prop> {
         let me = class.handle()?;
         let hint = self.name_hint(key).map(|(_, hint)| &hint.field);
         let known = class.read_table(|t| match hint {
@@ -98,12 +125,13 @@ impl Context {
     /// A field found on the prototypes of an object.
     pub(super) fn t_inherited(&self, on: &Value, kind: u32, key: &Value, want: Want) -> Res<Option<Value>> {
         let hash = self.hash(key)?;
-        let found = self.t_walk_from(on, |class| Ok(self.t_own_prop(class, key, hash)))?;
+        let found = self.t_walk_from(on, |class| self.t_own_named(class, key, hash))?;
         match found {
             None => Ok(None),
             Some(_) if want.presence => Ok(Some(Value::NIL)),
-            Some(Prop::Plain(v)) => self.t_member(on, kind, v, want).map(Some),
-            Some(Prop::Getset(g)) => self.t_call_getter(on, &g.get).map(Some),
+            Some(Own::Text(text, property)) => property.read(self, &text).map(Some),
+            Some(Own::Stored(Prop::Plain(v))) => self.t_member(on, kind, v, want).map(Some),
+            Some(Own::Stored(Prop::Getset(g))) => self.t_call_getter(on, &g.get).map(Some),
         }
     }
 
@@ -317,20 +345,21 @@ impl Context {
         Ok(self.t_walk(class, |c| Ok(c.same(base).then_some(())))?.is_some())
     }
 
-    /// The setter of the accessor an assignment would reach on a prototype.
-    /// NIL when the accessor has none.
+    /// The setter an assignment would reach on a prototype. NIL means that
+    /// the property blocks the write, including a fixed text property.
     pub(super) fn t_inherited_setter(&self, on: &Value, key: &Value) -> Res<Option<Value>> {
         let hash = self.hash(key)?;
-        let found = self.t_walk_from(on, |class| Ok(self.t_own_prop(class, key, hash)))?;
+        let found = self.t_walk_from(on, |class| self.t_own_named(class, key, hash))?;
         Ok(match found {
-            Some(Prop::Getset(g)) => Some(g.set),
+            Some(Own::Text(..)) => Some(Value::NIL),
+            Some(Own::Stored(Prop::Getset(g))) => Some(g.set),
             _ => None,
         })
     }
 
     pub(super) fn t_has_inherited(&self, on: &Value, key: &Value) -> Res<bool> {
         let hash = self.hash(key)?;
-        Ok(self.t_walk_from(on, |class| Ok(self.t_own_prop(class, key, hash).map(drop)))?.is_some())
+        Ok(self.t_walk_from(on, |class| self.t_own_named(class, key, hash))?.is_some())
     }
 
     /// A built-in method or property of the receiver's kind. A method is the
@@ -918,6 +947,7 @@ impl Context {
         if locked { return self.raise(abi::TYPE); }
         let norm = self.t_normal(kind, key)?;
         let (old_get, old_set, old_configurable) = match self.t_raw(on, kind, &norm)? {
+            Raw::Text(..) => return self.raise(abi::TYPE),
             Raw::Getset(g, s, c) => (g, s, c),
             _ => (Value::NIL, Value::NIL, true),
         };

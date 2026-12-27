@@ -103,7 +103,7 @@ pub(super) fn globals() -> Vec<(String, Global)> {
             native("clock", I::ClockWall), native("epoch", I::ClockEpoch), native("monotonic", I::ClockMonotonic), native("parts", I::DateParts), native("globals", I::Globals),
             native("defineProperty", I::DefineProperty), native("flags", I::ObjectFlags), native("entry", I::OwnEntry), native("jsonParse", I::JsonParse), native("jsonStringify", I::JsonStringify), native("keys", I::ObjectKeys), native("values", I::ObjectValues), native("entries", I::ObjectEntries),
             native("steps", I::ListValues), native("stepPairs", I::MapEntries), native("step", I::IteratorNext), native("watch", I::WatchMember),
-            native("getProto", I::GetMetatable), native("setProto", I::SetMetatable), native("rget", I::GetAttribute), native("rset", I::TrySetAttribute),
+            native("getProto", I::GetMetatable), native("setProto", I::SetMetatable), native("toObject", I::ToObject), native("rget", I::GetAttribute), native("rset", I::TrySetAttribute),
             native("functionSource", I::FunctionSource), native("radix", I::NumberToRadix),
             native("bind", I::Bind), native("padStart", I::TextPadStart), native("exec", I::PatternExec),
             native("lower", I::TextLower), native("unit", I::TextUnitAt), native("listSlice", I::ListSlice), native("textSlice", I::TextSlice),
@@ -639,18 +639,9 @@ __host.globals()['%arith'] = function (op, a, b) {
     if (iterates) Boxed.prototype[iterator] = function () { return host.steps(this['\0value']); };
     Object.setPrototypeOf(Boxed.prototype, table);
     return function (...args) {
-      const made = create(Boxed.prototype);
       const value = args.length === 0 ? empty : convert(args[0]);
+      const made = iterates ? host.toObject(value, Boxed.prototype) : create(Boxed.prototype);
       made['\0value'] = value;
-      if (iterates) {
-        // The text iterator joins surrogate pairs. Own indices count code units.
-        // Getter-only slots also reject writes without freezing ordinary fields.
-        const fixed = (key, enumerable) => host.defineProperty(made, key, {
-          get: () => value[key], enumerable, configurable: false,
-        });
-        fixed('length', false);
-        for (let i = 0; i < value.length; i++) fixed(text(i), true);
-      }
       return made;
     };
   };
@@ -1050,16 +1041,6 @@ __uri.decodeURI = function (s) { return __host.uriDecode(s, ";/?:@&=+$,#"); };
         r#"(function () {
   const array = Array.isArray, frozen = Object.isFrozen, sealed = Object.isSealed, string = String;
   const names = Object.getOwnPropertyNames, symbols = Object.getOwnPropertySymbols;
-  // String wrappers implement their fixed data properties with getter-only
-  // slots. Reflection must expose the same data descriptor as primitive text.
-  const textProperty = (o, k) => {
-    if (typeof k !== 'string' && typeof k !== 'number') return undefined;
-    const slot = __host.entry(o, '\0value');
-    if (slot === undefined || typeof slot[1] !== 'string') return undefined;
-    const s = slot[1], index = +k;
-    if (k !== 'length' && !((index >>> 0) === index && index < s.length && string(index) === string(k))) return undefined;
-    return { value: s[k], writable: false, enumerable: k !== 'length', configurable: false };
-  };
   const keys = Object.keys, install = __host.defineProperty, Bad = TypeError;
   Object.defineProperty = function define(o, k, d) {
     const h = o['\0h'];
@@ -1068,13 +1049,7 @@ __uri.decodeURI = function (s) { return __host.uriDecode(s, ";/?:@&=+$,#"); };
       if (!h.defineProperty(o['\0t'], k, d)) throw new Bad("'defineProperty' on proxy: trap returned falsish");
       return o;
     }
-    const fixed = textProperty(o, k);
-    if (fixed === undefined) return install(o, k, d);
-    if ('get' in d || 'set' in d || d.configurable || d.writable ||
-        ('enumerable' in d && !!d.enumerable !== fixed.enumerable) || ('value' in d && d.value !== fixed.value)) {
-      throw new Bad('Cannot redefine property: ' + string(k));
-    }
-    return o;
+    return install(o, k, d);
   };
   const define = Object.defineProperty;
   Object.defineProperties = function (o, props) {
@@ -1094,10 +1069,11 @@ __uri.decodeURI = function (s) { return __host.uriDecode(s, ";/?:@&=+$,#"); };
       if (k === 'length' && (text || array(o))) return { value: o.length, writable: !text && !frozen(o), enumerable: false, configurable: false };
       return text && typeof k !== 'symbol' && o[k] !== undefined && string(o[k]).length === 1 ? { value: o[k], writable: false, enumerable: true, configurable: false } : undefined;
     }
+    if (entry.length === 4 && entry[2] === false) {
+      return { value: entry[1], writable: false, enumerable: entry[0], configurable: false };
+    }
     const plain = typeof o === 'function', configurable = plain || !sealed(o);
     if (entry.length >= 3) {
-      const fixed = textProperty(o, k);
-      if (fixed !== undefined) return fixed;
       return { get: entry[1], set: entry[2], enumerable: entry[0], configurable: configurable && entry.length === 3 };
     }
     return { value: entry[1], writable: plain || !frozen(o), enumerable: entry[0], configurable };

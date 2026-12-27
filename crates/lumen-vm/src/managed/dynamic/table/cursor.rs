@@ -44,6 +44,9 @@ pub enum Cursor {
     Buffer { items: Vec<Value>, next: usize },
     /// The keys of an object in the order of its language: index keys ascending, then the others.
     Ordered { source: Value, keys: Vec<Value>, next: usize, mode: Mode },
+    /// Fixed text positions, then a cursor over added fields. Stepping a position
+    /// never copies the snapshot of those fields or consults the object again.
+    TextFields { text: Value, next: usize, units: usize, mode: Mode, fields: Value },
     Done,
 }
 
@@ -71,6 +74,7 @@ impl Cursor {
             Self::Zipped { sources } => ([None; 4], sources.as_slice()),
             Self::Buffer { items, .. } => ([None; 4], items.as_slice()),
             Self::Ordered { source, keys, .. } => ([Some(source), None, None, None], keys.as_slice()),
+            Self::TextFields { text, fields, .. } => ([Some(text), Some(fields), None, None], &[]),
             Self::Range { .. } | Self::Done => ([None; 4], &[]),
         };
         trace(fixed.into_iter().flatten().chain(rest), from, limit, visitor)
@@ -510,17 +514,21 @@ impl Context {
 
     /// Snapshot names only. Release the table borrow before sorting keys or invoking a getter.
     pub(in crate::managed::dynamic) fn t_field_keys(&self, v: &Value, all: bool) -> Res<Vec<Value>> {
+        self.t_field_snapshot(v, all).map(|(keys, _)| keys)
+    }
+
+    fn t_field_snapshot(&self, v: &Value, all: bool) -> Res<(Vec<Value>, Option<Value>)> {
         let fields = v.collection_fields();
         let keys = fields.as_ref().unwrap_or(v).read_table(|t| {
             let mut keys = Vec::new();
             keys.try_reserve_exact(t.entries()).ok()?;
             if all { keys.extend(t.every_key().cloned()); } else { keys.extend(t.first_keys().cloned()); }
-            Some(keys)
+            Some((keys, t.text_elements().cloned()))
         });
         match keys {
             Some(Some(keys)) => Ok(keys),
             Some(None) => self.exhausted(),
-            None => Ok(Vec::new()),
+            None => Ok((Vec::new(), None)),
         }
     }
 
@@ -565,7 +573,7 @@ impl Context {
     pub(in crate::managed::dynamic) fn t_spread_slots(&self, target: &Value, source: &Value) -> bool {
         if source.same(target) || self.rules().has(Rules::NIL_REMOVES) { return false; }
         let copied = source.read_table(|t| {
-            if t.kind != abi::OBJECT || !t.map.is_empty() || !t.hidden.is_empty() || t.weak != 0
+            if t.kind != abi::OBJECT || t.flags & BOXED != 0 || !t.map.is_empty() || !t.hidden.is_empty() || t.weak != 0
                 || !t.keys.is_nil() || !t.items.is_empty() { return None; }
             let f = t.fixed.as_ref()?;
             if !f.shape.grows() || f.slots.is_empty() || f.slots.iter().any(|v| v.tag() == abi::HOLE) { return None; }
@@ -577,7 +585,7 @@ impl Context {
         let mut first = self.t_root(abi::OBJECT).and_then(|root| target.first_fields(root));
         let done = target.add_to_table(|t| {
             if t.kind != abi::OBJECT || !t.bare() || t.frozen() || !t.items.is_empty()
-                || t.flags & (READONLY | CLOSED | SEALED) != 0 || !t.hidden.is_empty()
+                || t.flags & (READONLY | CLOSED | SEALED | BOXED) != 0 || !t.hidden.is_empty()
                 || !t.keys.is_nil() || t.weak != 0
                 || t.fixed.as_ref().is_some_and(|f| !f.shape.grows() || !f.shape.names.is_empty()) { return None; }
             t.unnamed = false;
@@ -612,13 +620,14 @@ impl Context {
             Some(_) => self.t_define(target, &key, value, true),
             None => self.set(target, key, value),
         };
-        if source.is_text() && !super::super::text::is_symbol(source) {
-            for i in 0..self.text_units(source) {
+        let copy_units = |text: &Value| -> Res<()> {
+            for i in 0..self.text_units(text) {
                 let key = self.t_key(i, 0)?;
-                if !skip(&key) { write(key, self.text_at(source, i)?)?; }
+                if !skip(&key) { write(key, self.text_at(text, i)?)?; }
             }
-            return Ok(());
-        }
+            Ok(())
+        };
+        if super::super::library::is_plain_text(source) { return copy_units(source); }
         let kind = source.table_kind();
         let fields = match kind {
             Some(abi::OBJECT | abi::CLASS | abi::LIST) => Some(source.clone()),
@@ -628,11 +637,12 @@ impl Context {
         let view = self.typed_info(source).filter(|i| i.text_indices(self.rules()));
         #[cfg(feature = "aot-buffer")]
         let fields = if view.is_some() { self.typed_fields(source) } else { fields };
-        let names = match &fields {
-            Some(table) => self.t_field_keys(table, true)?,
-            None => Vec::new(),
+        let (names, text) = match &fields {
+            Some(table) => self.t_field_snapshot(table, true)?,
+            None => (Vec::new(), None),
         };
         let ordered = self.t_ordered_keys(&names)?;
+        if let Some(text) = text { copy_units(&text)?; }
         #[cfg(feature = "aot-buffer")]
         if let Some(info) = view {
             for i in 0..self.typed_count(&info) {
@@ -677,10 +687,16 @@ impl Context {
         let rules = self.rules();
         let mode = self.t_mode(kind, mode);
         if (kind == abi::OBJECT || kind == abi::CLASS) && rules.has(Rules::TEXT_KEYS) {
-            let shown = self.t_field_keys(v, false)?;
-            if let Some(keys) = self.t_ordered_keys(&shown)? {
-                return self.t_new_cursor(Cursor::Ordered { source: v.clone(), keys, next: 0, mode });
+            let (shown, text) = self.t_field_snapshot(v, false)?;
+            let ordered = self.t_ordered_keys(&shown)?;
+            let fields = |keys| self.t_new_cursor(Cursor::Ordered { source: v.clone(), keys, next: 0, mode });
+            if let Some(text) = text {
+                let keys = ordered.unwrap_or(shown);
+                let fields = if keys.is_empty() { Value::NIL } else { fields(keys)? };
+                let units = self.text_units(&text);
+                return self.t_new_cursor(Cursor::TextFields { text, next: 0, units, mode, fields });
             }
+            if let Some(keys) = ordered { return fields(keys); }
         }
         self.t_new_cursor(match kind {
             abi::LIST | abi::TUPLE => Cursor::Items { source: v.clone(), next: 0, mode },
@@ -699,8 +715,18 @@ impl Context {
         if !matches!(self.t_shape(v), Some((abi::OBJECT | abi::CLASS, _))) && v.collection_fields().is_none() {
             return super::super::library::drain(self, &self.iterate(v, 1)?);
         }
-        let all = self.t_field_keys(v, true)?;
-        Ok(self.t_ordered_keys(&all)?.unwrap_or(all))
+        let (mut all, text) = self.t_field_snapshot(v, true)?;
+        let Some(text) = text else { return Ok(self.t_ordered_keys(&all)?.unwrap_or(all)) };
+        // Length precedes any added string name, but follows all index names.
+        reserve_keys(self, &mut all, 1)?;
+        all.insert(0, self.new_text("length")?);
+        let names = self.t_ordered_keys(&all)?.unwrap_or(all);
+        let units = self.text_units(&text);
+        let mut keys = Vec::new();
+        reserve_keys(self, &mut keys, units.saturating_add(names.len()))?;
+        for i in 0..units { keys.push(self.t_key(i, 0)?); }
+        keys.extend(names);
+        Ok(keys)
     }
 
     /// An iterator over an object that only has an index hook: the global function `__sequence_iter` of the
@@ -1008,6 +1034,20 @@ impl Context {
                 let index = *next;
                 *next = index.saturating_add(1);
                 Ok(Some(Yield::Pair(Value::int(index), item)))
+            }
+            Cursor::TextFields { text, next, units, mode, fields } => {
+                if *next == *units {
+                    let item = if fields.is_nil() { None } else { self.t_step_any(fields)? };
+                    if item.is_none() { *cur = Cursor::Done; }
+                    return Ok(item);
+                }
+                let i = *next;
+                *next += 1;
+                Ok(Some(match *mode {
+                    Mode::Keys => Yield::One(self.t_key(i, 0)?),
+                    Mode::Values => Yield::One(self.text_at(text, i)?),
+                    Mode::Pairs => Yield::Pair(self.t_key(i, 0)?, self.text_at(text, i)?),
+                }))
             }
             Cursor::Ordered { source, keys, next, mode } => loop {
                 let Some(key) = keys.get(*next).cloned() else {

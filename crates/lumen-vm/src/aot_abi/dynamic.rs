@@ -1999,8 +1999,9 @@ intrinsics! {
     /// `(object, key, value)`: gives the object an entry of its own that enumeration skips. Raises TYPE
     /// when it has one already or takes no more fields.
     AddOwn = 619;
-    /// `(value)`: the object that a value stands for where only an object will do. Raises TYPE for
-    /// nil and null.
+    /// `(value[, prototype])`: the object that a value stands for where only an object will do.
+    /// A wrapper around text presents its units and length as fixed own properties.
+    /// Raises TYPE for nil and null.
     ToObject = 620;
     /// `(error)`: whether what a handler received is no error but the end of a suspended function that
     /// is being closed.
@@ -2015,7 +2016,8 @@ intrinsics! {
     DeclareFunction = 624;
     /// `(object, key)`: what the object itself has under `key`, without running a getter: a list of
     /// whether enumeration sees it and its value, or of that, its getter and its setter.
-    /// A non-configurable accessor adds a fourth element, false. NIL for an absent key.
+    /// A non-configurable accessor adds a fourth element, false. Fixed data adds false for
+    /// writable and false for configurable (a setter can never be false). NIL for an absent key.
     OwnEntry = 625;
     /// `(object, name)`: the field by the default procedure of FIELD_ROLES (members found on
     /// prototypes apply, `FieldRead` and the missing-field hook do not). Raises MISSING_FIELD.
