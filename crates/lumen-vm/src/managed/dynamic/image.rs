@@ -1034,6 +1034,17 @@ pub(super) mod tests {
             assert_eq!(ctx.text_of(ctx.constant(0)).unwrap().bytes(), bytes);
             assert_eq!(ctx.text_of(ctx.constant(1)).unwrap().bytes().len(), 8);
             assert!(!ctx.identical(ctx.constant(0), ctx.constant(1)));
+            for i in [0, 1] {
+                let text = ctx.constant(i);
+                let valid = ctx.intrinsic(Intrinsic::TextIsWellFormed, vec![text.clone()]).unwrap();
+                assert_eq!(valid.as_bool(), Some(i == 1));
+                let fixed = ctx.intrinsic(Intrinsic::TextToWellFormed, vec![text.clone()]).unwrap();
+                if i == 1 {
+                    assert!(ctx.identical(&fixed, text));
+                } else {
+                    assert_eq!(ctx.text_of(&fixed).unwrap().bytes(), "\u{fffd}".as_bytes());
+                }
+            }
         });
     }
 
