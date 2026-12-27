@@ -206,8 +206,10 @@ mod tests {
             out.extend(late.iter().filter(|l| l.at == pc).map(Late::op));
             out.push(op);
         });
+        // Check prunes the Nops that preserve positions during the join.
+        let rewritten = m.functions[0].code.iter().map(|i| i.op.clone()).collect();
         m.check().unwrap();
-        m.functions[0].code.iter().map(|i| i.op.clone()).collect()
+        rewritten
     }
 
     fn parts(ops: &[Op]) -> Vec<usize> {
