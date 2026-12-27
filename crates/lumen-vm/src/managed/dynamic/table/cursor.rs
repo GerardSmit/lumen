@@ -751,17 +751,25 @@ impl Context {
     /// Keys of an object when its language orders or hides some of them: index keys
     /// ascend first and keys starting with NUL are skipped.
     fn t_ordered_keys(&self, all: &[Value]) -> Res<Option<Vec<Value>>> {
+        // Most tables are already in order. Even converting a short key to
+        // Text just to inspect its bytes would allocate a buffer.
+        let Some(first) = all.iter().position(|k| !super::keys::ordinary_name(k)) else { return Ok(None) };
         let mut indexed: Vec<(u32, Value)> = Vec::new();
         let mut rest = Vec::new();
+        reserve_keys(self, &mut rest, first)?;
+        rest.extend(all[..first].iter().cloned());
         let mut changed = false;
-        for key in all.iter().cloned() {
-            let Some(text) = self.text_of(&key) else {
-                self.push(&mut rest, key)?;
-                continue;
+        for key in all[first..].iter().cloned() {
+            let index = if let Some(short) = super::super::Short::of(key.word()) {
+                if short.bytes().first() == Some(&0) { changed = true; continue; }
+                index_of(short.bytes())
+            } else if let Some(text) = self.text_of(&key) {
+                if !public_name(&text) { changed = true; continue; }
+                index_of(text.bytes())
+            } else {
+                None
             };
-            if !public_name(&text) {
-                changed = true;
-            } else if let Some(n) = index_of(text.bytes()) {
+            if let Some(n) = index {
                 changed = true;
                 self.push(&mut indexed, (n, key))?;
             } else {
@@ -886,16 +894,23 @@ impl Context {
     /// The caller tried t_quick first. An owned iterator keeps its source
     /// alive across callbacks and while replacing an exhausted cursor.
     fn t_step_other(&self, it: &Value) -> Res<Option<Yield>> {
-        let Some(mut cur) = on_cursor(it, |c| {
+        let Some(step) = on_cursor(it, |c| {
+            if let Cursor::Ordered { source, next, mode, .. } = c {
+                return Err((source.clone(), *next, *mode));
+            }
             // Exhausted snapshots need no copy to release their contents.
-            if matches!(c, Cursor::Pairs { .. } | Cursor::Buffer { .. }) { return core::mem::replace(c, Cursor::Done); }
+            if matches!(c, Cursor::Pairs { .. } | Cursor::Buffer { .. }) { return Ok(core::mem::replace(c, Cursor::Done)); }
             // Matching cannot call the program. Move the prepared subject out
             // across allocations instead of copying it at every step.
             #[cfg(feature = "aot-regex")]
-            if matches!(c, Cursor::Matches(_)) { return core::mem::replace(c, Cursor::Done); }
-            c.clone()
+            if matches!(c, Cursor::Matches(_)) { return Ok(core::mem::replace(c, Cursor::Done)); }
+            Ok(c.clone())
         }) else {
             return self.t_non_cursor(it).map(|v| v.map(Yield::One));
+        };
+        let mut cur = match step {
+            Ok(cur) => cur,
+            Err((source, next, mode)) => return self.t_step_ordered(it, source, next, mode),
         };
         let step = self.t_step_cursor(&mut cur);
         if let (Cursor::Hooked { object, .. }, Err(_) | Ok(None)) = (&cur, &step) {
@@ -916,6 +931,33 @@ impl Context {
         if value.tag() != abi::HOLE { return Ok(value); }
         if !self.rules().has(Rules::SPARSE_LISTS) { return Ok(Value::NIL); }
         self.get(list, &super::super::library::index_out(self, position))
+    }
+
+    /// Keep the snapshot in its owner. Only a single key crosses a lookup
+    /// or getter, with no outstanding borrow. Commit the position on success.
+    fn t_step_ordered(&self, it: &Value, source: Value, mut next: usize, mode: Mode) -> Res<Option<Yield>> {
+        loop {
+            let key = on_cursor(it, |c| match c {
+                Cursor::Ordered { keys, .. } => keys.get(next).cloned(),
+                _ => None,
+            }).flatten();
+            let Some(key) = key else {
+                drop(on_cursor(it, |c| core::mem::replace(c, Cursor::Done)));
+                return Ok(None);
+            };
+            next += 1;
+            if !self.has_own(&source, &key)? { continue; }
+            let item = match mode {
+                Mode::Keys => Yield::One(key),
+                Mode::Values => Yield::One(self.field(&source, &key)?),
+                Mode::Pairs => {
+                    let value = self.field(&source, &key)?;
+                    Yield::Pair(key, value)
+                }
+            };
+            let _ = on_cursor(it, |c| if let Cursor::Ordered { next: at, .. } = c { *at = next; });
+            return Ok(Some(item));
+        }
     }
 
     fn t_step_cursor(&self, cur: &mut Cursor) -> Res<Option<Yield>> {
@@ -1077,18 +1119,7 @@ impl Context {
                     Mode::Pairs => Yield::Pair(self.t_key(i, 0)?, self.text_at(text, i)?),
                 }))
             }
-            Cursor::Ordered { source, keys, next, mode } => loop {
-                let Some(key) = keys.get(*next).cloned() else {
-                    *cur = Cursor::Done;
-                    return Ok(None);
-                };
-                *next += 1;
-                // Listing a key must never invoke its getter.
-                if !self.has_own(source, &key)? { continue; }
-                if *mode == Mode::Keys { return Ok(Some(Yield::One(key))); }
-                let value = self.field(source, &key)?;
-                return Ok(Some(if *mode == Mode::Pairs { Yield::Pair(key, value) } else { Yield::One(value) }));
-            },
+            Cursor::Ordered { .. } => unreachable!("ordered keys stay in the iterator"),
             Cursor::Done => Ok(None),
         }
     }
@@ -1754,6 +1785,31 @@ mod tests {
             assert_eq!(ctx.t_next_reg(r, 1, 3).unwrap().unwrap().as_index(), Some(3));
             assert_eq!(ctx.advance(&it).unwrap().unwrap().as_index(), Some(7));
         }));
+    }
+
+    #[test]
+    fn ordered_steps_keep_one_key_snapshot_and_read_the_current_values() {
+        with_names(Rules::TEXT_KEYS.with(Rules::FIELDS_ARE_KEYS), &["name", "23", "7", "new", "\0hidden"], |ctx| {
+            let object = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            for i in [0, 1, 2, 4] { ctx.set_field(&object, ctx.constant(i), Value::int(i as i64)).unwrap(); }
+            let it = ctx.iterate_own(&object, 2).unwrap();
+            let buffer = || on_cursor(&it, |c| match c {
+                Cursor::Ordered { keys, .. } => keys.as_ptr(),
+                _ => panic!(),
+            }).unwrap();
+            let original = buffer();
+            let Some(Yield::Pair(first, _)) = ctx.t_step_any(&it).unwrap() else { panic!() };
+            assert!(ctx.identical(&first, ctx.constant(2)));
+            assert_eq!(buffer(), original);
+            assert!(ctx.t_remove_own(&object, ctx.constant(1)).unwrap());
+            ctx.set_field(&object, ctx.constant(0), Value::int(42)).unwrap();
+            ctx.set_field(&object, ctx.constant(3), Value::int(1)).unwrap();
+            let Some(Yield::Pair(second, value)) = ctx.t_step_any(&it).unwrap() else { panic!() };
+            assert!(ctx.identical(&second, ctx.constant(0)));
+            assert_eq!(value.as_index(), Some(42));
+            assert_eq!(buffer(), original);
+            assert!(ctx.t_step_any(&it).unwrap().is_none());
+        });
     }
 
     #[test]
