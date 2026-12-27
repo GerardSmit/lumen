@@ -28,6 +28,18 @@ const error = new TypeError('bad');
 TypeError.prototype.extra = 3;
 console.log([names(error), error.name, error.message].join('|'));
 
+// Installing the built-in fields must not consult a descriptor supplied by the program.
+Object.defineProperty(Object.prototype, 'get', { configurable: true, get() { throw 1; } });
+try {
+    let reads = 0;
+    const cause = {};
+    const e = new Error('failed', { get cause() { ++reads; return cause; } });
+    if (reads !== 1 || e.message !== 'failed' || e.cause !== cause || Object.keys(e).length !== 0
+        || !Object.hasOwn(e, 'message') || !Object.hasOwn(e, 'cause')) throw 2;
+} finally {
+    delete Object.prototype.get;
+}
+
 const date = new Date(42);
 console.log([names(date), Object.keys(Date.prototype).length, date.getTime()].join('|'));
 Date.prototype.format = function () { return this.getTime(); };

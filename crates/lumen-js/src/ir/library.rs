@@ -104,7 +104,7 @@ pub(super) fn globals() -> Vec<(String, Global)> {
             native("defineProperty", I::DefineProperty), native("flags", I::ObjectFlags), native("entry", I::OwnEntry), native("jsonParse", I::JsonParse), native("jsonStringify", I::JsonStringify), native("keys", I::ObjectKeys), native("values", I::ObjectValues), native("entries", I::ObjectEntries),
             native("steps", I::ListValues), native("stepPairs", I::MapEntries), native("step", I::IteratorNext), native("watch", I::WatchMember),
             native("getProto", I::GetMetatable), native("setProto", I::SetMetatable), native("toObject", I::ToObject), native("rget", I::GetAttribute), native("rset", I::TrySetAttribute),
-            native("functionSource", I::FunctionSource), native("radix", I::NumberToRadix),
+            native("functionSource", I::FunctionSource), native("radix", I::NumberToRadix), native("addOwn", I::AddOwn),
             native("bind", I::Bind), native("padStart", I::TextPadStart), native("exec", I::PatternExec),
             native("lower", I::TextLower), native("unit", I::TextUnitAt), native("listSlice", I::ListSlice), native("textSlice", I::TextSlice),
             native("then", I::PromiseThen), native("mapGet", I::MapGet), native("mapSet", I::MapSet), native("setAdd", I::SetAdd),
@@ -403,9 +403,11 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
   Error.prototype = {};
   hidden(Error.prototype, 'message', '');
   hidden(Error.prototype, 'toString', function () { return this.message === '' ? this.name : this.name + ': ' + this.message; });
+  // These are fresh own data properties. Building and reading a descriptor would also
+  // consult inherited properties on a descriptor object after the program has started.
   Error.prototype['\0init'] = function (message, options) {
-    if (message !== undefined) hidden(this, 'message', text(message));
-    if (options !== undefined && options !== null && typeof options === 'object' && 'cause' in options) hidden(this, 'cause', options.cause);
+    if (message !== undefined) __host.addOwn(this, 'message', text(message));
+    if (options !== undefined && options !== null && typeof options === 'object' && 'cause' in options) __host.addOwn(this, 'cause', options.cause);
   };
   const error = (kind, name) => {
     if (kind !== Error) kind.prototype = Object.create(Error.prototype);
