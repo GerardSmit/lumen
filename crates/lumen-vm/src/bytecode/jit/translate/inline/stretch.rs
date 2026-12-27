@@ -101,12 +101,19 @@ impl Now {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Reason {
+    Guard,
+    Declined,
+    Poll,
+}
+
 /// What a failed guard is put down to: the fields of a [`Miss`] by those names.
 struct Cause {
     spot: Spot,
     another_way: Rc<Cell<bool>>,
     way: Option<(*const Cell<Sample>, bool)>,
-    polls: bool,
+    reason: Reason,
 }
 
 /// The failed guards of one instruction of a stretch.
@@ -122,8 +129,7 @@ pub(super) struct Miss {
     /// The guard is of a way a branch never went: the branch's sample, which the code keeps, and
     /// whether the way is its jump.
     way: Option<(*const Cell<Sample>, bool)>,
-    /// No guard: a loop polls.
-    polls: bool,
+    reason: Reason,
     code: Rc<Misses>,
 }
 
@@ -344,8 +350,8 @@ impl Stretching {
     }
 
     /// What a guard of the instruction evaluated that fails is put down to.
-    fn cause(&self, way: Option<(*const Cell<Sample>, bool)>, polls: bool) -> Cause {
-        Cause { spot: self.now.spot.clone(), another_way: self.now.another_way.clone(), way, polls }
+    fn cause(&self, way: Option<(*const Cell<Sample>, bool)>, reason: Reason) -> Cause {
+        Cause { spot: self.now.spot.clone(), another_way: self.now.another_way.clone(), way, reason }
     }
 
     /// How much there is of what evaluation adds to, for [`Stretching::back_to`].
@@ -399,6 +405,17 @@ impl Stretching {
 }
 
 impl Miss {
+    pub(super) fn taken<L: Lang>(&self, th: &mut crate::bytecode::Thread<L>) {
+        if let Some(counts) = &mut th.jit.exits {
+            let what = match self.reason {
+                Reason::Guard => "guard",
+                Reason::Declined => "declined",
+                Reason::Poll => "poll",
+            };
+            counts.note(&self.spot.home, || self.spot.name.clone(), self.spot.pc, what);
+        }
+    }
+
     /// What all the failures cost, in code of a function of `words` words.
     fn loss(&self, words: usize) -> u64 {
         self.lost.get() + self.count.get() as u64 * Self::cost(words) / self.most.max(1) as u64
@@ -414,7 +431,7 @@ impl Miss {
     pub(super) fn left<L: Lang>(&self, lang: &mut L, th: &mut crate::bytecode::Thread<L>, pc: usize) {
         // SAFETY: the code that runs keeps its prototype.
         let p = unsafe { &*(self.code.of.get() as *const Proto<L>) };
-        if self.polls {
+        if self.is_poll() {
             crate::bytecode::jit::polled(lang, th, p, pc);
             return;
         }
@@ -425,13 +442,13 @@ impl Miss {
 
     /// Whether the guard only polls.
     pub(super) fn is_poll(&self) -> bool {
-        self.polls
+        self.reason == Reason::Poll
     }
 
     /// [`Miss::left`] in the code of the function `func` that is entered on words, whose rest took the
     /// interpreter `ns` nanoseconds.
     pub(super) fn left_on_words<L: Lang>(&self, lang: &mut L, func: &L::Value, ns: u64) {
-        if self.polls {
+        if self.is_poll() {
             return;
         }
         let Callee::Closure(c) = L::callee(func) else { return };
@@ -456,6 +473,20 @@ impl Miss {
 }
 
 impl Misses {
+    fn site(self: &Rc<Self>, cause: Cause, most: u32) -> Rc<Miss> {
+        let Cause { spot, another_way, way, reason } = cause;
+        let code = if reason == Reason::Poll {
+            Rc::new(Misses { of: self.of.clone(), told: Cell::new(true), ..Misses::default() })
+        } else {
+            self.clone()
+        };
+        let miss = Rc::new(Miss { count: Cell::new(0), most, spot, lost: Cell::new(0), another_way, way, reason, code });
+        if !miss.is_poll() {
+            self.sites.borrow_mut().push(Rc::downgrade(&miss));
+        }
+        miss
+    }
+
     /// The guards that fail too much for the code of a function of `words` words. `asked`: at least the
     /// one that fails most.
     fn failing(&self, words: usize, asked: bool) -> impl Iterator<Item = Rc<Miss>> {
@@ -496,6 +527,27 @@ impl Misses {
         }
         all
     }
+}
+
+#[test]
+fn repeated_handoffs_wear_the_instruction_but_polls_do_not() {
+    let code = Rc::new(Misses::default());
+    let home = Arc::new(Home::default());
+    let site = |pc, reason| code.site(Cause {
+        spot: Spot { home: home.clone(), pc, ..Spot::default() },
+        another_way: Rc::default(),
+        way: None,
+        reason,
+    }, 8);
+    let declined = site(11, Reason::Declined);
+    let poll = site(12, Reason::Poll);
+    for m in [&declined, &poll] {
+        m.lost.set(20 * AGAIN_WORD);
+    }
+    assert!(Rc::ptr_eq(&declined.code, &code));
+    assert!(poll.is_poll());
+    code.learn(20, true, true);
+    assert_eq!(&*home.worn(), &[(11, TRIES as u8)]);
 }
 
 /// Failures of code entered on words it takes at least to compile it again.
@@ -1015,7 +1067,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         }
         let b = self.fb.create_block();
         self.stretch.now.bails.push((point, b));
-        let cause = self.stretch.cause(None, false);
+        let cause = self.stretch.cause(None, Reason::Guard);
         self.stretch.blamed.push((b, point, cause));
         b
     }
@@ -1032,7 +1084,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         let sample = body.q.jit.cell(at + i.len as usize - 1).filter(|_| self.stretch.on);
         let Some(sample) = sample else { return body.bail.get() };
         let b = self.fb.create_block();
-        let cause = self.stretch.cause(Some((sample, jumped)), false);
+        let cause = self.stretch.cause(Some((sample, jumped)), Reason::Guard);
         self.stretch.blamed.push((b, s.point, cause));
         b
     }
@@ -1044,33 +1096,33 @@ impl<L: Lang> Tr<'_, '_, L> {
             return body.bail.get();
         }
         let b = self.fb.create_block();
-        let mut cause = self.stretch.cause(None, false);
+        let mut cause = self.stretch.cause(None, Reason::Guard);
         (cause.spot.pc, cause.spot.level) = (ALL_WAYS, 0);
         self.stretch.blamed.push((b, s.point, cause));
         b
     }
 
-    /// The block to go to in state `s` when the interpreter is to go on, which is no fault of the
-    /// instruction evaluated.
+    /// A helper can decline for a transient reason, but a repeated handoff costs as much as
+    /// any failed guard. Charge it to the instruction that chose the helper.
     pub(super) fn idle_way(&mut self, s: &State) -> Block {
+        self.leave_way(s, Reason::Declined)
+    }
+
+    /// A loop polling for work must not wear out its header.
+    pub(super) fn poll_way(&mut self, s: &State) -> Block {
+        self.leave_way(s, Reason::Poll)
+    }
+
+    fn leave_way(&mut self, s: &State, reason: Reason) -> Block {
         let b = self.fb.create_block();
-        let cause = self.stretch.cause(None, true);
+        let cause = self.stretch.cause(None, reason);
         self.stretch.blamed.push((b, s.point, cause));
         b
     }
 
     /// What counts the guards that fail for `cause`.
     fn miss(&mut self, cause: Cause) -> *const Miss {
-        let Cause { spot, another_way, way, polls } = cause;
-        let code = if polls {
-            Rc::new(Misses { of: Cell::new(self.p.at() as usize), told: Cell::new(true), ..Misses::default() })
-        } else {
-            self.stretch.misses.clone()
-        };
-        let miss = Rc::new(Miss { count: Cell::new(0), most: self.stretch.most, spot, lost: Cell::new(0), another_way, way, polls, code });
-        if !polls {
-            self.stretch.misses.sites.borrow_mut().push(Rc::downgrade(&miss));
-        }
+        let miss = self.stretch.misses.site(cause, self.stretch.most);
         let at = Rc::as_ptr(&miss);
         self.pins.push(miss);
         at

@@ -344,7 +344,7 @@ impl<L: Lang> Frozen<L> {
             code: Lent(&*fixed.code),
             fixed,
             consts: Lent(&*p.consts),
-            name: if super::log_enabled() || super::dump_target().is_some() { p.label().into() } else { Arc::default() },
+            name: if super::log_enabled() || super::log_wanted().2 || super::dump_target().is_some() { p.label().into() } else { Arc::default() },
             worn: home.worn(),
             home,
             nparams: p.nparams,

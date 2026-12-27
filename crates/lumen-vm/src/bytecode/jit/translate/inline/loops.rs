@@ -697,7 +697,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             n
         });
         let on = self.fb.create_block();
-        let away = self.idle_way(at);
+        let away = self.poll_way(at);
         match left.filter(|_| self.on_words.entered && run.is_none()) {
             Some(n) => {
                 left = Some(self.fb.append_block_param(on, Type::I64));

@@ -236,6 +236,9 @@ unsafe fn call<L: Lang>(lang: &mut L, th: &mut Thread<L>, site: &CallSite, given
     }
     let (func, nargs, pc) = (first + 1, given.len() - 2, site.call.pc as usize);
     let leaf = (L::MATH || L::NATIVE_LEAVES) && matches!(L::callee(&th.stack[func]), Callee::Native | Callee::Other);
+    if let Some(counts) = &mut th.jit.exits {
+        counts.helper(&*p, pc, if leaf { "native" } else { "call" });
+    }
     let r = if leaf && builtin(lang, th, &*p, pc, func, nargs, 1) {
         Ok(())
     } else {

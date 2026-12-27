@@ -48,6 +48,7 @@ pub mod llvm;
 mod analyze;
 mod caches;
 mod emit;
+mod exits;
 mod frozen;
 mod helpers;
 mod hint;
@@ -2445,6 +2446,7 @@ pub(super) struct Slab<L: Lang> {
     room: Vec<L::Value>,
     /// The turns that loops of natives over a callback made since it was cleared.
     pub(super) turns: Cell<u32>,
+    exits: Option<Box<exits::Counts>>,
     /// What enters a function on words that are in memory, by the number of its parameters ([`words::Given`]).
     given: [Option<words::Given<L>>; words::MOST_ARGS + 1],
 }
@@ -2470,6 +2472,7 @@ impl<L: Lang> Default for Slab<L> {
             above: 0,
             room: Vec::new(),
             turns: Cell::new(0),
+            exits: log_wanted().2.then(Box::default),
             given: Default::default(),
         }
     }
@@ -3730,11 +3733,15 @@ impl ProtoJit {
     }
 }
 
-/// Whether `LUMEN_VM_JIT_LOG` asks for the log, and whether for where code goes: `units` is that alone,
-/// which hardly takes time from what a profiler measures.
-fn log_wanted() -> (bool, bool) {
-    static ON: OnceLock<(bool, bool)> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LUMEN_VM_JIT_LOG").map_or((false, false), |v| (v != "units", true)))
+/// `LUMEN_VM_JIT_LOG`: the ordinary log, where code goes (`units` for that alone), or only
+/// counts of exits and interpreter helpers by instruction (`exits`).
+fn log_wanted() -> (bool, bool, bool) {
+    static ON: OnceLock<(bool, bool, bool)> = OnceLock::new();
+    *ON.get_or_init(|| match std::env::var_os("LUMEN_VM_JIT_LOG") {
+        None => (false, false, false),
+        Some(v) if v == "exits" => (false, false, true),
+        Some(v) => (v != "units", true, false),
+    })
 }
 
 fn log_enabled() -> bool {
@@ -4224,6 +4231,12 @@ pub(super) fn left<L: Lang>(
 ) -> Outcome<L::Value> {
     let pc = exit_pc(word);
     let kind = exit_kind(word);
+    // A rebuilt frame was counted at the instruction that left, which may be in an inlined callee.
+    if let Some(counts) = &mut th.jit.exits {
+        if !th.jit.rebuilt {
+            counts.left(th.frames.last().expect("native frame").proto(), pc, kind);
+        }
+    }
     if std::mem::take(&mut th.jit.rebuilt) && kind == EXIT_RESUME {
         th.frames.last_mut().expect("the frames made last").pc = pc as u32;
         if L::BRANCH_FEEDBACK {
