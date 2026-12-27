@@ -2,7 +2,7 @@
 //! behind it. So a closure is one slot, which compiled code fills itself from an image of another closure with as
 //! many captures (see [`abi::CallStack::closures`]). Only more captures than [`abi::CLOSURE_CAPTURES`] have a
 //! vector of their own.
-use super::births::Part;
+use super::births::{image_of, Image};
 use super::placed::{class_for, FIELDS_AT};
 use super::*;
 use core::mem::{align_of, offset_of, size_of, MaybeUninit};
@@ -145,13 +145,13 @@ impl Context {
         if cfg!(not(target_pointer_width = "64")) || cfg!(feature = "aot-observe") || count > MOST { return; }
         let mut closures = self.state().closures.borrow_mut();
         if closures.has(count) { return; }
-        let Some(parts) = t_image(made, count) else { return };
-        if closures.keep(count, MOST + 1, self.limits.0, made, parts, FIELDS_AT) { self.state().activations.set_closures(closures.records()); }
+        let Some(image) = t_image(made, count) else { return };
+        if closures.keep(count, MOST + 1, self.limits.0, made, image, FIELDS_AT) { self.state().activations.set_closures(closures.records()); }
     }
 }
 
 /// The image of the slot of `closure`, which has `count` captures that are NIL. None if it holds anything.
-fn t_image(closure: &Value, count: usize) -> Option<Vec<Part>> {
+fn t_image(closure: &Value, count: usize) -> Option<Image> {
     let slot = closure.handle()?.cast::<u8>();
     let start = slot as usize;
     let mut moved = [abi::VIEW_OFFSET as usize; 4];
@@ -173,19 +173,8 @@ fn t_image(closure: &Value, count: usize) -> Option<Vec<Part>> {
     }
     // SAFETY: the counts of the object are a word at its start.
     if unsafe { slot.cast::<u64>().read() }.to_le() != 1 | 1 << 32 { return None; }
-    let mut parts = Vec::new();
-    parts.try_reserve_exact(bytes(count) / 8).ok()?;
-    for at in (0..bytes(count)).step_by(8) {
-        // SAFETY: a part of the slot, and what is no value in it is only copied.
-        let word = unsafe { slot.add(at).cast::<MaybeUninit<u64>>().read() };
-        parts.push(if moved.contains(&at) {
-            // SAFETY: an address, which is there.
-            Part { word: MaybeUninit::new(unsafe { word.assume_init() }.wrapping_sub(start as u64)), base: u64::MAX }
-        } else {
-            Part { word, base: 0 }
-        });
-    }
-    Some(parts)
+    // SAFETY: what the function uses of the slot, and nothing else knows of the closure.
+    unsafe { image_of(slot, FIELDS_AT, bytes(count) - FIELDS_AT, &moved) }
 }
 
 #[cfg(test)]
@@ -262,14 +251,7 @@ mod tests {
             for count in [0, 1, MOST] {
                 let make = || ctx.new_function(5, count, ExtrasBox::default()).unwrap();
                 let (one, other) = (make(), make());
-                let parts = t_image(&one, count).unwrap();
-                assert_eq!(parts.iter().filter(|p| p.base != 0).count(), if count == 0 { 2 } else { 4 });
-                let start = place(&other);
-                for (n, part) in parts.iter().enumerate().filter(|(_, p)| p.base != 0) {
-                    // SAFETY: a word of the other closure, which is an address in both.
-                    let (there, word) = unsafe { (((start + n * 8) as *const u64).read(), part.word.assume_init()) };
-                    assert_eq!(word.wrapping_add(start as u64), there);
-                }
+                assert_eq!(super::super::births::tests::moved(&t_image(&one, count).unwrap(), &other), if count == 0 { 2 } else { 4 });
                 assert!(t_image(&one, count + 1).is_none());
                 let _second = one.clone();
                 assert!(t_image(&one, count).is_none());

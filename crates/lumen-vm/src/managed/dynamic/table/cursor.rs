@@ -604,7 +604,7 @@ impl Context {
         let Some((shape, count)) = copied else { return false };
         let address = shape.address();
         let mut first = self.t_root(abi::OBJECT).and_then(|root| target.first_fields(root));
-        let done = target.add_to_table(|t| {
+        let done = target.add_to_table(None, |t| {
             if t.kind != abi::OBJECT || !t.bare() || t.frozen() || !t.items.is_empty()
                 || t.flags & (READONLY | CLOSED | SEALED | BOXED) != 0 || !t.hidden.is_empty()
                 || !t.keys.is_nil() || t.weak != 0

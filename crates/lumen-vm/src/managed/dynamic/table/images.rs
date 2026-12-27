@@ -1,40 +1,40 @@
 //! Images of objects by number, from which compiled code makes others like them in free slots of the heap (see
 //! [`abi::Birth`]): of closures, by how many captures they have, and of the records that a program writes with the
 //! same names, by the number that the compiler gave those names.
-use super::births::{marks, t_image, Part};
+use super::births::{marks, t_image, Image};
 use super::*;
 use core::mem::ManuallyDrop;
 
 #[derive(Default)]
-pub(in crate::managed::dynamic) struct Images { records: Vec<abi::Birth>, parts: Vec<Vec<Part>> }
+pub(in crate::managed::dynamic) struct Images { records: Vec<abi::Birth>, images: Vec<Image> }
 
 impl Images {
     pub(super) fn has(&self, n: usize) -> bool { self.records.get(n).is_some_and(|r| r.image != 0) }
 
     pub(super) fn records(&self) -> &[abi::Birth] { &self.records }
 
-    /// Keep `parts` at `n`, the image of `object`, whose words past [`abi::Birth::HEAD`] lie at the offset `at` of
+    /// Keep `image` at `n`, that of `object`, whose words past [`abi::Birth::HEAD`] lie at the offset `at` of
     /// its slot. There are at least `room` records after that. Whether it was kept.
-    pub(super) fn keep(&mut self, n: usize, room: usize, most: u32, object: &Value, parts: Vec<Part>, at: usize) -> bool {
+    pub(super) fn keep(&mut self, n: usize, room: usize, most: u32, object: &Value, image: Image, at: usize) -> bool {
         let Some(handle) = object.handle() else { return false };
         // SAFETY: the value counts an owner of the object, and this handle counts none.
         let source = Gc::slot_source(&ManuallyDrop::new(unsafe { Gc::from_raw(handle) }));
         if source.free == 0 || source.link != abi::VIEW_OFFSET as i32 { return false; }
         let more = room.max(n + 1).saturating_sub(self.records.len());
-        if self.records.try_reserve(more).is_err() || self.parts.try_reserve(more).is_err() { return false; }
+        if self.records.try_reserve(more).is_err() || self.images.try_reserve(more).is_err() { return false; }
         for _ in 0..more {
             self.records.push(abi::Birth::default());
-            self.parts.push(Vec::new());
+            self.images.push(Image::new());
         }
         let (marks, mark_bits, line) = marks(&source);
         let (chunk, used_at) = source.used.unwrap_or((0, 0));
         self.records[n] = abi::Birth {
-            image: parts.as_ptr() as usize as u64, at: at as u32, rest: parts.len() as u32 - abi::Birth::HEAD, line,
+            image: image.as_ptr() as usize as u64, at: at as u32, rest: image.len() as u32 - abi::Birth::MOVED - abi::Birth::HEAD, line,
             free: source.free as u64, left: source.left as u64, due: source.due as u64, most: u64::from(most),
             marks: marks as u64, mark_bits: mark_bits as u64, chunk: chunk as u64, used_at: used_at as u64,
             ..abi::Birth::default()
         };
-        self.parts[n] = parts;
+        self.images[n] = image;
         true
     }
 }
@@ -102,8 +102,8 @@ impl Context {
         if cfg!(not(target_pointer_width = "64")) || cfg!(feature = "aot-observe") || n >= abi::LITERALS as usize { return; }
         let mut images = self.state().literals.borrow_mut();
         if images.has(n) || made.read_table(|t| t.proto.is_nil()) != Some(true) { return; }
-        let Some((parts, at)) = t_image(made, count) else { return };
-        if images.keep(n, 0, self.limits.0, made, parts, at) { self.state().activations.set_literals(images.records()); }
+        let Some((image, at)) = t_image(made, count) else { return };
+        if images.keep(n, 0, self.limits.0, made, image, at) { self.state().activations.set_literals(images.records()); }
     }
 }
 
@@ -137,7 +137,8 @@ mod tests {
             let more = |v: &Value| [LAYOUT.elements, LAYOUT.entries, LAYOUT.rest].map(|at| behind(v, at) != 0);
             assert_eq!(more(&on), [false; 3]);
             ctx.t_set_prototype(&on, proto.clone()).unwrap();
-            assert_eq!((behind(&on, LAYOUT.proto) as u32, behind(&on, LAYOUT.proto + abi::BITS_OFFSET)), (abi::REF, proto.word().bits));
+            let at = core::mem::offset_of!(Table, proto) as u32;
+            assert_eq!((behind(&on, at) as u32, behind(&on, at + abi::BITS_OFFSET)), (abi::REF, proto.word().bits));
             on.with_table(|t| t.weak = WEAK_KEYS).unwrap();
             assert_eq!(more(&on), [false, false, true]);
             assert!(more(&ctx.new_list(abi::LIST, vec![Value::int(1)]).unwrap())[0]);

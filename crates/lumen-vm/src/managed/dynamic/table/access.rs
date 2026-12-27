@@ -332,7 +332,7 @@ impl Context {
     }
 
     pub(super) fn t_call_getter(&self, on: &Value, getter: &Value) -> Res<Value> {
-        if getter.is_nil() { return self.raise(abi::MISSING_FIELD); }
+        if getter.is_nil() { return if self.rules().has(Rules::MISSING_THROWS) { self.raise(abi::MISSING_FIELD) } else { Ok(Value::NIL) }; }
         self.call_value(getter, vec![on.clone()])
     }
 
@@ -1215,7 +1215,7 @@ impl Context {
         }
         let Some(me) = on.handle() else { return self.raise(abi::TYPE) };
         if let Some((_, hint)) = self.name_hint(key).filter(|_| !removes) {
-            match on.with_table(|t| t.replace_at(hint.field.get() as usize, key, value)) {
+            match on.with_entry(|| Some(hint.hash), |t| t.replace_at(hint.field.get() as usize, key, value)) {
                 None => return self.raise(abi::TYPE),
                 Some(Ok(old)) => { drop(old); return Ok(()); }
                 Some(Err(v)) => value = v,
@@ -1245,7 +1245,7 @@ impl Context {
         }
         let key = stored.as_ref().unwrap_or(key);
         let prop = (!removes).then(|| Prop::Plain(value));
-        let old = on.with_table(|t| match prop {
+        let old = on.with_entry(|| (key.is_text() && stored.is_none()).then_some(hash), |t| match prop {
             None => t.take(hash, |k| self.t_same(me, k, key)).map_or(Old::Nothing, Old::Entry),
             Some(p) => t.put(hash, key, p, |k| self.t_same(me, k, key)),
         });
@@ -1274,7 +1274,7 @@ impl Context {
             None => None,
         };
         let mut value = Some(value);
-        let grown = on.with_table(|t| {
+        let grown = on.with_entry(|| Some(hash), |t| {
             if let Some(f) = spare { t.use_fixed(f); }
             match t.grow(key, hash, value.take()?) {
                 Ok(()) => Some(()),
@@ -1406,7 +1406,7 @@ impl Context {
         if !name.is_text() || value.tag() == abi::HOLE
             || value.is_nil() && self.rules().has(Rules::NIL_REMOVES) { return Err(value); }
         let mut value = Some(value);
-        let slot = on.add_to_table(|t| {
+        let slot = on.add_to_table(Some(hint.hash), |t| {
             if t.kind != abi::OBJECT || t.frozen() || !t.map.is_empty() || !t.hidden.is_empty()
                 || t.flags & (READONLY | SEALED | CLOSED | BOXED) != 0 || !t.keys.is_nil() || t.weak != 0 { return None; }
             let f = t.fixed.as_mut()?;
@@ -1520,7 +1520,7 @@ impl Context {
         // values compiled code may have replaced since: those need a watched table.
         if held == 0 || shared || !absent && t.flags & WATCHED == 0 {
             let next = self.next_version()?;
-            if !absent { t.flags |= WATCHED; }
+            if !absent { t.watch(Some(&[])); }
             t.expose();
             t.direct.own_native = next;
         }
@@ -1572,7 +1572,7 @@ impl Context {
         };
         // An own field holds for this receiver alone, which only a class is kept as.
         if hops > 0 || on.table_kind() == Some(abi::CLASS) {
-            self.keep_method(site, on, &function, true, |l| if through_hooks { l.t_watch_lookup(on, hops) } else { l.t_watch_classes(on) });
+            self.keep_method(site, on, &function, true, name, |l, names| if through_hooks { l.t_watch_lookup(on, hops, names) } else { l.t_watch_classes(on, names) });
         }
         Some(function)
     }
@@ -1594,7 +1594,7 @@ impl Context {
         })??;
         hint.field.set(at as u32);
         if value.tag() == abi::HOLE { return None; }
-        self.keep_record(site, on, &Value::NIL, false, at as u32 + 1, |l| l.t_watch_classes(on));
+        self.keep_record(site, on, &Value::NIL, false, at as u32 + 1, name, |l, names| l.t_watch_classes(on, names));
         Some(value)
     }
 
@@ -1617,7 +1617,7 @@ impl Context {
         if rules.has(Rules::PROTOTYPE_FIELD) {
             let shadow = self.t_walk_from(on, |holder| {
                 if self.t_own_prop(holder, name, hash).is_some() { return Ok(Some(())); }
-                watch_table(holder);
+                watch_table(holder, Some(&[hash, self.hook_name(Hook::GetMissing)]));
                 Ok(None)
             }).ok()?;
             if shadow.is_some() { return None; }
@@ -1652,7 +1652,7 @@ impl Context {
         if !table::library_shape(shape, keys) { return None; }
         let id = self.t_method_word(on, name).ok()?.filter(|word| word & abi::PROPERTY == 0)?;
         let method = Value::native_method(id);
-        self.keep_method(site, on, &method, true, |_| true);
+        self.keep_method(site, on, &method, true, name, |_, _| true);
         Some(method)
     }
 
@@ -1673,7 +1673,8 @@ impl Context {
         let ViewKey::Name(key) = self.t_view_key(on, &mut info, name).ok()? else { return None };
         let word = self.t_method_word(on, &key).ok()??;
         if !takes(word) || self.t_view_inherited(&info, &key).ok()?.is_some() { return None; }
-        self.t_walk(&info.proto, |holder| { watch_table(holder); Ok(None::<()>) }).ok()?;
+        let names = [self.hash(&key).ok()?, self.hook_name(Hook::GetMissing)];
+        self.t_walk(&info.proto, |holder| { watch_table(holder, Some(&names)); Ok(None::<()>) }).ok()?;
         let changes = table::changes();
         if changes == u32::MAX { return None; }
         Some((word, MethodSite {
@@ -1705,25 +1706,28 @@ impl Context {
         if on.table_kind() != Some(abi::CLASS) || self.t_guard(on, abi::CLASS) & (GUARD_READ | GUARD_MEMBERS) != 0 { return; }
         let Ok(hash) = self.hash(name) else { return };
         if !matches!(self.t_walk(on, |c| Ok(self.t_own_prop(c, name, hash))), Ok(Some(Prop::Plain(v))) if v.same(found)) { return; }
-        self.keep_method(site, on, found, false, |l| {
-            watch_table(&l.t_holder(on, abi::CLASS));
-            l.t_watch_classes(on)
+        self.keep_method(site, on, found, false, name, |l, names| {
+            watch_table(&l.t_holder(on, abi::CLASS), names);
+            l.t_watch_classes(on, names)
         });
     }
 
-    /// Keep `function` as what site `site` finds for receivers like `on`, after `watch` marked the
-    /// tables the lookup read. A receiver whose shape names its fields stands for all of that shape
+    /// Keep `function` as what site `site` finds under `name` for receivers like `on`, after `watch` marked the
+    /// tables the lookup read as asked for the names it gets. A receiver whose shape names its fields stands for all of that shape
     /// and prototype, a class for itself alone; nothing is kept for other receivers.
-    pub(super) fn keep_method(&self, site: usize, on: &Value, function: &Value, passes: bool, watch: impl FnOnce(&Self) -> bool) {
-        self.keep_record(site, on, function, passes, 0, watch);
+    pub(super) fn keep_method(&self, site: usize, on: &Value, function: &Value, passes: bool, name: &Value, watch: impl FnOnce(&Self, table::Names) -> bool) {
+        self.keep_record(site, on, function, passes, 0, name, watch);
     }
 
     /// [`Context::keep_method`], with the record's `slot`.
-    fn keep_record(&self, site: usize, on: &Value, function: &Value, passes: bool, slot: u32, watch: impl FnOnce(&Self) -> bool) {
+    #[allow(clippy::too_many_arguments)]
+    fn keep_record(&self, site: usize, on: &Value, function: &Value, passes: bool, slot: u32, name: &Value, watch: impl FnOnce(&Self, table::Names) -> bool) {
+        let Ok(hash) = self.hash(name) else { return };
+        let names = Some(&[hash, self.hook_name(Hook::GetMissing)][..]);
         let Some((shape, _)) = on.read_table(|t| site_key(t, on)).flatten() else { return };
         let proto = if shape == 0 { on.clone() } else { on.read_table(|t| t.proto.clone()).unwrap_or(Value::NIL) };
-        if shape == 0 { watch_table(on); }
-        if !watch(self) { return; }
+        if shape == 0 { watch_table(on, names); }
+        if !watch(self, names) { return; }
         let changes = table::changes();
         if changes == u32::MAX { return; }
         let key = if shape == 0 { 0 } else { table::proto_key(&proto) };
@@ -1756,32 +1760,46 @@ impl Context {
         }
     }
 
-    /// Mark the classes of `on`, so their changes count.
-    pub(super) fn t_watch_classes(&self, on: &Value) -> bool {
+    /// Mark the classes of `on` as asked for `names`, so that changes of those count.
+    pub(super) fn t_watch_classes(&self, on: &Value, names: table::Names) -> bool {
         let Ok(chain) = self.t_chain(on) else { return false };
-        for c in chain.iter().skip(1) { watch_table(c); }
+        for c in chain.iter().skip(1) { watch_table(c, names); }
         true
+    }
+
+    /// The hash of the name of `hook`, of which any will do for one without a name.
+    pub(in crate::managed::dynamic) fn hook_name(&self, hook: Hook) -> u64 {
+        let index = self.state().module.hooks.get(hook as usize).copied().filter(|&i| i != abi::NONE);
+        index.and_then(|i| self.hash(self.constant(i)).ok()).unwrap_or(0)
     }
 
     /// Mark the tables that constructing `object` as an instance of `class` read: the class, its
     /// ancestors and those of the object. False when one of them has no chain.
     pub(in crate::managed::dynamic) fn t_watch_construction(&self, class: &Value, object: &Value) -> bool {
-        self.t_watch_call(class) && self.t_watch_classes(object)
+        let own = self.rules().has(Rules::PROTOTYPE_FIELD).then(|| self.prototype_name().and_then(|name| self.hash(&name)));
+        let Ok(own) = own.unwrap_or(Ok(0)) else { return false };
+        // A function asks its own fields for the prototype alone.
+        if let Some(fields) = class.with_function(|f| f.fields.clone()) {
+            watch_table(&fields, Some(&[own]));
+            return fields.table_kind().is_some();
+        }
+        let names = Some(&[self.hook_name(Hook::Construct), self.hook_name(Hook::Initialize), own][..]);
+        self.t_watch_call(class, names) && self.t_watch_classes(object, names)
     }
 
     /// A callable can acquire an own call hook or inherit a new one.
-    pub(in crate::managed::dynamic) fn t_watch_call(&self, on: &Value) -> bool {
-        watch_table(on);
-        self.t_watch_classes(on)
+    pub(in crate::managed::dynamic) fn t_watch_call(&self, on: &Value, names: table::Names) -> bool {
+        watch_table(on, names);
+        self.t_watch_classes(on, names)
     }
 
     /// Mark the tables a lookup through `hops` prototypes from `on` read, so their changes count.
-    fn t_watch_lookup(&self, on: &Value, hops: usize) -> bool {
+    fn t_watch_lookup(&self, on: &Value, hops: usize, names: table::Names) -> bool {
         let mut cur = on.clone();
         for hop in 0..=hops {
             let Ok(chain) = self.t_chain(&cur) else { return false };
             for (i, t) in chain.iter().enumerate() {
-                if i > 0 || hop > 0 { watch_table(t); }
+                if i > 0 || hop > 0 { watch_table(t, names); }
             }
             if hop == hops { break; }
             let Some(next) = self.hook(&cur, Hook::GetMissing) else { return false };
@@ -1879,7 +1897,7 @@ impl Context {
         let mut spare = root.filter(|_| adds).and_then(|root| on.first_fields(root));
         let mut value = Some(value);
         let mut site = None;
-        let done = on.with_table(|t| {
+        let done = on.with_entry(|| Some(hint.hash), |t| {
             let through = roles && fielded(t.kind);
             let direct = !t.separate && !t.frozen() && !matches!(t.kind, abi::TUPLE | abi::CLASS | abi::VALUE | abi::LIST)
                 && (!through || open) && owns(rules, t.kind, Space::Field, name);
@@ -1938,7 +1956,7 @@ impl Context {
         let mut first = root.filter(|root| steps.iter().any(|s| s.0 == Rc::as_ptr(root) as usize as u64)).and_then(|root| on.first_fields(root));
         let mut value = Some(value);
         let mut enlarged = None;
-        let slot = on.add_to_table(|t| {
+        let slot = on.add_to_table(Some(hint.hash), |t| {
             let plain = t.kind == abi::OBJECT && t.flags & (CLOSED | READONLY | SEALED | BOXED) == 0 && t.map.is_empty()
                 && t.hidden.is_empty() && t.weak == 0 && t.keys.is_nil() && !(t.proto.is_nil() && !t.linear.is_empty());
             if !plain { return None; }
@@ -2026,7 +2044,8 @@ impl Context {
             seen.0.tag() == proto.tag() && seen.0.handle() == proto.handle() && seen.1 == closed && seen.2 == changes
         });
         if !known {
-            if !matches!(self.t_plain_add(on, name), Ok(true)) || !self.t_watch_classes(on) { return Err(value); }
+            if !matches!(self.t_plain_add(on, name), Ok(true)) 
+                || !self.t_watch_classes(on, Some(&[hint.hash, self.hook_name(Hook::SetMissing)])) { return Err(value); }
             checked = table::changes();
             let new = (proto.clone(), closed, checked);
             // An entry of another count holds no more.
@@ -2167,7 +2186,7 @@ impl Context {
                 drop(old);
                 let plain = !(kind == abi::CLASS && rules.has(Rules::FIELD_ROLES)) && !(rules.has(Rules::NIL_REMOVES) && value.is_nil());
                 if let Some(at) = at.filter(|_| plain) {
-                    match on.with_table(|t| t.replace_at(at, &norm, value)) {
+                    match on.with_entry(|| norm.is_text().then(|| self.hash(&norm).ok()).flatten(), |t| t.replace_at(at, &norm, value)) {
                         None => return self.raise(abi::TYPE),
                         Some(Ok(old)) => { drop(old); return Ok(()); }
                         Some(Err(v)) => value = v,
@@ -2352,7 +2371,7 @@ impl Context {
         let norm = self.t_normal(kind, key)?;
         let Some(me) = on.handle() else { return self.raise(abi::TYPE) };
         let hash = self.hash(&norm)?;
-        let entry = on.with_table(|t| t.take(hash, |k| self.t_same(me, k, &norm))).flatten();
+        let entry = on.with_entry(|| norm.is_text().then_some(hash), |t| t.take(hash, |k| self.t_same(me, k, &norm))).flatten();
         if kind == abi::CLASS { self.t_changed(); }
         Ok(entry.is_some())
     }
@@ -3192,11 +3211,12 @@ fn site_key(t: &Table, on: &Value) -> Option<(u64, Option<Handle>)> {
     (t.kind == abi::CLASS).then(|| (0, on.handle()))
 }
 
-/// Mark `t` so that its changes count in [`table::changes`]. Marking is no change.
-pub(super) fn watch_table(t: &Value) {
+/// Mark `t` so that its changes of the entries `names`, or all of them, count in [`table::changes`]. Marking is no
+/// change.
+pub(super) fn watch_table(t: &Value, names: table::Names) {
     let watch = |v: &Value| {
-        if v.read_table(|t| t.flags & table::WATCHED == 0) == Some(true) {
-            v.adjust_table(|t| t.flags |= table::WATCHED);
+        if v.read_table(|t| t.overlooks(names)) == Some(true) {
+            v.edit_table(|t| if t.watch(names) { t.expose(); });
         }
     };
     watch(t);
@@ -3276,7 +3296,7 @@ mod own_native_tests {
             assert_eq!(called(ctx, &b, 1, 0), Word::native(Intrinsic::Ceil as u32));
             assert_ne!(token(&b), first);
             assert!(ctx.method_at_site(0, &a, true).is_none());
-            ctx.keep_record(0, &a, &Value::NIL, false, 1, |_| true);
+            ctx.keep_record(0, &a, &Value::NIL, false, 1, ctx.constant(1), |_, _| true);
             assert_eq!(ctx.state().methods.borrow()[0].slot, 1);
             assert!(ctx.method_at_site(0, &a, true).is_none());
             assert_eq!(called(ctx, &a, 1, 0), Word::native(Intrinsic::Floor as u32));

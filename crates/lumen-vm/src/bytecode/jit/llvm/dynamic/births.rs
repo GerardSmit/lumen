@@ -147,12 +147,12 @@ pub(super) fn take(b: &mut FunctionBuilder<'_>, birth: Value, miss: Block) -> Va
     slot
 }
 
-/// Write the pair of the image at `part` to `to`.
-fn copy_part(b: &mut FunctionBuilder<'_>, slot: Value, part: Value, from: i32, to: Value, offset: i32) {
-    let (word, mask) = (b.load(MemKind::I64, part, from), b.load(MemKind::I64, part, from + 8));
-    let base = b.binary(Bin::Band, slot, mask);
-    let word = b.binary(Bin::Iadd, word, base);
-    b.store(MemKind::I64, to, word, offset);
+/// Copy `words` words, an even number.
+fn copy_words(b: &mut FunctionBuilder<'_>, from: Value, at: i32, to: Value, words: u32) {
+    for i in (0..words as i32).step_by(2) {
+        let pair = b.load(MemKind::V128, from, at + i * 8);
+        b.store(MemKind::V128, to, pair, i * 8);
+    }
 }
 
 /// Fill a slot from the image.
@@ -163,32 +163,39 @@ pub(super) fn fill(b: &mut FunctionBuilder<'_>, birth: Value, slot: Value) {
 /// An initializer that proved all its additions can write the final shape
 /// directly into the header. Other images keep the word they came with.
 fn fill_with_shape(b: &mut FunctionBuilder<'_>, birth: Value, slot: Value, shape: Option<Value>) {
+    const { assert!(abi::Birth::HEAD.is_multiple_of(2) && abi::Birth::LEAST == 4) };
     let image = b.load(MemKind::I64, birth, field(offset_of!(abi::Birth, image)));
-    for i in 0..abi::Birth::HEAD as i32 {
-        if let Some(to) = shape.filter(|_| i * 8 == abi::RECORD_SHAPE as i32) {
-            b.store(MemKind::I64, slot, to, i * 8);
-        } else {
-            copy_part(b, slot, image, i * 16, slot, i * 8);
-        }
-    }
-    let skip = b.iconst(Type::I64, i64::from(abi::Birth::HEAD) * 16);
-    let parts = b.binary(Bin::Iadd, image, skip);
+    copy_words(b, image, abi::Birth::WORDS as i32, slot, abi::Birth::HEAD);
+    if let Some(shape) = shape { b.store(MemKind::I64, slot, shape, abi::RECORD_SHAPE as i32); }
+    let skip = b.iconst(Type::I64, i64::from(abi::Birth::WORDS + abi::Birth::HEAD * 8));
+    let words = b.binary(Bin::Iadd, image, skip);
     let at = b.load(MemKind::I64U32, birth, field(offset_of!(abi::Birth, at)));
     let rest = b.load(MemKind::I64U32, birth, field(offset_of!(abi::Birth, rest)));
     let to = b.binary(Bin::Iadd, slot, at);
+    let (zero, step) = (b.iconst(Type::I64, 0), b.iconst(Type::I64, i64::from(abi::Birth::LEAST)));
+    // The last words are copied together, whatever part of them was before.
+    let last = b.binary(Bin::Isub, rest, step);
     let [head, copy, done] = std::array::from_fn(|_| b.create_block());
     let n = b.append_block_param(head, Type::I64);
-    let (zero, one) = (b.iconst(Type::I64, 0), b.iconst(Type::I64, 1));
     b.jump(head, &[zero]);
     b.switch_to_block(head);
-    let more = b.icmp(IntCC::Ult, n, rest);
+    let more = b.icmp(IntCC::Ult, n, last);
     b.brif(more, copy, &[], done, &[]);
     b.switch_to_block(copy);
-    let (part, place) = (b.scaled_addr(parts, n, 16), b.scaled_addr(to, n, 8));
-    copy_part(b, slot, part, 0, place, 0);
-    let next = b.binary(Bin::Iadd, n, one);
+    let (from, place) = (b.scaled_addr(words, n, 8), b.scaled_addr(to, n, 8));
+    copy_words(b, from, 0, place, abi::Birth::LEAST);
+    let next = b.binary(Bin::Iadd, n, step);
     b.jump(head, &[next]);
     b.switch_to_block(done);
+    let (from, place) = (b.scaled_addr(words, last, 8), b.scaled_addr(to, last, 8));
+    copy_words(b, from, 0, place, abi::Birth::LEAST);
+    for i in 0..abi::Birth::MOVED as i32 {
+        let [place, address] = [i * 8, i * 8 + 4].map(|at| {
+            let offset = b.load(MemKind::I64U32, image, at);
+            b.binary(Bin::Iadd, slot, offset)
+        });
+        b.store(MemKind::I64, place, address, 0);
+    }
 }
 
 /// The count against which construction and its field additions are checked.
@@ -250,7 +257,7 @@ pub(super) fn empty(b: &mut FunctionBuilder<'_>, stack: Value, class: Value, ask
     Empty {
         birth, changes,
         closure: b.load(MemKind::I64, birth, field(offset_of!(abi::Birth, init)) + BITS),
-        shape: b.load(MemKind::I64, image, 2 * abi::RECORD_SHAPE as i32),
+        shape: b.load(MemKind::I64, image, (abi::Birth::WORDS + abi::RECORD_SHAPE) as i32),
         proto: b.load(MemKind::I64, birth, field(offset_of!(abi::Birth, proto))),
     }
 }
@@ -459,6 +466,7 @@ mod tests {
     const FRAMES: usize = 960;
     const CELLS: usize = 1152;
     const IMAGE: usize = 1408;
+    const WORDS: usize = IMAGE + abi::Birth::WORDS as usize;
     const SLOT: usize = 1792;
     const BIRTHS: usize = 2048;
     const LOOKUPS: usize = BIRTHS + abi::Birth::COUNT as usize * size_of::<abi::Birth>();
@@ -497,11 +505,9 @@ mod tests {
         // The heap: what is left, what is due, the first free slot, the marks and their bits.
         for (n, value) in [7, 9, SLOT as u64, HEAP as u64 + 48, 7].into_iter().enumerate() { put(&mut m, HEAP + n * 8, value); }
         put(&mut m, SLOT + 8, 0x77);
-        // The head of the image counts up, and its second word is an address. Two words follow at 96.
-        for n in 0..12 {
-            put(&mut m, IMAGE + n * 16, if n == 1 { 96 } else { n as u64 + 100 });
-            if n == 1 { put(&mut m, IMAGE + n * 16 + 8, u64::MAX); }
-        }
+        // The words of the image count up, and its second word is an address. Four words follow at 96.
+        for n in 0..abi::Birth::MOVED as usize { put(&mut m, IMAGE + n * 8, 8 | 96 << 32); }
+        for n in 0..(abi::Birth::HEAD + abi::Birth::LEAST) as usize { put(&mut m, WORDS + n * 8, n as u64 + 100); }
         let b = birth();
         for (offset, value) in [
             (offset_of!(abi::Birth, class), CLASS), (offset_of!(abi::Birth, proto), PROTO), (offset_of!(abi::Birth, image), IMAGE),
@@ -510,7 +516,7 @@ mod tests {
         ] { put(&mut m, b + offset, value as u64); }
         for (offset, value) in [
             (offset_of!(abi::Birth, init), abi::REF), (offset_of!(abi::Birth, changes), 5), (offset_of!(abi::Birth, unit), 1),
-            (offset_of!(abi::Birth, asks), u32::from(asks)), (offset_of!(abi::Birth, at), 96), (offset_of!(abi::Birth, rest), 2),
+            (offset_of!(abi::Birth, asks), u32::from(asks)), (offset_of!(abi::Birth, at), 96), (offset_of!(abi::Birth, rest), abi::Birth::LEAST),
             (offset_of!(abi::Birth, line), 8),
         ] { put32(&mut m, b + offset, value); }
         put(&mut m, b + offset_of!(abi::Birth, init) + 8, INIT as u64);
@@ -640,7 +646,7 @@ mod tests {
             answer
         };
         let m = callable(false);
-        assert_eq!(result(m.clone()), get(&m, IMAGE + 2 * abi::RECORD_SHAPE as usize));
+        assert_eq!(result(m.clone()), get(&m, WORDS + abi::RECORD_SHAPE as usize));
         assert_eq!(result(callable(true)), 0);
         for (at, value) in [
             (COUNTER, 6), (COUNTER, u32::MAX), (birth() + offset_of!(abi::Birth, class), 0),

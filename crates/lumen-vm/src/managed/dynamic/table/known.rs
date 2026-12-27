@@ -81,7 +81,7 @@ impl Context {
         }).flatten() else { return };
         if !shape.grows() || proto.tag() == abi::NULL { return; }
         let Ok(Some(Prop::Getset(g))) = self.t_walk_from(on, |c| Ok(self.t_own_prop(c, field, hint.hash))) else { return };
-        if g.set.is_nil() || !self.t_watch_classes(on) { return; }
+        if g.set.is_nil() || !self.t_watch_classes(on, Some(&[hint.hash])) { return; }
         let changes = table::changes();
         if changes == u32::MAX { return; }
         self.t_keep_lookup(LookupSite {
@@ -102,7 +102,8 @@ impl Context {
     /// Keep that `class` itself has the initializer `init`, which `plan` enters, under the constant `name`.
     pub(in crate::managed::dynamic) fn t_keep_own(&self, class: &Value, name: u32, init: &Value, plan: &Plan) {
         let Some(at) = class.handle() else { return };
-        if !self.t_watch_call(class) { return; }
+        let Ok(hash) = self.hash(self.constant(name)) else { return };
+        if !self.t_watch_call(class, Some(&[hash])) { return; }
         let changes = table::changes();
         if changes == u32::MAX { return; }
         self.t_keep_lookup(LookupSite {
@@ -311,7 +312,7 @@ impl Context {
                 Found::Nothing
             }
         };
-        if !self.t_watch_classes(on) { return None; }
+        if !self.t_watch_classes(on, Some(&[hash, self.hook_name(Hook::GetMissing)])) { return None; }
         let changes = table::changes();
         if changes == u32::MAX { return None; }
         let to = match (shape, token) {

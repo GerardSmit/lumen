@@ -5,22 +5,42 @@ use super::*;
 use crate::heap::SlotSource;
 use core::mem::{size_of, ManuallyDrop, MaybeUninit};
 
-/// A word of an image, which can be padding, and the mask of the address of the slot that is added to it.
-#[derive(Clone, Copy)]
-#[repr(C)]
-pub(super) struct Part { pub(super) word: MaybeUninit<u64>, pub(super) base: u64 }
+/// An image as [`abi::Birth`] has it, in words, of which some can be padding.
+pub(super) type Image = Vec<MaybeUninit<u64>>;
 
-const _: () = {
-    assert!(size_of::<Part>() == 16);
-    assert!(size_of::<Table>().is_multiple_of(8) && abi::RECORD_FIELDS.is_multiple_of(8));
-};
+const _: () = assert!(size_of::<Table>().is_multiple_of(8) && abi::RECORD_FIELDS.is_multiple_of(8)
+    && size_of::<Table>() / 8 >= abi::Birth::LEAST as usize && size_of::<Function>() / 8 >= abi::Birth::LEAST as usize);
+
+/// The image of a slot whose words before the fields and the `bytes` bytes at the offset `at` are all there is in it.
+/// At the offsets `moved` are addresses in the slot.
+///
+/// # Safety
+/// These are parts of the slot, which nothing changes meanwhile.
+pub(super) unsafe fn image_of(slot: *const u8, at: usize, bytes: usize, moved: &[usize]) -> Option<Image> {
+    let mut image = Image::new();
+    image.try_reserve_exact((abi::Birth::MOVED + abi::Birth::HEAD) as usize + bytes / 8).ok()?;
+    let first = *moved.first()?;
+    for &place in moved.iter().chain(core::iter::repeat(&first)).take(abi::Birth::MOVED as usize) {
+        // SAFETY: an address, which is there.
+        let held = unsafe { slot.add(place).cast::<u64>().read() }.wrapping_sub(slot as usize as u64);
+        let mut pair = [0; 8];
+        pair[..4].copy_from_slice(&(place as u32).to_ne_bytes());
+        pair[4..].copy_from_slice(&u32::try_from(held).ok()?.to_ne_bytes());
+        image.push(MaybeUninit::new(u64::from_ne_bytes(pair)));
+    }
+    for at in (0..abi::RECORD_FIELDS as usize).chain(at..at + bytes).step_by(8) {
+        // SAFETY: both ranges are parts of the slot, and what is no value in them is only copied.
+        image.push(unsafe { slot.add(at).cast::<MaybeUninit<u64>>().read() });
+    }
+    Some(image)
+}
 
 /// What a record refers to.
 struct Holds {
     class: Value,
     _init: Value,
     _proto: Value,
-    _parts: Vec<Part>,
+    _image: Image,
     /// The room for fields that the instances were to have.
     room: u32,
     /// How often another class wanted the place.
@@ -76,27 +96,27 @@ impl Context {
                 if held.wanted % 16 != 0 { return Gone(None); }
             }
         }
-        let Some((parts, table)) = t_image(object, 0) else { return Gone(None) };
+        let Some((image, table)) = t_image(object, 0) else { return Gone(None) };
         // SAFETY: the value counts an owner of the object, and this handle counts none.
         let source = match object.handle() { Some(h) => Gc::slot_source(&ManuallyDrop::new(unsafe { Gc::from_raw(h) })), None => return Gone(None) };
         if source.link != abi::VIEW_OFFSET as i32 { return Gone(None); }
         let (marks, mark_bits, line) = marks(&source);
         let (chunk, used_at) = source.used.unwrap_or((0, 0));
         records[index] = abi::Birth {
-            class: at as usize as u64, init: made.init.word(), proto: proto as usize as u64, image: parts.as_ptr() as usize as u64,
+            class: at as usize as u64, init: made.init.word(), proto: proto as usize as u64, image: image.as_ptr() as usize as u64,
             changes: made.changes, unit: plan.index, asks: u32::from(plan.reads_target),
-            at: table as u32, rest: parts.len() as u32 - abi::Birth::HEAD, line,
+            at: table as u32, rest: image.len() as u32 - abi::Birth::MOVED - abi::Birth::HEAD, line,
             free: source.free as u64, left: source.left as u64, due: source.due as u64, most: u64::from(self.limits.0),
             marks: marks as u64, mark_bits: mark_bits as u64, chunk: chunk as u64, used_at: used_at as u64,
         };
-        let new = Holds { class: class.clone(), _init: made.init.clone(), _proto: made.proto.clone(), _parts: parts, room: made.room.get(), wanted: 0 };
+        let new = Holds { class: class.clone(), _init: made.init.clone(), _proto: made.proto.clone(), _image: image, room: made.room.get(), wanted: 0 };
         Gone(holds[index].replace(new))
     }
 }
 
 /// The image of the slot of `object`, and where in the slot its table is. None unless it is an object with `count`
 /// fields, which are no part of the image, that otherwise only refers to its prototype and to itself.
-pub(super) fn t_image(object: &Value, count: usize) -> Option<(Vec<Part>, usize)> {
+pub(super) fn t_image(object: &Value, count: usize) -> Option<(Image, usize)> {
     let slot = object.handle()?.cast::<u8>();
     let start = slot as usize;
     let mut moved = [abi::VIEW_OFFSET as usize; 6];
@@ -120,26 +140,32 @@ pub(super) fn t_image(object: &Value, count: usize) -> Option<(Vec<Part>, usize)
     };
     // SAFETY: the counts of the object are a word at its start.
     if unsafe { slot.cast::<u64>().read() }.to_le() != 1 | 1 << 32 { return None; }
-    let head = abi::RECORD_FIELDS as usize;
-    let mut parts = Vec::new();
-    parts.try_reserve_exact((head + size_of::<Table>()) / 8).ok()?;
-    for at in (0..head).chain(table..table + size_of::<Table>()).step_by(8) {
-        // SAFETY: both ranges are parts of the slot, and what is no value in them is only copied.
-        let word = unsafe { slot.add(at).cast::<MaybeUninit<u64>>().read() };
-        parts.push(if moved.contains(&at) {
-            // SAFETY: an address, which is there.
-            Part { word: MaybeUninit::new(unsafe { word.assume_init() }.wrapping_sub(start as u64)), base: u64::MAX }
-        } else {
-            Part { word, base: 0 }
-        });
-    }
-    Some((parts, table))
+    // SAFETY: the table is a part of the slot, and nothing else knows of the object.
+    Some((unsafe { image_of(slot, table, size_of::<Table>(), &moved) }?, table))
 }
 
 #[cfg(all(test, target_pointer_width = "64"))]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::managed::dynamic::image::tests::with_names;
+
+    /// How many addresses the image has, which are those that `other` has at the same places.
+    pub(in crate::managed::dynamic::table) fn moved(image: &Image, other: &Value) -> usize {
+        let start = other.handle().unwrap() as usize;
+        let mut places = Vec::new();
+        for pair in &image[..abi::Birth::MOVED as usize] {
+            // SAFETY: a pair, and a word of the other object, which is an address in both.
+            let (pair, there) = unsafe {
+                let pair = pair.assume_init();
+                (pair, ((start + (pair as u32) as usize) as *const u64).read())
+            };
+            assert_eq!(there, start as u64 + (pair >> 32));
+            places.push(pair as u32);
+        }
+        places.sort_unstable();
+        places.dedup();
+        places.len()
+    }
 
     #[test]
     fn an_image_of_an_object_gives_another_one_like_it() {
@@ -153,17 +179,9 @@ mod tests {
             };
             for room in [2, 8] {
                 let (one, other) = (make(room), make(room));
-                let (parts, table) = t_image(&one, 0).unwrap();
-                assert_eq!(parts.iter().filter(|p| p.base != 0).count(), 6);
+                let (image, table) = t_image(&one, 0).unwrap();
                 assert_eq!(table, other.read_table(|t| core::ptr::from_ref(t) as usize).unwrap() - other.handle().unwrap() as usize);
-                let start = other.handle().unwrap() as usize;
-                for (n, part) in parts.iter().enumerate().filter(|(_, p)| p.base != 0) {
-                    let head = abi::Birth::HEAD as usize;
-                    let at = if n < head { n * 8 } else { table + (n - head) * 8 };
-                    // SAFETY: a word of the other object, which is an address in both.
-                    let (there, word) = unsafe { (((start + at) as *const u64).read(), part.word.assume_init()) };
-                    assert_eq!(word.wrapping_add(start as u64), there);
-                }
+                assert_eq!(moved(&image, &other), 6);
             }
             let shared = make(2);
             let _second = shared.clone();

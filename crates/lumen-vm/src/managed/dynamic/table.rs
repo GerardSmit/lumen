@@ -93,12 +93,15 @@ pub struct Rest {
     pub guard: (u32, u8),
     /// The entries of a table of the library that compiled code takes to be as declared.
     declared: Option<Box<declared::Declared>>,
+    /// Of a table that is [`WATCHED`]: the hashes, in order, of the names the lookups asked it for. A change of
+    /// another entry does not count. None where any change does.
+    relied: Option<Vec<u64>>,
 }
 
 impl Rest {
     const NONE: Self = Self {
         name: Value::NIL, linear: Vec::new(), meta: Value::NIL, keys: Value::NIL, properties: Value::NIL, labels: (0, 0), hidden: Vec::new(),
-        weak: 0, opaque: false, guard: (0, 0), declared: None,
+        weak: 0, opaque: false, guard: (0, 0), declared: None, relied: None,
     };
 }
 
@@ -424,11 +427,14 @@ pub const BOXED: u8 = 8;
 pub const SEALED: u8 = 16;
 /// A table whose entries cannot be changed. Frozen is this with `CLOSED` and `SEALED`.
 pub const READONLY: u8 = 32;
-/// A table a cached method lookup went through: every change to it counts in [`changes`].
+/// A table a cached lookup went through: the changes to it that the lookup can see count in [`changes`].
 pub const WATCHED: u8 = 64;
 /// A member that stands for the receiver's own entry under the name it is found by: reading,
 /// writing and erasing it are those of that entry, so it changes nothing about field access.
 pub const OWN_MEMBER: u8 = 128;
+
+/// The hashes of the names that a lookup asked tables for, or None when it saw more of them.
+pub(super) type Names<'a> = Option<&'a [u64]>;
 
 static CHANGES: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
@@ -518,11 +524,46 @@ impl Table {
 
     /// The table may be a prototype or the scope behind cached reads.
     /// Even a change confined to the indexed items can shadow a key.
-    pub(super) fn note_write(&self) {
+    pub(super) fn note_write(&self) { self.note_entry(|| None); }
+
+    /// [`Table::note_write`] after a change to the one entry whose key has the hash `name`, when that is known.
+    pub(super) fn note_entry(&self, name: impl FnOnce() -> Option<u64>) {
         self.absent.set(0);
-        if self.flags & WATCHED != 0 || self.awaited { changed(); }
+        let watched = self.flags & WATCHED != 0;
+        let seen = || match &self.relied {
+            Some(names) => name().is_none_or(|name| names.binary_search(&name).is_ok()),
+            None => true,
+        };
+        if self.awaited || watched && seen() { changed(); }
         if self.scope { wrote(); }
-        if self.flags & WATCHED != 0 || self.scope { self.check_declared(); }
+        if watched || self.scope { self.check_declared(); }
+    }
+
+    /// Whether a change of an entry named like one of `names`, or any change without them, does not count yet.
+    pub(super) fn overlooks(&self, names: Names) -> bool {
+        self.flags & WATCHED == 0 || self.relied.as_ref().is_some_and(|known| {
+            names.is_none_or(|names| names.iter().any(|name| known.binary_search(name).is_err()))
+        })
+    }
+
+    /// Let such changes count from now on. Answers whether what compiled code sees changes with that: it stores
+    /// in no table that is watched.
+    pub(super) fn watch(&mut self, names: Names) -> bool {
+        let first = self.flags & WATCHED == 0;
+        self.flags |= WATCHED;
+        match names {
+            None => if self.relied.is_some() { self.relied = None; },
+            Some(names) => {
+                if first { self.relied = Some(Vec::new()); }
+                if self.relied.is_none() { return first; }
+                for name in names {
+                    let Some(known) = self.relied.as_mut() else { break };
+                    let Err(at) = known.binary_search(name) else { continue };
+                    if known.try_reserve(1).is_ok() { known.insert(at, *name); } else { self.relied = None; }
+                }
+            }
+        }
+        first
     }
 
     /// The hooks this table is known not to hold as own fields, one bit each.

@@ -359,7 +359,7 @@ service! {
         } else if ctx.rules().has(Rules::FIELD_ROLES) {
             match ctx.t_plain_method(&receiver, &name)? {
                 Some(method) => {
-                    if c != 0 { ctx.keep_method(c as usize - 1, &receiver, &method, true, |l| l.t_watch_classes(&receiver)); }
+                    if c != 0 { ctx.keep_method(c as usize - 1, &receiver, &method, true, &name, |l, names| l.t_watch_classes(&receiver, names)); }
                     (method, receiver)
                 }
                 None => {
@@ -1123,6 +1123,32 @@ mod field_site_tests {
             ctx.raw_set(&on, inherited.clone(), Value::int(9)).unwrap();
             assert!(ctx.t_looked_up(&on, 1).is_none());
             assert_eq!(read(ctx, &on, Word::field_site(1)).0, Word::int(9));
+        });
+    }
+
+    #[test]
+    fn only_a_name_that_was_asked_for_counts_as_a_change() {
+        let rules = Rules::FIELDS_ARE_KEYS.with(Rules::TEXT_KEYS).with(Rules::PROTOTYPE_FIELD);
+        with_names(rules, &["own", "inherited", "other"], |ctx| {
+            let proto = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            for n in [1, 2] { ctx.raw_set(&proto, ctx.constant(n).clone(), Value::int(7)).unwrap(); }
+            let on = ctx.new_object_with(abi::OBJECT, &proto).unwrap();
+            ctx.raw_set(&on, ctx.constant(0).clone(), Value::int(1)).unwrap();
+            // The count of changes is one for the process: another test can move it in between.
+            let stays = |name: u32| (0..200).any(|k| {
+                assert_eq!(read(ctx, &on, Word::field_site(1)).0.tag, abi::INT);
+                let before = changes();
+                ctx.raw_set(&proto, ctx.constant(name).clone(), Value::int(k)).unwrap();
+                changes() == before
+            });
+            assert!(stays(2));
+            assert!(!stays(1));
+            assert!(proto.change_table(|t| Some(t.watch(Some(&[ctx.hash(ctx.constant(2)).unwrap()])))).is_some());
+            assert!(!stays(2));
+            // What removes or adds more than one name counts, whoever asked for what.
+            let before = changes();
+            proto.with_table(|_| {}).unwrap();
+            assert_ne!(changes(), before);
         });
     }
 

@@ -338,6 +338,8 @@ impl Context {
             index != abi::NONE && self.identical(self.constant(index), key)
         });
         if member || named { self.t_changed(); }
+        // Lookups that found no such hook are kept without a word about its name.
+        if named && class.read_table(|t| t.flags & WATCHED != 0) == Some(true) { table::changed(); }
     }
 
     /// Whether `class` is `base` or derives from it.
@@ -666,7 +668,7 @@ impl Context {
             None => match self.t_walk_from(on, |class| Ok(own_hook(class))).ok()? {
                 Some(p) => p,
                 None => {
-                    if let Some((seen, _)) = shared { self.t_note_unhooked(on, seen, bit); }
+                    if let Some((seen, _)) = shared { self.t_note_unhooked(on, seen, bit, hash); }
                     return None;
                 }
             },
@@ -677,10 +679,10 @@ impl Context {
         }
     }
 
-    /// Remember that nothing `on` inherits from has the hook `bit`.
-    fn t_note_unhooked(&self, on: &Value, seen: &core::cell::RefCell<Unhooked>, bit: u64) {
+    /// Remember that nothing `on` inherits from has the hook `bit`, whose name has the hash `name`.
+    fn t_note_unhooked(&self, on: &Value, seen: &core::cell::RefCell<Unhooked>, bit: u64, name: u64) {
         let Some(proto) = on.read_table(|t| t.proto.clone()) else { return };
-        if !self.t_watch_classes(on) { return; }
+        if !self.t_watch_classes(on, Some(&[name])) { return; }
         let changes = table::changes();
         if changes == u32::MAX { return; }
         let gone = seen.try_borrow_mut().ok().and_then(|mut u| {
@@ -711,7 +713,7 @@ impl Context {
             Ok((!plain).then_some(()))
         });
         let (Ok(named), Some(proto)) = (named, on.read_table(|t| t.proto.clone())) else { return false };
-        if !self.t_watch_classes(on) { return false; }
+        if !self.t_watch_classes(on, None) { return false; }
         let changes = table::changes();
         if changes == u32::MAX { return false; }
         let new = Unhooked { proto, changes, lacks: u64::from(named.is_none()) };

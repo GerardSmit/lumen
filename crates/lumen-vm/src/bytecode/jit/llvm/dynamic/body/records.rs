@@ -164,8 +164,8 @@ mod tests {
 
     /// Two pairs from register 1 on, with a number and an object that has two owners, and one free slot.
     fn memory() -> Vec<u8> {
-        let words = abi::Birth::HEAD as usize + 1;
-        assert!(IMAGE + words * 16 <= RECORDS && record() + size_of::<abi::Birth>() <= SLOT);
+        let (words, first) = ((abi::Birth::HEAD + abi::Birth::LEAST) as usize, IMAGE + abi::Birth::WORDS as usize);
+        assert!(first + words * 8 <= RECORDS && record() + size_of::<abi::Birth>() <= SLOT);
         let mut m = vec![0; END];
         put(&mut m, 0, STACK as u64);
         put(&mut m, STACK + offset_of!(abi::CallStack, literals), RECORDS as u64);
@@ -177,14 +177,15 @@ mod tests {
         put32(&mut m, HELD, 2);
         for (n, value) in [7, 9, SLOT as u64].into_iter().enumerate() { put(&mut m, HEAP + n * 8, value); }
         put(&mut m, SLOT + abi::VIEW_OFFSET as usize, 0x77);
-        for n in 0..words { put(&mut m, IMAGE + n * 16, n as u64 + 100); }
-        put(&mut m, IMAGE, 1 | 1 << 32);
+        for n in 0..abi::Birth::MOVED as usize { put(&mut m, IMAGE + n * 8, u64::from(abi::VIEW_OFFSET) | (REST as u64) << 32); }
+        for n in 0..words { put(&mut m, first + n * 8, n as u64 + 100); }
+        put(&mut m, first, 1 | 1 << 32);
         for (offset, value) in [
             (offset_of!(abi::Birth, image), IMAGE), (offset_of!(abi::Birth, left), HEAP), (offset_of!(abi::Birth, due), HEAP + 8),
             (offset_of!(abi::Birth, free), HEAP + 16), (offset_of!(abi::Birth, most), 3),
         ] { put(&mut m, record() + offset, value as u64); }
         put32(&mut m, record() + offset_of!(abi::Birth, at), REST as u32);
-        put32(&mut m, record() + offset_of!(abi::Birth, rest), 1);
+        put32(&mut m, record() + offset_of!(abi::Birth, rest), abi::Birth::LEAST);
         m
     }
 
@@ -207,7 +208,8 @@ mod tests {
             let (made, m) = make(memory(), to);
             assert_eq!(made, 1);
             assert_eq!((get(&m, HEAP), get(&m, HEAP + 16)), (6, 0x77));
-            assert_eq!((get(&m, SLOT), get(&m, SLOT + REST)), (1 | 1 << 32, 110));
+            assert_eq!((get(&m, SLOT), get(&m, SLOT + abi::VIEW_OFFSET as usize)), (1 | 1 << 32, (SLOT + REST) as u64));
+            for n in 0..abi::Birth::LEAST as usize { assert_eq!(get(&m, SLOT + REST + n * 8), n as u64 + 110); }
             let values = SLOT + abi::RECORD_FIELDS as usize;
             assert_eq!((get32(&m, values), get(&m, values + 8)), (abi::NUM, 1.5f64.to_bits()));
             assert_eq!((get32(&m, values + 16), get(&m, values + 24)), (abi::REF, HELD as u64));

@@ -176,6 +176,16 @@ impl Value {
             Some(out)
         })
     }
+    /// [`Value::with_table`] for an `f` that changes no more than the entry whose key has the hash `name`, when that
+    /// is known.
+    pub(super) fn with_entry<T>(&self, name: impl FnOnce() -> Option<u64>, f: impl FnOnce(&mut Table) -> T) -> Option<T> {
+        self.change_table(|t| {
+            let out = f(t);
+            t.expose();
+            t.note_entry(name);
+            Some(out)
+        })
+    }
     /// Run `f`, which refreshes the view where it has to, on this value's table. Every change to a table goes
     /// through here, so that the shape compiled code finds without the view stays that of the view.
     #[inline]
@@ -199,13 +209,14 @@ impl Value {
     /// Run `f` on this value's table. Unlike [`Value::with_table`], `f` itself refreshes what compiled
     /// code sees where it changes that, and counts a change that a lookup can see.
     pub(super) fn edit_table<T>(&self, f: impl FnOnce(&mut Table) -> T) -> Option<T> { self.change_table(|t| Some(f(t))) }
-    /// Run `f` on this value's table, which added a field to the shape the table grows when it
-    /// answers. Only then is what compiled code sees of its fields refreshed.
-    pub(super) fn add_to_table<T>(&self, f: impl FnOnce(&mut Table) -> Option<T>) -> Option<T> {
+    /// Run `f` on this value's table, which added fields to the shape the table grows when it
+    /// answers: one, whose name has the hash `name`, or any without that. Only then is what
+    /// compiled code sees of its fields refreshed.
+    pub(super) fn add_to_table<T>(&self, name: Option<u64>, f: impl FnOnce(&mut Table) -> Option<T>) -> Option<T> {
         self.change_table(|t| {
             let out = f(t)?;
             t.expose_fields();
-            t.note_write();
+            t.note_entry(|| name);
             Some(out)
         })
     }

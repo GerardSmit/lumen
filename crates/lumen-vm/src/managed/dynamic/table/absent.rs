@@ -17,7 +17,7 @@ impl Context {
     pub(super) fn t_watch_added(&self) -> bool {
         let globals = &self.state().globals;
         match self.t_extension_table(globals, abi::ON_OBJECT) {
-            Ok(Some(table)) => watch_table(&table),
+            Ok(Some(table)) => watch_table(&table, None),
             Ok(None) if self.t_nothing_added(globals, abi::ON_OBJECT) => {
                 if globals.read_table(|t| t.awaited) == Some(false) { globals.adjust_table(|t| t.awaited = true); }
             }

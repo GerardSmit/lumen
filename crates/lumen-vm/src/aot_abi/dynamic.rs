@@ -317,9 +317,10 @@ impl Lookup {
 /// `changes`. It takes a slot from the heap as the heap would, fills it from the image, and enters `init`, which is
 /// the function with the number `unit`, with the object and the arguments.
 ///
-/// The image is pairs of words: a value, and a mask of the address of the slot that is added to it. The first
-/// [`Birth::HEAD`] pairs are the start of the slot, and `rest` pairs go to the offset `at`. The object has one owner
-/// then, and `proto` is an object that gets another owner.
+/// The image is [`Birth::MOVED`] pairs of a u32, and then words. The first [`Birth::HEAD`] words are the start of the
+/// slot, and the `rest` others, at least [`Birth::LEAST`], go to the offset `at`. After that the word at the first
+/// offset of each pair is the address of the second one in the slot. The object has one owner then, and `proto` is an
+/// object that gets another owner.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct Birth {
@@ -379,8 +380,12 @@ pub struct Burial {
 
 impl Birth {
     pub const COUNT: u64 = 64;
-    /// The pairs before the fields.
+    /// The words before the fields, which are an even number.
     pub const HEAD: u32 = RECORD_FIELDS / 8;
+    pub const MOVED: u32 = 6;
+    pub const LEAST: u32 = 4;
+    /// Where the words of an image begin.
+    pub const WORDS: u32 = Self::MOVED * 8;
     pub const fn index(class: u64) -> u64 { Lookup::index(class, 0, Self::COUNT - 1) }
 }
 

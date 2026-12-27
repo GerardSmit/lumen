@@ -149,6 +149,15 @@ fn cell_set(cell: &Value, value: Value) -> Option<Value> {
     }
 }
 
+/// The table that notes where the construction of the instances of `class` was kept: that of the class, or the one with
+/// the own fields of a function.
+fn with_notes<T>(class: &Value, f: impl FnOnce(&Table) -> T) -> Option<T> {
+    match class.table_kind() {
+        Some(_) => class.read_table(f),
+        None => class.with_function(|g| g.fields.read_table(f)).flatten(),
+    }
+}
+
 impl Context {
     pub(super) fn slot(&self, index: usize) -> *mut Value { self.state().stack[index].get() }
 
@@ -891,7 +900,7 @@ impl Context {
         let hook = self.hook(f, Hook::Call)?.word();
         let number = hook.bits == Intrinsic::NumberOf as u64 || hook.bits == Intrinsic::ToNumber as u64;
         if hook.tag != abi::NATIVE || !(number || big && hook.bits == Intrinsic::ToBig as u64)
-            || !self.t_watch_call(f) { return None; }
+            || !self.t_watch_call(f, Some(&[self.hook_name(Hook::Call)])) { return None; }
         let changes = table::changes();
         (changes != u32::MAX).then_some(abi::Site {
             body: f.word().bits, size: changes, spare: hook.bits as u32, ..abi::Site::EMPTY
@@ -1386,7 +1395,7 @@ impl Context {
     fn with_kept<T>(&self, class: &Value, f: impl FnOnce(&Made) -> T) -> Option<T> {
         let changes = table::changes();
         if changes == u32::MAX { return None; }
-        let at = class.read_table(|t| (t.flags & REFUSES == 0).then(|| t.made.get()))??;
+        let at = with_notes(class, |t| (t.flags & REFUSES == 0).then(|| t.made.get()))??;
         let made = self.state().made.borrow();
         let found = made.get(at as usize).filter(|m| m.changes == changes && m.class.same(class)).map(f);
         found
@@ -1439,7 +1448,7 @@ impl Context {
             }
         };
         drop(kept);
-        class.read_table(|t| t.made.set(at as u32));
+        with_notes(class, |t| t.made.set(at as u32));
         drop(old);
     }
 
@@ -1505,10 +1514,24 @@ impl Context {
     }
 
     /// Whether what is kept for constructing `class` decides its constructions: it is a class whose
-    /// own class does not take calls of it over.
+    /// own class does not take calls of it over, or a function.
     fn constructs_plainly(&self, class: &Value) -> bool {
-        class.table_kind() == Some(abi::CLASS)
-            && !(self.rules().has(Rules::FIELD_ROLES) && self.t_guard(class, abi::CLASS) & GUARD_CALL != 0)
+        match class.table_kind() {
+            Some(abi::CLASS) => !(self.rules().has(Rules::FIELD_ROLES) && self.t_guard(class, abi::CLASS) & GUARD_CALL != 0),
+            Some(_) => false,
+            None => class.with_function(|_| ()).is_some(),
+        }
+    }
+
+    /// An empty object for the function `class` to construct, which stays its own initializer while nobody gives
+    /// it another prototype.
+    fn function_instance(&self, class: &Value) -> Res<Value> {
+        if let Some((proto, _)) = self.kept_construction(class) { return self.instance_with(class, &proto); }
+        let (object, proto) = self.instantiate_from(class)?;
+        if proto.table_kind().is_some() && self.plan(class).is_some_and(|plan| plan.receives) {
+            self.keep_construction(class, &object, proto, Some(class.clone()));
+        }
+        Ok(object)
     }
 
     /// Whether the arguments fill the parameters of the initializer `plan` is of as they are, and the
@@ -1754,7 +1777,7 @@ impl Context {
             if self.only_called(index) {
                 return self.raise_with(abi::NOT_CALLABLE, abi::MSG_CONSTRUCT, vec![self.kind_name(class)]);
             }
-            let object = self.instantiate(class)?;
+            let object = self.function_instance(class)?;
             self.run_constructor(class, class, object, args, named)?
         } else if class.tag() == abi::NATIVE {
             self.call_value(class, args)?

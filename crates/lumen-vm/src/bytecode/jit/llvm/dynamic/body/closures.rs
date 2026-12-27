@@ -101,7 +101,8 @@ mod tests {
 
     /// One free slot, the record of closures with [`COUNT`] captures, and an object with two owners in register 1.
     fn memory() -> Vec<u8> {
-        assert!(IMAGE + WORDS * 16 <= RECORDS && record() + size_of::<abi::Birth>() <= SLOT && SLOT + WORDS * 8 <= END);
+        let first = IMAGE + abi::Birth::WORDS as usize;
+        assert!(first + WORDS * 8 <= RECORDS && record() + size_of::<abi::Birth>() <= SLOT && SLOT + WORDS * 8 <= END);
         let mut m = vec![0; END];
         put(&mut m, 0, STACK as u64);
         put(&mut m, STACK + offset_of!(abi::CallStack, closures), RECORDS as u64);
@@ -110,11 +111,10 @@ mod tests {
         put32(&mut m, OLD, 2);
         for (n, value) in [7, 9, SLOT as u64].into_iter().enumerate() { put(&mut m, HEAP + n * 8, value); }
         put(&mut m, SLOT + abi::VIEW_OFFSET as usize, 0x77);
-        for n in 0..WORDS { put(&mut m, IMAGE + n * 16, n as u64 + 100); }
+        for n in 0..WORDS { put(&mut m, first + n * 8, n as u64 + 100); }
         // The view is an address in the slot.
-        put(&mut m, IMAGE + 16, u64::from(abi::RECORD_FIELDS));
-        put(&mut m, IMAGE + 24, u64::MAX);
-        put(&mut m, IMAGE, 1 | 1 << 32);
+        for n in 0..abi::Birth::MOVED as usize { put(&mut m, IMAGE + n * 8, u64::from(abi::VIEW_OFFSET) | u64::from(abi::RECORD_FIELDS) << 32); }
+        put(&mut m, first, 1 | 1 << 32);
         for (offset, value) in [
             (offset_of!(abi::Birth, image), IMAGE), (offset_of!(abi::Birth, left), HEAP), (offset_of!(abi::Birth, due), HEAP + 8),
             (offset_of!(abi::Birth, free), HEAP + 16), (offset_of!(abi::Birth, most), 3),
