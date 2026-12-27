@@ -1682,14 +1682,31 @@ impl Object {
         if len <= heap::ARRAY_BOX_MAX {
             return Self::alloc_array_iter(proto, values, 0);
         }
-        let packed: Vec<_> = values.map(PackedValue::pack).collect();
-        Self::new_array_from_packed(proto, props::PackedVec::from(packed))
+        // A long run lives outside the box. Give the sidecar a valid owner
+        // before consuming the iterator, which can unwind.
+        let usual = with_gc_state(|state| state.arrays_have(&proto));
+        let obj = Self::alloc_in(proto, Props::array_shell(), Exotic::Array, heap::SlotClass::Array0);
+        let bx = Gc::as_ptr(&obj) as *mut GcBox;
+        {
+            let mut b = obj.borrow_mut();
+            b.props.entries.push(Property::data(Value::Num(len as f64), true, false, false));
+            // SAFETY: Array0 has exactly the named cells and an unused sidecar.
+            unsafe { b.props.elems.adopt_in_box(heap::inline_dense(bx), 0, values) };
+            if usual {
+                b.props.mark_plain_array();
+            }
+        }
+        obj
     }
 
     /// [`Object::new_array_from_iter`] over an owned vector.
     #[inline]
     pub(crate) fn new_array_from_vec(proto: Option<Gc>, values: Vec<Value>) -> Gc {
-        Self::new_array_from_iter(proto, values.into_iter())
+        if values.len() <= heap::ARRAY_BOX_MAX {
+            return Self::new_array_from_iter(proto, values.into_iter());
+        }
+        let packed: Vec<PackedValue> = values.into_iter().map(PackedValue::pack).collect();
+        Self::new_array_from_packed(proto, props::PackedVec::from(packed))
     }
 
     /// An array without elements that is `len` long, with room for the first of them.
