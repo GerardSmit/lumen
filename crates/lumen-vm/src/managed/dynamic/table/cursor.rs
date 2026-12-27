@@ -913,6 +913,13 @@ impl Context {
             Err((source, next, mode)) => return self.t_step_ordered(it, source, next, mode),
         };
         let step = self.t_step_cursor(&mut cur);
+        // The match cursor was moved out, not cloned. Put it back even
+        // when there was no room for the result, before propagating failure.
+        #[cfg(feature = "aot-regex")]
+        if step.is_err() && matches!(cur, Cursor::Matches(_)) {
+            drop(on_cursor(it, |c| core::mem::replace(c, cur)));
+            return step;
+        }
         if let (Cursor::Hooked { object, .. }, Err(_) | Ok(None)) = (&cur, &step) {
             // An iterator that ended or failed is not closed.
             if self.hook(object, Hook::Return).is_some() { drop(on_cursor(it, |c| core::mem::replace(c, Cursor::Done))); }
