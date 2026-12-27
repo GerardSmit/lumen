@@ -205,12 +205,13 @@ pub struct Regex {
     /// [`FirstFilter::Atoms`] baked into a byte-indexed table (elements < 256): the scan loop
     /// becomes one load per position.
     pub(super) first_lut: Option<Box<[bool; 256]>>,
-    /// The program opens with an unbounded greedy `C*` / `C{m,}` outside every group. A
+    /// The program opens with an unbounded `C*` / `C{m,}` outside every group. A
     /// failed attempt at `s` then already tried every continuation an attempt at `s' ∈ (s, e)`
     /// could reach (`e` = end of the `C` run at `s`): the run's end choices from `s'` are a subset
     /// of those from `s`, and the continuation depends only on its position and its own
     /// captures, never on group 0's start. So the scan resumes at `e`, keeping `\w+@x`-style
-    /// scans linear instead of quadratic per run.
+    /// scans linear instead of quadratic per run. A lazy run followed by
+    /// a required literal tries the same continuations in reverse order.
     pub(super) lead_run: Option<Rep>,
     pub(super) options: Options,
     pub ngroups: usize,
@@ -241,12 +242,8 @@ impl Regex {
             Inst::Match,
         ]);
         let lead_run = match prog.get(1) {
-            Some(Inst::Many {
-                rep,
-                max: None,
-                greedy: true,
-                ..
-            }) => Some(rep.clone()),
+            Some(Inst::Many { rep, max: None, greedy, .. })
+                if *greedy || matches!(literal, Some((_, Required::AfterRun))) => Some(rep.clone()),
             _ => None,
         };
         let mut re = Regex {
@@ -370,11 +367,11 @@ fn required(prog: &[Inst], groups: usize) -> Option<(Needle, Required)> {
         if let Some(text) = bytes(body) { return Some((Needle::new(&text), Required::Whole)); }
     }
     // A leading unbounded run has no fixed width. Search for the literal
-    // immediately after it and walk back over that run only.
-    if let [Inst::Many { min: 1.., max: None, greedy: true, .. }, rest @ ..] = body {
+    // immediately after it and walk back over that run only. The literal
+    // must occur even if the run can be empty or prefers its shortest end.
+    if let [Inst::Many { max: None, .. }, rest @ ..] = body {
         let n = rest.iter().take_while(|i| matches!(i, Inst::Char(c) if *c < 256)).count();
-        if n == 0 { return None; }
-        return Some((Needle::new(&bytes(&rest[..n])?), Required::AfterRun));
+        if n != 0 { return Some((Needle::new(&bytes(&rest[..n])?), Required::AfterRun)); }
     }
     let needed = super::form::Needed::prefix(body)?;
     if needed.least == 0 && needed.text.len() == 1 { return None; }

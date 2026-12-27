@@ -732,6 +732,21 @@ fn class_runs_honor_ends_sticky_and_full_matches() {
 }
 
 #[test]
+fn a_lazy_run_can_skip_an_absent_literal_without_spending_the_backtrack_limit() {
+    let text = "a".repeat(16_500);
+    for pattern in ["[a-z]*?NEEDLE", ".*?needle", "a*needle", "a{3,}?needle"] {
+        assert_eq!(js_find(pattern, "", &text), None);
+    }
+    // Back up to the earliest start, including when the run itself
+    // matches the literal. Leave the choice of end to the matcher.
+    assert_eq!(js_find("a*?aa", "", "zaaaa"), Some((1, 3)));
+    assert_eq!(js_find("a*aa", "", "zaaaa"), Some((1, 5)));
+    assert_eq!(js_find("a*?xy", "", "zxy"), Some((1, 3)));
+    assert_eq!(js_find("a{2,}?xy", "", "axyzaaaxy"), Some((4, 9)));
+    assert_eq!(js_find("a*?xy[0-9]", "", "aaxyzaaxy3"), Some((5, 10)));
+}
+
+#[test]
 fn first_filter_looks_through_zero_width_prefixes() {
     assert_eq!(js_find("\\bfoo", "", "a foo"), Some((2, 5)));
     assert_eq!(js_find("(?=f)foo", "", "xfoo"), Some((1, 4)));
