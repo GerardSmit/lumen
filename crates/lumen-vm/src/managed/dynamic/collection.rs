@@ -189,6 +189,51 @@ fn growth_does_not_raise_the_ceiling_or_leave_old_cycles_behind() {
 }
 
 #[test]
+fn recent_passes_bound_old_cycles_through_stable_and_growing_populations() {
+    with_budget(32_768, (16 << 20) / CHUNK_BYTES as u32, |ctx| {
+        let base = ctx.heap.live_objects();
+        let cell = || ctx.object(Object::Cell(Value::NIL)).unwrap();
+        let mut roots = (0..Context::MIN_GROWTH + 128).map(|_| cell()).collect::<Vec<_>>();
+        assert_eq!(ctx.poll(), OK);
+        let mut recent = 0;
+        for growth in [0, 64] {
+            for _ in 0..24 {
+                let ceiling = ctx.heap.live_objects() + ctx.heap.counters().left();
+                let old = roots.remove(0);
+                let young = cell();
+                // A plain cell store has no remembered set. The edge from a
+                // survivor must still protect the new cell during a short pass.
+                ctx.write_cell(&young, old.clone()).unwrap();
+                ctx.write_cell(&old, young).unwrap();
+                for _ in 0..=growth { roots.push(cell()); }
+                for _ in 0..ctx.heap.counters().left() {
+                    let garbage = cell();
+                    ctx.write_cell(&garbage, garbage.clone()).unwrap();
+                }
+                assert_eq!(ctx.heap.live_objects(), ceiling);
+                let short = ctx.recent.get() != 0;
+                drop(cell());
+                assert!(ctx.read_cell(&ctx.read_cell(&old).unwrap()).unwrap().same(&old));
+                let live = base + roots.len() as i64 + 2;
+                if short {
+                    recent += 1;
+                    assert_eq!(ctx.heap.live_objects() + ctx.heap.counters().left(), ceiling);
+                    assert!(ctx.heap.live_objects() <= live + 6);
+                } else {
+                    assert_eq!(ctx.heap.live_objects(), live);
+                }
+                // The pair is now a cycle with no external owner.
+                drop(old);
+            }
+        }
+        assert!(recent >= 24);
+        assert_eq!(ctx.poll(), OK);
+        assert_eq!(ctx.heap.live_objects(), base + roots.len() as i64);
+        assert_eq!(ctx.pending.get(), 0);
+    });
+}
+
+#[test]
 fn backing_storage_retries_once_with_no_stale_allocation_error() {
     with_budget(32, 2, |ctx| {
         let base = ctx.heap.live_objects();
