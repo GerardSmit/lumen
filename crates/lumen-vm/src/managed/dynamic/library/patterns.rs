@@ -66,14 +66,12 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
     match id {
         I::PatternReplace | I::PatternReplaceAll => {
             let all = id == I::PatternReplaceAll || ctx.truthy(&arg(args, 3))?;
+            if all && is_regex(&pattern) && !regex::global(&pattern) { return ctx.raise(TYPE); }
             if let Some(to) = args.get(2) {
                 if let Some(done) = super::super::text::replace_plain(ctx, &text, &pattern, to, all) { return done; }
             }
             let regex = regex_of(ctx, &pattern, true)?;
-            let every = all || regex::global(&regex);
-            let flags = abi::REGEX_TEMPLATE | if every { abi::REGEX_ALL } else { 0 };
-            let call = vec![regex, text, arg(args, 2), Value::int(i64::from(flags)), Value::NIL];
-            ctx.intrinsic(I::RegexReplace, call)
+            regex::replace_pattern(ctx, &regex, &text, &arg(args, 2), all)
         }
         I::PatternSplit => {
             // The limit counts modulo 2^32 and converts before the separator.

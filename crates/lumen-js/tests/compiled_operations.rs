@@ -67,6 +67,12 @@ fn match_cursor() {
 }
 
 #[test]
+fn replace_positions() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/replace_positions.js");
+    check("replace_positions", program, include_str!("fixtures/compiled/replace_positions.txt"));
+}
+
+#[test]
 fn boxed_indices() {
     let program = include_str!("../../../examples/console-gc/programs/javascript/boxed_indices.js");
     check("boxed_indices", program, include_str!("fixtures/compiled/boxed_indices.txt"));
