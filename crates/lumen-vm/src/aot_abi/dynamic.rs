@@ -1102,6 +1102,8 @@ pub const NATIVE_METHOD: u64 = 1 << 32;
 pub const METHOD_BODY: u32 = 8;
 /// Flag in `c` of the `Call` service.
 pub const RECEIVER: u32 = 1 << 9;
+/// In a list call's `c`: some of the arguments are named.
+pub const NAMED: u32 = 1;
 /// [`Service::Call`] `c` bits 10 and up: the call site, an index plus one into the image's
 /// callee table, or 0. Only modules with NAMES_CALLEES have sites.
 pub const SITE_SHIFT: u32 = 10;
@@ -1553,9 +1555,14 @@ services! {
     /// [`Service::CallSite`] where `R(a)` holds a [`NATIVE`]: the intrinsic runs at once, and the
     /// site learns nothing.
     CallNative = 76, "aot-dynamic", lumen_d1_call_native, ANY;
-    /// Call `R(b)` with the list `R(c)` and, when `imm != 0`, the name to value
-    /// map in register `imm - 1`. `R(a)` receives the result.
+    /// Call `R(a)` with the arguments in the `b` registers from `a+1`, where those that `imm` has a bit for hold
+    /// lists of them. `R(a)` receives the result. With [`RECEIVER`] in `c` as [`Service::Call`], and with [`NAMED`]
+    /// the register behind the arguments holds a map from names to values.
     CallList = 65, "aot-dynamic", lumen_d1_call_list, ANY;
+    /// Construct `R(a)` with arguments as [`Service::CallList`] has them into `R(a)`.
+    ConstructList = 90, "aot-dynamic", lumen_d1_construct_list, ANY;
+    /// `R(a)` = a new list of what iterating `R(b)` yields.
+    Expand = 91, "aot-dynamic", lumen_d1_expand, ANY;
     /// Construct `R(a)` with `b - 1` arguments from `a+1` into `R(a)`.
     Construct = 66, "aot-dynamic", lumen_d1_construct, ANY;
     /// Begin [`Service::Construct`] for compiled code to finish: the instance replaces the class
@@ -2682,6 +2689,9 @@ intrinsics! {
     /// `(table, key)`: what `table` holds under `key` now is how the library goes over values, for as long as it holds
     /// that: see [`CallStack::library`]. The table is the one of what all values of a kind inherit, or their iterators.
     WatchMember = 906;
+    /// `(function, receiver, values...)`: the function with `values` bound before the arguments of each call, and with
+    /// `receiver` where it takes one, as [`Intrinsic::CallWithReceiver`] gives it. Its name tells that it is bound.
+    BindReceiver = 907;
     /// `(text, delimiter, keep_empty, limit)`: the pieces, splitting from the end when a limit is given.
     TextSplitReverse = 903;
     /// `()`: stop in the debugger attached to the running program, if there is one. Nothing happens without one.

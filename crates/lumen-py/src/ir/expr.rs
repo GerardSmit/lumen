@@ -4,7 +4,7 @@
 use std::rc::Rc;
 
 use lumen_vm::aot_abi::dynamic::{self as abi, Intrinsic};
-use lumen_vm::ir::{Args, Arith, Compare, Const, Op, Reg, Results};
+use lumen_vm::ir::{Args, Arith, Compare, Const, Op, Part, Reg, Results};
 
 use super::function::{free_names, Body, Fx};
 use super::{fail, R};
@@ -400,6 +400,21 @@ impl<'c, 'a> Fx<'c, 'a> {
         Ok(())
     }
 
+    /// Arguments, some of which stand for all that an iterable yields, for a call with `others` of its own.
+    pub(super) fn parts(&mut self, args: &'a [Expr], others: usize) -> R<Vec<Part>> {
+        if args.len() + others > Part::MOST {
+            let list = self.b.reg();
+            self.display(list, args, abi::LIST)?;
+            return Ok(vec![Part::All(list)]);
+        }
+        args.iter().map(|x| {
+            let ExprKind::Starred { value, .. } = &x.kind else { return Ok(Part::One(self.expr(x)?)) };
+            let (src, dst) = (self.expr(value)?, self.b.reg());
+            self.b.emit(Op::Expand { dst, src });
+            Ok(Part::All(dst))
+        }).collect()
+    }
+
     fn call_to(&mut self, e: &'a Expr, func: &'a Expr, args: &'a [Expr], keywords: &'a [Keyword], dst: Reg) -> R<()> {
         let plain = keywords.is_empty() && !args.iter().any(is_starred);
         let callee = match &func.kind {
@@ -440,20 +455,7 @@ impl<'c, 'a> Fx<'c, 'a> {
             self.b.call(dst, callee, regs);
             return Ok(());
         }
-        let list = self.b.reg();
-        self.b.emit(Op::New { dst: list, kind: abi::LIST, items: vec![] });
-        for x in args {
-            match &x.kind {
-                ExprKind::Starred { value, .. } => {
-                    let from = self.expr(value)?;
-                    self.b.emit(Op::Extend { to: list, from });
-                }
-                _ => {
-                    let r = self.expr(x)?;
-                    self.b.emit(Op::Append { to: list, items: Args::one(r) });
-                }
-            }
-        }
+        let parts = self.parts(args, 0)?;
         let names = if keywords.is_empty() {
             None
         } else {
@@ -475,7 +477,7 @@ impl<'c, 'a> Fx<'c, 'a> {
             }
             Some(map)
         };
-        self.b.emit(Op::CallList { dst, callee, list, names });
+        self.b.emit(Op::CallList { dst, callee, receiver: None, parts, names });
         Ok(())
     }
 

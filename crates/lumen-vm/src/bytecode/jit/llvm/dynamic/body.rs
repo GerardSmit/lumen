@@ -7,7 +7,7 @@ use super::twin::{self, Kind, Sites};
 use crate::aot_abi::{self, dynamic::{self as abi, Intrinsic, Rules, Service}};
 use crate::bytecode::jit::emit;
 use crate::bytecode::ArithOp;
-use crate::ir::{self, Args, Arith, Capture, Compare, Const, Flow, Node, Number, Op, Operand, Reg, Results, Spread};
+use crate::ir::{self, Args, Arith, Capture, Compare, Const, Flow, Node, Number, Op, Operand, Part, Reg, Results, Spread};
 use lumen_codegen::{
     BinaryOp as Bin, Block, CheckedOp, ConvOp, FuncRef, Function, FunctionBuilder, IntCC, MemKind, Type, UnaryOp, Value,
 };
@@ -31,6 +31,9 @@ const RAISED: u32 = 1 << 31;
 
 /// The first of consecutive registers, or zero when there are none.
 fn first(regs: &[Reg]) -> u32 { regs.first().map_or(0, |&r| r as u32) }
+
+/// A bit for each part that is a list.
+fn lists(parts: &[Part]) -> u32 { parts.iter().rev().fold(0, |all, p| all << 1 | u32::from(matches!(p, Part::All(_)))) }
 
 /// The operands of a service that takes `count + 1`, or zero and where the open values start.
 fn counted(first: u32, args: &Args) -> (u32, u32) {
@@ -3677,7 +3680,7 @@ impl Lower<'_, '_, '_> {
         let f = self.f;
         let op = &f.code[self.pc].op;
         let site = match op {
-            Op::Call { callee, .. } if self.rules.has(Rules::NAMES_CALLEES) =>
+            Op::Call { callee, .. } | Op::CallList { callee, .. } if self.rules.has(Rules::NAMES_CALLEES) =>
                 self.spellings.get(&(*callee as u32)).cloned().map_or(0, |s| self.build.callee(&s)),
             _ => 0,
         };
@@ -3915,7 +3918,15 @@ impl Lower<'_, '_, '_> {
                 self.call_function(r(callee), count, passes, open, hands)?;
                 return self.return_values(r(callee), 0, r(callee));
             }
-            Op::CallList { dst, callee, list, names } => self.call(Service::CallList, r(dst), r(callee), r(list), names.map_or(0, |r| r as u32 + 1))?,
+            Op::Expand { dst, src } => {
+                self.call(Service::Expand, r(dst), r(src), 0, 0)?;
+                self.known.insert(r(dst), abi::REF);
+            }
+            Op::CallList { callee, receiver, parts, names, .. } => {
+                let flags = if receiver.is_some() { abi::RECEIVER } else { 0 } | if names.is_some() { abi::NAMED } else { 0 } | site << abi::SITE_SHIFT;
+                self.call(Service::CallList, r(callee), parts.len() as u32, flags, lists(parts))?;
+            }
+            Op::ConstructList { class, parts, .. } => self.call(Service::ConstructList, r(class), parts.len() as u32, 0, lists(parts))?,
             Op::Construct { dst, args, .. } => self.construct(r(dst), args.len() as u32 + 1)?,
             Op::Instance { dst, init, class, asks } => self.instance(r(dst), r(init), r(class), *asks)?,
             Op::GuardInstance { dst, class, values, span, other } =>

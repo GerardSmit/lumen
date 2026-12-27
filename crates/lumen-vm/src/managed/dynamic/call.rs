@@ -5,6 +5,7 @@
 //! building blocks that `enter` composes and that a fiber uses to start,
 //! park and resume a body. [`Context::deliver_results`] stores the results of
 //! a call whose caller was suspended while it ran.
+use super::parts::Parts;
 use super::*;
 use alloc::{string::String, vec};
 use core::mem;
@@ -149,7 +150,7 @@ fn cell_set(cell: &Value, value: Value) -> Option<Value> {
 }
 
 impl Context {
-    fn slot(&self, index: usize) -> *mut Value { self.state().stack[index].get() }
+    pub(super) fn slot(&self, index: usize) -> *mut Value { self.state().stack[index].get() }
 
     fn base_pointer(&self, base: usize) -> *mut Word { self.slot(base).cast::<Word>() }
 
@@ -500,7 +501,7 @@ impl Context {
 
     /// How a call from register `a`, or from a callback argument slice, enters
     /// `function` directly. Only register calls use Entry::source.
-    fn direct_entry(&self, function: &Value, a: Option<u32>, count: u32, has_receiver: bool) -> Option<Entry> {
+    pub(super) fn direct_entry(&self, function: &Value, a: Option<u32>, count: u32, has_receiver: bool) -> Option<Entry> {
         let index = function.with_function(Function::direct_index)??;
         let info = self.state().module.functions.get(index as usize)?;
         let body = info.body.get()?;
@@ -607,9 +608,9 @@ impl Context {
         let result = {
             #[cfg(feature = "aot-fiber")]
             let _boundary = self.native_boundary();
-            self.direct_frame_of(f.clone(), target, entry, None, |i| match i {
-                0 => object.clone(),
-                i => list.read_table(|t| t.items.get(i - 1).cloned()).flatten().unwrap_or_default(),
+            self.direct_frame_of(f.clone(), target, entry, None, |mut frame| {
+                frame.push(object.clone());
+                library::read_items(list, |items| items.iter().for_each(|v| frame.push(v.clone())));
             }, |status| self.finish_direct(status, true))?
         };
         Some(result.map(|first| first.unwrap_or_else(|| self.first_result())))
@@ -663,13 +664,14 @@ impl Context {
         &self, function: Value, entry: Entry, site: Option<[u32; 2]>,
         argument: impl Fn(usize) -> Value, finish: impl FnOnce(u32) -> Res<T>,
     ) -> Option<Res<T>> {
-        self.direct_frame_of(function, Value::NIL, entry, site, argument, finish)
+        self.direct_frame_of(function, Value::NIL, entry, site, |mut frame| (0..entry.bound).for_each(|i| frame.push(argument(i))), finish)
     }
 
-    /// [`Context::direct_frame`] as a part of constructing the class `target`, or NIL.
-    fn direct_frame_of<T>(
+    /// [`Context::direct_frame`] as a part of constructing the class `target`, or NIL. `fill` gives all the arguments
+    /// in order, and calls nothing.
+    pub(super) fn direct_frame_of<T>(
         &self, function: Value, target: Value, entry: Entry, site: Option<[u32; 2]>,
-        argument: impl Fn(usize) -> Value, finish: impl FnOnce(u32) -> Res<T>,
+        fill: impl FnOnce(Frame<'_>), finish: impl FnOnce(u32) -> Res<T>,
     ) -> Option<Res<T>> {
         let state = self.state();
         if !state.named.borrow().is_nil() { return None; }
@@ -687,11 +689,7 @@ impl Context {
                 activations.push_with_retry(self, activation)?;
             }
             state.set_top(end);
-            for i in 0..entry.bound {
-                let target = if i < entry.params { base + i } else { start + (i - entry.params) };
-                // SAFETY: inside the range reserved above; the slot holds NIL.
-                drop(unsafe { mem::replace(&mut *self.slot(target), argument(i)) });
-            }
+            fill(Frame { ctx: self, base, start, params: entry.params, bound: entry.bound, next: 0 });
             self.clear_pack();
             let status = self.enter_body(entry.body, base, 0);
             finish(status)
@@ -728,7 +726,7 @@ impl Context {
     }
 
     /// Finish a direct call whose body ended with `status` and store the results the caller wants.
-    fn leave_direct(&self, r: &Regs, a: u32, want: u32, status: u32) -> Res<()> {
+    pub(super) fn leave_direct(&self, r: &Regs, a: u32, want: u32, status: u32) -> Res<()> {
         match self.finish_direct(status, false)? {
             Some(value) if want == 1 => drop(value),
             Some(value) if want == 2 => r.set(a, value),
@@ -788,7 +786,7 @@ impl Context {
         if b != 0 && !has_receiver && want <= 2 && native.tag == abi::REF && !ctx.rules().has(Rules::CLASS_NEEDS_NEW) {
             let class = r.get(a);
             ctx.mark_site(a, want);
-            if let Some(made) = ctx.construct_known(r, a, b - 1, &class) {
+            if let Some(made) = ctx.construct_known(&Parts::registers(r, a + 1, b - 1), &class) {
                 let value = match made { Ok(v) => v, Err(status) => return failed(status) };
                 ctx.clear_pack();
                 match want {
@@ -844,7 +842,7 @@ impl Context {
     }
 
     /// Name the callee of a failed call at its site.
-    fn call_failed(&self, r: &Regs, a: u32, c: u32, status: u32) -> Res<()> {
+    pub(super) fn call_failed(&self, r: &Regs, a: u32, c: u32, status: u32) -> Res<()> {
         let receiver = if c & abi::RECEIVER != 0 { r.get(a - 1) } else { r.get(a + 1) };
         self.name_callee(c >> abi::SITE_SHIFT, Some(receiver));
         Err(status)
@@ -1209,7 +1207,7 @@ impl Context {
         Ok(map)
     }
 
-    fn invoke_keywords(&self, f: &Value, args: Vec<Value>, named: &Value) -> Res<()> {
+    pub(super) fn invoke_keywords(&self, f: &Value, args: Vec<Value>, named: &Value) -> Res<()> {
         if self.length(named)? == 0 { return self.invoke(f, args); }
         if f.table_kind() == Some(abi::CLASS) { return self.construct_pack(f, args, Some(named)); }
         if f.tag() == abi::NATIVE { return self.invoke_native_keywords(f, args, named); }
@@ -1513,44 +1511,41 @@ impl Context {
             && !(self.rules().has(Rules::FIELD_ROLES) && self.t_guard(class, abi::CLASS) & GUARD_CALL != 0)
     }
 
-    /// Whether the `count` arguments from `R(a + 1)` fill the parameters of the initializer `plan`
-    /// is of as they are, and the stack has room for its activation.
-    fn enters(&self, r: &Regs, a: u32, count: u32, plan: &Plan) -> bool {
+    /// Whether the arguments fill the parameters of the initializer `plan` is of as they are, and the
+    /// stack has room for its activation.
+    fn enters(&self, parts: &Parts<'_>, plan: &Plan) -> bool {
         let state = self.state();
-        (plan.least..=plan.params).contains(&(count as usize + 1)) && state.named.borrow().is_nil()
-            && (0..count).all(|i| r.word(a + 1 + i).tag != abi::HOLE) && self.stack_reaches(state.top() + plan.size)
+        parts.whole().is_some_and(|count| (plan.least..=plan.params).contains(&(count + 1)))
+            && state.named.borrow().is_nil() && self.stack_reaches(state.top() + plan.size)
     }
 
     /// Push the activation of the initializer `init` of a construction of `class` at the top of the
-    /// stack, with `object` and the `count` arguments from `R(a + 1)` in its registers. Returns
-    /// its base.
-    fn push_construction(&self, r: &Regs, a: u32, count: u32, class: &Value, object: &Value, init: &Value, entry: &Plan) -> Res<usize> {
+    /// stack, with `object` and the arguments, which [`Context::enters`] accepted, in its registers.
+    /// Returns its base.
+    fn push_construction(&self, parts: &Parts<'_>, class: &Value, object: &Value, init: &Value, entry: &Plan) -> Res<usize> {
         let state = self.state();
         let start = state.top();
+        let given = parts.whole().unwrap_or(0) as u32 + 1;
         {
             let target = if entry.reads_target { class.clone() } else { Value::NIL };
-            let activation = Activation { function: init.clone(), target, base: start as u32, varargs: 0, given: count + 1, info: entry.index, site: [0, 0] };
+            let activation = Activation { function: init.clone(), target, base: start as u32, varargs: 0, given, info: entry.index, site: [0, 0] };
             let mut activations = state.activations.borrow_mut();
             activations.push_with_retry(self, activation)?;
         }
         state.set_top(start + entry.size);
-        // SAFETY: inside the range `enters` found the stack to reach; the slots hold NIL.
-        drop(unsafe { mem::replace(&mut *self.slot(start), object.clone()) });
-        for i in 0..count {
-            // SAFETY: as above.
-            drop(unsafe { mem::replace(&mut *self.slot(start + 1 + i as usize), r.get(a + 1 + i)) });
-        }
+        let mut frame = Frame { ctx: self, base: start, start, params: entry.params, bound: entry.params, next: 0 };
+        frame.push(object.clone());
+        parts.each(|v| frame.push(v.clone()));
         self.clear_pack();
         Ok(start)
     }
 
-    /// Construct an instance of `class`, with the `count` arguments in the registers after `a`, as
-    /// a kept construction says, running its initializer as a direct call does. None when the
-    /// construction needs the general path.
-    fn construct_known(&self, r: &Regs, a: u32, count: u32, class: &Value) -> Option<Res<Value>> {
+    /// Construct an instance of `class` as a kept construction says, running its initializer as a
+    /// direct call does. None when the construction needs the general path.
+    pub(super) fn construct_known(&self, parts: &Parts<'_>, class: &Value) -> Option<Res<Value>> {
         if !self.constructs_plainly(class) { return None; }
         let (proto, init, plan) = self.with_kept(class, |m| (m.proto.clone(), m.init.clone(), m.plan))?;
-        let entry = if init.is_nil() { None } else { Some(plan.filter(|plan| self.enters(r, a, count, plan))?) };
+        let entry = if init.is_nil() { None } else { Some(plan.filter(|plan| self.enters(parts, plan))?) };
         let object = match self.instance_with(class, &proto) {
             Ok(object) => object,
             Err(status) => return Some(Err(status)),
@@ -1559,7 +1554,7 @@ impl Context {
         #[cfg(feature = "aot-fiber")]
         let _boundary = self.native_boundary();
         let result = self.with_native_depth(|| {
-            let start = self.push_construction(r, a, count, class, &object, &init, &entry)?;
+            let start = self.push_construction(parts, class, &object, &init, &entry)?;
             let status = self.enter_body(entry.body, start, 0);
             self.finish_direct(status, false).map(|v| v.unwrap_or_else(|| self.first_result()))
         });
@@ -1654,16 +1649,17 @@ impl Context {
         #[cfg(feature = "aot-fiber")]
         if self.in_fiber() { return Err(crate::aot_abi::UNSUPPORTED); }
         // Nothing here runs code of the program or writes a register of the caller.
+        let parts = Parts::registers(r, a + 1, count);
         let entered = r.peek(a, |class| {
             if !self.constructs_plainly(class) { return None; }
             self.with_kept(class, |made| {
-                let plan = made.plan.filter(|plan| self.enters(r, a, count, plan))?;
+                let plan = made.plan.filter(|plan| self.enters(&parts, plan))?;
                 let object = match self.t_born(class, &made.proto, made.room.get() as usize) {
                     Ok(object) => object,
                     Err(status) => return Some(Err(status)),
                 };
                 let gone = self.t_keep_birth(class, made, &plan, &object);
-                Some(self.push_construction(r, a, count, class, &object, &made.init, &plan).map(|_| (object, plan.body, gone)))
+                Some(self.push_construction(&parts, class, &object, &made.init, &plan).map(|_| (object, plan.body, gone)))
             }).flatten()
         });
         let Some(entered) = entered else { return Err(crate::aot_abi::UNSUPPORTED) };
@@ -1688,7 +1684,8 @@ impl Context {
             self.raw_get(class, self.constant(name)).ok().flatten()
         };
         let Some(init) = r.peek(class, own) else { return DECLINED };
-        let Some(plan) = self.plan(&init).filter(|plan| plan.receives && self.enters(r, a, count, plan)) else { return DECLINED };
+        let parts = Parts::registers(r, a + 1, count);
+        let Some(plan) = self.plan(&init).filter(|plan| plan.receives && self.enters(&parts, plan)) else { return DECLINED };
         // Watch the parent itself first. The second entry must describe
         // the very same lookup, even if dropping a displaced owner ran
         // code. Reserve disjoint names for the two kinds of OWN entry.
@@ -1703,7 +1700,7 @@ impl Context {
                 self.t_keep_own(&child, name | abi::Lookup::PARENT, &init, &plan);
             }
         }
-        self.push_construction(r, a, count, &r.get(target), &r.get(a), &init, &plan)?;
+        self.push_construction(&parts, &r.get(target), &r.get(a), &init, &plan)?;
         // SAFETY: only compiled code uses the header, and none runs now.
         unsafe { (*state.activations.header()).result = plan.body as usize as u64 };
         Ok(())
@@ -2114,12 +2111,11 @@ service! {
     fn lumen_d1_leave(ctx, r, a, b, c, imm) {
         ctx.leave_direct(&r, a, c & (abi::RECEIVER - 1), imm).or_else(|status| ctx.call_failed(&r, a, c, status))
     }
-    fn lumen_d1_call_list(ctx, r, a, b, c, imm) {
-        let f = r.get(b);
-        let args = ctx.collect(&r.get(c))?;
-        ctx.mark_site(a, 2);
-        if imm != 0 { ctx.invoke_keywords(&f, args, &r.get(imm - 1))?; } else { ctx.invoke(&f, args)?; }
-        ctx.deliver_pack(&r, a, 2);
+    fn lumen_d1_call_list(ctx, r, a, b, c, imm) { ctx.call_parts(a, &Parts { r: &r, first: a + 1, count: b, lists: imm }, c) }
+    fn lumen_d1_construct_list(ctx, r, a, b, c, imm) { ctx.construct_parts(a, &Parts { r: &r, first: a + 1, count: b, lists: imm }) }
+    fn lumen_d1_expand(ctx, r, a, b, c, imm) {
+        let items = ctx.collect(&r.get(b))?;
+        r.set(a, ctx.new_list(abi::LIST, items)?);
         Ok(())
     }
     fn lumen_d1_construct_enter(ctx, r, a, b, c, imm) {
@@ -2134,7 +2130,7 @@ service! {
     fn lumen_d1_construct(ctx, r, a, b, c, imm) {
         let class = r.get(a);
         ctx.mark_site(a, 2);
-        if let Some(made) = ctx.construct_known(&r, a, b.saturating_sub(1), &class) {
+        if let Some(made) = ctx.construct_known(&Parts::registers(&r, a + 1, b.saturating_sub(1)), &class) {
             r.set(a, made?);
             return Ok(());
         }

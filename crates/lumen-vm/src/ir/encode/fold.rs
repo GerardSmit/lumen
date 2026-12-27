@@ -3,6 +3,7 @@ use super::assign::fixed_end;
 use super::live;
 use super::rewrite::{clobbers, runs, Edit, Work, ADDED};
 use super::Asks;
+use crate::ir::expand;
 use crate::ir::fit::moved;
 use crate::ir::{successors, Args, Compare, Const, Function, Inst, Intrinsic, Op, Over, Reg, Results};
 use std::collections::{BTreeMap, BTreeSet};
@@ -10,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 /// Services that are ordinary functions are called like any other, with nil for a receiver where the
 /// interpreter's calls have one (`receives`).
 pub(super) fn services(f: &mut Function, calls: &dyn Fn(Intrinsic) -> bool, receives: bool) {
+    expand::in_lists(f);
     // Bytecode has no such call and does not tell functions apart.
     for i in &mut f.code {
         match i.op {

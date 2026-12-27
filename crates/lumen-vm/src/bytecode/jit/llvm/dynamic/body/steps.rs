@@ -411,17 +411,10 @@ impl Lower<'_, '_, '_> {
         Ok(())
     }
 
-    /// [`Op::StepsPlainly`]: a list without names or prototypes of its own, where the [`Op::Iterate`] that stays for
-    /// everything else takes that as enough. Where that one asks the runtime, which looks for a way to iterate that the
-    /// program gave to all lists, the answer is no.
+    /// [`Op::StepsPlainly`]: a list without names or prototypes of its own, while the program changed nothing about how
+    /// the library goes over lists.
     pub(super) fn steps_plainly(&mut self, dst: u32, src: u32) -> Result<(), String> {
-        let kept = self.f.code.iter().enumerate().skip(self.pc + 1).find_map(|(at, i)| match i.op {
-            Op::Iterate { dst, src, over } => Some((at, dst as u32, src as u32, over as u32)),
-            _ => None,
-        });
-        let in_place = !self.cold() && kept.is_some_and(|(at, it, from, over)| from == src && self.iterators.get(&at) == Some(&it)
-            && self.ranges.contains_key(&it) && self.rules.item_values(over));
-        if !in_place {
+        if self.cold() || self.rules.has(Rules::ITERATES_PAIRS) {
             let none = self.int(0);
             return self.store_flag(dst, none);
         }

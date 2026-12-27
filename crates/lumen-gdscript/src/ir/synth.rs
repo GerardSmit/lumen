@@ -4,7 +4,7 @@
 
 use lumen_common::geometry::{Method, Ret};
 use lumen_vm::aot_abi::dynamic::{self as abi, Intrinsic};
-use lumen_vm::ir::{Arith, Args, Compare, Const, FuncId, Narrow, Op, Operand, Reg, Results};
+use lumen_vm::ir::{Arith, Args, Compare, Const, FuncId, Narrow, Op, Operand, Part, Reg, Results};
 
 use super::function::Body;
 use super::plan::Ty;
@@ -406,7 +406,7 @@ pub fn globals(lower: &mut Lower<'_>) -> Result<(), String> {
         let (t, out) = (l.b().regs(2), l.b().reg());
         l.b().emit(Op::RestList { dst: t, tuple: false });
         l.b().constant(t + 1, Const::Native(Intrinsic::TextJoined));
-        l.b().emit(Op::CallList { dst: out, callee: t + 1, list: t, names: None });
+        l.b().emit(Op::CallList { dst: out, callee: t + 1, receiver: None, parts: vec![Part::All(t)], names: None });
         l.b().ret(Args::one(out));
         Ok(())
     })?;
@@ -544,7 +544,7 @@ fn utility(lower: &mut Lower<'_>, name: &str, id: u32) -> Result<FuncId, String>
             l.b().emit(Op::RestList { dst: t, tuple: false });
             l.b().library(t, Intrinsic::ListTruncateNumbers, [t]);
             l.b().constant(t + 1, Const::Native(Intrinsic::Range));
-            l.b().emit(Op::CallList { dst: t + 2, callee: t + 1, list: t, names: None });
+            l.b().emit(Op::CallList { dst: t + 2, callee: t + 1, receiver: None, parts: vec![Part::All(t)], names: None });
             let out = l.b().reg();
             l.b().library(out, Intrinsic::ListFrom, [t + 2]);
             l.b().ret(Args::one(out));

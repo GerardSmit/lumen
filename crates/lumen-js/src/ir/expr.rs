@@ -1,7 +1,7 @@
 //! Expressions.
 
 use lumen_vm::aot_abi::dynamic::{Intrinsic as I, LIST, MISSING, OBJECT};
-use lumen_vm::ir::{run, Args, Arith, Compare, Const, Kinds, Op, Operand, Reg, Results};
+use lumen_vm::ir::{run, Args, Arith, Compare, Const, Kinds, Op, Operand, Part, Reg, Results};
 
 use super::function::{literal, Compiler, Kind, Member, Place, Res, Variable};
 use super::scope::{self, assigns, id, Opens, Text, CLASS, HOME, NEW_TARGET, PROTOTYPE, THIS};
@@ -972,6 +972,28 @@ impl Compiler<'_> {
         Ok(())
     }
 
+    /// Arguments with spreads among them.
+    fn parts(&mut self, items: &[ArrayElem]) -> Res<Vec<Part>> {
+        if items.len() > Part::MOST {
+            let list = self.reg();
+            self.list(items, list)?;
+            return Ok(vec![Part::All(list)]);
+        }
+        let all: Vec<&Expr> = items.iter().filter_map(|a| match a { ArrayElem::Item(e) | ArrayElem::Spread(e) => Some(e), _ => None }).collect();
+        items.iter().enumerate().map(|(n, item)| {
+            let later = all.get(n + 1..).unwrap_or(&[]);
+            Ok(match item {
+                ArrayElem::Item(e) => Part::One(self.operand(e, later)?),
+                ArrayElem::Spread(e) => {
+                    let (src, dst) = (self.operand(e, &[])?, self.reg());
+                    self.emit(Op::Expand { dst, src });
+                    Part::All(dst)
+                }
+                ArrayElem::Hole => return Err("an argument that is missing".into()),
+            })
+        }).collect()
+    }
+
     /// The values of items without spreads.
     pub(super) fn items(&mut self, items: &[ArrayElem]) -> Res<Vec<Reg>> {
         let mut regs = Vec::new();
@@ -1229,11 +1251,10 @@ impl Compiler<'_> {
         let (callee, receiver) = self.callee(callee, &later)?;
         if optional { self.link(callee)?; }
         if args.iter().any(|a| matches!(a, ArrayElem::Spread(_))) {
-            let list = self.reg();
-            self.list(args, list)?;
+            let parts = self.parts(args)?;
             self.position(pos);
-            let dst = dst.unwrap_or(list);
-            self.emit(Op::library(dst, I::ApplyWithReceiver, [callee, receiver, list]));
+            let dst = dst.unwrap_or_else(|| self.reg());
+            self.emit(Op::CallList { dst, callee, receiver: Some(receiver), parts, names: None });
             return Ok(());
         }
         let args = self.items(args)?;
@@ -1248,10 +1269,9 @@ impl Compiler<'_> {
         let later: Vec<&Expr> = args.iter().filter_map(|a| match a { ArrayElem::Item(e) | ArrayElem::Spread(e) => Some(e), _ => None }).collect();
         let class = self.operand(callee, &later)?;
         if args.iter().any(|a| matches!(a, ArrayElem::Spread(_))) {
-            let list = self.reg();
-            self.list(args, list)?;
+            let parts = self.parts(args)?;
             self.position(pos);
-            self.emit(Op::library(dst, I::ConstructList, [class, list]));
+            self.emit(Op::ConstructList { dst, class, parts });
             return Ok(());
         }
         let args = self.items(args)?;

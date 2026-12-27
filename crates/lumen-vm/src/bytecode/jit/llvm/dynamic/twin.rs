@@ -1150,7 +1150,7 @@ impl<'a> Analysis<'a> {
                 result: matches!(id, Intrinsic::MapHas | Intrinsic::MapDelete | Intrinsic::TextContains
                     | Intrinsic::TextStartsWith | Intrinsic::TextEndsWith).then_some(Kind::Bool),
             },
-            Op::CallList { .. } | Op::Construct { .. } if self.ir.suspends => Act::Unknown,
+            Op::CallList { .. } | Op::Construct { .. } | Op::ConstructList { .. } if self.ir.suspends => Act::Unknown,
             Op::Call { .. } | Op::TailCall { .. } | Op::Return { .. } | Op::Varargs { .. } | Op::Yield { .. } | Op::Await { .. } | Op::Delegate { .. }
             | Op::IterateAsync { .. } | Op::NextAsync { .. } | Op::CloseAsync { .. } | Op::NewTarget { .. } => Act::Unknown,
             _ => effect(),

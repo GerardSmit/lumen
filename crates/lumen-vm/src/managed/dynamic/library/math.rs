@@ -3,7 +3,7 @@ use crate::numeric::Extremum;
 use lumen_common::ecma_math;
 
 #[inline(never)]
-pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
+pub(in crate::managed::dynamic) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
     use Intrinsic as I;
     match id {
         I::Floor => integral(ctx, args, libm::floor),

@@ -162,6 +162,23 @@ impl<const N: usize> From<[Reg; N]> for Args {
     fn from(regs: [Reg; N]) -> Self { Self { regs: regs.to_vec(), open: false } }
 }
 
+/// A part of the arguments of a call that gets some of them in lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    One(Reg),
+    /// The elements of a list or tuple by position, whatever way to iterate it the program has given it. One that is
+    /// missing is what reading it gives.
+    All(Reg),
+}
+
+impl Part {
+    /// The most parts of one call. A frontend puts more of them into one list.
+    pub const MOST: usize = 32;
+
+    pub fn reg(&self) -> Reg { match *self { Self::One(r) | Self::All(r) => r } }
+    pub fn reg_mut(&mut self) -> &mut Reg { match self { Self::One(r) | Self::All(r) => r } }
+}
+
 /// Where the results of a call go.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Results {
@@ -343,9 +360,14 @@ pub enum Op {
     Call { callee: Reg, receiver: Option<Reg>, args: Args, results: Results },
     /// Return what the callee returns. The callee takes the place of this function's frame.
     TailCall { callee: Reg, receiver: Option<Reg>, args: Args },
-    /// Call with the arguments in a list, and named ones in a map.
-    CallList { dst: Reg, callee: Reg, list: Reg, names: Option<Reg> },
+    /// Everything that iterating `src` yields now, as a list that only one operation after it reads, once, as a
+    /// [`Part::All`]. An output can leave out the list where nobody can tell. `dst` is not `src`.
+    Expand { dst: Reg, src: Reg },
+    /// Call with arguments of which some are in lists, and named ones in a map.
+    CallList { dst: Reg, callee: Reg, receiver: Option<Reg>, parts: Vec<Part>, names: Option<Reg> },
     Construct { dst: Reg, class: Reg, args: Vec<Reg> },
+    /// [`Op::Construct`] with arguments of which some are in lists.
+    ConstructList { dst: Reg, class: Reg, parts: Vec<Part> },
     /// Make the instance that [`Op::Construct`] of `class` makes first, and put the function that then initializes it in
     /// `init`, for a call with the instance as its receiver. Both are nil, and nothing happened, where that is not all
     /// that a construction does, or, without `asks`, where that function asks for the class: whoever calls it has to
@@ -384,8 +406,8 @@ pub enum Op {
     /// Whether `src` holds a closure of the function `function` as [`Op::Closure`] makes it, as a bool. An output may
     /// always answer false.
     IsClosure { dst: Reg, src: Reg, function: FuncId },
-    /// Whether the [`Op::Iterate`] of `src` that follows would step through the elements of a list by position, up to its
-    /// length at each step, without a look for other ways to iterate it. An output may always answer false.
+    /// Whether an [`Op::Iterate`] of `src` steps through the elements of a list by position, up to its length at each
+    /// step, without a look for other ways to iterate it. An output may always answer false.
     StepsPlainly { dst: Reg, src: Reg },
     /// What the closure in `closure`, which [`Op::IsClosure`] said is one of `function`, captured in place of `index`:
     /// the value, or with `cell` the cell itself.
@@ -531,6 +553,12 @@ impl Op {
         }
     }
 
+    pub(crate) fn writes(&self, r: Reg) -> bool {
+        let mut found = false;
+        self.visit(&mut |x, written| found |= written && x == r);
+        found
+    }
+
     /// Call `f` with every register operand, and whether it is written.
     pub fn visit(&self, f: &mut dyn FnMut(Reg, bool)) {
         fn all(f: &mut dyn FnMut(Reg, bool), rs: &[Reg]) { rs.iter().for_each(|&r| f(r, false)); }
@@ -545,7 +573,7 @@ impl Op {
             Self::Copy { dst, src } | Self::NewCell { dst, src } | Self::Negate { dst, src } | Self::Invert { dst, src }
             | Self::Truth { dst, src, .. } | Self::IsKind { dst, src, .. } | Self::Convert { dst, src, .. } | Self::Length { dst, src }
             | Self::CopyValue { dst, src } | Self::GetPrototype { dst, src } | Self::Iterate { dst, src, .. }
-            | Self::Await { dst, src } | Self::Delegate { dst, src } | Self::Increment { dst, src, .. } | Self::IterateAsync { dst, src }
+            | Self::Await { dst, src } | Self::Delegate { dst, src } | Self::Increment { dst, src, .. } | Self::IterateAsync { dst, src } | Self::Expand { dst, src }
             | Self::GetCell { dst, cell: src, .. } | Self::IsClosure { dst, src, .. } | Self::StepsPlainly { dst, src } | Self::CaptureOf { dst, closure: src, .. }
             | Self::GetField { dst, on: src, .. } | Self::GetHostField { dst, on: src, .. } | Self::NewFilled { dst, count: src, .. }
             | Self::NewObject { dst, proto: src, .. } | Self::NewCopy { dst, from: src, .. } => { f(*src, false); f(*dst, true); }
@@ -606,11 +634,14 @@ impl Op {
                 receiver.iter().for_each(|&r| f(r, false));
                 all(f, &args.regs);
             }
-            Self::CallList { dst, callee, list, names } => {
-                all(f, &[*callee, *list]);
+            Self::CallList { dst, callee, receiver, parts, names } => {
+                f(*callee, false);
+                receiver.iter().for_each(|&r| f(r, false));
+                parts.iter().for_each(|p| f(p.reg(), false));
                 names.iter().for_each(|&r| f(r, false));
                 f(*dst, true);
             }
+            Self::ConstructList { dst, class, parts } => { f(*class, false); parts.iter().for_each(|p| f(p.reg(), false)); f(*dst, true); }
             Self::Construct { dst, class, args } => { f(*class, false); all(f, args); f(*dst, true); }
             Self::FindInitializer { dst, class, .. } => { f(*class, false); f(*dst, true); }
             Self::Instance { dst, init, class, .. } => { f(*class, false); f(*dst, true); f(*init, true); }

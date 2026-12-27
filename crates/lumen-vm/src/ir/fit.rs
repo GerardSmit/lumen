@@ -1,7 +1,7 @@
 //! Puts operand lists where the runtime services expect them: in consecutive registers, and those
 //! of a call right behind the callee. Frontends that already place them there lose nothing. Others
 //! get copies to registers of their own, which all instructions of the function share.
-use super::{Function, Inst, Op, Reg, Results};
+use super::{Function, Inst, Op, Part, Reg, Results};
 
 fn consecutive(regs: &[Reg]) -> bool { regs.windows(2).all(|w| w[0] + 1 == w[1]) }
 /// Whether the registers follow directly on `before`.
@@ -25,6 +25,12 @@ impl Fit {
         }
         self.size = self.size.max(offset + regs.len());
     }
+    /// Copy the registers of parts to the window from `offset`, and `last` behind them.
+    fn gather_parts(&mut self, offset: usize, parts: &mut [Part], last: Option<&mut Reg>) {
+        let mut regs: Vec<Reg> = parts.iter().map(Part::reg).chain(last.as_deref().copied()).collect();
+        self.gather(offset, &mut regs);
+        for (r, to) in parts.iter_mut().map(Part::reg_mut).chain(last).zip(regs) { *r = to; }
+    }
     fn line_up(&mut self, regs: &mut [Reg]) { if !consecutive(regs) { self.gather(0, regs); } }
 
     fn op(&mut self, op: &mut Op) {
@@ -44,6 +50,21 @@ impl Fit {
             Op::Construct { dst, class, args } if dst != class || !behind(*class, args) => {
                 self.gather(0, std::slice::from_mut(class));
                 self.gather(1, args);
+                self.after.push(Op::Copy { dst: std::mem::replace(dst, *class), src: *class });
+            }
+            Op::CallList { dst, callee, receiver, parts, names } => {
+                let regs: Vec<Reg> = parts.iter().map(Part::reg).chain(*names).collect();
+                if dst == callee && behind(*callee, &regs) && receiver.is_none_or(|r| r + 1 == *callee) { return; }
+                if let Some(r) = receiver { self.gather(0, std::slice::from_mut(r)); }
+                self.gather(1, std::slice::from_mut(callee));
+                self.gather_parts(2, parts, names.as_mut());
+                self.after.push(Op::Copy { dst: std::mem::replace(dst, *callee), src: *callee });
+            }
+            Op::ConstructList { dst, class, parts } => {
+                let regs: Vec<Reg> = parts.iter().map(Part::reg).collect();
+                if dst == class && behind(*class, &regs) { return; }
+                self.gather(0, std::slice::from_mut(class));
+                self.gather_parts(1, parts, None);
                 self.after.push(Op::Copy { dst: std::mem::replace(dst, *class), src: *class });
             }
             Op::Initialize { object, args, .. } if !behind(*object, args) => {

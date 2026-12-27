@@ -9,7 +9,7 @@ use std::rc::{Rc, Weak};
 use lumen_vm::aot_abi::dynamic::{self as abi, Intrinsic};
 use lumen_vm::bytecode::{Op as B, Proto};
 use lumen_vm::ir::encode::{Out, Placed, Prepared, Target};
-use lumen_vm::ir::{Arith, Const, FuncId, Function, Module, Op, Operand, Reg, Results, Spread};
+use lumen_vm::ir::{Arith, Const, FuncId, Function, Module, Op, Operand, Part, Reg, Results, Spread};
 
 use super::natives;
 use super::UnitInfo;
@@ -434,7 +434,8 @@ impl Target<Interp> for Bytecode {
             Op::Extend { to, from } => {
                 out.ext(LIST_EXTEND, byte(*to)?, byte(*from)?, 0);
             }
-            Op::CallList { dst, callee, list, names } => {
+            Op::CallList { dst, callee, receiver: None, parts, names } => {
+                let [Part::All(list)] = &parts[..] else { return Ok(false) };
                 let t = out.temp()?;
                 let u = out.temp()?;
                 out.abc(B::Move, t, byte(*callee)?, 0);

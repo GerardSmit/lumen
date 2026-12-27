@@ -34,6 +34,8 @@ pub struct Extras {
     pub defaults: Vec<Value>,
     /// The typed views that constructing it makes.
     pub views: Option<Views>,
+    /// Its name starts with `bound`.
+    pub told: bool,
 }
 
 /// See [`abi::Intrinsic::TypedConstructs`].
@@ -47,7 +49,7 @@ pub struct Views {
 
 impl Extras {
     pub const NONE: Self = Self {
-        receiver: Value::HOLE, target: Value::NIL, arguments: Vec::new(), trailing: Vec::new(), defaults: Vec::new(), views: None,
+        receiver: Value::HOLE, target: Value::NIL, arguments: Vec::new(), trailing: Vec::new(), defaults: Vec::new(), views: None, told: false,
     };
 }
 

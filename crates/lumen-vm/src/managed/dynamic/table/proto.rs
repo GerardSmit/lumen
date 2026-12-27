@@ -405,11 +405,17 @@ impl Context {
         Ok(self.t_method_word(on, name)?.filter(|word| word & abi::PROPERTY == 0).map(Value::native_method))
     }
 
+    /// The kind whose members `on` has. A class is a function too where functions make objects.
+    fn t_member_kind(&self, on: &Value) -> Option<u8> {
+        if on.table_kind() == Some(abi::CLASS) && self.rules().has(Rules::PROTOTYPE_FIELD) { return Some(abi::ON_FUNCTION); }
+        receiver_kind(on)
+    }
+
     /// What the program added to a built-in kind: a value or an accessor under the name in the table that
     /// the module global `\0builtin<kind>` holds.
     fn t_extension(&self, on: &Value, name: &Value, want: Want) -> Res<Option<Value>> {
         if !self.rules().has(Rules::PROTOTYPE_FIELD) { return Ok(None); }
-        let Some(kind) = receiver_kind(on) else { return Ok(None) };
+        let Some(kind) = self.t_member_kind(on) else { return Ok(None) };
         if on.same(&self.state().globals) { return Ok(None); }
         for table in self.t_builtin_prototypes(on, kind)?.into_iter().flatten() {
             let Some(found) = self.raw_get(&table, name)? else {
@@ -590,7 +596,7 @@ impl Context {
     pub(super) fn t_size(&self, _on: &Value, _name: &Value) -> Option<Value> { None }
 
     pub(super) fn t_method_word(&self, on: &Value, name: &Value) -> Res<Option<u32>> {
-        let Some(kind) = receiver_kind(on) else { return Ok(None) };
+        let Some(kind) = self.t_member_kind(on) else { return Ok(None) };
         // The declaration is shared by kind. Whether an ordinary object
         // reaches that declaration depends on its current ancestors.
         let inherited = |word: Option<u32>| {

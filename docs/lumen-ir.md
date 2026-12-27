@@ -97,7 +97,7 @@ Branch targets are positions in `code`. While a function is written, they are la
 | Arithmetic | `Binary` `Negate` `Invert` `Truth` `Compare` `IsKind` `RunsNative` `StepsPlainly` `Convert` `Increment` `Length` `Concat` `Format` |
 | Access | `GetIndex` `SetIndex` `GetField` `SetField` `GetPath` `GetHostField` `GetPrivate` `SetPrivate` `Method` `Delete` `Contains` `GetSlice` `SetSlice` `GetParent` `Define` `Accessor` |
 | Containers and objects | `New` `NewObject` `NewClass` `NewSized` `NewFilled` `NewRepeated` `UseLayout` `Append` `Extend` `SetRun` `CopyValue` `GetPrototype` `SetPrototype` `InstanceOf` |
-| Calls | `Call` `Attempt` `TailCall` `CallList` `Construct` `Initialize` `Instance` `FindAccessor` `HasAccessor` `FindInitializer` `Return` `Varargs` `RestList` `ArgCount` `RestCount` `NewTarget` `Running` |
+| Calls | `Call` `Attempt` `TailCall` `Expand` `CallList` `Construct` `ConstructList` `Initialize` `Instance` `FindAccessor` `HasAccessor` `FindInitializer` `Return` `Varargs` `RestList` `ArgCount` `RestCount` `NewTarget` `Running` |
 | Loops | `ForPrep` `ForLoop` `ForInPrep` `ForInNext` `ForInLoop` `Iterate` `Next` `Unpack` `CloseIterator` `IterateAsync` `NextAsync` `CloseAsync` |
 | Errors | `Throw` `Fail` `CheckSet` `Enter` `Leave` |
 | Lifetime | `Release` |
@@ -620,8 +620,16 @@ that of the library; otherwise the call happens as it was written. This is for o
 `LIVE_CALLBACK_ITEMS`. `ir/splice.rs` has what this and the next passes share to put code in the place of an operation.
 
 `ir/cursors.rs` steps through lists by position where an iterator would be made for one loop. `StepsPlainly` tests before a
-loop over a value that the `Iterate` that follows would go over a list in place. An output may always answer false, and the
+loop over a value that an `Iterate` of it goes over a list in place. An output may always answer false, and the
 iterator stays for that.
+
+A call that takes some of its arguments out of lists says so: `CallList` and `ConstructList` have parts, each one
+register or all of a list, and `Expand` makes such a list of whatever can be iterated, where the values are asked for.
+`ir/expand/in_place.rs` comes before `ir/classes.rs` and leaves out the copy of a list for which `StepsPlainly` says yes
+and that nothing can change before the call: the call reads it where it is. When the expected function has a fixed number
+of parameters and cannot see how many arguments there are, `Unpack` takes them out of the list for an ordinary `Call` or
+`Construct`. For bytecode `ir/expand.rs` puts all the arguments into the list of the first `Expand` instead, when
+`encode::fold` runs.
 
 `ir/classes.rs` follows. A construction whose initializer is expected becomes `Instance` and an ordinary call, and a
 read or store of a name that only accessors of the program have becomes `FindAccessor` and one. `Initialize` becomes
@@ -783,7 +791,7 @@ instruction for such an operation. `releases` says that a value goes as soon as 
 Operations with no core instruction, which every language has to write through `Target::operation`:
 `Invert`, `Convert`, `Increment`, `Format`, `Delete`, `Contains`, `GetSlice`, `SetSlice`, `GetParent`, `Define`,
 `Accessor`, `GetPath`, `GetHostField`, `GetPrivate`, `SetPrivate`, `New`, `NewSized`, `NewObject`, `NewClass`, `UseLayout`, `NewFilled`, `NewRepeated`, `Append`, `Extend`, `SetRun`,
-`CopyValue`, `GetPrototype`, `SetPrototype`, `InstanceOf`, `CallList`, `Construct`, `RestList`, `ArgCount`, `RestCount`,
+`CopyValue`, `GetPrototype`, `SetPrototype`, `InstanceOf`, `Expand`, `CallList`, `Construct`, `ConstructList`, `RestList`, `ArgCount`, `RestCount`,
 `NewTarget`, `Iterate`, `Next`, `Unpack`, `CloseIterator`, `IterateAsync`, `NextAsync`, `CloseAsync`, `Throw`,
 `Fail`, `CheckSet`, `Await`, `Delegate`, `Library`, `BranchNil`, `BranchGiven`, `RunsNative`, `Attempt`, an unproven `Typed`, and these forms of
 core operations: `Call` and `TailCall` with a receiver, `GetCell` with `unset`, `GetGlobal` with `optional`, `Binary` of a

@@ -326,6 +326,7 @@ impl Compiler {
         if one_result(&program) { program.return_calls(); }
         program.prepare()?;
         ir::walks::module(&mut program);
+        ir::expand::in_place::module(&mut program);
         ir::classes::module(&mut program);
         ir::arguments::module(&mut program);
         ir::inline::program(&mut program)?;

@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use lumen_vm::aot_abi::dynamic::{self as abi};
-use lumen_vm::ir::{Args, Const, Op, Reg};
+use lumen_vm::ir::{Args, Const, Op, Part, Reg};
 
 use super::function::{free_names, Fx, Var};
 use super::R;
@@ -64,23 +64,9 @@ impl<'c, 'a> Fx<'c, 'a> {
         self.closure(body, id, &free, extra)?;
         let name = self.b.reg();
         self.b.constant(name, Const::text(&c.name));
-        let list = self.b.reg();
-        self.b.emit(Op::New { dst: list, kind: abi::LIST, items: vec![body, name] });
-        for base in &c.bases {
-            match &base.kind {
-                ExprKind::Starred { value, .. } => {
-                    let from = self.expr(value)?;
-                    self.b.emit(Op::Extend { to: list, from });
-                }
-                _ => {
-                    let r = self.expr(base)?;
-                    self.b.emit(Op::Append { to: list, items: Args::one(r) });
-                }
-            }
-        }
-        if let Some((base, _)) = generic {
-            self.b.emit(Op::Append { to: list, items: Args::one(base) });
-        }
+        let mut parts = vec![Part::One(body), Part::One(name)];
+        parts.extend(self.parts(&c.bases, 3)?);
+        parts.extend(generic.map(|(base, _)| Part::One(base)));
         let names = if c.keywords.is_empty() {
             None
         } else {
@@ -105,7 +91,7 @@ impl<'c, 'a> Fx<'c, 'a> {
         let build = self.b.reg();
         self.b.get_global(build, "__build_class__");
         self.at(Pos { line, col: 0 });
-        self.b.emit(Op::CallList { dst, callee: build, list, names });
+        self.b.emit(Op::CallList { dst, callee: build, receiver: None, parts, names });
         Ok(())
     }
 

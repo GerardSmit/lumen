@@ -57,6 +57,20 @@ fn numbered_keys() {
 
 /// The program is also one of those that are compiled ahead of time.
 #[test]
+fn calls_with_lists() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/calls_with_lists.js");
+    check("calls_with_lists", program, include_str!("fixtures/compiled/calls_with_lists.txt"));
+}
+
+/// The program is also one of those that are compiled ahead of time.
+#[test]
+fn functions_bound_to_values() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/functions_bound_to_values.js");
+    check("functions_bound_to_values", program, include_str!("fixtures/compiled/functions_bound_to_values.txt"));
+}
+
+/// The program is also one of those that are compiled ahead of time.
+#[test]
 fn texts_joined_twice() {
     let program = include_str!("../../../examples/console-gc/programs/javascript/texts_joined_twice.js");
     check("texts_joined_twice", program, include_str!("fixtures/compiled/texts_joined_twice.txt"));

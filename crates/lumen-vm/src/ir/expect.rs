@@ -13,7 +13,7 @@
 //!   library functions reach the functions they are given.
 //! - Where all of that says nothing, a value that is next used as a number is expected to be one.
 use super::infer::{self, Types};
-use super::{Arith, Capture, Compare, Const, FuncId, Function, Hook, Intrinsic, Module, Number, Op, Operand, Reg, Results, Rules, Spread, Type};
+use super::{Arith, Capture, Compare, Const, FuncId, Function, Hook, Intrinsic, Module, Number, Op, Operand, Part, Reg, Results, Rules, Spread, Type};
 use crate::aot_abi::dynamic as abi;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -891,19 +891,24 @@ impl<'m> World<'m> {
                 let h = self.call(at, target, receiver, &given);
                 self.returns(id, h);
             }
-            Op::CallList { dst, callee, .. } => {
-                let h = self.invoke(see(*callee), Hint::Unseen, &[]);
+            Op::Expand { dst, src } => {
+                let holds = self.elements(see(*src));
+                let h = self.made(at, LIST, holds);
+                out.push((*dst, h));
+            }
+            Op::CallList { dst, callee, receiver, parts, .. } => {
+                let target = types.callee(pc).map_or(see(*callee), |g| Hint::Node(g as u32));
+                let given = self.listed(target, parts, &see);
+                let h = self.call(at, target, receiver.map_or(Hint::Unseen, see), &given);
                 out.push((*dst, h));
             }
             Op::Construct { dst, class, args } => {
-                let class = self.now(see(*class));
-                let made = self.instance(class);
-                if let Hint::Node(n) = class {
-                    let target = match self.read(Place::Init(n)) { Hint::Unseen => class, init => init };
-                    let given = all(args);
-                    self.call(at, target, made, &given);
-                }
-                out.push((*dst, made));
+                let h = self.constructed(at, see(*class), |_, _| all(args));
+                out.push((*dst, h));
+            }
+            Op::ConstructList { dst, class, parts } => {
+                let h = self.constructed(at, see(*class), |w, target| w.listed(target, parts, &see));
+                out.push((*dst, h));
             }
             Op::Library { dst, id, args } => {
                 let args = all(args);
@@ -958,6 +963,37 @@ impl<'m> World<'m> {
             }
             _ => {}
         }
+    }
+
+    /// The arguments that the functions `callee` can be get from `parts`. From the first list on any of the rest can be
+    /// any argument.
+    fn listed(&mut self, callee: Hint, parts: &[Part], see: &dyn Fn(Reg) -> Hint) -> Vec<Hint> {
+        let alone = parts.iter().take_while(|p| matches!(p, Part::One(_))).count();
+        let mut out: Vec<Hint> = parts[..alone].iter().map(|p| see(p.reg())).collect();
+        let mut rest = Hint::Unseen;
+        for part in &parts[alone..] {
+            let h = match *part { Part::One(r) => see(r), Part::All(r) => self.elements(see(r)) };
+            rest = self.join(rest, h);
+        }
+        let most = match self.now(callee) {
+            Hint::Node(n) => self.nodes[n as usize].functions.iter().map(|&g| self.m.functions[g].params).max().unwrap_or(0),
+            _ => 0,
+        };
+        // One more than the parameters is what a rest parameter gets.
+        out.resize((most + 1).max(alone + 1), rest);
+        out
+    }
+
+    /// What constructing `class` makes with the arguments that `given` finds for its initializer.
+    fn constructed(&mut self, at: At, class: Hint, given: impl FnOnce(&mut Self, Hint) -> Vec<Hint>) -> Hint {
+        let class = self.now(class);
+        let made = self.instance(class);
+        if let Hint::Node(n) = class {
+            let target = match self.read(Place::Init(n)) { Hint::Unseen => class, init => init };
+            let given = given(self, target);
+            self.call(at, target, made, &given);
+        }
+        made
     }
 
     fn call(&mut self, at: At, callee: Hint, receiver: Hint, args: &[Hint]) -> Hint {

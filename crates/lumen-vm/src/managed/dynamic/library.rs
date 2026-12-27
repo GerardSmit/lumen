@@ -27,9 +27,9 @@ mod iteration;
 mod json;
 mod lists;
 mod maps;
-mod math;
+pub(super) mod math;
 mod numeric;
-mod objects;
+pub(super) mod objects;
 pub(super) use objects::implied_key;
 mod random;
 mod scalar;
@@ -318,7 +318,7 @@ impl Context {
         }))
     }
 
-    fn scalar_intrinsic(&self, id: Intrinsic, site: Option<(u32, u32)>, call: impl FnOnce() -> Res<Value>) -> Res<Value> {
+    pub(super) fn scalar_intrinsic(&self, id: Intrinsic, site: Option<(u32, u32)>, call: impl FnOnce() -> Res<Value>) -> Res<Value> {
         // No register borrows or changes to the call state before the last guard.
         if let Some((dest, want)) = site { self.mark_site(dest, want); }
         self.state().spread.set(false);
@@ -403,7 +403,7 @@ impl Context {
             506..=511 | 545..=552 => value::call(self, id, args),
             680..=682 | 698 => objects::call(self, id, args),
             660..=679 => classes::call(self, id, args),
-            1..=31 | 512..=659 | 680..=699 => basic(self, id, args),
+            1..=31 | 512..=659 | 680..=699 | 907 => basic(self, id, args),
             740..=759 => numeric::call(self, id, args),
             1100 => Ok(Value::NIL),
             905 | 906 => objects::call(self, id, args),
@@ -1089,7 +1089,8 @@ fn basic(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             }
             ctx.constructing(&arg(args, 3), &arg(args, 0), || apply_with_receiver(ctx, args))
         }
-        I::Bind => bind(ctx, args),
+        I::Bind => bind(ctx, args, arg(args, 1), false),
+        I::BindReceiver => bind(ctx, args, if ctx.wants_receiver(&arg(args, 0)) { arg(args, 1) } else { Value::HOLE }, true),
         I::ClassName => Ok(arg(args, 0).read_table(|t| t.name.clone()).unwrap_or(Value::NIL)),
         I::ClassChain => {
             let class = arg(args, 0);
@@ -1389,8 +1390,15 @@ pub(super) fn function_name(ctx: &Context, f: &Value) -> Res<Value> {
     }
     let mut f = f.clone();
     for _ in 0..16 {
-        let Some((index, target)) = f.with_function(|g| (g.index, g.target.clone())) else { break };
-        if target.handle().is_some() {
+        let Some((index, target, told)) = f.with_function(|g| (g.index, g.target.clone(), g.told)) else { break };
+        if told {
+            let name = match target.table_kind() { Some(_) => ctx.lookup(&target, &ctx.new_text("name")?)?.unwrap_or(Value::NIL), None => function_name(ctx, &target)? };
+            let mut out = String::new();
+            append(ctx, &mut out, "bound ")?;
+            if name.is_text() { append(ctx, &mut out, &ctx.display(&name, false)?)?; }
+            return ctx.new_text(&out);
+        }
+        if !target.is_nil() {
             f = target;
             continue;
         }
@@ -1546,13 +1554,13 @@ fn append_arguments(ctx: &Context, list: &Value, call: &mut Vec<Value>) -> Res<(
     Ok(())
 }
 
-fn bind(ctx: &Context, args: &[Value]) -> Res<Value> {
+fn bind(ctx: &Context, args: &[Value], receiver: Value, told: bool) -> Res<Value> {
     let target = arg(args, 0);
     if !ctx.is_callable(&target) { return ctx.raise(abi::NOT_CALLABLE); }
     let mut arguments = Vec::new();
     reserve(ctx, &mut arguments, args.len().saturating_sub(2))?;
     arguments.extend(args.iter().skip(2).cloned());
-    ctx.new_bound(Extras { receiver: arg(args, 1), target, arguments, ..Extras::NONE })
+    ctx.new_bound(Extras { receiver, target, arguments, told, ..Extras::NONE })
 }
 
 fn bind_trailing(ctx: &Context, args: &[Value]) -> Res<Value> {

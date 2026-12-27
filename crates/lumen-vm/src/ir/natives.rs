@@ -149,7 +149,7 @@ struct Constant { dst: Reg, global: usize, value: Const }
 struct Lookup { id: Intrinsic, global: usize, field: usize }
 
 /// Whether the operation runs no code of the program and changes nothing that others look up.
-fn still(op: &Op) -> bool {
+pub(super) fn still(op: &Op) -> bool {
     matches!(op, Op::Nop | Op::Reached | Op::Line { .. } | Op::Const { .. } | Op::Copy { .. } | Op::Clear { .. } | Op::NewCell { .. } | Op::GetCell { .. }
         | Op::SetCell { .. } | Op::GetCapture { .. } | Op::GetCapturedCell { .. } | Op::SetCapturedCell { .. } | Op::Closure { .. } | Op::IsKind { .. }
         | Op::IsClosure { .. } | Op::StepsPlainly { .. } | Op::CaptureOf { .. } | Op::RunsNative { .. } | Op::Intact { .. } | Op::Jump { .. } | Op::BranchNil { .. }

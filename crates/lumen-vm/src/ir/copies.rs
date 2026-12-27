@@ -343,12 +343,6 @@ struct Lives {
     timed: bool,
 }
 
-fn writes(op: &Op, r: Reg) -> bool {
-    let mut found = false;
-    op.visit(&mut |x, written| found |= written && x == r);
-    found
-}
-
 fn uses(op: &Op, r: Reg) -> bool {
     let mut found = false;
     op.visit(&mut |x, written| found |= !written && x == r);
@@ -386,11 +380,11 @@ impl Lives {
             // It would be what the register holds at the start, or an exception.
             if here == 0 || self.handlers.contains(&here) || at.len() > MOST_BETWEEN { return None; }
             let op = &f.code[here].op;
-            let remakes = writes(op, src);
-            if here != pc && (self.at(here, dst) || writes(op, dst) && !remakes || self.pads[here].iter().any(|&h| self.at(h, dst) || self.at(h, src))) { return None; }
+            let remakes = op.writes(src);
+            if here != pc && (self.at(here, dst) || op.writes(dst) && !remakes || self.pads[here].iter().any(|&h| self.at(h, dst) || self.at(h, src))) { return None; }
             let mut from = vec![];
             for &maker in &self.before[here] {
-                if !writes(&f.code[maker].op, src) { from.push(maker); } else if makers.insert(maker) { from.extend(successors(maker, &f.code[maker].op).filter(|&to| self.at(to, src))); }
+                if !f.code[maker].op.writes(src) { from.push(maker); } else if makers.insert(maker) { from.extend(successors(maker, &f.code[maker].op).filter(|&to| self.at(to, src))); }
             }
             if here != pc && !remakes { from.extend(successors(here, op).filter(|&to| self.at(to, src))); }
             for next in from { if at.insert(next) { work.push(next); } }

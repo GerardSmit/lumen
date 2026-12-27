@@ -1,5 +1,5 @@
 //! Rejects modules that lowering could misunderstand, with the place of the mistake.
-use super::{successors, Capture, Const, Flow, Function, Module, Op, Operand, Spread, Type};
+use super::{successors, Capture, Const, Flow, Function, Module, Op, Operand, Part, Spread, Type};
 use std::collections::BTreeSet;
 
 pub(super) fn module(m: &Module) -> Result<(), String> {
@@ -87,6 +87,8 @@ fn function(m: &Module, f: &Function) -> Result<(), String> {
             Op::IsClosure { function, .. } | Op::HasAccessor { function, .. } if *function >= m.functions.len() => return wrong(format!("missing function {function}")),
             Op::CaptureOf { function, index, .. } if m.functions.get(*function).is_none_or(|g| *index >= g.captures) =>
                 return wrong(format!("capture {index} of function {function}")),
+            Op::CallList { parts, .. } | Op::ConstructList { parts, .. } if parts.len() > Part::MOST => return wrong("calls with too many parts".into()),
+            Op::Expand { dst, src } if dst == src => return wrong("expands a value into its own register".into()),
             Op::Unpack { count, how: Spread::Rest(n), .. } if n >= count => return wrong("collects the rest outside its registers".into()),
             Op::IterateAsync { .. } | Op::NextAsync { .. } | Op::CloseAsync { .. } if !f.traits.asynchronous =>
                 return wrong("iterates asynchronously in a function that is not asynchronous".into()),

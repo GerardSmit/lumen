@@ -1,6 +1,26 @@
 use super::*;
 use super::maps::pairs;
 
+/// Construct `class` with the arguments `items`, for the class `target` when that is another one.
+pub(in crate::managed::dynamic) fn construct_list(ctx: &Context, class: Value, items: Vec<Value>, target: Option<&Value>) -> Res<Value> {
+    let target = target.filter(|t| !t.is_empty() && !t.same(&class));
+    let (parent, items) = ctx.bound_constructor(class, items)?;
+    if let Some(target) = target {
+        if let Some(made) = ctx.construct_for(&parent, &items, target)? { return Ok(made); }
+    }
+    let made = ctx.construct_value(&parent, items)?;
+    // What was made for another class than the one that made it.
+    if let Some(target) = target {
+        let proto = ctx.field(target, &ctx.new_text("prototype")?)?;
+        #[cfg(feature = "aot-buffer")]
+        if !proto.is_empty() && ctx.typed_inherit(&made, &proto) { return Ok(made); }
+        #[cfg(feature = "aot-fiber")]
+        if !proto.is_empty() && ctx.fiber_inherit(&made, &proto)? { return Ok(made); }
+        if !proto.is_empty() { ctx.t_set_prototype(&made, proto)?; }
+    }
+    Ok(made)
+}
+
 #[inline(never)]
 pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
     use Intrinsic as I;
@@ -71,22 +91,7 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         I::AllKeys => all_keys(ctx, &subject, args.get(1)),
         I::ConstructList => {
             let items = snapshot(ctx, &arg(args, 1))?;
-            let target = args.get(2).filter(|t| !t.is_empty() && !t.same(&subject));
-            let (parent, items) = ctx.bound_constructor(subject, items)?;
-            if let Some(target) = target {
-                if let Some(made) = ctx.construct_for(&parent, &items, target)? { return Ok(made); }
-            }
-            let made = ctx.construct_value(&parent, items)?;
-            // What was made for another class than the one that made it.
-            if let Some(target) = target {
-                let proto = ctx.field(target, &ctx.new_text("prototype")?)?;
-                #[cfg(feature = "aot-buffer")]
-                if !proto.is_empty() && ctx.typed_inherit(&made, &proto) { return Ok(made); }
-                #[cfg(feature = "aot-fiber")]
-                if !proto.is_empty() && ctx.fiber_inherit(&made, &proto)? { return Ok(made); }
-                if !proto.is_empty() { ctx.t_set_prototype(&made, proto)?; }
-            }
-            Ok(made)
+            construct_list(ctx, subject, items, args.get(2))
         }
         I::Globals => Ok(ctx.state().globals.clone()),
         I::WatchMember => {

@@ -14,7 +14,7 @@ pub(in crate::ir) fn regs_mut(op: &mut Op, f: &mut dyn FnMut(&mut Reg)) {
         Op::Copy { dst, src } | Op::NewCell { dst, src } | Op::Negate { dst, src } | Op::Invert { dst, src }
         | Op::Truth { dst, src, .. } | Op::IsKind { dst, src, .. } | Op::Convert { dst, src, .. } | Op::Length { dst, src } | Op::CopyValue { dst, src }
         | Op::GetPrototype { dst, src } | Op::Iterate { dst, src, .. } | Op::Await { dst, src } | Op::Delegate { dst, src }
-        | Op::Increment { dst, src, .. } | Op::IterateAsync { dst, src } | Op::IsClosure { dst, src, .. } | Op::StepsPlainly { dst, src } | Op::CaptureOf { dst, closure: src, .. } => { f(dst); f(src); }
+        | Op::Increment { dst, src, .. } | Op::IterateAsync { dst, src } | Op::Expand { dst, src } | Op::IsClosure { dst, src, .. } | Op::StepsPlainly { dst, src } | Op::CaptureOf { dst, closure: src, .. } => { f(dst); f(src); }
         Op::GetCell { dst, cell, .. } => { f(dst); f(cell); }
         Op::Clear { first, count } => if *count > 0 { f(first); },
         Op::SetCell { cell, src } => { f(cell); f(src); }
@@ -70,7 +70,14 @@ pub(in crate::ir) fn regs_mut(op: &mut Op, f: &mut dyn FnMut(&mut Reg)) {
             f(callee);
             args.regs.iter_mut().for_each(f);
         }
-        Op::CallList { dst, callee, list, names } => { f(dst); f(callee); f(list); if let Some(n) = names { f(n); } }
+        Op::CallList { dst, callee, receiver, parts, names } => {
+            f(dst);
+            f(callee);
+            if let Some(r) = receiver { f(r); }
+            parts.iter_mut().for_each(|p| f(p.reg_mut()));
+            if let Some(n) = names { f(n); }
+        }
+        Op::ConstructList { dst, class, parts } => { f(dst); f(class); parts.iter_mut().for_each(|p| f(p.reg_mut())); }
         Op::Construct { dst, class, args } => { f(dst); f(class); args.iter_mut().for_each(f); }
         Op::FindInitializer { dst, class, .. } => { f(dst); f(class); }
         Op::Instance { dst, init, class, .. } => { f(dst); f(init); f(class); }

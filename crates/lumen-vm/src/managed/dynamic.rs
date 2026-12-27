@@ -31,6 +31,7 @@ mod fiber;
 mod image;
 mod library;
 mod number;
+mod parts;
 mod table;
 mod text;
 #[cfg(feature = "aot-buffer")]
@@ -427,6 +428,29 @@ pub(in crate::managed::dynamic) struct Entry {
     pub first: u32,
     /// Whether the receiver below the callee is passed first.
     pub passes: bool,
+}
+
+/// The place of the arguments of a direct call, whose slots hold NIL.
+pub(in crate::managed::dynamic) struct Frame<'c> {
+    ctx: &'c Context,
+    /// Where the registers start, and where the extra arguments below them do.
+    base: usize,
+    start: usize,
+    params: usize,
+    bound: usize,
+    next: usize,
+}
+
+impl Frame<'_> {
+    /// The next argument. Those that the function does not bind go.
+    #[inline]
+    pub fn push(&mut self, v: Value) {
+        if self.next == self.bound { return; }
+        let slot = if self.next < self.params { self.base + self.next } else { self.start + (self.next - self.params) };
+        self.next += 1;
+        // SAFETY: inside the range that who made this reserved on the stack.
+        drop(unsafe { core::mem::replace(&mut *self.ctx.slot(slot), v) });
+    }
 }
 
 impl Entry {

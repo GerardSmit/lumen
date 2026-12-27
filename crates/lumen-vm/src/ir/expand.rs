@@ -1,0 +1,117 @@
+//! Calls that get some of their arguments out of lists ([`Op::CallList`], [`Op::ConstructList`]).
+use super::fit::moved;
+use super::live::entered;
+use super::{Args, Function, Inst, Intrinsic, Op, Part, Reg};
+use crate::aot_abi::dynamic as abi;
+use std::collections::{BTreeMap, BTreeSet};
+
+#[cfg(feature = "aot-dynamic-lowering")]
+pub(crate) mod in_place;
+
+/// The most values that one operation puts into a list.
+const RUN: usize = 16;
+
+/// Write such a call for bytecode, where all the arguments are in one list: the first [`Op::Expand`] of the call
+/// starts it and the others add to it, each where the values are asked for. A call whose arguments cannot be put
+/// together this way keeps its parts.
+pub(super) fn in_lists(f: &mut Function) {
+    if !f.code.iter().any(|i| matches!(i.op, Op::Expand { .. } | Op::CallList { .. } | Op::ConstructList { .. })) { return; }
+    // What stands before an operation, or in the place of an `Expand`.
+    let mut added: BTreeMap<usize, Vec<Op>> = BTreeMap::new();
+    let mut lists: BTreeMap<usize, Reg> = BTreeMap::new();
+    let entered = entered(f);
+    let mut regs = f.regs;
+    for pc in 0..f.code.len() {
+        let (Op::CallList { parts, .. } | Op::ConstructList { parts, .. }) = &f.code[pc].op else { continue };
+        match parts[..] {
+            [Part::All(list)] => { lists.insert(pc, list); }
+            _ if parts.iter().all(|p| matches!(p, Part::One(_))) => {
+                let mut ops = vec![];
+                filled(&mut ops, regs, true, parts);
+                lists.insert(pc, regs);
+                added.insert(pc, ops);
+                regs += 1;
+            }
+            _ => {
+                let Some(places) = together(f, pc, parts, &entered) else { continue };
+                let Op::Expand { dst: list, .. } = f.code[places[0]].op else { continue };
+                let mut rest = &parts[..];
+                for &at in &places {
+                    let (ones, more) = rest.split_at(rest.iter().position(|p| matches!(p, Part::All(_))).unwrap_or(rest.len()));
+                    rest = &more[1..];
+                    let Op::Expand { src, .. } = f.code[at].op else { continue };
+                    let mut ops = vec![];
+                    filled(&mut ops, list, at == places[0], ones);
+                    ops.push(Op::Extend { to: list, from: src });
+                    added.insert(at, ops);
+                }
+                let mut ops = vec![];
+                filled(&mut ops, list, false, rest);
+                lists.insert(pc, list);
+                added.insert(pc, ops);
+            }
+        }
+    }
+    f.regs = regs;
+    let mut places = Vec::with_capacity(f.code.len() + 1);
+    let mut code = Vec::with_capacity(f.code.len() + added.len());
+    for (pc, Inst { op, at, rules }) in std::mem::take(&mut f.code).into_iter().enumerate() {
+        places.push(code.len());
+        let before = added.remove(&pc);
+        let mut ops = before.clone().unwrap_or_default();
+        match (op, lists.get(&pc)) {
+            (Op::Expand { dst, src }, _) => if before.is_none() { ops.extend([Op::New { dst, kind: abi::LIST, items: vec![] }, Op::Extend { to: dst, from: src }]); },
+            (Op::CallList { dst, callee, receiver: Some(receiver), names: None, .. }, Some(&list)) => ops.push(Op::library(dst, Intrinsic::ApplyWithReceiver, [callee, receiver, list])),
+            (Op::CallList { dst, callee, receiver, names, .. }, Some(&list)) => ops.push(Op::CallList { dst, callee, receiver, parts: vec![Part::All(list)], names }),
+            (Op::ConstructList { dst, class, .. }, Some(&list)) => ops.push(Op::library(dst, Intrinsic::ConstructList, [class, list])),
+            (op, _) => ops.push(op),
+        }
+        code.extend(ops.into_iter().map(|op| Inst { op, at, rules }));
+    }
+    places.push(code.len());
+    f.code = code;
+    moved(f, &places);
+}
+
+/// Put values into a list, which is a new one or gets them at its end.
+fn filled(ops: &mut Vec<Op>, list: Reg, new: bool, ones: &[Part]) {
+    let regs: Vec<Reg> = ones.iter().map(Part::reg).collect();
+    let mut runs = regs.chunks(RUN);
+    if new { ops.push(Op::New { dst: list, kind: abi::LIST, items: runs.next().unwrap_or_default().to_vec() }); }
+    ops.extend(runs.map(|run| Op::Append { to: list, items: Args::from(run.to_vec()) }));
+}
+
+/// The operations that make the lists of the call at `pc`, in the order of its parts, when control passes each of
+/// them once on every way to the call and the values between the lists are the same there as they are for the call.
+fn together(f: &Function, pc: usize, parts: &[Part], entered: &BTreeSet<usize>) -> Option<Vec<usize>> {
+    let made: Vec<Reg> = parts.iter().filter_map(|p| if let Part::All(r) = p { Some(*r) } else { None }).collect();
+    let mut places: Vec<usize> = Vec::with_capacity(made.len());
+    for &r in &made {
+        let from = places.last().map_or(0, |&at| at + 1);
+        let at = (from..pc).rev().find(|&at| matches!(f.code[at].op, Op::Expand { dst, .. } if dst == r))?;
+        places.push(at);
+    }
+    let first = places[0];
+    let written = |r: Reg, from: usize| f.code[from..pc].iter().any(|i| i.op.writes(r));
+    if made.iter().zip(&places).any(|(&r, &at)| written(r, at + 1)) { return None; }
+    let mut lists = 0;
+    for part in parts {
+        match *part {
+            Part::All(_) => lists += 1,
+            Part::One(r) => if places.get(lists).is_some_and(|&at| written(r, at)) { return None; },
+        }
+    }
+    let inside = |at: usize| at > first && at <= pc;
+    if entered.range(first + 1..=pc).next().is_none() { return Some(places); }
+    if f.frame_handler.as_ref().is_some_and(|h| inside(h.at)) { return None; }
+    for (at, i) in f.code.iter().enumerate() {
+        let handler = if let Op::Enter { handler, .. } = i.op { Some(handler) } else { None };
+        for to in i.op.target().into_iter().chain(handler).filter(|&to| inside(to)) {
+            if at < first || at >= pc { return None; }
+            // A jump passes over an operation on the way ahead, and brings it back on the way back.
+            let over = if at < to { at + 1..to } else { to..at + 1 };
+            if places.iter().any(|p| over.contains(p)) { return None; }
+        }
+    }
+    Some(places)
+}

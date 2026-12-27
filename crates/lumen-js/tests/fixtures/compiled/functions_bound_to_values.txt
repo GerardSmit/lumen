@@ -1,0 +1,43 @@
+arrow: [3,4]
+arrow this: [4,5]
+plain: [3,4]
+me: [1,3]
+twice: [1,7]
+twice arrow: [1,7]
+name: ["bound add",1]
+gen: [5]
+class: [{"a":1,"b":2,"t":true},true,true,{"a":1,"b":5,"t":true}]
+timers: ["A","B"]
+reduce: null
+has: [true,false]
+via: [2,4,4,8]
+max: 2
+max null: 7
+push: [1,2,3]
+proto push: [1,5,2]
+slice: [2,3]
+uncurry: [2,3]
+isArray: [true,false]
+json: "{\"a\":1}"
+parse: 12
+from: ["a","b"]
+keys: ["a"]
+has: true
+call max: 2
+apply max: 2
+of: [1,2]
+fcc: "A"
+text: "ABC"
+date: "number"
+map get: 2
+user: [1,2]
+hook: [1,2,3]
+length: [2,0,"P","Q"]
+typeof: ["function","function","function","function","undefined"]
+own call: "own 1"
+static bound: [true,3]
+bound static: [false,3]
+in: [true,false]
+nothing: [true,true,true]
+instance: [true,true,true,true]
+own: [true,false,[]]

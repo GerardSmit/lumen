@@ -22,7 +22,7 @@ impl Lower<'_, '_, '_> {
     /// Call `service` in the short way when the current code seldom runs. What calls functions does so only in
     /// code that runs once: the helper takes native stack, of which recursion has to get by with little.
     pub(super) fn request(&mut self, service: Service, operands: [u32; 4]) -> Result<Option<Value>, String> {
-        let enters = matches!(service, Service::Call | Service::CallSite | Service::CallList | Service::Construct);
+        let enters = matches!(service, Service::Call | Service::CallSite | Service::CallList | Service::Construct | Service::ConstructList);
         let aside = self.b.current_block().is_some_and(|block| self.b.func.blocks[block.index()].cold);
         if !self.build.compact || !self.cold() && (enters || !aside) { return Ok(None); }
         let Some(word) = packed(operands) else { return Ok(None) };
