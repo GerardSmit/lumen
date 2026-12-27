@@ -3,6 +3,7 @@
 //! when it is something else. So this only decides what is worth it, never what is right.
 use super::super::super::twin::Kind;
 use super::native;
+use crate::aot_abi::dynamic::Rules;
 use crate::ir::{self, Arith, Compare, Const, Intrinsic, Op, Operand, Reg, Results};
 use std::collections::BTreeSet;
 
@@ -24,8 +25,23 @@ pub(in super::super::super) fn result(op: &Op) -> Option<Reg> {
 }
 
 /// The instructions whose result is expected to be a number.
-pub(super) fn numbers(f: &ir::Function, rules: crate::aot_abi::dynamic::Rules) -> BTreeSet<usize> {
-    // Registers that are set to numbers, and to nothing known to be something else.
+pub(super) fn numbers(f: &ir::Function, rules: Rules) -> BTreeSet<usize> {
+    let used = Used::of(f, rules);
+    f.code.iter().enumerate().filter(|(pc, i)| result(&i.op).is_some_and(|dst| used.as_number(f, pc + 1, dst))).map(|(pc, _)| pc).collect()
+}
+
+/// What tells how registers are used.
+pub(super) struct Used { numeric: Vec<bool>, rules: Rules }
+
+impl Used {
+    pub fn of(f: &ir::Function, rules: Rules) -> Self { Self { numeric: numeric(f), rules } }
+
+    /// Whether what the register holds before the instruction at `pc` is used as a number soon.
+    pub fn as_number(&self, f: &ir::Function, pc: usize, r: Reg) -> bool { wanted(f, pc, r, &self.numeric, self.rules) }
+}
+
+/// The registers that are set to numbers, and to nothing known to be something else.
+fn numeric(f: &ir::Function) -> Vec<bool> {
     let (mut numeric, mut other) = (vec![false; f.regs], vec![false; f.regs]);
     for i in &f.code {
         match &i.op {
@@ -37,8 +53,7 @@ pub(super) fn numbers(f: &ir::Function, rules: crate::aot_abi::dynamic::Rules) -
             _ => {}
         }
     }
-    let numeric: Vec<bool> = numeric.into_iter().zip(other).map(|(n, o)| n && !o).collect();
-    f.code.iter().enumerate().filter(|(pc, i)| result(&i.op).is_some_and(|dst| wanted(f, *pc, dst, &numeric, rules))).map(|(pc, _)| pc).collect()
+    numeric.into_iter().zip(other).map(|(n, o)| n && !o).collect()
 }
 
 /// Whether the register holds a number before the instruction at `pc`, as far as one can see nearby.
@@ -58,12 +73,12 @@ fn holds(f: &ir::Function, pc: usize, r: Reg, numeric: &[bool]) -> bool {
     numeric[r]
 }
 
-fn wanted(f: &ir::Function, from: usize, dst: Reg, numeric: &[bool], rules: crate::aot_abi::dynamic::Rules) -> bool {
+fn wanted(f: &ir::Function, start: usize, dst: Reg, numeric: &[bool], rules: Rules) -> bool {
     // Every register that holds the value, or a sum with it: what is a number then makes it one too.
     let mut same = BTreeSet::from([dst]);
     // Those of them that are a sum. What is added up before it names an element is a position.
     let mut sums = BTreeSet::new();
-    let mut next = from + 1;
+    let mut next = start;
     for _ in 0..NEAR {
         let pc = next;
         let Some(i) = f.code.get(pc) else { return false };
@@ -134,7 +149,6 @@ fn wanted(f: &ir::Function, from: usize, dst: Reg, numeric: &[bool], rules: crat
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::aot_abi::dynamic::Rules;
     use crate::ir::Builder;
 
     fn read(b: &mut Builder, dst: Reg, name: &str) { b.emit(Op::GetField { dst, on: 0, name: Const::text(name), called: false }); }

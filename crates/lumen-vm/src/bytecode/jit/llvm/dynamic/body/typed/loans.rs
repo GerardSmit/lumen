@@ -314,7 +314,8 @@ impl Lower<'_, '_, '_> {
         } else {
             let &(on, _) = t.fields.get(&self.pc).ok_or("no field read")?;
             let join = saved.scalar.filter(|_| number).map(|s| (s, s.read(&mut self.b)));
-            let at = self.straight_slot(on, had, t.places.get(&self.pc).copied(), super::fields::Access::Read, saved.address, bail)?;
+            let access = if number { super::fields::Access::ReadNumber } else { super::fields::Access::Read };
+            let at = self.straight_slot(on, had, t.places.get(&self.pc).copied(), access, saved.address, bail)?;
             let mut word = self.present_word(at, number, bail);
             if let Some((s, (join, value))) = join {
                 self.b.jump(join, &[word.0]);

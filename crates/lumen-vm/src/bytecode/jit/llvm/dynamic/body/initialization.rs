@@ -61,7 +61,7 @@ impl Lower<'_, '_, '_> {
             for c in &receiver.columns {
                 let name = self.build.pool.add(&c.name);
                 let slot = if let Some(key) = abi::ShapeSlots::key(name, u64::from(rules)) {
-                    borrowed::indexed_field(&mut self.b, fields, key, miss)
+                    borrowed::index_field(&mut self.b, self.ctx, fields, 0, key, false, miss)
                 } else {
                     let site = self.build.field_site(self.unit, c.site);
                     borrowed::cached_field(&mut self.b, self.ctx, fields, site, miss)

@@ -3061,7 +3061,7 @@ pub const LIBRARY_MEMBERS: usize = 0;
 pub const LIBRARY_STEPS: usize = 1;
 
 pub const MAGIC: u32 = 0x3144_4d4c;
-pub const IMAGE_VERSION: u32 = 9;
+pub const IMAGE_VERSION: u32 = 10;
 /// The most statics of a program.
 pub const STATICS: u32 = 1 << 16;
 /// Index of no constant.

@@ -2690,7 +2690,7 @@ fn named_word(
     let at = if let Some(site) = site {
         let object = borrowed::object(l.b, on, l.bail);
         let fields = borrowed::fields(l.b, object, l.bail);
-        borrowed::cached_field(l.b, ctx, fields, site, probe)
+        borrowed::known_field(l.b, ctx, fields, site, build.shape_key(site), true, probe)
     } else {
         let view = borrowed::view(l.b, on, l.bail);
         // The same callback can see numeric keys in a dense word list.
@@ -3097,8 +3097,8 @@ fn lower_returning(
                     let Op::GetField { name, called: false, .. } = &p.code[pc].op else { return Err("invalid plain field".into()) };
                     let build = build.as_deref_mut().ok_or("no import for a borrowed field")?;
                     let record = l.get(*on, Type::I64);
-                    let name = borrowed::constant_at(l.b, ctx, build.pool.add(name));
                     let site = build.field_site(key.unit, pc);
+                    let name = borrowed::constant_at(l.b, ctx, build.pool.add(name));
                     let word = named_word(&mut l, build, &mut refs, ctx, record, name, Some(site))?;
                     l.set(*dst, word, Type::I64);
                 }
@@ -3111,7 +3111,8 @@ fn lower_returning(
                             let record = l.get(*on, Type::I64);
                             let object = borrowed::object(l.b, record, l.bail);
                             let fields = borrowed::fields(l.b, object, l.bail);
-                            let word = borrowed::cached_field(l.b, ctx, fields, site, l.bail);
+                            let index = build.as_deref().and_then(|b| b.shape_key(site));
+                            let word = borrowed::known_field(l.b, ctx, fields, site, index, regs[on] != Kind::NumericFields, l.bail);
                             previous = Some((site, word));
                             word
                         }

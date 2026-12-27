@@ -1002,7 +1002,7 @@ impl Lower<'_, '_, '_> {
                     args.push(self.global_cell(name, slow));
                     continue;
                 }
-                twin::Input::Field { on, site } => self.cached_slot(on, site, false, slow),
+                twin::Input::Field { on, site } => self.readable_slot(on, site, false, slow),
                 twin::Input::Length { on, site } => {
                     let n = self.view_length(on, site, slow);
                     args.push(self.b.convert(ConvOp::FromUint, Type::F64, n));
@@ -2162,14 +2162,20 @@ impl Lower<'_, '_, '_> {
 
     /// The same lasting shape has the same slot bounds. Reload its current
     /// storage, since replacing a field need not change the shape.
-    pub(super) fn cached_slot(&mut self, on: u32, site: u32, writes: bool, slow: Block) -> Value {
-        if !writes {
-            let object = self.object(on, slow);
-            let fields = borrowed::fields(&mut self.b, object, slow);
-            return borrowed::cached_field(&mut self.b, self.ctx, fields, site, slow);
-        }
+    pub(super) fn writable_slot(&mut self, on: u32, site: u32, slow: Block) -> Value {
         let (view, slot) = self.field_cache(on, site, slow);
-        borrowed::slot(&mut self.b, view, slot, writes, slow)
+        borrowed::slot(&mut self.b, view, slot, true, slow)
+    }
+
+    /// The same for a read. `ahead` as in [`borrowed::index_field`].
+    fn readable_slot(&mut self, on: u32, site: u32, ahead: bool, slow: Block) -> Value {
+        let object = self.object(on, slow);
+        self.field_word(object, site, ahead, slow)
+    }
+
+    fn field_word(&mut self, object: Value, site: u32, ahead: bool, slow: Block) -> Value {
+        let fields = borrowed::fields(&mut self.b, object, slow);
+        borrowed::known_field(&mut self.b, self.ctx, fields, site, self.build.shape_key(site), ahead, slow)
     }
 
     /// The scratch register is always NIL. Older services simply overwrite
@@ -2201,8 +2207,7 @@ impl Lower<'_, '_, '_> {
         let site = self.build.field_site(self.unit, pc);
         let miss = self.b.create_block();
         let object = borrowed::object(&mut self.b, at, miss);
-        let fields = borrowed::fields(&mut self.b, object, miss);
-        let word = borrowed::cached_field(&mut self.b, self.ctx, fields, site, miss);
+        let word = self.field_word(object, site, true, miss);
         self.typed_read(dst, temp, word, pc + 1)?;
         self.read_slot(dst, word, None, Some(miss))?;
         if dst != temp && !self.known_plain(temp) { self.release_entering(&[temp])?; }
@@ -2240,7 +2245,8 @@ impl Lower<'_, '_, '_> {
                 *id == Intrinsic::Length && spelling.as_bytes() == key.as_slice()));
         let slotted = |l: &mut Self| {
             let slow = l.b.create_block();
-            let at = l.cached_slot(on, site, false, slow);
+            let ahead = l.wanted.is_none();
+            let at = l.readable_slot(on, site, ahead, slow);
             l.nested_read(dst, at)?;
             l.deliver_word(dst, at)?;
             l.read_slot(dst, at, None, Some(slow))?;
@@ -2764,7 +2770,7 @@ impl Lower<'_, '_, '_> {
 
     fn store_cached(&mut self, src: u32, on: u32, name: u32, site: u32) -> Result<(), String> {
         let slow = self.b.create_block();
-        let at = self.cached_slot(on, site, true, slow);
+        let at = self.writable_slot(on, site, slow);
         if self.rules.has(Rules::FIELD_ROLES) || self.tag_of(src).is_some_and(|tag| tag >= abi::BOOL && tag < abi::REF) {
             self.store_scalar(at, src, slow);
         } else {

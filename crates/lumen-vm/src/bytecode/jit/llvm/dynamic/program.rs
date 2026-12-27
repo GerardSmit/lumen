@@ -77,6 +77,7 @@ pub(super) struct Build<'p> {
     /// record vector. An optimized caller can refer to a callee's original
     /// site before its body has been lowered.
     fields: Sites,
+    keys: BTreeMap<u32, (usize, u32)>,
     /// Equivalent constant field reads can share their guarded layout history.
     repeated: BTreeMap<(u32, usize), usize>,
     /// Call sites that keep their callee so far, numbered from 1.
@@ -118,6 +119,30 @@ pub(super) type Refs = BTreeMap<u32, FuncRef>;
 
 pub(super) fn body_signature() -> Signature {
     Signature::new(vec![Type::I64, Type::I64, Type::I32], vec![Type::I32])
+}
+
+/// The constants of the program so far. Names that one object gets have numbers next to each other, and with them
+/// places of their own in the index of its shape, see [`abi::ShapeSlots`].
+fn named(m: &ir::Module) -> image::Pool {
+    let mut pool = image::Pool::new(m.rules);
+    for f in &m.functions {
+        let mut texts: BTreeMap<ir::Reg, &ir::Const> = BTreeMap::new();
+        for i in &f.code {
+            match &i.op {
+                ir::Op::Const { dst, value: value @ ir::Const::Text(_) } => { texts.insert(*dst, value); }
+                ir::Op::New { kind: abi::OBJECT, items, .. } => for key in items.iter().step_by(2) {
+                    if let Some(name) = texts.get(key) { pool.add(name); }
+                },
+                ir::Op::SetField { name, .. } | ir::Op::DefineField { name, .. } => { pool.add(name); }
+                ir::Op::Literal { value, .. } => { pool.add(value); }
+                _ => {}
+            }
+        }
+    }
+    for i in m.functions.iter().flat_map(|f| &f.code) {
+        if let ir::Op::GetField { name, .. } = &i.op { pool.add(name); }
+    }
+    pool
 }
 
 /// Reuse the lookup record for a series of reads of the same ordinary
@@ -182,6 +207,9 @@ impl Sites {
         if self.names == 0 { Some(n) } else { n.checked_add(abi::INDEX_SLOTS) }
     }
 
+    /// How many records there are, with those between the numbers.
+    fn records(&self) -> Result<u32, String> { Ok(self.next().ok_or("too many reads of fields")? - 1) }
+
     fn reserve(&mut self, unit: u32, pc: usize) -> u32 {
         let next = self.next().unwrap_or(0);
         *self.ids.entry((unit, pc)).or_insert(next)
@@ -198,8 +226,19 @@ impl Sites {
 impl Build<'_> {
     pub(super) fn field_site(&mut self, unit: u32, pc: usize) -> u32 {
         let original = self.repeated.get(&(unit, pc)).copied().unwrap_or(pc);
-        self.fields.reserve(unit, original)
+        let site = self.fields.reserve(unit, original);
+        let f = &self.ir.functions[unit as usize];
+        if let ir::Op::GetField { name, .. } | ir::Op::SetField { name, .. } = &f.code[original].op {
+            if let Ok(rules) = self.rule_index(self.ir.rules_at(f, original)) {
+                let key = abi::ShapeSlots::key(self.pool.add(name), u64::from(rules.unwrap_or(0)));
+                self.keys.extend(key.map(|key| (site, key)));
+            }
+        }
+        site
     }
+
+    /// Where the field of a site is in the index that a shape has, see [`abi::ShapeSlots`].
+    pub(super) fn shape_key(&self, site: u32) -> Option<(usize, u32)> { self.keys.get(&site).copied() }
 
     pub(super) fn call_site(&mut self, unit: u32, pc: usize) -> u32 { self.calls.reserve(unit, pc) }
 
@@ -357,9 +396,9 @@ impl Compiler {
         ir::expect::module(&program, &mut types);
         let mut build = Build {
             ir: &program, uses: super::native::Uses::of(&program),
-            module: &mut self.module, pool: image::Pool::new(program.rules), declared: BTreeSet::new(),
+            module: &mut self.module, pool: named(&program), declared: BTreeSet::new(),
             callees: Vec::new(), callee_sites: BTreeMap::new(), sets: program.rule_sets(), types, settled: ir::settled::module(&program),
-            fields: Sites::default(), repeated: repeated_fields(&program), calls: Sites::default(), packed: false,
+            fields: Sites::default(), keys: BTreeMap::new(), repeated: repeated_fields(&program), calls: Sites::default(), packed: false,
             one_result: one_result(&program), compact: self.opt != Optimization::None,
             setters: program.functions.iter().flat_map(|f| &f.code).any(|i| matches!(i.op, ir::Op::Accessor { setter: true, .. })),
             valued: BTreeMap::new(),
@@ -429,7 +468,7 @@ impl Compiler {
         let mut img = image::Image {
             pool: std::mem::take(&mut build.pool), functions, globals: Default::default(), methods: Default::default(),
             hooks: Default::default(), kinds: Default::default(), errors: Default::default(), callees: Default::default(), exports: Default::default(),
-            statics: program.statics as u32, relied: Default::default(),
+            statics: program.statics as u32, relied: Default::default(), sites: build.fields.records()?,
         };
         for (space, name, value) in &program.relied {
             let member = [img.pool.text(space), img.pool.text(name), img.pool.add(value)];
@@ -631,6 +670,25 @@ mod field_tests {
         assert_eq!(sites.reserve(9, 5), 3 + abi::INDEX_SLOTS);
         assert_eq!(sites.index_base(), 3);
         assert_eq!(sites.reserve(8, 1), 4 + abi::INDEX_SLOTS);
+        assert_eq!(sites.records(), Ok(4 + abi::INDEX_SLOTS));
+    }
+
+    #[test]
+    fn the_names_of_an_object_have_numbers_in_a_row() {
+        let mut b = Builder::new("f", 1);
+        let (made, items) = (b.reg(), b.regs(4));
+        let field = |name: &str| Op::GetField { dst: 0, on: 0, name: Const::text(name), called: false };
+        b.emit(field("read"));
+        b.emit(field("y"));
+        for (r, name) in [(items, "x"), (items + 2, "y")] {
+            b.constant(r, Const::text(name));
+            b.constant(r + 1, Const::Nil);
+        }
+        b.emit(Op::New { dst: made, kind: abi::OBJECT, items: (items..items + 4).collect() });
+        b.emit(Op::SetField { on: made, name: Const::text("z"), src: 0 });
+        b.ret([made]);
+        let mut pool = named(&ir::Module { init: vec![0], functions: vec![b.finish().unwrap()], ..Default::default() });
+        assert_eq!(["x", "y", "z", "read"].map(|name| pool.text(name)), [0, 1, 2, 3]);
     }
 
     #[test]

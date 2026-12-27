@@ -104,29 +104,73 @@ pub(super) fn field_at_site(b: &mut FunctionBuilder<'_>, ctx: Value, fields: Fie
     slot_at(b, fields.slots, column, slow)
 }
 
-/// Try only the first layout. Its slot can be read in parallel with the object.
-/// A new site goes to the ordinary lookup so it can learn its first layout.
-pub(super) fn first_field(
-    b: &mut FunctionBuilder<'_>, ctx: Value, fields: Fields, site: u32, cold: Block, other: Block,
+/// The address of the field that `key` names in the index of a shape. With `ahead` the first layout of the record of
+/// `site` comes before that: its slot can be read in parallel with the object, which is worth it at the end of a chain
+/// of loads. A record that has no layout yet gets the one that the index knows.
+pub(super) fn index_field(
+    b: &mut FunctionBuilder<'_>, ctx: Value, fields: Fields, site: u32, key: (usize, u32), ahead: bool, miss: Block,
 ) -> Value {
-    let (_, record) = method_entry(b, ctx, site, cold);
-    let primary = b.load(MemKind::I64U32, record, offset_of!(abi::Method, slot) as i32);
+    if !ahead {
+        let slot = indexed_slot(b, fields.shape, key, miss);
+        return b.scaled_addr(fields.slots, slot, i64::from(abi::WORD_BYTES));
+    }
+    let (index, learn, other, done) = (b.create_block(), b.create_block(), b.create_block(), b.create_block());
+    let found = b.append_block_param(done, Type::I64);
+    let (_, record) = method_entry(b, ctx, site, index);
+    let (shape_at, slot_at) = (offset_of!(abi::Method, shape) as i32, offset_of!(abi::Method, slot) as i32);
+    let primary = b.load(MemKind::I64U32, record, slot_at);
+    let cached = b.load(MemKind::I64, record, shape_at);
+    let (one, limit) = (b.iconst(Type::I64, 1), b.iconst(Type::I64, abi::MAX_FIELDS as i64));
+    let slot = b.binary(Bin::Isub, primary, one);
+    let same = b.icmp(IntCC::Eq, fields.shape, cached);
+    let inside = b.icmp(IntCC::Ult, slot, limit);
+    // A record that knows a slot has a shape, and that shape is proof that the object has the slot.
+    let hit = b.binary(Bin::Band, same, inside);
+    b.brif(hit, done, &[slot], other, &[]);
+    b.switch_to_block(other);
     let zero = b.iconst(Type::I64, 0);
-    let learned = b.icmp(IntCC::Ne, primary, zero);
-    b.guard(learned, cold);
-    let (_, hit) = primary_of(b, fields.shape, record);
-    b.guard(hit, other);
-    slot_at(b, fields.slots, primary, other)
+    let empty = [b.icmp(IntCC::Eq, primary, zero), b.icmp(IntCC::Eq, cached, zero)];
+    let empty = emit::all(b, &empty);
+    b.brif(empty, learn, &[], index, &[]);
+    b.switch_to_block(learn);
+    b.mark_cold();
+    let slot = indexed_slot(b, fields.shape, key, miss);
+    let next = b.binary(Bin::Iadd, slot, one);
+    let next = b.convert(lumen_codegen::ConvOp::Wrap, Type::I32, next);
+    b.store(MemKind::I64, record, fields.shape, shape_at);
+    b.store(MemKind::I32, record, next, slot_at);
+    b.jump(done, &[slot]);
+    b.switch_to_block(index);
+    let slot = indexed_slot(b, fields.shape, key, miss);
+    b.jump(done, &[slot]);
+    b.switch_to_block(done);
+    b.scaled_addr(fields.slots, found, i64::from(abi::WORD_BYTES))
 }
 
-/// Match the complete key before using the slot. The shape certifies the extent
+/// [`index_field`] where the field has a place in the index, and then all layouts of the record of `site`.
+pub(in super::super) fn known_field(
+    b: &mut FunctionBuilder<'_>, ctx: Value, fields: Fields, site: u32, key: Option<(usize, u32)>, ahead: bool, slow: Block,
+) -> Value {
+    let Some(key) = key else { return cached_field(b, ctx, fields, site, slow) };
+    let (more, done) = (b.create_block(), b.create_block());
+    let word = b.append_block_param(done, Type::I64);
+    let at = index_field(b, ctx, fields, site, key, ahead, more);
+    b.jump(done, &[at]);
+    b.switch_to_block(more);
+    let at = cached_field(b, ctx, fields, site, slow);
+    b.jump(done, &[at]);
+    b.switch_to_block(done);
+    word
+}
+
+/// The slot that the index of `shape` has for a field. The key is matched completely. The shape certifies the extent
 /// of the current storage. The caller still checks presence and permission to write.
-pub(super) fn indexed_field(b: &mut FunctionBuilder<'_>, fields: Fields, (at, key): (usize, u32), slow: Block) -> Value {
+fn indexed_slot(b: &mut FunctionBuilder<'_>, shape: Value, (at, key): (usize, u32), slow: Block) -> Value {
     let zero = b.iconst(Type::I64, 0);
-    let some = b.icmp(IntCC::Ne, fields.shape, zero);
+    let some = b.icmp(IntCC::Ne, shape, zero);
     b.guard(some, slow);
-    even(b, fields.shape, true, slow);
-    let entry = b.load(MemKind::I32, fields.shape, (at * std::mem::size_of::<u32>()) as i32);
+    even(b, shape, true, slow);
+    let entry = b.load(MemKind::I32, shape, (at * std::mem::size_of::<u32>()) as i32);
     let mask = b.iconst(Type::I32, i64::from(!abi::ShapeSlots::SLOT as i32));
     let actual = b.binary(Bin::Band, entry, mask);
     let want = b.iconst(Type::I32, i64::from(key as i32));
@@ -134,8 +178,7 @@ pub(super) fn indexed_field(b: &mut FunctionBuilder<'_>, fields: Fields, (at, ke
     b.guard(hit, slow);
     let low = b.iconst(Type::I32, i64::from(abi::ShapeSlots::SLOT));
     let slot = b.binary(Bin::Band, entry, low);
-    let index = b.convert(lumen_codegen::ConvOp::Uext, Type::I64, slot);
-    b.scaled_addr(fields.slots, index, i64::from(abi::WORD_BYTES))
+    b.convert(lumen_codegen::ConvOp::Uext, Type::I64, slot)
 }
 
 /// The actual REF is live until this pure projection finishes. Cells
@@ -262,8 +305,13 @@ fn cache_at<T>(
 }
 
 pub(super) fn method_entry(b: &mut FunctionBuilder<'_>, ctx: Value, site: u32, slow: Block) -> (Value, Value) {
-    // Site zero means uncached. Its index is past every one-based site.
-    cache_entry::<abi::Method>(b, ctx, site.wrapping_sub(1), offset_of!(abi::CallStack, method_count), offset_of!(abi::CallStack, methods), slow)
+    // Site zero means uncached. All others have a record as long as the program is open.
+    let kept = b.iconst(Type::I32, i64::from(site != 0));
+    b.guard(kept, slow);
+    let stack = b.load(MemKind::I64, ctx, 0);
+    let first = b.load(MemKind::I64, stack, offset_of!(abi::CallStack, methods) as i32);
+    let offset = b.iconst(Type::I64, i64::from(site.saturating_sub(1)) * std::mem::size_of::<abi::Method>() as i64);
+    (stack, b.binary(Bin::Iadd, first, offset))
 }
 
 /// The stack header and the record of the site whose one-based number is the I32 `site`.
@@ -876,34 +924,45 @@ mod tests {
     }
 
     #[test]
-    fn the_first_layout_uses_current_storage_and_misses_on_another_shape_or_a_non_slot() {
-        let mut f = Function::new("primary", Signature::new(vec![Type::I64; 3], vec![Type::I64]));
+    fn a_record_ahead_of_the_index_knows_one_layout_and_learns_it_from_there() {
+        let mut f = Function::new("ahead", Signature::new(vec![Type::I64; 3], vec![Type::I64]));
         let mut b = FunctionBuilder::new(&mut f);
         let entry = b.create_entry_block();
         let (ctx, shape, slots) = (b.block_params(entry)[0], b.block_params(entry)[1], b.block_params(entry)[2]);
-        let (cold, other) = (b.create_block(), b.create_block());
-        let word = first_field(&mut b, ctx, Fields { shape, slots }, 1, cold, other);
+        let miss = b.create_block();
+        let key = abi::ShapeSlots::key(1, 0).unwrap();
+        let word = index_field(&mut b, ctx, Fields { shape, slots }, 1, key, true, miss);
         b.ret(&[word]);
-        for (miss, value) in [(cold, 1), (other, 2)] {
-            b.switch_to_block(miss);
-            let result = b.iconst(Type::I64, value);
-            b.ret(&[result]);
-        }
+        b.switch_to_block(miss);
+        let zero = b.iconst(Type::I64, 0);
+        b.ret(&[zero]);
         b.finish();
         lumen_codegen::verify::verify(&f).unwrap();
+        const CTX: u64 = 0;
+        const STACK: u64 = 32;
+        const RECORD: u64 = 512;
+        let kept = |env: &mut BufferEnv| (env.load(RECORD + offset_of!(abi::Method, shape) as u64, 8), env.load(RECORD + offset_of!(abi::Method, slot) as u64, 4));
         let mut env = BufferEnv { mem: vec![0; 1024] };
-        env.store(0, 8, 32);
-        env.store(32 + offset_of!(abi::CallStack, methods) as u64, 8, 512);
-        assert_eq!(run(&f, &mut env, &[0, 4, 800]).unwrap(), [1]);
-        env.store(32 + offset_of!(abi::CallStack, method_count) as u64, 8, 1);
-        env.store(512 + offset_of!(abi::Method, shape) as u64, 8, 4);
-        for (shape, slots, index, expected) in [
-            (4, 800, 0, 1), (4, 800, 2, 816), (4, 832, 2, 848), (8, 800, 2, 2),
-            (0, 800, 2, 2), (4, 0, 2, 2), (4, 800, abi::LENGTH_SLOT, 2),
-        ] {
-            env.store(512 + offset_of!(abi::Method, slot) as u64, 4, u64::from(index));
-            assert_eq!(run(&f, &mut env, &[0, shape, slots]).unwrap(), [expected]);
+        env.store(CTX, 8, STACK);
+        env.store(STACK + offset_of!(abi::CallStack, methods) as u64, 8, RECORD);
+        // Two shapes that have the field, in slots 2 and 3, and one that has another field in that place.
+        for (shape, entry) in [(640, key.1 | 2), (768, key.1 | 3), (896, abi::ShapeSlots::key(33, 0).unwrap().1)] {
+            env.store(shape + key.0 as u64 * 4, 4, u64::from(entry));
         }
+        let find = |env: &mut BufferEnv, shape: u64| run(&f, env, &[CTX, shape, 0x5000]).unwrap()[0];
+        assert_eq!(find(&mut env, 896), 0);
+        assert_eq!(kept(&mut env), (0, 0));
+        assert_eq!(find(&mut env, 640), 0x5020);
+        assert_eq!(kept(&mut env), (640, 3));
+        // The first one stays.
+        assert_eq!(find(&mut env, 768), 0x5030);
+        assert_eq!(kept(&mut env), (640, 3));
+        for shape in [0, abi::PACKED_SHAPE, abi::library_shape(abi::LIST, true, false)] { assert_eq!(find(&mut env, shape), 0); }
+        // It answers without the index, but only for a slot.
+        env.store(640 + key.0 as u64 * 4, 4, 0);
+        assert_eq!(find(&mut env, 640), 0x5020);
+        env.store(RECORD + offset_of!(abi::Method, slot) as u64, 4, u64::from(abi::LENGTH_SLOT));
+        assert_eq!(find(&mut env, 640), 0);
     }
 
     #[test]
@@ -914,7 +973,7 @@ mod tests {
         let fields = Fields { shape: b.block_params(entry)[0], slots: b.block_params(entry)[1] };
         let miss = b.create_block();
         let key = abi::ShapeSlots::key(1, 200).unwrap();
-        let word = indexed_field(&mut b, fields, key, miss);
+        let word = index_field(&mut b, fields.shape, fields, 1, key, false, miss);
         b.ret(&[word]);
         b.switch_to_block(miss);
         let zero = b.iconst(Type::I64, 0);

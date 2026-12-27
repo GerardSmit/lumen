@@ -5,11 +5,11 @@
 //!
 //! One test per list tells whether it is a plain one ([`Op::StepsPlainly`]). What was written stays as the other way.
 use super::together;
-use crate::aot_abi::dynamic as abi;
+use crate::aot_abi::{dynamic as abi, ONE_BASED};
 use crate::ir::bodies::Splice;
-use crate::ir::live::entered;
+use crate::ir::live::{entered, Ends};
 use crate::ir::specialize::looped;
-use crate::ir::splice::{replace_with, Sequence};
+use crate::ir::splice::{replace_with, taken_apart, Sequence};
 use crate::ir::{expect, infer, natives, opt, Args, Compare, Const, FuncId, Function, Hook, Inst, Module, Op, Part, Reg, Results, Rules, Spread, Type};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -22,6 +22,8 @@ const MOST_OUTSIDE: usize = 80;
 const MOST_BETWEEN: usize = 32;
 /// Arguments that a known function gets out of a list one by one.
 const MOST_TAKEN: usize = 8;
+/// Elements that are read one by one where a list is taken apart.
+const MOST_READ: usize = 4;
 /// Registers that a call needs, besides those for the arguments out of a list.
 const FREE: usize = 3;
 
@@ -53,34 +55,53 @@ pub(crate) fn module(m: &mut Module) {
     }
 }
 
-/// Let an [`Op::Unpack`] of what can be a list that the function made ask first whether it steps plainly. One that
-/// nothing else sees then need not be there.
+/// Let an [`Op::Unpack`] ask first whether it takes a plain list apart. One that the function made and that nothing else
+/// sees then need not be there. Of any other the elements are read one by one when it has that many, so that what
+/// is known of reads holds for them: the list is only looked at, and numbers get into machine registers.
 pub(crate) fn unpacked(m: &mut Module) {
     if !m.library.hooks.iter().any(|(h, _)| *h == Hook::Iterate) { return; }
     for id in 0..m.functions.len() {
         let f = &m.functions[id];
         if f.traits.elsewhere || f.code.len() > MOST_CODE || f.regs > MOST_REGS { continue; }
+        if !f.code.iter().any(|i| matches!(i.op, Op::Unpack { how: Spread::Pad, .. })) { continue; }
         let made = made(f);
-        if made.is_empty() { continue; }
         let inside = looped(f);
         let once = f.code.len() > MOST_OUTSIDE || m.init.contains(&id);
-        let found: BTreeSet<usize> = (0..f.code.len()).filter(|&pc| {
+        // A step over entries does not make the pair that is taken apart right behind it.
+        let (ends, entered) = (Ends::of(f), entered(f));
+        let steps: BTreeSet<usize> = (0..f.code.len()).filter_map(|pc| taken_apart(f, m, &ends, &entered, pc)).collect();
+        let found: BTreeMap<usize, Rules> = (0..f.code.len()).filter_map(|pc| {
             let rules = m.rules_at(f, pc);
-            matches!(f.code[pc].op, Op::Unpack { count, src, how: Spread::Pad, .. } if count <= MOST_TAKEN && made.contains(&src))
-                && (!once || inside[pc]) && rules.has(Rules::PROTOTYPE_FIELD) && !rules.has(Rules::ITERATES_PAIRS)
+            let Op::Unpack { first, count, src, how: Spread::Pad } = f.code[pc].op else { return None };
+            let read = (1..=MOST_READ).contains(&count) && !(first..first + count).contains(&src) && !steps.contains(&pc);
+            (count <= MOST_TAKEN && (read || made.contains(&src)) && (!once || inside[pc])
+                && rules.has(Rules::PROTOTYPE_FIELD) && !rules.has(Rules::ITERATES_PAIRS)).then_some((pc, rules))
         }).collect();
         if found.is_empty() { continue; }
         let f = &mut m.functions[id];
         let test = f.regs;
-        f.regs += 1;
+        let (length, key) = (test + 1, test + 2);
+        f.regs += 3;
         replace_with(f, |pc, op, out| {
             let mut s = Sequence::default();
             match op {
-                Op::Unpack { first, count, src, .. } if found.contains(&pc) => {
+                Op::Unpack { first, count, src, .. } if found.contains_key(&pc) => {
                     let (usual, over) = (s.label(), s.label());
                     s.op(Op::StepsPlainly { dst: test, src });
                     s.branch(Op::Branch { test, when: false, to: 0 }, usual);
-                    s.op(Op::Unpack { first, count, src, how: Spread::Items });
+                    if made.contains(&src) {
+                        s.op(Op::Unpack { first, count, src, how: Spread::Items });
+                    } else {
+                        let rules = found[&pc];
+                        let number = |n: usize| if rules.has(Rules::DOUBLE_NUMBERS) { Const::Num(n as f64) } else { Const::Int(n as i64) };
+                        s.op(Op::Length { dst: length, src });
+                        s.op(Op::Const { dst: key, value: number(count) });
+                        s.branch(Op::BranchCompare { op: Compare::Lt, lhs: length, rhs: key, when: true, to: 0 }, usual);
+                        for n in 0..count {
+                            s.op(Op::Const { dst: key, value: number(n + usize::from(rules.index() == ONE_BASED)) });
+                            s.op(Op::GetIndex { dst: first + n, on: src, key });
+                        }
+                    }
                     s.jump(over);
                     s.bind(usual);
                     s.op(op);
@@ -370,7 +391,12 @@ mod tests {
     #[test]
     fn a_list_that_nobody_else_sees_is_taken_apart_without_it() {
         let asks = |op: &Op| matches!(op, Op::StepsPlainly { .. });
-        assert_eq!(count(&takes_apart(false, |_, _| {}), asks), 0);
+        // Of somebody else's list the elements are read, when it has that many.
+        let m = takes_apart(false, |_, _| {});
+        let reads = |op: &Op| matches!(op, Op::GetIndex { .. });
+        let measures = |op: &Op| matches!(op, Op::Length { .. });
+        let usual = |op: &Op| matches!(op, Op::Unpack { how: Spread::Pad, .. });
+        assert_eq!((count(&m, asks), count(&m, measures), count(&m, reads), count(&m, usual)), (1, 1, 2, 1), "{m}");
         let made = |op: &Op| matches!(op, Op::New { .. });
         let mut m = takes_apart(true, |_, _| {});
         assert_eq!((count(&m, asks), count(&m, made)), (1, 1));

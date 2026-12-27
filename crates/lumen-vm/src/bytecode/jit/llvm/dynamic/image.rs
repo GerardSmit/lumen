@@ -189,6 +189,8 @@ pub(super) struct Image {
     pub exports: Section,
     pub statics: u32,
     pub relied: Section,
+    /// How many [`abi::Method`] records the code uses.
+    pub sites: u32,
 }
 
 impl Image {
@@ -220,6 +222,7 @@ impl Image {
         for set in others { out.extend_from_slice(&set.0.to_le_bytes()); }
         out.extend_from_slice(&self.statics.to_le_bytes());
         self.relied.write(&mut out);
+        out.extend_from_slice(&self.sites.to_le_bytes());
         out
     }
 }

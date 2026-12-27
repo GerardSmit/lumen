@@ -33,6 +33,7 @@ struct Image<'a> {
     callees: Vec<u32>,
     sets: Vec<Rules>,
     statics: usize,
+    sites: usize,
     relied: Vec<[u32; 3]>,
 }
 
@@ -137,7 +138,7 @@ impl<'a> Image<'a> {
         for _ in 0..count { constants.push(Self::constant(&mut r, rules, constants.len())?); }
         let mut image = Self {
             rules, constants, functions: Vec::new(), sources: Vec::new(), globals: Vec::new(), methods: Vec::new(),
-            hooks: [abi::NONE; abi::HOOKS], kind_names: Vec::new(), errors: Vec::new(), exports: Vec::new(), callees: Vec::new(), sets: Vec::new(), statics: 0, relied: Vec::new(),
+            hooks: [abi::NONE; abi::HOOKS], kind_names: Vec::new(), errors: Vec::new(), exports: Vec::new(), callees: Vec::new(), sets: Vec::new(), statics: 0, relied: Vec::new(), sites: 0,
         };
 
         let count = r.count(24)?;
@@ -273,6 +274,7 @@ impl<'a> Image<'a> {
             if !matches!(image.constants.get(member[2] as usize)?, Constant::Plain(_)) { return None; }
             image.relied.push(member);
         }
+        image.sites = usize::try_from(r.u32()?).ok()?;
         (r.pos == bytes.len()).then_some(image)
     }
 }
@@ -578,7 +580,22 @@ fn build(ctx: &Context, image: &mut Image<'_>) -> Res<(Box<State>, Vec<u32>)> {
     state.stack = cells.into_boxed_slice();
     let room = state.stack.len() / 8;
     state.activations.bind(&state.stack, room, &state.module.constants, image.statics);
+    let sites = ctx.try_storage(|| empty_sites(image.sites))?;
+    state.activations.set_methods(&sites);
+    state.methods = RefCell::new(sites);
     Ok((ctx.boxed(state)?, class_names))
+}
+
+/// Records of sites that know nothing. Those that are never used take no memory on most hosts.
+fn empty_sites(count: usize) -> Option<Vec<MethodSite>> {
+    const { assert!(abi::NIL == 0) };
+    let layout = core::alloc::Layout::array::<MethodSite>(count).ok()?;
+    if layout.size() == 0 { return Some(Vec::new()); }
+    // SAFETY: the layout has a size. An empty record is numbers and values without an owner, all of them zero.
+    unsafe {
+        let first = alloc::alloc::alloc_zeroed(layout).cast::<MethodSite>();
+        (!first.is_null()).then(|| Vec::from_raw_parts(first, count, count))
+    }
 }
 
 /// # Safety
@@ -897,7 +914,7 @@ pub(super) mod tests {
 
     fn minimal_image_with(rules: u128) -> Vec<u8> {
         let mut v = header(rules);
-        empty_sections(&mut v, 12);
+        empty_sections(&mut v, 13);
         v
     }
 
@@ -960,7 +977,7 @@ pub(super) mod tests {
             image.push(hook as u8);
             image.extend(name.to_le_bytes());
         }
-        empty_sections(&mut image, 7);
+        empty_sections(&mut image, 8);
         with_image(&image, test);
     }
 
@@ -986,7 +1003,7 @@ pub(super) mod tests {
         image.extend(abi::NONE.to_le_bytes());
         image.extend(flags.to_le_bytes());
         for field in [4u16, 2, 2, 0, 0, 0, 0, 0] { image.extend(field.to_le_bytes()); }
-        empty_sections(&mut image, 10);
+        empty_sections(&mut image, 11);
         with_image(&image, |ctx| {
             ctx.state().module.functions[0].body.set(Some(body));
             test(ctx, ctx.new_closure(0).unwrap());
@@ -1029,7 +1046,7 @@ pub(super) mod tests {
             image.extend((bytes.len() as u32).to_le_bytes());
             image.extend_from_slice(bytes);
         }
-        empty_sections(&mut image, 11);
+        empty_sections(&mut image, 12);
         with_image(&image, |ctx| {
             assert_eq!(ctx.text_of(ctx.constant(0)).unwrap().bytes(), bytes);
             assert_eq!(ctx.text_of(ctx.constant(1)).unwrap().bytes().len(), 8);
@@ -1065,7 +1082,7 @@ pub(super) mod tests {
             image.extend(abi::HAS_SOURCE.to_le_bytes());
             for n in [1u16, 1, 1, 0, 0, 0, 0, 0] { image.extend(n.to_le_bytes()); }
             for word in [index, start, end] { image.extend(word.to_le_bytes()); }
-            empty_sections(&mut image, 10);
+            empty_sections(&mut image, 11);
             image
         };
         assert!(Image::parse(&record(1, start, end)).is_none());
@@ -1090,7 +1107,7 @@ pub(super) mod tests {
                 image.push(abi::BIG_UINT as u8);
                 image.extend(n.to_le_bytes());
             }
-            empty_sections(&mut image, 11);
+            empty_sections(&mut image, 12);
             #[cfg(not(feature = "aot-bigint"))]
             assert!(Image::parse(&image).is_none());
             #[cfg(feature = "aot-bigint")]
@@ -1112,12 +1129,27 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_program_starts_with_an_empty_record_for_every_site() {
+        let mut v = header(0);
+        empty_sections(&mut v, 12);
+        v.extend(3u32.to_le_bytes());
+        with_image(&v, |ctx| {
+            let sites = ctx.state().methods.borrow();
+            assert_eq!(sites.len(), 3);
+            assert!(sites.iter().all(|s| s.shape == 0 && s.slot == 0 && s.function.is_nil() && s.proto.is_nil()));
+            // SAFETY: the thread owns the open, idle context.
+            let stack = unsafe { &*ctx.state().activations.header() };
+            assert_eq!((stack.methods, stack.method_count), (sites.as_ptr() as usize as u64, 3));
+        });
+    }
+
+    #[test]
     fn statics_are_words_of_the_program_below_its_registers() {
         let image = |statics: u32| {
             let mut v = header(0);
             empty_sections(&mut v, 10);
             v.extend(statics.to_le_bytes());
-            empty_sections(&mut v, 1);
+            empty_sections(&mut v, 2);
             v
         };
         assert!(Image::parse(&image(abi::STATICS + 1)).is_none());
@@ -1175,6 +1207,7 @@ pub(super) mod tests {
         empty_sections(&mut v, 8);
         v.extend((relied.len() as u32).to_le_bytes());
         for word in relied.iter().flatten() { v.extend(word.to_le_bytes()); }
+        empty_sections(&mut v, 1);
         with_image(&v, test);
     }
 
@@ -1194,7 +1227,7 @@ pub(super) mod tests {
             empty_sections(&mut v, 9);
             v.extend(1u32.to_le_bytes());
             v.extend(set.0.to_le_bytes());
-            empty_sections(&mut v, 2);
+            empty_sections(&mut v, 3);
             v
         };
         assert_eq!(Image::parse(&image(Rules::IGNORED_WRITES)).map(|i| i.sets), Some(vec![Rules::IGNORED_WRITES]));
@@ -1208,7 +1241,7 @@ pub(super) mod tests {
         v.push(abi::CONST_TUPLE as u8);
         v.extend((refs.len() as u32).to_le_bytes());
         for r in refs { v.extend(r.to_le_bytes()); }
-        empty_sections(&mut v, 11);
+        empty_sections(&mut v, 12);
         v
     }
 
@@ -1237,7 +1270,7 @@ pub(super) mod tests {
         v.extend(1u32.to_le_bytes());
         v.extend(7u32.to_le_bytes());
         v.extend(abi::NONE.to_le_bytes());
-        empty_sections(&mut v, 9);
+        empty_sections(&mut v, 10);
         assert!(Image::parse(&v).is_none());
     }
 

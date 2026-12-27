@@ -550,6 +550,7 @@ impl Typed {
     fn solve(&mut self, f: &ir::Function) -> Option<()> {
         let mut promoted: BTreeMap<Node, Regs> = BTreeMap::new();
         let mut banned: BTreeSet<(Node, u32)> = BTreeSet::new();
+        let used = expected::Used::of(f, self.policy.rules);
         for _ in 0..MAX_ROUNDS {
             self.falls_back.clear();
             let edges = self.flow(f, &promoted)?;
@@ -558,8 +559,16 @@ impl Typed {
             let mut changed = false;
             for (to, edges) in into {
                 let mut backs = edges.iter().filter(|e| e.0).map(|e| e.1);
-                let Some(first) = backs.next() else { continue };
-                let mut stays: Regs = first.iter().filter(|(_, k)| k.ty().is_some()).map(|(&r, &k)| (r, k)).collect();
+                let mut stays: Regs = match backs.next() {
+                    Some(first) => first.iter().filter(|(_, k)| k.ty().is_some()).map(|(&r, &k)| (r, k)).collect(),
+                    // What is a number on some of the ways here and used as one is checked on the others.
+                    None if self.policy.guess == Kind::Num => {
+                        let some = edges.iter().flat_map(|(_, regs)| regs.iter()).filter(|(_, k)| **k == Kind::Num).map(|(&r, _)| r);
+                        let some: BTreeSet<u32> = some.filter(|r| edges.iter().any(|(_, regs)| !regs.contains_key(r))).collect();
+                        some.into_iter().filter(|&r| used.as_number(f, to.1, r as usize)).map(|r| (r, Kind::Num)).collect()
+                    }
+                    None => continue,
+                };
                 for regs in backs { join(&mut stays, regs); }
                 stays.retain(|r, k| !banned.contains(&(to, *r)) && self.live[&to.1].contains(r)
                     && edges.iter().all(|(_, regs)| regs.get(r).is_none_or(|found| found == k)));
@@ -715,6 +724,33 @@ mod tests {
         assert_eq!(expects(true, ir::Type::Text), 0);
         // It can be absent.
         assert_eq!(expects(false, ir::Type::Num), 0);
+    }
+
+    #[test]
+    fn a_number_on_one_way_into_a_join_is_checked_on_the_other_where_it_is_used_as_one() {
+        let known = |used: bool| {
+            let mut b = Builder::new("f", 2);
+            let x = b.reg();
+            let (other, join) = (b.label(), b.label());
+            b.branch(1, true, other);
+            b.constant(x, Const::Num(1.0));
+            b.jump(join);
+            b.bind(other);
+            b.emit(ir::Op::GetIndex { dst: x, on: 0, key: 1 });
+            let at = 4;
+            b.bind(join);
+            if used { b.binary(x, ir::Arith::Mul, x, x); }
+            b.ret([x]);
+            let rules = Rules::DOUBLE_NUMBERS;
+            let m = ir::Module { functions: vec![b.finish().unwrap()], rules, ..Default::default() };
+            let flow = Flow::of(&m.functions[0]).unwrap();
+            let acts = super::super::super::twin::acts_of(&m, 0);
+            let policy = Policy { rules, guess: Kind::Num, suspends: false, packed: true, expects: false };
+            let t = Typed::of(&m.functions[0], &flow, &acts, policy, &Default::default(), &|_| false, &|_, _| ir::Type::Any).unwrap();
+            t.states[&(flow.entry().0, at)].get(&(x as u32)).copied()
+        };
+        assert_eq!(known(true), Some(Kind::Num));
+        assert_eq!(known(false), None);
     }
 
     #[test]

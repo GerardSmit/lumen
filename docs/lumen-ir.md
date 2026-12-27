@@ -624,7 +624,8 @@ other. The list of `ApplyWithReceiver` becomes the part of a `CallList`. `ir/spl
 
 `ir/cursors.rs` steps through lists by position where an iterator would be made for one loop. `StepsPlainly` tests before a
 loop over a value that an `Iterate` of it goes over a list in place. An output may always answer false, and the
-iterator stays for that.
+iterator stays for that. A small loop is there twice then, once for each way, so that what is known about the elements
+of a list does not get lost where an iterator could have given them.
 
 A call that takes some of its arguments out of lists says so: `CallList` and `ConstructList` have parts, each one
 register or all of a list, and `Expand` makes such a list of whatever can be iterated, where the values are asked for.
@@ -638,7 +639,8 @@ the first `Expand` instead, when `encode::fold` runs. A `NewList` that reads no 
 
 A list that the function itself makes and then takes apart need not exist, unless the program changed the steps that
 `Unpack` asks it for. So after `ir/cursors.rs` such an `Unpack` gets a `StepsPlainly` before it, and the way for yes takes it
-apart by position (`Spread::Items`). Where nothing else ever sees the list, `ir/scalars.rs` keeps its elements in registers and
+apart by position (`Spread::Items`). A few values taken out of any other list are read one by one behind the same test and one
+of its length. Where nothing else ever sees the list, `ir/scalars.rs` keeps its elements in registers and
 answers the test with `Intact { steps: true }`: whether the library goes over its own values as it declares.
 
 `ir/classes.rs` follows. A construction whose initializer is expected becomes `Instance` and an ordinary call, and a

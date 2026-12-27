@@ -194,7 +194,7 @@ impl Accessors {
 pub(super) enum Had { Nothing, Object, Place, Own }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Access { Read, StoreNumber, StoreWord }
+pub(super) enum Access { Read, ReadNumber, StoreNumber, StoreWord }
 
 /// How many instructions before a store are searched for another use of the field.
 const NEAR: usize = 48;
@@ -339,7 +339,7 @@ impl Lower<'_, '_, '_> {
     /// object is known already, and it is known after this in any case. For stores only a slot of the object
     /// itself counts. Control goes to `bail` with nothing changed when the field is not known. The address is kept as `place`.
     pub(super) fn straight_slot(&mut self, on: u32, had: Had, place: Option<u32>, access: Access, saved: Option<Address>, bail: Block) -> Result<Value, String> {
-        let own = access != Access::Read;
+        let own = !matches!(access, Access::Read | Access::ReadNumber);
         if let (Some(place), true) = (place, had == Had::Own || had == Had::Place && !own) { return Ok(self.numbers(bail)?.get(place, Type::I64)); }
         let cached = if let Some(a) = saved {
             debug_assert!(a.on == on && (!own || a.own && access == Access::StoreNumber));
@@ -348,7 +348,7 @@ impl Lower<'_, '_, '_> {
             a.probe(&mut self.numbers(bail)?, done);
             Some((a, done, word))
         } else { None };
-        let mut at = self.find_slot(on, had, own, bail)?;
+        let mut at = self.find_slot(on, had, access, bail)?;
         // Only a successful numeric overwrite leaves an own proof. It
         // establishes writability, presence and a plain old value. Until
         // that proof ends even an alias can only overwrite with a number.
@@ -372,8 +372,9 @@ impl Lower<'_, '_, '_> {
         Ok(at)
     }
 
-    fn find_slot(&mut self, on: u32, had: Had, own: bool, bail: Block) -> Result<Value, String> {
+    fn find_slot(&mut self, on: u32, had: Had, access: Access, bail: Block) -> Result<Value, String> {
         let f = self.f;
+        let own = !matches!(access, Access::Read | Access::ReadNumber);
         let (ir::Op::GetField { name, .. } | ir::Op::SetField { name, .. }) = &f.code[self.pc].op else { return Err("no field".into()) };
         let name = self.build.pool.add(name);
         let rules = self.build.rule_index(self.rules)?.unwrap_or(0);
@@ -392,16 +393,11 @@ impl Lower<'_, '_, '_> {
             (object, fields)
         };
         if let Some(key) = abi::ShapeSlots::key(name, u64::from(rules)) {
-            // The object can be at the end of a chain of loads. Read the slot independently.
-            // A store already has to wait for the object's view and write permission.
-            if !own && ((on as usize) < f.params || self.overlay.as_ref().is_some_and(|o| o.lent.contains(&on))) {
-                let more = self.b.create_block();
-                let site = self.build.field_site(self.unit, self.pc);
-                let at = borrowed::first_field(&mut self.b, self.ctx, fields, site, other, more);
-                self.b.jump(done, &[at]);
-                self.b.switch_to_block(more);
-            }
-            let at = borrowed::indexed_field(&mut self.b, fields, key, other);
+            // The object can be the end of a chain of loads that goes on with this value.
+            let ahead = access == Access::Read && had == Had::Nothing
+                && ((on as usize) < f.params || self.overlay.as_ref().is_some_and(|o| o.lent.contains(&on)));
+            let site = if ahead { self.build.field_site(self.unit, self.pc) } else { 0 };
+            let at = borrowed::index_field(&mut self.b, self.ctx, fields, site, key, ahead, other);
             self.b.jump(done, &[at]);
         } else {
             self.b.jump(other, &[]);
