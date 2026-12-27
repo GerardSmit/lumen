@@ -1406,6 +1406,72 @@ mod tests {
     }
 
     #[test]
+    fn a_scan_can_reenter_and_unwind_from_a_last_owner() {
+        struct Callbacks<'a> {
+            frame: &'a Function,
+            data: BufferEnv,
+            order: Vec<(u64, u64)>,
+            interrupt: bool,
+        }
+        impl Env for Callbacks<'_> {
+            fn load(&mut self, a: u64, n: u32) -> u64 { self.data.load(a, n) }
+            fn store(&mut self, a: u64, n: u32, v: u64) { self.data.store(a, n, v); }
+            fn call(&mut self, f: &ExtFunc, _: &Signature, args: &[u64]) -> Result<Vec<u64>, u32> {
+                if f.id == 8 { return run(&cleanup_function(false), self, args); }
+                assert_eq!(f.id, 7);
+                let (base, index) = (args[1], args[2]);
+                let at = base + index * 16;
+                let handle = self.load(at + 8, 8);
+                assert_eq!(self.load(handle, 4), 1);
+                self.store(handle, 4, 0);
+                self.store(at, 8, 0);
+                self.store(at + 8, 8, 0);
+                self.order.push((base, index));
+                if (base, index) == (16, 1) {
+                    let frame = self.frame;
+                    run(frame, self, &[13, 144])?;
+                }
+                // A service status is always OK for Clear. An unwind
+                // leaves the call itself, represented by Env's Err.
+                if (base, index) == (144, 2) && self.interrupt { return Err(42); }
+                Ok(vec![0])
+            }
+            fn call_indirect(&mut self, _: &Signature, _: u64, _: &[u64]) -> Result<Vec<u64>, u32> { unreachable!() }
+        }
+        let mut f = Function::new("reenter", Signature::new(vec![I64, I64], vec![]));
+        let clear = f.import_function(Signature::new(vec![I64, I64, I32, I32, I32, I32], vec![I32]), 7);
+        let scan = f.import_function(clear_signature(), 8);
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let [ctx, regs] = b.block_params(entry) else { unreachable!() };
+        let (ctx, regs) = (*ctx, *regs);
+        emit_exit(&mut b, clear, Some(scan), ctx, regs, &[Span::Scan(1, 7)]);
+        b.ret(&[]);
+        b.finish();
+        lumen_codegen::verify::verify(&f).unwrap();
+        for interrupt in [false, true] {
+            let mut env = Callbacks { frame: &f, data: BufferEnv { mem: vec![0; 384] }, order: vec![], interrupt };
+            for (base, index, handle) in [(16, 1, 288), (16, 4, 304), (144, 2, 320), (144, 6, 336)] {
+                env.store(base + index * 16, 4, u64::from(abi::REF));
+                env.store(base + index * 16 + 8, 8, handle);
+                env.store(handle, 4, 1);
+            }
+            let result = run(&f, &mut env, &[13, 16]);
+            if interrupt {
+                assert_eq!(result, Err(42));
+                assert_eq!(env.order, [(16, 1), (144, 2)]);
+                assert_eq!((env.load(304, 4), env.load(336, 4)), (1, 1));
+                // The unwinder can visit both frames from the beginning.
+                for base in [144, 16] { run(&f, &mut env, &[13, base]).unwrap(); }
+            } else {
+                result.unwrap();
+            }
+            assert_eq!(env.order, [(16, 1), (144, 2), (144, 6), (16, 4)]);
+            assert!(env.data.mem.iter().all(|&b| b == 0));
+        }
+    }
+
+    #[test]
     fn return_releases_each_owner_once_and_skips_clean_slots() {
         let mut f = Function::new("return", Signature::new(vec![I64, I64], vec![]));
         let clear = f.import_function(Signature::new(vec![I64, I64, I32, I32, I32, I32], vec![I32]), 7);
