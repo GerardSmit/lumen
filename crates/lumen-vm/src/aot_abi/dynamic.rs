@@ -1021,6 +1021,9 @@ rules! {
     /// Delete reports success, including an absent property. Refusing to remove
     /// an own property returns false under IGNORED_WRITES and otherwise throws.
     DELETE_RESULT = 103;
+    /// Text literals already use the unit mode's internal spelling of
+    /// lone surrogates and reserved scalars. Source ranges are plain UTF-8.
+    SPELLED_LITERALS = 104;
 }
 
 impl Rules {
@@ -3018,6 +3021,7 @@ pub const CONST_TUPLE: u32 = 0x43;
 pub const CONST_SET: u32 = 0x44;
 pub const CONST_FROZEN_SET: u32 = 0x45;
 pub const CONST_MAP: u32 = 0x46;
+pub const CONST_SPELLED: u32 = 0x48;
 
 /// Which word [`CallStack::library`] has for the members of the library.
 pub const LIBRARY_MEMBERS: usize = 0;

@@ -353,7 +353,7 @@ impl Compiler {
         ir::expect::module(&program, &mut types);
         let mut build = Build {
             ir: &program, uses: super::native::Uses::of(&program),
-            module: &mut self.module, pool: image::Pool::default(), declared: BTreeSet::new(),
+            module: &mut self.module, pool: image::Pool::new(program.rules), declared: BTreeSet::new(),
             callees: Vec::new(), callee_sites: BTreeMap::new(), sets: program.rule_sets(), types, settled: ir::settled::module(&program),
             fields: Sites::default(), repeated: repeated_fields(&program), calls: Sites::default(), packed: false,
             one_result: one_result(&program), compact: self.opt != Optimization::None,

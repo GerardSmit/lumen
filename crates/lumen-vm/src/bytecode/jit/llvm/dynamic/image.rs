@@ -16,6 +16,7 @@ pub(super) fn inline_text(sets: &[abi::Rules], value: &Const, index: u32) -> Opt
 
 #[derive(Default)]
 pub(super) struct Pool {
+    spelled: bool,
     index: BTreeMap<Vec<u8>, u32>,
     bytes: Vec<u8>,
     /// Every text, to select the library names a program can refer to.
@@ -25,7 +26,15 @@ pub(super) struct Pool {
 }
 
 impl Pool {
+    pub(super) fn new(rules: abi::Rules) -> Self {
+        Self { spelled: rules.has(abi::Rules::SPELLED_LITERALS), ..Self::default() }
+    }
+
     pub(super) fn add(&mut self, value: &Const) -> u32 {
+        self.encode_constant(value, self.spelled)
+    }
+
+    fn encode_constant(&mut self, value: &Const, spelled: bool) -> u32 {
         let mut record = Vec::new();
         let mut members = |this: &mut Self, tag: u32, items: &[&Const]| {
             record.push(tag as u8);
@@ -85,7 +94,10 @@ impl Pool {
                 put_bytes(&mut record, s);
             }
             Const::Text(s) => {
-                put(abi::REF, &(s.len() as u32).to_le_bytes());
+                // Only plane 16 can distinguish a spelled literal from
+                // the same bytes in a source file or a library name.
+                let tag = if spelled && s.contains(&0xf4) { abi::CONST_SPELLED } else { abi::REF };
+                put(tag, &(s.len() as u32).to_le_bytes());
                 put_bytes(&mut record, s);
                 self.texts.insert(s.clone());
             }
@@ -97,7 +109,7 @@ impl Pool {
         n
     }
 
-    pub(super) fn text(&mut self, s: &str) -> u32 { self.add(&Const::Text(s.as_bytes().to_vec())) }
+    pub(super) fn text(&mut self, s: &str) -> u32 { self.encode_constant(&Const::text(s), false) }
 }
 
 fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) { out.extend_from_slice(bytes); }
@@ -217,6 +229,16 @@ mod inline_tests {
     use super::*;
     use crate::aot_abi::{BYTES, UTF16, CODE_POINTS};
     use abi::{NumberFormat, Rules};
+
+    #[test]
+    fn spelled_literals_and_plain_source_can_have_the_same_bytes() {
+        let s = "\u{10f83d}";
+        let mut pool = Pool::new(Rules::SPELLED_LITERALS);
+        assert_ne!(pool.add(&Const::text(s)), pool.text(s));
+        assert_eq!(pool.add(&Const::text("π")), pool.text("π"));
+        let mut plain = Pool::default();
+        assert_eq!(plain.add(&Const::text(s)), plain.text(s));
+    }
 
     #[test]
     fn inline_names_keep_image_mode_length_payload_and_hint() {
