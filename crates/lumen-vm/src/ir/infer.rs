@@ -1894,8 +1894,9 @@ impl Fun<'_> {
                 }
                 id => out.extend(self.answers(*id, args, rules, st).map(|s| (*dst, s))),
             },
-            Op::Attempt { dst, id: Intrinsic::ListPush | Intrinsic::TextUnitAt, .. } => out.push((*dst, Slot::Is(count))),
-            Op::Attempt { dst, id: Intrinsic::MapHas | Intrinsic::MapDelete, .. } => out.push((*dst, Slot::Is(Type::Bool))),
+            Op::Attempt { dst, id: Intrinsic::ListPush | Intrinsic::TextUnitAt | Intrinsic::TextFind, .. } => out.push((*dst, Slot::Is(count))),
+            Op::Attempt { dst, id: Intrinsic::MapHas | Intrinsic::MapDelete | Intrinsic::TextContains
+                | Intrinsic::TextStartsWith | Intrinsic::TextEndsWith, .. } => out.push((*dst, Slot::Is(Type::Bool))),
             Op::ForPrep { at, .. } | Op::ForLoop { at, .. } => {
                 let types = [*at, at + 1, at + 2].map(|r| st.regs.get(&r).map(Slot::ty));
                 if let Some(t) = counter_type(types) { out.extend((*at..at + 3).map(|r| (r, Slot::Is(t)))); }

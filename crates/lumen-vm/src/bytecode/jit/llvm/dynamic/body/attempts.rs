@@ -21,7 +21,9 @@ impl Lower<'_, '_, '_> {
         // The call is alone behind this, and names its callee by what was read before.
         if self.rules.has(Rules::NAMES_CALLEES) { self.missed.insert(a.other, self.spellings.clone()); }
         let miss = self.b.create_block();
-        let known = ir::attempted(a.id) == Some(a.args.len()) && !self.rules.has(Rules::NIL_MUTATORS) && !self.rules.has(Rules::NIL_REMOVES);
+        let text = matches!(a.id, I::TextUnitAt | I::TextFind | I::TextContains | I::TextStartsWith | I::TextEndsWith);
+        let known = ir::attempted(a.id) == Some(a.args.len()) && (!text || a.kinds.has(abi::ON_TEXT))
+            && !self.rules.has(Rules::NIL_MUTATORS) && !self.rules.has(Rules::NIL_REMOVES);
         let arg = |n: usize| a.args[n] as u32;
         if self.cold() || !known {
             let never = self.int(0);
@@ -54,6 +56,24 @@ impl Lower<'_, '_, '_> {
                     self.b.jump(done, &[found]);
                     self.b.switch_to_block(done);
                     self.count_result(a.dst, unit)?;
+                }
+                I::TextFind | I::TextContains | I::TextStartsWith | I::TextEndsWith => {
+                    self.record_rules()?;
+                    let (id, on, needle) = (self.int(a.id as u32), self.word_of(a.on), self.word_of(arg(0)));
+                    let f = self.build.host(&mut self.b, &mut self.refs, Host::TextSearch)?;
+                    let answer = self.b.call_fn(f, &[self.ctx, id, on, needle])[0];
+                    let zero = self.int(0);
+                    let ran = self.b.icmp(IntCC::Ne, answer, zero);
+                    self.check(ran, miss);
+                    let two = self.int(2);
+                    if a.id == I::TextFind {
+                        let position = self.b.binary(Bin::Isub, answer, two);
+                        let n = self.b.convert(ConvOp::Sext, Type::I64, position);
+                        self.count_result(a.dst, n)?;
+                    } else {
+                        let found = self.b.icmp(IntCC::Eq, answer, two);
+                        self.store_flag(a.dst, found)?;
+                    }
                 }
                 I::MapGet => {
                     self.record_rules()?;
@@ -110,7 +130,7 @@ impl Lower<'_, '_, '_> {
         self.b.binary(Bin::Iadd, self.base, delta)
     }
 
-    /// The integer `n`, which is not negative, as a number of the language.
+    /// The integer `n` as a number of the language, including the absent position.
     pub(super) fn count_result(&mut self, dst: u32, n: Value) -> Result<(), String> {
         if self.rules.has(Rules::DOUBLE_NUMBERS) {
             let v = self.b.convert(ConvOp::FromSint, Type::F64, n);

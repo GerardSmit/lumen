@@ -686,6 +686,23 @@ pub unsafe extern "C" fn lumen_v1_entry_get(raw: *const Context, on: *const Word
     })
 }
 
+/// A library search over two text words. Zero leaves conversions and the call to the program.
+///
+/// # Safety
+/// The two live words are owned by the caller and remain unchanged during the search.
+#[no_mangle]
+pub unsafe extern "C" fn lumen_v1_text_search(raw: *const Context, id: u32, on: *const Word, needle: *const Word) -> u32 {
+    // Value is transparent over Word. The search cannot run program code.
+    let (Some(ctx), Some(on), Some(needle)) =
+        (raw.as_ref(), on.cast::<Value>().as_ref(), needle.cast::<Value>().as_ref()) else { return 0 };
+    if ctx.dynamic.get().is_none() || !ctx.steps_as_declared() { return 0; }
+    let Some(id) = Intrinsic::from_id(id) else { return 0 };
+    let Some(answer) = text::search_texts(ctx, id, on, needle) else { return 0 };
+    if let Some(found) = answer.as_bool() { return 1 + u32::from(found); }
+    // Positions fit in a signed word (the text's length is at most CAP_MASK).
+    answer.as_index().map_or(0, |n| (n + 2) as u32)
+}
+
 /// Do what the method `id` of a map or set does, see [`Context::entry_edit`].
 ///
 /// # Safety
@@ -882,6 +899,27 @@ pub(super) mod tests {
 
     pub(in crate::managed::dynamic) fn with_module(test: impl FnOnce(&Context)) {
         with_image(&minimal_image(), test);
+    }
+
+    #[test]
+    fn a_plain_search_distinguishes_absence_from_a_call_and_counts_units() {
+        let rules = Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
+            .with(Rules::DOUBLE_NUMBERS);
+        with_names(rules, &[], |ctx| {
+            let text = |s: &str| ctx.new_text(s).unwrap();
+            let search = |id: Intrinsic, hay: &Value, needle: &Value| {
+                // SAFETY: this open module and both owning arguments outlive the call.
+                unsafe { lumen_v1_text_search(ctx, id as u32, &hay.word(), &needle.word()) }
+            };
+            let s = text("🙂abcédef");
+            assert_eq!(search(Intrinsic::TextFind, &s, &text("a")), 4);
+            assert_eq!(search(Intrinsic::TextFind, &s, &text("z")), 1);
+            assert_eq!(search(Intrinsic::TextFind, &s, &Value::int(0)), 0);
+            assert_eq!(search(Intrinsic::TextContains, &s, &text("cé")), 2);
+            assert_eq!(search(Intrinsic::TextStartsWith, &s, &text("a")), 1);
+            assert_eq!(search(Intrinsic::TextEndsWith, &text("ab"), &text("b")), 2);
+            assert_eq!(search(Intrinsic::TextEndsWith, &Value::NIL, &text("b")), 0);
+        });
     }
 
     pub(in crate::managed::dynamic) fn with_names(rules: Rules, names: &[&str], test: impl FnOnce(&Context)) {

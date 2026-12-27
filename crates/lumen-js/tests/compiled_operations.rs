@@ -97,6 +97,12 @@ fn entry_snapshot() {
 }
 
 #[test]
+fn plain_search() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/plain_search.js");
+    check("plain_search", program, include_str!("fixtures/compiled/plain_search.txt"));
+}
+
+#[test]
 fn boxed_indices() {
     let program = include_str!("../../../examples/console-gc/programs/javascript/boxed_indices.js");
     check("boxed_indices", program, include_str!("fixtures/compiled/boxed_indices.txt"));
