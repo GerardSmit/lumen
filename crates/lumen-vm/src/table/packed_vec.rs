@@ -26,6 +26,10 @@ pub unsafe trait DenseSlot: Clone {
     fn pack(v: Self::Value) -> Self;
     fn is_hole(&self) -> bool;
     fn needs_drop(&self) -> bool;
+    /// Specialize the start of a run for this kind of handle, if any.
+    fn common_handle(&self) -> bool {
+        false
+    }
 }
 
 // SAFETY: `needs_drop` is false exactly for words that hold no counted handle (see `PackSpec`),
@@ -43,6 +47,10 @@ unsafe impl<P: crate::value::PackSpec> DenseSlot for crate::value::Packed<P> {
     #[inline(always)]
     fn needs_drop(&self) -> bool {
         crate::value::Packed::needs_drop(self)
+    }
+    #[inline(always)]
+    fn common_handle(&self) -> bool {
+        P::RUN_TAG == Some(self.tag())
     }
 }
 
@@ -119,8 +127,13 @@ impl Facts {
 
 /// Drop `len` words at `ptr`, skipping those that hold no handle.
 unsafe fn drop_elems<E: DenseSlot>(ptr: *mut E, len: usize) {
-    for k in 0..len {
-        let p = ptr.add(k);
+    let mut k = 0;
+    while k < len && (*ptr.add(k)).common_handle() {
+        std::ptr::drop_in_place(ptr.add(k));
+        k += 1;
+    }
+    for at in k..len {
+        let p = ptr.add(at);
         if (*p).needs_drop() {
             std::ptr::drop_in_place(p);
         }
@@ -237,12 +250,35 @@ impl<E: DenseSlot> PackedVec<E> {
         self.plain.get()
     }
 
-    /// A copy of elements `start..end`, which the caller proved flat: one `memcpy`.
+    /// A copy of plain elements `start..end`. A known flat run takes one `memcpy`.
     pub fn copy_flat(&self, start: usize, end: usize) -> Self {
         let run = &self[start..end];
         let mut p = Self::with_capacity(run.len());
-        p.append_plain(run, self.flat.get());
+        p.append_run::<false>(run, self.flat.get());
         p
+    }
+
+    /// Clone a dense slice. Do not scan outside the slice to classify the source, or
+    /// classify the same handles again after finding the first one.
+    pub fn copy_plain(&self, start: usize, end: usize) -> Option<Self> {
+        if self.is_none() {
+            return None;
+        }
+        let run = self.get(start..end)?;
+        let copy = if self.plain.get() {
+            self.copy_flat(start, end)
+        } else {
+            let mut copy = Self::with_capacity(run.len());
+            if !copy.append_run::<true>(run, false) {
+                return None;
+            }
+            copy
+        };
+        if run.len() == self.len as usize {
+            self.plain.set(true);
+            self.flat.set(copy.flat.get());
+        }
+        Some(copy)
     }
 
     /// Copies of the elements of `runs`, which have no holes, one run behind the other.
@@ -364,15 +400,21 @@ impl<E: DenseSlot> PackedVec<E> {
             return None;
         }
         let p = unsafe { self.ptr.read() };
-        self.ptr = unsafe { self.ptr.add(1) };
-        self.len -= 1;
-        self.cap -= 1;
-        self.head += 1;
+        self.skip_front(1);
+        Some(p)
+    }
+
+    /// The first `n` slots have been moved out. Leave their space for a later prepend.
+    fn skip_front(&mut self, n: u32) {
+        debug_assert!(n <= self.len);
+        self.ptr = unsafe { self.ptr.add(n as usize) };
+        self.len -= n;
+        self.cap -= n;
+        self.head += n;
         // Give most of a drained front back once it dwarfs what is live.
-        if !self.inline && self.head >= 64 && self.head > 4 * self.len {
+        if !self.inline && self.head >= 64 && self.head > self.len.saturating_mul(4) {
             self.with_vec(0, |v| v.shrink_to(v.len() * 2));
         }
-        Some(p)
     }
 
     /// Insert `items` before the first element, in order. Uses front slack when there is
@@ -427,25 +469,53 @@ impl<E: DenseSlot> PackedVec<E> {
         del: usize,
         items: impl ExactSizeIterator<Item = E>,
     ) -> Vec<E> {
+        let mut removed = Self::default();
+        self.splice_into(start, del, items, &mut removed);
+        removed.into_vec(0)
+    }
+
+    /// As [`Self::splice`], moving the removed slots straight into an empty packed result.
+    /// Only external buffers can change owners. In-box slots must stay with their box.
+    pub fn splice_into(
+        &mut self,
+        start: usize,
+        del: usize,
+        items: impl ExactSizeIterator<Item = E>,
+        removed: &mut Self,
+    ) {
         let len = self.len as usize;
         assert!(start <= len && del <= len - start);
-        if start == 0 {
-            let removed = (0..del).filter_map(|_| self.pop_front()).collect();
+        assert!(!removed.is_none() && removed.len == 0);
+        if del == len && del != 0 && !self.inline && !removed.inline {
+            std::mem::swap(self, removed);
+            self.extend(items);
+            return;
+        }
+        if del > removed.cap as usize {
+            *removed = Self::with_capacity(del);
+        }
+        if start == 0 && del == 0 {
             self.prepend(items);
-            return removed;
+            return;
         }
         let n = items.len();
-        if n > del {
+        if start != 0 && n > del {
             self.reserve(n - del);
         }
-        let mut removed = Vec::with_capacity(del);
         let mut there = 0;
-        // SAFETY: what is removed lies within the elements, and there is room for what comes in its place.
-        // Until all of that is there, only the elements in front of it count.
+        // SAFETY: the removed slots are live and fit in the distinct destination. Give them
+        // up before inserting anything. A prefix leaves slack, a middle gap moves the tail.
         unsafe {
             let at = self.ptr.add(start);
-            std::ptr::copy_nonoverlapping(at, removed.as_mut_ptr(), del);
-            removed.set_len(del);
+            std::ptr::copy_nonoverlapping(at, removed.ptr, del);
+            removed.len = del as u32;
+            removed.plain.set(self.plain.get());
+            removed.flat.set(self.flat.get());
+            if start == 0 {
+                self.skip_front(del as u32);
+                self.prepend(items);
+                return;
+            }
             self.len = start as u32;
             if n != del {
                 std::ptr::copy(at.add(del), at.add(n), len - start - del);
@@ -458,7 +528,6 @@ impl<E: DenseSlot> PackedVec<E> {
         }
         assert_eq!(there, n, "an iterator of another length than it says");
         self.len = (len - del + n) as u32;
-        removed
     }
 
     pub fn truncate(&mut self, n: usize) {
@@ -502,16 +571,17 @@ impl<E: DenseSlot> PackedVec<E> {
 
     /// Append copies of `run`, which has no holes.
     pub fn extend_plain(&mut self, run: &[E]) {
-        self.append_plain(run, false);
+        self.append_run::<false>(run, false);
     }
 
     /// Once the first handle is found the result cannot be flat. Copy the prefix in bulk
-    /// (the entire run for numbers) and let `Clone` alone classify the remaining words.
+    /// (the entire run for numbers). With CHECK, stop before a hole and leave the
+    /// partially initialized copy to its caller to drop.
     #[inline]
-    fn append_plain(&mut self, run: &[E], known_flat: bool) {
-        debug_assert!(run.iter().all(is_plain));
+    fn append_run<const CHECK: bool>(&mut self, run: &[E], known_flat: bool) -> bool {
+        debug_assert!(CHECK || run.iter().all(is_plain));
         if run.is_empty() {
-            return;
+            return true;
         }
         if run.len() > (self.cap - self.len) as usize {
             self.reserve(run.len());
@@ -519,7 +589,7 @@ impl<E: DenseSlot> PackedVec<E> {
         let prefix = if known_flat {
             run.len()
         } else {
-            run.iter().position(E::needs_drop).unwrap_or(run.len())
+            run.iter().position(|p| p.needs_drop() || CHECK && p.is_hole()).unwrap_or(run.len())
         };
         if prefix != 0 {
             // SAFETY: the source borrows a different buffer, the destination has room, and
@@ -529,15 +599,41 @@ impl<E: DenseSlot> PackedVec<E> {
         }
         if prefix < run.len() {
             self.flat.set(false);
-            let start = self.len;
-            let to = self.ptr.wrapping_add(start as usize);
-            for (k, p) in run[prefix..].iter().enumerate() {
-                // SAFETY: the reservation covered the suffix too. Count each clone as it
-                // becomes live so a panic in a later clone still releases it.
-                unsafe { to.add(k).write(p.clone()) };
-                self.len = start + k as u32 + 1;
+            // Publish the new length once, including on an unwind from Clone.
+            struct Added<'a> {
+                len: &'a mut u32,
+                n: usize,
+            }
+            impl Drop for Added<'_> {
+                fn drop(&mut self) {
+                    *self.len += self.n as u32;
+                }
+            }
+            let to = self.ptr.wrapping_add(self.len as usize);
+            let mut added = Added { len: &mut self.len, n: 0 };
+            let mut write = |p: &E| {
+                // SAFETY: one write for each remaining slot in the reservation.
+                unsafe { to.add(added.n).write(p.clone()) };
+                added.n += 1;
+            };
+            // For a run of references of one kind the tag test selects a single
+            // inlined retain. At the first other word finish with the general loop.
+            let mut rest = &run[prefix..];
+            while let Some((p, tail)) = rest.split_first() {
+                if !p.common_handle() || CHECK && p.is_hole() {
+                    break;
+                }
+                write(p);
+                rest = tail;
+            }
+            for p in rest {
+                if CHECK && p.is_hole() {
+                    return false;
+                }
+                write(p);
             }
         }
+        true
     }
 
     pub fn extend(&mut self, items: impl Iterator<Item = E>) {
@@ -784,6 +880,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn copying_a_slice_proves_only_the_requested_range() {
+        let o = Rc::new(());
+        let p = PackedVec::from(vec![Slot::Hole, Slot::Obj(o.clone()), prop(3.0), Slot::Hole]);
+        assert!(p.copy_plain(0, 3).is_none());
+        assert!(p.copy_plain(1, 4).is_none());
+        assert!(p.copy_plain(3, 5).is_none());
+        let copy = p.copy_plain(1, 3).unwrap();
+        assert!(!p.known_plain() && copy.known_plain() && !copy.flat.get());
+        assert_eq!(Rc::strong_count(&o), 3);
+        assert!(p.copy_plain(2, 3).unwrap().flat.get());
+        drop(copy);
+        assert_eq!(Rc::strong_count(&o), 2);
+        let full = PackedVec::from(vec![prop(1.0), prop(2.0)]);
+        assert!(full.copy_plain(0, 2).unwrap().flat.get());
+        assert!(full.known_plain() && full.flat.get());
+    }
+
+    #[test]
     fn copies_of_runs_know_what_they_hold() {
         let o = Rc::new(());
         let (numbers, mixed) = ([prop(1.0), prop(2.0)], [Slot::Obj(o.clone()), prop(3.0), Slot::Obj(o.clone())]);
@@ -799,6 +913,35 @@ pub(crate) mod tests {
         assert!(again.known_plain() && !again.flat.get() && Rc::strong_count(&o) == 7);
         drop((all, again));
         assert_eq!(Rc::strong_count(&o), 3);
+    }
+
+    #[test]
+    fn splice_hands_over_external_storage_but_keeps_inline_slots_in_their_box() {
+        let o = Rc::new(());
+        let mut p = PackedVec::from(vec![Slot::Obj(o.clone()); 128]);
+        assert!(p.all_plain());
+        let mut slots = [const { std::mem::MaybeUninit::<Slot>::uninit() }; 4];
+        let buf = slots.as_mut_ptr().cast::<Slot>();
+        let mut small = unsafe { PackedVec::inline_raw(buf, 0, 4) };
+        p.splice_into(0, 4, std::iter::empty(), &mut small);
+        assert!(small.as_ptr() == buf && small.known_plain() && !small.flat.get());
+        assert_eq!((small.len(), p.len(), Rc::strong_count(&o)), (4, 124, 129));
+
+        let first = p.as_ptr();
+        let mut all = PackedVec::default();
+        p.splice_into(0, 124, [prop(1.0)].into_iter(), &mut all);
+        assert!(all.as_ptr() == first && all.known_plain() && !all.flat.get());
+        assert_eq!((all.len(), Rc::strong_count(&o)), (124, 129));
+        assert_eq!(nums(&p), [1.0]);
+        drop(all);
+        assert_eq!(Rc::strong_count(&o), 5);
+
+        let mut out = PackedVec::default();
+        small.splice_into(0, 4, [prop(2.0)].into_iter(), &mut out);
+        assert!(small.inline && !out.inline && out.as_ptr() != buf);
+        assert_eq!(nums(&small), [2.0]);
+        drop(out);
+        assert_eq!(Rc::strong_count(&o), 1);
     }
 
     #[test]

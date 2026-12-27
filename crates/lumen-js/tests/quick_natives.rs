@@ -5,6 +5,42 @@ mod tiers;
 use tiers::check;
 
 #[test]
+fn pushed_literals_survive_growth_aliases_and_guard_misses() {
+    check(
+        r#"
+        function put(a, k, prev) {
+            return a.push({k, prev, child: {value: k + 1}});
+        }
+        function build(n) {
+            const a = [];
+            for (let k = 0; k < n; k++) put(a, k, a[k - 1]);
+            return a;
+        }
+        let a;
+        for (let j = 0; j < 160; j++) a = build(80);
+        const tail = a.pop(), first = a[0], saved = a[37];
+        a.length = 0;
+        let link = tail;
+        while (link.prev) link = link.prev;
+        const tagged = [];
+        tagged.extra = true;
+        const count = put(tagged, 3, saved);
+        let calls = 0, captured, failed = false;
+        const intercepted = [];
+        Object.defineProperty(Array.prototype, "0", {
+            configurable: true, set(v) { captured = v; calls++; }
+        });
+        try { put(intercepted, 41, tail); } finally { delete Array.prototype[0]; }
+        try { put(Object.freeze([]), 99, first); } catch (e) { failed = e instanceof TypeError; }
+        [link === first, tail.prev.child.value, count, tagged[0].prev === saved,
+         saved.prev.k, calls, captured.prev === tail, captured.child.value,
+         intercepted.length, 0 in intercepted, failed].join("|")
+        "#,
+        "true|79|1|true|36|1|true|42|1|false|true",
+    );
+}
+
+#[test]
 fn dense_push_keeps_links_and_observes_array_guards() {
     check(
         r#"
@@ -375,6 +411,36 @@ fn lengths_of_copies_still_observe_reads_and_construction() {
 }
 
 #[test]
+fn wide_concat_and_short_slices_preserve_order_and_aliases() {
+    check(
+        r#"
+        function mix(a, b, c) { return a.concat(b, 7, a, c, "end"); }
+        function cut(a, k) { return a.slice(k, 3); }
+        const first = {k: 1}, last = {k: 2};
+        const a = [first, last], b = [last], c = [{k: 3}];
+        let joined, part;
+        for (let k = 0; k < 500; k++) {
+            joined = mix(a, b, c);
+            part = cut(joined, 1);
+        }
+        joined[1] = null;
+        const applied = Array.prototype.concat.apply(a, [b, 7, a, c, "end"]);
+        const log = [];
+        Object.defineProperty(b, Symbol.isConcatSpreadable, {
+            get() { log.push("spread"); c[0] = first; return false; }
+        });
+        a.constructor = { [Symbol.species]: function(n) { log.push(n); return []; } };
+        const changed = mix(a, b, c);
+        const sliced = cut(a, {valueOf() { log.push("start"); return 0; }});
+        [joined[0] === joined[4], joined[6].k, joined[7], part[0] === last,
+         part[0] === part[1], applied[2] === last, applied[3], applied[6].k,
+         changed[2] === b, changed[6] === first, sliced[1] === last, log.join()].join("|")
+        "#,
+        "true|3|end|true|true|true|7|3|true|true|true|0,spread,start,2",
+    );
+}
+
+#[test]
 fn lengths_do_not_consume_live_copies() {
     check(
         r#"
@@ -391,6 +457,33 @@ fn lengths_do_not_consume_live_copies() {
         n + '|' + copy(a, true)
         "#,
         "147|147,true,true,true",
+    );
+}
+
+#[test]
+fn splice_moves_shifted_references_into_independent_arrays() {
+    check(
+        r#"
+        function cut() {
+            const a = [], alias = a;
+            for (let k = 0; k < 96; k++) a.push({k});
+            const small = a.splice(0, 3);
+            const part = a.splice(20, 32, small[2]);
+            const all = a.splice(0, a.length, part[1]);
+            all[20].k = -2;
+            alias[0].k = -1;
+            small.push(all.shift());
+            all.push({k: 100});
+            alias.push(part.pop());
+            return [small[2].k, small[3].k, part[0].k, part[1].k,
+                    all[18].k, all[19] === small[2], all[20].k, all[61].k,
+                    a.length, a[1].k, a[0] === part[1], part.length].join();
+        }
+        let result;
+        for (let i = 0; i < 250; i++) result = cut();
+        result
+        "#,
+        "-2,3,23,-1,22,true,55,100,2,54,true,31",
     );
 }
 

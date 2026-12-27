@@ -1154,12 +1154,13 @@ impl<L: Lang> Tr<'_, '_, L> {
         let join = self.fb.create_block();
         let obj = self.slot_addr(b);
         let name = &self.p.consts[insn.k()] as *const L::Value as *const u8;
-        self.cached_store(fs, cells, name, obj, a, join)?;
+        let take = self.take_field_source(pc, a, b);
+        self.cached_store(fs, cells, name, obj, (a, take), join)?;
         let miss = self.fb.create_block();
         self.guard_register(a, &self.field_values(cells).adds, miss);
         let w = self.word_borrowed(fs.words, a, miss);
         if self.host.is_some_and(|host| (set.create)(&mut self.fb, std::ptr::from_ref(host).cast(), cells, obj, w, miss)) {
-            self.retain_borrowed(fs.words, a);
+            self.own_stored(fs.words, a, take);
             self.fb.jump(join, &[]);
         } else {
             self.fb.jump(miss, &[]);
@@ -1174,11 +1175,17 @@ impl<L: Lang> Tr<'_, '_, L> {
         Ok(())
     }
 
+    /// As for a boxed Move, a dead register can supply the destination's reference.
+    fn take_field_source(&self, pc: usize, a: usize, b: usize) -> bool {
+        !self.aot && a != b && self.kind(a) == Kind::Boxed && !self.known_trivial(a) && self.dies_here(pc, a)
+    }
+
     /// Write `R(a)` over the field of `obj` that `cells` find, then go to `join`. Goes on here when they
     /// find none.
     pub(super) fn cached_store(
-        &mut self, fs: crate::bytecode::jit::IcFieldSpec<L::Ic>, cells: *const std::cell::Cell<L::Ic>, name: *const u8, obj: V, a: usize, join: Block,
+        &mut self, fs: crate::bytecode::jit::IcFieldSpec<L::Ic>, cells: *const std::cell::Cell<L::Ic>, name: *const u8, obj: V, src: (usize, bool), join: Block,
     ) -> Result<(), String> {
+        let (a, _) = src;
         let tags = self.field_values(cells).writes;
         if let Some(set) = fs.set.filter(|_| matches!(self.kind(a), Kind::Num | Kind::Boxed) && tags.tags >> self.spec.num_tag & 1 != 0) {
             let miss = self.fb.create_block();
@@ -1201,7 +1208,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             let miss = self.fb.create_block();
             self.guard_register(a, &tags, miss);
             match spec.set.and_then(|f| f(&mut self.fb, cells, name, obj, miss)) {
-                Some(at) => self.slot_store(spec, at, a, miss, join)?,
+                Some(at) => self.slot_store(spec, at, src, miss, join)?,
                 None => self.fb.jump(miss, &[]),
             }
             self.fb.switch_to_block(miss);
@@ -1256,9 +1263,15 @@ impl<L: Lang> Tr<'_, '_, L> {
         }
     }
 
-    /// Take the reference the stored word [`Tr::word_borrowed`] made of `R(r)` holds.
-    fn retain_borrowed(&mut self, words: PackFns, r: usize) {
+    /// Give the stored word its reference, only after the last possible miss.
+    fn own_stored(&mut self, words: PackFns, r: usize, take: bool) {
         if self.kind(r) != Kind::Boxed {
+            return;
+        }
+        if take {
+            self.store_tag(r, self.spec.nil_tag);
+            // The numeric and slow paths can still leave the original in the slot.
+            self.facts.forget(r);
             return;
         }
         let handles = self.inline_handles_of(words.layout);
@@ -1686,7 +1699,8 @@ impl<L: Lang> Tr<'_, '_, L> {
             return self.generic(pc, insn);
         };
         let join = self.fb.create_block();
-        self.slot_store(spec, at, a, slow, join)?;
+        let take = self.take_field_source(pc, a, b);
+        self.slot_store(spec, at, (a, take), slow, join)?;
         self.fb.switch_to_block(slow);
         self.fb.mark_cold();
         self.generic(pc, insn)?;
@@ -1701,7 +1715,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// anything is written when native code cannot store it inline. A word's old value is
     /// released after the store (its last reference through the encoding's `release`); a VM
     /// value's must keep a reference (the helper runs otherwise), so nothing runs code.
-    pub(super) fn slot_store(&mut self, spec: SlotSpec<L::Ic>, at: V, a: usize, slow: Block, join: Block) -> Result<(), String> {
+    pub(super) fn slot_store(&mut self, spec: SlotSpec<L::Ic>, at: V, (a, take): (usize, bool), slow: Block, join: Block) -> Result<(), String> {
         match spec.layout {
             SlotLayout::Word(words) => {
                 let w = self.word_borrowed(words, a, slow);
@@ -1711,7 +1725,7 @@ impl<L: Lang> Tr<'_, '_, L> {
                     self.guard_alike(words.layout, w, old, slow);
                 }
                 self.fb.store_with(MemKind::I64, at, w, 0, class);
-                self.retain_borrowed(words, a);
+                self.own_stored(words, a, take);
                 self.release_word(old, words, join);
             }
             SlotLayout::Value => {

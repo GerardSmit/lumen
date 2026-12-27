@@ -4,6 +4,45 @@
 mod tiers;
 use tiers::check;
 
+#[test]
+fn field_stores_keep_references_on_hits_misses_and_live_uses() {
+    check(
+        r#"
+        function put(o, v) { "use strict"; o.link = v; }
+        function pair(o, v) { o.link = v; o.second = v; return v; }
+        function attach(a) {
+            for (const x of a) if (x.prev) x.prev.link = x;
+        }
+        const head = {link: null}, a = [head];
+        for (let k = 1; k <= 64; k++) a.push({k, prev: a[k - 1], link: null});
+        for (let j = 0; j < 300; j++) {
+            attach(a);
+            put(head, {k: j});
+            put(head, a[1]);
+            pair(a[2], a[3]);
+        }
+        const end = a.pop(), third = a[3];
+        a.length = 0;
+        const out = [head.link.k, head.link.link.second === third, end.prev.link === end];
+        const other = {}, sym = Symbol("id");
+        put(other, sym);
+        out.push(other.link === sym);
+        put(other, 123n);
+        out.push(other.link === 123n);
+        put(other, "old");
+        out.push(pair(other, end) === end, other.link === other.second);
+        let captured, calls = 0;
+        const setter = {set link(v) { captured = v; calls++; }};
+        put(setter, {ref: third});
+        out.push(captured.ref === third, calls);
+        try { put(Object.freeze(other), head); } catch (e) { out.push(e.name); }
+        out.push(other.link === end, end.prev.k);
+        out.join("|")
+        "#,
+        "1|true|true|true|true|true|true|true|1|TypeError|true|63",
+    );
+}
+
 /// Own ones, inherited ones and missing ones, at a site for each kind and at one for all.
 #[test]
 fn fields_of_every_kind_of_object() {
@@ -47,6 +86,30 @@ fn fields_written_to_every_kind_of_object() {
          }
          out.join(' ')",
         "6/3/2/first-count 6/3/2/first-message-count 6/3/2/0-first-message-count 6/3/2/first-message-count 6/3/2/0-1-first-message-count 6/3/2/0-1-first-message-count 6/3/2/first-message-count 6/3/2/first-message-count 6/3/2/first-message-count 6/3/2/first-message-count 6/3/2/0-1-first-message-count TypeErrorfalse TypeErrorfalse TypeErrorfalse TypeErrorfalse TypeErrorfalse TypeErrorfalse TypeErrorfalse TypeErrorfalse TypeErrorfalse TypeErrorfalse settrue TypeErrorgot TypeErrorgot TypeErrorgot TypeErrorgot TypeErrorgot TypeErrorgot TypeErrorgot TypeErrorgot TypeErrorgot TypeErrorgot TypeErrorgot",
+    );
+}
+
+#[test]
+fn literals_keep_live_inputs_and_own_their_temporaries() {
+    check(
+        r#"
+        function make(shared, i) {
+            const node = {shared, label: "node" + i, child: {i}, again: shared};
+            const row = [shared, node, {node}, shared, [node.child, , shared]];
+            return {row, shared, node, id: shared.id};
+        }
+        const keep = [];
+        for (let i = 0; i < 500; ++i) keep.push(make({id: -i}, i));
+        const a = keep[11], b = keep.pop();
+        keep.length = 0;
+        const r = a.row;
+        r[4][0].i += 3;
+        r[0].id = 50;
+        [r[1] === a.node, r[2].node === a.node, r[0] === r[3],
+         a.shared === a.node.again, r[4][2].id, a.id, a.node.child.i, 1 in r[4],
+         a.node.label, b.node.label, b.node.shared.id, Object.keys(a.node).join()].join("|")
+        "#,
+        "true|true|true|true|50|-11|14|false|node11|node499|-499|shared,label,child,again",
     );
 }
 

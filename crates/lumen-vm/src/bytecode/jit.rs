@@ -457,6 +457,10 @@ pub struct SequenceSpec<L: super::Lang> {
     /// The registers of an instruction that adds the elements of the value in the second one to the list
     /// in the first one.
     pub extend: fn(&super::Insn) -> Option<(u8, u8)>,
+    /// Spread the receiver into a new list in one call, giving an owned word or the hole
+    /// with nothing changed. A last use of an owned temporary may hand over its storage
+    /// if the language also proves at run time that nobody else holds it.
+    pub copy: Option<fn(bool) -> WordFn>,
     /// The register of the list that an instruction adds values to, that of the first of them, and how many.
     pub append: fn(&super::Insn) -> Option<(u8, u8, u8)>,
     /// What makes a list of so many elements, with room for more when it `grows`.
@@ -1929,6 +1933,11 @@ impl std::fmt::Debug for ExtRead {
 /// memory.
 pub type ExtLeaf = unsafe extern "C" fn(*mut u8, *const u8, u32, *mut u8) -> u32;
 
+/// An [`ExtLeaf`] making a record. In addition to its ordinary writes, on success it
+/// may take the input registers of the fields whose bits are set in the last argument,
+/// leaving nil in their place. A decline leaves every input untouched.
+pub type MovingLeaf = unsafe extern "C" fn(*mut u8, *const u8, u32, *mut u8, u32) -> u32;
+
 /// The most values of a [`RecordMake`] that is a list, and of any that native code makes itself.
 pub const MOST_VALUES: usize = 16;
 
@@ -2215,6 +2224,9 @@ pub struct WordMany {
     /// What shows that it only adds them behind the last element of a list the language just made, and
     /// gives how many that then has: `(fb, view, pins, miss)`, as [`WordInlineFn`].
     pub adds: Option<AddsFn>,
+    /// Like [`WordFn::inline`] for a single newly made argument. The new element takes
+    /// the argument's owned reference on success. A miss leaves it with the caller.
+    pub move_one: Option<WordInlineFn>,
 }
 
 pub type ManyFn = unsafe extern "C" fn(*mut u8, u64, *const u64, usize) -> u64;

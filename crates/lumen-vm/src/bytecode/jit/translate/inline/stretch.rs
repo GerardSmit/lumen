@@ -1904,7 +1904,18 @@ impl<L: Lang> Tr<'_, '_, L> {
                 fields.extend(&self.stretch.records[x].fields);
             } else {
                 let count = body.q.jit.count(at + i.len as usize - 1).filter(|n| fields.len() + n <= crate::bytecode::jit::MOST_VALUES);
-                let Some(count) = count.filter(|_| !from.unmade() && !self.stretch.wide()) else { return Some(false) };
+                let Some(count) = count.filter(|_| !from.unmade() && !self.stretch.wide()) else {
+                    // A long or variable run does not fit in the virtual list. Build the
+                    // actual result in one call, keeping aliases of the literal together.
+                    let Some(copy) = seq.copy.filter(|_| fields.is_empty() && !from.unmade() && !self.aot) else {
+                        return Some(false);
+                    };
+                    let next = at + i.len as usize;
+                    let f = copy(self.last_temporary(body, s, next, from));
+                    let list = self.word_call(body, s, (at, next, None), f, Some(from), &[])?;
+                    s.made.push((Iv::Rec(r), Some(list)));
+                    return Some(true);
+                };
                 self.steps_by_index(&seq, host, from, bail)?;
                 fields.extend(self.elements_of(from, count, bail)?);
             }

@@ -5,6 +5,7 @@
 //! `Throw`, while statements additionally produce `Return`/`Break`/`Continue` completions.
 
 mod arrays;
+pub(crate) use arrays::compact_arrays;
 #[cfg(feature = "compiler")]
 mod async_body;
 pub(crate) mod bindings;
