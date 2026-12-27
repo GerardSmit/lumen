@@ -442,7 +442,11 @@ fn module(m: &mut Module, budget: &mut Budget) -> bool {
                 let f = &m.functions[id];
                 projection(f, pc, ends.get_or_insert_with(|| Ends::of(f)))
             } else { None };
-            if projected.is_none() && numbers.contains(&g) && !consumed.contains(&pc) { continue; }
+            // In a loop of a function that does more than compute, the number that goes from one call to the next
+            // would change its type twice each time. A test of which function is there keeps all of the caller out of
+            // machine registers.
+            let apart = numbers.contains(&g) && !consumed.contains(&pc) && (numbers.contains(&id) || !proven || !inside[pc]);
+            if projected.is_none() && apart { continue; }
             let most = match (proven, inside[pc]) {
                 (true, _) if count[g] == 1 => MOST_ONCE,
                 _ if projected.is_some() => MOST_CODE,
@@ -454,7 +458,7 @@ fn module(m: &mut Module, budget: &mut Budget) -> bool {
                 (true, false) if often[id] && calls[g].is_empty() => MOST_LEAF,
                 (_, false) => MOST_COLD,
             };
-            if size > most { continue; }
+            if size > most || alone(target) && !gives_closure(&m.functions[id], pc) { continue; }
             let Some(body) = Body::of(m, target) else { continue };
             let Some(mut site) = site(m, &mut known, id, pc, g, &body) else { continue };
             if !site.sure { site.projected = projected; }
@@ -499,6 +503,26 @@ fn projection(f: &Function, pc: usize, ends: &Ends) -> Option<usize> {
         at += 1;
     }
     None
+}
+
+/// Whether the function has a loop of its own, which hides what a call of it costs, and changes no variable of
+/// others. It is compiled better by itself than as a part of something larger.
+fn alone(g: &Function) -> bool {
+    looped(g).contains(&true) && !g.code.iter().any(|i| match &i.op {
+        Op::SetCapturedCell { .. } => true,
+        Op::Closure { captures, .. } => captures.iter().any(|c| matches!(c, Capture::Outer(_))),
+        _ => false,
+    })
+}
+
+/// Whether the call passes a function that its caller makes, which a loop in the callee may then run in place.
+fn gives_closure(f: &Function, pc: usize) -> bool {
+    let Op::Call { args, .. } = &f.code[pc].op else { return false };
+    let mut made: BTreeSet<Reg> = f.code.iter().filter_map(|i| match i.op { Op::Closure { dst, .. } => Some(dst), _ => None }).collect();
+    for _ in 0..2 {
+        for i in &f.code { if let Op::Copy { dst, src } = i.op { if made.contains(&src) { made.insert(dst); } } }
+    }
+    args.regs.iter().any(|r| made.contains(r))
 }
 
 /// The functions that a loop calls, also through others.
@@ -1474,6 +1498,92 @@ pub(super) mod tests {
         let m = inlined(vec![main, make.finish().unwrap(), sum.finish().unwrap()]);
         assert_eq!(calls(&m), 0, "{m}");
         assert!(!m.functions[0].code.iter().any(|i| matches!(i.op, Op::Closure { .. } | Op::NewCell { .. })), "{m}");
+    }
+
+    /// A loop that calls the second function and stores what it gives, which more than computing takes.
+    fn caller_of(proven: bool) -> Function {
+        looped_main(|b| {
+            let f = b.reg();
+            b.emit(Op::Closure { dst: f, function: 1, captures: vec![] });
+            if !proven { b.set_global("f", f); }
+        }, |b, n| {
+            let (f, out) = (b.reg(), b.reg());
+            if proven { b.copy(f, 0); } else { b.emit(Op::GetGlobal { dst: f, name: Const::text("f"), optional: false }); }
+            b.call(out, f, [n]);
+            b.set_global("log", out);
+        }, |b| b.ret(Args::none()))
+    }
+
+    #[test]
+    fn a_numeric_function_runs_in_place_where_a_loop_does_more_than_compute() {
+        let double = || {
+            let mut g = Builder::new("double", 1);
+            let x = g.reg();
+            g.binary(x, Arith::Mul, 0, Const::Num(2.0));
+            g.ret([x]);
+            g.finish().unwrap()
+        };
+        let m = inlined(vec![caller_of(true), double()]);
+        assert_eq!(calls(&m), 0, "{m}");
+        // A caller that only computes as well runs in machine registers together with it.
+        let mut main = Builder::new("main", 0);
+        let (f, g) = (main.reg(), main.reg());
+        main.emit(Op::Closure { dst: f, function: 1, captures: vec![] });
+        main.emit(Op::Closure { dst: g, function: 2, captures: vec![Capture::Reg(f)] });
+        main.set_global("sum", g);
+        main.call(g, g, []);
+        main.set_global("log", g);
+        main.ret(Args::none());
+        let mut sum = Builder::new("sum", 0);
+        sum.function().captures = 1;
+        let (f, i, n, x, top, end) = (sum.reg(), sum.reg(), sum.reg(), sum.reg(), sum.label(), sum.label());
+        sum.emit(Op::GetCapture { dst: f, index: 0 });
+        sum.constant(i, Const::Num(0.0));
+        sum.constant(n, Const::Num(9.0));
+        sum.bind(top);
+        sum.emit(Op::BranchCompare { op: Compare::Lt, lhs: i, rhs: n, when: false, to: end });
+        sum.call(x, f, [i]);
+        sum.binary(i, Arith::Add, x, Const::Num(1.0));
+        sum.jump(top);
+        sum.bind(end);
+        sum.ret([i]);
+        let m = inlined(vec![main.finish().unwrap(), double(), sum.finish().unwrap()]);
+        assert_eq!(calls(&m), 2, "{m}");
+    }
+
+    #[test]
+    fn a_function_with_a_loop_is_left_alone_unless_it_gets_a_function_to_call() {
+        // Calls what it is given, or itself does something with a number, as often as the number says.
+        let repeat = |calls_it: bool| {
+            let mut g = Builder::new("repeat", 2);
+            let (i, x, top, end) = (g.reg(), g.reg(), g.label(), g.label());
+            g.constant(i, Const::Num(0.0));
+            g.bind(top);
+            g.emit(Op::BranchCompare { op: Compare::Lt, lhs: i, rhs: 0, when: false, to: end });
+            if calls_it { g.call(x, 1, [i]); } else { g.binary(x, Arith::Add, 1, Const::Num(1.0)); }
+            g.set_global("log", x);
+            g.binary(i, Arith::Add, i, Const::Num(1.0));
+            g.jump(top);
+            g.bind(end);
+            g.ret(Args::none());
+            g.finish().unwrap()
+        };
+        let main = |gives: bool| looped_main(|b| {
+            let (repeat, each) = (b.reg(), b.reg());
+            b.emit(Op::Closure { dst: repeat, function: 1, captures: vec![] });
+            if gives { b.emit(Op::Closure { dst: each, function: 2, captures: vec![] }); }
+        }, |b, n| {
+            let (f, out) = (b.reg(), b.reg());
+            b.copy(f, 0);
+            b.call(out, f, if gives { [n, 1] } else { [n, n] });
+        }, |b| b.ret(Args::none()));
+        let mut each = Builder::new("each", 1);
+        each.set_global("log", 0);
+        each.ret([0]);
+        let m = inlined(vec![main(true), repeat(true), each.finish().unwrap()]);
+        assert_eq!(calls(&m), 0, "{m}");
+        let m = inlined(vec![main(false), repeat(false)]);
+        assert_eq!(calls(&m), 1, "{m}");
     }
 
     #[test]

@@ -676,7 +676,11 @@ its frame would have let go of is cleared at the end. A captured variable is tha
 same one. A variable that exists once in the whole program is captured by the caller too. Others are read out of
 the closure with `Op::CaptureOf`. A small function that calls no known one also runs in place outside loops, in functions that
 a loop calls. Functions that look at their call, suspend, call themselves, or whose frames an
-exception shows stay calls. `ir/splice.rs` writes copied bodies, for `ir/generators.rs` too.
+exception shows stay calls. So do two others that gain nothing. A function with a loop of its own hides what its call
+costs and is compiled better by itself, unless the caller passes a function it makes, which that loop can then run in
+place. A function that only computes with numbers has a version in machine registers (`twin.rs`), which a caller of
+the same sort calls. In a loop of any other caller it still runs in place when it is proven to be the one there,
+because the number that goes from one call to the next would change its type twice each time. `ir/splice.rs` writes copied bodies, for `ir/generators.rs` too.
 
 `ir/statics.rs` runs behind that, for native output. A variable whose cell is made once in a whole run gets a *static* in
 its place (also when several registers have the cell, as after `ir/scalars.rs`): one of the `Module::statics` words that the program has beside its registers, which `GetStatic` and `SetStatic`

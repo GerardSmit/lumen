@@ -12,10 +12,10 @@ const NEAR: usize = 48;
 pub(super) fn number(value: &Const) -> bool { matches!(value, Const::Num(_) | Const::Int(_)) }
 
 /// The register a read of unknown type or a call leaves its result in.
-pub(super) fn result(op: &Op) -> Option<Reg> {
+pub(in super::super::super) fn result(op: &Op) -> Option<Reg> {
     match op {
         Op::GetField { dst, called: false, .. } | Op::GetIndex { dst, .. } | Op::GetCell { dst, .. } | Op::GetCapturedCell { dst, .. } | Op::GetStatic { dst, .. }
-        | Op::GetCapture { dst, .. } | Op::GetGlobal { dst, .. } | Op::Library { dst, .. } | Op::Length { dst, .. }
+        | Op::GetCapture { dst, .. } | Op::CaptureOf { dst, .. } | Op::GetGlobal { dst, .. } | Op::Library { dst, .. } | Op::Length { dst, .. }
         | Op::Call { results: Results::To { first: dst, count: 1 }, .. }
         | Op::Attempt { dst, id: Intrinsic::ListPush | Intrinsic::ListPop | Intrinsic::TextUnitAt
             | Intrinsic::TextFind | Intrinsic::MapGet, .. } => Some(*dst),

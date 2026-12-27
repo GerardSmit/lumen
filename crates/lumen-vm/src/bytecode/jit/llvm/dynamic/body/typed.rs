@@ -18,6 +18,7 @@ use std::collections::{BTreeMap, BTreeSet};
 mod calls;
 pub(super) use calls::Passing;
 mod expected;
+pub(in super::super) use expected::result as written;
 mod fields;
 mod loans;
 pub(super) use loans::Around;
@@ -431,14 +432,15 @@ impl Typed {
         let mut elements = BTreeMap::new();
         let doubles = policy.guess == Kind::Num && policy.rules.has(Rules::DOUBLE_NUMBERS);
         let mut expected = expected::numbers(f, policy.rules);
-        // Whatever has a length by that name has a number there.
         if doubles {
             expected.extend(f.code.iter().enumerate().filter(|(pc, i)| match &i.op {
+                // Whatever has a length by that name has a number there.
                 ir::Op::GetField { name, called: false, .. } => length(name),
                 ir::Op::Length { .. } => true,
-                // A variable that is known to be a number needs no use that says so.
-                ir::Op::GetCell { .. } | ir::Op::GetCapturedCell { .. } | ir::Op::GetCapture { .. } | ir::Op::GetStatic { .. } | ir::Op::CaptureOf { .. } =>
-                    hint(*pc, None) == ir::Type::Num,
+                // What the whole program only has numbers for needs no use nearby that says so. A field or a key that is
+                // absent gives none either, which this does not tell.
+                ir::Op::Call { .. } | ir::Op::GetCell { .. } | ir::Op::GetCapturedCell { .. } | ir::Op::GetCapture { .. } | ir::Op::CaptureOf { .. }
+                | ir::Op::GetStatic { .. } | ir::Op::GetGlobal { .. } => hint(*pc, None) == ir::Type::Num,
                 _ => false,
             }).map(|(pc, _)| pc));
         }
@@ -690,6 +692,29 @@ mod tests {
         // What is only passed on is read as any value, which nothing can make wrong.
         assert!(!read(false, &types(Num, Num)) && !read(false, &types(Num, Any)) && !read(true, &types(Num, Text)));
         assert!(!read(true, &types(Text, Num)) && !read(true, &types(Any, Any)));
+    }
+
+    #[test]
+    fn what_the_program_only_has_numbers_for_is_expected_to_be_one() {
+        // `return on.name`, and `return on(key)`: no use that tells anything.
+        let expects = |call: bool, ty: ir::Type| {
+            let mut b = Builder::new("f", 2);
+            if call { b.call(0, 0, [1]); }
+            else { b.emit(ir::Op::GetField { dst: 0, on: 0, name: Const::text("name"), called: false }); }
+            b.ret([0]);
+            let rules = Rules::DOUBLE_NUMBERS;
+            let m = ir::Module { functions: vec![b.finish().unwrap()], rules, ..Default::default() };
+            let flow = Flow::of(&m.functions[0]).unwrap();
+            let acts = super::super::super::twin::acts_of(&m, 0);
+            let policy = Policy { rules, guess: Kind::Num, suspends: false, packed: true, expects: false };
+            let hint = |_: usize, r: Option<u32>| if r.is_some() { ir::Type::Any } else { ty };
+            Typed::of(&m.functions[0], &flow, &acts, policy, &Default::default(), &|_| false, &hint).unwrap().expected.len()
+        };
+        assert_eq!(expects(true, ir::Type::Num), 1);
+        assert_eq!(expects(true, ir::Type::Any), 0);
+        assert_eq!(expects(true, ir::Type::Text), 0);
+        // It can be absent.
+        assert_eq!(expects(false, ir::Type::Num), 0);
     }
 
     #[test]

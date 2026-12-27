@@ -1101,7 +1101,8 @@ impl Lower<'_, '_, '_> {
             self.record_of(a, first, &site.materialize)?;
         } else if site.want == 2 {
             let dst = site.pack.as_ref().map_or(a, |p| p.result);
-            self.scalar_result(dst, site.result, &out[1..])?;
+            let delivered = match out.get(1) { Some(&v) => self.deliver(dst, site.result, v, None)?, None => false };
+            if !delivered { self.scalar_result(dst, site.result, &out[1..])?; }
         }
         if let Some(p) = &site.pack { self.retire_inputs(&p.dead)?; }
         let resume = if let Some(next) = site.continuation() { self.at(next)? } else { done };

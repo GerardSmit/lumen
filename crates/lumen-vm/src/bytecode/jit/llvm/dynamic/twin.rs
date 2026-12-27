@@ -10,7 +10,7 @@ mod streams;
 pub(super) use records::{Argument, Derived, Pack};
 pub(super) use streams::{Callback, Operation, Stream};
 
-use super::body::typed::{Policy, Typed, Undo};
+use super::body::typed::{written, Policy, Typed, Undo};
 use super::body::Plan;
 use super::big;
 use super::native;
@@ -2006,11 +2006,6 @@ impl<'a> Analysis<'a> {
     }
 }
 
-/// The register an element read writes.
-fn result(op: &Op) -> Option<usize> {
-    match op { Op::GetIndex { dst, .. } => Some(*dst), _ => None }
-}
-
 #[cfg(test)]
 pub(super) fn acts_of(m: &ir::Module, unit: usize) -> Acts {
     let flows: Vec<Flow> = m.functions.iter().map(|f| Flow::of(f).unwrap()).collect();
@@ -2116,7 +2111,7 @@ pub(super) fn define(build: &mut Build<'_>) -> Result<(Sites, Vec<Plan>), String
         usual.then(|| Typed::of(&m.functions[u], &flows[u], &a.acts[u], policy, &cleans[u], &|name| matches!(name, Const::Text(key) if m.library.properties.iter()
             .any(|(_, spelling, id)| *id == Intrinsic::Length && spelling.as_bytes() == key.as_slice())), &|pc, r| match r {
                 Some(r) => build.types[u].expected(pc, r as usize),
-                None => result(&m.functions[u].code[pc].op).map_or(ir::Type::Any, |r| build.types[u].expected_after(pc, r)),
+                None => written(&m.functions[u].code[pc].op).map_or(ir::Type::Any, |r| build.types[u].expected_after(pc, r)),
             }))?
     }).collect();
     let iterators: Vec<_> = (0..units as u32).map(|u| a.iterators(u)).collect();
