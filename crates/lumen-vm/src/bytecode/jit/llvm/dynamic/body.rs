@@ -993,6 +993,12 @@ impl Lower<'_, '_, '_> {
             // These are borrowed words. Before the scalar-only call nothing
             // can run a getter, release an owner or invalidate a prior read.
             let at = match input {
+                twin::Input::Global { name, .. } => {
+                    // This cache only holds plain cells. A stale record
+                    // takes the ordinary call and refreshes the cache.
+                    args.push(self.global_cell(name, slow));
+                    continue;
+                }
                 twin::Input::Field { on, site } => self.cached_slot(on, site, false, slow),
                 twin::Input::Length { on, site } => {
                     let n = self.view_length(on, site, slow);

@@ -130,7 +130,7 @@ pub(super) enum Kind {
     /// As above, with each field read guarded as a double.
     NumericFields,
     /// Word of an immutable input whose length and backing are checked at entry.
-    Sequence(u32),
+    Sequence(u64),
     Outer(u32),
     /// A borrowed, validated PackedView address. It has a machine type
     /// but no result tag, so it can never escape back into the guest.
@@ -334,6 +334,7 @@ impl Site {
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Input {
+    Global { name: u32, kind: Kind },
     Field { on: u32, site: u32 },
     Length { on: u32, site: u32 },
     Capture { child: Option<u32>, index: u32, by_value: bool, kind: Kind },
@@ -341,7 +342,7 @@ pub(super) enum Input {
 
 impl Input {
     pub(super) fn kind(&self) -> Kind {
-        match self { Self::Capture { kind, .. } => *kind, _ => Kind::Num }
+        match self { Self::Capture { kind, .. } | Self::Global { kind, .. } => *kind, _ => Kind::Num }
     }
 }
 
@@ -462,7 +463,10 @@ impl Needs {
         build: &mut Build<'_>, n: usize, key: &Key, from: &[u32], checks: &[Dependencies], values: &[BTreeSet<u32>],
     ) -> Option<Self> {
         let inputs: Vec<_> = checks[n].inputs.iter().map(|read| {
-            read.bind(from, |pc| build.field_site(key.unit, pc))
+            read.bind(from, |pc| match &build.ir.functions[key.unit as usize].code[pc].op {
+                Op::GetGlobal { name, .. } => build.pool.add(name),
+                _ => build.field_site(key.unit, pc),
+            })
         }).collect();
         let (children, library) = guards(build, n, checks, values)?;
         let staged = checks[n].staged.as_ref().map(|(target, k)| {
@@ -573,6 +577,7 @@ struct Analysis<'a> {
     parameters: Vec<BTreeMap<u32, Kind>>,
     read: Vec<[bool; MAX_ARGS]>,
     records: Vec<BTreeMap<u32, Kind>>,
+    indexed_globals: Vec<BTreeMap<Vec<u8>, usize>>,
     values: Vec<BTreeSet<u32>>,
     /// The statics that each function reads. Those are like captured cells whose numbers have [`ir::STATIC`].
     statics: Vec<BTreeSet<u32>>,
@@ -858,6 +863,7 @@ impl<'a> Analysis<'a> {
         let mut a = Self {
             store_args: ir.functions.iter().map(Self::store_args).collect(),
             records: ir.functions.iter().map(|f| inputs::records(ir, f)).collect(),
+            indexed_globals: ir.functions.iter().map(inputs::indexed_globals).collect(),
             values: ir.functions.iter().map(inputs::values).collect(),
             statics: ir.functions.iter().map(inputs::statics).collect(),
             ir, flows, facts, acts: vec![], returning: vec![], truth_items: BTreeSet::new(), parameters, read, packed: false,
@@ -1173,7 +1179,8 @@ impl<'a> Analysis<'a> {
         // Keep its outer key identical to the recursive call's key.
         let environment = || (0..self.unit(callee).captures as u32).chain(self.statics[callee as usize].iter().copied())
             .any(|i| self.upvalues.get(&(callee, i)) != Some(&callee));
-        let project = guess.is_some() && (!hints.is_empty() || environment() || self.staged[callee as usize].is_some());
+        let project = guess.is_some() && (!hints.is_empty() || environment() || self.staged[callee as usize].is_some()
+            || !self.indexed_globals[callee as usize].is_empty());
         let known = |(i, r): (usize, &u32)| match regs.get(r) {
             // Keep the argument position for arity and rest reads. A formal
             // that no instruction reads needs neither a tag guard nor a value.
@@ -1424,6 +1431,9 @@ impl<'a> Analysis<'a> {
                 let target = self.globals.get(name).copied();
                 let kind = if !twin {
                     target.map(Kind::Method)
+                } else if let Some(&load) = self.indexed_globals[u as usize].get(name) {
+                    if !project || staged.is_some() || logged { return Err(()); }
+                    Some(inputs::global_sequence(load))
                 } else if let Some((_, k)) = staged.filter(|(t, _)| matches!(t, Location::Global(n) if n == name)) {
                     Some(*k)
                 } else if let Some(unit) = target {
@@ -2805,7 +2815,8 @@ fn lower_returning(
     let mut spans = BTreeMap::new();
     let mut sequences = BTreeMap::new();
     for (input, read) in flow.inputs.order.iter().enumerate() {
-        let inputs::Read::Capture { child: None, kind: Kind::Sequence(index), .. } = *read else { continue };
+        if matches!(read, inputs::Read::Capture { child: Some(_), .. }) { continue; }
+        let Kind::Sequence(index) = read.kind() else { continue };
         let sites: BTreeSet<_> = flow.states.iter().filter_map(|(&pc, regs)| {
             let Op::GetField { on, .. } = p.code[pc].op else { return None };
             if regs.get(&(on as u32)) != Some(&Kind::Sequence(index)) { return None; }
@@ -3887,17 +3898,19 @@ mod tests {
     fn a_sequence_uses_the_current_backing_and_the_actual_length_binding() {
         use lumen_codegen::interp::Env;
         use std::mem::offset_of;
-        for static_slot in [false, true] {
+        for (static_slot, global) in [(false, false), (true, false), (false, true)] {
             let mut b = ir::Builder::new("pick", 1);
             let (on, alias, len, x) = (b.reg(), b.reg(), b.reg(), b.reg());
-            if static_slot {
+            if global {
+                b.get_global(on, "items");
+            } else if static_slot {
                 b.emit(Op::GetStatic { dst: on, index: 0, unset: true, once: true });
             } else {
                 b.function().captures = 1;
                 b.function().captured.push(ir::Captured { name: "items".into(), cell: false });
                 b.emit(Op::GetCapture { dst: on, index: 0 });
             }
-            b.copy(alias, on);
+            if global { b.get_global(alias, "items"); } else { b.copy(alias, on); }
             b.get_field(len, on, "size");
             b.emit(Op::GetIndex { dst: x, on: alias, key: 0 });
             b.binary(x, ir::Arith::Add, x, len);
@@ -3913,7 +3926,12 @@ mod tests {
             let key = Key { unit: 0, project: true, args: vec![Some(Kind::Num)] };
             let flow = a.flow(0, Some(&key)).unwrap();
             let index = if static_slot { ir::STATIC as u32 } else { 0 };
-            assert_eq!(flow.inputs.order[0].kind(), Kind::Sequence(index));
+            if global {
+                assert_eq!(flow.inputs.order, [inputs::Read::Global { pc: 1 }]);
+                assert_eq!(flow.inputs.at[&0].1, flow.inputs.at[&1].1);
+            } else {
+                assert_eq!(flow.inputs.order[0].kind(), Kind::Sequence(u64::from(index)));
+            }
             let (f, _) = lower(&mut a, &key, Kind::Num, &flow, None).unwrap();
             lumen_codegen::verify::verify(&f).unwrap();
             let mut env = BufferEnv { mem: vec![0; 1024] };

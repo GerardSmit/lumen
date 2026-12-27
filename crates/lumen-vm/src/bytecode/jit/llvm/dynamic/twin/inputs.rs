@@ -203,11 +203,32 @@ pub(super) fn records(m: &crate::ir::Module, unit: &Unit) -> BTreeMap<u32, Kind>
         });
         if !cells.is_empty() { borrow_fields(unit, &mut cells, true); }
         for &index in indexed.intersection(&lengths) {
-            if stable.contains(&index) { cells.insert(index, Kind::Sequence(index)); }
+            if stable.contains(&index) { cells.insert(index, Kind::Sequence(u64::from(index))); }
         }
     }
     cells
 }
+
+/// A read-only scalar body can borrow the current global cell for the
+/// duration of the call. Distinct loads of one name share its projection.
+pub(super) fn indexed_globals(f: &Unit) -> BTreeMap<Vec<u8>, usize> {
+    let mut names = BTreeMap::new();
+    if !f.code.iter().any(|i| matches!(i.op, Op::GetIndex { .. }))
+        || f.code.iter().any(|i| matches!(i.op, Op::SetGlobal { .. } | Op::SetCapturedCell { .. })) {
+        return names;
+    }
+    origins(f, Origin::Global, |_, op, from| {
+        let Op::GetIndex { on, .. } = op else { return };
+        let Some(&load) = from.get(on) else { return };
+        if let Op::GetGlobal { name: Const::Text(name), .. } = &f.code[load as usize].op {
+            names.entry(name.clone()).or_insert(load as usize);
+        }
+    });
+    names
+}
+
+// Variable projections use the entire u32 space, including static slots.
+pub(super) fn global_sequence(pc: usize) -> Kind { Kind::Sequence((1u64 << 32) + pc as u64) }
 
 /// Source parameter, capture or local closure for the callee at an ordinary
 /// call site. Only a hint, including across branches or open results.
@@ -482,6 +503,7 @@ pub(super) fn forward_parameters(a: &mut Analysis<'_>) {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Read {
+    Global { pc: usize },
     Field { arg: u32, pc: usize },
     Length { arg: u32, pc: usize },
     Capture { child: Option<u32>, index: u32, by_value: bool, kind: Kind },
@@ -495,11 +517,12 @@ impl Read {
     }
 
     pub(super) fn kind(&self) -> Kind {
-        match self { Self::Capture { kind, .. } => *kind, _ => Kind::Num }
+        match self { Self::Capture { kind, .. } => *kind, Self::Global { pc } => global_sequence(*pc), _ => Kind::Num }
     }
 
     pub(super) fn bind(self, from: &[u32], site: impl FnOnce(usize) -> u32) -> Input {
         match self {
+            Self::Global { pc } => Input::Global { name: site(pc), kind: self.kind() },
             Self::Capture { child, index, by_value, kind } => Input::Capture { child, index, by_value, kind },
             Self::Field { arg, pc } => Input::Field { on: from[arg as usize], site: site(pc) },
             Self::Length { arg, pc } => Input::Length { on: from[arg as usize], site: site(pc) },
@@ -534,6 +557,7 @@ impl Inputs {
         if !key.project { return Ok(inputs); }
         let unit = a.unit(key.unit);
         let mut fields = BTreeMap::new();
+        let mut globals = BTreeMap::new();
         let mut cells = BTreeMap::new();
         // Read-only environments are shared by outer and nested calls.
         // Keep their signature independent of the order of the first use.
@@ -547,6 +571,15 @@ impl Inputs {
         let mut children = BTreeMap::new();
         for (&pc, regs) in states {
             let (dst, read) = match &unit.code[pc].op {
+                Op::GetGlobal { dst, name: Const::Text(name), .. } => {
+                    let Some(&load) = a.indexed_globals[key.unit as usize].get(name) else { continue };
+                    let id = *globals.entry(load).or_insert_with(|| {
+                        inputs.order.push(Read::Global { pc: load });
+                        inputs.order.len() - 1
+                    });
+                    inputs.at.insert(pc, (*dst as u32, id));
+                    continue;
+                }
                 Op::Call { callee, .. } => {
                     if let Some(target @ Kind::Child { index, .. }) = regs.get(&(*callee as u32)).copied() {
                         let acts = a.acts_at(key.unit, pc);
