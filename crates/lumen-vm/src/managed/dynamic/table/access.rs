@@ -793,12 +793,12 @@ impl Context {
         if t.kind != abi::MAP { return false; }
         let number = matches!(key.tag(), abi::INT | abi::INT32 | abi::NUM) && t.items.is_empty();
         let text = (key.tag() == abi::TEXT && key.word().aux & abi::TEXT_SYMBOL == 0 || key.tag() == abi::SHORT) && self.name_hint(key).is_none();
-        (number || text) && !t.separate && t.keys.is_nil()
-            && t.proto.is_nil() && t.linear.is_empty() && !self.rules().has(Rules::PROTOTYPE_FIELD)
+        (number || text) && !t.separate && t.keys.is_nil() && t.proto.is_nil() && t.linear.is_empty()
     }
 
     /// The value under a number or text in a map, when the general lookup would find just that.
     pub(super) fn t_entry(&self, on: &Value, key: &Value) -> Option<Value> {
+        if self.rules().has(Rules::PROTOTYPE_FIELD) { return None; }
         on.read_table(|t| {
             if !self.t_hashes(t, key) { return None; }
             let number;
@@ -880,6 +880,7 @@ impl Context {
     pub(super) fn t_set_named_entry(&self, on: &Value, key: &Value, value: &Value) -> bool {
         if value.is_nil() || value.tag() == abi::HOLE || !key.is_text() || key.tag() == abi::TEXT && key.word().aux & abi::TEXT_SYMBOL != 0 { return false; }
         let Some((_, hint)) = self.name_hint(key) else { return false };
+        if self.rules().has(Rules::PROTOTYPE_FIELD) { return false; }
         let at = hint.field.get() as usize;
         let open = on.read_table(|t| self.t_plain_map(t) && !t.frozen() && t.plain_at(at, key).is_some_and(|v| v.tag() != abi::HOLE));
         if open != Some(true) { return false; }
@@ -892,7 +893,8 @@ impl Context {
     /// Store a value under a number or text in a map. False when the general store must decide.
     pub(super) fn t_set_entry(&self, on: &Value, key: &Value, value: &Value) -> bool {
         let rules = self.rules();
-        if value.is_nil() || on.read_table(|t| !t.frozen() && self.t_hashes(t, key)) != Some(true) { return false; }
+        if rules.has(Rules::PROTOTYPE_FIELD) || value.is_nil()
+            || on.read_table(|t| !t.frozen() && self.t_hashes(t, key)) != Some(true) { return false; }
         let key = number_key(rules, key);
         // The first element of an array part, and a number that is not one.
         let number = !matches!(key.tag(), abi::TEXT | abi::SHORT);

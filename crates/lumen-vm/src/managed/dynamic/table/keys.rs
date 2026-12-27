@@ -369,17 +369,24 @@ impl Context {
         self.t_quick_store(on, key, value)
     }
 
-    /// A shared method and both absent assignment hooks can be checked together.
-    pub(in crate::managed::dynamic) fn t_library_set(
-        &self, on: &Value, key: &Value, value: &Value, kinds: crate::kind::Kinds,
-    ) -> Option<Value> {
-        #[cfg(target_pointer_width = "64")]
-        if on.read_table(|t| matches!(self.t_binding(t, kinds), Some(Binding::Shared))
-            && self.t_known_unhooked(t, Hook::SetIndex) && self.t_known_unhooked(t, Hook::SetMissing)) == Some(true) {
-            return self.t_quick_store(on, key, value);
+    /// Validate a shared method under the edit's borrow. Only an unproved
+    /// binding or hook can request a second borrow, before any edit.
+    #[inline]
+    fn t_checked_edit<T>(
+        &self, on: &Value, method: Option<(crate::kind::Kinds, Intrinsic)>, edit: impl Fn(&mut Table) -> Option<T>,
+    ) -> Option<T> {
+        if let Some((kinds, id)) = method {
+            let assignment = id == Intrinsic::MapSet;
+            #[cfg(target_pointer_width = "64")]
+            if let Some(done) = on.edit_table(|t| {
+                if !matches!(self.t_binding(t, kinds), Some(Binding::Shared)) { return None; }
+                if assignment && (!self.t_known_unhooked(t, Hook::SetIndex) || !self.t_known_unhooked(t, Hook::SetMissing)) { return None; }
+                Some(edit(t))
+            })? { return done; }
+            if !self.t_finds_library(on, kinds) { return None; }
+            if assignment && (!self.t_no_hook(on, Hook::SetIndex) || !self.t_no_hook(on, Hook::SetMissing)) { return None; }
         }
-        if !self.t_finds_library(on, kinds) { return None; }
-        self.t_quick_set(on, key, value)
+        on.edit_table(edit)?
     }
 
     /// [`Context::raw_set`] for a map or set, as [`Context::t_quick_set`].
@@ -388,10 +395,16 @@ impl Context {
     /// one, so the token that call sites know the receiver by stays (see `Context::library_version`),
     /// as does what was found about its hooks. A watched table is left to the general store.
     pub(in crate::managed::dynamic) fn t_quick_store(&self, on: &Value, key: &Value, value: &Value) -> Option<Value> {
+        self.t_checked_store(on, key, value, None)
+    }
+
+    pub(in crate::managed::dynamic) fn t_checked_store(
+        &self, on: &Value, key: &Value, value: &Value, method: Option<(crate::kind::Kinds, Intrinsic)>,
+    ) -> Option<Value> {
         let removes = self.rules().has(Rules::NIL_REMOVES);
         if value.tag() == abi::HOLE || removes && (value.is_nil() || key.as_num().is_some_and(f64::is_nan)) { return None; }
         let me = on.handle()?;
-        self.t_plain_key(key, |key, hash| on.edit_table(|t| {
+        self.t_plain_key(key, |key, hash| self.t_checked_edit(on, method, |t| {
             if !self.t_hashes_plainly(t, key) || !t.replaceable() || t.scope { return None; }
             if t.kind == abi::MAP {
                 let at = self.state().entry_at.replace(usize::MAX);
@@ -420,19 +433,26 @@ impl Context {
                 { t.direct.own_native = 0; }
             }
             Some(Value::NIL)
-        })?)
+        }))
     }
 
     /// Remove the entry `key` of a map or set as [`Context::remove`] does: whether there was one.
     /// None, with nothing changed, when that has to decide.
     pub(in crate::managed::dynamic) fn t_quick_remove(&self, on: &Value, key: &Value) -> Option<bool> {
+        self.t_checked_remove(on, key, None)
+    }
+
+    pub(in crate::managed::dynamic) fn t_checked_remove(
+        &self, on: &Value, key: &Value, kinds: Option<crate::kind::Kinds>,
+    ) -> Option<bool> {
         let me = on.handle()?;
+        let method = kinds.map(|k| (k, Intrinsic::MapDelete));
         // The entry drops after the table was let go of.
-        let entry = self.t_plain_key(key, |key, hash| on.edit_table(|t| {
+        let entry = self.t_plain_key(key, |key, hash| self.t_checked_edit(on, method, |t| {
             if !self.t_hashes_plainly(t, key) || !t.replaceable() || t.flags & SEALED != 0 || t.scope || t.fixed.is_some() { return None; }
             let hash = self.t_plain_hash(key, hash)?;
             Some(t.edit_entries(|t| t.take(hash, |k| self.t_same(me, k, key))))
-        })?)?;
+        }))?;
         Some(entry.is_some())
     }
 
@@ -777,6 +797,19 @@ mod tests {
     }
 
     #[test]
+    fn a_prototype_rule_excludes_plain_map_access_even_before_a_prototype_is_set() {
+        with_names(Rules::PROTOTYPE_FIELD, &["field"], |ctx| {
+            let map = ctx.new_table(Table::new(abi::MAP)).unwrap();
+            let key = ctx.new_text("field").unwrap();
+            ctx.raw_set(&map, key.clone(), Value::int(17)).unwrap();
+            assert!(ctx.t_entry(&map, &key).is_none());
+            assert!(!ctx.t_set_entry(&map, &key, &Value::int(18)));
+            assert!(!ctx.t_set_named_entry(&map, ctx.constant(0), &Value::int(19)));
+            assert_eq!(ctx.raw_get(&map, &key).unwrap().unwrap().as_index(), Some(17));
+        });
+    }
+
+    #[test]
     #[cfg(target_pointer_width = "64")]
     fn an_edit_needs_a_receiver_that_finds_the_library() {
         use abi::Intrinsic as I;
@@ -797,14 +830,23 @@ mod tests {
             assert_eq!([1.0, 1.0].map(|k| run(&map, I::MapDelete, all, k)), [2, 1]);
             assert_eq!(run(&set, I::SetAdd, all, 3.0), 1);
             assert_eq!(run(&set, I::MapHas, all, 3.0), 2);
+            // Classify and hash the receiver itself before borrowing it to edit.
+            let own = |id: I| ctx.entry_edit(id as u32, all, &set, &set, &Value::NIL);
+            assert_eq!(own(I::SetAdd), 1);
+            assert_eq!(own(I::MapHas), 2);
             // A kind the name is not declared for, and a table with names of its own.
             assert_eq!(run(&set, I::MapHas, crate::kind::Kinds::of(&[abi::ON_MAP]), 3.0), 0);
             set.edit_table(|t| t.direct.own_native = 5);
             assert_eq!(run(&set, I::MapHas, all, 3.0), 0);
+            assert_eq!(own(I::MapDelete), 0);
+            assert_eq!(run(&set, I::SetAdd, all, 4.0), 0);
             // One without a token gets that of its kind, unless it cannot have it.
             set.edit_table(|t| t.direct.own_native = 0);
             assert_eq!(run(&set, I::MapHas, all, 3.0), 2);
             assert_eq!(set.read_table(|t| t.direct.own_native), Some(8));
+            assert_eq!(own(I::MapDelete), 2);
+            assert_eq!(own(I::MapHas), 1);
+            assert_eq!(run(&set, I::MapHas, all, 4.0), 1);
             let closed = ctx.new_table(Table::new(abi::SET)).unwrap();
             closed.with_table(|t| t.freeze());
             assert_eq!(run(&closed, I::MapHas, all, 3.0), 0);
