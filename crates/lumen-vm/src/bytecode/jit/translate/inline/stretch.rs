@@ -775,7 +775,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         let (facts, clean) = (self.facts.clone(), self.clean);
         self.stretch.on = true;
         if let Some(plan) = self.stretch.suspended.clone() {
-            if self.inline_suspension(&body, &plan, &mut { self.stretch.room }).is_none() {
+            if self.inline_suspension(&body, &plan, State::new(self.n()), &mut { self.stretch.room }).is_none() {
                 self.stretch.fail(pc);
             }
         } else {

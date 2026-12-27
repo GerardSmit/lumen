@@ -109,7 +109,35 @@ impl<L: Lang> Tr<'_, '_, L> {
         Some(Rc::new(Loop { call, iterator, head, end, yields }))
     }
 
-    pub(super) fn inline_suspension(&mut self, body: &Body<'_, L>, plan: &Loop, budget: &mut usize) -> Option<()> {
+    /// Also cover whole functions entered on packed words. Only borrow the
+    /// caller's values across this loop when no earlier store or release is due.
+    pub(super) fn words_loop(&self, s: &State, at: usize, i: &Insn) -> Option<Rc<Loop>> {
+        if i.op() != Some(Op::Call) || !self.on_words.entered || cfg!(target_family = "wasm")
+            || self.stretch.turning != 0 || !self.stretch.open.is_empty() || self.stretch.suspended.is_some()
+            || !s.writes.is_empty() || !s.owed.is_empty() || self.stretch.wants
+        {
+            return None;
+        }
+        self.private_loop(self.an.index(at))
+    }
+
+    /// As for a call evaluated in place, restore the caller's guard context
+    /// before evaluation goes on, including when the ordinary call must run.
+    pub(super) fn suspension_on_words(&mut self, body: &Body<'_, L>, plan: Rc<Loop>, s: State, budget: &mut usize) -> Option<Flow> {
+        let around = self.stretch.enter(body.q);
+        let bail = body.bail.get();
+        self.stretch.suspended = Some(plan.clone());
+        let ways = self.inline_suspension(body, &plan, s, budget);
+        self.stretch.suspended = None;
+        self.stretch.leave(around);
+        self.stretch.step = plan.call;
+        body.bail.set(bail);
+        ways.map(Flow::Stepped)
+    }
+
+    pub(super) fn inline_suspension(
+        &mut self, body: &Body<'_, L>, plan: &Loop, mut s: State, budget: &mut usize,
+    ) -> Option<Vec<(usize, Block, State)>> {
         let (q, pc, r) = (body.q, plan.call, plan.iterator);
         let i = q.insn(pc)?;
         let parked = q.jit.parked_at(pc)?;
@@ -118,8 +146,10 @@ impl<L: Lang> Tr<'_, '_, L> {
         if spec.params > g.max_stack as usize { return None; }
         let words = Self::words()?;
         self.begin_at(body, pc);
-        let bail = self.blame(None);
-        let callee = self.own_value(i.a());
+        // A whole function has no generic entry at the call instruction.
+        if body.whole { self.point(body, &mut s, pc)?; }
+        let bail = self.blame(s.point);
+        let callee = self.read(body, &mut s, i.a())?;
         let word = self.word_of(callee, words, bail)?;
         let expected = self.ptrc(g.at() as i64);
         let method = self.i64c(parked.next as i64);
@@ -132,14 +162,15 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.guard_or(ok, bail);
         let mut fields = vec![callee, Iv::Word(binding, words), Iv::Num(self.fb.f64const(0.0))];
         for k in 0..g.max_stack as usize {
-            fields.push(if k < spec.params && k + 1 < i.b() { self.own_value(i.a() + k + 1) } else { Iv::Nil });
+            let v = if k < spec.params && k + 1 < i.b() { self.read(body, &mut s, i.a() + k + 1)? } else { Iv::Nil };
+            if v.unmade() { return None; }
+            fields.push(v);
         }
         let record = self.record(spec.of.clone(), fields);
-        let mut s = State::new(self.n());
         self.called(&mut s, &i, record)?;
         Self::set(&mut s, r, record)?;
         Self::set(&mut s, r + 1, Iv::Word(method, words))?;
-        let end = body.own?.1;
+        let end = self.an.insns.get(plan.end).map_or(q.code.len(), |&(pc, _)| pc);
         // Peel the first step. For a single yield the backedge now goes
         // directly to its continuation, with no switch on every turn.
         let mut first = self.region(body, (plan.head, end), Some(plan.head), s, budget);
@@ -147,6 +178,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         let at = self.merge(body, std::mem::take(&mut first.backs), Some(plan.head))?;
         let turns = self.looped(body, at, plan.head, end, budget)?;
         if !first.rets.is_empty() || !turns.rets.is_empty() || self.stretch.stuck() { return None; }
+        let mut onward = Vec::new();
         for (t, ways) in first.leaves.into_iter().chain(turns.leaves) {
             if t < end { return None; }
             if self.live_at(body, t).contains(r) {
@@ -156,11 +188,17 @@ impl<L: Lang> Tr<'_, '_, L> {
                     self.fb.switch_to_block(b);
                     self.leave_suspended(body, &mut state, t)?;
                 }
+            } else if body.whole {
+                for (b, mut state) in ways {
+                    // The next guard resumes after the completed iteration.
+                    state.fresh = true;
+                    onward.push((t, b, state));
+                }
             } else {
                 self.leave(body, t, ways);
             }
         }
-        Some(())
+        Some(onward)
     }
 
     fn leave_suspended(&mut self, body: &Body<'_, L>, s: &mut State, at: usize) -> Option<Flow> {

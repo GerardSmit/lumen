@@ -11,6 +11,40 @@ fn private_generators_resume_at_the_last_yield_on_a_guard_exit() {
 }
 
 #[test]
+fn a_called_loop_can_change_producer_or_leave_at_either_side_of_the_loop() {
+    check(
+        r#"
+        function* ascending(n) { for (let k = 1; k <= n; ++k) yield k; }
+        function* descending(n) { for (let k = n; k > 0; --k) yield -k; }
+        function consume(f, n, base, scale) {
+            let total = base;
+            for (const x of f(n)) total += x;
+            return total * scale + 1;
+        }
+        function outer(f, n, scale) { return consume(f, n, 3, scale) + 7; }
+        let warm = 0;
+        for (let k = 0; k < 800; ++k) warm += outer(ascending, 4, 2);
+        const out = [warm, outer(ascending, 0, 2)];
+        let reads = 0;
+        const scale = { valueOf() { ++reads; return 3; } };
+        out.push(outer(ascending, 4, scale), reads);
+        let checks = 0;
+        const limit = { valueOf() {
+            if (++checks === 3) throw new Error("limit");
+            return 4;
+        } };
+        try { outer(ascending, limit, 2); }
+        catch (e) { out.push(e.message, checks, e.stack.includes("ascending")); }
+        let calls = 0;
+        function other(n) { ++calls; return [n, n - 1]; }
+        out.push(outer(descending, 4, 2), outer(other, 4, 2), calls, outer(ascending, 2, 2));
+        out.join("|")
+        "#,
+        "27200|14|47|1|limit|3|true|-6|28|1|20",
+    );
+}
+
+#[test]
 fn closing_escaping_and_nested_generators_keep_their_own_frames() {
     check(include_str!("fixtures/iteration/private_exits.js"), "6,6,5,3|1,1,2,1,2,3|11|12|7|4|inside|true");
 }

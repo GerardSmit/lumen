@@ -1150,8 +1150,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let stays = |to: usize| (first..end).contains(&analyze::leads(|at| q.insn(at), to));
         let leaves_it = |at: usize, len: usize, target: usize| stays(target) != stays(at + len);
         let (own, itself) = (body.own.is_some(), body.itself());
-        let consumer = own && head.is_some() && self.stretch.suspended.is_some();
-        let loops = if own || resumed.is_some() || !self.stretch.on { Vec::new() } else { loops_of(q).unwrap_or_default() };
+        let consumer = itself && head.is_some() && self.stretch.suspended.is_some();
+        let loops = if own || consumer || resumed.is_some() || !self.stretch.on { Vec::new() } else { loops_of(q).unwrap_or_default() };
         let holes = match resumed {
             Some((_, yields)) => yields.to_vec(),
             None => self.stretch.holes.iter().filter(|_| own).map(|&k| self.an.insns[k].0).collect(),
@@ -1491,7 +1491,13 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 continue;
             }
             let (mark, kept) = (self.fb.mark(), self.stretch.kept());
-            let flow = if by_itself { self.by_itself(body, s, at, &i) } else { self.leaf_step(body, s, at, i, budget) };
+            let flow = if by_itself {
+                self.by_itself(body, s, at, &i)
+            } else if let Some(plan) = self.words_loop(s, at, &i) {
+                self.suspension_on_words(body, plan, s.clone(), budget)
+            } else {
+                self.leaf_step(body, s, at, i, budget)
+            };
             // Worn out, it is evaluated only where nothing it assumes can fail.
             let sure = by_itself || !(tried && alone) || !self.may_fail(&kept);
             if flow.is_some() && sure {
