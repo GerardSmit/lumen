@@ -458,6 +458,37 @@ mod packed_value_tests {
     }
 
     #[test]
+    fn splice_allocates_while_its_source_is_borrowed_and_moves_each_owner_once() {
+        let proto = Object::new(None);
+        let item = Object::new(None);
+        for n in 1..=heap::ARRAY_BOX_MAX + 1 {
+            let source = Object::new_array_from_iter(
+                Some(proto.clone()),
+                (0..n).map(|_| Value::Obj(item.clone())),
+            );
+            let removed = {
+                let mut b = source.borrow_mut();
+                let run = b.props.for_splice(n as u32, 0, n).unwrap();
+                let old = run.as_ptr();
+                let insert = std::iter::once_with(|| PackedValue::pack(Value::Obj(source.clone())));
+                let removed = Object::new_spliced_array(proto.clone(), run, 0, n, insert);
+                let moved = removed.borrow().props.packed_elements().unwrap().as_ptr() == old;
+                assert_eq!(moved, n > heap::ARRAY_BOX_MAX);
+                set_data(&removed, "extra", Value::Num(1.0));
+                assert_eq!(Gc::strong_count(&source), 2);
+                assert_eq!(Gc::strong_count(&item), n + 1);
+                run.truncate(0);
+                assert_eq!(Gc::strong_count(&source), 1);
+                removed
+            };
+            drop(source);
+            assert_eq!(Gc::strong_count(&item), n + 1);
+            drop(removed);
+            assert_eq!(Gc::strong_count(&item), 1);
+        }
+    }
+
+    #[test]
     fn packed_value_moves_reference_ownership_without_a_bump() {
         let obj = Object::new(None);
         let before = Gc::strong_count(&obj);
@@ -1651,23 +1682,14 @@ impl Object {
         if len <= heap::ARRAY_BOX_MAX {
             return Self::alloc_array_iter(proto, values, 0);
         }
-        Self::new_array_parts(
-            proto,
-            Props::array_shell(),
-            len,
-            [array_length(len)],
-            |d, slot, k| unsafe { d.adopt_in_box(slot, k, values) },
-        )
+        let packed: Vec<_> = values.map(PackedValue::pack).collect();
+        Self::new_array_from_packed(proto, props::PackedVec::from(packed))
     }
 
     /// [`Object::new_array_from_iter`] over an owned vector.
     #[inline]
     pub(crate) fn new_array_from_vec(proto: Option<Gc>, values: Vec<Value>) -> Gc {
-        if values.len() <= heap::ARRAY_BOX_MAX {
-            return Self::new_array_from_iter(proto, values.into_iter());
-        }
-        let packed: Vec<PackedValue> = values.into_iter().map(PackedValue::pack).collect();
-        Self::new_array_from_packed(proto, props::PackedVec::from(packed))
+        Self::new_array_from_iter(proto, values.into_iter())
     }
 
     /// An array without elements that is `len` long, with room for the first of them.
@@ -1768,20 +1790,20 @@ impl Object {
         del: usize,
         items: impl ExactSizeIterator<Item = PackedValue>,
     ) -> Gc {
-        Self::new_array_parts(
-            Some(proto),
-            Props::array_shell(),
-            del,
-            [array_length(del)],
-            |d, slot, room| unsafe {
-                if del <= room {
-                    d.adopt_in_box(slot, room, std::iter::empty());
-                } else {
-                    d.install_in_box(slot, props::PackedVec::default());
-                }
-                source.splice_into(start, del, items, d.packed_mut().unwrap());
-            },
-        )
+        // A larger inline class shares its tail between names and elements. Only
+        // ARRAY_CELLS belong to names, even when the box could hold more of them.
+        let mut result = Self::alloc_array_storage(Some(proto), del, Some(del), |slot, room| unsafe {
+            if del <= room {
+                props::DenseStorage::write_in_box(slot, room, std::iter::empty())
+            } else {
+                let mut elems = props::DenseStorage::default();
+                elems.install_in_box(slot, props::PackedVec::default());
+                elems
+            }
+        });
+        let obj = Gc::get_mut(&mut result).unwrap().get_mut();
+        source.splice_into(start, del, items, obj.props.elems.packed_mut().unwrap());
+        result
     }
 
     /// What `exec` of a RegExp gives: an array of the match and its groups, with `index`, `input` and `groups`.
@@ -1826,34 +1848,6 @@ impl Object {
             }));
             Gc::from_raw(p)
         })
-    }
-
-    /// An Array around a shell map (see [`Props::array_shell`]): its named entries (in shape
-    /// order) go into the box's inline slot (more spill to the heap) and `fill` installs its
-    /// `len` elements in the box's sidecar area (followed by the given number of element
-    /// slots), so a small array is one heap block.
-    #[inline(always)]
-    fn new_array_parts<const N: usize>(
-        proto: Option<Gc>,
-        shell: Props,
-        len: usize,
-        named: [Property; N],
-        fill: impl FnOnce(&mut props::DenseStorage, *mut props::DenseBuffers, usize),
-    ) -> Gc {
-        let (class, slots) = heap::SlotClass::array_for(len);
-        let usual = N == 1 && with_gc_state(|state| state.arrays_have(&proto));
-        let obj = Self::alloc_in(proto, shell, Exotic::Array, class);
-        let bx = Gc::as_ptr(&obj) as *mut GcBox;
-        {
-            let mut b = obj.borrow_mut();
-            b.props.entries.extend_exact(named.into_iter());
-            // An array-class box: its sidecar area is unused until now.
-            fill(&mut b.props.elems, heap::inline_dense(bx), slots);
-            if usual {
-                b.props.mark_plain_array();
-            }
-        }
-        obj
     }
 
     /// An object whose small named map copies `template` (descriptors included) into the box's
@@ -2956,10 +2950,4 @@ pub fn set_data(obj: &Gc, key: &str, value: Value) {
 /// Convenience: define a non-enumerable builtin property by key/value.
 pub fn set_builtin(obj: &Gc, key: &str, value: Value) {
     obj.borrow_mut().props.insert(key, Property::builtin(value));
-}
-
-/// An Array's own `length` data property (writable, non-enumerable, non-configurable).
-#[inline]
-fn array_length(len: usize) -> Property {
-    Property::data(Value::Num(len as f64), true, false, false)
 }

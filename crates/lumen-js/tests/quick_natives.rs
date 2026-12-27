@@ -501,3 +501,29 @@ fn natives_on_runs_of_elements() {
         "2,3|0|y,1,x,4,[object Object]  60,60,30,true,0  4,false  TypeError2  3000",
     );
 }
+
+#[test]
+fn splice_keeps_both_arrays_alive_when_the_source_is_an_inserted_item() {
+    check(
+        r#"
+        function take(a, at, n) { return a.splice(at, n, a); }
+        function round(n, at, count) {
+            const a = Array.from({length: n}, (_, k) => ({k}));
+            a[at].source = a;
+            const removed = take(a, at, count);
+            removed.tag = n;
+            $262.gc();
+            if (removed.tag !== n || removed[0].source !== a || a[at] !== a || a.length !== n - count + 1)
+                throw new Error("broken cycle");
+            a.length = 0;
+            return removed;
+        }
+        for (let k = 0; k < 300; ++k) take([{}, {}, {}], 1, 1);
+        const kept = [round(3, 0, 3), round(7, 1, 4), round(5, 0, 5), round(6, 0, 6), round(140, 0, 97),
+                      round(91, 13, 65), round(128, 0, 128)];
+        $262.gc();
+        kept.map(a => [a[0].source.length, a[0].k, a.pop().k].join()).join("|")
+        "#,
+        "0,0,2|0,1,4|0,0,4|0,0,5|0,0,96|0,13,77|0,0,127",
+    );
+}
