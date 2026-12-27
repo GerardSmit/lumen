@@ -167,6 +167,9 @@ fn every_operation_lowers() {
     ];
     b.extend(ops);
     let (again, done, pad) = (b.label(), b.label(), b.label());
+    let original = b.label();
+    b.emit(Op::GuardInstance { dst: 7, class: 1, values: vec![2], span: 1, other: original });
+    b.bind(original);
     b.enter(pad, 3);
     b.emit(Op::ForPrep { at: 0, exit: done });
     b.bind(again);

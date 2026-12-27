@@ -171,6 +171,54 @@ impl Lower<'_, '_, '_> {
         Ok(())
     }
 
+    /// Validate the same image, function and ordered additions whether the
+    /// object is needed now or its fields will live in ordinary registers.
+    fn checked_birth(&mut self, p: &Initialization, class: Value, asks: bool, sites: &[u32], miss: Block)
+        -> Result<(births::Empty, Value), String>
+    {
+        let stack = self.b.load(MemKind::I64, self.ctx, 0);
+        let e = births::empty(&mut self.b, stack, class, asks, sites.len() as u32, None, miss);
+        self.check_callee(e.closure, p.function as u32, miss)?;
+        let shape = added::chain(&mut self.b, stack, sites, e.shape, e.proto, e.changes, miss);
+        Ok((e, shape))
+    }
+
+    pub(super) fn guard_instance(&mut self, dst: usize, class: usize, values: &[usize], span: usize, other: usize) -> Result<(), String> {
+        // The slow arm is also the source of the caches. Requiring the
+        // same end matters if a loop preheader shortened the plan.
+        if self.rules.has(Rules::NAMES_CALLEES) { self.missed.insert(other, self.spellings.clone()); }
+        let miss = self.at(other)?;
+        let plan = self.initializations.get(&other).filter(|p| !self.cold() && p.class == class && p.next - other == span
+            && !self.rules.has(Rules::NIL_REMOVES) && values.iter().copied().eq(p.fields.iter().map(|&(_, r)| r))).cloned();
+        let Some(p @ Initialization { start: Start::New { asks }, .. }) = plan else {
+            let never = self.int(0);
+            self.check(never, miss);
+            return Ok(());
+        };
+        let sites: Vec<_> = p.fields.iter().map(|&(pc, _)| self.build.field_site(self.unit, pc)).collect();
+        if sites.contains(&0) {
+            let never = self.int(0);
+            self.check(never, miss);
+            return Ok(());
+        }
+        let class = self.object(class as u32, miss);
+        let (e, _) = self.checked_birth(&p, class, asks, &sites, miss)?;
+        for &r in values {
+            let tag = self.tag(r as u32);
+            let hole = self.int(abi::HOLE);
+            let set = self.b.icmp(IntCC::Ne, tag, hole);
+            self.b.guard(set, miss);
+        }
+        // No cache pointer crosses even the first release. Only an exit
+        // that actually rebuilds the object needs a prototype owner.
+        if !self.ends.ends(self.pc, dst) {
+            let tag = self.int(abi::REF);
+            self.retain(tag, e.proto);
+            self.store(dst as u32, abi::REF, MemKind::I64, e.proto)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn initialize_fields(&mut self, p: &Initialization, promoted: &[(u32, Kind, Value)]) -> Result<(), String> {
         let (class, object, init) = (p.class as u32, p.object as u32, p.init as u32);
         let existing = matches!(p.start, Start::Existing { .. });
@@ -181,11 +229,10 @@ impl Lower<'_, '_, '_> {
         let class = self.object(class, miss);
         let cell = borrowed::word(&mut self.b, self.base, object);
         let count = self.b.iconst(Type::I64, p.fields.len() as i64);
-        let (target, stack, now, closure, shape, proto) = match &p.start {
+        let (target, shape) = match &p.start {
             Start::New { asks } => {
-                let stack = self.b.load(MemKind::I64, self.ctx, 0);
-                let e = births::empty(&mut self.b, stack, class, *asks, p.fields.len() as u32, None, miss);
-                (Target::Image(e.birth), stack, e.changes, e.closure, e.shape, e.proto)
+                let (e, shape) = self.checked_birth(p, class, *asks, &sites, miss)?;
+                (Target::Image(e.birth), shape)
             }
             Start::Existing { member } => {
                 self.record_rules()?;
@@ -199,13 +246,11 @@ impl Lower<'_, '_, '_> {
                 self.b.guard(fits, miss);
                 let shape = self.b.load(MemKind::I64, view, offset_of!(abi::Direct, shape) as i32);
                 let proto = self.b.load(MemKind::I64, view, offset_of!(abi::Direct, proto) as i32);
-                (Target::Existing(view), stack, now, closure, shape, proto)
+                self.check_callee(closure, p.function as u32, miss)?;
+                let shape = added::chain(&mut self.b, stack, &sites, shape, proto, now, miss);
+                (Target::Existing(view), shape)
             }
         };
-        // The exact unbound marker proves IsClosure and, since the planner
-        // requires a method, the receiver convention checked by takes_receiver.
-        self.check_callee(closure, p.function as u32, miss)?;
-        let shape = added::chain(&mut self.b, stack, &sites, shape, proto, now, miss);
         // The tests and the primitive return leave no live result. Avoid
         // overwriting a previous owner in one of their temporary registers.
         let held: Vec<_> = p.scratch.iter().map(|&r| r as u32).filter(|&r| !self.known_plain(r)).collect();

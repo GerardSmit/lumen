@@ -364,6 +364,9 @@ fn project(f: &mut Function, plans: &BTreeMap<usize, Initialization>) -> Vec<usi
                 out.push(Op::DefineField { on: p.object, name: name.clone(), src });
             }
             out.push(Op::Jump { to: p.next });
+        } else if let Op::GuardInstance { other, .. } = op {
+            // This projection supplies its own guards for the original code.
+            out.push(Op::Jump { to: other });
         } else if let Op::HasAccessor { dst, .. } | Op::IsClosure { dst, .. } = op {
             out.push(op);
             if let Some(Op::Branch { test, when, to }) = code.get(pc + 1).map(|i| &i.op) {

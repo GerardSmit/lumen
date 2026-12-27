@@ -1120,6 +1120,9 @@ impl<'a> Analysis<'a> {
                 },
                 pure: matches!(id, Intrinsic::Length | Intrinsic::IsList | Intrinsic::TagOf | Intrinsic::MapSize),
             },
+            Op::GuardInstance { dst, other, .. } => Act::Attempt {
+                dst: *dst as u32, reads: used().0, to: *other, result: None,
+            },
             Op::Attempt { dst, id, other, .. } => Act::Attempt {
                 dst: *dst as u32, reads: used().0, to: *other,
                 result: matches!(id, Intrinsic::MapHas | Intrinsic::MapDelete).then_some(Kind::Bool),

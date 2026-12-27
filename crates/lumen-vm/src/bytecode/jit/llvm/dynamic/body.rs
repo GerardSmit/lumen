@@ -3898,6 +3898,8 @@ impl Lower<'_, '_, '_> {
             Op::CallList { dst, callee, list, names } => self.call(Service::CallList, r(dst), r(callee), r(list), names.map_or(0, |r| r as u32 + 1))?,
             Op::Construct { dst, args, .. } => self.construct(r(dst), args.len() as u32 + 1)?,
             Op::Instance { dst, init, class, asks } => self.instance(r(dst), r(init), r(class), *asks)?,
+            Op::GuardInstance { dst, class, values, span, other } =>
+                self.guard_instance(*dst, *class, values, *span, *other)?,
             Op::HasAccessor { dst, on, name, setter, function } => self.has_accessor(r(dst), r(on), name, *setter, r(function))?,
             Op::FindInitializer { dst, class, member } => self.find_initializer(r(dst), r(class), member)?,
             Op::FindAccessor { dst, on, name, setter } => self.find_accessor(r(dst), r(on), name, *setter)?,

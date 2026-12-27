@@ -19,6 +19,7 @@ use crate::aot_abi::{dynamic as abi, ONE_BASED};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) mod instances;
+pub(crate) mod regions;
 
 /// Only use the shape when every kind a table can have agrees, including
 /// the kinds chosen by a hook or by the module's names.
@@ -228,7 +229,11 @@ enum Act {
 
 /// A table that is made after all, where it is last used.
 #[derive(Clone, Debug)]
-struct Build { reg: Reg, kind: u32, parts: Vec<Part> }
+struct Build {
+    reg: Reg, kind: u32, parts: Vec<Part>,
+    /// For an instance, the saved prototype and the register whose parts all aliases share.
+    proto: Option<(Reg, Reg)>,
+}
 
 #[derive(Default)]
 struct Step {
@@ -262,6 +267,11 @@ impl<'m> Analysis<'m> {
     fn of(m: &'m Module, id: FuncId) -> Option<Self> {
         let f = &m.functions[id];
         let made = f.code.iter().filter(|i| makes(&i.op)).count();
+        Self::for_sites(m, id, made)
+    }
+
+    fn for_sites(m: &'m Module, id: FuncId, made: usize) -> Option<Self> {
+        let f = &m.functions[id];
         if made == 0 || made > MOST_SITES || f.traits.elsewhere || f.code.len() > MOST_CODE || f.code.len() * made > MOST_WORK
             || f.code.len().saturating_mul(f.regs.div_ceil(64).max(1)) > MAX_WORDS { return None; }
         let flow = Flow::of(f).ok()?;
@@ -374,13 +384,17 @@ impl<'m> Analysis<'m> {
     /// The kind of table that `h` is for certain.
     fn table(&self, h: &Held) -> Option<u32> {
         if h.other { return None; }
-        let mut kinds = h.sites.iter().map(|&at| match self.f.code[at].op { Op::New { kind, .. } | Op::NewSized { kind, .. } | Op::NewObject { kind, .. } => Some(kind), _ => None });
+        let mut kinds = h.sites.iter().map(|&at| match self.f.code[at].op {
+            Op::New { kind, .. } | Op::NewSized { kind, .. } | Op::NewObject { kind, .. } => Some(kind),
+            Op::Instance { .. } => Some(abi::OBJECT),
+            _ => None,
+        });
         let first = kinds.next()??;
         kinds.all(|k| k == Some(first)).then_some(first)
     }
 
     fn inherits(&self, h: &Held) -> bool {
-        h.sites.iter().any(|&at| matches!(self.f.code[at].op, Op::NewObject { .. }))
+        h.sites.iter().any(|&at| matches!(self.f.code[at].op, Op::NewObject { .. } | Op::Instance { .. }))
     }
 
     /// Whether `h` is a closure of `g`, when that is the same on every path.
@@ -528,7 +542,7 @@ impl<'m> Analysis<'m> {
         let (h, kind) = self.last_parts(st, pc, r)?;
         // Rebuilding just the own fields would lose the prototype.
         if self.inherits(h) { return None; }
-        Some(Build { reg: r, kind, parts: h.parts.clone() })
+        Some(Build { reg: r, kind, parts: h.parts.clone(), proto: None })
     }
 
     /// Run the instruction at `pc` on what registers hold before it.
@@ -596,18 +610,35 @@ type Code = (Vec<Op>, Vec<(usize, usize)>);
 
 /// The code for the instructions that change, and how many registers the function has with it.
 fn write(f: &Function, steps: Vec<Step>) -> Option<(BTreeMap<usize, Code>, usize)> {
+    write_from(f, f.regs, &BTreeMap::new(), steps.into_iter().enumerate())
+}
+
+fn write_from(f: &Function, first: Reg, shared: &BTreeMap<(Reg, Part), Reg>, steps: impl IntoIterator<Item = (usize, Step)>)
+    -> Option<(BTreeMap<usize, Code>, usize)>
+{
     // Stands for the registers that only one instruction uses: for a hole, and for the names of a table that is made.
     const SCRATCH: Reg = Reg::MAX;
     let mut fields: BTreeMap<(Reg, Part), Reg> = BTreeMap::new();
     let mut field = |r: Reg, part: Part| {
-        let next = f.regs + fields.len();
-        *fields.entry((r, part)).or_insert(next)
+        let next = first + fields.len();
+        let key = (r, part);
+        shared.get(&key).copied().unwrap_or_else(|| *fields.entry(key).or_insert(next))
     };
     let (mut out, mut size) = (BTreeMap::new(), 0);
-    for (pc, step) in steps.into_iter().enumerate() {
+    for (pc, step) in steps {
         if step.build.is_empty() && matches!(step.act, Act::Leave) { continue; }
         let (mut ops, mut branches) = (vec![], vec![]);
-        for Build { reg, kind, parts } in step.build {
+        for Build { reg, kind, parts, proto } in step.build {
+            if let Some((proto, from)) = proto {
+                ops.push(Op::NewObject { dst: reg, kind, proto });
+                for part in parts {
+                    let Part::Name(text) = &part else { return None };
+                    let key = field(SCRATCH, Part::At(0));
+                    ops.push(Op::Const { dst: key, value: Const::Text(text.clone()) });
+                    ops.push(Op::Define { on: reg, key, src: field(from, part), enumerable: true });
+                }
+                continue;
+            }
             let mut items = vec![];
             for (n, part) in parts.into_iter().enumerate() {
                 if let Part::Name(text) = &part {
@@ -624,6 +655,7 @@ fn write(f: &Function, steps: Vec<Step>) -> Option<(BTreeMap<usize, Code>, usize
             Act::Make { dst, parts } => {
                 for (part, from) in parts {
                     let to = field(dst, part);
+                    if matches!(from, Capture::Reg(src) if src == to) { continue; }
                     ops.push(match from { Capture::Reg(src) => Op::Copy { dst: to, src }, Capture::Outer(index) => Op::GetCapture { dst: to, index } });
                 }
                 // What it held goes, as before.
@@ -653,7 +685,7 @@ fn write(f: &Function, steps: Vec<Step>) -> Option<(BTreeMap<usize, Code>, usize
         size += ops.len();
         out.insert(pc, (ops, branches));
     }
-    (fields.len() <= MOST_FIELDS && size <= 2 * f.code.len() + MOST_FIELDS).then(|| (out, f.regs + fields.len()))
+    (fields.len() <= MOST_FIELDS && size <= 2 * f.code.len() + MOST_FIELDS).then(|| (out, first + fields.len()))
 }
 
 #[cfg(test)]

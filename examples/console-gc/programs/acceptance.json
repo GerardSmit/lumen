@@ -101,6 +101,14 @@
       "exceptions"
     ]
   },
+  "javascript/changed_local_instances.js": {
+    "row": "Take apart returned objects in ordinary calls, carry their only owned references through loops, publish on one path and change the class at a call or while handling an exception.",
+    "groups": [
+      "objects",
+      "calls",
+      "exceptions"
+    ]
+  },
   "javascript/changed_library.js": {
     "row": "Call functions of the library in loops while objects hold their namespaces, then replace and remove them, also in the middle of a loop.",
     "groups": [
