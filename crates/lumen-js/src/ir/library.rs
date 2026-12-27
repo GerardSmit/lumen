@@ -398,12 +398,26 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
     ),
     (
         "Error|catch",
-        "(function (text) { Error.prototype = { constructor: Error, name: 'Error', message: '', toString: function () { return this.message === '' ? this.name : this.name + ': ' + this.message; } };\n\
-         Error.prototype['\\0init'] = function (message, options) { if (message !== undefined) this.message = text(message); if (options !== undefined && options !== null && typeof options === 'object' && 'cause' in options) this.cause = options.cause; };\n\
-         for (const k of [TypeError, RangeError, ReferenceError, SyntaxError, EvalError, URIError]) { k.prototype = Object.create(Error.prototype); k.prototype.constructor = k; }\n\
-         TypeError.prototype.name = 'TypeError'; RangeError.prototype.name = 'RangeError'; ReferenceError.prototype.name = 'ReferenceError';\n\
-         SyntaxError.prototype.name = 'SyntaxError'; EvalError.prototype.name = 'EvalError'; URIError.prototype.name = 'URIError';\n\
-         for (const k of [Error, TypeError, RangeError, ReferenceError, SyntaxError, EvalError, URIError]) k.name = k.prototype.name; })(String);\n",
+        r#"(function (text, define) {
+  const hidden = (o, key, value) => define(o, key, { value, writable: true, configurable: true, enumerable: false });
+  Error.prototype = {};
+  hidden(Error.prototype, 'message', '');
+  hidden(Error.prototype, 'toString', function () { return this.message === '' ? this.name : this.name + ': ' + this.message; });
+  Error.prototype['\0init'] = function (message, options) {
+    if (message !== undefined) hidden(this, 'message', text(message));
+    if (options !== undefined && options !== null && typeof options === 'object' && 'cause' in options) hidden(this, 'cause', options.cause);
+  };
+  const error = (kind, name) => {
+    if (kind !== Error) kind.prototype = Object.create(Error.prototype);
+    hidden(kind.prototype, 'constructor', kind);
+    hidden(kind.prototype, 'name', name);
+    kind.name = name;
+  };
+  error(Error, 'Error'); error(TypeError, 'TypeError'); error(RangeError, 'RangeError');
+  error(ReferenceError, 'ReferenceError'); error(SyntaxError, 'SyntaxError');
+  error(EvalError, 'EvalError'); error(URIError, 'URIError');
+})(String, __host.defineProperty);
+"#,
     ),
     (
         "Date",
@@ -440,6 +454,8 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
              }\n\
              toJSON() { return this.toISOString(); }\n\
            }\n\
+           const P = Date.prototype;\n\
+           const method = (on, key, value) => host.defineProperty(on, key, { value, writable: true, enumerable: false, configurable: true });\n\
            const fieldsOf = (t) => { const p = parts(t); return [p.year, p.month - 1, p.day, p.hour, p.min, p.sec, ((t % 1000) + 1000) % 1000]; };\n\
            for (const [name, at, count] of [['FullYear', 0, 3], ['Month', 1, 2], ['Date', 2, 1], ['Hours', 3, 4], ['Minutes', 4, 3], ['Seconds', 5, 2], ['Milliseconds', 6, 1]]) {\n\
              const set = function (...a) {\n\
@@ -448,27 +464,26 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
                this[time] = utc(...f);\n\
                return this[time];\n\
              };\n\
-             Date.prototype['setUTC' + name] = set;\n\
-             Date.prototype['set' + name] = set;\n\
+             method(P, 'setUTC' + name, set);\n\
+             method(P, 'set' + name, set);\n\
            }\n\
            const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];\n\
            const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];\n\
            const dateText = (p) => days[p.wday - 1] + ' ' + months[p.month - 1] + ' ' + pad(p.day, 2) + ' ' + pad(p.year, 4);\n\
            const timeText = (p) => pad(p.hour, 2) + ':' + pad(p.min, 2) + ':' + pad(p.sec, 2);\n\
            const clock12 = (p) => ((p.hour % 12) || 12) + ':' + pad(p.min, 2) + ':' + pad(p.sec, 2) + ' ' + (p.hour < 12 ? 'AM' : 'PM');\n\
-           const P = Date.prototype;\n\
            for (const name of ['FullYear', 'Month', 'Date', 'Day', 'Hours', 'Minutes', 'Seconds', 'Milliseconds']) {\n\
-             host.defineProperty(P, 'get' + name, { value: P['getUTC' + name], writable: true, enumerable: false, configurable: true });\n\
+             method(P, 'get' + name, P['getUTC' + name]);\n\
            }\n\
-           P.toDateString = function () { return this[time] !== this[time] ? 'Invalid Date' : dateText(parts(this[time])); };\n\
-           P.toTimeString = function () { return this[time] !== this[time] ? 'Invalid Date' : timeText(parts(this[time])) + ' GMT+0000 (Coordinated Universal Time)'; };\n\
-           P.toString = function () { if (this[time] !== this[time]) return 'Invalid Date'; const p = parts(this[time]); return dateText(p) + ' ' + timeText(p) + ' GMT+0000 (Coordinated Universal Time)'; };\n\
-           P.toUTCString = function () { if (this[time] !== this[time]) return 'Invalid Date'; const p = parts(this[time]); return days[p.wday - 1] + ', ' + pad(p.day, 2) + ' ' + months[p.month - 1] + ' ' + pad(p.year, 4) + ' ' + timeText(p) + ' GMT'; };\n\
-           P.toGMTString = P.toUTCString;\n\
-           P.toLocaleDateString = function () { const p = parts(this[time]); return p.month + '/' + p.day + '/' + p.year; };\n\
-           P.toLocaleTimeString = function () { return clock12(parts(this[time])); };\n\
-           P.toLocaleString = function () { const p = parts(this[time]); return p.month + '/' + p.day + '/' + p.year + ', ' + clock12(p); };\n\
-           Date.now = () => floor(host.epoch() * 1000);\n\
+           method(P, 'toDateString', function () { return this[time] !== this[time] ? 'Invalid Date' : dateText(parts(this[time])); });\n\
+           method(P, 'toTimeString', function () { return this[time] !== this[time] ? 'Invalid Date' : timeText(parts(this[time])) + ' GMT+0000 (Coordinated Universal Time)'; });\n\
+           method(P, 'toString', function () { if (this[time] !== this[time]) return 'Invalid Date'; const p = parts(this[time]); return dateText(p) + ' ' + timeText(p) + ' GMT+0000 (Coordinated Universal Time)'; });\n\
+           method(P, 'toUTCString', function () { if (this[time] !== this[time]) return 'Invalid Date'; const p = parts(this[time]); return days[p.wday - 1] + ', ' + pad(p.day, 2) + ' ' + months[p.month - 1] + ' ' + pad(p.year, 4) + ' ' + timeText(p) + ' GMT'; });\n\
+           method(P, 'toGMTString', P.toUTCString);\n\
+           method(P, 'toLocaleDateString', function () { const p = parts(this[time]); return p.month + '/' + p.day + '/' + p.year; });\n\
+           method(P, 'toLocaleTimeString', function () { return clock12(parts(this[time])); });\n\
+           method(P, 'toLocaleString', function () { const p = parts(this[time]); return p.month + '/' + p.day + '/' + p.year + ', ' + clock12(p); });\n\
+           method(Date, 'now', () => floor(host.epoch() * 1000));\n\
            const utc = (y, m = 0, d = 1, h = 0, mi = 0, s = 0, ms = 0) => {\n\
              y += floor(m / 12);\n\
              m = ((m % 12) + 12) % 12;\n\
@@ -481,7 +496,7 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
              const n = (i, d) => (m[i] === undefined ? d : num(m[i]));\n\
              return utc(n(1, 1970), n(2, 1) - 1, n(3, 1), n(4, 0), n(5, 0), n(6, 0), n(7, 0));\n\
            };\n\
-           Date.UTC = utc; Date.parse = parse;\n\
+           method(Date, 'UTC', utc); method(Date, 'parse', parse);\n\
            __host.globals().Date = Date;\n\
          })();\n",
     ),
@@ -495,7 +510,7 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
       this.errors = from(errors);
     }
   }
-  AggregateError.prototype.name = 'AggregateError';
+  __host.defineProperty(AggregateError.prototype, 'name', { value: 'AggregateError', writable: true, configurable: true });
   __host.globals().AggregateError = AggregateError;
 })();
 "#,
@@ -510,7 +525,7 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
       this.suppressed = suppressed;
     }
   }
-  SuppressedError.prototype.name = 'SuppressedError';
+  __host.defineProperty(SuppressedError.prototype, 'name', { value: 'SuppressedError', writable: true, configurable: true });
   __host.globals().SuppressedError = SuppressedError;
 })();
 "#,
@@ -746,7 +761,7 @@ __host.globals()['%arith'] = function (op, a, b) {
       return m;
     }
   };
-  g.WeakMap.prototype['%weak'] = 'k';
+  __host.defineProperty(g.WeakMap.prototype, '%weak', { value: 'k', configurable: true });
   g.WeakSet = class WeakSet {
     constructor(items) {
       const s = new NewSet();
@@ -758,7 +773,7 @@ __host.globals()['%arith'] = function (op, a, b) {
       return s;
     }
   };
-  g.WeakSet.prototype['%weak'] = 'k';
+  __host.defineProperty(g.WeakSet.prototype, '%weak', { value: 'k', configurable: true });
   g.WeakRef = class WeakRef {
     constructor(target) {
       const o = {};
@@ -768,7 +783,7 @@ __host.globals()['%arith'] = function (op, a, b) {
     }
     deref() { return this.target; }
   };
-  g.WeakRef.prototype['%weak'] = 'v';
+  __host.defineProperty(g.WeakRef.prototype, '%weak', { value: 'v', configurable: true });
   g.FinalizationRegistry = class FinalizationRegistry { constructor(callback) {} register() {} unregister() { return false; } };
 })();
 "#,
@@ -1136,9 +1151,9 @@ __uri.decodeURI = function (s) { return __host.uriDecode(s, ";/?:@&=+$,#"); };
       return host.typedNew(kind, a, offset, length, proto, 1);
     } }[name], kind, proto, 1);
     C.prototype = proto;
-    proto.constructor = C;
+    host.defineProperty(proto, 'constructor', { value: C, writable: true, configurable: true });
     C.BYTES_PER_ELEMENT = bytes;
-    proto.BYTES_PER_ELEMENT = bytes;
+    host.defineProperty(proto, 'BYTES_PER_ELEMENT', { value: bytes });
     C.from = function (src, f, receiver) { return host.typedFrom(kind, src, f, proto, 1, receiver); };
     C.of = function (...items) { return host.typedFrom(kind, items, undefined, proto, 1); };
     all[all.length] = C;
@@ -1180,8 +1195,8 @@ __uri.decodeURI = function (s) { return __host.uriDecode(s, ";/?:@&=+$,#"); };
     }
   };
   for (const [name, kind, bytes] of [['Int8', 0, 1], ['Uint8', 1, 1], ['Int16', 3, 2], ['Uint16', 4, 2], ['Int32', 5, 4], ['Uint32', 6, 4], ['Float32', 8, 4], ['Float64', 9, 8], ['BigInt64', 10, 8], ['BigUint64', 11, 8]]) {
-    g.DataView.prototype['get' + name] = function (p, little) { rangeCheck(this, p, bytes); return host.typedGet(this.buffer, this.byteOffset + p, kind, !!little); };
-    g.DataView.prototype['set' + name] = function (p, x, little) { rangeCheck(this, p, bytes); host.typedPut(this.buffer, this.byteOffset + p, kind, !!little, x); };
+    host.defineProperty(g.DataView.prototype, 'get' + name, { writable: true, configurable: true, value: function (p, little) { rangeCheck(this, p, bytes); return host.typedGet(this.buffer, this.byteOffset + p, kind, !!little); } });
+    host.defineProperty(g.DataView.prototype, 'set' + name, { writable: true, configurable: true, value: function (p, x, little) { rangeCheck(this, p, bytes); host.typedPut(this.buffer, this.byteOffset + p, kind, !!little, x); } });
   }
 })();
 "#,
@@ -1224,7 +1239,7 @@ __uri.decodeURI = function (s) { return __host.uriDecode(s, ";/?:@&=+$,#"); };
   const proto = Object.create(bytesProto), min = Math.min, from = Array.from;
   const Buffer = host.typedConstructs(function Buffer(a, b, c) { return host.typedNew(1, a, b, c, proto, 1); }, 1, proto, 1);
   Buffer.prototype = proto;
-  proto.constructor = Buffer;
+  host.defineProperty(proto, 'constructor', { value: Buffer, writable: true, configurable: true });
   const fromText = (s, enc) => host.typedNew(1, host.bufDecode(s, enc), 0, undefined, proto, 1);
   Buffer.from = function (x, a, b) {
     if (typeof x === 'string') return fromText(x, a);

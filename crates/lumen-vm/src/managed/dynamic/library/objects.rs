@@ -68,7 +68,7 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         }
         I::OwnKeys if tableless(ctx, &subject) => sequence(ctx, own_items(ctx, &subject, 1)?),
         I::OwnKeys => sequence(ctx, ctx.every_key(&subject)?.into_iter().filter(|k| !super::super::text::is_symbol(k)).collect()),
-        I::AllKeys => all_keys(ctx, &subject, &arg(args, 1)),
+        I::AllKeys => all_keys(ctx, &subject, args.get(1)),
         I::ConstructList => {
             let items = snapshot(ctx, &arg(args, 1))?;
             let target = args.get(2).filter(|t| !t.is_empty() && !t.same(&subject));
@@ -185,11 +185,7 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             }
             Ok(object)
         }
-        I::HasOwn => {
-            let key = arg(args, 1);
-            let found = ctx.has_own(&subject, &key)?;
-            Ok(Value::bool(found || ctx.rules().has(Rules::PRIMITIVE_KEYS) && implied_key(ctx, &subject, &key)?))
-        }
+        I::HasOwn => owns(ctx, &subject, &arg(args, 1)).map(Value::bool),
         I::IsList => Ok(Value::bool(subject.table_kind() == Some(abi::LIST))),
         I::ClassIsInstance => {
             if args.is_empty() { return ctx.missing_argument(1, "value"); }
@@ -375,20 +371,35 @@ pub(super) fn set_own(ctx: &Context, on: &Value, key: &Value, value: Value) -> R
     Ok(Value::NIL)
 }
 
-fn all_keys(ctx: &Context, subject: &Value, marker: &Value) -> Res<Value> {
+fn owns(ctx: &Context, on: &Value, key: &Value) -> Res<bool> {
+    Ok(ctx.has_own(on, key)? || ctx.rules().has(Rules::PRIMITIVE_KEYS) && implied_key(ctx, on, key)?)
+}
+
+fn all_keys(ctx: &Context, subject: &Value, marker: Option<&Value>) -> Res<Value> {
     let mut out: Vec<Value> = Vec::new();
     let mut current = subject.clone();
     for depth in 0..4096 {
-        let hidden = depth > 0 && !marker.is_nil() && ctx.raw_get(&current, marker)?.is_some();
+        let hidden = match marker {
+            Some(key) if depth > 0 && !key.is_nil() => ctx.raw_get(&current, key)?.is_some(),
+            _ => false,
+        };
         if !hidden {
             let (names, distinct) = own_names(ctx, &current)?;
             let earlier = out.len();
-            if earlier == 0 && (distinct || is_plain_text(&current) || current.read_table(|t| t.text_elements().is_some()) == Some(true)) {
+            if depth == 0 && (distinct || is_plain_text(&current) || current.read_table(|t| t.text_elements().is_some()) == Some(true)) {
                 out = names;
             } else {
-                for key in names {
+                'names: for key in names {
                     let seen = if distinct { &out[..earlier] } else { &out[..] };
                     if seen.iter().any(|k| ctx.identical(k, &key)) { continue; }
+                    // A non-enumerable descriptor shadows the name without contributing it to out.
+                    if marker.is_none() && depth > 0 {
+                        let mut nearer = subject.clone();
+                        for _ in 0..depth {
+                            if owns(ctx, &nearer, &key)? { continue 'names; }
+                            nearer = prototype(&nearer);
+                        }
+                    }
                     ctx.push(&mut out, key)?;
                 }
             }
@@ -622,7 +633,7 @@ mod tests {
             ctx.t_set_prototype(&child, parent.clone()).unwrap();
             ctx.t_set_prototype(&parent, base.clone()).unwrap();
             let names = |marker: &Value| {
-                let keys = all_keys(ctx, &child, marker).unwrap();
+                let keys = all_keys(ctx, &child, Some(marker)).unwrap();
                 snapshot(ctx, &keys).unwrap().iter().map(|k| ctx.display(k, false).unwrap()).collect::<Vec<_>>()
             };
             assert_eq!(names(&Value::NIL), ["first", "shared name", "last", "marker"]);
@@ -635,6 +646,9 @@ mod tests {
             ctx.raw_set(&child, ctx.constant(4).clone(), Value::int(4)).unwrap();
             assert!(!own_names(ctx, &child).unwrap().1);
             assert_eq!(names(&Value::NIL), ["2", "first", "new field", "shared name", "last", "marker"]);
+            let keys = all_keys(ctx, &child, None).unwrap();
+            let visible = snapshot(ctx, &keys).unwrap().iter().map(|k| ctx.display(k, false).unwrap()).collect::<Vec<_>>();
+            assert_eq!(visible, ["2", "first", "new field", "last", "marker"]);
         });
     }
 

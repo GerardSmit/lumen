@@ -1,0 +1,9 @@
+n,inc,shared|inc,shared|true
+n,inc
+n,shared,extra
+n,own,shared,extra
+y,constructor,x
+extra|TypeError|bad
+|0|42
+format|42
+||||

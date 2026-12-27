@@ -221,6 +221,12 @@ fn changed_boxed_fields() {
 }
 
 #[test]
+fn changed_prototype_keys() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/changed_prototype_keys.js");
+    check("changed_prototype_keys", program, include_str!("fixtures/compiled/changed_prototype_keys.txt"));
+}
+
+#[test]
 fn function_spelling() {
     let program = include_str!("../../../examples/console-gc/programs/javascript/function_spelling.js");
     check("function_spelling", program, include_str!("fixtures/compiled/function_spelling.txt"));

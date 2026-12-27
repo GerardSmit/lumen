@@ -738,7 +738,7 @@ impl Context {
     fn t_function_prototype(&self, on: &Value, key: &Value) -> Res<Value> {
         let proto = self.new_table(Table::new(abi::OBJECT))?;
         let name = self.new_text("constructor")?;
-        self.set_field(&proto, &name, on.clone())?;
+        self.t_define(&proto, &name, on.clone(), false)?;
         let Some(fields) = self.t_function_fields(on)? else { return self.raise(abi::TYPE) };
         self.set_field(&fields, key, proto.clone())?;
         Ok(proto)

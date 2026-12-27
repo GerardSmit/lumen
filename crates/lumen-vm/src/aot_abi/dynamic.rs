@@ -1961,8 +1961,9 @@ intrinsics! {
     /// Run a collection. With the text `count` as argument 0, the live heap in
     /// kilobytes. Otherwise 0.
     Collect = 313;
-    /// `(object, marker)`: the own keys, then those of each prototype, without repeats. A
-    /// prototype that has the key `marker` holds members that are not enumerable and adds none.
+    /// `(object)`: enumerable keys along the prototype chain, shadowed even by hidden own keys.
+    /// With a second argument, take the union of visible keys instead, skipping prototypes
+    /// that have the supplied non-nil marker.
     AllKeys = 314;
     /// `(class, list)`: construct `class` with the elements of `list` as arguments.
     ConstructList = 317;

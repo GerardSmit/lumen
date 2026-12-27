@@ -103,6 +103,13 @@
       "control"
     ]
   },
+  "javascript/changed_prototype_keys.js": {
+    "row": "Enumerate inherited fields beside constructors, class methods and hidden shadowing accessors, then change which keys are present.",
+    "groups": [
+      "objects",
+      "iteration"
+    ]
+  },
   "javascript/classes.js": {
     "row": "Build a class hierarchy with private fields, accessors, statics, super calls and instanceof checks. Variants: other hierarchy depth, field initializers versus constructor writes.",
     "groups": [
