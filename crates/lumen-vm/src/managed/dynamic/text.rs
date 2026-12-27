@@ -18,6 +18,7 @@ use crate::aot_abi::dynamic::DisplayStyle;
 use lumen_common::arithmetic::trunc_i32_wrapping;
 use lumen_common::delphi_format::{self, Arg, Locale};
 use lumen_common::fmtspec;
+use lumen_common::integer::IntegerBuffer;
 use lumen_common::luapat::{self, Capture, Matcher, ReplPiece};
 use lumen_common::printf;
 use lumen_common::search;
@@ -48,20 +49,15 @@ fn make(ctx: &Context, bytes: &[u8]) -> Res<Value> {
     if bytes.len() > ctx.text_budget() { return ctx.oversized("string length"); }
     if mode != BYTES && lumen_common::utf::from_utf8(bytes).is_err() { return ctx.raise(ENCODING); }
     if let Some(v) = Value::short(mode, bytes) { return Ok(v); }
-    match Text::new(mode, bytes) {
-        Some(t) => alloc_text(ctx, t),
-        None => ctx.exhausted(),
-    }
+    alloc_text(ctx, ctx.try_storage(|| Text::new(mode, bytes))?)
 }
 
 /// A text of `bytes`, which are valid in the spelling `mode`: a part of a text cut between characters,
 /// or texts joined where no surrogate pair meets.
 pub(super) fn cut(ctx: &Context, mode: u32, bytes: &[u8]) -> Res<Value> {
     if let Some(v) = Value::short(mode, bytes) { return Ok(v); }
-    match StrCore::try_from_bytes(bytes) {
-        Some(buffer) => alloc_text(ctx, Text { mode, buffer, symbol: false }),
-        None => ctx.exhausted(),
-    }
+    let buffer = ctx.try_storage(|| StrCore::try_from_bytes(bytes))?;
+    alloc_text(ctx, Text { mode, buffer, symbol: false })
 }
 
 fn push_cp(mode: u32, out: &mut Vec<u8>, cp: u32) {
@@ -127,9 +123,8 @@ impl Context {
     /// Exhausted memory while flattening is recorded and reads as no text.
     pub(super) fn text_of(&self, v: &Value) -> Option<Text> {
         let t = self.text_raw(v)?;
-        if t.buffer.try_flatten() { return Some(t); }
-        let _ = self.exhausted::<()>();
-        None
+        self.try_storage(|| t.buffer.try_flatten().then_some(())).ok()?;
+        Some(t)
     }
 
     /// As `text_of` without flattening a concatenation.
@@ -148,11 +143,8 @@ impl Context {
             BYTES => make(self, s.as_bytes()),
             mode => {
                 let spelling = if mode == UTF16 { Spelling::Utf16 } else { Spelling::CodePoints };
-                let spelled = spelling.try_text(s, self.text_budget());
-                match spelled {
-                    Some(t) => make(self, t.as_bytes()),
-                    None => self.exhausted(),
-                }
+                let spelled = self.try_storage(|| spelling.try_text(s, self.text_budget()))?;
+                make(self, spelled.as_bytes())
             }
         }
     }
@@ -184,8 +176,59 @@ impl Context {
     }
 
     pub(super) fn text_at(&self, v: &Value, unit: usize) -> Res<Value> {
+        let mode = self.rules().units();
+        if let Some(done) = with_unit_bytes(v, mode, |bytes| {
+            if unit >= bytes.len() { return self.raise(BOUNDS); }
+            if bytes.len() == 1 { return Ok(v.clone()); }
+            cut(self, mode, &bytes[unit..unit + 1])
+        }) { return done; }
         if unit >= self.text_units(v) { return self.raise(BOUNDS); }
         self.text_slice(v, unit, unit + 1)
+    }
+
+    /// Value iterators can walk ordinary text by byte offset. The spelling is
+    /// fixed for the image, and a lazy concatenation already knows its byte length.
+    fn walk_bytes(&self, v: &Value) -> Option<usize> {
+        let mode = self.rules().units();
+        if let Some(s) = Short::of(v.word()) { return (s.mode() == mode).then(|| s.bytes().len()); }
+        v.with_text(|t| (t.mode == mode && !t.symbol).then(|| t.buffer.len())).flatten()
+    }
+
+    pub(super) fn text_walk_end(&self, v: &Value) -> usize {
+        self.walk_bytes(v).unwrap_or_else(|| self.text_units(v))
+    }
+
+    /// One value and the position after it, without counting or locating units
+    /// from the start on each step. Only the position survives across calls.
+    pub(super) fn text_walk_next(&self, v: &Value, at: usize, total: usize) -> Res<(Value, usize)> {
+        use crate::string::index::{CodePoints, Units, Utf16};
+        let mode = self.rules().units();
+        let next = |bytes: &[u8]| -> Res<(Value, usize)> {
+            let width = if mode == BYTES || bytes[at].is_ascii() { 1 }
+                else if mode == UTF16 { Utf16::width(bytes, at).0 }
+                else { CodePoints::width(bytes, at).0 };
+            let mut end = at + width;
+            // A real character in the reserved block is spelled as two smuggled halves.
+            let pair = width == 4 && seam(mode, &bytes[at..end], &bytes[end..]);
+            if pair { end += Utf16::width(bytes, end).0; }
+            let item = if at == 0 && end == total { v.clone() }
+                else if pair { make(self, &bytes[at..end])? }
+                else { cut(self, mode, &bytes[at..end])? };
+            Ok((item, end))
+        };
+        if let Some(done) = with_plain_bytes(v, mode, next) { return done; }
+        // A matching spelling can only miss here if flattening failed before
+        // calling next. Retry the flatten without replaying a completed step.
+        if self.walk_bytes(v).is_some() { return self.retry_storage(|| with_plain_bytes(v, mode, next))?; }
+        // Symbols, handles and other spellings keep their original unit offsets.
+        if mode == UTF16 && at + 1 < total {
+            if let Some(t) = self.text_of(v) {
+                if (0xD800..0xDC00).contains(&t.at(at)) && (0xDC00..0xE000).contains(&t.at(at + 1)) {
+                    return Ok((self.text_slice(v, at, at + 2)?, at + 2));
+                }
+            }
+        }
+        Ok((self.text_at(v, at)?, at + 1))
     }
 
     /// The operands formatted and joined once. Under STRICT_CONCAT only text and numbers join
@@ -246,8 +289,7 @@ impl Context {
         };
         if let Some(s) = super::Short::of(word) { return s.mode() == mode && add(s.bytes()); }
         if number_tag(word.tag) {
-            return self.rules().has(Rules::ADD_FORMATS)
-                && self.with_shown(|shown| push_shown(self, word, shown) && add(shown.as_bytes()));
+            return self.rules().has(Rules::ADD_FORMATS) && self.with_number_bytes(word, add);
         }
         if word.tag != abi::TEXT || word.aux & (abi::TEXT_MODE | abi::TEXT_SYMBOL) != mode { return false; }
         // SAFETY: the caller owns the word's text until this returns.
@@ -288,7 +330,7 @@ impl Context {
             both[x.len()..x.len() + y.len()].copy_from_slice(y);
             if let Some(v) = Value::short(mode, &both[..x.len() + y.len()]) { return Ok(v); }
         }
-        let Some(buffer) = crate::string::StrCore::try_concat(x, y) else { return self.exhausted() };
+        let buffer = self.try_storage(|| StrCore::try_concat(x, y))?;
         alloc_text(self, Text { mode, buffer, symbol: false })
     }
 
@@ -302,9 +344,12 @@ impl Context {
         } else {
             0
         };
-        let joined = crate::string::StrCore::cons_with(&x.buffer, &y.buffer, || Some(bits))
-            .or_else(|| crate::string::StrCore::try_concat(x.buffer.as_bytes(), y.buffer.as_bytes()));
-        let Some(buffer) = joined else { return self.exhausted() };
+        let buffer = self.try_storage(|| {
+            StrCore::cons_with(&x.buffer, &y.buffer, || Some(bits)).or_else(|| {
+                if !x.buffer.try_flatten() || !y.buffer.try_flatten() { return None; }
+                StrCore::try_concat(x.buffer.as_bytes(), y.buffer.as_bytes())
+            })
+        })?;
         alloc_text(self, Text { mode: x.mode, buffer, symbol: false }).map(Some)
     }
 
@@ -344,11 +389,7 @@ impl Context {
         // Numbers display in ASCII, which reads the same in every unit mode: no check needed.
         if is_number(v) {
             let mode = self.rules().units();
-            let made = self.with_shown(|shown| {
-                push_shown(self, v.word(), shown);
-                Value::short(mode, shown.as_bytes()).map(Ok).or_else(|| Text::new(mode, shown.as_bytes()).map(Err))
-            });
-            return match made { Some(Ok(v)) => Ok(v), Some(Err(t)) => alloc_text(self, t), None => self.exhausted() };
+            return self.with_number_bytes(v.word(), |bytes| cut(self, mode, bytes));
         }
         let s = self.display(v, quoted)?;
         self.new_text(&s)
@@ -372,6 +413,15 @@ impl Context {
         out
     }
 
+    /// Read the digits straight from the formatter where the spelling allows it.
+    fn with_number_bytes<T>(&self, word: Word, f: impl FnOnce(&[u8]) -> T) -> T {
+        if let Some(bytes) = whole_bytes(self, word, &mut IntegerBuffer::default()) { return f(bytes); }
+        self.with_shown(|shown| {
+            push_shown(self, word, shown);
+            f(shown.as_bytes())
+        })
+    }
+
     /// The texts and plain numbers of registers `first..first + count` joined into one text, see
     /// [`Context::concat_words`].
     pub(super) fn concat_quick(&self, r: &Regs, first: u32, count: u32) -> Option<Res<Value>> {
@@ -383,46 +433,65 @@ impl Context {
     /// read at all. None when a word holds anything else, a text of another spelling or a symbol, or
     /// when the halves of a surrogate pair may meet. The words own their texts meanwhile.
     fn concat_words(&self, count: usize, word: impl Fn(usize) -> Word) -> Option<Res<Value>> {
+        enum Part<'a> {
+            Text(core::mem::ManuallyDrop<Text>),
+            Short(Short),
+            Digits(&'a [u8]),
+            Number(Word),
+        }
         const MOST: usize = 8;
         if !(2..=MOST).contains(&count) { return None; }
         let mode = self.rules().units();
-        let mut texts: [Option<core::mem::ManuallyDrop<Text>>; MOST] = [const { None }; MOST];
-        let mut shorts: [Option<super::Short>; MOST] = [None; MOST];
-        for i in 0..count {
+        let mut digits: [IntegerBuffer; MOST] = core::array::from_fn(|_| IntegerBuffer::default());
+        let mut parts: [Part<'_>; MOST] = [const { Part::Digits(&[]) }; MOST];
+        let mut needs_format = false;
+        for (i, buf) in digits.iter_mut().take(count).enumerate() {
             let word = word(i);
-            if number_tag(word.tag) { continue; }
+            if number_tag(word.tag) {
+                parts[i] = match whole_bytes(self, word, buf) {
+                    Some(bytes) => Part::Digits(bytes),
+                    None => { needs_format = true; Part::Number(word) }
+                };
+                continue;
+            }
             if let Some(s) = super::Short::of(word) {
                 if s.mode() != mode || i > 0 && opens_low(mode, s.bytes()) { return None; }
-                shorts[i] = Some(s);
+                parts[i] = Part::Short(s);
                 continue;
             }
             if word.tag != abi::TEXT || word.aux & (abi::TEXT_MODE | abi::TEXT_SYMBOL) != mode { return None; }
             // SAFETY: the caller's word owns its text until this returns.
             let text = unsafe { super::text_view(word) };
             if i > 0 && mode == UTF16 && edges(&text.buffer).0 { return None; }
-            texts[i] = Some(text);
+            parts[i] = Part::Text(text);
         }
-        if let (2, Some(x), Some(y)) = (count, &texts[0], &texts[1]) {
+        if let (2, Part::Text(x), Part::Text(y)) = (count, &parts[0], &parts[1]) {
             return self.join_pair(x, y).transpose();
         }
-        let long = |i: usize| texts[i].as_ref().is_some_and(|t| t.buffer.len() >= CONS_MIN);
-        let (from, to) = if long(0) { (1, count) } else if long(count - 1) { (0, count - 1) } else { (0, count) };
-        self.with_shown(|shown| {
-            let mut ends = [0usize; MOST];
-            for i in 0..count {
-                if texts[i].is_none() && shorts[i].is_none() { push_shown(self, word(i), shown); }
-                ends[i] = shown.len();
-            }
+        let long = |i: usize| match &parts[i] {
+            Part::Text(t) if t.buffer.len() >= CONS_MIN => Some(&**t),
+            _ => None,
+        };
+        let (from, to, end) = if let Some(t) = long(0) { (1, count, Some(t)) }
+            else if let Some(t) = long(count - 1) { (0, count - 1, Some(t)) }
+            else { (0, count, None) };
+        let join = |shown: &[u8], ends: &[usize]| {
             let mut slices: [&[u8]; MOST] = [&[]; MOST];
             let (mut start, mut total) = (0, 0usize);
             for i in from..to {
-                slices[i] = match (&texts[i], &shorts[i]) {
-                    (Some(t), _) if !t.buffer.try_flatten() => return Some(self.exhausted()),
-                    (Some(t), _) => t.buffer.as_bytes(),
-                    (None, Some(s)) => s.bytes(),
-                    (None, None) => &shown.as_bytes()[start..ends[i]],
+                slices[i] = match &parts[i] {
+                    Part::Text(t) => {
+                        if let Err(status) = self.try_storage(|| t.buffer.try_flatten().then_some(())) { return Some(Err(status)); }
+                        t.buffer.as_bytes()
+                    }
+                    Part::Short(s) => s.bytes(),
+                    Part::Digits(bytes) => bytes,
+                    Part::Number(_) => {
+                        let bytes = &shown[start..ends[i]];
+                        start = ends[i];
+                        bytes
+                    }
                 };
-                start = ends[i];
                 total = total.saturating_add(slices[i].len());
             }
             if total > self.text_budget() { return Some(self.oversized("string length")); }
@@ -432,11 +501,25 @@ impl Context {
                 for s in &slices[..count] { all[at..at + s.len()].copy_from_slice(s); at += s.len(); }
                 if let Some(v) = Value::short(mode, &all[..at]) { return Some(Ok(v)); }
             }
-            let Some(buffer) = StrCore::try_concat_n(&slices[from..to]) else { return Some(self.exhausted()) };
+            let buffer = match self.try_storage(|| StrCore::try_concat_n(&slices[from..to])) {
+                Ok(buffer) => buffer,
+                Err(status) => return Some(Err(status)),
+            };
             let middle = Text { mode, buffer, symbol: false };
-            if to - from == count { return Some(alloc_text(self, middle)); }
-            let joined = if from > 0 { self.join_pair(texts[0].as_ref()?, &middle) } else { self.join_pair(&middle, texts[to].as_ref()?) };
+            let Some(end) = end else { return Some(alloc_text(self, middle)) };
+            let joined = if from > 0 { self.join_pair(end, &middle) } else { self.join_pair(&middle, end) };
             joined.transpose()
+        };
+        if !needs_format { return join(&[], &[]); }
+        self.with_shown(|shown| {
+            let mut ends = [0usize; MOST];
+            for i in from..to {
+                if let Part::Number(n) = &parts[i] {
+                    push_shown(self, *n, shown);
+                    ends[i] = shown.len();
+                }
+            }
+            join(shown.as_bytes(), &ends)
         })
     }
 
@@ -479,21 +562,30 @@ fn with_plain_bytes<T>(v: &Value, mode: u32, f: impl FnOnce(&[u8]) -> T) -> Opti
 
 fn number_tag(tag: u32) -> bool { matches!(tag, abi::INT | abi::INT32 | abi::NUM | abi::FLOAT32) }
 
-/// How a number displays, or None for anything else.
-fn number_shown(ctx: &Context, v: &Value) -> Option<String> {
-    let mut out = String::new();
-    push_shown(ctx, v.word(), &mut out).then_some(out)
+/// The same integer digits that `push_shown` would append. Plain keeps the sign of -0.
+fn whole_bytes<'a>(ctx: &Context, word: Word, buf: &'a mut IntegerBuffer) -> Option<&'a [u8]> {
+    match word.tag {
+        abi::INT | abi::INT32 => Some(buf.signed(word.bits as i64).as_bytes()),
+        abi::NUM => {
+            match ctx.rules().format() {
+                abi::NumberFormat::Shortest => {}
+                abi::NumberFormat::Plain if word.bits != (-0.0f64).to_bits() => {}
+                _ => return None,
+            }
+            buf.exact(f64::from_bits(word.bits)).map(str::as_bytes)
+        }
+        _ => None,
+    }
 }
 
-/// Append how the number in `word` displays. False for anything else.
-fn push_shown(ctx: &Context, word: Word, out: &mut String) -> bool {
+/// Append how the number in `word` displays.
+fn push_shown(ctx: &Context, word: Word, out: &mut String) {
     match word.tag {
         abi::INT | abi::INT32 => number::push_integer(out, word.bits as i64),
         abi::NUM => number::push_number(out, f64::from_bits(word.bits), ctx.rules().format()),
         abi::FLOAT32 => out.push_str(&number::format_float32(f32::from_bits(word.bits as u32), ctx.rules().format())),
-        _ => return false,
+        _ => unreachable!(),
     }
-    true
 }
 
 struct Show<'a> {
@@ -532,7 +624,10 @@ impl Show<'_> {
             abi::NULL => self.word(abi::ON_NULL, "null"),
             abi::BOOL if v.as_bool() == Some(true) => self.word(abi::ON_TRUE, "true"),
             abi::BOOL => self.word(abi::ON_FALSE, "false"),
-            abi::INT | abi::INT32 | abi::NUM | abi::FLOAT32 => self.put(number_shown(self.ctx, v).unwrap_or_default().as_bytes()),
+            abi::INT | abi::INT32 | abi::NUM | abi::FLOAT32 => {
+                let ctx = self.ctx;
+                ctx.with_number_bytes(v.word(), |bytes| self.put(bytes))
+            }
             abi::NATIVE => {
                 let mut s = spell(self.ctx, abi::ON_FUNCTION, "function");
                 s.extend_from_slice(b": builtin");
@@ -834,10 +929,7 @@ fn text_arg(ctx: &Context, args: &[Value], i: usize) -> Res<Text> {
         return ctx.text_of(&shown).map_or_else(|| ctx.exhausted(), Ok);
     }
     let bytes = ctx.display_bytes(&v, false)?;
-    match Text::new(ctx.rules().units(), &bytes) {
-        Some(t) => Ok(t),
-        None => ctx.exhausted(),
-    }
+    ctx.try_storage(|| Text::new(ctx.rules().units(), &bytes))
 }
 
 /// The text searched for. A regular expression is none, also where other arguments convert.
@@ -934,10 +1026,8 @@ fn quick_text(ctx: &Context, id: Intrinsic, args: &[Value]) -> Option<Res<Value>
                 fill(out);
                 if let Some(v) = Value::short(mode, out) { return Ok(v); }
             }
-            match StrCore::try_filled(bytes.len(), fill) {
-                Some(buffer) => alloc_text(ctx, Text { mode, buffer, symbol: false }),
-                None => ctx.exhausted(),
-            }
+            let buffer = ctx.try_storage(|| StrCore::try_filled(bytes.len(), fill))?;
+            alloc_text(ctx, Text { mode, buffer, symbol: false })
         }),
         I::TextTrim | I::TextTrimStart | I::TextTrimEnd if ends_at(1) => with_unit_bytes(on, mode, |bytes| {
             let (mut from, mut to) = (0, bytes.len());
@@ -991,14 +1081,14 @@ pub(super) fn replace_plain(ctx: &Context, on: &Value, from: &Value, to: &Value,
         let mut hits = Vec::new();
         let mut next = search::find(h, f);
         while let Some(at) = next {
-            if hits.try_reserve(1).is_err() { return Some(ctx.exhausted()); }
+            if let Err(status) = ctx.try_storage(|| hits.try_reserve(1).ok()) { return Some(Err(status)); }
             hits.push(at);
             next = if every { search::find_from(h, f, at + f.len()) } else { None };
         }
         if hits.is_empty() { return Some(Ok(on.clone())); }
         let kept = h.len() - hits.len() * f.len();
         let total = t.len().checked_mul(hits.len())?.checked_add(kept).filter(|&n| n <= ctx.text_budget())?;
-        let buffer = StrCore::try_filled(total, |out| {
+        let buffer = ctx.try_storage(|| StrCore::try_filled(total, |out| {
             let (mut done, mut at) = (0, 0);
             let mut put = |piece: &[u8]| {
                 out[at..at + piece.len()].copy_from_slice(piece);
@@ -1010,11 +1100,8 @@ pub(super) fn replace_plain(ctx: &Context, on: &Value, from: &Value, to: &Value,
                 done = hit + f.len();
             }
             put(&h[done..]);
-        });
-        Some(match buffer {
-            Some(buffer) => alloc_text(ctx, Text { mode, buffer, symbol: false }),
-            None => ctx.exhausted(),
-        })
+        }));
+        Some(buffer.and_then(|buffer| alloc_text(ctx, Text { mode, buffer, symbol: false })))
     }))).flatten().flatten().flatten()
 }
 
@@ -1293,7 +1380,10 @@ fn split(ctx: &Context, args: &[Value]) -> Res<Value> {
         return list(ctx, items);
     }
     let mut spans = Vec::new();
-    if ranges(t.bytes(), sep.bytes(), limit, &mut spans).is_none() { return ctx.exhausted(); }
+    ctx.try_storage(|| {
+        spans.clear();
+        ranges(t.bytes(), sep.bytes(), limit, &mut spans)
+    })?;
     texts(ctx, &t, &spans)
 }
 
@@ -1315,13 +1405,13 @@ fn split_whitespace(ctx: &Context, args: &[Value]) -> Res<Value> {
         let (n, space) = step(i);
         if space { i += n; continue; }
         if spans.len() + 1 == limit {
-            if spans.try_reserve(1).is_err() { return ctx.exhausted(); }
+            ctx.try_storage(|| spans.try_reserve(1).ok())?;
             spans.push((i, bytes.len()));
             break;
         }
         let start = i;
         while i < bytes.len() && !step(i).1 { i += step(i).0; }
-        if spans.try_reserve(1).is_err() { return ctx.exhausted(); }
+        ctx.try_storage(|| spans.try_reserve(1).ok())?;
         spans.push((start, i));
     }
     texts(ctx, &t, &spans)
@@ -1336,13 +1426,13 @@ fn split_lines(ctx: &Context, args: &[Value]) -> Res<Value> {
     while i < bytes.len() {
         let width = match bytes[i] { b'\n' => 1, b'\r' if bytes.get(i + 1) == Some(&b'\n') => 2, b'\r' => 1, _ => 0 };
         if width == 0 { i += 1; continue; }
-        if spans.try_reserve(1).is_err() { return ctx.exhausted(); }
+        ctx.try_storage(|| spans.try_reserve(1).ok())?;
         spans.push((start, if keep { i + width } else { i }));
         i += width;
         start = i;
     }
     if start < bytes.len() {
-        if spans.try_reserve(1).is_err() { return ctx.exhausted(); }
+        ctx.try_storage(|| spans.try_reserve(1).ok())?;
         spans.push((start, bytes.len()));
     }
     texts(ctx, &t, &spans)
@@ -1413,7 +1503,7 @@ fn join(ctx: &Context, args: &[Value]) -> Res<Value> {
         for part in &parts { out.extend_from_slice(part); }
         return make(ctx, &out);
     }
-    let Some(buffer) = crate::string::StrCore::try_concat_n(&parts) else { return ctx.exhausted() };
+    let buffer = ctx.try_storage(|| StrCore::try_concat_n(&parts))?;
     alloc_text(ctx, Text { mode, buffer, symbol: false })
 }
 
@@ -1431,9 +1521,14 @@ fn join_shown(ctx: &Context, all: &[Value], sep: &[u8], mode: u32, empties: bool
         for (i, v) in all.iter().enumerate() {
             if i > 0 && !put(sep) { return None; }
             let done = if number_tag(v.tag()) {
-                shown.clear();
-                push_shown(ctx, v.word(), shown);
-                put(shown.as_bytes())
+                match whole_bytes(ctx, v.word(), &mut IntegerBuffer::default()) {
+                    Some(bytes) => put(bytes),
+                    None => {
+                        shown.clear();
+                        push_shown(ctx, v.word(), shown);
+                        put(shown.as_bytes())
+                    }
+                }
             } else if v.is_empty() {
                 empties
             } else {
@@ -2002,10 +2097,8 @@ fn ascii_escape(bytes: &[u8]) -> Vec<u8> {
 
 fn shorten(ctx: &Context, bytes: &[u8], precision: Option<usize>) -> Res<Vec<u8>> {
     let Some(p) = precision else { return Ok(bytes.to_vec()) };
-    match Text::new(ctx.rules().units(), bytes) {
-        Some(t) => Ok(t.slice(0, p).into_owned()),
-        None => ctx.exhausted(),
-    }
+    let text = ctx.try_storage(|| Text::new(ctx.rules().units(), bytes))?;
+    Ok(text.slice(0, p).into_owned())
 }
 
 fn pad_units(spec: &printf::Spec, mode: u32, body: Vec<u8>) -> Vec<u8> {
@@ -2387,6 +2480,48 @@ mod plain_tests {
         });
         with_names(Rules::default().with(Rules::ADD_TEXT), &[], |ctx| {
             assert!(ctx.join_plain(&ctx.new_text("a").unwrap(), &Value::int(1)).is_none());
+        });
+    }
+
+    #[test]
+    fn joined_numbers_keep_the_spelling_of_the_module() {
+        use abi::NumberFormat::*;
+        for format in [Shortest, Plain, Repr, Invariant, Significant15, Rounded14] {
+            let rules = Rules::new(crate::aot_abi::ZERO_BASED, UTF16, format);
+            with_names(rules, &[], |ctx| {
+                for word in [
+                    Word::int(i64::MIN), Word::int32(-7), Word::num(-0.0), Word::num(0.0),
+                    Word::num(-13.0), Word::num(9_007_199_254_740_992.0), Word::num(9_007_199_254_740_994.0),
+                    Word::num(1.25), Word::float32(-7.5), Word::num(f64::INFINITY), Word::num(f64::NAN),
+                ] {
+                    let mut expected = String::new();
+                    push_shown(ctx, word, &mut expected);
+                    let n = Value::plain(word);
+                    let rendered = ctx.display_text(&n, false).unwrap();
+                    assert_eq!(shown(ctx, &rendered), expected);
+                    let both = ctx.concat(&[ctx.new_text("x").unwrap(), n]).unwrap();
+                    assert_eq!(shown(ctx, &both), format!("x{expected}"));
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn mixed_joins_keep_each_number_and_leave_a_long_end_lazy() {
+        with_names(rules(), &[], |ctx| {
+            let long = "z".repeat(CONS_MIN);
+            let pieces = [
+                ctx.new_text(&long).unwrap(), Value::num(1.25), Value::int(-9), ctx.new_text(" ").unwrap(),
+                Value::num(42.0), Value::num(-0.5), Value::num(-0.0), Value::int(7),
+            ];
+            let joined = ctx.concat(&pieces).unwrap();
+            assert_eq!(joined.with_text(|t| t.buffer.is_cons()), Some(true));
+            assert_eq!(shown(ctx, &joined), format!("{long}1.25-9 42-0.507"));
+            let tail = ctx.concat(&[Value::num(2.5), Value::num(7.0), pieces[0].clone()]).unwrap();
+            assert_eq!(shown(ctx, &tail), format!("2.57{long}"));
+            let short = ctx.concat(&[Value::int(1), ctx.new_text(".").unwrap(), Value::num(25.0)]).unwrap();
+            assert_eq!(short.tag(), abi::SHORT);
+            assert_eq!(shown(ctx, &short), "1.25");
         });
     }
 

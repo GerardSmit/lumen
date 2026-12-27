@@ -13,6 +13,31 @@ use lumen_codegen::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Only use the shape when every kind a table can have agrees, including
+/// the kinds chosen by a hook or by the module's names.
+fn table_answer(kinds: ir::Kinds) -> Option<bool> {
+    const TABLES: ir::Kinds = ir::Kinds::of(&[
+        abi::ON_OBJECT, abi::ON_CLASS, abi::ON_VALUE, abi::ON_OPAQUE, abi::ON_FUNCTION,
+        abi::ON_LIST, abi::ON_TUPLE, abi::ON_MAP, abi::ON_SET, abi::ON_FROZEN_SET,
+    ]);
+    match kinds.0 & TABLES.0 {
+        0 => Some(false),
+        all if all == TABLES.0 => Some(true),
+        _ => None,
+    }
+}
+
+/// Identity can compare values of different numeric kinds and the contents
+/// of distinct objects. An immediate with no other representation rules both out.
+fn word_identity(tags: [Option<u32>; 2], rules: Rules) -> bool {
+    tags.iter().all(|t| matches!(t, Some(abi::INT | abi::INT32))) ||
+        tags.into_iter().flatten().any(|t| match t {
+            abi::NIL | abi::NULL | abi::HOLE | abi::NATIVE | abi::SHORT => true,
+            abi::BOOL => !rules.has(Rules::BOOL_IS_INT) || tags == [Some(abi::BOOL); 2],
+            _ => false,
+        })
+}
+
 /// Bit of a continuation id: an exception is pending at that point.
 const RAISED: u32 = 1 << 31;
 
@@ -165,6 +190,8 @@ struct Lower<'a, 'f, 'p> {
     preheaders: BTreeMap<Node, (Block, usize)>,
     /// See [`LARGE`].
     large: bool,
+    /// Destinations of constructions. A hint for which way to try a store first.
+    instances: BTreeSet<u32>,
     /// Outer module initialization executes once. Its loops and the
     /// numeric callees it invokes still merit a specialized body.
     initializer: bool,
@@ -291,6 +318,7 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
     let rules = build.ir.function_rules(p);
     let uniform_rules = p.code.iter().all(|i| i.rules.is_none_or(|r| r == rules));
     let mut l = Lower {
+        instances: p.code.iter().filter_map(|i| match i.op { Op::Instance { dst, .. } => Some(dst as u32), _ => None }).collect(),
         initializer: p.params == 0 && p.captures == 0 && build.ir.init.contains(&(unit as usize)),
         owners: owners::Owners::of(build.ir, p, &build.types[unit as usize], &ends, alternate.into_iter()),
         limbs: p.code.iter().any(|i| matches!(i.op, Op::Const { value: Const::Big { .. }, .. }
@@ -405,6 +433,7 @@ pub(super) fn quick(build: &mut Build<'_>, sites: &Sites, unit: u32) -> Result<O
     let (ctx, base) = (b.block_params(entry)[0], b.block_params(entry)[1]);
     let rules = build.ir.rules_at(p, first.1);
     let mut l = Lower {
+        instances: BTreeSet::new(),
         initializer: false, owners: owners::Owners::of(build.ir, p, &build.types[unit as usize], &ends, std::iter::empty()), limbs: false,
         uniform_rules: true, streams: BTreeMap::new(), scans: BTreeMap::new(), numeric: BTreeMap::new(),
         build, sites, f: p, pc: first.1, b, refs: Refs::new(), unit, ctx, base, rules, scratch: p.regs as u32, record_base: None,
@@ -1478,7 +1507,7 @@ impl Lower<'_, '_, '_> {
             let is = self.int(u32::from(kinds.has(kind) != negate));
             return self.store_flag(dst, is);
         }
-        if tag.is_some() || self.cold() { return slow(self); }
+        if self.cold() || tag.is_some_and(|t| t != abi::REF) { return slow(self); }
         let set = |of: &dyn Fn(u8) -> bool| {
             TAGS.iter().filter(|&&t| abi::simple_type_kind(t).is_some_and(of)).fold(0, |set, t| set | 1 << t)
         };
@@ -1495,12 +1524,29 @@ impl Lower<'_, '_, '_> {
         };
         let by_tag = kinds.0 & NO_REFERENCE.others().0 == 0;
         let miss = self.b.create_block();
+        let is = test(self, yes);
+        let mut is = if negate { self.b.binary(Bin::Bxor, is, one) } else { is };
         if !by_tag {
             let told = test(self, told);
-            self.check(told, miss);
+            if let Some(answer) = table_answer(kinds) {
+                // A record shape proves this is a table. Its prototype can make it
+                // callable, so only use this when that cannot change the answer.
+                let (other, done) = (self.b.create_block(), self.status_block());
+                self.b.brif(told, done, &[is], other, &[]);
+                self.b.switch_to_block(other);
+                let object = self.object(at, miss);
+                let shape = self.b.load(MemKind::I64, object, abi::RECORD_SHAPE as i32);
+                let none = self.b.iconst(Type::I64, 0);
+                let table = self.b.icmp(IntCC::Ne, shape, none);
+                self.check(table, miss);
+                let value = self.int(u32::from(answer != negate));
+                self.b.jump(done, &[value]);
+                self.b.switch_to_block(done);
+                is = self.b.block_params(done)[0];
+            } else {
+                self.check(told, miss);
+            }
         }
-        let is = test(self, yes);
-        let is = if negate { self.b.binary(Bin::Bxor, is, one) } else { is };
         self.store_flag(dst, is)?;
         if by_tag { Ok(()) } else { self.or(miss, slow) }
     }
@@ -1798,6 +1844,16 @@ impl Lower<'_, '_, '_> {
 
     /// Compare inline when the known tags determine the operation.
     fn compare_known(&mut self, op: Compare, x: u32, y: u32) -> Option<Value> {
+        if op == Compare::Same {
+            let tags = [self.tag_of(x), self.tag_of(y)];
+            if !word_identity(tags, self.rules) { return None; }
+            let (left, right) = (self.bits(MemKind::I64, x), self.bits(MemKind::I64, y));
+            let same = self.b.icmp(IntCC::Eq, left, right);
+            if tags.iter().all(|t| matches!(t, Some(abi::INT | abi::INT32))) { return Some(same); }
+            let (a, b) = (self.tag(x), self.tag(y));
+            let kind = self.b.icmp(IntCC::Eq, a, b);
+            return Some(self.b.binary(Bin::Band, same, kind));
+        }
         let number = op.number()?;
         // An empty operand short-circuits equality before any conversions or hooks.
         if matches!(op, Compare::Eq | Compare::Ne | Compare::Strict) {
@@ -2664,6 +2720,15 @@ impl Lower<'_, '_, '_> {
     fn set_cached(&mut self, src: u32, on: u32, name: u32) -> Result<(), String> {
         if self.cold() { return self.call(Service::SetField, src, on, 0, name); }
         let site = self.build.field_site(self.unit, self.pc);
+        if self.instances.contains(&on) && self.loan(src).is_none() && self.loan(on).is_none() {
+            let miss = self.b.create_block();
+            self.initial_store(src, on, site, miss);
+            return self.or(miss, |l| l.store_cached(src, on, name, site));
+        }
+        self.store_cached(src, on, name, site)
+    }
+
+    fn store_cached(&mut self, src: u32, on: u32, name: u32, site: u32) -> Result<(), String> {
         let slow = self.b.create_block();
         let at = self.cached_slot(on, site, true, slow);
         if self.rules.has(Rules::FIELD_ROLES) || self.tag_of(src).is_some_and(|tag| tag >= abi::BOOL && tag < abi::REF) {
@@ -4091,6 +4156,30 @@ fn wanted(results: &Results) -> (u32, u32) {
 mod tests {
     use super::*;
     use lumen_codegen::{interp::{run, BufferEnv}, Signature};
+
+    #[test]
+    fn a_record_does_not_decide_whether_an_object_is_callable() {
+        let scalar = ir::Kinds::of(&[abi::ON_NIL, abi::ON_TEXT, abi::ON_BIGINT, abi::ON_SYMBOL]);
+        assert_eq!(table_answer(scalar), Some(false));
+        assert_eq!(table_answer(scalar.others()), Some(true));
+        for kind in [abi::ON_FUNCTION, abi::ON_CLASS, abi::ON_VALUE, abi::ON_OBJECT, abi::ON_OPAQUE, abi::ON_LIST] {
+            assert_eq!(table_answer(ir::Kinds::of(&[kind])), None);
+        }
+    }
+
+    #[test]
+    fn only_unambiguous_immediates_decide_identity_against_an_unknown_word() {
+        let rules = Rules::default().with(Rules::BOOL_IS_INT);
+        for tag in [abi::HOLE, abi::NIL, abi::NULL, abi::NATIVE, abi::SHORT] {
+            assert!(word_identity([None, Some(tag)], rules));
+            assert!(word_identity([Some(tag), None], rules));
+        }
+        for tag in [abi::NUM, abi::INT, abi::BOOL, abi::REF, abi::TEXT] {
+            assert!(!word_identity([None, Some(tag)], rules));
+        }
+        assert!(word_identity([Some(abi::INT), Some(abi::INT32)], rules));
+        assert!(!word_identity([Some(abi::NUM); 2], rules));
+    }
 
     #[test]
     fn borrowed_indexed_fields_skip_only_an_empty_arm_on_the_same_receiver() {

@@ -108,32 +108,48 @@ pub(super) fn initialize(api: &Api) {
     });
 }
 
+/// Use the same architecture names for target policy, retaining LLVM's full triple for code generation.
+pub(super) fn architecture(triple: &str) -> &str {
+    match triple.split('-').next().unwrap_or_default() {
+        "arm64" | "arm64e" => "aarch64",
+        // The same instructions, but 32-bit pointers. Keep it out of 64-bit object merging.
+        "arm64_32" => "aarch64_32",
+        arch => arch,
+    }
+}
+
+fn supports_vectors(triple: &str, features: &str) -> bool {
+    let has = |feature| features.split(',').any(|f| f == feature);
+    match architecture(triple) {
+        "x86_64" => !has("-sse") && !has("-sse2") && !has("+soft-float"),
+        "aarch64" | "aarch64_be" | "aarch64_32" => !has("-neon") && !has("-fp-armv8"),
+        "wasm32" | "wasm64" => has("+simd128") && !has("-simd128"),
+        a if a.starts_with("arm") || a.starts_with("thumb") => {
+            has("+neon") && !has("-neon") && !has("+soft-float")
+        }
+        _ => false,
+    }
+}
+
+fn is_little_endian(triple: &str) -> bool {
+    let arch = architecture(triple);
+    matches!(arch, "x86_64" | "i386" | "i586" | "i686" | "aarch64" | "aarch64_32" | "wasm32" | "wasm64" | "riscv32" | "riscv64")
+        || (arch.starts_with("armv") || arch.starts_with("thumbv")) && !arch.ends_with("eb")
+}
+
 impl Module {
     /// Only choose register vectors for a known SIMD target. In particular
     /// ARM VFP alone does not provide NEON. Portable modules stay scalar
     /// until a later target-aware optimizer chooses a vector width.
     pub(super) fn register_vectors(&self) -> bool {
         let Some(triple) = self.target() else { return false };
-        let arch = triple.split('-').next().unwrap_or_default();
         let features = self.tuning.as_ref().and_then(|t| t.features.to_str().ok()).unwrap_or_default();
-        let has = |feature| features.split(',').any(|f| f == feature);
-        match arch {
-            "x86_64" => !has("-sse") && !has("-sse2") && !has("+soft-float"),
-            "aarch64" | "aarch64_be" => !has("-neon") && !has("-fp-armv8"),
-            "wasm32" | "wasm64" => has("+simd128") && !has("-simd128"),
-            a if a.starts_with("arm") || a.starts_with("thumb") => {
-                has("+neon") && !has("-neon") && !has("+soft-float")
-            }
-            _ => false,
-        }
+        supports_vectors(&triple, features)
     }
 
     /// Whether the target is known to keep the low half of an integer first in memory.
     pub fn little_endian(&self) -> bool {
-        let Some(triple) = self.target() else { return false };
-        let arch = triple.split('-').next().unwrap_or_default();
-        ["x86_64", "i386", "i586", "i686", "aarch64", "arm64", "wasm32", "wasm64", "riscv32", "riscv64"].contains(&arch)
-            || (arch.starts_with("armv") || arch.starts_with("thumbv")) && !arch.ends_with("eb")
+        self.target().as_deref().is_some_and(is_little_endian)
     }
 
     /// The architecture, OS and ABI LLVM was built to run on.
@@ -255,5 +271,28 @@ impl Module {
             }
             Ok(self.take_buffer(buf))
         }
+    }
+}
+
+#[test]
+fn target_triples_select_vectors_byte_order_and_object_merging() {
+    for (triple, features, vectors, little, merge) in [
+        ("arm64-apple-darwin24.6.0", "", true, true, false),
+        ("arm64e-apple-ios", "", true, true, false),
+        ("aarch64-apple-macosx", "", true, true, false),
+        ("arm64_32-apple-watchos", "", true, true, false),
+        ("arm64_32-unknown-linux-gnu", "", true, true, false),
+        ("aarch64_32-unknown-linux-gnu", "", true, true, false),
+        ("aarch64-unknown-linux-gnu", "", true, true, true),
+        ("arm64-unknown-linux-gnu", "-neon", false, true, true),
+        ("arm64e-apple-ios", "-fp-armv8", false, true, false),
+        ("aarch64_be-unknown-linux-gnu", "", true, false, false),
+        ("armv7-unknown-linux-gnueabihf", "+vfp2", false, true, false),
+        ("armv7-unknown-linux-gnueabihf", "+neon", true, true, false),
+        ("x86_64-pc-windows-msvc", "", true, true, true),
+    ] {
+        assert_eq!(supports_vectors(triple, features), vectors, "{triple} {features}");
+        assert_eq!(is_little_endian(triple), little, "{triple}");
+        assert_eq!(super::merge::supports(triple), merge, "{triple}");
     }
 }

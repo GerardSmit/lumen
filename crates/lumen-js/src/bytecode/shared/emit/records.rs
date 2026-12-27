@@ -360,13 +360,12 @@ impl RecordKind for Joined {
             return handle_of(Value::Str(text));
         }
         let short = l.joined_often(std::slice::from_raw_parts(words.as_ptr().cast::<PackedValue>(), words.len()));
-        let given = given(words, moved);
         let text = match short {
             Some(text) => {
-                given.for_each(drop);
+                release_joined(words, moved);
                 text
             }
-            None => l.joined(&given.collect::<Vec<_>>()),
+            None => l.joined(&given(words, moved).collect::<Vec<_>>()),
         };
         handle_of(Value::Str(text))
     }
@@ -376,9 +375,46 @@ impl RecordKind for Joined {
     }
 }
 
-/// The text of `words` where the first is a text that they have the only reference to, or the empty
-/// text, and the others are texts and whole numbers: the first one with those behind it. The references
-/// of `moved` are taken over then.
+/// A join that already has its result needs only to release the references it was given.
+///
+/// # Safety
+/// Each set bit names an owned word in `words` that has not been consumed.
+#[inline]
+unsafe fn release_joined(words: &[u64], mut moved: u32) {
+    while moved != 0 {
+        let k = moved.trailing_zeros() as usize;
+        drop(PackedValue::from_bits(words[k]));
+        moved &= moved - 1;
+    }
+}
+
+/// A text or whole number that can follow the accumulator without fixing a seam.
+#[inline]
+fn suffix<'a>(first: &LStr, value: &'a Value, digits: &'a mut IntegerBuffer) -> Option<&'a str> {
+    match value {
+        Value::Str(s) if !LStr::ptr_eq(first, s) && s.len() <= first.len().max(64) && s.as_bytes().first() != Some(&0xF4) => Some(s),
+        Value::Num(n) => digits.exact(*n),
+        _ => None,
+    }
+}
+
+/// Keep the borrowed texts and formatted digits until the entire suffix is known to fit.
+fn extend_many(first: &mut LStr, rest: &[PackedValue]) -> Option<()> {
+    use lumen_vm::bytecode::jit::MOST_VALUES;
+    if rest.len() > MOST_VALUES { return None; }
+    let mut held = [const { None }; MOST_VALUES];
+    let mut digits: [IntegerBuffer; MOST_VALUES] = std::array::from_fn(|_| IntegerBuffer::default());
+    let mut parts = [""; MOST_VALUES];
+    for (k, (slot, buf)) in held.iter_mut().zip(&mut digits).take(rest.len()).enumerate() {
+        let value = slot.insert(rest[k].get());
+        parts[k] = suffix(first, value, buf)?;
+    }
+    first.push_parts(&parts[..rest.len()]);
+    Some(())
+}
+
+/// Join into a transferred text or consume a temporary next to an integer.
+/// On a miss nothing has been changed or consumed.
 ///
 /// # Safety
 /// They are words of live values.
@@ -386,42 +422,81 @@ unsafe fn extended(words: &[u64], moved: u32) -> Option<LStr> {
     let values = std::slice::from_raw_parts(words.as_ptr().cast::<PackedValue>(), words.len());
     let text = |v: &PackedValue| v.handle::<LStr>(PACK_STR);
     let (first, rest) = values.split_first()?;
-    let mut first = text(first)?;
     let is_moved = |k: usize| moved >> k & 1 != 0;
+    if let Some(n) = first.as_num() {
+        let [last] = rest else { return None };
+        if !is_moved(1) { return None; }
+        let last = text(last)?;
+        // A temporary with no other owner cannot be in the cache of repeated joins.
+        if last.strong_count() != 1 { return None; }
+        let made = last.concat_integer(n, false)?;
+        drop(ManuallyDrop::into_inner(last));
+        return Some(made);
+    }
+    let mut first = text(first)?;
     if first.is_empty() {
         let [only] = rest else { return None };
         let only = text(only)?;
+        let made = if is_moved(1) { ManuallyDrop::into_inner(only) } else { LStr::clone(&only) };
         if is_moved(0) {
             drop(ManuallyDrop::into_inner(first));
         }
-        return Some(if is_moved(1) { ManuallyDrop::into_inner(only) } else { LStr::clone(&only) });
+        return Some(made);
     }
     // A long one that is shared stays a part of the new one instead of being copied.
     if !is_moved(0) || first.is_cons() || (first.strong_count() != 1 && first.len() >= lumen_vm::string::CONS_MIN) {
         return None;
     }
-    let joins = |v: &PackedValue| match (text(v), v.as_num()) {
-        // The second half of a pair joins the first in one character.
-        (Some(s), _) => s.len() <= first.len().max(64) && s.as_bytes().first() != Some(&0xF4),
-        (_, Some(n)) => IntegerBuffer::default().exact(n).is_some(),
-        _ => false,
-    };
-    if !rest.iter().all(joins) {
-        return None;
+    if let [only] = rest {
+        let (value, mut digits) = (only.get(), IntegerBuffer::default());
+        let part = suffix(&first, &value, &mut digits)?;
+        first.push(part);
+    } else if let [a, b] = rest {
+        // Keep a short suffix off the general path with room for every operand.
+        let (mut left, mut right) = (IntegerBuffer::default(), IntegerBuffer::default());
+        let (a, b) = (a.get(), b.get());
+        let parts = [suffix(&first, &a, &mut left)?, suffix(&first, &b, &mut right)?];
+        first.push_parts(&parts);
+    } else {
+        extend_many(&mut first, rest)?;
     }
-    for (k, v) in rest.iter().enumerate() {
-        match (text(v), v.as_num()) {
-            (Some(s), _) => {
-                first.push(&s);
-                if is_moved(k + 1) {
-                    drop(ManuallyDrop::into_inner(s));
+    release_joined(&words[1..], moved >> 1);
+    Some(ManuallyDrop::into_inner(first))
+}
+
+#[test]
+fn joins_consume_only_transferred_references_even_for_aliases() {
+    let mut engine = crate::Engine::new();
+    let root = LStr::from("abcdefgh".repeat(48).as_str());
+    let part = root.sub(&root.as_str()[8..48]);
+    let other = root.sub(&root.as_str()[16..56]);
+    assert!(part.is_view() && other.is_view());
+    let counts = || [root.strong_count(), part.strong_count(), other.strong_count()];
+    let before = counts();
+    for inputs in [&[&part, &part][..], &[&root, &part], &[&part, &root], &[&part, &other, &other]] {
+        let expected = inputs.iter().map(|s| s.as_str()).collect::<String>();
+        for moved in 0..1u32 << inputs.len() {
+            let words: Vec<_> = inputs.iter().enumerate().map(|(k, &s)| {
+                let word = PackedValue::pack(Value::Str(s.clone()));
+                let bits = word.bits();
+                if moved & (1 << k) != 0 {
+                    std::mem::forget(word);
                 }
-            }
-            (_, Some(n)) => first.push(IntegerBuffer::default().exact(n).unwrap_or_default()),
-            _ => {}
+                bits
+            }).collect();
+            // SAFETY: JsLang is transparent over the engine's interpreter. Each moved word owns
+            // a clone and the other words borrow the live inputs. The result owns one handle.
+            let result = unsafe {
+                let lang = std::ptr::from_mut(&mut *engine.interp).cast();
+                PackedValue::from_bits(PACK_STR | Joined.words(lang, &words, moved)).into_value()
+            };
+            let Value::Str(text) = result else { panic!("expected a string") };
+            assert_eq!(text.as_str(), expected);
+            drop(text);
+            // These joins exceed the short-text cache limit.
+            assert_eq!(counts(), before, "moved mask {moved:b}");
         }
     }
-    Some(ManuallyDrop::into_inner(first))
 }
 
 /// What the leaf of an instruction may write when it only makes a record or a list, starts a loop or

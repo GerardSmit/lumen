@@ -420,13 +420,12 @@ impl Context {
     }
 
     /// Make room for restoring a parked fiber, leaving the fiber untouched.
-    fn reserve_resume(&self, fiber: &Value) -> Res<()> {
+    #[inline]
+    fn reserve_resume(&self, words: usize, acts: usize) -> Res<()> {
         let st = self.state();
-        let need = with_fiber(fiber, |f| f.co.frame().map(|p| (p.words.len(), p.acts.len()))).flatten();
-        let Some((words, acts)) = need else { return Ok(()) };
         if st.top().saturating_add(words) > st.stack.len() { return self.raise(abi::STACK_LIMIT); }
-        let reserved = st.activations.borrow_mut().try_reserve(acts);
-        if reserved { Ok(()) } else { self.exhausted() }
+        if st.activations.has_room(acts) { return Ok(()); }
+        st.activations.borrow_mut().grow(acts, Some(self))
     }
 
     /// Move a parked fiber's words and activations back to the current top. Their storage stays for
@@ -440,18 +439,23 @@ impl Context {
             drop(unsafe { mem::replace(&mut *st.stack[start + i].get(), v) });
         }
         st.set_top(start + count);
-        for a in &mut parked.acts { a.base += start as u32; }
-        st.activations.borrow_mut().extend(parked.acts.drain(..));
+        // reserve_resume made room before taking the parked frame. A delegate
+        // can also return to a frame just parked at this very depth.
+        let mut records = st.activations.borrow_mut();
+        for mut a in parked.acts.drain(..) {
+            a.base += start as u32;
+            records.push_reserved(a);
+        }
     }
 
     /// Move the activations above `depth` and the words above `start` into `parked`.
     fn park_out(&self, parked: &mut Parked, depth: usize, start: usize, pcs: Vec<u32>, call_site: bool) -> Res<()> {
         let st = self.state();
         let top = st.top();
-        let count = st.activations.borrow().len().saturating_sub(depth);
         let Parked { mut acts, mut words, .. } = mem::take(parked);
         reserve(self, &mut words, top.saturating_sub(start))?;
-        reserve(self, &mut acts, count)?;
+        // run_body checked that there is exactly one continuation per activation.
+        reserve(self, &mut acts, pcs.len())?;
         for i in start..top {
             // SAFETY: as in `clear_to`.
             words.push(unsafe { mem::replace(&mut *st.stack[i].get(), Value::NIL) });
@@ -516,7 +520,7 @@ impl Context {
     fn run_body(&self, kind: u32, parked: &mut Parked, start: Option<(Value, Vec<Value>)>, input: Input) -> Run {
         let st = self.state();
         let sched = &st.fibers;
-        let depth = st.activations.borrow().len();
+        let depth = st.activations.depth();
         let base = st.top();
         sched.pcs.borrow_mut().clear();
         sched.awaiting.set(false);
@@ -538,15 +542,15 @@ impl Context {
             }
             Err(SUSPENDED) => {
                 let mut fresh = sched.pcs.borrow_mut();
-                if pcs.try_reserve(fresh.len()).is_err() {
+                if let Err(status) = reserve(self, &mut pcs, fresh.len()) {
                     drop(fresh);
                     self.reset_stack(depth, base);
-                    return Run::Failed(self.fail(RESOURCE, ALLOCATION));
+                    return Run::Failed(status);
                 }
                 pcs.extend(fresh.drain(..).rev());
                 drop(fresh);
                 let parked_at_call = !sched.service.get();
-                let count = st.activations.borrow().len().saturating_sub(depth);
+                let count = st.activations.depth().saturating_sub(depth);
                 if pcs.len() != count {
                     self.reset_stack(depth, base);
                     return Run::Failed(self.fail(EXCEPTION, abi::MALFORMED));
@@ -721,16 +725,21 @@ impl Context {
     /// error as the only value, or CLOSE with the value to finish with.
     /// An escaped error is pending in the context as `Err(EXCEPTION)`.
     pub(super) fn resume_fiber(&self, fiber: &Value, op: u32, values: Vec<Value>) -> Res<Resumption> {
-        let Some((kind, running, done)) = with_fiber(fiber, |f| (f.kind, f.co.running(), f.co.done())) else {
+        // Read the sizes with the state, then release the payload before any
+        // reservation that could collect. Only begin after all reservations succeed.
+        let Some((kind, running, done, need)) = with_fiber(fiber, |f| {
+            let need = f.co.frame().map(|p| (p.words.len(), p.acts.len()));
+            (f.kind, f.co.running(), f.co.done(), need)
+        }) else {
             return self.raise(TYPE);
         };
         if kind == SIGNAL { return self.raise(FRAME_STATE); }
         if running { return self.detail(FRAME_STATE, "cannot resume non-suspended coroutine"); }
         if done { return self.resume_finished(fiber, kind, op, values); }
-        self.reserve_resume(fiber)?;
+        if let Some((words, acts)) = need { self.reserve_resume(words, acts)?; }
         let sched = &self.state().fibers;
         let mut current = sched.current.borrow_mut();
-        if current.try_reserve(1).is_err() { drop(current); return self.exhausted(); }
+        reserve(self, &mut current, 1)?;
         current.push(fiber.clone());
         drop(current);
         let blocked = sched.blocked.replace(0);
@@ -742,7 +751,7 @@ impl Context {
     }
 
     fn resume_inner(&self, fiber: &Value, kind: u32, op: u32, values: Vec<Value>) -> Res<Resumption> {
-        let Some(Some((mut parked, fresh))) = with_fiber(fiber, |f| f.co.begin()) else {
+        let Some((Some((mut parked, fresh)), delegating)) = with_fiber(fiber, |f| (f.co.begin(), !f.delegate.is_nil())) else {
             return self.raise(FRAME_STATE);
         };
         let mut start = None;
@@ -770,7 +779,6 @@ impl Context {
                 let old = with_fiber(fiber, |f| mem::replace(&mut f.close_value, first(values.clone())));
                 drop(old);
             }
-            let delegating = with_fiber(fiber, |f| !f.delegate.is_nil()).unwrap_or(false);
             if delegating { fwd = Some((op, values)); } else { input = self.input_of(op, values); }
         }
         loop {
@@ -2004,6 +2012,45 @@ mod tests {
             assert!(spare.borrow().is_empty() && spare.borrow().capacity() >= 4);
             ctx.keep_values(Vec::with_capacity(64));
             assert!(spare.borrow().capacity() < 64);
+        });
+    }
+
+    #[test]
+    fn parked_calls_reuse_room_above_a_caller() {
+        crate::managed::dynamic::image::tests::with_module(|ctx| {
+            let st = ctx.state();
+            let call = |base| Activation {
+                function: Value::NIL, target: Value::NIL, base, varargs: 0, given: 0, info: 0, site: [0; 2],
+            };
+            let outer = st.top();
+            st.activations.borrow_mut().push_with_retry(ctx, call(outer as u32)).unwrap();
+            let start = outer + 1;
+            st.set_top(start);
+            let held = ctx.new_list(abi::LIST, Vec::new()).unwrap();
+            let mut parked = Parked {
+                acts: vec![call(0), call(1)], words: vec![held.clone(), Value::int(42)],
+                pcs: vec![3, 5], call_site: false,
+            };
+            ctx.reserve_resume(parked.words.len(), parked.acts.len()).unwrap();
+            for _ in 0..2 {
+                let caller = st.activations.borrow();
+                // A capacity hit only reads the header, even with live records.
+                ctx.reserve_resume(parked.words.len(), parked.acts.len()).unwrap();
+                let depth = caller.len();
+                drop(caller);
+                let pcs = mem::take(&mut parked.pcs);
+                ctx.restore(&mut parked);
+                assert_eq!(st.top(), start + 2);
+                assert_eq!(st.activations.borrow()[depth + 1].base, start as u32 + 1);
+                ctx.park_out(&mut parked, depth, start, pcs, false).unwrap();
+                assert_eq!(st.top(), start);
+                assert_eq!(st.activations.depth(), 1);
+                assert_eq!(parked.acts[1].base, 1);
+                assert!(parked.words[0].same(&held));
+                assert_eq!(parked.words[1].as_index(), Some(42));
+            }
+            st.activations.borrow_mut().pop().unwrap();
+            st.set_top(outer);
         });
     }
 

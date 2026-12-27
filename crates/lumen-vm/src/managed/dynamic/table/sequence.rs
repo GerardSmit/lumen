@@ -55,7 +55,7 @@ impl Context {
             let (from, to) = slice_bounds(len as i64, start, stop, step);
             let count = slice_count(from, to, step);
             let mut out = Vec::new();
-            if out.try_reserve_exact(count).is_err() { return self.exhausted(); }
+            self.try_storage(|| out.try_reserve_exact(count).ok())?;
             let mut at = from;
             for _ in 0..count {
                 out.push(self.with_frozen(on, |b| b.get(at as usize).copied()).flatten().unwrap_or(0));
@@ -70,7 +70,7 @@ impl Context {
             if count == 0 { return self.text_slice(on, 0, 0); }
             if step == 1 { return self.text_slice(on, from as usize, to as usize); }
             let mut parts = Vec::new();
-            if parts.try_reserve_exact(count).is_err() { return self.exhausted(); }
+            self.try_storage(|| parts.try_reserve_exact(count).ok())?;
             let mut at = from;
             for _ in 0..count {
                 parts.push(self.text_at(on, at as usize)?);
@@ -78,16 +78,21 @@ impl Context {
             }
             return self.concat(&parts);
         }
-        let Some((kind, _)) = self.t_shape(on) else {
+        let Some((kind, len)) = on.read_table(|t| (t.kind, t.items.len())) else {
             if on.tag() <= abi::HOLE && self.rules().has(Rules::NIL_IS_EMPTY) { return self.new_list(abi::LIST, Vec::new()); }
             return self.raise(abi::TYPE);
         };
         if !matches!(kind, abi::LIST | abi::TUPLE) { return self.raise(abi::TYPE); }
-        let picked = on.with_table(|t| {
-            let (from, to) = slice_bounds(t.items.len() as i64, start, stop, step);
-            let count = slice_count(from, to, step);
-            let mut out = Vec::new();
-            if out.try_reserve_exact(count).is_err() { return Err(()); }
+        // Reserve between the two reads so a retry can collect. Weak sweeping
+        // can leave holes but preserves the length and indices.
+        let (from, to) = slice_bounds(len as i64, start, stop, step);
+        let count = slice_count(from, to, step);
+        let mut out = Vec::new();
+        self.try_storage(|| out.try_reserve_exact(count).ok())?;
+        let picked = on.read_table(|t| {
+            if step == 1 {
+                return super::super::library::append_reserved(&mut out, &t.items[from as usize..to.max(from) as usize], true);
+            }
             let mut at = from;
             for _ in 0..count {
                 out.push(match t.items.get(at as usize) {
@@ -96,11 +101,9 @@ impl Context {
                 });
                 at += step;
             }
-            Ok(out)
         });
         match picked {
-            Some(Ok(items)) => self.new_list(kind, items),
-            Some(Err(())) => self.exhausted(),
+            Some(()) => self.new_list(kind, out),
             None => self.raise(abi::TYPE),
         }
     }
@@ -147,14 +150,8 @@ impl Context {
         let Some((kind, locked)) = self.t_shape(on) else { return self.raise(abi::TYPE) };
         if locked { return self.raise(abi::TYPE); }
         match kind {
-            abi::LIST => {
-                let stored = on.with_table(|t| {
-                    if t.items.try_reserve(values.len()).is_err() { return false; }
-                    t.items.extend(values);
-                    true
-                });
-                if stored == Some(true) { Ok(()) } else { self.exhausted() }
-            }
+            abi::LIST => on.with_elements(|_| true, |items| super::super::library::append_owned(self, items, values))
+                .unwrap_or_else(|| self.exhausted()),
             abi::SET => {
                 for v in values { self.raw_set(on, v, Value::bool(true))?; }
                 Ok(())
@@ -241,7 +238,7 @@ impl Context {
         let Ok(count) = usize::try_from(count) else { return self.raise(abi::BOUNDS) };
         if count > MAX_ELEMENTS { return self.exhausted(); }
         let mut items = Vec::new();
-        if items.try_reserve_exact(count).is_err() { return self.exhausted(); }
+        self.try_storage(|| items.try_reserve_exact(count).ok())?;
         for _ in 0..count { items.push(self.t_copy_value(element, 0)?); }
         self.new_list(kind, items)
     }
@@ -293,6 +290,47 @@ mod tests {
     }
 
     #[test]
+    fn an_empty_list_takes_the_buffer_and_slices_are_independent() {
+        crate::managed::dynamic::image::tests::with_module(|ctx| {
+            let list = ctx.new_list(abi::LIST, Vec::new()).unwrap();
+            let items: Vec<_> = (0..40).map(Value::int).collect();
+            let storage = items.as_ptr();
+            ctx.t_append(&list, items).unwrap();
+            assert_eq!(list.read_table(|t| t.items.as_ptr()), Some(storage));
+            assert_eq!(list.read_table(|t| t.direct.data), Some(storage as usize as u64));
+            let part = ctx.t_slice(&list, Some(2), Some(-2), 1).unwrap();
+            let empty = ctx.t_slice(&list, Some(20), Some(10), 1).unwrap();
+            assert_eq!(empty.read_table(|t| t.items.len()), Some(0));
+            list.with_table(|t| t.items[2] = Value::HOLE);
+            assert_eq!(part.read_table(|t| (t.items.len(), t.items[0].as_index())), Some((36, Some(2))));
+            let again = ctx.t_slice(&list, Some(2), Some(-2), 1).unwrap();
+            assert_eq!(again.read_table(|t| t.items[0].is_nil()), Some(true));
+            ctx.t_extend(&list, &list).unwrap();
+            assert_eq!(list.read_table(|t| (t.items.len(), t.items[42].is_nil(), t.items[79].as_index())), Some((80, true, Some(39))));
+        });
+    }
+
+    #[test]
+    fn a_strided_slice_keeps_its_values_across_collection() {
+        crate::managed::dynamic::image::tests::with_module(|ctx| {
+            let held = ctx.new_list(abi::LIST, Vec::new()).unwrap();
+            let source = ctx.new_list(abi::LIST, vec![
+                held.clone(), Value::NIL, Value::HOLE, Value::NIL, Value::int(7),
+            ]).unwrap();
+            let live = ctx.heap.live_objects();
+            let cycle = ctx.new_list(abi::LIST, vec![Value::NIL]).unwrap();
+            ctx.raw_set(&cycle, Value::int(0), cycle.clone()).unwrap();
+            drop(cycle);
+            ctx.heap.set_due(0);
+            let part = ctx.t_slice(&source, None, None, -2).unwrap();
+            assert_eq!(ctx.heap.live_objects(), live + 1);
+            assert_eq!(part.read_table(|t| {
+                t.items.len() == 3 && t.items[0].as_index() == Some(7) && t.items[1].is_nil() && t.items[2].same(&held)
+            }), Some(true));
+        });
+    }
+
+    #[test]
     fn slices_clamp_like_ranges() {
         assert_eq!(slice_bounds(5, Some(-2), None, 1), (3, 5));
         assert_eq!(slice_bounds(5, Some(10), Some(-10), 1), (5, 0));
@@ -308,7 +346,7 @@ impl Context {
     /// `on[start:stop:step] = values` for changeable bytes.
     fn t_set_byte_slice(&self, on: &Value, values: Vec<Value>, start: Option<i64>, stop: Option<i64>, step: i64) -> Res<()> {
         let mut bytes = Vec::new();
-        if bytes.try_reserve_exact(values.len()).is_err() { return self.exhausted(); }
+        self.try_storage(|| bytes.try_reserve_exact(values.len()).ok())?;
         for v in &values {
             let Some(n) = v.as_index() else { return self.raise(abi::TYPE) };
             let Ok(b) = u8::try_from(n) else { return self.detail(abi::DOMAIN, "byte must be in range(0, 256)") };

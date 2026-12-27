@@ -543,7 +543,7 @@ fn key_hash(key: &Value) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{CollectionData, key_hash};
+    use super::{CollectionData, CollectionKind, PackedValue, key_hash};
     use crate::fasthash::tests::{OldFx, old_colliding_keys};
     use crate::value::{Object, Value};
     use std::hash::{Hash, Hasher};
@@ -633,6 +633,70 @@ mod tests {
         assert!(data.remove(&other_nan));
         assert!(data.remove(&Value::Num(-0.0)));
         assert_eq!(data.len(), 0);
+    }
+
+    #[test]
+    fn integer_probes_agree_with_hashing_through_gaps_and_reordering() {
+        fn check(data: &CollectionData, n: f64) {
+            let key = Value::Num(n);
+            let packed = PackedValue::pack(key.clone());
+            let full = data.word_at(&packed);
+            if let Some(near) = data.word_near(data.has_values(), &packed) {
+                assert_eq!(near, full, "key {n}");
+            }
+            assert_eq!(data.contains(&key), full.is_some(), "key {n}");
+            assert_eq!(data.lookup(&key).map(|v| PackedValue::pack(v).bits()), full, "key {n}");
+        }
+        for kind in [CollectionKind::Set, CollectionKind::Map] {
+            let mut data = CollectionData::new(kind);
+            for base in [0, 27, u32::MAX - 63] {
+                let key = |k: u32| Value::Num(f64::from(base + k));
+                for k in 0..64 {
+                    let at = if kind == CollectionKind::Set { (k * 17) % 64 } else { k };
+                    data.insert(key(at), Value::Num(f64::from(k)));
+                }
+                for k in 0..64 {
+                    let packed = PackedValue::pack(key(k));
+                    assert!(matches!(data.word_near(data.has_values(), &packed), Some(Some(_))));
+                    assert!(data.put(&key(k), &Value::Num(-1.0)));
+                    check(&data, f64::from(base + k));
+                }
+                assert_eq!(data.len(), 64);
+                for n in [-0.0, -1.0, 0.25, f64::NAN, f64::INFINITY, f64::from(u32::MAX) + 1.0] {
+                    check(&data, n);
+                }
+                for k in (0..64).step_by(2) { assert!(data.remove(&key(k))); }
+                data.reserve(512);
+                for k in 0..64 { check(&data, f64::from(base + k)); }
+                for k in (0..64).step_by(2).rev() { assert!(data.put(&key(k), &Value::Num(9.0))); }
+                for k in 0..64 { check(&data, f64::from(base + k)); }
+                assert!(data.remove(&key(5)));
+                data.insert(Value::str("five"), Value::Null);
+                check(&data, f64::from(base + 5));
+                assert!(data.put(&Value::Num(1.25), &Value::Null));
+                check(&data, 1.25);
+                data.clear();
+                check(&data, f64::from(base));
+            }
+        }
+    }
+
+    #[test]
+    fn integer_slot_updates_keep_the_release_guard_and_set_key() {
+        let mut map = CollectionData::new(CollectionKind::Map);
+        let object = Object::new(None);
+        map.insert(Value::Num(12.0), Value::Obj(object.clone()));
+        assert!(!map.put(&Value::Num(12.0), &Value::Null));
+        assert_eq!(crate::value::Gc::strong_count(&object), 2);
+        map.insert(Value::Num(12.0), Value::Null);
+        assert_eq!(crate::value::Gc::strong_count(&object), 1);
+        let mut set = CollectionData::new(CollectionKind::Set);
+        for n in [1.0, -0.0, 0.0, 1.0] { assert!(set.put(&Value::Num(n), &Value::Undefined)); }
+        assert_eq!(set.len(), 2);
+        let (key, value) = set.iter().nth(1).unwrap();
+        assert_eq!((key.bits(), value.bits()), (0, 0));
+        set.insert(Value::Num(f64::from(u32::MAX)), Value::Undefined);
+        assert!(!set.contains(&Value::Num(2.0)));
     }
 
     #[test]

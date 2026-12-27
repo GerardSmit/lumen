@@ -362,6 +362,11 @@ impl<T> GcBox<T> {
         self.borrow.set(b | BORROW_MUT);
         Ok(RefMut(self))
     }
+    /// Tracing needs shared access and sweeping a weak holder can need exclusive access.
+    #[cfg(any(feature = "aot-array", feature = "aot-record", feature = "aot-string", feature = "aot-table"))]
+    pub(crate) fn is_borrowed(&self) -> bool {
+        self.borrow.get() & !KEPT != 0
+    }
     #[inline]
     #[track_caller]
     pub fn borrow_mut(&self) -> RefMut<'_, T> {
@@ -1408,9 +1413,8 @@ impl RealmCounters {
     /// How many objects are alive.
     #[inline(always)]
     pub fn live(&self) -> i64 {
-        self.due.get() - self.left.get()
+        self.due.get() - self.left()
     }
-    #[cfg(feature = "hosted")]
     #[inline(always)]
     pub(crate) fn left(&self) -> i64 {
         self.left.get()
@@ -1419,7 +1423,7 @@ impl RealmCounters {
     fn add_live(&self, more: i64) {
         self.left.set(self.left.get() - more);
     }
-    #[cfg(feature = "hosted")]
+    #[cfg(any(feature = "hosted", feature = "aot-managed"))]
     fn set_due(&self, due: i64) {
         self.left.set(due - self.live());
         self.due.set(due);
@@ -1604,7 +1608,7 @@ impl<T: GcPayload> Heap<T> {
         self.counters.due.get()
     }
 
-    #[cfg(feature = "hosted")]
+    #[cfg(any(feature = "hosted", feature = "aot-managed"))]
     pub(crate) fn set_due(&self, live: i64) {
         self.counters.set_due(live);
     }
@@ -1670,7 +1674,12 @@ impl<T: GcPayload> Heap<T> {
         if PROFILE == Profile::Standard {
             return self.trim_hosted();
         }
-        self.slab.trim_total(SPARE_CHUNKS);
+        self.trim_spares(SPARE_CHUNKS);
+    }
+
+    /// Bound empty chunks across all slot classes together.
+    pub(crate) fn trim_spares(&self, keep: usize) {
+        self.slab.trim_total(keep);
         self.counters.note_chunks(self.slab.chunk_count());
     }
 

@@ -23,7 +23,7 @@ pub enum Cursor {
     TypedValues { source: Value, next: usize },
     /// The array part, then the hashed entries, of a table.
     Entries { source: Value, array: usize, cursor: u64, mode: Mode, size: usize },
-    /// The units of a text.
+    /// Positions in text units, or bytes for a value walk of ordinary text.
     Units { source: Value, next: usize, total: usize, mode: Mode },
     /// The positions of a list as the language counts them, holes too, or with `pairs` those and the elements.
     Indexed { source: Value, next: usize, pairs: bool },
@@ -217,19 +217,19 @@ impl Context {
 
     pub(super) fn t_tuple(&self, values: &[Value]) -> Res<Value> {
         let mut items = Vec::new();
-        if items.try_reserve_exact(values.len()).is_err() { return self.exhausted(); }
+        self.try_storage(|| items.try_reserve_exact(values.len()).ok())?;
         items.extend(values.iter().cloned());
         self.new_list(abi::TUPLE, items)
     }
 
     /// A pair that reaches the program whole. A language whose iterators answer with records has no
     /// tuples: its pairs are ordinary lists.
-    fn t_whole_pair(&self, key: Value, value: Value) -> Res<Value> {
-        if !self.rules().has(Rules::ITERATOR_RECORDS) { return self.t_tuple(&[key, value]); }
+    pub(in crate::managed::dynamic) fn t_whole_pair(&self, key: Value, value: Value) -> Res<Value> {
+        let pair = if self.rules().has(Rules::ITERATOR_RECORDS) { abi::LIST } else { abi::TUPLE };
         let mut items = Vec::new();
-        if items.try_reserve_exact(2).is_err() { return self.exhausted(); }
+        self.try_storage(|| items.try_reserve_exact(2).ok())?;
         items.extend([key, value]);
-        self.new_list(abi::LIST, items)
+        self.new_list(pair, items)
     }
 
     fn t_mode(&self, kind: u32, mode: u32) -> Mode {
@@ -356,7 +356,8 @@ impl Context {
         if let Some(items) = self.frozen_items(v) { return self.iterate(&items?, mode); }
         if v.is_text() {
             let mode = self.t_mode(abi::SET, mode);
-            return self.t_new_cursor(Cursor::Units { source: v.clone(), next: 0, total: self.text_units(v), mode });
+            let total = if mode == Mode::Values { self.text_walk_end(v) } else { self.text_units(v) };
+            return self.t_new_cursor(Cursor::Units { source: v.clone(), next: 0, total, mode });
         }
         if !rules.has(Rules::ITERABLES_ONLY) && self.t_is_function(v) {
             return self.t_new_cursor(Cursor::Driven { function: v.clone(), state: Value::NIL, control: Value::NIL });
@@ -568,20 +569,7 @@ impl Context {
                 || !t.keys.is_nil() || !t.items.is_empty() { return None; }
             let f = t.fixed.as_ref()?;
             if !f.shape.grows() || f.slots.is_empty() || f.slots.iter().any(|v| v.tag() == abi::HOLE) { return None; }
-            let ordinary = match f.shape.spreads.get() {
-                Some(known) => known,
-                None => {
-                    let mut all = true;
-                    for key in &f.shape.names {
-                        let text = self.text_of(key)?;
-                        all &= text.bytes().first() != Some(&0) && index_of(text.bytes()).is_none()
-                            && !super::super::text::is_symbol(key);
-                    }
-                    f.shape.spreads.set(Some(all));
-                    all
-                }
-            };
-            if !ordinary { return None; }
+            if !f.shape.ordinary_names() { return None; }
             Some((f.shape.clone(), f.slots.len()))
         }).flatten();
         let Some((shape, count)) = copied else { return false };
@@ -943,22 +931,17 @@ impl Context {
                     return Ok(None);
                 }
                 let i = *next;
-                if *mode == Mode::Values && self.rules().units() == crate::aot_abi::UTF16 && i + 1 < *total {
-                    if let Some(t) = self.text_of(source) {
-                        let (high, low) = (u32::from(t.at(i)), u32::from(t.at(i + 1)));
-                        if (0xD800..0xDC00).contains(&high) && (0xDC00..0xE000).contains(&low) {
-                            *next += 2;
-                            return Ok(Some(Yield::One(self.text_slice(source, i, i + 2)?)));
-                        }
+                let item = match *mode {
+                    Mode::Values => {
+                        let (value, after) = self.text_walk_next(source, i, *total)?;
+                        *next = after;
+                        return Ok(Some(Yield::One(value)));
                     }
-                }
-                let unit = self.text_at(source, i)?;
-                *next += 1;
-                Ok(Some(match *mode {
-                    Mode::Values => Yield::One(unit),
                     Mode::Keys => Yield::One(Value::int(i as i64 + base)),
-                    Mode::Pairs => Yield::Pair(Value::int(i as i64 + base), unit),
-                }))
+                    Mode::Pairs => Yield::Pair(Value::int(i as i64 + base), self.text_at(source, i)?),
+                };
+                *next += 1;
+                Ok(Some(item))
             }
             // Both advance in place until the first exhausted step.
             Cursor::Range { .. } | Cursor::Buffer { .. } => {
@@ -1216,16 +1199,9 @@ impl Context {
                 if !matches!(t.kind, abi::LIST | abi::TUPLE) { return None; }
                 // Reading a hole can run a function that changes the list.
                 if sparse && t.items.iter().any(|x| x.tag() == abi::HOLE) { return None; }
-                let mut out = Vec::new();
-                if out.try_reserve_exact(t.items.len()).is_err() { return Some(Err(())); }
-                out.extend(t.items.iter().map(|x| if x.tag() == abi::HOLE { Value::NIL } else { x.clone() }));
-                Some(Ok(out))
+                Some(super::super::library::filled(self, &t.items))
             }).flatten();
-            match direct {
-                Some(Ok(out)) => return Ok((out, None)),
-                Some(Err(())) => return self.exhausted(),
-                None => {}
-            }
+            if let Some(items) = direct { return Ok((items?, None)); }
         }
         let it = self.iterate(v, 3)?;
         let mut out = Vec::new();
@@ -1295,7 +1271,7 @@ pub(super) fn index_of(bytes: &[u8]) -> Option<u32> {
 }
 
 fn reserve_keys(ctx: &Context, out: &mut Vec<Value>, n: usize) -> Res<()> {
-    if out.try_reserve_exact(n).is_err() { return ctx.exhausted(); }
+    ctx.try_storage(|| out.try_reserve_exact(n).ok())?;
     Ok(())
 }
 
@@ -1329,6 +1305,50 @@ mod tests {
         let map = ctx.new_list(kind, Vec::new()).unwrap();
         for k in keys { ctx.raw_set(&map, Value::int(k * 7 + 1000), Value::int(k)).unwrap(); }
         map
+    }
+
+    #[test]
+    fn text_values_walk_characters_while_keys_and_pairs_count_units() {
+        use crate::aot_abi::{BYTES, CODE_POINTS, UTF16, ZERO_BASED};
+        for mode in [BYTES, UTF16, CODE_POINTS] {
+            let rules = Rules::new(ZERO_BASED, mode, abi::NumberFormat::Shortest);
+            with_names(rules, &[], |ctx| {
+                let text = |s: &str| ctx.new_text(s).unwrap();
+                let check = |source: &Value, expected: &[Value]| {
+                    let values = ctx.iterate(source, 0).unwrap();
+                    for item in expected {
+                        assert!(ctx.identical(&ctx.advance(&values).unwrap().unwrap(), item));
+                    }
+                    assert!(ctx.advance(&values).unwrap().is_none());
+                    let keys = ctx.iterate(source, 1).unwrap();
+                    let pairs = ctx.iterate(source, 2).unwrap();
+                    for i in 0..ctx.text_units(source) {
+                        assert_eq!(ctx.advance(&keys).unwrap().unwrap().as_index(), Some(i as i64));
+                        let Some(Yield::Pair(key, value)) = ctx.t_step_any(&pairs).unwrap() else { panic!() };
+                        assert_eq!(key.as_index(), Some(i as i64));
+                        assert!(ctx.identical(&value, &ctx.text_slice(source, i, i + 1).unwrap()));
+                    }
+                    assert!(ctx.advance(&keys).unwrap().is_none());
+                    assert!(ctx.t_step_any(&pairs).unwrap().is_none());
+                };
+                check(&text(""), &[]);
+                check(&text("ab"), &[text("a"), text("b")]);
+                if mode == BYTES {
+                    let raw = [0xff, 0, 0x80, b'x'];
+                    check(&ctx.new_bytes(&raw).unwrap(), &raw.map(|b| ctx.new_bytes(&[b]).unwrap()));
+                    return;
+                }
+                let tail = "é\u{1f642}\u{10f000}\u{10ffff}z";
+                let prefix = "a".repeat(300);
+                let joined = ctx.concat(&[text(&prefix), text(tail)]).unwrap();
+                let expected: Vec<_> = prefix.chars().chain(tail.chars()).map(|c| text(c.encode_utf8(&mut [0; 4]))).collect();
+                check(&joined, &expected);
+                if mode == UTF16 {
+                    let high = ctx.text_slice(&text("\u{1f642}"), 0, 1).unwrap();
+                    check(&ctx.concat(&[high.clone(), text("a")]).unwrap(), &[high, text("a")]);
+                }
+            });
+        }
     }
 
     #[test]

@@ -112,10 +112,10 @@ def main():
     parser.add_argument("--reference-timeout", type=int, default=120, help="seconds per Node or C run")
     parser.add_argument("--compile-timeout", type=int, default=180, help="seconds per tool invocation")
     parser.add_argument("--llvm-opt", choices=("speed", "size", "none"), default="speed")
-    parser.add_argument("--slab-chunks", type=int, default=256, help="runtime slab limit in chunks")
+    parser.add_argument("--slab-chunks", type=int, help="override the hosted driver's slab limit in chunks")
     parser.add_argument("--filter", nargs="+", default=[], help="case names or prefixes")
     args = parser.parse_args()
-    if not 0 < args.slab_chunks < 2**32:
+    if args.slab_chunks is not None and not 0 < args.slab_chunks < 2**32:
         parser.error("--slab-chunks must be a positive uint32")
     cases = sorted(path.parent for path in args.corpus.resolve().glob("*/Program.cs"))
     cases = [case for case in cases if not args.filter or case.name.startswith(tuple(args.filter))]
@@ -136,7 +136,7 @@ def main():
                 parser.error(f"{tool} is required")
         if not args.lumen.is_file() or not args.archive.is_file():
             parser.error("--lumen and --archive must be files")
-        defines = () if args.slab_chunks == 256 else (f"-DLUMEN_PROGRAM_CHUNKS={args.slab_chunks}u",)
+        defines = () if args.slab_chunks is None else (f"-DLUMEN_PROGRAM_CHUNKS={args.slab_chunks}u",)
         linker = Toolchain(args.lumen.resolve(), clang, args.archive.resolve(),
                            driver_object(args.out, clang, defines=defines), args.out, None, "", {})
         for case in available:

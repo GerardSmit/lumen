@@ -282,11 +282,7 @@ fn mutate(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         }
         I::ListExtend => {
             let more = snapshot(ctx, &arg(args, 1))?;
-            on_list(ctx, &list, |items| {
-                reserve(ctx, items, more.len())?;
-                items.extend(more);
-                Ok(())
-            })?;
+            on_list(ctx, &list, |items| append_owned(ctx, items, more))?;
             Ok(list)
         }
         I::ListReverse => {
@@ -527,11 +523,7 @@ fn query(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
 
 /// Append the elements of a list or tuple, holes as NIL. False, with nothing done, for anything else.
 fn append_items(ctx: &Context, out: &mut Vec<Value>, list: &Value) -> Res<bool> {
-    let done = read_items(list, |items| -> Res<()> {
-        reserve(ctx, out, items.len())?;
-        out.extend(items.iter().map(|v| if v.tag() == abi::HOLE { Value::NIL } else { v.clone() }));
-        Ok(())
-    });
+    let done = read_items(list, |items| append_copies(ctx, out, items, true));
     done.transpose().map(|done| done.is_some())
 }
 
@@ -1211,6 +1203,42 @@ mod callback_item_tests {
             assert_eq!(list.read_table(|t| t.absent.get()), Some(1));
             call(ctx, Intrinsic::ListFill, &[inner.clone(), Value::int(1)]).unwrap();
             assert_eq!(snapshot(ctx, &inner).unwrap().iter().filter_map(Value::as_index).collect::<Vec<_>>(), [1, 1]);
+        });
+    }
+
+    #[test]
+    fn copying_long_runs_rechecks_late_handles_and_holes() {
+        with_names(Rules::default(), &[], |ctx| {
+            let mut items: Vec<_> = (0..65).map(Value::int).collect();
+            items[2] = Value::num(-0.0);
+            items[5] = ctx.new_text("short").unwrap();
+            let mut out = vec![Value::NULL];
+            append_copies(ctx, &mut out, &items, true).unwrap();
+            assert_eq!(out.len(), items.len() + 1);
+            assert_eq!(out[0].tag(), abi::NULL);
+            assert!(out[1..].iter().zip(&items).all(|(a, b)| a.word() == b.word()));
+            items[64] = Value::HOLE;
+            assert_eq!(cloned(ctx, &items).unwrap()[64].tag(), abi::HOLE);
+            assert!(filled(ctx, &items).unwrap()[64].is_nil());
+
+            let held = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let owners = || held.payload().unwrap().strong();
+            let before = owners();
+            items[64] = held.clone();
+            let list = ctx.new_list(abi::LIST, items).unwrap();
+            let joined = call(ctx, Intrinsic::ListConcat, &[list.clone(), list.clone()]).unwrap();
+            assert_eq!(owners(), before + 3);
+            drop(list);
+            assert_eq!(owners(), before + 2);
+            assert_eq!(read_items(&joined, |v| v[64].same(&held) && v[129].same(&held)), Some(true));
+            drop(joined);
+            assert_eq!(owners(), before);
+
+            let mut items: Vec<_> = (0..32).map(Value::int).collect();
+            items[29] = ctx.new_text("a counted text").unwrap();
+            let copy = filled(ctx, &items).unwrap();
+            drop(items);
+            assert_eq!(ctx.display(&copy[29], false).unwrap(), "a counted text");
         });
     }
 

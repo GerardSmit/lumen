@@ -12,10 +12,37 @@ fn module() -> Option<Module> {
     }
 }
 
+// Darwin can wrap the bitstream. LLVM records its offset and length in little-endian words.
+fn has_bitcode_magic(bytes: &[u8]) -> bool {
+    const MAGIC: &[u8] = b"BC\xc0\xde";
+    if bytes.starts_with(MAGIC) { return true; }
+    if bytes.len() < 16 || !bytes.starts_with(b"\xde\xc0\x17\x0b") { return false; }
+    let offset = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    let length = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+    offset >= 16 && bytes.get(offset..).and_then(|b| b.get(..length)).is_some_and(|b| b.starts_with(MAGIC))
+}
+
+#[test]
+fn bitcode_magic_follows_the_wrapper_offset_and_size() {
+    let mut wrapped = [0; 28];
+    wrapped[..4].copy_from_slice(b"\xde\xc0\x17\x0b");
+    wrapped[8..12].copy_from_slice(&24u32.to_le_bytes());
+    wrapped[12..16].copy_from_slice(&4u32.to_le_bytes());
+    wrapped[24..].copy_from_slice(b"BC\xc0\xde");
+    assert!(has_bitcode_magic(&wrapped[24..]));
+    assert!(has_bitcode_magic(&wrapped));
+    assert!(!has_bitcode_magic(&wrapped[..27]));
+    wrapped[12] = 3;
+    assert!(!has_bitcode_magic(&wrapped));
+    wrapped[12] = 4;
+    wrapped[8] = 20;
+    assert!(!has_bitcode_magic(&wrapped));
+}
+
 fn roundtrip(mut m: Module) -> Jit {
     m.optimize(Optimization::Speed).unwrap();
     let bc = m.bitcode().unwrap();
-    assert!(bc.starts_with(b"BC\xc0\xde"));
+    assert!(has_bitcode_magic(&bc));
     Module::from_bitcode(&bc).unwrap().jit().unwrap()
 }
 

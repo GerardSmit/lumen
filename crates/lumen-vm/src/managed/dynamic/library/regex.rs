@@ -4,12 +4,13 @@
 //! UTF-16 text as units, or as code points when the expression has the `u` or `v` flag.
 use super::*;
 use alloc::vec;
-use lumen_common::regex::{js, sre, BacktrackLimit, Captures, Dialect, ExecOptions, Mode, Regex as Program, Runner};
+use lumen_common::regex::{js, sre, BacktrackLimit, Dialect, ExecOptions, Mode, Places, Regex as Program, Runner};
 use lumen_common::smuggle;
 
 /// The native payload of a regular expression value.
 pub(in crate::managed) struct Compiled {
     program: Program,
+    runner: core::cell::Cell<Runner>,
     source: Value,
     flags: Value,
     unicode: bool,
@@ -65,8 +66,10 @@ pub(super) fn position(v: &Value) -> Option<(bool, usize)> {
     with(v, |c| (c.global || c.sticky, c.last.get()))
 }
 
-pub(super) fn store_position(v: &Value, at: usize) -> bool {
-    with(v, |c| c.last.set(at)).is_some()
+pub(super) fn global(v: &Value) -> bool { with(v, |c| c.global).unwrap_or(false) }
+
+fn store_position(v: &Value, at: usize) {
+    let _ = with(v, |c| c.last.set(at));
 }
 
 impl Context {
@@ -160,13 +163,6 @@ impl Subject {
         }
     }
 
-    fn exec(&self, program: &Program, opts: ExecOptions) -> Result<Option<Captures>, BacktrackLimit> {
-        match self {
-            Self::Bytes(t) => program.exec(t.bytes(), opts),
-            Self::Wide { elems, .. } => program.exec(&elems[..], opts),
-        }
-    }
-
     /// The characters of a pattern read from this subject.
     fn characters(&self) -> Vec<char> {
         match self {
@@ -194,7 +190,7 @@ fn compile(ctx: &Context, args: &[Value]) -> Res<Value> {
     let pattern = Subject::new(ctx, &text, flags.unicode)?.characters();
     let Ok(program) = js::compile(pattern, &flags) else { return ctx.raise(abi::MALFORMED) };
     let compiled = Compiled {
-        program, source, flags: ctx.new_text(&flags.canonical)?,
+        program, runner: Default::default(), source, flags: ctx.new_text(&flags.canonical)?,
         unicode: flags.unicode, sticky: flags.sticky, indices: flags.has_indices,
         global: flags.global, last: core::cell::Cell::new(0),
     };
@@ -214,7 +210,7 @@ fn build(ctx: &Context, args: &[Value]) -> Res<Value> {
         Err(sre::SreError::Limit(_)) => return ctx.raise(abi::STACK_LIMIT),
     };
     let compiled = Compiled {
-        program, source: ctx.new_text("")?, flags: ctx.new_text("")?,
+        program, runner: Default::default(), source: ctx.new_text("")?, flags: ctx.new_text("")?,
         unicode: false, sticky: false, indices: true, global: false, last: core::cell::Cell::new(0),
     };
     ctx.object(Object::Regex(ctx.boxed(compiled)?))
@@ -228,30 +224,55 @@ struct Run {
     text: Value,
     subject: Subject,
     names: Vec<(String, usize)>,
+    groups: usize,
     sticky: bool,
     indices: bool,
     /// An empty match does not move the next search on: it only may not be empty there again.
     retries_empty: bool,
 }
 
-fn prepare(ctx: &Context, regex: &Value, text: &Value) -> Res<Run> {
+fn prepare(ctx: &Context, regex: &Value, text: &Value, named: bool) -> Res<Run> {
     let shape = with(regex, |c| {
-        (c.unicode, c.sticky, c.indices, c.program.options().dialect == Dialect::Python, c.program.names.clone())
+        let names = if named { c.program.names.clone() } else { Vec::new() };
+        (c.unicode, c.sticky, c.indices, c.program.options().dialect == Dialect::Python, names, c.program.ngroups)
     });
-    let Some((unicode, sticky, indices, retries_empty, names)) = shape else { return ctx.raise(TYPE) };
+    let Some((unicode, sticky, indices, retries_empty, names, groups)) = shape else { return ctx.raise(TYPE) };
     let text = text_value(ctx, text)?;
     let Some(t) = ctx.text_of(&text) else { return ctx.raise(TYPE) };
     let subject = Subject::new(ctx, &t, unicode)?;
-    Ok(Run { regex: regex.clone(), text, subject, names, sticky, indices, retries_empty })
+    Ok(Run { regex: regex.clone(), text, subject, names, groups, sticky, indices, retries_empty })
 }
 
-impl Run {
-    fn search(&self, ctx: &Context, opts: ExecOptions) -> Res<Option<Captures>> {
-        match with(&self.regex, |c| self.subject.exec(&c.program, opts)) {
+/// The portable engine has no thread-local scratch space. Lend the expression's runner
+/// to one operation without holding a payload borrow while it builds the result.
+struct Matcher<'a> {
+    run: &'a Run,
+    runner: Runner,
+}
+
+impl Drop for Matcher<'_> {
+    fn drop(&mut self) {
+        let _ = with(&self.run.regex, |c| c.runner.set(core::mem::take(&mut self.runner)));
+    }
+}
+
+impl Matcher<'_> {
+    fn search(&mut self, ctx: &Context, opts: ExecOptions) -> Res<Option<Places<'_>>> {
+        let (runner, subject) = (&mut self.runner, &self.run.subject);
+        match with(&self.run.regex, move |c| match (subject, runner) {
+            (Subject::Bytes(t), r) => r.exec(&c.program, t.bytes(), &opts),
+            (Subject::Wide { elems, .. }, r) => r.exec(&c.program, &elems[..], &opts),
+        }) {
             Some(Ok(found)) => Ok(found),
             Some(Err(BacktrackLimit)) => ctx.raise(abi::STACK_LIMIT),
             None => ctx.raise(TYPE),
         }
+    }
+}
+
+impl Run {
+    fn matcher(&self) -> Matcher<'_> {
+        Matcher { run: self, runner: with(&self.regex, |c| c.runner.take()).unwrap_or_default() }
     }
 
     fn default_mode(&self) -> Mode {
@@ -283,24 +304,25 @@ impl Run {
     }
 
     /// Every match from element `from`, at most `limit`.
-    fn scan(&self, ctx: &Context, from: usize, limit: usize) -> Res<Vec<Captures>> {
-        let mut out = Vec::new();
+    fn scan(&self, ctx: &Context, from: usize, limit: usize, mut each: impl FnMut(Places<'_>) -> Res<()>) -> Res<usize> {
+        let mut matcher = self.matcher();
+        let mut count = 0;
         let (mut from, mut must_advance) = (from, false);
         let n = self.subject.len();
-        while out.len() < limit && from <= n {
+        while count < limit && from <= n {
             let opts = ExecOptions { start: from, end: None, mode: self.default_mode(), must_advance };
-            let Some(found) = self.search(ctx, opts)? else { break };
-            let Some((start, end)) = found[0] else { break };
-            (from, must_advance) = self.after((start, end));
-            ctx.push(&mut out, found)?;
+            let Some(found) = matcher.search(ctx, opts)? else { break };
+            (from, must_advance) = self.after(found.whole());
+            each(found)?;
+            count += 1;
         }
-        Ok(out)
+        Ok(count)
     }
 
-    fn captures(&self, ctx: &Context, found: &Captures) -> Res<Vec<Value>> {
+    fn captures(&self, ctx: &Context, found: Places<'_>) -> Res<Vec<Value>> {
         let mut texts = Vec::new();
-        reserve(ctx, &mut texts, found.len())?;
-        for span in found.iter() { texts.push(self.slice(ctx, *span)?); }
+        reserve(ctx, &mut texts, found.groups() + 1)?;
+        for group in 0..=found.groups() { texts.push(self.slice(ctx, found.get(group))?); }
         Ok(texts)
     }
 
@@ -317,21 +339,16 @@ impl Run {
     }
 
     /// `[captures, index, end, groups, spans]`.
-    fn record(&self, ctx: &Context, found: &Captures) -> Res<Value> {
+    fn record(&self, ctx: &Context, found: Places<'_>) -> Res<Value> {
         let texts = self.captures(ctx, found)?;
         let groups = self.named(ctx, &texts)?;
-        let (index, end) = match found[0] {
-            Some(span) => {
-                let (from, to) = self.units(span);
-                (index_out(ctx, from), int_out(ctx, to as i64))
-            }
-            None => (Value::NIL, Value::NIL),
-        };
+        let (from, to) = self.units(found.whole());
+        let (index, end) = (index_out(ctx, from), int_out(ctx, to as i64));
         let spans = if self.indices {
             let mut pairs = Vec::new();
-            reserve(ctx, &mut pairs, found.len())?;
-            for span in found.iter() {
-                pairs.push(match *span {
+            reserve(ctx, &mut pairs, found.groups() + 1)?;
+            for group in 0..=found.groups() {
+                pairs.push(match found.get(group) {
                     Some(s) => {
                         let (from, to) = self.units(s);
                         sequence(ctx, vec![index_out(ctx, from), int_out(ctx, to as i64)])?
@@ -339,16 +356,9 @@ impl Run {
                     None => Value::NIL,
                 });
             }
-            let list = sequence(ctx, pairs.clone())?;
-            if !self.names.is_empty() {
-                let by_name = record(ctx)?;
-                for (name, group) in &self.names {
-                    let key = ctx.new_text(name)?;
-                    if ctx.raw_get(&by_name, &key)?.is_some_and(|v| !v.is_nil()) { continue; }
-                    ctx.raw_set(&by_name, key, pairs.get(*group).cloned().unwrap_or(Value::NIL))?;
-                }
-                ctx.raw_set(&list, ctx.new_text("groups")?, by_name)?;
-            }
+            let by_name = self.named(ctx, &pairs)?;
+            let list = sequence(ctx, pairs)?;
+            if !by_name.is_nil() { ctx.raw_set(&list, ctx.new_text("groups")?, by_name)?; }
             list
         } else {
             Value::NIL
@@ -360,7 +370,7 @@ impl Run {
 /// The element a start index names, or None when it lies past the end.
 fn start_of(ctx: &Context, run: &Run, index: Option<i64>) -> Option<usize> {
     let Some(i) = index else { return Some(0) };
-    let len = ctx.text_units(&run.text) as i64;
+    let len = run.subject.unit(run.subject.len()) as i64;
     let policy = ctx.rules().index();
     let pos = if policy == crate::aot_abi::ONE_BASED {
         if i < 0 { len + i + 1 } else { i - 1 }
@@ -383,33 +393,56 @@ fn options(ctx: &Context, run: &Run, args: &[Value], start: usize) -> Res<ExecOp
     Ok(ExecOptions { start, end, mode, must_advance: false })
 }
 
-fn first_match(ctx: &Context, args: &[Value]) -> Res<(Run, Option<Captures>)> {
-    let run = prepare(ctx, &arg(args, 0), &arg(args, 1))?;
-    let Some(start) = start_of(ctx, &run, opt_int(ctx, args, 2)?) else { return Ok((run, None)) };
-    let opts = options(ctx, &run, args, start)?;
-    let found = run.search(ctx, opts)?;
-    Ok((run, found))
+fn first_match<T>(
+    ctx: &Context, run: &Run, index: Option<i64>, args: &[Value], take: impl FnOnce(Places<'_>) -> Res<T>,
+) -> Res<Option<T>> {
+    let Some(start) = start_of(ctx, run, index) else { return Ok(None) };
+    let opts = options(ctx, run, args, start)?;
+    let mut matcher = run.matcher();
+    matcher.search(ctx, opts)?.map(take).transpose()
 }
 
 fn exec(ctx: &Context, args: &[Value]) -> Res<Value> {
-    match first_match(ctx, args)? {
-        (run, Some(found)) => run.record(ctx, &found),
-        (_, None) => Ok(Value::NIL),
-    }
+    let run = prepare(ctx, &arg(args, 0), &arg(args, 1), true)?;
+    Ok(first_match(ctx, &run, opt_int(ctx, args, 2)?, args, |m| run.record(ctx, m))?.unwrap_or(Value::NIL))
 }
 
 fn test(ctx: &Context, args: &[Value]) -> Res<Value> {
-    Ok(Value::bool(first_match(ctx, args)?.1.is_some()))
+    let run = prepare(ctx, &arg(args, 0), &arg(args, 1), false)?;
+    Ok(Value::bool(first_match(ctx, &run, opt_int(ctx, args, 2)?, args, |_| Ok(()))?.is_some()))
+}
+
+/// Exec and test advance the same position. Only exec needs the capture record.
+pub(super) fn next_match(ctx: &Context, regex: &Value, text: &Value, test: bool) -> Res<Value> {
+    let Some((stateful, last)) = position(regex) else { return ctx.raise(TYPE) };
+    let run = prepare(ctx, regex, text, !test)?;
+    let start = if stateful { last as i64 } else { 0 };
+    let found = first_match(ctx, &run, Some(start), &[], |m| {
+        let value = if test { Value::bool(true) } else { run.record(ctx, m)? };
+        Ok((value, run.subject.unit(m.whole().1)))
+    })?;
+    if stateful { store_position(regex, found.as_ref().map_or(0, |p| p.1)); }
+    Ok(found.map_or(if test { Value::bool(false) } else { Value::NIL }, |p| p.0))
+}
+
+pub(super) fn search_index(ctx: &Context, regex: &Value, text: &Value) -> Res<Value> {
+    let run = prepare(ctx, regex, text, false)?;
+    let at = first_match(ctx, &run, Some(0), &[], |m| Ok(index_out(ctx, run.subject.unit(m.whole().0))))?;
+    Ok(at.unwrap_or_else(|| int_out(ctx, -1)))
+}
+
+pub(super) fn whole_matches(ctx: &Context, regex: &Value, text: &Value) -> Res<Value> {
+    let run = prepare(ctx, regex, text, false)?;
+    let mut out = Vec::new();
+    run.scan(ctx, 0, usize::MAX, |m| ctx.push(&mut out, run.slice(ctx, Some(m.whole()))?))?;
+    if out.is_empty() { Ok(Value::NULL) } else { sequence(ctx, out) }
 }
 
 fn match_all(ctx: &Context, args: &[Value]) -> Res<Value> {
-    let run = prepare(ctx, &arg(args, 0), &arg(args, 1))?;
+    let run = prepare(ctx, &arg(args, 0), &arg(args, 1), true)?;
     let Some(start) = start_of(ctx, &run, opt_int(ctx, args, 2)?) else { return sequence(ctx, Vec::new()) };
     let mut records = Vec::new();
-    for found in run.scan(ctx, start, usize::MAX)? {
-        let record = run.record(ctx, &found)?;
-        ctx.push(&mut records, record)?;
-    }
+    run.scan(ctx, start, usize::MAX, |m| ctx.push(&mut records, run.record(ctx, m)?))?;
     sequence(ctx, records)
 }
 
@@ -458,9 +491,9 @@ fn replace_bytes(ctx: &Context, run: &Run, template: &Value, expands: bool, limi
     // Halves of a surrogate pair may meet, and those start with this byte.
     if with.mode == UTF16 && with.bytes().contains(&0xF4) { return None; }
     let spelled = if expands { Some(with.str().or_else(|| core::str::from_utf8(with.bytes()).ok())?) } else { None };
-    let written = self::with(&run.regex, |c| -> Res<Option<(Vec<u8>, usize)>> {
+    let written = (|| -> Res<Option<(Vec<u8>, usize)>> {
         let pieces = match spelled {
-            Some(s) => pieces(s, c.program.ngroups),
+            Some(s) => pieces(s, run.groups),
             None => vec![Piece::Text(with.bytes())],
         };
         let bytes = subject.bytes();
@@ -469,16 +502,8 @@ fn replace_bytes(ctx: &Context, run: &Run, template: &Value, expands: bool, limi
             out.extend_from_slice(more);
             Ok(())
         };
-        let mut runner = Runner::default();
-        let (mut out, mut count, mut last) = (Vec::new(), 0usize, 0usize);
-        let (mut from, mut must_advance) = (0, false);
-        while count < limit && from <= bytes.len() {
-            let opts = ExecOptions { start: from, end: None, mode: run.default_mode(), must_advance };
-            let found = match runner.exec(&c.program, bytes, &opts) {
-                Ok(Some(found)) => found,
-                Ok(None) => break,
-                Err(BacktrackLimit) => return ctx.raise(abi::STACK_LIMIT),
-            };
+        let (mut out, mut last) = (Vec::new(), 0usize);
+        let count = run.scan(ctx, 0, limit, |found| {
             let (start, end) = found.whole();
             put(&mut out, &bytes[last..start])?;
             for piece in &pieces {
@@ -490,13 +515,13 @@ fn replace_bytes(ctx: &Context, run: &Run, template: &Value, expands: bool, limi
                 }
             }
             if out.len() > ctx.text_budget() { return ctx.oversized("string length"); }
-            (last, count) = (end, count + 1);
-            (from, must_advance) = run.after((start, end));
-        }
+            last = end;
+            Ok(())
+        })?;
         if count == 0 { return Ok(None); }
         put(&mut out, &bytes[last..])?;
         Ok(Some((out, count)))
-    })?;
+    })();
     Some(match written {
         Err(status) => Err(status),
         Ok(None) => Ok([run.text.clone(), int_out(ctx, 0)]),
@@ -506,7 +531,7 @@ fn replace_bytes(ctx: &Context, run: &Run, template: &Value, expands: bool, limi
 }
 
 fn replace(ctx: &Context, args: &[Value]) -> Res<Value> {
-    let run = prepare(ctx, &arg(args, 0), &arg(args, 1))?;
+    let run = prepare(ctx, &arg(args, 0), &arg(args, 1), true)?;
     let flags = opt_int(ctx, args, 3)?.unwrap_or(0) as u32;
     let limit = if flags & abi::REGEX_ALL == 0 {
         1
@@ -527,14 +552,21 @@ fn replace(ctx: &Context, args: &[Value]) -> Res<Value> {
         }
         _ => None,
     };
-    let found = run.scan(ctx, 0, limit)?;
+    // Finish matching before any replacement callback can run. Keep only the engine's
+    // packed offsets, including the unset marker for groups that did not participate.
+    let mut found = Vec::new();
+    let count = run.scan(ctx, 0, limit, |m| {
+        reserve(ctx, &mut found, m.numbers().len())?;
+        found.extend_from_slice(m.numbers());
+        Ok(())
+    })?;
     if found.is_empty() { return give_all(ctx, [run.text.clone(), int_out(ctx, 0)]); }
     let total = ctx.text_units(&run.text);
     let mut pieces = Vec::new();
     let mut last = 0usize;
-    for m in &found {
-        let Some(span) = m[0] else { continue };
-        let (from, to) = run.units(span);
+    for numbers in found.chunks_exact(2 * (run.groups + 1)) {
+        let m = Places::of(numbers);
+        let (from, to) = run.units(m.whole());
         ctx.push(&mut pieces, ctx.text_slice(&run.text, last, from)?)?;
         let texts = run.captures(ctx, m)?;
         let groups = run.named(ctx, &texts)?;
@@ -559,7 +591,7 @@ fn replace(ctx: &Context, args: &[Value]) -> Res<Value> {
         last = to;
     }
     ctx.push(&mut pieces, ctx.text_slice(&run.text, last, total)?)?;
-    let count = int_out(ctx, found.len() as i64);
+    let count = int_out(ctx, count as i64);
     give_all(ctx, [ctx.concat(&pieces)?, count])
 }
 
@@ -618,59 +650,129 @@ fn expand(
 }
 
 fn split(ctx: &Context, args: &[Value]) -> Res<Value> {
-    let run = prepare(ctx, &arg(args, 0), &arg(args, 1))?;
+    let run = prepare(ctx, &arg(args, 0), &arg(args, 1), false)?;
     let flags = opt_int(ctx, args, 3)?.unwrap_or(0) as u32;
-    let total = ctx.text_units(&run.text);
     let limit = opt_int(ctx, args, 2)?;
     let mut out = Vec::new();
     if flags & abi::REGEX_EVERY_MATCH != 0 {
         let splits = limit.filter(|n| *n > 0).map_or(usize::MAX, |n| n as usize);
         let mut last = 0usize;
-        for m in &run.scan(ctx, 0, splits)? {
-            let Some(span) = m[0] else { continue };
-            let (from, to) = run.units(span);
-            ctx.push(&mut out, ctx.text_slice(&run.text, last, from)?)?;
-            for group in run.captures(ctx, m)?.into_iter().skip(1) { ctx.push(&mut out, group)?; }
-            last = to;
-        }
-        ctx.push(&mut out, ctx.text_slice(&run.text, last, total)?)?;
+        run.scan(ctx, 0, splits, |m| {
+            let (start, end) = m.whole();
+            ctx.push(&mut out, run.slice(ctx, Some((last, start)))?)?;
+            for group in 1..=m.groups() { ctx.push(&mut out, run.slice(ctx, m.get(group))?)?; }
+            last = end;
+            Ok(())
+        })?;
+        ctx.push(&mut out, run.slice(ctx, Some((last, run.subject.len())))?)?;
         return sequence(ctx, out);
     }
     let wanted = limit.map_or(usize::MAX, |n| n as u32 as usize);
     if wanted == 0 { return sequence(ctx, out); }
     let n = run.subject.len();
+    let mut matcher = run.matcher();
     if n == 0 {
         let probe = ExecOptions { start: 0, end: None, mode: Mode::Match, must_advance: false };
-        if run.search(ctx, probe)?.is_none() { ctx.push(&mut out, run.text.clone())?; }
+        if matcher.search(ctx, probe)?.is_none() { ctx.push(&mut out, run.text.clone())?; }
         return sequence(ctx, out);
     }
     let (mut piece_start, mut at) = (0usize, 0usize);
     while at < n {
         let opts = ExecOptions { start: at, end: None, mode: Mode::Search, must_advance: false };
-        let Some(found) = run.search(ctx, opts)? else { break };
-        let Some((start, end)) = found[0] else { break };
+        let Some(found) = matcher.search(ctx, opts)? else { break };
+        let (start, end) = found.whole();
         if start >= n { break; }
         if end == piece_start {
             at = start + 1;
             continue;
         }
-        let (from, _) = run.units((piece_start, start));
-        ctx.push(&mut out, ctx.text_slice(&run.text, from, run.subject.unit(start))?)?;
+        ctx.push(&mut out, run.slice(ctx, Some((piece_start, start)))?)?;
         if out.len() == wanted { return sequence(ctx, out); }
-        for group in run.captures(ctx, &found)?.into_iter().skip(1) {
-            ctx.push(&mut out, group)?;
+        for group in 1..=found.groups() {
+            ctx.push(&mut out, run.slice(ctx, found.get(group))?)?;
             if out.len() == wanted { return sequence(ctx, out); }
         }
         piece_start = end;
         at = end;
     }
-    ctx.push(&mut out, ctx.text_slice(&run.text, run.subject.unit(piece_start), total)?)?;
+    ctx.push(&mut out, run.slice(ctx, Some((piece_start, n)))?)?;
     sequence(ctx, out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::managed::dynamic::image::tests::with_names;
+
+    fn rules() -> Rules {
+        Rules::new(crate::aot_abi::ZERO_BASED, UTF16, abi::NumberFormat::Shortest)
+            .with(Rules::TEXT_KEYS).with(Rules::FIELDS_ARE_KEYS).with(Rules::DOUBLE_NUMBERS)
+    }
+
+    #[test]
+    fn tests_and_exec_share_a_position_but_search_does_not_move_it() {
+        use Intrinsic as I;
+        with_names(rules(), &[], |ctx| {
+            let text = |s: &str| ctx.new_text(s).unwrap();
+            let re = compile(ctx, &[text("(?<letter>a)(b)?"), text("dgu")]).unwrap();
+            let input = text("\u{1f600}aba");
+            let probe = || ctx.intrinsic(I::PatternTest, vec![re.clone(), input.clone()]).unwrap().as_bool().unwrap();
+            assert!(probe());
+            assert_eq!(position(&re), Some((true, 4)));
+            let at = ctx.intrinsic(I::PatternSearch, vec![input.clone(), re.clone()]).unwrap();
+            assert_eq!(at.as_index(), Some(2));
+            assert_eq!(position(&re), Some((true, 4)));
+            let next = ctx.intrinsic(I::PatternExec, vec![re.clone(), input.clone()]).unwrap();
+            let parts = snapshot(ctx, &next).unwrap();
+            assert_eq!(parts.len(), 3);
+            assert!(ctx.identical(&parts[1], &text("a")) && parts[2].is_nil());
+            let spans = ctx.raw_get(&next, &text("indices")).unwrap().unwrap();
+            let groups = ctx.raw_get(&spans, &text("groups")).unwrap().unwrap();
+            let letter = ctx.raw_get(&groups, &text("letter")).unwrap().unwrap();
+            let bounds = snapshot(ctx, &letter).unwrap();
+            assert_eq!(bounds.iter().map(Value::as_index).collect::<Vec<_>>(), [Some(4), Some(5)]);
+            assert_eq!(position(&re), Some((true, 5)));
+            assert!(!probe());
+            assert_eq!(position(&re), Some((true, 0)));
+            let sticky = compile(ctx, &[text("b"), text("y")]).unwrap();
+            store_position(&sticky, 9);
+            assert_eq!(next_match(ctx, &sticky, &input, true).unwrap().as_bool(), Some(false));
+            assert_eq!(position(&sticky), Some((true, 0)));
+            assert_eq!(next_match(ctx, &sticky, &input, true).unwrap().as_bool(), Some(false));
+            store_position(&sticky, 3);
+            assert_eq!(next_match(ctx, &sticky, &input, true).unwrap().as_bool(), Some(true));
+            assert_eq!(position(&sticky), Some((true, 4)));
+        });
+    }
+
+    #[test]
+    fn whole_matches_keep_empty_matches_and_split_keeps_only_subgroups() {
+        use Intrinsic as I;
+        with_names(rules(), &[], |ctx| {
+            let text = |s: &str| ctx.new_text(s).unwrap();
+            let matches = |s: &str, pattern: &str| {
+                let re = compile(ctx, &[text(pattern), text("gu")]).unwrap();
+                ctx.intrinsic(I::PatternMatch, vec![text(s), re]).unwrap()
+            };
+            let shown = |list: &Value| snapshot(ctx, list).unwrap().iter()
+                .map(|v| ctx.display(v, false).unwrap()).collect::<Vec<_>>();
+            assert_eq!(shown(&matches("abac", "(a)(b)?")), ["ab", "a"]);
+            assert_eq!(shown(&matches("\u{1f600}", "()")), ["", ""]);
+            assert_eq!(matches("x", "z").tag(), abi::NULL);
+            let re = compile(ctx, &[text("(,)|(;)")]).unwrap();
+            let input = text("a,b;c");
+            let pieces = split(ctx, &[re.clone(), input.clone(), Value::int(4)]).unwrap();
+            let parts = snapshot(ctx, &pieces).unwrap();
+            assert_eq!(parts.len(), 4);
+            assert!(ctx.identical(&parts[0], &text("a")) && ctx.identical(&parts[1], &text(",")));
+            assert!(parts[2].is_nil() && ctx.identical(&parts[3], &text("b")));
+            let every = Value::int(i64::from(abi::REGEX_EVERY_MATCH));
+            let pieces = split(ctx, &[re, input, Value::int(1), every]).unwrap();
+            let parts = snapshot(ctx, &pieces).unwrap();
+            assert_eq!(parts.len(), 4);
+            assert!(parts[2].is_nil() && ctx.identical(&parts[3], &text("b;c")));
+        });
+    }
 
     #[test]
     fn a_template_falls_into_the_pieces_its_groups_allow() {
@@ -685,9 +787,7 @@ mod tests {
 
     #[test]
     fn replacing_in_bytes_gives_what_the_general_way_gives() {
-        let rules = Rules::new(crate::aot_abi::ZERO_BASED, UTF16, abi::NumberFormat::Shortest)
-            .with(Rules::TEXT_KEYS).with(Rules::FIELDS_ARE_KEYS).with(Rules::DOUBLE_NUMBERS);
-        crate::managed::dynamic::image::tests::with_names(rules, &[], |ctx| {
+        with_names(rules(), &[], |ctx| {
             let text = |s: &str| ctx.new_text(s).unwrap();
             let run = |pattern: &str, on: &str, with: &str, flags: u32| {
                 let regex = compile(ctx, &[text(pattern), text("g")]).unwrap();
@@ -705,6 +805,7 @@ mod tests {
             // Wide subjects and named groups take the general way.
             assert_eq!(run("(b)", "\u{e9}b", "$1$1", all), "\u{e9}bb");
             assert_eq!(run("(?<x>b)", "ab", "$<x>$<x>", all), "abb");
+            assert_eq!(run("(a)(b)?(c)?(d)?", "\u{e9}abcd a", "$4-$2", all), "\u{e9}d-b -");
         });
     }
 }
