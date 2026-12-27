@@ -131,6 +131,29 @@ impl Context {
         Ok(value)
     }
 
+    /// Reserve before reading an argument or changing any slot. A retry
+    /// reborrows the receiver after collection. The edit runs once, without
+    /// callbacks, and publishes the element view before the borrow ends.
+    #[inline]
+    pub(super) fn edit_list<T>(&self, r: &Regs, on: u32, more: usize, mut edit: impl FnMut(&mut table::Items) -> T) -> Option<Res<T>> {
+        self.try_storage(|| r.peek(on, |v| v.edit_table(|t| {
+            if t.kind != abi::LIST || t.frozen() { return Some(None); }
+            if more > t.items.capacity() - t.items.len() { t.items.try_reserve(more).ok()?; }
+            let result = edit(&mut t.items);
+            t.expose_items();
+            t.note_write();
+            Some(Some(result))
+        }).unwrap_or(Some(None)))).transpose()
+    }
+
+    #[inline]
+    pub(super) fn push_register(&self, r: &Regs, on: u32, item: u32) -> Option<Res<usize>> {
+        self.edit_list(r, on, 1, |items| {
+            items.push(r.get(item));
+            items.len()
+        })
+    }
+
     /// A register call that can skip building an argument vector. A native
     /// call supplies its destination and result count, unlike an intrinsic op.
     pub(super) fn quick_intrinsic(&self, id: Intrinsic, r: &Regs, at: &[u32], site: Option<(u32, u32)>) -> Option<Res<Value>> {
@@ -165,27 +188,16 @@ impl Context {
                 return Some(self.scalar_intrinsic(id, site, || Ok(value)));
             }
             I::ListPush if rest.len() == 1 && !self.rules().has(Rules::NIL_REMOVES) => {
-                let value = r.get(rest[0]);
-                // A push changes only the element span. with_elements
-                // also invalidates watched lookups. No callback runs
-                // while either the frame or the list is borrowed.
-                let length = r.peek(on, |v| v.with_elements(
-                    |t| t.kind == abi::LIST && !t.frozen(),
-                    |items| {
-                        items.try_reserve(1).ok()?;
-                        items.push(value);
-                        Some(items.len())
-                    },
-                ))??;
-                return Some(Ok(if self.rules().has(Rules::NIL_MUTATORS) { Value::NIL } else { int_out(self, length as i64) }));
+                return Some(self.push_register(r, on, rest[0])?.map(|length| {
+                    if self.rules().has(Rules::NIL_MUTATORS) { Value::NIL } else { int_out(self, length as i64) }
+                }));
             }
             // Where a missing element throws, the general function does.
             I::ListPop | I::ListShift if rest.is_empty() && !self.rules().has(Rules::MISSING_THROWS) => {
-                let removed = r.peek(on, |v| v.with_elements(
-                    |t| t.kind == abi::LIST && !t.frozen(),
-                    |items| if id == I::ListPop { items.pop() } else { (!items.is_empty()).then(|| items.remove(0)) },
-                ))?;
-                return Some(Ok(removed.map_or(Value::NIL, unhole)));
+                let removed = self.edit_list(r, on, 0, |items| {
+                    if id == I::ListPop { items.pop() } else { (!items.is_empty()).then(|| items.remove(0)) }
+                })?;
+                return Some(removed.map(|v| v.map_or(Value::NIL, unhole)));
             }
             I::ListContains | I::ListIndexOf if rest.len() == 1 => {
                 // NaN is in a list that holds one, though it equals nothing.
