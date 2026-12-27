@@ -319,15 +319,15 @@ impl Shape {
     }
 }
 
-/// The shape of the slots of a table, by address. The program keeps every shape that grows until it
-/// ends, and nothing looks at the shape of a table after that, so a table counts no owner of one:
-/// its address has [`abi::GROWN_LASTING`] set. That lets compiled code replace one by the next. A
-/// layout is counted as an `Rc` is.
+/// A shape on the program's growth tree lives until the program ends.
+/// Only those addresses have [`abi::GROWN_LASTING`] set, so compiled code
+/// can replace one by the next. Temporary families also have field hashes
+/// but each table must keep an owner after the family's creator is gone.
 pub(super) struct Held(u64);
 
 impl Held {
     pub(super) fn of(shape: &Rc<Shape>) -> Self {
-        if shape.grows() { return Self(Rc::as_ptr(shape) as usize as u64 | abi::GROWN_LASTING); }
+        if shape.grows() && shape.lasting() { return Self(Rc::as_ptr(shape) as usize as u64 | abi::GROWN_LASTING); }
         Self(Rc::into_raw(shape.clone()) as usize as u64)
     }
 
@@ -1447,6 +1447,22 @@ mod tests {
             assert_eq!(name.payload().unwrap().strong(), owners);
             // What every table without any reads never changed.
             assert!(Table::new(abi::CLASS).name.is_nil());
+        });
+    }
+
+    #[cfg(feature = "aot-regex")]
+    #[test]
+    fn a_temporary_family_counts_the_owner_of_each_field_layout() {
+        crate::managed::dynamic::image::tests::with_module(|ctx| {
+            let shape = Shape::shared_fields(ctx, abi::LIST, &["index", "input"]).unwrap();
+            let weak = Rc::downgrade(&shape);
+            let first = Held::of(&shape);
+            let second = first.clone();
+            assert_eq!(Rc::strong_count(&shape), 3);
+            drop((shape, first));
+            assert_eq!(weak.strong_count(), 1);
+            drop(second);
+            assert!(weak.upgrade().is_none());
         });
     }
 

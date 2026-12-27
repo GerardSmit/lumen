@@ -944,6 +944,23 @@ mod tests {
     }
 
     #[test]
+    fn match_fields_outlive_the_cursor_that_shared_the_shape() {
+        with_names(rules(), &[], |ctx| {
+            let text = |s: &str| ctx.new_text(s).unwrap();
+            let re = compile(ctx, &[text("a"), text("g")]).unwrap();
+            let it = matches(ctx, &re, &text("aba")).unwrap();
+            let first = ctx.advance(&it).unwrap().unwrap();
+            let last = ctx.advance(&it).unwrap().unwrap();
+            assert!(ctx.advance(&it).unwrap().is_none());
+            drop(it);
+            for (record, index) in [(first, 0), (last, 2)] {
+                assert_eq!(ctx.raw_get(&record, &text("index")).unwrap().unwrap().as_index(), Some(index));
+                assert!(ctx.identical(&ctx.raw_get(&record, &text("input")).unwrap().unwrap(), &text("aba")));
+            }
+        });
+    }
+
+    #[test]
     fn match_cursor_only_allocates_results_as_requested() {
         with_names(rules(), &[], |ctx| {
             let text = |s: &str| ctx.new_text(s).unwrap();
