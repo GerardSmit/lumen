@@ -73,6 +73,14 @@ fn what_code_reads_it_also_writes() {
 }
 
 #[test]
+fn a_getter_can_fail_a_guard_after_a_write_or_change_its_closure() {
+    check(
+        include_str!("fixtures/iteration/getters.js"),
+        "27000|3000|9|bad|4!|14|24|self|17|24|3003|proxy",
+    );
+}
+
+#[test]
 fn a_method_that_is_inherited() {
     changed(
         "class A { name() { return 'A'; } } class B extends A {} class C extends B {} const c = new C, d = new C;",

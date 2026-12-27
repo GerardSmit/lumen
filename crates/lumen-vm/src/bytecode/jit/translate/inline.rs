@@ -768,25 +768,76 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         Ok(())
     }
 
-    /// `GetField a, b, k` of a site whose fields a native that works on words computes.
+    /// An isolated field read can use the same guarded getter as a whole
+    /// stretch. There is no call window at this instruction: keep the actual
+    /// receiver register, and defer all stores until the last guard succeeds.
+    fn getter_body(&mut self, pc: usize, i: &crate::bytecode::Insn, slow: Block, join: Block) -> Option<()> {
+        let body = Body {
+            q: self.p,
+            recv: None,
+            args: Vec::new(),
+            upvals: None,
+            only: self.only,
+            made: None,
+            func: None,
+            words: None,
+            bail: Cell::new(slow),
+            depth: 0,
+            own: None,
+            whole: false,
+            site: None,
+            ways: None,
+        };
+        let obj = Iv::Reg(i.b());
+        let known = self.sorted_getter(body.q, pc, obj, slow);
+        let mut s = State::new(i.a() + 1);
+        let mut budget = MAX_TREE_WORDS;
+        let Flow::Next = self.computed_field(&body, &mut s, pc, i, obj, known, &mut budget)? else { return None };
+        let Slot::Val(v) = s.env[i.a()] else { return None };
+        self.inline_result(pc, s.now(v)?, i.a(), &s.writes, slow, join)
+    }
+
+    /// `GetField a, b, k` at a site with a known native or a getter body.
     pub(super) fn computed_get(&mut self, pc: usize, insn: &crate::bytecode::Insn) -> Result<bool, String> {
         let (Some(fs), Some(words)) = (L::JIT_FIELD, Self::words()) else { return Ok(false) };
-        let (Some(getter), Some((site, f))) = (fs.getter, self.p.jit.word_at(pc + insn.len as usize - 1)) else { return Ok(false) };
+        let Some(getter) = fs.getter else { return Ok(false) };
         if self.aot || self.outer.is_some() {
             return Ok(false);
         }
         let (a, b) = (insn.a(), insn.b());
+        let last = pc + insn.len as usize - 1;
+        let native = self.p.jit.word_at(last);
+        if native.is_none()
+            && (self.stretch.on || !L::CALL_FEEDBACK || !(fs.calls)(self.p.ic(insn.ic()))
+                || self.p.jit.callee_at(last).is_none() && self.p.settled_at(pc).next().is_none())
+        {
+            return Ok(false);
+        }
         let (slow, join) = (self.fb.create_block(), self.fb.create_block());
-        let obj = self.slot_addr(b);
-        let cells = self.p.ic(insn.ic()) as *const std::cell::Cell<L::Ic>;
-        let Some(w) = getter(&mut self.fb, cells, obj, slow) else { return Ok(false) };
-        let same = self.iv_is(Iv::Word(w, words), site.word.0, site.word.1).ok_or("a getter of no form")?;
-        self.guard_or(same, slow);
-        self.pin(site.pin);
-        let hole = self.i64c(words.layout.hole as i64);
-        let given = [self.word_borrowed(words, b, slow), hole, hole];
-        let out = self.word_result(f, words, &given, slow);
-        self.word_in(f, words, a, out, join, None)?;
+        if let Some((site, f)) = native {
+            let obj = self.slot_addr(b);
+            let cells = self.p.ic(insn.ic()) as *const std::cell::Cell<L::Ic>;
+            let Some(w) = getter(&mut self.fb, cells, obj, slow) else { return Ok(false) };
+            let same = self.iv_is(Iv::Word(w, words), site.word.0, site.word.1).ok_or("a getter of no form")?;
+            self.guard_or(same, slow);
+            self.pin(site.pin);
+            let hole = self.i64c(words.layout.hole as i64);
+            let given = [self.word_borrowed(words, b, slow), hole, hole];
+            let out = self.word_result(f, words, &given, slow);
+            self.word_in(f, words, a, out, join, None)?;
+        } else {
+            let (mark, kept) = (self.fb.mark(), self.stretch.kept());
+            let (facts, clean) = (self.facts.clone(), self.clean);
+            let placed = self.getter_body(pc, insn, slow, join);
+            // The slow read did not pass the getter's guards.
+            (self.facts, self.clean) = (facts, clean);
+            if placed.is_none() {
+                self.fb.abandon(mark);
+                self.stretch.back_to(kept);
+                self.stretch.unstick();
+                return Ok(false);
+            }
+        }
         self.fb.switch_to_block(slow);
         self.fb.mark_cold();
         self.generic(pc, insn)?;

@@ -73,7 +73,12 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// The word of the function that the `GetField` at `at` of `q` calls for `obj`, when it is the same for all
     /// that it read from so far.
     pub(super) fn sorted_getter(&mut self, q: &Frozen<L>, at: usize, obj: Iv, bail: Block) -> Option<(u64, Steady)> {
-        let known = self.seen_sorts(q, at, obj);
+        let known = if !self.stretch.on && !self.aot && matches!(obj, Iv::Reg(_)) {
+            // An isolated read has no surrounding stretch to retry with more sorts.
+            by_known(q.sorts(at))
+        } else {
+            self.seen_sorts(q, at, obj)
+        };
         let [(what @ Known::Getter(word), sorts)] = &known[..] else { return None };
         self.sort_of(obj, sorts, bail)?;
         Some((*word, self.unit.given.steady(*what)))
