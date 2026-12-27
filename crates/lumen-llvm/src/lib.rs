@@ -501,6 +501,7 @@ impl Module {
                 tuning: None,
                 locals: Default::default(),
                 declared: Default::default(),
+                words: Default::default(),
                 contract: Default::default(),
                 source: None,
                 #[cfg(feature = "loop-simd")]
