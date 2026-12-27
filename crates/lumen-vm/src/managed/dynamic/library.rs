@@ -60,7 +60,21 @@ pub(super) const CMP_GT: u32 = 4;
 
 service! {
     fn lumen_d1_intrinsic(ctx, r, a, b, c, imm) {
-        let Some(id) = Intrinsic::from_id(imm) else { return ctx.raise(abi::MALFORMED) };
+        let id = if imm == abi::PRIVATE_ENTRIES && c == 1 {
+            // Only plain fields can be copied without invoking a getter that
+            // might replace iteration before the loop starts.
+            if ctx.steps_as_declared() && !keyed_sequences(ctx) && ctx.rules().item_values(3) {
+                if let Some(fields) = ctx.t_plain_fields(&r.get(b)) {
+                    let it = new_cursor(ctx, super::table::Cursor::Pairs { items: fields?, next: 0 })?;
+                    r.set(a, it);
+                    return Ok(());
+                }
+            }
+            Intrinsic::ObjectEntries
+        } else {
+            let Some(id) = Intrinsic::from_id(imm) else { return ctx.raise(abi::MALFORMED) };
+            id
+        };
         if c <= 3 {
             if let Some(value) = ctx.quick_intrinsic(id, &r, &[b, b + 1, b + 2][..c as usize], None) {
                 r.set(a, value?);

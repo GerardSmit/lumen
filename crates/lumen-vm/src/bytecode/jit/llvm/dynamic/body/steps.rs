@@ -66,6 +66,36 @@ pub(super) fn splits(
     found
 }
 
+/// A private loop can take the fields of a snapshot straight into the two
+/// destinations. No program code may run between making it and Iterate.
+pub(super) fn entry_snapshot(
+    f: &ir::Function, m: &ir::Module, pc: usize, ends: &ir::live::Ends,
+    iterators: &BTreeMap<usize, u32>, splits: &BTreeSet<usize>,
+) -> bool {
+    let Op::Library { dst, id: Intrinsic::ObjectEntries, .. } = f.code[pc].op else { return false };
+    let rules = m.rules_at(f, pc);
+    if !rules.has(Rules::ITERATOR_RECORDS) || rules.has(Rules::ITERATES_PAIRS) { return false; }
+    let private = |r: Reg| r >= f.params && unnamed_range(f, r as u32, r as u32 + 1);
+    if !private(dst) { return false; }
+    let mut temp = dst;
+    for (at, i) in f.code.iter().enumerate().skip(pc + 1) {
+        match i.op {
+            Op::Nop | Op::Reached => {}
+            Op::Release { src } if src != temp => {}
+            Op::Copy { dst, src } if src == temp && private(dst) && ends.ends(at, src) => temp = dst,
+            Op::Iterate { dst, src, over: ir::Over::Default } if src == temp => {
+                if (dst != src && !ends.ends(at, src)) || iterators.get(&at) != Some(&(dst as u32))
+                    || m.rules_at(f, at) != rules { return false; }
+                return splits.range(at + 1..).next().is_some_and(|&step| {
+                    matches!(f.code[step].op, Op::Next { iterator, .. } if iterator == dst) && m.rules_at(f, step) == rules
+                });
+            }
+            _ => return false,
+        }
+    }
+    false
+}
+
 /// Where control goes on behind a step whose flag only the branch behind it reads.
 #[derive(Clone)]
 pub(super) struct Fused {
@@ -537,6 +567,33 @@ mod tests {
         assert!(all.values().all(|&(r, at)| r == it as u32 && matches!(f.code[at].op, Op::Unpack { .. })));
         assert!(splits(f, &m, &ir::live::Ends::of(f), &BTreeSet::new()).is_empty());
         !all.is_empty()
+    }
+
+    #[test]
+    fn only_a_private_enumeration_can_take_a_field_snapshot() {
+        let snapshot = |keep: bool| {
+            let mut b = ir::Builder::new("fields", 1);
+            let (items, it, value, has, first) = (b.reg(), b.reg(), b.reg(), b.reg(), b.regs(2));
+            let end = b.label();
+            b.emit(Op::Library { dst: items, id: Intrinsic::ObjectEntries, args: vec![0] });
+            b.emit(Op::Iterate { dst: it, src: items, over: ir::Over::Default });
+            let head = b.here();
+            b.emit(Op::Next { dst: value, iterator: it, has });
+            b.branch(has, false, end);
+            b.emit(Op::Unpack { first, count: 2, src: value, how: Spread::Pad });
+            b.jump(head);
+            b.bind(end);
+            b.ret([if keep { items } else { 0 }]);
+            let m = ir::Module { init: vec![0], functions: vec![b.finish().unwrap()], rules: Rules::ITERATOR_RECORDS, ..Default::default() };
+            let f = &m.functions[0];
+            let ends = ir::live::Ends::of(f);
+            let steps = splits(f, &m, &ends, &BTreeSet::from([it as u32])).into_keys().collect();
+            let iterators = BTreeMap::from([(1, it as u32)]);
+            assert!(!entry_snapshot(f, &m, 0, &ends, &iterators, &BTreeSet::new()));
+            entry_snapshot(f, &m, 0, &ends, &iterators, &steps)
+        };
+        assert!(snapshot(false));
+        assert!(!snapshot(true));
     }
 
     #[test]

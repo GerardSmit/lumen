@@ -443,6 +443,9 @@ pub const FRAME_POSITIONS: u32 = u32::from_le_bytes(*b"STP\x04");
 /// Scratch words of a private iterator, and behind them the two a [`Service::NextPair`] uses.
 pub const ITERATOR_WORDS: u32 = 3;
 pub const PAIR_WORDS: u32 = 2;
+/// An immediate for [`Service::Intrinsic`]. The only consumer of ObjectEntries is
+/// private iteration by value, so the runtime may give it a cursor over the snapshot.
+pub const PRIVATE_ENTRIES: u32 = (1 << 31) | Intrinsic::ObjectEntries as u32;
 /// The slot a field site keeps for a read that found the length of containers of the shape it
 /// keeps, which their [`Direct::count`] gives.
 pub const LENGTH_SLOT: u32 = u32::MAX;

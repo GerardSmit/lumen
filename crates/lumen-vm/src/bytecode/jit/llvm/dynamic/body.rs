@@ -4009,6 +4009,9 @@ impl Lower<'_, '_, '_> {
                     Intrinsic::Length if count == 1 && self.in_loop() =>
                         self.length(dst, at, |l| l.call(Service::Intrinsic, dst, at, 1, Intrinsic::Length as u32))?,
                     Intrinsic::CopyProperties if count == 2 => self.copy_fields(dst, at)?,
+                    Intrinsic::ObjectEntries if count == 1 && steps::entry_snapshot(
+                        self.f, self.build.ir, self.pc, &self.ends, &self.iterators, &self.splits,
+                    ) => self.call(Service::Intrinsic, dst, at, count, abi::PRIVATE_ENTRIES)?,
                     _ => self.call(Service::Intrinsic, dst, at, count, *id as u32)?,
                 }
             }

@@ -91,6 +91,12 @@ fn key_updates() {
 }
 
 #[test]
+fn entry_snapshot() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/entry_snapshot.js");
+    check("entry_snapshot", program, include_str!("fixtures/compiled/entry_snapshot.txt"));
+}
+
+#[test]
 fn boxed_indices() {
     let program = include_str!("../../../examples/console-gc/programs/javascript/boxed_indices.js");
     check("boxed_indices", program, include_str!("fixtures/compiled/boxed_indices.txt"));
