@@ -49,6 +49,12 @@ pub(in super::super) fn view(b: &mut FunctionBuilder<'_>, word: Value, slow: Blo
     view
 }
 
+/// The address of the word with the prototype of the object with fields that has this view.
+pub(in super::super) fn prototype(b: &mut FunctionBuilder<'_>, stack: Value, view: Value) -> Value {
+    let at = b.load(MemKind::I64, stack, offset_of!(abi::CallStack, prototype) as i32);
+    b.binary(Bin::Iadd, view, at)
+}
+
 /// The address of the object that the word at `word` refers to.
 pub(in super::super) fn object(b: &mut FunctionBuilder<'_>, word: Value, slow: Block) -> Value {
     require(b, word, abi::REF, slow);

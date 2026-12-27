@@ -18,6 +18,8 @@ pub(crate) enum Start {
 pub(crate) struct Parent {
     pub home: Option<usize>,
     pub member: Const,
+    /// What its initializer was looked up under.
+    pub rules: Rules,
     pub function: FuncId,
     /// Captured cells read by the child. Each must still contain nil
     /// or the exact method whose body was inlined.
@@ -104,14 +106,15 @@ fn path(m: &Module, f: &Function, ends: &Ends, clean: &Clean, pc: usize) -> Opti
         && !m.library.hooks.iter().any(|(h, _)| *h == Hook::Protect);
     let mut facts = BTreeMap::new();
     if let Some(r) = object { facts.insert(r, Fact::Receiver); }
-    let (mut lookup, mut parent) = (None, None::<Parent>);
+    let (mut lookup, mut looked_up, mut parent) = (None, rules, None::<Parent>);
     let mut needs_parent = false;
     let (mut at, mut exit) = (pc + 1, None);
     // Bound the work and the amount of straight-line code per construction. Only
     // follow forward edges with a known answer. No handler or loop entry is crossed.
     for _ in 0..64 {
         let Some(i) = f.code.get(at) else { break };
-        if m.rules_at(f, at) != rules || clean.entering(pc, at).is_some() { break; }
+        // Each store on the path succeeds.
+        if !m.rules_at(f, at).stores_alike(rules) || clean.entering(pc, at).is_some() { break; }
         let mut next = at + 1;
         let temporary = |r| r != init && Some(r) != object && r != class;
         let mut sets = None;
@@ -166,6 +169,7 @@ fn path(m: &Module, f: &Function, ends: &Ends, clean: &Clean, pc: usize) -> Opti
                 let own = (home, member.clone());
                 if lookup.as_ref().is_some_and(|old| old != &own) { break; }
                 lookup = Some(own);
+                looked_up = m.rules_at(f, at);
                 sets = Some((dst, if id == Intrinsic::HasOwn { Fact::Flag(true) } else { Fact::Initializer }));
             }
             Op::FindInitializer { class, ref member, dst } if temporary(dst) => {
@@ -173,13 +177,14 @@ fn path(m: &Module, f: &Function, ends: &Ends, clean: &Clean, pc: usize) -> Opti
                 let own = (home, member.clone());
                 if lookup.as_ref().is_some_and(|old| old != &own) { break; }
                 lookup = Some(own);
+                looked_up = m.rules_at(f, at);
                 sets = Some((dst, Fact::Initializer));
             }
             Op::IsClosure { dst, src, function: id } if temporary(dst) && facts.get(&src) == Some(&Fact::Initializer) => {
                 let Some((home, member)) = lookup.clone() else { break };
                 if !m.functions.get(id)?.traits.method { break; }
                 if parent.as_ref().is_some_and(|p| p.function != id) { break; }
-                parent.get_or_insert(Parent { home, member, function: id, cells: vec![] });
+                parent.get_or_insert(Parent { home, member, rules: looked_up, function: id, cells: vec![] });
                 sets = Some((dst, Fact::Flag(true)));
             }
             // Choose the non-nil arm only when the inliner has exposed
@@ -298,7 +303,7 @@ fn path(m: &Module, f: &Function, ends: &Ends, clean: &Clean, pc: usize) -> Opti
     // A final handoff needs no intermediate owner. Keep the original result
     // register when a handler, debugger or a later use can still read it.
     if matches!(start, Start::New { .. }) && next + 1 < f.code.len() && clean.entering(pc, next).is_none()
-        && m.rules_at(f, next) == rules && ends.ends(next, object)
+        && m.rules_at(f, next).stores_alike(rules) && ends.ends(next, object)
     {
         if let Op::Copy { dst, src } = f.code[next].op {
             if src == object && dst != object && dst != class && dst != init && !scratch.contains(&dst)
@@ -522,6 +527,16 @@ mod tests {
             m.functions[0].code[5].op = Op::SetGlobal { name: Const::text("leaked"), src: p.object };
             assert_eq!(inputs(&first(&m).unwrap()), [(4, 2)]);
         }
+    }
+
+    #[test]
+    fn a_caller_that_ignores_failed_stores_has_the_same_plan() {
+        let mut m = example(false);
+        let rules = m.rules_at(&m.functions[0], 0);
+        for pc in [4, 5] { m.functions[0].code[pc].rules = Some(rules.with(Rules::IGNORED_WRITES)); }
+        assert_eq!(inputs(&first(&m).unwrap()), [(4, 2), (5, 1)]);
+        m.functions[0].code[5].rules = Some(rules.with(Rules::NIL_REMOVES));
+        assert_eq!(inputs(&first(&m).unwrap()), [(4, 2)]);
     }
 
     #[test]

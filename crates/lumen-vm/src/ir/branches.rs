@@ -3,6 +3,7 @@
 //! - What a branch tested is known behind it, on both ways: whether a register holds nil, null, a hole, or something
 //!   that counts as true. A later test that asks the same goes one way. So does a test for a hole of a value that is
 //!   none, which bodies that were put in place of calls have for each argument that can be missing.
+//! - A comparison with nil or a hole gives a constant where it is known what the other one holds.
 //! - A test that only the next branch reads becomes part of that branch.
 //! - A branch to a jump goes where that goes. A jump to what follows goes, and a branch around a jump takes its place.
 //!
@@ -54,8 +55,25 @@ fn of_constant(c: &Const) -> Facts {
         Const::Nil => NIL | EMPTY | NOT_HOLE | FALSE,
         Const::Null => NOT_NIL | EMPTY | NOT_HOLE | FALSE,
         Const::Hole => HOLE | FALSE,
+        Const::Bool(yes) => of_bool(*yes),
         _ => NOT_NIL | NOT_NULL | NOT_HOLE,
     }
+}
+
+fn of_bool(yes: bool) -> Facts { NOT_NIL | NOT_NULL | NOT_HOLE | if yes { TRUE } else { FALSE } }
+
+fn either(f: Facts, yes: Facts, no: Facts) -> Option<bool> {
+    if f & yes != 0 { Some(true) } else if f & no != 0 { Some(false) } else { None }
+}
+
+/// What a comparison with nil or a hole gives, when that is known.
+fn compared(known: &Known, op: &Op) -> Option<bool> {
+    let (Op::Compare { op: Compare::Strict | Compare::Same, lhs, rhs, .. } | Op::BranchCompare { op: Compare::Strict | Compare::Same, lhs, rhs, .. }) = *op
+        else { return None };
+    let (x, y) = (facts(known, lhs), facts(known, rhs));
+    [(x, y), (y, x)].into_iter().find_map(|(x, y)| {
+        if y & HOLE != 0 { either(x, HOLE, NOT_HOLE) } else if y & NIL != 0 { either(x, NIL, NOT_NIL) } else { None }
+    })
 }
 
 /// What the operation leaves in the registers it writes.
@@ -75,7 +93,7 @@ fn apply(known: &mut Known, op: &Op, tested: &BTreeSet<Reg>) {
         // The register of the exception is written where the handler starts.
         Op::Enter { .. } => return,
         Op::Copy { src, .. } => facts(known, *src),
-        op => made(op),
+        op => compared(known, op).map_or_else(|| made(op), of_bool),
     };
     op.visit(&mut |r, written| if written && tested.contains(&r) {
         if new == 0 { known.remove(&r); } else { known.insert(r, new); }
@@ -99,7 +117,6 @@ fn test(known: &Known, op: &Op, steady: bool) -> Option<(Reg, Facts, Facts)> {
 
 /// Whether the test of a branch says yes, when that is known.
 fn answer(known: &Known, op: &Op) -> Option<bool> {
-    let either = |f: Facts, yes: Facts, no: Facts| if f & yes != 0 { Some(true) } else if f & no != 0 { Some(false) } else { None };
     match *op {
         Op::Branch { test, .. } => either(facts(known, test), TRUE, FALSE | EMPTY | HOLE),
         Op::BranchNil { test, empty, .. } => {
@@ -107,11 +124,7 @@ fn answer(known: &Known, op: &Op) -> Option<bool> {
             if !empty { return either(f, NIL, NOT_NIL); }
             if f & EMPTY != 0 { Some(true) } else { (f & NOT_NIL != 0 && f & NOT_NULL != 0).then_some(false) }
         }
-        Op::BranchCompare { op: Compare::Strict, lhs, rhs, .. } => {
-            let (x, y) = (facts(known, lhs), facts(known, rhs));
-            if y & HOLE != 0 { either(x, HOLE, NOT_HOLE) } else if y & NIL != 0 { either(x, NIL, NOT_NIL) } else { None }
-        }
-        _ => None,
+        _ => compared(known, op),
     }
 }
 
@@ -133,7 +146,8 @@ fn tested(f: &Function) -> BTreeSet<Reg> {
     for i in &f.code {
         match i.op {
             Op::Branch { test, .. } | Op::BranchNil { test, .. } => { out.insert(test); }
-            Op::BranchCompare { op: Compare::Strict, lhs, rhs, .. } => out.extend([lhs, rhs]),
+            Op::BranchCompare { op: Compare::Strict | Compare::Same, lhs, rhs, .. } | Op::Compare { op: Compare::Strict | Compare::Same, lhs, rhs, .. } =>
+                out.extend([lhs, rhs]),
             _ => {}
         }
     }
@@ -210,6 +224,10 @@ fn settle(f: &mut Function, steady: bool) -> Option<bool> {
         let mut pc = first;
         loop {
             let op = &mut f.code[pc].op;
+            if let (Op::Compare { dst, .. }, Some(yes)) = (&*op, compared(&known, op)) {
+                *op = Op::Const { dst: *dst, value: Const::Bool(yes) };
+                changed = true;
+            }
             apply(&mut known, op, &tested);
             if let (Some(when), Some(to)) = (when(op), op.target()) {
                 if let Some(yes) = answer(&known, op) {
@@ -341,6 +359,30 @@ mod tests {
             });
             assert_eq!(branches(&m), 1, "{m}");
         }
+    }
+
+    #[test]
+    fn a_comparison_with_a_hole_gives_a_constant_where_the_other_value_is_known() {
+        let compares = |held: Const, asks: bool| {
+            let m = main(|b| {
+                let (x, cell, hole, same) = (b.reg(), b.reg(), b.reg(), b.reg());
+                b.constant(x, held);
+                b.emit(Op::NewCell { dst: cell, src: x });
+                if asks { b.emit(Op::GetCell { dst: x, cell, unset: true }); }
+                b.constant(hole, Const::Hole);
+                b.emit(Op::Compare { dst: same, op: Compare::Same, lhs: hole, rhs: x });
+                for _ in 0..2 {
+                    let over = b.label();
+                    b.branch(same, true, over);
+                    b.set_global("log", same);
+                    b.bind(over);
+                }
+                b.ret(Args::none());
+            });
+            (m.functions[0].code.iter().filter(|i| matches!(i.op, Op::Compare { .. })).count(), branches(&m))
+        };
+        assert_eq!([compares(Const::Hole, false), compares(Const::Num(1.0), false), compares(Const::Nil, false)], [(0, 0); 3]);
+        assert_eq!(compares(Const::Num(1.0), true).0, 1);
     }
 
     #[test]

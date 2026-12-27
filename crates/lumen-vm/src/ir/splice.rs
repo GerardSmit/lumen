@@ -63,7 +63,7 @@ impl Sequence {
 }
 
 /// What control can get to other than from the instruction before it.
-pub(super) struct Straight { entered: BTreeSet<usize> }
+pub(crate) struct Straight { entered: BTreeSet<usize> }
 
 impl Straight {
     pub fn of(f: &Function) -> Self { Self { entered: entered(f) } }

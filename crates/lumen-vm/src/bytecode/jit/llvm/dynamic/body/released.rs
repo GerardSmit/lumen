@@ -3,7 +3,7 @@
 //! same way. Then the slot is the next free one of its kind. Where these things lie is in an [`abi::Burial`].
 //!
 //! Everything else is for [`abi::Service::Clear`], whose place [`release`] takes for all code of a module.
-use super::{abi, aot_abi, Bin, Block, ConvOp, Function, FunctionBuilder, IntCC, MemKind, Refs, Type, Value};
+use super::{abi, aot_abi, borrowed, Bin, Block, ConvOp, Function, FunctionBuilder, IntCC, MemKind, Refs, Type, Value};
 use super::super::births::word_at;
 use super::super::program::Build;
 use lumen_codegen::{FuncRef, Signature};
@@ -137,7 +137,7 @@ fn emit_bury(b: &mut FunctionBuilder<'_>, clear: FuncRef, again: FuncRef) {
     let fields = b.load(MemKind::I64, grown, abi::GROWN_COUNT_OFFSET);
     let start = b.iconst(Type::I64, i64::from(abi::RECORD_FIELDS));
     let start = b.binary(Bin::Iadd, object, start);
-    let proto = at(b, burial, view, offset_of!(abi::Burial, proto));
+    let proto = borrowed::prototype(b, stack, view);
     b.jump(held, &[start, fields, proto]);
 
     b.switch_to_block(other);
@@ -338,12 +338,13 @@ mod tests {
         let mut m = vec![0; 2 * CHUNK];
         put(&mut m, 0, STACK as u64);
         put(&mut m, STACK + offset_of!(abi::CallStack, burial), BURIAL as u64);
+        put(&mut m, STACK + offset_of!(abi::CallStack, prototype), u64::from(PROTO));
         put(&mut m, BURIAL + offset_of!(abi::Burial, chunk), !(CHUNK as u64 - 1));
         for (offset, value) in [
             (offset_of!(abi::Burial, free), FREE), (offset_of!(abi::Burial, left), COUNTED), (offset_of!(abi::Burial, used), USED),
             (offset_of!(abi::Burial, pushed), PUSHED), (offset_of!(abi::Burial, most), 100),
             (offset_of!(abi::Burial, elements), ELEMENTS), (offset_of!(abi::Burial, entries), ENTRIES), (offset_of!(abi::Burial, rest), REST),
-            (offset_of!(abi::Burial, proto), PROTO), (offset_of!(abi::Burial, extras), EXTRAS),
+            (offset_of!(abi::Burial, extras), EXTRAS),
             (offset_of!(abi::Burial, properties), PROPERTIES), (offset_of!(abi::Burial, captures), CAPTURES),
         ] { put32(&mut m, BURIAL + offset, value); }
         put(&mut m, CHUNK + FREE as usize, LIST as u64);

@@ -1686,20 +1686,7 @@ impl Context {
         let Some(init) = r.peek(class, own) else { return DECLINED };
         let parts = Parts::registers(r, a + 1, count);
         let Some(plan) = self.plan(&init).filter(|plan| plan.receives && self.enters(&parts, plan)) else { return DECLINED };
-        // Watch the parent itself first. The second entry must describe
-        // the very same lookup, even if dropping a displaced owner ran
-        // code. Reserve disjoint names for the two kinds of OWN entry.
-        if name < abi::Lookup::PARENT {
-            let (base, child) = (r.get(class), r.get(target));
-            let before = table::changes();
-            self.t_keep_own(&base, name, &init, &plan);
-            if !plan.reads_target && state.module.constants.len() <= abi::Lookup::PARENT as usize
-                && table::changes() == before
-                && child.read_table(|t| t.kind == abi::CLASS && t.proto.same(&base)) == Some(true)
-            {
-                self.t_keep_own(&child, name | abi::Lookup::PARENT, &init, &plan);
-            }
-        }
+        self.t_keep_own(&r.get(class), name, &init, &plan);
         self.push_construction(&parts, &r.get(target), &r.get(a), &init, &plan)?;
         // SAFETY: only compiled code uses the header, and none runs now.
         unsafe { (*state.activations.header()).result = plan.body as usize as u64 };

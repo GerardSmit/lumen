@@ -3021,6 +3021,28 @@ impl Lower<'_, '_, '_> {
         self.b.load(MemKind::I64, object, abi::VIEW_OFFSET as i32)
     }
 
+    /// [`Op::GetPrototype`]. An object or a class with a shape tells what it has for one itself.
+    fn get_prototype(&mut self, dst: u32, src: u32) -> Result<(), String> {
+        let protects = self.build.ir.library.hooks.iter().any(|(h, _)| *h == abi::Hook::Protect);
+        if self.cold() || protects { return self.call(Service::GetPrototype, dst, src, 0, 0); }
+        let slow = self.b.create_block();
+        let view = self.view(src, slow);
+        self.even(view, true, slow);
+        let shape = self.b.load(MemKind::I64, view, std::mem::offset_of!(abi::Direct, shape) as i32);
+        self.even(shape, true, slow);
+        let stack = self.b.load(MemKind::I64, self.ctx, 0);
+        let zero = self.b.iconst(Type::I64, 0);
+        let known = self.b.icmp(IntCC::Ne, shape, zero);
+        self.b.guard(known, slow);
+        let word = borrowed::prototype(&mut self.b, stack, view);
+        borrowed::require(&mut self.b, word, abi::REF, slow);
+        let proto = self.b.load(MemKind::I64, word, abi::BITS_OFFSET as i32);
+        let tag = self.int(abi::REF);
+        self.retain(tag, proto);
+        self.store(dst, abi::REF, MemKind::I64, proto)?;
+        self.or(slow, |l| l.call(Service::GetPrototype, dst, src, 0, 0))
+    }
+
     fn even(&mut self, view: Value, even: bool, slow: Block) {
         borrowed::even(&mut self.b, view, even, slow);
     }
@@ -3892,7 +3914,7 @@ impl Lower<'_, '_, '_> {
                 self.call(Service::SetRun, r(on), first(&items.regs), items.regs.len() as u32, at | open)?;
             }
             Op::CopyValue { dst, src } => self.call(Service::CopyValue, r(dst), r(src), 0, 0)?,
-            Op::GetPrototype { dst, src } => self.call(Service::GetPrototype, r(dst), r(src), 0, 0)?,
+            Op::GetPrototype { dst, src } => self.get_prototype(r(dst), r(src))?,
             Op::SetPrototype { on, proto } => self.call(Service::SetPrototype, r(on), r(proto), 0, 0)?,
             Op::InstanceOf { dst, src, class } => self.call(Service::InstanceOf, r(dst), r(src), r(class), 0)?,
 

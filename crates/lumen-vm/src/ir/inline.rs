@@ -997,6 +997,15 @@ pub(super) mod tests {
 
     /// Runs programs of numbers, closures and calls. The global "log" writes down what is stored in it, and an
     /// error is the value that was thrown.
+    fn compared(op: Compare, a: &Value, b: &Value) -> bool {
+        match (op, a, b) {
+            (Compare::Lt, x, y) => x.number() < y.number(),
+            (Compare::Strict | Compare::Same, Value::Is(x), Value::Is(y)) => x == y,
+            (Compare::Strict | Compare::Same, ..) => false,
+            other => panic!("{other:?}"),
+        }
+    }
+
     #[derive(Default)]
     struct Machine { log: Vec<String>, fuel: usize }
 
@@ -1082,7 +1091,10 @@ pub(super) mod tests {
                     regs[*dst] = Value::Is(Const::Num(match op { Arith::Add => x + y, Arith::Sub => x - y, Arith::Mul => x * y, _ => panic!("{op:?}") }));
                 }
                 Op::Increment { dst, src, by } => regs[*dst] = Value::Is(Const::Num(regs[*src].number() + f64::from(*by))),
-                Op::Compare { dst, op: Compare::Lt, lhs, rhs } => regs[*dst] = Value::Is(Const::Bool(regs[*lhs].number() < regs[*rhs].number())),
+                Op::Compare { dst, op, lhs, rhs } => {
+                    let yes = compared(*op, &regs[*lhs], &regs[*rhs]);
+                    regs[*dst] = Value::Is(Const::Bool(yes));
+                }
                 Op::RestCount { dst } => regs[*dst] = Value::Is(Const::Num(extras.len() as f64)),
                 Op::RestList { dst, .. } => regs[*dst] = Value::list(extras.to_vec()),
                 Op::New { dst, kind: abi::OBJECT | abi::MAP, items } => {
@@ -1106,13 +1118,7 @@ pub(super) mod tests {
                 Op::BranchNil { test, when, to, .. } => if matches!(regs[*test], Value::Is(Const::Nil)) == *when { *pc = *to; },
                 Op::BranchGiven { param, to } => if !matches!(regs[*param], Value::Is(Const::Hole)) { *pc = *to; },
                 Op::BranchCompare { op, lhs, rhs, when, to } => {
-                    let yes = match (op, &regs[*lhs], &regs[*rhs]) {
-                        (Compare::Lt, x, y) => x.number() < y.number(),
-                        (Compare::Strict, Value::Is(x), Value::Is(y)) => x == y,
-                        (Compare::Strict, ..) => false,
-                        other => panic!("{other:?}"),
-                    };
-                    if yes == *when { *pc = *to; }
+                    if compared(*op, &regs[*lhs], &regs[*rhs]) == *when { *pc = *to; }
                 }
                 Op::Enter { handler, value, .. } => handlers.push((*handler, *value)),
                 Op::Leave => { handlers.pop().unwrap(); }

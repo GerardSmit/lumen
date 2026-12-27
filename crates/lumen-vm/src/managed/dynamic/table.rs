@@ -28,7 +28,7 @@ pub use cursor::Cursor;
 pub use functions::{Extras, ExtrasBox, Function, Views};
 pub use services::*;
 pub(in crate::managed::dynamic) use births::Births;
-pub(in crate::managed::dynamic) use images::{burial, walk, Images};
+pub(in crate::managed::dynamic) use images::{burial, walk, Images, PROTOTYPE};
 pub(in crate::managed::dynamic) use known::Known;
 pub(in crate::managed::dynamic) use lookups::Lookups;
 pub(in crate::managed::dynamic) use proto::Unhooked;

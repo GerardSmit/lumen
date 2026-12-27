@@ -565,6 +565,9 @@ impl Context {
 
     /// Key equality without hooks. Consistent with [`Context::hash`].
     pub(super) fn identical(&self, a: &Value, b: &Value) -> bool {
+        let (ta, tb) = (a.tag(), b.tag());
+        // Nothing else stands for a nil, a null or a hole.
+        if ta.min(tb) <= abi::HOLE { return ta == tb; }
         let rules = self.rules();
         #[cfg(feature = "aot-bigint")]
         if let Some(same) = self.big_same(a, b) { return same; }
@@ -572,7 +575,6 @@ impl Context {
         if let Some(order) = self.memory_cmp(a, b) { return order == Ordering::Equal; }
         #[cfg(feature = "aot-buffer")]
         if let Some(order) = self.frozen_cmp(a, b) { return order == Ordering::Equal; }
-        let (ta, tb) = (a.tag(), b.tag());
         if abi::counted(ta) || abi::counted(tb) {
             if ta != tb { return false; }
             if a.same(b) { return true; }

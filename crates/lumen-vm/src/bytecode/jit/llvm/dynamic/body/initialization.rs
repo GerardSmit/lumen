@@ -176,7 +176,7 @@ impl Lower<'_, '_, '_> {
     fn checked_birth(&mut self, p: &Initialization, class: Value, asks: bool, sites: &[u32], miss: Block)
         -> Result<(births::Empty, Value), String>
     {
-        if p.parent.is_some() { self.record_rules()?; }
+        if let Some(parent) = p.parent.as_ref().filter(|_| !self.uniform_rules) { self.write_rules(parent.rules)?; }
         let stack = self.b.load(MemKind::I64, self.ctx, 0);
         let e = births::empty(&mut self.b, stack, class, asks, sites.len() as u32, None, miss);
         let env = self.check_callee(e.closure, p.function as u32, miss)?;
@@ -204,9 +204,13 @@ impl Lower<'_, '_, '_> {
                     borrowed::require(&mut self.b, word, abi::NIL, miss);
                 }
             }
+            // A class that had an instance has fields.
+            let view = self.b.load(MemKind::I64, class, abi::VIEW_OFFSET as i32);
+            let base = borrowed::prototype(&mut self.b, stack, view);
+            let base = borrowed::object(&mut self.b, base, miss);
             let index = self.build.pool.add(&parent.member);
-            let name = self.int(index | abi::Lookup::PARENT);
-            let (_, record, _) = births::own_initializer(&mut self.b, self.ctx, class, name, Some(e.changes), miss);
+            let name = self.int(index);
+            let (_, record, _) = births::own_initializer(&mut self.b, self.ctx, base, name, Some(e.changes), miss);
             let closure = self.b.load(MemKind::I64, record, offset_of!(abi::Lookup, value) as i32 + abi::BITS_OFFSET as i32);
             self.check_callee(closure, parent.function as u32, miss)?;
         }
@@ -214,11 +218,23 @@ impl Lower<'_, '_, '_> {
         Ok((e, shape))
     }
 
-    /// Only the skipped intermediate writes must have no owners. A release
-    /// in their midst could invalidate a subsequent addition.
-    fn guard_scratch(&mut self, p: &Initialization, miss: Block) {
+    /// The skipped intermediate writes must have no owners. A release in
+    /// their midst could invalidate a subsequent addition. What an earlier turn
+    /// of a loop left in registers that nothing reads is released here, before
+    /// any cache is read.
+    fn guard_scratch(&mut self, p: &Initialization, miss: Block) -> Result<(), String> {
         let held = p.scratch_owners(|r| self.known_plain(r));
+        let (stale, held): (Vec<_>, Vec<_>) = held.into_iter().partition(|&r| self.ends.free_at(self.pc, r as usize));
         words::guard_unowned(&mut self.b, self.base, held, miss);
+        if stale.is_empty() { return Ok(()); }
+        let any = words::any_counted(&mut self.b, self.base, stale.iter().copied());
+        let (release, clear) = (self.b.create_block(), self.b.create_block());
+        self.b.brif(any, release, &[], clear, &[]);
+        self.b.switch_to_block(release);
+        for run in stale.chunk_by(|a, b| a + 1 == *b) { self.clear_words(run[0], run[0] + run.len() as u32)?; }
+        self.b.jump(clear, &[]);
+        self.b.switch_to_block(clear);
+        Ok(())
     }
 
     pub(super) fn guard_instance(&mut self, dst: usize, class: usize, values: &[usize], span: usize, other: usize) -> Result<(), String> {
@@ -239,7 +255,7 @@ impl Lower<'_, '_, '_> {
             self.check(never, miss);
             return Ok(());
         }
-        self.guard_scratch(&p, miss);
+        self.guard_scratch(&p, miss)?;
         let class = self.object(class as u32, miss);
         let (e, _) = self.checked_birth(&p, class, asks, &sites, miss)?;
         for &r in values {
@@ -265,6 +281,7 @@ impl Lower<'_, '_, '_> {
         let sites: Vec<_> = p.fields.iter().map(|field| self.build.field_site(self.unit, field.pc)).collect();
         if sites.contains(&0) { return Ok(()); }
         let miss = self.b.create_block();
+        self.guard_scratch(p, miss)?;
         let class = self.object(class, miss);
         let cell = borrowed::word(&mut self.b, self.base, object);
         let count = self.b.iconst(Type::I64, p.fields.len() as i64);
@@ -290,7 +307,6 @@ impl Lower<'_, '_, '_> {
                 (Target::Existing(view), shape)
             }
         };
-        self.guard_scratch(p, miss);
         let mut inputs = Vec::with_capacity(p.fields.len());
         for field in &p.fields {
             let src = match &field.value {

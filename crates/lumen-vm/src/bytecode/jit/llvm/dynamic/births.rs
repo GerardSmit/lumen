@@ -780,14 +780,14 @@ mod tests {
     }
 
     #[test]
-    fn a_parent_lookup_is_separate_and_must_match_the_birth_count() {
+    fn the_own_initializer_of_a_parent_must_match_the_birth_count() {
         let mut f = Function::new("parent", Signature::new(vec![Type::I64], vec![Type::I64]));
         let mut b = FunctionBuilder::new(&mut f);
         let entry = b.create_entry_block();
         let ctx = b.block_params(entry)[0];
         let miss = b.create_block();
         let class = b.iconst(Type::I64, CLASS as i64);
-        let name = b.iconst(Type::I32, i64::from(NAME | abi::Lookup::PARENT));
+        let name = b.iconst(Type::I32, i64::from(NAME));
         let now = b.iconst(Type::I32, 5);
         let (_, found, _) = own_initializer(&mut b, ctx, class, name, Some(now), miss);
         b.ret(&[found]);
@@ -797,8 +797,6 @@ mod tests {
         b.finish();
         let find = |mem| run(&f, &mut BufferEnv { mem }, &[0]).unwrap()[0];
         let mut m = memory(false);
-        assert_eq!(find(m.clone()), 0);
-        put(&mut m, LOOKUPS + offset_of!(abi::Lookup, key), abi::Lookup::key(NAME | abi::Lookup::PARENT, 0) | abi::Lookup::OWN);
         assert_eq!(find(m.clone()), LOOKUPS as u64);
         put32(&mut m, LOOKUPS + offset_of!(abi::Lookup, changes), 6);
         assert_eq!(find(m), 0);

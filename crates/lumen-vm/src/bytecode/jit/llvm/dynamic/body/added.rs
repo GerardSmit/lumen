@@ -186,12 +186,20 @@ fn store(b: &mut FunctionBuilder<'_>, Way { removes, moves, alone }: Way, [ctx, 
         b.load(MemKind::I64, view, field(offset_of!(abi::Direct, proto))),
     );
     let room = b.load(MemKind::I64, view, field(offset_of!(abi::Direct, field_room)));
-    let (stack, record) = borrowed::record_of(b, ctx, site, other);
+    let absent = b.create_block();
+    let learned = b.append_block_param(other, Type::I32);
+    let (stack, record) = borrowed::record_of(b, ctx, site, absent);
 
     let now = changes(b, stack);
     let (hit, next, own_count) = step(b, record, shape, proto, now);
-    b.guard(hit, other);
-    b.jump(takes, &[next, own_count]);
+    let differs = b.create_block();
+    b.brif(hit, takes, &[next, own_count], differs, &[]);
+    b.switch_to_block(differs);
+    let keeps = if alone { b.iconst(Type::I32, 0) } else { holds(b, record, now) };
+    b.jump(other, &[keeps]);
+    b.switch_to_block(absent);
+    let nothing = b.iconst(Type::I32, 0);
+    b.jump(other, &[nothing]);
 
     b.switch_to_block(other);
     if alone {
@@ -199,6 +207,8 @@ fn store(b: &mut FunctionBuilder<'_>, Way { removes, moves, alone }: Way, [ctx, 
     } else {
         let has = b.create_block();
         let (next, count) = shared_step(b, ctx, (shape, proto), name, has);
+        // The service teaches a site its first step. What constructs an object at once reads the sites only.
+        b.guard(learned, miss);
         b.jump(takes, &[next, count]);
         b.switch_to_block(has);
         replace(b, ctx, (view, shape), name, (value, tag), moves, miss);
@@ -218,6 +228,20 @@ fn store(b: &mut FunctionBuilder<'_>, Way { removes, moves, alone }: Way, [ctx, 
     give(b, value, tag, slot, moves);
     publish(b, object, view, to, count);
     b.jump(done, &[]);
+}
+
+/// Whether the site knows a step or a slot of some shape that is still right.
+fn holds(b: &mut FunctionBuilder<'_>, record: Value, now: Value) -> Value {
+    let field = |offset: usize| offset as i32;
+    let shape = b.load(MemKind::I64, record, field(offset_of!(abi::Method, shape)));
+    let then = b.load(MemKind::I32, record, field(offset_of!(abi::Method, changes)));
+    let slot = b.load(MemKind::I32, record, field(offset_of!(abi::Method, slot)));
+    let (none, zero) = (b.iconst(Type::I32, 0), b.iconst(Type::I64, 0));
+    let some = b.icmp(IntCC::Ne, shape, zero);
+    let replaces = b.icmp(IntCC::Ne, slot, none);
+    let current = b.icmp(IntCC::Eq, now, then);
+    let right = b.binary(Bin::Bor, replaces, current);
+    b.binary(Bin::Band, some, right)
 }
 
 /// Whether this site's addition still applies, the resulting shape and the count
@@ -412,6 +436,24 @@ mod tests {
         put32(&mut m, r + offset_of!(abi::Lookup, value) + abi::AUX_OFFSET as usize, value.aux);
         put(&mut m, r + offset_of!(abi::Lookup, value) + abi::BITS_OFFSET as usize, value.bits);
         m
+    }
+
+    #[test]
+    fn a_site_without_a_step_of_its_own_asks_for_one() {
+        let step = shared(abi::LOOKUP_ADD, abi::Lookup::STORES, abi::Word { tag: abi::NIL, aux: 2, bits: AFTER });
+        for (at, value) in [
+            (RECORD + offset_of!(abi::Method, shape), 0), (RECORD + offset_of!(abi::Method, changes), 4),
+            (STACK + offset_of!(abi::CallStack, method_count), 0),
+        ] {
+            let mut m = step.clone();
+            put32(&mut m, at, value);
+            assert_eq!(add(false, m.clone()), (0, m), "without {at}");
+        }
+        // One that replaces the field in other objects keeps that.
+        let mut m = step;
+        put32(&mut m, RECORD + offset_of!(abi::Method, changes), 4);
+        put32(&mut m, RECORD + offset_of!(abi::Method, slot), 1);
+        assert_eq!(add(false, m).0, 1);
     }
 
     #[test]

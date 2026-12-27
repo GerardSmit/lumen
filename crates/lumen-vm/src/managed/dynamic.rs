@@ -635,7 +635,7 @@ impl Activations {
         let stack = abi::CallStack {
             cells: 0, top: 0, end: 0, frames: 0, depth: 0, room: 0, limit: 0, sites: 0, site_count: 0, marked: 0, constants: 0,
             methods: 0, method_count: 0, changes: table::changes_address(),
-            globals: 0, global_count: 0, writes: table::writes_address(), rules: 0, callees: 0, result: 0, lookups: 0, lookup_mask: 0, births: 0, closures: 0, literals: 0, literal_count: 0, burial: table::burial(), statics: 0, library: 0, walk: table::walk(),
+            globals: 0, global_count: 0, writes: table::writes_address(), rules: 0, callees: 0, result: 0, lookups: 0, lookup_mask: 0, births: 0, closures: 0, literals: 0, literal_count: 0, burial: table::burial(), prototype: table::PROTOTYPE, statics: 0, library: 0, walk: table::walk(),
         };
         // Nobody relies on a member yet, and nothing was put in the place of how values are gone over.
         let library = alloc::sync::Arc::new([0, 1].map(core::sync::atomic::AtomicU32::new));

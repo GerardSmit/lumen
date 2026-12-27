@@ -46,7 +46,7 @@ const LAYOUT: abi::Burial = {
     abi::Burial {
         chunk: 0, free: 0, left: 0, used: 0, pushed: 0, most: 0,
         elements: (offset_of!(Table, items) + size_of::<usize>()) as u32, entries: offset_of!(Table, map) as u32,
-        rest: offset_of!(Table, rest) as u32, proto: offset_of!(Table, proto) as u32,
+        rest: offset_of!(Table, rest) as u32,
         extras: offset_of!(Function, extras) as u32, properties: offset_of!(Function, fields) as u32,
         captures: size_of::<Function>() as u32,
     }
@@ -82,6 +82,9 @@ const _: () = {
     assert!(offset_of!(Held, val) + offset_of!(Plain, 1) == abi::ENTRY_VALUE as usize);
     assert!(OrderedMap::<Value, Prop>::STATE_BITS == !(abi::ENTRY_GONE - 1));
 };
+
+/// See [`abi::CallStack::prototype`].
+pub(in crate::managed::dynamic) const PROTOTYPE: u64 = core::mem::offset_of!(Table, proto) as u64;
 
 /// Where compiled code finds the entries of a map or set.
 pub(in crate::managed::dynamic) fn walk() -> abi::Walk {

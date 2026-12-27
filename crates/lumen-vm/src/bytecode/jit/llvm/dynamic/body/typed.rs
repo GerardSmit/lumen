@@ -1159,6 +1159,7 @@ impl<'f> Lower<'_, 'f, '_> {
     /// Lower the typed body and return its entry.
     pub(super) fn typed_body(&mut self, t: Typed, labels: &BTreeSet<Node>) -> Result<Block, String> {
         let mut skipped = BTreeSet::new();
+        let values_before = ir::splice::Straight::of(self.f);
         let accessors = fields::Accessors::new(self, &t);
         let blocks: BTreeMap<Node, Block> = t.states.keys().map(|&node| (node, self.b.create_block())).collect();
         self.overlay = Some(Overlay { vars: Vars::new(), regs: Regs::new(), edges: vec![], whole: Default::default(), lent: Default::default(), late: false, lending: t.lending(), span: None, window: false });
@@ -1376,6 +1377,14 @@ impl<'f> Lower<'_, 'f, '_> {
                             for &r in &u.reads {
                                 if before.get(&r) == Some(&Kind::Nil) { self.known.insert(r, abi::NIL); }
                             }
+                        }
+                    }
+                    if let ir::Op::Compare { lhs, rhs, .. } | ir::Op::BranchCompare { lhs, rhs, .. } = self.f.code[pc].op {
+                        for r in [lhs, rhs] {
+                            let Some((at, _)) = values_before.origin(self.f, pc, r) else { continue };
+                            let ir::Op::Const { value, .. } = &self.f.code[at].op else { continue };
+                            let tag = match value { Const::Hole => abi::HOLE, Const::Null => abi::NULL, Const::Nil => abi::NIL, _ => continue };
+                            self.known.insert(r as u32, tag);
                         }
                     }
                     self.overlay()?.regs = regs.clone();

@@ -98,6 +98,8 @@ pub struct CallStack {
     pub literal_count: u64,
     /// The address of the [`Burial`] of this runtime, or zero when objects go through it alone.
     pub burial: u64,
+    /// The offset from the view of an object with fields to the word with its prototype.
+    pub prototype: u64,
     /// The address of the first static of the program, one word each. It stays as long as the program is open.
     pub statics: u64,
     /// The address of two `u32`, each 1, and not 0, while something is as declared. It becomes zero for good. The address
@@ -269,8 +271,7 @@ pub struct Method {
 /// A record with [`LOOKUP_OWN`] is of one class, whose address is in place of the shape, with [`Lookup::OWN`] in the
 /// key: the class itself has the function `value` under that name while the count of changes is `changes`, and
 /// [`Service::InitializeEnter`] may enter it. `proto` is the number of that function then, with [`Lookup::ASKS`]
-/// when it reads the class that is constructed. With [`Lookup::PARENT`] in the name, the record
-/// is keyed by the child class and describes the own initializer of its immediate prototype.
+/// when it reads the class that is constructed.
 #[repr(C)]
 pub struct Lookup {
     pub shape: u64,
@@ -298,9 +299,6 @@ impl Lookup {
     pub const STORES: u64 = 1 << 63;
     /// Set in the keys of what a class itself has.
     pub const OWN: u64 = 1 << 62;
-    /// Reserved in the name of an OWN lookup. Modules with a constant
-    /// using this bit publish neither kind of lookup for that name.
-    pub const PARENT: u32 = 1 << 31;
     pub const ASKS: u64 = 1 << 32;
     /// Set in the keys of what copies get.
     pub const COPIES: u64 = Self::STORES | Self::OWN;
@@ -368,11 +366,10 @@ pub struct Burial {
     pub pushed: u32,
     pub most: u32,
     /// Offsets from the view of an object with fields: of words that are zero when it has no elements, no entries
-    /// and nothing rare, and of its prototype.
+    /// and nothing rare.
     pub elements: u32,
     pub entries: u32,
     pub rest: u32,
-    pub proto: u32,
     /// Offsets from the view of a function: of a word that is zero for a closure as written, of the object with its
     /// properties, and of its captures.
     pub extras: u32,
@@ -725,6 +722,9 @@ pub struct Rules(pub u128);
 impl Rules {
     pub const fn has(self, bit: Self) -> bool { self.0 & bit.0 != 0 }
     pub const fn with(self, bit: Self) -> Self { Self(self.0 | bit.0) }
+    pub const fn without(self, bit: Self) -> Self { Self(self.0 & !bit.0) }
+    /// Whether the two only differ in what becomes of a store that fails.
+    pub const fn stores_alike(self, other: Self) -> bool { self.without(Self::IGNORED_WRITES).0 == other.without(Self::IGNORED_WRITES).0 }
     /// Bits 0..4 hold an index policy, bits 4..8 a text unit mode, bits 8..12
     /// a number format. See the parent module and [`NumberFormat`].
     pub const fn new(index: u32, units: u32, format: NumberFormat) -> Self {

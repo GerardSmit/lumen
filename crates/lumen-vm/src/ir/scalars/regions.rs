@@ -114,7 +114,7 @@ fn region(a: &Analysis<'_>, pc: usize, p: &Initialization, layouts: bool) -> Opt
             }
         }
         let caught = a.pads[at].iter().any(|&h| before.keys().any(|&r| !a.ends.free_at(h, r)));
-        if before.is_empty() || caught || a.rules(at) != rules || !step.kept.is_empty()
+        if before.is_empty() || caught || !a.rules(at).stores_alike(rules) || !step.kept.is_empty()
             || matches!(step.act, Act::Leave) && !local(op)
         {
             // Return to the ordinary instruction, with every live alias
