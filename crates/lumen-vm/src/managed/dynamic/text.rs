@@ -262,7 +262,7 @@ impl Context {
         if let [only] = parts {
             if only.is_text() { return Ok(only.clone()); }
         }
-        if let Some(joined) = self.concat_words(parts.len(), |i| parts[i].word()) { return joined; }
+        if let Some(joined) = self.concat_words(parts.len(), |i| parts[i].word(), None) { return joined; }
         let mode = self.rules().units();
         let mut out: Vec<u8> = Vec::new();
         let mut valid = true;
@@ -320,13 +320,13 @@ impl Context {
         let text = |v: &Value| matches!(v.tag(), abi::TEXT | abi::SHORT);
         if !text(a) || !text(b) {
             let formats = (text(a) || text(b)) && self.rules().has(Rules::ADD_FORMATS);
-            return if formats { self.concat_words(2, |i| if i == 0 { a.word() } else { b.word() }) } else { None };
+            return if formats { self.concat_words(2, |i| if i == 0 { a.word() } else { b.word() }, None) } else { None };
         }
         let mode = self.rules().units();
         if a.tag() == abi::SHORT || b.tag() == abi::SHORT {
             // A long text stays as it is behind a lazy concatenation.
             if long_text(a.word()) || long_text(b.word()) {
-                return self.concat_words(2, |i| if i == 0 { a.word() } else { b.word() });
+                return self.concat_words(2, |i| if i == 0 { a.word() } else { b.word() }, None);
             }
             return with_plain_bytes(a, mode, |x| with_plain_bytes(b, mode, |y| {
                 (!seam(mode, x, y)).then(|| self.join_bytes(mode, x, y))
@@ -441,15 +441,15 @@ impl Context {
 
     /// The texts and plain numbers of registers `first..first + count` joined into one text, see
     /// [`Context::concat_words`].
-    pub(super) fn concat_quick(&self, r: &Regs, first: u32, count: u32) -> Option<Res<Value>> {
-        self.concat_words(count as usize, |i| r.word(first + i as u32))
+    pub(super) fn concat_quick(&self, r: &Regs, first: u32, count: u32, take: bool) -> Option<Res<Value>> {
+        self.concat_words(count as usize, |i| r.word(first + i as u32), take.then_some((r, first)))
     }
 
     /// The texts and plain numbers in `count` words joined into one text, as [`Context::concat`]
     /// joins them but without its copies. A long text at either end, such as one that grows, is not
     /// read at all. None when a word holds anything else, a text of another spelling or a symbol, or
     /// when the halves of a surrogate pair may meet. The words own their texts meanwhile.
-    fn concat_words(&self, count: usize, word: impl Fn(usize) -> Word) -> Option<Res<Value>> {
+    fn concat_words(&self, count: usize, word: impl Fn(usize) -> Word, take: Option<(&Regs, u32)>) -> Option<Res<Value>> {
         enum Part<'a> {
             Text(core::mem::ManuallyDrop<Text>),
             Short(Short),
@@ -482,14 +482,23 @@ impl Context {
             if i > 0 && mode == UTF16 && edges(&text.buffer).0 { return None; }
             parts[i] = Part::Text(text);
         }
-        if let (2, Part::Text(x), Part::Text(y)) = (count, &parts[0], &parts[1]) {
-            return self.join_pair(x, y).transpose();
+        let prefix = take.filter(|_| match &parts[0] {
+            Part::Text(t) => word(0).aux == mode && t.buffer.strong_count() == 1 && parts[1..count].iter().all(|p| {
+                !matches!(p, Part::Text(s) if s.buffer.len() > t.buffer.len().max(64))
+            }),
+            _ => false,
+        });
+        if prefix.is_none() {
+            if let (2, Part::Text(x), Part::Text(y)) = (count, &parts[0], &parts[1]) {
+                return self.join_pair(x, y).transpose();
+            }
         }
         let long = |i: usize| match &parts[i] {
             Part::Text(t) if t.buffer.len() >= CONS_MIN => Some(&**t),
             _ => None,
         };
-        let (from, to, end) = if let Some(t) = long(0) { (1, count, Some(t)) }
+        let (from, to, end) = if prefix.is_some() { (1, count, None) }
+            else if let Some(t) = long(0) { (1, count, Some(t)) }
             else if let Some(t) = long(count - 1) { (0, count - 1, Some(t)) }
             else { (0, count, None) };
         let join = |shown: &[u8], ends: &[usize]| {
@@ -512,6 +521,19 @@ impl Context {
                 total = total.saturating_add(slices[i].len());
             }
             if total > self.text_budget() { return Some(self.oversized("string length")); }
+            if let Some((r, first)) = prefix {
+                // SAFETY: the first register still owns this text. No suffix can
+                // borrow its bytes since each comes from another owning register.
+                let mut head = unsafe { super::text_view(r.word(first)) };
+                if head.buffer.len() > self.text_budget() - total { return Some(self.oversized("string length")); }
+                let rest = &slices[1..count];
+                if head.buffer.append_parts_in_place(rest) { return Some(Ok(r.take(first))); }
+                // If spare room is too expensive, leave the original intact
+                // for the ordinary join, which can use a rope or an exact fit.
+                let buffer = head.buffer.try_grown_parts(rest)?;
+                self.pace(buffer.len().saturating_mul(2));
+                return Some(Ok(Value::text(Text { mode, buffer, symbol: false })));
+            }
             if to - from == count && total <= abi::SHORT_BYTES {
                 let mut all = [0u8; abi::SHORT_BYTES];
                 let mut at = 0;
@@ -2576,6 +2598,33 @@ mod plain_tests {
     }
 
     #[test]
+    fn a_dead_first_operand_can_take_a_whole_suffix_but_a_shared_one_cannot() {
+        with_names(rules(), &[], |ctx| {
+            let mut cells = [ctx.new_text("a long prefix ").unwrap(), Value::num(12.0),
+                ctx.new_text("é").unwrap(), Value::num(-0.0), Value::int(-9)];
+            // SAFETY: the cells outlive every use of the registers.
+            let r = unsafe { Regs::new(cells.as_mut_ptr().cast()) };
+            let join = |take| ctx.concat_quick(&r, 0, 5, take).unwrap().unwrap();
+            r.set(0, join(true));
+            let buffer = r.word(0).bits;
+            let _ = ctx.hash(&r.get(0)).unwrap();
+            r.set(0, join(true));
+            assert_eq!(r.word(0).bits, buffer);
+            let expected = ctx.new_text("a long prefix 12é0-912é0-9").unwrap();
+            assert!(ctx.identical(&r.get(0), &expected));
+            assert_eq!(ctx.hash(&r.get(0)).unwrap(), ctx.hash(&expected).unwrap());
+            drop(join(false));
+            let kept = r.get(0);
+            r.set(0, join(true));
+            assert!(ctx.identical(&kept, &expected));
+            assert_eq!(shown(ctx, &r.get(0)), "a long prefix 12é0-912é0-912é0-9");
+            r.set(2, r.get(0));
+            let doubled = join(true);
+            assert_eq!(shown(ctx, &doubled), format!("{0}12{0}0-9", shown(ctx, &r.get(0))));
+        });
+    }
+
+    #[test]
     fn appended_halves_of_a_pair_are_left_to_the_general_join() {
         with_names(rules(), &[], |ctx| {
             let pair = ctx.new_text("\u{1f642}").unwrap();
@@ -2584,6 +2633,7 @@ mod plain_tests {
             // SAFETY: the cells outlive every use of the registers.
             let r = unsafe { Regs::new(cells.as_mut_ptr().cast()) };
             assert!(!ctx.append_quick(&r, 0, r.word(1)));
+            assert!(ctx.concat_quick(&r, 0, 2, true).is_none());
         });
     }
 

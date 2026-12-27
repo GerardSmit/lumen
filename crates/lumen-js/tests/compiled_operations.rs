@@ -79,6 +79,12 @@ fn match_candidates() {
 }
 
 #[test]
+fn text_owners() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/text_owners.js");
+    check("text_owners", program, include_str!("fixtures/compiled/text_owners.txt"));
+}
+
+#[test]
 fn boxed_indices() {
     let program = include_str!("../../../examples/console-gc/programs/javascript/boxed_indices.js");
     check("boxed_indices", program, include_str!("fixtures/compiled/boxed_indices.txt"));

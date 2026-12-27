@@ -3747,7 +3747,11 @@ impl Lower<'_, '_, '_> {
             },
             Op::Increment { dst, src, by } => self.increment(r(dst), r(src), *by)?,
             Op::Length { dst, src } => self.access(Service::Len, r(dst), r(src), 0, 0)?,
-            Op::Concat { dst, parts } => { let at = first(parts); self.call(Service::Concat, r(dst), at, at + parts.len() as u32 - 1, 0)?; }
+            Op::Concat { dst, parts } => {
+                let at = first(parts);
+                let take = self.ends.ends(self.pc, at as usize);
+                self.call(Service::Concat, r(dst), at, at + parts.len() as u32 - 1, u32::from(take))?;
+            }
             Op::Format { dst, src, quoted, spec } => self.call(Service::Format, r(dst), r(src), spec.map_or(0, |r| r as u32), u32::from(*quoted))?,
 
             Op::GetIndex { dst, on, key } => self.access(Service::GetIndex, r(dst), r(on), r(key), 0)?,

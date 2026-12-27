@@ -1398,6 +1398,7 @@ services! {
     /// `R(a) = length of R(b)`.
     Len = 9, "aot-dynamic", lumen_d1_len, ANY;
     /// `R(a) = R(b) .. R(b+1) .. ... .. R(c)`, formatted and joined once.
+    /// With `imm = 1` the first operand dies here and its buffer may be taken on success.
     Concat = 10, "aot-dynamic", lumen_d1_concat, ANY;
     /// `R(a) = R(b)` converted to the tag `imm` (NUM, INT, BOOL, INT32,
     /// FLOAT32, or REF for text). `c` selects a saturating (1), wrapping (0)

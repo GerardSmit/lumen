@@ -875,17 +875,18 @@ impl StrCore {
     #[inline]
     #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
     pub fn append_in_place(&mut self, x: &[u8]) -> bool {
-        let h = self.hdr();
-        if h.strong.get() != 1 {
-            return false;
-        }
-        let len = h.len.get() as usize;
-        let n = x.len();
-        if len + n > (h.cap.get() & CAP_MASK) as usize {
-            return false;
-        }
-        // SAFETY: the unique buffer has room for this suffix.
-        unsafe { self.write_tail(&[x], (len + n) as u32) };
+        self.append_parts_in_place(&[x])
+    }
+
+    /// Check ownership and capacity for the entire suffix before writing a byte.
+    #[inline]
+    #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
+    pub(crate) fn append_parts_in_place(&mut self, parts: &[&[u8]]) -> bool {
+        let Some(total) = Self::joined_len(self.len(), parts) else { return false };
+        if total == self.hdr().len.get() { return true; }
+        if self.strong_count() != 1 || total > (self.hdr().cap.get() & CAP_MASK) { return false; }
+        // SAFETY: only flat buffers have spare room, and no other owner can observe the tail.
+        unsafe { self.write_tail(parts, total) };
         true
     }
 
@@ -893,10 +894,17 @@ impl StrCore {
     /// every byte a few times at most. None when that is too large or memory ran out.
     #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
     pub fn try_grown(&self, x: &[u8]) -> Option<StrCore> {
-        let bytes = self.as_bytes();
-        let room = bytes.len().checked_add(x.len())?.checked_mul(2)?.max(32);
-        let mut grown = StrCore::try_alloc(bytes, u32::try_from(room).ok()?)?;
-        grown.append_in_place(x).then_some(grown)
+        self.try_grown_parts(&[x])
+    }
+
+    #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
+    pub(crate) fn try_grown_parts(&self, parts: &[&[u8]]) -> Option<StrCore> {
+        let total = Self::joined_len(self.len(), parts)?;
+        if !self.try_flatten() { return None; }
+        let mut grown = Self::try_alloc(self.as_bytes(), (total * 2).clamp(32, CAP_MASK))?;
+        // SAFETY: this new flat buffer is large enough for the entire suffix.
+        unsafe { grown.write_tail(parts, total) };
+        Some(grown)
     }
 
     /// The header that holds this string's cached hash: its own, or a concatenation's flat
@@ -952,28 +960,15 @@ impl StrCore {
     /// Doubles (at least) so a rebuilt accumulator amortizes the next appends.
     #[cfg(feature = "hosted")]
     pub fn concat_grown(&self, x: &[u8]) -> StrCore {
-        let total = Self::joined_len(self.len(), &[x]).expect("string too large");
-        let mut s = self.grown_for(total);
-        // SAFETY: the new buffer has room for both parts.
-        unsafe { s.write_tail(&[x], total) };
-        s
-    }
-
-    #[cfg(feature = "hosted")]
-    fn grown_for(&self, total: u32) -> StrCore {
-        StrCore::alloc(self.as_bytes(), (total * 2).clamp(32, CAP_MASK))
+        self.try_grown(x).expect("string too large or allocation failed")
     }
 
     /// Append the whole suffix with one capacity and ownership check.
     #[cfg(feature = "hosted")]
     pub(super) fn push_parts(&mut self, parts: &[&[u8]]) {
-        let total = Self::joined_len(self.len(), parts).expect("string too large");
-        if total == self.hdr().len.get() { return; }
-        if self.strong_count() != 1 || total > (self.hdr().cap.get() & CAP_MASK) {
-            *self = self.grown_for(total);
+        if !self.append_parts_in_place(parts) {
+            *self = self.try_grown_parts(parts).expect("string too large or allocation failed");
         }
-        // SAFETY: only flat buffers have spare room, and a shared one was copied.
-        unsafe { self.write_tail(parts, total) };
     }
 }
 
