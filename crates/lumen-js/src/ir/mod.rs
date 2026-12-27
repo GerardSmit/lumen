@@ -62,7 +62,7 @@ pub(super) fn rules(strict: bool) -> Rules {
         .with(Rules::PROTOTYPE_FIELD).with(Rules::UNBOUND_NAMES_THROW).with(Rules::RANGES_FROM_END).with(Rules::CONSTRUCTOR_RESULT)
         .with(Rules::CLASS_NEEDS_NEW).with(Rules::DISTINCT_BIGINTS).with(Rules::NAMES_CALLEES).with(Rules::ITERATOR_RECORDS)
         .with(Rules::ITERABLES_ONLY).with(Rules::PRIMITIVE_KEYS).with(Rules::IMPOSSIBLE_SIZES_THROW).with(Rules::BASES_CONSTRUCT)
-        .with(Rules::COLLECTION_FIELDS)
+        .with(Rules::COLLECTION_FIELDS).with(Rules::DELETE_RESULT)
 }
 
 /// The text of a number, as JavaScript writes it.

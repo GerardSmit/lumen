@@ -252,6 +252,9 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         }
         I::HasAttribute => Ok(Value::bool(ctx.has_attribute(&subject, &arg(args, 1))?)),
         I::DeleteAttribute => {
+            if ctx.rules().has(Rules::DELETE_RESULT) {
+                return ctx.t_delete_with(&subject, &arg(args, 1), false).map(Value::bool);
+            }
             if !ctx.remove_property(&subject, &arg(args, 1))? && ctx.rules().has(Rules::MISSING_THROWS) {
                 return ctx.raise(MISSING);
             }
@@ -351,7 +354,7 @@ fn other_items(ctx: &Context, v: &Value, mode: u32) -> Res<Vec<Value>> {
 
 /// Whether a value has an own key that no table of it holds: a position or the length of a text,
 /// the length of a list, the length or name of a function.
-fn implied_key(ctx: &Context, v: &Value, key: &Value) -> Res<bool> {
+pub(in crate::managed::dynamic) fn implied_key(ctx: &Context, v: &Value, key: &Value) -> Res<bool> {
     if v.is_empty() { return ctx.raise_with(abi::TYPE, abi::MSG_NO_OBJECT, Vec::new()); }
     let text = is_plain_text(v);
     let function = v.tag() == abi::NATIVE || v.with_function(|_| ()).is_some();

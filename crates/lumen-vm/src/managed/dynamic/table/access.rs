@@ -2285,13 +2285,17 @@ impl Context {
         Ok(self.remove(fields.as_ref().unwrap_or(on), key)?.is_some())
     }
 
-    /// The Delete service: whether the key existed.
+    /// Delete can report either success or whether the key existed.
     pub(super) fn t_delete(&self, on: &Value, key: &Value) -> Res<bool> {
+        self.t_delete_with(on, key, !self.rules().has(Rules::IGNORED_WRITES))
+    }
+
+    pub(in crate::managed::dynamic) fn t_delete_with(&self, on: &Value, key: &Value, strict: bool) -> Res<bool> {
+        let refused = || if strict { self.raise(abi::TYPE) } else { Ok(false) };
         #[cfg(feature = "aot-buffer")]
         if let Some(mut info) = self.typed_info(on).filter(|v| v.text_indices(self.rules())) {
             match self.t_view_key(on, &mut info, key)? {
-                ViewKey::Number(index) if index.is_some_and(|i| i < self.typed_count(&info)) =>
-                    return if self.rules().has(Rules::IGNORED_WRITES) { Ok(false) } else { self.raise(abi::TYPE) },
+                ViewKey::Number(index) if index.is_some_and(|i| i < self.typed_count(&info)) => return refused(),
                 ViewKey::Number(_) => {}
                 ViewKey::Name(name) => {
                     if let Some(fields) = self.typed_fields(on) { self.remove(&fields, &name)?; }
@@ -2304,6 +2308,21 @@ impl Context {
                 let done = self.call_value(&h, vec![on.clone(), key.clone()])?;
                 return self.truthy(&done);
             }
+        }
+        if self.rules().has(Rules::DELETE_RESULT) {
+            if on.table_kind() == Some(abi::LIST) || on.is_text() {
+                if super::super::library::implied_key(self, on, key)? { return refused(); }
+                if on.is_text() { return Ok(true); }
+            }
+            // Check the descriptor without calling a getter. Sealing an object
+            // cannot make deleting an absent or inherited property fail.
+            let fields = on.collection_fields();
+            let target = fields.as_ref().unwrap_or(on);
+            if target.read_table(|t| t.frozen() || t.flags & SEALED != 0) == Some(true) {
+                return if self.has_own(on, key)? { refused() } else { Ok(true) };
+            }
+            self.remove_property(on, key)?;
+            return Ok(true);
         }
         let existed = self.remove_property(on, key)?;
         if !existed && self.rules().has(Rules::MISSING_THROWS) {
@@ -2403,6 +2422,23 @@ mod index_tests {
         Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
             .with(Rules::TEXT_KEYS).with(Rules::FIELDS_ARE_KEYS).with(Rules::SPARSE_LISTS)
             .with(Rules::NUMERIC_KEYS_UNIFY).with(Rules::PROTOTYPE_FIELD)
+    }
+
+    #[test]
+    fn deletion_on_a_frozen_object_distinguishes_an_own_key_from_a_missing_one() {
+        let rules = property_rules().with(Rules::DELETE_RESULT);
+        for strict in [false, true] {
+            with_names(if strict { rules } else { rules.with(Rules::IGNORED_WRITES) }, &["key", "absent"], |ctx| {
+                let on = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+                let key = ctx.constant(0);
+                ctx.raw_set(&on, key.clone(), Value::num(1.0)).unwrap();
+                ctx.intrinsic(Intrinsic::Freeze, vec![on.clone()]).unwrap();
+                assert!(ctx.t_delete(&on, ctx.constant(1)).unwrap());
+                let deleted = ctx.t_delete(&on, key);
+                if strict { assert!(deleted.is_err()); } else { assert!(!deleted.unwrap()); }
+                assert!(ctx.has_own(&on, key).unwrap());
+            });
+        }
     }
 
     #[test]

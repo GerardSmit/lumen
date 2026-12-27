@@ -54,6 +54,12 @@ fn date_entries() {
     check("date_entries", program, include_str!("fixtures/compiled/date_entries.txt"));
 }
 
+#[test]
+fn delete_closed() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/delete_closed.js");
+    check("delete_closed", program, include_str!("fixtures/compiled/delete_closed.txt"));
+}
+
 /// The program is also one of those that are compiled ahead of time.
 #[test]
 fn inner_loop_counter() {

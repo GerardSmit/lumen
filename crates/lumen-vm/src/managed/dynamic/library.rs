@@ -30,6 +30,7 @@ mod maps;
 mod math;
 mod numeric;
 mod objects;
+pub(super) use objects::implied_key;
 mod random;
 mod scalar;
 mod braces;

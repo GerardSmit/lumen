@@ -1011,6 +1011,9 @@ rules! {
     SYMBOL_ADD_THROWS = 101;
     /// Maps and sets of the library keep their own properties apart from their entries.
     COLLECTION_FIELDS = 102;
+    /// Delete reports success, including an absent property. Refusing to remove
+    /// an own property returns false under IGNORED_WRITES and otherwise throws.
+    DELETE_RESULT = 103;
 }
 
 impl Rules {

@@ -59,6 +59,13 @@
       "calls"
     ]
   },
+  "javascript/delete_closed.js": {
+    "row": "Delete missing, inherited and own properties on sealed and frozen objects in strict and ordinary code and through reflection.",
+    "groups": [
+      "objects",
+      "control"
+    ]
+  },
   "javascript/async_order.js": {
     "row": "Interleave async workers and promise chains, then settle, race and catch rejections, logging the order of continuations. Variants: other round counts.",
     "groups": [
