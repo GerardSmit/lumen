@@ -170,27 +170,38 @@ impl Context {
         }
     }
 
-    /// Take a short list or tuple apart without a copy of all its elements. False, with nothing done, when
-    /// it is iterated another way, has a hole that can stand for something it inherits or, with `exact`, has
-    /// another length.
+    /// Take a list or tuple apart by position. Decline a different iterator,
+    /// an inherited position or an exact length mismatch before any writes.
     pub(super) fn t_unpack_items(&self, r: &Regs, first: u32, src: u32, count: usize, exact: bool) -> bool {
-        const MOST: usize = 8;
-        if count > MOST || self.rules().has(Rules::ITERATES_PAIRS) { return false; }
+        const BLOCK: usize = 8;
+        if self.rules().has(Rules::ITERATES_PAIRS) { return false; }
+        // Keep the source alive even if the first write replaces its only register.
         let on = r.get(src);
         if !matches!(on.table_kind(), Some(abi::LIST | abi::TUPLE)) || !self.steps_plainly(&on) { return false; }
-        // A register can hold the last reference to the source or to an element.
-        let mut values: [Value; MOST] = core::array::from_fn(|_| Value::NIL);
         let sparse = self.rules().has(Rules::SPARSE_LISTS);
-        let read = on.read_table(|t| {
-            if exact && t.items.len() != count { return false; }
-            for (to, from) in values[..count].iter_mut().zip(t.items.iter()) {
-                if from.tag() != abi::HOLE { *to = from.clone(); } else if sparse { return false; }
-            }
-            true
-        });
-        if read != Some(true) { return false; }
-        for (i, v) in values.into_iter().take(count).enumerate() { r.set(first + i as u32, v); }
-        true
+        let mut start = 0;
+        loop {
+            let n = (count - start).min(BLOCK);
+            let mut values: [Value; BLOCK] = core::array::from_fn(|_| Value::NIL);
+            let read = on.read_table(|t| {
+                if start == 0 {
+                    if exact && t.items.len() != count { return false; }
+                    // Check later blocks now. A getter there must see the
+                    // original activation, including the earlier registers.
+                    if sparse && t.items.iter().take(count).skip(BLOCK).any(|v| v.tag() == abi::HOLE) { return false; }
+                }
+                for (to, from) in values[..n].iter_mut().zip(t.items.iter().skip(start)) {
+                    if from.tag() != abi::HOLE { *to = from.clone(); } else if sparse { return false; }
+                }
+                true
+            });
+            if read != Some(true) { return false; }
+            // No borrow across a release. No guest code or collection can
+            // intervene between blocks of an ordinary positional read.
+            for (i, v) in values.into_iter().take(n).enumerate() { r.set(first + (start + i) as u32, v); }
+            start += n;
+            if start == count { return true; }
+        }
     }
 
     fn t_pair(&self, pair: &Value) -> Res<(Value, Value)> {
@@ -285,7 +296,6 @@ mod tests {
             let r = unsafe { Regs::new(words.as_mut_ptr().cast()) };
             r.set(1, list.clone());
             assert!(!ctx.t_unpack_items(&r, 0, 1, 2, true));
-            assert!(!ctx.t_unpack_items(&r, 0, 1, 9, false));
             assert!(r.get(1).same(&list) && r.get(0).is_nil());
             assert!(ctx.t_unpack_items(&r, 0, 1, 4, false));
             assert_eq!(r.get(0).as_index(), Some(4));
@@ -294,6 +304,37 @@ mod tests {
             assert_eq!(list.payload().unwrap().strong(), owners);
             r.set(1, Value::int(3));
             assert!(!ctx.t_unpack_items(&r, 0, 1, 1, false));
+        });
+    }
+
+    #[test]
+    fn wide_unpack_keeps_its_source_and_declines_a_late_hole_before_writing() {
+        crate::managed::dynamic::image::tests::with_names(Rules::SPARSE_LISTS, &[], |ctx| {
+            let held = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let mut items: Vec<_> = (0..100).map(Value::int).collect();
+            items[8] = held.clone();
+            items[16] = Value::HOLE;
+            let list = ctx.new_list(abi::LIST, items).unwrap();
+            let mut words: [Value; 18] = core::array::from_fn(|_| Value::NULL);
+            // SAFETY: all eighteen registers stay live for the duration of this view.
+            let r = unsafe { Regs::new(words.as_mut_ptr().cast()) };
+            r.set(1, list.clone());
+            assert!(!ctx.t_unpack_items(&r, 0, 1, 17, false));
+            assert!(!ctx.t_unpack_items(&r, 0, 1, 16, true));
+            assert!(r.get(1).same(&list) && r.get(0).tag() == abi::NULL && r.get(8).tag() == abi::NULL);
+            drop(list);
+            assert!(ctx.t_unpack_items(&r, 0, 1, 16, false));
+            assert_eq!(ctx.poll(), crate::aot_abi::OK);
+            assert!(r.get(8).same(&held));
+            assert_eq!(r.get(15).as_index(), Some(15));
+            assert_eq!(held.payload().unwrap().strong(), 2);
+
+            let short = ctx.new_list(abi::TUPLE, vec![Value::int(9)]).unwrap();
+            r.set(0, short);
+            assert!(ctx.t_unpack_items(&r, 0, 0, 9, false));
+            assert_eq!(r.get(0).as_index(), Some(9));
+            assert!((1..9).all(|i| r.get(i).is_nil()));
+            assert_eq!(held.payload().unwrap().strong(), 1);
         });
     }
 
