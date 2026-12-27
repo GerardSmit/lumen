@@ -98,6 +98,17 @@ impl Frame {
 /// A jump to one of up to so many targets compares instead of reading a table.
 const FEW: usize = 4;
 
+/// Equal or unordered operands of UCOMIS. The branch preserves both flags
+/// and both registers until the out-of-line result is ready.
+struct MinMaxTie {
+    there: Label,
+    back: Label,
+    min: bool,
+    double: bool,
+    d: u8,
+    s: u8,
+}
+
 pub struct Emitter<'a> {
     code: &'a VCode<MInst>,
     alloc: &'a Allocation,
@@ -140,6 +151,7 @@ pub struct Emitter<'a> {
     /// Where the bits of a NaN go that is to be the usual one, emitted behind the code: `(way there, way
     /// back, where to, bits)`.
     nans: Vec<(Label, Label, RM, u64)>,
+    ties: Vec<MinMaxTie>,
     alignment: usize,
     cfi: crate::unwind::Cfi,
     prologue_len: usize,
@@ -257,6 +269,7 @@ impl<'a> Emitter<'a> {
             block: 0,
             stubs: Vec::new(),
             nans: Vec::new(),
+            ties: Vec::new(),
             alignment: 1,
             cfi: Default::default(),
             prologue_len: 0,
@@ -726,6 +739,18 @@ impl<'a> Emitter<'a> {
             self.ends[bi] = self.flags.filter(|_| !self.split);
         }
         self.edge_moves(true);
+        for MinMaxTie { there, back, min, double, d, s } in std::mem::take(&mut self.ties) {
+            self.a.bind(there);
+            let nan = self.a.new_label();
+            self.a.jcc(CC::P.code(), nan);
+            // Equal values can differ only in the sign of zero.
+            let bitop = if min { 0x56 } else { 0x54 };
+            self.a.op(0, false, &[0x0f, bitop], d, RM::Reg(s), false, 0);
+            self.a.jmp(back);
+            self.a.bind(nan);
+            self.sse(double, 0x58, d, RM::Reg(s));
+            self.a.jmp(back);
+        }
         for (there, back, to, bits) in std::mem::take(&mut self.nans) {
             self.a.bind(there);
             match to {
@@ -1446,22 +1471,14 @@ impl<'a> Emitter<'a> {
                 dst,
                 src,
             } => {
-                // WebAssembly min/max: NaN propagates, and -0 orders below +0 (RyuJIT's
-                // `Math.Min` expansion): equal operands may be ±0, so combine their bits.
+                // ZF catches both ties and unordered pairs. Test PF only there.
                 let (d, s) = (self.r(*dst), self.r(*src));
-                let (nan, eq, done) = (self.a.new_label(), self.a.new_label(), self.a.new_label());
+                let (there, back) = (self.a.new_label(), self.a.new_label());
                 self.ucomis(*double, d, RM::Reg(s));
-                self.a.jcc(CC::P.code(), nan);
-                self.a.jcc(CC::E.code(), eq);
+                self.a.jcc(CC::E.code(), there);
                 self.sse(*double, if *min { 0x5d } else { 0x5f }, d, RM::Reg(s));
-                self.a.jmp(done);
-                self.a.bind(eq);
-                let bitop = if *min { 0x56 } else { 0x54 };
-                self.a.op(0, false, &[0x0f, bitop], d, RM::Reg(s), false, 0);
-                self.a.jmp(done);
-                self.a.bind(nan);
-                self.sse(*double, 0x58, d, RM::Reg(s));
-                self.a.bind(done);
+                self.a.bind(back);
+                self.ties.push(MinMaxTie { there, back, min: *min, double: *double, d, s });
             }
             MInst::XmmMask { op, dst, mask, .. } => {
                 let d = self.r(*dst);
