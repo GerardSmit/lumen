@@ -1146,7 +1146,7 @@ impl Context {
         let (fresh, trigger) = self.pace.get();
         let trigger = if trigger == 0 { floor } else { trigger };
         let fresh = fresh.saturating_add(bytes);
-        if fresh < trigger || !self.collect_for_allocation() {
+        if fresh < trigger || !self.collect_for_allocation(false) {
             self.pace.set((fresh, trigger));
             return;
         }

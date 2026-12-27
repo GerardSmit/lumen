@@ -161,6 +161,37 @@ fn a_busy_candidate_releases_the_prefix_without_tracing_any_edges() {
 }
 
 #[test]
+fn recent_trials_skip_old_edges_but_count_new_stores_as_roots() {
+    let h = heap();
+    let old = cycle(&h);
+    let mut gc = Workspace::fixed(3 * size_of::<Gc<Link>>()).unwrap();
+    assert_eq!(gc.collect(&h).unwrap().marked, 1);
+    let traces = old.borrow().traces.get();
+    let new = cycle(&h);
+    let weak = Gc::downgrade(&new);
+    old.borrow_mut().edges.push((false, new));
+    drop(cycle(&h));
+
+    let mut small = Workspace::fixed(size_of::<Gc<Link>>()).unwrap();
+    assert_eq!(small.collect_since(&h, true, |_| false), Some(Err(WorkspaceError::Full)));
+    assert_clean(&h);
+    let trial = |gc: &mut Workspace<Link>| gc.collect_since(&h, true, |_| false).unwrap().unwrap();
+    assert_eq!(trial(&mut gc).garbage, 1);
+    assert_eq!(old.borrow().traces.get(), traces);
+    assert!(weak.upgrade().is_some());
+    drop(old.borrow_mut().edges.pop());
+    assert_eq!(trial(&mut gc).garbage, 1);
+    assert!(weak.upgrade().is_none());
+    assert_eq!(old.borrow().traces.get(), traces);
+    // Even an omitted holder must pass the borrow check.
+    let edit = old.borrow_mut();
+    assert!(gc.collect_since(&h, true, |node| Gc::ptr_eq(node, &old)).is_none());
+    drop(edit);
+    drop(old);
+    assert_eq!(gc.collect(&h).unwrap().garbage, 1);
+}
+
+#[test]
 fn every_claim_can_be_followed_by_a_refused_and_a_full_collection() {
     let h = heap();
     let anchor = h.alloc_box(Link::default());

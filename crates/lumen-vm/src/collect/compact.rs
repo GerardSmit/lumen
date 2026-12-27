@@ -80,6 +80,13 @@ pub struct Workspace<T: Counted> {
     fixed_limit: Option<usize>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Trial {
+    Full,
+    Probed,
+    Recent,
+}
+
 /// Keep the reserved buffer even if a payload panics and the embedder
 /// catches the unwind. A fixed workspace must never have to allocate again.
 struct Holds<'a, T: Counted>(&'a mut Vec<Gc<T>>);
@@ -143,8 +150,20 @@ impl<T: Counted> Workspace<T> {
         heap: &Heap<T>,
         busy: impl Fn(&Gc<T>) -> bool,
     ) -> Option<Result<Stats, WorkspaceError>> {
-        heap.scratch.set(Scratch::Dirty);
-        self.finish(heap, false, busy)
+        self.collect_since(heap, false, busy)
+    }
+
+    /// A recent trial can leave prior survivors out. Their counts into the set
+    /// are external roots, even for stores made without a write barrier. Use
+    /// only between full trials and never to decide that an allocation must fail.
+    pub(crate) fn collect_since(
+        &mut self,
+        heap: &Heap<T>,
+        recent: bool,
+        busy: impl Fn(&Gc<T>) -> bool,
+    ) -> Option<Result<Stats, WorkspaceError>> {
+        let clean = matches!(heap.scratch.replace(Scratch::Dirty), Scratch::Clean);
+        self.finish(heap, if recent && clean { Trial::Recent } else { Trial::Full }, busy)
     }
 
     /// Advance the heap's single probe. Each unit visits a slab position or
@@ -167,7 +186,7 @@ impl<T: Counted> Workspace<T> {
             heap.scratch.set(Scratch::Probing(probe));
             return Ok(None);
         }
-        let result = self.finish(heap, true, |_| false);
+        let result = self.finish(heap, Trial::Probed, |_| false);
         heap.trim_after_collection();
         result.transpose()
     }
@@ -175,7 +194,7 @@ impl<T: Counted> Workspace<T> {
     fn finish(
         &mut self,
         heap: &Heap<T>,
-        probed: bool,
+        trial: Trial,
         busy: impl Fn(&Gc<T>) -> bool,
     ) -> Option<Result<Stats, WorkspaceError>> {
         let limit = self.fixed_limit.unwrap_or(MAX_GC_INDEX);
@@ -184,7 +203,7 @@ impl<T: Counted> Workspace<T> {
         let mut skipped = 0;
         // Avoid repeated growth and transient old + new buffers during a
         // full collection. A probe often needs space for far fewer nodes.
-        let mut result = if probed {
+        let mut result = if trial != Trial::Full {
             Ok(())
         } else {
             let count = heap.live_objects().max(0) as usize;
@@ -202,26 +221,33 @@ impl<T: Counted> Workspace<T> {
                 deferred = true;
                 return;
             }
-            let survivor = probed && node.gc_marked() && node.gc_in_set() && node.gc_refs() == 0;
-            node.gc_reset();
-            if survivor {
+            if trial == Trial::Recent && node.gc_survived() {
+                skipped += 1;
+                return;
+            }
+            if trial == Trial::Probed && node.gc_marked() && node.gc_in_set() && node.gc_refs() == 0 {
                 skipped += 1;
             } else if result.is_ok() {
-                if nodes.len() == limit {
-                    result = Err(WorkspaceError::Full);
-                } else if nodes.try_reserve(1).is_err() {
-                    result = Err(WorkspaceError::OutOfMemory);
-                } else {
+                if nodes.len() == limit { result = Err(WorkspaceError::Full); }
+                else if nodes.try_reserve(1).is_err() { result = Err(WorkspaceError::OutOfMemory); }
+                else {
+                    // Enter while the slab walk already has the header in hand.
+                    node.gc_enter_set();
                     nodes.push(node.clone());
+                    return;
                 }
             }
+            node.gc_reset();
         });
+        if deferred || result.is_err() {
+            for node in nodes.iter() { node.gc_reset(); }
+        }
         if deferred {
             // Holds releases the prefix. Leave scratch dirty since we stopped
             // resetting it part way through the slab. No edges have been read.
             return None;
         }
-        let result = result.map(|()| verify(nodes, skipped));
+        let result = result.map(|()| verify(nodes, skipped, trial == Trial::Full));
         drop(holds);
         heap.scratch.set(Scratch::Clean);
         Some(result)
@@ -389,10 +415,7 @@ impl<T: Counted> Visitor<T> for Edges {
     }
 }
 
-fn verify<T: Counted>(nodes: &[Gc<T>], skipped: usize) -> Stats {
-    for node in nodes {
-        node.gc_enter_set();
-    }
+fn verify<T: Counted>(nodes: &[Gc<T>], skipped: usize, full: bool) -> Stats {
     let mut counter = Counter::new(Scope::Set);
     for node in nodes {
         T::prepare(node);
@@ -449,7 +472,7 @@ fn verify<T: Counted>(nodes: &[Gc<T>], skipped: usize) -> Stats {
     }
     for node in nodes {
         let dead = !node.gc_marked();
-        node.gc_reset();
+        node.gc_finish_trial(full && !dead);
         if dead {
             T::clear_box(node);
         }

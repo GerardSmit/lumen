@@ -143,6 +143,52 @@ fn slab_growth_collects_cycles_before_either_limit_is_close() {
 }
 
 #[test]
+fn growth_does_not_raise_the_ceiling_or_leave_old_cycles_behind() {
+    with_budget(16_384, (8 << 20) / CHUNK_BYTES as u32, |ctx| {
+        let base = ctx.heap.live_objects();
+        let cell = || ctx.object(Object::Cell(Value::NIL)).unwrap();
+        let mut roots = (0..Context::MIN_GROWTH / 4).map(|_| cell()).collect::<Vec<_>>();
+        let old = roots.last().unwrap();
+        ctx.write_cell(old, old.clone()).unwrap();
+        let fill = || {
+            let left = ctx.heap.counters().left();
+            for _ in 0..left {
+                let cycle = cell();
+                ctx.write_cell(&cycle, cycle.clone()).unwrap();
+            }
+            assert_eq!(ctx.heap.counters().left(), 0);
+        };
+        fill();
+        drop(cell());
+        drop(roots.pop());
+        let live = base + roots.len() as i64;
+        for _ in 0..3 {
+            fill();
+            drop(cell());
+            assert_eq!(ctx.heap.live_objects(), live + 1);
+            assert_eq!(ctx.heap.counters().left(), Context::MIN_GROWTH);
+        }
+        fill();
+        drop(cell());
+        assert_eq!(ctx.heap.live_objects(), live);
+        // A slot refusal on the first attempt after a recent pass must still
+        // reclaim a cycle made entirely from prior survivors.
+        let old = roots.pop().unwrap();
+        ctx.write_cell(&old, old.clone()).unwrap();
+        drop(old);
+        fill();
+        let mut calls = 0;
+        let result = ctx.reserve_slot(|| {
+            calls += 1;
+            if ctx.heap.live_objects() == live { Err(crate::heap::SlabError::Limit) } else { Ok(()) }
+        });
+        assert_eq!((calls, result), (2, Ok(())));
+        assert_eq!(ctx.heap.live_objects(), live - 1);
+        assert_eq!(ctx.pending.get(), 0);
+    });
+}
+
+#[test]
 fn backing_storage_retries_once_with_no_stale_allocation_error() {
     with_budget(32, 2, |ctx| {
         let base = ctx.heap.live_objects();
