@@ -1,5 +1,20 @@
 //! Stable ordering for callbacks that can fail or have observable effects.
 
+/// Apply a permutation of the indices: destination `j` takes the old
+/// `items[order[j]]`. Following each cycle consumes it, leaving the identity.
+pub fn apply_order<T>(items: &mut [T], order: &mut [usize]) {
+    assert_eq!(items.len(), order.len());
+    for start in 0..order.len() {
+        let mut at = start;
+        while order[at] != at {
+            let from = core::mem::replace(&mut order[at], at);
+            if from == start { break; }
+            items.swap(at, from);
+            at = from;
+        }
+    }
+}
+
 /// Sort using a fallible "left goes after right" comparison. Equivalent
 /// elements keep their relative order. No total order is required for safety.
 /// On the first error, stop comparing and leave every element in the slice,
@@ -98,6 +113,19 @@ pub fn try_sort_by<T: Default, E>(
 mod tests {
     use super::try_sort_by;
     use alloc::vec::Vec;
+
+    #[test]
+    fn a_sorted_order_moves_each_cycle_once() {
+        for n in 0..140 {
+            let mut items: Vec<_> = (0..n).collect();
+            let mut order = items.clone();
+            order.sort_by_key(|i| (i * 13 + 7) % 11);
+            let expected = order.clone();
+            super::apply_order(&mut items, &mut order);
+            assert_eq!(items, expected);
+            assert!(order.iter().copied().eq(0..n));
+        }
+    }
 
     #[test]
     fn one_comparison_per_neighbor_for_a_single_run() {

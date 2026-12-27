@@ -1401,13 +1401,16 @@ pub(super) fn sort_by_callback(i: &mut Interp, items: &mut Vec<Value>, cmp: &Val
             if numbers {
                 o.borrow().props.copy_dense_run(0, n as u32, items);
             } else {
-                let mut order = Vec::with_capacity(n);
-                o.borrow().props.copy_dense_run(0, n as u32, &mut order);
-                let mut old = std::mem::take(items);
-                items.extend(order.iter().filter_map(|k| match k {
-                    Value::Num(k) => old.get_mut(*k as usize).map(std::mem::take),
-                    _ => None,
-                }));
+                // Only the private walk writes these indices. The callback
+                // sees the values and may change the original receiver.
+                let run = o.borrow();
+                let mut order: Vec<usize> = match run.props.full_packed() {
+                    Some(words) => words.iter().map(|w| w.as_num().expect("sort index") as usize).collect(),
+                    None => (0..n as u32).map(|k| {
+                        run.props.find_index(k).and_then(|p| p.num_value()).expect("sort index") as usize
+                    }).collect(),
+                };
+                lumen_common::sort::apply_order(items, &mut order);
             }
             return Ok(());
         }
