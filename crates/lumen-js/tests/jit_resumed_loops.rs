@@ -16,6 +16,50 @@ fn closing_escaping_and_nested_generators_keep_their_own_frames() {
 }
 
 #[test]
+fn close_can_publish_the_frame_on_each_abrupt_exit() {
+    check(
+        r#"
+        let saved, closes = 0;
+        function* range(n) {
+            for (let k = 1; k <= n; ++k) yield k;
+            return 29;
+        }
+        range.prototype.return = function() { ++closes; saved = this; return {}; };
+        function consume(n, stop, how) {
+            let total = 0;
+            for (const x of range(n)) {
+                total += x;
+                if (x === stop) {
+                    if (how === 1) break;
+                    if (how === 2) return total;
+                    if (how === 3) throw total;
+                    continue;
+                }
+            }
+            return total;
+        }
+        for (let round = 0; round < 200; ++round) {
+            for (let how = 0; how < 4; ++how) for (let k = 1; k <= 3; ++k) {
+                saved = null;
+                let result, threw = false;
+                try { result = consume(3, k, how); }
+                catch (err) { result = err; threw = true; }
+                if (threw !== (how === 3) || result !== (how ? k * (k + 1) / 2 : 6)) throw "exit";
+                if (!how) {
+                    if (saved !== null) throw "continue";
+                } else {
+                    const r = saved.next();
+                    if (r.done !== (k === 3) || r.value !== (k === 3 ? 29 : k + 1)) throw "resume";
+                }
+            }
+        }
+        String(closes)
+        "#,
+        "1800",
+    );
+}
+
+#[test]
 fn a_collection_after_each_yield_keeps_the_captured_local() {
     for (name, mut engine) in engines() {
         run(&mut engine, r#"

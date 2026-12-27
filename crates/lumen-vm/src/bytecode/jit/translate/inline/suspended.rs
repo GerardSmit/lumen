@@ -149,9 +149,25 @@ impl<L: Lang> Tr<'_, '_, L> {
         if !first.rets.is_empty() || !turns.rets.is_empty() || self.stretch.stuck() { return None; }
         for (t, ways) in first.leaves.into_iter().chain(turns.leaves) {
             if t < end { return None; }
-            self.leave(body, t, ways);
+            if self.live_at(body, t).contains(r) {
+                // Cleanup can be outside the loop. Its call of the close
+                // method can publish the receiver, so it needs a real frame.
+                for (b, mut state) in ways {
+                    self.fb.switch_to_block(b);
+                    self.leave_suspended(body, &mut state, t)?;
+                }
+            } else {
+                self.leave(body, t, ways);
+            }
         }
         Some(())
+    }
+
+    fn leave_suspended(&mut self, body: &Body<'_, L>, s: &mut State, at: usize) -> Option<Flow> {
+        self.point(body, s, at)?;
+        let out = self.idle_way(s);
+        self.fb.jump(out, &[]);
+        Some(Flow::Never)
     }
 
     /// A step reads only its own iterator. Leave at the exact instruction
@@ -166,10 +182,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         if [r, r + 1].iter().any(|&r| used.contains(r) || killed.contains(r))
             || !(local::<L>(&i) || matches!(i.op(), Some(Op::PushHandler | Op::PopHandler)))
         {
-            self.point(body, s, at)?;
-            let out = self.idle_way(s);
-            self.fb.jump(out, &[]);
-            return Some(Flow::Never);
+            return self.leave_suspended(body, s, at);
         }
         self.leaf_step(body, s, at, i, budget)
     }
