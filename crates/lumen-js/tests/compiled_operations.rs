@@ -48,6 +48,12 @@ fn library_intrinsics() {
     check("library_intrinsics", program, include_str!("fixtures/compiled/library_intrinsics.txt"));
 }
 
+#[test]
+fn date_entries() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/date_entries.js");
+    check("date_entries", program, include_str!("fixtures/compiled/date_entries.txt"));
+}
+
 /// The program is also one of those that are compiled ahead of time.
 #[test]
 fn inner_loop_counter() {

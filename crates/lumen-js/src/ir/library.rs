@@ -408,42 +408,44 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
         "Date",
         "(function () {\n\
            const host = __host;\n\
-           const floor = Math.floor, num = Number, text = String;\n\
+           const floor = Math.floor, num = Number, text = String, time = '\\0time';\n\
            const parts = (t) => host.parts('!*t', floor(t / 1000));\n\
            const pad = (n, w) => host.padStart(text(n), w, '0');\n\
            class Date {\n\
              constructor(...a) {\n\
-               if (a.length === 0) this.t = floor(host.epoch() * 1000);\n\
+               let value;\n\
+               if (a.length === 0) value = floor(host.epoch() * 1000);\n\
                else if (a.length === 1) {\n\
                  const v = a[0];\n\
-                 this.t = typeof v === 'string' ? parse(v) : typeof v === 'object' && v !== null ? v.t : num(v);\n\
-               } else this.t = utc(...a);\n\
+                 value = typeof v === 'string' ? parse(v) : typeof v === 'object' && v !== null ? v[time] : num(v);\n\
+               } else value = utc(...a);\n\
+               host.defineProperty(this, time, { value, writable: true, enumerable: false });\n\
              }\n\
-             getTime() { return this.t; }\n\
-             valueOf() { return this.t; }\n\
-             setTime(t) { this.t = num(t); return this.t; }\n\
-             getUTCFullYear() { return parts(this.t).year; }\n\
-             getUTCMonth() { return parts(this.t).month - 1; }\n\
-             getUTCDate() { return parts(this.t).day; }\n\
-             getUTCDay() { return parts(this.t).wday - 1; }\n\
-             getUTCHours() { return parts(this.t).hour; }\n\
-             getUTCMinutes() { return parts(this.t).min; }\n\
-             getUTCSeconds() { return parts(this.t).sec; }\n\
-             getUTCMilliseconds() { return ((this.t % 1000) + 1000) % 1000; }\n\
+             getTime() { return this[time]; }\n\
+             valueOf() { return this[time]; }\n\
+             setTime(t) { this[time] = num(t); return this[time]; }\n\
+             getUTCFullYear() { return parts(this[time]).year; }\n\
+             getUTCMonth() { return parts(this[time]).month - 1; }\n\
+             getUTCDate() { return parts(this[time]).day; }\n\
+             getUTCDay() { return parts(this[time]).wday - 1; }\n\
+             getUTCHours() { return parts(this[time]).hour; }\n\
+             getUTCMinutes() { return parts(this[time]).min; }\n\
+             getUTCSeconds() { return parts(this[time]).sec; }\n\
+             getUTCMilliseconds() { return ((this[time] % 1000) + 1000) % 1000; }\n\
              getTimezoneOffset() { return 0; }\n\
              toISOString() {\n\
-               const p = parts(this.t);\n\
-               return pad(p.year, 4) + '-' + pad(p.month, 2) + '-' + pad(p.day, 2) + 'T' + pad(p.hour, 2) + ':' + pad(p.min, 2) + ':' + pad(p.sec, 2) + '.' + pad(((this.t % 1000) + 1000) % 1000, 3) + 'Z';\n\
+               const p = parts(this[time]);\n\
+               return pad(p.year, 4) + '-' + pad(p.month, 2) + '-' + pad(p.day, 2) + 'T' + pad(p.hour, 2) + ':' + pad(p.min, 2) + ':' + pad(p.sec, 2) + '.' + pad(((this[time] % 1000) + 1000) % 1000, 3) + 'Z';\n\
              }\n\
              toJSON() { return this.toISOString(); }\n\
            }\n\
            const fieldsOf = (t) => { const p = parts(t); return [p.year, p.month - 1, p.day, p.hour, p.min, p.sec, ((t % 1000) + 1000) % 1000]; };\n\
            for (const [name, at, count] of [['FullYear', 0, 3], ['Month', 1, 2], ['Date', 2, 1], ['Hours', 3, 4], ['Minutes', 4, 3], ['Seconds', 5, 2], ['Milliseconds', 6, 1]]) {\n\
              const set = function (...a) {\n\
-               const f = fieldsOf(this.t);\n\
+               const f = fieldsOf(this[time]);\n\
                for (let i = 0; i < a.length && i < count; i++) f[at + i] = num(a[i]);\n\
-               this.t = utc(...f);\n\
-               return this.t;\n\
+               this[time] = utc(...f);\n\
+               return this[time];\n\
              };\n\
              Date.prototype['setUTC' + name] = set;\n\
              Date.prototype['set' + name] = set;\n\
@@ -457,14 +459,14 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
            for (const name of ['FullYear', 'Month', 'Date', 'Day', 'Hours', 'Minutes', 'Seconds', 'Milliseconds']) {\n\
              host.defineProperty(P, 'get' + name, { value: P['getUTC' + name], writable: true, enumerable: false, configurable: true });\n\
            }\n\
-           P.toDateString = function () { return this.t !== this.t ? 'Invalid Date' : dateText(parts(this.t)); };\n\
-           P.toTimeString = function () { return this.t !== this.t ? 'Invalid Date' : timeText(parts(this.t)) + ' GMT+0000 (Coordinated Universal Time)'; };\n\
-           P.toString = function () { if (this.t !== this.t) return 'Invalid Date'; const p = parts(this.t); return dateText(p) + ' ' + timeText(p) + ' GMT+0000 (Coordinated Universal Time)'; };\n\
-           P.toUTCString = function () { if (this.t !== this.t) return 'Invalid Date'; const p = parts(this.t); return days[p.wday - 1] + ', ' + pad(p.day, 2) + ' ' + months[p.month - 1] + ' ' + pad(p.year, 4) + ' ' + timeText(p) + ' GMT'; };\n\
+           P.toDateString = function () { return this[time] !== this[time] ? 'Invalid Date' : dateText(parts(this[time])); };\n\
+           P.toTimeString = function () { return this[time] !== this[time] ? 'Invalid Date' : timeText(parts(this[time])) + ' GMT+0000 (Coordinated Universal Time)'; };\n\
+           P.toString = function () { if (this[time] !== this[time]) return 'Invalid Date'; const p = parts(this[time]); return dateText(p) + ' ' + timeText(p) + ' GMT+0000 (Coordinated Universal Time)'; };\n\
+           P.toUTCString = function () { if (this[time] !== this[time]) return 'Invalid Date'; const p = parts(this[time]); return days[p.wday - 1] + ', ' + pad(p.day, 2) + ' ' + months[p.month - 1] + ' ' + pad(p.year, 4) + ' ' + timeText(p) + ' GMT'; };\n\
            P.toGMTString = P.toUTCString;\n\
-           P.toLocaleDateString = function () { const p = parts(this.t); return p.month + '/' + p.day + '/' + p.year; };\n\
-           P.toLocaleTimeString = function () { return clock12(parts(this.t)); };\n\
-           P.toLocaleString = function () { const p = parts(this.t); return p.month + '/' + p.day + '/' + p.year + ', ' + clock12(p); };\n\
+           P.toLocaleDateString = function () { const p = parts(this[time]); return p.month + '/' + p.day + '/' + p.year; };\n\
+           P.toLocaleTimeString = function () { return clock12(parts(this[time])); };\n\
+           P.toLocaleString = function () { const p = parts(this[time]); return p.month + '/' + p.day + '/' + p.year + ', ' + clock12(p); };\n\
            Date.now = () => floor(host.epoch() * 1000);\n\
            const utc = (y, m = 0, d = 1, h = 0, mi = 0, s = 0, ms = 0) => {\n\
              y += floor(m / 12);\n\

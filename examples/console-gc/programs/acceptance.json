@@ -52,6 +52,13 @@
       "objects"
     ]
   },
+  "javascript/date_entries.js": {
+    "row": "Enumerate a Date before and after adding a field, then copy and update the time independently of that field.",
+    "groups": [
+      "objects",
+      "calls"
+    ]
+  },
   "javascript/async_order.js": {
     "row": "Interleave async workers and promise chains, then settle, race and catch rejections, logging the order of continuations. Variants: other round counts.",
     "groups": [
