@@ -2261,13 +2261,8 @@ impl Lower<'_, '_, '_> {
     /// A property guard also verifies the prototype lookup and current
     /// span, even when the previous receiver had the same element kind.
     fn view_length(&mut self, on: u32, site: u32, slow: Block) -> Value {
-        use std::mem::offset_of;
         let view = self.packed_parameter(on, slow);
-        let record = self.method_record(view, site, offset_of!(abi::Method, slot), false, slow);
-        let slot = self.b.load(MemKind::I32, record, offset_of!(abi::Method, slot) as i32);
-        let length = self.int(abi::LENGTH_SLOT);
-        let hit = self.b.icmp(IntCC::Eq, slot, length);
-        self.check(hit, slow);
+        borrowed::check_length(&mut self.b, self.ctx, view, site, slow);
         self.scan_span(view, slow).1
     }
 

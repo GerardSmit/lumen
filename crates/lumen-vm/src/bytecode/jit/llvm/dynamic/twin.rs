@@ -129,6 +129,8 @@ pub(super) enum Kind {
     KeyWord,
     /// As above, with each field read guarded as a double.
     NumericFields,
+    /// Word of an immutable input whose length and backing are checked at entry.
+    Sequence(u32),
     Outer(u32),
     /// A borrowed, validated PackedView address. It has a machine type
     /// but no result tag, so it can never escape back into the guest.
@@ -159,7 +161,7 @@ pub(super) enum Kind {
 }
 
 impl Kind {
-    pub(super) fn borrowed(self) -> bool { matches!(self, Self::Borrowed | Self::NumericFields | Self::KeyWord) }
+    pub(super) fn borrowed(self) -> bool { matches!(self, Self::Borrowed | Self::NumericFields | Self::KeyWord | Self::Sequence(_)) }
     /// The kind that holds values of a type of the IR.
     fn of(t: ir::Type) -> Option<Self> {
         Some(match t {
@@ -182,7 +184,7 @@ impl Kind {
     }
     pub(super) fn ty(self) -> Option<Type> {
         Some(match self {
-            Self::Packed | Self::PackedHit | Self::Borrowed | Self::NumericFields | Self::KeyWord => Type::I64,
+            Self::Packed | Self::PackedHit | Self::Borrowed | Self::NumericFields | Self::KeyWord | Self::Sequence(_) => Type::I64,
             Self::Num => Type::F64,
             Self::Int | Self::Big => Type::I64,
             Self::Int32 | Self::Bool => Type::I32,
@@ -840,12 +842,20 @@ pub(super) fn view_length(m: &ir::Module, f: &Unit, pc: usize) -> bool {
         && key.as_bytes() == name.as_slice() && *id == Intrinsic::Length)
 }
 
+fn sequence_length(m: &ir::Module, f: &Unit, pc: usize) -> bool {
+    let Op::GetField { name: Const::Text(name), called: false, .. } = &f.code[pc].op else { return false };
+    let rules = m.rules_at(f, pc);
+    rules.has(Rules::DOUBLE_NUMBERS) && !rules.has(Rules::FIELD_ROLES) && view_length(m, f, pc)
+        && m.library.properties.iter().any(|(kind, key, id)| *kind == abi::ON_LIST
+            && key.as_bytes() == name.as_slice() && *id == Intrinsic::Length)
+}
+
 impl<'a> Analysis<'a> {
     fn new(ir: &'a ir::Module, flows: &'a [Flow], types: &[infer::Types]) -> Self {
         let facts = ir.functions.iter().map(|f| (function_flags(f), f.params)).collect();
         let mut a = Self {
             store_args: ir.functions.iter().map(Self::store_args).collect(),
-            records: ir.functions.iter().map(inputs::records).collect(),
+            records: ir.functions.iter().map(|f| inputs::records(ir, f)).collect(),
             values: ir.functions.iter().map(inputs::values).collect(),
             statics: ir.functions.iter().map(inputs::statics).collect(),
             ir, flows, facts, acts: vec![], returning: vec![], truth_items: BTreeSet::new(), parameters: ir.functions.iter().map(inputs::parameters).collect(), packed: false,
@@ -1169,7 +1179,7 @@ impl<'a> Analysis<'a> {
                 let k = hints[&(i as u32)];
                 (k != Kind::Packed || self.packed).then_some(k)
             }
-            Some(Kind::Cell(_) | Kind::Func(_) | Kind::Method(_) | Kind::Outer(_) | Kind::Record(_)
+            Some(Kind::Cell(_) | Kind::Func(_) | Kind::Method(_) | Kind::Outer(_) | Kind::Record(_) | Kind::Sequence(_)
                 | Kind::Child { .. } | Kind::Global { .. } | Kind::Namespace(_) | Kind::Native(_)
                 | Kind::Name(_) | Kind::MapGet | Kind::Intact | Kind::Object) => None,
             Some(Kind::PackedHit) => Some(Kind::Packed),
@@ -1496,6 +1506,11 @@ impl<'a> Analysis<'a> {
                 put(regs, *a, k);
             }
             Act::Lookup { dst, on, receiver, name } => {
+                if matches!(regs.get(on), Some(Kind::Sequence(_))) {
+                    if !project || !sequence_length(self.ir, self.unit(u), pc) { return Err(()); }
+                    put(regs, *dst, Some(Kind::Num));
+                    return Ok(true);
+                }
                 if regs.get(on) == Some(&Kind::Packed) {
                     let f = self.unit(u);
                     let rules = self.ir.rules_at(f, pc);
@@ -1594,7 +1609,7 @@ impl<'a> Analysis<'a> {
                 if !rules.has(Rules::DOUBLE_NUMBERS) || rules.index() != crate::aot_abi::ZERO_BASED
                     || !matches!(regs.get(key), Some(Kind::Num | Kind::Int | Kind::Int32)) { return Err(()); }
                 let result = match regs.get(on) {
-                    Some(Kind::Packed | Kind::PackedHit) => Kind::Num,
+                    Some(Kind::Packed | Kind::PackedHit | Kind::Sequence(_)) => Kind::Num,
                     Some(Kind::Borrowed) if !rules.has(Rules::FIELD_ROLES) => {
                         self.item_kind(u, pc, *value, regs)
                     }
@@ -2779,6 +2794,19 @@ fn lower_returning(
         Some(l.b.icmp(IntCC::Sle, depth, zero))
     };
     let mut spans = BTreeMap::new();
+    let mut sequences = BTreeMap::new();
+    for (input, read) in flow.inputs.order.iter().enumerate() {
+        let inputs::Read::Capture { child: None, kind: Kind::Sequence(index), .. } = *read else { continue };
+        let sites: BTreeSet<_> = flow.states.iter().filter_map(|(&pc, regs)| {
+            let Op::GetField { on, .. } = p.code[pc].op else { return None };
+            if regs.get(&(on as u32)) != Some(&Kind::Sequence(index)) { return None; }
+            Some(build.as_deref_mut().map_or(0, |b| b.field_site(key.unit, pc)))
+        }).collect();
+        let ctx = ctx.ok_or("no frame for a sequence")?;
+        let sites = sites.into_iter().collect::<Vec<_>>();
+        let span = super::body::typed::Span::sequence(l.b, ctx, inputs[input], &sites, bail);
+        sequences.insert(index, span);
+    }
     let repeated = flow.repeated_views(p, key);
     if repeated.is_empty() {
         match spent {
@@ -3001,7 +3029,10 @@ fn lower_returning(
                     let view = l.get(*on, Type::I64);
                     let k = kind(&regs, *at)?;
                     let index = l.get(*at, k.ty().ok_or("invalid numeric index")?);
-                    if regs[on] == Kind::Borrowed {
+                    if let Kind::Sequence(i) = regs[on] {
+                        let x = sequences[&i].read_sequence(l.b, (index, k), l.bail);
+                        l.set(*value, x, Type::F64);
+                    } else if regs[on] == Kind::Borrowed {
                         let view = borrowed::view(l.b, view, l.bail);
                         let result = a.item_kind(key.unit, pc, *value, &regs);
                         if matches!(result, Kind::Bool | Kind::Num) {
@@ -3039,6 +3070,11 @@ fn lower_returning(
                     let expected = l.b.iconst(Type::I64, (Intrinsic::MapGet as u64 | abi::NATIVE_METHOD) as i64);
                     let same = l.b.icmp(IntCC::Eq, actual, expected);
                     l.b.guard(same, l.bail);
+                }
+                Act::Lookup { dst, on, .. } if matches!(regs.get(on), Some(Kind::Sequence(_))) => {
+                    let Kind::Sequence(i) = regs[on] else { unreachable!() };
+                    let n = sequences[&i].length(l.b);
+                    l.set(*dst, n, Type::F64);
                 }
                 Act::Lookup { dst, on, .. } if regs.get(on) == Some(&Kind::Borrowed)
                     && key.args.contains(&Some(Kind::KeyWord)) && a.named_read(l.rules) => {
@@ -3836,6 +3872,60 @@ mod tests {
         *called = false;
         let mut a = Analysis::new(&m, &flows, &infer::module(&m));
         assert!(a.flow(0, Some(&key)).is_err());
+    }
+
+    #[test]
+    fn a_sequence_uses_the_current_backing_and_the_actual_length_binding() {
+        use lumen_codegen::interp::Env;
+        use std::mem::offset_of;
+        for static_slot in [false, true] {
+            let mut b = ir::Builder::new("pick", 1);
+            let (on, alias, len, x) = (b.reg(), b.reg(), b.reg(), b.reg());
+            if static_slot {
+                b.emit(Op::GetStatic { dst: on, index: 0, unset: true, once: true });
+            } else {
+                b.function().captures = 1;
+                b.function().captured.push(ir::Captured { name: "items".into(), cell: false });
+                b.emit(Op::GetCapture { dst: on, index: 0 });
+            }
+            b.copy(alias, on);
+            b.get_field(len, on, "size");
+            b.emit(Op::GetIndex { dst: x, on: alias, key: 0 });
+            b.binary(x, ir::Arith::Add, x, len);
+            b.ret([x]);
+            let mut m = ir::Module {
+                rules: Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::BYTES, abi::NumberFormat::Plain).with(Rules::DOUBLE_NUMBERS),
+                init: vec![0], functions: vec![b.finish().unwrap()], ..Default::default()
+            };
+            if static_slot { m.statics = 1; }
+            for kind in [abi::ON_LIST, abi::ON_TYPED] { m.library.properties.push((kind, "size".into(), Intrinsic::Length)); }
+            let flows = [Flow::of(&m.functions[0]).unwrap()];
+            let mut a = Analysis::new(&m, &flows, &infer::module(&m));
+            let key = Key { unit: 0, project: true, args: vec![Some(Kind::Num)] };
+            let flow = a.flow(0, Some(&key)).unwrap();
+            let index = if static_slot { ir::STATIC as u32 } else { 0 };
+            assert_eq!(flow.inputs.order[0].kind(), Kind::Sequence(index));
+            let (f, _) = lower(&mut a, &key, Kind::Num, &flow, None).unwrap();
+            lumen_codegen::verify::verify(&f).unwrap();
+            let mut env = BufferEnv { mem: vec![0; 1024] };
+            let args = [2, 0, 0.0_f64.to_bits(), 64];
+            env.store(64, 4, u64::from(abi::REF));
+            env.store(64 + u64::from(abi::BITS_OFFSET), 8, 128);
+            env.store(128 + abi::VIEW_OFFSET as u64, 8, 256);
+            env.store(256 + offset_of!(abi::Direct, shape) as u64, 8, abi::library_shape(abi::LIST, true, false) as u64);
+            for (data, n, value) in [(640, 1, 41.5_f64), (768, 2, -3.0)] {
+                env.store(256 + offset_of!(abi::Direct, count) as u64, 4, n + 1);
+                env.store(256 + offset_of!(abi::Direct, readable) as u64, 4, n);
+                env.store(256 + offset_of!(abi::Direct, data) as u64, 8, data);
+                env.store(data, 4, u64::from(abi::NUM));
+                env.store(data + u64::from(abi::BITS_OFFSET), 8, value.to_bits());
+                assert_eq!(run(&f, &mut env, &args).unwrap(), [0, (value + n as f64).to_bits()]);
+                env.store(data, 4, u64::from(abi::HOLE));
+                assert_eq!(run(&f, &mut env, &args).unwrap()[0], 1);
+            }
+            m.library.properties.pop();
+            assert!(!matches!(inputs::records(&m, &m.functions[0]).get(&index), Some(Kind::Sequence(_))));
+        }
     }
 
     #[test]

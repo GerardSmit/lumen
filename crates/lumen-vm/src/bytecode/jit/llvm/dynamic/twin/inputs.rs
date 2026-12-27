@@ -179,10 +179,14 @@ pub(super) fn indexed_by(unit: &Unit, parameter: u32) -> bool {
 
 /// Use the same receiver analysis for parameters and the current
 /// contents of a captured cell. The closure keeps the latter alive.
-pub(super) fn records(unit: &Unit) -> BTreeMap<u32, Kind> {
+pub(super) fn records(m: &crate::ir::Module, unit: &Unit) -> BTreeMap<u32, Kind> {
     let mut cells = BTreeMap::new();
     if unit.captures != 0 || !statics(unit).is_empty() {
-        origins(unit, Origin::Capture, |_, op, from| {
+        let mut indexed = std::collections::BTreeSet::new();
+        let mut lengths = std::collections::BTreeSet::new();
+        let mut stable = values(unit);
+        origins(unit, Origin::Capture, |pc, op, from| {
+            if let Op::GetStatic { index, once: true, .. } = op { stable.insert((*index | STATIC) as u32); }
             // A captured condition may be boolean, numeric, text or a
             // reference. Read its current tag before applying truth rules.
             if let Op::Branch { test, .. } | Op::Truth { src: test, .. } = op {
@@ -192,10 +196,15 @@ pub(super) fn records(unit: &Unit) -> BTreeMap<u32, Kind> {
                 if let Some(&index) = from.get(on) {
                     let k = if matches!(op, Op::GetIndex { .. }) { Kind::Borrowed } else { Kind::NumericFields };
                     cells.entry(index).or_insert(k);
+                    if matches!(op, Op::GetIndex { .. }) { indexed.insert(index); }
+                    if super::sequence_length(m, unit, pc) { lengths.insert(index); }
                 }
             }
         });
         if !cells.is_empty() { borrow_fields(unit, &mut cells, true); }
+        for &index in indexed.intersection(&lengths) {
+            if stable.contains(&index) { cells.insert(index, Kind::Sequence(index)); }
+        }
     }
     cells
 }
