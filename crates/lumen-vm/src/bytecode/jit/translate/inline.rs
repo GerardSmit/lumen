@@ -1198,7 +1198,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     // Queue the second edge here and the first one's successor
                     // at its own pc. Never duplicate a loop head or spend beyond
                     // the inlining budget.
-                    if edges.len() == 2 && itself && self.stretch.on && !deciding && *budget > 0
+                    if edges.len() == 2 && self.stretch.on && body.resumes() && !deciding && *budget > 0
                         && head != Some(at) && !loops.iter().any(|l| l.0 == at) && self.projects(q, at, &edges)
                     {
                         *budget -= 1;
@@ -2415,11 +2415,16 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             }
             Op::IterNext if body.itself() => {
                 let (seq, position) = (self.read(body, s, ib)?, self.read(body, s, ib + 1)?);
+                // The receiver can itself be an unmade record with a saved
+                // method. Only an indexed position calls for a list element.
+                let asked = q.jit.steps_asked(at);
                 if let Iv::Rec(r) = seq {
-                    self.unmade_next(s, &i, r, position)?;
-                    return Some(Flow::Next);
+                    if !asked || matches!(position, Iv::Num(_)) {
+                        self.unmade_next(s, &i, r, position)?;
+                        return Some(Flow::Next);
+                    }
                 }
-                if q.jit.steps_asked(at) {
+                if asked {
                     match position {
                         Iv::Rec(_) | Iv::Fn(_) => {}
                         position => {

@@ -254,18 +254,29 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         }
     }
 
+    /// Look past wrappers that just return the answer. The normal evaluator
+    /// still runs their moves and returns, preserving the state of each way.
+    fn projects_answer(&self, site: &Site<'_, L>, records: [usize; 2], handlers: &[Handler]) -> bool {
+        if site.want != 1 || site.fills.is_some() || !site.up.resumes() {
+            return false;
+        }
+        let next = site.pc + site.len;
+        if Self::only_returns(site.up, next, Some(site.a), handlers) {
+            return site.up.site.as_ref().is_some_and(|outer| self.projects_answer(outer, records, handlers));
+        }
+        let q = site.up.q;
+        q.insn(next).is_some_and(|i| i.b() == site.a && self.projection(q, &i, records))
+    }
+
     /// Run `inner` from `s`. For one answer, put its effects in `s`. For two
     /// unlike records, keep the separate effects until the caller reads them.
     pub(super) fn descend(&mut self, inner: &Body<'_, L>, s: &mut State, budget: &mut usize) -> Option<Answer> {
         let env = std::mem::replace(&mut s.env, vec![Slot::Entry; inner.q.max_stack as usize]);
         self.enter_lists(inner, &mut s.env);
         let rets = self.run(inner, s.clone(), budget);
-        if self.stretch.on && inner.site.as_ref().is_some_and(|site| {
-            site.up.itself() && site.want == 1 && site.fills.is_none() && self.unlike_records(&rets, 0).is_some_and(|rs| {
-                let q = site.up.q;
-                q.insn(site.pc + site.len).is_some_and(|i| i.b() == site.a && self.projection(q, &i, rs))
-            })
-        }) {
+        if self.stretch.on && inner.site.as_ref().is_some_and(|site|
+            self.unlike_records(&rets, 0).is_some_and(|rs| self.projects_answer(site, rs, &s.handlers))
+        ) {
             s.env = env;
             return Some(Answer::Apart(rets));
         }

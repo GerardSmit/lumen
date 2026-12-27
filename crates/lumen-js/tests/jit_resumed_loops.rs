@@ -188,6 +188,14 @@ fn a_cleared_variable_is_no_object() {
 }
 
 #[test]
+fn iterator_results_pass_through_helpers_with_their_effects() {
+    check(
+        include_str!("fixtures/iteration/forwarded.js"),
+        "6600|44|4|1|bad|2|1|value,done|1|false|done|true|4|3|dvdvd|3",
+    );
+}
+
+#[test]
 fn unlike_returns_stay_distinct_through_the_callers_tests() {
     check(
         include_str!("fixtures/iteration/records.js"),
