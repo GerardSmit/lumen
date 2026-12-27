@@ -345,6 +345,20 @@ impl Index {
         &mut self.groups[bucket / GROUP].ctrl[bucket % GROUP]
     }
 
+    /// Try every matching control byte in one group, including tag collisions.
+    #[inline(always)]
+    fn in_group(&self, at: usize, mut candidates: u64, mut visit: impl FnMut(usize) -> bool) -> Option<(usize, usize)> {
+        while candidates != 0 {
+            let k = candidates.trailing_zeros() as usize / 8;
+            let pos = self.pos(at, k);
+            if visit(pos) {
+                return Some((at * GROUP + k, pos));
+            }
+            candidates &= candidates - 1;
+        }
+        None
+    }
+
     /// Visit the positions of buckets tagged like `hash`, in probe order, until `visit`
     /// returns true; returns that bucket and its position. Triangular probing over the
     /// groups visits every one once.
@@ -355,14 +369,8 @@ impl Index {
         let mut stride = 0;
         loop {
             let group = self.group(at);
-            let mut candidates = matching(group, tag);
-            while candidates != 0 {
-                let k = candidates.trailing_zeros() as usize / 8;
-                let pos = self.pos(at, k);
-                if visit(pos) {
-                    return Some((at * GROUP + k, pos));
-                }
-                candidates &= candidates - 1;
+            if let Some(hit) = self.in_group(at, matching(group, tag), &mut visit) {
+                return Some(hit);
             }
             if empties(group) != 0 {
                 return None;
@@ -372,18 +380,17 @@ impl Index {
         }
     }
 
-    /// [`Index::find`] as far as the first group and the first bucket in it that is tagged like `hash`.
-    /// `None` when it takes more than that.
+    /// Only the first group. A rejected candidate can require a fuller equality test,
+    /// so only a group with no candidates and an empty bucket proves absence.
     #[inline(always)]
-    fn find_near(&self, hash: u64, visit: impl FnOnce(usize) -> bool) -> Option<Option<usize>> {
+    fn find_near(&self, hash: u64, visit: impl FnMut(usize) -> bool) -> Option<Option<usize>> {
         let at = self.first(hash);
         let group = self.group(at);
         let candidates = matching(group, tag_of(hash));
         if candidates == 0 {
             return (empties(group) != 0).then_some(None);
         }
-        let pos = self.pos(at, candidates.trailing_zeros() as usize / 8);
-        visit(pos).then_some(Some(pos))
+        self.in_group(at, candidates, visit).map(|(_, pos)| Some(pos))
     }
 
     /// As [`Index::find`], but on a miss returns the bucket [`Index::insert`] would fill.
@@ -399,13 +406,8 @@ impl Index {
         let mut free = None;
         loop {
             let group = self.group(at);
-            let mut candidates = matching(group, tag);
-            while candidates != 0 {
-                let pos = self.pos(at, candidates.trailing_zeros() as usize / 8);
-                if visit(pos) {
-                    return Ok(pos);
-                }
-                candidates &= candidates - 1;
+            if let Some((_, pos)) = self.in_group(at, matching(group, tag), &mut visit) {
+                return Ok(pos);
             }
             let open = group & MSB;
             if free.is_none() && open != 0 {
@@ -745,9 +747,8 @@ impl<K, V> OrderedMap<K, V> {
         !self.index.is_empty()
     }
 
-    /// [`OrderedMap::find_entry`] as far as a few steps tell, `None` when they do not. It has no loop
-    /// but the one over the entries of a map without an index, which need no hash: `hash` is asked for one
-    /// otherwise.
+    /// [`OrderedMap::find_entry`] within one index group, or the linear entries of an
+    /// unindexed map without asking for a hash. Returns `None` if that is inconclusive.
     #[inline(always)]
     pub fn find_near(&self, hash: impl FnOnce() -> Option<u64>, mut matches: impl FnMut(&K) -> bool) -> Option<Option<&Entry<K, V>>> {
         if self.index.is_empty() {
@@ -1227,6 +1228,23 @@ mod tests {
 
     fn order(m: &OrderedMap<K, i64>) -> Vec<i64> {
         m.iter().map(|e| e.key.v).collect()
+    }
+
+    #[test]
+    fn near_probes_check_tag_collisions_but_stop_after_one_group() {
+        let mut m = OrderedMap::new();
+        m.reserve(64);
+        for i in 0..=GROUP {
+            insert(&mut m, 0, i as i64);
+            // A rejected candidate is inconclusive even with an empty bucket.
+            assert!(m.find_near(|| Some(0), |_| false).is_none());
+        }
+        for i in 0..GROUP {
+            let entry = m.find_near(|| Some(0), |key| key.v == i as i64);
+            assert_eq!(entry.flatten().map(|e| e.val), Some(i as i64));
+        }
+        assert!(m.find_near(|| Some(0), |key| key.v == GROUP as i64).is_none());
+        assert!(find(&m, 0, GROUP as i64).is_some());
     }
 
     #[test]

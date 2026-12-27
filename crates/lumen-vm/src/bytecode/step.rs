@@ -551,18 +551,37 @@ pub(super) unsafe fn iter_next<L: Lang>(
             put::<L>((*regs).add(c), L::Value::default());
             return Ok(());
         }
-        None => {
-            op_entry(th, at());
-            let base = th.frames.last().unwrap_unchecked().base as usize;
-            let step = lang.next_value(th, base + b);
-            *regs = regs_of(th);
-            step?
-        }
+        None => return iter_next_slow(lang, th, regs, a, b, c, at()),
     };
-    let has = step.is_some();
-    put::<L>((*regs).add(a), step.unwrap_or_default());
-    put::<L>((*regs).add(c), L::from_bool(has));
+    put_step::<L>(*regs, a, c, step);
     Ok(())
+}
+
+/// The loop does not ask the iterator itself and the fast step declined. The language can
+/// resume a coroutine here, so save the pc and reload the registers even on an error.
+#[inline(always)]
+pub(super) unsafe fn iter_next_slow<L: Lang>(
+    lang: &mut L,
+    th: &mut Thread<L>,
+    regs: &mut *mut L::Value,
+    a: usize,
+    b: usize,
+    c: usize,
+    at: usize,
+) -> Done<L::Value> {
+    op_entry(th, at);
+    let base = th.frames.last().unwrap_unchecked().base as usize;
+    let step = lang.next_value(th, base + b);
+    *regs = regs_of(th);
+    put_step::<L>(*regs, a, c, step?);
+    Ok(())
+}
+
+#[inline(always)]
+unsafe fn put_step<L: Lang>(regs: *mut L::Value, a: usize, c: usize, step: Option<L::Value>) {
+    let has = step.is_some();
+    put::<L>(regs.add(a), step.unwrap_or_default());
+    put::<L>(regs.add(c), L::from_bool(has));
 }
 
 /// `R(a) = R(b) .. ... .. R(c)`. The caller then runs `Lang::gc_step`.

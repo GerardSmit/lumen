@@ -9228,8 +9228,7 @@ impl Interp {
         }
         for (i, p) in params.iter().enumerate() {
             let value = if p.rest {
-                let rest: Vec<Value> = args.iter().skip(i).cloned().collect();
-                self.make_array(rest)
+                self.make_array_iter(args.iter().skip(i).cloned())
             } else {
                 let mut v = args.get(i).cloned().unwrap_or(Value::Undefined);
                 if matches!(v, Value::Undefined) {

@@ -767,7 +767,7 @@ pub struct ShapeTable<P: ShapeKeys> {
     sweep_at: usize,
     /// Owned-shape ids count down from here so they never collide with a tree id.
     next_owned: u32,
-    /// The transitions taken last, by the parent and where the key's text is.
+    /// The transitions taken last, by the parent and the size of the key.
     steps: Box<[Option<Step<P>>; STEPS]>,
 }
 
@@ -787,8 +787,9 @@ struct Step<P: ShapeKeys> {
 }
 
 fn step_at<K: ?Sized>(parent: u32, key: &K) -> usize {
-    let text = std::ptr::from_ref(key).cast::<u8>() as usize;
-    ((text >> 3) ^ (text >> 11) ^ (parent as usize).wrapping_mul(0x9E37_79B1)) % STEPS
+    // Equal borrowed keys need not share an address. Size is a cheap hint for
+    // slices and strings; step still checks the parent and the entire key.
+    (std::mem::size_of_val(key) ^ (parent as usize).wrapping_mul(0x9E37_79B1)) % STEPS
 }
 
 /// Shared-shape table sizes for a heap census.
@@ -1247,6 +1248,18 @@ mod tests {
             s = t.transition(&s, k.as_bytes(), true).unwrap();
         }
         s
+    }
+
+    #[test]
+    fn recent_steps_accept_equal_slices_and_reject_same_size_collisions() {
+        let mut t = Table::new();
+        let root = t.root();
+        let child = t.transition(&root, b"name", true).unwrap();
+        t.transition(&root, b"name", true).unwrap();
+        let copy = b"name".to_vec();
+        assert_eq!(t.step(root.id, &copy).unwrap().id, child.id);
+        assert!(t.step(root.id, b"else").is_none());
+        assert!(t.step(child.id, &copy).is_none());
     }
 
     #[test]

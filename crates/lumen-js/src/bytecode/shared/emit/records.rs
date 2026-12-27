@@ -451,11 +451,52 @@ unsafe fn extended(words: &[u64], moved: u32) -> Option<LStr> {
         let (value, mut digits) = (only.get(), IntegerBuffer::default());
         let part = suffix(&first, &value, &mut digits)?;
         first.push(part);
+    } else if let [a, b] = rest {
+        // Keep a short suffix off the general path with room for every operand.
+        let (mut left, mut right) = (IntegerBuffer::default(), IntegerBuffer::default());
+        let (a, b) = (a.get(), b.get());
+        let parts = [suffix(&first, &a, &mut left)?, suffix(&first, &b, &mut right)?];
+        first.push_parts(&parts);
     } else {
         extend_many(&mut first, rest)?;
     }
     release_joined(&words[1..], moved >> 1);
     Some(ManuallyDrop::into_inner(first))
+}
+
+#[test]
+fn joins_consume_only_transferred_references_even_for_aliases() {
+    let mut engine = crate::Engine::new();
+    let root = LStr::from("abcdefgh".repeat(48).as_str());
+    let part = root.sub(&root.as_str()[8..48]);
+    let other = root.sub(&root.as_str()[16..56]);
+    assert!(part.is_view() && other.is_view());
+    let counts = || [root.strong_count(), part.strong_count(), other.strong_count()];
+    let before = counts();
+    for inputs in [&[&part, &part][..], &[&root, &part], &[&part, &root], &[&part, &other, &other]] {
+        let expected = inputs.iter().map(|s| s.as_str()).collect::<String>();
+        for moved in 0..1u32 << inputs.len() {
+            let words: Vec<_> = inputs.iter().enumerate().map(|(k, &s)| {
+                let word = PackedValue::pack(Value::Str(s.clone()));
+                let bits = word.bits();
+                if moved & (1 << k) != 0 {
+                    std::mem::forget(word);
+                }
+                bits
+            }).collect();
+            // SAFETY: JsLang is transparent over the engine's interpreter. Each moved word owns
+            // a clone and the other words borrow the live inputs. The result owns one handle.
+            let result = unsafe {
+                let lang = std::ptr::from_mut(&mut *engine.interp).cast();
+                PackedValue::from_bits(PACK_STR | Joined.words(lang, &words, moved)).into_value()
+            };
+            let Value::Str(text) = result else { panic!("expected a string") };
+            assert_eq!(text.as_str(), expected);
+            drop(text);
+            // These joins exceed the short-text cache limit.
+            assert_eq!(counts(), before, "moved mask {moved:b}");
+        }
+    }
 }
 
 /// What the leaf of an instruction may write when it only makes a record or a list, starts a loop or

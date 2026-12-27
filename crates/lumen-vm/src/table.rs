@@ -47,7 +47,7 @@ pub use shapes::{Shape, ShapeKeys, ShapeTable, ShapeTableCensus};
 ///
 /// # Safety
 /// Every slot in `run` must own nothing, so that copying its bits is a clone.
-#[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
+#[cfg(feature = "aot-dynamic")]
 #[inline]
 pub(crate) unsafe fn append_flat<T>(to: &mut alloc::vec::Vec<T>, run: &[T]) {
     let start = to.len();

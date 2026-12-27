@@ -555,22 +555,12 @@ impl Chunk {
         self.uses_this
     }
 
-    /// Seed the rest parameter's slot (if any) from the arguments past the positional ones.
-    #[inline]
-    #[cfg_attr(not(feature = "compiler"), allow(dead_code))]
     /// Whether slot `r` has the rest parameter; none when it has not the `arguments` either.
+    #[inline]
     #[cfg(feature = "jit")]
     fn list_in(&self, r: usize) -> Option<bool> {
         let is = |slot: Option<u16>| slot.is_some_and(|slot| slot as usize == r);
         if is(self.rest_slot) { Some(true) } else { is(self.arguments_slot).then_some(false) }
-    }
-
-    fn seed_rest(&self, i: &mut Interp, slots: &mut [Value], args: &[Value]) {
-        if let Some(s) = self.rest_slot {
-            // One allocation (a single box for short lists) straight from the argument slice.
-            let rest = args.get(self.n_params..).unwrap_or(&[]);
-            slots[s as usize] = i.make_array_iter(rest.iter().cloned());
-        }
     }
 }
 
@@ -661,7 +651,9 @@ pub(crate) fn body_slots(i: &mut Interp, chunk: &Chunk, args: &[Value], slots: &
     if let Some(s) = chunk.arguments_slot {
         slots[s as usize] = Value::Obj(i.make_compiled_arguments_unaliased(args));
     }
-    chunk.seed_rest(i, slots, args);
+    if let Some(s) = chunk.rest_slot {
+        slots[s as usize] = i.make_array_iter(args.iter().skip(chunk.n_params).cloned());
+    }
 }
 
 /// A call frame record of [`run_frame_one`]: what an ordinary call keeps of the engine's state
