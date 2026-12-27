@@ -242,10 +242,7 @@ impl<E: DenseSlot> PackedVec<E> {
         let run = &self[start..end];
         let mut v: Vec<E> = Vec::with_capacity(run.len());
         // SAFETY: flat words own nothing, so a bitwise copy is a clone.
-        unsafe {
-            std::ptr::copy_nonoverlapping(run.as_ptr(), v.as_mut_ptr(), run.len());
-            v.set_len(run.len());
-        }
+        unsafe { super::append_flat(&mut v, run) };
         let p = Self::from(v);
         p.plain.set(true);
         p.flat.set(true);
