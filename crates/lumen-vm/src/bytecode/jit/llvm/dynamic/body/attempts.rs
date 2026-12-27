@@ -150,6 +150,14 @@ impl Lower<'_, '_, '_> {
             let bits = self.bits(MemKind::I64, src);
             self.put_tag(to, 0, tag);
             self.b.store(MemKind::I64, to, bits, abi::BITS_OFFSET as i32);
+        } else if src != on && self.ends.free_at(self.pc + 1, src as usize)
+            && unnamed_range(self.f, src, src + 1) && self.overlay.as_ref().is_none_or(|o| !o.lent.contains(&src))
+        {
+            // Only the fallthrough matters here. A missed attempt still needs the
+            // argument for the call, so transfer it after the last guard.
+            let from = self.word_of(src);
+            words::give_into(&mut self.b, from, to);
+            self.known.insert(src, abi::NIL);
         } else {
             let from = self.word_of(src);
             words::copy_into(&mut self.b, from, tag, to);

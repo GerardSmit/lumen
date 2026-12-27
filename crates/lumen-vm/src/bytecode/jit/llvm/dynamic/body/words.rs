@@ -149,6 +149,13 @@ pub(super) fn copy_into(b: &mut FunctionBuilder<'_>, src: Value, tag: Value, dst
     b.store(MemKind::I64, dst, bits, abi::BITS_OFFSET as i32);
 }
 
+/// Transfer the last use of a frame word to a distinct, uninitialized
+/// element. No exit or release may intervene before the length store.
+pub(super) fn give_into(b: &mut FunctionBuilder<'_>, src: Value, dst: Value) {
+    copy_word(b, src, 0, dst, 0);
+    b.copy_words(src, 0, None, abi::WORD_BYTES as u8);
+}
+
 /// Publish one initialized word and advance every exposed bound. All
 /// capacity, mutability, source and language checks precede this point.
 pub(in super::super) fn append_word(
@@ -776,6 +783,38 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_last_append_argument_moves_its_owner_only_on_success() {
+        let mut f = Function::new("give", Signature::new(vec![I64, I64], vec![I32]));
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let p = b.block_params(entry);
+        let (src, dst) = (p[0], p[1]);
+        let slow = b.create_block();
+        super::super::borrowed::present(&mut b, src, slow);
+        give_into(&mut b, src, dst);
+        let ok = b.iconst(I32, 1);
+        b.ret(&[ok]);
+        b.switch_to_block(slow);
+        let miss = b.iconst(I32, 0);
+        b.ret(&[miss]);
+        b.finish();
+        lumen_codegen::verify::verify(&f).unwrap();
+        for tag in [abi::REF, abi::TEXT, abi::SHORT, abi::NUM, abi::HOLE] {
+            let mut env = BufferEnv { mem: vec![0; 256] };
+            let head = u64::from(tag) | (19 << 32);
+            env.store(32, 8, head);
+            env.store(40, 8, 160);
+            env.store(160, 4, 1);
+            let before = env.mem.clone();
+            assert_eq!(run(&f, &mut env, &[32, 64]).unwrap(), [u64::from(tag != abi::HOLE)]);
+            if tag == abi::HOLE { assert_eq!(env.mem, before); continue; }
+            assert_eq!(env.load(32, 8) | env.load(40, 8), 0);
+            assert_eq!((env.load(64, 8), env.load(72, 8)), (head, 160));
+            assert_eq!(env.load(160, 4), 1);
         }
     }
 
