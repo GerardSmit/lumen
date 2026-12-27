@@ -35,6 +35,11 @@ fn callable(name: &str, call: I, construct: Option<I>, mut fields: Vec<(String, 
 #[cfg(feature = "aot-dynamic")]
 pub(super) fn globals() -> Vec<(String, Global)> {
     use std::f64::consts as c;
+    // Unbound operations for the generic prototype adapters. An own property of
+    // the receiver must not change what e.g. Array.prototype.slice.call does.
+    let operations = |kind| methods().into_iter()
+        .filter(|(on, _, _)| *on == kind)
+        .map(|(_, name, id)| native(name, id)).collect();
     let math = vec![
         native("floor", I::Floor), native("ceil", I::Ceil), native("round", I::Round),
         native("trunc", I::Truncate), native("sqrt", I::Sqrt), native("abs", I::Abs),
@@ -93,10 +98,16 @@ pub(super) fn globals() -> Vec<(String, Global)> {
         native("Proxy", I::Unavailable), native("%eval", I::Unavailable), native("%import", I::Unavailable), native("structuredClone", I::Unavailable),
         native("encodeURIComponent", I::UriEncode), native("decodeURIComponent", I::UriDecode),
         native("encodeURI", I::Unavailable), native("decodeURI", I::Unavailable),
-        library("__host", vec![native("clock", I::ClockWall), native("epoch", I::ClockEpoch), native("monotonic", I::ClockMonotonic), native("parts", I::DateParts), native("globals", I::Globals),
+        library("__host", vec![
+            library("listMethods", operations(ON_LIST)), library("textMethods", operations(ON_TEXT)),
+            native("clock", I::ClockWall), native("epoch", I::ClockEpoch), native("monotonic", I::ClockMonotonic), native("parts", I::DateParts), native("globals", I::Globals),
             native("defineProperty", I::DefineProperty), native("flags", I::ObjectFlags), native("entry", I::OwnEntry), native("jsonParse", I::JsonParse), native("jsonStringify", I::JsonStringify), native("keys", I::ObjectKeys), native("values", I::ObjectValues), native("entries", I::ObjectEntries),
             native("steps", I::ListValues), native("stepPairs", I::MapEntries), native("step", I::IteratorNext), native("watch", I::WatchMember),
             native("getProto", I::GetMetatable), native("setProto", I::SetMetatable), native("rget", I::GetAttribute), native("rset", I::TrySetAttribute),
+            native("radix", I::NumberToRadix), native("bind", I::Bind), native("padStart", I::TextPadStart), native("exec", I::PatternExec),
+            native("lower", I::TextLower), native("unit", I::TextUnitAt), native("listSlice", I::ListSlice), native("textSlice", I::TextSlice),
+            native("then", I::PromiseThen), native("mapGet", I::MapGet), native("mapSet", I::MapSet), native("setAdd", I::SetAdd),
+            native("listMap", I::ListMap), native("eachEntry", I::MapForEach), native("typedFill", I::TypedFill), native("subarray", I::TypedSubarray), native("typedSet", I::TypedSet),
             native("rhas", I::HasAttribute), native("rapply", I::ApplyWithReceiver), native("rconstruct", I::ConstructList), native("rdelete", I::DeleteAttribute), native("timer", I::PromiseTimer), native("uriEncode", I::UriEncode), native("uriDecode", I::UriDecode), native("bufNew", I::BufferNew),
             native("bufFromText", I::BufferFromText), native("bufToText", I::BufferToText), native("bufLength", I::BufferLength),
             native("readU8", I::BufferReadU8), native("writeU8", I::BufferWriteU8), native("readF32", I::BufferReadF32),
@@ -332,8 +343,15 @@ pub(super) fn prelude(sources: &[&str]) -> String {
             return sources.iter().any(|text| text.match_indices("Buffer").any(|(at, _)| !text[..at].ends_with("Array")));
         }
         mentions(trigger)
-    }).map(|(_, code)| *code);
-    let code: String = parts.collect();
+    });
+    let mut code = String::new();
+    for (trigger, part) in parts {
+        code.push_str(part);
+        // The same decorator installer receives the realm's original operations in bytecode.
+        if *trigger == "@" {
+            code.push_str("(__host.globals(), __host.defineProperty, Object.create, __host.rapply, Symbol.metadata, String, TypeError);\n");
+        }
+    }
     if code.is_empty() { code } else { format!("'use strict'; {code}") }
 }
 
@@ -359,18 +377,19 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
     (
         "arguments",
         r#"(function () {
+  const create = Object.create, define = __host.defineProperty, iterator = Symbol.iterator;
   const proto = {};
-  proto[Symbol.iterator] = function () {
+  proto[iterator] = function () {
     const o = this;
     let i = 0;
     const it = { next() { return i < o.length ? { value: o[i++], done: false } : { value: undefined, done: true }; } };
-    it[Symbol.iterator] = function () { return this; };
+    it[iterator] = function () { return this; };
     return it;
   };
   __host.globals()['%arguments'] = function (list) {
-    const o = Object.create(proto);
+    const o = create(proto);
     for (let i = 0; i < list.length; i++) o[i] = list[i];
-    Object.defineProperty(o, 'length', { value: list.length, writable: true, enumerable: false, configurable: true });
+    define(o, 'length', { value: list.length, writable: true, enumerable: false, configurable: true });
     return o;
   };
 })();
@@ -378,30 +397,31 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
     ),
     (
         "Error|catch",
-        "Error.prototype = { constructor: Error, name: 'Error', message: '', toString: function () { return this.message === '' ? this.name : this.name + ': ' + this.message; } };\n\
-         Error.prototype['\\0init'] = function (message, options) { if (message !== undefined) this.message = String(message); if (options !== undefined && options !== null && typeof options === 'object' && 'cause' in options) this.cause = options.cause; };\n\
+        "(function (text) { Error.prototype = { constructor: Error, name: 'Error', message: '', toString: function () { return this.message === '' ? this.name : this.name + ': ' + this.message; } };\n\
+         Error.prototype['\\0init'] = function (message, options) { if (message !== undefined) this.message = text(message); if (options !== undefined && options !== null && typeof options === 'object' && 'cause' in options) this.cause = options.cause; };\n\
          for (const k of [TypeError, RangeError, ReferenceError, SyntaxError, EvalError, URIError]) { k.prototype = Object.create(Error.prototype); k.prototype.constructor = k; }\n\
          TypeError.prototype.name = 'TypeError'; RangeError.prototype.name = 'RangeError'; ReferenceError.prototype.name = 'ReferenceError';\n\
          SyntaxError.prototype.name = 'SyntaxError'; EvalError.prototype.name = 'EvalError'; URIError.prototype.name = 'URIError';\n\
-         for (const k of [Error, TypeError, RangeError, ReferenceError, SyntaxError, EvalError, URIError]) k.name = k.prototype.name;\n",
+         for (const k of [Error, TypeError, RangeError, ReferenceError, SyntaxError, EvalError, URIError]) k.name = k.prototype.name; })(String);\n",
     ),
     (
         "Date",
         "(function () {\n\
            const host = __host;\n\
-           const parts = (t) => host.parts('!*t', Math.floor(t / 1000));\n\
-           const pad = (n, w) => String(n).padStart(w, '0');\n\
+           const floor = Math.floor, num = Number, text = String;\n\
+           const parts = (t) => host.parts('!*t', floor(t / 1000));\n\
+           const pad = (n, w) => host.padStart(text(n), w, '0');\n\
            class Date {\n\
              constructor(...a) {\n\
-               if (a.length === 0) this.t = Math.floor(host.epoch() * 1000);\n\
+               if (a.length === 0) this.t = floor(host.epoch() * 1000);\n\
                else if (a.length === 1) {\n\
                  const v = a[0];\n\
-                 this.t = typeof v === 'string' ? Date.parse(v) : typeof v === 'object' && v !== null ? v.t : Number(v);\n\
-               } else this.t = Date.UTC(...a);\n\
+                 this.t = typeof v === 'string' ? parse(v) : typeof v === 'object' && v !== null ? v.t : num(v);\n\
+               } else this.t = utc(...a);\n\
              }\n\
              getTime() { return this.t; }\n\
              valueOf() { return this.t; }\n\
-             setTime(t) { this.t = Number(t); return this.t; }\n\
+             setTime(t) { this.t = num(t); return this.t; }\n\
              getUTCFullYear() { return parts(this.t).year; }\n\
              getUTCMonth() { return parts(this.t).month - 1; }\n\
              getUTCDate() { return parts(this.t).day; }\n\
@@ -410,18 +430,10 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
              getUTCMinutes() { return parts(this.t).min; }\n\
              getUTCSeconds() { return parts(this.t).sec; }\n\
              getUTCMilliseconds() { return ((this.t % 1000) + 1000) % 1000; }\n\
-             getFullYear() { return this.getUTCFullYear(); }\n\
-             getMonth() { return this.getUTCMonth(); }\n\
-             getDate() { return this.getUTCDate(); }\n\
-             getDay() { return this.getUTCDay(); }\n\
-             getHours() { return this.getUTCHours(); }\n\
-             getMinutes() { return this.getUTCMinutes(); }\n\
-             getSeconds() { return this.getUTCSeconds(); }\n\
-             getMilliseconds() { return this.getUTCMilliseconds(); }\n\
              getTimezoneOffset() { return 0; }\n\
              toISOString() {\n\
                const p = parts(this.t);\n\
-               return pad(p.year, 4) + '-' + pad(p.month, 2) + '-' + pad(p.day, 2) + 'T' + pad(p.hour, 2) + ':' + pad(p.min, 2) + ':' + pad(p.sec, 2) + '.' + pad(this.getUTCMilliseconds(), 3) + 'Z';\n\
+               return pad(p.year, 4) + '-' + pad(p.month, 2) + '-' + pad(p.day, 2) + 'T' + pad(p.hour, 2) + ':' + pad(p.min, 2) + ':' + pad(p.sec, 2) + '.' + pad(((this.t % 1000) + 1000) % 1000, 3) + 'Z';\n\
              }\n\
              toJSON() { return this.toISOString(); }\n\
            }\n\
@@ -429,8 +441,8 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
            for (const [name, at, count] of [['FullYear', 0, 3], ['Month', 1, 2], ['Date', 2, 1], ['Hours', 3, 4], ['Minutes', 4, 3], ['Seconds', 5, 2], ['Milliseconds', 6, 1]]) {\n\
              const set = function (...a) {\n\
                const f = fieldsOf(this.t);\n\
-               for (let i = 0; i < a.length && i < count; i++) f[at + i] = Number(a[i]);\n\
-               this.t = Date.UTC(...f);\n\
+               for (let i = 0; i < a.length && i < count; i++) f[at + i] = num(a[i]);\n\
+               this.t = utc(...f);\n\
                return this.t;\n\
              };\n\
              Date.prototype['setUTC' + name] = set;\n\
@@ -442,6 +454,9 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
            const timeText = (p) => pad(p.hour, 2) + ':' + pad(p.min, 2) + ':' + pad(p.sec, 2);\n\
            const clock12 = (p) => ((p.hour % 12) || 12) + ':' + pad(p.min, 2) + ':' + pad(p.sec, 2) + ' ' + (p.hour < 12 ? 'AM' : 'PM');\n\
            const P = Date.prototype;\n\
+           for (const name of ['FullYear', 'Month', 'Date', 'Day', 'Hours', 'Minutes', 'Seconds', 'Milliseconds']) {\n\
+             host.defineProperty(P, 'get' + name, { value: P['getUTC' + name], writable: true, enumerable: false, configurable: true });\n\
+           }\n\
            P.toDateString = function () { return this.t !== this.t ? 'Invalid Date' : dateText(parts(this.t)); };\n\
            P.toTimeString = function () { return this.t !== this.t ? 'Invalid Date' : timeText(parts(this.t)) + ' GMT+0000 (Coordinated Universal Time)'; };\n\
            P.toString = function () { if (this.t !== this.t) return 'Invalid Date'; const p = parts(this.t); return dateText(p) + ' ' + timeText(p) + ' GMT+0000 (Coordinated Universal Time)'; };\n\
@@ -450,29 +465,31 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
            P.toLocaleDateString = function () { const p = parts(this.t); return p.month + '/' + p.day + '/' + p.year; };\n\
            P.toLocaleTimeString = function () { return clock12(parts(this.t)); };\n\
            P.toLocaleString = function () { const p = parts(this.t); return p.month + '/' + p.day + '/' + p.year + ', ' + clock12(p); };\n\
-           Date.now = () => Math.floor(host.epoch() * 1000);\n\
-           Date.UTC = (y, m = 0, d = 1, h = 0, mi = 0, s = 0, ms = 0) => {\n\
-             y += Math.floor(m / 12);\n\
+           Date.now = () => floor(host.epoch() * 1000);\n\
+           const utc = (y, m = 0, d = 1, h = 0, mi = 0, s = 0, ms = 0) => {\n\
+             y += floor(m / 12);\n\
              m = ((m % 12) + 12) % 12;\n\
              const base = host.clock({ year: y, month: m + 1, day: 1, hour: 0, min: 0, sec: 0 });\n\
              return (base + (d - 1) * 86400 + h * 3600 + mi * 60 + s) * 1000 + ms;\n\
            };\n\
-           Date.parse = (text) => {\n\
-             const m = /^(\\d{4})-(\\d{2})(?:-(\\d{2}))?(?:[T ](\\d{2}):(\\d{2})(?::(\\d{2})(?:\\.(\\d{1,3}))?)?)?Z?$/.exec(text);\n\
+           const parse = (input) => {\n\
+             const m = host.exec(/^(\\d{4})-(\\d{2})(?:-(\\d{2}))?(?:[T ](\\d{2}):(\\d{2})(?::(\\d{2})(?:\\.(\\d{1,3}))?)?)?Z?$/, input);\n\
              if (m === null) return NaN;\n\
-             const n = (i, d) => (m[i] === undefined ? d : Number(m[i]));\n\
-             return Date.UTC(n(1, 1970), n(2, 1) - 1, n(3, 1), n(4, 0), n(5, 0), n(6, 0), n(7, 0));\n\
+             const n = (i, d) => (m[i] === undefined ? d : num(m[i]));\n\
+             return utc(n(1, 1970), n(2, 1) - 1, n(3, 1), n(4, 0), n(5, 0), n(6, 0), n(7, 0));\n\
            };\n\
+           Date.UTC = utc; Date.parse = parse;\n\
            __host.globals().Date = Date;\n\
          })();\n",
     ),
     (
         "AggregateError",
         r#"(function () {
+  const from = Array.from;
   class AggregateError extends Error {
     constructor(errors, message, options) {
       super(message, options);
-      this.errors = Array.from(errors);
+      this.errors = from(errors);
     }
   }
   AggregateError.prototype.name = 'AggregateError';
@@ -497,20 +514,22 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
     ),
     (
         "valueOf|Date|toPrimitive",
-        r#"__host.globals()['%arith'] = function (op, a, b) {
+        r#"(function () {
+const apply = __host.rapply, convert = Symbol.toPrimitive, Bad = TypeError, text = String, floor = Math.floor;
+__host.globals()['%arith'] = function (op, a, b) {
   const primitive = (v) => v === null || (typeof v !== 'object' && typeof v !== 'function');
   const prim = (v) => {
     if (primitive(v)) return v;
-    const tp = v[Symbol.toPrimitive];
+    const tp = v[convert];
     if (tp != null) {
-      if (typeof tp !== 'function') throw new TypeError('Invalid conversion method');
-      const r = tp.call(v, (op & 255) === 0 ? 'default' : 'number');
+      if (typeof tp !== 'function') throw new Bad('Invalid conversion method');
+      const r = apply(tp, v, [(op & 255) === 0 ? 'default' : 'number']);
       if (primitive(r)) return r;
-      throw new TypeError('Cannot convert object to primitive value');
+      throw new Bad('Cannot convert object to primitive value');
     }
     const vo = v.valueOf;
-    if (typeof vo === 'function') { const r = vo.call(v); if (primitive(r)) return r; }
-    return String(v);
+    if (typeof vo === 'function') { const r = apply(vo, v, []); if (primitive(r)) return r; }
+    return text(v);
   };
   a = prim(a);
   b = prim(b);
@@ -519,7 +538,7 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
     case 1: return [a - b];
     case 2: return [a * b];
     case 3: return [a / b];
-    case 4: return [Math.floor(a / b)];
+    case 4: return [floor(a / b)];
     case 5: return [a % b];
     case 6: return [a ** b];
     case 7: return [a & b];
@@ -531,6 +550,7 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
   }
   return undefined;
 };
+})();
 "#,
     ),
     (
@@ -547,9 +567,11 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
 "#,
     ),
     (
-        "new String|new Number|new Boolean|Array.prototype|String.prototype|Number.prototype|Map.prototype|Set.prototype|Promise.prototype|Boolean.prototype|Function.prototype|Object.prototype|getPrototypeOf|.constructor|instanceof Object|instanceof Function|instanceof Array|instanceof Map|instanceof Set|instanceof Promise|extends Array|extends Map|extends Set|extends Promise|extends Object|extends String|extends Number|extends Boolean",
+        "new String|new Number|new Boolean|Array.prototype|String.prototype|Number.prototype|Map.prototype|Set.prototype|Promise.prototype|Boolean.prototype|Function.prototype|Object.prototype|getPrototypeOf|isPrototypeOf|.constructor|instanceof Object|instanceof Function|instanceof Array|instanceof Map|instanceof Set|instanceof Promise|extends Array|extends Map|extends Set|extends Promise|extends Object|extends String|extends Number|extends Boolean",
         r#"(function () {
   const g = __host.globals(), host = __host;
+  const array = Array.isArray, create = Object.create, owns = Object.hasOwn, iterator = Symbol.iterator;
+  const text = String, num = Number, bool = Boolean, ErrorClass = Error;
   // Members of the library do not show when a program enumerates.
   const hidden = (table, name, value) => { host.defineProperty(table, name, { value, writable: true, enumerable: false, configurable: true }); };
   // Named one by one: a computed name could be any global, and then no global is known any more.
@@ -569,25 +591,33 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
   Promise.prototype = ext(7);
   Function.prototype = ext(4);
   const listed = (o) => {
-    if (typeof o === 'string' || Array.isArray(o)) return o;
+    if (array(o)) return o;
     const out = [];
-    for (let i = 0; i < o.length; i++) out.push(o[i]);
+    for (let i = 0; i < o.length; i++) out[out.length] = o[i];
     return out;
   };
-  const internal = (key) => typeof key === 'string' && key.charCodeAt(0) === 0;
-  hidden(ext(1), '%get', function (key) { return internal(key) ? undefined : function (...args) { return listed(this)[key](...args); }; });
-  const alone = ['trim', 'trimStart', 'trimEnd', 'toUpperCase', 'toLowerCase'];
-  hidden(ext(0), '%get', function (key) { return internal(key) ? undefined : function (...args) { return alone.includes(key) ? String(this)[key]() : String(this)[key](...args); }; });
+  const internal = (key) => typeof key === 'string' && host.unit(key, 0) === 0;
+  hidden(ext(1), '%get', function (key) {
+    if (internal(key) || !owns(host.listMethods, key)) return undefined;
+    const run = host.listMethods[key];
+    return function (...args) { return run(listed(this), ...args); };
+  });
+  hidden(ext(0), '%get', function (key) {
+    if (internal(key) || !owns(host.textMethods, key)) return undefined;
+    const run = host.textMethods[key];
+    const alone = key === 'trim' || key === 'trimStart' || key === 'trimEnd' || key === 'toUpperCase' || key === 'toLowerCase';
+    return function (...args) { return alone ? run(text(this)) : run(text(this), ...args); };
+  });
   const functions = {
-    call: function (self, ...args) { return this.apply(self, args); },
-    apply: function (self, args) { return this.apply(self, args); },
-    bind: function (self, ...args) { return this.bind(self, ...args); },
+    call: function (self, ...args) { return host.rapply(this, self, args); },
+    apply: function (self, args) { return host.rapply(this, self, args); },
+    bind: function (self, ...args) { return host.bind(this, self, ...args); },
   };
-  hidden(ext(4), '%get', function (key) { return internal(key) || !Object.hasOwn(functions, key) ? undefined : functions[key]; });
+  hidden(ext(4), '%get', function (key) { return internal(key) || !owns(functions, key) ? undefined : functions[key]; });
   Object.prototype = ext(9);
   // How the library goes over its values. The runtime looks here from when a program puts something else there.
-  const steps = (table, make) => { hidden(table, Symbol.iterator, make); host.watch(table, Symbol.iterator); };
-  steps(ext(0), function () { return host.steps(String(this)); });
+  const steps = (table, make) => { hidden(table, iterator, make); host.watch(table, iterator); };
+  steps(ext(0), function () { return host.steps(text(this)); });
   steps(ext(1), function () { return host.steps(listed(this)); });
   steps(ext(2), function () { return host.stepPairs(this); });
   steps(ext(3), function () { return host.steps(this); });
@@ -595,45 +625,44 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
   const boxed = (table, empty, convert, iterates) => {
     class Boxed {
       valueOf() { return this['\0value']; }
-      toString(...args) { return this['\0value'].toString(...args); }
+      toString(...args) { const value = this['\0value']; return typeof value === 'number' ? host.radix(value, ...args) : text(value); }
       toJSON() { return this['\0value']; }
       ['%get'](key) {
         if (internal(key)) return undefined;
         const value = this['\0value'], found = value[key];
-        return typeof found === 'function' ? function (...args) { return value[key](...args); } : found;
+        return typeof found === 'function' ? function (...args) { return host.rapply(found, value, args); } : found;
       }
     }
-    if (iterates) Boxed.prototype[Symbol.iterator] = function () { return this['\0value'][Symbol.iterator](); };
+    if (iterates) Boxed.prototype[iterator] = function () { return host.steps(this['\0value']); };
     Object.setPrototypeOf(Boxed.prototype, table);
     return function (...args) {
-      const made = Object.create(Boxed.prototype);
+      const made = create(Boxed.prototype);
       made['\0value'] = args.length === 0 ? empty : convert(args[0]);
       return made;
     };
   };
-  String['%construct'] = boxed(ext(0), '', (v) => String(v), true);
-  Number['%construct'] = boxed(ext(5), 0, (v) => Number(v), false);
-  Boolean['%construct'] = boxed(ext(10), false, (v) => Boolean(v), false);
+  String['%construct'] = boxed(ext(0), '', text, true);
+  Number['%construct'] = boxed(ext(5), 0, num, false);
+  Boolean['%construct'] = boxed(ext(10), false, bool, false);
   const members = {
     toString() {
       const v = this;
       let tag = 'Object';
       if (v === undefined) tag = 'Undefined';
       else if (v === null) tag = 'Null';
-      else if (Array.isArray(v)) tag = 'Array';
+      else if (array(v)) tag = 'Array';
       else if (typeof v === 'function') tag = 'Function';
       else if (typeof v === 'string') tag = 'String';
       else if (typeof v === 'number') tag = 'Number';
       else if (typeof v === 'boolean') tag = 'Boolean';
-      else if (typeof v === 'object' && v instanceof Error) tag = 'Error';
+      else if (typeof v === 'object' && v instanceof ErrorClass) tag = 'Error';
       else if (typeof v === 'object' && typeof v.getTime === 'function') tag = 'Date';
       return '[object ' + tag + ']';
     },
-    hasOwnProperty(k) { return Object.hasOwn(this, k); },
-    propertyIsEnumerable(k) { return Object.hasOwn(this, k); },
+    hasOwnProperty(k) { return owns(this, k); },
+    propertyIsEnumerable(k) { return owns(this, k); },
     valueOf() { return this; },
-    toLocaleString() { return String(this); },
-    isPrototypeOf(o) { let p = Object.getPrototypeOf(o); while (p !== undefined && p !== null) { if (p === this) return true; p = Object.getPrototypeOf(p); } return false; },
+    toLocaleString() { return text(this); },
   };
   for (const k of host.keys(members)) hidden(Object.prototype, k, members[k]);
 })();
@@ -680,7 +709,7 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
     ),
     (
         "queueMicrotask",
-        "__host.globals().queueMicrotask = function (f) { Promise.resolve().then(f); };\n",
+        "(function (resolve, then) { __host.globals().queueMicrotask = function (f) { then(resolve(), f); }; })(Promise.resolve, __host.then);\n",
     ),
     ("globalThis", "__host.globals().globalThis = __host.globals();\n"),
     (
@@ -692,37 +721,31 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
          })();\n",
     ),
     (
-        "defineProperty|defineProperties|Reflect",
-        r#"Object.defineProperty = function (o, k, d) {
-  const h = o['\0h'];
-  if (h !== undefined) {
-    if (h.defineProperty === undefined) return Object.defineProperty(o['\0t'], k, d);
-    if (!h.defineProperty(o['\0t'], k, d)) throw new TypeError("'defineProperty' on proxy: trap returned falsish");
-    return o;
-  }
-  return __host.defineProperty(o, k, d);
-};
-Object.defineProperties = function (o, props) { for (const k of Object.keys(props)) Object.defineProperty(o, k, props[k]); return o; };
-"#,
-    ),
-    (
         "WeakMap|WeakSet|WeakRef|FinalizationRegistry",
         r#"(function () {
   const g = __host.globals();
+  const NewMap = Map, NewSet = Set, setProto = __host.setProto;
+  // The constructors must look up the adder on the new collection.
   g.WeakMap = class WeakMap {
     constructor(entries) {
-      const m = new Map();
-      Object.setPrototypeOf(m, WeakMap.prototype);
-      if (entries !== undefined && entries !== null) for (const e of entries) m.set(e[0], e[1]);
+      const m = new NewMap();
+      setProto(m, WeakMap.prototype);
+      if (entries !== undefined && entries !== null) {
+        const add = m.set;
+        for (const e of entries) __host.rapply(add, m, [e[0], e[1]]);
+      }
       return m;
     }
   };
   g.WeakMap.prototype['%weak'] = 'k';
   g.WeakSet = class WeakSet {
     constructor(items) {
-      const s = new Set();
-      Object.setPrototypeOf(s, WeakSet.prototype);
-      if (items !== undefined && items !== null) for (const x of items) s.add(x);
+      const s = new NewSet();
+      setProto(s, WeakSet.prototype);
+      if (items !== undefined && items !== null) {
+        const add = s.add;
+        for (const x of items) __host.rapply(add, s, [x]);
+      }
       return s;
     }
   };
@@ -730,7 +753,7 @@ Object.defineProperties = function (o, props) { for (const k of Object.keys(prop
   g.WeakRef = class WeakRef {
     constructor(target) {
       const o = {};
-      Object.setPrototypeOf(o, WeakRef.prototype);
+      setProto(o, WeakRef.prototype);
       o.target = target;
       return o;
     }
@@ -745,12 +768,12 @@ Object.defineProperties = function (o, props) { for (const k of Object.keys(prop
         "setTimeout|setInterval|setImmediate|clearTimeout|clearInterval|clearImmediate",
         r#"(function () {
   const g = __host.globals();
-  const timer = __host.timer;
+  const timer = __host.timer, max = Math.max, num = Number;
   const start = (f, ms, args, repeat) => {
     const t = { cancelled: false };
     const loop = async () => {
       do {
-        await timer(Math.max(Number(ms) || 0, repeat ? 1 : 0));
+        await timer(max(num(ms) || 0, repeat ? 1 : 0));
         if (t.cancelled) return;
         f(...args);
       } while (repeat && !t.cancelled);
@@ -772,6 +795,7 @@ Object.defineProperties = function (o, props) { for (const k of Object.keys(prop
         "Proxy|Reflect",
         r#"(function () {
   const g = __host.globals();
+  const array = Array.isArray, Bad = TypeError, text = String;
   const PF = {};
   PF['%call'] = function (...args) { const h = this['\0h'], t = this['\0t']; return h.apply !== undefined ? h.apply(t, undefined, args) : t(...args); };
   PF['%construct'] = function (...args) { const h = this['\0h'], t = this['\0t']; return h.construct !== undefined ? h.construct(t, args, this) : new t(...args); };
@@ -781,27 +805,28 @@ Object.defineProperties = function (o, props) { for (const k of Object.keys(prop
     '%has': function (key) { const h = this['\0h'], t = this['\0t']; return h.has !== undefined ? !!h.has(t, key) : key in t; },
     [Symbol.iterator]: function () {
       const h = this['\0h'], t = this['\0t'];
-      if (Array.isArray(t)) return t;
-      return h.ownKeys !== undefined ? h.ownKeys(t) : Object.keys(t);
+      if (array(t)) return t;
+      return h.ownKeys !== undefined ? h.ownKeys(t) : keysOf(t);
     },
     '%set': function (key, value) {
       const h = this['\0h'], t = this['\0t'];
       if (h.set === undefined) t[key] = value;
-      else if (!h.set(t, key, value, this)) throw new TypeError("'set' on proxy: trap returned falsish for property '" + String(key) + "'");
+      else if (!h.set(t, key, value, this)) throw new Bad("'set' on proxy: trap returned falsish for property '" + text(key) + "'");
     },
   };
   const host = __host;
   const keys = host.keys, protoOf = host.getProto, setProto = host.setProto;
   setProto(PF, P);
-  Object.keys = function (o) {
+  const keysOf = function (o) {
     const h = o !== null && typeof o === 'object' ? o['\0h'] : undefined;
     if (h === undefined) return keys(o);
     return h.ownKeys !== undefined ? h.ownKeys(o['\0t']) : keys(o['\0t']);
   };
+  Object.keys = keysOf;
   const entries = host.entries, values = host.values;
   const proxied = (o) => o !== null && typeof o === 'object' && o['\0h'] !== undefined;
-  Object.entries = function (o) { return proxied(o) ? Object.keys(o).map((k) => [k, o[k]]) : entries(o); };
-  Object.values = function (o) { return proxied(o) ? Object.keys(o).map((k) => o[k]) : values(o); };
+  Object.entries = function (o) { return proxied(o) ? host.listMap(keysOf(o), (k) => [k, o[k]]) : entries(o); };
+  Object.values = function (o) { return proxied(o) ? host.listMap(keysOf(o), (k) => o[k]) : values(o); };
   Object.getPrototypeOf = function (o) {
     const h = o !== null && typeof o === 'object' ? o['\0h'] : undefined;
     if (h === undefined) return protoOf(o);
@@ -821,28 +846,30 @@ Object.defineProperties = function (o, props) { for (const k of Object.keys(prop
     }
     static revocable(target, handler) {
       const proxy = new Proxy(target, handler);
-      return { proxy, revoke() { proxy['\0h'] = { get() { throw new TypeError('Cannot perform operation on a revoked proxy'); } }; } };
+      return { proxy, revoke() { proxy['\0h'] = { get() { throw new Bad('Cannot perform operation on a revoked proxy'); } }; } };
     }
   };
-  const attempt = (f) => { try { f(); return true; } catch (e) { return false; } };
-  g.Reflect = {
-    get: (o, k, receiver) => host.rget(o, k),
-    set: (o, k, v) => { try { return host.rset(o, k, v); } catch (e) { return false; } },
-    has: (o, k) => host.rhas(o, k),
-    apply: (f, thisArg, args) => host.rapply(f, thisArg, args),
-    construct: (f, args, target = f) => host.rconstruct(f, args, target),
-    deleteProperty: (o, k) => { try { return !!host.rdelete(o, k); } catch (e) { return false; } },
-    defineProperty: (o, k, d) => attempt(() => Object.defineProperty(o, k, d)),
-    getOwnPropertyDescriptor: (o, k) => Object.getOwnPropertyDescriptor(o, k),
-    getPrototypeOf: (o) => Object.getPrototypeOf(o),
-    setPrototypeOf: (o, p) => attempt(() => Object.setPrototypeOf(o, p)),
-    isExtensible: (o) => Object.isExtensible(o),
-    preventExtensions: (o) => attempt(() => Object.preventExtensions(o)),
-    ownKeys: (o) => {
-      const h = o['\0h'];
-      if (h !== undefined && h.ownKeys !== undefined) return h.ownKeys(o['\0t']);
-      return Object.getOwnPropertyNames(o).concat(Object.getOwnPropertySymbols(o));
-    },
+})();
+"#,
+    ),
+    (
+        "defineProperty|defineProperties|Reflect",
+        r#"(function () {
+  const keys = Object.keys, install = __host.defineProperty, Bad = TypeError;
+  Object.defineProperty = function define(o, k, d) {
+    const h = o['\0h'];
+    if (h !== undefined) {
+      if (h.defineProperty === undefined) return define(o['\0t'], k, d);
+      if (!h.defineProperty(o['\0t'], k, d)) throw new Bad("'defineProperty' on proxy: trap returned falsish");
+      return o;
+    }
+    return install(o, k, d);
+  };
+  const define = Object.defineProperty;
+  Object.defineProperties = function (o, props) {
+    const names = keys(props);
+    for (let i = 0; i < names.length; i++) { const k = names[i]; define(o, k, props[k]); }
+    return o;
   };
 })();
 "#,
@@ -862,7 +889,7 @@ Object.defineProperties = function (o, props) { for (const k of Object.keys(prop
     take(n) { return iter_take(this, n); },
     drop(n) { return iter_drop(this, n); },
     flatMap(f) { return iter_flatMap(this, f); },
-    toArray() { const out = []; for (const x of this) out.push(x); return out; },
+    toArray() { const out = []; for (const x of this) out[out.length] = x; return out; },
     forEach(f) { let i = 0; for (const x of this) f(x, i++); },
     some(f) { let i = 0; for (const x of this) if (f(x, i++)) return true; return false; },
     every(f) { let i = 0; for (const x of this) if (!f(x, i++)) return false; return true; },
@@ -883,7 +910,7 @@ Object.defineProperties = function (o, props) { for (const k of Object.keys(prop
         r#"Array.fromAsync = async function (source, f) {
   const out = [];
   let i = 0;
-  for await (const x of source) { out.push(f !== undefined ? await f(x, i) : x); i++; }
+  for await (const x of source) { out[out.length] = f !== undefined ? await f(x, i) : x; i++; }
   return out;
 };
 "#,
@@ -891,53 +918,86 @@ Object.defineProperties = function (o, props) { for (const k of Object.keys(prop
     (
         "console.group|console.count|console.time|console.assert|console.table|console.dir|console.trace|console.log.apply",
         r#"(function () {
-  const out = console.log;
+  const out = console.log, err = console.error, host = __host, text = String, floor = Math.floor;
+  const now = () => floor(host.epoch() * 1000);
   let indent = '';
   const counts = {};
   const started = {};
-  const emit = (a) => { if (indent === '') out(...a); else if (typeof a[0] === 'string') out(indent + a[0], ...a.slice(1)); else out(indent + String(a[0]), ...a.slice(1)); };
+  const emit = (a) => { if (indent === '') out(...a); else if (typeof a[0] === 'string') out(indent + a[0], ...host.listSlice(a, 1)); else out(indent + text(a[0]), ...host.listSlice(a, 1)); };
   console.log = (...a) => emit(a);
   console.info = (...a) => emit(a);
   console.debug = (...a) => emit(a);
   console.dir = (v) => emit([v]);
   console.group = (...a) => { if (a.length > 0) emit(a); indent += '  '; };
-  console.groupEnd = () => { indent = indent.slice(2); };
+  console.groupEnd = () => { indent = host.textSlice(indent, 2); };
   console.count = (label = 'default') => { counts[label] = (counts[label] || 0) + 1; emit([label + ': ' + counts[label]]); };
   console.countReset = (label = 'default') => { counts[label] = 0; };
-  console.assert = (c, ...a) => { if (!c) console.error('Assertion failed' + (a.length > 0 ? ': ' : ''), ...a); };
-  console.time = (label = 'default') => { started[label] = Date.now(); };
-  console.timeEnd = (label = 'default') => { emit([label + ': ' + (Date.now() - started[label]) + 'ms']); };
+  console.assert = (c, ...a) => { if (!c) err('Assertion failed' + (a.length > 0 ? ': ' : ''), ...a); };
+  console.time = (label = 'default') => { started[label] = now(); };
+  console.timeEnd = (label = 'default') => { emit([label + ': ' + (now() - started[label]) + 'ms']); };
   console.timeLog = console.timeEnd;
-  console.trace = (...a) => console.error('Trace', ...a);
-  console.table = (v) => emit([JSON.stringify(v)]);
+  console.trace = (...a) => err('Trace', ...a);
+  console.table = (v) => emit([host.jsonStringify(v, undefined, undefined, undefined, undefined, 'toJSON')]);
 })();
 "#,
     ),
     (
         "groupBy",
-        r#"Object.groupBy = function (items, f) { const o = {}; let i = 0; for (const x of items) { const k = f(x, i++); if (o[k] === undefined) o[k] = []; o[k].push(x); } return o; };
-Map.groupBy = function (items, f) { const m = new Map(); let i = 0; for (const x of items) { const k = f(x, i++); if (!m.has(k)) m.set(k, []); m.get(k).push(x); } return m; };
+        r#"(function () {
+  const NewMap = Map, get = __host.mapGet, set = __host.mapSet;
+  Object.groupBy = function (items, f) {
+    const o = {};
+    let i = 0;
+    for (const x of items) {
+      const k = f(x, i++);
+      let group = o[k];
+      if (group === undefined) { group = []; o[k] = group; }
+      group[group.length] = x;
+    }
+    return o;
+  };
+  Map.groupBy = function (items, f) {
+    const m = new NewMap();
+    let i = 0;
+    for (const x of items) {
+      const k = f(x, i++);
+      let group = get(m, k);
+      if (group === undefined) { group = []; set(m, k, group); }
+      group[group.length] = x;
+    }
+    return m;
+  };
+})();
 "#,
     ),
     (
         "withResolvers",
-        r#"Promise.withResolvers = function () { let resolve, reject; const promise = new Promise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };
+        r#"(function () {
+  const NewPromise = Promise;
+  Promise.withResolvers = function () { let resolve, reject; const promise = new NewPromise((a, b) => { resolve = a; reject = b; }); return { promise, resolve, reject }; };
+})();
 "#,
     ),
     (
         "String.raw",
-        r#"String.raw = function (strings, ...subs) { const raw = strings.raw === undefined ? strings : strings.raw; let out = ''; for (let i = 0; i < raw.length; i++) { out += raw[i]; if (i + 1 < raw.length && i < subs.length) out += String(subs[i]); } return out; };
+        r#"(function () {
+  const text = String;
+  String.raw = function (strings, ...subs) { const raw = strings.raw === undefined ? strings : strings.raw; let out = ''; for (let i = 0; i < raw.length; i++) { out += raw[i]; if (i + 1 < raw.length && i < subs.length) out += text(subs[i]); } return out; };
+})();
 "#,
     ),
     (
         "structuredClone",
-        r#"__host.globals().structuredClone = function clone(v) {
-  if (v === null || typeof v !== 'object') return v;
-  if (Array.isArray(v)) return v.map(clone);
-  if (typeof v.get === 'function' && v.size !== undefined) { const m = new Map(); v.forEach((x, k) => m.set(clone(k), clone(x))); return m; }
-  if (v.size !== undefined && typeof v.has === 'function') { const s = new Set(); v.forEach((x) => s.add(clone(x))); return s; }
-  const o = {}; for (const k of Object.keys(v)) o[k] = clone(v[k]); return o;
-};
+        r#"(function () {
+  const array = Array.isArray, NewMap = Map, NewSet = Set, keys = Object.keys, host = __host;
+  __host.globals().structuredClone = function clone(v) {
+    if (v === null || typeof v !== 'object') return v;
+    if (array(v)) return host.listMap(v, clone);
+    if (typeof v.get === 'function' && v.size !== undefined) { const m = new NewMap(); host.eachEntry(v, (x, k) => host.mapSet(m, clone(k), clone(x))); return m; }
+    if (v.size !== undefined && typeof v.has === 'function') { const s = new NewSet(); host.eachEntry(v, (x) => host.setAdd(s, clone(x))); return s; }
+    const o = {}; for (const k of keys(v)) o[k] = clone(v[k]); return o;
+  };
+})();
 "#,
     ),
     (
@@ -948,39 +1008,19 @@ __uri.decodeURI = function (s) { return __host.uriDecode(s, ";/?:@&=+$,#"); };
 "#,
     ),
     (
-        "getOwnPropertyDescriptor|Reflect",
-        r#"Object.getOwnPropertyDescriptor = function (o, k) {
-  const h = o['\0h'];
-  if (h !== undefined) {
-    if (h.getOwnPropertyDescriptor !== undefined) return h.getOwnPropertyDescriptor(o['\0t'], k);
-    return Object.getOwnPropertyDescriptor(o['\0t'], k);
-  }
-  const entry = __host.entry(o, k), text = typeof o === 'string';
-  if (entry === undefined) {
-    if (typeof o === 'function') return k === 'name' || k === 'length' ? { value: o[k], writable: false, enumerable: false, configurable: true } : undefined;
-    if (k === 'length' && (text || Array.isArray(o))) return { value: o.length, writable: !text && !Object.isFrozen(o), enumerable: false, configurable: false };
-    return text && typeof k !== 'symbol' && o[k] !== undefined && String(o[k]).length === 1 ? { value: o[k], writable: false, enumerable: true, configurable: false } : undefined;
-  }
-  const plain = typeof o === 'function', configurable = plain || !Object.isSealed(o);
-  if (entry.length === 3) return { get: entry[1], set: entry[2], enumerable: entry[0], configurable };
-  return { value: entry[1], writable: plain || !Object.isFrozen(o), enumerable: entry[0], configurable };
-};
-Object.getOwnPropertyDescriptors = function (o) {
-  const all = {};
-  for (const k of [...Object.getOwnPropertyNames(o), ...Object.getOwnPropertySymbols(o)]) all[k] = Object.getOwnPropertyDescriptor(o, k);
-  return all;
-};
-"#,
-    ),
-    (
-        "getOwnPropertyNames|ownKeys",
+        "getOwnPropertyNames|ownKeys|getOwnPropertyDescriptors|Reflect",
         r#"(function () {
-  const names = Object.getOwnPropertyNames;
-  Object.getOwnPropertyNames = function (o) {
+  const names = Object.getOwnPropertyNames, array = Array.isArray;
+  Object.getOwnPropertyNames = function ownNames(o) {
     const h = typeof o === 'object' && o !== null ? o['\0h'] : undefined;
-    if (h !== undefined) return h.ownKeys !== undefined ? h.ownKeys(o['\0t']).filter((k) => typeof k === 'string') : Object.getOwnPropertyNames(o['\0t']);
+    if (h !== undefined) {
+      if (h.ownKeys === undefined) return ownNames(o['\0t']);
+      const found = [], keys = h.ownKeys(o['\0t']);
+      for (let i = 0; i < keys.length; i++) if (typeof keys[i] === 'string') found[found.length] = keys[i];
+      return found;
+    }
     const found = names(o);
-    if (Array.isArray(o) || typeof o === 'string') found.push('length');
+    if (array(o) || typeof o === 'string') found[found.length] = 'length';
     return found;
   };
 })();
@@ -989,23 +1029,88 @@ Object.getOwnPropertyDescriptors = function (o) {
     (
         "seal|preventExtensions|isSealed|isExtensible|Reflect|getOwnPropertyDescriptor",
         r#"(function () {
-  const flags = __host.flags;
+  const flags = __host.flags, frozen = Object.isFrozen;
   const real = (o) => typeof o === 'object' && o !== null;
-  Object.preventExtensions = function (o) {
+  Object.preventExtensions = function prevent(o) {
     if (!real(o)) return o;
     const h = o['\0h'];
-    if (h !== undefined) { if (h.preventExtensions !== undefined) h.preventExtensions(o['\0t']); else Object.preventExtensions(o['\0t']); return o; }
+    if (h !== undefined) { if (h.preventExtensions !== undefined) h.preventExtensions(o['\0t']); else prevent(o['\0t']); return o; }
     flags(o, flags(o) | 1);
     return o;
   };
   Object.seal = function (o) { if (real(o) && o['\0h'] === undefined) flags(o, flags(o) | 17); return o; };
-  Object.isExtensible = function (o) {
+  Object.isExtensible = function extensible(o) {
     if (!real(o)) return false;
     const h = o['\0h'];
-    if (h !== undefined) return h.isExtensible !== undefined ? !!h.isExtensible(o['\0t']) : Object.isExtensible(o['\0t']);
-    return !Object.isFrozen(o) && (flags(o) & 1) === 0;
+    if (h !== undefined) return h.isExtensible !== undefined ? !!h.isExtensible(o['\0t']) : extensible(o['\0t']);
+    return !frozen(o) && (flags(o) & 1) === 0;
   };
-  Object.isSealed = function (o) { return !real(o) || Object.isFrozen(o) || (flags(o) & 17) === 17; };
+  Object.isSealed = function (o) { return !real(o) || frozen(o) || (flags(o) & 17) === 17; };
+})();
+"#,
+    ),
+    (
+        "getOwnPropertyDescriptor|Reflect",
+        r#"(function () {
+  const array = Array.isArray, frozen = Object.isFrozen, sealed = Object.isSealed, string = String;
+  const names = Object.getOwnPropertyNames, symbols = Object.getOwnPropertySymbols;
+  Object.getOwnPropertyDescriptor = function descriptor(o, k) {
+    const h = o['\0h'];
+    if (h !== undefined) {
+      if (h.getOwnPropertyDescriptor !== undefined) return h.getOwnPropertyDescriptor(o['\0t'], k);
+      return descriptor(o['\0t'], k);
+    }
+    const entry = __host.entry(o, k), text = typeof o === 'string';
+    if (entry === undefined) {
+      if (typeof o === 'function') return k === 'name' || k === 'length' ? { value: o[k], writable: false, enumerable: false, configurable: true } : undefined;
+      if (k === 'length' && (text || array(o))) return { value: o.length, writable: !text && !frozen(o), enumerable: false, configurable: false };
+      return text && typeof k !== 'symbol' && o[k] !== undefined && string(o[k]).length === 1 ? { value: o[k], writable: false, enumerable: true, configurable: false } : undefined;
+    }
+    const plain = typeof o === 'function', configurable = plain || !sealed(o);
+    if (entry.length === 3) return { get: entry[1], set: entry[2], enumerable: entry[0], configurable };
+    return { value: entry[1], writable: plain || !frozen(o), enumerable: entry[0], configurable };
+  };
+  const descriptor = Object.getOwnPropertyDescriptor;
+  Object.getOwnPropertyDescriptors = function (o) {
+    const all = {};
+    const add = (keys) => { for (let i = 0; i < keys.length; i++) all[keys[i]] = descriptor(o, keys[i]); };
+    add(names(o));
+    add(symbols(o));
+    return all;
+  };
+})();
+"#,
+    ),
+    (
+        "Reflect",
+        r#"(function () {
+  const g = __host.globals(), host = __host;
+  const define = Object.defineProperty, descriptor = Object.getOwnPropertyDescriptor;
+  const proto = Object.getPrototypeOf, setProto = Object.setPrototypeOf;
+  const extensible = Object.isExtensible, prevent = Object.preventExtensions;
+  const names = Object.getOwnPropertyNames, symbols = Object.getOwnPropertySymbols;
+  const attempt = (f) => { try { f(); return true; } catch (e) { return false; } };
+  g.Reflect = {
+    get: (o, k, receiver) => host.rget(o, k),
+    set: (o, k, v) => { try { return host.rset(o, k, v); } catch (e) { return false; } },
+    has: (o, k) => host.rhas(o, k),
+    apply: (f, thisArg, args) => host.rapply(f, thisArg, args),
+    construct: (f, args, target = f) => host.rconstruct(f, args, target),
+    deleteProperty: (o, k) => { try { return !!host.rdelete(o, k); } catch (e) { return false; } },
+    defineProperty: (o, k, d) => attempt(() => define(o, k, d)),
+    getOwnPropertyDescriptor: (o, k) => descriptor(o, k),
+    getPrototypeOf: (o) => proto(o),
+    setPrototypeOf: (o, p) => attempt(() => setProto(o, p)),
+    isExtensible: (o) => extensible(o),
+    preventExtensions: (o) => attempt(() => prevent(o)),
+    ownKeys: (o) => {
+      const h = o['\0h'];
+      if (h !== undefined && h.ownKeys !== undefined) return h.ownKeys(o['\0t']);
+      const out = names(o), extra = symbols(o);
+      for (let i = 0; i < extra.length; i++) out[out.length] = extra[i];
+      return out;
+    },
+  };
 })();
 "#,
     ),
@@ -1014,12 +1119,12 @@ Object.getOwnPropertyDescriptors = function (o) {
         r#"(function () {
   const host = __host;
   const g = host.globals();
-  const all = [];
+  const all = [], Bad = TypeError;
   const make = (name, kind, bytes) => {
     const proto = {};
     // Constructing one runs none of this, but where that cannot be known.
     const C = host.typedConstructs({ [name]: function (a, offset, length) {
-      if (new.target === undefined) throw new TypeError("Constructor " + name + " requires 'new'");
+      if (new.target === undefined) throw new Bad("Constructor " + name + " requires 'new'");
       return host.typedNew(kind, a, offset, length, proto, 1);
     } }[name], kind, proto, 1);
     C.prototype = proto;
@@ -1028,7 +1133,7 @@ Object.getOwnPropertyDescriptors = function (o) {
     proto.BYTES_PER_ELEMENT = bytes;
     C.from = function (src, f, receiver) { return host.typedFrom(kind, src, f, proto, 1, receiver); };
     C.of = function (...items) { return host.typedFrom(kind, items, undefined, proto, 1); };
-    all.push(C);
+    all[all.length] = C;
     return C;
   };
   g.Int8Array = make('Int8Array', 0, 1);
@@ -1056,7 +1161,8 @@ Object.getOwnPropertyDescriptors = function (o) {
         r#"(function () {
   const host = __host;
   const g = host.globals();
-  const rangeCheck = (view, p, n) => { if (p < 0 || p + n > view.byteLength) throw new RangeError('Offset is outside the bounds of the DataView'); };
+  const Range = RangeError;
+  const rangeCheck = (view, p, n) => { if (p < 0 || p + n > view.byteLength) throw new Range('Offset is outside the bounds of the DataView'); };
   g.DataView = class DataView {
     constructor(buffer, offset, length) {
       const start = offset === undefined ? 0 : offset;
@@ -1077,16 +1183,17 @@ Object.getOwnPropertyDescriptors = function (o) {
         r#"(function () {
   const host = __host;
   const g = host.globals();
-  const U8 = g.Uint8Array;
+  const bytesProto = g.Uint8Array.prototype, Range = RangeError;
+  const text = String;
   g.TextEncoder = class TextEncoder {
     constructor() { this.encoding = 'utf-8'; }
-    encode(s) { return host.typedNew(1, host.bufFromText(s === undefined ? '' : String(s)), 0, undefined, U8.prototype, 1); }
+    encode(s) { return host.typedNew(1, host.bufFromText(s === undefined ? '' : text(s)), 0, undefined, bytesProto, 1); }
   };
   const labels = { 'utf-8': 'utf8', 'utf8': 'utf8', 'utf-16le': 'utf16le', 'utf-16': 'utf16le', 'latin1': 'latin1', 'iso-8859-1': 'latin1', 'ascii': 'ascii', 'us-ascii': 'ascii', 'windows-1252': 'latin1' };
   g.TextDecoder = class TextDecoder {
     constructor(label) {
-      const name = label === undefined ? 'utf-8' : String(label).toLowerCase();
-      if (labels[name] === undefined) throw new RangeError('The "' + label + '" encoding is not supported');
+      const name = label === undefined ? 'utf-8' : host.lower(text(label));
+      if (labels[name] === undefined) throw new Range('The "' + label + '" encoding is not supported');
       this.encoding = name;
       this.enc = labels[name];
     }
@@ -1105,8 +1212,8 @@ Object.getOwnPropertyDescriptors = function (o) {
         r#"(function () {
   const host = __host;
   const g = host.globals();
-  const U8 = g.Uint8Array;
-  const proto = Object.create(U8.prototype);
+  const bytesProto = g.Uint8Array.prototype, Range = RangeError;
+  const proto = Object.create(bytesProto), min = Math.min, from = Array.from;
   const Buffer = host.typedConstructs(function Buffer(a, b, c) { return host.typedNew(1, a, b, c, proto, 1); }, 1, proto, 1);
   Buffer.prototype = proto;
   proto.constructor = Buffer;
@@ -1116,13 +1223,13 @@ Object.getOwnPropertyDescriptors = function (o) {
     if (x.byteLength !== undefined && x.buffer === undefined) return host.typedNew(1, x, a, b, proto, 1);
     return host.typedFrom(1, x, undefined, proto, 1);
   };
-  Buffer.alloc = function (n, fill) { const r = host.typedNew(1, n, undefined, undefined, proto, 1); if (fill !== undefined) r.fill(fill); return r; };
+  Buffer.alloc = function (n, fill) { const r = host.typedNew(1, n, undefined, undefined, proto, 1); if (fill !== undefined) host.typedFill(r, fill); return r; };
   Buffer.allocUnsafe = Buffer.alloc;
   Buffer.isBuffer = function (x) { return x instanceof Buffer; };
   Buffer.byteLength = function (s, enc) { return typeof s === 'string' ? host.bufLength(host.bufDecode(s, enc)) : s.byteLength; };
   Buffer.concat = function (list) {
     const out = [];
-    for (const b of list) for (let i = 0; i < b.length; i++) out.push(b[i]);
+    for (const b of list) for (let i = 0; i < b.length; i++) out[out.length] = b[i];
     return host.typedFrom(1, out, undefined, proto, 1);
   };
   proto.toString = function (encoding, start, end) {
@@ -1130,15 +1237,15 @@ Object.getOwnPropertyDescriptors = function (o) {
     const to = end === undefined ? this.length : end;
     return host.bufEncode(this, encoding, from, to);
   };
-  proto.toJSON = function () { return { type: 'Buffer', data: Array.from(this) }; };
+  proto.toJSON = function () { return { type: 'Buffer', data: from(this) }; };
   proto.equals = function (other) { return host.typedCompare(this, other) === 0; };
-  proto.slice = function (start, end) { return this.subarray(start, end); };
+  proto.slice = function (start, end) { return host.subarray(this, start, end); };
   proto.write = function (s, offset, length, enc) {
     const at = typeof offset === 'number' ? offset : 0;
-    const bytes = host.typedNew(1, host.bufDecode(s, typeof offset === 'string' ? offset : typeof length === 'string' ? length : enc), 0, undefined, U8.prototype, 1);
+    const bytes = host.typedNew(1, host.bufDecode(s, typeof offset === 'string' ? offset : typeof length === 'string' ? length : enc), 0, undefined, bytesProto, 1);
     const room = this.length - at;
-    const n = Math.min(bytes.length, room, typeof length === 'number' ? length : room);
-    this.set(bytes.subarray(0, n), at);
+    const n = min(bytes.length, room, typeof length === 'number' ? length : room);
+    host.typedSet(this, host.subarray(bytes, 0, n), at);
     return n;
   };
   const readers = [['UInt8', 1, 1, null], ['Int8', 0, 1, null], ['UInt16', 4, 2, 1], ['Int16', 3, 2, 1], ['UInt32', 6, 4, 1], ['Int32', 5, 4, 1], ['Float', 8, 4, 1], ['Double', 9, 8, 1], ['BigInt64', 10, 8, 1], ['BigUInt64', 11, 8, 1]];
@@ -1146,12 +1253,12 @@ Object.getOwnPropertyDescriptors = function (o) {
     for (const [suffix, little] of order === null ? [['', true]] : [['LE', true], ['BE', false]]) {
       const read = function (offset) {
         const at = offset === undefined ? 0 : offset;
-        if (at < 0 || at + size > this.length) throw new RangeError('The value of "offset" is out of range.');
+        if (at < 0 || at + size > this.length) throw new Range('The value of "offset" is out of range.');
         return host.typedGet(this, at, kind, little);
       };
       const write = function (value, offset) {
         const at = offset === undefined ? 0 : offset;
-        if (at < 0 || at + size > this.length) throw new RangeError('The value of "offset" is out of range.');
+        if (at < 0 || at + size > this.length) throw new Range('The value of "offset" is out of range.');
         host.typedPut(this, at, kind, little, value);
         return at + size;
       };
@@ -1167,11 +1274,11 @@ Object.getOwnPropertyDescriptors = function (o) {
     ),
     (
         "Symbol.for",
-        "Symbol['for'] = function (key) { return Symbol['%symbol']('\\0for:' + key); };\n",
+        "(function (symbol) { Symbol['for'] = function (key) { return symbol('\\0for:' + key); }; })(Symbol['%symbol']);\n",
     ),
     (
         "fromEntries",
-        "Object.fromEntries = function (entries) { const o = {}; for (const e of entries) { if (e === null || (typeof e !== 'object' && typeof e !== 'function')) throw new TypeError('Iterator value ' + String(e) + ' is not an entry object'); o[e[0]] = e[1]; } return o; };\n",
+        "(function (Bad, text) { Object.fromEntries = function (entries) { const o = {}; for (const e of entries) { if (e === null || (typeof e !== 'object' && typeof e !== 'function')) throw new Bad('Iterator value ' + text(e) + ' is not an entry object'); o[e[0]] = e[1]; } return o; }; })(TypeError, String);\n",
     ),
     (
         "Object.is",
@@ -1187,42 +1294,46 @@ Object.getOwnPropertyDescriptors = function (o) {
     ),
     (
         "super",
-        r#"__host.globals()['%setParent'] = function (parent, receiver, key, value, strict) {
-  if (parent === null || parent === undefined) throw new TypeError('Cannot set properties of a null super base');
-  if (!Reflect.set(parent, key, value, receiver) && strict) throw new TypeError("Cannot assign to read only property '" + String(key) + "'");
-};
+        r#"(function () {
+  const set = __host.rset, Bad = TypeError, text = String;
+  __host.globals()['%setParent'] = function (parent, receiver, key, value, strict) {
+    if (parent === null || parent === undefined) throw new Bad('Cannot set properties of a null super base');
+    let ok = false;
+    try { ok = set(parent, key, value); } catch (e) {}
+    if (!ok && strict) throw new Bad("Cannot assign to read only property '" + text(key) + "'");
+  };
+})();
 "#,
     ),
     (
         "@",
-        r#"(function () {
-  const g = __host.globals();
+        r#"(function (g, define, create, apply, metadataKey, text, Bad) {
   const calls = (f) => typeof f === 'function';
   g['%decorate'] = function (decorators, value, kind, key, hidden, isStatic, initializers, metadata, own) {
     const transforms = [];
-    const name = hidden !== undefined ? hidden : typeof key === 'number' ? String(key) : key;
+    const name = hidden !== undefined ? hidden : typeof key === 'number' ? text(key) : key;
     for (let i = decorators.length - 1; i >= 0; i--) {
       const decorator = decorators[i];
-      if (!calls(decorator)) throw new TypeError('decorator is not callable');
+      if (!calls(decorator)) throw new Bad('decorator is not callable');
       const access = {};
       if (kind !== 'setter' && kind !== 'class') access.get = own === undefined ? function (o) { return o[key]; } : own.get;
       if (kind === 'setter' || kind === 'field' || kind === 'accessor') access.set = own === undefined ? function (o, v) { o[key] = v; } : own.set;
       const addInitializer = function (f) {
-        if (!calls(f)) throw new TypeError('addInitializer expects a callable');
-        initializers.push(f);
+        if (!calls(f)) throw new Bad('addInitializer expects a callable');
+        initializers[initializers.length] = f;
       };
       const context = { kind, name, static: isStatic, private: hidden !== undefined, access, addInitializer, metadata };
       const made = decorator(kind === 'accessor' ? { get: value.get, set: value.set } : value, context);
       if (made === undefined) continue;
       if (kind === 'accessor') {
-        if (made === null || (typeof made !== 'object' && !calls(made))) throw new TypeError('accessor decorator must return an object or undefined');
+        if (made === null || (typeof made !== 'object' && !calls(made))) throw new Bad('accessor decorator must return an object or undefined');
         if (calls(made.get)) value.get = made.get;
         if (calls(made.set)) value.set = made.set;
-        if (calls(made.init)) transforms.push(made.init);
+        if (calls(made.init)) transforms[transforms.length] = made.init;
       } else if (!calls(made)) {
-        throw new TypeError((kind === 'field' ? 'field ' : '') + 'decorator must return a function or undefined');
+        throw new Bad((kind === 'field' ? 'field ' : '') + 'decorator must return a function or undefined');
       } else if (kind === 'field') {
-        transforms.push(made);
+        transforms[transforms.length] = made;
       } else {
         value = made;
       }
@@ -1232,26 +1343,30 @@ Object.getOwnPropertyDescriptors = function (o) {
     return value;
   };
   g['%transform'] = function (transforms, value, receiver) {
-    for (let i = 0; i < transforms.length; i++) value = transforms[i].call(receiver, value);
+    for (let i = 0; i < transforms.length; i++) value = apply(transforms[i], receiver, [value]);
     return value;
   };
   g['%defineMetadata'] = function (target, metadata) {
-    Object.defineProperty(target, Symbol.metadata, { value: metadata, writable: false, enumerable: false, configurable: true });
+    define(target, metadataKey, { value: metadata, writable: false, enumerable: false, configurable: true });
   };
   g['%runInitializers'] = function (list, receiver) {
-    for (let i = 0; i < list.length; i++) list[i].call(receiver);
+    for (let i = 0; i < list.length; i++) apply(list[i], receiver, []);
   };
   g['%metadata'] = function (parent) {
-    const inherited = parent === undefined || parent === null ? undefined : parent[Symbol.metadata];
-    return Object.create(inherited === undefined ? null : inherited);
+    const inherited = parent === undefined || parent === null ? undefined : parent[metadataKey];
+    return create(inherited === undefined ? null : inherited);
   };
-})();
+})
 "#,
     ),
     (
-        "getPrototypeOf",
+        "getPrototypeOf|isPrototypeOf",
         r#"(function () {
-  const explicit = Object.getPrototypeOf;
+  const explicit = Object.getPrototypeOf, array = Array.isArray;
+  const MapClass = Map, SetClass = Set, PromiseClass = Promise;
+  const arr = Array.prototype, fn = Function.prototype, str = String.prototype;
+  const num = Number.prototype, bool = Boolean.prototype, obj = Object.prototype;
+  const map = Map.prototype, set = Set.prototype, promise = Promise.prototype;
   const g = __host.globals(), host = __host;
   // What the iterators over texts, lists, maps and sets inherit, watched as the ways to make them are.
   const steps = (table) => {
@@ -1264,21 +1379,27 @@ Object.getOwnPropertyDescriptors = function (o) {
   g['\0builtin65'] = steps({});
   g['\0builtin66'] = steps({});
   g['\0builtin67'] = steps({});
-  Object.getPrototypeOf = Reflect.getPrototypeOf = function (v) {
+  const proto = function (v) {
     const own = explicit(v);
     if (own !== undefined) return own;
-    if (Array.isArray(v)) return Array.prototype;
+    if (array(v)) return arr;
     switch (typeof v) {
-      case 'function': return Function.prototype;
-      case 'string': return String.prototype;
-      case 'number': return Number.prototype;
-      case 'boolean': return Boolean.prototype;
+      case 'function': return fn;
+      case 'string': return str;
+      case 'number': return num;
+      case 'boolean': return bool;
     }
-    if (v instanceof Map) return Map.prototype;
-    if (v instanceof Set) return Set.prototype;
-    if (v instanceof Promise) return Promise.prototype;
-    return v === Object.prototype ? null : Object.prototype;
+    if (v instanceof MapClass) return map;
+    if (v instanceof SetClass) return set;
+    if (v instanceof PromiseClass) return promise;
+    return v === obj ? null : obj;
   };
+  Object.getPrototypeOf = Reflect.getPrototypeOf = proto;
+  const inherits = function (o) {
+    for (let p = proto(o); p !== undefined && p !== null; p = proto(p)) if (p === this) return true;
+    return false;
+  };
+  host.defineProperty(obj, 'isPrototypeOf', { value: inherits, writable: true, enumerable: false, configurable: true });
 })();
 "#,
     ),

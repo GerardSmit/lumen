@@ -36,6 +36,18 @@ macro_rules! programs {
     )*};
 }
 
+#[test]
+fn arguments_object() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/arguments_object.js");
+    check("arguments_object", program, include_str!("fixtures/compiled/arguments_object.txt"));
+}
+
+#[test]
+fn library_intrinsics() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/library_intrinsics.js");
+    check("library_intrinsics", program, include_str!("fixtures/compiled/library_intrinsics.txt"));
+}
+
 /// The program is also one of those that are compiled ahead of time.
 #[test]
 fn inner_loop_counter() {

@@ -6,6 +6,21 @@ mod tiers;
 use tiers::check;
 
 #[test]
+fn decorators_keep_the_original_operations_until_the_first_decorated_class() {
+    check(
+        "function fail() { throw new Error('unexpected public call'); }
+         Object.create = Object.defineProperty = Reflect.apply = fail;
+         function mark(value, context) {
+             context.metadata.id = 7;
+             context.addInitializer(function () { this.ready = true; });
+         }
+         @mark class Item {}
+         [Item[Symbol.metadata].id, Item.ready].join()",
+        "7,true",
+    );
+}
+
+#[test]
 fn methods_give_back_a_string_receiver() {
     check(
         "String.prototype.self = function () { 'use strict'; return this; };

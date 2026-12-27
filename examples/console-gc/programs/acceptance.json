@@ -37,6 +37,21 @@
       "calls"
     ]
   },
+  "javascript/arguments_object.js": {
+    "row": "Return an arguments object without using descriptor functions. Check its length, own enumerable keys and iteration.",
+    "groups": [
+      "calls",
+      "objects",
+      "iteration"
+    ]
+  },
+  "javascript/library_intrinsics.js": {
+    "row": "Replace public object operations before creating arguments and forwarding descriptor and enumeration requests through a proxy.",
+    "groups": [
+      "calls",
+      "objects"
+    ]
+  },
   "javascript/async_order.js": {
     "row": "Interleave async workers and promise chains, then settle, race and catch rejections, logging the order of continuations. Variants: other round counts.",
     "groups": [

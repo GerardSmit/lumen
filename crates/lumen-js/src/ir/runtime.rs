@@ -1515,6 +1515,21 @@ fn inherited(home: &Value, name: &str) -> Option<Value> {
     None
 }
 
+const DECORATOR_INPUTS: [&str; 6] = [
+    "Object.defineProperty", "Object.create", "Reflect.apply", "Symbol.metadata", "String", "TypeError",
+];
+const DECORATOR_BUILTINS: &str = "#%decoratorBuiltins\u{1}";
+
+/// Decorators are compiled lazily, possibly after the program has replaced the builtins.
+pub(crate) fn record_decorator_intrinsics(i: &mut Interp) {
+    let originals = Object::new_bare(None);
+    for path in DECORATOR_INPUTS {
+        let value = crate::sync_callbacks::resolve(i, path).expect("installed decorator intrinsic");
+        originals.borrow_mut().props.insert(path, Property::data(value, false, false, false));
+    }
+    i.global.borrow_mut().props.insert(DECORATOR_BUILTINS, Property::data(Value::Obj(originals), false, false, false));
+}
+
 /// The function of [`super::library::HELPERS`] at `at`, which every realm makes once and keeps
 /// where no script finds it.
 fn helper(l: &mut JsLang, at: usize) -> Result<Value, Value> {
@@ -1534,12 +1549,19 @@ fn helper(l: &mut JsLang, at: usize) -> Result<Value, Value> {
         Some((length, f)) => made.push((name, Value::Obj(l.0.make_native(name, length, f)))),
         None => {
             let code = part(trigger).unwrap_or_default();
-            let code = format!(
-                "(function () {{ const g = {{}}; (function (__host) {{\n{code}\n}})({{ globals: function () {{ return g; }} }}); return g; }})()"
-            );
             let env = l.0.global_env.clone();
-            let r = l.0.perform_eval(&code, &env, false);
-            let all = l.lift(r)?;
+            let r = l.0.perform_eval(code, &env, false);
+            let install = l.lift(r)?;
+            let all = Value::Obj(Object::new_bare(None));
+            let mut args = vec![all.clone()];
+            {
+                let global = l.0.global.borrow();
+                let originals = global.props.get(DECORATOR_BUILTINS).unwrap().value();
+                let originals = originals.as_obj().unwrap().borrow();
+                for path in DECORATOR_INPUTS { args.push(originals.props.get(path).unwrap().value()); }
+            }
+            let r = l.0.call(install, Value::Undefined, &args);
+            l.lift(r)?;
             for (name, _) in HELPERS.iter().filter(|(_, t)| *t == trigger) {
                 let r = l.0.get_member(&all, name);
                 made.push((name, l.lift(r)?));
