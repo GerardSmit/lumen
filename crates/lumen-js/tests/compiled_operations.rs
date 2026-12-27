@@ -266,6 +266,6 @@ programs! {
     counted_as_numbers counted_results decimal_output deep_objects element_searches inherited_names instances
     iterators joined_texts lengths_and_signs list_callbacks list_steps lists_with_holes loops_over_lists math_arguments
     names_visited numbered_literals numeric_comparators objects_or_numbers primitive_fields return_on_a_rare_way
-    scopes_apart setters super_lookups text_numbers text_parts truths values_before_throws
+    scopes_apart setters sorted_text_keys super_lookups text_numbers text_parts truths values_before_throws
     values_past_throws ordered_runs
 }

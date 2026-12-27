@@ -14,7 +14,7 @@ impl IntegerBuffer {
     /// Include the endpoints of the interval of consecutive integers that
     /// binary64 can represent. Larger values need a shortest-digit policy.
     #[inline]
-    pub fn exact(&mut self, n: f64) -> Option<&str> {
+    pub fn exact_value(n: f64) -> Option<i64> {
         if n.abs() > 9_007_199_254_740_992.0 {
             return None;
         }
@@ -22,7 +22,13 @@ impl IntegerBuffer {
         if v as f64 != n {
             return None;
         }
-        Some(self.signed(v))
+        Some(v)
+    }
+
+    /// The digits of an integer accepted by [`Self::exact_value`].
+    #[inline]
+    pub fn exact(&mut self, n: f64) -> Option<&str> {
+        Some(self.signed(Self::exact_value(n)?))
     }
 }
 

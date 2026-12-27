@@ -110,7 +110,7 @@ pub(super) fn nf_number_to_fixed(i: &mut Interp, this: Value, args: &[Value]) ->
             "toFixed() digits argument must be between 0 and 100",
         ));
     }
-    if d == 0.0 && n.abs() <= 9_007_199_254_740_992.0 && n == n.trunc() {
+    if d == 0.0 && lumen_common::float::IntegerBuffer::exact_value(n).is_some() {
         return Ok(Value::Str(i.number_text(n)));
     }
     Ok(Value::from_string(text::to_fixed(n, d as usize, Ecma)))

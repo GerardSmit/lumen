@@ -1340,6 +1340,7 @@ pub(super) fn sort_values(
     items: &mut Vec<Value>,
     cmp: &Value,
 ) -> Result<(), Value> {
+    use lumen_common::float::IntegerBuffer;
     // `undefined` always sorts to the end, without being passed to the comparator.
     let undefs = items
         .iter()
@@ -1350,6 +1351,21 @@ pub(super) fn sort_values(
     }
     if cmp.is_callable() {
         sort_by_callback(i, items, cmp)?;
+    } else if items.iter().all(|v| matches!(v, Value::Str(_))) {
+        items.sort_by(|a, b| {
+            let (Value::Str(a), Value::Str(b)) = (a, b) else { unreachable!() };
+            cmp_str_units(a, b)
+        });
+    } else if items.iter().all(|v| v.as_num_opt().and_then(IntegerBuffer::exact_value).is_some()) {
+        // At most a minus and 16 digits. Zero padding sorts before any
+        // following digit, just as a shorter prefix does in code-unit order.
+        items.sort_by_cached_key(|v| {
+            let mut key = [0u8; 17];
+            let mut buffer = IntegerBuffer::default();
+            let text = buffer.signed(v.as_num_opt().unwrap() as i64);
+            key[..text.len()].copy_from_slice(text.as_bytes());
+            key
+        });
     } else if items.iter().all(|v| {
         matches!(
             v,
