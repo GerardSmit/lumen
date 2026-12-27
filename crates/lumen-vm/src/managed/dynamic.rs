@@ -975,6 +975,8 @@ pub struct State {
     pub frames: RefCell<Vec<Value>>,
     /// Where numbers are spelled on their way into a text, kept to spare an allocation each.
     pub shown: RefCell<alloc::string::String>,
+    #[cfg(feature = "aot-regex")]
+    patterns: library::regex::Programs,
     /// Named arguments for the next activation of a function that takes both varargs and a
     /// named-argument map. NIL when there are none.
     pub named: RefCell<Value>,

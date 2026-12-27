@@ -285,6 +285,23 @@ impl Regex {
         &self.options
     }
 
+    /// Whether a cache can keep this program within an instruction budget.
+    /// A short source can still expand into a very large counted repeat.
+    pub fn fits_instructions(&self, budget: usize) -> bool {
+        fn remaining(prog: &[Inst], budget: usize) -> Option<usize> {
+            let mut left = budget.checked_sub(prog.len())?;
+            for inst in prog {
+                match inst {
+                    Inst::Atomic(inner) | Inst::Look { prog: inner, .. } | Inst::LookBehind { prog: inner, .. }
+                    | Inst::LookBack { prog: inner, .. } => left = remaining(inner, left)?,
+                    _ => {}
+                }
+            }
+            Some(left)
+        }
+        remaining(&self.prog, budget).is_some()
+    }
+
     /// The pattern as a code generator takes it.
     #[cfg(feature = "hosted")]
     pub fn form(&self) -> Option<super::form::Form> {

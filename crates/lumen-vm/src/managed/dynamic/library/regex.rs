@@ -9,22 +9,52 @@ use super::super::table::{Cursor, Shape};
 use lumen_common::regex::{js, sre, BacktrackLimit, Dialect, ExecOptions, Mode, Places, Regex as Program, Runner};
 use lumen_common::smuggle;
 
-/// The native payload of a regular expression value.
-pub(in crate::managed) struct Compiled {
+/// The immutable part of an expression. The canonical flags are plain text.
+struct Pattern {
     program: Program,
-    runner: core::cell::Cell<Runner>,
-    source: Value,
     flags: Value,
     unicode: bool,
     sticky: bool,
     indices: bool,
     global: bool,
+}
+
+/// Every evaluation makes a fresh object, including its position.
+pub(in crate::managed) struct Compiled {
+    pattern: Rc<Pattern>,
+    source: Value,
     last: core::cell::Cell<usize>,
 }
 
 impl Compiled {
     pub(in crate::managed) fn edges(&self) -> impl Iterator<Item = &Value> {
-        [&self.source, &self.flags].into_iter()
+        [&self.source, &self.pattern.flags].into_iter()
+    }
+}
+
+/// Module literals and inline texts have stable words. Never remember
+/// the address of a transient buffer, or skip a conversion by the program.
+fn literal_word(ctx: &Context, value: &Value) -> Option<Word> {
+    let word = value.word();
+    (word.tag == abi::SHORT || word.tag == abi::TEXT && word.aux & abi::TEXT_SYMBOL == 0 && ctx.name_hint(value).is_some())
+        .then_some(word)
+}
+
+const KEPT: usize = 8;
+type PatternKey = (Word, Word, u32);
+
+#[derive(Default)]
+pub(in crate::managed::dynamic) struct Programs {
+    recent: core::cell::RefCell<Vec<(PatternKey, Rc<Pattern>)>>,
+    // At most one idle scratch buffer, even after many different expressions.
+    runner: core::cell::Cell<Runner>,
+}
+
+impl Programs {
+    fn keep(&self, key: PatternKey, pattern: &Rc<Pattern>) {
+        let mut recent = self.recent.borrow_mut();
+        if recent.len() == KEPT { recent.remove(0); }
+        if recent.try_reserve(1).is_ok() { recent.push((key, pattern.clone())); }
     }
 }
 
@@ -40,7 +70,7 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         I::RegexSplit => split(ctx, args),
         I::RegexMatchAll => match_all(ctx, args),
         I::RegexSource => parts(ctx, args, |c| c.source.clone()),
-        I::RegexFlags => parts(ctx, args, |c| c.flags.clone()),
+        I::RegexFlags => parts(ctx, args, |c| c.pattern.flags.clone()),
         _ => ctx.raise(UNSUPPORTED),
     }
 }
@@ -51,7 +81,7 @@ pub(in crate::managed::dynamic) fn literal(ctx: &Context, v: &Value) -> Option<V
         let mut out = alloc::vec![b'/'];
         out.extend_from_slice(ctx.text_of(&c.source)?.bytes());
         out.push(b'/');
-        out.extend_from_slice(ctx.text_of(&c.flags)?.bytes());
+        out.extend_from_slice(ctx.text_of(&c.pattern.flags)?.bytes());
         Some(out)
     }).flatten()
 }
@@ -65,10 +95,10 @@ fn with<T>(v: &Value, f: impl FnOnce(&Compiled) -> T) -> Option<T> {
 
 /// Whether a match starts at the stored position (a global or sticky expression), and that position.
 pub(super) fn position(v: &Value) -> Option<(bool, usize)> {
-    with(v, |c| (c.global || c.sticky, c.last.get()))
+    with(v, |c| (c.pattern.global || c.pattern.sticky, c.last.get()))
 }
 
-pub(super) fn global(v: &Value) -> bool { with(v, |c| c.global).unwrap_or(false) }
+pub(super) fn global(v: &Value) -> bool { with(v, |c| c.pattern.global).unwrap_or(false) }
 
 fn store_position(v: &Value, at: usize) {
     let _ = with(v, |c| c.last.set(at));
@@ -179,12 +209,22 @@ impl Subject {
 
 fn compile(ctx: &Context, args: &[Value]) -> Res<Value> {
     let given = arg(args, 0);
-    let copied = with(&given, |c| (c.source.clone(), c.flags.clone()));
+    let copied = with(&given, |c| (c.source.clone(), c.pattern.flags.clone()));
     let (source, inherited) = match copied {
         Some((s, f)) => (s, Some(f)),
         None => (text_value(ctx, &given)?, None),
     };
-    let flag_text = match opt(args, 1).or(inherited.as_ref()) {
+    let flags = opt(args, 1).or(inherited.as_ref());
+    let key = literal_word(ctx, &source).and_then(|s| {
+        let f = match flags { Some(v) => literal_word(ctx, v)?, None => Word::NIL };
+        Some((s, f, ctx.rules().units()))
+    });
+    let cache = &ctx.state().patterns;
+    if let Some(key) = key {
+        let hit = cache.recent.borrow().iter().rev().find(|(k, _)| *k == key).map(|(_, p)| p.clone());
+        if let Some(pattern) = hit { return instance(ctx, source, pattern); }
+    }
+    let flag_text = match flags {
         Some(v) => ctx.display(v, false)?,
         None => String::new(),
     };
@@ -192,11 +232,19 @@ fn compile(ctx: &Context, args: &[Value]) -> Res<Value> {
     let Some(text) = ctx.text_of(&source) else { return ctx.raise(TYPE) };
     let pattern = Subject::new(ctx, &text, flags.unicode)?.characters();
     let Ok(program) = js::compile(pattern, &flags) else { return ctx.raise(abi::MALFORMED) };
-    let compiled = Compiled {
-        program, runner: Default::default(), source, flags: ctx.new_text(&flags.canonical)?,
+    let pattern = Rc::new(Pattern {
+        program, flags: ctx.new_text(&flags.canonical)?,
         unicode: flags.unicode, sticky: flags.sticky, indices: flags.has_indices,
-        global: flags.global, last: core::cell::Cell::new(0),
-    };
+        global: flags.global,
+    });
+    if let Some(key) = key {
+        if text.bytes().len() <= 256 && pattern.program.fits_instructions(256) { cache.keep(key, &pattern); }
+    }
+    instance(ctx, source, pattern)
+}
+
+fn instance(ctx: &Context, source: Value, pattern: Rc<Pattern>) -> Res<Value> {
+    let compiled = Compiled { pattern, source, last: core::cell::Cell::new(0) };
     ctx.object(Object::Regex(ctx.boxed(compiled)?))
 }
 
@@ -212,11 +260,11 @@ fn build(ctx: &Context, args: &[Value]) -> Res<Value> {
         Err(sre::SreError::Invalid) => return ctx.raise(abi::MALFORMED),
         Err(sre::SreError::Limit(_)) => return ctx.raise(abi::STACK_LIMIT),
     };
-    let compiled = Compiled {
-        program, runner: Default::default(), source: ctx.new_text("")?, flags: ctx.new_text("")?,
-        unicode: false, sticky: false, indices: true, global: false, last: core::cell::Cell::new(0),
-    };
-    ctx.object(Object::Regex(ctx.boxed(compiled)?))
+    let pattern = Rc::new(Pattern {
+        program, flags: ctx.new_text("")?,
+        unicode: false, sticky: false, indices: true, global: false,
+    });
+    instance(ctx, ctx.new_text("")?, pattern)
 }
 
 // ---- matching ---------------------------------------------------------------------------------
@@ -227,36 +275,31 @@ struct Run {
     regex: Value,
     text: Value,
     subject: Subject,
-    names: Vec<(String, usize)>,
-    groups: usize,
-    sticky: bool,
-    indices: bool,
+    pattern: Rc<Pattern>,
     /// An empty match does not move the next search on: it only may not be empty there again.
     retries_empty: bool,
 }
 
-fn prepare(ctx: &Context, regex: &Value, text: &Value, named: bool) -> Res<Run> {
-    let shape = with(regex, |c| {
-        let names = if named { c.program.names.clone() } else { Vec::new() };
-        (c.unicode, c.sticky, c.indices, c.program.options().dialect == Dialect::Python, names, c.program.ngroups)
-    });
-    let Some((unicode, sticky, indices, retries_empty, names, groups)) = shape else { return ctx.raise(TYPE) };
+fn prepare(ctx: &Context, regex: &Value, text: &Value) -> Res<Run> {
+    let Some(pattern) = with(regex, |c| c.pattern.clone()) else { return ctx.raise(TYPE) };
+    let retries_empty = pattern.program.options().dialect == Dialect::Python;
     let text = text_value(ctx, text)?;
     let Some(t) = ctx.text_of(&text) else { return ctx.raise(TYPE) };
-    let subject = Subject::new(ctx, &t, unicode)?;
-    Ok(Run { regex: regex.clone(), text, subject, names, groups, sticky, indices, retries_empty })
+    let subject = Subject::new(ctx, &t, pattern.unicode)?;
+    Ok(Run { regex: regex.clone(), text, subject, pattern, retries_empty })
 }
 
-/// The portable engine has no thread-local scratch space. Lend the expression's runner
-/// to one operation without holding a payload borrow while it builds the result.
+/// A nested operation can take its own runner. No borrow of a managed
+/// payload spans the search or the construction of its results.
 struct Matcher<'a> {
     run: &'a Run,
+    idle: &'a core::cell::Cell<Runner>,
     runner: Runner,
 }
 
 impl Drop for Matcher<'_> {
     fn drop(&mut self) {
-        let _ = with(&self.run.regex, |c| c.runner.set(core::mem::take(&mut self.runner)));
+        self.idle.set(core::mem::take(&mut self.runner));
     }
 }
 
@@ -272,25 +315,26 @@ impl Matcher<'_> {
     }
 
     fn search(&mut self, ctx: &Context, opts: ExecOptions) -> Res<Option<Places<'_>>> {
-        let (runner, subject) = (&mut self.runner, &self.run.subject);
-        match with(&self.run.regex, move |c| match (subject, runner) {
-            (Subject::Bytes(t), r) => r.exec(&c.program, t.bytes(), &opts),
-            (Subject::Wide { elems, .. }, r) => r.exec(&c.program, &elems[..], &opts),
-        }) {
-            Some(Ok(found)) => Ok(found),
-            Some(Err(BacktrackLimit)) => ctx.raise(abi::STACK_LIMIT),
-            None => ctx.raise(TYPE),
+        let program = &self.run.pattern.program;
+        let result = match &self.run.subject {
+            Subject::Bytes(t) => self.runner.exec(program, t.bytes(), &opts),
+            Subject::Wide { elems, .. } => self.runner.exec(program, &elems[..], &opts),
+        };
+        match result {
+            Ok(found) => Ok(found),
+            Err(BacktrackLimit) => ctx.raise(abi::STACK_LIMIT),
         }
     }
 }
 
 impl Run {
-    fn matcher(&self) -> Matcher<'_> {
-        Matcher { run: self, runner: with(&self.regex, |c| c.runner.take()).unwrap_or_default() }
+    fn matcher<'a>(&'a self, ctx: &'a Context) -> Matcher<'a> {
+        let idle = &ctx.state().patterns.runner;
+        Matcher { run: self, idle, runner: idle.take() }
     }
 
     fn default_mode(&self) -> Mode {
-        if self.sticky { Mode::Match } else { Mode::Search }
+        if self.pattern.sticky { Mode::Match } else { Mode::Search }
     }
 
     /// The text units covered by a span of elements.
@@ -319,7 +363,7 @@ impl Run {
 
     /// Every match from element `from`, at most `limit`.
     fn scan(&self, ctx: &Context, from: usize, limit: usize, mut each: impl FnMut(Places<'_>) -> Res<()>) -> Res<usize> {
-        let mut matcher = self.matcher();
+        let mut matcher = self.matcher(ctx);
         let mut count = 0;
         let mut next = (from, false);
         while count < limit {
@@ -339,9 +383,9 @@ impl Run {
 
     /// The captures by group name, or NIL when the expression has no named groups.
     fn named(&self, ctx: &Context, texts: &[Value]) -> Res<Value> {
-        if self.names.is_empty() { return Ok(Value::NIL); }
+        if self.pattern.program.names.is_empty() { return Ok(Value::NIL); }
         let table = record(ctx)?;
-        for (name, group) in &self.names {
+        for (name, group) in &self.pattern.program.names {
             let key = ctx.new_text(name)?;
             if ctx.raw_get(&table, &key)?.is_some_and(|v| !v.is_nil()) { continue; }
             ctx.raw_set(&table, key, texts.get(*group).cloned().unwrap_or(Value::NIL))?;
@@ -352,7 +396,7 @@ impl Run {
     fn parts(&self, ctx: &Context, found: Places<'_>) -> Res<(Vec<Value>, Value, Value)> {
         let texts = self.captures(ctx, found, 0)?;
         let groups = self.named(ctx, &texts)?;
-        let spans = if self.indices {
+        let spans = if self.pattern.indices {
             let mut pairs = Vec::new();
             reserve(ctx, &mut pairs, found.groups() + 1)?;
             for group in 0..=found.groups() {
@@ -383,7 +427,7 @@ impl Run {
     }
 
     fn fields(&self) -> &'static [&'static str] {
-        if self.indices { &["index", "input", "groups", "indices"] } else { &["index", "input", "groups"] }
+        if self.pattern.indices { &["index", "input", "groups", "indices"] } else { &["index", "input", "groups"] }
     }
 
     fn result(&self, ctx: &Context, found: Places<'_>, shape: Option<&Rc<Shape>>) -> Res<Value> {
@@ -417,14 +461,14 @@ impl Matches {
     pub(in crate::managed::dynamic) fn owners(&self) -> [&Value; 2] { [&self.run.regex, &self.run.text] }
 
     pub(in crate::managed::dynamic) fn advance(&mut self, ctx: &Context) -> Res<Option<Value>> {
-        let mut matcher = self.run.matcher();
+        let mut matcher = self.run.matcher(ctx);
         let Some(m) = matcher.following(ctx, &mut self.next)? else { return Ok(None) };
         self.run.result(ctx, m, self.shape.as_ref()).map(Some)
     }
 
     pub(in crate::managed::dynamic) fn remaining(&mut self, ctx: &Context) -> Res<Vec<Value>> {
         let mut out = Vec::new();
-        let mut matcher = self.run.matcher();
+        let mut matcher = self.run.matcher(ctx);
         while let Some(m) = matcher.following(ctx, &mut self.next)? {
             ctx.push(&mut out, self.run.result(ctx, m, self.shape.as_ref())?)?;
         }
@@ -433,7 +477,7 @@ impl Matches {
 }
 
 pub(super) fn matches(ctx: &Context, regex: &Value, text: &Value) -> Res<Value> {
-    let run = prepare(ctx, regex, text, true)?;
+    let run = prepare(ctx, regex, text)?;
     let start = position(regex).map_or(0, |p| p.1);
     let Some(from) = start_of(ctx, &run, Some(start as i64)) else { return new_cursor(ctx, Cursor::Done) };
     let shape = if !keyed_sequences(ctx) && ctx.rules().has(Rules::FIELDS_ARE_KEYS) && !ctx.rules().has(Rules::NIL_REMOVES) {
@@ -473,24 +517,24 @@ fn first_match<T>(
 ) -> Res<Option<T>> {
     let Some(start) = start_of(ctx, run, index) else { return Ok(None) };
     let opts = options(ctx, run, args, start)?;
-    let mut matcher = run.matcher();
+    let mut matcher = run.matcher(ctx);
     matcher.search(ctx, opts)?.map(take).transpose()
 }
 
 fn exec(ctx: &Context, args: &[Value]) -> Res<Value> {
-    let run = prepare(ctx, &arg(args, 0), &arg(args, 1), true)?;
+    let run = prepare(ctx, &arg(args, 0), &arg(args, 1))?;
     Ok(first_match(ctx, &run, opt_int(ctx, args, 2)?, args, |m| run.record(ctx, m))?.unwrap_or(Value::NIL))
 }
 
 fn test(ctx: &Context, args: &[Value]) -> Res<Value> {
-    let run = prepare(ctx, &arg(args, 0), &arg(args, 1), false)?;
+    let run = prepare(ctx, &arg(args, 0), &arg(args, 1))?;
     Ok(Value::bool(first_match(ctx, &run, opt_int(ctx, args, 2)?, args, |_| Ok(()))?.is_some()))
 }
 
 /// Exec and test advance the same position. Only exec needs the capture record.
 pub(super) fn next_match(ctx: &Context, regex: &Value, text: &Value, test: bool) -> Res<Value> {
     let Some((stateful, last)) = position(regex) else { return ctx.raise(TYPE) };
-    let run = prepare(ctx, regex, text, !test)?;
+    let run = prepare(ctx, regex, text)?;
     let start = if stateful { last as i64 } else { 0 };
     let found = first_match(ctx, &run, Some(start), &[], |m| {
         let value = if test { Value::bool(true) } else { run.result(ctx, m, None)? };
@@ -501,21 +545,21 @@ pub(super) fn next_match(ctx: &Context, regex: &Value, text: &Value, test: bool)
 }
 
 pub(super) fn search_index(ctx: &Context, regex: &Value, text: &Value) -> Res<Value> {
-    let run = prepare(ctx, regex, text, false)?;
+    let run = prepare(ctx, regex, text)?;
     let at = first_match(ctx, &run, Some(0), &[], |m| Ok(index_out(ctx, run.subject.unit(m.whole().0))))?;
     Ok(at.unwrap_or_else(|| int_out(ctx, -1)))
 }
 
 pub(super) fn whole_matches(ctx: &Context, regex: &Value, text: &Value) -> Res<Value> {
     store_position(regex, 0);
-    let run = prepare(ctx, regex, text, false)?;
+    let run = prepare(ctx, regex, text)?;
     let mut out = Vec::new();
     run.scan(ctx, 0, usize::MAX, |m| ctx.push(&mut out, run.slice(ctx, Some(m.whole()))?))?;
     if out.is_empty() { Ok(Value::NULL) } else { sequence(ctx, out) }
 }
 
 fn match_all(ctx: &Context, args: &[Value]) -> Res<Value> {
-    let run = prepare(ctx, &arg(args, 0), &arg(args, 1), true)?;
+    let run = prepare(ctx, &arg(args, 0), &arg(args, 1))?;
     let Some(start) = start_of(ctx, &run, opt_int(ctx, args, 2)?) else { return sequence(ctx, Vec::new()) };
     let mut records = Vec::new();
     run.scan(ctx, start, usize::MAX, |m| ctx.push(&mut records, run.record(ctx, m)?))?;
@@ -565,7 +609,7 @@ impl Piece<'_> {
             Self::Before => Some((0, m.whole().0)),
             Self::After => Some((m.whole().1, run.subject.len())),
             Self::Group(n) => m.get(n),
-            Self::Named(name) => run.names.iter().filter(|(s, _)| s == name).find_map(|(_, n)| m.get(*n)),
+            Self::Named(name) => run.pattern.program.names.iter().filter(|(s, _)| s == name).find_map(|(_, n)| m.get(*n)),
         }
     }
 }
@@ -585,7 +629,7 @@ impl Replacements<'_> {
             store_position(&run.regex, 0);
             return run.scan(ctx, 0, self.limit, each);
         }
-        if !run.sticky { return run.scan(ctx, 0, self.limit, each); }
+        if !run.pattern.sticky { return run.scan(ctx, 0, self.limit, each); }
         let last = position(&run.regex).map_or(0, |p| p.1);
         let mut end = 0;
         let mut count = 0;
@@ -604,7 +648,7 @@ impl Replacements<'_> {
         let Some(with) = ctx.text_of(template) else { return ctx.raise(TYPE) };
         let pieces = if expands {
             let Some(s) = with.str().or_else(|| core::str::from_utf8(with.bytes()).ok()) else { return ctx.raise(ENCODING) };
-            pieces(s, run.groups, !run.names.is_empty())
+            pieces(s, run.pattern.program.ngroups, !run.pattern.program.names.is_empty())
         } else {
             vec![Piece::Text(with.bytes())]
         };
@@ -655,7 +699,7 @@ impl Replacements<'_> {
 }
 
 pub(super) fn replace_pattern(ctx: &Context, regex: &Value, text: &Value, replacement: &Value, all: bool) -> Res<Value> {
-    let run = prepare(ctx, regex, text, true)?;
+    let run = prepare(ctx, regex, text)?;
     let limit = if all || global(regex) { usize::MAX } else { 1 };
     let scan = Replacements { run: &run, limit, pattern: true };
     let [value, _] = replace_with(ctx, scan, replacement, abi::REGEX_TEMPLATE)?;
@@ -663,7 +707,7 @@ pub(super) fn replace_pattern(ctx: &Context, regex: &Value, text: &Value, replac
 }
 
 fn replace(ctx: &Context, args: &[Value]) -> Res<Value> {
-    let run = prepare(ctx, &arg(args, 0), &arg(args, 1), true)?;
+    let run = prepare(ctx, &arg(args, 0), &arg(args, 1))?;
     let flags = opt_int(ctx, args, 3)?.unwrap_or(0) as u32;
     let limit = if flags & abi::REGEX_ALL == 0 {
         1
@@ -691,7 +735,7 @@ fn replace_with(ctx: &Context, scan: Replacements<'_>, replacement: &Value, flag
     let total = ctx.text_units(&run.text);
     let mut pieces = Vec::new();
     let mut last = 0usize;
-    for numbers in found.chunks_exact(2 * (run.groups + 1)) {
+    for numbers in found.chunks_exact(2 * (run.pattern.program.ngroups + 1)) {
         let m = Places::of(numbers);
         let (from, to) = run.units(m.whole());
         if last != from { ctx.push(&mut pieces, ctx.text_slice(&run.text, last, from)?)?; }
@@ -714,7 +758,7 @@ fn replace_with(ctx: &Context, scan: Replacements<'_>, replacement: &Value, flag
 }
 
 fn split(ctx: &Context, args: &[Value]) -> Res<Value> {
-    let run = prepare(ctx, &arg(args, 0), &arg(args, 1), false)?;
+    let run = prepare(ctx, &arg(args, 0), &arg(args, 1))?;
     let flags = opt_int(ctx, args, 3)?.unwrap_or(0) as u32;
     let limit = opt_int(ctx, args, 2)?;
     let mut out = Vec::new();
@@ -734,7 +778,7 @@ fn split(ctx: &Context, args: &[Value]) -> Res<Value> {
     let wanted = limit.map_or(usize::MAX, |n| n as u32 as usize);
     if wanted == 0 { return sequence(ctx, out); }
     let n = run.subject.len();
-    let mut matcher = run.matcher();
+    let mut matcher = run.matcher(ctx);
     if n == 0 {
         let probe = ExecOptions { start: 0, end: None, mode: Mode::Match, must_advance: false };
         if matcher.search(ctx, probe)?.is_none() { ctx.push(&mut out, run.text.clone())?; }
@@ -771,6 +815,29 @@ mod tests {
     fn rules() -> Rules {
         Rules::new(crate::aot_abi::ZERO_BASED, UTF16, abi::NumberFormat::Shortest)
             .with(Rules::TEXT_KEYS).with(Rules::FIELDS_ARE_KEYS).with(Rules::DOUBLE_NUMBERS)
+    }
+
+    #[test]
+    fn repeated_literals_share_only_the_program_and_bound_what_they_keep() {
+        with_names(rules(), &["(?<digits>[0-9]+)", "gi", "g"], |ctx| {
+            let make = |flags| compile(ctx, &[ctx.constant(0).clone(), ctx.constant(flags).clone()]).unwrap();
+            let pattern = |v: &Value| with(v, |c| c.pattern.clone()).unwrap();
+            let (a, b, other) = (make(1), make(1), make(2));
+            assert!(!a.same(&b));
+            assert!(Rc::ptr_eq(&pattern(&a), &pattern(&b)));
+            assert!(!Rc::ptr_eq(&pattern(&a), &pattern(&other)));
+            let input = ctx.new_text("a123").unwrap();
+            assert_eq!(next_match(ctx, &a, &input, true).unwrap().as_bool(), Some(true));
+            assert_eq!(position(&a), Some((true, 4)));
+            assert_eq!(position(&b), Some((true, 0)));
+            for i in 0..=KEPT {
+                let source = ctx.new_text(&alloc::format!("x{i}")).unwrap();
+                drop(compile(ctx, &[source]).unwrap());
+            }
+            assert_eq!(ctx.state().patterns.recent.borrow().len(), KEPT);
+            assert!(!Rc::ptr_eq(&pattern(&a), &pattern(&make(1))));
+            assert_eq!(next_match(ctx, &b, &input, true).unwrap().as_bool(), Some(true));
+        });
     }
 
     #[test]

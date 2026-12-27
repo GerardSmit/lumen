@@ -391,6 +391,8 @@ fn empty_state(module: Module) -> State {
         module, globals: Value::NIL, extensions: RefCell::new(Vec::new()), stack: Vec::new().into_boxed_slice(),
         entry_at: Cell::new(usize::MAX),
         activations: Activations::new(), pack: RefCell::new(Vec::new()),
+        #[cfg(feature = "aot-regex")]
+        patterns: Default::default(),
         raised: RefCell::new(Value::NIL), frames: RefCell::new(Vec::new()), shown: RefCell::new(alloc::string::String::new()), named: RefCell::new(Value::NIL), target: RefCell::new(Value::NIL), constructing: Cell::new(false), failed: Cell::new(false), failure: RefCell::new(None), random: Cell::new(0), unique: Cell::new(0), spread: Cell::new(false),
         #[cfg(target_pointer_width = "64")]
         own_native: Cell::new(0),

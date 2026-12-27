@@ -41,6 +41,13 @@ fn star(inner: Node) -> Node {
 }
 
 #[test]
+fn cache_budgets_include_nested_programs() {
+    let re = py(Node::atomic(Node::literal("abcdefghijkl")), 0);
+    assert!(!re.fits_instructions(8));
+    assert!(re.fits_instructions(32));
+}
+
+#[test]
 fn atomic_group_discards_alternatives() {
     let ab = Node::concat(vec![Node::atomic(plus(ch('a'))), ch('a'), ch('b')]);
     assert_eq!(find(&py(ab, 0), "aaab"), None);
