@@ -51,7 +51,7 @@ pub(super) fn low_only(f: &Function, incoming: &Incoming) -> Vec<bool> {
 }
 
 pub(super) fn origin(f: &Function, v: Value) -> u8 {
-    if let Some(n) = integers::whole_const(f, v) {
+    if let Some(n) = integers::exact_const(f, v) {
         return if i32::try_from(n).is_ok() { if n < 0 { SIGNED } else { POS } }
             else if u32::try_from(n).is_ok() { UNSIGNED } else { WIDE };
     }

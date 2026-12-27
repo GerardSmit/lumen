@@ -97,6 +97,46 @@ fn compute(f: &mut Function, b: Block, v: Value, others: &[(Value, Value)], ty: 
     put(f, b, InstData::Binary { op, args })
 }
 
+/// Give a join an integer definition when even its full-width readers
+/// can use one. The sign of zero matters here, unlike for a low word.
+pub(super) fn joined(f: &mut Function, cfg: &Cfg) -> bool {
+    let mut values = FastMap::default();
+    for &b in &cfg.rpo {
+        let Some(t) = f.terminator(b) else { continue };
+        for edge in f.inst(t).successors() {
+            for &v in &edge.args {
+                if f.value_type(v) != Type::F64 || values.contains_key(&v) { continue; }
+                let ValueDef::Result(i, 0) = f.values[v.index()].def else { continue };
+                match *f.inst(i) {
+                    InstData::Binary { op: BinaryOp::Fadd | BinaryOp::Fsub, .. } => {}
+                    InstData::Binary { op: BinaryOp::Fmul, args } if args.into_iter().any(|a| whole_const(f, a).is_some_and(|n| n > 0)) => {}
+                    _ => continue,
+                }
+                // Look through just this operation. Its inputs must already
+                // be exact conversions or literals, so neither can be -0.
+                let mut all = Terms { others: Vec::new(), limit: 0, most: 1 << 53, unsigned_zero: false };
+                if let Some(size) = terms(f, cfg, v, 1, &mut all) {
+                    values.insert(v, if size < 1 << 31 { Type::I32 } else { Type::I64 });
+                }
+            }
+        }
+    }
+    if values.is_empty() { return false; }
+    for &b in &cfg.rpo {
+        if !f.blocks[b.index()].insts.iter().any(|&i| matches!(f.results(i), [v] if values.contains_key(v))) { continue; }
+        for i in std::mem::take(&mut f.blocks[b.index()].insts) {
+            if let &[v] = f.results(i) {
+                if let Some(&ty) = values.get(&v) {
+                    let arg = compute(f, b, v, &[], ty);
+                    f.insts[i.index()] = InstData::Convert { op: ConvOp::FromSint, to: Type::F64, arg };
+                }
+            }
+            f.blocks[b.index()].insts.push(i);
+        }
+    }
+    true
+}
+
 /// How many numbers in the sum `v` were converted from an integer.
 fn converted(f: &Function, v: Value, others: &[Value], depth: u32) -> u32 {
     let v = f.resolve(v);

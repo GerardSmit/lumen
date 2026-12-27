@@ -43,6 +43,7 @@ pub use stats::OptStats;
 /// Lower word demands before handing the SSA graph to a native backend.
 /// Guarded terms can introduce a diamond, invalidating the old graph.
 pub fn lower_word_uses(f: &mut Function, cfg: Cfg) -> Cfg {
+    if sums::joined(f, &cfg) { narrow_params(f); }
     // A checked index may have a dynamic upper bound. Its exactness
     // and unsigned bounds guards prove a full step fits in an I64.
     if f.layout.iter().skip(1).any(|b| f.blocks[b.index()].params.iter().any(|&p| f.value_type(p) == Type::F64))
@@ -1180,7 +1181,7 @@ pub fn narrow_params(func: &mut Function) -> bool {
                     insts.insert(insts.len() - 1, ext);
                     func.results(ext)[0]
                 };
-                let arg = if let Some(n) = integers::whole_const(func, v) {
+                let arg = if let Some(n) = integers::exact_const(func, v) {
                     constants.get(func, ty, n as u64)
                 } else if ty == Type::I32 {
                     // A wide integer must still round to double first.

@@ -1267,10 +1267,39 @@ fn a_mixed_join_can_take_the_low_word_on_the_incoming_edge_only() {
 }
 
 #[test]
+fn joined_arithmetic_keeps_exact_width_and_the_sign_of_zero() {
+    for (op, k, ty) in [
+        (Fadd, 1., I64), (Fsub, -9., I64), (Fmul, 31., I64), (Fmul, -1., F64), (Fmul, 0., F64),
+        (Fmul, 4194305., F64), (Fadd, -0., F64), (Fadd, 0.25, F64),
+    ] {
+        let f = build(&[I32, I32], &[F64], |b, a| {
+            let join = b.create_block();
+            let v = b.append_block_param(join, F64);
+            let x = b.convert(ConvOp::FromSint, F64, a[1]);
+            let k = b.f64const(k);
+            let n = b.binary(op, x, k);
+            b.brif(a[0], join, &[n], join, &[x]);
+            b.switch_to_block(join);
+            b.ret(&[v]);
+        });
+        let mut out = f.clone();
+        lower_word_uses(&mut out, Cfg::new(&f));
+        verify::verify(&out).unwrap();
+        assert_eq!(out.value_type(out.blocks[1].params[0]), ty, "{out}");
+        for flag in [0, 1] {
+            for n in [0, 1, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff] {
+                assert_eq!(run(&f, &[flag, n]), run(&out, &[flag, n]));
+            }
+        }
+    }
+}
+
+#[test]
 fn joined_words_keep_the_sign_of_each_definition() {
     for (seed, unsigned, expected) in [
         (17., false, I32), (17., true, I32), (-1., true, I64),
         (4294967295., false, I64), (-0., false, F64), (0.25, true, F64), (f64::NAN, false, F64),
+        (9007199254740992., false, I64), (-9007199254740992., true, I64), (9007199254740994., false, F64),
     ] {
         let f = build(&[I32, I32], &[F64], |b, a| {
             let [header, latch, done] = std::array::from_fn(|_| b.create_block());
