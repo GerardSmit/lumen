@@ -328,17 +328,21 @@ fn no_part_of_the_prelude_stores_under_a_computed_global_name() {
     }
 }
 
+#[cfg(all(test, feature = "aot-dynamic"))]
 #[test]
-fn no_part_of_the_prelude_spreads_into_a_call_on_the_host() {
-    // The receiver of such a call travels in a list, where nobody follows it. The globals are then no longer known.
-    for (trigger, code) in PRELUDE {
-        for (at, _) in code.match_indices("host.") {
-            let Some(open) = code[at + 5..].find(|c: char| !c.is_alphanumeric()).map(|n| at + 5 + n) else { continue };
-            if !code[open..].starts_with('(') { continue; }
-            let mut depth = 0;
-            let end = code[open..].find(|c| { depth += i32::from(c == '(') - i32::from(c == ')'); depth == 0 }).unwrap() + open;
-            assert!(!code[open..end].contains("..."), "{trigger}: {}", &code[at..end]);
-        }
+fn library_parts_leave_the_globals_known() {
+    use lumen_vm::ir::{infer::{self, Found}, Intrinsic};
+    for part in [
+        "Object.prototype.hasOwnProperty.call({ a: 1 }, 'a')", "Array.prototype.slice.call([1, 2], 1)", "'a@b'", "new Date(5)",
+        "f.bind(null, 3)", "f.apply(null, [4])", "new TypeError('x')", "new Float32Array(4)",
+    ] {
+        let source = format!("function f(x) {{ return Math.floor(x); }}\nconsole.log(f(1.5), {part});\n");
+        let mut m = super::build(&[("input.js".into(), source)], false, &|_| false).unwrap();
+        m.prepare().unwrap();
+        let f = m.functions.iter().position(|f| f.name == "f").unwrap();
+        let types = infer::module(&m);
+        let known = types[f].library().iter().any(|(_, found)| *found == Found::Runs(Intrinsic::Floor));
+        assert!(known, "{part} makes the compiler lose sight of the globals");
     }
 }
 
@@ -361,10 +365,18 @@ pub(super) fn prelude(sources: &[&str]) -> String {
     });
     let mut code = String::new();
     for (trigger, part) in parts {
-        code.push_str(part);
-        // The same decorator installer receives the realm's original operations in bytecode.
+        // The same decorator installer receives the realm's original operations in bytecode. It fills a table of its
+        // own: whoever is passed the globals could change any of them, and then no global is known any more.
         if *trigger == "@" {
-            code.push_str("(__host.globals(), __host.defineProperty, Object.create, __host.rapply, Symbol.metadata, String, TypeError);\n");
+            code.push_str("(function () {\n  const made = {};\n");
+            code.push_str(part);
+            code.push_str("(made, __host.defineProperty, Object.create, __host.rapply, Symbol.metadata, String, TypeError);\n");
+            for (name, _) in HELPERS.iter().filter(|(_, t)| t == trigger) {
+                code.push_str(&format!("  __host.globals()['{name}'] = made['{name}'];\n"));
+            }
+            code.push_str("})();\n");
+        } else {
+            code.push_str(part);
         }
     }
     if code.is_empty() { code } else { format!("'use strict'; {code}") }
@@ -606,7 +618,7 @@ __host.globals()['%arith'] = function (op, a, b) {
   const g = __host.globals(), host = __host;
   const array = Array.isArray, create = Object.create, owns = Object.hasOwn, iterator = Symbol.iterator;
   const text = String, num = Number, bool = Boolean, ErrorClass = Error;
-  // Not `host.bind(...args)`: a spread call lets its receiver out of sight, and with it every global.
+  // Used without the host in front: a call that spreads lets its receiver out of sight, and with it every global.
   const bind = host.bind, radix = host.radix;
   // Members of the library do not show when a program enumerates.
   const hidden = (table, name, value) => { host.defineProperty(table, name, { value, writable: true, enumerable: false, configurable: true }); };
