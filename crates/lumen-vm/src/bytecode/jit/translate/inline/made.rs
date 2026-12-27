@@ -1431,10 +1431,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let words = Self::words()?;
         Some(match f.gives {
             WordGives::Number => Iv::Num(w),
-            WordGives::Truth => {
-                let (w, one) = (self.fb.convert(ConvOp::Wrap, Type::I32, w), self.i32c(1));
-                Iv::Bool(self.fb.binary(BinaryOp::Band, w, one))
-            }
+            WordGives::Truth => Iv::Bool(self.truth_bit(w)),
             WordGives::Kept => Iv::Word(w, words),
             WordGives::Own => {
                 s.owed.push((w, words));

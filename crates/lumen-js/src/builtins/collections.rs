@@ -81,7 +81,8 @@ pub(crate) fn word_fn(f: NativeFn) -> Option<lumen_vm::bytecode::jit::WordFn> {
             return Some(WordFn { call, inline: None, args: 0, writes: &[], caches: &[], least: 0, gives: lumen_vm::bytecode::jit::WordGives::Number, releases: false, spares_numbers: false, makes: None, wide: None, many: None, counts: None });
         }
     }
-    let call = match lookup::number(f)? {
+    let id = lookup::number(f)?;
+    let call = match id {
         lookup::MAP_GET => word_read::<{ lookup::MAP_GET }>,
         lookup::MAP_HAS => word_read::<{ lookup::MAP_HAS }>,
         lookup::SET_HAS => word_read::<{ lookup::SET_HAS }>,
@@ -89,7 +90,8 @@ pub(crate) fn word_fn(f: NativeFn) -> Option<lumen_vm::bytecode::jit::WordFn> {
         lookup::WEAK_MAP_HAS => word_read::<{ lookup::WEAK_MAP_HAS }>,
         _ => word_read::<{ lookup::WEAK_SET_HAS }>,
     };
-    Some(WordFn { call, inline: None, args: 1, writes: &[], caches: &[], least: 1, gives: Kept, releases: false, spares_numbers: false, makes: None, wide: None, many: None, counts: None })
+    let gives = if lookup::reads(id).1 { Kept } else { lumen_vm::bytecode::jit::WordGives::Truth };
+    Some(WordFn { call, inline: None, args: 1, writes: &[], caches: &[], least: 1, gives, releases: false, spares_numbers: false, makes: None, wide: None, many: None, counts: None })
 }
 
 /// `Lang::len_fast` of the language.

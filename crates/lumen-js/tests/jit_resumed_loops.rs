@@ -112,6 +112,31 @@ fn packed_collection_calls_keep_overflow_keys_and_live_cursors() {
 }
 
 #[test]
+fn membership_is_boolean_even_for_missing_and_undefined_entries() {
+    check(
+        r#"
+        const k = {}, other = {}, wm = new WeakMap([[k, undefined]]), ws = new WeakSet([k]);
+        const m = new Map([[0, undefined], [NaN, false], [k, 31]]);
+        const s = new Set([NaN, -0, k]);
+        function reads(x) {
+            const a = m.has(x), b = s.has(x), c = wm.has(x), d = ws.has(x);
+            if (typeof a !== "boolean" || typeof b !== "boolean" ||
+                typeof c !== "boolean" || typeof d !== "boolean") throw "type";
+            return (a ? 1 : 0) + b * 2 + c * 4 + d * 8;
+        }
+        let total = 0;
+        for (let i = 0; i < 500; ++i) total += reads(k) + reads(other);
+        const out = [total, reads(-0), reads(NaN), reads(undefined), m.get(k), m.get(NaN), m.get(0) === undefined];
+        wm.delete(k); s.delete(k);
+        out.push(reads(k), wm.has(other), ws.has(k));
+        try { Set.prototype.has.call(m, k); } catch (e) { out.push(e.name); }
+        out.join("|")
+        "#,
+        "7500|3|3|0|31|false|true|9|false|true|TypeError",
+    );
+}
+
+#[test]
 fn nested_resumes_check_the_parked_position_after_every_collection() {
     check(include_str!("fixtures/iteration/suspend.js"), "18000|0|0|12|x2|1|2|5|threw B|endA|1|TypeError|end3");
 }

@@ -761,9 +761,22 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         out
     }
 
+    /// The low bit of a packed boolean after the hole check.
+    fn truth_bit(&mut self, w: V) -> V {
+        let (w, one) = (self.fb.convert(ConvOp::Wrap, Type::I32, w), self.i32c(1));
+        self.fb.binary(BinaryOp::Band, w, one)
+    }
+
     /// The result `out` of `f` into `R(a)`, then to `kept`. With `n` arguments after `R(a)` a number
     /// that ends the instruction early leaves none.
     fn word_in(&mut self, f: crate::bytecode::jit::WordFn, words: PackFns, a: usize, out: V, kept: Block, n: Option<usize>) -> Result<(), String> {
+        if f.gives == WordGives::Truth {
+            let bit = self.truth_bit(out);
+            self.drop_reg(a);
+            self.raw_bool(a, bit);
+            self.fb.jump(kept, &[]);
+            return Ok(());
+        }
         let commit = self.commit_block();
         let (numb, other) = (self.fb.create_block(), self.fb.create_block());
         if f.gives == WordGives::Number {
