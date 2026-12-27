@@ -332,6 +332,17 @@ impl Paths {
 /// compiler. Never feed this private copy to an ordinary backend.
 fn restart() -> Op { Op::Fail { code: 0 } }
 
+/// All objects in this projection are ordinary instances. Both identity
+/// and strict equality compare their references. Two creations at one
+/// site on successive loop trips need not be the same object, and the
+/// same layout at two sites does not make their results identical.
+fn identity(st: &super::State, lhs: Reg, rhs: Reg) -> Option<bool> {
+    let (a, b) = (st.get(&lhs)?, st.get(&rhs)?);
+    if a.other || b.other { return None; }
+    if a.same == b.same { return Some(true); }
+    a.sites.is_disjoint(&b.sites).then_some(false)
+}
+
 fn ordinary(op: &Op) -> bool {
     matches!(op, Op::Nop | Op::Const { value: Const::Num(_) | Const::Int(_) | Const::Int32(_) | Const::Bool(_) | Const::Nil, .. }
         | Op::Copy { .. } | Op::Clear { .. } | Op::Release { .. } | Op::Binary { .. } | Op::Increment { .. }
@@ -496,9 +507,16 @@ pub(crate) fn project_entry(m: &Module, id: FuncId, ends: &Ends, clean: &Clean) 
                 f.code[pc].op = Op::Const { dst: *dst, value: Const::Bool(super::table_answer(*kinds)? != *negate) };
                 continue;
             }
-            Op::Compare { dst, op: Compare::Same | Compare::Strict, lhs, rhs }
-                if matches!((st.get(lhs), st.get(rhs)), (Some(x), Some(y)) if !x.other && !y.other && x.same == y.same) => {
-                f.code[pc].op = Op::Const { dst: *dst, value: Const::Bool(true) };
+            Op::Compare { dst, op: Compare::Same | Compare::Strict, lhs, rhs } => {
+                if let Some(same) = identity(st, *lhs, *rhs) {
+                    f.code[pc].op = Op::Const { dst: *dst, value: Const::Bool(same) };
+                }
+                continue;
+            }
+            Op::BranchCompare { op: Compare::Same | Compare::Strict, lhs, rhs, when, to } => {
+                if let Some(same) = identity(st, *lhs, *rhs) {
+                    f.code[pc].op = if same == *when { Op::Jump { to: *to } } else { Op::Nop };
+                }
                 continue;
             }
             Op::Return { values } if st.contains_key(&values.regs[0]) ||
@@ -534,6 +552,10 @@ pub(crate) fn project_entry(m: &Module, id: FuncId, ends: &Ends, clean: &Clean) 
     f.result = crate::ir::Type::Any;
     f.captures = 0;
     f.captured.clear();
+    // Settling a branch can leave unreachable field operations. All
+    // guards now refer to the original sites, so the copy can be packed.
+    let reached = prune::reachable(f).ok()?;
+    prune::function(f, &reached);
     // Nothing remaining can supply a hole, even for an unread field.
     // Count inputs before eliminating stores so that an argument of an
     // unused field must pass the same numeric tag test as a used one.

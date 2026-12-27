@@ -3207,6 +3207,53 @@ mod tests {
     use lumen_codegen::interp::{run, BufferEnv};
 
     #[test]
+    fn sharing_a_layout_does_not_make_two_private_instances_identical() {
+        for ambiguous in [false, true] {
+            let mut b = ir::Builder::new("identity", 2);
+            let (left, right, alias, test, init, x) = (b.reg(), b.reg(), b.reg(), b.reg(), b.reg(), b.reg());
+            let (slow, joined) = (b.label(), b.label());
+            b.constant(x, Const::Num(7.0));
+            for dst in [left, right] {
+                b.emit(Op::Instance { dst, init, class: 0, asks: false });
+                b.branch_nil(init, true, slow);
+                b.emit(Op::IsClosure { dst: test, src: init, function: 1 });
+                b.branch(test, false, slow);
+                b.set_field(dst, "x", x);
+            }
+            b.copy(alias, left);
+            if ambiguous {
+                b.branch(1, true, joined);
+                b.copy(alias, right);
+            }
+            b.bind(joined);
+            b.emit(Op::BranchCompare { op: ir::Compare::Same, lhs: left, rhs: alias, when: false, to: slow });
+            b.emit(Op::Compare { dst: test, op: ir::Compare::Strict, lhs: alias, rhs: right });
+            b.branch(test, true, slow);
+            b.get_field(x, left, "x");
+            b.ret([x]);
+            b.bind(slow);
+            b.fail(0);
+            let mut ctor = ir::Builder::new("init", 2);
+            ctor.function().traits.method = true;
+            ctor.ret(ir::Args::none());
+            let m = ir::Module {
+                functions: vec![b.finish().unwrap(), ctor.finish().unwrap()],
+                rules: Rules::DOUBLE_NUMBERS.with(Rules::FIELDS_ARE_KEYS), ..Default::default()
+            };
+            let copy = instances::project_entry(&m, 0, &ir::live::Ends::of(&m.functions[0]), &Default::default());
+            if ambiguous {
+                assert!(copy.is_none());
+            } else {
+                let copy = copy.unwrap();
+                assert_eq!(copy.guards.births.len(), 1);
+                let (_, body) = instance_entry(copy, 0, None).unwrap();
+                lumen_codegen::verify::verify(&body).unwrap();
+                assert_eq!(run(&body, &mut BufferEnv { mem: vec![] }, &[1]).unwrap(), [0, 7.0_f64.to_bits()]);
+            }
+        }
+    }
+
+    #[test]
     fn a_last_use_gets_the_current_fields_in_construction_order() {
         for use_at in 0..4 {
             let mut b = ir::Builder::new("sometimes", 3);
