@@ -56,12 +56,36 @@ function untilThrow(stop) {
   return p.x;
 }
 
+function sweep(p, n, stop) {
+  'use strict';
+  let sum = 0;
+  for (let i = 0; i < n; ++i) {
+    p.x = i;
+    if (i === stop) throw p;
+    sum += p.total;
+  }
+  return sum;
+}
+
+const existing = new Pair(12, 2);
 for (let i = 0; i < 80; ++i) {
   accumulate(6);
   maybeKeep(-1);
   untilThrow(-1);
   acrossCall(null);
+  sweep(existing, 6, -1);
 }
+existing.x = 12;
+log(sweep(existing, 0, -1), existing.x, sweep(existing, 6, -1), existing.x);
+try { sweep(existing, 6, 2); } catch (p) { log(p === existing, p.x, p.total); }
+const closed = Object.freeze(new Pair(8, 2));
+try { sweep(closed, 6, -1); } catch (e) { log(e.name, closed.x); }
+let writes = 0;
+Object.defineProperty(existing, 'x', {
+  get() { return this.saved; },
+  set(v) { ++writes; this.saved = v + 1; }
+});
+log(sweep(existing, 3, -1), existing.x, writes);
 log(accumulate(6), maybeKeep(-1), untilThrow(-1), acrossCall(null));
 const kept = maybeKeep(3);
 show(kept);

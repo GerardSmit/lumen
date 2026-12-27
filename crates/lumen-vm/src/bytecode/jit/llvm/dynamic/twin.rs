@@ -314,6 +314,10 @@ pub(super) struct Site {
 }
 
 impl Site {
+    pub(super) fn receiver_columns(&self) -> &[instances::Column] {
+        self.instances.as_ref().and_then(|g| g.receiver.as_ref()).map_or(&[], |r| r.columns.as_slice())
+    }
+
     pub(super) fn continuation(&self) -> Option<usize> {
         self.unpack.as_ref().map(|u| u.next).or_else(|| self.pack.as_ref().map(|p| p.next))
     }
@@ -2228,15 +2232,24 @@ fn instance_entry(copy: instances::Projection, n: u32, build: Option<&mut Build<
     let flows = [Flow::of(&code.functions[0]).ok()?];
     let mut a = Analysis::new(&code, &flows, &[infer::function(&code, 0)]);
     let guess = match code.usual { Number::Double => Kind::Num, Number::Int => Kind::Int, Number::Int32 => Kind::Int32 };
-    let key = Key { unit: 0, args: inputs.into_iter().map(|used| used.then_some(guess)).collect(), project: false };
+    let columns = guards.receiver.as_ref().map_or(&[][..], |r| r.columns.as_slice());
+    let writes: Vec<u32> = columns.iter().enumerate().filter_map(|(i, c)| c.written.then_some(i as u32)).collect();
+    let args = inputs.into_iter().enumerate().map(|(i, used)| {
+        if i < columns.len() { Some(Kind::Num) } else { used.then_some(guess) }
+    }).collect();
+    let key = Key { unit: 0, args, project: false };
     let flow = a.flow(0, Some(&key)).ok()?;
     let Outcome::Returns(result) = flow.returns else { return None };
     if result.tag().is_none() || !flow.inputs.order.is_empty() { return None; }
+    for (&pc, regs) in &flow.states {
+        if matches!(code.functions[0].code[pc].op, Op::Return { .. })
+            && writes.iter().any(|r| regs.get(r) != Some(&Kind::Num)) { return None; }
+    }
     // A leaf cannot recurse or call a child.
     a.index.insert(key.clone(), 0);
     a.uncounted.insert(0);
-    let (body, checks) = lower(&mut a, &key, result, &flow, build).ok()?;
-    let args = key.args.into_iter().enumerate().filter_map(|(i, k)| Some((i as u32, k?))).collect();
+    let (body, checks) = lower_returning(&mut a, &key, result, &flow, build, &writes).ok()?;
+    let args = key.args.into_iter().skip(columns.len()).enumerate().filter_map(|(i, k)| Some((i as u32, k?))).collect();
     let site = Site {
         id: TWIN + n, failures: FAILURES + n, sure: !checks.fails, args, result, want: 2, entry: true,
         instances: Some(guards), verify: None, passes: false, library: vec![], inputs: vec![], children: vec![],
@@ -2669,7 +2682,15 @@ fn named_word(
 }
 
 fn lower(
-    a: &mut Analysis<'_>, key: &Key, result: Kind, flow: &Known, mut build: Option<&mut Build<'_>>,
+    a: &mut Analysis<'_>, key: &Key, result: Kind, flow: &Known, build: Option<&mut Build<'_>>,
+) -> Result<(Function, Dependencies), String> {
+    lower_returning(a, key, result, flow, build, &[])
+}
+
+/// The extra numeric results are visible only to a caller holding the
+/// checked slots. Like the main result they are ignored on a bailout.
+fn lower_returning(
+    a: &mut Analysis<'_>, key: &Key, result: Kind, flow: &Known, mut build: Option<&mut Build<'_>>, writes: &[u32],
 ) -> Result<(Function, Dependencies), String> {
     let p = a.unit(key.unit);
     let mut ends = None;
@@ -2681,6 +2702,7 @@ fn lower(
     let params = a.facts[key.unit as usize].1;
     let formals = key.args.iter().flatten().copied().chain(checks.inputs.iter().map(inputs::Read::kind));
     let mut signature = outer_signature(formals, result, checks.staged.is_some());
+    signature.results.extend(writes.iter().map(|_| Type::F64));
     if checks.logs_stores { signature.params.push(Type::I64); }
     let mut f = Function::new(&*p.name, signature);
     let mut b = FunctionBuilder::new(&mut f);
@@ -3136,6 +3158,7 @@ fn lower(
                         if let Kind::Fields { width, .. } = result { values.extend(l.components(*r, width)); }
                         else if let Some(ty) = result.ty() { values.push(l.get(*r, ty)); }
                     }
+                    for &r in writes { values.push(l.get(r, Type::F64)); }
                     l.b.ret(&values);
                     live = false;
                 }
@@ -3178,6 +3201,62 @@ fn lower(
 mod tests {
     use super::*;
     use lumen_codegen::interp::{run, BufferEnv};
+
+    #[test]
+    fn a_borrowed_receiver_returns_its_store_only_after_the_loop_succeeds() {
+        for method in [false, true] {
+            let mut b = ir::Builder::new("total", 3);
+            let (i, sum, test, x, y, value, callee) = (b.reg(), b.reg(), b.reg(), b.reg(), b.reg(), b.reg(), b.reg());
+            let (done, fallback, inline) = (b.label(), b.label(), b.label());
+            b.constant(i, Const::Num(0.0));
+            b.constant(sum, Const::Num(0.0));
+            let head = b.here();
+            b.emit(Op::BranchCompare { op: ir::Compare::Lt, lhs: i, rhs: 1, when: false, to: done });
+            b.set_field(0, "x", i);
+            b.emit(Op::BranchCompare { op: ir::Compare::Eq, lhs: i, rhs: 2, when: true, to: fallback });
+            if method {
+                b.emit(Op::GetField { dst: callee, on: 0, name: Const::text("value"), called: true });
+                b.emit(Op::IsClosure { dst: test, src: callee, function: 1 });
+            } else {
+                b.emit(Op::HasAccessor { dst: test, on: 0, name: Const::text("value"), setter: false, function: 1 });
+            }
+            b.branch(test, true, inline);
+            b.bind(fallback);
+            b.emit(Op::Throw { value: 0, keeps_frames: false });
+            b.bind(inline);
+            b.get_field(x, 0, "x");
+            b.get_field(y, 0, "y");
+            b.binary(value, ir::Arith::Add, x, y);
+            b.binary(sum, ir::Arith::Add, sum, value);
+            b.emit(Op::Increment { dst: i, src: i, by: 1 });
+            b.jump(head);
+            b.bind(done);
+            b.ret([sum]);
+            let mut g = ir::Builder::new("value", 1);
+            g.function().traits.method = true;
+            g.ret([0]);
+            let mut m = ir::Module {
+                functions: vec![b.finish().unwrap(), g.finish().unwrap()],
+                rules: Rules::DOUBLE_NUMBERS.with(Rules::FIELDS_ARE_KEYS), ..Default::default()
+            };
+            let project = |m: &ir::Module| instances::project_entry(m, 0, &ir::live::Ends::of(&m.functions[0]), &Default::default());
+            let copy = project(&m).unwrap();
+            assert_eq!(copy.guards.members.len(), 1);
+            let (site, f) = instance_entry(copy, 0, None).unwrap();
+            assert_eq!(site.args, [(1, Kind::Num), (2, Kind::Num)]);
+            assert_eq!(site.receiver_columns().iter().map(|c| c.written).collect::<Vec<_>>(), [true, false]);
+            lumen_codegen::verify::verify(&f).unwrap();
+            let call = |n: f64, stop: f64| run(&f, &mut BufferEnv { mem: vec![] },
+                &[1, 17.0_f64.to_bits(), 3.0_f64.to_bits(), n.to_bits(), stop.to_bits()]).unwrap();
+            assert_eq!(call(0.0, -1.0), [0, 0, 17.0_f64.to_bits()]);
+            assert_eq!(call(4.0, -1.0), [0, 18.0_f64.to_bits(), 3.0_f64.to_bits()]);
+            assert_eq!(call(4.0, 2.0), [1, 0, 0]);
+
+            let store = m.functions[0].code.iter_mut().find(|i| matches!(i.op, Op::SetField { .. })).unwrap();
+            store.op = Op::SetField { on: 1, name: Const::text("x"), src: i };
+            assert!(project(&m).is_none());
+        }
+    }
 
     #[test]
     fn two_guarded_classes_share_field_registers_until_an_escape() {

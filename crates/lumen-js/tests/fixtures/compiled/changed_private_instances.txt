@@ -1,3 +1,7 @@
+0 12 27 5
+true 2 4
+TypeError 8
+12 3 3
 27 21 24 72
 y,x 9 2 true 11
 y,x 11 3 false 8

@@ -9,7 +9,7 @@
 //! numeric twins, the real body then runs from its entry with the original
 //! arguments, handlers and source locations. No guest code ran on the trial.
 use super::{abi, opt, rewrite, successors, write, Act, Analysis, BTreeMap, BTreeSet, Const, Ends, FuncId, Function, Module, Op, Reg, Rules};
-use crate::ir::{classes::initialization::{self, Initialization, Start}, live::{self, Clean}, prune, splice, Compare};
+use crate::ir::{classes::initialization::{self, Initialization, Start}, fit, live::{self, Clean}, prune, splice, Compare, Inst};
 
 /// The word must still be a class at entry. Neither a capture nor a
 /// parameter is a constant across invocations.
@@ -30,15 +30,31 @@ pub(crate) struct Birth {
 
 #[derive(Clone, Debug)]
 pub(crate) struct Member {
-    pub birth: usize,
+    pub layout: usize,
     /// Original HasAccessor or GetField instruction.
     pub pc: usize,
     pub function: FuncId,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct Column {
+    pub name: Const,
+    pub site: usize,
+    pub written: bool,
+}
+
+/// One existing receiver, in place of births. The caller proves that
+/// every column is an ordinary own numeric slot before borrowing any.
+#[derive(Clone, Debug)]
+pub(crate) struct Receiver {
+    pub on: Reg,
+    pub columns: Vec<Column>,
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Guards {
     pub births: Vec<Birth>,
+    pub receiver: Option<Receiver>,
     pub members: Vec<Member>,
 }
 
@@ -60,11 +76,80 @@ impl Guards {
             Op::GetField { name, called: true, .. } => (name, None),
             _ => unreachable!(),
         };
-        if !self.members.iter().any(|old| old.birth == m.birth && old.function == m.function && key(old.pc) == key(m.pc)) {
+        if !self.members.iter().any(|old| old.layout == m.layout && old.function == m.function && key(old.pc) == key(m.pc)) {
             if self.members.len() >= MOST { return None; }
             self.members.push(m);
         }
         Some(())
+    }
+}
+
+impl Receiver {
+    /// Only a stable parameter can be borrowed. Any access through another
+    /// register is left to the original body. This rules out aliasing stores
+    /// without assumptions about what the caller passed.
+    fn of(f: &Function, origin: &[usize]) -> Option<Self> {
+        let on = f.code.iter().find_map(|i| match i.op {
+            Op::HasAccessor { on, .. } | Op::GetField { on, called: true, .. } if on < f.params => Some(on),
+            _ => None,
+        })?;
+        let mut columns: Vec<Column> = vec![];
+        for (pc, i) in f.code.iter().enumerate() {
+            let (mut changed, mut reads) = (false, 0);
+            i.op.visit(&mut |r, out| if r == on { if out { changed = true; } else { reads += 1; } });
+            if changed || reads > 1 { return None; }
+            let (name, written) = match &i.op {
+                Op::GetField { on: r, name, called: false, .. } if *r == on => (name, false),
+                Op::SetField { on: r, name, .. } if *r == on => (name, true),
+                Op::HasAccessor { on: r, .. } | Op::GetField { on: r, called: true, .. } if *r == on => continue,
+                Op::SetField { .. } | Op::GetField { .. } | Op::HasAccessor { .. } => return None,
+                _ if reads != 0 => return None,
+                _ => continue,
+            };
+            super::name(name)?;
+            if let Some(c) = columns.iter_mut().find(|c| &c.name == name) {
+                c.written |= written;
+            } else {
+                columns.push(Column { name: name.clone(), site: origin[pc], written });
+            }
+        }
+        if columns.is_empty() || columns.len() > MOST || columns.len() + f.params > 12 { return None; }
+        Some(Self { on, columns })
+    }
+
+    /// Feed the same scalar pass a record initialized from the extra
+    /// numeric arguments. The prelude is outside even a loop at pc zero.
+    /// On successful returns the extra results are the changed columns.
+    fn stage(&self, f: &mut Function, origin: &mut Vec<usize>) {
+        let width = self.columns.len();
+        let shadow = f.regs + width;
+        for i in &mut f.code {
+            super::regs_mut(&mut i.op, &mut |r| *r = if *r == self.on { shadow } else { *r + width });
+        }
+        f.params += width;
+        f.required += width;
+        f.regs = shadow + 2;
+        let mut next = vec![];
+        splice::replace(f, |pc, op, out| {
+            if matches!(op, Op::Return { .. }) {
+                for (dst, c) in self.columns.iter().enumerate().filter(|(_, c)| c.written) {
+                    out.push(Op::GetField { dst, on: shadow, name: c.name.clone(), called: false });
+                }
+            }
+            out.push(op);
+            next.resize(next.len() + out.len(), origin[pc]);
+        });
+        let mut prefix = vec![Op::NewObject { dst: shadow, kind: abi::OBJECT, proto: shadow + 1 }];
+        for (src, c) in self.columns.iter().enumerate() {
+            prefix.push(Op::DefineField { on: shadow, name: c.name.clone(), src });
+        }
+        let start = prefix.len();
+        let places: Vec<_> = (0..=f.code.len()).map(|pc| pc + start).collect();
+        fit::moved(f, &places);
+        let at = f.code[0].at;
+        f.code.splice(..0, prefix.into_iter().map(|op| Inst { op, at, rules: None }));
+        *origin = vec![usize::MAX; start];
+        origin.extend(next);
     }
 }
 
@@ -192,18 +277,34 @@ pub(crate) fn project_entry(m: &Module, id: FuncId, ends: &Ends, clean: &Clean) 
         || t.generator || t.asynchronous || t.variadic || t.elsewhere || t.collects_named || t.marks_missing
         || original.only_named != 0 || original.frame_handler.is_some()
         || m.init.contains(&id) || rules.has(Rules::FIELD_ROLES) || rules.has(Rules::NIL_REMOVES)
-        || !original.code.iter().any(|i| matches!(i.op, Op::Instance { .. }))
         || original.code.iter().any(|i| i.rules.is_some_and(|r| r != rules) || matches!(i.op, Op::Enter { .. } | Op::NewTarget { .. })) { return None; }
+    let creates = original.code.iter().any(|i| matches!(i.op, Op::Instance { .. }));
+    if !creates {
+        let mut last = None;
+        if !original.code.iter().enumerate().any(|(pc, i)| {
+            if matches!(i.op, Op::HasAccessor { on, .. } | Op::GetField { on, called: true, .. } if on < original.params) {
+                last = Some(pc);
+            }
+            i.op.target().is_some_and(|to| last.is_some_and(|at| to <= at))
+        }) { return None; }
+    }
     let plans = initialization::plans(m, original, ends, clean);
-    if plans.is_empty() || plans.len() > MOST { return None; }
+    if creates && (plans.is_empty() || plans.len() > MOST) { return None; }
     let mut f = original.clone();
-    let origin = project(&mut f, &plans);
-    let reached = prune::reachable(&f).ok()?;
+    let mut origin = project(&mut f, &plans);
+    let mut reached = prune::reachable(&f).ok()?;
     if !f.code.iter().enumerate().any(|(pc, i)| reached[pc] && matches!(i.op, Op::Return { .. })) { return None; }
     for (pc, i) in f.code.iter_mut().enumerate() { if !reached[pc] { i.op = Op::Nop; } }
-    let paths = Paths::new(&f, &reached);
     let mut guards = Guards::default();
     let mut births = BTreeMap::new();
+    if !creates {
+        let receiver = Receiver::of(&f, &origin)?;
+        receiver.stage(&mut f, &mut origin);
+        guards.receiver = Some(receiver);
+        births.insert(0, 0);
+        reached = prune::reachable(&f).ok()?;
+    }
+    let paths = Paths::new(&f, &reached);
     let mut producers = BTreeMap::new();
     // The projected proto operand is only a placeholder. It is never
     // inspected, and the final check rejects any remaining NewObject.
@@ -211,6 +312,7 @@ pub(crate) fn project_entry(m: &Module, id: FuncId, ends: &Ends, clean: &Clean) 
     f.regs += 1;
     for pc in 0..f.code.len() {
         let Op::NewObject { proto, .. } = f.code[pc].op else { continue };
+        if !creates { continue; }
         let p = &plans[&origin[pc]];
         let Start::New { asks } = p.start else { return None };
         let class = match paths.from(&f, pc, proto)? {
@@ -261,11 +363,12 @@ pub(crate) fn project_entry(m: &Module, id: FuncId, ends: &Ends, clean: &Clean) 
         let h = states[at].as_ref()?.get(&on)?;
         if h.other || !m.functions.get(function)?.traits.method { return None; }
         for site in &h.sites {
-            let birth = *births.get(site)?;
-            guards.member(original, Member { birth, pc: origin[at], function })?;
+            let layout = *births.get(site)?;
+            guards.member(original, Member { layout, pc: origin[at], function })?;
         }
         f.code[pc].op = Op::Const { dst, value: Const::Bool(true) };
     }
+    if !creates && guards.members.is_empty() { return None; }
     erase(f, producers)?;
     f.param_types.clear();
     f.expects.clear();
@@ -286,6 +389,14 @@ pub(crate) fn project_entry(m: &Module, id: FuncId, ends: &Ends, clean: &Clean) 
     rewrite(&mut code.functions[0], written, regs);
     let f = &code.functions[0];
     if f.code.iter().any(|i| !ordinary(&i.op)) { return None; }
-    opt::function(&mut code, 0).ok()?;
+    if guards.receiver.is_none() {
+        opt::function(&mut code, 0).ok()?;
+    } else {
+        // The extra results are not operands of the original Return.
+        // Do not let dead-store removal discard their final definitions.
+        let f = &mut code.functions[0];
+        let reached = prune::reachable(f).ok()?;
+        prune::function(f, &reached);
+    }
     Some(Projection { code, guards, inputs })
 }

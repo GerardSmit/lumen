@@ -939,7 +939,10 @@ impl Lower<'_, '_, '_> {
         let guard = self.all(&tests);
         self.b.brif(guard, quick, &[], slow, &[]);
         self.b.switch_to_block(quick);
-        if let Some(guards) = &site.instances { self.check_instances(guards, slow)?; }
+        let columns = match &site.instances {
+            Some(guards) => self.check_instances(guards, slow)?,
+            None => vec![],
+        };
         let (root, children) = if let Some(unit) = site.verify {
             let bits = match function {
                 Some(word) => self.b.load(MemKind::I64, word, abi::BITS_OFFSET as i32),
@@ -958,6 +961,7 @@ impl Lower<'_, '_, '_> {
         #[cfg(target_pointer_width = "64")]
         for guard in &site.library { self.check_library(guard, slow); }
         let mut args = vec![self.int(twin::DEPTH)];
+        args.extend(columns.iter().map(|&(_, number)| number));
         if site.args.iter().any(|a| a.1.borrowed()) || site.inputs.iter().any(|i| i.kind().borrowed()) {
             args.push(self.ctx);
         }
@@ -1006,8 +1010,9 @@ impl Lower<'_, '_, '_> {
         let f = match self.refs.get(&site.id) {
             Some(&f) => f,
             None => {
-                let params = site.args.iter().map(|a| a.1).chain(site.inputs.iter().map(twin::Input::kind));
-                let sig = twin::outer_signature(params, site.result, site.staged.is_some());
+                let params = columns.iter().map(|_| Kind::Num).chain(site.args.iter().map(|a| a.1)).chain(site.inputs.iter().map(twin::Input::kind));
+                let mut sig = twin::outer_signature(params, site.result, site.staged.is_some());
+                sig.results.extend(site.receiver_columns().iter().filter(|c| c.written).map(|_| Type::F64));
                 let f = self.b.func.import_function(sig, site.id);
                 self.refs.insert(site.id, f);
                 f
@@ -1021,6 +1026,18 @@ impl Lower<'_, '_, '_> {
             _ => self.b.jump(deliver, &[]),
         }
         self.b.switch_to_block(deliver);
+        // All exits that retry the body precede this point. Only an entry
+        // with no unpack, materialization or staged cell borrows a receiver.
+        // The owner still lives in the caller, even at a frameless entry.
+        if !columns.is_empty() {
+            let mut next = 1 + usize::from(site.result.ty().is_some());
+            for (c, (slot, _)) in site.receiver_columns().iter().zip(columns) {
+                if c.written {
+                    self.b.store(MemKind::F64, slot, out[next], abi::BITS_OFFSET as i32);
+                    next += 1;
+                }
+            }
+        }
         if let Some(unpack) = &site.unpack {
             let failed = trial.ok_or("a projection without a way back")?.0;
             // The caller can compute between field reads. Guard every

@@ -18,14 +18,49 @@ enum Input {
 }
 
 impl Lower<'_, '_, '_> {
-    /// Validate the complete private computation before entering the numeric
-    /// leaf. The first birth checks the live counter. There is no guest code,
+    /// Validate the complete computation before entering the numeric leaf.
+    /// The first layout checks the live counter. There is no guest code,
     /// allocation, release or cache refill between any of these reads or in
     /// the leaf. No address from a cache is passed to the leaf.
-    pub(super) fn check_instances(&mut self, guards: &Guards, miss: Block) -> Result<(), String> {
+    pub(super) fn check_instances(&mut self, guards: &Guards, miss: Block) -> Result<Vec<(Value, Value)>, String> {
         let stack = self.b.load(MemKind::I64, self.ctx, 0);
         let mut layouts = Vec::with_capacity(guards.births.len());
+        let mut columns = vec![];
         let mut now = None;
+        if let Some(receiver) = &guards.receiver {
+            let word = borrowed::word(&mut self.b, self.base, receiver.on as u32);
+            let view = borrowed::view(&mut self.b, word, miss);
+            let zero = self.b.iconst(Type::I64, 0);
+            let shape = self.b.load(MemKind::I64, view, offset_of!(abi::Direct, shape) as i32);
+            let proto = self.b.load(MemKind::I64, view, offset_of!(abi::Direct, proto) as i32);
+            let complete = self.b.icmp(IntCC::Ne, proto, zero);
+            self.b.guard(complete, miss);
+            if guards.members.iter().any(|m| matches!(self.f.code[m.pc].op, Op::HasAccessor { setter: true, .. })) {
+                let grown = self.b.load(MemKind::I64, view, offset_of!(abi::Direct, grown) as i32);
+                let open = self.b.icmp(IntCC::Ne, grown, zero);
+                self.b.guard(open, miss);
+            }
+            // Direct.writes is the same address as slots, or zero for a
+            // frozen, closed or watched receiver. Each replaced word must
+            // already be numeric. This also rejects deleted slots and holes.
+            let at = if receiver.columns.iter().any(|c| c.written) { offset_of!(abi::Direct, writes) } else { offset_of!(abi::Direct, slots) };
+            let slots = self.b.load(MemKind::I64, view, at as i32);
+            let available = self.b.icmp(IntCC::Ne, slots, zero);
+            self.b.guard(available, miss);
+            let fields = borrowed::Fields { shape, slots };
+            let rules = self.build.rule_index(self.rules)?.unwrap_or(0);
+            for c in &receiver.columns {
+                let name = self.build.pool.add(&c.name);
+                let slot = if let Some(key) = abi::ShapeSlots::key(name, u64::from(rules)) {
+                    borrowed::indexed_field(&mut self.b, fields, key, miss)
+                } else {
+                    let site = self.build.field_site(self.unit, c.site);
+                    borrowed::cached_field(&mut self.b, self.ctx, fields, site, miss)
+                };
+                columns.push((slot, borrowed::number(&mut self.b, slot, miss)));
+            }
+            layouts.push((shape, proto, births::changes(&mut self.b, stack)));
+        }
         for birth in &guards.births {
             let word = match birth.class {
                 Source::Argument(r) => borrowed::word(&mut self.b, self.base, r as u32),
@@ -41,8 +76,9 @@ impl Lower<'_, '_, '_> {
             now = Some(e.changes);
         }
         for member in &guards.members {
-            let layout = layouts[member.birth];
-            let word = match &self.f.code[member.pc].op {
+            let layout = layouts[member.layout];
+            let f = self.f;
+            let word = match &f.code[member.pc].op {
                 Op::HasAccessor { name, setter, .. } => {
                     let (shape, proto, changes) = layout;
                     let bit = if *setter { abi::Lookup::STORES } else { 0 };
@@ -52,8 +88,8 @@ impl Lower<'_, '_, '_> {
                     let rules = self.b.iconst(Type::I64, i64::from(rules));
                     let record = found::probe_in(&mut self.b, stack, rules, shape, name, bit, miss);
                     found::accessor_kind(&mut self.b, record, *setter, miss);
-                    // t_image accepts only a growing, open table. No operation
-                    // of the scalar copy can close it or add another field.
+                    // A fresh table is open by t_image. For a borrowed
+                    // receiver the setter permission was checked above.
                     found::holds_for(&mut self.b, record, proto, changes, miss);
                     let offset = self.b.iconst(Type::I64, offset_of!(abi::Lookup, value) as i64);
                     self.b.binary(Bin::Iadd, record, offset)
@@ -68,7 +104,7 @@ impl Lower<'_, '_, '_> {
             let closure = borrowed::object(&mut self.b, word, miss);
             self.check_callee(closure, member.function as u32, miss)?;
         }
-        Ok(())
+        Ok(columns)
     }
 
     pub(super) fn initialize_fields(&mut self, p: &Initialization, promoted: &[(u32, Kind, Value)]) -> Result<(), String> {
