@@ -1197,6 +1197,33 @@ fn a_fractional_term_falls_back_to_the_original_sum() {
 }
 
 #[test]
+fn a_mixed_join_can_take_the_low_word_on_the_incoming_edge_only() {
+    for keep in [false, true] {
+        let f = build(&[I32, I32, F64], &[I32, F64], |b, a| {
+            let [join, through] = [(); 2].map(|_| b.create_block());
+            let both = b.append_block_param(join, F64);
+            let value = b.append_block_param(through, F64);
+            let exact = b.convert(ConvOp::FromUint, F64, a[1]);
+            b.brif(a[0], join, &[exact], join, &[a[2]]);
+            b.switch_to_block(join);
+            b.jump(through, &[both]);
+            b.switch_to_block(through);
+            let bits = b.convert(ConvOp::ToInt32Modulo, I32, value);
+            b.ret(&[bits, if keep { value } else { a[2] }]);
+        });
+        let mut out = f.clone();
+        assert_eq!(narrow_params(&mut out), !keep);
+        verify::verify(&out).unwrap();
+        for flag in [0, 1] {
+            for x in [-0., -3.25, 4294967297., f64::INFINITY, f64::NAN] {
+                let args = [flag, u32::MAX as u64, x.to_bits()];
+                assert_eq!(run(&f, &args), run(&out, &args));
+            }
+        }
+    }
+}
+
+#[test]
 fn joined_words_keep_the_sign_of_each_definition() {
     for (seed, unsigned, expected) in [
         (17., false, I32), (17., true, I32), (-1., true, I64),

@@ -1,6 +1,6 @@
 //! A private scalar interface may pass just the bits the callee observes.
 //! Results instead need a proof at every exit, including failure exits.
-use super::{integers, narrow_params, simplify_params, Constants, FastMap};
+use super::{integers, narrow_params, simplify_params, Constants, FastMap, Incoming};
 use crate::ir::*;
 use ConvOp::{FromSint, FromUint, ToInt32Modulo};
 use Type::{F64, I32, I64};
@@ -11,6 +11,44 @@ pub(super) const SIGNED: u8 = 2;
 pub(super) const UNSIGNED: u8 = 4;
 pub(super) const WIDE: u8 = 8;
 pub(super) const FLOAT: u8 = 16;
+
+const LOW: u8 = 1;
+const FULL: u8 = 2;
+
+fn demand(data: &InstData) -> u8 {
+    if matches!(data, InstData::Convert { op: ToInt32Modulo, .. }) { LOW } else { FULL }
+}
+
+/// A forwarding edge observes no bits itself. Propagate what the destination
+/// observes backwards until a whole cycle of parameters agrees.
+pub(super) fn low_only(f: &Function, incoming: &Incoming) -> Vec<bool> {
+    let mut uses = vec![0u8; f.values.len()];
+    let mut pending = Vec::new();
+    let add = |uses: &mut [u8], pending: &mut Vec<Value>, v: Value, need| {
+        let v = f.resolve(v);
+        if f.value_type(v) == F64 && matches!(f.values[v.index()].def, ValueDef::Param(..)) && uses[v.index()] & need != need {
+            uses[v.index()] |= need;
+            pending.push(v);
+        }
+    };
+    for &b in &f.layout {
+        for &i in &f.blocks[b.index()].insts {
+            let data = f.inst(i);
+            // Branch conditions and table indices can only be integers.
+            if matches!(data, InstData::Jump { .. } | InstData::Brif { .. } | InstData::BrTable { .. }) { continue; }
+            data.for_each_arg(|v| add(&mut uses, &mut pending, v, demand(data)));
+        }
+    }
+    while let Some(p) = pending.pop() {
+        let need = uses[p.index()];
+        let ValueDef::Param(b, k) = f.values[p.index()].def else { unreachable!() };
+        for &(t, slot) in incoming.of(b) {
+            let arg = f.inst(t).successors()[slot as usize].args[k as usize];
+            add(&mut uses, &mut pending, arg, need);
+        }
+    }
+    uses.into_iter().map(|u| u == LOW).collect()
+}
 
 pub(super) fn origin(f: &Function, v: Value) -> u8 {
     if let Some(n) = integers::whole_const(f, v) {
@@ -40,7 +78,7 @@ impl Interface {
         for &b in &f.layout {
             for &i in &f.blocks[b.index()].insts {
                 let data = f.inst(i);
-                let demand = if matches!(data, InstData::Convert { op: ToInt32Modulo, .. }) { 1 } else { 2 };
+                let demand = demand(data);
                 data.for_each_arg(|v| {
                     if let ValueDef::Param(block, k) = f.values[v.index()].def {
                         if block == entry { uses[k as usize] |= demand; }
@@ -53,7 +91,7 @@ impl Interface {
                 }
             }
         }
-        let params = uses.iter().enumerate().filter_map(|(k, &u)| (u == 1 && f.sig.params[k] == F64).then_some(k)).collect();
+        let params = uses.iter().enumerate().filter_map(|(k, &u)| (u == LOW && f.sig.params[k] == F64).then_some(k)).collect();
         let results = exits.iter().enumerate().filter_map(|(k, &o)| {
             if o == 0 || o & (FLOAT | WIDE) != 0 || o & SIGNED != 0 && o & UNSIGNED != 0 { return None; }
             Some((k, if o & UNSIGNED == 0 { FromSint } else { FromUint }))

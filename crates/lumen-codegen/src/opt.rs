@@ -1137,13 +1137,17 @@ pub fn narrow_params(func: &mut Function) -> bool {
             }
         }
     }
+    let low = if kinds.iter().any(|&kind| kind & FLOAT != 0 && kind & (SIGNED | UNSIGNED) != 0) {
+        words::low_only(func, &incoming)
+    } else { Vec::new() };
     let mut held = FastMap::default();
     for &b in &work {
         for k in 0..func.blocks[b.index()].params.len() {
             let p = func.blocks[b.index()].params[k];
             let kind = kinds[p.index()];
-            if kind == 0 || kind & FLOAT != 0 { continue; }
-            let wide = kind & WIDE != 0 || kind & SIGNED != 0 && kind & UNSIGNED != 0;
+            let only_word = kind & (SIGNED | UNSIGNED) != 0 && low.get(p.index()) == Some(&true);
+            if kind == 0 || kind & FLOAT != 0 && !only_word { continue; }
+            let wide = !only_word && (kind & WIDE != 0 || kind & SIGNED != 0 && kind & UNSIGNED != 0);
             let ty = if wide { Type::I64 } else { Type::I32 };
             let op = if !wide && kind & UNSIGNED != 0 { FromUint } else { FromSint };
             held.insert(p, (func.append_block_param(b, ty), op));
@@ -1161,8 +1165,22 @@ pub fn narrow_params(func: &mut Function) -> bool {
             let ty = func.value_type(word);
             for &(t, slot) in incoming.of(b) {
                 let v = func.resolve(func.inst(t).successors()[slot as usize].args[k]);
+                let mut convert = |func: &mut Function, op, arg| {
+                    let ext = func.make_inst(InstData::Convert { op, to: ty, arg });
+                    let sources = predecessors.get_or_insert_with(|| func.layout.iter().copied()
+                        .filter_map(|b| Some((func.terminator(b)?, b))).collect::<FastMap<_, _>>());
+                    let block = sources[&t];
+                    let insts = &mut func.blocks[block.index()].insts;
+                    insts.insert(insts.len() - 1, ext);
+                    func.results(ext)[0]
+                };
                 let arg = if let Some(n) = integers::whole_const(func, v) {
                     constants.get(func, ty, n as u64)
+                } else if ty == Type::I32 {
+                    // A wide integer must still round to double first.
+                    held.get(&v).map(|p| p.0).filter(|&w| func.value_type(w) == ty)
+                        .or_else(|| func.i32_roundtrip(v, ConvOp::ToInt32Modulo))
+                        .unwrap_or_else(|| convert(func, ConvOp::ToInt32Modulo, v))
                 } else {
                     let (arg, from) = held.get(&v).copied().unwrap_or_else(|| {
                         let ValueDef::Result(i, 0) = func.values[v.index()].def else { unreachable!() };
@@ -1171,13 +1189,7 @@ pub fn narrow_params(func: &mut Function) -> bool {
                     });
                     if func.value_type(arg) == ty { arg } else {
                         let op = if from == FromUint { ConvOp::Uext } else { ConvOp::Sext };
-                        let ext = func.make_inst(InstData::Convert { op, to: ty, arg });
-                        let sources = predecessors.get_or_insert_with(|| func.layout.iter().copied()
-                            .filter_map(|b| Some((func.terminator(b)?, b))).collect::<FastMap<_, _>>());
-                        let block = sources[&t];
-                        let insts = &mut func.blocks[block.index()].insts;
-                        insts.insert(insts.len() - 1, ext);
-                        func.results(ext)[0]
+                        convert(func, op, arg)
                     }
                 };
                 func.insts[t.index()].successor_mut(slot as usize).args.push(arg);
