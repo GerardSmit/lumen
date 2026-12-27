@@ -867,25 +867,28 @@ impl ClassAlloc {
 
     #[inline(always)]
     unsafe fn raw_realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-        // Within one size class a grow/shrink is free; otherwise allocate-copy-free through
-        // the same class discipline.
+        use crate::classlists::{move_block, resize, Resize};
+        // SAFETY: realloc requires the new layout to be valid with the same alignment.
         let new_layout = unsafe { Layout::from_size_align_unchecked(new_size, layout.align()) };
-        if let (Some(a), Some(b)) = (any_class_of(layout), any_class_of(new_layout)) {
-            if a == b {
-                let c = cache();
-                c.live
-                    .set(c.live.get() + new_size as isize - layout.size() as isize);
-                return ptr;
+        let how = resize(any_class_of(layout), any_class_of(new_layout));
+        let resized = match how {
+            Resize::Keep => ptr,
+            // SAFETY: this layout went unrounded to System and the new one will too.
+            Resize::Backing => unsafe { System.realloc(ptr, layout, new_size) },
+            // SAFETY: both requests go through the class lists with their original layouts.
+            Resize::Move => return unsafe {
+                move_block(ptr, layout, new_layout, |l| self.raw_alloc(l), |p, l| self.raw_dealloc(p, l))
+            },
+        };
+        if !resized.is_null() {
+            let c = cache();
+            let delta = new_size as isize - layout.size() as isize;
+            c.live.set(c.live.get() + delta);
+            if how == Resize::Backing {
+                if c.guard.get() == GUARD_DEAD { note_dead(delta); } else { note(c, delta); }
             }
         }
-        let new_ptr = unsafe { self.raw_alloc(new_layout) };
-        if !new_ptr.is_null() {
-            unsafe {
-                std::ptr::copy_nonoverlapping(ptr, new_ptr, layout.size().min(new_size));
-                self.raw_dealloc(ptr, layout);
-            }
-        }
-        new_ptr
+        resized
     }
 }
 
@@ -1120,6 +1123,29 @@ mod tests {
         assert!(!overflow_final);
         assert_eq!(live_counts_final[category], live_counts_before[category]);
         assert_eq!(live_bytes_final[category], live_bytes_before[category]);
+    }
+
+    #[test]
+    fn uncached_resizes_keep_the_prefix_and_charge_only_the_delta() {
+        std::thread::spawn(|| {
+            let a = ClassAlloc;
+            let old = Layout::from_size_align(2048, 64).unwrap();
+            let new = Layout::from_size_align(4096, 64).unwrap();
+            let before = thread_live_bytes();
+            // SAFETY: each successful request owns one block with the indicated layout.
+            unsafe {
+                let p = a.raw_alloc(old);
+                assert!(!p.is_null());
+                p.write_bytes(73, old.size());
+                let q = a.raw_realloc(p, old, new.size());
+                assert!(!q.is_null());
+                assert_eq!(q.addr() % new.align(), 0);
+                assert_eq!(thread_live_bytes(), before + 4096);
+                assert!(std::slice::from_raw_parts(q, old.size()).iter().all(|&b| b == 73));
+                a.raw_dealloc(q, new);
+            }
+            assert_eq!(thread_live_bytes(), before);
+        }).join().unwrap();
     }
 
     #[test]
