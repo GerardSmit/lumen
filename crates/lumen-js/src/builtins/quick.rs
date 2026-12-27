@@ -738,13 +738,6 @@ fn joined_proof(i: &Interp) -> Option<()> {
     Some(())
 }
 
-/// The elements of a [`usual_array`] without holes.
-#[inline]
-fn elements(b: &Object) -> Option<&[PackedValue]> {
-    let Value::Num(len) = b.props.length_property()?.value() else { return None };
-    b.props.elements_without_holes().filter(|all| all.len() as f64 == len)
-}
-
 /// The position the argument `v` names in `len` elements, `none` when it is not given.
 #[inline]
 fn position(v: Option<&Value>, len: usize, none: usize) -> Option<usize> {
@@ -783,7 +776,7 @@ fn concat(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
     let mut runs: [&[PackedValue]; MOST] = [&[]; MOST];
     for (run, (list, one)) in runs.iter_mut().zip(lists.iter().zip(&single)) {
         *run = match (list, one) {
-            (Some(b), _) => elements(b)?,
+            (Some(b), _) => b.props.full_packed()?,
             (None, Some(v)) => std::slice::from_ref(v),
             (None, None) => break,
         };
@@ -798,7 +791,7 @@ fn join(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
         Some(Value::Str(s)) => s.as_str(),
         _ => return None,
     };
-    let all = elements(&b)?;
+    let all = b.props.full_packed()?;
     let mut out = String::with_capacity(all.len() * (between.len() + 8));
     join_to(i, &mut out, all, between, 0)?;
     out.is_ascii().then(|| Value::from_string(out))
@@ -819,7 +812,7 @@ fn join_to(i: &mut Interp, out: &mut String, all: &[PackedValue], between: &str,
             Value::Undefined | Value::Null => {}
             inner @ Value::Obj(_) if depth < NESTED && joined_usual(i) => {
                 let b = usual_array(i, inner)?;
-                join_to(i, out, elements(&b)?, ",", depth + 1)?;
+                join_to(i, out, b.props.full_packed()?, ",", depth + 1)?;
             }
             _ => return None,
         }

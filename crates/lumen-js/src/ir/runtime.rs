@@ -6,7 +6,7 @@
 //!
 //! An iterator lives in a register as a record that no script can reach: the iterator, its `next`
 //! method and a state (see [`record`]).
-use crate::builtins::array_iterator::{iterator_at, place_of};
+use crate::builtins::array_iterator::{given_at, iterator_at, place_of, plain_element};
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -779,23 +779,31 @@ unsafe extern "C" fn extend_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs:
         append(list, items);
         return 0;
     }
-    if !Gc::ptr_eq(list, from) {
-        let b = from.borrow();
-        let len = b.props.length_property().map(|p| p.value());
-        if let (Some(all), Some(Value::Num(len))) = (b.props.elements_without_holes(), len) {
-            if all.len() as f64 == len {
-                note(all.len());
-                if !ext_ops::append_run(list, all) {
-                    ext_ops::append_to(list, all.iter().map(crate::value::PackedValue::unpack), false);
-                }
-                return 0;
-            }
-        }
+    if extend_array_leaf(list, from, note) == 0 {
+        return 0;
     }
     let Some(items) = i.dense_array_values(from) else { return 1 };
     note(usize::MAX);
     append(list, items);
     0
+}
+
+/// The array part of the spread leaf, after the iteration proof. Use the same copy and
+/// count during warmup: one unknown count would rule out a fixed-size spread for good.
+/// Returns the leaf status (zero on success, one with the destination untouched).
+#[inline]
+fn extend_array_leaf(list: &Gc, from: &Gc, note: impl FnOnce(usize)) -> u32 {
+    if !Gc::ptr_eq(list, from) {
+        let b = from.borrow();
+        if let Some(all) = b.props.full_packed() {
+            note(all.len());
+            if !ext_ops::append_run(list, all) {
+                ext_ops::append_to(list, all.iter().map(crate::value::PackedValue::unpack), false);
+            }
+            return 0;
+        }
+    }
+    1
 }
 
 /// [`code::EXTEND`] with what an iterator has left as an `ExtLeaf`.
@@ -1055,43 +1063,19 @@ fn done(state: &Value) -> bool {
 
 /// The element of `array` at `index` as an Array Iterator finds it, `Some(None)` past the end, or
 /// `None` when user code may have a say in it.
-fn element(array: &Value, index: f64) -> Option<Option<Value>> {
+fn element(array: &Value, index: f64, kind: u8) -> Option<Option<Value>> {
     let Value::Obj(array) = array else { return None };
     let a = array.try_borrow().ok()?;
-    let len = match a.exotic {
-        Exotic::Array if a.ic_plain.get() => a.props.length_property()?.value(),
-        Exotic::Arguments if a.ic_plain.get() => a.props.get("length").filter(|p| !p.accessor())?.value(),
+    match a.exotic {
         Exotic::SplitView => {
             let Callable::SplitView(view) = &a.call else { return None };
-            return Some(view.get(index as usize));
+            Some(view.get(index as usize))
         }
         Exotic::None => {
             let len = crate::builtins::typedarray::win_len(array)?;
-            return Some(if index < len as f64 { Some(crate::builtins::typedarray::win_get(array, index as usize)?) } else { None });
+            Some(if index < len as f64 { Some(crate::builtins::typedarray::win_get(array, index as usize)?) } else { None })
         }
-        _ => return None,
-    };
-    let Value::Num(len) = len else { return None };
-    if len < 0.0 || len.fract() != 0.0 {
-        return None;
-    }
-    if index >= len {
-        return Some(None);
-    }
-    let e = a.props.get_index(index as u32)?;
-    if e.accessor() {
-        return None;
-    }
-    Some(Some(e.value())).filter(|v| !matches!(v, Some(Value::Empty)))
-}
-
-/// What the step of an array iterator of this kind gives at `place`, where `v` is.
-#[inline(always)]
-fn given_at(i: &Interp, place: f64, v: Value, kind: u8) -> Value {
-    match kind {
-        0 => v,
-        1 => Value::Num(place),
-        _ => i.make_array_iter([Value::Num(place), v].into_iter()),
+        _ => plain_element(&a, index, kind),
     }
 }
 
@@ -1140,7 +1124,7 @@ pub(crate) fn next_fast(i: &Interp, iterator: &Value, position: &mut Value) -> O
         return Some(step.map(|(character, _)| character));
     }
     let (place, kind) = place_of(index);
-    let value = element(iterator, place)?;
+    let value = element(iterator, place, kind)?;
     *position = match value {
         Some(_) => Value::Num(index + 1.0),
         None => Value::Bool(true),
@@ -1292,8 +1276,7 @@ fn rest(i: &Interp, list: &Gc, iterator: &Value, position: &mut Value) -> bool {
         Value::Num(at) if at >= 0.0 && at.fract() == 0.0 => {
             let from = iterator.as_obj().filter(|from| !Gc::ptr_eq(from, list));
             if let Some(b) = from.and_then(|from| from.try_borrow().ok()).filter(|b| matches!(b.exotic, Exotic::Array) && b.ic_plain.get()) {
-                let len = b.props.length_property().and_then(|p| p.num_value());
-                let all = b.props.elements_without_holes().filter(|all| len == Some(all.len() as f64));
+                let all = b.props.full_packed();
                 if all.is_some_and(|all| ext_ops::append_run(list, all.get(at as usize..).unwrap_or(&[]))) {
                     *position = Value::Bool(true);
                     return true;
@@ -1823,10 +1806,18 @@ pub(crate) fn run(l: &mut JsLang, th: &mut Thread<JsLang>, cx: &ExtCtx<'_, JsLan
                     ext_ops::append_one(&list, v);
                 }
             } else {
+                let note = |_n: usize| {
+                    #[cfg(feature = "jit")]
+                    cx.proto.jit.note_count(cx.pc + cx.insn.len as usize - 1, _n);
+                };
+                if let Value::Obj(o) = &from {
+                    if crate::bytecode::iter_fast::array_ok(&l.0, o) && extend_array_leaf(&list, o, note) == 0 {
+                        return Ok(ExtFlow::Next);
+                    }
+                }
                 let all = l.0.iterate(&from);
                 let all = l.lift(all)?;
-                #[cfg(feature = "jit")]
-                cx.proto.jit.note_count(cx.pc + cx.insn.len as usize - 1, usize::MAX);
+                note(usize::MAX);
                 append(&list, all);
             }
         }

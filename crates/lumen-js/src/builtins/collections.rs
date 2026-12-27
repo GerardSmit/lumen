@@ -205,7 +205,7 @@ unsafe extern "C" fn word_push(lang: *mut u8, this: u64, v: u64, _: u64) -> u64 
 unsafe extern "C" fn words_push(lang: *mut u8, this: u64, args: *const u64, n: usize) -> u64 {
     let i = &mut (*(lang as *mut crate::bytecode::shared::JsLang)).0;
     let args = std::slice::from_raw_parts(args, n).iter().map(|&v| Value::clone(&borrowed(v)));
-    kept_word(super::push_all_dense(i, &borrowed(this), args))
+    kept_word(borrowed(this).as_obj().and_then(|o| super::push_all_dense(i, o, args)))
 }
 
 /// `SequenceSpec::given` of arrays.

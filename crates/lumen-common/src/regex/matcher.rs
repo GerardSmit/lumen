@@ -1324,3 +1324,19 @@ impl Regex {
         }
     }
 }
+
+#[test]
+fn large_match_releases_backtracking_storage_before_reuse() {
+    let flags = super::js::Flags::parse("").unwrap();
+    let re = super::js::compile("(a|aa)+$".chars().collect(), &flags).unwrap();
+    let mut memory = Memory::default();
+    let large = alloc::vec![b'a'; 128 * 1024];
+    for input in [large.as_slice(), &b"aa"[..]] {
+        assert!(re
+            .walk(input, input.len(), &ExecOptions::full(0), &mut memory)
+            .unwrap());
+        assert_eq!(&memory.places[..2], &[0, input.len() as u32]);
+        assert!(memory.scratch.bt.capacity() <= SCRATCH_KEEP);
+        assert!(memory.scratch.saved.capacity() <= SCRATCH_KEEP);
+    }
+}

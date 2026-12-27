@@ -11,12 +11,30 @@ pub(super) struct Keying {
     free: bool,
 }
 
+#[cfg(target_pointer_width = "64")]
+enum Binding {
+    Shared,
+    Unchecked(u32),
+    Inherited(u32),
+}
+
 /// Whether a key is a text that is no symbol, hidden name or name of a position.
 pub(super) fn ordinary_name(key: &Value) -> bool {
     let plain = |name: &[u8]| name.first() != Some(&0) && cursor::index_of(name).is_none();
     match Short::of(key.word()) {
         Some(short) => plain(short.bytes()),
         None => key.with_text(|t| !t.symbol && t.buffer.try_flatten() && plain(t.bytes())) == Some(true),
+    }
+}
+
+impl Shape {
+    /// Only the names are immutable. Each object still has to have all its slots set.
+    pub(super) fn ordinary_names(&self) -> bool {
+        self.spreads.get().unwrap_or_else(|| {
+            let ordinary = self.names.iter().all(ordinary_name);
+            self.spreads.set(Some(ordinary));
+            ordinary
+        })
     }
 }
 
@@ -212,8 +230,8 @@ impl Context {
     /// The first probe needs only the word for integer and identity keys. Other keys and
     /// collisions go through the full comparison.
     #[inline(always)]
-    pub(in crate::managed::dynamic) fn t_near_entry<T>(
-        &self, on: &Value, key: &Value, library: bool, read: impl FnOnce(Option<&Value>) -> T,
+    fn t_near_entry<T>(
+        &self, on: &Value, key: &Value, accepts: impl FnOnce(&Table) -> bool, read: impl FnOnce(Option<&Value>) -> T,
     ) -> Option<T> {
         let (tag, bits) = match key.tag() {
             abi::INT => (abi::INT, key.word().bits),
@@ -222,16 +240,7 @@ impl Context {
             _ => return None,
         };
         on.read_table(|t| {
-            if library {
-                #[cfg(target_pointer_width = "64")]
-                {
-                    let token = self.state().library_tokens[0].get();
-                    if t.kind != abi::MAP || token == 0 || t.direct.own_native != token { return None; }
-                }
-                #[cfg(not(target_pointer_width = "64"))]
-                return None;
-            }
-            if t.fixed.is_some() || !self.t_hashes_plainly(t, key) { return None; }
+            if !accepts(t) || t.fixed.is_some() || !self.t_hashes_plainly(t, key) { return None; }
             let entry = match &t.map.0 {
                 Some(map) => map.find_near(|| Some(super::super::arith::mix(bits)), |k| k.tag() == tag && k.word().bits == bits)?,
                 None => None,
@@ -249,7 +258,24 @@ impl Context {
     pub(in crate::managed::dynamic) fn t_quick_entry<T>(
         &self, on: &Value, key: &Value, read: impl FnOnce(Option<&Value>) -> T + Copy,
     ) -> Option<T> {
-        self.t_near_entry(on, key, false, read).or_else(|| self.t_full_entry(on, key, read))
+        self.t_near_entry(on, key, |_| true, read).or_else(|| self.t_full_entry(on, key, read))
+    }
+
+    /// Check the method binding, any hook and the entry in one borrow. After a
+    /// collision go straight to the full lookup.
+    #[inline]
+    pub(in crate::managed::dynamic) fn t_library_entry<T>(
+        &self, on: &Value, key: &Value, kinds: crate::kind::Kinds, hook: Option<Hook>, read: impl FnOnce(Option<&Value>) -> T + Copy,
+    ) -> Option<T> {
+        #[cfg(target_pointer_width = "64")]
+        {
+            let accepts = |t: &Table| matches!(self.t_binding(t, kinds), Some(Binding::Shared))
+                && hook.is_none_or(|h| self.t_known_unhooked(t, h));
+            if let Some(found) = self.t_near_entry(on, key, accepts, read) { return Some(found); }
+        }
+        if !self.t_finds_library(on, kinds) { return None; }
+        let found = self.t_full_entry(on, key, read)?;
+        hook.is_none_or(|h| self.t_no_hook(on, h)).then_some(found)
     }
 
     #[inline(never)]
@@ -264,27 +290,35 @@ impl Context {
         })?)
     }
 
+    #[cfg(target_pointer_width = "64")]
+    #[inline]
+    fn t_binding(&self, t: &Table, kinds: crate::kind::Kinds) -> Option<Binding> {
+        let kind = match t.kind { abi::MAP => abi::ON_MAP, abi::SET => abi::ON_SET, _ => return None };
+        if !kinds.has(kind) { return None; }
+        if !t.proto.is_nil() {
+            let bare = t.linear.is_empty() && t.keys.is_nil() && t.hidden.is_empty() && t.items.is_empty() && !t.scope && !t.opaque;
+            return bare.then_some(Binding::Inherited(t.kind));
+        }
+        let token = self.state().library_tokens[usize::from(t.kind == abi::SET)].get();
+        if token == 0 { return None; }
+        match t.direct.own_native {
+            0 => Some(Binding::Unchecked(token)),
+            own if own == token => Some(Binding::Shared),
+            _ => None,
+        }
+    }
+
     /// Whether `on` is a map or set of `kinds` that finds the methods of the library under all of their names,
     /// as `Context::library_version` proved and the table kept since.
     pub(in crate::managed::dynamic) fn t_finds_library(&self, on: &Value, kinds: crate::kind::Kinds) -> bool {
         #[cfg(target_pointer_width = "64")]
         {
-            let token = |kind: u32| self.state().library_tokens[usize::from(kind == abi::SET)].get();
-            let held = on.read_table(|t| {
-                let kind = match t.kind { abi::MAP => abi::ON_MAP, abi::SET => abi::ON_SET, _ => return None };
-                if !kinds.has(kind) { return None; }
-                if !t.proto.is_nil() {
-                    let bare = t.linear.is_empty() && t.keys.is_nil() && t.hidden.is_empty() && t.items.is_empty() && !t.scope && !t.opaque;
-                    return bare.then_some((0, t.kind));
-                }
-                (token(t.kind) != 0).then_some((token(t.kind), t.direct.own_native))
-            }).flatten();
-            match held {
+            match on.read_table(|t| self.t_binding(t, kinds)).flatten() {
                 // One that inherits, as a weak one does, has no token that others of its kind have.
-                Some((0, kind)) => self.t_unnamed(on) && self.t_inherits_library(on, kind),
+                Some(Binding::Inherited(kind)) => self.t_unnamed(on) && self.t_inherits_library(on, kind),
                 // A new one that nobody looked a method up on, or one that changed as a whole.
-                Some((token, 0)) => self.t_library_token(on) == Some(token),
-                Some((token, own)) => token == own,
+                Some(Binding::Unchecked(token)) => self.t_library_token(on) == Some(token),
+                Some(Binding::Shared) => true,
                 None => false,
             }
         }
@@ -295,13 +329,16 @@ impl Context {
         }
     }
 
+    fn t_known_unhooked(&self, t: &Table, hook: Hook) -> bool {
+        self.state().module.hooks[hook as usize] == abi::NONE
+            || t.proto.is_nil() && t.linear.is_empty()
+                && (!self.rules().has(Rules::PROTOTYPE_FIELD) || t.absent.get() & (1u64 << hook as u32) != 0)
+    }
+
     /// Whether nothing the map or set `on` holds or inherits answers `hook`.
     fn t_no_hook(&self, on: &Value, hook: Hook) -> bool {
         if self.state().module.hooks[hook as usize] == abi::NONE { return true; }
-        let bit = 1u64 << (hook as u32);
-        let known = on.read_table(|t| t.proto.is_nil() && t.linear.is_empty()
-            && (!self.rules().has(Rules::PROTOTYPE_FIELD) || t.absent.get() & bit != 0));
-        known == Some(true) || self.hook(on, hook).is_none()
+        on.read_table(|t| self.t_known_unhooked(t, hook)) == Some(true) || self.hook(on, hook).is_none()
     }
 
     /// [`Context::contains`] for a map or set. None when that has to decide.
@@ -316,6 +353,19 @@ impl Context {
         if !matches!(on.table_kind(), Some(abi::MAP | abi::SET))
             || !self.t_no_hook(on, Hook::SetIndex) || !self.t_no_hook(on, Hook::SetMissing) { return None; }
         self.t_quick_store(on, key, value)
+    }
+
+    /// A shared method and both absent assignment hooks can be checked together.
+    pub(in crate::managed::dynamic) fn t_library_set(
+        &self, on: &Value, key: &Value, value: &Value, kinds: crate::kind::Kinds,
+    ) -> Option<Value> {
+        #[cfg(target_pointer_width = "64")]
+        if on.read_table(|t| matches!(self.t_binding(t, kinds), Some(Binding::Shared))
+            && self.t_known_unhooked(t, Hook::SetIndex) && self.t_known_unhooked(t, Hook::SetMissing)) == Some(true) {
+            return self.t_quick_store(on, key, value);
+        }
+        if !self.t_finds_library(on, kinds) { return None; }
+        self.t_quick_set(on, key, value)
     }
 
     /// [`Context::raw_set`] for a map or set, as [`Context::t_quick_set`].
@@ -417,29 +467,40 @@ impl Context {
     /// The own fields of the object `on` in the order enumeration shows them, when all of them are plain
     /// values under ordinary names: no accessor, hidden field, symbol or name of a position.
     pub(in crate::managed::dynamic) fn t_plain_fields(&self, on: &Value) -> Option<Res<Vec<(Value, Value)>>> {
+        self.t_project_fields(on, |k, v| (k.clone(), v.clone()))
+    }
+
+    /// Copy only what the caller needs from each plain field. The projection runs under the
+    /// table borrow, so it must not allocate a managed value or call the program.
+    pub(in crate::managed::dynamic) fn t_project_fields<T>(
+        &self, on: &Value, pick: impl Fn(&Value, &Value) -> T,
+    ) -> Option<Res<Vec<T>>> {
         let rules = self.rules();
         if !rules.has(Rules::TEXT_KEYS) || !rules.has(Rules::FIELDS_ARE_KEYS) { return None; }
-        on.read_table(|t| {
+        // Only a failed reservation retries, after read_table has released the
+        // payload and before any calls to pick. Some(None) selects the general path.
+        let project = |t: &Table| {
             if t.kind != abi::OBJECT || t.flags & BOXED != 0 || !t.hidden.is_empty() || t.weak != 0
-                || !t.keys.is_nil() || !t.items.is_empty() { return None; }
-            let mut out = Vec::new();
-            if let Err(status) = self.try_storage(|| out.try_reserve_exact(t.entries()).ok()) { return Some(Err(status)); }
+                || !t.keys.is_nil() || !t.items.is_empty() { return Some(None); }
             if let Some(f) = &t.fixed {
-                if !f.shape.grows() || f.slots.len() != f.shape.names.len() { return None; }
-                let known = f.shape.spreads.get();
-                if known == Some(false) { return None; }
+                if !f.shape.grows() || f.slots.len() != f.shape.names.len() || !f.shape.ordinary_names() { return Some(None); }
+            }
+            let mut out = Vec::new();
+            out.try_reserve_exact(t.count() + t.map.len()).ok()?;
+            if let Some(f) = &t.fixed {
                 for (name, v) in f.shape.names.iter().zip(f.slots.iter()) {
-                    if v.tag() == abi::HOLE || known.is_none() && !ordinary_name(name) { return None; }
-                    out.push((name.clone(), v.clone()));
+                    if v.tag() == abi::HOLE { return Some(None); }
+                    out.push(pick(name, v));
                 }
             }
             for e in t.map.iter() {
-                let Prop::Plain(v) = &e.val else { return None };
-                if v.tag() == abi::HOLE || !ordinary_name(&e.key) { return None; }
-                out.push((e.key.clone(), v.clone()));
+                let Prop::Plain(v) = &e.val else { return Some(None) };
+                if v.tag() == abi::HOLE || !ordinary_name(&e.key) { return Some(None); }
+                out.push(pick(&e.key, v));
             }
-            Some(Ok(out))
-        })?
+            Some(Some(out))
+        };
+        self.try_storage(|| on.read_table(&project).unwrap_or(Some(None))).transpose()
     }
 
     /// Whether `key` is a text that no hook, role or wrapped value sees before the own fields of the object `t`.
@@ -537,8 +598,7 @@ impl Context {
                 || !t.keys.is_nil() || !t.items.is_empty() || !t.map.is_empty() { return None; }
             let f = t.fixed.as_ref()?;
             if !f.shape.grows() || f.slots.len() != f.shape.names.len() || f.slots.iter().any(|v| v.tag() == abi::HOLE) { return None; }
-            let ordinary = f.shape.spreads.get().unwrap_or_else(|| f.shape.names.iter().all(ordinary_name));
-            ordinary.then(|| f.shape.share())
+            f.shape.ordinary_names().then(|| f.shape.share())
         })?
     }
 
@@ -662,6 +722,50 @@ mod tests {
             assert_eq!(run(&set, I::MapHas, all, 3.0), 1);
             assert_eq!(set.read_table(|t| t.direct.own_native), Some(8));
             assert_eq!(run(&Value::num(1.0), I::MapHas, all, 3.0), 0);
+        });
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn bound_reads_and_writes_recheck_methods_and_hooks() {
+        use crate::managed::dynamic::image::tests::with_hooks;
+        use Intrinsic as I;
+        let rules = Rules::NUMERIC_KEYS_UNIFY.with(Rules::PROTOTYPE_FIELD).with(Rules::FIELDS_ARE_KEYS).with(Rules::TEXT_KEYS);
+        let names = ["fetch", "contains", "assign", "missing"];
+        let hooks = [(Hook::Contains, 1), (Hook::SetIndex, 2), (Hook::SetMissing, 3)];
+        with_hooks(rules, &names, &[(abi::ON_MAP, 0, I::MapGet as u32)], &hooks, |ctx| {
+            let kinds = crate::kind::Kinds::of(&[abi::ON_MAP]);
+            let make = || {
+                let on = ctx.new_table(Table::new(abi::MAP)).unwrap();
+                ctx.t_library_token(&on).unwrap();
+                on
+            };
+            let get = |on: &Value, k: &Value| ctx.t_library_entry(on, k, kinds, None, |v| v.and_then(Value::as_index));
+            let edit = |on: &Value, id: I, k: &Value, n| ctx.entry_edit(id as u32, kinds, on, k, &Value::int(n));
+            let map = make();
+            let object = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let mut keys = vec![object, ctx.new_text("a text key").unwrap(), Value::num(2.5)];
+            keys.extend((0..256).map(|i| Value::num(f64::from(i))));
+            for (i, key) in keys.iter().enumerate() {
+                assert_eq!(edit(&map, I::MapHas, key, 0), 1);
+                assert_eq!(edit(&map, I::MapSet, key, i as i64), 1);
+            }
+            for (i, key) in keys.iter().enumerate() {
+                assert_eq!(get(&map, key), Some(Some(i as i64)));
+                assert_eq!(edit(&map, I::MapHas, key, 0), 2);
+            }
+            let key = Value::num(-0.0);
+            for name in 0..names.len() {
+                let on = make();
+                assert_eq!(edit(&on, I::MapSet, &key, 7), 1);
+                assert_eq!(edit(&on, I::MapHas, &key, 0), 2);
+                assert_eq!(get(&on, &Value::int(0)), Some(Some(7)));
+                ctx.raw_set(&on, ctx.constant(name as u32).clone(), Value::int(1)).unwrap();
+                assert_eq!(get(&on, &key), None);
+                assert_eq!(edit(&on, I::MapHas, &key, 0), 0);
+                assert_eq!(edit(&on, I::MapSet, &key, 8), 0);
+                assert_eq!(ctx.raw_get(&on, &key).unwrap().unwrap().as_index(), Some(7));
+            }
         });
     }
 
@@ -883,6 +987,8 @@ mod tests {
             ctx.raw_set(&object, ctx.new_text("7").unwrap(), Value::int(6)).unwrap();
             assert_eq!(names(&object), None);
             assert_eq!(names(&ctx.new_table(Table::new(abi::MAP)).unwrap()), None);
+            assert_eq!(names(&Value::NIL), None);
+            assert_eq!(ctx.pending.get(), 0);
         });
     }
 

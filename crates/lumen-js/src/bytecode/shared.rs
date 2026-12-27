@@ -751,17 +751,15 @@ pub(crate) fn enter_direct(i: &mut Interp, th: &mut JsThread, at: FrameEntry) ->
     }
     // The parameters of code that Lumen IR wrote are no bindings that the object could alias.
     let args_obj = chunk.arguments_slot.map(|_| i.make_compiled_arguments_unaliased(&args[..nargs]));
-    let rest = chunk.rest_slot.is_some();
-    let argv: Vec<Value> = if rest { args[..nargs].to_vec() } else { Vec::new() };
-    for v in &mut args[np.min(nargs)..nargs] {
-        *v = Value::Undefined;
+    // Both reflection and the arguments object have taken their copies. Consume the surplus
+    // arguments before writing either hidden slot, since those slots can overlap the tail.
+    if let Some(s) = chunk.rest_slot {
+        move_rest(i, args, nargs, np, s as usize);
+    } else {
+        args[np.min(nargs)..nargs].fill(Value::Undefined);
     }
-    let slots = &mut args[..ns];
     if let (Some(s), Some(ao)) = (chunk.arguments_slot, args_obj) {
-        slots[s as usize] = Value::Obj(ao);
-    }
-    if rest {
-        chunk.seed_rest(i, slots, &argv);
+        args[s as usize] = Value::Obj(ao);
     }
     args[ns] = this_val;
     i.vm_shared.push_frame(Frame {
@@ -780,15 +778,20 @@ pub(crate) fn enter_direct(i: &mut Interp, th: &mut JsThread, at: FrameEntry) ->
     Ok(())
 }
 
-fn plain_parameters(chunk: &Chunk) -> bool {
-    chunk.arguments_slot.is_none() && chunk.rest_slot.is_none()
+/// The caller has given up these registers. Move their counts straight into the packed array,
+/// leaving undefined even in argument registers beyond the callee's parameter slots.
+#[inline]
+fn move_rest(i: &Interp, regs: &mut [Value], nargs: usize, np: usize, slot: usize) {
+    let tail = &mut regs[np.min(nargs)..nargs];
+    let list = i.make_array_iter(tail.iter_mut().map(std::mem::take));
+    regs[slot] = list;
 }
 
 
 /// [`translate::Data::fn_flags`] of a function's chunk.
 fn fn_flags_of(u: &crate::value::UserCallable, chunk: &Chunk) -> u8 {
     use translate::{FN_ARROW, FN_KNOWN, FN_PLAIN, FN_STRICT};
-    let plain = plain_parameters(chunk);
+    let plain = chunk.arguments_slot.is_none() && chunk.rest_slot.is_none();
     FN_KNOWN
         | if u.func.is_strict { FN_STRICT } else { 0 }
         | if u.func.is_arrow { FN_ARROW } else { 0 }

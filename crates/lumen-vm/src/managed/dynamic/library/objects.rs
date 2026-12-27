@@ -297,21 +297,28 @@ fn tableless(ctx: &Context, v: &Value) -> bool {
 
 /// The own keys that enumeration sees of a value (`mode` 1), the values under them (0) or both (2).
 fn own_items(ctx: &Context, v: &Value, mode: u32) -> Res<Vec<Value>> {
-    if let Some(fields) = ctx.t_plain_fields(v) {
+    if mode == 1 { return own_names(ctx, v).map(|(names, _)| names); }
+    if mode == 0 {
+        if let Some(values) = ctx.t_project_fields(v, |_, v| v.clone()) { return values; }
+    } else if let Some(fields) = ctx.t_plain_fields(v) {
         let fields = fields?;
         let mut out = Vec::new();
         reserve(ctx, &mut out, fields.len())?;
-        // A pair is what an iterator of the fields gives.
-        let pair = if ctx.rules().has(Rules::ITERATOR_RECORDS) { abi::LIST } else { abi::TUPLE };
-        for (key, value) in fields {
-            out.push(match mode {
-                0 => value,
-                1 => key,
-                _ => ctx.new_list(pair, alloc::vec![key, value])?,
-            });
-        }
+        for (key, value) in fields { out.push(ctx.t_whole_pair(key, value)?); }
         return Ok(out);
     }
+    other_items(ctx, v, mode)
+}
+
+/// Plain fields have distinct text keys. An arbitrary iterator can repeat a key.
+fn own_names(ctx: &Context, v: &Value) -> Res<(Vec<Value>, bool)> {
+    match ctx.t_project_fields(v, |k, _| k.clone()) {
+        Some(names) => Ok((names?, true)),
+        None => Ok((other_items(ctx, v, 1)?, false)),
+    }
+}
+
+fn other_items(ctx: &Context, v: &Value, mode: u32) -> Res<Vec<Value>> {
     if !tableless(ctx, v) { return drain(ctx, &ctx.iterate_own(v, mode)?); }
     if v.is_empty() { return ctx.raise_with(abi::TYPE, abi::MSG_NO_OBJECT, Vec::new()); }
     let item = |key: Value, value: Value| -> Res<Value> {
@@ -325,7 +332,11 @@ fn own_items(ctx: &Context, v: &Value, mode: u32) -> Res<Vec<Value>> {
     if is_plain_text(v) {
         let units = ctx.text_units(v);
         reserve(ctx, &mut out, units)?;
-        for i in 0..units { out.push(item(ctx.new_text(&alloc::format!("{i}"))?, ctx.text_at(v, i)?)?); }
+        for i in 0..units {
+            let key = if mode == 0 { Value::NIL } else { ctx.new_text(&alloc::format!("{i}"))? };
+            let value = if mode == 1 { Value::NIL } else { ctx.text_at(v, i)? };
+            out.push(item(key, value)?);
+        }
         return Ok(out);
     }
     let fields = v.with_function(|f| f.fields.clone()).filter(|f| f.table_kind().is_some());
@@ -373,10 +384,16 @@ fn all_keys(ctx: &Context, subject: &Value, marker: &Value) -> Res<Value> {
     for depth in 0..4096 {
         let hidden = depth > 0 && !marker.is_nil() && ctx.raw_get(&current, marker)?.is_some();
         if !hidden {
-            for key in own_items(ctx, &current, 1)? {
-                if out.iter().any(|seen| ctx.identical(seen, &key)) { continue; }
-                reserve(ctx, &mut out, 1)?;
-                out.push(key);
+            let (names, distinct) = own_names(ctx, &current)?;
+            let earlier = out.len();
+            if distinct && earlier == 0 {
+                out = names;
+            } else {
+                for key in names {
+                    let seen = if distinct { &out[..earlier] } else { &out[..] };
+                    if seen.iter().any(|k| ctx.identical(k, &key)) { continue; }
+                    ctx.push(&mut out, key)?;
+                }
             }
         }
         let next = prototype(&current);
@@ -527,6 +544,56 @@ mod tests {
                 check();
             });
         }
+    }
+
+    #[test]
+    fn own_names_are_distinct_but_inherited_names_can_be_shadowed() {
+        with_names(rules(), &["first", "shared name", "last", "marker", "2"], |ctx| {
+            let object = || ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let (child, parent, base) = (object(), object(), object());
+            for (on, names) in [(&child, [0, 1]), (&parent, [1, 2]), (&base, [2, 3])] {
+                for i in names { ctx.raw_set(on, ctx.constant(i).clone(), Value::int(1)).unwrap(); }
+                assert!(own_names(ctx, on).unwrap().1);
+            }
+            ctx.t_set_prototype(&child, parent.clone()).unwrap();
+            ctx.t_set_prototype(&parent, base.clone()).unwrap();
+            let names = |marker: &Value| {
+                let keys = all_keys(ctx, &child, marker).unwrap();
+                snapshot(ctx, &keys).unwrap().iter().map(|k| ctx.display(k, false).unwrap()).collect::<Vec<_>>()
+            };
+            assert_eq!(names(&Value::NIL), ["first", "shared name", "last", "marker"]);
+            assert_eq!(names(ctx.constant(3)), ["first", "shared name", "last"]);
+            // A dictionary key can shadow a longer name stored on a shape.
+            ctx.raw_set(&child, ctx.new_text("new field").unwrap(), Value::int(2)).unwrap();
+            ctx.raw_set(&child, ctx.new_text("shared name").unwrap(), Value::int(3)).unwrap();
+            assert_eq!(names(&Value::NIL), ["first", "shared name", "new field", "last", "marker"]);
+            ctx.t_hide(&child, ctx.constant(1), true).unwrap();
+            ctx.raw_set(&child, ctx.constant(4).clone(), Value::int(4)).unwrap();
+            assert!(!own_names(ctx, &child).unwrap().1);
+            assert_eq!(names(&Value::NIL), ["2", "first", "new field", "shared name", "last", "marker"]);
+        });
+    }
+
+    #[test]
+    fn projected_fields_keep_only_the_requested_owners_and_read_current_slots() {
+        with_names(rules(), &["one", "longer name"], |ctx| {
+            let object = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let value = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let owners = || value.payload().unwrap().strong();
+            for i in 0..2 { ctx.raw_set(&object, ctx.constant(i).clone(), value.clone()).unwrap(); }
+            let before = owners();
+            let keys = own_items(ctx, &object, 1).unwrap();
+            assert_eq!(owners(), before);
+            let values = own_items(ctx, &object, 0).unwrap();
+            assert_eq!(owners(), before + 2);
+            ctx.raw_set(&object, ctx.constant(1).clone(), Value::int(8)).unwrap();
+            assert!(values.iter().all(|v| v.same(&value)));
+            assert_eq!(own_items(ctx, &object, 0).unwrap()[1].as_index(), Some(8));
+            ctx.t_hide(&object, ctx.constant(0), true).unwrap();
+            assert_eq!(own_items(ctx, &object, 1).unwrap().len(), 1);
+            assert_eq!(keys.len(), 2);
+            assert!(ctx.identical(&keys[0], ctx.constant(0)) && ctx.identical(&keys[1], ctx.constant(1)));
+        });
     }
 
     #[test]

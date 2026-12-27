@@ -1,8 +1,9 @@
 //! JSON text, over the shared reader and quoting of `lumen_common::json` (ids 448..=463).
 use super::super::{number, table::Shape, Short};
 use super::*;
-use alloc::{rc::Rc, string::ToString};
+use alloc::rc::Rc;
 use core::cmp::Ordering;
+use lumen_common::integer::IntegerBuffer;
 use lumen_common::json::{self, Constant, Escapes, Number, Quote, Sink, Str};
 use lumen_common::smuggle::{self, Spelling};
 
@@ -35,6 +36,11 @@ fn spelling(units: u32) -> Spelling {
 
 fn text_str(t: &Text) -> Option<&str> {
     t.str().or_else(|| core::str::from_utf8(t.bytes()).ok())
+}
+
+/// JSON callbacks see a decimal position even when the sequence uses numeric keys.
+fn index_name(ctx: &Context, i: usize) -> Res<Value> {
+    ctx.new_spelled(IntegerBuffer::default().signed(i as i64))
 }
 
 /// Calls `f` on the arguments, with the receiver first when the function takes one.
@@ -222,7 +228,7 @@ fn revive(ctx: &Context, f: &Value, holder: &Value, access: &Value, shown: &Valu
     match value.table_kind() {
         Some(abi::LIST | abi::TUPLE) => {
             for i in 0..ctx.length(&value)? {
-                let name = ctx.new_text(&i.to_string())?;
+                let name = index_name(ctx, i)?;
                 revive_child(ctx, f, &value, &index_out(ctx, i), &name, depth)?;
             }
         }
@@ -285,8 +291,6 @@ fn spaces(n: f64) -> String {
 impl Writer<'_> {
     fn has(&self, flag: u32) -> bool { self.flags & flag != 0 }
 
-    fn needs_keys(&self) -> bool { self.replacer.is_some() || self.method.is_some() }
-
     fn check(&self) -> Res<()> {
         if self.out.len() > self.budget { self.ctx.oversized("string length") } else { Ok(()) }
     }
@@ -316,7 +320,9 @@ impl Writer<'_> {
     }
 
     /// The method that gives what to write for the table `value`, when it has one.
-    fn converts(&mut self, value: &Value, name: &Value) -> Res<Option<Value>> {
+    fn converts(&mut self, value: &Value) -> Res<Option<Value>> {
+        let Some(name) = &self.method else { return Ok(None) };
+        if value.table_kind().is_none() { return Ok(None); }
         if self.ctx.t_likeness(value).is_some_and(|like| self.lacks.iter().any(|(known, _)| *known == like)) { return Ok(None); }
         let found = self.ctx.lookup(value, name)?;
         if found.is_none() && self.lacks.len() < KEPT_SHAPES && value.table_kind() == Some(abi::OBJECT) {
@@ -343,18 +349,18 @@ impl Writer<'_> {
 
     fn leave(&mut self) { self.stack.pop(); }
 
-    /// Whether the value produced text. `shown` is the key or position it is found under.
-    fn write(&mut self, holder: &Value, shown: &Value, value: Value, level: usize) -> Res<bool> {
-        let mut value = value;
-        if let Some(name) = self.method.clone() {
-            if value.table_kind().is_some() {
-                if let Some(f) = self.converts(&value, &name)? {
-                    value = call_on(self.ctx, &f, &value, &[shown.clone()])?;
-                }
+    /// Only a conversion method or replacer receives the key. In particular a
+    /// configured method name alone need not turn every array index into text.
+    fn write(&mut self, holder: &Value, key: impl FnOnce(&Context) -> Res<Value>, mut value: Value, level: usize) -> Res<bool> {
+        let method = self.converts(&value)?;
+        if method.is_some() || self.replacer.is_some() {
+            let shown = key(self.ctx)?;
+            if let Some(f) = method {
+                value = call_on(self.ctx, &f, &value, core::slice::from_ref(&shown))?;
             }
-        }
-        if let Some(f) = self.replacer.clone() {
-            value = call_on(self.ctx, &f, holder, &[shown.clone(), value])?;
+            if let Some(f) = &self.replacer {
+                value = call_on(self.ctx, f, holder, &[shown, value])?;
+            }
         }
         self.emit(value, level)
     }
@@ -432,8 +438,7 @@ impl Writer<'_> {
                 self.put(&sep)?;
             }
             self.newline(level + 1)?;
-            let shown = if self.needs_keys() { self.ctx.new_text(&i.to_string())? } else { Value::NIL };
-            if !self.write(value, &shown, item, level + 1)? { self.put("null")?; }
+            if !self.write(value, |ctx| index_name(ctx, i), item, level + 1)? { self.put("null")?; }
         }
         if !empty { self.newline(level)?; }
         self.put("]")?;
@@ -490,8 +495,7 @@ impl Writer<'_> {
                 Some(v) => v,
                 None => member(self.ctx, value, key)?,
             };
-            let shown = if self.needs_keys() { key.clone() } else { Value::NIL };
-            if self.write(value, &shown, inner, level + 1)? { any = true; } else { self.out.truncate(mark); }
+            if self.write(value, |_| Ok(key.clone()), inner, level + 1)? { any = true; } else { self.out.truncate(mark); }
         }
         if any { self.newline(level)?; }
         self.put("}")
@@ -524,8 +528,8 @@ impl Writer<'_> {
             let colon = self.colon.clone();
             self.put(&colon)?;
             let inner = member(self.ctx, value, &key)?;
-            let shown = if !self.needs_keys() { Value::NIL } else if key.is_text() { key.clone() } else { self.ctx.new_spelled(&text)? };
-            if self.write(value, &shown, inner, level + 1)? { any = true; } else { self.out.truncate(mark); }
+            let shown = |ctx: &Context| if key.is_text() { Ok(key.clone()) } else { ctx.new_spelled(&text) };
+            if self.write(value, shown, inner, level + 1)? { any = true; } else { self.out.truncate(mark); }
         }
         if any { self.newline(level)?; }
         self.put("}")?;
@@ -599,13 +603,13 @@ fn stringify(ctx: &Context, args: &[Value]) -> Res<Value> {
         stack: Vec::new(), lacks: Vec::new(),
     };
     let value = arg(args, 0);
-    let root = if writer.needs_keys() { ctx.new_text("")? } else { Value::NIL };
     let wrote = if writer.replacer.is_some() {
+        let root = ctx.new_text("")?;
         let holder = record(ctx)?;
         ctx.raw_set(&holder, root.clone(), value.clone())?;
-        writer.write(&holder, &root, value, 0)?
+        writer.write(&holder, |_| Ok(root), value, 0)?
     } else {
-        writer.write(&Value::NIL, &root, value, 0)?
+        writer.write(&Value::NIL, |ctx| ctx.new_text(""), value, 0)?
     };
     if !wrote { return Ok(Value::NIL); }
     ctx.new_spelled(&writer.out)
@@ -646,6 +650,30 @@ mod tests {
                 (r#"{"id":1,"name":2,"id":3}"#, r#"{"id":3,"name":2}"#), ("{}", "{}"),
                 (r#"{"id":1,"5":2,"1":3}"#, r#"{"1":3,"5":2,"id":1}"#),
             ] { assert_eq!(write(&read(from)), to); }
+        });
+    }
+
+    #[test]
+    fn callbacks_receive_root_names_and_decimal_array_positions() {
+        crate::managed::dynamic::image::tests::with_names(rules(), &["convert", "child"], |ctx| {
+            let upper = Value::plain(Word::native(Intrinsic::TextUpper as u32));
+            let converted = record(ctx).unwrap();
+            ctx.raw_set(&converted, ctx.constant(0).clone(), upper.clone()).unwrap();
+            let write = |v: &Value, replacer: &Value, flags| {
+                let args = [v.clone(), replacer.clone(), Value::NIL, Value::int(i64::from(flags)), Value::NIL, ctx.constant(0).clone()];
+                ctx.display(&stringify(ctx, &args).unwrap(), false).unwrap()
+            };
+            let flags = abi::JSON_DEFAULT_WRITE;
+            assert_eq!(write(&converted, &Value::NIL, flags), "\"\"");
+            assert_eq!(write(&Value::int(42), &upper, flags), "\"\"");
+            let object = record(ctx).unwrap();
+            ctx.raw_set(&object, ctx.constant(1).clone(), converted.clone()).unwrap();
+            let mut items: Vec<_> = (0..10).map(Value::int).collect();
+            items.extend([converted, object, Value::NULL]);
+            let list = sequence(ctx, items).unwrap();
+            for bits in [flags, flags | abi::JSON_SORT_KEYS] {
+                assert_eq!(write(&list, &Value::NIL, bits), r#"[0,1,2,3,4,5,6,7,8,9,"10",{"child":"CHILD"},null]"#);
+            }
         });
     }
 

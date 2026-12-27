@@ -869,6 +869,37 @@ fn coroutines_yield_from_compiled_frames_through_the_interpreter() {
     }
 }
 
+/// The bytecode has no calls, but an addition can reenter the VM on the same thread.
+#[test]
+fn yielding_leaf_can_call_from_a_slow_operation() {
+    let mut t = toy(JitMode::Eager);
+    let mut plus = Builder::<Toy>::new("plus", 2, false);
+    let ten = plus.konst(num(10.0));
+    plus.abc(Op::AddK, 2, 1, ten as u8);
+    plus.abc(Op::Return, 2, 2, 0);
+    let receiver = table(&[]);
+    if let Value::Table(r) = &receiver {
+        r.borrow_mut().map.insert("add".into(), func(build(plus)));
+    }
+
+    let mut b = Builder::<Toy>::new("send", 0, false);
+    let one = b.konst(num(1.0));
+    b.load_int(0, 0).unwrap();
+    for _ in 0..2 {
+        b.abc(Op::Yield, 0, 2, 2);
+        b.abc(Op::AddK, 0, 0, one as u8);
+    }
+    b.abc(Op::Return, 0, 2, 0);
+    let g = func(build(b));
+    assert!(jit::compile_now(&mut t, &proto_of(&g)));
+    for (first, want) in [(num(3.0), 4.0), (receiver, 11.0), (num(7.0), 8.0)] {
+        let mut co = coroutine(&mut t, g.clone(), &[]).unwrap();
+        assert!(matches!(co.resume(&mut t, Resume::Next(Value::Nil)), Suspend::Yield(v) if v == num(0.0)));
+        assert!(matches!(co.resume(&mut t, Resume::Next(first)), Suspend::Yield(v) if v == num(want)));
+        assert!(matches!(co.resume(&mut t, Resume::Next(num(20.0))), Suspend::Done(v) if v == num(21.0)));
+    }
+}
+
 fn describe(s: Suspend<Value>) -> String {
     match s {
         Suspend::Yield(v) => format!("yield {v:?}"),
