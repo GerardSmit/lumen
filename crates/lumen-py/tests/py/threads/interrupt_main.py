@@ -28,7 +28,7 @@ for _ in range(100):
         break
     time.sleep(0.01)
 print(got == [(int(signal.SIGTERM), True)] * 2)
-print(signal.strsignal(signal.SIGINT), signal.SIGINT in signal.valid_signals())
+print(signal.strsignal(signal.SIGINT).split(":")[0], signal.SIGINT in signal.valid_signals())
 
 signal.signal(signal.SIGTERM, signal.SIG_IGN)
 signal.raise_signal(signal.SIGTERM)

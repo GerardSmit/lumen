@@ -545,9 +545,10 @@ impl Platform for StdPlatform {
     }
 
     fn executable(&self) -> String {
-        // Scripts that may start processes start `sys.executable`.
+        // Scripts that may start processes start `sys.executable`. Others see a path too, as programs
+        // make it absolute and there may be no current folder to do that with.
         if !self.sees_system() && !self.caps().contains(Caps::PROCESS) {
-            return "lumen-py".to_string();
+            return if cfg!(windows) { "lumen-py" } else { "/lumen-py" }.to_string();
         }
         std::env::current_exe().map_or_else(
             |_| "lumen-py".to_string(),
