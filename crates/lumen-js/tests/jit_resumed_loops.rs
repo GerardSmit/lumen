@@ -140,6 +140,14 @@ fn a_cleared_variable_is_no_object() {
     }
 }
 
+#[test]
+fn unlike_returns_stay_distinct_through_the_callers_tests() {
+    check(
+        include_str!("fixtures/iteration/records.js"),
+        "10000|2|1|false|value,done|true|done|1|2|2|1,2,3|11|3|0",
+    );
+}
+
 /// Objects that a loop makes, keeps and compares, also where one takes the memory of the last.
 #[test]
 fn objects_of_a_loop_keep_their_identity() {

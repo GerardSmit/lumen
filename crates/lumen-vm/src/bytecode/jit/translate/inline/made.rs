@@ -230,7 +230,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     }
 
     /// The call `site` of the unmade function `f`.
-    pub(super) fn made_call(&mut self, s: &mut State, f: usize, recv: Option<Iv>, args: Vec<Iv>, site: Site<'_, L>, budget: &mut usize) -> Option<Iv> {
+    pub(super) fn made_call(&mut self, s: &mut State, f: usize, recv: Option<Iv>, args: Vec<Iv>, site: Site<'_, L>, budget: &mut usize) -> Option<Answer> {
         let depth = site.up.depth + 1;
         let within = if self.calls(site.up) { Within::Points } else { Within::Stretch };
         let e = self.enter_made(f, (depth, within), args.len(), budget)?;
@@ -254,13 +254,24 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         }
     }
 
-    /// What `inner` returns, run from `s`, which then has its effects too.
-    pub(super) fn descend(&mut self, inner: &Body<'_, L>, s: &mut State, budget: &mut usize) -> Option<Iv> {
+    /// Run `inner` from `s`. For one answer, put its effects in `s`. For two
+    /// unlike records, keep the separate effects until the caller reads them.
+    pub(super) fn descend(&mut self, inner: &Body<'_, L>, s: &mut State, budget: &mut usize) -> Option<Answer> {
         let env = std::mem::replace(&mut s.env, vec![Slot::Entry; inner.q.max_stack as usize]);
         self.enter_lists(inner, &mut s.env);
-        let (v, after) = self.walk(inner, s.clone(), budget)?;
+        let rets = self.run(inner, s.clone(), budget);
+        if self.stretch.on && inner.site.as_ref().is_some_and(|site| {
+            site.up.itself() && site.want == 1 && site.fills.is_none() && self.unlike_records(&rets, 0).is_some_and(|rs| {
+                let q = site.up.q;
+                q.insn(site.pc + site.len).is_some_and(|i| i.b() == site.a && self.projection(q, &i, rs))
+            })
+        }) {
+            s.env = env;
+            return Some(Answer::Apart(rets));
+        }
+        let (v, after) = self.join_returns(inner, rets)?;
         *s = State { env, ..after };
-        Some(v)
+        Some(Answer::One(v))
     }
 
     /// Store `v`, of any kind, over the element `index` of the ordinary list `obj` for the
@@ -1616,7 +1627,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             ways: e.only,
         };
         let mut after = s.clone();
-        let v = self.descend(&inner, &mut after, budget)?;
+        let v = self.descend(&inner, &mut after, budget)?.one()?;
         let kept = after.cells.iter().zip(&s.cells).all(|(x, y)| match (x, y) {
             (Slot::Val(x), Slot::Val(y)) => x.same(*y),
             (Slot::Unknown, Slot::Unknown) => true,

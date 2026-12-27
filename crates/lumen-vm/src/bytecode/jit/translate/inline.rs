@@ -437,6 +437,22 @@ impl<L: Lang> Clone for FieldAt<L> {
 
 impl<L: Lang> Copy for FieldAt<L> {}
 
+/// A call run in place usually has one result. When a caller immediately
+/// examines records of different kinds, let it do that on each return path.
+enum Answer {
+    One(Iv),
+    Apart(Vec<(Block, State)>),
+}
+
+impl Answer {
+    fn one(self) -> Option<Iv> {
+        match self {
+            Self::One(v) => Some(v),
+            Self::Apart(_) => None,
+        }
+    }
+}
+
 /// Where evaluation goes after an instruction.
 enum Flow {
     Next,
@@ -1031,6 +1047,10 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     /// with the builder in the block where they meet; `None` when every way bails.
     fn walk(&mut self, body: &Body<'_, L>, entry: State, budget: &mut usize) -> Option<(Iv, State)> {
         let rets = self.run(body, entry, budget);
+        self.join_returns(body, rets)
+    }
+
+    fn join_returns(&mut self, body: &Body<'_, L>, rets: Vec<(Block, State)>) -> Option<(Iv, State)> {
         if rets.is_empty() {
             return None;
         }
@@ -1048,6 +1068,40 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     /// its state. The ways out of a stretch go on in the function's code (`Tr::leave`).
     fn run(&mut self, body: &Body<'_, L>, entry: State, budget: &mut usize) -> Vec<(Block, State)> {
         self.region(body, body.own.unwrap_or((0, usize::MAX)), None, entry, budget).rets
+    }
+
+    /// A join here would have to materialize the records in register `r`.
+    fn unlike_records(&self, pair: &[(Block, State)], r: usize) -> Option<[usize; 2]> {
+        let [(_, a), (_, b)] = pair else { return None };
+        let record = |s: &State| {
+            let Slot::Val(v) = s.at(r) else { return None };
+            let Iv::Rec(k) = s.now(v)? else { return None };
+            Some(k)
+        };
+        let (x, y) = (record(a)?, record(b)?);
+        (!self.stretch.one_kind(x, y)).then_some([x, y])
+    }
+
+    fn projection(&self, q: &Frozen<L>, i: &crate::bytecode::Insn, records: [usize; 2]) -> bool {
+        match i.op() {
+            Some(Op::IsKind | Op::Move) => true,
+            Some(Op::GetField) => records.iter().all(|&r| self.stretch.records[r].of.field(q.names(i.k())).is_some()),
+            _ => false,
+        }
+    }
+
+    /// Keep a projection or a known test on each way into it. In particular a
+    /// kind check can lead to a test of a field that tells two records apart.
+    fn projects(&self, q: &Frozen<L>, at: usize, pair: &[(Block, State)]) -> bool {
+        let Some(i) = q.insn(at) else { return false };
+        match i.op() {
+            Some(Op::GetField | Op::IsKind | Op::Move) => self.unlike_records(pair, i.b()).is_some_and(|rs| self.projection(q, &i, rs)),
+            Some(Op::JumpIf | Op::JumpIfNot) => {
+                let known = |s: &State| matches!(s.at(i.a()), Slot::Val(Iv::Bool(v)) if self.fb.func.const_bits(v).is_some());
+                pair.iter().all(|(_, s)| known(s)) && (0..pair[0].1.env.len()).any(|r| self.unlike_records(pair, r).is_some())
+            }
+            _ => false,
+        }
     }
 
     /// Evaluate the instructions `first..end` of `body` from `entry`, the state before the first, which
@@ -1103,6 +1157,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 }
                 continue;
             }
+            let mut apart = false;
             let state = match cur.take().and_then(|s| self.ready(body, s, at)) {
                 Some(s) if edges.is_empty() => Some(s),
                 fall => {
@@ -1110,6 +1165,16 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                         let b = self.fb.create_block();
                         self.fb.jump(b, &[]);
                         edges.insert(0, (b, s));
+                    }
+                    // Queue the second edge here and the first one's successor
+                    // at its own pc. Never duplicate a loop head or spend beyond
+                    // the inlining budget.
+                    if edges.len() == 2 && itself && self.stretch.on && !deciding && *budget > 0
+                        && head != Some(at) && !loops.iter().any(|l| l.0 == at) && self.projects(q, at, &edges)
+                    {
+                        *budget -= 1;
+                        ways.pending.insert(at, edges.split_off(1));
+                        apart = true;
                     }
                     if edges.is_empty() { None } else { self.merge(body, edges, Some(at)) }
                 }
@@ -1285,7 +1350,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 Some((Flow::Never, ..)) | None => {}
             }
             match on {
-                Some((next, s)) if ways.stays_in(next) => {
+                Some((next, s)) if !apart && ways.stays_in(next) => {
                     cur = Some(s);
                     at = next;
                     continue;
@@ -2988,7 +3053,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             let before = (self.fb.mark(), self.stretch.kept(), s.clone(), *budget);
             let of = site(s);
             match self.made_call(s, f, recv, args.clone(), of, budget) {
-                Some(v) => v,
+                Some(answer) => return self.answered(s, &i, answer),
                 None => {
                     // It is made for the call.
                     let to = q.jit.callee_at(at).filter(|r| self.stretch.fns[f].f == Some(std::ptr::from_ref(*r).cast()))?;
@@ -3100,7 +3165,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             };
             if !self.may_call(body) || !called_on_words(q, at, nargs, r) {
                 let site = site(s);
-                self.in_place(body, s, at, r, callee, recv, args, Some(site), budget)?
+                let answer = self.in_place(body, s, at, r, callee, recv, args, Some(site), budget)?;
+                return self.answered(s, &i, answer);
             } else {
                 // One in place that keeps failing is called.
                 let alone = self.stretch.wider() || !recv.iter().chain(&args).any(|v| v.unmade()) && runs_long(r) && !(self.on_words.entered && self.gives_constants(r, &args));
@@ -3118,7 +3184,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     v
                 });
                 match placed {
-                    Some(v) => v,
+                    Some(answer) => return self.answered(s, &i, answer),
                     None if !self.takes() => return None,
                     None => return self.call_words(body, s, words::Call { at, i, to: Some(r), callee, sure: false, passes: false, recv, args }),
                 }
@@ -3144,7 +3210,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let object = object.filter(|v| matches!(v, Iv::Rec(_)))?;
         let r = self.known_call(body, at, callee)?.function();
         let site = Site { up: body, env: s.env.clone(), pc: at, len: i.len as usize, a, want: i.c() as i32 - 1, callee, fills: Some(target) };
-        let v = self.in_place(body, s, at, r, callee, Some(object), args, Some(site), budget)?;
+        let v = self.in_place(body, s, at, r, callee, Some(object), args, Some(site), budget)?.one()?;
         let v = self.filled(s, v, object, bail)?;
         self.called(s, i, v)
     }
@@ -3186,6 +3252,20 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             }
         }
         None
+    }
+
+    fn answered(&self, s: &mut State, i: &crate::bytecode::Insn, answer: Answer) -> Option<Flow> {
+        match answer {
+            Answer::One(v) => self.called(s, i, v),
+            Answer::Apart(mut ways) => {
+                for (_, way) in &mut ways {
+                    let Slot::Val(v) = way.env[0] else { return None };
+                    way.env.clone_from(&s.env);
+                    self.called(way, i, v)?;
+                }
+                Some(Flow::Meet(ways))
+            }
+        }
     }
 
     /// Go on behind the call `i`, which gave `v`.
@@ -3323,7 +3403,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     fn in_place(
         &mut self, body: &Body<'_, L>, s: &mut State, at: usize, r: &Frozen<L>, callee: Iv, recv: Option<Iv>, args: Vec<Iv>,
         site: Option<Site<'_, L>>, budget: &mut usize,
-    ) -> Option<Iv> {
+    ) -> Option<Answer> {
         let (q, bail) = (body.q, body.bail.get());
         let (word, mask) = L::JIT_FRAME.and_then(|f| f.inline)?;
         let (mut b, mut twice) = (body, std::ptr::eq(body.q, r));
@@ -3526,7 +3606,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let to = to?;
         if leaf_ways(to, body.depth + 1, Within::Call).as_ref().as_ref().is_ok_and(|ways| ways.words <= *budget) {
             let before = (self.fb.mark(), self.stretch.kept(), s.clone(), *budget);
-            if let Some(v) = self.in_place(body, s, at, to, f, Some(obj), Vec::new(), None, budget) {
+            if let Some(Answer::One(v)) = self.in_place(body, s, at, to, f, Some(obj), Vec::new(), None, budget) {
                 Self::set(s, i.a(), v)?;
                 return Some(Flow::Next);
             }

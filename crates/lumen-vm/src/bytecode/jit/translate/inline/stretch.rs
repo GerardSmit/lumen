@@ -2013,7 +2013,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             callee,
             fills: Some(callee),
         };
-        let v = self.in_place(body, s, fill.call, known.function(), callee, Some(object), args, Some(site), budget)?;
+        let v = self.in_place(body, s, fill.call, known.function(), callee, Some(object), args, Some(site), budget)?.one()?;
         let object = self.filled(s, v, object, bail)?;
         for r in dst + 1..=dst + make.clears as usize {
             Self::set(s, r, Iv::Nil)?;
