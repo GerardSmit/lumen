@@ -264,6 +264,7 @@ lumen_vm::pack_spec! {
             Obj(Gc) = 11 => PACK_OBJ,
         },
         is_handle: |bits| { bits >= PACK_BIGINT },
+        run_tag: PACK_OBJ,
     }
 }
 
@@ -374,6 +375,117 @@ mod packed_value_tests {
             assert!(obj.try_borrow_mut().is_err());
         }
         assert!(obj.try_borrow_mut().is_ok());
+    }
+
+    #[test]
+    fn packed_runs_count_objects_and_mixed_tails_once() {
+        let obj = Object::new(None);
+        let before = Gc::strong_count(&obj);
+        let mut run: Vec<_> = (0..64).map(|_| PackedValue::pack(Value::Obj(obj.clone()))).collect();
+        run[40] = PackedValue::pack(Value::from_string("other".to_string()));
+        run[41] = PackedValue::pack(Value::Num(7.0));
+        let mut copy = props::PackedVec::copies_of(&[&run[..32], &run[32..]]);
+        assert_eq!(Gc::strong_count(&obj), before + 124);
+        drop(run);
+        assert_eq!(Gc::strong_count(&obj), before + 62);
+        assert!(matches!(copy[40].unpack(), Value::Str(s) if s.as_str() == "other"));
+        assert_eq!(copy[41].as_num(), Some(7.0));
+        copy.truncate(8);
+        assert_eq!(Gc::strong_count(&obj), before + 8);
+        drop(copy);
+        assert_eq!(Gc::strong_count(&obj), before);
+    }
+
+    #[test]
+    #[cfg(feature = "jit")]
+    fn spread_only_moves_an_unaliased_temporary_buffer() {
+        let proto = Object::new(None);
+        let item = Object::new(None);
+        let n = heap::ARRAY_BOX_MAX + 12;
+        let mut a = Object::new_array_from_iter(Some(proto.clone()), (0..n).map(|_| Value::Obj(item.clone())));
+        let first = |o: &Gc| o.borrow().props.packed_elements().unwrap().as_ptr();
+        let ptr = first(&a);
+        let alias = a.clone();
+        let copy = Object::spread_packed(&mut a, proto.clone(), true).unwrap();
+        assert_ne!(first(&copy), ptr);
+        assert_eq!(first(&alias), ptr);
+        drop((alias, copy));
+        let weak = Gc::downgrade(&a);
+        let copy = Object::spread_packed(&mut a, proto.clone(), true).unwrap();
+        assert_ne!(first(&copy), ptr);
+        assert_eq!(first(&weak.upgrade().unwrap()), ptr);
+        drop((weak, copy));
+        let copy = Object::spread_packed(&mut a, proto.clone(), false).unwrap();
+        assert_ne!(first(&copy), ptr);
+        drop(copy);
+        let moved = Object::spread_packed(&mut a, proto, true).unwrap();
+        assert_eq!(first(&moved), ptr);
+        assert!(!Gc::ptr_eq(&a, &moved));
+        drop(a);
+        assert_eq!(Gc::strong_count(&item), n + 1);
+        drop(moved);
+        assert_eq!(Gc::strong_count(&item), 1);
+    }
+
+    #[test]
+    fn packed_copies_own_their_references_across_the_inline_limit() {
+        let proto = Object::new(None);
+        let item = Object::new(None);
+        let limit = heap::ARRAY_BOX_MAX;
+        for n in [0, 1, limit, limit + 1] {
+            let source = Object::new_array_from_iter(
+                Some(proto.clone()),
+                (0..n + 2).map(|_| Value::Obj(item.clone())),
+            );
+            let copy = Object::slice_packed(&source.borrow(), 1, n + 1, proto.clone()).unwrap();
+            let joined = {
+                let b = source.borrow();
+                let run = &b.props.packed_elements().unwrap()[1..n + 1];
+                Object::new_array_of_runs(proto.clone(), &[&run[..n / 2], &run[n / 2..]])
+            };
+            drop(source);
+            assert_eq!(Gc::strong_count(&item), 1 + 2 * n);
+            for a in [copy, joined] {
+                let b = a.borrow();
+                assert_eq!(b.props.length_property().unwrap().num_value(), Some(n as f64));
+                let packed = b.props.elems.packed_vec().unwrap();
+                assert_eq!(packed.len(), n);
+                assert_eq!(packed.elsewhere().is_some(), n > limit);
+                assert!(packed.iter().all(|p| matches!(p.unpack(), Value::Obj(o) if Gc::ptr_eq(&o, &item))));
+            }
+            assert_eq!(Gc::strong_count(&item), 1);
+        }
+    }
+
+    #[test]
+    fn splice_allocates_while_its_source_is_borrowed_and_moves_each_owner_once() {
+        let proto = Object::new(None);
+        let item = Object::new(None);
+        for n in 1..=heap::ARRAY_BOX_MAX + 1 {
+            let source = Object::new_array_from_iter(
+                Some(proto.clone()),
+                (0..n).map(|_| Value::Obj(item.clone())),
+            );
+            let removed = {
+                let mut b = source.borrow_mut();
+                let run = b.props.for_splice(n as u32, 0, n).unwrap();
+                let old = run.as_ptr();
+                let insert = std::iter::once_with(|| PackedValue::pack(Value::Obj(source.clone())));
+                let removed = Object::new_spliced_array(proto.clone(), run, 0, n, insert);
+                let moved = removed.borrow().props.packed_elements().unwrap().as_ptr() == old;
+                assert_eq!(moved, n > heap::ARRAY_BOX_MAX);
+                set_data(&removed, "extra", Value::Num(1.0));
+                assert_eq!(Gc::strong_count(&source), 2);
+                assert_eq!(Gc::strong_count(&item), n + 1);
+                run.truncate(0);
+                assert_eq!(Gc::strong_count(&source), 1);
+                removed
+            };
+            drop(source);
+            assert_eq!(Gc::strong_count(&item), n + 1);
+            drop(removed);
+            assert_eq!(Gc::strong_count(&item), 1);
+        }
     }
 
     #[test]
@@ -1517,14 +1629,31 @@ impl Object {
     fn alloc_array_iter(proto: Option<Gc>, values: impl ExactSizeIterator<Item = Value>, room: usize) -> Gc {
         let len = values.len();
         assert!(len <= heap::ARRAY_BOX_MAX);
+        Self::alloc_array_storage(proto, len, Some(room), |slot, slots| unsafe {
+            props::DenseStorage::write_in_box(slot, slots, values)
+        })
+    }
+
+    /// Write the length and sidecar straight into the final box. With no inline room
+    /// requested, the caller already has an external buffer to install.
+    #[inline(always)]
+    fn alloc_array_storage(
+        proto: Option<Gc>,
+        len: usize,
+        room: Option<usize>,
+        fill: impl FnOnce(*mut props::DenseBuffers, usize) -> props::DenseStorage,
+    ) -> Gc {
         let shape = props::array_length_shape();
         with_gc_state(|state| unsafe {
-            let (class, slots) = heap::SlotClass::array_for(room.min(heap::ARRAY_BOX_MAX).max(len));
+            let (class, slots) = match room {
+                Some(n) => heap::SlotClass::array_for(n.min(heap::ARRAY_BOX_MAX).max(len)),
+                None => (heap::SlotClass::Array0, 0),
+            };
             let p = state.heap.alloc(class as usize);
             let named = heap::inline_cells(p);
             named.write(PackedValue::pack(Value::Num(len as f64)));
             named.add(heap::ARRAY_CELLS - 1).cast::<Attributes>().write(Attributes(PROP_WRITABLE));
-            let elems = props::DenseStorage::write_in_box(heap::inline_dense(p), slots, values);
+            let elems = fill(heap::inline_dense(p), slots);
             let props = Props::array_inline_raw(shape, named, (1, heap::ARRAY_CELLS), elems);
             if state.arrays_have(&proto) {
                 props.mark_plain_array();
@@ -1553,30 +1682,14 @@ impl Object {
         if len <= heap::ARRAY_BOX_MAX {
             return Self::alloc_array_iter(proto, values, 0);
         }
-        Self::new_array_parts(
-            proto,
-            Props::array_shell(),
-            len,
-            [array_length(len)],
-            |d, slot, k| unsafe { d.adopt_in_box(slot, k, values) },
-        )
+        let packed: Vec<_> = values.map(PackedValue::pack).collect();
+        Self::new_array_from_packed(proto, props::PackedVec::from(packed))
     }
 
     /// [`Object::new_array_from_iter`] over an owned vector.
     #[inline]
     pub(crate) fn new_array_from_vec(proto: Option<Gc>, values: Vec<Value>) -> Gc {
-        if values.len() <= heap::ARRAY_BOX_MAX {
-            return Self::new_array_from_iter(proto, values.into_iter());
-        }
-        let len = values.len();
-        let packed: Vec<PackedValue> = values.into_iter().map(PackedValue::pack).collect();
-        Self::new_array_parts(
-            proto,
-            Props::array_shell(),
-            len,
-            [array_length(len)],
-            |d, slot, _| unsafe { d.install_in_box(slot, props::PackedVec::from(packed)) },
-        )
+        Self::new_array_from_iter(proto, values.into_iter())
     }
 
     /// An array without elements that is `len` long, with room for the first of them.
@@ -1596,57 +1709,99 @@ impl Object {
         if room <= values.len() {
             return Self::new_array_from_vec(proto, values);
         }
-        let len = values.len();
         let mut packed = Vec::with_capacity(room);
         packed.extend(values.into_iter().map(PackedValue::pack));
-        Self::new_array_parts(
-            proto,
-            Props::array_shell(),
-            room,
-            [array_length(len)],
-            |d, slot, _| unsafe { d.install_in_box(slot, props::PackedVec::from(packed)) },
-        )
+        Self::new_array_from_packed(proto, props::PackedVec::from(packed))
     }
 
     /// A new plain Array holding a copy of `src`'s packed plain elements `start..end`, or `None`
     /// when that run isn't all plain data elements in packed storage.
     pub(crate) fn slice_packed(src: &Object, start: usize, end: usize, proto: Gc) -> Option<Gc> {
         if end.saturating_sub(start) <= heap::ARRAY_BOX_MAX {
-            let run = src.props.packed_elements()?.get(start..end)?;
-            let whole = !run.iter().any(PackedValue::is_hole);
-            return whole.then(|| Self::new_array_from_iter(Some(proto), run.iter().map(PackedValue::unpack)));
+            let all = src.props.elems.packed_vec()?;
+            let run = all.get(start..end)?;
+            let whole = all.known_plain() || !run.iter().any(PackedValue::is_hole);
+            return whole.then(|| Self::new_array_of_runs(proto, &[run]));
         }
         let run = src.props.clone_packed_run(start, end)?;
         Some(Self::new_array_from_packed(Some(proto), run))
     }
 
-    /// A new plain Array of copies of the elements of `runs`, one run behind the other. None is a hole.
+    /// Spread an array after the iteration proof. Only the backing store can move:
+    /// the result gets its own header, prototype and property descriptors.
     #[cfg(feature = "jit")]
+    pub(crate) fn spread_packed(from: &mut Gc, proto: Gc, last: bool) -> Option<Gc> {
+        if last {
+            // The caller has the last use of its reference. Exclude outstanding
+            // borrows and other strong or weak handles before taking the buffer.
+            drop(from.try_borrow_mut().ok()?);
+            if let Some(cell) = Gc::get_mut(from) {
+                let src = cell.get_mut();
+                let n = src.props.full_packed()?.len();
+                if n > heap::ARRAY_BOX_MAX {
+                    let packed = src.props.elems.packed_mut()?;
+                    if packed.elsewhere().is_some() {
+                        let run = std::mem::take(packed);
+                        return Some(Self::new_array_from_packed(Some(proto), run));
+                    }
+                }
+            }
+        }
+        let b = from.try_borrow().ok()?;
+        let n = b.props.packed_elements()?.len();
+        if b.props.length_property()?.num_value()? != n as f64 {
+            return None;
+        }
+        Self::slice_packed(&b, 0, n, proto)
+    }
+
+    /// A new plain Array of copies of the elements of `runs`, one run behind the other. None is a hole.
     pub(crate) fn new_array_of_runs(proto: Gc, runs: &[&[PackedValue]]) -> Gc {
         let len = runs.iter().map(|run| run.len()).sum::<usize>();
         if len <= heap::ARRAY_BOX_MAX {
-            let mut all = runs.iter().copied().flatten();
-            let values = (0..len).map(|_| all.next().map_or(Value::Undefined, PackedValue::unpack));
-            return Self::new_array_from_iter(Some(proto), values);
+            return Self::alloc_array_storage(Some(proto), len, Some(len), |slot, slots| unsafe {
+                let mut elems = props::DenseStorage::write_packed_in_box(slot, slots, std::iter::empty());
+                let dest = elems.packed_mut().unwrap();
+                for &run in runs {
+                    dest.extend_plain(run);
+                }
+                elems
+            });
         }
         Self::new_array_from_packed(Some(proto), props::PackedVec::copies_of(runs))
     }
 
-    /// A plain Array owning `packed` (plain data elements) as its storage, with no per-element
-    /// conversion: the copy form of [`Object::new_array_from_vec`] for runs cloned straight out
-    /// of another array's packed storage.
+    /// A plain Array taking ownership of an external buffer, including any spare room.
     fn new_array_from_packed(proto: Option<Gc>, packed: props::PackedVec) -> Gc {
-        let len = packed.len();
-        if len <= heap::ARRAY_BOX_MAX {
-            return Self::new_array_from_iter(proto, packed.iter().map(PackedValue::unpack));
+        debug_assert!(packed.elsewhere().is_some());
+        Self::alloc_array_storage(proto, packed.len(), None, |slot, _| unsafe {
+            let mut elems = props::DenseStorage::default();
+            elems.install_in_box(slot, packed);
+            elems
+        })
+    }
+
+    /// Move the removed elements straight into their new array. A large result can take
+    /// over the whole buffer, while a short run goes into the new box's own slots.
+    pub(crate) fn new_spliced_array(
+        proto: Gc,
+        source: &mut props::PackedVec,
+        start: usize,
+        del: usize,
+        items: impl ExactSizeIterator<Item = PackedValue>,
+    ) -> Gc {
+        if del > heap::ARRAY_BOX_MAX {
+            let mut packed = props::PackedVec::default();
+            source.splice_into(start, del, items, &mut packed);
+            return Self::new_array_from_packed(Some(proto), packed);
         }
-        Self::new_array_parts(
-            proto,
-            Props::array_shell(),
-            len,
-            [array_length(len)],
-            |d, slot, _| unsafe { d.install_in_box(slot, packed) },
-        )
+        // Only ARRAY_CELLS belong to names, even in a larger inline class.
+        let mut result = Self::alloc_array_storage(Some(proto), del, Some(del), |slot, room| unsafe {
+            props::DenseStorage::write_in_box(slot, room, std::iter::empty())
+        });
+        let obj = Gc::get_mut(&mut result).unwrap().get_mut();
+        source.splice_into(start, del, items, obj.props.elems.packed_mut().unwrap());
+        result
     }
 
     /// What `exec` of a RegExp gives: an array of the match and its groups, with `index`, `input` and `groups`.
@@ -1691,34 +1846,6 @@ impl Object {
             }));
             Gc::from_raw(p)
         })
-    }
-
-    /// An Array around a shell map (see [`Props::array_shell`]): its named entries (in shape
-    /// order) go into the box's inline slot (more spill to the heap) and `fill` installs its
-    /// `len` elements in the box's sidecar area (followed by the given number of element
-    /// slots), so a small array is one heap block.
-    #[inline(always)]
-    fn new_array_parts<const N: usize>(
-        proto: Option<Gc>,
-        shell: Props,
-        len: usize,
-        named: [Property; N],
-        fill: impl FnOnce(&mut props::DenseStorage, *mut props::DenseBuffers, usize),
-    ) -> Gc {
-        let (class, slots) = heap::SlotClass::array_for(len);
-        let usual = N == 1 && with_gc_state(|state| state.arrays_have(&proto));
-        let obj = Self::alloc_in(proto, shell, Exotic::Array, class);
-        let bx = Gc::as_ptr(&obj) as *mut GcBox;
-        {
-            let mut b = obj.borrow_mut();
-            b.props.entries.extend_exact(named.into_iter());
-            // An array-class box: its sidecar area is unused until now.
-            fill(&mut b.props.elems, heap::inline_dense(bx), slots);
-            if usual {
-                b.props.mark_plain_array();
-            }
-        }
-        obj
     }
 
     /// An object whose small named map copies `template` (descriptors included) into the box's
@@ -2821,10 +2948,4 @@ pub fn set_data(obj: &Gc, key: &str, value: Value) {
 /// Convenience: define a non-enumerable builtin property by key/value.
 pub fn set_builtin(obj: &Gc, key: &str, value: Value) {
     obj.borrow_mut().props.insert(key, Property::builtin(value));
-}
-
-/// An Array's own `length` data property (writable, non-enumerable, non-configurable).
-#[inline]
-fn array_length(len: usize) -> Property {
-    Property::data(Value::Num(len as f64), true, false, false)
 }

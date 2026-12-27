@@ -398,17 +398,48 @@ pub(crate) fn jit_sets(insn: &lumen_vm::bytecode::Insn) -> Option<(u8, u8)> {
 /// under memory pressure.
 #[cfg(feature = "jit")]
 unsafe extern "C" fn new_record_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
+    new_record_moving(lang, proto, pc, regs, 0)
+}
+
+/// A literal takes over a dead register's reference. Live inputs keep theirs.
+#[cfg(feature = "jit")]
+#[inline]
+fn field_input(slot: &mut Value, k: usize, moved: u32) -> Value {
+    if k < u32::BITS as usize && moved >> k & 1 != 0 {
+        std::mem::replace(slot, Value::Undefined)
+    } else {
+        slot.clone()
+    }
+}
+
+#[cfg(all(test, feature = "jit"))]
+#[test]
+fn literal_inputs_move_only_the_selected_references() {
+    let child = Object::new(None);
+    let mut slot = Value::Obj(child.clone());
+    let live = field_input(&mut slot, 1, 1 << 31);
+    assert_eq!(Gc::strong_count(&child), 3);
+    let last = field_input(&mut slot, 31, 1 << 31);
+    assert!(matches!(slot, Value::Undefined));
+    assert_eq!(Gc::strong_count(&child), 3);
+    drop((live, last));
+    assert_eq!(Gc::strong_count(&child), 1);
+}
+
+#[cfg(feature = "jit")]
+#[inline]
+pub(crate) unsafe extern "C" fn new_record_moving(lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8, moved: u32) -> u32 {
     use lumen_vm::bytecode::insn::{a_of, b_of, c_of};
+    if crate::bytecode::shared::emit::records::record_busy(lang) {
+        return 1;
+    }
     let i = &mut (*(lang as *mut JsLang)).0;
     let p = &*(proto as *const lumen_vm::bytecode::Proto<JsLang>);
     let w = p.code[pc as usize];
     let (a, b, c) = (a_of(w), b_of(w), c_of(w));
-    if crate::bytecode::shared::emit::records::record_busy(lang) {
-        return 1;
-    }
     let Some(t) = p.data.ir.as_ref().and_then(|f| f.templates.get(p.code[pc as usize + 1] as usize)) else { return 1 };
     let regs = regs as *mut Value;
-    let values = (0..c).map(|k| (*regs.add(b + 2 * k + 1)).clone());
+    let values = (0..c).map(|k| field_input(&mut *regs.add(b + 2 * k + 1), k, moved));
     let o = i.make_plain_object_templated(&t.props, &t.keys, values);
     *regs.add(a) = o;
     0
@@ -727,14 +758,25 @@ unsafe extern "C" fn target_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs:
 /// [`code::NEW_LIST`] as an `ExtLeaf`; declines under memory pressure.
 #[cfg(feature = "jit")]
 unsafe extern "C" fn list_leaf(lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8) -> u32 {
+    list_moving(lang, proto, pc, regs, 0)
+}
+
+#[cfg(feature = "jit")]
+#[inline]
+pub(crate) unsafe extern "C" fn list_moving(lang: *mut u8, proto: *const u8, pc: u32, regs: *mut u8, moved: u32) -> u32 {
     if crate::bytecode::shared::emit::records::record_busy(lang) {
         return 1;
     }
     let (a, b, c) = operands(proto, pc);
     let regs = regs as *mut Value;
-    let items = std::slice::from_raw_parts(regs.add(b), c);
+    let items = std::slice::from_raw_parts_mut(regs.add(b), c);
     let i = &mut (*(lang as *mut JsLang)).0;
-    *regs.add(a) = list_of(i, items);
+    let list = if moved == 0 || items.iter().any(|v| matches!(v, Value::Empty)) {
+        list_of(i, items)
+    } else {
+        i.make_array_iter(items.iter_mut().enumerate().map(|(k, slot)| field_input(slot, k, moved)))
+    };
+    *regs.add(a) = list;
     0
 }
 

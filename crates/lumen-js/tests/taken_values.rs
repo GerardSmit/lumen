@@ -130,6 +130,40 @@ fn changed_iterators_are_asked() {
 }
 
 #[test]
+fn variable_spreads_keep_live_sources_and_follow_the_iterator() {
+    check(
+        r#"
+        function spread(a) { return [...a]; }
+        function copy(a, k) { return [...a.slice(k)]; }
+        function keep(a, k) {
+            const src = a.slice(k), alias = src, copy = [...src];
+            copy[2] = null;
+            alias[1] = -1;
+            return [src[2].i, copy[1].i, src[1], copy[3] === src[3]].join();
+        }
+        const a = Array.from({length: 91}, (_, i) => ({i}));
+        let x, y, z;
+        for (let k = 0; k < 500; k++) {
+            x = spread(a);
+            y = copy(a, k % 5);
+            z = keep(a, k % 5);
+        }
+        x[7].i = 700;
+        x[8] = 0;
+        const out = [x !== a, x[7] === y[3], y[3].i, a[8].i, y.pop().i, z];
+        delete a[8];
+        const holes = spread(a);
+        out.push(8 in holes, holes[8] === undefined, holes[9].i);
+        a[Symbol.iterator] = function* () { yield this[3]; yield this[2]; };
+        const custom = spread(a);
+        out.push(custom[0].i, custom[1].i, custom.length);
+        out.join("|")
+        "#,
+        "true|true|700|8|90|6,5,-1,true|true|true|9|3|2|2",
+    );
+}
+
+#[test]
 fn spread_keeps_the_prefix_and_rechecks_each_source() {
     check(
         r#"
@@ -154,5 +188,42 @@ fn spread_keeps_the_prefix_and_rechecks_each_source() {
         out.join('|')
         "#,
         "0,1,2,-1,1,2|0,1,-1,1|0,-1|0,9,8,7,-1,9,8,7|0,4,,6,-1,4,,6|true|true|0,11,-1,12|2|142|true|3|69",
+    );
+}
+
+#[test]
+fn a_spread_cannot_take_a_reachable_buffer_or_ignore_a_new_iterator() {
+    check(
+        r#"
+        const source = Array.from({length: 93}, (_, n) => ({n}));
+        let alias, weak;
+        function input(k, mode) {
+            const a = source.slice(k);
+            if (mode === 1) alias = a;
+            if (mode === 2) weak = new WeakRef(a);
+            return a;
+        }
+        function copy(k, mode) { return [...input(k, mode), {n: -1}]; }
+        for (let k = 0; k < 300; ++k) copy(k % 7, 0);
+        const first = copy(3, 1), second = copy(5, 2);
+        $262.gc();
+        const original = weak.deref();
+        first[0] = second[0] = null;
+        const out = [alias[0].n, original[0].n, first[1] === alias[1], second[1] === original[1]];
+        const iterator = Array.prototype[Symbol.iterator];
+        let changed;
+        try {
+            Array.prototype[Symbol.iterator] = function* () {
+                $262.gc();
+                yield this[2]; yield this[0];
+            };
+            changed = copy(7, 0);
+        } finally {
+            Array.prototype[Symbol.iterator] = iterator;
+        }
+        out.push(changed.length, changed[0].n, changed[1].n, changed[2].n);
+        out.join()
+        "#,
+        "3,5,true,true,3,9,7,-1",
     );
 }
