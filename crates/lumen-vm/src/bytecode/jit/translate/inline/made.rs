@@ -1136,7 +1136,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         lent.of.push(v);
         let parts = self.parts(s, v)?;
         match v {
-            Iv::Rec(_) if parts.len() > MAX_FIELDS => return None,
+            Iv::Rec(r) if parts.len() > MAX_FIELDS || self.stretch.records[r].of.resume_only() => return None,
             Iv::Fn(f) if self.stretch.fns[f].maker.is_none() => {
                 // The function is below its registers.
                 let slots = self.slots();

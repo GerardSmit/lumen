@@ -419,6 +419,20 @@ pub struct CellSpec {
 /// Object memory a language does not tell apart (`CellSpec::class` and the like).
 pub const HEAP: lumen_codegen::ir::AliasClass = lumen_codegen::ir::AliasClass::HEAP;
 
+/// A fixed-arity suspended body. Its virtual record contains the callee, the
+/// binding returned by `start`, the resume pc and the body registers in order.
+pub struct Suspension {
+    /// Positional arguments start at register zero. All other entry registers
+    /// are nil, except an optional receiver which the body must not read.
+    pub params: usize,
+    pub receiver: Option<usize>,
+    /// `start(lang, callee_word, expected_proto, next_word)`: check the actual
+    /// call and iteration protocol without effects. A borrowed binding word,
+    /// zero on failure. The callee keeps the binding through the loop.
+    pub start: unsafe extern "C" fn(*mut u8, u64, *const u8, u64) -> u64,
+    pub of: Arc<dyn RecordKind>,
+}
+
 /// Loops over sequences by index, which native code steps in place (`Lang::JIT_SEQUENCE`, for
 /// `IterNext`): their elements are those [`ElemSpec::get`] reads.
 pub struct SequenceSpec<L: super::Lang> {
@@ -2024,6 +2038,8 @@ pub enum FieldName {
 /// What a [`RecordMake`] makes. Its fields hold any value and are not observed. Compile threads have
 /// it too, for all but [`RecordKind::make`] and [`RecordKind::busy`].
 pub trait RecordKind: std::any::Any {
+    /// Only a side exit can make this record. It cannot be passed to another operation.
+    fn resume_only(&self) -> bool { false }
     /// The tag of the object's value.
     fn tag(&self) -> u8;
     /// Which field `name` is the name of, if any.
@@ -2439,6 +2455,8 @@ pub(super) struct Slab<L: Lang> {
     /// Native code left and made the innermost frames itself, or left a call it could have made to
     /// the dispatch loop: the pc it left with is no guard of the code there.
     pub(super) rebuilt: bool,
+    /// A reconstructed driver still has to observe its initial suspension.
+    pub(super) parked_yield: bool,
     /// How many frames lie above the one whose native code left.
     pub(super) above: u32,
     /// Index in the current body's entries. Always recheck the pc after a suspension.
@@ -2469,6 +2487,7 @@ impl<L: Lang> Default for Slab<L> {
             at: 0,
             ctx: Box::new(Ctx { lang: std::ptr::null_mut(), th: std::ptr::null_mut() }),
             rebuilt: false,
+            parked_yield: false,
             above: 0,
             resumed_at: 0,
             room: Vec::new(),
@@ -3194,10 +3213,10 @@ pub(super) struct PassSite {
     pub(super) several: bool,
 }
 
-/// The function that did the work of the native of a call site ([`Thread::note_stand_in`]).
+/// A body behind a non-direct call. Only a native's callback needs a stand-in function.
 struct StandIn {
     last: u32,
-    function: Pin,
+    function: Option<Pin>,
     /// The prototype of the callback; dead when there were others.
     of: std::rc::Weak<dyn std::any::Any>,
 }
@@ -3571,7 +3590,7 @@ impl ProtoJit {
 
     /// Record that `f` did the work of the native that the instruction whose last word is at `last`
     /// called, for a callback of `of`.
-    pub(super) fn note_stand_in<L: Lang>(&self, last: usize, f: &L::Value, of: &Rc<super::Proto<L>>) {
+    pub(super) fn note_stand_in<L: Lang>(&self, last: usize, f: Option<&L::Value>, of: &Rc<super::Proto<L>>) {
         let mut all = self.stand_ins.borrow_mut();
         if let Some(s) = all.iter_mut().find(|s| s.last as usize == last) {
             if !std::ptr::addr_eq(s.of.as_ptr(), Rc::as_ptr(of)) && s.of.strong_count() != 0 {
@@ -3580,18 +3599,18 @@ impl ProtoJit {
             }
             return;
         }
-        if matches!(self.native_at(last), Some(NativeSite { what: NativeUse::Each(_), .. })) {
+        if f.is_none() || matches!(self.native_at(last), Some(NativeSite { what: NativeUse::Each(_), .. })) {
             let of = Rc::downgrade(of) as std::rc::Weak<dyn std::any::Any>;
-            all.push(StandIn { last: last as u32, function: caches::pin::<L>(vec![f.clone()]), of });
+            all.push(StandIn { last: last as u32, function: f.map(|f| caches::pin::<L>(vec![f.clone()])), of });
             self.note();
         }
     }
 
     /// The functions that did the work of natives so far, by the last word of the call: each with what
     /// keeps it and the prototype of its callback.
-    fn stand_ins<L: Lang>(&self) -> Vec<(u32, Pin, Rc<super::Proto<L>>)> {
+    fn stand_ins<L: Lang>(&self) -> Vec<(u32, Option<Pin>, Rc<super::Proto<L>>)> {
         let one = |s: &StandIn| Some((s.last, s.function.clone(), s.of.upgrade()?.downcast::<super::Proto<L>>().ok()?));
-        self.stand_ins.borrow().iter().filter(|s| self.one_callee(s.last)).filter_map(one).collect()
+        self.stand_ins.borrow().iter().filter(|s| s.function.is_none() || self.one_callee(s.last)).filter_map(one).collect()
     }
 
     /// Record that the math function `f` got something else than numbers at the instruction whose last

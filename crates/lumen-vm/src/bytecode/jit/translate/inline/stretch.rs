@@ -22,7 +22,7 @@ use std::rc::Weak;
 use std::sync::Arc;
 
 /// Instructions of the longest stretch.
-const MAX_LEN: usize = 160;
+pub(super) const MAX_LEN: usize = 160;
 /// Code words of all the bodies one stretch runs in place.
 const MAX_CALLEE_WORDS: usize = 2400;
 /// Times the stretches of one function are planned again without an instruction that did not
@@ -149,6 +149,7 @@ pub(in crate::bytecode::jit) struct Misses {
 
 /// What evaluation of the function's stretches keeps between instructions.
 pub(in crate::bytecode::jit::translate) struct Stretching {
+    pub(super) suspended: Option<Rc<suspended::Loop>>,
     /// An instruction of the function is evaluated.
     pub(in crate::bytecode::jit::translate) on: bool,
     pub(super) records: Vec<Record>,
@@ -217,6 +218,7 @@ pub(super) struct Kept {
 impl Stretching {
     pub(in crate::bytecode::jit::translate) fn new<L: Lang>(p: &Frozen<L>) -> Stretching {
         Stretching {
+            suspended: None,
             on: false,
             records: Vec::new(),
             now: Now::of(p, false),
@@ -711,6 +713,18 @@ impl<L: Lang> Tr<'_, '_, L> {
         if !fits || !plain || self.stretch.behind(k) || cfg!(target_family = "wasm") {
             return;
         }
+        if let Some(plan) = self.private_loop(k) {
+            self.stretch.holes.clear();
+            let end = plan.end;
+            self.stretch.suspended = Some(plan);
+            let done = self.evaluate(k, end);
+            self.stretch.suspended = None;
+            if done {
+                self.stretch.evaluated.resize(self.an.insns.len(), false);
+                self.stretch.evaluated[k..end].fill(true);
+                return;
+            }
+        }
         while let Some(end) = self.stretch_end(k) {
             if self.stretch.tries >= MAX_TRIES {
                 return;
@@ -760,7 +774,13 @@ impl<L: Lang> Tr<'_, '_, L> {
         };
         let (facts, clean) = (self.facts.clone(), self.clean);
         self.stretch.on = true;
-        self.run(&body, State::new(self.n()), &mut { self.stretch.room });
+        if let Some(plan) = self.stretch.suspended.clone() {
+            if self.inline_suspension(&body, &plan, &mut { self.stretch.room }).is_none() {
+                self.stretch.fail(pc);
+            }
+        } else {
+            self.run(&body, State::new(self.n()), &mut { self.stretch.room });
+        }
         self.stretch.on = false;
         self.stretch.now = Now::of(self.p, false);
         (self.facts, self.clean) = (facts, clean);
@@ -769,6 +789,9 @@ impl<L: Lang> Tr<'_, '_, L> {
             self.stretch.points.clear();
             self.stretch.blamed.clear();
             self.fb.abandon(mark);
+            if self.stretch.suspended.is_some() {
+                return false;
+            }
             let at = self.an.index(stuck);
             let op = self.an.insns[at].1.op();
             crate::bytecode::jit::log_with(|| format!("{name}@{pc}: not evaluated past {stuck} ({op:?})"));
@@ -977,6 +1000,9 @@ impl<L: Lang> Tr<'_, '_, L> {
 
     fn unfit(&self, k: usize) -> bool {
         let (pc, i) = self.an.insns[k];
+        if i.op() == Some(Op::Call) && self.p.jit.parked_at(pc).is_some() {
+            return true;
+        }
         if self.p.worn(pc) >= TRIES || self.fixed_slot(pc).is_some() || !self.an.reachable[k] {
             return true;
         }

@@ -7157,6 +7157,11 @@ pub(crate) fn resumes_generator(next: &Value) -> bool {
     next.as_obj().and_then(native_of).is_some_and(|f| is_native(f, generator_next))
 }
 
+#[cfg(feature = "jit")]
+pub(crate) fn returns_receiver(method: &Value) -> bool {
+    method.as_obj().and_then(native_of).is_some_and(|f| is_native(f, return_this))
+}
+
 /// The body of a generator.
 fn body_of(generator: &Value) -> Option<Rc<crate::coroutine::Suspended>> {
     match &generator.as_obj()?.borrow().call {

@@ -352,7 +352,7 @@ impl<L: Lang> Frozen<L> {
             vararg: p.vararg,
             bind: p.bind,
             max_stack: p.max_stack,
-            jit: Seen { samples, cells, declined, notes, callees: Vec::new(), stand_ins: Vec::new(), several: Vec::new() },
+            jit: Seen { samples, cells, declined, notes, callees: Vec::new(), stand_ins: Vec::new(), parked: Vec::new(), several: Vec::new() },
             ics: looks.ics.clone(),
             guards: if depth == 0 { p.param_guards() } else { Box::default() },
             generation: p.tier.generation.get(),
@@ -555,7 +555,23 @@ pub(super) struct Notes<L: Lang> {
     /// Those of calls that had a few.
     pub(super) several: Vec<(u32, Vec<Weak<Proto<L>>>)>,
     /// The functions that did the work of natives, with the prototypes of the callbacks.
-    pub(super) stand_ins: Vec<(u32, Pin, Weak<Proto<L>>)>,
+    pub(super) stand_ins: Vec<(u32, Option<Pin>, Weak<Proto<L>>)>,
+}
+
+/// A body created by a call but entered by a step. Only the saved method
+/// is pinned. The guard checks the actual closure and its protocol at runtime.
+pub(super) struct Parked<L: Lang> {
+    body: *const Frozen<L>,
+    pub spec: super::Suspension,
+    pub next: u64,
+    pub pin: Pin,
+}
+
+impl<L: Lang> Parked<L> {
+    pub fn body(&self) -> &Frozen<L> {
+        // SAFETY: the unit keeps every referred prototype.
+        unsafe { &*self.body }
+    }
 }
 
 /// The feedback of a function (see [`ProtoJit`](super::ProtoJit)).
@@ -568,6 +584,7 @@ pub(super) struct Seen<L: Lang> {
     notes: Arc<Notes<L>>,
     callees: Vec<(u32, *const Frozen<L>)>,
     stand_ins: Vec<(u32, StandIn<L>)>,
+    parked: Vec<(u32, Parked<L>)>,
     several: Vec<(u32, Vec<*const Frozen<L>>)>,
 }
 
@@ -641,6 +658,10 @@ impl<L: Lang> Seen<L> {
     /// The function that did the work of the native that the call instruction ending at `last` ran.
     pub fn stand_in_at(&self, last: usize) -> Option<&StandIn<L>> {
         at(&self.stand_ins, last)
+    }
+
+    pub fn parked_at(&self, last: usize) -> Option<&Parked<L>> {
+        at(&self.parked, last)
     }
 
     /// The few prototypes that the call instruction ending at `last` entered.
@@ -1348,7 +1369,15 @@ impl<L: Lang> Unit<L> {
             }
         }
         for (last, pin, of) in &notes.stand_ins {
-            let (Some(v), Some(of)) = (caches::pinned::<L>(pin).filter(|_| (*last as usize) < near), of.upgrade()) else { continue };
+            let Some(of) = of.upgrade().filter(|_| (*last as usize) < near) else { continue };
+            let Some(pin) = pin else {
+                let Some((spec, method)) = lang.jit_suspension(&of) else { continue };
+                let Some(next) = word_of::<L>(&method) else { continue };
+                let parked = Parked { body: self.refer(of, depth), spec, next, pin: caches::pin::<L>(vec![method]) };
+                self.all[k].jit.parked.push((*last, parked));
+                continue;
+            };
+            let Some(v) = caches::pinned::<L>(pin) else { continue };
             let (Callee::Closure(c), Some(word)) = (L::callee(&v), word_of::<L>(&v)) else { continue };
             let stand = StandIn {
                 f: self.refer(c.proto.clone(), depth),

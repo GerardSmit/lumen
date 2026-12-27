@@ -6,6 +6,36 @@ mod tiers;
 use tiers::{check, engines, run};
 
 #[test]
+fn private_generators_resume_at_the_last_yield_on_a_guard_exit() {
+    check(include_str!("fixtures/iteration/private.js"), "41|false|41|false|17|true|3|6|5|10|5|16|6");
+}
+
+#[test]
+fn closing_escaping_and_nested_generators_keep_their_own_frames() {
+    check(include_str!("fixtures/iteration/private_exits.js"), "6,6,5,3|1,1,2,1,2,3|11|12|7|4|inside|true");
+}
+
+#[test]
+fn a_collection_after_each_yield_keeps_the_captured_local() {
+    for (name, mut engine) in engines() {
+        run(&mut engine, r#"
+            function* series(n) {
+                let box = { n };
+                const read = () => ++box.n;
+                for (let k = 0; k < n; ++k) yield read;
+            }
+            const it = series(6);
+            "ready"
+        "#);
+        for n in 7..=12 {
+            assert_eq!(run(&mut engine, "String(it.next().value())"), n.to_string(), "{name}");
+            engine.collect_garbage();
+        }
+        assert_eq!(run(&mut engine, "String(it.next().done)"), "true", "{name}");
+    }
+}
+
+#[test]
 fn iterator_steps_choose_the_right_path_after_warmup() {
     check(
         r#"

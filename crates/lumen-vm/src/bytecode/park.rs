@@ -23,6 +23,32 @@ impl<L: Lang> Thread<L> {
         args: impl ExactSizeIterator<Item = L::Value>,
     ) -> Result<(), L::Value> {
         assert!(self.frames.is_empty() && self.nest == 0, "prepare on a busy thread");
+        #[cfg(feature = "jit")]
+        if let Some((pc, regs)) = lang.take_parked() {
+            // SAFETY: the driver keeps c just as for enter below. Nothing runs
+            // here, including entry hooks and polls, while rebuilding a point.
+            let p = unsafe { &*c }.proto.as_ref();
+            assert!(!p.vararg && !p.bind && regs.len() == p.max_stack as usize);
+            assert!(args.len() <= regs.len() && p.is_start(pc));
+            let extent = 1 + regs.len();
+            self.ensure(extent);
+            self.stack[0] = func;
+            for (to, v) in self.stack[1..extent].iter_mut().zip(regs) {
+                *to = v;
+            }
+            self.top = 1 + args.len();
+            self.frames.push(super::thread::Frame {
+                closure: c, func: 0, base: 1, extent: extent as u32, pc: pc as u32,
+                nvarargs: 0, handlers: 0, want: -1, tails: 0,
+            });
+            if pc != 0 {
+                let i = p.insn(pc - 1).expect("a yield");
+                assert!(i.op() == Some(super::Op::Yield) && i.b() == 2);
+                super::run::yielded(self, p.code[pc - 1]);
+                self.jit.parked_yield = true;
+            }
+            return Ok(());
+        }
         let nargs = args.len();
         self.ensure(1 + nargs);
         self.stack[0] = Default::default();

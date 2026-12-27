@@ -13,6 +13,8 @@ mod ext;
 pub(crate) mod lang;
 #[cfg_attr(not(feature = "jit"), allow(dead_code))]
 mod native_call;
+#[cfg(feature = "jit")]
+mod suspended;
 mod translate;
 
 use std::rc::Rc;
@@ -129,6 +131,9 @@ pub(crate) struct State {
     threads: Vec<Box<JsThread>>,
     /// The threads of generators and asynchronous functions that ended.
     ended: Vec<Box<JsThread>>,
+    /// Consumed by prepare_closure while rebuilding a private iterator on a guard exit.
+    #[cfg(feature = "jit")]
+    pub(crate) parked: Option<(usize, Vec<Value>)>,
     frames: Vec<Frame>,
     /// A non-throw completion travelling as the uncatchable `Empty` (see `JsLang::abrupt`).
     abrupt: Option<Abrupt>,

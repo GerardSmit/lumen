@@ -629,6 +629,14 @@ impl Lang for JsLang {
     fn resumes_body(position: &Value) -> bool {
         crate::builtins::resumes_generator(position)
     }
+    #[cfg(feature = "jit")]
+    fn jit_suspension(&self, p: &lumen_vm::bytecode::Proto<Self>) -> Option<(lumen_vm::bytecode::jit::Suspension, Value)> {
+        super::suspended::plan(&self.0, p)
+    }
+    #[cfg(feature = "jit")]
+    fn take_parked(&mut self) -> Option<(usize, Vec<Value>)> {
+        self.0.vm_shared.parked.take()
+    }
     #[inline(always)]
     fn next_value_fast(&mut self, iterator: &Value, position: &mut Value) -> Option<Option<Value>> {
         crate::ir::runtime::next_fast(&self.0, iterator, position)
@@ -1215,6 +1223,10 @@ impl Lang for JsLang {
         }
         match result {
             Ok(v) => {
+                #[cfg(feature = "jit")]
+                if leaf.is_none() && matches!(v, Value::Obj(_)) {
+                    super::suspended::note(th, callee);
+                }
                 th.push(v);
                 Ok(CallOther::Return(1))
             }

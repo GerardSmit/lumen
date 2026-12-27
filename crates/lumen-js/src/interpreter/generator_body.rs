@@ -6,6 +6,32 @@ use crate::value::{Gc, Value};
 use std::rc::Rc;
 
 impl Interp {
+    /// Rebuild the private iterator of a loop at a guard exit. The register
+    /// image is consumed by prepare_closure, before anything can enter the body.
+    #[cfg(feature = "jit")]
+    pub(crate) fn parked_generator(&mut self, callee: &Value, prototype: &Value, pc: usize, regs: &[Value]) -> Value {
+        let object = callee.as_obj().expect("a suspended call");
+        let (func, env) = {
+            let o = object.borrow();
+            let crate::value::Callable::User(u) = &o.call else { unreachable!("a suspended function") };
+            (u.func.clone(), u.env.clone())
+        };
+        let body = crate::bytecode::shared::FnBody::Of(object.clone());
+        self.vm_shared.parked = Some((pc, regs.to_vec()));
+        let Ok(mut c) = crate::ir::suspend::IrCoro::new(self, body, callee.clone(), env, Value::Undefined, &[], (&*func).into()) else {
+            unreachable!("restoring a frame cannot enter user code")
+        };
+        if pc != 0 {
+            // Put the driver in suspendedYield. The thread gives back the
+            // already parked yield without dispatching even one instruction.
+            let yielded = c.resume(self, crate::coroutine::Resume::Next(Value::Undefined));
+            debug_assert!(matches!(yielded, lumen_vm::exec::Suspend::Yield(_)));
+        }
+        let mut coro = crate::coroutine::Coroutine::Ir(Box::new(c));
+        coro.set_frame(self.resume_frame_for(&func, false));
+        self.make_generator(false, Some(prototype.clone()), coro)
+    }
+
     /// A call of the (possibly async) generator function `fn_obj` whose body Lumen IR wrote: the
     /// generator object, over a coroutine parked before the first instruction of the body.
     pub(super) fn call_ir_generator(

@@ -6,6 +6,7 @@
 //! over.
 mod loops;
 mod copies;
+mod suspended;
 mod made;
 mod memory;
 mod resume;
@@ -466,6 +467,8 @@ enum Flow {
     Ways(Vec<(Block, State)>),
     /// Behind the instruction on each of these, which meet there.
     Meet(Vec<(Block, State)>),
+    /// A step that made the following test unnecessary.
+    Stepped(Vec<(usize, Block, State)>),
     /// Never past the instruction.
     Never,
 }
@@ -1107,24 +1110,50 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     /// Evaluate the instructions `first..end` of `body` from `entry`, the state before the first, which
     /// heads a loop if it is `head`. Jumps only go forward but for those of loops, which are evaluated
     /// as one (`Tr::looped`), so every way into an instruction is known when evaluation reaches it.
-    fn region(&mut self, body: &Body<'_, L>, (first, end): (usize, usize), head: Option<usize>, entry: State, budget: &mut usize) -> Ends {
+    fn region(&mut self, body: &Body<'_, L>, range: (usize, usize), head: Option<usize>, entry: State, budget: &mut usize) -> Ends {
+        self.region_from(body, range, head, entry, budget, None)
+    }
+
+    /// In a suspension, start at a continuation and stop at every yield. A
+    /// backedge can go to an earlier instruction, but every cycle must yield.
+    fn region_from(
+        &mut self, body: &Body<'_, L>, (first, end): (usize, usize), head: Option<usize>,
+        entry: State, budget: &mut usize, resumed: Option<(usize, &[usize])>,
+    ) -> Ends {
         let q = body.q;
         let mut deciding = std::mem::take(&mut self.stretch.deciding);
         let stays = |to: usize| (first..end).contains(&analyze::leads(|at| q.insn(at), to));
         let leaves_it = |at: usize, len: usize, target: usize| stays(target) != stays(at + len);
         let (own, itself) = (body.own.is_some(), body.itself());
-        let loops = if own || !self.stretch.on { Vec::new() } else { loops_of(q).unwrap_or_default() };
-        let holes = self.stretch.holes.iter().filter(|_| own).map(|&k| self.an.insns[k].0).collect();
+        let consumer = own && head.is_some() && self.stretch.suspended.is_some();
+        let loops = if own || resumed.is_some() || !self.stretch.on { Vec::new() } else { loops_of(q).unwrap_or_default() };
+        let holes = match resumed {
+            Some((_, yields)) => yields.to_vec(),
+            None => self.stretch.holes.iter().filter(|_| own).map(|&k| self.an.insns[k].0).collect(),
+        };
         let mut ways = Onward { region: first..end, head, holes, pending: BTreeMap::new(), leaves: BTreeMap::new(), backs: Vec::new() };
         let mut rets: Vec<(Block, State)> = Vec::new();
         let mut cur = Some(entry);
-        let mut at = first;
+        let mut at = resumed.map_or(first, |(pc, _)| pc);
         let around = (!itself).then(|| self.stretch.enter(q));
         loop {
+            if resumed.is_some() {
+                if *budget == 0 {
+                    self.stretch.fail(self.stretch.step);
+                    break;
+                }
+                *budget -= 1;
+                if !ways.stays_in(at) {
+                    let b = self.fb.create_block();
+                    self.fb.jump(b, &[]);
+                    ways.to(at, (b, cur.take().expect("an entry at a yield")));
+                    break;
+                }
+            }
             self.begin_at(body, at);
             let mut edges = ways.pending.remove(&at).unwrap_or_default();
             // Planning does not get to a return behind a way that is rare as a rule. A stretch ends there.
-            if own && q.insn(at).is_some_and(|i| i.op() == Some(Op::Return)) {
+            if own && !consumer && q.insn(at).is_some_and(|i| i.op() == Some(Op::Return)) {
                 if let Some(s) = cur.take() {
                     let b = self.fb.create_block();
                     self.fb.jump(b, &[]);
@@ -1138,7 +1167,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 }
                 continue;
             }
-            if !edges.is_empty() && edges.len() < MOST_RETURNS && q.insn(at).is_some_and(|i| i.op() == Some(Op::Return)) {
+            if !consumer && !edges.is_empty() && edges.len() < MOST_RETURNS && q.insn(at).is_some_and(|i| i.op() == Some(Op::Return)) {
                 if let Some(s) = cur.take() {
                     let b = self.fb.create_block();
                     self.fb.jump(b, &[]);
@@ -1208,7 +1237,9 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     s.last = at;
                 }
                 let before = (!itself).then(|| (self.fb.mark(), self.stretch.kept(), body.bail.get()));
-                let flow = if body.whole {
+                let flow = if consumer {
+                    self.consumer_step(body, &mut s, at, i, budget)
+                } else if body.whole {
                     self.any_step(body, &mut s, at, i, budget)
                 } else if !itself && self.stretch.is_worn() {
                     None
@@ -1347,6 +1378,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     }
                 }
                 Some((Flow::Meet(all), _, i)) => all.into_iter().for_each(|way| ways.to(at + i.len as usize, way)),
+                Some((Flow::Stepped(all), ..)) => all.into_iter().for_each(|(t, b, s)| ways.to(t, (b, s))),
                 Some((Flow::Never, ..)) | None => {}
             }
             match on {
@@ -1368,7 +1400,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             }
         }
         let Onward { pending, mut leaves, backs, .. } = ways;
-        if own {
+        if own && !consumer {
             if !self.fb.is_filled() {
                 self.fb.jump(body.bail.get(), &[]);
             }

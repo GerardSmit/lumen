@@ -1,0 +1,112 @@
+//! Adapter for private, synchronous generators in the shared loop inliner.
+
+use super::{JsLang, FN_PRIMED, FN_SUSPENDS};
+use crate::interpreter::Interp;
+use crate::value::{Callable, Gc, Value};
+use lumen_vm::bytecode::jit::{FieldName, RecordKind, Suspension};
+use lumen_vm::bytecode::Proto;
+use std::sync::Arc;
+
+pub(super) fn note(th: &super::JsThread, callee: &Value) {
+    let Some(o) = callee.as_obj().and_then(|o| o.try_borrow().ok()) else { return };
+    let Callable::User(u) = &o.call else { return };
+    if let Some(body) = u.body.as_ref().filter(|_| u.func.is_generator && !u.func.is_async) {
+        th.note_suspended(&body.proto);
+    }
+}
+
+pub(super) fn plan(i: &Interp, p: &Proto<JsLang>) -> Option<(Suspension, Value)> {
+    let ir = p.data.ir.as_ref()?;
+    let chunk = p.data.chunk();
+    if p.data.fn_flags.get() & (FN_SUSPENDS | FN_PRIMED) != FN_SUSPENDS || !ir.func.is_generator
+        || ir.func.is_async || ir.later.is_some() || chunk.arguments_slot.is_some() || chunk.rest_slot.is_some()
+    {
+        return None;
+    }
+    let g = i.extra_protos.get("%GeneratorPrototype%")?.try_borrow().ok()?;
+    let next = g.props.data_at(g.props.slot_of("next")?)?;
+    if !crate::builtins::resumes_generator(&next) { return None; }
+    let spec = Suspension { params: chunk.n_params, receiver: Some(chunk.n_slots), start, of: Arc::new(Parked) };
+    Some((spec, next))
+}
+
+/// Check the ordinary prototype chain without reading an accessor. The
+/// function keeps the binding, and the compiled unit pins the saved method.
+fn binding(i: &Interp, callee: &Value, expected: *const u8, next: u64) -> Option<u64> {
+    if i.terminating || i.multi_realm() || i.vm_shared.debug.attached() || i.cpu_prof.is_some()
+        || i.depth + 1 >= i.depth_limit || i.depth >= i.max_depth
+    {
+        return None;
+    }
+    #[cfg(feature = "profiler")]
+    if i.call_trace.is_some() { return None; }
+    let f = callee.as_obj()?.try_borrow().ok()?;
+    let Callable::User(u) = &f.call else { return None };
+    if std::rc::Rc::as_ptr(&u.body.as_ref()?.proto).cast::<u8>() != expected || !u.func.is_generator || u.func.is_async {
+        return None;
+    }
+    let proto = f.props.data_packed(f.props.slot_of("prototype")?)?;
+    let Value::Obj(instance) = proto.unpack() else { return None };
+    // find_symbol checks every holder, declining exotics and accessors.
+    let method = i.find_symbol(&instance, i.iterator_sym.as_ref()?, |p| p.value())??;
+    let g = i.extra_protos.get("%GeneratorPrototype%")?;
+    let o = instance.try_borrow().ok()?;
+    if !o.proto.as_ref().is_some_and(|p| Gc::ptr_eq(p, g)) || o.props.get("next").is_some() {
+        return None;
+    }
+    let parent = g.try_borrow().ok()?;
+    if parent.props.data_word(parent.props.slot_of("next")?)? != next { return None; }
+    crate::builtins::returns_receiver(&method).then(|| proto.bits())
+}
+
+unsafe extern "C" fn start(lang: *mut u8, word: u64, expected: *const u8, next: u64) -> u64 {
+    // SAFETY: native code supplies its interpreter and a live borrowed callee word.
+    let i = &(*lang.cast::<JsLang>()).0;
+    let callee = crate::builtins::collections::borrowed(word);
+    binding(i, &callee, expected, next).unwrap_or(0)
+}
+
+struct Parked;
+
+impl RecordKind for Parked {
+    fn tag(&self) -> u8 { super::emit::TAG_OBJ }
+    fn resume_only(&self) -> bool { true }
+    fn field(&self, _: FieldName) -> Option<usize> { None }
+    fn alike(&self, other: &dyn RecordKind) -> bool { (other as &dyn std::any::Any).is::<Self>() }
+    fn writes(&self) -> &'static [lumen_codegen::ir::AliasClass] { &[] }
+
+    unsafe fn make(&self, lang: *mut u8, (values, n): (*const u8, usize), to: *mut u8) {
+        // SAFETY: a suspension's fields are the checked binding and its frame image.
+        let slots = std::slice::from_raw_parts(values.cast::<Value>(), n);
+        let [callee, prototype, Value::Num(pc), regs @ ..] = slots else { unreachable!("a parked frame") };
+        *to.cast::<Value>() = (*lang.cast::<JsLang>()).0.parked_generator(callee, prototype, *pc as usize, regs);
+    }
+
+    unsafe fn busy(&self, _: *mut u8) -> bool { true }
+    unsafe fn words(&self, _: *mut u8, _: &[u64], _: u32) -> u64 { unreachable!("made only at a point") }
+}
+
+#[test]
+fn restored_yield_receives_the_next_argument_without_running_the_prefix() {
+    use crate::builtins::{generator_sent, Given};
+    use crate::bytecode::Tier;
+    use lumen_vm::bytecode::Op;
+
+    let mut engine = crate::Engine::new();
+    engine.set_tier(Tier::Bytecode);
+    engine.set_tier_threshold(0);
+    engine.set_jit_mode(crate::JitMode::Disabled);
+    let source = "function* f() { const sent = yield 3; yield sent; return 34; } f().next(); f";
+    let f = engine.eval_value(source).unwrap().ok().unwrap();
+    let body = super::body_of(f.as_obj().unwrap()).unwrap();
+    let p = &body.proto;
+    let (_, next) = plan(&engine.interp, p).unwrap();
+    let prototype = f.as_obj().unwrap().borrow().props.get("prototype").unwrap().value();
+    let (pc, _) = p.insns().find(|(_, i)| i.op() == Some(Op::Yield)).unwrap();
+    let regs = vec![Value::Undefined; p.max_stack as usize];
+    let restored = engine.interp.parked_generator(&f, &prototype, pc + 1, &regs);
+    let sent = generator_sent(&mut engine.interp, &restored, &next, Value::Num(19.0));
+    assert!(matches!(sent, Some(Ok(Given::Value(Value::Num(n)))) if n == 19.0));
+    let end = generator_sent(&mut engine.interp, &restored, &next, Value::Undefined);
+    assert!(matches!(end, Some(Ok(Given::End(Value::Num(n)))) if n == 34.0));
+}

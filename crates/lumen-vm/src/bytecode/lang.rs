@@ -895,6 +895,14 @@ pub trait Lang: Sized + 'static {
     /// True implies that both the call-free step and `asks` would decline.
     #[cfg(feature = "jit")]
     fn resumes_body(_position: &Self::Value) -> bool { false }
+    /// An ordinary call creates a private suspended frame. The adapter supplies the
+    /// guards on starting iteration and the method the loop saves at that point.
+    #[cfg(feature = "jit")]
+    fn jit_suspension(&self, _p: &Proto<Self>) -> Option<(super::jit::Suspension, Self::Value)> { None }
+    /// While rebuilding a suspended call, take the instruction after the yield
+    /// (zero for a fresh call) and the register image of its one handler-free frame.
+    #[cfg(feature = "jit")]
+    fn take_parked(&mut self) -> Option<(usize, Vec<Self::Value>)> { None }
     /// [`Op::IterNext`]: the next value of the iterator that the language put in slots `at` and
     /// `at + 1` for a loop over values, `None` once it is done.
     fn next_value(&mut self, th: &mut Thread<Self>, at: usize) -> Result<Option<Self::Value>, Self::Value> {
