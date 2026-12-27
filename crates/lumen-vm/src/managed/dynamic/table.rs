@@ -1238,6 +1238,12 @@ fn fielded(kind: u32) -> bool {
     matches!(kind, abi::OBJECT | abi::CLASS | abi::VALUE)
 }
 
+/// A string name that an object can expose in a list of names. Symbols have
+/// their own enumeration and a leading NUL reserves a slot for the library.
+pub(in crate::managed::dynamic) fn public_name(text: &Text) -> bool {
+    !text.symbol && text.bytes().first() != Some(&0)
+}
+
 /// Whether `space` reaches the own entry `key` of a container. A value type
 /// also holds positional elements.
 fn owns(rules: Rules, kind: u32, space: access::Space, key: &Value) -> bool {

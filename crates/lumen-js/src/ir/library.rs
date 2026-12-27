@@ -420,7 +420,7 @@ pub(super) const PRELUDE: &[(&str, &str)] = &[
                  const v = a[0];\n\
                  value = typeof v === 'string' ? parse(v) : typeof v === 'object' && v !== null ? v[time] : num(v);\n\
                } else value = utc(...a);\n\
-               host.defineProperty(this, time, { value, writable: true, enumerable: false });\n\
+               this[time] = value;\n\
              }\n\
              getTime() { return this[time]; }\n\
              valueOf() { return this[time]; }\n\

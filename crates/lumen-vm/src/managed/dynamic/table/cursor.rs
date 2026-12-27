@@ -749,10 +749,9 @@ impl Context {
                 self.push(&mut rest, key)?;
                 continue;
             };
-            let bytes = text.bytes();
-            if bytes.first() == Some(&0) || super::super::text::is_symbol(&key) {
+            if !public_name(&text) {
                 changed = true;
-            } else if let Some(n) = index_of(bytes) {
+            } else if let Some(n) = index_of(text.bytes()) {
                 changed = true;
                 self.push(&mut indexed, (n, key))?;
             } else {
