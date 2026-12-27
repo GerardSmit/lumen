@@ -5,10 +5,19 @@ use lumen_codegen::{BinaryOp, Block, FunctionBuilder, IntCC, MemFlags, MemKind, 
 use crate::exec::native::{PTR, PTR_MEM};
 use crate::heap::SlotSource;
 
-/// Emit FreeList::take for a native heap or a compiled image. The caller has already
-/// checked the allocation budget. The empty path leaves both sources untouched.
+/// A compiled image supplies the stride at run time and does its own marking.
+#[cfg(any(feature = "llvm", test))]
 pub(super) fn take_free(
     fb: &mut FunctionBuilder<'_>, head: Value, word: MemKind, link: i32, own: MemFlags, miss: Block,
+) -> Value {
+    take_from(fb, head, word, link, own, miss, None)
+}
+
+/// Emit FreeList::take after the budget check. A native heap knows the slot
+/// class and publishes all claims from the run together, at the bump pointer.
+fn take_from(
+    fb: &mut FunctionBuilder<'_>, head: Value, word: MemKind, link: i32, own: MemFlags, miss: Block,
+    native: Option<&SlotSource>,
 ) -> Value {
     let [listed, run, got] = std::array::from_fn(|_| fb.create_block());
     let slot = fb.append_block_param(got, word.ty());
@@ -22,6 +31,9 @@ pub(super) fn take_free(
     fb.switch_to_block(listed);
     let next = fb.load(word, first, link);
     fb.store_with(word, head, next, 0, own);
+    if let Some(from) = native {
+        mark_returned(fb, from, first, own);
+    }
     fb.jump(got, &[first]);
 
     fb.seal_block(run);
@@ -30,13 +42,31 @@ pub(super) fn take_free(
     let end = fb.load_with(word, head, SlotSource::END * bytes, own);
     let room = fb.icmp(IntCC::Ult, next, end);
     fb.guard(room, miss);
-    let stride = fb.load_with(word, head, SlotSource::STRIDE * bytes, own);
+    let stride = match native {
+        Some(from) => fb.iconst(word.ty(), from.size.into()),
+        None => fb.load_with(word, head, SlotSource::STRIDE * bytes, own),
+    };
     let after = fb.binary(BinaryOp::Iadd, next, stride);
     fb.store_with(word, head, after, SlotSource::NEXT * bytes, own);
     fb.jump(got, &[next]);
     fb.seal_block(got);
     fb.switch_to_block(got);
     slot
+}
+
+fn mark_returned(fb: &mut FunctionBuilder<'_>, from: &SlotSource, slot: Value, own: MemFlags) {
+    let (marks, bits) = (fb.iconst(PTR, from.marks.0 as i64), fb.iconst(PTR, from.marks.1 as i64));
+    // Both counters store pointer-sized values in their low bits.
+    let low = if cfg!(target_endian = "big") { 8 - PTR_MEM.bytes() as i32 } else { 0 };
+    let (marks, bits) = (fb.load_with(PTR_MEM, marks, low, own), fb.load_with(PTR_MEM, bits, low, own));
+    let line = {
+        let shift = fb.iconst(PTR, from.line.into());
+        fb.binary(BinaryOp::Ushr, slot, shift)
+    };
+    let line = fb.binary(BinaryOp::Band, line, bits);
+    let mark = fb.scaled_addr(marks, line, 1);
+    let one = fb.iconst(Type::I32, 1);
+    fb.store_with(MemKind::I32U8, mark, one, 0, own);
 }
 
 /// The address of a free slot of `from`, no longer free: the code goes on to write a whole box there.
@@ -56,17 +86,8 @@ pub fn take_slot(fb: &mut FunctionBuilder<'_>, from: &SlotSource, more: impl FnO
     let early = fb.icmp(IntCC::Sgt, left, none);
     fb.guard(early, miss);
     let head = fb.iconst(PTR, from.free as i64);
-    let slot = take_free(fb, head, PTR_MEM, from.link, own, miss);
+    let slot = take_from(fb, head, PTR_MEM, from.link, own, miss, Some(from));
     fb.store_with(MemKind::I64, count, left, 0, own);
-    let (marks, bits) = (fb.iconst(PTR, from.marks.0 as i64), fb.iconst(PTR, from.marks.1 as i64));
-    // Both counters store pointer-sized values in their low bits.
-    let low = if cfg!(target_endian = "big") { 8 - PTR_MEM.bytes() as i32 } else { 0 };
-    let (marks, bits) = (fb.load_with(PTR_MEM, marks, low, own), fb.load_with(PTR_MEM, bits, low, own));
-    let line = imm(fb, BinaryOp::Ushr, slot, from.line.into());
-    let line = fb.binary(BinaryOp::Band, line, bits);
-    let mark = fb.scaled_addr(marks, line, 1);
-    let one = fb.iconst(Type::I32, 1);
-    fb.store_with(MemKind::I32U8, mark, one, 0, own);
     if let Some((chunk, at)) = from.used {
         let chunk = imm(fb, BinaryOp::Band, slot, chunk);
         let used = fb.load_with(MemKind::I32, chunk, at, own);
@@ -82,6 +103,36 @@ pub fn take_slot(fb: &mut FunctionBuilder<'_>, from: &SlotSource, more: impl FnO
     fb.seal_block(got);
     fb.switch_to_block(got);
     taken
+}
+
+#[cfg(all(test, target_endian = "little"))]
+#[test]
+fn native_claims_only_mark_individually_returned_slots() {
+    use lumen_codegen::interp::{run, BufferEnv};
+    use lumen_codegen::{Function, Signature};
+    let from = SlotSource {
+        free: 0, link: 8, size: 48, left: 56, due: 48,
+        marks: (64, 72), line: 4, used: None,
+    };
+    let mut f = Function::new("claim_native", Signature::new(vec![], vec![PTR]));
+    let mut b = FunctionBuilder::new(&mut f);
+    b.create_entry_block();
+    let slot = take_slot(&mut b, &from, |b| b.iconst(PTR, 0));
+    b.ret(&[slot]);
+    b.finish();
+    lumen_codegen::verify::verify(&f).unwrap();
+    let mut env = BufferEnv { mem: vec![0; 128] };
+    let bytes = PTR_MEM.bytes() as usize;
+    // No readable stride is needed and the run itself is outside this buffer.
+    for (at, n) in [(0, 104), (2 * bytes, 128), (3 * bytes, 224), (56, 4), (64, 80), (72, 15)] {
+        env.mem[at] = n;
+    }
+    for expected in [104, 128, 176, 0] {
+        assert_eq!(run(&f, &mut env, &[]).unwrap()[0], expected);
+    }
+    assert_eq!(env.mem[56], 1);
+    assert_eq!(env.mem[86], 1);
+    assert_eq!(&env.mem[87..96], &[0; 9]);
 }
 
 #[cfg(all(test, target_endian = "little"))]

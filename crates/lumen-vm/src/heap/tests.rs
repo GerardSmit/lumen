@@ -284,6 +284,42 @@ fn fresh_and_swept_runs_survive_partial_walks_at_the_chunk_limit() {
 }
 
 #[test]
+#[cfg(feature = "hosted")]
+fn young_walks_publish_partial_runs_refills_and_returns_once() {
+    let heap = new_heap();
+    let slots = (CHUNK_BYTES - SLOTS_OFF) / Node::SLOT_SIZES[0];
+    let check = |held: &[Gc<Node>]| {
+        let mut seen = Vec::new();
+        heap.slab.take_young(|p| seen.push(p.cast_const()));
+        seen.sort_unstable();
+        let mut expected = held.iter().map(Gc::as_ptr).collect::<Vec<_>>();
+        expected.sort_unstable();
+        assert_eq!(seen, expected);
+        heap.slab.take_young(|_| panic!("reported twice"));
+    };
+    for pass in 0..2 {
+        let mut held = Vec::new();
+        for n in 0..slots {
+            held.push(heap.try_alloc_box(Node::new(n as u32), CHUNK_BYTES).unwrap());
+            if n < 8 {
+                check(&held[n..]);
+            } else if n == slots / 2 {
+                // A census drains the run before the young walk sees its prefix.
+                heap.census();
+            }
+        }
+        assert!(matches!(heap.try_alloc(0, CHUNK_BYTES), Err(SlabError::Limit)));
+        check(&held[8..]);
+        let last = held.len() - 1;
+        drop(held.swap_remove(pass));
+        held.push(heap.try_alloc_box(Node::new(0), CHUNK_BYTES).unwrap());
+        check(&held[last..]);
+        drop(held);
+        heap.trim(1);
+    }
+}
+
+#[test]
 fn checking_the_spare_limit_preserves_returns_and_weak_pins() {
     let heap = new_heap();
     let a = heap.try_alloc_box(Node::new(1), CHUNK_BYTES).unwrap();
