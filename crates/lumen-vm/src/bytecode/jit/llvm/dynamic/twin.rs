@@ -2516,10 +2516,14 @@ impl Numbers<'_, '_> {
 
     pub fn invert(&mut self, src: u32, input: Kind, kind: Kind) -> Result<Value, String> {
         let value = self.get(src, input.ty().ok_or("complement without a numeric operand")?);
-        let bits = self.bit_operand((value, input), kind);
+        Ok(self.invert_value((value, input), kind))
+    }
+
+    pub fn invert_value(&mut self, input: (Value, Kind), kind: Kind) -> Value {
+        let bits = self.bit_operand(input, kind);
         let mask = self.b.iconst(if kind == Kind::Int { Type::I64 } else { Type::I32 }, -1);
         let result = self.b.binary(Bin::Bxor, bits, mask);
-        Ok(self.bit_result(kind, result, false))
+        self.bit_result(kind, result, false)
     }
 
     pub fn step(&mut self, src: u32, kind: Kind, by: i32) -> Result<Value, String> {

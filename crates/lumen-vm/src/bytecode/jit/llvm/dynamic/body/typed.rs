@@ -1741,11 +1741,23 @@ impl<'f> Lower<'_, 'f, '_> {
                 Some(super::super::native::Pair::power(self.rules).import(self.build, &mut self.b, &mut self.refs)?)
             } else { None }
         } else { None };
+        let whole = self.overlay()?.whole.clone();
+        let has = |r: &u32| whole.contains(r) && kind(*r) == Some(Kind::Num);
+        // A promoted integer has already passed the exactness and -0
+        // checks, including on reentry from the ordinary frame.
+        let operand = |n: &mut Numbers<'_, '_>, r: u32, low: bool| -> Result<(Value, Kind), String> {
+            if low && has(&r) {
+                let i = n.get(r, Type::I64);
+                return Ok((n.b.convert(ConvOp::Wrap, Type::I32, i), Kind::Int32));
+            }
+            let k = kind(r).ok_or("an unknown operand")?;
+            Ok((n.get(r, k.ty().ok_or("invalid operand")?), k))
+        };
         let library = if let Act::Library { dst, id, args } = act {
             let mut values = Vec::with_capacity(args.len());
+            let low = matches!(id, Intrinsic::MultiplyInt32 | Intrinsic::BitCountLeadingZeros32);
             for &r in args {
-                let k = kind(r).ok_or("an unknown operand")?;
-                values.push((self.numbers(bail)?.get(r, k.ty().ok_or("invalid operand")?), k));
+                values.push(operand(&mut self.numbers(bail)?, r, low)?);
             }
             let k = result(*dst)?;
             let vars = &mut self.overlay.as_mut().ok_or("no typed body")?.vars;
@@ -1753,11 +1765,10 @@ impl<'f> Lower<'_, 'f, '_> {
             Some(n.primitive_value(*id as u32, k, &values, Some(&mut *self.build), &mut self.refs)?)
         } else { None };
         let intact = matches!(act, Act::Intact(_)).then(|| self.library_word());
-        let whole = self.overlay()?.whole.clone();
-        let has = |r: &u32| whole.contains(r) && kind(*r) == Some(Kind::Num);
         let mut counted = None;
         let mut n = self.numbers(bail)?;
-        if whole::made(act, &whole).is_some_and(|r| regs.get(&r) == Some(&Kind::Num)) {
+        let integral = whole::made(act, &whole).is_some_and(|r| regs.get(&r) == Some(&Kind::Num));
+        if integral {
             let sum = |n: &mut Numbers<'_, '_>, op, x, y| {
                 let v = n.b.binary(op, x, y);
                 let fits = emit::exact_range(n.b, v);
@@ -1771,7 +1782,7 @@ impl<'f> Lower<'_, 'f, '_> {
                     let (x, y) = (n.get(*b, Type::I64), n.b.iconst(Type::I64, i64::from(*by)));
                     Some(sum(&mut n, Bin::Iadd, x, y))
                 }
-                Act::Arith(op, _, x, y) => {
+                Act::Arith(op @ (ir::Arith::Add | ir::Arith::Sub), _, x, y) => {
                     let x = n.get(*x, Type::I64);
                     let y = match y {
                         Rhs::Reg(r) => n.get(*r, Type::I64),
@@ -1814,16 +1825,13 @@ impl<'f> Lower<'_, 'f, '_> {
                 (*value, v)
             }
             Act::Arith(op, a, x, y) => {
-                let read = |n: &mut Numbers<'_, '_>, r: u32| -> Result<(Value, Kind), String> {
-                    let k = kind(r).ok_or("an unknown operand")?;
-                    Ok((n.get(r, k.ty().ok_or("invalid operand")?), k))
-                };
-                let x = read(&mut n, *x)?;
+                let low = integral && op.number().is_none();
+                let x = operand(&mut n, *x, low)?;
                 let y = match y {
-                    Rhs::Reg(r) => read(&mut n, *r)?,
+                    Rhs::Reg(r) => operand(&mut n, *r, low)?,
                     Rhs::Const(k) => (n.constant(k).ok_or("invalid constant")?.0, const_kind(k).ok_or("invalid constant")?),
                 };
-                let k = arith_kind(n.rules, *op, x.1, y.1).ok_or("invalid operands")?;
+                let k = if low { Kind::Num } else { arith_kind(n.rules, *op, x.1, y.1).ok_or("invalid operands")? };
                 (*a, n.mixed(*op, x, y, k, power))
             }
             Act::Cmp(op, a, x, y) => (*a, n.compare(*op, (*x, kind(*x).ok_or("an unknown operand")?), (*y, kind(*y).ok_or("an unknown operand")?))?),
@@ -1833,7 +1841,10 @@ impl<'f> Lower<'_, 'f, '_> {
             }
             Act::Convert(a, b, to, mode) => (*a, n.convert(*b, kind(*b).ok_or("an unknown operand")?, *to, *mode)?),
             Act::Step(a, b, by) => (*a, n.step(*b, result(*a)?, *by)?),
-            Act::Invert(a, b) => (*a, n.invert(*b, kind(*b).ok_or("an unknown operand")?, result(*a)?)?),
+            Act::Invert(a, b) => {
+                let input = operand(&mut n, *b, integral)?;
+                (*a, n.invert_value(input, result(*a)?))
+            }
             Act::Neg(a, b) => {
                 let k = kind(*b).ok_or("an unknown operand")?;
                 let v = n.get(*b, k.ty().ok_or("invalid operand")?);
@@ -1874,6 +1885,16 @@ impl<'f> Lower<'_, 'f, '_> {
             }
             _ => return Ok(true),
         };
+        if integral && counted.is_none() {
+            // A word-producing operation already converted its actual
+            // signed or unsigned result for full-width readers.
+            counted = Some(if let Some(word) = self.b.func.i32_roundtrip(v, ConvOp::ToInt32Modulo) {
+                let op = if self.b.func.exact_i32_source(v).is_some() { ConvOp::Sext } else { ConvOp::Uext };
+                self.b.convert(op, Type::I64, word)
+            } else {
+                self.b.convert(ConvOp::ToSintAny, Type::I64, v)
+            });
+        }
         let needs_release = before.get(&to).is_none_or(|k| k.ty().is_none())
             && !self.never_held(to) && !self.owners.vacant(self.pc, to);
         if needs_release && t.vacant((self.state, self.pc), to) {
