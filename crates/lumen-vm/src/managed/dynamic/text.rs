@@ -60,6 +60,14 @@ pub(super) fn cut(ctx: &Context, mode: u32, bytes: &[u8]) -> Res<Value> {
     alloc_text(ctx, Text { mode, buffer, symbol: false })
 }
 
+/// A borrowed range on character boundaries. Keep only the offset and
+/// length for large pieces whose owner is small enough to retain.
+pub(super) fn piece(ctx: &Context, t: &Text, bytes: &[u8]) -> Res<Value> {
+    if bytes.len() < crate::string::VIEW_MIN { return cut(ctx, t.mode, bytes); }
+    let buffer = ctx.try_storage(|| t.buffer.try_piece(bytes))?;
+    alloc_text(ctx, Text { mode: t.mode, buffer, symbol: false })
+}
+
 fn push_cp(mode: u32, out: &mut Vec<u8>, cp: u32) {
     if mode == BYTES {
         out.push(cp as u8);
@@ -189,7 +197,12 @@ impl Context {
     pub(super) fn text_slice(&self, v: &Value, from: usize, to: usize) -> Res<Value> {
         let Some(t) = self.text_of(v) else { return self.bad_argument(1, "string", Some(v)) };
         if from == 0 && to >= t.units() { return Ok(v.clone()); }
-        make(self, &t.slice(from, to))
+        match t.slice(from, to) {
+            alloc::borrow::Cow::Borrowed(bytes) if t.mode == self.rules().units() && bytes.len() <= self.text_budget() => {
+                piece(self, &t, bytes)
+            }
+            other => make(self, &other),
+        }
     }
 
     pub(super) fn text_at(&self, v: &Value, unit: usize) -> Res<Value> {

@@ -89,6 +89,8 @@ impl Text {
     pub(super) fn cost(&self) -> usize {
         #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
         if self.buffer.is_cons() { return 64; }
+        #[cfg(feature = "aot-dynamic")]
+        if self.buffer.is_view() { return 32; }
         self.buffer.len()
     }
 

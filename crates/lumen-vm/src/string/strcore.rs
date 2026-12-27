@@ -28,10 +28,11 @@
 //!
 //! A root whose only references are its views, and whose views cover little of it, is
 //! *compacted* ([`compact_views`]): the bytes the views use are copied into one tight buffer,
-//! the views are repointed at it, and the root is freed. Every root with views is in a
+//! the views are repointed at it, and the root is freed. Roots with compactable views are in a
 //! driver-owned registry with the list of its views for this (coroutine threads use their
 //! driver's registry under the exclusive handoff). Compaction moves view bytes, so it
-//! runs only where nothing can hold a slice borrowed from one: between host tasks.
+//! runs only where nothing can hold a slice borrowed from one: between host tasks. Compiled
+//! programs instead bound the root size per view. Their counted references pin the root.
 //!
 //! ## Hash
 //!
@@ -114,7 +115,7 @@ pub const CONS_FLAT_OFFSET: usize = core::mem::offset_of!(ConsHdr, flat);
 /// than a view (32-byte header + its registry entry). JS's inline one-byte string compare
 /// relies on views never being that short.
 pub const VIEW_MIN: usize = 32;
-#[cfg(feature = "hosted")]
+#[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
 /// The shortest root views are taken of (pieces of short strings are copied).
 const VIEW_ROOT_MIN: usize = 256;
 
@@ -126,11 +127,11 @@ struct ViewHdr {
     root: NonNull<Header>,
     /// Where the bytes start in the root's.
     off: u32,
-    /// Index in the root's registry entry.
+    /// Index in the root's registry entry, or u32::MAX for a bounded view.
     slot: u32,
 }
 
-#[cfg(feature = "hosted")]
+#[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
 impl ViewHdr {
     #[inline]
     unsafe fn data(&self) -> *const u8 {
@@ -490,11 +491,9 @@ impl StrCore {
     #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
     fn data_indirect(&self, cap: u32) -> *const u8 {
         unsafe {
-            #[cfg(feature = "hosted")]
             if cap & VIEW != 0 {
                 return (*(self.p.as_ptr() as *const ViewHdr)).data();
             }
-            let _ = cap;
             (self.flat_buffer().as_ptr() as *const u8).add(HDR)
         }
     }
@@ -693,18 +692,30 @@ impl StrCore {
     /// enough to be worth one (see the module docs), else a copy (or `self` for all of it).
     #[cfg(feature = "hosted")]
     pub fn sub(&self, piece: &[u8]) -> StrCore {
+        self.try_sub(piece, true).expect("string too large or allocation failed")
+    }
+
+    /// A piece of an already flattened string without a host registry. Count the
+    /// original allocation, even for a view of a view or a buffer with spare room.
+    #[cfg(feature = "aot-dynamic")]
+    pub(crate) fn try_piece(&self, piece: &[u8]) -> Option<StrCore> {
+        self.try_sub(piece, false)
+    }
+
+    #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
+    fn try_sub(&self, piece: &[u8], compact: bool) -> Option<StrCore> {
+        if !self.try_flatten() { return None; }
         let whole = self.as_bytes();
         let at = (piece.as_ptr() as usize).wrapping_sub(whole.as_ptr() as usize);
-        if at == 0 && piece.len() == whole.len() {
-            return self.clone();
-        }
-        if piece.len() < VIEW_MIN || !views_on() {
-            return StrCore::from_bytes(piece);
-        }
-        if at > whole.len() || at + piece.len() > whole.len() {
+        if at == 0 && piece.len() == whole.len() { return Some(self.clone()); }
+        if piece.len() < VIEW_MIN { return Self::try_from_bytes(piece); }
+        #[cfg(feature = "hosted")]
+        if compact && !views_on() { return Self::try_from_bytes(piece); }
+        if at > whole.len() || piece.len() > whole.len() - at {
             debug_assert!(false, "StrCore::sub of a foreign slice");
-            return StrCore::from_bytes(piece);
+            return Self::try_from_bytes(piece);
         }
+        // SAFETY: a view owns a reference directly to its flat root.
         let root = if self.is_view() {
             unsafe { (*(self.p.as_ptr() as *const ViewHdr)).root }
         } else if self.is_cons() {
@@ -713,17 +724,24 @@ impl StrCore {
             self.p
         };
         let rh = unsafe { root.as_ref() };
-        if (rh.len.get() as usize) < VIEW_ROOT_MIN {
-            return StrCore::from_bytes(piece);
+        if (rh.len.get() as usize) < VIEW_ROOT_MIN
+            || !compact && (rh.cap.get() & CAP_MASK) as usize > piece.len().saturating_mul(4)
+        {
+            return Self::try_from_bytes(piece);
         }
-        let ascii = self.ascii_hint() || piece.is_ascii();
-        bump(&rh.strong);
-        rh.cap.set(rh.cap.get() | ROOT);
+        let ascii = self.ascii_hint() || compact && piece.is_ascii();
+        // SAFETY: the checked subslice stays inside this flat allocation. Publish
+        // one initialized view holding one reference only after allocation succeeds.
         unsafe {
+            #[cfg(feature = "hosted")]
             let _mem = mem_category();
             let v = alloc(Layout::new::<ViewHdr>()) as *mut ViewHdr;
-            let v = NonNull::new(v).expect("allocation failed");
-            let slot = with_roots(|r| {
+            let v = NonNull::new(v)?;
+            bump(&rh.strong);
+            rh.cap.set(rh.cap.get() | ROOT);
+            let slot = u32::MAX;
+            #[cfg(feature = "hosted")]
+            let slot = if compact { with_roots(|r| {
                 bump_generation();
                 let mut r = r.borrow_mut();
                 let e = r.entry(root.as_ptr() as usize).or_insert_with(|| Root {
@@ -733,7 +751,7 @@ impl StrCore {
                 e.views.push(v);
                 e.bytes += piece.len() as u64;
                 (e.views.len() - 1) as u32
-            });
+            }) } else { slot };
             v.as_ptr().write(ViewHdr {
                 h: Header {
                     strong: Cell::new(1),
@@ -745,13 +763,13 @@ impl StrCore {
                 off: (piece.as_ptr() as usize - (root.as_ptr() as usize + HDR)) as u32,
                 slot,
             });
-            StrCore { p: v.cast() }
+            Some(StrCore { p: v.cast() })
         }
     }
 
     /// Whether this string is a view (see the module docs).
     #[inline]
-    #[cfg(feature = "hosted")]
+    #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
     pub fn is_view(&self) -> bool {
         self.hdr().cap.get() & VIEW != 0
     }
@@ -783,20 +801,27 @@ impl StrCore {
     #[cold]
     #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
     unsafe fn drop_indirect(&mut self, cap: u32) {
-        #[cfg(feature = "hosted")]
         if cap & VIEW != 0 {
             self.drop_view();
             return;
         }
-        let _ = cap;
         release_all([Some(self.p)]);
     }
 
     /// Free a view whose last reference is going: unregister it and release its root.
     #[cold]
-    #[cfg(feature = "hosted")]
+    #[cfg(any(feature = "hosted", feature = "aot-dynamic"))]
     unsafe fn drop_view(&mut self) {
         let v = self.p.as_ptr() as *mut ViewHdr;
+        #[cfg(feature = "hosted")]
+        if (*v).slot != u32::MAX { Self::unregister_view(v); }
+        let root = (*v).root;
+        dealloc(v as *mut u8, Layout::new::<ViewHdr>());
+        drop(StrCore { p: root });
+    }
+
+    #[cfg(feature = "hosted")]
+    unsafe fn unregister_view(v: *mut ViewHdr) {
         let (root, slot, len) = ((*v).root, (*v).slot as usize, (*v).h.len.get() as usize);
         bump_generation();
         with_roots(|r| {
@@ -816,8 +841,6 @@ impl StrCore {
                 }
             }
         });
-        dealloc(v as *mut u8, Layout::new::<ViewHdr>());
-        drop(StrCore { p: root });
     }
 
     /// The content (flattens a concatenation).

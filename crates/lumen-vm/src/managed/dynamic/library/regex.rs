@@ -347,7 +347,7 @@ impl Run {
             Some(s) => {
                 // Every byte of such a subject is a unit and a character.
                 if let Subject::Bytes(t) = &self.subject {
-                    if s != (0, t.bytes().len()) { return super::super::text::cut(ctx, t.mode, &t.bytes()[s.0..s.1]); }
+                    if s != (0, t.bytes().len()) { return super::super::text::piece(ctx, t, &t.bytes()[s.0..s.1]); }
                 }
                 let (from, to) = self.units(s);
                 ctx.text_slice(&self.text, from, to)
@@ -873,6 +873,32 @@ mod tests {
             store_position(&sticky, 3);
             assert_eq!(next_match(ctx, &sticky, &input, true).unwrap().as_bool(), Some(true));
             assert_eq!(position(&sticky), Some((true, 4)));
+        });
+    }
+
+    #[test]
+    fn long_captures_keep_only_a_bounded_root_and_survive_the_result() {
+        with_names(rules(), &[], |ctx| {
+            let text = |s: &str| ctx.new_text(s).unwrap();
+            let re = compile(ctx, &[text("(a+)")]).unwrap();
+            let capture = {
+                let input = text(&alloc::format!("!{}?", "a".repeat(512)));
+                let result = next_match(ctx, &re, &input, false).unwrap();
+                let parts = snapshot(ctx, &result).unwrap();
+                let root = ctx.text_of(&input).unwrap();
+                let group = ctx.text_of(&parts[1]).unwrap();
+                assert!(group.buffer.is_view());
+                assert_eq!(group.bytes().as_ptr(), root.bytes()[1..].as_ptr());
+                parts[1].clone()
+            };
+            let inner = ctx.text_slice(&capture, 32, 256).unwrap();
+            drop(capture);
+            assert_eq!(inner.with_text(|t| t.buffer.is_view()), Some(true));
+            let small = ctx.text_slice(&inner, 1, 65).unwrap();
+            assert_eq!(small.with_text(|t| t.buffer.is_view()), Some(false));
+            assert!(ctx.identical(&small, &text(&"a".repeat(64))));
+            let rope = ctx.concat(&[inner.clone(), inner]).unwrap();
+            assert!(ctx.identical(&rope, &text(&"a".repeat(448))));
         });
     }
 
