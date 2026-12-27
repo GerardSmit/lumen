@@ -17,6 +17,7 @@ pub(super) struct Attempt<'a> {
 impl Lower<'_, '_, '_> {
     pub(super) fn attempt(&mut self, a: Attempt<'_>) -> Result<(), String> {
         use Intrinsic as I;
+        let passing = std::mem::take(&mut self.passing);
         // The call is alone behind this, and names its callee by what was read before.
         if self.rules.has(Rules::NAMES_CALLEES) { self.missed.insert(a.other, self.spellings.clone()); }
         let miss = self.b.create_block();
@@ -33,7 +34,8 @@ impl Lower<'_, '_, '_> {
             }
             match a.id {
                 I::ListPush => {
-                    let count = self.append_word(a.on, arg(0), miss);
+                    let number = passing.numbers.first().map(|&(r, v)| { debug_assert_eq!(r, arg(0)); v });
+                    let count = self.append_word(a.on, arg(0), number, miss);
                     self.count_result(a.dst, count)?;
                 }
                 I::ListPop => self.take_last(a.dst, a.on, miss)?,
@@ -94,6 +96,7 @@ impl Lower<'_, '_, '_> {
         self.b.jump(next, &[]);
         self.b.switch_to_block(miss);
         self.known.clear();
+        self.settle(passing)?;
         let other = self.at(a.other)?;
         self.b.jump(other, &[]);
         self.b.switch_to_block(next);
@@ -132,13 +135,13 @@ impl Lower<'_, '_, '_> {
     }
 
     /// Append the word in `src` to the list in `on` where there is room for it. Gives the new length.
-    pub(super) fn append_word(&mut self, on: u32, src: u32, slow: Block) -> Value {
-        let known = self.tag_of(src).filter(|&t| t < abi::REF && t != abi::HOLE);
+    fn append_word(&mut self, on: u32, src: u32, number: Option<Value>, slow: Block) -> Value {
+        let known = number.map(|_| abi::NUM).or_else(|| self.tag_of(src).filter(|&t| t < abi::REF && t != abi::HOLE));
         let (view, storage, n) = self.open_list(on, slow);
         let room = self.b.load(MemKind::I64, storage, abi::LIST_CAPACITY_OFFSET);
         let limit = self.b.iconst(Type::I64, i64::from(u32::MAX - 1));
         let mut tests = vec![self.b.icmp(IntCC::Ult, n, room), self.b.icmp(IntCC::Ult, n, limit)];
-        let tag = self.tag(src);
+        let tag = match known { Some(t) => self.int(t), None => self.tag(src) };
         if known.is_none() {
             let hole = self.int(abi::HOLE);
             tests.push(self.b.icmp(IntCC::Ne, tag, hole));
@@ -147,9 +150,12 @@ impl Lower<'_, '_, '_> {
         self.check(fits, slow);
         let to = words::element_at(&mut self.b, view, n);
         if known.is_some() {
-            let bits = self.bits(MemKind::I64, src);
+            let (kind, bits) = match number {
+                Some(v) => (MemKind::F64, v),
+                None => (MemKind::I64, self.bits(MemKind::I64, src)),
+            };
             self.put_tag(to, 0, tag);
-            self.b.store(MemKind::I64, to, bits, abi::BITS_OFFSET as i32);
+            self.b.store(kind, to, bits, abi::BITS_OFFSET as i32);
         } else if src != on && self.ends.free_at(self.pc + 1, src as usize)
             && unnamed_range(self.f, src, src + 1) && self.overlay.as_ref().is_none_or(|o| !o.lent.contains(&src))
         {
@@ -204,7 +210,7 @@ impl Lower<'_, '_, '_> {
     /// [`Op::Append`] of one element where the list has room for it.
     pub(super) fn append(&mut self, to: u32, item: u32) -> Result<(), String> {
         let slow = self.b.create_block();
-        self.append_word(to, item, slow);
+        self.append_word(to, item, None, slow);
         self.or(slow, |l| l.call(Service::Append, to, item, 1, 0))
     }
 }

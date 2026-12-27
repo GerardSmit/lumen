@@ -1338,7 +1338,7 @@ impl<'f> Lower<'_, 'f, '_> {
                             continue;
                         }
                     }
-                    let passed = if matches!(act, Act::Call { .. }) && t.acts[&pc].len() == 1 && used.is_some() {
+                    let passed = if matches!(act, Act::Call { .. } | Act::Attempt { .. }) && t.acts[&pc].len() == 1 && used.is_some() {
                         self.pass_numbers(&before)?
                     } else { BTreeSet::new() };
                     let values = self.held(&before, |r| {

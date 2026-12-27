@@ -2,7 +2,7 @@
 //! with an owner of its own, which the callee takes. Neither passes through the activation here. A result that is
 //! expected to be a number comes back in a register.
 //!
-//! [`Lower::passable`] says beforehand which calls end in [`Lower::plain_call`], the only one that takes values.
+//! [`Lower::passable`] identifies calls to [`Lower::plain_call`]. A guarded push can also take a number directly.
 use super::*;
 use super::super::{direct, Results};
 use crate::ir::Op;
@@ -12,6 +12,16 @@ use crate::ir::Op;
 pub(in super::super) struct Passing {
     pub numbers: Vec<(u32, Value)>,
     pub loans: Vec<(u32, (Value, Value))>,
+}
+
+/// Keep a temporary out of the activation when only a missed push can read it again.
+/// The receiver and method guards still read their normal operands from the frame.
+fn pushed(f: &ir::Function, pc: usize, ends: &ir::live::Ends) -> Option<u32> {
+    let Op::Attempt { id: Intrinsic::ListPush, args, on, callee, dst, .. } = &f.code[pc].op else { return None };
+    let &[src] = args.as_slice() else { return None };
+    if src == *on || *callee == Some(src) || src == *dst || !ends.free_at(pc + 1, src) { return None; }
+    let r = src as u32;
+    super::super::unnamed_range(f, r, r + 1).then_some(r)
 }
 
 impl Passing {
@@ -68,7 +78,9 @@ impl Lower<'_, '_, '_> {
     /// Take the numbers that the call at the current instruction hands over. Gives their registers.
     pub(super) fn pass_numbers(&mut self, before: &Regs) -> Result<BTreeSet<u32>, String> {
         let mut passed = BTreeSet::new();
-        let Some((args, _)) = self.passable() else { return Ok(passed) };
+        let args = if let Some(r) = pushed(self.f, self.pc, &self.ends) { r..r + 1 }
+            else if let Some((args, _)) = self.passable() { args }
+            else { return Ok(passed) };
         let bail = self.b.current_block().ok_or("no current block")?;
         for r in args.filter(|r| before.get(r) == Some(&Kind::Num)) {
             let v = self.numbers(bail)?.get(r, Type::F64);
@@ -93,6 +105,32 @@ impl Lower<'_, '_, '_> {
 mod tests {
     use super::*;
     use lumen_codegen::{Function, Signature};
+
+    #[test]
+    fn only_a_push_temporary_dead_on_success_can_wait_for_the_miss() {
+        let pick = |live: bool, receiver: bool, method: bool| {
+            let mut b = ir::Builder::new("push", 1);
+            let (src, dst) = (b.reg(), b.reg());
+            b.constant(src, Const::Num(-0.0));
+            let other = b.label();
+            let kinds = ir::Kinds::of(&[abi::ON_LIST]);
+            b.emit(Op::Attempt {
+                dst, id: Intrinsic::ListPush, on: if receiver { src } else { 0 }, kinds,
+                callee: method.then_some(src), args: vec![src], other,
+            });
+            b.ret([if live { src } else { dst }]);
+            b.bind(other);
+            b.ret([src]);
+            let f = b.finish().unwrap();
+            let ends = ir::live::Ends::of(&f);
+            assert!(!ends.ends(1, src));
+            pushed(&f, 1, &ends)
+        };
+        assert!(pick(false, false, false).is_some());
+        assert_eq!(pick(true, false, false), None);
+        assert_eq!(pick(false, true, false), None);
+        assert_eq!(pick(false, false, true), None);
+    }
 
     #[test]
     fn values_go_in_the_order_of_the_arguments() {
