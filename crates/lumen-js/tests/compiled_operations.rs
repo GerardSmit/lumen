@@ -267,5 +267,5 @@ programs! {
     iterators joined_texts lengths_and_signs list_callbacks list_steps lists_with_holes loops_over_lists math_arguments
     names_visited numbered_literals objects_or_numbers primitive_fields return_on_a_rare_way
     scopes_apart setters super_lookups text_numbers text_parts truths values_before_throws
-    values_past_throws
+    values_past_throws ordered_runs
 }
