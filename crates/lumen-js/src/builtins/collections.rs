@@ -350,17 +350,7 @@ unsafe fn entries_in(this: u64, kind: CollectionKind) -> Option<std::ptr::NonNul
 unsafe extern "C" fn word_read<const ID: u8>(_: *mut u8, this: u64, key: u64, _: u64) -> u64 {
     let (kind, _) = lookup::reads(ID);
     let Some(entries) = entries_in(this, kind) else { return kept_word(None) };
-    let of = std::mem::ManuallyDrop::new(crate::value::PackedValue::from_bits(key));
-    match entries.as_ref().word_near(matches!(kind, CollectionKind::Map | CollectionKind::WeakMap), &of) {
-        Some(found) => read_word::<ID>(found),
-        None => word_read_far::<ID>(entries, key),
-    }
-}
-
-/// [`word_read`] where a few steps do not tell. That keeps no register over a call.
-#[cfg(feature = "jit")]
-#[inline(never)]
-unsafe extern "C" fn word_read_far<const ID: u8>(entries: std::ptr::NonNull<CollectionData>, key: u64) -> u64 {
+    // SAFETY: the JIT keeps the argument alive until this call returns.
     let key = std::mem::ManuallyDrop::new(crate::value::PackedValue::from_bits(key));
     read_word::<ID>(entries.as_ref().word_at(&key))
 }
@@ -384,14 +374,21 @@ unsafe extern "C" fn word_size<const MAP: bool>(_: *mut u8, this: u64, _: u64, _
 
 #[cfg(feature = "jit")]
 unsafe extern "C" fn word_map_set(_: *mut u8, this: u64, key: u64, value: u64) -> u64 {
-    let done = entries_in(this, CollectionKind::Map).is_some_and(|mut data| data.as_mut().put(&borrowed(key), &borrowed(value)));
-    if done { this } else { kept_word(None) }
+    put_words(this, CollectionKind::Map, key, value)
 }
 
 #[cfg(feature = "jit")]
 unsafe extern "C" fn word_set_add(_: *mut u8, this: u64, key: u64, _: u64) -> u64 {
-    let done = entries_in(this, CollectionKind::Set).is_some_and(|mut data| data.as_mut().put(&borrowed(key), &Value::Undefined));
-    if done { this } else { kept_word(None) }
+    put_words(this, CollectionKind::Set, key, crate::value::PACK_UNDEFINED)
+}
+
+#[cfg(feature = "jit")]
+#[inline(always)]
+unsafe fn put_words(this: u64, kind: CollectionKind, key: u64, value: u64) -> u64 {
+    let Some(mut data) = entries_in(this, kind) else { return kept_word(None) };
+    // SAFETY: the arguments are live words held by the caller, even during table growth.
+    let held = |w| std::mem::ManuallyDrop::new(crate::value::PackedValue::from_bits(w));
+    if data.as_mut().put_words(&held(key), &held(value)) { this } else { kept_word(None) }
 }
 
 pub(super) fn install_collections(it: &mut Interp) {

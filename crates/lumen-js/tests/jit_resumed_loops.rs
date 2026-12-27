@@ -74,6 +74,14 @@ fn iterator_helpers_only_publish_results_on_public_calls() {
 }
 
 #[test]
+fn packed_collection_calls_keep_overflow_keys_and_live_cursors() {
+    check(
+        include_str!("fixtures/iteration/collections.js"),
+        "5120|69|69|280|200|200|200|200|200|true|69|true|true|17|69|added|true",
+    );
+}
+
+#[test]
 fn nested_resumes_check_the_parked_position_after_every_collection() {
     check(include_str!("fixtures/iteration/suspend.js"), "18000|0|0|12|x2|1|2|5|threw B|endA|1|TypeError|end3");
 }
