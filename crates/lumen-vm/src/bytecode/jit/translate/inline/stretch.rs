@@ -1625,8 +1625,12 @@ impl<L: Lang> Tr<'_, '_, L> {
                 let both = words.map(|w| Iv::Word(w, es.words));
                 (self.element_of(both, pair)?, position)
             }
-            Element::Placed { word, index, pair, position } => {
-                (self.element_of([Iv::Num(index), Iv::Word(word, es.words)], pair)?, position)
+            Element::Placed { word, index, position } => {
+                let value = match word {
+                    Some(w) => self.element_of([Iv::Num(index), Iv::Word(w, es.words)], true)?,
+                    None => Iv::Num(index),
+                };
+                (value, position)
             }
         })
     }
@@ -1671,10 +1675,19 @@ impl<L: Lang> Tr<'_, '_, L> {
         let more = self.fb.f64const(if pair { PLACED } else { PLACE });
         let index = self.fb.binary(BinaryOp::Fsub, position, more);
         let on = self.value_addr(seq, L::JIT_ELEM?.tags, bail)?;
-        let (word, there) = self.next_element(on, index, bail)?;
+        let (word, there) = if pair {
+            let (w, there) = self.next_element(on, index, bail)?;
+            (Some(w), there)
+        } else {
+            // The position must still denote an index alone. Even a hole has
+            // one, and only the current length decides whether it is present.
+            emit::integer_within(&mut self.fb, index, 0, emit::EXACT, bail);
+            let n = (L::JIT_SEQUENCE?.len_native)(&mut self.fb, on, bail);
+            (None, self.fb.fcmp(FloatCC::Lt, index, n))
+        };
         let one = self.fb.f64const(1.0);
         let position = self.fb.binary(BinaryOp::Fadd, position, one);
-        Some((Element::Placed { word, index, pair, position }, there))
+        Some((Element::Placed { word, index, position }, there))
     }
 
     /// The step of a loop over the characters of the text `over` from `position`, and whether there is one.

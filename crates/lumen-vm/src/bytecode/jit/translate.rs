@@ -1935,8 +1935,11 @@ impl<L: Lang> Tr<'_, '_, L> {
         let default_nil = unsafe { *std::ptr::from_ref(&L::Value::default()).cast::<u8>() } == self.spec.nil_tag;
         let branch = self.branch_reads(c);
         let tv = branch.map(|_| self.fb.append_block_param(done, Type::I32));
-        let entries = seq.next.is_some() && !self.aot && default_nil && self.p.jit.steps_entries(pc).is_some();
-        if entries {
+        let next = seq.next.filter(|_| !self.aot && default_nil);
+        // The leaf checks the actual cursor. Only ordinary numeric positions
+        // can use the indexed load before it.
+        let seen = &self.p.jit;
+        if next.is_some() && (seen.steps_entries(pc).is_some() || seen.steps_placed(pc).is_some() || seen.steps_text(pc) || seen.steps_asked(pc)) {
             self.fb.jump(slow, &[]);
             self.fb.switch_to_block(slow);
         } else {
@@ -1944,7 +1947,6 @@ impl<L: Lang> Tr<'_, '_, L> {
             self.fb.switch_to_block(slow);
             self.fb.mark_cold();
         }
-        let next = seq.next.filter(|_| !self.aot && default_nil);
         if let Some(next) = next {
             let f = self.helper(next as usize, &[PTR, PTR, PTR], Some(Type::I32));
             let (at, to) = (self.slot_addr(b), self.slot_addr(a));

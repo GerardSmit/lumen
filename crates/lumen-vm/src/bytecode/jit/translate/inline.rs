@@ -510,8 +510,8 @@ enum Element {
     At { word: V, index: V },
     /// The one with the first of `words`, or the pair with both; the loop is at `position` then.
     Entry { words: [V; 2], pair: bool, position: V },
-    /// The one at `index`, in `word`: that index, or the pair of both; the loop is at `position` then.
-    Placed { word: V, index: V, pair: bool, position: V },
+    /// The index alone or, with a word, the pair of both. The loop is at `position` then.
+    Placed { word: Option<V>, index: V, position: V },
 }
 
 /// How the unmade things of the ways into a block meet.
