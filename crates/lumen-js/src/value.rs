@@ -1682,31 +1682,14 @@ impl Object {
         if len <= heap::ARRAY_BOX_MAX {
             return Self::alloc_array_iter(proto, values, 0);
         }
-        // A long run lives outside the box. Give the sidecar a valid owner
-        // before consuming the iterator, which can unwind.
-        let usual = with_gc_state(|state| state.arrays_have(&proto));
-        let obj = Self::alloc_in(proto, Props::array_shell(), Exotic::Array, heap::SlotClass::Array0);
-        let bx = Gc::as_ptr(&obj) as *mut GcBox;
-        {
-            let mut b = obj.borrow_mut();
-            b.props.entries.push(Property::data(Value::Num(len as f64), true, false, false));
-            // SAFETY: Array0 has exactly the named cells and an unused sidecar.
-            unsafe { b.props.elems.adopt_in_box(heap::inline_dense(bx), 0, values) };
-            if usual {
-                b.props.mark_plain_array();
-            }
-        }
-        obj
+        let packed: Vec<_> = values.map(PackedValue::pack).collect();
+        Self::new_array_from_packed(proto, props::PackedVec::from(packed))
     }
 
     /// [`Object::new_array_from_iter`] over an owned vector.
     #[inline]
     pub(crate) fn new_array_from_vec(proto: Option<Gc>, values: Vec<Value>) -> Gc {
-        if values.len() <= heap::ARRAY_BOX_MAX {
-            return Self::new_array_from_iter(proto, values.into_iter());
-        }
-        let packed: Vec<PackedValue> = values.into_iter().map(PackedValue::pack).collect();
-        Self::new_array_from_packed(proto, props::PackedVec::from(packed))
+        Self::new_array_from_iter(proto, values.into_iter())
     }
 
     /// An array without elements that is `len` long, with room for the first of them.
@@ -1807,16 +1790,14 @@ impl Object {
         del: usize,
         items: impl ExactSizeIterator<Item = PackedValue>,
     ) -> Gc {
-        // A larger inline class shares its tail between names and elements. Only
-        // ARRAY_CELLS belong to names, even when the box could hold more of them.
+        if del > heap::ARRAY_BOX_MAX {
+            let mut packed = props::PackedVec::default();
+            source.splice_into(start, del, items, &mut packed);
+            return Self::new_array_from_packed(Some(proto), packed);
+        }
+        // Only ARRAY_CELLS belong to names, even in a larger inline class.
         let mut result = Self::alloc_array_storage(Some(proto), del, Some(del), |slot, room| unsafe {
-            if del <= room {
-                props::DenseStorage::write_in_box(slot, room, std::iter::empty())
-            } else {
-                let mut elems = props::DenseStorage::default();
-                elems.install_in_box(slot, props::PackedVec::default());
-                elems
-            }
+            props::DenseStorage::write_in_box(slot, room, std::iter::empty())
         });
         let obj = Gc::get_mut(&mut result).unwrap().get_mut();
         source.splice_into(start, del, items, obj.props.elems.packed_mut().unwrap());
