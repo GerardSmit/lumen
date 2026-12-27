@@ -824,6 +824,18 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let known = self.sorted_getter(body.q, pc, obj, slow);
         let mut s = State::new(i.a() + 1);
         let mut budget = MAX_TREE_WORDS;
+        if known.is_none() {
+            if let Some(Flow::Meet(ways)) = self.split_getters(&body, &s, (pc, *i), obj, &mut budget) {
+                let (facts, clean) = (self.facts.clone(), self.clean);
+                for (b, way) in ways {
+                    self.fb.switch_to_block(b);
+                    (self.facts, self.clean) = (facts.clone(), clean);
+                    let Slot::Val(v) = way.env[i.a()] else { return None };
+                    self.inline_result(pc, way.now(v)?, i.a(), &way.writes, slow, join)?;
+                }
+                return Some(());
+            }
+        }
         let Flow::Next = self.computed_field(&body, &mut s, pc, i, obj, known, &mut budget)? else { return None };
         let Slot::Val(v) = s.env[i.a()] else { return None };
         self.inline_result(pc, s.now(v)?, i.a(), &s.writes, slow, join)
@@ -2706,6 +2718,9 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 };
                 if getter.is_some() {
                     return self.computed_field(body, s, at, &i, obj, getter, budget);
+                }
+                if let Some(flow) = self.split_getters(body, s, (at, i), obj, budget) {
+                    return Some(flow);
                 }
                 if let Iv::Rec(rec) = obj {
                     let v = self.record_field(s, rec, q.names(i.k()), bail)?;
@@ -5586,8 +5601,10 @@ fn op_refusal<L: Lang>(q: &Frozen<L>, at: usize, i: crate::bytecode::Insn, depth
         }
         Some(Op::GetGlobal) if L::JIT_LEAF_GLOBAL.is_some() => {}
         Some(Op::Add) if !(stretch && L::JIT_JOIN.is_some()) && adds_no_numbers(q, at, &i) => return Some(Why::Op(Op::Add, at)),
-        Some(Op::GetField)
-            if L::JIT_FIELD.is_some_and(|f| (f.calls)(q.ic(i.ic())) && (f.getter.is_none() || !gets(q, at + i.len as usize - 1, stretch))) =>
+        Some(Op::GetField) if L::JIT_FIELD.is_some_and(|f| {
+            (f.calls)(q.ic(i.ic())) && (f.getter.is_none()
+                || !(gets(q, at + i.len as usize - 1, stretch) || stretch && q.settled_at(at).next().is_some()))
+        }) =>
         {
             return Some(Why::Op(Op::GetField, at));
         }

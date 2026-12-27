@@ -680,6 +680,9 @@ fn same<V: VmValue>(a: &V, b: &V) -> bool {
 /// what they write. The last time nothing is.
 const MOST_LOOKS: usize = 4;
 
+/// Maximum number of distinct functions reached by splitting one call or field read by sort.
+pub(super) const MOST_WAYS: usize = 4;
+
 /// The code words of a function too long to run in place that are looked into all the same: what
 /// it does at first may.
 const NEAR: usize = 2 * MAX_WORDS;
@@ -945,9 +948,12 @@ impl<L: Lang> Walker<'_, L> {
                 }
             }
         }
-        if let [Known::Getter(word)] = all[..] {
-            self.know(word);
-            self.settle((pc, pc + i.len as usize - 1), word, &|n| on.clone().filter(|_| n == 0), 0);
+        if all.len() <= MOST_WAYS && all.iter().all(|what| matches!(what, Known::Getter(_))) {
+            for &what in &all {
+                let Known::Getter(word) = what else { unreachable!() };
+                self.know(word);
+                self.settle((pc, pc + i.len as usize - 1), word, &|n| on.clone().filter(|_| n == 0), 0);
+            }
         }
         let words: Arc<[u64]> = all.into_iter().map(Known::word).collect::<Option<_>>()?;
         match words[..] {
