@@ -623,22 +623,19 @@ impl<'a> Parser<'a> {
         if neg {
             i += 1;
         }
-        let int_start = i;
-        let mut n: i64 = 0;
-        match b.get(i) {
-            Some(b'0') => i += 1,
-            Some(&c @ b'1'..=b'9') => {
-                n = (c - b'0') as i64;
+        let mut small = match b.get(i) {
+            Some(b'0') => {
                 i += 1;
-                while let Some(&c) = b.get(i).filter(|c| c.is_ascii_digit()) {
-                    n = n.wrapping_mul(10).wrapping_add((c - b'0') as i64);
-                    i += 1;
-                }
+                (!neg).then_some(0)
             }
-            Some(b'.') if self.opts.literal && digit(i + 1) => {}
+            Some(b'1'..=b'9') => {
+                let (len, value) = crate::scan::decimal_prefix(&b[i..]);
+                i += len;
+                value.map(|n| if neg { -n } else { n })
+            }
+            Some(b'.') if self.opts.literal && digit(i + 1) => None,
             _ => return None,
-        }
-        let mut small = (i - int_start <= 15).then_some(if neg { -n } else { n });
+        };
         let mut is_float = false;
         if b.get(i) == Some(&b'.') && digit(i + 1) {
             is_float = true;
@@ -660,7 +657,7 @@ impl<'a> Parser<'a> {
                 i = j;
             }
         }
-        if is_float || neg && n == 0 {
+        if is_float {
             small = None;
         }
         self.pos = i;
@@ -1066,6 +1063,8 @@ mod tests {
             .number()
             .unwrap();
         assert_eq!((n.small_int(), n.to_f64()), (None, 1234567890123456.0));
+        let n = Parser::new("-9223372036854775808", Options::JSON).number().unwrap();
+        assert_eq!((n.small_int(), n.to_f64()), (None, i64::MIN as f64));
     }
 
     #[test]

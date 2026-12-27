@@ -2,6 +2,22 @@
 
 use alloc::{string::String, vec, vec::Vec};
 
+/// Length of the leading decimal digits and, for one through fifteen
+/// digits, their value (exact in both i64 and binary64).
+#[cfg(any(feature = "hosted", feature = "json", feature = "portable-numbers-text"))]
+#[inline]
+pub(crate) fn decimal_prefix(bytes: &[u8]) -> (usize, Option<i64>) {
+    let mut value = 0i64;
+    let mut len = 0;
+    for &byte in bytes {
+        let digit = byte.wrapping_sub(b'0');
+        if digit > 9 { break; }
+        value = value.wrapping_mul(10).wrapping_add(i64::from(digit));
+        len += 1;
+    }
+    (len, (1..=15).contains(&len).then_some(value))
+}
+
 /// Whether text is empty or consists only of WHATWG ASCII whitespace.
 /// Non-ASCII spaces and vertical tab are not included. This borrows the input
 /// and shares the exact byte classifier used by forgiving decoding and URLs.

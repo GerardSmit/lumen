@@ -7943,94 +7943,12 @@ pub(crate) fn array_index(n: f64) -> Option<u32> {
     lumen_common::float::exact_u32(n).filter(|&i| i != u32::MAX)
 }
 
-/// Parse a string to a Number per the (simplified) StringToNumber grammar: trimmed, empty → 0,
-/// supports decimals, `Infinity`, and `0x`/`0o`/`0b` radix prefixes.
+/// StringToNumber also converts an empty or whitespace-only string to zero.
 pub(crate) fn parse_number(s: &str) -> f64 {
-    // Plain decimal digits (ids, ports, counts): exact below 2^53, no trimming or validation.
-    let b = s.as_bytes();
-    if !b.is_empty() && b.len() <= 15 && b.iter().all(u8::is_ascii_digit) {
-        return b.iter().fold(0u64, |acc, &d| acc * 10 + (d - b'0') as u64) as f64;
-    }
-    // StrWhiteSpace includes U+FEFF (which Rust's char::is_whitespace omits).
-    let t = s.trim_matches(crate::builtins::is_js_ws);
-    if t.is_empty() {
-        return 0.0;
-    }
-    match t {
-        "Infinity" | "+Infinity" => return f64::INFINITY,
-        "-Infinity" => return f64::NEG_INFINITY,
-        _ => {}
-    }
-    // Radix literals take no sign and may exceed i64, so fold digit-by-digit into an f64.
-    let radix = |digits: &str, r: u32| -> f64 {
-        if digits.is_empty() {
-            return f64::NAN;
-        }
-        let mut acc = 0f64;
-        for c in digits.chars() {
-            match c.to_digit(r) {
-                Some(d) => acc = acc * r as f64 + d as f64,
-                None => return f64::NAN,
-            }
-        }
-        acc
-    };
-    if let Some(hex) = t.strip_prefix("0x").or_else(|| t.strip_prefix("0X")) {
-        return radix(hex, 16);
-    }
-    if let Some(oct) = t.strip_prefix("0o").or_else(|| t.strip_prefix("0O")) {
-        return radix(oct, 8);
-    }
-    if let Some(bin) = t.strip_prefix("0b").or_else(|| t.strip_prefix("0B")) {
-        return radix(bin, 2);
-    }
-    // Rust's f64 parser accepts "inf"/"nan" spellings the StrDecimalLiteral grammar doesn't,
-    // so validate the shape first.
-    if is_decimal_literal(t) {
-        t.parse::<f64>().unwrap_or(f64::NAN)
-    } else {
-        f64::NAN
-    }
-}
-
-/// StrDecimalLiteral (sans Infinity): `[+-]? (Digits ('.' Digits?)? | '.' Digits) ([eE][+-]?Digits)?`.
-fn is_decimal_literal(s: &str) -> bool {
-    let b = s.as_bytes();
-    let mut i = 0;
-    if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
-        i += 1;
-    }
-    let start = i;
-    while i < b.len() && b[i].is_ascii_digit() {
-        i += 1;
-    }
-    let int_digits = i - start;
-    let mut frac_digits = 0;
-    if i < b.len() && b[i] == b'.' {
-        i += 1;
-        let fs = i;
-        while i < b.len() && b[i].is_ascii_digit() {
-            i += 1;
-        }
-        frac_digits = i - fs;
-    }
-    if int_digits == 0 && frac_digits == 0 {
-        return false;
-    }
-    if i < b.len() && (b[i] == b'e' || b[i] == b'E') {
-        i += 1;
-        if i < b.len() && (b[i] == b'+' || b[i] == b'-') {
-            i += 1;
-        }
-        let es = i;
-        while i < b.len() && b[i].is_ascii_digit() {
-            i += 1;
-        }
-        if i == es {
-            return false;
-        }
-    }
-    i == b.len()
+    use lumen_common::float::text::{parse_number_with, NumberStyle};
+    parse_number_with(s, NumberStyle::Ecma).unwrap_or_else(|| {
+        if s.trim_matches(crate::builtins::is_js_ws).is_empty() { 0.0 } else { f64::NAN }
+    })
 }
 
 /// Where an identifier `Reference`'s binding lives, resolved exactly once.

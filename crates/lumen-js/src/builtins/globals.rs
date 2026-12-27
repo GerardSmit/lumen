@@ -134,8 +134,12 @@ pub(super) fn nf_is_nan(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value,
 }
 
 pub(super) fn nf_parse_float(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
-    let s = ab(i.to_string(&arg(a, 0)))?;
-    Ok(Value::Num(parse_float(&s)))
+    Ok(Value::Num(match a.first() {
+        Some(Value::Str(s)) => parse_float(s),
+        // Decimal formatting round-trips, except that either zero prints as "0".
+        Some(Value::Num(n)) => if *n == 0.0 { 0.0 } else { *n },
+        _ => parse_float(&ab(i.to_string(&arg(a, 0)))?),
+    }))
 }
 
 pub(super) fn nf_parse_int(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Value, Value> {
@@ -145,13 +149,20 @@ pub(super) fn nf_parse_int(i: &mut Interp, _t: Value, a: &[Value]) -> Result<Val
             return Ok(Value::Num(if *n == 0.0 { 0.0 } else { n.trunc() }));
         }
     }
-    let s = ab(i.to_string(&arg(a, 0)))?;
+    let converted;
+    let s = match a.first() {
+        Some(Value::Str(s)) => s,
+        _ => {
+            converted = ab(i.to_string(&arg(a, 0)))?;
+            &converted
+        }
+    };
     // The radix is ToUint32'd (wrapping), so e.g. 2^32+2 means radix 2 and Infinity means 0.
     let radix = match arg(a, 1) {
         Value::Undefined => 0,
         v => ab(i.to_uint32(&v))?,
     };
-    Ok(Value::Num(parse_int(&s, radix)))
+    Ok(Value::Num(parse_int(s, radix)))
 }
 
 pub(super) fn install_console(it: &mut Interp) {
@@ -171,9 +182,9 @@ pub(super) fn install_console(it: &mut Interp) {
 }
 
 fn parse_int(s: &str, radix: u32) -> f64 {
-    lumen_common::float::text::parse_integer(s.trim_matches(is_js_ws), radix, true).unwrap_or(f64::NAN)
+    lumen_common::float::text::parse_integer(s, radix, true).unwrap_or(f64::NAN)
 }
 
 fn parse_float(s: &str) -> f64 {
-    lumen_common::float::text::parse_number_prefix(s.trim_start_matches(is_js_ws)).unwrap_or(f64::NAN)
+    lumen_common::float::text::parse_number_prefix(s).unwrap_or(f64::NAN)
 }
