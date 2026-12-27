@@ -107,12 +107,12 @@ pub(super) fn take(b: &mut FunctionBuilder<'_>, birth: Value, miss: Block) -> Va
     let most = b.load(MemKind::I64, birth, field(offset_of!(abi::Birth, most)));
     let (left, due) = (b.load(MemKind::I64, left_at, 0), b.load(MemKind::I64, due_at, 0));
     let (less, live) = (b.binary(Bin::Isub, left, one), b.binary(Bin::Isub, due, left));
-    let slot = b.load(MemKind::I64, head, 0);
-    let tests = [b.icmp(IntCC::Sgt, less, zero), b.icmp(IntCC::Slt, live, most), b.icmp(IntCC::Ne, slot, zero)];
+    let tests = [b.icmp(IntCC::Sgt, less, zero), b.icmp(IntCC::Slt, live, most)];
     let may = emit::all(b, &tests);
     b.guard(may, miss);
-    let next = b.load(MemKind::I64, slot, abi::VIEW_OFFSET as i32);
-    b.store(MemKind::I64, head, next, 0);
+    let slot = crate::bytecode::jit::boxes::take_free(
+        b, head, MemKind::I64, abi::VIEW_OFFSET as i32, lumen_codegen::MemFlags::DEFAULT, miss,
+    );
     b.store(MemKind::I64, left_at, less, 0);
 
     let [mark, marked, count, done] = std::array::from_fn(|_| b.create_block());
