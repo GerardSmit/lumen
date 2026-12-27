@@ -44,6 +44,25 @@ impl Interp {
         ))
     }
 
+    /// The elements removed by a plain packed splice, in their final storage.
+    pub(crate) fn make_splice(
+        &self,
+        source: &mut lumen_vm::table::PackedVec<PackedValue>,
+        start: usize,
+        del: usize,
+        items: &[Value],
+    ) -> Value {
+        let added = items.iter().cloned().map(PackedValue::pack);
+        if del != 0 && !compact_arrays() {
+            let removed = source.splice(start, del, added);
+            return self.make_array_classic(removed.into_iter().map(PackedValue::into_value).collect());
+        }
+        if del != 0 {
+            note_compact();
+        }
+        Value::Obj(Object::new_spliced_array(self.array_proto.clone(), source, start, del, added))
+    }
+
     /// The `RegExp.prototype.exec` match array: packed captures and the `index` / `input` /
     /// `groups` data properties, built in their final shape (no per-property transitions).
     pub(crate) fn make_exec_result(
@@ -90,7 +109,7 @@ impl Interp {
     }
 }
 
-fn compact_arrays() -> bool {
+pub(crate) fn compact_arrays() -> bool {
     static COMPACT: OnceLock<bool> = OnceLock::new();
     *COMPACT.get_or_init(|| std::env::var_os("LUMEN_NO_COMPACT_BUILTIN_ARRAYS").is_none())
 }

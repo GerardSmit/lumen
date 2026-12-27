@@ -348,16 +348,7 @@ impl Props {
         start: usize,
         end: usize,
     ) -> Option<super::PackedVec> {
-        if let Some(pv) = self.elems.packed_vec() {
-            if start <= end && end <= pv.len() && pv.all_flat() {
-                return Some(pv.copy_flat(start, end));
-            }
-        }
-        let run = self.elems.packed_ref()?.get(start..end)?;
-        if !self.elems.packed_known_plain() && run.iter().any(PackedValue::is_hole) {
-            return None;
-        }
-        Some(super::PackedVec::copies_of(&[run]))
+        self.elems.packed_vec()?.copy_plain(start, end)
     }
 
     /// The packed element slice, when this map uses packed storage.
@@ -539,16 +530,15 @@ impl Props {
         true
     }
 
-    /// `splice(start, del, ...items)` on a packed array of `len` plain elements with no far
-    /// keys; returns the removed values. The caller has proved (when the array grows) that new
-    /// indices can't reach a prototype setter and that the array is extensible.
-    pub(crate) fn splice_packed(
+    /// Storage for `splice(start, del, ...items)` on a packed array of `len` plain elements
+    /// with no far keys. When the array grows the caller has proved that new indices can't
+    /// reach a prototype setter and that the array is extensible.
+    pub(crate) fn for_splice(
         &mut self,
         len: u32,
         start: usize,
         del: usize,
-        items: &[Value],
-    ) -> Option<Vec<Value>> {
+    ) -> Option<&mut super::PackedVec> {
         if self.has_far.get() || !self.elem_mode.get() || start + del > len as usize {
             return None;
         }
@@ -556,12 +546,7 @@ impl Props {
             return None;
         }
         self.note_structural();
-        let removed = self.elems.packed_mut()?.splice(
-            start,
-            del,
-            items.iter().cloned().map(PackedValue::pack),
-        );
-        Some(removed.into_iter().map(PackedValue::into_value).collect())
+        self.elems.packed_mut()
     }
 
     /// Append the next dense element while *building a fresh array in order*: element index ==

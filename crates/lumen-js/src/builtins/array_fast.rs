@@ -907,10 +907,6 @@ fn array_join_inner(i: &mut Interp, o: Gc, args: &[Value]) -> Result<Value, Valu
     Ok(Value::from_string(out))
 }
 
-/// Short slices go through the generic `Out` path (its small-array allocation is already one
-/// block); longer ones clone the packed run directly.
-const INLINE_SLICE_MAX: u64 = 16;
-
 pub(super) fn array_slice(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
     let o = arr_to_object(i, &this)?;
     // The total length may be near 2^53 for an array-like; only the copied span (end-start) is
@@ -932,20 +928,15 @@ pub(super) fn array_slice(i: &mut Interp, this: Value, args: &[Value]) -> Result
             ));
         }
     }
-    // Dense fast path: clone the packed run property by property into the result's storage.
-    if custom.is_none() && count > INLINE_SLICE_MAX {
+    // Even a short packed run can go straight into the result's own slots. An
+    // array-like may have indices wider than the target's pointers.
+    if custom.is_none() && count > 0 && crate::interpreter::compact_arrays() {
         let copy = {
             let b = o.borrow();
-            plain_elems(&b)
-                .then(|| {
-                    crate::value::Object::slice_packed(
-                        &b,
-                        start as usize,
-                        end as usize,
-                        i.array_proto.clone(),
-                    )
-                })
-                .flatten()
+            match (plain_elems(&b), usize::try_from(start), usize::try_from(end)) {
+                (true, Ok(from), Ok(to)) => Object::slice_packed(&b, from, to, i.array_proto.clone()),
+                _ => None,
+            }
         };
         if let Some(a) = copy {
             return Ok(Value::Obj(a));
@@ -973,6 +964,13 @@ pub(super) fn array_slice(i: &mut Interp, this: Value, args: &[Value]) -> Result
 }
 
 pub(super) fn array_concat(i: &mut Interp, this: Value, args: &[Value]) -> Result<Value, Value> {
+    // Ordinary calls can use the same guarded runs as calls on words.
+    #[cfg(feature = "jit")]
+    if crate::interpreter::compact_arrays() {
+        if let Some(result) = super::quick::concat(i, &this, args) {
+            return Ok(result);
+        }
+    }
     // ToObject(this): a primitive receiver is boxed (and spread/appended as its wrapper).
     let recv = Value::Obj(arr_to_object(i, &this)?);
     let custom = species(i, &recv, 0)?;
@@ -1062,13 +1060,11 @@ pub(super) fn array_splice_impl(
         let mut b = o.borrow_mut();
         let new_len = len - delete_count + item_count;
         if plain_len(&b) == Some(len as u32) && new_len <= u32::MAX as i64 {
-            if let Some(removed) =
-                b.props
-                    .splice_packed(len as u32, start as usize, delete_count as usize, items)
-            {
+            let (start, del) = (start as usize, delete_count as usize);
+            if let Some(source) = b.props.for_splice(len as u32, start, del) {
+                let removed = i.make_splice(source, start, del, items);
                 store_len(&mut b, new_len as u32);
-                drop(b);
-                return Ok(i.make_array(removed));
+                return Ok(removed);
             }
         }
     }

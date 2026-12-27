@@ -7,7 +7,6 @@ mod tests;
 impl Props {
     #[inline]
     pub(crate) fn float_at(&self, slot: usize) -> Option<f64> {
-        let word = self.entries.word(slot)?;
-        if self.computed(slot) { None } else { word.as_num() }
+        self.data_packed(slot)?.as_num()
     }
 }

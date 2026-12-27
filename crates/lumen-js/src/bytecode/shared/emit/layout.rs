@@ -2785,14 +2785,14 @@ pub(crate) fn plain_close(
 /// [`WordFn::inline`](lumen_vm::bytecode::jit::WordFn::inline) of `Array.prototype.push`: a
 /// number or an object onto packed elements with room for it.
 #[cfg(feature = "jit")]
-pub(crate) fn push_word(
+pub(crate) fn push_word<const TAKE: bool>(
     fb: &mut FunctionBuilder,
     view: *const u8,
     pins: &mut Vec<std::rc::Rc<dyn std::any::Any>>,
     [this, v, _]: [IrValue; 3],
     miss: Block,
 ) -> Option<IrValue> {
-    append(fb, view, pins, this, v, None, miss)
+    append::<TAKE>(fb, view, pins, this, v, None, miss)
 }
 
 /// `WordMany::adds`: what is set behind the last element of an array becomes one of its elements.
@@ -2812,7 +2812,7 @@ pub(crate) fn append_word(
     [this, v, at]: [IrValue; 3],
     miss: Block,
 ) -> Option<IrValue> {
-    append(fb, view, pins, this, v, Some(at), miss)
+    append::<false>(fb, view, pins, this, v, Some(at), miss)
 }
 
 /// The packed elements of an array whose own writable `length` counts them.
@@ -3001,7 +3001,7 @@ unsafe extern "C" fn more_room(all: *mut lumen_vm::table::PackedVec<crate::value
 }
 
 #[cfg(feature = "jit")]
-fn append(
+fn append<const TAKE: bool>(
     fb: &mut FunctionBuilder,
     view: *const u8,
     pins: &mut Vec<std::rc::Rc<dyn std::any::Any>>,
@@ -3071,7 +3071,21 @@ fn append(
     fb.jump(place, &[behind, longer, length]);
     fb.switch_to_block(place);
 
-    // Only what stores a handle counts it and ends the proof that there are none.
+    // A freshly made argument arrives with its own count. Nothing can miss once
+    // the slot has taken it, and the array must now drop its elements.
+    if TAKE {
+        holds_handles(fb, l, all.store);
+    } else {
+        count_append(fb, l, all.store, v, miss);
+    }
+    fb.store_with(MemKind::I64, at, v, 0, super::mem::elem());
+    let count = fb.convert(ConvOp::Bitcast, Type::F64, bits);
+    Some(count_is(fb, l, &all, more, count))
+}
+
+/// Count a borrowed argument if it is a handle and end the proof that there are none.
+#[cfg(feature = "jit")]
+fn count_append(fb: &mut FunctionBuilder, l: &Layout, store: IrValue, v: IrValue, miss: Block) {
     let (other, handle, put) = (fb.create_block(), fb.create_block(), fb.create_block());
     let num = is_num_bits(fb, v);
     fb.brif(num, put, &[], other, &[]);
@@ -3092,12 +3106,9 @@ fn append(
     let stuck = cmp_imm(fb, IntCC::Eq, Type::I32, up, 0);
     let up = fb.select(stuck, n, up);
     fb.store_with(MemKind::I32, o, up, 0, rc);
-    holds_handles(fb, l, all.store);
+    holds_handles(fb, l, store);
     fb.jump(put, &[]);
     fb.switch_to_block(put);
-    fb.store_with(MemKind::I64, at, v, 0, super::mem::elem());
-    let count = fb.convert(ConvOp::Bitcast, Type::F64, bits);
-    Some(count_is(fb, l, &all, more, count))
 }
 
 /// The header of the string the word `v` is; anything else to `miss`.

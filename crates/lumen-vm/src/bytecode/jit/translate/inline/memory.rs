@@ -29,7 +29,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let to = self.host.and_then(|host| emit(&mut self.fb, host, &mut self.pins, self.p.whole(), pc, self.lang, words, slow)).filter(|_| matches!(v, Iv::Num(_) | Iv::Reg(_)));
         let join = self.fb.create_block();
         match (to, L::JIT_SLOT_FIELD) {
-            (Some(GlobalPlace::Word(at)), Some(spec)) => self.slot_store(spec, at, insn.a(), slow, join)?,
+            (Some(GlobalPlace::Word(at)), Some(spec)) => self.slot_store(spec, at, (insn.a(), false), slow, join)?,
             (Some(GlobalPlace::Value(p, o)), _) => {
                 self.global_at(p);
                 if let Iv::Num(x) = v {

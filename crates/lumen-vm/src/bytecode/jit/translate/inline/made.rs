@@ -751,6 +751,14 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         After { borrows, last }
     }
 
+    /// Only hand over storage owned here, never a loop input or a value with a later
+    /// use or a surviving borrow. The language still has to check for other owners.
+    pub(super) fn last_temporary(&mut self, body: &Body<'_, L>, s: &State, next: usize, v: Iv) -> bool {
+        let Some(w) = v.word() else { return false };
+        s.owed.iter().skip(self.stretch.floor).any(|o| o.0 == w)
+            && matches!(self.after(body, s, next, v), After { last: true, borrows: false })
+    }
+
     /// The unmade things that `v` is made of, and `v` if it is one.
     pub(super) fn unmade_in(&self, s: &State, v: Iv) -> Option<Vec<Iv>> {
         let (mut found, mut more): (Vec<Iv>, Vec<Iv>) = (Vec::new(), vec![v]);
@@ -1313,12 +1321,24 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             given[*k] = self.record_word(s, *r, words, lent, false)?.0;
             s.made.pop();
         }
-        let inline = f.inline.filter(|_| !self.aot && texts.is_empty() && many.is_none()).zip(self.host);
+        // A single argument materialized for this call can give the list its initial
+        // reference. The point above still owns it if a guard or the helper fails.
+        let take = f.many.and_then(|m| m.move_one).filter(|_| {
+            !listed && changes && recv.is_some() && args.len() == 1
+                && objects.iter().any(|&(k, _)| k == 1)
+                && s.owed.iter().any(|o| o.0 == given[1])
+                && self.after(body, s, next, args[0]).last
+        });
+        let inline = take.or(f.inline).filter(|_| !self.aot && texts.is_empty() && many.is_none()).zip(self.host);
         let fast = inline.and_then(|(emit, host)| {
             let miss = self.fb.create_block();
             let w = emit(&mut self.fb, std::ptr::from_ref(host).cast(), &mut self.pins, given[..].try_into().ok()?, miss)?;
             Some((w, miss))
         });
+        let moves = fast.is_some() && take.is_some();
+        if moves {
+            s.give(given[1]);
+        }
         let got = fast.map(|(w, miss)| {
             let got = self.fb.create_block();
             let out = self.fb.append_block_param(got, if f.gives == WordGives::Number { Type::F64 } else { Type::I64 });
@@ -1362,6 +1382,10 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             self.fb.switch_to_block(on);
         }
         self.guard_or(done, bail);
+        if moves {
+            // The ordinary helper borrowed the word and retained its own copy.
+            self.goes(s, given[1], words, false)?;
+        }
         w = self.as_given(f, w);
         if let Some((got, out)) = got {
             self.fb.jump(got, &[w]);

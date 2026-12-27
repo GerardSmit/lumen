@@ -1,7 +1,6 @@
 //! Shared packed-array construction from owned values.
-use super::shapes::{Shape, array_length_shape};
-use super::{DenseBuffers, DenseStorage};
-use super::{EntryVec, PackedVec, Props};
+use super::shapes::Shape;
+use super::{DenseStorage, EntryVec, PackedVec, Props};
 #[cfg(test)]
 use crate::value::Property;
 #[cfg(any(test, feature = "compiler"))]
@@ -15,22 +14,21 @@ impl Props {
     #[cfg(test)]
     pub(crate) fn packed_array_from_values(values: impl ExactSizeIterator<Item = Value>) -> Props {
         let len = values.len();
-        let mut props = Props::array_shell();
+        let shape = super::shapes::array_length_shape();
+        let mut props = Props {
+            entries: std::iter::once(array_length_prop(len)).collect(),
+            shape: Cell::new(shape.id | super::shapes::SHAPE_ODD),
+            shape_rc: Some(shape),
+            elem_mode: Cell::new(true),
+            ..Self::new()
+        };
         if len != 0 {
             let mut packed = Vec::with_capacity(len);
             packed.extend(values.map(crate::value::PackedValue::pack));
             assert_eq!(packed.len(), len, "incorrect exact iterator length");
             props.elems.install_packed(PackedVec::from(packed));
         }
-        props.entries = std::iter::once(array_length_prop(len)).collect();
         props
-    }
-
-    /// An Array's map with its `{length}` shape but no entries and no elements yet: the object
-    /// constructors push the named entries into the box's inline slots and install the element
-    /// sidecar (see [`packed_elements`]).
-    pub(in crate::value) fn array_shell() -> Props {
-        Props::array_map(array_length_shape(), None)
     }
 
     /// A new array box's complete map, built by value inside the box write: the shape `shape`, its
@@ -52,19 +50,6 @@ impl Props {
             shape: Cell::new(shape.id | super::shapes::SHAPE_ODD),
             shape_rc: Some(shape),
             elems,
-            proto_flag: Cell::new(0),
-            has_far: Cell::new(false),
-            elem_mode: Cell::new(true),
-            site: Cell::new(0),
-        }
-    }
-
-    fn array_map(shape: Rc<Shape>, sidecar: Option<Box<DenseBuffers>>) -> Props {
-        Props {
-            entries: EntryVec::new(),
-            shape: Cell::new(shape.id | super::shapes::SHAPE_ODD),
-            shape_rc: Some(shape),
-            elems: DenseStorage::from_box(sidecar),
             proto_flag: Cell::new(0),
             has_far: Cell::new(false),
             elem_mode: Cell::new(true),

@@ -5577,7 +5577,7 @@ impl<L: Lang> Tr<'_, '_, L> {
         let obj = self.slot_addr(on);
         if store {
             let stored = self.fb.create_block();
-            self.cached_store(fs, cells, std::ptr::null(), obj, on + 2, stored)?;
+            self.cached_store(fs, cells, std::ptr::null(), obj, (on + 2, false), stored)?;
             self.fb.jump(slow, &[]);
             self.fb.switch_to_block(stored);
             self.drop_reg(dst);
@@ -5666,6 +5666,42 @@ impl<L: Lang> Tr<'_, '_, L> {
         self.fb.store(MemKind::I64, s, w1, Self::roff(a) + 8);
         self.fb.jump(join, &[]);
     }
+
+    /// Which fields of a literal get the register's own reference. A repeated
+    /// register or a computed field leaves the whole operation to the usual leaf.
+    fn moving_leaf(&mut self, pc: usize, insn: &Insn) -> Option<(super::MovingLeaf, u32)> {
+        let leaf = L::jit_moving_leaf(insn)?;
+        let make = self.p.record(pc, insn)?;
+        if make.by.is_some() || make.fill.is_some() || make.next.is_some() || make.fields.len() > u32::BITS as usize {
+            return None;
+        }
+        let mut seen = RegSet::default();
+        let mut mask = 0u32;
+        for (k, &field) in make.fields.iter().enumerate() {
+            let super::RecordField::Reg(r) = field else { return None };
+            let r = r as usize;
+            if r >= self.n() || seen.contains(r) {
+                return None;
+            }
+            seen.insert(r);
+            if r != make.dst as usize && self.kind(r) == Kind::Boxed && !self.known_trivial(r) && self.dies_here(pc, r) {
+                mask |= 1 << k;
+            }
+        }
+        if mask == 0 {
+            return None;
+        }
+        // A slow call after a decline can leave the original in each slot.
+        for (k, &field) in make.fields.iter().enumerate() {
+            if let super::RecordField::Reg(r) = field {
+                if mask >> k & 1 != 0 {
+                    self.facts.forget(r as usize);
+                }
+            }
+        }
+        Some((leaf, mask))
+    }
+
     /// An [`ExtJit::LeafBranch`] (`branch` set) or [`ExtJit::Leaf`]: the leaf, else the helper.
     fn ext_leaf_branch(&mut self, pc: usize, insn: &Insn, writes: Option<(u8, u8)>, leaf: super::ExtLeaf, branch: impl Into<Option<usize>>) -> Result<(), String> {
         let branch = branch.into();
@@ -5674,25 +5710,33 @@ impl<L: Lang> Tr<'_, '_, L> {
             self.told();
         }
         self.before_leaf(insn, writes)?;
-        let f = self.helper(leaf as usize, &[PTR, PTR, Type::I32, PTR], Some(Type::I32));
+        let moving = if self.aot || branch.is_some() { None } else { self.moving_leaf(pc, insn) };
+        let (call, count, mask) = match moving {
+            Some((take, mask)) => (take as usize, 5, mask),
+            None => (leaf as usize, 4, 0),
+        };
+        let params = [PTR, PTR, Type::I32, PTR, Type::I32];
+        let f = self.helper(call, &params[..count], Some(Type::I32));
         let proto = self.sym(Sym::Proto, self.p.at() as i64);
         let pcv = self.i32c(pc as i64);
         let s = self.slots();
-        let args = [self.lang, proto, pcv, s];
+        let args = [self.lang, proto, pcv, s, if mask != 0 { self.i32c(mask as i32 as i64) } else { pcv }];
+        let args = &args[..count];
         let r = match L::jit_leaf_writes(insn) {
             // A leaf leaves the thread alone: it writes its registers and the interpreter's state.
             Some(classes) => {
                 let w = classes.iter().fold(AliasSet::of(INTERP_CLASS), |w, &c| w.with(c));
                 let effects = match writes {
+                    _ if moving.is_some() => lumen_codegen::CallEffects::writes(w.with(SLOTS_CLASS)),
                     Some((first, count)) => lumen_codegen::CallEffects::writes_at(
                         w,
                         lumen_codegen::ArgWrite { arg: 3, class: SLOTS_CLASS, offset: Self::roff(first as usize), bytes: count as u32 * VS as u32 },
                     ),
                     None => lumen_codegen::CallEffects::writes(w),
                 };
-                self.fb.call_fn_with(f, &args, effects)[0]
+                self.fb.call_fn_with(f, args, effects)[0]
             }
-            None => self.fb.call_fn(f, &args)[0],
+            None => self.fb.call_fn(f, args)[0],
         };
         self.after_leaf(pc, insn, writes, r, branch)
     }
