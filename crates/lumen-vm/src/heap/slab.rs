@@ -471,7 +471,8 @@ unsafe fn set_free_next<T>(p: *mut GcBox<T>, next: *mut GcBox<T>) {
 #[repr(C)]
 struct FreeList<T> {
     head: Cell<*mut GcBox<T>>,
-    /// How many were freed since it was [thinned](FreeList::thin).
+    /// Frees since it was [thinned](FreeList::thin). During a bulk sweep
+    /// THIN_AT is added so even native returns defer to the heap.
     pushed: Cell<usize>,
     next: Cell<*mut u8>,
     end: Cell<*mut u8>,
@@ -1045,6 +1046,28 @@ impl Cursor {
 }
 
 impl<T: GcPayload> ObjHeap<T> {
+    /// A large batch of dying boxes goes straight to the vacancy bits.
+    /// The trim following a collection would unlink every one of them.
+    pub(crate) fn release_batch(&self, garbage: usize, release: impl FnOnce()) {
+        if garbage < KEPT { return release(); }
+        struct Sweep<'a, T>(&'a [ClassHeap<T>]);
+        impl<T> Drop for Sweep<'_, T> {
+            fn drop(&mut self) {
+                for class in self.0 {
+                    let pushed = &class.free.pushed;
+                    pushed.set(pushed.get() - THIN_AT);
+                }
+            }
+        }
+        let classes = &self.classes[..T::SLOT_SIZES.len()];
+        for class in classes {
+            let pushed = &class.free.pushed;
+            pushed.set(pushed.get() + THIN_AT);
+        }
+        let _sweep = Sweep(classes);
+        release();
+    }
+
     /// Move all chunks from an exclusively owned heap, preserving box addresses.
     /// Both heaps must stay pinned, and no allocator or collector may run during
     /// the move. The caller transfers the live count.
@@ -1756,17 +1779,22 @@ pub(super) unsafe fn free<T>(p: *mut GcBox<T>) {
     }
     (*p).weak.set(0);
     let list = &*c.free;
-    list.push(p);
-    let n = list.pushed.get() + 1;
-    list.pushed.set(n);
-    if n == THIN_AT {
-        list.thin();
-    }
     if COUNTS {
         c.used -= 1;
         if c.used == 0 {
             let e = &*c.emptied;
             e.set(e.get().saturating_add(1));
         }
+    }
+    let n = list.pushed.get() + 1;
+    if n < THIN_AT {
+        list.push(p);
+        list.pushed.set(n);
+    } else if n == THIN_AT {
+        list.push(p);
+        list.thin();
+    } else {
+        // SAFETY: this is the last weak release, and the slot never joined the list.
+        vacate(chunk, p);
     }
 }

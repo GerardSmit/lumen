@@ -74,6 +74,41 @@ fn assert_clean(h: &Heap<Link>) {
 }
 
 #[test]
+fn bulk_release_reuses_swept_slots_without_reusing_a_weak_handle() {
+    use crate::heap::{CHUNK_BYTES, SLOTS_OFF};
+    let h = heap();
+    let per_chunk = (CHUNK_BYTES - SLOTS_OFF) / Link::SLOT_SIZES[0];
+    let chunks = 512usize.div_ceil(per_chunk);
+    let count = chunks * per_chunk;
+    let limit = chunks * CHUNK_BYTES;
+    let mut gc = Workspace::fixed(count * size_of::<Gc<Link>>()).unwrap();
+    let mut short = Workspace::fixed((count - 1) * size_of::<Gc<Link>>()).unwrap();
+    let make = || {
+        let link = h.try_alloc_box(Link::default(), limit).unwrap();
+        link.borrow_mut().edges.push((false, link.clone()));
+        link
+    };
+    for _ in 0..2 {
+        let first = make();
+        let weak = Gc::downgrade(&first);
+        drop(first);
+        for _ in 1..count { drop(make()); }
+        assert!(h.try_alloc_box(Link::default(), limit).is_err());
+        assert_eq!(short.collect(&h).err(), Some(WorkspaceError::Full));
+        assert!(weak.upgrade().is_some());
+        assert_eq!(gc.collect(&h).unwrap().garbage, count);
+        assert!(weak.upgrade().is_none());
+        let mut live: Vec<_> = (1..count).map(|_| h.try_alloc_box(Link::default(), limit).unwrap()).collect();
+        assert!(h.try_alloc_box(Link::default(), limit).is_err());
+        drop(weak);
+        live.push(h.try_alloc_box(Link::default(), limit).unwrap());
+        assert_eq!(gc.collect(&h).unwrap().marked, count);
+        drop(live);
+        assert_eq!(h.live_objects(), 0);
+    }
+}
+
+#[test]
 fn guarded_values_reach_a_fixpoint_without_rooting_their_own_keys() {
     for mode in 0..3 {
         let h = heap();

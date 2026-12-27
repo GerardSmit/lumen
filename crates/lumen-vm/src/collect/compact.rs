@@ -248,7 +248,7 @@ impl<T: Counted> Workspace<T> {
             return None;
         }
         let result = result.map(|()| verify(nodes, skipped, trial == Trial::Full));
-        drop(holds);
+        heap.slab.release_batch(result.as_ref().map_or(0, |s| s.garbage), || drop(holds));
         heap.scratch.set(Scratch::Clean);
         Some(result)
     }
