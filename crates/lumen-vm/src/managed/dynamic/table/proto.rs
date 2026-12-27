@@ -349,12 +349,19 @@ impl Context {
     /// the property blocks the write, including a fixed text property.
     pub(super) fn t_inherited_setter(&self, on: &Value, key: &Value) -> Res<Option<Value>> {
         let hash = self.hash(key)?;
-        let found = self.t_walk_from(on, |class| self.t_own_named(class, key, hash))?;
-        Ok(match found {
-            Some(Own::Text(..)) => Some(Value::NIL),
-            Some(Own::Stored(Prop::Getset(g))) => Some(g.set),
-            _ => None,
-        })
+        // Stop at the nearest descriptor even if it permits shadowing.
+        // Freezing a prototype blocks writes through its data properties
+        // but leaves the setters of its accessors callable.
+        let found = self.t_walk_from(on, |class| {
+            let Some(own) = self.t_own_named(class, key, hash)? else { return Ok(None) };
+            Ok(Some(match own {
+                Own::Text(..) => Some(Value::NIL),
+                Own::Stored(Prop::Getset(g)) => Some(g.set),
+                Own::Stored(Prop::Plain(_)) => (self.rules().has(Rules::PROTOTYPE_FIELD)
+                    && class.read_table(Table::frozen) == Some(true)).then_some(Value::NIL),
+            }))
+        })?;
+        Ok(found.flatten())
     }
 
     pub(super) fn t_has_inherited(&self, on: &Value, key: &Value) -> Res<bool> {

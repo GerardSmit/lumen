@@ -2510,6 +2510,33 @@ mod index_tests {
     }
 
     #[test]
+    fn a_frozen_inherited_field_blocks_additions_until_shadowed() {
+        for strict in [false, true] {
+            let rules = property_rules();
+            with_names(if strict { rules } else { rules.with(Rules::IGNORED_WRITES) }, &["key"], |ctx| {
+                let new = || ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+                let (base, middle, leaf) = (new(), new(), new());
+                ctx.t_set_prototype(&leaf, middle.clone()).unwrap();
+                ctx.t_set_prototype(&middle, base.clone()).unwrap();
+                let key = ctx.constant(0);
+                ctx.raw_set(&base, key.clone(), Value::num(1.0)).unwrap();
+                assert!(ctx.t_plain_add(&leaf, key).unwrap());
+                ctx.intrinsic(Intrinsic::Freeze, vec![base]).unwrap();
+                assert!(!ctx.t_plain_add(&leaf, key).unwrap());
+                assert!(ctx.write_refused(&leaf, key).unwrap());
+                let write = ctx.set_field(&leaf, key, Value::num(2.0));
+                assert_eq!(write.is_err(), strict);
+                assert!(!ctx.has_own(&leaf, key).unwrap());
+                if strict { return; }
+                ctx.raw_set(&middle, key.clone(), Value::num(3.0)).unwrap();
+                assert!(!ctx.write_refused(&leaf, key).unwrap());
+                ctx.set_field(&leaf, key, Value::num(4.0)).unwrap();
+                assert!(ctx.has_own(&leaf, key).unwrap());
+            });
+        }
+    }
+
+    #[test]
     fn deletion_on_a_frozen_object_distinguishes_an_own_key_from_a_missing_one() {
         let rules = property_rules().with(Rules::DELETE_RESULT);
         for strict in [false, true] {
