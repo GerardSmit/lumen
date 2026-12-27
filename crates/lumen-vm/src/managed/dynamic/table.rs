@@ -47,6 +47,7 @@ pub enum Prop {
 pub struct Getset {
     pub get: Value,
     pub set: Value,
+    pub configurable: bool,
 }
 
 impl Prop {
@@ -75,7 +76,8 @@ pub struct Rest {
     pub meta: Value,
     /// A list of the callables that hash and compare the keys, or NIL for the default rules.
     pub keys: Value,
-    /// The properties of a collection, allocated on the first write.
+    /// The property table of a collection, allocated on the first write, or the
+    /// text whose units an object presents as its own properties. Both are traced.
     properties: Value,
     /// The type codes a program labelled the keys and the values with. A labelled list or map keeps the class of its elements in `name`.
     pub labels: (u32, u32),
@@ -395,7 +397,8 @@ pub const CLOSED: u8 = 1;
 pub const HAS_MEMBERS: u8 = 2;
 /// A class that may not be instantiated: its refusal message is stored under the key `\0refusal`.
 pub const REFUSES: u8 = 4;
-/// An object or class that stands for a value held under the key named by `NAME_BOXED`.
+/// A wrapper with special key semantics. It either presents text elements or
+/// stands for a value under the key named by `NAME_BOXED`.
 pub const BOXED: u8 = 8;
 /// A table whose entries cannot be removed.
 pub const SEALED: u8 = 16;
@@ -542,7 +545,7 @@ impl Table {
     /// What [`abi::Direct::grown`] and [`abi::Direct::field_room`] say.
     fn growth(&mut self) -> (u64, u64) {
         let open = cfg!(target_pointer_width = "64") && self.kind == abi::OBJECT && self.weak == 0 && !self.scope
-            && self.flags & (READONLY | CLOSED | SEALED | WATCHED) == 0
+            && self.flags & (READONLY | CLOSED | SEALED | WATCHED | BOXED) == 0
             && self.map.is_empty() && self.hidden.is_empty() && self.linear.is_empty();
         match self.fixed.as_mut().filter(|f| open && f.shape.grows()) {
             Some(f) => (core::ptr::from_mut(f) as usize as u64, f.slots.capacity() as u64),
@@ -771,6 +774,31 @@ impl Table {
     fn slot_named(&self, hash: u64, same: &mut impl FnMut(&Value) -> bool) -> Option<usize> {
         let f = self.fixed.as_ref()?;
         f.shape.names.iter().enumerate().position(|(i, n)| Self::may_be(f, i, hash) && same(n))
+    }
+
+    /// A primitive wrapper, with no materialized entries for the units of a text.
+    pub(in crate::managed::dynamic) fn wrapper(proto: Value, value: Value) -> Self {
+        let mut table = Self::new(abi::OBJECT);
+        table.proto = proto;
+        if super::library::is_plain_text(&value) {
+            table.flags |= BOXED;
+            table.properties = value;
+        }
+        table
+    }
+
+    #[inline]
+    pub(in crate::managed::dynamic) fn text_elements(&self) -> Option<&Value> {
+        (self.flags & BOXED != 0 && self.kind == abi::OBJECT && self.properties.is_text()).then(|| &self.properties)
+    }
+
+    /// Once closed, a wrapper with only internal slots and its fixed text
+    /// properties has no configurable or writable own property left.
+    pub(in crate::managed::dynamic) fn fixed_text_only(&self) -> bool {
+        self.flags & CLOSED != 0 && self.text_elements().is_some() && self.every_key().all(|key| {
+            if let Some(short) = Short::of(key.word()) { return short.bytes().first() == Some(&0); }
+            key.with_text(|t| !t.symbol && t.buffer.try_flatten() && t.bytes().first() == Some(&0)) == Some(true)
+        })
     }
 
     pub fn frozen(&self) -> bool {
@@ -1219,6 +1247,12 @@ pub(super) fn library_shape(shape: u64, keys: bool) -> bool {
 
 fn fielded(kind: u32) -> bool {
     matches!(kind, abi::OBJECT | abi::CLASS | abi::VALUE)
+}
+
+/// A string name that an object can expose in a list of names. Symbols have
+/// their own enumeration and a leading NUL reserves a slot for the library.
+pub(in crate::managed::dynamic) fn public_name(text: &Text) -> bool {
+    !text.symbol && text.bytes().first() != Some(&0)
 }
 
 /// Whether `space` reaches the own entry `key` of a container. A value type

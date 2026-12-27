@@ -403,6 +403,11 @@ class SourcesTest(unittest.TestCase):
         self.assertEqual(console_targets.missing_services(["dynamic-codecs"], []), ["dynamic-codecs"])
         self.assertEqual(console_targets.missing_services(["dynamic-codecs"], ["dynamic-decimal"]), [])
         self.assertEqual(console_targets.missing_services(["dynamic-codecs"], ["dynamic-normalize"]), ["dynamic-codecs"])
+        needed = console_targets.runtime_services("runtime features: aot-json aot-normalize")
+        self.assertEqual(needed, ["dynamic-codecs", "dynamic-normalize"])
+        self.assertEqual(console_targets.missing_services(needed, ["dynamic-codecs"]), [])
+        self.assertEqual(console_targets.missing_services(needed, ["dynamic-digest"]), [])
+        self.assertEqual(console_targets.missing_services(needed, ["storage"]), needed)
 
 
 class PacketTest(unittest.TestCase):
@@ -1082,6 +1087,8 @@ class ProgramsTests(unittest.TestCase):
         self.assertEqual(command[:2], ["lumen", "compile"])
         self.assertIn("--llvm-dynamic", command)
         self.assertNotIn("--llvm-console", command)
+        self.assertNotIn("--keep-source", programs.compile_command("lumen", "a.js", "a.o", "obj"))
+        self.assertIn("--keep-source", programs.compile_command("lumen", "a.js", "a.o", "obj", keep_source=True))
         self.assertEqual(programs.compile_command("lumen", "a.py", "a.bc", "llvm-bc", console=True)[-4:],
                          ["--llvm-console", "portable", "--llvm-opt", "size"])
 

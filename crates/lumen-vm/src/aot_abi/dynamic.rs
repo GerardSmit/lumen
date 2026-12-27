@@ -1011,6 +1011,9 @@ rules! {
     SYMBOL_ADD_THROWS = 101;
     /// Maps and sets of the library keep their own properties apart from their entries.
     COLLECTION_FIELDS = 102;
+    /// Delete reports success, including an absent property. Refusing to remove
+    /// an own property returns false under IGNORED_WRITES and otherwise throws.
+    DELETE_RESULT = 103;
 }
 
 impl Rules {
@@ -1116,8 +1119,10 @@ pub const PRIMED_BODY: u32 = 2048;
 /// The function is only called: constructing it is an error, and unless it is a generator it has no
 /// `prototype` of its own (with [`Rules::PROTOTYPE_FIELD`]).
 pub const ONLY_CALLED: u32 = 4096;
+/// A range of retained source follows the defaults in this function record.
+pub const HAS_SOURCE: u32 = 8192;
 /// Every flag a function record may carry.
-pub const FUNCTION_FLAGS: u32 = ONLY_CALLED * 2 - 1;
+pub const FUNCTION_FLAGS: u32 = HAS_SOURCE * 2 - 1;
 /// [`Service::Throw`] `imm`: the value was thrown before and keeps the frames it recorded.
 pub const THROW_KEEPS_FRAMES: u32 = 1;
 
@@ -1717,6 +1722,8 @@ intrinsics! {
     InvokeList = 516;
     /// The name of the function in argument 0, following bound wrappers: text, or nil when it has none.
     FunctionName = 517;
+    /// The retained text of this function, or NIL when unavailable.
+    FunctionSource = 695;
     /// How many arguments the function in argument 0 takes after its bound ones (a receiver counts as bound).
     FunctionArity = 518;
     /// How many arguments a caller must give the function in argument 0 after its bound ones. A receiver never counts.
@@ -1992,8 +1999,9 @@ intrinsics! {
     /// `(object, key, value)`: gives the object an entry of its own that enumeration skips. Raises TYPE
     /// when it has one already or takes no more fields.
     AddOwn = 619;
-    /// `(value)`: the object that a value stands for where only an object will do. Raises TYPE for
-    /// nil and null.
+    /// `(value[, prototype])`: the object that a value stands for where only an object will do.
+    /// A wrapper around text presents its units and length as fixed own properties.
+    /// Raises TYPE for nil and null.
     ToObject = 620;
     /// `(error)`: whether what a handler received is no error but the end of a suspended function that
     /// is being closed.
@@ -2007,8 +2015,9 @@ intrinsics! {
     /// gave out for it before the program ran becomes the same as this one.
     DeclareFunction = 624;
     /// `(object, key)`: what the object itself has under `key`, without running a getter: a list of
-    /// whether enumeration sees it and its value, or of that, its getter and its setter. NIL when it
-    /// has nothing there.
+    /// whether enumeration sees it and its value, or of that, its getter and its setter.
+    /// A non-configurable accessor adds a fourth element, false. Fixed data adds false for
+    /// writable and false for configurable (a setter can never be false). NIL for an absent key.
     OwnEntry = 625;
     /// `(object, name)`: the field by the default procedure of FIELD_ROLES (members found on
     /// prototypes apply, `FieldRead` and the missing-field hook do not). Raises MISSING_FIELD.
@@ -2960,7 +2969,9 @@ const _: () = assert!(HOOKS <= 64);
 ///   u16 parameters, u16 required, u16 upvalues, u16 parameter names,
 ///   u16 positional-only parameters, u16 named-only parameters, u16 defaults`, then one
 ///   `u32` constant per parameter name, then one `u32` constant per default ([`NONE`] for a
-///   parameter without a constant default; the default of parameter `i` is entry `i`)
+///   parameter without a constant default; the default of parameter `i` is entry `i`).
+///   With [`HAS_SOURCE`], three more `u32` words give a text constant, the starting byte
+///   and the exclusive ending byte of the function within it.
 /// * globals: `u32 n`, each `u32 name constant, u32 value word`. The value
 ///   word is [`NONE`] for a library (an empty map), `NONE - 1` for an error
 ///   class, `NONE - 2` for a callable library, a function index with

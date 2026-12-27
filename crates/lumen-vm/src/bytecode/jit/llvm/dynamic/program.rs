@@ -378,6 +378,9 @@ impl Compiler {
         let mut functions = Vec::new();
         let (sites, plans) = twin::define(&mut build)?;
         phases.end("twins");
+        // All the source buffers live in the program throughout this pass. Hash
+        // each shared text into the pool once, even for deeply nested functions.
+        let mut sources = BTreeMap::new();
         for (n, plan) in plans.into_iter().enumerate() {
             let info = &program.functions[n];
             let (mut f, registers) = body::lower(&mut build, &sites, plan, n as u32).map_err(|why| format!("cannot compile {}: {why}", info.name))?;
@@ -395,6 +398,10 @@ impl Compiler {
             let small = |n: usize, what: &str| u16::try_from(n).map_err(|_| format!("cannot compile {}: too many {what}", info.name));
             functions.push(image::FunctionRecord {
                 name: build.pool.text(&info.name),
+                source: info.source.as_ref().map(|s| {
+                    let text = sources.entry(s.text.as_ptr()).or_insert_with(|| build.pool.text(&s.text));
+                    [*text, s.start, s.end]
+                }),
                 flags: function_flags(info),
                 registers: small(registers, "registers")?,
                 params: small(info.params, "parameters")?,

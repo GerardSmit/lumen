@@ -893,6 +893,8 @@ pub struct Module {
     pub sets: Vec<Rules>,
     pub constants: Vec<Value>,
     pub functions: Vec<FunctionInfo>,
+    /// Text constant and byte range per function. Empty unless the image kept source.
+    pub sources: Vec<[u32; 3]>,
     /// Sorted by kind then by constant text at open.
     pub methods: Vec<(u8, u32, u32)>,
     pub hooks: [u32; abi::HOOKS],

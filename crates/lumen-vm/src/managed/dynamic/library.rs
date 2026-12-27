@@ -30,6 +30,7 @@ mod maps;
 mod math;
 mod numeric;
 mod objects;
+pub(super) use objects::implied_key;
 mod random;
 mod scalar;
 mod braces;
@@ -735,7 +736,7 @@ pub(super) fn on_list<T>(ctx: &Context, v: &Value, f: impl FnOnce(&mut Vec<Value
 }
 
 pub(super) fn is_frozen(v: &Value) -> bool {
-    v.with_table(|t| t.frozen() || t.kind == abi::TUPLE).unwrap_or(false)
+    v.read_table(|t| t.frozen() || t.kind == abi::TUPLE || t.fixed_text_only()).unwrap_or(false)
 }
 
 pub(super) fn freeze(v: &Value) {
@@ -788,6 +789,7 @@ fn basic(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         I::TypeCode => Ok(int_out(ctx, type_code(ctx, &arg(args, 0)))),
         I::InvokeList => ctx.call_free(&arg(args, 0), ctx.collect(&arg(args, 1))?),
         I::FunctionName => function_name(ctx, &arg(args, 0)),
+        I::FunctionSource => ctx.function_source(&arg(args, 0)),
         I::FunctionArity => function_arity(ctx, &arg(args, 0)),
         I::FunctionRequired => function_required(ctx, &arg(args, 0)),
         I::BindTrailing => bind_trailing(ctx, args),

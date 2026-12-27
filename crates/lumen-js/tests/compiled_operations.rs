@@ -36,6 +36,42 @@ macro_rules! programs {
     )*};
 }
 
+#[test]
+fn arguments_object() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/arguments_object.js");
+    check("arguments_object", program, include_str!("fixtures/compiled/arguments_object.txt"));
+}
+
+#[test]
+fn library_intrinsics() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/library_intrinsics.js");
+    check("library_intrinsics", program, include_str!("fixtures/compiled/library_intrinsics.txt"));
+}
+
+#[test]
+fn date_entries() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/date_entries.js");
+    check("date_entries", program, include_str!("fixtures/compiled/date_entries.txt"));
+}
+
+#[test]
+fn delete_closed() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/delete_closed.js");
+    check("delete_closed", program, include_str!("fixtures/compiled/delete_closed.txt"));
+}
+
+#[test]
+fn boxed_indices() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/boxed_indices.js");
+    check("boxed_indices", program, include_str!("fixtures/compiled/boxed_indices.txt"));
+}
+
+#[test]
+fn normalize_forms() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/normalize_forms.js");
+    check("normalize_forms", program, include_str!("fixtures/compiled/normalize_forms.txt"));
+}
+
 /// The program is also one of those that are compiled ahead of time.
 #[test]
 fn inner_loop_counter() {
@@ -176,6 +212,12 @@ fn replaced_iteration() {
 fn changed_lengths() {
     let program = include_str!("../../../examples/console-gc/programs/javascript/changed_lengths.js");
     check("changed_lengths", program, include_str!("fixtures/compiled/changed_lengths.txt"));
+}
+
+#[test]
+fn function_spelling() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/function_spelling.js");
+    check("function_spelling", program, include_str!("fixtures/compiled/function_spelling.txt"));
 }
 
 programs! {

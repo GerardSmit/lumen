@@ -37,6 +37,48 @@
       "calls"
     ]
   },
+  "javascript/arguments_object.js": {
+    "row": "Return an arguments object without using descriptor functions. Check its length, own enumerable keys and iteration.",
+    "groups": [
+      "calls",
+      "objects",
+      "iteration"
+    ]
+  },
+  "javascript/library_intrinsics.js": {
+    "row": "Replace public object operations before creating arguments and forwarding descriptor and enumeration requests through a proxy.",
+    "groups": [
+      "calls",
+      "objects"
+    ]
+  },
+  "javascript/date_entries.js": {
+    "row": "Enumerate a Date before and after adding a field, then copy and update the time independently of that field.",
+    "groups": [
+      "objects",
+      "calls"
+    ]
+  },
+  "javascript/delete_closed.js": {
+    "row": "Delete missing, inherited and own properties on sealed and frozen objects in strict and ordinary code and through reflection.",
+    "groups": [
+      "objects",
+      "control"
+    ]
+  },
+  "javascript/boxed_indices.js": {
+    "row": "Enumerate a boxed string with a supplementary character and an extra field. Read and attempt to write individual code units and the hidden length.",
+    "groups": [
+      "objects",
+      "iteration"
+    ]
+  },
+  "javascript/normalize_forms.js": {
+    "row": "Compose and decompose non-ASCII text with canonical and compatibility normalization forms.",
+    "groups": [
+      "text"
+    ]
+  },
   "javascript/async_order.js": {
     "row": "Interleave async workers and promise chains, then settle, race and catch rejections, logging the order of continuations. Variants: other round counts.",
     "groups": [
@@ -192,6 +234,13 @@
     "groups": [
       "objects",
       "calls"
+    ]
+  },
+  "javascript/function_spelling.js": {
+    "row": "Convert two closures to text by coercion and through the function prototype, preserving comments and whitespace.",
+    "groups": [
+      "calls",
+      "text"
     ]
   },
   "javascript/function_values.js": {
