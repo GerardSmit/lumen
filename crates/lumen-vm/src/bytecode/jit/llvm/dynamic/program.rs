@@ -346,13 +346,14 @@ impl Compiler {
         program.fit();
         ir::copies::module(&mut program);
         ir::branches::module(&mut program);
+        ir::scalars::regions::module(&mut program);
         phases.end("prepare");
         if std::env::var_os("LUMEN_VM_JIT_LOG").is_some() { eprintln!("[llvm] program\n{program}"); }
         let mut types = ir::infer::module(&program);
         ir::expect::module(&program, &mut types);
         let mut build = Build {
             ir: &program, uses: super::native::Uses::of(&program),
-            module: &mut self.module, pool: image::Pool::default(), declared: BTreeSet::new(),
+            module: &mut self.module, pool: image::Pool::new(program.rules), declared: BTreeSet::new(),
             callees: Vec::new(), callee_sites: BTreeMap::new(), sets: program.rule_sets(), types, settled: ir::settled::module(&program),
             fields: Sites::default(), repeated: repeated_fields(&program), calls: Sites::default(), packed: false,
             one_result: one_result(&program), compact: self.opt != Optimization::None,
@@ -603,6 +604,18 @@ fn wrapper(build: &mut Build<'_>, index: u32, name: &str, arity: usize) -> Resul
 mod field_tests {
     use super::*;
     use ir::{Builder, Const, Op};
+
+    #[test]
+    fn generated_host_imports_match_the_dynamic_entry_points() {
+        use Host::*;
+        // ContinueAt belongs to the optional suspension runtime.
+        let imports = [Open, Code, Run, Call, LookupIdentity, LookupName, EntryMethod, EntryGet,
+            EntryEdit, EntryNext, ItemGet, TextSearch];
+        assert_eq!(imports.map(|h| h.contract().0), &abi::ENTRY_POINTS[..imports.len()]);
+        assert_eq!(ContinueAt.contract().0, "lumen_v1_continue_at");
+        assert_eq!(TextSearch.contract().1, [Type::I64, Type::I32, Type::I64, Type::I64]);
+        assert!(!TextSearch.finds());
+    }
 
     #[test]
     fn field_site_named_indices_are_disjoint_from_earlier_and_later_fields() {

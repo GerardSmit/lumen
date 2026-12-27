@@ -35,12 +35,15 @@ pub(in crate::managed::dynamic) use proto::Unhooked;
 pub(in crate::managed) use placed::{slab_budget, InSlot, NewTable, TableBox, TABLE_SLOTS};
 pub(in crate::managed::dynamic) use proto::GUARD_CALL;
 
-/// A stored property: a plain value, or a getter and setter pair.
+/// Only Plain may occupy a writable shape slot. Descriptors live in the
+/// dictionary, so installing one also invalidates existing slot addresses.
 #[derive(Clone, Debug)]
 #[repr(u32)]
 pub enum Prop {
     Plain(Value),
     Getset(Box<Getset>),
+    /// Non-writable data, with its configurable bit.
+    Locked(bool, Value),
 }
 
 #[derive(Clone, Debug)]
@@ -53,7 +56,7 @@ pub struct Getset {
 impl Prop {
     fn edges(&self) -> impl Iterator<Item = &Value> {
         let (first, second) = match self {
-            Self::Plain(v) => (v, None),
+            Self::Plain(v) | Self::Locked(_, v) => (v, None),
             Self::Getset(g) => (&g.get, Some(&g.set)),
         };
         core::iter::once(first).chain(second)
@@ -319,15 +322,15 @@ impl Shape {
     }
 }
 
-/// The shape of the slots of a table, by address. The program keeps every shape that grows until it
-/// ends, and nothing looks at the shape of a table after that, so a table counts no owner of one:
-/// its address has [`abi::GROWN_LASTING`] set. That lets compiled code replace one by the next. A
-/// layout is counted as an `Rc` is.
+/// A shape on the program's growth tree lives until the program ends.
+/// Only those addresses have [`abi::GROWN_LASTING`] set, so compiled code
+/// can replace one by the next. Temporary families also have field hashes
+/// but each table must keep an owner after the family's creator is gone.
 pub(super) struct Held(u64);
 
 impl Held {
     pub(super) fn of(shape: &Rc<Shape>) -> Self {
-        if shape.grows() { return Self(Rc::as_ptr(shape) as usize as u64 | abi::GROWN_LASTING); }
+        if shape.grows() && shape.lasting() { return Self(Rc::as_ptr(shape) as usize as u64 | abi::GROWN_LASTING); }
         Self(Rc::into_raw(shape.clone()) as usize as u64)
     }
 
@@ -564,6 +567,9 @@ impl Table {
     pub(super) fn record_shape(&self) -> u64 {
         match &self.fixed { Some(f) if f.slots.lie_in_place() => self.direct.shape, _ => 0 }
     }
+
+    #[cfg(test)]
+    pub(super) fn exposed_items(&self) -> (u64, u32) { (self.direct.data, self.direct.readable) }
 
     /// Describe the elements to compiled code, after any change. Returns the address.
     #[inline]
@@ -1349,18 +1355,49 @@ pub fn receiver_kind(v: &Value) -> Option<u8> {
 mod tests {
     use super::*;
 
+    use crate::managed::dynamic::image::tests::with_module;
+
+    struct Seen(Vec<(u8, usize, usize)>);
+    impl Visitor<Payload> for Seen {
+        fn strong(&mut self, t: &GcBox<Payload>) { self.0.push((b'S', t as *const _ as usize, 0)); }
+        fn weak(&mut self, t: &GcBox<Payload>) { self.0.push((b'W', t as *const _ as usize, 0)); }
+        fn guarded(&mut self, t: &GcBox<Payload>, g: &GcBox<Payload>) {
+            self.0.push((b'G', t as *const _ as usize, g as *const _ as usize));
+        }
+        fn reach(&mut self, _: &GcBox<Payload>) { panic!("table edges are counted"); }
+    }
+
+    #[test]
+    fn a_large_snapshot_resumes_at_either_half_of_a_pair() {
+        with_module(|ctx| {
+            let key = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let value = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let targets = [&key, &value].map(|v| v.payload().unwrap() as *const _ as usize);
+            let mut cursor = Cursor::Pairs { items: alloc::vec![(key, value); 200_000], next: 0 };
+            let mut seen = Seen(Vec::new());
+            let mut from = 0;
+            loop {
+                let resume = cursor.trace(from, 31, &mut seen);
+                let end = (from + 31).min(400_000);
+                assert_eq!(seen.0.len(), end - from);
+                for (i, &edge) in seen.0.iter().enumerate() {
+                    assert_eq!(edge, (b'S', targets[(from + i) % 2], 0));
+                }
+                seen.0.clear();
+                assert_eq!(resume, (end < 400_000).then_some(end));
+                if resume.is_none() { break; }
+                from = end;
+            }
+            // A cursor can be consumed or replaced between slices.
+            if let Cursor::Pairs { items, .. } = &mut cursor { items.truncate(1); }
+            assert_eq!(cursor.trace(1, 0, &mut seen), Some(1));
+            assert_eq!(cursor.trace(from, 31, &mut seen), None);
+            assert!(seen.0.is_empty());
+        });
+    }
+
     #[test]
     fn full_and_resumed_table_traces_visit_the_same_edges() {
-        use crate::managed::dynamic::image::tests::with_module;
-        struct Seen(Vec<(u8, usize, usize)>);
-        impl Visitor<Payload> for Seen {
-            fn strong(&mut self, t: &GcBox<Payload>) { self.0.push((b'S', t as *const _ as usize, 0)); }
-            fn weak(&mut self, t: &GcBox<Payload>) { self.0.push((b'W', t as *const _ as usize, 0)); }
-            fn guarded(&mut self, t: &GcBox<Payload>, g: &GcBox<Payload>) {
-                self.0.push((b'G', t as *const _ as usize, g as *const _ as usize));
-            }
-            fn reach(&mut self, _: &GcBox<Payload>) { panic!("table edges are counted"); }
-        }
         with_module(|ctx| {
             // Inline and reference-counted text buffers are not GC
             // payloads. Each expected edge must have a distinct GC box.
@@ -1447,6 +1484,22 @@ mod tests {
             assert_eq!(name.payload().unwrap().strong(), owners);
             // What every table without any reads never changed.
             assert!(Table::new(abi::CLASS).name.is_nil());
+        });
+    }
+
+    #[cfg(feature = "aot-regex")]
+    #[test]
+    fn a_temporary_family_counts_the_owner_of_each_field_layout() {
+        crate::managed::dynamic::image::tests::with_module(|ctx| {
+            let shape = Shape::shared_fields(ctx, abi::LIST, &["index", "input"]).unwrap();
+            let weak = Rc::downgrade(&shape);
+            let first = Held::of(&shape);
+            let second = first.clone();
+            assert_eq!(Rc::strong_count(&shape), 3);
+            drop((shape, first));
+            assert_eq!(weak.strong_count(), 1);
+            drop(second);
+            assert!(weak.upgrade().is_none());
         });
     }
 

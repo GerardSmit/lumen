@@ -688,15 +688,15 @@ impl Facts {
 
     fn result(&self, f: &Function, inst: Inst, ty: Type) -> Option<Range> {
         let range = |v| self.get(f, v);
-        let r = match *f.inst(inst) {
-            InstData::Load { kind: MemKind::I64U32, .. } if f.mem_flags(inst).length => Range::new(0, i32::MAX as u64),
-            InstData::Load { kind, .. } if !kind.is_signed() && kind.bytes() < 8 => {
-                Range::new(0, (1u64 << (kind.bytes() * 8)) - 1)
+        if let InstData::Load { kind, .. } = *f.inst(inst) {
+            if let Some(max) = f.mem_flags(inst).length_max(kind) {
+                return Some(Range::new(0, max));
             }
-            InstData::Load { .. } if ty == Type::I64 && f.mem_flags(inst).length => Range::new(0, 1 << 40),
-            ref data => return made_by(f, data, ty, &range, &|cc, a, b| self.compare(f, cc, a, b)),
-        };
-        Some(r)
+            if !kind.is_signed() && kind.bytes() < 8 {
+                return Some(Range::new(0, (1u64 << (kind.bytes() * 8)) - 1));
+            }
+        }
+        made_by(f, f.inst(inst), ty, &range, &|cc, a, b| self.compare(f, cc, a, b))
     }
 }
 

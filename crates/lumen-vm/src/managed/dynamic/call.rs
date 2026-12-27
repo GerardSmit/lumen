@@ -1400,7 +1400,10 @@ impl Context {
         let index = init.with_function(Function::direct_index)??;
         let info = self.state().module.functions.get(index as usize)?;
         let body = info.body.get()?;
-        if info.flags & (GENERAL_BODY | abi::VARARG) != 0 || info.only_named != 0 { return None; }
+        // A variadic method can still have an image. Both enters and
+        // the compiled Callee span stop at params, so only a call
+        // with no extras can push the fixed-size activation.
+        if info.flags & GENERAL_BODY != 0 || info.only_named != 0 { return None; }
         let size = usize::from(info.registers) + SCRATCH;
         let module = &self.state().module;
         let checked = core::iter::once(&module.rules).chain(&module.sets).any(|rules| rules.has(Rules::CHECKED_ARITY));
@@ -1686,7 +1689,20 @@ impl Context {
         };
         let Some(init) = r.peek(class, own) else { return DECLINED };
         let Some(plan) = self.plan(&init).filter(|plan| plan.receives && self.enters(r, a, count, plan)) else { return DECLINED };
-        self.t_keep_own(&r.get(class), name, &init, &plan);
+        // Watch the parent itself first. The second entry must describe
+        // the very same lookup, even if dropping a displaced owner ran
+        // code. Reserve disjoint names for the two kinds of OWN entry.
+        if name < abi::Lookup::PARENT {
+            let (base, child) = (r.get(class), r.get(target));
+            let before = table::changes();
+            self.t_keep_own(&base, name, &init, &plan);
+            if !plan.reads_target && state.module.constants.len() <= abi::Lookup::PARENT as usize
+                && table::changes() == before
+                && child.read_table(|t| t.kind == abi::CLASS && t.proto.same(&base)) == Some(true)
+            {
+                self.t_keep_own(&child, name | abi::Lookup::PARENT, &init, &plan);
+            }
+        }
         self.push_construction(r, a, count, &r.get(target), &r.get(a), &init, &plan)?;
         // SAFETY: only compiled code uses the header, and none runs now.
         unsafe { (*state.activations.header()).result = plan.body as usize as u64 };
@@ -1707,7 +1723,23 @@ impl Context {
         let roles = self.rules().has(Rules::FIELD_ROLES);
         let object = if class.table_kind() == Some(abi::CLASS) {
             let (mut object, init) = match self.kept_construction(class) {
-                Some((proto, init)) => (self.instance_with(class, &proto)?, init),
+                Some((proto, init)) => {
+                    let object = self.instance_with(class, &proto)?;
+                    // A call with a rest list never reaches construct_enter.
+                    // Publish the empty image here, while it has one owner.
+                    // Recheck the construction after the allocation.
+                    if let Some(init) = init.as_ref().filter(|_| named.is_none() && !roles) {
+                        let gone = self.with_kept(class, |made| {
+                            let plan = made.plan?;
+                            if !plan.receives || !plan.reads_target || args.len() + 1 <= plan.params
+                                || !made.init.same(init) || !made.proto.same(&proto)
+                                || self.state().module.functions[plan.index as usize].flags & abi::VARARG == 0 { return None; }
+                            Some(self.t_keep_birth(class, made, &plan, &object))
+                        });
+                        drop(gone);
+                    }
+                    (object, init)
+                }
                 None => self.construction(class, &args, named, roles)?,
             };
             if object.table_kind().is_some() {
@@ -2398,7 +2430,7 @@ mod callback_tests {
     #[test]
     fn an_initializer_of_the_class_itself_is_entered_on_an_object() {
         use crate::managed::dynamic::image::tests::with_named_callback;
-        for flags in [abi::METHOD_BODY, 0] {
+        for flags in [abi::METHOD_BODY, abi::METHOD_BODY | abi::VARARG, 0] {
             with_named_callback(Rules::default(), flags, &["start"], echo, |ctx, f| {
                 let class = ctx.new_table(Table::new(abi::CLASS)).unwrap();
                 let object = ctx.new_table(Table::new(abi::OBJECT)).unwrap();

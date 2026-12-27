@@ -200,11 +200,13 @@ impl Weights {
     }
 }
 
-/// The alias classes that are apart from each other, as LLVM describes them (`!tbaa`).
+/// Memory metadata shared by the accesses in one function.
 struct Regions {
     kind: u32,
     /// `!invariant.load` and its empty node.
     fixed: (u32, Val),
+    /// `!range` for 32- and 64-bit length loads, built on first use.
+    lengths: [Option<(u32, Val)>; 2],
     tags: [(AliasClass, Val); 5],
 }
 
@@ -224,12 +226,32 @@ impl Regions {
         let parts = [(AliasClass::OBJECTS, "objects"), (AliasClass::BYTES, "bytes")].map(|(class, name)| tag(class, name, heap).1);
         let tags = [tag(AliasClass::FRAME, "frame", root).1, all, tag(AliasClass::OTHER, "other", root).1, parts[0], parts[1]];
         let fixed = ((api.LLVMGetMDKindIDInContext)(context, c"invariant.load".as_ptr(), 14), (api.LLVMMetadataAsValue)(context, node(&mut [])));
-        Self { kind: (api.LLVMGetMDKindIDInContext)(context, c"tbaa".as_ptr(), 4), fixed, tags }
+        Self { kind: (api.LLVMGetMDKindIDInContext)(context, c"tbaa".as_ptr(), 4), fixed, lengths: [None; 2], tags }
     }
 
     // SAFETY: `access` is a load or store of the context.
     unsafe fn mark(&self, api: &Api, access: Val, class: AliasClass) {
         if let Some((_, tag)) = self.tags.iter().find(|(c, _)| *c == class) { (api.LLVMSetMetadata)(access, self.kind, *tag); }
+    }
+
+    // SAFETY: `load` is the unextended load of `kind` in this context.
+    unsafe fn mark_load(&mut self, api: &Api, context: Context, load: Val, kind: MemKind, flags: MemFlags) {
+        self.mark(api, load, flags.class);
+        if flags.readonly {
+            (api.LLVMSetMetadata)(load, self.fixed.0, self.fixed.1);
+        }
+        if let Some(max) = flags.length_max(kind) {
+            let slot = &mut self.lengths[usize::from(kind.bytes() == 8)];
+            let (id, range) = *slot.get_or_insert_with(|| {
+                // LLVM wants a half-open interval of the type in memory, even
+                // when the result is widened to a pointer-sized integer.
+                let ty = (api.LLVMTypeOf)(load);
+                let mut ends = [0, max + 1].map(|n| (api.LLVMValueAsMetadata)((api.LLVMConstInt)(ty, n, 0)));
+                let node = (api.LLVMMDNodeInContext2)(context, ends.as_mut_ptr(), ends.len());
+                ((api.LLVMGetMDKindIDInContext)(context, c"range".as_ptr(), 5), (api.LLVMMetadataAsValue)(context, node))
+            });
+            (api.LLVMSetMetadata)(load, id, range);
+        }
     }
 }
 
@@ -652,8 +674,7 @@ impl Lower<'_> {
                 let load =
                     (api.LLVMBuildLoad2)(b, self.mem_type(kind), self.address(addr, offset), ANON);
                 (api.LLVMSetAlignment)(load, self.alignment(addr, i64::from(offset)));
-                self.regions.mark(api, load, self.f.mem_flags(i).class);
-                if self.f.mem_flags(i).readonly { (api.LLVMSetMetadata)(load, self.regions.fixed.0, self.regions.fixed.1); }
+                self.regions.mark_load(api, self.context, load, kind, self.f.mem_flags(i));
                 self.cast(
                     if kind.is_signed() { op::SEXT } else { op::ZEXT },
                     load,

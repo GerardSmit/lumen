@@ -193,7 +193,9 @@ fn plan(func: &Function, cfg: &Cfg, lp: &Loop) -> Vec<Word> {
                         stored: false,
                         whole: i32::try_from(start).is_ok(),
                         readable: false,
-                        flags: MemFlags { readonly: false, scratch: false, packable: false, ..flags }.writeback(),
+                        // The initial word can include other fields or precede a store
+                        // that establishes a later load's length bound.
+                        flags: MemFlags { length: false, readonly: false, scratch: false, packable: false, ..flags }.writeback(),
                     });
                     words.len() - 1
                 });

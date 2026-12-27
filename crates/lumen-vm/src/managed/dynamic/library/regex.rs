@@ -490,8 +490,12 @@ impl Matches {
 
     pub(in crate::managed::dynamic) fn advance(&mut self, ctx: &Context) -> Res<Option<Value>> {
         let mut matcher = self.run.matcher(ctx);
-        let Some(m) = matcher.following(ctx, &mut self.next)? else { return Ok(None) };
-        self.run.result(ctx, m, self.shape.as_ref()).map(Some)
+        // A failed allocation must not consume a match that was never returned.
+        let mut next = self.next;
+        let Some(m) = matcher.following(ctx, &mut next)? else { return Ok(None) };
+        let result = self.run.result(ctx, m, self.shape.as_ref())?;
+        self.next = next;
+        Ok(Some(result))
     }
 
     pub(in crate::managed::dynamic) fn remaining(&mut self, ctx: &Context) -> Res<Vec<Value>> {
@@ -940,6 +944,46 @@ mod tests {
             assert!(ctx.identical(&small, &text(&"a".repeat(64))));
             let rope = ctx.concat(&[inner.clone(), inner]).unwrap();
             assert!(ctx.identical(&rope, &text(&"a".repeat(448))));
+        });
+    }
+
+    #[test]
+    fn match_fields_outlive_the_cursor_that_shared_the_shape() {
+        with_names(rules(), &[], |ctx| {
+            let text = |s: &str| ctx.new_text(s).unwrap();
+            let re = compile(ctx, &[text("a"), text("g")]).unwrap();
+            let it = matches(ctx, &re, &text("aba")).unwrap();
+            let first = ctx.advance(&it).unwrap().unwrap();
+            let last = ctx.advance(&it).unwrap().unwrap();
+            assert!(ctx.advance(&it).unwrap().is_none());
+            drop(it);
+            for (record, index) in [(first, 0), (last, 2)] {
+                assert_eq!(ctx.raw_get(&record, &text("index")).unwrap().unwrap().as_index(), Some(index));
+                assert!(ctx.identical(&ctx.raw_get(&record, &text("input")).unwrap().unwrap(), &text("aba")));
+            }
+        });
+    }
+
+    #[test]
+    fn a_match_survives_collection_and_a_failed_result_allocation() {
+        use crate::managed::dynamic::image::tests::with_rules_budget;
+        with_rules_budget(rules(), 32, 8, |ctx| {
+            let text = |s: &str| ctx.new_text(s).unwrap();
+            let it = matches(ctx, &compile(ctx, &[text("a"), text("g")]).unwrap(), &text("abaa")).unwrap();
+            let other = it.clone();
+            let mut held = Vec::new();
+            while ctx.heap.live_objects() < 32 {
+                held.push(ctx.new_list(abi::LIST, vec![]).unwrap());
+            }
+            assert_eq!(ctx.advance(&it).err(), Some(crate::aot_abi::RESOURCE));
+            assert_eq!(ctx.pending.take(), crate::aot_abi::ALLOCATION);
+            drop(held);
+            for (it, expected) in [(&other, 0), (&it, 2), (&other, 3)] {
+                ctx.heap.set_due(ctx.heap.live_objects());
+                let result = ctx.advance(it).unwrap().unwrap();
+                assert_eq!(ctx.raw_get(&result, &text("index")).unwrap().unwrap().as_index(), Some(expected));
+            }
+            assert!(ctx.advance(&it).unwrap().is_none());
         });
     }
 

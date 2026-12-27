@@ -628,6 +628,20 @@ impl<'m> World<'m> {
                 Hint::Unseen
             }
             I::CallWithReceiver => self.invoke(on, arg(1), args.get(2..).unwrap_or_default()),
+            I::GetOwn => match (self.now(on), arg(1)) {
+                (Hint::Node(n), Hint::Name(k)) => self.read(Place::Own(n, k, Role::Value)),
+                _ => Hint::Any,
+            },
+            I::ConstructorCall => {
+                // A hint only. The arguments are elements of a list,
+                // not the other operands of the library operation.
+                if let Hint::Node(n) = self.now(on) {
+                    self.calls.insert((at.id, at.pc), self.nodes[n as usize].functions.clone());
+                } else {
+                    self.calls.remove(&(at.id, at.pc));
+                }
+                Hint::Any
+            }
             I::AddOwn | I::SetOwn | I::SetAttribute => {
                 self.define(on, arg(1), arg(2));
                 Hint::Any

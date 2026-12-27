@@ -269,7 +269,8 @@ pub struct Method {
 /// A record with [`LOOKUP_OWN`] is of one class, whose address is in place of the shape, with [`Lookup::OWN`] in the
 /// key: the class itself has the function `value` under that name while the count of changes is `changes`, and
 /// [`Service::InitializeEnter`] may enter it. `proto` is the number of that function then, with [`Lookup::ASKS`]
-/// when it reads the class that is constructed.
+/// when it reads the class that is constructed. With [`Lookup::PARENT`] in the name, the record
+/// is keyed by the child class and describes the own initializer of its immediate prototype.
 #[repr(C)]
 pub struct Lookup {
     pub shape: u64,
@@ -297,6 +298,9 @@ impl Lookup {
     pub const STORES: u64 = 1 << 63;
     /// Set in the keys of what a class itself has.
     pub const OWN: u64 = 1 << 62;
+    /// Reserved in the name of an OWN lookup. Modules with a constant
+    /// using this bit publish neither kind of lookup for that name.
+    pub const PARENT: u32 = 1 << 31;
     pub const ASKS: u64 = 1 << 32;
     /// Set in the keys of what copies get.
     pub const COPIES: u64 = Self::STORES | Self::OWN;
@@ -1017,6 +1021,9 @@ rules! {
     /// Delete reports success, including an absent property. Refusing to remove
     /// an own property returns false under IGNORED_WRITES and otherwise throws.
     DELETE_RESULT = 103;
+    /// Text literals already use the unit mode's internal spelling of
+    /// lone surrogates and reserved scalars. Source ranges are plain UTF-8.
+    SPELLED_LITERALS = 104;
 }
 
 impl Rules {
@@ -3014,6 +3021,7 @@ pub const CONST_TUPLE: u32 = 0x43;
 pub const CONST_SET: u32 = 0x44;
 pub const CONST_FROZEN_SET: u32 = 0x45;
 pub const CONST_MAP: u32 = 0x46;
+pub const CONST_SPELLED: u32 = 0x48;
 
 /// Which word [`CallStack::library`] has for the members of the library.
 pub const LIBRARY_MEMBERS: usize = 0;
@@ -3021,7 +3029,7 @@ pub const LIBRARY_MEMBERS: usize = 0;
 pub const LIBRARY_STEPS: usize = 1;
 
 pub const MAGIC: u32 = 0x3144_4d4c;
-pub const IMAGE_VERSION: u32 = 7;
+pub const IMAGE_VERSION: u32 = 9;
 /// The most statics of a program.
 pub const STATICS: u32 = 1 << 16;
 /// Index of no constant.
@@ -3082,6 +3090,7 @@ mod tests {
 
     #[test]
     fn service_and_intrinsic_ids_are_unique() {
+        assert!(Intrinsic::from_id(PRIVATE_ENTRIES).is_none());
         for (i, s) in Service::ALL.iter().enumerate() {
             assert!(s.symbol().starts_with("lumen_d1_"));
             assert!(Service::ALL[..i].iter().all(|o| *o as u32 != *s as u32 && o.symbol() != s.symbol()));

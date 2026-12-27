@@ -1,7 +1,6 @@
 //! Library methods in place of their calls, see [`crate::ir::Op::Attempt`]. Every test comes before the first
 //! change, and a miss goes to the call.
 use super::*;
-use std::mem::offset_of;
 
 /// An [`Op::Attempt`] in registers of the activation.
 pub(super) struct Attempt<'a> {
@@ -146,10 +145,7 @@ impl Lower<'_, '_, '_> {
     fn open_list(&mut self, on: u32, slow: Block) -> (Value, Value, Value) {
         let view = self.view(on, slow);
         self.even(view, true, slow);
-        let storage = borrowed::list_storage(&mut self.b, view, slow);
-        let n = self.b.load(MemKind::I64, storage, abi::LIST_LENGTH_OFFSET);
-        let readable = self.b.load(MemKind::I64U32, view, offset_of!(abi::Direct, readable) as i32);
-        let current = self.b.icmp(IntCC::Eq, n, readable);
+        let (storage, n, current) = borrowed::list_bounds(&mut self.b, view, slow);
         self.check(current, slow);
         (view, storage, n)
     }

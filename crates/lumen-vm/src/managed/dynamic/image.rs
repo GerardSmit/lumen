@@ -11,6 +11,7 @@ const MIN_STACK_WORDS: usize = 1 << 10;
 enum Constant<'a> {
     Plain(Word),
     Text(&'a [u8]),
+    Spelled(&'a [u8]),
     Symbol(&'a [u8]),
     Big { negative: bool, magnitude: &'a [u8] },
     Bytes(&'a [u8]),
@@ -69,7 +70,7 @@ fn reserved<T>(n: usize) -> Option<Vec<T>> {
 impl<'a> Image<'a> {
     fn text(&self, index: u32) -> Option<&'a [u8]> {
         match self.constants.get(index as usize)? {
-            Constant::Text(t) => Some(*t),
+            Constant::Text(t) | Constant::Spelled(t) => Some(*t),
             _ => None,
         }
     }
@@ -89,11 +90,15 @@ impl<'a> Image<'a> {
                 Intrinsic::from_id(id)?;
                 Constant::Plain(Word { tag, aux: 0, bits: u64::from(id) })
             }
-            abi::REF | abi::CONST_SYMBOL => {
+            abi::REF | abi::CONST_SYMBOL | abi::CONST_SPELLED => {
                 let length = r.u32()? as usize;
                 let text = r.take(length)?;
                 if rules.units() != crate::aot_abi::BYTES { core::str::from_utf8(text).ok()?; }
-                if tag == abi::REF { Constant::Text(text) } else { Constant::Symbol(text) }
+                match tag {
+                    abi::REF => Constant::Text(text),
+                    abi::CONST_SPELLED => Constant::Spelled(text),
+                    _ => Constant::Symbol(text),
+                }
             }
             abi::CONST_BIG if cfg!(feature = "aot-bigint") => {
                 let negative = match r.u8()? { 0 => false, 1 => true, _ => return None };
@@ -509,6 +514,7 @@ fn build(ctx: &Context, image: &mut Image<'_>) -> Res<(Box<State>, Vec<u32>)> {
         constants.push(match constant {
             Constant::Plain(word) => Value::plain(*word),
             Constant::Text(bytes) => ctx.text_value(bytes)?,
+            Constant::Spelled(bytes) => super::text::make(ctx, bytes)?,
             Constant::Symbol(bytes) => super::text::to_symbol(ctx, &[ctx.text_value(bytes)?])?,
             Constant::Big { negative, magnitude } => big_constant(ctx, *negative, magnitude)?,
             Constant::Bytes(bytes) => bytes_constant(ctx, bytes)?,
@@ -523,7 +529,7 @@ fn build(ctx: &Context, image: &mut Image<'_>) -> Res<(Box<State>, Vec<u32>)> {
         let Constant::Text(bytes) = &image.constants[index as usize] else { return ctx.raise(abi::MALFORMED) };
         let Some(text) = ctx.text_of(&constants[index as usize]) else { return ctx.exhausted() };
         if text.bytes().len() == bytes.len() { continue; }
-        let position = |at: u32| -> Res<u32> {
+        let encoded_offset = |at: u32| -> Res<u32> {
             let prefix = ctx.text_value(&bytes[..at as usize])?;
             let Some(t) = ctx.text_of(&prefix) else { return ctx.exhausted() };
             match u32::try_from(t.bytes().len()) {
@@ -531,7 +537,7 @@ fn build(ctx: &Context, image: &mut Image<'_>) -> Res<(Box<State>, Vec<u32>)> {
                 Err(_) => ctx.raise(abi::MALFORMED),
             }
         };
-        *source = [index, position(start)?, position(end)?];
+        *source = [index, encoded_offset(start)?, encoded_offset(end)?];
     }
     let mut class_names = Vec::new();
     ctx.try_storage(|| class_names.try_reserve(image.globals.len()).ok())?;
@@ -1009,6 +1015,26 @@ pub(super) mod tests {
             test(&*raw);
             assert_eq!(lumen_v1_context_close(raw), OK);
         }
+    }
+
+    #[test]
+    fn a_reserved_scalar_in_source_and_a_spelled_surrogate_are_distinct() {
+        let rules = Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
+            .with(Rules::SPELLED_LITERALS);
+        let mut image = header(rules.0);
+        image.extend(2u32.to_le_bytes());
+        let bytes = "\u{10f83d}".as_bytes();
+        for tag in [abi::CONST_SPELLED, abi::REF] {
+            image.push(tag as u8);
+            image.extend((bytes.len() as u32).to_le_bytes());
+            image.extend_from_slice(bytes);
+        }
+        empty_sections(&mut image, 11);
+        with_image(&image, |ctx| {
+            assert_eq!(ctx.text_of(ctx.constant(0)).unwrap().bytes(), bytes);
+            assert_eq!(ctx.text_of(ctx.constant(1)).unwrap().bytes().len(), 8);
+            assert!(!ctx.identical(ctx.constant(0), ctx.constant(1)));
+        });
     }
 
     #[test]

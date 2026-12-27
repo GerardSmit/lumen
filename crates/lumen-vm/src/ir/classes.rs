@@ -8,17 +8,20 @@
 use super::live::Ends;
 use super::splice::{replace_with, Sequence, Straight};
 use super::{expect, infer, inline::captured_as, opt, specialize::looped};
-use super::{Args, Capture, Captured, Const, FuncId, Function, Kinds, Module, Op, Reg, Results, Rules};
+use super::{Args, Capture, Captured, Const, FuncId, Function, Intrinsic, Kinds, Module, Op, Reg, Results, Rules};
 use crate::aot_abi::dynamic as abi;
 use std::collections::{BTreeMap, BTreeSet};
+
+pub(crate) mod initialization;
+mod forward;
 
 /// Functions of more instructions keep what they have, and those with more registers.
 const MOST_CODE: usize = 4_000;
 const MOST_REGS: usize = 8_000;
 /// Instructions of a function that is worth a call of its own here.
 const MOST_CALLED: usize = 60;
-/// Of an initializer that asks for the class. Each place in a loop that constructs with it gets a copy, which is told
-/// the class as something it captured, up to this many in a program.
+/// Of an initializer that asks for the class. Sites in loops and small
+/// functions forwarding to a parent get a copy capturing that class.
 const MOST_ASKING: usize = 100;
 const MOST_COPIES: usize = 16;
 /// Instructions of a function that can come to stand in a loop of another one.
@@ -68,7 +71,8 @@ enum Change {
     Store,
     Make,
     /// Construct with a copy of this function, which holds these captures: as a cell, as a value or not at all.
-    MakeWith { function: FuncId, copy: FuncId, captures: Vec<Option<bool>> },
+    MakeWith { function: FuncId, copy: FuncId, captures: Vec<Option<bool>>, forward: Option<forward::Forward> },
+    Forward(forward::Forward),
     /// Initialize an object that is there.
     Start,
 }
@@ -107,9 +111,17 @@ pub(crate) fn module(m: &mut Module) {
                         if !called(g, MOST_CALLED) { continue; }
                         Change::Make
                     } else {
-                        if !inside[pc] || function == id || !called(g, MOST_ASKING) || !copies(g, args.len()) { continue; }
+                        if function == id || !copies(g, args.len()) { continue; }
+                        let forward = if g.traits.variadic {
+                            if rules.has(Rules::CHECKED_ARITY) || g.code.len() > MOST_ASKING { continue; }
+                            let Some(plan) = forward::plan(m, function, args.len() + 1 - g.params, &expected) else { continue };
+                            Some(plan)
+                        } else {
+                            if !called(g, MOST_ASKING) || !inside[pc] && !g.code.iter().any(|i| matches!(i.op, Op::Initialize { .. })) { continue; }
+                            None
+                        };
                         let Some(captures) = captures(m, function) else { continue };
-                        Change::MakeWith { function, copy: 0, captures }
+                        Change::MakeWith { function, copy: 0, captures, forward }
                     }
                 }
                 Op::Initialize { .. } if expected.get(&(id, pc)).is_some_and(|&g| called(&m.functions[g], MOST_CALLED) && !asks(&m.functions[g])) => Change::Start,
@@ -124,14 +136,16 @@ pub(crate) fn module(m: &mut Module) {
     for id in 0..changes.len() {
         let mut found = std::mem::take(&mut changes[id]);
         found.retain(|_, change| {
-            let Change::MakeWith { function, copy, .. } = change else { return true };
+            let Change::MakeWith { function, copy, forward, .. } = change else { return true };
             made += 1;
             if made > MOST_COPIES { return false; }
             *copy = m.functions.len();
             let told = told(&m.functions[*function]);
             m.functions.push(told);
             // What changes there changes here, but for copies in copies.
-            let same = changes[*function].iter().filter(|(_, c)| !matches!(c, Change::MakeWith { .. })).map(|(&pc, c)| (pc, c.clone())).collect();
+            let mut same: BTreeMap<_, _> = changes[*function].iter().filter(|(_, c)| !matches!(c, Change::MakeWith { .. }))
+                .map(|(&pc, c)| (pc, c.clone())).collect();
+            if let Some(plan) = forward.take() { same.insert(plan.pc, Change::Forward(plan)); }
             changes.push(same);
             true
         });
@@ -143,7 +157,11 @@ pub(crate) fn module(m: &mut Module) {
         let replaces: BTreeSet<usize> = found.keys().copied().filter(|&pc| m.rules_at(f, pc).has(Rules::CONSTRUCTOR_RESULT)).collect();
         let f = &mut m.functions[id];
         let free = f.regs;
-        f.regs += FREE + found.values().map(|c| if let Change::MakeWith { captures, .. } = c { captures.len() } else { 0 }).max().unwrap_or(0);
+        f.regs += FREE + found.values().map(|c| match c {
+            Change::MakeWith { captures, .. } => captures.len(),
+            Change::Forward(plan) => plan.count,
+            _ => 0,
+        }).max().unwrap_or(0);
         replace_with(f, |pc, op, out| match found.get(&pc) {
             Some(change) => change.write(free, replaces.contains(&pc), op).finish(out),
             None => {
@@ -191,11 +209,11 @@ fn body_of(m: &Module, f: &Function, ends: &Ends, pc: usize) -> Option<[Op; 2]> 
     ])
 }
 
-/// Whether a copy of `g` can be told the class: it gets `given` arguments, one for each parameter behind the object, and
-/// does not look at itself.
+/// A copy can be told the class when all parameters are supplied and it
+/// cannot inspect itself. A variadic copy also needs a forwarding proof.
 fn copies(g: &Function, given: usize) -> bool {
     let t = &g.traits;
-    given + 1 == g.params && g.only_named == 0 && !t.defaults_captured && !t.named_defaults_captured
+    (given + 1 == g.params || t.variadic && given + 1 > g.params) && g.only_named == 0 && !t.defaults_captured && !t.named_defaults_captured
         && !g.code.iter().any(|i| matches!(i.op, Op::Running { .. } | Op::ArgCount { .. }))
 }
 
@@ -248,7 +266,7 @@ impl Change {
                 s.op(Op::Copy { dst: *dst, src: object });
                 s.op(Op::Clear { first: t, count: 3 });
             }
-            (Self::MakeWith { function, copy, captures }, Op::Construct { dst, class, args }) => {
+            (Self::MakeWith { function, copy, captures, .. }, Op::Construct { dst, class, args }) => {
                 let (object, init, given, kept, told) = (t, t + 1, t + 2, t + 3, t + 4);
                 s.op(Op::Instance { dst: object, init, class: *class, asks: true });
                 s.op(Op::IsClosure { dst: kept, src: init, function: *function });
@@ -274,6 +292,9 @@ impl Change {
                 s.op(op.clone());
                 s.bind(over);
                 return s;
+            }
+            (Self::Forward(plan), Op::Library { dst, id: Intrinsic::ConstructorCall, args }) => {
+                plan.write(&mut s, t, *dst, args, usual, over);
             }
             (Self::Start, Op::Initialize { ran, class, member, object, args, .. }) => {
                 let (init, given, kept) = (t, t + 1, t + 2);

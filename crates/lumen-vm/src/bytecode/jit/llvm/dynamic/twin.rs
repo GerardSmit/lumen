@@ -19,6 +19,7 @@ use crate::aot_abi::dynamic::{self as abi, Intrinsic, Rules};
 use crate::bytecode::jit::emit;
 use crate::bytecode::{ArithOp, CmpOp};
 use crate::ir::{self, infer, successors, Capture, Const, Flow, Function as Unit, Number, Op, Operand, Results};
+use crate::ir::scalars::instances;
 use lumen_codegen::{
     BinaryOp as Bin, Block, CheckedOp, ConvOp, FloatCC, FuncRef, Function, FunctionBuilder, IntCC, MemKind, Signature, Type,
     UnaryOp, Value, Variable,
@@ -295,6 +296,8 @@ pub(super) struct Site {
     pub want: u32,
     /// The function that runs calls its own twin with its parameters, see [`ENTRY`].
     pub entry: bool,
+    /// Proofs for a private scalar copy. Only its own entry can use it.
+    pub instances: Option<instances::Guards>,
     /// The function the callee must be, when that is only expected.
     pub verify: Option<u32>,
     /// The actual receiver is an argument only for an unbound method body.
@@ -311,6 +314,17 @@ pub(super) struct Site {
 }
 
 impl Site {
+    pub(super) fn tracks_failures(&self) -> bool {
+        !self.sure || self.unpack.is_some() || self.instances.is_some()
+    }
+
+    /// Only a complete activation can resume in the middle of its body.
+    pub(super) fn exit(&self) -> Option<instances::Exit> { self.instances.as_ref()?.exit }
+
+    pub(super) fn receiver_columns(&self) -> &[instances::Column] {
+        self.instances.as_ref().and_then(|g| g.receiver.as_ref()).map_or(&[], |r| r.columns.as_slice())
+    }
+
     pub(super) fn continuation(&self) -> Option<usize> {
         self.unpack.as_ref().map(|u| u.next).or_else(|| self.pack.as_ref().map(|p| p.next))
     }
@@ -1109,6 +1123,9 @@ impl<'a> Analysis<'a> {
                     _ => None,
                 },
                 pure: matches!(id, Intrinsic::Length | Intrinsic::IsList | Intrinsic::TagOf | Intrinsic::MapSize),
+            },
+            Op::GuardInstance { dst, other, .. } => Act::Attempt {
+                dst: *dst as u32, reads: used().0, to: *other, result: None,
             },
             Op::Attempt { dst, id, other, .. } => Act::Attempt {
                 dst: *dst as u32, reads: used().0, to: *other,
@@ -2171,12 +2188,13 @@ pub(super) fn define(build: &mut Build<'_>) -> Result<(Sites, Vec<Plan>), String
         let Needs { inputs, children, library, staged, .. } = needs;
         let site = Site {
             pack, materialize, id: TWIN + n as u32, failures: FAILURES + n as u32, sure: !checks[n].fails, args, result, want, entry: false,
-            verify, passes, library, inputs, children, unpack, staged,
+            instances: None, verify, passes, library, inputs, children, unpack, staged,
         };
         // A receiver whose lookup no record keeps still gets the twin at the copies after it.
         let earlier = looked_up.map(|p| ((at.0, p.start), Site { pack: Some(p), ..site.clone() }));
         Some([Some((at, site)), earlier])
     }).flatten().flatten().collect();
+    let mut next = twins.len() + entries.len();
     for (k, (u, key, from)) in entries.into_iter().enumerate() {
         let Some(&n) = index.get(&key) else { continue };
         let Outcome::Returns(result) = twins[n].1 else { continue };
@@ -2190,8 +2208,23 @@ pub(super) fn define(build: &mut Build<'_>) -> Result<(Sites, Vec<Plan>), String
         build.module.numeric_binding(COUNTERS, slot, FAILURES + slot, 0.0)?;
         sites.insert((u, ENTRY), Site {
             pack: None, materialize: Vec::new(), id: TWIN + n as u32, failures: FAILURES + slot, sure: !checks[n].fails, args, result,
-            want: 2, entry: true, verify: closure.then_some(u), passes: false, library, inputs, children, unpack: None, staged,
+            want: 2, entry: true, instances: None, verify: closure.then_some(u), passes: false, library, inputs, children, unpack: None, staged,
         });
+    }
+    // Private alternatives are not callable as ordinary numeric twins.
+    // Only the guarded entry below knows which class a capture holds.
+    if cfg!(target_pointer_width = "64") && !cfg!(feature = "aot-observe") {
+        for u in 0..units {
+            if next >= 0x10_0000 || sites.contains_key(&(u as u32, ENTRY)) { continue; }
+            let Some(copy) = instances::project_entry(m, u, &ends[u], &cleans[u]) else { continue };
+            if copy.guards.births.iter().flat_map(|b| &b.fields).any(|&pc| build.field_site(u as u32, pc) == 0) { continue; }
+            let Some((site, body)) = instance_entry(copy, next as u32, Some(build)) else { continue };
+            build.module.declare_local(site.id, &body.sig)?;
+            build.module.define_local(site.id, &body, &[], &[], 0, false)?;
+            build.module.numeric_binding(COUNTERS, next as u32, site.failures, 0.0)?;
+            sites.insert((u as u32, ENTRY), site);
+            next += 1;
+        }
     }
     let values = a.values;
     let plans = flows.into_iter().zip(typed).zip(iterators).zip(ends).zip(cleans).zip(scans).zip(numeric)
@@ -2200,6 +2233,41 @@ pub(super) fn define(build: &mut Build<'_>) -> Result<(Sites, Vec<Plan>), String
             Plan { flow, typed, iterators, ends, clean, streams, numeric }
         }).collect();
     Ok((sites, plans))
+}
+
+/// Run the ordinary numeric analysis and emitter on the scalar copy. No
+/// calls, environment dependencies, staged stores or reference arguments
+/// can reach it. Each used argument gets the usual exact entry tag test.
+fn instance_entry(copy: instances::Projection, n: u32, build: Option<&mut Build<'_>>) -> Option<(Site, Function)> {
+    let instances::Projection { code, guards, inputs } = copy;
+    let flows = [Flow::of(&code.functions[0]).ok()?];
+    let mut a = Analysis::new(&code, &flows, &[infer::function(&code, 0)]);
+    let guess = match code.usual { Number::Double => Kind::Num, Number::Int => Kind::Int, Number::Int32 => Kind::Int32 };
+    let columns = guards.receiver.as_ref().map_or(&[][..], |r| r.columns.as_slice());
+    let writes = guards.outputs();
+    let args = inputs.into_iter().enumerate().map(|(i, used)| {
+        if i < columns.len() { Some(Kind::Num) } else { used.then_some(guess) }
+    }).collect();
+    let key = Key { unit: 0, args, project: false };
+    let flow = a.flow(0, Some(&key)).ok()?;
+    let Outcome::Returns(result) = flow.returns else { return None };
+    if result.tag().is_none() || !flow.inputs.order.is_empty() { return None; }
+    if guards.exit.is_some() && result != Kind::Num { return None; }
+    for (&pc, regs) in &flow.states {
+        if matches!(code.functions[0].code[pc].op, Op::Return { .. })
+            && writes.iter().any(|r| regs.get(r) != Some(&Kind::Num)) { return None; }
+    }
+    // A leaf cannot recurse or call a child.
+    a.index.insert(key.clone(), 0);
+    a.uncounted.insert(0);
+    let (body, checks) = lower_returning(&mut a, &key, result, &flow, build, &writes).ok()?;
+    let args = key.args.into_iter().skip(columns.len()).enumerate().filter_map(|(i, k)| Some((i as u32, k?))).collect();
+    let site = Site {
+        id: TWIN + n, failures: FAILURES + n, sure: !checks.fails, args, result, want: 2, entry: true,
+        instances: Some(guards), verify: None, passes: false, library: vec![], inputs: vec![], children: vec![],
+        unpack: None, materialize: vec![], pack: None, staged: None,
+    };
+    Some((site, body))
 }
 
 /// A status, then the result when it is a number. The first parameter is the remaining depth.
@@ -2626,7 +2694,15 @@ fn named_word(
 }
 
 fn lower(
-    a: &mut Analysis<'_>, key: &Key, result: Kind, flow: &Known, mut build: Option<&mut Build<'_>>,
+    a: &mut Analysis<'_>, key: &Key, result: Kind, flow: &Known, build: Option<&mut Build<'_>>,
+) -> Result<(Function, Dependencies), String> {
+    lower_returning(a, key, result, flow, build, &[])
+}
+
+/// The extra numeric results are visible only to a caller holding the
+/// checked slots. Like the main result they are ignored on a bailout.
+fn lower_returning(
+    a: &mut Analysis<'_>, key: &Key, result: Kind, flow: &Known, mut build: Option<&mut Build<'_>>, writes: &[u32],
 ) -> Result<(Function, Dependencies), String> {
     let p = a.unit(key.unit);
     let mut ends = None;
@@ -2638,6 +2714,7 @@ fn lower(
     let params = a.facts[key.unit as usize].1;
     let formals = key.args.iter().flatten().copied().chain(checks.inputs.iter().map(inputs::Read::kind));
     let mut signature = outer_signature(formals, result, checks.staged.is_some());
+    signature.results.extend(writes.iter().map(|_| Type::F64));
     if checks.logs_stores { signature.params.push(Type::I64); }
     let mut f = Function::new(&*p.name, signature);
     let mut b = FunctionBuilder::new(&mut f);
@@ -3093,6 +3170,7 @@ fn lower(
                         if let Kind::Fields { width, .. } = result { values.extend(l.components(*r, width)); }
                         else if let Some(ty) = result.ty() { values.push(l.get(*r, ty)); }
                     }
+                    for &r in writes { values.push(l.get(r, Type::F64)); }
                     l.b.ret(&values);
                     live = false;
                 }
@@ -3135,6 +3213,304 @@ fn lower(
 mod tests {
     use super::*;
     use lumen_codegen::interp::{run, BufferEnv};
+
+    #[test]
+    fn sharing_a_layout_does_not_make_two_private_instances_identical() {
+        for ambiguous in [false, true] {
+            let mut b = ir::Builder::new("identity", 2);
+            let (left, right, alias, test, init, x) = (b.reg(), b.reg(), b.reg(), b.reg(), b.reg(), b.reg());
+            let (slow, joined) = (b.label(), b.label());
+            b.constant(x, Const::Num(7.0));
+            for dst in [left, right] {
+                b.emit(Op::Instance { dst, init, class: 0, asks: false });
+                b.branch_nil(init, true, slow);
+                b.emit(Op::IsClosure { dst: test, src: init, function: 1 });
+                b.branch(test, false, slow);
+                b.set_field(dst, "x", x);
+            }
+            b.copy(alias, left);
+            if ambiguous {
+                b.branch(1, true, joined);
+                b.copy(alias, right);
+            }
+            b.bind(joined);
+            b.emit(Op::BranchCompare { op: ir::Compare::Same, lhs: left, rhs: alias, when: false, to: slow });
+            b.emit(Op::Compare { dst: test, op: ir::Compare::Strict, lhs: alias, rhs: right });
+            b.branch(test, true, slow);
+            b.get_field(x, left, "x");
+            b.ret([x]);
+            b.bind(slow);
+            b.fail(0);
+            let mut ctor = ir::Builder::new("init", 2);
+            ctor.function().traits.method = true;
+            ctor.ret(ir::Args::none());
+            let m = ir::Module {
+                functions: vec![b.finish().unwrap(), ctor.finish().unwrap()],
+                rules: Rules::DOUBLE_NUMBERS.with(Rules::FIELDS_ARE_KEYS), ..Default::default()
+            };
+            let copy = instances::project_entry(&m, 0, &ir::live::Ends::of(&m.functions[0]), &Default::default());
+            if ambiguous {
+                assert!(copy.is_none());
+            } else {
+                let copy = copy.unwrap();
+                assert_eq!(copy.guards.births.len(), 1);
+                let (_, body) = instance_entry(copy, 0, None).unwrap();
+                lumen_codegen::verify::verify(&body).unwrap();
+                assert_eq!(run(&body, &mut BufferEnv { mem: vec![] }, &[1]).unwrap(), [0, 7.0_f64.to_bits()]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_last_use_gets_the_current_fields_in_construction_order() {
+        for use_at in 0..4 {
+            let mut b = ir::Builder::new("sometimes", 3);
+            b.function().captures = 1;
+            let (class, p, init, test, x, y) = (b.reg(), b.reg(), b.reg(), b.reg(), b.reg(), b.reg());
+            let (slow, show) = (b.label(), b.label());
+            b.emit(Op::GetCapture { dst: class, index: 0 });
+            b.constant(x, Const::Num(0.0));
+            b.constant(y, Const::Num(10.0));
+            b.emit(Op::Instance { dst: p, init, class, asks: false });
+            b.branch_nil(init, true, slow);
+            b.emit(Op::IsClosure { dst: test, src: init, function: 1 });
+            b.branch(test, false, slow);
+            b.set_field(p, "y", y);
+            b.set_field(p, "x", x);
+            let head = b.here();
+            b.get_field(x, p, "x");
+            b.emit(Op::Increment { dst: x, src: x, by: 1 });
+            b.set_field(p, "x", x);
+            b.emit(Op::BranchCompare { op: ir::Compare::Lt, lhs: x, rhs: 0, when: true, to: head });
+            b.branch(2, true, show);
+            b.ret([x]);
+            b.bind(show);
+            match use_at {
+                0 => b.ret([p]),
+                1 => b.emit(Op::Throw { value: p, keeps_frames: false }),
+                _ => {
+                    // The second argument would also have to be restored.
+                    let args = if use_at == 2 { ir::Args::one(p) } else { ir::Args::from([p, x]) };
+                    b.emit(Op::Call { callee: 1, receiver: None, args, results: ir::Results::one(x) });
+                    b.ret([x]);
+                }
+            }
+            b.bind(slow);
+            b.fail(0);
+            let mut ctor = ir::Builder::new("init", 3);
+            ctor.function().traits.method = true;
+            ctor.ret(ir::Args::none());
+            let m = ir::Module {
+                functions: vec![b.finish().unwrap(), ctor.finish().unwrap()],
+                rules: Rules::DOUBLE_NUMBERS.with(Rules::FIELDS_ARE_KEYS).with(Rules::FALSY_ZERO), ..Default::default()
+            };
+            let copy = instances::project_entry(&m, 0, &ir::live::Ends::of(&m.functions[0]), &Default::default()).unwrap();
+            let (mut site, body) = instance_entry(copy, 0, None).unwrap();
+            lumen_codegen::verify::verify(&body).unwrap();
+            assert_eq!(site.args, [(0, Kind::Num), (2, Kind::Num)]);
+            assert!(site.tracks_failures());
+            site.sure = true;
+            assert!(site.tracks_failures(), "the guard and late take can still miss");
+            let call = |keep: f64| run(&body, &mut BufferEnv { mem: vec![] }, &[1, 4.0_f64.to_bits(), keep.to_bits()]).unwrap();
+            if use_at == 3 {
+                assert!(site.exit().is_none());
+                assert_eq!(call(1.0)[0], 1);
+            } else {
+                let e = site.exit().unwrap();
+                assert_eq!((e.layout, e.object), (0, p));
+                assert!(matches!(m.functions[0].code[e.pc].op, Op::Return { .. } | Op::Throw { .. } | Op::Call { .. }));
+                assert_eq!(call(0.0), [0, 4.0_f64.to_bits(), 0, 0, 0]);
+                let one = 1.0_f64.to_bits();
+                assert_eq!(call(1.0), [0, one, one, 10.0_f64.to_bits(), 4.0_f64.to_bits()]);
+            }
+        }
+    }
+
+    #[test]
+    fn a_method_constructing_the_next_receiver_must_capture_the_guarded_class() {
+        for (held, cell) in [(false, false), (false, true), (true, true)] {
+            let mut b = ir::Builder::new("advance", 1);
+            b.function().captures = 1;
+            let (p, class, init, test, x, method) = (b.reg(), b.reg(), b.reg(), b.reg(), b.reg(), b.reg());
+            let (done, slow) = (b.label(), b.label());
+            let make = |b: &mut ir::Builder| {
+                b.emit(Op::Instance { dst: p, init, class, asks: false });
+                b.branch_nil(init, true, slow);
+                b.emit(Op::IsClosure { dst: test, src: init, function: 1 });
+                b.branch(test, false, slow);
+                b.set_field(p, "x", x);
+            };
+            b.constant(x, Const::Num(0.0));
+            b.emit(Op::GetCapture { dst: class, index: 0 });
+            make(&mut b);
+            let head = b.here();
+            b.get_field(x, p, "x");
+            b.emit(Op::BranchCompare { op: ir::Compare::Lt, lhs: x, rhs: 0, when: false, to: done });
+            b.emit(Op::GetField { dst: method, on: p, name: Const::text("next"), called: true });
+            b.emit(Op::IsClosure { dst: test, src: method, function: 2 });
+            b.branch(test, false, slow);
+            b.emit(Op::CaptureOf { dst: class, closure: method, function: 2, index: 0, cell: held });
+            if cell { b.emit(Op::GetCell { dst: class, cell: class, unset: true }); }
+            b.emit(Op::CheckSet { src: class, name: Const::text("target") });
+            b.emit(Op::Increment { dst: x, src: x, by: 1 });
+            make(&mut b);
+            b.jump(head);
+            b.bind(done);
+            b.ret([x]);
+            b.bind(slow);
+            b.emit(Op::Fail { code: 0 });
+            let mut ctor = ir::Builder::new("init", 2);
+            ctor.function().traits.method = true;
+            ctor.ret(ir::Args::none());
+            let mut next = ir::Builder::new("next", 1);
+            next.function().traits.method = true;
+            next.function().captures = 1;
+            next.ret([0]);
+            let mut m = ir::Module {
+                functions: vec![b.finish().unwrap(), ctor.finish().unwrap(), next.finish().unwrap()],
+                rules: Rules::DOUBLE_NUMBERS.with(Rules::FIELDS_ARE_KEYS), ..Default::default()
+            };
+            let project = |m: &ir::Module| instances::project_entry(m, 0, &ir::live::Ends::of(&m.functions[0]), &Default::default());
+            let copy = project(&m).unwrap();
+            assert_eq!((copy.guards.births.len(), copy.guards.members.len()), (1, 1));
+            assert_eq!(copy.guards.members[0].class, Some(instances::CapturedClass { layout: 0, index: 0, cell }));
+            let (_, f) = instance_entry(copy, 0, None).unwrap();
+            lumen_codegen::verify::verify(&f).unwrap();
+            assert_eq!(run(&f, &mut BufferEnv { mem: vec![] }, &[1, 5.0_f64.to_bits()]).unwrap(), [0, 5.0_f64.to_bits()]);
+
+            m.functions[2].captures = 0;
+            assert!(project(&m).is_none());
+            m.functions[2].captures = 1;
+            let guard = m.functions[0].code.iter_mut().find(|i| matches!(i.op, Op::IsClosure { function: 2, .. })).unwrap();
+            guard.op = Op::Const { dst: test, value: Const::Bool(true) };
+            assert!(project(&m).is_none());
+        }
+    }
+
+    #[test]
+    fn a_borrowed_receiver_returns_its_store_only_after_the_loop_succeeds() {
+        for method in [false, true] {
+            let mut b = ir::Builder::new("total", 3);
+            let (i, sum, test, x, y, value, callee) = (b.reg(), b.reg(), b.reg(), b.reg(), b.reg(), b.reg(), b.reg());
+            let (done, fallback, inline) = (b.label(), b.label(), b.label());
+            b.constant(i, Const::Num(0.0));
+            b.constant(sum, Const::Num(0.0));
+            let head = b.here();
+            b.emit(Op::BranchCompare { op: ir::Compare::Lt, lhs: i, rhs: 1, when: false, to: done });
+            b.set_field(0, "x", i);
+            b.emit(Op::BranchCompare { op: ir::Compare::Eq, lhs: i, rhs: 2, when: true, to: fallback });
+            if method {
+                b.emit(Op::GetField { dst: callee, on: 0, name: Const::text("value"), called: true });
+                b.emit(Op::IsClosure { dst: test, src: callee, function: 1 });
+            } else {
+                b.emit(Op::HasAccessor { dst: test, on: 0, name: Const::text("value"), setter: false, function: 1 });
+            }
+            b.branch(test, true, inline);
+            b.bind(fallback);
+            b.emit(Op::Throw { value: 0, keeps_frames: false });
+            b.bind(inline);
+            b.get_field(x, 0, "x");
+            b.get_field(y, 0, "y");
+            b.binary(value, ir::Arith::Add, x, y);
+            b.binary(sum, ir::Arith::Add, sum, value);
+            b.emit(Op::Increment { dst: i, src: i, by: 1 });
+            b.jump(head);
+            b.bind(done);
+            b.ret([sum]);
+            let mut g = ir::Builder::new("value", 1);
+            g.function().traits.method = true;
+            g.ret([0]);
+            let mut m = ir::Module {
+                functions: vec![b.finish().unwrap(), g.finish().unwrap()],
+                rules: Rules::DOUBLE_NUMBERS.with(Rules::FIELDS_ARE_KEYS), ..Default::default()
+            };
+            let project = |m: &ir::Module| instances::project_entry(m, 0, &ir::live::Ends::of(&m.functions[0]), &Default::default());
+            let copy = project(&m).unwrap();
+            assert_eq!(copy.guards.members.len(), 1);
+            let (site, f) = instance_entry(copy, 0, None).unwrap();
+            assert_eq!(site.args, [(1, Kind::Num), (2, Kind::Num)]);
+            assert_eq!(site.receiver_columns().iter().map(|c| c.written).collect::<Vec<_>>(), [true, false]);
+            lumen_codegen::verify::verify(&f).unwrap();
+            let call = |n: f64, stop: f64| run(&f, &mut BufferEnv { mem: vec![] },
+                &[1, 17.0_f64.to_bits(), 3.0_f64.to_bits(), n.to_bits(), stop.to_bits()]).unwrap();
+            assert_eq!(call(0.0, -1.0), [0, 0, 17.0_f64.to_bits()]);
+            assert_eq!(call(4.0, -1.0), [0, 18.0_f64.to_bits(), 3.0_f64.to_bits()]);
+            assert_eq!(call(4.0, 2.0), [1, 0, 0]);
+
+            let store = m.functions[0].code.iter_mut().find(|i| matches!(i.op, Op::SetField { .. })).unwrap();
+            store.op = Op::SetField { on: 1, name: Const::text("x"), src: i };
+            assert!(project(&m).is_none());
+        }
+    }
+
+    #[test]
+    fn two_guarded_classes_share_field_registers_until_an_escape() {
+        let mut b = ir::Builder::new("accumulate", 2);
+        b.function().captures = 2;
+        let (p, class, init, test, x, y, sum, one) = (b.reg(), b.reg(), b.reg(), b.reg(), b.reg(), b.reg(), b.reg(), b.reg());
+        let (zero, two) = (b.reg(), b.reg());
+        let (other, joined, slow, inline, escape) = (b.label(), b.label(), b.label(), b.label(), b.label());
+        b.constant(one, Const::Num(1.0));
+        b.constant(zero, Const::Num(0.0));
+        b.constant(two, Const::Num(2.0));
+        b.branch(0, false, other);
+        for index in 0..2 {
+            if index == 1 { b.bind(other); }
+            b.emit(Op::GetCapture { dst: class, index });
+            b.emit(Op::Instance { dst: p, init, class, asks: false });
+            b.branch_nil(init, true, slow);
+            b.emit(Op::IsClosure { dst: test, src: init, function: 1 });
+            b.branch(test, false, slow);
+            b.set_field(p, "left", zero);
+            b.set_field(p, "right", if index == 0 { one } else { two });
+            b.jump(joined);
+        }
+        b.bind(joined);
+        let head = b.here();
+        b.emit(Op::HasAccessor { dst: test, on: p, name: Const::text("value"), setter: false, function: 2 });
+        b.branch(test, true, inline);
+        b.bind(slow);
+        b.emit(Op::Fail { code: 0 });
+        b.bind(inline);
+        b.get_field(x, p, "left");
+        b.get_field(y, p, "right");
+        b.binary(sum, ir::Arith::Add, x, y);
+        b.set_field(p, "left", sum);
+        b.emit(Op::BranchCompare { op: ir::Compare::Lt, lhs: sum, rhs: 1, when: true, to: head });
+        b.emit(Op::BranchCompare { op: ir::Compare::Lt, lhs: 1, rhs: one, when: true, to: escape });
+        b.ret([sum]);
+        b.bind(escape);
+        b.ret([p]);
+        let mut ctor = ir::Builder::new("constructor", 3);
+        ctor.function().traits.method = true;
+        ctor.ret(ir::Args::none());
+        let mut getter = ir::Builder::new("value", 1);
+        getter.function().traits.method = true;
+        getter.ret([0]);
+        let mut m = ir::Module {
+            functions: vec![b.finish().unwrap(), ctor.finish().unwrap(), getter.finish().unwrap()],
+            rules: Rules::DOUBLE_NUMBERS.with(Rules::FIELDS_ARE_KEYS).with(Rules::FALSY_ZERO), ..Default::default()
+        };
+        let project = |m: &ir::Module| instances::project_entry(m, 0, &ir::live::Ends::of(&m.functions[0]), &Default::default());
+        let copy = project(&m).unwrap();
+        assert_eq!((copy.guards.births.len(), copy.guards.members.len()), (2, 2));
+        assert!(copy.code.functions[0].code.iter().all(|i| !matches!(i.op,
+            Op::Instance { .. } | Op::NewObject { .. } | Op::GetField { .. } | Op::SetField { .. } | Op::HasAccessor { .. })));
+        let (_, f) = instance_entry(copy, 0, None).unwrap();
+        lumen_codegen::verify::verify(&f).unwrap();
+        let call = |which: f64, n: f64| run(&f, &mut BufferEnv { mem: vec![] }, &[1, which.to_bits(), n.to_bits()]).unwrap();
+        assert_eq!(call(1.0, 5.0), [0, 5.0_f64.to_bits()]);
+        assert_eq!(call(0.0, 5.0), [0, 6.0_f64.to_bits()]);
+        assert_eq!(call(1.0, 0.0)[0], 1);
+
+        let original = &mut m.functions[0];
+        original.locals.push(ir::Local { name: "visible".into(), reg: p, from: 0, to: original.code.len() });
+        assert!(project(&m).is_none());
+        m.functions[0].locals.clear();
+        let at = m.functions[0].code.iter().position(|i| matches!(i.op, Op::HasAccessor { .. })).unwrap();
+        m.functions[0].code[at].op = Op::SetGlobal { name: Const::text("visible"), src: p };
+        assert!(project(&m).is_none());
+    }
 
     #[test]
     fn every_cycle_and_long_chain_of_twins_looks_at_the_depth() {

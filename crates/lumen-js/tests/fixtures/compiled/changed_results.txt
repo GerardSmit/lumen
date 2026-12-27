@@ -1,0 +1,8 @@
+12/large4/5/large4/5 3/small3/4/small3/4
+r1:2
+r2:3
+r!:-3
+r!:-4
+4
+TypeError
+6/large2/3/large2*/3 5 10

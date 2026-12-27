@@ -83,7 +83,7 @@ impl Table {
         }
         match self.map.val_mut(pos - fixed)? {
             Prop::Plain(v) => Some(core::mem::replace(v, value.clone())),
-            Prop::Getset(_) => None,
+            Prop::Getset(_) | Prop::Locked(..) => None,
         }
     }
 

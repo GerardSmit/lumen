@@ -449,7 +449,10 @@ impl Lower<'_, '_, '_> {
         use std::mem::offset_of;
         let function = self.running_at();
         let offset = offset_of!(abi::Frame, varargs) as i32 - offset_of!(abi::Frame, function) as i32;
-        let n = self.b.load(MemKind::I64U32, function, offset);
+        // The extra words live below this frame's base. Both activation
+        // paths check that they fit the register stack (MAX_STACK_WORDS).
+        // Compiled calls that construct a frame directly store zero.
+        let n = super::super::regions::load_length(&mut self.b, MemKind::I64U32, function, offset);
         if self.rules.has(Rules::DOUBLE_NUMBERS) {
             let n = self.b.convert(ConvOp::FromSint, Type::F64, n);
             self.store(dst, abi::NUM, MemKind::F64, n)

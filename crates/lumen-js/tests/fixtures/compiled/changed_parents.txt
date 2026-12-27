@@ -1,0 +1,12 @@
+b,a,c 7 3 5 true
+168 114
+a,b,c 3 7 5 false
+b,a,c 7 3 5 true
+168
+b,a 5 8  true
+a,b 8 5  false
+b,a,c,owner 5 4 5 true
+a,b,c,owner 4 5 6 false
+5 4 true
+ReferenceError
+stop 7 9

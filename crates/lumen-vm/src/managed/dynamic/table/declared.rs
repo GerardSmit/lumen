@@ -138,7 +138,7 @@ impl Context {
     pub(super) fn t_replaced_as(&self, on: &Value, kind: u8, name: &Value) -> Res<Option<Value>> {
         Ok(match self.t_changed_step(kind, name)? {
             None => None,
-            Some(Prop::Plain(v)) => Some(if v.is_empty() { Value::NIL } else { v }),
+            Some(Prop::Plain(v) | Prop::Locked(_, v)) => Some(if v.is_empty() { Value::NIL } else { v }),
             Some(Prop::Getset(g)) if g.get.is_nil() => Some(Value::NIL),
             Some(Prop::Getset(g)) => Some(self.t_call_getter(on, &g.get)?),
         })

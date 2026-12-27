@@ -1,0 +1,7 @@
+row5012/5 x4/5 15 here
+true true row8012 right,left
+row8012:8 2
+a2/stop/2
+3!a3
+row6012/6 3 1 8!row8012
+row7012/7 4 1

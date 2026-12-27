@@ -1070,7 +1070,7 @@ __uri.decodeURI = function (s) { return __host.uriDecode(s, ";/?:@&=+$,#"); };
       return text && typeof k !== 'symbol' && o[k] !== undefined && string(o[k]).length === 1 ? { value: o[k], writable: false, enumerable: true, configurable: false } : undefined;
     }
     if (entry.length === 4 && entry[2] === false) {
-      return { value: entry[1], writable: false, enumerable: entry[0], configurable: false };
+      return { value: entry[1], writable: false, enumerable: entry[0], configurable: entry[3] && !sealed(o) };
     }
     const plain = typeof o === 'function', configurable = plain || !sealed(o);
     if (entry.length >= 3) {

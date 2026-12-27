@@ -13,19 +13,7 @@ use lumen_codegen::{
 };
 use std::collections::{BTreeMap, BTreeSet};
 
-/// Only use the shape when every kind a table can have agrees, including
-/// the kinds chosen by a hook or by the module's names.
-fn table_answer(kinds: ir::Kinds) -> Option<bool> {
-    const TABLES: ir::Kinds = ir::Kinds::of(&[
-        abi::ON_OBJECT, abi::ON_CLASS, abi::ON_VALUE, abi::ON_OPAQUE, abi::ON_FUNCTION,
-        abi::ON_LIST, abi::ON_TUPLE, abi::ON_MAP, abi::ON_SET, abi::ON_FROZEN_SET,
-    ]);
-    match kinds.0 & TABLES.0 {
-        0 => Some(false),
-        all if all == TABLES.0 => Some(true),
-        _ => None,
-    }
-}
+use ir::scalars::table_answer;
 
 /// Identity can compare values of different numeric kinds and the contents
 /// of distinct objects. An immediate with no other representation rules both out.
@@ -69,6 +57,7 @@ mod closures;
 mod copied;
 mod defined;
 pub(super) mod found;
+mod initialization;
 pub(super) mod limb;
 mod literals;
 mod located;
@@ -92,7 +81,7 @@ const EXIT_USES: u32 = 64;
 const LARGE: usize = 1500;
 const SMALL: usize = 200;
 /// Bound both a single expanded cleanup and the sum over distinct exits.
-const EXIT_WORDS: usize = 128;
+const EXIT_COST: usize = 128;
 const EXIT_BUDGET: usize = 256;
 /// Reads of captures from which on they are found once. One in a loop is as many.
 const OFTEN: u32 = 2;
@@ -103,8 +92,7 @@ const MOST_CELLS: usize = 16;
 #[derive(Clone, Copy)]
 enum Environment<'a> { Unused, Data(Value), Literal(&'a [Capture]) }
 
-/// Dirty words in release order, with a bit for possible physical ownership.
-type Cleanup = Vec<(u32, bool)>;
+type Cleanup = Vec<words::Span>;
 
 struct Lower<'a, 'f, 'p> {
     build: &'a mut Build<'p>,
@@ -125,6 +113,7 @@ struct Lower<'a, 'f, 'p> {
     iterators: BTreeMap<usize, u32>,
     streams: BTreeMap<usize, twin::Stream>,
     scans: BTreeMap<usize, streams::Projection>,
+    initializations: BTreeMap<usize, ir::classes::initialization::Initialization>,
     numeric: BTreeMap<usize, twin::NumericCall>,
     /// There is evidence that this function computes with BigInts.
     limbs: bool,
@@ -258,7 +247,12 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
     let order: Vec<(Node, usize)> = flow.nodes.clone();
     let mut leaders = BTreeSet::from([first]);
     let scans = streams::projections(p, build.ir, &streams, &ends);
+    let initializations = ir::classes::initialization::plans(build.ir, p, &ends, &clean);
     let mut alternate = Vec::new();
+    if let Some(exit) = sites.get(&(unit, twin::ENTRY)).and_then(twin::Site::exit) {
+        leaders.insert((flow.none(), exit.pc));
+        alternate.push(exit.pc);
+    }
     let mut loops = Vec::new();
     for (n, &((state, pc), out)) in order.iter().enumerate() {
         let op = &p.code[pc].op;
@@ -281,6 +275,11 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
             leaders.insert(flow.node(out, plan.call + 1));
             alternate.push(plan.call + 1);
         }
+        if let Some(plan) = initializations.get(&pc) {
+            // Unlike a projected call this leaves no extra owner. The new
+            // object reaches the same slot and every skipped temporary is plain.
+            leaders.insert(flow.node(out, plan.next));
+        }
         let apart = matches!(op, Op::ForInLoop { .. });
         if !op.ends() && (apart || Some(flow.node(out, pc + 1)) != following) { leaders.insert(flow.node(out, pc + 1)); }
         if let Op::Enter { handler, .. } = op { leaders.insert(flow.node(state, *handler)); }
@@ -296,10 +295,12 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
         let (large, once) = (p.code.len() > LARGE, p.params == 0 && p.captures == 0 && build.ir.init.contains(&(unit as usize)));
         let around = typed::Around {
             windows: &|pc| {
-                let next = [scans.get(&pc).map(|p| p.call + 1), numeric.get(&pc).map(|p| p.pack.next), sites.get(&(unit, pc)).and_then(twin::Site::continuation)];
-                let some = scans.contains_key(&pc) || numeric.contains_key(&pc) || sites.contains_key(&(unit, pc));
+                let next = [
+                    scans.get(&pc).map(|p| p.call + 1), numeric.get(&pc).map(|p| p.pack.next),
+                    sites.get(&(unit, pc)).and_then(twin::Site::continuation), initializations.get(&pc).map(|p| p.next),
+                ];
                 let next: Vec<usize> = next.into_iter().flatten().collect();
-                if some && next.is_empty() { vec![pc] } else { next }
+                if next.is_empty() && sites.contains_key(&(unit, pc)) { vec![pc] } else { next }
             },
             fields: &|pc| match &p.code[pc].op {
                 // A getter takes a call, for which the one way of the typed body would leave every time.
@@ -323,7 +324,7 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
         owners: owners::Owners::of(build.ir, p, &build.types[unit as usize], &ends, alternate.into_iter()),
         limbs: p.code.iter().any(|i| matches!(i.op, Op::Const { value: Const::Big { .. }, .. }
             | Op::Binary { rhs: Operand::Const(Const::Big { .. }), .. })),
-        uniform_rules, streams, scans, numeric,
+        uniform_rules, streams, scans, numeric, initializations,
         build, sites, f: p, pc: 0, b, refs: Refs::new(), unit, ctx, base, rules, scratch: registers as u32, record_base, iterators, ranges, splits, fused, pairs, loops,
         environment: None, cells: BTreeMap::new(),
         typed: typed.iter().flat_map(|t| t.entries()).collect(), returns: vec![], known: BTreeMap::new(), spellings: BTreeMap::new(), missed: BTreeMap::new(),
@@ -372,7 +373,7 @@ pub(super) fn lower(build: &mut Build<'_>, sites: &Sites, plan: Plan, unit: u32)
     }
     let quick = typed.map(|t| l.typed_body(t, &labels)).transpose()?;
     let general = quick.unwrap_or(l.blocks[&first]);
-    let begin = match sites.get(&(unit, twin::ENTRY)).filter(|_| twin::computes(p)) {
+    let begin = match sites.get(&(unit, twin::ENTRY)).filter(|s| s.instances.is_some() || twin::computes(p)) {
         Some(site) => l.enter_twin(site, first, general)?,
         None => general,
     };
@@ -422,7 +423,7 @@ pub(super) fn quick_signature() -> lumen_codegen::Signature {
 
 /// The [`abi::Callee::quick`] entry of a function that has a twin for whoever enters it.
 pub(super) fn quick(build: &mut Build<'_>, sites: &Sites, unit: u32) -> Result<Option<Function>, String> {
-    let Some(site) = sites.get(&(unit, twin::ENTRY)) else { return Ok(None) };
+    let Some(site) = sites.get(&(unit, twin::ENTRY)).filter(|s| s.exit().is_none()) else { return Ok(None) };
     let p = &build.ir.functions[unit as usize];
     let flow = Flow::of(p)?;
     let ends = ir::live::Ends::of(p);
@@ -435,7 +436,7 @@ pub(super) fn quick(build: &mut Build<'_>, sites: &Sites, unit: u32) -> Result<O
     let mut l = Lower {
         instances: BTreeSet::new(),
         initializer: false, owners: owners::Owners::of(build.ir, p, &build.types[unit as usize], &ends, std::iter::empty()), limbs: false,
-        uniform_rules: true, streams: BTreeMap::new(), scans: BTreeMap::new(), numeric: BTreeMap::new(),
+        uniform_rules: true, streams: BTreeMap::new(), scans: BTreeMap::new(), numeric: BTreeMap::new(), initializations: BTreeMap::new(),
         build, sites, f: p, pc: first.1, b, refs: Refs::new(), unit, ctx, base, rules, scratch: p.regs as u32, record_base: None,
         iterators: BTreeMap::new(), ranges: BTreeMap::new(), splits: BTreeSet::new(), fused: BTreeMap::new(), pairs: BTreeMap::new(), loops: vec![], environment: None, cells: BTreeMap::new(), typed: BTreeSet::new(), returns: vec![], known: BTreeMap::new(),
         spellings: BTreeMap::new(), missed: BTreeMap::new(), blocks: BTreeMap::new(), pads: BTreeMap::new(), raised: BTreeMap::new(), exits: vec![], ended: None,
@@ -881,17 +882,24 @@ impl Lower<'_, '_, '_> {
     /// The pure call succeeds before any frame write, or the ordinary
     /// code retries from the exact instruction whose operands were read.
     fn scalar_call(
-        &mut self, site: &twin::Site, a: u32, b: u32, (slow, done): (Block, Block),
+        &mut self, site: &twin::Site, a: u32, b: u32, (fallback, done): (Block, Block),
         promoted: &[(u32, Kind, Value)],
     ) -> Result<(), String> {
         let [quick, deliver] = std::array::from_fn(|_| self.b.create_block());
         // Reading fields between the call and its results can fail where the call cannot.
-        let trial = (!site.sure || site.unpack.is_some()).then(|| {
+        let trial = site.tracks_failures().then(|| {
             let counter = self.b.symbol_addr(site.failures);
             let count = self.b.load(MemKind::I32, counter, 0);
-            twin::attempt(&mut self.b, counter, count, slow);
+            twin::attempt(&mut self.b, counter, count, fallback);
             (self.b.create_block(), counter, count)
         });
+        // A private entry has its own counter. Count its argument and
+        // layout misses and a failed late allocation, even if the numeric
+        // body itself cannot fail. Never charge a skipped attempt again.
+        let slow = match trial {
+            Some((failed, ..)) if site.instances.is_some() => failed,
+            _ => fallback,
+        };
         // The typed predecessor has already established the exact
         // representation of these arguments. Its word may be stale.
         let machine = |r: u32, k: Kind| promoted.iter().find_map(|&(reg, kind, v)|
@@ -941,6 +949,10 @@ impl Lower<'_, '_, '_> {
         let guard = self.all(&tests);
         self.b.brif(guard, quick, &[], slow, &[]);
         self.b.switch_to_block(quick);
+        let initialization::Checked { columns, image } = match &site.instances {
+            Some(guards) => self.check_instances(guards, slow)?,
+            None => Default::default(),
+        };
         let (root, children) = if let Some(unit) = site.verify {
             let bits = match function {
                 Some(word) => self.b.load(MemKind::I64, word, abi::BITS_OFFSET as i32),
@@ -959,6 +971,7 @@ impl Lower<'_, '_, '_> {
         #[cfg(target_pointer_width = "64")]
         for guard in &site.library { self.check_library(guard, slow); }
         let mut args = vec![self.int(twin::DEPTH)];
+        args.extend(columns.iter().map(|&(_, number)| number));
         if site.args.iter().any(|a| a.1.borrowed()) || site.inputs.iter().any(|i| i.kind().borrowed()) {
             args.push(self.ctx);
         }
@@ -1007,8 +1020,9 @@ impl Lower<'_, '_, '_> {
         let f = match self.refs.get(&site.id) {
             Some(&f) => f,
             None => {
-                let params = site.args.iter().map(|a| a.1).chain(site.inputs.iter().map(twin::Input::kind));
-                let sig = twin::outer_signature(params, site.result, site.staged.is_some());
+                let params = columns.iter().map(|_| Kind::Num).chain(site.args.iter().map(|a| a.1)).chain(site.inputs.iter().map(twin::Input::kind));
+                let mut sig = twin::outer_signature(params, site.result, site.staged.is_some());
+                if let Some(guards) = &site.instances { sig.results.extend(guards.outputs().iter().map(|_| Type::F64)); }
                 let f = self.b.func.import_function(sig, site.id);
                 self.refs.insert(site.id, f);
                 f
@@ -1022,6 +1036,21 @@ impl Lower<'_, '_, '_> {
             _ => self.b.jump(deliver, &[]),
         }
         self.b.switch_to_block(deliver);
+        if let Some(exit) = site.exit() {
+            self.resume_with_instance(exit, image.ok_or("missing guarded instance image")?, &out[2..], slow)?;
+        }
+        // All exits that retry the body precede this point. Only an entry
+        // with no unpack, materialization or staged cell borrows a receiver.
+        // The owner still lives in the caller, even at a frameless entry.
+        if !columns.is_empty() {
+            let mut next = 1 + usize::from(site.result.ty().is_some());
+            for (c, (slot, _)) in site.receiver_columns().iter().zip(columns) {
+                if c.written {
+                    self.b.store(MemKind::F64, slot, out[next], abi::BITS_OFFSET as i32);
+                    next += 1;
+                }
+            }
+        }
         if let Some(unpack) = &site.unpack {
             let failed = trial.ok_or("a projection without a way back")?.0;
             // The caller can compute between field reads. Guard every
@@ -1072,7 +1101,7 @@ impl Lower<'_, '_, '_> {
             self.b.switch_to_block(failed);
             self.b.mark_cold();
             twin::failed(&mut self.b, counter, count);
-            self.b.jump(slow, &[]);
+            self.b.jump(fallback, &[]);
         }
         Ok(())
     }
@@ -1127,7 +1156,7 @@ impl Lower<'_, '_, '_> {
                 direct::Receiver::Copied
             };
             let target = self.expected_callee().map(|unit| direct::Target {
-                unit, quick: self.sites.contains_key(&(unit, twin::ENTRY)),
+                unit, quick: self.sites.get(&(unit, twin::ENTRY)).is_some_and(|s| s.exit().is_none()),
                 sure: self.build.types[self.unit as usize].callee(self.pc) == Some(unit as usize),
             });
             // One argument of an unknown callee can be converted, which gives its result as any call does.
@@ -3052,7 +3081,8 @@ impl Lower<'_, '_, '_> {
         self.check(some, slow);
         let src = borrowed::word(&mut self.b, self.base, value);
         let length = self.b.load(MemKind::I64, view, field(std::mem::offset_of!(abi::Direct, length)));
-        words::append_word(&mut self.b, view, at, length, src, tag);
+        // The equality above makes this the same index, with a visible u32 bound.
+        words::append_word(&mut self.b, view, readable, length, src, tag);
         self.b.jump(done, &[]);
         self.b.switch_to_block(done);
     }
@@ -3142,12 +3172,7 @@ impl Lower<'_, '_, '_> {
             self.b.switch_to_block(ordinary);
             joined
         });
-        let count = self.b.load(MemKind::I64U32, view, std::mem::offset_of!(abi::Direct, count) as i32);
-        let zero = self.b.iconst(Type::I64, 0);
-        let known = self.b.icmp(IntCC::Ne, count, zero);
-        self.check(known, slow);
-        let one = self.b.iconst(Type::I64, 1);
-        let mut n = self.b.binary(Bin::Isub, count, one);
+        let mut n = direct_count(&mut self.b, view, slow);
         if let Some(joined) = joined {
             self.b.jump(joined, &[n]);
             self.b.switch_to_block(joined);
@@ -3295,18 +3320,25 @@ impl Lower<'_, '_, '_> {
 
     fn precise_exit(&mut self) -> Option<Block> {
         let f = self.f;
-        if self.build.ir.suspends || !self.uniform_rules || self.large { return None; }
+        if !self.uniform_rules || self.large { return None; }
         let Op::Return { values } = &f.code[self.pc].op else { return None };
         if values.open || values.regs.len() != 1 { return None; }
+        // A suspended call parks and restores these same words. On normal
+        // resumption deliver_pack writes only its fixed result registers,
+        // already in visit(). A raised resumption enters a handler with
+        // unknown owners. Leave functions with their own resume inputs and
+        // open result packs on the general exit.
+        if f.traits.generator || f.traits.asynchronous || f.code.iter().any(|i| i.op.open().1 || matches!(i.op,
+            Op::Yield { .. } | Op::Await { .. } | Op::Delegate { .. } | Op::NextAsync { .. } | Op::CloseAsync { .. }
+        )) { return None; }
         let written = self.touched.get_or_insert_with(|| ir::live::Touched::of(f)).before(self.pc)?;
-        if written.len() > EXIT_WORDS || f.code.iter().any(|i| i.op.open().1) { return None; }
         // Iterator storage belongs to its register. The remaining scratch
         // words can have been used by any operation, including a slow one.
         let mut unused = BTreeSet::new();
         for (it, &at) in &self.ranges {
             if written.binary_search(&(*it as usize)).is_err() { unused.extend(at..at + abi::ITERATOR_WORDS); }
         }
-        let mut words = Cleanup::new();
+        let mut words = Vec::new();
         for r in written.into_iter().filter(|&r| r != 0) {
             let held = r != values.regs[0] && !self.clean.plain(r) && !self.owners.vacant(self.pc, r as u32);
             words.push((r as u32, held));
@@ -3314,11 +3346,14 @@ impl Lower<'_, '_, '_> {
         for r in f.regs as u32..self.scratch + abi::SCRATCH {
             if !unused.contains(&r) { words.push((r, true)); }
         }
-        if words.len() > EXIT_WORDS { return None; }
-        if let Some(&block) = self.cleanups.get(&words) { return Some(block); }
-        if self.cleanups.keys().map(Vec::len).sum::<usize>() + words.len() > EXIT_BUDGET { return None; }
+        let plan = words::plan(&words);
+        if let Some(&block) = self.cleanups.get(&plan) { return Some(block); }
+        let cost = words::cost(&plan);
+        if cost > EXIT_COST || self.cleanups.keys().map(|p| words::cost(p)).sum::<usize>() + cost > EXIT_BUDGET {
+            return None;
+        }
         let block = self.b.create_block();
-        self.cleanups.insert(words, block);
+        self.cleanups.insert(plan, block);
         Some(block)
     }
 
@@ -3326,12 +3361,11 @@ impl Lower<'_, '_, '_> {
         words::any_counted(&mut self.b, self.base, regs)
     }
 
-    fn clear_frame(&mut self, block: Block, words: Option<&[(u32, bool)]>) -> Result<(), String> {
+    fn clear_frame(&mut self, block: Block, plan: Option<&[words::Span]>) -> Result<(), String> {
         self.b.switch_to_block(block);
         self.known.clear();
-        if let Some(words) = words {
-            let clear = self.build.service(&mut self.b, &mut self.refs, Service::Clear)?;
-            words::clear_exit(&mut self.b, clear, self.ctx, self.base, words);
+        if let Some(plan) = plan {
+            self.clear_exit(plan)?;
         } else {
             self.clear_words(1, self.scratch + abi::SCRATCH)?;
         }
@@ -3652,6 +3686,9 @@ impl Lower<'_, '_, '_> {
         // A projected call starts at the first skipped input instruction.
         // Fall through here with the original frame on every failed guard.
         if self.overlay.is_none() && !self.cold() {
+            if let Some(plan) = self.initializations.get(&self.pc).cloned() {
+                self.initialize_fields(&plan, &[])?;
+            }
             if let Some(plan) = self.numeric.get(&self.pc).cloned() {
                 self.numeric_call(&plan, &[])?;
             }
@@ -3880,6 +3917,8 @@ impl Lower<'_, '_, '_> {
             Op::CallList { dst, callee, list, names } => self.call(Service::CallList, r(dst), r(callee), r(list), names.map_or(0, |r| r as u32 + 1))?,
             Op::Construct { dst, args, .. } => self.construct(r(dst), args.len() as u32 + 1)?,
             Op::Instance { dst, init, class, asks } => self.instance(r(dst), r(init), r(class), *asks)?,
+            Op::GuardInstance { dst, class, values, span, other } =>
+                self.guard_instance(*dst, *class, values, *span, *other)?,
             Op::HasAccessor { dst, on, name, setter, function } => self.has_accessor(r(dst), r(on), name, *setter, r(function))?,
             Op::FindInitializer { dst, class, member } => self.find_initializer(r(dst), r(class), member)?,
             Op::FindAccessor { dst, on, name, setter } => self.find_accessor(r(dst), r(on), name, *setter)?,
@@ -4095,6 +4134,19 @@ fn bare_items(b: &mut FunctionBuilder<'_>, view: Value) -> Value {
     matched.into_iter().reduce(|a, c| b.binary(Bin::Bor, a, c)).unwrap()
 }
 
+/// Direct::count is unsigned and zero asks the service. After that
+/// guard the subtraction fits in u32. Widen the decoded length to make
+/// its upper bits visibly zero on the ordinary list path.
+fn direct_count(b: &mut FunctionBuilder<'_>, view: Value, slow: Block) -> Value {
+    let count = b.load(MemKind::I32, view, std::mem::offset_of!(abi::Direct, count) as i32);
+    let zero = b.iconst(Type::I32, 0);
+    let known = b.icmp(IntCC::Ne, count, zero);
+    b.guard(known, slow);
+    let one = b.iconst(Type::I32, 1);
+    let n = b.binary(Bin::Isub, count, one);
+    b.convert(ConvOp::Uext, Type::I64, n)
+}
+
 fn exhausted_items(b: &mut FunctionBuilder<'_>, view: Value, index: Value) -> Value {
     let count = b.load(MemKind::I64U32, view, std::mem::offset_of!(abi::Direct, count) as i32);
     let two = b.iconst(Type::I64, 2);
@@ -4262,6 +4314,30 @@ mod tests {
         assert!(!unnamed_range(&f, left as u32, right as u32 + 1));
         assert!(unnamed_range(&f, left as u32, named as u32));
         assert!(unnamed_range(&f, right as u32, right as u32 + 1));
+    }
+
+    #[test]
+    fn list_length_decodes_the_unsigned_count_after_the_service_guard() {
+        use lumen_codegen::{interp::Env, InstData};
+        let mut f = Function::new("list_count", Signature::new(vec![Type::I64], vec![Type::I64]));
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let view = b.block_params(entry)[0];
+        let slow = b.create_block();
+        let n = direct_count(&mut b, view, slow);
+        b.ret(&[n]);
+        b.switch_to_block(slow);
+        let miss = b.iconst(Type::I64, -1);
+        b.ret(&[miss]);
+        b.finish();
+        lumen_codegen::verify::verify(&f).unwrap();
+        assert!(super::super::regions::length_loads(&f).is_empty());
+        assert!(matches!(f.def_of(n), Some(InstData::Convert { op: ConvOp::Uext, .. })));
+        let mut env = BufferEnv { mem: vec![0; std::mem::size_of::<abi::Direct>()] };
+        for count in [0, 1, 2, 1 << 31, u32::MAX] {
+            env.store(std::mem::offset_of!(abi::Direct, count) as u64, 4, u64::from(count));
+            assert_eq!(run(&f, &mut env, &[0]).unwrap(), [u64::from(count).wrapping_sub(1)]);
+        }
     }
 
     #[test]

@@ -74,6 +74,7 @@ pub(in crate::ir) fn regs_mut(op: &mut Op, f: &mut dyn FnMut(&mut Reg)) {
         Op::Construct { dst, class, args } => { f(dst); f(class); args.iter_mut().for_each(f); }
         Op::FindInitializer { dst, class, .. } => { f(dst); f(class); }
         Op::Instance { dst, init, class, .. } => { f(dst); f(init); f(class); }
+        Op::GuardInstance { dst, class, values, .. } => { f(dst); f(class); values.iter_mut().for_each(f); }
         Op::FindAccessor { dst, on, .. } | Op::HasAccessor { dst, on, .. } => { f(dst); f(on); }
         Op::Initialize { ran, class, object, target, args, .. } => {
             for r in [ran, class, object, target] { f(r); }
