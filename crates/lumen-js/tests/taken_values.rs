@@ -59,6 +59,40 @@ fn kept_array_iterators_read_entries_once_and_skip_reads_for_keys() {
 }
 
 #[test]
+fn index_steps_read_the_live_length_without_fetching_elements() {
+    check(
+        r#"
+        function sum(a, change) {
+            let s = 0;
+            for (const k of a.keys()) {
+                s += k;
+                if (change && k === 1) a.length = 5;
+                if (change && k === 3) a.length = 2;
+            }
+            return s;
+        }
+        function collect(it) {
+            const out = [];
+            for (const x of it) out.push(String(x));
+            return out.join(";");
+        }
+        let warm = 0;
+        for (let i = 0; i < 800; i++) {
+            const a = [7, 8, 9];
+            warm += sum(a, false) + collect(a.keys()).length;
+        }
+        let gets = 0;
+        const a = [1, 2];
+        Object.defineProperty(a, 0, {get() { gets++; return 6; }});
+        const n = sum(a, true), before = gets;
+        [warm, n, before, sum(new Array(5), false), collect(a.entries()), gets,
+         collect("a💡"), collect(new Set([9, 7])), collect([4, 3])].join("|")
+        "#,
+        "6400|6|0|10|0,6;1,2|1|a;💡|9;7|4;3",
+    );
+}
+
+#[test]
 fn what_is_left_goes_to_a_list() {
     check(
         "const out = [];

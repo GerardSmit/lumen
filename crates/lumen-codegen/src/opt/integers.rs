@@ -28,14 +28,19 @@ const NONE: Size = u64::MAX;
 
 const STEP: Size = 1024;
 
-/// The integer `v` is a constant of.
-pub(super) fn whole_const(f: &Function, v: Value) -> Option<i64> {
+/// The integer `v` is a constant of, including both exact endpoints.
+pub(super) fn exact_const(f: &Function, v: Value) -> Option<i64> {
     if f.value_type(v) != Type::F64 {
         return None;
     }
     let bits = const_of(f, v)?;
     let x = f64::from_bits(bits);
-    (x.fract() == 0.0 && x.abs() < SMALL as f64 && bits != (-0.0f64).to_bits()).then_some(x as i64)
+    (x.fract() == 0.0 && x.abs() <= FAR as f64 && bits != (-0.0f64).to_bits()).then_some(x as i64)
+}
+
+/// A small integer for the arithmetic range analysis.
+pub(super) fn whole_const(f: &Function, v: Value) -> Option<i64> {
+    exact_const(f, v).filter(|n| n.unsigned_abs() < SMALL)
 }
 
 /// How far from zero the I64 or I32 `v` is at most, looking through `depth` places where ways meet.

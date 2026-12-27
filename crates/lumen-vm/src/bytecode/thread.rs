@@ -321,7 +321,16 @@ impl<L: Lang> Thread<L> {
     #[cfg(feature = "jit")]
     pub fn note_stand_in(&self, f: &L::Value, of: &std::rc::Rc<Proto<L>>) {
         if let Some(frame) = self.frames.last().filter(|_| L::CALL_FEEDBACK) {
-            frame.proto().jit.note_stand_in::<L>((frame.pc as usize).saturating_sub(1), f, of);
+            frame.proto().jit.note_stand_in::<L>((frame.pc as usize).saturating_sub(1), Some(f), of);
+        }
+    }
+
+    /// The call created a suspension of `of`, without entering it. Keep this
+    /// separate from ordinary callees, whose code runs at the call itself.
+    #[cfg(feature = "jit")]
+    pub fn note_suspended(&self, of: &std::rc::Rc<Proto<L>>) {
+        if let Some(frame) = self.frames.last().filter(|_| L::CALL_FEEDBACK) {
+            frame.proto().jit.note_stand_in::<L>((frame.pc as usize).saturating_sub(1), None, of);
         }
     }
 
@@ -508,6 +517,10 @@ impl<L: Lang> Thread<L> {
         self.floor = 0;
         self.attention &= !super::debug::attn::YIELD;
         self.resume = None;
+        #[cfg(feature = "jit")]
+        {
+            self.jit.parked_yield = false;
+        }
         self.out.clear();
         self.extra.clear();
     }
@@ -1005,6 +1018,11 @@ impl<L: Lang> Body<L, L::Value> for Thread<L> {
     }
 
     fn run(&mut self, host: &mut L, pending_throw: Option<L::Value>) -> Suspend<L::Value> {
+        // A newly rebuilt driver starts with its first yield already parked.
+        #[cfg(feature = "jit")]
+        if std::mem::take(&mut self.jit.parked_yield) {
+            return Suspend::Yield(L::Value::default());
+        }
         match run(host, self, pending_throw) {
             Ok(Exit::Return(n)) => Suspend::Done(self.returned(n)),
             Ok(Exit::Suspend(s)) => s,

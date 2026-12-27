@@ -17,18 +17,19 @@ impl Interp {
         reverse: bool,
     ) -> R<()> {
         let n = items.len();
-        if n < 2 {
+        if n == 0 || n == 1 && key.is_none() {
             return Ok(());
         }
-        let keys: Vec<Value> = match &key {
+        let mut computed = Vec::new();
+        let keys: &[Value] = match &key {
             Some(k) => {
-                let mut ks = Vec::with_capacity(n);
+                computed.reserve_exact(n);
                 for v in items.iter() {
-                    ks.push(self.call(k, vec![v.clone()], Vec::new())?);
+                    computed.push(self.call(k, vec![v.clone()], Vec::new())?);
                 }
-                ks
+                &computed
             }
-            None => items.clone(),
+            None => items,
         };
         let mut order: Vec<usize> = (0..n).collect();
         if reverse {
@@ -65,9 +66,7 @@ impl Interp {
         if reverse {
             order.reverse();
         }
-        let old = std::mem::take(items);
-        let mut slots: Vec<Option<Value>> = old.into_iter().map(Some).collect();
-        *items = order.into_iter().filter_map(|i| slots[i].take()).collect();
+        lumen_common::sort::apply_order(items, &mut order);
         Ok(())
     }
 

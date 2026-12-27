@@ -419,6 +419,20 @@ pub struct CellSpec {
 /// Object memory a language does not tell apart (`CellSpec::class` and the like).
 pub const HEAP: lumen_codegen::ir::AliasClass = lumen_codegen::ir::AliasClass::HEAP;
 
+/// A fixed-arity suspended body. Its virtual record contains the callee, the
+/// binding returned by `start`, the resume pc and the body registers in order.
+pub struct Suspension {
+    /// Positional arguments start at register zero. All other entry registers
+    /// are nil, except an optional receiver which the body must not read.
+    pub params: usize,
+    pub receiver: Option<usize>,
+    /// `start(lang, callee_word, expected_proto, next_word)`: check the actual
+    /// call and iteration protocol without effects. A borrowed binding word,
+    /// zero on failure. The callee keeps the binding through the loop.
+    pub start: unsafe extern "C" fn(*mut u8, u64, *const u8, u64) -> u64,
+    pub of: Arc<dyn RecordKind>,
+}
+
 /// Loops over sequences by index, which native code steps in place (`Lang::JIT_SEQUENCE`, for
 /// `IterNext`): their elements are those [`ElemSpec::get`] reads.
 pub struct SequenceSpec<L: super::Lang> {
@@ -2024,6 +2038,8 @@ pub enum FieldName {
 /// What a [`RecordMake`] makes. Its fields hold any value and are not observed. Compile threads have
 /// it too, for all but [`RecordKind::make`] and [`RecordKind::busy`].
 pub trait RecordKind: std::any::Any {
+    /// Only a side exit can make this record. It cannot be passed to another operation.
+    fn resume_only(&self) -> bool { false }
     /// The tag of the object's value.
     fn tag(&self) -> u8;
     /// Which field `name` is the name of, if any.
@@ -2439,8 +2455,12 @@ pub(super) struct Slab<L: Lang> {
     /// Native code left and made the innermost frames itself, or left a call it could have made to
     /// the dispatch loop: the pc it left with is no guard of the code there.
     pub(super) rebuilt: bool,
+    /// A reconstructed driver still has to observe its initial suspension.
+    pub(super) parked_yield: bool,
     /// How many frames lie above the one whose native code left.
     pub(super) above: u32,
+    /// Index in the current body's entries. Always recheck the pc after a suspension.
+    resumed_at: u32,
     /// Registers for an instruction that runs without a frame, empty while none does.
     room: Vec<L::Value>,
     /// The turns that loops of natives over a callback made since it was cleared.
@@ -2467,7 +2487,9 @@ impl<L: Lang> Default for Slab<L> {
             at: 0,
             ctx: Box::new(Ctx { lang: std::ptr::null_mut(), th: std::ptr::null_mut() }),
             rebuilt: false,
+            parked_yield: false,
             above: 0,
+            resumed_at: 0,
             room: Vec::new(),
             turns: Cell::new(0),
             given: Default::default(),
@@ -3191,10 +3213,10 @@ pub(super) struct PassSite {
     pub(super) several: bool,
 }
 
-/// The function that did the work of the native of a call site ([`Thread::note_stand_in`]).
+/// A body behind a non-direct call. Only a native's callback needs a stand-in function.
 struct StandIn {
     last: u32,
-    function: Pin,
+    function: Option<Pin>,
     /// The prototype of the callback; dead when there were others.
     of: std::rc::Weak<dyn std::any::Any>,
 }
@@ -3293,6 +3315,7 @@ const FB_STEP_ASKED: Sample = 8;
 const FB_STEP_PLACE: Sample = 16;
 const FB_STEP_PLACED: Sample = 32;
 const FB_STEP_TEXT: Sample = 64;
+const FB_STEP_RESUME: Sample = 128;
 
 
 impl ProtoJit {
@@ -3567,7 +3590,7 @@ impl ProtoJit {
 
     /// Record that `f` did the work of the native that the instruction whose last word is at `last`
     /// called, for a callback of `of`.
-    pub(super) fn note_stand_in<L: Lang>(&self, last: usize, f: &L::Value, of: &Rc<super::Proto<L>>) {
+    pub(super) fn note_stand_in<L: Lang>(&self, last: usize, f: Option<&L::Value>, of: &Rc<super::Proto<L>>) {
         let mut all = self.stand_ins.borrow_mut();
         if let Some(s) = all.iter_mut().find(|s| s.last as usize == last) {
             if !std::ptr::addr_eq(s.of.as_ptr(), Rc::as_ptr(of)) && s.of.strong_count() != 0 {
@@ -3576,18 +3599,18 @@ impl ProtoJit {
             }
             return;
         }
-        if matches!(self.native_at(last), Some(NativeSite { what: NativeUse::Each(_), .. })) {
+        if f.is_none() || matches!(self.native_at(last), Some(NativeSite { what: NativeUse::Each(_), .. })) {
             let of = Rc::downgrade(of) as std::rc::Weak<dyn std::any::Any>;
-            all.push(StandIn { last: last as u32, function: caches::pin::<L>(vec![f.clone()]), of });
+            all.push(StandIn { last: last as u32, function: f.map(|f| caches::pin::<L>(vec![f.clone()])), of });
             self.note();
         }
     }
 
     /// The functions that did the work of natives so far, by the last word of the call: each with what
     /// keeps it and the prototype of its callback.
-    fn stand_ins<L: Lang>(&self) -> Vec<(u32, Pin, Rc<super::Proto<L>>)> {
+    fn stand_ins<L: Lang>(&self) -> Vec<(u32, Option<Pin>, Rc<super::Proto<L>>)> {
         let one = |s: &StandIn| Some((s.last, s.function.clone(), s.of.upgrade()?.downcast::<super::Proto<L>>().ok()?));
-        self.stand_ins.borrow().iter().filter(|s| self.one_callee(s.last)).filter_map(one).collect()
+        self.stand_ins.borrow().iter().filter(|s| s.function.is_none() || self.one_callee(s.last)).filter_map(one).collect()
     }
 
     /// Record that the math function `f` got something else than numbers at the instruction whose last
@@ -4000,41 +4023,35 @@ fn leaf_op<L: Lang>(i: &Insn) -> bool {
     }
 }
 
-/// The thread `th` goes on where it was suspended, or starts: the entry of the native code of its innermost
-/// function there, compiling that first when due. A resume counts like a call.
+/// Count a resume like a call. Give the pc to enter, leaving entry selection to
+/// the same lookup that keeps the code alive across the call.
 #[inline]
 pub(super) fn on_resume<L: Lang>(lang: &mut L, th: &mut Thread<L>) -> Option<u32> {
-    let f = th.frames.last()?;
-    // SAFETY: the frame keeps its function.
-    let p = unsafe { &*std::rc::Rc::as_ptr(&(*f.closure).proto) };
+    let f = *th.frames.last()?;
+    let p = f.proto();
     if th.attention != 0 || p.debug.trapped() || !p.tier.entry_due(|| super::run::eager(lang)) {
         return None;
     }
-    resumed(lang, th, p, f.pc as usize)
-}
-
-#[inline(never)]
-fn resumed<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>, pc: usize) -> Option<u32> {
     let mode = lang.jit_mode();
     if !backend_available::<L>() || matches!(mode, JitMode::Off | JitMode::Traces | JitMode::LeafLoops) {
         return None;
     }
+    if p.tier.fstate.get() != FS_CODE {
+        prepare_resume(lang, th, p, f.pc as usize, mode);
+    }
+    (p.tier.fstate.get() == FS_CODE).then_some(f.pc)
+}
+
+#[inline(never)]
+fn prepare_resume<L: Lang>(lang: &mut L, th: &mut Thread<L>, p: &Proto<L>, pc: usize, mode: JitMode) {
     match p.tier.fstate.get() {
-        FS_DEAD => return None,
+        FS_DEAD | FS_CODE => {}
         FS_COMPILING => _ = poll(p),
-        FS_CODE => {}
         st => {
             if st == FS_PENDING || mode == JitMode::Eager || calls_enough(p.tier.calls.get(), p.code.len(), false) {
                 compile(lang, th, p, Some(pc).filter(|&pc| pc != 0));
             }
         }
-    }
-    if p.tier.fstate.get() != FS_CODE {
-        return None;
-    }
-    match pc {
-        0 => Some(0),
-        pc => Some(p.jit.native.borrow().as_ref()?.osr_entry(pc)).filter(|&entry| entry != 0),
     }
 }
 
@@ -4123,9 +4140,14 @@ pub(super) enum Outcome<V> {
 ///
 /// A return is always that of this frame. When a frame that it called returns to it here, as the code
 /// that called the frame is left, the outcome is to resume this one.
-#[inline(never)]
-pub(super) fn run<L: Lang>(lang: &mut L, th: &mut Thread<L>, mut entry: u32) -> Outcome<L::Value> {
+#[inline]
+pub(super) fn run<L: Lang>(lang: &mut L, th: &mut Thread<L>, entry: u32) -> Outcome<L::Value> {
     let depth = th.frames.len();
+    run_at_depth(lang, th, depth, entry)
+}
+
+#[inline(never)]
+fn run_at_depth<L: Lang>(lang: &mut L, th: &mut Thread<L>, depth: usize, mut entry: u32) -> Outcome<L::Value> {
     loop {
         let mut again = 0;
         let out = run_from(lang, th, entry, &mut again);
@@ -4133,23 +4155,52 @@ pub(super) fn run<L: Lang>(lang: &mut L, th: &mut Thread<L>, mut entry: u32) -> 
             entry = again;
             continue;
         }
-        return match out {
-            Outcome::Return(src, n) if th.frames.len() > depth => {
-                // SAFETY: the frame that returns is innermost; its results are in the stack.
-                unsafe { super::run::pop_return(lang, th, src, n) };
-                Outcome::Resume
-            }
-            Outcome::Returned(..) if th.frames.len() >= depth => Outcome::Resume,
-            out => out,
-        };
+        return at_depth(lang, th, depth, out);
     }
+}
+
+#[inline]
+fn at_depth<L: Lang>(lang: &mut L, th: &mut Thread<L>, depth: usize, out: Outcome<L::Value>) -> Outcome<L::Value> {
+    match out {
+        Outcome::Return(src, n) if th.frames.len() > depth => {
+            // SAFETY: the frame that returns is innermost; its results are in the stack.
+            unsafe { super::run::pop_return(lang, th, src, n) };
+            Outcome::Resume
+        }
+        Outcome::Returned(..) if th.frames.len() >= depth => Outcome::Resume,
+        out => out,
+    }
+}
+
+/// Enter the current code behind a suspension. Keep neither code nor stack
+/// addresses while parked: both can change between two turns.
+#[inline]
+pub(super) fn run_parked<L: Lang>(lang: &mut L, th: &mut Thread<L>, pc: u32) -> Option<Outcome<L::Value>> {
+    if pc == 0 { return Some(run(lang, th, 0)); }
+    let f = *th.frames.last()?;
+    let p = f.proto();
+    let native = p.jit.native.borrow().clone()?;
+    let at = th.jit.resumed_at;
+    let entry = if !native.trace && native.osr.get(at as usize) == Some(&pc) {
+        at + 1
+    } else {
+        let entry = native.osr_entry(pc as usize);
+        if entry == 0 { return None; }
+        if native.trace || entry & QUICK_ENTRY != 0 { return Some(run(lang, th, entry)); }
+        th.jit.resumed_at = entry - 1;
+        entry
+    };
+    let depth = th.frames.len();
+    let mut again = 0;
+    let out = run_body(lang, th, f, native, entry, &mut again);
+    if again == 0 { return Some(at_depth(lang, th, depth, out)); }
+    Some(run_at_depth(lang, th, depth, again))
 }
 
 /// [`run`]; `again`: the entry to go on at, when the code left to poll.
 fn run_from<L: Lang>(lang: &mut L, th: &mut Thread<L>, entry: u32, again: &mut u32) -> Outcome<L::Value> {
     // SAFETY: called with a frame on the stack.
     let f = unsafe { *th.frames.last().unwrap_unchecked() };
-    let depth = th.frames.len();
     let p: &Proto<L> = f.proto();
     if entry == 0 {
         install_finished();
@@ -4178,6 +4229,15 @@ fn run_from<L: Lang>(lang: &mut L, th: &mut Thread<L>, entry: u32, again: &mut u
         }
         entry
     };
+    run_body(lang, th, f, native, entry, again)
+}
+
+#[inline]
+fn run_body<L: Lang>(
+    lang: &mut L, th: &mut Thread<L>, f: super::thread::Frame<L>, native: Rc<Native>, entry: u32, again: &mut u32,
+) -> Outcome<L::Value> {
+    let depth = th.frames.len();
+    let p = f.proto();
     let ctx = Ctx {
         lang: lang as *mut L,
         th: th as *mut Thread<L>,
@@ -4206,8 +4266,21 @@ fn run_from<L: Lang>(lang: &mut L, th: &mut Thread<L>, entry: u32, again: &mut u
         return Outcome::Returned(f.func as usize, f.want as usize);
     }
     th.jit.above = 0;
+    if exit_kind(word) == EXIT_YIELD {
+        th.jit.rebuilt = false;
+        return park(th, exit_pc(word));
+    }
     let own = (!replaced && th.frames.len() == depth).then_some((&native, entry));
     left(lang, th, &mut jf, word, (own, depth - 1), again)
+}
+
+#[inline]
+fn park<L: Lang>(th: &mut Thread<L>, pc: usize) -> Outcome<L::Value> {
+    let suspends = th.yieldable && th.nest == 1 && !th.yield_pending();
+    let f = th.frames.last_mut().expect("the frame that yields");
+    f.pc = pc as u32 + u32::from(suspends);
+    let w = f.proto().code[pc];
+    if suspends { Outcome::Suspend(super::run::yielded(th, w)) } else { Outcome::Resume }
 }
 
 /// Native code left with `word`, `jf` its frame: what is learned of that, and how the innermost frame
@@ -4234,11 +4307,7 @@ pub(super) fn left<L: Lang>(
         return Outcome::Resume;
     }
     if kind == EXIT_YIELD {
-        let suspends = th.yieldable && th.nest == 1 && !th.yield_pending();
-        let f = th.frames.last_mut().expect("the frame that yields");
-        f.pc = pc as u32 + u32::from(suspends);
-        let w = f.proto().code[pc];
-        return if suspends { Outcome::Suspend(super::run::yielded(th, w)) } else { Outcome::Resume };
+        return park(th, pc);
     }
     if kind == EXIT_POLL {
         let f = th.frames.last_mut().expect("the frame that polls");

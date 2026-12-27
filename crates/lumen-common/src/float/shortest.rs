@@ -26,7 +26,7 @@ impl Digits {
 }
 
 /// The digits of `text`: a number with a point or an exponent, or both.
-fn digits(text: &str) -> Digits {
+pub(super) fn digits(text: &str) -> Digits {
     let mut d = Digits { buf: [0; 32], len: 0, decpt: 0 };
     let (number, exp) = text.split_once('e').unwrap_or((text, "0"));
     let mut point = None;

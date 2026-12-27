@@ -137,6 +137,60 @@ pub(in super::super::super) struct Span {
 }
 
 impl Span {
+    /// The caller holds the word for the entire scalar call. A miss can
+    /// retry the call because none of the reads can invoke guest code.
+    pub(in super::super::super) fn sequence(
+        b: &mut FunctionBuilder<'_>, ctx: Value, word: Value, sites: &[u32], miss: Block,
+    ) -> Self {
+        use super::super::borrowed;
+        let view = borrowed::view(b, word, miss);
+        let shape = b.load(MemKind::I64, view, offset_of!(abi::Direct, shape) as i32);
+        let bare = b.iconst(Type::I64, abi::library_shape(abi::LIST, true, false) as i64);
+        let is_list = b.icmp(IntCC::Eq, shape, bare);
+        let [list, packed, done] = std::array::from_fn(|_| b.create_block());
+        let start = b.append_block_param(done, Type::I64);
+        let count = b.append_block_param(done, Type::I64);
+        let kind = b.append_block_param(done, Type::I32);
+        b.brif(is_list, list, &[], packed, &[]);
+        b.switch_to_block(list);
+        let n = borrowed::complete_count(b, view, miss);
+        let data = b.load(MemKind::I64, view, offset_of!(abi::Direct, data) as i32);
+        let words = b.iconst(Type::I32, i64::from(super::spans::WORDS));
+        b.jump(done, &[data, n, words]);
+        b.switch_to_block(packed);
+        borrowed::check_packed(b, view, miss);
+        for &site in sites { borrowed::check_length(b, ctx, view, site, miss); }
+        let span = Self::parameter(b, view, miss);
+        b.jump(done, &[span.start, span.count, span.kind]);
+        b.switch_to_block(done);
+        Self { start, count, kind, limit: count }
+    }
+
+    pub(in super::super::super) fn length(self, b: &mut FunctionBuilder<'_>) -> Value {
+        // Both the complete word count and the guarded view limit are u32.
+        let count = b.convert(ConvOp::Wrap, Type::I32, self.count);
+        b.convert(ConvOp::FromUint, Type::F64, count)
+    }
+
+    pub(in super::super::super) fn read_sequence(self, b: &mut FunctionBuilder<'_>, key: (Value, Kind), miss: Block) -> Value {
+        let index = index_word(b, key, miss);
+        b.guard_in_bounds(index, self.count, miss);
+        let words = b.iconst(Type::I32, i64::from(super::spans::WORDS));
+        let is_list = b.icmp(IntCC::Eq, self.kind, words);
+        let [list, packed, done] = std::array::from_fn(|_| b.create_block());
+        let result = b.append_block_param(done, Type::F64);
+        b.brif(is_list, list, &[], packed, &[]);
+        b.switch_to_block(list);
+        let at = b.scaled_addr(self.start, index, i64::from(abi::WORD_BYTES));
+        let number = super::super::borrowed::number(b, at, miss);
+        b.jump(done, &[number]);
+        b.switch_to_block(packed);
+        let number = read_element(b, self.start, self.kind, index, miss);
+        b.jump(done, &[number]);
+        b.switch_to_block(done);
+        result
+    }
+
     fn checked(b: &mut FunctionBuilder<'_>, view: Value, miss: Block) -> Self {
         let zero = b.iconst(Type::I64, 0);
         let (start, room, kind, limit) = packed_span(b, view, zero, miss);
@@ -167,7 +221,9 @@ impl Span {
         // access check that limit individually on very large buffers.
         let fits = b.icmp(IntCC::Ule, span.count, span.limit);
         b.guard(fits, miss);
-        span
+        let count = b.convert(ConvOp::Wrap, Type::I32, span.count);
+        let count = b.convert(ConvOp::Uext, Type::I64, count);
+        Self { count, ..span }
     }
 
     pub(in super::super::super) fn read(self, b: &mut FunctionBuilder<'_>, key: (Value, Kind), miss: Block) -> Value {

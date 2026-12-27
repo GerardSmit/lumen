@@ -298,6 +298,7 @@ pub mod _json {
                 base: (start, idx as usize),
             },
             memo: HashMap::new(),
+            previous: core::KeyCache::default(),
             depth: 0,
         };
         let v = p.value(&mut sink)?;
@@ -319,6 +320,7 @@ pub mod _json {
         int: Option<Value>,
         /// Equal keys share one string object within a call.
         memo: HashMap<Cow<'a, str>, Value>,
+        previous: core::KeyCache<'a, Value>,
         depth: usize,
     }
 
@@ -388,6 +390,10 @@ pub mod _json {
             } else {
                 Members::Pairs(Vec::new())
             })
+        }
+
+        fn quoted_key(&mut self, p: &mut core::Parser<'a>, index: usize) -> R<Value> {
+            p.cached_key(self, index, |s| &mut s.previous)
         }
 
         fn key(&mut self, s: core::Str<'a>) -> R<Value> {
@@ -601,15 +607,18 @@ pub mod _json {
     }
 
     impl Writer<'_> {
-        fn newline(&self, level: usize) -> Option<String> {
-            self.indent.as_ref().map(|i| format!("\n{}", i.repeat(level)))
+        fn newline(&mut self) {
+            if let Some(unit) = &self.indent {
+                self.out.push('\n');
+                if !unit.is_empty() {
+                    for _ in 0..self.level { self.out.push_str(unit); }
+                }
+            }
         }
 
-        fn separator_at(&self, level: usize) -> String {
-            match self.newline(level) {
-                Some(nl) => format!("{}{nl}", self.item_sep),
-                None => self.item_sep.clone(),
-            }
+        fn separator(&mut self) {
+            self.out.push_str(&self.item_sep);
+            self.newline();
         }
 
         fn obj(&mut self, it: &mut Interp, v: &Value) -> R<()> {
@@ -617,7 +626,7 @@ pub mod _json {
                 Value::None => self.out.push_str("null"),
                 Value::Bool(true) => self.out.push_str("true"),
                 Value::Bool(false) => self.out.push_str("false"),
-                Value::Int(i) => self.out.push_str(&i.to_string()),
+                Value::Int(i) => self.out.push_str(lumen_common::integer::IntegerBuffer::default().signed(*i)),
                 Value::Float(f) => self.float(it, *f, v)?,
                 Value::Obj(o) => match &o.kind {
                     Kind::Str(s) => self.string(it, v, s)?,
@@ -677,8 +686,12 @@ pub mod _json {
         }
 
         fn float(&mut self, it: &mut Interp, f: f64, v: &Value) -> R<()> {
-            let text = self.float_text(it, f, v)?;
-            self.out.push_str(&text);
+            if f.is_finite() {
+                use lumen_common::float::text::{push_number, NumberStyle};
+                push_number(&mut self.out, f, NumberStyle::Repr);
+            } else {
+                self.out.push_str(&self.float_text(it, f, v)?);
+            }
             Ok(())
         }
 
@@ -734,23 +747,18 @@ pub mod _json {
             let mark = self.mark(it, v)?;
             self.out.push('[');
             self.level += 1;
-            if let Some(nl) = self.newline(self.level) {
-                self.out.push_str(&nl);
-            }
-            let sep = self.separator_at(self.level);
+            self.newline();
             let mut i = 0;
             while let Some(x) = item(i) {
                 if i > 0 {
-                    self.out.push_str(&sep);
+                    self.separator();
                 }
                 self.obj(it, &x)?;
                 i += 1;
             }
             self.level -= 1;
             self.unmark(it, mark)?;
-            if let Some(nl) = self.newline(self.level) {
-                self.out.push_str(&nl);
-            }
+            self.newline();
             self.out.push(']');
             Ok(())
         }
@@ -766,9 +774,7 @@ pub mod _json {
             let mark = self.mark(it, v)?;
             self.out.push('{');
             self.level += 1;
-            if let Some(nl) = self.newline(self.level) {
-                self.out.push_str(&nl);
-            }
+            self.newline();
             let mut first = true;
             if self.cfg.sort_keys || o.cls.is_some() {
                 let items = it.call_method(v, "items", Vec::new())?;
@@ -805,9 +811,7 @@ pub mod _json {
             }
             self.level -= 1;
             self.unmark(it, mark)?;
-            if let Some(nl) = self.newline(self.level) {
-                self.out.push_str(&nl);
-            }
+            self.newline();
             self.out.push('}');
             Ok(())
         }
@@ -849,8 +853,7 @@ pub mod _json {
             if *first {
                 *first = false;
             } else {
-                let sep = self.separator_at(self.level);
-                self.out.push_str(&sep);
+                self.separator();
             }
             let s = key.as_pystr().expect("a str key");
             self.string(it, &key, s)?;

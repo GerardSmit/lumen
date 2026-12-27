@@ -47,7 +47,7 @@ const MOST_CODE: usize = 2000;
 const MOST_SPANS: usize = 6;
 
 /// The kinds of elements beside those of typed arrays.
-const WORDS: u32 = 1 << 8;
+pub(super) const WORDS: u32 = 1 << 8;
 const UNITS: u32 = 1 << 9;
 
 /// The SSA variables of a span, apart from the numbers and loans in registers.
@@ -363,11 +363,7 @@ impl Lower<'_, '_, '_> {
                 let site = self.build.field_site(self.unit, pc);
                 let [skip, found] = std::array::from_fn(|_| self.b.create_block());
                 let length = self.b.append_block_param(found, Type::I64);
-                let record = self.method_record(view, site, offset_of!(abi::Method, slot), false, skip);
-                let slot = self.b.load(MemKind::I32, record, offset_of!(abi::Method, slot) as i32);
-                let marker = self.int(abi::LENGTH_SLOT);
-                let hit = self.b.icmp(IntCC::Eq, slot, marker);
-                self.check(hit, skip);
+                borrowed::check_length(&mut self.b, self.ctx, view, site, skip);
                 self.b.jump(found, &[count]);
                 self.b.switch_to_block(skip);
                 self.b.jump(found, &[unknown]);

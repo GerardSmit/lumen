@@ -82,8 +82,19 @@ pub fn escape_into(out: &mut String, s: &str, q: &Quote) {
     let b = s.as_bytes();
     let del_escaped = q.ascii_only || q.escapes == Escapes::Inspect;
     let smuggled = q.spelling != Spelling::Plain && (q.lone_surrogates || q.ascii_only);
+    // Short strings never reach the vector loop. Copy the common case
+    // directly and resume at the first byte needing the full quoting rules.
+    let mut i = 0;
+    if b.len() < 16 && q.quote == b'"' {
+        let last = if del_escaped { 126 } else if smuggled || q.escapes == Escapes::JsSource { 127 } else { 255 };
+        i = crate::scan::json_tail(b, last);
+        if i == b.len() {
+            out.push_str(s);
+            return;
+        }
+    }
     // Vector skip over bytes that are copied as they are; 0x7F and other quotes need the loop.
-    let skip: Option<fn(&[u8]) -> usize> = if q.quote != b'"' || del_escaped {
+    let skip: Option<fn(&[u8]) -> usize> = if b.len() < 16 || q.quote != b'"' || del_escaped {
         None
     } else if q.escapes == Escapes::Json && !smuggled {
         Some(crate::scan::json_string_prefix)
@@ -91,7 +102,6 @@ pub fn escape_into(out: &mut String, s: &str, q: &Quote) {
         Some(crate::scan::json_ascii_prefix)
     };
     let mut run = 0;
-    let mut i = 0;
     while i < b.len() {
         if let Some(skip) = skip {
             i += skip(&b[i..]);
@@ -350,6 +360,14 @@ impl Constant {
     }
 }
 
+/// Previous double-quoted keys by field position, local to one document.
+/// Only sinks that may reuse the same key value opt in.
+pub struct KeyCache<'a, K>(Vec<(&'a str, K)>);
+
+impl<K> Default for KeyCache<'_, K> {
+    fn default() -> Self { Self(Vec::new()) }
+}
+
 /// Builds the values a [`Parser`] reads. `'a` is the source's lifetime.
 pub trait Sink<'a> {
     type Value;
@@ -374,6 +392,13 @@ pub trait Sink<'a> {
 
     fn object(&mut self) -> Result<Self::Object, Self::Error>;
     fn key(&mut self, s: Str<'a>) -> Result<Self::Key, Self::Error>;
+    /// The parser is just past the opening quote. A sink with a per-document
+    /// [`KeyCache`] can use [`Parser::cached_key`] here.
+    #[inline]
+    fn quoted_key(&mut self, parser: &mut Parser<'a>, _index: usize) -> Result<Self::Key, Self::Error> {
+        let s = parser.string_body().map_err(|e| self.error(e))?;
+        self.key(s)
+    }
     fn member(
         &mut self,
         obj: &mut Self::Object,
@@ -542,23 +567,52 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Match the next expected spelling, including the closing quote. Only
+    /// complete, previously validated literals can bypass decoding and interning.
+    pub fn cached_key<S: Sink<'a>>(
+        &mut self, sink: &mut S, index: usize, cache: impl Fn(&mut S) -> &mut KeyCache<'a, S::Key>,
+    ) -> Result<S::Key, S::Error> where S::Key: Clone {
+        let start = self.pos;
+        if let Some((raw, key)) = cache(sink).0.get(index) {
+            if self.b[start..].starts_with(raw.as_bytes()) {
+                self.pos += raw.len();
+                return Ok(key.clone());
+            }
+        }
+        let s = self.string_body().map_err(|e| sink.error(e))?;
+        let key = sink.key(s)?;
+        if index < 16 && self.pos - start <= 128 {
+            let keys = &mut cache(sink).0;
+            let entry = (&self.src[start..self.pos], key.clone());
+            if index == keys.len() {
+                keys.push(entry);
+            } else if index < keys.len() {
+                keys[index] = entry;
+            }
+        }
+        Ok(key)
+    }
+
     fn object<S: Sink<'a>>(&mut self, sink: &mut S) -> Result<S::Value, S::Error> {
         self.pos += 1;
         let mut obj = sink.object()?;
         self.space(sink)?;
         if self.peek() != Some(b'}') {
+            let mut index = 0;
             loop {
-                let k = match self.peek() {
+                let key = match self.peek() {
                     Some(b'"') => {
                         self.pos += 1;
-                        self.string_body()
+                        sink.quoted_key(self, index)?
                     }
-                    Some(b'\'') if self.opts.literal => self.single_quoted(),
-                    Some(_) if self.opts.literal => self.bare_key(),
+                    Some(c) if self.opts.literal => {
+                        let k = if c == b'\'' { self.single_quoted() } else { self.bare_key() };
+                        let k = k.map_err(|e| sink.error(e))?;
+                        sink.key(k)?
+                    }
                     _ => return Err(self.fail(sink, ErrorKind::ExpectingKey, self.pos)),
                 };
-                let k = k.map_err(|e| sink.error(e))?;
-                let key = sink.key(k)?;
+                index += 1;
                 self.space(sink)?;
                 if self.peek() != Some(b':') {
                     return Err(self.fail(sink, ErrorKind::ExpectingColon, self.pos));
@@ -623,22 +677,19 @@ impl<'a> Parser<'a> {
         if neg {
             i += 1;
         }
-        let int_start = i;
-        let mut n: i64 = 0;
-        match b.get(i) {
-            Some(b'0') => i += 1,
-            Some(&c @ b'1'..=b'9') => {
-                n = (c - b'0') as i64;
+        let mut small = match b.get(i) {
+            Some(b'0') => {
                 i += 1;
-                while let Some(&c) = b.get(i).filter(|c| c.is_ascii_digit()) {
-                    n = n.wrapping_mul(10).wrapping_add((c - b'0') as i64);
-                    i += 1;
-                }
+                (!neg).then_some(0)
             }
-            Some(b'.') if self.opts.literal && digit(i + 1) => {}
+            Some(b'1'..=b'9') => {
+                let (len, value) = crate::scan::decimal_prefix(&b[i..]);
+                i += len;
+                value.map(|n| if neg { -n } else { n })
+            }
+            Some(b'.') if self.opts.literal && digit(i + 1) => None,
             _ => return None,
-        }
-        let mut small = (i - int_start <= 15).then_some(if neg { -n } else { n });
+        };
         let mut is_float = false;
         if b.get(i) == Some(&b'.') && digit(i + 1) {
             is_float = true;
@@ -660,7 +711,7 @@ impl<'a> Parser<'a> {
                 i = j;
             }
         }
-        if is_float || neg && n == 0 {
+        if is_float {
             small = None;
         }
         self.pos = i;
@@ -1066,6 +1117,8 @@ mod tests {
             .number()
             .unwrap();
         assert_eq!((n.small_int(), n.to_f64()), (None, 1234567890123456.0));
+        let n = Parser::new("-9223372036854775808", Options::JSON).number().unwrap();
+        assert_eq!((n.small_int(), n.to_f64()), (None, i64::MIN as f64));
     }
 
     #[test]
@@ -1106,6 +1159,23 @@ mod tests {
         let mut cp = String::new();
         smuggle::push_code_point(&mut cp, 0xDC00);
         assert_eq!(parse_str("\"\\udc00\"", Spelling::CodePoints).0, cp);
+    }
+
+    #[test]
+    fn short_strings_escape_as_they_do_after_a_full_block() {
+        let pad = "0123456789abcdef";
+        for q in [Quote::JSON, Quote::JS_SOURCE, Quote { ascii_only: true, ..Quote::JSON },
+            Quote { escapes: Escapes::Inspect, ..Quote::JSON },
+            Quote { spelling: Spelling::Utf16, lone_surrogates: true, ..Quote::JSON }]
+        {
+            for s in ["", "abc", "x\n\"\\", "a\x7fb", "aé", "abc\u{2028}", "😀\t", "12345678901234\""] {
+                let mut short = String::from(pad);
+                escape_into(&mut short, s, &q);
+                let mut long = String::new();
+                escape_into(&mut long, &format!("{pad}{s}"), &q);
+                assert_eq!(short, long, "{q:?}, {s:?}");
+            }
+        }
     }
 
     #[test]

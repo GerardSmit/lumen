@@ -96,51 +96,30 @@ fn parse_int_checked(it: &mut Interp, text: &str, base: u32) -> R<Option<BigInt>
 }
 
 pub fn parse_float_str(s: &str) -> Option<f64> {
+    use lumen_common::float::text::{parse_number_trimmed, NumberStyle};
     let t = s.trim();
-    if t.is_empty() {
-        return None;
-    }
-    let lower = t.to_ascii_lowercase();
-    let (neg, body) = match lower.strip_prefix('-') {
-        Some(r) => (true, r),
-        None => (false, lower.strip_prefix('+').unwrap_or(&lower)),
-    };
-    let sgn = |f: f64| if neg { -f } else { f };
-    match body {
-        "inf" | "infinity" => return Some(sgn(f64::INFINITY)),
-        "nan" => {
-            thread_local!(static NAN_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(1) });
-            let n = NAN_SEQ.with(|c| {
-                let v = c.get();
-                c.set(v + 1);
-                v
-            });
-            return Some(sgn(f64::from_bits(0x7ff8_0000_0000_0000 | (n << 3))));
-        }
-        _ => {}
-    }
-    let b = body.as_bytes();
-    if b.is_empty() || !(b[0].is_ascii_digit() || b[0] == b'.') {
-        return None;
-    }
-    let mut clean = String::with_capacity(body.len());
-    let chars: Vec<char> = body.chars().collect();
-    for (i, &c) in chars.iter().enumerate() {
-        if c == '_' {
-            let prev = i.checked_sub(1).map(|j| chars[j]);
-            let next = chars.get(i + 1).copied();
-            if !(prev.is_some_and(|p| p.is_ascii_digit())
-                && next.is_some_and(|n| n.is_ascii_digit()))
-            {
-                return None;
-            }
-        } else if c.is_ascii_digit() || matches!(c, '.' | 'e' | '+' | '-') {
-            clean.push(c);
-        } else {
-            return None;
-        }
-    }
-    clean.parse::<f64>().ok().map(sgn)
+    let f = parse_number_trimmed(t, NumberStyle::Repr)?;
+    if !f.is_nan() { return Some(f); }
+    // Distinct NaNs have distinct identities in containers.
+    thread_local!(static NAN_SEQ: std::cell::Cell<u64> = const { std::cell::Cell::new(1) });
+    let n = NAN_SEQ.with(|c| {
+        let v = c.get();
+        c.set(v + 1);
+        v
+    });
+    let nan = f64::from_bits(0x7ff8_0000_0000_0000 | (n << 3));
+    Some(if t.starts_with('-') { -nan } else { nan })
+}
+
+#[test]
+fn float_input_keeps_the_sign_and_distinct_nan_payloads() {
+    assert_eq!(parse_float_str("-0").unwrap().to_bits(), (-0.0f64).to_bits());
+    assert_eq!(parse_float_str(" 1_234.5E+1 "), Some(12345.0));
+    assert_eq!(parse_float_str("1_.2"), None);
+    assert_eq!(parse_float_str("\u{feff}1"), None);
+    let a = parse_float_str("-NaN").unwrap();
+    assert!(a.is_nan() && a.is_sign_negative());
+    assert_ne!(a.to_bits(), parse_float_str("-nan").unwrap().to_bits());
 }
 
 fn rewrap_int(it: &mut Interp, cls: &Obj, v: Value) -> Value {

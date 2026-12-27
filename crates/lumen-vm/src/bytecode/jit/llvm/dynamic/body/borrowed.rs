@@ -348,6 +348,16 @@ pub(in super::super) fn check_packed(b: &mut FunctionBuilder<'_>, view: Value, s
     b.guard(valid, slow);
 }
 
+/// A length by name can be shadowed even on a packed view.
+pub(in super::super) fn check_length(b: &mut FunctionBuilder<'_>, ctx: Value, view: Value, site: u32, slow: Block) {
+    let at = offset_of!(abi::Method, slot);
+    let record = method_record(b, ctx, view, site, at, false, slow);
+    let slot = b.load(MemKind::I32, record, at as i32);
+    let length = b.iconst(Type::I32, i64::from(abi::LENGTH_SLOT));
+    let hit = b.icmp(IntCC::Eq, slot, length);
+    b.guard(hit, slow);
+}
+
 /// A GetCalled site contains either a current method record or an own
 /// field location. Never reuse the previous closure as the field value.
 pub(super) fn called_word(

@@ -186,7 +186,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     /// known decides whether there is another: over the elements of a list that was not made, for one.
     fn each_turn(&mut self, body: &Body<'_, L>, s: &State, h: usize, end: usize, budget: &mut usize) -> Option<Ends> {
         let of = (std::ptr::from_ref(body.q).cast::<u8>(), h);
-        if self.stretch.open.contains(&of) {
+        if self.stretch.suspended.is_some() || self.stretch.open.contains(&of) {
             return None;
         }
         let (mark, kept, left, bail) = (self.fb.mark(), self.stretch.kept(), *budget, body.bail.get());

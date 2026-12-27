@@ -73,6 +73,48 @@ fn what_code_reads_it_also_writes() {
 }
 
 #[test]
+fn getters_on_different_prototypes_keep_their_receiver_and_effects() {
+    check(
+        r#"
+        class A {
+            constructor(n) { this.n = n; this.reads = 0; }
+            get value() { this.reads++; return this.n + 1; }
+        }
+        class B extends A {
+            get value() { this.reads++; return this.n * 3; }
+        }
+        function read(o) { return o.value; }
+        function plus(o) { return o.value + o.n; }
+        const a = new A(3), b = new B(5);
+        let total = 0;
+        for (let k = 0; k < 1000; ++k) {
+            const o = k & 1 ? a : b;
+            total += read(o) + plus(o);
+        }
+        const out = [total, a.reads, b.reads];
+        Object.defineProperty(B.prototype, "value", { get() { this.reads++; return this.n - 2; } });
+        out.push(read(b), plus(a));
+        Object.setPrototypeOf(a, B.prototype);
+        out.push(plus(a));
+        Object.defineProperty(b, "value", { get() { this.reads++; throw "own"; } });
+        try { read(b); } catch (e) { out.push(e); }
+        Object.defineProperty(a, "value", { value: 17 });
+        out.push(read(a), a.reads, b.reads);
+        out.join("|")
+        "#,
+        "23000|1000|1000|3|7|4|own|17|1002|1002",
+    );
+}
+
+#[test]
+fn a_getter_can_fail_a_guard_after_a_write_or_change_its_closure() {
+    check(
+        include_str!("fixtures/iteration/getters.js"),
+        "27000|3000|9|bad|4!|14|24|self|17|24|3003|proxy",
+    );
+}
+
+#[test]
 fn a_method_that_is_inherited() {
     changed(
         "class A { name() { return 'A'; } } class B extends A {} class C extends B {} const c = new C, d = new C;",

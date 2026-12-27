@@ -1340,6 +1340,7 @@ pub(super) fn sort_values(
     items: &mut Vec<Value>,
     cmp: &Value,
 ) -> Result<(), Value> {
+    use lumen_common::float::IntegerBuffer;
     // `undefined` always sorts to the end, without being passed to the comparator.
     let undefs = items
         .iter()
@@ -1350,6 +1351,21 @@ pub(super) fn sort_values(
     }
     if cmp.is_callable() {
         sort_by_callback(i, items, cmp)?;
+    } else if items.iter().all(|v| matches!(v, Value::Str(_))) {
+        items.sort_by(|a, b| {
+            let (Value::Str(a), Value::Str(b)) = (a, b) else { unreachable!() };
+            cmp_str_units(a, b)
+        });
+    } else if items.iter().all(|v| v.as_num_opt().and_then(IntegerBuffer::exact_value).is_some()) {
+        // At most a minus and 16 digits. Zero padding sorts before any
+        // following digit, just as a shorter prefix does in code-unit order.
+        items.sort_by_cached_key(|v| {
+            let mut key = [0u8; 17];
+            let mut buffer = IntegerBuffer::default();
+            let text = buffer.signed(v.as_num_opt().unwrap() as i64);
+            key[..text.len()].copy_from_slice(text.as_bytes());
+            key
+        });
     } else if items.iter().all(|v| {
         matches!(
             v,
@@ -1383,22 +1399,37 @@ pub(super) fn sort_values(
 pub(super) fn sort_by_callback(i: &mut Interp, items: &mut Vec<Value>, cmp: &Value) -> Result<(), Value> {
     let mut f = PreparedCall::new(i, cmp.clone(), Value::Undefined);
     #[cfg(feature = "compiler")]
-    if items.len() >= 6 && f.walks(i, Walk::Sort, None, items.len() as u64) {
+    if items.len() >= 6 {
         let n = items.len();
-        let order: Vec<Value> = (0..n).map(|k| Value::Num(k as f64)).collect();
-        let (from, to) = (i.make_array(order.clone()), i.make_array(order));
-        let list = i.make_array(items.clone());
-        let sorted = f.walk(i, &list, 0, n as u64, from, to)?;
-        let mut order = Vec::with_capacity(n);
-        if let Value::Obj(o) = &sorted {
-            o.borrow().props.copy_dense_run(0, n as u32, &mut order);
+        let numbers = items.iter().all(|v| matches!(v, Value::Num(_)));
+        let op = if numbers { Walk::SortNumbers } else { Walk::Sort };
+        if f.walks(i, op, None, n as u64) {
+            // Both buffers have own writable elements, even if a callback
+            // installs an indexed setter on the array prototype.
+            let to = i.make_array_iter(std::iter::repeat_n(Value::Num(0.0), n));
+            let (list, from) = if numbers {
+                (Value::Undefined, i.make_array_iter(items.drain(..)))
+            } else {
+                (i.make_array_iter(items.iter().cloned()), i.make_array_iter((0..n).map(|k| Value::Num(k as f64))))
+            };
+            let sorted = f.walk(i, &list, 0, n as u64, from, to)?;
+            let Value::Obj(o) = sorted else { unreachable!("the sort walk returns a run") };
+            if numbers {
+                o.borrow().props.copy_dense_run(0, n as u32, items);
+            } else {
+                // Only the private walk writes these indices. The callback
+                // sees the values and may change the original receiver.
+                let run = o.borrow();
+                let mut order: Vec<usize> = match run.props.full_packed() {
+                    Some(words) => words.iter().map(|w| w.as_num().expect("sort index") as usize).collect(),
+                    None => (0..n as u32).map(|k| {
+                        run.props.find_index(k).and_then(|p| p.num_value()).expect("sort index") as usize
+                    }).collect(),
+                };
+                lumen_common::sort::apply_order(items, &mut order);
+            }
+            return Ok(());
         }
-        let mut old = std::mem::take(items);
-        items.extend(order.iter().filter_map(|k| match k {
-            Value::Num(k) => old.get_mut(*k as usize).map(std::mem::take),
-            _ => None,
-        }));
-        return Ok(());
     }
     lumen_common::sort::try_sort_by(items, |a, b| ab(f.greater(i, a, b)))?;
     f.finish(i);

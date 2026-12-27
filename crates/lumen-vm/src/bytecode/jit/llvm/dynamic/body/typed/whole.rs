@@ -1,7 +1,7 @@
 //! Which numbers of a typed body are integers no greater than 2^53 and not -0, by how they are made. A register
 //! of these also has its value as an integer in its [`Type::I64`] variable: a loop counter then counts,
 //! compares and indexes without a conversion. The double stays what the language sees, and always equals it.
-use super::{uses, Kind, Regs, Rhs, Typed};
+use super::{uses, Intrinsic, Kind, Regs, Rhs, Typed};
 use super::super::super::twin::Act;
 use crate::ir::{Arith, Const, Node};
 use std::collections::{BTreeMap, BTreeSet};
@@ -24,6 +24,8 @@ pub(super) fn made(act: &Act, whole: &Whole) -> Option<u32> {
     match act {
         Act::Set(r, value) => constant(value).map(|_| *r),
         Act::Copy(a, b) | Act::Step(a, b, _) => has(b).then_some(*a),
+        Act::Arith(op, a, ..) if op.number().is_none() => Some(*a),
+        Act::Invert(a, _) | Act::Library { dst: a, id: Intrinsic::MultiplyInt32 | Intrinsic::BitCountLeadingZeros32, .. } => Some(*a),
         Act::Arith(Arith::Add | Arith::Sub, a, x, y) => {
             let right = match y { Rhs::Reg(r) => has(r), Rhs::Const(k) => constant(k).is_some() };
             (has(x) && right).then_some(*a)
@@ -82,6 +84,11 @@ mod tests {
         assert_eq!(made(&Act::Step(3, 4, 1), &whole), None);
         assert_eq!(made(&Act::Arith(Arith::Add, 3, 1, Rhs::Reg(2)), &whole), Some(3));
         assert_eq!(made(&Act::Arith(Arith::Add, 3, 1, Rhs::Const(Const::Num(0.5))), &whole), None);
+        // The operands need not be integral for the result to be a word.
+        for op in [Arith::Xor, Arith::Or, Arith::And, Arith::Shl, Arith::Shr, Arith::UShr] {
+            assert_eq!(made(&Act::Arith(op, 3, 5, Rhs::Reg(4)), &whole), Some(3));
+        }
+        assert_eq!(made(&Act::Invert(3, 4), &whole), Some(3));
         // A product can be -0.
         assert_eq!(made(&Act::Arith(Arith::Mul, 3, 1, Rhs::Reg(2)), &whole), None);
     }

@@ -6,6 +6,7 @@
 //! over.
 mod loops;
 mod copies;
+mod suspended;
 mod made;
 mod memory;
 mod resume;
@@ -437,6 +438,22 @@ impl<L: Lang> Clone for FieldAt<L> {
 
 impl<L: Lang> Copy for FieldAt<L> {}
 
+/// A call run in place usually has one result. When a caller immediately
+/// examines records of different kinds, let it do that on each return path.
+enum Answer {
+    One(Iv),
+    Apart(Vec<(Block, State)>),
+}
+
+impl Answer {
+    fn one(self) -> Option<Iv> {
+        match self {
+            Self::One(v) => Some(v),
+            Self::Apart(_) => None,
+        }
+    }
+}
+
 /// Where evaluation goes after an instruction.
 enum Flow {
     Next,
@@ -450,6 +467,8 @@ enum Flow {
     Ways(Vec<(Block, State)>),
     /// Behind the instruction on each of these, which meet there.
     Meet(Vec<(Block, State)>),
+    /// A step that made the following test unnecessary.
+    Stepped(Vec<(usize, Block, State)>),
     /// Never past the instruction.
     Never,
 }
@@ -494,8 +513,8 @@ enum Element {
     At { word: V, index: V },
     /// The one with the first of `words`, or the pair with both; the loop is at `position` then.
     Entry { words: [V; 2], pair: bool, position: V },
-    /// The one at `index`, in `word`: that index, or the pair of both; the loop is at `position` then.
-    Placed { word: V, index: V, pair: bool, position: V },
+    /// The index alone or, with a word, the pair of both. The loop is at `position` then.
+    Placed { word: Option<V>, index: V, position: V },
 }
 
 /// How the unmade things of the ways into a block meet.
@@ -742,9 +761,22 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         out
     }
 
+    /// The low bit of a packed boolean after the hole check.
+    fn truth_bit(&mut self, w: V) -> V {
+        let (w, one) = (self.fb.convert(ConvOp::Wrap, Type::I32, w), self.i32c(1));
+        self.fb.binary(BinaryOp::Band, w, one)
+    }
+
     /// The result `out` of `f` into `R(a)`, then to `kept`. With `n` arguments after `R(a)` a number
     /// that ends the instruction early leaves none.
     fn word_in(&mut self, f: crate::bytecode::jit::WordFn, words: PackFns, a: usize, out: V, kept: Block, n: Option<usize>) -> Result<(), String> {
+        if f.gives == WordGives::Truth {
+            let bit = self.truth_bit(out);
+            self.drop_reg(a);
+            self.raw_bool(a, bit);
+            self.fb.jump(kept, &[]);
+            return Ok(());
+        }
         let commit = self.commit_block();
         let (numb, other) = (self.fb.create_block(), self.fb.create_block());
         if f.gives == WordGives::Number {
@@ -768,25 +800,88 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         Ok(())
     }
 
-    /// `GetField a, b, k` of a site whose fields a native that works on words computes.
+    /// An isolated field read can use the same guarded getter as a whole
+    /// stretch. There is no call window at this instruction: keep the actual
+    /// receiver register, and defer all stores until the last guard succeeds.
+    fn getter_body(&mut self, pc: usize, i: &crate::bytecode::Insn, slow: Block, join: Block) -> Option<()> {
+        let body = Body {
+            q: self.p,
+            recv: None,
+            args: Vec::new(),
+            upvals: None,
+            only: self.only,
+            made: None,
+            func: None,
+            words: None,
+            bail: Cell::new(slow),
+            depth: 0,
+            own: None,
+            whole: false,
+            site: None,
+            ways: None,
+        };
+        let obj = Iv::Reg(i.b());
+        let known = self.sorted_getter(body.q, pc, obj, slow);
+        let mut s = State::new(i.a() + 1);
+        let mut budget = MAX_TREE_WORDS;
+        if known.is_none() {
+            if let Some(Flow::Meet(ways)) = self.split_getters(&body, &s, (pc, *i), obj, &mut budget) {
+                let (facts, clean) = (self.facts.clone(), self.clean);
+                for (b, way) in ways {
+                    self.fb.switch_to_block(b);
+                    (self.facts, self.clean) = (facts.clone(), clean);
+                    let Slot::Val(v) = way.env[i.a()] else { return None };
+                    self.inline_result(pc, way.now(v)?, i.a(), &way.writes, slow, join)?;
+                }
+                return Some(());
+            }
+        }
+        let Flow::Next = self.computed_field(&body, &mut s, pc, i, obj, known, &mut budget)? else { return None };
+        let Slot::Val(v) = s.env[i.a()] else { return None };
+        self.inline_result(pc, s.now(v)?, i.a(), &s.writes, slow, join)
+    }
+
+    /// `GetField a, b, k` at a site with a known native or a getter body.
     pub(super) fn computed_get(&mut self, pc: usize, insn: &crate::bytecode::Insn) -> Result<bool, String> {
         let (Some(fs), Some(words)) = (L::JIT_FIELD, Self::words()) else { return Ok(false) };
-        let (Some(getter), Some((site, f))) = (fs.getter, self.p.jit.word_at(pc + insn.len as usize - 1)) else { return Ok(false) };
+        let Some(getter) = fs.getter else { return Ok(false) };
         if self.aot || self.outer.is_some() {
             return Ok(false);
         }
         let (a, b) = (insn.a(), insn.b());
+        let last = pc + insn.len as usize - 1;
+        let native = self.p.jit.word_at(last);
+        if native.is_none()
+            && (self.stretch.on || !L::CALL_FEEDBACK || !(fs.calls)(self.p.ic(insn.ic()))
+                || self.p.jit.callee_at(last).is_none() && self.p.settled_at(pc).next().is_none())
+        {
+            return Ok(false);
+        }
         let (slow, join) = (self.fb.create_block(), self.fb.create_block());
-        let obj = self.slot_addr(b);
-        let cells = self.p.ic(insn.ic()) as *const std::cell::Cell<L::Ic>;
-        let Some(w) = getter(&mut self.fb, cells, obj, slow) else { return Ok(false) };
-        let same = self.iv_is(Iv::Word(w, words), site.word.0, site.word.1).ok_or("a getter of no form")?;
-        self.guard_or(same, slow);
-        self.pin(site.pin);
-        let hole = self.i64c(words.layout.hole as i64);
-        let given = [self.word_borrowed(words, b, slow), hole, hole];
-        let out = self.word_result(f, words, &given, slow);
-        self.word_in(f, words, a, out, join, None)?;
+        if let Some((site, f)) = native {
+            let obj = self.slot_addr(b);
+            let cells = self.p.ic(insn.ic()) as *const std::cell::Cell<L::Ic>;
+            let Some(w) = getter(&mut self.fb, cells, obj, slow) else { return Ok(false) };
+            let same = self.iv_is(Iv::Word(w, words), site.word.0, site.word.1).ok_or("a getter of no form")?;
+            self.guard_or(same, slow);
+            self.pin(site.pin);
+            let hole = self.i64c(words.layout.hole as i64);
+            let given = [self.word_borrowed(words, b, slow), hole, hole];
+            let out = self.word_result(f, words, &given, slow);
+            self.word_in(f, words, a, out, join, None)?;
+        } else {
+            let (mark, kept) = (self.fb.mark(), self.stretch.kept());
+            let (facts, clean) = (self.facts.clone(), self.clean);
+            let placed = self.getter_body(pc, insn, slow, join);
+            // The slow read did not pass the getter's guards.
+            (self.facts, self.clean) = (facts, clean);
+            if placed.is_none() {
+                self.fb.abandon(mark);
+                self.stretch.back_to(kept);
+                self.stretch.unstick();
+                return Ok(false);
+            }
+        }
         self.fb.switch_to_block(slow);
         self.fb.mark_cold();
         self.generic(pc, insn)?;
@@ -980,6 +1075,10 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     /// with the builder in the block where they meet; `None` when every way bails.
     fn walk(&mut self, body: &Body<'_, L>, entry: State, budget: &mut usize) -> Option<(Iv, State)> {
         let rets = self.run(body, entry, budget);
+        self.join_returns(body, rets)
+    }
+
+    fn join_returns(&mut self, body: &Body<'_, L>, rets: Vec<(Block, State)>) -> Option<(Iv, State)> {
         if rets.is_empty() {
             return None;
         }
@@ -999,27 +1098,87 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         self.region(body, body.own.unwrap_or((0, usize::MAX)), None, entry, budget).rets
     }
 
+    /// A join here would have to materialize the records in register `r`.
+    fn unlike_records(&self, pair: &[(Block, State)], r: usize) -> Option<[usize; 2]> {
+        let [(_, a), (_, b)] = pair else { return None };
+        let record = |s: &State| {
+            let Slot::Val(v) = s.at(r) else { return None };
+            let Iv::Rec(k) = s.now(v)? else { return None };
+            Some(k)
+        };
+        let (x, y) = (record(a)?, record(b)?);
+        (!self.stretch.one_kind(x, y)).then_some([x, y])
+    }
+
+    fn projection(&self, q: &Frozen<L>, i: &crate::bytecode::Insn, records: [usize; 2]) -> bool {
+        match i.op() {
+            Some(Op::IsKind | Op::Move) => true,
+            Some(Op::GetField) => records.iter().all(|&r| self.stretch.records[r].of.field(q.names(i.k())).is_some()),
+            _ => false,
+        }
+    }
+
+    /// Keep a projection or a known test on each way into it. In particular a
+    /// kind check can lead to a test of a field that tells two records apart.
+    fn projects(&self, q: &Frozen<L>, at: usize, pair: &[(Block, State)]) -> bool {
+        let Some(i) = q.insn(at) else { return false };
+        match i.op() {
+            Some(Op::GetField | Op::IsKind | Op::Move) => self.unlike_records(pair, i.b()).is_some_and(|rs| self.projection(q, &i, rs)),
+            Some(Op::JumpIf | Op::JumpIfNot) => {
+                let known = |s: &State| matches!(s.at(i.a()), Slot::Val(Iv::Bool(v)) if self.fb.func.const_bits(v).is_some());
+                pair.iter().all(|(_, s)| known(s)) && (0..pair[0].1.env.len()).any(|r| self.unlike_records(pair, r).is_some())
+            }
+            _ => false,
+        }
+    }
+
     /// Evaluate the instructions `first..end` of `body` from `entry`, the state before the first, which
     /// heads a loop if it is `head`. Jumps only go forward but for those of loops, which are evaluated
     /// as one (`Tr::looped`), so every way into an instruction is known when evaluation reaches it.
-    fn region(&mut self, body: &Body<'_, L>, (first, end): (usize, usize), head: Option<usize>, entry: State, budget: &mut usize) -> Ends {
+    fn region(&mut self, body: &Body<'_, L>, range: (usize, usize), head: Option<usize>, entry: State, budget: &mut usize) -> Ends {
+        self.region_from(body, range, head, entry, budget, None)
+    }
+
+    /// In a suspension, start at a continuation and stop at every yield. A
+    /// backedge can go to an earlier instruction, but every cycle must yield.
+    fn region_from(
+        &mut self, body: &Body<'_, L>, (first, end): (usize, usize), head: Option<usize>,
+        entry: State, budget: &mut usize, resumed: Option<(usize, &[usize])>,
+    ) -> Ends {
         let q = body.q;
         let mut deciding = std::mem::take(&mut self.stretch.deciding);
         let stays = |to: usize| (first..end).contains(&analyze::leads(|at| q.insn(at), to));
         let leaves_it = |at: usize, len: usize, target: usize| stays(target) != stays(at + len);
         let (own, itself) = (body.own.is_some(), body.itself());
-        let loops = if own || !self.stretch.on { Vec::new() } else { loops_of(q).unwrap_or_default() };
-        let holes = self.stretch.holes.iter().filter(|_| own).map(|&k| self.an.insns[k].0).collect();
+        let consumer = itself && head.is_some() && self.stretch.suspended.is_some();
+        let loops = if own || consumer || resumed.is_some() || !self.stretch.on { Vec::new() } else { loops_of(q).unwrap_or_default() };
+        let holes = match resumed {
+            Some((_, yields)) => yields.to_vec(),
+            None => self.stretch.holes.iter().filter(|_| own).map(|&k| self.an.insns[k].0).collect(),
+        };
         let mut ways = Onward { region: first..end, head, holes, pending: BTreeMap::new(), leaves: BTreeMap::new(), backs: Vec::new() };
         let mut rets: Vec<(Block, State)> = Vec::new();
         let mut cur = Some(entry);
-        let mut at = first;
+        let mut at = resumed.map_or(first, |(pc, _)| pc);
         let around = (!itself).then(|| self.stretch.enter(q));
         loop {
+            if resumed.is_some() {
+                if *budget == 0 {
+                    self.stretch.fail(self.stretch.step);
+                    break;
+                }
+                *budget -= 1;
+                if !ways.stays_in(at) {
+                    let b = self.fb.create_block();
+                    self.fb.jump(b, &[]);
+                    ways.to(at, (b, cur.take().expect("an entry at a yield")));
+                    break;
+                }
+            }
             self.begin_at(body, at);
             let mut edges = ways.pending.remove(&at).unwrap_or_default();
             // Planning does not get to a return behind a way that is rare as a rule. A stretch ends there.
-            if own && q.insn(at).is_some_and(|i| i.op() == Some(Op::Return)) {
+            if own && !consumer && q.insn(at).is_some_and(|i| i.op() == Some(Op::Return)) {
                 if let Some(s) = cur.take() {
                     let b = self.fb.create_block();
                     self.fb.jump(b, &[]);
@@ -1033,7 +1192,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 }
                 continue;
             }
-            if !edges.is_empty() && edges.len() < MOST_RETURNS && q.insn(at).is_some_and(|i| i.op() == Some(Op::Return)) {
+            if !consumer && !edges.is_empty() && edges.len() < MOST_RETURNS && q.insn(at).is_some_and(|i| i.op() == Some(Op::Return)) {
                 if let Some(s) = cur.take() {
                     let b = self.fb.create_block();
                     self.fb.jump(b, &[]);
@@ -1052,6 +1211,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 }
                 continue;
             }
+            let mut apart = false;
             let state = match cur.take().and_then(|s| self.ready(body, s, at)) {
                 Some(s) if edges.is_empty() => Some(s),
                 fall => {
@@ -1059,6 +1219,16 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                         let b = self.fb.create_block();
                         self.fb.jump(b, &[]);
                         edges.insert(0, (b, s));
+                    }
+                    // Queue the second edge here and the first one's successor
+                    // at its own pc. Never duplicate a loop head or spend beyond
+                    // the inlining budget.
+                    if edges.len() == 2 && self.stretch.on && body.resumes() && !deciding && *budget > 0
+                        && head != Some(at) && !loops.iter().any(|l| l.0 == at) && self.projects(q, at, &edges)
+                    {
+                        *budget -= 1;
+                        ways.pending.insert(at, edges.split_off(1));
+                        apart = true;
                     }
                     if edges.is_empty() { None } else { self.merge(body, edges, Some(at)) }
                 }
@@ -1092,7 +1262,9 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     s.last = at;
                 }
                 let before = (!itself).then(|| (self.fb.mark(), self.stretch.kept(), body.bail.get()));
-                let flow = if body.whole {
+                let flow = if consumer {
+                    self.consumer_step(body, &mut s, at, i, budget)
+                } else if body.whole {
                     self.any_step(body, &mut s, at, i, budget)
                 } else if !itself && self.stretch.is_worn() {
                     None
@@ -1231,10 +1403,11 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     }
                 }
                 Some((Flow::Meet(all), _, i)) => all.into_iter().for_each(|way| ways.to(at + i.len as usize, way)),
+                Some((Flow::Stepped(all), ..)) => all.into_iter().for_each(|(t, b, s)| ways.to(t, (b, s))),
                 Some((Flow::Never, ..)) | None => {}
             }
             match on {
-                Some((next, s)) if ways.stays_in(next) => {
+                Some((next, s)) if !apart && ways.stays_in(next) => {
                     cur = Some(s);
                     at = next;
                     continue;
@@ -1252,7 +1425,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             }
         }
         let Onward { pending, mut leaves, backs, .. } = ways;
-        if own {
+        if own && !consumer {
             if !self.fb.is_filled() {
                 self.fb.jump(body.bail.get(), &[]);
             }
@@ -1318,7 +1491,13 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 continue;
             }
             let (mark, kept) = (self.fb.mark(), self.stretch.kept());
-            let flow = if by_itself { self.by_itself(body, s, at, &i) } else { self.leaf_step(body, s, at, i, budget) };
+            let flow = if by_itself {
+                self.by_itself(body, s, at, &i)
+            } else if let Some(plan) = self.words_loop(s, at, &i) {
+                self.suspension_on_words(body, plan, s.clone(), budget)
+            } else {
+                self.leaf_step(body, s, at, i, budget)
+            };
             // Worn out, it is evaluated only where nothing it assumes can fail.
             let sure = by_itself || !(tried && alone) || !self.may_fail(&kept);
             if flow.is_some() && sure {
@@ -2267,11 +2446,16 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             }
             Op::IterNext if body.itself() => {
                 let (seq, position) = (self.read(body, s, ib)?, self.read(body, s, ib + 1)?);
+                // The receiver can itself be an unmade record with a saved
+                // method. Only an indexed position calls for a list element.
+                let asked = q.jit.steps_asked(at);
                 if let Iv::Rec(r) = seq {
-                    self.unmade_next(s, &i, r, position)?;
-                    return Some(Flow::Next);
+                    if !asked || matches!(position, Iv::Num(_)) {
+                        self.unmade_next(s, &i, r, position)?;
+                        return Some(Flow::Next);
+                    }
                 }
-                if q.jit.steps_asked(at) {
+                if asked {
                     match position {
                         Iv::Rec(_) | Iv::Fn(_) => {}
                         position => {
@@ -2540,6 +2724,9 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                 };
                 if getter.is_some() {
                     return self.computed_field(body, s, at, &i, obj, getter, budget);
+                }
+                if let Some(flow) = self.split_getters(body, s, (at, i), obj, budget) {
+                    return Some(flow);
                 }
                 if let Iv::Rec(rec) = obj {
                     let v = self.record_field(s, rec, q.names(i.k()), bail)?;
@@ -2937,7 +3124,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             let before = (self.fb.mark(), self.stretch.kept(), s.clone(), *budget);
             let of = site(s);
             match self.made_call(s, f, recv, args.clone(), of, budget) {
-                Some(v) => v,
+                Some(answer) => return self.answered(s, &i, answer),
                 None => {
                     // It is made for the call.
                     let to = q.jit.callee_at(at).filter(|r| self.stretch.fns[f].f == Some(std::ptr::from_ref(*r).cast()))?;
@@ -3049,7 +3236,8 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             };
             if !self.may_call(body) || !called_on_words(q, at, nargs, r) {
                 let site = site(s);
-                self.in_place(body, s, at, r, callee, recv, args, Some(site), budget)?
+                let answer = self.in_place(body, s, at, r, callee, recv, args, Some(site), budget)?;
+                return self.answered(s, &i, answer);
             } else {
                 // One in place that keeps failing is called.
                 let alone = self.stretch.wider() || !recv.iter().chain(&args).any(|v| v.unmade()) && runs_long(r) && !(self.on_words.entered && self.gives_constants(r, &args));
@@ -3067,7 +3255,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                     v
                 });
                 match placed {
-                    Some(v) => v,
+                    Some(answer) => return self.answered(s, &i, answer),
                     None if !self.takes() => return None,
                     None => return self.call_words(body, s, words::Call { at, i, to: Some(r), callee, sure: false, passes: false, recv, args }),
                 }
@@ -3093,7 +3281,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let object = object.filter(|v| matches!(v, Iv::Rec(_)))?;
         let r = self.known_call(body, at, callee)?.function();
         let site = Site { up: body, env: s.env.clone(), pc: at, len: i.len as usize, a, want: i.c() as i32 - 1, callee, fills: Some(target) };
-        let v = self.in_place(body, s, at, r, callee, Some(object), args, Some(site), budget)?;
+        let v = self.in_place(body, s, at, r, callee, Some(object), args, Some(site), budget)?.one()?;
         let v = self.filled(s, v, object, bail)?;
         self.called(s, i, v)
     }
@@ -3135,6 +3323,20 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             }
         }
         None
+    }
+
+    fn answered(&self, s: &mut State, i: &crate::bytecode::Insn, answer: Answer) -> Option<Flow> {
+        match answer {
+            Answer::One(v) => self.called(s, i, v),
+            Answer::Apart(mut ways) => {
+                for (_, way) in &mut ways {
+                    let Slot::Val(v) = way.env[0] else { return None };
+                    way.env.clone_from(&s.env);
+                    self.called(way, i, v)?;
+                }
+                Some(Flow::Meet(ways))
+            }
+        }
     }
 
     /// Go on behind the call `i`, which gave `v`.
@@ -3272,7 +3474,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     fn in_place(
         &mut self, body: &Body<'_, L>, s: &mut State, at: usize, r: &Frozen<L>, callee: Iv, recv: Option<Iv>, args: Vec<Iv>,
         site: Option<Site<'_, L>>, budget: &mut usize,
-    ) -> Option<Iv> {
+    ) -> Option<Answer> {
         let (q, bail) = (body.q, body.bail.get());
         let (word, mask) = L::JIT_FRAME.and_then(|f| f.inline)?;
         let (mut b, mut twice) = (body, std::ptr::eq(body.q, r));
@@ -3475,7 +3677,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let to = to?;
         if leaf_ways(to, body.depth + 1, Within::Call).as_ref().as_ref().is_ok_and(|ways| ways.words <= *budget) {
             let before = (self.fb.mark(), self.stretch.kept(), s.clone(), *budget);
-            if let Some(v) = self.in_place(body, s, at, to, f, Some(obj), Vec::new(), None, budget) {
+            if let Some(Answer::One(v)) = self.in_place(body, s, at, to, f, Some(obj), Vec::new(), None, budget) {
                 Self::set(s, i.a(), v)?;
                 return Some(Flow::Next);
             }
@@ -5405,8 +5607,10 @@ fn op_refusal<L: Lang>(q: &Frozen<L>, at: usize, i: crate::bytecode::Insn, depth
         }
         Some(Op::GetGlobal) if L::JIT_LEAF_GLOBAL.is_some() => {}
         Some(Op::Add) if !(stretch && L::JIT_JOIN.is_some()) && adds_no_numbers(q, at, &i) => return Some(Why::Op(Op::Add, at)),
-        Some(Op::GetField)
-            if L::JIT_FIELD.is_some_and(|f| (f.calls)(q.ic(i.ic())) && (f.getter.is_none() || !gets(q, at + i.len as usize - 1, stretch))) =>
+        Some(Op::GetField) if L::JIT_FIELD.is_some_and(|f| {
+            (f.calls)(q.ic(i.ic())) && (f.getter.is_none()
+                || !(gets(q, at + i.len as usize - 1, stretch) || stretch && q.settled_at(at).next().is_some()))
+        }) =>
         {
             return Some(Why::Op(Op::GetField, at));
         }

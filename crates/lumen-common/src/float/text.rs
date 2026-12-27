@@ -3,9 +3,10 @@
 //! forms, and the parsers that read those spellings back.
 
 use super::format::{fixed, significant};
-use super::{push_short_fixed, shortest, shortest_f32, Digits};
+use super::{shortest, shortest_f32, Digits, IntegerBuffer};
 use crate::printf::{exp_form, general_form};
 use crate::rounding::Mode;
+use crate::scan::decimal_prefix;
 use alloc::{format, string::{String, ToString}};
 
 /// The largest count of fraction or significant digits any form produces.
@@ -73,9 +74,10 @@ fn push_zeros(out: &mut String, n: usize) {
 fn push_exponent(out: &mut String, exp: i32, marker: char, min_digits: usize) {
     out.push(marker);
     out.push(if exp < 0 { '-' } else { '+' });
-    let digits = exp.unsigned_abs().to_string();
+    let mut buffer = IntegerBuffer::default();
+    let digits = buffer.signed(i64::from(exp.unsigned_abs()));
     push_zeros(out, min_digits.saturating_sub(digits.len()));
-    out.push_str(&digits);
+    out.push_str(digits);
 }
 
 fn push_scientific(out: &mut String, digits: &str, decpt: i32, marker: char, min_digits: usize) {
@@ -190,13 +192,23 @@ pub fn push_number(out: &mut String, n: f64, style: NumberStyle) {
         push_significant15(out, n.abs());
         return;
     }
-    if matches!(style, NumberStyle::Ecma | NumberStyle::Plain) {
-        if n.is_sign_negative() { out.push('-'); }
-        if push_short_fixed(n.abs(), out) { return; }
-    } else if n.is_sign_negative() {
-        out.push('-');
+    if n.is_sign_negative() { out.push('-'); }
+    let a = n.abs();
+    if let Some(text) = IntegerBuffer::default().exact(a) {
+        out.push_str(text);
+        if style == NumberStyle::Repr { out.push_str(".0"); }
+        return;
     }
-    push_digits(out, &shortest(n), style, 17);
+    // The shortest writer often already chose the right layout for a fraction.
+    // Only regroup its digits when an exponent or a different threshold requires it.
+    let mut buffer = zmij::Buffer::new();
+    let text = buffer.format_finite(a);
+    let lower = if matches!(style, NumberStyle::Ecma | NumberStyle::Plain) { 1e-6 } else { 1e-4 };
+    if (lower..9_007_199_254_740_992.0).contains(&a) && !text.as_bytes().contains(&b'e') {
+        out.push_str(text);
+    } else {
+        push_digits(out, &super::shortest::digits(text), style, 17);
+    }
 }
 
 pub fn format_number(n: f64, style: NumberStyle) -> String {
@@ -276,16 +288,10 @@ pub fn to_precision(n: f64, precision: usize, style: NumberStyle) -> String {
     out
 }
 
-fn is_decimal(b: &[u8]) -> bool {
-    !b.is_empty() && decimal_run(b) == b.len()
-}
-
 /// The length of the longest decimal literal `b` starts with. An exponent marker counts only
 /// with digits after it.
-fn decimal_run(b: &[u8]) -> usize {
-    let mut i = 0;
-    let mut digits = 0;
-    while i < b.len() && b[i].is_ascii_digit() { i += 1; digits += 1; }
+fn decimal_run(b: &[u8], mut i: usize) -> usize {
+    let mut digits = i;
     if i < b.len() && b[i] == b'.' {
         i += 1;
         while i < b.len() && b[i].is_ascii_digit() { i += 1; digits += 1; }
@@ -342,6 +348,7 @@ fn digits_value(s: &str, radix: u32) -> Option<f64> {
 
 /// White space around a number: Unicode white space but NEXT LINE (U+0085), and the byte order mark.
 fn trim_space(s: &str) -> &str {
+    if matches!(s.as_bytes(), [b'!'..=b'~'] | [b'!'..=b'~', .., b'!'..=b'~']) { return s; }
     s.trim_matches(|c: char| (c.is_whitespace() && c != '\u{85}') || c == '\u{feff}')
 }
 
@@ -354,7 +361,13 @@ pub fn parse_number_prefix(s: &str) -> Option<f64> {
         b'+' => (false, &t[1..]),
         _ => (false, t),
     };
-    let v = if body.starts_with("Infinity") { f64::INFINITY } else { body[..decimal_run(body.as_bytes())].parse().ok()? };
+    let (len, small) = decimal_prefix(body.as_bytes());
+    let end = decimal_run(body.as_bytes(), len);
+    let v = match small {
+        Some(n) if end == len => n as f64,
+        _ if body.starts_with("Infinity") => f64::INFINITY,
+        _ => body[..end].parse().ok()?,
+    };
     Some(if negative { -v } else { v })
 }
 
@@ -362,7 +375,11 @@ pub fn parse_number_prefix(s: &str) -> Option<f64> {
 /// an empty text is no number, and the spellings of the specials, radix prefixes and digit
 /// separators follow the style.
 pub fn parse_number_with(s: &str, style: NumberStyle) -> Option<f64> {
-    let t = trim_space(s);
+    parse_number_trimmed(trim_space(s), style)
+}
+
+/// As [`parse_number_with`] after the caller applies its own whitespace rules.
+pub fn parse_number_trimmed(t: &str, style: NumberStyle) -> Option<f64> {
     let (negative, body) = match t.as_bytes().first()? {
         b'-' => (true, &t[1..]),
         b'+' => (false, &t[1..]),
@@ -370,6 +387,10 @@ pub fn parse_number_with(s: &str, style: NumberStyle) -> Option<f64> {
     };
     if body.is_empty() { return None; }
     let sign = |v: f64| if negative { -v } else { v };
+    if body.len() <= 15 {
+        let (len, small) = decimal_prefix(body.as_bytes());
+        if len == body.len() { return small.map(|v| sign(v as f64)); }
+    }
     if style == NumberStyle::Ecma && body == "Infinity" { return Some(sign(f64::INFINITY)); }
     if matches!(style, NumberStyle::Repr | NumberStyle::Invariant | NumberStyle::Significant15 | NumberStyle::Rounded14) {
         if body.eq_ignore_ascii_case("infinity") || (style != NumberStyle::Invariant && body.eq_ignore_ascii_case("inf")) {
@@ -386,13 +407,15 @@ pub fn parse_number_with(s: &str, style: NumberStyle) -> Option<f64> {
         if let Some((radix, digits)) = radix_prefixed(body) { return digits_value(digits, radix).map(sign); }
     }
     let cleaned;
-    let body = if style == NumberStyle::Repr {
+    let body = if style == NumberStyle::Repr && body.contains('_') {
         cleaned = without_separators(body, 10)?;
         cleaned.as_str()
     } else {
         body
     };
-    if !is_decimal(body.as_bytes()) { return None; }
+    // Exclude a second sign and the extra special spellings accepted by
+    // FromStr. The decimal parser checks the remaining grammar in one pass.
+    if !matches!(body.as_bytes().first(), Some(b'0'..=b'9' | b'.')) { return None; }
     body.parse::<f64>().ok().map(sign)
 }
 
@@ -400,21 +423,6 @@ pub fn parse_number_with(s: &str, style: NumberStyle) -> Option<f64> {
 /// longest valid run of digits counts and only `0x` is a radix prefix. Otherwise the whole text must be digits, with single
 /// underscores allowed between them.
 pub fn parse_integer(s: &str, radix: u32, prefix: bool) -> Option<f64> {
-    if matches!(radix, 0 | 10) {
-        // Decimal digits alone, few enough to be exact. The other forms have a letter behind a zero.
-        let (mut value, mut digits) = (0u64, 0);
-        let mut rest = s.as_bytes().iter();
-        let next = loop {
-            match rest.next() {
-                Some(d) if d.is_ascii_digit() => (value, digits) = (value.wrapping_mul(10).wrapping_add(u64::from(d - b'0')), digits + 1),
-                next => break next,
-            }
-        };
-        let done = next.is_none() || prefix && !next.is_some_and(u8::is_ascii_alphabetic);
-        if done && (1..=15).contains(&digits) {
-            return Some(value as f64);
-        }
-    }
     let t = trim_space(s);
     let (negative, body) = match t.as_bytes().first()? {
         b'-' => (true, &t[1..]),
@@ -428,6 +436,16 @@ pub fn parse_integer(s: &str, radix: u32, prefix: bool) -> Option<f64> {
         (r, _) if (2..=36).contains(&r) => (r, body),
         _ => return None,
     };
+    if radix == 10 {
+        let (len, small) = decimal_prefix(body.as_bytes());
+        if prefix || len == body.len() {
+            let v = match small {
+                Some(n) => n as f64,
+                None => body[..len].parse::<f64>().ok()?,
+            };
+            return Some(if negative { -v } else { v });
+        }
+    }
     let valid = if prefix {
         body.char_indices().find(|(_, c)| c.to_digit(radix).is_none()).map_or(body.len(), |(i, _)| i)
     } else {
@@ -478,6 +496,21 @@ mod tests {
     }
 
     #[test]
+    fn appended_numbers_agree_with_the_digit_layout_at_boundaries() {
+        for n in [1.0, 0.0001, 0.000001, 0.01, 1e15, 1e16, 1e21, 2.0_f64.powi(-25), f64::MIN_POSITIVE] {
+            for a in [n.next_down(), n, n.next_up()] {
+                for style in [Ecma, Plain, Repr, Invariant] {
+                    let mut expected = String::from("x-");
+                    push_digits(&mut expected, &shortest(a), style, 17);
+                    let mut actual = String::from("x");
+                    push_number(&mut actual, -a, style);
+                    assert_eq!(actual, expected, "{style:?}, {a:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn fixed_exponential_precision() {
         assert_eq!(to_fixed(1.005, 2, Ecma), "1.00");
         assert_eq!(to_fixed(2.5, 0, Ecma), "3");
@@ -489,6 +522,24 @@ mod tests {
         assert_eq!(to_precision(123.456, 4, Ecma), "123.5");
         assert_eq!(to_precision(0.000123, 2, Ecma), "0.00012");
         assert_eq!(to_precision(1e21, 3, Ecma), "1.00e+21");
+    }
+
+    #[test]
+    fn decimal_prefixes_and_whole_numbers_keep_different_grammars() {
+        for t in ["-0", " -000 ", "-0e+0"] {
+            assert_eq!(parse_number_with(t, Ecma).unwrap().to_bits(), (-0.0f64).to_bits());
+            assert_eq!(parse_number_prefix(t).unwrap().to_bits(), (-0.0f64).to_bits());
+            assert_eq!(parse_integer(t, 10, true).unwrap().to_bits(), (-0.0f64).to_bits());
+        }
+        for t in ["+-1", "-+1", "++1", "inf", "NaN", "1e+", ".e2", "0x", "-0x1"] {
+            assert_eq!(parse_number_with(t, Ecma), None, "{t}");
+        }
+        assert_eq!(parse_number_prefix("123e-x"), Some(123.0));
+        assert_eq!(parse_integer("-15.6e2", 0, true), Some(-15.0));
+        assert_eq!(parse_number_with(".5E-1", Ecma), Some(0.05));
+        assert_eq!(parse_number_trimmed("+1_2.3_4e1_0", Repr), Some(12.34e10));
+        assert_eq!(parse_number_trimmed("1__2", Repr), None);
+        assert_eq!(parse_number_trimmed("\u{feff}2", Repr), None);
     }
 
     #[test]

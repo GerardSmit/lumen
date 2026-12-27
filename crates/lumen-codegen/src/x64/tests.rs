@@ -985,6 +985,32 @@ fn stack_limit_traps() {
 }
 
 #[test]
+fn float_min_max_separate_ties_from_unordered_pairs() {
+    for ty in [Type::F32, Type::F64] {
+        let bits = |x: f64| if ty == Type::F32 { u64::from((x as f32).to_bits()) } else { x.to_bits() };
+        for op in [BinaryOp::Fmin, BinaryOp::Fmax] {
+            let mut f = Function::new("bounds", Signature::new(vec![Type::I64, ty, ty], vec![ty]));
+            let mut b = FunctionBuilder::new(&mut f);
+            let entry = b.create_entry_block();
+            let x = b.block_params(entry)[1];
+            let y = b.block_params(entry)[2];
+            let result = b.binary(op, x, y);
+            b.ret(&[result]);
+            b.finish();
+            for (x, y) in [
+                (3.0, -4.0), (-4.0, 3.0), (3.0, 3.0), (-0.0, 0.0), (0.0, -0.0),
+                (-0.0, -0.0), (f64::INFINITY, f64::INFINITY), (f64::NAN, 1.0), (1.0, f64::NAN),
+            ] {
+                let mut ctx = Ctx { entry_sp: 0, stack_limit: 0 };
+                let want = crate::eval::binary(op, ty, bits(x), bits(y)).unwrap();
+                let got = run_native(&f, &config(), &[0, bits(x), bits(y)], &mut ctx).unwrap();
+                assert_eq!(got, vec![want], "{ty:?} {op:?} {x} {y}");
+            }
+        }
+    }
+}
+
+#[test]
 fn float_mod_fast_path_runs_natively_like_the_interpreter() {
     use crate::tests::{fmod_expected, fmod_fast_path_function, fmod_operands};
     let f = fmod_fast_path_function();

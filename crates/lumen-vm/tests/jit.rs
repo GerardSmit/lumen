@@ -869,6 +869,25 @@ fn coroutines_yield_from_compiled_frames_through_the_interpreter() {
     }
 }
 
+#[test]
+fn successive_yields_select_the_current_entry_even_after_a_tier_change() {
+    let mut t = toy(JitMode::Eager);
+    let mut b = Builder::<Toy>::new("several", 0, false);
+    for k in 0..6 {
+        b.load_int(0, k).unwrap();
+        b.abc(Op::Yield, 0, 2, 1);
+    }
+    b.abc(Op::Return, 0, 1, 0);
+    let g = func(build(b));
+    assert!(jit::compile_now(&mut t, &proto_of(&g)));
+    let mut co = coroutine(&mut t, g, &[]).unwrap();
+    for k in 0..6 {
+        t.jit = ToyJit(if k == 3 { JitMode::Off } else { JitMode::Eager });
+        assert!(matches!(co.resume(&mut t, Resume::Next(Value::Nil)), Suspend::Yield(v) if v == num(k as f64)));
+    }
+    assert!(matches!(co.resume(&mut t, Resume::Next(Value::Nil)), Suspend::Done(Value::Nil)));
+}
+
 /// The bytecode has no calls, but an addition can reenter the VM on the same thread.
 #[test]
 fn yielding_leaf_can_call_from_a_slow_operation() {

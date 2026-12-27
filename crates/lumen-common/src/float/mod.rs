@@ -34,7 +34,7 @@ pub use neumaier::Neumaier;
 #[cfg(any(feature = "hosted", feature = "portable-special"))]
 pub use gamma::{lgamma, sinpi, tgamma};
 #[cfg(feature = "hosted")]
-pub use norm::{frexp, frexp_exp, hypot, ldexp, vector_norm};
+pub use norm::{frexp, frexp_exp, hypot, ldexp, try_norm, vector_norm};
 #[cfg(feature = "hosted")]
 pub use normal::normal_inv_cdf;
 pub use shortest::{shortest, shortest_f32, Digits};

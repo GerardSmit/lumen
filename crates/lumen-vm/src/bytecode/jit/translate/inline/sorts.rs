@@ -3,9 +3,7 @@
 
 use super::*;
 use crate::bytecode::Insn;
-
-/// The most functions that get a way of their own.
-const MOST_WAYS: usize = 4;
+use crate::bytecode::jit::frozen::MOST_WAYS;
 
 /// A word that is one of a few constants, by the sort of what it was read from.
 #[derive(Clone)]
@@ -57,26 +55,60 @@ impl<L: Lang> Tr<'_, '_, L> {
         })
     }
 
-    /// The sort of `v`, past a guard that it is one of `sorts`.
-    fn sort_of(&mut self, v: Iv, sorts: &[u32], bail: Block) -> Option<V> {
+    /// Read the sort once. The caller must test it before using what it implies.
+    fn read_sort(&mut self, v: Iv, bail: Block) -> Option<V> {
         let spec = L::JIT_SORT?;
         let has = self.iv_tag_is(v, spec.tag)?;
         self.guard_or(has, bail);
         let handle = self.value_handle(v)?;
         let at = if PTR == Type::I64 { handle } else { self.fb.convert(ConvOp::Wrap, PTR, handle) };
-        let sort = (spec.of)(&mut self.fb, at)?;
+        (spec.of)(&mut self.fb, at)
+    }
+
+    fn sort_of(&mut self, v: Iv, sorts: &[u32], bail: Block) -> Option<V> {
+        let sort = self.read_sort(v, bail)?;
         let ok = self.is_among(sort, sorts);
         self.guard_or(ok, bail);
         Some(sort)
     }
 
-    /// The word of the function that the `GetField` at `at` of `q` calls for `obj`, when it is the same for all
-    /// that it read from so far.
+    fn getter_sorts(&self, q: &Frozen<L>, at: usize, obj: Iv) -> Vec<(Known, Vec<u32>)> {
+        if !self.stretch.on && !self.aot && matches!(obj, Iv::Reg(_)) {
+            // An isolated read has no surrounding stretch to retry with more sorts.
+            by_known(q.sorts(at))
+        } else {
+            self.seen_sorts(q, at, obj)
+        }
+    }
+
+    /// The getter when the same function serves every observed sort.
     pub(super) fn sorted_getter(&mut self, q: &Frozen<L>, at: usize, obj: Iv, bail: Block) -> Option<(u64, Steady)> {
-        let known = self.seen_sorts(q, at, obj);
+        let known = self.getter_sorts(q, at, obj);
         let [(what @ Known::Getter(word), sorts)] = &known[..] else { return None };
         self.sort_of(obj, sorts, bail)?;
         Some((*word, self.unit.given.steady(*what)))
+    }
+
+    /// A different getter per sort. Each way checks the prototype dependencies
+    /// before entering its body, just as a read with one getter does.
+    pub(super) fn split_getters(
+        &mut self, body: &Body<'_, L>, s: &State, (at, i): (usize, Insn), obj: Iv, budget: &mut usize,
+    ) -> Option<Flow> {
+        if body.q.sorts(at).len() < 2 { return None; }
+        let getters = self.getter_sorts(body.q, at, obj);
+        if !(2..=MOST_WAYS).contains(&getters.len()) { return None; }
+        let mut of = Vec::with_capacity(getters.len());
+        for (what, sorts) in getters {
+            let Known::Getter(word) = what else { return None };
+            body.q.settled(at, word)?;
+            of.push((word, sorts));
+        }
+        self.by_sort(body, budget, &of, |tr, bail| tr.read_sort(obj, bail), |tr, word, budget| {
+            let mut way = s.clone();
+            let known = (word, tr.unit.given.steady(Known::Getter(word)));
+            let Flow::Next = tr.computed_field(body, &mut way, at, &i, obj, Some(known), budget)? else { return None };
+            Some(way)
+        })
     }
 
     /// What the `GetField` at `at` of `q` reads from `obj`, when that is known by the sort of `obj`.
@@ -122,7 +154,22 @@ impl<L: Lang> Tr<'_, '_, L> {
     ) -> Option<Flow> {
         let Iv::Word(w, _) = callee else { return None };
         let Choice { sort, of, .. } = self.stretch.choices.iter().rev().find(|c| c.word == w).filter(|c| c.of.len() <= MOST_WAYS)?.clone();
+        self.by_sort(body, budget, &of, |_, _| Some(sort), |tr, word, budget| {
+            tr.one_call(body, s, (at, i), word, recv, args, budget)
+        })
+    }
+
+    /// Try all arms as one change. A missing arm leaves the original call intact.
+    fn by_sort(
+        &mut self, body: &Body<'_, L>, budget: &mut usize, of: &[(u64, Vec<u32>)],
+        select: impl FnOnce(&mut Self, Block) -> Option<V>, mut emit: impl FnMut(&mut Self, u64, &mut usize) -> Option<State>,
+    ) -> Option<Flow> {
         let (mark, kept, left, bail) = (self.fb.mark(), self.stretch.kept(), *budget, body.bail.get());
+        let Some(sort) = select(self, bail) else {
+            self.fb.abandon(mark);
+            self.stretch.back_to(kept);
+            return None;
+        };
         let mut ways = Vec::with_capacity(of.len());
         for (k, (word, sorts)) in of.iter().enumerate() {
             let here = self.fb.create_block();
@@ -130,7 +177,7 @@ impl<L: Lang> Tr<'_, '_, L> {
             let is = self.is_among(sort, sorts);
             self.fb.brif(is, here, &[], next, &[]);
             self.fb.switch_to_block(here);
-            let Some(way) = self.one_call(body, s, (at, i), *word, recv, args, budget) else {
+            let Some(way) = emit(self, *word, budget) else {
                 self.fb.abandon(mark);
                 self.stretch.back_to(kept);
                 self.stretch.unstick();
@@ -138,7 +185,9 @@ impl<L: Lang> Tr<'_, '_, L> {
                 *budget = left;
                 return None;
             };
-            ways.push(way);
+            let b = self.fb.create_block();
+            self.fb.jump(b, &[]);
+            ways.push((b, way));
             body.bail.set(bail);
             if next != bail {
                 self.fb.switch_to_block(next);
@@ -152,7 +201,7 @@ impl<L: Lang> Tr<'_, '_, L> {
     #[allow(clippy::too_many_arguments)]
     fn one_call(
         &mut self, body: &Body<'_, L>, s: &State, (at, i): (usize, Insn), word: u64, recv: Option<Iv>, args: &[Iv], budget: &mut usize,
-    ) -> Option<(Block, State)> {
+    ) -> Option<State> {
         let unit = self.unit;
         let callee = self.constant(unit.value(word)?, Some(word))?;
         let (mark, kept, left, bail) = (self.fb.mark(), self.stretch.kept(), *budget, body.bail.get());
@@ -171,8 +220,6 @@ impl<L: Lang> Tr<'_, '_, L> {
             let call = words::Call { at, i, to: None, callee, sure: false, passes: false, recv, args: args.to_vec() };
             self.call_words(body, &mut way, call)?;
         }
-        let b = self.fb.create_block();
-        self.fb.jump(b, &[]);
-        Some((b, way))
+        Some(way)
     }
 }

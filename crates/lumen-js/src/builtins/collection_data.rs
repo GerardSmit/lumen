@@ -4,7 +4,9 @@
 
 use crate::builtins::same_value_zero;
 use crate::fasthash::FxHasher;
-use crate::value::{Gc, JsPacked, PackedValue, Value};
+#[cfg(any(feature = "jit", test))]
+use crate::value::JsPacked;
+use crate::value::{Gc, PackedValue, Value};
 use lumen_vm::table::OrderedMap;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
@@ -33,8 +35,10 @@ impl CollectionKind {
 /// nothing else.
 trait Payload: Sized {
     fn new(value: Value) -> Self;
-    fn set(&mut self, value: Value);
+    #[cfg(any(feature = "jit", test))]
+    fn copy_word(value: &PackedValue) -> Self;
     /// Whether replacing it releases something.
+    #[cfg(any(feature = "jit", test))]
     fn holds_handle(&self) -> bool;
     fn value<'a>(key: &'a PackedValue, payload: &'a Self) -> &'a PackedValue;
 }
@@ -43,9 +47,11 @@ impl Payload for PackedValue {
     fn new(value: Value) -> Self {
         PackedValue::pack(value)
     }
-    fn set(&mut self, value: Value) {
-        *self = PackedValue::pack(value);
+    #[cfg(any(feature = "jit", test))]
+    fn copy_word(value: &PackedValue) -> Self {
+        value.clone()
     }
+    #[cfg(any(feature = "jit", test))]
     fn holds_handle(&self) -> bool {
         self.needs_drop()
     }
@@ -56,7 +62,9 @@ impl Payload for PackedValue {
 
 impl Payload for () {
     fn new(_: Value) -> Self {}
-    fn set(&mut self, _: Value) {}
+    #[cfg(any(feature = "jit", test))]
+    fn copy_word(_: &PackedValue) -> Self {}
+    #[cfg(any(feature = "jit", test))]
     fn holds_handle(&self) -> bool {
         false
     }
@@ -109,7 +117,7 @@ impl<P: Payload> Table<P> {
         {
             Ok(pos) => {
                 if let Some(payload) = self.0.val_mut(pos) {
-                    payload.set(value);
+                    *payload = P::new(value);
                 }
             }
             Err(vacant) => {
@@ -119,60 +127,63 @@ impl<P: Payload> Table<P> {
         }
     }
 
-    /// [`Self::insert`] of copies, unless that would release something: false then, with nothing
-    /// changed.
-    fn put(&mut self, key: &Value, value: &Value) -> bool {
-        let (hash, bits) = (key_hash(key), canonical_bits(key));
-        match self.0.find_or_vacant(hash, |stored| same_key(stored, bits, key)) {
-            Ok(pos) => match self.0.val_mut(pos) {
-                Some(payload) if payload.holds_handle() => return false,
-                Some(payload) => payload.set(value.clone()),
-                None => {}
-            },
+    /// Keep a JIT argument packed through the probe. Only the new entry needs a
+    /// count for its key. A Set never needs a second count for the value.
+    #[cfg(any(feature = "jit", test))]
+    #[inline]
+    fn put(&mut self, key: &PackedValue, value: &PackedValue) -> bool {
+        let (hash, place) = if let Some((bits, hash)) = word_key(key) {
+            let hash = hash();
+            (hash, self.0.find_or_vacant(hash, |stored| stored.bits() == bits))
+        } else {
+            let view = key.get();
+            let hash = key_hash(&view);
+            (hash, self.0.find_or_vacant(hash, |stored| same_key(stored, key.bits(), &view)))
+        };
+        match place {
+            Ok(pos) => {
+                let Some(payload) = self.0.val_mut(pos) else { return false };
+                if payload.holds_handle() {
+                    return false;
+                }
+                *payload = P::copy_word(value);
+            }
             Err(vacant) => {
-                self.0.insert_vacant(vacant, hash, PackedValue::pack(key.clone()), P::new(value.clone()));
+                let key = if key.bits() == (-0.0f64).to_bits() {
+                    PackedValue::pack(Value::Num(0.0))
+                } else {
+                    key.clone()
+                };
+                self.0.insert_vacant(vacant, hash, key, P::copy_word(value));
             }
         }
         true
     }
 
-    /// [`Self::word_at`] of a number, an object or a string as far as a few steps tell.
-    #[inline(always)]
-    fn word_near(&self, key: &PackedValue) -> Option<Option<u64>> {
-        use crate::fasthash::hash_word;
-        // SAFETY: a handle of that tag is a string.
-        if let Some(text) = unsafe { key.handle::<crate::lstr::LStr>(crate::value::PACK_STR) } {
-            let found = self.0.find_near(|| text.known_hash().map(str_key_hash), |stored| stored.bits() == key.bits())?;
-            // Another string there may have the same text, which only its hash rules out.
-            return (found.is_some() || self.0.is_indexed()).then(|| found.map(|entry| P::value(&entry.key, &entry.val).bits()));
-        }
-        let found = match key.as_num() {
-            Some(n) => {
-                let bits = lumen_vm::value::number_key(n);
-                self.0.find_near(|| hash_word(bits).map(|hash| near_integers(n, hash)), |stored| stored.bits() == bits)
-            }
-            None => {
-                let at = key.obj_ptr()? as usize;
-                self.0.find_near(|| hash_word(at as u64), |stored| stored.bits() == key.bits())
-            }
-        }?;
-        Some(found.map(|entry| P::value(&entry.key, &entry.val).bits()))
-    }
-
-    /// The word of the value at the key of the word `key`.
+    /// Probe all groups with the same hash. A full first group is common even
+    /// for a miss, and is no reason to unpack the key and start again.
+    #[cfg(any(feature = "jit", test))]
     #[inline(always)]
     fn word_at(&self, key: &PackedValue) -> Option<u64> {
-        let (hash, bits) = word_hash(key)?;
-        let entry = self.0.find_entry(hash, |stored| stored.bits() == bits)?;
+        let Some((bits, hash)) = word_key(key) else {
+            return self.lookup(&key.get()).map(PackedValue::bits);
+        };
+        let entry = if self.0.is_indexed() {
+            self.0.find_entry(hash(), |stored| stored.bits() == bits)?
+        } else {
+            self.0.iter().find(|e| e.key.bits() == bits)?
+        };
         Some(P::value(&entry.key, &entry.val).bits())
     }
 
     fn remove(&mut self, key: &Value) -> bool {
         let bits = canonical_bits(key);
-        let Some(entry) = self
-            .0
-            .find_remove(key_hash(key), |stored| same_key(stored, bits, key))
-        else {
+        self.remove_matching(key_hash(key), |stored| same_key(stored, bits, key))
+    }
+
+    #[inline]
+    fn remove_matching(&mut self, hash: u64, matches: impl FnMut(&PackedValue) -> bool) -> bool {
+        let Some(entry) = self.0.find_remove(hash, matches) else {
             return false;
         };
         drop(entry);
@@ -376,35 +387,25 @@ impl CollectionData {
 
     /// The word of the value at the key of the word `key`, which the entry keeps (the key itself in
     /// a Set).
+    #[cfg(any(feature = "jit", test))]
     #[inline(always)]
     pub(crate) fn word_at(&self, key: &PackedValue) -> Option<u64> {
-        if simple_key(key) {
-            return table!(&self.store, t => t.word_at(key));
-        }
-        let key = key.get();
-        table!(&self.store, t => t.lookup(&key).map(PackedValue::bits))
+        table!(&self.store, t => t.word_at(key))
     }
 
-    /// [`Self::word_at`] of a collection that is one of pairs or not, where a few steps tell what it is:
-    /// `None` when they do not.
-    #[inline(always)]
-    pub(crate) fn word_near(&self, pairs: bool, key: &PackedValue) -> Option<Option<u64>> {
-        match &self.store {
-            Store::Pairs(t) if pairs => t.word_near(key),
-            Store::Keys(t) if !pairs => t.word_near(key),
-            _ => None,
+    /// Insert copies unless that would release an old value under a JIT borrow.
+    #[cfg(any(feature = "jit", test))]
+    #[inline]
+    pub(crate) fn put_words(&mut self, key: &PackedValue, value: &PackedValue) -> bool {
+        if key.is_hole() {
+            return false;
         }
-    }
-
-    /// [`Self::insert`] of copies, for a Set only `key`, unless that would release something: false
-    /// then, with nothing changed.
-    pub(crate) fn put(&mut self, key: &Value, value: &Value) -> bool {
-        let key = match key {
-            Value::Num(n) if *n == 0.0 => &Value::Num(0.0),
-            Value::Empty => return false,
-            other => other,
-        };
         table!(&mut self.store, t => t.put(key, value))
+    }
+
+    #[cfg(test)]
+    fn put(&mut self, key: &Value, value: &Value) -> bool {
+        self.put_words(&PackedValue::pack(key.clone()), &PackedValue::pack(value.clone()))
     }
 
     pub(crate) fn contains(&self, key: &Value) -> bool {
@@ -439,6 +440,14 @@ impl CollectionData {
     pub(crate) fn remove(&mut self, key: &Value) -> bool {
         let _mem = crate::memstats::enter_refining(crate::memstats::Cat::Collections);
         table!(&mut self.store, t => t.remove(key))
+    }
+
+    #[cfg(any(feature = "jit", test))]
+    #[inline]
+    pub(crate) fn remove_word(&mut self, key: &PackedValue) -> bool {
+        let Some((bits, hash)) = word_key(key) else { return self.remove(&key.get()) };
+        let _mem = crate::memstats::enter_refining(crate::memstats::Cat::Collections);
+        table!(&mut self.store, t => t.remove_matching(hash(), |stored| stored.bits() == bits))
     }
 
     pub(crate) fn clear(&mut self) {
@@ -478,27 +487,38 @@ fn str_key_hash(cached: u32) -> u64 {
     u64::from(cached).wrapping_mul(0x9E37_79B9_7F4A_7C15)
 }
 
-/// Whether [`word_hash`] knows the word `key`.
+/// Equality of numbers and object identities is a word comparison. Delay
+/// hashing so that a linear table still needs no hash for those reads.
+#[cfg(any(feature = "jit", test))]
 #[inline(always)]
-fn simple_key(key: &PackedValue) -> bool {
-    key.as_num().is_some() || key.obj_ptr().is_some()
+fn word_key(key: &PackedValue) -> Option<(u64, impl FnOnce() -> u64)> {
+    let n = key.as_num();
+    let (bits, input) = match n {
+        Some(n) => {
+            let bits = lumen_vm::value::number_key(n);
+            (bits, bits)
+        }
+        None => (key.bits(), key.obj_ptr()? as usize as u64),
+    };
+    Some((bits, move || {
+        let hash = hash_bits(input);
+        match n {
+            Some(n) => near_integers(n, hash),
+            None => hash,
+        }
+    }))
 }
 
-/// The hash of the number or object `key` and the one word that a stored key equal to it has.
 #[inline(always)]
-fn word_hash(key: &PackedValue) -> Option<(u64, u64)> {
-    match (key.as_num(), key.obj_ptr()) {
-        (Some(n), _) => Some((number_hash(n), lumen_vm::value::number_key(n))),
-        (_, Some(o)) => Some((address_hash(o as usize), key.bits())),
-        _ => None,
-    }
+fn hash_bits(bits: u64) -> u64 {
+    let mut hash = FxHasher::default();
+    hash.write_u64(bits);
+    hash.finish()
 }
 
 #[inline(always)]
 fn number_hash(n: f64) -> u64 {
-    let mut hash = FxHasher::default();
-    hash.write_u64(lumen_vm::value::number_key(n));
-    near_integers(n, hash.finish())
+    near_integers(n, hash_bits(lumen_vm::value::number_key(n)))
 }
 
 /// The hash of the number `n` in a collection, of the one `hash` that its key has.
@@ -515,30 +535,22 @@ fn near_integers(n: f64, hash: u64) -> u64 {
     hash
 }
 
-#[inline(always)]
-fn address_hash(at: usize) -> u64 {
-    let mut hash = FxHasher::default();
-    hash.write_usize(at);
-    hash.finish()
-}
-
 fn key_hash(key: &Value) -> u64 {
-    if let Value::Str(v) = key {
-        return str_key_hash(v.cached_hash());
-    }
     // Seeded (see `fasthash`), so scripts cannot precompute colliding keys. Keys of different
     // types may share a hash input; `same_key` tells them apart.
-    let mut hash = FxHasher::default();
     match key {
-        Value::Str(_) => unreachable!(),
-        Value::Num(n) => return number_hash(*n),
-        Value::Obj(v) => return address_hash(Gc::as_ptr(v) as usize),
-        Value::Sym(v) => hash.write_usize(Rc::as_ptr(v) as usize),
-        Value::Bool(v) => hash.write_u64(*v as u64),
-        Value::BigInt(v) => v.hash(&mut hash),
-        Value::Undefined | Value::Empty | Value::Null => {}
+        Value::Str(v) => str_key_hash(v.cached_hash()),
+        Value::Num(n) => number_hash(*n),
+        Value::Obj(v) => hash_bits(Gc::as_ptr(v) as usize as u64),
+        Value::Sym(v) => hash_bits(Rc::as_ptr(v) as usize as u64),
+        Value::Bool(v) => hash_bits(*v as u64),
+        Value::BigInt(v) => {
+            let mut hash = FxHasher::default();
+            v.hash(&mut hash);
+            hash.finish()
+        }
+        Value::Undefined | Value::Empty | Value::Null => FxHasher::default().finish(),
     }
-    hash.finish()
 }
 
 #[cfg(test)]
@@ -641,9 +653,6 @@ mod tests {
             let key = Value::Num(n);
             let packed = PackedValue::pack(key.clone());
             let full = data.word_at(&packed);
-            if let Some(near) = data.word_near(data.has_values(), &packed) {
-                assert_eq!(near, full, "key {n}");
-            }
             assert_eq!(data.contains(&key), full.is_some(), "key {n}");
             assert_eq!(data.lookup(&key).map(|v| PackedValue::pack(v).bits()), full, "key {n}");
         }
@@ -657,7 +666,7 @@ mod tests {
                 }
                 for k in 0..64 {
                     let packed = PackedValue::pack(key(k));
-                    assert!(matches!(data.word_near(data.has_values(), &packed), Some(Some(_))));
+                    assert!(data.word_at(&packed).is_some());
                     assert!(data.put(&key(k), &Value::Num(-1.0)));
                     check(&data, f64::from(base + k));
                 }
@@ -678,6 +687,57 @@ mod tests {
                 data.clear();
                 check(&data, f64::from(base));
             }
+        }
+    }
+
+    #[test]
+    fn packed_removals_release_the_entry_once_and_keep_the_cursor() {
+        let object = Object::new(None);
+        for kind in [CollectionKind::Set, CollectionKind::Map] {
+            let mut data = CollectionData::new(kind);
+            data.insert(Value::Num(0.0), Value::Obj(object.clone()));
+            data.insert(Value::Obj(object.clone()), Value::Null);
+            data.insert(Value::Num(f64::NAN), Value::Null);
+            let mut at = 0;
+            assert!(data.next(&mut at).is_some());
+            for key in [Value::Num(-0.0), Value::Obj(object.clone())] {
+                let key = PackedValue::pack(key);
+                assert!(data.remove_word(&key));
+                assert!(!data.remove_word(&key));
+            }
+            assert_eq!(crate::value::Gc::strong_count(&object), 1);
+            assert!(matches!(data.next_owned(&mut at), Some((Value::Num(n), _)) if n.is_nan()));
+            assert!(data.remove_word(&PackedValue::pack(Value::Num(f64::NAN))));
+            assert_eq!(data.len(), 0);
+        }
+    }
+
+    #[test]
+    fn packed_keys_probe_overflow_groups_and_only_retain_insertions() {
+        let object = Object::new(None);
+        let packed = PackedValue::pack(Value::Obj(object.clone()));
+        for kind in [CollectionKind::Set, CollectionKind::Map] {
+            let mut data = CollectionData::new(kind);
+            let value = PackedValue::pack(Value::Num(7.0));
+            for n in 0..64 {
+                let key = PackedValue::pack(Value::Num(f64::from(n * 1024)));
+                assert!(data.put_words(&key, &value));
+            }
+            for n in 0..96 {
+                let key = PackedValue::pack(Value::Num(f64::from(n * 1024)));
+                let found = data.word_at(&key);
+                let expected = if data.has_values() { value.bits() } else { key.bits() };
+                assert_eq!(found, (n < 64).then_some(expected));
+            }
+            assert!(data.put_words(&packed, &value));
+            assert!(data.put_words(&packed, &value));
+            assert_eq!(crate::value::Gc::strong_count(&object), 3);
+            assert!(data.put_words(&value, &packed));
+            let copies = if data.has_values() { 4 } else { 3 };
+            assert_eq!(crate::value::Gc::strong_count(&object), copies);
+            assert_eq!(data.put_words(&value, &value), kind == CollectionKind::Set);
+            drop(data);
+            assert_eq!(crate::value::Gc::strong_count(&object), 2);
         }
     }
 

@@ -57,6 +57,7 @@ pub struct Module {
     locals: std::collections::BTreeMap<u32, (lumen_codegen::ir::Signature, abi::Abi)>,
     // Locals that other definitions may call before their own body exists.
     declared: std::collections::BTreeSet<u32>,
+    words: lumen_codegen::opt::WordCalls,
 }
 
 impl Drop for Module {
@@ -115,6 +116,7 @@ impl Module {
                 tuning: None,
                 locals: Default::default(),
                 declared: Default::default(),
+                words: Default::default(),
                 contract: Default::default(),
                 source: None,
                 #[cfg(feature = "loop-simd")]
@@ -206,6 +208,15 @@ impl Module {
         }
         self.declared.remove(&id);
         Ok(())
+    }
+
+    /// A private definition only called through direct imports of its original
+    /// signature. Its physical representation is shared by all those calls.
+    pub fn declare_scalar(&mut self, id: u32, f: &mut Function) -> Result<(), String> {
+        f.resolve_aliases();
+        lumen_codegen::verify::verify(f)?;
+        self.words.specialize(id, f);
+        self.declare_local(id, &f.sig)
     }
 
     /// Let functions defined before the numeric local `id` call it.
@@ -490,6 +501,7 @@ impl Module {
                 tuning: None,
                 locals: Default::default(),
                 declared: Default::default(),
+                words: Default::default(),
                 contract: Default::default(),
                 source: None,
                 #[cfg(feature = "loop-simd")]

@@ -230,7 +230,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
     }
 
     /// The call `site` of the unmade function `f`.
-    pub(super) fn made_call(&mut self, s: &mut State, f: usize, recv: Option<Iv>, args: Vec<Iv>, site: Site<'_, L>, budget: &mut usize) -> Option<Iv> {
+    pub(super) fn made_call(&mut self, s: &mut State, f: usize, recv: Option<Iv>, args: Vec<Iv>, site: Site<'_, L>, budget: &mut usize) -> Option<Answer> {
         let depth = site.up.depth + 1;
         let within = if self.calls(site.up) { Within::Points } else { Within::Stretch };
         let e = self.enter_made(f, (depth, within), args.len(), budget)?;
@@ -254,13 +254,35 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         }
     }
 
-    /// What `inner` returns, run from `s`, which then has its effects too.
-    pub(super) fn descend(&mut self, inner: &Body<'_, L>, s: &mut State, budget: &mut usize) -> Option<Iv> {
+    /// Look past wrappers that just return the answer. The normal evaluator
+    /// still runs their moves and returns, preserving the state of each way.
+    fn projects_answer(&self, site: &Site<'_, L>, records: [usize; 2], handlers: &[Handler]) -> bool {
+        if site.want != 1 || site.fills.is_some() || !site.up.resumes() {
+            return false;
+        }
+        let next = site.pc + site.len;
+        if Self::only_returns(site.up, next, Some(site.a), handlers) {
+            return site.up.site.as_ref().is_some_and(|outer| self.projects_answer(outer, records, handlers));
+        }
+        let q = site.up.q;
+        q.insn(next).is_some_and(|i| i.b() == site.a && self.projection(q, &i, records))
+    }
+
+    /// Run `inner` from `s`. For one answer, put its effects in `s`. For two
+    /// unlike records, keep the separate effects until the caller reads them.
+    pub(super) fn descend(&mut self, inner: &Body<'_, L>, s: &mut State, budget: &mut usize) -> Option<Answer> {
         let env = std::mem::replace(&mut s.env, vec![Slot::Entry; inner.q.max_stack as usize]);
         self.enter_lists(inner, &mut s.env);
-        let (v, after) = self.walk(inner, s.clone(), budget)?;
+        let rets = self.run(inner, s.clone(), budget);
+        if self.stretch.on && inner.site.as_ref().is_some_and(|site|
+            self.unlike_records(&rets, 0).is_some_and(|rs| self.projects_answer(site, rs, &s.handlers))
+        ) {
+            s.env = env;
+            return Some(Answer::Apart(rets));
+        }
+        let (v, after) = self.join_returns(inner, rets)?;
         *s = State { env, ..after };
-        Some(v)
+        Some(Answer::One(v))
     }
 
     /// Store `v`, of any kind, over the element `index` of the ordinary list `obj` for the
@@ -1125,7 +1147,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         lent.of.push(v);
         let parts = self.parts(s, v)?;
         match v {
-            Iv::Rec(_) if parts.len() > MAX_FIELDS => return None,
+            Iv::Rec(r) if parts.len() > MAX_FIELDS || self.stretch.records[r].of.resume_only() => return None,
             Iv::Fn(f) if self.stretch.fns[f].maker.is_none() => {
                 // The function is below its registers.
                 let slots = self.slots();
@@ -1409,10 +1431,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
         let words = Self::words()?;
         Some(match f.gives {
             WordGives::Number => Iv::Num(w),
-            WordGives::Truth => {
-                let (w, one) = (self.fb.convert(ConvOp::Wrap, Type::I32, w), self.i32c(1));
-                Iv::Bool(self.fb.binary(BinaryOp::Band, w, one))
-            }
+            WordGives::Truth => Iv::Bool(self.truth_bit(w)),
             WordGives::Kept => Iv::Word(w, words),
             WordGives::Own => {
                 s.owed.push((w, words));
@@ -1616,7 +1635,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             ways: e.only,
         };
         let mut after = s.clone();
-        let v = self.descend(&inner, &mut after, budget)?;
+        let v = self.descend(&inner, &mut after, budget)?.one()?;
         let kept = after.cells.iter().zip(&s.cells).all(|(x, y)| match (x, y) {
             (Slot::Val(x), Slot::Val(y)) => x.same(*y),
             (Slot::Unknown, Slot::Unknown) => true,

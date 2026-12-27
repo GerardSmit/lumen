@@ -554,11 +554,12 @@ impl<T> FreeList<T> {
     }
 
     #[inline(always)]
-    fn take(&self) -> Option<*mut GcBox<T>> {
+    fn take(&self, listed: impl FnOnce(*mut GcBox<T>)) -> Option<*mut GcBox<T>> {
         let p = self.head.get();
         if !p.is_null() {
             // SAFETY: a listed slot.
             self.head.set(unsafe { free_next(p) });
+            listed(p);
             return Some(p);
         }
         let next = self.next.get();
@@ -824,6 +825,9 @@ unsafe fn release_granules<T>(c: NonNull<ChunkHdr<T>>, gs: usize) -> usize {
 /// One slot class: its free list and chunks.
 struct ClassHeap<T> {
     free: FreeList<T>,
+    /// First slot of the current run whose line has not been reported yet.
+    #[cfg(feature = "hosted")]
+    unmarked: Cell<*mut u8>,
     /// The chunk of the block that slots are taken from, or null.
     cur: Cell<*mut ChunkHdr<T>>,
     /// The chunks before this index have no slots that were never handed out.
@@ -839,6 +843,8 @@ impl<T> ClassHeap<T> {
     const fn new() -> ClassHeap<T> {
         ClassHeap {
             free: FreeList::new(),
+            #[cfg(feature = "hosted")]
+            unmarked: Cell::new(core::ptr::null_mut()),
             cur: Cell::new(core::ptr::null_mut()),
             next_bump: Cell::new(0),
             #[cfg(feature = "hosted")]
@@ -853,8 +859,27 @@ impl<T> ClassHeap<T> {
         unsafe { &mut *self.chunks.get() }
     }
 
+    /// A run stays in one block. Its bump pointer records every claim, including
+    /// claims by native code. Publish that prefix before a walk or a change of run.
+    #[cfg(feature = "hosted")]
+    fn publish(&self, marks: &Marks) {
+        let next = self.free.next.get();
+        let first = self.unmarked.replace(next);
+        if first == next {
+            return;
+        }
+        let chunk = NonNull::new(header_in::<T>(first)).expect("an active run");
+        let line = |addr: usize| (addr % CHUNK_BYTES) >> LINE_SHIFT;
+        let last = next.addr() - self.free.stride.get();
+        for mark in &marks.of(chunk)[line(first.addr())..=line(last)] {
+            mark.set(1);
+        }
+    }
+
     /// Refill from slots starting in this block. Only fragmented blocks need links.
-    fn refill(&self) -> Result<(), SlabError> {
+    fn refill(&self, _heap: &ObjHeap<T>) -> Result<(), SlabError> {
+        #[cfg(feature = "hosted")]
+        self.publish(&_heap.marks);
         debug_assert_eq!(self.free.next.get(), self.free.end.get());
         self.free.fresh.set(core::ptr::null_mut());
         let Some(c) = NonNull::new(self.cur.get()) else { return Ok(()) };
@@ -908,6 +933,8 @@ impl<T> ClassHeap<T> {
             };
             self.free.stride.set(size);
             self.free.next.set(slot(c, first).cast());
+            #[cfg(feature = "hosted")]
+            self.unmarked.set(self.free.next.get());
             self.free.end.set(slot(c, end).cast());
             Ok(())
         }
@@ -974,7 +1001,13 @@ impl<T> ClassHeap<T> {
     }
 
     /// Have no slot be listed, or soon: the chunks say which are free.
-    fn settle(&self) {
+    fn settle(&self, _heap: &ObjHeap<T>) {
+        #[cfg(feature = "hosted")]
+        {
+            self.publish(&_heap.marks);
+            // The drain below returns unclaimed slots. It does not allocate them.
+            self.unmarked.set(core::ptr::null_mut());
+        }
         // The block in use counts as the others.
         let (c, block) = (self.cur.get(), self.free.block.get());
         self.turn_to(core::ptr::null_mut());
@@ -987,7 +1020,7 @@ impl<T> ClassHeap<T> {
                 self.free.next.set(self.free.end.get());
             }
             // Unclaimed swept slots go back to their bitmap along with the listed ones.
-            while let Some(p) = self.free.take() {
+            while let Some(p) = self.free.take(|_| {}) {
                 vacate(chunk_of(p), p);
             }
             self.free.next.set(core::ptr::null_mut());
@@ -1111,7 +1144,7 @@ impl<T: GcPayload> ObjHeap<T> {
             other.sparse.set(0);
         }
         for (target, source) in self.classes.iter().zip(&other.classes) {
-            source.settle();
+            source.settle(other);
             for chunk in source.chunks().drain(..) {
                 unsafe {
                     let header = &mut *chunk.as_ptr();
@@ -1130,7 +1163,7 @@ impl<T: GcPayload> ObjHeap<T> {
                 target.chunks().push(chunk);
             }
             source.find_ripe([].iter());
-            target.settle();
+            target.settle(self);
             target.find_ripe(target.chunks().iter());
         }
         self.emptied
@@ -1177,20 +1210,27 @@ impl<T: GcPayload> ObjHeap<T> {
         // The mask keeps the class index in range without a bounds check; an out-of-range
         // class still fails in `alloc_slow`, which indexes `SLOT_SIZES`.
         let h = &self.classes[class & (MAX_CLASSES - 1)];
-        let p = match h.free.take() {
-            Some(p) => {
-                if COUNTS {
-                    unsafe { (*chunk_of(p)).used += 1 };
-                }
-                p
-            }
+        let p = match self.claim(h) {
+            Some(p) => p,
             None => self.alloc_slow(counters, class, max_bytes)?,
         };
         // A failed reservation has no slot whose eventual drop could undo this.
         counters.left.set(counters.left.get() - 1);
-        #[cfg(feature = "hosted")]
-        self.marks.set(p);
         Ok(p)
+    }
+
+    #[inline(always)]
+    fn claim(&self, h: &ClassHeap<T>) -> Option<*mut GcBox<T>> {
+        // A returned slot may lie outside the current run. Mark it immediately.
+        let p = h.free.take(|_p| {
+            #[cfg(feature = "hosted")]
+            self.marks.set(_p);
+        })?;
+        if COUNTS {
+            // SAFETY: both sources belong to this heap and pin the chunk.
+            unsafe { (*chunk_of(p)).used += 1 };
+        }
+        Some(p)
     }
 
     /// The free list is empty: list more slots of the chunk they are taken from, or of another one that has
@@ -1205,11 +1245,8 @@ impl<T: GcPayload> ObjHeap<T> {
     ) -> Result<*mut GcBox<T>, SlabError> {
         let h = &self.classes[class];
         loop {
-            h.refill()?;
-            if let Some(p) = h.free.take() {
-                if COUNTS {
-                    unsafe { (*chunk_of(p)).used += 1 };
-                }
+            h.refill(self)?;
+            if let Some(p) = self.claim(h) {
                 return Ok(p);
             }
             h.turn_to(core::ptr::null_mut());
@@ -1390,6 +1427,9 @@ impl<T> ObjHeap<T> {
     where
         T: GcPayload,
     {
+        for h in &self.classes {
+            h.publish(&self.marks);
+        }
         for c in self.chunks() {
             let marks = self.marks.of(c);
             let size = unsafe { c.as_ref().slot_size } as usize;
@@ -1497,7 +1537,7 @@ impl<T> ObjHeap<T> {
         #[cfg(not(feature = "hosted"))]
         let _ = release;
         for h in &self.classes {
-            h.settle();
+            h.settle(self);
             let chunks = h.chunks();
             let mut spare = 0;
             chunks.retain(|&c| {
@@ -1641,7 +1681,7 @@ impl<T> ObjHeap<T> {
             // SAFETY: all headers stay attached throughout this read-only walk.
             return self.chunks().filter(|c| unsafe { c.as_ref().used == 0 }).count();
         }
-        self.classes.iter().for_each(ClassHeap::settle);
+        self.classes.iter().for_each(|h| h.settle(self));
         self.chunks().filter(|&c| count(c) == 0).count()
     }
 
@@ -1649,7 +1689,7 @@ impl<T> ObjHeap<T> {
     pub(crate) fn census(&self) -> [(usize, usize, usize, usize); MAX_CLASSES] {
         core::array::from_fn(|k| {
             let h = &self.classes[k];
-            h.settle();
+            h.settle(self);
             let (mut used, mut bumped, mut size) = (0, 0, 0);
             for &c in h.chunks().iter() {
                 used += count(c) as usize;
@@ -1721,7 +1761,7 @@ impl<T> Drop for ObjHeap<T> {
         // (Of bytes, as a static thing is of no other type here. It is the same for all.)
         let mut teardown_sink: Option<&'static Teardown<u8>> = None;
         for h in &self.classes {
-            h.settle();
+            h.settle(self);
             for &c in h.chunks().iter() {
                 if count(c) == 0 {
                     unsafe { chunk_free(c.as_ptr()) };

@@ -47,6 +47,34 @@ fn roundtrip(mut m: Module) -> Jit {
 }
 
 #[test]
+fn restored_module_can_declare_and_call_a_word_local() {
+    let Some(base) = module() else { return };
+    let mut m = Module::from_bitcode(&base.bitcode().unwrap()).unwrap();
+    let sig = Signature::new(vec![Type::F64], vec![Type::F64]);
+    let mut callee = Function::new("word", sig.clone());
+    let mut b = FunctionBuilder::new(&mut callee);
+    let entry = b.create_entry_block();
+    let input = b.block_params(entry)[0];
+    let word = b.convert(ConvOp::ToInt32Modulo, Type::I32, input);
+    let result = b.convert(ConvOp::FromUint, Type::F64, word);
+    b.ret(&[result]);
+    b.finish();
+    m.declare_scalar(7, &mut callee).unwrap();
+    assert_eq!(callee.sig, Signature::new(vec![Type::I32], vec![Type::I32]));
+    let mut caller = Function::new("caller", sig.clone());
+    let target = caller.import_function(sig, 7);
+    let mut b = FunctionBuilder::new(&mut caller);
+    let entry = b.create_entry_block();
+    let input = b.block_params(entry)[0];
+    let values = b.call_fn(target, &[input]);
+    b.ret(&values);
+    b.finish();
+    m.define("caller", &caller).unwrap();
+    m.define_local(7, &callee, &[], &[], 0, false).unwrap();
+    m.verify().unwrap();
+}
+
+#[test]
 fn branch_weights_follow_the_cold_successor() {
     for cold in [[true, false], [false, true], [true, true], [false, false]] {
         let Some(mut m) = module() else { return };

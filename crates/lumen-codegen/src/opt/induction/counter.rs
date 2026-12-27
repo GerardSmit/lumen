@@ -102,8 +102,22 @@ fn guard(
     None
 }
 
-/// Use I32 loop control if the only repeated floating-point uses are
-/// the bound and step. Convert back for exits, including early exits.
+/// A word reader can also be at the end of an exact sum or product.
+fn reaches(f: &Function, v: Value, iv: Value, depth: u8) -> bool {
+    let v = f.resolve(v);
+    if v == iv { return true; }
+    if depth == 0 { return false; }
+    let ValueDef::Result(i, 0) = f.values[v.index()].def else { return false };
+    match *f.inst(i) {
+        InstData::Binary { op: BinaryOp::Fadd | BinaryOp::Fsub | BinaryOp::Fmul, args } => {
+            args.into_iter().any(|a| reaches(f, a, iv, depth - 1))
+        }
+        _ => false,
+    }
+}
+
+/// Use I32 loop control when the counter is needed as an integer, or
+/// only for the bound and step. Widen it for any other readers.
 /// The supplied CFG remains valid because the transformation changes
 /// neither blocks nor edges.
 pub fn narrow_float_counters(f: &mut Function, cfg: &Cfg) -> bool {
@@ -169,7 +183,9 @@ pub fn narrow_float_counters(f: &mut Function, cfg: &Cfg) -> bool {
                     uses
                 })
             });
-            if used {
+            if used && !lp.blocks.iter().any(|b| f.blocks[b.index()].insts.iter().any(|&i| {
+                matches!(*f.inst(i), InstData::Convert { op: ConvOp::ToInt32Modulo | ConvOp::ToSintAny, arg, .. } if reaches(f, arg, iv, 3))
+            })) {
                 continue;
             }
 

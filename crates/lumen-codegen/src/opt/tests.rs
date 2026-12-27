@@ -1085,6 +1085,338 @@ fn float_counters_keep_early_exits_zero_trips_and_boundary_values() {
 }
 
 #[test]
+fn private_word_calls_keep_the_sign_and_the_width_of_every_column() {
+    struct Callee(Function);
+    impl interp::Env for Callee {
+        fn load(&mut self, _: u64, _: u32) -> u64 { unreachable!() }
+        fn store(&mut self, _: u64, _: u32, _: u64) { unreachable!() }
+        fn call_indirect(&mut self, _: &Signature, _: u64, _: &[u64]) -> Result<Vec<u64>, u32> { unreachable!() }
+        fn call(&mut self, f: &ExtFunc, sig: &Signature, args: &[u64]) -> Result<Vec<u64>, u32> {
+            assert_eq!(f.id, 7);
+            assert_eq!(sig, &self.0.sig);
+            run(&self.0, args).0
+        }
+    }
+    let mut callee = build(&[F64, F64], &[F64, F64, F64], |b, a| {
+        let word = b.convert(ConvOp::ToInt32Modulo, I32, a[0]);
+        let signed = b.convert(ConvOp::FromSint, F64, word);
+        let unsigned = b.convert(ConvOp::FromUint, F64, word);
+        b.ret(&[signed, unsigned, a[1]]);
+    });
+    let mut caller = build(&[F64, F64], &[F64, F64, F64], |b, a| {
+        let target = b.func.import_function(callee.sig.clone(), 7);
+        b.func.import_function(callee.sig.clone(), 8);
+        let first = b.call_fn(target, a);
+        let second = b.call_fn(target, &[first[1], first[2]]);
+        b.ret(&[second[0], first[1], second[2]]);
+    });
+    let original = caller.clone();
+    let mut before = Callee(callee.clone());
+    let mut calls = WordCalls::default();
+    calls.specialize(7, &mut callee);
+    calls.adapt(&mut caller).unwrap();
+    assert_eq!(callee.sig, Signature::new(vec![I32, F64], vec![I32, I32, F64]));
+    assert_eq!(caller.sigs[caller.funcs[1].sig.index()], before.0.sig);
+    verify::verify(&callee).unwrap();
+    verify::verify(&caller).unwrap();
+    let mut after = Callee(callee);
+    for x in [-0., -1.5, 2147483648., 4294967295., 9007199254740992., f64::NAN] {
+        let args = [x.to_bits(), (-0.0f64).to_bits()];
+        assert_eq!(interp::run(&original, &mut before, &args), interp::run(&caller, &mut after, &args));
+    }
+}
+
+#[test]
+fn one_exit_with_minus_zero_or_a_wide_return_keeps_the_double() {
+    for x in [-0., -1.25, 4294967295.] {
+        let mut f = build(&[I32], &[F64], |b, a| {
+            let [left, right] = [(); 2].map(|_| b.create_block());
+            b.brif(a[0], left, &[], right, &[]);
+            b.switch_to_block(left);
+            let signed = b.convert(ConvOp::FromSint, F64, a[0]);
+            b.ret(&[signed]);
+            b.switch_to_block(right);
+            let v = b.f64const(x);
+            b.ret(&[v]);
+        });
+        WordCalls::default().specialize(0, &mut f);
+        assert_eq!(f.sig.results, [F64]);
+        verify::verify(&f).unwrap();
+    }
+}
+
+#[test]
+fn a_low_word_use_does_not_change_a_wide_reader_or_round_a_product_early() {
+    for (scale, exact) in [(31., true), (2097152., true), (4194305., false), (0.25, false)] {
+        let f = build(&[I32, I32], &[F64, I32], |b, a| {
+            let x = b.convert(ConvOp::FromSint, F64, a[0]);
+            let y = b.convert(ConvOp::FromUint, F64, a[1]);
+            let k = b.f64const(scale);
+            let product = b.binary(Fmul, x, k);
+            let sum = b.binary(Fadd, product, y);
+            let low = b.convert(ConvOp::ToInt32Modulo, I32, sum);
+            b.ret(&[sum, low]);
+        });
+        let mut out = f.clone();
+        lower_word_uses(&mut out, Cfg::new(&f));
+        verify::verify(&out).unwrap();
+        assert_eq!(count(&out, |i| matches!(i, InstData::Binary { op: Imul, .. })), usize::from(exact), "{out}");
+        for x in [0, 7, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff] {
+            for y in [0, 1, 0xffff_ffff] { assert_eq!(run(&f, &[x, y]), run(&out, &[x, y]), "{out}"); }
+        }
+    }
+}
+
+#[test]
+fn only_the_floating_arm_of_a_mixed_element_read_needs_a_round_trip() {
+    let f = build(&[I32, I32, I32, F64], &[I32, F64], |b, a| {
+        let [head, ints, other, uints, floats, join, exit] = std::array::from_fn(|_| b.create_block());
+        let acc = b.append_block_param(head, I32);
+        let more = b.append_block_param(head, I32);
+        let v = b.append_block_param(join, F64);
+        let one = b.iconst(I32, 1);
+        let zero = b.iconst(I32, 0);
+        b.jump(head, &[a[2], one]);
+        b.switch_to_block(head);
+        b.brif(a[0], ints, &[], other, &[]);
+        b.switch_to_block(ints);
+        let s = b.convert(ConvOp::FromSint, F64, a[2]);
+        b.jump(join, &[s]);
+        b.switch_to_block(other);
+        b.brif(a[1], uints, &[], floats, &[]);
+        b.switch_to_block(uints);
+        let u = b.convert(ConvOp::FromUint, F64, a[2]);
+        b.jump(join, &[u]);
+        b.switch_to_block(floats);
+        b.jump(join, &[a[3]]);
+        b.switch_to_block(join);
+        let x = b.convert(ConvOp::FromSint, F64, acc);
+        let sum = b.binary(Fadd, x, v);
+        let low = b.convert(ConvOp::ToInt32Modulo, I32, sum);
+        b.brif(more, head, &[low, zero], exit, &[]);
+        b.switch_to_block(exit);
+        b.ret(&[low, v]);
+    });
+    let mut out = f.clone();
+    lower_word_uses(&mut out, Cfg::new(&f));
+    verify::verify(&out).unwrap();
+    assert_eq!(count(&out, |i| matches!(i, InstData::Convert { op: ConvOp::ToSintAny, .. })), 1);
+    assert!(out.blocks[5].insts.iter().any(|&i| matches!(out.inst(i), InstData::FloatCmp { .. })));
+    for (a, b) in [(0, 0), (1, 0), (0, 1)] {
+        for n in [-0., -1.5, 1., 4294967295., f64::NAN] {
+            let args = [a, b, 0xffff_ffff, n.to_bits()];
+            assert_eq!(run(&f, &args), run(&out, &args));
+        }
+    }
+}
+
+#[test]
+fn a_fractional_term_falls_back_to_the_original_sum() {
+    let f = build(&[I32, F64], &[I32], |b, a| {
+        let [header, done] = std::array::from_fn(|_| b.create_block());
+        let word = b.append_block_param(header, I32);
+        let more = b.append_block_param(header, I32);
+        let one = b.iconst(I32, 1);
+        let zero = b.iconst(I32, 0);
+        b.jump(header, &[a[0], one]);
+        b.switch_to_block(header);
+        let x = b.convert(ConvOp::FromSint, F64, word);
+        let sum = b.binary(Fadd, x, a[1]);
+        let low = b.convert(ConvOp::ToInt32Modulo, I32, sum);
+        b.brif(more, header, &[low, zero], done, &[]);
+        b.switch_to_block(done);
+        b.ret(&[low]);
+    });
+    let mut out = f.clone();
+    lower_word_uses(&mut out, Cfg::new(&f));
+    verify::verify(&out).unwrap();
+    assert!(out.layout.len() > f.layout.len());
+    for term in [-0., -0.75, 0.125, -2147483648., 2147483648., 4294967295., 9007199254740992., f64::NAN, f64::INFINITY] {
+        for word in [0, 1, 0x8000_0000, 0xffff_ffff] {
+            let a = [word, term.to_bits()];
+            assert_eq!(run(&f, &a), run(&out, &a), "{out}");
+        }
+    }
+}
+
+#[test]
+fn a_mixed_join_can_take_the_low_word_on_the_incoming_edge_only() {
+    for keep in [false, true] {
+        let f = build(&[I32, I32, F64], &[I32, F64], |b, a| {
+            let [join, through] = [(); 2].map(|_| b.create_block());
+            let both = b.append_block_param(join, F64);
+            let value = b.append_block_param(through, F64);
+            let exact = b.convert(ConvOp::FromUint, F64, a[1]);
+            b.brif(a[0], join, &[exact], join, &[a[2]]);
+            b.switch_to_block(join);
+            b.jump(through, &[both]);
+            b.switch_to_block(through);
+            let bits = b.convert(ConvOp::ToInt32Modulo, I32, value);
+            b.ret(&[bits, if keep { value } else { a[2] }]);
+        });
+        let mut out = f.clone();
+        assert_eq!(narrow_params(&mut out), !keep);
+        verify::verify(&out).unwrap();
+        for flag in [0, 1] {
+            for x in [-0., -3.25, 4294967297., f64::INFINITY, f64::NAN] {
+                let args = [flag, u32::MAX as u64, x.to_bits()];
+                assert_eq!(run(&f, &args), run(&out, &args));
+            }
+        }
+    }
+}
+
+#[test]
+fn joined_arithmetic_keeps_exact_width_and_the_sign_of_zero() {
+    for (op, k, ty) in [
+        (Fadd, 1., I64), (Fsub, -9., I64), (Fmul, 31., I64), (Fmul, -1., F64), (Fmul, 0., F64),
+        (Fmul, 4194305., F64), (Fadd, -0., F64), (Fadd, 0.25, F64),
+    ] {
+        let f = build(&[I32, I32], &[F64], |b, a| {
+            let join = b.create_block();
+            let v = b.append_block_param(join, F64);
+            let x = b.convert(ConvOp::FromSint, F64, a[1]);
+            let k = b.f64const(k);
+            let n = b.binary(op, x, k);
+            b.brif(a[0], join, &[n], join, &[x]);
+            b.switch_to_block(join);
+            b.ret(&[v]);
+        });
+        let mut out = f.clone();
+        lower_word_uses(&mut out, Cfg::new(&f));
+        verify::verify(&out).unwrap();
+        assert_eq!(out.value_type(out.blocks[1].params[0]), ty, "{out}");
+        for flag in [0, 1] {
+            for n in [0, 1, 0x7fff_ffff, 0x8000_0000, 0xffff_ffff] {
+                assert_eq!(run(&f, &[flag, n]), run(&out, &[flag, n]));
+            }
+        }
+    }
+}
+
+#[test]
+fn joined_words_keep_the_sign_of_each_definition() {
+    for (seed, unsigned, expected) in [
+        (17., false, I32), (17., true, I32), (-1., true, I64),
+        (4294967295., false, I64), (-0., false, F64), (0.25, true, F64), (f64::NAN, false, F64),
+        (9007199254740992., false, I64), (-9007199254740992., true, I64), (9007199254740994., false, F64),
+    ] {
+        let f = build(&[I32, I32], &[F64], |b, a| {
+            let [header, latch, done] = std::array::from_fn(|_| b.create_block());
+            let value = b.append_block_param(header, F64);
+            let left = b.append_block_param(header, I32);
+            let first = b.f64const(seed);
+            b.jump(header, &[first, a[0]]);
+            b.switch_to_block(header);
+            b.brif(left, latch, &[], done, &[]);
+            b.switch_to_block(latch);
+            let next = b.convert(if unsigned { ConvOp::FromUint } else { ConvOp::FromSint }, F64, a[1]);
+            let zero = b.iconst(I32, 0);
+            b.jump(header, &[next, zero]);
+            b.switch_to_block(done);
+            b.ret(&[value]);
+        });
+        let mut out = f.clone();
+        assert_eq!(narrow_params(&mut out), expected != F64);
+        verify::verify(&out).unwrap();
+        assert_eq!(out.value_type(out.blocks[1].params[usize::from(expected != F64)]), expected);
+        for flag in [0, 1] {
+            for word in [0, 1 << 31, u32::MAX as u64] {
+                assert_eq!(run(&f, &[flag, word]), run(&out, &[flag, word]), "{out}");
+            }
+        }
+    }
+}
+
+#[test]
+fn mutually_forwarded_numbers_agree_on_all_entries() {
+    for seed in [42., 0.125] {
+        let f = build(&[I32], &[F64], |b, a| {
+            let [header, latch, done] = std::array::from_fn(|_| b.create_block());
+            let x = b.append_block_param(header, F64);
+            let y = b.append_block_param(header, F64);
+            let left = b.append_block_param(header, I32);
+            let first = b.f64const(seed);
+            let second = b.f64const(-5.);
+            b.jump(header, &[first, second, a[0]]);
+            b.switch_to_block(header);
+            b.brif(left, latch, &[], done, &[]);
+            b.switch_to_block(latch);
+            let one = b.iconst(I32, 1);
+            let less = b.binary(Isub, left, one);
+            b.jump(header, &[y, x, less]);
+            b.switch_to_block(done);
+            b.ret(&[x]);
+        });
+        let mut out = f.clone();
+        assert_eq!(narrow_params(&mut out), seed == 42.);
+        verify::verify(&out).unwrap();
+        for n in 0..4 { assert_eq!(run(&f, &[n]), run(&out, &[n])); }
+    }
+}
+
+#[test]
+fn a_count_used_in_a_word_sum_and_as_a_double_can_stay_signed() {
+    let f = build(&[I32, I32], &[F64, I32], |b, a| {
+        let [head, body, exit] = std::array::from_fn(|_| b.create_block());
+        let i = b.append_block_param(head, F64);
+        let sum = b.append_block_param(head, I32);
+        let start = b.convert(ConvOp::FromSint, F64, a[0]);
+        let stop = b.convert(ConvOp::FromSint, F64, a[1]);
+        b.jump(head, &[start, a[0]]);
+        b.switch_to_block(head);
+        let more = b.fcmp(FloatCC::Lt, i, stop);
+        b.brif(more, body, &[], exit, &[]);
+        b.switch_to_block(body);
+        let one = b.f64const(1.);
+        let n = b.binary(Fadd, i, one);
+        let total = b.convert(ConvOp::FromSint, F64, sum);
+        let add = b.binary(Fadd, total, i);
+        let word = b.convert(ConvOp::ToInt32Modulo, I32, add);
+        b.jump(head, &[n, word]);
+        b.switch_to_block(exit);
+        b.ret(&[i, sum]);
+    });
+    let mut out = f.clone();
+    let cfg = Cfg::new(&out);
+    assert!(narrow_float_counters(&mut out, &cfg));
+    lower_word_uses(&mut out, cfg);
+    verify::verify(&out).unwrap();
+    assert_eq!(count(&out, |i| matches!(i, InstData::Convert { op: ConvOp::ToInt32Modulo, .. })), 0);
+    for args in [[0, 7], [8, 1], [2147483640, 2147483647], [2147483648, 2147483655]] {
+        assert_eq!(run(&f, &args), run(&out, &args));
+    }
+}
+
+#[test]
+fn dynamic_length_and_checked_index_prove_a_wide_counter() {
+    let f = build(&[I32, F64], &[F64], |b, a| {
+        let [head, body, exit] = std::array::from_fn(|_| b.create_block());
+        let i = b.append_block_param(head, F64);
+        let n = b.convert(ConvOp::Uext, I64, a[0]);
+        b.jump(head, &[a[1]]);
+        b.switch_to_block(head);
+        let index = b.index_from_f64(i, I64, exit);
+        b.guard_in_bounds(index, n, exit);
+        b.jump(body, &[]);
+        b.switch_to_block(body);
+        let one = b.f64const(1.);
+        let next = b.binary(Fadd, i, one);
+        b.jump(head, &[next]);
+        b.switch_to_block(exit);
+        b.ret(&[i]);
+    });
+    let mut out = f.clone();
+    lower_word_uses(&mut out, Cfg::new(&f));
+    verify::verify(&out).unwrap();
+    assert!(out.blocks[1].params.iter().any(|&v| out.value_type(v) == I64), "{out}");
+    for (n, start) in [(0, -0.0f64), (4, -0.), (4, 1.5), (9, f64::NAN), (u32::MAX, 4294967292.)] {
+        let args = [u64::from(n), start.to_bits()];
+        assert_eq!(run(&f, &args), run(&out, &args));
+    }
+}
+
+#[test]
 fn float_counters_can_use_widened_integers_with_strict_unit_steps() {
     for (delta, cc, eligible) in [
         (1., FloatCC::Lt, true),

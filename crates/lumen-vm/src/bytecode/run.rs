@@ -965,20 +965,20 @@ fn throw<L: Lang>(
 
 /// Run the innermost frame of `th` until frame `stop` returns or the thread suspends, first
 /// throwing `pending` `(exception, pc, raised)` there (see [`throw`]).
-/// `jit_entry`: the entry at which its native code is to run, 0 when it was just entered (see [`enter`]).
+/// `jit_pc`: the pc at which its native code is to run, 0 when it was just entered (see [`enter`]).
 #[inline]
 pub(super) fn dispatch<L: Lang>(
     lang: &mut L,
     th: &mut Thread<L>,
     stop: usize,
     pending: Option<(L::Value, usize, bool)>,
-    jit_entry: Option<u32>,
+    jit_pc: Option<u32>,
 ) -> Result<Exit<L::Value>, L::Value> {
     let outer = std::mem::replace(&mut th.loop_stop, stop as u32);
     // SAFETY: the thread stays in place while it runs.
     let _running = unsafe { crate::exec::attention::Running::new(&mut th.attention) };
     #[cfg(feature = "jit")]
-    let r = match jit_entry.map(|entry| jit::run(lang, th, entry)) {
+    let r = match jit_pc.and_then(|pc| jit::run_parked(lang, th, pc)) {
         Some(Outcome::Suspend(v)) => Ok(Exit::Suspend(Suspend::Yield(v))),
         Some(Outcome::Returned(func, count)) if th.frames.len() == stop => {
             th.top = func + count;
@@ -988,7 +988,7 @@ pub(super) fn dispatch<L: Lang>(
     };
     #[cfg(not(feature = "jit"))]
     let r = {
-        debug_assert!(jit_entry.is_none());
+        debug_assert!(jit_pc.is_none());
         dispatch_loop(lang, th, stop, pending)
     };
     th.loop_stop = outer;

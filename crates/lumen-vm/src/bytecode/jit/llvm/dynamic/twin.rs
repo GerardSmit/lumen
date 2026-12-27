@@ -129,6 +129,8 @@ pub(super) enum Kind {
     KeyWord,
     /// As above, with each field read guarded as a double.
     NumericFields,
+    /// Word of an immutable input whose length and backing are checked at entry.
+    Sequence(u64),
     Outer(u32),
     /// A borrowed, validated PackedView address. It has a machine type
     /// but no result tag, so it can never escape back into the guest.
@@ -159,7 +161,7 @@ pub(super) enum Kind {
 }
 
 impl Kind {
-    pub(super) fn borrowed(self) -> bool { matches!(self, Self::Borrowed | Self::NumericFields | Self::KeyWord) }
+    pub(super) fn borrowed(self) -> bool { matches!(self, Self::Borrowed | Self::NumericFields | Self::KeyWord | Self::Sequence(_)) }
     /// The kind that holds values of a type of the IR.
     fn of(t: ir::Type) -> Option<Self> {
         Some(match t {
@@ -182,7 +184,7 @@ impl Kind {
     }
     pub(super) fn ty(self) -> Option<Type> {
         Some(match self {
-            Self::Packed | Self::PackedHit | Self::Borrowed | Self::NumericFields | Self::KeyWord => Type::I64,
+            Self::Packed | Self::PackedHit | Self::Borrowed | Self::NumericFields | Self::KeyWord | Self::Sequence(_) => Type::I64,
             Self::Num => Type::F64,
             Self::Int | Self::Big => Type::I64,
             Self::Int32 | Self::Bool => Type::I32,
@@ -332,6 +334,7 @@ impl Site {
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Input {
+    Global { name: u32, kind: Kind },
     Field { on: u32, site: u32 },
     Length { on: u32, site: u32 },
     Capture { child: Option<u32>, index: u32, by_value: bool, kind: Kind },
@@ -339,7 +342,7 @@ pub(super) enum Input {
 
 impl Input {
     pub(super) fn kind(&self) -> Kind {
-        match self { Self::Capture { kind, .. } => *kind, _ => Kind::Num }
+        match self { Self::Capture { kind, .. } | Self::Global { kind, .. } => *kind, _ => Kind::Num }
     }
 }
 
@@ -460,7 +463,10 @@ impl Needs {
         build: &mut Build<'_>, n: usize, key: &Key, from: &[u32], checks: &[Dependencies], values: &[BTreeSet<u32>],
     ) -> Option<Self> {
         let inputs: Vec<_> = checks[n].inputs.iter().map(|read| {
-            read.bind(from, |pc| build.field_site(key.unit, pc))
+            read.bind(from, |pc| match &build.ir.functions[key.unit as usize].code[pc].op {
+                Op::GetGlobal { name, .. } => build.pool.add(name),
+                _ => build.field_site(key.unit, pc),
+            })
         }).collect();
         let (children, library) = guards(build, n, checks, values)?;
         let staged = checks[n].staged.as_ref().map(|(target, k)| {
@@ -569,7 +575,9 @@ struct Analysis<'a> {
     /// Indexed reads for which only a branch observes the value.
     truth_items: BTreeSet<(u32, usize)>,
     parameters: Vec<BTreeMap<u32, Kind>>,
+    read: Vec<[bool; MAX_ARGS]>,
     records: Vec<BTreeMap<u32, Kind>>,
+    indexed_globals: Vec<BTreeMap<Vec<u8>, usize>>,
     values: Vec<BTreeSet<u32>>,
     /// The statics that each function reads. Those are like captured cells whose numbers have [`ir::STATIC`].
     statics: Vec<BTreeSet<u32>>,
@@ -840,15 +848,25 @@ pub(super) fn view_length(m: &ir::Module, f: &Unit, pc: usize) -> bool {
         && key.as_bytes() == name.as_slice() && *id == Intrinsic::Length)
 }
 
+fn sequence_length(m: &ir::Module, f: &Unit, pc: usize) -> bool {
+    let Op::GetField { name: Const::Text(name), called: false, .. } = &f.code[pc].op else { return false };
+    let rules = m.rules_at(f, pc);
+    rules.has(Rules::DOUBLE_NUMBERS) && !rules.has(Rules::FIELD_ROLES) && view_length(m, f, pc)
+        && m.library.properties.iter().any(|(kind, key, id)| *kind == abi::ON_LIST
+            && key.as_bytes() == name.as_slice() && *id == Intrinsic::Length)
+}
+
 impl<'a> Analysis<'a> {
     fn new(ir: &'a ir::Module, flows: &'a [Flow], types: &[infer::Types]) -> Self {
         let facts = ir.functions.iter().map(|f| (function_flags(f), f.params)).collect();
+        let (parameters, read) = ir.functions.iter().map(inputs::parameters).unzip();
         let mut a = Self {
             store_args: ir.functions.iter().map(Self::store_args).collect(),
-            records: ir.functions.iter().map(inputs::records).collect(),
+            records: ir.functions.iter().map(|f| inputs::records(ir, f)).collect(),
+            indexed_globals: ir.functions.iter().map(inputs::indexed_globals).collect(),
             values: ir.functions.iter().map(inputs::values).collect(),
             statics: ir.functions.iter().map(inputs::statics).collect(),
-            ir, flows, facts, acts: vec![], returning: vec![], truth_items: BTreeSet::new(), parameters: ir.functions.iter().map(inputs::parameters).collect(), packed: false,
+            ir, flows, facts, acts: vec![], returning: vec![], truth_items: BTreeSet::new(), parameters, read, packed: false,
             staged: ir.functions.iter().map(|f| inputs::staged(ir, f)).collect(),
             candidates: BTreeMap::new(), locals: BTreeMap::new(), callbacks: BTreeMap::new(),
             globals: BTreeMap::new(), upvalues: BTreeMap::new(), methods: BTreeMap::new(), stable: BTreeSet::new(),
@@ -1161,15 +1179,19 @@ impl<'a> Analysis<'a> {
         // Keep its outer key identical to the recursive call's key.
         let environment = || (0..self.unit(callee).captures as u32).chain(self.statics[callee as usize].iter().copied())
             .any(|i| self.upvalues.get(&(callee, i)) != Some(&callee));
-        let project = guess.is_some() && (!hints.is_empty() || environment() || self.staged[callee as usize].is_some());
+        let project = guess.is_some() && (!hints.is_empty() || environment() || self.staged[callee as usize].is_some()
+            || !self.indexed_globals[callee as usize].is_empty());
         let known = |(i, r): (usize, &u32)| match regs.get(r) {
+            // Keep the argument position for arity and rest reads. A formal
+            // that no instruction reads needs neither a tag guard nor a value.
+            _ if i < params && !self.read[callee as usize][i] => None,
             // A name match predicts a callable, it cannot rule out a
             // record or view. Only the outer caller can check a hint.
             None | Some(Kind::Object | Kind::Method(_)) if project && hints.contains_key(&(i as u32)) => {
                 let k = hints[&(i as u32)];
                 (k != Kind::Packed || self.packed).then_some(k)
             }
-            Some(Kind::Cell(_) | Kind::Func(_) | Kind::Method(_) | Kind::Outer(_) | Kind::Record(_)
+            Some(Kind::Cell(_) | Kind::Func(_) | Kind::Method(_) | Kind::Outer(_) | Kind::Record(_) | Kind::Sequence(_)
                 | Kind::Child { .. } | Kind::Global { .. } | Kind::Namespace(_) | Kind::Native(_)
                 | Kind::Name(_) | Kind::MapGet | Kind::Intact | Kind::Object) => None,
             Some(Kind::PackedHit) => Some(Kind::Packed),
@@ -1409,6 +1431,9 @@ impl<'a> Analysis<'a> {
                 let target = self.globals.get(name).copied();
                 let kind = if !twin {
                     target.map(Kind::Method)
+                } else if let Some(&load) = self.indexed_globals[u as usize].get(name) {
+                    if !project || staged.is_some() || logged { return Err(()); }
+                    Some(inputs::global_sequence(load))
                 } else if let Some((_, k)) = staged.filter(|(t, _)| matches!(t, Location::Global(n) if n == name)) {
                     Some(*k)
                 } else if let Some(unit) = target {
@@ -1496,6 +1521,11 @@ impl<'a> Analysis<'a> {
                 put(regs, *a, k);
             }
             Act::Lookup { dst, on, receiver, name } => {
+                if matches!(regs.get(on), Some(Kind::Sequence(_))) {
+                    if !project || !sequence_length(self.ir, self.unit(u), pc) { return Err(()); }
+                    put(regs, *dst, Some(Kind::Num));
+                    return Ok(true);
+                }
                 if regs.get(on) == Some(&Kind::Packed) {
                     let f = self.unit(u);
                     let rules = self.ir.rules_at(f, pc);
@@ -1594,7 +1624,7 @@ impl<'a> Analysis<'a> {
                 if !rules.has(Rules::DOUBLE_NUMBERS) || rules.index() != crate::aot_abi::ZERO_BASED
                     || !matches!(regs.get(key), Some(Kind::Num | Kind::Int | Kind::Int32)) { return Err(()); }
                 let result = match regs.get(on) {
-                    Some(Kind::Packed | Kind::PackedHit) => Kind::Num,
+                    Some(Kind::Packed | Kind::PackedHit | Kind::Sequence(_)) => Kind::Num,
                     Some(Kind::Borrowed) if !rules.has(Rules::FIELD_ROLES) => {
                         self.item_kind(u, pc, *value, regs)
                     }
@@ -2107,10 +2137,10 @@ pub(super) fn define(build: &mut Build<'_>) -> Result<(Sites, Vec<Plan>), String
         NumericCall::plans(&a, u as u32, &ends[u], &cleans[u])
     }).collect();
     let (twins, index, layouts) = (a.twins, a.index, a.layouts);
-    for (n, f) in &bodies {
+    for (n, f) in &mut bodies {
         // Only ordinary bodies may call a leaf with a private undo
         // frame. Its extra parameter is absent from the external ABI.
-        if !checks[*n as usize].logs_stores { build.module.declare_local(TWIN + n, &f.sig)?; }
+        if !checks[*n as usize].logs_stores { build.module.declare_scalar(TWIN + *n, f)?; }
     }
     for (n, f) in &bodies {
         let logged = checks[*n as usize].logs_stores;
@@ -2501,10 +2531,14 @@ impl Numbers<'_, '_> {
 
     pub fn invert(&mut self, src: u32, input: Kind, kind: Kind) -> Result<Value, String> {
         let value = self.get(src, input.ty().ok_or("complement without a numeric operand")?);
-        let bits = self.bit_operand((value, input), kind);
+        Ok(self.invert_value((value, input), kind))
+    }
+
+    pub fn invert_value(&mut self, input: (Value, Kind), kind: Kind) -> Value {
+        let bits = self.bit_operand(input, kind);
         let mask = self.b.iconst(if kind == Kind::Int { Type::I64 } else { Type::I32 }, -1);
         let result = self.b.binary(Bin::Bxor, bits, mask);
-        Ok(self.bit_result(kind, result, false))
+        self.bit_result(kind, result, false)
     }
 
     pub fn step(&mut self, src: u32, kind: Kind, by: i32) -> Result<Value, String> {
@@ -2779,6 +2813,20 @@ fn lower_returning(
         Some(l.b.icmp(IntCC::Sle, depth, zero))
     };
     let mut spans = BTreeMap::new();
+    let mut sequences = BTreeMap::new();
+    for (input, read) in flow.inputs.order.iter().enumerate() {
+        if matches!(read, inputs::Read::Capture { child: Some(_), .. }) { continue; }
+        let Kind::Sequence(index) = read.kind() else { continue };
+        let sites: BTreeSet<_> = flow.states.iter().filter_map(|(&pc, regs)| {
+            let Op::GetField { on, .. } = p.code[pc].op else { return None };
+            if regs.get(&(on as u32)) != Some(&Kind::Sequence(index)) { return None; }
+            Some(build.as_deref_mut().map_or(0, |b| b.field_site(key.unit, pc)))
+        }).collect();
+        let ctx = ctx.ok_or("no frame for a sequence")?;
+        let sites = sites.into_iter().collect::<Vec<_>>();
+        let span = super::body::typed::Span::sequence(l.b, ctx, inputs[input], &sites, bail);
+        sequences.insert(index, span);
+    }
     let repeated = flow.repeated_views(p, key);
     if repeated.is_empty() {
         match spent {
@@ -3001,7 +3049,10 @@ fn lower_returning(
                     let view = l.get(*on, Type::I64);
                     let k = kind(&regs, *at)?;
                     let index = l.get(*at, k.ty().ok_or("invalid numeric index")?);
-                    if regs[on] == Kind::Borrowed {
+                    if let Kind::Sequence(i) = regs[on] {
+                        let x = sequences[&i].read_sequence(l.b, (index, k), l.bail);
+                        l.set(*value, x, Type::F64);
+                    } else if regs[on] == Kind::Borrowed {
                         let view = borrowed::view(l.b, view, l.bail);
                         let result = a.item_kind(key.unit, pc, *value, &regs);
                         if matches!(result, Kind::Bool | Kind::Num) {
@@ -3039,6 +3090,11 @@ fn lower_returning(
                     let expected = l.b.iconst(Type::I64, (Intrinsic::MapGet as u64 | abi::NATIVE_METHOD) as i64);
                     let same = l.b.icmp(IntCC::Eq, actual, expected);
                     l.b.guard(same, l.bail);
+                }
+                Act::Lookup { dst, on, .. } if matches!(regs.get(on), Some(Kind::Sequence(_))) => {
+                    let Kind::Sequence(i) = regs[on] else { unreachable!() };
+                    let n = sequences[&i].length(l.b);
+                    l.set(*dst, n, Type::F64);
                 }
                 Act::Lookup { dst, on, .. } if regs.get(on) == Some(&Kind::Borrowed)
                     && key.args.contains(&Some(Kind::KeyWord)) && a.named_read(l.rules) => {
@@ -3839,6 +3895,67 @@ mod tests {
     }
 
     #[test]
+    fn a_sequence_uses_the_current_backing_and_the_actual_length_binding() {
+        use lumen_codegen::interp::Env;
+        use std::mem::offset_of;
+        for (static_slot, global) in [(false, false), (true, false), (false, true)] {
+            let mut b = ir::Builder::new("pick", 1);
+            let (on, alias, len, x) = (b.reg(), b.reg(), b.reg(), b.reg());
+            if global {
+                b.get_global(on, "items");
+            } else if static_slot {
+                b.emit(Op::GetStatic { dst: on, index: 0, unset: true, once: true });
+            } else {
+                b.function().captures = 1;
+                b.function().captured.push(ir::Captured { name: "items".into(), cell: false });
+                b.emit(Op::GetCapture { dst: on, index: 0 });
+            }
+            if global { b.get_global(alias, "items"); } else { b.copy(alias, on); }
+            b.get_field(len, on, "size");
+            b.emit(Op::GetIndex { dst: x, on: alias, key: 0 });
+            b.binary(x, ir::Arith::Add, x, len);
+            b.ret([x]);
+            let mut m = ir::Module {
+                rules: Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::BYTES, abi::NumberFormat::Plain).with(Rules::DOUBLE_NUMBERS),
+                init: vec![0], functions: vec![b.finish().unwrap()], ..Default::default()
+            };
+            if static_slot { m.statics = 1; }
+            for kind in [abi::ON_LIST, abi::ON_TYPED] { m.library.properties.push((kind, "size".into(), Intrinsic::Length)); }
+            let flows = [Flow::of(&m.functions[0]).unwrap()];
+            let mut a = Analysis::new(&m, &flows, &infer::module(&m));
+            let key = Key { unit: 0, project: true, args: vec![Some(Kind::Num)] };
+            let flow = a.flow(0, Some(&key)).unwrap();
+            let index = if static_slot { ir::STATIC as u32 } else { 0 };
+            if global {
+                assert_eq!(flow.inputs.order, [inputs::Read::Global { pc: 1 }]);
+                assert_eq!(flow.inputs.at[&0].1, flow.inputs.at[&1].1);
+            } else {
+                assert_eq!(flow.inputs.order[0].kind(), Kind::Sequence(u64::from(index)));
+            }
+            let (f, _) = lower(&mut a, &key, Kind::Num, &flow, None).unwrap();
+            lumen_codegen::verify::verify(&f).unwrap();
+            let mut env = BufferEnv { mem: vec![0; 1024] };
+            let args = [2, 0, 0.0_f64.to_bits(), 64];
+            env.store(64, 4, u64::from(abi::REF));
+            env.store(64 + u64::from(abi::BITS_OFFSET), 8, 128);
+            env.store(128 + abi::VIEW_OFFSET as u64, 8, 256);
+            env.store(256 + offset_of!(abi::Direct, shape) as u64, 8, abi::library_shape(abi::LIST, true, false) as u64);
+            for (data, n, value) in [(640, 1, 41.5_f64), (768, 2, -3.0)] {
+                env.store(256 + offset_of!(abi::Direct, count) as u64, 4, n + 1);
+                env.store(256 + offset_of!(abi::Direct, readable) as u64, 4, n);
+                env.store(256 + offset_of!(abi::Direct, data) as u64, 8, data);
+                env.store(data, 4, u64::from(abi::NUM));
+                env.store(data + u64::from(abi::BITS_OFFSET), 8, value.to_bits());
+                assert_eq!(run(&f, &mut env, &args).unwrap(), [0, (value + n as f64).to_bits()]);
+                env.store(data, 4, u64::from(abi::HOLE));
+                assert_eq!(run(&f, &mut env, &args).unwrap()[0], 1);
+            }
+            m.library.properties.pop();
+            assert!(!matches!(inputs::records(&m, &m.functions[0]).get(&index), Some(Kind::Sequence(_))));
+        }
+    }
+
+    #[test]
     fn immutable_captures_project_the_current_value_without_dereferencing_it() {
         let mut b = ir::Builder::new("offset", 1);
         b.function().captures = 1;
@@ -4561,6 +4678,30 @@ mod tests {
                 assert_eq!(run(&f, &mut env, &[3, 0, 0]).unwrap(), [0, u64::from(value)]);
             }
         }
+    }
+
+    #[test]
+    fn an_unused_formal_does_not_restrict_a_numeric_entry() {
+        let mut b = ir::Builder::new("combine", 3);
+        let result = b.reg();
+        b.binary(result, ir::Arith::Add, 0, 2);
+        b.ret([result]);
+        let m = ir::Module { functions: vec![b.finish().unwrap()], rules: Rules::DOUBLE_NUMBERS, ..Default::default() };
+        let flows = [Flow::of(&m.functions[0]).unwrap()];
+        let mut a = Analysis::new(&m, &flows, &infer::module(&m));
+        let (key, from) = a.entry(0, true, Some(Kind::Num)).unwrap();
+        assert_eq!(key.args, [Some(Kind::Num), None, Some(Kind::Num)]);
+        assert_eq!(from, [0, 1, 2]);
+        for ignored in [Kind::Bool, Kind::Packed, Kind::Nil] {
+            let regs = Regs::from([(1, ignored)]);
+            assert_eq!(a.key(m.rules, 0, &regs, &from, None, Some(Kind::Num)).unwrap().0, key);
+        }
+        let flow = a.flow(0, Some(&key)).unwrap();
+        let (f, _) = lower(&mut a, &key, Kind::Num, &flow, None).unwrap();
+        lumen_codegen::verify::verify(&f).unwrap();
+        assert_eq!(f.sig.params, [Type::I32, Type::F64, Type::F64]);
+        let mut env = BufferEnv { mem: vec![] };
+        assert_eq!(run(&f, &mut env, &[5, 1.0_f64.to_bits(), 2.5_f64.to_bits()]).unwrap(), [0, 3.5_f64.to_bits()]);
     }
 
     #[test]
