@@ -1,0 +1,8 @@
+1|56320|true|true|8|true
+{"1":7,"2":6,"abcd":3,"abc":5,"nested":[{"abc":1},{"abc":2}]}
+{"abc":1,"a\nb":"\ud800","c":0,"__proto__":9}
+15
+SyntaxError
+SyntaxError
+SyntaxError
+SyntaxError

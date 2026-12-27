@@ -298,6 +298,7 @@ pub mod _json {
                 base: (start, idx as usize),
             },
             memo: HashMap::new(),
+            previous: core::KeyCache::default(),
             depth: 0,
         };
         let v = p.value(&mut sink)?;
@@ -319,6 +320,7 @@ pub mod _json {
         int: Option<Value>,
         /// Equal keys share one string object within a call.
         memo: HashMap<Cow<'a, str>, Value>,
+        previous: core::KeyCache<'a, Value>,
         depth: usize,
     }
 
@@ -388,6 +390,10 @@ pub mod _json {
             } else {
                 Members::Pairs(Vec::new())
             })
+        }
+
+        fn quoted_key(&mut self, p: &mut core::Parser<'a>, index: usize) -> R<Value> {
+            p.cached_key(self, index, |s| &mut s.previous)
         }
 
         fn key(&mut self, s: core::Str<'a>) -> R<Value> {

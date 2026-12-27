@@ -5,7 +5,7 @@ use lumen_common::json;
 use std::borrow::Cow;
 
 pub(super) fn parse_module_default(i:&mut Interp,text:&str)->Result<Value,Value> {
-    json::Parser::new(text,PARSE).document(&mut JsSink::new(i,text))
+    document(i, text, PARSE)
 }
 
 pub(super) fn install_json(it: &mut Interp) {
@@ -104,13 +104,12 @@ pub(super) fn install_json(it: &mut Interp) {
         crate::bytecode::reflect::caller_transparent(i);
         let text = ab(i.to_string(&arg(args, 0)))?;
         let reviver = arg(args, 1);
-        let mut parser = json::Parser::new(&text, PARSE);
         if !reviver.is_callable() {
-            return parser.document(&mut JsSink::new(i, &text));
+            return document(i, &text, PARSE);
         }
         // A callable reviver walks the result via InternalizeJSONProperty from a `{ "": v }` root,
         // recording primitive source spans for its `context` argument.
-        let (v, record) = parser.document(&mut RecordSink { i, src: &text })?;
+        let (v, record) = json::Parser::new(&text, PARSE).document(&mut RecordSink { i, src: &text })?;
         let root = i.new_object();
         set_data(&root, "", v);
         let mut reviver = crate::bytecode::PreparedCall::new(i, reviver, Value::Undefined);
@@ -808,12 +807,22 @@ impl<'a> json::Sink<'a> for JsSink<'_, 'a> {
 
 /// What a large literal of constants in a program makes (see `Expr::Data`).
 pub(crate) fn literal(i: &mut Interp, text: &str) -> Result<Value, Value> {
-    let js = JsSink::new(i, text);
+    document(i, text, json::Options::LITERAL)
+}
+
+fn document(i: &mut Interp, text: &str, options: json::Options) -> Result<Value, Value> {
+    let mut js = JsSink::new(i, text);
+    let mut parser = json::Parser::new(text, options);
+    // Small inputs rarely repay building a template and name table.
+    if !options.literal && text.len() < 128 {
+        return parser.document(&mut js);
+    }
     let mut sink = LiteralSink {
         js, keys: Default::default(), names: Vec::new(), values: Vec::new(),
-        last: Rc::default(), templates: Default::default(),
+        last: Rc::default(), templates: Default::default(), previous: Default::default(),
+        program: options.literal,
     };
-    json::Parser::new(text, json::Options::LITERAL).document(&mut sink)
+    parser.document(&mut sink)
 }
 
 /// The keys of objects, and the shape they share once the first is made.
@@ -823,11 +832,12 @@ struct Alike {
     props: std::cell::OnceCell<crate::value::Props>,
 }
 
-/// [`JsSink`] for a literal of the program. Its objects are made as those of other literals are,
-/// from a template with room for all their fields, and its short strings are shared.
+/// Objects built from templates with room for all their fields. Only
+/// constants in the program may intern strings beyond the current document.
 struct LiteralSink<'i, 'a> {
     js: JsSink<'i, 'a>,
-    /// Only literal templates compare names by identity.
+    program: bool,
+    previous: json::KeyCache<'a, Rc<str>>,
     keys: crate::fasthash::FastMap<&'a str, Rc<str>>,
     /// The keys and values of the objects and arrays being read, the innermost ones last.
     names: Vec<Rc<str>>,
@@ -841,13 +851,15 @@ impl LiteralSink<'_, '_> {
     fn alike(&mut self, from: usize) -> Option<Rc<Alike>> {
         const MOST: usize = 16;
         let names = &self.names[from..];
+        if names.is_empty() || names.len() > MOST { return None; }
         if names.len() == self.last.keys.len() && names.iter().zip(&self.last.keys).all(|(a, b)| Rc::ptr_eq(a, b)) {
-            return Some(self.last.clone()).filter(|_| !names.is_empty());
+            return Some(self.last.clone());
         }
         if !self.templates.contains_key(names) {
+            if !self.program && self.templates.len() >= 32 { return None; }
             let index = |name: &str| !name.is_empty() && name.bytes().all(|c| c.is_ascii_digit());
             let plain = |(k, name): (usize, &Rc<str>)| !index(name) && !names[..k].contains(name);
-            if names.is_empty() || names.len() > MOST || !names.iter().enumerate().all(plain) {
+            if !names.iter().enumerate().all(plain) {
                 return None;
             }
             let alike = Alike { keys: names.into(), ..Alike::default() };
@@ -882,7 +894,7 @@ impl<'a> json::Sink<'a> for LiteralSink<'_, 'a> {
         self.js.number(n)
     }
     fn string(&mut self, s: json::Str<'a>) -> Result<Value, Value> {
-        Ok(self.js.i.program_text(&js_text(s)))
+        if self.program { Ok(self.js.i.program_text(&js_text(s))) } else { self.js.string(s) }
     }
     fn constant(&mut self, c: json::Constant) -> Result<Value, Value> {
         self.js.constant(c)
@@ -890,8 +902,12 @@ impl<'a> json::Sink<'a> for LiteralSink<'_, 'a> {
     fn object(&mut self) -> Result<Self::Object, Value> {
         Ok((self.names.len(), self.values.len()))
     }
+    fn quoted_key(&mut self, p: &mut json::Parser<'a>, index: usize) -> Result<Rc<str>, Value> {
+        p.cached_key(self, index, |s| &mut s.previous)
+    }
     fn key(&mut self, s: json::Str<'a>) -> Result<Rc<str>, Value> {
         Ok(match self.js.key(s)? {
+            Cow::Borrowed(raw) if !self.program && self.keys.len() >= 128 => Rc::from(raw),
             Cow::Borrowed(raw) => self.keys.entry(raw).or_insert_with(|| Rc::from(raw)).clone(),
             Cow::Owned(o) => Rc::from(o),
         })
@@ -922,8 +938,7 @@ impl<'a> json::Sink<'a> for LiteralSink<'_, 'a> {
         Ok(())
     }
     fn end_array(&mut self, from: usize) -> Result<Value, Value> {
-        let items = self.values.drain(from..).collect();
-        self.js.end_array(items)
+        Ok(self.js.i.make_array_iter(self.values.drain(from..)))
     }
 }
 

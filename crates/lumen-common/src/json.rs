@@ -350,6 +350,14 @@ impl Constant {
     }
 }
 
+/// Previous double-quoted keys by field position, local to one document.
+/// Only sinks that may reuse the same key value opt in.
+pub struct KeyCache<'a, K>(Vec<(&'a str, K)>);
+
+impl<K> Default for KeyCache<'_, K> {
+    fn default() -> Self { Self(Vec::new()) }
+}
+
 /// Builds the values a [`Parser`] reads. `'a` is the source's lifetime.
 pub trait Sink<'a> {
     type Value;
@@ -374,6 +382,13 @@ pub trait Sink<'a> {
 
     fn object(&mut self) -> Result<Self::Object, Self::Error>;
     fn key(&mut self, s: Str<'a>) -> Result<Self::Key, Self::Error>;
+    /// The parser is just past the opening quote. A sink with a per-document
+    /// [`KeyCache`] can use [`Parser::cached_key`] here.
+    #[inline]
+    fn quoted_key(&mut self, parser: &mut Parser<'a>, _index: usize) -> Result<Self::Key, Self::Error> {
+        let s = parser.string_body().map_err(|e| self.error(e))?;
+        self.key(s)
+    }
     fn member(
         &mut self,
         obj: &mut Self::Object,
@@ -542,23 +557,52 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// Match the next expected spelling, including the closing quote. Only
+    /// complete, previously validated literals can bypass decoding and interning.
+    pub fn cached_key<S: Sink<'a>>(
+        &mut self, sink: &mut S, index: usize, cache: impl Fn(&mut S) -> &mut KeyCache<'a, S::Key>,
+    ) -> Result<S::Key, S::Error> where S::Key: Clone {
+        let start = self.pos;
+        if let Some((raw, key)) = cache(sink).0.get(index) {
+            if self.b[start..].starts_with(raw.as_bytes()) {
+                self.pos += raw.len();
+                return Ok(key.clone());
+            }
+        }
+        let s = self.string_body().map_err(|e| sink.error(e))?;
+        let key = sink.key(s)?;
+        if index < 16 && self.pos - start <= 128 {
+            let keys = &mut cache(sink).0;
+            let entry = (&self.src[start..self.pos], key.clone());
+            if index == keys.len() {
+                keys.push(entry);
+            } else if index < keys.len() {
+                keys[index] = entry;
+            }
+        }
+        Ok(key)
+    }
+
     fn object<S: Sink<'a>>(&mut self, sink: &mut S) -> Result<S::Value, S::Error> {
         self.pos += 1;
         let mut obj = sink.object()?;
         self.space(sink)?;
         if self.peek() != Some(b'}') {
+            let mut index = 0;
             loop {
-                let k = match self.peek() {
+                let key = match self.peek() {
                     Some(b'"') => {
                         self.pos += 1;
-                        self.string_body()
+                        sink.quoted_key(self, index)?
                     }
-                    Some(b'\'') if self.opts.literal => self.single_quoted(),
-                    Some(_) if self.opts.literal => self.bare_key(),
+                    Some(c) if self.opts.literal => {
+                        let k = if c == b'\'' { self.single_quoted() } else { self.bare_key() };
+                        let k = k.map_err(|e| sink.error(e))?;
+                        sink.key(k)?
+                    }
                     _ => return Err(self.fail(sink, ErrorKind::ExpectingKey, self.pos)),
                 };
-                let k = k.map_err(|e| sink.error(e))?;
-                let key = sink.key(k)?;
+                index += 1;
                 self.space(sink)?;
                 if self.peek() != Some(b':') {
                     return Err(self.fail(sink, ErrorKind::ExpectingColon, self.pos));
