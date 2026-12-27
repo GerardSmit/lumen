@@ -2680,6 +2680,23 @@ mod plain_tests {
     }
 
     #[test]
+    fn a_length_failure_restores_the_dying_copy_of_the_accumulator() {
+        super::super::image::tests::with_rules_budget(rules().with(Rules::IMPOSSIBLE_SIZES_THROW), 64, 2, |ctx| {
+            let original = "a".repeat(ctx.text_budget() - 3);
+            let mut words = [ctx.new_text(&original).unwrap(), Value::NIL, Value::int(42), ctx.new_text("!!").unwrap()];
+            // SAFETY: all four registers are live throughout the join.
+            let r = unsafe { Regs::new(words.as_mut_ptr().cast()) };
+            r.set(1, r.get(0));
+            let before = r.word(0);
+            assert!(matches!(ctx.concat_quick(&r, 1, 3, Some(0)), Some(Err(EXCEPTION))));
+            assert_eq!(r.word(0), before);
+            assert_eq!(r.word(1), before);
+            r.set(0, Value::NIL);
+            assert_eq!(shown(ctx, &r.get(1)), original);
+        });
+    }
+
+    #[test]
     fn appended_halves_of_a_pair_are_left_to_the_general_join() {
         with_names(rules(), &[], |ctx| {
             let pair = ctx.new_text("\u{1f642}").unwrap();
