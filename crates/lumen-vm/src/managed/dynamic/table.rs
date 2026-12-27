@@ -1349,18 +1349,49 @@ pub fn receiver_kind(v: &Value) -> Option<u8> {
 mod tests {
     use super::*;
 
+    use crate::managed::dynamic::image::tests::with_module;
+
+    struct Seen(Vec<(u8, usize, usize)>);
+    impl Visitor<Payload> for Seen {
+        fn strong(&mut self, t: &GcBox<Payload>) { self.0.push((b'S', t as *const _ as usize, 0)); }
+        fn weak(&mut self, t: &GcBox<Payload>) { self.0.push((b'W', t as *const _ as usize, 0)); }
+        fn guarded(&mut self, t: &GcBox<Payload>, g: &GcBox<Payload>) {
+            self.0.push((b'G', t as *const _ as usize, g as *const _ as usize));
+        }
+        fn reach(&mut self, _: &GcBox<Payload>) { panic!("table edges are counted"); }
+    }
+
+    #[test]
+    fn a_large_snapshot_resumes_at_either_half_of_a_pair() {
+        with_module(|ctx| {
+            let key = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let value = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let targets = [&key, &value].map(|v| v.payload().unwrap() as *const _ as usize);
+            let mut cursor = Cursor::Pairs { items: alloc::vec![(key, value); 200_000], next: 0 };
+            let mut seen = Seen(Vec::new());
+            let mut from = 0;
+            loop {
+                let resume = cursor.trace(from, 31, &mut seen);
+                let end = (from + 31).min(400_000);
+                assert_eq!(seen.0.len(), end - from);
+                for (i, &edge) in seen.0.iter().enumerate() {
+                    assert_eq!(edge, (b'S', targets[(from + i) % 2], 0));
+                }
+                seen.0.clear();
+                assert_eq!(resume, (end < 400_000).then_some(end));
+                if resume.is_none() { break; }
+                from = end;
+            }
+            // A cursor can be consumed or replaced between slices.
+            if let Cursor::Pairs { items, .. } = &mut cursor { items.truncate(1); }
+            assert_eq!(cursor.trace(1, 0, &mut seen), Some(1));
+            assert_eq!(cursor.trace(from, 31, &mut seen), None);
+            assert!(seen.0.is_empty());
+        });
+    }
+
     #[test]
     fn full_and_resumed_table_traces_visit_the_same_edges() {
-        use crate::managed::dynamic::image::tests::with_module;
-        struct Seen(Vec<(u8, usize, usize)>);
-        impl Visitor<Payload> for Seen {
-            fn strong(&mut self, t: &GcBox<Payload>) { self.0.push((b'S', t as *const _ as usize, 0)); }
-            fn weak(&mut self, t: &GcBox<Payload>) { self.0.push((b'W', t as *const _ as usize, 0)); }
-            fn guarded(&mut self, t: &GcBox<Payload>, g: &GcBox<Payload>) {
-                self.0.push((b'G', t as *const _ as usize, g as *const _ as usize));
-            }
-            fn reach(&mut self, _: &GcBox<Payload>) { panic!("table edges are counted"); }
-        }
         with_module(|ctx| {
             // Inline and reference-counted text buffers are not GC
             // payloads. Each expected edge must have a distinct GC box.

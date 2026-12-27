@@ -77,7 +77,13 @@ impl Cursor {
             Self::Filtered { function, source } => ([Some(function), Some(source), None, None], &[]),
             Self::Zipped { sources } => ([None; 4], sources.as_slice()),
             Self::Buffer { items, .. } => ([None; 4], items.as_slice()),
-            Self::Pairs { items, .. } => return trace(items.iter().flat_map(|(k, v)| [k, v]), from, limit, visitor),
+            Self::Pairs { items, .. } => {
+                // A page can start at the value of a pair. Seek before
+                // flattening so later pages never walk earlier entries.
+                let tail = items.get(from / 2..)?;
+                return trace(tail.iter().flat_map(|(k, v)| [k, v]), from % 2, limit, visitor)
+                    .map(|next| from / 2 * 2 + next);
+            }
             #[cfg(feature = "aot-regex")]
             Self::Matches(matches) => {
                 let [regex, text] = matches.owners();
