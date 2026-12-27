@@ -97,6 +97,14 @@ impl RecordKind for Parked {
     unsafe fn words(&self, _: *mut u8, _: &[u64], _: u32) -> u64 { unreachable!("made only at a point") }
 }
 
+/// The global `name` once a script has run.
+#[cfg(test)]
+fn global_after(engine: &mut crate::Engine, source: &str, name: &str) -> Value {
+    assert!(matches!(engine.eval(source, false), Ok(crate::Completion::Value(_))));
+    let value = engine.interp.global.borrow().props.get(name).unwrap().value();
+    value
+}
+
 /// Warm up in bytecode, then request the whole method synchronously. An
 /// interpreter comparison by itself would miss a loop that always fell back.
 #[cfg(all(test, any(target_arch = "aarch64", target_arch = "x86_64")))]
@@ -114,17 +122,16 @@ fn a_private_loop_finishes_without_parking_a_frame() {
             return s;
         }
         for (let i = 0; i < 12; ++i) total(i);
-        total
     "#;
-    let f = engine.eval_value(source).unwrap().ok().unwrap();
+    let f = global_after(&mut engine, source, "total");
     let body = super::body_of(f.as_obj().unwrap()).unwrap();
     let p = &body.proto;
     engine.set_jit_mode(crate::JitMode::Eager);
     p.request_native();
     STARTED.set(0);
     REBUILT.set(0);
-    let result = engine.eval_value("total(14)").unwrap().ok().unwrap();
-    assert!(matches!(result, Value::Num(n) if n == 26.0));
+    let result = engine.eval("total(14)", false).unwrap();
+    assert!(matches!(result, crate::Completion::Value(text) if text == "26"));
     if p.jit.has_code() {
         assert_eq!(STARTED.get(), 1);
         assert_eq!(REBUILT.get(), 0);
@@ -137,7 +144,7 @@ fn private_start_checks_the_actual_call_and_saved_method() {
     engine.set_tier(crate::bytecode::Tier::Bytecode);
     engine.set_tier_threshold(0);
     engine.set_jit_mode(crate::JitMode::Disabled);
-    let f = engine.eval_value("function* values() { yield 1; } values().next(); values").unwrap().ok().unwrap();
+    let f = global_after(&mut engine, "function* values() { yield 1; } values().next();", "values");
     let body = super::body_of(f.as_obj().unwrap()).unwrap();
     let expected = std::rc::Rc::as_ptr(&body.proto).cast::<u8>();
     let (_, next) = plan(&engine.interp, &body.proto).unwrap();
@@ -163,8 +170,8 @@ fn restored_yield_receives_the_next_argument_without_running_the_prefix() {
     engine.set_tier(Tier::Bytecode);
     engine.set_tier_threshold(0);
     engine.set_jit_mode(crate::JitMode::Disabled);
-    let source = "function* f() { const sent = yield 3; yield sent; return 34; } f().next(); f";
-    let f = engine.eval_value(source).unwrap().ok().unwrap();
+    let source = "function* f() { const sent = yield 3; yield sent; return 34; } f().next();";
+    let f = global_after(&mut engine, source, "f");
     let body = super::body_of(f.as_obj().unwrap()).unwrap();
     let p = &body.proto;
     let (_, next) = plan(&engine.interp, p).unwrap();
