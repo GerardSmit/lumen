@@ -97,7 +97,8 @@ pub(super) fn find(m: &Module, f: &Function, types: &Types, ends: &Ends) -> Vec<
         let mut adds = vec![pc];
         while adds.len() + 1 < MOST_PARTS {
             let last = adds[adds.len() - 1];
-            let Some(at) = sum(last).and_then(|(dst, ..)| next(last, dst)) else { break };
+            // The chain that has the next one was found from an earlier start, and begins with this sum.
+            let Some(at) = sum(last).and_then(|(dst, ..)| next(last, dst)).filter(|at| !taken.contains(at)) else { break };
             adds.push(at);
         }
         // The operand of the last one has no instruction that could load it.
@@ -232,6 +233,27 @@ mod tests {
             Op::Copy { dst: kept, src: slash }, Op::Copy { dst: kept + 1, src: 0 }, Op::Const { dst: slash, value: Const::text("-") },
             Op::Concat { dst: sum, parts: vec![0, kept, kept + 1, slash] }, Op::Return { values: [sum].into() },
         ]);
+    }
+
+    #[test]
+    fn an_addition_belongs_to_one_chain_whatever_start_leads_to_it() {
+        // The left operands of the first additions are other values by the end, so only the last two join. The
+        // second addition leads to them as well as the first.
+        let ops = joined(|b| {
+            let r = b.regs(5);
+            b.constant(r, Const::text("a"));
+            add(b, r + 1, r, 0);
+            b.constant(r, Const::text("b"));
+            add(b, r + 2, r + 1, r);
+            b.constant(r + 1, Const::text("c"));
+            add(b, r + 3, r + 2, r + 1);
+            add(b, r + 4, r + 3, 2);
+            b.ret([r + 4]);
+        });
+        assert_eq!(parts(&ops), [3]);
+        let mut made = false;
+        for op in &ops { op.visit(&mut |r, writes| made |= writes && r == 7); }
+        assert!(made, "{ops:?}");
     }
 
     #[test]

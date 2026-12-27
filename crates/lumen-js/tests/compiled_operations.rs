@@ -48,6 +48,13 @@ fn library_intrinsics() {
     check("library_intrinsics", program, include_str!("fixtures/compiled/library_intrinsics.txt"));
 }
 
+/// The program is also one of those that are compiled ahead of time.
+#[test]
+fn texts_joined_twice() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/texts_joined_twice.js");
+    check("texts_joined_twice", program, include_str!("fixtures/compiled/texts_joined_twice.txt"));
+}
+
 #[test]
 fn date_entries() {
     let program = include_str!("../../../examples/console-gc/programs/javascript/date_entries.js");
