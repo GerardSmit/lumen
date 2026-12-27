@@ -1,0 +1,3 @@
+function (x) { /* π */ return n + x; }
+function (x) { /* π */ return n + x; }
+function (x) { /* π */ return n + x; }

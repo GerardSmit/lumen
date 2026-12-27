@@ -3,6 +3,7 @@
 //! and actual argument tags are checked here, after the property lookup.
 use super::bits;
 use super::program::{Build, Refs};
+use super::regions::load_length;
 use super::twin::{Kind, Regs};
 use crate::aot_abi::{self, dynamic::{self as abi, Intrinsic, Rules}};
 use crate::bytecode::{jit::{emit, translate::math_inline}, MathOp};
@@ -232,11 +233,8 @@ fn list_pop(b: &mut FunctionBuilder<'_>, callee: Value, c: Value) {
     let stride = b.iconst(Type::I64, i64::from(abi::WORD_BYTES));
     let on = b.binary(Bin::Isub, callee, stride);
     let view = borrowed::view(b, on, slow);
-    let storage = borrowed::list_storage(b, view, slow);
+    let (storage, n, current) = borrowed::list_bounds(b, view, slow);
     let zero = b.iconst(Type::I64, 0);
-    let n = b.load(MemKind::I64, storage, abi::LIST_LENGTH_OFFSET);
-    let readable = b.load(MemKind::I64U32, view, offset_of!(abi::Direct, readable) as i32);
-    let current = b.icmp(IntCC::Eq, n, readable);
     let some = b.icmp(IntCC::Ne, n, zero);
     let ok = b.binary(Bin::Band, current, some);
     b.guard(ok, slow);
@@ -266,7 +264,6 @@ fn list_pop(b: &mut FunctionBuilder<'_>, callee: Value, c: Value) {
 fn list_push(b: &mut FunctionBuilder<'_>, callee: Value, c: Value, tag: Value, rules: Rules) {
     use super::body::{borrowed, words};
     use crate::bytecode::jit::emit;
-    use std::mem::offset_of;
     let slow = b.create_block();
     let c = convention(b, c);
     let ignore = b.iconst(Type::I32, i64::from(abi::RECEIVER | 1));
@@ -284,12 +281,9 @@ fn list_push(b: &mut FunctionBuilder<'_>, callee: Value, c: Value, tag: Value, r
     let stride = b.iconst(Type::I64, i64::from(abi::WORD_BYTES));
     let on = b.binary(Bin::Isub, callee, stride);
     let view = borrowed::view(b, on, slow);
-    let storage = borrowed::list_storage(b, view, slow);
+    let (storage, n, current) = borrowed::list_bounds(b, view, slow);
     let zero = b.iconst(Type::I64, 0);
-    let n = b.load(MemKind::I64, storage, abi::LIST_LENGTH_OFFSET);
     let cap = b.load(MemKind::I64, storage, abi::LIST_CAPACITY_OFFSET);
-    let readable = b.load(MemKind::I64U32, view, offset_of!(abi::Direct, readable) as i32);
-    let current = b.icmp(IntCC::Eq, n, readable);
     let reserved = b.icmp(IntCC::Ult, n, cap);
     let limit = b.iconst(Type::I64, i64::from(u32::MAX - 1));
     let fits = b.icmp(IntCC::Ult, n, limit);
@@ -441,7 +435,7 @@ pub(super) fn checked_unit(
     let valid = b.binary(Bin::Band, counted, ordinary);
     b.guard(valid, slow);
 
-    let len = b.load(MemKind::I64U32, buffer, LEN_OFFSET as i32);
+    let len = load_length(b, MemKind::I64U32, buffer, LEN_OFFSET as i32);
     let inside = b.icmp(IntCC::Ult, pos, len);
     let cap = b.load(MemKind::I32, buffer, CAP_OFFSET as i32);
     let needed = if rules.units() == aot_abi::BYTES { 0 } else { ASCII_HINT };
@@ -1192,6 +1186,7 @@ mod tests {
             b.ret(&[miss]);
             b.finish();
             lumen_codegen::verify::verify(&f).unwrap();
+            assert!(super::super::regions::length_loads(&f).is_empty());
             let check = |id, arg: u32, c: u32, header, cap, layout, bound| {
                 let mut env = BufferEnv { mem: vec![0; 512] };
                 let (view, storage, data) = (128, 256, 320);
@@ -1309,6 +1304,7 @@ mod tests {
         assert!(!check(method, abi::REF, 2, 256, shape, 2, 2));
         assert!(!check(method, abi::REF, one, 256, shape, 0, 0));
         assert!(!check(method, abi::REF, one, 256, shape, 2, 1));
+        assert!(!check(method, abi::REF, one, 256, shape, lumen_codegen::MemFlags::MAX_LENGTH + 2, 2));
         assert!(!check(method, abi::REF, one, 0, shape, 2, 2));
         assert!(!check(method, abi::REF, one, 256, abi::library_shape(abi::TUPLE, true, false), 2, 2));
         assert!(!check(method ^ abi::NATIVE_METHOD, abi::REF, one, 256, shape, 2, 2));
@@ -1341,6 +1337,7 @@ mod tests {
             b.ret(&[miss]);
             b.finish();
             lumen_codegen::verify::verify(&f).unwrap();
+            assert_eq!(super::super::regions::length_loads(&f), [(MemKind::I64U32, LEN_OFFSET as i32)]);
             let check = |callee: u64, c: u32, receiver: u32, aux: u32, cap: u32, index: Word| {
                 let mut env = BufferEnv { mem: vec![0; 112] };
                 let base = u64::from(abi::WORD_BYTES);

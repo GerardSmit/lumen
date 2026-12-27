@@ -259,15 +259,20 @@ fn record(b: &mut FunctionBuilder<'_>, ctx: Value, fields: borrowed::Fields, nam
 
 /// [`record`] of a shape, or of what has an address in its place, with `bit` in the key.
 pub(in super::super) fn probe(b: &mut FunctionBuilder<'_>, ctx: Value, shape: Value, name: Value, bit: u64, miss: Block) -> (Value, Value) {
-    let field = |offset: usize| offset as i32;
     let stack = b.load(MemKind::I64, ctx, 0);
+    let rules = b.load(MemKind::I64, stack, offset_of!(abi::CallStack, rules) as i32);
+    (stack, probe_in(b, stack, rules, shape, name, bit, miss))
+}
+
+/// At a frameless entry the stack can still name the caller's rules.
+pub(super) fn probe_in(b: &mut FunctionBuilder<'_>, stack: Value, rules: Value, shape: Value, name: Value, bit: u64, miss: Block) -> Value {
+    let field = |offset: usize| offset as i32;
     let first = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, lookups)));
     let zero = b.iconst(Type::I64, 0);
     let any = b.icmp(IntCC::Ne, first, zero);
     b.guard(any, miss);
 
     // As `Lookup::key` and `Lookup::index` have it.
-    let rules = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, rules)));
     let half = b.iconst(Type::I64, 32);
     let rules = b.binary(Bin::Ishl, rules, half);
     let name = b.convert(ConvOp::Uext, Type::I64, name);
@@ -307,19 +312,19 @@ pub(in super::super) fn probe(b: &mut FunctionBuilder<'_>, ctx: Value, shape: Va
     b.guard(hit, miss);
     b.jump(found, &[at]);
     b.switch_to_block(found);
-    (stack, record)
+    record
 }
 
 /// Go on where the record holds for tables with the prototype of `view` as the tables that were read are now.
 pub(super) fn holds(b: &mut FunctionBuilder<'_>, stack: Value, record: Value, view: Value, miss: Block) {
-    let field = |offset: usize| offset as i32;
-    let (proto, kept_proto) = (
-        b.load(MemKind::I64, view, field(offset_of!(abi::Direct, proto))),
-        b.load(MemKind::I64, record, field(offset_of!(abi::Lookup, proto))),
-    );
-    let counter = b.load(MemKind::I64, stack, field(offset_of!(abi::CallStack, changes)));
-    let now = b.load(MemKind::I32, counter, 0);
-    let then = b.load(MemKind::I32, record, field(offset_of!(abi::Lookup, changes)));
+    let proto = b.load(MemKind::I64, view, offset_of!(abi::Direct, proto) as i32);
+    let now = super::super::births::changes(b, stack);
+    holds_for(b, record, proto, now, miss);
+}
+
+pub(super) fn holds_for(b: &mut FunctionBuilder<'_>, record: Value, proto: Value, now: Value, miss: Block) {
+    let kept_proto = b.load(MemKind::I64, record, offset_of!(abi::Lookup, proto) as i32);
+    let then = b.load(MemKind::I32, record, offset_of!(abi::Lookup, changes) as i32);
     let tests = [b.icmp(IntCC::Eq, proto, kept_proto), b.icmp(IntCC::Eq, now, then)];
     let holds = emit::all(b, &tests);
     b.guard(holds, miss);
@@ -355,10 +360,7 @@ fn accessor(b: &mut FunctionBuilder<'_>, ctx: Value, object: Value, name: Value,
     let table = borrowed::object(b, object, miss);
     let fields = borrowed::fields(b, table, miss);
     let (stack, record) = record(b, ctx, fields, name, setter, miss);
-    let kind = b.load(MemKind::I32, record, field(offset_of!(abi::Lookup, kind)));
-    let wanted = b.iconst(Type::I32, i64::from(if setter { abi::LOOKUP_SETTER } else { abi::LOOKUP_GETTER }));
-    let calls = b.icmp(IntCC::Eq, kind, wanted);
-    b.guard(calls, miss);
+    accessor_kind(b, record, setter, miss);
     // Only a table has the shape of a record, so the view is that of one.
     let view = b.load(MemKind::I64, table, abi::VIEW_OFFSET as i32);
     let zero = b.iconst(Type::I64, 0);
@@ -373,6 +375,13 @@ fn accessor(b: &mut FunctionBuilder<'_>, ctx: Value, object: Value, name: Value,
     let word = b.binary(Bin::Iadd, record, offset);
     let closure = borrowed::object(b, word, miss);
     (stack, word, closure)
+}
+
+pub(super) fn accessor_kind(b: &mut FunctionBuilder<'_>, record: Value, setter: bool, miss: Block) {
+    let kind = b.load(MemKind::I32, record, offset_of!(abi::Lookup, kind) as i32);
+    let wanted = b.iconst(Type::I32, i64::from(if setter { abi::LOOKUP_SETTER } else { abi::LOOKUP_GETTER }));
+    let calls = b.icmp(IntCC::Eq, kind, wanted);
+    b.guard(calls, miss);
 }
 
 /// Go on where `closure` is a plain one of a function that takes the receiver of a call.

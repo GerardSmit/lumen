@@ -893,6 +893,8 @@ pub struct Module {
     pub sets: Vec<Rules>,
     pub constants: Vec<Value>,
     pub functions: Vec<FunctionInfo>,
+    /// Text constant and byte range per function. Empty unless the image kept source.
+    pub sources: Vec<[u32; 3]>,
     /// Sorted by kind then by constant text at open.
     pub methods: Vec<(u8, u32, u32)>,
     pub hooks: [u32; abi::HOOKS],
@@ -973,6 +975,8 @@ pub struct State {
     pub frames: RefCell<Vec<Value>>,
     /// Where numbers are spelled on their way into a text, kept to spare an allocation each.
     pub shown: RefCell<alloc::string::String>,
+    #[cfg(feature = "aot-regex")]
+    patterns: library::regex::Programs,
     /// Named arguments for the next activation of a function that takes both varargs and a
     /// named-argument map. NIL when there are none.
     pub named: RefCell<Value>,
@@ -1022,6 +1026,9 @@ pub struct State {
     pub(in crate::managed::dynamic) reads: RefCell<Vec<table::Known>>,
     /// What reads of the fields of a shape gave, at the places [`abi::Lookup::index`] gives them.
     pub(in crate::managed::dynamic) lookups: RefCell<table::Lookups>,
+    /// A position to try on a read followed by a write. No owner or
+    /// address survives the read. The store checks the current key.
+    entry_at: Cell<usize>,
     /// For maps and for sets.
     pub(in crate::managed::dynamic) unhooked: [RefCell<table::Unhooked>; 2],
     /// Likewise, whether what they inherit from has no name of the library.
@@ -1144,7 +1151,7 @@ impl Context {
         let (fresh, trigger) = self.pace.get();
         let trigger = if trigger == 0 { floor } else { trigger };
         let fresh = fresh.saturating_add(bytes);
-        if fresh < trigger || !self.collect_for_allocation() {
+        if fresh < trigger || !self.collect_for_allocation(false) {
             self.pace.set((fresh, trigger));
             return;
         }

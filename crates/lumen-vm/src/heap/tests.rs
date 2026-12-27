@@ -256,6 +256,64 @@ fn slab_budget_refuses_growth_reuses_slots_and_counts_only_successes() {
 }
 
 #[test]
+fn fresh_and_swept_runs_survive_partial_walks_at_the_chunk_limit() {
+    let heap = new_heap();
+    let slots = (CHUNK_BYTES - SLOTS_OFF) / Node::SLOT_SIZES[0];
+    let mut held = Vec::new();
+    for pass in 0..3 {
+        while held.len() < slots {
+            let n = held.len() as u32;
+            held.push(heap.try_alloc_box(Node::new(n), CHUNK_BYTES).unwrap());
+            if held.len() % 37 == 1 {
+                let mut seen = 0;
+                heap.for_each_live(|_| seen += 1);
+                assert_eq!(seen, held.len());
+                heap.trim(1);
+            }
+        }
+        assert!(matches!(heap.try_alloc_box(Node::new(0), CHUNK_BYTES), Err(SlabError::Limit)));
+        assert_eq!(heap.census()[0], (1, slots, slots, Node::SLOT_SIZES[0]));
+        let mut places: Vec<_> = held.iter().map(Gc::as_ptr).collect();
+        places.sort_unstable();
+        assert!(places.windows(2).all(|p| p[1].addr() - p[0].addr() == Node::SLOT_SIZES[0]));
+        // Keep one end and scattered pins, then reuse a completely empty chunk.
+        held.retain(|node| pass == 0 && node.borrow().tag < slots as u32 / 3 && node.borrow().tag % 5 == 0);
+        heap.trim(1);
+        assert_eq!(heap.chunk_count(), 1);
+    }
+}
+
+#[test]
+fn checking_the_spare_limit_preserves_returns_and_weak_pins() {
+    let heap = new_heap();
+    let a = heap.try_alloc_box(Node::new(1), CHUNK_BYTES).unwrap();
+    let weak = Gc::downgrade(&a);
+    let first = Gc::as_ptr(&a);
+    drop(a);
+    let b = heap.try_alloc_box(Node::new(2), CHUNK_BYTES).unwrap();
+    let second = Gc::as_ptr(&b);
+    assert_ne!(first, second);
+    drop(b);
+    // The chunk holds only the weak pin and can neither be released nor
+    // handed to another class, even under pressure.
+    heap.trim_spares(0);
+    assert_eq!(heap.chunk_count(), 1);
+    assert!(matches!(heap.try_alloc(1, CHUNK_BYTES), Err(SlabError::Limit)));
+    heap.trim_spares(1);
+    let c = heap.try_alloc_box(Node::new(3), CHUNK_BYTES).unwrap();
+    assert_ne!(Gc::as_ptr(&c), first);
+    if PROFILE != Profile::Standard || !cfg!(feature = "hosted") {
+        assert_eq!(Gc::as_ptr(&c), second);
+    }
+    drop(c);
+    drop(weak);
+    heap.trim_spares(1);
+    assert_eq!(heap.chunk_count(), 1);
+    heap.trim_spares(0);
+    assert_eq!(heap.chunk_count(), 0);
+}
+
+#[test]
 fn automatic_trimming_obeys_the_profile_across_classes() {
     let heap = new_heap();
     let a = heap.alloc_box(Node::new(1));
@@ -447,6 +505,31 @@ fn flagged_box_dropping_to_one_calls_the_hook() {
     assert!(!a.flagged());
     drop(a);
     assert_eq!(heap.live_objects(), 0);
+}
+
+#[test]
+fn a_partial_run_with_released_pages_can_be_walked_and_transferred() {
+    let source = new_heap();
+    let dest = new_heap();
+    let slots = (CHUNK_BYTES - SLOTS_OFF) / Node::SLOT_SIZES[0];
+    let mut held: Vec<_> = (0..slots * 3 / 4).map(|i| source.alloc_box(Node::new(i as u32))).collect();
+    held.truncate(3);
+    source.release_unused();
+    for i in 0..7 { held.push(source.alloc_box(Node::new(i))); }
+    let check = |heap: &Heap<Node>| {
+        let mut count = 0;
+        heap.for_each_live(|_| count += 1);
+        assert_eq!(count, held.len());
+        assert_eq!(heap.census()[0].1, held.len());
+        assert!(held.iter().all(|n| heap.owns(n)));
+    };
+    check(&source);
+    dest.absorb(&source);
+    assert_eq!(source.live_objects(), 0);
+    check(&dest);
+    drop(held);
+    dest.release_unused();
+    assert_eq!(dest.live_objects(), 0);
 }
 
 #[test]

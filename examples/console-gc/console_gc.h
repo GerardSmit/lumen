@@ -13,6 +13,13 @@ void *console_alloc(size_t size, size_t alignment);
 void console_free(void *ptr, size_t size, size_t alignment);
 void console_panic(void);
 
+/* With class-cache, an optional resize hook for uncached console_alloc
+   blocks of alignment <= sizeof(void *). Install on the sole thread before
+   any allocation. As for realloc, NULL leaves the old block intact and a
+   successful replacement preserves the common prefix and alignment.
+   Without a hook, growth uses console_alloc and console_free. */
+void lumen_console_set_realloc(void *(*resize)(void *, size_t));
+
 /* arena.c only: continue in this block once the fixed arena is full. It must
    outlive every context. */
 void lumen_arena_extend(void *start, size_t bytes);

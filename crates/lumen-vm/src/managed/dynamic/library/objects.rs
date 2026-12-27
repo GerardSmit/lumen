@@ -68,7 +68,7 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         }
         I::OwnKeys if tableless(ctx, &subject) => sequence(ctx, own_items(ctx, &subject, 1)?),
         I::OwnKeys => sequence(ctx, ctx.every_key(&subject)?.into_iter().filter(|k| !super::super::text::is_symbol(k)).collect()),
-        I::AllKeys => all_keys(ctx, &subject, &arg(args, 1)),
+        I::AllKeys => all_keys(ctx, &subject, args.get(1)),
         I::ConstructList => {
             let items = snapshot(ctx, &arg(args, 1))?;
             let target = args.get(2).filter(|t| !t.is_empty() && !t.same(&subject));
@@ -129,12 +129,7 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         I::ToObject => {
             if subject.is_empty() { return ctx.raise_with(abi::TYPE, abi::MSG_NO_OBJECT, Vec::new()); }
             if !tableless(ctx, &subject) || !is_primitive(ctx, &subject) { return Ok(subject); }
-            // Its keys can be looked for, which a bare value refuses.
-            let object = ctx.new_table(Table::new(abi::OBJECT))?;
-            if is_plain_text(&subject) {
-                ctx.t_define(&object, &ctx.new_text("length")?, int_out(ctx, ctx.text_units(&subject) as i64), false)?;
-            }
-            Ok(object)
+            ctx.new_table(Table::wrapper(arg(args, 1), subject))
         }
         I::IsClosing => Ok(Value::bool(subject.tag() == abi::HOLE)),
         I::OwnEntry => match ctx.t_own_entry(&subject, &arg(args, 1))? {
@@ -190,11 +185,7 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
             }
             Ok(object)
         }
-        I::HasOwn => {
-            let key = arg(args, 1);
-            let found = ctx.has_own(&subject, &key)?;
-            Ok(Value::bool(found || ctx.rules().has(Rules::PRIMITIVE_KEYS) && implied_key(ctx, &subject, &key)?))
-        }
+        I::HasOwn => owns(ctx, &subject, &arg(args, 1)).map(Value::bool),
         I::IsList => Ok(Value::bool(subject.table_kind() == Some(abi::LIST))),
         I::ClassIsInstance => {
             if args.is_empty() { return ctx.missing_argument(1, "value"); }
@@ -252,6 +243,9 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         }
         I::HasAttribute => Ok(Value::bool(ctx.has_attribute(&subject, &arg(args, 1))?)),
         I::DeleteAttribute => {
+            if ctx.rules().has(Rules::DELETE_RESULT) {
+                return ctx.t_delete_with(&subject, &arg(args, 1), false).map(Value::bool);
+            }
             if !ctx.remove_property(&subject, &arg(args, 1))? && ctx.rules().has(Rules::MISSING_THROWS) {
                 return ctx.raise(MISSING);
             }
@@ -351,17 +345,16 @@ fn other_items(ctx: &Context, v: &Value, mode: u32) -> Res<Vec<Value>> {
 
 /// Whether a value has an own key that no table of it holds: a position or the length of a text,
 /// the length of a list, the length or name of a function.
-fn implied_key(ctx: &Context, v: &Value, key: &Value) -> Res<bool> {
+pub(in crate::managed::dynamic) fn implied_key(ctx: &Context, v: &Value, key: &Value) -> Res<bool> {
     if v.is_empty() { return ctx.raise_with(abi::TYPE, abi::MSG_NO_OBJECT, Vec::new()); }
-    let text = is_plain_text(v);
+    if is_plain_text(v) {
+        let name = ctx.t_normal(abi::OBJECT, key)?;
+        return Ok(ctx.t_text_property(v, &name)?.is_some());
+    }
     let function = v.tag() == abi::NATIVE || v.with_function(|_| ()).is_some();
-    if !(text || function || v.table_kind() == Some(abi::LIST)) || super::super::text::is_symbol(key) { return Ok(false); }
+    if !(function || v.table_kind() == Some(abi::LIST)) || super::super::text::is_symbol(key) { return Ok(false); }
     let shown = ctx.display(key, false)?;
-    Ok(match shown.as_str() {
-        "length" => true,
-        "name" => function,
-        _ => text && shown.parse::<usize>().is_ok_and(|i| i < ctx.text_units(v) && alloc::format!("{i}") == shown),
-    })
+    Ok(shown == "length" || function && shown == "name")
 }
 
 pub(super) fn get_own(ctx: &Context, on: &Value, key: &Value) -> Res<Value> {
@@ -378,20 +371,35 @@ pub(super) fn set_own(ctx: &Context, on: &Value, key: &Value, value: Value) -> R
     Ok(Value::NIL)
 }
 
-fn all_keys(ctx: &Context, subject: &Value, marker: &Value) -> Res<Value> {
+fn owns(ctx: &Context, on: &Value, key: &Value) -> Res<bool> {
+    Ok(ctx.has_own(on, key)? || ctx.rules().has(Rules::PRIMITIVE_KEYS) && implied_key(ctx, on, key)?)
+}
+
+fn all_keys(ctx: &Context, subject: &Value, marker: Option<&Value>) -> Res<Value> {
     let mut out: Vec<Value> = Vec::new();
     let mut current = subject.clone();
     for depth in 0..4096 {
-        let hidden = depth > 0 && !marker.is_nil() && ctx.raw_get(&current, marker)?.is_some();
+        let hidden = match marker {
+            Some(key) if depth > 0 && !key.is_nil() => ctx.raw_get(&current, key)?.is_some(),
+            _ => false,
+        };
         if !hidden {
             let (names, distinct) = own_names(ctx, &current)?;
             let earlier = out.len();
-            if distinct && earlier == 0 {
+            if depth == 0 && (distinct || is_plain_text(&current) || current.read_table(|t| t.text_elements().is_some()) == Some(true)) {
                 out = names;
             } else {
-                for key in names {
+                'names: for key in names {
                     let seen = if distinct { &out[..earlier] } else { &out[..] };
                     if seen.iter().any(|k| ctx.identical(k, &key)) { continue; }
+                    // A non-enumerable descriptor shadows the name without contributing it to out.
+                    if marker.is_none() && depth > 0 {
+                        let mut nearer = subject.clone();
+                        for _ in 0..depth {
+                            if owns(ctx, &nearer, &key)? { continue 'names; }
+                            nearer = prototype(&nearer);
+                        }
+                    }
                     ctx.push(&mut out, key)?;
                 }
             }
@@ -466,12 +474,79 @@ impl Context {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::managed::dynamic::image::tests::with_names;
+    use crate::managed::dynamic::image::tests::{with_names, with_rules_budget};
 
     fn rules() -> Rules {
         Rules::new(crate::aot_abi::ZERO_BASED, crate::aot_abi::UTF16, abi::NumberFormat::Shortest)
             .with(Rules::TEXT_KEYS).with(Rules::FIELDS_ARE_KEYS).with(Rules::PROTOTYPE_FIELD).with(Rules::DOUBLE_NUMBERS)
             .with(Rules::SPARSE_LISTS).with(Rules::PRIMITIVE_KEYS)
+    }
+
+    #[test]
+    fn large_text_wrapper_uses_one_object_and_no_stored_positions() {
+        // Enough bytes for the input text, only sixteen live managed objects.
+        with_rules_budget(rules(), 16, (4 << 20) / crate::heap::CHUNK_BYTES as u32, |ctx| {
+            let before = ctx.heap.live_objects();
+            let mut input = "a".repeat(3_000_000);
+            input.push('z');
+            let text = ctx.new_text(&input).unwrap();
+            drop(input);
+            let wrapper = call(ctx, Intrinsic::ToObject, &[text]).unwrap();
+            assert_eq!(ctx.heap.live_objects(), before + 1);
+            assert_eq!(wrapper.read_table(|t| t.entries()), Some(0));
+            let last = Value::num(3_000_000.0);
+            assert_eq!(ctx.display(&ctx.get(&wrapper, &last).unwrap(), false).unwrap(), "z");
+            assert!(ctx.has_attribute(&wrapper, &last).unwrap());
+            assert!(!ctx.has_attribute(&wrapper, &Value::num(3_000_001.0)).unwrap());
+            let length = ctx.new_text("length").unwrap();
+            assert_eq!(ctx.field(&wrapper, &length).unwrap().as_num(), Some(3_000_001.0));
+            let keys = ctx.iterate_own(&wrapper, 1).unwrap();
+            assert_eq!(ctx.display(&ctx.advance(&keys).unwrap().unwrap(), false).unwrap(), "0");
+            drop(keys);
+            assert_eq!(wrapper.read_table(|t| t.entries()), Some(0));
+            drop(wrapper);
+            assert_eq!(ctx.heap.live_objects(), before);
+        });
+    }
+
+    #[test]
+    fn text_properties_are_fixed_data_even_on_the_prototype_chain() {
+        let rules = rules().with(Rules::IGNORED_WRITES).with(Rules::DELETE_RESULT);
+        with_names(rules, &["length", "0", "1", "3", "7", "tag", "01", "\0slot"], |ctx| {
+            let text = ctx.new_text("a🙂").unwrap();
+            let wrapper = call(ctx, Intrinsic::ToObject, &[text.clone()]).unwrap();
+            ctx.set_field(&wrapper, ctx.constant(7), text.clone()).unwrap();
+            for i in [5, 4, 6, 3] { ctx.set_field(&wrapper, ctx.constant(i), Value::int(9)).unwrap(); }
+            let names = |keys: Vec<Value>| keys.iter().map(|k| ctx.display(k, false).unwrap()).collect::<Vec<_>>();
+            assert_eq!(names(own_items(ctx, &wrapper, 1).unwrap()), ["0", "1", "2", "3", "7", "tag", "01"]);
+            assert_eq!(names(ctx.every_key(&wrapper).unwrap()), ["0", "1", "2", "3", "7", "length", "tag", "01"]);
+            let child = ctx.new_object_with(abi::OBJECT, &wrapper).unwrap();
+            for i in 0..3 {
+                let key = ctx.constant(i);
+                let entry = ctx.t_own_entry(&wrapper, key).unwrap().unwrap();
+                assert_eq!(entry[0].as_bool(), Some(i != 0));
+                assert_eq!(entry[2].as_bool(), Some(false));
+                assert_eq!(entry[3].as_bool(), Some(false));
+                assert!(ctx.has_own(&wrapper, key).unwrap());
+                assert!(!ctx.t_delete_with(&wrapper, key, false).unwrap());
+                for on in [&wrapper, &child] {
+                    assert!(ctx.write_refused(on, key).unwrap());
+                    ctx.set_field(on, key, Value::int(99)).unwrap();
+                    assert!(ctx.has_attribute(on, key).unwrap());
+                    assert!(ctx.identical(&ctx.field(on, key).unwrap(), &entry[1]));
+                }
+                assert!(!ctx.has_own(&child, key).unwrap());
+            }
+            for exclusions in [None, Some(&[][..])] {
+                let copy = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+                ctx.t_copy_properties(&copy, &wrapper, exclusions).unwrap();
+                assert!(!ctx.has_own(&copy, ctx.constant(0)).unwrap());
+                for i in 0..3 {
+                    let unit = ctx.get(&copy, &Value::int(i)).unwrap();
+                    assert!(ctx.identical(&unit, &ctx.text_at(&text, i as usize).unwrap()));
+                }
+            }
+        });
     }
 
     #[test]
@@ -558,7 +633,7 @@ mod tests {
             ctx.t_set_prototype(&child, parent.clone()).unwrap();
             ctx.t_set_prototype(&parent, base.clone()).unwrap();
             let names = |marker: &Value| {
-                let keys = all_keys(ctx, &child, marker).unwrap();
+                let keys = all_keys(ctx, &child, Some(marker)).unwrap();
                 snapshot(ctx, &keys).unwrap().iter().map(|k| ctx.display(k, false).unwrap()).collect::<Vec<_>>()
             };
             assert_eq!(names(&Value::NIL), ["first", "shared name", "last", "marker"]);
@@ -571,6 +646,9 @@ mod tests {
             ctx.raw_set(&child, ctx.constant(4).clone(), Value::int(4)).unwrap();
             assert!(!own_names(ctx, &child).unwrap().1);
             assert_eq!(names(&Value::NIL), ["2", "first", "new field", "shared name", "last", "marker"]);
+            let keys = all_keys(ctx, &child, None).unwrap();
+            let visible = snapshot(ctx, &keys).unwrap().iter().map(|k| ctx.display(k, false).unwrap()).collect::<Vec<_>>();
+            assert_eq!(visible, ["2", "first", "new field", "last", "marker"]);
         });
     }
 
@@ -593,6 +671,29 @@ mod tests {
             assert_eq!(own_items(ctx, &object, 1).unwrap().len(), 1);
             assert_eq!(keys.len(), 2);
             assert!(ctx.identical(&keys[0], ctx.constant(0)) && ctx.identical(&keys[1], ctx.constant(1)));
+        });
+    }
+
+    #[test]
+    fn internal_names_are_absent_from_enumeration_copies_and_console_output() {
+        with_names(rules().with(Rules::INSPECTS_VALUES), &["\0x", "visible", "\0another internal slot"], |ctx| {
+            let object = record(ctx).unwrap();
+            for i in 0..3 {
+                ctx.set_field(&object, ctx.constant(i), Value::int(i64::from(i))).unwrap();
+            }
+            assert!(ctx.has_own(&object, ctx.constant(0)).unwrap());
+            assert!(ctx.has_own(&object, ctx.constant(2)).unwrap());
+            for id in [Intrinsic::AllKeys, Intrinsic::OwnKeys, Intrinsic::ObjectKeys, Intrinsic::ObjectEntries, Intrinsic::ObjectValues] {
+                let listed = call(ctx, id, core::slice::from_ref(&object)).unwrap();
+                assert_eq!(snapshot(ctx, &listed).unwrap().len(), 1);
+            }
+            for excluded in [None, Some(&[][..])] {
+                let copy = record(ctx).unwrap();
+                ctx.t_copy_properties(&copy, &object, excluded).unwrap();
+                assert_eq!(copy.read_table(|t| t.entries()), Some(1));
+                assert_eq!(ctx.field(&copy, ctx.constant(1)).unwrap().as_index(), Some(1));
+            }
+            assert_eq!(inspect::inspect_if(ctx, &object).unwrap().as_deref(), Some("{ visible: 1 }"));
         });
     }
 

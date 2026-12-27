@@ -37,6 +37,11 @@ fn known(m: &Module, ty: Type) -> Result<(), String> {
 }
 
 fn function(m: &Module, f: &Function) -> Result<(), String> {
+    if let Some(s) = &f.source {
+        if s.text.len() > u32::MAX as usize || s.text.get(s.start as usize..s.end as usize).is_none() {
+            return Err("invalid function source range".into());
+        }
+    }
     if f.required > f.params || f.names.len() > f.params || f.params > f.regs {
         return Err(format!("{} required and {} named of {} parameters in {} registers", f.required, f.names.len(), f.params, f.regs));
     }

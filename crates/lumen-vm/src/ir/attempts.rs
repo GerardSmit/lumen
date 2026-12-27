@@ -114,6 +114,7 @@ fn declared(m: &Module, rules: Rules, name: &[u8], count: usize) -> Option<(Intr
         let fits = match id {
             I::ListPush | I::ListPop => kind == abi::ON_LIST,
             I::TextUnitAt => kind == abi::ON_TEXT && rules.index() == ZERO_BASED,
+            I::TextFind | I::TextContains | I::TextStartsWith | I::TextEndsWith => kind == abi::ON_TEXT,
             I::MapGet | I::MapSet => kind == abi::ON_MAP,
             I::SetAdd => kind == abi::ON_SET,
             I::MapHas | I::MapDelete | I::MapClear => matches!(kind, abi::ON_MAP | abi::ON_SET),
@@ -186,7 +187,11 @@ impl Found {
         use Intrinsic as I;
         let mut s = Sequence::default();
         let (other, end) = (s.label(), s.label());
-        let result = match self.id { I::TextUnitAt | I::ListPush => first, I::MapHas | I::MapDelete => first + 1, _ => first + 2 };
+        let result = match self.id {
+            I::TextUnitAt | I::TextFind | I::ListPush => first,
+            I::TextContains | I::TextStartsWith | I::TextEndsWith | I::MapHas | I::MapDelete => first + 1,
+            _ => first + 2,
+        };
         s.branch(Op::Attempt { dst: result, id: self.id, on: self.on, kinds: self.kinds, callee: self.callee, args: self.args, other: 0 }, other);
         match self.dst {
             Some(dst) => s.op(Op::Copy { dst, src: result }),
@@ -215,6 +220,7 @@ mod tests {
         let mut m = Module { rules, functions: vec![b.finish().unwrap()], init: vec![0], ..Module::default() };
         m.library.methods = [
             (abi::ON_LIST, "push", Intrinsic::ListPush), (abi::ON_LIST, "pop", Intrinsic::ListPop), (abi::ON_TEXT, "unit", Intrinsic::TextUnitAt),
+            (abi::ON_TEXT, "find", Intrinsic::TextFind), (abi::ON_TEXT, "begins", Intrinsic::TextStartsWith),
             (abi::ON_MAP, "has", Intrinsic::MapHas), (abi::ON_SET, "has", Intrinsic::MapHas), (abi::ON_MAP, "get", Intrinsic::MapGet),
             (abi::ON_LIST, "twice", Intrinsic::ListPush), (abi::ON_MAP, "twice", Intrinsic::MapGet), (abi::ON_LIST, "size", Intrinsic::ListPop),
         ].map(|(kind, name, id)| (kind, name.to_string(), id)).to_vec();
@@ -288,6 +294,10 @@ mod tests {
             attempts(&ops).first().map(|op| match op { Op::Attempt { id, kinds, .. } => (*id, *kinds), _ => unreachable!() })
         };
         let both = Kinds::of(&[abi::ON_MAP, abi::ON_SET]);
+        let text = Kinds::of(&[abi::ON_TEXT]);
+        assert_eq!(one(Rules::DOUBLE_NUMBERS, "find", &[1]), Some((Intrinsic::TextFind, text)));
+        assert_eq!(one(Rules::DOUBLE_NUMBERS, "begins", &[1]), Some((Intrinsic::TextStartsWith, text)));
+        assert_eq!(one(Rules::DOUBLE_NUMBERS, "find", &[1, 2]), None);
         assert_eq!(one(Rules::DOUBLE_NUMBERS, "has", &[1]), Some((Intrinsic::MapHas, both)));
         // Two functions, a property, another number of arguments, and rules under which a call does more.
         assert_eq!(one(Rules::DOUBLE_NUMBERS, "twice", &[1]), None);

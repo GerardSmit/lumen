@@ -322,9 +322,12 @@ impl Plan {
 }
 
 impl Lower<'_, '_, '_> {
-    pub(in super::super) fn contiguous(&mut self, t: &Typed, node: Node) -> Result<(), String> {
+    pub(in super::super) fn contiguous(&mut self, t: &Typed, node: Node, proofs: &super::super::fields::Accessors) -> Result<(), String> {
         let Some(end) = self.loops.iter().filter_map(|&(head, end)| (head == node.1).then_some(end)).max() else { return Ok(()) };
-        if matches!(self.f.code[node.1].op, Op::Next { .. }) { return self.iteration(t, node, end); }
+        if matches!(self.f.code[node.1].op, Op::Next { .. }) {
+            proofs.clear(&mut self.b);
+            return self.iteration(t, node, end);
+        }
         if self.f.code[node.1..=end].iter().any(|i| matches!(i.op, Op::Enter { .. } | Op::Leave)) { return Ok(()); }
         let Some(p) = Plan::find_in(self.f, t, node, end) else { return Ok(()) };
         if let Some(Bound::Length { pc, .. }) = p.bound {
@@ -332,6 +335,10 @@ impl Lower<'_, '_, '_> {
                 || !twin::view_length(self.build.ir, self.f, pc) { return Ok(()); }
         }
         let Some(library) = ordered::Library::of(self.build.ir, self.f, &p) else { return Ok(()) };
+        // A packed loop can release dead slots and advance past stores
+        // without visiting their typed blocks. Ordinary loops keep proofs
+        // brought in from the preheader.
+        proofs.clear(&mut self.b);
         let scalar = self.b.create_block();
         let i = p.counter.unwrap();
         let width = t.states[&node][&i];
@@ -423,14 +430,13 @@ impl Lower<'_, '_, '_> {
                         scans.insert(n, (data, kind, offset));
                         continue;
                     }
-                    let (data, room, kind) = self.packed_span(view, high, scalar);
+                    let (data, room, kind, required) = super::indexed_span(&mut self.b, view, high, scalar);
                     let double = self.int(abi::ELEM_F64);
                     let fits = self.b.icmp(IntCC::Eq, kind, double);
                     self.check(fits, scalar);
                     let shift = self.b.iconst(Type::I64, 3);
                     let available = self.b.binary(BinaryOp::Ushr, room, shift);
-                    let count = super::checked_count(&mut self.b, view, available, scalar);
-                    self.b.guard_in_bounds(high, count, scalar);
+                    self.b.guard_in_bounds(required, available, scalar);
                     bases.insert(n, self.b.scaled_addr(data, offset, 8));
                 }
             }

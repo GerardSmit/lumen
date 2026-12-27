@@ -531,7 +531,7 @@ def default_lumen():
 
 def runtime_archive(target, rebuild=False, services=(), *, wasm=False):
     """Build the runtime archive once per set of optional services. Reused while its sources are unchanged."""
-    extra = sorted(set(services) - {"dynamic-codecs"}) + (["wasm-host"] if wasm else [])
+    extra = missing_services(services, ["dynamic-codecs"]) + (["wasm-host"] if wasm else [])
     out = target / ("runtime-" + "+".join(extra) if extra else "runtime")
     stamp_file = out / "stamp"
     roots = [HERE / "Cargo.toml", HERE / "Cargo.lock", HERE / "src", CRATES / "lumen-vm/Cargo.toml",
@@ -587,7 +587,7 @@ class Toolchain:
 
     def archive_for(self, services):
         """The runtime archive with the optional services a compile reported."""
-        key = tuple(sorted(set(services) - {"dynamic-codecs"}))
+        key = tuple(missing_services(services, ["dynamic-codecs"]))
         if not key:
             return self.archive
         with self.archive_lock:
@@ -612,8 +612,10 @@ class Toolchain:
         return cmd
 
 
-def compile_command(lumen, entry, output, emit, *, console=False, wasm=False, exports=()):
+def compile_command(lumen, entry, output, emit, *, console=False, wasm=False, exports=(), keep_source=False):
     cmd = [lumen, "compile", entry, "--backend", "llvm", "--llvm-dynamic", "--emit", emit, "-o", output]
+    if keep_source:
+        cmd.append("--keep-source")
     for export in exports:
         cmd.extend(["--llvm-dynamic-export", export])
     if wasm:
@@ -658,7 +660,10 @@ def execute(tools, program):
         recorded = recorded_state(hosted, program.recorded)
         obj = folder / ("program.obj" if os.name == "nt" and not tools.wasm else "program.o")
         obj.unlink(missing_ok=True)
-        built = run_process(compile_command(tools.lumen, entry, obj, "obj", wasm=tools.wasm), tools.timeouts["compile"])
+        # The hosted engine exposes the original spelling of a function.
+        cmd = compile_command(tools.lumen, entry, obj, "obj", wasm=tools.wasm,
+                              keep_source=program.language in ("javascript", "typescript"))
+        built = run_process(cmd, tools.timeouts["compile"])
         verdict = classify_compile(built)
         if verdict is None and not obj.is_file():
             verdict = REFUSED, "the compiler wrote no object"
@@ -725,7 +730,9 @@ def prepare_console(tools, program):
             return skipped(SKIPPED, f"output exceeds the {CONSOLE_CAPTURE} byte console capture", "hosted")
         bc = folder / "program.bc"
         bc.unlink(missing_ok=True)
-        built = run_process(compile_command(tools.lumen, entry, bc, "llvm-bc", console=True), tools.timeouts["compile"])
+        cmd = compile_command(tools.lumen, entry, bc, "llvm-bc", console=True,
+                              keep_source=program.language in ("javascript", "typescript"))
+        built = run_process(cmd, tools.timeouts["compile"])
         verdict = classify_compile(built)
         if verdict is None and not bc.is_file():
             verdict = REFUSED, "the compiler wrote no bitcode"

@@ -28,15 +28,16 @@ suspension = ["lumen-vm/aot-jobs", "lumen-vm/aot-delegate", "lumen-vm/aot-observ
 dynamic = ["lumen-vm/aot-dynamic", "lumen-vm/aot-fiber", "class-cache"]
 # Keep freed small blocks on size-class lists instead of returning each to the host.
 class-cache = ["dep:lumen-common", "lumen-common/class-lists"]
-# Optional codecs of the dynamic tier. Programs that use neither stay smaller without them.
-dynamic-codecs = ["dynamic", "lumen-vm/aot-json", "lumen-vm/aot-regex", "lumen-vm/aot-buffer", "lumen-vm/aot-bigint"]
+# The shared codec archive also handles non-ASCII text. Normalization alone
+# remains selectable without the other codecs.
+dynamic-codecs = ["dynamic-normalize", "lumen-vm/aot-json", "lumen-vm/aot-regex", "lumen-vm/aot-buffer", "lumen-vm/aot-bigint"]
 # zlib, deflate and gzip of the dynamic tier; select it for programs that import zlib or gzip.
 dynamic-compress = ["dynamic-codecs", "lumen-vm/aot-compress"]
 # Message digests and HMAC of the dynamic tier; select it for programs that import hashlib, hmac or random with text seeds.
 dynamic-digest = ["dynamic-codecs", "lumen-vm/aot-digest"]
 # Decimal arithmetic of the dynamic tier; select it for programs that import decimal.
 dynamic-decimal = ["dynamic-codecs", "lumen-vm/aot-decimal"]
-# Unicode normalization of the dynamic tier (String.Normalize).
+# Unicode normalization of the dynamic tier.
 dynamic-normalize = ["dynamic", "lumen-vm/aot-normalize"]
 # Name the origin of every runtime error on the error channel.
 trace = ["dynamic", "lumen-vm/aot-trace"]

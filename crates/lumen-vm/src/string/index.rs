@@ -25,6 +25,7 @@ pub trait Units {
 
 /// UTF-16 code units of a UTF-16 string (JS): smuggled lone surrogates (U+10F800..,
 /// `F4 8F A0..`) are one unit like any BMP char; other four-byte chars are a surrogate pair.
+#[derive(Clone)]
 pub enum Utf16 {}
 
 impl Units for Utf16 {
@@ -48,6 +49,7 @@ impl Units for Utf16 {
 /// Code points of a code-point string (Python): every char is one code point, except an
 /// escaped reserved-block character (a head scalar U+10F000.. `F4 8F 80..8F` and its tail
 /// U+10F400.. `F4 8F 90..9F`), which is one code point in eight bytes.
+#[derive(Clone)]
 pub enum CodePoints {}
 
 impl Units for CodePoints {
@@ -153,6 +155,7 @@ pub fn utf16_unit_at_pos(s: &str, byte: usize, mid: bool) -> u16 {
 }
 
 /// See the module docs.
+#[derive(Clone)]
 pub struct PosIndex<U: Units> {
     /// Unit length.
     pub len: usize,
@@ -165,8 +168,23 @@ pub struct PosIndex<U: Units> {
 
 impl<U: Units> PosIndex<U> {
     pub fn new(s: &str) -> PosIndex<U> {
+        Self::build(s, Vec::with_capacity(s.len() / STRIDE + 1))
+    }
+
+    /// With the unit count known, reserve exactly one mark per stride and the initial one.
+    /// A text shorter than a stride can use the scan directly.
+    #[cfg(feature = "aot-regex")]
+    pub(crate) fn try_for_units(s: &str, units: usize) -> Option<Self> {
+        if units < STRIDE { return None; }
+        let mut marks = Vec::new();
+        marks.try_reserve_exact(units / STRIDE + 1).ok()?;
+        let index = Self::build(s, marks);
+        debug_assert_eq!(index.len, units);
+        Some(index)
+    }
+
+    fn build(s: &str, mut marks: Vec<(u32, u32)>) -> Self {
         let b = s.as_bytes();
-        let mut marks = Vec::with_capacity(b.len() / STRIDE + 1);
         let (mut byte, mut unit, mut next) = (0usize, 0usize, 0usize);
         while byte < b.len() {
             if unit >= next {

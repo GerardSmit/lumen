@@ -338,12 +338,7 @@ impl Lower<'_, '_, '_> {
         let (list, other) = (self.b.create_block(), if t.policy.packed { self.b.create_block() } else { none });
         self.b.brif(is_list, list, &[], other, &[]);
         self.b.switch_to_block(list);
-        let count = self.b.load(MemKind::I64U32, view, offset_of!(abi::Direct, readable) as i32);
-        let counted = self.b.load(MemKind::I64U32, view, offset_of!(abi::Direct, count) as i32);
-        let one = self.b.iconst(Type::I64, 1);
-        let more = self.b.binary(Bin::Iadd, count, one);
-        let agrees = self.b.icmp(IntCC::Eq, more, counted);
-        self.check(agrees, none);
+        let count = borrowed::complete_count(&mut self.b, view, none);
         let writes = self.b.load(MemKind::I64U32, view, offset_of!(abi::Direct, writable) as i32);
         let data = self.b.load(MemKind::I64, view, offset_of!(abi::Direct, data) as i32);
         let kind = self.int(WORDS);

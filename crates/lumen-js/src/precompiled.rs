@@ -135,7 +135,17 @@ pub const SEC_TARGET: u32 = 8;
 pub fn compile_dynamic(
     compiler: &mut lumen_vm::bytecode::jit::llvm::Compiler, sources: &[(String, String)], strict_module: bool,
 ) -> Result<(), String> {
-    crate::ir::compile(compiler, sources, strict_module)
+    crate::ir::compile(compiler, sources, strict_module, &[])
+}
+
+#[cfg(feature = "aot-dynamic")]
+/// Like [`compile_dynamic`], retaining function text for the selected inputs.
+/// `keep` has one entry per source, in the same order.
+pub fn compile_dynamic_with_source(
+    compiler: &mut lumen_vm::bytecode::jit::llvm::Compiler, sources: &[(String, String)], strict_module: bool, keep: &[bool],
+) -> Result<(), String> {
+    if keep.len() != sources.len() { return Err("expected one source retention setting per input".into()); }
+    crate::ir::compile(compiler, sources, strict_module, keep)
 }
 
 /// The uncompressed size of a store block: the unit of decompression.

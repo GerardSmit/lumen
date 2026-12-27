@@ -28,18 +28,20 @@ pub(super) fn compile(
         #[cfg(feature = "js")]
         Lang::Js => {
             let (mut sources, mut modules) = (Vec::new(), false);
+            let mut keep = Vec::new();
             let spec = lumen_aot::build::Spec { entry: Some(entry.to_owned()), no_bytecode: true, ..spec };
             let bundle = lumen_aot::build::bundle_visiting(
                 ".".as_ref(), &spec, false,
                 |path, src, kind, opts, jsx, typed| {
                     modules |= kind == lumen_js::precompiled::SourceKind::Module;
+                    keep.push(opts.keep_source);
                     sources.push((path.to_string_lossy().into_owned(), typed.unwrap_or(src).to_owned()));
                     lumen_js::precompiled::CompiledUnit::compile_with_jsx_options(src, kind, opts, jsx)
                 },
                 |_, _, _| {},
             )?;
             inputs.extend(bundle.inputs);
-            lumen_js::precompiled::compile_dynamic(compiler, &sources, modules)
+            lumen_js::precompiled::compile_dynamic_with_source(compiler, &sources, modules, &keep)
         }
         #[allow(unreachable_patterns)]
         other => Err(format!("built without {} support", other.name())),

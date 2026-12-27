@@ -581,18 +581,7 @@ service! {
 
     fn lumen_d1_append(ctx, r, a, b, c, imm) {
         if c == 1 && imm == 0 {
-            let value = r.get(b);
-            let takes = |t: &Table| t.kind == abi::LIST && !t.frozen();
-            let added = r.get(a).with_elements(takes, |items| {
-                let fits = items.try_reserve(1).is_ok();
-                if fits { items.push(value); }
-                fits
-            });
-            match added {
-                Some(true) => return Ok(()),
-                Some(false) => return ctx.exhausted(),
-                None => {}
-            }
+            if let Some(done) = ctx.push_register(&r, a, b) { return done.map(drop); }
         }
         let mut values = r.list(ctx, b, c)?;
         if imm != 0 { take_pack(ctx, &mut values)?; }
@@ -922,7 +911,7 @@ mod field_site_tests {
                 assert_eq!(write(1), crate::aot_abi::OK);
                 if !layout { assert_eq!(ctx.state().methods.borrow()[0].slot, 1); }
                 let hash = ctx.hash(key).unwrap();
-                let pair = Getset { get: Value::NIL, set: Value::NIL };
+                let pair = Getset { get: Value::NIL, set: Value::NIL, configurable: true };
                 on.with_table(|t| t.put(hash, key, Prop::Getset(alloc::boxed::Box::new(pair)), |k| k.same(key)));
                 assert_eq!(on.read_table(|t| t.direct.shape), Some(shape));
                 assert_eq!(write(2), crate::aot_abi::EXCEPTION);
@@ -1185,7 +1174,7 @@ mod field_site_tests {
             ctx.raw_set(&on, first.clone(), Value::int(1)).unwrap();
             let hash = ctx.hash(second).unwrap();
             for get in [Value::int(3), Value::NIL] {
-                let pair = Getset { get: get.clone(), set: Value::NIL };
+                let pair = Getset { get: get.clone(), set: Value::NIL, configurable: true };
                 on.with_table(|t| t.put(hash, second, Prop::Getset(alloc::boxed::Box::new(pair)), |k| k.same(second)));
                 assert_eq!(ctx.t_own_getter(&on, second).map(|v| v.word()), (!get.is_nil()).then(|| get.word()));
                 assert!(ctx.t_own_getter(&on, first).is_none());
@@ -1204,7 +1193,7 @@ mod field_site_tests {
                 on
             };
             let proto = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
-            let pair = Getset { get: Value::NIL, set: Value::int(3) };
+            let pair = Getset { get: Value::NIL, set: Value::int(3), configurable: true };
             let hash = ctx.hash(stored).unwrap();
             proto.with_table(|t| t.put(hash, stored, Prop::Getset(alloc::boxed::Box::new(pair)), |k| k.same(stored)));
             let on = make(&proto);
@@ -1249,6 +1238,36 @@ mod field_site_tests {
             let on = ctx.new_object_with(abi::OBJECT, &proto).unwrap();
             ctx.raw_set(&on, ctx.constant(1).clone(), Value::int(1)).unwrap();
             assert!(ctx.t_known_setter(&on, 2).is_none());
+        });
+    }
+
+    #[test]
+    fn a_register_append_retries_outside_borrows_and_can_push_its_receiver() {
+        with_names(Rules::default(), &[], |ctx| {
+            let mut words = [ctx.new_list(abi::LIST, vec![Value::int(4)]).unwrap()];
+            let base = words.as_mut_ptr().cast();
+            // SAFETY: the register stays live across every edit.
+            let r = unsafe { Regs::new(base) };
+            let raw = core::ptr::from_ref(ctx).cast_mut();
+            let cycle = ctx.new_list(abi::LIST, Vec::new()).unwrap();
+            cycle.with_table(|t| t.items.push(cycle.clone()));
+            let live = ctx.heap.live_objects();
+            drop(cycle);
+            let rejected = ctx.edit_list::<()>(&r, 0, usize::MAX, |_| panic!("edit without room"));
+            assert!(matches!(rejected, Some(Err(crate::aot_abi::RESOURCE))));
+            assert_eq!(ctx.pending.take(), crate::aot_abi::ALLOCATION);
+            assert_eq!(ctx.heap.live_objects(), live - 1);
+            assert_eq!(r.get(0).read_table(|t| t.items.len()), Some(1));
+            for n in 2..=10 {
+                // SAFETY: both operands name the same live register.
+                assert_eq!(unsafe { lumen_d1_append(raw, base, 0, 0, 1, 0) }, crate::aot_abi::OK);
+                assert_eq!(ctx.poll(), crate::aot_abi::OK);
+                let list = r.get(0);
+                assert_eq!(list.read_table(|t| (t.direct.readable, t.items[n - 1].same(&list))), Some((n as u32, true)));
+            }
+            r.set(0, Value::NIL);
+            assert_eq!(ctx.poll(), crate::aot_abi::OK);
+            assert_eq!(ctx.heap.live_objects(), live - 2);
         });
     }
 

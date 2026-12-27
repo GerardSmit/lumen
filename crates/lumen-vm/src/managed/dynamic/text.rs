@@ -44,7 +44,7 @@ fn alloc_text(ctx: &Context, text: Text) -> Res<Value> {
 }
 
 /// A text value from valid bytes in the module's unit mode.
-fn make(ctx: &Context, bytes: &[u8]) -> Res<Value> {
+pub(super) fn make(ctx: &Context, bytes: &[u8]) -> Res<Value> {
     let mode = ctx.rules().units();
     if bytes.len() > ctx.text_budget() { return ctx.oversized("string length"); }
     if mode != BYTES && lumen_common::utf::from_utf8(bytes).is_err() { return ctx.raise(ENCODING); }
@@ -58,6 +58,14 @@ pub(super) fn cut(ctx: &Context, mode: u32, bytes: &[u8]) -> Res<Value> {
     if let Some(v) = Value::short(mode, bytes) { return Ok(v); }
     let buffer = ctx.try_storage(|| StrCore::try_from_bytes(bytes))?;
     alloc_text(ctx, Text { mode, buffer, symbol: false })
+}
+
+/// A borrowed range on character boundaries. Keep only the offset and
+/// length for large pieces whose owner is small enough to retain.
+pub(super) fn piece(ctx: &Context, t: &Text, bytes: &[u8]) -> Res<Value> {
+    if bytes.len() < crate::string::VIEW_MIN { return cut(ctx, t.mode, bytes); }
+    let buffer = ctx.try_storage(|| t.buffer.try_piece(bytes))?;
+    alloc_text(ctx, Text { mode: t.mode, buffer, symbol: false })
 }
 
 fn push_cp(mode: u32, out: &mut Vec<u8>, cp: u32) {
@@ -119,6 +127,23 @@ fn each_char(t: &Text, mut f: impl FnMut(char)) {
 }
 
 impl Context {
+    /// Only the original function has source. A bound wrapper must not
+    /// acquire the text of its target.
+    fn source_range(&self, v: &Value) -> Option<(Text, core::ops::Range<usize>)> {
+        let sources = &self.state().module.sources;
+        if sources.is_empty() { return None; }
+        let index = v.with_function(|f| f.target.is_nil().then_some(f.index))??;
+        let &[constant, start, end] = sources.get(index as usize)?;
+        if constant == abi::NONE { return None; }
+        let text = self.text_of(self.constant(constant))?;
+        Some((text, start as usize..end as usize))
+    }
+
+    pub(super) fn function_source(&self, v: &Value) -> Res<Value> {
+        let Some((text, range)) = self.source_range(v) else { return Ok(Value::NIL) };
+        make(self, &text.bytes()[range])
+    }
+
     /// The text of a value, a cheap clone of its buffer, flattened so its bytes can be read.
     /// Exhausted memory while flattening is recorded and reads as no text.
     pub(super) fn text_of(&self, v: &Value) -> Option<Text> {
@@ -172,7 +197,12 @@ impl Context {
     pub(super) fn text_slice(&self, v: &Value, from: usize, to: usize) -> Res<Value> {
         let Some(t) = self.text_of(v) else { return self.bad_argument(1, "string", Some(v)) };
         if from == 0 && to >= t.units() { return Ok(v.clone()); }
-        make(self, &t.slice(from, to))
+        match t.slice(from, to) {
+            alloc::borrow::Cow::Borrowed(bytes) if t.mode == self.rules().units() && bytes.len() <= self.text_budget() => {
+                piece(self, &t, bytes)
+            }
+            other => make(self, &other),
+        }
     }
 
     pub(super) fn text_at(&self, v: &Value, unit: usize) -> Res<Value> {
@@ -245,7 +275,7 @@ impl Context {
         if let [only] = parts {
             if only.is_text() { return Ok(only.clone()); }
         }
-        if let Some(joined) = self.concat_words(parts.len(), |i| parts[i].word()) { return joined; }
+        if let Some(joined) = self.concat_words(parts.len(), |i| parts[i].word(), None) { return joined; }
         let mode = self.rules().units();
         let mut out: Vec<u8> = Vec::new();
         let mut valid = true;
@@ -303,13 +333,13 @@ impl Context {
         let text = |v: &Value| matches!(v.tag(), abi::TEXT | abi::SHORT);
         if !text(a) || !text(b) {
             let formats = (text(a) || text(b)) && self.rules().has(Rules::ADD_FORMATS);
-            return if formats { self.concat_words(2, |i| if i == 0 { a.word() } else { b.word() }) } else { None };
+            return if formats { self.concat_words(2, |i| if i == 0 { a.word() } else { b.word() }, None) } else { None };
         }
         let mode = self.rules().units();
         if a.tag() == abi::SHORT || b.tag() == abi::SHORT {
             // A long text stays as it is behind a lazy concatenation.
             if long_text(a.word()) || long_text(b.word()) {
-                return self.concat_words(2, |i| if i == 0 { a.word() } else { b.word() });
+                return self.concat_words(2, |i| if i == 0 { a.word() } else { b.word() }, None);
             }
             return with_plain_bytes(a, mode, |x| with_plain_bytes(b, mode, |y| {
                 (!seam(mode, x, y)).then(|| self.join_bytes(mode, x, y))
@@ -424,15 +454,27 @@ impl Context {
 
     /// The texts and plain numbers of registers `first..first + count` joined into one text, see
     /// [`Context::concat_words`].
-    pub(super) fn concat_quick(&self, r: &Regs, first: u32, count: u32) -> Option<Res<Value>> {
-        self.concat_words(count as usize, |i| r.word(first + i as u32))
+    pub(super) fn concat_quick(&self, r: &Regs, first: u32, count: u32, take_into: Option<u32>) -> Option<Res<Value>> {
+        // Lining up the arguments can copy the destination into a dying
+        // temporary. Discard just that owner. The destination still owns
+        // the bytes and the usual count checks all other aliases.
+        let head = take_into.filter(|&dst| {
+            dst.wrapping_sub(first) >= count && r.word(first).tag == abi::TEXT && r.word(dst) == r.word(first)
+        }).unwrap_or(first);
+        if head != first { r.set(first, Value::NIL); }
+        let result = self.concat_words(count as usize, |i| r.word(if i == 0 { head } else { first + i as u32 }),
+            take_into.map(|_| (r, head)));
+        // Only a successful join may consume a register. In particular a
+        // seam or conversion still needs the entire original argument list.
+        if head != first && !matches!(result, Some(Ok(_))) { r.set(first, r.get(head)); }
+        result
     }
 
     /// The texts and plain numbers in `count` words joined into one text, as [`Context::concat`]
     /// joins them but without its copies. A long text at either end, such as one that grows, is not
     /// read at all. None when a word holds anything else, a text of another spelling or a symbol, or
     /// when the halves of a surrogate pair may meet. The words own their texts meanwhile.
-    fn concat_words(&self, count: usize, word: impl Fn(usize) -> Word) -> Option<Res<Value>> {
+    fn concat_words(&self, count: usize, word: impl Fn(usize) -> Word, take: Option<(&Regs, u32)>) -> Option<Res<Value>> {
         enum Part<'a> {
             Text(core::mem::ManuallyDrop<Text>),
             Short(Short),
@@ -465,14 +507,23 @@ impl Context {
             if i > 0 && mode == UTF16 && edges(&text.buffer).0 { return None; }
             parts[i] = Part::Text(text);
         }
-        if let (2, Part::Text(x), Part::Text(y)) = (count, &parts[0], &parts[1]) {
-            return self.join_pair(x, y).transpose();
+        let prefix = take.filter(|_| match &parts[0] {
+            Part::Text(t) => word(0).aux == mode && t.buffer.strong_count() == 1 && parts[1..count].iter().all(|p| {
+                !matches!(p, Part::Text(s) if s.buffer.len() > t.buffer.len().max(64))
+            }),
+            _ => false,
+        });
+        if prefix.is_none() {
+            if let (2, Part::Text(x), Part::Text(y)) = (count, &parts[0], &parts[1]) {
+                return self.join_pair(x, y).transpose();
+            }
         }
         let long = |i: usize| match &parts[i] {
             Part::Text(t) if t.buffer.len() >= CONS_MIN => Some(&**t),
             _ => None,
         };
-        let (from, to, end) = if let Some(t) = long(0) { (1, count, Some(t)) }
+        let (from, to, end) = if prefix.is_some() { (1, count, None) }
+            else if let Some(t) = long(0) { (1, count, Some(t)) }
             else if let Some(t) = long(count - 1) { (0, count - 1, Some(t)) }
             else { (0, count, None) };
         let join = |shown: &[u8], ends: &[usize]| {
@@ -495,6 +546,19 @@ impl Context {
                 total = total.saturating_add(slices[i].len());
             }
             if total > self.text_budget() { return Some(self.oversized("string length")); }
+            if let Some((r, first)) = prefix {
+                // SAFETY: the first register still owns this text. No suffix can
+                // borrow its bytes since each comes from another owning register.
+                let mut head = unsafe { super::text_view(r.word(first)) };
+                if head.buffer.len() > self.text_budget() - total { return Some(self.oversized("string length")); }
+                let rest = &slices[1..count];
+                if head.buffer.append_parts_in_place(rest) { return Some(Ok(r.take(first))); }
+                // If spare room is too expensive, leave the original intact
+                // for the ordinary join, which can use a rope or an exact fit.
+                let buffer = head.buffer.try_grown_parts(rest)?;
+                self.pace(buffer.len().saturating_mul(2));
+                return Some(Ok(Value::text(Text { mode, buffer, symbol: false })));
+            }
             if to - from == count && total <= abi::SHORT_BYTES {
                 let mut all = [0u8; abi::SHORT_BYTES];
                 let mut at = 0;
@@ -724,6 +788,9 @@ impl Show<'_> {
     fn other(&mut self, v: &Value, literal: bool) -> Res<()> {
         let ctx = self.ctx;
         if let Some(index) = v.with_function(|f| f.index) {
+            if !literal && self.style == DisplayStyle::Join {
+                if let Some((text, range)) = ctx.source_range(v) { return self.put(&text.bytes()[range]); }
+            }
             let name = ctx.state().module.functions.get(index as usize)
                 .and_then(|f| (f.name != abi::NONE).then_some(f.name))
                 .and_then(|c| ctx.text_of(ctx.constant(c)))
@@ -2556,6 +2623,80 @@ mod plain_tests {
     }
 
     #[test]
+    fn a_dead_first_operand_can_take_a_whole_suffix_but_a_shared_one_cannot() {
+        with_names(rules(), &[], |ctx| {
+            let mut cells = [ctx.new_text("a long prefix ").unwrap(), Value::num(12.0),
+                ctx.new_text("é").unwrap(), Value::num(-0.0), Value::int(-9)];
+            // SAFETY: the cells outlive every use of the registers.
+            let r = unsafe { Regs::new(cells.as_mut_ptr().cast()) };
+            let join = |take: bool| ctx.concat_quick(&r, 0, 5, take.then_some(0)).unwrap().unwrap();
+            r.set(0, join(true));
+            let buffer = r.word(0).bits;
+            let _ = ctx.hash(&r.get(0)).unwrap();
+            r.set(0, join(true));
+            assert_eq!(r.word(0).bits, buffer);
+            let expected = ctx.new_text("a long prefix 12é0-912é0-9").unwrap();
+            assert!(ctx.identical(&r.get(0), &expected));
+            assert_eq!(ctx.hash(&r.get(0)).unwrap(), ctx.hash(&expected).unwrap());
+            drop(join(false));
+            let kept = r.get(0);
+            r.set(0, join(true));
+            assert!(ctx.identical(&kept, &expected));
+            assert_eq!(shown(ctx, &r.get(0)), "a long prefix 12é0-912é0-912é0-9");
+            r.set(2, r.get(0));
+            let doubled = join(true);
+            assert_eq!(shown(ctx, &doubled), format!("{0}12{0}0-9", shown(ctx, &r.get(0))));
+        });
+    }
+
+    #[test]
+    fn a_copy_in_the_argument_window_does_not_make_an_accumulator_shared() {
+        with_names(rules(), &[], |ctx| {
+            let mut cells = [ctx.new_text("a long prefix ").unwrap(), Value::NIL, Value::int(7), ctx.new_text("!").unwrap()];
+            // SAFETY: all four registers are initialized and outlive the view.
+            let r = unsafe { Regs::new(cells.as_mut_ptr().cast()) };
+            let append = || {
+                r.set(1, r.get(0));
+                let joined = ctx.concat_quick(&r, 1, 3, Some(0)).unwrap().unwrap();
+                r.set(0, joined);
+                assert!(r.get(1).is_nil());
+            };
+            append();
+            let address = r.word(0).bits;
+            append();
+            assert_eq!(r.word(0).bits, address);
+            let alias = r.get(0);
+            append();
+            assert_eq!(shown(ctx, &alias), "a long prefix 7!7!");
+            assert_eq!(shown(ctx, &r.get(0)), "a long prefix 7!7!7!");
+            r.set(1, r.get(0));
+            r.set(2, Value::NIL);
+            assert!(ctx.concat_quick(&r, 1, 3, Some(0)).is_none());
+            assert_eq!(r.word(0), r.word(1));
+            r.set(2, r.get(0));
+            let joined = ctx.concat_quick(&r, 1, 3, Some(2)).unwrap().unwrap();
+            assert_eq!(shown(ctx, &joined), "a long prefix 7!7!7!a long prefix 7!7!7!!");
+        });
+    }
+
+    #[test]
+    fn a_length_failure_restores_the_dying_copy_of_the_accumulator() {
+        super::super::image::tests::with_rules_budget(rules().with(Rules::IMPOSSIBLE_SIZES_THROW), 64, 2, |ctx| {
+            let original = "a".repeat(ctx.text_budget() - 3);
+            let mut words = [ctx.new_text(&original).unwrap(), Value::NIL, Value::int(42), ctx.new_text("!!").unwrap()];
+            // SAFETY: all four registers are live throughout the join.
+            let r = unsafe { Regs::new(words.as_mut_ptr().cast()) };
+            r.set(1, r.get(0));
+            let before = r.word(0);
+            assert!(matches!(ctx.concat_quick(&r, 1, 3, Some(0)), Some(Err(EXCEPTION))));
+            assert_eq!(r.word(0), before);
+            assert_eq!(r.word(1), before);
+            r.set(0, Value::NIL);
+            assert_eq!(shown(ctx, &r.get(1)), original);
+        });
+    }
+
+    #[test]
     fn appended_halves_of_a_pair_are_left_to_the_general_join() {
         with_names(rules(), &[], |ctx| {
             let pair = ctx.new_text("\u{1f642}").unwrap();
@@ -2564,6 +2705,7 @@ mod plain_tests {
             // SAFETY: the cells outlive every use of the registers.
             let r = unsafe { Regs::new(cells.as_mut_ptr().cast()) };
             assert!(!ctx.append_quick(&r, 0, r.word(1)));
+            assert!(ctx.concat_quick(&r, 0, 2, Some(0)).is_none());
         });
     }
 

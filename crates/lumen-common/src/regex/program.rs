@@ -197,20 +197,21 @@ pub struct Regex {
     /// Start-position prescan derived from the program (see [`first_filter`]): lets the scan
     /// skip positions that cannot begin a match instead of running the backtracker at each.
     pub(super) first: FirstFilter,
-    /// Exact leading ASCII byte, when the first-set proof has only one case-sensitive literal.
-    /// The byte input scans this eight bytes at a time before entering the backtracker.
-    pub(super) first_byte: Option<u8>,
-    /// The text that is all of a pattern without groups: to find it is to match.
-    pub(super) literal: Option<Needle>,
+    /// Up to three possible first bytes, only for input consisting entirely of bytes.
+    pub(super) starts: Option<Starts>,
+    pub(super) literal: Option<(Needle, Required)>,
+    /// The program consists of a single greedy, nonempty run whose byte table is exact.
+    pub(super) byte_run: bool,
     /// [`FirstFilter::Atoms`] baked into a byte-indexed table (elements < 256): the scan loop
     /// becomes one load per position.
     pub(super) first_lut: Option<Box<[bool; 256]>>,
-    /// The program opens with an unbounded greedy `C*` / `C{m,}` outside every group. A
+    /// The program opens with an unbounded `C*` / `C{m,}` outside every group. A
     /// failed attempt at `s` then already tried every continuation an attempt at `s' ∈ (s, e)`
     /// could reach (`e` = end of the `C` run at `s`): the run's end choices from `s'` are a subset
     /// of those from `s`, and the continuation depends only on its position and its own
     /// captures, never on group 0's start. So the scan resumes at `e`, keeping `\w+@x`-style
-    /// scans linear instead of quadratic per run.
+    /// scans linear instead of quadratic per run. A lazy run followed by
+    /// a required literal tries the same continuations in reverse order.
     pub(super) lead_run: Option<Rep>,
     pub(super) options: Options,
     pub ngroups: usize,
@@ -233,34 +234,24 @@ impl Regex {
     ) -> Result<Regex, String> {
         let (prog, nmarks) = compile_program(&node, ngroups, options.dialect)?;
         let first = first_filter(&prog, options.multiline);
-        let first_byte = match &first {
-            FirstFilter::Atoms(atoms) if !options.ignore_case && atoms.len() == 1 => {
-                match &atoms[0] {
-                    Rep::Char(c) if *c < 0x80 => Some(*c as u8),
-                    _ => None,
-                }
-            }
-            _ => None,
-        };
-        let literal = if !options.ignore_case && ngroups == 0 {
-            literal_of(&prog)
-        } else {
-            None
-        };
+        let literal = if options.ignore_case { None } else { required(&prog, ngroups) };
+        let byte_run = ngroups == 0 && matches!(prog.as_slice(), [
+            Inst::Save(0),
+            Inst::Many { rep: Rep::Char(_) | Rep::Class(_), min: 1, max: None, greedy: true },
+            Inst::Save(1),
+            Inst::Match,
+        ]);
         let lead_run = match prog.get(1) {
-            Some(Inst::Many {
-                rep,
-                max: None,
-                greedy: true,
-                ..
-            }) => Some(rep.clone()),
+            Some(Inst::Many { rep, max: None, greedy, .. })
+                if *greedy || matches!(literal, Some((_, Required::AfterRun))) => Some(rep.clone()),
             _ => None,
         };
         let mut re = Regex {
             nmarks,
             first,
-            first_byte,
+            starts: None,
             literal,
+            byte_run,
             first_lut: None,
             lead_run,
             prog,
@@ -281,6 +272,7 @@ impl Regex {
             for (c, slot) in lut.iter_mut().enumerate() {
                 *slot = re.first_matches(atoms, c as u32);
             }
+            re.starts = Starts::of(&lut);
             re.first_lut = Some(lut);
         }
         Ok(re)
@@ -288,6 +280,23 @@ impl Regex {
 
     pub fn options(&self) -> &Options {
         &self.options
+    }
+
+    /// Whether a cache can keep this program within an instruction budget.
+    /// A short source can still expand into a very large counted repeat.
+    pub fn fits_instructions(&self, budget: usize) -> bool {
+        fn remaining(prog: &[Inst], budget: usize) -> Option<usize> {
+            let mut left = budget.checked_sub(prog.len())?;
+            for inst in prog {
+                match inst {
+                    Inst::Atomic(inner) | Inst::Look { prog: inner, .. } | Inst::LookBehind { prog: inner, .. }
+                    | Inst::LookBack { prog: inner, .. } => left = remaining(inner, left)?,
+                    _ => {}
+                }
+            }
+            Some(left)
+        }
+        remaining(&self.prog, budget).is_some()
     }
 
     /// The pattern as a code generator takes it.
@@ -316,22 +325,55 @@ impl Regex {
     }
 }
 
-fn literal_of(prog: &[Inst]) -> Option<Needle> {
-    if prog.len() >= 4
-        && matches!(prog.first(), Some(Inst::Save(0)))
-        && matches!(prog.get(prog.len() - 2), Some(Inst::Save(1)))
-        && matches!(prog.last(), Some(Inst::Match))
-    {
-        prog[1..prog.len() - 2]
-            .iter()
-            .map(|inst| match inst {
-                Inst::Char(c) if *c < 0x80 => Some(*c as u8),
-                _ => None,
-            })
-            .collect::<Option<Vec<_>>>()
-    } else {
-        None
+#[derive(Clone, Copy)]
+pub(super) enum Starts {
+    One(u8),
+    Two(u8, u8),
+    Three(u8, u8, u8),
+}
+
+impl Starts {
+    fn of(lut: &[bool; 256]) -> Option<Self> {
+        let mut bytes = (0..=u8::MAX).filter(|&b| lut[b as usize]);
+        let a = bytes.next()?;
+        let Some(b) = bytes.next() else { return Some(Self::One(a)) };
+        let Some(c) = bytes.next() else { return Some(Self::Two(a, b)) };
+        bytes.next().is_none().then_some(Self::Three(a, b, c))
     }
-    .filter(|literal| !literal.is_empty())
-    .map(|literal| Needle::new(&literal))
+
+    pub(super) fn find(self, bytes: &[u8]) -> Option<usize> {
+        match self {
+            Self::One(a) => crate::search::memchr(a, bytes),
+            Self::Two(a, b) => crate::search::memchr2(a, b, bytes),
+            Self::Three(a, b, c) => crate::search::memchr3(a, b, c, bytes),
+        }
+    }
+}
+
+pub(super) enum Required {
+    Whole,
+    At(usize),
+    AfterRun,
+}
+
+fn required(prog: &[Inst], groups: usize) -> Option<(Needle, Required)> {
+    // The program has group-zero saves around its body and a final Match.
+    let body = &prog[1..prog.len() - 2];
+    let bytes = |part: &[Inst]| part.iter().map(|inst| match inst {
+        Inst::Char(c) if *c < 256 => Some(*c as u8),
+        _ => None,
+    }).collect::<Option<Vec<_>>>();
+    if groups == 0 && !body.is_empty() {
+        if let Some(text) = bytes(body) { return Some((Needle::new(&text), Required::Whole)); }
+    }
+    // A leading unbounded run has no fixed width. Search for the literal
+    // immediately after it and walk back over that run only. The literal
+    // must occur even if the run can be empty or prefers its shortest end.
+    if let [Inst::Many { max: None, .. }, rest @ ..] = body {
+        let n = rest.iter().take_while(|i| matches!(i, Inst::Char(c) if *c < 256)).count();
+        if n != 0 { return Some((Needle::new(&bytes(&rest[..n])?), Required::AfterRun)); }
+    }
+    let needed = super::form::Needed::prefix(body)?;
+    if needed.least == 0 && needed.text.len() == 1 { return None; }
+    Some((Needle::new(&needed.text), Required::At(needed.least as usize)))
 }

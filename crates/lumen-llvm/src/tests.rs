@@ -75,6 +75,58 @@ fn branch_weights_follow_the_cold_successor() {
 }
 
 #[test]
+fn length_ranges_describe_the_load_before_extension() {
+    use MemKind::*;
+    let narrow = Some("!{i32 0, i32 -2147483648}");
+    // The limit 2^40 itself must be inside LLVM's half-open interval.
+    let wide = Some("!{i64 0, i64 1099511627777}");
+    let cases = [
+        (I32, true, narrow), (I64U32, true, narrow), (I64S32, true, narrow), (I64, true, wide),
+        (I32, false, None), (I64U32, false, None), (I64, false, None),
+        (I32U8, true, None), (I64S16, true, None),
+        (F32, true, None), (F64, true, None), (V128, true, None),
+    ];
+    let mut f = Function::new("lengths", Signature::new(vec![Type::I64], vec![]));
+    let mut b = FunctionBuilder::new(&mut f);
+    let entry = b.create_entry_block();
+    let p = b.block_params(entry)[0];
+    for (k, (kind, marked, _)) in cases.into_iter().enumerate() {
+        let flags = MemFlags::new(AliasClass::BYTES).readonly();
+        let at = k as i32 * 16;
+        let x = b.load_with(kind, p, at, if marked { flags.length() } else { flags });
+        b.store(kind, p, x, at + 256);
+    }
+    b.ret(&[]);
+    b.finish();
+    for target in [None, Some("armv7-none-eabi")] {
+        let Some(mut m) = module() else { return };
+        if let Some(triple) = target {
+            if let Err(why) = m.set_target(triple) {
+                eprintln!("{triple} unavailable: {why}");
+                continue;
+            }
+        }
+        m.define_with_pointer_params("lengths", &f, &[0]).unwrap();
+        m.verify().unwrap();
+        let ir = m.ir().unwrap();
+        let mut loads = ir.lines().filter(|l| l.contains(" = load "));
+        for (_, _, expected) in cases {
+            let line = loads.next().unwrap();
+            assert!(line.contains("!tbaa") && line.contains("!invariant.load"), "{line}");
+            let range = line.split_once("!range !").map(|(_, rest)| {
+                let id = rest.split(|c: char| !c.is_ascii_digit()).next().unwrap();
+                let prefix = format!("!{id} = ");
+                ir.lines().find_map(|l| l.strip_prefix(prefix.as_str())).unwrap()
+            });
+            assert_eq!(range, expected, "{line}");
+        }
+        assert!(loads.next().is_none());
+        assert!(ir.contains("zext i32") && ir.contains("sext i32"), "{ir}");
+        assert!(ir.lines().filter(|l| l.contains("!range")).all(|l| l.contains(" = load ")));
+    }
+}
+
+#[test]
 fn address_parameters_follow_the_target_c_pointer_abi() {
     let Some(mut m) = module() else { return };
     let mut f = Function::new(

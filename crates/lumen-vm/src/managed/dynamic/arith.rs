@@ -353,7 +353,7 @@ impl Context {
 
     /// The value a boxed object stands for: its own field named by `NAME_BOXED`.
     pub(super) fn unboxed(&self, v: &Value) -> Option<Value> {
-        if v.read_table(|t| t.kind == abi::OBJECT && t.flags & BOXED != 0) != Some(true) { return None; }
+        if v.read_table(|t| t.kind == abi::OBJECT && t.flags & BOXED != 0 && t.text_elements().is_none()) != Some(true) { return None; }
         let constant = self.state().module.kind_names.iter().find(|(k, _)| *k == abi::NAME_BOXED).map(|(_, c)| *c)?;
         let inner = self.raw_get(v, self.constant(constant)).ok().flatten()?;
         (inner.tag() != abi::HOLE).then_some(inner)
@@ -1297,7 +1297,7 @@ service! {
     }
     fn lumen_d1_concat(ctx, r, a, b, c, imm) {
         let count = c.saturating_sub(b).saturating_add(1);
-        let v = match ctx.concat_quick(&r, b, count) {
+        let v = match ctx.concat_quick(&r, b, count, (a == b || imm == 1).then_some(a)) {
             Some(v) => v?,
             None => ctx.concat_all(r.list(ctx, b, count)?)?,
         };

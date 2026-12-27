@@ -543,6 +543,12 @@ fn allowed_keys(ctx: &Context, list: &Value) -> Res<Vec<Value>> {
     let mut out: Vec<Value> = Vec::new();
     for item in snapshot(ctx, list)? {
         let key = if item.is_text() {
+            // An explicit key list bypasses own-key enumeration. Filter it once,
+            // before a lookup can expose an internal slot or run its getter.
+            if ctx.rules().has(Rules::TEXT_KEYS) {
+                let Some(name) = ctx.text_of(&item) else { return ctx.exhausted() };
+                if !super::super::table::public_name(&name) { continue; }
+            }
             item
         } else if item.as_num().is_some() {
             ctx.new_spelled(&ctx.display(&item, false)?)?
@@ -630,6 +636,21 @@ mod tests {
         Rules::new(crate::aot_abi::ZERO_BASED, UTF16, abi::NumberFormat::Shortest)
             .with(Rules::TEXT_KEYS).with(Rules::FIELDS_ARE_KEYS).with(Rules::PROTOTYPE_FIELD).with(Rules::DOUBLE_NUMBERS)
             .with(Rules::SPARSE_LISTS).with(Rules::DISTINCT_NULL)
+    }
+
+    #[test]
+    fn a_replacer_list_cannot_expose_internal_names() {
+        crate::managed::dynamic::image::tests::with_names(rules(), &["\0x", "visible", "\0long internal slot", "a\0b"], |ctx| {
+            let object = record(ctx).unwrap();
+            for i in 0..4 {
+                ctx.set_field(&object, ctx.constant(i), Value::int(i64::from(i))).unwrap();
+            }
+            let keys = sequence(ctx, (0..4).map(|i| ctx.constant(i).clone()).collect()).unwrap();
+            for list in [Value::NIL, keys] {
+                let result = stringify(ctx, &[object.clone(), list]).unwrap();
+                assert_eq!(ctx.display(&result, false).unwrap(), r#"{"visible":1,"a\u0000b":3}"#);
+            }
+        });
     }
 
     #[test]

@@ -735,8 +735,7 @@ impl Compiler<'_> {
         self.expr(right, keys)?;
         self.emit(Op::BranchNil { test: keys, when: true, empty: true, to: end });
         self.b().copy(object, keys);
-        self.constant(at, "constructor");
-        self.emit(Op::library(keys, I::AllKeys, [keys, at]));
+        self.emit(Op::library(keys, I::AllKeys, [keys]));
         // Only an object can lose a property while the loop runs.
         let live = self.reg();
         self.emit(Op::IsKind { dst: live, src: object, kinds: super::library::any_object(), negate: false });

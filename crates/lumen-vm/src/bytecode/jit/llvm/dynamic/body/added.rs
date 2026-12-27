@@ -3,6 +3,7 @@
 //! with room for one more field takes that step here, without a service. A site that meets several shapes finds
 //! the step for each, or the slot where the object has the field already, by shape and name (see [`abi::Lookup`]).
 //! Initializing stores try their own record inline. All sites share the full lookup.
+use super::super::births::changes;
 use super::{abi, borrowed, direct, emit, found, words, Bin, Block, FunctionBuilder, IntCC, Lower, MemKind, Rules, Type, Value};
 use lumen_codegen::{ConvOp, Function, Signature};
 use std::mem::offset_of;
@@ -61,13 +62,6 @@ impl Lower<'_, '_, '_> {
     }
 }
 
-/// Whether nothing that a record relies on changed since the count was `then`.
-fn unchanged(b: &mut FunctionBuilder<'_>, stack: Value, then: Value) -> Value {
-    let counter = b.load(MemKind::I64, stack, offset_of!(abi::CallStack, changes) as i32);
-    let now = b.load(MemKind::I32, counter, 0);
-    b.icmp(IntCC::Eq, now, then)
-}
-
 /// The step that the shared record for the shape and the name gives: the next shape and the count of fields with it.
 /// Control goes to `miss` when there is none for this prototype.
 fn shared_step(b: &mut FunctionBuilder<'_>, ctx: Value, (shape, proto): (Value, Value), name: Value, miss: Block) -> (Value, Value) {
@@ -76,12 +70,13 @@ fn shared_step(b: &mut FunctionBuilder<'_>, ctx: Value, (shape, proto): (Value, 
     let kind = b.load(MemKind::I32, record, field(offset_of!(abi::Lookup, kind)));
     let inherits = b.load(MemKind::I64, record, field(offset_of!(abi::Lookup, proto)));
     let then = b.load(MemKind::I32, record, field(offset_of!(abi::Lookup, changes)));
+    let now = changes(b, stack);
     let (wanted, zero) = (b.iconst(Type::I32, i64::from(abi::LOOKUP_ADD)), b.iconst(Type::I64, 0));
     let tests = [
         b.icmp(IntCC::Eq, kind, wanted),
         b.icmp(IntCC::Eq, proto, inherits),
         b.icmp(IntCC::Ne, proto, zero),
-        unchanged(b, stack, then),
+        b.icmp(IntCC::Eq, now, then),
     ];
     let hit = emit::all(b, &tests);
     b.guard(hit, miss);
@@ -111,7 +106,7 @@ fn replace(b: &mut FunctionBuilder<'_>, ctx: Value, (view, shape): (Value, Value
 }
 
 /// Put the word at `value` in the empty place `at`, with another owner unless it `moves`.
-fn give(b: &mut FunctionBuilder<'_>, value: Value, tag: Value, at: Value, moves: bool) {
+pub(super) fn give(b: &mut FunctionBuilder<'_>, value: Value, tag: Value, at: Value, moves: bool) {
     if !moves { return words::copy_into(b, value, tag, at); }
     let zero = b.iconst(Type::I64, 0);
     for offset in [0, abi::BITS_OFFSET as i32] {
@@ -136,14 +131,8 @@ fn forget_natives(b: &mut FunctionBuilder<'_>, view: Value) {
 /// Have the object that the word at `cell` refers to, and its view, say that it has the shape `to` with `count` fields,
 /// which are there.
 pub(super) fn publish(b: &mut FunctionBuilder<'_>, cell: Value, view: Value, to: Value, count: Value) {
-    let field = |offset: usize| offset as i32;
     let zero = b.iconst(Type::I64, 0);
-    let grown = b.load(MemKind::I64, view, field(offset_of!(abi::Direct, grown)));
-    let lasting = b.iconst(Type::I64, abi::GROWN_LASTING as i64);
-    let held = b.binary(Bin::Bor, to, lasting);
-    b.store(MemKind::I64, grown, held, abi::GROWN_SHAPE_OFFSET);
-    b.store(MemKind::I64, grown, count, abi::GROWN_COUNT_OFFSET);
-    b.store(MemKind::I64, view, to, field(offset_of!(abi::Direct, shape)));
+    publish_view(b, view, to, count);
     // An object that has its fields in its slot tells their shape there, too.
     let object = b.load(MemKind::I64, cell, abi::BITS_OFFSET as i32);
     let own = b.load(MemKind::I64, object, abi::RECORD_SHAPE as i32);
@@ -151,6 +140,15 @@ pub(super) fn publish(b: &mut FunctionBuilder<'_>, cell: Value, view: Value, to:
     let own = b.select(here, to, zero);
     b.store(MemKind::I64, object, own, abi::RECORD_SHAPE as i32);
     forget_natives(b, view);
+}
+
+pub(super) fn publish_view(b: &mut FunctionBuilder<'_>, view: Value, to: Value, count: Value) {
+    let grown = b.load(MemKind::I64, view, offset_of!(abi::Direct, grown) as i32);
+    let lasting = b.iconst(Type::I64, abi::GROWN_LASTING as i64);
+    let held = b.binary(Bin::Bor, to, lasting);
+    b.store(MemKind::I64, grown, held, abi::GROWN_SHAPE_OFFSET);
+    b.store(MemKind::I64, grown, count, abi::GROWN_COUNT_OFFSET);
+    b.store(MemKind::I64, view, to, offset_of!(abi::Direct, shape) as i32);
 }
 
 fn emit_add(b: &mut FunctionBuilder<'_>, way: Way) {
@@ -190,28 +188,9 @@ fn store(b: &mut FunctionBuilder<'_>, Way { removes, moves, alone }: Way, [ctx, 
     let room = b.load(MemKind::I64, view, field(offset_of!(abi::Direct, field_room)));
     let (stack, record) = borrowed::record_of(b, ctx, site, other);
 
-    // The record is one of an added field, for this shape and prototype, and nothing it relies on
-    // changed. A table that may not take a field in place has no room.
-    let step = offset_of!(abi::Method, function);
-    let (from, inherits) = (
-        b.load(MemKind::I64, record, field(offset_of!(abi::Method, shape))),
-        b.load(MemKind::I64, record, field(offset_of!(abi::Method, proto))),
-    );
-    let then = b.load(MemKind::I32, record, field(offset_of!(abi::Method, changes)));
-    let replaces = b.load(MemKind::I32, record, field(offset_of!(abi::Method, slot)));
-    let own_count = b.load(MemKind::I64U32, record, field(step + abi::AUX_OFFSET as usize));
-    let (none, zero) = (b.iconst(Type::I32, 0), b.iconst(Type::I64, 0));
-    let tests = [
-        b.icmp(IntCC::Eq, shape, from),
-        b.icmp(IntCC::Ne, shape, zero),
-        b.icmp(IntCC::Eq, proto, inherits),
-        b.icmp(IntCC::Ne, proto, zero),
-        unchanged(b, stack, then),
-        b.icmp(IntCC::Eq, replaces, none),
-    ];
-    let hit = emit::all(b, &tests);
+    let now = changes(b, stack);
+    let (hit, next, own_count) = step(b, record, shape, proto, now);
     b.guard(hit, other);
-    let next = b.load(MemKind::I64, record, field(step + abi::BITS_OFFSET as usize));
     b.jump(takes, &[next, own_count]);
 
     b.switch_to_block(other);
@@ -239,6 +218,55 @@ fn store(b: &mut FunctionBuilder<'_>, Way { removes, moves, alone }: Way, [ctx, 
     give(b, value, tag, slot, moves);
     publish(b, object, view, to, count);
     b.jump(done, &[]);
+}
+
+/// Whether this site's addition still applies, the resulting shape and the count
+/// with the new field. A zero count is not an addition. Check it against room or
+/// the expected slot before using the shape.
+fn step(b: &mut FunctionBuilder<'_>, record: Value, shape: Value, proto: Value, now: Value) -> (Value, Value, Value) {
+    let field = |offset: usize| offset as i32;
+    let from = b.load(MemKind::I64, record, field(offset_of!(abi::Method, shape)));
+    let inherits = b.load(MemKind::I64, record, field(offset_of!(abi::Method, proto)));
+    let then = b.load(MemKind::I32, record, field(offset_of!(abi::Method, changes)));
+    let replaces = b.load(MemKind::I32, record, field(offset_of!(abi::Method, slot)));
+    let value = offset_of!(abi::Method, function);
+    let count = b.load(MemKind::I64U32, record, field(value + abi::AUX_OFFSET as usize));
+    let next = b.load(MemKind::I64, record, field(value + abi::BITS_OFFSET as usize));
+    let (none, zero) = (b.iconst(Type::I32, 0), b.iconst(Type::I64, 0));
+    let tests = [
+        b.icmp(IntCC::Eq, shape, from),
+        b.icmp(IntCC::Ne, shape, zero),
+        b.icmp(IntCC::Eq, proto, inherits),
+        b.icmp(IntCC::Ne, proto, zero),
+        b.icmp(IntCC::Eq, now, then),
+        b.icmp(IntCC::Eq, replaces, none),
+    ];
+    (emit::all(b, &tests), next, count)
+}
+
+/// Prove the whole path from an empty shape before making any change. Each
+/// record is for a particular store instruction. Its predecessor must be the
+/// previous record's successor, including when two classes use the same names.
+pub(super) fn chain(
+    b: &mut FunctionBuilder<'_>, stack: Value, sites: &[u32], mut shape: Value, proto: Value, now: Value, miss: Block,
+) -> Value {
+    let count = b.load(MemKind::I64, stack, offset_of!(abi::CallStack, method_count) as i32);
+    let last = b.iconst(Type::I64, i64::from(*sites.iter().max().unwrap()));
+    let fits = b.icmp(IntCC::Ule, last, count);
+    b.guard(fits, miss);
+    let first = b.load(MemKind::I64, stack, offset_of!(abi::CallStack, methods) as i32);
+    let mut tests = Vec::with_capacity(2 * sites.len());
+    for (i, &site) in sites.iter().enumerate() {
+        let index = b.iconst(Type::I64, i64::from(site - 1));
+        let record = b.scaled_addr(first, index, std::mem::size_of::<abi::Method>() as i64);
+        let (hit, next, fields) = step(b, record, shape, proto, now);
+        let wanted = b.iconst(Type::I64, i as i64 + 1);
+        tests.extend([hit, b.icmp(IntCC::Eq, fields, wanted)]);
+        shape = next;
+    }
+    let hit = emit::all(b, &tests);
+    b.guard(hit, miss);
+    shape
 }
 
 #[cfg(all(test, target_pointer_width = "64"))]
@@ -316,6 +344,52 @@ mod tests {
         assert_eq!((get(&m, GROWN), get(&m, GROWN + abi::GROWN_COUNT_OFFSET as usize)), (AFTER | abi::GROWN_LASTING, 2));
         assert_eq!(get(&m, VIEW + offset_of!(abi::Direct, shape)), AFTER);
         assert_eq!(get(&m, VIEW + offset_of!(abi::Direct, own_native)) as u32, 0);
+    }
+
+    #[test]
+    fn all_additions_must_link_at_one_count_before_the_first_store() {
+        let mut f = Function::new("chain", Signature::new(vec![Type::I64], vec![Type::I64]));
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let stack = b.block_params(entry)[0];
+        let miss = b.create_block();
+        let shape = b.iconst(Type::I64, BEFORE as i64);
+        let proto = b.iconst(Type::I64, 0x40);
+        let now = changes(&mut b, stack);
+        let next = chain(&mut b, stack, &[1, 2], shape, proto, now, miss);
+        b.ret(&[next]);
+        b.switch_to_block(miss);
+        b.ret(&[shape]);
+        b.finish();
+        lumen_codegen::verify::verify(&f).unwrap();
+        let result = |m: Vec<u8>| {
+            let mut env = BufferEnv { mem: m.clone() };
+            let shape = run(&f, &mut env, &[STACK as u64]).unwrap()[0];
+            assert_eq!(env.mem, m);
+            shape
+        };
+        let mut m = memory();
+        let width = std::mem::size_of::<abi::Method>();
+        let second = RECORD + width;
+        m.copy_within(RECORD..second, second);
+        let count = offset_of!(abi::Method, function) + abi::AUX_OFFSET as usize;
+        put(&mut m, STACK + offset_of!(abi::CallStack, method_count), 2);
+        put32(&mut m, RECORD + count, 1);
+        put(&mut m, second + offset_of!(abi::Method, shape), AFTER);
+        put(&mut m, second + offset_of!(abi::Method, function) + abi::BITS_OFFSET as usize, 0x3000);
+        assert_eq!(result(m.clone()), 0x3000);
+        for (at, value) in [
+            (STACK + offset_of!(abi::CallStack, method_count), 1),
+            (COUNTER, 6), (RECORD + count, 0), (second + count, 3),
+            (second + offset_of!(abi::Method, shape), BEFORE as u32),
+            (second + offset_of!(abi::Method, slot), 1),
+            (second + offset_of!(abi::Method, changes), 4),
+            (second + offset_of!(abi::Method, proto), 0x50),
+        ] {
+            let mut changed = m.clone();
+            put32(&mut changed, at, value);
+            assert_eq!(result(changed), BEFORE, "change at {at}");
+        }
     }
 
     /// [`memory`] where the site knows another shape, and a shared record for this one of `kind` under the key bit.

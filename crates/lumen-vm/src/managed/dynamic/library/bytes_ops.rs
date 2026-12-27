@@ -290,7 +290,7 @@ fn splice(ctx: &Context, args: &[Value]) -> Res<Value> {
         Kind::Dynamic(Object::Bytes(b)) => b.vec(|b| {
             let from = start.map_or(0, |n| clamp(n, b.len()));
             let to = stop.map_or(b.len(), |n| clamp(n, b.len())).max(from);
-            b.try_reserve(source.len()).ok()?;
+            b.try_reserve(source.len().saturating_sub(to - from)).ok()?;
             b.splice(from..to, source.iter().copied());
             Some(())
         }),

@@ -37,6 +37,48 @@
       "calls"
     ]
   },
+  "javascript/arguments_object.js": {
+    "row": "Return an arguments object without using descriptor functions. Check its length, own enumerable keys and iteration.",
+    "groups": [
+      "calls",
+      "objects",
+      "iteration"
+    ]
+  },
+  "javascript/library_intrinsics.js": {
+    "row": "Replace public object operations before creating arguments and forwarding descriptor and enumeration requests through a proxy.",
+    "groups": [
+      "calls",
+      "objects"
+    ]
+  },
+  "javascript/date_entries.js": {
+    "row": "Enumerate a Date before and after adding a field, then copy and update the time independently of that field.",
+    "groups": [
+      "objects",
+      "calls"
+    ]
+  },
+  "javascript/delete_closed.js": {
+    "row": "Delete missing, inherited and own properties on sealed and frozen objects in strict and ordinary code and through reflection.",
+    "groups": [
+      "objects",
+      "control"
+    ]
+  },
+  "javascript/boxed_indices.js": {
+    "row": "Enumerate a boxed string with a supplementary character and an extra field. Read and attempt to write individual code units and the hidden length.",
+    "groups": [
+      "objects",
+      "iteration"
+    ]
+  },
+  "javascript/normalize_forms.js": {
+    "row": "Compose and decompose non-ASCII text with canonical and compatibility normalization forms.",
+    "groups": [
+      "text"
+    ]
+  },
   "javascript/async_order.js": {
     "row": "Interleave async workers and promise chains, then settle, race and catch rejections, logging the order of continuations. Variants: other round counts.",
     "groups": [
@@ -61,6 +103,13 @@
       "control"
     ]
   },
+  "javascript/changed_prototype_keys.js": {
+    "row": "Enumerate inherited fields beside constructors, class methods and hidden shadowing accessors, then change which keys are present.",
+    "groups": [
+      "objects",
+      "iteration"
+    ]
+  },
   "javascript/classes.js": {
     "row": "Build a class hierarchy with private fields, accessors, statics, super calls and instanceof checks. Variants: other hierarchy depth, field initializers versus constructor writes.",
     "groups": [
@@ -77,8 +126,95 @@
       "collections"
     ]
   },
+  "javascript/changed_boxed_fields.js": {
+    "row": "Warm up missing properties on plain objects, then read the same fields on string boxes and through changing prototype chains.",
+    "groups": [
+      "objects",
+      "text"
+    ]
+  },
   "javascript/changed_classes.js": {
     "row": "Read and store through accessors and construct in loops, then replace, shadow, remove and inherit the accessors, change prototypes, and return other objects from constructors. Variants: changes in the middle of a loop, accessors and constructors that throw.",
+    "groups": [
+      "objects",
+      "calls",
+      "exceptions"
+    ]
+  },
+  "javascript/changed_lengths.js": {
+    "row": "Resize, shrink and transfer views during iteration, change list lengths and scan text with different representations.",
+    "groups": [
+      "collections",
+      "numeric",
+      "text"
+    ]
+  },
+  "javascript/changed_initializers.js": {
+    "row": "Construct retained objects in loops while methods, inherited setters, getters and prototypes change. Observe field order, subclass fields, replacement returns, frozen properties and a partially initialized object after a throw.",
+    "groups": [
+      "objects",
+      "calls",
+      "exceptions"
+    ]
+  },
+  "javascript/changed_private_instances.js": {
+    "row": "Carry private instances through loops and branch joins, keep one on selected paths, throw it out of a loop and replace its class members from a call.",
+    "groups": [
+      "objects",
+      "calls",
+      "exceptions"
+    ]
+  },
+  "javascript/changed_frame_exits.js": {
+    "row": "Keep arguments, rest values, captured locals and cyclic temporaries alive through returns, throws, generator suspension and a tail call, collecting where available.",
+    "groups": [
+      "objects",
+      "calls",
+      "exceptions"
+    ]
+  },
+  "javascript/changed_local_instances.js": {
+    "row": "Take apart returned objects in ordinary calls, carry their only owned references through loops, publish on one path and change the class at a call or while handling an exception.",
+    "groups": [
+      "objects",
+      "calls",
+      "exceptions"
+    ]
+  },
+  "javascript/changed_parents.js": {
+    "row": "Change the immediate parent during construction loops and check forwarded arguments, declared fields, early receiver reads, replacement objects, and the order and ownership of writes.",
+    "groups": [
+      "objects",
+      "calls",
+      "exceptions"
+    ]
+  },
+  "javascript/changed_field_regions.js": {
+    "row": "Read and overwrite fields across branches and loops, changing the receiver and its layout through an alias, a getter, a call and a thrown value.",
+    "groups": [
+      "objects",
+      "calls",
+      "exceptions"
+    ]
+  },
+  "javascript/changed_results.js": {
+    "row": "Project text and reference fields from returned records and instances, change the factory during a loop, and check errors and retained owners.",
+    "groups": [
+      "objects",
+      "calls",
+      "exceptions"
+    ]
+  },
+  "javascript/changed_forwarding.js": {
+    "row": "Forward empty and populated argument lists, replace the parent while an instance remains live, and preserve receiver identity, field owners and throws.",
+    "groups": [
+      "objects",
+      "calls",
+      "exceptions"
+    ]
+  },
+  "javascript/changed_declared_fields.js": {
+    "row": "Keep declared fields in definition order over inherited setters, parent replacements, retained text and shared references. Check effects and exceptional initializers run once.",
     "groups": [
       "objects",
       "calls",
@@ -192,6 +328,13 @@
     "groups": [
       "objects",
       "calls"
+    ]
+  },
+  "javascript/function_spelling.js": {
+    "row": "Convert two closures to text by coercion and through the function prototype, preserving comments and whitespace.",
+    "groups": [
+      "calls",
+      "text"
     ]
   },
   "javascript/function_values.js": {

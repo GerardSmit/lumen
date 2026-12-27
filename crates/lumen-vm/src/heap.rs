@@ -103,6 +103,9 @@ const GC_DEFERRED: u32 = match PROFILE {
     Profile::Standard => 0,
     Profile::Embedded | Profile::Minimal => 1 << 29,
 };
+/// Survived a full counted trial. A new box starts without this hint, including on
+/// standalone heaps where there is no young bitmap. Any other scratch reset forgets it.
+const GC_SURVIVED: u32 = 1 << 28;
 /// The language keeps something about the box outside its payload ([`GcBox::gc_note_side`]).
 const GC_SIDE: u32 = 1 << 27;
 /// Proven garbage that waits to be emptied: gone for every weak handle.
@@ -622,8 +625,16 @@ impl<T: GcPayload> GcBox<T> {
     }
     #[inline]
     pub(crate) fn gc_reset(&self) {
+        self.gc_finish_trial(false);
+    }
+    #[inline]
+    pub(crate) fn gc_survived(&self) -> bool {
+        self.gc_scratch().get() & GC_SURVIVED != 0
+    }
+    #[inline]
+    pub(crate) fn gc_finish_trial(&self, survived: bool) {
         let c = self.gc_scratch();
-        c.set(c.get() & GC_KEPT);
+        c.set(c.get() & GC_KEPT | if survived { GC_SURVIVED } else { 0 });
     }
     /// Tell the collector that the language's tables have edges or entries of this box, so that it
     /// asks for them ([`GcBox::gc_side`]). There is no way back: the tables are asked, not trusted.

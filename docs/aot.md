@@ -27,6 +27,10 @@ lumen-cli upload COM3 app.lumup --target-out device.target
 `compile` uses the same walker as `include_js!`. Entries default to ES modules;
 `--script` selects a classic script. `--node-modules` bundles resolvable package
 dependencies, including CommonJS wrappers. `--keep-source` retains function text.
+For JavaScript with `--backend llvm`, this option also preserves comments and
+spacing for `String(fn)` and `Function.prototype.toString`. The object file embeds
+the selected function bodies as plain text. Nested functions share their
+enclosing text. Omit the option to keep source out of the image.
 TypeScript uses the existing type stripper. An output that aliases any bundled
 source is rejected. Luau, GDScript and Python entries go through the shared-VM
 path described in [Shared-VM languages](#shared-vm-languages).

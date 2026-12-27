@@ -125,6 +125,8 @@ pub(in super::super) struct Typed {
     /// By instruction, the number of its register and name together, and the registers by that number.
     places: BTreeMap<usize, u32>,
     placed: Vec<u32>,
+    /// Deepest loop using each field with its receiver live at the header.
+    carried: BTreeMap<u32, usize>,
     /// Places whose numeric value can survive a loop backedge.
     scalars: BTreeSet<u32>,
     shapes: BTreeMap<Node, loans::Loans>,
@@ -406,7 +408,8 @@ impl Typed {
             states: BTreeMap::new(), held: BTreeMap::new(), live: BTreeMap::new(), falls_back: BTreeSet::new(),
             elements: BTreeMap::new(), expected: BTreeSet::new(), counts: BTreeSet::new(), whole: BTreeMap::new(),
             loans: BTreeMap::new(), straight: BTreeSet::new(), copies: BTreeSet::new(), quiet: BTreeSet::new(), lengths: BTreeSet::new(),
-            busy: BTreeSet::new(), lends: false, fields: BTreeMap::new(), places: BTreeMap::new(), placed: vec![], scalars: BTreeSet::new(),
+            busy: BTreeSet::new(), lends: false, fields: BTreeMap::new(), places: BTreeMap::new(), placed: vec![],
+            carried: BTreeMap::new(), scalars: BTreeSet::new(),
             shapes: BTreeMap::new(), paths: Default::default(), facts: BTreeMap::new(), spans: Default::default(),
             clean: Default::default(),
         }
@@ -1102,16 +1105,24 @@ impl<'f> Lower<'_, 'f, '_> {
         Ok(true)
     }
 
+    /// Store a promoted scalar in an empty word, in a frame or in an object.
+    pub(super) fn put_promoted(&mut self, base: Value, offset: i32, kind: Kind, v: Value) -> Result<u32, String> {
+        let tag = kind.tag().ok_or("a value without a tag")?;
+        let word = self.int(tag);
+        self.put_tag(base, offset, word);
+        let (width, bits) = match kind {
+            Kind::Num => (MemKind::F64, v),
+            Kind::Int | Kind::Big => (MemKind::I64, v),
+            _ => (MemKind::I64, self.b.convert(ConvOp::Sext, Type::I64, v)),
+        };
+        self.b.store(width, base, bits, offset + abi::BITS_OFFSET as i32);
+        Ok(tag)
+    }
+
     /// Write numbers back to the activation.
     pub(super) fn write_back(&mut self, values: &[(u32, Kind, Value)]) -> Result<(), String> {
         for &(r, kind, v) in values {
-            let tag = kind.tag().ok_or("a value without a tag")?;
-            let word = self.int(tag);
-            match kind {
-                Kind::Num => self.put(r, word, MemKind::F64, v),
-                Kind::Int | Kind::Big => self.put(r, word, MemKind::I64, v),
-                _ => { let v = self.b.convert(ConvOp::Sext, Type::I64, v); self.put(r, word, MemKind::I64, v); }
-            }
+            let tag = self.put_promoted(self.base, (r * abi::WORD_BYTES) as i32, kind, v)?;
             self.known.insert(r, tag);
         }
         Ok(())
@@ -1153,6 +1164,7 @@ impl<'f> Lower<'_, 'f, '_> {
         self.overlay = Some(Overlay { vars: Vars::new(), regs: Regs::new(), edges: vec![], whole: Default::default(), lent: Default::default(), late: false, lending: t.lending(), span: None, window: false });
         for (&(state, pc), entering) in &t.states {
             let (out, handlers) = &t.nodes[&(state, pc)];
+            let resumes = self.resumes.len();
             (self.state, self.out) = (state, *out);
             self.b.switch_to_block(blocks[&(state, pc)]);
             if pc == 0 || t.busy.contains(&pc) { accessors.clear(&mut self.b); }
@@ -1185,18 +1197,21 @@ impl<'f> Lower<'_, 'f, '_> {
             // resumable calls still require a fully materialized frame.
             if !self.cold() {
                 enum Window<'a> {
+                    Initialization(ir::classes::initialization::Initialization),
                     Scan(super::streams::Projection),
                     Primitive(super::twin::NumericCall),
                     Scalar(&'a super::twin::Site),
                 }
                 let sites = self.sites;
                 let windows = [
+                    self.initializations.get(&pc).cloned().map(Window::Initialization),
                     self.scans.get(&pc).cloned().map(Window::Scan),
                     self.numeric.get(&pc).cloned().map(Window::Primitive),
                     sites.get(&(self.unit, pc)).map(Window::Scalar),
                 ];
                 for window in windows.into_iter().flatten() {
                     let next = match &window {
+                        Window::Initialization(p) => Some(p.next),
                         Window::Scan(p) => Some(p.call + 1),
                         Window::Primitive(p) => Some(p.pack.next),
                         Window::Scalar(site) => site.continuation(),
@@ -1208,9 +1223,16 @@ impl<'f> Lower<'_, 'f, '_> {
                         self.write_back(&start)?;
                         &[]
                     };
-                    self.overlay()?.regs = survivors(self.f, entering, pc, to);
+                    // A guarded initializer can jump over the general call. Its
+                    // argument copies on the other arm did not overwrite anything.
+                    self.overlay()?.regs = if let Window::Initialization(p) = &window {
+                        let mut regs = entering.clone();
+                        regs.retain(|&r, _| !p.writes(r as usize));
+                        regs
+                    } else { survivors(self.f, entering, pc, to) };
                     self.overlay()?.window = true;
                     match window {
+                        Window::Initialization(plan) => self.initialize_fields(&plan, promoted)?,
                         Window::Scan(plan) => self.projected_scan(&plan)?,
                         Window::Primitive(plan) => self.numeric_call(&plan, promoted)?,
                         Window::Scalar(site) => self.projected_call(site, promoted)?,
@@ -1233,7 +1255,7 @@ impl<'f> Lower<'_, 'f, '_> {
                 let before = regs.clone();
                 let needs = policy.apply(act, &mut regs, &t.live[&pc], &mut committed, &|r| t.clean.at(pc, r as usize));
                 self.overlay()?.late = false;
-                let (mut straight, mut had, mut reading, mut scalar) = (false, fields::Had::Nothing, None, None);
+                let (mut straight, mut had, mut reading, mut saved) = (false, fields::Had::Nothing, None, fields::Saved::default());
                 self.one_way = None;
                 if t.lends {
                     let mut lent = self.overlay()?.lent.clone();
@@ -1244,7 +1266,7 @@ impl<'f> Lower<'_, 'f, '_> {
                     t.follow_paths(self.f, plan, act, pc, &before, reading, &mut facts);
                     t.follow_shapes(plan, act, pc, &before, needs.is_some(), reading, &mut shaped);
                     let (checked, field) = accessors.follow(&mut self.b, &t, pc, plan, act, &before);
-                    scalar = field;
+                    saved = field;
                     if let Some(var) = checked {
                         let ir::Op::HasAccessor { dst, on, name, setter, function } = &self.f.code[pc].op else { unreachable!() };
                         let dst = *dst as u32;
@@ -1290,7 +1312,7 @@ impl<'f> Lower<'_, 'f, '_> {
                 }
                 if straight {
                     self.overlay()?.regs = regs.clone();
-                    self.straight(&t, act, &before, (had, reading, scalar), bail, &mut skipped)?;
+                    self.straight(&t, act, &before, (had, reading, saved), bail, &mut skipped)?;
                     continue;
                 }
                 let Some(needs) = needs else {
@@ -1338,7 +1360,7 @@ impl<'f> Lower<'_, 'f, '_> {
                             continue;
                         }
                     }
-                    let passed = if matches!(act, Act::Call { .. }) && t.acts[&pc].len() == 1 && used.is_some() {
+                    let passed = if matches!(act, Act::Call { .. } | Act::Attempt { .. }) && t.acts[&pc].len() == 1 && used.is_some() {
                         self.pass_numbers(&before)?
                     } else { BTreeSet::new() };
                     let values = self.held(&before, |r| {
@@ -1458,6 +1480,9 @@ impl<'f> Lower<'_, 'f, '_> {
             }
             while let Some((block, to, regs, held_whole, lent, hit)) = self.overlay()?.edges.pop() {
                 self.b.switch_to_block(block);
+                // Resume dispatch can join a call after the definitions
+                // that invalidated its incoming proofs.
+                if self.resumes.len() != resumes { accessors.clear(&mut self.b); }
                 self.known.clear();
                 let kept = t.loans.get(&to).cloned().unwrap_or_default();
                 if !kept.is_subset(&lent) { return Err(format!("no loans {kept:?} of {lent:?} on the way from {pc} to {}", to.1)); }
@@ -1479,6 +1504,7 @@ impl<'f> Lower<'_, 'f, '_> {
                 // Entering a loop that releases registers on the way in. A handler continues in the
                 // general body with what it reads.
                 if let Some(released) = t.clean.entering(self.pc, to.1) {
+                    accessors.clear(&mut self.b);
                     let released: Vec<u32> = released.iter().map(|&r| r as u32).collect();
                     let handlers = &t.nodes[&to].1;
                     let values = self.held(&regs, |r| handlers.iter().any(|pad| t.live[pad].contains(&r)))?;
@@ -1513,7 +1539,7 @@ impl<'f> Lower<'_, 'f, '_> {
                     self.pc = to.1;
                     // It counts with doubles, and can leave past the loop: the integers are found again there.
                     self.overlay()?.whole.clear();
-                    self.contiguous(&t, to)?;
+                    self.contiguous(&t, to, &accessors)?;
                     self.pc = from;
                     // The loop above it may have counted on.
                     for &r in t.whole.get(&to).into_iter().flatten() {

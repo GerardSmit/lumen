@@ -35,24 +35,28 @@ pub(in crate::managed::dynamic) use proto::Unhooked;
 pub(in crate::managed) use placed::{slab_budget, InSlot, NewTable, TableBox, TABLE_SLOTS};
 pub(in crate::managed::dynamic) use proto::GUARD_CALL;
 
-/// A stored property: a plain value, or a getter and setter pair.
+/// Only Plain may occupy a writable shape slot. Descriptors live in the
+/// dictionary, so installing one also invalidates existing slot addresses.
 #[derive(Clone, Debug)]
 #[repr(u32)]
 pub enum Prop {
     Plain(Value),
     Getset(Box<Getset>),
+    /// Non-writable data, with its configurable bit.
+    Locked(bool, Value),
 }
 
 #[derive(Clone, Debug)]
 pub struct Getset {
     pub get: Value,
     pub set: Value,
+    pub configurable: bool,
 }
 
 impl Prop {
     fn edges(&self) -> impl Iterator<Item = &Value> {
         let (first, second) = match self {
-            Self::Plain(v) => (v, None),
+            Self::Plain(v) | Self::Locked(_, v) => (v, None),
             Self::Getset(g) => (&g.get, Some(&g.set)),
         };
         core::iter::once(first).chain(second)
@@ -75,7 +79,8 @@ pub struct Rest {
     pub meta: Value,
     /// A list of the callables that hash and compare the keys, or NIL for the default rules.
     pub keys: Value,
-    /// The properties of a collection, allocated on the first write.
+    /// The property table of a collection, allocated on the first write, or the
+    /// text whose units an object presents as its own properties. Both are traced.
     properties: Value,
     /// The type codes a program labelled the keys and the values with. A labelled list or map keeps the class of its elements in `name`.
     pub labels: (u32, u32),
@@ -268,6 +273,23 @@ impl Shape {
 
     fn grows(&self) -> bool { self.grown.is_some() }
 
+    /// A family of short-lived records with the same own fields. Each holds its
+    /// shape by count. Deletion or extension goes through the usual dictionary.
+    #[cfg(feature = "aot-regex")]
+    pub(super) fn shared_fields(ctx: &Context, kind: u32, fields: &[&str]) -> Res<Rc<Self>> {
+        let (mut names, mut hashes) = (Vec::new(), Vec::new());
+        ctx.try_storage(|| names.try_reserve_exact(fields.len()).ok())?;
+        ctx.try_storage(|| hashes.try_reserve_exact(fields.len()).ok())?;
+        for field in fields {
+            let key = ctx.new_text(field)?;
+            hashes.push(ctx.hash(&key)?);
+            names.push(key);
+        }
+        let mut shape = Self::layout(names.into_boxed_slice(), false);
+        shape.grown = Some((hashes.into_boxed_slice(), kind));
+        Ok(Rc::new(shape))
+    }
+
     /// Whether no other shape can have this one's address while the program runs, so the address
     /// names it to compiled code.
     fn lasting(&self) -> bool { self.kept }
@@ -300,15 +322,15 @@ impl Shape {
     }
 }
 
-/// The shape of the slots of a table, by address. The program keeps every shape that grows until it
-/// ends, and nothing looks at the shape of a table after that, so a table counts no owner of one:
-/// its address has [`abi::GROWN_LASTING`] set. That lets compiled code replace one by the next. A
-/// layout is counted as an `Rc` is.
+/// A shape on the program's growth tree lives until the program ends.
+/// Only those addresses have [`abi::GROWN_LASTING`] set, so compiled code
+/// can replace one by the next. Temporary families also have field hashes
+/// but each table must keep an owner after the family's creator is gone.
 pub(super) struct Held(u64);
 
 impl Held {
     pub(super) fn of(shape: &Rc<Shape>) -> Self {
-        if shape.grows() { return Self(Rc::as_ptr(shape) as usize as u64 | abi::GROWN_LASTING); }
+        if shape.grows() && shape.lasting() { return Self(Rc::as_ptr(shape) as usize as u64 | abi::GROWN_LASTING); }
         Self(Rc::into_raw(shape.clone()) as usize as u64)
     }
 
@@ -395,7 +417,8 @@ pub const CLOSED: u8 = 1;
 pub const HAS_MEMBERS: u8 = 2;
 /// A class that may not be instantiated: its refusal message is stored under the key `\0refusal`.
 pub const REFUSES: u8 = 4;
-/// An object or class that stands for a value held under the key named by `NAME_BOXED`.
+/// A wrapper with special key semantics. It either presents text elements or
+/// stands for a value under the key named by `NAME_BOXED`.
 pub const BOXED: u8 = 8;
 /// A table whose entries cannot be removed.
 pub const SEALED: u8 = 16;
@@ -448,6 +471,17 @@ const VIEW_COUNTS: u8 = 4;
 const VIEW_APPENDS: u8 = 8;
 /// The view points at the slots of the fields instead.
 const VIEW_SLOTS: u8 = 16;
+
+/// A compiled scan compares readable + 1 with count in 32 bits. A
+/// shortened prefix must never look complete, even at the service marker.
+#[inline]
+fn element_bounds(len: usize, plain: bool, counts: bool) -> (u32, u32) {
+    if !plain { return (0, 0); }
+    let readable = len.min((u32::MAX - 1) as usize) as u32;
+    assert!(readable < u32::MAX);
+    let count = if counts && readable as usize == len { readable + 1 } else { 0 };
+    (readable, count)
+}
 
 /// An allocation was refused.
 pub(super) struct Full;
@@ -531,7 +565,7 @@ impl Table {
     /// What [`abi::Direct::grown`] and [`abi::Direct::field_room`] say.
     fn growth(&mut self) -> (u64, u64) {
         let open = cfg!(target_pointer_width = "64") && self.kind == abi::OBJECT && self.weak == 0 && !self.scope
-            && self.flags & (READONLY | CLOSED | SEALED | WATCHED) == 0
+            && self.flags & (READONLY | CLOSED | SEALED | WATCHED | BOXED) == 0
             && self.map.is_empty() && self.hidden.is_empty() && self.linear.is_empty();
         match self.fixed.as_mut().filter(|f| open && f.shape.grows()) {
             Some(f) => (core::ptr::from_mut(f) as usize as u64, f.slots.capacity() as u64),
@@ -545,6 +579,9 @@ impl Table {
         match &self.fixed { Some(f) if f.slots.lie_in_place() => self.direct.shape, _ => 0 }
     }
 
+    #[cfg(test)]
+    pub(super) fn exposed_items(&self) -> (u64, u32) { (self.direct.data, self.direct.readable) }
+
     /// Describe the elements to compiled code, after any change. Returns the address.
     #[inline]
     pub(super) fn expose(&mut self) -> u64 {
@@ -552,7 +589,7 @@ impl Table {
         // The elements of a value type are positional, as those of a tuple.
         let plain = (listed || matches!(self.kind, abi::MAP | abi::VALUE)) && self.proto.is_nil() && self.linear.is_empty();
         let counts = plain && !self.opaque && (listed || self.counted && self.kind == abi::MAP);
-        let n = if plain { u32::try_from(self.items.len()).map_or(0, |n| n.min(u32::MAX - 1)) } else { 0 };
+        let (n, count) = element_bounds(self.items.len(), plain, counts);
         let (slots, fields) = match &self.fixed {
             Some(f) if self.items.is_empty() && !f.shape.grows() => ((f.slots.as_ptr() as usize as u64, u16::try_from(f.slots.len()).unwrap_or(0)), true),
             _ => ((self.items.as_mut_ptr() as usize as u64, 0), false),
@@ -580,7 +617,7 @@ impl Table {
             data: slots.0,
             readable: n,
             writable: if writes { n } else { 0 },
-            count: if counts { n + 1 } else { 0 },
+            count,
             room: if appends { u32::try_from(self.items.capacity()).map_or(u32::MAX - 1, |c| c.min(u32::MAX - 1)) } else { 0 },
             length,
             fields: slots.1,
@@ -624,7 +661,7 @@ impl Table {
             self.expose();
             return;
         }
-        let n = if self.view & VIEW_PLAIN != 0 { u32::try_from(self.items.len()).map_or(0, |n| n.min(u32::MAX - 1)) } else { 0 };
+        let (n, count) = element_bounds(self.items.len(), self.view & VIEW_PLAIN != 0, self.view & VIEW_COUNTS != 0);
         let room = u32::try_from(self.items.capacity()).map_or(u32::MAX - 1, |c| c.min(u32::MAX - 1));
         let d = &mut self.direct;
         #[cfg(target_pointer_width = "64")]
@@ -632,7 +669,7 @@ impl Table {
         d.data = self.items.as_mut_ptr() as usize as u64;
         d.readable = n;
         d.writable = if self.view & VIEW_WRITES != 0 { n } else { 0 };
-        d.count = if self.view & VIEW_COUNTS != 0 { n + 1 } else { 0 };
+        d.count = count;
         d.room = if self.view & VIEW_APPENDS != 0 { room } else { 0 };
     }
 
@@ -760,6 +797,31 @@ impl Table {
     fn slot_named(&self, hash: u64, same: &mut impl FnMut(&Value) -> bool) -> Option<usize> {
         let f = self.fixed.as_ref()?;
         f.shape.names.iter().enumerate().position(|(i, n)| Self::may_be(f, i, hash) && same(n))
+    }
+
+    /// A primitive wrapper, with no materialized entries for the units of a text.
+    pub(in crate::managed::dynamic) fn wrapper(proto: Value, value: Value) -> Self {
+        let mut table = Self::new(abi::OBJECT);
+        table.proto = proto;
+        if super::library::is_plain_text(&value) {
+            table.flags |= BOXED;
+            table.properties = value;
+        }
+        table
+    }
+
+    #[inline]
+    pub(in crate::managed::dynamic) fn text_elements(&self) -> Option<&Value> {
+        (self.flags & BOXED != 0 && self.kind == abi::OBJECT && self.properties.is_text()).then(|| &self.properties)
+    }
+
+    /// Once closed, a wrapper with only internal slots and its fixed text
+    /// properties has no configurable or writable own property left.
+    pub(in crate::managed::dynamic) fn fixed_text_only(&self) -> bool {
+        self.flags & CLOSED != 0 && self.text_elements().is_some() && self.every_key().all(|key| {
+            if let Some(short) = Short::of(key.word()) { return short.bytes().first() == Some(&0); }
+            key.with_text(|t| !t.symbol && t.buffer.try_flatten() && t.bytes().first() == Some(&0)) == Some(true)
+        })
     }
 
     pub fn frozen(&self) -> bool {
@@ -975,7 +1037,12 @@ impl Table {
 
     /// Store a property under a key. A plain value of a name in the fixed part goes to its slot,
     /// unless an accessor holds that name in the hashed part.
-    pub(super) fn put(&mut self, hash: u64, key: &Value, value: Prop, mut same: impl FnMut(&Value) -> bool) -> Old {
+    pub(super) fn put(&mut self, hash: u64, key: &Value, value: Prop, same: impl FnMut(&Value) -> bool) -> Old {
+        self.put_checked(hash, key, value, same, false)
+    }
+
+    /// With plain assignment an accessor sends the caller back to the full store.
+    fn put_checked(&mut self, hash: u64, key: &Value, value: Prop, mut same: impl FnMut(&Value) -> bool, plain: bool) -> Old {
         let mut value = value;
         let mut displaced = None;
         let named = self.slot_named(hash, &mut same);
@@ -995,15 +1062,20 @@ impl Table {
                 }
             }
         }
-        if let Some(p) = self.map.find(hash, |k| same(k)) {
-            if let Some(slot) = self.map.val_mut(p) { return Old::Prop(core::mem::replace(slot, value)); }
-        }
+        let vacant = match self.map.map().find_or_vacant(hash, same) {
+            Ok(p) => {
+                let Some(slot) = self.map.val_mut(p) else { return Old::Full };
+                if plain && !matches!(slot, Prop::Plain(_)) { return Old::Full; }
+                return Old::Prop(core::mem::replace(slot, value));
+            }
+            Err(vacant) => vacant,
+        };
         if !self.map.try_reserve(1) { return Old::Full; }
         // The key can be the object of this table, which is borrowed.
         let named = matches!(key.tag(), abi::TEXT | abi::SHORT)
             || key.payload().is_some_and(|p| p.try_borrow().is_ok_and(|p| matches!(p.kind, Kind::Text(_))));
         if named { self.unnamed = false; }
-        self.map.insert_new(hash, key.clone(), value);
+        self.map.map().insert_vacant(vacant, hash, key.clone(), value);
         match displaced { Some(old) => Old::Prop(Prop::Plain(old)), None => Old::Nothing }
     }
 
@@ -1210,6 +1282,12 @@ fn fielded(kind: u32) -> bool {
     matches!(kind, abi::OBJECT | abi::CLASS | abi::VALUE)
 }
 
+/// A string name that an object can expose in a list of names. Symbols have
+/// their own enumeration and a leading NUL reserves a slot for the library.
+pub(in crate::managed::dynamic) fn public_name(text: &Text) -> bool {
+    !text.symbol && text.bytes().first() != Some(&0)
+}
+
 /// Whether `space` reaches the own entry `key` of a container. A value type
 /// also holds positional elements.
 fn owns(rules: Rules, kind: u32, space: access::Space, key: &Value) -> bool {
@@ -1288,18 +1366,49 @@ pub fn receiver_kind(v: &Value) -> Option<u8> {
 mod tests {
     use super::*;
 
+    use crate::managed::dynamic::image::tests::with_module;
+
+    struct Seen(Vec<(u8, usize, usize)>);
+    impl Visitor<Payload> for Seen {
+        fn strong(&mut self, t: &GcBox<Payload>) { self.0.push((b'S', t as *const _ as usize, 0)); }
+        fn weak(&mut self, t: &GcBox<Payload>) { self.0.push((b'W', t as *const _ as usize, 0)); }
+        fn guarded(&mut self, t: &GcBox<Payload>, g: &GcBox<Payload>) {
+            self.0.push((b'G', t as *const _ as usize, g as *const _ as usize));
+        }
+        fn reach(&mut self, _: &GcBox<Payload>) { panic!("table edges are counted"); }
+    }
+
+    #[test]
+    fn a_large_snapshot_resumes_at_either_half_of_a_pair() {
+        with_module(|ctx| {
+            let key = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let value = ctx.new_table(Table::new(abi::OBJECT)).unwrap();
+            let targets = [&key, &value].map(|v| v.payload().unwrap() as *const _ as usize);
+            let mut cursor = Cursor::Pairs { items: alloc::vec![(key, value); 200_000], next: 0 };
+            let mut seen = Seen(Vec::new());
+            let mut from = 0;
+            loop {
+                let resume = cursor.trace(from, 31, &mut seen);
+                let end = (from + 31).min(400_000);
+                assert_eq!(seen.0.len(), end - from);
+                for (i, &edge) in seen.0.iter().enumerate() {
+                    assert_eq!(edge, (b'S', targets[(from + i) % 2], 0));
+                }
+                seen.0.clear();
+                assert_eq!(resume, (end < 400_000).then_some(end));
+                if resume.is_none() { break; }
+                from = end;
+            }
+            // A cursor can be consumed or replaced between slices.
+            if let Cursor::Pairs { items, .. } = &mut cursor { items.truncate(1); }
+            assert_eq!(cursor.trace(1, 0, &mut seen), Some(1));
+            assert_eq!(cursor.trace(from, 31, &mut seen), None);
+            assert!(seen.0.is_empty());
+        });
+    }
+
     #[test]
     fn full_and_resumed_table_traces_visit_the_same_edges() {
-        use crate::managed::dynamic::image::tests::with_module;
-        struct Seen(Vec<(u8, usize, usize)>);
-        impl Visitor<Payload> for Seen {
-            fn strong(&mut self, t: &GcBox<Payload>) { self.0.push((b'S', t as *const _ as usize, 0)); }
-            fn weak(&mut self, t: &GcBox<Payload>) { self.0.push((b'W', t as *const _ as usize, 0)); }
-            fn guarded(&mut self, t: &GcBox<Payload>, g: &GcBox<Payload>) {
-                self.0.push((b'G', t as *const _ as usize, g as *const _ as usize));
-            }
-            fn reach(&mut self, _: &GcBox<Payload>) { panic!("table edges are counted"); }
-        }
         with_module(|ctx| {
             // Inline and reference-counted text buffers are not GC
             // payloads. Each expected edge must have a distinct GC box.
@@ -1386,6 +1495,22 @@ mod tests {
             assert_eq!(name.payload().unwrap().strong(), owners);
             // What every table without any reads never changed.
             assert!(Table::new(abi::CLASS).name.is_nil());
+        });
+    }
+
+    #[cfg(feature = "aot-regex")]
+    #[test]
+    fn a_temporary_family_counts_the_owner_of_each_field_layout() {
+        crate::managed::dynamic::image::tests::with_module(|ctx| {
+            let shape = Shape::shared_fields(ctx, abi::LIST, &["index", "input"]).unwrap();
+            let weak = Rc::downgrade(&shape);
+            let first = Held::of(&shape);
+            let second = first.clone();
+            assert_eq!(Rc::strong_count(&shape), 3);
+            drop((shape, first));
+            assert_eq!(weak.strong_count(), 1);
+            drop(second);
+            assert!(weak.upgrade().is_none());
         });
     }
 
@@ -1628,6 +1753,20 @@ mod tests {
             x.with_table(|t| t.keys = y.clone()).unwrap();
             assert_eq!(x.read_table(|t| t.direct.shape), Some(0));
         });
+    }
+
+    #[test]
+    fn only_a_complete_readable_prefix_has_a_direct_count() {
+        let last = u32::MAX - 1;
+        assert_eq!(element_bounds(0, true, true), (0, 1));
+        assert_eq!(element_bounds(7, false, false), (0, 0));
+        assert_eq!(element_bounds(7, true, false), (7, 0));
+        assert_eq!(element_bounds(last as usize, true, true), (last, u32::MAX));
+        for len in [u32::MAX as usize, usize::MAX] {
+            let (n, count) = element_bounds(len, true, true);
+            assert_eq!((n, count), (last, 0));
+            assert_ne!(n + 1, count);
+        }
     }
 
     #[cfg(target_pointer_width = "64")]

@@ -2372,6 +2372,7 @@ pub fn install(it: &mut Interp) {
     #[cfg(feature = "intl")]
     crate::intl::install(it);
     crate::sync_callbacks::record_builtins(it);
+    crate::ir::runtime::record_decorator_intrinsics(it);
 }
 
 /// Whether a value is a constructor: a callable with an own `prototype` (built-in ctors / user

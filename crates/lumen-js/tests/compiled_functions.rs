@@ -6,6 +6,21 @@ mod tiers;
 use tiers::check;
 
 #[test]
+fn decorators_keep_the_original_operations_until_the_first_decorated_class() {
+    check(
+        "function fail() { throw new Error('unexpected public call'); }
+         Object.create = Object.defineProperty = Reflect.apply = fail;
+         function mark(value, context) {
+             context.metadata.id = 7;
+             context.addInitializer(function () { this.ready = true; });
+         }
+         @mark class Item {}
+         [Item[Symbol.metadata].id, Item.ready].join()",
+        "7,true",
+    );
+}
+
+#[test]
 fn methods_give_back_a_string_receiver() {
     check(
         "String.prototype.self = function () { 'use strict'; return this; };
@@ -17,6 +32,24 @@ fn methods_give_back_a_string_receiver() {
          delete String.prototype.pick;
          all",
         "receiver,receiver,argument,receiver1,argument1",
+    );
+}
+
+#[test]
+fn compound_assignment_reuses_the_key_that_get_value_converted() {
+    // GetValue updates the reference record. A second conversion in PutValue
+    // would throw even though the key would otherwise stay the same.
+    check(
+        "function update(o) {
+             let reads = 0;
+             const key = { toString() { if (++reads > 1) throw new Error('converted twice'); return 'x'; } };
+             o[key] += 2;
+             return o.x;
+         }
+         let value;
+         for (let i = 0; i < 300; i++) value = update({ x: i });
+         String(value)",
+        "301",
     );
 }
 

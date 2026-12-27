@@ -2792,6 +2792,15 @@ pub(crate) fn win_fill(i: &mut Interp, o: &Gc) -> bool {
 /// The record of a view of `store`, which is one of this thread only, that is not length-tracking.
 fn win_record(info: &TaInfo, store: &mut StoreSlot) -> Option<TaWin> {
     let code = win_code(info.kind)?;
+    // An embedder's backing store need not obey the JS allocation limit.
+    // The JIT can read the cached length before checking the store.
+    #[cfg(feature = "jit")]
+    {
+        let flags = lumen_codegen::MemFlags::DEFAULT.length();
+        if info.len as u64 > flags.length_max(lumen_vm::exec::native::PTR_MEM)? {
+            return None;
+        }
+    }
     let end = info.len.checked_mul(info.kind.elsize())?.checked_add(info.offset)?;
     if end > store.len() || store.is_detached() {
         return None;
@@ -2811,6 +2820,16 @@ fn win_record(info: &TaInfo, store: &mut StoreSlot) -> Option<TaWin> {
         kind: info.kind,
         _owner: rc,
     })
+}
+
+#[cfg(all(test, feature = "jit"))]
+#[test]
+fn oversized_views_stay_out_of_the_compiled_cache() {
+    let len = (lumen_codegen::MemFlags::MAX_LENGTH.min(isize::MAX as u64) + 1) as usize;
+    let info = TaInfo { buffer: 0, offset: 0, len, kind: TaKind::U8, track: false };
+    let mut store = StoreSlot::Owned(ByteStore::metadata_only(len));
+    assert!(win_record(&info, &mut store).is_none());
+    assert!(matches!(store, StoreSlot::Owned(_)));
 }
 
 /// Give the view `o` its record: whether it has one now.

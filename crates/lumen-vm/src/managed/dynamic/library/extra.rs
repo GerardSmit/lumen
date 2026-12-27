@@ -52,10 +52,17 @@ pub(super) fn call(ctx: &Context, id: Intrinsic, args: &[Value]) -> Res<Value> {
         }
         I::TextIsWellFormed | I::TextToWellFormed => {
             let text = argument(ctx, args, 0)?;
-            let lone = lumen_common::smuggle::may_contain(&text);
-            if id == I::TextIsWellFormed { return Ok(Value::bool(!lone)); }
-            let fixed: String = text.chars().map(|c| if lumen_common::smuggle::smuggled(c).is_some() { '\u{FFFD}' } else { c }).collect();
-            ctx.new_text(&fixed)
+            let check = id == I::TextIsWellFormed;
+            if !lumen_common::smuggle::may_contain(&text) {
+                return if check { Ok(Value::bool(true)) } else { ctx.new_text(&text) };
+            }
+            // A real scalar in the reserved range is stored as two
+            // surrogate units. Only an unpaired unit needs replacement.
+            let units = ctx.try_storage(|| lumen_common::smuggle::try_utf16_units(&text))?;
+            if check {
+                return Ok(Value::bool(core::char::decode_utf16(units).all(|c| c.is_ok())));
+            }
+            ctx.new_text(&String::from_utf16_lossy(&units))
         }
         I::DefineAccessor => {
             let (target, key) = (arg(args, 0), arg(args, 1));

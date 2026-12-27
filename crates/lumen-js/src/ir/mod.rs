@@ -44,7 +44,7 @@ use self::scope::{Facts, Scan};
 
 /// The rules of the code of a module, or of a function whose strictness differs from it.
 pub(super) fn rules(strict: bool) -> Rules {
-    let rules = Rules::new(ZERO_BASED, UTF16, NumberFormat::Shortest);
+    let rules = Rules::new(ZERO_BASED, UTF16, NumberFormat::Shortest).with(Rules::SPELLED_LITERALS);
     let rules = if strict { rules } else { rules.with(Rules::IGNORED_WRITES) };
     rules
         .with(Rules::FALSY_ZERO).with(Rules::FALSY_NAN).with(Rules::FALSY_EMPTY_TEXT)
@@ -62,7 +62,7 @@ pub(super) fn rules(strict: bool) -> Rules {
         .with(Rules::PROTOTYPE_FIELD).with(Rules::UNBOUND_NAMES_THROW).with(Rules::RANGES_FROM_END).with(Rules::CONSTRUCTOR_RESULT)
         .with(Rules::CLASS_NEEDS_NEW).with(Rules::DISTINCT_BIGINTS).with(Rules::NAMES_CALLEES).with(Rules::ITERATOR_RECORDS)
         .with(Rules::ITERABLES_ONLY).with(Rules::PRIMITIVE_KEYS).with(Rules::IMPOSSIBLE_SIZES_THROW).with(Rules::BASES_CONSTRUCT)
-        .with(Rules::COLLECTION_FIELDS)
+        .with(Rules::COLLECTION_FIELDS).with(Rules::DELETE_RESULT)
 }
 
 /// The text of a number, as JavaScript writes it.
@@ -414,15 +414,50 @@ fn scan(lowered: &[Lowered<'_>], strict: bool, compiles: bool) -> (Facts, Vec<(u
 /// nobody imports last is the program's own.
 #[cfg(feature = "aot-dynamic")]
 pub(crate) fn compile(
-    compiler: &mut Backend, sources: &[(String, String)], strict_module: bool,
+    compiler: &mut Backend, sources: &[(String, String)], strict_module: bool, keep: &[bool],
 ) -> Result<(), String> {
-    let module = build(sources, strict_module, &|spec| compiler.native(spec))?;
+    let module = build_with_source(sources, strict_module, &|spec| compiler.native(spec), keep)?;
     compiler.add_program(module)
+}
+
+#[cfg(all(test, feature = "aot-dynamic"))]
+fn build(sources: &[(String, String)], strict_module: bool, native: &dyn Fn(&str) -> bool) -> Result<Module, String> {
+    build_with_source(sources, strict_module, native, &[])
+}
+
+/// Retain the function ranges of just this input. The parser can also have
+/// separate source buffers for functions parsed from constant text.
+#[cfg(feature = "aot-dynamic")]
+fn keep_functions(c: &mut Compiler<'_>, first: usize) {
+    use crate::ast::FnSource;
+    use crate::srctext::Src;
+    use lumen_vm::ir::FunctionSource;
+    use std::sync::Arc;
+
+    let mut groups = HashMap::new();
+    for (&id, f) in c.sources.range(first..) {
+        if let FnSource::Range { src: Src::Flat(src), start, end } = &f.source {
+            let (_, ranges) = groups.entry(src.as_ptr()).or_insert_with(|| (src.as_ref(), Vec::new()));
+            ranges.push((id, *start, *end));
+        }
+    }
+    for (src, functions) in groups.into_values() {
+        let ranges: Vec<_> = functions.iter().map(|&(_, start, end)| (start, end)).collect();
+        let (map, text) = crate::snapshot::KeepMap::build(src, &ranges, None);
+        let text: Arc<str> = text.into();
+        for (id, start, end) in functions {
+            if let (Some(code), Some((start, end))) = (c.functions.get_mut(&id), map.map(start, end)) {
+                code.source = Some(FunctionSource { text: text.clone(), start, end });
+            }
+        }
+    }
 }
 
 /// The program of [`compile`]. `native` tells which modules the embedder provides.
 #[cfg(feature = "aot-dynamic")]
-fn build(sources: &[(String, String)], strict_module: bool, native: &dyn Fn(&str) -> bool) -> Result<Module, String> {
+fn build_with_source(
+    sources: &[(String, String)], strict_module: bool, native: &dyn Fn(&str) -> bool, keep: &[bool],
+) -> Result<Module, String> {
     let mut files = Vec::new();
     for (path, text) in sources {
         files.push(parse(path, text, strict_module)?);
@@ -547,7 +582,12 @@ fn build(sources: &[(String, String)], strict_module: bool, native: &dyn Fn(&str
     for (o, module) in lowered.iter().enumerate() {
         c.module = o;
         let name = format!("<module {}>", paths[o]);
+        let first = c.serial + 1;
         ids.push(c.module(&name, &module.body, strict_module, waits[o])?);
+        // The synthetic prelude, when present, precedes the inputs. The
+        // compilation order can differ from their order in the bundle.
+        let input = order[o].checked_sub(parsed.len() - sources.len());
+        if input.and_then(|n| keep.get(n)) == Some(&true) { keep_functions(&mut c, first); }
     }
     let mut functions = std::mem::take(&mut c.functions);
     if !natives.is_empty() {
@@ -587,6 +627,25 @@ fn build(sources: &[(String, String)], strict_module: bool, native: &dyn Fn(&str
     };
     module.link(functions)?;
     Ok(module)
+}
+
+#[cfg(all(test, feature = "aot-dynamic"))]
+#[test]
+fn selected_functions_share_text_without_retaining_the_prelude_or_other_inputs() {
+    let program = include_str!("../../../../examples/console-gc/programs/javascript/function_spelling.js");
+    let sources = [
+        ("hidden.js".to_string(), "function hidden() { return 1; }".to_string()),
+        ("main.js".to_string(), program.to_string()),
+    ];
+    let plain = build(&sources, false, &|_| false).unwrap();
+    assert!(plain.functions.iter().all(|f| f.source.is_none()));
+    let module = build_with_source(&sources, false, &|_| false, &[false, true]).unwrap();
+    let spans: Vec<_> = module.functions.iter().filter_map(|f| f.source.as_ref()).collect();
+    assert_eq!(spans.len(), 2);
+    assert!(std::sync::Arc::ptr_eq(&spans[0].text, &spans[1].text));
+    assert!(!spans[0].text.contains("console.log"));
+    let expected = include_str!("../../tests/fixtures/compiled/function_spelling.txt").lines().next().unwrap();
+    assert!(spans.iter().any(|s| &s.text[s.start as usize..s.end as usize] == expected));
 }
 
 /// A well-known symbol, such as `Symbol.iterator`.

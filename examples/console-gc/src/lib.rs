@@ -109,6 +109,21 @@ mod platform {
         console_free(p, layout.size(), layout.align())
     }
 
+    #[cfg(feature = "class-cache")]
+    type ResizeBlock = unsafe extern "C" fn(*mut u8, usize) -> *mut u8;
+    #[cfg(feature = "class-cache")]
+    static mut RESIZE: Option<ResizeBlock> = None;
+
+    /// # Safety
+    /// Install before allocation on the sole host thread. The function must
+    /// resize ordinary console allocations as specified in console_gc.h.
+    #[cfg(feature = "class-cache")]
+    #[no_mangle]
+    pub unsafe extern "C" fn lumen_console_set_realloc(resize: Option<ResizeBlock>) {
+        // SAFETY: the single-threaded host sets this before using the archive.
+        unsafe { RESIZE = resize; }
+    }
+
     struct Host;
     // SAFETY: the host implements the allocator contract in console_gc.h.
     unsafe impl GlobalAlloc for Host {
@@ -128,6 +143,35 @@ mod platform {
                 lumen_test_live_bytes -= layout.size() as u32;
             }
             host_free(p, layout)
+        }
+
+        #[cfg(feature = "class-cache")]
+        unsafe fn realloc(&self, p: *mut u8, old: Layout, size: usize) -> *mut u8 {
+            use lumen_common::classlists::{class_of, move_block, resize, Resize};
+            let align = old.align();
+            let how = resize(class_of(old.size(), align), class_of(size, align));
+            // SAFETY: the host is single-threaded and installs a compatible hook before use.
+            let hook = unsafe { RESIZE };
+            let next = match (how, hook) {
+                (Resize::Keep, _) => p,
+                // SAFETY: unrounded blocks of at most pointer alignment come from the host directly.
+                (Resize::Backing, Some(grow)) if align <= core::mem::size_of::<usize>() => unsafe { grow(p, size) },
+                // SAFETY: realloc guarantees a valid new layout. Both requests go through Host
+                // so that the peak includes both blocks while the copy is in progress.
+                _ => return unsafe {
+                    let new = Layout::from_size_align_unchecked(size, align);
+                    move_block(p, old, new, |l| self.alloc(l), |p, l| self.dealloc(p, l))
+                },
+            };
+            #[cfg(feature = "allocation-metrics")]
+            if !next.is_null() {
+                // SAFETY: only the allocator thread accesses these counters.
+                unsafe {
+                    lumen_test_live_bytes = lumen_test_live_bytes - old.size() as u32 + size as u32;
+                    lumen_test_peak_bytes = lumen_test_peak_bytes.max(lumen_test_live_bytes);
+                }
+            }
+            next
         }
     }
 
