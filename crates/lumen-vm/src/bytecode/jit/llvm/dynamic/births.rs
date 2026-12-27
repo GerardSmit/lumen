@@ -643,7 +643,7 @@ mod tests {
         assert_eq!(result(m.clone()), get(&m, IMAGE + 2 * abi::RECORD_SHAPE as usize));
         assert_eq!(result(callable(true)), 0);
         for (at, value) in [
-            (COUNTER, 6), (birth() + offset_of!(abi::Birth, class), 0),
+            (COUNTER, 6), (COUNTER, u32::MAX), (birth() + offset_of!(abi::Birth, class), 0),
             (birth() + offset_of!(abi::Birth, at), abi::RECORD_FIELDS),
         ] {
             let mut changed = m.clone();
@@ -736,6 +736,17 @@ mod tests {
         put32(&mut mem, RESULT + 16, abi::REF);
         put(&mut mem, RESULT + 24, INIT as u64);
         let mut heap = Heap { data: BufferEnv { mem }, takes: 0, releases: 0, change: false };
+        // Even with a value already in a machine register, a due
+        // collection or an empty list must miss before touching owners.
+        for (at, stop) in [(HEAP, 1), (HEAP + 16, 0)] {
+            let saved = get(&heap.data.mem, at);
+            put(&mut heap.data.mem, at, stop);
+            let before = heap.data.mem.clone();
+            assert_eq!(run(&f, &mut heap, &[42]).unwrap(), [0]);
+            assert_eq!(heap.data.mem, before);
+            assert_eq!((heap.takes, heap.releases), (0, 0));
+            put(&mut heap.data.mem, at, saved);
+        }
         for trip in 2..=9 {
             heap.change = trip == 9;
             let slot = run(&f, &mut heap, &[trip - 1]).unwrap()[0];

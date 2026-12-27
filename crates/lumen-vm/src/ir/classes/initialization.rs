@@ -244,6 +244,9 @@ fn path(m: &Module, f: &Function, ends: &Ends, clean: &Clean, pc: usize) -> Opti
                     }
                     _ => break,
                 };
+                // A second write cannot have an addition record after
+                // the first. Keep a usable prefix and replace normally.
+                if fields.iter().any(|field| field.name == *name) { break; }
                 let value = match facts.get(&src) {
                     Some(&Fact::Input(r)) if parent.is_some() => Value::Input(r),
                     None => Value::Input(src),
@@ -518,6 +521,20 @@ mod tests {
             assert_eq!(first(&m).unwrap().next, 6);
             m.functions[0].code[5].op = Op::SetGlobal { name: Const::text("leaked"), src: p.object };
             assert_eq!(inputs(&first(&m).unwrap()), [(4, 2)]);
+        }
+    }
+
+    #[test]
+    fn a_repeated_field_does_not_guard_an_impossible_second_addition() {
+        for existing in [false, true] {
+            let mut m = example(existing);
+            let on = first(&m).unwrap().object;
+            m.functions[0].code[5].op = Op::SetField { on, name: Const::text("right"), src: 1 };
+            let p = first(&m).unwrap();
+            assert_eq!(inputs(&p), [(4, 2)]);
+            assert_eq!(p.next, 5);
+            m.functions[0].code[5].op = Op::SetField { on, name: Const::text("left"), src: 2 };
+            assert_eq!(inputs(&first(&m).unwrap()), [(4, 2), (5, 2)]);
         }
     }
 
