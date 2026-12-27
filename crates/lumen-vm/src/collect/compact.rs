@@ -130,6 +130,13 @@ impl<T: Counted> Workspace<T> {
 
     /// Discard any partial estimate and examine the entire current graph.
     pub fn collect(&mut self, heap: &Heap<T>) -> Result<Stats, WorkspaceError> {
+        let result = self.collect_untrimmed(heap);
+        heap.trim_after_collection();
+        result
+    }
+
+    /// Full collection for a caller that chooses how many empty chunks to keep.
+    pub(crate) fn collect_untrimmed(&mut self, heap: &Heap<T>) -> Result<Stats, WorkspaceError> {
         heap.scratch.set(Scratch::Dirty);
         self.finish(heap, false)
     }
@@ -154,7 +161,9 @@ impl<T: Counted> Workspace<T> {
             heap.scratch.set(Scratch::Probing(probe));
             return Ok(None);
         }
-        self.finish(heap, true).map(Some)
+        let result = self.finish(heap, true);
+        heap.trim_after_collection();
+        result.map(Some)
     }
 
     fn finish(&mut self, heap: &Heap<T>, probed: bool) -> Result<Stats, WorkspaceError> {
@@ -194,7 +203,6 @@ impl<T: Counted> Workspace<T> {
         let result = result.map(|()| verify(nodes, skipped));
         drop(holds);
         heap.scratch.set(Scratch::Clean);
-        heap.trim_after_collection();
         result
     }
 }

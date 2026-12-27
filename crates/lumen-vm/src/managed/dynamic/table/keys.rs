@@ -423,7 +423,7 @@ impl Context {
             if t.kind != abi::OBJECT || t.flags & BOXED != 0 || !t.hidden.is_empty() || t.weak != 0
                 || !t.keys.is_nil() || !t.items.is_empty() { return None; }
             let mut out = Vec::new();
-            if out.try_reserve_exact(t.entries()).is_err() { return Some(self.exhausted()); }
+            if let Err(status) = self.try_storage(|| out.try_reserve_exact(t.entries()).ok()) { return Some(Err(status)); }
             if let Some(f) = &t.fixed {
                 if !f.shape.grows() || f.slots.len() != f.shape.names.len() { return None; }
                 let known = f.shape.spreads.get();

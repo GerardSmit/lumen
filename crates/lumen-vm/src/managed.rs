@@ -11,8 +11,6 @@
 use crate::aot_abi::*;
 use crate::collect::compact::{Counted, Workspace};
 use crate::heap::{inline, Gc, GcBox, GcPayload, GcScratch, Heap, Visitor};
-#[cfg(feature = "aot-observe")]
-#[cfg(any(feature = "aot-array", feature = "aot-record", feature = "aot-string", feature = "aot-table"))]
 use crate::heap::CHUNK_BYTES;
 use alloc::boxed::Box;
 use core::{cell::{Cell, RefCell}, mem::{offset_of, ManuallyDrop}, ptr};
@@ -173,10 +171,9 @@ pub struct Context {
     workspace: RefCell<Workspace<Payload>>,
     #[cfg(any(feature = "aot-array", feature = "aot-record", feature = "aot-string", feature = "aot-table"))]
     limits: (u32, usize),
-    /// The bytes of slots the heap may take. More than what the host gave in `limits` where objects hold in
-    /// their slots what that does not count.
-    #[cfg(any(feature = "aot-array", feature = "aot-record", feature = "aot-string", feature = "aot-table"))]
-    slab: usize,
+    /// Only dynamic objects get the allowance for tables and captures stored in the slot.
+    #[cfg(feature = "aot-dynamic")]
+    dynamic_slab: usize,
     pending: Cell<u32>,
     #[cfg(feature = "aot-exception")]
     raised: Cell<Option<exception::Raised>>,
@@ -203,6 +200,10 @@ pub struct Context {
 }
 
 impl Context {
+    /// Collect after another survivor set's worth of growth, with enough room
+    /// for a burst of short-lived objects even on an otherwise empty heap.
+    const MIN_GROWTH: i64 = 4096;
+
     #[cfg(feature = "aot-observe")]
     fn record(&self, edit: impl FnOnce(&mut Metrics)) {
         let mut counters = self.metrics.get();
@@ -226,8 +227,9 @@ impl Context {
     }
 
     #[cfg(any(feature = "aot-array", feature = "aot-record", feature = "aot-string", feature = "aot-table"))]
-    fn allocate(&self, _length: u32, size: usize) -> Result<Gc<Payload>, u32> {
-        self.place(Payload {
+    fn allocate(&self, _length: u32, size: usize, budget: usize) -> Result<Gc<Payload>, u32> {
+        if size > inline::MAX_BYTES { return Err(self.fail(RESOURCE, ALLOCATION)); }
+        self.reserve_slot(|| self.heap.try_alloc_inline(Payload {
             #[cfg(feature = "aot-dynamic")]
             view: dynamic::no_view(),
             #[cfg(feature = "aot-dynamic")]
@@ -235,23 +237,64 @@ impl Context {
             scratch: GcScratch::new(), kind: Kind::Empty,
             #[cfg(any(feature = "aot-array", feature = "aot-table", feature = "aot-call"))]
             length: _length,
-        }, size)
+        }, size, budget))
     }
 
-    /// Move a payload into a slot with `size` bytes behind it.
+    /// A slot class can run out of chunks before the live-object ceiling. A failed
+    /// reservation owns nothing, so it is safe to retry before publishing an error.
+    /// Never collect between claiming a raw slot and initializing its payload.
     #[cfg(any(feature = "aot-array", feature = "aot-record", feature = "aot-string", feature = "aot-table"))]
     #[inline]
-    fn place(&self, payload: Payload, size: usize) -> Result<Gc<Payload>, u32> {
-        if self.owners.get() == u32::MAX || self.heap.live_objects() >= i64::from(self.limits.0)
-            || size > inline::MAX_BYTES
-        {
-            return Err(self.fail(RESOURCE, ALLOCATION));
-        }
-        let object = self.heap.try_alloc_inline(payload, size, self.slab)
-            .map_err(|_| self.fail(RESOURCE, ALLOCATION))?;
+    fn reserve_slot<T>(&self, mut take: impl FnMut() -> Result<T, crate::heap::SlabError>) -> Result<T, u32> {
+        if self.owners.get() == u32::MAX { return Err(self.fail(RESOURCE, ALLOCATION)); }
+        // Compiled allocations consume the same countdown when taking a free slot directly.
+        let attempt = (self.heap.counters().left() > 0).then(&mut take);
+        let slot = match attempt {
+            Some(Ok(slot)) => slot,
+            pressure => {
+                let collected = self.collect_for_allocation();
+                if (!collected && pressure.is_some()) || self.heap.live_objects() >= i64::from(self.limits.0) {
+                    return Err(self.fail(RESOURCE, ALLOCATION));
+                }
+                if matches!(pressure, Some(Err(crate::heap::SlabError::OutOfMemory))) {
+                    // The allocator itself is short of memory. Return even warm spares before retrying.
+                    self.heap.trim_spares(0);
+                }
+                take().map_err(|_| self.fail(RESOURCE, ALLOCATION))?
+            }
+        };
         #[cfg(feature = "aot-observe")]
         self.record_allocation();
-        Ok(object)
+        Ok(slot)
+    }
+
+    /// Retry an independent backing allocation only if failure left its input intact.
+    /// Drop all payload borrows before the retry. A caller in the middle of an edit
+    /// leaves collection due instead, just like a slab allocation under a borrow.
+    #[cfg(any(feature = "aot-string", feature = "aot-table"))]
+    #[inline]
+    fn try_storage<T>(&self, mut take: impl FnMut() -> Option<T>) -> Result<T, u32> {
+        if let Some(value) = take() { return Ok(value); }
+        if self.collect_for_allocation() {
+            self.heap.trim_spares(0);
+            if let Some(value) = take() { return Ok(value); }
+        }
+        Err(self.fail(RESOURCE, ALLOCATION))
+    }
+
+    /// A service may still be editing a payload when its backing storage
+    /// needs to grow. Even reading collector scratch would alias that borrow.
+    /// Defer to the next safe reservation instead of tracing a partial graph.
+    #[cfg(any(feature = "aot-array", feature = "aot-record", feature = "aot-string", feature = "aot-table"))]
+    #[cold]
+    fn collect_for_allocation(&self) -> bool {
+        let mut borrowed = false;
+        self.heap.for_each_live_gc(|node| borrowed |= node.is_borrowed());
+        if borrowed || self.collect_cycles(true) != OK {
+            self.heap.set_due(0);
+            return false;
+        }
+        true
     }
 
     #[cfg(feature = "aot-observe")]
@@ -268,13 +311,7 @@ impl Context {
     #[cfg(feature = "aot-dynamic")]
     #[inline]
     fn claim(&self, class: usize) -> Result<*mut GcBox<Payload>, u32> {
-        if self.owners.get() == u32::MAX || self.heap.live_objects() >= i64::from(self.limits.0) {
-            return Err(self.fail(RESOURCE, ALLOCATION));
-        }
-        let slot = self.heap.try_alloc(class, self.slab).map_err(|_| self.fail(RESOURCE, ALLOCATION))?;
-        #[cfg(feature = "aot-observe")]
-        self.record_allocation();
-        Ok(slot)
+        self.reserve_slot(|| self.heap.try_alloc(class, self.dynamic_slab))
     }
 
     unsafe fn owns(&self, handle: Handle) -> bool {
@@ -291,7 +328,7 @@ impl Context {
         init: impl FnOnce(Handle) -> Result<Kind, u32>,
     ) -> u32 {
         if out.is_null() { return INVALID; }
-        let object = match self.allocate(length, bytes) {
+        let object = match self.allocate(length, bytes, self.limits.1) {
             Ok(root) => root,
             Err(status) => return status,
         };
@@ -309,12 +346,32 @@ impl Context {
         out.write_unaligned(Gc::into_raw(object));
     }
 
-    fn poll(&self) -> u32 {
+    fn poll(&self) -> u32 { self.collect_cycles(false) }
+
+    fn collect_cycles(&self, growing: bool) -> u32 {
         #[cfg(feature = "aot-observe")]
         self.record(|m| m.polls = m.polls.saturating_add(1));
         let Ok(mut workspace) = self.workspace.try_borrow_mut() else { return INVALID };
-        match workspace.collect(&self.heap) {
-            Ok(_) => OK,
+        let result = if growing {
+            // Refill warm slots between automatic collections. Keep at most
+            // one minimum interval of empty chunks across all classes. A
+            // different class at its budget can still reclaim every spare.
+            let result = workspace.collect_untrimmed(&self.heap);
+            let largest = Payload::SLOT_SIZES.iter().copied().max().unwrap_or(0);
+            self.heap.trim_spares((Self::MIN_GROWTH as usize * largest).div_ceil(CHUNK_BYTES));
+            result
+        } else {
+            workspace.collect(&self.heap)
+        };
+        match result {
+            Ok(_) => {
+                #[cfg(any(feature = "aot-array", feature = "aot-record", feature = "aot-string", feature = "aot-table"))]
+                {
+                    let live = self.heap.live_objects();
+                    self.heap.set_due((live + live.max(Self::MIN_GROWTH)).min(i64::from(self.limits.0)));
+                }
+                OK
+            }
             Err(_) => self.fail(RESOURCE, ALLOCATION),
         }
     }
@@ -327,18 +384,15 @@ impl Context {
 pub extern "C" fn lumen_v1_context_new(max_live: u32, max_chunks: u32) -> *mut Context {
     let Some((workspace, _slab_budget)) = inline::fixed_limits::<Payload>(max_live as usize, max_chunks as usize)
         else { return ptr::null_mut() };
-    #[cfg(feature = "aot-dynamic")]
-    let _slab = dynamic::slab_budget(_slab_budget);
-    #[cfg(not(feature = "aot-dynamic"))]
-    let _slab = _slab_budget;
     // SAFETY: no allocations occur in this heap until its context is boxed.
     let Ok(heap) = (unsafe { Heap::for_embedding() }) else { return ptr::null_mut() };
+    heap.set_due(Context::MIN_GROWTH.min(i64::from(max_live)));
     inline::try_box(Context {
         heap, workspace: RefCell::new(workspace),
         #[cfg(any(feature = "aot-array", feature = "aot-record", feature = "aot-string", feature = "aot-table"))]
         limits: (max_live, _slab_budget),
-        #[cfg(any(feature = "aot-array", feature = "aot-record", feature = "aot-string", feature = "aot-table"))]
-        slab: _slab,
+        #[cfg(feature = "aot-dynamic")]
+        dynamic_slab: dynamic::slab_budget(_slab_budget),
         pending: Cell::new(0), owners: Cell::new(0),
         #[cfg(feature = "aot-exception")]
         raised: Cell::new(None),

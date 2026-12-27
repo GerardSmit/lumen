@@ -217,7 +217,7 @@ impl Context {
 
     pub(super) fn t_tuple(&self, values: &[Value]) -> Res<Value> {
         let mut items = Vec::new();
-        if items.try_reserve_exact(values.len()).is_err() { return self.exhausted(); }
+        self.try_storage(|| items.try_reserve_exact(values.len()).ok())?;
         items.extend(values.iter().cloned());
         self.new_list(abi::TUPLE, items)
     }
@@ -227,7 +227,7 @@ impl Context {
     fn t_whole_pair(&self, key: Value, value: Value) -> Res<Value> {
         if !self.rules().has(Rules::ITERATOR_RECORDS) { return self.t_tuple(&[key, value]); }
         let mut items = Vec::new();
-        if items.try_reserve_exact(2).is_err() { return self.exhausted(); }
+        self.try_storage(|| items.try_reserve_exact(2).ok())?;
         items.extend([key, value]);
         self.new_list(abi::LIST, items)
     }
@@ -1295,7 +1295,7 @@ pub(super) fn index_of(bytes: &[u8]) -> Option<u32> {
 }
 
 fn reserve_keys(ctx: &Context, out: &mut Vec<Value>, n: usize) -> Res<()> {
-    if out.try_reserve_exact(n).is_err() { return ctx.exhausted(); }
+    ctx.try_storage(|| out.try_reserve_exact(n).ok())?;
     Ok(())
 }
 

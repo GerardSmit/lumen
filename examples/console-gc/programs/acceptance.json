@@ -45,6 +45,14 @@
       "control"
     ]
   },
+  "javascript/bases.js": {
+    "row": "Extend functions, bound constructors, null and built-in classes, checking prototype chains, return values and construction errors.",
+    "groups": [
+      "objects",
+      "calls",
+      "exceptions"
+    ]
+  },
   "javascript/big_integer_words.js": {
     "row": "Promote exact integers across word boundaries, observe full and truncated products, replace conversions and restart a stateful numeric call.",
     "groups": [
@@ -254,6 +262,22 @@
       "control",
       "iteration",
       "collections"
+    ]
+  },
+  "javascript/loop_reads_after_guard.js": {
+    "row": "Convert a string during multiplication in a loop and resume at the next element with the counter and return value intact.",
+    "groups": [
+      "numeric",
+      "control",
+      "collections"
+    ]
+  },
+  "javascript/made_views.js": {
+    "row": "Construct typed array subclasses and mutate maps and sets while iterating over them.",
+    "groups": [
+      "objects",
+      "collections",
+      "iteration"
     ]
   },
   "javascript/many_jobs.js": {

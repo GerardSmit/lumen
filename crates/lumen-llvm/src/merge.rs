@@ -12,8 +12,7 @@ const COFF_SECTIONS: usize = 0xfeff;
 /// Whether objects for this target can be joined. Mach-O wants one section per name and relocates by the
 /// addresses within the file, so its parts are linked as bitcode instead.
 pub(super) fn supports(triple: &str) -> bool {
-    let arch = triple.split('-').next().unwrap_or_default();
-    ["x86_64", "aarch64", "arm64"].contains(&arch)
+    matches!(super::target::architecture(triple), "x86_64" | "aarch64")
         && (triple.contains("windows") || triple.contains("linux"))
         && !triple.contains("macho")
 }
