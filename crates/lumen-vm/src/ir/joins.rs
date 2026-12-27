@@ -25,6 +25,8 @@ pub(super) struct Chain {
     converts: bool,
     adds: Vec<usize>,
     other: BTreeSet<usize>,
+    /// An immediately following addition with this text as its right operand.
+    prefix: Option<(usize, Reg, Reg)>,
 }
 
 /// An operand that becomes a text or a number in a new register right before the join at `at`.
@@ -100,7 +102,7 @@ pub(super) fn find(m: &Module, f: &Function, types: &Types, ends: &Ends) -> Vec<
         }
         // The operand of the last one has no instruction that could load it.
         if matches!(sum(adds[adds.len() - 1]), Some((_, _, Operand::Const(_), ..))) { adds.pop(); }
-        while adds.len() > 1 {
+        while !adds.is_empty() {
             let Some((_, first, rhs, left, _)) = sum(adds[0]) else { break };
             // What is left of a chain begins with a text, whatever the types say.
             let converts = adds[0] == pc && !shown(left);
@@ -111,9 +113,23 @@ pub(super) fn find(m: &Module, f: &Function, types: &Types, ends: &Ends) -> Vec<
                 if !adds.contains(&at) { f.code[at].op.visit(&mut |r, writes| written |= writes && r == read); }
             }
             if !written {
+                let other: BTreeSet<_> = adds.iter().copied().filter(|&at| sum(at).is_some_and(|(.., right)| !shown(right))).collect();
+                let last = adds[adds.len() - 1];
+                // In x + (a + b), only flatten the right operand after proving it
+                // joins texts. In particular x + (1 + 2) must still add the numbers.
+                let prefix = (|| {
+                    if adds.len() + 2 > MOST_PARTS || other.contains(&last) || last + 1 >= f.code.len() { return None; }
+                    let at = last + 1;
+                    let (temp, ..) = sum(last)?;
+                    let (dst, head, right, ty, _) = sum(at)?;
+                    if head == temp || *right != Operand::Reg(temp) || !shown(ty) || taken.contains(&at)
+                        || m.rules_at(f, last) != m.rules_at(f, at) || !paired(last, at, temp, dst) { return None; }
+                    Some((at, head, dst))
+                })();
+                if adds.len() == 1 && (prefix.is_none() || converts) { break; }
                 taken.extend(adds.iter().copied());
-                let other = adds.iter().copied().filter(|&at| sum(at).is_some_and(|(.., right)| !shown(right))).collect();
-                found.push(Chain { first, converts, adds, other });
+                if let Some((at, ..)) = prefix { taken.insert(at); }
+                found.push(Chain { first, converts, adds, other, prefix });
                 break;
             }
             adds.remove(0);
@@ -127,13 +143,19 @@ impl Chain {
     pub(super) fn write(self, f: &mut Function) -> (usize, Option<Late>) {
         let mut parts = vec![];
         let (first, last) = (self.adds[0], self.adds[self.adds.len() - 1]);
+        let at = self.prefix.map_or(last, |p| p.0);
         let mut late = None;
         for pc in self.adds {
             let Op::Binary { dst, rhs, .. } = std::mem::replace(&mut f.code[pc].op, Op::Nop) else { continue };
             let other = self.other.contains(&pc);
             if pc == last && !other {
+                if first == last { parts.push(self.first); }
                 if let Operand::Reg(r) = rhs { parts.push(r); }
-                f.code[pc].op = Op::Concat { dst, parts: std::mem::take(&mut parts) };
+                let dst = if let Some((_, head, out)) = self.prefix {
+                    parts.insert(0, head);
+                    out
+                } else { dst };
+                f.code[at].op = Op::Concat { dst, parts: std::mem::take(&mut parts) };
                 continue;
             }
             let kept = f.regs;
@@ -158,7 +180,7 @@ impl Chain {
                 Operand::Const(value) => Op::Const { dst: kept, value },
             };
         }
-        (last, late)
+        (at, late)
     }
 }
 
@@ -208,6 +230,34 @@ mod tests {
             Op::Copy { dst: kept, src: slash }, Op::Copy { dst: kept + 1, src: 0 }, Op::Const { dst: slash, value: Const::text("-") },
             Op::Concat { dst: sum, parts: vec![0, kept, kept + 1, slash] }, Op::Return { values: [sum].into() },
         ]);
+    }
+
+    #[test]
+    fn a_text_suffix_can_join_straight_into_its_destination() {
+        let ops = joined(|b| {
+            let (tail, mark) = (b.reg(), b.reg());
+            b.constant(mark, Const::text(":"));
+            add(b, tail, 0, mark);
+            add(b, 1, 1, tail);
+            b.ret([1]);
+        });
+        assert_eq!(ops[1..3], [Op::Nop, Op::Concat { dst: 1, parts: vec![1, 0, 4] }]);
+        assert_eq!(parts(&joined(|b| {
+            let tail = b.reg();
+            add(b, tail, 0, 1);
+            add(b, tail, tail, 0);
+            add(b, 1, 1, tail);
+            b.ret([1]);
+        })), [4]);
+        for (lhs, rhs, kept) in [(0, 0, false), (1, 0, true), (2, 1, false)] {
+            let ops = joined(|b| {
+                let tail = b.reg();
+                add(b, tail, lhs, rhs);
+                add(b, 1, 1, tail);
+                if kept { b.ret([1, tail]); } else { b.ret([1]); }
+            });
+            assert!(parts(&ops).is_empty());
+        }
     }
 
     #[test]
