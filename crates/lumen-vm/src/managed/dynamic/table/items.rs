@@ -95,6 +95,12 @@ impl<E> Items<E> {
     /// That memory is there, and nothing else uses it, for as long as this has elements in it.
     pub(super) const unsafe fn in_place(at: NonNull<E>, room: usize) -> Self { Self { ptr: at, cap: room | IN_PLACE, len: 0 } }
 
+    /// Have none of these elements, without a drop of any.
+    ///
+    /// # Safety
+    /// They lie in place, and something else took what they owned.
+    pub(super) unsafe fn abandon(&mut self) { self.len = 0; }
+
     pub(super) fn lie_in_place(&self) -> bool { self.cap & IN_PLACE != 0 }
 
     /// Move elements that lie in place to a vector of their own with room for `room`, at least as many as

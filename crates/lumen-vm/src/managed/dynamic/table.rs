@@ -23,6 +23,7 @@ mod placed;
 mod proto;
 mod sequence;
 mod services;
+mod spares;
 
 pub use cursor::Cursor;
 pub use functions::{Extras, ExtrasBox, Function, Views};
@@ -32,6 +33,7 @@ pub(in crate::managed::dynamic) use images::{burial, walk, Images, PROTOTYPE};
 pub(in crate::managed::dynamic) use known::Known;
 pub(in crate::managed::dynamic) use lookups::Lookups;
 pub(in crate::managed::dynamic) use proto::Unhooked;
+pub(in crate::managed::dynamic) use spares::Spares;
 pub(in crate::managed) use placed::{slab_budget, InSlot, NewTable, TableBox, TABLE_SLOTS};
 pub(in crate::managed::dynamic) use proto::GUARD_CALL;
 
@@ -219,6 +221,7 @@ impl Entries {
 #[repr(C)]
 pub(super) struct Shape {
     slots: abi::ShapeSlots,
+    spares: abi::Spares,
     pub(super) names: Box<[Value]>,
     /// For a shape that grows: the hash of every name, and the kind of the tables that have it.
     grown: Option<(Box<[u64]>, u32)>,
@@ -264,14 +267,14 @@ const MAX_NAMES: usize = match crate::heap::PROFILE {
 impl Shape {
     /// The fields of a class with a layout.
     pub(super) fn layout(names: Box<[Value]>, kept: bool) -> Self {
-        Self { slots: Default::default(), names, grown: None, room: Rc::default(), next: core::cell::RefCell::new(Vec::new()), previous: Default::default(), kept, declared: Box::default(), spreads: Default::default() }
+        Self { slots: Default::default(), spares: Default::default(), names, grown: None, room: Rc::default(), next: core::cell::RefCell::new(Vec::new()), previous: Default::default(), kept, declared: Box::default(), spreads: Default::default() }
     }
 
     pub(super) fn declaring(self, declared: Box<[Declared]>) -> Self { Self { declared, ..self } }
 
     /// The shape without names that the tables of `kind` grow from.
     pub(super) fn root(kind: u32) -> Rc<Self> {
-        Rc::new(Self { slots: Default::default(), names: Box::default(), grown: Some((Box::default(), kind)), room: Rc::new(core::cell::Cell::new(MAX_NAMES)), next: core::cell::RefCell::new(Vec::new()), previous: Default::default(), kept: true, declared: Box::default(), spreads: Default::default() })
+        Rc::new(Self { slots: Default::default(), spares: Default::default(), names: Box::default(), grown: Some((Box::default(), kind)), room: Rc::new(core::cell::Cell::new(MAX_NAMES)), next: core::cell::RefCell::new(Vec::new()), previous: Default::default(), kept: true, declared: Box::default(), spreads: Default::default() })
     }
 
     fn grows(&self) -> bool { self.grown.is_some() }
@@ -315,7 +318,7 @@ impl Shape {
         more.extend_from_slice(hashes);
         more.push(hash);
         let shape = Rc::new(Self {
-            slots: Default::default(), names: names.into_boxed_slice(), grown: Some((more.into_boxed_slice(), *kind)), room: self.room.clone(), next: core::cell::RefCell::new(Vec::new()),
+            slots: Default::default(), spares: Default::default(), names: names.into_boxed_slice(), grown: Some((more.into_boxed_slice(), *kind)), room: self.room.clone(), next: core::cell::RefCell::new(Vec::new()),
             previous: Rc::downgrade(self), kept: true, declared: Box::default(), spreads: Default::default(),
         });
         if self.next.borrow_mut().try_reserve(1).is_err() { return None; }
@@ -605,13 +608,19 @@ impl Table {
 
     /// What [`abi::Direct::grown`] and [`abi::Direct::field_room`] say.
     fn growth(&mut self) -> (u64, u64) {
-        let open = cfg!(target_pointer_width = "64") && self.kind == abi::OBJECT && self.weak == 0 && !self.scope
-            && self.flags & (READONLY | CLOSED | SEALED | WATCHED | BOXED) == 0
-            && self.map.is_empty() && self.hidden.is_empty() && self.linear.is_empty();
+        let open = cfg!(target_pointer_width = "64") && self.kind == abi::OBJECT && !self.scope && self.only_fields();
         match self.fixed.as_mut().filter(|f| open && f.shape.grows()) {
             Some(f) => (core::ptr::from_mut(f) as usize as u64, f.slots.capacity() as u64),
             None => (0, 0),
         }
+    }
+
+    /// Whether [`abi::Direct::grown`] is right about the table.
+    pub(super) fn view_holds(&self) -> bool { self.direct.grown == 0 || self.only_fields() }
+
+    /// Whether the table owns no more than its prototype and its fields.
+    pub(super) fn only_fields(&self) -> bool {
+        self.flags == 0 && self.items.capacity() == 0 && self.map.0.is_none() && self.rest.0.is_none()
     }
 
     /// What [`abi::RECORD_SHAPE`] says for the table as it was described last.
@@ -712,6 +721,7 @@ impl Table {
         d.writable = if self.view & VIEW_WRITES != 0 { n } else { 0 };
         d.count = count;
         d.room = if self.view & VIEW_APPENDS != 0 { room } else { 0 };
+        if d.grown != 0 { (self.direct.grown, self.direct.field_room) = self.growth(); }
     }
 
     /// A named index can only use a shape while ordinary key semantics

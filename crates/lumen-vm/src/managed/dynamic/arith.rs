@@ -1215,6 +1215,7 @@ service! {
         Ok(())
     }
     fn lumen_d1_clear(ctx, r, a, b, c, imm) {
+        if b == 0 { r.peek(a, |v| ctx.t_open_spares(v)); }
         for i in a..=a.saturating_add(b) { r.set(i, Value::NIL); }
         Ok(())
     }

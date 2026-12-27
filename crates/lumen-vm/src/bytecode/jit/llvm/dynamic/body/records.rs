@@ -148,10 +148,29 @@ fn emit_record(b: &mut FunctionBuilder<'_>, clear: FuncRef, count: usize, values
     let zero = b.iconst(Type::I64, 0);
     let any = b.icmp(IntCC::Ne, image, zero);
     b.guard(any, miss);
-    let slot = births::take(b, record, miss);
+    let slot = if values == Values::Pairs {
+        let (new, made) = (b.create_block(), b.create_block());
+        let slot = b.append_block_param(made, Type::I64);
+        let shape = b.load(MemKind::I64, record, field(offset_of!(abi::Birth, shape)));
+        let shaped = b.icmp(IntCC::Ne, shape, zero);
+        b.guard(shaped, new);
+        // As `abi::Direct::proto` has it for an object without a prototype of its own.
+        let none = b.iconst(Type::I64, 1);
+        let waited = births::again(b, shape, none, new);
+        b.jump(made, &[waited]);
+        b.switch_to_block(new);
+        let taken = births::take(b, record, miss);
+        births::fill(b, record, taken);
+        b.jump(made, &[taken]);
+        b.switch_to_block(made);
+        slot
+    } else {
+        let slot = births::take(b, record, miss);
+        births::fill(b, record, slot);
+        slot
+    };
 
-    // From here on nothing fails. The record is complete before what the register held goes, which can be a value.
-    births::fill(b, record, slot);
+    // Nothing failed. The record is complete before what the register held goes, which can be a value.
     let pairs = births::word_at(b, regs, first);
     for i in 0..count as i64 {
         let from = b.iconst(Type::I64, if values == Values::Pairs { 2 * i + 1 } else { i } * i64::from(abi::WORD_BYTES));

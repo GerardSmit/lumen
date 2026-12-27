@@ -355,6 +355,15 @@ pub struct Birth {
     /// count. Zero when they do not.
     pub chunk: u64,
     pub used_at: u64,
+    /// The shape of the object that the image is of, when that has fields, else zero.
+    pub shape: u64,
+    /// What compiled code found out about constructions of this class, for as long as the record holds: the number it
+    /// has for an initializer with all that this adds, or zero, the shape that the object has after it, the prototype
+    /// of the class, and the initializer of that, which this one enters. The last two are zero where it enters none.
+    pub proven: u64,
+    pub ends: u64,
+    pub base: u64,
+    pub above: u64,
 }
 
 /// Where compiled code finds what an object holds that dies, and has its slot be free, as the heap would.
@@ -478,6 +487,8 @@ pub const VIEW_OFFSET: u32 = 8;
 /// at [`RECORD_FIELDS`]. It is [`Direct::shape`] then, and zero for every other object. A shape there says
 /// what the view does for a read and nothing about stores.
 pub const RECORD_SHAPE: u32 = 16;
+/// From the address in a [`REF`] to a u32 that is zero in a new object.
+pub const SCRATCH_OFFSET: u32 = 24;
 /// From the address in a [`REF`] to the room for the fields of a table, as words.
 pub const RECORD_FIELDS: u32 = 80;
 /// The most captures of a closure that lie in its object.
@@ -518,6 +529,26 @@ impl ShapeSlots {
         if name >= u16::MAX as u32 || rules > u8::MAX as u64 { return None; }
         Some(((name & 31) as usize, (rules as u32) << 24 | (name + 1) << 8))
     }
+}
+
+/// Behind the [`ShapeSlots`] of a shape: objects with it that died and wait to be others. Each has all that such an
+/// object has but its owner, its [`SCRATCH_OFFSET`] and its fields, which own nothing any more. The heap counts it as
+/// if only a weak handle knew of it.
+#[derive(Default)]
+#[repr(C)]
+pub struct Spares {
+    pub count: core::cell::Cell<u32>,
+    /// How many there can be. Zero until the runtime was asked for room, which it is when one dies.
+    pub most: core::cell::Cell<u32>,
+    /// What [`Direct::proto`] says of all of them, zero where there never are any.
+    pub proto: core::cell::Cell<u64>,
+    /// The address of the first of their addresses.
+    pub list: core::cell::Cell<u64>,
+}
+
+impl Spares {
+    /// From the address of a shape.
+    pub const AT: i32 = core::mem::size_of::<ShapeSlots>() as i32;
 }
 
 /// The elements of a list, tuple or array part that no prototype or hook can affect.
@@ -567,6 +598,7 @@ pub struct Direct {
     /// Where an object whose fields grow along shared shapes keeps what adding one more in place
     /// changes besides this view: its shape at [`GROWN_SHAPE_OFFSET`], as the address of a lasting
     /// shape with [`GROWN_LASTING`] set, and its u64 count of fields at [`GROWN_COUNT_OFFSET`].
+    /// Such an object owns its prototype and its fields, and nothing else.
     /// Zero, as `field_room`, for every other table and on a 32-bit target.
     pub grown: u64,
     /// How many fields fit at `slots` while a store may add one in place, else zero.
@@ -3061,7 +3093,7 @@ pub const LIBRARY_MEMBERS: usize = 0;
 pub const LIBRARY_STEPS: usize = 1;
 
 pub const MAGIC: u32 = 0x3144_4d4c;
-pub const IMAGE_VERSION: u32 = 10;
+pub const IMAGE_VERSION: u32 = 11;
 /// The most statics of a program.
 pub const STATICS: u32 = 1 << 16;
 /// Index of no constant.

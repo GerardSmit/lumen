@@ -26,12 +26,13 @@ impl Images {
             self.records.push(abi::Birth::default());
             self.images.push(Image::new());
         }
+        let shape = object.read_table(|t| t.fixed.as_ref().filter(|f| !f.slots.is_empty()).map_or(0, |f| f.shape.address())).unwrap_or(0);
         let (marks, mark_bits, line) = marks(&source);
         let (chunk, used_at) = source.used.unwrap_or((0, 0));
         self.records[n] = abi::Birth {
             image: image.as_ptr() as usize as u64, at: at as u32, rest: image.len() as u32 - abi::Birth::MOVED - abi::Birth::HEAD, line,
             free: source.free as u64, left: source.left as u64, due: source.due as u64, most: u64::from(most),
-            marks: marks as u64, mark_bits: mark_bits as u64, chunk: chunk as u64, used_at: used_at as u64,
+            marks: marks as u64, mark_bits: mark_bits as u64, chunk: chunk as u64, used_at: used_at as u64, shape,
             ..abi::Birth::default()
         };
         self.images[n] = image;

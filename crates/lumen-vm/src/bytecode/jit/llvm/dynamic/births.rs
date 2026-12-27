@@ -147,6 +147,28 @@ pub(super) fn take(b: &mut FunctionBuilder<'_>, birth: Value, miss: Block) -> Va
     slot
 }
 
+/// Take an object that died with the shape at the address `shape` and the prototype that [`abi::Direct::proto`] names
+/// `proto` (see [`abi::Spares`]). It has one owner then, and its fields are to be written.
+pub(super) fn again(b: &mut FunctionBuilder<'_>, shape: Value, proto: Value, none: Block) -> Value {
+    let at = |offset: usize| abi::Spares::AT + offset as i32;
+    let count = b.load(MemKind::I32, shape, at(offset_of!(abi::Spares, count)));
+    let like = b.load(MemKind::I64, shape, at(offset_of!(abi::Spares, proto)));
+    let zero = b.iconst(Type::I32, 0);
+    let tests = [b.icmp(IntCC::Ne, count, zero), b.icmp(IntCC::Eq, like, proto)];
+    let may = emit::all(b, &tests);
+    b.guard(may, none);
+    let one = b.iconst(Type::I32, 1);
+    let left = b.binary(Bin::Isub, count, one);
+    b.store(MemKind::I32, shape, left, at(offset_of!(abi::Spares, count)));
+    let list = b.load(MemKind::I64, shape, at(offset_of!(abi::Spares, list)));
+    let left = b.convert(ConvOp::Uext, Type::I64, left);
+    let place = b.scaled_addr(list, left, 8);
+    let slot = b.load(MemKind::I64, place, 0);
+    b.store(MemKind::I32, slot, one, abi::STRONG_OFFSET);
+    b.store(MemKind::I32, slot, zero, abi::SCRATCH_OFFSET as i32);
+    slot
+}
+
 /// Copy `words` words, an even number.
 fn copy_words(b: &mut FunctionBuilder<'_>, from: Value, at: i32, to: Value, words: u32) {
     for i in (0..words as i32).step_by(2) {

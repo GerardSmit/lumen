@@ -107,7 +107,7 @@ impl Context {
             changes: made.changes, unit: plan.index, asks: u32::from(plan.reads_target),
             at: table as u32, rest: image.len() as u32 - abi::Birth::MOVED - abi::Birth::HEAD, line,
             free: source.free as u64, left: source.left as u64, due: source.due as u64, most: u64::from(self.limits.0),
-            marks: marks as u64, mark_bits: mark_bits as u64, chunk: chunk as u64, used_at: used_at as u64,
+            marks: marks as u64, mark_bits: mark_bits as u64, chunk: chunk as u64, used_at: used_at as u64, ..abi::Birth::default()
         };
         let new = Holds { class: class.clone(), _init: made.init.clone(), _proto: made.proto.clone(), _image: image, room: made.room.get(), wanted: 0 };
         Gone(holds[index].replace(new))

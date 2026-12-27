@@ -194,6 +194,7 @@ impl Value {
         let Payload { shape, kind: Kind::Dynamic(Object::Table(t)), .. } = &mut *payload else { return None };
         let out = f(t);
         *shape = t.record_shape();
+        debug_assert!(t.view_holds(), "compiled code takes the object to have fields alone");
         out
     }
     /// Replace one plain value of this table as [`Table::replace_plain_at`] does.
@@ -502,6 +503,7 @@ pub(super) fn no_view() -> u64 { core::ptr::from_ref(&EMPTY) as usize as u64 }
 
 const _: () = assert!(GcBox::<Payload>::VALUE_OFFSET + core::mem::offset_of!(Payload, view) == abi::VIEW_OFFSET as usize);
 const _: () = assert!(GcBox::<Payload>::VALUE_OFFSET + core::mem::offset_of!(Payload, shape) == abi::RECORD_SHAPE as usize);
+const _: () = assert!(GcBox::<Payload>::VALUE_OFFSET + core::mem::offset_of!(Payload, scratch) == abi::SCRATCH_OFFSET as usize);
 
 /// Payloads of this tier. Text reuses the existing text kind.
 pub(super) enum Object {
@@ -1082,6 +1084,8 @@ pub struct State {
     pub(in crate::managed::dynamic) closures: RefCell<table::Images>,
     /// The records with names that it makes itself.
     pub(in crate::managed::dynamic) literals: RefCell<table::Images>,
+    /// What waits to be another object.
+    pub(in crate::managed::dynamic) spares: table::Spares,
     /// The place in `made` that gives way next.
     pub(in crate::managed::dynamic) made_next: Cell<usize>,
     /// What each call site of compiled code called last, by site.

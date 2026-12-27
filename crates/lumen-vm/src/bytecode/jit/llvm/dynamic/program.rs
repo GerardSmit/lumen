@@ -97,6 +97,16 @@ pub(super) struct Build<'p> {
     literals: BTreeMap<Vec<u32>, u32>,
     /// The names under which the program defines getters.
     pub getters: BTreeSet<Vec<u8>>,
+    /// The numbers of what initializers add. See [`abi::Birth::proven`].
+    proofs: BTreeMap<String, u64>,
+}
+
+impl Build<'_> {
+    /// The number of what `text` tells apart, the same for the same text.
+    pub fn proof(&mut self, text: String) -> u64 {
+        let next = self.proofs.len() as u64 + 1;
+        *self.proofs.entry(text).or_insert(next)
+    }
 }
 
 /// The flags of a function in the image.
@@ -402,7 +412,7 @@ impl Compiler {
             one_result: one_result(&program), compact: self.opt != Optimization::None,
             setters: program.functions.iter().flat_map(|f| &f.code).any(|i| matches!(i.op, ir::Op::Accessor { setter: true, .. })),
             valued: BTreeMap::new(),
-            literals: BTreeMap::new(), getters: getters(&program),
+            proofs: BTreeMap::new(), literals: BTreeMap::new(), getters: getters(&program),
         };
         phases.end("types");
         if std::env::var_os("LUMEN_VM_JIT_LOG").is_some() {

@@ -317,6 +317,8 @@ impl Context {
     #[cold]
     #[inline(never)]
     fn collect_for_allocation(&self, growth: bool) -> bool {
+        #[cfg(feature = "aot-dynamic")]
+        self.drop_spares();
         let live = self.heap.live_objects();
         let rounds = self.recent.replace(0);
         // Only a regular countdown, never a failed allocation, deferred edit or hard ceiling.
@@ -408,6 +410,8 @@ impl Context {
         self.recent.set(0);
         #[cfg(feature = "aot-observe")]
         self.record(|m| m.polls = m.polls.saturating_add(1));
+        #[cfg(feature = "aot-dynamic")]
+        self.drop_spares();
         let Ok(mut workspace) = self.workspace.try_borrow_mut() else { return INVALID };
         self.collection_status(workspace.collect(&self.heap))
     }
@@ -491,6 +495,7 @@ pub unsafe extern "C" fn lumen_v1_context_close(raw: *mut Context) -> u32 {
         if ctx.dynamic.get().is_some_and(|s| !s.activations.borrow().is_empty()) { return LIVE; }
         // SAFETY: the checks above leave no running call, and the owner thread
         // holds no reference into the state while it is taken.
+        ctx.drop_spares();
         (*raw).call_stack.set(core::ptr::null_mut());
         drop((*raw).dynamic.take());
     }
