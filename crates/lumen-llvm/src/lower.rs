@@ -31,6 +31,7 @@ pub(super) fn define(
     let mut f = function.clone();
     f.resolve_aliases();
     lumen_codegen::verify::verify(&f)?;
+    module.words.adapt(&mut f)?;
     #[cfg(feature = "loop-simd")]
     let loop_simd = module.loop_vectors();
     #[cfg(not(feature = "loop-simd"))]

@@ -2122,10 +2122,10 @@ pub(super) fn define(build: &mut Build<'_>) -> Result<(Sites, Vec<Plan>), String
         NumericCall::plans(&a, u as u32, &ends[u], &cleans[u])
     }).collect();
     let (twins, index, layouts) = (a.twins, a.index, a.layouts);
-    for (n, f) in &bodies {
+    for (n, f) in &mut bodies {
         // Only ordinary bodies may call a leaf with a private undo
         // frame. Its extra parameter is absent from the external ABI.
-        if !checks[*n as usize].logs_stores { build.module.declare_local(TWIN + n, &f.sig)?; }
+        if !checks[*n as usize].logs_stores { build.module.declare_scalar(TWIN + *n, f)?; }
     }
     for (n, f) in &bodies {
         let logged = checks[*n as usize].logs_stores;

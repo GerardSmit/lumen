@@ -36,6 +36,8 @@ mod thread;
 #[cfg(test)]
 mod tests;
 mod vector;
+mod words;
+pub use words::WordCalls;
 pub use stats::OptStats;
 
 /// Lower word demands before handing the SSA graph to a native backend.
@@ -1087,18 +1089,13 @@ fn materialize_i32(func: &mut Function, block: Block, at: &mut usize, e: ExactI3
 /// Widen only for readers outside the integer computation.
 pub fn narrow_params(func: &mut Function) -> bool {
     use ConvOp::{FromSint, FromUint};
+    use words::{origin, FLOAT, SIGNED, UNSIGNED, WIDE};
     let entry = func.entry();
     let work: Vec<_> = func.layout.iter().copied().filter(|&b| {
         b != entry && func.blocks[b.index()].params.iter().any(|&v| func.value_type(v) == Type::F64)
     }).collect();
     if work.is_empty() { return false; }
     let incoming = incoming_all(func);
-    // Nonnegative signed literals can join either interpretation of a word.
-    const POS: u8 = 1;
-    const SIGNED: u8 = 2;
-    const UNSIGNED: u8 = 4;
-    const WIDE: u8 = 8;
-    const FLOAT: u8 = 16;
     let mut kinds = vec![0u8; func.values.len()];
     let mut links = FastMap::<Value, Vec<Value>>::default();
     let mut pending = Vec::new();
@@ -1108,22 +1105,11 @@ pub fn narrow_params(func: &mut Function) -> bool {
             let mut kind = 0;
             for &(t, slot) in incoming.of(b) {
                 let v = func.resolve(func.inst(t).successors()[slot as usize].args[k]);
-                if let Some(n) = integers::whole_const(func, v) {
-                    kind |= if i32::try_from(n).is_ok() { if n < 0 { SIGNED } else { POS } }
-                        else if u32::try_from(n).is_ok() { UNSIGNED } else { WIDE };
-                    continue;
-                }
                 match func.values[v.index()].def {
                     ValueDef::Param(from, _) if from != entry => {
                         if v != p { links.entry(v).or_default().push(p); }
                     }
-                    ValueDef::Result(i, 0) => kind |= match *func.inst(i) {
-                        InstData::Convert { op: FromSint, arg, .. } if func.value_type(arg) == Type::I32 => SIGNED,
-                        InstData::Convert { op: FromUint, arg, .. } if func.value_type(arg) == Type::I32 => UNSIGNED,
-                        InstData::Convert { op: FromSint, arg, .. } if func.value_type(arg) == Type::I64 => WIDE,
-                        _ => FLOAT,
-                    },
-                    _ => kind |= FLOAT,
+                    _ => kind |= origin(func, v),
                 }
             }
             if kind != 0 {

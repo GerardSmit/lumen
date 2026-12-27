@@ -1085,6 +1085,67 @@ fn float_counters_keep_early_exits_zero_trips_and_boundary_values() {
 }
 
 #[test]
+fn private_word_calls_keep_the_sign_and_the_width_of_every_column() {
+    struct Callee(Function);
+    impl interp::Env for Callee {
+        fn load(&mut self, _: u64, _: u32) -> u64 { unreachable!() }
+        fn store(&mut self, _: u64, _: u32, _: u64) { unreachable!() }
+        fn call_indirect(&mut self, _: &Signature, _: u64, _: &[u64]) -> Result<Vec<u64>, u32> { unreachable!() }
+        fn call(&mut self, f: &ExtFunc, sig: &Signature, args: &[u64]) -> Result<Vec<u64>, u32> {
+            assert_eq!(f.id, 7);
+            assert_eq!(sig, &self.0.sig);
+            run(&self.0, args).0
+        }
+    }
+    let mut callee = build(&[F64, F64], &[F64, F64, F64], |b, a| {
+        let word = b.convert(ConvOp::ToInt32Modulo, I32, a[0]);
+        let signed = b.convert(ConvOp::FromSint, F64, word);
+        let unsigned = b.convert(ConvOp::FromUint, F64, word);
+        b.ret(&[signed, unsigned, a[1]]);
+    });
+    let mut caller = build(&[F64, F64], &[F64, F64, F64], |b, a| {
+        let target = b.func.import_function(callee.sig.clone(), 7);
+        b.func.import_function(callee.sig.clone(), 8);
+        let first = b.call_fn(target, a);
+        let second = b.call_fn(target, &[first[1], first[2]]);
+        b.ret(&[second[0], first[1], second[2]]);
+    });
+    let original = caller.clone();
+    let mut before = Callee(callee.clone());
+    let mut calls = WordCalls::default();
+    calls.specialize(7, &mut callee);
+    calls.adapt(&mut caller).unwrap();
+    assert_eq!(callee.sig, Signature::new(vec![I32, F64], vec![I32, I32, F64]));
+    assert_eq!(caller.sigs[caller.funcs[1].sig.index()], before.0.sig);
+    verify::verify(&callee).unwrap();
+    verify::verify(&caller).unwrap();
+    let mut after = Callee(callee);
+    for x in [-0., -1.5, 2147483648., 4294967295., 9007199254740992., f64::NAN] {
+        let args = [x.to_bits(), (-0.0f64).to_bits()];
+        assert_eq!(interp::run(&original, &mut before, &args), interp::run(&caller, &mut after, &args));
+    }
+}
+
+#[test]
+fn one_exit_with_minus_zero_or_a_wide_return_keeps_the_double() {
+    for x in [-0., -1.25, 4294967295.] {
+        let mut f = build(&[I32], &[F64], |b, a| {
+            let [left, right] = [(); 2].map(|_| b.create_block());
+            b.brif(a[0], left, &[], right, &[]);
+            b.switch_to_block(left);
+            let signed = b.convert(ConvOp::FromSint, F64, a[0]);
+            b.ret(&[signed]);
+            b.switch_to_block(right);
+            let v = b.f64const(x);
+            b.ret(&[v]);
+        });
+        WordCalls::default().specialize(0, &mut f);
+        assert_eq!(f.sig.results, [F64]);
+        verify::verify(&f).unwrap();
+    }
+}
+
+#[test]
 fn a_low_word_use_does_not_change_a_wide_reader_or_round_a_product_early() {
     for (scale, exact) in [(31., true), (2097152., true), (4194305., false), (0.25, false)] {
         let f = build(&[I32, I32], &[F64, I32], |b, a| {
