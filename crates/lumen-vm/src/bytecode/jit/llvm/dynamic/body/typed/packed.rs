@@ -167,7 +167,9 @@ impl Span {
     }
 
     pub(in super::super::super) fn length(self, b: &mut FunctionBuilder<'_>) -> Value {
-        b.convert(ConvOp::FromUint, Type::F64, self.count)
+        // Both the complete word count and the guarded view limit are u32.
+        let count = b.convert(ConvOp::Wrap, Type::I32, self.count);
+        b.convert(ConvOp::FromUint, Type::F64, count)
     }
 
     pub(in super::super::super) fn read_sequence(self, b: &mut FunctionBuilder<'_>, key: (Value, Kind), miss: Block) -> Value {
@@ -219,7 +221,9 @@ impl Span {
         // access check that limit individually on very large buffers.
         let fits = b.icmp(IntCC::Ule, span.count, span.limit);
         b.guard(fits, miss);
-        span
+        let count = b.convert(ConvOp::Wrap, Type::I32, span.count);
+        let count = b.convert(ConvOp::Uext, Type::I64, count);
+        Self { count, ..span }
     }
 
     pub(in super::super::super) fn read(self, b: &mut FunctionBuilder<'_>, key: (Value, Kind), miss: Block) -> Value {

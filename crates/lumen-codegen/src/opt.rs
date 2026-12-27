@@ -43,6 +43,12 @@ pub use stats::OptStats;
 /// Lower word demands before handing the SSA graph to a native backend.
 /// Guarded terms can introduce a diamond, invalidating the old graph.
 pub fn lower_word_uses(f: &mut Function, cfg: Cfg) -> Cfg {
+    // A checked index may have a dynamic upper bound. Its exactness
+    // and unsigned bounds guards prove a full step fits in an I64.
+    if f.layout.iter().skip(1).any(|b| f.blocks[b.index()].params.iter().any(|&p| f.value_type(p) == Type::F64))
+        && f.insts.iter().any(|i| matches!(i, InstData::Convert { op: ConvOp::ToSintAny, to: Type::I64, .. })) {
+        induction::follow_small_counters(f, &cfg);
+    }
     if !f.insts.iter().any(|i| matches!(i, InstData::Convert { op: ConvOp::ToInt32Modulo, .. })) { return cfg; }
     let mut slot = Some(cfg);
     sums::low_bits(f, &mut slot);

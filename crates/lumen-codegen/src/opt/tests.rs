@@ -1284,6 +1284,67 @@ fn mutually_forwarded_numbers_agree_on_all_entries() {
 }
 
 #[test]
+fn a_count_used_in_a_word_sum_and_as_a_double_can_stay_signed() {
+    let f = build(&[I32, I32], &[F64, I32], |b, a| {
+        let [head, body, exit] = std::array::from_fn(|_| b.create_block());
+        let i = b.append_block_param(head, F64);
+        let sum = b.append_block_param(head, I32);
+        let start = b.convert(ConvOp::FromSint, F64, a[0]);
+        let stop = b.convert(ConvOp::FromSint, F64, a[1]);
+        b.jump(head, &[start, a[0]]);
+        b.switch_to_block(head);
+        let more = b.fcmp(FloatCC::Lt, i, stop);
+        b.brif(more, body, &[], exit, &[]);
+        b.switch_to_block(body);
+        let one = b.f64const(1.);
+        let n = b.binary(Fadd, i, one);
+        let total = b.convert(ConvOp::FromSint, F64, sum);
+        let add = b.binary(Fadd, total, i);
+        let word = b.convert(ConvOp::ToInt32Modulo, I32, add);
+        b.jump(head, &[n, word]);
+        b.switch_to_block(exit);
+        b.ret(&[i, sum]);
+    });
+    let mut out = f.clone();
+    let cfg = Cfg::new(&out);
+    assert!(narrow_float_counters(&mut out, &cfg));
+    lower_word_uses(&mut out, cfg);
+    verify::verify(&out).unwrap();
+    assert_eq!(count(&out, |i| matches!(i, InstData::Convert { op: ConvOp::ToInt32Modulo, .. })), 0);
+    for args in [[0, 7], [8, 1], [2147483640, 2147483647], [2147483648, 2147483655]] {
+        assert_eq!(run(&f, &args), run(&out, &args));
+    }
+}
+
+#[test]
+fn dynamic_length_and_checked_index_prove_a_wide_counter() {
+    let f = build(&[I32, F64], &[F64], |b, a| {
+        let [head, body, exit] = std::array::from_fn(|_| b.create_block());
+        let i = b.append_block_param(head, F64);
+        let n = b.convert(ConvOp::Uext, I64, a[0]);
+        b.jump(head, &[a[1]]);
+        b.switch_to_block(head);
+        let index = b.index_from_f64(i, I64, exit);
+        b.guard_in_bounds(index, n, exit);
+        b.jump(body, &[]);
+        b.switch_to_block(body);
+        let one = b.f64const(1.);
+        let next = b.binary(Fadd, i, one);
+        b.jump(head, &[next]);
+        b.switch_to_block(exit);
+        b.ret(&[i]);
+    });
+    let mut out = f.clone();
+    lower_word_uses(&mut out, Cfg::new(&f));
+    verify::verify(&out).unwrap();
+    assert!(out.blocks[1].params.iter().any(|&v| out.value_type(v) == I64), "{out}");
+    for (n, start) in [(0, -0.0f64), (4, -0.), (4, 1.5), (9, f64::NAN), (u32::MAX, 4294967292.)] {
+        let args = [u64::from(n), start.to_bits()];
+        assert_eq!(run(&f, &args), run(&out, &args));
+    }
+}
+
+#[test]
 fn float_counters_can_use_widened_integers_with_strict_unit_steps() {
     for (delta, cc, eligible) in [
         (1., FloatCC::Lt, true),
