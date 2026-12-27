@@ -82,8 +82,19 @@ pub fn escape_into(out: &mut String, s: &str, q: &Quote) {
     let b = s.as_bytes();
     let del_escaped = q.ascii_only || q.escapes == Escapes::Inspect;
     let smuggled = q.spelling != Spelling::Plain && (q.lone_surrogates || q.ascii_only);
+    // Short strings never reach the vector loop. Copy the common case
+    // directly and resume at the first byte needing the full quoting rules.
+    let mut i = 0;
+    if b.len() < 16 && q.quote == b'"' {
+        let last = if del_escaped { 126 } else if smuggled || q.escapes == Escapes::JsSource { 127 } else { 255 };
+        i = crate::scan::json_tail(b, last);
+        if i == b.len() {
+            out.push_str(s);
+            return;
+        }
+    }
     // Vector skip over bytes that are copied as they are; 0x7F and other quotes need the loop.
-    let skip: Option<fn(&[u8]) -> usize> = if q.quote != b'"' || del_escaped {
+    let skip: Option<fn(&[u8]) -> usize> = if b.len() < 16 || q.quote != b'"' || del_escaped {
         None
     } else if q.escapes == Escapes::Json && !smuggled {
         Some(crate::scan::json_string_prefix)
@@ -91,7 +102,6 @@ pub fn escape_into(out: &mut String, s: &str, q: &Quote) {
         Some(crate::scan::json_ascii_prefix)
     };
     let mut run = 0;
-    let mut i = 0;
     while i < b.len() {
         if let Some(skip) = skip {
             i += skip(&b[i..]);
@@ -1149,6 +1159,23 @@ mod tests {
         let mut cp = String::new();
         smuggle::push_code_point(&mut cp, 0xDC00);
         assert_eq!(parse_str("\"\\udc00\"", Spelling::CodePoints).0, cp);
+    }
+
+    #[test]
+    fn short_strings_escape_as_they_do_after_a_full_block() {
+        let pad = "0123456789abcdef";
+        for q in [Quote::JSON, Quote::JS_SOURCE, Quote { ascii_only: true, ..Quote::JSON },
+            Quote { escapes: Escapes::Inspect, ..Quote::JSON },
+            Quote { spelling: Spelling::Utf16, lone_surrogates: true, ..Quote::JSON }]
+        {
+            for s in ["", "abc", "x\n\"\\", "a\x7fb", "aé", "abc\u{2028}", "😀\t", "12345678901234\""] {
+                let mut short = String::from(pad);
+                escape_into(&mut short, s, &q);
+                let mut long = String::new();
+                escape_into(&mut long, &format!("{pad}{s}"), &q);
+                assert_eq!(short, long, "{q:?}, {s:?}");
+            }
+        }
     }
 
     #[test]

@@ -837,10 +837,13 @@ fn json_prefix(bytes: &[u8], ascii: bool) -> usize {
             at += 16;
         }
     }
-    at + bytes[at..]
-        .iter()
-        .position(|&byte| byte < 32 || byte == b'"' || byte == b'\\' || (ascii && byte >= 128))
-        .unwrap_or(bytes.len() - at)
+    at + json_tail(&bytes[at..], if ascii { 127 } else { 255 })
+}
+
+/// The scalar tail of a JSON span, also used for strings shorter than a block.
+#[inline]
+pub(crate) fn json_tail(bytes: &[u8], last: u8) -> usize {
+    bytes.iter().position(|&b| b < 32 || b == b'"' || b == b'\\' || b > last).unwrap_or(bytes.len())
 }
 
 /// Exact byte equality, with bounded SIMD blocks on AArch64 and wasm (whose `memcmp` is a byte

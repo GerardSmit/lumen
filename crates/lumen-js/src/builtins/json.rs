@@ -383,6 +383,27 @@ impl JsonSer<'_> {
         Some(true)
     }
 
+    /// One borrow for consecutive primitive elements. Stop at a hole (it
+    /// may be inherited) or take one owned value for the next possible hook.
+    fn packed_run(&mut self, o: &Gc, at: &mut u64, len: u64) -> Option<Value> {
+        let b = o.borrow();
+        if !b.is_plain(Kinds::PLAIN) { return None; }
+        let run = b.props.packed_elements()?;
+        let end = usize::try_from(len).ok()?.min(run.len());
+        for word in run.get(usize::try_from(*at).ok()?..end)? {
+            if word.is_hole() { break; }
+            let v = word.get();
+            if matches!(&*v, Value::Obj(_) | Value::BigInt(_)) {
+                return Some((*v).clone());
+            }
+            if *at != 0 { self.out.push(','); }
+            self.newline();
+            if self.primitive(&v) == Some(false) { self.out.push_str("null"); }
+            *at += 1;
+        }
+        None
+    }
+
     /// SerializeJSONProperty for `value` (already read from `holder[key]`). Writes the text and
     /// returns true, or writes nothing and returns false for `undefined`.
     fn property(
@@ -460,15 +481,23 @@ impl JsonSer<'_> {
                         i.array_length(o) as u64
                     };
                     self.out.push('[');
-                    for k in 0..len {
+                    let packed = !is_proxy && self.opts.func.is_none();
+                    let mut k = 0;
+                    while k < len {
+                        let own = if packed { self.packed_run(o, &mut k, len) } else { None };
+                        if k == len { break; }
                         if k > 0 {
                             self.out.push(',');
                         }
                         self.newline();
-                        let v = array_fast::get_elem(i, o, &value, k)?;
+                        let v = match own {
+                            Some(v) => v,
+                            None => array_fast::get_elem(i, o, &value, k)?,
+                        };
                         if !self.property(i, &value, JsonKey::Index(k), v)? {
                             self.out.push_str("null");
                         }
+                        k += 1;
                     }
                     self.indent.truncate(outer_len);
                     if len > 0 {

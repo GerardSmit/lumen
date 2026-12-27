@@ -1,0 +1,10 @@
+[0,"x",false,33,"inherited",55,66]
+2g
+["ab",null,null,null,0,null,"\udfff","a\nb"]
+[
+  1,
+  22,
+  null
+]
+TypeError
+[1,42,null]
