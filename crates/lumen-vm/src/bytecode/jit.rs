@@ -4233,7 +4233,7 @@ pub(super) fn left<L: Lang>(
     let kind = exit_kind(word);
     // A rebuilt frame was counted at the instruction that left, which may be in an inlined callee.
     if let Some(counts) = &mut th.jit.exits {
-        if !th.jit.rebuilt {
+        if !th.jit.rebuilt || kind != EXIT_RESUME {
             counts.left(th.frames.last().expect("native frame").proto(), pc, kind);
         }
     }

@@ -54,3 +54,17 @@ impl Drop for Counts {
         }
     }
 }
+
+#[test]
+fn exit_counts_separate_helpers_and_functions_with_the_same_name() {
+    let mut counts = Counts::default();
+    let a = Arc::new(Home::default());
+    let b = Arc::new(Home::default());
+    for (f, what) in [(&a, "guard"), (&a, "native"), (&a, "guard"), (&b, "guard")] {
+        counts.note(f, || "f".into(), 5, what);
+    }
+    let first = &counts.functions[&(Arc::as_ptr(&a) as usize)];
+    assert_eq!(counts.functions.len(), 2);
+    assert_eq!(first.sites[&(5, "guard")], 2);
+    assert_eq!(first.sites[&(5, "native")], 1);
+}
