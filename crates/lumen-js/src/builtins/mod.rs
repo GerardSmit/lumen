@@ -7189,6 +7189,9 @@ fn resume_generator(i: &mut Interp, this: &Value, signal: crate::coroutine::Resu
     let Some(body) = body_of(this) else {
         return Err(i.make_error("TypeError", "Generator method called on a non-generator"));
     };
+    // A constructor that steps through the generator is none that its body runs in.
+    let constructing = std::mem::replace(&mut i.constructing, false);
+    let target = (!matches!(i.new_target, Value::Undefined)).then(|| std::mem::take(&mut i.new_target));
     let ran = body.with(|body| {
         let signal = match signal {
             Resume::Next(mut v) => match body.go_on(i, &mut v) {
@@ -7206,6 +7209,10 @@ fn resume_generator(i: &mut Interp, this: &Value, signal: crate::coroutine::Resu
         (true, Resume::Next(_)) => Suspend::Done(Value::Undefined),
         (false, signal) => body.resume(i, signal),
     }});
+    i.constructing = constructing;
+    if let Some(target) = target {
+        i.new_target = target;
+    }
     let Some(suspend) = ran else {
         return Err(i.make_error("TypeError", "Generator is already running"));
     };

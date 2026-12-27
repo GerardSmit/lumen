@@ -182,6 +182,14 @@ fn iterator_helpers_only_publish_results_on_public_calls() {
 }
 
 #[test]
+fn a_construction_is_none_of_the_generators_that_it_steps_through() {
+    check(
+        include_str!("fixtures/iteration/constructed.js"),
+        "true,true,true,true,true,true|true|true,number|true|true|1,1,1|true,true",
+    );
+}
+
+#[test]
 fn packed_collection_calls_keep_overflow_keys_and_live_cursors() {
     check(
         include_str!("fixtures/iteration/collections.js"),
