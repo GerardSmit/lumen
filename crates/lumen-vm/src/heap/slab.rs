@@ -11,8 +11,8 @@
 //! A free slot is marked by a zero weak count (a live box always holds at least the implicit
 //! weak reference of its strong owners). A class takes its slots from one [`BLOCK`] at a time, in the
 //! order of their addresses: what a program makes together lies together, and it mostly goes through it
-//! together too. A few at a time are on a [list](FreeList), threaded through their second words and headed
-//! in the heap itself, so the allocation fast path is a single pop (no chunk lookup, no `RefCell` flag).
+//! together too. A fresh block or a wholly vacant one is handed out by advancing one pointer. Only
+//! scattered holes and recent returns are on a [list](FreeList), threaded through their second words.
 //! A slot that is freed goes on top of the list and is the next one handed out, still in the cache. When
 //! many are, those that were freed first only become bits of their chunks. A block with enough of them is
 //! ripe, and when the list is empty and the block in use has nothing left, one of those is next.
@@ -115,7 +115,7 @@ struct ChunkHdr<T> {
     /// The cache lines of the bits for young boxes that have any set.
     #[cfg(feature = "hosted")]
     young: u32,
-    /// Slots `[0, bump)` have been handed out or listed as free at least once (the rest were never touched).
+    /// End of the reserved prefix. Only the part up to `initialized` may be read.
     bump: u32,
     /// Bytes per slot and the slot count that fits the chunk.
     slot_size: u32,
@@ -419,6 +419,7 @@ fn slot<T>(chunk: NonNull<ChunkHdr<T>>, i: usize) -> *mut GcBox<T> {
 }
 
 /// Have the memory at `p`, which may be no address at all, in the cache soon.
+#[cfg(feature = "hosted")]
 #[inline(always)]
 pub(crate) fn prefetch<T>(p: *const T) {
     #[cfg(target_arch = "x86_64")]
@@ -465,13 +466,18 @@ unsafe fn set_free_next<T>(p: *mut GcBox<T>, next: *mut GcBox<T>) {
         .write_unaligned(next)
 }
 
-/// The free slots of a class that are to be taken next, threaded through their boxes: those that were
-/// freed last, and then some of the block at `block`.
+/// The returned slots take priority over the run in [next, end). Native code can take either
+/// without touching a chunk header or reading a single byte of a fresh slot.
 #[repr(C)]
 struct FreeList<T> {
     head: Cell<*mut GcBox<T>>,
     /// How many were freed since it was [thinned](FreeList::thin).
     pushed: Cell<usize>,
+    next: Cell<*mut u8>,
+    end: Cell<*mut u8>,
+    stride: Cell<usize>,
+    /// The run is the uninitialized suffix of this chunk, or null for a swept run.
+    fresh: Cell<*mut ChunkHdr<T>>,
     block: Cell<*mut u8>,
     /// The first of the chunks with ripe blocks.
     ripe: Cell<*mut ChunkHdr<T>>,
@@ -479,6 +485,14 @@ struct FreeList<T> {
     /// taken since.
     recent: [Cell<*mut u8>; RECENT],
     count: Cell<usize>,
+}
+
+#[cfg(feature = "jit")]
+impl SlotSource {
+    /// Word offsets from `free`, scaled to the target pointer width by native code.
+    pub(crate) const NEXT: i32 = (core::mem::offset_of!(FreeList<()>, next) / size_of::<usize>()) as i32;
+    pub(crate) const END: i32 = (core::mem::offset_of!(FreeList<()>, end) / size_of::<usize>()) as i32;
+    pub(crate) const STRIDE: i32 = (core::mem::offset_of!(FreeList<()>, stride) / size_of::<usize>()) as i32;
 }
 
 /// How many slots are freed before the list is thinned, and how many of them stay on it.
@@ -491,6 +505,10 @@ impl<T> FreeList<T> {
         FreeList {
             head: Cell::new(core::ptr::null_mut()),
             pushed: Cell::new(0),
+            next: Cell::new(core::ptr::null_mut()),
+            end: Cell::new(core::ptr::null_mut()),
+            stride: Cell::new(0),
+            fresh: Cell::new(core::ptr::null_mut()),
             block: Cell::new(core::ptr::null_mut()),
             ripe: Cell::new(core::ptr::null_mut()),
             recent: [const { Cell::new(core::ptr::null_mut()) }; RECENT],
@@ -507,12 +525,15 @@ impl<T> FreeList<T> {
     #[inline(always)]
     fn take(&self) -> Option<*mut GcBox<T>> {
         let p = self.head.get();
-        if p.is_null() {
-            return None;
+        if !p.is_null() {
+            // SAFETY: a listed slot.
+            self.head.set(unsafe { free_next(p) });
+            return Some(p);
         }
-        // SAFETY: a listed slot.
-        self.head.set(unsafe { free_next(p) });
-        Some(p)
+        let next = self.next.get();
+        if next == self.end.get() { return None; }
+        self.next.set(next.wrapping_add(self.stride.get()));
+        Some(next.cast())
     }
 
     /// Have only the slots stay on the list that were freed last. The chunks say that the others are free.
@@ -591,6 +612,19 @@ fn is_free<T>(b: *const GcBox<T>) -> bool {
     unsafe { (*b).weak.get() == 0 }
 }
 
+/// A fresh run reserves slots without writing even their weak counts. A walk can see only
+/// the claimed prefix, including claims made by native code since the last refill.
+#[inline]
+fn initialized<T>(c: NonNull<ChunkHdr<T>>) -> usize {
+    // SAFETY: the chunk is attached to this heap until the walk ends.
+    let (hdr, list) = unsafe { (c.as_ref(), &*c.as_ref().free) };
+    if list.fresh.get() == c.as_ptr() {
+        (list.next.get().addr() - slot(c, 0).addr()) / hdr.slot_size as usize
+    } else {
+        hdr.bump as usize
+    }
+}
+
 /// The slots of a chunk that were handed out at least once and whose pages are there, by their number.
 #[inline]
 fn slots_there<T>(c: NonNull<ChunkHdr<T>>, range: core::ops::Range<usize>) -> impl DoubleEndedIterator<Item = *mut GcBox<T>> {
@@ -598,7 +632,7 @@ fn slots_there<T>(c: NonNull<ChunkHdr<T>>, range: core::ops::Range<usize>) -> im
     let hdr = unsafe { c.as_ref() };
     let (released, size) = (hdr.released, hdr.slot_size as usize);
     let gs = if released != 0 { granule() } else { 0 };
-    (range.start..range.end.min(hdr.bump as usize))
+    (range.start..range.end.min(initialized(c)))
         .filter(move |&i| gs == 0 || slot_granule_mask(i, size, gs) & released == 0)
         .map(move |i| slot(c, i))
 }
@@ -756,10 +790,6 @@ unsafe fn release_granules<T>(c: NonNull<ChunkHdr<T>>, gs: usize) -> usize {
     bytes
 }
 
-/// How many slots are listed as free at once, and how many bytes of them.
-const MOST_LISTED: usize = 64;
-const LISTED: usize = 4096;
-
 /// One slot class: its free list and chunks.
 struct ClassHeap<T> {
     free: FreeList<T>,
@@ -767,9 +797,6 @@ struct ClassHeap<T> {
     cur: Cell<*mut ChunkHdr<T>>,
     /// The chunks before this index have no slots that were never handed out.
     next_bump: Cell<usize>,
-    /// Free slots of it that are listed next, as many as `ahead`: they are being fetched.
-    next: [Cell<*mut GcBox<T>>; MOST_LISTED],
-    ahead: Cell<usize>,
     #[cfg(feature = "hosted")]
     next_released: Cell<usize>,
     /// Every chunk of this class. Only touched on the slow paths (a chunk switch, the
@@ -783,8 +810,6 @@ impl<T> ClassHeap<T> {
             free: FreeList::new(),
             cur: Cell::new(core::ptr::null_mut()),
             next_bump: Cell::new(0),
-            next: [const { Cell::new(core::ptr::null_mut()) }; MOST_LISTED],
-            ahead: Cell::new(0),
             #[cfg(feature = "hosted")]
             next_released: Cell::new(0),
             chunks: UnsafeCell::new(Vec::new()),
@@ -797,85 +822,62 @@ impl<T> ClassHeap<T> {
         unsafe { &mut *self.chunks.get() }
     }
 
-    /// List slots that are free of the block they are taken from, in the order of their addresses. Whether
-    /// it had any left.
-    fn list_more(&self) -> Result<bool, SlabError> {
-        if self.ahead.get() == 0 {
-            self.look_ahead()?;
-        }
-        let n = self.ahead.get();
-        for k in (0..n).rev() {
-            // SAFETY: a free slot.
-            unsafe { self.free.push(self.next[k].get()) };
-        }
-        if n != 0 {
-            self.look_ahead()?;
-        }
-        Ok(n != 0)
-    }
-
-    /// Find the slots to be listed after those that are. They can be anywhere in the block, and the program
-    /// writes to them soon.
-    fn look_ahead(&self) -> Result<(), SlabError> {
-        self.ahead.set(0);
+    /// Refill from slots starting in this block. Only fragmented blocks need links.
+    fn refill(&self) -> Result<(), SlabError> {
+        debug_assert_eq!(self.free.next.get(), self.free.end.get());
+        self.free.fresh.set(core::ptr::null_mut());
         let Some(c) = NonNull::new(self.cur.get()) else { return Ok(()) };
-        // SAFETY: a chunk of this heap, whose free slots nothing refers to.
+        // SAFETY: this heap owns the block. Each slot is committed before joining a run.
         unsafe {
             let hdr = &mut *c.as_ptr();
-            let (start, size) = (start_of(c.as_ptr()), hdr.slot_size as usize);
-            let most = (LISTED / size).clamp(1, MOST_LISTED);
+            let size = hdr.slot_size as usize;
             let block = self.free.block.get().addr() % CHUNK_BYTES;
-            let note = |k: usize, p: *mut GcBox<T>| {
-                prefetch(p);
-                if size > 64 {
-                    prefetch(p.cast::<u8>().wrapping_add(64));
-                }
-                self.next[k].set(p);
-            };
+            let from = |at: usize| at.saturating_sub(SLOTS_OFF).div_ceil(size);
+            let stop = from(block + BLOCK).min(hdr.slots as usize);
+            let bump = hdr.bump as usize;
             let vacant = &mut hdr.vacant[block / BLOCK];
-            if *vacant != 0 {
-                let n = most.min(usize::from(*vacant));
-                *vacant -= n as u16;
-                let words = c.as_ptr().cast::<u8>().add(HEADER + YOUNG_BYTES).cast::<u64>();
-                let (mut w, mut k) = (block / 1024, 0);
-                while k < n {
-                    let mut word = u64::from_le(words.add(w).read());
-                    while word != 0 && k < n {
-                        let from = w * 1024 + word.trailing_zeros() as usize * 16;
-                        // The slot that starts in those 16 bytes.
-                        let at = if size.is_multiple_of(16) { from } else { SLOTS_OFF + from.saturating_sub(SLOTS_OFF).div_ceil(size) * size };
-                        note(k, start.add(at).cast());
-                        word &= word - 1;
-                        k += 1;
+            let (first, end) = if *vacant != 0 {
+                let bits = c.as_ptr().cast::<u8>().add(HEADER + YOUNG_BYTES + block / 128);
+                let (first, end) = (from(block), stop.min(bump));
+                let n = usize::from(core::mem::take(vacant));
+                if n != end - first {
+                    // List holes backwards, so popping still walks in address order.
+                    let start = start_of(c.as_ptr());
+                    for w in (0..BLOCK / 1024).rev() {
+                        let addr = bits.cast::<u64>().add(w);
+                        let mut word = u64::from_le(addr.read());
+                        if word == 0 { continue; }
+                        addr.write(0);
+                        while word != 0 {
+                            let bit = 63 - word.leading_zeros();
+                            let at = block + w * 1024 + bit as usize * 16;
+                            // The slot that starts in these 16 bytes.
+                            let offset = if size.is_multiple_of(16) { at } else { SLOTS_OFF + from(at) * size };
+                            self.free.push(start.add(offset).cast());
+                            word ^= 1 << bit;
+                        }
                     }
-                    words.add(w).write(word.to_le());
-                    w += 1;
+                    return Ok(());
                 }
-                self.ahead.set(n);
-                return Ok(());
-            }
-            let first = hdr.bump as usize;
-            let end = (block + BLOCK).min(SLOTS_OFF + hdr.slots as usize * size);
-            if SLOTS_OFF + first * size >= end {
-                return Ok(());
-            }
-            #[cfg(all(windows, feature = "hosted"))]
-            {
-                let end = SLOTS_OFF + (first + 1) * size;
-                if end > hdr.committed as usize {
-                    chunk_commit(hdr, c.as_ptr(), end)?;
+                bits.write_bytes(0, BLOCK / 128);
+                (first, end)
+            } else {
+                if bump >= stop { return Ok(()); }
+                #[cfg(all(windows, feature = "hosted"))]
+                {
+                    let end = SLOTS_OFF + (bump + 1) * size;
+                    if end > hdr.committed as usize {
+                        chunk_commit(hdr, c.as_ptr(), end)?;
+                    }
                 }
-            }
-            let there = (end - SLOTS_OFF).div_ceil(size).min((hdr.committed as usize - SLOTS_OFF) / size).min(hdr.slots as usize);
-            // Not many more than are in use: a walk goes over them.
-            let end = there.min(first + most.min(first.max(1)));
-            for i in first..end {
-                let p = slot(c, i);
-                core::ptr::addr_of_mut!((*p).weak).write(Cell::new(0));
-                note(i - first, p);
-            }
-            hdr.bump = end as u32;
-            self.ahead.set(end - first);
+                let end = stop.min((hdr.committed as usize - SLOTS_OFF) / size);
+                hdr.bump = end as u32;
+                self.free.fresh.set(c.as_ptr());
+                (bump, end)
+            };
+            self.free.stride.set(size);
+            self.free.next.set(slot(c, first).cast());
+            self.free.end.set(slot(c, end).cast());
             Ok(())
         }
     }
@@ -947,12 +949,18 @@ impl<T> ClassHeap<T> {
         self.turn_to(core::ptr::null_mut());
         // SAFETY: free slots of chunks of this heap.
         unsafe {
+            if let Some(fresh) = NonNull::new(self.free.fresh.get()) {
+                let end = initialized(fresh);
+                (*fresh.as_ptr()).bump = end as u32;
+                self.free.fresh.set(core::ptr::null_mut());
+                self.free.next.set(self.free.end.get());
+            }
+            // Unclaimed swept slots go back to their bitmap along with the listed ones.
             while let Some(p) = self.free.take() {
                 vacate(chunk_of(p), p);
             }
-            for p in &self.next[..self.ahead.replace(0)] {
-                vacate(c, p.get());
-            }
+            self.free.next.set(core::ptr::null_mut());
+            self.free.end.set(core::ptr::null_mut());
             if let Some(c) = NonNull::new(c) {
                 let block = block.addr() % CHUNK_BYTES / BLOCK;
                 if c.as_ref().vacant[block] >= c.as_ref().ripe_at {
@@ -1144,7 +1152,7 @@ impl<T: GcPayload> ObjHeap<T> {
     ) -> Result<*mut GcBox<T>, SlabError> {
         let h = &self.classes[class];
         loop {
-            h.list_more()?;
+            h.refill()?;
             if let Some(p) = h.free.take() {
                 if COUNTS {
                     unsafe { (*chunk_of(p)).used += 1 };
@@ -1275,7 +1283,7 @@ impl<T> ObjHeap<T> {
             // SAFETY: this chunk belongs to the heap and tracing cannot
             // mutate the graph or run the mutator. Recheck on the next poll.
             let hdr = unsafe { c.as_ref() };
-            let end = if COUNTS && hdr.used == 0 { 0 } else { hdr.bump as usize };
+            let end = if COUNTS && hdr.used == 0 { 0 } else { initialized(c) };
             let released = hdr.released;
             let gs = if released != 0 { granule() } else { 0 };
             let mut work = 0;

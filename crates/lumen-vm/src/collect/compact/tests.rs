@@ -161,6 +161,27 @@ fn a_busy_candidate_releases_the_prefix_without_tracing_any_edges() {
 }
 
 #[test]
+fn every_claim_can_be_followed_by_a_refused_and_a_full_collection() {
+    let h = heap();
+    let anchor = h.alloc_box(Link::default());
+    let mut small = Workspace::fixed(size_of::<Gc<Link>>()).unwrap();
+    let mut full = Workspace::fixed(3 * size_of::<Gc<Link>>()).unwrap();
+    for _ in 0..64 {
+        let a = cycle(&h);
+        let weak = Gc::downgrade(&a);
+        drop(a);
+        assert!(matches!(small.collect(&h), Err(WorkspaceError::Full)));
+        assert!(weak.upgrade().is_some());
+        assert_eq!(full.collect(&h).unwrap().garbage, 1);
+        assert!(weak.upgrade().is_none());
+        drop(weak);
+        assert_eq!(h.live_objects(), 1);
+        assert_clean(&h);
+    }
+    assert_eq!(Gc::strong_count(&anchor), 1);
+}
+
+#[test]
 fn insufficient_workspace_never_clears_a_partial_graph() {
     let h = heap();
     let holder = cycle(&h);
