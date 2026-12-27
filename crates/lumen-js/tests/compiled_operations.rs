@@ -322,6 +322,30 @@ fn field_stores() {
     check("field_stores", program, include_str!("fixtures/compiled/field_stores.txt"));
 }
 
+#[test]
+fn changed_owners() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/changed_owners.js");
+    check("changed_owners", program, include_str!("fixtures/compiled/changed_owners.txt"));
+}
+
+#[test]
+fn joined_owners() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/joined_owners.js");
+    check("joined_owners", program, include_str!("fixtures/compiled/joined_owners.txt"));
+}
+
+#[test]
+fn moved_entries() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/moved_entries.js");
+    check("moved_entries", program, include_str!("fixtures/compiled/moved_entries.txt"));
+}
+
+#[test]
+fn held_registers() {
+    let program = include_str!("../../../examples/console-gc/programs/javascript/held_registers.js");
+    check("held_registers", program, include_str!("fixtures/compiled/held_registers.txt"));
+}
+
 programs! {
     absent_fields added_elements argument_lists bound_functions chosen_elements converted_objects
     counted_as_numbers counted_results deep_objects element_searches inherited_names instances
