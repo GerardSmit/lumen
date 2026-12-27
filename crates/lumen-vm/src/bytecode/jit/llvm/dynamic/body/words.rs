@@ -36,6 +36,15 @@ pub(super) fn any_counted(b: &mut FunctionBuilder<'_>, base: Value, regs: impl I
     b.icmp(IntCC::Uge, tags, reference)
 }
 
+/// A shortcut can skip overwrites only when they cannot release owners.
+pub(in super::super) fn guard_unowned(b: &mut FunctionBuilder<'_>, base: Value, regs: Vec<u32>, miss: Block) {
+    if regs.is_empty() { return; }
+    let any = any_counted(b, base, regs.into_iter());
+    let clear = b.create_block();
+    b.brif(any, miss, &[], clear, &[]);
+    b.switch_to_block(clear);
+}
+
 fn cell(b: &mut FunctionBuilder<'_>, regs: Value, index: Value) -> Value {
     let wide = b.convert(ConvOp::Uext, Type::I64, index);
     b.scaled_addr(regs, wide, i64::from(abi::WORD_BYTES))

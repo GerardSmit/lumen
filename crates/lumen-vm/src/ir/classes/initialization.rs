@@ -67,6 +67,12 @@ pub(crate) struct Initialization {
 }
 
 impl Initialization {
+    /// Only scratch writes disappear entirely. The result and initializer
+    /// still have their old slots until the new fields have their owners.
+    pub(crate) fn scratch_owners(&self, plain: impl Fn(u32) -> bool) -> Vec<u32> {
+        self.scratch.iter().map(|&r| r as u32).filter(|&r| !plain(r)).collect()
+    }
+
     /// Old frame words that the original instructions would overwrite.
     /// An existing receiver is changed in place, not replaced.
     pub(crate) fn overwritten(&self) -> impl Iterator<Item = Reg> + '_ {
@@ -536,6 +542,7 @@ mod tests {
         // The handoff destination and the original temporary can both
         // have old owners. Neither of the input words belongs here.
         assert_eq!(p.overwritten().collect::<Vec<_>>(), [5, 3, 4, 6, 7]);
+        assert_eq!(p.scratch_owners(|_| false), [4, 6, 7]);
         m.functions[0].code[11].op = Op::Return { values: Args::one(4) };
         let p = first(&m).unwrap();
         assert_eq!((p.next, p.object), (10, 4));
@@ -545,6 +552,7 @@ mod tests {
     fn guarding_old_owners_excludes_the_existing_receiver() {
         let p = first(&example(true)).unwrap();
         assert_eq!(p.overwritten().collect::<Vec<_>>(), [5, 6, 7]);
+        assert_eq!(p.scratch_owners(|_| false), [6, 7]);
         assert!(!p.writes(p.object));
     }
 

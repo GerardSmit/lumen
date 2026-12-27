@@ -657,6 +657,97 @@ mod tests {
     }
 
     #[test]
+    fn replacing_the_last_instance_takes_a_slot_on_every_warm_trip() {
+        use crate::ir::{classes::initialization::{Field, Initialization, Start, Value as Source}, Const};
+        use lumen_codegen::{interp::Env, ExtFunc, Type::{I32, I64}};
+        use super::super::body::words;
+
+        const OTHER: usize = SLOT + 128;
+        const RESULT: usize = REGS + 4 * 16;
+        struct Heap { data: BufferEnv, takes: usize, releases: usize, change: bool }
+        impl Env for Heap {
+            fn load(&mut self, a: u64, n: u32) -> u64 { self.data.load(a, n) }
+            fn store(&mut self, a: u64, n: u32, v: u64) {
+                if a == (HEAP + 16) as u64 { self.takes += 1; }
+                self.data.store(a, n, v);
+            }
+            fn call(&mut self, _: &ExtFunc, _: &Signature, args: &[u64]) -> Result<Vec<u64>, u32> {
+                assert_eq!(args[2], 4);
+                self.releases += 1;
+                let m = &mut self.data.mem;
+                let old = get(m, RESULT + 8) as usize;
+                let new = if old == OTHER { SLOT } else { OTHER };
+                assert_eq!(get32(m, old), 1);
+                assert_eq!(get(m, new + abi::RECORD_SHAPE as usize), 0x9000);
+                assert_eq!(get(m, new + abi::RECORD_FIELDS as usize + 8), self.takes as u64);
+                // A last-owner callback can change the class now. The
+                // current field must be complete, the next guard must miss.
+                if self.change { put32(m, COUNTER, 6); }
+                put(m, old + abi::VIEW_OFFSET as usize, 0);
+                put(m, HEAP + 16, old as u64);
+                put(m, HEAP, 7);
+                put32(m, PROTO, 3);
+                put(m, RESULT, 0);
+                put(m, RESULT + 8, 0);
+                Ok(vec![0])
+            }
+            fn call_indirect(&mut self, _: &Signature, _: u64, _: &[u64]) -> Result<Vec<u64>, u32> { unreachable!() }
+        }
+
+        let plan = Initialization {
+            start: Start::New { asks: false }, class: 0, object: 4, init: 5, function: 1, parent: None,
+            fields: vec![Field { pc: 3, name: Const::text("value"), value: Source::Input(3) }],
+            scratch: vec![6], next: 4,
+        };
+        let mut f = Function::new("replace", Signature::new(vec![I64], vec![I64]));
+        let clear = f.import_function(Signature::new(vec![I64, I64, I32, I32, I32, I32], vec![I32]), 7);
+        let mut b = FunctionBuilder::new(&mut f);
+        let entry = b.create_entry_block();
+        let value = b.block_params(entry)[0];
+        let miss = b.create_block();
+        let regs = b.iconst(I64, REGS as i64);
+        let stack = b.iconst(I64, STACK as i64);
+        let class = b.iconst(I64, CLASS as i64);
+        let e = empty(&mut b, stack, class, false, 1, None, miss);
+        borrowed::closure(&mut b, e.closure, 1, 0, miss);
+        words::guard_unowned(&mut b, regs, plan.scratch_owners(|_| false), miss);
+        let slot = take(&mut b, e.birth, miss);
+        let shape = b.iconst(I64, 0x9000);
+        make(&mut b, e.birth, slot, 1, Some(shape));
+        let tag = b.iconst(I64, i64::from(abi::INT));
+        b.store(MemKind::I64, slot, tag, abi::RECORD_FIELDS as i32);
+        b.store(MemKind::I64, slot, value, abi::RECORD_FIELDS as i32 + BITS);
+        let result = b.iconst(I64, RESULT as i64);
+        let index = b.iconst(I32, plan.object as i64);
+        let zero = b.iconst(I64, 0);
+        direct::release(&mut b, clear, zero, regs, index, result);
+        put_object(&mut b, result, slot);
+        b.ret(&[slot]);
+        b.switch_to_block(miss);
+        let none = b.iconst(I64, 0);
+        b.ret(&[none]);
+        b.finish();
+        lumen_codegen::verify::verify(&f).unwrap();
+        // Trip one installed the image and left its result in the register.
+        let mut mem = callable(false);
+        put32(&mut mem, OTHER, 1);
+        put32(&mut mem, RESULT, abi::REF);
+        put(&mut mem, RESULT + 8, OTHER as u64);
+        put32(&mut mem, RESULT + 16, abi::REF);
+        put(&mut mem, RESULT + 24, INIT as u64);
+        let mut heap = Heap { data: BufferEnv { mem }, takes: 0, releases: 0, change: false };
+        for trip in 2..=9 {
+            heap.change = trip == 9;
+            let slot = run(&f, &mut heap, &[trip - 1]).unwrap()[0];
+            assert_ne!(slot, 0);
+            assert_eq!(slot, get(&heap.data.mem, RESULT + 8));
+            assert_eq!((heap.takes, heap.releases), ((trip - 1) as usize, (trip - 1) as usize));
+        }
+        assert_eq!(run(&f, &mut heap, &[9]).unwrap(), [0]);
+        assert_eq!((heap.takes, heap.releases), (8, 8));
+    }
+
+    #[test]
     fn an_instance_comes_with_its_initializer_and_nothing_is_entered() {
         let before = callable(false);
         let (yes, m) = made(before.clone(), false);

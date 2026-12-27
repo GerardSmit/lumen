@@ -186,8 +186,10 @@ fn region(a: &Analysis<'_>, pc: usize, p: &Initialization, layouts: bool) -> Opt
         let (mut ops, branches) = written.remove(&at).unwrap_or_else(|| (vec![f.code[at].op.clone()], vec![]));
         if !branches.is_empty() { return None; }
         if at == pc {
-            // The initializer may have overwritten old owners. Copy all
-            // inputs first in case a later temporary reused their slot.
+            // Make puts the new fields in disjoint words, leaving the old
+            // result aside in its own slot until its final NIL write. Retire
+            // init here too. A release can now change the class: no lookup
+            // depends on it any more, even on a later materialization.
             ops.push(Op::Const { dst: p.init, value: Const::Nil });
             ops.extend(p.scratch.iter().map(|&dst| Op::Const { dst, value: Const::Nil }));
         }
@@ -268,6 +270,23 @@ mod tests {
         assert!(!body.iter().any(|i| matches!(i.op, Op::NewObject { .. } | Op::GetField { .. } | Op::Call { .. })));
         let Op::Jump { to } = body.last().unwrap().op else { panic!("{m}") };
         assert!(matches!(m.functions[0].code[to].op, Op::Call { .. }));
+    }
+
+    #[test]
+    fn old_result_and_initializer_survive_until_the_private_fields_have_owners() {
+        let m = example(|b, obj, result| {
+            b.copy(1, 3);
+            b.copy(2, 3);
+            b.get_field(result, obj, "first");
+            b.ret([result]);
+        });
+        let body = fast(&m);
+        let where_is = |op: fn(&Op) -> bool| body.iter().position(|i| op(&i.op)).unwrap();
+        let first = where_is(|op| matches!(op, Op::Copy { src: 1, .. }));
+        let second = where_is(|op| matches!(op, Op::Copy { src: 2, .. }));
+        let result = where_is(|op| matches!(op, Op::Const { dst: 4, value: Const::Nil }));
+        let init = where_is(|op| matches!(op, Op::Const { dst: 5, value: Const::Nil }));
+        assert!(first.max(second) < result && result < init);
     }
 
     #[test]
