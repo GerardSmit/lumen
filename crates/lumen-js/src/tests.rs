@@ -2942,6 +2942,48 @@ fn bytecode_try_catch() {
     assert_eq!(got, "ok2|c:neg-1|TypeError|out:in!|swallowed|ac:r9");
 }
 
+#[cfg(feature = "jit")]
+#[test]
+fn literal_walks_keep_one_receiver_across_callbacks_and_guard_failures() {
+    let src = r#"
+        const inc = x => x + 1, same = (x, i, all) => all;
+        function mapped(k) { return [k, 2, 3].map(inc); }
+        function copies(k) {
+            const list = [{ k }, 2, 3], out = list.map(same);
+            return out[0] === list && out[2] === list && out[1][0].k === k;
+        }
+        function visited(k, stop) {
+            const list = [k, 2, 3];
+            let total = 0;
+            try {
+                list.forEach((v, i, a) => {
+                    if (i === 0) a[1] = 7;
+                    total += v;
+                    if (i === 1 && stop) throw a;
+                });
+            } catch (a) {
+                if (a !== list || a[1] !== 7) throw Error("wrong receiver");
+            }
+            return total;
+        }
+        function selected(k) { return [k, 2, 3].filter(x => x !== 2); }
+        for (let k = 10; k < 4010; k++) {
+            if (mapped(k)[0] !== k + 1 || selected(k)[1] !== 3 || !copies(k) || visited(k, false) !== k + 10)
+                throw Error("bad walk");
+        }
+        let made = 0;
+        class Result extends Array { constructor(n) { super(n); made++; } }
+        Object.defineProperty(Array, Symbol.species, { value: Result, configurable: true });
+        const result = mapped(41);
+        [result instanceof Result, made, result.join(), visited(11, true)].join("|");
+    "#;
+    for mode in [crate::JitMode::Hot, crate::JitMode::Disabled] {
+        let mut engine = released_engine(crate::bytecode::Tier::Bytecode);
+        engine.set_jit_mode(mode);
+        assert_eq!(eval_in(&mut engine, src), "true|1|42,3,4|18");
+    }
+}
+
 #[test]
 fn array_species() {
     assert_eq!(run("[1,2,3].map(x=>x*2).join(',')"), "2,4,6");

@@ -277,11 +277,41 @@ unsafe extern "C" fn room(lang: *mut u8, receiver: *const u8, n: f64) -> *mut u6
 // SAFETY: native code passes its interpreter and how many live words it left in `room`.
 #[cfg(feature = "jit")]
 unsafe extern "C" fn list(lang: *mut u8, n: usize) -> u64 {
+    use crate::value::{Object, PackedValue};
     let i = &mut (*(lang as *mut shared::JsLang)).0;
-    let words = std::slice::from_raw_parts(i.vm_shared.room.as_ptr(), n);
-    let of = |&w: &u64| std::mem::ManuallyDrop::new(crate::value::PackedValue::from_bits(w)).unpack();
-    let Value::Obj(o) = i.make_array_iter(words.iter().map(of)) else { unreachable!("an array is an object") };
-    crate::value::Gc::into_raw(o) as u64
+    // PackedValue is transparent over the borrowed words. Map guards its result against
+    // the hole and filter keeps only elements that passed elem_get_word.
+    let run = std::slice::from_raw_parts(i.vm_shared.room.as_ptr().cast::<PackedValue>(), n);
+    let o = if crate::interpreter::compact_arrays() {
+        Object::new_array_of_runs(i.array_proto.clone(), &[run])
+    } else {
+        let Value::Obj(o) = i.make_array_iter(run.iter().map(PackedValue::unpack)) else { unreachable!("an array is an object") };
+        o
+    };
+    Gc::into_raw(o) as u64
+}
+
+#[cfg(all(test, feature = "jit"))]
+#[test]
+fn walk_results_count_each_borrowed_word_once() {
+    use crate::value::{Object, PackedValue, PACK_OBJ};
+    let mut engine = crate::Engine::new();
+    let item = Object::new(None);
+    let borrowed = PackedValue::pack(Value::Obj(item.clone()));
+    for n in [0, 1, 3, 64] {
+        let room = &mut engine.interp.vm_shared.room;
+        room.resize(n, borrowed.bits());
+        // SAFETY: the live packed word lends its reference to every entry. The result
+        // transfers one array handle, as for the generated call.
+        let result = unsafe {
+            let lang = std::ptr::from_mut(&mut *engine.interp).cast();
+            PackedValue::from_bits(PACK_OBJ | list(lang, n)).into_value()
+        };
+        engine.interp.vm_shared.room.clear();
+        assert_eq!(Gc::strong_count(&item), 2 + n);
+        drop(result);
+        assert_eq!(Gc::strong_count(&item), 2);
+    }
 }
 
 /// Why there is no walk: this one loop is not for it, or not so far.

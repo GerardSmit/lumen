@@ -122,6 +122,11 @@ fn main() {
         }
     }
     engine.write_cpu_profile();
+    // The per-thread exit counts are written when the engine releases its pooled threads.
+    #[cfg(feature = "jit")]
+    if std::env::var_os("LUMEN_VM_JIT_LOG").is_some_and(|v| v == "exits") {
+        return;
+    }
     // The system takes the memory back faster than the heap can be taken apart.
     #[cfg(not(target_arch = "wasm32"))]
     lumen_common::fastalloc::abandon();
@@ -168,6 +173,7 @@ Diagnostics (env, unstable):
   LUMEN_OPT_LEVEL=LEVEL   Shared IR level (fast, balanced, speed or size)
                           The native JIT defaults to balanced
   LUMEN_VM_JIT_DUMP=1     Print optimized native IR
+  LUMEN_VM_JIT_LOG=exits  Count exits and interpreter helpers by function and instruction
   LUMEN_OPT_STATS=1       Report per-pass timing, IR counts and code size
 "
     );

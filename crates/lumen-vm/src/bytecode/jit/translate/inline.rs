@@ -3144,15 +3144,29 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
             let same = self.iv_is(callee, site.word.0, site.word.1)?;
             self.guard_or(same, bail);
             self.pin(site.pin);
-            match (site.what, &args[..]) {
-                (NativeUse::Word(f), _) => {
+            match site.what {
+                NativeUse::Word(f) => {
                     let next = at + i.len as usize;
                     let f = f.counting().filter(|f| args.len() <= f.args as usize && self.only_counts(body, next, a)).unwrap_or(f);
                     self.word_call(body, s, (at, next, Some(a)), f, recv, &args)?
                 }
-                (NativeUse::Each(op), _) if args.len() == op.args() => {
+                NativeUse::Each(op) if args.len() == op.args() => {
+                    let mut recv = recv?;
+                    if let Iv::Rec(r) = recv {
+                        self.stretch.records[r].of.elements()?;
+                        if !self.may_call(body) {
+                            return None;
+                        }
+                        // Both the element guards and the callback's list argument need the same
+                        // object. Keep its ownership and resume point across retries of the walk.
+                        recv = self.exists_now(body, s, at, recv, Self::words()?)?;
+                        for arg in &mut args {
+                            *arg = s.now(*arg)?;
+                        }
+                    }
+                    let bail = body.bail.get();
                     let before = (self.fb.mark(), self.stretch.kept(), s.clone(), *budget);
-                    match self.walk_in_place(body, s, at, op, recv?, &args, budget) {
+                    match self.walk_in_place(body, s, at, op, recv, &args, budget) {
                         Some(v) => v,
                         None if self.never_ran(body, at, args[0]) => {
                             let (mark, kept, state, left) = before;
@@ -3161,7 +3175,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                             self.stretch.unstick();
                             body.bail.set(bail);
                             (*s, *budget) = (state, left);
-                            self.empty_walk(body, s, at, op, recv?, args.get(1).copied())?
+                            self.empty_walk(body, s, at, op, recv, args.get(1).copied())?
                         }
                         None => {
                             let stand = q.jit.stand_in_at(at)?;
@@ -3174,7 +3188,7 @@ impl<'a, L: Lang> Tr<'a, '_, L> {
                             self.stretch.unstick();
                             body.bail.set(bail);
                             (*s, *budget) = (state, left);
-                            return self.call_stand_in(body, s, (at, i), op, stand, [callee, recv?], args);
+                            return self.call_stand_in(body, s, (at, i), op, stand, [callee, recv], args);
                         }
                     }
                 }

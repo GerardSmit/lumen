@@ -968,6 +968,9 @@ pub(super) unsafe extern "C" fn h_self_call<L: Lang>(f: *mut Frame<L>, pc: u32) 
 pub(super) unsafe extern "C" fn h_call<L: Lang>(f: *mut Frame<L>, pc: u32) -> u32 {
     let (lang, th) = parts(f);
     let p = proto(f);
+    if let Some(counts) = &mut th.jit.exits {
+        counts.helper(p, pc as usize, "dispatch");
+    }
     let w = p.code[pc as usize];
     let (base, _) = window(th);
     let (a, b, c) = (a_of(w), b_of(w), crate::bytecode::insn::c_of(w));

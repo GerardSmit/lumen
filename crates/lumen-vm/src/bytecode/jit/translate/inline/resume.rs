@@ -188,6 +188,7 @@ impl<L: Lang> Making<'_, L> {
 unsafe extern "C" fn resume<L: Lang>(frame: *mut Frame<L>, r: *const Resume, miss: *const Miss) -> u64 {
     let r = &*r;
     let (lang, th) = helpers::parts(frame);
+    (*miss).taken(th);
     (*miss).left(lang, th, r.levels.first().map_or(0, |l| l.pc));
     let depth = th.frames.len();
     let on = remade(lang, th, r);
@@ -227,6 +228,7 @@ unsafe extern "C" fn resume_on_words<L: Lang>(frame: *mut Frame<L>, r: *const Re
     let (lang, th) = helpers::parts(frame);
     let own = th.frames.len() - 1;
     let miss = &*miss;
+    miss.taken(th);
     if miss.is_poll() {
         miss.left(lang, th, r.levels.first().map_or(0, |l| l.pc));
     }

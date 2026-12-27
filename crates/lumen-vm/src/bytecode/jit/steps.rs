@@ -108,6 +108,9 @@ pub(super) unsafe extern "C" fn h_step<L: Lang>(f: *mut Frame<L>, site: *const S
     if !helpers::calls_may_nest(th) {
         return DECLINED;
     }
+    if let Some(counts) = &mut th.jit.exits {
+        counts.helper(p, pc, "step");
+    }
     let top = th.jit.past(f);
     let own = th.frames.last_mut().unwrap_unchecked();
     own.pc = pc as u32 + u32::from(i.len);
