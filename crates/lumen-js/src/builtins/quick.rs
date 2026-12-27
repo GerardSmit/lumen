@@ -28,6 +28,8 @@ type Own = fn(&mut Interp, &Value, &[Value]) -> Option<Value>;
 #[derive(Clone, Copy)]
 enum Run {
     Own(Own),
+    /// One key, kept packed in native code.
+    Delete(CollectionKind),
     /// Like `Own`, with the same guards for any number of arguments.
     Variadic(Own),
     /// As the native itself, which runs no code of the program where its arguments are no objects, nor
@@ -43,6 +45,10 @@ impl Quick {
     fn run(&self, i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
         let method = match self.run {
             Run::Own(run) | Run::Variadic(run) => return run(i, this, args),
+            Run::Delete(kind) => {
+                let data = i.entries_of_mut(this.as_obj()?).filter(|data| data.kind() == kind)?;
+                return Some(Value::Bool(data.remove(&args[0])));
+            }
             Run::Text(kind) => {
                 if let Value::Str(s) = this {
                     if let Some(v) = str_fast(kind, s, args) {
@@ -80,9 +86,13 @@ const fn releasing(q: Quick) -> Quick {
     Quick { releases: true, ..q }
 }
 
-/// `q`, which releases nothing where it is called with a number.
-const fn sparing(q: Quick) -> Quick {
-    Quick { spares_numbers: true, ..q }
+const fn deleting(native: NativeFn, kind: CollectionKind) -> Quick {
+    Quick {
+        writes: ENTRY_WRITES,
+        releases: true,
+        spares_numbers: matches!(kind, CollectionKind::Set),
+        ..pure(native, Run::Delete(kind), 1, 1, WordGives::Truth)
+    }
 }
 
 /// `q`, which does what `counts` does but for the result, of which that gives only what it counts as in a condition.
@@ -146,8 +156,8 @@ static QUICK: [Quick; COUNT] = {
         iterates::<LIST, 1>(array_iterates::<1>),
         iterates::<LIST, 2>(array_iterates::<2>),
         quick(nf_number, number, 1, 1, Number, &[]),
-        releasing(quick(map_delete, delete::<false>, 1, 1, Truth, ENTRY_WRITES)),
-        sparing(releasing(quick(set_delete, delete::<true>, 1, 1, Truth, ENTRY_WRITES))),
+        deleting(map_delete, CollectionKind::Map),
+        deleting(set_delete, CollectionKind::Set),
         counting(releasing(quick(array_splice, splice, 1, 3, Own, ELEMENT_WRITES)), |i, this, a| {
             removed(i, this, a, |p, from, count, added| {
                 p.splice(from, count, added.iter().cloned().map(PackedValue::pack))
@@ -348,13 +358,20 @@ pub(crate) fn word_fn(f: NativeFn) -> Option<WordFn> {
     let (q, entry) = (&QUICK[at], &ENTRIES[at]);
     let Quick { args, least, gives, writes, releases, makes, inline, .. } = *q;
     // A fixed guarded entry can only see the arguments it declared.
-    let many = (!matches!(q.run, Run::Own(_))).then_some(WordMany { call: entry.many, adds: None, move_one: None });
+    let many = (!matches!(q.run, Run::Own(_) | Run::Delete(_))).then_some(WordMany { call: entry.many, adds: None, move_one: None });
     let wide = (args > 2).then_some(entry.wide);
     Some(WordFn { call: entry.call, inline, args, least, gives, writes, caches: &[], releases, spares_numbers: q.spares_numbers, makes, wide, many, counts: q.counts.map(|_| entry.counts) })
 }
 
 // Which native it is is known here, so that it runs as a part of these where it is small.
 unsafe extern "C" fn word<const K: usize>(lang: *mut u8, this: u64, a: u64, b: u64) -> u64 {
+    if let Run::Delete(kind) = QUICK[K].run {
+        if a == HOLE || crate::bytecode::shared::emit::records::record_busy(lang) {
+            return HOLE;
+        }
+        // SAFETY: the JIT uses the release policy of `deleting` for this entry.
+        return super::collections::delete_word(this, a, kind);
+    }
     words(lang, &QUICK[K], this, [a, b])
 }
 
@@ -914,13 +931,6 @@ fn search(i: &Interp, this: &Value, v: &Value, same: impl Fn(&Value, &Value) -> 
     };
     // What a hole reads as is for the ordinary call to find out.
     at.is_none_or(|at| !all[at].is_hole()).then_some(at)
-}
-
-fn delete<const SET: bool>(i: &mut Interp, this: &Value, args: &[Value]) -> Option<Value> {
-    let kind = if SET { CollectionKind::Set } else { CollectionKind::Map };
-    let data = i.entries_of_mut(this.as_obj()?).filter(|data| data.kind() == kind)?;
-    let key = if matches!(args[0], Value::Num(0.0)) { &Value::Num(0.0) } else { &args[0] };
-    Some(Value::Bool(data.remove(key)))
 }
 
 fn clear<const SET: bool>(i: &mut Interp, this: &Value, _: &[Value]) -> Option<Value> {

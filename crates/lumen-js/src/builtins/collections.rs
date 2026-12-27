@@ -346,6 +346,19 @@ unsafe fn entries_in(this: u64, kind: CollectionKind) -> Option<std::ptr::NonNul
     }
 }
 
+/// Delete from a branded collection without forming an argument list.
+///
+/// # Safety
+/// The caller keeps both words alive and protects other borrows across a
+/// release. Deleting a number from a Set releases no handles.
+#[cfg(feature = "jit")]
+#[inline(always)]
+pub(super) unsafe fn delete_word(this: u64, key: u64, kind: CollectionKind) -> u64 {
+    let Some(mut data) = entries_in(this, kind) else { return kept_word(None) };
+    let key = std::mem::ManuallyDrop::new(crate::value::PackedValue::from_bits(key));
+    kept_word(Some(Value::Bool(data.as_mut().remove_word(&key))))
+}
+
 #[cfg(feature = "jit")]
 unsafe extern "C" fn word_read<const ID: u8>(_: *mut u8, this: u64, key: u64, _: u64) -> u64 {
     let (kind, _) = lookup::reads(ID);

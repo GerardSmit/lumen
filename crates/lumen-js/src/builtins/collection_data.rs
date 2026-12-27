@@ -178,10 +178,12 @@ impl<P: Payload> Table<P> {
 
     fn remove(&mut self, key: &Value) -> bool {
         let bits = canonical_bits(key);
-        let Some(entry) = self
-            .0
-            .find_remove(key_hash(key), |stored| same_key(stored, bits, key))
-        else {
+        self.remove_matching(key_hash(key), |stored| same_key(stored, bits, key))
+    }
+
+    #[inline]
+    fn remove_matching(&mut self, hash: u64, matches: impl FnMut(&PackedValue) -> bool) -> bool {
+        let Some(entry) = self.0.find_remove(hash, matches) else {
             return false;
         };
         drop(entry);
@@ -440,6 +442,14 @@ impl CollectionData {
         table!(&mut self.store, t => t.remove(key))
     }
 
+    #[cfg(any(feature = "jit", test))]
+    #[inline]
+    pub(crate) fn remove_word(&mut self, key: &PackedValue) -> bool {
+        let Some((bits, hash)) = word_key(key) else { return self.remove(&key.get()) };
+        let _mem = crate::memstats::enter_refining(crate::memstats::Cat::Collections);
+        table!(&mut self.store, t => t.remove_matching(hash(), |stored| stored.bits() == bits))
+    }
+
     pub(crate) fn clear(&mut self) {
         table!(&mut self.store, t => t.clear())
     }
@@ -677,6 +687,28 @@ mod tests {
                 data.clear();
                 check(&data, f64::from(base));
             }
+        }
+    }
+
+    #[test]
+    fn packed_removals_release_the_entry_once_and_keep_the_cursor() {
+        let object = Object::new(None);
+        for kind in [CollectionKind::Set, CollectionKind::Map] {
+            let mut data = CollectionData::new(kind);
+            data.insert(Value::Num(0.0), Value::Obj(object.clone()));
+            data.insert(Value::Obj(object.clone()), Value::Null);
+            data.insert(Value::Num(f64::NAN), Value::Null);
+            let mut at = 0;
+            assert!(data.next(&mut at).is_some());
+            for key in [Value::Num(-0.0), Value::Obj(object.clone())] {
+                let key = PackedValue::pack(key);
+                assert!(data.remove_word(&key));
+                assert!(!data.remove_word(&key));
+            }
+            assert_eq!(crate::value::Gc::strong_count(&object), 1);
+            assert!(matches!(data.next_owned(&mut at), Some((Value::Num(n), _)) if n.is_nan()));
+            assert!(data.remove_word(&PackedValue::pack(Value::Num(f64::NAN))));
+            assert_eq!(data.len(), 0);
         }
     }
 

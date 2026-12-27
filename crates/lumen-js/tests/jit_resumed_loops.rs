@@ -87,6 +87,14 @@ fn nested_resumes_check_the_parked_position_after_every_collection() {
 }
 
 #[test]
+fn packed_deletes_keep_live_values_and_check_the_receiver() {
+    check(
+        include_str!("fixtures/iteration/delete.js"),
+        "10000|11|11|11|11|1|1|TypeError|late",
+    );
+}
+
+#[test]
 fn a_counter_goes_on_behind_a_yield() {
     check(
         r#"
